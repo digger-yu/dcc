@@ -93,6 +93,13 @@ namespace std {
 
         const char* data() const { return dccpp_string_cstr(p_); }
 
+        // [container.requirements.general]/1 + range-based for 的成员优先路径
+        // ([stmt.for]/1)。本替身把内容建模为只读 (data() 返回 `const char*`),
+        // 所以 begin/end 也返回 `const char*` —— 与 `for (char c : s)` /
+        // `for (const char &c : s)` 的用法一致; 经 range-for 改写内容不在本替身范围。
+        const char* begin() const { return data(); }
+        const char* end() const { return data() + size(); }
+
     private:
         dccpp_string* p_;
     };
