@@ -383,6 +383,14 @@ pub enum NtOp {
     Cond,
     /// `sizeof(T)` (操作数是类型)
     Sizeof,
+    /// `sizeof...(Pack)` ([sizeof.pack]): **包里的元素个数**, 与 `sizeof(T)`
+    /// (类型的字节数) 语义完全不同, 因此必须是**不同的运算符** —— 复用
+    /// [`Self::Sizeof`] 会把「两个 int 的包」折成「类型 Cs 的大小」, 那是一个
+    /// 静态可求值却**错**的值 (GCC `gcc/poly-int.h:449` 的
+    /// `poly_int_fullness<sizeof... (Cs) >= N>::type` 正是靠这个数选构造器)。
+    /// 操作数是**包名** (叶子), 单态化把形参代入为
+    /// [`MangleType::VariadicPack`] 后才能求值, 见 `cpp_const_eval::eval_nt_expr`。
+    SizeofPack,
 }
 
 /// G11: 模板模板参数符号 ID - 引用一个模板名称
@@ -416,6 +424,7 @@ impl NtOp {
             NtOp::BitXor => "bxor",
             NtOp::Cond => "cond",
             NtOp::Sizeof => "sizeoff",
+            NtOp::SizeofPack => "sizeofpack",
         }
     }
 
@@ -423,7 +432,7 @@ impl NtOp {
     pub fn arity(self) -> usize {
         match self {
             NtOp::Cond => 3,
-            NtOp::LNot | NtOp::Not | NtOp::Neg | NtOp::Sizeof => 1,
+            NtOp::LNot | NtOp::Not | NtOp::Neg | NtOp::Sizeof | NtOp::SizeofPack => 1,
             _ => 2,
         }
     }

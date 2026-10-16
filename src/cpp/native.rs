@@ -3553,6 +3553,32 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
     }
 }
 
+/// D209: 判据 —— 这个被调名是不是「某个类模板实例的**类型成员**」, 是则给出它
+/// 展开后的类型 ([expr.type.conv] 的函数式转换 / 临时量构造一侧)。
+///
+/// 只认 `TplStaticAccess{name, args, member}` —— parser 对 `A<B>::m` 的规范形态
+/// (表达式真源, 见 `CppParser::static_access_through_alias_target`)。展开一律走
+/// `TemplateRegistry::instance_typedef` 这座**唯一**的真源 (与
+/// `replace_template_type` 的 `MangleType::TplMember` 臂同一个调用、同一套实参
+/// 归一顺序), 目标自身仍是模板引用时 (`typedef A<T> type;`) 再递归展开一次。
+///
+/// 因此「`S(args)` 直接写类名」与「`A<B>::m(args)` 写类型成员」两条写法不可能
+/// 各得一套语义: 后者在这里就塌成前者的同形节点。
+///
+/// 返回 None 的两种情形都**必须**保持原诊断不变: `m` 是值成员 (静态常量 / 枚举量
+/// / 静态函数) —— 那仍是普通成员访问; 或实例还没登记 (依赖名, 交回原路径)。
+fn called_type_member_name(f: &CppExpr, reg: &TemplateRegistry) -> Option<MangleType> {
+    let (name, args, member) = match f {
+        CppExpr::TplStaticAccess { name, args, member } => (name, args, member),
+        _ => return None,
+    };
+    // D203: 实参表先归一 (折叠依赖常量子式 + 补齐省略的默认实参), 归一后的 key
+    // 才与实例化时登记的一致 —— 与 `replace_template_type` 同一顺序, 不可省略。
+    let folded = reg.normalize_template_id(name, args);
+    let target = reg.instance_typedef(name, folded.as_slice(), member, &[])?;
+    Some(replace_template_type(&target, reg))
+}
+
 /// 替换表达式中的模板类型
 fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExpr {
     match e {
@@ -3577,12 +3603,71 @@ fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExp
             expr: Box::new(replace_template_types_in_expr(expr, reg)),
         },
         CppExpr::TypeidType(ty) => CppExpr::TypeidType(replace_template_type(ty, reg)),
-        CppExpr::Call(f, args) => CppExpr::Call(
-            Box::new(replace_template_types_in_expr(f, reg)),
-            args.iter()
-                .map(|a| replace_template_types_in_expr(a, reg))
-                .collect(),
-        ),
+        CppExpr::Call(f, args) => {
+            // D209: [expr.type.conv] —— 被调名是 `A<B>::m` 而 `m` 是**类型成员**
+            // (typedef / 成员别名) 时, 这条语法**不是函数调用**, 而是临时量构造
+            // (m 折出类类型) 或函数式转换 (折出非类类型)。
+            //
+            // 为什么必须在**这里**分流: `TplStaticAccess` 的本函数既有改写 (下面
+            // `CppExpr::TplStaticAccess` 臂) 只建模「值成员」一形 —— 它把
+            // `A<B>::m` 折成 `Member(Ident(实例名), m)`, 于是 `A<B>::m (x)` 到
+            // Sema 手里成了「以类名为被调值的调用」, 只能报
+            // `identifier '__dcc_template_…' is not a value (登记的类别是 class)`。
+            // GCC 树里这条正是 24 只 generator 与 23 只 gcc/cp TU 的公共首错
+            // (`generic_wide_int::from` / `wi::int_traits<…>::type ()`),
+            // poly-int.h 的构造器初值列表也死在它上面。
+            //
+            // 换算只用**已有**的类型通道, 不新增第四条语义路径:
+            //   类类型   -> `Ident(类名)` / `TemplateIdent{名,实参}`, 即 Sema `Call`
+            //              臂已经认的两形, 与源码直接写 `S(args)` 完全同形,
+            //              故必然落进同一个 `build_class_temporary` (构造器选择、
+            //              临时槽发射的单一真源)。
+            //   非类类型 -> `Cast(ty, x)` / 零实参值初始化 `Cast(ty, 0)`, 与 D60
+            //              的 `long(x)` / `long()` 同一节点真源。
+            //   成员实参表非空 (目标是**成员别名模板**) / 折不出类型 / 实参多于 1
+            //   个标量转换 → 原样落回下面的普通调用路径, 诊断与今天一致 (绝不静默)。
+            if let Some(ty) = called_type_member_name(f, reg) {
+                let args2: Vec<CppExpr> = args
+                    .iter()
+                    .map(|a| replace_template_types_in_expr(a, reg))
+                    .collect();
+                // 类类型 (含类模板实例): 被调名换成该类型本身, 实参原样带走 ——
+                // 这正是 Sema `Call` 臂的 `Ident` / `TemplateIdent` 两形。
+                let callee = match &ty {
+                    MangleType::Class(n) => CppExpr::Ident(n.clone()),
+                    MangleType::Template { name, args: ta } => CppExpr::TemplateIdent {
+                        name: name.clone(),
+                        args: ta.clone(),
+                    },
+                    // 非类 (标量) 类型: [expr.type.conv]/2 与 D60 的 `long(x)` /
+                    // `long()` 完全同义, 直接产出既有 `Cast` 节点 (零实参 = 值初始化)。
+                    scalar => {
+                        return match args2.len() {
+                            0 => CppExpr::Cast(scalar.clone(), Box::new(CppExpr::IntLit(0))),
+                            1 => CppExpr::Cast(
+                                scalar.clone(),
+                                Box::new(args2.into_iter().next().unwrap()),
+                            ),
+                            // `T(a, b)`: 标量函数式转换至多一个实参, 非法形态 ——
+                            // 原样交回普通调用路径, 由 Sema 如实报错 (不静默)。
+                            _ => {
+                                return CppExpr::Call(
+                                    Box::new(replace_template_types_in_expr(f, reg)),
+                                    args2,
+                                )
+                            },
+                        };
+                    },
+                };
+                return CppExpr::Call(Box::new(callee), args2);
+            }
+            CppExpr::Call(
+                Box::new(replace_template_types_in_expr(f, reg)),
+                args.iter()
+                    .map(|a| replace_template_types_in_expr(a, reg))
+                    .collect(),
+            )
+        },
         CppExpr::BinOp(op, l, r) => CppExpr::BinOp(
             *op,
             Box::new(replace_template_types_in_expr(l, reg)),

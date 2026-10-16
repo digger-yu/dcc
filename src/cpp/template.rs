@@ -147,6 +147,30 @@ fn find_angle_end(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// nontype-fold 站的**诊断仪器** (`DCC_NTF_TRACE` 环境变量门控, 默认零行为影响):
+/// 把「书写态实参表 / 折叠+补齐后的归一化实参表 / 偏特化模式表」三份口径在同一处
+/// 打出来, 用来定位 [temp.arg.nontype] 默认实参没折成 `NonType` 的那一环。
+/// 与 `DCC_TPL_DEBUG` (1371) / `DCC_SEMA_TRACE` 同一口径: 只在诊断时打开。
+fn ntf_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DCC_NTF_TRACE").is_some())
+}
+
+/// [`PatternArg`] 的可读打印形态 (`DCC_NTF_TRACE` 专用, 不参与任何语义)。
+fn ntf_pat_key(p: &PatternArg) -> String {
+    match p {
+        PatternArg::Formal(n) => format!("formal({n})"),
+        PatternArg::Ptr(i) => format!("ptr({})", ntf_pat_key(i)),
+        PatternArg::Ref(i) => format!("ref({})", ntf_pat_key(i)),
+        PatternArg::Concrete(k) => format!("concrete({k})"),
+        PatternArg::Const(v) => format!("const({v})"),
+        PatternArg::Spec { primary, args } => format!(
+            "spec<{primary}>([{}])",
+            args.iter().map(ntf_pat_key).collect::<Vec<_>>().join(",")
+        ),
+    }
+}
+
 /// G13: Result of template matching with priority resolution
 #[derive(Debug, Clone)]
 pub enum BestMatchResult<'a> {
@@ -1051,9 +1075,16 @@ impl TemplateRegistry {
         // D198: 先把模式文本结构化 (`generic_wide_int < storage >` →
         // `Spec{primary:"generic_wide_int", args:[Formal("storage")]}`);
         // 解析不出的语法保持 `None`, 匹配退回旧的文本比对.
+        // D208: 每一段先过 D204 的**书写态归一** (`normalize_written_arg_text`)。
+        // 这一步是必需而不是修饰: `pattern_text` 是 parser 的 **token 拼接**产物,
+        // 于是 `pct<T, wi::VAR>` 到这里的第二段是 `wi :: VAR`, 含空白的它既过不了
+        // `is_pattern_ident_chars` (标识符里不可能有空白), 也进不了
+        // `builtin_pattern_key` —— 整条模式因此退成 `patterns = None`, 只能走旧的
+        // 文本比对; 而旧通道拿 `wi :: VAR` 去比实参键 (`n1` / `wi_VAR`), 永不成立,
+        // 于是**偏特化静默不选、取值退回主模板** (实测 t28c: g++ 7, dcc 1)。
         let patterns = split_pattern_args(&pattern_text)
             .iter()
-            .map(|p| parse_pattern_arg(p, params))
+            .map(|p| parse_pattern_arg(&normalize_written_arg_text(p), params))
             .collect::<Option<Vec<_>>>();
         self.partials.push(PartialSpecEntry {
             name,
@@ -1098,6 +1129,22 @@ impl TemplateRegistry {
         let name = self.canonical_name(name);
         let args = self.fold_args(args);
         let mut keys = vec![Self::key_for(&name, &args)];
+        // D208: 这里的「补齐省略的默认实参」必须走 `default_at`/`fill_template_id`
+        // 这**同一条**通道 (与 `instantiate_class` / `pick_partial` / 实例命名同源),
+        // 不能只靠 `resolve_args` —— 后者只在主模板已 `register` 时才认得形参表。
+        // 主模板只有前置声明时 (`gcc/poly-int.h:65` 的 `poly_coeff_traits`, 偏特化
+        // 才是唯一体) `find` 为空, 于是使用点 `A<int>` 的键永远少一段, 查不到
+        // 真正登记的 `__dcc_template_A_int_<默认>`: 直接访问变成
+        // `undeclared tpl static access`, 嵌套在别的模板成员初值里时更坏 —— 上游
+        // 拿不到常量就把那条初值**丢掉**, 最终发射成「读一个没写过的栈槽」
+        // (实测退出码 8/56/136/248, 全是 8 的倍数 = 栈上残留的指针)。
+        let filled = self.fill_default_args_for_matching(&name, &args);
+        if filled != args {
+            let fk = Self::key_for(&name, &filled);
+            if !keys.contains(&fk) {
+                keys.push(fk);
+            }
+        }
         if let Some(td) = self.find(&name) {
             if let Some(resolved) = self.resolve_args(td, &args) {
                 let rk = Self::key_for(&name, &resolved);
@@ -1718,7 +1765,16 @@ impl TemplateRegistry {
                 // 这里按同一真源 (`fwd_class_templates`) 补一次。
                 let mut td2 = td.clone();
                 self.apply_fwd_defaults(&mut td2);
-                td2.defaults.get(slot).cloned().flatten()?
+                let Some(raw2) = td2.defaults.get(slot).cloned().flatten() else {
+                    if ntf_trace_on() {
+                        eprintln!(
+                            "[ntf] default_at {} slot={} -> NO DEFAULT (decl {:?} + fwd 都缺)",
+                            td.name, slot, td.param_names
+                        );
+                    }
+                    return None;
+                };
+                raw2
             },
         };
         if depth >= MAX_FOLD_DEPTH {
@@ -1727,9 +1783,31 @@ impl TemplateRegistry {
         let sub = substitute_type(&raw, &td.param_names, bound);
         // 代入后仍引用本模板**未绑定**的形参 -> 这份默认在当前语境求不出来。
         if mentions_params(&sub, &td.param_names[slot.min(td.param_names.len())..], 0) {
+            if ntf_trace_on() {
+                eprintln!(
+                    "[ntf] default_at {} slot={} raw={} sub={} -> STILL MENTIONS PARAMS",
+                    td.name,
+                    slot,
+                    type_key(&raw),
+                    type_key(&sub)
+                );
+            }
             return None;
         }
-        Some(self.fold_arg(&sub, depth))
+        let folded = self.fold_arg(&sub, depth);
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf] default_at {} slot={} bound=[{}] raw={} sub={} -> folded={} {}",
+                td.name,
+                slot,
+                bound.iter().map(type_key).collect::<Vec<_>>().join(","),
+                type_key(&raw),
+                type_key(&sub),
+                type_key(&folded),
+                if folded == sub { "(UNCHANGED)" } else { "(FOLDED)" },
+            );
+        }
+        Some(folded)
     }
 
     /// D2xx: 把一个 **template-id 的实参表**补齐到主模板声明的完整元数。
@@ -1746,11 +1824,34 @@ impl TemplateRegistry {
     /// 保守护栏 (绝不误伤既有行为): 主模板不存在 / 含变参包形参 (按形参下标补默认
     /// 会失准, 交回 `resolve_args` 的包感知路径) / 实参已满元 / 省略段并非全部带默认
     /// 值 —— 任一命中即原样返回。
+    ///
+    /// D208: 「主模板不存在」这一条以前把**只有前置声明的主模板**也一并挡掉了 ——
+    /// D101 的自指占位分支 (`gcc/poly-int.h:65` 的
+    /// `template<typename T, wi::precision_type = wi::int_traits<T>::precision_type>
+    /// struct poly_coeff_traits;`) 从不 `register`, 于是 `find` 为空、元数永不归一、
+    /// 偏特化永不匹配 (实测 t28a/t28d/t27h)。现在改从**同一真源**
+    /// [`FwdClassTemplate`] 合成签名 (见 [`Self::primary_sig_from_fwd`]), 补齐规则
+    /// 与已注册主模板逐字同一条 (`default_at`)。
     fn fill_template_id(&self, name: &str, args: &[MangleType], depth: u32) -> Vec<MangleType> {
-        let td = match self.find(name) {
-            Some(t) => t,
-            None => return args.to_vec(),
-        };
+        match self.find(name) {
+            Some(td) => self.fill_slots(td, name, args, depth),
+            None => match self.primary_sig_from_fwd(name) {
+                Some(td) => self.fill_slots(&td, name, args, depth),
+                None => args.to_vec(),
+            },
+        }
+    }
+
+    /// [`Self::fill_template_id`] 的实体 (签名来源可以是已注册主模板, 也可以是
+    /// D208 从前置声明合成的那一份 —— 两条来源必须走**同一段**补齐代码, 否则
+    /// 「省略默认」与「写全默认」两个使用点会算出不同的实参表)。
+    fn fill_slots(
+        &self,
+        td: &TemplateDecl,
+        name: &str,
+        args: &[MangleType],
+        depth: u32,
+    ) -> Vec<MangleType> {
         if td.is_variadic_param.iter().any(|&p| p) {
             return args.to_vec();
         }
@@ -1764,10 +1865,124 @@ impl TemplateRegistry {
                 Some(d) => out.push(d),
                 // 省略段里有一个凑不出默认: 不是合法实例化, 原样交回下游既有逻辑
                 // (主模板 `resolve_args` 会据此判 None -> 干净硬错)。
-                None => return args.to_vec(),
+                None => {
+                    if ntf_trace_on() {
+                        eprintln!(
+                            "[ntf] fill_template_id {} written=[{}] (arity {}) -> ABORT at slot {}, 原样交回 {}",
+                            name,
+                            args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                            n,
+                            i,
+                            args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                        );
+                    }
+                    return args.to_vec();
+                },
             }
         }
+        if ntf_trace_on() && out.len() != args.len() {
+            eprintln!(
+                "[ntf] fill_template_id {} written=[{}] -> normalized=[{}]",
+                name,
+                args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                out.iter().map(type_key).collect::<Vec<_>>().join(","),
+            );
+        }
         out
+    }
+
+    /// D208: 从**只有前置声明的主模板** (`fwd_class_templates`, D101) 合成一份
+    /// 与 `register` 同形状的 [`TemplateDecl`] 签名, 只用于「按完整元数补齐省略的
+    /// 默认实参」这一件事。
+    ///
+    /// 为什么必须有它: `poly_coeff_traits` / `pct` 这类主模板在 GCC 里**只有前置
+    /// 声明** (`gcc/poly-int.h:65`), 体全在偏特化里; D101 自指占位分支从不
+    /// `register`, 于是 `find` 为空。补齐因此整段跳过, 使用点停在书写元数 1,
+    /// 而模式按完整元数 2 书写 -> 段数不符 -> 偏特化永不匹配 -> 类体找不到 ->
+    /// `undeclared tpl static access` (t28a/t28d) 或**未初始化槽位的随机退出码**
+    /// (t27h/t27h2, 实测 248/56/8/88/216, 全是 8 的倍数 = 读到了栈上的指针)。
+    ///
+    /// 只在**证得出位置**时合成, 任一不成立即 `None` (交回既有「凑不齐 -> 硬错」):
+    /// - 含参数包 (`total == usize::MAX`): 按下标补默认会失准;
+    /// - 同裸名跨命名空间歧义 (`prefixes.len() > 1`, D101/D204 同一判据);
+    /// - 默认段不在尾部 (`required + defaults.len() != total`): `note` 按声明序
+    ///   `filter_map`, 故「前 `required` 段无默认 + 后 `defaults.len()` 段有默认」
+    ///   这条位置推断**当且仅当**两数相加等于元数时才是精确的;
+    /// - 无默认段 (`required == total`): 少实参本来就是非法实例化, 不该在这里放行。
+    ///
+    /// 形参名: 有默认那几段的名字 `note` 已记下 (`defaults` 的 first 元素); 无默认的
+    /// 前 `required` 段**没有**记下, 只能从默认式里出现的形参名反推 —— 真源是 D204
+    /// 的 `formal_param_names` (本 TU 全部模板形参名全集)。仅当 `required == 1` 且
+    /// 默认式里**至多**提到一个这样的名字时才钉位 (提到 0 个说明默认式不依赖更早
+    /// 形参, 代入就是空操作)。`required > 1` 或多名一律 `None`: 猜错槽位会把
+    /// `int_traits<U>` 顶替 `int_traits<T>`, 那是静默错值, 比硬错坏得多。
+    fn primary_sig_from_fwd(&self, name: &str) -> Option<TemplateDecl> {
+        let canon = self.canonical_name(name);
+        let fwd = self.fwd_class_templates.get(short_name(&canon))?;
+        if fwd.total == usize::MAX || fwd.prefixes.len() > 1 {
+            return None;
+        }
+        let n = fwd.total;
+        if n == 0 || fwd.defaults.is_empty() || fwd.required + fwd.defaults.len() != n {
+            return None;
+        }
+        // 占位名用 `?`: 它不可能是合法 C++ 标识符, 因而既不会被 `substitute_type`
+        // 命中, 也不会让 `mentions_params` 的「还有未绑定形参」判据误判成可代入。
+        let mut param_names: Vec<String> = vec!["?".to_string(); n];
+        let mut defaults: Vec<Option<MangleType>> = vec![None; n];
+        for (j, (dn, d)) in fwd.defaults.iter().enumerate() {
+            let slot = fwd.required + j;
+            if slot >= n {
+                return None;
+            }
+            param_names[slot] = dn.clone();
+            defaults[slot] = Some(d.clone());
+        }
+        if fwd.required == 1 {
+            let mut mentioned: Vec<String> = Vec::new();
+            for (_, d) in fwd.defaults.iter() {
+                for cand in self.formal_param_names.iter() {
+                    if cand.is_empty() || param_names.contains(cand) || mentioned.contains(cand) {
+                        continue;
+                    }
+                    if mentions_params(d, std::slice::from_ref(cand), 0) {
+                        mentioned.push(cand.clone());
+                    }
+                }
+            }
+            if mentioned.len() > 1 {
+                return None;
+            }
+            if let Some(first) = mentioned.into_iter().next() {
+                param_names[0] = first;
+            }
+        } else if fwd.required > 1 {
+            return None;
+        }
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf] primary_sig_from_fwd {} 合成签名 params=[{}] defaults=[{}] (required={} total={})",
+                canon,
+                param_names.join(","),
+                defaults
+                    .iter()
+                    .map(|d| d.as_ref().map(type_key).unwrap_or_else(|| "-".to_string()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                fwd.required,
+                fwd.total
+            );
+        }
+        Some(TemplateDecl {
+            name: canon,
+            param_names,
+            defaults,
+            requires: None,
+            decl: CppDecl::Empty,
+            is_variadic_param: vec![false; n],
+            template_params: Vec::new(),
+            fn_param_defaults: Vec::new(),
+        })
     }
 
     /// D113: 顶层实参表的补齐入口 (实参表本身不是一个 template-id 节点, 故由
@@ -1796,13 +2011,39 @@ impl TemplateRegistry {
         let canon = self.canonical_name(name);
         let name = canon.as_str();
         let folded = self.fold_args(args);
+        let wrote: Vec<String> = args.iter().map(type_key).collect();
         let args = folded.as_slice();
         // D113: 特化匹配 / key 计算之前先补齐默认模板实参, 使 `vec<int>` 与
         // `vec<int, va_heap, vl_ptr>` 走同一条 (偏特化优先) 匹配路径、同一个 key。
         let filled = self.fill_default_args_for_matching(name, args);
         let args = filled.as_slice();
+        if ntf_trace_on() {
+            let td = self.find(name);
+            eprintln!(
+                "[ntf] instantiate_class {} wrote=[{}] folded=[{}] filled=[{}] primary_defaults=[{}]",
+                name,
+                wrote.join(","),
+                folded.iter().map(type_key).collect::<Vec<_>>().join(","),
+                args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                td.map(|t| t
+                    .defaults
+                    .iter()
+                    .map(|d| d.as_ref().map(type_key).unwrap_or_else(|| "-".to_string()))
+                    .collect::<Vec<_>>()
+                    .join(","))
+                    .unwrap_or_else(|| "<no primary>".to_string()),
+            );
+        }
         // First try full specialization (exact match)
         if let Some(full) = self.find_full_spec(name, args) {
+            if ntf_trace_on() {
+                eprintln!("[ntf]   -> FULL SPEC (specific_args=[{}])", full
+                    .specific_args
+                    .iter()
+                    .map(type_key)
+                    .collect::<Vec<_>>()
+                    .join(","));
+            }
             // 全特化体已具体, 无需代入形参; 但实例名仍按主模板路径的
             // `instantiated_class_name` 生成 —— 同一个 `X<int>` 在程序里只能
             // 有一个类实体, 用与主模板实例化相同的命名才不会和
@@ -1822,6 +2063,17 @@ impl TemplateRegistry {
 
         // Try partial specialization
         if let Some((decl, param_names, bound)) = self.pick_partial(name, args) {
+            if ntf_trace_on() {
+                eprintln!(
+                    "[ntf]   -> PARTIAL SPEC (bound=[{}])",
+                    param_names
+                        .iter()
+                        .zip(bound.iter())
+                        .map(|(n, t)| format!("{n}={}", type_key(t)))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
             let key = Self::key_for(name, args);
             if let Some(cached) = self.inst_cache.get(&key) {
                 return Some(cached.clone());
@@ -1842,6 +2094,12 @@ impl TemplateRegistry {
         // Fallback to primary template
         let td = self.find(name).cloned()?;
         let resolved = self.resolve_args(&td, args)?;
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf]   -> PRIMARY (resolved=[{}])  <== 未选中任何特化",
+                resolved.iter().map(type_key).collect::<Vec<_>>().join(",")
+            );
+        }
         let key = Self::key_for(name, &resolved);
         if let Some(cached) = self.inst_cache.get(&key) {
             return Some(cached.clone());
@@ -2077,10 +2335,20 @@ impl TemplateRegistry {
             PatternArg::Concrete(key) => {
                 if type_key(arg) == *key {
                     *score += 3;
-                    true
-                } else {
-                    false
+                    return true;
                 }
+                // D208 ([temp.arg.nontype] / [temp.type]/1): 键不等**不等于**不是同一个
+                // 实体。当实参位上是一个**具名常量**节点 (使用点手写的 `ns::NAME`, 或
+                // 由默认实参折叠出来的同形状节点, 见 [`Self::member_const_written_name`])
+                // 而模式段写的是同一个限定名时, 两者指的就是同一个常量 —— 按**声明身份**
+                // 判等 ([basic.scope.namespace]: 一个作用域里一个名字只绑一个实体)。
+                // 这条通道只在「两侧书写名相同」时打开, 不参与任何数值猜测; 反例
+                // (`pct<T,1>` 与 `pct<T,wi::VAR>` 混写) 仍需真实整数才能判, 见报告。
+                if self.written_const_key(arg).as_deref() == Some(key.as_str()) {
+                    *score += 3;
+                    return true;
+                }
+                false
             },
             PatternArg::Const(v) => match arg {
                 MangleType::NonType(a) if *a == *v => {
@@ -2135,6 +2403,39 @@ impl TemplateRegistry {
         let filled = self.fill_default_args_for_matching(&name, &self.fold_args(args));
         let args = filled.as_slice();
         let arg_keys: Vec<String> = args.iter().map(type_key).collect();
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf] pick_partial {} written=[{}] -> matched=[{}]",
+                name,
+                args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                arg_keys.join(","),
+            );
+            for p in self.partials.iter().filter(|p| p.name == name) {
+                let pat = match &p.patterns {
+                    Some(ps) => ps
+                        .iter()
+                        .map(ntf_pat_key)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    None => format!("<text-only {:?}>", p.pattern_text),
+                };
+                eprintln!(
+                    "[ntf]   partial {} params=[{}] patterns=[{}] padded=[{}]",
+                    p.name,
+                    p.param_names.join(","),
+                    pat,
+                    match &p.patterns {
+                        Some(ps) => self
+                            .pad_pattern_args(name, ps)
+                            .iter()
+                            .map(ntf_pat_key)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        None => "-".to_string(),
+                    },
+                );
+            }
+        }
         let mut candidates: Vec<(usize, &PartialSpecEntry)> = Vec::new();
         // M30.1: 每个候选记录其形参绑定 (形参名 → 实参类型),
         // 偏特化形参表与主模板不同 (如 `conditional<false, T, F>` 声明
@@ -2826,16 +3127,201 @@ impl TemplateRegistry {
         }
         let (decl, params, bound) = self.matched_class_body(name, &args);
         if params.is_empty() {
+            let v = match &decl {
+                CppDecl::Class(c) => self.class_decl_const(c, member, depth + 1),
+                _ => None,
+            };
+            if ntf_trace_on() {
+                eprintln!(
+                    "[ntf] class_template_const {}<[{}]>::{} -> {} (matched body consts=[{}])",
+                    name,
+                    args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                    member,
+                    v.map(|x| x.to_string())
+                        .unwrap_or_else(|| "NONE".to_string()),
+                    match &decl {
+                        CppDecl::Class(c) => plain_class_info(c)
+                            .consts
+                            .iter()
+                            .map(|(n, x)| format!("{n}={x}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        _ => "<no class decl>".to_string(),
+                    }
+                );
+            }
             return match decl {
-                CppDecl::Class(c) => self.class_decl_const(&c, member, depth + 1),
+                CppDecl::Class(_) => v,
                 _ => None,
             };
         }
         // 特化体可能仍带形参 (`: integral_constant<bool, v>`), 代入主模板实参后取值。
-        match decl {
+        let out = match decl {
             CppDecl::Class(c) => {
                 let c = substitute_class_consts(&c, &params, &bound);
                 self.class_decl_const(&c, member, depth + 1)
+            },
+            _ => None,
+        };
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf] class_template_const {}<[{}]>::{} -> {} (substituted body)",
+                name,
+                args.iter().map(type_key).collect::<Vec<_>>().join(","),
+                member,
+                out.map(|x| x.to_string())
+                    .unwrap_or_else(|| "NONE".to_string()),
+            );
+        }
+        out
+    }
+
+    /// D208: `X<args>::m` 的 m 若是一个 `static const` **数据成员**, 且它的**初值本身
+    /// 是一个具名常量** (`Ident` / `QualifiedAccess`), 返回那个常量的**书写形态**节点。
+    ///
+    /// 这是 [temp.arg.nontype] 的一半、[temp.type]/1 的另一半: 折不出整数不等于这个
+    /// 实参没有身份。`gcc/wide-int.h:1108` 的
+    /// `static const enum precision_type precision_type = VAR_PRECISION;` 里,
+    /// `int_traits<T>::precision_type` 与使用点手写的 `wi::VAR_PRECISION` 指的是
+    /// **同一个枚举量** ([basic.scope.namespace]: 同一作用域里一个名字只绑一个实体;
+    /// 枚举量与其同名类型不可共存), 所以把前者改写成后者那种节点形状, 「省略默认」
+    /// 与「写全默认」两个使用点才会算出同一个实参键、同一个实例、同一份布局。
+    ///
+    /// 只改**形状**不改**值**: 折不出数就保持折不出, 绝不猜一个数交下游。
+    /// 任一环节不成立即 `None` (调用方维持既有形状):
+    /// - 找不到类体 / 成员不是 `static` 带初值的 `MemberVar`;
+    /// - 初值是算式、字面量、`sizeof` 等 (不是具名常量);
+    /// - 所属类的包围作用域**本身是个类** (前缀是外层类而非命名空间时, 枚举量的
+    ///   可见性规则是 [basic.scope.class] 那一套, 这里没有足够信息写出确定的限定名)。
+    fn member_const_written_name(
+        &self,
+        class: &str,
+        args: &[MangleType],
+        member: &str,
+        depth: u32,
+    ) -> Option<MangleType> {
+        if depth >= MAX_FOLD_DEPTH {
+            return None;
+        }
+        let canon = self.canonical_name(class);
+        let canon = canon.as_str();
+        let (decl, params, bound) = self.matched_class_body(canon, args);
+        let c = match decl {
+            CppDecl::Class(c) => c,
+            _ => return None,
+        };
+        let c = if params.is_empty() {
+            c
+        } else {
+            substitute_class_consts(&c, &params, &bound)
+        };
+        let init = c.members.iter().find_map(|m| match m {
+            CppDecl::MemberVar {
+                name,
+                is_static: true,
+                init: Some(i),
+                ..
+            } if name == member => Some(i.clone()),
+            _ => None,
+        })?;
+        let (qual, last) = match &init {
+            CppExpr::Ident(v) if !v.is_empty() => (String::new(), v.clone()),
+            CppExpr::QualifiedAccess(parts, last) if !last.is_empty() => (
+                parts
+                    .iter()
+                    .filter(|p| !p.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("::"),
+                last.clone(),
+            ),
+            _ => return None,
+        };
+        // 所属类的包围作用域 (`wi::int_traits` -> `wi`; `int_traits` -> 全局)。
+        let scope = match canon.rfind("::") {
+            Some(i) => &canon[..i],
+            None => "",
+        };
+        if !scope.is_empty()
+            && (self.plain_classes.contains_key(scope)
+                || self
+                    .templates
+                    .iter()
+                    .any(|t| t.name == scope || t.name == short_name(scope)))
+        {
+            return None;
+        }
+        let full = if qual.is_empty() {
+            scope.to_string()
+        } else if scope.is_empty() {
+            qual
+        } else {
+            format!("{scope}::{qual}")
+        };
+        if ntf_trace_on() {
+            eprintln!(
+                "[ntf] member_const_written_name {}::{} 初值具名为 -> Class(\"{}{}\")",
+                canon, member, full, if full.is_empty() { "" } else { "::" }
+            );
+        }
+        // 目标形状**只有一个选择**: 使用点手写 `pct<int, wi::VAR>` 时 parser 给的实参节点
+        // 就是 `Class("wi::VAR")` (`-dump-ast` 实测), 折叠产物必须与它**逐字段同一**,
+        // 否则「省略默认」与「写全默认」两个使用点会算出两份实参键、两个实例类名、
+        // 两份布局 —— [temp.type]/1 要求的正是同一个类只有一个实体。
+        Some(MangleType::Class(if full.is_empty() {
+            last
+        } else {
+            format!("{full}::{last}")
+        }))
+    }
+
+    /// D208: `X` 是否**确定不是**一个类型名 (类 / 类模板 / typedef-using 别名都不是)。
+    ///
+    /// 只有在这条成立时 `X::m` 才可能是个**限定值名** (`X` 是命名空间), 折叠才敢改写
+    /// 成 `Class("X::m")`。`X` 是类时 `X::m` 优先是依赖类型名 (`typename X::type`),
+    /// 那是别名展开的入口, 塌成一个 `Class` 会让下游再也展不开 ([temp.dep.type]/7)。
+    /// 查不到 = 不能确定它不是类型 -> 返回 `false` (不改写), 与改前逐字节一致。
+    fn qualifier_is_not_a_type(&self, name: &str) -> bool {
+        if name.is_empty() || name.contains(' ') {
+            return false;
+        }
+        let short = short_name(name);
+        let known = |n: &str| {
+            self.plain_classes.contains_key(n)
+                || self.templates.iter().any(|t| t.name == n)
+                || self.type_aliases.contains_key(n)
+                || self.fwd_class_templates.contains_key(n)
+        };
+        !(known(name) || known(short))
+    }
+
+    /// D208: 一个**具名常量 / 具名类型**实参的「书写名键」: `ns::NAME` -> `ns_NAME`,
+    /// 裸名 `NAME` -> `NAME`。口径与 [`parse_pattern_arg`] 给 [`PatternArg::Concrete`]
+    /// 记的键 (`s.replace("::", "_")`, 且 D204 的 [`normalize_written_arg_text`] 已把
+    /// token 拼接留下的空白去掉) **逐字一致**, 因此偏特化模式里手写的限定名可以与
+    /// 「默认实参折叠后的具名常量」按声明身份比对。
+    fn written_const_key(&self, ty: &MangleType) -> Option<String> {
+        match ty {
+            MangleType::TplMember {
+                name,
+                args,
+                member,
+                member_args,
+            } if args.is_empty() && member_args.is_empty() && !name.is_empty() && !member.is_empty() =>
+            {
+                Some(format!(
+                    "{}_{}",
+                    name.replace("::", "_"),
+                    member.replace("::", "_")
+                ))
+            },
+            MangleType::Class(n) => {
+                let norm = normalize_written_arg_text(n);
+                if norm.is_empty() || norm.contains(' ') {
+                    None
+                } else {
+                    Some(norm.replace("::", "_"))
+                }
             },
             _ => None,
         }
@@ -3014,6 +3500,26 @@ impl TemplateRegistry {
                     if let Some(v) = self.class_member_constant(name, &inner, member, depth) {
                         return MangleType::NonType(v);
                     }
+                    if args.is_empty() {
+                        // D208: **无实参**的 `X::m` 形态是 parser 给「限定名常量」的写法
+                        // (`template<…, wi::pt = wi::VAR>` 的默认、以及 `int_traits<T>::…`
+                        // 折出来的那一份)。若 `X` 根本不是类型 (类 / 类模板 / 别名都不在),
+                        // 它就只能是个**命名空间**, 于是这个节点与使用点手写的
+                        // `Class("X::m")` 是同一个常量的两种书写 —— 统一成后者那一形,
+                        // 「省略默认」与「写全默认」才是同一个类 ([temp.type]/1)。
+                        // `X` 是类时**绝不动**: `typename X::type` 是依赖**类型**名
+                        // ([temp.dep.type]/7), 塌成 `Class` 会绕过别名展开。
+                        if self.qualifier_is_not_a_type(name) {
+                            let q = normalize_written_arg_text(name);
+                            if !q.contains(' ') {
+                                return MangleType::Class(format!("{q}::{member}"));
+                            }
+                        }
+                    } else if let Some(c) =
+                        self.member_const_written_name(name, &inner, member, depth)
+                    {
+                        return c;
+                    }
                 }
                 MangleType::TplMember {
                     name: name.clone(),
@@ -3059,25 +3565,38 @@ impl TemplateRegistry {
             // 分支上下文无关, `vec<int, CAP>` 里的 `CAP` 不当场是字面量就整体
             // 进类型分支编成 `Class("CAP")`; 当它绑到模板的非类型形参时其实
             // 是编译期常量的名字。无歧义时还原成值, 否则保留 `Class` 形态。
-            MangleType::Class(n) => match self.resolve_bare_nttp_name(n) {
-                Some(v) => MangleType::NonType(v),
-                // D204 ([temp.type]/1: 「同一个特化」的判据是**补全后的实参表**, 而一个
-                // 类类型实参的身份是那个类, 不是它的书写方式): 把裸名实参归一到它唯一的
-                // 命名空间限定名。真源是 `type_name_prefixes` (命名空间作用域的类 /
-                // typedef / using 名, 由 `index_plain_class` / `index_type_alias` 记下),
-                // 归一规则与 `canonical_name` 对**模板名**做的事逐字同构, 也只有那一条
-                // 规则能成立时才动手: 前缀不止一个、名字是模板形参 (依赖名)、名字本来就
-                // 写成了限定形 —— 一律原样保留。
-                //
-                // 不做这一步的后果不是报错而是**同一个类两个实体**: 特化在 `namespace ns`
-                // 内声明成 `tr<X>` (登记 `specific_args=[Class("X")]`), 类外定义与使用点
-                // 在 ns 外只能写 `ns::tr<ns::X>` (`[Class("ns::X")]`), 两个 `type_key`
-                // 不同 ⇒ 特化匹配落空 (`unknown class 'ns::tr<ns :: X>'`) 且实例名
-                // (`__dcc_template_tr_X` vs `__dcc_template_tr_ns_X`) 各算一份布局。
-                None => match self.canonical_type_arg_name(n) {
-                    Some(c) => MangleType::Class(c),
-                    None => ty.clone(),
-                },
+            MangleType::Class(n) => {
+                // D208: parser 的 token 拼接会把 `wi :: VAR` 这种书写带进 `Class` 名里
+                // (D204 只归一了**特化声明**那一侧)。同一个名字的两种拼写必须是同一个
+                // 键, 否则「同一个类」在这里裂成两份实体。归一后仍含空白的
+                // (`unsigned int` / 依赖名) 一律不动, 与 D204 的 `normalize_written_arg_text`
+                // 同一判据。
+                let norm = normalize_written_arg_text(n);
+                let n: &str = if !norm.is_empty() && !norm.contains(' ') && &norm != n {
+                    &norm
+                } else {
+                    n.as_str()
+                };
+                match self.resolve_bare_nttp_name(n) {
+                    Some(v) => MangleType::NonType(v),
+                    // D204 ([temp.type]/1: 「同一个特化」的判据是**补全后的实参表**, 而一个
+                    // 类类型实参的身份是那个类, 不是它的书写方式): 把裸名实参归一到它唯一的
+                    // 命名空间限定名。真源是 `type_name_prefixes` (命名空间作用域的类 /
+                    // typedef / using 名, 由 `index_plain_class` / `index_type_alias` 记下),
+                    // 归一规则与 `canonical_name` 对**模板名**做的事逐字同构, 也只有那一条
+                    // 规则能成立时才动手: 前缀不止一个、名字是模板形参 (依赖名)、名字本来就
+                    // 写成了限定形 —— 一律原样保留。
+                    //
+                    // 不做这一步的后果不是报错而是**同一个类两个实体**: 特化在 `namespace ns`
+                    // 内声明成 `tr<X>` (登记 `specific_args=[Class("X")]`), 类外定义与使用点
+                    // 在 ns 外只能写 `ns::tr<ns::X>` (`[Class("ns::X")]`), 两个 `type_key`
+                    // 不同 ⇒ 特化匹配落空 (`unknown class 'ns::tr<ns :: X>'`) 且实例名
+                    // (`__dcc_template_tr_X` vs `__dcc_template_tr_ns_X`) 各算一份布局。
+                    None => match self.canonical_type_arg_name(n) {
+                        Some(c) => MangleType::Class(c),
+                        None => ty.clone(),
+                    },
+                }
             },
             other => other.clone(),
         }
@@ -3095,6 +3614,15 @@ impl TemplateRegistry {
     /// `STATICALLY_ALLOCATED_RANGES` (`static const int`) 即走这条路: 它是
     /// 非类型实参 (需折叠成值), 而 `location_range` 是类型实参 (保持 `Class`)。
     fn resolve_bare_nttp_name(&self, name: &str) -> Option<i64> {
+        // D208: 本函数的名字就是它的适用域 —— **裸名**。限定名 (`wi::VAR`) 的作用域
+        // 已经写在名字里, 而下面这张表是「跨所有普通类找同名常量」的口径: 用它回答
+        // 限定名会把**别的类**里同名常量的值安到 `wi::VAR` 头上 (静默错值)。
+        // D208 的具名常量折叠恰恰会产出 `Class("wi::VAR")` 这一形 (与使用点手写同构),
+        // 所以这条护栏从「防御」升格为「必需」。限定名的正确取值路径是
+        // `class_member_constant` (按 `X::m` 的 X 找那个类), 找不到就保持名字身份。
+        if name.contains("::") {
+            return None;
+        }
         let short = short_name(name);
         // 是类型 / 模板 / 别名 → 这是类型实参, 不折叠。
         if self.plain_classes.contains_key(name) || self.plain_classes.contains_key(short) {
@@ -5182,6 +5710,185 @@ mod tests {
             reg.fill_default_args_for_matching("Pack", &[MangleType::Int]),
             vec![MangleType::Int],
             "变参包模板不得按下标补默认"
+        );
+    }
+
+    // ===== D208: 默认**非类型**实参折成常量身份后再参与偏特化匹配 =====
+    //
+    // 站点 (逐字形状): `gcc/poly-int.h:65`
+    //   template<typename T, wi::precision_type = wi::int_traits<T>::precision_type>
+    //   struct poly_coeff_traits;               // 主模板**只有前置声明**
+    //   template<typename T> struct poly_coeff_traits<T, wi::FLEXIBLE_PRECISION> {…};
+    // 夹具: /tmp/t28c.cpp (主模板带体) / /tmp/t28a.cpp (只有前置声明) / /tmp/t27h.cpp
+    // (嵌套访问) —— 修前 g++ 7 而 dcc 静默 1 (取主模板) 或逐次不同的随机退出码。
+
+    /// 从源码走**真实注册表构造** (`parser -> native::collect_templates`), 不手搓 AST:
+    /// D208 的三条根因 (默认式折叠 / 模式文本 token 空白 / 只有前置声明的主模板元数)
+    /// 全都是「书写 → 注册 → 匹配」这条链上的, 手搓 AST 的替身证不了书写态。
+    fn d208_reg(src: &str) -> TemplateRegistry {
+        let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "unit.cpp");
+        let decls = p.parse_top_level().expect("D208 夹具必须 parse 通过");
+        crate::cpp::native::collect_templates(&decls)
+    }
+
+    fn d208_keys(v: &[MangleType]) -> Vec<String> {
+        v.iter().map(type_key).collect()
+    }
+
+    /// 根因 1+2: 主模板**带体**时, 依赖默认式 `int_traits<T>::precision_type` 必须折成
+    /// 「与使用点手写 `wi::VAR` 同构」的常量节点, 偏特化才会被选中 ([temp.arg.nontype]
+    /// 折出的是常量身份, [temp.class.spec]/4 比的是同一份归一实参表)。
+    #[test]
+    fn d208_dependent_nontype_default_selects_the_partial_specialization() {
+        let src = "\
+namespace wi { enum pt { CONST, VAR }; template<typename T> struct int_traits { static const enum pt precision_type = VAR; }; }
+template<typename T, wi::pt = wi::int_traits<T>::precision_type> struct pct { static const int rank = 1; };
+template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
+";
+        let mut reg = d208_reg(src);
+        // 归一化必须补齐到完整元数, 且第二段是**具名常量**节点 (不是未折的子式)
+        let norm = reg.normalize_template_id("pct", &[MangleType::Int]);
+        assert_eq!(norm.len(), 2, "省略的默认实参必须补齐: {norm:?}");
+        assert_eq!(
+            d208_keys(&norm),
+            vec!["int".to_string(), "wi_VAR".to_string()],
+            "默认实参必须折成 `wi::VAR` 的书写身份 (实测折前是 tm_int_traits_int_precision_type)"
+        );
+        // 身份同源: 省略式与写全式必须是**同一份实参表** -> 同一个实例名 ([temp.type]/1)
+        let written = reg
+            .written_spec_args("pct", "int, wi::VAR")
+            .expect("写全默认实参的书写必须能解析");
+        assert_eq!(
+            d208_keys(&norm),
+            d208_keys(&written),
+            "`pct<int>` 与 `pct<int, wi::VAR>` 必须是同一个特化"
+        );
+        // 选中偏特化 (rank=7) 而不是主模板 (rank=1) —— 静默取主模板就是本墙的病灶
+        for args in [norm.as_slice(), written.as_slice()] {
+            let inst = reg
+                .instantiate_class("pct", args)
+                .expect("pct<int> 必须实例化");
+            let CppDecl::Class(c) = &inst else {
+                panic!("not a class: {inst:?}");
+            };
+            let rank = c
+                .members
+                .iter()
+                .find_map(|m| match m {
+                    CppDecl::MemberVar { name, init, .. } if name == "rank" => init.clone(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("实例类体里必须有 rank: {:?}", c.members));
+            assert_eq!(rank, CppExpr::IntLit(7), "必须选中偏特化体 (rank=7)");
+        }
+    }
+
+    /// 根因 3: 主模板**只有前置声明** (D101 自指占位分支从不 `register`) 时, 元数归一
+    /// 不能整段跳过 —— 从 `fwd_class_templates` 同一真源合成签名。
+    #[test]
+    fn d208_forward_declared_only_primary_still_normalizes_arity() {
+        let src = "\
+namespace wi { enum pt { CONST, VAR }; template<typename T> struct int_traits { static const enum pt precision_type = VAR; }; }
+template<typename T, wi::pt = wi::int_traits<T>::precision_type> struct pct;
+template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
+";
+        let mut reg = d208_reg(src);
+        assert!(
+            reg.find("pct").is_none(),
+            "前置声明的主模板按 D101 从不 register (本夹具的前提)"
+        );
+        let norm = reg.normalize_template_id("pct", &[MangleType::Int]);
+        assert_eq!(
+            d208_keys(&norm),
+            vec!["int".to_string(), "wi_VAR".to_string()],
+            "只有前置声明也必须补齐到完整元数 (修前这里是单段 [int])"
+        );
+        let inst = reg
+            .instantiate_class("pct", &norm)
+            .expect("偏特化体必须实例化出来 (修前是 None -> undeclared tpl static access)");
+        let CppDecl::Class(c) = &inst else {
+            panic!("not a class");
+        };
+        assert!(
+            c.members.iter().any(|m| matches!(m, CppDecl::MemberVar { name, .. } if name == "rank")),
+            "偏特化体 (rank) 必须被选中, 实得 {:?}",
+            c.members
+        );
+        // 根因 5: 实例类名查询路径与补齐同源 (少一段就查不到已登记的实例)
+        let elided = reg.instance_class_name("pct", &[MangleType::Int]);
+        let full = reg.instance_class_name("pct", &norm.clone());
+        assert!(elided.is_some(), "`pct<int>` 的实例名必须查得到 (少一段就是 undeclared tpl static access)");
+        assert_eq!(elided, full, "省略式与写全式必须落到同一个实例类名 (一个类只有一个实体)");
+    }
+
+    /// 根因 2 的单点钉固: parser 的 token 拼接让模式段带空白 (`wi :: VAR`), 结构化
+    /// 解析必须仍然成得出 —— 否则整条偏特化退回旧文本通道, 永不匹配。
+    #[test]
+    fn d208_pattern_text_with_token_spaces_still_parses_structurally() {
+        let src = "\
+namespace wi { enum pt { CONST, VAR }; }
+template<typename T, wi::pt = wi::VAR> struct pct;
+template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
+";
+        let reg = d208_reg(src);
+        let p = reg
+            .partials
+            .iter()
+            .find(|p| p.name.ends_with("pct") || p.name == "pct")
+            .expect("偏特化必须登记");
+        assert_eq!(
+            p.patterns.as_deref(),
+            Some(&[PatternArg::Formal("T".to_string()), PatternArg::Concrete("wi_VAR".to_string())][..]),
+            "带 token 空白的模式段 (`wi :: VAR`) 必须归一成结构化模式, 实得 {:?}",
+            p.patterns
+        );
+    }
+
+    /// 守零静默错值: 默认式折不出常量身份时**不许**凑出一个值、也不许让模式被
+    /// 放宽成通配。少一段 -> 段数不符 -> 不匹配, 交回上游既有硬错路径。
+    #[test]
+    fn d208_unfoldable_default_never_fabricates_a_value() {
+        let src = "\
+template<typename T, int = Unknown::thing> struct zed { static const int rank = 1; };
+template<typename T> struct zed<T, 3> { static const int rank = 7; };
+";
+        let mut reg = d208_reg(src);
+        let norm = reg.normalize_template_id("zed", &[MangleType::Int]);
+        assert_eq!(norm.len(), 2, "默认式存在就该补齐到完整元数");
+        assert!(
+            !matches!(norm[1], MangleType::NonType(_)),
+            "折不出来的默认绝不能伪造成一个整数: {:?}",
+            norm[1]
+        );
+        // 折叠身份不成立 -> 偏特化不被静默选中; 主模板 (rank=1) 也不许冒充特化体
+        assert_ne!(
+            d208_keys(&norm),
+            vec!["int".to_string(), "n3".to_string()],
+            "`zed<int,3>` 才是那个特化; 未折叠的默认不许与它同键"
+        );
+    }
+
+    /// 归一化的三条下游必须**同源** (key / 特化匹配 / 实例类名), 而 `default_at` 是
+    /// 唯一的默认式真源: 同一份形参表 + 同一份实参 -> 同一个补齐结果 (幂等),
+    /// 否则「补齐一次算一个名字、再补齐一次算另一个名字」就是两份布局各算一遍。
+    #[test]
+    fn d208_normalization_is_idempotent_and_shared_by_key_and_name() {
+        let src = "\
+namespace wi { enum pt { CONST, VAR }; template<typename T> struct int_traits { static const enum pt precision_type = VAR; }; }
+template<typename T, wi::pt = wi::int_traits<T>::precision_type> struct pct { static const int rank = 1; };
+template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
+";
+        let mut reg = d208_reg(src);
+        let one = reg.normalize_template_id("pct", &[MangleType::Int]);
+        let two = reg.normalize_template_id("pct", &one.clone());
+        assert_eq!(d208_keys(&one), d208_keys(&two), "归一化必须幂等");
+        let k1 = TemplateRegistry::key_for("pct", &one);
+        let k2 = TemplateRegistry::key_for("pct", &two);
+        assert_eq!(k1, k2, "实例 key 必须由同一份归一实参表算出");
+        assert_eq!(
+            instantiated_class_name("pct", &one),
+            instantiated_class_name("pct", &two),
+            "实例类名必须由同一份归一实参表算出"
         );
     }
 }
