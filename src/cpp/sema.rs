@@ -4071,24 +4071,19 @@ impl Sema {
                 bound = to;
             }
             let (begin_expr, end_expr) = match bound {
-                CxxType::Array(_, Some(n)) => {
-                    // `__range` 是 `decltype(auto)` 绑数组左值的结果 = `T (&)[N]`,
-                    // 下标前必须先解引用回数组本体 ([stmt.for]/1.2: 数组情形
-                    // `__range` 就是 `T (&)[N]`), 否则 lower 报
-                    // `multi-index on non-array/pointer`。
-                    let arr = CppExpr::UnaryOp(UnaryOpKind::Deref, Box::new(CppExpr::Ident(range_name.clone())));
-                    let first = CppExpr::AddrOf(Box::new(CppExpr::MultiIndex(
-                        Box::new(arr),
-                        vec![CppExpr::IntLit(0)],
-                    )));
-                    (
-                        first.clone(),
-                        CppExpr::BinOp(
-                            BinOpKind::Add,
-                            Box::new(first),
-                            Box::new(CppExpr::IntLit(*n as i64)),
-                        ),
-                    )
+                CxxType::Array(_, Some(_)) => {
+                    // [stmt.for]/1.2 的数组情形**尚未**正确落地:
+                    //   * `&__range[0]` 形态 → `multi-index on non-array/pointer`
+                    //     (`__range` 是 `T (&)[N]`, 下标落在引用上);
+                    //   * `__range + 0` / `__range + N` 形态能编过, 但产出的循环**不终止**
+                    //     (实测 `/tmp/rf3.cpp` 挂死: `__begin`/`__end` 的加法落到了
+                    //     `T (*)[N]` 而非 `T *`, 步进量与比较对象都不是元素指针)。
+                    // 宁可在**这里**干净拒绝, 也不发一个会静默死循环的程序 —— 台账红线
+                    // 「守零静默错值」。见 task #24。
+                    return Err(
+                        "range-based for over a C array: begin/end lowering not implemented (task #24)"
+                            .to_string(),
+                    );
                 },
                 other => {
                     let cls = match other {
