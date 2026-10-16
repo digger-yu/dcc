@@ -297,18 +297,28 @@ pub enum MangleType {
         name: String,
         args: Vec<MangleType>,
     },
-    /// 类型语境的模板类 typedef 成员引用 `Tpl<Args>::member[<MA>]`
-    /// (如 std::underlying_type<E>::type / std::conditional<C,T,F>::type).
-    /// 成员必须是模板类内的 typedef; lower 阶段展开为实例类中该
-    /// typedef 形参替换后的真实类型 (见 Lower::inst_typedefs).
-    /// D169: 成员本身可以是**成员别名模板** (libstdc++ `__conditional<C>::
-    /// template type<I,E>`), 此时 `member_args` 携带成员实参表 (书写序,
-    /// 与成员模板 `param_names` 按位配对); 普通成员恒为空, 不改变旧语义。
+    /// 限定类型 id (`[typename] A<B>::[template] C<D>::…::m`) —— **一条链**, 不是三元组。
+    ///
+    /// D212: 这个节点原先是扁平的三槽模型 (`name` + `member` + `member_args`), 于是
+    /// 「两个 template-id 段」的写法根本无处安放: GCC `gcc/poly-int.h:461-463` 的
+    /// `(typename poly_coeff_traits<C>::template init_cast<Cs>::type (cs))...` 与
+    /// `gcc/wide-int.h` 的 `wi::int_traits<…>::precision_type` 一系都是 **≥3 段**的
+    /// 限定类型 id, 而 [basic.types]/[time.spec.nontype] 的 qualified-type-id 语法本身
+    /// 是**递归**的 (`nested-name-specifier type-name`), 没有深度上界。
+    ///
+    /// 现在的模型与文法同形: `name`/`args` 是**头段** (它同时是实例化键 —— 注册表按
+    /// `(模板名, 实参表)` 缓存实例, 见 `TemplateRegistry::key_for`, 所以头段必须单列),
+    /// `tail` 是其后的**全部**限定链接, 由外到内, 每个链接自己可以带实参表
+    /// (`init_cast<Cs>` 带, `type` 不带)。`tail.len() >= 1` 是构造不变量: 只有一段
+    /// 的写法不是成员访问, 那是 `Template` / `Class`。
+    ///
+    /// 成员必须是实例类里的 typedef / 成员别名模板 / 嵌套类 / 成员类模板;
+    /// 解析一律走 `TemplateRegistry::resolve_type_chain` 这**一座**真源
+    /// (逐链接下钻已实例化的类体), 不存在第二份展开算法。
     TplMember {
         name: String,
         args: Vec<MangleType>,
-        member: String,
-        member_args: Vec<MangleType>,
+        tail: Vec<TplSegment>,
     },
     /// M30.1: 非类型模板实参 (`conditional<false, T, F>` 的 `false`,
     /// `arr<int, 16>` 的 `16`). 编译期常量，不作为 C 类型出现;
@@ -331,6 +341,36 @@ pub enum MangleType {
     /// 只能是**类型**的表达式 (如取地址、函数调用) 不进这里 —— 那不是合法的
     /// 非类型实参, 保留解析期硬错。
     NtExpr(NtOp, Vec<MangleType>),
+}
+
+/// D212: 限定类型 id 链上的**一个链接** —— `[template] name [<args>]`。
+///
+/// `args` 为空表示这一链接不是 template-id, 只是一个普通成员名 ([temp.names]/1);
+/// 非空时它是成员别名模板 / 成员类模板 (`init_cast<Cs>`)。链的语义 (取哪一层作用域、
+/// 何时要求实参表) 由 `TemplateRegistry::resolve_type_chain` 逐链接解释, 本结构只负责
+/// **把书写形式无损地留住** —— 深度没有上界, 这正是 D212 要闭合的那一位。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TplSegment {
+    pub name: String,
+    pub args: Vec<MangleType>,
+}
+
+impl TplSegment {
+    /// 普通成员链接 (`::type` / `::inner`)
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            args: Vec::new(),
+        }
+    }
+
+    /// template-id 链接 (`::init_cast<Cs>`)
+    pub fn with_args(name: impl Into<String>, args: Vec<MangleType>) -> Self {
+        Self {
+            name: name.into(),
+            args,
+        }
+    }
 }
 
 /// [`MangleType::NtExpr`] 的运算符。枚举而不是文本: 两个实例是否同一表达式
@@ -467,6 +507,60 @@ impl MangleType {
         Self::Reference { to_cv, to }
     }
 
+    /// D212: 构造限定类型 id 链。**唯一**的 `TplMember` 构造入口 —— 由它保证
+    /// `tail` 非空这条构造不变量 (只有一段的名字不是成员访问, 那是 `Template`/`Class`)。
+    pub fn tpl_chain(name: impl Into<String>, args: Vec<MangleType>, tail: Vec<TplSegment>) -> Self {
+        debug_assert!(!tail.is_empty(), "TplMember 的链尾至少有一个链接");
+        Self::TplMember {
+            name: name.into(),
+            args,
+            tail,
+        }
+    }
+
+    /// D212: 两段形态 `name<args>::link` 的简写 (既有构造点的主流形状)。
+    pub fn tpl_member(name: impl Into<String>, args: Vec<MangleType>, link: TplSegment) -> Self {
+        Self::tpl_chain(name, args, vec![link])
+    }
+
+    /// D212: 把已有链的最后一段之后再接一段 (解析器逐链接延长链时用)。
+    pub fn tpl_push(self, link: TplSegment) -> Self {
+        match self {
+            Self::TplMember { name, args, mut tail } => {
+                tail.push(link);
+                Self::TplMember { name, args, tail }
+            },
+            other => other,
+        }
+    }
+
+    /// D212: 以 `Option` 形态一次取出整条链 (头名 / 头实参表 / 全部后续链接)。
+    /// 所有需要「看链上任何一段」的消费者都从这里取, 避免各写一份解构。
+    pub fn as_tpl_chain(&self) -> Option<(&String, &Vec<MangleType>, &[TplSegment])> {
+        match self {
+            Self::TplMember { name, args, tail } => Some((name, args, tail.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// D212: 链尾链接 (最内层的那个名字), 即旧模型的 `member`。空链 (不该存在, 由
+    /// [`Self::tpl_chain`] 的断言挡住) 返回 `None`。
+    pub fn tpl_link(&self) -> Option<&TplSegment> {
+        self.as_tpl_chain().and_then(|(_, _, tail)| tail.last())
+    }
+
+    /// D212: 链上**所有**实参表 (头段 + 每个链接) 的按书写序拼接。
+    /// 依赖性判定 / 名字 key / 折叠都必须按这个口径走, 否则「第 3 段以后」的实参
+    /// 会像 D212 之前那样在类型层隐身 —— 那是静默错值的形状。
+    pub fn tpl_all_args(&self) -> Option<Vec<&MangleType>> {
+        let (_, args, tail) = self.as_tpl_chain()?;
+        let mut out: Vec<&MangleType> = args.iter().collect();
+        for s in tail {
+            out.extend(s.args.iter());
+        }
+        Some(out)
+    }
+
     /// 写出 Itanium 类型编码 (不含 <len> 前缀)
     pub fn encode(&self, out: &mut String) {
         match self {
@@ -555,27 +649,32 @@ impl MangleType {
                 }
                 out.push('E');
             },
-            Self::TplMember {
-                name,
-                args,
-                member,
-                member_args,
-            } => {
-                out.push_str(&format!("N{}{}I", name.len(), name));
-                for a in args {
-                    a.encode(out);
-                }
-                out.push('E');
-                // D169: 成员是成员模板时, 成员实参表编进它自己的 template-id
-                // (Itanium nested-name 文法: `I margs E` 紧贴 member)。
-                if !member_args.is_empty() {
+            Self::TplMember { name, args, tail } => {
+                // 头段: `<len><name>` 前缀 `N`, 带实参时是 template-id (`I..E`)。
+                out.push_str(&format!("N{}{}", name.len(), name));
+                if !args.is_empty() {
                     out.push('I');
-                    for a in member_args {
+                    for a in args {
                         a.encode(out);
                     }
                     out.push('E');
                 }
-                out.push_str(&format!("{}{}", member.len(), member));
+                // D212: 其余链接**逐段**同形编码 —— 旧的三槽模型只能编码
+                // 「头 + 末段」, 中间段 (`traits<int>::init_cast<long>::type` 的
+                // `init_cast<long>`) 在名字里根本不存在, 于是两个不同深度的链可以
+                // 修饰出同一个符号。文法仍是 [mangle.type] 的
+                // `<nested-name> ::= N <each: <unqualified-name> [<template-args>]> > E`。
+                // 实参表紧贴**它自己的名字**之后书写, 与头段同一口径。
+                for s in tail {
+                    out.push_str(&format!("{}{}", s.name.len(), s.name));
+                    if !s.args.is_empty() {
+                        out.push('I');
+                        for a in &s.args {
+                            a.encode(out);
+                        }
+                        out.push('E');
+                    }
+                }
             },
             // M30.1: 非类型实参编码成整数字面量 (Li1E / LiN3E),
             // 与 GCC `int_const` 形式的 Itanium 编码一致.

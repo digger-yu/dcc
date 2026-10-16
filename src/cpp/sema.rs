@@ -3824,6 +3824,53 @@ impl Sema {
         None
     }
 
+    /// [expr.type.conv] 的**唯一**语义出口: 当一个调用的被调名解析出来是**类型**时,
+    ///   * 类类型 (含 typedef / 别名指向的类) → [`Self::build_class_temporary`],
+    ///     即与源码直接写 `S(args)` **完全同一条**构造路径 (实参→构造器的选择、
+    ///     函数级临时槽的发射都在那里, 没有第二份实现);
+    ///   * 标量类型 → D60 既有的 `HirExprKind::Cast`, 零实参是值初始化 (`T()` → 0);
+    ///   * 标量 + 多于一个实参 → 非法程序, 如实报错 (绝不静默取第一个)。
+    ///
+    /// 为什么必须只有一个函数: 同一件事此前在 `Call` 臂里写了**两遍**的判据
+    /// (裸名 `Ident` 一遍), 于是限定写法 `outer::l (v)` (`l` 是 `outer` 的 typedef
+    /// 成员, GCC `wide-int.h` / `poly-int.h` 的 `wi::precision_type (…)` 同款) 没有
+    /// 第二条, 只能报 `'l' is a type, not a value` (D212 的 G3)。名字消解由调用点
+    /// 负责 (那里才知道书写形态), **类型 → 值**这一步只此一份。
+    fn functional_cast_or_temporary(
+        &mut self,
+        ty: CxxType,
+        args: &[CppExpr],
+        display: &str,
+    ) -> Result<HirExprId, String> {
+        // 别名/typedef 指向**类**时 (`typedef generic_wide_int<wide_int_storage>
+        // wide_int;`, GCC `wide-int.h:343`), `wide_int (val, bound)` 是函数式
+        // **临时量构造**而不是标量 cast。
+        if let CxxType::Class(class_id) = ty {
+            return self.build_class_temporary(class_id.as_symbol(), args);
+        }
+        match args {
+            [] => {
+                // value-init 标量 → 0
+                Ok(self.add_expr(HirExprKind::IntLiteral(0), ty))
+            },
+            [a] => {
+                let e = self.build_expr(a)?;
+                Ok(self.add_expr(
+                    HirExprKind::Cast {
+                        expr: e,
+                        target: ty.clone(),
+                        kind: crate::cpp::hir::CastKind::Static,
+                    },
+                    ty,
+                ))
+            },
+            _ => Err(format!(
+                "functional cast '{}' expects 0 or 1 argument",
+                display
+            )),
+        }
+    }
+
     /// 构造类临时对象 `T(args...)`:
     /// 为函数级临时量槽调用构造器, 并以逗号表达式将
     /// 临时量本身作为结果值 (与 `T t(args); t` 的局部构造形式同构).
@@ -4597,6 +4644,30 @@ impl Sema {
                     return Ok(ty);
                 }
                 Err(format!("unknown class type: {}", name))
+            },
+            // D212: **限定类型 id 链** (`[typename] A<B>::[template] C<D>::…::m`)。
+            // 这类依赖类型名在 AST 里的规范形态就是一条 `TplMember` 链, 它的含义是
+            // 「沿已实例化的类体逐链接取类型」, 而不是某个叫 `inst::m` 的类。
+            // 解析真源只有一座 —— [`TemplateRegistry::resolve_type_chain`] ——
+            // native 展开器 (`replace_template_type`) 与这里问的是**同一个**问题,
+            // 因此「实例还没建」与「链上根本没有这个名字」在两条路上得到同一个答案。
+            // 取到目标后**回到本函数**继续转换: 目标自身可能又是限定名 / 模板引用
+            // (链式别名), 由同一个臂再走一次。
+            MangleType::TplMember { name, args, tail } => {
+                // D203 同一口径: 头段实参表先归一 (折叠依赖常量子式 + 补齐省略的
+                // 默认实参), 归一后的 key 才与实例化时登记的实体一致。
+                let norm = self.templates.normalize_template_id(name, args);
+                if let Some(target) = self.templates.resolve_type_chain(name, &norm, tail) {
+                    return self.convert_type(&target);
+                }
+                // 折不动 = 这条链在本 TU 的注册表里解释不出来。如实点名**整条链**
+                // (旧写法没有这一臂, 症状是 `unsupported type: TplMember {…}` 这种
+                // 结构体 dump; 更坏的是更早的站点会把链猜成 `Class("实例::成员")`,
+                // 于是一个从未存在的类名被当作类型继续走)。
+                Err(format!(
+                    "cannot resolve qualified type-id '{}'",
+                    crate::cpp::template::mangle_type_to_text(mt)
+                ))
             },
             other => Err(format!("unsupported type: {:?}", other)),
         }
@@ -5842,45 +5913,32 @@ impl Sema {
                     // = location_t(1342177280)<<31;` 卡在这。仅对已知类型名生效
                     // (未知裸名 convert_type 仍 Err, 不干扰下方重载解析)。
                     if let Ok(ty) = self.convert_type(&MangleType::Class(name.clone())) {
-                        // 别名/typedef 指向**类**时 (`typedef generic_wide_int
-                        // <wide_int_storage> wide_int;`, GCC `wide-int.h:343`),
-                        // `wide_int (val, bound)` 是 [expr.type.conv]/2 的函数式**临时量
-                        // 构造**, 不是标量 cast。走与 `S(args...)` 完全同一条
-                        // `build_class_temporary` (实参→构造器的选择、临时槽的发射都在那里),
-                        // 于是「直接写类名」与「写它的别名」两种写法不可能各走一套语义。
-                        // 这正是 24 只 generator TU 与 23 只 gcc/cp TU 的共同首错:
-                        // `identifier '__dcc_template_generic_wide_int_wide_int_storage'
-                        // is not a value` (使用点是 `generic_wide_int::from`)。
-                        if let CxxType::Class(class_id) = ty {
-                            return self.build_class_temporary(class_id.as_symbol(), args);
-                        }
-                        return match args.as_slice() {
-                            [] => {
-                                // value-init 标量 → 0
-                                Ok(self.add_expr(HirExprKind::IntLiteral(0), ty))
-                            },
-                            [a] => {
-                                let e = self.build_expr(a)?;
-                                Ok(self.add_expr(
-                                    HirExprKind::Cast {
-                                        expr: e,
-                                        target: ty.clone(),
-                                        kind: crate::cpp::hir::CastKind::Static,
-                                    },
-                                    ty,
-                                ))
-                            },
-                            _ => Err(format!(
-                                "functional cast '{}' expects 0 or 1 argument",
-                                name
-                            )),
-                        };
+                        // D212: 「callee 是个类型」之后的全部语义收进唯一出口
+                        // [`Self::functional_cast_or_temporary`] —— 限定形 (`outer::l(v)`)
+                        // 与裸名形 (`l(v)`) 因此必然落在同一条路径上。
+                        return self.functional_cast_or_temporary(ty, args, name);
                     }
                 }
                 // `ns::T(args...)` / `Outer::Inner(args...)`: 限定形式的临时量构造
                 if let CppExpr::QualifiedAccess(path, name) = callee.as_ref() {
                     if let Some(class_sym) = self.resolve_qualified_class_symbol(path, name) {
                         return self.build_class_temporary(class_sym, args);
+                    }
+                    // D212 (G3): 限定名的**类型成员**同样是 [expr.type.conv]/2 的
+                    // 函数式转换 / 临时量构造: `struct outer { typedef long l; };`
+                    // 里的 `outer::l (v)` 此前一路走到 `build_expr(QualifiedAccess)`,
+                    // 只得到 `'l' is a type, not a value` —— 因为这条规则过去**只**写在
+                    // 上面的裸名分支里。这里问的是同一个真源
+                    // [`Self::resolve_nested_type_name`] (与 `convert_type` 的
+                    // `Class(限定名)` 臂同一个「类作用域里的类型名」判据), 拿到类型后
+                    // 交回同一个出口, 于是裸名与限定名两形不可能各得一套语义。
+                    if !path.is_empty() {
+                        if let Some(ty) =
+                            self.resolve_nested_type_name(path.join("::").as_str(), name)
+                        {
+                            let joined = format!("{}::{}", path.join("::"), name);
+                            return self.functional_cast_or_temporary(ty, args, &joined);
+                        }
                     }
                 }
                 // `Box<int>(3, 4)`: [expr.type.conv]/2 的 **template-id** 形式函数式
@@ -10831,19 +10889,17 @@ impl Sema {
                     Self::collect_type_names_shallow_first(a, out);
                 }
             },
-            MangleType::TplMember {
-                name,
-                args,
-                member_args,
-                ..
-            } => {
+            MangleType::TplMember { name, args, tail } => {
                 push(name);
                 for a in args {
                     Self::collect_type_names_shallow_first(a, out);
                 }
-                // D169: 成员实参表里的名字同样是收集对象。
-                for a in member_args {
-                    Self::collect_type_names_shallow_first(a, out);
+                // D212: 链上每一段的实参表里的名字同样是收集对象; 链接名本身
+                // (`init_cast` / `type`) 不是类型名, 不进收集表。
+                for l in tail {
+                    for a in &l.args {
+                        Self::collect_type_names_shallow_first(a, out);
+                    }
                 }
             },
             MangleType::Function { ret, params } => {
@@ -12644,13 +12700,13 @@ impl Sema {
         use crate::cpp::mangle::MangleType as Mt;
         match ty {
             Mt::Template { args, .. } => args.iter().any(Self::is_dependent_type),
-            // D169: 成员别名模板引用的依赖性也来自成员实参表
-            // (`__conditional<T>::template type<K, V>` 的 T/K/V)。
-            Mt::TplMember {
-                args, member_args, ..
-            } => args
-                .iter()
-                .chain(member_args.iter())
+            // D169/D212: 链上**每一段**的实参表都参与依赖性
+            // (`traits<T>::init_cast<U>::type` 的依赖性同时来自 T 与 U)。
+            // 单一口径 `tpl_all_args`, 不再各写一份「头 + 末段」的拼接。
+            Mt::TplMember { .. } => ty
+                .tpl_all_args()
+                .into_iter()
+                .flatten()
                 .any(Self::is_dependent_type),
             Mt::NtExpr(_, operands) => operands.iter().any(Self::is_dependent_type),
             Mt::VariadicPack(items) => items.iter().any(Self::is_dependent_type),

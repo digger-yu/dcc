@@ -1129,25 +1129,23 @@ fn template_arg_to_c(ty: &MangleType) -> String {
         MangleType::Ellipsis => "ellipsis".into(),
         MangleType::Auto => "auto".into(),
         MangleType::DecltypeAuto => "decltype_auto".into(),
-        MangleType::TplMember {
-            name,
-            args,
-            member,
-            member_args,
-        } => {
+        MangleType::TplMember { name, args, tail } => {
             let flat_name = name.replace("::", "_");
             let mut s = format!("tm_{}", flat_name);
             for a in args {
                 s.push('_');
                 s.push_str(&template_arg_to_c(a));
             }
-            s.push('_');
-            s.push_str(member);
-            // D169: 成员实参表参与名字序列化, 与 `template::type_key` 同一口径
-            // (不同成员实参必须得到不同名字, 否则静默碰撞)。
-            for a in member_args {
-                s.push_str("__");
-                s.push_str(&template_arg_to_c(a));
+            // D212: 链上**每个**链接都进名字序列化, 与 `template::type_key` 同一口径
+            // (段名 + 它自己的实参表)。旧写法只编码头段与末段, 中间段在名字里不存在,
+            // 于是深度不同的两条链可以塔成同一个 C 标识符 —— 静默碰撞。
+            for link in tail {
+                s.push('_');
+                s.push_str(&link.name);
+                for a in &link.args {
+                    s.push_str("__");
+                    s.push_str(&template_arg_to_c(a));
+                }
             }
             s
         },
@@ -1256,22 +1254,38 @@ impl Lower {
             // M30: TplMember 展开为实例类内 typedef 成员的形参替换后类型.
             // 实例化由 scan_decl_types 的 TplMember 分支提前触发; 若映射
             // 不存在 (模板未注册 / 引用先于扫描), 输出占位.
-            MangleType::TplMember {
-                name,
-                args,
-                member,
-                member_args,
-            } => {
-                // D169: 成员别名模板引用 (`::template type<I, E>`) 的展开发生在
-                // native 流水线的 `instance_typedef`, legacy C 输出路径没有带实参
-                // 表的 typedef 映射; 走到这里即维持既有占位行为。
-                if !member_args.is_empty() {
+            MangleType::TplMember { name, args, tail } => {
+                // D212: legacy C 输出路径按 `inst_typedefs` 这张**别名表**逐链接走。
+                // 表里只有 (实例 key → typedef 名 → 目标), 所以链接目标是类名时才能
+                // 继续下钻; 走不下去就把**卡住的那一段**写进占位注释里如实报出
+                // (旧实现只报「unresolved tpl-member」, 三段链与两段链的症状文本相同,
+                // 无法诊断)。带实参表的链接 (`::template type<I, E>`) 的展开发生在
+                // native 流水线的真源 `resolve_type_chain`, legacy 路径没有它。
+                if tail.iter().any(|l| !l.args.is_empty()) {
                     return "int /*D169 member-template alias*/".into();
                 }
-                let key = TemplateRegistry::key_for(name, args);
-                if let Some(tds) = self.inst_typedefs.get(&key) {
-                    if let Some((_, target)) = tds.iter().find(|(n, _)| n == member) {
+                let mut key = TemplateRegistry::key_for(name, args);
+                let mut link_names = tail.iter().map(|l| l.name.clone()).peekable();
+                while let Some(member) = link_names.next() {
+                    let Some(tds) = self.inst_typedefs.get(&key) else {
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                    };
+                    let Some((_, target)) = tds.iter().find(|(n, _)| *n == member) else {
+                        return format!("int /*M30 unresolved tpl-member: {}*/", member).into();
+                    };
+                    if link_names.peek().is_none() {
                         return self.mangle_to_c_ns(target);
+                    }
+                    // 还有后续链接: 目标必须是个类名才能继续 (下钻它的别名表)
+                    match target {
+                        MangleType::Class(n) => key = TemplateRegistry::key_for(n, &[]),
+                        other => {
+                            return format!(
+                                "int /*D212 chain through non-class: {:?}*/",
+                                other
+                            )
+                            .into();
+                        },
                     }
                 }
                 "int /*M30 unresolved tpl-member*/".into()
