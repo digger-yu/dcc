@@ -13305,12 +13305,32 @@ impl<'a> CppParser<'a> {
                 // 全部首错就是它。A/B 实测: 同一程序删掉这个 `__attribute__` 立刻通过
                 // (`/tmp/t36.cpp` 失败 vs `/tmp/t37.cpp` 通过)。
                 //
-                // `skip_attribute_specifier_seq` 自带「不是属性就什么都不做」的判定,
-                // 因此这里只在**真的消费了 token** 时才继续循环, 否则照旧 break:
-                // 循环的其余行为逐字不变 (零回归论证与 D54/M54 同形)。
-                let before = format!("{:?}", self.peek);
-                self.skip_attribute_specifier_seq();
-                if format!("{:?}", self.peek) != before {
+                // `skip_attribute_specifier_seq` 的判据是「IDENT 紧跟 LBRACE/LPAREN」,
+                // 对**任意** `ident (args)` 都成立, 所以不能在这里无条件调用 ——
+                // D68 的护栏 (`d68_non_attribute_ident_call_is_not_eaten`) 守的正是
+                // 「非属性 IDENT(args) 不得被前缀跳过吞掉」(实测吞掉后一条本该
+                // 硬错的声明被当成 FreeFn 静默接受)。这里只认**真正的属性关键字**
+                // 与 C++11 `[[...]]`, 其余一律照旧 break。
+                let attr_kw = match &self.peek {
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::Ident,
+                        text,
+                        ..
+                    })) => text == "__attribute__" || text == "__attribute",
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::LBracket,
+                        ..
+                    })) => matches!(
+                        self.peek_token_at(1),
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::LBracket,
+                            ..
+                        }))
+                    ),
+                    _ => false,
+                };
+                if attr_kw {
+                    self.skip_attribute_specifier_seq();
                     continue;
                 }
                 break;
