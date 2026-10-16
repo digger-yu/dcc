@@ -3406,6 +3406,25 @@ impl<'a> CppParser<'a> {
                     self.skip_to_next_toplevel();
                     // 捕获跳过区域的原文, 保存为 Opaque 声明
                     let text = self.capture_src_text(decl_start, self.lex.pos);
+                    // D210 工具: 降级成 Opaque 时, 真正的**原因**只存在于这里的 `e`,
+                    // 而下游只会看到 Opaque 原文 —— 实测 GCC 树的 25 只 TU 全都报同一句
+                    // `unsupported opaque declaration: <unsigned int N, typename C>`,
+                    // 那只是**外层模板头**, 真正的失败点在被吞掉的正文里, 现有仪器看不见
+                    // (台账任务 #23「lowering 遇第一个硬错即返回, 探针只能看见一堵墙」)。
+                    // `DCC_PARSE_TRACE=1` 时按顺序输出 `文件:行 | 原因 | 原文`, 一条消息
+                    // 就能把墙定位到具体构造, 不必再靠整文件二分。
+                    if std::env::var("DCC_PARSE_TRACE").is_ok() {
+                        let d = e.to_diag(&self.file);
+                        let short: String = text
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
+                            .replace('\n', "\\n");
+                        eprintln!(
+                            "[parse-recover {}:{}:{}] {} | {}",
+                            d.span.file, d.span.line, d.span.col, d.msg, short
+                        );
+                    }
                     if !text.trim().is_empty() {
                         decls.push(CppDecl::Opaque(text));
                     }
@@ -4702,8 +4721,24 @@ impl<'a> CppParser<'a> {
                             // 函数也不像变量, 整条降级成 Opaque。
                             // `A<int>::type x;` 这类「限定类型 + 变量名」的链尾是
                             // ident, 不满足这里的判据, 仍按类型跳过。
+                            //
+                            // D211: 同一条规则**以前只覆盖静态数据成员定义**那一种链尾
+                            // (`=` / `,` / `;`), 漏了函数形态 —— 而类模板的**类外析构定义**
+                            // `inline storage<N>::~storage ()` 正是函数形态: 游标越过
+                            // `V<T>` 与 `::` 后撞上 `~`, 循环 break 时 name_pos 落在 `~` 上,
+                            // 而 [`Self::qualified_chain_ends_with`] 要求 name_pos 是 Ident
+                            // ⇒ `is_name_ident` 为假 ⇒ 两个分类器都看不到那条链 ⇒
+                            // 「declaration form」⇒ 顶层容错把**整条析构定义**吞成 Opaque。
+                            // [class.dtor]/1 + [dcl.fct.def.general]/1: 链接尾部的 `~Name`
+                            // 只可能是声明符, 类型里不存在 `A::~B` 这种拼写, 所以停首段
+                            // 是**无条件安全**的; 与上面 D110 (链首是裸 Ident 时已经这么判)
+                            // 同一条谓词、同一个真源, 不新增第四条分流。
+                            // 实测挡住 25/26 只 generator TU 与几乎全部 gcc/cp、gcc/c TU:
+                            // GCC `gcc/wide-int.h:1573`
+                            // `template <int N> inline widest_int_storage<N>::~widest_int_storage ()`。
                             if matches!(self.peek_token_at(after), Some(CppTok::ColonColon(_)))
-                                && self.looks_like_out_of_class_var_def(j)
+                                && (self.looks_like_out_of_class_var_def(j)
+                                    || self.looks_like_out_of_class_def(j))
                             {
                                 break;
                             }
@@ -12009,6 +12044,19 @@ impl<'a> CppParser<'a> {
             CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(t)) => {
                 Some(MangleType::NtExpr(NtOp::Sizeof, vec![t.clone()]))
             },
+            // D209: [sizeof.pack] `sizeof...(Cs)` 在**模板实参位置** (依赖常量子式)
+            // 必须保住「这是包长度, 不是类型大小」这一事实: 专用运算符 `SizeofPack`,
+            // 叶子留包名, 单态化把形参代入成 `VariadicPack` 后才由 `eval_nt_expr`
+            // 求出元素个数。此前本函数没有 Pack 臂 → `None` → 解析期硬错 →
+            // 顶层容错把**整条 out-of-class 构造器定义**降级成 Opaque, 于是 GCC
+            // `poly-int.h:446-464` 四只构造器在 AST 里根本不存在, 而报错文本只剩
+            // 外层模板头 `<unsigned int N, typename C>` (= generator 25/26 的那条)。
+            CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Pack(n)) => {
+                Some(MangleType::NtExpr(
+                    NtOp::SizeofPack,
+                    vec![MangleType::Class(n.clone())],
+                ))
+            },
             CppExpr::UnaryOp(op, inner) => {
                 let nt = match op {
                     UnaryOpKind::LNot => NtOp::LNot,
@@ -17356,6 +17404,52 @@ impl<'a> CppParser<'a> {
         {
             self.bump();
             return Ok(CppExpr::Ident("auto".into()));
+        }
+        // D209: [expr.type.conv] 的**限定类型名**函数式转换 / 临时量构造 ——
+        // `typename poly_int_fullness<sizeof... (Cs) >= N>::type ()`、
+        // `typename C::int_type (v)`、`typename T::value_type{}`。
+        //
+        // 文法事实: 表达式**开头**能出现的 `typename` 只有这一种用途 ——
+        // 它后面必须是一个 type-id ([expr.type.conv]/1), 而 `typename` 本身
+        // 在该语境里只是**限定符**, 不改变被限定名字的任何语义。因此这里的
+        // 正确做法就是把限定符吃掉, 把剩下的 qualified-id 交回**同一个**
+        // `parse_primary` 真源: 它本来就产出 `TplStaticAccess{name,args,member}`
+        // (`A<B>::type`) 或 `QualifiedAccess`(`ns::T`), 于是
+        //   `typename A<B>::type (x)`  与  `A<B>::type (x)`
+        // 在 AST 上必然同形 —— 写不写 `typename` 不可能是两条语义路径。
+        // 后续的 `(args)` / `{args}` 由调用方 `parse_postfix_tail` 的既有
+        // 循环接走, 变成 `Call(callee, args)`, 与 `S(7)` 走的完全同一条
+        // [expr.type.conv]/2 路径 (语义侧的落点见 sema `Call` 的
+        // `TplStaticAccess` 臂)。
+        //
+        // 此前表达式语境没有任何 `typename` 分支: 该形态直落终端
+        // `Unsupported("expression")` → 语句/声明级容错整条降级。因为降级
+        // 单位是**整条 out-of-class 构造器定义**, GCC `gcc/poly-int.h:446-464`
+        // 的四只构造器全部消失, 顶层容错把 Opaque 负载报成**外层模板头**
+        // `<unsigned int N, typename C>` —— 这就是 generator 25/26 与
+        // gcc/cp、gcc/c 的共同首错 `unsupported opaque declaration:
+        // <unsigned int N, typename C>`, 一条文本吃掉了一整个前端特性。
+        //
+        // 门控 (绝不静默): `typename` 后面不是 ident / `::` 时 (如
+        // `typename int`、`typename (x)`) 不是合法 type-id, 保持硬错。
+        if self.at(CppKw::Typename) {
+            self.bump(); // 吃掉限定符本身
+            let names_type = matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    ..
+                }))
+            ) || matches!(&self.peek, Some(CppTok::ColonColon(_)));
+            if !names_type {
+                let got = format!("{:?}", self.peek);
+                return Err(CppParseError::Unexpected(
+                    "typename 后的 type-id",
+                    got,
+                    self.span(),
+                ));
+            }
+            return self.parse_primary();
         }
         // D60: 函数式类型转换记法 `T(expr)` / 临时量默认初始化 `T()`
         // ([expr.type.conv])。当**单个**简单类型说明符关键字紧跟 `(` 时,

@@ -1473,6 +1473,13 @@ pub fn eval_nt_expr(
             M::NonType(_) => None,
             ty => sizeof_mangle_type(ty).map(|v| v as i64),
         },
+        // [sizeof.pack]: `sizeof...(Pack)` 是**元素个数**, 不是字节数。代入实参后
+        // 叶子必须是 `VariadicPack` 才求得出; 仍是包名 (还没代入) 时如实返回 None
+        // —— 依赖子式保持依赖, 绝不猜一个数。
+        NtOp::SizeofPack => match &operands[0] {
+            M::VariadicPack(items) => Some(items.len() as i64),
+            _ => None,
+        },
         NtOp::LNot => Some(if val(0)? == 0 { 1 } else { 0 }),
         NtOp::Not => Some(!val(0)?),
         NtOp::Neg => Some(val(0)?.wrapping_neg()),
