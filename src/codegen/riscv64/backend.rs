@@ -44,7 +44,7 @@ impl Backend for Riscv64Codegen {
         if !self.diagnostics.is_empty() {
             return Err(self.diagnostics.clone());
         }
-        Ok(elf::build_elf_rel_riscv64(
+        Ok(crate::codegen::riscv64::elf_attributes::build_rel_object(
             &self.code,
             &self.rodata,
             &self.symbols,
@@ -52,6 +52,7 @@ impl Backend for Riscv64Codegen {
             &self.rodata_relocations,
             &self.extra_sections,
             &self.comdat_groups,
+            &self._target,
         ))
     }
 }

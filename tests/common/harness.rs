@@ -7,10 +7,10 @@
 //! `harness/elf.rs`（ELF64 解析）、`harness/{driver_cli,cpp_frontend}.rs`（驱动 CLI 与 C++ 前端）。
 //! 因本文件由 `#[path]` 挂载（子模块默认解析落到 `tests/common/`），需显式写前缀。
 
-#[path = "harness/driver_cli.rs"]
-mod driver_cli;
 #[path = "harness/cpp_frontend.rs"]
 mod cpp_frontend;
+#[path = "harness/driver_cli.rs"]
+mod driver_cli;
 #[path = "harness/elf.rs"]
 mod elf;
 // 单入口重导出：同一 harness 被多个 target 共用（`integration` 与 `profile`），
@@ -36,11 +36,12 @@ pub(crate) fn run_syntax_test(name: &str, source: &str) -> std::process::Output 
     output
 }
 
-
-pub(crate) fn run_object_test(name: &str, source: &str) -> (std::process::Output, std::path::PathBuf) {
+pub(crate) fn run_object_test(
+    name: &str,
+    source: &str,
+) -> (std::process::Output, std::path::PathBuf) {
     run_object_test_flags(name, source, &[])
 }
-
 
 pub(crate) fn run_object_test_flags(
     name: &str,
@@ -66,7 +67,6 @@ pub(crate) fn run_object_test_flags(
     (output, object_path)
 }
 
-
 pub(crate) fn run_asm_output_test(name: &str, source: &str) -> (std::process::Output, String) {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
@@ -84,12 +84,13 @@ pub(crate) fn run_asm_output_test(name: &str, source: &str) -> (std::process::Ou
     (output, asm_text)
 }
 
-
 /// 编译为可执行文件并返回路径（Linux 远程测试用）
-pub(crate) fn run_compile_and_run(name: &str, source: &str) -> (std::process::Output, std::path::PathBuf) {
+pub(crate) fn run_compile_and_run(
+    name: &str,
+    source: &str,
+) -> (std::process::Output, std::path::PathBuf) {
     run_compile_and_run_flags(name, source, &[])
 }
-
 
 /// 带额外参数的编译并运行
 pub(crate) fn run_compile_and_run_flags(
@@ -117,7 +118,6 @@ pub(crate) fn run_compile_and_run_flags(
     (output, exe_path)
 }
 
-
 pub(crate) fn run_exe(path: &std::path::Path) -> i32 {
     Command::new(path)
         .output()
@@ -126,7 +126,6 @@ pub(crate) fn run_exe(path: &std::path::Path) -> i32 {
         .code()
         .unwrap_or(-1)
 }
-
 
 /// GCC 交叉验证: 同一份 C 源分别用 `gcc -O0` 与 dcc 编译链接并运行, 要求
 /// **退出码相同**且 **stdout 逐字节一致**, 然后返回该退出码供调用方再断言具体值。
@@ -175,7 +174,6 @@ pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
     assert_eq!(gcode, dcode, "{name}: gcc 与 dcc 的退出码不一致");
     dcode
 }
-
 
 /// 跨 TU ABI 互操作对照: 同一对 C 源 (provider 无 main, consumer 有 main)
 /// 用 gcc / dcc **各自单独编译**后由主机 gcc 链接, 要求四种组合的 stdout
@@ -281,7 +279,6 @@ pub(crate) fn run_gcc_two_tu_cross_check(name: &str, provider: &str, consumer: &
     want.0
 }
 
-
 /// C++ 夹具的 g++ 逐字节 + 退出码对照。实现**完全委派**
 /// [`cpp_coroutine_cross_check`] (同一真源: g++ -std=c++20 参照、`dcc -c`、
 /// 主机 gcc 链接、3 轮自洽), 只是换个与协程无关的名字 —— 块名/迭代序
@@ -290,7 +287,6 @@ pub(crate) fn run_gcc_two_tu_cross_check(name: &str, provider: &str, consumer: &
 pub(crate) fn cpp_gcc_cross_check(name: &str, source: &str) {
     cpp_coroutine_cross_check(name, source)
 }
-
 
 #[cfg(unix)]
 pub(crate) fn run_sanitized_binary(
@@ -315,7 +311,6 @@ pub(crate) fn run_sanitized_binary(
     (compile, run, log, exe_path)
 }
 
-
 #[cfg(unix)]
 pub(crate) fn assert_runtime_fails_with(run: &std::process::Output, log: &str, needles: &[&str]) {
     assert!(
@@ -329,7 +324,6 @@ pub(crate) fn assert_runtime_fails_with(run: &std::process::Output, log: &str, n
     );
 }
 
-
 #[cfg(unix)]
 pub(crate) fn assert_exit_code(run: &std::process::Output, code: i32, log: &str) {
     assert_eq!(
@@ -339,7 +333,6 @@ pub(crate) fn assert_exit_code(run: &std::process::Output, code: i32, log: &str)
     );
 }
 
-
 pub(crate) fn tool_exists(name: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
@@ -347,7 +340,6 @@ pub(crate) fn tool_exists(name: &str) -> bool {
         .map(|s| s.success())
         .unwrap_or(false)
 }
-
 
 pub(crate) fn qemu_runtime_target(
     name: &str,
@@ -360,6 +352,26 @@ pub(crate) fn qemu_runtime_target(
         eprintln!("skip {target} runtime: {qemu} not found");
         return None;
     }
+    // 非宿主目标要能链接出可执行文件, 必须有该目标的 gcc (dcc::driver::cross_linker_prefix)。
+    // 缺它时链接期会报 `Relocations in generic ELF (EM: ...)` —— 那是**环境不具备**,
+    // 不是后端 ABI 错, 所以这里诚实跳过而不是让它红。
+    let arch = dcc::cli::TargetTriple::parse(target)
+        .ok()
+        .map(|t| t.arch)
+        .unwrap_or(dcc::cli::TargetTriple::host().arch);
+    if arch != dcc::cli::TargetTriple::host().arch {
+        if let Some(prefix) = dcc::driver::cross_linker_prefix(arch) {
+            let cross_gcc = format!("{prefix}gcc");
+            if !tool_exists(&cross_gcc) {
+                eprintln!("skip {target} runtime: {cross_gcc} not found (交叉工具链未安装)");
+                return None;
+            }
+        }
+    }
+    run_qemu(name, target, qemu, expected, source)
+}
+
+fn run_qemu(name: &str, target: &str, qemu: &str, expected: i32, source: &str) -> Option<()> {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
     let exe_path = dir.join(format!("dcc-{name}-{}", std::process::id()));
@@ -376,10 +388,15 @@ pub(crate) fn qemu_runtime_target(
         "target {target}: compile failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let run = Command::new(qemu)
-        .arg(&exe_path)
-        .output()
-        .expect("run qemu");
+    let mut q = Command::new(qemu);
+    // qemu 需要目标 sysroot 才能找到 `ld-linux-<arch>.so.1`; 不传 `-L` 会得到
+    // `Could not open '/lib/ld-linux-aarch64.so.1'` + 退出码 255, 那样测的是
+    // "qemu 能否启动" 而不是后端的 ABI。
+    let sysroot = format!("/usr/{target}");
+    if std::path::Path::new(&sysroot).exists() {
+        q.arg("-L").arg(&sysroot);
+    }
+    let run = q.arg(&exe_path).output().expect("run qemu");
     let _ = fs::remove_file(&exe_path);
     assert_eq!(
         run.status.code().unwrap_or(-1),
@@ -390,7 +407,6 @@ pub(crate) fn qemu_runtime_target(
     );
     Some(())
 }
-
 
 pub(crate) fn compile_legacy_asm_object(name: &str, source: &str) -> (Vec<u8>, String) {
     let (output, obj_path) = run_object_test(name, source);
@@ -413,7 +429,6 @@ pub(crate) fn compile_legacy_asm_object(name: &str, source: &str) -> (Vec<u8>, S
     (text, disasm)
 }
 
-
 pub(crate) fn assert_bytes_present(text: &[u8], needle: &[u8], label: &str) {
     assert!(
         text.windows(needle.len()).any(|w| w == needle),
@@ -421,15 +436,16 @@ pub(crate) fn assert_bytes_present(text: &[u8], needle: &[u8], label: &str) {
     );
 }
 
-
 pub(crate) fn assert_disasm_present(disasm: &str, needle: &str) {
     assert!(disasm.contains(needle), "missing disassembly pattern `{needle}`:\n{disasm}");
 }
 
-
 /// C++ 前端集成测试: 编译 .cpp 到 .o (m17_* fixture 用)
 /// 与 run_object_test 类似, 但显式写 .cpp 扩展名以触发 C++ 前端.
-pub(crate) fn run_cpp_object_test(name: &str, source: &str) -> (std::process::Output, std::path::PathBuf) {
+pub(crate) fn run_cpp_object_test(
+    name: &str,
+    source: &str,
+) -> (std::process::Output, std::path::PathBuf) {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-cpp-{name}-{}.cpp", std::process::id()));
     let object_path = dir.join(format!("dcc-cpp-{name}-{}.o", std::process::id()));
@@ -443,7 +459,6 @@ pub(crate) fn run_cpp_object_test(name: &str, source: &str) -> (std::process::Ou
     let _ = fs::remove_file(source_path);
     (output, object_path)
 }
-
 
 /// M51: 用主机 g++ 把 dcc 产出的 .o 链接成可执行文件并运行, 返回退出码.
 /// 链接失败返回 -2, 主机没有 g++ 返回 -100 (便于和夹具自身的断言退出码区分).
@@ -475,7 +490,6 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
     run.status.code().unwrap_or(-3)
 }
 
-
 /// M51 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
 /// 与 `host_link_cpp_object_and_run` 配对使用: 后者跑的是 dcc 产出的代码,
 /// 前者是 g++ 自己的代码, 两者退出码必须相等. 主机无 g++ 返回 -100,
@@ -506,14 +520,12 @@ pub(crate) fn gxx_native_cpp_exit_code(name: &str, source: &str) -> i32 {
     run.status.code().unwrap_or(-3)
 }
 
-
 /// dcc -c + 主机 gcc 链接 + 运行. 用于验证运行时行为 (libc 调用等).
 /// 返回 (编译输出, 链接+运行退出码). 退出码 0 表示通过.
 /// link_extra_args: 传给 gcc 的额外参数 (如 "-lm" 用于 libm 转发).
 pub(crate) fn run_host_link_and_run(name: &str, source: &str) -> (std::process::Output, i32) {
     run_host_link_and_run_with(name, source, &[])
 }
-
 
 pub(crate) fn run_host_link_and_run_with(
     name: &str,
@@ -568,7 +580,6 @@ pub(crate) fn run_host_link_and_run_with(
     (compile, code)
 }
 
-
 /// 解析外部 GCC 源码树位置 (供 M7 libdecnumber / M26.6 cc1plus 两个集成用例共用).
 ///
 /// 契约 (不留"静默绿"缺口):
@@ -596,7 +607,6 @@ pub(crate) fn gcc_src_tree_or_skip(required_subdir: &str) -> Option<std::path::P
     None
 }
 
-
 /// 从汇编文本中提取 `funcname:` 到下一个 `.size funcname, .-funcname` 的内容
 pub(crate) fn extract_function_body(asm: &str, name: &str) -> String {
     let label = format!("\n{name}:\n");
@@ -611,7 +621,6 @@ pub(crate) fn extract_function_body(asm: &str, name: &str) -> String {
         .unwrap_or(asm.len());
     asm[start..end].to_string()
 }
-
 
 /// 通用工具：编译一个 C 源文件并返回 output + 可执行路径
 #[allow(dead_code)]
@@ -638,7 +647,6 @@ pub(crate) fn run_compile_o(
     }
     (output, exe_path)
 }
-
 
 // ---------- kernel object corpus ----------
 
@@ -676,7 +684,6 @@ pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
         "missing expected function {expected_symbol} in {path:?}: {funcs:?}"
     );
 }
-
 
 /// M53: 模板 / 别名模板 / 协程-awaitor 夹具的统一交叉验证.
 ///
@@ -733,13 +740,11 @@ pub(crate) fn cpp_std20_exit_code_cross_check(name: &str, source: &str) {
     }
 }
 
-
 // =========================================================================
 // Section 11.4: x86_64 SysV va_arg 全栈支持
 // =========================================================================
 
 pub(crate) const VA_LIST_TYPEDEF: &str = "typedef __builtin_va_list va_list;\n";
-
 
 // ====== M26: 协程真状态机 / modules BMF / GCC ABI 运行时 ======
 
@@ -837,7 +842,6 @@ pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
     }
 }
 
-
 /// M28: 在 `dir` 里写 `<name>.cpp` 并用 dcc 编译为 `<name>.o`.
 /// `emit_bmf` = true 时附 `--emit-module-file=<dir>/<name>.bmf`.
 /// 返回子进程 Output (调用方自行断言 status / 读 stderr).
@@ -861,10 +865,13 @@ pub(crate) fn dcc_compile_module(
         .unwrap_or_else(|e| panic!("run dcc on {}: {}", name, e))
 }
 
-
 /// M28: 用 host gcc 链接若干 .o 并运行, 返回退出码 (链接失败 = -2).
 #[cfg(unix)]
-pub(crate) fn host_link_objects_and_run(exe: &std::path::Path, objs: &[&std::path::Path], cxx: bool) -> i32 {
+pub(crate) fn host_link_objects_and_run(
+    exe: &std::path::Path,
+    objs: &[&std::path::Path],
+    cxx: bool,
+) -> i32 {
     let linker = if cxx { "g++" } else { "gcc" };
     let mut cmd = Command::new(linker);
     for o in objs {
@@ -884,31 +891,21 @@ pub(crate) fn host_link_objects_and_run(exe: &std::path::Path, objs: &[&std::pat
     run.status.code().unwrap_or(-1)
 }
 
-
 // =====================================================================
-// Stage 0: C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试.
+// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试助手.
 // =====================================================================
 //
-// 这些测试只覆盖 plain class / free function (Stage 3 端到端) 与
-// throw/catch (Stage 9), 锁住 Stage 0 driver 调度的对外契约:
+// Step 2 (债务 D1) 之后 native 是**唯一**的 C++ 产物路径, 契约变为:
 //
-//   - `--cxx-native=off`   : 必须走 legacy 路径 (host cc)
+//   - `--cxx-native=off`   : 请求的 legacy 后端已删除 → 硬报 E0505, 不得产出 `.o`
 //   - `--cxx-native=on`    : 必须走 native 路径 (dcc 内置 codegen)
-//   - `--cxx-native=auto`  : 上述两类特性在 Auto 下应全走 native
+//   - `--cxx-native=auto`  : 同样只有 native; native 接不住 → E0500 (不再回落)
 //   - verbose 输出应报告每次调度的最终路径与 reason, 便于审计
 //
-// 这些测试假定机器有 host `cc` (gcc / clang). CI 无 host cc 时整段
-// 跳过, 不视为失败.
-
-#[cfg(unix)]
-pub(crate) fn host_cc_available() -> bool {
-    std::process::Command::new("cc")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
+// 编译 C++ 不再需要宿主编译器, 所以这里的 helper 不以「宿主 cc 是否存在」为
+// 前置条件 (原先的跳过会把"宿主 cc 不存在"伪装成测试通过, 而 dcc 自己就能编)。
+// 配套的 `host_cc_available()` 已随 Step 2 (债务 D1 / D6) 删除: 它零调用方, 唯一
+// 历史用途是给依赖宿主 cc 的 legacy 编译用例做前置跳过门。
 
 #[cfg(unix)]
 pub(crate) fn run_cpp_with_mode(
@@ -916,10 +913,6 @@ pub(crate) fn run_cpp_with_mode(
     source: &str,
     mode: &str,
 ) -> Option<(std::process::Output, std::path::PathBuf)> {
-    if !host_cc_available() {
-        eprintln!("skip {}: no host cc", name);
-        return None;
-    }
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-cppmode-{name}-{}.cpp", std::process::id()));
     let object_path = dir.join(format!("dcc-cppmode-{name}-{}.o", std::process::id()));
@@ -942,14 +935,16 @@ pub(crate) fn run_cpp_with_mode(
     }
 }
 
-
 #[cfg(unix)]
 pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     let s = String::from_utf8_lossy(stderr);
     for line in s.lines() {
         if line.contains("c++ backend decision") {
-            if line.contains("path=legacy") {
-                return "legacy";
+            // Step 2 (D1): `path=legacy-removed` 里含 "legacy" 子串, 必须先于
+            // `path=native` 之外单独判一次, 否则会把"请求了已删除的后端"
+            // 误读成一条真实存在的 legacy 路径。
+            if line.contains("path=legacy-removed") {
+                return "legacy-removed";
             }
             if line.contains("path=native") {
                 return "native";
@@ -958,5 +953,3 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     }
     "unknown"
 }
-
-

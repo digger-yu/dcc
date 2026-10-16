@@ -17,6 +17,15 @@
 //!   - headers/string vector iostream memory exception stdexcept
 //!     typeinfo initializer_list utility algorithm map functional:
 //!     dcc++ C++ 头
+//!   - headers/stdarg.h cstdarg: 变参宏薄转发 (宏指向内建前导的
+//!     __builtin_va_start / __builtin_va_arg / ..., 头内**不**重复 typedef)
+//!
+//! 头文件的查找机制: `#include <X>` 由预处理器直接在 HEADER_DIR 目录下按**文件
+//! 名**取 (见 cpp::driver::default_stdlib_include), 新增头只要往 headers/ 落盘
+//! 就生效, 没有"文件名 -> 内容"的嵌入表. 下面的 STD_HEADERS 不是加载开关, 只是
+//! "可被 CppParser 独立解析的纯声明类头"清单 (tests.rs 钉死了它的条数);
+//! 含预处理指令的薄转发头 (cerrno / csignal / cstdint / new / stdarg.h /
+//! cstdarg) 有意留在表外 —— 它们必须先经预处理器展开才是合法源.
 //!
 //! 限制: 与 dcc 现有 lower.rs 的 __cxa_throw/__cxa_allocate_exception
 //! ABI 集成, 头文件用 `extern "C"` 引用 C 运行时符号.

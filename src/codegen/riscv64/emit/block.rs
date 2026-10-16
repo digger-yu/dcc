@@ -1,7 +1,7 @@
 // RISC-V 64 backend - mechanically split from the monolithic
 // implementation. Pure move: semantics preserved; only visibility and
 // import paths were adjusted for the modular layout.
-use crate::ast::{BlockItem, Decl, Expr, Stmt};
+use crate::ast::{BlockItem, Decl, Expr, Stmt, Type};
 use crate::codegen::riscv64::codegen::{aggregate_size, classify_rv_hfa, Riscv64Codegen};
 use crate::codegen::shared::asm_constraints::{self, resolve_asm_operands};
 use crate::ir::{TypedStmt, ValueType};
@@ -12,12 +12,24 @@ impl Riscv64Codegen {
             BlockItem::Stmt(s) => self.gen_stmt(s, ir),
             BlockItem::Decl(Decl::Var(v)) => {
                 let off = self.alloc_local(&v.name.name, v.ty.size().max(4) as i32);
+                // 聚合局部 (如 `struct Point p = make_point(...)`): 初始化走 sret,
+                // gen_expr 后 a0 指向结果缓冲区, 把 size 字节拷回 p 的槽。
+                let agg_sz = match &v.ty {
+                    Type::Struct(..) | Type::Union(..) | Type::Array(..) => Some(v.ty.size()),
+                    _ => None,
+                };
                 if let Some(expr) = ir.expressions.first() {
                     self.gen_expr(expr);
-                    self.store_a0(off);
+                    match agg_sz {
+                        Some(size) => self.copy_ptrreg_to_sp(off, 10, size),
+                        None => self.store_a0(off),
+                    }
                 } else if let Some(init) = &v.init {
                     self.gen_expr_from_ast(init);
-                    self.store_a0(off);
+                    match agg_sz {
+                        Some(size) => self.copy_ptrreg_to_sp(off, 10, size),
+                        None => self.store_a0(off),
+                    }
                 }
             },
             _ => {},
@@ -34,18 +46,30 @@ impl Riscv64Codegen {
         match stmt {
             Stmt::Return { val, .. } => {
                 let ret_ty = self.current_return_ty.clone().unwrap_or(ValueType::Void);
-                let sret_size = aggregate_size(&ret_ty).filter(|s| *s > 16);
+                let agg_size = aggregate_size(&ret_ty);
                 let hfa = classify_rv_hfa(&ret_ty, &self.aggregate_fields);
-                if let Some(size) = sret_size {
-                    // 大结构体返回: 求值到栈临时区, 再 memcpy 到 [a0]
-                    let tmp = self.alloc_local("<ret_tmp>", size as i32);
-                    if let Some(expr) = ir.expressions.first() {
-                        self.gen_expr(expr);
-                    } else if let Some(e) = val.as_ref() {
-                        self.gen_expr_from_ast(e);
+                if let Some(size) = agg_size {
+                    // 聚合返回一律走 sret: a0 = caller 目标缓冲区指针, 把返回对象
+                    // 拷进 [a0] (与 call.rs 对所有聚合返回分配 <sret> 缓冲区对齐)。
+                    // 常见形态 `return p;` (p 为聚合局部): 直接从 p 的槽拷到 [a0]。
+                    let src_slot = match ir.expressions.first().map(|e| &e.kind) {
+                        Some(crate::ir::ExprKind::Local(n)) => self.locals.get(n).copied(),
+                        _ => None,
+                    };
+                    if let Some(off) = src_slot {
+                        self.restore_sret_a0();
+                        self.memcpy_sp_to_a0(off, size);
+                    } else {
+                        let tmp = self.alloc_local("<ret_tmp>", size as i32);
+                        if let Some(expr) = ir.expressions.first() {
+                            self.gen_expr(expr);
+                        } else if let Some(e) = val.as_ref() {
+                            self.gen_expr_from_ast(e);
+                        }
+                        self.store_a0(tmp);
+                        self.restore_sret_a0();
+                        self.memcpy_sp_to_a0(tmp, size);
                     }
-                    self.store_a0(tmp);
-                    self.memcpy_sp_to_a0(tmp, size);
                 } else if let Some(_hfa) = hfa {
                     // HFA: 浮点聚合返回 fa0-fa3
                     if let Some(expr) = ir.expressions.first() {

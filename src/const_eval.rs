@@ -1199,23 +1199,8 @@ fn const_str_id(data: &[u8]) -> u64 {
 /// 支持十进制 / 0x / 0X / 0b / 0B / 八进制, 后缀 u/l/ll/U/L 忽略。
 /// 仅用于 __builtin_* 折叠等需要从字面量文本构造常量的场景。
 pub fn eval_int_lit(s: &str) -> Option<i128> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u128::from_str_radix(rest, 16).ok().map(|v| v as i128)
-    } else if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        u128::from_str_radix(rest, 2).ok().map(|v| v as i128)
-    } else if s.starts_with("0") && s.len() > 1 {
-        u128::from_str_radix(&s[1..], 8).ok().map(|v| v as i128)
-    } else {
-        // 截去 u/l/L/ll/LL 后缀后转十进制
-        let mut t = s;
-        while let Some(rest) =
-            t.strip_suffix(|c: char| c == 'u' || c == 'U' || c == 'l' || c == 'L')
-        {
-            t = rest;
-        }
-        t.parse::<i128>().ok()
-    }
+    // 规则不在这里复制 —— 单一真源见 [`crate::cpp::const_text::parse_integer_literal_text`]。
+    crate::cpp::const_text::parse_integer_literal_text(s)
 }
 
 /// __builtin_offsetof(type, member) 编译期偏移

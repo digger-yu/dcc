@@ -1,12 +1,723 @@
 # GCC 15.3.0 Build Progress with dcc
 
 ## Status
-- libcpp: ✅ Fully compiled
-- gcc/build (generator programs): 3/4 compiled
-  - ✅ genhooks.o
-  - ✅ gengenrtl.o  
-  - ✅ genchecksum.o (compiles, link errors remain)
-  - ❌ sort.o (parser bug: function body leak)
+
+> **2026-10-16 00:41 实测口径刷新（以下三组数字是当前唯一权威快照，均用当天二进制
+> `target/release/dcc`（00:07 构建）跑出的）**：
+>
+> - **D198 已闭合**（下文 2026-10-15 的记录就此作废）：`/tmp/w2.cpp` 经
+>   `scripts/repro_cpp_run.sh` 输出 `sev=1 v=3 sz=8`，与 g++ 真值逐字节一致。
+>   首错排行里 `identifier '__dcc_template_generic_wide_int_wide_int_storage' is not a value`
+>   已消失。
+> - **当前单点墙 = 「函数按值返回模板特化」不要求完整类型**：
+>   `generator` **8/34**，其中 **24/26 同一条首错**
+>   `invalid use of incomplete type '__dcc_template_generic_wide_int_t_wide_int_ref_storage_n0'`。
+>   **两行复现 `/tmp/f2.cpp`**：
+>   `template<int N> struct answer{…}; answer<1> g(){ return answer<1>(); }`
+>   ⇒ `invalid use of incomplete type '__dcc_template_answer_n1'`；`/tmp/f5.cpp`
+>   （类型实参版 `W<int> g(){…}`）同错。**即 D184 与这 24/26 是同一个缺陷**，
+>   不是两条债（D184 的原症状 `undeclared identifier: __dcc_tplfn_*` 已被换掉，未闭合）。
+>   疑似机理：D195 把「仅声明的返回类型」正确判成 `Need::Deferred`，但 [temp.inst]/2
+>   只豁免**未定义**的函数——**定义**按值返回必须要求完整类型。
+>   另有两条独立单点：`genhooks`（`if` 条件里的逗号表达式 OpaqueStmt）、
+>   `generic-match-head`（`maybe_ne(poly_uint16, ushort)` 重载决议）。
+> - **configure 的 C++14 门禁 `scripts/configure_cxx14_probe.sh`：12/18 PASS（原 8/18）**。
+>   剩余 6 块：`11__test_rvalue_references`（**= 上面那条按值返回墙**，一处修复即消）、
+>   `11__test_lambdas` / `14__test_lambda_init_capture` / `14__test_polymorphic_lambdas`
+>   （D176-C lambda 家族）、`11__test_constexpr`（`constexpr` 后置限定 + 递归 constexpr
+>   模板函数求值）、`11__test_variadic_templates`（`sum<>` 空实参特化）。
+>   ⇒ **configure 门 = lambda 是主墙**，而 D176-C 同时挡住 `gcc/` 75 只、`gcc/cp` 8 只。
+> - **链接与真值面 `scripts/dcc_link_gate.sh`：G1/G4/G5 PASS，G2/G3/G6 FAIL**
+>   （G2=D175 函数链接强度：`static` 仍是外部 `T`；G3=D181 `__asm__("strchr")` 声明别名
+>   被丢弃 ⇒ `U strchr_PKci`；**G6=D190 跨 TU 全局变量被发成本 TU 的 `d`/`b`，
+>   引用侧外部引用数 0 ⇒ 读值恒 0 且链接器一声不响**）。
+>   G6 是「编出来的 cc1plus 到底能不能跑」的决定性一条，比任何编译墙都阴险。
+>
+> 真实构建路径（`scripts/cc1plus_bootstrap.sh`，`DCC_NO_PARALLEL=1` 已内置以守住
+> CPU 上限）仍停在 configure：`A compiler with support for C++14 language features is required`。
+
+> 口径修正：下表凡标 `via-host-cc` 的项，都是 legacy 路径把降级出的 C 文本交给**宿主
+> `cc`** 编出来的（`E0504`），不是 dcc 自己的产物，因此**不能作为后端能力证据**。
+> 权威判据是 `scripts/gcc_tree_cpp_probe.sh` 的 native 通过数 + 与 g++ 逐行一致
+> （见 `docs/cpp_native_gcc_convergence_plan.md` §0.1/§0.3-D1、§4）。
+
+- libcpp: 🟡 native **15/16**（唯一剩余阻塞 `lex.cc`，**D178 已修**：`lex.cc:279` 的
+  `static const char repl_chars[4][16] __attribute__((aligned(16))) = {…}` 现在能被正确收下；
+  首错因此推进到下一墙 = GCC 向量类型 `typedef char v16qi __attribute__((__vector_size__(16)))`
+  （`lex.cc:301-304`，债务 **D187**，其后是 SSE2/SSE4.2 快速扫描实现）。修完 D187 即 **16/16**。
+  `pch.cc` 由 D174 站的 `goto`/标签控制流修复首次编过。权威口径 = `scripts/gcc_tree_cpp_probe.sh
+  --component=libcpp` 的 `pass.txt` 行数，见 `docs/cpp_native_gcc_convergence_plan.md` §0.1/§0.3-D1）
+- generator（2026-10-15 20:34 复测）：native **8/34** 不变，但挡住的**成因换了三墙**，
+  每一墙都是 24/26 只 TU 的同一条首错：
+  1. `base class 'storage' not found` → **D179 已修**（模板类型形参当基类：定义期按
+     依赖名跳过、实例化时把实参代进 `BaseSpec::name`，见 `template.rs::substitute_base_specs`）；
+  2. `base class 'wide_int_storage' is incomplete` → **D195 已修**（[temp.inst]/2：typedef
+     目标 / 指针 / 引用 / 仅声明的返回类型**不要求完整类型**，不该强开实例化；
+     真源 `gcc/wide-int.h:336` 只前向声明 `wide_int_storage`、`:343` 就是
+     `typedef generic_wide_int <wide_int_storage> wide_int;`、定义要到 `:1125`）；
+  3. `identifier '__dcc_template_generic_wide_int_wide_int_storage' is not a value` →
+     这一条来自 **D196（部分修）**：类内 `static const` 初值引用另一个类的编译期常量
+     折不出（`gcc/wide-int.h:835` 的 `wi::int_traits<generic_wide_int<storage>>::…`）。
+     折叠机制 + 命名空间限定名的实例权威已落地，**真源剩余的是 D198** ——
+     `wi::int_traits` 的偏特（`wide-int.h:1026`，声明晚于使用点、实参本身是模板特化）
+     既没被实例化也没被选中；14 行复现 `/tmp/w2.cpp`：g++ `sev=1`，dcc 报该错；把偏特
+     提前（`/tmp/w3.cpp`）则 dcc **静默取主模板的值** `sev=0`。⇒ **D198 是当前单点收益
+     最高的修复**，它同时挡 gcc/cp 与 `gcc/` 主体（`tree.h → wide-int.h` 无条件吃到）。
+  另有两条与 wide-int 无关的单点：`generic-match-head` = `no matching function for call to
+  'maybe_ne(poly_uint16, ushort)'`（重载/模板决议），`genhooks` = `OpaqueStmt`（`if` 条件里的
+  逗号表达式）。
+- gcc/cp（2026-10-15 16:18 首测跑完，41 只 TU 全量）：**native 0/41**，首错排行只有三条：
+  **37 只 `base class 'storage' not found`（D179）**、4 只 `include file not found: cody.hh`、
+  1 只 `include file not found: list`。cody.hh 已查明是**探测参数缺口**
+  （`gcc/Makefile.in:453 CODYINC = -I$(srcdir)/../libcody` 没进 `gcc_tree_cpp_probe.sh`，
+  本站已补，下次排行里它会消失）；`list` 是真缺口（D180：全树只有 4 只 TU 自己
+  真值对照已补齐：`--compiler=g++` 跑同一套 flags **40/41 过**，唯一失败 `module.cc` 是
+  per-TU CFLAGS（`-DTARGET_MACHINE`/`-DHOST_MACHINE`，`gcc/Makefile.in:2566-2610`）没建模，
+  不是 dcc 缺陷（已在 `gcc_tree_cpp_probe.sh` 记为已知参数缺口）。⇒ **gcc/cp 层 dcc 的
+  40 只可编 TU 全部是 dcc 自己的缺口**，其中 37 只同因 D179。
+  `#define INCLUDE_LIST` 要 `std::list`，面可枚举）。`gcc/` 主体 526 只经
+  `tree.h → wide-int.h` 同样吃到 D179，**它仍是单点收益最大的修复**。
+- gcc/cp + gcc/ 复测（2026-10-15 21:16，D179/D195/D196/D199 全部落地之后）：**gcc/cp native
+  0/24**，其中 **23 只首错是同一条** `identifier '__dcc_template_generic_wide_int_wide_int_storage'
+  is not a value`；此前记录的 `include file not found: cody.hh`（参数缺口）与
+  `include file not found: list`（D180）**都已从排行里消失**。`gcc/` 主体抽样 15 只
+  **15/15 同错**（JOBS=1 跑全量 526 只要 ≈11 小时，为重复证据烧 CPU 不值得，已中止）。
+  ⇒ **今天之后整个 C++ 面（generator 24 + gcc/cp 23 + gcc/ 抽样 15）实际只剩一条墙**：
+  wide-int 的 `wi::int_traits` 依赖链 = **D196 残留 + D198（偏特化匹配/实例化）**。
+  这条一闭，cc1plus 的编译面才第一次真正打开。
+- 边界与 `sizeof` 真值面（2026-10-15 22:25，**D197 落地 + D200**）：D197 把「显式数组边界折不出」
+  从静默排小翻成硬诊断之后，两类**真实**写法立刻挡门：glibc 的
+  `1024 / (8 * (int) sizeof (__fd_mask))`（`struct_fd_set.h`，经 `system.h` 进入**每一个** GCC TU）
+  与 `ARRAY_SIZE (defs)`（`gcc/gengenrtl.cc:40`，元素是类）。D200 的修法是给常量折叠接上
+  **既有**真源而不是新表：别名穿透走 `resolve_type_symbol_by_name`，数字走
+  `IrLowerer::size_of_cxx_type`/`offset_of_class_member`，类尺寸走 native 同一个
+  `build_class_abis` 的按需快照（符号表长度为版本键），形状闸门拒绝未定边界数组与正在定义的
+  包围类。附带按 GNU 扩展接受零长度数组（`struct file_handle` = 8 = g++；负边界仍硬错）。
+  **实测收益**：`gengenrtl.cc` 重新编过且折出的 204/4896/24 与 g++ 诊断里的 `char [204]`/
+  `char [4896]` 逐字节吻合；`genversion.cc` ⇒ **链接门 G5 由 SKIP 回到 PASS**；layout 门回到
+  **108/108**。generator 层排行首次出现「非 wide-int」的独立小墙（`genhooks` 逗号表达式
+  OpaqueStmt、`generic-match-head` 的 `maybe_ne(poly_uint16, ushort)` 重载），但 **24/26 那条
+  wide-int 墙 (D198) 未动**。
+- 真实构建路径（`scripts/cc1plus_bootstrap.sh`）复测：configure 在 C++14 门禁**之前**的检查
+  全过，唯一致命项是 `config/ax_cxx_compile_stdcxx.m4` 探针 ⇒ **D176 一闭合 configure 就过**。
+  新增可复跑仪器 `scripts/configure_cxx14_probe.sh`（g++ 真值 18/18 证明抽取忠实；
+  dcc 8/18 过，归并成 6 条根因 A–F，详见 `docs/gcc_build_guide.md`）。
+- 第二只生成器程序 `gengenrtl`：**已由 dcc 编出 .o**（69616 B，来源指纹干净），卡在链接：
+  `fancy_abort`（要多只 dcc `.o` 相链 ⇒ D175）与 `strchr_PKci`（glibc 写在 C 头里的
+  `__asm ("strchr")` 声明别名被 dcc 丢弃 ⇒ 新登记 **D181**，覆盖面是整个 libc 互操作）。
+- 构建树事实（2026-10-15 实测）：`/root/gcc-15.3.0/build` 里 2391 个 `.o` **全部**是宿主 gcc 的产物
+  （每只都带 `GCC:` `.comment` 或 `.note.gnu.property`，即 `scripts/libcpp_native_archive.sh` 的
+  反作弊判据），dcc 产物 0 个。该树的价值是**真值 oracle**（`g++ --compiler=g++` 对照、
+  `scripts/dcc_gcc_diff.sh` 单 TU 差分），不是 dcc 的构建进度；`make_r10.log`/`install_r10.log`
+  零 `error:`，即 r10 是一次成功的宿主构建，不是 dcc 构建。
+- **ABI 布局真值面（2026-10-15 19:12 首次全绿）**: 新仪器 `scripts/cpp_abi_layout_gcc_diff.sh`
+  （**免链接**：把 `sizeof`/`offsetof` 发射成一张 `unsigned long LP[]` 常量表，直接从对象段里按
+  符号偏移读出并与 g++ 逐条对拍）对 libcpp `cpplib.h`/`line-map.h`/`internal.h` 抽出的
+  **18 个真实类型 / 108 条** 达到 **PASS 逐条一致**；位域探针头 10 个形状 / 22 条同样 PASS。
+  这条面是**首次**存在的（此前只有人造夹具），它一建立就量出并修掉了三个静默错布局：
+  **D192**（链接期常量初值折不出 `sizeof(类)`/`offsetof`）、**D193**（C++ 侧完全不建模位域，
+  `cpp_buffer.sysp` g++=105 / 旧 dcc=108、`cpp_reader` sizeof g++=1712 / 旧 dcc=1736，
+  修法是 C 前端与 Itanium 布局层**共用同一份** `src/bitfield_layout.rs` 算法）、
+  **D194**（namespace 作用域「原型+定义」落两个符号 ⇒ 链接性合并无从发生）。
+  全套 `cargo test` **3287 passed / 0 failed**，`cpp_abi_gcc_cross_check` 136 例 0 失败。
+- gcc/build (generator programs): 3/4 compiled（**同为 via-host-cc，待按 native 口径复测**）
+  - genhooks.o
+  - gengenrtl.o
+  - genchecksum.o (compiles, link errors remain)
+  - sort.o (parser bug: function body leak)
+
+## 判据覆盖面审计（2026-10-16 01:10 新增，**这条改变「编译成功」的定义**）
+
+`scripts/gcc_tree_cpp_probe.sh` 的五个组件合计只覆盖 **628** 只 TU
+(`gcc/*.cc` 526 + `gcc/cp` 41 + `gcc/c` 11 + `gen*.cc` 34 + `libcpp` 16)，
+而**宿主真值树 `build/gcc/` 里实际进入 cc1/cc1plus 的 `.o` 是 729 只**
+（top 575 含 14 只 `i386*.o`、analyzer 52、cp 41、c-family 23、c 11、text-art 10、
+lto 7、rtl-ssa 6、sym-exec 3、common 1）。⇒ **有 123 只 TU 从来没被测过**，
+全部在 `gcc/config/i386`、`gcc/analyzer`、`gcc/c-family`、`gcc/common`、`gcc/lto`、
+`gcc/rtl-ssa`、`gcc/text-art`、`gcc/sym-exec`。
+（`gcc/rust` 180 / `gcc/m2` 138 / `gcc/fortran` 47 / go / d / cobol / jit 不在
+`--enable-languages=c,c++` 的构建集里，不必计入。）
+
+对这 123 只里可取样到的 **30 只**做了实测（`.work_tmp/unmeasured/probe2.sh`+`probe3.sh`，
+用冻结二进制 `/tmp/dcc_snap_r11`，**必须 `cd /root/dcc` 再跑**——替身 stdlib 头按
+CWD 相对解析，我第一次在 `gcc/` 目录下跑，36/39 全报 `include file not found: memory`，
+那是**取样器自己的错**，不是 dcc 缺陷，已重跑纠正）：
+
+- **25/28 的真实失败是同一条** `invalid use of incomplete type
+  '__dcc_template_generic_wide_int_t_wide_int_ref_storage_n0'` —— 即上面那条按值返回墙。
+  `gcc/config/i386/*.cc`（含 `i386-builtins.cc`/`i386-c.cc`/`driver-i386.cc` 这些
+  GCC 向量扩展最密集的 TU）**全部**先死在这条上，还没走到向量类型那一面。
+  ⇒ **本条修复的收益比账面上更大**：它同时挡住已测的 24 只 generator 与未测面的绝大多数。
+- 顺带查出**替身头缺件**（新独立缺口，与模板无关）：`gcc/config/i386`+analyzer+c-family+common
+  实际 `#include` 的 C++ 标准头是 `memory queue sstream vector`，而
+  `src/cpp/stdlib/headers/` 里**没有 `queue`/`sstream`**；`analyzer/access-diagram.cc`
+  另报 `include file not found: set`（该头存在，需查的是它的**自包含性**），
+  加上此前 `gcc/cp` 的 `include file not found: list`（D180）。
+  ⇒ 需补的替身头集合 = **`queue`、`sstream`、`list`** + 复核 `set` 的可包含性。
+- `driver-mingw32.cc`/`sym-mingw32.cc`/`lto/common.cc` 已 OK（前者依赖 `windows.h` 的
+  `host-mingw32.cc` 在 Linux 构建集外，排行时剔除）。
+
+**判据口径结论**：`gcc_tree_cpp_probe.sh` 全绿 ≠ gcc 编译成功。下一轮该组件要么加
+`--component=cc1plus-objects`（从 `build/gcc/**/*.o` 反推源文件，天然覆盖真值集），
+要么把这四个目录并入现有组件。**先修仪器，再按仪器报的数收敛**，否则会对着一个
+漏了 123 只 TU 的分母做优化。
+
+### cc1plus 的真实链接闭包（2026-10-16 01:13，从宿主成功构建日志反推）
+
+真源是 `build/make_r10.log:2742-2744` 那条把 `cc1plus` 链起来的命令，它给出的**依赖闭包
+比探针覆盖面大得多**：
+
+```
+cp/*.o(41) + c-family/*.o(23) + i386-c.o + glibc-c.o + cc1plus-checksum.o
++ simple-diagnostic-path.o + lazy-diagnostic-path.o
++ libbackend.a            ← gcc/ 主体 + gcc/config/i386 的全部 .o
++ main.o + libcommon-target.a + libcommon.a
++ ../libcpp/libcpp.a      ← 16 只 (现 15/16)
++ ../libdecnumber/libdecnumber.a   (21 只 .c)
++ ../libcody/libcody.a             (8 只 .cc)  ★ 探针从未覆盖
++ ../libbacktrace/.libs/libbacktrace.a (31 只 .c)
++ ../libiberty/libiberty.a        (129 只 .c，已测 126/129)
++ -lmpc -lmpfr -lgmp -lz -lzstd   ← zlib 也在树内构建
+```
+
+**探针从未测过的必需组件，现已实测**：
+
+- **libcody：0/8，八只 TU 的首错一模一样** ——
+  `unsupported opaque declaration:  __attribute__ ((__may_alias__))`。
+  取证链：`fatal.cc → internal.hh:5 → cody.hh:33 → <sys/socket.h>`，
+  `dcc -E` 落盘 `/tmp/sk.i:2624` 看到 glibc 的真身是
+  `struct __attribute__ ((__may_alias__)) sockaddr`（`:2634` 是 `sockaddr_storage`），
+  即**属性写在 class-key 与名字之间**。三行复现 `/tmp/d202.cpp`（struct+union 两种写法）：
+  g++ 打印 `1 2 7`，dcc 直接拒绝。三行都不包含 GCC 的任何东西，所以这是一条
+  **纯前端语法缺口**，且 C 前端早已建模 `may_alias`（`src/parser.rs:1637-1638`），
+  全局修法是让 C/C++ 共用同一套「声明属性位置」文法，而不是给 libcody 开后门。
+  逐个包含测过：`<memory> <string> <vector> <cstddef> <errno.h> <sys/types.h>` 全 OK，
+  只有 `<sys/socket.h>` 红 ⇒ 与替身头无关。
+- 另有 4 只 cc1plus/c-family/analyzer TU 需要探针未建模的**目录级 `-I`**
+  （`libdecnumber`、`libbacktrace`），集成 `--component=cc1plus-objects` 时要按
+  `make_r10.log` 的原样补进 flags，否则又会把「参数缺口」误记成「dcc 缺陷」。
+
+⇒ **目标口径就此收紧为可数的五段**：① gcc 主体 729 只 TU 编过；② libcpp 16 只编过；
+③ libcody 8 只编过；④ libiberty/libdecnumber/libbacktrace/zlib 这些 C 件编过并链得上；
+⑤ `build/` 下 44 只生成器程序必须**编过+链上+跑对**（它们生成 `*.x86_64`/`insn-*.c`，
+跑错就没有 cc1plus）——第 ⑤ 段才是 D175/D181/D190 那条链接面的真正判据。
+
+### 类/枚举定义上的 GNU 属性：九位矩阵实测（2026-10-16 01:17，二进制 01:08）
+
+不是 libcody 的边角，是**一整族 GNU 扩展没建模**。dcc 的 C++ 前端只认
+「属性写在 class-key **之前**」这一种位置，其余全部降级成 `CppDecl::Opaque`，
+由 sema 硬报 `unsupported opaque declaration`（复现文件 `/tmp/ap/{1..9}.cpp`）：
+
+| 写法 | 结果 |
+|---|---|
+| `__attribute__((packed)) struct D {..};` | **OK**（唯一被接受的形态） |
+| `struct __attribute__((packed)) A {..};` | ✗ glibc `sockaddr`/`sockaddr_storage` 就是这么写的 |
+| `struct C __attribute__((packed)) {..};` | ✗ |
+| `struct B {..} __attribute__((packed));` | ✗ |
+| `struct {..} __attribute__((packed)) v;` | ✗ |
+| `typedef struct {..} __attribute__((packed)) T;` | ✗ **glibc 里最常见的那一种** |
+| `struct S {..} __attribute__((packed)) var;` | ✗ |
+| `typedef struct __attribute__((may_alias)) E {..} Ea;` | ✗ |
+| `enum __attribute__((__flag_enum__)) E {A=1,B=2};` | ✗ |
+
+**暴露面计量**：`/usr/include` 里 **121** 只头文件用了 `} __attribute__`
+（即 pos6/7/8 那一族），4 只用了 class-key 位；GCC 树内 3 + 10 只。
+**libcody 0/8 只 TU 全部栽在 pos1**（`cody.hh:33 → <sys/socket.h>`，
+`dcc -E` 落盘 `/tmp/sk.i:2624`），而 `libcody.a` 是 cc1plus 的链接输入。
+
+记账要点：D178 修的是**声明符后缀**属性（`static const char x[4][16] __attribute__((aligned(16)))`），
+**从未覆盖类/枚举定义**这一支。C 前端早已建模 `may_alias`/`packed`
+（`src/parser.rs:1637-1638`），所以全局修法是让 C++ 前端共用同一套属性文法并把它接到
+布局层（`packed` 影响对齐与尺寸，正是 `src/bitfield_layout.rs`/`build_class_abis` 的输入），
+不是给 libcody 开特例。**预计它是任务 #1（按值返回墙）闭合之后的新头号墙**——
+现在先死在模板那一条上的 TU，往前一步就会撞上这条。
+
+### 专家站交接事实（2026-10-16 01:26，务必按此口径读上面的墙排行）
+
+**第一件**: 前一个专家站被 subagent 轮次上限 (150) 截断在编辑中途，把树**编译不过**
+留给了我 —— `src/cpp/native.rs:2446` 有一句落单的 `},`（它要加的臂的开头行从未写出）。
+我删掉那句之后 `cargo build --release -j3` 干净通过 (58 s)。**教训：给专家站派活必须
+要求它「退出前 cargo check 必须过」**，否则交接成本比它省下的时间贵。
+
+**第二件（重要，别被我早先的乐观判断带偏）**: 它只修掉了这条墙的**玩具形态**。
+下面 5 个复现在 01:22 的二进制上**全部编过**（我逐个亲测）：
+`/tmp/f2.cpp`（`answer<1> g(){…}`）、`/tmp/f5.cpp`（`W<int> g(){…}`）、
+`/tmp/d201.cpp`（默认非类型实参）、`/tmp/m2.cpp`（**真 `wide-int.h` 形状**：别名 +
+`inline wide_int_ref get_range(int)` 按值返回定义 + `sizeof`）、
+`/tmp/m3.cpp`（非类型实参是依赖限定常量 `traits<int>::is_sign_extended`）。
+⇒ 「函数按值返回模板特化不要求完整类型」这条假设**已经被穷举掉了**，
+而 `--component=generator` **仍是 8/34、24/26 同一条**
+`invalid use of incomplete type '__dcc_template_generic_wide_int_t_wide_int_ref_storage_n0'`。
+**真正的触发点还没找到**——我连续的假设全部落空，所以交接给下一个专家站的指令是
+**不要再猜，用 `g++ -E` 预处理真 TU 再二分**（真 flags 由
+`.work_tmp/replay/extract.py` 从 `make_r10.log` 抽出来的 759 条真实命令里拿）。
+
+**第三件**: 那个「早读信号」（01:16 的二进制上 f2/f5 过了）当时被我写成进展；
+上面这段就是更正——**玩具复现过了 ≠ 墙退了**。判据只认 probe 的排行与通过数。
+
+### 「替身头」这条路本身 nearing end：dcc 已能啃**真 libstdc++**，只差一条语法规则
+
+2026-10-16 01:27 做一个战略性实验：把替身层**关掉**再编真标准库。关法是
+`src/cpp/driver.rs:17 default_stdlib_include()` 的两级查找（CWD 相对 → 二进制相对）都落空 ——
+即在 `/tmp` 下用 `/tmp` 里的二进制跑，再 `-isystem /usr/include/c++/15` 等路径。
+
+结果：`#include <vector> + <string>` **一路进到 `bits/type_traits.h`** 才停，
+首错是一个具体得不能再具体的构造：
+
+```cpp
+template <typename _Tp, typename _Up, bool = sizeof(_Tp) == sizeof(_Up)>
+struct __is_memcmp_ordered_with { … };
+```
+
+用差分测试把它的边界钉死（`/tmp/n1/n2/n3.cpp`，每条都带 g++ 真值）：
+
+| 写法 | dcc |
+|---|---|
+| `template <typename T, bool = sizeof(T)==8>` 用 `A<long>::v` | ✗ `unsupported opaque declaration`（g++ `A=1`） |
+| `template <typename T, int = 4>` 用 `B<char>::v` | ✗ 同错（g++ `B=7`） |
+| `template <typename T, bool Big = sizeof(T)==8>`（**具名**） | ✓ |
+| `template <typename T, typename U = T>`（无名但**是类型参**） | ✓ |
+
+⇒ **缺口精确到一格**：「**无名**的非类型模板参数**且带默认实参**」。具名带默认、
+无名类型参带默认，两条都是好的。整条模板声明因此降级成 `CppDecl::Opaque`。
+
+**为什么这条值得单独记账**：替身层是类型擦除的 C 运行件（`std::vector` 背后是
+`dccpp_vector`），按项目自己的红线（静默错值不可接受）它**不可能**是 ABI 忠实的终态；
+而 libstdc++ 才是真值。现在实测下来 dcc 与「能直接吃 libstdc++」之间只剩这种
+单点语法缺口，所以**修一条语法，就可能整层退役**——这比继续给替身头补
+`queue`/`sstream`/`list`（任务 #8）的收益高一个量级，#8 的优先级应排在它后面。
+口径提醒：任何「用真系统头」的实验都必须让 CWD 里没有 `src/cpp/stdlib/headers`，
+否则测的仍是替身层，两种模式的结果不可混报。
+
+### ★ 更正上一条结论：真 libstdc++ **不是**「只差一条语法」，实测 0/29
+
+上一条写「dcc 与直接吃 libstdc++ 之间只剩单点语法缺口」——**那是我从一只头文件的
+第一条错误外推出来的，错了**。这次把口径做成可数的：对 GCC 源码实际包含的
+**29 只标准头**逐只单独编译（同一个二进制 `target/release/dcc` 01:22，
+同一份测试文件，只换 include 模式），结果 **0/29 通过**。
+
+**对照实验证明换模式是真的**（这是这类测量最容易被自己骗过去的地方）：
+同一二进制、同一份 `#include <vector> <string>`：CWD=/root/dcc（替身层可见）→ **过**；
+CWD=/tmp + `-isystem /usr/include/c++/15 …`（替身层两级查找都落空）→ **红**。
+所以失败不是取样器造的。
+
+首错归并出**至少四类互不相干的缺口**，不是一条：
+
+| 族 | 症状 | 命中头文件 | 真身 |
+|---|---|---|---|
+| A | `opaque declaration: <typename... _Bn>` | 11 (string/memory/type_traits/functional/unordered_map/tuple/utility/iterator/array/algorithm…) | ~~基类是 pack 展开~~ **诊断已更正**：`template<typename... B> struct S : and_<B...>{}` 这条复现**能编过**，所以不是 pack 当基类。真身 = **函数模板上的尾置返回类型** `auto f() -> …`，源头 `/usr/include/c++/15/type_traits:180-201`（`auto __or_fn(int) -> __first_t<…>…`），见任务 #13 |
+| B | `opaque declaration: <typename _Tp, typename _Up, bool = sizeof(_Tp)==sizeof(_Up)>` | vector/algorithm/map/set/list/queue | **无名非类型参数带默认实参**（= 任务 #10，真实但**只是其中一族**） |
+| C | `indirect call target is not a function pointer: Void` | cstdint/new/optional/compare/iosfwd/variant/span/string_view | `bits/c++config.h` + `bits/gthr-default.h` 里的函数指针调用 |
+| D | `statement kind: OpaqueStmt(" !operator==(__…")` | sstream/exception/fstream/iostream | 比较运算符声明的某种形态 |
+| E | `#error "the <coroutine> header requires -fcoroutines"` | coroutine | 缺 `-fcoroutines` 开关 |
+
+**判据含义（推翻上一条的排序）**：替身层**今天仍是唯一可行路径**，
+任务 #8（补 `queue`/`sstream`/`list`）的优先级**恢复**，不是 #10 的下游；
+#10 从「一修就能退役整层」降级为「A–E 五族里的 B 族，必要而不充分」。
+口径提醒仍然成立：替身层开关是 `src/cpp/driver.rs:17` 的两级查找，
+两种模式的数字**不可混报**，且「单只头文件的首错」不足以推断全局差距。
+
+### ★ 今天最基础的发现：`operator()` 与「临时对象上调成员」两条 C++98 老功能根本没实现
+
+两行文件 + g++ 真值即可复现（`/tmp/op1.cpp`、`/tmp/op2.cpp`）：
+
+```cpp
+struct A { int operator()(int x) const { return x+1; } };
+int main(){ A a; return a(5); }          // dcc: indirect call target is not a function pointer
+                                         // g++: 6
+struct B { int m() const { return 2; } };
+int main(){ return B().m(); }            // dcc: address of complex expression
+                                         // g++: 2
+```
+
+**边界我划清楚了**（避免下一个人误判成「函数指针不会调」）：普通函数指针调用是**好的** ——
+`/tmp/fc1.cpp`（结构体里的 fn-pointer 字段调用）、`/tmp/fc2.cpp`（全局函数指针）、
+`/tmp/fcb.cpp`（函数名到指针的隐式衰减）三例全过。所以缺的具体是
+「**对象当被调者** → 走该类的 `operator()` 重载集」这一条，以及
+「**临时对象做 this** → 先物化再取成员」这一条（链式的也坏：`F()().v` 报
+`member access on non-class`，`/tmp/fcd.cpp`）。
+
+**为什么这条排在前面**（三条独立证据在这里汇合）：
+1. **lambda（任务 #5 / D176-C）是它的下游** —— lambda 降成带 `operator()` 的闭包类，
+   而 `14__test_polymorphic_lambdas` 的首错就是
+   `indirect call target is not a function pointer: Void`，**与 #14 同一缺陷**，
+   不是 lambda 独有的。先修 #14，configure 门会自动少一块。
+2. **真 libstdc++ 的 C 族就是它** —— cstdint/new/optional/compare/iosfwd/variant/span/
+   string_view 这 8 只头文件的首错全是这一条。
+3. **GCC 自己用得很多** —— cc1plus 构建集里 **28** 只 TU 定义 `operator()`
+   （含头文件与 libcpp 共 47），**22** 只用 `std::function`（不调 `operator()` 就用不了）。
+
+⇒ 记账顺序就此调整：**#14 前置于 #5**（已在任务里写成硬依赖），
+修的是「被调者是类类型」与「临时对象物化」两条通用规则，不给 lambda 或某个头文件开特例。
+
+### 墙又换了一面（2026-10-16 01:45 实测，任务 #1 的 mechanism #2 落地之后）
+
+`generator` 首错排行里 **`invalid use of incomplete type
+'__dcc_template_generic_wide_int_t_wide_int_ref_storage_n0'` 已经消失**，
+换成的新头号墙是（同一份排行里 24 只同错，通过数**仍是 8/34** ——
+所以这是「墙换了」而不是「墙退了」，口径要分清）：
+
+```
+base class '__dcc_template_wi_int_traits_t_wide_int_ref_storage_n0' not found
+  = wi::int_traits<wide_int_ref_storage<false>>  作为基类找不到
+```
+
+真源在 `gcc/wide-int.h` 的**三行组合**里：
+
+- `:427` `template <typename T> struct int_traits;` —— 主模板**只有前向声明**；
+- `:1026-1007` 偏特 `struct int_traits < generic_wide_int <storage> > : public wi::int_traits <storage>`
+  —— **它的基类本身又是一个依赖的 `int_traits` 实例化**；当 `storage = wide_int_ref_storage<false>`，
+  这个基类必须选中
+- `:1106` `struct int_traits <wide_int_ref_storage <SE, HDP> >` —— **另一个偏特，且声明在使用点之后**。
+
+⇒ 这条恰好是项目里三套机制的**交点**，各自都已有机器、但没人把它们接在一起：
+D179 的依赖基类（`resolve_base_class`/`substitute_base_specs`）、D198 的偏特选择
+（实参本身是特化的模板 id）、以及「声明晚于使用」。
+**全局修法**：基位是依赖模板 id 时，先把外层实参代入、再走**与非基类位置同一个**偏特选择器；
+**不许**拿主模板的空壳当答案（那会把基类布局排错 = 静默错值，本项目的红线）。
+已开任务 #16，并明确写「#1 未收口前不要动」——同一个 `native.rs`/`sema.rs` 区域。
+
+顺带今天做掉的三项**排除性**结论（省得后人重复查）：
+① E 族（`-fcoroutines`）在 cc1plus 构建集里只影响 **1** 只 TU（`gcc/cp/coroutines.cc`），不必先投资；
+② 真实构建传的 `-f` 开关 dcc **全部认识**（`-fno-exceptions/-fno-rtti/
+`-fasynchronous-unwind-tables/-fno-PIE/-fcf-protection`），只有 `-fcoroutines` 会 warn+忽略，
+不存在「静默吞开关导致产物不对」这一类隐患；
+③ dcc 默认 `__cplusplus` 是 C++17，而探针钉的是 `-std=gnu++14`——实测同一批 TU 两种档位
+结果一致，所以**探针目前没有因为档位偏松而漏报**。
+
+⇒ 上面那段「三套机制的交点」的推测**已被差分实验推翻**，真因只有一条，见下。
+
+### ★★ 本轮最值钱的结论：默认模板实参没有被补齐到完整元数（任务 #16 的真因）
+
+两个文件只差一处写法，g++ 真值都是 `v=7`：
+
+```cpp
+template <bool B, bool D = true> struct S { long x; };
+template <typename T> struct tr;
+template <bool B, bool D> struct tr< S<B,D> > { static const int v = 7; };
+template <typename X> struct box : tr<X> { };
+
+box<S<false>     > b;   // /tmp/t16d.cpp  默认实参**省略**  ⇒ dcc FAIL
+box<S<false,true> > b;  // /tmp/t16e.cpp  默认实参**写全**  ⇒ dcc PASS
+```
+
+⇒ **默认模板实参在进入「偏特匹配 / 实例键计算」之前没有被补到完整元数**：
+`S<false>` 在键里仍是 1 个实参，而偏特模式 `S<B,D>` 要 2 个，于是**没有任何特化匹配**，
+基类解析为空。
+
+**范围已证（不只是基类位）**：同一套声明下，`/tmp/t16f.cpp` 里
+`tr<S<false> >::v` **不当基类、直接访问** 也红（g++ `direct=7`），
+`/tmp/t16h.cpp` 写全默认实参就过。同一条缺陷在两种使用位置**打印成两种不同的错误**：
+
+| 使用位置 | 症状文本 |
+|---|---|
+| 当基类（`box<S<false>>`） | `base class '..._wi_int_traits_t_wide_int_ref_storage_n0' not found` |
+| 直接访问（`tr<S<false>>::v`） | `undeclared identifier …` |
+
+**对排期的直接含义**：`gcc_tree_cpp_probe.sh` 的排行是按**首错文本**分桶的，
+所以这一条缺陷大概率被计进了**不止一墙**。修它应当一次性让多行错误同时消失，
+而不只是消掉 24/26 那条基类行——复核时按「消失的错误行数」而不是「通过数 +1」来判收益。
+修法收口在**匹配器**（补齐到完整元数，含 `bool HDP = SE` 这种引用前参的默认值），
+不要只补 `resolve_base_class`，也不要只补键打印。
+
+这条正好闭合了我在本次会话一开始就看到、却**两次误判**的线索：真墙里的键
+`__dcc_template_wi_int_traits_t_wide_int_ref_storage_n0` 只带**一个**非类型实参（`n0`），
+而 `wide-int.h:350` 是 `template <bool SE, bool HDP = true> class wide_int_ref_storage;`，
+`:1106` 的特化写的是 `int_traits<wide_int_ref_storage<SE, HDP> >` —— **两个**。
+与 t16d/t16e 的差异完全同构。
+
+**两条我自己提过、现已证伪的猜测（记下来免得重走）**：
+- 「特化声明晚于使用」**不是**触发条件：`/tmp/t16_reordered.cpp` 把晚声明搬到前面，照样红。
+- 「基类是依赖模板 id」**也不是**充分条件：`/tmp/t16b.cpp`（具体特化当基类）与
+  `/tmp/t16c.cpp`（依赖基类 `tr<S>`，无默认实参）**都能编过**且与 g++ 一致。
+
+**全局修法的形状**（用户要的「从全局出发」）：在**一个**收口处把模板实参表补齐到完整元数
+（含 `bool HDP = SE` 这种**引用前一个参数**的默认值），位置在算实例键与偏特匹配**之前**。
+**不要只补 `resolve_base_class` 一条路** —— 省略默认实参在**任何**实参位置都会出现，
+只修基位等于把缺陷留在别处。且很可能与任务 #10（无名带默认的非类型参数）、
+#13（`W_T` 未被替换的键）是同一条归一化缺口的三个面，**排期前先验证三者是否一修同消**。
+
+### 独立复核（2026-10-16 02:01，用冻结二进制 `/tmp/dcc_r15` = 01:47 产物，不与专家站共用日志目录）
+
+用 `SKIP_BUILD=1 SKIP_MATRIX=1 WORK_DIR=.work_tmp/gate-r15` 跑现成的
+`scripts/cpp_native_feature_gap_report.sh`（它自带「二进制陈旧就硬错退出」的防呆，
+正是我今晚踩过两次的坑应有的仪器化形态）。**独立确认**了专家站之外的数字：
+
+- **libcpp 15 / 16**，唯一失败仍是 `lex.cc` 的
+  `char v16qi __attribute__ ((__vector_size__ (16)))` ⇒ **D187**（GCC 向量类型）。
+- **generator 8 / 34**，其中 **24/26 同一条** = 上面 ★★ 段那条
+  **默认模板实参未补齐元数** 的基类墙 ⇒ **任务 #16 就是当前单点收益最高的修复**，
+  与专家站自己的读数一致（不是采信它的报告，是同一二进制上另跑一遍得到的相同结论）。
+- **gcc-cp / gcc-c：本轮作废，不是结果。** 跑这两组时 load 冲到 6.7/8，逼近用户
+  「不许 CPU 100% 否则 SSH 掉线」的红线，我主动把它们杀了；报告里那两行
+  `0 / 41`、`0 / 11` 后面都跟着 **「完整性: 队列不完整（只落 4 条 / 1 条）」** ——
+  这是我自己打断的产物，**绝不能读成「gcc-cp 0/41」**。gcc-cp 的真实数字待专家站或下一轮
+  在有余量时重跑。
+- 操作教训（已付过代价）：`pkill -f <模式>` 在 Qoder 的 `bash -c` 包裹下会
+  **匹配到执行命令的那个 shell 自己**，我两次把自己杀掉（exit 143）。
+  要停自己的负载就用 `ps` 拿到 PID 后 `kill -TERM <pid>`，且必须同时杀**父进程**，
+  否则 `xargs` 层会立刻重 spawn 工人进程（我第一次只杀了工人，负载没降）。
+
+### 特性需求普查（2026-10-16 02:20，分母=cc1plus/cc1 真实构建集 725 只 .cc）
+
+文件清单 `/tmp/buildset.txt`：`gcc/*.cc` + `cp c c-family common analyzer lto rtl-ssa text-art
+sym-exec config/i386` + `libcpp` + `libcody`（`gcc/rust`/`m2`/`fortran`/`go`/`d`/`cobol`/`jit`
+不在 `--enable-languages=c,c++` 里，不计）。
+
+| 缺失特性 | 命中的 TU 数 | 占构建集 |
+|---|---|---|
+| **range-based for（任务 #6）** | **161** | **22%** ← 最大的单一特性缺口 |
+| `constexpr` 关键字 | 44 | 6% |
+| lambda 捕获 / `noexcept` | 各 27 | 各 4% |
+| `operator()` 定义（#14） | 10 | 1% |
+| `decltype` | 19 | 3% |
+| GCC 向量类型 `__vector_size__`（D187） | 1 | 0%（就是 `libcpp/lex.cc`） |
+| 类/枚举定义上的 GNU 属性（#9） | 1 | 0% |
+| 空特化 `X<>::` | 2 | 0% |
+| **真·尾置返回类型 `auto f(..) -> T`（#13）** | **≈0** | 2 只命中**都在注释里** |
+
+**普查过程里我自己抓出并纠正了三处错账**（都记下来，防止再被引用）：
+
+1. **`#13 尾置返回类型被高估到 55%**：我第一版正则 `\)[[:space:]]*->` 把 C 的
+   `l->loc)->locs` 也算进去了。改成要求 `auto 名字(...) ->` 之后，构建集里**只有 2 处、
+   且都在注释里**。⇒ **#13 对「用 dcc 编 GCC」这件事几乎不重要**，它只挡住
+   真 libstdc++ 的 A 族（11 只头文件）。排期上应降到 libstdc++ 专项里，不要占 GCC 构建主线。
+2. **`#14` 里「22 只 TU 用 std::function」是错的**：那 22 是 `gcc/` 递归含头文件的文件数；
+   按真实构建集的 .cc 算，**std::function 命中 0**。`operator()` 定义是 10 只 TU（含头文件
+   递归才是 47）。⇒ #14 的**真实收益面比我写的窄**，但它同时是 configure 门
+   `14__test_polymorphic_lambdas` 与 libstdc++ C 族（8 只头文件）的真因，仍然该做，
+   只是**别再用那个 22 去论证优先级**。
+3. **`#6 range-for 被低估了 6 倍**：先前我按 `gcc/*.cc` 一个较严的正则数出 26，
+   这次在完整构建集数出 **161**（抽查命中行确为
+   `for (auto offset : m_all_offsets)` 这类真代码；分布 gcc 顶层 107、analyzer 22、cp 21、
+   text-art 6、rtl-ssa 2、lto 1）。⇒ **模板墙清掉之后，range-for 是最该做的特性**。
+
+普查口径提醒：这类 grep 数出来的都是**上界**（关键字出现 ≠ 该 TU 真用到未实现的那条），
+所以引用时必须带「命中 TU 数」而不是「缺陷数」；且模式一定要抽查样本行，
+否则就会像我这次一样把 `->` 的成员访问算成尾置返回类型。
+
+### 02:24–02:53 实测块（协调者本人复核，二进制 md5 前缀 9c5c3145 → 5fd322ab → cebfa02b）
+
+**默认实参元数墙：先确认「没落地」，再确认「落地了」。** 02:24 用 9c5c3145 重跑全套差异，
+`t16d/t16f/t16/t16_reordered` 全部仍 FAIL —— 上一个专家站死在中途，改动并未进树。
+根因这次定位到行：`src/cpp/template.rs:1777`（`PatternArg::Spec` 分支里
+`concrete.len() != args.len()` 直接判不匹配）＋ `:1691` `destructure_specialization`
+把实参表**按书写形态**原样交出（不补默认）＋ `:1495` `fill_default_args_for_matching`
+（D113 旧物）只在 `instantiate_class` 顶层调用一次，因此**嵌套**实参永远走不到它，
+且它照抄 `td.defaults`，无法表达「默认值引用同表更早形参」（`bool HDP = SE`）。
+修复口径 = 在 `fold_arg` 的 `MangleType::Template` 分支（`:2502`，本来就递归下钻）
+做**唯一一处**元数归一，让 `X<false>` 与 `X<false,true>` 塌成同一个类型键、同一个实例。
+
+02:35 用 5fd322ab 复核：`t16d/t16f/t16` 转 PASS，`t16e/t16h/t16b/t16c/t16_same` 无一退绿。
+**真 TU 验证**（不是替身夹具）：`gimple-match-1.cc`（725 KB，用 `build/gcc` 的真实 flags、
+正确 cwd）越过了原先那条 `base class '__dcc_template_wi_int_traits_t_wide_int_ref_storage_n0'`，
+新首错换成
+`out-of-line member 'get_precision': unknown class 'wi::int_traits<wi :: hwi_with_prec>'`
+—— 即 `gcc/wide-int.h:2061`（偏特化里**只声明**成员）＋ `:2079`（命名空间外
+`wi::int_traits <wi::hwi_with_prec>::get_precision` 行外定义）这条「显式特化的行外成员定义」
+通道，错误串里那个多出来的空格（`wi :: hwi_with_prec`）说明限定型 id 的类限定符
+没有归一到注册特化时用的同一个键。任务 #20。最小复现 `/tmp/xs2.cpp`（g++ 接受、dcc 拒绝）；
+**警告**：我最早写的 `/tmp/xs1.cpp` 是错误形状，g++ 自己也拒绝（`invalid use of incomplete type`），
+别照它去修。
+
+**从元数墙里分裂出来的另一条独立缺陷（#19）**：`template <typename X> using K = tr<X>; K<int*>::v`
+在**完全不含默认实参**的情况下也报 `undeclared tpl static access`，而 g++ 两个形态都接受
+（`/tmp/t16_alias_plain.cpp` 期望 5、`/tmp/t16_alias_full.cpp` 期望 7，均实测）。
+建集里的需求普查（`X_traits<...>::` 之类命中 22 只文件）全是**类模板**、本来就能过，
+所以 #19 不该插到 range-for/#17 前面 —— 数字说了算。
+
+**专家站本轮自测里两条未闭合项（我读它 02:46 的 `tests_current.txt` 得到的，不是它报的）**：
+① `test result: FAILED. 2209 passed; 1 failed`，唯一失败是
+`cpp::sema::tests::member_access_on_reference_param_drives_instantiation`，
+panic 于 `src/cpp/sema.rs:15083`（`member 'len' not found`）—— 它自己 D199 期的护栏被这次
+sema 改动打掉了；② `cpp_abi_gcc_cross_check` 套 `8 passed; 1 failed`，夹具
+`d199_member_access_use_point_via_alias_ref` 是**静默错值**：g++ `via_ref=7`，dcc `via_ref=2`，
+而 `size/off` 全对（2=主模板值，7=特化值）—— 比硬错更危险，因为对象文件会带着错答案出厂。
+证据可信度提醒：现在全库 grep `via_alias_ref` **一无所获**，而 `before_tests.txt` 根本不是基线
+（它是一段 E0425 编译失败日志），所以 02:46 那次跑的是**正在变动的树**，前后差值一律作废，
+#16 必须等一次「树已落定 + 基线真实」的干净门禁跑，且「删夹具」不能当修复。
+
+**第一次把真实库编出来（#17 的 zlib 半边）**：`cp -a` 出 `build/zlib` 的隔离副本，
+只删 `*.o`/`libz.a`、**保留 `.deps/`**（删了 make 就报 `No rule to make target .deps/…Po`），
+`nice -n 19 ionice -c3 make CC=dcc AR=ar RANLIB=ranlib -j1` → **rc=0**，13 只 TU 全过、
+`ar cru libz.a` + `ranlib` 成功（宿主 `libz.a` 447356 B 一字未动，作真值）。
+但产物**运行即段错误**：`adler32_z` 里 `movzbq (%rax),%rax`，`rax=[r13-0x78]+6`，
+由 `adler32` 在 `zlib/adler32.c:6287` 调入；宿主真值 `adler=29db0446 crc=5a82fcc4`、
+`compress2 rc=0 len=24`、`match=1`。任务 #21。同一批产物还暴露两条系统性缺陷：
+③ **ELF 符号表过量发射** —— `nm -u` dcc 的 `libz_a-adler32.o` 列出 `_Exit/__environ/
+__getpgid/__memcmpeq/__mempcpy/__stpcpy/__stpncpy/__strtok_r/__xpg_strerror_r/a64l` 等源码
+根本没用到的 UNDEF（宿主那只**一个都没有**），链接时被 glibc 的过时符号告警桩接走，
+污染**每一次**真实链接；④ **DWARF 坏** —— `DW_FORM_strp pointing outside of .debug_str`，
+gdb 因此无法在 dcc 自己的产物里映射源码行（用户明确要用 gdb，这条必须修）。
+
+**基线地面事实（省得下次再查）**：宿主参考构建是**完整**的 —— `build/gcc/cc1`、
+`build/gcc/cc1plus`、`build/libcpp/libcpp.a` 都在，`build/gcc` 有 575 只宿主 `.o`，
+所以下游任何比对都有真 g++ 产物作参照。反过来，**整棵树里没有宿主链接好的 `fixincludes`
+可执行文件**（`find build* -name 'fixincludes*' -type f -executable` 为空，
+`build/fixincludes/` 只有 7 只 `.o`＋`fixinc.sh`＋生成的 `fixincl`），要运行时真值必须
+先自己用宿主 gcc 链一份。`commands.jsonl` 的 `cwd` 字段对这些条目不可靠（同一行
+fixincludes 命令挂在 libcody/lto-plugin 目录下），所以 #17 一律走真实目录里的 `make`。
+构建总盘：759 条编译命令 = 731 只 `.cc` + 28 只 `.c`；纯 C 最早就绪的两块是
+zlib 13 只、fixincludes 7 只（`commands.jsonl` 里 14 条 fixincludes 即这 7 只文件跨多个
+make 目录的重复）。
+
+**range-for 的真实状态（纠正「只差降级」的说法）**：`src/cpp/*.rs` 与 `src/ast.rs` 里
+`RangeFor/range_for/RangeBasedFor` **零命中**，`parse_for_stmt`（`src/cpp/parser.rs:14823`）
+根本没有 `TokKind::Colon` 分支 —— 也就是说 range-for **连解析都没有**，是前端到后端的整条
+缺失，不是 codegen 缺一条降级。GCC 侧形态普查：`auto &X`/`const auto &X`/`auto X` 之外还有
+**显式类型声明符**（`edge e :` 33、`use_info *use :` 27、`tree arg :` 17 等），被遍历对象既
+有成员 `begin()/end()` 也有 `path.get_segments()` 这类返回容器，还包含 C 数组那条
+[stmt.for]/1.4 特例。
+
+### CPU 闸门事故与强制手段（2026-10-16 03:02–03:05，用户硬约束：编译过程中注意cpu占用，不要让cpu100%，ssh断开）
+
+03:02 我查 `ps` 时发现**六个**并发编译在跑（`target/release/dcc` ×4 + `./v3_dcc` + `/tmp/lb_gcc`），
+1 分钟 load 从 6.70 爬到 **7.12/8** —— 两个专家站都**没有遵守**简报里的 `JOBS<=3`。
+处理方式（不破坏任何在跑的工作）：① `renice -n 19` 把 ni=0 的两个编译压到最低优先级；
+② `renice -n -20` 把 `sshd-session`(650100) 与其 node 宿主(650150) 提到实时优先级，
+先把用户的会话保下来；③ 对三个**最新**的 worker 做 `kill -STOP`（约 45 秒）再 `kill -CONT`，
+把并发从 6 压到 3 —— 用 STOP/CONT 而不是 kill，因为 kill 会让父进程重生成子进程并污染探针数据。
+结果：load 7.12 → 4.77 → 3.83。**教训：只在简报里写数字约束是无效的。**
+
+**今后强制手段（本机已实测可用）**：`systemd-run`（systemd 259）支持 cgroup 级硬上限，
+所有探针/构建命令必须包在配额里，而不是指望 agent 自觉：
+
+```bash
+systemd-run --scope -p CPUQuota=250% nice -n 19 ionice -c3 env DCC_NO_PARALLEL=1 \
+    bash -c 'JOBS=2 scripts/gcc_tree_cpp_probe.sh gcc-cp'
+```
+
+`--scope` 会把整棵子进程树放进同一 cgroup，因此 `make -j` 与 dcc 自带的每 TU 线程池
+**一起**被限死在配额内（`--user --scope` 亦可用，两条路径 03:05 都实测过）。
+每个专家站最多分 250%（2.5 核）；两个站同时跑时总和不超 500%，给系统与 ssh 留出余量。
+协调者的职责包括**主动查 `uptime`**：load 越 6 就 STOP 多余 worker，别等它自己降下来。
+
+### 完成度审计（2026-10-16 03:08，逐条对照目标，**结论：远未达成**）
+
+目标原文：「目标是 gcc 15.3.0 编译成功 / 继续用 dcc 编译 gcc-15.3.0，发现并解决编译中的问题 /
+/root/gcc-15.3.0 / 补充缺失特性要从全局出发彻底解决 / 可用 gdb 与 diff_test /
+注意 cpu 占用，不要让 cpu 100%、ssh 断开」。把它拆成可核对的交付物，逐条摆证据：
+
+| # | 交付物 | 现有**证据** | 缺口 |
+|---|---|---|---|
+| 1 | dcc 能把 gcc-15.3.0 的源码**编成 .o** | 真实构建集 = **759 条编译命令（731 `.cc` + 28 `.c`）**。已实测的只有：`libcpp` ~15/16、`generator` 8/34、`gcc/cp` 0/41（在跑）、纯 C 侧 fixincludes 3 只 TU 通过、zlib 13 只 TU **编译全部通过** | cc1plus 闭包 731 只 `.cc` 里，**绝大多数从未被真实测过**；已测组件的通过数**没有一个是全部通过** |
+| 2 | 归档成库（`.a`） | zlib：`ar cru libz.a` + `ranlib` 成功（rc=0） | `libcpp.a`/`libbackend.a`/`libiberty.a` 等尚未走过 dcc 归档路径 |
+| 3 | **链接**出可执行文件 | 无。链接门禁 G2/G3/G6 仍 FAIL（D175/D181/**D190 跨 TU 全局静默零值**） | 一次真实的「dcc 编译→dcc 链接」都还没发生过（#17 的 fixincludes 半边就是为补这一格） |
+| 4 | 产物**跑对** | **零**。zlib 13 只 TU 编出来的 `libz.a` 链接后在 `adler32_z` 段错误（#21） | 至少要有两个真实程序（zlib 往返 + fixincludes 输出）与宿主真值逐字节一致 |
+| 5 | 「从全局出发彻底解决」 | 本轮所有修复都是**机理级**：#16 元数归一（`template.rs:1777`/`:2502` 一处闸口）、#19 别名展开漏查 `alias_templates`（`parser.rs:17004`）、#20 行外特化成员定义的键归一、#21 C 后端 codegen + ELF UNDEF 过发射 + DWARF `.debug_str` | 没有一处是 wide-int/libcody/某头文件的特例；但 #16 留下两条**未闭合**（`sema.rs:15083` 断言、`via_ref=2` 静默错值），且 generator 通过数**没涨**（8/34 → 8/34） |
+| 6 | 用 gdb / diff_test | 用了：#21 的段错误就是 `gdb -batch` 打到 `movzbq (%rax)` + 回溯定位的；`repro_cpp_run.sh`/`cpp_abi_layout_gcc_diff.sh` 提供 g++ 真值差分 | gdb 被 dcc 自己的坏 DWARF 拖累（见 #21 第 2 条） |
+| 7 | CPU 约束 | 全程 `nice/ionice/-j` 控制；03:02 越线（load 7.12/8）后已 STOP/CONT 压回并 `renice` 保护 sshd；改用 `systemd-run --scope -p CPUQuota` 硬配额 | 简报里的数字约束被两个专家站实际违反过，**必须**换成 cgroup 配额 |
+
+**诚实距离**：目标要求的是「整棵 gcc 编出来」，当前实测是「单组件里 8–15 只 TU 能编，
+且编出来的 C 产物跑错、C++ 产物还过不了 #20 这面墙；一个程序都没链起来跑对」。
+因此下面这些**不能**当作达成：测试数 3309 通过、zlib rc=0、探针绿了多少、修了多少债号。
+唯一算数的终态是 `make` 在 dcc 下把 cc1plus 走到链接并跑对，或退一步：
+#17 的两个真实程序（zlib 往返 + fixincludes）输出与宿主逐字节一致。
+
+### 探针基线快照（2026-10-16 03:19，**全部是子集口径**，用于 #20 修复后的对照）
+
+仪器覆盖面（`scripts/gcc_tree_cpp_probe.sh` 只认 5 个组件，无 `--files=`，无
+analyzer/config/text-art/lto/rtl-ssa/sym-exec/common）—— 所以以下每个数字都必须读成
+「该子集」，**不是** cc1plus 真实闭包（725 只 `.cc`）：
+
+- `generator`：**8 通过 / 26 失败（共 34）**，26 条首错**全是** #20
+  `out-of-line member 'get_precision': unknown class 'wi::int_traits<wi :: hwi_with_prec>'`；
+  另有 2 条 `OpaqueStmt(" (fsca…` 混在其中（同一排行里）。
+  对照 00:41 那次：当时也是 **8/34**，只是 24/26 的首错是
+  `invalid use of incomplete type`。**通过数没涨，墙换了一层。**
+- `libcpp`：~**15 通过 / 1 失败（共 16）**，唯一失败仍是 `lex.cc`（D187 `__vector_size__`）。与 00:41 持平。
+- `gcc-cp`：跑到 12/41 时 **0 通过 / 10 失败（另 2 在跑）**，10 条首错**同样全是 #20**。
+  这条很有说服力：`class/call/constraint/constexpr/contracts/coroutines` 六个先完成的 TU
+  无一例外死在同一行 `wide-int.h:2079`，因为几乎所有 GCC C++ TU 都经
+  `tree.h`/`coretypes.h` 把 `wide-int.h` 拖进来。
+- 此前被我自己判为 **VOID** 的数（`gcc-cp 0/41`、`gcc-c 0/11`）不要与本轮混用：
+  那两组是我 00:5x 用 `kill` 掐断队列留下的半截记录，**不是测量**。
+
+结论（写死，防下轮自欺）：**#20 目前是唯一能把「通过数」而不是「首错」推动的 C++ 修复**，
+因为它站在公共 include 链上；但 [temp.expl.spec] 那面墙之后还有什么，**现有仪器看不见**
+（lowering 遇第一个硬错即返回，探针又只 `grep -m1`，见任务 #23）。所以 #20 落地后
+必须重新排行并**明说**是「墙退了」还是「墙又换了一层」——上一轮我把后者写成前者一次，
+这一轮不许再犯。
+
+### 第一次真实端到端「编出来而且跑起来」（2026-10-16 03:40，我本人实测，非专家站汇报）
+
+链条：`dcc_licm`（03:32 的产物，含 03:29 `src/loop_opt.rs` 的 LICM 重写）用
+`make -j1 CC=… AR=ar RANLIB=ranlib` 编完 **zlib 13 只 TU** → `libz.a`；
+再用 **dcc 自己的内置链接器**：`dcc -o ztest_selflink ztest_self.o zlib-dcc/libz_a-*.o`
+→ rc=0，产出 **717352 字节 `ELF 64-bit LSB pie executable, x86-64, dynamically linked`**；
+运行 **rc=0 且打印 `adler=a89914aa`（与宿主逐位相同）**、`ver=1.2.11`。
+
+**为什么这条证据关键**：dcc 链出来的程序，与用宿主 `gcc` 链同一批 dcc 目标文件的程序
+**行为完全一致**（两边都是 `crc=7a16bb03 compr_rc=-2`）。于是两件事被干净切开：
+- **链接这一步在此工作负载上是可信的** —— dcc 能把 14 只 dcc 目标文件 + libc
+  解成可运行的 PIE，没有链接期损坏。G2/G3/G6 那些门禁只是这件事的模拟，此前
+  **从未有真实程序验证过**。
+- 剩下的错值是**编译器**缺陷（`crc32.c` 的 crc32 错、`deflate.c` 的 `compress2=Z_STREAM_ERROR`），
+  **不是**链接器问题 → 记在 #21，**不要去 `src/link/` 里找 crc32**。
+
+顺带发现一条真实驱动缺陷：`dcc -o out prog.c *.o` 报
+`mixed input types; compile sources with -c first, then link .o files`。
+gcc/clang 都接受源码+目标文件混写，构建系统也确实这么发命令，这是驱动要补的一小格
+（我是因为先按最自然的命令行试才撞上的）。
+
+**这条里程碑不能当成目标达成**：只有一个程序、一种工作负载；
+`--whole-archive`/`-l`、D175 linkage、D181 `__asm__` 别名、D190 跨 TU 全局静默零值
+都还没有被真实程序验证过（#4 仍开着）；#17 的完成条件仍是
+`diff <(./ztest_host) <(./ztest_selflink)` 为空，再加 fixincludes 半边
+（注意：整棵树里没有宿主链好的 fixincludes 可执行文件，得先用宿主 gcc 自己链一份真值）。
+
+### LICM 重写就是 zlib 崩溃的真因（03:36 我读工作树看到的，不是听来的）
+
+`src/loop_opt.rs`（+872/-92）把旧的「无依赖分析的 `licm_block`」重写成 fail-closed 三前置条件：
+候选不得读循环会写的东西（循环里只要有任何无法归因到「不取地址的 auto 标量」的写 ——
+指针/数组/成员/全局/static/调用/asm —— 候选就不许读全局、static、被取址的局部）；
+循环不得读写候选所写者，且候选必须幂等（`v = rhs` 的 rhs 不读 `v`，这正是
+`v += 1`/`v++`/`v = v+1` 永不外提的依据，判据是展开后的自读赋值而非 op 字段）；
+循环必须可证明至少执行一次（do-while 天然满足，while/for 要首次为真），
+外加 `#pragma STDC FENV_ACCESS ON` 时整趟不外提。落点是**该循环自身的 preheader**。
+不可见控制流（goto/label/switch/return/本层 break|continue/volatile/asm/受保护调用/
+语句表达式/复合字面量）整环不参与；遮蔽用 `seen != 1` 判不可靠；
+`_Atomic`/`static`/`_Thread_local`/`__seg_gs|fs`/`register asm`/`cleanup` 各有独立事实位。
+
+**意义超出 zlib**：GCC 本身是 `-g -O2` 构建的，所以在此之前 **dcc 发出的每一只 -O2 目标文件**
+都可能带着被错误外提的代码 —— 这直接威胁「编译成功」四个字的含义，也值得回头重查
+D190（跨 TU 全局静默零值）是否本就是同一个病根。我自己早先的两条猜测
+（K&R 定义、`OF((...))` 原型）都找错了层；崩溃签名 `movzbq (%rax)` 且
+`rax = [栈槽] + 6` 正是「指针前进量被提到循环外、环内归纳变量再没更新」的样子。
+另：我此前说「C 侧基本就绪」是**凭编译成功说的**，没验证产物正确性 —— 那句话现在作废。
+
+## 07:47 实测块 (D204 / D206 / D207, 协调者亲测, 非 agent 转述)
+
+二进制 `target/release/dcc` md5 **3faafcf0** (07:46:40)。全部数字都在这一枚二进制上重测。
+
+- **D204 (限定 template-id 按已走作用域解析) 已闭环**。`/tmp/t20{a,b,c,g,h}.cpp` 五例
+  编译**且运行**到 g++ 同一退出码 7/7 (`t20c/h` = 命名空间内声明的显式特化 + 类外定义,
+  `t20g` = 跨命名空间书写的 `template<> struct ns::tr<ns::X>` 声明)。负例 `xs4`
+  (主模板成员不带 `template<>` 的类外定义) **仍然是硬错** —— [temp.expl.spec]/1 守住。
+  05:57 那次权威扫描 (md5 a1b40e9f) 里 generator 的 25 例
+  `out-of-line member 'get_precision': unknown class 'wi::int_traits<wi :: hwi_with_prec>'`
+  **一条都不剩**, 墙确实换了层, 不是只换了文本。
+- **D206 (unnamed NTTP 带默认实参的解析) 由 nttp-default-expert 落在 parser.rs**;
+  他隔离验证 7/7 个 generator TU 从 `wi::precision_type` Opaque 上移开, 后继首错是
+  `poly-int.h:446` 的 `<unsigned int N, typename C>` Opaque (嵌套模板头 + 类外
+  `inline constexpr` 变参构造 + `typename poly_int_fullness<sizeof...(Cs) >= N>::type ()` 成员初始化)。
+- **D207 (我修的回归)**: range-for 的「声明先行、冒号定夺」识别在冒号落空时直接 `Err`
+  出去, 顶层容错把**每一条带声明初始化的经典 for** (`for (int i = 0; i < n; ++i)`) 降级成
+  `OpaqueStmt` —— 这就是 generator 从台账里的 8/34 掉到 5/34 的原因, 不是「新墙变多了」。
+  修法: 声明认下来之后, 冒号不在就把这条声明当作 for-init-statement 继续走经典路径
+  ([stmt.for]/1 两种形态共享语法前缀, GCC 同法), 不再报错。`/tmp/rf1.cpp` 现在编得过。
+- **D205 range-for 展开 (`Sema::build_range_for`) 落地**: `__range`/`__begin`/`__end` 全部
+  声明成 `decltype(auto)` 交回 `CppStmt::LocalVar` 臂推导, 成员优先 ([iterator.range]/1)、
+  自由函数回退、数组走 [stmt.for]/1.2 的 `T (&)[N]` 形态。`/tmp/rf2.cpp` (类内
+  `begin()/end()`) 编译+运行与 g++ 逐位一致 (6/6)。
+  两处仍开: 数组情形报 `multi-index on non-array/pointer` (task #24, 我的解引用修正还没生效,
+  说明 `__range` 的实际类型既不是数组也不是引用 —— 需要 trace 才能定位);
+  `std::vector` 替身缺 `begin/end` 的事我已补 (task #25), 但 `scripts/repro_cpp_run.sh`
+  在链接期拿不到 `dccpp_vector_*` 运行时符号, 所以 rf1 的**运行**等价还没证 (工具缺口, 不是编译器)。
+
+诚实记录: 本台机器上 `cargo build --release` 从 dirty 树出发 5 次全绿 (05:50 那次除 range-for
+lane 的 5 个缺失函数外无其他错误), 但 **`cargo test` 全量回归在 D206 之后还没跑过** ——
+arity-expert 的 3310/2 基线不能当作当前树的数字。
 
 ## Key Fixes Applied
 

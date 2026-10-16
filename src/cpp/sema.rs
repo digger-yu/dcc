@@ -991,6 +991,15 @@ pub struct Sema {
     current_fn_is_const: bool,
     /// 静态局部变量命名计数器（生成唯一 linkage name）
     static_local_counter: usize,
+    /// D203: range-based for 展开里合成变量 (`__for_range` / `__for_begin` /
+    /// `__for_end`) 的编号发号器。
+    ///
+    /// 名字**必须每个循环唯一**: 嵌套 range-for 若共用 `__for_range`, 内层的声明会
+    /// 遮蔽外层, 而外层的条件/增量语句在外层 for 作用域里查名 —— 遮蔽本身合法,
+    /// 但一旦某个作用域被复用 (模板体重入、lambda 提升) 就会拿错迭代器。
+    /// 唯一编号把「靠作用域区分」这个隐式依赖彻底拿掉; 前缀仍用 `__for_` 词干,
+    /// 让调试器里读得出这是标准给 `__range`/`__begin`/`__end` 起的那三个名字。
+    range_for_counter: usize,
     /// 当前函数内由 `T(args...)` 匿名临时量登记的栈上槽位符号
     /// (在 build_function 结束时统一发射为函数体最前面的 Decl 语句)
     func_temps: Vec<SymbolId>,
@@ -1317,6 +1326,7 @@ impl Sema {
             pending_friend_defs: HashMap::new(),
             current_fn_is_const: false,
             static_local_counter: 0,
+            range_for_counter: 0,
             func_temps: Vec::new(),
             temp_counter: 0,
             enum_constant_values: HashMap::new(),
@@ -1910,6 +1920,27 @@ impl Sema {
         name: &str,
         args: &[crate::cpp::mangle::MangleType],
     ) -> Vec<SymbolId> {
+        self.template_instance_class_symbols_at(&[], name, args)
+    }
+
+    /// [`Self::template_instance_class_symbols`] 的「**已走平作用域**」版。
+    ///
+    /// `ns_prefix` 是调用方在到达这个 template-id 之前已经解析出来的
+    /// nested-name-specifier 段 (`ns::tr<X>::m` 的 `ns`、`a::b::T<…>::m` 的 `a::b`)。
+    /// [basic.lookup.qual]/1 要求后续段只在**已解析的作用域内**找, 而单态化产物正落在
+    /// 那条特化声明所在的作用域里 (`merge_instantiated` 的 D172 下沉), 所以这一层必须
+    /// 参与搜索 —— 只按裸名 `tr` 去查时它自带的前缀是空的, 于是类符号查不到,
+    /// 类外定义报 `unknown class`。
+    ///
+    /// 搜索顺序 = 名字自带前缀 → 已走平作用域 → 非限定 → 全局, 四条路径产出的都是
+    /// **同一个实例缓存里的同一个登记名** (名字仍由 `instance_class_name` 给),
+    /// 因此这里放宽的是「在哪儿找」, 不是「找哪个类」。
+    fn template_instance_class_symbols_at(
+        &self,
+        ns_prefix: &[String],
+        name: &str,
+        args: &[crate::cpp::mangle::MangleType],
+    ) -> Vec<SymbolId> {
         let mut insts: Vec<String> = Vec::new();
         if let Some(actual) = self.templates.instance_class_name(name, args) {
             insts.push(actual);
@@ -1924,11 +1955,14 @@ impl Sema {
         };
         let mut out: Vec<SymbolId> = Vec::new();
         for inst in &insts {
-            if let Some(cls) = self
-                .resolve_qualified_class_symbol(&prefix, inst)
+            let mut found = self.resolve_qualified_class_symbol(&prefix, inst);
+            if found.is_none() && !ns_prefix.is_empty() && ns_prefix != prefix {
+                found = self.resolve_qualified_class_symbol(ns_prefix, inst);
+            }
+            let found = found
                 .or_else(|| self.class_symbol_named(inst))
-                .or_else(|| self.class_symbol_named_at_global(inst))
-            {
+                .or_else(|| self.class_symbol_named_at_global(inst));
+            if let Some(cls) = found {
                 if !out.contains(&cls) {
                     out.push(cls);
                 }
@@ -3871,6 +3905,291 @@ impl Sema {
             Some(du)
         } else {
             None
+        }
+    }
+
+    /// D204: [`Self::auto_leaf_ptr_depth`] 的引用对偶 —— `auto &` / `const auto &` /
+    /// `auto &&` 的 Auto 叶子位于 k 层引用**之下** ([dcl.type.auto.deduct]/4:
+    /// P = `T&` 时先从 A 推 T, 引用层再套回 T)。
+    fn auto_leaf_ref_depth(ty: &MangleType) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut cur = ty;
+        loop {
+            match cur {
+                MangleType::Auto | MangleType::DecltypeAuto => {
+                    return if depth > 0 { Some(depth) } else { None };
+                },
+                MangleType::Reference { to: inner, .. } => {
+                    depth += 1;
+                    cur = inner;
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// 紧贴 Auto 叶子那一层引用的 `to_cv` —— `const auto &` 的 `const` 限定的是
+    /// **被绑定的对象**, 不是引用本身 ([dcl.init.ref]/5), 而「能否用 prvalue 初始化」
+    /// 判的正是它。链上没有引用 (非引用声明符) 时给 `NONE`。
+    fn auto_leaf_ref_to_cv(ty: &MangleType) -> CvBits {
+        let mut cur = ty;
+        let mut last = CvBits::NONE;
+        loop {
+            match cur {
+                MangleType::Auto | MangleType::DecltypeAuto => return last,
+                MangleType::Reference { to_cv, to } => {
+                    last = *to_cv;
+                    cur = to;
+                },
+                _ => return CvBits::NONE,
+            }
+        }
+    }
+
+    /// D204: [dcl.type.auto.deduct]/4 + [dcl.type.fc]/9 —— 把推导出的被绑对象类型
+    /// `referred` 填回声明符的 Auto 叶子。引用坍缩使结果恒为**单层左值引用**
+    /// (`T& &&` -> `T&`), cv 位取自声明符紧贴叶子那一层。
+    fn auto_deduce_ref_ty(ty: &MangleType, referred: CxxType) -> Option<CxxType> {
+        Self::auto_leaf_ref_depth(ty)?;
+        let cv = Self::auto_leaf_ref_to_cv(ty);
+        Some(CxxType::lref_cv(cv, Box::new(referred)))
+    }
+
+    /// 诊断用类型名。**只**进错误文本, 不参与任何语义判定; 表达不了的形状退回
+    /// `Debug`, 宁可难看也不给一个可能误导的名字。
+    fn type_display(&self, ty: &CxxType) -> String {
+        match ty {
+            CxxType::Void => "void".to_string(),
+            CxxType::Bool => "bool".to_string(),
+            CxxType::Integer { bits, signed } => format!(
+                "{}{}",
+                if *signed { "" } else { "unsigned " },
+                match bits {
+                    8 => "char",
+                    16 => "short",
+                    32 => "int",
+                    64 => "long long",
+                    n => return format!("{}int{}", if *signed { "" } else { "unsigned " }, n),
+                }
+            ),
+            CxxType::Float { .. } => "float".to_string(),
+            CxxType::Pointer { to, .. } => format!("{} *", self.type_display(to)),
+            CxxType::LValueRef { to, .. } => format!("{} &", self.type_display(to)),
+            CxxType::RValueRef { to, .. } => format!("{} &&", self.type_display(to)),
+            CxxType::Array(elem, Some(n)) => format!("{}[{}]", self.type_display(elem), n),
+            CxxType::Array(elem, None) => format!("{}[]", self.type_display(elem)),
+            other => format!("{:?}", other),
+        }
+    }
+
+    /// D204: [stmt.for]/1.4-1.5 —— range-based for 的展开。
+    ///
+    /// 产出的仍是经典形态
+    /// ```text
+    /// { auto&& __range = range-expression;
+    ///   auto&& __begin = begin-expr; auto&& __end = end-expr;
+    ///   for ( ; __begin != __end ; ++__begin ) { range-declaration = *__begin; statement } }
+    /// ```
+    /// 每一步都**委托回既有机制**: `__range`/`__begin`/`__end` 声明成
+    /// `MangleType::DecltypeAuto` 走 [`Self`] 的 `CppStmt::LocalVar` 臂 (左值绑引用 /
+    /// prvalue 物化 / 数组按 [dcl.array] 保持数组型), 循环变量的初值 `*__begin` 也只有
+    /// 在那里才有类型; 重载决议、隐式转换、析构帧全部复用同一条流水线, 不存在第二份
+    /// 迷你求值器。
+    ///
+    /// 与标准文本的唯一偏离: 标准把 `range-declaration` 放在**结束测试之前**
+    /// (`if (!(__begin != __end)) break;`), 于是一次正常结束的循环会用 `*__begin`
+    /// 多构造并多析构一个**丢弃**的对象, 其中最后一次 `__begin == __end`, 即**解引用
+    /// end 迭代器**。本实现把结束测试提到前面: 对每个良好定义的程序可观察行为相同
+    /// (被丢弃的对象没有可观察副作用), 而解引用 end 在 GCC 自己的容器上是真实的越界读。
+    fn build_range_for(
+        &mut self,
+        decl: &CppStmt,
+        range_expr: &CppExpr,
+        body: &CppBody,
+    ) -> Result<HirStmtId, String> {
+        // for-range-declaration: 单 declarator 的 LocalVar, 或 LocalVarList 里恰好
+        // 一个 declarator (`for (int x : c)` / `for (auto &x : c)`)。
+        let single = match decl {
+            CppStmt::LocalVar { .. } => Some(decl.clone()),
+            other => other
+                .as_local_var_stmts()
+                .filter(|v| v.len() == 1)
+                .map(|v| v[0].clone()),
+        };
+        let loop_stmt = single.ok_or_else(|| {
+            "range-based for: for-range-declaration must be a single simple-declaration".to_string()
+        })?;
+        let (loop_ty, loop_name, loop_vol, loop_const) = match &loop_stmt {
+            CppStmt::LocalVar {
+                ty,
+                name,
+                is_volatile,
+                is_const,
+                ..
+            } => (ty.clone(), name.clone(), *is_volatile, *is_const),
+            _ => return Err("range-based for: for-range-declaration is not a variable".into()),
+        };
+
+        let seq = self.temp_counter;
+        self.temp_counter += 3;
+        let range_name = format!("__dcc_rf_range_{}", seq);
+        let begin_name = format!("__dcc_rf_begin_{}", seq);
+        let end_name = format!("__dcc_rf_end_{}", seq);
+
+        // range-for 自身的声明作用域 + 析构帧 (`__range`/`__begin`/`__end` 在循环
+        // 结束后逆序析构, 与经典 `for` 的 init 作用域同一约定)。
+        self.push_scope(ScopeKind::Block);
+        self.dtor_frames.push(DtorFrame::LoopBoundary);
+        self.dtor_frames.push(DtorFrame::Block(Vec::new()));
+
+        let out: Result<Vec<HirStmtId>, String> = (|| -> Result<Vec<HirStmtId>, String> {
+            // 1) `auto&& __range = range-expression;` —— range-expression 只求值一次。
+            //    展开出来的每一条声明都必须**留在同一个 Compound 里**, 否则后面的
+            //    `*__begin` / `++__begin` 引用到一个从未发出的局部量 (lower 期
+            //    `local variable not found`)。
+            let range_decl = self.build_stmt(&CppStmt::LocalVar {
+                ty: MangleType::DecltypeAuto,
+                name: range_name.clone(),
+                init: Some(range_expr.clone()),
+                is_volatile: false,
+                is_const: false,
+            })?;
+            let mut head = vec![range_decl];
+            let range_ty = self
+                .lookup_unqualified(&range_name)
+                .into_iter()
+                .filter_map(|s| self.get_symbol(s).map(|x| x.ty.clone()))
+                .next()
+                .ok_or_else(|| format!("range-based for: `__range` ({}) 未登记", range_name))?;
+
+            // 2) begin/end 表达式。[stmt.for]/1 的三条来源:
+            //    * 数组 (含 `auto (&__range)[N]`) -> 首元素 / 一过尾, 不查 `begin`;
+            //    * 其余一律**成员优先** ([iterator.range]/1), 成员不存在才退回自由
+            //      函数 `begin(__range)` / `end(__range)` (ADL 的替身: dcc 的非限定查找)。
+            let mut bound = &range_ty;
+            while let CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } = bound {
+                bound = to;
+            }
+            let (begin_expr, end_expr) = match bound {
+                CxxType::Array(_, Some(n)) => {
+                    // `__range` 是 `decltype(auto)` 绑数组左值的结果 = `T (&)[N]`,
+                    // 下标前必须先解引用回数组本体 ([stmt.for]/1.2: 数组情形
+                    // `__range` 就是 `T (&)[N]`), 否则 lower 报
+                    // `multi-index on non-array/pointer`。
+                    let arr = CppExpr::UnaryOp(UnaryOpKind::Deref, Box::new(CppExpr::Ident(range_name.clone())));
+                    let first = CppExpr::AddrOf(Box::new(CppExpr::MultiIndex(
+                        Box::new(arr),
+                        vec![CppExpr::IntLit(0)],
+                    )));
+                    (
+                        first.clone(),
+                        CppExpr::BinOp(
+                            BinOpKind::Add,
+                            Box::new(first),
+                            Box::new(CppExpr::IntLit(*n as i64)),
+                        ),
+                    )
+                },
+                other => {
+                    let cls = match other {
+                        CxxType::Class(cid) => Some(*cid),
+                        _ => None,
+                    };
+                    let has_member = |name: &str| match cls {
+                        Some(cid) => !self.lookup_in_class(cid, name).0.is_empty(),
+                        None => false,
+                    };
+                    let pick = |name: &str| -> CppExpr {
+                        if has_member(name) {
+                            CppExpr::Call(
+                                Box::new(CppExpr::Member(
+                                    Box::new(CppExpr::Ident(range_name.clone())),
+                                    name.to_string(),
+                                )),
+                                Vec::new(),
+                            )
+                        } else {
+                            CppExpr::Call(
+                                Box::new(CppExpr::Ident(name.to_string())),
+                                vec![CppExpr::Ident(range_name.clone())],
+                            )
+                        }
+                    };
+                    (pick("begin"), pick("end"))
+                },
+            };
+
+            // 3) `auto&& __begin = begin-expr; auto&& __end = end-expr;`
+            for (name, init) in [(&begin_name, begin_expr), (&end_name, end_expr)] {
+                head.push(self.build_stmt(&CppStmt::LocalVar {
+                    ty: MangleType::DecltypeAuto,
+                    name: name.clone(),
+                    init: Some(init),
+                    is_volatile: false,
+                    is_const: false,
+                })?);
+            }
+
+            // 4) `range-declaration = *__begin;` 作为体内第一条语句 —— 循环变量的
+            //    书写类型 (`auto` / `auto&` / `const auto&` / 显式 `T`) 原样交给
+            //    LocalVar 臂推导。
+            let mut stmts = Vec::with_capacity(body.stmts.len() + 1);
+            stmts.push(CppStmt::LocalVar {
+                ty: loop_ty,
+                name: loop_name,
+                init: Some(CppExpr::UnaryOp(
+                    UnaryOpKind::Deref,
+                    Box::new(CppExpr::Ident(begin_name.clone())),
+                )),
+                is_volatile: loop_vol,
+                is_const: loop_const,
+            });
+            stmts.extend(body.stmts.iter().cloned());
+            let inner = CppBody {
+                stmts,
+                is_decl: body.is_decl,
+            };
+            self.push_scope(ScopeKind::Block);
+            let body_stmts = self.build_body(&inner)?;
+            self.pop_scope();
+            let body_stmt = self.add_stmt(HirStmtKind::Compound(body_stmts));
+
+            // 5) `for ( ; __begin != __end ; ++__begin )`
+            let cond = self.build_expr(&CppExpr::BinOp(
+                BinOpKind::Ne,
+                Box::new(CppExpr::Ident(begin_name.clone())),
+                Box::new(CppExpr::Ident(end_name.clone())),
+            ))?;
+            let inc = self.build_expr(&CppExpr::UnaryOp(
+                UnaryOpKind::PreInc,
+                Box::new(CppExpr::Ident(begin_name)),
+            ))?;
+            head.push(self.add_stmt(HirStmtKind::For {
+                init: None,
+                cond: Some(cond),
+                inc: Some(inc),
+                body: body_stmt,
+            }));
+            Ok(head)
+        })();
+
+        match out {
+            Ok(mut stmts) => {
+                // 成功路径: 帧由 take_frame_exit_compound 自己弹走, 只剩 LoopBoundary。
+                let exit = self.take_frame_exit_compound();
+                self.dtor_frames.pop();
+                self.pop_scope();
+                if let Some(e) = exit {
+                    stmts.push(e);
+                }
+                Ok(self.add_stmt(HirStmtKind::Compound(stmts)))
+            },
+            Err(e) => {
+                self.dtor_frames.pop();
+                self.dtor_frames.pop();
+                self.pop_scope();
+                Err(e)
+            },
         }
     }
 
@@ -6757,6 +7076,14 @@ impl Sema {
                 let body_stmts = self.build_body(body)?;
                 Ok(self.add_stmt(HirStmtKind::Compound(body_stmts)))
             },
+            // D203: range-based for —— 展开成 `Block{ __range 声明; For{...} }`
+            // ([stmt.for]/1.4-1.5), 见 [`Self::build_range_for`]。
+            CppStmt::RangeFor {
+                decl,
+                range_expr,
+                body,
+                ..
+            } => self.build_range_for(decl, range_expr, body),
             CppStmt::LocalVar {
                 ty,
                 name,
@@ -6766,8 +7093,9 @@ impl Sema {
             } => {
                 // 计算变量类型 + (可选的) 已预先 build 的 init expr
                 // Auto/DecltypeAuto: 优先检测 ctor call 模式, 否则从 init 推导
+                let mut materialized_decl: Option<HirStmtId> = None;
                 let (var_ty, prebuilt_init): (CxxType, Option<HirExprId>) = match ty {
-                    MangleType::Auto | MangleType::DecltypeAuto => {
+                    MangleType::Auto => {
                         let init_expr = init
                             .as_ref()
                             .ok_or_else(|| "auto variable must have an initializer".to_string())?;
@@ -6780,6 +7108,39 @@ impl Sema {
                             let init_id = self.build_expr(init_expr)?;
                             let init_ty = self.hir.exprs[init_id.0].ty.clone();
                             (init_ty, Some(init_id))
+                        }
+                    },
+                    // D203: `decltype(auto)` 走 [dcl.type.auto.deduct]/3 的
+                    // `T = decltype(init-expr)` —— 与 `auto` 的 decay 规则**相反**:
+                    // decltype 保留引用性与值类别。
+                    //   * init 是 prvalue (含返回值的函数调用) -> `U`   (就地物化对象)
+                    //   * init 是 glvalue                       -> `U&`  (绑原对象, 不复制)
+                    //   * init 是数组左值 `U[N]`                 -> `U(&)[N]`
+                    // 这三条正是 [stmt.for]/1 为 range-based for 规定的
+                    // `auto&& __range = range-expression;` (含它点名的数组特例) 的等价
+                    // 形态, 所以 range-for 展开把 `__range` 声明成 `decltype(auto)`
+                    // 而不是另造一份推导 (单一真源)。
+                    // 此前本臂与 `auto` 合并, `decltype(auto) x = v;` (v 是左值) 会
+                    // 悄悄复制 v —— 左值一侧的引用性丢了。
+                    MangleType::DecltypeAuto => {
+                        let init_expr = init
+                            .as_ref()
+                            .ok_or_else(|| "decltype(auto) variable must have an initializer".to_string())?;
+                        if let Some((cid, _)) = self.ctor_call_of_init(init_expr) {
+                            (CxxType::Class(cid), None)
+                        } else {
+                            let init_id = self.build_expr(init_expr)?;
+                            let init_ty = self.hir.exprs[init_id.0].ty.clone();
+                            let var_ty = if self.hir_id_is_lvalue(init_id) {
+                                match init_ty {
+                                    // 返回引用的函数: decltype 已经是 `U&`, 原样保留
+                                    r @ (CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) => r,
+                                    other => CxxType::lref(Box::new(other)),
+                                }
+                            } else {
+                                init_ty
+                            };
+                            (var_ty, Some(init_id))
                         }
                     },
                     // D69: `auto *p = init;` / `auto **pp = init;` —— parser 把带指针
@@ -6802,6 +7163,73 @@ impl Sema {
                             )
                         })?;
                         (var_ty, Some(init_id))
+                    },
+                    // D203: `auto& x = init;` / `const auto& x = init;` —— Auto 叶子在
+                    // **引用层之下** ([dcl.type.auto.deduct]/4: P = `T&`, 从 A 推 T,
+                    // 再按 [dcl.init.ref]/5 绑定)。此前这类声明落到下面的
+                    // `convert_type`, 递归进引用内层撞上 Auto 叶子 →
+                    // `unsupported type: Auto` (实测 `auto& r = x;`), 于是 range-based
+                    // for 的主力写法 `for (auto &x : c)` / `for (const auto &x : c)`
+                    // 无路可走 —— 循环变量的初值 `*__begin` 只有 sema 才有类型。
+                    // 绑定规则:
+                    //   * init 是 glvalue            -> 直接绑 (存被引对象的地址)
+                    //   * init 是 prvalue 且引用 const -> 物化临时量再绑
+                    //                                  ([class.temporary]/5: 生命周期
+                    //                                   延长到该引用所在作用域)
+                    //   * init 是 prvalue 且引用非 const -> 干净拒绝 (ill-formed)
+                    _ if Self::auto_leaf_ref_depth(ty).is_some() => {
+                        let init_expr = init
+                            .as_ref()
+                            .ok_or_else(|| "auto variable must have an initializer".to_string())?;
+                        let init_id = self.build_expr(init_expr)?;
+                        let a = self.hir.exprs[init_id.0].ty.clone();
+                        // 被绑定对象的类型: 引用先剥一层 ([dcl.init.ref]/5 的
+                        // 「A 所指类型」; 参考坍缩 [dcl.type.fc]/9 已由剥层给出)。
+                        let (referred, init_is_ref) = match a {
+                            CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => {
+                                (*to, true)
+                            },
+                            other => (other, false),
+                        };
+                        // glvalue 判据: 表达式本身是引用 (返回引用的调用) 或按
+                        // [basic.lval] 是左值。两者都不成立即 prvalue。
+                        let binds_lvalue = init_is_ref || self.hir_id_is_lvalue(init_id);
+                        let bind_id = if binds_lvalue {
+                            init_id
+                        } else {
+                            let to_cv = Self::auto_leaf_ref_to_cv(ty);
+                            if !to_cv.is_const {
+                                return Err(format!(
+                                    "cannot bind non-const lvalue reference to a prvalue of type '{}' ([dcl.init.ref]/5)",
+                                    self.type_display(&referred)
+                                ));
+                            }
+                            // const 引用绑 prvalue: 先物化临时量 (本块的普通局部量,
+                            // 于是析构/出口路径都走既有的帧机制), 再把引用绑到它。
+                            let tmp_name = format!("__dcc_ref_tmp{}", self.temp_counter);
+                            self.temp_counter += 1;
+                            let tmp = self.add_symbol(
+                                tmp_name,
+                                CxxSymbolKind::Variable,
+                                referred.clone(),
+                                Access::Private,
+                            );
+                            let tmp_decl = self.add_stmt(HirStmtKind::Decl {
+                                symbol: tmp,
+                                init: Some(init_id),
+                            });
+                            materialized_decl = Some(tmp_decl);
+                            let tmp_ty = self
+                                .get_symbol(tmp)
+                                .map(|s| s.ty.clone())
+                                .unwrap_or_else(|| referred.clone());
+                            self.add_expr(HirExprKind::Local(tmp), tmp_ty)
+                        };
+                        let var_ty =
+                            Self::auto_deduce_ref_ty(ty, referred).ok_or_else(|| {
+                                "internal: auto reference declarator disappeared".to_string()
+                            })?;
+                        (var_ty, Some(bind_id))
                     },
                     _ => (self.convert_type(ty)?, None),
                 };
@@ -6908,10 +7336,19 @@ impl Sema {
                         None => None,
                     }
                 };
-                Ok(self.add_stmt(HirStmtKind::Decl {
+                let decl_stmt = self.add_stmt(HirStmtKind::Decl {
                     symbol: sym,
                     init: init_id,
-                }))
+                });
+                // D203: const 引用绑 prvalue 时, 本条语句是「临时量声明 + 引用声明」
+                // 两条 (顺序即构造顺序, 于是块末的逆序析构先销毁引用所在的槽、再销毁
+                // 临时量 —— 引用本身不占析构)。包成 Compound 而不是 Block:
+                // lower_ir 里 Compound 就地降级、**不开新作用域**, 因此既能当 for-init
+                // ([stmt.init]), 也让这两个名字继续属于本块作用域。
+                Ok(match materialized_decl {
+                    Some(tmp_decl) => self.add_stmt(HirStmtKind::Compound(vec![tmp_decl, decl_stmt])),
+                    None => decl_stmt,
+                })
             },
             CppStmt::LocalVarList { .. } => {
                 // 一条声明里的多个 init-declarator (`int a = 0, *p, q[2];`):
@@ -9550,6 +9987,11 @@ impl Sema {
             return None;
         }
         let mut scope = self.global_scope();
+        // D204: 已经**走平**的那些段 ([basic.lookup.qual]/1 的 nested-name-specifier)。
+        // 走到 template-id 段时必须把它交给注册表查询, 否则 `ns::tr<ns::X>` 里的 `tr`
+        // 是被当成全局裸名去查的 —— 实例类落在 `ns` 内时就永远查不到 (见
+        // [`Self::resolve_template_id_class_symbol`])。
+        let mut walked: Vec<String> = Vec::new();
         let mut result = None;
         for (idx, part) in parts.iter().enumerate() {
             // 本段候选: template-id 段问注册表 (身份 = 已登记的显式特化), 普通段沿用
@@ -9557,7 +9999,7 @@ impl Sema {
             let (base, tpl_args) = crate::cpp::template::split_template_id_segment(part);
             let syms: Vec<SymbolId> = match tpl_args {
                 Some(args_text) => self
-                    .resolve_template_id_class_symbol(base, args_text)
+                    .resolve_template_id_class_symbol(&walked, base, args_text)
                     .map(|s| vec![s])
                     .unwrap_or_default(),
                 None => self.lookup_qualifier_segment(scope, part, idx == 0),
@@ -9580,6 +10022,11 @@ impl Sema {
                 }
             }
             scope = next?;
+            // 本段已经落到一个 Class / Namespace 作用域上, 计入「已走平」的前缀。
+            walked.push(match tpl_args {
+                Some(_) => base.to_string(),
+                None => part.trim().to_string(),
+            });
             if idx + 1 == parts.len() {
                 result = class_sym.map(ClassId::from);
             }
@@ -9589,22 +10036,30 @@ impl Sema {
 
     /// template-id 限定段 (`int_traits<wi::hwi_with_prec>`) 指向的那个**类符号**。
     ///
-    /// 这是 [basic.def.outside]/1 的类外成员定义唯一需要问的问题, 而答案有两个来源,
+    /// 这是 [basic.def.outside]/1 的类外成员定义唯一需要问的问题, 而答案有三个来源,
     /// 各自都只有一处真源:
     ///   * **实参表**: 书写文本经 [`TemplateRegistry::written_spec_args`] 解析并用
-    ///     `normalize_template_id` 补齐省略的默认实参 (#16/D203 同一真源), 因此
-    ///     `A<int>` 与 `A<int, int>` (尾参带默认) 是同一个特化、同一个类;
+    ///     `normalize_template_id` 补齐省略的默认实参 (#16/D203 同一真源) 且把裸名
+    ///     类型实参归一到唯一的限定名 (D204), 因此 `A<int>` 与 `A<int, int>` (尾参带
+    ///     默认)、类内写的 `tr<X>` 与类外写的 `ns::tr<ns::X>` 都是同一个特化、同一个类;
     ///   * **归属**: [`TemplateRegistry::explicit_spec_class_name`] 只认**已登记的显式
     ///     特化** ([temp.expl.spec]/1), 主模板的隐式实例化不算 —— 那条守卫让
     ///     `wi::traits<int>::get` (从未声明特化) 保持硬错, 与 g++ 一致;
-    ///   * **名字→符号**: 复用既有唯一的桥 [`Self::template_instance_class_symbols`]
+    ///   * **作用域**: `walked` 是调用方已经走平的 nested-name-specifier
+    ///     ([basic.lookup.qual]/1: 首段向外找, 后续段只在已解析作用域**内**找)。
+    ///     单态化产物落在声明它的那条特化所在的命名空间里 (`merge_instantiated` 的
+    ///     D172 下沉), 因此不带上这一层就查不到那个类符号。
+    ///   * **名字→符号**: 复用既有唯一的桥 [`Self::template_instance_class_symbols_at`]
     ///     (登记名优先、公式名兜底、含作用域限定与全局兜底), 于是类外定义与使用点
     ///     `wi::int_traits<wi::hwi_with_prec>::get_precision (h)` 必然落在同一个 ClassId。
     ///
     /// **只查不造**: 该特化尚未生成实体时返回 `None`, 由调用方如实报错。类外定义不是
     /// 实例化触发点 ([temp.inst]/2), 凭空造一个前向类会让「同一个类两个实体」成为可能。
+    /// (实体本身的生成点是**特化声明**, 由 `native.rs` 的收集趟在那里驱动实例化 —— 见
+    /// `collect_template_refs_from_decl` 的 `FullSpec` 臂。)
     fn resolve_template_id_class_symbol(
         &self,
+        walked: &[String],
         base: &str,
         args_text: &str,
     ) -> Option<SymbolId> {
@@ -9614,11 +10069,26 @@ impl Sema {
             .filter(|a| !a.is_empty())?;
         // 归属守卫 (只认显式特化) —— 与下面查符号用的是同一个注册表, 不会漂移。
         self.templates.explicit_spec_class_name(base, args_text)?;
-        // 短名与限定名两种书写都试: 注册表的登记名 (`canonical_name`) 与作用域里
-        // 的实例类名可能带命名空间前缀, 二者是同一事实的两种写法。
-        for name in [base.to_string(), self.templates.canonical_name(base)] {
+        // 名字候选: 末段裸名 (使用点与注册表都按它走, `canonical_name` 负责补前缀)、
+        // 它的规范名, 再叠上「已走平作用域 + 末段名」这一形 (`ns::tr`) —— 同一个注册表
+        // 事实的几种书写, 顺序不产生第二个实体 (命中即返回, 且都过同一张实例缓存)。
+        let mut names: Vec<String> = Vec::new();
+        for n in [base.to_string(), self.templates.canonical_name(base)] {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        if !walked.is_empty() {
+            let joined = format!("{}::{}", walked.join("::"), base);
+            for n in [joined.clone(), self.templates.canonical_name(&joined)] {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        for name in &names {
             if let Some(sym) = self
-                .template_instance_class_symbols(&name, &args)
+                .template_instance_class_symbols_at(walked, name, &args)
                 .into_iter()
                 .next()
             {
@@ -16915,6 +17385,230 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         let (base, args) = crate::cpp::template::split_template_id_segment(&parts[1]);
         assert_eq!(base, "int_traits");
         assert_eq!(args, Some("wi::hwi_with_prec"));
+    }
+
+    // ===== D204 续: 限定 template-id 相对**已走平作用域**解析 =====
+    //
+    // 上面那批测试是前一站落地的「深度 0 分段 + 书写实参表身份」。本站把同一堵墙的
+    // 剩下三段补齐, 每一段都是**机理级**缺陷而不是 wide-int 特例:
+    //   1. 特化声明本身必须驱动它的类实体 (`native.rs` 收集趟的 `FullSpec` 臂) ——
+    //      否则「类内只声明、定义写在类外」这一形要等**别处**有个使用点才编得过去;
+    //   2. 类型实参的身份是那个类, 不是它的书写方式 (`fold_arg` 的裸名归一) ——
+    //      否则类内写 `tr<X>`、类外写 `ns::tr<ns::X>` 会得到两个实体名;
+    //   3. 走平的 nested-name-specifier 必须参与实例类符号的搜索
+    //      (`resolve_template_id_class_symbol` / `template_instance_class_symbols_at`)。
+
+    /// (1) **只有类外定义、全 TU 没有任何使用点**的显式特化成员 —— 真源
+    /// `gcc/wide-int.h:427` (主模板只有前置声明) + `:2061` (特化只声明成员) +
+    /// `:2079` (类外定义)。此前 dcc 必须先看见某个 `wi::int_traits<…>::get_precision (x)`
+    /// **调用**才会单态化出那个类, 于是 25/34 generator + 38/41 gcc/cp + 11/11 gcc/c
+    /// 的首错都是 `out-of-line member 'get_precision': unknown class '…'`。
+    /// g++ 两个形态都接受 (实测); 这条必须为绿, 且不依赖任何使用点。
+    #[test]
+    fn d204_specialization_declaration_alone_materializes_its_class() {
+        let src = "\
+            namespace wi {\n\
+              template <typename T> struct int_traits;\n\
+              class hwi_with_prec { public: unsigned int precision; };\n\
+              template <> struct int_traits <wi::hwi_with_prec> {\n\
+                static unsigned int get_precision (const wi::hwi_with_prec &);\n\
+              };\n\
+            }\n\
+            inline unsigned int\n\
+            wi::int_traits <wi::hwi_with_prec>::get_precision (const wi::hwi_with_prec &x)\n\
+            { return x.precision; }\n\
+            int main () { return 0; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("没有任何使用点时, 特化的类外成员定义也必须被接受 (g++ 实测接受)");
+        assert!(
+            names.iter().any(|n| n.contains("get_precision")),
+            "类外定义必须发出 get_precision 那个函数: {names:?}"
+        );
+    }
+
+    /// (2) 裸名与限定名两种书写的**类型实参**必须是同一个实体。
+    /// 站点: 特化在 `namespace ns` **内**声明成 `tr<X>`, 类外定义与使用点在 ns 外
+    /// 只能写 `ns::tr<ns::X>` (逐字复现 t20c)。修前不是报错就是更坏的「两个类」——
+    /// 这里同时钉住注册表侧 (`fold_args` 归一) 与编译侧 (符号名一致)。
+    #[test]
+    fn d204_bare_and_qualified_type_argument_are_the_same_entity() {
+        let base = "\
+            namespace ns { struct X { int p; };\n\
+              template <typename T> struct tr;\n\
+              template <> struct tr<X> { static int f(const X &c); };\n\
+            }\n\
+            int ns::tr<ns::X>::f(const ns::X &c) { return c.p; }\n\
+            int main () { ns::X x {7}; return ns::tr<ns::X>::f (x); }\n";
+        // 注册表侧: 两种书写折出同一个 `type_key` (实例类名与特化匹配都以它为准)。
+        let decls = {
+            let mut p = CppParser::new(base.as_bytes(), "unit.cpp");
+            p.parse_top_level().expect("parse ok")
+        };
+        let reg = crate::cpp::native::collect_templates(&decls);
+        let bare = reg.fold_args(&[crate::cpp::mangle::MangleType::Class("X".to_string())]);
+        let qual =
+            reg.fold_args(&[crate::cpp::mangle::MangleType::Class("ns::X".to_string())]);
+        assert_eq!(
+            crate::cpp::template::type_key(&bare[0]),
+            crate::cpp::template::type_key(&qual[0]),
+            "[temp.type]/1: 类内写的 `X` 与类外写的 `ns::X` 是同一个类型实参"
+        );
+        // 编译侧: 类外定义 (书写用限定名) 与就地定义 (不产生限定名) 必须落在
+        // 同一个实例类前缀上 —— 前缀不同 = 同一个类两个实体。
+        let outline =
+            native_fn_names_of_src(base).expect("t20c 形 (类内裸名实参 + 类外限定名) 必须接受");
+        let inline_src = "\
+            namespace ns { struct X { int p; };\n\
+              template <typename T> struct tr;\n\
+              template <> struct tr<X> { static int f(const X &c) { return c.p; } };\n\
+            }\n\
+            int main () { ns::X x {7}; return ns::tr<ns::X>::f (x); }\n";
+        let inline_names = native_fn_names_of_src(inline_src).expect("同形状就地定义必须为绿");
+        let prefix_of = |names: &[String]| -> String {
+            names
+                .iter()
+                .find(|n| n.contains("__dcc_template_tr_"))
+                .and_then(|n| n.split("__f").next().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let (a, b) = (prefix_of(&outline), prefix_of(&inline_names));
+        assert!(
+            !a.is_empty() && a == b,
+            "类外定义与就地定义必须是同一个实例类 (前缀 {a:?} vs {b:?})"
+        );
+    }
+
+    /// (2b) 归一**不许猜**: 裸名跨命名空间歧义时原样保留, 模板形参名 (依赖名) 永不
+    /// 归一 —— 否则「把两个不相关的类合并成一个」会静默错值, 比硬错更坏。
+    #[test]
+    fn d204_type_argument_canonicalization_never_guesses() {
+        // 歧义形状: 同一个裸名 `X` 在两个命名空间里是两个类, 且没有任何形参叫 X。
+        let src = "\
+            namespace a { struct X { int p; }; }\n\
+            namespace b { struct X { int q; }; }\n\
+            namespace only { struct Sole { int v; }; }\n\
+            int main () { return 0; }\n";
+        let decls = {
+            let mut p = CppParser::new(src.as_bytes(), "unit.cpp");
+            p.parse_top_level().expect("parse ok")
+        };
+        let reg = crate::cpp::native::collect_templates(&decls);
+        // 两个 `X` 各自在一个命名空间里 => 歧义, 不动。
+        assert_eq!(reg.canonical_type_arg_name("X"), None, "跨命名空间歧义不得归一");
+        // 唯一前缀 => 归一。
+        assert_eq!(
+            reg.canonical_type_arg_name("Sole").as_deref(),
+            Some("only::Sole"),
+            "唯一对应一个命名空间类型时必须归一 (否则同类两个实体)"
+        );
+        // 形参名是依赖名 ([temp.dep.type]), 即使存在同名命名空间类也不得钉死。
+        let src2 = "\
+            namespace only { struct Same { int v; }; }\n\
+            template <typename Same> struct uses { static int f(const Same &x); };\n\
+            int main () { return 0; }\n";
+        let decls2 = {
+            let mut p = CppParser::new(src2.as_bytes(), "unit.cpp");
+            p.parse_top_level().expect("parse ok")
+        };
+        let reg2 = crate::cpp::native::collect_templates(&decls2);
+        assert_eq!(
+            reg2.canonical_type_arg_name("Same"),
+            None,
+            "模板形参名是依赖名, 不得被归一成 only::Same"
+        );
+    }
+
+    /// (3) 限定静态成员访问 (`tr<int>::f(v)`) 与**逐段走平的作用域**: 真值口径是
+    /// 「编译 + 发射那个成员符号」, 不是「少一条错误」。t20a / t20b / t20h / t20i
+    /// (两层命名空间) 四个形都必须绿。
+    #[test]
+    fn d204_qualified_static_access_through_template_id_resolves() {
+        let cases = [
+            // t20a: 全局主模板 + 特化, 类外定义 + 限定静态调用
+            "\
+                template <typename T> struct tr;\n\
+                template <> struct tr<int> { static int f(const int &c); };\n\
+                int tr<int>::f(const int &c) { return c; }\n\
+                int main () { int v = 7; return tr<int>::f (v); }\n",
+            // t20b: 实参是别的命名空间里的类
+            "\
+                namespace ns { struct X { int p; }; }\n\
+                template <typename T> struct tr;\n\
+                template <> struct tr<ns::X> { static int f(const ns::X &c); };\n\
+                int tr<ns::X>::f(const ns::X &c) { return c.p; }\n\
+                int main () { ns::X x {7}; return tr<ns::X>::f (x); }\n",
+            // t20h: 定义写成 `inline` 且紧贴类外限定名
+            "\
+                namespace ns { struct X { int p; };\n\
+                  template <typename T> struct tr;\n\
+                  template <> struct tr<X> { static int f(const X &c); }; }\n\
+                inline int ns::tr<ns::X>::f(const ns::X &c) { return c.p; }\n\
+                int main () { ns::X x {7}; return ns::tr<ns::X>::f (x); }\n",
+            // t20i: 两层命名空间 (`a::b::tr<a::b::X>::f`) —— 走平的作用域是两段
+            "\
+                namespace a { namespace b { struct X { int p; };\n\
+                  template <typename T> struct tr;\n\
+                  template <> struct tr<X> { static int f(const X &c); }; } }\n\
+                int a::b::tr<a::b::X>::f(const a::b::X &c) { return c.p; }\n\
+                int main () { a::b::X x {7}; return a::b::tr<a::b::X>::f (x); }\n",
+        ];
+        for (i, src) in cases.iter().enumerate() {
+            let names = native_fn_names_of_src(src)
+                .unwrap_or_else(|e| panic!("形状 #{i} 必须编译通过, 实得: {e}"));
+            assert!(
+                names.iter().any(|n| n.contains("f")),
+                "形状 #{i} 没有发出静态成员 f 的实体: {names:?}"
+            );
+        }
+    }
+
+    /// (4) 特化的**重声明可以带 nested-name-specifier** ([temp.expl.spec]/4):
+    /// `template<> struct ns::tr<ns::X> { … };` 写在 ns 外是合法 C++ (g++ 接受),
+    /// 此前连解析都过不去 (`unsupported opaque declaration: <> struct ns::tr<…> {`)。
+    /// 限定前缀取用而不进注册键 —— 身份仍是末段名 + 实参表。
+    #[test]
+    fn d204_specialization_redeclared_with_qualified_head_is_parsed() {
+        let src = "\
+            namespace ns { struct X { int p; };\n\
+              template <typename T> struct tr; }\n\
+            template <> struct ns::tr<ns::X> { static int f(const ns::X &c); };\n\
+            int ns::tr<ns::X>::f(const ns::X &c) { return c.p; }\n\
+            int main () { ns::X x {7}; return ns::tr<ns::X>::f (x); }\n";
+        let decls = {
+            let mut p = CppParser::new(src.as_bytes(), "unit.cpp");
+            p.parse_top_level().expect("限定类头的特化必须解析")
+        };
+        // 类头的前缀不进注册键: 特化体带回来的类名是末段裸名 `tr`。
+        let spec = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::FullSpec { class, .. } => Some(class.name.clone()),
+                _ => None,
+            })
+            .expect("必须解析出 FullSpec");
+        assert_eq!(spec, "tr", "特化体登记的类名必须是末段裸名, 不得是 `ns::tr`");
+        let names = native_fn_names_of_src(src)
+            .expect("限定类头重声明的特化, 其类外定义与使用点都必须接受");
+        assert!(
+            names.iter().any(|n| n.contains("f")),
+            "没有发出 f 的实体: {names:?}"
+        );
+    }
+
+    /// 反向护栏 #4 (与 `d204_out_of_line_member_of_undeclared_specialization_stays_error`
+    /// 同一判据的全局形, g++ 报 `specializing member 'tr<int>::f' requires 'template<>'
+    /// syntax`): 「宽松解析限定符换绿度」在这条上必须仍然硬错。
+    #[test]
+    fn d204_global_primary_template_member_definition_stays_error() {
+        let src = "\
+            template <typename T> struct tr { static int f(const T &c); };\n\
+            int tr<int>::f(const int &c) { return c; }\n\
+            int main () { int v = 7; return tr<int>::f (v); }\n";
+        let err = native_hir_of_src(src).expect_err("未声明特化的主模板成员类外定义必须硬错");
+        assert!(
+            err.contains("out-of-line member 'f'") && err.contains("unknown class"),
+            "实得: {err}"
+        );
     }
 }
 

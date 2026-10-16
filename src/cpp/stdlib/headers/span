@@ -1,3 +1,4 @@
+#pragma once
 // <span> - dcc++ C++ 标准库
 // std::span<T> (C++20) 连续序列的非拥有视图.
 //
@@ -5,6 +6,10 @@
 //   - span<T> 降级为 T* + size_t.
 //   - 不拥有内存, 类似 string_view 但适用于任意类型.
 //   - 动态_extent 表示运行时大小.
+//
+// D183-1 (自包含): `dynamic_extent`/`size_type`/各形参都是 `size_t`.
+
+#include "cstddef"
 
 namespace std {
 
@@ -52,13 +57,18 @@ namespace std {
         int empty() const { return size_ == 0; }
 
         // Subviews
+        // D183-2 (签名): 标准的 `subspan(offset = 0, count = dynamic_extent)`,
+        // 且 count=dynamic_extent 时取到末尾 (旧写法没有默认值也不处理
+        // dynamic_extent, `s.subspan(2)` 直接编不过, `s.subspan(2, dynamic_extent)`
+        // 会把长度算成 -1ull).
         span<T> first(size_t count) const {
             return span<T>(data_, count);
         }
         span<T> last(size_t count) const {
             return span<T>(data_ + size_ - count, count);
         }
-        span<T> subspan(size_t offset, size_t count) const {
+        span<T> subspan(size_t offset = 0, size_t count = dynamic_extent) const {
+            if (count == dynamic_extent) count = size_ - offset;
             return span<T>(data_ + offset, count);
         }
 

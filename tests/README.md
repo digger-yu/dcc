@@ -216,7 +216,7 @@ tests/
 | 链接/宿主 | `run_host_link_and_run` / `_with`、`host_link_objects_and_run`、`host_link_cpp_object_and_run`、`run_cpp_object_test`、`run_cpp_with_mode` |
 | ELF/DWARF | `elf64_sections`、`elf64_section_data`、`elf64_syms`、`elf64_func_symbols`、`elf64_undefined_symbols`、`elf64_dynamic_needed`、`readelf_relocations`、`compile_legacy_asm_object` |
 | 断言 | `assert_exit_code`、`assert_bytes_present`、`assert_disasm_present`、`assert_runtime_fails_with`、`assert_kernel_corpus_object` |
-| sanitizer/环境 | `run_sanitized_binary`、`tool_exists`、`qemu_runtime_target`、`gcc_src_tree_or_skip`、`host_cc_available`、`path_decision_in`、`object_symbol_size` |
+| sanitizer/环境 | `run_sanitized_binary`、`tool_exists`、`qemu_runtime_target`、`gcc_src_tree_or_skip`、`path_decision_in`、`object_symbol_size` |
 
 ---
 

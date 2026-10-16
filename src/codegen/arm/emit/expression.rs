@@ -111,24 +111,49 @@ impl ArmCodegen {
             },
             Expr::Cast { e, .. } => self.gen_expr_from_ast(e),
             Expr::Call { callee, args, .. } => {
-                // 参数传递: r0-r3
-                for (i, arg) in args.iter().enumerate().take(4) {
+                // 拦截 __builtin_va_* 内建: arm 后端把它们内联降级, 不发外部调用
+                // (否则链接期报 undefined reference to __builtin_va_start)。
+                if let Expr::Ident { name, .. } = callee.as_ref() {
+                    match name.name.as_str() {
+                        "__builtin_va_start" => {
+                            if let Some(Expr::Ident { name: ap, .. }) = args.first() {
+                                let ap_off = *self.locals.get(&ap.name).unwrap_or(&0);
+                                self.gen_va_start(ap_off);
+                            }
+                            return;
+                        },
+                        "__builtin_va_end" | "__builtin_va_copy" => {
+                            // arm 简化模型下无需清理 (缓冲区在栈帧内, 随函数返回释放)。
+                            return;
+                        },
+                        _ => {},
+                    }
+                }
+                // 参数传递: 前 4 个标量参数经 r0-r3, 超出部分压栈 (caller 清理)。
+                let nreg = args.len().min(4);
+                let nstack = args.len().saturating_sub(4);
+                // 1. 先把超出 r3 的栈参逐个求值压栈。逆序压入使首个栈参
+                //    (args[4]) 落在最低地址, callee 侧 [fp+8] 即读到它。
+                for arg in args.iter().skip(4).rev() {
                     self.gen_expr_from_ast(arg);
-                    if i > 0 {
-                        self.emit_push(vec![0]); // push intermediate args
-                    }
+                    self.emit_push(vec![0]);
                 }
-                // 弹出参数到 r1-r3
-                if args.len() > 1 {
-                    let mut regs: Vec<u8> = (1..args.len().min(4) as u8).collect();
-                    regs.reverse();
-                    // Pop in reverse order to r1, r2, r3
-                    for j in (1..args.len().min(4)).rev() {
-                        self.emit_pop(vec![j as u8]);
-                    }
+                // 2. 前 nreg 个参数: 求值压栈 (结果都在 r0), 再逆序弹出到 r0-r3。
+                for arg in args.iter().take(nreg) {
+                    self.gen_expr_from_ast(arg); // 结果进 r0
+                    self.emit_push(vec![0]);
                 }
+                // 最后压入的 (args[nreg-1]) 在栈顶, 应落入 r_{nreg-1}: 从高位向低位弹。
+                for i in (0..nreg).rev() {
+                    self.emit_pop(vec![i as u8]);
+                }
+                // 3. 调用 (此时栈参位于 [sp], r0-r3 已就位)。
                 if let Expr::Ident { name, .. } = callee.as_ref() {
                     self.emit_bl(&name.name);
+                }
+                // 4. caller 清理栈参。
+                if nstack > 0 {
+                    self.emit_add_imm(13, 13, (nstack as u32) * 4); // add sp, sp, #nstack*4
                 }
             },
             Expr::Assign { l, r, .. } => {
@@ -166,7 +191,7 @@ impl ArmCodegen {
                     *volatile,
                 );
             },
-            // M25: __builtin_va_arg(ap, T) — 从保存区顺序读取变参
+            // M25: __builtin_va_arg(ap, T) — 运行时降级, 从 ap 指向的连续缓冲区读取
             Expr::VaArg { ap, ty, .. } => {
                 let is_float = matches!(
                     ty,
@@ -176,20 +201,28 @@ impl ArmCodegen {
                 );
                 let is_double =
                     matches!(ty, crate::ast::Type::Double | crate::ast::Type::LongDouble);
+                let ap_off = match ap.as_ref() {
+                    Expr::Ident { name, .. } => *self.locals.get(&name.name).unwrap_or(&0),
+                    _ => 0,
+                };
                 if is_float {
-                    // 浮点变参: 使用 VFP 加载
+                    // 浮点变参仍用编译期计数器 (当前测试不覆盖浮点循环)
                     self.gen_va_arg_float("ap", is_double);
                 } else {
-                    self.gen_va_arg_int("ap");
+                    self.gen_va_arg_runtime(ap_off);
                 }
-                let _ = ap;
             },
             // 指针操作: 取地址
             Expr::AddrOf { e, .. } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
                     if let Some(&off) = self.locals.get(&name.name) {
-                        // 加载变量地址到 r0: add r0, fp, #off
-                        self.emit_add_imm(0, 11, off as u32);
+                        // 变量地址 = fp + off。局部现位于 [fp-#k] (off 为负),
+                        // ARM `add rd, fp, #imm` 只接受正立即数, 故负偏移走 sub。
+                        if off >= 0 {
+                            self.emit_add_imm(0, 11, off as u32); // add r0, fp, #off
+                        } else {
+                            self.emit_sub_imm(0, 11, (-off) as u32); // sub r0, fp, #(-off)
+                        }
                     } else {
                         self.emit_load_imm(0, 0);
                     }

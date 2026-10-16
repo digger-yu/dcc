@@ -3,19 +3,21 @@
 //! 该模块提供三件事:
 //!
 //! 1. **`PathDecision`**：根据 `--cxx-native=off|on|auto` 与 feature 检测结果,
-//!    决定一个 TU 该走 native 还是 legacy 路径, 并产出结构化的 `FallbackReason`
-//!    (列明不支持的特性) 供 verbose 诊断输出。
+//!    决定一个 TU 走哪条后端路径, 并产出结构化的 `FallbackReason`
+//!    (列明不支持的特性) 供 verbose 诊断输出。Step 2 (债务 D1) 之后 native 是
+//!    **唯一**的 C++ 产物路径: `Off` 不再是一条可执行路径, 而是"请求的后端已删除",
+//!    由 driver 硬报 E0505。
 //!
 //! 2. **`PathStats`**：进程级统计, 记录 native / legacy 各走了多少 TU,
 //!    以及每个 fallback 原因触发的次数, 便于 `--verbose` summary 与测试断言。
+//!    legacy 计数现在只统计"请求了已删除后端"的次数。
 //!
-//! 3. **`legacy_lower_to_c`**：把 C++ 声明列表降到完整 C 源码字符串,
-//!    作为 Off / fallback 路径的真实入口. 该函数是对 `cpp::lower::Lower`
-//!    `lower_decls` + `finish` 的封装, 保留 lower_decls 的公共 API.
+//! 3. **`legacy_lower_to_c`**：把 C++ 声明列表降到完整 C 源码字符串。
+//!    该入口现在**只**服务 native/legacy 的实体对照测试, 不再是编译产物路径
+//!    (借宿主 cc 编译那段已删除)。
 //!
-//! 本模块严格遵守方案中"Off 模式真实走 legacy 路径"与"路径统计可审计"的
-//! 要求: 任何走 legacy 的 TU 都会被 `PathStats::record_legacy` 计入,
-//! fallback 原因会被 `PathStats::record_fallback` 计入并出现在 verbose 输出中.
+//! 本模块严格遵守方案对"路径统计可审计"的要求: 任何请求 legacy 的 TU 都会被
+//! `PathStats::record_legacy` 计入, 原因会 `record_fallback` 计入并出现在 verbose 输出中.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,11 +50,16 @@ impl FallbackReason {
 pub enum PathDecision {
     /// 强制走 native 路径
     Native,
-    /// 强制走 legacy 路径（Off 模式）
-    Legacy { reason: &'static str },
-    /// Auto 模式：根据 feature 决定
+    /// `--cxx-native=off`: 用户请求 legacy 后端。
+    ///
+    /// Step 2 (债务 D1) 之后这**不是一条可执行的路径**: legacy 靠宿主 `cc` 编
+    /// 降级出的 C 文本, 产物不是 dcc 自己的, 所以借宿主 cc 的落地代码已整体删除。
+    /// 该变体的含义是"请求的后端不存在", driver 必须硬报 E0505, 不得静默改用
+    /// native (见 `driver::cpp_legacy_backend_removed`)。
+    LegacyRequested { reason: &'static str },
+    /// Auto 模式：报告能力矩阵的覆盖情况
     Auto {
-        /// 是否所有特性都受支持
+        /// 是否所有特性都到了 EndToEnd 档
         all_native: bool,
         /// 不支持的特性名列表
         unsupported: Vec<String>,
@@ -62,20 +69,16 @@ pub enum PathDecision {
 impl PathDecision {
     pub fn path_name(&self) -> &'static str {
         match self {
-            PathDecision::Native => "native",
-            PathDecision::Legacy { .. } => "legacy",
-            PathDecision::Auto {
-                all_native: true, ..
-            } => "native",
-            PathDecision::Auto {
-                all_native: false, ..
-            } => "legacy",
+            // 只有 native 一条后端: Auto 无论矩阵到哪一档都派发 native,
+            // `all_native: false` 只表示"矩阵里有缺口", 不再表示"回落 legacy"。
+            PathDecision::Native | PathDecision::Auto { .. } => "native",
+            PathDecision::LegacyRequested { .. } => "legacy-removed",
         }
     }
 
     pub fn fallback_reason(&self) -> Option<String> {
         match self {
-            PathDecision::Legacy { reason } => Some((*reason).to_string()),
+            PathDecision::LegacyRequested { reason } => Some((*reason).to_string()),
             PathDecision::Auto {
                 all_native: false,
                 unsupported,
@@ -87,17 +90,17 @@ impl PathDecision {
 
 /// 给定 `--cxx-native` 模式与 feature 集合, 计算路径决策
 ///
-/// 决策依据 (Stage 0 多档支持矩阵):
+/// 决策依据:
 ///
-/// - `Off` → 强制 legacy, 给出明确 reason
-/// - `On`  → 强制 native; 由 driver 在调用方把低于 `EndToEnd` 的特性升级为
-///   诊断错误 (避免静默 fallback)
-/// - `Auto`→ 低于 `EndToEnd` 的特性触发 fallback, 列出每条特性当前档位
-///   便于 verbose 诊断
+/// - `Off` → 请求 legacy; legacy 已随 Step 2 (D1) 删除, driver 报 E0505
+/// - `On`  → 强制 native; native 接不住由 driver 报 E0500
+/// - `Auto`→ 同样只有 native。能力矩阵在这里只作**诊断信息**列出缺口
+///   (`unsupported`), 不再作为"提前判死这份 TU"的依据 —— 真正的判据是
+///   native lowering 自己接不接得住, 用静态矩阵回退只会掩盖 native 的真实覆盖率。
 pub fn decide(mode: CxxNativeMode, features: &[CppFeature]) -> PathDecision {
     match mode {
-        CxxNativeMode::Off => PathDecision::Legacy {
-            reason: "--cxx-native=off forced legacy backend",
+        CxxNativeMode::Off => PathDecision::LegacyRequested {
+            reason: "--cxx-native=off requests the removed C++ legacy backend",
         },
         CxxNativeMode::On => PathDecision::Native,
         CxxNativeMode::Auto => {
@@ -216,13 +219,14 @@ pub fn global_stats() -> &'static PathStats {
     STATS.get_or_init(PathStats::new)
 }
 
-/// 实际执行 legacy lowering: 完整 C 源码字符串, 可直接写到临时 `.c`.
+/// 实际执行 legacy lowering: 完整 C 源码字符串.
 ///
-/// 这是 Off / fallback 路径的真实入口:
+/// Step 2 (D1) 之后这**不是编译路径**: 产物文本不再交给任何编译器, 只有
+/// native/legacy 实体对照测试 (`tests/common/harness/cpp_frontend.rs`) 会调它,
+/// 用来检查"native 认下的实体集合"与"legacy 文本里的实体集合"是否一致。
 ///
 /// - 接受完整 C++ AST (`Vec<CppDecl>`), 转发给 `cpp::legacy::lower_to_c`
-/// - Stage 0 要求 legacy 边界只通过 `cpp::legacy` 入口, 本函数是薄转发
-/// - 错误情况返回 `Err(String)` 而非 panic, 让调用方可以走 fallback 兜底
+/// - 错误情况返回 `Err(String)` 而非 panic, 让调用方可以给出可读的对照失败
 pub fn legacy_lower_to_c(
     decls: &[crate::cpp::parser::CppDecl],
     constexpr_fns: std::collections::HashMap<String, crate::cpp::cpp_const_eval::ConstexprFunction>,
@@ -236,9 +240,13 @@ mod tests {
     use crate::cpp::feature_matrix::{CppFeature, CxxNativeMode};
 
     #[test]
-    fn decide_off_forces_legacy() {
+    fn decide_off_reports_removed_legacy_backend() {
+        // Step 2 (D1): Off 不再是"走 legacy", 而是"请求了一条已删除的路径"。
+        // path_name 必须与 native 区分开, 否则 verbose 会把硬失败的 TU 报成
+        // "path=native", 掩盖真实原因。
         let d = decide(CxxNativeMode::Off, &[]);
-        assert_eq!(d.path_name(), "legacy");
+        assert_eq!(d.path_name(), "legacy-removed");
+        assert_ne!(d.path_name(), "native");
         assert!(d.fallback_reason().unwrap().contains("--cxx-native=off"));
     }
 
@@ -257,10 +265,11 @@ mod tests {
     }
 
     #[test]
-    fn decide_auto_unsupported_falls_back() {
-        // Auto 的 fallback 门槛完全由能力矩阵驱动: 不得在测试里硬编码
-        // “某个特性不支持”, 否则矩阵升级后测试会人为失败.
-        // 这里从全量矩阵中取一个真实低于 EndToEnd 的特性来验证机制;
+    fn decide_auto_matrix_gaps_stay_on_native() {
+        // 能力矩阵的缺口在 Step 2 之后只是**诊断信息**: 矩阵说"没到 EndToEnd"
+        // 不再等于"回落 legacy" (没有别的后端可回落), 所以路径必须是 native,
+        // 同时 unsupported 列表要完整保留供 verbose 审计。
+        // 不得在测试里硬编码"某个特性不支持", 因此从全量矩阵里取真实缺口;
         // 若矩阵已把所有特性升到 EndToEnd, 则验证这一事实本身.
         let unsupported: Vec<CppFeature> = CppFeature::ALL_FEATURES
             .iter()
@@ -275,7 +284,8 @@ mod tests {
         }
         let probe = unsupported[0];
         let d = decide(CxxNativeMode::Auto, &[CppFeature::FreeFunction, probe]);
-        assert_eq!(d.path_name(), "legacy");
+        assert_eq!(d.path_name(), "native", "已无 legacy 可回落");
+        assert!(!d.path_name().starts_with("legacy"));
         let r = d.fallback_reason().unwrap();
         assert!(r.contains(probe.name()), "got: {}", r);
         // Stage 0 多档: 原因里要带当前档位 (parsed/sema/lowered/...) 以便审计.
@@ -349,18 +359,9 @@ mod tests {
         s.record_legacy();
         s.record_unsupported_feature(CppFeature::Concept, CppSupportLevel::Parsed);
         s.record_unsupported_feature(CppFeature::Concept, CppSupportLevel::Parsed);
-        s.record_unsupported_feature(
-            CppFeature::PartialSpecialization,
-            CppSupportLevel::Parsed,
-        );
-        s.record_unsupported_feature(
-            CppFeature::PartialSpecialization,
-            CppSupportLevel::Parsed,
-        );
-        s.record_unsupported_feature(
-            CppFeature::PartialSpecialization,
-            CppSupportLevel::Parsed,
-        );
+        s.record_unsupported_feature(CppFeature::PartialSpecialization, CppSupportLevel::Parsed);
+        s.record_unsupported_feature(CppFeature::PartialSpecialization, CppSupportLevel::Parsed);
+        s.record_unsupported_feature(CppFeature::PartialSpecialization, CppSupportLevel::Parsed);
         let sum = s.summary();
         // 排序按计数降序: PartialSpecialization (3) 先, Concept (2) 后
         assert!(
@@ -368,11 +369,7 @@ mod tests {
             "summary 缺 PartialSpecialization 行: {}",
             sum
         );
-        assert!(
-            sum.contains("Concept@Parsed: 2"),
-            "summary 缺 Concept 行: {}",
-            sum
-        );
+        assert!(sum.contains("Concept@Parsed: 2"), "summary 缺 Concept 行: {}", sum);
         // 前缀 native/legacy 不变
         assert!(sum.contains("native=2 legacy=1"));
     }

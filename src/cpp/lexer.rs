@@ -55,6 +55,14 @@ fn c_keyword_kind(s: &str) -> Option<TokKind> {
         "_Alignof" | "alignof" | "__alignof" | "__alignof__" => TokKind::KwAlignof,
         "_Atomic" => TokKind::KwAtomic,
         "_Bool" => TokKind::KwBool,
+        // D172: C++ 保留字 `bool` 此前不在本表中 (只映射 C 的 `_Bool`), 于是被
+        // 吐成 Ident("bool") —— 下游全部 KwBool 消费位 (声明分流 / 类型词 /
+        // D60 functional-cast 门控等 11 处) 对其空等: libstdc++ `<type_traits>`
+        // 的 `S<!bool(_Bn::value)>` (随 libcpp `errors.ii` 展开进真实语料)
+        // 实参位解析失败 → 整条模板降级 Opaque。`bool` 是 C++ 基本类型
+        // 关键字, 与 `_Bool` 归一同一 TokKind (本 lexer 仅 cpp 管线经过,
+        // C 管线不经过, 对 C 语义零影响)。
+        "bool" => TokKind::KwBool,
         "__int128" | "__int128_t" => TokKind::KwInt128,
         "__uint128_t" => TokKind::KwUInt128,
         _ => return None,
@@ -151,7 +159,14 @@ impl CppKw {
             "throw" => Self::Throw,
             "constexpr" => Self::Constexpr,
             "consteval" => Self::Consteval,
-            "decltype" => Self::Decltype,
+            // [keyword.alt]: GNU 给每个关键字两套下划线拼法 (`__decltype` /
+            // `__decltype__`)。C 侧 [c_keyword_kind] 早已把 `__const`/`__inline`/
+            // `__signed__` 等归一到规范 TokKind; C++ 侧此前 `decltype` 漏了这套,
+            // 于是 libstdc++ `c++config.h` 的 `typedef __decltype(0.0bf16)
+            // __bfloat16_t;`(随 libcpp `errors.ii` 展开进真实语料)里的 `__decltype`
+            // 落进 Ident, parser 的 `at(CppKw::Decltype)` 判型全失 → 整条 typedef
+            // 降级 Opaque。与 C 侧同构地把两套下划线拼法并归 Decltype。
+            "decltype" | "__decltype" | "__decltype__" => Self::Decltype,
             "typeid" => Self::Typeid,
             "dynamic_cast" => Self::DynamicCast,
             "static_cast" => Self::StaticCast,
@@ -756,7 +771,18 @@ impl<'a> CppLexer<'a> {
             };
             return Some(CppTok::C(tok));
         }
-        if b.is_ascii_digit() {
+        // [lex.ppnumber]: pp-number 除了以数字开头, 也可以以 `.` 紧跟数字开头
+        // (`d > .0001` 这类省略整数部分的浮点字面量)。此前只认数字开头, `.0001`
+        // 被切成 `Dot` + `Number`, `parse_primary` 认不下 `Dot` → 整条语句连同
+        // 后续语句一起被语句级容错吞成 OpaqueStmt。
+        // 上面的 `.*` (DotStar) 与 `...` (Ellipsis) 两条分支命中即 return, 且本分支
+        // 要求 `.` 后紧跟**数字**, 所以 `a.b` / `a.*p` / `f(...)` 都不会落入; 把本
+        // 分支排在它们之后只是额外保险, 真正的护栏是那个数字谓词。
+        if b.is_ascii_digit()
+            || (b == b'.'
+                && self.pos + 1 < self.src.len()
+                && self.src[self.pos + 1].is_ascii_digit())
+        {
             // G4: 数字分隔符 - 扫描时允许 ' 作为分隔符
             let start = self.pos;
             while self.pos < self.src.len()
@@ -865,6 +891,12 @@ mod tests {
         assert_eq!(CppKw::from_ident("class"), Some(CppKw::Class));
         assert_eq!(CppKw::from_ident("this"), Some(CppKw::This));
         assert_eq!(CppKw::from_ident("Foo"), None);
+        // D161: [keyword.alt] GNU 下划线拼法 `__decltype` / `__decltype__` 必须
+        // 归一到 CppKw::Decltype —— libstdc++ c++config.h 的
+        // `typedef __decltype(0.0bf16) __bfloat16_t;` 靠此不被降级 Opaque。
+        assert_eq!(CppKw::from_ident("decltype"), Some(CppKw::Decltype));
+        assert_eq!(CppKw::from_ident("__decltype"), Some(CppKw::Decltype));
+        assert_eq!(CppKw::from_ident("__decltype__"), Some(CppKw::Decltype));
     }
     #[test]
     fn cpp_lex_basic() {
@@ -1086,5 +1118,67 @@ mod tests {
             },
             _ => panic!("expected Number, got {:?}", t),
         }
+    }
+
+    // ===== D51: 省略整数部分的浮点字面量 (`.` + 数字) 应是一整个 pp-number =====
+
+    /// 把整段源码 tokenize 成 `(kind 调试名, 原始文本)` —— 本组测试只关心
+    /// 「一个字面量到底被切成几个 token、文本逐字是什么」。
+    fn lex_pairs(src: &[u8]) -> Vec<(String, String)> {
+        let mut lx = CppLexer::new(src, "t.cpp");
+        let mut out = vec![];
+        while let Some(t) = lx.next_tok() {
+            match t {
+                CppTok::C(tok) => out.push((format!("{:?}", tok.kind), tok.text)),
+                other => out.push((format!("{other:?}"), String::new())),
+            }
+        }
+        out
+    }
+
+    /// 按出现顺序拼出所有数字 token 的文本, 失败时能直接看出差在哪一段。
+    fn number_texts(src: &[u8]) -> String {
+        lex_pairs(src)
+            .into_iter()
+            .filter(|(k, _)| k == "Number")
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn cpp_lex_leading_dot_float_is_one_number_token() {
+        // [lex.ppnumber]: pp-number 可以以 `.` 紧跟数字开头。旧行为切成
+        // `Dot` + `Number("0001")`, 使 `while (d > .0001);` 整条 do-while 降级。
+        assert_eq!(number_texts(b"d > .0001"), ".0001");
+        assert_eq!(number_texts(b"x = .5;"), ".5");
+        assert_eq!(number_texts(b"v * .0001 < .00005"), ".0001 .00005");
+        // 后缀 / 指数形态同样是一个 token (与有整数部分时一致)
+        assert_eq!(number_texts(b"a = .5f; b = .5e1;"), ".5f .5e1");
+    }
+
+    #[test]
+    fn cpp_lex_leading_dot_leaves_no_dot_token() {
+        // 反向护栏: 条件里不得再出现 `Dot`, 否则 parser 会停在 `.` 上。
+        let pairs = lex_pairs(b"while (d > .0001);");
+        assert!(!pairs.iter().any(|(k, _)| k == "Dot"), "前导点字面量仍被切成 Dot: {pairs:?}");
+    }
+
+    #[test]
+    fn cpp_lex_dot_ellipsis_dotstar_keep_priority() {
+        // 风险面: 新分支必须排在 `...` / `.*` / 成员访问之后, 一条也不能被抢。
+        let pairs = lex_pairs(b"void f(int n, ...);");
+        assert!(pairs.iter().any(|(k, _)| k == "Ellipsis"), "`...` 被抢走: {pairs:?}");
+        let pairs = lex_pairs(b"a = b.c;");
+        assert!(pairs.iter().any(|(k, _)| k == "Dot"), "成员访问的 `.` 丢了: {pairs:?}");
+        let pairs = lex_pairs(b"a = b .* p;");
+        assert!(pairs.iter().any(|(k, _)| k == "DotStar"), "`.` + `*` 应仍是 DotStar: {pairs:?}");
+        // `.` 后跟标识符 (即使标识符里含数字) 不得被当字面量
+        assert_eq!(number_texts(b"x = a.v2;"), "");
+        // 已有数字形态逐字不变
+        assert_eq!(
+            number_texts(b"a = 1.5; b = 0.5f; c = 3.; d = 0x1p2; e = 1'000'000;"),
+            "1.5 0.5f 3. 0x1p2 1'000'000"
+        );
     }
 }

@@ -1,0 +1,25 @@
+// <cstdarg> - C++ wrapper for stdarg.h
+// 与 libstdc++ 的 <cstdarg> 同形: 包含 C 头, 再把 va_list 引进 std::.
+//
+// 注: va_start / va_end / va_arg / va_copy 在 C 里是**宏**, ISO C++ [c.headers]
+// 明确说这些名字不会被放进 std:: (宏没有命名空间). GCC 用
+// `#ifndef va_end / #define va_end(ap) va_end(ap)` 保证 `std::va_end(ap)` 在
+// 名字查找时也能落到宏上 —— 该写法自引用安全 (标准规定自宏不再展开), 照抄.
+//
+// 真正的实现细节全在 <stdarg.h> (宏转发到 __builtin_va_*), 而 __builtin_va_list
+// 本身是 dcc 的内建前导知识, 见 src/cpp/builtin_decls_prelude.rs.
+
+#ifndef _DCC_CSTDARG
+#define _DCC_CSTDARG
+
+#include <stdarg.h>
+
+#ifndef va_end
+#define va_end(ap) va_end(ap)
+#endif
+
+namespace std {
+  using ::va_list;
+}
+
+#endif // _DCC_CSTDARG

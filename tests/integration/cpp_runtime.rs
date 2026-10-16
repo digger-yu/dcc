@@ -1,7 +1,7 @@
 // included from tests/integration.rs — not a standalone cargo target
 
 /// C++ 前端 M7/M8: 简单 class + 构造函数 + 虚析构链路能 lowered, 且产物里 ctor 符号与
-/// **调用**真实存在 —— 两条后端路径各自钉住, 退出码互相一致。
+/// **调用**真实存在。
 ///
 /// 历史 (为什么以前是死件): 本用例写于 M7「dcc 主入口还没开放 C++ 子命令」时期,
 /// 当时只能直接调 driver 模块, 而 integration target 拿不到 `dcc::cpp`, 于是被一个
@@ -19,12 +19,16 @@
 ///     d. 虚析构链路三环: ctor 体内 `R_X86_64_PC32 _ZTV7Counter` (vptr 写 vtable) +
 ///        vtable 槽位 `R_X86_64_64 Counter_dtor_complete` + 回收点 `R_X86_64_PLT32
 ///        Counter_dtor_complete`。
-///   legacy (`--cxx-native=off`, Itanium mangled + host cc):
-///     e. `_ZN7CounterC1Ev` (complete-object ctor) / `_ZN7CounterD1Ev` / `_ZN7Counter4bumpEv`
-///        三个 mangled 符号均已定义;
-///     f. 反汇编里真的有对 `_ZN7CounterC1Ev` 的 `call`;
-///     g. 产物经 host g++ 链接后运行退出码 == 2 (两次 bump 后的 n), 且与 native 产物
-///        退出码一致 —— 同一语义两条后端不得分叉。
+///     h. 产物经 host g++ **链接**后运行退出码 == 2 (两次 bump 后的 n), 且与 g++
+///        直接编译同一源码的退出码一致。(链接用宿主工具不是债务 D1: D1 说的是
+///        "C++ 产物由宿主 cc **编译**", 见下面 off 腿。)
+///   off (`--cxx-native=off`):
+///     e. 必须硬报 `E0505 C++ legacy backend removed` —— legacy 原先把降级出的 C
+///        文本交宿主 cc 编译, 该路径在 Step 2 (债务 D1) 整体删除;
+///     f. 不得产出目标文件, 诊断里不得再出现宿主 cc 编译失败 (`E0504`)。
+///        曾经的 legacy 腿 (Itanium mangled 符号 `_ZN7CounterC1Ev` + `call` +
+///        运行退出码) 随宿主 cc 路径一起删除: 那份 `.o` 出自 gcc 而非 dcc,
+///        不构成后端能力证据。
 #[test]
 #[cfg(unix)]
 fn cpp_class_with_ctor_lowers_and_compiles() {
@@ -110,7 +114,11 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
         );
     }
 
-    // ---------------- legacy 路径 ----------------
+    // ---------------- off 路径: legacy 后端已删除 (Step 2 / 债务 D1) ----------------
+    // 过去这一腿断言 legacy 产物里的 Itanium mangled 符号 (`_ZN7CounterC1Ev`) 与
+    // `call` —— 但那份 `.o` 是**宿主 cc** 编降级出的 C 文本得到的, 不是 dcc 自己的
+    // 产物, 因此它从来不构成后端能力证据 (方案 §0.3 D1)。借宿主 cc 的编译路径已整体
+    // 删除, `--cxx-native=off` 现在只能硬报 E0505, 且不得产出目标文件。
     let ldir = temp_dir("ctor-legacy");
     let lsrc = write_src(&ldir, "counter.cpp", src);
     let lobj = ldir.join("counter_legacy.o");
@@ -123,33 +131,31 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
         .output()
         .expect("run dcc --cxx-native=off");
     let lerr = String::from_utf8_lossy(&lout.stderr).to_string();
-    assert!(lout.status.success(), "legacy 路径编译失败:\n{lerr}");
-
-    let lsyms = nm_of(&lobj);
-    for name in ["_ZN7CounterC1Ev", "_ZN7CounterD1Ev", "_ZN7Counter4bumpEv"] {
-        assert!(
-            is_defined(&lsyms, name),
-            "legacy 产物缺少 Itanium mangled 符号 {name}, nm 输出:\n{lsyms}"
-        );
-    }
-    let ldis = objdump_of(&["-d"], &lobj);
     assert!(
-        ldis.contains("call") && ldis.contains("<_ZN7CounterC1Ev>"),
-        "legacy 产物里没有对 ctor `_ZN7CounterC1Ev` 的调用, objdump -d:\n{ldis}"
+        !lout.status.success(),
+        "off 请求了已删除的 legacy 后端却\"编译成功\" (说明宿主 cc 路径又回来了):\n{lerr}"
+    );
+    assert!(
+        lerr.contains("E0505") && lerr.contains("C++ legacy backend removed"),
+        "off 必须报 E0505 并点名被删除的 legacy 后端:\n{lerr}"
+    );
+    assert!(
+        !lerr.contains("host-cc") && !lerr.contains("host cc"),
+        "诊断里不得再出现宿主 cc 编译失败 (E0504 已随 D1 一起删除):\n{lerr}"
+    );
+    assert!(
+        !lobj.exists(),
+        "legacy 后端已删除, 不得产出目标文件: {}",
+        lobj.display()
     );
 
-    // ---------------- 两态运行语义一致 ----------------
+    // ---------------- 运行语义 (native 与 g++ 一致) ----------------
     let native_code = host_link_cpp_object_and_run("cpp-ctor-native", &nobj);
-    let legacy_code = host_link_cpp_object_and_run("cpp-ctor-legacy", &lobj);
     let _ = std::fs::remove_dir_all(&ndir);
     let _ = std::fs::remove_dir_all(&ldir);
     assert_eq!(
         native_code, 2,
         "native 产物运行退出码应为 2 (两次 bump), 实得 {native_code} (-2=链接失败, -100=无 g++)"
-    );
-    assert_eq!(
-        legacy_code, 2,
-        "legacy 产物运行退出码应为 2 (两次 bump), 实得 {legacy_code} (-2=链接失败, -100=无 g++)"
     );
     if tool_exists("g++") {
         assert_eq!(
@@ -1429,6 +1435,17 @@ fn cpp_global_static_initializers_run() {
     cpp_std20_exit_code_cross_check("cpp-global-static-initializers", src);
 }
 
+#[test]
+#[cfg(unix)]
+fn cpp_global_agg_static_init_dtable_run() {
+    // D62: 全局**聚合对象**的链接期静态初值必须覆盖 libcpp `dtable` 的全部
+    // 成员形状 (函数名衰减成函数指针 / `&func` / 函数指针 cast / 字符串 cast 指针
+    // / `sizeof "字面量" - 1` / 枚举 + 位或)。旧行为: 一个成员不可表示就
+    // 整个聚合被拒。函数指针槽经**实际调用**验证指向正确函数, 不止非空。
+    let src = include_str!("../fixtures/cpp/global_agg_static_init_dtable.cpp");
+    cpp_std20_exit_code_cross_check("cpp-global-agg-static-init-dtable", src);
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2 验收: sema/HIR 与 legacy C 文本降级的**自动对照**
 //
@@ -1556,10 +1573,12 @@ fn hir_dump_exposes_functions_and_stmts() {
 // Stage 3b 验收: `--cxx-native=auto|off|on` 的 **CLI 落地契约**
 //
 // 原 `tests/driver_cxx_native_cli_contract.rs` 独立 target 并入本主题文件。
-// 方案 §5.1 的三条硬要求都只能在真实命令行上验证:
-// - `off` 强制 legacy, 且 verbose 里能看到决策与原因;
+// Step 2 (债务 D1) 删除了借宿主 cc 编译 legacy C 文本的路径, native 成为唯一
+// C++ 后端, 所以这里的契约变成:
+// - `off` 请求的后端已删除 → E0505 硬失败, verbose 里能看到决策与原因;
 // - `on` **不得静默 fallback** (native 覆盖率要能被直接量化);
-// - `auto` 的 fallback **必须在 verbose 输出中可见** (含原因), 并进路径统计。
+// - `auto` 同样只有 native: 接不住就报 E0500, 绝不回落 (能力矩阵的缺口只作为
+//   verbose 诊断输出, 不再用来提前判死一个 TU)。
 // 另外 `--cxx-native` 必须出现在 `--help` 里: 用户与脚本选不出这个开关,
 // 就等于它没落地。非法取值也必须是硬失败 (非 0 退出), 不能默默退回默认值。
 // ---------------------------------------------------------------------------
@@ -1599,8 +1618,16 @@ fn invalid_mode_is_a_hard_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Step 2 (债务 D1): `--cxx-native=off` 请求的 legacy 后端已删除。
+///
+/// 判据必须钉住"删除"这个事实本身, 而不是把用例删掉了事:
+///   1. 硬失败 (非 0 退出) 且报 E0505, 点名 legacy 后端被移除;
+///   2. verbose 的决策行要说 `path=legacy-removed` —— 不得伪装成 native 成功,
+///      也不得再说成一条真实存在的 legacy 路径;
+///   3. 路径统计把这条 TU 计入 legacy (请求了已删除的后端), native=0;
+///   4. 不产出目标文件, 诊断里不得出现宿主 cc 编译 (E0504 / host-cc failed)。
 #[test]
-fn off_forces_legacy_with_visible_decision_and_summary() {
+fn off_requests_removed_legacy_backend_with_visible_decision_and_summary() {
     let dir = temp_dir("off");
     let src = write_src(&dir, "plain.cpp", PLAIN_CLASS);
     let obj = dir.join("plain.o");
@@ -1614,15 +1641,27 @@ fn off_forces_legacy_with_visible_decision_and_summary() {
         .output()
         .expect("运行 dcc");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "off 模式编译失败:\n{err}");
     assert!(
-        err.contains("c++ backend decision: path=legacy reason=--cxx-native=off forced legacy backend"),
+        !out.status.success(),
+        "off 请求了已删除的 legacy 后端却成功 (宿主 cc 路径又回来了):\n{err}"
+    );
+    assert!(
+        err.contains("c++ backend decision: path=legacy-removed reason=--cxx-native=off"),
         "verbose 没有暴露 off 的决策与原因:\n{err}"
     );
     assert!(
         err.contains("c++ path summary: native=0 legacy=1"),
-        "路径统计没有计入 legacy:\n{err}"
+        "路径统计没有计入\"请求了 legacy\" 的事实:\n{err}"
     );
+    assert!(
+        err.contains("E0505") && err.contains("C++ legacy backend removed"),
+        "off 必须报 E0505 而不是静默改用 native:\n{err}"
+    );
+    assert!(
+        !err.contains("host-cc failed") && !err.contains("E0504"),
+        "E0504 (宿主 cc 编译失败) 必须随 D1 一起消失:\n{err}"
+    );
+    assert!(!obj.exists(), "已删除的后端不得产出目标文件");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1684,9 +1723,14 @@ fn on_never_falls_back_silently() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `auto` 的 fallback 必须在 verbose 里可见 (原因 + 实际走的路径)。
+/// Step 2 (债务 D1): `auto` 已经没有可回落的后端 —— native 接不住就是 E0500 硬错误。
+///
+/// 判据钉住"不再回落"这个事实: native 的诊断必须原样露出 (含具体缺口文本),
+/// verbose 不得再出现任何 legacy 派发字样, 路径统计记 native=1 legacy=0,
+/// 且不产出目标文件。若有人把宿主 cc 路径加回来, 本用例会因出现
+/// "legacy backend" 字样而变红。
 #[test]
-fn auto_fallback_is_visible_in_verbose() {
+fn auto_has_no_backend_to_fall_back_to() {
     let dir = temp_dir("auto-fallback");
     let src = write_src(&dir, "rej.cpp", NATIVE_REJECTED);
     let obj = dir.join("rej.o");
@@ -1701,21 +1745,30 @@ fn auto_fallback_is_visible_in_verbose() {
         .expect("运行 dcc");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("c++ auto fallback: native lowering rejected TU:"),
-        "auto 回落没有说出原因:\n{err}"
+        !out.status.success(),
+        "auto 接不住该 TU 却产出了目标文件:\n{err}"
     );
     assert!(
-        err.contains("using C++ legacy backend path after native rejection"),
-        "auto 回落没有暴露实际路径:\n{err}"
+        err.contains("E0500") && err.contains("C++ native backend:"),
+        "auto 必须直接露出 native 的 E0500 诊断:\n{err}"
     );
     assert!(
-        err.contains("c++ path summary: native=0 legacy=1"),
-        "auto 回落没有计入 fallback 统计:\n{err}"
+        !err.contains("legacy backend path") && !err.contains("auto fallback"),
+        "auto 不得再派发 legacy 后端 (D1 已删除):\n{err}"
     );
     assert!(
-        err.contains("fallback[native lowering rejected TU:"),
-        "fallback 原因没有进入统计摘要:\n{err}"
+        !err.contains("host-cc") && !err.contains("E0504"),
+        "宿主 cc 编译诊断必须随 D1 一起消失:\n{err}"
     );
+    assert!(
+        err.contains("c++ backend decision: path=native"),
+        "auto 的决策必须明说只有 native:\n{err}"
+    );
+    assert!(
+        err.contains("c++ path summary: native=1 legacy=0"),
+        "路径统计没有按实际派发计入 native:\n{err}"
+    );
+    assert!(!obj.exists(), "失败路径不得产出目标文件");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1782,23 +1835,34 @@ fn cpp_strip_keywords_all_removed() {
     }
 }
 
+/// Step 2 (债务 D1): `off` 走的是**已删除**的 legacy 后端 —— 必须硬失败。
+///
+/// 函数名保留 (`cpp_cxx_native_off_forces_legacy` 被覆盖索引与其它文档引用),
+/// 但断言方向翻成"该后端不存在": 一旦有人重新接回宿主 cc, `!success` 这条会红。
 #[test]
 #[cfg(unix)]
 fn cpp_cxx_native_off_forces_legacy() {
-    // Stage 3 端到端已验证的最小 plain class, Off 模式必须走 legacy.
     let src = "struct Counter { Counter() : v(0) {} int v; };\n\
                int main() { Counter c; return c.v; }\n";
     let (out, obj) = match run_cpp_with_mode("stage0-off", src, "off") {
         Some(t) => t,
         None => return,
     };
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(
-        out.status.success(),
-        "cxx-native=off should succeed via legacy; stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success(),
+        "off 请求了已删除的 legacy 后端却成功 (宿主 cc 路径又回来了): {err}"
     );
-    assert_eq!(path_decision_in(&out.stderr), "legacy");
-    assert!(obj.exists(), "object file should exist: {}", obj.display());
+    assert_eq!(path_decision_in(&out.stderr), "legacy-removed");
+    assert!(
+        err.contains("E0505") && err.contains("C++ legacy backend removed"),
+        "off 必须报 E0505; stderr={err}"
+    );
+    assert!(
+        !obj.exists(),
+        "已删除的后端不得产出目标文件: {}",
+        obj.display()
+    );
 }
 
 #[test]
@@ -1838,11 +1902,16 @@ fn cpp_cxx_native_auto_uses_native_for_plain_class() {
     assert!(obj.exists(), "object file should exist: {}", obj.display());
 }
 
+/// Step 2 (债务 D1): `auto` 在没有别的后端可回落 —— 矩阵说有缺口也必须派发
+/// native, 由 native 自己决定接不接得住。
+///
+/// 这里用单继承 + 虚函数 (能力矩阵曾经只把它记到 Lowered 档) 来钉住两件事:
+///   1. 决策行永远是 `path=native`, 不再出现 `path=legacy`;
+///   2. 结果只有两种合法形态 —— native 真的接住 (退出 0 + 有 `.o`), 或者报
+///      E0500 指名具体缺口; 不允许静默走第三方编译器。
 #[test]
 #[cfg(unix)]
 fn cpp_cxx_native_auto_falls_back_for_unsupported() {
-    // Stage 4-6 特性在 Stage 0 仅到达 Lowered 档; Auto 必须 fallback.
-    // 这里用单继承 + 虚函数 (Stage 5) 触发 fallback.
     let src = "struct Base { virtual int f() { return 1; } };\n\
                struct Derived : Base { int f() override { return 2; } };\n\
                int main() { Derived d; return d.f() - 2; }\n";
@@ -1850,24 +1919,22 @@ fn cpp_cxx_native_auto_falls_back_for_unsupported() {
         Some(t) => t,
         None => return,
     };
-    // 不论 native 还是 fallback 都应至少通过 legacy; 关键是 verbose
-    // 日志里要给出 fallback 原因.
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let decision = path_decision_in(&out.stderr);
-    assert!(
-        decision == "legacy" || decision == "native",
-        "expected explicit path decision, got {:?}; stderr={}",
-        decision,
-        stderr
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        path_decision_in(out.stderr.as_slice()),
+        "native",
+        "auto 不再有 legacy 可回落, 决策必须是 native:\n{stderr}"
     );
-    if decision == "legacy" {
-        // 必须出现特性名与档位 (Stage 0 多档支持矩阵的可审计性)
+    if out.status.success() {
+        assert!(obj.exists(), "成功必须产出 dcc 自己的目标文件");
+    } else {
         assert!(
-            stderr.contains("virtual function") && stderr.contains("@"),
-            "fallback reason must include feature@level; stderr={}",
-            stderr
+            stderr.contains("E0500") && stderr.contains("C++ native backend:"),
+            "auto 失败只能报 native 的 E0500 缺口诊断:\n{stderr}"
         );
     }
-    // legacy fallback 路径产出文件; native 路径产出文件亦可.
-    let _ = obj;
+    assert!(
+        !stderr.contains("host-cc") && !stderr.contains("E0504"),
+        "宿主 cc 编译诊断必须随 D1 一起消失:\n{stderr}"
+    );
 }

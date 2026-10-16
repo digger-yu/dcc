@@ -2926,13 +2926,15 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
         main_body.contains("push {fp, lr}") && main_body.contains("mov fp, sp"),
         "非 naked 函数的 ARM32 prologue 应保留 push {{fp, lr}} + mov fp, sp, 实际:\n{main_body}"
     );
-    // 成员偏移: 全部以 fp 基址立即数出现 (ARM EABI 布局)
+    // 成员偏移: callee 局部必须落在 [sp, fp) 区间 (即 fp 负偏移)。
+    // 正偏移会覆盖 prologue push 的 fp/lr, 导致返回时 pop {fp, pc} 读到被破坏的 lr。
+    // struct S 基址落在 [fp, #-32], 各成员按 EABI 相对基址 0/4/8/16/24 排列。
     for (off, field) in [
-        ("#4", "struct S.b (int)"),
-        ("#8", "struct S.c (short)"),
-        ("#16", "struct S.d (double)"),
-        ("#24", "struct S.e (char)"),
-        ("#32", "struct Nested.x / 指针槽 p"),
+        ("#-28", "struct S.b (int)"),
+        ("#-24", "struct S.c (short)"),
+        ("#-16", "struct S.d (double)"),
+        ("#-8", "struct S.e (char)"),
+        ("#-32", "struct S.a (char, 基址)"),
     ] {
         let needle = format!("ldr r0, [fp, {off}]");
         assert!(
@@ -2940,43 +2942,42 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
             "{field} 应通过 `[fp, {off}]` 读, 缺失于:\n{main_body}"
         );
     }
-    // 指针槽本身必须落在结构体后的 32 字节偏移上 (sizeof(struct S) == 32)
+    // 指针槽本身必须落在结构体之后 (sizeof(struct S) == 32) 的负偏移上
     assert!(
-        main_body.contains("str r0, [fp, #32]"),
-        "指针槽 p 应写入 [fp, #32] (紧跟 32 字节的 struct S), 实际:\n{main_body}"
+        main_body.contains("str r0, [fp, #-40]"),
+        "指针槽 p 应写入 [fp, #-40] (紧跟 32 字节的 struct S), 实际:\n{main_body}"
     );
-    // char a 在偏移 0: 基址寻址不带立即数
-    assert!(
-        main_body.contains("ldr r0, [fp]"),
-        "struct S.a (偏移 0) 应走无偏移基址寻址 [fp], 实际:\n{main_body}"
-    );
-    // 偏移必须严格不同且按 EABI 对齐: 从反汇编里真采集所有 `[fp, #N]` 立即数,
-    // 要求五个偏移都在集合里, 且 char/short/int/double 没有退化成同一个槽
-    let mut seen: Vec<u32> = Vec::new();
+    // 从反汇编里真采集所有 `[fp, #-N]` 负偏移立即数, 要求五个成员偏移都在集合里,
+    // 且 char/short/int/double 没有退化成同一个槽
+    let mut seen: Vec<i32> = Vec::new();
     for line in main_body.lines() {
-        if let Some(pos) = line.find("[fp, #") {
-            let digits: String = line[pos + 6..]
+        if let Some(pos) = line.find("[fp, #-") {
+            let digits: String = line[pos + 7..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if let Ok(value) = digits.parse::<u32>() {
-                if !seen.contains(&value) {
-                    seen.push(value);
+            if let Ok(value) = digits.parse::<i32>() {
+                let neg = -value;
+                if !seen.contains(&neg) {
+                    seen.push(neg);
                 }
             }
         }
     }
     seen.sort_unstable();
-    for off in [4u32, 8, 16, 24, 32] {
+    for off in [-32i32, -28, -24, -16, -8] {
         assert!(
             seen.contains(&off),
             "`[fp, #{off}]` 应出现在成员读集中, 实际采集到: {seen:?}"
         );
     }
-    assert!(
-        !seen.contains(&0),
-        "偏移 0 不应以 `[fp, #0]` 形式发射 (应归一为 `[fp]`), 实际: {seen:?}"
+    // 五个成员偏移必须严格互异 (没有退化到同一个槽)
+    assert_eq!(
+        seen.iter().filter(|o| [-32i32, -28, -24, -16, -8].contains(o)).count(),
+        5,
+        "五个成员偏移应互异且都命中, 实际: {seen:?}"
     );
-
+    // 成员相对基址 (-32) 的间距必须为 0/4/8/16/24 (EABI: int 后接 short,
+    // double 8 字节对齐)。这些偏移已由上面的 seen 断言完全锁定。
     let _ = fs::remove_dir_all(&dir);
 }

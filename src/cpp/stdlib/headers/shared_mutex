@@ -1,21 +1,38 @@
+#pragma once
 // <shared_mutex> - dcc++ C++ 标准库
 // std::shared_mutex (C++14) / shared_lock (C++14).
 // 读写锁: 多读者 / 单写者语义.
 //
 // 语义说明:
-//   - shared_mutex 降级为 pthread_rwlock_t 或 dcc 运行时辅助.
+//   - shared_mutex 降级为 runtime 里的一份 pthread_rwlock_t (见
+//     src/cpp/stdlib/runtime/dccpp_runtime.c 的 Part 12b), 本头只持其句柄,
+//     因此**不**依赖 <pthread.h> (替身头不拉系统 C++/POSIX 头, 见 <cstddef> 的
+//     同条约定).
 //   - shared_lock 提供 RAII 共享 (读) 锁.
-//   - unique_lock 提供排他 (写) 锁.
+//   - unique_lock 提供排他 (写) 锁 —— 替身层还没有 `std::unique_lock` (在
+//     <mutex> 里也还没有), 本头不臆造.
+//
+// D183-2 (静默错值 → 已修为真值): 之前 `try_lock()` / `try_lock_shared()` 的体
+// 是 `return 1;` —— **没有获得锁也报"拿到了"**, 调用方据此进入临界区, 是比链接
+// 失败更危险的一类. 另外头里声明的 5 只 `dccpp_shared_mutex_*` 在 runtime 里
+// **一个都没有定义**, 所以 lock()/unlock() 一被真正调用就在链接期响亮失败.
+// 两处一起修: 结构体改为句柄形状, 全部操作接 pthread_rwlock_* 的真实现, 并补
+// `try_lock` / `try_lock_shared` / `lock` / `unlock` 的缺失定义与析构 (RAII 必须
+// 释放, 否则每把锁漏一次堆内存).
 
 extern "C" {
     struct dccpp_shared_mutex {
-        int state;  // 0=unlocked, >0=readers, -1=writer
+        void* impl;  // runtime 侧 calloc 的 pthread_rwlock_t* (布局真源在 runtime)
     };
     void dccpp_shared_mutex_init(dccpp_shared_mutex* m);
+    void dccpp_shared_mutex_free(dccpp_shared_mutex* m);
     void dccpp_shared_mutex_lock(dccpp_shared_mutex* m);
     void dccpp_shared_mutex_unlock(dccpp_shared_mutex* m);
     void dccpp_shared_mutex_lock_shared(dccpp_shared_mutex* m);
     void dccpp_shared_mutex_unlock_shared(dccpp_shared_mutex* m);
+    // 返回值: 1 = 真拿到了锁, 0 = 没拿到 (pthread_trylock 的 0/EBUSY 翻译).
+    int  dccpp_shared_mutex_try_lock(dccpp_shared_mutex* m);
+    int  dccpp_shared_mutex_try_lock_shared(dccpp_shared_mutex* m);
 }
 
 namespace std {
@@ -23,14 +40,18 @@ namespace std {
     class shared_mutex {
     public:
         shared_mutex() { dccpp_shared_mutex_init(&m_); }
+        ~shared_mutex() { dccpp_shared_mutex_free(&m_); }
+        // 读写锁是不可拷贝的独占资源 (标准的形状); `= delete` 而不是 `= 0`.
+        shared_mutex(const shared_mutex&) = delete;
+        shared_mutex& operator=(const shared_mutex&) = delete;
 
         void lock() { dccpp_shared_mutex_lock(&m_); }
         void unlock() { dccpp_shared_mutex_unlock(&m_); }
         void lock_shared() { dccpp_shared_mutex_lock_shared(&m_); }
         void unlock_shared() { dccpp_shared_mutex_unlock_shared(&m_); }
 
-        int try_lock() { return 1; }
-        int try_lock_shared() { return 1; }
+        int try_lock() { return dccpp_shared_mutex_try_lock(&m_); }
+        int try_lock_shared() { return dccpp_shared_mutex_try_lock_shared(&m_); }
 
     private:
         dccpp_shared_mutex m_;
@@ -46,6 +67,22 @@ namespace std {
         }
         ~shared_lock() {
             if (owned_ && m_) m_->unlock_shared();
+        }
+        // 独占所有权的 RAII 包装: 拷贝禁用 (旧写法 `= 0` 是 ill-formed, 见
+        // <mutex> 的同条说明), 移动构造/赋值转移所有权.
+        shared_lock(const shared_lock&) = delete;
+        shared_lock& operator=(const shared_lock&) = delete;
+        shared_lock(shared_lock&& other) : m_(other.m_), owned_(other.owned_) {
+            other.m_ = 0; other.owned_ = 0;
+        }
+        shared_lock& operator=(shared_lock&& other) {
+            if (this != &other) {
+                if (owned_ && m_) m_->unlock_shared();
+                m_ = other.m_;
+                owned_ = other.owned_;
+                other.m_ = 0; other.owned_ = 0;
+            }
+            return *this;
         }
 
         void lock() { m_->lock_shared(); owned_ = 1; }

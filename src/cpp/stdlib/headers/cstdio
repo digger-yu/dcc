@@ -1,5 +1,38 @@
+#pragma once
 // <cstdio> - dcc++ C++ 标准库
 // printf / scanf / fopen / FILE 等 (薄包装 libc)
+
+// GCC 的 system.h 在 HAVE_*_UNLOCKED 宏下把下列函数重定义为宏
+// (getchar() → getchar_unlocked() 等)。若不在这里 #undef，
+// 接下来的 extern "C" 声明行会被预处理器当作宏展开而报错
+// ("macro X passed N arguments, but takes just 0")。
+// 真实 libstdc++ <cstdio> 同样用 #undef 处理该冲突。
+#undef getchar
+#undef putchar
+#undef getc
+#undef putc
+#undef fgetc
+#undef fputc
+#undef fgets
+#undef fputs
+#undef fopen
+#undef freopen
+#undef fdopen
+#undef fflush
+#undef fread
+#undef fwrite
+
+// D183-1 (自包含): 本头用 `::size_t` (fread/fwrite/snprintf) 与 `va_list`
+// (vprintf 族), 故必须自己拉进 <cstddef> 与 <cstdarg>; 引号形式让替身头之间
+// 的包含落在替身层自己这份文件上 (见 <cstring> 的同条注释).
+//
+// D183-2 (签名): vprintf/vfprintf/vsprintf 的第三个参数是 `va_list`, 之前写成
+// `void*` 与 glibc 的 builtin 声明冲突 (g++ -Wbuiltin-declaration-mismatch
+// "conflicts with built-in declaration 'int vprintf(const char*, __va_list_tag*)'").
+// 调用方按 `void*` 传 `va_list` 在 SysV AMD64 上是把数组退化传指针, 看似能过,
+// 但类型系统里的这处失真会让任何后续的类型校验失效, 属于静默错值同族.
+#include "cstddef"
+#include "cstdarg"
 
 extern "C" {
     struct _IO_FILE;
@@ -13,9 +46,13 @@ extern "C" {
     int    fprintf(FILE* fp, const char* fmt, ...);
     int    sprintf(char* s, const char* fmt, ...);
     int    snprintf(char* s, size_t n, const char* fmt, ...);
-    int    vprintf(const char* fmt, void* ap);
-    int    vfprintf(FILE* fp, const char* fmt, void* ap);
-    int    vsprintf(char* s, const char* fmt, void* ap);
+    int    vprintf(const char* fmt, va_list ap);
+    int    vfprintf(FILE* fp, const char* fmt, va_list ap);
+    int    vsprintf(char* s, const char* fmt, va_list ap);
+    int    vsnprintf(char* s, size_t n, const char* fmt, va_list ap);
+    int    vscanf(const char* fmt, va_list ap);
+    int    vfscanf(FILE* fp, const char* fmt, va_list ap);
+    int    vsscanf(const char* s, const char* fmt, va_list ap);
 
     int    scanf(const char* fmt, ...);
     int    fscanf(FILE* fp, const char* fmt, ...);

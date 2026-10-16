@@ -1436,6 +1436,23 @@ impl Codegen {
             self.mov(dst, 0);
         }
     }
+    /// `mov dst, [base]` —— 宽 8 字节的寄存器间接加载。
+    ///
+    /// 与 `emit_mov_from_mem` (基址固定 rdi) 的唯一差别是基址由调用方给;
+    /// `base` 为 rsp/rbp (含 r12/r13) 时由 `emit_reg_indirect_modrm` 补 SIB /
+    /// disp32=0。宽度不做裁剪: 调用方 (如 D136 的「≤8 聚合 rvalue 按数据交付」)
+    /// 依赖的正是**定宽 8 字节**读, 与同处的定宽 8 字节写对称。
+    pub(crate) fn emit_load_qword_indirect(&mut self, dst: u8, base: u8) {
+        let mut rex = 0x48u8;
+        if dst >= 8 {
+            rex |= 0x04; // REX.R
+        }
+        if base >= 8 {
+            rex |= 0x01; // REX.B
+        }
+        self.emit(&[rex, 0x8B]);
+        self.emit_reg_indirect_modrm(dst, base);
+    }
     pub(crate) fn emit_mov_rcx_r10(&mut self, inner_sz: i64) {
         let rex = if inner_sz == 8 { 0x4C } else { 0x44 };
         self.emit(&[rex, 0x89, 0xD1]);

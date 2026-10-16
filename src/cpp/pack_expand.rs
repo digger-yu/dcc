@@ -79,9 +79,10 @@ impl PackCtx {
                     out.push(s);
                 }
             },
-            MangleType::Pointer(t) | MangleType::Reference(t) | MangleType::Array(t, _) => {
-                self.pattern_sizes(t, out)
-            },
+            MangleType::Pointer { to: t, .. }
+            | MangleType::Reference { to: t, .. }
+            | MangleType::Array(t, _)
+            | MangleType::ArrayDyn(t, _) => self.pattern_sizes(t, out),
             MangleType::Template { args: ta, .. } | MangleType::VariadicPack(ta) => {
                 for a in ta {
                     self.pattern_sizes(a, out);
@@ -514,6 +515,8 @@ mod pack_expand_tests {
     /// 手工造一个只有函数体的自由函数声明 (绕过 parser, 专测错误路径)
     fn fn_decl(name: &str, params: Vec<(String, MangleType)>, body: Vec<CppStmt>) -> CppDecl {
         CppDecl::FreeFn {
+            is_inline: false,
+            is_static: false,
             ret: MangleType::Int,
             name: name.to_string(),
             params,
@@ -631,7 +634,7 @@ mod pack_expand_tests {
                 idx,
                 "emit",
                 &[
-                    MangleType::Pointer(MangleType::Char.into()),
+                    MangleType::ptr(MangleType::Char.into()),
                     pack_of(&[MangleType::Int, MangleType::Double]),
                 ],
             )
@@ -762,6 +765,9 @@ mod pack_expand_tests {
     /// `TemplateArgs` 只在测试里构造注册表时需要 (保证导入被使用, 也便于扩展).
     #[allow(dead_code)]
     fn _assert_template_args_is_importable() -> TemplateArgs {
-        TemplateArgs { params: vec![] }
+        TemplateArgs {
+            params: vec![],
+            fn_param_defaults: Vec::new(),
+        }
     }
 }

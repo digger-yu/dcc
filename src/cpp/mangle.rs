@@ -24,7 +24,185 @@
 //!   vtable for Foo             -> _ZTV3Foo
 //!   typeinfo for Foo           -> _ZTI3Foo
 
+use std::rc::Rc;
+
 use crate::tokens::TokKind;
+
+/// 指针 / 引用**所指类型**的顶层 cv 限定 ([dcl.type.cv])。
+///
+/// 为什么挂在 `Pointer`/`Reference` 节点上而不是叶子节点上: 「所指类型整体是不是
+/// cv 限定的」正是重载身份与链接名要区分的那一位, 而更深一层的 cv 由更深一层
+/// 的节点自己带 —— `const S *` = `Pointer{to_cv: CONST, S}`;
+/// `const S **` = `Pointer{NONE, Pointer{CONST, S}}`（所指是「指向 const S 的指针」,
+/// 它本身不限定）; `S * const *` = `Pointer{CONST, Pointer{NONE, S}}`（所指是
+/// 「const 限定的 `S *`」）—— 三者在 Itanium 编码里分别是 `PKS_` / `PPKS_` /
+/// `PKPS_`, 互相可区分也正靠这一位。
+///
+/// **刻意不表示的东西**: 声明子自身的顶层 cv（`S * const p` 里那个 `const` 限定
+/// 的是 `p` 而不是所指）。它对形参按 [dcl.fct]/5 一律忽略, 对变量则今天已经由
+/// 声明节点上的 `is_const` 布尔带着走, 进类型只会把 `f(S * const)` 与 `f(S *)`
+/// 错当成两个函数（标准规定是同一个）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CvBits {
+    /// 所指类型带 `const`
+    pub is_const: bool,
+    /// 所指类型带 `volatile`
+    pub is_volatile: bool,
+}
+
+impl CvBits {
+    /// 无限定 —— 写代码时用它, 而不是 `CvBits::default()`, 让「这里刻意不看 cv」可读。
+    pub const NONE: Self = Self {
+        is_const: false,
+        is_volatile: false,
+    };
+    /// `const`
+    pub const CONST: Self = Self {
+        is_const: true,
+        is_volatile: false,
+    };
+    /// `volatile`
+    pub const VOLATILE: Self = Self {
+        is_const: false,
+        is_volatile: true,
+    };
+
+    /// 是不是「无限定」, 用于「只有带限定才改变行为」的门控。
+    pub fn is_none(self) -> bool {
+        !self.is_const && !self.is_volatile
+    }
+
+    /// 把两个来源的 cv 合并（声明符的 `const` 与类型说明符的 `const` 可同时出现）。
+    pub fn union_with(self, other: Self) -> Self {
+        Self {
+            is_const: self.is_const || other.is_const,
+            is_volatile: self.is_volatile || other.is_volatile,
+        }
+    }
+
+    /// `self` 是否**至少**带上 `other` 的全部限定（`self ⊇ other`）。
+    ///
+    /// 重载决议里这是 [conv.qual] 的合法方向：形参可以比实参更限定
+    /// （`S*` 实参 -> `const S*` 形参），反过来则是去掉 cv，不是合法的隐式转换。
+    pub fn covers(self, other: Self) -> bool {
+        (!other.is_const || self.is_const) && (!other.is_volatile || self.is_volatile)
+    }
+
+    /// Itanium 风格的短码后缀: `const` -> `K`, `volatile` -> `V`, 无限定 -> 空串。
+    /// 链接名与重载身份都必须经这里取码, 不允许各自另拼一套 (D87 的根因之一就是
+    /// 「选择」与「命名」各自读同一个缺失的位)。
+    pub fn sig_suffix(self) -> &'static str {
+        match (self.is_const, self.is_volatile) {
+            (false, false) => "",
+            (true, false) => "K",
+            (false, true) => "V",
+            (true, true) => "KV",
+        }
+    }
+}
+
+/// 数组边界的**未求值形态** ([`MangleType::ArrayDyn`] 的负载)。
+///
+/// 两条出路对应两条标准规则, 必须能在类型层区分开:
+/// - [`ArrayBound::Dep`]: [temp.dep.constexpr] —— 下标是**非类型模板形参名**
+///   (`T items[N];` 的 `N`), 模板定义处确实没有定长值, 单态化时由
+///   `substitute_type` 代入实参折回定长 `Array`; 未实例化的模板定义体里残留本形态
+///   是合法的 (它不会被发射), 按不完整数组处理。
+/// - [`ArrayBound::Deferred`]: [dcl.array]/5 —— 声明符里**写了**一个显式边界,
+///   它必须是转换后的整型常量表达式。parser 单趟扫描求不出 (值只存在于符号表里:
+///   类的 `static const`/`constexpr` 成员、类模板特化的成员), 于是把**边界表达式
+///   本身**留到语义阶段, 由 `Sema::convert_type` 走 D196 的唯一折叠入口
+///   [`crate::cpp::sema::Sema::fold_int_const_qual`] 求值; 仍证不出 = 硬诊断,
+///   **绝不**降级成无边界数组 (那正是本项目红线禁止的静默错值)。
+#[derive(Debug, Clone)]
+pub enum ArrayBound {
+    /// 依赖边界: 非类型模板形参名。
+    Dep(Rc<str>),
+    /// 显式边界, parser 折不动, 留住表达式待 sema 求值。
+    Deferred(Rc<DeferredArrayBound>),
+}
+
+/// 一个**待 sema 求值**的显式数组边界。
+#[derive(Debug)]
+pub struct DeferredArrayBound {
+    /// 边界的**源码原文** (由 parser 从 `[` 与 `]` 之间精确切出)。
+    /// 诊断文案与类型键的注入性都靠它: 两个不同的边界不会塌成同一个 key。
+    pub text: String,
+    /// parser 在其自身作用域 / 模板注册表下解析出的边界表达式。
+    /// 求值只走 sema 的既有权威, 这里不再复制任何折叠规则。
+    pub expr: crate::cpp::parser::CppExpr,
+}
+
+/// 边界负载的**源码原文** (诊断 / 类型键)。
+impl ArrayBound {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Dep(name) => name,
+            Self::Deferred(b) => &b.text,
+        }
+    }
+
+    /// 依赖边界 (非类型模板形参名) 的名字; 非依赖边界返回 `None`。
+    pub fn dep_name(&self) -> Option<&str> {
+        match self {
+            Self::Dep(name) => Some(name),
+            Self::Deferred(_) => None,
+        }
+    }
+
+    /// 待 sema 求值的显式边界; 依赖边界返回 `None`。
+    pub fn deferred(&self) -> Option<&DeferredArrayBound> {
+        match self {
+            Self::Dep(_) => None,
+            Self::Deferred(b) => Some(b),
+        }
+    }
+
+    /// **类型键 / 链接名片段**用的边界标识 —— 与 [`Self::text`] 不同, 本函数带
+    /// 判别式, 因此 `T items[N]` 的依赖边界 `Dep("N")` 与写了 `N` 的显式边界
+    /// `Deferred("N")` 不会塌成同一个实例化 key (两者语义完全不同: 前者要等实参,
+    /// 后者当场就得是常量)。
+    ///
+    /// `Dep` 的输出**与本轮改动前逐字节相同** (就是那个名字), 所以既有实例名 /
+    /// 偏特化 pattern 匹配一概不受影响; 只有新出现的 `Deferred` 形态加了前缀。
+    /// 非字母数字一律换成 `_` (返回值要能进 C 标识符), 而 `text` 本身是源码原文,
+    /// 不同边界的原文不同 —— 归一化后仍由原文承担注入性。
+    pub fn key(&self) -> String {
+        match self {
+            Self::Dep(name) => name.to_string(),
+            Self::Deferred(b) => {
+                let mut s = String::from("deferred_");
+                for c in b.text.chars() {
+                    s.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+                }
+                s
+            },
+        }
+    }
+}
+
+/// `PartialEq`/`Eq` **按边界原文 `text` 比** (这是类型键需要的注入性):
+/// 两个 `Rc` 克隆指向同一边界时文本相同, 不同边界的源码文本不同, 而
+/// `Dep`/`Deferred` 的判别式也参与比较 (形参名 `N` 与写了 `N` 的显式边界不互认)。
+/// 比较 `text` 而不是 `expr` 是因为 `CppExpr` 没有结构相等 (派生它等于再写一份
+/// 折叠器的形状表), 而文本已经足以唯一标识一个边界。
+impl PartialEq for ArrayBound {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Dep(a), Self::Dep(b)) => a == b,
+            (Self::Deferred(a), Self::Deferred(b)) => a.text == b.text,
+            _ => false,
+        }
+    }
+}
+impl Eq for ArrayBound {}
+
+impl PartialEq for DeferredArrayBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+impl Eq for DeferredArrayBound {}
 
 /// 类型编码 (M7 范围: 内置类型 + 类引用)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,17 +220,59 @@ pub enum MangleType {
     Ulong,
     LongLong,
     UlongLong,
+    /// GCC 扩展 `__int128` / `unsigned __int128`（16 字节，对齐 16）。
+    ///
+    /// 系统头与 GCC 自身源码里大量出现 (`__uint128_t`、`va_arg(ap, __int128)`
+    /// 等)。此前 native 管线的类型词表不认它, 于是被当成**类名**报
+    /// `unknown class type: __int128`。Itanium 编码是 `o` / `v`。
+    Int128,
+    UInt128,
+    /// C++ 的 `wchar_t` ([basic.fundamental]/3: 它是有独立类型的**内建**类型,
+    /// 与 int/long 不同 —— 重载可以按它区分)。Itanium 编码是 `w`,
+    /// x86-64 SysV 下大小/对齐同 `int`(4)。
+    ///
+    /// 此前 C++ 前端完全没有它: `__cplusplus` 一旦正确定义 (D12), 系统头里的
+    /// `wchar_t` 声明就报 `unknown class type: wchar_t`, 成为 libcpp 的新一格阻塞。
+    Wchar,
+    /// GCC 扩展 `_Complex T`（glibc `bits/floatn.h` 的
+    /// `typedef _Complex float __cfloat128` 被 `features.h` 拉进**每一个**包含
+    /// 系统头的 TU，此前不认识它会让整条 typedef 降级成 opaque declaration，
+    /// 于是 libcpp 的 16 个 TU 全部编不过）。
+    ///
+    /// Itanium 编码是 `C` + 内型（`_Complex float` → `Cf`，
+    /// `_Complex long double` → `Ce`），大小/对齐由内型决定（2 个分量）。
+    Complex(Box<MangleType>),
     Float,
     Double,
     LongDouble,
-    Pointer(Box<MangleType>),
-    Reference(Box<MangleType>),
+    /// 指针。`to_cv` = 所指类型的顶层 cv (D87: 旧形状不带它,
+    /// 于是 `const S *` 与 `S *` 在类型层是同一个值)。
+    Pointer {
+        to_cv: CvBits,
+        to: Box<MangleType>,
+    },
+    /// 左值引用 `T&`（`to_cv` 同 [`Self::Pointer`]）
+    Reference {
+        to_cv: CvBits,
+        to: Box<MangleType>,
+    },
     /// 定长数组 `T[N]`（元素类型 + 元素个数）。
     /// 用于局部/全局数组声明的语义化，native 后端据此分配栈/静态存储。
     Array(Box<MangleType>, usize),
-    /// 函数类型 `R(Args...)`。**只能出现在 `Pointer(...)` 里**（C++ 中
-    /// 除声明/定义外没处能放一个函数对象），用法是
+    /// 边界表达式**尚未求值**的数组 `T[BOUND]`：元素类型 + [`ArrayBound`] 负载。
+    ///
+    /// 负载原本只是一个 `String`(边界名字), 于是两种语义完全不同的东西在类型层
+    /// 塌成了同一个值 ([temp.dep.constexpr] 的依赖边界 vs [dcl.array]/5 要求当场
+    /// 可求的显式边界), sema 只能统一按「不完整数组」编过去 —— 实测
+    /// `struct S { static const int K = 4; }; int h[S::K];` 被静默编成 4 字节对象
+    /// (g++ 是 16)。现在负载留住**边界表达式本身**, 见 [`ArrayBound`]。
+    ArrayDyn(Box<MangleType>, ArrayBound),
+    /// 函数类型 `R(Args...)`。**典型出现在 `Pointer(...)` 里**（C++ 中
+    /// 除声明/定义外没处能按值放一个函数对象），用法是
     /// `Pointer(Box::new(MangleType::Function{..}))` 表示 `R(*)(Args...)`。
+    /// D105: 函数类型 typedef（`typedef R name(params);` 及括号形 `typedef R (name)(params);`）
+    /// 的目标本身即裸 `Function`（typedef 名只是别名、不是对象），经它取指针才得
+    /// `Pointer(Function)`；故所有类型替换/回绑遍历都须带 `Function` 递归臂（ret+params）。
     ///
     /// 为什么需要它（而不是把 `T (*f)(U)` 近似成 `Pointer(T)`）：
     /// native sema 的重载决议要把实参类型和形参类型逐字段比等。标准库的
@@ -77,14 +297,18 @@ pub enum MangleType {
         name: String,
         args: Vec<MangleType>,
     },
-    /// 类型语境的模板类 typedef 成员引用 `Tpl<Args>::member`
+    /// 类型语境的模板类 typedef 成员引用 `Tpl<Args>::member[<MA>]`
     /// (如 std::underlying_type<E>::type / std::conditional<C,T,F>::type).
     /// 成员必须是模板类内的 typedef; lower 阶段展开为实例类中该
     /// typedef 形参替换后的真实类型 (见 Lower::inst_typedefs).
+    /// D169: 成员本身可以是**成员别名模板** (libstdc++ `__conditional<C>::
+    /// template type<I,E>`), 此时 `member_args` 携带成员实参表 (书写序,
+    /// 与成员模板 `param_names` 按位配对); 普通成员恒为空, 不改变旧语义。
     TplMember {
         name: String,
         args: Vec<MangleType>,
         member: String,
+        member_args: Vec<MangleType>,
     },
     /// M30.1: 非类型模板实参 (`conditional<false, T, F>` 的 `false`,
     /// `arr<int, 16>` 的 `16`). 编译期常量，不作为 C 类型出现;
@@ -206,6 +430,34 @@ impl NtOp {
 }
 
 impl MangleType {
+    /// 指向**无限定**类型的指针: `T *`。保留旧构造形状, 使既有的
+    /// 「手头有个 `Box<MangleType>` 就包一层」的写法不必各自决定 cv。
+    pub fn ptr(to: Box<MangleType>) -> Self {
+        Self::Pointer {
+            to_cv: CvBits::NONE,
+            to,
+        }
+    }
+
+    /// 指向 **cv 限定**类型的指针: `const T *` / `volatile T *`。只有声明符解析
+    /// 这一处会用到它 (D87), 其余构造点一律走 [`Self::ptr`]。
+    pub fn ptr_cv(to_cv: CvBits, to: Box<MangleType>) -> Self {
+        Self::Pointer { to_cv, to }
+    }
+
+    /// 引用到**无限定**类型: `T &`。
+    pub fn lref(to: Box<MangleType>) -> Self {
+        Self::Reference {
+            to_cv: CvBits::NONE,
+            to,
+        }
+    }
+
+    /// 引用到 **cv 限定**类型: `const T &` / `volatile T &`。
+    pub fn lref_cv(to_cv: CvBits, to: Box<MangleType>) -> Self {
+        Self::Reference { to_cv, to }
+    }
+
     /// 写出 Itanium 类型编码 (不含 <len> 前缀)
     pub fn encode(&self, out: &mut String) {
         match self {
@@ -222,22 +474,43 @@ impl MangleType {
             Self::Ulong => out.push('m'),
             Self::LongLong => out.push('x'),
             Self::UlongLong => out.push('y'),
+            // Itanium ABI: `__int128` 是 `o`, `unsigned __int128` 是 `v`
+            Self::Int128 => out.push('o'),
+            Self::UInt128 => out.push('v'),
+            Self::Wchar => out.push('w'),
             Self::Float => out.push('f'),
             Self::Double => out.push('d'),
             Self::LongDouble => out.push('e'),
-            Self::Pointer(t) => {
-                out.push('P');
+            // Itanium 扩展: `_Complex T` = `C` + 内型 (`_Complex float` → `Cf`)
+            Self::Complex(t) => {
+                out.push('C');
                 t.encode(out);
             },
-            Self::Reference(t) => {
+            Self::Pointer { to_cv, to } => {
+                out.push('P');
+                // Itanium 把所指类型的 cv 紧接在 `P` 之后: `const S *` = `PKS_`。
+                // 这一位过去在编码里根本不存在, 于是「只差所指 const」的两个重载
+                // 修饰出同一个名字 (D87 症状二)。
+                out.push_str(to_cv.sig_suffix());
+                to.encode(out);
+            },
+            Self::Reference { to_cv, to } => {
                 out.push('R');
-                t.encode(out);
+                out.push_str(to_cv.sig_suffix());
+                to.encode(out);
             },
             // Itanium: A<n>_<element>
             Self::Array(t, n) => {
                 out.push('A');
                 out.push_str(&n.to_string());
                 out.push('_');
+                t.encode(out);
+            },
+            // 依赖边界数组只在未实例化的模板定义体里残留; 实例化后已折回定长
+            // `Array`。若真的走到链接名编码, 按不完整数组 (`A0_`) 编码占位。
+            Self::ArrayDyn(t, _) => {
+                out.push('A');
+                out.push_str("0_");
                 t.encode(out);
             },
             // Itanium: 函数类型 = `F <d-type> E <p-type>* E`，所以指针指向
@@ -273,12 +546,26 @@ impl MangleType {
                 }
                 out.push('E');
             },
-            Self::TplMember { name, args, member } => {
+            Self::TplMember {
+                name,
+                args,
+                member,
+                member_args,
+            } => {
                 out.push_str(&format!("N{}{}I", name.len(), name));
                 for a in args {
                     a.encode(out);
                 }
                 out.push('E');
+                // D169: 成员是成员模板时, 成员实参表编进它自己的 template-id
+                // (Itanium nested-name 文法: `I margs E` 紧贴 member)。
+                if !member_args.is_empty() {
+                    out.push('I');
+                    for a in member_args {
+                        a.encode(out);
+                    }
+                    out.push('E');
+                }
                 out.push_str(&format!("{}{}", member.len(), member));
             },
             // M30.1: 非类型实参编码成整数字面量 (Li1E / LiN3E),
@@ -404,8 +691,11 @@ pub fn mangle_dtor(name: &NestedName, dtor_kind: u8) -> String {
     out
 }
 
-/// 全局函数 (无类作用域) 修饰: _Z<name><args>E
-/// 注: 全局函数尾 E 是闭合整个 name (包括 args)
+/// 全局函数 (无类作用域) 修饰: `_Z <length-name> <bare-function-type>`
+///
+/// 注释修正 (D5 的一部分): 旧注释写「全局函数尾 E」是**错的** —— 尾 `E` 只属于
+/// `<nested-name>` (`_ZN...E<type>`)，非限定名的 `<unqualified-name>` 没有 `E`。
+/// 真值: `int foo(int,int)` → `_Z3fooii`（见 `mangle_tests`），`int foo()` → `_Z3foov`。
 pub fn mangle_global_function(name: &str, params: &[MangleType]) -> String {
     let mut out = String::new();
     out.push_str("_Z");
@@ -780,7 +1070,7 @@ mod tests {
         assert_eq!(
             mangle_member_function(
                 &n,
-                &[MangleType::Pointer(Box::new(MangleType::Int))],
+                &[MangleType::ptr(Box::new(MangleType::Int))],
                 &MangleType::Void
             ),
             "_ZN3Foo3barEPi"
@@ -802,7 +1092,7 @@ mod tests {
         assert_eq!(
             mangle_member_function(
                 &n,
-                &[MangleType::Reference(Box::new(MangleType::Int))],
+                &[MangleType::lref(Box::new(MangleType::Int))],
                 &MangleType::Void
             ),
             "_ZN3Foo3barERi"
@@ -841,7 +1131,7 @@ mod tests {
     fn encode_template_pointer_arg() {
         let t = MangleType::Template {
             name: "X".to_string(),
-            args: vec![MangleType::Pointer(Box::new(MangleType::Int))],
+            args: vec![MangleType::ptr(Box::new(MangleType::Int))],
         };
         let mut s = String::new();
         t.encode(&mut s);

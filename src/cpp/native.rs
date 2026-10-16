@@ -209,6 +209,12 @@ fn collect_templates_from_decl(
                 // convert_type 在元数合法且无跨命名空间歧义时把 `X<args>` 特化登记
                 // 成不完整类 (详见 `FwdClassTemplate`). 真正的别名模板不记.
                 if matches!(target, MangleType::Class(t) if t == name) {
+                    // D204: 前置声明的类模板**从不** `register` (上面那条分支), 所以它的
+                    // 形参名只能在这里记下 —— 形参名是依赖名 ([temp.dep.type]), 实参折叠
+                    // 绝不能把它归一成某个同名的命名空间类型 (`gcc/wide-int.h:427` 的
+                    // `template <typename T> struct int_traits;` 正是「只有前置声明的主模板」
+                    // 这一形)。
+                    reg.note_formal_names(params.params.iter().map(|p| p.name.clone()));
                     // 变参形参使元数区间向两端开放: 最少 0、最多不限。
                     let has_pack = params.params.iter().any(|p| p.is_pack);
                     let required = if has_pack {
@@ -2432,6 +2438,30 @@ fn collect_template_refs_from_decl(
                     eprintln!("[d196-collect] MemberVar init={:?}", e);
                 }
                 collect_template_refs_from_expr(e, done, out);
+            }
+        },
+        // D204 ([temp.spec]/1 + [basic.def.outside]/1, 站点 `gcc/wide-int.h:2061` 声明
+        // `:2079` 定义): **显式特化的声明点自己就是一个使用点**。特化体里的成员可以
+        // 只在类内写原型、把定义写在类外的限定名 `Ns::Tpl<Arg>::m` 上 —— 那条定义
+        // 要求这个类实体**此刻已经存在**。此前只有别处的使用点才驱动单态化, 于是
+        // 实例类按「使用点锚点」落到类外定义之后: 定义那一刻它只有名字、没有成员表
+        // (`register_classes_deep` 的前向登记), 定义被挂到一张空成员表上, 类体随后
+        // 构建时又把那张表整个重建 —— 两条声明各落一半, 使用点于是报
+        // `identifier '__dcc_template_…' is not a value (登记的类别是 class)`;
+        // 若全 TU 没有别的使用点, 连类外定义本身都找不到那个类
+        // (`out-of-line member '…': unknown class 'wi::int_traits<wi :: hwi_with_prec>'`)。
+        // 实测这是 25/34 只 generator、38/41 只 gcc/cp、11/11 只 gcc/c 首错的同一条根因。
+        // 现在把锚点钉在特化声明之后 (声明先于任何类外定义是 [temp.expl.spec] 的要求),
+        // 于是「声明在类内 / 定义在类外」与「就地定义」两种书写落到同一个类实体。
+        // `has_body == false` (D201: `template<> class allocator<void>;`) 不是实体,
+        // 依旧不推 —— 与 `collect_templates_from_decl` 的 FullSpec 臂同一判据。
+        CppDecl::FullSpec {
+            class,
+            specific_args,
+            has_body: true,
+        } => {
+            if !done.contains(&TemplateRegistry::key_for(&class.name, specific_args)) {
+                out.push_ref(&class.name, specific_args);
             }
         },
         CppDecl::MemberFn {

@@ -1,5 +1,11 @@
+#pragma once
 // <memory> - dcc++ C++ 标准库
 // unique_ptr / shared_ptr (无模板, 通过 dtor 回调管理)
+//
+// D183-1 (自包含): `dccpp_shared_ptr::refcnt` 是 `size_t*`, use_count()/align()
+// 也用 size_t -> 必须自己拉进 <cstddef>.
+
+#include "cstddef"
 
 extern "C" {
     struct dccpp_unique_ptr;
@@ -66,6 +72,15 @@ namespace std {
     };
 
     class shared_ptr {
+        // weak_ptr 与 shared_ptr 是同族互访关系。libstdc++ 用
+        // `template<typename> friend class __weak_ptr;` 授予这份访问权, 但
+        // `friend class X;` 的**类名**目前进不了 dcc 的 AST
+        // (parser::parse_friend_decl 只吞 token 不产符号), 所以这里用等价的同族
+        // **友元函数**暴露内部句柄: 类内定义的 friend 函数隐式 inline
+        // ([dcl.fct.spec]/4), 多个 TU 包含本头不会重复定义。
+        friend dccpp_shared_ptr shared_ptr_handle(const shared_ptr& sp) {
+            return sp.s_;
+        }
     public:
         shared_ptr() : s_(dccpp_make_shared(0, 0)) {}
         shared_ptr(void* p, void* dtor)
@@ -115,7 +130,7 @@ namespace std {
     class weak_ptr {
     public:
         weak_ptr() : s_() {}
-        weak_ptr(const shared_ptr& sp) : s_(sp.s_) {}
+        weak_ptr(const shared_ptr& sp) : s_(shared_ptr_handle(sp)) {}
         int expired() const { return this->use_count() == 0; }
         size_t use_count() const { return dccpp_shared_ptr_use_count(&s_); }
         shared_ptr lock() const { shared_ptr __tmp; return __tmp; }

@@ -276,18 +276,14 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
             ty: elem_ty,
             ..
         } => {
-            // 数组/向量对象下标: 基址就是对象地址。
-            // 指针成员下标 (如 s.p[i]): 先读取成员中保存的指针值。
-            let mut base_addr = lvalue_address(resolver, arr);
-            if matches!(arr.as_ref(), Expr::Member { .. }) && matches!(arr.ty(), Type::Ptr(_)) {
-                base_addr = AddressDescriptor {
-                    base: AddressBase::PointerValue {
-                        sub: Box::new(base_addr),
-                    },
-                    offset: ByteOffset::Constant(0),
-                    element_info: element_info_from_type(elem_ty),
-                };
-            }
+            // [expr.sub]/1 把 `E1[E2]` 定义为 `*((E1)+(E2))`: 下标要的是 E1 的
+            // **值** (prvalue 指针), 而 `lvalue_address` 给的是「E1 这个 lvalue 的
+            // 地址」—— 两者只在基数自己就是值时重合。旧实现拿**语法类别**猜这件
+            // 事 (只有 `arr` 是 `Expr::Member` 才补加载), 于是 `(*pp)[i]` 与 C++
+            // native 重建出的 `Deref(AddrOf(ip))[i]` (写法上就是具名全局指针
+            // `ip[i]`) 都对「存放指针的那个位置」做偏移 —— §0.3 D80: 读是静默
+            // 错值, 写是段错误。统一走 `value_address` (与 `Expr::Deref` 同一真源)。
+            let base_addr = value_address(resolver, arr);
             let idx_offset = compute_index_offset(idx, elem_ty);
             combine_address(base_addr, idx_offset, elem_ty)
         },
@@ -300,8 +296,14 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
             ..
         } => {
             if *is_arrow {
-                // ptr->field: 先加载指针值, 再加字段偏移
-                let ptr_addr = lvalue_address(resolver, base);
+                // ptr->field: 先取指针**值**, 再加字段偏移。这里要的同样是
+                // `base` 的值 (§0.3 D80 同一真源): C 前端下 `base` 恒是指针
+                //  id-expression (`ghp->p`), `lvalue_address` 给出的就是加载后的
+                // 值, 与原写法逐字相同; 但 C++ native 把 lvalue→rvalue 降级成
+                // `Deref(AddrOf(x))` 链 (`hp->p` 的 `base` 就是那个 Deref 节点),
+                // 那时 `lvalue_address` 给的是「存放 hp 的位置」, 少一次加载就是
+                // 拿存放指针的位置当指针用。
+                let ptr_addr = value_address(resolver, base);
                 let field_offset = member_field_offset(base, field);
                 let combined = add_constant_offset(ptr_addr, field_offset);
                 AddressDescriptor {
@@ -321,8 +323,15 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
         },
 
         Expr::Deref { e, ty, .. } => {
-            // *p: p 的值就是目标地址。
-            let ptr_addr = lvalue_address(resolver, e);
+            // *p: p 的值就是目标地址。后端对 [`AddressBase::ExprAddr`] 的承诺是
+            // 「递归物化子描述符即得本 lvalue 的地址」, 所以这里放进去的必须是
+            // **p 的值** 而不是「p 所在的地址」—— 与 `Expr::Index` 的基数同一个
+            // 问题、同一个真源 (见 [`value_address`])。C 前端很少生成 `*` 套 `*`
+            // / `*` 套成员, 但 C++ native 把 lvalue→rvalue 统一降级成
+            // `Deref(AddrOf(x))` 链, 于是 `(*pp)[i]` 变成 `Deref(Deref(AddrOf(pp)))`、
+            // `hp->p` 变成 `Member(Deref(AddrOf(hp)))` —— 少一次加载就是拿「存放
+            // 指针的位置」当指针用 (§0.3 D80 的 C++ 面)。
+            let ptr_addr = value_address(resolver, e);
             AddressDescriptor {
                 base: AddressBase::ExprAddr {
                     sub: Box::new(ptr_addr),
@@ -448,6 +457,76 @@ fn address_from_storage(storage: StorageInfo, ty: &Type) -> AddressDescriptor {
         base,
         offset: ByteOffset::Constant(0),
         element_info: element_info_from_type(ty),
+    }
+}
+
+/// 「取 `expr` 的值」的地址描述符 —— §0.3 D80 的单一真源。
+///
+/// [`lvalue_address`] 回答的是「访问 `expr` 所代表的那个对象时基址从哪里来」:
+/// 标量 / 指针走 [`address_from_storage`] 的 `StackSlotLoad` /
+/// `GlobalSymbolLoad` / `UpvarLoad` 各臂 —— 已经是**加载后的值**; 数组 / 聚合
+/// 走 `StackFrame` / `GlobalSymbolAddr` —— 首元素地址即衰减后的指针值。
+/// 但 [`Expr::Index`] 的下标基数与 [`Expr::Deref`] 的所指对象要的都是
+/// 「`expr` 这个指针表达式的**值**」: 当 `expr` 不是恒等式而是别的算子
+/// (`*pp` / `hp->p` / `gpp[0]` / C++ native 降级出的 `Deref(AddrOf(x))` 链) 时,
+/// [`lvalue_address`] 给的是「存放 `expr` 的那个对象所在的地址」, 必须再从
+/// 那里加载一次才是指针值 —— 少这一次就是拿存放指针的位置当指针用。
+fn value_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescriptor {
+    let addr = lvalue_address(resolver, expr);
+    if !needs_load_for_value(expr, &addr) {
+        return addr;
+    }
+    // 加载后的基址指向「`expr` 所指的那个对象」, element_info 跟着走;
+    // 不是指针类型时进不了这个分支, `_` 仅为穷尽性保留。
+    let ty = expr.ty();
+    let element_info = match &ty {
+        Type::Ptr(pointee) => element_info_from_type(&pointee.base),
+        _ => addr.element_info.clone(),
+    };
+    AddressDescriptor {
+        base: AddressBase::PointerValue {
+            sub: Box::new(addr),
+        },
+        offset: ByteOffset::Constant(0),
+        element_info,
+    }
+}
+
+/// 上面的「要值还是要地址」判据: 只问类型与算子, 不猜描述符的臂型。
+///
+/// [`AddressBase::ComputedAddr`] 直接放过: 那是非 lvalue 的指针 rvalue
+/// (`f()[i]` / `(p + 1)[i]` / `*(p + 2)`), 物化表达式即得指针值, 再加载一次就是
+/// 二次解引用。[`AddressBase::Unknown`] 也放过: 语义层本来就给不出基址时必须
+/// 让后端整体退回自己的旧路径, 本判据不得新增拒绝。
+///
+/// 也不能拿「基址臂是不是 [`AddressBase::PointerValue`]」当值形态的标记:
+/// `gpp[0]` 这种常量下标的 Index 结果就带 `PointerValue` 臂, 但它说的是
+/// 「元素所在的地址」(已经叠过下标), 外层再下标仍要加载一次 —— 值 / 地址
+/// 是相对「哪个表达式」而言的, 不是描述符臂的固有属性。
+///
+/// 为什么不能只看描述符形态: `ghp->p` (字段偏移 0) 与 `gp` 产出完全相同的
+/// `GlobalSymbolLoad + Constant(0)`, 前者是子对象地址、后者是指针值本身 ——
+/// 区分它们的只能是「这个基数是不是恒等表达式」, 即语义层自己的算子分派。
+/// 所以判据跟 [`lvalue_address`] 同层做, 不再把信息丢给后端去猜语法形状。
+fn needs_load_for_value(expr: &Expr, base_addr: &AddressDescriptor) -> bool {
+    if !matches!(expr.ty(), Type::Ptr(_)) {
+        return false;
+    }
+    match &base_addr.base {
+        AddressBase::Unknown | AddressBase::ComputedAddr { .. } => false,
+        _ => !is_identity_lvalue(expr),
+    }
+}
+
+/// 穿透 `Cast` 后是否仍是 id-expression。
+///
+/// `Cast` 在地址计算里是透传的 (`lvalue_address` 直接用内层描述符), 所以
+/// `(int *)gp[i]` 这类括号强转不改变「基数就是那个对象」的事实。
+fn is_identity_lvalue(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident { .. } => true,
+        Expr::Cast { e, .. } => is_identity_lvalue(e),
+        _ => false,
     }
 }
 
@@ -623,5 +702,276 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
             StorageType::Aggregate { size: ty.size() }
         },
         _ => StorageType::Scalar { size: ty.size() },
+    }
+}
+
+// ============================================================================
+// 单元测试: 下标 / 解引用 / arrow 成员三处消费点共用的「要值还是要地址」判据
+// (§0.3 D80)。判据本身是纯函数, 直接摆描述符与表达式即可, 不需要真实后端。
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Ident, QualType};
+    use crate::diagnostics::Span;
+
+    fn span() -> Span {
+        Span::point("t.c", 1, 1)
+    }
+
+    fn ident(name: &str, ty: Type) -> Expr {
+        Expr::Ident {
+            name: Ident {
+                name: name.into(),
+                span: span(),
+            },
+            span: span(),
+            ty,
+        }
+    }
+
+    fn desc(base: AddressBase, offset: ByteOffset) -> AddressDescriptor {
+        AddressDescriptor {
+            base,
+            offset,
+            element_info: ElementInfo {
+                size: 8,
+                kind: ElementKind::Scalar,
+            },
+        }
+    }
+
+    /// 全局指针 `gp` 的基数描述符 (物化即 gp 的值)。
+    fn loaded_global(symbol: &str) -> AddressDescriptor {
+        desc(
+            AddressBase::GlobalSymbolLoad {
+                symbol_key: symbol.into(),
+            },
+            ByteOffset::Constant(0),
+        )
+    }
+
+    #[test]
+    fn d80_ident_pointer_is_already_value() {
+        // `gp[i]` / `lp[i]`: id-expression 的 `*Load` 臂给出的就是指针值,
+        // 再加载一次就是二次解引用。
+        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        assert!(!needs_load_for_value(&gp, &loaded_global("gp")));
+        let lp = desc(AddressBase::StackSlotLoad { offset: -16 }, ByteOffset::Constant(0));
+        assert!(!needs_load_for_value(&gp, &lp));
+    }
+
+    #[test]
+    fn d80_deref_base_needs_load() {
+        // D80 正主 `(*pp)[i]`: 基数是 `pp` 所指向的那个指针对象, 描述符是
+        // 「它所在的地址」, 必须加载一次才拿到指针值。
+        let inner = ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let expr = Expr::Deref {
+            e: Box::new(inner),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::ExprAddr {
+                sub: Box::new(loaded_global("pp")),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_member_arrow_first_field_needs_load() {
+        // 与 d80_ident_pointer_is_already_value **完全相同**的描述符
+        // (`GlobalSymbolLoad + Constant(0)`), 答案却相反: `ghp->p` 里那个 0 是
+        // 字段偏移, 物化得到的是「成员 p 所在的地址」。这就是判据不能只看描述符
+        // 臂型、必须问「基数是不是恒等表达式」的理由。
+        let hgp = ident(
+            "ghp",
+            Type::Ptr(Box::new(QualType::new(Type::Struct(
+                "H".into(),
+                Default::default(),
+                8,
+                false,
+            )))),
+        );
+        let expr = Expr::Member {
+            expr: Box::new(hgp),
+            field: Ident {
+                name: "p".into(),
+                span: span(),
+            },
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            is_arrow: true,
+        };
+        assert!(needs_load_for_value(&expr, &loaded_global("ghp")));
+    }
+
+    #[test]
+    fn d80_nested_index_base_needs_load() {
+        // `gpp[0][i]` 的外层: 内层下标已经补过一次加载 (基址臂就是
+        // `PointerValue`), 但那条臂说的是「元素所在的地址」, 外层仍要再加载。
+        let gpp = ident(
+            "gpp",
+            Type::Ptr(Box::new(QualType::new(Type::Ptr(Box::new(QualType::new(Type::Int)))))),
+        );
+        let inner = Expr::Index {
+            arr: Box::new(gpp),
+            idx: Box::new(ident("zero", Type::Int)),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::PointerValue {
+                sub: Box::new(loaded_global("gpp")),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(needs_load_for_value(&inner, &addr));
+    }
+
+    #[test]
+    fn d80_pointer_rvalue_is_already_value() {
+        // `(p + 1)[i]` / `f()[i]`: 非 lvalue 的指针 rvalue, 物化表达式即得值。
+        let expr = Expr::PostInc {
+            e: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(
+            AddressBase::ComputedAddr {
+                expr: Box::new(ident("p", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_unknown_base_never_adds_load() {
+        // 语义层给不出基址时必须原样交给后端退回旧路径 —— 本判据不得把
+        // 「能编」的形状变成「编不过」, 也不得用占位地址补一次加载。
+        let inner = ident("q", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let expr = Expr::Deref {
+            e: Box::new(inner),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let addr = desc(AddressBase::Unknown, ByteOffset::Constant(0));
+        assert!(!needs_load_for_value(&expr, &addr));
+    }
+
+    #[test]
+    fn d80_non_pointer_base_never_loads() {
+        // 数组 / 聚合基数: 首元素地址即衰减后的指针值, 加载会把地址当数据读。
+        let arr = ident("ga", Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(4)));
+        let addr = desc(
+            AddressBase::GlobalSymbolAddr {
+                symbol_key: "ga".into(),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&arr, &addr));
+
+        // `(*row)[j]` (row: `int (*)[3]`): 基数是 `int[3]`, 同样不加载。
+        let row_ty = Type::Ptr(Box::new(QualType::new(Type::Array(
+            Box::new(QualType::new(Type::Int)),
+            ArraySize::Const(3),
+        ))));
+        let deref = Expr::Deref {
+            e: Box::new(ident("row", row_ty)),
+            span: span(),
+            ty: Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Const(3)),
+        };
+        let addr = desc(
+            AddressBase::ExprAddr {
+                sub: Box::new(desc(
+                    AddressBase::StackSlotLoad { offset: -8 },
+                    ByteOffset::Constant(0),
+                )),
+            },
+            ByteOffset::Constant(0),
+        );
+        assert!(!needs_load_for_value(&deref, &addr));
+    }
+
+    #[test]
+    fn d80_cast_passes_through_identity() {
+        // `(int *)gp[i]` 这类括号强转不改变「基数就是那个对象」: Cast 在地址
+        // 计算里是透传的, 恒等性判断也要跟着穿透。
+        let gp = ident("gp", Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let cast_of_ident = Expr::Cast {
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            e: Box::new(Expr::Cast {
+                ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+                e: Box::new(gp),
+                span: span(),
+            }),
+            span: span(),
+        };
+        assert!(!needs_load_for_value(&cast_of_ident, &loaded_global("gp")));
+        assert!(is_identity_lvalue(&cast_of_ident));
+
+        let deref = Expr::Deref {
+            e: Box::new(ident("pp", Type::Ptr(Box::new(QualType::new(Type::Int))))),
+            span: span(),
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+        };
+        let cast_of_deref = Expr::Cast {
+            ty: Type::Ptr(Box::new(QualType::new(Type::Int))),
+            e: Box::new(deref),
+            span: span(),
+        };
+        assert!(!is_identity_lvalue(&cast_of_deref));
+    }
+
+    /// 只回答「这个名字是全局对象」的最小 resolver, 足以驱动 Layer 2 的递归。
+    struct GlobalResolver;
+
+    impl ObjectResolver for GlobalResolver {
+        fn resolve_identity(&self, name: &str) -> ObjectIdentity {
+            ObjectIdentity::Global {
+                resolved_key: name.into(),
+            }
+        }
+        fn resolve_storage(&self, _id: &ObjectIdentity, name: &str) -> StorageInfo {
+            StorageInfo {
+                class: StorageClass::GlobalData,
+                obj_type: StorageType::Pointer { pointee_size: 4 },
+                symbol_key: Some(name.into()),
+                stack_offset: None,
+                is_tls: false,
+            }
+        }
+        fn is_local_name(&self, _name: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn d80_value_address_wraps_only_non_identity() {
+        let ptr_ty = || Type::Ptr(Box::new(QualType::new(Type::Int)));
+
+        // 恒等式: 原样返回 `GlobalSymbolLoad`, 一次加载都不补。
+        let gp = ident("gp", ptr_ty());
+        let d = value_address(&GlobalResolver, &gp);
+        assert!(matches!(d.base, AddressBase::GlobalSymbolLoad { .. }));
+
+        // C++ native 的 lvalue→rvalue 降级形态 `Deref(AddrOf(ip))` (写法上就是
+        // 具名全局指针 `ip[i]`): 必须补一次加载。
+        let ip_addr = Expr::AddrOf {
+            e: Box::new(ident("ip", ptr_ty())),
+            span: span(),
+            ty: ptr_ty(),
+        };
+        let wrapped = Expr::Deref {
+            e: Box::new(ip_addr),
+            span: span(),
+            ty: ptr_ty(),
+        };
+        let d = value_address(&GlobalResolver, &wrapped);
+        assert!(matches!(d.base, AddressBase::PointerValue { .. }));
     }
 }

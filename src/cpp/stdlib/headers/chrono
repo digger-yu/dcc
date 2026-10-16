@@ -1,3 +1,4 @@
+#pragma once
 // <chrono> - dcc++ C++ 标准库
 // 只提供其它标准库头 (如 <thread> 的 this_thread::sleep_for) 依赖的最小
 // 类型与访问器, 不含真实时钟语义.

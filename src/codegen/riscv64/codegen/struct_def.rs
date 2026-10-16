@@ -48,6 +48,9 @@ pub struct Riscv64Codegen {
     pub(crate) frame_bytes: i32,
     /// 帧内保存 ra(x1)/fp(s0) 的偏移; -1 = 本函数为叶子，不保存 (不扰动帧)。
     pub(crate) ret_addr_off: i32,
+    /// 聚合返回 (sret) 时, caller 传入的隐藏返回缓冲区指针 (入口 a0) 在帧内的
+    /// 保存槽; -1 = 本函数非 sret 返回。函数体会算坏 a0, 返回 memcpy 前需恢复。
+    pub(crate) sret_save_off: i32,
     pub(crate) emitted_return: bool,
     pub(crate) source_name: String,
     pub(crate) label_serial: u32,
@@ -62,6 +65,11 @@ pub struct Riscv64Codegen {
     pub(crate) is_current_func_variadic: bool,
     /// 寄存器保存区在 frame 内的起始偏移 (a0..a7 + fa0..fa7 顺序存 16 槽)
     pub(crate) va_save_base_off: i32,
+    /// 变参函数命名参数消耗的 GP 槽数 (a0..a7): __builtin_va_start 据此初始化
+    /// gp_offset = va_named_gp * 8 (命名参数已占用这些寄存器, 首个 va_arg 跳过它们)。
+    pub(crate) va_named_gp: i32,
+    /// 变参函数命名参数消耗的 FP 槽数 (fa0..fa7): va_start 据此初始化 fp_offset。
+    pub(crate) va_named_flt: i32,
     /// 下一个 GP va_arg 槽位索引 (0..7, 对应 a0..a7)
     pub(crate) va_gp_offs: i32,
     /// 下一个 float va_arg 槽位索引 (0..7, 对应 fa0..fa7)

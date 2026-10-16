@@ -14,6 +14,13 @@ impl Riscv64Codegen {
         self.emit(&insn.to_le_bytes());
     }
 
+    /// SEQZ rd, rs — rd = (rs == 0). 编码为 `sltiu rd, rs, 1`
+    /// (无符号比较: 只有当 rs 作为无符号数 < 1, 即 rs == 0 时结果为 1)。
+    pub(crate) fn emit_seqz(&mut self, rd: u8, rs: u8) {
+        let insn = 1u32 << 20 | (rs as u32) << 15 | 0b011 << 12 | (rd as u32) << 7 | 0x13;
+        self.emit(&insn.to_le_bytes());
+    }
+
     pub(crate) fn emit_lw(&mut self, rd: u8, rs1: u8, off: i32) {
         // 压缩指令自动选择: C.LW
         if (8..=15).contains(&rd)

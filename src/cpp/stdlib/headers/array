@@ -1,3 +1,4 @@
+#pragma once
 // <array> - dcc++ C++ 标准库
 // std::array<T, N> 固定大小数组容器.
 //

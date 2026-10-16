@@ -1,5 +1,10 @@
+#pragma once
 // <map> - dcc++ C++ 标准库
 // std::map<K,V> 简化版 (固定大小数组, K/V 通过回调管理)
+//
+// D183-1 (自包含): 本头的 extern "C" 块与 std::map::size() 都用 `size_t`.
+
+#include "cstddef"
 
 extern "C" {
     struct dccpp_map;
@@ -28,7 +33,9 @@ namespace std {
         int  insert(void* key, void* val) { return dccpp_map_insert(p_, key, val); }
         void* get(const void* key)         { return dccpp_map_get(p_, key); }
         int  contains(const void* key)     { return dccpp_map_contains(p_, key); }
-        size_t size()                      { return dccpp_map_size(p_); }
+        // D183-2: 标准的 `size()` 是 const 成员函数 (旧写法缺 const, 于是
+        // `const std::map& m; m.size()` 直接编不过).
+        size_t size() const                { return dccpp_map_size(p_); }
 
     private:
         dccpp_map* p_;

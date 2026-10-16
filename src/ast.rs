@@ -1313,6 +1313,9 @@ impl Type {
             Type::Struct(_, fields, align, _) => {
                 // 计算结构体大小: 考虑所有字段 (包括零宽度位域的位置)
                 // 零宽度位域不贡献存储, 但其位置决定结构体最小大小
+                //
+                // 位域跨度用 `bitfield_layout::bitfield_span_bytes` —— 与 C++ 布局层
+                // 同一个口径 (那边由 `ClassAbi::size` + 尾部占位字段表达同一算法)。
                 let size = fields
                     .iter()
                     .map(|f| {
@@ -1321,7 +1324,9 @@ impl Type {
                             f.offset
                         } else if let Some(bw) = f.bit_width {
                             // 位域字段: 结束位置 = offset + ceil((bit_offset + bw) / 8)
-                            f.offset + (f.bit_offset + bw).div_ceil(8) as usize
+                            f.offset
+                                + crate::bitfield_layout::bitfield_span_bytes(f.bit_offset, bw)
+                                    as usize
                         } else {
                             f.offset + f.ty.size()
                         }
@@ -1575,91 +1580,35 @@ impl Type {
                 f.offset = 0;
             }
         } else {
-            let mut off = 0usize; // 当前字节偏移
-            let mut bit_pos: u32 = 0; // 当前存储单元内已用位数
-            let mut container_bits: u32 = 0; // 当前存储单元总位数
+            // 位域位置的唯一算法在 `crate::bitfield_layout` —— C++ 布局层
+            // (`cpp::abi_layout::compute_class`) 调的是同一份代码。两侧若各写一份,
+            // `offsetof` 折叠值与发射出去的字段表就会漂移, 成员读静默落在错误的位上。
+            use crate::bitfield_layout::{BitFieldCursor, BitFieldSpec};
+            let mut cur = BitFieldCursor::new(0);
 
             for f in fields.iter_mut() {
                 if let Some(bw) = f.bit_width {
-                    // 位域字段
-                    let field_bits = bw;
-                    let container_ty_bits = (f.ty.size() * 8) as u32;
-
-                    // 零宽度位域: 强制下一个位域从新存储单元开始
-                    if field_bits == 0 {
-                        if container_bits > 0 {
-                            off += (container_bits / 8) as usize;
-                        }
-                        let align = eff(f);
-                        off = (off + align - 1) & !(align - 1);
-                        container_bits = 0;
-                        bit_pos = 0;
-                        f.offset = off;
-                        f.bit_offset = 0;
-                        continue;
-                    }
-
-                    // 第一个位域或容器类型变化: 开始新存储单元
-                    // 但如果字段有 field_packed, 允许跨容器边界连续排列.
-                    // 同样, 如果新容器更小且当前容器能放下, 也继续当前排列 (GCC 行为).
-                    if container_bits == 0 || container_ty_bits != container_bits {
-                        if f.field_packed
-                            && container_bits > 0
-                            && bit_pos + field_bits <= container_ty_bits.max(container_bits)
-                        {
-                            // packed 位域: 继续当前排列, 不强制新存储单元
-                            if container_ty_bits > container_bits {
-                                container_bits = container_ty_bits;
-                            }
-                        } else if container_bits > 0
-                            && container_ty_bits < container_bits
-                            && bit_pos + field_bits <= container_bits
-                        {
-                            // 更小类型的位域能放入当前容器的剩余空间: 继续当前排列
-                            // (GCC 行为: 位域可以共享存储单元, 即使类型不同)
-                        } else {
-                            // 对齐到容器类型边界
-                            let align = eff(f);
-                            off = (off + align - 1) & !(align - 1);
-                            container_bits = container_ty_bits;
-                            bit_pos = 0;
-                        }
-                    }
-
-                    // 当前单元放不下: 推进到下一单元
-                    if bit_pos + field_bits > container_bits {
-                        off += (container_bits / 8) as usize;
-                        let align = eff(f);
-                        off = (off + align - 1) & !(align - 1);
-                        bit_pos = 0;
-                    }
-
-                    f.offset = off;
-                    f.bit_offset = bit_pos;
-                    bit_pos += field_bits;
+                    let (off, bit) = cur.place_bitfield(&BitFieldSpec {
+                        container_bytes: f.ty.size() as u64,
+                        align_bytes: eff(f) as u64,
+                        bit_width: bw,
+                        packed: f.field_packed,
+                        named: !f.name.is_empty(),
+                    });
+                    f.offset = off as usize;
+                    f.bit_offset = bit;
                 } else {
-                    // 非位域字段: 刷新未用完的位域存储单元
-                    if container_bits > 0 {
-                        off += (container_bits / 8) as usize;
-                        container_bits = 0;
-                        bit_pos = 0;
-                    }
-                    // 柔性数组 (零长数组): 不贡献大小
-                    if let Type::Array(_, ArraySize::Const(0)) = &f.ty {
-                        let align = eff(f);
-                        off = (off + align - 1) & !(align - 1);
-                        f.offset = off;
-                        continue;
-                    }
+                    // 柔性数组 (零长数组): 只对齐不贡献大小, 由 place_object
+                    // 的 size=0 分支天然表达 (`offset` 落在对齐后的当前位置)。
                     let a = eff(f);
-                    off = (off + a - 1) & !(a - 1);
-                    f.offset = off;
-                    off += f.ty.size();
+                    let size = if matches!(&f.ty, Type::Array(_, ArraySize::Const(0))) {
+                        0
+                    } else {
+                        f.ty.size()
+                    };
+                    f.offset = cur.place_object(size as u64, a as u64) as usize;
                 }
             }
-            // 刷新末尾未用完的位域存储单元
-            // (size 由 size() 计算, 此处不需要额外处理)
-            let _ = (off, bit_pos, container_bits);
         }
     }
 

@@ -4002,12 +4002,8 @@ impl Preprocessor {
             .map(|t| t.trim())
             .filter(|t| !t.is_empty())
             .filter_map(|t| {
-                let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                    u64::from_str_radix(h, 16).ok()
-                } else {
-                    t.parse::<u64>().ok()
-                };
-                v.map(|x| (x & 0xFF) as u8)
+                // 同一真源: `#embed` 参数字面量也按 [lex.icon] 的全部记法取
+                crate::cpp::const_text::parse_integer_literal_text(t).map(|x| (x & 0xFF) as u8)
             })
             .collect()
     }
@@ -4267,92 +4263,13 @@ impl Preprocessor {
     }
 
     /// 反转义字符串 (用于 _Pragma 操作符)
-    /// 支持: \\ \n \t \r \" \' \x.. \ooo \? \\"
+    ///
+    /// 转义表不在这里复制 —— 走 [`crate::cpp::const_text::decode_string_escapes`] 真源。
+    /// 旧实现是第七份手写 `match`: 把字节当 `char` 直接 push (非 ASCII 字节变 Latin-1
+    /// 乱码), 且 `\x` 硬截 2 位 / 不认 `\a \b \f \v` 之外的部分形态。
     pub fn unescape_string(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'\\' && i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'n' => {
-                        out.push('\n');
-                        i += 2;
-                        continue;
-                    },
-                    b't' => {
-                        out.push('\t');
-                        i += 2;
-                        continue;
-                    },
-                    b'r' => {
-                        out.push('\r');
-                        i += 2;
-                        continue;
-                    },
-                    b'\\' => {
-                        out.push('\\');
-                        i += 2;
-                        continue;
-                    },
-                    b'"' => {
-                        out.push('"');
-                        i += 2;
-                        continue;
-                    },
-                    b'\'' => {
-                        out.push('\'');
-                        i += 2;
-                        continue;
-                    },
-                    b'?' => {
-                        out.push('?');
-                        i += 2;
-                        continue;
-                    },
-                    b'0'..=b'7' => {
-                        // 八进制: 最多 3 位
-                        let mut n = 0u32;
-                        let mut k = 0;
-                        while k < 3
-                            && i + 1 + k < bytes.len()
-                            && (b'0'..=b'7').contains(&bytes[i + 1 + k])
-                        {
-                            n = n * 8 + (bytes[i + 1 + k] - b'0') as u32;
-                            k += 1;
-                        }
-                        out.push(n as u8 as char);
-                        i += 1 + k;
-                        continue;
-                    },
-                    b'x' => {
-                        // 十六进制
-                        let mut n = 0u32;
-                        let mut k = 0;
-                        while k < 2
-                            && i + 2 + k < bytes.len()
-                            && (bytes[i + 2 + k].is_ascii_hexdigit())
-                        {
-                            let d = (bytes[i + 2 + k] as char).to_digit(16).unwrap_or(0);
-                            n = n * 16 + d;
-                            k += 1;
-                        }
-                        out.push(n as u8 as char);
-                        i += 2 + k;
-                        continue;
-                    },
-                    _ => {
-                        out.push(b as char);
-                        i += 1;
-                        continue;
-                    },
-                }
-            }
-            out.push(b as char);
-            i += 1;
-        }
-        out
+        let bytes = crate::cpp::const_text::decode_string_escapes(raw);
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// 处理 #pragma STDC FENV_ACCESS / FP_CONTRACT / CX_LIMITED_RANGE
@@ -6810,83 +6727,33 @@ impl Preprocessor {
     }
 
     /// 解析字符常量: 'A', '\n', '\x41', '\0' 等
+    ///
+    /// 转义表不在此复制 —— 走 [`crate::cpp::const_text::decode_string_escapes`] 真源,
+    /// 多字符常量按 [lex.con] 逐字节大端折叠 (同 g++)。旧实现是第八份手写 `match`,
+    /// 且 `b'0'` 分支抢在八进制分支之前, 于是 `#if '\0101'` 静默折成 0 (g++ 是 65);
+    /// `\x` 被硬截 2 位; 多字符常量 `'ab'` 只取第一个字符。
     fn parse_char_const(bytes: &[u8], pos: &mut usize) -> i64 {
         debug_assert!(bytes[*pos] == b'\'');
         *pos += 1; // skip '
-        let ch = if *pos < bytes.len() && bytes[*pos] == b'\\' {
-            *pos += 1;
-            if *pos < bytes.len() {
-                let c = bytes[*pos];
-                *pos += 1;
-                match c {
-                    b'n' => '\n' as i64,
-                    b't' => '\t' as i64,
-                    b'r' => '\r' as i64,
-                    b'0' => 0,
-                    b'\\' => '\\' as i64,
-                    b'\'' => '\'' as i64,
-                    b'"' => '"' as i64,
-                    b'a' => 7,  // bell
-                    b'b' => 8,  // backspace
-                    b'f' => 12, // form feed
-                    b'v' => 11, // vertical tab
-                    b'x' => {
-                        // \xNN
-                        let mut val: i64 = 0;
-                        for _ in 0..2 {
-                            if *pos < bytes.len() {
-                                let d = bytes[*pos];
-                                if d.is_ascii_hexdigit() {
-                                    val = val * 16 + (d as char).to_digit(16).unwrap() as i64;
-                                    *pos += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        val
-                    },
-                    d if d.is_ascii_digit() => {
-                        // \NNN 八进制
-                        let mut val = (d - b'0') as i64;
-                        for _ in 0..2 {
-                            if *pos < bytes.len()
-                                && bytes[*pos].is_ascii_digit()
-                                && bytes[*pos] < b'8'
-                            {
-                                val = val * 8 + (bytes[*pos] - b'0') as i64;
-                                *pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        val
-                    },
-                    _ => c as i64,
-                }
+        let start = *pos;
+        // 扫到收尾引号: 转义序列 (如 `'\''`) 里的引号跟着反斜杠一起跳过
+        while *pos < bytes.len() && bytes[*pos] != b'\'' {
+            if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+                *pos += 2;
             } else {
-                0
+                *pos += 1;
             }
-        } else if *pos < bytes.len()
-            && bytes[*pos] == 0xEE
-            && pua_mapped_byte(bytes, *pos).is_some()
-        {
-            // 非法源字节的 PUA 占位 (U+E000+b): 还原原始字节
-            let c = pua_mapped_byte(bytes, *pos).unwrap() as i64;
-            *pos += 3;
-            c
-        } else if *pos < bytes.len() {
-            let c = bytes[*pos] as i64;
-            *pos += 1;
-            c
-        } else {
-            0
-        };
+        }
+        let body = String::from_utf8_lossy(&bytes[start..*pos]);
+        let mut val: i64 = 0;
+        for &b in &crate::cpp::const_text::decode_string_escapes(&body) {
+            val = (val << 8) | i64::from(b);
+        }
         // skip closing '
         if *pos < bytes.len() && bytes[*pos] == b'\'' {
             *pos += 1;
         }
-        ch
+        val
     }
 
     fn parse_number(bytes: &[u8], pos: &mut usize) -> i64 {
@@ -6899,17 +6766,12 @@ impl Preprocessor {
                 *pos += 1;
             }
             let s = std::str::from_utf8(&bytes[start..*pos]).unwrap_or("0");
-            // 去掉后缀 (L, U, LL 等)
-            let s = s.trim_end_matches(['L', 'l', 'U', 'u']);
-            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                i64::from_str_radix(hex, 16).unwrap_or(0)
-            } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-                i64::from_str_radix(bin, 2).unwrap_or(0)
-            } else if s.starts_with('0') && s.len() > 1 && s.chars().all(|c| c.is_ascii_digit()) {
-                i64::from_str_radix(s, 8).unwrap_or(0)
-            } else {
-                s.parse::<i64>().unwrap_or(0)
-            }
+            // 规则不在这里复制 —— 走 [`crate::cpp::const_text`] 真源 (多基数 / C++14
+            // `'` 分隔符 / u·l 后缀)。旧实现缺 `0o` 前缀, 于是 `#if 0o17` 会折成 0
+            // 而**走错条件编译分支** (静默错值, 不是干净拒绝)。
+            crate::cpp::const_text::parse_integer_literal_text(s)
+                .map(|v| v as i64)
+                .unwrap_or(0)
         } else {
             0
         }
@@ -7386,292 +7248,14 @@ impl Preprocessor {
         }
     }
 
+    /// `__has_builtin` 的判据: 名字集合来自内置符号表 (方案 §0.3 D3 —— 原先这里是
+    /// 一份 287 行 / 266 个名字的 `matches!` 名单, 与 C++ 侧的内置表各写一遍且无交叉
+    /// 校验, 漂移了 25 个名字)。判据 = `__builtin_` 前缀 ∩ 表内名字 ∪ 名字集合名单;
+    /// 未登记的名字 (含未知 `__builtin_*`) 一律答 0, 与合一前一致。
+    /// 表里没建模签名的 GCC 内建仍由 `builtin_symbols::C_NAME_ONLY_BUILTINS` 兜住,
+    /// 那张名单只是**名字集合**, 不定义任何签名。
     fn is_known_builtin(name: &str) -> bool {
-        let name = name.trim();
-        matches!(
-            name,
-            "__builtin_expect"
-                | "__builtin_memcpy"
-                | "__builtin_memset"
-                | "__builtin_memmove"
-                | "__builtin_memcmp"
-                | "__builtin_malloc"
-                | "__builtin_free"
-                | "__builtin_offsetof"
-                | "__builtin_va_start"
-                | "__builtin_va_end"
-                | "__builtin_va_arg"
-                | "__builtin_va_copy"
-                | "__builtin_add_overflow"
-                | "__builtin_sub_overflow"
-                | "__builtin_mul_overflow"
-                | "__builtin_types_compatible_p"
-                | "__builtin_choose_expr"
-                | "__builtin_constant_p"
-                | "__builtin_abs"
-                | "__builtin_unreachable"
-                | "__builtin_trap"
-                | "__builtin_strcpy"
-                | "__builtin_strncpy"
-                | "__builtin_strcmp"
-                | "__builtin_strlen"
-                | "__builtin_strcat"
-                | "__builtin_strncat"
-                | "__builtin_strchr"
-                | "__builtin_strrchr"
-                | "__builtin_strstr"
-                | "__builtin_strpbrk"
-                | "__builtin_index"
-                | "__builtin_rindex"
-                | "__builtin_memchr"
-                | "__builtin_prefetch"
-                | "__builtin_object_size"
-                | "__builtin_dynamic_object_size"
-                | "__builtin_expect_with_probability"
-                | "__builtin_nonzero_p"
-                | "__builtin_mul_loop"
-                | "__builtin_clz"
-                | "__builtin_clzl"
-                | "__builtin_clzll"
-                | "__builtin_ctz"
-                | "__builtin_ctzl"
-                | "__builtin_ctzll"
-                | "__builtin_popcount"
-                | "__builtin_popcountl"
-                | "__builtin_popcountll"
-                | "__builtin_parity"
-                | "__builtin_parityl"
-                | "__builtin_parityll"
-                | "__builtin_bswap16"
-                | "__builtin_bswap32"
-                | "__builtin_bswap64"
-                | "__builtin_bitreverse8"
-                | "__builtin_bitreverse16"
-                | "__builtin_bitreverse32"
-                | "__builtin_bitreverse64"
-                | "__builtin_frame_address"
-                | "__builtin_return_address"
-                | "__builtin_overflow_p"
-                | "__builtin_add_overflow_p"
-                | "__builtin_sub_overflow_p"
-                | "__builtin_mul_overflow_p"
-                | "__builtin_apply"
-                | "__builtin_return"
-                | "__builtin_ffs"
-                | "__builtin_ffsl"
-                | "__builtin_ffsll"
-                | "__builtin_extract_return_addr"
-                | "__builtin_preserve_access_index"
-                | "__builtin_btf_type_id"
-                | "__builtin_has_attribute"
-                | "__builtin_isdigit"
-                | "__builtin_warning"
-                | "__builtin_counted_by_ref"
-                | "__builtin_alloca"
-                | "__builtin_alloca_uninitialized"
-                | "__builtin_debugtrap"
-                | "__builtin_assume_aligned"
-                | "__builtin_call_with_static_chain"
-                | "__builtin_huge_val"
-                | "__builtin_huge_valf"
-                | "__builtin_huge_vall"
-                | "__builtin_inf"
-                | "__builtin_inff"
-                | "__builtin_infl"
-                | "__builtin_nan"
-                | "__builtin_nanf"
-                | "__builtin_nanl"
-                | "__builtin_isnan"
-                | "__builtin_isnanf"
-                | "__builtin_isnanl"
-                | "__builtin_isinf"
-                | "__builtin_isinff"
-                | "__builtin_isinfl"
-                | "__builtin_finite"
-                | "__builtin_finitef"
-                | "__builtin_finitel"
-                | "__builtin_isunordered"
-                | "__builtin_fpclassify"
-                | "__builtin_signbit"
-                | "__builtin_signbitf"
-                | "__builtin_signbitl"
-                | "__builtin_clrsb"
-                | "__builtin_clrsbl"
-                | "__builtin_clrsbll"
-                | "__builtin_va_list"
-                | "__builtin_FILE"
-                | "__builtin_LINE"
-                | "__builtin_FUNCTION"
-                | "__builtin_FUNCSIG"
-                | "__builtin_PRETTY_FUNCTION"
-                | "__builtin_classify_type"
-                | "__builtin_apply_args"
-                | "__builtin_strcasecmp"
-                | "__builtin_strncasecmp"
-                | "__builtin_fma"
-                | "__builtin_fmaf"
-                | "__builtin_fmal"
-                | "__builtin_rotateleft8"
-                | "__builtin_rotateleft16"
-                | "__builtin_rotateleft32"
-                | "__builtin_rotateleft64"
-                | "__builtin_rotateright8"
-                | "__builtin_rotateright16"
-                | "__builtin_rotateright32"
-                | "__builtin_rotateright64"
-                // 字符串/内存函数 (Commit 5)
-                | "__builtin_mempcpy"
-                | "__builtin_stpcpy"
-                | "__builtin_strnlen"
-                | "__builtin_strspn"
-                | "__builtin_strcspn"
-                | "__builtin_strcasestr"
-                | "__builtin_strncmp"
-                // __sync_* 遗留原子操作 (Commit 6)
-                | "__sync_fetch_and_add"
-                | "__sync_fetch_and_sub"
-                | "__sync_fetch_and_or"
-                | "__sync_fetch_and_and"
-                | "__sync_fetch_and_xor"
-                | "__sync_fetch_and_nand"
-                | "__sync_add_and_fetch"
-                | "__sync_sub_and_fetch"
-                | "__sync_or_and_fetch"
-                | "__sync_and_and_fetch"
-                | "__sync_xor_and_fetch"
-                | "__sync_nand_and_fetch"
-                | "__sync_bool_compare_and_swap"
-                | "__sync_val_compare_and_swap"
-                | "__sync_lock_test_and_set"
-                | "__sync_lock_release"
-                | "__sync_synchronize"
-                // 其他缺失的 __builtin_* (Commit 7)
-                | "__builtin_setjmp"
-                | "__builtin_longjmp"
-                | "__builtin_speculation_safe_value"
-                | "__builtin_addc"
-                | "__builtin_subc"
-                | "__builtin_is_constant_evaluated"
-                | "__builtin_memcpy_inline"
-                | "__builtin_memset_inline"
-                | "__builtin_unwind_init"
-                // IO / bcmp builtins (GCC torture test)
-                | "__builtin_printf"
-                | "__builtin_fprintf"
-                | "__builtin_sprintf"
-                | "__builtin_snprintf"
-                | "__builtin_bcmp"
-                | "__builtin_putc"
-                | "__builtin_putchar"
-                | "__builtin_puts"
-                // abort/exit/copysign/va_arg_pack (GCC torture test)
-                | "__builtin_abort"
-                | "__builtin_exit"
-                | "__builtin_copysign"
-                | "__builtin_copysignf"
-                | "__builtin_copysignl"
-                | "__builtin_va_arg_pack"
-                // modf/fmod family (GCC torture test pr48641)
-                | "__builtin_modf"
-                | "__builtin_modff"
-                | "__builtin_modfl"
-                | "__builtin_fmodf"
-                | "__builtin_fmodl"
-                // fabs/bcopy/bzero/stpncpy/fputs/uabs (GCC torture test)
-                | "__builtin_fabs"
-                | "__builtin_fabsf"
-                | "__builtin_fabsl"
-                | "__builtin_bcopy"
-                | "__builtin_bzero"
-                | "__builtin_stpncpy"
-                | "__builtin_fputs"
-                | "__builtin_uabs"
-                // FP comparison/classification builtins (GCC torture test)
-                | "__builtin_isfinite"
-                | "__builtin_isfinitef"
-                | "__builtin_isfinitel"
-                | "__builtin_isgreater"
-                | "__builtin_isgreaterequal"
-                | "__builtin_isless"
-                | "__builtin_islessequal"
-                | "__builtin_islessgreater"
-                | "__builtin_isunordered"
-                | "__builtin_issignaling"
-                | "__builtin_issignalingf"
-                | "__builtin_issignalingl"
-                // nans/fmax/fputc/fwrite/ulabs (GCC torture test)
-                | "__builtin_nans"
-                | "__builtin_nansf"
-                | "__builtin_nansl"
-                | "__builtin_fmax"
-                | "__builtin_fmaxf"
-                | "__builtin_fmaxl"
-                | "__builtin_fmin"
-                | "__builtin_fminf"
-                | "__builtin_fminl"
-                | "__builtin_fputc"
-                | "__builtin_fwrite"
-                | "__builtin_fread"
-                | "__builtin_ulabs"
-                | "__builtin_ullabs"
-                // 数学 builtin: sqrt/floor/ceil/round/trunc/log/exp/sin
-                | "__builtin_sqrt"
-                | "__builtin_sqrtf"
-                | "__builtin_sqrtl"
-                | "__builtin_floorl"
-                | "__builtin_ceill"
-                | "__builtin_roundl"
-                | "__builtin_trunc"
-                | "__builtin_truncf"
-                | "__builtin_truncl"
-                | "__builtin_log"
-                | "__builtin_logf"
-                | "__builtin_logl"
-                | "__builtin_exp"
-                | "__builtin_expf"
-                | "__builtin_expl"
-                | "__builtin_sin"
-                | "__builtin_sinf"
-                | "__builtin_sinl"
-                // _FloatN/FloatNx builtin variants (GCC torture test)
-                | "__builtin_nansf128"
-                | "__builtin_nansf64"
-                | "__builtin_nansf32"
-                | "__builtin_nansf16"
-                | "__builtin_nansf64x"
-                | "__builtin_nansf32x"
-                | "__builtin_nansf128x"
-                | "__builtin_nanf128"
-                | "__builtin_nanf64"
-                | "__builtin_nanf32"
-                | "__builtin_nanf16"
-                | "__builtin_nanf64x"
-                | "__builtin_nanf32x"
-                | "__builtin_nanf128x"
-                | "__builtin_issignalingf128"
-                | "__builtin_issignalingf64"
-                | "__builtin_issignalingf32"
-                | "__builtin_issignalingf16"
-                | "__builtin_issignalingf64x"
-                | "__builtin_issignalingf32x"
-                | "__builtin_issignalingf128x"
-                | "__builtin_isfinitef128"
-                | "__builtin_isfinitef64"
-                | "__builtin_isfinitef32"
-                | "__builtin_isfinitef16"
-                // shuffle/convert builtins (GCC torture test)
-                | "__builtin_shuffle"
-                | "__builtin_shufflevector"
-                | "__builtin_convertvector"
-                // cache / CPU builtins
-                | "__builtin_clear_cache"
-                | "__builtin___clear_cache"
-                | "__builtin_cpu_supports"
-                | "__builtin_cpu_init"
-                // shift overflow builtins
-                | "__builtin_shl_overflow"
-                | "__builtin_shr_overflow"
-        )
+        crate::cpp::builtin_symbols::is_gcc_builtin_name(name.trim())
     }
 
     /// Clang __has_feature: 检测编译器特性支持

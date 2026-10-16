@@ -101,10 +101,12 @@ impl Aarch64Codegen {
 
     // --- helpers for pointer/member/index codegen ---
 
-    /// MOV Xd, Xn — ORR Xd, XZR, Xn
+    /// MOV Xd, Xn — ORR Xd, Xn, XZR (64-bit)
     pub(crate) fn emit_mov_x_reg(&mut self, dst: u8, src: u8) {
-        // ORR Xd, XZR, Xn
-        let insn = 0x2a00_0000u32 | (0x1f << 16) | ((src as u32 & 0x1f) << 5) | (dst as u32 & 0x1f);
+        // ORR Xd, Xn, XZR: sf=1 → 基址 0xAA000000。之前误用 0x2A000000
+        // (32 位 W 域) 会把经由本函数搬移的指针/栈地址高 32 位截断,
+        // 使结构体成员/聚合体地址落到无效低地址 → SIGSEGV。
+        let insn = 0xaa00_0000u32 | (0x1f << 16) | ((src as u32 & 0x1f) << 5) | (dst as u32 & 0x1f);
         self.emit(&insn.to_le_bytes());
     }
 

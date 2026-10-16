@@ -1,3 +1,4 @@
+#pragma once
 // <ratio> - dcc++ C++ 标准库
 // 编译期有理数 (compile-time rational numbers).
 // C++11 <chrono> 的基础设施.

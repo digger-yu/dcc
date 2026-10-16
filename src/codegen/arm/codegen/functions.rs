@@ -88,14 +88,19 @@ impl ArmCodegen {
             self.canary_slot_off = 0;
         }
 
-        // 变参函数: 在局部变量之后预留 r0-r3 保存区 (4×4 = 16 字节)
+        // 变参函数: 预留 32 字节连续参数缓冲区 (16B 存 r0-r3, 16B 存 caller 栈参),
+        // 使 __builtin_va_arg 可用运行时偏移在循环中顺序遍历。
         let is_variadic = ast.map(|f| f.is_variadic).unwrap_or(false);
         self.is_current_func_variadic = is_variadic;
         self.va_gp_offs = 0;
         if is_variadic {
-            self.va_save_base_off = self.stack_bytes;
-            self.stack_bytes += 16;
+            // 缓冲区属于 callee 帧, 与局部变量一样用负偏移 (位于 [sp,fp)),
+            // 避免覆盖 [fp]/[fp+4] 保存的 fp/lr。
+            self.stack_bytes += 32;
+            self.vararg_buf_off = -self.stack_bytes;
+            self.va_save_base_off = self.vararg_buf_off;
         } else {
+            self.vararg_buf_off = 0;
             self.va_save_base_off = 0;
         }
 
@@ -115,6 +120,26 @@ impl ArmCodegen {
         // -ftrivial-auto-var-init=zero: 零初始化整个栈帧
         if self._target.auto_var_init_zero && self.frame_bytes > 0 {
             self.emit_zero_init_frame(self.frame_bytes as usize);
+        }
+        // 形参溢出: AAPCS 前 4 个标量参数经 r0-r3 传入, 立刻存到各自栈槽,
+        // 之后按 Ident 名从 [fp-#off] 读取。必须在 canary / ftrace / 变参缓冲
+        // 这些会破坏 r0-r3 的代码之前执行 (此时 r0-r3 仍是入口原值)。
+        for (off, reg) in self.param_gp_spills.clone() {
+            self.emit_str_fp_off(reg, off); // str r{reg}, [fp, #off]
+        }
+        // 变参缓冲区填充: 把入口 r0-r3 与 caller 栈参数 (超出 r3 的部分)
+        // 拷进一段连续帧内存, 形成可用运行时偏移顺序遍历的参数序列。
+        // buf[0..16]=r0..r3, buf[16..32]=[fp+8],[fp+12],[fp+16],[fp+20]。
+        if is_variadic {
+            for i in 0..4u8 {
+                let off = self.vararg_buf_off + (i as i32) * 4;
+                self.emit_str_fp_off(i, off); // str r{i}, [fp, #off]
+            }
+            for j in 0..4i32 {
+                self.emit_ldr_fp_off(0, 8 + j * 4); // r0 = caller 栈参 [fp, #8+j*4]
+                let off = self.vararg_buf_off + 16 + j * 4;
+                self.emit_str_fp_off(0, off); // str r0, [fp, #off]
+            }
         }
         // Stack protector: store canary value on stack after frame setup
         if self._target.stack_protector && self.canary_slot_off > 0 {
@@ -141,14 +166,7 @@ impl ArmCodegen {
             }
         }
 
-        // 变参函数: 帧建立后立即保存 r0-r3 到 va_save 区
-        // ARM 局部变量在 fp+off (正偏移), va_save 区同理
-        if is_variadic {
-            for i in 0..4u8 {
-                let off = self.va_save_base_off + (i as i32) * 4;
-                self.emit_str_fp_off(4 + i, off); // str r{i}, [fp, #off]
-            }
-        }
+        // 变参函数: r0-r3 与 caller 栈参已在序言拷贝到 vararg 缓冲区, 此处无需重复。
 
         // 处理函数体
         let body = ast.and_then(|f| f.body.as_ref());
@@ -314,6 +332,24 @@ impl ArmCodegen {
             let inst = 0xE51B0000 | ((rd as u32) << 12) | ((-off) as u32 & 0xFFF);
             self.code.extend_from_slice(&inst.to_le_bytes());
         }
+    }
+
+    /// __builtin_va_start(ap, n): 把 ap 初始化为指向变参缓冲区中首个
+    /// 可变参 (r1) 的 fp 相对偏移 = vararg_buf_off + 4。
+    pub(crate) fn gen_va_start(&mut self, ap_off: i32) {
+        let start = self.vararg_buf_off + 4;
+        self.emit_load_imm(0, start); // r0 = 首可变参的 fp 相对偏移 (负数)
+        self.emit_str_fp_off(0, ap_off); // ap = start
+    }
+
+    /// __builtin_va_arg(ap, int) 的运行时降级: 从 ap 指向的缓冲区位置读取,
+    /// 然后把 ap 前移 4 字节。因 ap 存于内存, 在循环中重复调用也能正确逐位推进。
+    pub(crate) fn gen_va_arg_runtime(&mut self, ap_off: i32) {
+        self.emit_ldr_fp_off(1, ap_off); // r1 = ap (fp 相对偏移)
+        self.emit_add(2, 11, 1); // r2 = fp + ap = 参数地址
+        self.emit_ldr_rn(0, 2); // r0 = [r2] (结果)
+        self.emit_add_imm(1, 1, 4); // ap += 4
+        self.emit_str_fp_off(1, ap_off); // 存回 ap
     }
 
     // M25: ARM va_arg 整数路径 — 从保存区顺序读 r0

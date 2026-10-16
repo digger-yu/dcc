@@ -76,7 +76,7 @@ pub fn encode_non_class_type(ty: &CxxType) -> Option<String> {
             // 的 mangled 名可用 (`ClassId` 只带类名表), 交给调用方按类名路径处理。
             None
         },
-        CxxType::Pointer(inner) => {
+        CxxType::Pointer { to: inner, .. } => {
             let base = encode_non_class_type(inner)?;
             Some(format!("P{}", base))
         },
@@ -139,9 +139,9 @@ mod tests {
 
     #[test]
     fn pointer_encodings_nest_and_class_types_are_rejected() {
-        let char_p = CxxType::Pointer(Box::new(int(8, true)));
+        let char_p = CxxType::ptr(Box::new(int(8, true)));
         assert_eq!(encode_non_class_type(&char_p).as_deref(), Some("Pc"));
-        let char_pp = CxxType::Pointer(Box::new(char_p));
+        let char_pp = CxxType::ptr(Box::new(char_p));
         assert_eq!(encode_non_class_type(&char_pp).as_deref(), Some("PPc"));
         // 类类型必须走布局层 (带限定名的 `_ZTI`), 这里不能给出编码
         assert_eq!(encode_non_class_type(&CxxType::Class(crate::cpp::sema::ClassId(3))), None);

@@ -142,6 +142,17 @@ pub enum InstKind {
         then_: Operand,
         else_: Operand,
     },
+    /// `dest = __builtin_va_arg(ap, ty)` —— 变参取参 (缺陷 B3)。
+    ///
+    /// SSA→AST 重建为 [`Expr::VaArg`]，之后由 **C 侧既有的 va_arg ABI 实现**消费
+    /// (`ir.rs` 的 `ExprKind::VaArg` → 各后端 `emit/expr/va_arg*.rs` 等)。C++
+    /// native 管线绝不重写 SysV 取参逻辑: 寄存器保存区/溢出区两条轴的字节来源
+    /// 与值表示必须只有一套真源，否则必然漂移。
+    VaArg {
+        ap: Operand,
+        /// 要读取的类型 (决定载入宽度与所在的寄存器类)
+        ty: Type,
+    },
     /// GNU inline asm。输入使用 SSA operand，便于调度器保留数据依赖；
     /// 输出保留为 AST lvalue，SSA→AST 重建后交给后端处理。
     InlineAsm {
@@ -338,6 +349,17 @@ pub struct Function {
     /// 这些块在结构体重建时必须额外包一层 `Stmt::Label`, 否则异常路径
     /// 「继续执行 try 语句之后的代码」无法表达。
     pub eh_reentry_labels: Vec<String>,
+    /// `goto` 标签块名 (C++ 原生后端 lowering 登记, 保序去重)。
+    ///
+    /// WHY 必须显式登记而不是靠块名前缀猜: 结构化重建只有 `break`/`continue`
+    /// 两种跳出手段, 而 `goto L` 的目标 `L` 一般**不是**循环的结构出口后继 ——
+    /// 把跳出边塌成 `break` 会落到错误的块 (实测 libcpp `pch.cc`: `goto bail`
+    /// 落到 `return acc`, 返回 19 而非 `-acc+100`)。登记过的块因此
+    /// ① 发射时强制贴 `Stmt::Label` (见 [`Function::is_forced_label`])、
+    /// ② 循环体内的进入边发 `Stmt::Goto` 而不是 `Stmt::Break`、
+    /// ③ 主重建走不到时在函数体末尾补发射 (见 `rebuild_goto_label_blocks`),
+    ///    保证任何 `goto` 都有落点, 不留悬空标签。
+    pub goto_labels: Vec<String>,
 }
 
 impl Function {
@@ -360,9 +382,32 @@ impl Function {
             param_quals: HashMap::new(),
             eh_unwind_blocks: Vec::new(),
             eh_reentry_labels: Vec::new(),
+            goto_labels: Vec::new(),
         };
         s.add_block("entry".to_string());
         s
+    }
+
+    /// 登记一个 `goto` 标签块 (保序去重)。
+    pub fn register_goto_label(&mut self, name: &str) {
+        if !self.goto_labels.iter().any(|n| n == name) {
+            self.goto_labels.push(name.to_string());
+        }
+    }
+
+    /// 该块在结构化重建时是否必须贴出 `Stmt::Label`。
+    ///
+    /// 两类: 零成本 EH 落地垫 `goto` 回的正常规块, 与用户 `goto` 的标签块。
+    /// 两者的发射机制完全同构 (标签挂在空块上, 重复进入发 `goto`), 所以共用
+    /// 一条判定与一份 `visited` 命名空间键。
+    pub fn is_forced_label(&self, name: &str) -> bool {
+        self.eh_reentry_labels.iter().any(|n| n == name)
+            || self.goto_labels.iter().any(|n| n == name)
+    }
+
+    /// 该块是否是**用户** `goto` 的标签块 (区别于 EH 回入点)。
+    pub fn is_goto_label(&self, name: &str) -> bool {
+        self.goto_labels.iter().any(|n| n == name)
     }
 
     pub fn add_block(&mut self, name: String) -> String {
@@ -587,6 +632,11 @@ struct Builder {
     pending_gotos: Vec<(String, String)>,
     /// P0-4 Phase 2: 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
+    ///  lowering 遇到过无法用 SSA 表达的节点 (复合字面量 / 语句表达式 /
+    /// `&&label` / _Complex 取部 ...)。这些位置的 `Operand::Void` 不是「一个
+    /// void 值」, 而是「我们把表达式丢了」; 带着它重建 AST 会得到未初始化的
+    /// 局部变量。置位后整个函数退回 AST 路径, 而不是产出半成品 IR。
+    unsupported: bool,
 }
 
 impl Builder {
@@ -603,6 +653,7 @@ impl Builder {
             label_bbs: HashMap::new(),
             pending_gotos: Vec::new(),
             label_var_snapshots: HashMap::new(),
+            unsupported: false,
         };
         b.func.blocks.get_mut(&b.cur).unwrap().term = Terminator::Unreachable;
         b
@@ -676,7 +727,44 @@ impl Builder {
 
     /// 处理表达式并将结果写入目标 SSA 变量 (避免创建不必要的临时变量)
     fn lower_expr_into(&mut self, e: &Expr, target: SsaVar) -> Operand {
-        self.lower_expr_inner(e, Some(target))
+        let op = self.lower_expr_inner(e, Some(target.clone()));
+        // 「声明即初始化」要求 target 一定有一条定义指令。lower_expr_inner 里
+        // 凡是把常量当纯操作数返回的分支 (String / Char / sizeof / alignof /
+        // offsetof) 都只返回了值本身, 没有落进 target —— 少一条定义就等于少
+        // 一次存储, 之后读到的是未初始化栈槽 (真实误编译: `const char *p =
+        // "abc"` 打印空串/崩溃)。这里统一补齐, 用的是与其它常量分支同一个
+        // materialize 惯用式 (`src + 0`), 因此不引入新的指令形状。
+        if !self.has_def(&target) {
+            if matches!(op, Operand::Void) {
+                // 表达式整体被丢了 (复合字面量/语句表达式/...), 补不出正确
+                // 的值: 让本函数退回 AST 路径。
+                self.unsupported = true;
+                return op;
+            }
+            self.emit(Inst {
+                dest: Some(target.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: op.clone(),
+                    r: Operand::Int(0),
+                },
+                span: target.span.clone(),
+            });
+            self.define(target.clone());
+            return Operand::Var(target);
+        }
+        op
+    }
+
+    /// 当前 BB 里是否已有指令定义 `v`。
+    fn has_def(&self, v: &SsaVar) -> bool {
+        let cur = self.cur.clone();
+        match self.func.blocks.get(&cur) {
+            Some(bb) => bb.insts.iter().any(|i| {
+                matches!(&i.dest, Some(d) if d.base == v.base && d.version == v.version)
+            }),
+            None => false,
+        }
     }
 
     fn lower_expr_inner(&mut self, e: &Expr, target: Option<SsaVar>) -> Operand {
@@ -764,12 +852,21 @@ impl Builder {
                     }
                     return Operand::Var(v);
                 }
-                // 全局变量 -> SymAddr 占位
+                // 全局符号：**必须带上这个标识符自己的静态类型**。
+                //
+                // SSA→AST 重建把 `SymAddr` 原样还原成 `Expr::Ident{ty}`
+                // (见 `operand_to_expr`)，C 后端再由这个 `ty` 决定发射形态：
+                // 数组/函数类型 ⇒ 取符号地址 (C 的 decay)，标量 ⇒ 载入符号的值。
+                // 以前这里查不到 `func.globals`（该表在 C 路径里从未被填充）就退回
+                // 占位 `Ptr(Void)`，等于把每一个全局都谎报成「一个指针变量」：
+                // `itbl[level]` 于是被发射成「把 itbl 的头 8 字节当基址、再加 level*4」，
+                // 真实后果是 deflate.c 的 `lm_init` 读 `configuration_table[s->level]`
+                // 直接 SIGSEGV，inflate.c 给 Z_VERSION_ERROR、trees.c 进死循环
+                // —— 全是同一条「全局静态类型在进 SSA 时被丢掉」的路径。
                 if let Some(g) = self.func.globals.get(&name.name) {
                     return Operand::SymAddr(name.name.clone(), g.ty.clone());
                 }
-                // 未定义变量: 视为全局 (codegen fallback)
-                Operand::SymAddr(name.name.clone(), Type::Ptr(Box::new(QualType::new(Type::Void))))
+                Operand::SymAddr(name.name.clone(), ty.clone())
             },
             Expr::Binop { op, l, r, span, ty } => {
                 let lo = self.lower_expr(l);
@@ -1310,7 +1407,31 @@ impl Builder {
                     Operand::Void
                 }
             },
-            _ => Operand::Void, // 简化: 复杂 expr (CompoundLit, StmtExpr, LabelAddr, VaArg) 降级
+            Expr::VaArg { ap, ty, span } => {
+                // B3: 变参取参必须是真实 SSA 节点。落到下面的兜底会被降级成
+                // `Operand::Void`, 于是 `x = __builtin_va_arg(ap, T)` 静默读到一个
+                // 空操作数 (整个函数体的取参全部消失却不报错)。
+                let ap_op = self.lower_expr(ap);
+                let dest = target.unwrap_or_else(|| self.fresh("vaarg", ty.clone(), span));
+                self.emit(Inst {
+                    dest: Some(dest.clone()),
+                    kind: InstKind::VaArg {
+                        ap: ap_op,
+                        ty: ty.clone(),
+                    },
+                    span: span.clone(),
+                });
+                self.define(dest.clone());
+                Operand::Var(dest)
+            },
+            // 复合字面量 / 语句表达式 / `&&label` / _Complex 取部等在此没有
+            // SSA 表示。返回 Void 只是「这里没有值」, 但调用方可能正等着把
+            // 值写进 target —— 那会变成静默丢初始化。置位 unsupported, 由
+            // build_from_func 让整个函数退回 AST 路径。
+            _ => {
+                self.unsupported = true;
+                Operand::Void
+            },
         }
     }
 
@@ -2582,6 +2703,12 @@ pub fn build_from_func(f: &FuncDecl) -> Option<Function> {
         }
     }
     builder.lower_block(body);
+    // 只要 lowering 里出现过无法表达的节点, 这份 SSA 就已经缺了某条定义或某
+    // 个值; 重建出的 AST 会读未初始化栈槽。退回 AST 路径 (不做本函数 SSA
+    // 优化) 才是正确处置 —— 宁可少优化, 不能少语义。
+    if builder.unsupported {
+        return None;
+    }
     // 若最终 BB 没有 terminator, 加 Ret void
     let cur = builder.cur.clone();
     if let Some(b) = builder.func.blocks.get_mut(&cur) {
@@ -2808,7 +2935,12 @@ pub fn rebuild_block(func: &Function) -> Block {
                     // 失效后 `while (i < 3)` 的这次比较连同写入一起消失, 只剩
                     // `Stmt::While{cond: Ident "dcc_t1__tmp"}` 读一个从未赋值的
                     // 局部 (0), 循环体一次都不执行.
-                    let is_temp = d.base.starts_with('_')
+                    // D46: `_` 前缀**不能单独**说明这是编译器临时量 —— obstack 这类
+                    // 系统头里 `__o` / `__len` / `__value` 都是用户局部, 它们同样落在
+                    // original_locals 里。少了这道守卫, 单次使用的赋值会被从定义点抽走
+                    // 并在合并点重算 (静默错值 / 循环不终止), 与下面那一半同判据。
+                    let is_temp = (d.base.starts_with('_')
+                        && !func.original_locals.contains(&d.base))
                         || (is_lower_ir_temp_base(&d.base)
                             && !func.original_locals.contains(&d.base));
                     let use_count = used_ssa.get(&ssa_name).map_or(0, |_| {
@@ -2876,9 +3008,44 @@ pub fn rebuild_block(func: &Function) -> Block {
     // 上面的结构化重建从 entry 出发走不到它们。在函数体末尾以
     // `Label + 平铺语句 + Goto` 的形式补发射。
     rebuild_eh_blocks(func, &mut cx, &mut items);
+    // `goto` 标签块同样可能不在 entry 可达的结构化路径上 (标签体接在
+    // `<bb>.dead` 之后), 这里补发射, 保证不留悬空 `goto`。
+    rebuild_goto_label_blocks(func, &mut cx, &mut items);
     Block {
         items,
         span: func.span.clone(),
+    }
+}
+
+/// 主重建从 `entry` 走不到的 `goto` 标签块, 在函数体末尾补发射。
+///
+/// 与 `rebuild_eh_blocks` 的回入点兜底同构, WHY 必须有: 标签定义在
+/// `return`/`goto` 之后时 (GCC 的 `… goto error; return 0; error: {…}` 收尾形态),
+/// lowering 把标签体接在一个**无人跳转**的 `<bb>.dead` 块后面
+/// (见 `lower_ir.rs::revive_after_terminator`); 结构化重建只沿可达边走, 标签块
+/// 因此不会进入产物, 而 `Stmt::Goto` 已经指向它 —— 悬空标签在汇编期就是
+/// `unknown label`, 在带标签重定位的实现里更是静默错位。
+///
+/// 判据用 `label#<块名>` 这个「已贴过标签」键而不是块名本身: 标签只要在**任何**
+/// 一条路径上贴出来过, `goto` 就有了落点, 不需要再补一份没有标签的重复主体。
+fn rebuild_goto_label_blocks(
+    func: &Function,
+    cx: &mut RebuildCtx<'_>,
+    out: &mut Vec<BlockItem>,
+) {
+    if func.goto_labels.is_empty() {
+        return;
+    }
+    let missing: Vec<String> = func
+        .goto_labels
+        .iter()
+        .filter(|name| {
+            func.blocks.contains_key(*name) && !cx.visited.contains(&format!("label#{}", name))
+        })
+        .cloned()
+        .collect();
+    for name in missing {
+        rebuild_bb(&name, cx, out, None, None);
     }
 }
 
@@ -3000,7 +3167,7 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
         .eh_reentry_labels
         .iter()
         .filter(|name| {
-            func.blocks.contains_key(*name) && !cx.visited.contains(&format!("eh_label#{}", name))
+            func.blocks.contains_key(*name) && !cx.visited.contains(&format!("label#{}", name))
         })
         .cloned()
         .collect();
@@ -3234,9 +3401,13 @@ fn should_inline_loop_exit_target(
 /// `env`) 聚成一个结构体, 让两条重建入口的签名不再超长。其中前三个是
 /// 只读视角, 后两个是随重建推进的可变状态。
 ///
-/// 分支 / `switch` 的每条路径需要各自独立的 `env`/`subst` 副本, 因此在
+/// 分支 / `switch` 的每条路径需要各自独立的 `env` 副本, 因此在
 /// 递归调用处就地派生子上下文 (`RebuildCtx { env: &mut path_env, .. }`),
-/// 语义与原先逐参数克隆传递完全一致。
+/// 语义与原先逐参数克隆传递完全一致。`subst` 自重建入口起只读
+/// (`resolve_operand` / `inst_to_expr_resolved` 均为 `&` 签名, 字段类型
+/// `&'a HashMap` 杜绝任何路径改写它), 路径间直接共享同一引用 ——
+/// 曾经的逐路径 `subst.clone()` 在深嵌套 Branch 下按路径指数复制整张
+/// 内联表达式表 (libcpp `macro.cc` SSA→AST 重建实测热点, D97 配套)。
 struct RebuildCtx<'a> {
     /// 正在重建的 SSA 函数: 块表 / block_order / span 等只读信息
     func: &'a Function,
@@ -3248,6 +3419,51 @@ struct RebuildCtx<'a> {
     visited: &'a mut HashSet<String>,
     /// SSA 变量名 → 当前活跃的 SSA 版本, 随 phi / 指令赋值推进
     env: &'a mut HashMap<String, SsaVar>,
+}
+
+/// 循环体内一条**离开**循环体集合的边该如何结构化表达。
+///
+/// 目标块是用户 `goto` 的标签时必须发非结构化的 `goto`: `break` 的落点是本循环的
+/// 结构出口后继, 与标签块通常不是同一个块 (实测 libcpp `pch.cc` 的
+/// `while(..){ .. goto bail; } return acc; bail: return -acc+100;` —— 发 `break`
+/// 让 `goto bail` 落到 `return acc`, 返回 19 而非 81)。其余情况保持原有 `break`
+/// 语义, 零行为变化。
+fn loop_exit_edge_stmt(func: &Function, target: &str) -> Stmt {
+    if func.is_goto_label(target) {
+        return Stmt::Goto {
+            target: crate::ast::Ident {
+                name: target.to_string(),
+                span: func.span.clone(),
+            },
+            span: func.span.clone(),
+        };
+    }
+    Stmt::Break {
+        span: func.span.clone(),
+    }
+}
+
+/// 「只出不回」的循环内块是否必须就地展开, 而不是塌成 `break`。
+///
+/// 循环体里承载 `goto L` 的那个块到不了任何回边, 因而不属于自然环
+/// (`find_loop_body_multi` 的定义), 于是进入它的边被当成「离开循环」。但 `break`
+/// 的落点是循环的**结构出口后继**, 与 `L` 通常不是同一个块 —— 实测 libcpp
+/// `pch.cc` 的 `cpp_valid_state`: `goto bail` 变成 `break` 后落到 `return acc`,
+/// 返回 19 而不是 `-acc+100`, 且 `bail:` 的整块语句体从产物里消失。
+///
+/// 只对「终态指向用户 goto 标签」的块放宽 (其余循环跳出边一字不改), 所以影响面
+/// 限于本来就已经错的形状; 就地展开后由 `rebuild_bb` 自己在标签边上发
+/// `Stmt::Goto` (见 [`loop_exit_edge_stmt`]), 多级嵌套时逐层命中同一判据。
+fn exit_block_jumps_to_goto_label(func: &Function, bb: &str) -> bool {
+    let term = match func.blocks.get(bb) {
+        Some(b) => &b.term,
+        None => return false,
+    };
+    match term {
+        Terminator::Jump(t) => func.is_goto_label(t),
+        Terminator::Branch { t, f, .. } => func.is_goto_label(t) || func.is_goto_label(f),
+        _ => false,
+    }
 }
 
 fn rebuild_bb(
@@ -3303,6 +3519,20 @@ fn rebuild_bb(
             }));
             return;
         }
+        // D97 配套: 循环体内也做汇聚点收敛。以前只有直线条带区 (`loop_ctx.is_none()`)
+        // 认 `stop_at`, 循环体把两条分支各自「走到底」再重复展开下游 —— 于是一个
+        // 循环体里 K 个顺序菱形 (`if` / `&&` / `||` 短路) 产生 2^K 条路径, 每条
+        // 重新展开同一份下游汇聚链: 输出**值正确** (逐条与 g++ 对拍一致) 但
+        // 中间工作量与产物 AST 规模按菱形数**指数增长** (实测 libcpp `macro.cc`
+        // `stringify_arg` 81 块循环体 → RSS 冲 4GB OOM)。这里把与直线条带区同构的
+        // `stop_at` 提前返回引进循环内模式: 两条分支在最近的汇聚块处各自返回,
+        // 汇聚块由 `Branch` 处理器在 `If` **之后**发射一次 —— 把指数收敛回线性。
+        // 必须在上面的「循环头→continue」之后: `stop_at` 恰为循环头时 continue 优先。
+        if let Some(s) = stop_at {
+            if bb_name == s {
+                return;
+            }
+        }
     }
     // Detect if this block is a cycle entry (target of a back edge).
     // If so, emit a while loop to represent the cyclic CFG.
@@ -3314,6 +3544,8 @@ fn rebuild_bb(
     // 普通边继续递归展开, `header -> body -> latch -> header -> ...` 无限互
     // 递归 —— C++ 后端任意两层 for/while 嵌套都栈溢出 (根因修复)。
     // C++ 零成本 EH: 落地垫 / catch 区用 `goto` 回入正常规块, 这些块因此必须留下标签。
+    // 用户 `goto` 的标签块 (`Function::goto_labels`) 走同一套机制: 结构化重建只有
+    // `break`/`continue` 两种跳出手段, 没有标签就无处安放 `goto`。
     //
     // 标签挂在**空块**上: 后端发射 `label:` 后紧跟空块不产生任何指令, 所以正常
     // 执行流照常落到本块的第一条语句, `goto label` 也恰好落到同一位置 —— 两者
@@ -3333,8 +3565,8 @@ fn rebuild_bb(
     //
     // 本检查必须在 `is_cycle_entry` 之前: 回入点恰好是循环头 (如 `while (true)` 里
     // 最后一句是 try) 时, 标签仍要发在循环之前, `goto` 才能正确重入循环。
-    if func.eh_reentry_labels.iter().any(|n| n == bb_name) {
-        let label_key = format!("eh_label#{}", bb_name);
+    if func.is_forced_label(bb_name) {
+        let label_key = format!("label#{}", bb_name);
         if cx.visited.insert(label_key) {
             out.push(BlockItem::Stmt(Stmt::Label {
                 name: crate::ast::Ident {
@@ -3411,6 +3643,7 @@ fn rebuild_bb(
                     rebuild_bb(t, cx, out, loop_ctx, stop_at);
                 } else if is_loop_exit_pure_return(t, func)
                     || should_inline_loop_exit_target(t, func, lh, body_set)
+                    || exit_block_jumps_to_goto_label(func, t)
                 {
                     // 循环体内的 `return` 块 (见 `is_loop_exit_pure_return` 注释),
                     // 或「先做事再跳出循环」的 break 路径块 (见
@@ -3418,9 +3651,7 @@ fn rebuild_bb(
                     // `break` / `return` 把本块的代码丢掉。
                     rebuild_bb(t, cx, out, loop_ctx, stop_at);
                 } else {
-                    out.push(BlockItem::Stmt(Stmt::Break {
-                        span: func.span.clone(),
-                    }));
+                    out.push(BlockItem::Stmt(loop_exit_edge_stmt(func, t)));
                 }
             } else {
                 rebuild_bb(t, cx, out, loop_ctx, stop_at);
@@ -3433,16 +3664,20 @@ fn rebuild_bb(
             // (见函数开头 `stop_at` 处的根因说明)。
             //
             // 只在直线条带区做: 循环体内由 rebuild_cycle 自己处理收敛。
-            let join = if loop_ctx.is_none() {
-                branch_join(bb_name, t, f, func)
-            } else {
-                None
+            // D97 配套: 循环体内**也**计算汇聚点, 但只接受「落在循环头或本循环
+            // 体内」的汇聚点 (把新行为锁在循环内部, 任何跨到循环体外/出口的
+            // 分支仍走原来的 `None` 路径 —— 零回归面)。配合函数内新的循环内
+            // `stop_at` 提前返回, 两条臂在最近的体内汇聚块各自返回, 汇聚块在
+            // `If` 之后只发一次 —— 把 K 个顺序菱形的指数重展开收敛回线性。
+            let join = match loop_ctx {
+                None => branch_join(bb_name, t, f, func),
+                Some((lh, body_set)) => branch_join(bb_name, t, f, func)
+                    .filter(|j| j.as_str() == lh || body_set.contains(j.as_str())),
             };
             let path_stop = join.as_deref().or(stop_at);
             let cond_e = resolve_operand(cond, cx.env, subst, func);
             let mut then_items: Vec<BlockItem> = Vec::new();
             let mut then_env = cx.env.clone();
-            let then_subst = subst.clone();
             match loop_ctx {
                 Some((lh, _)) if t == lh => {
                     then_items.push(BlockItem::Stmt(Stmt::Continue {
@@ -3452,13 +3687,14 @@ fn rebuild_bb(
                 Some((lh, body_set)) if !body_set.contains(t) => {
                     if is_loop_exit_pure_return(t, func)
                         || should_inline_loop_exit_target(t, func, lh, body_set)
+                        || exit_block_jumps_to_goto_label(func, t)
                     {
                         rebuild_bb(
                             t,
                             &mut RebuildCtx {
                                 func,
                                 doms,
-                                subst: &then_subst,
+                                subst,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
                             },
@@ -3467,9 +3703,7 @@ fn rebuild_bb(
                             path_stop,
                         );
                     } else {
-                        then_items.push(BlockItem::Stmt(Stmt::Break {
-                            span: func.span.clone(),
-                        }));
+                        then_items.push(BlockItem::Stmt(loop_exit_edge_stmt(func, t)));
                     }
                 },
                 _ => {
@@ -3478,7 +3712,7 @@ fn rebuild_bb(
                         &mut RebuildCtx {
                             func,
                             doms,
-                            subst: &then_subst,
+                            subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
                         },
@@ -3490,7 +3724,6 @@ fn rebuild_bb(
             }
             let mut else_items: Vec<BlockItem> = Vec::new();
             let mut else_env = cx.env.clone();
-            let else_subst = subst.clone();
             match loop_ctx {
                 Some((lh, _)) if f == lh => {
                     else_items.push(BlockItem::Stmt(Stmt::Continue {
@@ -3500,13 +3733,14 @@ fn rebuild_bb(
                 Some((lh, body_set)) if !body_set.contains(f) => {
                     if is_loop_exit_pure_return(f, func)
                         || should_inline_loop_exit_target(f, func, lh, body_set)
+                        || exit_block_jumps_to_goto_label(func, f)
                     {
                         rebuild_bb(
                             f,
                             &mut RebuildCtx {
                                 func,
                                 doms,
-                                subst: &else_subst,
+                                subst,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
                             },
@@ -3515,9 +3749,7 @@ fn rebuild_bb(
                             path_stop,
                         );
                     } else {
-                        else_items.push(BlockItem::Stmt(Stmt::Break {
-                            span: func.span.clone(),
-                        }));
+                        else_items.push(BlockItem::Stmt(loop_exit_edge_stmt(func, f)));
                     }
                 },
                 _ => {
@@ -3526,7 +3758,7 @@ fn rebuild_bb(
                         &mut RebuildCtx {
                             func,
                             doms,
-                            subst: &else_subst,
+                            subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
                         },
@@ -3561,7 +3793,11 @@ fn rebuild_bb(
             // 汇聚点作为 If **之后**的续体发射 (只发一次: `stop_at` 已经阻止任何
             // 一条路径把它内联进去)。若它就是外层区域的停止点, 则交给外层发射。
             if let Some(j) = join {
-                if Some(j.as_str()) != stop_at {
+                // 循环内: 汇聚点恰为循环头时不重发。两条臂到达循环头时已经
+                // 各自发过一次 `continue` (入口的「循环头→continue」优先于本处的
+                // `stop_at` 返回), 再发一次就多一个不可达的 `continue`。
+                let j_is_header = matches!(loop_ctx, Some((lh, _)) if lh == j.as_str());
+                if !j_is_header && Some(j.as_str()) != stop_at {
                     rebuild_bb(&j, cx, out, loop_ctx, stop_at);
                 }
             }
@@ -3582,7 +3818,6 @@ fn rebuild_bb(
             for (v, target) in values.iter().zip(targets.iter()) {
                 let mut target_items: Vec<BlockItem> = Vec::new();
                 let mut target_env = cx.env.clone();
-                let target_subst = subst.clone();
                 let mut case_visited = cx.visited.clone();
                 // `None`: 每条 case 自带 visited 副本, 链上的多入边块在各条
                 // case 路径里各自展开 (与旧行为一致), 因此不走 `stop_at` 机制。
@@ -3591,7 +3826,7 @@ fn rebuild_bb(
                     &mut RebuildCtx {
                         func,
                         doms,
-                        subst: &target_subst,
+                        subst,
                         visited: &mut case_visited,
                         env: &mut target_env,
                     },
@@ -3616,14 +3851,13 @@ fn rebuild_bb(
             // default case
             let mut def_items: Vec<BlockItem> = Vec::new();
             let mut def_env = cx.env.clone();
-            let def_subst = subst.clone();
             let mut def_visited = cx.visited.clone();
             rebuild_bb(
                 default,
                 &mut RebuildCtx {
                     func,
                     doms,
-                    subst: &def_subst,
+                    subst,
                     visited: &mut def_visited,
                     env: &mut def_env,
                 },
@@ -3676,13 +3910,34 @@ fn is_cycle_entry(bb_name: &str, func: &Function, doms: &HashMap<String, HashSet
     false
 }
 
+/// 把「必须先于条件求值执行的指令表达式」按顺序接成逗号表达式前缀 (D88b)。
+///
+/// `fold_cond_prefix([a, b], c)` = `(a, (b, c))`: 逐个求值 `a`/`b` 并丢弃其值,
+/// 整个表达式的值与类型就是 `c` 的 —— 与「按序发射语句后取条件」逐字等价。
+/// 抽成纯函数是因为「前缀顺序 + 值归属」这两条都只有逐值比对才发现错。
+fn fold_cond_prefix(prefix: Vec<Expr>, cond: Expr, span: &Span) -> Expr {
+    let cond_ty = cond.ty();
+    let mut acc = cond;
+    for e in prefix.into_iter().rev() {
+        acc = Expr::Comma {
+            l: Box::new(e),
+            r: Box::new(acc),
+            span: span.clone(),
+            ty: cond_ty.clone(),
+        };
+    }
+    acc
+}
+
 /// Emit a while loop for a cyclic CFG region.
 ///
 /// Strategy:
 /// 1. Find the latch block (source of the back edge to header).
 /// 2. Collect loop body blocks via reverse DFS from latch (not going through header).
 /// 3. Header instructions are NOT emitted outside the loop; the loop condition
-///    is resolved via `resolve_operand` which inlines temporary variables.
+///    is resolved via `resolve_operand` which inlines temporary variables. 只能
+///    内联掉的指令才会这么消失; 物化下来的定义另折成条件前缀 (D88b,
+///    见 `fold_cond_prefix`)。
 /// 4. Body blocks are emitted in order; back edges become `continue`, exits become `break`.
 ///
 /// `outer_ctx` 是调用方所处的**外层**循环上下文 (`loop_ctx`, 顶层为 `None`):
@@ -3761,6 +4016,22 @@ fn rebuild_cycle(
     // the condition expression.  For a do-while (header is a body block
     // whose terminator is a Jump), the condition lives inside the loop
     // body and is expressed as `if (!cond) break;`.
+    //
+    // `header_is_internal_if`: 头块的 Branch 两条出边**都留在循环体内**且都不是回边
+    // —— 那它是源码里的 `if`, 不是循环条件。do-while (体块当头块) 与 `while(1){...}`
+    // 都是这个形状。此前只靠 `cond_expr = None` 表达「这不是循环条件」, 但下面的
+    // body_entries 仍把 t 与 f **顺序直线发射**, 于是 `if/else` 结构整个消失:
+    // else 链被排在体内的出口判定之后成为死代码, 条件值被完全丢弃
+    // (`&&` 的左操作数也一并丢)。这是静默错值, 不是报错。
+    let header_is_internal_if = match &header_bb.term {
+        Terminator::Branch { t, f, .. } => {
+            body_bbs_set.contains(t)
+                && body_bbs_set.contains(f)
+                && !is_back_edge(header, t, doms)
+                && !is_back_edge(header, f, doms)
+        },
+        _ => false,
+    };
     let cond_expr: Option<Expr> = match &header_bb.term {
         Terminator::Branch { cond, t, f } => {
             let t_in_body = body_bbs_set.contains(t);
@@ -3787,6 +4058,44 @@ fn rebuild_cycle(
         _ => None, // infinite loop or non-branch header (e.g. do-while)
     };
 
+    // D88b: 提取出循环条件时, 节点头块的普通指令会被整体丢弃 (见下面
+    // `if cond_expr.is_none()`)。那个丢弃只对「已全部折进条件表达式」的头块成立:
+    // 凡是**物化的定义** (多次使用因而未被内联的临时量、用户局部变量的新版本) 或
+    // 只有副作用的指令 (Store / 丢弃返回值的 Call), 丢弃就是代码丢失。实测 C++ 侧
+    //   `while (j++ < 3) {...}`  -> 自增消失 (挂死) / 旧值未赋值 (读到垃圾指针 -> 段错误)
+    //   `while ((i = i + 1) < 3) {...}` -> 赋值消失 (挂死)
+    // 而同一源码的 C 管线正常 —— 差别只在 C++ 前端把带副作用的条件求值整个放在
+    // 头块。这里把头块的物化指令按原顺序折成**逗号表达式前缀**接在条件之前:
+    //   `while (dcc_t_cap = j, j = dcc_t_cap + 1, dcc_t_cap < 3)`
+    // 这与「每次迭代先按序执行头块指令、再判条件」逐字等价; `continue` 在 C 里回到
+    // 条件求值, 因而也会重跑前缀 —— 正是自增/赋值在 `continue` 下应有的行为。
+    // 无法折叠的形状 (如 `PreservedDecl`: 声明不是一次求值) 保持既有行为, 不改动
+    // 其它任何发射路径。
+    let cond_expr = match cond_expr {
+        Some(cond) => {
+            let mut prefix: Vec<Expr> = Vec::new();
+            let mut foldable = true;
+            for inst in &header_bb.insts {
+                if is_pass_hint_inst(&inst.kind) {
+                    continue;
+                }
+                if matches!(inst.kind, InstKind::PreservedDecl { .. }) {
+                    foldable = false;
+                    break;
+                }
+                if let Some(e) = inst_to_stmt_expr(inst, subst, func) {
+                    prefix.push(e);
+                }
+            }
+            if foldable && !prefix.is_empty() {
+                Some(fold_cond_prefix(prefix, cond, &func.span))
+            } else {
+                Some(cond)
+            }
+        },
+        None => None,
+    };
+
     // Determine loop body entry block(s) and exit blocks from header terminator.
     // For while-loop: header is cond block, body entry = the successor that's
     // inside the loop, exit = the successor outside the loop.
@@ -3800,11 +4109,16 @@ fn rebuild_cycle(
             let f_in_body = body_bbs_set.contains(f);
             let t_back = is_back_edge(header, t, doms);
             let f_back = is_back_edge(header, f, doms);
-            if t_in_body && !t_back {
-                body_entries.push(t.clone());
-            }
-            if f_in_body && !f_back {
-                body_entries.push(f.clone());
+            if header_is_internal_if {
+                // 两条链由下面 `body_entries` 循环之后的 `Stmt::If` 重建负责,
+                // 这里不能再把它们当成「并列的循环入口」直线铺开。
+            } else {
+                if t_in_body && !t_back {
+                    body_entries.push(t.clone());
+                }
+                if f_in_body && !f_back {
+                    body_entries.push(f.clone());
+                }
             }
             if !t_in_body && !t_back && seen_exit.insert(t.clone()) {
                 exit_blocks.push(t.clone());
@@ -3889,15 +4203,57 @@ fn rebuild_cycle(
             emit_rebuild_inst(inst, &mut body_items, cx.env, subst, func);
         }
     }
+    if header_is_internal_if {
+        // 头块的 Branch 是源码里的 `if`: 分别重建两条链, 再合成一个带 then/else 的
+        // `Stmt::If` 接在头块指令之后。每条链都用头块之后的 env/subst **副本**起步,
+        // 否则一条路径上的变量定义会漏进另一条 (SSA→AST 的 env 是路径敏感的)。
+        if let Terminator::Branch { cond, t, f } = &header_bb.term {
+            let cond_e = resolve_operand(cond, cx.env, subst, func);
+            let mk_block = |items: Vec<BlockItem>| Stmt::Block {
+                b: Block {
+                    items,
+                    span: func.span.clone(),
+                },
+                span: func.span.clone(),
+            };
+            let mut arms: Vec<Vec<BlockItem>> = Vec::new();
+            for bb in [t, f] {
+                let mut path_items: Vec<BlockItem> = Vec::new();
+                let mut path_env = cx.env.clone();
+                rebuild_bb(
+                    bb,
+                    &mut RebuildCtx {
+                        func,
+                        doms,
+                        subst,
+                        visited: &mut *cx.visited,
+                        env: &mut path_env,
+                    },
+                    &mut path_items,
+                    Some((header, &body_bbs_set)),
+                    stop_at,
+                );
+                arms.push(path_items);
+            }
+            let mut arms_it = arms.into_iter();
+            let then_items = arms_it.next().unwrap_or_default();
+            let else_items = arms_it.next().unwrap_or_default();
+            body_items.push(BlockItem::Stmt(Stmt::If {
+                cond: cond_e,
+                then_: Box::new(mk_block(then_items)),
+                else_: Some(Box::new(mk_block(else_items))),
+                span: func.span.clone(),
+            }));
+        }
+    }
     for entry in &body_entries {
         let mut entry_env = cx.env.clone();
-        let entry_subst = subst.clone();
         rebuild_bb(
             entry,
             &mut RebuildCtx {
                 func,
                 doms,
-                subst: &entry_subst,
+                subst,
                 visited: &mut *cx.visited,
                 env: &mut entry_env,
             },
@@ -4071,7 +4427,12 @@ fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
         }
     }
     post.reverse();
-    let num: HashMap<&str, usize> = post.iter().copied().enumerate().map(|(i, n)| (n, i)).collect();
+    let num: HashMap<&str, usize> = post
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, n)| (n, i))
+        .collect();
     // 4. 不动点迭代 (Cooper–Harvey–Kennedy)
     //
     // 注意两张表用途不同:**遍历序**用反向图的邻接 (`rev`, 即从出口能走到谁),
@@ -4154,12 +4515,35 @@ fn emit_rebuild_inst(
     }
     if let Some(d) = &inst.dest {
         env.insert(d.name(), d.clone());
+    }
+    if let Some(e) = inst_to_stmt_expr(inst, subst, func) {
+        out.push(BlockItem::Stmt(Stmt::Expr {
+            e,
+            span: inst.span.clone(),
+        }));
+    }
+}
+
+/// 把一条 SSA 指令重建为「作为表达式语句发射」所需的 `Expr`。
+///
+/// 返回 `None` = 这条指令不该发表达式: 有 dest 且该 dest 已被登记为内联
+/// (`subst[..] == Some(Some(_))`), 它的值已经作为表达式折进使用点, 再发一次
+/// 就是**重复求值** (副作用重复)。
+///
+/// `emit_rebuild_inst` 与 `rebuild_cycle` 的「循环条件前缀折叠」共用这一份构造
+/// (D88b), 避免同一语义两处各写一份而漂开。
+fn inst_to_stmt_expr(
+    inst: &Inst,
+    subst: &HashMap<String, Option<Expr>>,
+    func: &Function,
+) -> Option<Expr> {
+    if let Some(d) = &inst.dest {
         let ssa_name = d.name();
-        if let Some(Some(_)) = subst.get(&ssa_name) {
-            return;
+        if matches!(subst.get(&ssa_name), Some(Some(_))) {
+            return None;
         }
         let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(&d.ty));
-        let assign = Expr::Assign {
+        Some(Expr::Assign {
             op: crate::ast::BinOp::Add,
             l: Box::new(Expr::Ident {
                 name: crate::ast::Ident {
@@ -4172,17 +4556,9 @@ fn emit_rebuild_inst(
             r: Box::new(rhs),
             span: inst.span.clone(),
             ty: d.ty.clone(),
-        };
-        out.push(BlockItem::Stmt(Stmt::Expr {
-            e: assign,
-            span: inst.span.clone(),
-        }));
+        })
     } else {
-        let e = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, None);
-        out.push(BlockItem::Stmt(Stmt::Expr {
-            e,
-            span: inst.span.clone(),
-        }));
+        Some(inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, None))
     }
 }
 
@@ -4344,6 +4720,45 @@ fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
     }
 }
 
+/// 从操作数推导一元运算的结果类型 (与 [`infer_binop_type`] 同一职责、同一调用点集合)。
+///
+/// 旧实现在两处重建点 (`inst_to_expr` 与条件折叠路径的 `resolve_operand`) 一律硬写
+/// `Type::Int`, 于是 `double b; b = -b;` 的一元结果被标成整数: 后端浮点取负分支已经
+/// 用 `xorpd` 把正确值算在 `%xmm0`, 消费端 (存回 double 槽 / 作实参 / 参与二元运算)
+/// 却按「整数结果」再补一次 `cvtsi2sd %eax,%xmm0`, 用无关整数寄存器的内容把已算好的
+/// 浮点值盖掉 —— 实测得到 0.0 / -2147483648.0 / 21.0 等不定的错值且不报任何诊断
+/// (D52)。C 前端不走这条重建, 所以同样的 C 代码一直正确。
+///
+/// 只有**保持操作数值域**的一元运算才能继承操作数类型:
+/// - `UnOp::Not` (逻辑非) 的结果按 C11 6.5.13 / [expr.unary.op] 是 `int` 0/1, 标成
+///   浮点会反向多插一次 cvtsd2si —— 与 [`infer_binop_type`] 里「关系运算必须保持
+///   `Int`」是同一条教训的两个方向;
+/// - `UnOp::BitNot` 在浮点上无定义 (前端已拒), 保持 `Int`;
+///   (注: 把 `Not` 保持 `Int` 并不能让 `!浮点` 变对 —— 那另有缺陷 D53, 发生在共用
+///   emit 层的判零指令选了整数 lane, 与本函数只决定「结果类型标注」的职责无关。)
+/// - `LongDouble` / `_Complex` 的一元结果走「rax 交付地址」的 x87/复数约定, 与浮点
+///   值通道不同; 但 LD 与 [`infer_binop_type`] 已有约定一致 (二元 LD 结果早就是
+///   `LongDouble`), 实测取负一并转对, 故纳入; `_Complex` 保持不动 (前端对
+///   `__real__` 是干净拒绝, 不产生静默错值)。
+///
+/// 为什么不用现成的 `dest_ty` 入参 (即 `dest` 变器在 SSA 里的类型): `lower_ir` 的
+/// dest 类型取自 HIR 的 `result_ty`, 而 sema 对非 `Deref` 的一元运算一律
+/// `_ => operand_ty` —— 于是 `!d` 的 dest 类型是 **double**。按它标会让逻辑非的
+/// 结果被消费端当浮点处理 (反向多插一次 cvtsd2si), 正好把本函数要防的缺陷镜像到
+/// 另一个运算上。因此这里与 [`infer_binop_type`] 一样从**操作数类型**重推并按语义
+/// 修正 (`addr_of_ty` 用 dest_ty 是因为 `&base` 的指针类型只存在于 dest 侧)。
+fn infer_unary_result_type(op: &UnOp, inner: &Expr) -> Type {
+    let it = inner.ty();
+    // 向量取负/按位取反逐元素进行, 结果类型同操作数。
+    if matches!(&it, Type::Vector(_, _)) {
+        return it;
+    }
+    if matches!(op, UnOp::Neg) && matches!(it, Type::Float | Type::Double | Type::LongDouble) {
+        return it;
+    }
+    Type::Int
+}
+
 /// `InstKind::Store` 重建 LHS `Expr::Deref` 时的 **pointee 类型** (store 宽度真源)。
 ///
 /// SSA 的 `Store` 不携带「被写对象类型」字段, 旧实现一律重建为
@@ -4352,15 +4767,34 @@ fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
 /// 析构里 `int` 全局 `g_b = g_b + 1` 会把紧邻的 `g_d` 高 4 字节清零
 /// (Itanium 对象模型下 `delete p` 的基类析构计数被抹掉)。
 ///
-/// 宽度只能从**地址操作数自身的类型**还原: `lower_ir` 侧所有 `Store` 的地址
+/// 宽度从**地址操作数自身的类型**还原: `lower_ir` 侧所有 `Store` 的地址
 /// 都是 `Ptr(对象类型)` —— 静态存储 (`AddrOf`/`lower_sym_addr`)、引用槽、
-/// `*p = v`、vptr 槽。聚合与 `void` pointee 保持 `Void` 原样: 整体拷贝不走
-/// `Store` (`lower_static_storage_store` 明确报 unsupported), 不在此猜宽度。
+/// `*p = v`、vptr 槽。**D126**: 聚合 (`Struct`/`Union`) pointee **原样保留** ——
+/// 后端据 `Deref{ty: 聚合}` 选 store 宽度, 不再一律退到 8 字节。旧实现把它们
+/// 一律降 `Void` →后端回退固定 8 字节, 于是 C++ 解引用赋值的 `*dp = *sp` 对 >8
+/// 静默欠拷 (libcpp 的 `charset/directives/files/macro` 经此拷贝 16/80 字节聚合)。
+/// `void` 仍 `Void` (本就无宽度), `Array` pointee 仍 `Void` (数组不可
+/// 按地址整体赋值, 维持旧行为)。
+///
+/// **精确边界 (勿夸大)**: 本站只保证「尺寸 ∈ {1,2,4,8} 逐字节精确」与「尺寸 >8 走
+/// 整体拷贝全宽」两档; 尺寸 ∉ {1,2,4,8} 且 ≤8 的奇数字节聚合 (如 packed 的 3/5/6/7
+/// 字节) 仍受后端 `dispatch.rs` 的 `is_deref_aggregate` 阈值 (`size() > 8`) + 标量
+/// store 阶梯 (`_ => 8 字节`) 限制 ⇒ **仍越界写**, 且这条阶梯 C 路径同样命中、先于本站。
+/// 那是不同发射体 (codegen 层) 的独立根因, 另登记 **§0.3 D136**, 不在本站闭合。
+///
+/// **调用面**: 本函数同时被 C 的 SSA 优化管线 (`opt.rs`, `-O2` 才触发) 与 C++ native
+/// 重建 (`native.rs`) 共用 —— 爆炸半径不止 C++, 下一站改此口径前先量两语言。静态
+/// 聚合的**按值赋值**在 `lower_static_storage_store` 更早就 `Unsupported` (到不了这里),
+/// 但**块作用域 static 聚合的动态初始化** Store (guard 发射点, 地址即 `Ptr(聚合)`) 会
+/// 走到这里, 本站顺带把它从恒 8 字节升成按真实尺寸发射。
 fn store_pointee_ty(addr: &Expr) -> Type {
     match addr.ty() {
         Type::Ptr(inner) => match inner.base {
             Type::Void => Type::Void,
-            Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _) => Type::Void,
+            // D126: 聚合保型 → 后端按真实尺寸选 store (>8 全宽整体拷贝、1/2/4/8 精确;
+            // 3/5/6/7 奇尺寸仍受后端恒 8 字节阶梯限制 = §0.3 D136, 非本站闭合)。
+            s @ (Type::Struct(..) | Type::Union(..)) => s,
+            Type::Array(_, _) => Type::Void,
             t => t,
         },
         _ => Type::Void,
@@ -4409,12 +4843,8 @@ fn inst_to_expr_resolved(
         },
         InstKind::Un { op, e } => {
             let inner = resolve_operand(e, &fake_env, subst, func);
-            // 向量 UnOp: 结果类型同内部表达式 (Neg/BitNot 在向量上逐元素)
-            let ty = if matches!(inner.ty(), Type::Vector(_, _)) {
-                inner.ty()
-            } else {
-                Type::Int
-            };
+            // 结果类型真源见 [`infer_unary_result_type`] (D52: 旧实现硬写 `Type::Int`)。
+            let ty = infer_unary_result_type(op, &inner);
             Expr::Unary {
                 op: *op,
                 e: Box::new(inner),
@@ -4425,6 +4855,12 @@ fn inst_to_expr_resolved(
         InstKind::Cast { ty, e } => Expr::Cast {
             ty: ty.clone(),
             e: Box::new(resolve_operand(e, &fake_env, subst, func)),
+            span: sp.clone(),
+        },
+        // B3: 变参取参原样重建为 `Expr::VaArg`, 交给 C 侧既有 ABI 实现。
+        InstKind::VaArg { ap, ty } => Expr::VaArg {
+            ap: Box::new(resolve_operand(ap, &fake_env, subst, func)),
+            ty: ty.clone(),
             span: sp.clone(),
         },
         InstKind::AddrOf { base } => Expr::AddrOf {
@@ -4693,6 +5129,9 @@ fn collect_op_uses(kind: &InstKind, out: &mut HashSet<String>) {
                 collect_op_uses_op(input, out);
             }
         },
+        // B3: va_arg 会推进 ap 游标, ap 是真实操作数。漏登记会让使用链分析
+        // 以为 ap 无人引用, 于是它的定义 (以及 va_start) 可被消除/重排。
+        InstKind::VaArg { ap, .. } => collect_op_uses_op(ap, out),
         _ => {},
     }
 }
@@ -4755,6 +5194,8 @@ fn op_count_in_kind(kind: &InstKind, name: &str) -> usize {
                 count += op_count_in_op(input, name);
             }
         },
+        // B3: 与 collect_op_uses 同一判据 —— va_arg 确实引用了 ap。
+        InstKind::VaArg { ap, .. } => count += op_count_in_op(ap, name),
         _ => {},
     }
     count
@@ -4868,15 +5309,26 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                 ty: binop_ty,
             }
         },
-        InstKind::Un { op, e } => Expr::Unary {
-            op: *op,
-            e: Box::new(operand_to_expr(e, env, func)),
-            span: sp.clone(),
-            ty: Type::Int,
+        InstKind::Un { op, e } => {
+            // 与上面 `InstKind::Bin` 用 `infer_binop_type` 同一约定 (D52)。
+            let inner = operand_to_expr(e, env, func);
+            let ty = infer_unary_result_type(op, &inner);
+            Expr::Unary {
+                op: *op,
+                e: Box::new(inner),
+                span: sp.clone(),
+                ty,
+            }
         },
         InstKind::Cast { ty, e } => Expr::Cast {
             ty: ty.clone(),
             e: Box::new(operand_to_expr(e, env, func)),
+            span: sp.clone(),
+        },
+        // B3: 变参取参原样重建为 `Expr::VaArg`, 交给 C 侧既有 ABI 实现。
+        InstKind::VaArg { ap, ty } => Expr::VaArg {
+            ap: Box::new(operand_to_expr(ap, env, func)),
+            ty: ty.clone(),
             span: sp.clone(),
         },
         InstKind::AddrOf { base } => Expr::AddrOf {
@@ -5133,7 +5585,9 @@ mod tests {
         f.blocks.get_mut("B2").unwrap().term = Terminator::Jump("M2".into());
         f.blocks.get_mut("M2").unwrap().term = Terminator::Jump("M".into());
         f.blocks.get_mut("M").unwrap().term = Terminator::Jump("E".into());
-        f.blocks.get_mut("E").unwrap().term = Terminator::Ret { val: Some(Operand::Int(0)) };
+        f.blocks.get_mut("E").unwrap().term = Terminator::Ret {
+            val: Some(Operand::Int(0)),
+        };
         f
     }
 
@@ -5475,5 +5929,334 @@ mod tests {
         assert!(!is_lower_ir_temp_base(""));
         assert!(!is_lower_ir_temp_base("i"));
         assert!(!is_lower_ir_temp_base("__dcc_static_0"));
+    }
+
+    /// 回归 (D46): 名字以 `_` 开头的**用户局部**不得被当成「可内联合成临时量」。
+    ///
+    /// `rebuild_block` 把「只被使用一次的临时定义」从定义点抽走、内联进使用点,
+    /// 判据原本有一支是 `base.starts_with('_')` 且**没有** `original_locals` 守卫。
+    /// 于是本例这种菱形 CFG 里, `then` 分支对 `__len` 的赋值会被搬进 `merge` 的
+    /// 读取点: 分支没走时那个值根本不存在 (静默错值), 控制变量被抽走时循环直接
+    /// 不终止。端到端侧由夹具
+    /// `tests/fixtures/cpp_abi_c_style_decls/underscore_named_local_not_inlined.cpp`
+    /// 钉住, 这里钉住共用同一块代码的**结构不变量**。
+    #[test]
+    fn underscore_named_user_local_keeps_store_at_definition_point() {
+        let span = Span::point("t.c", 1, 1);
+        let mut f = Function::new("f".into(), Type::Int, span.clone());
+        for b in ["then", "else_", "merge"] {
+            f.add_block(b.to_string());
+        }
+        let len_v1 = SsaVar {
+            base: "__len".to_string(),
+            version: 1,
+            ty: Type::Int,
+            span: span.clone(),
+        };
+        // entry: 按条件分岔两条路径
+        f.blocks.get_mut("entry").unwrap().term = Terminator::Branch {
+            cond: Operand::Int(1),
+            t: "then".into(),
+            f: "else_".into(),
+        };
+        // then: `__len_1 = call()` —— 一个**有副作用**、不可搬到使用点的定义
+        f.blocks.get_mut("then").unwrap().insts.push(Inst {
+            dest: Some(len_v1.clone()),
+            kind: InstKind::Call {
+                callee: Operand::SymAddr("probe".to_string(), Type::Int),
+                args: Vec::new(),
+                ret_ty: Type::Int,
+            },
+            span: span.clone(),
+        });
+        f.blocks.get_mut("then").unwrap().term = Terminator::Jump("merge".into());
+        f.blocks.get_mut("else_").unwrap().term = Terminator::Jump("merge".into());
+        // merge: 全函数对 `__len_1` 的**唯一**一次读取
+        f.blocks.get_mut("merge").unwrap().term = Terminator::Ret {
+            val: Some(Operand::Var(len_v1)),
+        };
+        // 关键前提: `__len` 是原始局部 (lower_ir 就是这么登记的), 不是合成临时量。
+        f.original_locals.insert("__len".to_string());
+        f.local_types.insert("__len".to_string(), Type::Int);
+
+        let block = rebuild_block(&f);
+
+        /// 在子树里找「对 `__len` 的赋值」。
+        fn assigns_len(s: &Stmt) -> bool {
+            match s {
+                Stmt::Expr { e, .. } => matches!(
+                    e,
+                    Expr::Assign { l, .. }
+                        if matches!(&**l, Expr::Ident { name, .. } if name.name == "__len")
+                ),
+                Stmt::If { then_, else_, .. } => {
+                    assigns_len(then_) || else_.as_ref().is_some_and(|b| assigns_len(b))
+                },
+                Stmt::Block { b, .. } => b.items.iter().any(|it| match it {
+                    BlockItem::Stmt(s) => assigns_len(s),
+                    BlockItem::Decl(_) => false,
+                }),
+                _ => false,
+            }
+        }
+
+        let ifs: Vec<&Stmt> = block
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                BlockItem::Stmt(s @ Stmt::If { .. }) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(!ifs.is_empty(), "菱形分支应重建为 If, got {:?}", block.items);
+        assert!(
+            ifs.iter().any(|s| assigns_len(s)),
+            "对 `_` 开头用户局部的赋值必须留在定义它的分支里, got {:?}",
+            block.items
+        );
+        // 反护栏: 读取点仍是一个变量读, 而不是被内联进来的调用。
+        for it in &block.items {
+            if let BlockItem::Stmt(Stmt::Return { val: Some(e), .. }) = it {
+                assert!(
+                    !matches!(e, Expr::Call { .. }),
+                    "定义表达式不得被内联到合并点的返回值上: {e:?}"
+                );
+            }
+        }
+    }
+
+    // ===== D52: SSA→AST 重建的一元结果类型 (旧实现两处硬写 `Type::Int`) =====
+
+    /// 只借 `.ty()` 通道的操作数载体: `infer_unary_result_type` 只看操作数类型,
+    /// 所以用一个 `Expr::Ident` 承载任意目标类型即可, 不必凑合法语义的字面量。
+    fn ident_of(ty: Type) -> Expr {
+        Expr::Ident {
+            name: crate::ast::Ident {
+                name: "x".into(),
+                span: Span::point("t.cpp", 1, 1),
+            },
+            span: Span::point("t.cpp", 1, 1),
+            ty,
+        }
+    }
+
+    /// 取负保持操作数值域: 浮点必须得到浮点类型。
+    ///
+    /// 一旦这里退回 `Type::Int`, 消费端 (存回 double 槽 / 作实参 / 参与二元运算)
+    /// 就会在 `%xmm0` 已算好值的后面补一条 `cvtsi2sd %eax,%xmm0`, 用无关整数
+    /// 寄存器的内容把结果盖掉 (D52, 实测夹具 12/18 行错值且不报诊断)。
+    #[test]
+    fn unary_neg_on_floats_keeps_operand_type() {
+        for ty in [Type::Float, Type::Double, Type::LongDouble] {
+            let want = ty.clone();
+            assert_eq!(infer_unary_result_type(&UnOp::Neg, &ident_of(ty)), want);
+        }
+        // 整型与指针取负保持旧口径 (不由本函数改变)。
+        assert_eq!(infer_unary_result_type(&UnOp::Neg, &ident_of(Type::Int)), Type::Int);
+        let ptr = Type::Ptr(Box::new(QualType::new(Type::Int)));
+        assert_eq!(infer_unary_result_type(&UnOp::Neg, &ident_of(ptr)), Type::Int);
+        // 向量逐元素取负: 结果类型同操作数。
+        let vec_ty = Type::Vector(Box::new(QualType::new(Type::Double)), 4);
+        assert_eq!(infer_unary_result_type(&UnOp::Neg, &ident_of(vec_ty.clone())), vec_ty);
+    }
+
+    /// D126 单一真源护栏: `store_pointee_ty` 决定经地址 `Store` 重建出的
+    /// `Expr::Deref{ty}` 的**点类型本体** —— 后端据它选 store 宽度。
+    ///
+    /// 旧实现把 `Struct`/`Union` pointee 一律降 `Void` → 后端回退固定 8 字节,
+    /// 于是 C++ 解引用赋值 `*dp = *sp` 对 >8 静默欠拷 (libcpp 的
+    /// charset/directives/files/macro 经此拷 16/80 字节聚合)。**错法不报错**,
+    /// 端到端门禁会全绿而掩盖, 故必须由本纯函数单测钉住「保型 vs 降 Void」。
+    /// **注**: 本函数只看类型**形态**、与具体字节尺寸无关 (尺寸属后端 dispatch 层),
+    /// 故本单测只钉这一条路由判据; 尺寸维 (3/5/6/7 奇尺寸仍越界) 是 §0.3 D136 的牙。
+    ///   • `Struct`/`Union` → 原样保留;
+    ///   • `Array` → 仍 `Void` (数组不可按地址整体赋值, 维持旧行为);
+    ///   • `void` → 仍 `Void`; 标量 → 原样; 非指针 addr → 兜底 `Void`。
+    #[test]
+    fn d126_store_pointee_ty_keeps_aggregate_drops_array_and_void() {
+        let ptr = |t: Type| Expr::Ident {
+            name: crate::ast::Ident {
+                name: "p".into(),
+                span: Span::point("t.cpp", 1, 1),
+            },
+            span: Span::point("t.cpp", 1, 1),
+            ty: Type::Ptr(Box::new(QualType::new(t))),
+        };
+        // `store_pointee_ty` 对聚合只看 `Struct`/`Union` 形态 (第三元组是对齐、非尺寸),
+        // 故下面两枚空字段 struct 只为钉住「任意 struct 都保型」这一条, 不代表字节宽度。
+        let no_fields = std::sync::Arc::new(Vec::<crate::ast::Field>::new());
+        let struct_a = Type::Struct("S_a".into(), no_fields.clone(), 4, false);
+        assert_eq!(
+            store_pointee_ty(&ptr(struct_a.clone())),
+            struct_a,
+            "struct pointee 必须原样保留 (旧实现降 Void)"
+        );
+        let struct_b = Type::Struct("S_b".into(), no_fields.clone(), 16, false);
+        assert_eq!(
+            store_pointee_ty(&ptr(struct_b.clone())),
+            struct_b,
+            "另一枚 struct 同样保型 (判据与实例无关)"
+        );
+        let uni = Type::Union("U".into(), no_fields, 8, false);
+        assert_eq!(store_pointee_ty(&ptr(uni.clone())), uni, "union 同 struct 保型");
+        // 数组 pointee 仍降 Void (不可按地址整体赋值)。
+        let arr = Type::Array(Box::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(4));
+        assert_eq!(store_pointee_ty(&ptr(arr)), Type::Void, "数组 pointee 不得保型");
+        // void 仍 Void (本就无宽度)。
+        assert_eq!(store_pointee_ty(&ptr(Type::Void)), Type::Void);
+        // 标量原样 (非本次改动、护栏: 海量 `*p = v` 标量存储不受影响)。
+        assert_eq!(store_pointee_ty(&ptr(Type::Int)), Type::Int);
+        // 非指针 addr 兜底 Void。
+        assert_eq!(store_pointee_ty(&ident_of(Type::Int)), Type::Void);
+    }
+
+    /// 反向护栏: 逻辑非与按位取反的结果不得继承浮点操作数类型。
+    ///
+    /// [expr.unary.op] / C11 6.5.13: `!d` 的结果是 `int` 0/1。把它标成浮点会
+    /// 把本站防的缺陷镜像到另一个运算上 (消费端反向多插一次 cvtsd2si, 用
+    /// 残留的整数寄存器内容盖掉已算好的 0/1) —— 与 [`infer_binop_type`] 里
+    /// 「关系运算必须保持 `Int`」是同一条教训的两个方向。
+    #[test]
+    fn unary_logical_not_and_bitnot_on_float_stay_int() {
+        let d = ident_of(Type::Double);
+        assert_eq!(infer_unary_result_type(&UnOp::Not, &d), Type::Int);
+        assert_eq!(infer_unary_result_type(&UnOp::BitNot, &d), Type::Int);
+    }
+
+    /// 钉住两个重建调用点本身 (`inst_to_expr` 与条件折叠路径共用同一推导)。
+    /// 单测助手只能证明谓词, 本条证明谓词真的接进了重建。
+    #[test]
+    fn rebuild_unary_inst_keeps_float_result_type() {
+        let env = HashMap::new();
+        let f = Function::new("f".into(), Type::Int, Span::point("t.cpp", 1, 1));
+        let neg = inst_to_expr(
+            &InstKind::Un {
+                op: UnOp::Neg,
+                e: Operand::Float(crate::ast::FloatConst::F64(0.5), Type::Double),
+            },
+            &env,
+            &f,
+        );
+        match neg {
+            Expr::Unary { op, ty, .. } => {
+                assert_eq!(op, UnOp::Neg);
+                assert_eq!(
+                    ty,
+                    Type::Double,
+                    "取负结果被标成 Int 会多插 cvtsi2sd 盖掉 %xmm0 里的值"
+                );
+            },
+            other => panic!("expected Expr::Unary, got {other:?}"),
+        }
+        // 同一调用点的逻辑非必须保持 Int。
+        let lnot = inst_to_expr(
+            &InstKind::Un {
+                op: UnOp::Not,
+                e: Operand::Float(crate::ast::FloatConst::F64(0.0), Type::Double),
+            },
+            &env,
+            &f,
+        );
+        if let Expr::Unary { ty, .. } = lnot {
+            assert_eq!(ty, Type::Int, "逻辑非的结果类型必须是 int 0/1");
+        } else {
+            panic!("expected Expr::Unary, got {lnot:?}");
+        }
+    }
+
+    // --- D88b: 循环条件的「指令前缀折叠」 (纯函数直测) ---
+
+    fn d88_ident(name: &str, ty: Type, span: &Span) -> Expr {
+        Expr::Ident {
+            name: crate::ast::Ident {
+                name: name.to_string(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty,
+        }
+    }
+
+    /// 一个赋值表达式语句 (`base = <rhs>`), 与 `inst_to_stmt_expr` 对物化定义发射的形状一致。
+    fn d88_assign(base: &str, span: &Span) -> Expr {
+        Expr::Assign {
+            op: crate::ast::BinOp::Add,
+            l: Box::new(d88_ident(base, Type::Int, span)),
+            r: Box::new(Expr::Int {
+                v: 1,
+                span: span.clone(),
+                ty: Type::Int,
+            }),
+            span: span.clone(),
+            ty: Type::Int,
+        }
+    }
+
+    /// 取一个表达式的「叶子名」: 赋值取左侧, 标识符取自身, 其余给 `?`。
+    fn d88_leaf(x: &Expr) -> String {
+        match x {
+            Expr::Assign { l, .. } => match l.as_ref() {
+                Expr::Ident { name, .. } => name.name.clone(),
+                _ => "?".to_string(),
+            },
+            Expr::Ident { name, .. } => name.name.clone(),
+            _ => "?".to_string(),
+        }
+    }
+
+    /// 把 `Expr::Comma` 的左链摊平成「求值顺序」的名字序列, 末项是条件的叶子。
+    fn d88_comma_shape(e: &Expr) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Comma { l, r, .. } => {
+                    out.push(d88_leaf(l));
+                    cur = r;
+                },
+                other => {
+                    out.push(d88_leaf(other));
+                    break;
+                },
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn d88_fold_cond_prefix_keeps_prefix_order_and_condition_value() {
+        let span = Span::point("t.cpp", 1, 1);
+        let cond = d88_ident("cmp", Type::Bool, &span);
+        let folded = fold_cond_prefix(
+            vec![
+                d88_assign("dcc_t1_incdec_cap", &span),
+                d88_assign("j", &span),
+            ],
+            cond,
+            &span,
+        );
+        // 前缀必须按指令序排在前面 (自增与比较谁先就是这条, 倒了就是静默错值),
+        // 条件的叶子排在最后 (它就是整个逗号表达式的值)。
+        assert_eq!(
+            d88_comma_shape(&folded),
+            vec![
+                "dcc_t1_incdec_cap".to_string(),
+                "j".to_string(),
+                "cmp".to_string()
+            ]
+        );
+        // 值归属: 整个表达式的类型是**条件**的类型 (Bool), 不是最后一个前缀赋值
+        // 的类型 (Int) —— 弄错就是把循环条件当成另一个值。
+        assert_eq!(folded.ty(), Type::Bool);
+    }
+
+    #[test]
+    fn d88_fold_cond_prefix_without_prefix_is_the_condition_verbatim() {
+        // 普通的 `while (i < 3)`: 头块指令全被内联, 前缀为空 -> 必须原样返回条件,
+        // 不多包一层 Comma (那会改动既有发射形状)。
+        let span = Span::point("t.cpp", 1, 1);
+        let cond = d88_ident("cmp", Type::Bool, &span);
+        let folded = fold_cond_prefix(vec![], cond, &span);
+        assert!(matches!(folded, Expr::Ident { .. }), "空前缀不应产生 Comma: {folded:?}");
     }
 }
