@@ -5163,12 +5163,11 @@ mod tests {
         }];
         assert_eq!(
             substitute_type(&qt, &params, &args_tpl),
-            MangleType::TplMember {
-                name: "vector".to_string(),
-                args: vec![MangleType::Int],
-                member: "value_type".to_string(),
-                member_args: Vec::new(),
-            }
+            MangleType::tpl_member(
+                "vector",
+                vec![MangleType::Int],
+                crate::cpp::mangle::TplSegment::new("value_type"),
+            )
         );
         // 首段**不是**形参 (namespace 限定) 时不得动它。
         let q_ns = MangleType::Class("std::string".to_string());
@@ -6643,12 +6642,11 @@ mod g14_tests {
             bases: vec![],
             member_access: vec![],
             members: vec![CppDecl::Typedef {
-                target: MangleType::TplMember {
-                    name: "_Iterator".to_string(),
-                    args: vec![],
-                    member: "difference_type".to_string(),
-                    member_args: Vec::new(),
-                },
+                target: MangleType::tpl_member(
+                    "_Iterator",
+                    vec![],
+                    crate::cpp::mangle::TplSegment::new("difference_type"),
+                ),
                 name: "difference_type".to_string(),
             }],
         });
@@ -6686,14 +6684,10 @@ mod g14_tests {
                     if let CppDecl::Typedef { target, .. } = member {
                         // The target should still be TplMember pattern (text substitution doesn't fully resolve)
                         match target {
-                            MangleType::TplMember {
-                                name: _name,
-                                member,
-                                ..
-                            } => {
+                            MangleType::TplMember { name: _name, tail, .. } => {
                                 // Name stays as template param name (_Iterator), but type args would be substituted
                                 // For this test, we just verify it's still a TplMember after instantiation
-                                assert_eq!(member, "difference_type");
+                                assert_eq!(tail.last().map(|s| s.name.as_str()), Some("difference_type"));
                             },
                             _ => panic!("Expected TplMember after instantiation, got {:?}", target),
                         }

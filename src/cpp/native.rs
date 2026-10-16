@@ -8921,8 +8921,7 @@ template<typename T> struct is_pointer : false_type {};
 template<typename T> struct is_pointer<T*> : true_type {};
 template<typename T, typename U> struct is_same : false_type {};
 template<typename T> struct is_same<T,T> : true_type {};
-template<bool B, typename T = void> struct enable_if {};
-template<typename T> struct enable_if<true, T> { typedef T type; };
+template<bool B, typename T = void> struct enable_if {};template<typename T> struct enable_if<true, T> { typedef T type; };
 ";
 
     #[test]
@@ -8930,19 +8929,9 @@ template<typename T> struct enable_if<true, T> { typedef T type; };
         // [temp.arg.nontype]: `is_pointer<int*>::value` 是继承来的常量, 必须折成
         // NonType(1); 非指针实例则沿基类链拿到 0。
         let reg = registry_of(TRAITS_SRC);
-        let args = vec![MangleType::TplMember {
-            name: "is_pointer".to_string(),
-            args: vec![MangleType::ptr(Box::new(MangleType::Int))],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        }];
+        let args = vec![MangleType::tpl_member("is_pointer", vec![MangleType::ptr(Box::new(MangleType::Int))], crate::cpp::mangle::TplSegment::new("value"))];
         assert_eq!(reg.fold_args(&args), vec![MangleType::NonType(1)]);
-        let args_np = vec![MangleType::TplMember {
-            name: "is_pointer".to_string(),
-            args: vec![MangleType::Int],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        }];
+        let args_np = vec![MangleType::tpl_member("is_pointer", vec![MangleType::Int], crate::cpp::mangle::TplSegment::new("value"))];
         assert_eq!(reg.fold_args(&args_np), vec![MangleType::NonType(0)]);
     }
 
@@ -8968,27 +8957,12 @@ template<typename T> struct is_pointer : false_type {};
 template<typename T> struct is_pointer<T*> : true_type {};
 ",
         );
-        let ptr = MangleType::TplMember {
-            name: "is_pointer".to_string(),
-            args: vec![MangleType::ptr(Box::new(MangleType::Int))],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
+        let ptr = MangleType::tpl_member("is_pointer", vec![MangleType::ptr(Box::new(MangleType::Int))], crate::cpp::mangle::TplSegment::new("value"));
         assert_eq!(reg.fold_constant(&ptr), MangleType::NonType(1));
-        let nonptr = MangleType::TplMember {
-            name: "is_pointer".to_string(),
-            args: vec![MangleType::Int],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
+        let nonptr = MangleType::tpl_member("is_pointer", vec![MangleType::Int], crate::cpp::mangle::TplSegment::new("value"));
         assert_eq!(reg.fold_constant(&nonptr), MangleType::NonType(0));
         // 直接取别名指向的实例常量: `integral_constant<int, 42>::value`
-        let ic = MangleType::TplMember {
-            name: "integral_constant".to_string(),
-            args: vec![MangleType::Int, MangleType::NonType(42)],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
+        let ic = MangleType::tpl_member("integral_constant", vec![MangleType::Int, MangleType::NonType(42)], crate::cpp::mangle::TplSegment::new("value"));
         assert_eq!(reg.fold_constant(&ic), MangleType::NonType(42));
     }
 
@@ -8997,15 +8971,10 @@ template<typename T> struct is_pointer<T*> : true_type {};
         // `X<Args>::type` 是**类型**而不是值: 不能被当成常量折掉 (否则 enable_if
         // 的别名展开就失去了目标类型)。
         let reg = registry_of(TRAITS_SRC);
-        let args = vec![MangleType::TplMember {
-            name: "enable_if".to_string(),
-            args: vec![MangleType::NonType(1), MangleType::Int],
-            member: "type".to_string(),
-            member_args: Vec::new(),
-        }];
+        let args = vec![MangleType::tpl_member("enable_if", vec![MangleType::NonType(1), MangleType::Int], crate::cpp::mangle::TplSegment::new("type"))];
         let folded = reg.fold_args(&args);
         assert!(
-            matches!(&folded[0], MangleType::TplMember { member, .. } if member == "type"),
+            matches!(&folded[0], MangleType::TplMember { tail, .. } if tail.last().map(|s| s.name.as_str()) == Some("type")),
             "typedef 成员被误折成常量: {folded:?}"
         );
     }
@@ -9016,29 +8985,12 @@ template<typename T> struct is_pointer<T*> : true_type {};
         // `is_same<int,int>::value || is_same<int,long>::value` -> 1。
         let reg = registry_of(TRAITS_SRC);
         use crate::cpp::mangle::NtOp;
-        let is_ptr = |arg: MangleType| MangleType::TplMember {
-            name: "is_pointer".to_string(),
-            args: vec![arg],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
-        let neg = vec![MangleType::NtExpr(
-            NtOp::LNot,
+        let is_ptr = |arg: MangleType| MangleType::tpl_member("is_pointer", vec![arg], crate::cpp::mangle::TplSegment::new("value"));
+        let neg = vec![MangleType::NtExpr(            NtOp::LNot,
             vec![is_ptr(MangleType::ptr(Box::new(MangleType::Int)))],
         )];
         assert_eq!(reg.fold_args(&neg), vec![MangleType::NonType(0)]);
-        let same_ii = MangleType::TplMember {
-            name: "is_same".to_string(),
-            args: vec![MangleType::Int, MangleType::Int],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
-        let same_il = MangleType::TplMember {
-            name: "is_same".to_string(),
-            args: vec![MangleType::Int, MangleType::Long],
-            member: "value".to_string(),
-            member_args: Vec::new(),
-        };
+        let same_ii = MangleType::tpl_member("is_same".to_string(), vec![MangleType::Int, MangleType::Int], crate::cpp::mangle::TplSegment::new("value".to_string()));        let same_il = MangleType::tpl_member("is_same".to_string(), vec![MangleType::Int, MangleType::Long], crate::cpp::mangle::TplSegment::new("value".to_string()));
         let either = vec![MangleType::NtExpr(NtOp::Lor, vec![same_ii, same_il])];
         assert_eq!(reg.fold_args(&either), vec![MangleType::NonType(1)]);
     }
@@ -9049,12 +9001,7 @@ template<typename T> struct is_pointer<T*> : true_type {};
         // 命中偏特化 `enable_if<true, T>` 并拿到 `typedef int type`。
         let mut reg = registry_of(TRAITS_SRC);
         let args = vec![
-            MangleType::TplMember {
-                name: "is_pointer".to_string(),
-                args: vec![MangleType::ptr(Box::new(MangleType::Int))],
-                member: "value".to_string(),
-                member_args: Vec::new(),
-            },
+            MangleType::tpl_member("is_pointer".to_string(), vec![MangleType::ptr(Box::new(MangleType::Int))], crate::cpp::mangle::TplSegment::new("value".to_string())),
             MangleType::Int,
         ];
         let inst = reg.instantiate_class("enable_if", &args).expect("实例化");
@@ -9064,8 +9011,7 @@ template<typename T> struct is_pointer<T*> : true_type {};
         assert_eq!(c.name, "__dcc_template_enable_if_n1_int");
         // 未折叠的实参表也必须得到同一个实例 (折叠是入口的必做步骤)
         assert_eq!(reg.instance_typedef("enable_if", &args, "type", &[]), Some(MangleType::Int));
-        assert_eq!(
-            reg.instance_class_name("enable_if", &args),
+        assert_eq!(            reg.instance_class_name("enable_if", &args),
             Some("__dcc_template_enable_if_n1_int".to_string())
         );
     }
