@@ -18,6 +18,82 @@ use crate::codegen::x86_64::{Codegen, GlobalVar, PendingCodeRel};
 use std::collections::HashMap;
 
 impl Codegen {
+    /// 本 TU 里**真正被引用**的符号名集合 (原始名 + `__asm__` 解析后的名字都在里面)。
+    ///
+    /// 第一性原理: `.symtab` 里的 `SHN_UNDEF` 条目代表「本 TU 有一条重定位指向它」,
+    /// 而不是「本 TU 的某个头文件里声明过它」。声明 (declaration) 不产生引用 ——
+    /// 宿主 gcc 编 `fopen.c` 只发 4 条 UND (`fopen/fread/fclose/printf`), 而 dcc 按
+    /// `prog.decls` 遍历发射手写替身头里 **每一个** 无体函数声明, 同一份源码
+    /// `readelf --syms` 是 95 vs 9 条。后果是链式反应:
+    ///   1. 内置链接器 (`src/link/resolve.rs`) 按 symtab 而非重定位收集未定义引用,
+    ///      于是 `dcc -pie foo.c` 对 80 多个从未调用的 libc 函数报 E0302;
+    ///   2. 一旦改成「按 DSO 生成导入表」, 这些假引用会变成 80 多个 JUMP_SLOT 槽 +
+    ///      无用的 DT_NEEDED, 产物虚胖且把真正的「没链上」信号淹掉。
+    /// 引用侧的事实全都在 `pending_*` 重定位清单里 (它们就是 Phase 3 要发的 rela),
+    /// 所以这里逐项收集; 宁可多留不可漏留 —— 漏掉的后果是 Phase 3 查不到符号索引。
+    pub(crate) fn referenced_symbol_names(&self) -> std::collections::HashSet<String> {
+        let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut insert = |name: &str| {
+            if name.is_empty() {
+                return;
+            }
+            set.insert(name.to_string());
+            // asm label 解析后的名字也要算进来: 引用侧写的是解析后的名字,
+            // 而声明表里遍历到的是 C 名 (或反之)。
+            if let Some(resolved) = self.asm_label_map.get(name) {
+                if !resolved.is_empty() {
+                    set.insert(resolved.clone());
+                }
+            }
+        };
+        for (_, name) in &self.pending_func_rels {
+            insert(name);
+        }
+        for rel in &self.pending_code_rels {
+            insert(&rel.symbol);
+        }
+        for (_, name, _) in &self.pending_func_addr_rels {
+            insert(name);
+        }
+        for (_, name) in &self.pending_data_rels {
+            insert(name);
+        }
+        for (_, name) in &self.pending_sib_data_rels {
+            insert(name);
+        }
+        for (_, name) in &self.pending_tls_rels {
+            insert(name);
+        }
+        for (_, name) in &self.label_addr_refs {
+            insert(name);
+        }
+        for (_, name, _, _, _) in &self.pending_data64_rels {
+            insert(name);
+        }
+        for (_, name, _, _) in &self.pending_rodata_rels {
+            insert(name);
+        }
+        for (_, a, b, _) in &self.pending_label_diff_rels {
+            insert(a);
+            insert(b);
+        }
+        for (_, name) in &self.pending_debug_info_relocs {
+            insert(name);
+        }
+        for rel in &self.pending_custom_sec_rels {
+            insert(&rel.symbol);
+        }
+        for (_, name) in &self.eh_lsda_relocs {
+            insert(name);
+        }
+        // 已经在符号表里有定义的符号 (函数/标签) 永远是「有引用」的: 它们的条目
+        // 不靠UND 机制, 但下面过滤只作用于 SHN_UNDEF 分支, 这里再加一道保险。
+        for name in self.labels.keys() {
+            insert(name);
+        }
+        set
+    }
+
     /// Phase 2: 收集所有符号 (正确顺序: STN_UNDEF → LOCAL → GLOBAL)
     /// 先收集到临时 vec, 然后排序构建最终 symtab
     pub(crate) fn collect_rel_symbols(
@@ -27,6 +103,8 @@ impl Codegen {
     ) {
         let mut local_syms: Vec<ElfSym> = vec![];
         let mut global_syms: Vec<ElfSym> = vec![];
+        // 「谁真的被引用」的判据, 见 `referenced_symbol_names`。
+        let referenced = self.referenced_symbol_names();
 
         // 全局变量符号（extern 声明 + 同 TU 定义会重复出现在 prog.decls）
         let mut emitted_var_syms: std::collections::HashSet<String> =
@@ -78,6 +156,17 @@ impl Codegen {
                         },
                     )
                 };
+                // **仅对本 TU 没有分配存储的 extern 数据引用 (UND) 做引用过滤**:
+                // 声明了 `extern FILE *stderr;` 却从不读它, 不该在 .symtab 里留 U 条目。
+                // 有定义的变量一律保留条目 (跨 TU/调试信息要按名字找它)。
+                if section == SHN_UNDEF {
+                    let resolved = self.resolve_asm_label(&v.name.name);
+                    if !referenced.contains(v.name.name.as_str())
+                        && !referenced.contains(resolved)
+                    {
+                        continue;
+                    }
+                }
                 let sym = ElfSym {
                     name: self.resolve_asm_label(&v.name.name).to_string(),
                     section,
@@ -166,6 +255,14 @@ impl Codegen {
                     let has_c = func_has_definition(&f.name.name);
                     let has_resolved = func_has_definition(&resolved);
                     if has_c || has_resolved {
+                        continue;
+                    }
+                    // **引用过滤 (D213)**: 无体声明只在「本 TU 确实有重定位指向它」时
+                    // 才发 SHN_UNDEF 条目。替身头里几百个从未调用的 libc 原型过去统统
+                    // 变成 U 条目, 内置链接器按 symtab 收集未定义引用, 于是把 80 多个
+                    // 假引用当 error (E0302), 「dcc 自己链」这条路径永远过不去。
+                    if !referenced.contains(f.name.name.as_str()) && !referenced.contains(&resolved)
+                    {
                         continue;
                     }
                     if !emitted_func_syms.insert(f.name.name.clone()) {
