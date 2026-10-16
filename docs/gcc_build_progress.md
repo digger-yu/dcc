@@ -719,6 +719,48 @@ D190（跨 TU 全局静默零值）是否本就是同一个病根。我自己早
 lane 的 5 个缺失函数外无其他错误), 但 **`cargo test` 全量回归在 D206 之后还没跑过** ——
 arity-expert 的 3310/2 基线不能当作当前树的数字。
 
+## 22:56 实测块 (D212/D213/D214 + ELF 引用修复, 协调者亲测)
+
+HEAD 序列: `93e406c` D212 → `a631d52` D213 → `5ac2509`/`424b5a2` D214 → `baf9bb4` ELF 引用。
+当前二进制 `target/release/dcc` md5 **d48859e5** (22:55)。
+
+**今天第一次拿到可复现的全量回归基线**: `cargo test --release --lib -- --test-threads=1`
+= **2233 passed / 2 failed** (残留两条: `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`、
+`ssa_gvn::tests::gvn_reuses_prior_add`)。台账此前引用的 3310/2 口径已经不适用 ——
+`mod tests` 在 D212 之后根本编不过 (26 个 E0559: 测试还在按 `TplMember{member, member_args}`
+的扁平三槽构造), 是我这轮把 12 处字面量与 1 处 pattern 迁到 `tpl_member(...) + TplSegment` 才恢复的。
+**教训已落地为流程**: 没有可运行的回归套件时, fixture 电池给不出「无回归」这句话。
+
+D214 的**自我纠正**值得单独记: 第一版在 decl-specifier 循环里无条件调用
+`skip_attribute_specifier_seq`, 而那个函数的判据是「IDENT 紧跟 LPAREN」—— 任意
+`ident (args)` 都命中, 于是把 D68 护栏要求**必须留硬错**的声明静默收成 FreeFn。
+fixture 电池 18/18 全绿, 完全看不出这个回归; 是 `cargo test` 的
+`d68_non_attribute_ident_call_is_not_eaten` 把它抓出来的。改成只认 `__attribute__` / `[[`
+之后 2233/2 且 `/tmp/t36.cpp` 仍然通过。
+
+墙的位置 (逐层推进, 每层都有 A/B 证据):
+- D213 (`a631d52`): `poly_coeff_traits<C>::template init_cast<Cs>::type` 的**消歧关键字**
+  在取 token 边界归一 → generator 里那条 `unknown class 'wi::int_traits<wi :: hwi_with_prec>'`
+  式的外层头 Opaque 从 25 例清零。
+- D214 (`424b5a2`): `inline __attribute__((always_inline)) opt_mode<T>::opt_mode (...)`
+  (`gcc/machmode.h`, GCC 头里这个模式重复数百次) 之前不进 D11 类外成员分流, 整条构造器
+  定义降级 Opaque。A/B: `/tmp/t36.cpp` 失败 vs `/tmp/t37.cpp` (只删这个属性) 通过。
+- 下一个首错已定位成**类型表示缺口**, 不是解析小修: `machmode.h` 的
+  `template<typename T, T *(T::*Next) () const> class list_iterator` —— 指针成员函数作
+  非类型模板参数。最小 g++-干净复现 `/tmp/t38.cpp`。`MangleType` 今天**完全没有**
+  「指向成员的指针」这一族, 所以这是一次表示层改动 (编码/尺寸/`->*` 取值), 不是补丁。
+- ELF: 引用驱动的 `SHN_UNDEF` 发射 (同一 `und.c`: gcc 2 条 / 修前 **152** 条 / 修后 3 条)。
+  这直接改变内置链接器的判定面 (以前对 80 多个从未调用的 libc 函数报 E0302)。
+
+仍然开着的、别再自欺的点:
+- `dcc` 直出可执行文件仍是**设计边界** (`ET_EXEC mode cannot resolve external symbols`,
+  hint 让宿主 cc 链接), 不是我今天能"修掉"的 bug; 所有端到端证据都按 `dcc -c` + 宿主链接 +
+  `dccpp_runtime.o` 的口径给 (例: `/tmp/rf1.cpp` 编链跑 19 == g++ 19)。
+- `std::string` 替身 `s = s + "abc"` 直接段错误 (`/tmp/sf2.cpp`, 与 range-for 无关, g++=3/dcc=segv)。
+- range-for 的数组形态今天**宁可硬错**也不发死循环 (`/tmp/rf3.cpp`, task #24)。
+- 我写脚本批量改测试字面量时把 `template.rs` 的注释边界吃掉了两处, 靠 `git checkout --`
+  回退到已提交状态再手工改 —— 批量正则改生产代码这件事, 没有逐处 diff 复核就不该做。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
