@@ -13295,6 +13295,24 @@ impl<'a> CppParser<'a> {
                 constexpr_spec = Some(cs);
                 self.bump();
             } else {
+                // D214: [dcl.dcl]/1 —— attribute-specifier-seq **是** decl-specifier-seq
+                // 的一部分。`inline __attribute__((always_inline))` 写在类外构造器定义的
+                // 限定名之前时 (`gcc/machmode.h` 的 `opt_mode<T>::opt_mode`, GCC 头文件里
+                // 这个模式出现数百次), 旧循环不认识属性就 `break`, 于是下面的 D11 分流
+                // `take_out_of_class_template_member_qualifier` 第一眼看到的是
+                // `__attribute__` 而不是 template-id, 整条 out-of-class 构造器定义降级成
+                // `CppDecl::Opaque`, 负载只剩外层模板头 —— generator 24/26 + gcc/c、gcc/cp
+                // 全部首错就是它。A/B 实测: 同一程序删掉这个 `__attribute__` 立刻通过
+                // (`/tmp/t36.cpp` 失败 vs `/tmp/t37.cpp` 通过)。
+                //
+                // `skip_attribute_specifier_seq` 自带「不是属性就什么都不做」的判定,
+                // 因此这里只在**真的消费了 token** 时才继续循环, 否则照旧 break:
+                // 循环的其余行为逐字不变 (零回归论证与 D54/M54 同形)。
+                let before = format!("{:?}", self.peek);
+                self.skip_attribute_specifier_seq();
+                if format!("{:?}", self.peek) != before {
+                    continue;
+                }
                 break;
             }
         }
