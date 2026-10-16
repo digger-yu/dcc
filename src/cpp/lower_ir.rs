@@ -15,7 +15,10 @@ use crate::ast::{BinOp, FloatConst, QualType, QualifierFlags, Type, UnOp};
 use crate::cpp::abi_layout::{BaseLayout, ClassAbi, DtorStep, ThisAdjust, VTableComponent};
 use crate::cpp::hir::*;
 use crate::cpp::runtime::CxxRuntimeSymbol;
-use crate::cpp::sema::{Access, ClassId, CxxSymbol, CxxSymbolKind, CxxType, SymbolId};
+use crate::cpp::sema::{
+    fixed_param_count, params_end_with_ellipsis, Access, ClassId, CxxSymbol, CxxSymbolKind,
+    CxxType, SymbolId,
+};
 use crate::diagnostics::Span;
 use crate::ssa::{BasicBlock, Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator};
 
@@ -554,7 +557,13 @@ pub fn overload_signature(symbols: &[CxxSymbol], params: &[CxxType], is_const: b
 fn type_sig(symbols: &[CxxSymbol], ty: &CxxType) -> String {
     match ty {
         CxxType::Void => "v".to_string(),
+        // 变参的 `...` 在 Itanium 里有自己的码 (`z`)。旧实现把它当 `Void`
+        // 形参写成 `v`, 于是 `f(void)` 与 `f(...)` 的签名短码相同; 与 D64
+        // (`char` 与 `signed char` 同名) 是同一种病: 类型身份在名字里丢了。
+        CxxType::Ellipsis => "z".to_string(),
         CxxType::Bool => "b".to_string(),
+        CxxType::Complex(inner) => format!("C{}", type_sig(symbols, inner)),
+        CxxType::Wchar => "w".to_string(),
         CxxType::Integer { bits, signed } => match (bits, signed) {
             (8, true) => "c".to_string(),
             (8, false) => "h".to_string(),
@@ -574,9 +583,19 @@ fn type_sig(symbols: &[CxxSymbol], ty: &CxxType) -> String {
             80 | 128 => "e".to_string(),
             _ => format!("F{bits}"),
         },
-        CxxType::Pointer(inner) => format!("P{}", type_sig(symbols, inner)),
-        CxxType::LValueRef(inner) => format!("R{}", type_sig(symbols, inner)),
-        CxxType::RValueRef(inner) => format!("O{}", type_sig(symbols, inner)),
+        // D87: 指针/引用层的所指 cv 是参数类型身份的一部分, 必须进短码 ——
+        // 只差首参所指 `const` 的两个重载过去修饰出同一个链接名, 两个定义在
+        // 链接期被当成重复定义 (与选错支同根)。取码走 `CvBits::sig_suffix`,
+        // 与 Itanium 编码共用同一个真源。
+        CxxType::Pointer { to_cv, to: inner } => {
+            format!("P{}{}", to_cv.sig_suffix(), type_sig(symbols, inner))
+        },
+        CxxType::LValueRef { to_cv, to: inner } => {
+            format!("R{}{}", to_cv.sig_suffix(), type_sig(symbols, inner))
+        },
+        CxxType::RValueRef { to_cv, to: inner } => {
+            format!("O{}{}", to_cv.sig_suffix(), type_sig(symbols, inner))
+        },
         CxxType::Array(inner, len) => {
             format!("A{}{}", len.unwrap_or(0), type_sig(symbols, inner))
         },
@@ -644,6 +663,15 @@ pub struct IrLowerer<'a> {
     pub symbols: &'a [CxxSymbol],
     /// ABI 描述符表（class_id → ClassAbi）
     pub abis: HashMap<ClassId, ClassAbi>,
+    /// D97 配套: `ClassId → 已完成的完整 ast::Type 展开` 缓存。
+    /// `lower_class_type` 的循环守卫只断开「正在展开中的回边」, 对 DAG 共享
+    /// 节点 (同一类被多处指针/内嵌引用) 没有记忆: libcpp 的高互连类型图按
+    /// 路径重展开呈指数爆炸 (实测 `macro.cc` 一个 10 行前缀增量 +14s, RSS 到
+    /// 5.6GB)。展开结果只取决于 ClassId (布局单一真源在 `abis`/符号表),
+    /// 故按实例缓存不改变任何输出形状, 只把重算变为共享 (缓存生命周期 =
+    /// 一次编译, 随 `IrLowerer` 实例创建/丢弃, 不跨 TU 复用 ClassId)。
+    /// 只缓存「非回边的完整展开」; 占位回边仍即时返回不入库。
+    class_type_cache: std::cell::RefCell<HashMap<usize, crate::ast::Type>>,
     /// 输出
     pub output: LowerIrOutput,
 }
@@ -654,6 +682,7 @@ impl<'a> IrLowerer<'a> {
             hir,
             symbols,
             abis: HashMap::new(),
+            class_type_cache: std::cell::RefCell::new(HashMap::new()),
             output: LowerIrOutput::default(),
         }
     }
@@ -1027,7 +1056,20 @@ impl<'a> IrLowerer<'a> {
     pub fn lower_type(&self, ty: &CxxType) -> Result<Type, LowerIrError> {
         match ty {
             CxxType::Void => Ok(Type::Void),
+            // `...` 伪形参不是值类型。旧实现里它就是一条 `CxxType::Void`, 降到
+            // `Type::Void`; 保持逐字一致, 以免在「遍历全部形参做降级」的路径上
+            // 把今天能编过的变参函数定义变成新的报错点。真正消费形参的一侧必须
+            // 先用 [`crate::cpp::sema::fixed_param_count`] 排除它。
+            CxxType::Ellipsis => Ok(Type::Void),
             CxxType::Bool => Ok(Type::Bool),
+            // `_Complex T` 直接接 C 侧已有的复数类型 (其 size/对齐/寄存器类
+            // 分派与 va_arg 复数物化带都已在那边实现)。
+            CxxType::Complex(inner) => {
+                Ok(Type::Complex(Box::new(QualType::new(self.lower_type(inner)?))))
+            },
+            // 后端没有独立的 wchar_t 类型: x86-64 SysV 下它的 size/align/寄存器类
+            // 全部等同 int, 类型身份只存在于 C++ 侧 (重载决议), 到 IR 这层降级。
+            CxxType::Wchar => Ok(Type::Int),
             CxxType::Integer { bits, signed } => self.lower_int_type(*bits, *signed),
             CxxType::Float { bits } => match bits {
                 32 => Ok(Type::Float),
@@ -1041,11 +1083,11 @@ impl<'a> IrLowerer<'a> {
                 80 => Ok(Type::LongDouble),
                 _ => Err(LowerIrError::Unsupported(format!("float with {} bits", bits))),
             },
-            CxxType::Pointer(inner) => {
+            CxxType::Pointer { to: inner, .. } => {
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
             },
-            CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => {
+            CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. } => {
                 // ABI 降级：引用 → 指针
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
@@ -1098,6 +1140,70 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
+    /// `sizeof(T)` 的**尺寸真源** ([expr.sizeof]/1: 结果是字节数, 类型为 `size_t`)。
+    ///
+    /// WHY class 不走 `lower_type` + `type_size`: `ast::Type` 的 union 尺寸是由
+    /// 字段推出来的「最大字段字节数」, **不含尾部对齐补齐** —— 实测
+    /// `union { char c[9]; long l; }` 布局层与 g++ 都是 16, 从字段推出的是 9
+    /// (`lower_class_type_body` 的尾部占位字段只对 struct 生效)。对象尺寸的单一
+    /// 真源是 [`ClassAbi::size`] (Itanium 布局算出来那位), 这里直接读它。
+    /// 数组层同理显式递归: 元素是 class/union 时 `type_size` 会带上上面那个偏差,
+    /// `sizeof(U[3])` 就少算三份尾部填充。
+    /// 其余类型 (标量/指针/枚举) 仍按 `lower_type` → `type_size`, 与栈槽分配、
+    /// 成员寻址共用同一份降级, 不再立第二张宽度表。
+    pub fn size_of_cxx_type(&self, ty: &CxxType) -> Result<u64, LowerIrError> {
+        match ty {
+            CxxType::Class(id) => {
+                let abi = self.abis.get(id).ok_or_else(|| {
+                    LowerIrError::Internal(format!("ABI for class {} not found", id.0))
+                })?;
+                Ok(abi.size)
+            },
+            CxxType::Array(elem, Some(n)) => {
+                Ok(self.size_of_cxx_type(elem)? * *n as u64)
+            },
+            other => Ok(type_size(&self.lower_type(other)?)),
+        }
+    }
+
+    /// `offsetof(T, f)` 的**偏移真源** ([cmacro]/4 定义 `offsetof` 的结果类型为
+    /// `size_t`, 值是字段在对象里的字节偏移)。
+    ///
+    /// 与 `&obj.f` 的成员寻址**同一条算式** (`class_of_object_type` +
+    /// [`IrLowerer::field_offset_in_class`], 后者只查布局层的展平字段表, 基类
+    /// 字段已在里面): 「链接期初值里写的偏移」与「代码里读的偏移」因此不可能
+    /// 各算一份而漂移 —— 那正是 `scripts/cpp_abi_layout_gcc_diff.sh` 逐条对拍
+    /// 要抓的静默错偏移。
+    pub fn offset_of_class_member(&self, ty: &CxxType, field: &str) -> Result<u64, LowerIrError> {
+        let class_id = class_of_object_type(ty).ok_or_else(|| {
+            LowerIrError::Unsupported("offsetof on non-class type".to_string())
+        })?;
+        self.field_offset_in_class(class_id, field)
+    }
+
+    /// `obj.f` 的**字段类型** (仍是 CxxType, 不降级)。
+    ///
+    /// 字段的归属类由布局层的展平字段表给出 (基类字段记的是**原始 owner**, 见
+    /// [`ClassAbi::flatten_fields`]), 因此继承来的字段也查得到; 类型取符号表里
+    /// 那条字段符号 (`field_cxx_ty`, 与成员载入用的同一真源), 不自己拼。
+    pub fn member_cxx_type(&self, ty: &CxxType, field: &str) -> Option<CxxType> {
+        let class_id = class_of_object_type(ty)?;
+        let owner = self
+            .abis
+            .get(&class_id)?
+            .flatten_fields(&self.abis)
+            .into_iter()
+            .find(|f| f.name == field)
+            .map(|f| f.owner)?;
+        self.field_cxx_ty(owner, field)
+    }
+
+    /// `sizeof(obj.f)` —— 字段类型的尺寸 ([expr.sizeof]/1)。
+    pub fn size_of_class_member(&self, ty: &CxxType, field: &str) -> Option<u64> {
+        let fty = self.member_cxx_type(ty, field)?;
+        self.size_of_cxx_type(&fty).ok()
+    }
+
     fn lower_int_type(&self, bits: u16, signed: bool) -> Result<Type, LowerIrError> {
         match (bits, signed) {
             (8, true) => Ok(Type::SChar),
@@ -1118,13 +1224,61 @@ impl<'a> IrLowerer<'a> {
     }
 
     fn lower_class_type(&self, id: &ClassId, abi: &ClassAbi) -> Result<Type, LowerIrError> {
+        // 循环保护: 指针/引用所指 class 会经 `lower_type` 递归内联展开, 而
+        // 自/互反的指针引用 (链表 `Node *next`、glibc `FILE` ↔ `_IO_marker`) 使
+        // `lower_class_type` ↔ `collect_flattened_fields` 无限互调, 实测直接
+        // 栈溢出崩溃 (`struct Node{struct Node*next;}` 按值实例化即触发)。
+        // 按值循环在 C++ 本就不合法, 因此这条回边**只会经指针到达**: 指针只需
+        // 8 字节地址, 成员偏移由 sema 布局层 (`field_offset_in_class`) 在访问点
+        // 直接查, 不依赖此处内联的字段。故对正在展开中的 class 返回一个**空字段
+        // 占位** (保留 tag 名/union 属性/对齐) 即可断开递归; 首个(非回边)展开仍
+        // 完整内联, 不影响 RTTI/typeinfo 等读取具名 struct 的路径。
+        thread_local! {
+            static LOWERING_CLASSES: std::cell::RefCell<std::collections::HashSet<usize>> =
+                std::cell::RefCell::new(std::collections::HashSet::new());
+        }
         let is_union = is_union_layout(abi);
+
+        // D97 配套: 同一 ClassId 的完整展开只算一次 (见 `class_type_cache` 字段注释)。
+        if let Some(t) = self.class_type_cache.borrow().get(&id.0) {
+            return Ok(t.clone());
+        }
 
         let sym_id = id.as_symbol();
         let sym = self.get_symbol(sym_id)?;
         let name = sym.name.clone();
         let align = abi.align as usize;
 
+        // `insert` 返回 false 表示 id 已在集合中 → 命中循环回边。
+        let already = LOWERING_CLASSES.with(|s| !s.borrow_mut().insert(id.0));
+        if already {
+            let empty = std::sync::Arc::new(Vec::new());
+            return Ok(if is_union {
+                Type::Union(name, empty, align, false)
+            } else {
+                Type::Struct(name, empty, align, false)
+            });
+        }
+
+        let out = self.lower_class_type_body(id, abi, is_union, name, align);
+        LOWERING_CLASSES.with(|s| {
+            s.borrow_mut().remove(&id.0);
+        });
+        // D97 配套: 完整展开成功才入库; 占位回边 (above `already`) 不走这条路。
+        if let Ok(t) = &out {
+            self.class_type_cache.borrow_mut().insert(id.0, t.clone());
+        }
+        out
+    }
+
+    fn lower_class_type_body(
+        &self,
+        id: &ClassId,
+        abi: &ClassAbi,
+        is_union: bool,
+        name: String,
+        align: usize,
+    ) -> Result<Type, LowerIrError> {
         // 收集所有字段（包括从基类继承的，展平到一个 struct 中）
         let mut fields = Vec::new();
         self.collect_flattened_fields(id, abi, 0, &mut fields)?;
@@ -1185,8 +1339,10 @@ impl<'a> IrLowerer<'a> {
                 name: f.name.clone(),
                 ty: field_ty,
                 offset: (base_offset + f.offset) as usize,
-                bit_width: None,
-                bit_offset: 0,
+                // 位域信息必须由布局层带来: C 后端按 `bit_width`/`bit_offset` 做位
+                // 读写与聚合零初始化, 丢了它就等于「布局层按位排, 后端按整字节读」。
+                bit_width: f.bit_width,
+                bit_offset: f.bit_offset,
                 quals: crate::ast::QualifierFlags::NONE,
                 ptr_quals: Vec::new(),
                 field_align: None,
@@ -1287,24 +1443,86 @@ impl<'a> IrLowerer<'a> {
         // 兜底：字段不在符号表中时用 Int（保持旧行为）
         Ok(Type::Int)
     }
+
+    /// 按 (owner class, 字段名) 取字段的 **CxxType** (不做 lowering)。
+    ///
+    /// 与 [`IrLowerer::field_type_by_name`] 同源, 但**没有** `Type::Int` 兜底:
+    /// 查不到就返回 `None`。D23 的就地物化必须按字段的真实类型决定「是不是聚合
+    /// 子对象、怎么写、零值什么形状」, 拿一个猜测的 `Int` 去写聚合字段会比不写更糟。
+    fn field_cxx_ty(&self, class_id: ClassId, name: &str) -> Option<CxxType> {
+        let owner_sym = class_id.as_symbol();
+        for sym in self.symbols {
+            if sym.owner == Some(owner_sym)
+                && sym.name == name
+                && matches!(sym.kind, CxxSymbolKind::Field | CxxSymbolKind::Variable)
+            {
+                return Some(sym.ty.clone());
+            }
+        }
+        None
+    }
 }
 
 /// 具名引用变量 (`int& r = x;` / 形参 `T& p`) 的**所指标量类型**。
 ///
-/// 返回 `Some` 的条件刻意限制在非聚合所指类型: 聚合 (class/数组) 引用已经有
-/// 一套按「地址」使用成员访问的约定 (`deref_object_for_member` 走 arrow 基址),
-/// 在那里插入整聚合载入会回归。见 `lower_expr` / `lower_assign` 的调用点。
+/// 返回 `Some` 的条件刻意限制在非聚合所指类型: 聚合 (class/数组) 引用在**成员访问**
+/// 那一臂走的是「引用的 ABI 表示就是所指对象地址」的约定 (`deref_object_for_member`
+/// 走 arrow 基址), 在那里插入整聚合载入会回归。见 `lower_expr` / `lower_assign` 的调用点。
+///
+/// **但这条排除不等于「聚合引用在值语境也该拿到地址」** —— 恰恰相反, 值语境
+/// ([conv.lval]) 要的是 prvalue 对象本体, 照这条排除放行就是把引用持有的
+/// **地址**当成**值** (D116, 见 [`aggregate_ref_referent`])。两支各管各自的语境,
+/// 聚合所指一律由 [`aggregate_ref_referent`] 补上。
 fn scalar_ref_referent(ty: &CxxType) -> Option<CxxType> {
     match ty {
-        CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => match inner.as_ref() {
-            CxxType::Class(_)
-            | CxxType::Array(..)
-            | CxxType::Function { .. }
-            | CxxType::MemberPointer { .. }
-            | CxxType::Dependent(_)
-            | CxxType::Alias(_)
-            | CxxType::Void => None,
-            other => Some(other.clone()),
+        CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. } => {
+            match inner.as_ref() {
+                CxxType::Class(_)
+                | CxxType::Array(..)
+                | CxxType::Function { .. }
+                | CxxType::MemberPointer { .. }
+                | CxxType::Dependent(_)
+                | CxxType::Alias(_)
+                | CxxType::Void => None,
+                other => Some(other.clone()),
+            }
+        },
+        _ => None,
+    }
+}
+
+/// 具名引用变量 / 返回引用的调用的**聚合所指** (`P& p` / `P&& tmp`) —— D116。
+///
+/// 与 [`scalar_ref_referent`] 是同一张判定表的**互补两支**: 那边管标量所指 (读侧
+/// `ref_rvalue` 已把间接发在 `lower_expr` 里), 这边管聚合所指 —— 聚合引用今天只在
+/// 成员访问 (地址约定) 下被正确支持, 出现在**值位置**时 `lower_expr` 给的就是引用
+/// 存储的那个地址, 于是:
+///   • `P f (const P &o) { return o; }` → 返回**栈地址位** (实测 g++ `5` /
+///     dcc `-1114711096`, objdump 坐实 `mov %rdi,-0x40(%r13); mov -0x40(%r13),%rax`
+///     后再无一次间接, 而同函数写成 `return *p;` 则是 `mov (%rax),%eax` = 正确形状);
+///   • dcc 内置 `<utility>` 的 `template <typename T> T& move (T& x) { return x; }`
+///     正是这个形状 → 一切 `P x = std::move (y);` 按值消费都静默错值 (实测 g++ `37` /
+///     dcc `630663494`), 受害面覆盖整个 C++ 语料, 不止真源树 `hash-table.h:887`。
+///
+/// 只认 `Class` (union 在类型层同样是 `Class` + `ClassAbi::is_union`):
+///   • **数组**所指排除 —— 数组出现在值位置是 array-to-pointer 退化 ([conv.array]),
+///     要的就是那个地址, 补载入反而是错的;
+///   • `Function` / `MemberPointer` / `Dependent` / `Alias` / `Void` 没有可整体载入的
+///     对象本体, 维持既有行为 (口径与 `scalar_ref_referent` 的排除清单对称)。
+///
+/// **隐式依赖 (f9 复审记下一笔)**: 两张表的排除清单都列了 `CxxType::Alias`, 但全仓
+/// **从未构造过** `CxxType::Alias` (`src/cpp/sema.rs:301` 定义它, 其余命中全是匹配分
+/// 支与单测里的合成节点) —— 也就是说 `typedef struct { … } T;`
+/// 今天在类型层已经被直接归约成 `Class`, 这两条 `Alias` 臂是**死护栏**。它们存在的
+/// 意义不是「现在拦住了什么」, 而是「sema 一旦开始保留别名层, 引用降级不能默默走进
+/// 标量/聚合两支的任意一支」。任何一侧删掉 `Alias` 臂或新增会产出 `Alias` 的路径,
+/// 都必须同时重新核对这两张表与 [`ref_expr_product`]。
+fn aggregate_ref_referent(ty: &CxxType) -> Option<CxxType> {
+    match ty {
+        CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. }
+            if matches!(&**inner, CxxType::Class(_)) =>
+        {
+            Some((**inner).clone())
         },
         _ => None,
     }
@@ -1314,14 +1532,383 @@ fn scalar_ref_referent(ty: &CxxType) -> Option<CxxType> {
 fn class_of_object_type(ty: &CxxType) -> Option<ClassId> {
     match ty {
         CxxType::Class(id) => Some(*id),
-        CxxType::Pointer(inner) | CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => {
-            match inner.as_ref() {
-                CxxType::Class(id) => Some(*id),
-                other => class_of_object_type(other),
-            }
+        CxxType::Pointer { to: inner, .. }
+        | CxxType::LValueRef { to: inner, .. }
+        | CxxType::RValueRef { to: inner, .. } => match inner.as_ref() {
+            CxxType::Class(id) => Some(*id),
+            other => class_of_object_type(other),
         },
         _ => None,
     }
+}
+
+/// `deref_base_pointer_value` 的**决策表** (D79)。抽成纯函数是因为这张表决定
+/// 「补几次间接读」: 补多是把指针当地址读、补少是把地址当指针用, 两者都**不报错**,
+/// 只有与 g++ 逐值比对才发现 —— 所以它必须能脱离整条管线单测 (`d79_*`)。
+#[derive(Debug, PartialEq, Eq)]
+enum DerefBaseForm {
+    /// 原样 `lower_expr`: 非引用基数 (普通指针 / 数组 / 已按 prvalue 记账的指针
+    /// 算术), 以及 `lower_expr` 已发 `ref_rvalue` 间接读的**具名引用变量**。
+    LowerAsIs,
+    /// 引用基数且 `lower_expr` 给的是所指对象的**地址**: 需按携带的所指类型补一次
+    /// `Load` 才是引用持有的指针本体。
+    NeedsReferentLoad(CxxType),
+    /// **聚合**所指的引用基数: `lower_expr` 给的同样是指所对象的**地址**, 但值语境
+    /// 要的是对象本体 → 按聚合类型整体载入一次 (D116)。
+    ///
+    /// 为什么不复用 `NeedsReferentLoad`: 那张表还被**写臂** (`ref_lvalue_designated_addr`, §0.3
+    /// D75) 消费, 而写臂目前只坐实了标量 Store —— 聚合整体赋值要的是逐字段拷贝
+    /// (或 memcpy 形态), 尚未实现, 混成一个变体就等于宣称「写臂也已放行」, 会把
+    /// 现在的干净拒绝变成静默错写。分成两个变体后, 「哪种所指被哪条臂消费」在类型
+    /// 上就无法混用; 聚合所指的写臂登记为独立站点 (§0.3 D125)。
+    NeedsObjectLoad(CxxType),
+    /// 引用基数但 `lower_expr` 到底给「值」还是给「地址」无从判断: 保持硬错 ——
+    /// 猜错会把干净拒绝升级成静默错值/段错误。
+    Unclassified,
+}
+
+/// `lower_expr` 对一个**引用类型节点**给出的是什么 —— D116 f9 抽出的唯一真源。
+///
+/// 引用在 ABI 层就是所指对象的地址 ([dcl.ref]/5: 引用不是对象, 是别名), 所以同一个
+/// `T&` 节点在不同语境里的正确取法不同: 值语境 ([conv.lval]) 要一个 prvalue, 必须按
+/// 所指再间接一次; 地址语境 (绑引用 / `&e` / 成员访问基数 / 赋值左侧) 要的正是那个
+/// 地址。于是「值语境该不该补这一次间接」完全取决于 `lower_expr` **今天**对这个节点
+/// 发的是什么 —— 那是事实问题而不是选择问题, 只容得下一份答案。
+///
+/// 这张名单必须与**消费点**同步改动, 这是 f9 复审 B1 的教训: D116 把条件式的两个
+/// 分支、逗号式的结果分支、cast 到引用的操作数、聚合初始化的叶子统一接到
+/// [`lower_operand_for_target`] (引用结果 = 绑定 = 地址), 那几个节点的 `lower_expr`
+/// 产出因此**从值变成地址**。产出变了而名单没跟着变, [`lower_value`] 就把地址当值
+/// 静默发出去 (实测 `take (c ? r1 : r2)` 拿到 `1234215928` 一类的栈地址位, 而
+/// `int x = (bump (), r1);` 拿到 `3178512`)。以后任何改动引用节点降级形状的接线,
+/// 同一站必须把它加进 `Addr`, 并由 `d116_ref_expr_product_tracks_each_wired_form`
+/// 逐个形态钉住。
+#[derive(Debug, PartialEq, Eq)]
+enum RefExprProduct {
+    /// `lower_expr` 已按所指类型发过间接, 拿到的就是**所指的值** (具名引用变量的
+    /// 标量所指走 `ref_rvalue`)。值语境再补一次就是补多。
+    Value,
+    /// `lower_expr` 给的是所指对象的**地址**: 值语境必须按所指再 `Load` 一次,
+    /// 地址语境则可以直接拿它当 Store 目标 / 绑定地址。
+    Addr,
+    /// 从未拿 IR dump / objdump 坐实过。调用方**不得**猜: 值语境只能沿用既有降级
+    /// (这些形态都在更上游就被拒, §0.3 D82/D83/D86), 间接运算与下标基数一侧继续硬错。
+    Unknown,
+}
+
+/// 见 [`RefExprProduct`]。只剥**一层**引用 ([dcl.ref]/9 的引用折叠保证 HIR 里没有
+/// 两层), 与 [`deref_base_form`] 同一口径。
+fn ref_expr_product(ty: &CxxType, kind: &HirExprKind) -> RefExprProduct {
+    match kind {
+        // 具名引用变量: **标量**所指已由 `lower_expr` 的 `ref_rvalue` 支间接成值 (D79),
+        // **聚合**所指则原样返回引用槽里存放的那个地址 (D116)。既非标量也非聚合所指
+        // (数组引用等) 不进这张表的两条臂 —— 由 `deref_base_form` 尾支按非引用处理。
+        HirExprKind::Local(_) => {
+            if scalar_ref_referent(ty).is_some() {
+                RefExprProduct::Value
+            } else if aggregate_ref_referent(ty).is_some() {
+                RefExprProduct::Addr
+            } else {
+                RefExprProduct::Unknown
+            }
+        },
+        // 返回引用的调用: 地址形表示 (D75 写臂 / D79 读臂各坐实过一次)。
+        HirExprKind::Call { .. } => RefExprProduct::Addr,
+        // D116 的接线: 这三族的结果 (分支 / rhs / 被转换的操作数) 已无条件按**结果
+        // 类型**走 [`lower_operand_for_target`], 结果类型是引用时发出的就是地址。
+        HirExprKind::Conditional { .. } | HirExprKind::Comma { .. } | HirExprKind::Cast { .. } => {
+            RefExprProduct::Addr
+        },
+        // 引用数据成员: 槽里存放的就是所指对象的地址, `MemberLoad` 读出的正是它
+        // (实测 `take (h.sr)` 把那个地址当成 `S` 的值用)。
+        HirExprKind::FieldAccess { .. } => RefExprProduct::Addr,
+        _ => RefExprProduct::Unknown,
+    }
+}
+
+/// 见 `DerefBaseForm`。**判定只有一份**: [`ref_expr_product`] 说的正是「`lower_expr`
+/// 对这个引用节点给值还是给地址」, 本函数只把那个事实翻译成两条臂各自需要的发射决定,
+/// 因此值语境与写臂 (`ref_call_lvalue`) 不可能对同一个节点给出矛盾的答案 (f9 复审 B2)。
+///
+/// 两条臂对 `Unknown` 的处置**刻意不对称**, 这是零回归要求而不是疏忽:
+///   • **标量**所指 → `Unclassified`: 「补不补 Load」两种猜法都错 (补多是把指针当地址
+///     读、补少是把地址当指针用), 而间接运算 / 下标基数一侧据此硬错, 不放行任何未坐实
+///     形态;
+///   • **聚合**所指 → `LowerAsIs`: 未坐实形态今天就是继续给地址, 顶多留着既有的静默
+///     缺陷, 不把既有通过面换成新的硬错或段错误。
+///
+/// 判定靠**类型**而不是节点形态白名单, 因此要求类型记账诚实: [expr.add] 的结果
+/// 是 prvalue 指针, 不得带引用 (sema 侧已剔层, 否则 `*(r + i)` 会被这里多 load
+/// 一层而段错误)。只剥**一层**: [dcl.ref]/9 的引用折叠保证 HIR 里没有两层引用
+/// (与 sema 侧 `classify_deref_base` 同一口径)。
+fn deref_base_form(ty: &CxxType, kind: &HirExprKind) -> DerefBaseForm {
+    if let Some(referent) = scalar_ref_referent(ty) {
+        return match ref_expr_product(ty, kind) {
+            RefExprProduct::Value => DerefBaseForm::LowerAsIs,
+            RefExprProduct::Addr => DerefBaseForm::NeedsReferentLoad(referent),
+            RefExprProduct::Unknown => DerefBaseForm::Unclassified,
+        };
+    }
+    // D116: 聚合所指的引用。`lower_expr` 给地址的形态 (`Local` 具名引用变量 /
+    // 返回引用的调用 / 本站接线后的条件式、逗号式、到引用的 cast、引用数据成员)
+    // 值语境都要按对象本体再间接一次; 其余形态维持 `LowerAsIs` = 行为逐字不变。
+    if let Some(referent) = aggregate_ref_referent(ty) {
+        return match ref_expr_product(ty, kind) {
+            RefExprProduct::Addr => DerefBaseForm::NeedsObjectLoad(referent),
+            RefExprProduct::Value | RefExprProduct::Unknown => DerefBaseForm::LowerAsIs,
+        };
+    }
+    // 非引用基数 (含数组引用 —— 值位置是 array-to-pointer 退化, 要的就是地址):
+    // 行为逐字不变。
+    DerefBaseForm::LowerAsIs
+}
+
+/// 读回一个 IR 操作数**自带**的类型 (无类型可记时给 `Type::Void` 作哨兵)。
+///
+/// 抽成自由函数是因为 [`IrLowerer::bind_referent_addr`] 的「类型记账」那一半是纯判断:
+/// 已经带目标类型的操作数不得再包一条 `Cast` (多套一层 `Cast` 会让 SSA 重建与后端的
+/// 「按操作数类型定存宽」那一层多看一次转换), 而这条判断要能脱离整条管线单测。
+fn lowered_operand_ty(op: &Operand) -> Type {
+    match op {
+        Operand::Var(v) => v.ty.clone(),
+        Operand::SymAddr(_, ty) => ty.clone(),
+        _ => Type::Void,
+    }
+}
+
+/// 引用绑定是否**需要**查基类偏移 (纯函数, 直测)。与
+/// [`IrLowerer::bind_referent_addr`] 的分岔条件逐字一致: 只有「源与目标都归约到类、
+/// 且不是同一个类」才需要向布局层问偏移, 其余只做类型记账。
+///
+/// 归约用 [`class_of_object_type`], 所以 `P` / `P&` / `P*` 三种源写法在这里同解
+/// (绑定拿到的地址语义本来就相同)。
+fn needs_base_offset_adjustment(src: &CxxType, target: &CxxType) -> bool {
+    match (class_of_object_type(src), class_of_object_type(target)) {
+        (Some(from), Some(to)) => from != to,
+        _ => false,
+    }
+}
+
+/// 构造调用点的实参是否必须按**引用绑定** (地址) 语境降级 —— D116 R7 收口的第七处消费点。
+///
+/// 判据只有一条: 形参是引用类型。引用形参的 ABI 表示就是所指对象的**地址** (与
+/// `IrLowerer::lower_type` 把 `LValueRef` 降成 `Ptr` 同源), **与所指是标量还是聚合无关**。
+///
+/// D84 当年把它收窄成「只认标量所指」, 留下的理由是「类引用形参的拷贝构造今天已逐值
+/// 正确 (`lower_expr` 给出的结构体值操作数即可), 改道会翻这些既有通过用例」。本站实测
+/// 证否了这条理由, 两份证据都在 `.work_tmp/d116/r6b/`:
+/// * `x1/x2/w4/w5` (`W w (g);` 绑定 `W(S& x)`, `P q (p);` 绑定 `P(const P&)`) **rc=139**;
+///   objdump 铁证在**调用方** —— `main` 里是 `mov -0x48(%r13),%rax` 而不是
+///   `lea -0x48(%r13),%rax`, 于是 ctor 内 `movslq (%rax),%rax` 把对象头 8 字节当地址解引用;
+/// * 被调方对类引用形参的读法本来就是「按地址」(`f (const P& o) { o.a; }` 作自由函数
+///   逐值 MATCH, `w3/z1/z2`), 缺的只有调用点那一次取址。
+///
+/// 而 D84 夹具里那枚被当作「零改动对照」的 `CopyProbe cb(ca)` 之所以今天绿, 与这条
+/// 路径无关: sema 把它选成了 `CopyProbe(int)` (`ctor_complete_i`) 而非拷贝构造, 值恰好
+/// 也是 7 —— 那是另一条根因 (重载选法), 已单独立号, 不由本判据掩盖。
+fn ctor_arg_binds_reference(param_ty: Option<&CxxType>) -> bool {
+    matches!(param_ty, Some(CxxType::LValueRef { .. }) | Some(CxxType::RValueRef { .. }))
+}
+
+/// `BinaryOp` → IR 侧 `BinOp` 的**唯一**映射。
+///
+/// `lower_binary_op` 与 D75 的「引用调用左值复合赋值」共用这一张码表, 以免两处
+/// 各写一份而漂开 (`&&` / `||` 没有单条 `Bin` 形态, 短路由 `lower_binary_op` 在
+/// 更早处已分派; 未列出的运算符返回 `None`, 由调用方报 unsupported, 口径同旧写法)。
+fn ast_bin_op(op: BinaryOp) -> Option<BinOp> {
+    use BinaryOp::*;
+    match op {
+        Add => Some(BinOp::Add),
+        Sub => Some(BinOp::Sub),
+        Mul => Some(BinOp::Mul),
+        Div => Some(BinOp::Div),
+        Rem => Some(BinOp::Mod),
+        BitAnd => Some(BinOp::And),
+        BitOr => Some(BinOp::Or),
+        BitXor => Some(BinOp::Xor),
+        Shl => Some(BinOp::Shl),
+        Shr => Some(BinOp::Shr),
+        Eq => Some(BinOp::EqEq),
+        Ne => Some(BinOp::Ne),
+        Lt => Some(BinOp::Lt),
+        Le => Some(BinOp::Le),
+        Gt => Some(BinOp::Gt),
+        Ge => Some(BinOp::Ge),
+        _ => None,
+    }
+}
+
+/// 「这个**引用型左值**的 `lower_expr` 给出的就是所指对象的地址」的判定, 返回那个
+/// **所指类型** (D75 起于「返回引用的调用」, D116 f9 扩到全部已坐实形态)。
+///
+/// 判据不新写一份, 而是复用 D79 的 [`deref_base_form`] (它只问 [`ref_expr_product`])
+/// 作**唯一真源** —— 那张表回答的正是「`lower_expr` 对这个引用类型节点给**所指的值**
+/// 还是给**所指对象的地址**」, 而它的 `NeedsReferentLoad` 变体记录的就是「给地址」:
+///
+/// - 间接运算 (`*f()` / `f()->m`) 要的是**值** → 按携带的所指类型补一次 `Load`;
+/// - 赋值 / 复合赋值 / 自增减的**左侧**要的是左值, 而 dcc 的引用表示本来就是所指
+///   对象的地址 ([dcl.ref]/5: 引用不是对象, 是别名) → 那个地址**正是** Store 的目标,
+///   一次都不该补 (`p() = v` 若先 Load 再写, 写进去的是所指的值而非所指本体)。
+///
+/// 两个语境共享同一判据, 就不会出现「读侧补了 Load、写侧又补一次」这种在
+/// 静默错值里打转的第二份真相。这也是本函数抽成纯函数并配 `d75_*` / `d116_*`
+/// 单测的理由。
+///
+/// 为什么不再限定 `Call` (f9 复审 M1): 写臂当时只坐实了「返回引用的调用」, 于是
+/// **引用数据成员** (`x.r = 55`) 落到 `lower_field_store` 的 MemberStore —— 写的是
+/// 存放地址的那个槽, 所指对象纹丝不动 (实测 g++ `55` / dcc `1`, 静默丢失)。它与
+/// `Call` 在表里是同一个 `NeedsReferentLoad` 答案, 没有任何理由给不同的写臂;
+/// 条件式 / 逗号式 / 到引用的 cast 作左侧同理 (旧行为是干净拒绝, 现在逐值正确)。
+/// `Local` 具名引用变量恒返回 `None` —— 它在表里是 `LowerAsIs` (`ref_rvalue` 已把
+/// 值读出来), 由 `lower_assign` / `lower_incdec_local` 自己的引用支处理: 标量所指走
+/// `scalar_ref_referent` 支, **聚合所指走 D125 新增的聚合引用写臂** (仅指针宽度发射、
+/// 其余尺寸干净拒绝)。所以本函数对 `Local` 给 `None` 是「交给 lower_assign 自有支」
+/// 的刻意分工, 不是「聚合引用写臂整体未实现」。
+///
+/// 返回 `None` = 不是这类左值 (返回 prvalue、`Call`/条件/逗号/cast 等**非 Local** 形态的
+/// 聚合所指 = 写臂尚未坐实 §0.3 D125、或形态未坐实): 调用方**必须**保持既有的干净拒绝
+/// —— 按「大概是个地址」盲写会把拒绝升级成静默错值 / 越界写 (§0.3 D80/D81 的教训)。
+fn ref_lvalue_designated_addr(expr: &HirExpr) -> Option<CxxType> {
+    match deref_base_form(&expr.ty, &expr.kind) {
+        DerefBaseForm::NeedsReferentLoad(referent) => Some(referent),
+        // D116: 聚合所指的引用**读**臂已放行 (值语境整体载入), **非 Local 形态的写臂**
+        // 仍未坐实 (Call/条件/逗号/cast 作左侧的整体赋值要逐字段拷贝, 维持干净拒绝 §0.3
+        // D125)。具名 Local 引用变量的聚合写臂已由 `lower_assign` 自有支接管 (仅指针
+        // 宽度), 不经本函数。这一支显式写出: 它代表「两臂对同一种所指给不同答案」是
+        // 刻意的、有登记的, 而不是表被读臂单方面扩了却没人重新核对写臂。
+        DerefBaseForm::NeedsObjectLoad(_)
+        | DerefBaseForm::LowerAsIs
+        | DerefBaseForm::Unclassified => None,
+    }
+}
+
+/// **引用变量初始化**该怎么拿初始化式 (D116)。与 [`deref_base_form`] 同族的可纯测
+/// 决策表: 抽出来是因为这一支的错法**不报错** —— 绑成「所指对象的值」当下只是
+/// 一个看起来能跑的程序, 直到某次经别名写入才段错误 (`int &r = get (); r = 7;`
+/// 实测 SIGSEGV) 或静默写坏另一个对象。
+///
+/// 三条规则都建在「引用不是对象, 是别名」([dcl.ref]/5) 上:
+///
+/// - `ValueContext`: 被初始化的**不是**引用 → 正常值语境 (引用源要按所指类型取
+///   对象本体, 就是 [`deref_base_form`] 那个补一次 `Load` 的语境);
+/// - `BindObjectAddr`: 引用绑**非引用**左值 (`P& r = p;`) → 取那个对象的左值地址;
+/// - `BindReferentAddr`: 引用绑**引用** (`P& r2 = r;` / `int& r = get ();`) → 新引用
+///   与源引用别名同一个对象, 要的是源引用**持有的那个地址**。标量所指与聚合所指、
+///   具名源与非具名源**全部**走这一支: 值语境那一次补 `Load` 在这里永远多一层。
+#[derive(Debug, PartialEq, Eq)]
+enum RefInitForm {
+    ValueContext,
+    BindObjectAddr,
+    BindReferentAddr,
+}
+
+/// 见 [`RefInitForm`]。判据只看**两个类型是否带引用** (不碰节点形态): 「具名源直读
+/// 引用槽 / 非具名源取地址形表示」的形态分拨在 `lower_init_value` 里做, 两者拿到的
+/// 是同一个地址, 而「不得走值语境」这个结论对两种源都成立 —— 所以形态不得进这张表。
+fn ref_init_form(sym_ty: &CxxType, init_ty: &CxxType) -> RefInitForm {
+    let is_ref = |t: &CxxType| matches!(t, CxxType::LValueRef { .. } | CxxType::RValueRef { .. });
+    if !is_ref(sym_ty) {
+        return RefInitForm::ValueContext;
+    }
+    if !is_ref(init_ty) {
+        return RefInitForm::BindObjectAddr;
+    }
+    RefInitForm::BindReferentAddr
+}
+
+/// D91: 复合赋值左侧「只求值一次」路径所需的地址材料。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemLvalue {
+    /// `a[i]` —— 基数与下标各只求一次, 读写共用。
+    Index { array: HirExprId, index: HirExprId },
+    /// `*p` 的两种编码 (`Dereference` / `UnaryOp{Deref}`) —— 指针基数只求一次。
+    Deref { ptr: HirExprId },
+    /// `o.f` / `p->f` —— 对象基数只求一次 (基数里可以是一次调用)。
+    Field { object: HirExprId, field: SymbolId },
+}
+
+/// D91: 复合赋值能否走「内存左值只求值一次」路径的**决策表** (纯函数, 直测)。
+///
+/// 返回 `None` 的所有分支都必须让调用方保持**逐字不变**的既有分解, 一条都不放宽:
+///
+/// - `ast_bin_op(op)` 认不出的算子 (`&&` / `||` 一类): 旧分解里的
+///   `lower_binary_op` 有短路分支, 接走会把现在能正确短路的形状变成干净拒绝;
+/// - 元素/字段是聚合 (`struct`/`union`/数组) 的左侧: 读写两侧都不是标量
+///   load/store, 本形没有覆盖它, 盲接会把既有的 (即便是错的) 行为换成更坏的;
+/// - 其余左值形态 (`Local` 的 SSA 重绑定、`Global`、返回引用的调用 = D75):
+///   它们的「求值」本身没有代价, 由各自的分支处理。
+fn mem_lvalue_compound_form(
+    op: BinaryOp,
+    kind: &HirExprKind,
+    val_is_aggregate: bool,
+) -> Option<MemLvalue> {
+    ast_bin_op(op)?;
+    if val_is_aggregate {
+        return None;
+    }
+    match kind {
+        HirExprKind::Index { array, index } => Some(MemLvalue::Index {
+            array: *array,
+            index: *index,
+        }),
+        HirExprKind::Dereference(inner) => Some(MemLvalue::Deref { ptr: *inner }),
+        // sema 也把 `*p` 编码成 `UnaryOp{Deref, p}`, 两条都得接 (与
+        // `lower_assign` 的 `Dereference` / `UnaryOp{Deref}` 双臂同构)。
+        HirExprKind::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } => Some(MemLvalue::Deref { ptr: *operand }),
+        HirExprKind::FieldAccess { object, field } => Some(MemLvalue::Field {
+            object: *object,
+            field: *field,
+        }),
+        _ => None,
+    }
+}
+
+/// D92: 「非局部对象」自增 / 自减能否走「内存左值只求值一次」路径的**决策表**
+/// (纯函数, 直测)。与 D91 的 `mem_lvalue_compound_form` 共用 `MemLvalue` 形状, 但
+/// 自增 / 自减是一元运算、没有 `ast_bin_op` 那道算子护栏, 故判据独立成一张表:
+///
+/// - 只接 `Index`（普通数组元素与指针数组元素）与 `Dereference` / `UnaryOp{Deref}`
+///   两类内存左值 —— 它们是 `buf[i++]` / `*p++` 这些 libcpp 扫描骨架的本体;
+/// - `Field` 由上游 `lower_incdec_field` 处理、`Local` 由 `lower_incdec_local` 处理,
+///   都不进这张表 (保持各自的既有降级逐字不变);
+/// - 元素是聚合 (`struct` / `union` / 数组) 一律 `None`: 读写两侧都不是单条标量
+///   load/store, 盲接会把当前的干净拒绝换成后端未覆盖形状的静默错值。
+fn mem_lvalue_incdec_form(kind: &HirExprKind, val_is_aggregate: bool) -> Option<MemLvalue> {
+    if val_is_aggregate {
+        return None;
+    }
+    match kind {
+        HirExprKind::Index { array, index } => Some(MemLvalue::Index {
+            array: *array,
+            index: *index,
+        }),
+        HirExprKind::Dereference(inner) => Some(MemLvalue::Deref { ptr: *inner }),
+        // sema 也把 `*p` 编码成 `UnaryOp{Deref, p}`, 两条都得接 (与
+        // `mem_lvalue_compound_form` / `lower_assign` 的双臂同构)。
+        HirExprKind::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } => Some(MemLvalue::Deref { ptr: *operand }),
+        _ => None,
+    }
+}
+
+/// D96: 「`Local` 具名引用作下标基数」是否因**静态存储物化缺陷**须保持干净拒绝
+/// (纯函数, 直测)。
+///
+/// 两个入参都由调用方从符号表/类型里取好: `is_scalar_ref` = 基数类型是「指到
+/// 非聚合的引用」(与 [`scalar_ref_referent`] 同口径); `base_has_linkage` = 该
+/// `Local` 符号有 `linkage_name` (命名空间作用域 / 函数局部 `static`)。
+///
+/// 两者同时成立才拒: 静态存储引用变量的 `ref_rvalue` 物化是既有 latent 缺陷
+/// (`*gr` 在 D92 release 即给垃圾值), 下标把读出的 0 当指针用 = 静默错值。
+/// 函数作用域引用 (形参 / 块内局部) 无 `linkage_name` 且 `ref_rvalue` 逐值正确
+/// → 放行; 非引用基数 (`is_scalar_ref` = false, 普通数组/指针) → 放行。
+fn subscript_base_is_static_ref(is_scalar_ref: bool, base_has_linkage: bool) -> bool {
+    is_scalar_ref && base_has_linkage
 }
 
 /// 这个类的 C 侧表示是不是 `union`。
@@ -1332,6 +1919,63 @@ fn class_of_object_type(ty: &CxxType) -> Option<ClassId> {
 /// 顺序排列反而判不出来。
 fn is_union_layout(abi: &ClassAbi) -> bool {
     abi.is_union
+}
+
+/// D90: 该声明类型是不是「可由字符串字面量整块初始化的字符数组」——
+/// 元素是 8 位整型 (`char` / `signed char` / `unsigned char`) 且边界已知非零。
+///
+/// 这是 IR 侧的**自检**: parser 已按 [dcl.init.string] 把形状收窄 (`char` 元素、
+/// 一维、无 `*`/`&` 层级、字节装得下、非 `static`), 两侧不一致 (例如只有声明而
+/// 边界由 typedef 常量给出、折不成 `Some(n)`) 一律退回原路径, 不在这里放宽。
+fn is_char_array_for_string_init(cty: &CxxType) -> bool {
+    matches!(
+        cty,
+        CxxType::Array(elem, Some(n))
+            if *n > 0 && matches!(**elem, CxxType::Integer { bits: 8, .. })
+    )
+}
+
+/// D23: 一次就地物化允许的**标量叶子**上限。超过即不做 (维持原有行为) ——
+/// 免得 `char buf[4096] = {0}` 这类形状灌出上千条 store 把基本块撑爆。
+const AGG_PLACE_MAX_LEAVES: u32 = 64;
+/// D23: 嵌套聚合的递归深度上限。
+const AGG_PLACE_MAX_DEPTH: u32 = 6;
+
+/// 该**标量**类型的零值操作数; `None` = 形状未知 (`_Complex` / `Vector` /
+/// `Named` / 聚合 / 空 …), 调用方必须因此拒绝就地物化。
+///
+/// 补零半边必须**按类型**给零: 整型/指针给 `Int(0)`, 浮点给对应位宽的
+/// `FloatConst`。用 `Int(0)` 去填 `double` 槽会按整数宽度只清半个对象 ——
+/// 与 D52「SSA 重建把 `Un` 的结果类型硬写 `Type::Int`」是同族错法。
+fn zero_scalar_operand(ty: &Type) -> Option<Operand> {
+    match ty {
+        Type::Bool
+        | Type::Char
+        | Type::SChar
+        | Type::UChar
+        | Type::Char8
+        | Type::Char16
+        | Type::Char32
+        | Type::Short
+        | Type::UShort
+        | Type::Int
+        | Type::UInt
+        | Type::Long
+        | Type::ULong
+        | Type::LongLong
+        | Type::ULongLong
+        | Type::Int128
+        | Type::UInt128
+        | Type::Ptr(_)
+        | Type::Enum(..) => Some(Operand::Int(0)),
+        Type::Float => Some(Operand::Float(FloatConst::F32(0.0), Type::Float)),
+        Type::Double => Some(Operand::Float(FloatConst::F64(0.0), Type::Double)),
+        Type::LongDouble => Some(Operand::Float(
+            FloatConst::LongDouble(crate::float80::from_f64(0.0)),
+            Type::LongDouble,
+        )),
+        _ => None,
+    }
 }
 
 /// 计算 ast::Type 的大小（字节），用于异常分配等场景。
@@ -1495,6 +2139,12 @@ struct FuncLowerer<'a, 'b> {
     /// 「隐式落通」修补会把 `_Unwind_Resume` 之后的 `Unreachable` 改写成
     /// `Jump(循环增量块)`, 从而把清理链搅成正常控制流。
     eh_owned_blocks: std::collections::HashSet<String>,
+    /// 前向 `goto` 的占位标签块, 等 `lower_label` 落地其语句体。
+    /// `unreachable_blocks()` 必须排除它们: 那里的 `Unreachable` 是**待接管**
+    /// 的终态, 被循环/if 的隐式落通修补改写成 `Jump(落点)` 会把标签块接成
+    /// 回边 (实测 `for (;;) { if (..) goto fail; } … fail: …` 产生不可归约环,
+    /// SSA 重建无限递归直至栈溢出, 且 goto 的清理体被静默丢弃)。
+    pending_label_blocks: std::collections::HashSet<String>,
     /// 共享的 `_Unwind_Resume` 块
     eh_resume_bb: Option<String>,
     /// 正在生成落地垫代码: 其中的调用**不再**升级成 invoke (否则递归生成)。
@@ -1526,10 +2176,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 成员函数/构造函数/析构函数：在 ssa.params 前注入隐式 this 形参
         // (sema.build_function 仅把显式形参放入 HirFunction.params,
         // 但 lower_ir 的 this 访问和成员调用都期望 ssa.params[0] == this).
+        // 静态成员函数无 `this` (`is_static`): 它虽 `kind==Method` 却必须像自由
+        // 函数一样发射, 否则调用方按无 this 传参会与本函数形参表错位 (按值返回
+        // 聚合体时隐藏返回缓冲指针被当成 this, 读回未写回的槽 -> 静默错值)。
         let needs_this = matches!(
             sym.kind,
             CxxSymbolKind::Method | CxxSymbolKind::Constructor | CxxSymbolKind::Destructor
-        ) && sym.owner.is_some();
+        ) && sym.owner.is_some()
+            && !sym.is_static;
         if needs_this {
             let this_class = ClassId::from(sym.owner.unwrap());
             // 如果 ABI 不存在，尝试从第一个参数（this 指针）的类型中获取类 ID
@@ -1538,7 +2192,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let mut found_class_id = None;
                 for param_sym_id in &func.params {
                     let param_sym = lowerer.get_symbol(*param_sym_id)?;
-                    if let CxxType::Pointer(inner) = &param_sym.ty {
+                    if let CxxType::Pointer { to: inner, .. } = &param_sym.ty {
                         if let CxxType::Class(cid) = inner.as_ref() {
                             found_class_id = Some(*cid);
                             break;
@@ -1560,8 +2214,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 this_class
             };
 
-            let this_ty = lowerer
-                .lower_type(&CxxType::Pointer(Box::new(CxxType::Class(actual_this_class))))?;
+            let this_ty =
+                lowerer.lower_type(&CxxType::ptr(Box::new(CxxType::Class(actual_this_class))))?;
             let this_var = SsaVar {
                 base: "this".to_string(),
                 version: 0,
@@ -1642,6 +2296,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             eh_lp_cache: HashMap::new(),
             eh_roots: Vec::new(),
             eh_owned_blocks: std::collections::HashSet::new(),
+            pending_label_blocks: std::collections::HashSet::new(),
             eh_resume_bb: None,
             in_eh_emit: false,
             eh_exc_obj: None,
@@ -1750,14 +2405,42 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 排除 `eh_owned_blocks`: 那些块属于零成本异常的落地垫区, 它们的
     /// `Unreachable` 是**有意**的终态 (如 `_Unwind_Resume` 永不返回), 不能
     /// 被循环/switch 的「隐式落通」修补改成正常跳转。
+    ///
+    /// 同样排除 `pending_label_blocks`: 前向 `goto` 的占位标签块, 其
+    /// `Unreachable` 只是「还没等到 `lower_label`」, 修补会把它变成回边。
     fn unreachable_blocks(&self) -> Vec<String> {
         let mut result = Vec::new();
         for (name, bb) in &self.ssa.blocks {
-            if matches!(bb.term, Terminator::Unreachable) && !self.eh_owned_blocks.contains(name) {
+            if matches!(bb.term, Terminator::Unreachable)
+                && !self.eh_owned_blocks.contains(name)
+                && !self.pending_label_blocks.contains(name)
+            {
                 result.push(name.clone());
             }
         }
         result
+    }
+
+    /// 语句序列降级里「当前块已被终结」之后的续接判定 (三处语句列表共用:
+    /// `Compound`、switch body、`lower_body`)。
+    ///
+    /// 返回 `true` = 已将 `current_bb` 分流到一个**无人跳转**的 `<bb>.dead` 块,
+    /// 调用方应继续降级后续语句; 返回 `false` = 后续语句从线性流与 goto 两条路
+    /// 都到不了, 调用方应停止。
+    ///
+    /// WHY 不能一律停止: GCC 源码无处不在的收尾形态是
+    /// `… goto error; return 0;  error: { 清理; return -1; }` —— 标签定义在
+    /// 终态**之后**。见名即停会让 `lower_goto` 的占位标签块永远是空壳 (零指令 +
+    /// `Unreachable`), `goto` 落进去直接返回垃圾值, 清理体与返回值被静默丢弃
+    /// (实测 libcpp `pch.cc` 的 `cpp_valid_state` / `read_state`)。
+    /// 与 C 侧 `src/ssa.rs::Stmt::Goto` 的 `<bb>.dead` 分流同构。
+    fn revive_after_terminator(&mut self) -> bool {
+        if self.pending_label_blocks.is_empty() {
+            return false;
+        }
+        let dead = self.unique_bb(&format!("{}.dead", self.current_bb));
+        self.current_bb = dead;
+        true
     }
 
     fn push_inst(&mut self, inst: Inst) {
@@ -2029,26 +2712,32 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     Type::LongDouble => crate::float80::from_decimal(s)
                         .map(|b| Operand::Float(FloatConst::LongDouble(b), Type::LongDouble))
                         .or_else(|| {
-                            // 十进制扫描失败 (如十六进制浮点 / 特殊格式):
-                            // 经 f64 中转仍是一个可编译的常量, 不阻断整份编译。
-                            s
-                                .parse::<f64>()
-                                .ok()
-                                .map(|v| {
-                                    Operand::Float(
-                                        FloatConst::LongDouble(crate::float80::from_f64(v)),
-                                        Type::LongDouble,
-                                    )
-                                })
+                            // 80 位直接舍入失败 (罕见形状): 经 f64 中转仍是一个可编译的
+                            // 常量, 不阻断整份编译。解码走真源, 不在这里另判基数。
+                            crate::cpp::const_text::float_literal_value(s).map(|v| {
+                                Operand::Float(
+                                    FloatConst::LongDouble(crate::float80::from_f64(v)),
+                                    Type::LongDouble,
+                                )
+                            })
                         })
                         .ok_or_else(|| {
                             LowerIrError::Internal(format!("cannot lower float literal {s:?}"))
                         }),
-                    Type::Float => Ok(Operand::Float(
-                        FloatConst::F32(s.parse().unwrap_or(0.0)),
-                        Type::Float,
-                    )),
-                    other => Ok(Operand::Float(FloatConst::F64(s.parse().unwrap_or(0.0)), other)),
+                    Type::Float => match crate::cpp::const_text::float_literal_value_f32(s) {
+                        Some(v) => Ok(Operand::Float(FloatConst::F32(v), Type::Float)),
+                        // 解不出就报错, 不再 `unwrap_or(0.0)`: 旧形状把十六进制浮点
+                        // (`0x1p3`, g++ 8.0) 与任何解码失败都**静默得 0** (D61)。
+                        None => {
+                            Err(LowerIrError::Internal(format!("cannot lower float literal {s:?}")))
+                        },
+                    },
+                    other => match crate::cpp::const_text::float_literal_value(s) {
+                        Some(v) => Ok(Operand::Float(FloatConst::F64(v), other)),
+                        None => {
+                            Err(LowerIrError::Internal(format!("cannot lower float literal {s:?}")))
+                        },
+                    },
                 }
             },
 
@@ -2084,7 +2773,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 if let Some(lname) = linkage_name {
                     let lowered_ty = self.lowerer.lower_type(&sym_ty)?;
                     let ptr_ty = Type::Ptr(Box::new(QualType::new(lowered_ty.clone())));
-                    if matches!(expr.ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
+                    if matches!(expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                         return Ok(self.lower_sym_addr(lname, ptr_ty));
                     }
                     match lowered_ty {
@@ -2229,7 +2918,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             HirExprKind::Index { array, index } => self.lower_index(*array, *index, &expr_ty),
 
             HirExprKind::Assign { lhs, rhs } => {
-                let rhs_val = self.lower_expr(*rhs)?;
+                let rhs_val = self.lower_value(*rhs)?;
                 self.lower_assign(*lhs, rhs_val)
             },
 
@@ -2320,12 +3009,21 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 cond,
                 then_expr,
                 else_expr,
-            } => self.lower_conditional(*cond, *then_expr, *else_expr, &expr_ty),
+            } => {
+                // D116: **两个分支的语境由条件式的结果类型定** —— 结果是引用时整个
+                // 条件式是 glvalue (`(c ? r1 : r2).x = 9;` / 返回引用的函数里
+                // `return c ? a : b;`), 分支要给**地址**; 结果是值时才是值语境。
+                // 判据不写第二份: `lower_conditional` 里走 `lower_operand_for_target`。
+                self.lower_conditional(*cond, *then_expr, *else_expr, &expr.ty, &expr_ty)
+            },
 
             HirExprKind::Comma { lhs, rhs } => {
-                // 逗号表达式: 先求 lhs (丢弃结果), 再求 rhs (作为结果)
-                let _ = self.lower_expr(*lhs)?;
-                self.lower_expr(*rhs)
+                // 逗号表达式: 先求 lhs (丢弃结果), 再求 rhs (作为结果)。
+                // D116: rhs 是**结果**, 它的语境由逗号式的结果类型定 —— `(0, r).x = 9;`
+                // 里的 `(0, r)` 是 glvalue, 要的是地址。lhs 的结果被丢弃, 两种语境
+                // 拿到的东西都不参与后续计算, 保持 `lower_value` 与既有行为逐字一致。
+                let _ = self.lower_value(*lhs)?;
+                self.lower_operand_for_target(&expr.ty, *rhs)
             },
 
             HirExprKind::InitList {
@@ -2333,10 +3031,34 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 target_ty: _,
             } => self.lower_init_list(elems, &expr_ty),
 
+            HirExprKind::VaArg { ap, ty: _ } => {
+                // B3: 只负责把 SSA 节点立起来 —— 变参取参的「字节来源轴」
+                // (寄存器保存区 / 溢出区) 与「值表示轴」全部由各后端的 va_arg
+                // 实现负责 (SSA→AST 重建为 `Expr::VaArg` 后复用 C 侧同一条路)。
+                // 结果类型取 sema 记下的请求类型 T, 与 ap 的类型无关。
+                let ap_op = self.lower_value(*ap)?;
+                let dest = self.fresh_syn("va_arg", expr_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(dest.clone()),
+                    kind: InstKind::VaArg {
+                        ap: ap_op,
+                        ty: expr_ty.clone(),
+                    },
+                    span: dummy_span(),
+                });
+                Ok(Operand::Var(dest))
+            },
+
             HirExprKind::SizeOf(cxx_ty) => {
-                // sizeof(T): 降级为 ast::Type 后取字节大小, 作为编译期常量
-                let lowered = self.lowerer.lower_type(cxx_ty)?;
-                Ok(Operand::Int(type_size(&lowered) as i128))
+                // sizeof(T): 尺寸由布局层真源给出 (见 `size_of_cxx_type`)
+                let size = self.lowerer.size_of_cxx_type(cxx_ty)?;
+                Ok(Operand::Int(size as i128))
+            },
+            HirExprKind::OffsetOf(cxx_ty, field) => {
+                // D34: __builtin_offsetof(T, member): 偏移由布局层的展平字段表给出
+                // (见 `offset_of_class_member`, 与 `&obj.field` 的寻址同一真源)。
+                let offset = self.lowerer.offset_of_class_member(cxx_ty, field)?;
+                Ok(Operand::Int(offset as i128))
             },
 
             _ => Err(LowerIrError::Unsupported(format!(
@@ -2391,29 +3113,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             _ => {},
         }
 
-        let lhs = self.lower_expr(lhs_id)?;
-        let rhs = self.lower_expr(rhs_id)?;
+        let lhs = self.lower_value(lhs_id)?;
+        let rhs = self.lower_value(rhs_id)?;
 
-        let ast_op = match op {
-            Add => BinOp::Add,
-            Sub => BinOp::Sub,
-            Mul => BinOp::Mul,
-            Div => BinOp::Div,
-            Rem => BinOp::Mod,
-            BitAnd => BinOp::And,
-            BitOr => BinOp::Or,
-            BitXor => BinOp::Xor,
-            Shl => BinOp::Shl,
-            Shr => BinOp::Shr,
-            Eq => BinOp::EqEq,
-            Ne => BinOp::Ne,
-            Lt => BinOp::Lt,
-            Le => BinOp::Le,
-            Gt => BinOp::Gt,
-            Ge => BinOp::Ge,
-            LogicalAnd | LogicalOr => unreachable!(),
-            _ => return Err(LowerIrError::Unsupported(format!("binary op {:?}", op))),
-        };
+        // 码表在 `ast_bin_op` (与 D75 的引用调用左值复合赋值共用同一真源)。
+        let ast_op = ast_bin_op(op)
+            .ok_or_else(|| LowerIrError::Unsupported(format!("binary op {:?}", op)))?;
 
         let dest = self.fresh_syn("_tmp", result_ty.clone());
         let inst = Inst {
@@ -2442,9 +3147,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         match op {
             Deref => self.lower_dereference(operand_id, result_ty),
             AddrOf => self.lower_address_of(operand_id, result_ty),
-            Plus => self.lower_expr(operand_id),
+            Plus => self.lower_value(operand_id),
             Minus | BitNot | LogicalNot => {
-                let operand = self.lower_expr(operand_id)?;
+                let operand = self.lower_value(operand_id)?;
                 let ast_op = match op {
                     Minus => UnOp::Neg,
                     BitNot => UnOp::BitNot,
@@ -2464,6 +3169,23 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
             PreInc | PreDec | PostInc | PostDec => {
                 let operand_expr = self.get_expr(operand_id)?;
+                // D116 f9 (复审 M1 同族): 操作数是**引用型左值**时, 递增的是**所指对象**,
+                // 而 `result_ty` 是这个节点自己的类型 = 引用在 ABI 层的 `Ptr` 表示。
+                // 沿用各形态的既有路径就会把「所指对象的地址 + 1」当整数写回引用槽 ——
+                // 实测 `int& r = gx; r++; ++r;` 之后 `gx` 仍是 1 (静默丢失), `x.r++`
+                // 同形。地址来源与赋值 / 复合赋值同一张表, 不写第二份判据。
+                if let Some(referent) = scalar_ref_referent(&operand_expr.ty) {
+                    let addr = match ref_expr_product(&operand_expr.ty, &operand_expr.kind) {
+                        // 已坐实「给地址」的形态: `lower_expr` 给的正是所指对象的地址。
+                        RefExprProduct::Addr => Some(self.lower_expr(operand_id)?),
+                        // 具名引用变量 (`ref_rvalue` 已把值读出来): 地址就是槽里那个值。
+                        RefExprProduct::Value => self.named_ref_slot_addr(operand_id),
+                        RefExprProduct::Unknown => None,
+                    };
+                    if let Some(addr) = addr {
+                        return self.lower_ref_lvalue_incdec(operand_id, addr, op, &referent);
+                    }
+                }
                 match &operand_expr.kind {
                     HirExprKind::Local(sid) => {
                         // 局部变量: 走完整的 SSA 重绑定或 volatile 路径
@@ -2474,9 +3196,24 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         // 因为对象可能是 lvalue/const/pointer 等任意形态)
                         self.lower_incdec_field(*object, *field, op, result_ty)
                     },
-                    _ => Err(LowerIrError::Unsupported(
-                        "increment/decrement of non-local object".to_string(),
-                    )),
+                    // D92: 非局部内存左值（数组 / 指针下标 `buf[i]`、解引用
+                    // `(*p)`）的自增 / 自减。与 D91 复合赋值共用「基数只求一次 →
+                    // Load → Bin → Store」的同一套降级骨架，旧值语义按
+                    // [expr.post.inc]/1；放行与否由纯函数 `mem_lvalue_incdec_form`
+                    // 决定，聚合元素 / 其它形态逐字退回原来的干净拒绝（放开只会
+                    // 把后端未覆盖的形状变成静默错值）。
+                    kind => {
+                        let val_is_aggregate = matches!(
+                            result_ty,
+                            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+                        );
+                        match mem_lvalue_incdec_form(kind, val_is_aggregate) {
+                            Some(mem) => self.lower_incdec_mem(mem, op, result_ty),
+                            None => Err(LowerIrError::Unsupported(
+                                "increment/decrement of non-local object".to_string(),
+                            )),
+                        }
+                    },
                 }
             },
         }
@@ -2585,12 +3322,40 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             PreDec | PostDec => BinOp::Sub,
             _ => unreachable!(),
         };
+        // D88a: [expr.post.inc]/1 「后置形态的值是修改前的旧值」。
+        //
+        // 不能直接用 `old` 算两个结果: `fresh_var(&name)` 给的是**同一个 base 的下一个
+        // 版本**, 而 `ssa::rebuild_block` 把同 base 的全部版本坍缩进同一个 C 局部变量
+        // (见 `dedup_base` / `fresh_syn` 的文档), 于是重建后的 C 里先 `j = j + 1` 再把
+        // `post = j + 0` 按内联搬到使用点重算 —— 读到的是**新值**。
+        // 实测 (与 g++ 逐值对照, 全部静默错值/挂死):
+        //   `int j=0; int a = j++;`   a=1 (应为 0)      `int buf[4]; buf[i++]=7;` 写错槽位
+        //   `int *p=arr; *p++;`        读到 arr[1] (应为 arr[0])
+        // 修法与已经拿对了的静态存储支 (`lower_incdec_static_storage`) 严格同构:
+        // 先用一个**独立 base** (`fresh_syn`, base 全局唯一) 把旧值**冻结**一份, 再由
+        // 它分别算新值与旧值。关键在于 `cap` 有两个使用者 (新值 + 后置旧值), 因此
+        // `use_count <= 1` 不成立 → **不会被内联** → 作为一条真语句留在定义点, 之后
+        // 无论何时何地重算读到的都是冻结住的旧值。(前置形态只用一次, 仍照旧被内联:
+        // 它的值就是写入后的新值, 搬位置不影响结果。)
+        //
+        // 不往 `Inst` 加「禁止内联」标志位而采用「双引用冻结」: `Inst` 有 200+ 个字面
+        // 构造点, 加字段会改动整条管线的共享 IR; 而冻结拷贝本身就是一个可观测的
+        // IR 事实 (与新值/旧值的数据关系), 不需新的全局机制。
+        let cap = self.fresh_syn("incdec_cap", ty.clone());
+        self.push_inst(Inst {
+            dest: Some(cap.clone()),
+            kind: InstKind::Cast {
+                ty: ty.clone(),
+                e: Operand::Var(old),
+            },
+            span: dummy_span(),
+        });
         let new_var = self.fresh_var(&name, result_ty.clone());
         self.push_inst(Inst {
             dest: Some(new_var.clone()),
             kind: InstKind::Bin {
                 op: ast_op,
-                l: Operand::Var(old.clone()),
+                l: Operand::Var(cap.clone()),
                 r: Operand::Int(1),
             },
             span: dummy_span(),
@@ -2599,12 +3364,13 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if matches!(op, PreInc | PreDec) {
             Ok(Operand::Var(new_var))
         } else {
+            // 后置形态: 从冻结拷贝取旧值 (而非已坍缩的 `name` 当前值)
             let post = self.fresh_tmp("postinc", result_ty.clone());
             self.push_inst(Inst {
                 dest: Some(post.clone()),
                 kind: InstKind::Bin {
                     op: BinOp::Add,
-                    l: Operand::Var(old),
+                    l: Operand::Var(cap),
                     r: Operand::Int(0),
                 },
                 span: dummy_span(),
@@ -2616,6 +3382,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// lower Inc/Dec 对成员字段 (FieldAccess HirExprKind):
     /// 总是走内存 load-op-store 路径, 因为对象可以是任意形态
     /// (lvalue/rvalue/pointer/const method 里的 mutable 成员 等)。
+    ///
+    /// **引用数据成员不走这里** (D116 f9): 它已由 `lower_unary_op` 的
+    /// [`ref_expr_product`] 支接到 [`lower_ref_lvalue_incdec`] —— 这里两支都用的是
+    /// 节点自己的类型 (`Ptr` 表示), 对它做 `+1` 再 MemberStore 就是踩别名槽。
     fn lower_incdec_field(
         &mut self,
         object_id: HirExprId,
@@ -2648,6 +3418,128 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.lower_field_store(object_id, field_id, Operand::Var(new_var.clone()))?;
 
         // 4. prefix 返回新值; suffix 返回旧值 (固化到独立临时)
+        if matches!(op, PreInc | PreDec) {
+            Ok(Operand::Var(new_var))
+        } else {
+            let post = self.fresh_tmp("postinc", result_ty.clone());
+            self.push_inst(Inst {
+                dest: Some(post.clone()),
+                kind: InstKind::Bin {
+                    op: BinOp::Add,
+                    l: old_val,
+                    r: Operand::Int(0),
+                },
+                span: dummy_span(),
+            });
+            Ok(Operand::Var(post))
+        }
+    }
+
+    /// D92: 非局部内存左值（`buf[i]` / `(*p)` 形态）的自增 / 自减。
+    ///
+    /// 镜像 D91 `lower_mem_lvalue_compound_assign` 的 `Index` / `Deref` 两臂：基数
+    /// （数组基址 + 下标，或指针地址）**只求一次**，`Load` 取旧值 → `new = old ± 1`
+    /// → `Store` 写回；前置返回新值、后置返回旧值。后置旧值与 D88a / `lower_incdec_field`
+    /// 同法固化到一个 `+0` 临时（`cur` 有两个使用者 ⇒ 不被 SSA 内联折叠，读到冻结旧值）。
+    /// 指针元素的 ±1 由后端按 `Type::Ptr(pointee)` 类型驱动缩放（见
+    /// `codegen/x86_64/emit/expr/binary.rs` 的指针算术），与局部指针自增同一约定，
+    /// 故 `r` 一律 `Int(1)`。
+    fn lower_incdec_mem(
+        &mut self,
+        mem: MemLvalue,
+        op: UnaryOp,
+        result_ty: &Type,
+    ) -> Result<Operand, LowerIrError> {
+        use UnaryOp::*;
+        let ast_op = match op {
+            PreInc | PostInc => BinOp::Add,
+            PreDec | PostDec => BinOp::Sub,
+            _ => unreachable!(),
+        };
+        // 旧值 `cur` 与新值 `new_var` 都由 Index / Deref 两臂各自只求一次基数后产出。
+        let (old_val, new_var) = match mem {
+            MemLvalue::Index { array, index } => {
+                let arr = self.subscript_base_value(array)?;
+                let idx = self.lower_value(index)?;
+                let is_volatile = self.index_is_volatile(array);
+                let cur = self.fresh_syn("mem_incdec_read", result_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(cur.clone()),
+                    kind: InstKind::IndexLoad {
+                        arr: arr.clone(),
+                        idx: idx.clone(),
+                        ty: result_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                let new_var = self.fresh_syn("mem_incdec_new", result_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(new_var.clone()),
+                    kind: InstKind::Bin {
+                        op: ast_op,
+                        l: Operand::Var(cur.clone()),
+                        r: Operand::Int(1),
+                    },
+                    span: dummy_span(),
+                });
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::IndexStore {
+                        arr,
+                        idx,
+                        src: Operand::Var(new_var.clone()),
+                        ty: result_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                (Operand::Var(cur), new_var)
+            },
+            MemLvalue::Deref { ptr } => {
+                // D79: 基数可以是「引用到指针」，取值口径与读路径同一真源；只求一次。
+                let addr = self.deref_base_pointer_value(ptr)?;
+                let ptr_expr = self.get_expr(ptr)?;
+                let is_volatile = ptr_expr.ty.is_volatile();
+                let cur = self.fresh_syn("mem_incdec_read", result_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(cur.clone()),
+                    kind: InstKind::Load {
+                        e: addr.clone(),
+                        ty: result_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                let new_var = self.fresh_syn("mem_incdec_new", result_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(new_var.clone()),
+                    kind: InstKind::Bin {
+                        op: ast_op,
+                        l: Operand::Var(cur.clone()),
+                        r: Operand::Int(1),
+                    },
+                    span: dummy_span(),
+                });
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: addr,
+                        src: Operand::Var(new_var.clone()),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                (Operand::Var(cur), new_var)
+            },
+            // `Field` 由上游 `lower_incdec_field` 处理，`mem_lvalue_incdec_form` 不产出。
+            MemLvalue::Field { .. } => {
+                return Err(LowerIrError::Unsupported(
+                    "increment/decrement of non-local object".to_string(),
+                ))
+            },
+        };
+        // 前置返回新值；后置返回旧值（固化到独立临时，同 `lower_incdec_field`）。
         if matches!(op, PreInc | PreDec) {
             Ok(Operand::Var(new_var))
         } else {
@@ -2717,13 +3609,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         cond: HirExprId,
         then_expr: HirExprId,
         else_expr: HirExprId,
+        result_cxx_ty: &CxxType,
         result_ty: &Type,
     ) -> Result<Operand, LowerIrError> {
         let then_bb = self.unique_bb("cond_then");
         let else_bb = self.unique_bb("cond_else");
         let merge_bb = self.unique_bb("cond_merge");
 
-        let cond_val = self.lower_expr(cond)?;
+        let cond_val = self.lower_value(cond)?;
         self.set_term(Terminator::Branch {
             cond: cond_val,
             t: then_bb.clone(),
@@ -2734,13 +3627,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 真分支: 只在这里降级 then_expr
         self.current_bb = then_bb;
-        let then_val = self.lower_expr(then_expr)?;
+        // D116: 分支按**条件式的结果类型**定语境 (结果是引用 ⇒ 分支是绑定, 给地址)。
+        let then_val = self.lower_operand_for_target(result_cxx_ty, then_expr)?;
         self.push_branch_result(&result_base, result_ty, then_val);
         self.set_term(Terminator::Jump(merge_bb.clone()));
 
         // 假分支: 只在这里降级 else_expr
         self.current_bb = else_bb;
-        let else_val = self.lower_expr(else_expr)?;
+        let else_val = self.lower_operand_for_target(result_cxx_ty, else_expr)?;
         self.push_branch_result(&result_base, result_ty, else_val);
         self.set_term(Terminator::Jump(merge_bb.clone()));
 
@@ -2765,7 +3659,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let merge_bb = self.unique_bb("and_merge");
 
         // 先求 lhs
-        let lhs = self.lower_expr(lhs_id)?;
+        let lhs = self.lower_value(lhs_id)?;
         self.set_term(Terminator::Branch {
             cond: lhs,
             t: then_bb.clone(),
@@ -2776,7 +3670,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // then 块：计算 rhs 并写入结果
         self.current_bb = then_bb.clone();
-        let rhs = self.lower_expr(rhs_id)?;
+        let rhs = self.lower_value(rhs_id)?;
         self.push_logical_result(&result_base, rhs);
         self.set_term(Terminator::Jump(merge_bb.clone()));
 
@@ -2807,7 +3701,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let else_bb = self.unique_bb("or_else");
         let merge_bb = self.unique_bb("or_merge");
 
-        let lhs = self.lower_expr(lhs_id)?;
+        let lhs = self.lower_value(lhs_id)?;
         self.set_term(Terminator::Branch {
             cond: lhs,
             t: then_bb.clone(),
@@ -2823,7 +3717,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // else 块：计算 rhs 并写入结果
         self.current_bb = else_bb.clone();
-        let rhs = self.lower_expr(rhs_id)?;
+        let rhs = self.lower_value(rhs_id)?;
         self.push_logical_result(&result_base, rhs);
         self.set_term(Terminator::Jump(merge_bb.clone()));
 
@@ -2840,6 +3734,18 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     fn lower_assign(&mut self, lhs_id: HirExprId, rhs: Operand) -> Result<Operand, LowerIrError> {
         let lhs_expr = self.get_expr(lhs_id)?;
+
+        // D75: 左侧是「一次返回引用的调用」(`f() = v` / `vec[i] = v`)。libcpp 的
+        // 真实形状: `LINEMAPS_USED (set, macro_p) = n` (`include/line-map.h:923` 的
+        // 引用返回重载) 与 `d->targets[d->quote_lwm] = t` (`mkdeps.cc:63` 的
+        // `T &operator[]`)。判据见 `ref_lvalue_designated_addr` —— 它复用 D79 的同一张表。
+        //
+        // 按**引用赋值语义**走 ([expr.ass]/1: `T&` 左侧写的就是所指对象), 与
+        // `Local` 那支 `scalar_ref_referent` 的「对引用变量赋值」严格同构 ——
+        // 差别只在地址来自调用结果而不是引用变量的栈槽。
+        if let Some(referent) = ref_lvalue_designated_addr(&lhs_expr) {
+            return self.lower_ref_lvalue_store(lhs_id, &referent, rhs);
+        }
 
         match &lhs_expr.kind {
             HirExprKind::Local(sym_id) => {
@@ -2887,6 +3793,50 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     return Ok(Operand::Var(casted));
                 }
 
+                // D125: **对聚合引用变量赋值** (`P& r = d; r = s;` /
+                // `void f(P& o){ o = s; }`)。引用不可 reseated ([dcl.ref]/5), 语义是
+                // 「把右侧整体写进所指对象」——与上面 `scalar_ref_referent` 支严格对称。
+                // 此前这一支无人接住, 落到下面 `new_var` 的 SSA 版本重绑定: 把存放**所指
+                // 对象地址**的那个槽踩成结构体值, 所指对象纹丝不动 (实测 `out = src`
+                // g++ `7 8` / dcc `0 0` = 静默丢失, §0.3 D125)。
+                // **写穿目前只在所指尺寸恰等于一个指针宽度时发射**:
+                // 注 (**D126** 后订正): `src/ssa.rs::store_pointee_ty` 现已**原样保留**
+                // `Struct`/`Union` pointee (不再一律降 `Void`), 故经地址 `Store` 已能
+                // 走后端「按值整体拷贝」全宽路径 —— D125 首版所依据的「整体拷贝不走
+                // Store、后端回退固定 8 字节」前提**已过时**。本支仍保守只放行 == 8:
+                // 引用左值作整体赋值在真实代码里罕见、放宽到任意尺寸需另站验证引用槽
+                // 确为 `Ptr(所指)` 且 probe 无新回归 (单站单根因纪律), 故此处不改行为。
+                //   • 尺寸 == 8: 那一次 `mov` 恰好覆盖整个对象, 逐字节正确 (与 `*dp = *sp`
+                //     两 int 已经成立的形状同宽), 发写穿 Store;
+                //   • 尺寸 != 8: 换成本文件既有立场一致的**干净拒绝**, 绝不静默错值/越界
+                //     (即便全宽机制已在 D126 落地, 本支的放宽属于独立待办, 不在此并修)。
+                if let Some(CxxType::Class(cid)) = aggregate_ref_referent(&sym_ty) {
+                    let referent_size = self.lowerer.abis.get(&cid).map(|abi| abi.size);
+                    if referent_size != Some(POINTER_SIZE) {
+                        return Err(LowerIrError::Unsupported(format!(
+                            "whole-object assignment through a reference to a {} aggregate \
+                             (size-complete aggregate copy is not implemented; §0.3 D126)",
+                            match referent_size {
+                                Some(sz) => format!("{}-byte", sz),
+                                None => "unknown-size".to_string(),
+                            }
+                        )));
+                    }
+                    let slot = self.locals.get(&name).cloned().ok_or_else(|| {
+                        LowerIrError::Internal(format!("local variable '{}' not found", name))
+                    })?;
+                    self.push_inst(Inst {
+                        dest: None,
+                        kind: InstKind::Store {
+                            e: Operand::Var(slot),
+                            src: rhs.clone(),
+                            is_volatile: sym_is_volatile,
+                        },
+                        span: dummy_span(),
+                    });
+                    return Ok(rhs);
+                }
+
                 let new_var = self.fresh_var(&name, ty.clone());
 
                 let inst = Inst {
@@ -2932,7 +3882,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
             HirExprKind::Dereference(inner_id) => {
                 // *ptr = val → Store
-                let ptr = self.lower_expr(*inner_id)?;
+                // D79: 基数可以是「引用到指针」(`*r = v`), 取值口径与读路径同一真源。
+                let ptr = self.deref_base_pointer_value(*inner_id)?;
                 let inner_expr = self.get_expr(*inner_id)?;
                 let is_volatile = inner_expr.ty.is_volatile();
                 let inst = Inst {
@@ -2952,8 +3903,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
             HirExprKind::Index { array, index } => {
                 // a[i] = v → IndexStore
-                let arr = self.lower_expr(*array)?;
-                let idx = self.lower_expr(*index)?;
+                let arr = self.subscript_base_value(*array)?;
+                let idx = self.lower_value(*index)?;
                 let is_volatile = self.index_is_volatile(*array);
                 // 元素类型 = `a[i]` 这个左值自身的类型 (不是 `a` 的类型):
                 // 它决定 C 后端的元素字节步长与存宽。以前丢给 SSA 后重建为
@@ -2980,7 +3931,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 op: crate::cpp::hir::UnaryOp::Deref,
                 operand,
             } => {
-                let ptr = self.lower_expr(*operand)?;
+                // D79: 同 `Dereference` 臂 —— 基数可能是「引用到指针」。
+                let ptr = self.deref_base_pointer_value(*operand)?;
                 let inner_expr = self.get_expr(*operand)?;
                 let is_volatile = inner_expr.ty.is_volatile();
                 let inst = Inst {
@@ -3004,6 +3956,329 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     // --- compound assignment ---
 
+    /// D75 + D116 f9: 把值写进「`lower_expr` 给地址」那一族引用左值**所指的对象**。
+    ///
+    /// 判据就是 [`ref_lvalue_designated_addr`]: 返回引用的调用 `f() = v`、引用数据
+    /// 成员 `x.r = v`、引用结果的条件式 / 逗号式 / 到引用的 cast `(c ? r1 : r2) = v`。
+    /// `lower_expr` 对这种节点给的是所指对象的**地址** (引用在 ABI 层就是地址),
+    /// 所以它直接就是 `Store` 的目标; 写之前按所指类型做一次 `Cast`, 与
+    /// `lower_assign` 的 `ref_store_val` 那支同一口径。返回值就是被写进去的值
+    /// ([expr.ass]/1: 赋值表达式的结果是左侧的 lvalue, 值为写入值)。
+    fn lower_ref_lvalue_store(
+        &mut self,
+        lhs_id: HirExprId,
+        referent: &CxxType,
+        rhs: Operand,
+    ) -> Result<Operand, LowerIrError> {
+        let lhs_expr = self.get_expr(lhs_id)?;
+        let addr = self.lower_expr(lhs_id)?;
+        let val_ty = self.lowerer.lower_type(referent)?;
+        let is_volatile = lhs_expr.ty.is_volatile();
+        let casted = self.fresh_syn("ref_call_store_val", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(casted.clone()),
+            kind: InstKind::Cast { ty: val_ty, e: rhs },
+            span: dummy_span(),
+        });
+        self.push_inst(Inst {
+            dest: None,
+            kind: InstKind::Store {
+                e: addr,
+                src: Operand::Var(casted.clone()),
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(casted))
+    }
+
+    /// D75 + D116 f9: 「`lower_expr` 给地址」那一族引用左值作左侧的复合赋值
+    /// (`f() += v` / `vec[i] *= v` / `x.r += v`)。
+    ///
+    /// 值类型必须取**所指**类型而不是节点自己的类型: 引用节点的 `lower_type` 是
+    /// `Ptr`, 拿它做 `Bin` 就是「所指对象的地址 + v」再写回槽 (实测 `x.r += 3` 之后
+    /// `a` 仍是 1, 且槽里的地址被踩成 `&a + 3`)。
+    ///
+    /// 为什么不能复用既有那条 `lower_binary_op` + `lower_assign` 的分解:
+    /// 1. **读侧要值、写侧要地址**。`lower_binary_op` 里 `lower_expr(lhs)` 拿到的是
+    ///    所指对象的地址 (§0.3 D81), 于是 `LINEMAPS_USED (set, mk) += num` 会算出
+    ///    `地址 + num` 再写回 `地址 + num` —— 从干净拒绝变成静默错值 + 越界写。
+    ///    这正是 D79 把 `deref_base_form` 抽成单一真源后要一并照顾的另一侧。
+    /// 2. **左侧只求值一次** ([expr.ass]/6)。分解式写法会把调用发两遍,
+    ///    `v[i++] += 1` 这类形状就多走一次副作用。地址只求一次、读写共用。
+    fn lower_ref_lvalue_compound_assign(
+        &mut self,
+        op: BinaryOp,
+        lhs_id: HirExprId,
+        rhs_id: HirExprId,
+        referent: &CxxType,
+    ) -> Result<Operand, LowerIrError> {
+        let lhs_expr = self.get_expr(lhs_id)?;
+        let is_volatile = lhs_expr.ty.is_volatile();
+        let val_ty = self.lowerer.lower_type(referent)?;
+        let ast_op = ast_bin_op(op).ok_or_else(|| {
+            LowerIrError::Unsupported(format!("compound assignment with binary op {:?}", op))
+        })?;
+        // 调用只求值一次: 结果即所指对象的地址。
+        let addr = self.lower_expr(lhs_id)?;
+        let cur = self.fresh_syn("ref_call_read", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(cur.clone()),
+            kind: InstKind::Load {
+                e: addr.clone(),
+                ty: val_ty.clone(),
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        let rhs = self.lower_value(rhs_id)?;
+        let result = self.fresh_syn("ref_call_result", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(result.clone()),
+            kind: InstKind::Bin {
+                op: ast_op,
+                l: Operand::Var(cur),
+                r: rhs,
+            },
+            span: dummy_span(),
+        });
+        self.push_inst(Inst {
+            dest: None,
+            kind: InstKind::Store {
+                e: addr,
+                src: Operand::Var(result.clone()),
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(result))
+    }
+
+    /// D116 f9: 「`lower_expr` 给地址」那一族引用左值作操作数的自增 / 自减
+    /// (`f()++` / `x.r++` / `r++`)。
+    ///
+    /// 与 [`lower_ref_lvalue_compound_assign`] 同一条底座: 读要**值** (`Load` 所指对象)、
+    /// 写要**地址** (`lower_expr` / 引用槽里那个值), 且左侧只求值一次 ([expr.ass]/6 +
+    /// [expr.incdec]/2: 递增的是操作数所指的对象)。值类型取**所指**类型, 理由同那里。
+    /// 前置返回新值、后置返回旧值 (旧值固化到 `+0` 临时, 与 `lower_incdec_mem` 同法,
+    /// 免得 SSA 内联把已被改写的那个读值再算一遍)。
+    fn lower_ref_lvalue_incdec(
+        &mut self,
+        lhs_id: HirExprId,
+        addr: Operand,
+        op: UnaryOp,
+        referent: &CxxType,
+    ) -> Result<Operand, LowerIrError> {
+        use UnaryOp::*;
+        let lhs_expr = self.get_expr(lhs_id)?;
+        let is_volatile = lhs_expr.ty.is_volatile();
+        let val_ty = self.lowerer.lower_type(referent)?;
+        let ast_op = match op {
+            PreInc | PostInc => BinOp::Add,
+            PreDec | PostDec => BinOp::Sub,
+            _ => unreachable!(),
+        };
+        let cur = self.fresh_syn("ref_incdec_read", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(cur.clone()),
+            kind: InstKind::Load {
+                e: addr.clone(),
+                ty: val_ty.clone(),
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        let new_var = self.fresh_syn("ref_incdec_new", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(new_var.clone()),
+            kind: InstKind::Bin {
+                op: ast_op,
+                l: Operand::Var(cur.clone()),
+                r: Operand::Int(1),
+            },
+            span: dummy_span(),
+        });
+        self.push_inst(Inst {
+            dest: None,
+            kind: InstKind::Store {
+                e: addr,
+                src: Operand::Var(new_var.clone()),
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        if matches!(op, PreInc | PreDec) {
+            return Ok(Operand::Var(new_var));
+        }
+        let post = self.fresh_tmp("postinc", val_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(post.clone()),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::Var(cur),
+                r: Operand::Int(0),
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(post))
+    }
+
+    /// D91: 左侧是**内存左值** (`a[i]` / `*p` / `o.f`) 的复合赋值 —— 左侧只求值一次。
+    ///
+    /// [expr.ass]/6: `E1 op= E2` 与 `E1 = E1 op E2` 等价, 但 **E1 只被求值一次**。
+    /// 既有分解 (`lower_binary_op` 读一遍左侧 + `lower_assign` 写一遍左侧) 不满足
+    /// 这条, 于是左侧里每一份求值代价都翻倍:
+    ///  - `buf[i++] += 5`: 下标自增走两遍 → 读 `buf[0]`、写 `buf[1]` (实测 gcc
+    ///    `105 106 107` vs dcc `100 105 102`, 静默错值);
+    ///  - `*p++ += 5` / `gbase()[0] += 5` / `gsobj(1).v += 7`: 指针步进、调用各
+    ///    多执行一次 (实测调用计数 gcc 1 vs dcc 2)。
+    ///
+    /// 这里把地址材料只求一次, Load→Bin→Store 共用它。
+    ///
+    /// **定序保持不动**: 仍是先读 E1 的值、再降 E2 (与旧分解同序)。C++17
+    /// [expr.ass]/1 要求 E2 先于 E1, 但实测 g++ 自己也不一致: 标量左侧
+    /// `gsc += gsink()` 按 E2 先 (95), 元素左侧 `glob[0] += gsink()` 按 E1 先 (6)。
+    /// 翻转定序会把今天与 g++ 一致的元素形状改坏, 因此这一条留给 §0.3 D93。
+    ///
+    /// 返回值就是被写进去的值 ([expr.ass]/1)。旧分解在这里返回 `lower_assign` 的
+    /// `Operand::Void`, 于是 `int v = (buf[0] += 5);` 拿到 0 (实测 gcc 105 vs dcc 0,
+    /// 也是静默错值); 本形顺带把它接对。语句语境下该操作数被丢弃, 与旧路径同效。
+    fn lower_mem_lvalue_compound_assign(
+        &mut self,
+        mem: MemLvalue,
+        op: BinaryOp,
+        val_ty: Type,
+        rhs_id: HirExprId,
+    ) -> Result<Operand, LowerIrError> {
+        let ast_op = ast_bin_op(op).ok_or_else(|| {
+            LowerIrError::Unsupported(format!("compound assignment with binary op {:?}", op))
+        })?;
+        match mem {
+            MemLvalue::Index { array, index } => {
+                // 基数与下标只求一次: 读 (`IndexLoad`) 与写 (`IndexStore`) 共用。
+                // 元素类型 = `a[i]` 这个左值自身的类型 (与 `lower_assign` 的 `Index`
+                // 臂同一真源), 它决定后端的元素步长与存宽。
+                let arr = self.subscript_base_value(array)?;
+                let idx = self.lower_value(index)?;
+                let is_volatile = self.index_is_volatile(array);
+                let cur = self.fresh_syn("mem_cmpd_read", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(cur.clone()),
+                    kind: InstKind::IndexLoad {
+                        arr: arr.clone(),
+                        idx: idx.clone(),
+                        ty: val_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                let rhs = self.lower_value(rhs_id)?;
+                let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(result.clone()),
+                    kind: InstKind::Bin {
+                        op: ast_op,
+                        l: Operand::Var(cur),
+                        r: rhs,
+                    },
+                    span: dummy_span(),
+                });
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::IndexStore {
+                        arr,
+                        idx,
+                        src: Operand::Var(result.clone()),
+                        ty: val_ty,
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                Ok(Operand::Var(result))
+            },
+            MemLvalue::Deref { ptr } => {
+                // D79: 基数可以是「引用到指针」, 取值口径与读路径同一真源; 只求一次。
+                let addr = self.deref_base_pointer_value(ptr)?;
+                let ptr_expr = self.get_expr(ptr)?;
+                let is_volatile = ptr_expr.ty.is_volatile();
+                let cur = self.fresh_syn("mem_cmpd_read", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(cur.clone()),
+                    kind: InstKind::Load {
+                        e: addr.clone(),
+                        ty: val_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                let rhs = self.lower_value(rhs_id)?;
+                let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(result.clone()),
+                    kind: InstKind::Bin {
+                        op: ast_op,
+                        l: Operand::Var(cur),
+                        r: rhs,
+                    },
+                    span: dummy_span(),
+                });
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: addr,
+                        src: Operand::Var(result.clone()),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                Ok(Operand::Var(result))
+            },
+            MemLvalue::Field { object, field } => {
+                // 对象基数只求一次, 而且必须以**字段地址**做读写:
+                // `MemberLoad`/`MemberStore` 的 obj 若是「结构体元素的下标载入」,
+                // 那是一个**临时副本** —— 副本被读写两处共用时, 写入落在副本上
+                // (实测 `objs[1].v += 5` 丢写); 旧分解里 store 的 obj 是刚刚定义的
+                // 那个 IndexLoad (SSA 单使用点被折叠回 `objs[1].v`) 才侥幸生效。
+                // 取 `&o.f` = 对象基址 + 字段偏移 (与 `lower_address_of` 同一真源),
+                // 读写都走标量 Load/Store, 基数天然只求一次。
+                let ptr_ty = Type::Ptr(Box::new(QualType::new(val_ty.clone())));
+                let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
+                let is_volatile = self.obj_base_is_volatile(object);
+                let cur = self.fresh_syn("mem_cmpd_read", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(cur.clone()),
+                    kind: InstKind::Load {
+                        e: addr.clone(),
+                        ty: val_ty.clone(),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                let rhs = self.lower_value(rhs_id)?;
+                let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(result.clone()),
+                    kind: InstKind::Bin {
+                        op: ast_op,
+                        l: Operand::Var(cur),
+                        r: rhs,
+                    },
+                    span: dummy_span(),
+                });
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: addr,
+                        src: Operand::Var(result.clone()),
+                        is_volatile,
+                    },
+                    span: dummy_span(),
+                });
+                Ok(Operand::Var(result))
+            },
+        }
+    }
+
     fn lower_compound_assign(
         &mut self,
         op: BinaryOp,
@@ -3012,7 +4287,22 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         // 分解为: tmp = lhs op rhs; lhs = tmp
         let lhs_expr = self.get_expr(lhs_id)?;
+        // D75: 左侧是返回引用的调用时不能这样分解, 见
+        // `lower_ref_lvalue_compound_assign` 的两条理由。
+        if let Some(referent) = ref_lvalue_designated_addr(&lhs_expr) {
+            return self.lower_ref_lvalue_compound_assign(op, lhs_id, rhs_id, &referent);
+        }
         let result_ty = self.lowerer.lower_type(&lhs_expr.ty)?;
+        // D91: 左侧是内存左值时也不能这样分解 —— 它把左侧降了两遍。
+        // 判据在纯函数 `mem_lvalue_compound_form` 里, 返回 `None` 的形状
+        // (含聚合元素/字段、`ast_bin_op` 认不出的算子) 一律逐字退回上面的分解。
+        let val_is_aggregate = matches!(
+            result_ty,
+            Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+        );
+        if let Some(mem) = mem_lvalue_compound_form(op, &lhs_expr.kind, val_is_aggregate) {
+            return self.lower_mem_lvalue_compound_assign(mem, op, result_ty, rhs_id);
+        }
         let value = self.lower_binary_op(op, lhs_id, rhs_id, &result_ty)?;
         self.lower_assign(lhs_id, value)
     }
@@ -3039,6 +4329,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             HirExprKind::Local(_)
                 | HirExprKind::Global(_)
                 | HirExprKind::FieldAccess { .. }
+                | HirExprKind::Index { .. }
                 | HirExprKind::Dereference(_)
                 | HirExprKind::UnaryOp {
                     op: UnaryOp::Deref,
@@ -3062,23 +4353,39 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         &mut self,
         param_ty: Option<&CxxType>,
         arg_id: HirExprId,
+        is_vararg_slot: bool,
     ) -> Result<Operand, LowerIrError> {
-        if matches!(param_ty, Some(CxxType::LValueRef(_)) | Some(CxxType::RValueRef(_))) {
+        if let Some(pt @ (CxxType::LValueRef { .. } | CxxType::RValueRef { .. })) = param_ty {
             let arg_expr = self.get_expr(arg_id)?;
             // 实参**自身是引用变量** (`int& r = x; f(r)`): 它已经按 ABI 存放
             // 为地址, 直接传那个存放值 —— 走 `lower_expr` 会插入一次载入
             // (引用现在被建模为「按地址间接访问的对象'), 被调函数收到
             // 对象值当指针用 —— 实测 `ti.before(ti)` SIGSEGV。
-            if let Some(addr) = self.named_ref_slot_addr(arg_id) {
-                return Ok(addr);
-            }
-            if Self::is_addressable_glvalue(&arg_expr.kind) {
-                return self.lower_object_lvalue_addr(arg_id);
+            // 具名左值实参 (`f (p)` 里 `P&`): 传那个对象的左值地址。
+            //
+            // D116 f9 (复审 M2 的另一半): 这两条支路拿到的地址都必须再经
+            // [`bind_referent_addr`] 修整。形参是基类引用而实参是派生对象
+            // (`read_z (d)`, `d` 是 `D`; 或 `D& r = d; read_z (r)`) 时要加**基类子对象
+            // 偏移** —— sema 只在它能记账的隐式转换前插 `BaseCast`, 引用绑定的实参
+            // 这一族它不插, 于是被调函数按 `B` 的布局读派生对象的首地址, 拿到的却是
+            // `d.x` (实测 g++ `30` / dcc `1`, 静默错值)。偏移只从布局层查询, 与
+            // `lower_base_cast` 同一个真源; 绑地址的类型记账也只在同一处做。
+            let bound = if let Some(addr) = self.named_ref_slot_addr(arg_id) {
+                Some(addr)
+            } else if Self::is_addressable_glvalue(&arg_expr.kind) {
+                Some(self.lower_object_lvalue_addr(arg_id)?)
+            } else {
+                None
+            };
+            if let Some(addr) = bound {
+                return self.bind_referent_addr(addr, &arg_expr.ty, pt);
             }
             // M53: 走到这里 = 实参是**右值** (字面量 / 表达式结果), 而形参是引用.
             // C++ 要在调用方的栈上物化一个临时对象再把它的地址传过去.
             let inner = match param_ty {
-                Some(CxxType::LValueRef(t)) | Some(CxxType::RValueRef(t)) => t.clone(),
+                Some(CxxType::LValueRef { to: t, .. }) | Some(CxxType::RValueRef { to: t, .. }) => {
+                    t.clone()
+                },
                 _ => unreachable!(),
             };
             if matches!(&*inner, CxxType::Class(_)) {
@@ -3089,7 +4396,57 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             let value = self.lower_expr(arg_id)?;
             return self.materialize_ref_temp(value, &ir_ty);
         }
-        self.lower_expr(arg_id)
+        let op = self.lower_value(arg_id)?;
+        // 变参槽的实参要过默认参数促升 ([expr.call]/7)。引用形参分支在上面
+        // 提前返回, 它和变参槽不会重叠 (变参槽没有声明的形参类型)。
+        if is_vararg_slot {
+            self.promote_vararg_arg(op, arg_id)
+        } else {
+            Ok(op)
+        }
+    }
+
+    /// [expr.call]/7 + [conv.prom]: **变参尾部实参的默认参数促升**。
+    ///
+    /// `printf("%g", 2.5f)` 里实参的静态类型是 `float`, 但它落在变参槽, 标准
+    /// 强制先把它促升成 `double` 再传。native 管线不把外部原型发进
+    /// `prog.decls` (实测 `build_extern_func_decl` 对 `printf` 一次都不调用),
+    /// 所以共用 codegen 那份按**函数名**查 `variadic_funcs` 的 C 路径在本管线
+    /// 里永远查不到 —— 于是 f32 位模式被 `movss` 按 4 字节写进 8 字节槽, 高 4
+    /// 字节是垃圾 (实测 g++ `2.5` / dcc `5.31535e-315`, D67)。
+    ///
+    /// 判据只有一条: callee 的类型表里有 `...`, 且实参下标超过了**固定形参数**。
+    /// 不看函数名、不看类型名文本 —— 那正是旧形状把类型身份弄丢的地方。
+    ///
+    /// 整型一侧不再补促升: 实测矩阵 (char / signed char / unsigned char / short /
+    /// unsigned short / bool / 枚举 / wchar_t) 与 g++ 逐字一致 —— SysV 的 GP 槽
+    /// 本来就按 64 位搬运, 符号/零扩展在实参加载时已完成, 再插一条 cast 只是噪声。
+    fn promote_vararg_arg(
+        &mut self,
+        op: Operand,
+        arg_id: HirExprId,
+    ) -> Result<Operand, LowerIrError> {
+        let ty = self.get_expr(arg_id)?.ty.clone();
+        // 走 `lower_type` 而不是直接匹 `CxxType::Float { bits: 32 }`: typedef /
+        // using 名字 (`typedef float myf`) 在类型层是 `Alias`, 自己匹会漏。
+        if !matches!(self.lowerer.lower_type(&ty)?, Type::Float) {
+            return Ok(op);
+        }
+        // 字面量直接在操作数上改宽度: f32 → f64 是**无损**的, 既不需要运行期
+        // cvtss2sd, 也不多一条指令。
+        if let Operand::Float(crate::ast::FloatConst::F32(v), _) = op {
+            return Ok(Operand::Float(crate::ast::FloatConst::F64(f64::from(v)), Type::Double));
+        }
+        let dest = self.fresh_syn("va_prom", Type::Double);
+        self.push_inst(Inst {
+            dest: Some(dest.clone()),
+            kind: InstKind::Cast {
+                ty: Type::Double,
+                e: op,
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(dest))
     }
 
     /// M53: 把一个**已算好的标量值**存进一个新物化的局部临时量, 返回它的地址.
@@ -3138,11 +4495,15 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let fn_name = self.lowerer.symbol_name(sym);
                 let fn_ty = self.lowerer.lower_type(&sym.ty)?;
 
-                // 判断是否为成员方法（有 owner class）
+                // 判断是否为成员方法（有 owner class）。静态成员函数 (`is_static`)
+                // 无 `this`: sema 已按无 this 的 `Direct` 发射调用, 这里若仍按成员
+                // 把 args[0] 当成 this, 会与形参表错位 (按值返回聚合体的隐藏返回
+                // 缓冲指针被当 this, 真正的实参丢失 -> 静默错值)。
                 let is_member = matches!(
                     sym.kind,
                     CxxSymbolKind::Method | CxxSymbolKind::Constructor | CxxSymbolKind::Destructor
-                ) && sym.owner.is_some();
+                ) && sym.owner.is_some()
+                    && !sym.is_static;
                 let this_owner = sym.owner.unwrap_or(SymbolId(0));
                 // 形参类型表必须在 `sym` 借用结束后再取 (它要 &mut self)。
                 let param_tys = self.function_params(*sym_id);
@@ -3173,15 +4534,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // 获取对象类型的 class
                     let object_expr_data = self.get_expr(object_expr)?;
                     let _object_class = match &object_expr_data.ty {
-                        CxxType::Pointer(inner) => match inner.as_ref() {
+                        CxxType::Pointer { to: inner, .. } => match inner.as_ref() {
                             CxxType::Class(cid) => Some(*cid),
                             _ => None,
                         },
-                        CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => {
-                            match inner.as_ref() {
-                                CxxType::Class(cid) => Some(*cid),
-                                _ => None,
-                            }
+                        CxxType::LValueRef { to: inner, .. }
+                        | CxxType::RValueRef { to: inner, .. } => match inner.as_ref() {
+                            CxxType::Class(cid) => Some(*cid),
+                            _ => None,
                         },
                         CxxType::Class(cid) => Some(*cid),
                         _ => None,
@@ -3193,9 +4553,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         // 如果对象的类 != 方法所在的类，说明需要做基类转换
                         if obj_class != this_owner_class {
                             // 用 base cast 方式调整 this 指针
-                            let target_ty = self.lowerer.lower_type(&CxxType::Pointer(
-                                Box::new(CxxType::Class(this_owner_class)),
-                            ))?;
+                            let target_ty = self.lowerer.lower_type(&CxxType::ptr(Box::new(
+                                CxxType::Class(this_owner_class),
+                            )))?;
                             self.adjust_pointer_to_base(
                                 object,
                                 obj_class,
@@ -3222,15 +4582,22 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     } else {
                         0
                     };
+                    let variadic = params_end_with_ellipsis(&param_tys);
+                    let fixed_len = fixed_param_count(&param_tys);
                     for (i, arg_id) in args[1..].iter().enumerate() {
-                        let pt = param_tys.get(i + param_offset);
-                        lowered_args.push(self.lower_call_arg(pt, *arg_id)?);
+                        let idx = i + param_offset;
+                        let pt = param_tys.get(idx);
+                        let is_vararg_slot = variadic && idx >= fixed_len;
+                        lowered_args.push(self.lower_call_arg(pt, *arg_id, is_vararg_slot)?);
                     }
                 } else {
                     // 非成员函数
+                    let variadic = params_end_with_ellipsis(&param_tys);
+                    let fixed_len = fixed_param_count(&param_tys);
                     for (i, arg_id) in args.iter().enumerate() {
                         let pt = param_tys.get(i);
-                        lowered_args.push(self.lower_call_arg(pt, *arg_id)?);
+                        let is_vararg_slot = variadic && i >= fixed_len;
+                        lowered_args.push(self.lower_call_arg(pt, *arg_id, is_vararg_slot)?);
                     }
                 }
 
@@ -3270,12 +4637,102 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     Ok(Operand::Var(dest))
                 }
             },
+            HirCallee::Indirect(callee_expr) => {
+                // 函数指针调用 `fp(args)` / `(*fp)(args)` (缺陷 D40)。
+                //
+                // `(*fp)` 里的 `*` 是**函数指示符转换** ([expr.unary.op]/4: 结果
+                // 是函数左值, 随即按 [conv.func] 又退化回指针), 不是一次真实读取。
+                // 直接把 HIR 的 Deref 降成 `Load` 会把指针槽当对象载入, SSA→AST
+                // 重建后成为 `Deref{ty: Function}`, 而 codegen 只在「结果类型是
+                // 函数」时才剥这层壳 (见 codegen/x86_64/emit/expr/call.rs 里关于
+                // 双重加载的同一判据) —— 两侧错位时会把函数体首字节当地址。
+                // 故在 HIR 上就取**指针本身**。
+                let callee_data = self.get_expr(*callee_expr)?;
+                let ptr_expr = match &callee_data.kind {
+                    HirExprKind::UnaryOp {
+                        op: UnaryOp::Deref,
+                        operand,
+                    } => *operand,
+                    _ => *callee_expr,
+                };
+                // 形参表从指针所指的函数类型取, 与 `Direct` 同一 ABI 适配路径
+                // (`lower_call_arg` 按形参类型做 byval/sret/浮点分类)。
+                //
+                // **窄门控** (零回归要求): 只放行 callee 类型确为函数 / 函数指针 /
+                // 函数引用的情形。其余形态 (无捕获 lambda 的闭包对象、带
+                // `operator()` 的类、`auto` 推出来的非函数类型) 必须继续报硬错 ——
+                // 它们槽里装的不是函数地址, 发成 `call *reg` 会把干净拒绝升级成
+                // 运行期段错误 (实测 `auto f = [](int x){return x;}; f(1)` 直接
+                // SIGSEGV, 而 D40 之前这条 TU 是 E0500 干净拒绝)。`Vec::new()`
+                // 兜底等于「拿不到形参表就按无参调」, 正是该误例的来源。
+                let param_tys: Vec<CxxType> = match &callee_data.ty {
+                    CxxType::Function { params, .. } => params.clone(),
+                    CxxType::Pointer { to: inner, .. }
+                    | CxxType::LValueRef { to: inner, .. }
+                    | CxxType::RValueRef { to: inner, .. } => match inner.as_ref() {
+                        CxxType::Function { params, .. } => params.clone(),
+                        other => {
+                            return Err(LowerIrError::Unsupported(format!(
+                                "indirect call target is not a function pointer: {other:?}"
+                            )))
+                        },
+                    },
+                    other => {
+                        return Err(LowerIrError::Unsupported(format!(
+                            "indirect call target is not a function pointer: {other:?}"
+                        )))
+                    },
+                };
+                let callee_op = self.lower_value(ptr_expr)?;
+                // callee 必须是一个装着函数地址的值; 其余形态 (常量 / Void)
+                // 说明上游类型信息缺失, 保持旧的硬错而不是发出错码。
+                if !matches!(
+                    callee_op,
+                    Operand::Var(_) | Operand::FnAddr(..) | Operand::SymAddr(..)
+                ) {
+                    return Err(LowerIrError::Unsupported(
+                        "indirect call target is not a callable value".to_string(),
+                    ));
+                }
+                let mut lowered_args = Vec::with_capacity(args.len());
+                let variadic = params_end_with_ellipsis(&param_tys);
+                let fixed_len = fixed_param_count(&param_tys);
+                for (i, arg_id) in args.iter().enumerate() {
+                    let pt = param_tys.get(i);
+                    let is_vararg_slot = variadic && i >= fixed_len;
+                    lowered_args.push(self.lower_call_arg(pt, *arg_id, is_vararg_slot)?);
+                }
+                if ret_ty == &Type::Void {
+                    self.push_inst(Inst {
+                        dest: None,
+                        kind: InstKind::Call {
+                            callee: callee_op,
+                            args: lowered_args,
+                            ret_ty: ret_ty.clone(),
+                        },
+                        span: dummy_span(),
+                    });
+                    Ok(Operand::Void)
+                } else {
+                    let dest = self.fresh_syn("icall_result", ret_ty.clone());
+                    self.push_inst(Inst {
+                        dest: Some(dest.clone()),
+                        kind: InstKind::Call {
+                            callee: callee_op,
+                            args: lowered_args,
+                            ret_ty: ret_ty.clone(),
+                        },
+                        span: dummy_span(),
+                    });
+                    Ok(Operand::Var(dest))
+                }
+            },
             HirCallee::Virtual {
                 method,
                 slot,
                 this_adjust,
             } => self.lower_virtual_call(*method, *slot, this_adjust, args, ret_ty),
-            _ => Err(LowerIrError::Unsupported("indirect/ctor/dtor calls".to_string())),
+            _ => Err(LowerIrError::Unsupported("ctor/dtor calls".to_string())),
         }
     }
 
@@ -3375,13 +4832,15 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 获取对象类型的 class（用于确定 vptr 类型与虚槽号）
         let object_expr_data = self.get_expr(object_expr)?;
         let object_class = match &object_expr_data.ty {
-            CxxType::Pointer(inner) => match inner.as_ref() {
+            CxxType::Pointer { to: inner, .. } => match inner.as_ref() {
                 CxxType::Class(cid) => Some(*cid),
                 _ => None,
             },
-            CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => match inner.as_ref() {
-                CxxType::Class(cid) => Some(*cid),
-                _ => None,
+            CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. } => {
+                match inner.as_ref() {
+                    CxxType::Class(cid) => Some(*cid),
+                    _ => None,
+                }
             },
             CxxType::Class(cid) => Some(*cid),
             _ => None,
@@ -3489,7 +4948,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             if let Some(owner_class) = method_owner_class {
                 let owner_ptr_ty = self
                     .lowerer
-                    .lower_type(&CxxType::Pointer(Box::new(CxxType::Class(owner_class))))?;
+                    .lower_type(&CxxType::ptr(Box::new(CxxType::Class(owner_class))))?;
                 let this_var = self.fresh_syn("vcall_this", owner_ptr_ty.clone());
                 let cast_this = Inst {
                     dest: Some(this_var.clone()),
@@ -3521,9 +4980,13 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         } else {
             0
         };
+        let variadic = params_end_with_ellipsis(&param_tys);
+        let fixed_len = fixed_param_count(&param_tys);
         for (i, arg_id) in args[1..].iter().enumerate() {
-            let pt = param_tys.get(i + param_offset);
-            lowered_args.push(self.lower_call_arg(pt, *arg_id)?);
+            let idx = i + param_offset;
+            let pt = param_tys.get(idx);
+            let is_vararg_slot = variadic && idx >= fixed_len;
+            lowered_args.push(self.lower_call_arg(pt, *arg_id, is_vararg_slot)?);
         }
 
         // 6. 通过函数指针间接调用
@@ -3623,6 +5086,18 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let (object, obj_ty, object_is_arrow) = self.lower_member_object(object_id)?;
         let field_sym = self.lowerer.get_symbol(field_id)?;
         let field_name = field_sym.name.clone();
+        // D116 f9 (复审 M1): **引用数据成员**不得按 MemberStore 写这个槽。
+        // 标量所指已由 `lower_assign` 的 [`ref_lvalue_designated_addr`] 支写成「写穿
+        // 所指对象」, 落到这里的只剩**聚合**所指 (`S& sr`) 的整体赋值: MemberStore 会
+        // 把整个对象按值塞进存放地址的那个槽 —— 既不写穿所指对象, 又把别名本身踩坏,
+        // 是「编过而静默错值」。聚合整体赋值要逐字段拷贝, 尚未实现 (§0.3 D125),
+        // 所以这里必须响亮拒绝, 而不是让 f9 的接线把崩溃换成错值。
+        if matches!(field_sym.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
+            return Err(LowerIrError::Unsupported(
+                "whole-object assignment through a reference data member (aggregate assignment by fields is not implemented)"
+                    .to_string(),
+            ));
+        }
         // 字段类型 = 符号表里声明的类型 (单一真源): MemberStore 携带它,
         // SSA→AST 重建出的 `Expr::Member{ty}` 才是真实形态, 后端据此判定
         // 「聚合字段按值整体拷贝」。
@@ -3679,10 +5154,17 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
         };
         let inner_expr = self.get_expr(inner_id)?;
-        if let CxxType::Pointer(pointee) = &inner_expr.ty {
+        // D79: `r->m` 的 `r` 可以是「引用到类指针」(`H *const &r`), 所以类型
+        // 谓词先剥一层引用再判 `Pointer(Class)` —— 不剥就会落到下面的按值载入
+        // 分支, 对 `gvec[i]->v = x` 这类**写**变成「写个临时副本」而静默丢写。
+        let inner_pointed = match &inner_expr.ty {
+            CxxType::LValueRef { to: t, .. } | CxxType::RValueRef { to: t, .. } => &**t,
+            other => other,
+        };
+        if let CxxType::Pointer { to: pointee, .. } = inner_pointed {
             if matches!(pointee.as_ref(), CxxType::Class(_)) {
                 let pointee_ty = self.lowerer.lower_type(pointee)?;
-                let ptr = self.lower_expr(inner_id)?;
+                let ptr = self.deref_base_pointer_value(inner_id)?;
                 return Ok((ptr, pointee_ty, true));
             }
         }
@@ -3701,7 +5183,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<(Operand, Type, bool), LowerIrError> {
         let obj_expr = self.get_expr(object_id)?;
         match &obj_expr.ty {
-            CxxType::Pointer(inner) if matches!(inner.as_ref(), CxxType::Class(_)) => {
+            CxxType::Pointer { to: inner, .. } if matches!(inner.as_ref(), CxxType::Class(_)) => {
                 let pointee_ty = self.lowerer.lower_type(inner)?;
                 Ok((object, pointee_ty, true))
             },
@@ -3710,7 +5192,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // `obj_ty` 降为 `Ptr(Struct)` 而 `is_arrow=false`, codegen 于是把**存放
             // 地址的栈槽**当作对象本体 (`lea -0x48(%r13)`), 读写都落在局部上
             // (实测 `P& r = ref(); r.x = 7;` 不生效)。
-            CxxType::LValueRef(inner) | CxxType::RValueRef(inner)
+            CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. }
                 if matches!(inner.as_ref(), CxxType::Class(_)) =>
             {
                 let pointee_ty = self.lowerer.lower_type(inner)?;
@@ -3736,7 +5218,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             _ => return None,
         };
         let sym_ty = self.lowerer.get_symbol(sym_id).ok()?.ty.clone();
-        if !matches!(sym_ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
+        if !matches!(sym_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
             return None;
         }
         let name = self.lowerer.get_symbol(sym_id).ok()?.name.clone();
@@ -3744,26 +5226,324 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Some(Operand::Var(var))
     }
 
+    /// 按表给出的**所指类型**对「地址形表示」补一次间接读 —— `lower_value` 与
+    /// `deref_base_pointer_value` 共用的唯一发射体, 免得一处补了、另一处补偏。
+    fn load_referent(
+        &mut self,
+        addr: Operand,
+        referent: &CxxType,
+        is_volatile: bool,
+        tag: &str,
+    ) -> Result<Operand, LowerIrError> {
+        let ty = self.lowerer.lower_type(referent)?;
+        let dest = self.fresh_syn(tag, ty.clone());
+        self.push_inst(Inst {
+            dest: Some(dest.clone()),
+            kind: InstKind::Load {
+                e: addr,
+                ty,
+                is_volatile,
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(dest))
+    }
+
+    /// **值语境** ([conv.lval]) 的降级入口: 表达式出现在需要 prvalue 的位置 —— 算术 /
+    /// 比较 / 逻辑运算数、条件与 `switch` 的选择式、按值形参的实参与变参槽、
+    /// **非引用**目标 cast 的操作数、非引用对象的初值与 `return`（函数返回类型不是引用时）、下标的基数与
+    /// 下标、`new T[n]` 的 `n`、`delete` 的指针、初始化列表的元素…… —— 引用类型必须
+    /// 在这里完成「按所指类型间接读一次」。
+    ///
+    /// 判据沿用 D79 的 [`deref_base_form`] 作**唯一真源**, 所以「补几次间接」不可能与
+    /// `*f()` / `f()->m` 的基数取值漂开: 表说这个节点给的是**地址**, 值语境就补一次
+    /// `Load`; 表说「已是值」或「不是引用」时与 `lower_expr` **逐字同一条路径**。
+    /// 这张表的答案来自 [`ref_expr_product`] —— 它记的是「`lower_expr` 对这个节点**今天**
+    /// 发的是什么」这一事实, 所以任何改变引用节点降级形状的接线都必须在同一站把它
+    /// 加进名单 (§0.3 D116 f9 复审 B1: 接线改了产出、表没跟着改 = 把地址当值发出去)。
+    /// 本函数对绝大多数表达式没有任何可观测差别, 只影响「`lower_expr` 给地址」的那一族:
+    /// 返回引用的调用 (那正是 §0.3 D81 记的根因形状 —— `lower_expr` 只对 `Local` 发
+    /// `ref_rvalue`, 对 `Call` 给地址不转)、聚合所指的具名引用变量, 以及条件式 /
+    /// 逗号式 / 到引用的 cast / 引用数据成员。
+    ///
+    /// 为什么必须与 §0.3 D75 (赋值左侧那一臂) **同站**闭合: 实测 `mkdeps.cc` 里
+    /// `vec<const char *>::operator[]` 的**读**有 5 处 (`:94/97/257/258/510`), 只修左侧
+    /// 会让这个 TU 从「干净拒绝」变成「编过但 5 处静默错值」—— 那是本项目禁止的交易。
+    ///
+    /// 反过来, 需要**地址**的语境一律不走这里, 否则就是多补一次间接:
+    /// 引用变量的初值与 **cast 到引用类型**的操作数 (两者共用
+    /// [`lower_operand_for_target`] 那一条真源)、`&e` (`lower_address_of` /
+    /// `lower_object_lvalue_addr`)、赋值与复合赋值的左侧 (§0.3 D75 的 `ref_lvalue_designated_addr`
+    /// 支)、引用形参的实参 (`lower_call_arg` 的引用支)、成员访问与 `this` 的基对象、
+    /// BaseCast / VBaseAdjust / dynamic_cast 的对象、placement new 与析构的 place、
+    /// ctor / dtor 实参, 以及只求值而丢弃结果的语句语境 (Expr 语句、`for` 的 inc ——
+    /// 那里没有值/地址之争, 补 Load 只是噪声)。
+    fn lower_value(&mut self, id: HirExprId) -> Result<Operand, LowerIrError> {
+        let expr = self.get_expr(id)?;
+        match deref_base_form(&expr.ty, &expr.kind) {
+            DerefBaseForm::NeedsReferentLoad(referent) => {
+                let addr = self.lower_expr(id)?;
+                self.load_referent(addr, &referent, expr.ty.is_volatile(), "ref_value")
+            },
+            // D116: **聚合所指的引用**出现在值位置 (`return o;` / 按值形参的实参 /
+            // 非引用对象的初值 / 运算数 ……) —— 需要一个 prvalue 对象本体, 而
+            // `lower_expr` 只给引用持有的**地址**。不补这一次间接就是「把地址当值」:
+            // `P f (const P &o) { return o; }` 实测返回栈地址位, 而同一函数写成
+            // `return *p;` (指针基数) 早就正确 —— 两者走同一个发射体
+            // [`load_referent`], 与 `lower_dereference` 对聚合的 `Load` 同一形态。
+            // 地址一侧不另写一份: `lower_expr` 对具名引用变量给引用存储里的地址,
+            // 对返回引用的调用给所指对象地址 (正是本表 `NeedsObjectLoad` 的语义)。
+            DerefBaseForm::NeedsObjectLoad(referent) => {
+                let addr = self.lower_expr(id)?;
+                self.load_referent(addr, &referent, expr.ty.is_volatile(), "agg_ref_value")
+            },
+            // 非引用 / 标量所指的具名引用变量 (`lower_expr` 已发 `ref_rvalue`) / 数组
+            // 引用 (值位置 = array-to-pointer 退化, 要的就是地址) / 形态未坐实:
+            // 逐字保持既有降级。未坐实的一支 (`Global` 的标量引用等) 在更上游就被拒
+            // (§0.3 D82/D83/D86), 本站不在这里新增硬错, 以免把更早站点的通过面改坏。
+            DerefBaseForm::LowerAsIs | DerefBaseForm::Unclassified => self.lower_expr(id),
+        }
+    }
+
+    /// 求**内建间接运算基数** (`*x` / `x->m`) 里 `x` 的指针值 (D79)。
+    ///
+    /// 引用不是对象而是别名, 所以 `H *const &r; *r;` 与 `*p;` 同义
+    /// ([expr.unary.op]/1)。sema 已把操作数**类型**剥一层引用后记账 (见
+    /// `sema::classify_deref_base`), 而**取值方式**与值语境完全同一张表、同一个
+    /// 发射体 (见 [`lower_value`]), 这里只多一条窄门控。
+    fn deref_base_pointer_value(&mut self, operand_id: HirExprId) -> Result<Operand, LowerIrError> {
+        let operand = self.get_expr(operand_id)?;
+        match deref_base_form(&operand.ty, &operand.kind) {
+            // 形态未坐实的引用基数必须硬错 (猜错 = 段错误 / 静默错值),
+            // 即使值语境一侧已能处理 `Call` 那一支。
+            DerefBaseForm::Unclassified => Err(LowerIrError::Unsupported(format!(
+                "indirect operation on a reference-typed base of unclassified form {:?}",
+                operand.kind
+            ))),
+            // D116: 基数是**聚合引用** (`o->m` 在 sema 里就是 `(*o).m`) 时, 间接运算
+            // 要的恰好是引用持有的那个**地址**, 一次都不能补 —— 跟值语境走
+            // `lower_value` 就会把对象本体当指针用, 全站最常见的 `ref->member` 形状
+            // 当场静默错值。正确 = `lower_expr`, 与本站之前逐字同一条路径。
+            DerefBaseForm::NeedsObjectLoad(_) => self.lower_expr(operand_id),
+            DerefBaseForm::LowerAsIs | DerefBaseForm::NeedsReferentLoad(_) => {
+                self.lower_value(operand_id)
+            },
+        }
+    }
+
+    /// D96: 求**下标基数** (`a[i]` 里的 `a`) 的指针值。
+    ///
+    /// 与 [`deref_base_pointer_value`] 共用**同一张** [`deref_base_form`] 真源与
+    /// **同一份**窄门控名单, 差别只在诊断文本按下标措辞, 外加一层「静态存储引用
+    /// 基数」的既有缺陷拦截 (见 `LowerAsIs` 支)。三个分支:
+    ///
+    /// - `Unclassified` (基数是引用但形态未坐实, 如引用数据成员 `m.r[i]`):
+    ///   `lower_value` 会给引用存储**地址**而非所指指针**值**, 下标当指针用 =
+    ///   静默错值 → 保持**干净拒绝** (放开前经 sema 拒、放开后经此门控拒, 不回退)。
+    /// - `NeedsReferentLoad` (基数是返回引用的调用 `f()[i]`): `lower_value` 补一次
+    ///   `Load` 给出指针**值**, 逐值正确 (libcpp `operator[]` 返回 `T * const &` 本体)。
+    /// - `LowerAsIs`: 两子情形 —— (a) **非引用基数** (普通数组 / 指针): 退化成
+    ///   `lower_value`, 对全体既有下标逐字节不变 (非引用基数下 `lower_value` 与
+    ///   `lower_expr` 同一条路径); (b) **`Local` 具名引用变量**: 放行**函数作用域**
+    ///   引用 (形参 / 块内局部, 无 `linkage_name`), 它们 `ref_rvalue` 逐值正确;
+    ///   而**静态存储**引用变量 (`sym.linkage_name.is_some()`: 命名空间作用域 /
+    ///   函数局部 `static`) 的引用物化是既有 latent 缺陷 (`*gr` 在 D92 release 即给
+    ///   垃圾值, §0.3 D96 实测), 其 `ref_rvalue` 读出 0 → 下标把 0 当指针用 = 静默
+    ///   错值 → 保持**干净拒绝**。sema 侧已将命名空间作用域变量降级成 `Local`,
+    ///   故 `deref_base_form` 分不出 (都判 `LowerAsIs`), 这一层用符号级 `linkage_name`
+    ///   补判。
+    fn subscript_base_value(&mut self, array_id: HirExprId) -> Result<Operand, LowerIrError> {
+        let base = self.get_expr(array_id)?;
+        match deref_base_form(&base.ty, &base.kind) {
+            DerefBaseForm::Unclassified => Err(LowerIrError::Unsupported(format!(
+                "subscript on a reference-typed base of unclassified form {:?}",
+                base.kind
+            ))),
+            // D116: 下标基数是**聚合引用** (`r[i]`) 时要的是对象本体的**地址** (重载
+            // `operator[]` 的隐式对象参数 / 非法程序), 不是对象本体 —— 与
+            // `deref_base_pointer_value` 同一口径, 维持本站之前的 `lower_expr`。
+            DerefBaseForm::NeedsObjectLoad(_) => self.lower_expr(array_id),
+            DerefBaseForm::NeedsReferentLoad(_) => self.lower_value(array_id),
+            DerefBaseForm::LowerAsIs => {
+                let static_ref_reject = match &base.kind {
+                    HirExprKind::Local(sym) => subscript_base_is_static_ref(
+                        scalar_ref_referent(&base.ty).is_some(),
+                        self.lowerer.get_symbol(*sym)?.linkage_name.is_some(),
+                    ),
+                    _ => false,
+                };
+                if static_ref_reject {
+                    return Err(LowerIrError::Unsupported(
+                        "subscript on a reference-typed base bound to static storage \
+                         (namespace-scope / static-local references are not materialized)"
+                            .to_string(),
+                    ));
+                }
+                self.lower_value(array_id)
+            },
+        }
+    }
+
+    /// 按**目标 (期望) 类型**降级一个操作数 (D82 + D116 的单一真源)。
+    ///
+    /// 四个入口共用这一条判据, 因为它们的共同点是「这里有一个**期望类型**」:
+    /// 引用变量的初始化式、**cast 到引用类型**的操作数、**条件 / 逗号表达式**
+    /// 的结果分支、**聚合初始化**的叶子元素。期望是 `T&` / `T&&` 时要给的是
+    /// 被引用对象的**地址**; 期望是非引用类型时才是值语境 ([conv.lval])。
+    ///
+    /// 引用不是对象而是别名 ([dcl.ref]/5), 所以「引用变量的初始化式」和
+    /// 「**cast 到引用类型**的操作数」要的是**同一个东西**: 被引用对象的**地址** ——
+    /// [expr.const.cast]/7 与 [static_cast]/5 都说得很清楚, 结果是引用类型的 glvalue,
+    /// 引用类型不可能是 prvalue。两条入口共用这一个函数, 就不会再出现
+    /// 「初始化那一侧收口了、cast 这一侧还掉在值语境」—— 后者正是本站一度引入
+    /// 的回归: `const_cast<S &>(cref).y` 的内层被值语境整体载入成**对象本体**,
+    /// 成员访问再按 arrow 基址用它 (`deref_object_for_member` 对 `LValueRef{Class}`
+    /// 判 `is_arrow = true`, 即把操作数**当地址**), 于是拿对象头 8 字节当指针 ——
+    /// 实测 SIGSEGV (rc=139, `.work_tmp/d116/z6 z7`), objdump 铁证是比正确形状
+    /// (`mov -0x50(%r13),%rax; movslq (%rax)`) 多出的一条 `mov (%rax),%rax`。
+    ///
+    /// 分支判据不写第二份, 直接复用 [`ref_init_form`]; 目标**不是**引用时
+    /// (`ValueContext`) 才是值语境, 因此本函数对全体非引用 cast 逐字节不变。
+    fn lower_operand_for_target(
+        &mut self,
+        target: &CxxType,
+        src_id: HirExprId,
+    ) -> Result<Operand, LowerIrError> {
+        let src_ty = self.get_expr(src_id)?.ty;
+        let addr = match ref_init_form(target, &src_ty) {
+            RefInitForm::ValueContext => return self.lower_value(src_id),
+            RefInitForm::BindObjectAddr => self.lower_object_lvalue_addr(src_id)?,
+            RefInitForm::BindReferentAddr => {
+                // D82: 具名源 —— 直读引用变量存放的那个地址。
+                match self.named_ref_slot_addr(src_id) {
+                    Some(addr) => addr,
+                    // D116: 非具名源 (`P& r = f ();` / `int& r = get ();` / 条件表达式…):
+                    // 仍是**绑定**, 取 `lower_expr` 给出的地址形表示, 不落到值语境。
+                    None => self.lower_expr(src_id)?,
+                }
+            },
+        };
+        self.bind_referent_addr(addr, &src_ty, target)
+    }
+
+    /// 把「源对象的地址」修整成「**可以绑给 target 那个引用**的地址」 (f9 复审 M2 + m1)。
+    ///
+    /// 两件事都收在这一条真源里, 因为本函数服务的五个入口 (引用变量初值、cast 到引用
+    /// 的操作数、条件式两个分支、逗号式结果、聚合初始化的叶子) 过去各自少做一件:
+    ///
+    /// 1. **派生 → 基类要加基类子对象偏移** ([conv.ref]/1、[dcl.ref]/6: 绑定绑的是
+    ///    被引用对象本体, 而 `B& br = d;` 里那个 `B` 对象是 `d` **内部**的子对象)。
+    ///    `lower_call_arg` 那条路没有这个问题 —— sema 在实参前插了 `BaseCast`; 而
+    ///    **声明的初始化式**、cast 到引用、条件/逗号结果、聚合叶子都没有那个插入,
+    ///    于是实测 `B& br = d; br.z = 30;` 写到 `d.x` (静默改坏另一个字段)。偏移只从
+    ///    布局层查询 (`find_base_layout`, 与 `lower_base_cast` 同一个真源), 这里不重算。
+    ///    **虚基类**子对象的偏移在 vbtable 里, 静态布局无解 → 响亮拒绝, 绝不盲绑;
+    ///    查不到基类关系同样拒绝: 按「大概是个地址」盲绑就是把派生对象的头几个字节
+    ///    当成基类对象用。
+    ///
+    /// 2. **结果操作数带目标指针类型**: 三条绑地址的支路给出的操作数类型各不相同
+    ///    (`lower_object_lvalue_addr` 是 `Ptr(void)`、`named_ref_slot_addr` 是引用槽的
+    ///    `Ptr(T)`), 而节点声明的类型是 `lower_type(target)`。`HirStmtKind::Return`
+    ///    那一支一直按返回类型发一条 `Cast` 再交出去, 这里与之同形 —— 类型记账不诚实
+    ///    的代价不在当下, 而在下游任何按操作数类型决定存宽/重载的臂上。
+    fn bind_referent_addr(
+        &mut self,
+        addr: Operand,
+        src: &CxxType,
+        target: &CxxType,
+    ) -> Result<Operand, LowerIrError> {
+        let target_ll = self.lowerer.lower_type(target)?;
+        let mut adjusted = addr;
+        if needs_base_offset_adjustment(src, target) {
+            // 类 id 一定取得出来 —— 判据与本函数同源, 落到 `_` 只能是内部矛盾。
+            let (from, to) = match (class_of_object_type(src), class_of_object_type(target)) {
+                (Some(f), Some(t)) => (f, t),
+                _ => {
+                    return Err(LowerIrError::Internal(
+                        "base offset adjustment without a class pair".to_string(),
+                    ))
+                },
+            };
+            let from_abi = self.lowerer.abis.get(&from).ok_or_else(|| {
+                LowerIrError::Internal(format!("ABI for class {} not found", from.0))
+            })?;
+            if from_abi.virtual_bases.iter().any(|vb| vb.base == to) {
+                return Err(LowerIrError::Unsupported(format!(
+                    "reference binding of a class {} object to its virtual base {}                      (the subobject offset lives in the vbtable)",
+                    from.0, to.0
+                )));
+            }
+            match self.lowerer.find_base_layout(from, to)? {
+                Some(layout) if layout.offset != 0 => {
+                    adjusted = self.compute_member_ptr(adjusted, layout.offset, &target_ll)?;
+                },
+                // primary base (偏移 0): 地址就是同一个字节位置, 只需按目标类型记账。
+                Some(_) => {},
+                None => {
+                    return Err(LowerIrError::Unsupported(format!(
+                        "reference binding a class {} object to {}, which is not a base                          class of it",
+                        from.0, to.0
+                    )))
+                },
+            }
+        }
+        if target_ll == lowered_operand_ty(&adjusted) {
+            return Ok(adjusted);
+        }
+        // 非 `Var` 的操作数 (`SymAddr` / `Int` / `Void`) 不由这里改类型: 它们的类型语义
+        // 在各自的发射点已经定死, 包一条 `Cast` 反而会把「取符号值」和「取符号地址」
+        // 弄混 (见 `lower_address_of` 的 `Global` 支)。
+        if !matches!(adjusted, Operand::Var(_)) {
+            return Ok(adjusted);
+        }
+        let dest = self.fresh_syn("bind_addr", target_ll.clone());
+        self.push_inst(Inst {
+            dest: Some(dest.clone()),
+            kind: InstKind::Cast {
+                ty: target_ll,
+                e: adjusted,
+            },
+            span: dummy_span(),
+        });
+        Ok(Operand::Var(dest))
+    }
+
     /// 按**被初始化对象的类型**降低初始化式。
     ///
-    /// 引用 (`T& r = obj;` / `T& ri = x;`) 绑定的是对象的**地址**, 不能按值拷贝:
-    ///   - 初始化式本身已是引用 (如 `P& r2 = r;`、`P& r = f();`): 它的 ABI 表示就是
-    ///     地址, 直接 `lower_expr`;
-    ///   - 初始化式是一个左值 (具名对象 / 成员 / 解引用): 取它的左值地址。
+    /// 引用 (`T& r = obj;`) 绑定的是对象的**地址**, 不能按值拷贝: 初始化式是**非引用**
+    /// 左值时取它的左值地址 (`lower_object_lvalue_addr`, 缺它 `P& r = p;` 会把整个 struct
+    /// 按值写到一个指针槽里, 实测段错误); 初始化式**本身已是引用**时, 新引用与源引用
+    /// 绑定**同一个对象**, 要的是源引用**持有的那个地址**。
     ///
-    /// 缺这个判定时 `P& r = p;` 会把整个 struct 按值写到一个指针槽里 (实测段错误)。
+    /// §0.3 D82: 引用绑引用这一支曾无差别落到 `lower_value` (值语境入口), 而 `lower_value`
+    /// 对**标量所指**的具名引用会补一次 `ref_rvalue` 间接 —— `int *&b = a;` 于是绑到「`*a`
+    /// 的值」而非「`a` 持有的地址」, 少一层别名、叠加间接运算即段错误 (rc=-11, 见
+    /// `.work_tmp/d82_83/iso/`)。现改走 `named_ref_slot_addr` 直取那个存放地址, 与 `&e` /
+    /// 引用实参 (均经 `lower_object_lvalue_addr` 的同一条 named_ref 支) 共享唯一真源。
+    ///
+    /// **D116 把这条真源补完**: 「引用初始化 = 绑源对象地址, 绝不调用值语境」原来只覆盖
+    /// 到**具名**源, 非具名源 (`named_ref_slot_addr` 返回 `None`) 无差别落回 `lower_value`。
+    /// 那在 D116 之前只是「恰好没错」—— 聚合引用源的 `lower_value` 退化成同一地址;
+    /// 而**标量**引用源取自返回引用的调用 (`int &r = get ();`) 早已被那张表判成
+    /// `NeedsReferentLoad` 并补一次 Load, 于是把「`gx` 的值」当地址存进 `r` 的槽, 后续
+    /// `r = 7` 就是对地址 5 写 7 (实测 SIGSEGV, 见 `.work_tmp/d116/x12`);
+    /// D116 的聚合值语境臂一扩, 同一支就把 `P &r = iden (p);` 也从「静默正确」放大成
+    /// 段错误 (实测 rc=139, `.work_tmp/d116/f7`)。两处都是**同一条**「引用初始化掉进
+    /// 值语境」的真相缺失, 所以按同一真源收口: 非具名源也取地址。
+    ///
+    /// 地址从哪来不另写一份 —— [`deref_base_form`] 说的正是「`lower_expr` 对这个引用
+    /// 类型节点给**所指对象的地址**」: 具名引用变量给引用存储里的那个地址, 返回引用的
+    /// 调用给所指对象地址。故非具名源直接 `lower_expr` 就是那个可绑的地址, 而
+    /// `lower_value` 的两次补 Load 一支都不许参与初始化。
+    ///
+    /// 全部决策已上收到 [`lower_operand_for_target`] —— 它同时服务「cast 到引用类型」,
+    /// 两条入口共用一条真源是本站的要求, 不是美化。
     fn lower_init_value(
         &mut self,
         sym_ty: &CxxType,
         init_id: HirExprId,
     ) -> Result<Operand, LowerIrError> {
-        if matches!(sym_ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
-            let init_expr = self.get_expr(init_id)?;
-            if !matches!(init_expr.ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
-                return self.lower_object_lvalue_addr(init_id);
-            }
-        }
-        self.lower_expr(init_id)
+        self.lower_operand_for_target(sym_ty, init_id)
     }
 
     /// 求 class **左值对象**的地址 (用于 `&obj.field`)。
@@ -3776,11 +5556,12 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
         match &obj_expr.kind {
             // `p->m` / `(*p).m`: 对象地址就是指针本身 (引用 `T&` 在 ABI 层也是指针)
-            HirExprKind::Dereference(inner) => self.lower_expr(*inner),
+            // D79: 基数写成 `&*r` 时 `r` 可以是「引用到指针」, 取值走同一真源。
+            HirExprKind::Dereference(inner) => self.deref_base_pointer_value(*inner),
             HirExprKind::UnaryOp {
                 op: UnaryOp::Deref,
                 operand,
-            } => self.lower_expr(*operand),
+            } => self.deref_base_pointer_value(*operand),
             // `this->m`: this 形参已是指针
             HirExprKind::This => {
                 if self.ssa.params.is_empty() {
@@ -3802,7 +5583,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 具名**引用** (`P& a` 形参 / `P& r = x;` 局部): 它在 ABI 层已经是
                 // 地址, 再发 `&a` 会取到存放地址的那个**槽** (双重间接) —— 实测
                 // `P& pick(P& a, P& b){ return a; }` 因此返回栈槽地址。
-                if matches!(obj_expr.ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
+                if matches!(obj_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(object_id);
                 }
                 let sym = self.lowerer.get_symbol(*sym_id)?;
@@ -3825,9 +5606,53 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let base = self.lower_object_lvalue_addr(*object)?;
                 self.compute_member_ptr(base, offset, &void_ptr_ty)
             },
+            // D35: `&a[i]` / `T& r = a[i];` / `f(a[i])`（引用形参）/ `arr[i].field`:
+            // 元素地址 = 数组基址 + i * sizeof(元素)。此前仅 `lower_address_of`
+            // 依赖 sema 把 `&a[i]` 折成指针算术绕过这里, 但**引用绑定**与
+            // **引用形参实参**把 `Index` 节点直接送到本函数, 旧版落 `_` 分支
+            // 报 `address of non-addressable object`。步长与 `lower_index` 的
+            // IndexLoad 用**同一** `type_size(元素 lowered 类型)`, 保证读写地址一致。
+            HirExprKind::Index { array, index } => {
+                let elem_ll = self.lowerer.lower_type(&obj_expr.ty)?;
+                let elem_size = type_size(&elem_ll) as i128;
+                let arr_ptr = self.subscript_base_value(*array)?;
+                let idx_val = self.lower_expr(*index)?;
+                let byte_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::SChar)));
+                let byte_ptr = self.fresh_syn("idx_addr_base", byte_ptr_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(byte_ptr.clone()),
+                    kind: InstKind::Cast {
+                        ty: byte_ptr_ty.clone(),
+                        e: arr_ptr,
+                    },
+                    span: dummy_span(),
+                });
+                let off_ty = Type::Long;
+                let byte_off = self.fresh_syn("idx_addr_off", off_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(byte_off.clone()),
+                    kind: InstKind::Bin {
+                        op: BinOp::Mul,
+                        l: idx_val,
+                        r: Operand::Int(elem_size),
+                    },
+                    span: dummy_span(),
+                });
+                let adj = self.fresh_syn("idx_addr_adj", byte_ptr_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(adj.clone()),
+                    kind: InstKind::Bin {
+                        op: BinOp::Add,
+                        l: Operand::Var(byte_ptr),
+                        r: Operand::Var(byte_off),
+                    },
+                    span: dummy_span(),
+                });
+                self.compute_member_ptr(Operand::Var(adj), 0, &void_ptr_ty)
+            },
             // 其余额式类型是引用: 它的 ABI 表示就 是地址
             _ => {
-                if matches!(obj_expr.ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
+                if matches!(obj_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(object_id);
                 }
                 Err(LowerIrError::Unsupported("address of non-addressable object".to_string()))
@@ -3846,6 +5671,45 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     }
 
     // --- address of / dereference ---
+
+    /// D91: 成员左值的**字段地址** (`&o.f` / `&p->f`): 对象基址 + 字段偏移。
+    ///
+    /// 偏移只从布局层查询 (`ClassAbi::flatten_fields`), 不在这里重算, 因而虚基
+    /// 共享子对象的 `&o.__vb_Base` 与同类成员访问用的是同一个真值。
+    ///
+    /// 基址必须走 `lower_object_lvalue_addr` 而不是 `lower_member_object`:
+    /// 后者对 class **值**对象返回结构体值操作数 (MemberLoad 会隐式
+    /// 取地址), 直接当指针做 `+ off` 会先载入结构体首 8 字节,
+    /// 得到 vptr 而不是对象地址。
+    ///
+    /// 两个消费者: `lower_address_of` 的 `FieldAccess` 臂 (取地址) 与 D91 的
+    /// 「内存左值复合赋值」(读写共用一个地址)。
+    fn field_lvalue_addr(
+        &mut self,
+        object_id: HirExprId,
+        field_id: SymbolId,
+        result_ty: &Type,
+    ) -> Result<Operand, LowerIrError> {
+        let obj_expr = self.get_expr(object_id)?;
+        let class_id = class_of_object_type(&obj_expr.ty).ok_or_else(|| {
+            LowerIrError::Unsupported("address of field of non-class object".to_string())
+        })?;
+        let field_sym = self.lowerer.get_symbol(field_id)?;
+        let field_name = field_sym.name.clone();
+        let field_decl_ty = field_sym.ty.clone();
+        // D116 f9 (复审 M1 同族): 字段本身是**引用**时, `&o.r` 得到的必须是**被引用
+        // 对象**的地址 ([unary.op]/4), 而不是存放那个地址的槽的地址; 而槽里存的正是
+        // 被引用对象的地址 ([dcl.ref]/5), 所以这里的左值地址 = 把槽读出来 (`MemberLoad`),
+        // 一次「对象基址 + 字段偏移」都不加。实测 `int *p = &x.r; *p = 77;` 在旧路径
+        // 下改的是 `x` 内部那个槽, 全局 `a` 保持 1 (静默丢失); 走偏移还会让 D91 的
+        // 「内存左值复合赋值」把 `x.r += 3` 写成「所指对象的地址 + 3」。
+        if matches!(field_decl_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
+            return self.lower_field_access(object_id, field_id, result_ty);
+        }
+        let offset = self.lowerer.field_offset_in_class(class_id, &field_name)?;
+        let object_op = self.lower_object_lvalue_addr(object_id)?;
+        self.compute_member_ptr(object_op, offset, result_ty)
+    }
 
     fn lower_address_of(
         &mut self,
@@ -3902,31 +5766,16 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 op: UnaryOp::Deref,
                 operand,
             } => self.lower_expr(*operand),
-            // `&obj.field` / `&p->field`: 对象基址 + 字段偏移。
-            // 偏移只从布局层查询 (ClassAbi::flatten_fields), 不在这里重算，
-            // 因而虚基共享子对象的 `&o.__vb_Base` 与同类成员访问用的是
-            // 同一个真值。
-            //
-            // 基址必须走 `lower_object_lvalue_addr` 而不是 `lower_member_object`:
-            // 后者对 class **值**对象返回结构体值操作数 (MemberLoad 会隐式
-            // 取地址), 直接当指针做 `+ off` 会先载入结构体首 8 字节,
-            // 得到 vptr 而不是对象地址。
+            // `&obj.field` / `&p->field`: 口径与理由见 `field_lvalue_addr`。
             HirExprKind::FieldAccess { object, field } => {
-                let obj_expr = self.get_expr(*object)?;
-                let class_id = class_of_object_type(&obj_expr.ty).ok_or_else(|| {
-                    LowerIrError::Unsupported("address of field of non-class object".to_string())
-                })?;
-                let field_name = self.lowerer.get_symbol(*field)?.name.clone();
-                let offset = self.lowerer.field_offset_in_class(class_id, &field_name)?;
-                let object_op = self.lower_object_lvalue_addr(*object)?;
-                self.compute_member_ptr(object_op, offset, result_ty)
+                self.field_lvalue_addr(*object, *field, result_ty)
             },
             // `&f()` / `&a[i]` 等: 只要表达式的**静态类型是左值引用**, 它在 ABI 层
             // 就已经是所指对象的地址, 取地址是恒等. 这一条让
             // `get_stream().method()` (sema 为 `this` 生成 AddressOf) 能降级,
             // 否则整个链式成员调用报 "address of complex expression".
             _ => {
-                if matches!(inner_expr.ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
+                if matches!(inner_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(inner_id);
                 }
                 Err(LowerIrError::Unsupported("address of complex expression".to_string()))
@@ -3985,8 +5834,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         index_id: HirExprId,
         result_ty: &Type,
     ) -> Result<Operand, LowerIrError> {
-        let arr = self.lower_expr(array_id)?;
-        let idx = self.lower_expr(index_id)?;
+        let arr = self.subscript_base_value(array_id)?;
+        let idx = self.lower_value(index_id)?;
         let is_volatile = self.index_is_volatile(array_id);
         let dest = self.fresh_tmp("idx", result_ty.clone());
         let inst = Inst {
@@ -4008,7 +5857,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         inner_id: HirExprId,
         result_ty: &Type,
     ) -> Result<Operand, LowerIrError> {
-        let ptr = self.lower_expr(inner_id)?;
+        let ptr = self.deref_base_pointer_value(inner_id)?;
         let inner_expr = self.get_expr(inner_id)?;
         let is_volatile = inner_expr.ty.is_volatile();
         let dest = self.fresh_syn("deref", result_ty.clone());
@@ -4027,14 +5876,32 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     // --- cast ---
 
+    /// 降级显式转换。
+    ///
+    /// **内层的语境由目标类型定** —— 这是 D116 把聚合引用补上值语境那次载入后必须
+    /// 同时立住的另一半: 目标是 `T&` / `T&&` 时 cast **不产出值, 它只转发别名**
+    /// ([expr.const.cast]/7、[static_cast]/5: 结果是引用类型的 glvalue), 内层因此在
+    /// **地址语境**。这里无条件 `lower_value` 会把 `const_cast<S &>(cref)` 整体载入成
+    /// 对象本体, 而成员访问基座 `deref_object_for_member` 对 `LValueRef{Class}` 判
+    /// `is_arrow = true` —— 即把那个操作数**当地址**用, 于是拿对象头 8 字节当指针:
+    /// 实测 `const_cast<S &>(cref).x = 30;` 与 `const_cast<S &>(cref).y` 当场 SIGSEGV
+    /// (rc=139, 夹具 `named_cast_postfix` 的第 4 项观察, 最小复现 `.work_tmp/d116/z6 z7`)。
+    /// 引用初始化那一侧收口了而 cast 这一侧没收口, 等于同一个真相的两个入口只修一个,
+    /// 所以这里直接调 [`lower_operand_for_target`], 不写第二份判据。
+    /// 非引用目标仍走 `lower_value`, 对全体既有 cast 逐字节不变。
     fn lower_cast(
         &mut self,
         expr_id: HirExprId,
         target: &CxxType,
     ) -> Result<Operand, LowerIrError> {
-        let target_ty = self.lowerer.lower_type(target)?;
-        let src = self.lower_expr(expr_id)?;
         let src_expr = self.get_expr(expr_id)?;
+        if ref_init_form(target, &src_expr.ty) != RefInitForm::ValueContext {
+            // 目标是引用: 被引用对象的**地址**就是这个 cast 的结果。两侧在
+            // `lower_type` 下已是同一个 `Ptr` 表示, 因此不必也不应再发一条 `Cast`。
+            return self.lower_operand_for_target(target, expr_id);
+        }
+        let target_ty = self.lowerer.lower_type(target)?;
+        let src = self.lower_value(expr_id)?;
         let src_ty = self.lowerer.lower_type(&src_expr.ty)?;
 
         if src_ty == target_ty {
@@ -4431,7 +6298,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 提取源和目标的类类型（从指针类型中）
         let src_class = match src_ty {
-            CxxType::Pointer(inner) => match inner.as_ref() {
+            CxxType::Pointer { to: inner, .. } => match inner.as_ref() {
                 CxxType::Class(cid) => Some(*cid),
                 _ => None,
             },
@@ -4440,7 +6307,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         };
 
         let dst_class = match dst_ty {
-            CxxType::Pointer(inner) => match inner.as_ref() {
+            CxxType::Pointer { to: inner, .. } => match inner.as_ref() {
                 CxxType::Class(cid) => Some(*cid),
                 _ => None,
             },
@@ -4590,6 +6457,26 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         let place = self.lower_expr(place_id)?;
 
+        // D199 [dcl.init]/8 + [dcl.init.aggr] + [expr.type.conv]: **平凡类的就地初始化**。
+        //
+        // `ctor = None` 且类里连一个构造**符号**都没有 (`class_has_ctor_symbol`,
+        // 与 D23 护栏同一真源) = 聚合/空类, 它根本没有 `<class>_ctor_complete` 这个
+        // 实体 —— 但这里过去照发调用, 于是 `answer<1> g() { return answer<1>(); }`
+        // (以及非模板的 `A g(){ return A(); }`、`A a{7};`) 编译一路绿灯、到链接期才
+        // `undefined reference to 'A_ctor_complete'`。sema 只为「需要真实初始化的类」
+        // 合成隐式默认构造 (`synthesize_implicit_default_ctor` 的
+        // `class_needs_construction` 门), 平凡类从不合成 —— 所以平凡类的正确动作是
+        // **按位置写成员**: 无初值 = 整块补零 (值初始化), 有初值 = 逐成员 + 未覆盖的
+        // 尾部补零 ([dcl.init.aggr]/16)。发射复用 D23 那条 `emit_agg_place`,
+        // 形状判据 (`agg_place_leaf_count` / `agg_place_plan_ok`) 一个都不少: 基类 /
+        // 虚基类 / vptr / union / brace elision / 越界 / 依赖叶子一律不接 (`Ok(false)`),
+        // 由调用方保持原路径 —— 宁可退回既有行为, 也不在这条路上写错一个字节。
+        if ctor.is_none()
+            && self.try_trivial_place_init(class, place.clone(), args)?
+        {
+            return Ok(Operand::Void);
+        }
+
         // 构造函数名: sema 选定的重载 + 变体 (`ctor_link_name` 与定义侧同源)
         let ctor_name = self.lowerer.ctor_link_name(class, variant, ctor)?;
 
@@ -4598,8 +6485,30 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let mut lowered_args = Vec::with_capacity(1 + args.len());
         // this 指针作为第一个参数
         lowered_args.push(place);
-        for arg_id in args {
-            lowered_args.push(self.lower_expr(*arg_id)?);
+        // D84: 构造函数**引用形参** (`S(int &x) : r(x)`) 的实参要按 ABI 传**地址**,
+        // 与自由函数 / 成员函数调用共用同一真源 (`lower_call_arg` 的引用支: 具名引用取其
+        // 存放值、可坐实左值取地址、右值物化临时量)。旧实现对所有实参一律 `lower_expr`,
+        // 于是 `S s(v)` 把 `v` 的**值** (7) 塞进引用槽, ctor 内 `ref_rvalue` 从地址 7 载入
+        // → 运行段错误 (rc=-11/-139), 而编译与链接都报成功 (§0.3 D84, 门禁最难发现的一类)。
+        // D116 R7: D84 当年只放行**标量**所指, 并把「类引用形参已逐值正确」写成了注释里的
+        // 论据 —— 本站实测证否 (`W w (g);` 绑 `W(S& x)`、`P q (p);` 绑拷贝构造全部 rc=139,
+        // objdump 铁证是调用方发 `mov` 而非 `lea`)。判据收回 [`ctor_arg_binds_reference`]:
+        // 只看形参是不是引用, 不再看所指是标量还是聚合; 右值类实参仍由 `lower_call_arg`
+        // 内部按原样回退 `lower_expr` (那条是 §0.3 D130), 非引用形参路径逐字不变。
+        let ctor_params: Vec<CxxType> = ctor
+            .and_then(|c| self.lowerer.get_symbol(c).ok())
+            .map(|sym| match &sym.ty {
+                CxxType::Function { params, .. } => params.clone(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        for (i, arg_id) in args.iter().enumerate() {
+            let param_ty = ctor_params.get(i);
+            if ctor_arg_binds_reference(param_ty) {
+                lowered_args.push(self.lower_call_arg(param_ty, *arg_id, false)?);
+            } else {
+                lowered_args.push(self.lower_expr(*arg_id)?);
+            }
         }
 
         let callee_op = Operand::FnAddr(ctor_name, fn_ty);
@@ -5417,7 +7326,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
         let ret_ty = self
             .lowerer
-            .lower_type(&CxxType::Pointer(Box::new(ty.clone())))?;
+            .lower_type(&CxxType::ptr(Box::new(ty.clone())))?;
 
         if let Some(place_args) = placement {
             // placement new: 不分配内存，直接在 ptr 上构造
@@ -5461,7 +7370,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 return Err(LowerIrError::Internal("array new missing size argument".to_string()));
             }
             let elem_size = self.compute_type_size(ty)?;
-            let count_val = self.lower_expr(args[0])?;
+            let count_val = self.lower_value(args[0])?;
             let elem_size_op = Operand::Int(elem_size as i128);
             let size_var = self.fresh_syn("alloc_size", Type::ULong);
             let mul_inst = Inst {
@@ -5548,8 +7457,26 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                             .ctor_link_name(*class_id, CtorVariant::Complete, ctor)?;
                     let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
                     let mut ctor_args = vec![Operand::Var(typed_ptr_var)];
-                    for arg_id in args {
-                        ctor_args.push(self.lower_expr(*arg_id)?);
+                    // D84: 与非 placement 构造 (`lower_construct`) 同型——`new S(v)` 绑定
+                    // `S(int &x)` 时旧实现一律 `lower_expr` 把 `v` 的值塞进引用槽, ctor 内
+                    // `ref_rvalue` 从地址 7 载入 → 段错误。判据同样收回
+                    // [`ctor_arg_binds_reference`] (D116 R7): 引用形参一律走 `lower_call_arg`
+                    // 这条与函数调用同源的通路, 不再按标量/聚合分叉; 非引用形参保留
+                    // `lower_expr` 不动。
+                    let new_ctor_params: Vec<CxxType> = ctor
+                        .and_then(|c| self.lowerer.get_symbol(c).ok())
+                        .map(|sym| match &sym.ty {
+                            CxxType::Function { params, .. } => params.clone(),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default();
+                    for (i, arg_id) in args.iter().enumerate() {
+                        let param_ty = new_ctor_params.get(i);
+                        if ctor_arg_binds_reference(param_ty) {
+                            ctor_args.push(self.lower_call_arg(param_ty, *arg_id, false)?);
+                        } else {
+                            ctor_args.push(self.lower_expr(*arg_id)?);
+                        }
                     }
                     let ctor_callee = Operand::FnAddr(ctor_name, fn_ty);
                     let ctor_call = Inst {
@@ -5591,7 +7518,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         dtor: Option<crate::cpp::hir::HirDeleteDtor>,
     ) -> Result<Operand, LowerIrError> {
         // 指针表达式**只求值一次**: 析构与释放共用同一个值。
-        let ptr_val = self.lower_expr(ptr)?;
+        let ptr_val = self.lower_value(ptr)?;
 
         // C++ [expr.delete]/3: 先跑析构, 再调 operator delete。
         if let Some(dtor) = dtor {
@@ -5739,7 +7666,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             other => other.clone(),
         };
         for (i, elem_id) in elems.iter().enumerate() {
-            let elem_val = self.lower_expr(*elem_id)?;
+            let elem_val = self.lower_value(*elem_id)?;
             let idx_op = Operand::Int(i as i128);
             let store_inst = Inst {
                 dest: None,
@@ -5770,6 +7697,497 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.push_inst(addr_inst);
 
         Ok(Operand::Var(addr_var))
+    }
+
+    /// D90: 局部字符数组的**字符串字面量初值** → 原样交给 codegen 整块拷贝。
+    ///
+    /// 为何不走下面那条 D23 就地物化: SSA 只能表达标量/指针操作数, 而通用路径
+    /// (`lower_init_value` + `Cast{ty: Array}`) 对聚合是坏的 —— `lower_init_list` 只
+    /// 把内容写进一个临时数组并返回它的**地址**, 被声明对象自己的存储从未被初始化
+    /// (实测 `char l1[] = "hello"` 在 AST 里就是 `init: None`, 读回栈垃圾
+    /// `-6 -42 13 127`, g++ 是 `104 101 111 0`; 16 形探针 14 形静默错值)。
+    ///
+    /// 这一形状在 **C 前端本来就是对的**: `VarDecl{ ty: Array, init: Expr::String }`
+    /// 直接进 codegen 的「字符数组用字符串字面量初始化」分支 (`emit/functions.rs`
+    /// 逐字节复制 + 零填充)。所以本站不新加机制, 而是用同一个既有容器
+    /// (`InstKind::PreservedDecl`: 重建时原样输出声明、并跳过自动声明) 把 native
+    /// C++ 管线接回那条真源 —— 而不是在 IR 里灌 N 条字节 store (那会把
+    /// `char buf[512] = "x"` 撑成 512 条 inst, 撞上 D23 的叶子预算)。
+    ///
+    /// 字节真源与管线里其它字面量同一处: `lower_expr` 对 `StringLiteral` 已经是
+    /// `decode_string_escapes` + 补 [lex.string] 终止符 → `Operand::Str`。
+    fn preserved_string_init_array(
+        &mut self,
+        name: &str,
+        sym_cxx_ty: &CxxType,
+        arr_ty: &Type,
+        init_id: HirExprId,
+        quals: QualifierFlags,
+    ) -> Result<Option<crate::ast::VarDecl>, LowerIrError> {
+        if !is_char_array_for_string_init(sym_cxx_ty) {
+            return Ok(None);
+        }
+        if !matches!(self.get_expr(init_id)?.kind, HirExprKind::StringLiteral(_)) {
+            return Ok(None);
+        }
+        let bytes = match self.lower_expr(init_id)? {
+            Operand::Str(b) => b,
+            // 只接字符串字面量自己的 `Str`; 其它形态 (含被优化成指针的形状)
+            // 形状不唯一, 退回原路径。
+            _ => return Ok(None),
+        };
+        let span = dummy_span();
+        Ok(Some(crate::ast::VarDecl {
+            ty: arr_ty.clone(),
+            name: crate::ast::Ident {
+                name: name.to_string(),
+                span: span.clone(),
+            },
+            init: Some(crate::ast::Expr::String {
+                data: bytes,
+                span: span.clone(),
+                ty: Type::Ptr(Box::new(QualType::new(Type::Char))),
+            }),
+            span,
+            is_extern: false,
+            // `static` 局部由 parser 侧门控排除, 这里必须是普通栈上对象。
+            is_static: false,
+            section: None,
+            alignment: None,
+            is_weak: false,
+            visibility: None,
+            is_unused: false,
+            register_name: None,
+            cleanup_fn: None,
+            is_thread_local: false,
+            no_sanitize: Vec::new(),
+            alias_name: None,
+            copy_fn: None,
+            is_retain: false,
+            is_used_attr: false,
+            quals,
+            addr_space: crate::ast::AddrSpace::None,
+            tls_model: None,
+            asm_label: None,
+        }))
+    }
+
+    /// D23: 局部聚合 (数组 / 纯聚合类) 的 brace 初值**就地物化**。
+    ///
+    /// 返回 `Ok(false)` = 「这个形状本函数不做」, 调用方**逐字保持原路径**。本站
+    /// 所有拒绝判定都发生在任何 store 发射之前, 因此既不会留下半写状态, 也不可能
+    /// 把一种错值换成另一种错值。
+    ///
+    /// **背景 (原登记 D23)**: `HirStmtKind::Decl` 对任何初始化式都只做
+    /// `lower_init_value(...)` + 一条 `InstKind::Cast{ty, e}` 存储, 而
+    /// `lower_init_list` 只为**数组**有意义 (建 `__init_list_N` 临时数组、把元素写
+    /// 进临时、返回 `AddrOf(临时)` 这个**指针**)。于是被声明对象自己的存储从未被
+    /// 写: 数组读到栈垃圾 (实测 `int a[3] = {10,20,30}` 得 `32768 0 462878680`),
+    /// struct 把指针当值写进对象槽直接段错误 (`rc=139`)。同一形状在 C 前端是对的
+    /// (`ssa.rs` 用 `InstKind::PreservedDecl` 保留原始声明、交给 `gen_init_list_at`
+    /// 物化), 全局侧也是对的 (`CppExpr::TypedInitList` 在发射的 AST 里就地初始化)
+    /// —— 缺口只在「native C++ 的局部聚合声明」这一层。
+    ///
+    /// **本函数怎么看**: 只用「地址算术 + 标量 `Store`」直接写进被声明对象 ——
+    /// 数组按元素偏移、类按 `ClassAbi::fields` 的**声明序**偏移 (复用
+    /// `compute_member_ptr`), 未被初值覆盖的叶子**补零** ([dcl.init.aggr]/16,
+    /// 实测 `struct Q q = {5}` 的 `q.y`/`q.z` 必须为 0)。偏移的单一真源是布局层,
+    /// 所以不走 lowered `Type::Struct` 的字段表 (它把**基类字段也摊平**进来, 与
+    /// brace 初值「先初始化基类子对象」的位置语义不同形)。
+    ///
+    /// **明确不做** (全部 `Ok(false)`, 维持原状):
+    ///   - 有基类 / 虚基类 / 需要 vptr 的类 (位置映射会整体错位);
+    ///   - union (其 brace 初值只初始化首个命名成员);
+    ///   - brace elision (`O o = {1,2,3}` 少一层花括号) —— 判据是「目标子对象是
+    ///     聚合而对应元素不是 `InitList`」即拒, C 侧的 `group_for_brace_elision`
+    ///     不在本站复刻;
+    ///   - VLA / 未知边界数组 / 元素个数越界 / 标量位置出现花括号列表;
+    ///   - 标量叶子数 > `AGG_PLACE_MAX_LEAVES`、嵌套深度 > `AGG_PLACE_MAX_DEPTH`、
+    ///     空类 (无可写内容);
+    ///   - 叶子给不出正确零值形状 (`_Complex` / `Vector` / `Named` …)。
+    ///
+    /// 位域不需要额外护栏: C++ 前端当前整体不支持位域 (`abi_layout.rs:763`
+    /// 「当前阶段不支持: … bitfield」, parser 仅 `skip_bitfield_width`), 不可能走到这条路。
+    /// 未覆盖的**填充字节**保持未初始化: 自动对象的 padding 本就没有零初始化保证,
+    /// 而所有具名成员都被写满; 与 GCC 的 `memset` 式实现只在 padding 上不同形。
+    fn try_lower_local_aggregate_init(
+        &mut self,
+        var_name: &str,
+        sym_cxx_ty: &CxxType,
+        init_id: HirExprId,
+    ) -> Result<bool, LowerIrError> {
+        // 只接花括号初始化列表; `P q = p;` / `int i = f();` 等原路不动。
+        let elems = match &self.get_expr(init_id)?.kind {
+            HirExprKind::InitList { elems, .. } => elems.clone(),
+            _ => return Ok(false),
+        };
+        // 顶层必须是数组或类。指针/引用指向聚合 (`P *p = ...`) 不是聚合声明。
+        match sym_cxx_ty {
+            CxxType::Array(..) | CxxType::Class(_) => {},
+            _ => return Ok(false),
+        }
+        // 可物化性 (纯度 / 边界 / 零值形状 / 预算) 整棵树一次判完;
+        // 元素与子对象的位置同形性 (brace elision / 越界) 单独判。
+        if self.agg_place_leaf_count(sym_cxx_ty, 0).is_none()
+            || !self.agg_place_plan_ok(sym_cxx_ty, &elems, 0)
+        {
+            return Ok(false);
+        }
+        // `&var` —— 聚合对象本体在栈帧里, 后续全部经地址写。
+        let ll_ty = self.lowerer.lower_type(sym_cxx_ty)?;
+        let ptr_ty = Type::Ptr(Box::new(QualType::new(ll_ty)));
+        let addr = self.fresh_syn("agg_place_addr", ptr_ty);
+        self.push_inst(Inst {
+            dest: Some(addr.clone()),
+            kind: InstKind::AddrOf {
+                base: var_name.to_string(),
+            },
+            span: dummy_span(),
+        });
+        self.emit_agg_place(Operand::Var(addr), sym_cxx_ty, &elems, 0)?;
+        Ok(true)
+    }
+
+    /// 该类型能否被「地址 + 标量 store」整块物化; 返回它的**标量叶子数**。
+    /// `None` = 不能。这是 D23 门控里纯度与形状的唯一判定点: 有基类 / 虚基类 /
+    /// 需要 vptr 的类、union、VLA、未知/零边界数组、给不出正确零值的叶子, 一律
+    /// `None` (并且沿路递归, 所以**嵌套层**的纯度同样被检查到)。
+    fn agg_place_leaf_count(&self, cty: &CxxType, depth: u32) -> Option<u32> {
+        if depth > AGG_PLACE_MAX_DEPTH {
+            return None;
+        }
+        match cty {
+            CxxType::Array(elem, Some(n)) => {
+                if *n == 0 {
+                    return None;
+                }
+                let per = self.agg_place_leaf_count(elem, depth + 1)?;
+                let total = per.checked_mul(*n as u32)?;
+                if total > AGG_PLACE_MAX_LEAVES {
+                    return None;
+                }
+                Some(total)
+            },
+            CxxType::Class(id) => {
+                let abi = self.lowerer.abis.get(id)?;
+                if !abi.bases.is_empty()
+                    || !abi.virtual_bases.is_empty()
+                    || abi.needs_vptr
+                    || abi.is_union
+                {
+                    return None;
+                }
+                // 非聚合 (有构造可调) 的类不能按位置写成员, 否则会把构造结果
+                // 静默覆盖掉 —— 见 `class_has_ctor_symbol`。
+                if self.class_has_ctor_symbol(*id, &mut Vec::new()) {
+                    return None;
+                }
+                let mut total = 0u32;
+                for f in &abi.fields {
+                    let ft = self.lowerer.field_cxx_ty(*id, &f.name)?;
+                    total = total.checked_add(self.agg_place_leaf_count(&ft, depth + 1)?)?;
+                    if total > AGG_PLACE_MAX_LEAVES {
+                        return None;
+                    }
+                }
+                // 空类 (`struct Z {}`) 没有可写的叶子: 就地物化无意义, 交回原路。
+                if total == 0 {
+                    return None;
+                }
+                Some(total)
+            },
+            other => {
+                // 非聚合的叶子。lower_type 失败 (Auto / 依赖类型) 即拒。
+                let lt = self.lowerer.lower_type(other).ok()?;
+                if matches!(lt, Type::Array(..) | Type::Struct(..) | Type::Union(..)) {
+                    // CxxType 说它不是聚合而 lowered 说是: 两侧不一致, 不敢写。
+                    return None;
+                }
+                zero_scalar_operand(&lt).map(|_| 1u32)
+            },
+        }
+    }
+
+    /// D23 护栏: 该类 (含其**类类型成员**, 递归) 是否存在构造函数符号。
+    ///
+    /// 有 ⇒ 它不是 [dcl.init.aggr] 意义上的聚合, `= {…}` 走的是构造调用而不是
+    /// 按位置逐成员初始化, 就地物化会把构造结果静默盖掉 (实测
+    /// `struct ND { ND() : v(7) {} int v; }; struct H { ND m; int t; };`
+    /// `H h = {{}, 5};` 无本护栏时 dcc 得 `0 5`, g++ 得 `7 5`)。
+    ///
+    /// 为何取「符号表里有没有 Constructor」而不是 sema `class_needs_construction`
+    /// 的「HIR 函数表里有没有实体」: 后者对「只声明未定义」的构造会漏判,
+    /// 而漏判的代价正是静默少调一个构造。宁可多拒 (退回原路径) 不可多写。
+    /// 反过来, 纯聚合类两边都不会产出构造符号 (sema 仅在
+    /// `class_needs_construction` 为真时才合成隐式默认构造), 所以这条判据不会
+    /// 把 `struct P { int x; int y; }` 那一类一起挡掉 (由 12 形矩阵实测把住)。
+    fn class_has_ctor_symbol(&self, class_id: ClassId, seen: &mut Vec<ClassId>) -> bool {
+        if seen.contains(&class_id) {
+            return false;
+        }
+        seen.push(class_id);
+        let owner = class_id.as_symbol();
+        if self
+            .lowerer
+            .symbols
+            .iter()
+            .any(|s| s.kind == CxxSymbolKind::Constructor && s.owner == Some(owner))
+        {
+            return true;
+        }
+        let abi = match self.lowerer.abis.get(&class_id) {
+            Some(a) => a,
+            None => return false,
+        };
+        for f in &abi.fields {
+            if let Some(CxxType::Class(c)) = self.lowerer.field_cxx_ty(class_id, &f.name) {
+                if self.class_has_ctor_symbol(c, seen) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 校验「列表元素」与「目标子对象」的**位置同形性**。与
+    /// [`agg_place_leaf_count`](Self::agg_place_leaf_count) 分工: 那边管纯度与可物化,
+    /// 这边只管元素对不对形 (brace elision、越界、标量位置的花括号列表)。
+    fn agg_place_plan_ok(&self, cty: &CxxType, elems: &[HirExprId], depth: u32) -> bool {
+        if depth > AGG_PLACE_MAX_DEPTH {
+            return false;
+        }
+        match cty {
+            CxxType::Array(elem, Some(n)) => {
+                if elems.len() > *n {
+                    return false;
+                }
+                elems
+                    .iter()
+                    .all(|e| self.agg_place_elem_ok(elem, *e, depth + 1))
+            },
+            CxxType::Class(id) => {
+                let abi = match self.lowerer.abis.get(id) {
+                    Some(a) => a,
+                    None => return false,
+                };
+                if elems.len() > abi.fields.len() {
+                    return false;
+                }
+                for (f, e) in abi.fields.iter().zip(elems.iter()) {
+                    let ft = match self.lowerer.field_cxx_ty(*id, &f.name) {
+                        Some(t) => t,
+                        None => return false,
+                    };
+                    if !self.agg_place_elem_ok(&ft, *e, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            },
+            // 标量位置: 至多一个值 (`int i = {}` 是值初始化, `int i = {5}` 合法),
+            // 且该值本身不得是花括号列表 (那是另一种形状)。
+            _ => {
+                if elems.len() > 1 {
+                    return false;
+                }
+                for e in elems {
+                    if let Ok(x) = self.get_expr(*e) {
+                        if matches!(x.kind, HirExprKind::InitList { .. }) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+        }
+    }
+
+    /// 一个**子对象位置**上的元素是否同形: 目标是聚合 ⇒ 元素必须也是 `InitList`
+    /// (否则就是 brace elision, 本站拒); 目标是标量 ⇒ 元素不得是 `InitList`。
+    fn agg_place_elem_ok(&self, cty: &CxxType, elem: HirExprId, depth: u32) -> bool {
+        let x = match self.get_expr(elem) {
+            Ok(x) => x,
+            Err(_) => return false,
+        };
+        let is_list = matches!(x.kind, HirExprKind::InitList { .. });
+        let is_agg = matches!(cty, CxxType::Array(..) | CxxType::Class(_));
+        if is_agg {
+            if !is_list {
+                return false;
+            }
+            match &x.kind {
+                HirExprKind::InitList { elems, .. } => self.agg_place_plan_ok(cty, elems, depth),
+                _ => false,
+            }
+        } else {
+            !is_list
+        }
+    }
+
+    /// 子对象位置上的元素 → 该子对象**内部**要往下传的元素列表。
+    ///
+    /// 分派依据必须是**子对象的类型**而不是元素的形态:
+    ///   - 目标是聚合 (数组/类): 元素应是 `InitList`, 下传它的内层;
+    ///   - 目标是标量: 元素本身就是那个值 (实测 `struct P{int x,y;} p = {1,2};`
+    ///     的 `1`/`2` 是裸标量表达式, 不是列表), 下传只含它的单元素切片。
+    ///
+    /// 形状已由 [`agg_place_plan_ok`](Self::agg_place_plan_ok) 整体校验过, 因此
+    /// 这里的聚合/标量错配属于内部不变量破坏 —— 报干净错误而不是静默写错值。
+    fn agg_place_child_elems(
+        &self,
+        cty: &CxxType,
+        elem: HirExprId,
+    ) -> Result<Vec<HirExprId>, LowerIrError> {
+        let is_agg = matches!(cty, CxxType::Array(..) | CxxType::Class(_));
+        let x = self.get_expr(elem)?;
+        match &x.kind {
+            HirExprKind::InitList { elems, .. } if is_agg => Ok(elems.clone()),
+            _ if is_agg => {
+                Err(LowerIrError::Internal("D23 place-init: element shape drifted".to_string()))
+            },
+            _ => Ok(vec![elem]),
+        }
+    }
+
+    /// 发射就地物化。`addr` 是**指向该子对象**的指针操作数; `elems` 为空 =
+    /// 整块补零 (值初始化)。前置条件: 调用方已用 `agg_place_leaf_count` +
+    /// `agg_place_plan_ok` 验过形状, 所以这里的不匹配属于内部不变量破坏。
+    fn emit_agg_place(
+        &mut self,
+        addr: Operand,
+        cty: &CxxType,
+        elems: &[HirExprId],
+        depth: u32,
+    ) -> Result<(), LowerIrError> {
+        // 递归深度在上游 [`agg_place_leaf_count`](Self::agg_place_leaf_count) 已经判过,
+        // 这里是**冗余复校**: 它的价值不在于现在会触发, 而在于万一那道护栏以后被动过,
+        // 这里的失败模式仍是一条干净错误而不是深递归把编译器栈打崩 (本站硬约束:
+        // 绝不把干净拒绝升级成崩/挂)。
+        if depth > AGG_PLACE_MAX_DEPTH {
+            return Err(LowerIrError::Internal(format!(
+                "D23 place-init: nesting depth {} exceeded",
+                depth
+            )));
+        }
+        match cty {
+            CxxType::Array(elem, Some(n)) => {
+                let elt_ll = self.lowerer.lower_type(elem)?;
+                let step = type_size(&elt_ll);
+                let elt_ptr = Type::Ptr(Box::new(QualType::new(elt_ll)));
+                for i in 0..*n {
+                    let ea = self.compute_member_ptr(addr.clone(), (i as u64) * step, &elt_ptr)?;
+                    match elems.get(i) {
+                        Some(id) => {
+                            let sub = self.agg_place_child_elems(elem, *id)?;
+                            self.emit_agg_place(ea, elem, &sub, depth + 1)?;
+                        },
+                        None => self.emit_agg_place(ea, elem, &[], depth + 1)?,
+                    }
+                }
+                Ok(())
+            },
+            CxxType::Class(id) => {
+                // clone: 下面要调 `&mut self` 的方法, 不能持续借用 `self.lowerer.abis`。
+                let abi = self.lowerer.abis.get(id).cloned().ok_or_else(|| {
+                    LowerIrError::Internal("D23 place-init: class ABI vanished".to_string())
+                })?;
+                for (i, f) in abi.fields.iter().enumerate() {
+                    let ft = self.lowerer.field_cxx_ty(*id, &f.name).ok_or_else(|| {
+                        LowerIrError::Internal(format!(
+                            "D23 place-init: field '{}' type vanished",
+                            f.name
+                        ))
+                    })?;
+                    let f_ll = self.lowerer.lower_type(&ft)?;
+                    let f_ptr = Type::Ptr(Box::new(QualType::new(f_ll)));
+                    let fa = self.compute_member_ptr(addr.clone(), f.offset, &f_ptr)?;
+                    match elems.get(i) {
+                        Some(id) => {
+                            let sub = self.agg_place_child_elems(&ft, *id)?;
+                            self.emit_agg_place(fa, &ft, &sub, depth + 1)?;
+                        },
+                        None => self.emit_agg_place(fa, &ft, &[], depth + 1)?,
+                    }
+                }
+                Ok(())
+            },
+            other => {
+                let ll = self.lowerer.lower_type(other)?;
+                let src = if elems.is_empty() {
+                    // 值初始化 / 未被初值覆盖的尾部: 整块零。
+                    zero_scalar_operand(&ll).ok_or_else(|| {
+                        LowerIrError::Internal(
+                            "D23 place-init: no zero form for leaf type".to_string(),
+                        )
+                    })?
+                } else {
+                    // 有副作用的初始化式按原有顺序降级, 元素只求值一次。
+                    // D116: 语境仍由**叶子成员自己的类型**定 —— 引用数据成员
+                    // (`struct W { S& r; };`) 的初始化式是**绑定**, 要地址而非对象本体。
+                    self.lower_operand_for_target(other, elems[0])?
+                };
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: addr,
+                        src,
+                        is_volatile: false,
+                    },
+                    span: dummy_span(),
+                });
+                Ok(())
+            },
+        }
+    }
+
+    /// D199: 平凡类 (无任何构造符号的聚合 / 空类) 的**值初始化**就地发射。
+    ///
+    /// `Ok(true)` = 已按 [dcl.init]/8 逐标量叶子写零 (空类即一个字节都不写, 这正是
+    /// 它的正确语义); `Ok(false)` = 不是平凡类、或形状接不住 (有基类 / 虚基类 /
+    /// vptr / union / 依赖叶子 / VLA), 调用方**保持原路径**去发构造调用。
+    ///
+    /// 判据全部取自既有真源, 不新写第二份完整性模型:
+    ///   * `class_has_ctor_symbol` —— D23 护栏, 「有构造可调就不是聚合」;
+    ///   * `ClassAbi` 的 bases/virtual_bases/needs_vptr/is_union —— 布局层;
+    ///   * `agg_place_leaf_count` —— D23 的「地址算术 + 标量 Store 可物化」纯度判据
+    ///     (它自身拒绝 0 叶子的空类, 因为那边非要有 brace 初值可写; 这边「什么都不
+    ///     写」恰是空类的正确动作, 故只在**字段**层复用它)。
+    /// 发射走 `emit_agg_place(elems = &[])`, 与 `T x = {};` 的整块补零同一条路。
+    fn try_trivial_place_init(
+        &mut self,
+        class: ClassId,
+        place: Operand,
+        args: &[HirExprId],
+    ) -> Result<bool, LowerIrError> {
+        let Some(abi) = self.lowerer.abis.get(&class).cloned() else {
+            return Ok(false);
+        };
+        if !abi.bases.is_empty()
+            || !abi.virtual_bases.is_empty()
+            || abi.needs_vptr
+            || abi.is_union
+        {
+            return Ok(false);
+        }
+        if self.class_has_ctor_symbol(class, &mut Vec::new()) {
+            return Ok(false);
+        }
+        for f in &abi.fields {
+            let Some(ft) = self.lowerer.field_cxx_ty(class, &f.name) else {
+                return Ok(false);
+            };
+            if self.agg_place_leaf_count(&ft, 1).is_none() {
+                return Ok(false);
+            }
+        }
+        // 元素与子对象的位置同形性 (brace elision / 越界 / 标量位置的列表) —— 与
+        // D23 的 `try_lower_local_aggregate_init` 同一对判据, 因此 `A a{7};` 与
+        // `A a = {7};` 不可能各写一套。
+        if !self.agg_place_plan_ok(&CxxType::Class(class), args, 0) {
+            return Ok(false);
+        }
+        self.emit_agg_place(place, &CxxType::Class(class), args, 0)?;
+        Ok(true)
     }
 
     /// 该类是否有**已登记的构造器定义** (`<class>_ctor_{complete,base}`)。
@@ -5878,10 +8296,15 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 抛点完全不被保护), 所以这里不开帧。
                 for s in stmts {
                     self.lower_stmt(*s)?;
-                    // 如果当前块已经有终结符（return/break/continue），
-                    // 后续语句不再执行
+                    // 如果当前块已经有终结符（return/break/continue/goto），
+                    // 后续语句不再从线性流可达。
                     let term = self.ssa.blocks[&self.current_bb].term.clone();
-                    if !matches!(term, Terminator::Unreachable) {
+                    if matches!(term, Terminator::Unreachable) {
+                        continue;
+                    }
+                    // 例外: 仍有前向 `goto` 的占位标签没落地, 必须继续降级把标签体
+                    // 接回来 (见 [`revive_after_terminator`])。
+                    if !self.revive_after_terminator() {
                         break;
                     }
                 }
@@ -5901,23 +8324,25 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // os; }` —— 返回类型是 `ostream&`, 而被返回的 `os` 表达式类型只是
                 // `Class`, 于是走「聚合静态对象」读路径按全局符号取**第 0 个字**
                 // (`mov __dcc_static_0(%rip),%rax`), 调用方拿到 0 当指针用。
-                let val =
-                    if matches!(self.func.ret_ty, CxxType::LValueRef(_) | CxxType::RValueRef(_)) {
-                        let ret_ty = self.lowerer.lower_type(&self.func.ret_ty)?;
-                        let addr = self.lower_object_lvalue_addr(*expr_id)?;
-                        let dest = self.fresh_syn("ref_ret", ret_ty.clone());
-                        self.push_inst(Inst {
-                            dest: Some(dest.clone()),
-                            kind: InstKind::Cast {
-                                ty: ret_ty,
-                                e: addr,
-                            },
-                            span: dummy_span(),
-                        });
-                        Operand::Var(dest)
-                    } else {
-                        self.lower_expr(*expr_id)?
-                    };
+                let val = if matches!(
+                    self.func.ret_ty,
+                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
+                ) {
+                    let ret_ty = self.lowerer.lower_type(&self.func.ret_ty)?;
+                    let addr = self.lower_object_lvalue_addr(*expr_id)?;
+                    let dest = self.fresh_syn("ref_ret", ret_ty.clone());
+                    self.push_inst(Inst {
+                        dest: Some(dest.clone()),
+                        kind: InstKind::Cast {
+                            ty: ret_ty,
+                            e: addr,
+                        },
+                        span: dummy_span(),
+                    });
+                    Operand::Var(dest)
+                } else {
+                    self.lower_value(*expr_id)?
+                };
                 // ret_val 已移除: 直接在当前块返回, 不经过统一 return_bb.
                 self.set_term(Terminator::Ret { val: Some(val) });
                 Ok(())
@@ -5943,17 +8368,49 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 self.ssa.local_quals.insert(name.clone(), decl_quals);
 
                 if let Some(init_id) = init {
-                    let init_val = self.lower_init_value(&sym_cxx_ty, *init_id)?;
-                    // 赋值
-                    let assign_inst = Inst {
-                        dest: Some(var.clone()),
-                        kind: InstKind::Cast {
-                            ty: ty.clone(),
-                            e: init_val,
+                    // D90: 局部字符数组 + 字符串字面量初值走 `PreservedDecl`, 由
+                    // codegen 整块拷贝字节 (与 C 前端同一条真源)。它必须在
+                    // `try_lower_local_aggregate_init` 之前试: 那边只接 `InitList`。
+                    let preserved = self.preserved_string_init_array(
+                        &name,
+                        &sym_cxx_ty,
+                        &ty,
+                        *init_id,
+                        decl_quals,
+                    )?;
+                    let placed = match preserved {
+                        Some(var) => {
+                            self.push_inst(Inst {
+                                dest: None,
+                                kind: InstKind::PreservedDecl { var },
+                                span: dummy_span(),
+                            });
+                            true
                         },
-                        span: dummy_span(),
+                        // D23: 局部聚合 (数组 / 纯聚合类) 的 brace 初值必须**就地物化**。
+                        // 下面那条通用的 `lower_init_value` + `Cast` 存储对聚合是坏的:
+                        // `lower_init_list` 只把元素写进一个临时数组并返回它的**地址**,
+                        // 于是被声明对象自己的存储从未被初始化 —— 数组读到栈垃圾,
+                        // struct 把指针当值写进对象槽直接段错误 (实测 12 形里 9 形错)。
+                        // 不接这个形状的 (有基类 / vptr / union / brace elision / VLA /
+                        // 超预算 …) 一律 `Ok(false)`, 走下面**逐字不变**的原路径。
+                        None => {
+                            self.try_lower_local_aggregate_init(&name, &sym_cxx_ty, *init_id)?
+                        },
                     };
-                    self.push_inst(assign_inst);
+                    if !placed {
+                        let init_val = self.lower_init_value(&sym_cxx_ty, *init_id)?;
+                        // 赋值
+                        let assign_inst = Inst {
+                            dest: Some(var.clone()),
+                            kind: InstKind::Cast {
+                                ty: ty.clone(),
+                                e: init_val,
+                            },
+                            span: dummy_span(),
+                        };
+                        self.push_inst(assign_inst);
+                    }
                 }
 
                 self.locals.insert(name, var);
@@ -5978,6 +8435,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let var_sym = self.lowerer.get_symbol(*symbol)?;
                 let var_name = self.lowerer.symbol_name(var_sym);
                 let var_ty = self.lowerer.lower_type(&var_sym.ty)?;
+                // D116: 静态局部的初始化式同样有**期望类型** —— `static S& sr = g;`
+                // 是绑定, 要的是 `g` 的地址, 不是对象本体。
+                let var_cxx_ty = var_sym.ty.clone();
                 drop(var_sym);
 
                 let guard_sym = self.lowerer.get_symbol(*guard_symbol)?;
@@ -6030,8 +8490,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 self.current_bb = init_bb.clone();
 
                 if let Some(init_id) = init {
-                    // 计算初始化值
-                    let init_val = self.lower_expr(*init_id)?;
+                    // 计算初始化值 —— 语境由被初始化对象自己的类型定 (D116)。
+                    let init_val = self.lower_operand_for_target(&var_cxx_ty, *init_id)?;
                     // 获取静态变量地址 (同样走 AddrOf, 理由同上)
                     let var_ptr_ty = Type::Ptr(Box::new(QualType::new(var_ty.clone())));
                     let var_addr = self.lower_sym_addr(var_name.clone(), var_ptr_ty);
@@ -6148,7 +8608,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let end_bb = self.unique_bb("if_end");
         before_set.insert(end_bb.clone()); // left as fall-through
 
-        let cond = self.lower_expr(cond_id)?;
+        let cond = self.lower_value(cond_id)?;
         self.set_term(Terminator::Branch {
             cond,
             t: then_bb.clone(),
@@ -6326,9 +8786,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             HirStmtKind::Compound(stmts) => {
                 for sid in stmts {
                     self.lower_switch_stmt(*sid, labels)?;
-                    let cur = self.current_bb.clone();
-                    let cur_term = self.ssa.blocks[&cur].term.clone();
-                    if !matches!(cur_term, Terminator::Unreachable) {
+                    let cur = self.ssa.blocks[&self.current_bb].term.clone();
+                    if !matches!(cur, Terminator::Unreachable)
+                        && !self.revive_after_terminator()
+                    {
                         break;
                     }
                 }
@@ -6361,7 +8822,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 条件块
         self.current_bb = cond_bb.clone();
-        let cond = self.lower_expr(cond_id)?;
+        let cond = self.lower_value(cond_id)?;
         self.set_term(Terminator::Branch {
             cond,
             t: body_bb.clone(),
@@ -6423,7 +8884,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // cond: true -> body, false -> end
         self.current_bb = cond_bb.clone();
-        let cond = self.lower_expr(cond_id)?;
+        let cond = self.lower_value(cond_id)?;
         self.set_term(Terminator::Branch {
             cond,
             t: body_bb.clone(),
@@ -6468,7 +8929,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // cond
         self.current_bb = cond_bb.clone();
         if let Some(cond_id) = cond {
-            let cond_val = self.lower_expr(cond_id)?;
+            let cond_val = self.lower_value(cond_id)?;
             self.set_term(Terminator::Branch {
                 cond: cond_val,
                 t: body_bb.clone(),
@@ -6528,11 +8989,16 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let target = if let Some(bb) = self.label_map.get(&label) {
             bb.clone()
         } else {
-            // 前向引用: 创建占位 BB
+            // 前向引用: 创建占位 BB, 并登记为「待落地标签」(见 pending_label_blocks),
+            // 使其在 `lower_label` 接管之前不被任何隐式落通修补接成回边。
             let bb = self.unique_bb(&format!("label_{}", label));
             self.label_map.insert(label, bb.clone());
+            self.pending_label_blocks.insert(bb.clone());
             bb
         };
+        // SSA→AST 结构化重建只有 break/continue 两种跳出手段, 必须知道这个块是
+        // `goto` 落点才会给它贴 `Stmt::Label` (见 `ssa::Function::goto_labels`)。
+        self.ssa.register_goto_label(&target);
         self.set_term(Terminator::Jump(target));
         Ok(())
     }
@@ -6546,9 +9012,19 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             self.label_map.insert(name, bb.clone());
             bb
         };
+        // 标签体已落地, 该块不再特殊 (其后的落通归外层构造管)。
+        self.pending_label_blocks.remove(&label_bb);
+        self.ssa.register_goto_label(&label_bb);
 
-        // 从当前块跳到 label 块（label 是一个入口点）
-        self.set_term(Terminator::Jump(label_bb.clone()));
+        // 从当前块跳到 label 块（label 是一个入口点）。
+        // 只在当前块还在「落通」状态时连边: 位于 `return`/`goto` 之后的标签只能由
+        // goto 进入, 无条件 set_term 会把那条终态覆盖成跳板。
+        if matches!(
+            self.ssa.blocks[&self.current_bb].term,
+            Terminator::Unreachable
+        ) {
+            self.set_term(Terminator::Jump(label_bb.clone()));
+        }
         self.current_bb = label_bb;
         self.lower_stmt(body)?;
         Ok(())
@@ -6559,7 +9035,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let switch_bb = self.unique_bb("switch_dispatch");
 
         // 计算 switch 表达式
-        let cond = self.lower_expr(cond_id)?;
+        let cond = self.lower_value(cond_id)?;
         self.set_term(Terminator::Jump(switch_bb.clone()));
 
         // 扫描 body 收集 case/default 标签及其对应的 BB
@@ -6760,10 +9236,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             },
         );
 
-        let is_ref = matches!(param_ty, CxxType::LValueRef(_) | CxxType::RValueRef(_));
+        let is_ref = matches!(param_ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. });
         // 值形态 (引用脱掉后的那一层) 决定指针类型与是否需要拷贝构造。
         let value_ty = match param_ty {
-            CxxType::LValueRef(t) | CxxType::RValueRef(t) => (**t).clone(),
+            CxxType::LValueRef { to: t, .. } | CxxType::RValueRef { to: t, .. } => (**t).clone(),
             other => other.clone(),
         };
         let value_ir_ty = self.lowerer.lower_type(&value_ty)?;
@@ -6883,7 +9359,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 计算基类子对象指针
         let base_ptr_ty = {
-            let base_ty = CxxType::Pointer(Box::new(CxxType::Class(base_class)));
+            let base_ty = CxxType::ptr(Box::new(CxxType::Class(base_class)));
             self.lowerer.lower_type(&base_ty)?
         };
 
@@ -7218,7 +9694,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
                 let member_ptr_ty = self
                     .lowerer
-                    .lower_type(&CxxType::Pointer(Box::new(member_ty.clone())))?;
+                    .lower_type(&CxxType::ptr(Box::new(member_ty.clone())))?;
 
                 let member_ptr = self.compute_member_ptr(this, member_offset, &member_ptr_ty)?;
 
@@ -7260,7 +9736,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                             Operand::Float(c, Type::Double)
                         },
                         CxxType::Bool => Operand::Int(0),
-                        CxxType::Pointer(_) => Operand::Int(0),
+                        CxxType::Pointer { .. } => Operand::Int(0),
                         _ => {
                             return Err(LowerIrError::Unsupported(format!(
                                 "empty-arg member init for type: {:?}",
@@ -7269,7 +9745,17 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         },
                     }
                 } else if args.len() == 1 {
-                    self.lower_expr(args[0])?
+                    // f9 复审的第六处消费点收口: 成员**声明类型**就是这里的期望类型,
+                    // 引用成员 (`struct V { int& r; V () : r (gi) {} }`) 的初始化式是
+                    // **绑定**而非取值 —— 走 [`lower_operand_for_target`] 这条唯一真源,
+                    // 与引用变量声明、cast 到引用、条件/逗号结果、聚合叶子同一口径。
+                    // 原本这里写的是 `lower_expr (args[0])`: 对非引用成员它与值语境逐字
+                    // 相同 (`deref_base_form` 尾支就是 `lower_expr`), 对引用成员却把
+                    // **所指对象的值**写进了存放地址的那个槽。实测 (objdump 铁证:
+                    // `V_ctor_complete` 里 `movslq (%rax),%rax; mov %rax,(%rcx)` 而不是
+                    // `lea gi(%rip)`), `v.r` 读回时把 5 当地址解引用 → 当场 SIGSEGV
+                    // (`.work_tmp/d116/reg/r1_vonly.cpp`、`r2_scalar_meminit.cpp`)。
+                    self.lower_operand_for_target(&member_ty, args[0])?
                 } else {
                     return Err(LowerIrError::Unsupported(
                         "multi-arg non-class member init".to_string(),
@@ -7432,7 +9918,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             for init_id in &body.ctor_initializers {
                 self.lower_stmt(*init_id)?;
                 let term = self.ssa.blocks[&self.current_bb].term.clone();
-                if !matches!(term, Terminator::Unreachable) {
+                if !matches!(term, Terminator::Unreachable) && !self.revive_after_terminator()
+                {
                     break;
                 }
             }
@@ -7442,7 +9929,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         for stmt_id in &body.stmts {
             self.lower_stmt(*stmt_id)?;
             let term = self.ssa.blocks[&self.current_bb].term.clone();
-            if !matches!(term, Terminator::Unreachable) {
+            // 函数体是**平铺语句列表** (不包在 Compound 里), 所以「标签定义在
+            // `return`/`goto` 之后」的 GCC 收尾形态必须在这里复活, 否则 `error:`
+            // 一类标签体整块被丢弃 (见 [`revive_after_terminator`])。
+            if !matches!(term, Terminator::Unreachable) && !self.revive_after_terminator() {
                 break;
             }
         }
@@ -7500,9 +9990,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         } else {
                             unreachable!()
                         };
-                        let member_ptr_ty = self.lowerer.lower_type(&CxxType::Pointer(
-                            Box::new(CxxType::Class(member_class)),
-                        ))?;
+                        let member_ptr_ty = self
+                            .lowerer
+                            .lower_type(&CxxType::ptr(Box::new(CxxType::Class(member_class))))?;
                         let member_ptr =
                             self.compute_member_ptr(this.clone(), member_offset, &member_ptr_ty)?;
 
@@ -7538,7 +10028,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
                     let base_ptr_ty = self
                         .lowerer
-                        .lower_type(&CxxType::Pointer(Box::new(CxxType::Class(*base_class))))?;
+                        .lower_type(&CxxType::ptr(Box::new(CxxType::Class(*base_class))))?;
 
                     let offset = base_layout.offset;
                     let base_ptr = self.compute_member_ptr(this.clone(), offset, &base_ptr_ty)?;
@@ -7638,6 +10128,7 @@ fn expr_kind_name(kind: &HirExprKind) -> &'static str {
         HirExprKind::New { .. } => "New",
         HirExprKind::Delete { .. } => "Delete",
         HirExprKind::SizeOf(_) => "SizeOf",
+        HirExprKind::OffsetOf(..) => "OffsetOf",
         HirExprKind::MethodRef { .. } => "MethodRef",
         HirExprKind::Comma { .. } => "Comma",
         HirExprKind::InitList { .. } => "InitList",
@@ -7924,7 +10415,7 @@ mod tests {
         let hir = HirTranslationUnit::new();
         let lowerer = IrLowerer::new(&hir, &symbols);
 
-        let ptr_ty = CxxType::Pointer(Box::new(CxxType::Integer {
+        let ptr_ty = CxxType::ptr(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
         }));
@@ -7944,7 +10435,7 @@ mod tests {
         let lowerer = IrLowerer::new(&hir, &symbols);
 
         // 左值引用 → 指针
-        let lref_ty = CxxType::LValueRef(Box::new(CxxType::Integer {
+        let lref_ty = CxxType::lref(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
         }));
@@ -7957,7 +10448,7 @@ mod tests {
         }
 
         // 右值引用 → 指针
-        let rref_ty = CxxType::RValueRef(Box::new(CxxType::Integer {
+        let rref_ty = CxxType::rref(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
         }));
@@ -8006,6 +10497,1001 @@ mod tests {
             Terminator::Ret { val: Some(_) } => {},
             other => panic!("entry terminator should be Ret with value, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn d77_static_member_definition_does_not_inject_this_param() {
+        // 定义侧 (`FuncLowerer::new` 的 `needs_this`): 静态成员函数虽
+        // `kind==Method`、`owner==Some(class)`, 但无 `this`, 不得在 ssa.params
+        // 首位注入隐式 this 形参; 否则调用方按无 this 传参会与本函数形参表
+        // 错位 (按值返回聚合体时隐藏返回缓冲指针被当成 this -> 静默错值)。
+        // 本测试同时编译一个静态方法 (is_static=true) 与一个实例方法
+        // (is_static=false), 对比二者降低后的形参表。
+        let mut sema = Sema::new();
+
+        // 类 Foo { int x; }
+        let class_sym = sema.add_symbol(
+            "Foo".to_string(),
+            CxxSymbolKind::Class,
+            CxxType::Class(ClassId(0)),
+            Access::Public,
+        );
+        let class_id = ClassId::from(class_sym);
+        let x_sym = sema.add_symbol(
+            "x".to_string(),
+            CxxSymbolKind::Field,
+            CxxType::Integer {
+                bits: 32,
+                signed: true,
+            },
+            Access::Public,
+        );
+        sema.set_owner(x_sym, class_sym);
+
+        let fn_ty = CxxType::Function {
+            ret: Box::new(CxxType::Integer {
+                bits: 32,
+                signed: true,
+            }),
+            params: vec![CxxType::Integer {
+                bits: 32,
+                signed: true,
+            }],
+            is_const: false,
+            is_volatile: false,
+            ref_qual: None,
+        };
+
+        // 静态方法 sm(int) 与实例方法 im(int), 形参表完全同构, 只差 is_static。
+        let sm_sym =
+            sema.add_symbol("sm".to_string(), CxxSymbolKind::Method, fn_ty.clone(), Access::Public);
+        sema.set_owner(sm_sym, class_sym);
+        sema.get_symbol_mut(sm_sym).unwrap().is_static = true;
+        let im_sym =
+            sema.add_symbol("im".to_string(), CxxSymbolKind::Method, fn_ty.clone(), Access::Public);
+        sema.set_owner(im_sym, class_sym);
+        sema.get_symbol_mut(im_sym).unwrap().is_static = false;
+
+        // 两个方法共用一个名为 `a` 的 int 形参符号与 `return a` 体 (仅靠 param
+        // 个数/首位名字区分是否补了 this, 无需真实字段访问)。
+        let a_sym = sema.add_symbol(
+            "a".to_string(),
+            CxxSymbolKind::Variable,
+            CxxType::Integer {
+                bits: 32,
+                signed: true,
+            },
+            Access::Public,
+        );
+
+        let symbols = sema.take_symbols();
+        let mut hir = sema.into_hir();
+
+        // expr 0: Local(a); stmt 0: Return(expr 0); body 0: [stmt 0]
+        hir.exprs.push(HirExpr {
+            id: HirExprId(0),
+            kind: HirExprKind::Local(a_sym),
+            ty: CxxType::Integer {
+                bits: 32,
+                signed: true,
+            },
+        });
+        hir.stmts.push(HirStmt {
+            id: HirStmtId(0),
+            kind: HirStmtKind::Return(Some(HirExprId(0))),
+        });
+        hir.bodies.push(HirBody {
+            id: HirBodyId(0),
+            stmts: vec![HirStmtId(0)],
+            ctor_initializers: vec![],
+        });
+        hir.bodies.push(HirBody {
+            id: HirBodyId(1),
+            stmts: vec![HirStmtId(0)],
+            ctor_initializers: vec![],
+        });
+        hir.functions.push(HirFunction {
+            symbol: sm_sym,
+            body: HirBodyId(0),
+            params: vec![a_sym],
+            ret_ty: CxxType::Integer {
+                bits: 32,
+                signed: true,
+            },
+        });
+        hir.functions.push(HirFunction {
+            symbol: im_sym,
+            body: HirBodyId(1),
+            params: vec![a_sym],
+            ret_ty: CxxType::Integer {
+                bits: 32,
+                signed: true,
+            },
+        });
+
+        let mut lowerer = IrLowerer::new(&hir, &symbols);
+        // 为 Foo 登记一个最小 ABI, 让实例方法的 `needs_this` 能解析出 this 类。
+        {
+            use crate::cpp::abi_layout::{ClassAbi, DtorStep, FieldLayout};
+            lowerer.register_abi(
+                class_id,
+                ClassAbi {
+                    class_id,
+                    is_union: false,
+                    size: 4,
+                    align: 4,
+                    non_virtual_size: 4,
+                    fields: vec![FieldLayout {
+                        name: "x".to_string(),
+                        offset: 0,
+                        size: 4,
+                        align: 4,
+                        bit_width: None,
+                        bit_offset: 0,
+                    }],
+                    bases: vec![],
+                    virtual_bases: vec![],
+                    primary_base: None,
+                    vptrs: vec![],
+                    vtables: vec![],
+                    rtti: Default::default(),
+                    base_ctor_order: vec![],
+                    field_init_order: vec!["x".to_string()],
+                    dtor_order: vec![DtorStep::Member("x".to_string())],
+                    thunks: Vec::new(),
+                    has_direct_virtual_bases: false,
+                    vbase_embedded_vptr: 0,
+                    vbase_own_vptr_slots: Vec::new(),
+                    this_adjust_map: std::collections::HashMap::new(),
+                    needs_vptr: false,
+                    has_virtual_functions: false,
+                },
+            );
+        }
+        assert!(lowerer.lower().is_ok(), "静态+实例方法应能同时降低");
+        let out = lowerer.finish();
+
+        let params_of = |needle: &str| -> Vec<String> {
+            let f = out
+                .functions
+                .iter()
+                .find(|f| f.name.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "函数名含 '{}' 的未发射, 实际 {:?}",
+                        needle,
+                        out.functions
+                            .iter()
+                            .map(|f| f.name.clone())
+                            .collect::<Vec<_>>()
+                    )
+                });
+            f.params.iter().map(|p| p.base.clone()).collect()
+        };
+        // 静态方法: 无隐式 this, 只有显式形参 `a`。
+        assert_eq!(params_of("_sm"), vec!["a".to_string()], "静态方法不得注入 this 形参");
+        // 实例方法 (反护栏): 首位仍是隐式 this, 后接 `a`。
+        assert_eq!(
+            params_of("_im"),
+            vec!["this".to_string(), "a".to_string()],
+            "实例方法仍须注入 this 形参 (反护栏)"
+        );
+    }
+
+    // --- D79: 间接运算基数的取值决策表 (纯谓词直测) ---
+
+    #[test]
+    fn d79_deref_base_form_loads_referent_of_ref_returning_call() {
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ip = CxxType::ptr(Box::new(i.clone()));
+        let call = HirExprKind::Call {
+            callee: HirCallee::Direct(SymbolId(3)),
+            args: Vec::new(),
+        };
+        // `H *const &pick(int)` / `operator[]` 的返回引用: `lower_expr` 给的是所指
+        // 对象的**地址**, 而间接运算要的是引用持有的指针本体 —— 按所指类型补一次
+        // Load。所指类型必须就是载体的目标 (不多不少一层)。
+        assert_eq!(
+            deref_base_form(&CxxType::lref(Box::new(ip.clone())), &call),
+            DerefBaseForm::NeedsReferentLoad(ip.clone())
+        );
+        // 二级: `H **&rp` 作基数时补的 Load 读的是 `H *` (而不是 `H`)
+        let h = CxxType::Class(ClassId(7));
+        let hp = CxxType::ptr(Box::new(h.clone()));
+        let hpp = CxxType::ptr(Box::new(hp.clone()));
+        assert_eq!(
+            deref_base_form(&CxxType::lref(Box::new(hpp.clone())), &call),
+            DerefBaseForm::NeedsReferentLoad(hpp)
+        );
+    }
+
+    #[test]
+    fn d79_deref_base_form_keeps_local_ref_and_plain_pointer_as_is() {
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ip = CxxType::ptr(Box::new(i.clone()));
+        let ref_ip = CxxType::lref(Box::new(ip.clone()));
+        let local = HirExprKind::Local(SymbolId(1));
+        let call = HirExprKind::Call {
+            callee: HirCallee::Direct(SymbolId(3)),
+            args: Vec::new(),
+        };
+        // 具名引用变量: `lower_expr` 已发 `ref_rvalue` 间接读, 再补就是补多。
+        assert_eq!(deref_base_form(&ref_ip, &local), DerefBaseForm::LowerAsIs);
+        // 普通指针作 `Call` 基数 (函数本就返回指针): 不得被顺手补 Load。
+        assert_eq!(deref_base_form(&ip, &call), DerefBaseForm::LowerAsIs);
+        // **订正 (D116)**: 这里原来还断言「聚合引用的 `Call` 基数维持 `LowerAsIs`」,
+        // 而那条断言锁住的**就是 D116 缺陷本身** —— 值语境拿着地址当值 (`P f (const P
+        // &o) { return o; }` 实测返回栈地址位, g++=`5` / dcc=`-1114711096`)。聚合所指
+        // 现由 `aggregate_ref_referent` 那一臂管 (`NeedsObjectLoad`), 期望值在
+        // `d116_deref_base_form_loads_object_for_agg_ref` 里钉; 本测试只留「标量所指的
+        // 具名引用变量与普通指针不得被顺手补 Load」这两条仍然成立的护栏。
+        let h = CxxType::Class(ClassId(7));
+        assert_eq!(deref_base_form(&h, &local), DerefBaseForm::LowerAsIs);
+    }
+
+    // --- D116: 聚合所指的引用在值语境要**对象本体** (纯谓词直测) ---
+
+    #[test]
+    fn d116_aggregate_ref_referent_admits_only_class() {
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        // class 所指 (左值/右值引用都算; union 在类型层同样是 `Class` + `is_union`):
+        // 值语境需要一个 prvalue 对象本体。
+        assert_eq!(aggregate_ref_referent(&CxxType::lref(Box::new(h.clone()))), Some(h.clone()));
+        assert_eq!(aggregate_ref_referent(&CxxType::rref(Box::new(h.clone()))), Some(h.clone()));
+        // 数组所指**刻意排除**: 数组出现在值位置是 array-to-pointer 退化 ([conv.array]),
+        // 要的就是那个地址, 补整体载入反而是错的。
+        let arr = CxxType::Array(Box::new(i.clone()), Some(3));
+        assert_eq!(aggregate_ref_referent(&CxxType::lref(Box::new(arr))), None);
+        // 没有可整体载入的对象本体的那些所指: 口径与 `scalar_ref_referent` 的排除清单对称。
+        for r in [
+            CxxType::Void,
+            CxxType::Function {
+                ret: Box::new(i.clone()),
+                params: vec![],
+                is_const: false,
+                is_volatile: false,
+                ref_qual: None,
+            },
+            CxxType::MemberPointer {
+                class: ClassId(7),
+                member: Box::new(i.clone()),
+            },
+            CxxType::Dependent("T".to_string()),
+            CxxType::Alias(SymbolId(9)),
+        ] {
+            assert_eq!(aggregate_ref_referent(&CxxType::lref(Box::new(r.clone()))), None, "{r:?}");
+        }
+        // 非引用类型 (含聚合本体) 不归这张表管。
+        assert_eq!(aggregate_ref_referent(&h), None);
+        assert_eq!(aggregate_ref_referent(&i), None);
+    }
+
+    #[test]
+    fn d116_deref_base_form_loads_object_for_agg_ref() {
+        let h = CxxType::Class(ClassId(7));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let local = HirExprKind::Local(SymbolId(1));
+        let call = HirExprKind::Call {
+            callee: HirCallee::Direct(SymbolId(3)),
+            args: Vec::new(),
+        };
+        // 两个已分别拿 objdump + IR dump 坐实的形态: `lower_expr` 给**地址**, 值语境
+        // 要按对象本体再间接一次 —— 具名引用变量 (`sum (r)`) 与返回引用的调用
+        // (`return o;` = `std::move` 的函数体, `P v = f ();`)。
+        assert_eq!(deref_base_form(&ref_h, &local), DerefBaseForm::NeedsObjectLoad(h.clone()));
+        assert_eq!(deref_base_form(&ref_h, &call), DerefBaseForm::NeedsObjectLoad(h.clone()));
+        // f9 复审 B1/B2: 条件式 / 逗号式 / 到引用的 cast / 引用数据成员的降级已被本站
+        // 统一接到「按结果类型绑定 = 地址」, 所以它们的 `lower_expr` 产出的**就是地址**
+        // —— 值语境必须补整体载入, 否则就是把地址当对象用 (实测 `take (c ? r1 : r2)`
+        // 与 `take ((bump (), r1))` 都拿到栈地址位)。名单与接线同源 (`ref_expr_product`)。
+        let wired = vec![
+            HirExprKind::Conditional {
+                cond: HirExprId(0),
+                then_expr: HirExprId(1),
+                else_expr: HirExprId(2),
+            },
+            HirExprKind::Comma {
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+            HirExprKind::Cast {
+                expr: HirExprId(0),
+                target: ref_h.clone(),
+                kind: CastKind::Static,
+            },
+            HirExprKind::FieldAccess {
+                object: HirExprId(0),
+                field: SymbolId(5),
+            },
+        ];
+        for kind in wired {
+            assert_eq!(
+                deref_base_form(&ref_h, &kind),
+                DerefBaseForm::NeedsObjectLoad(h.clone()),
+                "已接线的聚合引用形态必须补整体载入: {kind:?}"
+            );
+        }
+        // 仍**未坐实**的形态维持 `LowerAsIs` = 行为逐字不变。这里不判 `Unclassified`
+        // 是有意的不对称: 标量支对未坐实形态给硬错, 是因为「补不补 Load」两种猜法都错;
+        // 聚合支的未坐实形态就是继续给地址 —— 顶多留着既有的静默缺陷, 不把既有通过面
+        // 改成新的硬错或段错误。
+        let unprobed = vec![
+            HirExprKind::Global(SymbolId(4)),
+            HirExprKind::Dereference(HirExprId(0)),
+            HirExprKind::Index {
+                array: HirExprId(0),
+                index: HirExprId(1),
+            },
+        ];
+        for kind in unprobed {
+            assert_eq!(
+                deref_base_form(&ref_h, &kind),
+                DerefBaseForm::LowerAsIs,
+                "未坐实的聚合引用基数不得被顺手扩: {kind:?}"
+            );
+        }
+        // 非引用的聚合本体 (按值形参 / 局部对象) 逐字不变。
+        assert_eq!(deref_base_form(&h, &local), DerefBaseForm::LowerAsIs);
+    }
+
+    #[test]
+    fn d116_ref_predicates_are_mutually_exclusive_and_cover_class_refs() {
+        // 两张谓词是同一判定表的互补两支。它们**同时 Some** 会让同一个节点被补两次
+        // `Load` (静默错值), 而「聚合引用两支都不认」就是 D116 的原缺陷本身。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let referents = vec![
+            i.clone(),
+            CxxType::Bool,
+            CxxType::Float { bits: 64 },
+            CxxType::Wchar,
+            CxxType::Enum(ClassId(3)),
+            CxxType::Complex(Box::new(i.clone())),
+            CxxType::ptr(Box::new(i.clone())),
+            CxxType::Class(ClassId(7)),
+            CxxType::Array(Box::new(i.clone()), Some(3)),
+            CxxType::Void,
+            CxxType::Function {
+                ret: Box::new(i.clone()),
+                params: vec![],
+                is_const: false,
+                is_volatile: false,
+                ref_qual: None,
+            },
+            CxxType::MemberPointer {
+                class: ClassId(7),
+                member: Box::new(i.clone()),
+            },
+            CxxType::Dependent("T".to_string()),
+            CxxType::Alias(SymbolId(9)),
+        ];
+        for r in referents {
+            let rref = CxxType::lref(Box::new(r.clone()));
+            let scalar = scalar_ref_referent(&rref).is_some();
+            let agg = aggregate_ref_referent(&rref).is_some();
+            assert!(!(scalar && agg), "所指 {r:?} 不得被两支同时认领 (会补两次 Load)");
+            assert_eq!(agg, matches!(r, CxxType::Class(_)), "所指 {r:?} 的聚合一支归属");
+            if scalar {
+                // 标量一支拿到的所指必须就是载体去掉那一层引用后的类型本体。
+                assert_eq!(scalar_ref_referent(&rref), Some(r.clone()), "所指 {r:?}");
+            }
+        }
+        // 钉住两个轻易会被改错的具体归属: `Enum` 走标量一支 (它背后是定宽整数,
+        // 既有 `ref_rvalue` 已逐值正确), `Class` 走聚合一支 (D116 新增)。
+        assert!(scalar_ref_referent(&CxxType::lref(Box::new(CxxType::Enum(ClassId(3))))).is_some());
+        assert!(
+            aggregate_ref_referent(&CxxType::lref(Box::new(CxxType::Class(ClassId(3))))).is_some()
+        );
+        // 非引用类型两边都是 `None` (不能让一普通 `P v` 被当成引用间接读)。
+        assert_eq!(scalar_ref_referent(&CxxType::Class(ClassId(7))), None);
+        assert_eq!(aggregate_ref_referent(&CxxType::Class(ClassId(7))), None);
+    }
+
+    #[test]
+    fn d116_agg_ref_write_side_keeps_clean_reject() {
+        let h = CxxType::Class(ClassId(7));
+        // 读臂 (值语境) 已放行, **写臂没有**: 聚合整体赋值要逐字段拷贝, 尚未实现。
+        // 这里必须仍是 `None` (= 调用方保持既有的干净拒绝), 否则 `f() = agg` 会按
+        // 指针宽度写 8 字节到一个聚合上 —— 把拒绝升级成静默错写 (§0.3 D125)。
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(h.clone())))),
+            None
+        );
+        // 右值引用同形 (绑定的临时量整体赋值也不在写臂能力内)。
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::rref(Box::new(h.clone())))),
+            None
+        );
+        // 对照: 标量所指的同一形态仍给 `Some` (D75 已坐实的写臂, 本站零改动)。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(i.clone())))),
+            Some(i)
+        );
+    }
+
+    #[test]
+    fn d125_local_agg_ref_is_owned_by_exactly_one_write_arm() {
+        // D125: 具名**聚合引用变量**作赋值左侧 (`P& r = d; r = s;`) 必须被
+        // `lower_assign` 的 Local 聚合引用支**唯一**接管。三条路由不变量一起才
+        // 能证明既不重复也不漏接:
+        //   1) 不走标量支 (`scalar_ref_referent` 对 Class 所指给 None);
+        //   2) 不被基于调用的写臂抢 (`ref_lvalue_designated_addr` 对具名 Local 给 None,
+        //      否则会与 Local 支双写);
+        //   3) 被聚合写臂谓词放行 (`aggregate_ref_referent` 给 Some)。
+        // 三者缺一: 1 失→与标量支双写/错型; 2 失→写穿发两遍; 3 失→退回 SSA 重绑定
+        // 的静默丢写 (§0.3 D125)。
+        let h = CxxType::Class(ClassId(7));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let local_node = HirExpr {
+            id: HirExprId(0),
+            kind: HirExprKind::Local(SymbolId(1)),
+            ty: ref_h.clone(),
+        };
+        assert_eq!(scalar_ref_referent(&ref_h), None);
+        assert_eq!(ref_lvalue_designated_addr(&local_node), None);
+        assert_eq!(aggregate_ref_referent(&ref_h), Some(h));
+        // 对照: 右值引用同形 (临时量整体赋值)
+        assert_eq!(
+            aggregate_ref_referent(&CxxType::rref(Box::new(CxxType::Class(ClassId(7),)))),
+            Some(CxxType::Class(ClassId(7)))
+        );
+    }
+
+    #[test]
+    fn d116_ref_init_form_never_loads_through_value_context() {
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let ref_i = CxxType::lref(Box::new(i.clone()));
+        // 引用绑引用: 标量所指 / 聚合所指 / 右值引用 **全部**走「绑源引用持有的地址」。
+        // 具名源与非具名源不得在这张表里分开 —— 它们是同一个地址, 只是取法不同。
+        assert_eq!(ref_init_form(&ref_h, &ref_h), RefInitForm::BindReferentAddr);
+        assert_eq!(ref_init_form(&ref_i, &ref_i), RefInitForm::BindReferentAddr);
+        assert_eq!(
+            ref_init_form(&CxxType::rref(Box::new(h.clone())), &ref_h),
+            RefInitForm::BindReferentAddr
+        );
+        // 引用绑**非引用**左值: 取那个对象的左值地址 (§0.3 D82 之前已立的行为)。
+        assert_eq!(ref_init_form(&ref_h, &h), RefInitForm::BindObjectAddr);
+        assert_eq!(ref_init_form(&ref_i, &i), RefInitForm::BindObjectAddr);
+        // **非引用**对象被引用初始化: 这才是值语境 —— D116 新补的那一次整体载入就是给它
+        // (`P v = f ();` / `P x = std::move (y);`)。
+        assert_eq!(ref_init_form(&h, &ref_h), RefInitForm::ValueContext);
+        assert_eq!(ref_init_form(&i, &ref_i), RefInitForm::ValueContext);
+        assert_eq!(ref_init_form(&h, &h), RefInitForm::ValueContext);
+        // 两个方向的错法都**不报错**, 只有这张表能把它们分开: 把 `ValueContext` 当成
+        // `BindReferentAddr` = 少一次载入 (D116 的「地址当值」静默错值); 反过来 = 多一次
+        // 载入 (实测 SIGSEGV, `.work_tmp/d116/x12`)。
+    }
+
+    #[test]
+    fn d116_operand_context_is_decided_by_expected_type() {
+        // D116: 「操作数该给地址还是给值」由**期望类型**定, 而四个消费入口共用这一张
+        // 表 —— 引用变量的初值、cast 到引用的操作数、条件/逗号的结果分支、聚合初始化的
+        // 叶子元素。它们错法都**不报错** (段错误或静默错值), 只有这张表能钉住。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let ref_i = CxxType::lref(Box::new(i.clone()));
+        // 期望是引用 ⇒ 绑定语境, 一次载入都不许补:
+        //   `const_cast<S &>(cref)` / `(c ? r1 : r2).a = 9` / `W w = {s, 5}` 的 `S&` 成员。
+        assert_eq!(ref_init_form(&ref_h, &ref_h), RefInitForm::BindReferentAddr);
+        assert_eq!(ref_init_form(&ref_h, &h), RefInitForm::BindObjectAddr);
+        assert_eq!(
+            ref_init_form(&CxxType::rref(Box::new(h.clone())), &h),
+            RefInitForm::BindObjectAddr
+        );
+        // 期望是值 ⇒ 值语境, 聚合引用要补整体载入、标量引用要补 `ref_rvalue`:
+        //   `int v = (c ? r1 : r2).a;` 的条件式结果、`S x = std::move (y);` 的初值、
+        //   按值目标 cast。把这两支弄反就是「地址当值」(静默错值) 或「值当地址」(段错误)。
+        assert_eq!(ref_init_form(&h, &ref_h), RefInitForm::ValueContext);
+        assert_eq!(ref_init_form(&i, &ref_i), RefInitForm::ValueContext);
+        assert_eq!(ref_init_form(&h, &h), RefInitForm::ValueContext);
+        // 期望既不是引用也非聚合 (如 `static_cast<long>` 的标量目标) 同样落在值语境:
+        // 非引用目标一侧的行为与本站**逐字节相同**, 这是「零回归」的结构性保证。
+        assert_eq!(ref_init_form(&i, &i), RefInitForm::ValueContext);
+    }
+
+    #[test]
+    fn d79_deref_base_form_keeps_unclassified_ref_forms_hard_error() {
+        // 窄门控: 只有 [`ref_expr_product`] 坐实过的形态能放行, 其余引用基数必须保持
+        // 硬错。`Global` 在更上游就被拒 (没有可验样本), `Dereference` / `Index` /
+        // `BinaryOp` 在 sema 的类型记账里根本**不带引用层** (实测 `*p` 的节点类型是
+        // `Integer` 而不是 `int&`), 所以它们落到 `Unknown` 是「不可达的形状」, 一旦
+        // 上游把它们改成引用类型就必须在这里重新核对, 不能悄悄放行。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ref_ip = CxxType::lref(Box::new(CxxType::ptr(Box::new(i))));
+        let forms = vec![
+            HirExprKind::Global(SymbolId(4)),
+            HirExprKind::Dereference(HirExprId(0)),
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Deref,
+                operand: HirExprId(0),
+            },
+            HirExprKind::Index {
+                array: HirExprId(0),
+                index: HirExprId(1),
+            },
+            HirExprKind::BinaryOp {
+                op: BinaryOp::Add,
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+        ];
+        for kind in forms {
+            assert_eq!(
+                deref_base_form(&ref_ip, &kind),
+                DerefBaseForm::Unclassified,
+                "未坐实的引用基数形态不得放行: {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn d116_ref_expr_product_tracks_each_wired_form() {
+        // f9 复审 B1 的锁牙: 「`lower_expr` 给地址」的形态名单必须与降级侧的接线一一对应。
+        // 名单漏一项 = 值语境把地址当值静默发出去; 名单多一项 = 值语境对已经间接读过的
+        // 节点再补一次 Load。两种错都不报错, 只有这张直测表能钉住。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        let ref_i = CxxType::lref(Box::new(i.clone()));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let cond = HirExprKind::Conditional {
+            cond: HirExprId(0),
+            then_expr: HirExprId(1),
+            else_expr: HirExprId(2),
+        };
+        let comma = HirExprKind::Comma {
+            lhs: HirExprId(0),
+            rhs: HirExprId(1),
+        };
+        let cast = HirExprKind::Cast {
+            expr: HirExprId(0),
+            target: ref_i.clone(),
+            kind: CastKind::Static,
+        };
+        let field = HirExprKind::FieldAccess {
+            object: HirExprId(0),
+            field: SymbolId(5),
+        };
+        let call = HirExprKind::Call {
+            callee: HirCallee::Direct(SymbolId(3)),
+            args: Vec::new(),
+        };
+        let local = HirExprKind::Local(SymbolId(1));
+        // 具名引用变量是**唯一**看所指类型分岔的形态: 标量所指已由 `ref_rvalue` 间接成
+        // 值, 聚合所指还停在引用槽里的那个地址 (两支的实测依据见函数注释)。
+        assert_eq!(ref_expr_product(&ref_i, &local), RefExprProduct::Value);
+        assert_eq!(ref_expr_product(&ref_h, &local), RefExprProduct::Addr);
+        // 已接线的引用结果形态: `lower_expr` 一律给地址。
+        for kind in [cond.clone(), comma.clone(), cast, field] {
+            assert_eq!(
+                ref_expr_product(&ref_i, &kind),
+                RefExprProduct::Addr,
+                "接线形态必须记成 Addr: {kind:?}"
+            );
+            assert_eq!(
+                ref_expr_product(&ref_h, &kind),
+                RefExprProduct::Addr,
+                "接线形态必须记成 Addr: {kind:?}"
+            );
+        }
+        assert_eq!(ref_expr_product(&ref_i, &call), RefExprProduct::Addr);
+        assert_eq!(ref_expr_product(&ref_h, &call), RefExprProduct::Addr);
+        // 未坐实形态不得被顺手扩成 Addr: 那会让值语境对「已经是值」的节点再补一次 Load。
+        for kind in [
+            HirExprKind::Global(SymbolId(4)),
+            HirExprKind::Dereference(HirExprId(0)),
+            HirExprKind::Index {
+                array: HirExprId(0),
+                index: HirExprId(1),
+            },
+            HirExprKind::BinaryOp {
+                op: BinaryOp::Add,
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+        ] {
+            assert_eq!(
+                ref_expr_product(&ref_i, &kind),
+                RefExprProduct::Unknown,
+                "未坐实形态不得被记成 Addr: {kind:?}"
+            );
+        }
+        // 非引用基数不进这张表 (由 `deref_base_form` 尾支按 `LowerAsIs` 处理)。
+        assert_eq!(ref_expr_product(&i, &local), RefExprProduct::Unknown);
+    }
+
+    #[test]
+    fn d116_ctor_arg_binds_reference_regardless_of_referent() {
+        // f9 返工 R7 的判据: 构造调用点的实参是否走「绑地址」语境, **只看形参是不是引用**。
+        // D84 原写法额外要求所指不是 `Class`, 于是 `W w (g);` (`W(S& x)`) 与拷贝构造
+        // `P q (p);` 都落回 `lower_expr` → 调用方发 `mov` 而非 `lea` → 运行段错误
+        // (实测 rc=139, `.work_tmp/d116/r6b/{x1,w4}.cpp`)。若日后有人再把这条收窄成
+        // 「只认标量」, 本断言直接翻红。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let cls = CxxType::Class(ClassId(7));
+        let arr = CxxType::Array(Box::new(i.clone()), Some(3));
+        // 引用形参: 标量 / 类 / 数组所指一律按引用绑定降级。
+        for to in [i.clone(), cls.clone(), arr.clone()] {
+            assert!(
+                ctor_arg_binds_reference(Some(&CxxType::lref(Box::new(to.clone())))),
+                "左值引用形参必须绑地址所指: {to:?}"
+            );
+            assert!(
+                ctor_arg_binds_reference(Some(&CxxType::rref(Box::new(to.clone())))),
+                "右值引用形参必须绑地址所指: {to:?}"
+            );
+        }
+        // 非引用形参 (含指针) 不吃这条: 它们本就要的是值, 改道会翻既有通过面。
+        for pt in [
+            None,
+            Some(&i),
+            Some(&cls),
+            Some(&arr),
+            Some(&CxxType::ptr(Box::new(i.clone()))),
+        ] {
+            assert!(!ctor_arg_binds_reference(pt), "非引用形参不该被拖进引用绑定通路: {pt:?}");
+        }
+    }
+
+    #[test]
+    fn d116_bind_adjustment_predicate_only_fires_for_class_pairs() {
+        // f9 复审 M2 的判据半边: 只有「源与目标都归约到类且不是同一个类」才需要基类
+        // 偏移。这条直测钉住分岔条件, 免得日后把标量绑定 (`int& r = i;`) 也拖进布局
+        // 查询 —— 那会对着 `Integer` 找不到 ABI 而 Internal。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        let other = CxxType::Class(ClassId(8));
+        let ref_i = CxxType::lref(Box::new(i.clone()));
+        let ref_h = CxxType::lref(Box::new(h.clone()));
+        let ref_other = CxxType::lref(Box::new(other.clone()));
+        // 不需要查布局的四类: 标量绑定、同类绑定、同源引用别名、目标非引用 (值语境)。
+        for (src, target) in [
+            (i.clone(), ref_i.clone()),
+            (h.clone(), ref_h.clone()),
+            (ref_h.clone(), ref_h.clone()),
+            (ref_h.clone(), h.clone()),
+        ] {
+            assert!(
+                !needs_base_offset_adjustment(&src, &target),
+                "不该去查布局: {src:?} -> {target:?}"
+            );
+        }
+        // 需要查布局的唯一一类: 两个不同的类 (派生→基类的偏移由此而来)。
+        assert!(needs_base_offset_adjustment(&h, &ref_other));
+        assert!(needs_base_offset_adjustment(&ref_other, &ref_h));
+    }
+
+    #[test]
+    fn d116_lowered_operand_ty_reports_the_operand_type() {
+        // 类型记账那一半的判据: 已经带目标类型的操作数不得再包 `Cast`。
+        let ty = Type::Ptr(Box::new(QualType::new(Type::Int)));
+        let var = SsaVar {
+            base: "v".to_string(),
+            version: 0,
+            ty: ty.clone(),
+            span: dummy_span(),
+        };
+        assert_eq!(lowered_operand_ty(&Operand::Var(var)), ty);
+        assert_eq!(lowered_operand_ty(&Operand::SymAddr("g".to_string(), ty.clone())), ty);
+        assert_eq!(lowered_operand_ty(&Operand::Int(3)), Type::Void);
+        assert_eq!(lowered_operand_ty(&Operand::Void), Type::Void);
+    }
+
+    #[test]
+    fn d116_both_arms_answer_the_same_node_identically() {
+        // f9 复审 B2: 值语境表与地址语境接线不得对同一个节点给矛盾答案。两条臂都只问
+        // [`ref_expr_product`], 这里把它和 `deref_base_form` 的关系钉成恒等式 —— 若日后
+        // 有人绕过名单在 `deref_base_form` 里另写一份形态判断, 这条立刻翻红。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let h = CxxType::Class(ClassId(7));
+        let forms = vec![
+            HirExprKind::Local(SymbolId(1)),
+            HirExprKind::Call {
+                callee: HirCallee::Direct(SymbolId(3)),
+                args: Vec::new(),
+            },
+            HirExprKind::Conditional {
+                cond: HirExprId(0),
+                then_expr: HirExprId(1),
+                else_expr: HirExprId(2),
+            },
+            HirExprKind::Comma {
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+            HirExprKind::Cast {
+                expr: HirExprId(0),
+                target: CxxType::lref(Box::new(i.clone())),
+                kind: CastKind::Static,
+            },
+            HirExprKind::FieldAccess {
+                object: HirExprId(0),
+                field: SymbolId(5),
+            },
+            HirExprKind::Global(SymbolId(4)),
+        ];
+        for ty in [
+            CxxType::lref(Box::new(i.clone())),
+            CxxType::lref(Box::new(h.clone())),
+        ] {
+            let agg = aggregate_ref_referent(&ty).is_some();
+            for kind in &forms {
+                let form = deref_base_form(&ty, kind);
+                match ref_expr_product(&ty, kind) {
+                    RefExprProduct::Addr => assert!(
+                        matches!(
+                            form,
+                            DerefBaseForm::NeedsReferentLoad(_) | DerefBaseForm::NeedsObjectLoad(_)
+                        ),
+                        "Addr 形态必须被要求补间接: {kind:?} {form:?}"
+                    ),
+                    RefExprProduct::Value => assert_eq!(form, DerefBaseForm::LowerAsIs),
+                    RefExprProduct::Unknown => {
+                        if agg {
+                            assert_eq!(form, DerefBaseForm::LowerAsIs);
+                        } else {
+                            assert_eq!(form, DerefBaseForm::Unclassified);
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn d79_deref_base_form_relies_on_honest_ptr_arith_typeing() {
+        // [expr.add] 的结果是 prvalue 指针, sema 侧已剥掉引用层, 所以 `*(r + i)`
+        // 的基数落回 `LowerAsIs` (行为与本站之前逐字一致)。
+        // 这条把两侧口径钉在一起: 若 sema 退回「把指针算术记成引用」, 同一节点
+        // 形态会被判 `Unclassified` 而直接拒编译 —— 历史上更糟的版本 (按类型盲补
+        // Load) 则是段错误, 两者都不是可接受结果。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ip = CxxType::ptr(Box::new(i.clone()));
+        let add = HirExprKind::BinaryOp {
+            op: BinaryOp::Add,
+            lhs: HirExprId(0),
+            rhs: HirExprId(1),
+        };
+        assert_eq!(deref_base_form(&ip, &add), DerefBaseForm::LowerAsIs);
+        assert_eq!(
+            deref_base_form(&CxxType::lref(Box::new(ip.clone())), &add),
+            DerefBaseForm::Unclassified
+        );
+    }
+
+    // --- D75: 赋值左侧「返回引用的调用」的判定 (纯谓词直测) ---
+
+    /// 造一个 `Call` 形态的 HIR 节点, 返回类型由调用方给。
+    fn d75_call_node(ty: CxxType) -> HirExpr {
+        HirExpr {
+            id: HirExprId(0),
+            kind: HirExprKind::Call {
+                callee: HirCallee::Direct(SymbolId(3)),
+                args: Vec::new(),
+            },
+            ty,
+        }
+    }
+
+    #[test]
+    fn d75_ref_call_lvalue_yields_referent_for_scalar_ref_returning_call() {
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        // `int& pick()` / `T& vec<T>::operator[](size_t)`: 左侧要的是所指对象的
+        // 地址, 而 dcc 的引用表示就是那个地址 -> 所指类型是 `int` (不是 `int&`)。
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(i.clone())))),
+            Some(i.clone())
+        );
+        // 指针所指 (`H *const &LINEMAPS_USED(...)` 一族) 同样放行, 所指层原样携带。
+        let ip = CxxType::ptr(Box::new(i.clone()));
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(ip.clone())))),
+            Some(ip)
+        );
+    }
+
+    #[test]
+    fn d75_ref_call_lvalue_keeps_clean_reject_for_non_lvalue_forms() {
+        // 反护栏 (形状 t6: `f() = v` 其中 f 返回 prvalue): 必须判 None, 让
+        // `lower_assign` 落回既有的 `assignment to lvalue kind: "Call"` 硬错。
+        // 按「大概是个地址」盲写会把合法拒绝升级成静默错值。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        assert_eq!(ref_lvalue_designated_addr(&d75_call_node(i.clone())), None);
+        // 聚合所指 (`P& pick()`): `scalar_ref_referent` 不给标量所指, 本站不放行
+        // (形状 t7), 维持硬错 —— 聚合引用的赋值要走拷贝/字段逐项写, 尚未坐实。
+        let p = CxxType::Class(ClassId(7));
+        assert_eq!(
+            ref_lvalue_designated_addr(&d75_call_node(CxxType::lref(Box::new(p.clone())))),
+            None
+        );
+        // 只有**未坐实/由别臂处理**的形态判 None: 具名引用变量由 `lower_assign` 的
+        // `Local` 臂 (scalar_ref_referent) 处理, 形态未坐实的 (`Global` 引用等) 保持
+        // 硬错, 不得从这里绕过去。**订正 (D116 f9)**: 这一支原本写成「非 `Call` 形态
+        // 一律不算」, 而复审 M1 实测那正是引用数据成员写臂静默丢失的成因 —— 现在
+        // `FieldAccess` / `Conditional` / `Comma` / `Cast` 全部放行, 由
+        // `d116_ref_write_arm_admits_every_wired_form` 逐形态钉住。
+        let ref_i = CxxType::lref(Box::new(i));
+        let named = HirExpr {
+            id: HirExprId(0),
+            kind: HirExprKind::Local(SymbolId(5)),
+            ty: ref_i.clone(),
+        };
+        assert_eq!(ref_lvalue_designated_addr(&named), None);
+        let global_ref = HirExpr {
+            id: HirExprId(0),
+            kind: HirExprKind::Global(SymbolId(5)),
+            ty: ref_i,
+        };
+        assert_eq!(ref_lvalue_designated_addr(&global_ref), None);
+    }
+
+    #[test]
+    fn d116_ref_write_arm_admits_every_wired_form() {
+        // f9 复审 M1 的写臂锁牙: 「`lower_expr` 给地址」名单里的**每一个**非 `Call`
+        // 形态, 写臂 (赋值 / 复合赋值 / 自增减的左侧) 都必须一起吃下来 —— 否则它们
+        // 会落回 `lower_field_store` 的 `MemberStore` / `lower_assign` 的硬错, 前者是
+        // 引用数据成员的**静默丢写** (实测 g++ `55` / dcc `1`), 后者把原本能动的形状
+        // 留在错值那一侧。撤掉 `ref_lvalue_designated_addr` 的形态限定, 本条立刻翻红。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ref_i = CxxType::lref(Box::new(i.clone()));
+        let forms = [
+            HirExprKind::FieldAccess {
+                object: HirExprId(0),
+                field: SymbolId(5),
+            },
+            HirExprKind::Conditional {
+                cond: HirExprId(0),
+                then_expr: HirExprId(1),
+                else_expr: HirExprId(2),
+            },
+            HirExprKind::Comma {
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+            HirExprKind::Cast {
+                expr: HirExprId(0),
+                target: ref_i.clone(),
+                kind: CastKind::Static,
+            },
+        ];
+        for kind in forms {
+            let node = HirExpr {
+                id: HirExprId(0),
+                kind: kind.clone(),
+                ty: ref_i.clone(),
+            };
+            assert_eq!(
+                ref_lvalue_designated_addr(&node),
+                Some(i.clone()),
+                "接线形态的写臂必须走穿所指对象: {kind:?}"
+            );
+        }
+        // 所指是**聚合**时写臂仍拒 (§0.3 D125): 整体赋值要逐字段拷贝。
+        let h = CxxType::Class(ClassId(7));
+        for kind in [
+            HirExprKind::FieldAccess {
+                object: HirExprId(0),
+                field: SymbolId(5),
+            },
+            HirExprKind::Comma {
+                lhs: HirExprId(0),
+                rhs: HirExprId(1),
+            },
+        ] {
+            let node = HirExpr {
+                id: HirExprId(0),
+                kind,
+                ty: CxxType::lref(Box::new(h.clone())),
+            };
+            assert_eq!(ref_lvalue_designated_addr(&node), None, "聚合所指的写臂仍保持干净拒绝");
+        }
+    }
+
+    #[test]
+    fn d75_ref_call_lvalue_and_deref_base_form_are_one_truth_source() {
+        // 读臂 (§0.3 D79/D81) 与写臂 (§0.3 D75) 对同一个节点要给出一致的
+        // 「lower_expr 给值还是给地址」判断: **标量所指**那一支里「写臂放行 ⇔ 读臂要
+        // 补一次 `Load`」。出现分叉就意味着有两份真相, 届时「读侧补了 Load、写侧又
+        // 补一次」这类静默错值无法靠审阅发现。这张表只有一份 (`deref_base_form`),
+        // 这里钉住它。
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let ip = CxxType::ptr(Box::new(i.clone()));
+        for referent in [i.clone(), ip] {
+            let node = d75_call_node(CxxType::lref(Box::new(referent.clone())));
+            let form = deref_base_form(&node.ty, &node.kind);
+            let lhs = ref_lvalue_designated_addr(&node);
+            assert_eq!(lhs, Some(referent.clone()), "写臂就是读臂的 NeedsReferentLoad");
+            assert_eq!(
+                matches!(form, DerefBaseForm::NeedsReferentLoad(r) if r == referent),
+                lhs.is_some(),
+                "两臂必须同时放行或同时拒绝"
+            );
+        }
+        // D116: **聚合所指**是这张表上唯一一处的**刻意不对称** —— 读臂放行
+        // (`NeedsObjectLoad`: 值语境要对象本体) 而**非 Local 形态的**写臂仍拒 (Call/条件/
+        // 逗号/cast 作左侧的整体赋值要逐字段拷贝, 尚未实现 §0.3 D125; 具名 Local 引用变量
+        // 的聚合写臂已由 `lower_assign` 自有支接管, 不经本表)。
+        // 它必须被显式钉住: 否则上面的不变式看着被破坏了, 没人说得清是「表被读臂
+        // 单方面扩了而没人重新核对写臂」还是「有意分阶段」(后者才是事实, §0.3 D125)。
+        let h = CxxType::Class(ClassId(7));
+        let agg_node = d75_call_node(CxxType::lref(Box::new(h.clone())));
+        assert_eq!(
+            deref_base_form(&agg_node.ty, &agg_node.kind),
+            DerefBaseForm::NeedsObjectLoad(h.clone()),
+            "聚合所指的读臂已放行"
+        );
+        assert_eq!(ref_lvalue_designated_addr(&agg_node), None, "聚合所指的写臂仍保持干净拒绝");
+    }
+
+    #[test]
+    fn d75_ast_bin_op_maps_value_ops_and_rejects_short_circuit() {
+        // 复合赋值 (`f() += 1`) 与新写的 `lower_ref_lvalue_compound_assign` 共用这张
+        // 码表: 每个**值语义**二元运算符都要有对应的单条 `Bin` 形态。
+        assert_eq!(ast_bin_op(BinaryOp::Add), Some(BinOp::Add));
+        assert_eq!(ast_bin_op(BinaryOp::Rem), Some(BinOp::Mod));
+        assert_eq!(ast_bin_op(BinaryOp::Shl), Some(BinOp::Shl));
+        assert_eq!(ast_bin_op(BinaryOp::Ge), Some(BinOp::Ge));
+        // `&&` / `||` 没有单条 Bin 形态 (短路要分支), `Comma` / 成员指针同理:
+        // 必须 None 并由调用方报 unsupported, 否则会把「需要短路语义」的表达式
+        // 降级成一条无条件求值的 Bin (静默错值)。
+        assert_eq!(ast_bin_op(BinaryOp::LogicalAnd), None);
+        assert_eq!(ast_bin_op(BinaryOp::LogicalOr), None);
+        assert_eq!(ast_bin_op(BinaryOp::Comma), None);
+        assert_eq!(ast_bin_op(BinaryOp::PtrMem), None);
     }
 
     #[test]
@@ -8147,6 +11633,8 @@ mod tests {
                 offset: 0,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![],
             virtual_bases: vec![],
@@ -8180,6 +11668,8 @@ mod tests {
                 offset: 4,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![BaseLayout {
                 base: base_id,
@@ -8249,7 +11739,7 @@ mod tests {
         let expr_local = HirExpr {
             id: HirExprId(0),
             kind: HirExprKind::Local(param_sym),
-            ty: CxxType::Pointer(Box::new(CxxType::Class(derived_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(derived_id))),
         };
         hir.exprs.push(expr_local);
 
@@ -8261,7 +11751,7 @@ mod tests {
                 from: derived_id,
                 to: base_id,
             },
-            ty: CxxType::Pointer(Box::new(CxxType::Class(base_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(base_id))),
         };
         hir.exprs.push(expr_cast);
 
@@ -8285,31 +11775,34 @@ mod tests {
             symbol: fn_sym,
             body: HirBodyId(0),
             params: vec![param_sym],
-            ret_ty: CxxType::Pointer(Box::new(CxxType::Class(base_id))),
+            ret_ty: CxxType::ptr(Box::new(CxxType::Class(base_id))),
         };
         hir.functions.push(func);
 
         // 扩展符号表
         let mut symbols = symbols;
         symbols.push(CxxSymbol {
+            linkage: crate::cpp::sema::CxxLinkage::External,
             id: param_sym,
             name: "ptr".to_string(),
             kind: CxxSymbolKind::Variable,
-            ty: CxxType::Pointer(Box::new(CxxType::Class(derived_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(derived_id))),
             owner: None,
             access: Access::Public,
             linkage_name: None,
             scope: crate::cpp::sema::ScopeId(0),
             is_volatile: false,
             is_const: false,
+            is_static: false,
         });
         symbols.push(CxxSymbol {
+            linkage: crate::cpp::sema::CxxLinkage::External,
             id: fn_sym,
             name: "to_base".to_string(),
             kind: CxxSymbolKind::Function,
             ty: CxxType::Function {
-                ret: Box::new(CxxType::Pointer(Box::new(CxxType::Class(base_id)))),
-                params: vec![CxxType::Pointer(Box::new(CxxType::Class(derived_id)))],
+                ret: Box::new(CxxType::ptr(Box::new(CxxType::Class(base_id)))),
+                params: vec![CxxType::ptr(Box::new(CxxType::Class(derived_id)))],
                 is_const: false,
                 is_volatile: false,
                 ref_qual: None,
@@ -8320,6 +11813,7 @@ mod tests {
             scope: crate::cpp::sema::ScopeId(0),
             is_volatile: false,
             is_const: false,
+            is_static: false,
         });
 
         let mut lowerer = IrLowerer::new(&hir, &symbols);
@@ -8429,6 +11923,8 @@ mod tests {
                 offset: 0,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![],
             virtual_bases: vec![],
@@ -8461,6 +11957,8 @@ mod tests {
                 offset: 0,
                 size: 8,
                 align: 8,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![],
             virtual_bases: vec![],
@@ -8497,6 +11995,8 @@ mod tests {
                 offset: 16,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![
                 BaseLayout {
@@ -8547,7 +12047,7 @@ mod tests {
         let expr_local = HirExpr {
             id: HirExprId(0),
             kind: HirExprKind::Local(param_sym),
-            ty: CxxType::Pointer(Box::new(CxxType::Class(c_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(c_id))),
         };
         hir.exprs.push(expr_local);
 
@@ -8559,7 +12059,7 @@ mod tests {
                 from: c_id,
                 to: b_id,
             },
-            ty: CxxType::Pointer(Box::new(CxxType::Class(b_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(b_id))),
         };
         hir.exprs.push(expr_cast);
 
@@ -8581,30 +12081,33 @@ mod tests {
             symbol: fn_sym,
             body: HirBodyId(0),
             params: vec![param_sym],
-            ret_ty: CxxType::Pointer(Box::new(CxxType::Class(b_id))),
+            ret_ty: CxxType::ptr(Box::new(CxxType::Class(b_id))),
         };
         hir.functions.push(func);
 
         // Add new symbols (param, function)
         let param_symbol = CxxSymbol {
+            linkage: crate::cpp::sema::CxxLinkage::External,
             id: param_sym,
             name: "ptr".to_string(),
             kind: CxxSymbolKind::Variable,
-            ty: CxxType::Pointer(Box::new(CxxType::Class(c_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(c_id))),
             owner: None,
             access: Access::Public,
             linkage_name: None,
             scope: crate::cpp::sema::ScopeId(0),
             is_volatile: false,
             is_const: false,
+            is_static: false,
         };
         let fn_symbol = CxxSymbol {
+            linkage: crate::cpp::sema::CxxLinkage::External,
             id: fn_sym,
             name: "to_b".to_string(),
             kind: CxxSymbolKind::Function,
             ty: CxxType::Function {
-                ret: Box::new(CxxType::Pointer(Box::new(CxxType::Class(b_id)))),
-                params: vec![CxxType::Pointer(Box::new(CxxType::Class(c_id)))],
+                ret: Box::new(CxxType::ptr(Box::new(CxxType::Class(b_id)))),
+                params: vec![CxxType::ptr(Box::new(CxxType::Class(c_id)))],
                 is_const: false,
                 is_volatile: false,
                 ref_qual: None,
@@ -8615,6 +12118,7 @@ mod tests {
             scope: crate::cpp::sema::ScopeId(0),
             is_volatile: false,
             is_const: false,
+            is_static: false,
         };
 
         // Use take_symbols() from sema
@@ -8657,6 +12161,8 @@ mod tests {
                 offset: 0,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![],
             virtual_bases: vec![],
@@ -8688,6 +12194,8 @@ mod tests {
                 offset: 0,
                 size: 8,
                 align: 8,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![],
             virtual_bases: vec![],
@@ -8719,6 +12227,8 @@ mod tests {
                 offset: 16,
                 size: 4,
                 align: 4,
+                bit_width: None,
+                bit_offset: 0,
             }],
             bases: vec![
                 BaseLayout {
@@ -8798,7 +12308,7 @@ mod tests {
             CxxSymbolKind::Constructor,
             CxxType::Function {
                 ret: Box::new(CxxType::Void),
-                params: vec![CxxType::Pointer(Box::new(CxxType::Class(c_id)))],
+                params: vec![CxxType::ptr(Box::new(CxxType::Class(c_id)))],
                 is_const: false,
                 is_volatile: false,
                 ref_qual: None,
@@ -8934,7 +12444,7 @@ mod tests {
             CxxSymbolKind::Destructor,
             CxxType::Function {
                 ret: Box::new(CxxType::Void),
-                params: vec![CxxType::Pointer(Box::new(CxxType::Class(c_id)))],
+                params: vec![CxxType::ptr(Box::new(CxxType::Class(c_id)))],
                 is_const: false,
                 is_volatile: false,
                 ref_qual: None,
@@ -9141,7 +12651,7 @@ mod tests {
         // 虚方法 foo
         let method_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
-            params: vec![CxxType::LValueRef(Box::new(CxxType::Class(class_id)))],
+            params: vec![CxxType::lref(Box::new(CxxType::Class(class_id)))],
             is_const: false,
             is_volatile: false,
             ref_qual: None,
@@ -9153,7 +12663,7 @@ mod tests {
         // 测试函数 void test(Foo* obj) { obj->foo(); }
         let fn_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
-            params: vec![CxxType::Pointer(Box::new(CxxType::Class(class_id)))],
+            params: vec![CxxType::ptr(Box::new(CxxType::Class(class_id)))],
             is_const: false,
             is_volatile: false,
             ref_qual: None,
@@ -9168,7 +12678,7 @@ mod tests {
         let param_sym = sema.add_symbol(
             "obj".to_string(),
             CxxSymbolKind::Variable,
-            CxxType::Pointer(Box::new(CxxType::Class(class_id))),
+            CxxType::ptr(Box::new(CxxType::Class(class_id))),
             Access::Public,
         );
 
@@ -9179,7 +12689,7 @@ mod tests {
         hir.exprs.push(HirExpr {
             id: HirExprId(0),
             kind: HirExprKind::Local(param_sym),
-            ty: CxxType::Pointer(Box::new(CxxType::Class(class_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(class_id))),
         });
 
         // 表达式 1: Call(Virtual(foo, slot=0, this_adjust=0), [obj])
@@ -9265,7 +12775,7 @@ mod tests {
         // 构造函数
         let ctor_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
-            params: vec![CxxType::Pointer(Box::new(CxxType::Class(class_id)))],
+            params: vec![CxxType::ptr(Box::new(CxxType::Class(class_id)))],
             is_const: false,
             is_volatile: false,
             ref_qual: None,
@@ -9281,7 +12791,7 @@ mod tests {
         let this_sym = sema.add_symbol(
             "this".to_string(),
             CxxSymbolKind::Variable,
-            CxxType::Pointer(Box::new(CxxType::Class(class_id))),
+            CxxType::ptr(Box::new(CxxType::Class(class_id))),
             Access::Public,
         );
 
@@ -9292,7 +12802,7 @@ mod tests {
         hir.exprs.push(HirExpr {
             id: HirExprId(0),
             kind: HirExprKind::Local(this_sym),
-            ty: CxxType::Pointer(Box::new(CxxType::Class(class_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(class_id))),
         });
 
         // 语句 0: SetVTablePtr(Foo, this)
@@ -9428,7 +12938,7 @@ mod tests {
         // b_func 方法（属于 B）
         let b_func_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
-            params: vec![CxxType::LValueRef(Box::new(CxxType::Class(b_id)))],
+            params: vec![CxxType::lref(Box::new(CxxType::Class(b_id)))],
             is_const: false,
             is_volatile: false,
             ref_qual: None,
@@ -9442,7 +12952,7 @@ mod tests {
         // this_adjust = 16 (从 C 到 B subobject)
         let fn_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
-            params: vec![CxxType::Pointer(Box::new(CxxType::Class(c_id)))],
+            params: vec![CxxType::ptr(Box::new(CxxType::Class(c_id)))],
             is_const: false,
             is_volatile: false,
             ref_qual: None,
@@ -9453,7 +12963,7 @@ mod tests {
         let param_sym = sema.add_symbol(
             "obj".into(),
             CxxSymbolKind::Variable,
-            CxxType::Pointer(Box::new(CxxType::Class(c_id))),
+            CxxType::ptr(Box::new(CxxType::Class(c_id))),
             Access::Public,
         );
 
@@ -9461,7 +12971,7 @@ mod tests {
         // thunk (GCC 实测 `_ZThn16_N1C6b_funcEv`: `subq $16,%rdi; jmp`)。
         // thunk 的签名取自目标函数, 所以实现要与调用方在同一 TU ——
         // 与真实流水线 (native 把类的所有方法一发下发) 一致。
-        let c_ptr_ty = CxxType::Pointer(Box::new(CxxType::Class(c_id)));
+        let c_ptr_ty = CxxType::ptr(Box::new(CxxType::Class(c_id)));
         let impl_ty = CxxType::Function {
             ret: Box::new(CxxType::Void),
             params: vec![c_ptr_ty.clone()],
@@ -9489,7 +12999,7 @@ mod tests {
         hir.exprs.push(HirExpr {
             id: HirExprId(0),
             kind: HirExprKind::Local(param_sym),
-            ty: CxxType::Pointer(Box::new(CxxType::Class(c_id))),
+            ty: CxxType::ptr(Box::new(CxxType::Class(c_id))),
         });
 
         // 表达式 1: Call(Virtual(b_func, slot=0, adjust=+16), [obj])
@@ -9609,5 +13119,330 @@ mod tests {
             "thunk {} 必须有定义",
             thunk_entry
         );
+    }
+
+    /// D23 就地物化的补零半边必须**按叶子类型**给零值形状: 用 `Int(0)` 去填
+    /// `double` 槽会按整数宽度只清半个对象 (与 D52「把一元结果类型硬写
+    /// `Type::Int`」同族错法)。给不出正确零值的类型 (聚合 / `_Complex` /
+    /// `Vector` / `Named`) 必须返回 `None` —— 那是「不敢写」的信号, 让上层
+    /// 拒掉整次物化而不是写一个可疑的 0。
+    #[test]
+    fn zero_scalar_operand_is_typed_per_leaf() {
+        use crate::ast::QualType;
+        let int_leaves = [
+            Type::Bool,
+            Type::Char,
+            Type::SChar,
+            Type::UChar,
+            Type::Char8,
+            Type::Char16,
+            Type::Char32,
+            Type::Short,
+            Type::UShort,
+            Type::Int,
+            Type::UInt,
+            Type::Long,
+            Type::ULong,
+            Type::LongLong,
+            Type::ULongLong,
+            Type::Int128,
+            Type::UInt128,
+            Type::Ptr(Box::new(QualType::new(Type::Char))),
+        ];
+        for t in int_leaves {
+            assert_eq!(
+                format!("{:?}", zero_scalar_operand(&t)),
+                format!("{:?}", Some(Operand::Int(0))),
+                "整型/指针零值应是 Int(0): {t:?}"
+            );
+        }
+        // 浮点三兄弟: 必须是**同型**的 FloatConst, 不得退化成 Int(0)。
+        let cases = [
+            (Type::Float, "F32"),
+            (Type::Double, "F64"),
+            (Type::LongDouble, "LongDouble"),
+        ];
+        for (t, want) in cases {
+            let got = zero_scalar_operand(&t).unwrap_or_else(|| panic!("{t:?} 应给得出零值"));
+            let s = format!("{got:?}");
+            assert!(s.starts_with("Float("), "{t:?} 的零值应是 Float(_), 实得 {s}");
+            assert!(s.contains(want), "{t:?} 的零值位宽必须同型, 实得 {s}");
+            assert!(!s.contains("Int("), "{t:?} 不得用整数 0 填空, 实得 {s}");
+        }
+        // 给不出正确零形状的叶子一律 None (上层据此拒接)。
+        let no_zero = [
+            Type::Void,
+            Type::Complex(Box::new(QualType::new(Type::Double))),
+            Type::Vector(Box::new(QualType::new(Type::Int)), 4),
+            Type::Array(Box::new(QualType::new(Type::Int)), crate::ast::ArraySize::Const(3)),
+            Type::Struct("P".to_string(), std::sync::Arc::new(Vec::new()), 4, false),
+        ];
+        for t in no_zero {
+            assert!(zero_scalar_operand(&t).is_none(), "{t:?} 给不出类型正确的零值");
+        }
+    }
+
+    /// D90: IR 侧自检谓词 (表驱动)。每条负向断言都是一条「不接就维持原行为」的
+    /// 护栏, 放宽任一项本测试必须红。
+    #[test]
+    fn d90_is_char_array_for_string_init_is_exactly_bounded_char_arrays() {
+        let c8 = |signed| CxxType::Integer { bits: 8, signed };
+        let arr = |elem: CxxType, n: Option<usize>| CxxType::Array(Box::new(elem), n);
+        // 接: 元素宽 1 (char / signed char / unsigned char) 且边界已知非零。
+        assert!(is_char_array_for_string_init(&arr(c8(true), Some(6))));
+        assert!(is_char_array_for_string_init(&arr(c8(false), Some(1))));
+        // 不接: 非 8 位元素 (`int a[] = "x"` 本就不合法)、边界未知/为零、
+        // 元素自身又是数组 (多维, brace elision 的一族)、根本不是数组。
+        let reject = [
+            arr(
+                CxxType::Integer {
+                    bits: 32,
+                    signed: true,
+                },
+                Some(6),
+            ),
+            arr(CxxType::Wchar, Some(6)),
+            arr(c8(true), None),
+            arr(c8(true), Some(0)),
+            arr(arr(c8(true), Some(4)), Some(2)),
+            CxxType::Integer {
+                bits: 8,
+                signed: true,
+            },
+            CxxType::Bool,
+            CxxType::ptr(Box::new(arr(c8(true), Some(6)))),
+        ];
+        for t in reject {
+            assert!(!is_char_array_for_string_init(&t), "{t:?} 不该走字符数组的字符串初值路径");
+        }
+    }
+
+    // --- D91: 复合赋值左侧「只求值一次」的决策表 (纯函数直测) ---
+
+    #[test]
+    fn d91_mem_lvalue_compound_form_takes_exactly_memory_lvalues() {
+        let a = HirExprId(11);
+        let i = HirExprId(12);
+        let o = HirExprId(13);
+        let f = SymbolId(14);
+        // 决策表只看 `kind` (引用变量的形态由 `ty` 决定, 不归本形)。
+        let idx = HirExprKind::Index { array: a, index: i };
+        let deref = HirExprKind::Dereference(a);
+        // sema 的另一条编码 (`*p` 写成 `UnaryOp{Deref}`) 必须同样放行,
+        // 否则 `*p += v` 会与 `p[0] += v` 分叉成两种行为。
+        let deref_uop = HirExprKind::UnaryOp {
+            op: UnaryOp::Deref,
+            operand: a,
+        };
+        let field = HirExprKind::FieldAccess {
+            object: o,
+            field: f,
+        };
+
+        // 三类内存左值: 读与写必须共用同一份地址材料。
+        assert_eq!(
+            mem_lvalue_compound_form(BinaryOp::Add, &idx, false),
+            Some(MemLvalue::Index { array: a, index: i }),
+            "下标左值: 基数与下标不能搞反"
+        );
+        assert_eq!(
+            mem_lvalue_compound_form(BinaryOp::Mul, &deref, false),
+            Some(MemLvalue::Deref { ptr: a })
+        );
+        assert_eq!(
+            mem_lvalue_compound_form(BinaryOp::Sub, &deref_uop, false),
+            Some(MemLvalue::Deref { ptr: a })
+        );
+        assert_eq!(
+            mem_lvalue_compound_form(BinaryOp::Shl, &field, false),
+            Some(MemLvalue::Field {
+                object: o,
+                field: f
+            })
+        );
+
+        // 其余左值形态一律不走本形: `Local` 的求值是 SSA 重绑定 (无代价),
+        // 返回引用的调用由 D75 的臂接手, 其余保持既有分解/硬错。
+        for kind in [
+            HirExprKind::Local(SymbolId(1)),
+            HirExprKind::Global(SymbolId(1)),
+            HirExprKind::Call {
+                callee: HirCallee::Direct(SymbolId(3)),
+                args: Vec::new(),
+            },
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Minus,
+                operand: a,
+            },
+            HirExprKind::BinaryOp {
+                op: BinaryOp::Add,
+                lhs: a,
+                rhs: i,
+            },
+        ] {
+            assert_eq!(
+                mem_lvalue_compound_form(BinaryOp::Add, &kind, false),
+                None,
+                "{kind:?} 不属于本形"
+            );
+        }
+    }
+
+    #[test]
+    fn d91_mem_lvalue_compound_form_keeps_aggregate_and_unmappable_ops_on_old_path() {
+        let a = HirExprId(11);
+        let i = HirExprId(12);
+        // 聚合元素/字段: 读写两侧都不是单条标量 load/store, 本形接不下。
+        // 放宽这一条会把今天至少能跑的分解换成更坏的行为 (丢写/整块拷贝)。
+        for kind in [
+            HirExprKind::Index { array: a, index: i },
+            HirExprKind::Dereference(a),
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Deref,
+                operand: a,
+            },
+            HirExprKind::FieldAccess {
+                object: a,
+                field: SymbolId(2),
+            },
+        ] {
+            assert_eq!(
+                mem_lvalue_compound_form(BinaryOp::Add, &kind, true),
+                None,
+                "{kind:?} 的聚合值形必须退回旧分解"
+            );
+        }
+        // `ast_bin_op` 认不出的算子 (`&&` / `||` / 逗号 / 成员指针):
+        // 旧分解里的 `lower_binary_op` 有短路分支, 接走会把能正确短路的
+        // 形状变成干净拒绝 —— 那是回归。
+        let idx = HirExprKind::Index { array: a, index: i };
+        for op in [
+            BinaryOp::LogicalAnd,
+            BinaryOp::LogicalOr,
+            BinaryOp::Comma,
+            BinaryOp::PtrMem,
+        ] {
+            assert_eq!(
+                mem_lvalue_compound_form(op, &idx, false),
+                None,
+                "{op:?} 没有单条 Bin 形态, 不得走本形"
+            );
+        }
+        // 止于算子表: 值语义算子全集都放行 (与 `d75_ast_bin_op_...` 同一张表)。
+        let deref = HirExprKind::Dereference(a);
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Rem,
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+            BinaryOp::Shl,
+            BinaryOp::Shr,
+        ] {
+            assert_eq!(
+                mem_lvalue_compound_form(op, &deref, false),
+                Some(MemLvalue::Deref { ptr: a }),
+                "{op:?}= 必须只求值一次"
+            );
+        }
+    }
+
+    /// D92: 自增 / 自减版内存左值决策表 (纯函数, 直测)。它与 D91 的复合赋值表
+    /// 共用 `MemLvalue` 形状, 但少一道 `ast_bin_op` 算子护栏 (一元运算无算子表),
+    /// 且**不接 Field** —— 成员字段的 ++/-- 由上游 `lower_incdec_field` 处理,
+    /// 落进本表反而会让两条路径分叉。放宽任一条本测试必须红。
+    #[test]
+    fn d92_mem_lvalue_incdec_form_takes_exactly_index_and_deref() {
+        let a = HirExprId(11);
+        let i = HirExprId(12);
+        let idx = HirExprKind::Index { array: a, index: i };
+        let deref = HirExprKind::Dereference(a);
+        let deref_uop = HirExprKind::UnaryOp {
+            op: UnaryOp::Deref,
+            operand: a,
+        };
+        // 三类内存左值放行 (基数只求一次 -> Load/Bin/Store 共用)。
+        assert_eq!(
+            mem_lvalue_incdec_form(&idx, false),
+            Some(MemLvalue::Index { array: a, index: i }),
+            "下标左值: 基数与下标不能搞反"
+        );
+        assert_eq!(mem_lvalue_incdec_form(&deref, false), Some(MemLvalue::Deref { ptr: a }));
+        assert_eq!(
+            mem_lvalue_incdec_form(&deref_uop, false),
+            Some(MemLvalue::Deref { ptr: a }),
+            "sema 的另一条 `*p` 编码必须同样放行"
+        );
+        // Field / Local / Global / 返回引用的调用 都不进本表: 前两者各有既有降级,
+        // 其余无「基数求值代价」问题或属更上游缺口 (D75)。
+        for kind in [
+            HirExprKind::FieldAccess {
+                object: a,
+                field: SymbolId(2),
+            },
+            HirExprKind::Local(SymbolId(1)),
+            HirExprKind::Global(SymbolId(1)),
+            HirExprKind::Call {
+                callee: HirCallee::Direct(SymbolId(3)),
+                args: Vec::new(),
+            },
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Minus,
+                operand: a,
+            },
+            HirExprKind::BinaryOp {
+                op: BinaryOp::Add,
+                lhs: a,
+                rhs: i,
+            },
+        ] {
+            assert_eq!(
+                mem_lvalue_incdec_form(&kind, false),
+                None,
+                "{kind:?} 不属于自增/自减的内存左值本形"
+            );
+        }
+    }
+
+    /// D92: 元素是聚合 (struct/union/数组) 时一律退回原「干净拒绝」——
+    /// 读写两侧都不是单条标量 load/store, 盲接会把当前的硬错换成后端未覆盖
+    /// 形状的静默错值。放宽这一条本测试必须红。
+    #[test]
+    fn d92_mem_lvalue_incdec_form_keeps_aggregate_on_clean_reject() {
+        let a = HirExprId(11);
+        let i = HirExprId(12);
+        for kind in [
+            HirExprKind::Index { array: a, index: i },
+            HirExprKind::Dereference(a),
+            HirExprKind::UnaryOp {
+                op: UnaryOp::Deref,
+                operand: a,
+            },
+        ] {
+            assert_eq!(
+                mem_lvalue_incdec_form(&kind, true),
+                None,
+                "{kind:?} 的聚合元素必须退回干净拒绝"
+            );
+        }
+    }
+
+    /// D96: 「静态存储引用作下标基数」纯判据真值表。只有「引用所指为标量」与
+    /// 「基数符号有链接名 (命名空间作用域 / 函数局部 `static`)」同时成立才拒绝 ——
+    /// 前者单独成立 (函数作用域引用) 必须放行 (形参 / 局部引用 ref_rvalue 逐值正确),
+    /// 后者单独成立 (普通指针 / 数组全局) 也必须放行 (非引用基数, `lower_value` 不变)。
+    /// 放宽任一条 (把静态存储引用也放行) 本测试必须红。
+    #[test]
+    fn d96_subscript_base_is_static_ref_only_rejects_static_storage_ref() {
+        // 静态存储引用: 两条件齐 → 拒 (既有 ref_rvalue 物化 latent 缺陷)。
+        assert!(subscript_base_is_static_ref(true, true));
+        // 函数作用域引用 (形参 / 块内局部): 无链接名 → 放行。
+        assert!(!subscript_base_is_static_ref(true, false));
+        // 普通数组 / 指针基数 (含带链接名的全局指针): 非引用 → 放行。
+        assert!(!subscript_base_is_static_ref(false, true));
+        assert!(!subscript_base_is_static_ref(false, false));
     }
 }

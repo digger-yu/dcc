@@ -1,3 +1,4 @@
+#pragma once
 // <stdfloat> - dcc++ C++ 标准库
 // C++23 扩展浮点类型支持.
 //
@@ -38,29 +39,37 @@ namespace std {
     typedef unsigned short bfloat16_t;
 
     // ===== Type traits for extended float =====
+    //
+    // D183-2 (声明唯一性): 旧版本给 float16_t/float32_t/float64_t/float128_t
+    // 各写了一份显式特化, 但上面这些 typedef 在本平台上**两两同型**
+    // (float16_t=float32_t=float, float64_t=float128_t=double), 于是那四份
+    // 特化实际上是 `is_extended_floating_point<float>` 与 `…<double>` 各被
+    // 定义了**两次** —— g++ 直接 "error: redefinition of
+    // 'struct std::is_extended_floating_point<float>'". 显式特化的键是
+    // **类型**而不是别名, 所以每个不同底层类型只能有一份; 这里按底层类型
+    // 各留一份 (取值与旧写法逐字相同, 因此任何别名读到的都是同一个值).
+    //
+    // 与真实 <stdfloat> 的偏离 (已在报告里记账, 不是本次引入): 标准只在实现
+    // **确有**该扩展浮点类型时才提供该 typedef, 且
+    // `is_extended_floating_point<float>::value == false` (float 不是扩展类型).
+    // dcc 目前既没有 __Float16/__Float32/__Float64/__Float128 的支持, 就把
+    // float16_t/float128_t 降级成了 float/double, 于是"别名存在"与"值是扩展类型"
+    // 这两件事在本替身头里被绑死了 —— 想要真值必须先把平台扩展浮点类型接进来.
 
     template <typename T>
     struct is_extended_floating_point {
         enum { value = 0 };
     };
 
+    // float16_t 与 float32_t 都是 float 的别名 => 只能有一份针对 float 的特化.
     template <>
-    struct is_extended_floating_point<float16_t> {
+    struct is_extended_floating_point<float> {
         enum { value = 1 };
     };
 
+    // float64_t 与 float128_t 都是 double 的别名 => 同上.
     template <>
-    struct is_extended_floating_point<float32_t> {
-        enum { value = 1 };
-    };
-
-    template <>
-    struct is_extended_floating_point<float64_t> {
-        enum { value = 1 };
-    };
-
-    template <>
-    struct is_extended_floating_point<float128_t> {
+    struct is_extended_floating_point<double> {
         enum { value = 1 };
     };
 

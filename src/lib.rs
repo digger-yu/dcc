@@ -8,6 +8,7 @@
 pub mod ast;
 #[cfg(test)]
 mod ast_tests;
+pub mod bitfield_layout;
 pub mod bootstrap;
 pub mod cli;
 pub mod codegen;

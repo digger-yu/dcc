@@ -176,8 +176,17 @@ fn member_var(ty: MangleType, name: &str) -> CppDecl {
         is_const: false,
         is_static: false,
         init: None,
+        bit_width: None,
     }
 }
+/// 协程降级的**合成辅助函数**声明 (step / done / destroy / 路由跳板的原型)。
+///
+/// D-LINKAGE: 内部链接 (`is_static: true`)。这些函数是本编译器在本 TU 内造出来
+/// 的实现细节, 语言层面不存在这个名字, 别的 TU 既看不见也不该链接到它:
+/// `dcc_coro_step_<promise>` 在两个 TU 里可以对应**完全不同的体** (各自的协程
+/// 函数不同), 发成弱符号会让链接器任选一份 => 静默错值; 发成强符号则直接
+/// multiple definition。只有 STB_LOCAL 两者都不发生。与定义侧 (下面 step_fn /
+/// done_fn / destroy_fn / 路由跳板) 必须一致, 否则声明与定义链接性不符。
 fn free_fn_decl(ret: MangleType, name: &str, params: Vec<(String, MangleType)>) -> CppDecl {
     CppDecl::FreeFn {
         ret,
@@ -189,13 +198,15 @@ fn free_fn_decl(ret: MangleType, name: &str, params: Vec<(String, MangleType)>) 
         },
         is_noexcept: false,
         trailing_ret_type: None,
+        is_static: true,
+        is_inline: false,
     }
 }
 fn span() -> Span {
     Span::point("<dcc-coroutine-lowering>", 0, 0)
 }
 fn void_ptr(e: CppExpr) -> CppExpr {
-    CppExpr::Cast(MangleType::Pointer(Box::new(MangleType::Void)), Box::new(e))
+    CppExpr::Cast(MangleType::ptr(Box::new(MangleType::Void)), Box::new(e))
 }
 
 /// 标量 (可用一条 mov 整体存取) 类型判定 —— 决定能否被提升进协程帧 / 作 awaiter 数据成员.
@@ -216,7 +227,7 @@ fn is_scalar_ty(t: &MangleType) -> bool {
             | MangleType::UlongLong
             | MangleType::Float
             | MangleType::Double
-            | MangleType::Pointer(_)
+            | MangleType::Pointer { .. }
     )
 }
 
@@ -267,8 +278,11 @@ impl<'a> Rewriter<'a> {
 
     fn ty(&mut self, t: &mut MangleType) {
         match t {
-            MangleType::Pointer(inner) | MangleType::Reference(inner) => self.ty(inner),
+            MangleType::Pointer { to: inner, .. } | MangleType::Reference { to: inner, .. } => {
+                self.ty(inner)
+            },
             MangleType::Array(inner, _) => self.ty(inner),
+            MangleType::ArrayDyn(inner, _) => self.ty(inner),
             MangleType::Template { args, .. }
             | MangleType::TplMember { args, .. }
             | MangleType::VariadicPack(args) => {
@@ -288,7 +302,7 @@ impl<'a> Rewriter<'a> {
                 _ => None,
             };
             if let Some(inner) = hit {
-                *t = MangleType::Pointer(Box::new(inner));
+                *t = MangleType::ptr(Box::new(inner));
             }
         }
     }
@@ -494,7 +508,7 @@ impl<'a> Rewriter<'a> {
             _ => return,
         };
         let promise = match self.env.get(&var) {
-            Some(MangleType::Pointer(inner)) => match &**inner {
+            Some(MangleType::Pointer { to: inner, .. }) => match &**inner {
                 MangleType::Class(c) => {
                     let bare = canonical_class_name(self.classes, c);
                     if self.promises.contains(&bare) {
@@ -1037,6 +1051,8 @@ fn stmt_kind(s: &CppStmt) -> &'static str {
         CppStmt::IfConstexpr { .. } => "if constexpr",
         CppStmt::While { .. } => "while",
         CppStmt::For { .. } => "for",
+        // D203: range-based for (展开在 sema, 协程状态机这一层只需要诊断短名)
+        CppStmt::RangeFor { .. } => "range-based for",
         CppStmt::Block(_) => "block",
         CppStmt::ThisMember(..) => "this-> member",
         CppStmt::LocalVar { .. } => "local variable",
@@ -1159,7 +1175,7 @@ impl Machine {
                 .map(|(_, params, _)| {
                     matches!(
                         params.first(),
-                        Some((_, MangleType::Pointer(inner)))
+                        Some((_, MangleType::Pointer { to: inner, .. }))
                             if matches!(**inner, MangleType::Void)
                     )
                 })
@@ -1849,11 +1865,11 @@ impl Machine {
     fn step_fn(&self) -> CppDecl {
         let pty = MangleType::Class(self.promise.clone());
         let st: Vec<CppStmt> = vec![
-            decl_local(MangleType::Pointer(Box::new(pty.clone())), FP),
+            decl_local(MangleType::ptr(Box::new(pty.clone())), FP),
             decl_local(MangleType::Int, AGAIN),
             stmt(assign(
                 ident(FP),
-                CppExpr::Cast(MangleType::Pointer(Box::new(pty.clone())), Box::new(ident("pp"))),
+                CppExpr::Cast(MangleType::ptr(Box::new(pty.clone())), Box::new(ident("pp"))),
             )),
             stmt(assign(ident(AGAIN), int_lit(1))),
             CppStmt::While {
@@ -1868,10 +1884,13 @@ impl Machine {
         CppDecl::FreeFn {
             ret: MangleType::Void,
             name: self.step_name.clone(),
-            params: vec![("pp".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))],
+            params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
             body: body_of(st),
             is_noexcept: false,
             trailing_ret_type: None,
+            // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
+            is_static: true,
+            is_inline: false,
         }
     }
 
@@ -1880,17 +1899,20 @@ impl Machine {
         CppDecl::FreeFn {
             ret: MangleType::Int,
             name: format!("{}{}", DONE_PREFIX, self.promise),
-            params: vec![("pp".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))],
+            params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
             body: body_of(vec![
-                decl_local(MangleType::Pointer(Box::new(pty.clone())), FP),
+                decl_local(MangleType::ptr(Box::new(pty.clone())), FP),
                 stmt(assign(
                     ident(FP),
-                    CppExpr::Cast(MangleType::Pointer(Box::new(pty)), Box::new(ident("pp"))),
+                    CppExpr::Cast(MangleType::ptr(Box::new(pty)), Box::new(ident("pp"))),
                 )),
                 CppStmt::Return(Some(frame(DONE))),
             ]),
             is_noexcept: false,
             trailing_ret_type: None,
+            // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
+            is_static: true,
+            is_inline: false,
         }
     }
 
@@ -1899,20 +1921,20 @@ impl Machine {
         CppDecl::FreeFn {
             ret: MangleType::Void,
             name: format!("{}{}", DESTROY_PREFIX, self.promise),
-            params: vec![("pp".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))],
+            params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
             body: body_of(vec![
-                decl_local(MangleType::Pointer(Box::new(pty.clone())), FP),
+                decl_local(MangleType::ptr(Box::new(pty.clone())), FP),
                 stmt(assign(
                     ident(FP),
-                    CppExpr::Cast(
-                        MangleType::Pointer(Box::new(pty.clone())),
-                        Box::new(ident("pp")),
-                    ),
+                    CppExpr::Cast(MangleType::ptr(Box::new(pty.clone())), Box::new(ident("pp"))),
                 )),
                 stmt(assign(frame(DONE), int_lit(1))),
                 stmt(call(ident("free"), vec![void_ptr(ident(FP))])),
             ]),
             is_noexcept: false,
+            // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
+            is_static: true,
+            is_inline: false,
             trailing_ret_type: None,
         }
     }
@@ -1920,7 +1942,7 @@ impl Machine {
     /// 协程函数体替换为 ramp: 建帧 → 参数入帧 → get_return_object → 首次步进.
     fn ramp(&self, ret: &MangleType, params: &[(String, MangleType)]) -> Result<CppBody, String> {
         let pty = MangleType::Class(self.promise.clone());
-        let pptr = MangleType::Pointer(Box::new(pty.clone()));
+        let pptr = MangleType::ptr(Box::new(pty.clone()));
         let f = "dcc_coro_frm";
         let r = "dcc_coro_ret";
         let mut st: Vec<CppStmt> = Vec::new();
@@ -1989,7 +2011,7 @@ fn ty_text(t: &MangleType) -> String {
         MangleType::Int => "int".to_string(),
         MangleType::Long => "long".to_string(),
         MangleType::Bool => "bool".to_string(),
-        MangleType::Pointer(inner) => format!("{}*", ty_text(inner)),
+        MangleType::Pointer { to: inner, .. } => format!("{}*", ty_text(inner)),
         MangleType::Template { name, .. } => format!("{}<...>", name),
         other => format!("{:?}", other),
     }
@@ -2015,7 +2037,8 @@ fn ty_text(t: &MangleType) -> String {
 /// (见模块文档 “已知边界”), 12/16/24/32 字节 awaiter 均有 gcc 对照验证.
 fn frame_slot_ty_ok(t: &MangleType, classes: &HashMap<String, ClassDecl>) -> bool {
     match t {
-        MangleType::Void | MangleType::Reference(_) | MangleType::Array(..) => false,
+        MangleType::Void | MangleType::Reference { .. } | MangleType::Array(..) => false,
+        MangleType::ArrayDyn(..) => false,
         // long double 属于 x87 通道, 帧槽整体存取需 fldp/fstpt 而非 mov。
         MangleType::LongDouble => false,
         _ if is_scalar_ty(t) => true,
@@ -2080,7 +2103,7 @@ fn cls_is_trivially_copyable(
 /// 构造形参是否就是本类自身 (即该 `Ctor` 是拷贝构造). 模板类按裸名比.
 fn ctor_param_aliases_class(t: &MangleType, class: &str) -> bool {
     let inner = match t {
-        MangleType::Reference(r) => r.as_ref().clone(),
+        MangleType::Reference { to: r, .. } => r.as_ref().clone(),
         other => other.clone(),
     };
     match inner {
@@ -2095,11 +2118,12 @@ impl MangleType {
     /// (引用成员使对象不可赋值).
     fn is_reference_or_bad_member_ty(&self, classes: &HashMap<String, ClassDecl>) -> bool {
         match self {
-            MangleType::Reference(_) => true,
+            MangleType::Reference { .. } => true,
             MangleType::Array(inner, _) => {
                 // 数组成员按位整体拷贝语义上合法, 逐元素同构 → 只看元素类型.
                 inner.is_reference_or_bad_member_ty(classes)
             },
+            MangleType::ArrayDyn(inner, _) => inner.is_reference_or_bad_member_ty(classes),
             _ => !frame_slot_ty_ok(self, classes),
         }
     }
@@ -2478,6 +2502,13 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         if !append_class_members(&mut out, &promise, &extra) {
             return Err(format!("promise_type '{}' is not a top-level class in this TU", promise));
         }
+        // D-LINKAGE: ramp **就是**用户写的那台协程函数 (只是体重写成分配帧 +
+        // 启动 step), 所以它的链接性必须跟着用户的声明走: `static` 协程函数是
+        // 内部链接, `inline` 的是模糊链接。原声明在上一行还没被覆盖, 先取两位。
+        let (ramp_static, ramp_inline) = match &out[idx] {
+            CppDecl::FreeFn { is_static, is_inline, .. } => (*is_static, *is_inline),
+            _ => (false, false),
+        };
         out[idx] = CppDecl::FreeFn {
             ret,
             name: fname.clone(),
@@ -2485,8 +2516,10 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
             body: ramp,
             is_noexcept: false,
             trailing_ret_type: None,
+            is_static: ramp_static,
+            is_inline: ramp_inline,
         };
-        let pp_void = || vec![("pp".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))];
+        let pp_void = || vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))];
         protos.push(free_fn_decl(MangleType::Void, &step_name, pp_void()));
         if let Some(t) = coro_tag[ci] {
             if !routes.contains_key(&promise) {
@@ -2532,7 +2565,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
             _ => continue,
         };
         let pty = MangleType::Class(p.clone());
-        let pptr = MangleType::Pointer(Box::new(pty.clone()));
+        let pptr = MangleType::ptr(Box::new(pty.clone()));
         let mut st: Vec<CppStmt> = Vec::new();
         st.push(decl_local(pptr.clone(), FP));
         st.push(stmt(assign(ident(FP), CppExpr::Cast(pptr, Box::new(ident("pp"))))));
@@ -2550,10 +2583,13 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         generated.push(CppDecl::FreeFn {
             ret: MangleType::Void,
             name: format!("{}{}", STEP_PREFIX, p),
-            params: vec![("pp".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))],
+            params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
             body: body_of(st),
             is_noexcept: false,
             trailing_ret_type: None,
+            // 路由跳板同样是本 TU 私有的合成实体 => 内部链接。
+            is_static: true,
+            is_inline: false,
         });
     }
 
@@ -2578,14 +2614,14 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
     let mut header: Vec<CppDecl> = Vec::new();
     let mut want = vec![
         free_fn_decl(
-            MangleType::Pointer(Box::new(MangleType::Void)),
+            MangleType::ptr(Box::new(MangleType::Void)),
             "malloc",
             vec![("n".to_string(), MangleType::Ulong)],
         ),
         free_fn_decl(
             MangleType::Void,
             "free",
-            vec![("p".to_string(), MangleType::Pointer(Box::new(MangleType::Void)))],
+            vec![("p".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
         ),
     ];
     want.extend(protos);
@@ -3041,8 +3077,11 @@ Generator rp() { co_yield 7; co_return; }
         assert!(t.contains("dcc_coro_done_GenPromise"), "h.done() 未重写");
         assert!(t.contains("dcc_coro_step_GenPromise"), "h.resume() 未重写");
         // from_promise(*p) 退化为直接赋值 p: handle 局部量就是 promise 指针
+        // (D87 后 Pointer 带 to_cv 位, Debug 形态变为结构体式; 此处钉的是「无限定」那一臂)
         assert!(
-            t.contains("LocalVar { ty: Pointer(Class(\"GenPromise\")), name: \"h\", init: Some(Ident(\"p\"))"),
+            t.contains(
+                "LocalVar { ty: Pointer { to_cv: CvBits { is_const: false, is_volatile: false }, to: Class(\"GenPromise\") }, name: \"h\", init: Some(Ident(\"p\"))"
+            ),
             "from_promise 未退化: {}",
             t
         );

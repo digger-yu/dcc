@@ -1,3 +1,4 @@
+#pragma once
 // <type_traits> - dcc++ C++ 标准库
 // 类型特征: 编译期类型查询与类型变换.
 //

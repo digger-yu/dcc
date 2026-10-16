@@ -15,18 +15,37 @@
 
 use std::collections::HashMap;
 
+use crate::bitfield_layout::{BitFieldCursor, BitFieldSpec};
 use crate::cpp::hir::{CtorVariant, DtorVariant};
 use crate::cpp::sema::{ClassId, CxxType};
 
 // === Layout 描述符 ===
 
 /// 字段布局
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FieldLayout {
     pub name: String,
     pub offset: u64,
     pub size: u64,
     pub align: u64,
+    /// 位域宽度 (位); `None` = 普通对象成员。
+    ///
+    /// 与 [`Self::bit_offset`] 一起由 `crate::bitfield_layout::BitFieldCursor` 的
+    /// **同一次**放置产生: 布局层与发射出去的 C 字段表若各算各的, `offsetof` 折出来
+    /// 的常量与成员读实际落的位就会漂移, 而每一步都说 OK (D193)。
+    pub bit_width: Option<u32>,
+    /// 位域在 `offset` 所指字节内的位偏移 (普通成员为 0)。
+    pub bit_offset: u32,
+}
+
+/// 数据成员的位域元信息 ([class.bit])。
+#[derive(Debug, Clone, Copy)]
+pub struct BitFieldMeta {
+    /// 位宽 (`0` = 零宽度位域, 只刷新存储单元)。
+    pub width: u32,
+    /// 是否**具名**。匿名位域是 padding, 按 GCC `update_alignment_for_field`
+    /// 不参与记录对齐的提升。
+    pub named: bool,
 }
 
 /// 非虚基类布局
@@ -166,6 +185,9 @@ pub struct FlatField {
     pub align: u64,
     /// 该字段**声明所在**的类（用于回查字段类型）
     pub owner: ClassId,
+    /// 位域宽度/位偏移, 来自声明该字段的类的 [`FieldLayout`] 同名字段。
+    pub bit_width: Option<u32>,
+    pub bit_offset: u32,
 }
 
 /// 析构顺序中的一步
@@ -662,6 +684,9 @@ impl ClassAbi {
                 size: f.size,
                 align: f.align,
                 owner: self.class_id,
+                // 位内偏移相对于**本字节**; 基类子对象的字节平移不改变它。
+                bit_width: f.bit_width,
+                bit_offset: f.bit_offset,
             });
         }
         if embedded {
@@ -759,8 +784,10 @@ pub struct VSlot {
 /// - 字段按声明顺序排列在基类之后
 /// - 每个成员按其自然对齐，必要时填充 padding
 /// - 整体大小按最大对齐值对齐
+/// - 位域 ([class.bit] / Itanium §3.1.4): 连续同容器的位域并进**一个**存储单元,
+///   位置算法与 C 前端共用 `crate::bitfield_layout::BitFieldCursor` (D193)
 ///
-/// 当前阶段不支持: 虚函数、虚继承、vtable、bitfield、virtual dispatch。
+/// 当前阶段不支持: 虚函数、虚继承、vtable、virtual dispatch。
 #[derive(Debug, Default)]
 pub struct ItaniumAbiCalculator {
     /// 已注册的类定义
@@ -799,6 +826,11 @@ struct ClassDef {
     virtual_bases: Vec<ClassId>,
     /// 字段（按声明顺序）
     fields: Vec<(String, CxxType)>,
+    /// 与 `fields` **同序同长**的位域表: `Some` = 该下标是位域 ([class.bit])。
+    ///
+    /// 按位置而不是按名字索引: 匿名位域 (`int : 3;`) 是 padding, 一个类里可以出现
+    /// 多次, 拿名字当键会把后面的 padding 覆盖掉 —— 而它照样参与布局。
+    field_bits: Vec<Option<BitFieldMeta>>,
     /// 方法（按声明顺序）
     methods: Vec<MethodInfo>,
     /// 实现符号 -> **声明该类**的映射。
@@ -825,7 +857,19 @@ const POINTER_ALIGN: u64 = 8;
 /// 返回 (size, align)。
 fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
     match ty {
+        // `_Complex T` = 两个 T 分量 (实测 glibc: float→8/4, double→16/8,
+        // long double→32/16), 所以大小是内型的两倍、对齐与内型一致。
+        CxxType::Complex(inner) => {
+            let (isize, ialign) = type_size_align(inner, calc);
+            (isize * 2, ialign)
+        },
+        // x86-64 SysV: wchar_t 与 int 同 size/align, 但类型身份不同 (见 CxxType::Wchar)
+        CxxType::Wchar => (4, 4),
         CxxType::Void => (0, 1),
+        // `...` 伪形参不是对象, 没有表示。旧实现里它是一个 `Void` 形参, 尺寸算
+        // (0,1); 这里保持逐字一致 —— 它不得影响任何尺寸/偏移结果, 需要区分
+        // 变参的一侧走 [`crate::cpp::sema::fixed_param_count`]。
+        CxxType::Ellipsis => (0, 1),
         CxxType::Bool => (1, 1),
         CxxType::Integer { bits, .. } => {
             let bytes = match bits {
@@ -848,8 +892,8 @@ fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
             };
             (bytes, bytes)
         },
-        CxxType::Pointer(_) => (POINTER_SIZE, POINTER_ALIGN),
-        CxxType::LValueRef(_) | CxxType::RValueRef(_) => (POINTER_SIZE, POINTER_ALIGN),
+        CxxType::Pointer { .. } => (POINTER_SIZE, POINTER_ALIGN),
+        CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => (POINTER_SIZE, POINTER_ALIGN),
         CxxType::Array(elem, Some(count)) => {
             let (elem_size, elem_align) = type_size_align(elem, calc);
             (elem_size * *count as u64, elem_align)
@@ -994,6 +1038,7 @@ impl ItaniumAbiCalculator {
             ClassDef {
                 bases,
                 virtual_bases,
+                field_bits: Vec::new(),
                 fields,
                 methods: Vec::new(),
                 symbol_decl: HashMap::new(),
@@ -1001,6 +1046,23 @@ impl ItaniumAbiCalculator {
                 is_union: false,
             },
         );
+    }
+
+    /// 登记某类字段表的位域信息 ([class.bit])。
+    ///
+    /// `bits` 必须与注册时的 `fields` **同序同长** (调用方在同一次遍历里同时构造)。
+    /// 长度不符时逐位截断/补 `None` 而不是放弃整张表 —— 少一个位域只是把一个 padding
+    /// 退化成按容器整宽排布 (仍可被布局差分仪器量出), 而放弃整张表会让这个类里
+    /// 所有位域一起错位。
+    pub fn set_class_field_bits(&mut self, class: ClassId, bits: Vec<Option<BitFieldMeta>>) {
+        let Some(def) = self.classes.get_mut(&class) else {
+            return;
+        };
+        let n = def.fields.len();
+        let mut v = bits;
+        v.resize(n, None);
+        v.truncate(n);
+        def.field_bits = v;
     }
 
     /// 注册一个简单类（无基类、无虚函数）。
@@ -1880,13 +1942,18 @@ impl AbiCalculator for ItaniumAbiCalculator {
         // 最大成员, 对齐取最严成员 —— 不存在字段间的顺序累加与填充。
         if def.is_union {
             let mut union_size: u64 = 0;
-            for (name, ty) in &def.fields {
+            for (idx, (name, ty)) in def.fields.iter().enumerate() {
                 let (field_size, field_align) = type_size_align(ty, self);
+                // union 里的位域与它的声明类型同宽同对齐, 重叠在偏移 0 ——
+                // 容器的存储单元就是整个 union 的存储, 不需要游标。
+                let bit = def.field_bits.get(idx).copied().flatten();
                 abi.fields.push(FieldLayout {
                     name: name.clone(),
                     offset: 0,
                     size: field_size,
                     align: field_align,
+                    bit_width: bit.map(|m| m.width),
+                    bit_offset: 0,
                 });
                 if field_align > max_align {
                     max_align = field_align;
@@ -1899,11 +1966,44 @@ impl AbiCalculator for ItaniumAbiCalculator {
                 current_offset = union_size;
             }
         } else {
-            for (name, ty) in &def.fields {
+            // D193: 位域「存储单元」的位置由 `crate::bitfield_layout::BitFieldCursor`
+            // 决定 —— C 前端 `ast::Type::layout_struct_with_pack` 走的是同一份代码。
+            // 游标从「vptr + 非虚基类之后」的字节位置起走; 没有位域时它与旧的
+            // 「按字节对齐累加」逐字等价 (`bitfield_layout::tests::plain_objects_match_byte_according`),
+            // 所以这条改写不会移动任何非位域类。
+            let mut cur = BitFieldCursor::new(current_offset);
+            for (idx, (name, ty)) in def.fields.iter().enumerate() {
                 let (field_size, field_align) = type_size_align(ty, self);
-
-                // 对齐当前 offset
-                let field_offset = align_up(current_offset, field_align);
+                let bit = def.field_bits.get(idx).copied().flatten();
+                let (field_offset, bit_offset) = match bit {
+                    Some(m) => {
+                        let spec = BitFieldSpec {
+                            container_bytes: field_size,
+                            align_bytes: field_align,
+                            bit_width: m.width,
+                            // C++ 侧没有 `#pragma pack` 与字段级 packed 属性 (GNU 扩展
+                            // `__attribute__((packed))` 只作用于整个记录, 由 align 折进来),
+                            // 故此处恒 false。
+                            packed: false,
+                            named: m.named,
+                        };
+                        let (o, b) = cur.place_bitfield(&spec);
+                        // 规则 5: 只有具名位域按其声明类型抬升记录对齐。
+                        if m.named {
+                            let ra = spec.record_align_contribution() / 8;
+                            if ra > max_align {
+                                max_align = ra;
+                            }
+                        }
+                        (o, b)
+                    },
+                    None if field_size == 0 => {
+                        // 零尺寸成员 (空基类子对象一类): 只登记位置, 既不推进游标
+                        // 也不做对齐刷新 —— 与改写前的行为逐字一致。
+                        (align_up(cur.used_bytes(), field_align), 0)
+                    },
+                    None => (cur.place_object(field_size, field_align), 0),
+                };
 
                 // 记录字段布局
                 abi.fields.push(FieldLayout {
@@ -1911,18 +2011,16 @@ impl AbiCalculator for ItaniumAbiCalculator {
                     offset: field_offset,
                     size: field_size,
                     align: field_align,
+                    bit_width: bit.map(|m| m.width),
+                    bit_offset,
                 });
 
                 // 更新最大对齐
                 if field_align > max_align {
                     max_align = field_align;
                 }
-
-                // 推进 offset
-                if field_size > 0 {
-                    current_offset = field_offset + field_size;
-                }
             }
+            current_offset = cur.used_bytes();
         }
 
         // --- Step 2.5: 布局虚基类 ---
@@ -1965,6 +2063,8 @@ impl AbiCalculator for ItaniumAbiCalculator {
                 offset: vb_offset,
                 size: vb_size,
                 align: vb_align,
+                bit_width: None,
+                bit_offset: 0,
             });
             // 记下子对象自己的 vptr 槽位置 (头部第一个指针槽就是 vptr;
             // 若子对象另有 vbptr, vbptr 在偏移 0, vptr 紧随其后)。
@@ -2224,6 +2324,51 @@ impl AbiCalculator for ItaniumAbiCalculator {
 mod tests {
     use super::*;
 
+    /// D193: 布局层按 `field_bits` 把连续位域并进**一个**存储单元。
+    ///
+    /// 真值来自 g++ 15.3.0 对 `libcpp/internal.h` 的实测: `cpp_buffer.sysp` = 105
+    /// (四个 `bool : 1` 吃掉 1 字节), `def_pragma_macro` sizeof = 40; 旧实现让每个
+    /// 位域各占整个容器, 得到 108 / 48。
+    #[test]
+    fn d193_bitfield_run_packs_into_one_unit() {
+        let uint = || CxxType::Integer {
+            bits: 32,
+            signed: false,
+        };
+        let mut calc = ItaniumAbiCalculator::new();
+        let class_id = ClassId(0);
+        calc.register_simple_class(
+            class_id,
+            vec![
+                ("a".into(), uint()),
+                ("b".into(), uint()),
+                ("s".into(), CxxType::Integer { bits: 8, signed: false }),
+            ],
+        );
+        calc.set_class_field_bits(
+            class_id,
+            vec![
+                Some(BitFieldMeta {
+                    width: 1,
+                    named: true,
+                }),
+                Some(BitFieldMeta {
+                    width: 1,
+                    named: true,
+                }),
+                None,
+            ],
+        );
+        let abi = calc.compute_class(class_id);
+        let off = |n: &str| abi.fields.iter().find(|f| f.name == n).map(|f| f.offset);
+        assert_eq!(off("a"), Some(0), "两个位域共享字节 0");
+        assert_eq!(off("s"), Some(1), "g++: run 之后的普通成员落在 ceil(位/8)");
+        assert_eq!(abi.size, 4, "具名 unsigned int 位域把记录对齐抬到 4");
+        let b = abi.fields.iter().find(|f| f.name == "b").unwrap();
+        assert_eq!((b.bit_width, b.bit_offset), (Some(1), 1), "位内偏移要能表达");
+    }
+
+
     #[test]
     fn this_adjust_default_is_zero() {
         let a = ThisAdjust::default();
@@ -2477,7 +2622,7 @@ mod tests {
             vec![
                 (
                     "p".into(),
-                    CxxType::Pointer(Box::new(CxxType::Integer {
+                    CxxType::ptr(Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
                     })),
@@ -2508,7 +2653,7 @@ mod tests {
             class_id,
             vec![(
                 "ref".into(),
-                CxxType::LValueRef(Box::new(CxxType::Integer {
+                CxxType::lref(Box::new(CxxType::Integer {
                     bits: 32,
                     signed: true,
                 })),

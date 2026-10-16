@@ -1237,6 +1237,21 @@ impl ConstexprContext<'_> {
 /// 透传进来 (本函数与 `eval_cpp_const` 目前无 target 上下文).
 /// 与 legacy 路径 `Lower::ty_size` 采用同一假设。
 fn sizeof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
+    sizeof_mangle_type_with(ty, &mut |_| None)
+}
+
+/// [`sizeof_mangle_type`] 的**布局感知版** ([expr.sizeof])。
+///
+/// WHY 需要回调而不是就地再写一张表: 类/union/枚举/typedef 的尺寸真源在布局层
+/// (`ClassAbi::size`), 而布局要到 native 发射前才存在 —— parse 期根本没有。
+/// 于是「哪些形状能折」这条判定必须只有**一处**: 结构 (标量宽度、指针、数组
+/// `元素尺寸 × 边界`) 全在本函数, 落到 `_ => None` 的复杂类型才交给 `complete`。
+/// parse 期传 `|_| None` (与旧行为逐字一致), 链接期初值折叠传布局版
+/// (见 `native.rs` 的 `StaticInitLayout::size_of_mangle`)。
+pub fn sizeof_mangle_type_with(
+    ty: &crate::cpp::mangle::MangleType,
+    complete: &mut dyn FnMut(&crate::cpp::mangle::MangleType) -> Option<i128>,
+) -> Option<i128> {
     use crate::cpp::mangle::MangleType;
     match ty {
         MangleType::Bool | MangleType::Char | MangleType::Schar | MangleType::Uchar => Some(1),
@@ -1248,9 +1263,23 @@ fn sizeof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
         | MangleType::UlongLong
         | MangleType::Double => Some(8),
         MangleType::LongDouble => Some(16),
-        MangleType::Pointer(_) | MangleType::Reference(_) => Some(8),
-        MangleType::Array(elem, n) => sizeof_mangle_type(elem).map(|s| s * *n as i128),
-        _ => None,
+        // GCC 扩展 `__int128` / `unsigned __int128`: 16 字节 (与布局层
+        // `type_size_align` 的 `Integer{bits:128}` 一致)。
+        MangleType::Int128 | MangleType::UInt128 => Some(16),
+        // `wchar_t` 是独立内建类型 ([basic.fundamental]/3), x86-64 SysV 下 4 字节。
+        MangleType::Wchar => Some(4),
+        MangleType::Pointer { .. } => Some(8),
+        // [expr.sizeof]/5: 作用于引用时结果是**所指类型**的大小 (`sizeof(int&)`
+        // 是 4, 不是引用对象自身的 8 字节存储 —— 那是字段布局的问题, 两码事)。
+        MangleType::Reference { to, .. } => sizeof_mangle_type_with(to, complete),
+        // `_Complex T` = 两个 T 分量 (与布局层 `type_size_align` 同式)。
+        MangleType::Complex(inner) => {
+            sizeof_mangle_type_with(inner, complete).map(|s| s * 2)
+        },
+        MangleType::Array(elem, n) => {
+            sizeof_mangle_type_with(elem, complete).map(|s| s * *n as i128)
+        },
+        other => complete(other),
     }
 }
 
@@ -1373,13 +1402,62 @@ pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i12
     }
 }
 
+/// **限定类常量的外部折入点**: 把表达式树里能由符号表权威折成整数的子式,
+/// 就地替换成 `CppExpr::IntLit`, 于是本模块的 [`eval_cpp_const`] 就看得见它。
+///
+/// ## 为什么需要这一层
+/// [`eval_cpp_const`] 是**纯表达式**求值器: 它手上只有一张 `HashMap<String, i128>`
+/// 的**同名环境表**, 没有符号表。而 `Cls::m` / `Ns::Cls::m` / 单态化后的
+/// `Cls<args>::m` 的取值权威在 sema 侧 (`class_constant_member` 沿基类链、
+/// `tpl_instance_constant_value` 按 `instantiated_class_name` 定位实例类)。
+/// `static const bool is_sign_extended = wi::int_traits<generic_wide_int<storage>>::is_sign_extended;`
+/// (GCC `gcc/wide-int.h:835-838`) 这类**类内初值引用另一个类的编译期常量**的
+/// 形态, 于是两头都够不着: 求值器不认这个节点, 符号表侧又不做算术。
+///
+/// ## 分工 (仍是单一真源)
+/// - **取值**: 一律由调用方 (sema) 的 `fold` 提供, 它只分派到既有权威,
+///   本函数不引入第二条查表路径;
+/// - **算术 / 比较 / 三元**: 仍只有 [`eval_cpp_const`] 一份实现 —— 本函数把
+///   够得着的子式变成**它本来就认识的 `IntLit` 叶子**, 而不是再写一个求值器。
+///
+/// ## 不猜值
+/// `fold` 返回 `None` (不是限定常量访问, 或证不出值) 时**原样保留节点**, 让上层
+/// 照旧折不出 → 由需要常量的语境如实报错。`fold` 给出的 `i128` 若装不进
+/// `CppExpr::IntLit` 的 `i64`, 同样**不改写**: 静默截断会把一个错的常量交付给
+/// 布局与初值, 比报「不是整型常量表达式」更糟。
+///
+/// 遍历复用 [`CppExpr::sub_exprs_mut`] (穷尽 match, 无 `_` 兜底), 因此新增表达式
+/// 变体时编译期就会强制这里同步覆盖 —— 与「依赖名字遍历不得静默漏过」同一理由。
+///
+/// 返回是否发生了至少一次改写。
+pub fn prefold_qualified_consts(
+    e: &mut CppExpr,
+    fold: &dyn Fn(&CppExpr) -> Option<i128>,
+) -> bool {
+    if let Some(v) = fold(e) {
+        if let Ok(i) = i64::try_from(v) {
+            *e = CppExpr::IntLit(i);
+            return true;
+        }
+        return false;
+    }
+    let mut changed = false;
+    for child in e.sub_exprs_mut() {
+        changed |= prefold_qualified_consts(child, fold);
+    }
+    changed
+}
+
 /// [temp.dep.constexpr]: 对**已折成常量叶子**的依赖非类型子式求值。
 ///
 /// `MangleType::NtExpr(op, operands)` 的叶子在单态化代入实参后由
 /// `TemplateRegistry::fold_args` 逐级变成 `NonType`, 这里把运算符语义解释一次。
 /// 语义与 [`eval_cpp_const`] (表达式语境) 同一口径: 除零 / 移位越界不猜值,
 /// 返 None 表示“仍求不出来”。
-pub fn eval_nt_expr(op: crate::cpp::mangle::NtOp, operands: &[crate::cpp::mangle::MangleType]) -> Option<i64> {
+pub fn eval_nt_expr(
+    op: crate::cpp::mangle::NtOp,
+    operands: &[crate::cpp::mangle::MangleType],
+) -> Option<i64> {
     use crate::cpp::mangle::MangleType as M;
     use crate::cpp::mangle::NtOp;
     if operands.len() != op.arity() {
@@ -1496,7 +1574,7 @@ pub fn noexcept_operand_status(e: &CppExpr) -> Option<bool> {
         | CppExpr::Noexcept(_) => Some(false),
         CppExpr::New(..) | CppExpr::NewArr { .. } => Some(true),
         CppExpr::DynamicCast { ty, expr } => {
-            if matches!(ty, crate::cpp::mangle::MangleType::Reference(_)) {
+            if matches!(ty, crate::cpp::mangle::MangleType::Reference { .. }) {
                 Some(true)
             } else {
                 noexcept_operand_status(expr)

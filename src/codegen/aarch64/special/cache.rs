@@ -113,9 +113,12 @@ impl Aarch64Codegen {
 
     /// 修补条件分支偏移
     pub(crate) fn patch_bcond(&mut self, at: u64, target: u64, cond: u8) {
-        let pc = at + 4;
+        // B.cond 的 PC = 分支指令自身地址 (`b.eq .+4` 实测 imm19=1), 不是 at+4。
+        let pc = at;
         let imm19 = (((target as i64 - pc as i64) >> 2) as u32) & 0x7ffff;
-        let insn = 0x54000000u32 | imm19 | (cond as u32 & 0xf);
+        // B.cond 的 imm19 在 bits[23:5], cond 在 bits[3:0]。imm19 必须 `<< 5`,
+        // 否则低位侵染 cond 域并把分支偏移错算成自身 → switch/条件跳转死循环。
+        let insn = 0x54000000u32 | (imm19 << 5) | (cond as u32 & 0xf);
         let off = at as usize;
         if off + 4 <= self.code.len() {
             self.code[off..off + 4].copy_from_slice(&insn.to_le_bytes());
@@ -207,16 +210,16 @@ impl Aarch64Codegen {
         self.emit(&insn.to_le_bytes());
     }
 
-    /// LSL Xd, Xn, #shift — 64 位逻辑左移 (UBFM encoding)
+    /// LSL Xd, Xn, #shift — 64 位逻辑左移 (UBFM 编码)
     pub(crate) fn emit_lsl_x(&mut self, dst: u8, src: u8, shift: u8) {
         if shift == 0 {
             return;
         }
-        // UBFM X64: LSL #shift = UBFM with immr=(64-shift), imms=63
+        // LSL Xd, Xn, #n == UBFM Xd, Xn, #(64-n), #(63-n)  (64-bit, base 0xD3400000)
         let immr = (64 - shift as u32) & 0x3f;
-        let imms = 63u32;
+        let imms = (63 - shift as u32) & 0x3f;
         let insn = 0xd3400000u32
-            | (1u32 << 22)
+            | (1u32 << 22) // N=1 (64-bit)
             | (immr << 16)
             | (imms << 10)
             | ((src as u32 & 0x1f) << 5)
@@ -239,6 +242,16 @@ impl Aarch64Codegen {
         let insn = 0xaa200000u32
             | ((src as u32 & 0x1f) << 16)
             | (31u32 << 5) // XZR
+            | (dst as u32 & 0x1f);
+        self.emit(&insn.to_le_bytes());
+    }
+
+    /// ORR Xd, Xn, Xm — 64 位寄存器按位或 (用于小聚合返回字段拼接)
+    pub(crate) fn emit_orr_x_reg(&mut self, dst: u8, rn: u8, rm: u8) {
+        // ORR Xd, Xn, Xm: 0xAA000000 | (Rm<<16) | (Rn<<5) | Rd
+        let insn = 0xaa000000u32
+            | ((rm as u32 & 0x1f) << 16)
+            | ((rn as u32 & 0x1f) << 5)
             | (dst as u32 & 0x1f);
         self.emit(&insn.to_le_bytes());
     }

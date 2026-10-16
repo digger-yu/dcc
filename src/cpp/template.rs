@@ -503,6 +503,18 @@ pub struct TemplateRegistry {
     /// 普通类的编译期常量与基类链 (键为**源码书写形态**的类名, 同时登记剥掉
     /// 命名空间前缀的末段名). 见 [`PlainClassInfo`].
     pub plain_classes: std::collections::HashMap<String, PlainClassInfo>,
+    /// D204: 命名空间作用域**类型名** (类 / typedef / using) 的「末段裸名 → 见过的
+    /// 前缀集合」表, 口径与 [`FwdClassTemplate::prefixes`] 一致 (`""` = 全局)。
+    ///
+    /// 它唯一回答的问题是: 一个**裸名**类型实参 (`X`) 在本 TU 里是否只可能是
+    /// 某一个类 (`ns::X`)。唯一才归一, 歧义一律不动 —— 见
+    /// [`Self::canonical_type_arg_name`]。
+    pub type_name_prefixes: std::collections::HashMap<String, Vec<String>>,
+    /// D204: 本 TU 内出现过的**模板形参名**全集 (主模板 / 偏特化 / 前置声明的形参)。
+    ///
+    /// 形参名是**依赖名** ([temp.dep.type]): 它代表哪个类要等代入实参才知道, 绝不能
+    /// 在实参折叠里被钉成某个同名的命名空间类 (那是静默错值, 比硬错更坏)。
+    pub formal_param_names: std::collections::HashSet<String>,
     /// **typedef / using 别名** → 目标类型 (键名规则与 [`Self::plain_classes`] 相同)。
     ///
     /// traits 惯用法几乎都靠别名缩短书写:
@@ -940,6 +952,8 @@ impl TemplateRegistry {
     /// 同名但签名不同的**重载函数模板**必须共存, 否则隐式推导时只剩一个候选,
     /// 无法实现"替换失败的候选被静默剔除、其余候选仍可选中"的 SFINAE 语义.
     pub fn register(&mut self, targs: &TemplateArgs, requires: &Option<String>, decl: &CppDecl) {
+        // D204: 形参名是依赖名, 实参折叠不得把它归一成某个同名命名空间类型。
+        self.note_formal_names(targs.params.iter().map(|p| p.name.clone()));
         if let Some(mut td) = Self::decl_from(targs, requires, decl.clone()) {
             self.apply_fwd_defaults(&mut td);
             let fp = td.fingerprint();
@@ -966,6 +980,8 @@ impl TemplateRegistry {
             self.register(targs, requires, decl);
             return;
         }
+        // D204: 与 `register` 同一句 —— 这条臂不走 `register`, 形参名必须自己记下。
+        self.note_formal_names(targs.params.iter().map(|p| p.name.clone()));
         if let Some(mut td) = Self::decl_from(targs, requires, decl.clone()) {
             if !td.name.contains("::") {
                 td.name = format!("{prefix}::{}", td.name);
@@ -1028,6 +1044,10 @@ impl TemplateRegistry {
         pattern_text: String,
         decl: &CppDecl,
     ) {
+        // D204: 偏特化形参名同样是依赖名。
+        self.note_formal_names(params.iter().cloned());
+        // D204: 偏特化的形参同样是依赖名 (`template<class T> struct A<T*> {}` 的 `T`)。
+        self.note_formal_names(params.iter().cloned());
         // D198: 先把模式文本结构化 (`generic_wide_int < storage >` →
         // `Spec{primary:"generic_wide_int", args:[Formal("storage")]}`);
         // 解析不出的语法保持 `None`, 匹配退回旧的文本比对.
@@ -2554,12 +2574,30 @@ impl TemplateRegistry {
     /// `std::` 也可能不带 (取决于使用点的 `using`/重开声明), 末段冲突时保留先
     /// 登记者 —— 完整限定键始终优先命中, 不会误读。
     pub fn index_plain_class(&mut self, prefix: &str, c: &crate::cpp::parser::ClassDecl) {
+        self.index_plain_class_rec(prefix, c, false);
+    }
+
+    /// [`Self::index_plain_class`] 的递归实现; `is_nested` 标记「外层是一个**类**而不
+    /// 是命名空间」。D204 的裸名前缀表只登记命名空间作用域的类型名: 嵌套类的裸名
+    /// (`Outer::Inner` 的 `Inner`) 在不同包围类之间天然重名, 把 `Inner` 归一成
+    /// `Outer::Inner` 会把另一个包围类里的同名嵌套类顶掉 ([basic.lookup.classref]),
+    /// 那正是「宁可如实歧义, 也不猜一个身份」的那一侧。
+    fn index_plain_class_rec(
+        &mut self,
+        prefix: &str,
+        c: &crate::cpp::parser::ClassDecl,
+        is_nested: bool,
+    ) {
         let info = plain_class_info(c);
         let qualified = if prefix.is_empty() {
             c.name.clone()
         } else {
             format!("{}::{}", prefix, c.name)
         };
+        // D204: 记下这个裸名出现过的前缀 (幂等: 头文件重 include 不产生新前缀)。
+        if !is_nested {
+            self.note_type_name_prefix(&c.name, prefix);
+        }
         for key in [qualified.clone(), c.name.clone()] {
             // 末段名只在尚未登记时写入: 同一个短名在不同命名空间里属于两个类,
             // 先登记者赢 (完整限定键仍然准确命中, 回退键只是便利)。
@@ -2569,8 +2607,51 @@ impl TemplateRegistry {
         }
         for m in &c.members {
             if let CppDecl::Class(inner) = m {
-                self.index_plain_class(&qualified, inner);
+                self.index_plain_class_rec(&qualified, inner, true);
             }
+        }
+    }
+
+    /// 记下一个**命名空间作用域类型名** (类 / typedef / using) 的书写裸名与它所在的
+    /// 前缀。同前缀重复登记 = 头文件重 include, 幂等。见 [`Self::type_name_prefixes`]。
+    fn note_type_name_prefix(&mut self, bare: &str, prefix: &str) {
+        if bare.is_empty() || bare.contains("::") {
+            return;
+        }
+        let e = self.type_name_prefixes.entry(bare.to_string()).or_default();
+        if !e.iter().any(|p| p == prefix) {
+            e.push(prefix.to_string());
+        }
+    }
+
+    /// 记下一些**模板形参名** (依赖名), 供 [`Self::canonical_type_arg_name`] 排除。
+    pub fn note_formal_names<I: IntoIterator<Item = String>>(&mut self, names: I) {
+        for n in names {
+            if !n.is_empty() {
+                self.formal_param_names.insert(n);
+            }
+        }
+    }
+
+    /// D204: 把一个**裸名**类类型实参归一到它在本 TU 内唯一的命名空间限定名。
+    ///
+    /// 与 [`Self::canonical_name`] 对模板名做的是同一件事、同一条判据, 只是对象换成
+    /// 类型实参: 只有「该裸名唯一对应一个命名空间作用域的类型」时才归一。
+    /// 返回 `None` (原样保留) 的四种情形:
+    ///   * 名字已经带前缀 (它就是限定形, 幂等);
+    ///   * 名字是模板形参 ([temp.dep.type]: 依赖名不代表任何具体类);
+    ///   * 该裸名从未作为命名空间作用域类型名出现过 (可能是未登记的外来名);
+    ///   * 前缀不止一个 (`a::X` 与 `b::X`, 或全局与 `ns::X` 并存) —— 歧义不猜。
+    pub fn canonical_type_arg_name(&self, name: &str) -> Option<String> {
+        if name.is_empty() || name.contains("::") {
+            return None;
+        }
+        if self.formal_param_names.contains(name) {
+            return None;
+        }
+        match self.type_name_prefixes.get(name).map(|v| v.as_slice()) {
+            Some([only]) if !only.is_empty() => Some(format!("{only}::{name}")),
+            _ => None,
         }
     }
 
@@ -2581,6 +2662,8 @@ impl TemplateRegistry {
     /// 表里; 把它当全局别名登记会让所有 `X::type` 共用一个目标类型, SFINAE 判据反而
     /// 失真。键名规则与 [`Self::index_plain_class`] 一致 (限定名 + 末段名, 末段先登记者赢)。
     pub fn index_type_alias(&mut self, prefix: &str, name: &str, target: &MangleType) {
+        // D204: 别名与类名同为「命名空间作用域的类型名」, 进同一张裸名前缀表。
+        self.note_type_name_prefix(name, prefix);
         let qualified = if prefix.is_empty() {
             name.to_string()
         } else {
@@ -2978,7 +3061,23 @@ impl TemplateRegistry {
             // 是编译期常量的名字。无歧义时还原成值, 否则保留 `Class` 形态。
             MangleType::Class(n) => match self.resolve_bare_nttp_name(n) {
                 Some(v) => MangleType::NonType(v),
-                None => ty.clone(),
+                // D204 ([temp.type]/1: 「同一个特化」的判据是**补全后的实参表**, 而一个
+                // 类类型实参的身份是那个类, 不是它的书写方式): 把裸名实参归一到它唯一的
+                // 命名空间限定名。真源是 `type_name_prefixes` (命名空间作用域的类 /
+                // typedef / using 名, 由 `index_plain_class` / `index_type_alias` 记下),
+                // 归一规则与 `canonical_name` 对**模板名**做的事逐字同构, 也只有那一条
+                // 规则能成立时才动手: 前缀不止一个、名字是模板形参 (依赖名)、名字本来就
+                // 写成了限定形 —— 一律原样保留。
+                //
+                // 不做这一步的后果不是报错而是**同一个类两个实体**: 特化在 `namespace ns`
+                // 内声明成 `tr<X>` (登记 `specific_args=[Class("X")]`), 类外定义与使用点
+                // 在 ns 外只能写 `ns::tr<ns::X>` (`[Class("ns::X")]`), 两个 `type_key`
+                // 不同 ⇒ 特化匹配落空 (`unknown class 'ns::tr<ns :: X>'`) 且实例名
+                // (`__dcc_template_tr_X` vs `__dcc_template_tr_ns_X`) 各算一份布局。
+                None => match self.canonical_type_arg_name(n) {
+                    Some(c) => MangleType::Class(c),
+                    None => ty.clone(),
+                },
             },
             other => other.clone(),
         }

@@ -280,6 +280,18 @@ pub enum HirExprKind {
     },
     /// sizeof 表达式
     SizeOf(CxxType),
+    /// `__builtin_offsetof(type, member)` / `offsetof(type, member)`：编译期成员偏移。
+    ///
+    /// `ty` 是结构/联合体类型, `member` 是直接字段名（libcpp 全为单层字段，
+    /// 不支持嵌套 `.sub` / `[idx]` 设符）。降级在 lower_ir 用布局层
+    /// `field_offset_in_class` 算字节偏移, 折成整型常量（与 SizeOf 同形）。
+    OffsetOf(CxxType, String),
+    /// B3: `__builtin_va_arg(ap, T)` —— 从 va_list 取下一个参数。
+    ///
+    /// `ty` 是**请求的类型**（结果类型就是它，与 ap 的类型无关），由 sema 从
+    /// 源码类型实参 `convert_type` 得到。lower_ir 发 `InstKind::VaArg`，SSA→AST
+    /// 重建为 `Expr::VaArg` 后复用 C 侧既有 SysV 取参实现。
+    VaArg { ap: HirExprId, ty: CxxType },
     /// 逗号表达式
     Comma { lhs: HirExprId, rhs: HirExprId },
     /// 花括号初始化列表 `{a, b, c}`

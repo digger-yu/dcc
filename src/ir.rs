@@ -1667,7 +1667,36 @@ impl Lowering {
             Expr::PostInc { e, .. }
             | Expr::PostDec { e, .. }
             | Expr::PreInc { e, .. }
-            | Expr::PreDec { e, .. } => (ExprKind::Assign, vec![self.lower_expr(e)]),
+            | Expr::PreDec { e, .. } => {
+                // 自增/自减降级为等价的 `x = x ± 1`, 与手写的 `i = i + 1` 产生
+                // 形状一致的 2-子节点 `Assign`, 从而复用后端已验证的赋值 lowering。
+                // 旧实现把 `++/--` 降级成只含操作数的 1-子节点 `Assign[operand]`,
+                // 既丢失了 ±1 方向, 又让要求 children>=2 的 aarch64/riscv64 后端
+                // 直接 E0312 "unsupported IR expression: Assign" 编译失败 (for 步进
+                // `i++` 因此不可用)。
+                // 方向判据取自外层 `expr` (非已重绑为操作数的 `e`); Assign 节点返回
+                // 右值 (= 新值), 故 `++i` 与丢弃值的 `i++` (for 步进) 语义正确。
+                let is_inc = matches!(expr, Expr::PostInc { .. } | Expr::PreInc { .. });
+                let operand = self.lower_expr(e);
+                let one = TypedExpr {
+                    ty: operand.ty.clone(),
+                    kind: ExprKind::Constant,
+                    children: Vec::new(),
+                    span: span.clone(),
+                    literal: Some(ExprLiteral::Int(1)),
+                    quals: QualifierFlags::NONE,
+                };
+                let bop = if is_inc { ast::BinOp::Add } else { ast::BinOp::Sub };
+                let rhs = TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::Binary(bop),
+                    children: vec![operand.clone(), one],
+                    span: span.clone(),
+                    literal: None,
+                    quals: QualifierFlags::NONE,
+                };
+                (ExprKind::Assign, vec![operand, rhs])
+            },
             Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
                 (ExprKind::Aggregate, lower_inits(self, inits))
             },

@@ -564,6 +564,41 @@ impl<'a> Parser<'a> {
         }
         self.diags.push(d);
     }
+    /// 整数字面量文本 → 值; **解析失败就登记诊断** (D61)。
+    ///
+    /// 旧形状是 free fn 里的 `parse_integer_literal_text(..).unwrap_or(0)`: 任何数字
+    /// 分类 / 词法错误都从「报错」退化成「给你一个 0 且不吭声」, 于是缺陷被伪装成
+    /// 一次成功编译 (D59 的 `0x004e` / `0x1e + 3` 都经此放大)。真源返回 `Option` 就是
+    /// 为了让调用点**用掉**它。值仍回 0 以免在同一个 token 上报错刷屏, 但错误已登记
+    /// → 退出码非 0, 不再存在「静默」。
+    fn int_lit_here(&mut self) -> i128 {
+        // 先克隆再调用: 调用点常在 `match self.cur.kind` 等分支里持有 &self,
+        // 把 &self.cur.text 直接传进来会撞上 E0502。文本长度就是个位数字节。
+        let text = self.cur.text.clone();
+        match parse_int_lit_opt(&text) {
+            Some(v) => v,
+            None => {
+                self.err_here(
+                    "E0001",
+                    format!("malformed integer literal `{text}`"),
+                    Some("数字文本在词法/分类与 const_text 真源之间不一致, 属编译器缺陷"),
+                );
+                0
+            },
+        }
+    }
+    /// 浮点字面量文本解析失败的**可见诊断** (D61), 返回给调用点当占位值用。
+    ///
+    /// 旧形状是四处 `unwrap_or(0.0)`: 任何浮点分类/解码错误都从「报错」退化成
+    /// 「给你一个 0 且不吭声」。这里登记错误后仍给 0 作为已诊断过的占位值, 不刷屏。
+    fn malformed_float_lit(&mut self, text: &str) -> Option<Expr> {
+        self.err_here(
+            "E0001",
+            format!("malformed floating literal `{text}`"),
+            Some("浮点解码应走 const_text 真源 (十进制/十六进制), 解不出属编译器缺陷"),
+        );
+        None
+    }
     fn warn_here(&mut self, code: &'static str, msg: impl Into<String>, hint: Option<&str>) {
         let mut d = Diagnostic::warn(code, msg, self.cur.span.clone());
         if let Some(h) = hint {
@@ -882,7 +917,7 @@ impl<'a> Parser<'a> {
                         self.advance(); // (
                                         // 解析对齐值
                         if self.cur.kind == TokKind::Number {
-                            let value = parse_int_lit(&self.cur.text);
+                            let value = self.int_lit_here();
                             if value > 0 {
                                 aligned = Some(value as usize);
                             }
@@ -1031,7 +1066,7 @@ impl<'a> Parser<'a> {
         }
         // Numeric literal
         if self.cur.kind == TokKind::Number {
-            let v = parse_int_lit(&self.cur.text);
+            let v = self.int_lit_here();
             self.advance();
             return if v > 0 { Some(v as usize) } else { Some(1) };
         }
@@ -1263,7 +1298,7 @@ impl<'a> Parser<'a> {
                                     }
                                     continue;
                                 } else if depth == 1 && self.cur.kind == TokKind::Number {
-                                    let value = parse_int_lit(&self.cur.text);
+                                    let value = self.int_lit_here();
                                     if value > 0 {
                                         attrs.alignment = Some(value as usize);
                                     }
@@ -1336,7 +1371,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::LParen {
                             self.advance();
                             if self.cur.kind == TokKind::Number {
-                                let v = parse_int_lit(&self.cur.text);
+                                let v = self.int_lit_here();
                                 attrs.ctor_priority = Some(v as u16);
                                 self.advance();
                             }
@@ -1351,7 +1386,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::LParen {
                             self.advance();
                             if self.cur.kind == TokKind::Number {
-                                let v = parse_int_lit(&self.cur.text);
+                                let v = self.int_lit_here();
                                 attrs.dtor_priority = Some(v as u16);
                                 self.advance();
                             }
@@ -1384,16 +1419,14 @@ impl<'a> Parser<'a> {
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::Number {
-                                attrs.format_string_idx =
-                                    parse_int_lit(&self.cur.text).try_into().ok();
+                                attrs.format_string_idx = self.int_lit_here().try_into().ok();
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::Comma {
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::Number {
-                                attrs.format_first_arg =
-                                    parse_int_lit(&self.cur.text).try_into().ok();
+                                attrs.format_first_arg = self.int_lit_here().try_into().ok();
                                 self.advance();
                             }
                             while self.cur.kind != TokKind::RParen && self.cur.kind != TokKind::Eof
@@ -1700,8 +1733,7 @@ impl<'a> Parser<'a> {
                             if self.cur.kind == TokKind::Comma {
                                 self.advance(); // ,
                                 if self.cur.kind == TokKind::Number {
-                                    attrs.malloc_dealloc_argno =
-                                        Some(parse_int_lit(&self.cur.text) as u32);
+                                    attrs.malloc_dealloc_argno = Some(self.int_lit_here() as u32);
                                     self.advance();
                                 }
                             }
@@ -1718,13 +1750,13 @@ impl<'a> Parser<'a> {
                             let mut idx1 = 0u32;
                             let mut idx2: Option<u32> = None;
                             if self.cur.kind == TokKind::Number {
-                                idx1 = parse_int_lit(&self.cur.text) as u32;
+                                idx1 = self.int_lit_here() as u32;
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::Comma {
                                 self.advance();
                                 if self.cur.kind == TokKind::Number {
-                                    idx2 = Some(parse_int_lit(&self.cur.text) as u32);
+                                    idx2 = Some(self.int_lit_here() as u32);
                                     self.advance();
                                 }
                             }
@@ -1789,7 +1821,7 @@ impl<'a> Parser<'a> {
                         if self.cur.kind == TokKind::LParen {
                             self.advance();
                             if self.cur.kind == TokKind::Number {
-                                attrs.format_arg_idx = Some(parse_int_lit(&self.cur.text) as u32);
+                                attrs.format_arg_idx = Some(self.int_lit_here() as u32);
                                 self.advance();
                             }
                             if self.cur.kind == TokKind::RParen {
@@ -2083,107 +2115,38 @@ impl<'a> Parser<'a> {
     }
 
     fn call_result_type(&self, callee: &Expr) -> Type {
-        // __builtin_fma returns double, __builtin_fmaf returns float, __builtin_fmal returns long double
+        // 内置调用的返回类型宽度记账: 唯一真源是 `src/cpp/builtin_symbols.rs`
+        // (方案 §0.3 D3 —— 原先这里是一份按名字枚举的巨型 match, 与 C++ 侧的内置
+        // 原型表各写一遍且无交叉校验)。表答不了才落到下面的特判。
         if let Expr::Ident { name, .. } = callee {
-            match name.name.as_str() {
-                "__builtin_fma" => return Type::Double,
-                "__builtin_fmaf" => return Type::Float,
-                "__builtin_fmal" => return Type::LongDouble,
-                // 数学函数
-                "__builtin_sqrtf" | "__builtin_ceilf" | "__builtin_floorf" |
-                "__builtin_roundf" | "__builtin_truncf" |
-                "__builtin_fminf" | "__builtin_fmaxf" => return Type::Float,
-                "__builtin_sqrt" | "__builtin_ceil" | "__builtin_floor" |
-                "__builtin_round" | "__builtin_trunc" |
-                "__builtin_fmin" | "__builtin_fmax" => return Type::Double,
-                "__builtin_sqrtl" | "__builtin_ceill" | "__builtin_floorl" |
-                "__builtin_roundl" | "__builtin_truncl" |
-                "__builtin_fminl" | "__builtin_fmaxl" |
-                "__builtin_powl" | "__builtin_logl" | "__builtin_expl" |
-                "__builtin_sinl" => return Type::LongDouble,
-                "__builtin_pow" | "__builtin_powf" |
-                "__builtin_log" | "__builtin_logf" |
-                "__builtin_exp" | "__builtin_expf" |
-                "__builtin_sin" | "__builtin_sinf" => return Type::Double,
-                // 复数函数
-                "__builtin_cpow" | "__builtin_cpowf" | "__builtin_cpowl" |
-                "__builtin_cexpi" | "__builtin_cexpif" | "__builtin_cexpil" |
-                // __builtin_conj/conjf/conjl: 复数共轭, 返回同精度复数
-                "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl" => {
-                    return Type::Complex(Box::new(
-                        if name.name.ends_with('l') { Type::LongDouble.into() }
-                        else if name.name.ends_with('f') { Type::Float.into() }
-                        else { Type::Double.into() }
-                    ))
-                }
-                // 内存/指针函数
-                "__builtin_memchr" | "__builtin_stack_save" | "__builtin_stack_restore" |
-                "__builtin_alloca" => {
-                    return Type::Ptr(Box::new(Type::Void.into()))
-                }
-                // 返回 int 的 builtin
-                "__builtin_va_arg_pack" | "__builtin_memcmp_eq" |
-                "__builtin_setjmp" | "__builtin_clz" | "__builtin_ctz" |
-                "__builtin_clzl" | "__builtin_ctzl" |
-                "__builtin_clzll" | "__builtin_ctzll" |
-                "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" |
-                "__builtin_ilogb" | "__builtin_ilogbf" | "__builtin_ilogbl" |
-                "__builtin_iseqsig" | "__builtin_iseqsigf" | "__builtin_iseqsigl" |
-                "__builtin___snprintf_chk" | "__builtin_memcmp" |
-                "__builtin_strncmp" | "__builtin_strncasecmp" |
-                "__builtin_ffs" | "__builtin_ffsl" | "__builtin_ffsll" |
-                "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" |
-                "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" |
-                "__builtin_printf" | "__builtin_fprintf" |
-                "__builtin_snprintf" | "__builtin_vsnprintf" |
-                "__builtin_sprintf" |
-                "__builtin_abs" | "__builtin_labs" | "__builtin_llabs" |
-                "__builtin_mul_overflow_p" |
-                "__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow" => {
-                    return int_t()
-                }
-                // 返回 size_t 的 builtin
-                "__builtin_object_size" | "__builtin_strlen" => {
-                    return Type::ULong
-                }
-                // 返回 float 的 builtin
-                "__builtin_modff" | "__builtin_fmodf" |
-                "__builtin_copysignf" => {
-                    return Type::Float
-                }
-                // 返回 double 的 builtin
-                "__builtin_copysign" | "__builtin_modf" => {
-                    return Type::Double
-                }
-                // 返回 long double 的 builtin
-                "__builtin_modfl" | "__builtin_fmodl" |
-                "__builtin_copysignl" => {
-                    return Type::LongDouble
-                }
-                // 返回 void* 的 builtin
-                "__builtin_memcpy" | "__builtin_memset" | "__builtin_memmove" |
-                "__builtin_mempcpy" |
-                "__builtin_return_address" | "__builtin_frame_address" => {
-                    return Type::Ptr(Box::new(Type::Void.into()))
-                }
-                // 返回 char* 的 builtin
-                "__builtin_strdup" | "__builtin_strndup" |
-                "__builtin_stpncpy" | "__builtin_strncat" | "__builtin_strncpy" |
-                "__builtin_strcpy" | "__builtin_stpcpy" => {
-                    return Type::Ptr(Box::new(Type::Char.into()))
-                }
-                // 返回 void 的 builtin (无返回值, 不需要警告)
-                "__builtin_va_end" | "__builtin_clear_padding" |
-                "__builtin___clear_cache" | "__builtin_abort" |
-                "__builtin_va_start" => return Type::Void,
-                // 返回 long 的 builtin
-                "__builtin_expect" => return Type::Long,
-                // 返回 unsigned 的 builtin
-                "__builtin_bswap16" | "__builtin_bswap32" => return Type::UInt,
-                "__builtin_bswap64" => return Type::ULong,
-                // Vector 操作 (返回类型依赖参数, 暂时返回 int)
-                "__builtin_shufflevector" | "__builtin_convertvector" => return int_t(),
-                _ => {}
+            if let Some(ty) = crate::cpp::builtin_symbols::c_call_result_type(&name.name) {
+                return ty;
+            }
+            // 复数族: 结果是**由名字后缀决定的** `_Complex T`, 不是签名层面的属性,
+            // 所以内置符号表不建模它 (与 `__builtin_va_arg` 的"类型决定结果"同族)。
+            if matches!(
+                name.name.as_str(),
+                "__builtin_cpow"
+                    | "__builtin_cpowf"
+                    | "__builtin_cpowl"
+                    | "__builtin_cexpi"
+                    | "__builtin_cexpif"
+                    | "__builtin_cexpil"
+                    | "__builtin_conj"
+                    | "__builtin_conjf"
+                    | "__builtin_conjl"
+            ) {
+                return Type::Complex(Box::new(if name.name.ends_with('l') {
+                    Type::LongDouble.into()
+                } else if name.name.ends_with('f') {
+                    Type::Float.into()
+                } else {
+                    Type::Double.into()
+                }));
+            }
+            // 向量操作: 结果元素类型依赖实参 (暂时按 int 记账, 与合一前一致)
+            if matches!(name.name.as_str(), "__builtin_shufflevector" | "__builtin_convertvector") {
+                return int_t();
             }
         }
         match callee.ty() {
@@ -6205,64 +6168,40 @@ impl<'a> Parser<'a> {
                         }
                     }
                 },
-                // SysV AMD64 va_list: gp_offset, fp_offset,
-                // overflow_arg_area, reg_save_area.  C ABI 中它是单元素数组；
-                // 定义为数组类型使其在函数传参时自动退化为指针。
-                TokKind::Ident if self.cur.text == "__builtin_va_list" => {
+                // SysV AMD64 va_list: 结构体名 / 四个字段 / 偏移的唯一真源是
+                // `src/cpp/va_list_abi_contract.rs` (方案 §0.3 D3: 原先这里手抄一份
+                // 与 C++ 内置符号表并存的形状)。C ABI 中它是单元素数组 —— 数组类型
+                // 使其在函数传参时自动退化为指针, `va_start` 时又是 24 字节对象。
+                TokKind::Ident
+                    if self.cur.text == crate::cpp::va_list_abi_contract::VA_LIST_TYPE_NAME =>
+                {
                     self.advance();
+                    let shape = crate::cpp::va_list_abi_contract::canonical();
+                    let fields: Vec<Field> = shape
+                        .fields
+                        .iter()
+                        .map(|f| Field {
+                            name: f.name.into(),
+                            ty: f.ty.to_c(),
+                            offset: f.offset,
+                            bit_width: None,
+                            bit_offset: 0,
+                            quals: QualifierFlags::NONE,
+                            ptr_quals: vec![],
+                            field_align: None,
+                            field_packed: false,
+                        })
+                        .collect();
                     let va_struct = Type::Struct(
-                        "__dcc_sysv_va_list".into(),
-                        Arc::new(vec![
-                            Field {
-                                name: "gp_offset".into(),
-                                ty: Type::UInt,
-                                offset: 0,
-                                bit_width: None,
-                                bit_offset: 0,
-                                quals: QualifierFlags::NONE,
-                                ptr_quals: vec![],
-                                field_align: None,
-                                field_packed: false,
-                            },
-                            Field {
-                                name: "fp_offset".into(),
-                                ty: Type::UInt,
-                                offset: 4,
-                                bit_width: None,
-                                bit_offset: 0,
-                                quals: QualifierFlags::NONE,
-                                ptr_quals: vec![],
-                                field_align: None,
-                                field_packed: false,
-                            },
-                            Field {
-                                name: "overflow_arg_area".into(),
-                                ty: Type::Ptr(Box::new(Type::Void.into())),
-                                offset: 8,
-                                bit_width: None,
-                                bit_offset: 0,
-                                quals: QualifierFlags::NONE,
-                                ptr_quals: vec![],
-                                field_align: None,
-                                field_packed: false,
-                            },
-                            Field {
-                                name: "reg_save_area".into(),
-                                ty: Type::Ptr(Box::new(Type::Void.into())),
-                                offset: 16,
-                                bit_width: None,
-                                bit_offset: 0,
-                                quals: QualifierFlags::NONE,
-                                ptr_quals: vec![],
-                                field_align: None,
-                                field_packed: false,
-                            },
-                        ]),
-                        8, // va_list align: max field = ptr (8)
+                        shape.struct_name.into(),
+                        Arc::new(fields),
+                        shape.align,
                         false,
                     );
-                    // 包装为单元素数组，使其在传参时退化为指针
-                    base = Some(Type::Array(Box::new(va_struct.into()), ArraySize::Const(1)));
+                    base = Some(Type::Array(
+                        Box::new(va_struct.into()),
+                        ArraySize::Const(shape.array_len),
+                    ));
                 },
                 // constexpr: C23 编译期常量声明.
                 // 变量: 隐含 const, 必须以常量表达式初始化
@@ -10776,11 +10715,11 @@ impl<'a> Parser<'a> {
             || matches!(text, "bool")
             // C23 关键字 (仅 C23 模式)
             || (is_c23 && matches!(text, "typeof_unqual" | "alignas" | "thread_local"))
+            || crate::cpp::va_list_abi_contract::is_va_list_type_name(text)
             || matches!(
                 text,
                 "typeof" | "__typeof__" | "__typeof" | "__auto_type" | "_Atomic" | "__extension__"
                     | "constexpr" | "_BitInt" | "_Noreturn" | "_Thread_local" | "__thread"
-                    | "__builtin_va_list"
                     | "_Float16" | "_Float32" | "_Float32x" | "_Float64" | "_Float64x"
                     | "_Float128" | "_Float128x"
                     | "_ms_restrict" | "__declspec" | "__pragma" | "_Pragma"
@@ -10841,9 +10780,10 @@ impl<'a> Parser<'a> {
                     // 函数调用: 支持标识符和函数指针表达式
                     let callee_expr = e.clone();
                     self.advance();
-                    // __builtin_va_arg(ap, type): 第二个参数是类型名
+                    // 第二个参数是类型名的内建 (判据来自内置符号表, 见
+                    // `builtin_symbols::TYPE_ARG_BUILTINS` —— 方案 §0.3 D3)
                     if let Expr::Ident { name, .. } = &callee_expr {
-                        if name.name == "__builtin_va_arg" {
+                        if crate::cpp::builtin_symbols::takes_type_args(&name.name, 1) {
                             let va_arg_span = name.span.clone();
                             let ap = self.parse_expr_bp(2)?;
                             if !self.expect(TokKind::Comma, "','") {
@@ -10860,8 +10800,8 @@ impl<'a> Parser<'a> {
                             };
                             continue;
                         }
-                        // __builtin_types_compatible_p(type1, type2): 编译期类型比较
-                        if name.name == "__builtin_types_compatible_p" {
+                        // 两个实参都是类型名的内建 (__builtin_types_compatible_p)
+                        if crate::cpp::builtin_symbols::takes_type_args(&name.name, 2) {
                             let ty1 = self.parse_type()?;
                             if !self.expect(TokKind::Comma, "','") {
                                 return None;
@@ -11512,8 +11452,9 @@ impl<'a> Parser<'a> {
         let sp = self.cur.span.clone();
         match self.cur.kind {
             TokKind::Number => {
-                let s = &self.cur.text;
-                let v = parse_int_lit(s);
+                // 克隆一份文本: 诊断登记要 &mut self, 不能同时持有 &self.cur.text
+                let s = self.cur.text.clone();
+                let v = self.int_lit_here();
                 let suffix = s.trim_start_matches(|c: char| {
                     c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == 'b' || c == 'B'
                 });
@@ -11524,13 +11465,10 @@ impl<'a> Parser<'a> {
                 //   十六进制/八进制: int → unsigned int → long → unsigned long
                 //                                  → long long → unsigned long long
                 // 值 v 是 i128, 非负. 判断其是否适合某类型.
-                let is_hex_or_oct = s.starts_with("0x")
-                    || s.starts_with("0X")
-                    || s.starts_with("0b")
-                    || s.starts_with("0B")
-                    || (s.starts_with('0')
-                        && s.len() > 1
-                        && s[1..].chars().all(|c| c.is_ascii_digit()));
+                // 进位制判据走真源 (与 C++ 侧 [lex.icon] 候选链同一份规则):
+                // 十进制只有 signed 档, 其它进位制穿插 unsigned。旧实现在这里另写了
+                // 一份, 且不含 `0o` —— 加前缀时两侧会对同一字面量推出不同类型。
+                let is_hex_or_oct = !crate::cpp::const_text::is_decimal_literal_text(&s);
                 let ty = if has_unsigned {
                     match long_count {
                         2.. => Type::ULongLong,
@@ -11587,8 +11525,9 @@ impl<'a> Parser<'a> {
                 }
             },
             TokKind::FloatLit => {
-                let s = &self.cur.text;
-                let s: &str = s;
+                // 克隆一份文本: 登记诊断要 &mut self, 不能同时持有 &self.cur.text
+                let s = self.cur.text.clone();
+                let s: &str = &s;
                 // C99 浮点虚数字面量: 后缀组合为 类型后缀(f/F/l/L) + 虚数后缀(i/I/j/J)
                 // 或 虚数后缀 + 类型后缀, 如 "2.0fi", "2.0if", "2.0i"
                 // 先检测虚数后缀 (i/I/j/J), 再检测类型后缀 (f/F/l/L)
@@ -11620,17 +11559,25 @@ impl<'a> Parser<'a> {
                 // 直接正确舍入到真 80-bit，严禁经 f64 中转（否则
                 // `0.1L` 会丢成 f64 拓宽值）；解析失败才显式回落 f64。
                 let c: FloatConst = match ty {
-                    Type::LongDouble => match crate::float80::from_decimal(v_s) {
-                        Some(bits) => FloatConst::LongDouble(bits),
-                        None => FloatConst::F64(v_s.parse().unwrap_or(0.0)),
+                    Type::LongDouble => match crate::float80::from_decimal(v_s)
+                        .or_else(|| {
+                            crate::cpp::const_text::float_literal_value(v_s)
+                                .map(crate::float80::from_f64)
+                        })
+                        .map(FloatConst::LongDouble)
+                    {
+                        Some(bits) => bits,
+                        None => return self.malformed_float_lit(v_s),
                     },
-                    Type::Float => FloatConst::F32(v_s.parse::<f32>().unwrap_or(0.0)),
-                    _ => {
-                        if v_s.starts_with("0x") || v_s.starts_with("0X") {
-                            FloatConst::F64(parse_hex_float(v_s))
-                        } else {
-                            FloatConst::F64(v_s.parse().unwrap_or(0.0))
-                        }
+                    // `float` 一档以前只看 `parse::<f32>()`, 十六进制浮点 (`0x1p3f`) 在此
+                    // **静默得 0** (g++ 是 8.0) —— 真源把两个基数一并供上。
+                    Type::Float => match crate::cpp::const_text::float_literal_value_f32(v_s) {
+                        Some(v) => FloatConst::F32(v),
+                        None => return self.malformed_float_lit(v_s),
+                    },
+                    _ => match crate::cpp::const_text::float_literal_value(v_s) {
+                        Some(v) => FloatConst::F64(v),
+                        None => return self.malformed_float_lit(v_s),
                     },
                 };
                 self.advance();
@@ -12331,136 +12278,26 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_int_lit(s: &str) -> i128 {
-    let s = s.trim_end_matches(|c: char| "lLuUiIjJ".contains(c));
-    if let Some(r) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i128::from_str_radix(r, 16).unwrap_or(0)
-    } else if let Some(r) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        i128::from_str_radix(r, 2).unwrap_or(0)
-    } else if let Some(r) = s
-        .strip_prefix("0")
-        .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
-    {
-        i128::from_str_radix(r, 8).unwrap_or(0)
-    } else {
-        s.parse::<i128>().unwrap_or(0)
-    }
+fn parse_int_lit_opt(s: &str) -> Option<i128> {
+    // 多基数 / 后缀 / C++14 分隔符的规则不在此复制 —— 走 C++ 侧同一真源
+    // [`crate::cpp::const_text::parse_integer_literal_text`]。旧实现是第五份手写四
+    // 分支, 而且不认 `1'000` 分隔符。
+    //
+    // 真源只剥标准整数后缀 u/U/l/L; GNU 复数后缀 i/I/j/J 在本仓词法里会跟着整数字面量
+    // 一起传进来, 故先在本侧剥掉再交给真源 (旧实现同样自行剥)。
+    let body = s.trim_end_matches(|c: char| "iIjJ".contains(c));
+    crate::cpp::const_text::parse_integer_literal_text(body)
 }
 
 /// 解析字符串字面量内容（不含末尾 NUL 终止符）。
 /// 相邻字符串拼接时由调用方负责在最终数据后补 NUL，
 /// 避免中间字符串的 NUL 嵌入结果（如 "a" "b" → "a\0b"）。
 fn parse_str(raw: &str) -> Vec<u8> {
+    // 转义表的全仓唯一真源在 [`crate::cpp::const_text::decode_string_escapes`]:
+    // 旧实现在这里另写一份 `match`, 且对未知转义**保留反斜杠**, 于是 "\z" 得 2
+    // 字节而 g++ 是 1 字节 'z'; 八进制/十六进制的位数上限也与真源不同 (旧表硬截 2 位)。
     let inner = &raw[1..raw.len() - 1];
-    let mut d = vec![];
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'n' => {
-                    d.push(b'\n');
-                    i += 1;
-                },
-                b't' => {
-                    d.push(b'\t');
-                    i += 1;
-                },
-                b'r' => {
-                    d.push(b'\r');
-                    i += 1;
-                },
-                b'a' => {
-                    d.push(0x07);
-                    i += 1;
-                },
-                b'b' => {
-                    d.push(0x08);
-                    i += 1;
-                },
-                b'f' => {
-                    d.push(0x0c);
-                    i += 1;
-                },
-                b'v' => {
-                    d.push(0x0b);
-                    i += 1;
-                },
-                b'\\' => {
-                    d.push(b'\\');
-                    i += 1;
-                },
-                b'"' => {
-                    d.push(b'"');
-                    i += 1;
-                },
-                b'\'' => {
-                    d.push(b'\'');
-                    i += 1;
-                },
-                b'?' => {
-                    d.push(b'?');
-                    i += 1;
-                },
-                b'x' => {
-                    // 十六进制转义: \xNN (1+ 位十六进制数字)
-                    i += 1;
-                    let mut val: u8 = 0;
-                    let mut count = 0;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() && count < 2 {
-                        let digit = if bytes[i] <= b'9' {
-                            bytes[i] - b'0'
-                        } else {
-                            (bytes[i] & 0xdf) - b'A' + 10
-                        };
-                        val = val.wrapping_mul(16).wrapping_add(digit);
-                        i += 1;
-                        count += 1;
-                    }
-                    d.push(val);
-                },
-                c if (b'0'..=b'7').contains(&c) => {
-                    // 八进制转义: \NNN (1-3 位八进制数字)
-                    let mut val: u16 = 0;
-                    for _ in 0..3 {
-                        if i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'7' {
-                            val = val * 8 + (bytes[i] - b'0') as u16;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    d.push(val as u8);
-                },
-                other => {
-                    // 未知转义: 保留反斜杠和字符 (GCC 兼容)
-                    d.push(b'\\');
-                    d.push(other);
-                    i += 1;
-                },
-            }
-        } else {
-            // 普通字符 (包括 UTF-8 多字节序列)
-            if bytes[i] < 0x80 {
-                d.push(bytes[i]);
-                i += 1;
-            } else if bytes[i] == 0xEE && crate::preproc::pua_mapped_byte(bytes, i).is_some() {
-                // 非法源字节的 PUA 占位 (U+E000+b): 还原原始字节
-                d.push(crate::preproc::pua_mapped_byte(bytes, i).unwrap());
-                i += 3;
-            } else {
-                // UTF-8 多字节字符: 逐字节复制
-                d.push(bytes[i]);
-                i += 1;
-                while i < bytes.len() && bytes[i] & 0xc0 == 0x80 {
-                    d.push(bytes[i]);
-                    i += 1;
-                }
-            }
-        }
-    }
-    d
+    crate::cpp::const_text::decode_string_escapes(inner)
 }
 
 /// 将窄字符串每字节零扩展为 `wchar_sz` (2 或 4) 字节的 wchar_t
@@ -12471,134 +12308,30 @@ fn widen_to_wchar(dst: &mut Vec<u8>, narrow: &[u8], wchar_sz: usize) {
     }
 }
 
-/// 宽字符语义下 char 码点的映射: PUA 占位码点 (U+E080..=U+E0FF)
-/// 还原为原始字节值, 其余码点保持不变。
-fn wide_cp(c: char) -> u32 {
-    let cp = c as u32;
-    if (0xE080..=0xE0FF).contains(&cp) {
-        cp - 0xE000
-    } else {
-        cp
+/// 剥掉宽字符串/字符字面量的 execution-prefix (`L` / `u` / `U` / `u8`) 与两侧引号,
+/// 返回正文。真源调用点共用, 不再在每个解码器里各写一遍 if/else。
+fn strip_wide_prefix(raw: &str) -> &str {
+    let body = raw.trim_start_matches(|c| c != '"' && c != '\'');
+    if body.len() < 2 {
+        return "";
     }
+    &body[1..body.len() - 1]
 }
 
 /// Parse wide string literal L"..." to UTF-32LE bytes (4 bytes per wchar_t)
 /// or UTF-16LE bytes (2 bytes per wchar_t) when short_wchar is true.
 fn parse_wide_str(raw: &str, short_wchar: bool) -> Vec<u8> {
-    // Strip L prefix and quotes: L"..." -> ...
-    let inner = if raw.starts_with("L\"") || raw.starts_with("L'") {
-        &raw[2..raw.len() - 1]
-    } else {
-        &raw[1..raw.len() - 1]
-    };
+    // 码点序列走真源 [`crate::cpp::const_text::decode_char_units`], 这里只做落盘编码。
+    // 旧实现在此另写一份转义表: 缺 \a \b \f \v (L"\a" 得 97 而 g++ 是 7),
+    // \u 只认花括号形态 (L"\u00e9" 得 0 而 g++ 是 233), 也没有 \U。
+    let inner = strip_wide_prefix(raw);
     let mut d = vec![];
-    let mut it = inner.chars();
-    while let Some(c) = it.next() {
-        let cp = if c == '\\' {
-            match it.next() {
-                Some('n') => '\n' as u32,
-                Some('t') => '\t' as u32,
-                Some('r') => '\r' as u32,
-                Some('0') => 0,
-                Some('\\') => '\\' as u32,
-                Some('"') => '"' as u32,
-                Some('\'') => '\'' as u32,
-                Some('x') => {
-                    // \xHH 十六进制转义, 1-2 位
-                    let mut val = 0u32;
-                    for _ in 0..2 {
-                        if let Some(h) = it.clone().next() {
-                            if let Some(d) = h.to_digit(16) {
-                                val = val * 16 + d;
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some('u') => {
-                    // \u{XXXX} 通用字符名 (C99), 1-6 位十六进制
-                    let mut val = 0u32;
-                    if it.next() == Some('{') {
-                        for _ in 0..6 {
-                            if let Some(h) = it.clone().next() {
-                                if h == '}' {
-                                    it.next();
-                                    break;
-                                }
-                                if let Some(d) = h.to_digit(16) {
-                                    val = val * 16 + d;
-                                    it.next();
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    val
-                },
-                Some('U') => {
-                    // \UXXXXXXXX 8 位十六进制
-                    let mut val = 0u32;
-                    for _ in 0..8 {
-                        if let Some(h) = it.clone().next() {
-                            if let Some(d) = h.to_digit(16) {
-                                val = val * 16 + d;
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some(c) if ('0'..='7').contains(&c) => {
-                    // \NNN 八进制转义, 1-3 位
-                    let mut val = (c as u32) - ('0' as u32);
-                    for _ in 0..2 {
-                        if let Some(h) = it.clone().next() {
-                            if ('0'..='7').contains(&h) {
-                                val = val * 8 + ((h as u32) - ('0' as u32));
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some(c) => wide_cp(c),
-                None => '\\' as u32,
-            }
-        } else {
-            wide_cp(c)
-        };
+    for cp in crate::cpp::const_text::decode_char_units(inner) {
         if short_wchar {
-            // UTF-16LE: 2 bytes per code unit
-            // For BMP (U+0000 to U+FFFF), encode directly
-            // For supplementary characters, use surrogate pairs
-            if cp <= 0xFFFF {
-                d.extend_from_slice(&(cp as u16).to_le_bytes());
-            } else {
-                // Surrogate pair
-                let cp = cp - 0x10000;
-                let high = 0xD800 + (cp >> 10);
-                let low = 0xDC00 + (cp & 0x3FF);
-                d.extend_from_slice(&(high as u16).to_le_bytes());
-                d.extend_from_slice(&(low as u16).to_le_bytes());
+            for unit in crate::cpp::const_text::utf16_code_units(cp) {
+                d.extend_from_slice(&unit.to_le_bytes());
             }
         } else {
-            // UTF-32LE: 4 bytes per code point
             d.extend_from_slice(&cp.to_le_bytes());
         }
     }
@@ -12609,78 +12342,14 @@ fn parse_wide_str(raw: &str, short_wchar: bool) -> Vec<u8> {
 
 /// Parse u"..." or u'...' char16_t literal to UTF-16LE bytes
 fn parse_char16_str(raw: &str) -> Vec<u8> {
-    // Strip u prefix and quotes: u"..." -> ...
-    let inner = if raw.starts_with("u\"") || raw.starts_with("u'") {
-        &raw[2..raw.len() - 1]
-    } else {
-        &raw[1..raw.len() - 1]
-    };
+    // 与 parse_wide_str 共用真源转义表, 差别只在 char16_t 恒为 UTF-16 且自带 NUL。
+    // 旧实现另写第三份转义表: 没有 \a \b \f \v、没有 \U、没有八进制,
+    // u"\101" 的第一个单元因此是 '1' (0x31) 而 g++ 是 65。
+    let inner = strip_wide_prefix(raw);
     let mut d = vec![];
-    let mut it = inner.chars();
-    while let Some(c) = it.next() {
-        let cp = if c == '\\' {
-            match it.next() {
-                Some('n') => '\n' as u32,
-                Some('t') => '\t' as u32,
-                Some('r') => '\r' as u32,
-                Some('0') => 0,
-                Some('\\') => '\\' as u32,
-                Some('"') => '"' as u32,
-                Some('\'') => '\'' as u32,
-                Some('x') => {
-                    let mut val = 0u32;
-                    for _ in 0..2 {
-                        if let Some(h) = it.clone().next() {
-                            if let Some(d) = h.to_digit(16) {
-                                val = val * 16 + d;
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some('u') => {
-                    let mut val = 0u32;
-                    if it.next() == Some('{') {
-                        for _ in 0..4 {
-                            if let Some(h) = it.clone().next() {
-                                if h == '}' {
-                                    it.next();
-                                    break;
-                                }
-                                if let Some(d) = h.to_digit(16) {
-                                    val = val * 16 + d;
-                                    it.next();
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    val
-                },
-                Some(c) => wide_cp(c),
-                None => '\\' as u32,
-            }
-        } else {
-            wide_cp(c)
-        };
-        // Encode as UTF-16LE (char16_t = 2 bytes)
-        if cp <= 0xFFFF {
-            d.extend_from_slice(&(cp as u16).to_le_bytes());
-        } else {
-            // Surrogate pair for code points > 0xFFFF
-            let cp = cp - 0x10000;
-            let high = 0xD800 + (cp >> 10);
-            let low = 0xDC00 + (cp & 0x3FF);
-            d.extend_from_slice(&(high as u16).to_le_bytes());
-            d.extend_from_slice(&(low as u16).to_le_bytes());
+    for cp in crate::cpp::const_text::decode_char_units(inner) {
+        for unit in crate::cpp::const_text::utf16_code_units(cp) {
+            d.extend_from_slice(&unit.to_le_bytes());
         }
     }
     // null terminator (2 bytes of zero)
@@ -12690,85 +12359,10 @@ fn parse_char16_str(raw: &str) -> Vec<u8> {
 
 /// Parse U"..." or U'...' char32_t literal to UTF-32LE bytes
 fn parse_char32_str(raw: &str) -> Vec<u8> {
-    // Strip U prefix and quotes: U"..." -> ...
-    let inner = if raw.starts_with("U\"") || raw.starts_with("U'") {
-        &raw[2..raw.len() - 1]
-    } else {
-        &raw[1..raw.len() - 1]
-    };
+    // 与 parse_wide_str 共用真源转义表, 差别只在 char32_t 恒为 UTF-32 且自带 NUL。
+    let inner = strip_wide_prefix(raw);
     let mut d = vec![];
-    let mut it = inner.chars();
-    while let Some(c) = it.next() {
-        let cp = if c == '\\' {
-            match it.next() {
-                Some('n') => '\n' as u32,
-                Some('t') => '\t' as u32,
-                Some('r') => '\r' as u32,
-                Some('0') => 0,
-                Some('\\') => '\\' as u32,
-                Some('"') => '"' as u32,
-                Some('\'') => '\'' as u32,
-                Some('x') => {
-                    let mut val = 0u32;
-                    for _ in 0..2 {
-                        if let Some(h) = it.clone().next() {
-                            if let Some(d) = h.to_digit(16) {
-                                val = val * 16 + d;
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some('u') => {
-                    let mut val = 0u32;
-                    if it.next() == Some('{') {
-                        for _ in 0..4 {
-                            if let Some(h) = it.clone().next() {
-                                if h == '}' {
-                                    it.next();
-                                    break;
-                                }
-                                if let Some(d) = h.to_digit(16) {
-                                    val = val * 16 + d;
-                                    it.next();
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    val
-                },
-                Some('U') => {
-                    let mut val = 0u32;
-                    for _ in 0..8 {
-                        if let Some(h) = it.clone().next() {
-                            if let Some(d) = h.to_digit(16) {
-                                val = val * 16 + d;
-                                it.next();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    val
-                },
-                Some(c) => wide_cp(c),
-                None => '\\' as u32,
-            }
-        } else {
-            wide_cp(c)
-        };
-        // Encode as UTF-32LE (char32_t = 4 bytes)
+    for cp in crate::cpp::const_text::decode_char_units(inner) {
         d.extend_from_slice(&cp.to_le_bytes());
     }
     // null terminator (4 bytes of zero)
@@ -12785,185 +12379,25 @@ fn parse_chr(raw: &str) -> i128 {
     if inner.is_empty() {
         return 0;
     }
-    // Parse each character (handling escape sequences) and combine
-    let mut chars_bytes: Vec<i128> = Vec::new();
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'n' => b'\n' as i128,
-                b't' => b'\t' as i128,
-                b'r' => b'\r' as i128,
-                b'0' if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() => 0,
-                b'\\' => b'\\' as i128,
-                b'\'' => b'\'' as i128,
-                b'a' => 0x07,
-                b'b' => 0x08,
-                b'f' => 0x0c,
-                b'v' => 0x0b,
-                b'x' => {
-                    // hex escape: \xNN
-                    let mut val: i128 = 0;
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                        val = val * 16
-                            + (bytes[i] as i128
-                                - if bytes[i] <= b'9' {
-                                    b'0'
-                                } else {
-                                    (bytes[i] & 0xdf) - b'A' + 10
-                                } as i128);
-                        i += 1;
-                    }
-                    chars_bytes.push(val);
-                    continue;
-                },
-                b'u' => {
-                    // \uNNNN unicode escape
-                    let mut val: i128 = 0;
-                    i += 1;
-                    let count = 4.min(bytes.len() - i);
-                    for _ in 0..count {
-                        if i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                            val = val * 16
-                                + (bytes[i] as i128
-                                    - if bytes[i] <= b'9' {
-                                        b'0'
-                                    } else {
-                                        (bytes[i] & 0xdf) - b'A' + 10
-                                    } as i128);
-                            i += 1;
-                        }
-                    }
-                    chars_bytes.push(val);
-                    continue;
-                },
-                b'U' => {
-                    // \UNNNNNNNN unicode escape
-                    let mut val: i128 = 0;
-                    i += 1;
-                    let count = 8.min(bytes.len() - i);
-                    for _ in 0..count {
-                        if i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                            val = val * 16
-                                + (bytes[i] as i128
-                                    - if bytes[i] <= b'9' {
-                                        b'0'
-                                    } else {
-                                        (bytes[i] & 0xdf) - b'A' + 10
-                                    } as i128);
-                            i += 1;
-                        }
-                    }
-                    chars_bytes.push(val);
-                    continue;
-                },
-                c if (b'0'..=b'7').contains(&c) => {
-                    // octal escape: \NNN
-                    let mut val: i128 = 0;
-                    for _ in 0..3 {
-                        if i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'7' {
-                            val = val * 8 + (bytes[i] - b'0') as i128;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    chars_bytes.push(val);
-                    continue;
-                },
-                _ => bytes[i] as i128,
-            }
-        } else if bytes[i] == 0xEE && crate::preproc::pua_mapped_byte(bytes, i).is_some() {
-            // 非法源字节的 PUA 占位 (U+E000+b): 还原原始字节
-            let b = crate::preproc::pua_mapped_byte(bytes, i).unwrap();
-            chars_bytes.push(b as i128);
-            i += 3;
-            continue;
-        } else {
-            bytes[i] as i128
-        };
-        chars_bytes.push(ch);
-        i += 1;
-    }
-    if chars_bytes.is_empty() {
-        return 0;
-    }
-    // Multi-character constant: big-endian concatenation
-    // 'ab' = ('a' << 8) | 'b'
+    // 执行字符集字节由真源给出 (与窄字符串共用同一份转义表), 这里只做 [lex.con] 的
+    // 多字符常量折叠: 逐字节大端拼接, 与 GCC 一致 (实测 g++ '\101\102' == 0x4142,
+    // 窄字符常量里的 UCN 按执行字符集字节折叠, '\u00e9' == 0xC3A9)。
+    //
+    // 已知目标相关处: 单字节高位常量 (如 '\x80') 在 x86-64 g++ 上按 signed char
+    // 得 -128, 而 aarch64/riscv 的 char 无符号得 128。dcc 尚未建模 char 符号性,
+    // 这里取**无符号**一侧 (收敛方案里登记为 char-signedness 缺口)。
+    let bytes = crate::cpp::const_text::decode_string_escapes(inner);
     let mut result: i128 = 0;
-    for &ch in &chars_bytes {
-        result = (result << 8) | (ch & 0xff);
+    for &b in &bytes {
+        result = (result << 8) | i128::from(b);
     }
     result
 }
 
-/// Parse a C9 hexadecimal floating-point constant.
-/// Format: [0x] hex_digits [.hex_digits] [p/P [+/-] decimal_exp]
-/// Value = mantissa * 2^exponent
-/// The input string may include the 0x prefix and type/imag suffixes.
-fn parse_hex_float(s: &str) -> f64 {
-    let s = s.trim();
-    // Strip 0x/0X prefix
-    let s = if s.starts_with("0x") || s.starts_with("0X") {
-        &s[2..]
-    } else {
-        s
-    };
-    // Strip type suffixes (f/F/l/L) and imaginary suffixes (i/I/j/J)
-    let s = s.trim_end_matches(['f', 'F', 'l', 'L', 'i', 'I', 'j', 'J']);
-
-    // Split into mantissa and exponent at 'p'/'P'
-    let (mantissa_str, exp_str) = if let Some(p_pos) = s.find(['p', 'P']) {
-        (&s[..p_pos], Some(&s[p_pos + 1..]))
-    } else {
-        (s, None)
-    };
-
-    // Parse mantissa: integer_part.fractional_part (in hex)
-    let (int_part, frac_part) = if let Some(dot_pos) = mantissa_str.find('.') {
-        (&mantissa_str[..dot_pos], &mantissa_str[dot_pos + 1..])
-    } else {
-        (mantissa_str, "")
-    };
-
-    let mut mantissa: f64 = 0.0;
-    // Parse integer part
-    for ch in int_part.chars() {
-        let digit = match ch {
-            '0'..='9' => ch as u8 - b'0',
-            'a'..='f' => ch as u8 - b'a' + 10,
-            'A'..='F' => ch as u8 - b'A' + 10,
-            '_' | '\'' => continue, // digit separators
-            _ => break,
-        };
-        mantissa = mantissa * 16.0 + digit as f64;
-    }
-    // Parse fractional part
-    let mut frac_scale = 1.0 / 16.0;
-    for ch in frac_part.chars() {
-        let digit = match ch {
-            '0'..='9' => ch as u8 - b'0',
-            'a'..='f' => ch as u8 - b'a' + 10,
-            'A'..='F' => ch as u8 - b'A' + 10,
-            '_' | '\'' => continue,
-            _ => break,
-        };
-        mantissa += digit as f64 * frac_scale;
-        frac_scale /= 16.0;
-    }
-
-    // Parse binary exponent
-    let binary_exp: i32 = if let Some(exp_s) = exp_str {
-        exp_s.parse().unwrap_or(0)
-    } else {
-        0
-    };
-
-    mantissa * (2.0f64).powi(binary_exp)
-}
+// C99 十六进制浮点的解码**不在本文件**：单一真源是
+// [`crate::cpp::const_text::hex_float_to_f64`] / [`float_literal_value`]。这里曾有一份
+// `parse_hex_float(s) -> f64` 包装, 它的 `unwrap_or(0.0)` 把解不出的形状 (如 `0x1p`)
+// 变成静默 0 (D61), 调用点已直接走真源, 包装随之删除。
 
 #[cfg(test)]
 mod tests {

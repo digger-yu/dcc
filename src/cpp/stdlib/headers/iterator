@@ -1,3 +1,4 @@
+#pragma once
 // <iterator> - dcc++ C++ 标准库
 // Iterator traits, category tags, and basic iterator utilities.
 //
@@ -90,14 +91,17 @@ namespace std {
     }
 
     // next / prev (C++11)
+    // D183-2 (签名): 标准形参 `n` 带默认值 1 (`std::next(it)` 是真实代码里的高频
+    // 写法); 距离类型标准用 iterator_traits<Iter>::difference_type, 替身层用 long
+    // (LP64 上与 ptrdiff_t 同型, 已在此前形状上如此, 属另一条记账的近似).
     template <typename InputIt>
-    inline InputIt next(InputIt it, long n) {
+    inline InputIt next(InputIt it, long n = 1) {
         advance(it, n);
         return it;
     }
 
     template <typename BidirIt>
-    inline BidirIt prev(BidirIt it, long n) {
+    inline BidirIt prev(BidirIt it, long n = 1) {
         advance(it, -n);
         return it;
     }

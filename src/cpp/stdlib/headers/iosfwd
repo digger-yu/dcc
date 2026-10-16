@@ -1,0 +1,20 @@
+// <iosfwd> - dcc++ C++ 标准库：IO 流类型前向声明
+//
+// 用途：gmp.h 等第三方头在 C++ 模式下 #include <iosfwd>，
+// 仅需要 std::istream / std::ostream / std::string 的前向声明
+// 即可声明引用形参（无需完整类型）。
+
+#ifndef _DCC_IOSFWD
+#define _DCC_IOSFWD
+
+namespace std {
+    // 与 <iostream> 中的同名类对应；前向声明放在定义之前，
+    // 两者同时被包含时合法（前向声明 + 定义顺序无要求）。
+    class ostream;
+    class istream;
+
+    // std::string 的前向声明（完整定义在 <string>）
+    class string;
+}
+
+#endif // _DCC_IOSFWD

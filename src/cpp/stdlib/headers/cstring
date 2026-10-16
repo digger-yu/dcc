@@ -1,5 +1,22 @@
+#pragma once
 // <cstring> - dcc++ C++ 标准库
 // strlen / memcpy / strcmp / strcpy 等 (薄包装 libc)
+//
+// D183-1 (自包含): 本头用 `::size_t`, 故必须自己拉进 <cstddef> (与真实
+// libstdc++ <cstring> 包含 <cstddef> 的关系一致). 引号形式是刻意的:
+// 替身头之间的相互包含必须落在**替身层自己**这份文件上, 否则 g++ 会解析到
+// libstdc++ 的 <cstddef>, 判据测的就不是替身层了.
+//
+// D182 (ODR): 下面 `namespace std` 里的每一份**定义**都必须写 `inline`.
+// 命名空间作用域的定义既不是类内定义 (无隐式 inline) 也不是 static, 按
+// [dcl.fct]/5 是外部链接 + 强符号, 于是每个包含本头的 TU 各发一份,
+// 任何链接器都合不起来 (取证: gengenrtl.o + errors.o 相链 56 个重定义,
+// 见 docs/gcc_build_guide.md「D175 在 generator 层的量化实测」).
+// `inline` 同时给出模糊链接形状, 是 D175 (按 inline 发 STB_WEAK) 的判据入口.
+//
+// D183-2 (签名): `strcat` 返回 `char*`, 不是 `size_t`.
+
+#include "cstddef"
 
 extern "C" {
     size_t strlen(const char* s);
@@ -7,7 +24,7 @@ extern "C" {
     int    strncmp(const char* a, const char* b, size_t n);
     char*  strcpy(char* dst, const char* src);
     char*  strncpy(char* dst, const char* src, size_t n);
-    size_t strcat(char* dst, const char* src);
+    char*  strcat(char* dst, const char* src);
     void*  memcpy(void* dst, const void* src, size_t n);
     void*  memmove(void* dst, const void* src, size_t n);
     int    memcmp(const void* a, const void* b, size_t n);
@@ -15,14 +32,14 @@ extern "C" {
 }
 
 namespace std {
-    size_t strlen(const char* s)        { return ::strlen(s); }
-    int    strcmp(const char* a, const char* b) { return ::strcmp(a, b); }
-    int    strncmp(const char* a, const char* b, size_t n) { return ::strncmp(a, b, n); }
-    char*  strcpy(char* dst, const char* src) { return ::strcpy(dst, src); }
-    char*  strncpy(char* dst, const char* src, size_t n) { return ::strncpy(dst, src, n); }
-    char*  strcat(char* dst, const char* src) { return ::strcat(dst, src); }
-    void*  memcpy(void* dst, const void* src, size_t n) { return ::memcpy(dst, src, n); }
-    void*  memmove(void* dst, const void* src, size_t n) { return ::memmove(dst, src, n); }
-    int    memcmp(const void* a, const void* b, size_t n) { return ::memcmp(a, b, n); }
-    void*  memset(void* dst, int c, size_t n) { return ::memset(dst, c, n); }
+    inline size_t strlen(const char* s)        { return ::strlen(s); }
+    inline int    strcmp(const char* a, const char* b) { return ::strcmp(a, b); }
+    inline int    strncmp(const char* a, const char* b, size_t n) { return ::strncmp(a, b, n); }
+    inline char*  strcpy(char* dst, const char* src) { return ::strcpy(dst, src); }
+    inline char*  strncpy(char* dst, const char* src, size_t n) { return ::strncpy(dst, src, n); }
+    inline char*  strcat(char* dst, const char* src) { return ::strcat(dst, src); }
+    inline void*  memcpy(void* dst, const void* src, size_t n) { return ::memcpy(dst, src, n); }
+    inline void*  memmove(void* dst, const void* src, size_t n) { return ::memmove(dst, src, n); }
+    inline int    memcmp(const void* a, const void* b, size_t n) { return ::memcmp(a, b, n); }
+    inline void*  memset(void* dst, int c, size_t n) { return ::memset(dst, c, n); }
 }

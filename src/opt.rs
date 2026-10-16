@@ -98,28 +98,50 @@ pub fn optimize_with_full_target(
     vec_bits: u32,
     strict_aliasing: bool,
 ) {
+    // TEMP DIAGNOSTIC (agent2): DCC_OPT_SKIP=prune,gvn,loop,ssa,...
+    let skip = |n: &str| -> bool {
+        std::env::var("DCC_OPT_SKIP")
+            .map(|v| v.split(',').any(|p| p.trim() == n))
+            .unwrap_or(false)
+    };
     // 内联: O0-O2 仅 always_inline/flatten; O3 额外启发式
     function_inline(module, level);
     if level == 0 {
         return;
     }
-    fold_constants(module);
+    if !skip("fold") {
+        fold_constants(module);
+    }
     if level >= 2 {
-        prune_dead_stores(module);
+        if !skip("prune") {
+            prune_dead_stores(module);
+        }
         // Dead asm elimination: the SSA DCE pass removes pure
         // (non-volatile, no outputs, no memory clobber) asm when
         // its results are unused, matching GCC behavior. Volatile
         // asm and asm with side effects are always preserved.
-        fold_constant_branches(module);
-        eliminate_unreachable(module);
-        crate::ssa_gvn::run(module, level);
-        crate::loop_opt::run_with_target(module, level, has_vnni, vec_bits);
+        if !skip("branches") {
+            fold_constant_branches(module);
+        }
+        if !skip("unreachable") {
+            eliminate_unreachable(module);
+        }
+        if !skip("gvn") {
+            crate::ssa_gvn::run(module, level);
+        }
+        if !skip("loop") {
+            crate::loop_opt::run_with_target(module, level, has_vnni, vec_bits);
+        }
         // M16: 跨函数 DCE (call graph reachability)
-        cross_function_dce(module);
+        if !skip("xdce") {
+            cross_function_dce(module);
+        }
         // Qualifier-aware optimization: const/volatile/restrict
-        qualifier_aware_optimization(module);
+        if !skip("qual") {
+            qualifier_aware_optimization(module);
+        }
     }
-    if level >= 2 {
+    if level >= 2 && !skip("ssa") {
         // M16: SSA pass pipeline (strength reduction, IVOP, TCO, etc.)
         run_ssa_passes(module, level, strict_aliasing);
     }
@@ -163,7 +185,12 @@ fn run_ssa_passes(module: &mut Module, level: u8, strict_aliasing: bool) {
             // P0-4: 先将 switch 降级为 if-chain, 使含 switch 的函数也能 SSA 化
             crate::ssa::lower_switches_in_func(f);
             if let Some(mut ssa) = crate::ssa::build_from_func(f) {
-                crate::ssa_passes::run_with_opts(&mut ssa, level, strict_aliasing);
+                // TEMP DIAGNOSTIC: DCC_SSA_ROUNDTRIP_ONLY=1 skips every SSA
+                // optimization pass and keeps only the AST->SSA->AST round trip,
+                // so a miscompile can be split into "round trip" vs "pass".
+                if std::env::var("DCC_SSA_ROUNDTRIP_ONLY").as_deref() != Ok("1") {
+                    crate::ssa_passes::run_with_opts(&mut ssa, level, strict_aliasing);
+                }
                 *f.body.as_mut().unwrap() = crate::ssa::rebuild_block(&ssa);
                 modified = true;
             }

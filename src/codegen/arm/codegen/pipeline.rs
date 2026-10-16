@@ -30,6 +30,7 @@ impl ArmCodegen {
             func_sizes: HashMap::new(),
             labels: HashMap::new(),
             locals: HashMap::new(),
+            param_gp_spills: Vec::new(),
             global_rodata: HashMap::new(),
             string_pool: HashMap::new(),
             sym_index: HashMap::new(),
@@ -52,6 +53,7 @@ impl ArmCodegen {
             start_call_pos: None,
             is_current_func_variadic: false,
             va_save_base_off: 0,
+            vararg_buf_off: 0,
             va_gp_offs: 0,
             va_flt_offs: 0,
             float_pool: HashMap::new(),
@@ -166,6 +168,11 @@ impl ArmCodegen {
         } else {
             self.compile_exec(module, prog);
         }
+        // 解析所有 BL 调用点 (emit_bl 只记录了 pending, 从不落地):
+        //   - 目标在本模块有定义 (labels 命中) → 段内直接 patch BL 偏移;
+        //   - 外部符号 (libc __divsi3 / printf …) → 改写为 addend-0 占位
+        //     (imm24=0xFFFFFE) 并追加 R_ARM_CALL 重定位, 交链接器解析。
+        self.resolve_pending_bl_calls();
         // __attribute__((alias)): 创建函数别名符号
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
@@ -278,6 +285,33 @@ impl ArmCodegen {
                     BranchKind::Beq => self.patch_beq(at, target),
                     BranchKind::B => self.patch_b(at, target),
                 }
+            }
+        }
+    }
+
+    /// 解析 `emit_bl` 留下的所有 BL 调用占位。
+    /// 必须在本模块所有函数体生成完毕、`self.labels` 收录了全部函数入口地址
+    /// 之后调用, 否则本模块前向调用的目标地址尚未确定。
+    pub(crate) fn resolve_pending_bl_calls(&mut self) {
+        let pending: Vec<_> = self.pending_bl_calls.drain(..).collect();
+        for (at, name) in pending {
+            if let Some(&target) = self.labels.get(&name) {
+                // 本模块定义的函数: 段内直接写回 BL 偏移。
+                self.patch_bl(at, target);
+            } else if self.relocatable {
+                // 外部函数: 写成 addend-0 占位 (BL→自身) + R_ARM_CALL 重定位,
+                // 与 gcc/binutils 的隐式 addend 约定一致 (imm24=0xFFFFFE)。
+                self.code[at as usize..at as usize + 4]
+                    .copy_from_slice(&0xEBFFFFFEu32.to_le_bytes());
+                let sym = self.ensure_sym(&name);
+                self.relocations.push(elf::ElfRela {
+                    offset: at,
+                    sym_index: sym,
+                    rel_type: elf::R_ARM_CALL,
+                    addend: 0,
+                });
+            } else {
+                // 非可重定位 (内部 exe) 且目标未知: 保持占位, 无从解析。
             }
         }
     }

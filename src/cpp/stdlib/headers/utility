@@ -1,3 +1,4 @@
+#pragma once
 // <utility> - dcc++ C++ 标准库
 // pair / move / forward / swap / declval / integer_sequence.
 //
@@ -8,6 +9,11 @@
 //   - swap: 交换两个值.
 //   - declval<T>: 返回 T&& (仅用于 decltype 上下文).
 //   - integer_sequence / index_sequence (C++14).
+//
+// D183-1 (自包含): `dccpp_swap_bytes(size_t)` 与 index_sequence 的
+// `size_t... Ints` 都需要 `size_t`.
+
+#include "cstddef"
 
 extern "C" {
     struct dccpp_pair {

@@ -37,14 +37,15 @@ pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// native 能力矩阵认可的普通类 TU：`off` 必须走 legacy，`on`/默认必须走 native。
+/// native 能力矩阵认可的普通类 TU：`on`/默认必须走 native 并成功；`off` 请求的
+/// legacy 后端已在 Step 2 (D1) 删除，必须硬报 E0505。
 pub(crate) const PLAIN_CLASS: &str = r#"
 struct P { int x; int get() const { return x; } };
 int main() { P p; p.x = 3; return p.get(); }
 "#;
 
-/// native 的 lowering 会拒绝、而能力矩阵不会预先拦下的写法 (闭包)。
-/// `on` 必须报错, `auto` 必须回落并说出原因。
+/// native 的 lowering 会拒绝的写法 (闭包)。
+/// `on` 与 `auto` 都必须报 E0500 —— Step 2 之后没有 legacy 可回落。
 pub(crate) const NATIVE_REJECTED: &str = r#"
 int main() { auto f = [](int x) { return x; }; return f(1); }
 "#;

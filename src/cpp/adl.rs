@@ -39,9 +39,14 @@ impl AdlResult {
 pub fn collect_adl_namespaces_for_type(ty: &CxxType) -> Vec<String> {
     match ty {
         // Fundamental types have no namespace
-        CxxType::Void | CxxType::Bool | CxxType::Integer { .. } | CxxType::Float { .. } => {
-            Vec::new()
-        },
+        // `Ellipsis` = 形参表里的 `...`, 既不是类型也不是名字, 无命名空间
+        CxxType::Void
+        | CxxType::Bool
+        | CxxType::Integer { .. }
+        | CxxType::Float { .. }
+        | CxxType::Complex(_)
+        | CxxType::Wchar
+        | CxxType::Ellipsis => Vec::new(),
 
         // Class type - extract its namespace
         CxxType::Class(class_id) => extract_class_namespace(*class_id),
@@ -61,9 +66,9 @@ pub fn collect_adl_namespaces_for_type(ty: &CxxType) -> Vec<String> {
         },
 
         // Pointer/Reference/Array - recurse into inner type
-        CxxType::Pointer(inner)
-        | CxxType::LValueRef(inner)
-        | CxxType::RValueRef(inner)
+        CxxType::Pointer { to: inner, .. }
+        | CxxType::LValueRef { to: inner, .. }
+        | CxxType::RValueRef { to: inner, .. }
         | CxxType::Array(inner, _) => collect_adl_namespaces_for_type(inner),
 
         // Alias and complex types - skip for now
@@ -114,7 +119,7 @@ mod tests {
 
     #[test]
     fn test_pointer_recurse() {
-        let int_ptr = CxxType::Pointer(Box::new(CxxType::Integer {
+        let int_ptr = CxxType::ptr(Box::new(CxxType::Integer {
             bits: 32,
             signed: true,
         }));

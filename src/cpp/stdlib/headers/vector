@@ -1,5 +1,10 @@
+#pragma once
 // <vector> - dcc++ C++ 标准库
 // std::vector<T> — 类模板, 单态化由 M26 模板引擎完成
+//
+// D183-1 (自包含): 本头的 extern "C" 块与 vector<T> 的各成员都用 `size_t`.
+
+#include "cstddef"
 
 extern "C" {
     struct dccpp_vector;
@@ -61,6 +66,15 @@ namespace std {
         void pop_back() { dccpp_vector_pop_back(p_); }
 
         T* data() { return (T*)dccpp_vector_at(p_, 0); }
+
+        // [iterator.range] / [container.requirements.general]: 序列容器必须提供
+        // begin()/end() 成员 —— range-based for 的成员优先路径 ([stmt.for]/1) 就靠它们,
+        // 缺了它们 `for (auto x : v)` 会退到自由函数 begin(v) 而报 `undeclared identifier: begin`
+        // (实测 161/725 个 GCC 构建集 TU 用 range-for)。迭代器就是元素指针 (连续容器)。
+        T* begin() { return (T*)dccpp_vector_at(p_, 0); }
+        T* end() { return (T*)dccpp_vector_at(p_, size()); }
+        const T* begin() const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, 0); }
+        const T* end() const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, size()); }
 
     private:
         dccpp_vector* p_;

@@ -51,11 +51,11 @@
 #               cpp_std20_exit_code_cross_check, gxx_native_cpp_exit_code,
 #               lower_both, run_host_link_and_run, run_host_link_and_run_with,
 #               host_link_objects_and_run, host_link_cpp_object_and_run,
-#               gxx_truth, dcc_result, check_one, check_group
+#               gxx_truth, dcc_result, check_one, check_group, dcc_runtime_obj
 #   sanitize    带 -fsanitize=（UBSan/ASan）运行，或断言「运行时必须失败」
 #               run_sanitized_binary, assert_runtime_fails_with, assert_exit_code
 #   aux         只做路径/字符串/门控准备，不贡献判据
-#               tool_exists, host_cc_available, gcc_src_tree_or_skip,
+#               tool_exists, gcc_src_tree_or_skip,
 #               fixtures_dir, fixtures, temp_dir, write_src, dcc_cmd, dcc,
 #               profile_src, offload_fixture, pgo_runtime_template, snap_path,
 #               normalize_stderr, strip_ansi, utf8_char_len, fold_temp_root,
@@ -184,7 +184,20 @@ trap 'rm -rf "$WORK"' EXIT
 # ---------------------------------------------------------------------------
 # 判据表（与文件头注释逐条对应；label 只允许 run/compile/cross-check/sanitize/aux）
 # ---------------------------------------------------------------------------
+# Step 0 报告与 D5 符号差距度量的本地助手 (方案 cpp_native_gcc_convergence_plan
+# §3 Step 0 / §0.3 D5)。判据取 report-only: 它们只产清单不做字节断言 ——
+# D5 的符号差距现在是"必须被看见"而非"必须为零", 主路径还没切真 Itanium。
+# 标签只能取生成器允许的 run|compile|cross-check|sanitize|aux 五种。
 CRIT_TABLE='
+repo aux
+repo_root aux
+fake_bin_with_mtime aux
+report_text aux
+defined_symbols cross-check
+dcc_bin aux
+fixtures aux
+text aux
+run run
 run_exe run
 run_compile_and_run run
 run_compile_and_run_flags run
@@ -240,13 +253,13 @@ run_sanitized_binary sanitize
 assert_runtime_fails_with sanitize
 assert_exit_code sanitize
 tool_exists aux
-host_cc_available aux
 gcc_src_tree_or_skip aux
 fixtures_dir aux
 fixtures aux
 temp_dir aux
 write_src aux
 dcc_cmd aux
+dcc_runtime_obj aux
 dcc aux
 profile_src aux
 offload_fixture aux

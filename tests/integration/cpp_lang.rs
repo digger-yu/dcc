@@ -683,21 +683,33 @@ fn cpp_sfinae_smoke() {
 /// 不涉及 mangled 名 / vtable / typeinfo 那些 ABI 差分面 (那由 `fixtures/cpp_abi_*` +
 /// g++ 逐行对照钉), 所以与 `cpp_abi_template/` 不同源、不重复。
 ///
-/// 判据三层 (全部实测):
+/// 判据 (Step 2 / B5 收尾后的真实事实, 全部实测):
 ///   1. [正] `g++ -std=c++20 -fsyntax-only` 必须接受该夹具 —— 保证它仍是标准 C++ 而不是
 ///      dcc 方言。挂载时发现夹具**自身**缺 `is_floating_point<double>` 偏特化, 于是
 ///      `test_enable_if_float(3.14)` 在 g++ 与 dcc native 里都被 SFINAE 剔成"无可行候选",
 ///      已补齐 (见夹具头部注释)。
 ///   2. [正] `dcc -fsyntax-only` 必须接受 —— parser/sema 认 M40 全部惯用法形态, 包括无名
 ///      可变参数形参 `template<typename...>` 与 `void_t` 检测偏特化。
-///   3. [钉缺口] `dcc --cxx-native=on -c` 必须**失败**, 诊断必须是 E0500
-///      `unsupported opaque declaration` 且点名 `<typename...>` 那一层 (无名可变参数模板
-///      形参的 lowering 未实现); `dcc -c` (auto) 则必须额外露出 E0504 —— 证明 auto 真的
-///      调度过 legacy 回落, 而不是 native 一拒就静默成功。
+///   3. [正] `dcc --cxx-native=on -c` **成功**并产出目标文件。这条以前钉的是 E0500
+///      `unsupported opaque declaration`, 根因不是"无名变参形参没 lowering", 而是
+///      偏特化实参列表的**尖括号配平**: 第 70-71 行
+///      `template<typename T> struct has_value_type<T, void_t<typename T::value_type>>`
+///      里词法器把 `>>` 发成一个 Shr token, 而按 [temp.names]/4 它在此是**两层**
+///      template-id 各自闭合; 旧实现只 `depth -= 1`, 扫描一路跑到文件尾, 整条偏特化
+///      冒泡到顶层容错降级成 Opaque (parser.rs `parse_template_decl` 的 pattern 扫描)。
+///   4. [正] native 产物与 g++ 真值**行为一致**: 夹具 main 把 5 个验证点编成
+///      `return 1..5`, 成功才返回 0 —— dcc 产物 (宿主 g++ 只负责**链接**) 与 g++ 直接
+///      编译的退出码必须逐条相等。
+///   5. [正] `dcc -c` (auto) 与 3 同判据。Step 2 删除了借宿主 cc 的 legacy 回退, 所以
+///      诊断里既不得出现 E0504 (`host-cc failed`) 也不得出现 E0505 (legacy 已删除) ——
+///      auto 接不住时唯一合法的失败是 native 的 E0500。
 ///
-/// 升级路径: native 支持无名可变参数形参 + `void_t` 别名偏特化后, 第 3 条会失败, 届时应
-/// 把本用例改成 `cpp_std20_exit_code_cross_check` —— 夹具 main 把 5 个验证点编成
-/// `return 1..5`, 退出码逐条与 g++ 对照即为完整判据。
+/// 残余缺口 (已登记, 见下面 6b, 归属方案 Step 3+ 的模板实参推导): 偏特化 pattern 里的
+/// **嵌套 template-id** 现在能被语法接住并登记成 `PartialSpec`, 但
+/// `template::pick_partial` 的 pattern 匹配只会处理 精确名 / 非类型字面量 / `T*` /
+/// 形参占位 四类, 递归推导 (`void_t<typename T::value_type>` ↔ `void_t<int>`) 未实现,
+/// 于是检测惯用法的偏特化**选不中**, 静默退回主模板。本用例第 6b 条把这个错值钉成
+/// 事实, 推导落地时它会失败, 届时按注释翻正。
 #[test]
 #[cfg(unix)]
 fn cpp_enhanced_sfinae_void_t_layer() {
@@ -706,7 +718,7 @@ fn cpp_enhanced_sfinae_void_t_layer() {
     let src_path = write_src(&dir, "enhanced_sfinae.cpp", src);
     let obj = dir.join("enhanced_sfinae.o");
 
-    // 1. g++ 真值: 夹具必须是标准 C++20 (无 g++ 时跳过这一条, 不放宽 2/3)。
+    // 1. g++ 真值: 夹具必须是标准 C++20 (无 g++ 时跳过这一条, 不放宽其余判据)。
     if tool_exists("g++") {
         let g = Command::new("g++")
             .args(["-std=c++20", "-fsyntax-only"])
@@ -732,7 +744,7 @@ fn cpp_enhanced_sfinae_void_t_layer() {
         String::from_utf8_lossy(&syn.stderr)
     );
 
-    // 3a. on: 不得静默接受, 必须报出指向无名可变参数形参的 E0500, 且不进 legacy。
+    // 3. on: native 必须真的接住整份 TU (B5 的两条文法 + 偏特化嵌套 template-id 全部落地)。
     let on = dcc_cmd()
         .arg("--cxx-native=on")
         .arg("-c")
@@ -742,14 +754,34 @@ fn cpp_enhanced_sfinae_void_t_layer() {
         .output()
         .expect("run dcc --cxx-native=on");
     let on_err = String::from_utf8_lossy(&on.stderr).to_string();
-    assert!(!on.status.success(), "on 模式静默接住了 void_t 夹具:\n{on_err}");
-    assert!(on_err.contains("E0500"), "on 模式必须报 E0500:\n{on_err}");
     assert!(
-        on_err.contains("unsupported opaque declaration") && on_err.contains("<typename...>"),
-        "E0500 必须点名无名可变参数模板形参 `template<typename...> struct void_t_impl`:\n{on_err}"
+        on.status.success(),
+        "native 后端应接住 void_t/enable_if 全部惯用法, 不得再降级成 Opaque:\n{on_err}"
+    );
+    assert!(
+        !on_err.contains("E0500") && obj.exists(),
+        "native 成功却仍带 E0500, 或没有产出目标文件:\n{on_err}"
     );
 
-    // 3b. auto: native 拒绝后必须真的调度过 legacy, 且两条路径都以硬失败收口。
+    // 4. 行为真值对照: dcc 产物与 g++ 产物退出码逐条一致 (g++ 只参与链接)。
+    if tool_exists("g++") {
+        let dcc_code = host_link_cpp_object_and_run("cpp-enhanced-sfinae", &obj);
+        let gxx_code = gxx_native_cpp_exit_code("cpp-enhanced-sfinae", src);
+        assert!(
+            dcc_code >= 0,
+            "dcc 产物链接/运行异常 ({dcc_code}) (-2=链接失败, -100=无 g++)"
+        );
+        assert_eq!(
+            dcc_code, 0,
+            "夹具 main 的 5 个 SFINAE 验证点 (return 1..5) 必须全部通过"
+        );
+        assert_eq!(
+            gxx_code, dcc_code,
+            "同一夹具 g++ 与 dcc 的退出码必须一致 (g++={gxx_code})"
+        );
+    }
+
+    // 5. auto: Step 2 之后没有借宿主 cc 的回落, auto 与 on 必须同判据同结果。
     let auto = dcc_cmd()
         .arg("-c")
         .arg(&src_path)
@@ -758,14 +790,92 @@ fn cpp_enhanced_sfinae_void_t_layer() {
         .output()
         .expect("run dcc -c (auto)");
     let auto_err = String::from_utf8_lossy(&auto.stderr).to_string();
-    assert!(!auto.status.success(), "auto 不应产出目标文件:\n{auto_err}");
-    assert!(auto_err.contains("E0500"), "auto 侧 native 诊断丢失:\n{auto_err}");
     assert!(
-        auto_err.contains("E0504") && auto_err.contains("C++ legacy backend host-cc failed"),
-        "auto 必须暴露 legacy 回落也被尝试 (E0504):\n{auto_err}"
+        auto.status.success(),
+        "auto 必须与 on 一样由 native 接住该夹具:\n{auto_err}"
+    );
+    assert!(
+        !auto_err.contains("E0504") && !auto_err.contains("E0505"),
+        "借宿主 cc 的 legacy 回退必须已不存在 (E0504/E0505 都不该出现):\n{auto_err}"
     );
 
+    // 6b. 登记残余缺口: 嵌套 template-id 的偏特化 pattern 匹配 (模板实参推导) 未实现,
+    //     `has_value_type<A>` 选不中偏特化 -> 静默退回主模板得 0, g++ 得 1。
+    //     归属方案 Step 3+ (模板实参推导 / 两阶段查找); 不在 parser 层修, 因为
+    //     `pick_partial` 的 pattern 匹配在 template.rs。
+    //     升级路径: 推导落地后本条会失败, 届时把 `detect_code` 的期望改成 1。
+    let detect_src = r#"
+#include <cstdio>
+struct true_type { enum { value = 1 }; };
+struct false_type { enum { value = 0 }; };
+template<typename...> struct void_t_impl { using type = void; };
+template<typename... Ts> using void_t = typename void_t_impl<Ts...>::type;
+template<typename T, typename = void> struct has_value_type : false_type {};
+template<typename T> struct has_value_type<T, void_t<typename T::value_type>> : true_type {};
+struct A { using value_type = int; };
+struct B { };
+int main() {
+    printf("A=%d B=%d\n", (int)has_value_type<A>::value, (int)has_value_type<B>::value);
+    return 0;
+}
+"#;
+    let ddir = temp_dir("void_t-detect-gap");
+    let dsrc = write_src(&ddir, "detect.cpp", detect_src);
+    let dobj = ddir.join("detect.o");
+    let don = dcc_cmd()
+        .arg("--cxx-native=on")
+        .arg("-c")
+        .arg(&dsrc)
+        .arg("-o")
+        .arg(&dobj)
+        .output()
+        .expect("run dcc on detect idiom");
+    let don_err = String::from_utf8_lossy(&don.stderr).to_string();
+    assert!(
+        don.status.success(),
+        "检测惯用法的**语法**必须已被 native 接住 (Step 2/B5 的判据):\n{don_err}"
+    );
+    if tool_exists("g++") {
+        // dcc 产物: 宿主 g++ 只负责**链接** (D1 说的是"编译", 链接沿用现有约定)。
+        let bin = ddir.join("detect_dcc.bin");
+        let link = Command::new("g++")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&dobj)
+            .output()
+            .expect("link dcc object");
+        assert!(
+            link.status.success(),
+            "dcc 产物链接失败: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let dcc_out = String::from_utf8_lossy(&Command::new(&bin).output().expect("run").stdout)
+            .to_string();
+        let g = Command::new("g++")
+            .args(["-std=c++20"])
+            .arg(&dsrc)
+            .arg("-o")
+            .arg(ddir.join("detect_gxx.bin"))
+            .output()
+            .expect("run g++");
+        assert!(g.status.success(), "g++ 应接受检测惯用法");
+        let g_out = Command::new(ddir.join("detect_gxx.bin"))
+            .output()
+            .expect("run g++ ref");
+        let g_text = String::from_utf8_lossy(&g_out.stdout).to_string();
+        assert_eq!(
+            g_text, "A=1 B=0\n",
+            "g++ 真值: 有 value_type 的 A 命中偏特化 (1), 没有的 B 走主模板 (0)"
+        );
+        assert_eq!(
+            dcc_out, "A=0 B=0\n",
+            "已登记缺口 (Step 3+ 模板实参推导): 嵌套 template-id pattern 选不中偏特化, \
+             `has_value_type<A>` 静默退回主模板; 推导落地后请翻正为 \"A=1 B=0\""
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ddir);
 }
 
 /// §7.4-B 判定: `tests/fixtures/cpp/g11_template_templates.cpp` 此前**零引用**, 在此挂载。
@@ -781,9 +891,17 @@ fn cpp_enhanced_sfinae_void_t_layer() {
 ///      `std::vector` + 用户自定义 `Box<T>`, 见夹具头部注释)。
 ///   2. [正] `dcc -fsyntax-only` 必须接受 —— parser 认 TTP 语法 (parser.rs 的
 ///      `lookahead_is_template_template` G11 分支)。
-///   3. [钉缺口] `dcc --cxx-native=on -c` 必须失败且诊断点名 `template<typename> class`,
-///      即 TTP 模板被降级成 Opaque 而 native lowering 拒绝 —— 不许静默接受、不许换成别的
-///      错码; `dcc -c` (auto) 还必须额外露出 E0504 (legacy 回落同样接不住)。
+///   3. [钉缺口] `dcc --cxx-native=on -c` 必须失败且诊断点名模板模板形参 (`Container`),
+///      即 TTP 未能被 lowering 替换 —— 不许静默接受、不许换成别的错码。
+///      (D11 template-id 成员解析修复前: 主模板体里的 `Container<T> data;` 因 ident+`<`
+///      缺分支被整条降级 Opaque, 于是只有偏特化的 opaque 转储 (含源码字面
+///      `template<typename> class`) 露出。修复后该成员被正确解析成依赖型 template-id,
+///      实例化 `Adapter<int, std::vector>` 时 TTP `Container` 无法替换 → 硬错
+///      `unknown class type: __dcc_template_Container_int`, 同样点名 TTP 那层。)
+///   4. [钉 D1 已消除] `dcc -c` (auto) 的失败形态必须**与 on 完全相同**: 只有 native 的
+///      E0500, 不再出现 E0504 (`C++ legacy backend host-cc failed`) / E0505 (legacy 已
+///      删除)。方案 Step 2 的判据是"仓库里不存在 C++ 产物由宿主 cc 生成的代码路径",
+///      这条用例就是把"auto 不会再偷偷叫别的编译器干活"钉在 CLI 上。
 ///
 /// 升级路径: TTP lowering 落地后第 3 条会失败, 届时把本用例升级为链接+运行并断言退出码 0
 /// (夹具 main 成功路径返回 0)。
@@ -830,7 +948,7 @@ fn cpp_g11_template_templates_recognized_not_lowered() {
     let on_err = String::from_utf8_lossy(&on.stderr).to_string();
     assert!(!on.status.success(), "on 模式静默接住了 TTP 夹具:\n{on_err}");
     assert!(
-        on_err.contains("E0500") && on_err.contains("template<typename> class"),
+        on_err.contains("E0500") && on_err.contains("Container"),
         "E0500 必须点名模板模板形参那层 (G11 只完成到 parser 识别):\n{on_err}"
     );
 
@@ -844,8 +962,16 @@ fn cpp_g11_template_templates_recognized_not_lowered() {
     let auto_err = String::from_utf8_lossy(&auto.stderr).to_string();
     assert!(!auto.status.success(), "auto 不应产出目标文件:\n{auto_err}");
     assert!(
-        auto_err.contains("E0504") && auto_err.contains("C++ legacy backend host-cc failed"),
-        "auto 必须暴露 legacy 回落也被尝试 (E0504):\n{auto_err}"
+        auto_err.contains("E0500") && auto_err.contains("Container"),
+        "auto 必须直接露出 native 的 E0500 缺口诊断 (Step 2 后没有别的后端可回落):\n{auto_err}"
+    );
+    assert!(
+        !auto_err.contains("E0504") && !auto_err.contains("host-cc"),
+        "D1 已消除: auto 不得再把 C++ 产物交给宿主 cc 编译 (E0504 必须消失):\n{auto_err}"
+    );
+    assert!(
+        !auto_err.contains("E0505"),
+        "E0505 只属于显式 `--cxx-native=off`, auto 不得触发:\n{auto_err}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1636,6 +1762,74 @@ fn cpp_long_mul_wide_const_gcc_cross_check() {
     cpp_gcc_cross_check("cpp-long-mul-wide-const", src);
 }
 
+/// D60: 函数式类型转换记法 `T(expr)` / 临时量默认初始化 `T()` ([expr.type.conv])。
+/// 单个简单类型说明符关键字紧跟 `(` 时, 标量语义与 C 风格 `(T)expr` **完全同义**,
+/// 解析期直接 desugar 成既有 `CppExpr::Cast` 单一真源, sema/lower/codegen 零改动。
+/// 夹具逐形态 (标量转换/值初始化/符号绕回/整数→浮点 widening) 与 g++ 对照, 并含
+/// typedef 名 (`myint(42)`) / 类名多参构造 (`P(3, 4)`) 反护栏 —— 这些是 Ident 走既有
+/// Call 路径, 证明 D60 分支不误抢、也不把它们改坏。
+#[test]
+#[cfg(unix)]
+fn cpp_functional_cast_gcc_cross_check() {
+    let src = include_str!("../fixtures/cpp/functional_cast.cpp");
+    cpp_gcc_cross_check("cpp-functional-cast", src);
+}
+
+/// D68: 声明级 GNU/C++ **前导属性** ([dcl.attr]/[attr.common]) —— 属性宏放在整条
+/// 声明最前 (先于 `static`/返回类型/函数名), 如 libcpp `errors.cc` 的
+/// `ATTRIBUTE_CPP_PPDIAG(5,0) static bool cpp_diagnostic_at(...)`。此前这类前导属性
+/// 不落在 parse_decl_list / parse_member_decl 的任何分支, 被容错拆成碎片 Opaque,
+/// sema 硬报 `unsupported opaque declaration` (libcpp `errors` TU 首错)。修复在两条
+/// 声明起点各跳过一次「真正的属性形态」(仅 `[[` 或 `__attribute__`/`__attribute` 紧跟
+/// `(`)。夹具逐形态 (两组连续 GNU 前导属性 / 单个 GNU / C++11 `[[...]]` / 类内成员
+/// 前导属性) 与 g++ 对照; 属性是语义 no-op, 逐值真值证明「带前导属性的函数/字段被
+/// 正确解析并正常发射」。
+#[test]
+#[cfg(unix)]
+fn cpp_leading_attributes_gcc_cross_check() {
+    let src = include_str!("../fixtures/cpp/leading_attributes.cpp");
+    cpp_gcc_cross_check("cpp-leading-attributes", src);
+}
+
+/// D69: 带指针 declarator 的 `auto` 类型推导 ([dcl.type.auto.deduct]) —— parser 把
+/// `auto *p = expr;` / `auto **q = expr;` 编码成 `Pointer(..Pointer(Auto)..)` (Auto 是
+/// **叶子**), 而 sema 的 auto 推导臂此前只 match 顶层裸 `MangleType::Auto`, 于是这类形态
+/// 落到 `convert_type`, 递归进指针内层撞上 Auto 叶子 → `unsupported type: Auto` (libcpp
+/// `init.cc` 首错)。修复对「k 层 Pointer 包裹 Auto 叶子」的 declarator 按 [dcl.type.auto.deduct]
+/// 从 init decay 推导。夹具逐形态 (值 auto / 数组 decay 的 `auto *` / 指针初值 /
+/// 取地址 / `auto **` / 指向类的 `auto *`) 与 `g++ -std=c++20` 逐字节对照, 每个推导类型
+/// 都经实际解引用/成员访问参与取值。与既有 `auto_deduction.cpp` (测值 auto) 分工。
+#[test]
+#[cfg(unix)]
+fn cpp_auto_ptr_deduction_gcc_cross_check() {
+    let src = include_str!("../fixtures/cpp/auto_ptr_deduction.cpp");
+    cpp_gcc_cross_check("cpp-auto-ptr-deduction", src);
+}
+
+/// D71: libcpp `identifiers.cc` 首错 —— `table->alloc_node = alloc_node<cpp_hashnode>;`
+/// 把函数模板特化**当函数指针值** (非调用位)。此前 native walker 只在 `Call` 分支单态化
+/// template-id, 值位的 `TemplateIdent` 原样落到 sema 普通标识符查找 → `undeclared template
+/// identifier`。夹具逐形态 (赋给函数指针字段 / 局部函数指针变量 / 作非模板函数实参) 与
+/// `g++ -std=c++20` 逐字节对照, 每个特化经**实际间接调用**参与取值 (确保指向正确特化而非静默错值)。
+#[test]
+#[cfg(unix)]
+fn cpp_template_id_as_value_gcc_cross_check() {
+    let src = include_str!("../fixtures/cpp/template_id_as_value.cpp");
+    cpp_gcc_cross_check("cpp-template-id-as-value", src);
+}
+
+/// D72: libcpp `identifiers.cc:122` 首错 —— `static_assert (offsetof (...) == 0, "..." "..." "...")`
+/// 的消息是跨行多段相邻字符串字面量拼接。此前 `parse_static_assert_decl` 消息位只 `bump()` 单个
+/// StringLit, 撞第二段时 `expect_c_tok(RParen)` 失败 → 整条降级 `Opaque` → sema `unsupported opaque declaration`。
+/// 修复让消息位走 `parse_expr` 复用 `parse_primary` 的相邻字面量拼接真源。夹具只含全为真的断言
+/// (单串护栏 / 单行多段 / 跨行多段 / 带转义拼接), 与 `g++ -std=c++20` 逐字节对照。
+#[test]
+#[cfg(unix)]
+fn cpp_static_assert_concat_message_gcc_cross_check() {
+    let src = include_str!("../fixtures/cpp/static_assert_concat_message.cpp");
+    cpp_gcc_cross_check("cpp-static-assert-concat-message", src);
+}
+
 /// 缺陷 8 (C++ 协程轴): awaiter 槽尺寸限制 ≤8 字节。根因是降级器把帧槽拷进
 /// step 函数的局部量并在副本上调三个协议钩子, 违反 [basic.coro.await] 的
 /// "三钩子同一对象" —— `await_suspend` 对 awaiter 自身字段的写随臂消失。
@@ -1853,7 +2047,10 @@ fn test_variadic_template_declaration() {
     // 创建一个简单 class 作为模板体
     let class_decl = CppDecl::Class(empty_class("Tuple", true));
 
-    let targs = TemplateArgs { params };
+    let targs = TemplateArgs {
+        params,
+        fn_param_defaults: Vec::new(),
+    };
     registry.register(&targs, &None, &class_decl);
 
     // 注册本身必须真正生效: 变参模板名要能在注册表里查到, 且标记为 pack
@@ -1881,7 +2078,10 @@ fn test_instantiate_variadic_tuple() {
 
     let class_decl = CppDecl::Class(empty_class("Tuple", true));
 
-    let targs = TemplateArgs { params };
+    let targs = TemplateArgs {
+        params,
+        fn_param_defaults: Vec::new(),
+    };
     registry.register(&targs, &None, &class_decl);
 
     // 实例化：Tuple<int, double, char> —— 单个 pack 形参吃掉全部实参
@@ -1955,7 +2155,10 @@ fn test_regular_template_still_works() {
 
     let class_decl = CppDecl::Class(empty_class("Box", true));
 
-    let targs = TemplateArgs { params };
+    let targs = TemplateArgs {
+        params,
+        fn_param_defaults: Vec::new(),
+    };
     registry.register(&targs, &None, &class_decl);
 
     // Instantiate with single type
@@ -2065,5 +2268,58 @@ fn test_parse_class_template_records_member_access() {
         Some(Access::Public),
         "`public:` member must be recorded, got {:?}",
         class_decl.member_access
+    );
+}
+
+/// 按扩展名判定输入语言: GCC 认定的全部 C++ 后缀都必须走 C++ 前端。
+/// 由真实 libcpp 语料对拍逼出: `.ii`(已预处理 C++)/`.C`/`.cp`/`.c++`
+/// 历史上落在判形集合外被当 C 处理, 于是 `decltype(...)` 在声明处
+/// 报 E0003「expected type」。这里用一段仅 C++ 合法的最小构造做后缀回归。
+#[test]
+fn cxx_input_language_by_extension_matrix() {
+    let src = "typedef decltype(nullptr) nt;\nint main(){ return 0; }\n";
+    for ext in ["cpp", "cc", "cxx", "CPP", "CXX", "c++", "C", "cp", "ii"] {
+        let dir = std::env::temp_dir();
+        let sp = dir.join(format!("dcc-cxx-ext-{}-{}", ext, std::process::id()));
+        let sp = sp.with_extension(ext);
+        fs::write(&sp, src).expect("write cxx source");
+        let mut obj = sp.clone();
+        obj.set_extension("o");
+        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-c", "-o"])
+            .arg(&obj)
+            .arg(&sp)
+            .output()
+            .expect("run dcc");
+        let _ = fs::remove_file(&sp);
+        let _ = fs::remove_file(&obj);
+        assert!(
+            out.status.success(),
+            "extension .{ext} must compile as C++ (decltype accepted), stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// 反向护栏: `.c` 仍属 C 前端, 不得接受 C++ 专属的 `decltype` 类型说明符。
+#[test]
+fn c_extension_still_rejects_cxx_only_decltype() {
+    let src = "typedef decltype(nullptr) nt;\nint main(){ return 0; }\n";
+    let dir = std::env::temp_dir();
+    let sp = dir.join(format!("dcc-c-ext-reject-{}.c", std::process::id()));
+    fs::write(&sp, src).expect("write c source");
+    let mut obj = sp.clone();
+    obj.set_extension("o");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-c", "-o"])
+        .arg(&obj)
+        .arg(&sp)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(&sp);
+    let _ = fs::remove_file(&obj);
+    assert!(
+        !out.status.success(),
+        "extension .c must NOT accept C++ decltype type-specifier"
     );
 }

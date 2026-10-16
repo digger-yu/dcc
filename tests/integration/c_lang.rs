@@ -168,6 +168,100 @@ int main(void) {
     assert_eq!(rc, 0, "indirect call assignment failed (rc={rc})");
 }
 
+/// §0.3 D80: 下标 / 解引用 / arrow 成员的基数要的是「那个指针表达式的值」，
+/// 而不是「那个 lvalue 所在的地址」。夹具自校验（28 条 expect 全部来自 gcc
+/// 直编实测常量），返回不一致的条数，因此与 gcc 直编一样必须是 0。
+/// 改前 `(*gpp)[i]` 一族读侧静默错值、写侧偏移落在存放指针的位置上。
+#[test]
+#[cfg(unix)]
+fn index_deref_base_uses_value_not_address() {
+    let src = include_str!("../fixtures/c/d80_index_deref_base_value_vs_address.c");
+    let (out, exe) = run_compile_and_run("d80-index-deref-base", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "D80 index/deref base compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "D80 index/deref base value-vs-address failed (rc={rc})");
+}
+
+/// §0.3 D135: >8 字节聚合按值返回 (Integer-class `rax:rdx`) 的**返回端形态分发**。
+/// 夹具自校验 (12 条 expect 全部来自 gcc 直编实测常量), 返回不一致的条数, 因此与
+/// gcc 直编一样必须是 0。改前三条独立破口都是静默错值: no-op `Cast` 包装绕过正确臂
+/// (`cast_ident`/`cast_deref`/`cast_member`)、初始化器硬编码 `-frame_size + 8` 槽
+/// (`compound`/`cast_compound`)、catch-all 只认 VaArg 而把缓冲区地址当数据
+/// (`stmtexpr`/`assign`/`cast_stmtexpr`)。返回端的剥壳口径 `ecl` 与
+/// `rvalue_is_buffer_addr` / `agg_retval_src_is_init_form` 三个单一真源, 任一中和
+/// 都会让本夹具翻红 (负向探针已实测)。
+#[test]
+#[cfg(unix)]
+fn aggregate_return_delivery_routes_by_stripped_shape() {
+    let src = include_str!("../fixtures/c/d135_agg_return_delivery.c");
+    let (out, exe) = run_compile_and_run("d135-agg-return-delivery", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "D135 aggregate return delivery compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "D135 aggregate return delivery failed (rc={rc})");
+}
+
+/// §0.3 D136: 尺寸 ∉ {1,2,4,8} 的聚合被**整体赋值**时的存储宽度分发, 以及
+/// 「取源 / 结果值交付」两条轴在各站点上的归一。夹具十二组自校验 (① Deref ② Index
+/// ③ 值语境与链式 ④ CompoundLit ⑤ 副作用单次求值 ⑥ Member 与具名局部锚点
+/// ⑦ 内存返回作源 ⑧ 寄存器返回 >8 作源 ⑨ Member 形的结果值交付 (f9 返工)
+/// ⑩ 非零奇步长 Index ⑪ 跨求值顺序 / 暂存落槽 / callee 解析 (f10 返工:
+/// 目标地址的求值表达式含调用、非 lvalue 源自写暂存区踩邻居、函数指针变量
+/// 被当链接期符号发 `call`) ⑫ 同类型 `Cast` 包复合字面量的左值形 (f11 返工:
+/// CL 轴的剥壳口径收进真源之前, Ident / Index / Deref / 通用回退 四臂把临时槽
+/// 地址当数据写), 观察点全部是 `gcc -std=gnu11 -O0` 直编实测常量, 所以这里
+/// 同时要求 **stdout 逐字节与 gcc 一致** (奇尺寸的历史失效形态是越界写坏内存,
+/// 只断言 dcc 自己 rc=0 拦不住「内部一致但与世不符」) 且退出码 0 (= FAILS 计数)。
+#[test]
+#[cfg(unix)]
+fn aggregate_assign_store_width_and_delivery_axes_agree() {
+    let src = include_str!("../fixtures/c/d136_agg_store_width.c");
+    let code = run_gcc_cross_check("d136-agg-store-width", src);
+    assert_eq!(code, 0, "D136 aggregate assign store width failed (rc={code})");
+}
+
+/// §0.3 D152: **返回端** 「尺寸 <=8 的聚合以值交付」的形态分类必须问单一真源
+/// `agg_retval_src_is_init_form` (内部先剥 no-op `Cast`)。旧写法在同一文件里留了
+/// 一份**不剥壳**的 `matches!(e, CompoundLit | InitList)`, 于是
+/// `return (struct S)(struct S){…}` 判假、不发那步「从 rax 地址回读值」的
+/// `mov (%rax),%eax`, callee 把复合字面量临时槽的**栈地址**当返回值交出 (rc=0、
+/// 0 警告)。夹具 41 条观察全部是 `gcc -O0 -std=gnu2x` 直编实测常量: gcc 侧 0 红,
+/// 返工前件 **22 条 FAIL (rc=22)**, 修法后 0 红且 stdout 与 gcc 逐字节相同。
+/// 尺寸轴上 12 字节的 `a12_{direct,wrapped}` 是 **>8 侧 (D135 已修) 不得扰动**
+/// 的守卫形; 形态轴上 `*_direct` / `*_ident` 是历史即正确的对照。
+#[test]
+#[cfg(unix)]
+fn small_aggregate_return_delivery_strips_noop_cast() {
+    let src = include_str!("../fixtures/c/d152_ret_small_agg_stripped_shape.c");
+    let code = run_gcc_cross_check("d152-ret-small-agg-stripped-shape", src);
+    assert_eq!(code, 0, "D152 small aggregate return delivery failed (rc={code})");
+}
+
+/// §0.3 D154: **块作用域**声明的聚合变量用复合字面量初始化时, 「这次初始化是否必须
+/// 整块拷贝」必须问单一真源 `agg_assign_is_whole_copy`。后端为函数体顶层声明与内层块
+/// 声明写了**两条**发射路径, 只有前者有复合字面量条款; `gen_block_item` 历史上自写
+/// `ty.size() > 8` 阈值且**完全没有** CL 条款, 于是 `sizeof(S) <= 8` 的 struct/union 在
+/// 内层块里 `struct S v = (struct S){…}` 落回标量 store 阶梯, 把 CL 临时槽的**栈地址**
+/// 当数据存入变量 (ccrc=0、0 警告、runrc=0, 读数随 ASLR 变)。夹具 ①-⑪ 组共 75 处观察点
+/// (循环体内那 2 处在三次迭代中各再跑一次, 运行期共 79 次比较), want 全部取自
+/// `gcc -O0 -std=gnu2x -Wall -Wextra` 直编实测 (gcc 侧 FAILS=0), 返工前件
+/// **59 条 FAIL (rc=59)**, 修法后 0 条且 stdout 与 gcc **逐字节相同** —— 失效形态是交出
+/// 地址字节, 只断言 dcc 自身 rc 拦不住。⑪ 组钉的是本站修法的另一半增益: 内层块 × 奇尺寸 ×
+/// **成员访问源** (`hs.m` / `p->m`), 七形在返工前件为栈残值、修法后与 gcc 逐字相同; 同形
+/// 搬到**函数体顶层**实测仍坏 (已单独登记 §0.3 D157, 不并入本站)。③ 组的 12/24 字节与
+/// ⑩ 组的顶层裸形是**修前修后都必须绿**的守卫形 (顶层**裹壳**形是 D150, 按单站单根因
+/// 纪律不放进本夹具)。
+#[test]
+#[cfg(unix)]
+fn block_scope_decl_init_by_compound_lit_copies_whole() {
+    let src = include_str!("../fixtures/c/d154_block_decl_init_compound_lit.c");
+    let code = run_gcc_cross_check("d154-block-decl-init-compound-lit", src);
+    assert_eq!(code, 0, "D154 block-scope decl init by compound literal failed (rc={code})");
+}
+
 #[test]
 fn function_typedef_parses() {
     let dir = std::env::temp_dir();

@@ -1,5 +1,11 @@
+#pragma once
 // <algorithm> - dcc++ C++ 标准库
 // 排序 / 查找 / 计数 / min / max
+//
+// D183-1 (自包含): 本头用 `::size_t`/`std::size_t`, 必须自己拉进 <cstddef>
+// (引号形式让替身头之间的包含落在替身层自己这份文件上, 见 <cstring> 的同条注释).
+
+#include "cstddef"
 
 extern "C" {
     void dccpp_sort(void* base, size_t n, size_t esz, void* cmp);

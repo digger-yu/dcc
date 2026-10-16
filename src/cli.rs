@@ -1411,6 +1411,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut mcpu: Option<String> = None;
     let mut arm_instruction_mode = ArmInstructionMode::default();
     let mut float_abi = FloatAbi::default();
+    // 用户是否显式给了 -mfloat-abi=; 未给时据 --target triple 派生 (gnueabihf → hard)。
+    let mut float_abi_explicit = false;
+    // 记录 --target 原始文本: TargetTriple.abi 把 gnueabihf/gnueabi 都归入 Gnu,
+    // 丢失 hf 信息, 故在此单独保留原始串以便派生硬浮点。
+    let mut target_raw: Option<String> = None;
     let mut fast_math = false;
     let mut fp_contract_mode = FpContractMode::Default;
     let mut profile_parse = false;
@@ -2183,15 +2188,16 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             "--target" => {
                 i += 1;
-                target = TargetTriple::parse(
-                    args.get(i)
-                        .ok_or_else(|| CliError::new("missing arg after --target"))?,
-                )
-                .map_err(|e| CliError::new(&e))?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after --target"))?;
+                target = TargetTriple::parse(raw).map_err(|e| CliError::new(&e))?;
+                target_raw = Some(raw.clone());
             }
             a if a.starts_with("--target=") => {
-                target =
-                    TargetTriple::parse(&a["--target=".len()..]).map_err(|e| CliError::new(&e))?;
+                let raw = &a["--target=".len()..];
+                target = TargetTriple::parse(raw).map_err(|e| CliError::new(&e))?;
+                target_raw = Some(raw.to_string());
             }
             "-std=c89" => std = StdMode::C89,
             "-std=c90" => std = StdMode::C89, // c90 = c89 别名
@@ -2566,6 +2572,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                         )));
                     }
                 };
+                float_abi_explicit = true;
             }
             // GCC 警告/诊断类选项 - 接受但忽略
             "-pedantic"
@@ -2851,7 +2858,18 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
         i += 1;
     }
 
-    // -flto 默认开启 per-function section，便于链接期 --gc-sections
+    // 据 --target triple 派生硬浮点: gnueabihf / *-eabihf 隐含 -mfloat-abi=hard,
+    // 与 GCC 行为一致 (用户未显式给 -mfloat-abi= 时)。TargetTriple.abi 不区分
+    // gnueabi/gnueabihf (都归 Gnu), 故用原始 triple 文本判定。
+    if !float_abi_explicit {
+        if let Some(ref raw) = target_raw {
+            let tail = raw.rsplit('-').next().unwrap_or("");
+            if tail == "gnueabihf" || tail == "eabihf" {
+                float_abi = FloatAbi::Hard;
+            }
+        }
+    }
+
     if lto_enabled && !no_function_sections {
         function_sections = true;
     }

@@ -1,5 +1,11 @@
+#pragma once
 // <string> - dcc++ C++ 标准库
 // std::string (无模板, 包装 dccpp_string C 运行时)
+//
+// D183-1 (自包含): 本头的 extern "C" 块与 string::size()/at()/operator+= 都用
+// `size_t`.
+
+#include "cstddef"
 
 extern "C" {
     struct dccpp_string;

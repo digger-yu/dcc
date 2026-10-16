@@ -11,6 +11,13 @@ impl Riscv64Codegen {
         self.emit(&insn.to_le_bytes());
     }
 
+    /// FLW rd, offset(rs1): I 格式, 32-bit 浮点加载 (F 扩展)
+    pub(crate) fn emit_flw(&mut self, rd: u8, rs1: u8, off: i32) {
+        let imm = off as u32 & 0xfff;
+        let insn = imm << 20 | (rs1 as u32) << 15 | 0b010 << 12 | (rd as u32) << 7 | 0x07;
+        self.emit(&insn.to_le_bytes());
+    }
+
     /// FSD rs2, offset(rs1): S 格式, 64-bit 浮点存储 (D 扩展)
     pub(crate) fn emit_fsd(&mut self, rs2: u8, rs1: u8, off: i32) {
         let imm = off as u32;

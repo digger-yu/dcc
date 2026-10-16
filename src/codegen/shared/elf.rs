@@ -58,6 +58,15 @@ pub const SHT_INIT_ARRAY: u32 = 14;
 pub const SHT_FINI_ARRAY: u32 = 15;
 pub const SHT_PREINIT_ARRAY: u32 = 16;
 pub const SHT_GROUP: u32 = 17;
+/// 目标相关属性段 (build attributes)。取值来自各自 psABI, 不是 gABI 通用值:
+/// ld 靠它们做 target specific data 合并, 缺段/字段不符会直接
+/// "failed to merge target specific data"。
+/// 两个 arch 恰好共用同一个类型号 0x70000003 (binutils include/elf/arm.h 的
+/// SHT_ARM_ATTRIBUTES 与 include/elf/riscv-attribute.h 的 SHT_RISCV_ATTRIBUTE),
+/// 区分靠 e_machine; 写成别的值会让 ld 把该段当未知段, ARM 侧还会连带报
+/// "relocations in generic ELF (EM: 40)" 而整体拒收这个 .o。
+pub const SHT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
+pub const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
 
 // 节标志
 pub const SHF_ALLOC: u32 = 2;

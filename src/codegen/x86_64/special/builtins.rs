@@ -1334,7 +1334,14 @@ impl Codegen {
                 true
             },
             // __builtin_va_start(ap, last): 初始化 SysV va_list 结构
-            "__builtin_va_start" => {
+            // C23 的 `va_start(ap)` 允许省略最后一个参数, glibc/GCC 的
+            // `<stdarg.h>` 因此把它展开成**另一个内建名**
+            // (`#define va_start(...) __builtin_c23_va_start(__VA_ARGS__)`)。
+            // 它与传统 `__builtin_va_start` 是同一个操作 (第二个实参在 SysV 下
+            // 只用于诊断, 不参与取参), 所以共用一条拦截分支; 少了它就会
+            // `E0018 unsupported __builtin_ function`, 连带任何含 <stdarg.h>
+            // 的 C TU 全部编译失败。
+            "__builtin_va_start" | "__builtin_c23_va_start" => {
                 if !args.is_empty() {
                     if let Expr::Ident { name, .. } = &args[0] {
                         if matches!(args[0].ty(), Type::Array(_, _)) {
@@ -3204,7 +3211,11 @@ impl Codegen {
             },
             // __builtin_fabs / fabsf / fabsl: 浮点绝对值
             // 清除符号位: AND with abs_mask
-            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl" => {
+            // D166: 一并接 `__builtin_fabsf128` —— 作用于 `__float128`。sema 把
+            // `__float128` 按 `long double`(bits:80) 建模、后端无真 128 位浮点运算
+            // (见 `cpp::sema::extended_float_bits`), 故与 `__builtin_fabsl` 同一近似档
+            // 消费(清低 64 位 lane 的符号位), 至少保证不降级成链接期 undefined symbol。
+            "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl" | "__builtin_fabsf128" => {
                 if args.is_empty() {
                     self.mov_imm(dst, 0);
                     return true;

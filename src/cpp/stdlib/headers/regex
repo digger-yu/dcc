@@ -1,3 +1,4 @@
+#pragma once
 // <regex> - Empty class only, no fields, no methods
 // This is a smoke test only - no actual regex functionality
 

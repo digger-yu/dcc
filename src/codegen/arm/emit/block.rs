@@ -9,6 +9,12 @@ use crate::codegen::arm::codegen::BranchKind;
 
 impl ArmCodegen {
     pub(crate) fn gen_block_item(&mut self, item: &BlockItem, _ir: &TypedStmt) {
+        self.gen_item(item);
+    }
+
+    /// 生成一个 BlockItem (语句或变量声明)。Stmt::Block / Switch case 体内
+    /// 也复用此方法, 以保证嵌套作用域里的 `Decl::Var` 不被丢弃。
+    pub(crate) fn gen_item(&mut self, item: &BlockItem) {
         match item {
             BlockItem::Stmt(s) => self.gen_stmt(s),
             BlockItem::Decl(Decl::Var(v)) => {
@@ -99,9 +105,7 @@ impl ArmCodegen {
             },
             Stmt::Block { b, .. } => {
                 for item in &b.items {
-                    if let BlockItem::Stmt(s) = item {
-                        self.gen_stmt(s);
-                    }
+                    self.gen_item(item);
                 }
             },
             Stmt::Do { body, cond, .. } => {
@@ -165,9 +169,7 @@ impl ArmCodegen {
                 for (lbl, case) in &case_labels {
                     self.set_label(lbl);
                     for item in &case.body.items {
-                        if let BlockItem::Stmt(s) = item {
-                            self.gen_stmt(s);
-                        }
+                        self.gen_item(item);
                     }
                 }
                 self.set_label(&lbl_end);

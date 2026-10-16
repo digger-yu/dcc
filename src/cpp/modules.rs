@@ -482,9 +482,20 @@ pub fn ty_to_c(ty: &MangleType) -> String {
         MangleType::Double => "double".to_string(),
         MangleType::LongDouble => "long double".to_string(),
         MangleType::Ellipsis => "...".to_string(),
-        MangleType::Pointer(inner) => format!("{}*", ty_to_c(inner)),
-        MangleType::Reference(inner) => format!("{}&", ty_to_c(inner)),
+        MangleType::Pointer { to: inner, .. } => format!("{}*", ty_to_c(inner)),
+        MangleType::Reference { to: inner, .. } => format!("{}&", ty_to_c(inner)),
         MangleType::Array(inner, n) => format!("{}[{}]", ty_to_c(inner), n),
+        // 边界尚未求值: `Dep` 是依赖边界 (形参名), `Deferred` 是 parser 折不动的显式
+        // 边界 ([dcl.array]/5) —— 两者都照抄**源码原文**, 由 C 宿主/后端自己求值。
+        // 原文取不到时退回结构化转写, 绝不输出空的 `[]` (那会让长度被初值悄悄推出)。
+        MangleType::ArrayDyn(inner, sz) => {
+            let text = sz.text();
+            if text.is_empty() {
+                format!("{}[/*unresolved bound*/]", ty_to_c(inner))
+            } else {
+                format!("{}[{}]", ty_to_c(inner), text)
+            }
+        },
         MangleType::Class(n) => {
             if n.starts_with("struct ") || n.starts_with("union ") || n.starts_with("enum ") {
                 n.clone()
@@ -507,10 +518,10 @@ pub fn c_to_ty(text: &str) -> Option<MangleType> {
         return None;
     }
     if let Some(inner) = t.strip_suffix('*') {
-        return Some(MangleType::Pointer(Box::new(c_to_ty(inner)?)));
+        return Some(MangleType::ptr(Box::new(c_to_ty(inner)?)));
     }
     if let Some(inner) = t.strip_suffix('&') {
-        return Some(MangleType::Reference(Box::new(c_to_ty(inner)?)));
+        return Some(MangleType::lref(Box::new(c_to_ty(inner)?)));
     }
     if let Some(open) = t.rfind('[') {
         if t.ends_with(']') {
@@ -1109,7 +1120,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
             } => {
                 let class = qual(class);
                 let ptys: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
-                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
                 let mut all = vec![("this".to_string(), this)];
                 all.extend(params.iter().cloned());
                 let alltys: Vec<MangleType> = all.iter().map(|(_, t)| t.clone()).collect();
@@ -1133,7 +1144,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
                 class, is_virtual, ..
             } => {
                 let class = qual(class);
-                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
                 let n = NestedName::from_dotted(vec![class.clone()]);
                 let mg = mangle_dtor(&n, 1);
                 members.push(BmfExport {
@@ -1163,7 +1174,7 @@ fn class_exports(c: &ClassDecl, vidx: &VirtualIndex) -> Vec<BmfExport> {
                 let ptys: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
                 // 成员函数签名首参为 this 指针 (与 legacy Lower 一致); 导入端
                 // 重建声明时剔除, 由后端隐式补齐
-                let this = MangleType::Pointer(Box::new(MangleType::Class(class.clone())));
+                let this = MangleType::ptr(Box::new(MangleType::Class(class.clone())));
                 let mut all: Vec<MangleType> = vec![this];
                 all.extend(ptys.iter().cloned());
                 let n = NestedName::from_dotted(vec![class.clone(), name.clone()]);
@@ -1449,6 +1460,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_const: false,
                         is_static: false,
                         init: None,
+                        bit_width: None,
                     });
                 }
             },
@@ -1467,7 +1479,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                     let mut tys = info.params.clone();
                     // 签名首参是 this 指针, 成员声明里由后端隐式补齐
                     if matches!(&tys.first(),
-                        Some(MangleType::Pointer(inner))
+                        Some(MangleType::Pointer { to: inner, .. })
                         if matches!(inner.as_ref(), MangleType::Class(c) if *c == class))
                     {
                         tys.remove(0);
@@ -1488,6 +1500,11 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_virtual: false,
                                 is_explicit: false,
                                 is_noexcept: false,
+                                // D-LINKAGE: BMF 表项 (`.dccbm` 文本) 不携带存储期/
+                                // 链接性说明符, 这里按「外部链接的纯声明」重建;
+                                // 定义在实现单元里。缺这一位的后果是 imported inline
+                                // 函数被当强符号 —— 与 modules 一起登记, 不在本路径处理。
+                                is_inline: false,
                             },
                         ),
                         "dtor" => (
@@ -1497,6 +1514,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 body: decl_body(),
                                 is_virtual: info.is_virtual,
                                 is_noexcept: false,
+                                is_inline: false,
                             },
                         ),
                         _ => (
@@ -1515,6 +1533,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_volatile: false,
                                 is_friend: false,
                                 is_static: false,
+                                is_inline: false,
                             },
                         ),
                     };
@@ -1540,6 +1559,9 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         body: decl_body(),
                         is_noexcept: false,
                         trailing_ret_type: None,
+                        // 同上面成员函数臂: BMF 不记录链接性说明符。
+                        is_static: false,
+                        is_inline: false,
                     });
                 }
             },
@@ -2861,13 +2883,21 @@ mod tests {
         let ctor_mangled = plan
             .mangled_name_of("Rect_ctor_complete")
             .expect("ctor 反查应命中");
-        assert!(ctor_mangled.starts_with("_ZN4RectC1"), "ctor mangled 形如 Itanium C1: {}", ctor_mangled);
+        assert!(
+            ctor_mangled.starts_with("_ZN4RectC1"),
+            "ctor mangled 形如 Itanium C1: {}",
+            ctor_mangled
+        );
 
         // 析构函数: `Rect_dtor_complete` -> `_ZN4RectD1Ev`
         let dtor_mangled = plan
             .mangled_name_of("Rect_dtor_complete")
             .expect("dtor 反查应命中");
-        assert!(dtor_mangled.starts_with("_ZN4RectD1"), "dtor mangled 形如 Itanium D1: {}", dtor_mangled);
+        assert!(
+            dtor_mangled.starts_with("_ZN4RectD1"),
+            "dtor mangled 形如 Itanium D1: {}",
+            dtor_mangled
+        );
 
         // 不在改名表里的名字必须返回 None (而不是空串或 panic)
         assert!(plan.mangled_name_of("unknown_symbol").is_none());
@@ -3051,7 +3081,7 @@ mod tests {
         let sig = make_fn_signature_ex(
             &MangleType::Int,
             "_ZN5Shape3areav",
-            &[MangleType::Pointer(Box::new(MangleType::Class(
+            &[MangleType::ptr(Box::new(MangleType::Class(
                 "Shape".to_string(),
             )))],
             true,
@@ -3062,7 +3092,7 @@ mod tests {
         assert_eq!(ret, MangleType::Int);
         assert_eq!(
             params,
-            vec![MangleType::Pointer(Box::new(MangleType::Class(
+            vec![MangleType::ptr(Box::new(MangleType::Class(
                 "Shape".to_string()
             )))]
         );
@@ -3071,7 +3101,7 @@ mod tests {
         let plain = make_fn_signature(
             &MangleType::Int,
             "_ZN5Shape3areav",
-            &[MangleType::Pointer(Box::new(MangleType::Class(
+            &[MangleType::ptr(Box::new(MangleType::Class(
                 "Shape".to_string(),
             )))],
             false,
@@ -3080,8 +3110,8 @@ mod tests {
         // 多词类型 / 指针 / 引用 / 数组 往返
         for ty in [
             MangleType::Int,
-            MangleType::Pointer(Box::new(MangleType::Char)),
-            MangleType::Reference(Box::new(MangleType::LongLong)),
+            MangleType::ptr(Box::new(MangleType::Char)),
+            MangleType::lref(Box::new(MangleType::LongLong)),
             MangleType::Array(Box::new(MangleType::Double), 4),
             MangleType::Class("Widget".to_string()),
         ] {

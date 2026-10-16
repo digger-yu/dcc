@@ -46,7 +46,17 @@ impl Codegen {
                     section: g.section,
                     value: g.offset,
                     size: g.size as u64,
-                    bind: if v.is_static { STB_LOCAL } else { STB_GLOBAL },
+                    // D190: 数据符号的三档绑定与函数侧同源 (`CxxLinkage` 决定):
+                    // 内部链接 → `t`/`d`, 模糊链接 (inline 变量 / 模板静态数据成员)
+                    // → `V`/`W`, 外部链接 → `D`/`B`。此前只认 `is_static`, 弱链接
+                    // 的变量会被发成强定义, 两个 TU 各发一份即 multiple definition。
+                    bind: if v.is_static {
+                        STB_LOCAL
+                    } else if v.is_weak {
+                        STB_WEAK
+                    } else {
+                        STB_GLOBAL
+                    },
                     ty,
                     visibility: Self::parse_visibility(&v.visibility),
                 });

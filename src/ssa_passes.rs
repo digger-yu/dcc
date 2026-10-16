@@ -44,18 +44,45 @@ pub fn run_with_opts(func: &mut Function, level: u8, strict_aliasing: bool) {
     if level < 2 {
         return;
     }
+    // TEMP DIAGNOSTIC: DCC_SSA_SKIP=strength,ivop,tailcall,sccp,... 逐个关掉
+    // 本 pipeline 的 pass, 用来把 SSA 层的误编译二分到一个 pass。
+    let skip = |n: &str| -> bool {
+        std::env::var("DCC_SSA_SKIP")
+            .map(|v| v.split(',').any(|p| p.trim() == n))
+            .unwrap_or(false)
+    };
     // 第一轮: 不依赖 GVN/SCCP 的 pass
-    strength_reduction(func);
-    ivop(func);
-    tail_call_optimization(func);
-    loop_interchange(func);
-    loop_tiling(func);
-    alias_analysis_with_strict(func, strict_aliasing);
-    alias_set(func);
-    speculative_execution(func);
-    function_attribute_propagation(func);
+    if !skip("strength") {
+        strength_reduction(func);
+    }
+    if !skip("ivop") {
+        ivop(func);
+    }
+    if !skip("tailcall") {
+        tail_call_optimization(func);
+    }
+    if !skip("interchange") {
+        loop_interchange(func);
+    }
+    if !skip("tiling") {
+        loop_tiling(func);
+    }
+    if !skip("alias") {
+        alias_analysis_with_strict(func, strict_aliasing);
+    }
+    if !skip("aliasset") {
+        alias_set(func);
+    }
+    if !skip("spec") {
+        speculative_execution(func);
+    }
+    if !skip("attr") {
+        function_attribute_propagation(func);
+    }
     // 第二轮: GVN/SCCP 需要 SSA 值层面分析
-    sparse_conditional_constant_propagation(func);
+    if !skip("sccp") {
+        sparse_conditional_constant_propagation(func);
+    }
     if level >= 3 {
         instruction_scheduling(func);
         register_allocation(func);

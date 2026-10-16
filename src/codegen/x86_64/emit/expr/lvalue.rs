@@ -281,13 +281,16 @@ impl Codegen {
                     // call returning struct), dst holds the struct VALUE
                     // not a pointer. We must spill it to a temp slot
                     // and use that slot's address as the base.
-                    // Exception: CompoundLit already returns an ADDRESS
-                    // (the stack slot where it was built), so we can
-                    // use dst directly without spilling.
+                    // Exception: 按**缓冲地址**交付的 rvalue (复合字面量、内存返回的
+                    // 调用、>8 聚合赋值 / 语句表达式块值) 的 dst 已是地址, 无需物化。
+                    // 交付形态只问单一真源 `aggregate.rs::agg_src_is_buffer_addr`
+                    // (D136): 历史写法在这里自写一份「`size() > 16` 即地址」的阈值,
+                    // 与 ABI 的真实分界 (>8 即不走寄存器) 错开一个 eightbyte,
+                    // 于是 9..16 字节的聚合赋值结果 (`(aB = s).v[2]`) 被把**地址**
+                    // 当数据物化, 读出指针字节 (实测 gcc 42 / dcc 0)。
                     let expr_ty = expr.ty();
-                    let is_compound = matches!(expr, Expr::CompoundLit { .. });
                     if matches!(expr_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
-                        && !is_compound
+                        && !Self::agg_src_is_buffer_addr(expr)
                     {
                         let struct_size = expr_ty.size();
                         // 物化到帧临时区 result_off (r13 相对)。
@@ -295,12 +298,9 @@ impl Codegen {
                         // 期间从不回收, 泄漏使后续 rsp 相对寻址
                         // (emit_sysv_call 的参数暂存槽/对齐垫) 全部
                         // 错位 — f().a 作 printf 实参时段错误/乱码。
-                        // SysV ABI: >16B (MEMORY 类) 返回时 rax 已是
-                        // 被调方写入的 sret 缓冲地址, 无需物化。
-                        if struct_size > 16 {
-                            // dst (rax) 已指向返回值, 保持不变
-                        } else {
-                            // <=8B 全值在 rax; >8B 且 <=16B 在 rax:rdx
+                        // (寄存器交付的聚合值才需要走到这里: ≤8 全值在 rax,
+                        //  9..16 在 rax:rdx; 更大尺寸的聚合不走寄存器。)
+                        {
                             let result_off = -self.frame_size + 8;
                             self.emit_store(0, result_off, 8);
                             if struct_size > 8 {

@@ -103,27 +103,21 @@ impl Codegen {
             return;
         }
         if let Expr::Ident { name, ty: l_ty, .. } = lv {
-            let sz = l_ty.size();
-            // VM struct/union (含 VLA 字段的局部类型) 即使编译期
-            // size() 回退值 <= 8 也必须走整体拷贝: 其语义大小是
-            // 运行时值, 标量 8 字节路径会把聚合 rvalue (地址约定)
-            // 当内容存入 (20070919-1: b = p[2] 后 b.w 变地址字节)
-            let is_aggregate =
-                matches!(
-                    l_ty,
-                    Type::Struct(_, _, _, _)
-                        | Type::Union(_, _, _, _)
-                        | Type::Array(_, ArraySize::Const(_))
-                        | Type::Atomic(_)
-                        | Type::Vector(_, _)
-                ) && (sz > 8 || matches!(r, Expr::CompoundLit { .. }) || l_ty.has_vla());
+            // 聚合整体赋值分发的唯一问题: 「这次赋值必须整块拷贝吗」——
+            // 判据本体在 `aggregate.rs::agg_assign_is_whole_copy` (D136),
+            // 站点不重写尺寸队集 (与 `dispatch.rs` 的同名分支持同一问
+            // 同一答)。VM struct/union (含 VLA 字段) 即使编译期 size() 回退值
+            // <= 8 也在该判据内: 其语义大小是运行时值, 标量 8 字节路径会把
+            // 聚合 rvalue (地址约定) 当内容存入 (20070919-1: b = p[2] 后 b.w 变地址字节)
+            let is_aggregate = Self::agg_assign_is_whole_copy(l_ty, r);
             if is_aggregate {
                 // struct/array 整体赋值: 逐块拷贝
                 self.gen_aggregate_assign(&name.name, l_ty, r);
                 // 赋值表达式的值 = 左值转换后的值 (C11 6.5.16p3)。
-                // 聚合 rvalue 统一约定为地址: 供链式聚合赋值
-                // (a = (b = c)) 与语句表达式块值 (20070919-1:
-                // a = ({ ...; p[3] = b; })) 继续传递。
+                // 交付形态 (>8 / VM 类型交**地址**供链式聚合赋值
+                // `a = (b = c)` 与语句表达式块值 (20070919-1) 传递, ≤8 交**数据**)
+                // 是单一真源 `aggregate.rs::emit_agg_assign_value` (D136),
+                // 站点只负责把目标地址放进 dst。
                 if self.is_global_not_local(&name.name) {
                     self.emit_global_addr(dst, &name.name);
                 } else if let Some(&off) = self.vla_offsets.get(&name.name) {
@@ -133,6 +127,7 @@ impl Codegen {
                     let aoff = self.var_offset(&name.name);
                     self.emit_lea_r13(dst, aoff);
                 }
+                self.emit_agg_assign_value(dst, dst, l_ty);
             } else if matches!(l_ty, Type::Complex(_)) {
                 // _Complex 赋值: 统一走整体拷贝。8B 的 rax 单槽路径
                 // 无法表达浮点 complex rvalue (值在 xmm0, rax 是地址/垃圾)
@@ -275,20 +270,18 @@ impl Codegen {
 
             let es = elem_ty.size() as i32;
 
-            // 聚合元素赋值 (VM struct / >8B struct): rep movsb
-            // 整体拷贝。标量 store 会把聚合 rvalue (地址约定)
-            // 或 8 字节内容截断写入, 语义都错 (20070919-1)
-            let is_agg_elem = matches!(
-                elem_ty,
-                Type::Struct(_, _, _, _)
-                    | Type::Union(_, _, _, _)
-                    | Type::Array(_, ArraySize::Const(_))
-                    | Type::Atomic(_)
-            ) && (es > 8 || elem_ty.has_vla());
+            // 聚合元素赋值: 只问单一真源 (D136)。历史上这里另写一份尺寸判据,
+            // 既漏了尺寸 ∈ {3,5,6,7} 的元素 (落到恒 8 字节的标量 store 越界写),
+            // 也漏了 CompoundLit 条款 (地址当数据) —— rep movsb 整体拷贝臂本身
+            // 对任意尺寸都正确 (20070919-1)
+            let is_agg_elem = Self::agg_assign_is_whole_copy(elem_ty, r);
 
             if let Some(ref desc) = desc {
                 if is_agg_elem {
-                    // 聚合元素: 用语义层计算地址到 rax, 然后 push + gen_agg_elem_store
+                    // 聚合元素: 用语义层计算地址到 rax, 然后 `mov rcx, rax` +
+                    // gen_agg_elem_store (入口契约: 目标地址在 **rcx**)。与
+                    // `dispatch.rs` 同一臂的注释一起订正 (旧写法写的「push」已在
+                    // D136 换成 `mov(1, 0)`); 本文件那 5 处孪生实测零调用者, 见 §0.3 D147。
                     if self.materialize_address(
                         desc,
                         MaterializeAction::TakeAddress,
@@ -297,7 +290,7 @@ impl Codegen {
                         Some(arr),
                         0,
                     ) {
-                        self.push(0); // save addr
+                        self.mov(1, 0); // rcx = 目标地址
                         self.gen_agg_elem_store(r, elem_ty, es, dst);
                         return;
                     }
@@ -385,13 +378,15 @@ impl Codegen {
                     if let Type::Complex(ref cinner) = elem_ty {
                         self.store_complex_at_rcx(r, &cinner.base);
                     }
+                } else if is_agg_elem {
+                    // 聚合元素: gen_agg_elem_store 的入口契约是「目标地址在 rcx」,
+                    // 且它自己会对 r 单次求值 —— 不得先按标量预跑一遍 gen_expr(r)
+                    // (与上方 _Complex 同一理由: 副作用 rvalue 会被求值两次)
+                    self.pop(1); // rcx = addr
+                    self.gen_agg_elem_store(r, elem_ty, es, dst);
                 } else {
                     self.gen_expr(r, 0); // rax = val
                     self.pop(1); // rcx = addr
-                    if is_agg_elem {
-                        self.gen_agg_elem_store(r, elem_ty, es, dst);
-                        return;
-                    }
                     if matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
                         self.emit_store_scalar_float_at(&r.ty(), elem_ty, 1);
                     } else {
@@ -426,13 +421,13 @@ impl Codegen {
                     if let Type::Complex(ref cinner) = elem_ty {
                         self.store_complex_at_rcx(r, &cinner.base);
                     }
+                } else if is_agg_elem {
+                    // 同上: 按 gen_agg_elem_store 的入口契约交接地址, RHS 单次求值
+                    self.pop(1);
+                    self.gen_agg_elem_store(r, elem_ty, es, dst);
                 } else {
                     self.gen_expr(r, 0);
                     self.pop(1);
-                    if is_agg_elem {
-                        self.gen_agg_elem_store(r, elem_ty, es, dst);
-                        return;
-                    }
                     if matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
                         self.emit_store_scalar_float_at(&r.ty(), elem_ty, 1);
                     } else {
@@ -448,55 +443,18 @@ impl Codegen {
         } else if let Expr::Deref { e: ptr_e, .. } = lv {
             // *ptr = val
             let seg_prefix = Self::ptr_seg_prefix(&ptr_e.ty());
-            let is_deref_aggregate = matches!(
-                assign_l_ty,
-                Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)
-            ) && (assign_l_ty.size() > 8 || assign_l_ty.has_vla());
+            // 同上: 解引用左值的聚合分发只问单一真源 (D136)
+            let is_deref_aggregate = Self::agg_assign_is_whole_copy(&assign_l_ty, r);
             if is_deref_aggregate {
                 // Aggregate *ptr assignment: use rep movsb
                 // to correctly handle packed/misaligned structs.
                 let agg_sz = assign_l_ty.size();
-                // 1. Get source address into rsi
-                let rhs_is_lvalue =
-                    matches!(r, Expr::Member { .. } | Expr::Index { .. } | Expr::Deref { .. });
-                let rhs_is_ident = matches!(r, Expr::Ident { .. });
-                let rhs_is_compound = matches!(r, Expr::CompoundLit { .. });
-                let rhs_is_call = matches!(r, Expr::Call { ty: ref cty, .. }
-                            if Self::needs_memory_return(cty));
-                if rhs_is_compound {
-                    // CompoundLit: gen_expr builds on stack,
-                    // returns address in rax
-                    self.gen_expr(r, 0);
-                    self.mov(6, 0); // rsi = rax
-                } else if rhs_is_call {
-                    // Call returning aggregate: gen_expr leaves
-                    // rax = &sret buffer (or &temp for reg return).
-                    // Use rax directly as source address.
-                    self.gen_expr(r, 0);
-                    self.mov(6, 0); // rsi = rax (source addr)
-                } else if rhs_is_ident {
-                    if let Expr::Ident { name, .. } = r {
-                        if self.is_global_not_local(&name.name) {
-                            self.emit_global_addr(6, &name.name);
-                        } else {
-                            let src_off = self.var_offset(&name.name);
-                            self.emit_lea_r13(6, src_off);
-                        }
-                    }
-                } else if rhs_is_lvalue {
-                    self.gen_lvalue_addr(r, 0); // rax = src addr
-                    self.mov(6, 0); // rsi = rax
-                } else {
-                    // General: gen_expr, store to temp
-                    self.gen_expr(r, 0);
-                    let temp_off = self.var_offset("<agg_deref_tmp>");
-                    self.store_stack(0, temp_off);
-                    if agg_sz > 8 {
-                        self.store_stack(2, temp_off + 8);
-                    }
-                    self.emit_lea_r13(6, temp_off);
-                }
-                // 2. Get destination address (pointer value) into rdi
+                // 1. 源地址 → rsi: 交付形态只问单一真源 (D136)。历史上此处内联
+                // `rhs_is_{compound,call,ident,lvalue}` 四份判据, 与
+                // `gen_agg_elem_store` 分叉后少了一类「寄存器返回的小聚合」——
+                // 那种 rvalue 的 rax 是**数据**, 当地址解引用即段错误。
+                self.gen_agg_src_addr(r, 6); // rsi = 源地址
+                                             // 2. Get destination address (pointer value) into rdi
                 self.gen_expr(ptr_e, 0); // rax = ptr value
                 self.mov(7, 0); // rdi = rax
                                 // 3. rep movsb
@@ -516,7 +474,10 @@ impl Codegen {
                 } else {
                     self.mov_imm(1, agg_sz as i128); // rcx = size
                 }
+                self.mov(11, 7); // 目标地址存档 (rdi 会被 rep 前进)
                 self.emit(&[0xF3, 0x48, 0xA4]); // rep movsb
+                                                // 4. 表达式值交付 (单一真源)
+                self.emit_agg_assign_value(dst, 11, &assign_l_ty);
             } else {
                 self.gen_expr(ptr_e, 0); // rax = address
                 self.push(0); // save addr
@@ -763,61 +724,13 @@ impl Codegen {
                     }
                 }
             } else {
-                // Check if field type is aggregate (struct/union/array)
-                let field_is_aggregate = field_info.as_ref().is_some_and(|f| {
-                    matches!(
-                        &f.ty,
-                        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _)
-                    )
-                });
-                if field_is_aggregate {
-                    // Aggregate member assignment: use rep movsb to copy full struct
-                    let agg_sz = field_info.as_ref().map_or(0, |f| f.ty.size());
-                    // Determine how to get the source address (rsi).
-                    // For lvalue expressions (Member/Ident/Index/Deref),
-                    // gen_expr does NOT materialize the struct value in
-                    // rax:rdx (struct > 8B has no scalar rvalue). Instead
-                    // we must use gen_lvalue_addr to get the address.
-                    let rhs_is_lvalue =
-                        matches!(r, Expr::Member { .. } | Expr::Index { .. } | Expr::Deref { .. });
-                    let rhs_is_ident = matches!(r, Expr::Ident { .. });
-                    let rhs_is_compound = matches!(r, Expr::CompoundLit { .. });
-                    self.push(0); // save target address
-                    if rhs_is_lvalue {
-                        // Lvalue RHS: get source address directly
-                        self.gen_lvalue_addr(r, 0); // rax = source address
-                        self.pop(1); // rcx = target address
-                        self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax
-                    } else if rhs_is_ident {
-                        // Ident RHS: struct variable address via LEA
-                        if let Expr::Ident { name, .. } = r {
-                            if self.is_global_not_local(&name.name) {
-                                self.emit_global_addr(6, &name.name); // rsi = global addr
-                            } else {
-                                let src_off = self.var_offset(&name.name);
-                                self.emit_lea_r13(6, src_off); // rsi = local addr
-                            }
-                        }
-                        self.pop(1); // rcx = target address
-                    } else if rhs_is_compound {
-                        self.gen_expr(r, 0); // rax = compound lit temp address
-                        self.pop(1); // rcx = target address
-                        self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax
-                    } else {
-                        // General RHS: evaluate, store rax:rdx to temp
-                        self.gen_expr(r, 0);
-                        self.pop(1); // rcx = target address
-                        let temp_off = self.var_offset("<agg_member_tmp>");
-                        self.store_stack(0, temp_off);
-                        if agg_sz > 8 {
-                            self.store_stack(2, temp_off + 8);
-                        }
-                        self.emit_lea_r13(6, temp_off); // rsi = source
-                    }
-                    self.emit(&[0x48, 0x89, 0xCF]); // mov rdi, rcx (dst)
-                    self.emit(&[0xFC]); // cld
-                    self.mov_imm(1, agg_sz as i128); // rcx = size (rep movsb counter)
-                    self.emit(&[0xF3, 0x48, 0xA4]); // rep movsb
+                // D136 f9 返工 (与 `dispatch.rs` 同名臂同形, 但本函数
+                // `gen_expr_assign` **实测零调用者** —— 见 §0.3 与站点记录, 此处
+                // 只维持两份孪生不再各自漂移, 不构成第二组端到端证据)。
+                let agg_fty = field_info.as_ref().map(|f| f.ty.clone());
+                if let Some(ft) = agg_fty.filter(|ft| Self::agg_assign_is_whole_copy(ft, r)) {
+                    self.mov(1, 0); // rcx = 目标地址 (gen_agg_elem_store 的入口契约)
+                    self.gen_agg_elem_store(r, &ft, ft.size() as i32, dst);
                 } else {
                     self.push(0); // 保存目标地址
                     let size = field_info.as_ref().map_or(4, |f| f.ty.size());
@@ -946,13 +859,8 @@ impl Codegen {
             // 赋值静默变成 no-op.
             let assign_sz = assign_l_ty.size();
             let is_float_ty = matches!(assign_l_ty, Type::Float | Type::Double | Type::LongDouble);
-            let is_aggregate = matches!(
-                assign_l_ty,
-                Type::Struct(_, _, _, _)
-                    | Type::Union(_, _, _, _)
-                    | Type::Array(_, _)
-                    | Type::Vector(_, _)
-            ) && assign_sz > 8;
+            // 通用 lvalue 回退的聚合分发也只问单一真源 (D136)
+            let is_aggregate = Self::agg_assign_is_whole_copy(&assign_l_ty, r);
             // _Complex 浮点赋值到 Index/Deref/Cast lvalue: 取目标
             // 地址后逐分量写入 (实部 + 虚部)。RHS 的虚部按 complex
             // rvalue 约定定位 (gen_builtin 内联物化/binop 在临时槽,
@@ -988,17 +896,14 @@ impl Codegen {
                 }
             }
             if is_aggregate {
-                // 聚合类型 (>8B): 取地址 + rep movsb 拷贝
+                // 聚合类型: 取地址 + 整体拷贝。源交付与结果值交付的单一真源都在
+                // `gen_agg_elem_store` (D136): 历史上这四处手写 `rep movsb` 把拷贝
+                // 大小装进了 **rdx** (`mov_imm(2, sz)`) 而 rep 的计数器是 rcx
+                // (长度成了残值), 且源固定取 `-frame_size + 8` —— 那只是 >8 聚合的
+                // 物化约定, ≤8 时该处放的是别的东西, 拷回来的是无关字节。
                 if self.gen_lvalue_addr(lv, 0) {
-                    self.push(0); // 保存目标地址
-                    self.gen_expr(r, 0);
-                    // 源地址: gen_expr 对聚合类型结果在帧临时区
-                    let src_off = -self.frame_size + 8;
-                    self.emit_lea_r13(6, src_off); // rsi = src
-                    self.pop(7); // rdi = dst
-                    self.emit(&[0xFC]); // cld
-                    self.mov_imm(2, assign_sz as i128); // rcx = size
-                    self.emit(&[0xF3, 0x48, 0xA4]); // rep movsb
+                    self.mov(1, 0); // rcx = 目标地址 (gen_agg_elem_store 入口契约)
+                    self.gen_agg_elem_store(r, &assign_l_ty, assign_sz as i32, dst);
                 } else {
                     self.gen_expr(r, 0);
                 }

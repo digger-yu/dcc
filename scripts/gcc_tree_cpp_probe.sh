@@ -54,10 +54,34 @@ done
 
 # 各组件的编译参数取自 build/ 下 Makefile 的实际展开（去掉 -W* 噪声与 -g）。
 gcc_host_flags() {
+    # -I 顺序说明 (只为补齐构建期头, 不改判据):
+    #   probe-gen-include 是 build 目录里一个只含 config.h 的替身目录, 必须排在
+    #   $BUILDDIR/gcc 之前才会被优先命中。它按 GCC 自身的约定把
+    #   -DGENERATOR_FILE 情况下的 config.h 转发到 bconfig.h, 用来消除
+    #   "config.h is for the host, not build, machine." 这条 #error —— 该 #error
+    #   是 GCC 对 host 源码被当成构建机程序编译时的正确告警 (g++ 同样会报),
+    #   不是 dcc 的缺陷。其余情况该文件与 build/gcc/config.h 逐行等价, 所以对
+    #   gcc-cpp / gcc-cp / gcc-c 这几组没有任何行为变化。
+    #   libcody 头路径 (-I$GCC_SRC/libcody) 对应 gcc/Makefile.in:453
+    #   `CODYINC = -I$(srcdir)/../libcody`（进 ALL_HOST_CFLAGS）。缺了它
+    #   `gcc/cp/module.cc`/`gcc/cp/mapper-client.cc`/`gcc/cp/mapper-resolver.cc`
+    #   会在 `gcc/system.h` 之后报 `include file not found: cody.hh`（实测
+    #   2026-10-15 gcc-cp 首轮 4 条），那是**探测参数缺口**而不是 dcc 缺陷,
+    #   会把优先级排序带偏, 故按 Makefile 原样补齐。
+    # 仍知的**未建模**参数缺口（不改判据, 但会影响个别 TU 的可比性）:
+    #   gcc/Makefile.in:2566-2610 对个别 TU 有 per-file CFLAGS, 例如
+    #   `-DTARGET_MACHINE=\"$(target_noncanonical)\"` / `-DHOST_MACHINE=\"$(host)\"`
+    #   (module.cc、collect2.cc、c-family/c-pch.cc 等)。本探针按组件统一发一套
+    #   flags, 所以 g++ 真值跑 `--component=gcc-cp` 时 `module.cc` 也会报
+    #   `TARGET_MACHINE was not declared`（实测 2026-10-15 16:23 oracle: 40/41 过,
+    #   唯一失败就是它）。这不是 dcc 缺陷, 排行时应剔除; 若要对账到 41/41,
+    #   需要给脚本加 per-TU CFLAGS 表, 而不是把这两个宏全局发出去
+    #   （全局发会改动其它 TU 的 `#ifdef` 分支, 反而失真）。
     printf '%s\0' \
         -DIN_GCC -fno-exceptions -fno-rtti -DHAVE_CONFIG_H \
+        -I"$BUILDDIR/gcc/probe-gen-include" \
         -I"$BUILDDIR/gcc" -I"$GCC_SRC/gcc" -I"$GCC_SRC/include" \
-        -I"$GCC_SRC/libcpp/include"
+        -I"$GCC_SRC/libcpp/include" -I"$GCC_SRC/libcody"
 }
 component_flags() {
     case "$COMPONENT" in
@@ -66,7 +90,15 @@ component_flags() {
                 -I"$BUILDDIR/libcpp" -I"$GCC_SRC/libcpp" -I"$GCC_SRC/include" \
                 -I"$GCC_SRC/libcpp/include" ;;
         generator)
-            gcc_host_flags; printf '%s\0' -DGENERATOR_FILE ;;
+            gcc_host_flags
+            # -DGENERATOR_FILE 之外还要补版本宏: genversion.cc 的 BASEVER/DATESTAMP/...
+            # 由 GCC Makefile 的 per-TU CFLAGS 注入 (`CFLAGS-genversion.o +=
+            #  -DBASEVER="\"$(BASEVER)\""...`, 见 gcc/Makefile.in:3424-3426)。
+            # 缺了它们 `BASEVER` 就是未声明标识符, 整条声明降级 Opaque —— 那是探测
+            # 参数缺口而不是 dcc 前端缺陷, 会污染优先级排序。
+            printf '%s\0' -DGENERATOR_FILE \
+                -DBASEVER="\"15.3.0\"" -DDATESTAMP="\"\"" -DREVISION="\"\"" \
+                -DDEVPHASE="\"\"" -DPKGVERSION="\"(GCC) \"" -DBUGURL="\"\"" ;;
         gcc-cpp|gcc-cp|gcc-c) gcc_host_flags ;;
         *) echo "未知组件: $COMPONENT" >&2; exit 2 ;;
     esac
@@ -110,7 +142,11 @@ if [[ "$LIST_ONLY" == 1 ]]; then
     exit 0
 fi
 
-OUT="$WORK_DIR/$COMPONENT${FILTER:+_$FILTER}"
+# 输出目录必须按编译器分桶: `--compiler=g++` 的真值对照跑与 dcc 跑原本写进同一个
+# `$WORK_DIR/$COMPONENT`, 于是对照跑会**覆盖掉 dcc 的 pass.txt/fail.txt** —— 之后任何人
+# 读那个目录都会把「g++ 16/16」当成 dcc 的成绩 (实测踩过)。dcc 腿保持原路径不变,
+# 以兼容既有文档与脚本引用。
+OUT="$WORK_DIR/$COMPONENT${FILTER:+_$FILTER}$([[ "$COMPILER" == dcc ]] || echo "_$COMPILER")"
 rm -rf "$OUT"; mkdir -p "$OUT"
 
 FLAGS=()
@@ -122,8 +158,8 @@ run_one() {
     local src="$1" obj log rc
     obj="$(basename "$src" .cc)"
     log="$OUT/$obj.log"
-    # shellcheck disable=SC2206  # PROBE_FLAGS 是 printf %q 生成的, 此处必须做词法还原
-    local flags=( $PROBE_FLAGS )
+    local flags=()
+    mapfile -d '' -t flags < "$OUT/flags.nul"
     "$BIN" -c "${flags[@]}" -o "$OUT/$obj.o" "$src" > "$log" 2>&1
     rc=$?
     if (( rc == 0 )) && [[ -s "$OUT/$obj.o" ]]; then
@@ -134,10 +170,13 @@ run_one() {
     rm -f "$OUT/$obj.o"
 }
 export -f run_one
-# 注意: FLAGS 在本脚本里是数组, bash 不允许把同名变量再当标量导出 (导出会静默
-# 丢值), 所以并行子进程只能收到一个 %q 编码过的字符串副本。
+# FLAGS 是数组, bash 不能把它直接导出给 xargs 起的子 bash。之前用 `printf %q`
+# 编码 + 子进程里不加引号展开做词法还原, 但 `%q` 对**含空格的单个实参**
+# (`-DPKGVERSION="(GCC) "`) 只能写成 `\ ` 转义, 而词法分割不认反斜杠 ——
+# 于是一个实参裂成两半, 尾巴 `\` 被 dcc 当成输入文件, 全部 generator TU 一起
+# 报 `mixed input types`。改成 NUL 分隔的旁路文件, 一个实参一字节不差。
 export BIN OUT
-export PROBE_FLAGS="$(printf '%q ' "${FLAGS[@]}")"
+printf '%s\0' "${FLAGS[@]}" > "$OUT/flags.nul"
 
 printf '%s\n' "${SOURCES[@]}" | xargs -P "$JOBS" -I{} \
     bash -c 'run_one "$@"' _ {}
