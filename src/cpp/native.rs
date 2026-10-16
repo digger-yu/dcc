@@ -22,7 +22,7 @@ use crate::cpp::abi_layout::{AbiCalculator, ClassAbi, ItaniumAbiCalculator};
 use crate::cpp::feature_matrix::{CppFeature, CppPath};
 use crate::cpp::hir::HirTranslationUnit;
 use crate::cpp::lower_ir::{symbol_link_name, IrLowerer, LowerIrError, LowerIrOutput};
-use crate::cpp::mangle::MangleType;
+use crate::cpp::mangle::{MangleType, TplSegment};
 use crate::cpp::parser::{
     ClassDecl, CppBody, CppDecl, CppExpr, CppStmt, DeclSpec, InitDeclarator, TemplateArgs,
 };
@@ -846,14 +846,15 @@ fn mentions_dep_param(dep_params: &HashSet<String>, t: &MangleType) -> bool {
         | MangleType::ArrayDyn(inner, _)
         | MangleType::Complex(inner) => mentions_dep_param(dep_params, inner),
         MangleType::Template { args, .. } => args.iter().any(|a| mentions_dep_param(dep_params, a)),
-        // D169: 成员实参表同样可能提及外层形参 (`__conditional<T>::template
+        // D169/D212: 成员实参表同样可能提及外层形参 (`__conditional<T>::template
         // type<K, V>` 的 K/V), 不查就会把含依赖成员实参的类型误判成非依赖。
-        MangleType::TplMember {
-            args, member_args, ..
-        } => args
-            .iter()
-            .chain(member_args.iter())
-            .any(|a| mentions_dep_param(dep_params, a)),
+        MangleType::TplMember { .. } => {
+            // 单一口径 `tpl_all_args`: 链上**每一段**的实参表都要查。
+            t.tpl_all_args()
+                .into_iter()
+                .flatten()
+                .any(|a| mentions_dep_param(dep_params, a))
+        },
         MangleType::Function { ret, params } => {
             mentions_dep_param(dep_params, ret)
                 || params.iter().any(|p| mentions_dep_param(dep_params, p))
@@ -1348,25 +1349,26 @@ impl<'a> TplResolver<'a> {
                 name: name.clone(),
                 args: args.iter().map(sub).collect(),
             },
-            MangleType::TplMember {
-                name,
-                args,
-                member,
-                member_args,
-            } => {
-                // 限定依赖名的**规范形态**就是 `TplMember` (模板名 + 实例 + 成员),
-                // 而「取实例类里一个别名目标」早已有真源 —— 直接沿它拿目标再递进,
-                // 不另拼一份限定名字符串去查 (那会与已有真源漂移)。拿不到 (实例未进
-                // `inst_cache` / 不是别名) 时只递归实参、原名保留。
-                // D169: 成员实参表一并传进真源 (成员是成员别名模板时按位代入)。
-                match self.reg.instance_typedef(name, args, member, member_args) {
+            MangleType::TplMember { name, args, tail } => {
+                // 限定依赖名的**规范形态**就是一条 `TplMember` 链 (头段 = 实例化键,
+                // 链尾 = 由外到内的每个限定链接), 而「沿链取类型」早已有真源 ——
+                // [`TemplateRegistry::resolve_type_chain`] 逐链接下钻已实例化的类体,
+                // 一次拿到最终目标。此前这里只走 `instance_typedef` 的**两段**形态,
+                // 于是三段以上的链永远折不动 (D212)。
+                match self.reg.resolve_type_chain(name, args, tail) {
                     Some(target) => self.resolve_member_aliases(&target, alias_scope, next),
-                    None => MangleType::TplMember {
-                        name: name.clone(),
-                        args: args.iter().map(sub).collect(),
-                        member: member.clone(),
-                        member_args: member_args.iter().map(sub).collect(),
-                    },
+                    None => MangleType::tpl_chain(
+                        name.clone(),
+                        args.iter().map(sub).collect(),
+                        tail.iter()
+                            .map(|l| {
+                                TplSegment::with_args(
+                                    l.name.clone(),
+                                    l.args.iter().map(sub).collect(),
+                                )
+                            })
+                            .collect(),
+                    ),
                 }
             },
             MangleType::Function { ret, params } => MangleType::Function {
@@ -1504,12 +1506,12 @@ impl<'a> TplResolver<'a> {
             MangleType::Template { args, .. } => {
                 args.iter().any(|a| self.type_is_dependent(a, alias_scope))
             },
-            // D169: 成员实参表也参与依赖性判断 (与 mentions_dep_param 同一口径)。
-            MangleType::TplMember {
-                args, member_args, ..
-            } => args
-                .iter()
-                .chain(member_args.iter())
+            // D169/D212: 链上每一段的实参表都参与依赖性判断
+            // (与 mentions_dep_param 同一口径: `tpl_all_args`)。
+            MangleType::TplMember { .. } => t
+                .tpl_all_args()
+                .into_iter()
+                .flatten()
                 .any(|a| self.type_is_dependent(a, alias_scope)),
             MangleType::Function { ret, params } => {
                 self.type_is_dependent(ret, alias_scope)
@@ -2608,12 +2610,7 @@ fn collect_template_refs_from_type(
                 collect_template_refs_from_type(p, done, out, Need::Deferred);
             }
         },
-        MangleType::TplMember {
-            name,
-            args,
-            member_args,
-            ..
-        } => {
+        MangleType::TplMember { name, args, tail } => {
             // 限定成员类型 (`__conditional<C>::type`) 的**解析本身**就要有实例类,
             // 与完整性要求无关, 故这一支不受 `need` 抑制。
             if done.contains(&TemplateRegistry::key_for(name, args)) {
@@ -2622,10 +2619,13 @@ fn collect_template_refs_from_type(
             for a in args {
                 collect_template_refs_from_type(a, done, out, need);
             }
-            // D169: 成员实参表自身也可能引用需要实例化的类模板
-            // (`__conditional<C>::template type<vector<int>, X>`), 不递进就漏开。
-            for a in member_args {
-                collect_template_refs_from_type(a, done, out, Need::Complete);
+            // D169/D212: 链上**每个**链接自己的实参表都可能引用需要实例化的类模板
+            // (`__conditional<C>::template type<vector<int>, X>` /
+            // `traits<C>::init_cast<vector<int>>::type`), 不递进就漏开实例化。
+            for l in tail {
+                for a in &l.args {
+                    collect_template_refs_from_type(a, done, out, Need::Complete);
+                }
             }
             out.push_ref(name, args);
         },
@@ -3078,38 +3078,43 @@ fn bind_dependent_qualifier(ty: &MangleType, params: &[String], args: &[MangleTy
         // 真源去前缀后再拼), 漂移会导致同一个依赖限定名在两条路径下得到不同实例名。
         // 本函数只保留真源**没有**的那条独有规则: 下面的 `TplMember` 空实参形态。
         MangleType::Class(_) => crate::cpp::template::substitute_type(ty, params, args),
-        MangleType::TplMember {
-            name,
-            args: ta,
-            member,
-            member_args,
-        } => {
+        MangleType::TplMember { name, args: ta, tail } => {
             // `Param::member` 的 TplMember 形态 (args 为空): 展开成实参类的嵌套名。
-            // D169: 仅当成员实参表为空时才能塌成 `Class(实参类名::成员)` ——
-            // 带实参表时目标是**成员别名模板**, 必须保留结构交给真源展开。
-            if ta.is_empty() && member_args.is_empty() {
+            // D169: 仅当**所有**链接都不带实参表时才能塌成 `Class(实参类名::成员…)` ——
+            // 带实参表时目标是**成员别名模板 / 成员类模板**, 必须保留结构交给真源
+            // `resolve_type_chain` 展开。
+            // D212: 塌的时候把**整条链**按 `::` 拼回去 (旧模型只有末段, 中间段会丢)。
+            if ta.is_empty() && tail.iter().all(|l| l.args.is_empty()) {
                 if let Some(idx) = params.iter().position(|p| p == name) {
                     if let Some(MangleType::Class(an)) = args.get(idx) {
                         // CodeReview m1: 与已委派出去的 `substitute_type` 同一口径 ——
                         // 先剔 elaborated 前缀再拼, 否则同一个依赖限定名走两条路会得到
                         // `Foo::m` / `struct Foo::m` 两种实例名 (正是本函数去重要消除的漂移)。
                         let an_bare = crate::cpp::sema::elaborated_tag_name(an).unwrap_or(an);
-                        return MangleType::Class(format!("{an_bare}::{member}"));
+                        let joined = tail
+                            .iter()
+                            .map(|l| l.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        return MangleType::Class(format!("{an_bare}::{joined}"));
                     }
                 }
             }
-            MangleType::TplMember {
-                name: name.clone(),
-                args: ta
-                    .iter()
+            MangleType::tpl_chain(
+                name.clone(),
+                ta.iter()
                     .map(|a| bind_dependent_qualifier(a, params, args))
                     .collect(),
-                member: member.clone(),
-                member_args: member_args
-                    .iter()
-                    .map(|a| bind_dependent_qualifier(a, params, args))
+                tail.iter()
+                    .map(|l| TplSegment::with_args(
+                        l.name.clone(),
+                        l.args
+                            .iter()
+                            .map(|a| bind_dependent_qualifier(a, params, args))
+                            .collect(),
+                    ))
                     .collect(),
-            }
+            )
         },
         // D87: 依赖限定符折叠也不得丢所指 cv (与 `replace_template_type` 同一口径)。
         MangleType::Pointer { to_cv, to: t } => {
@@ -3371,12 +3376,7 @@ fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType 
         MangleType::Reference { to_cv, to: t } => {
             MangleType::lref_cv(*to_cv, Box::new(replace_template_type(t, reg)))
         },
-        MangleType::TplMember {
-            name,
-            args,
-            member,
-            member_args,
-        } => {
+        MangleType::TplMember { name, args, tail } => {
             // 先按**常量**试折: `is_pointer<int*>::value` 是值而不是类型,
             // 把它当成嵌套类名折成 `Class("实例::value")` 只能得到一个不存在的类。
             if let MangleType::NonType(v) = reg.fold_constant(ty) {
@@ -3395,31 +3395,36 @@ fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType 
             // 实参是个常量子式, 而 `wide_int_ref_storage<false>` 少写了一个带默认的实参。
             let folded = reg.normalize_template_id(name, args);
             let args = folded.as_slice();
-            // D169: 成员实参表同步折叠后传给真源; 带实参表时不能塌成
-            // `Class(实例::成员)` (那会把成员别名模板错当成嵌套类)。
-            let folded_m = reg.fold_args(member_args);
-            if let Some(target) = reg.instance_typedef(name, args, member, &folded_m) {
+            // D212: 整条链一次交给**唯一**真源 `resolve_type_chain` —— 它逐链接下钻
+            // 已实例化的类体 (别名 → 目标, 嵌套类 / 成员类模板 → 那一层类体),
+            // 因此 2 段 (`X<args>::type`) 与 N 段 (`X<args>::Y<as>::type`) 走的是同
+            // 一条规则, 不存在「两段特判 + 其余落空」。链上每段的实参表由真源自己
+            // `fold_args` 归一 ([temp.arg.nontype]), 与头段同一口径。
+            if let Some(target) = reg.resolve_type_chain(name, args, tail) {
                 // 目标自身仍可能是模板引用 (`typedef A<T> type;`) -> 递归展开
                 return replace_template_type(&target, reg);
             }
-            if folded_m.is_empty() {
+            // 折不动的既有形态: **单段**且不带实参的 `X<Args>::name` 可能是实例类里的
+            // 嵌套**类**, 而「实例名::成员」这一拼写 sema 的 `Class` 臂 (
+            // `resolve_nested_type_name`) 认得。保持 D212 之前的行为不变; 多段链绝不
+            // 走这一支 —— 拼文本名字会绕过真源, 得到一个从未存在的类。
+            if tail.len() == 1 && tail[0].args.is_empty() {
                 if let Some(inst) = reg.instance_class_name(name, args) {
-                    // 嵌套**类**成员 (`X<T>::node`) 才是“实例名::成员”这个类名
-                    return MangleType::Class(format!("{}::{}", inst, member));
+                    return MangleType::Class(format!("{}::{}", inst, tail[0].name));
                 }
             }
             let new_args: Vec<MangleType> =
                 args.iter().map(|a| replace_template_type(a, reg)).collect();
-            let new_margs: Vec<MangleType> = folded_m
+            let new_tail: Vec<TplSegment> = tail
                 .iter()
-                .map(|a| replace_template_type(a, reg))
+                .map(|l| {
+                    TplSegment::with_args(
+                        l.name.clone(),
+                        l.args.iter().map(|a| replace_template_type(a, reg)).collect(),
+                    )
+                })
                 .collect();
-            MangleType::TplMember {
-                name: name.clone(),
-                args: new_args,
-                member: member.clone(),
-                member_args: new_margs,
-            }
+            MangleType::tpl_chain(name.clone(), new_args, new_tail)
         },
         // [temp.dep.constexpr]: 依赖非类型子式。操作数先递归展开 (内层可能本身就是
         // 一个能折的 `X<Args>::member`), 然后整棵试折 —— 叶子全成常量时子式就得到
@@ -3553,29 +3558,35 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
     }
 }
 
-/// D209: 判据 —— 这个被调名是不是「某个类模板实例的**类型成员**」, 是则给出它
+/// D209/D212: 判据 —— 这个被调名是不是「某个类模板实例的**类型成员**」, 是则给出它
 /// 展开后的类型 ([expr.type.conv] 的函数式转换 / 临时量构造一侧)。
 ///
 /// 只认 `TplStaticAccess{name, args, member}` —— parser 对 `A<B>::m` 的规范形态
 /// (表达式真源, 见 `CppParser::static_access_through_alias_target`)。展开一律走
-/// `TemplateRegistry::instance_typedef` 这座**唯一**的真源 (与
+/// `TemplateRegistry::resolve_type_chain` 这座**唯一**的真源 (与
 /// `replace_template_type` 的 `MangleType::TplMember` 臂同一个调用、同一套实参
 /// 归一顺序), 目标自身仍是模板引用时 (`typedef A<T> type;`) 再递归展开一次。
 ///
 /// 因此「`S(args)` 直接写类名」与「`A<B>::m(args)` 写类型成员」两条写法不可能
 /// 各得一套语义: 后者在这里就塌成前者的同形节点。
 ///
+/// D212 (G3): **非模板**类作用域的同一形态 (`outer::l (v)`, `l` 是 `outer` 里的
+/// typedef) 不在这里处理 —— 注册表只持有模板实例的类体, 普通类的成员表在 sema 的
+/// 符号表里。那一形由 Sema 的 `Call` 臂与 `Ident` 臂共用同一个
+/// 「callee 是个类型 → 函数式转换 / 临时量构造」出口 (见
+/// `Sema::functional_cast_or_temporary`), 两条写法必然落在同一条语义上。
+///
 /// 返回 None 的两种情形都**必须**保持原诊断不变: `m` 是值成员 (静态常量 / 枚举量
 /// / 静态函数) —— 那仍是普通成员访问; 或实例还没登记 (依赖名, 交回原路径)。
 fn called_type_member_name(f: &CppExpr, reg: &TemplateRegistry) -> Option<MangleType> {
     let (name, args, member) = match f {
-        CppExpr::TplStaticAccess { name, args, member } => (name, args, member),
+        CppExpr::TplStaticAccess { name, args, member } => (name.clone(), args.clone(), member),
         _ => return None,
     };
     // D203: 实参表先归一 (折叠依赖常量子式 + 补齐省略的默认实参), 归一后的 key
     // 才与实例化时登记的一致 —— 与 `replace_template_type` 同一顺序, 不可省略。
-    let folded = reg.normalize_template_id(name, args);
-    let target = reg.instance_typedef(name, folded.as_slice(), member, &[])?;
+    let folded = reg.normalize_template_id(&name, &args);
+    let target = reg.resolve_type_chain(&name, folded.as_slice(), &[TplSegment::new(member)])?;
     Some(replace_template_type(&target, reg))
 }
 

@@ -20,7 +20,7 @@ use crate::cpp::cpp_const_eval::{
     eval_cpp_const_full_with_calls, ConstexprContext, ConstexprFunction, CppStmt as ConstEvalStmt,
 };
 use crate::cpp::lexer::{CppKw, CppLexer, CppTok};
-use crate::cpp::mangle::{ArrayBound, CvBits, MangleType, NestedName, Operator};
+use crate::cpp::mangle::{ArrayBound, CvBits, MangleType, NestedName, Operator, TplSegment};
 use crate::cpp::template_depth::MAX_TEMPLATE_DEPTH;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::tokens::{Tok, TokKind};
@@ -12015,32 +12015,28 @@ impl<'a> CppParser<'a> {
             // 模板形参名在类型层的既有表示就是 `Class(形参名)` (单态化时替换),
             // 非常量形参 (`template <int N>` 的 `N`) 也一样依赖名字→值的回查。
             CppExpr::Ident(n) => Some(MangleType::Class(n.clone())),
-            CppExpr::TplStaticAccess { name, args, member } => Some(MangleType::TplMember {
-                name: name.clone(),
-                args: args.clone(),
-                member: member.clone(),
-                // 表达式语境的静态成员访问不带成员实参表。
-                member_args: Vec::new(),
-            }),
+            CppExpr::TplStaticAccess { name, args, member } => Some(MangleType::tpl_member(
+                name.clone(),
+                args.clone(),
+                TplSegment::new(member.clone()),
+            )),
             // `Cls::value` / `ns::Cls::value`: 非模板类作用域的限定名
             CppExpr::Member(obj, member) => match &**obj {
-                CppExpr::Ident(cls) => Some(MangleType::TplMember {
-                    name: cls.clone(),
-                    args: vec![],
-                    member: member.clone(),
-                    member_args: Vec::new(),
-                }),
+                CppExpr::Ident(cls) => Some(MangleType::tpl_member(
+                    cls.clone(),
+                    vec![],
+                    TplSegment::new(member.clone()),
+                )),
                 other => {
                     let _ = other;
                     None
                 },
             },
-            CppExpr::QualifiedAccess(path, name) => Some(MangleType::TplMember {
-                name: path.join("::"),
-                args: vec![],
-                member: name.clone(),
-                member_args: Vec::new(),
-            }),
+            CppExpr::QualifiedAccess(path, name) => Some(MangleType::tpl_member(
+                path.join("::"),
+                vec![],
+                TplSegment::new(name.clone()),
+            )),
             CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(t)) => {
                 Some(MangleType::NtExpr(NtOp::Sizeof, vec![t.clone()]))
             },
@@ -13321,31 +13317,14 @@ impl<'a> CppParser<'a> {
             } else {
                 MangleType::Class(last)
             };
-            // M55: template-id 之后的 `:: member` 属于**类型** (`enable_if<B,T>::type`
-            // / `underlying_type<E>::type`), 不可能是声明符名字; 与
-            // `parse_mangle_type` 的 `TplMember` 分支同源.
-            // D169: `:: [template] member [<MArgs>]` 尾巴统一走
-            // `parse_tpl_member_tail_after_cc` 真源 (守卫保留: 后跟 `(` 是成员函数)。
-            if matches!(&self.peek, Some(CppTok::ColonColon(_)))
-                && (matches!(
-                    self.peek_token_at(1),
-                    Some(CppTok::C(Tok {
-                        kind: TokKind::Ident,
-                        ..
-                    }))
-                ) || matches!(self.peek_token_at(1), Some(CppTok::Kw(CppKw::Template, _))))
-                && !matches!(
-                    self.peek_token_at(2),
-                    Some(CppTok::C(Tok {
-                        kind: TokKind::LParen,
-                        ..
-                    }))
-                )
-            {
-                if let MangleType::Template { name, args } = &ty {
-                    ty = self.parse_tpl_member_tail_after_cc(name.clone(), args.clone(), 1)?;
-                }
-            }
+            // M55/D212: template-id 之后的 `:: member [<args>] (:: member [<args>])*`
+            // 全部属于**类型** (`enable_if<B,T>::type` / `traits<C>::init_cast<Ts>::type`),
+            // 不可能是声明符名字。这一段现在由唯一真源 `parse_template_id_tail` →
+            // `parse_tpl_member_tail_after_cc` 的**链式循环**吃掉 (见该函数文档):
+            // 旧实现还在这里另写一份「Template → TplMember」的一次性拼接, 既与真源
+            // 重复, 又只能接一段 —— 第二段 `::type` 留在流里撞上声明符边界,
+            // 整条声明降级成 Opaque。留空 = 什么都不做, 剩下的 `::` 只可能是
+            // D196 那种「属于外层模板 id 的 `::`」或类外成员定义的声明符前缀。
             // 跳过多 token 类型后缀
             while matches!(
                 &self.peek,
@@ -19146,40 +19125,90 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// D169: 限定成员尾巴 `:: [template] member [<MemberArgs>]` 的**唯一**解析入口。
+    /// D169/D212: 限定成员尾巴 `:: [template] member [<MemberArgs>]` 的**唯一**解析入口。
     /// 调用点保证当前 token 是 `::`。`template` 是 [temp.names] 的消歧关键字,
     /// 在类型位置不改变类型身份; 成员实参表出现在成员本身是成员模板时
-    /// (如 libstdc++ `__conditional<C>::template type<I, E>` 成员别名模板),
-    /// 产出的 `TplMember.member_args` 由 `TemplateRegistry::instance_typedef` 展开。
+    /// (如 libstdc++ `__conditional<C>::template type<I, E>` 成员别名模板)。
+    ///
+    /// D212: 这里**循环**吃链接, 因为 qualified-type-id 的语法是递归的
+    /// ([basic.types]/[time.spec.nontype]: `nested-name-specifier type-name`,
+    /// 而 `nested-name-specifier` 自己又是 `class-or-namespace-name :: nested-name-specifier?`
+    /// 后面再挂 template-id 的形态)。旧实现只吃一段, 于是
+    /// `traits<int>::init_cast<long>::type` (GCC `gcc/poly-int.h:461-463`) 与
+    /// `traits<int>::inner::type` 剩下的 `::type` 一路撞上声明符边界, 整条声明被
+    /// 顶层容错降级成 `CppDecl::Opaque` —— 报出来的还是**外层**模板头, 25 只 TU
+    /// 因此共享一条无从诊断的消息。链本身见 [`MangleType::TplMember`]。
+    ///
+    /// 停止条件 (必须保守, 越过声明符边界就会抢走 `Ret Class::method(...)` 的名字):
+    ///   - 当前 token 不是 `::` → 链到头;
+    ///   - `::` 后既不是 ident 也不是 `template` (如 `:: ~`) → 不是类型链;
+    ///   - `:: ident (` → 那是**类外成员定义**的声明符 (M55 的既有守卫), 停;
+    ///   - 上一段的 `>` 是从 `>>` 拆出来的 (`split_close`) → 紧跟的 `::` 属于
+    ///     **外层**模板 id ([temp.names]/2, D196), 不许在这里吃掉。
     fn parse_tpl_member_tail_after_cc(
         &mut self,
         name: String,
         args: Vec<MangleType>,
         depth: u32,
     ) -> Result<MangleType, CppParseError> {
-        self.bump(); // 吞 `::`
-        if self.at(CppKw::Template) {
-            self.bump(); // [temp.names] 消歧关键字, 不改变解析结果
+        let mut chain = MangleType::tpl_chain(name, args, Vec::new());
+        // 当前 `::` 是否可吃 (第一段由调用点保证可吃)
+        let mut at_link = true;
+        while at_link {
+            at_link = false;
+            if depth + 1 > MAX_TEMPLATE_DEPTH {
+                return Err(CppParseError::TemplateDepthExceeded {
+                    depth: depth + 1,
+                    max: MAX_TEMPLATE_DEPTH,
+                    span: self.span(),
+                });
+            }
+            self.bump(); // 吞 `::`
+            if self.at(CppKw::Template) {
+                self.bump(); // [temp.names] 消歧关键字, 不改变解析结果
+            }
+            let member = self.expect_ident()?;
+            let mut member_args = Vec::new();
+            let mut split_close = false;
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Lt,
+                    ..
+                }))
+            ) && self.looks_like_template_args_after_lt(true)
+            {
+                self.bump(); // 吞 `<`
+                let (ma, sc) = self.parse_template_args_until_gt(depth)?;
+                member_args = ma;
+                split_close = sc;
+            }
+            // 链尾不变量 (`tail` 非空) 由第一次迭代满足; 之后每次接一段。
+            chain = chain.tpl_push(TplSegment::with_args(member, member_args));
+            if split_close || !matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+                break;
+            }
+            // `::` 后必须是 `[template] ident`, 且不能是 `ident (` (声明符) —— 与
+            // 调用点原有的 M55/D169 守卫同一判据, 只是现在链的每一段都过它。
+            let next_is_name = matches!(
+                self.peek_token_at(1),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    ..
+                })) | Some(CppTok::Kw(CppKw::Template, _))
+            );
+            let next_is_declarator = matches!(
+                self.peek_token_at(2),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LParen,
+                    ..
+                }))
+            );
+            if next_is_name && !next_is_declarator {
+                at_link = true;
+            }
         }
-        let member = self.expect_ident()?;
-        let mut member_args = Vec::new();
-        if matches!(
-            &self.peek,
-            Some(CppTok::C(Tok {
-                kind: TokKind::Lt,
-                ..
-            }))
-        ) && self.looks_like_template_args_after_lt(true)
-        {
-            self.bump(); // 吞 `<`
-            member_args = self.parse_template_args_until_gt(depth)?.0;
-        }
-        Ok(MangleType::TplMember {
-            name,
-            args,
-            member,
-            member_args,
-        })
+        Ok(chain)
     }
 
     /// M53: 类型名之后 `< Args > [:: member]` 尾巴的**唯一**解析入口。
@@ -25801,18 +25830,22 @@ fn collect_types(ty: &MangleType, non_dependent: &mut HashSet<String>) {
                 collect_types(arg, non_dependent);
             }
         },
-        MangleType::TplMember {
-            name,
-            member,
-            args,
-            member_args,
-        } => {
-            non_dependent.insert(format!("{}.{}", name, member));
+        MangleType::TplMember { name, args, tail } => {
+            // D212: 整条链拼成一个 `.` 分隔的名字 (旧的 `name.member` 两槽写法在
+            // 三段链上会漏掉中间段), 链上每一段的实参表都递归收集。
+            let mut dotted = name.clone();
+            for l in tail {
+                dotted.push('.');
+                dotted.push_str(&l.name);
+            }
+            non_dependent.insert(dotted);
             for arg in args {
                 collect_types(arg, non_dependent);
             }
-            for arg in member_args {
-                collect_types(arg, non_dependent);
+            for l in tail {
+                for arg in &l.args {
+                    collect_types(arg, non_dependent);
+                }
             }
         },
         _ => {},
