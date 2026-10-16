@@ -1974,7 +1974,7 @@ mod tests {
         assert_eq!(got, 0x402234);
     }
 
-    // Additional x86_64 relocation coverage tests
+    // ---- Additional x86_64 relocation coverage tests ----
 
     #[test]
     fn abs32_zero_extends() {

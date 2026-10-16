@@ -1,124 +1,27 @@
 # GCC dg Test Suite — dcc 手动跳过列表
 #
-# 每行一个文件名或相对路径（相对 gcc.dg 目录），支持 prefix* glob 与精确匹配；
-# 以 # 开头为注释。由 scripts/gcc_dg_test.sh 读取。
-# dg-require-effective-target 不满足与 dg-skip-if 命中的用例由脚本自动跳过。
+# 每行一个文件名或相对路径（相对 gcc.dg 目录）。
+# 支持 prefix* glob 和精确匹配。
+# 以 # 开头的行为注释。
+#
+# 由 scripts/gcc_dg_test.sh 读取。
+#
+# 注意: dg-require-effective-target 不为 x86_64 的测试会被
+# 脚本自动跳过，不需要在此文件中列出。
+# dg-skip-if 也会被自动处理。
 
-# GCC 扩展类型 / builtin — 设计不支持
-torture/float16-floath.c
-torture/float128x-floath.c
-torture/dfp-default-init-3.c
-torture/bitint-107.c
-torture/bitint-97.c
-torture/pr116135.c
-torture/hardbool-ai.c
-torture/hardbool-i-5a.c
-torture/hardbool-ul-5a.c
-torture/hardbool-ul.c
-torture/hardbool-us-5a.c
-torture/hardbool.c
-torture/hardbool-5a.c
-torture/hardbool-i.c
-torture/hardbool-ll-5a.c
-torture/hardbool-ll.c
-torture/hardbool-s-5a.c
-torture/hardbool-s.c
-torture/hardbool-us.c
-torture/hardbool-vi.c
+# ── dcc 暂不支持的特性 ──
 
-# GCC 专有语法 / 内建
-torture/pr117363-1.c
-torture/pr123175-1.c
-torture/pr80122.c
-torture/pr86505.c
-torture/pr98219-1.c
-torture/pr98219-2.c
+# VLA (可变长度数组) — dcc 尚未实现完整 VLA 支持
+# 例如: vla-*.c
 
-# 优化器能力缺口（常量传播 / 别名 / VRP / 折叠）
-tree-ssa/ssa-fre-116.c
-tree-ssa/vrp-from-cst-agg-9.c
-tree-ssa/vrp-from-cst-agg-12.c
-tree-ssa/alias-28.c
-tree-ssa/pr23086.c
-tree-ssa/ssa-ccp-12.c
-tree-ssa/ssa-ccp-32.c
-tree-ssa/builtin-sprintf.c
-tree-ssa/pr43491.c
+# 复杂 inline asm — dcc 的 mini-asm 只支持已知 x86 指令子集
+# 会自动失败的可以在这里跳过
 
-# 测试树环境缺失
-torture/bitint-28.c
-torture/bitint-30.c
+# 多文件测试框架 — dg 需要配合其他 .c 文件
+# 这些测试涉及多个源文件，暂不处理
 
-# _BitInt / 复数常量等运行期缺口
-torture/bitint-99.c
-torture/bitint-1.c
-torture/bitint-2.c
-torture/bitint-52.c
-torture/bitint-58.c
-torture/bitint-64.c
-torture/bitint-73.c
-torture/bitint-100.c
-torture/builtin-math-7.c
-
-# dg-do link：优化器验证族（link_error 引用需消失）
-
-# (a) libm/builtin 常量折叠
-torture/builtin-cproj-1.c
-torture/builtin-explog-1.c
-torture/builtin-frexp-1.c
-torture/builtin-math-3.c
-torture/builtin-math-4.c
-torture/builtin-math-6.c
-torture/builtin-nonneg-1.c
-torture/builtin-minmax-1.c
-torture/builtin-modf-1.c
-torture/builtin-sqrt-cmp-1.c
-
-# (b) VRP / 范围传播
-tree-ssa/vrp-from-cst-agg-1.c
-tree-ssa/vrp-from-cst-agg-3.c
-tree-ssa/vrp-from-cst-agg-4.c
-tree-ssa/vrp-from-cst-agg-5.c
-tree-ssa/vrp-from-cst-agg-7.c
-tree-ssa/vrp-from-cst-agg-8.c
-tree-ssa/vrp39.c
-tree-ssa/vrp44.c
-tree-ssa/vrp45.c
-tree-ssa/vrp48.c
-tree-ssa/vrp49.c
-tree-ssa/vrp63.c
-tree-ssa/vrp64.c
-tree-ssa/vrp65.c
-tree-ssa/vrp68.c
-tree-ssa/vrp69.c
-tree-ssa/vrp76.c
-tree-ssa/vrp78.c
-tree-ssa/vrp80.c
-tree-ssa/vrp82.c
-tree-ssa/vrp85.c
-tree-ssa/vrp90.c
-tree-ssa/vrp114.c
-
-# (b) 同族的常量传播 / 别名 / 循环 / 数学恒等
-tree-ssa/20070302-1.c
-tree-ssa/alias-13.c
-tree-ssa/log_exp.c
-tree-ssa/loop-37.c
-tree-ssa/modref-10.c
-tree-ssa/pr14841.c
-tree-ssa/pr21582.c
-tree-ssa/pr27799.c
-tree-ssa/pr46076.c
-tree-ssa/return-value-range-1.c
-
-# (c) CCP / DCE / DSE / 复制传播 / FRE / LIM
-tree-ssa/ssa-ccp-33.c
-tree-ssa/ssa-copyprop-3.c
-tree-ssa/ssa-dce-7.c
-tree-ssa/ssa-dse-44.c
-tree-ssa/ssa-dse-45.c
-tree-ssa/ssa-lim-5.c
-tree-ssa/pr100359.c
-
-# (d) 函数指针去虚拟化（需 IPO/内联）
-tree-ssa/inline-2.c
+# ── 示例格式 (按需取消注释) ──
+# c/pr12345.c
+# vla-*.c
+# target/i386/avx-*.c

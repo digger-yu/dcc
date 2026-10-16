@@ -24,7 +24,6 @@ impl Codegen {
     ) {
         let mut bindings = Vec::new();
         let op_map = self.build_asm_operand_map(
-            asm_str,
             outputs,
             output_names,
             output_constraints,
@@ -69,20 +68,9 @@ impl Codegen {
         self.emit_resolved_asm_lines(&resolved_lines, true);
         for (i, binding) in bindings.iter().enumerate() {
             if binding.is_output && !binding.is_mem && i < outputs.len() {
-                self.writeback_asm_operand(
-                    &outputs[i],
-                    binding.reg,
-                    binding.xmm_width,
-                    binding.saved_addr_reg,
-                    binding.saved_addr_slot,
-                    Self::asm_gp_output_mask(&bindings),
-                );
+                self.writeback_asm_operand(&outputs[i], binding.reg, binding.xmm_width);
             }
         }
         let _ = clobbers;
-        // 文件级 asm 不跟函数帧，但地址暂存号同样要归还（池是逐函数复位的，
-        // 漏归还只会在同一函数外的后续 asm 上表现成号变少）；写回地址槽的
-        // sret 水位标记也在这里一并还原。
-        self.release_asm_mem_scratch(&bindings);
     }
 }

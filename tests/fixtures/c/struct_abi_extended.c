@@ -9,7 +9,7 @@
 // 7. 数组结构体 → 逐元素分类
 #include <stdio.h>
 
-// 1. 对齐填充结构体
+// --- 1. 对齐填充结构体 ---
 // struct { double x; } 自然大小 8 字节, 对齐 16 后大小 16 字节.
 // 第二个 8 字节为填充, 无字段数据 → [SSE, SSEUP] → xmm0
 struct aligned_d {
@@ -26,7 +26,7 @@ double get_aligned(struct aligned_d s) {
     return s.x;
 }
 
-// 2. 混合 float/int: {double, int} 12 字节
+// --- 2. 混合 float/int: {double, int} 12 字节 ---
 // 第一个 eightbyte: SSE (double), 第二个: INTEGER (int)
 // SSE + INTEGER → Memory → 栈传
 struct mixed_di {
@@ -45,7 +45,7 @@ double check_mixed(struct mixed_di s) {
     return s.d + s.i;
 }
 
-// 3. 含 SIMD 向量的结构体
+// --- 3. 含 SIMD 向量的结构体 ---
 typedef float v4f __attribute__((vector_size(16)));
 
 struct with_vec {
@@ -62,7 +62,7 @@ float sum_vec(struct with_vec s) {
     return s.v[0] + s.v[1] + s.v[2] + s.v[3];
 }
 
-// 4. 联合 float/int
+// --- 4. 联合 float/int ---
 union fi_union {
     float f;
     int i;
@@ -74,7 +74,7 @@ double check_union(union fi_union u) {
     return (double)u.f + (double)u.i;
 }
 
-// 5. 嵌套结构体
+// --- 5. 嵌套结构体 ---
 struct inner {
     double a;
     double b;
@@ -95,7 +95,7 @@ struct outer make_nested(double a, double b) {
     return o;
 }
 
-// 6. 位域结构体
+// --- 6. 位域结构体 ---
 struct bitfield_s {
     int a : 4;
     int b : 4;
@@ -106,7 +106,7 @@ int check_bitfield(struct bitfield_s s) {
     return s.a + s.b + s.c;
 }
 
-// 7. 双 double 结构体 (已有测试覆盖, 此处验证返回值)
+// --- 7. 双 double 结构体 (已有测试覆盖, 此处验证返回值) ---
 struct two_d {
     double x;
     double y;
@@ -123,7 +123,7 @@ double sum_two_d(struct two_d s) {
     return s.x + s.y;
 }
 
-// 8. 结构体含向量 + 整数 (24 字节 → Memory)
+// --- 8. 结构体含向量 + 整数 (24 字节 → Memory) ---
 // NOTE: >16 字节结构体走 Memory 路径, 向量数据通过 GP 寄存器中转
 // 可能丢失精度 (dcc 内部标量化约定). 此处仅验证调用不 crash.
 struct vec_int {

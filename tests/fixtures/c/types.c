@@ -1,4 +1,4 @@
-/* type system - sizeof/alignof for all basic types */
+/* M2.1: type system - sizeof/alignof for all basic types */
 #include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>

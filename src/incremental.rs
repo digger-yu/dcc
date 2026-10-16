@@ -1,6 +1,6 @@
 // src/incremental.rs - 增量编译: 源文件哈希 + 目标文件更新检查
 //
-// 编译是纯函数 (源 + 标志 -> 目标). 若输入未变, 输出无需重算.
+// 第一性原理: 编译是纯函数 (源 + 标志 -> 目标). 若输入未变, 输出无需重算.
 // 实现: 对 (源内容, 相关编译标志) 计算哈希, 与缓存对比; 命中则跳过编译.
 
 use std::collections::hash_map::DefaultHasher;
@@ -139,11 +139,10 @@ impl IncrementalCache {
         }
     }
 
-    /// 计算 (源内容 + 编译标志 + 编译器自身) 的指纹.
+    /// 计算 (源内容 + 编译标志) 的指纹.
     ///
-    /// 指纹 = hash(source_content, relevant_flags, exe_size, exe_mtime).
-    /// 相关标志: 影响输出二进制的所有编译选项; 最后两项把「哪一版 dcc 写的条目」也钉进
-    /// key（理由见下面第 6 条）。
+    /// 指纹 = hash(source_content, relevant_flags).
+    /// 相关标志: 影响输出二进制的所有编译选项.
     fn compute_fingerprint(&self, cfg: &Config, input: &Path) -> Option<String> {
         // 读源文件内容
         let source_content = fs::read(input).ok()?;
@@ -201,8 +200,6 @@ impl IncrementalCache {
         cfg.sanitizers.cov_pc_table.hash(&mut hasher);
         // Stack protector
         cfg.stack_protector.hash(&mut hasher);
-        cfg.stack_protector_strong.hash(&mut hasher);
-        cfg.stack_protector_guard_symbol.hash(&mut hasher);
         // Unwind tables
         cfg.unwind_tables.hash(&mut hasher);
         // Bounds check
@@ -215,32 +212,10 @@ impl IncrementalCache {
         cfg.strict_aliasing.hash(&mut hasher);
         // Strict overflow
         cfg.strict_overflow.hash(&mut hasher);
-        // PIC: 改 switch 跳表能不能上表（直接改产物字节）
-        cfg.pic.hash(&mut hasher);
         // Short wchar
         cfg.short_wchar.hash(&mut hasher);
         // No common
         cfg.no_common.hash(&mut hasher);
-        // 对齐类标志: 直接改每条函数入口/循环头/跳转目标前的 nop 填充，
-        // 不进指纹就会把「改了 -falign-* 之前」的代码当缓存命中端出去。
-        cfg.align_loops.hash(&mut hasher);
-        cfg.align_jumps.hash(&mut hasher);
-        cfg.align_functions.hash(&mut hasher);
-        // 同一类的缺口（本轮逐个对过 `cli::Config` 的字段表）：这几项都直接改字节，
-        // 不进指纹就是拿旧字节当命中。
-        //   * `patchable_function_entry`：函数入口前的 nop 前缀长度（内核传 =16,16）；
-        //   * `cf_protection`：`branch/full` 时每个入口多一条 `endbr64`；
-        //   * `asm_fallback`：`gas` 档整 TU 走文本+`as`，产物由另一条发射路径出；
-        //   * `march`/`mcpu`：指令选型；
-        //   * `data_sections`：每个变量独立 section，节表与重定位全变；
-        //   * `file_prefix_maps`：调试目录前缀写进 DWARF。
-        cfg.patchable_function_entry.hash(&mut hasher);
-        cfg.cf_protection.hash(&mut hasher);
-        (cfg.asm_fallback as u8).hash(&mut hasher);
-        cfg.march.hash(&mut hasher);
-        cfg.mcpu.hash(&mut hasher);
-        cfg.data_sections.hash(&mut hasher);
-        cfg.file_prefix_maps.hash(&mut hasher);
         // Ftrace mode
         (cfg.ftrace_mode as u8).hash(&mut hasher);
         // Stack clash protection
@@ -277,9 +252,6 @@ impl IncrementalCache {
         for path in &cfg.include_paths {
             path.hash(&mut hasher);
         }
-
-        // 6. 编译器自身的指纹：换二进制就必须作废缓存。
-        crate::incremental::hash_compiler_binary(&mut hasher);
 
         let hash_value = hasher.finish();
         Some(format!("{:016x}", hash_value))
@@ -321,51 +293,6 @@ pub fn should_use_incremental(cfg: &Config, input: &Path) -> bool {
     true
 }
 
-/// 把「当前这个编译器二进制」的身份混进任意 hasher。**只留一份实现**：compile 缓存
-/// （本模块 `compute_fingerprint`）与 include 预处理缓存（`preproc.rs::hash_macro_state`）
-/// 都必须带这一层。
-///
-/// 为什么必须：指纹原本只覆盖「源内容 + 影响输出的选项」，于是改一行前端/codegen 重编
-/// dcc 之后，全树仍会命中上一版编译器写下的条目。两个实测现场：
-///   * 修好解析器缺陷、`make clean` 重跑，产物里还是旧编译器的字节（几千条旧条目）；
-///   * 修好预处理器「宏体内跨行注释」的缺陷后，真树仍报同一个错 —— 因为 `~/.dcc` 里 12 GB
-///     旧预处理输出在回放。当时只能手删缓存目录；而「记得手动清缓存」是纪律条款不是机制，
-///     目标要求「每一个字节都由当前这版 dcc 产生」，所以必须自动化。
-///
-/// 取**内容**而不是 size+mtime。两条都有实测代价：
-///   * 想要的判据是「字节相同的编译器 ⇒ 产物字节相同 ⇒ 缓存可继续用」。mtime 给不出这个
-///     判据，而且反向也不成立：按 用 `install -m 0755` 把 `target/release/dcc` 装成
-///     全树只读快照时，两个文件 md5 逐字相同、mtime 不同一 ⇒ 12 GB 预处理缓存整批作废。
-///     量到的代价：一个内核 TU 冷读 46.2 s、同一份输出命中缓存 0.8 s；~1 万个对象就是
-///     几十小时纯重复劳动（本机实测：`/tmp/twice.sh`）。
-///   * 读一次 12 MB 是毫秒级（`[u8]` 的 `Hash` 走 `write` 批量路径，不是逐字节），相对
-///     它省下的一次全树重预处理可以忽略。
-/// 拿不到就退回 size + mtime（只少一层精度，与旧行为一致），再拿不到就不混这一项。
-pub fn hash_compiler_binary<H: std::hash::Hasher>(hasher: &mut H) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    if let Ok(bytes) = fs::read(&exe) {
-        bytes.hash(hasher);
-        return;
-    }
-    if let Ok(md) = fs::metadata(&exe) {
-        md.len().hash(hasher);
-        if let Ok(t) = md.modified() {
-            match t.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => {
-                    d.as_secs().hash(hasher);
-                    d.subsec_nanos().hash(hasher);
-                },
-                Err(_) => {
-                    // 系统时钟早于 epoch：拿不到单调可用的读数，这一层保护本轮不生效
-                    0u64.hash(hasher);
-                },
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,22 +314,9 @@ mod tests {
             defines: vec![],
             dump_ast: false,
             verbose: false,
-            // `Config` 新增了链接期透传参数（见 `cli.rs`），测试夹具跟着补齐，
-            // 否则 `cargo test` 连编译都过不去（本次只补字段，不改用例语义）。
-            host_link_args: vec![],
             relocatable: true,
             link_mode: false,
-            // `-static` / `-gmlt` / `-mrecord-mcount` 三个旗标加入 `Config` 后夹具没跟上，
-            // `cargo test` 连库都编不过（本处只补字段，不改用例语义）。
-            link_static: false,
-            debug_line_tables_only: false,
-            record_mcount: false,
             emit_asm: false,
-            asm_fallback: crate::cli::AsmFallback::default(),
-            // 本轮补：指纹新增的 `cf_protection` 必须在夹具里有个确定值（只补字段，不改用例语义）。
-            // 其余五项（`patchable_function_entry`/`march`/`mcpu`/`data_sections`/
-            // `file_prefix_maps`）夹具本来就有，不在这里重复写。
-            cf_protection: false,
             preprocess_only: false,
             dump_macros: false,
             force_includes: vec![],
@@ -421,9 +335,7 @@ mod tests {
             sse: true,
             kernel_code_model: false,
             auto_var_init_zero: false,
-            fp_int_builtin_inexact: false, // 夹具 std=Gnu23 ⇒ C23 默认精确
             stack_protector: false,
-            stack_protector_strong: false,
             unwind_tables: true,
             function_return_thunk_extern: false,
             indirect_branch_thunk_extern: false,
@@ -440,9 +352,6 @@ mod tests {
             input_lang: crate::cli::InputLang::C,
             as_options: vec![],
             m32: false,
-            m16: false,
-            // `-mregparm` 加入 `Config` 后夹具跟着补齐（只补字段，不改用例语义）。
-            mregparm: None,
             parallel_codegen: false,
             jobs: None,
             permissive: false,
@@ -458,7 +367,6 @@ mod tests {
             link_opts: crate::link::link_opts::LinkOpts::default(),
             link_libs: vec![],
             whole_archive_libs: vec![],
-            whole_archive_inputs: vec![],
             lib_search_paths: vec![],
             gc_sections_root: vec![],
             no_semantic_interposition: false,
@@ -473,7 +381,6 @@ mod tests {
             warn_int_truncation: false,
             warn_implicit_decl: true,
             warn_undef: false,
-            undef_builtins: false,
             warn_implicit_fallthrough: true,
             diag_color: crate::diagnostics::ColorPolicy::Auto,
             diag_format: crate::diagnostics::FormatStyle::Github,
@@ -485,11 +392,9 @@ mod tests {
             linker_script: None,
             ftrace_mode: crate::cli::FtraceMode::None,
             stack_protector_guard_reg: crate::cli::StackGuardReg::Fs,
-            stack_protector_guard_symbol: None,
             stack_clash_protection: false,
             strict_aliasing: true,
             strict_overflow: true,
-            pic: false,
             short_wchar: false,
             no_common: false,
             cli_warnings: vec![],
@@ -508,7 +413,6 @@ mod tests {
             fp_contract_mode: crate::cli::FpContractMode::Default,
             align_loops: 0,
             align_jumps: 0,
-            align_functions: 0,
             profile_parse: false,
             ipa_sra: crate::ipa_sra::IpaSraConfig::default(),
             profile: crate::profile::ProfileConfig::default(),

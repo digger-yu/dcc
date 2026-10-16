@@ -1,4 +1,4 @@
-//! C++20 协程 native 降级 —— 协程帧 + 挂起点 CFG→状态机 + promise/awaiter 协议
+//! M52: C++20 协程 native 降级 —— 协程帧 + 挂起点 CFG→状态机 + promise/awaiter 协议
 //!
 //! 这是 `src/cpp/coroutine.rs` (legacy 字符串模板路径) 的 native 后端替代实现:
 //! 在 [`crate::cpp::native::lower_decls_native`] 入口之前, 把整个 TU 的 AST 重写为
@@ -108,7 +108,9 @@ const DESTROY_PREFIX: &str = "dcc_coro_destroy_";
 /// 零数据成员 awaiter 的占位字段 (保证槽可整体存取).
 const AWAITER_PAD: &str = "dcc_coro_pad";
 
+// ---------------------------------------------------------------------------
 // 小构造器
+// ---------------------------------------------------------------------------
 
 fn ident(n: &str) -> CppExpr {
     CppExpr::Ident(n.to_string())
@@ -218,7 +220,9 @@ fn is_scalar_ty(t: &MangleType) -> bool {
     )
 }
 
+// ---------------------------------------------------------------------------
 // AST 可变遍历器 (Pass 1 / Pass 2 共用)
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -597,7 +601,7 @@ impl<'a> Rewriter<'a> {
                 }
             },
             // 多 init-declarator: 共享 decl-specifier 扫一次, 每个 declarator
-            // 初始化式各自扫一遍 (只扫第一个会漏掉后续变量的 await 点)。
+            // 的初始化式各自扫一遍 (只扫第一个会漏掉后续变量的 await 点)。
             CppStmt::LocalVarList { spec, declarators } => {
                 self.ty(&mut spec.ty);
                 for d in declarators.iter_mut() {
@@ -788,7 +792,9 @@ fn collect_stmt_env(s: &CppStmt, env: &mut HashMap<String, MangleType>) {
     }
 }
 
+// ---------------------------------------------------------------------------
 // 声明索引 / promise 解析
+// ---------------------------------------------------------------------------
 
 /// 递归收集 TU 里所有类定义, 同时以**裸名**与**限定名** (`std::suspend_always`)
 /// 两个键登记 —— dcc 的解析器把限定类型名原样存进 `Class("std::X")`, 故 promise
@@ -910,7 +916,9 @@ fn promise_member_ret(cd: &ClassDecl, meth: &str) -> Option<MangleType> {
     None
 }
 
+// ---------------------------------------------------------------------------
 // 协程语句检测
+// ---------------------------------------------------------------------------
 
 /// 语句序列 (递归) 是否含协程挂起/返回语句.
 fn stmts_have_coro(body: &CppBody) -> bool {
@@ -972,7 +980,9 @@ fn decl_has_coro(d: &CppDecl) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
 // Pass 3: 挂起点 CFG → 状态机
+// ---------------------------------------------------------------------------
 
 /// 一个臂 (状态机基本块) 的出口动作.
 #[derive(Clone, Debug, Default)]
@@ -1349,7 +1359,9 @@ impl Machine {
         }
     }
 
+    // ------------------------------------------------------------------
     // 反向编译: 语句序列 → 臂图
+    // ------------------------------------------------------------------
 
     /// 编译 `stmts`, 正常结束流向 `exit`; 返回该序列的入口臂号.
     /// `brk` / `cont` 是外层 break / continue 目标 (None = 不在循环内).
@@ -1421,7 +1433,7 @@ impl Machine {
             },
             CppStmt::LocalVarList { spec, declarators } => {
                 // 静态存储期在协程里本来就不支持 (见 StaticLocal), 多 declarator
-                // static 声明同样显式报错, 不能静默丢初始化式。
+                // 的 static 声明同样显式报错, 不能静默丢初始化式。
                 if spec.is_static {
                     return Err(
                         "function-local static storage duration inside a coroutine is not supported"
@@ -1681,7 +1693,9 @@ impl Machine {
         Ok(a)
     }
 
+    // ------------------------------------------------------------------
     // 臂图 → CppStmt
+    // ------------------------------------------------------------------
 
     /// 臂号 → `dcc_coro_state` 里落存的 case 常量.
     ///
@@ -1981,7 +1995,9 @@ fn ty_text(t: &MangleType) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
 // 提升 (promotion): 形参 / 局部量 → 帧字段
+// ---------------------------------------------------------------------------
 
 /// 帧槽 (awaiter 槽 / 提升的形参与局部量) 可整体存取的类型 —— **单一真源**.
 ///
@@ -2232,7 +2248,9 @@ fn reject_nested_coroutines(decls: &[CppDecl]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
 // 入口
+// ---------------------------------------------------------------------------
 
 /// 把含协程的 TU 重写为等价的普通 C++20 AST.
 ///
@@ -2247,7 +2265,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
     let mut typedefs = HashMap::new();
     index_typedefs(&out, &mut typedefs);
 
-    // 协程函数清单 + promise 归属
+    // ---- 协程函数清单 + promise 归属 -------------------------------------
     let mut coros: Vec<(usize, String, String)> = Vec::new();
     for (i, d) in out.iter().enumerate() {
         if let CppDecl::FreeFn {
@@ -2304,7 +2322,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         });
     }
 
-    // Pass 1 / Pass 2
+    // ---- Pass 1 / Pass 2 --------------------------------------------------
     let mut rw = Rewriter::new(Mode::HandleTypes, &promises, &classes);
     for d in out.iter_mut() {
         rw.decl(d);
@@ -2326,7 +2344,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
     let mut fn_rets = HashMap::new();
     index_fn_rets(&out, &mut fn_rets);
 
-    // Pass 3: 每个协程函数 → 帧字段 + 状态机 + ramp
+    // ---- Pass 3: 每个协程函数 → 帧字段 + 状态机 + ramp ---------------------
     let mut pad_classes: HashSet<String> = HashSet::new();
     let mut generated: Vec<CppDecl> = Vec::new();
     let mut protos: Vec<CppDecl> = Vec::new();
@@ -2505,7 +2523,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         }
     }
 
-    // 共用 promise 的路由跳板
+    // ---- 共用 promise 的路由跳板 -------------------------------------------
     // `std::coroutine_handle<P>::resume()` 在降级后只能按 promise 类型找入口,
     // 而帧 == promise 对象无法区分它属于哪个协程函数 —— 用归属号补上这一信息.
     for p in &route_order {
@@ -2539,7 +2557,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         });
     }
 
-    // awaiter 占位字段注入
+    // ---- awaiter 占位字段注入 --------------------------------------------
     // 排序后注入: HashSet 迭代序按进程随机, 必须固定否则同源码两次编译产物不同.
     let mut pad_sorted: Vec<&String> = pad_classes.iter().collect();
     pad_sorted.sort();
@@ -2550,7 +2568,7 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         }
     }
 
-    // 帧分配器与帧入口前向声明 (仅当 TU 里还没有时注入)
+    // ---- 帧分配器与帧入口前向声明 (仅当 TU 里还没有时注入) -----------------
     let mut existing: HashSet<String> = HashSet::new();
     for d in &out {
         if let CppDecl::FreeFn { name, .. } = d {
@@ -2585,7 +2603,9 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
     Ok(header)
 }
 
+// ---------------------------------------------------------------------------
 // 单元测试
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2785,7 +2805,7 @@ void coro_release(GenPromise* p) {
          co_return;\n\
          }\n";
 
-    // 状态机形状
+    // ---- 状态机形状 ----------------------------------------------------
 
     #[test]
     fn arm_case_values_never_prefix_collide() {
@@ -3011,7 +3031,7 @@ Generator rp() { co_yield 7; co_return; }
         assert!(t.contains("\"dcc_coro_done\""), "应发射终态 done 标记");
     }
 
-    // promise / awaiter 协议识别
+    // ---- promise / awaiter 协议识别 -------------------------------------
 
     #[test]
     fn handle_protocol_calls_are_rewritten_to_frame_entries() {
@@ -3238,7 +3258,7 @@ Generator ap() { co_yield 1; co_return; }
         assert!(e.contains("no top-level coroutine function"), "{}", e);
     }
 
-    // 诊断 (不静默误编译)
+    // ---- 诊断 (不静默误编译) -----------------------------------------
 
     #[test]
     fn missing_initial_suspend_is_reported() {
@@ -3314,7 +3334,7 @@ Generator fp3() { co_yield 1; co_return; }
     #[test]
     fn non_trivially_copyable_awaiter_is_reported() {
         // 帧槽读写是裸整块 `mov`, 不会调用用户拷贝赋值/维护 vptr —— 非平凡可复制
-        // awaiter 必须显式拒绝, 不能静默按位拄.
+        // 的 awaiter 必须显式拒绝, 不能静默按位拄.
         let src = r#"
 struct VFat {
     long a;

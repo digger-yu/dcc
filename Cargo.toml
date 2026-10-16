@@ -7,33 +7,43 @@ description = "DCC: Digger C compiler. A suckless C compiler."
 license    = "Apache-2.0"
 
 [features]
+# GCC source tree integration tests (libdecnumber, etc.)
+gcc_src = []
+# Stage 10.4: 启用 strip_cpp_keywords 主路径与 legacy 字符级剥除 pass。
+# 默认编译 (无该 feature) 不再调用 `cpp::lower::strip_cpp_keywords`,
+# 仅在显式打开时保留 (例如 nightly CI 验证 legacy C 文本 fallback)。
 legacy-strip-debug = []
-default            = []
-arm                = []
-mips               = []
-all-backends       = ["arm", "mips"]
+
+# 历史遗留的空 feature 别名: aarch64/arm/mips/mips64/riscv64 后端现在**无条件**
+# 参与构建(见 src/codegen/mod.rs), 这些名字仅为兼容旧脚本/CI 调用而保留, 不再
+# 控制任何代码路径。新代码请使用运行期 FeatureSet 能力查询, 不要再加 gate。
+default = []
+arm = []
+mips = []
+# 同时打开两个家族
+all-backends = ["arm", "mips"]
 
 [profile.release]
-opt-level       = 3
-lto             = false
-codegen-units   = 16
-strip           = "symbols"
-panic           = "abort"
+opt-level = 3
+lto       = false
+codegen-units = 16
+strip     = "symbols"
+panic     = "abort"
 
 [profile.dev]
 opt-level = 0
 debug     = true
 
 [dependencies]
-elf          = "0.8"
-anyhow       = "1"
-miniz_oxide  = "0.8"
-zstd         = "0.13"
-serde        = { version = "1.0", features = ["derive"] }
-toml         = "0.8"
-# libm: 编译期常量折叠 __builtin_<math>* 用 (const_eval)。宿主 libm 在
-# 编译期不可调用, 这里用 Rust 纯实现提供 erf/tgamma/nextafter 等 std 缺失项。
-libm         = "0.2"
+# ELF parsing/generation (internal module)
+elf = "0.8"
+# Error handling
+anyhow = "1"
+# Minimal external dependencies for DWARF compression
+miniz_oxide = "0.8"
+zstd = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
 
 [[bin]]
 name = "dcc"
@@ -45,18 +55,9 @@ path = "src/fixdep.rs"
 
 [workspace]
 default-members = ["."]
-members         = []
-
-# clippy 基线：`cargo clippy --all-targets -- -D warnings` 必须零告警（pre-commit 门禁）。
-# 这里只放「本项目的写法本身就是刻意的」几条，其余一律按 clippy 的建议改。
-[lints.clippy]
-# 中文注释按「一句话一行」排版，不跟 clippy 的 markdown 列表续行规则。
-doc_lazy_continuation       = "allow"
-doc_overindented_list_items = "allow"
-# 后端/发射器的分派与递归函数天然参数多、返回类型复杂；抽类型只会让调用点更难读。
-too_many_arguments = "allow"
-type_complexity    = "allow"
-# AST 枚举按值传递：大变体刻意不装箱（Box 会给每次匹配加一层间接）。
-large_enum_variant = "allow"
-# 位布局/寄存器池这类代码要同时索引多个数组，`for i in 0..n` 比 zip 更直白。
-needless_range_loop = "allow"
+members = [
+    # Empty on purpose - main package doesn't use workspace members
+]
+exclude = [
+    "scripts/codegen-gen",
+]

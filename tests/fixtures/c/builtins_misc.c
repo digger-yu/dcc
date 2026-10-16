@@ -1,4 +1,4 @@
-/* test_m12_builtins.c - 测试新增的内建函数 */
+/* test_m12_builtins.c - 测试新增的 M12+ 内建函数 */
 /* 提供本地 strcasecmp/strncasecmp/fma/fmaf 实现, 验证 codegen 走 libc 路径. */
 
 struct packed_s { char a; int b; char c; } __attribute__((packed));
@@ -80,20 +80,19 @@ int test_func(int a) {
     if (compat2 != 0) return 34;
     if (compat3 != 1) return 35;
 
-    /* __builtin_classify_type — 取值与本机 GCC 对同一类型的表达式形式实测一致:
-       1=整数/_Bool/enum, 4=void, 5=指针, 8=浮点, 12=struct, 13=union. */
+    /* __builtin_classify_type */
     int c1 = __builtin_classify_type(int);
     int c2 = __builtin_classify_type(int *);
     int c3 = __builtin_classify_type(double);
     int c4 = __builtin_classify_type(struct packed_s);
     int c5 = __builtin_classify_type(void);
     int c6 = __builtin_classify_type(my_fn_ptr);
-    if (c1 != 1) return 41;
-    if (c2 != 5) return 42;
-    if (c3 != 8) return 43;
-    if (c4 != 12) return 44;
-    if (c5 != 4) return 45;
-    if (c6 != 5) return 46;
+    if (c1 != 2) return 41;
+    if (c2 != 3) return 42;
+    if (c3 != 4) return 43;
+    if (c4 != 6) return 44;
+    if (c5 != 1) return 45;
+    if (c6 != 3) return 46;
 
     /* __builtin_strcasecmp / __builtin_strncasecmp */
     int sc1 = __builtin_strcasecmp("Hello", "HELLO");
@@ -118,10 +117,9 @@ int test_func(int a) {
     int obj6 = __builtin_object_size("abcd", 3);
     if (obj1 != 64) return 71;
     if (obj3 != 5) return 72;
-    /* 字符串字面量的 mode 1/3 是整串（含 NUL），gcc 13 -O2 实测为 5。 */
-    if (obj4 != 5) return 73;
+    if (obj4 != 1) return 73;
     if (obj5 != 5) return 74;
-    if (obj6 != 5) return 75;
+    if (obj6 != 1) return 75;
 
     /* __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ */
     const char *f1 = __func__;

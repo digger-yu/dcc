@@ -18,7 +18,7 @@ if [[ -z "$COMPILE_LOG" ]]; then
     exit 1
 fi
 
-# 从日志中提取统计数据
+# ── 从日志中提取统计数据 ──
 parse_stats() {
     local log="$1"
     if [[ ! -f "$log" ]]; then
@@ -39,7 +39,7 @@ parse_stats() {
     echo "${total:-0} ${pass:-0} ${fail:-0} ${skip:-0}"
 }
 
-# 从日志中提取失败列表
+# ── 从日志中提取失败列表 ──
 parse_failures() {
     local log="$1"
     if [[ ! -f "$log" ]]; then
@@ -48,7 +48,7 @@ parse_failures() {
     grep -E '^\s+FAIL\s+' "$log" | sed 's/^\s*FAIL\s\+//' || true
 }
 
-# 从日志中提取跳过列表
+# ── 从日志中提取跳过列表 ──
 parse_skips() {
     local log="$1"
     if [[ ! -f "$log" ]]; then
@@ -57,7 +57,7 @@ parse_skips() {
     grep -E '^\s+SKIP\s+' "$log" | sed 's/^\s*SKIP\s\+//' || true
 }
 
-# 计算通过率
+# ── 计算通过率 ──
 calc_rate() {
     local total="$1" pass="$2"
     if [[ "$total" -eq 0 ]]; then
@@ -67,20 +67,7 @@ calc_rate() {
     awk "BEGIN { printf \"%.2f%%\", ($pass / $total) * 100 }"
 }
 
-# 仓库内文件的可点击链接
-# Job Summary 里的相对链接按仓库根页面解析, `tests/skip/x.txt` 会被拼成
-# https://github.com/<owner>/<repo>/tests/skip/x.txt (缺 /blob/<sha>/),
-# 因此用 Actions 注入的环境变量拼绝对地址; 本地运行退回相对路径。
-repo_blob_url() {
-    local path="$1"
-    if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
-        echo "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA:-main}/${path}"
-    else
-        echo "$path"
-    fi
-}
-
-# 解析日志
+# ── 解析日志 ──
 read -r c_total c_pass c_fail c_skip <<< "$(parse_stats "$COMPILE_LOG")"
 if [[ -n "$RUN_LOG" && -f "$RUN_LOG" ]]; then
     read -r r_total r_pass r_fail r_skip <<< "$(parse_stats "$RUN_LOG")"
@@ -97,7 +84,7 @@ c_rate=$(calc_rate "$c_total" "$c_pass")
 r_rate=$(calc_rate "$r_total" "$r_pass")
 g_rate=$(calc_rate "$g_total" "$g_pass")
 
-# 提取列表
+# ── 提取列表 ──
 compile_failures=$(parse_failures "$COMPILE_LOG")
 run_failures=""
 if [[ -n "$RUN_LOG" && -f "$RUN_LOG" ]]; then
@@ -109,7 +96,7 @@ if [[ -n "$RUN_LOG" && -f "$RUN_LOG" ]]; then
     run_skips=$(parse_skips "$RUN_LOG")
 fi
 
-# 输出 Markdown
+# ── 输出 Markdown ──
 echo "# GCC dg Test Results"
 echo ""
 echo "## Summary"
@@ -123,7 +110,7 @@ fi
 echo "| **Total**| **$g_total** | **$g_pass** | **$g_fail** | **$g_skip** | **$g_rate** |"
 echo ""
 
-# 失败详情 (按类型分类)
+# ── 失败详情 (按类型分类) ──
 all_failures="${compile_failures}
 ${run_failures}"
 all_failures=$(echo "$all_failures" | sed '/^$/d')
@@ -172,7 +159,7 @@ else
     echo ""
 fi
 
-# 跳过详情 (按原因分类)
+# ── 跳过详情 (按原因分类) ──
 all_skips="${compile_skips}
 ${run_skips}"
 all_skips=$(echo "$all_skips" | sed '/^$/d')
@@ -180,7 +167,7 @@ all_skips=$(echo "$all_skips" | sed '/^$/d')
 if [[ -n "$all_skips" ]]; then
     echo "## Skipped Tests"
     echo ""
-    echo "See [gcc_dg_skip.txt]($(repo_blob_url tests/skip/gcc_dg_skip.txt)) for manually skipped items."
+    echo "See [gcc_dg_skip.txt](tests/skip/gcc_dg_skip.txt) for manually skipped items."
     echo ""
 
     # 按 skip 原因分类统计

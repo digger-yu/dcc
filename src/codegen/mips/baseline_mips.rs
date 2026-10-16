@@ -1,12 +1,9 @@
 // src/codegen/mips.rs - MIPS32 后端 (O32 ABI)
 
 use crate::ast::{BinOp, BlockItem, Decl, Expr, FuncDecl, Program, Stmt, UnOp};
-use crate::codegen::mips::insn::Insn;
 use crate::codegen::shared::asm_constraints::{
     self, resolve_asm_operands, resolve_asm_template_enhanced, AsmArch,
 };
-use crate::codegen::shared::asm_operand::LayoutMap;
-use crate::codegen::shared::asm_source::AsmPassthroughRecord;
 use crate::codegen::shared::elf::{
     self, ElfRela, ElfSection, ElfSym, SHF_ALLOC, SHF_GNU_RETAIN, SHT_PROGBITS, STB_GLOBAL,
     STB_LOCAL, STB_WEAK, STT_FUNC, STT_GNU_IFUNC,
@@ -32,8 +29,6 @@ pub struct MipsCodegen {
     pub relocations: Vec<ElfRela>,
     pub rodata_relocations: Vec<ElfRela>,
     pub func_sizes: HashMap<String, u64>,
-    /// 迁移期: 写入侧继续用此 HashMap; 读取侧请走 `Self::snapshot_layout()`。
-    /// 注: mips64.rs 平级模块直接读字段属遗留, 后续也要改走 snapshot。
     pub labels: HashMap<String, u64>,
     locals: HashMap<String, i32>,
     global_rodata: HashMap<String, u64>,
@@ -56,12 +51,8 @@ pub struct MipsCodegen {
     raw_global_asm_lines: Vec<String>,
     /// 函数级内联 asm 原始文本行: (函数名, 行列表)
     raw_func_asm_lines: Vec<(String, Vec<String>)>,
-    /// dcc 编不出、必须透传给 GAS 的行记录 (TU 级降级判据, 由 asm_source 产出)。
-    /// 注意: 这里只记事实, 不在本后端报错也不降级。
-    /// 这两个字段必须是 `pub`: `mips64.rs` 是平级模块, 组装 CommonImage 时要直接读它们。
-    pub asm_passthrough: Vec<crate::codegen::shared::asm_source::AsmPassthroughRecord>,
-    /// 透传语句在 .text 内的起点与其 GAS 行 (降级时按位插入文本)。
-    pub asm_passthrough_regions: Vec<(u64, Vec<String>)>,
+    /// -S 模式标志: true 时保留 asm 文本输出, false 时编码机器码
+    asm_text_mode: bool,
     /// exec 模式入口地址
     entry: u64,
     /// exec 模式 _start 中 JAL main 的指令位置
@@ -80,7 +71,7 @@ pub struct MipsCodegen {
     canary_slot_off: i32,
     /// -mrecord-mcount: ftrace call site positions for __mcount_loc section
     mcount_loc_entries: Vec<(u64, String)>,
-    /// 编译诊断
+    /// 编译诊断 (未识别内联汇编指令等)
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     _target: Target,
 }
@@ -115,8 +106,7 @@ impl MipsCodegen {
             continue_labels: Vec::new(),
             raw_global_asm_lines: Vec::new(),
             raw_func_asm_lines: Vec::new(),
-            asm_passthrough: Vec::new(),
-            asm_passthrough_regions: Vec::new(),
+            asm_text_mode: false,
             entry: if relocatable { 0 } else { 0x400000 + 52 + 32 },
             start_call_pos: None,
             is_current_func_variadic: false,
@@ -135,47 +125,36 @@ impl MipsCodegen {
         self.source_name = name.into();
     }
 
-    /// 产出当前 `labels`/`func_sizes` 的只读快照 (`LayoutMap`)。
-    pub(crate) fn snapshot_layout(&self) -> LayoutMap {
-        let text_end = self.entry + self.code.len() as u64;
-        LayoutMap::snapshot(&self.labels, &self.func_sizes, text_end)
+    pub fn set_asm_text_mode(&mut self, v: bool) {
+        self.asm_text_mode = v;
     }
 
-    /// 指令记录统一发射入口 (MIPS 定长 4 字节, 大端).
-    pub(crate) fn emit_insn(&mut self, insn: &crate::codegen::mips::insn::Insn) -> bool {
-        match insn.encode_bytes() {
-            Some(bytes) => {
-                self.code.extend_from_slice(&bytes);
-                true
-            },
-            None => false,
-        }
-    }
-
-    /// 处理一条已解析的 asm 语句 —— 薄壳。
-    ///
-    /// 策略、编码、透传判定全部在 `asm_source::record_asm_stmt` (全仓唯一实现);
-    /// 本后端只提供数据容器 (见下方 `AsmStmtSink` 实现)。旧版本在这里各自
-    /// 写了一份“能不能编、编不出怎么报告”的逻辑, 5 个后端 5 微妙不一致。
-    ///
-    /// ISA 由本实例自己的 `is_64bit` 决定 (由 `Mips64Codegen::new()` 调
-    /// `set_64bit()` 置位), 32/64 位共用这一份代码, 因此绝不硬编码成某一个。
-    fn emit_asm_stmt(&mut self, key: &str, resolved: &str, span_file: &str, span_line: u32) {
-        let isa = if self.is_64bit {
-            crate::codegen::shared::asm_source::AsmIsa::Mips64
-        } else {
-            crate::codegen::shared::asm_source::AsmIsa::Mips32
-        };
-        crate::codegen::shared::asm_source::record_asm_stmt(
-            self, isa, key, resolved, span_file, span_line,
-        );
-    }
-
-    /// 兼容旧名: 无显式 key 的调用点 (naked / 单行)。
+    /// Encode resolved asm text into machine code and emit to code buffer.
+    /// P0-5: unrecognized instructions produce hard errors, not NOPs.
     fn encode_and_emit_asm(&mut self, resolved: &str, span_file: &str, span_line: u32) {
-        let key = format!("__inline_{}", self.label_serial);
-        self.label_serial += 1;
-        self.emit_asm_stmt(&key, resolved, span_file, span_line);
+        let arch = if self.is_64bit { "mips64" } else { "mips" };
+        let lines = crate::codegen::shared::mini_asm::parse_asm_lines(resolved);
+        match crate::codegen::shared::mini_asm::encode_asm_lines_for_arch(
+            &lines,
+            arch,
+            self.is_64bit,
+        ) {
+            Ok(bytes) => {
+                self.code.extend_from_slice(&bytes);
+            },
+            Err(unrecognized) => {
+                for mnem in &unrecognized {
+                    let span = crate::diagnostics::Span::point(span_file, span_line, 1);
+                    let mut diag = crate::diagnostics::Diagnostic::err(
+                        "E0311",
+                        format!("unsupported inline asm instruction '{}' on {} target", mnem, arch),
+                        span,
+                    );
+                    diag.hint = Some("add encoding support or use asm text mode (-S)".to_string());
+                    self.diagnostics.push(diag);
+                }
+            },
+        }
     }
 
     pub fn set_64bit(&mut self) {
@@ -304,7 +283,7 @@ impl MipsCodegen {
         let jal_pos = self.code.len() as u64;
         self.start_call_pos = Some(jal_pos);
         let inst: u32 = 0b000011 << 26; // JAL with target 0
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
         self.emit_nop(); // delay slot
                          // move $a0, $v0 (save main return value)
         self.emit_addu(4, 2, 0); // addu $a0, $v0, $zero
@@ -313,7 +292,7 @@ impl MipsCodegen {
         // syscall
         let syscall_inst: u32 = 0b000000 << 26; // SPECIAL
         let syscall_inst = syscall_inst | 0b001000; // opcode 0.12 = syscall
-        self.emit_insn(&Insn::raw(syscall_inst));
+        self.code.extend_from_slice(&syscall_inst.to_be_bytes());
         // Compile functions
         for func in &module.functions {
             let has_body = prog
@@ -362,7 +341,7 @@ impl MipsCodegen {
     }
 
     fn finalize_branches(&mut self) {
-        let pending: Vec<_> = std::mem::take(&mut self.pending_branches);
+        let pending: Vec<_> = self.pending_branches.drain(..).collect();
         for (at, label, kind) in pending {
             if let Some(&target) = self.labels.get(&label) {
                 match kind {
@@ -431,7 +410,7 @@ impl MipsCodegen {
         }
     }
 
-    // 局部变量分配
+    // ===== 局部变量分配 =====
 
     fn plan_locals(&mut self, ast: Option<&FuncDecl>) {
         self.locals.clear();
@@ -454,7 +433,7 @@ impl MipsCodegen {
         off
     }
 
-    // 函数生成
+    // ===== 函数生成 =====
 
     fn gen_function(&mut self, func: &Function, ast: Option<&FuncDecl>) {
         // -fpatchable-function-entry: emit NOPs before and after label
@@ -464,12 +443,12 @@ impl MipsCodegen {
             let suffix_len = n.saturating_sub(prefix_len);
             for _ in 0..prefix_len {
                 // MIPS NOP: SLL $zero, $zero, 0 = 0x00000000
-                self.emit_insn(&Insn::raw(0x00000000));
+                self.code.extend_from_slice(&0x00000000u32.to_be_bytes());
             }
             func_start = self.code.len() as u64;
             self.labels.insert(func.name.clone(), func_start);
             for _ in 0..suffix_len {
-                self.emit_insn(&Insn::raw(0x00000000));
+                self.code.extend_from_slice(&0x00000000u32.to_be_bytes());
             }
         } else {
             func_start = self.code.len() as u64;
@@ -736,8 +715,13 @@ impl MipsCodegen {
 
     /// naked 函数中发射单条 asm 文本行 (asm goto 用)
     fn emit_asm_line_naked(&mut self, line: &str, span: &crate::diagnostics::Span) {
-        // 与内联 asm 走同一个单一真源入口: 文本与字节同次产出。
-        self.encode_and_emit_asm(line, &span.file, span.line);
+        if self.asm_text_mode {
+            self.raw_func_asm_lines
+                .push((format!("__naked_{}", self.label_serial), vec![line.to_string()]));
+            self.label_serial += 1;
+        } else {
+            self.encode_and_emit_asm(line, &span.file, span.line);
+        }
     }
 
     fn emit_epilogue(&mut self) {
@@ -759,7 +743,7 @@ impl MipsCodegen {
         self.emitted_return = true;
     }
 
-    // MIPS va_arg 整数路径 — 从保存区顺序读 $v0
+    // M25: MIPS va_arg 整数路径 — 从保存区顺序读 $v0
     // O32 ABI: $a0-$a3 在函数入口保存到 va_save 区,
     // va_arg 依次读取, 超出 4 个则从 caller 栈读.
     fn gen_va_arg_int(&mut self, _ap_name: &str) {
@@ -796,7 +780,7 @@ impl MipsCodegen {
         }
     }
 
-    // Block item / stmt / expr
+    // ===== Block item / stmt / expr =====
 
     fn gen_block_item(&mut self, item: &BlockItem, _ir: &TypedStmt) {
         match item {
@@ -997,8 +981,18 @@ impl MipsCodegen {
                     input_names,
                     &label_pairs,
                 );
-                // 文本与机器码出自同一次解析 (详见 asm_source::record_asm_stmt)。
-                self.encode_and_emit_asm(&resolved, &span.file, span.line);
+                if self.asm_text_mode {
+                    eprintln!("{}:{}: warning: asm goto on non-x86_64 target: inline asm text preserved in -S output only", span.file, span.line);
+                    let lines: Vec<String> = resolved
+                        .split('\n')
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    self.raw_func_asm_lines
+                        .push((self.source_name.clone(), lines));
+                } else {
+                    self.encode_and_emit_asm(&resolved, &span.file, span.line);
+                }
             },
             _ => {},
         }
@@ -1083,14 +1077,14 @@ impl MipsCodegen {
                 match op {
                     UnOp::Neg => {
                         let inst: u32 = (2u32 << 11) | 0b100011;
-                        self.emit_insn(&Insn::raw(inst));
+                        self.code.extend_from_slice(&inst.to_be_bytes());
                     },
                     UnOp::Not => {
                         self.emit_sltiu(2, 2, 1);
                     },
                     UnOp::BitNot => {
                         let inst: u32 = (2u32 << 21) | (2u32 << 11) | 0b100111;
-                        self.emit_insn(&Insn::raw(inst));
+                        self.code.extend_from_slice(&inst.to_be_bytes());
                     },
                     UnOp::Plus => {},
                 }
@@ -1329,25 +1323,25 @@ impl MipsCodegen {
             BinOp::And => {
                 // R-type: rs=$t0(8), rt=$v0(2), rd=$v0(2), funct=AND
                 let inst: u32 = (8u32 << 21) | (2u32 << 16) | (2u32 << 11) | 0b100100;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             },
             BinOp::Or => {
                 let inst: u32 = (8u32 << 21) | (2u32 << 16) | (2u32 << 11) | 0b100101;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             },
             BinOp::Xor => {
                 let inst: u32 = (8u32 << 21) | (2u32 << 16) | (2u32 << 11) | 0b100110;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             },
             BinOp::Shl => {
                 // sllv $v0, $t0, $v0
                 let inst: u32 = (2u32 << 21) | (8u32 << 16) | (2u32 << 11) | 0b000100;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             },
             BinOp::Shr => {
                 // srav $v0, $t0, $v0
                 let inst: u32 = (2u32 << 21) | (8u32 << 16) | (2u32 << 11) | 0b000111;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             },
             BinOp::Lt => self.emit_slt(2, 8, 2),
             BinOp::Gt => self.emit_slt(2, 2, 8),
@@ -1373,13 +1367,13 @@ impl MipsCodegen {
                 self.emit_sltu(8, 0, 8); // $t0 = (lhs != 0)
                 self.emit_sltu(2, 0, 2); // $v0 = (rhs != 0)
                 let inst: u32 = (8u32 << 21) | (2u32 << 16) | (2u32 << 11) | 0b100100;
-                self.emit_insn(&Insn::raw(inst)); // and
+                self.code.extend_from_slice(&inst.to_be_bytes()); // and
             },
             BinOp::OrOr => {
                 self.emit_sltu(8, 0, 8);
                 self.emit_sltu(2, 0, 2);
                 let inst: u32 = (8u32 << 21) | (2u32 << 16) | (2u32 << 11) | 0b100101;
-                self.emit_insn(&Insn::raw(inst)); // or
+                self.code.extend_from_slice(&inst.to_be_bytes()); // or
             },
         }
     }
@@ -1521,25 +1515,25 @@ impl MipsCodegen {
         self.emit_nop(); // delay slot
     }
 
-    // MIPS 指令编码
+    // ===== MIPS 指令编码 =====
 
     fn emit_addiu(&mut self, rt: u8, rs: u8, imm: i16) {
         let inst =
             (0b001001 << 26) | ((rs as u32) << 21) | ((rt as u32) << 16) | (imm as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// SB rt, offset(base): store byte
     fn emit_sb(&mut self, rt: u8, base: u8, offset: i16) {
         let inst =
             (0b101000 << 26) | ((base as u32) << 21) | ((rt as u32) << 16) | (offset as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// LUI rt, imm: load upper immediate
     fn emit_lui(&mut self, rt: u8, imm: u16) {
         let inst = (0b001111 << 26) | ((rt as u32) << 16) | (imm as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// -fstack-clash-protection: emit page-sized probes when allocating a
@@ -1571,7 +1565,7 @@ impl MipsCodegen {
             let loop_end = self.code.len() as u64;
             let offset = (loop_start as i64 - loop_end as i64 - 4) / 4;
             let bne = (0b000101 << 26) | (8u32 << 21) | (offset as u16 as u32);
-            self.emit_insn(&Insn::raw(bne));
+            self.code.extend_from_slice(&bne.to_be_bytes());
             // delay slot
             self.emit_nop();
         }
@@ -1584,13 +1578,13 @@ impl MipsCodegen {
                 | ((base as u32) << 21)
                 | ((rt as u32) << 16)
                 | (offset as u16 as u32);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_be_bytes());
         } else {
             let inst = (0b101011 << 26)
                 | ((base as u32) << 21)
                 | ((rt as u32) << 16)
                 | (offset as u16 as u32);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_be_bytes());
         }
     }
 
@@ -1601,23 +1595,23 @@ impl MipsCodegen {
                 | ((base as u32) << 21)
                 | ((rt as u32) << 16)
                 | (offset as u16 as u32);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_be_bytes());
         } else {
             let inst = (0b100011 << 26)
                 | ((base as u32) << 21)
                 | ((rt as u32) << 16)
                 | (offset as u16 as u32);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_be_bytes());
         }
     }
 
     fn emit_jr(&mut self, rs: u8) {
         let inst = ((rs as u32) << 21) | 0b001000;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_nop(&mut self) {
-        self.emit_insn(&Insn::nop());
+        self.code.extend_from_slice(&[0u8; 4]);
     }
 
     fn emit_load_imm(&mut self, rt: u8, val: i32) {
@@ -1629,12 +1623,12 @@ impl MipsCodegen {
             let lo = (val & 0xFFFF) as u16;
             // LUI rt, hi
             let inst = (0b001111 << 26) | ((rt as u32) << 16) | (hi as u32);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_be_bytes());
             if lo != 0 {
                 // ORI rt, rt, lo
                 let inst =
                     (0b001101 << 26) | ((rt as u32) << 21) | ((rt as u32) << 16) | (lo as u32);
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_be_bytes());
             }
         }
     }
@@ -1642,56 +1636,56 @@ impl MipsCodegen {
     fn emit_addu(&mut self, rd: u8, rs: u8, rt: u8) {
         // R-type: opcode=0 (implicit), funct=ADDU
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16) | ((rd as u32) << 11) | 0b100001;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_subu(&mut self, rd: u8, rs: u8, rt: u8) {
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16) | ((rd as u32) << 11) | 0b100011;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_mul_r(&mut self, rd: u8, rs: u8, rt: u8) {
         // MUL rd, rs, rt (MIPS32r2 专用指令, 或回退到 mult+mflo)
         // 使用 mult + mflo 保证兼容性
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16);
-        self.emit_insn(&Insn::raw(inst)); // mult rs, rt
+        self.code.extend_from_slice(&inst.to_be_bytes()); // mult rs, rt
         self.emit_mflo(rd);
     }
 
     fn emit_div(&mut self, rs: u8, rt: u8) {
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16) | 0b010010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_mflo(&mut self, rd: u8) {
         let inst = ((rd as u32) << 16) | 0b010010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_mfhi(&mut self, rd: u8) {
         let inst = ((rd as u32) << 16) | 0b010000;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_slt(&mut self, rd: u8, rs: u8, rt: u8) {
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16) | ((rd as u32) << 11) | 0b101010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_sltu(&mut self, rd: u8, rs: u8, rt: u8) {
         let inst: u32 = ((rs as u32) << 21) | ((rt as u32) << 16) | ((rd as u32) << 11) | 0b101011;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_sltiu(&mut self, rt: u8, rs: u8, imm: i16) {
         let inst =
             (0b001011 << 26) | ((rs as u32) << 21) | ((rt as u32) << 16) | (imm as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_xori(&mut self, rt: u8, rs: u8, imm: u16) {
         let inst = (0b001110 << 26) | ((rs as u32) << 21) | ((rt as u32) << 16) | (imm as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_beqz(&mut self, rs: u8, label: &str) {
@@ -1700,7 +1694,7 @@ impl MipsCodegen {
         self.pending_branches
             .push((pos, label.to_string(), BranchKind::Beqz));
         let inst: u32 = (0b000100 << 26) | ((rs as u32) << 21); // offset=0 placeholder
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_bne(&mut self, rs: u8, rt: u8, label: &str) {
@@ -1709,7 +1703,7 @@ impl MipsCodegen {
         self.pending_branches
             .push((pos, label.to_string(), BranchKind::Bne));
         let inst: u32 = (0b000101 << 26) | ((rs as u32) << 21) | ((rt as u32) << 16); // offset=0 placeholder
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_b(&mut self, label: &str) {
@@ -1718,7 +1712,7 @@ impl MipsCodegen {
         self.pending_branches
             .push((pos, label.to_string(), BranchKind::B));
         let inst: u32 = 0b000100 << 26; // BEQ $zero, $zero, offset=0
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     fn emit_jal(&mut self, name: &str) {
@@ -1726,7 +1720,7 @@ impl MipsCodegen {
         self.pending_bl_calls.push((pos, name.to_string()));
         // JAL 占位
         let inst: u32 = 0b000011 << 26;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     // 栈上局部变量加载/存储 (相对于 $fp)
@@ -1785,12 +1779,12 @@ impl MipsCodegen {
             &pool,
         );
 
-        // volatile asm: 前置屏障
+        // --- volatile asm: 前置屏障 ---
         if volatile {
             self.emit_sync();
         }
 
-        // 加载 inout 输入值到分配的寄存器
+        // --- 加载 inout 输入值到分配的寄存器 ---
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_input && op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -1802,7 +1796,7 @@ impl MipsCodegen {
                 }
             }
         }
-        // 加载纯输入值到分配的寄存器
+        // --- 加载纯输入值到分配的寄存器 ---
         for (j, op) in resolved_operands.iter().enumerate() {
             if op.is_input && !op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -1816,7 +1810,7 @@ impl MipsCodegen {
             }
         }
 
-        // 解析模板并发射 asm
+        // --- 解析模板并发射 asm ---
         let resolved = Self::resolve_asm_template_enhanced(
             asm_str,
             output_constraints,
@@ -1825,10 +1819,20 @@ impl MipsCodegen {
             input_names,
             &[],
         );
-        // 文本与机器码出自同一次解析: 不再按目标模式二选一。
-        self.encode_and_emit_asm(&resolved, span_file, span_line);
+        if self.asm_text_mode {
+            let lines: Vec<String> = resolved
+                .split('\n')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            self.raw_func_asm_lines
+                .push((format!("__inline_{}", self.label_serial), lines));
+            self.label_serial += 1;
+        } else {
+            self.encode_and_emit_asm(&resolved, span_file, span_line);
+        }
 
-        // 写回输出寄存器到 C 变量
+        // --- 写回输出寄存器到 C 变量 ---
         let mut first_output_reg: Option<u8> = None;
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_output && i < outputs.len() {
@@ -1843,12 +1847,12 @@ impl MipsCodegen {
             }
         }
 
-        // memory clobber 或 volatile: SYNC 编译器屏障
+        // --- memory clobber 或 volatile: SYNC 编译器屏障 ---
         if clobbers.iter().any(|c| c == "memory") || volatile {
             self.emit_sync();
         }
 
-        // 表达式结果: 第一个输出寄存器 → $v0 ($2)
+        // --- 表达式结果: 第一个输出寄存器 → $v0 ($2) ---
         if let Some(reg) = first_output_reg {
             if reg != 2 {
                 // move $v0, reg => addu $v0, reg, $zero
@@ -1949,34 +1953,34 @@ impl MipsCodegen {
         )
     }
 
-    // MIPS FPU (Coprocessor 1) 指令编码
+    // ===== MIPS FPU (Coprocessor 1) 指令编码 =====
 
     /// LWC1 ft, offset(base): Load Word to Coprocessor 1
     fn emit_lwc1(&mut self, ft: u8, base: u8, offset: i16) {
         let inst =
             (0b110001 << 26) | ((base as u32) << 21) | ((ft as u32) << 16) | (offset as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// LDC1 ft, offset(base): Load Double to Coprocessor 1
     fn emit_ldc1(&mut self, ft: u8, base: u8, offset: i16) {
         let inst =
             (0b110101 << 26) | ((base as u32) << 21) | ((ft as u32) << 16) | (offset as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// SWC1 ft, offset(base): Store Word from Coprocessor 1
     fn emit_swc1(&mut self, ft: u8, base: u8, offset: i16) {
         let inst =
             (0b111001 << 26) | ((base as u32) << 21) | ((ft as u32) << 16) | (offset as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// SDC1 ft, offset(base): Store Double from Coprocessor 1
     fn emit_sdc1(&mut self, ft: u8, base: u8, offset: i16) {
         let inst =
             (0b111101 << 26) | ((base as u32) << 21) | ((ft as u32) << 16) | (offset as u16 as u32);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// ADD.S fd, fs, ft / ADD.D fd, fs, ft
@@ -1987,7 +1991,7 @@ impl MipsCodegen {
             | ((ft as u32) << 16)
             | ((fs as u32) << 11)
             | ((fd as u32) << 6);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// SUB.S fd, fs, ft / SUB.D fd, fs, ft
@@ -1999,7 +2003,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b000001;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// MUL.S fd, fs, ft / MUL.D fd, fs, ft
@@ -2011,7 +2015,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b000010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// DIV.S fd, fs, ft / DIV.D fd, fs, ft
@@ -2023,7 +2027,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b000011;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// NEG.S fd, fs / NEG.D fd, fs
@@ -2034,7 +2038,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b000111;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// MOV.S fd, fs / MOV.D fd, fs
@@ -2045,7 +2049,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b000100;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// C.EQ.S/C.EQ.D, C.LT.S/C.LT.D, C.LE.S/C.LE.D
@@ -2057,7 +2061,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((cond as u32) << 4)
             | 0b010010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// BC1T offset: Branch on FPU condition true
@@ -2067,7 +2071,7 @@ impl MipsCodegen {
             .push((pos, label.to_string(), BranchKind::B));
         // BC1T: opcode=010001 (17), rt=1 (BC1T), offset=0 placeholder
         let inst: u32 = (0b010001 << 26) | (1 << 16);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// BC1F offset: Branch on FPU condition false
@@ -2077,20 +2081,20 @@ impl MipsCodegen {
             .push((pos, label.to_string(), BranchKind::B));
         // BC1F: opcode=010001 (17), rt=0 (BC1F), offset=0 placeholder
         let inst: u32 = 0b010001 << 26;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// MTC1 rt, fs: Move To Coprocessor 1 (GP -> FPU)
     fn emit_mtc1(&mut self, rt: u8, fs: u8) {
         let inst: u32 =
             (0b010001 << 26) | (0b00100 << 21) | ((rt as u32) << 16) | ((fs as u32) << 11);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// MFC1 rt, fs: Move From Coprocessor 1 (FPU -> GP)
     fn emit_mfc1(&mut self, rt: u8, fs: u8) {
         let inst: u32 = (0b010001 << 26) | ((rt as u32) << 16) | ((fs as u32) << 11);
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// CVT.S.W fd, fs: Convert integer to float
@@ -2100,7 +2104,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b100000;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// CVT.W.S fd, fs: Convert float to integer
@@ -2110,7 +2114,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b100100;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// CVT.D.S fd, fs: Convert float to double
@@ -2120,7 +2124,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b100010;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// CVT.S.D fd, fs: Convert double to float
@@ -2130,7 +2134,7 @@ impl MipsCodegen {
             | ((fs as u32) << 11)
             | ((fd as u32) << 6)
             | 0b100000;
-        self.emit_insn(&Insn::raw(inst));
+        self.code.extend_from_slice(&inst.to_be_bytes());
     }
 
     /// 加载单精度浮点字面量到 $f0
@@ -2229,26 +2233,7 @@ impl MipsCodegen {
     /// SYNC 指令 — 内存屏障 (memory clobber 编译器屏障)
     fn emit_sync(&mut self) {
         // SYNC: opcode=0, funct=0x0F => 0x0000000F
-        self.emit_insn(&Insn::raw(0x0000000F));
-    }
-}
-
-// asm_source 的数据容器接入: 本后端只负责存储, 不负责任何“能不能编、
-// 编不出怎么办”的判断 —— 那份策略全仓只有一份 (record_asm_stmt)。
-// 本后端没有 aarch64/riscv64 那样的 `pos()` 辅助方法, 取当前位置沿用
-// 既有写法 `self.code.len() as u64`。
-impl crate::codegen::shared::asm_source::AsmOutcomeSink for MipsCodegen {
-    fn pc(&self) -> u64 {
-        self.code.len() as u64
-    }
-    fn push_code(&mut self, bytes: &[u8]) {
-        self.code.extend_from_slice(bytes);
-    }
-    fn save_passthrough_region(&mut self, pc: u64, lines: Vec<String>) {
-        self.asm_passthrough_regions.push((pc, lines));
-    }
-    fn add_passthrough_records(&mut self, recs: Vec<AsmPassthroughRecord>) {
-        self.asm_passthrough.extend(recs);
+        self.code.extend_from_slice(&[0x00, 0x00, 0x00, 0x0F]);
     }
 }
 
@@ -2308,7 +2293,7 @@ mod tests {
         assert!(cg.labels.contains_key("f"));
     }
 
-    // MIPS va_arg 整数路径单元测试
+    // M25: MIPS va_arg 整数路径单元测试
     // 验证 gen_va_arg_int 从保存区顺序读 $v0
     #[test]
     fn mips_va_arg_int_reads_sequentially_from_save_area() {
@@ -2371,7 +2356,7 @@ mod tests {
     }
 }
 
-// Backend trait implementation
+// Backend trait implementation (Phase 3b)
 mod backend {
     use super::*;
     use crate::cli::Arch;
@@ -2386,12 +2371,11 @@ mod backend {
             Arch::Mips
         }
         fn features(&self) -> FeatureSet {
-            // 2026-10 本机具备 mips-linux-gnu-as (o32, 大端); mips 是定长 ISA (PerStatement)。
-            // mips64 后端不具备 (见 mips64.rs 的 features())。
-            FeatureSet::tier2_cross().with_gas_text_output()
+            FeatureSet::tier2_cross()
         }
         fn compile(&mut self, input: &CompileInput<'_>) -> Result<CommonImage, Vec<Diagnostic>> {
             self.set_source_name(&input.opts.source_name);
+            self.set_asm_text_mode(input.opts.emit_asm);
             self.compile(input.module);
             build_aux_sections(self, input);
             Ok(CommonImage {
@@ -2430,24 +2414,16 @@ mod backend {
                     .iter()
                     .map(|(k, v)| (k.clone(), *v))
                     .collect(),
-                asm_passthrough: self.asm_passthrough.clone(),
-                asm_passthrough_regions: self.asm_passthrough_regions.clone(),
             })
         }
         fn render_asm(&mut self, input: &CompileInput<'_>) -> Result<Vec<u8>, Vec<Diagnostic>> {
-            // -S 与 -c 共用同一次 codegen 运行, 仅渲染器不同。
             self.set_source_name(&input.opts.source_name);
+            self.set_asm_text_mode(true);
             self.compile(input.module);
-            self.render_asm_from_state(input.module)
-        }
-        fn render_asm_from_state(
-            &mut self,
-            module: &crate::ir::Module,
-        ) -> Result<Vec<u8>, Vec<Diagnostic>> {
             if crate::codegen::has_fatal_diagnostics(&self.diagnostics) {
                 return Err(self.diagnostics.clone());
             }
-            Ok(self.build_asm_output(module).into_bytes())
+            Ok(self.build_asm_output(input.module).into_bytes())
         }
         fn build_object(&mut self) -> Result<Vec<u8>, Vec<Diagnostic>> {
             Ok(self.build_output())
@@ -2472,20 +2448,13 @@ mod backend {
                 .collect();
             let dbg_opts = crate::debug::DebugOptions {
                 level: opts.debug_level,
-                line_tables_only: opts.debug_line_tables_only,
                 dwarf_version: opts.dwarf_version,
                 source_name: opts.source_name.clone(),
                 arch: crate::debug::ArchKind::Mips,
                 ..crate::debug::DebugOptions::default()
             };
-            let cu = crate::codegen::build_dwarf_cu(
-                module,
-                &opts.source_name,
-                &func_pcs,
-                vec![],
-                opts.debug_line_tables_only,
-            );
-            let dbg = crate::debug::build_dwarf_full(cu, &dbg_opts);
+            let cu = crate::codegen::build_dwarf_cu(module, &opts.source_name, &func_pcs, vec![]);
+            let dbg = crate::debug::build_dwarf_full(&cu, &dbg_opts);
             let extra_secs = crate::debug::dwarf_elf_sections(&dbg);
             // 不再在这里手工 push `.debug_info`：它与 `extra_secs`（来自
             // `DebugSections::to_elf_sections`）里的那份逐字节相同，双发只会得到
@@ -2514,7 +2483,7 @@ mod backend {
 
         if opts.sanitizers.any() {
             cg.push_extra_section(elf::ElfSection {
-                name: ".discard.dcc.san_info".to_string(),
+                name: ".dcc.san_info".to_string(),
                 data: crate::sanitizer::sanitizer_metadata(opts.sanitizers),
                 ty: elf::SHT_PROGBITS,
                 flags: 0,
@@ -2535,12 +2504,5 @@ mod backend {
                 });
             }
         }
-    }
-}
-
-// AsmStmtSink 的文本面: 本后端保存内联 asm 原文, 使 -S 与降级都有可信文本来源。
-impl crate::codegen::shared::asm_source::AsmStmtSink for MipsCodegen {
-    fn save_asm_text(&mut self, key: &str, lines: Vec<String>) {
-        self.raw_func_asm_lines.push((key.to_string(), lines));
     }
 }

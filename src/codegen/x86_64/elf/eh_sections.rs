@@ -30,7 +30,7 @@ impl Codegen {
         let mut data: Vec<u8> = Vec::new();
         // 发射序 = 函数在 `.text` 里的**地址序**, 而不是 `eh_funcs` 的登记序:
         // 并行代码生成的 chunk 完成顺序不定, 按登记序会让同一输入产生不同
-        // `.gcc_except_table` 字节 (产物不可复现)。调用点同理按 start 排序。
+        // 的 `.gcc_except_table` 字节 (产物不可复现)。调用点同理按 start 排序。
         let mut ordered: Vec<&crate::codegen::x86_64::eh_tables::EhFuncInfo> =
             self.eh_funcs.iter().collect();
         ordered.sort_by_key(|f| f.text_start);

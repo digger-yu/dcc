@@ -1,7 +1,7 @@
 // G11: Template template parameter support
 // Validates parser can recognize and handle `template<typename...> class Name` syntax
 //
-// 挂载说明: 本夹具原先 `#include <vector>` + `#include <deque>`, 而 dcc 的
+// 挂载说明 (§7.4-B): 本夹具原先 `#include <vector>` + `#include <deque>`, 而 dcc 的
 // std 头注册表 (src/cpp/stdlib/mod.rs 的 STD_HEADERS) 里没有 `deque` —— `#include <deque>`
 // 会以 E0206 "include file not found" 先失败, 把 G11 真正要验的东西 (模板模板形参) 全部
 // 挡住, 使夹具既不是正例也无从判定. 这里改用 `std::vector` 一个 std 容器 + 一个用户自

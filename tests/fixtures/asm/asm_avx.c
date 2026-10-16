@@ -8,7 +8,7 @@
 //       TSX (xbegin/xend/xabort) + AVX-VNNI + CRC32 + 标量转换 + 杂项 (vzeroupper/vmovdqa)
 // 避免使用 __m128/__m128i 等类型 (dcc 不识别), 用 r 约束 + movd 装载
 
-// 触发 AVX/SSE3/SSSE3/SSE4 编码路径的函数 (每个函数只测试一种, 失败易定位)
+// === 触发 AVX/SSE3/SSSE3/SSE4 编码路径的函数 (每个函数只测试一种, 失败易定位) ===
 
 // AES-NI: aesenc
 unsigned long long test_aesenc(unsigned long long a, unsigned long long b) {

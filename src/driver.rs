@@ -1,5 +1,5 @@
 // src/driver.rs - 驱动: 读文件 -> 预处理 -> 解析 -> codegen -> 写文件
-// 编译器是"输入/输出"的胶水;所有业务在 preproc/parse/codegen 内部完成。
+// 第一性原理: 编译器是"输入/输出"的胶水;所有业务在 preproc/parse/codegen 内部完成。
 
 use crate::cli::{Config, InputLang, LinkerOutputKind};
 use crate::codegen;
@@ -193,24 +193,6 @@ fn apply_profile_weights(prog: &mut crate::ast::Program, prof: &profile::Profile
 }
 
 pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
-    // `-m16` 选择 ILP32 数据模型（D5）：守卫覆盖预处理 → 解析 → 优化 → 代码生成
-    // 整条链，因为 struct 布局、常量折叠与后端都会查 `Type::size()`。
-    // 其他 target（含 x86_64 本体）不进入守卫，产物与行为保持原样。
-    if cfg.m16 && matches!(cfg.target.arch, crate::cli::Arch::X86_64) {
-        return crate::target::with_data_model(crate::target::DataModel::I386, || run_inner(cfg));
-    }
-    run_inner(cfg)
-}
-
-fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
-    let phase_t0 = Instant::now();
-    // `DCC_DBG_MEM=1` 下的阶段打点（内核 TU 的峰值内存/耗时定位用）。
-    // RSS 预算检查**不**挂在 `dbg_phase` 上：后者被 `DCC_DBG_MEM` 门住，
-    // 而预算门必须无条件生效（关闭态只是一次 `OnceLock` 读 + 分支）。
-    let phase = |tag: &str| {
-        crate::debug::dbg_phase(tag, phase_t0);
-        crate::debug::rss_budget_check(tag);
-    };
     // --sysroot= 重写 include / library 路径. 必须在最早期调用, 让后续
     // 预处理器 / 链接器都看到正确路径.
     let cfg = apply_sysroot(cfg);
@@ -233,22 +215,9 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         );
     }
 
-    // -pie / -fbuiltin-linker / .o 自动链接：走内置全链接器
+    // -pie / -shared / -fbuiltin-linker / .o 自动链接：走内置全链接器
     if cfg.built_link {
         return run_builtin_linker(&cfg);
-    }
-
-    // -shared（未显式要求 -fbuiltin-linker）：产出 ET_DYN 共享库。
-    // 编译段仍是 dcc 自己的 codegen（逐个 TU 出 .o，`-fPIC` 由 codegen 读取），
-    // 链接段交给宿主 `ld -shared` 直驱（不起 gcc/cc）。
-    if cfg.output_kind == LinkerOutputKind::Shared
-        && !cfg.relocatable
-        && !cfg.emit_asm
-        && !cfg.preprocess_only
-        && !cfg.dep_no_compile
-        && !cfg.syntax_only
-    {
-        return run_shared_link(&cfg);
     }
 
     // Multi-file parallel compilation: -c/-S/-E/-M/-MM/-fsyntax-only with
@@ -261,24 +230,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             || cfg.syntax_only)
     {
         return compile_multiple_files(&cfg);
-    }
-
-    // 多个输入 (至少一个源文件) 且要产出可执行文件 (无 -c/-S/-E/-M/-fsyntax-only):
-    // 把每个 .c/.s 编成临时 .o, 与直接给定的 .o/.a 一起链接成可执行文件
-    // (gcc `dcc a.c b.c -o prog` 行为)。必须放在 needs_host_cc_link 之前, 否则
-    // 多源场景会被 needs_host_cc_link 的 inputs.len()!=1 分支漏成"只编第一个"。
-    let is_object_like = |p: &std::path::PathBuf| {
-        matches!(p.extension().and_then(|e| e.to_str()), Some("o") | Some("a") | Some("obj"))
-    };
-    if cfg.inputs.len() > 1
-        && !cfg.relocatable
-        && !cfg.emit_asm
-        && !cfg.preprocess_only
-        && !cfg.dep_no_compile
-        && !cfg.syntax_only
-        && cfg.inputs.iter().any(|p| !is_object_like(p))
-    {
-        return compile_and_link_multiple(&cfg);
     }
 
     let input = cfg.inputs.first().ok_or_else(|| {
@@ -298,31 +249,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             .unwrap_or(false)
     {
         return run_assembler_driver(&cfg, input);
-    }
-
-    // `-m32` 的**代码生成路径**必须硬错，不能只发一行「不认识就丢了」的警告。
-    //
-    // `-m16` 不再在这里硬错：起它路由到 `codegen::x86_16`（i386 机器模型 +
-    // `.code16gcc` 指令流 + ELF32/EM_386 对象层）。`-m32` 仍按保持 E0319。
-    //
-    // 而 C 源要的是「把 C 语义编成 32 位 x86 指令 + ELF32 重定位」的后端，dcc 现在
-    // 没有通用 `-m32`。旧行为是把 `-m16` 当未知 `-m` 选项吐掉、把 `-m32` 当已知选项
-    // 忽略 ⇒ 两者都静默产出 64 位代码（实测：`-m16` 编 realmode 的 `header.S` 得到
-    // ELF64 对象，而同批 gcc 产物是 ELF32；`arch/x86/entry/vdso/vdso32/*.c` 也是同一
-    // 形）。只挡真会产码的路径：`-E`/`-fsyntax-only`/纯依赖生成不产码，跟着 gcc 一样接受。
-    if cfg.m32 && !cfg.preprocess_only && !cfg.syntax_only && !cfg.dep_no_compile {
-        let file_name = input.display().to_string();
-        return Err(vec![Diagnostic::err(
-            "E0319",
-            format!(
-                "-m32 is not supported for C input {}: dcc has no 32-bit x86 code backend. \
-                 Assembly input (.s/.S) is handled via the host assembler (`as --32`); a C \
-                 source needs a real emitter plus ELF32 relocations. This is a dcc capability \
-                 gap, not an ignorable flag.",
-                file_name
-            ),
-            crate::diagnostics::Span::point(&file_name, 0, 0),
-        )]);
     }
 
     // C++ 前端: -x c++ / .cpp / .cc / .cxx / .CPP / .CXX
@@ -424,20 +350,15 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         cfg.macro_backtrace_limit,
         cfg.trigraphs,
         cfg.warn_undef,
-        cfg.undef_builtins,
         cfg.opt,
     );
     parse_profile.preprocess_time_ns = pp_start.elapsed().as_nanos() as u64;
-    phase("preprocess");
     parse_profile.include_count = pp_out.include_count;
     parse_profile.macro_expand_count = pp_out.macro_expand_count;
     let mut pp_diags = pp_out.diags;
     let preprocessed = pp_out.text;
     let line_map = pp_out.line_map;
     let pack_history = pp_out.pack_history;
-    if std::env::var_os("DCC_DEBUG_PACK").is_some() {
-        eprintln!("pack_history ({} entries): {:?}", pack_history.len(), pack_history);
-    }
     let weak_symbols = pp_out.weak_symbols;
     let include_deps = pp_out.deps;
     let pp_macros = pp_out.macros;
@@ -652,18 +573,16 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             fp_contract,
             cx_limited_range,
             short_wchar: cfg.short_wchar,
-            is_lp64: cfg.target.x86_bits != 16
-                && matches!(
-                    cfg.target.arch,
-                    crate::cli::Arch::X86_64
-                        | crate::cli::Arch::AArch64
-                        | crate::cli::Arch::RiscV64
-                        | crate::cli::Arch::Mips64
-                ),
+            is_lp64: matches!(
+                cfg.target.arch,
+                crate::cli::Arch::X86_64
+                    | crate::cli::Arch::AArch64
+                    | crate::cli::Arch::RiscV64
+                    | crate::cli::Arch::Mips64
+            ),
         },
     );
     parse_profile.parse_time_ns = parse_start.elapsed().as_nanos() as u64;
-    phase("parse");
     parse_profile.token_count = token_count;
     parse_profile.diagnostic_count = diags.len() as u64;
     drop(preprocessed);
@@ -703,16 +622,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         diags.push(w.clone());
     }
     drop(wlist);
-
-    // 隐式数学内建: 普通 libm 名 (sqrt/cbrt/atan/pow/...) 的直接调用改写成
-    // `__builtin_*` 形式, 让 const_eval 的数学内建折叠链看得见; 顺带做 pow 恒等
-    // (pow(x,±0)=1, pow(1,y)=1)。必须在 format_check 之后: 它按 callee 名查
-    // format 属性, 改写后的名字不再是用户声明的那个。
-    // -ffreestanding 不做: 该环境没有 libm, 数学名多半是本地实现 (有定义时
-    // 本就在保护集里, 但保守起见整趟跳过)。
-    if !cfg.freestanding {
-        crate::implicit_builtins::rewrite(&mut prog, cfg.fast_math);
-    }
 
     // Offloading: 收集 OpenMP target/simd + CUDA/HIP 限定符函数为
     // offload entries, 构造 `.dcc.offload` 节内容。校验错误/警告均带
@@ -762,54 +671,8 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // x86_64 `target_clones` 展开（`codegen::x86_64::ifunc`）。
-    //
-    // **必须在 `ir::lower` 之前**：展开产出的是新的 AST 函数声明（每个变体一份独立
-    // 函数体），基名只留**无体**声明作为「我是 IFUNC 基名」的标记；codegen 随后在
-    // `.text` 尾部合成真 resolver（`<base>.resolver`）并把基名登成 `STT_GNU_IFUNC`。
-    //
-    // 不做这一步就只能回到旧形状：`.o` 里 IFUNC 与实现体**同址**、全 `.o` 无 CPUID，
-    // 于是链接期只能由内置链接器现场拼 CPUID 字节流，产物静默从动态降级为静态
-    // （docs/missing_features.md 的 IFUNC 行）。
-    // 展开后宿主 `cc`/`ld` 能原生处理该 `.o`，`driver.rs` 里那条改道分支因此不再需要。
-    if matches!(cfg.target.arch, crate::cli::Arch::X86_64) {
-        let mut expand_diags: Vec<Diagnostic> = Vec::new();
-        codegen::x86_64::ifunc::expand_target_clones(&mut prog, &mut expand_diags);
-        remap_diags(&mut expand_diags, &line_map);
-        enrich_diags(&mut expand_diags, src, &file_name, input.parent());
-        let expand_has_err = expand_diags
-            .iter()
-            .any(|d| matches!(d.sev, Severity::Error));
-        // 错误不在此处打印（由 main.rs 统一输出，避免重复）；警告必须可见。
-        for d in &expand_diags {
-            if matches!(d.sev, Severity::Warning) {
-                d.print_with(&dcfg);
-            }
-        }
-        diags.extend(expand_diags);
-        if expand_has_err {
-            return Err(diags);
-        }
-    }
-
-    // 先把「条件位置读的 const 局部」代回常量。这一趟现在与插桩时机无关（插桩已挪到
-    // 优化之后，见 `optimize_with_full_target` 调用点），保留它是为了在 IR 构造前就把
-    // `if (0)`/`while (0)` 这一族交给后面的 `ir::lower` 看见。`-O0` 不跑，保持原契约。
-    if cfg.opt > 0 {
-        crate::opt::propagate_const_locals_in_program(&mut prog);
-        phase("cprop-pre-sanitize");
-    }
-    // `-fsanitize=<check>` 中「GCC/Clang 标准拼写、dcc 尚无对应插桩」的那几项：收下是为了
-    // 让按 CONFIG 无条件递旗标的构建（内核 `scripts/Makefile.ubsan` 的 `bool`/`enum`/
-    // `array-bounds`）能继续走，但它们**没生效** —— 这笔账必须在日志里看得见，不能等到
-    // 运行期才发现「要的边界检查没做」。
-    if let Some(note) = cfg.sanitizers.accepted_only_note() {
-        diags.push(Diagnostic::warn(
-            "W1017",
-            format!("-fsanitize={note} 已被接受但未插桩：dcc 还没有这几类 UBSan check 的实现"),
-            crate::diagnostics::Span::point(&file_name, 1, 1),
-        ));
-    }
+    // sanitizer 插桩（AST 层，在 IR lower 之前）
+    sanitizer::instrument_program(&mut prog, cfg.sanitizers, cfg.target.arch);
 
     // IPA-SRA: 跨过程标量替换 (仅 static 函数, 在 IR lower 之前)
     // -O2 及以上默认启用; -fipa-sra / -fno-ipa-sra 显式控制
@@ -916,10 +779,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             emit_notes: cfg.profile.gcov,
             emit_data: cfg.profile.profile_arcs,
             counter_bits: if cfg.profile.profile_arcs { 64 } else { 32 },
-            // 内核构建：kbuild 不会把 `<stem>.gcovrt.c` 编进来，内核也不认
-            // dcc 的 .gcda 布局。改为 TU 内静态 counter，避免全树链接期
-            // 出现 `__dcc_gcov_counter_inc` 未定义引用。
-            standalone: cfg.defines.iter().any(|(n, _)| n == "__KERNEL__"),
         };
         let mut gcov_unit =
             crate::profile::gcov::instrument_program(&mut prog, &file_name, &gcov_cfg);
@@ -1042,7 +901,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // AST -> typed IR -> validation
     let (mut module, ir_warnings) =
         ir::lower(prog).map_err(|d| remap_enrich(d, &line_map, src, &file_name, input.parent()))?;
-    phase("lower");
     // Print IR-lowering warnings (e.g. W1004/W1009/W1010 from implicit
     // function declarations) after remapping spans back to source.
     let ir_warnings = remap_enrich(ir_warnings, &line_map, src, &file_name, input.parent());
@@ -1083,46 +941,13 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         opt_has_vnni,
         opt_vec_bits,
         cfg.strict_aliasing,
-        cfg.debug_level > 0,
-        cfg.strict_overflow,
-        cfg.pic,
-        cfg.m16,
     );
-    phase("opt-passes");
-    // sanitizer 插桩（AST 层）：必须排在 AST/SSA 优化**之后**。
-    //
-    // 这是 GCC/Clang 的 sancov_pass 位置（LLVM 把它放在管线末尾）。理由不是「性能」而是
-    // 正确性：插桩会往每个块入口/每个比较里塞 `__sanitizer_cov_trace_pc()` /
-    // `__sanitizer_cov_trace_cmpN()` 调用，而 dcc 的常量求值器（`const_eval` 的语句表达式
-    // 解释器、`fold_const_return_calls` 的桩识别）遇到调用即判「非常量」。插桩若排在优化
-    // 之前，两个后果实测都会出现：
-    //   * `include/linux/bitfield.h` 的 `field_mask()/field_multiplier()` 体里多出一条
-    //     guard 调用 ⇒ `if (__builtin_constant_p(v) && (v & ~field_mask(f)))` 折不成常量
-    //     ⇒ 死支里的 `__field_overflow()` 真发进 `.text`（gpio-ws16c48.o 等 6 个对象
-    //     `U __field_overflow`）；
-    //   * `static inline bool f(void) { return false; }` 的体变成「guard + return」⇒
-    //     `fold_const_return_calls` 不再认它是常量桩 ⇒ `f() ? &a : &b` 两条臂都发引用
-    //     （fs/erofs/inode.o 的 `U erofs_ishare_fops`）。
-    // 挪到优化之后还有一项与 clang 一致的好处：被内联展开的代码此时已经在调用方体里，
-    // 覆盖回调会按最终形态注入，而不是随内联复制/丢失。
-    if cfg.sanitizers.any() {
-        sanitizer::instrument_program(
-            module.source_mut(),
-            cfg.sanitizers,
-            cfg.target.arch,
-            &line_map,
-        );
-        phase("sanitize");
-    }
-    if cfg.opt > 0 || cfg.sanitizers.any() {
+    if cfg.opt > 0 {
         ir::resync(&mut module)
             .map_err(|d| remap_enrich(d, &line_map, src, &file_name, input.parent()))?;
-        phase("opt-resync");
         ir::validate(&module)
             .map_err(|d| remap_enrich(d, &line_map, src, &file_name, input.parent()))?;
-        phase("opt-validate");
     }
-    phase("optimize");
 
     let mut asm_diags = codegen::validate_inline_asm_constraints(&module);
     if !asm_diags.is_empty() {
@@ -1147,15 +972,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // codegen
     let mut target = Target::resolve(&cfg.target);
     target.apply_codegen_options(cfg.red_zone, cfg.frame_pointer, cfg.sse);
-    // `-mregparm=N`：显式值覆盖 target 默认（code16 默认 3，其余 0）。
-    if let Some(n) = cfg.mregparm {
-        target.regparm = n;
-    }
-    if target.code16 {
-        // code16 没有 red zone，也不使用 SSE；CLI 的通用默认值不能覆盖这条。
-        target.red_zone = false;
-        target.sse = false;
-    }
     // CPU 指令集特性: 应用 CLI 显式覆盖 (在 CPUID 动态检测基础上)
     target.apply_cpu_feature_overrides(&cfg.cpu_feature_overrides);
     // -march/-mcpu: 应用微架构特性组合
@@ -1180,19 +996,14 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     }
     target.kernel_code_model = cfg.kernel_code_model;
     target.auto_var_init_zero = cfg.auto_var_init_zero;
-    target.fp_int_builtin_inexact = cfg.fp_int_builtin_inexact;
     target.set_stack_protector(cfg.stack_protector);
-    target.stack_protector_strong = cfg.stack_protector_strong;
     target.unwind_tables = cfg.unwind_tables;
     target.function_return_thunk_extern = cfg.function_return_thunk_extern;
     target.indirect_branch_thunk_extern = cfg.indirect_branch_thunk_extern;
     target.patchable_function_entry = cfg.patchable_function_entry;
-    target.cf_protection = cfg.cf_protection;
     target.ftrace_mode = cfg.ftrace_mode;
-    target.record_mcount = cfg.record_mcount;
     target.instrument_functions = cfg.instrument_functions;
     target.stack_protector_guard_reg = cfg.stack_protector_guard_reg;
-    target.stack_protector_guard_symbol = cfg.stack_protector_guard_symbol.clone();
     target.stack_clash_protection = cfg.stack_clash_protection;
     // -fno-strict-aliasing: 优化器当前不做类型双关假设 (TBAA), 标志
     // 存储于 target 供未来优化 pass 参考.
@@ -1207,7 +1018,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // -falign-loops/-falign-jumps: 代码段对齐
     target.align_loops = cfg.align_loops;
     target.align_jumps = cfg.align_jumps;
-    target.align_functions = cfg.align_functions;
     target.short_wchar = cfg.short_wchar;
     // -fno-common: codegen 已将未初始化全局变量直接放入 .bss (而非
     // COMMON 段). 链接器 resolve.rs 处理跨 TU tentative definition 合并.
@@ -1261,11 +1071,8 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     let opts = codegen::EmitOptions {
         relocatable: cfg.relocatable,
         emit_asm: cfg.emit_asm,
-        asm_fallback: cfg.asm_fallback,
         source_name: file_name.to_string(),
         debug_level: cfg.debug_level,
-        debug_line_tables_only: cfg.debug_line_tables_only,
-        opt_level: cfg.opt,
         dwarf_version: cfg.dwarf_version,
         sanitizers: cfg.sanitizers,
         lto_enabled,
@@ -1278,26 +1085,47 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         verbose: cfg.verbose,
     };
 
-    let (emitted, codegen_notes) = codegen::emit(&module, &target, opts)?;
-    phase("codegen");
-    // codegen 阶段的非致命诊断（家能力面警告是它的第一个使用者）：
-    // 与 parse 阶段同一策略 —— 无错误时立即输出，否则 warning-only 场景会整个
-    // 丢失（旧形状是后端的警告只参与「是否致命」的判定就被丢掉）。
-    if !codegen_notes.is_empty() {
-        let dcfg = diag_cfg(&cfg);
-        for d in &codegen_notes {
-            if matches!(d.sev, Severity::Warning) {
-                d.print_with(&dcfg);
+    let bytes = codegen::emit(&module, &target, opts)?;
+    if cfg.verbose {
+        eprintln!("dcc: size   = {} bytes", bytes.len());
+    }
+
+    let out = &cfg.output;
+    // -o -: 写 stdout (管道输出), 与 GCC 行为一致
+    if out.to_str() == Some("-") {
+        io::stdout().write_all(&bytes).map_err(|e| {
+            vec![Diagnostic::err(
+                "E0101",
+                format!("write error (stdout): {}", e),
+                crate::diagnostics::Span::point("", 0, 0),
+            )]
+        })?;
+    } else {
+        let mut f = fs::File::create(out).map_err(|e| {
+            vec![Diagnostic::err(
+                "E0101",
+                format!("cannot write {}: {}", out.display(), e),
+                crate::diagnostics::Span::point(&out.display().to_string(), 0, 0),
+            )]
+        })?;
+        f.write_all(&bytes).unwrap();
+        if !cfg.relocatable && !cfg.emit_asm {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut p = f.metadata().unwrap().permissions();
+                p.set_mode(0o755);
+                f.set_permissions(p).unwrap();
             }
         }
+        eprintln!("dcc: wrote {}", out.display());
     }
-    let out = write_emit_output(&cfg.output, &emitted, cfg.emit_asm, &cfg)?;
 
     // 自举回归对比: -c/--bootstrap-compare=<ref.o> 模式.
     // 编译结束后, 把当前 .o 与 ref.o 做三层对比 (byte / struct /
     // semantic). 仅做诊断打印, 不阻塞编译, 与 GCC -fcompare-debug 行为一致.
     if let Some(ref_path) = cfg.bootstrap_compare.as_ref() {
-        match crate::bootstrap::compare_files(ref_path, &out) {
+        match crate::bootstrap::compare_files(ref_path, out) {
             Ok(report) => {
                 eprintln!("dcc: bootstrap compare vs {}:", ref_path.display());
                 eprint!("{}", report.format());
@@ -1312,9 +1140,6 @@ fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     if let Some(entry_path) = incr_entry_path {
         incr_cache.update(&cfg, input, &entry_path);
     }
-
-    // 每 TU 一条 pass 迭代记账告警（`DCC_PASS_COUNT=1` 才打印）。
-    crate::pass_metrics::report_tu();
 
     Ok(())
 }
@@ -1377,45 +1202,38 @@ fn compile_multiple_files(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
         }
     }
 
-    // Parallel compilation using std::thread::scope.
-    // Explicit 64 MiB stacks: workers run the full pipeline (including
-    // codegen/emit) on behalf of each file; the default 2 MiB spawned-thread
-    // stack overflows on deeply nested debug emit/parse frames, and spawned
-    // threads do not inherit the shell ulimit -s.
+    // Parallel compilation using std::thread::scope
     let next_job = std::sync::atomic::AtomicUsize::new(0);
     let slots = std::sync::Mutex::new(vec![None; n]);
     std::thread::scope(|scope| {
         for _ in 0..degree {
-            std::thread::Builder::new()
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, || loop {
-                    let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= n {
-                        break;
-                    }
-                    let input = &cfg.inputs[idx];
-                    let mut c = cfg.clone();
-                    c.inputs = vec![input.clone()];
+            scope.spawn(|| loop {
+                let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let input = &cfg.inputs[idx];
+                let mut c = cfg.clone();
+                c.inputs = vec![input.clone()];
 
-                    let stem = input
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    if cfg.emit_asm {
-                        c.output = PathBuf::from(format!("{}.s", stem));
-                    } else if cfg.relocatable {
-                        c.output = PathBuf::from(format!("{}.o", stem));
-                    }
-                    if cfg.gen_dep && !cfg.dep_no_compile {
-                        c.dep_file = Some(PathBuf::from(format!("{}.d", stem)));
-                        c.dep_target = Some(c.output.display().to_string());
-                    }
+                let stem = input
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                if cfg.emit_asm {
+                    c.output = PathBuf::from(format!("{}.s", stem));
+                } else if cfg.relocatable {
+                    c.output = PathBuf::from(format!("{}.o", stem));
+                }
+                if cfg.gen_dep && !cfg.dep_no_compile {
+                    c.dep_file = Some(PathBuf::from(format!("{}.d", stem)));
+                    c.dep_target = Some(c.output.display().to_string());
+                }
 
-                    let result = run(c);
-                    slots.lock().unwrap()[idx] = Some(result);
-                })
-                .expect("failed to spawn compilation worker thread");
+                let result = run(c);
+                slots.lock().unwrap()[idx] = Some(result);
+            });
         }
     });
 
@@ -1551,61 +1369,6 @@ fn write_dep_file(
     Ok(())
 }
 
-/// 把 `PreprocessOutput::line_map`（预处理输出行 → 源文件/源行）转成 cpp 风格的
-/// `# <line> "<file>"` 行标记，插到交给 `as` 的文本里。
-///
-/// 为什么必须插：`as --gdwarf-N` 用**输入流的物理行号**填 `.debug_line`，而 dcc 的
-/// 预处理输出是把 `-include`/`#include` 内容顺次展开后的单一流（还按源行补了空行
-/// 占位）。没有行标记时，内核 `.S` 的调试行号会整体偏移（`copy.S` 的 19 行被记成
-/// 366 行），且临时文件路径 `/tmp/dcc-asm-<pid>.s` 会进 `.debug_str` /
-/// `.debug_line_str` —— 既错又不可复现（带 PID）。gcc 的 cpp 在每个文件切换 /
-/// 行号跳变处发 `# <line> "<file>"`，`as` 据此重置 (file, line)，产物才能与
-/// `gcc -m16 -c` 逐字节相同。
-fn insert_asm_linemarkers(text: &str, line_map: &[crate::preproc::LineSpan]) -> String {
-    if line_map.is_empty() {
-        return text.to_string();
-    }
-    let max_out = line_map
-        .iter()
-        .map(|s| s.out_start as usize + s.count as usize)
-        .max()
-        .unwrap_or(0);
-    let total_lines = text.lines().count();
-    let mut per_line: Vec<Option<(&str, u32)>> = vec![None; max_out.max(total_lines) + 2];
-    for span in line_map {
-        if span.count == 0 {
-            continue; // preserve_lines: 该段没有实际输出行
-        }
-        for i in 0..span.count {
-            let out_idx = span.out_start as usize + i as usize;
-            if out_idx < per_line.len() {
-                per_line[out_idx] = Some((span.file.as_str(), span.src_start + i));
-            }
-        }
-    }
-
-    let mut out = String::with_capacity(text.len() + line_map.len() * 48);
-    let mut cur: Option<(&str, u32)> = None;
-    for (idx, line) in text.lines().enumerate() {
-        let out_no = idx + 1;
-        if let Some((file, src)) = per_line.get(out_no).copied().flatten() {
-            // 只在“文件变了”或“行号不连续”时发标记（cpp 同构）。
-            let need_marker = match cur {
-                Some((cur_file, cur_src)) => cur_file != file || src != cur_src + 1,
-                None => true,
-            };
-            if need_marker {
-                let escaped = file.replace('\\', "\\\\").replace('"', "\\\"");
-                out.push_str(&format!("# {} \"{}\"\n", src, escaped));
-            }
-            cur = Some((file, src));
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 /// 独立汇编驱动: 预处理 .S 后调用系统 `as`。
 fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagnostic>> {
     let file_name = input.display().to_string();
@@ -1617,11 +1380,11 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
         )]
     })?;
 
-    let (preprocessed, include_deps, mut pp_diags, asm_line_map) =
+    let (preprocessed, include_deps, mut pp_diags) =
         if matches!(cfg.input_lang, InputLang::Assembler)
             || input.extension().and_then(|e| e.to_str()) == Some("s")
         {
-            (String::from_utf8_lossy(&src).into_owned(), Vec::new(), Vec::new(), Vec::new())
+            (String::from_utf8_lossy(&src).into_owned(), Vec::new(), Vec::new())
         } else {
             // GCC 兼容: 处理 .S 文件时自动定义 __ASSEMBLER__
             // 内核头文件用 #ifndef __ASSEMBLER__ 保护 C 代码
@@ -1649,10 +1412,9 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
                 cfg.macro_backtrace_limit,
                 cfg.trigraphs,
                 cfg.warn_undef,
-                cfg.undef_builtins,
                 cfg.opt,
             );
-            (pp_out.text, pp_out.deps, pp_out.diags, pp_out.line_map)
+            (pp_out.text, pp_out.deps, pp_out.diags)
         };
     enrich_diags(&mut pp_diags, &src, &file_name, input.parent());
     if pp_diags.iter().any(|d| matches!(d.sev, Severity::Error)) {
@@ -1739,11 +1501,6 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
     }
 
     let tmp_dir = std::env::temp_dir();
-    // dcc 的预处理流把 `-include`/`#include` 内容顺次展开成单一文本，物理行号与
-    // 源文件行号不对应；不补行标记时 `as --gdwarf-5` 会把 `.S` 的调试行号整体记偏，
-    // 并把临时文件名写进 `.debug_str`。补上 cpp 风格的 `# <line> "<file>"` 后，
-    // 内核 `.S` 的产物与 `gcc -m16 -c` 逐字节相同（见 insert_asm_linemarkers 注释）。
-    let preprocessed = insert_asm_linemarkers(&preprocessed, &asm_line_map);
     let asm_path = tmp_dir.join(format!("dcc-asm-{}.s", std::process::id()));
     fs::write(&asm_path, preprocessed.as_bytes()).map_err(|e| {
         vec![Diagnostic::err(
@@ -1754,25 +1511,9 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
     })?;
 
     let mut cmd = Command::new("as");
-    // -m32 / -m16 都需要传 --32 给系统汇编器 (如 vdso32 构建、内核 realmode 的
-    // header/trampoline/stack/reboot)。GAS 没有 `-m16`：实模式的代码宽度由源文件里的
-    // `.code16`/`.code16gcc` 指令决定，`-m16` 在这条路上改变的只是**对象的 ELF 类**
-    // （必须是 ELF32，与后面 `ld -m elf_i386` 同一条链）。实测四个 realmode `.S`：
-    // dcc 预处理 + `as --32` 与 gcc `-m16 -c` 逐字节相同。
-    if cfg.m32 || cfg.m16 {
+    // -m32 需要传 --32 给系统汇编器 (如 vdso32 构建)
+    if cfg.m32 {
         cmd.arg("--32");
-    }
-    // gcc 把 `-g` 翻译成给 as 的 `--gdwarf-5`（GCC 13 起的默认）；不补这一条，
-    // 同一份 `.S` 会少 `.debug_info/.debug_line/...` 整族节（实测内核 realmode
-    // reboot/bioscall/copy 三个对象因此比 gcc 产物小一半）。显式 `-gdwarf-4`
-    // 照抄；dcc 自己 C 后端的默认是 4，这里按 gcc 口径兜到底 5。
-    if cfg.debug_level > 0 {
-        let dw = if cfg.raw_args.iter().any(|a| a == "-gdwarf-4") {
-            4
-        } else {
-            cfg.dwarf_version.max(5)
-        };
-        cmd.arg(format!("--gdwarf-{dw}"));
     }
     for opt in &cfg.as_options {
         for part in opt.split(',') {
@@ -1874,7 +1615,7 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
     Ok(())
 }
 
-/// C++ 编译驱动: 接入点
+/// C++ 编译驱动: M9 接入点
 ///
 /// 流程:
 ///   1. 预处理 C++ 源 (复用 C 预处理器)
@@ -1916,7 +1657,6 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
             cfg.macro_backtrace_limit,
             cfg.trigraphs,
             cfg.warn_undef,
-            cfg.undef_builtins,
             cfg.opt,
         );
         let mut pp_diags = pp_out.diags;
@@ -1991,7 +1731,6 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         cfg.macro_backtrace_limit,
         cfg.trigraphs,
         cfg.warn_undef,
-        cfg.undef_builtins,
         cfg.opt,
     );
     let mut pp_diags = pp_out.diags;
@@ -2072,15 +1811,15 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         },
     };
 
-    // C++20 modules 接口管道
+    // ===== M26.4/M26.5: C++20 modules 接口管道 =====
     // 1. 收集本 TU 的模块接口 (`export module name;` 之后的导出实体);
-    //    传入预处理后的源码文本, 使导出的模板原文随 `E T` 一起带走.
+    //    M28.4: 传入预处理后的源码文本, 使导出的模板原文随 `E T` 一起带走.
     // 2. 按 `import m;` / `import :part;` 在搜索目录定位 .bmf 并加载;
-    //    定位不到 -> error[E0104] (不再静默当普通外部符号放行).
+    //    M28.1: 定位不到 -> error[E0104] (不再静默当普通外部符号放行).
     // 3. 跨模块 ODR 一致性检查 (同 mangled 签名实体的签名/布局不一致 -> E0103);
     // 4. 把导入接口还原成纯声明 splice 进 AST, 供 sema 名字查找与
     //    lower_ir 调用点降级 (定义在导出 TU 的 .o 里, 本 TU 只引用符号).
-    // 5. 模块 TU 的发射符号统一走 mangled linkage name,
+    // 5. M28.2/M28.6: 模块 TU 的发射符号统一走 mangled linkage name,
     //    `module :private;` 片段实体降为内部链接 (STB_LOCAL).
     let own_interface = crate::cpp::modules::collect_interface_src(&decls, Some(&pp_out.text));
     let imports =
@@ -2119,7 +1858,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
             crate::diagnostics::Span::point(&file_name, 0, 0),
         )]);
     }
-    // 计划必须在 splice **之前**从用户原始声明推导: 导入的纯声明
+    // M28.2/M28.6 计划必须在 splice **之前**从用户原始声明推导: 导入的纯声明
     // 会被 append 到同一棵树, 之后再判断 `module :private;` 区域会误伤导入实体.
     let linkage_plan =
         crate::cpp::modules::module_linkage_plan(&decls, own_interface.as_ref(), &imported_modules);
@@ -2152,7 +1891,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         }
     }
 
-    // 三态路径决策 + capability tracing
+    // === Stage 0: 三态路径决策 + capability tracing ===
     //
     // Off  → 强制 legacy, 永远走 C 文本降级, 不允许静默 fallback
     // On   → 强制 native; 若任何特性低于 EndToEnd 档, 报 E0502 拒绝编译
@@ -2180,9 +1919,9 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
                 .unwrap_or_else(|| "<none>".to_string())
         );
     }
-    // 进程级路径统计 (capability tracing): 按**实际走的**路径计数。
+    // 进程级路径统计 (Stage 0 capability tracing): 按**实际走的**路径计数。
     // native 计数推迟到真实 lowering 成功之后 —— Auto 下 native lowering 拒绝该 TU
-    // 而回落 legacy 的, 必须记成 legacy + fallback 原因。
+    // 而回落 legacy 的, 必须记成 legacy + fallback 原因 (Stage 10 的验收读的就是这里)。
     let stats = crate::cpp::path_control::global_stats();
     if use_legacy {
         stats.record_legacy();
@@ -2210,8 +1949,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
     let native_out = match crate::cpp::native::lower_decls_native(&decls) {
         Ok(out) => out,
         Err(e) if cfg.cxx_native_mode == crate::cpp::feature_matrix::CxxNativeMode::On => {
-            // `On` 不得静默 fallback（判据由 tests/integration/cpp_runtime.rs 的
-            // cpp_cxx_native_on_forces_native 钉住）: native 覆盖率要能被测试
+            // `On` 不得静默 fallback (方案 §5.1): native 覆盖率要能被测试
             // 直接量化, 静默回落会把「没接住」伪装成「接住了」。
             stats.record_native();
             log_cpp_path_summary(cfg, stats);
@@ -2222,7 +1960,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
             )]);
         },
         // Auto: 静态能力矩阵说这份 TU 可以 native, 但真实 lowering 仍可能拒它
-        // (闭包、特殊初始化形式等矩阵尚未建模的写法)。Auto 必须
+        // (闭包、特殊初始化形式等矩阵尚未建模的写法)。方案 §5.1 要求 Auto
         // 保留兼容性, 且 fallback 在 verbose 里**可见** —— 记录原因后回落 legacy。
         Err(e) => {
             let reason = format!("native lowering rejected TU: {}", e);
@@ -2251,7 +1989,7 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
                     log_cpp_path_summary(cfg, stats);
                     Err(diags)
                 },
-            };
+            }
         },
     };
     stats.record_native();
@@ -2262,12 +2000,12 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
 
     let emitted = {
         let mut prog = native_out.prog;
-        // 模块实体发射名切 mangled + 私有片段降内部链接
+        // M28.2/M28.6: 模块实体发射名切 mangled + 私有片段降内部链接
         linkage_plan.apply(&mut prog);
         emit_native_program(cfg, prog, &file_name, pp_out.line_map.clone())
     };
 
-    // 目标文件成功产出后才写出模块接口 (BMF); 编译失败不留下
+    // M26.4: 目标文件成功产出后才写出模块接口 (BMF); 编译失败不留下
     // 过时接口, 避免下游 TU 误用.
     if emitted.is_ok() {
         if let (Some(path), Some(bmf)) = (cfg.emit_module_file.as_ref(), own_interface.as_ref()) {
@@ -2278,11 +2016,10 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
     emitted
 }
 
-/// verbose 下的 C++ 路径审计摘要。
+/// Stage 0/10: verbose 下的 C++ 路径审计摘要。
 ///
-/// verbose 输出必须包含 path / fallback reason / unsupported feature（这一条由
-/// tests/integration/cpp_runtime.rs 的 help / native 用例钉住）,
-/// 验收判据「fallback 数量在 verbose summary 中为 0」读的就是这一行。
+/// 方案 §5.1 要求 verbose 输出包含 path / fallback reason / unsupported feature,
+/// Stage 10 的验收判据「fallback 数量在 verbose summary 中为 0」读的就是这一行。
 /// 计数是**进程级**的 (一次调用编多个 TU 时累加), 因此这里印的是累计值。
 fn log_cpp_path_summary(cfg: &Config, stats: &crate::cpp::path_control::PathStats) {
     if cfg.verbose {
@@ -2290,7 +2027,7 @@ fn log_cpp_path_summary(cfg: &Config, stats: &crate::cpp::path_control::PathStat
     }
 }
 
-/// BMF (模块接口) 搜索目录.
+/// M26.4: BMF (模块接口) 搜索目录.
 ///
 /// 优先级: `--emit-module-file` 所在目录 → 源文件同目录 → 工作目录 →
 /// `-I` 目录. 导入端不要求额外参数: 约定接口文件与源文件同目录.
@@ -2313,7 +2050,7 @@ fn bmf_search_dirs(cfg: &Config, input: &std::path::Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// C++ legacy backend.
+/// Stage 0: C++ legacy backend.
 ///
 /// 通过稳定入口 `cpp::legacy::lower_to_c` 把 `decls` 降到 C 源码, 写到
 /// 临时 `.c` 文件, 然后调 host `cc -c` 编译到 `cfg.output`. 这是
@@ -2367,12 +2104,19 @@ fn run_cpp_legacy_backend(
         )]
     })?;
 
-    // 选取 host cc: 按 shell 语义解析 $CC (可能含参数) 并防递归 (见 host_cc_command)。
-    let (cc, cc_args) = host_cc_command();
+    // 选取 host cc
+    let cc = match std::env::var("CC") {
+        Ok(v)
+            if v != std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(String::from))
+                .unwrap_or_default() =>
+        {
+            v
+        },
+        _ => "cc".to_string(),
+    };
     let mut cmd = std::process::Command::new(&cc);
-    for a in &cc_args {
-        cmd.arg(a);
-    }
     cmd.arg("-c").arg(&tmp_c).arg("-o").arg(out_path);
     // C++ legacy 后端: 注入目标, 沿用 dcc 的 target triple.
     if let Some(triple) = target_triple_arg(&cfg.target) {
@@ -2456,7 +2200,7 @@ fn target_triple_arg(t: &crate::cli::TargetTriple) -> Option<String> {
     Some(t.as_str())
 }
 
-/// 把模块接口序列化写入 `path` (创建父目录, 失败报 E0101)
+/// M26.4: 把模块接口序列化写入 `path` (创建父目录, 失败报 E0101)
 fn write_module_interface(
     path: &std::path::Path,
     bmf: &crate::cpp::bmf::BmfModule,
@@ -2485,203 +2229,6 @@ fn write_module_interface(
     Ok(())
 }
 
-/// 把 codegen 产物落盘 —— 二进制与文本两种形态在此一处处理。
-///
-/// 必须在类型层区分而不能像旧代码那样只看 CLI 标志, 因为两个真实缺陷:
-///   1. 降级产出的 GAS 文本若写进 `.o`, 后续 host `ld`/`cc` 会把它当 ELF 读并
-///      报 bad ELF magic —— 所以输出名按**实际产物形态**改为同名 `.s`;
-///   2. 0755 只适用于真正产出可执行文件 —— 旧判据用 CLI 标志, 一降级就会给
-///      文本文件加执行位。
-///
-/// 当请求 `-c` (relocatable) 且后端能产可汇编的 GAS 文本 (`Emitted::Text`
-/// 且后端有 `GasTextOutput`) 时, 把文本喂给目标对应的 `<triple>-as` 汇出 `.o`,
-/// 而不是退化为写 `.s`。`cfg.target` 决定用哪个交叉汇编器; `-S` 路径不受影响
-/// (用户就要文本)。
-/// 返回最终写入路径 (调用方的 bootstrap 对比需要它)。
-fn write_emit_output(
-    requested: &std::path::Path,
-    emitted: &crate::codegen::shared::asm_source::Emitted,
-    emit_asm: bool,
-    cfg: &Config,
-) -> Result<std::path::PathBuf, Vec<Diagnostic>> {
-    use std::io::Write;
-    // -c 且降级到文本: 尝试用目标 as 汇出 .o, 否则退化为写 .s (旧行为)。
-    if let (false, crate::codegen::shared::asm_source::Emitted::Text(text)) = (emit_asm, emitted) {
-        let wants_object = requested
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e == "o" || e == "obj")
-            .unwrap_or(false);
-        if wants_object {
-            // 不允许"静默跳过" —— as 缺失/失败必须作为诊断上抛。
-            // 后端若没声明 GasTextOutput, codegen 侧已 E0312; 走到这里说明
-            // 能力声明与本机工具链不一致 (如交叉 as 被卸), 直接报错。
-            let path = assemble_gas_text(&gas_text_with_gnu_stack_note(text, cfg), requested, cfg)?;
-            eprintln!("dcc: wrote {}", path.display());
-            return Ok(path);
-        }
-    }
-    // 名字修正只针对"请求的是目标文件、实际发的是文本"这一组合;
-    // -S 本身就要文本, 不改名。
-    let out = if emitted.is_text() && !emit_asm {
-        requested.with_extension("s")
-    } else {
-        requested.to_path_buf()
-    };
-    let bytes = match emitted {
-        crate::codegen::shared::asm_source::Emitted::Text(t) => {
-            gas_text_with_gnu_stack_note(t, cfg).into_bytes()
-        },
-        other => other.as_bytes(),
-    };
-    if out.to_str() == Some("-") {
-        std::io::stdout()
-            .write_all(&bytes)
-            .map_err(|e| io_diag("write error (stdout)", &e.to_string()))?;
-        return Ok(out);
-    }
-    let mut f = fs::File::create(&out)
-        .map_err(|e| io_diag(&format!("cannot write {}", out.display()), &e.to_string()))?;
-    f.write_all(&bytes)
-        .map_err(|e| io_diag(&format!("cannot write {}", out.display()), &e.to_string()))?;
-    // 权限位按实际形态定: 文本永远不拿执行位。
-    //
-    // 只对**普通文件**设 0755：输出可能被指定成 /dev/null（`$(HOSTCC) -xc - -o /dev/null`
-    // 这类能力探针），而 /dev/null 是字符设备 —— 早先无条件 `set_mode(0o755)` 把它的
-    // 权限从 666 改成了 755，那是在改宿主系统而不是描写产物（实测现场：/dev/null 一度
-    // 是 `crwxr-xr-x`）。
-    if !emitted.is_text() && !emit_asm {
-        #[cfg(unix)]
-        if let Ok(md) = f.metadata() {
-            if md.file_type().is_file() {
-                use std::os::unix::fs::PermissionsExt;
-                let mut p = md.permissions();
-                p.set_mode(0o755);
-                let _ = f.set_permissions(p);
-            }
-        }
-    }
-    eprintln!("dcc: wrote {}", out.display());
-    Ok(out)
-}
-
-/// GAS 文本出口补 `.note.GNU-stack` 的**唯一**位置。
-///
-/// GCC 在每个 C 文件的 `.s` 尾部固定写一条 `.section .note.GNU-stack,"",@progbits`，GAS
-/// 因此在对象里发一条零标志的同名节，`ld` 据此认定栈不可执行；缺该节的对象会被报
-/// `warning: missing .note.GNU-stack section implies executable stack`。`-c` 直出字节的
-/// 路径已在三个 ET_REL 写者（x86_64 / 通用 64 位 / 通用 32 位）里补齐，文本路径若不
-/// 一并补，同一个后端的两条出口就会产出节表不一致的对象（`-S` 与
-/// `--asm-fallback=gas` 都从这里走）。
-///
-/// COFF（Windows）没有这一节，原样返回；文本里已经有这条指令时不重复补。
-fn gas_text_with_gnu_stack_note(text: &str, cfg: &Config) -> String {
-    if cfg.target.os == crate::cli::Os::Windows || text.contains(".note.GNU-stack") {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("\t.section .note.GNU-stack,\"\",@progbits\n");
-    out
-}
-
-/// 把降级得到的 GAS 文本交给目标对应 `<triple>-as` 汇编成 `.o`。
-///
-/// 复用 `run_assembler_driver` 的 as 调用骨架, 但按 `cfg.target` 选择前缀:
-///   * host x86_64: 直接 `as` (本机 `as` 就是 x86_64)
-///   * aarch64-linux-gnu: `aarch64-linux-gnu-as`
-///   * riscv64-linux-gnu: `riscv64-linux-gnu-as`
-///   * arm-linux-gnueabi: `arm-linux-gnueabi-as`
-///   * mips-linux-gnu: `mips-linux-gnu-as` (o32 大端)
-///   * mips64-linux-gnu: 不可用 (本机无 mips64-as) —— 调用方必须已用
-///     `Feature::GasTextOutput` 闸门挡住, 走到这里就是诊断级错误。
-fn assemble_gas_text(
-    text: &str,
-    out: &std::path::Path,
-    cfg: &Config,
-) -> Result<std::path::PathBuf, Vec<Diagnostic>> {
-    let cmd_name = assembler_cmd_name(&cfg.target);
-    // 写临时 .s
-    let tmp = std::env::temp_dir().join(format!(
-        "dcc-as-{}-{}.s",
-        std::process::id(),
-        out.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    fs::write(&tmp, text.as_bytes()).map_err(|e| {
-        vec![Diagnostic::err(
-            "E0101",
-            format!("cannot write temp asm {}: {}", tmp.display(), e),
-            crate::diagnostics::Span::point("", 0, 0),
-        )]
-    })?;
-    let status = Command::new(&cmd_name)
-        .arg("-o")
-        .arg(out)
-        .arg(&tmp)
-        .output()
-        .map_err(|e| {
-            vec![Diagnostic::err(
-                "E0312",
-                format!(
-                    "--asm-fallback=gas requires '{cmd_name}', but it could not be \
-                     invoked: {e}. Install the binutils package for target '{}' \
-                     or use --asm-fallback=error",
-                    cfg.target.as_str()
-                ),
-                crate::diagnostics::Span::point("", 0, 0),
-            )]
-        })?;
-    let _ = fs::remove_file(&tmp);
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
-        let stdout = String::from_utf8_lossy(&status.stdout);
-        let mut msg = format!("{cmd_name} failed");
-        for chunk in [stderr.trim_end(), stdout.trim_end()] {
-            if !chunk.is_empty() {
-                msg.push_str(": ");
-                msg.push_str(chunk);
-            }
-        }
-        return Err(vec![Diagnostic::err(
-            "E0102",
-            msg,
-            crate::diagnostics::Span::point("", 0, 0),
-        )]);
-    }
-    Ok(out.to_path_buf())
-}
-
-/// 把 `cfg.target` 翻译成本机可执行的 `<triple>-as` 命令名。
-/// 找不到对应交叉工具链的后端应已在 codegen 侧被 `GasTextOutput` 闸门挡住;
-/// 若漏过, 这里给出与 host `as` 一致的名字, 让调用以"找不到命令"的形式失败。
-fn assembler_cmd_name(t: &crate::cli::TargetTriple) -> String {
-    use crate::cli::{Arch, Os};
-    // host: 直接 as (run_assembler_driver 的旧行为)
-    let host = crate::cli::TargetTriple::host();
-    if t.arch == host.arch && t.os == host.os {
-        return "as".to_string();
-    }
-    match (t.arch, t.os) {
-        (Arch::AArch64, Os::Linux) => "aarch64-linux-gnu-as".to_string(),
-        (Arch::RiscV64, Os::Linux) => "riscv64-linux-gnu-as".to_string(),
-        (Arch::Arm, Os::Linux) => "arm-linux-gnueabi-as".to_string(),
-        (Arch::Mips, Os::Linux) => "mips-linux-gnu-as".to_string(),
-        (Arch::Mips64, Os::Linux) => "mips64-linux-gnu-as".to_string(),
-        // 未覆盖组合: 退回 as, 让系统报错而不是静默成功
-        _ => "as".to_string(),
-    }
-}
-
-fn io_diag(what: &str, detail: &str) -> Vec<Diagnostic> {
-    vec![Diagnostic::err(
-        "E0101",
-        format!("{what}: {detail}"),
-        crate::diagnostics::Span::point("", 0, 0),
-    )]
-}
-
 /// C++ 原生后端: 把 ast::Program 直接走 C 主流水线 (ir::lower → 优化 →
 /// codegen::emit → 写输出). 完整复用 run() 中的 target 构造、优化、
 /// codegen、输出写入、bootstrap compare、增量编译更新等逻辑, 确保 native
@@ -2693,6 +2240,7 @@ fn emit_native_program(
     line_map: Vec<LineSpan>,
 ) -> Result<(), Vec<Diagnostic>> {
     use crate::diagnostics::Severity;
+    use std::io::Write;
 
     let dcfg = diag_cfg(cfg);
 
@@ -2742,10 +2290,6 @@ fn emit_native_program(
         opt_has_vnni,
         opt_vec_bits,
         cfg.strict_aliasing,
-        cfg.debug_level > 0,
-        cfg.strict_overflow,
-        cfg.pic,
-        cfg.m16,
     );
     if cfg.opt > 0 {
         ir::resync(&mut module).map_err(|d| {
@@ -2802,19 +2346,14 @@ fn emit_native_program(
     }
     target.kernel_code_model = cfg.kernel_code_model;
     target.auto_var_init_zero = cfg.auto_var_init_zero;
-    target.fp_int_builtin_inexact = cfg.fp_int_builtin_inexact;
     target.set_stack_protector(cfg.stack_protector);
-    target.stack_protector_strong = cfg.stack_protector_strong;
     target.unwind_tables = cfg.unwind_tables;
     target.function_return_thunk_extern = cfg.function_return_thunk_extern;
     target.indirect_branch_thunk_extern = cfg.indirect_branch_thunk_extern;
     target.patchable_function_entry = cfg.patchable_function_entry;
-    target.cf_protection = cfg.cf_protection;
     target.ftrace_mode = cfg.ftrace_mode;
-    target.record_mcount = cfg.record_mcount;
     target.instrument_functions = cfg.instrument_functions;
     target.stack_protector_guard_reg = cfg.stack_protector_guard_reg;
-    target.stack_protector_guard_symbol = cfg.stack_protector_guard_symbol.clone();
     target.stack_clash_protection = cfg.stack_clash_protection;
     target.strict_aliasing = cfg.strict_aliasing;
     target.strict_overflow = cfg.strict_overflow;
@@ -2822,7 +2361,6 @@ fn emit_native_program(
     target.fp_contract_mode = cfg.fp_contract_mode;
     target.align_loops = cfg.align_loops;
     target.align_jumps = cfg.align_jumps;
-    target.align_functions = cfg.align_functions;
     target.short_wchar = cfg.short_wchar;
     target.no_common = cfg.no_common;
 
@@ -2867,11 +2405,8 @@ fn emit_native_program(
     let opts = codegen::EmitOptions {
         relocatable: cfg.relocatable,
         emit_asm: cfg.emit_asm,
-        asm_fallback: cfg.asm_fallback,
         source_name: file_name.to_string(),
         debug_level: cfg.debug_level,
-        debug_line_tables_only: cfg.debug_line_tables_only,
-        opt_level: cfg.opt,
         dwarf_version: cfg.dwarf_version,
         sanitizers: cfg.sanitizers,
         lto_enabled,
@@ -2884,23 +2419,46 @@ fn emit_native_program(
         verbose: cfg.verbose,
     };
 
-    let (emitted, codegen_notes) = codegen::emit(&module, &target, opts)?;
-    // codegen 阶段的非致命诊断（家能力面警告是它的第一个使用者）：
-    // 与 parse 阶段同一策略 —— 无错误时立即输出，否则 warning-only 场景会整个
-    // 丢失（旧形状是后端的警告只参与「是否致命」的判定就被丢掉）。
-    if !codegen_notes.is_empty() {
-        let dcfg = diag_cfg(cfg);
-        for d in &codegen_notes {
-            if matches!(d.sev, Severity::Warning) {
-                d.print_with(&dcfg);
+    let bytes = codegen::emit(&module, &target, opts)?;
+
+    if cfg.verbose {
+        eprintln!("dcc: size   = {} bytes", bytes.len());
+    }
+
+    // 写输出 (与 run() 完全一致: stdout / 文件 + 0755 权限)
+    let out = &cfg.output;
+    if out.to_str() == Some("-") {
+        std::io::stdout().write_all(&bytes).map_err(|e| {
+            vec![Diagnostic::err(
+                "E0101",
+                format!("write error (stdout): {}", e),
+                crate::diagnostics::Span::point("", 0, 0),
+            )]
+        })?;
+    } else {
+        let mut f = fs::File::create(out).map_err(|e| {
+            vec![Diagnostic::err(
+                "E0101",
+                format!("cannot write {}: {}", out.display(), e),
+                crate::diagnostics::Span::point(&out.display().to_string(), 0, 0),
+            )]
+        })?;
+        f.write_all(&bytes).unwrap();
+        if !cfg.relocatable && !cfg.emit_asm {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut p = f.metadata().unwrap().permissions();
+                p.set_mode(0o755);
+                f.set_permissions(p).unwrap();
             }
         }
+        eprintln!("dcc: wrote {}", out.display());
     }
-    let out = write_emit_output(&cfg.output, &emitted, cfg.emit_asm, cfg)?;
 
     // 自举回归对比 (与 run() 一致)
     if let Some(ref_path) = cfg.bootstrap_compare.as_ref() {
-        match crate::bootstrap::compare_files(ref_path, &out) {
+        match crate::bootstrap::compare_files(ref_path, out) {
             Ok(report) => {
                 eprintln!("dcc: bootstrap compare vs {}:", ref_path.display());
                 eprint!("{}", report.format());
@@ -2996,29 +2554,13 @@ fn dynamic_linker_path(arch: crate::debug::ArchKind) -> String {
     .to_string()
 }
 
-/// 内置全链接器：合并多个 .o → 写 ET_EXEC / ET_DYN（PIE）
-///
-/// `.so` 不在支持范围：`-shared` 现在走正常链接（宿主 ld 直驱，`run_shared_link`）。
-/// 内置链接器的 `.so` 输出缺 `.dynsym` 导出这一整块（导入符号的 `st_name` 全为 0、
-/// `.dynamic` 里也没有 DT_HASH/DT_GNU_HASH），产物能 `dlopen` 但 `dlsym` 一个符号也
-/// 找不到 —— 那是「链上 ⇒ 产物必须能跑」所禁的静默坏产物，所以这里硬错而不是降级。
+/// 内置全链接器：合并多个 .o → 写 ET_EXEC / ET_DYN（PIE / .so）
 fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     if cfg.inputs.is_empty() {
         return Err(vec![Diagnostic::err(
             "E0300",
             "no input files for built-in linker",
             crate::diagnostics::Span::point("", 0, 0),
-        )]);
-    }
-    if cfg.output_kind == LinkerOutputKind::Shared {
-        return Err(vec![Diagnostic::err(
-            "E0320",
-            "built-in linker cannot emit a loadable shared object (-shared): its .so writer \
-             has no dynamic symbol exports (imported .dynsym entries are written with st_name=0 \
-             and .dynamic carries no DT_HASH/DT_GNU_HASH), so dlopen() succeeds while dlsym() \
-             finds nothing. Drop -fbuiltin-linker to link the .so through the host ld (dcc still \
-             compiles every translation unit itself).",
-            crate::diagnostics::Span::point(&cfg.output.display().to_string(), 0, 0),
         )]);
     }
     // 源文件输入 (.c/.i/.S 等): 先编译为临时 .o 再交给内置链接器,
@@ -3050,9 +2592,7 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             tmp_guard.0.push(tmp_o.clone());
         }
 
-        // Parallel source compilation using std::thread::scope with explicit
-        // 64 MiB worker stacks (full per-file compile incl. codegen/emit; the
-        // default 2 MiB spawn stack overflows on deep debug emit frames).
+        // Parallel source compilation using std::thread::scope
         let degree = cfg
             .jobs
             .unwrap_or_else(|| {
@@ -3071,21 +2611,18 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
         let results = std::sync::Mutex::new(vec![None; n_sources]);
         std::thread::scope(|scope| {
             for _ in 0..degree {
-                std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn_scoped(scope, || loop {
-                        let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if j >= n_sources {
-                            break;
-                        }
-                        let (_, _inp) = source_tasks[j];
-                        let mut c = cfg.clone();
-                        c.output = tmp_objs[j].clone();
-                        c.relocatable = true;
-                        c.built_link = false;
-                        results.lock().unwrap()[j] = Some(run(c));
-                    })
-                    .expect("failed to spawn built-link compilation worker thread");
+                scope.spawn(|| loop {
+                    let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if j >= n_sources {
+                        break;
+                    }
+                    let (_, _inp) = source_tasks[j];
+                    let mut c = cfg.clone();
+                    c.output = tmp_objs[j].clone();
+                    c.relocatable = true;
+                    c.built_link = false;
+                    results.lock().unwrap()[j] = Some(run(c));
+                });
             }
         });
         // Process results in order; first error aborts (matches prior
@@ -3157,19 +2694,6 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
         "main".into(),
     ];
     push_sanitizer_link_deps(cfg, &mut needed_libs, &mut allowed_undef);
-    // 静态 ET_EXEC 不接受任何「运行时由 libc 提供」的未定义名单。
-    //
-    // 上面这张硬编码表（`printf`/`malloc`/`memcpy`/…）与下面那段「从宿主 libc 扫出来的
-    // 名单」是同一个洞的两个入口：`link/mod.rs:428` 里 `emit_dynamic = matches!(output_kind,
-    // PIE | Shared)` ⇒ `Executable` 在内置链接器里**永远是静态 ET_EXEC**（无 PT_INTERP、无
-    // DT_NEEDED），这些名字运行时没人给，允许它们未定义就是「静默绑到地址 0」。实测一个
-    // `target_clones` + `printf` 的夹具用 `-fbuiltin-linker` 「链成功」而产物一发就 SIGSEGV
-    // (rc=139)。底线：链上 ⇒ 产出必须能跑，宁可硬错告知去掉该选项可得动态产物。
-    // 动态输出（PIE/Shared）仍用这张表；内置链接器的静态路径本来也只服务于显式选项，
-    // 内核链接走宿主 `ld`（包装器的 `link-step` 委托），不受本条影响。
-    if matches!(output_kind, link::OutputKind::Executable) {
-        allowed_undef.clear();
-    }
     let mut link_cfg = link::LinkConfig {
         output_kind,
         lto: cfg.linker_lto,
@@ -3198,15 +2722,8 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
         no_semantic_interposition: cfg.no_semantic_interposition,
         fuse_ld: cfg.fuse_ld.clone(),
         version_table: link::symver::VersionTable::new(),
-        // target_clones: 内置链接器从目标文件的 IFUNC 符号自动检测，无需从 AST 显式注册。
-        //
-        // 本项先前还要「`.o` 含 IFUNC 就改道内置链接器」（因为那时 codegen 只发一个
-        // `st_value` 指向实现体的假 IFUNC，宿主 ld 拿不到可跑的 resolver）。现在
-        // `src/codegen/x86_64/ifunc.rs` 在 `.o` 里发真 resolver 体（IFUNC 的 `st_value`
-        // 指向它，与 gcc 同形），宿主 `cc`/`ld` 能原生处理该 `.o` 并产出动态可执行文件，
-        // 那条改道分支已经删掉（见下面 `via host cc` 处的注释）。下面这张表只服务
-        // `-fbuiltin-linker` 那条既有路径（链接期现拼 resolver）；它的保留理由与
-        // 特性位表同源说明写在 `src/link/target_clones.rs` 模块头。
+        // target_clones: 内置链接器从目标文件的 IFUNC 符号自动检测,
+        // 无需从 AST 显式注册 (codegen 已生成 resolver 和 STT_GNU_IFUNC 符号)
         target_clones: link::target_clones::TargetClonesTable::new(),
         fini_builder: link::fini_dispatch::FiniArrayBuilder::new(),
         arch: arch_from_target(&cfg.target),
@@ -3247,18 +2764,9 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     if cfg.linker_entry.is_some() {
         link_cfg.entry = cfg.linker_entry.clone().unwrap();
     }
-    // 自动检测系统 libc 并将其导出符号加入 allowed_undef,
+    // P9: 自动检测系统 libc 并将其导出符号加入 allowed_undef,
     // 减少内置链接器对 host cc 的依赖。
-    //
-    // 2026-10-30：**`OutputKind::Executable` 必须从这条名单里剔除**。`mod.rs:428` 写着
-    // `emit_dynamic = matches!(output_kind, PIE | Shared)` ⇒ `Executable` 在内置链接器里
-    // **永远是静态 ET_EXEC**（没有 PT_INTERP、没有 DT_NEEDED），libc 符号运行时没人提供；
-    // 把它们全部「允许未定义」就是「静默绑到地址 0」。实测后果：一个 `target_clones` +
-    // `printf` 的夹具用 `-fbuiltin-linker` 「链成功」，产物一发就是 SIGSEGV(rc=139)。
-    // 这与 在 `resolve.rs` 里收紧 `implicit_undef_ok` 是同一个错误的另一个入口：
-    // 那次只堵了内置的隐式名单，没堵这条「从宿主 libc 扫出来的名单」。
-    // 底线：链上 ⇒ 产出必须能跑；宁可硬错告知「去掉 -fbuiltin-linker 可得动态产物」。
-    if matches!(output_kind, link::OutputKind::PIE) {
+    if matches!(output_kind, link::OutputKind::Executable | link::OutputKind::PIE) {
         if let Ok(libc_info) = link::dso_cache::resolve_and_load(
             &mut link_cfg.dso_cache,
             "c",
@@ -3281,7 +2789,7 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             link_cfg.allowed_undef.extend(extra);
         }
     }
-    let link_result = if cfg.linker_lto {
+    let bytes = if cfg.linker_lto {
         // LTO path: read .dcc.lto sections from input .o files,
         // deserialize bitcode, run cross-TU optimization, then link
         if cfg.verbose {
@@ -3319,30 +2827,16 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
                     dead_fns.len()
                 );
             }
-            // 将死函数符号传递给链接器，在最终 ELF 中剥离
+            // P7: 将死函数符号传递给链接器，在最终 ELF 中剥离
             link_cfg.dead_symbols = dead_fns;
         }
 
         // Link with optimized bitcode (currently just calls link_multi_tu)
         // Future: re-codegen inlined functions before linking
-        link::link_multi_tu(&inputs, &cfg.output, &link_cfg)
+        link::link_multi_tu(&inputs, &cfg.output, &link_cfg)?
     } else {
-        link::link_multi_tu(&inputs, &cfg.output, &link_cfg)
+        link::link_multi_tu(&inputs, &cfg.output, &link_cfg)?
     };
-    // 失败时也要把「这条路径怎么链」说明白：内置链接器写的是静态 ET_EXEC（无
-    // PT_INTERP/DT_NEEDED），那一串 E0302 里大部分名字本来由动态链接器/libc 提供，
-    // 不说清就会被误读成「宿主 cc 也链不上」。不退回到静默失败。
-    let bytes = link_result.inspect_err(|errs| {
-        if errs.iter().any(|d| d.code == "E0302") {
-            eprintln!(
-                "dcc: the above unresolved symbol(s) came from the BUILT-IN linker path \
-                 (-fbuiltin-linker), which writes a static ET_EXEC with no PT_INTERP and no \
-                 DT_NEEDED; those symbols are normally satisfied by libc.so.6 through the \
-                 dynamic loader. Drop -fbuiltin-linker to link via the host cc (dynamically \
-                 linked)"
-            );
-        }
-    })?;
     // tmp_guard drop 时统一清理临时 .o (链接/写输出失败路径也不例外)
     std::fs::write(&cfg.output, &bytes).map_err(|e| {
         vec![Diagnostic::err(
@@ -3362,17 +2856,9 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             }
         }
     }
-    // 无论走哪条内置链接路径，都显式报告最终链接方式（静态/动态），让
-    // “产物怎么链的”从输出里直接可读，不允许用户要动态、拿到静态却一声不响。
-    let link_mode = if link_cfg.dynamic_linker.is_some() {
-        "dynamic (PT_INTERP + DT_NEEDED)"
-    } else {
-        "static (no PT_INTERP / DT_NEEDED)"
-    };
     eprintln!(
-        "dcc: built-in linker wrote {} ({}, {} bytes, {:?})",
+        "dcc: built-in linker wrote {} ({} bytes, {:?})",
         cfg.output.display(),
-        link_mode,
         bytes.len(),
         output_kind
     );
@@ -3451,14 +2937,8 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
     let whole_archive_libs = cfg.whole_archive_libs.clone();
     let sysroot = cfg.sysroot.clone();
     let verbose = cfg.verbose;
-    // host ld 直驱所需的附加输入：单文件分支会把 cfg move 进 run()，必须提前取。
-    let search_paths = cfg.lib_search_paths.clone();
-    let dynamic_linker = parse_dynamic_linker(&cfg.raw_args);
-    // `-static` 同理：host cc 退路在 `run(cfg)` 之后才用。
-    let link_static = cfg.link_static;
-    let host_ld_ok = host_ld_target_supported(&cfg);
 
-    // 纯链接模式: 所有输入都是 .o/.a, 无需编译, 直接委托宿主链接器
+    // 纯链接模式: 所有输入都是 .o/.a, 无需编译, 直接委托 host cc 链接
     if all_inputs_are_objects(&cfg.inputs) {
         let input_strs: Vec<String> = cfg.inputs.iter().map(|p| p.display().to_string()).collect();
         if verbose {
@@ -3468,41 +2948,13 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
                 final_output.display()
             );
         }
-        if host_ld_ok {
-            if let Some(r) = try_host_ld_link(
-                &cfg.inputs,
-                &final_output,
-                &link_libs,
-                &whole_archive_libs,
-                &cfg.whole_archive_inputs,
-                sysroot.as_deref(),
-                verbose,
-                &cfg.host_link_args,
-                &search_paths,
-                dynamic_linker.as_deref(),
-                &host_sanitizer_flags(&cfg),
-                false,
-                None,
-                cfg.link_static,
-            ) {
-                r?;
-                eprintln!("dcc: {} (via host ld)", final_output.display());
-                return Ok(());
-            }
-        }
         let link_result = link_objects_with_host_cc(
             &cfg.inputs,
             &final_output,
             &link_libs,
             &whole_archive_libs,
-            &cfg.whole_archive_inputs,
             sysroot.as_deref(),
             verbose,
-            &cfg.host_link_args,
-            &host_sanitizer_flags(&cfg),
-            false,
-            None,
-            cfg.link_static,
         );
         if link_result.is_ok() {
             eprintln!("dcc: {}", final_output.display());
@@ -3557,46 +3009,35 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
     cfg.output = tmp_o.clone();
     cfg.relocatable = true;
     let sanitizer_flags = host_sanitizer_flags(&cfg);
-    // cfg 随后被 move 进 run()，链接透传参数先取出来。
-    let host_link_args = cfg.host_link_args.clone();
+    // 保存 cfg 副本, 以便后续 IFUNC 检测后可能走内置链接器
+    let cfg_saved = cfg.clone();
     // 强制走内置链接器 ≠ 1 路径是上面"递归后"需走的；现在 cfg.built_link
     // 仍是 false，所以 .o 由 run() 末端 codegen 直接输出。
     // 临时 .o / 目录由 _tmp_cleanup 在离开作用域时回收, 因此错误直接上抛即可.
     run(cfg)?;
-    // 2) 直接调宿主 cc 链接。
-    //
-    // 旧版在这里读 `.o` 的 symtab，一旦发现 `STT_GNU_IFUNC` 就改道内置链接器 ——
-    // 因为当时 `.o` 里的 IFUNC 符号与实现体**同址**、根本没有 resolver 体，
-    // 宿主 `ld` 只能把调用绑到实现体地址上（或者报 unresolvable relocation）。
-    // 现在 resolver 由 codegen 发在 `.text` 里（`codegen::x86_64::ifunc`），
-    // `st_value` 指向真 resolver 体，`ld` 原生就能为它生成 PLT 条目 +
-    // `R_X86_64_IRELATIVE`（实测与 gcc 产物逐形一致），那条改道分支因此不再需要。
-    // 内置链接器仍只在 `-fbuiltin-linker` / 无宿主 cc 时启用，且继续明说链接方式。
-    //
-    // 链接驱动顺序：先把 .o 交给宿主 `ld` 直驱（crt + -lc + -dynamic-linker，见
-    // `link::host_ld`），环境不满足时才退回 host cc —— 两条路都会自报。
-    if host_ld_ok {
-        if let Some(r) = try_host_ld_link(
-            std::slice::from_ref(&tmp_o),
-            &final_output,
-            &link_libs,
-            &whole_archive_libs,
-            &[],
-            sysroot.as_deref(),
-            verbose,
-            &host_link_args,
-            &search_paths,
-            dynamic_linker.as_deref(),
-            &sanitizer_flags,
-            false,
-            None,
-            link_static,
-        ) {
-            r?;
-            eprintln!("dcc: {} (via host ld)", final_output.display());
-            return Ok(());
+    // 2) 检测 .o 中是否包含 IFUNC 符号 (target_clones / __attribute__((ifunc)))
+    //    宿主 cc/ld 无法处理 dcc 生成的 IFUNC resolver (resolver 代码在
+    //    内置链接器中生成), 此时必须走内置链接器路径.
+    let has_ifunc = fs::read(&tmp_o)
+        .ok()
+        .map(|bytes| elf_has_ifunc_symbols(&bytes))
+        .unwrap_or(false);
+    if has_ifunc {
+        if verbose {
+            eprintln!("dcc: IFUNC symbols detected in {}, using builtin linker", tmp_o.display());
         }
+        let mut link_cfg = cfg_saved.clone();
+        link_cfg.inputs = vec![tmp_o.clone()];
+        link_cfg.output = final_output.clone();
+        link_cfg.built_link = true;
+        link_cfg.relocatable = false;
+        let link_result = run_builtin_linker(&link_cfg);
+        if link_result.is_ok() {
+            eprintln!("dcc: {} (via builtin linker, IFUNC)", final_output.display());
+        }
+        return link_result;
     }
+    // 3) 无 IFUNC: 调 host cc 链接
     let link_result = link_with_host_cc(
         &tmp_o,
         &final_output,
@@ -3605,8 +3046,6 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
         sysroot.as_deref(),
         verbose,
         &sanitizer_flags,
-        &host_link_args,
-        link_static,
     );
     if link_result.is_ok() {
         eprintln!("dcc: {} (via host cc)", final_output.display());
@@ -3614,10 +3053,62 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
     link_result
 }
 
-// `elf_has_ifunc_symbols` 已随「含 IFUNC 就改道内置链接器」那条分支一起删除：
-// 现在 `.o` 里的 IFUNC 符号带真 resolver 体（`codegen::x86_64::ifunc`），宿主 `ld`
-// 能原生处理，不需要再靠扫 symtab 来决定链接路径。扫 symtab 那个机制本身也是个
-// 坑：它对「有 IFUNC 符号」和「有真 resolver」不加区分，前者恰好是旧缺陷的形状。
+/// 检测 ELF 对象文件是否包含 STT_GNU_IFUNC 类型符号.
+fn elf_has_ifunc_symbols(elf: &[u8]) -> bool {
+    use crate::codegen::shared::elf::{ELFCLASS64, ELFMAG, SHT_SYMTAB};
+    if elf.len() < 64 || elf.get(0..4) != Some(&ELFMAG) || elf[4] != ELFCLASS64 {
+        return false;
+    }
+    let shoff = u64::from_le_bytes(
+        elf.get(40..48)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 8]),
+    ) as usize;
+    let shentsize = u16::from_le_bytes(
+        elf.get(58..60)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 2]),
+    ) as usize;
+    let shnum = u16::from_le_bytes(
+        elf.get(60..62)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 2]),
+    ) as usize;
+    if shnum == 0 || shentsize < 64 || shoff + shnum * shentsize > elf.len() {
+        return false;
+    }
+    // 找 .symtab
+    for i in 0..shnum {
+        let base = shoff + i * shentsize;
+        if base + 64 > elf.len() {
+            break;
+        }
+        let sh_type = u32::from_le_bytes(elf[base + 4..base + 8].try_into().unwrap());
+        if sh_type != SHT_SYMTAB {
+            continue;
+        }
+        let data_off = u64::from_le_bytes(elf[base + 24..base + 32].try_into().unwrap()) as usize;
+        let data_size = u64::from_le_bytes(elf[base + 32..base + 40].try_into().unwrap()) as usize;
+        let entsize = u64::from_le_bytes(elf[base + 56..base + 64].try_into().unwrap()) as usize;
+        if entsize < 24 || data_off + data_size > elf.len() {
+            return false;
+        }
+        let sym_count = data_size / entsize;
+        for j in 0..sym_count {
+            let sym_base = data_off + j * entsize;
+            if sym_base + 24 > elf.len() {
+                break;
+            }
+            let st_info = elf[sym_base + 4];
+            let st_type = st_info & 0xf;
+            if st_type == 10 {
+                // STT_GNU_IFUNC = 10
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn add_unique_string(v: &mut Vec<String>, value: impl Into<String>) {
     let value = value.into();
@@ -3802,273 +3293,7 @@ fn host_sanitizer_flags(cfg: &Config) -> Vec<String> {
     sanitizer_link_deps(cfg).0
 }
 
-/// 解析 host cc 驱动程序: 返回 (program, extra_args)。
-///
-/// `$CC` 在 make 语境里常是「程序 + 参数」的整串 (如 `CC="dcc -std=gnu99"`、
-/// `CC="gcc -m32"`)。Rust 的 `Command::new` 不做 shell 切词, 把整串当单个可执行
-/// 路径会 ENOENT (见 docs/dcc-lua-sqlite-build-verify-report.md :
-/// `make CC="dcc -std=gnu99"` → cannot invoke "dcc -std=gnu99": No such file)。
-/// 这里按空白切分成 program + 参数; 若整串本身是一个真实存在的文件路径 (例如
-/// `/opt/my tools/cc`), 按单个程序处理。无 `$CC` / 空串 → ("cc", [])。
-fn host_cc_driver() -> (String, Vec<String>) {
-    let raw = match std::env::var("CC") {
-        Ok(v) => v,
-        Err(_) => return ("cc".to_string(), Vec::new()),
-    };
-    let t = raw.trim();
-    if t.is_empty() {
-        return ("cc".to_string(), Vec::new());
-    }
-    if t.chars().any(char::is_whitespace) && std::path::Path::new(t).is_file() {
-        return (t.to_string(), Vec::new());
-    }
-    let mut it = t.split_whitespace();
-    let prog = it.next().unwrap_or("cc").to_string();
-    (prog, it.map(str::to_string).collect())
-}
-
-/// program 是否指向本进程 (自身 dcc)? 用 canonicalize 兜住 symlink / 相对 /
-/// 绝对路径; 再用 **basename** 兜底 —— `std::fs::canonicalize` 不做 PATH 搜索,
-/// `CC=dcc` / `CC="dcc -std=gnu99"` 切词后的裸名 `dcc` 在 PATH 里, 只能靠
-/// basename 判自身。旧实现拿 `current_exe()` 的绝对路径与 `$CC` 原值做字符串
-/// 比较, 对 `CC=dcc` / `CC=./dcc` / `CC="dcc -std=gnu99"` 一律失配, 防递归
-/// 守卫被绕过 (dcc 递归链接 → 把 .o 当 C 源预处理 → E0208)。
-fn cc_is_self(prog: &str) -> bool {
-    let me = match std::env::current_exe().ok() {
-        Some(p) => p,
-        None => return false,
-    };
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(prog), std::fs::canonicalize(&me)) {
-        if a == b {
-            return true;
-        }
-    }
-    match (std::path::Path::new(prog).file_name(), me.file_name()) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// 选取 host cc 驱动: 综合 `host_cc_driver` 的切词与 `cc_is_self` 的防递归。
-/// 返回 (program, extra_args); program 保证不是自身 dcc (否则回退 "cc"),
-/// 保留旧实现的防递归语义。
-fn host_cc_command() -> (String, Vec<String>) {
-    let (prog, args) = host_cc_driver();
-    if cc_is_self(&prog) {
-        ("cc".to_string(), Vec::new())
-    } else {
-        (prog, args)
-    }
-}
-
-/// 多个源文件 (+ 可能的 .o/.a) 编译并链接成单个可执行文件
-/// (gcc `dcc a.c b.c -o prog` 行为)。
-///
-/// 每个源文件编成临时 .o (复用 `run()` 单文件 + `relocatable=true`), 再与直接
-/// 给定的 .o/.a 一起委托 host cc 链接 —— 与手动 workaround (`dcc -c` 逐个 +
-/// `dcc *.o -o`) 完全等价。临时 .o 由 `TmpObjCleanup` RAII 清理 (编译失败也删净)。
-fn compile_and_link_multiple(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
-    let (objs, _tmp_guard) = compile_inputs_to_objects(cfg, "multilink")?;
-    if host_ld_target_supported(cfg) {
-        if let Some(r) = try_host_ld_link(
-            &objs,
-            &cfg.output,
-            &cfg.link_libs,
-            &cfg.whole_archive_libs,
-            &cfg.whole_archive_inputs,
-            cfg.sysroot.as_deref(),
-            cfg.verbose,
-            &cfg.host_link_args,
-            &cfg.lib_search_paths,
-            parse_dynamic_linker(&cfg.raw_args).as_deref(),
-            &host_sanitizer_flags(cfg),
-            false,
-            None,
-            cfg.link_static,
-        ) {
-            r?;
-            if cfg.verbose {
-                eprintln!("dcc: {} (via host ld)", cfg.output.display());
-            }
-            return Ok(());
-        }
-    }
-    link_objects_with_host_cc(
-        &objs,
-        &cfg.output,
-        &cfg.link_libs,
-        &cfg.whole_archive_libs,
-        &cfg.whole_archive_inputs,
-        cfg.sysroot.as_deref(),
-        cfg.verbose,
-        &cfg.host_link_args,
-        &host_sanitizer_flags(cfg),
-        false,
-        None,
-        cfg.link_static,
-    )?;
-    if cfg.verbose {
-        eprintln!("dcc: {} (via host cc)", cfg.output.display());
-    }
-    Ok(())
-}
-
-/// 把 `cfg.inputs` 里的每个源文件编成临时 `.o`（`-c` 语义，复用单文件 `run()`），
-/// `.o`/`.a`/`.obj` 原样透传。返回（目标文件列表，临时文件清理守卫）。
-///
-/// 可执行文件的多文件链接与 `-shared`（共享库）两条路共用这一段"逐 TU 出 .o"：
-/// 两条路只在**链接那一步**不同（`-shared` 与否），编译段没有理由各写一遍。
-fn compile_inputs_to_objects(
-    cfg: &Config,
-    tag: &str,
-) -> Result<(Vec<std::path::PathBuf>, TmpObjCleanup), Vec<Diagnostic>> {
-    let mut tmp_guard = TmpObjCleanup(Vec::new());
-    let mut objs: Vec<std::path::PathBuf> = Vec::with_capacity(cfg.inputs.len());
-    for inp in &cfg.inputs {
-        let is_obj =
-            matches!(inp.extension().and_then(|e| e.to_str()), Some("o") | Some("a") | Some("obj"));
-        if is_obj {
-            objs.push(inp.clone());
-            continue;
-        }
-        let tmp_o = std::env::temp_dir().join(format!(
-            "dcc-{}-{}-{}.o",
-            tag,
-            std::process::id(),
-            objs.len()
-        ));
-        let mut c = cfg.clone();
-        c.inputs = vec![inp.clone()];
-        c.output = tmp_o.clone();
-        c.relocatable = true;
-        c.built_link = false;
-        c.output_explicit = true;
-        tmp_guard.0.push(tmp_o.clone());
-        run(c)?;
-        objs.push(tmp_o);
-    }
-    Ok((objs, tmp_guard))
-}
-
-/// `-shared`：把输入编成 `.o` 后链成共享库（ET_DYN）。
-///
-/// 与可执行路径同构（`compile_inputs_to_objects` + 宿主链接），差别全在链接一条：
-/// 产物无 crt1、无 PT_INTERP，且**允许未定义符号**（`ld -shared` 语义）——
-/// 动态模块的 `lua_*` 就是靠这条在加载时从主程序已导出的符号里解析。
-/// 链接器优先宿主 `ld` 直驱（不起 gcc/cc），环境不满足时才退回 host cc。
-fn run_shared_link(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
-    let (objs, _tmp_guard) = compile_inputs_to_objects(cfg, "shared")?;
-    let soname = cfg.soname.as_deref();
-    if host_ld_target_supported(cfg) {
-        if let Some(r) = try_host_ld_link(
-            &objs,
-            &cfg.output,
-            &cfg.link_libs,
-            &cfg.whole_archive_libs,
-            &cfg.whole_archive_inputs,
-            cfg.sysroot.as_deref(),
-            cfg.verbose,
-            &cfg.host_link_args,
-            &cfg.lib_search_paths,
-            None,
-            &host_sanitizer_flags(cfg),
-            true,
-            soname,
-            cfg.link_static,
-        ) {
-            r?;
-            eprintln!("dcc: {} (shared, via host ld)", cfg.output.display());
-            return Ok(());
-        }
-    }
-    link_objects_with_host_cc(
-        &objs,
-        &cfg.output,
-        &cfg.link_libs,
-        &cfg.whole_archive_libs,
-        &cfg.whole_archive_inputs,
-        cfg.sysroot.as_deref(),
-        cfg.verbose,
-        &cfg.host_link_args,
-        &host_sanitizer_flags(cfg),
-        true,
-        soname,
-        cfg.link_static,
-    )?;
-    eprintln!("dcc: {} (shared, via host cc)", cfg.output.display());
-    Ok(())
-}
-
-/// host `ld` 直驱只建模了「本机 x86_64 Linux / glibc」这一种目标。其它三元组
-/// （交叉目标、musl、非 ELF）交回 host cc，免得拿错 crt 链出构型不对的产物。
-fn host_ld_target_supported(cfg: &Config) -> bool {
-    cfg.target.arch == crate::cli::Arch::X86_64
-        && cfg.target.os == crate::cli::Os::Linux
-        && cfg.target.abi == crate::cli::Abi::Gnu
-}
-
-/// 用宿主 `ld` 直驱链接一次。
-///
-/// 返回 `None` = 这条路不适用（缺 ld/crt/解释器、sanitizer 运行库、`DCC_LINK_VIA=cc`），
-/// 调用方退回 host cc 并继续留痕；`Some(Err)` = 确实试过且失败 —— 原样上抛，
-/// 不改道也不掩盖。
-#[allow(clippy::too_many_arguments)]
-fn try_host_ld_link(
-    objects: &[PathBuf],
-    output: &Path,
-    link_libs: &[String],
-    whole_archive_libs: &[String],
-    whole_archive_inputs: &[PathBuf],
-    sysroot: Option<&Path>,
-    verbose: bool,
-    host_link_args: &[String],
-    search_paths: &[PathBuf],
-    dynamic_linker: Option<&str>,
-    sanitizer_flags: &[String],
-    shared: bool,
-    soname: Option<&str>,
-    static_link: bool,
-) -> Option<Result<(), Vec<Diagnostic>>> {
-    // ASan/UBSan 运行时是 cc 驱动替我们补的（-lasan + crt 钩子）；直驱未建模，
-    // 不去猜库名，直接交回 cc。
-    if !sanitizer_flags.is_empty() {
-        if verbose {
-            eprintln!("dcc: host ld skipped: sanitizer runtime");
-        }
-        return None;
-    }
-    let req = link::host_ld::LinkRequest {
-        objects,
-        output,
-        link_libs,
-        whole_archive_libs,
-        whole_archive_inputs,
-        search_paths,
-        host_link_args,
-        dynamic_linker,
-        sysroot,
-        verbose,
-        shared,
-        soname,
-        static_link,
-    };
-    match link::host_ld::link(&req) {
-        Ok(link::host_ld::Outcome::Linked) => Some(Ok(())),
-        Ok(link::host_ld::Outcome::Unavailable(why)) => {
-            if verbose {
-                eprintln!("dcc: host ld skipped: {why}");
-            }
-            None
-        },
-        Err(msg) => Some(Err(vec![Diagnostic::err(
-            "E0202",
-            msg,
-            crate::diagnostics::Span::point(&output.display().to_string(), 0, 0),
-        )])),
-    }
-}
-
-/// 调 host `cc` 把单 .o 链成可执行（`ld` 直驱不可用时的退路）。传递 --sysroot= 与 -l 列表。
+/// 调 host `cc` 把单 .o 链成可执行。传递 --sysroot= 与 -l 列表。
 /// 失败时返回包含 cc 自身 stdout/stderr 的诊断 E0202。
 ///
 /// 启动选项 (与 dcc 旧内部链接器输出对齐):
@@ -4077,12 +3302,8 @@ fn try_host_ld_link(
 ///     运行时固定, 与 dcc codegen 期望一致.
 ///   - -z norelro : 避免 GNU_RELRO 覆盖 .tdata, 造成 TLS 写入段错误 (因为
 ///     dcc 的 .tdata 位于 .data LOAD 段首, 与 RELRO 重叠).
-///
-/// 历史上这里还硬塞过一条 `-Wl,-z,noexecstack`，用来绕开「dcc 不发
-/// `.note.GNU-stack`」——那是在掩盖产物缺口而不是描述需求：`ld` 对**缺该节**的对象会
-/// 报「implied executable stack」，而正确的做法是像 GAS/GCC 一样把节发出来（见
-/// `codegen::shared::elf` 三个 ET_REL 写者与 `gas_text_with_gnu_stack_note`）。节补齐后
-/// 绕行不再需要，也不再需要替用户压制一条他未请求的链接期安全默认。
+///   - -Wl,-z,noexecstack : dcc 当前不输出 .note.GNU-stack, 避免 ld 警告
+///     "missing .note.GNU-stack section implies executable stack".
 fn link_with_host_cc(
     obj_path: &Path,
     output: &Path,
@@ -4091,29 +3312,29 @@ fn link_with_host_cc(
     sysroot: Option<&Path>,
     verbose: bool,
     sanitizer_flags: &[String],
-    host_link_args: &[String],
-    static_link: bool,
 ) -> Result<(), Vec<Diagnostic>> {
-    // host cc 驱动: 按 shell 语义解析 $CC (可能含参数, 如 CC="dcc -std=gnu99"),
-    // 并防递归 (CC 指向自身 dcc 时回退 "cc")。详见 host_cc_command。
-    let (cc, cc_args) = host_cc_command();
+    // CC 环境变量优先, 与 GNU make 一致; 缺省为 cc.
+    // 防递归: GCC 构建中 `CC=dcc` 是常见写法, 如果这里读 CC=dcc,
+    // 会导致 dcc 递归调用 dcc, 最终试图把 .o 当 C 源预处,
+    // 触发 E0208 ("source is not valid UTF-8"). 遇 CC 指向自己时回退
+    // 到默认 "cc" (host 系统上 99% 是 gcc), 与 gcc 手工调用 dcc 时
+    // 设 `CC=gcc` 一致.
+    let cc = match std::env::var("CC") {
+        Ok(v)
+            if v != std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(String::from))
+                .unwrap_or_default() =>
+        {
+            v
+        },
+        _ => "cc".to_string(),
+    };
     let mut cmd = Command::new(&cc);
-    for a in &cc_args {
-        cmd.arg(a);
-    }
     cmd.arg(obj_path).arg("-o").arg(output);
     cmd.arg("-no-pie");
-    if static_link {
-        // 静态产物：不写 PT_INTERP、`-lc` 解 `libc.a`。
-        cmd.arg("-static");
-    }
     cmd.arg("-z").arg("norelro");
-    // 未被内置链接器建模的 -Wl,... 选项原样交给 host cc。`-Wl,-E`
-    // (--export-dynamic) 必须在：Lua 的 ltests 套件要靠主程序导出
-    // lua_* 符号，动态模块 ./libs/*.so 才能解析。
-    for a in host_link_args {
-        cmd.arg(a);
-    }
+    cmd.arg("-Wl,-z,noexecstack");
     if let Some(sr) = sysroot {
         cmd.arg(format!("--sysroot={}", sr.display()));
     }
@@ -4161,42 +3382,28 @@ fn link_with_host_cc(
 
 /// 多个 .o/.a 文件纯链接: 委托 host cc 完成链接.
 /// 与 link_with_host_cc 相同逻辑, 但接受多个输入文件.
-///
-/// `sanitizer_flags` 不能省：这一条路径以前没有这个参数（与单 .o 那条各写一遍
-/// 时漂了），于是 `dcc -fsanitize=address a.o b.o -o exe` 不给 host cc 透传
-/// `-fsanitize=address` ⇒ 直接 `undefined reference to __asan_load8/__asan_store4`
-/// （插桩产生的运行时调用根本没有库可解析）。多文件链接是本仓常态（逐 TU 编译
-/// 后一次链接），这个缺口会让「用 dcc 自己链一个 ASan 产物」这件事做不成。
 fn link_objects_with_host_cc(
     objects: &[std::path::PathBuf],
     output: &Path,
     link_libs: &[String],
     whole_archive_libs: &[String],
-    whole_archive_inputs: &[std::path::PathBuf],
     sysroot: Option<&Path>,
     verbose: bool,
-    host_link_args: &[String],
-    sanitizer_flags: &[String],
-    shared: bool,
-    soname: Option<&str>,
-    static_link: bool,
 ) -> Result<(), Vec<Diagnostic>> {
-    let (cc, cc_args) = host_cc_command();
+    let cc = match std::env::var("CC") {
+        Ok(v)
+            if v != std::env::current_exe()
+                .ok()
+                .and_then(|p| p.to_str().map(String::from))
+                .unwrap_or_default() =>
+        {
+            v
+        },
+        _ => "cc".to_string(),
+    };
     let mut cmd = Command::new(&cc);
-    for a in &cc_args {
-        cmd.arg(a);
-    }
     for obj in objects {
-        // `--whole-archive` 是**位置相关**的：必须紧挨着归档，不能像库那样
-        // 统一堆到对象列表之后。
-        let wa = whole_archive_inputs.iter().any(|w| w == obj);
-        if wa {
-            cmd.arg("-Wl,--whole-archive");
-        }
         cmd.arg(obj);
-        if wa {
-            cmd.arg("-Wl,--no-whole-archive");
-        }
     }
     // 自动包含 dcc C++ 运行时库 (如果存在)
     let dcc_runtime = std::path::PathBuf::from("/root/dcc/src/cpp/stdlib/runtime/dccpp_runtime.c");
@@ -4207,26 +3414,8 @@ fn link_objects_with_host_cc(
         cmd.arg("-lstdc++");
     }
     cmd.arg("-o").arg(output);
-    if shared {
-        // `-shared`：不夹 `-no-pie`/`-z norelro`（那是给可执行文件写的），
-        // 并透传 DT_SONAME。
-        cmd.arg("-shared");
-        if let Some(name) = soname {
-            cmd.arg(format!("-Wl,-soname,{}", name));
-        }
-    } else {
-        cmd.arg("-no-pie");
-        if static_link {
-            // 静态产物：不写 PT_INTERP、`-lc` 解 `libc.a`。
-            cmd.arg("-static");
-        }
-        cmd.arg("-z").arg("norelro");
-    }
     if let Some(sr) = sysroot {
         cmd.arg(format!("--sysroot={}", sr.display()));
-    }
-    for a in host_link_args {
-        cmd.arg(a);
     }
     for lib in link_libs {
         if whole_archive_libs.contains(lib) {
@@ -4236,10 +3425,6 @@ fn link_objects_with_host_cc(
         if whole_archive_libs.contains(lib) {
             cmd.arg("-Wl,--no-whole-archive");
         }
-    }
-    // 与单 .o 那条同口径：插桩产生的 __asan_*/__tsan_*/__ubsan_* 引用必须有 runtime。
-    for sf in sanitizer_flags {
-        cmd.arg(sf);
     }
     if verbose {
         eprintln!("dcc: invoking {}: {:?}", cc, cmd);
@@ -4296,7 +3481,7 @@ fn remap_diags(diags: &mut [Diagnostic], line_map: &[LineSpan]) {
 }
 
 /// 将单个 span 从预处理文本行号映射回源文件位置
-pub(crate) fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSpan]) {
+fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSpan]) {
     let line = span.line;
     if line_map.is_empty() {
         return;
@@ -4367,7 +3552,7 @@ fn collect_offload_section(
         return (None, diags);
     }
 
-    // CUDA / HIP: __global__ / __device__ / __host__ 限定符函数
+    // ---- CUDA / HIP: __global__ / __device__ / __host__ 限定符函数 ----
     if offload.cuda || offload.hip {
         let kind = if offload.hip {
             OffloadKind::Hip
@@ -4431,7 +3616,7 @@ fn collect_offload_section(
         }
     }
 
-    // OpenMP: #pragma omp target [simd] / simd
+    // ---- OpenMP: #pragma omp target [simd] / simd ----
     if offload.openmp || offload.openmp_simd {
         // 有 body 的函数区间表: (函数名, 源文件, 起始行, 结束行)
         let funcs: Vec<(String, String, u32, u32)> = prog

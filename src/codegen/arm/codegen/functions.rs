@@ -2,7 +2,6 @@
 // implementation. Pure move: semantics preserved; only visibility and
 // import paths were adjusted for the modular layout.
 use crate::ast::{BlockItem, Expr, FuncDecl, Stmt};
-use crate::codegen::arm::insn::Insn;
 use crate::codegen::shared::elf::{
     ElfSection, ElfSym, SHF_ALLOC, SHF_GNU_RETAIN, SHT_PROGBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK,
     STT_FUNC, STT_GNU_IFUNC,
@@ -12,7 +11,7 @@ use crate::ir::Function;
 use super::struct_def::ArmCodegen;
 
 impl ArmCodegen {
-    // 函数生成
+    // ===== 函数生成 =====
 
     pub(crate) fn gen_function(&mut self, func: &Function, ast: Option<&FuncDecl>) {
         // -fpatchable-function-entry: emit NOPs before and after label
@@ -22,12 +21,12 @@ impl ArmCodegen {
             let suffix_len = n.saturating_sub(prefix_len);
             for _ in 0..prefix_len {
                 // ARM NOP: 0xE320F000
-                self.emit_insn(&Insn::raw(0xE320F000));
+                self.code.extend_from_slice(&0xE320F000u32.to_le_bytes());
             }
             func_start = self.code.len() as u64;
             self.labels.insert(func.name.clone(), func_start);
             for _ in 0..suffix_len {
-                self.emit_insn(&Insn::raw(0xE320F000));
+                self.code.extend_from_slice(&0xE320F000u32.to_le_bytes());
             }
         } else {
             func_start = self.code.len() as u64;
@@ -254,8 +253,13 @@ impl ArmCodegen {
 
     /// naked 函数中发射单条 asm 文本行 (asm goto 用)
     pub(crate) fn emit_asm_line_naked(&mut self, line: &str, span: &crate::diagnostics::Span) {
-        // 与内联 asm 走同一个单一真源入口: 文本与字节同次产出。
-        self.encode_and_emit_asm(line, &span.file, span.line);
+        if self.asm_text_mode {
+            self.raw_func_asm_lines
+                .push((format!("__naked_{}", self.label_serial), vec![line.to_string()]));
+            self.label_serial += 1;
+        } else {
+            self.encode_and_emit_asm(line, &span.file, span.line);
+        }
     }
 
     pub(crate) fn emit_epilogue(&mut self) {
@@ -294,10 +298,10 @@ impl ArmCodegen {
     pub(crate) fn emit_str_fp_off(&mut self, rd: u8, off: i32) {
         if off >= 0 {
             let inst = 0xE58B0000 | ((rd as u32) << 12) | (off as u32 & 0xFFF);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_le_bytes());
         } else {
             let inst = 0xE50B0000 | ((rd as u32) << 12) | ((-off) as u32 & 0xFFF);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_le_bytes());
         }
     }
 
@@ -305,14 +309,14 @@ impl ArmCodegen {
     pub(crate) fn emit_ldr_fp_off(&mut self, rd: u8, off: i32) {
         if off >= 0 {
             let inst = 0xE59B0000 | ((rd as u32) << 12) | (off as u32 & 0xFFF);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_le_bytes());
         } else {
             let inst = 0xE51B0000 | ((rd as u32) << 12) | ((-off) as u32 & 0xFFF);
-            self.emit_insn(&Insn::raw(inst));
+            self.code.extend_from_slice(&inst.to_le_bytes());
         }
     }
 
-    // ARM va_arg 整数路径 — 从保存区顺序读 r0
+    // M25: ARM va_arg 整数路径 — 从保存区顺序读 r0
     // AAPCS ABI: r0-r3 在函数入口保存到 va_save 区,
     // va_arg 依次读取, 超出 4 个则从 caller 栈读.
     pub(crate) fn gen_va_arg_int(&mut self, _ap_name: &str) {

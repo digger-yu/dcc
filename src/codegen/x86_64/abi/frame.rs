@@ -26,7 +26,7 @@ pub fn emit_sub_rsp(cg: &mut crate::codegen::x86_64::Codegen, bytes: i64) {
     }
 }
 
-/// Add to RSP (adjust stack pointer)
+/// Add to RSP (adjust stack pointer)  
 ///
 /// Handles both immediate offsets and large offsets requiring temporary register.
 /// Emits: add rsp, <bytes>

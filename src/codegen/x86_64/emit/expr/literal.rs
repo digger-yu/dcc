@@ -5,7 +5,6 @@
 // 与 `mask_imm_to_type` / `make_string_label` 影子实现一并作废。
 
 use crate::ast::{Expr, Type};
-use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
@@ -37,13 +36,11 @@ impl Codegen {
                     self.rodata.extend_from_slice(&data);
                     self.string_pool.insert(data.clone(), o);
                 }
+                let at = self.pos();
                 // LEA dst, [RIP + disp32]  (7 bytes, disp32 = placeholder 0)
-                //
-                // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家），
-                // 发射前拿的 `pos()` 会被推前，补丁就落到上一条中间。
-                if let Some(at) = self.emit_insn_head(&Insn::lea_rip(dst)) {
-                    self.string_refs.push((at, data));
-                }
+                let rex = 0x48 | if dst >= 8 { 0x44 } else { 0 };
+                self.emit(&[rex, 0x8D, 0x05 | ((dst & 7) << 3), 0, 0, 0, 0]);
+                self.string_refs.push((at, data));
             },
             _ => {
                 // gen_expr 只在上述四种字面量 arm 调用本方法, 其他 arm 不可达。
@@ -80,7 +77,7 @@ impl Codegen {
                 Expr::String { data, .. } => self.mov_imm(dst, data.len() as i128),
                 _ => {
                     // VLA 变量的声明时绑定大小: 直接读分配槽 (基址变量
-                    // 总大小 / 2D 的行大小), 不重新求值维度表达式 —
+                    // 的总大小 / 2D 的行大小), 不重新求值维度表达式 —
                     // 后者会重复副作用 (pr22061-3: ++N 再自增)
                     if let Some(slot) = self.vla_bound_size_slot(e) {
                         self.emit_mov_mem_r13(dst, slot);
@@ -121,63 +118,52 @@ impl Codegen {
                 ref indices,
                 ..
             } => {
-                // 编译期下标并入 base_off，运行期下标带各自的元素类型逐个乘 stride
-                // （`kv[0].tnode[i]` 这类多段下标每段 stride 不同）。
-                let (base_off, plan) = Self::offsetof_plan(ty, member, indices);
-                self.mov_imm(dst, base_off as i128);
-                for (idx_no, elem_ty) in plan {
-                    let idx_expr = &indices[idx_no];
-                    // 计算下标值到 rcx
-                    self.gen_expr(idx_expr, 1); // rcx = idx
-                                                // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
-                    let idx_ty = idx_expr.ty();
-                    if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
-                        // movslq %ecx, %rcx: 48 63 C9
-                        let insn = Insn::new(
-                            crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
-                                rip_relative: false,
-                                sign: true,
-                                from: crate::codegen::shared::asm_operand::Width::B32,
-                                to: crate::codegen::shared::asm_operand::Width::B64,
-                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    1,
-                                    crate::codegen::shared::asm_operand::Width::B64,
-                                ),
-                                src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    1,
-                                    crate::codegen::shared::asm_operand::Width::B32,
-                                ),
-                            },
-                            &[],
-                        );
-                        self.emit_insn(&insn);
-                    }
-                    // 计算 stride = sizeof(elem) 并乘到 rcx
-                    if Self::type_has_vla(&elem_ty) {
-                        // VLA: 运行时计算 stride 到 r11
-                        self.gen_sizeof_runtime(&elem_ty, 11); // r11 = stride
-                                                               // rcx *= r11
-                        self.imul_reg(1, 11);
-                    } else {
-                        // 常量 stride
-                        let stride = elem_ty.size() as u128;
-                        if stride > 1 {
-                            if stride.is_power_of_two() {
-                                let shift = (stride.trailing_zeros() as u8).min(31);
-                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b100, 1, shift));
-                            // shl rcx, shift
-                            } else {
-                                self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
+                let base_off = Self::compute_offset(ty, member);
+                if indices.is_empty() {
+                    self.mov_imm(dst, base_off as i128);
+                } else {
+                    // 找到字段的类型
+                    let field_ty = Self::find_offsetof_field_type(ty, member);
+                    // dst = base_off
+                    self.mov_imm(dst, base_off as i128);
+                    // 对每个下标: dst += idx * stride
+                    let mut cur_ty = field_ty;
+                    for idx_expr in indices.iter() {
+                        if let Type::Array(elem, _) = &cur_ty {
+                            // 计算下标值到 rcx
+                            self.gen_expr(idx_expr, 1); // rcx = idx
+                                                        // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
+                            let idx_ty = idx_expr.ty();
+                            if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
+                                // movslq %ecx, %rcx: 48 63 C9
+                                self.emit(&[0x48, 0x63, 0xC9]);
                             }
+                            // 计算 stride = sizeof(elem) 并乘到 rcx
+                            if Self::type_has_vla(&elem.base) {
+                                // VLA: 运行时计算 stride 到 r11
+                                self.gen_sizeof_runtime(&elem.base, 11); // r11 = stride
+                                                                         // rcx *= r11
+                                self.imul_reg(1, 11);
+                            } else {
+                                // 常量 stride
+                                let stride = elem.size() as u128;
+                                if stride > 1 {
+                                    if stride.is_power_of_two() {
+                                        let shift = (stride.trailing_zeros() as u8).min(31);
+                                        self.emit(&[0x48, 0xC1, 0xE1, shift]); // shl rcx, shift
+                                    } else {
+                                        self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
+                                    }
+                                }
+                            }
+                            // dst += rcx
+                            // add r/m64=dst(B), reg=rcx(R): dst>=8 需 REX.B(0x01)
+                            let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
+                            self.emit(&[rex, 0x01, 0xC0 | ((1 & 7) << 3) | (dst & 7)]);
+                            // 下降到元素类型
+                            cur_ty = elem.base.clone();
                         }
                     }
-                    // dst += rcx
-                    self.emit_insn(&Insn::alu_rm_reg_reg(
-                        crate::codegen::x86_64::opcode::AluOp::Add,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        dst,
-                        1,
-                    ));
                 }
             },
             _ => {},

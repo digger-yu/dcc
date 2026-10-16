@@ -4,7 +4,6 @@
 use crate::codegen::shared::asm_constraints::{self, resolve_asm_operands};
 
 use crate::codegen::arm::codegen::ArmCodegen;
-use crate::codegen::arm::insn::Insn;
 
 impl ArmCodegen {
     // 与所有后端的 `emit_inline_asm` 签名保持一致, 打包成结构体收益有限。
@@ -32,12 +31,12 @@ impl ArmCodegen {
             &pool,
         );
 
-        // volatile asm: 前置屏障
+        // --- volatile asm: 前置屏障 ---
         if volatile {
             self.emit_dmb();
         }
 
-        // 加载 inout 输入值到分配的寄存器
+        // --- 加载 inout 输入值到分配的寄存器 ---
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_input && op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -49,7 +48,7 @@ impl ArmCodegen {
                 }
             }
         }
-        // 加载纯输入值到分配的寄存器
+        // --- 加载纯输入值到分配的寄存器 ---
         for (j, op) in resolved_operands.iter().enumerate() {
             if op.is_input && !op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -63,7 +62,7 @@ impl ArmCodegen {
             }
         }
 
-        // 解析模板并发射 asm
+        // --- 解析模板并发射 asm ---
         let resolved = Self::resolve_asm_template_enhanced(
             asm_str,
             output_constraints,
@@ -72,10 +71,20 @@ impl ArmCodegen {
             input_names,
             &[],
         );
-        // 文本与机器码出自同一次解析: 不再按目标模式二选一。
-        self.encode_and_emit_asm(&resolved, span_file, span_line);
+        if self.asm_text_mode {
+            let lines: Vec<String> = resolved
+                .split('\n')
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            self.raw_func_asm_lines
+                .push((format!("__inline_{}", self.label_serial), lines));
+            self.label_serial += 1;
+        } else {
+            self.encode_and_emit_asm(&resolved, span_file, span_line);
+        }
 
-        // 写回输出寄存器到 C 变量
+        // --- 写回输出寄存器到 C 变量 ---
         let mut first_output_reg: Option<u8> = None;
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_output && i < outputs.len() {
@@ -90,12 +99,12 @@ impl ArmCodegen {
             }
         }
 
-        // memory clobber 或 volatile: DMB 编译器屏障
+        // --- memory clobber 或 volatile: DMB 编译器屏障 ---
         if clobbers.iter().any(|c| c == "memory") || volatile {
             self.emit_dmb();
         }
 
-        // 表达式结果: 第一个输出寄存器 → r0
+        // --- 表达式结果: 第一个输出寄存器 → r0 ---
         if let Some(reg) = first_output_reg {
             if reg != 0 {
                 self.emit_mov_rd_rs(0, reg);
@@ -108,6 +117,6 @@ impl ArmCodegen {
     /// DMB ISH — 内部共享内存屏障 (memory clobber 编译器屏障)
     pub(crate) fn emit_dmb(&mut self) {
         // DMB ISH: 0xF57FF05B (ARMv7+)
-        self.emit_insn(&Insn::raw(0xF57FF05B));
+        self.code.extend_from_slice(&[0x5B, 0xF0, 0x7F, 0xF5]);
     }
 }

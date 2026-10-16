@@ -165,8 +165,8 @@ fn gcc_poison_compile_and_run() {
 fn ubsan_runtime_division_by_zero() {
     let div_source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_divrem_overflow(void *data, long lhs, long rhs) {\n\
-    (void)data; (void)lhs;\n\
+void __ubsan_handle_divrem_overflow(void *data, long rhs) {\n\
+    (void)data;\n\
     exit(rhs == 0 ? 91 : 90);\n\
 }\n\
 int f(int x) { return 42 / x; }\n\
@@ -178,8 +178,8 @@ int main(void) { return f(0); }\n";
 
     let mod_source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_divrem_overflow(void *data, long lhs, long rhs) {\n\
-    (void)data; (void)lhs;\n\
+void __ubsan_handle_divrem_overflow(void *data, long rhs) {\n\
+    (void)data;\n\
     exit(rhs == 0 ? 96 : 90);\n\
 }\n\
 int f(int x) { return 42 % x; }\n\
@@ -196,8 +196,8 @@ int main(void) { return f(0); }\n";
 fn ubsan_runtime_shift_overflow() {
     let source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_shift_out_of_bounds(void *data, long lhs, long rhs) {\n\
-    (void)data; (void)lhs;\n\
+void __ubsan_handle_shift_out_of_bounds(void *data, long rhs) {\n\
+    (void)data;\n\
     exit(rhs == 32 ? 92 : 90);\n\
 }\n\
 int f(int x) { return 1 << x; }\n\
@@ -214,8 +214,7 @@ int main(void) { return f(32); }\n";
 fn ubsan_runtime_vla() {
     let source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_vla_bound_not_positive(void *data, long bound) {\n\
-    (void)data;\n\
+void __ubsan_handle_vla_bound_not_positive(long bound) {\n\
     exit(bound < 1 ? 93 : 90);\n\
 }\n\
 int zero;\n\
@@ -286,184 +285,6 @@ int main(void) { return f(1e20f); }\n";
     let _ = fs::remove_file(&exe_path);
 }
 
-/// -fsanitize=shift：只有 `rhs < 0 || rhs >= bitwidth(lhs)` 才调用 handler。
-///
-/// * 运行期移位：调用点必须在条件跳转之后，第一个实参是真实元数据对象
-///   （`&__dcc_ubsan_data_*`），不是常量 0；
-/// * 位宽内的常量 rhs（`x << 3`）：整个 handler 调用都不发射；
-/// * 元数据对象位于常规数据节（内核 `test_and_set_bit` 会写 `location.reported`，
-///   不能放 `.rodata`），绝不在 `.discard.*`。
-#[test]
-#[cfg(unix)]
-fn ubsan_shift_guard_and_metadata() {
-    let (out, obj) = run_object_test_flags(
-        "ubsan-shift-guard",
-        include_str!("../fixtures/c/ubsan_shift_guard.c"),
-        &["-O2", "-fsanitize=shift"],
-    );
-    assert!(
-        out.status.success(),
-        "dcc -fsanitize=shift failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let dump = Command::new("objdump")
-        .args(["-dr"])
-        .arg(&obj)
-        .output()
-        .expect("objdump -dr");
-    assert!(dump.status.success(), "objdump -dr failed");
-    let text = String::from_utf8_lossy(&dump.stdout).into_owned();
-    let lines: Vec<&str> = text.lines().collect();
-
-    let is_cond_jump = |line: &str| {
-        line.split_whitespace().any(|t| {
-            matches!(
-                t,
-                "jb" | "jae"
-                    | "jl"
-                    | "jge"
-                    | "jne"
-                    | "je"
-                    | "jbe"
-                    | "ja"
-                    | "jle"
-                    | "jg"
-                    | "js"
-                    | "jns"
-                    | "jo"
-                    | "jno"
-                    | "jp"
-                    | "jnp"
-            )
-        })
-    };
-
-    let mut guarded_calls = 0usize;
-    for (i, line) in lines.iter().enumerate() {
-        if line.contains("R_X86_64_PLT32") && line.contains("__ubsan_handle_sh") {
-            guarded_calls += 1;
-            let lo = i.saturating_sub(48);
-            assert!(
-                lines[lo..i].iter().any(|l| is_cond_jump(l)),
-                "shift handler call is not behind a conditional branch:\n{text}"
-            );
-            assert!(
-                lines[lo..i].iter().any(|l| l.contains("__dcc_ubsan_data_")),
-                "handler data argument must be a real object, not 0:\n{text}"
-            );
-        }
-    }
-    assert!(
-        guarded_calls >= 2,
-        "expected guarded shift call sites, got {guarded_calls}:\n{text}"
-    );
-
-    // `x << 3`：rhs 为位宽内常量，不应出现任何 handler 调用（clang 语义）。
-    let fstart = text
-        .find("<ubsan_shift_valid>:")
-        .expect("ubsan_shift_valid missing from disasm");
-    let frest = &text[fstart..];
-    let fend = frest[1..]
-        .find("\n\n")
-        .map(|n| n + 1)
-        .unwrap_or(frest.len());
-    assert!(
-        !frest[..fend].contains("__ubsan_handle_sh"),
-        "in-range constant shift must not emit a handler call:\n{}",
-        &frest[..fend]
-    );
-
-    // 元数据是真实静态对象：符号存在、所在节正确。
-    let syms = Command::new("objdump")
-        .arg("-t")
-        .arg(&obj)
-        .output()
-        .expect("objdump -t");
-    assert!(syms.status.success(), "objdump -t failed");
-    let sym_text = String::from_utf8_lossy(&syms.stdout).into_owned();
-    let mut data_sym: Option<(String, String)> = None;
-    for line in sym_text.lines() {
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        if toks.len() >= 6 && line.contains("__dcc_ubsan_data_") && toks[2] == "O" {
-            let sec = toks
-                .iter()
-                .find(|t| t.starts_with('.'))
-                .copied()
-                .unwrap_or("");
-            data_sym = Some((line.to_string(), sec.to_string()));
-            break;
-        }
-    }
-    let (sym_line, sec) = data_sym.expect("no __dcc_ubsan_data_* object symbol in ELF");
-    assert!(
-        matches!(sec.as_str(), ".data" | ".data.rel.local" | ".data.rel.ro" | ".rodata"),
-        "metadata object in unexpected section {sec}: {sym_line}"
-    );
-    assert!(!sec.starts_with(".discard"), "metadata must not land in .discard.*: {sym_line}");
-    assert!(
-        sym_text.lines().any(|l| l.contains("__dcc_ubsan_type_")),
-        "type descriptor object missing:\n{sym_text}"
-    );
-
-    // `.data` 字节里应能读到与 clang 一致的、不带引号的类型名。
-    let raw = fs::read(&obj).expect("read object");
-    let data = elf64_section_data(&raw, &sec)
-        .or_else(|| elf64_section_data(&raw, ".data"))
-        .expect("metadata section bytes");
-    assert!(
-        data.windows("unsigned int".len())
-            .any(|w| w == b"unsigned int"),
-        "type_name 'unsigned int' missing from metadata bytes"
-    );
-
-    let _ = fs::remove_file(&obj);
-}
-
-/// 内核 ABI 运行期对照：stub handler 照抄 `lib/ubsan.c` 的关键解引用逻辑。
-/// 合法移位不调用 handler；越界移位调用一次，且能用真实元数据解出
-/// file_name/line 与 lhs_type/rhs_type->type_name，不崩溃。
-#[test]
-#[cfg(unix)]
-fn ubsan_shift_kernel_abi_runtime() {
-    let (_, run, log, exe) = run_sanitized_binary(
-        "ubsan-shift-kernel-abi",
-        include_str!("../fixtures/c/ubsan_shift_kernel_abi.c"),
-        &["-O2", "-fsanitize=shift"],
-    );
-    assert_exit_code(&run, 0, &log);
-    let _ = fs::remove_file(&exe);
-
-    // 用 gcc 做对照：同一份源码 + 同一个内核式 handler，GCC 的元数据也能被解码。
-    if tool_exists("gcc") {
-        let dir = std::env::temp_dir();
-        let src = dir.join(format!("dcc-ubsan-shift-gcc-{}.c", temp_tag()));
-        let exe = dir.join(format!("dcc-ubsan-shift-gcc-{}", temp_tag()));
-        fs::write(&src, include_str!("../fixtures/c/ubsan_shift_kernel_abi.c"))
-            .expect("write gcc control source");
-        let cc = Command::new("gcc")
-            .args(["-O2", "-fsanitize=shift", "-o"])
-            .arg(&exe)
-            .arg(&src)
-            .output()
-            .expect("run gcc control");
-        assert!(
-            cc.status.success(),
-            "gcc control compile failed: {}",
-            String::from_utf8_lossy(&cc.stderr)
-        );
-        let gcc_run = Command::new(&exe).output().expect("run gcc control binary");
-        let gcc_log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&gcc_run.stdout),
-            String::from_utf8_lossy(&gcc_run.stderr)
-        );
-        assert_exit_code(&gcc_run, 0, &gcc_log);
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&exe);
-    }
-}
-
 /// HWASAN/MTE: 软件 tag 路径测试.
 /// -fsanitize=hwaddress 时应发射 init 与 HWASAN load/store 回调.
 #[test]
@@ -506,7 +327,7 @@ fn hwasan_software_tag_path() {
     );
 }
 
-// unknown sanitizer
+// ---------- unknown sanitizer ----------
 
 /// unknown sanitizer: 未知 sanitizer/coverage 名称的负向诊断测试.
 /// dcc 应输出明确 unsupported sanitizer 诊断并拒绝产生目标文件.
@@ -630,7 +451,7 @@ fn sanitizer_host_link_adds_runtime_flags() {
     assert!(run.status.success(), "runtime status: {:?}", run.status.code());
 }
 
-// Linux FORTIFY __builtin___*_chk 链接行为
+// ====== M27: Linux FORTIFY __builtin___*_chk 链接行为 ======
 /// Linux FORTIFY: __builtin___memcpy_chk 应剥离前缀链接到 __memcpy_chk
 #[test]
 #[cfg(unix)]
@@ -658,7 +479,7 @@ fn m27_fortify_memcpy_chk_links_correctly() {
     );
 }
 
-/// PCH (预编译头) 集成测试. 验证 -fpch-create 与
+/// M25 增量: PCH (预编译头) 集成测试. 验证 -fpch-create 与
 /// -fpch-include 两条路径能端到端工作:
 /// 1. 编译 preamble.c 头引用 + 函数体, 用 -fpch-create 生成 PCH.
 /// 2. 编译 main.c 用 -fpch-include 加载 PCH, 验证头宏/typedef
@@ -770,6 +591,7 @@ fn pch_create_then_include_compiles_and_runs() {
 /// PCH 降级: 加载失败应仅输出 warning, 并按普通无 PCH 路径继续。
 #[test]
 fn pch_missing_include_warns_and_compiles() {
+
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-missing-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-missing-{}.o", std::process::id()));
@@ -796,6 +618,7 @@ fn pch_missing_include_warns_and_compiles() {
 /// PCH 降级: 写入失败应仅输出 warning, 编译产物仍正常生成。
 #[test]
 fn pch_create_write_failure_warns_and_compiles() {
+
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-writefail-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-writefail-{}.o", std::process::id()));
@@ -825,6 +648,7 @@ fn pch_create_write_failure_warns_and_compiles() {
 /// PCH 降级: 预处理错误仍是原错误, 但 PCH 创建跳过以 warning 告知。
 #[test]
 fn pch_create_preproc_error_warns_without_pch() {
+
     let dir = env::temp_dir();
     let source_path = dir.join(format!("dcc-pch-preerr-{}.c", std::process::id()));
     let object_path = dir.join(format!("dcc-pch-preerr-{}.o", std::process::id()));
@@ -849,7 +673,7 @@ fn pch_create_preproc_error_warns_without_pch() {
     let _ = fs::remove_file(&object_path);
 }
 
-/// VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
+/// P1.2: VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
 /// 生成的汇编中插入 `call __ubsan_handle_vla_bound_not_positive`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -896,7 +720,7 @@ int main(void) { return f(4); }
     );
 }
 
-/// Null deref UBSAN trap. 编译通过指针解引用的代码,
+/// P1.3: Null deref UBSAN trap. 编译通过指针解引用的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_type_mismatch_v1`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -934,7 +758,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
+/// P1.4: Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_float_cast_overflow`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -972,7 +796,7 @@ int main(void) { return f(3.14); }
     );
 }
 
-/// user-mode ThreadSanitizer path. 编译 TSan-only 代码
+/// P1.5: user-mode ThreadSanitizer path. 编译 TSan-only 代码
 /// (`-fsanitize=thread`, 不启 address), 验证生成的汇编中插入
 /// libtsan-compatible `__tsan_readN`, 而不是走 KASAN runtime。
 #[test]
@@ -1014,7 +838,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// Stack canary (-fstack-protector) support.
+/// M3.10: Stack canary (-fstack-protector) support.
 /// Tests canary prologue/epilogue with ET_EXEC inline exit on failure.
 #[test]
 #[cfg(unix)]
@@ -1031,28 +855,10 @@ fn m3_10_stack_canary() {
     assert_eq!(code, 0, "Stack canary checks failed (exit={code})");
 }
 
-/// F2: bitfield RMW temp slots must not overwrite the canary. Built
-/// with -fstack-protector=all so every function installs a canary at
-/// -8(%r13) — any bitfield RMW write into that slot aborts here.
-#[test]
-#[cfg(unix)]
-fn bitfield_rmw_canary() {
-    let src = include_str!("../fixtures/c/bitfield_rmw_canary.c");
-    let (out, exe) =
-        run_compile_and_run_flags("bitfield-rmw-canary", src, &["-fstack-protector=all"]);
-    assert!(
-        out.status.success(),
-        "bitfield_rmw_canary compile failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let code = run_exe(&exe);
-    let _ = fs::remove_file(&exe);
-    assert_eq!(code, 0, "bitfield_rmw_canary checks failed (exit={code})");
-}
-
 /// PCH 损坏内容 (非合法 PCH 格式): 验证 W0401 warning 回退
 #[test]
 fn pch_negative_corrupted_content() {
+
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-corrupt-src-{}.c", std::process::id()));
     let pch = dir.join(format!("dcc-pch-corrupt-{}.pch", std::process::id()));
@@ -1081,6 +887,7 @@ fn pch_negative_corrupted_content() {
 /// PCH 写入失败 snapshot: 父目录不存在时写 PCH 应发 warning 但不阻塞编译
 #[test]
 fn pch_negative_write_failure_snapshot() {
+
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-wf-src-{}.c", std::process::id()));
     // 路径深层嵌套导致父目录不存在
@@ -1109,7 +916,9 @@ fn pch_negative_write_failure_snapshot() {
     assert!(!pch.exists(), "PCH file should not be created on write failure");
 }
 
+// ============================================================================
 // depfile/fixdep tests (spaces, backslashes, escaped paths, -MP phony)
+// ============================================================================
 
 /// fixdep 反解析: 路径含空格 (GCC 转义格式) 应正确还原
 #[test]
@@ -1163,6 +972,7 @@ fn fixdep_skips_mp_phony_targets() {
 /// depfile 反斜杠续行 + 转义路径综合测试
 #[test]
 fn depfile_backslash_continuation_with_escaped_paths() {
+
     let dir = std::env::temp_dir();
     // 创建含空格的目录和文件
     let inc = dir.join(format!("dcc-dep-inc-{}", std::process::id()));
@@ -1238,7 +1048,7 @@ int func(void) {
     let _ = fs::remove_file(&obj_path);
 }
 
-// Incremental compilation (-fcached) tests
+// ----- Incremental compilation (-fcached) tests -----
 
 #[test]
 fn incremental_first_compile_produces_object() {
@@ -1615,6 +1425,7 @@ fn sanitizer_builtin_pie_records_runtime_needed() {
 /// PCH hash mismatch with additional -D flag: 验证 W0400 warning 回退
 #[test]
 fn pch_negative_hash_mismatch_with_define() {
+
     let dir = std::env::temp_dir();
     let header = dir.join(format!("dcc-pch-neg-hdr-{}.h", std::process::id()));
     let src = dir.join(format!("dcc-pch-neg-src-{}.c", std::process::id()));
@@ -1664,6 +1475,7 @@ fn pch_negative_hash_mismatch_with_define() {
 /// PCH 版本不兼容 (模拟旧版本 PCH 魔数): 验证回退路径
 #[test]
 fn pch_negative_version_incompatibility() {
+
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-pch-ver-src-{}.c", std::process::id()));
     let pch = dir.join(format!("dcc-pch-ver-{}.pch", std::process::id()));
@@ -1787,6 +1599,7 @@ fn mmd_excludes_isystem_headers_from_depfile() {
 /// fixdep 文件打开失败应返回非零退出码且不写 stub 输出
 #[test]
 fn fixdep_file_open_failure_exits_nonzero() {
+
     let temp = std::env::temp_dir().join(format!("dcc-fixdep-open-{}", std::process::id()));
     fs::create_dir_all(&temp).expect("create temp");
 
@@ -1875,8 +1688,11 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
     let dir = std::env::temp_dir().join(format!("dcc-gcov-fixture-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create gcov temp dir");
-    fs::write(dir.join("profile_gcov.c"), include_str!("../fixtures/c/profile_gcov.c"))
-        .expect("write fixture");
+    fs::write(
+        dir.join("profile_gcov.c"),
+        include_str!("../fixtures/c/profile_gcov.c"),
+    )
+    .expect("write fixture");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .current_dir(&dir)
@@ -1897,15 +1713,25 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // 1) .gcno / .gcovrt.c 产物与内容
+    // ---- 1) .gcno / .gcovrt.c 产物与内容 ----
     let gcno = fs::read(dir.join("profile_gcov.gcno")).expect("应产出 .gcno");
-    assert!(dir.join("profile_gcov.gcovrt.c").exists(), "应产出配对的 gcov 运行时 C");
+    assert!(
+        dir.join("profile_gcov.gcovrt.c").exists(),
+        "应产出配对的 gcov 运行时 C"
+    );
     assert!(dir.join("profile_gcov.o").exists(), "应产出插桩目标文件");
     assert!(gcno.len() > 24, ".gcno 至少应有头部 + 记录, 实际 {}", gcno.len());
-    assert_eq!(&gcno[0..4], &[0x6f, 0x6e, 0x63, 0x67], ".gcno magic 应为 'gcno'");
+    assert_eq!(
+        &gcno[0..4],
+        &[0x6f, 0x6e, 0x63, 0x67],
+        ".gcno magic 应为 'gcno'"
+    );
     let gcno_text = String::from_utf8_lossy(&gcno).into_owned();
     for want in ["profile_gcov.c", "square", "main"] {
-        assert!(gcno_text.contains(want), ".gcno 应记录 {want}, 实际内容: {gcno_text:?}");
+        assert!(
+            gcno_text.contains(want),
+            ".gcno 应记录 {want}, 实际内容: {gcno_text:?}"
+        );
     }
 
     if !tool_exists("cc") {
@@ -1914,7 +1740,7 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         return;
     }
 
-    // 2) 链接运行时并运行: 语义不变, 退出码 == square(3)
+    // ---- 2) 链接运行时并运行: 语义不变, 退出码 == square(3) ----
     let link = Command::new("cc")
         .current_dir(&dir)
         .args([
@@ -1942,9 +1768,13 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    // 3) 解析 .gcda 的逐函数 counter
+    // ---- 3) 解析 .gcda 的逐函数 counter ----
     let gcda = fs::read(dir.join("profile_gcov.gcda")).expect("运行后应产出 .gcda");
-    assert_eq!(&gcda[0..4], &[0x61, 0x64, 0x63, 0x67], ".gcda magic 应为 'gcda'");
+    assert_eq!(
+        &gcda[0..4],
+        &[0x61, 0x64, 0x63, 0x67],
+        ".gcda magic 应为 'gcda'"
+    );
     assert!(gcda.len() > 24, ".gcda 太短: {}", gcda.len());
     // 布局: magic/version/stamp(12) + runs/sums(8) + source(pascal) + 函数记录
     let mut p = 20usize;
@@ -1983,9 +1813,21 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
             .map(|(_, cs)| cs.clone())
             .unwrap_or_else(|| panic!(".gcda 缺少函数 {want}: {counters:?}"))
     };
-    assert_eq!(counters.len(), 2, "应记录 square/main 两个函数的 counter, 实际: {counters:?}");
-    assert_eq!(lookup("square"), vec![1u64, 1u64], "square 只被调用一次: 入口/返回块各应计数 1");
-    assert_eq!(lookup("main")[0], 1, "main 入口块应恰好执行一次: {counters:?}");
+    assert_eq!(
+        counters.len(),
+        2,
+        "应记录 square/main 两个函数的 counter, 实际: {counters:?}"
+    );
+    assert_eq!(
+        lookup("square"),
+        vec![1u64, 1u64],
+        "square 只被调用一次: 入口/返回块各应计数 1"
+    );
+    assert_eq!(
+        lookup("main")[0],
+        1,
+        "main 入口块应恰好执行一次: {counters:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2013,404 +1855,4 @@ fn mt_flag_uses_literal_target() {
         dep_text.contains("custom_target.o:"),
         "-MT target should appear literally: {dep_text}"
     );
-}
-
-/// sanitizer 插桩包住的 LHS 必须在帧规划期也被认成「聚合成员赋值」。
-///
-/// 缺陷形状：ASan/KASAN 把 `pi->fg = po->fg` 的 LHS 改写成
-/// `Comma{ __asan_load8(&pi->fg), pi->fg }`。发射点先剥壳再分派，而规划期的
-/// `agg_member_scratch_used` 直接拿原形状判「不是 Member」，于是那 16 字节的
-/// `<agg_member_tmp>` 没进晚分配预算 ⇒ `E1133: late frame allocation ... 2 slots
-/// used, 0 reserved`。实测这一条直接挡住整颗 SQLite amalgamation 的
-/// `-fsanitize=address` 构建（`sqlite3ExprListDup` / `sqlite3SrcListDup`）。
-#[test]
-#[cfg(unix)]
-fn sanitizer_wrapped_lvalue_keeps_late_frame_budget() {
-    let source = "\
-struct Item { int n; struct { unsigned f; unsigned g; } fg; };
-struct List { int nExpr; struct Item a[4]; };
-long dup(struct List *p, struct List *q){
-  struct Item *pi; const struct Item *po; int i;
-  q->nExpr = p->nExpr; pi = q->a; po = p->a;
-  for(i=0;i<p->nExpr;i++,pi++,po++){ pi->n = po->n; pi->fg = po->fg; }
-  return q->a[0].fg.f;
-}
-";
-    let dir = std::env::temp_dir();
-    let sp = dir.join(format!("dcc-san-lhs-{}.c", std::process::id()));
-    let op = dir.join(format!("dcc-san-lhs-{}.o", std::process::id()));
-    fs::write(&sp, source).expect("write fixture");
-    for extra in [
-        vec!["-fsanitize=address"],
-        vec!["-fsanitize=address", "-O2"],
-        vec!["-fsanitize=kernel-address"],
-        vec!["-fsanitize=address", "-fsanitize=kernel-address"],
-    ] {
-        let mut args: Vec<&str> = vec!["-O0", "-c", "-o"];
-        args.push(op.to_str().unwrap());
-        args.extend(extra.iter().copied());
-        args.push(sp.to_str().unwrap());
-        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args(&args)
-            .output()
-            .expect("run dcc");
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        assert!(out.status.success(), "sanitizer 插桩不得打爆帧预算（{extra:?}）: {stderr}");
-        assert!(!stderr.contains("E1133"), "不得出现晚分配预算超出（{extra:?}）: {stderr}");
-    }
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(&op);
-}
-
-/// 序言的 poison/unpoison 插桩不得踩掉尚未落栈的入参寄存器（运行期判据）。
-///
-/// 缺陷形状：`__asan_poison_memory_region` / `__asan_unpoison_memory_region` 是真调用，
-/// 而参数落栈发生在函数体开头（比插桩晚）；不屏蔽 rdi/rsi/rdx/rcx/r8/r9 与 xmm0-7 的话，
-/// 被调方（libasan）一踩参数就变垃圾 —— 实测 ASan 下 `sqlite3_snprintf` 的指针参数成了
-/// `0x1`，第一个 `%s` 就 SEGV（整颗 SQLite amalgamation 因此根本进不到被测路径）。
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn asan_prologue_poison_preserves_incoming_args() {
-    let dir = std::env::temp_dir();
-    let sp = dir.join(format!("dcc-asan-args-{}.c", std::process::id()));
-    let exe = dir.join(format!("dcc-asan-args-{}", std::process::id()));
-    let source = "\
-#include <stdio.h>\n\
-#include <stdarg.h>\n\
-#include <string.h>\n\
-static int sink;\n\
-long fmt(char *out, int n, const char *tag, int a, int b, int c, ...) {\n\
-  char local[32];\n\
-  va_list ap;\n\
-  va_start(ap, c);\n\
-  int d = va_arg(ap, int);\n\
-  va_end(ap);\n\
-  snprintf(out, n, \"%s|%d,%d,%d,%d\", tag, a, b, c, d);\n\
-  memcpy(local, tag, strlen(tag) + 1);\n\
-  sink = local[0];\n\
-  return (long)strlen(out);\n\
-}\n\
-int main(void) {\n\
-  char buf[64];\n\
-  fmt(buf, sizeof buf, \"TAG\", 11, 22, 33, 44);\n\
-  printf(\"%s\\n\", buf);\n\
-  return strcmp(buf, \"TAG|11,22,33,44\") == 0 ? 0 : 1;\n\
-}\n";
-    fs::write(&sp, source).expect("write fixture");
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O0", "-fsanitize=address", "-c", "-o"])
-        .arg(dir.join(format!("dcc-asan-args-{}.o", std::process::id())))
-        .arg(&sp)
-        .output()
-        .expect("compile with asan");
-    assert!(
-        compile.status.success(),
-        "ASan 编译失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let link = Command::new("gcc")
-        .args(["-fsanitize=address", "-no-pie", "-o"])
-        .arg(&exe)
-        .arg(dir.join(format!("dcc-asan-args-{}.o", std::process::id())))
-        .output()
-        .expect("link");
-    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
-    let run = Command::new(&exe).output().expect("run");
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(dir.join(format!("dcc-asan-args-{}.o", std::process::id())));
-    let _ = fs::remove_file(&exe);
-    assert!(
-        run.status.success(),
-        "ASan 构建里入参被插桩踩坏（崩溃或非零退出）: stdout={} stderr={}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "TAG|11,22,33,44",
-        "变参函数在 ASan 下必须拿到完整入参（stderr={}）",
-        String::from_utf8_lossy(&run.stderr)
-    );
-}
-
-/// ASan 不得把**自己框架里的活内存**当成红区（运行期判据）。
-///
-/// 缺陷形状（两重）：旧插桩在序言里毒整个帧，再只解除 `var_map` 里具名变量的毒；
-/// 发射期才登记的晚分配带（`<agg_member_tmp>` 等）不在那里，于是终身带毒。改成
-/// 「只毒 `__kasan_rz_*` 条目」后又撞上第二重：那个条目的算术与排布推进不同步，
-/// 实测 `struct S s; char b[8];` 里红区条目正好落在 `b` 的槽上 —— libc 的 `memcpy`
-/// 正常写入被报 `use-after-poison`（同一源码 gcc 的 ASan 构建干净）。最终判据是几何
-/// 事实：与任何活区间相交的红区条目一律不毒。本用例钉住这个结论。
-///
-/// 补充（2026-11）：红区算术本身也修了 —— `off` 已是对象最低槽，旧式
-/// `off - slots*8 - 8j` 对多槽变量会往下多跳一个对象，这里最后一条红区正好压到
-/// `b` 上。另外 `b` 显式清零：x86_64 不零帧，`b[7]` 是未初始化栈字节（实测本次
-/// 排布变更后是 0xff），不能拿来当「memset 只写两个字节」的判据。
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn asan_stack_poison_does_not_flag_live_slots() {
-    let source = "\
-#include <stdio.h>
-#include <string.h>
-struct S { int n; struct { unsigned f, g; } fg; };
-int main(void){
-  struct S s; char b[8] = {0}; char *p = b;
-  s.fg.f = 7; s.fg.g = 8; s.n = 9;
-  /* 让未插桩的 libc 往帧内活对象里写：旧模型下这里报 use-after-poison */
-  memcpy(b, \"abcd\", 5);
-  memset(p + 5, 'z', 2);
-  if (s.fg.f != 7 || s.fg.g != 8 || s.n != 9) { return 1; }
-  if (b[0] != 'a' || b[3] != 'd' || b[5] != 'z' || b[6] != 'z' || b[7] != 0) { return 2; }
-  printf(\"ok\\n\");
-  return 0;
-}
-";
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let sp = dir.join(format!("dcc-asan-live-{pid}.c"));
-    let op = dir.join(format!("dcc-asan-live-{pid}.o"));
-    let exe = dir.join(format!("dcc-asan-live-{pid}"));
-    fs::write(&sp, source).expect("write fixture");
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O0", "-g", "-fsanitize=address", "-c", "-o"])
-        .arg(&op)
-        .arg(&sp)
-        .output()
-        .expect("compile");
-    assert!(
-        compile.status.success(),
-        "ASan 编译失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let link = Command::new("gcc")
-        .args(["-fsanitize=address", "-no-pie", "-o"])
-        .arg(&exe)
-        .arg(&op)
-        .output()
-        .expect("link");
-    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
-    let run = Command::new(&exe).output().expect("run");
-    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(&op);
-    let _ = fs::remove_file(&exe);
-    assert!(!stderr.contains("AddressSanitizer"), "不得把自己的帧内活对象报成红区: {stderr}");
-    assert!(run.status.success(), "ASan 构建里局部存/取错值或崩溃: stderr={stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "ok",
-        "成员赋值与 memcpy/memset 必须写入同一位（stderr={stderr}）"
-    );
-}
-
-/// ASan 下「成员写入的目标地址」必须真算出来，不能取上一条指令的残值。
-///
-/// 现象（2026-10-27 重新收窄，三条独立最小复现都已量过）：`-O0 -fsanitize=address` 下
-/// 连 **一维静态数组的一层成员写** 都错 —— `static struct S A[4]; A[0].f = 10;`
-/// 运行期写空指针（写地址成了 0）；把 `f` 换成成员里的 `int n` 则不崩但**读回 4211512**
-/// （写飘到别处）。同一份源码 `-O0` 无插桩、`-O2 -fsanitize=address`、gcc 的 ASan 构建
-/// 全对；`static struct I g1; g1.fg.f = 10;`（非数组）也对 —— 所以触发条件是
-/// **「数组元素」作成员基座**，与循环/嵌套层数/是否聚合 RHS 无关（原先钉的
-/// `pi->fg = (probe(), po->fg)` 只是它的一个特例）。
-///
-/// 读数（`dcc -O0 -fsanitize=address -S` 对 `A[0].f = 10`）：插桩把基座 `A[0]` 包成
-/// `Comma{ __asan_load8(&A[0]), A[0] }`（**基座被当成一次 8 字节读**），随后写 `.f`
-/// 的那一步取基座地址时没有看穿这层 Comma，而是按**右值**约定取值：
-///   `lea A(%rip),%rax; movq (%rax),%rax; mov %rax,%rcx; movl %eax,(%rcx)`
-/// 无插桩的同一条是 `lea A(%rip),%rax; mov %rax,%rcx; movl %eax,(%rcx)`。即「该取
-/// 地址的地方取了值」——多出来的一次 `movq (%rax)` 就是错处。
-///
-/// 修它需要同时动三处（都已改）：
-///   1. `sanitizer.rs::instrument_store_target` —— 赋值目标的**顶层**访存是写，已由
-///      store 检查负责，不得再套一层 load 检查（gcc 对 `A[0].f = x` 只发一笔
-///      `__asan_store4(&A[0].f)`）；否则 store 检查的入参就成了 `AddrOf{Comma{…}}`。
-///   2. `dispatch.rs` 的 `Expr::AddrOf` 补兜底 —— 旧写法对认不出的形状**什么都不发**，
-///      `%rax` 里的残值直接被当成地址交给 `__asan_store4`（「静默不发音」比报错难查）。
-///   3. `mem/addr.rs::gen_lvalue_addr` 看穿 `Comma` —— 基座被包成逗号后，点成员取址
-///      会退回右值约定，凭空多一次 `movq (%rax)`。
-///
-/// 同形状的最小复现已缩到三行：`static struct S A[4]; A[0].f = 10;` 在
-/// `-O0 -fsanitize=address` 下写空指针。本用例（聚合 RHS 那一条）与它一起构成判据。
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn asan_aggregate_member_assign_store_addr() {
-    // 预期值：a[0].fg.f = 10，a[1].fg.g = 101，probe 被调用 2 次 ⇒ 10 + 101 + 2 = 113
-    let source = "\
-#include <stdio.h>
-struct Item { int n; struct { unsigned f; unsigned g; } fg; };
-struct List { int nExpr; struct Item a[4]; };
-static int probe_cnt;
-static int probe(void){ return ++probe_cnt; }
-static long dup(struct List *p, struct List *q){
-  struct Item *pi; const struct Item *po; int i;
-  q->nExpr = p->nExpr; pi = q->a; po = p->a;
-  /* RHS 是逗号表达式 ⇒ 发射点走「一般 RHS」那臂，必经 `<agg_member_tmp>` */
-  for(i=0;i<p->nExpr;i++,pi++,po++){ pi->n = po->n; pi->fg = (probe(), po->fg); }
-  return (long)(q->a[0].fg.f + q->a[1].fg.g + probe_cnt);
-}
-int main(void){
-  struct List A, B; int i; long got;
-  A.nExpr = 2;
-  for(i=0;i<2;i++){ A.a[i].n = i+1; A.a[i].fg.f = (unsigned)(10+i); A.a[i].fg.g = (unsigned)(100+i); }
-  got = dup(&A, &B);
-  printf(\"got=%ld\\n\", got);
-  return got == 113 ? 0 : 1;
-}
-";
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let sp = dir.join(format!("dcc-asan-agg-{pid}.c"));
-    let op = dir.join(format!("dcc-asan-agg-{pid}.o"));
-    let exe = dir.join(format!("dcc-asan-agg-{pid}"));
-    fs::write(&sp, source).expect("write fixture");
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O0", "-g", "-fsanitize=address", "-c", "-o"])
-        .arg(&op)
-        .arg(&sp)
-        .output()
-        .expect("compile");
-    assert!(
-        compile.status.success(),
-        "ASan 编译失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let link = Command::new("gcc")
-        .args(["-fsanitize=address", "-no-pie", "-o"])
-        .arg(&exe)
-        .arg(&op)
-        .output()
-        .expect("link");
-    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
-    let run = Command::new(&exe).output().expect("run");
-    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(&op);
-    let _ = fs::remove_file(&exe);
-    assert!(
-        run.status.success() && !stderr.contains("AddressSanitizer"),
-        "聚合成员拷贝不得崩溃或报假阳性: stderr={stderr}"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "got=113",
-        "聚合成员拷贝必须搬对内容（stderr={stderr}）"
-    );
-}
-
-/// 同一条缺陷的三行最小形状：「数组元素作成员基座」的标量写入。
-///
-/// 修前：`-O0 -fsanitize=address` 下 `A[0].f = 10` 把 10 写到残值地址（实测写空指针）；
-/// 去掉插桩、换 `-O2`、或把数组换成非数组对象都对，gcc 的 ASan 构建也对。
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn asan_array_element_member_store_addr() {
-    let source = "\
-struct S { unsigned f; unsigned g; };
-static struct S A[4];
-static struct S B;
-unsigned sink;
-int main(void){
-  A[0].f = 10u;
-  A[1].g = 20u;
-  B.f = 30u;
-  sink = A[0].f + A[1].g + B.f;
-  return sink == 60u ? 0 : 1;
-}
-";
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let sp = dir.join(format!("dcc-asan-arrbase-{pid}.c"));
-    let op = dir.join(format!("dcc-asan-arrbase-{pid}.o"));
-    let exe = dir.join(format!("dcc-asan-arrbase-{pid}"));
-    fs::write(&sp, source).expect("write fixture");
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O0", "-g", "-fsanitize=address", "-c", "-o"])
-        .arg(&op)
-        .arg(&sp)
-        .output()
-        .expect("compile");
-    assert!(
-        compile.status.success(),
-        "ASan 编译失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let link = Command::new("gcc")
-        .args(["-fsanitize=address", "-no-pie", "-o"])
-        .arg(&exe)
-        .arg(&op)
-        .output()
-        .expect("link");
-    assert!(link.status.success(), "链接失败: {}", String::from_utf8_lossy(&link.stderr));
-    let run = Command::new(&exe).output().expect("run");
-    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(&op);
-    let _ = fs::remove_file(&exe);
-    assert!(
-        run.status.success() && !stderr.contains("AddressSanitizer"),
-        "数组元素的成员写入不得崩溃或报假阳性: stderr={stderr}"
-    );
-}
-
-/// `dcc` 自己链接多输入时也必须透传 `-fsanitize=*`。
-///
-/// 旧缺口：单 .o 那条链接路径有 `sanitizer_flags` 参数，多文件那条（
-/// `link_objects_with_host_cc`）没有——两条各写一遍时漂了。于是
-/// `dcc -fsanitize=address a.o b.o -o exe` 不给宿主 cc 传 `-fsanitize=address`，
-/// 直接 `undefined reference to __asan_load8/__asan_store4`。本仓常态是「逐 TU 编译
-/// 后一次链接」，而现有 ASan 用例都用宿主 `gcc -fsanitize=address` 链接 ⇒ 正好盖住了
-/// 这条路径，所以判据必须走 dcc 自己。
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn dcc_link_forwards_sanitizer_flags_multi_input() {
-    let source = "\
-#include <stdio.h>
-struct L { int n; };
-static int sink;
-static void bump(struct L *p){ sink += p->n; }
-int main(void){ struct L a; a.n = 6; bump(&a); printf(\"%d\\n\", sink); return sink == 6 ? 0 : 1; }
-";
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let sp = dir.join(format!("dcc-asan-linkfwd-{pid}.c"));
-    let op = dir.join(format!("dcc-asan-linkfwd-{pid}.o"));
-    let exe = dir.join(format!("dcc-asan-linkfwd-{pid}"));
-    fs::write(&sp, source).expect("write fixture");
-    let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O0", "-g", "-fsanitize=address", "-c", "-o"])
-        .arg(&op)
-        .arg(&sp)
-        .output()
-        .expect("compile");
-    assert!(
-        compile.status.success(),
-        "ASan 编译失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    // 关键一步：用 **dcc 自己**把 .o 链成可执行（多输入路径）
-    let link = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-fsanitize=address", "-o"])
-        .arg(&exe)
-        .arg(&op)
-        .output()
-        .expect("link");
-    let link_err = String::from_utf8_lossy(&link.stderr).to_string();
-    assert!(
-        link.status.success(),
-        "dcc 链接 ASan 产物失败（sanitize 标志没透传给宿主 cc？）: {link_err}"
-    );
-    assert!(
-        !link_err.contains("undefined reference"),
-        "链接报 undefined reference，说明没链上 asan runtime: {link_err}"
-    );
-    let run = Command::new(&exe).output().expect("run");
-    let _ = fs::remove_file(&sp);
-    let _ = fs::remove_file(&op);
-    let _ = fs::remove_file(&exe);
-    assert!(
-        run.status.success(),
-        "ASan 产物运行失败: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "6");
 }

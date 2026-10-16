@@ -1,4 +1,4 @@
-//! C++ Itanium ABI 与 GCC 的交叉验证。
+//! Stage 4/5/6/7 C++ Itanium ABI 与 GCC 的交叉验证。
 //!
 //! 验证的是**对象布局、生命周期与派发语义**，不是「能不能编过」：
 //! - 多继承 secondary vtable 槽必须指向 this-adjust thunk
@@ -176,25 +176,25 @@ fn cpp_abi_virtual_group() {
     check_group("cpp_abi_virtual");
 }
 
-/// 构造/析构顺序、委托构造、copy/move 构造、隐式构造析构。
+/// Stage 4: 构造/析构顺序、委托构造、copy/move 构造、隐式构造析构。
 #[test]
 fn cpp_abi_lifecycle_group() {
     check_group("cpp_abi_lifecycle");
 }
 
-/// 重载 (参数类型、const 限定) 的链接名与候选选定。
+/// Stage 2/4: 重载 (参数类型、const 限定) 的链接名与候选选定。
 #[test]
 fn cpp_abi_overload_group() {
     check_group("cpp_abi_overload");
 }
 
-/// RTTI 与 dynamic_cast 的 native 端到端闭环。
+/// Stage 7: RTTI 与 dynamic_cast 的 native 端到端闭环。
 #[test]
 fn cpp_abi_rtti_group() {
     check_group("cpp_abi_rtti");
 }
 
-/// zero-cost EH (invoke/landing pad/LSDA) 的抛出-栈展开-捕获闭环。
+/// Stage 9: zero-cost EH (invoke/landing pad/LSDA) 的抛出-栈展开-捕获闭环。
 ///
 /// 这一组的价值在于「运行时真的走通了表驱动展开」: 只要 LSDA 任一字段错位、
 /// call-site 区间缺失或 FDE 描述不对, 结果就是 `std::terminate` (退出码 134)
@@ -204,7 +204,7 @@ fn cpp_abi_eh_group() {
     check_group("cpp_abi_eh");
 }
 
-/// 模板实例的编译期常量与依赖名在表达式里的折叠。
+/// Stage 8: 模板实例的编译期常量与依赖名在表达式里的折叠。
 ///
 /// 类型特征 (`is_pointer<T*>::value` / `is_same<T,U>::value`) 是 enable_if/偏特化
 /// 匹配的地基: 折不出常量, 偏特化就选不中, 表现为「同一个程序里 traits 永远为 0」。

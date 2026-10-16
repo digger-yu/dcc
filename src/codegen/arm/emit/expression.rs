@@ -4,7 +4,6 @@
 use crate::ast::{find_field, BinOp, Expr, Type, UnOp};
 
 use crate::codegen::arm::codegen::ArmCodegen;
-use crate::codegen::arm::insn::Insn;
 
 impl ArmCodegen {
     pub(crate) fn gen_expr_from_ast(&mut self, expr: &Expr) {
@@ -167,7 +166,7 @@ impl ArmCodegen {
                     *volatile,
                 );
             },
-            // __builtin_va_arg(ap, T) — 从保存区顺序读取变参
+            // M25: __builtin_va_arg(ap, T) — 从保存区顺序读取变参
             Expr::VaArg { ap, ty, .. } => {
                 let is_float = matches!(
                     ty,
@@ -206,7 +205,7 @@ impl ArmCodegen {
                 self.emit_pop(vec![1]); // 弹出到 r1
                                         // ldr r0, [r1]
                 let inst = 0xE5910000u32;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_le_bytes());
             },
             // 数组索引: arr[idx]
             Expr::Index { arr, idx, .. } => {
@@ -223,7 +222,7 @@ impl ArmCodegen {
                 self.emit_push(vec![0]);
                 self.emit_pop(vec![1]);
                 let inst = 0xE5910000u32;
-                self.emit_insn(&Insn::raw(inst));
+                self.code.extend_from_slice(&inst.to_le_bytes());
             },
             // 结构体成员访问
             Expr::Member {
@@ -281,7 +280,7 @@ impl ArmCodegen {
                     }
                     // ldr r0, [r1] — 加载成员值
                     let inst = 0xE5910000u32;
-                    self.emit_insn(&Insn::raw(inst));
+                    self.code.extend_from_slice(&inst.to_le_bytes());
                 } else {
                     // s.member: r0 是结构体值 (已在寄存器中)
                     // 对于值类型, 需要取地址再加偏移

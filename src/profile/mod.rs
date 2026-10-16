@@ -1,6 +1,6 @@
 // src/profile/mod.rs - 性能分析与插桩子系统
 //
-// 编译器在 release/profile 路径上需要回答三个问题
+// 第一性原理: 编译器在 release/profile 路径上需要回答三个问题
 //   1. **哪里跑得慢?**         -> GCOV/PGO 计数器 (基本块/边/调用计数)
 //   2. **为什么是热点?**       -> AutoFDO/LBR 样本 (精确指令级权重)
 //   3. **内存分配合理吗?**     -> MemProf 堆采样 / Page Weight

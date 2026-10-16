@@ -1,4 +1,4 @@
-/* x86_64 SysV va_arg 完整支持
+/* x86_64 SysV va_arg 完整支持 (Section 11.4)
  * __builtin_va_start / __builtin_va_arg / __builtin_va_end 由
  * x86_64 codegen 直接生成 va_list 读写指令 (gp_offset /
  * fp_offset / reg_save_area / overflow_arg_area). 无外部符号. */

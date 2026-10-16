@@ -6,7 +6,9 @@
 // - 增强版模板占位符替换 (使用架构实际寄存器名)
 // - 架构特定模板修饰符 (%a / %P / %l / %c / %w / %x 等)
 
+// ---------------------------------------------------------------------------
 // 架构寄存器定义
+// ---------------------------------------------------------------------------
 
 /// 单个可分配寄存器
 #[derive(Clone, Debug)]
@@ -102,7 +104,9 @@ pub fn arm_reg_pool() -> ArchRegPool {
     ArchRegPool { scratch_gp: regs }
 }
 
+// ---------------------------------------------------------------------------
 // 寄存器名称辅助
+// ---------------------------------------------------------------------------
 
 fn aarch64_x_name(i: u8) -> &'static str {
     match i {
@@ -278,7 +282,9 @@ fn arm_reg_name(r: u8) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
 // 约束分类
+// ---------------------------------------------------------------------------
 
 /// 约束类型
 #[derive(Clone, Debug, PartialEq)]
@@ -329,167 +335,14 @@ pub struct ResolvedOperand {
     pub name: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
 // 约束解析
-
-/// 具名匹配约束 `[name]`（GCC 语法）：输入侧写成 `"[a]"` 表示「与名为 a 的
-/// 操作数同一寄存器/位置」，也可带备选如 `"[a],m"`。
-///
-/// 返回名字（去掉 `[` `]` 与前导 `=`/`+`/`&`/`%` 修饰）。不是具名匹配返回 None。
-///
-/// 为什么必须在所有字母判定之前拦：旧实现按字母扫约束，`[a]` 会被当成固定
-/// 寄存器 `a`(=rax)，`[i]` 被当成立即数 —— pr20314-2.c 的 12 个 `"=r"` 输出 +
-/// 12 个 `"[a]"..."[l]"` 输入因此被算成 24 个 GP 操作数。
-pub fn matching_constraint_name(c: &str) -> Option<&str> {
-    let t = c.trim();
-    let t = t.trim_start_matches(['=', '+', '&', '%']);
-    let t = t.trim_start();
-    let t = t.strip_prefix('[')?;
-    let end = t.find(']')?;
-    Some(&t[..end])
-}
-
-/// 约束是否把操作数**当内存对象**（`"m"` / 带 `m` 且没有寄存器备选 / `"+m"`）。
-///
-/// 单一真源：x86_64 发射层的两个副本（`asm/constraint.rs`、`asm/expansion.rs`）
-/// 与 SSA 往返（`ssa/build.rs` 降级成地址、`ssa/expr_rebuild.rs` 把地址包回左值）
-/// 必须用同一份判据。两边口径一旦分叉，IR 里存的是值还是地址就没人说得清 ——
-/// 错的那一侧会把 `movl %0,%1` 写进一个帧槽而不是 MMIO。
-pub fn constraint_prefers_memory(constraint: &str, is_inout: bool) -> bool {
-    if constraint.is_empty() {
-        return false;
-    }
-    // 具名匹配 = 复用寄存器，不当作内存操作数。
-    if matching_constraint_name(constraint).is_some() {
-        return false;
-    }
-    let letters: Vec<char> = constraint
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .collect();
-    let has_m = letters.contains(&'m');
-    let has_r = letters
-        .iter()
-        .any(|c| matches!(c, 'r' | 'R' | 'q' | 'Q' | 'a' | 'b' | 'c' | 'd' | 'S' | 'D'));
-    // "p" 表示内存地址, 但仍需填入寄存器 (地址本身), 不当作内存操作数直接替换
-    if has_m && (!has_r || is_inout) {
-        return true;
-    }
-    letters == vec!['m']
-}
-
-/// 约束里**只有**立即数类字母（没有任何寄存器/内存类备选）。
-///
-/// GCC 对这种约束的要求是「操作数必须是编译期常量」，给不出常量就直接报
-/// `impossible constraint in 'asm'`；而带 `r`/`m`/`g` 备选的（`"Nm"`、`"irm"`）
-/// 才有落成寄存器/内存的余地，不能算「只立即数」。分开这两类才能既守住常量约定，
-/// 又不把本来合法的约束误报。
-///
-/// 单一真源：x86_64 发射层用它决定是否硬失败，`opt.rs` 的函数体内联用它挑出
-/// 「必须把实参代回操作数」的位置 —— 两处口径必须一致，否则一边当常量、
-/// 另一边当寄存器，内联就只能修好一半。
-pub fn constraint_is_immediate_only(constraint: &str) -> bool {
-    // 具名匹配不是立即数（`[i]` 里的 `i` 是名字，不是约束字母）。
-    if matching_constraint_name(constraint).is_some() {
-        return false;
-    }
-    const IMM: &[char] = &[
-        'i', 'n', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'X', 'E', 'F', 'G', 'H',
-    ];
-    let letters: Vec<char> = constraint
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic() && !matches!(c, '=' | '+'))
-        .collect();
-    !letters.is_empty() && letters.iter().all(|c| IMM.contains(c))
-}
-
-/// 立即数类字母在 x86 上的**取值范围**（gcc `config/i386/constraints.md` 口径）。
-///
-/// `i`/`n` 是「任意常量」，不在表里；返回 `None` 的字母意思是「本表不管它」，
-/// 保持旧行为（`X/E/F/G/H` 是浮点常量类）。
-///
-/// 这张表存在的理由是一次实测事故：内核 `init_rt_rq` 的
-/// `__set_bit(MAX_RT_PRIO /*100*/, array->bitmap)`，约束是 `"Ir"`。`I` 只接 0..31，
-/// gcc 于是把 100 放进寄存器 ⇒ `bts %r,%m`，由 CPU 按 `nr/64*8` 调整地址；
-/// dcc 当时无视范围当 `i` 代成 `$100` ⇒ `btsq $100,(%rax)` 由 CPU 按 `imm & 63`
-/// 取位、**不做地址调整** ⇒ 置的是第 36 位（100 & 63）。RT 队列的 prio 36 正是
-/// 空队列，于是启动 3 秒后 `pick_next_rt_entity` 的 `WARN_ON_ONCE(list_empty(queue))`
-/// 必响，并在 WARN 报告路径上打穿任务栈。
-pub fn immediate_letter_range(letter: char) -> Option<(i128, i128)> {
-    Some(match letter {
-        'I' => (0, 31),          // 32 位移位量
-        'J' => (0, 63),          // 64 位移位量
-        'K' => (0xff, 0xff),     // 恰好 0xff
-        'L' => (0xffff, 0xffff), // 恰好 0xffff
-        'M' => (0, 3),           // lea 的 scale
-        'N' => (0, 255),         // out 的端口号
-        'O' => (0, 0x7fff_ffff), // imm31
-        _ => return None,
-    })
-}
-
-/// 约束里有没有「任意常量」类字母（`i`/`n`）：有它才允许符号/重定位立即数。
-pub fn constraint_takes_any_immediate(constraint: &str) -> bool {
-    if matching_constraint_name(constraint).is_some() {
-        return false;
-    }
-    constraint
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .any(|c| matches!(c, 'i' | 'n'))
-}
-
-/// 整型立即数 `v` 能不能落在该约束的立即数备选里。
-///
-/// 判据：带 `i`/`n` 的约束一律可以；否则逐个受限字母过范围。表里没有的字母
-/// （浮点常量类）按「管不着」处理 —— 这条函数只在「约束含立即数类字母」时被问。
-pub fn immediate_value_fits(constraint: &str, v: i128) -> bool {
-    if constraint_takes_any_immediate(constraint) {
-        return true;
-    }
-    let mut ranged = false;
-    for c in constraint.chars().filter(|c| c.is_ascii_alphabetic()) {
-        if let Some((lo, hi)) = immediate_letter_range(c) {
-            ranged = true;
-            if v >= lo && v <= hi {
-                return true;
-            }
-        }
-    }
-    // 一个受限字母都没有（纯 X/E/F/G/H）时保持旧行为。
-    !ranged
-}
-
-/// [`immediate_value_fits`] 的文本版：`eval_asm_operand` 给出的是十进制/符号串。
-///
-/// 解析不出整数（符号、字符串 label）时不按整数判：只有 `i`/`n` 才允许符号立即数
-/// —— 这正是 `bts $符号` 那种形态；受限字母（`I`/`N`/`O`…）接符号在 gcc 里就是
-/// impossible constraint。
-pub fn immediate_text_fits(constraint: &str, text: &str) -> bool {
-    let t = text.trim().strip_prefix('$').unwrap_or(text.trim());
-    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("-0x")) {
-        let neg = t.starts_with('-');
-        i128::from_str_radix(hex, 16)
-            .ok()
-            .map(|v| if neg { -v } else { v })
-    } else {
-        t.parse::<i128>().ok()
-    };
-    match parsed {
-        Some(v) => immediate_value_fits(constraint, v),
-        None => constraint_takes_any_immediate(constraint),
-    }
-}
+// ---------------------------------------------------------------------------
 
 /// 解析单个约束字符串
 pub fn parse_single_constraint(c: &str) -> ConstraintKind {
     let c = c.trim();
     if c.is_empty() {
-        return ConstraintKind::Other;
-    }
-    // 具名匹配 `[name]`: 名字到操作数下标的映射在 `resolve_asm_operands` 里建；
-    // 这里只能报 Other，绝不能落到下面的字母表 —— `[a]` 会被 contains('a')
-    // 误判成固定寄存器 rax。
-    if matching_constraint_name(c).is_some() {
         return ConstraintKind::Other;
     }
     // memory / cc clobber
@@ -630,7 +483,7 @@ pub fn parse_single_constraint(c: &str) -> ConstraintKind {
 
 /// Check if a constraint string is supported by the compiler.
 /// Returns None if supported, or Some(reason) if unsupported.
-/// early validation rejects unsupported operand patterns
+/// P0-5: early validation rejects unsupported operand patterns
 /// before codegen, producing clear error messages.
 ///
 /// Extended constraint coverage: accepts all GCC single-letter
@@ -731,27 +584,9 @@ pub fn resolve_asm_operands(
     let mut used_regs: Vec<u8> = Vec::new();
     let n_outputs = output_constraints.len();
 
-    // 具名匹配约束 `[name]` → 同名操作数的全局下标（输出在前、输入在后）。
-    let mut name_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (i, n) in output_names.iter().enumerate() {
-        if let Some(n) = n.as_deref() {
-            name_index.entry(n).or_insert(i);
-        }
-    }
-    for (i, n) in input_names.iter().enumerate() {
-        if let Some(n) = n.as_deref() {
-            name_index.entry(n).or_insert(n_outputs + i);
-        }
-    }
-    let named_kind = |c: &str| -> Option<ConstraintKind> {
-        matching_constraint_name(c)
-            .and_then(|n| name_index.get(n))
-            .map(|&i| ConstraintKind::Matched(i))
-    };
-
     // 第一遍: 处理输出
     for (i, c) in output_constraints.iter().enumerate() {
-        let kind = named_kind(c).unwrap_or_else(|| parse_single_constraint(c));
+        let kind = parse_single_constraint(c);
         let mut op = ResolvedOperand {
             index: i,
             kind: kind.clone(),
@@ -790,7 +625,7 @@ pub fn resolve_asm_operands(
 
     // 第二遍: 处理输入 (含匹配约束)
     for (i, c) in input_constraints.iter().enumerate() {
-        let kind = named_kind(c).unwrap_or_else(|| parse_single_constraint(c));
+        let kind = parse_single_constraint(c);
         let mut op = ResolvedOperand {
             index: n_outputs + i,
             kind: kind.clone(),
@@ -844,7 +679,9 @@ fn alloc_reg(pool: &ArchRegPool, used: &[u8]) -> Option<AllocReg> {
         .cloned()
 }
 
+// ---------------------------------------------------------------------------
 // 增强版模板替换
+// ---------------------------------------------------------------------------
 
 /// 解析标签后的偏移表达式 (支持复杂表达式)
 ///
@@ -1179,36 +1016,13 @@ pub fn strip_asm_quotes(s: &str) -> &str {
     }
 }
 
+// ---------------------------------------------------------------------------
 // 测试
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn immediate_range_follows_letter_semantics() {
-        // `I` = 0..31：内核 `__set_bit(MAX_RT_PRIO=100, …)` 的 `"Ir"` 正是这一形。
-        assert!(immediate_value_fits("Ir", 31));
-        assert!(!immediate_value_fits("Ir", 32));
-        assert!(!immediate_value_fits("Ir", 100));
-        // `i`/`n` 是任意常量，不受范围约束。
-        assert!(immediate_value_fits("i", 100));
-        assert!(!immediate_value_fits("Ir", 1000));
-        assert!(immediate_value_fits("rn", 1000));
-        // `N` = 0..255，`O` = 0..0x7fffffff。
-        assert!(immediate_value_fits("N", 255));
-        assert!(!immediate_value_fits("N", 256));
-        assert!(immediate_value_fits("O", 0x7fff_ffff));
-        assert!(!immediate_value_fits("O", 0x8000_0000));
-        // 非整数文本（符号）只有 `i`/`n` 接。
-        assert!(immediate_text_fits("i", "__once_key"));
-        assert!(!immediate_text_fits("Ir", "__once_key"));
-        // 十进制/十六进制/负号都要认。
-        assert!(!immediate_text_fits("I", "0x64"));
-        assert!(immediate_text_fits("J", "$63"));
-        assert!(immediate_text_fits("K", "255"));
-        assert!(!immediate_text_fits("K", "254"));
-    }
 
     #[test]
     fn parse_output_reg_constraint() {
@@ -1418,7 +1232,9 @@ mod tests {
         assert!(errors[1].contains("**"));
     }
 
+    // -----------------------------------------------------------------------
     // x86 特定寄存器约束测试
+    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_x86_fixed_reg_a() {
@@ -1634,7 +1450,7 @@ mod tests {
         assert!(ops[0].reg.is_some());
     }
 
-    // Early-clobber (&) and commutative (%) prefix tests
+    // --- Early-clobber (&) and commutative (%) prefix tests ---
 
     #[test]
     fn parse_early_clobber_output() {
@@ -1678,7 +1494,7 @@ mod tests {
         assert!(validate_constraint("%0").is_none());
     }
 
-    // Complex asm goto label expression tests
+    // --- Complex asm goto label expression tests ---
 
     #[test]
     fn label_expr_hex_offset() {

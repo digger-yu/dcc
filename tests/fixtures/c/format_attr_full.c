@@ -2,15 +2,15 @@
 // Tests: printf/scanf format validation, type mismatch, arity,
 //        length modifiers, width/precision stars, multiple formats.
 
-// printf-style
+// --- printf-style ---
 __attribute__((format(printf, 1, 2)))
 void my_log(const char *fmt, ...);
 
-// scanf-style
+// --- scanf-style ---
 __attribute__((format(scanf, 1, 2)))
 int my_scanf(const char *fmt, ...);
 
-// printf with __format__/__gnu_printf__ spelling
+// --- printf with __format__/__gnu_printf__ spelling ---
 __attribute__((__format__(__gnu_printf__, 1, 2)))
 void gnu_log(const char *fmt, ...);
 

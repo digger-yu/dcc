@@ -16,7 +16,7 @@
 //!    `unknown class type: __builtin_va_list`;
 //!  - `__builtin_bswap16(x)` 之类的内建调用在 C++ 里没有隐式函数声明, 直接
 //!    `undeclared identifier: __builtin_bswap16` —— 而它是 glibc `<sys/byteorder.h>`
-//!    `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
+//!    的 `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
 //!
 //! # 设计
 //!
@@ -28,7 +28,7 @@
 //! - native 管线在建模前把这批声明拼到 TU 声明序列最前面。
 //!
 //! 之后类登记、ABI 布局、类型降级、调用点发射全部走既有机制; `__builtin_*` 函数
-//! **代码生成**本来就在后端按名字拦截 (`src/codegen/*/special/builtins.rs`),
+//! 的**代码生成**本来就在后端按名字拦截 (`src/codegen/*/special/builtins.rs`),
 //! 因此这里只需要让名字查找通过, 不重复实现任何语义。
 //!
 //! # 与后端 ABI 的耦合点 (必须同步修改)
@@ -64,12 +64,8 @@ pub const GNUC_VA_LIST_TYPE_NAME: &str = "__gnuc_va_list";
 /// `__builtin_va_start(ap, last)`, 而 C++ 没有隐式函数声明, 未声明即
 /// `undeclared identifier`。各 x86_64/aarch64/riscv64 后端都按**名字**拦截这些
 /// 调用并就地生成取参序列, 所以这里只需要声明出让 sema 的名字查找通过。
-pub const VA_BUILTIN_FUNCS: &[&str] = &[
-    "__builtin_va_start",
-    "__builtin_va_end",
-    "__builtin_va_copy",
-    "__builtin_va_arg",
-];
+pub const VA_BUILTIN_FUNCS: &[&str] =
+    &["__builtin_va_start", "__builtin_va_end", "__builtin_va_copy", "__builtin_va_arg"];
 
 /// GCC 内建函数的 (名字, 原型) 表 —— **单一真源**。
 ///
@@ -87,53 +83,23 @@ pub const VA_BUILTIN_FUNCS: &[&str] = &[
 /// `__builtin_bswap16` 收/返 `unsigned short` ...), 而不是统一写成 `int` ——
 /// 后者会把 `__builtin_expect (sizeof(x), 1)` 这类长整型链降格成 32 位。
 pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
-    // 字节序 / 位变换
+    // ===== 字节序 / 位变换 =====
     ("__builtin_bswap16", "unsigned short __builtin_bswap16 (unsigned short);"),
     ("__builtin_bswap32", "unsigned int __builtin_bswap32 (unsigned int);"),
     ("__builtin_bswap64", "unsigned long __builtin_bswap64 (unsigned long);"),
     ("__builtin_bitreverse8", "unsigned char __builtin_bitreverse8 (unsigned char);"),
-    (
-        "__builtin_bitreverse16",
-        "unsigned short __builtin_bitreverse16 (unsigned short);",
-    ),
+    ("__builtin_bitreverse16", "unsigned short __builtin_bitreverse16 (unsigned short);"),
     ("__builtin_bitreverse32", "unsigned int __builtin_bitreverse32 (unsigned int);"),
-    (
-        "__builtin_bitreverse64",
-        "unsigned long __builtin_bitreverse64 (unsigned long);",
-    ),
-    (
-        "__builtin_rotateleft8",
-        "unsigned char __builtin_rotateleft8 (unsigned char, unsigned char);",
-    ),
-    (
-        "__builtin_rotateleft16",
-        "unsigned short __builtin_rotateleft16 (unsigned short, unsigned short);",
-    ),
-    (
-        "__builtin_rotateleft32",
-        "unsigned int __builtin_rotateleft32 (unsigned int, unsigned int);",
-    ),
-    (
-        "__builtin_rotateleft64",
-        "unsigned long __builtin_rotateleft64 (unsigned long, unsigned long);",
-    ),
-    (
-        "__builtin_rotateright8",
-        "unsigned char __builtin_rotateright8 (unsigned char, unsigned char);",
-    ),
-    (
-        "__builtin_rotateright16",
-        "unsigned short __builtin_rotateright16 (unsigned short, unsigned short);",
-    ),
-    (
-        "__builtin_rotateright32",
-        "unsigned int __builtin_rotateright32 (unsigned int, unsigned int);",
-    ),
-    (
-        "__builtin_rotateright64",
-        "unsigned long __builtin_rotateright64 (unsigned long, unsigned long);",
-    ),
-    // 位计数 ([gcc] Other Builtins): 结果一律 int
+    ("__builtin_bitreverse64", "unsigned long __builtin_bitreverse64 (unsigned long);"),
+    ("__builtin_rotateleft8", "unsigned char __builtin_rotateleft8 (unsigned char, unsigned char);"),
+    ("__builtin_rotateleft16", "unsigned short __builtin_rotateleft16 (unsigned short, unsigned short);"),
+    ("__builtin_rotateleft32", "unsigned int __builtin_rotateleft32 (unsigned int, unsigned int);"),
+    ("__builtin_rotateleft64", "unsigned long __builtin_rotateleft64 (unsigned long, unsigned long);"),
+    ("__builtin_rotateright8", "unsigned char __builtin_rotateright8 (unsigned char, unsigned char);"),
+    ("__builtin_rotateright16", "unsigned short __builtin_rotateright16 (unsigned short, unsigned short);"),
+    ("__builtin_rotateright32", "unsigned int __builtin_rotateright32 (unsigned int, unsigned int);"),
+    ("__builtin_rotateright64", "unsigned long __builtin_rotateright64 (unsigned long, unsigned long);"),
+    // ===== 位计数 ([gcc] Other Builtins): 结果一律 int =====
     ("__builtin_clz", "int __builtin_clz (unsigned int);"),
     ("__builtin_clzl", "int __builtin_clzl (unsigned long);"),
     ("__builtin_clzll", "int __builtin_clzll (unsigned long);"),
@@ -152,27 +118,15 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_clrsb", "int __builtin_clrsb (int);"),
     ("__builtin_clrsbl", "int __builtin_clrsbl (long);"),
     ("__builtin_clrsbll", "int __builtin_clrsbll (long long);"),
-    // 内存 / 字符串操作类内建 (后端自己发序列, 不进 libc)
-    (
-        "__builtin_bcmp",
-        "int __builtin_bcmp (const void *, const void *, unsigned long);",
-    ),
+    // ===== 内存 / 字符串操作类内建 (后端自己发序列, 不进 libc) =====
+    ("__builtin_bcmp", "int __builtin_bcmp (const void *, const void *, unsigned long);"),
     ("__builtin_bcopy", "void __builtin_bcopy (const void *, void *, unsigned long);"),
     ("__builtin_bzero", "void __builtin_bzero (void *, unsigned long);"),
-    (
-        "__builtin_mempcpy",
-        "void *__builtin_mempcpy (void *, const void *, unsigned long);",
-    ),
+    ("__builtin_mempcpy", "void *__builtin_mempcpy (void *, const void *, unsigned long);"),
     ("__builtin_stpcpy", "char *__builtin_stpcpy (char *, const char *);"),
-    (
-        "__builtin_memcpy_inline",
-        "int __builtin_memcpy_inline (void *, const void *, unsigned long);",
-    ),
-    (
-        "__builtin_memset_inline",
-        "int __builtin_memset_inline (void *, int, unsigned long);",
-    ),
-    // 控制流 / 优化提示
+    ("__builtin_memcpy_inline", "int __builtin_memcpy_inline (void *, const void *, unsigned long);"),
+    ("__builtin_memset_inline", "int __builtin_memset_inline (void *, int, unsigned long);"),
+    // ===== 控制流 / 优化提示 =====
     ("__builtin_expect", "long __builtin_expect (long, long);"),
     (
         "__builtin_expect_with_probability",
@@ -181,15 +135,11 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_unreachable", "void __builtin_unreachable ();"),
     ("__builtin_trap", "void __builtin_trap ();"),
     ("__builtin_abort", "void __builtin_abort ();"),
-    ("__builtin_exit", "void __builtin_exit (int);"),
     ("__builtin_debugtrap", "void __builtin_debugtrap ();"),
     ("__builtin_prefetch", "void __builtin_prefetch (const void *, ...);"),
     ("__builtin_constant_p", "int __builtin_constant_p (...);"),
     ("__builtin_object_size", "long __builtin_object_size (const void *, ...);"),
-    (
-        "__builtin_dynamic_object_size",
-        "long __builtin_dynamic_object_size (const void *, ...);",
-    ),
+    ("__builtin_dynamic_object_size", "long __builtin_dynamic_object_size (const void *, ...);"),
     ("__builtin_choose_expr", "long __builtin_choose_expr (...);"),
     ("__builtin_classify_type", "int __builtin_classify_type (...);"),
     ("__builtin_types_compatible_p", "int __builtin_types_compatible_p (...);"),
@@ -197,7 +147,7 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_frame_address", "void *__builtin_frame_address (unsigned int);"),
     ("__builtin_return_address", "void *__builtin_return_address (unsigned int);"),
     ("__builtin_extract_return_addr", "void *__builtin_extract_return_addr (void *);"),
-    // 浮点内建 (libstdc++ <cmath> / <complex> 直接调用)
+    // ===== 浮点内建 (libstdc++ <cmath> / <complex> 直接调用) =====
     ("__builtin_fabs", "double __builtin_fabs (double);"),
     ("__builtin_fabsf", "float __builtin_fabsf (float);"),
     ("__builtin_fabsl", "long double __builtin_fabsl (long double);"),
@@ -219,9 +169,6 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_pow", "double __builtin_pow (double, double);"),
     ("__builtin_powf", "float __builtin_powf (float, float);"),
     ("__builtin_powl", "long double __builtin_powl (long double, long double);"),
-    ("__builtin_powi", "double __builtin_powi (double, int);"),
-    ("__builtin_powif", "float __builtin_powif (float, int);"),
-    ("__builtin_powil", "long double __builtin_powil (long double, int);"),
     ("__builtin_fmin", "double __builtin_fmin (double, double);"),
     ("__builtin_fminf", "float __builtin_fminf (float, float);"),
     ("__builtin_fminl", "long double __builtin_fminl (long double, long double);"),
@@ -230,16 +177,10 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_fmaxl", "long double __builtin_fmaxl (long double, long double);"),
     ("__builtin_copysign", "double __builtin_copysign (double, double);"),
     ("__builtin_copysignf", "float __builtin_copysignf (float, float);"),
-    (
-        "__builtin_copysignl",
-        "long double __builtin_copysignl (long double, long double);",
-    ),
+    ("__builtin_copysignl", "long double __builtin_copysignl (long double, long double);"),
     ("__builtin_fma", "double __builtin_fma (double, double, double);"),
     ("__builtin_fmaf", "float __builtin_fmaf (float, float, float);"),
-    (
-        "__builtin_fmal",
-        "long double __builtin_fmal (long double, long double, long double);",
-    ),
+    ("__builtin_fmal", "long double __builtin_fmal (long double, long double, long double);"),
     ("__builtin_signbit", "int __builtin_signbit (double);"),
     ("__builtin_signbitf", "int __builtin_signbitf (float);"),
     ("__builtin_signbitl", "int __builtin_signbitl (long double);"),
@@ -331,12 +272,7 @@ mod tests {
         let c_side = include_str!("../parser.rs");
         // C 侧定义的结构体名与四个字段
         assert!(c_side.contains(VA_LIST_STRUCT_NAME), "C 前端已不再使用 {VA_LIST_STRUCT_NAME}");
-        for field in [
-            "gp_offset",
-            "fp_offset",
-            "overflow_arg_area",
-            "reg_save_area",
-        ] {
+        for field in ["gp_offset", "fp_offset", "overflow_arg_area", "reg_save_area"] {
             assert!(prelude_source().contains(field), "前导缺少字段 {field}");
             assert!(c_side.contains(field), "C 前端缺少字段 {field}");
         }
@@ -408,9 +344,7 @@ fn dump_prelude() {
     let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "<p>");
     let ds = p.parse_top_level().unwrap();
     for d in &ds {
-        if let crate::cpp::parser::CppDecl::Opaque(t) = d {
-            println!("OPAQUE: {t}");
-        }
+        if let crate::cpp::parser::CppDecl::Opaque(t) = d { println!("OPAQUE: {t}"); }
     }
     println!("total decls = {}", ds.len());
     for d in &ds {

@@ -110,7 +110,7 @@ int main(void)
     /* 1. auto 存储期对照 */
     struct Pair ap = { "auto", 7 };
     show_pair("auto", ap, "z");
-    /* 2. static 文件作用域 */
+    /* 2. static 文件作用域 (缺陷现场) */
     show_pair("static-file", sp, "z");
     /* 3. static const */
     show_pair("static-const", csp, "z");

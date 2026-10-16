@@ -8,15 +8,14 @@
 // 占位, 与生产 Cond arm 的 emit_truth_flags 约定不一致) 已按"以生产代码为准"作废。
 
 use crate::ast::{Expr, InitItem, Type};
-use crate::codegen::x86_64::insn::Insn;
-use crate::codegen::x86_64::{AggDst, Codegen, JumpKind};
+use crate::codegen::x86_64::{Codegen, JumpKind};
 
 impl Codegen {
     /// gen_expr Comma 分支 (batch F3 逐字搬迁: Expr::Comma arm)。
     pub fn gen_expr_comma(&mut self, e: &Expr, dst: u8) {
         if let Expr::Comma { l, r, .. } = e {
             // 逗号运算符: 求值 lhs 丢弃, 求值 rhs 结果放入 dst
-            self.gen_expr(l, Self::EVAL_BASE);
+            self.gen_expr(l, 0);
             self.gen_expr(r, dst);
         }
     }
@@ -27,35 +26,11 @@ impl Codegen {
             cond, then_, else_, ..
         } = e
         {
-            let ty = e.ty();
-            // 聚合三元 (`c ? s1 : s2`) 的值是一整个对象, 装不进 rax(:rdx)。
-            // 交付形态与复合字面量 / 链式赋值 / 语句表达式同一条轴
-            // (`rvalue_is_buffer_addr`): 选中支整块拷进帧内临时槽, dst = 槽地址。
-            // 旧分发把两支按标量落进 dst, 只有首个 8 字节是真数据, 其余是残值:
-            // lemon parser 的
-            // `yymsp[-10].minor.yy0 = (…n==0 ? yymsp[-7].minor.yy0 : yymsp[-6].minor.yy0);`
-            // 于是把 `Token.n` 留成垃圾, sqlite3 的 CREATE TRIGGER 按 7.9MB
-            // 调 sqlite3DbStrNDup (段错误或假 OOM)。
-            if Self::cond_materializes_aggregate(&ty) {
-                let slot = self.alloc_sret_slot(ty.size());
-                let agg = AggDst::Local {
-                    off: slot,
-                    vla: None,
-                };
-                let le = self.fresh_label();
-                let lend = self.fresh_label();
-                self.gen_cond_jump_to(cond, &le, false);
-                self.gen_aggregate_assign_to(&agg, &ty, then_);
-                self.jmp_rel32(&lend, JumpKind::Jmp);
-                self.label(&le);
-                self.gen_aggregate_assign_to(&agg, &ty, else_);
-                self.label(&lend);
-                self.emit_lea_r13(dst, slot);
-                return;
-            }
+            self.gen_expr(cond, 0);
+            self.emit_truth_flags(&cond.ty());
             let le = self.fresh_label();
             let lend = self.fresh_label();
-            self.gen_cond_jump_to(cond, &le, false);
+            self.jmp_rel32(&le, JumpKind::Je);
             self.gen_expr(then_, dst);
             self.jmp_rel32(&lend, JumpKind::Jmp);
             self.label(&le);
@@ -67,7 +42,7 @@ impl Codegen {
     /// gen_expr 复合字面量分支 (batch F7 逐字搬迁: Expr::CompoundLit arm)。
     /// (type){...}: 栈上分配可变内存, 初始化后返回地址到 dst。
     pub fn gen_expr_compound_lit(&mut self, e: &Expr, dst: u8) {
-        if let Expr::CompoundLit { ty, inits, span } = e {
+        if let Expr::CompoundLit { ty, inits, .. } = e {
             if let Type::Vector(elem_ty, n) = ty {
                 self.gen_vector_init_rvalue(inits, &elem_ty.base, *n, 0);
                 let vec_size = elem_ty.base.size() * n;
@@ -76,19 +51,8 @@ impl Codegen {
                 return;
             }
             // 复合字面量: (type){...} - 在栈上分配可变内存, 初始化后返回地址
-            // 用唯一名称注册到 var_map, 复用 register_var 的栈分配逻辑。名字后缀用发射序
-            // 而不是 `pos()`（已发射字节数），见 `Codegen::next_late_site` 的注释。
-            let compound_name = format!("__compound_lit_{}", self.next_late_site());
-            if std::env::var_os("DCC_LATE_ALLOC").is_some() {
-                eprintln!(
-                    "CFLIT func={} at {}:{} ty={:?} slots={}",
-                    self.current_func_name,
-                    span.line,
-                    span.col,
-                    ty,
-                    Self::var_alloc_slots(ty)
-                );
-            }
+            // 用唯一名称注册到 var_map, 复用 register_var 的栈分配逻辑
+            let compound_name = format!("__compound_lit_{}", self.pos());
             let base_offset = self.register_var(&compound_name, ty);
             // 生成初始化代码
             self.gen_init_list_at(base_offset, ty, inits);
@@ -127,7 +91,7 @@ impl Codegen {
                         e.ty()
                     ),
                 );
-                self.emit_insn(&Insn::ud2()); // ud2
+                self.emit(&[0x0F, 0x0B]); // ud2
                 self.mov_imm(dst, 0);
             }
         }
@@ -145,24 +109,14 @@ impl Codegen {
                     _ => Type::Double,
                 };
                 let inner_sz = inner.size() as i64;
-                let result_off = self.complex_result_off();
-                if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+                let result_off = -self.frame_size + 8;
+                if matches!(inner, Type::Float | Type::Double | Type::LongDouble) {
                     self.gen_float_imm_load(*real, &inner); // xmm0 = 实部
                     self.gen_float_store_at(result_off, &inner);
                     self.gen_float_imm_load(*imag, &inner); // xmm0 = 虚部
                     self.gen_float_store_at(result_off + inner_sz, &inner);
-                    // 实部重新载入结果通道 (结果约定)。SSE 内型 (f/d/_Float128)
-                    // 这一步是 `movss/movsd/movupd xmm0, [rip+c]`，无副作用；
-                    // `long double` 的值通道是 **x87 st(0)**，`gen_float_imm_load`
-                    // 发的是 `fldt`（压栈），而这里没有任何消费方会把 st(0) 弹掉
-                    // —— 分量握手全走 result_off 内存对。于是每求值一个复数字面量
-                    // 就永久漏 1 枚 x87 栈项（8 项满后回绕，后续 `fstpt` 写出
-                    // 0xFFFFC000… 的 indefinite 值）。实测 `_Complex long double`
-                    // s3.c = 11+12i 的虚部读到 -nan；连续 6 个复数字面量赋值后
-                    // 触发（compat/struct-by-value-18 的 testva 第三分量）。
-                    if !self.float_in_st0(&inner) {
-                        self.gen_float_imm_load(*real, &inner);
-                    }
+                    // 实部重新载入 xmm0 (结果约定)
+                    self.gen_float_imm_load(*real, &inner);
                 } else {
                     // 整数内型 (_Complex int/short/char):
                     // 实部/虚部按类型宽度存储, 避免 store_stack(8B)
@@ -185,7 +139,7 @@ impl Codegen {
                     other => other.clone(),
                 };
                 let inner_sz = inner.size() as i64;
-                let result_off = self.complex_result_off();
+                let result_off = -self.frame_size + 8;
                 self.mov_imm(0, *real);
                 self.emit_store(0, result_off, inner_sz as usize);
                 self.mov_imm(0, *imag);

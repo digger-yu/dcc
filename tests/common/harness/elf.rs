@@ -58,55 +58,6 @@ pub(crate) fn elf64_sections(data: &[u8]) -> std::collections::HashMap<String, (
     map
 }
 
-/// ELF64 节头的完整字段（按节头表顺序，下标即节号）。
-///
-/// `elf64_sections` 只回 (type, flags, size)，够用于"节在不在、属性对不对"；
-/// 但判断一条 `SHT_RELA` 节头本身是否合法（`sh_link` 指向 `.symtab`、`sh_info`
-/// 指向被重定位的目标节、`sh_entsize` 是 24）必须看 link/info/entsize，
-/// 所以在这里补一份完整视图。
-pub(crate) struct Elf64Shdr {
-    pub(crate) name: String,
-    pub(crate) sh_type: u32,
-    pub(crate) sh_flags: u64,
-    pub(crate) sh_size: u64,
-    pub(crate) sh_link: u32,
-    pub(crate) sh_info: u32,
-    pub(crate) sh_addralign: u64,
-    pub(crate) sh_entsize: u64,
-}
-
-/// 按节头表顺序解析全部 ELF64 节头；越界/非 ELF 时返回空向量。
-pub(crate) fn elf64_shdrs(data: &[u8]) -> Vec<Elf64Shdr> {
-    let mut out = Vec::new();
-    if data.len() < 64 {
-        return out;
-    }
-    let e_shoff = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
-    let e_shentsize = u16::from_le_bytes(data[58..60].try_into().unwrap()) as usize;
-    let e_shnum = u16::from_le_bytes(data[60..62].try_into().unwrap()) as usize;
-    let e_shstrndx = u16::from_le_bytes(data[62..64].try_into().unwrap()) as usize;
-    if e_shentsize < 64 || e_shoff + e_shentsize * e_shnum > data.len() {
-        return out;
-    }
-    let shstr = e_shoff + e_shstrndx * e_shentsize;
-    let shstr_off = u64::from_le_bytes(data[shstr + 24..shstr + 32].try_into().unwrap()) as usize;
-    for i in 0..e_shnum {
-        let off = e_shoff + i * e_shentsize;
-        let name_off = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
-        out.push(Elf64Shdr {
-            name: elf64_read_cstr(&data[shstr_off + name_off..]),
-            sh_type: u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()),
-            sh_flags: u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap()),
-            sh_size: u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap()),
-            sh_link: u32::from_le_bytes(data[off + 40..off + 44].try_into().unwrap()),
-            sh_info: u32::from_le_bytes(data[off + 44..off + 48].try_into().unwrap()),
-            sh_addralign: u64::from_le_bytes(data[off + 48..off + 56].try_into().unwrap()),
-            sh_entsize: u64::from_le_bytes(data[off + 56..off + 64].try_into().unwrap()),
-        });
-    }
-    out
-}
-
 /// 极简 ELF64 节区数据提取：按节名返回 section payload。
 pub(crate) fn elf64_section_data<'a>(data: &'a [u8], section: &str) -> Option<&'a [u8]> {
     fn read_cstr(b: &[u8]) -> String {
@@ -161,7 +112,7 @@ pub(crate) fn elf64_dynamic_needed(data: &[u8]) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for ent in dynamic.as_chunks::<16>().0 {
+    for ent in dynamic.chunks_exact(16) {
         let tag = u64::from_le_bytes(ent[0..8].try_into().unwrap());
         let val = u64::from_le_bytes(ent[8..16].try_into().unwrap()) as usize;
         if tag == 0 {

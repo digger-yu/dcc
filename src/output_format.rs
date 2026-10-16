@@ -131,7 +131,7 @@ pub fn elf_to_intel_hex<W: Write>(elf_data: &[u8], mut output: W) -> io::Result<
     Ok(record_count)
 }
 
-// Internal ELF parsing (minimal)
+// === Internal ELF parsing (minimal) ===
 
 #[derive(Debug)]
 struct ElfSegment {
@@ -243,7 +243,7 @@ fn parse_elf_minimal(data: &[u8]) -> io::Result<MinimalElf> {
     Ok(MinimalElf { segments })
 }
 
-// Intel HEX formatting
+// === Intel HEX formatting ===
 
 fn format_data_record(addr: u16, data: &[u8]) -> String {
     let len = data.len() as u8;

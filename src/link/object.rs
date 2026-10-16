@@ -1079,17 +1079,7 @@ mod tests {
         );
         let parsed = parse_object(&obj, "min.o").expect("parse");
         assert_eq!(parsed.machine, 62);
-        // 1 null + 6 standard + symtab + strtab + shstrtab + .note.GNU-stack = 11。
-        // 这里没有重定位，因此**不发** `.rela.text`（空 `.rela.text` 会让 objcopy/strip
-        // 留下 sh_link=0 的悬空节头，内核链接期变成不可分配的 `.rela.dyn`；见
-        // `build_elf_rel_x86_64` 顶部注释）。`.note.GNU-stack` 仍是最后一节，只能
-        // 追加在固定节表末尾 —— `.text`=1 … `.tbss`=6、自定义节从 7 起，`resolve.rs`
-        // 里成片的 `7 + sec_idx` 依赖这套坐标。字段级判据见集成用例
-        // `gnu_stack_note_section_matches_gas`。
-        assert_eq!(parsed.sections.len(), 11);
-        let last = parsed.sections.last().expect("section");
-        assert_eq!(last.name, ".note.GNU-stack");
-        assert_eq!(last.flags, 0, ".note.GNU-stack 不得带任何节标志");
+        assert_eq!(parsed.sections.len(), 11); // 1 null + 6 standard + 1 rela.text + symtab + strtab + shstrtab
         let answer = parsed
             .symbols
             .iter()

@@ -1,4 +1,4 @@
-/* 根因回归 (C 侧同构): 与 cpp/nested_for_two_level.cpp /
+/* M54 根因回归 (C 侧同构): 与 cpp/nested_for_two_level.cpp /
  * nested_for_three_level_break_continue.cpp / nested_for_while_and_while_dowhile.cpp
  * 同样的嵌套循环形状. C 前端直接建 AST 不经 SSA→AST 重建, 本夹具证明
  * 共用代码 (find_loop_body / phi 插入) 的修改没有让 C 路径退化:

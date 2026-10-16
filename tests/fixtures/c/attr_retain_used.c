@@ -1,4 +1,4 @@
-// __attribute__((retain)) + __attribute__((used)) 联合使用
+// M23: __attribute__((retain)) + __attribute__((used)) 联合使用
 // 测试目标: 编译通过, 静态变量与函数均被保留
 __attribute__((retain, used)) static int combo_var = 7;
 

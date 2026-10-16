@@ -96,7 +96,7 @@ pub(crate) fn trunc_i32(v: i128) -> u32 {
 }
 
 pub(crate) fn is_float_ty(ty: &ValueType) -> bool {
-    matches!(ty, ValueType::Float { .. } | ValueType::Float128)
+    matches!(ty, ValueType::Float { .. })
 }
 
 pub(crate) fn is_vector_ty(ty: &ValueType) -> bool {
@@ -107,7 +107,7 @@ pub(crate) fn is_complex_ty(ty: &ValueType) -> bool {
     matches!(ty, ValueType::Complex(_))
 }
 
-// 聚合类型判定 (struct/union/array of known size)
+// M7 修复: 聚合类型判定 (struct/union/array of known size)
 pub(crate) fn is_aggregate(ty: &ValueType) -> bool {
     matches!(
         ty,
@@ -115,7 +115,7 @@ pub(crate) fn is_aggregate(ty: &ValueType) -> bool {
     )
 }
 
-// 聚合类型字节数 (非聚合返回 None)
+// M7 修复: 聚合类型字节数 (非聚合返回 None)
 pub(crate) fn aggregate_size(ty: &ValueType) -> Option<usize> {
     match ty {
         ValueType::Aggregate { size, .. } => Some(*size),
@@ -130,7 +130,6 @@ pub(crate) fn value_type_size(ty: &ValueType) -> usize {
         ValueType::Void => 0,
         ValueType::Integer { bits, .. } => (*bits as usize).div_ceil(8),
         ValueType::Float { bits } => (*bits as usize).div_ceil(8),
-        ValueType::Float128 => 16,
         ValueType::Pointer(_) => 8,
         ValueType::Array(inner, Some(n)) => value_type_size(inner) * n,
         ValueType::Array(inner, None) => value_type_size(inner),

@@ -1,5 +1,5 @@
 //! mem/access.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -7,9 +7,6 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
-use crate::codegen::x86_64::insn::BoolExpect;
-use crate::codegen::x86_64::insn::Insn;
-use crate::codegen::x86_64::opcode::{MemOperand, Operand, SimdWidth, X86_64Opcode};
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -20,17 +17,12 @@ use crate::semantics::{self, *};
 use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-
-/// 消费点读到了后端**还没接线**的家（`Spill`/`Imm`/非 GP 通道）。
-/// 与 `report_internal_bug` 同族：它不是用户代码错误，而是「新增了一种家却没改消费点」。
-const DIAG_UNPLUMBED_HOME: &str = "E1129";
 impl Codegen {
     pub(crate) fn copy_r13_bytes(&mut self, src_off: i64, dst_off: i64, size: usize) {
         self.emit_lea_r13(6, src_off);
         self.emit_lea_r13(7, dst_off);
         self.mov_imm(1, size as i128);
-        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
-        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
+        self.emit(&[0xFC, 0xF3, 0xA4]);
     }
     fn emit_address_descriptor(
         &mut self,
@@ -59,11 +51,6 @@ impl Codegen {
             },
             AddressBase::StackSlotLoad { offset } => {
                 self.load_stack(dst, *offset);
-            },
-            // 非栈家（物理寄存器 / spill 槽）：按名字走家的单一读入口。
-            // 直接按 offset load 就是「写寄存器、读栈槽」的第二个家。
-            AddressBase::HomeLoad { name } => {
-                self.mov_from_stack(dst, name);
             },
             AddressBase::GlobalSymbolAddr { symbol_key } => {
                 self.emit_global_addr(dst, symbol_key);
@@ -97,9 +84,8 @@ impl Codegen {
                 if dst == 0 {
                     self.emit_load_mem(8);
                 } else {
-                    // `push r; pop r2` 就是 `mov r2, r`（净栈变化为零）；用栈做纯寄存器
-                    // 搬运既多两条指令，又让栈与写入顺序假扮成依赖。
-                    self.mov(0, dst);
+                    self.push(dst);
+                    self.pop(0);
                     self.emit_load_mem(8);
                     self.mov(dst, 0);
                 }
@@ -109,8 +95,14 @@ impl Codegen {
         // Step 2: 发射常量偏移
         if let ByteOffset::Constant(off) = &desc.offset {
             if *off != 0 {
-                // 复用 typed 构造器: add dst, off (B64, imm8/imm32 自动短/长形式).
-                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, *off));
+                if dst != 0 {
+                    let rex = 0x48 | if dst >= 8 { 0x04 } else { 0 };
+                    self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
+                    self.emit(&(*off as i32).to_le_bytes());
+                } else {
+                    self.emit(&[0x48, 0x81, 0xC0]);
+                    self.emit(&(*off as i32).to_le_bytes());
+                }
             }
         }
 
@@ -152,9 +144,6 @@ impl Codegen {
             AddressBase::StackSlotLoad { offset } => {
                 self.load_stack(BASE, *offset);
             },
-            AddressBase::HomeLoad { name } => {
-                self.mov_from_stack(BASE, name);
-            },
             AddressBase::GlobalSymbolAddr { symbol_key } => {
                 self.emit_global_addr(BASE, symbol_key);
             },
@@ -182,14 +171,11 @@ impl Codegen {
                 }
             },
             AddressBase::PointerValue { sub } => {
-                // 子描述符自带运行时下标时必须递归物化, 不能退回: 那层下标叠加
-                // 在「已 load 出的指针值」上, 得到的是**本层要 load 的那个指针槽
-                // 地址** (`p->pp[i][j]` 中的 `&p->pp[i]`)。旧实现在这里见到
-                // Runtime/VlaRuntime 就 return false, 上层 Index 臂的「基址已是
-                // PointerValue 则不补 LOAD」守卫又吞掉了那次解引用, 两者合起来
-                // 把 `ap[i][j]` 发成 `*(u32*)(ap + i*8 + j*4)` —— 读到指针数组自己
-                // 字节(SQLite walFramePgno 因此把堆指针当页号返回)。
-                if !self.emit_address_descriptor_with_index(sub, original_expr, BASE) {
+                if matches!(&sub.offset, ByteOffset::Runtime { .. } | ByteOffset::VlaRuntime { .. })
+                {
+                    return false;
+                }
+                if !self.emit_address_descriptor(sub, original_expr, BASE) {
                     return false;
                 }
                 self.emit_load_mem(8);
@@ -216,19 +202,13 @@ impl Codegen {
                     self.gen_expr(&term.index, INDEX); // rcx = 本层下标
                     if term.stride != 1 {
                         let stride_i32 = term.stride as i32;
-                        // imul rcx, rcx, imm32 via typed constructor.
-                        self.emit_insn(&Insn::imul_rm_reg_imm32_b64(1, stride_i32));
+                        self.emit(&[0x48, 0x69, 0xC9]); // imul rcx, rcx, imm32
+                        self.emit(&stride_i32.to_le_bytes());
                     }
                     if k > 0 {
                         // add rcx, [rsp]; add rsp, 8  (合并上一层的部分和)
-                        self.emit_insn(&Insn::alu_rm_mem(
-                            crate::codegen::x86_64::opcode::AluOp::Add,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                            1,
-                            4,
-                            0,
-                        ));
-                        self.emit_insn(&Insn::add_rsp_imm(8));
+                        self.emit(&[0x48, 0x03, 0x0C, 0x24]);
+                        self.emit(&[0x48, 0x83, 0xC4, 0x08]);
                     }
                     if k + 1 < terms.len() {
                         self.push(INDEX); // 部分和入栈, 供下一层合并
@@ -237,15 +217,10 @@ impl Codegen {
                 self.pop(BASE); // rax = base (不能 pop 回 rcx, 否则覆盖索引)
                                 // add rcx, addend
                 if *addend != 0 {
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, *addend)); // add rcx, imm32
+                    self.emit(&[0x48, 0x81, 0xC1]); // add rcx, imm32
+                    self.emit(&(*addend as i32).to_le_bytes());
                 }
-                // add rax, rcx: alu_rm_reg_reg(B64, Add, dst=0, src=1)
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::Add,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    0,
-                    1,
-                ));
+                self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
             },
             ByteOffset::VlaRuntime { index, addend } => {
                 // VLA: stride 在运行时确定, 需要从 VLA 元数据槽加载
@@ -259,22 +234,13 @@ impl Codegen {
                 self.gen_expr(index, INDEX); // rcx = index
                                              // mov rdx, [r13+slot]; imul rcx, rdx
                 self.emit_mov_mem_r13(2, slot);
-                self.emit_insn(&Insn::imul_rm_reg(
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    1,
-                    2, // rcx, rdx
-                ));
+                self.emit(&[0x48, 0x0F, 0xAF, 0xCA]); // imul rcx, rdx
                 self.pop(BASE); // rax = base
                 if *addend != 0 {
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, *addend)); // add rcx, imm32
+                    self.emit(&[0x48, 0x81, 0xC1]); // add rcx, imm32
+                    self.emit(&(*addend as i32).to_le_bytes());
                 }
-                // add rax, rcx
-                self.emit_insn(&Insn::alu_rm_reg_reg(
-                    crate::codegen::x86_64::opcode::AluOp::Add,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    0,
-                    1,
-                ));
+                self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
             },
         }
 
@@ -286,28 +252,11 @@ impl Codegen {
         true
     }
     pub(crate) fn emit_func_addr(&mut self, dst: u8, name: &str) {
-        // LEA/MOV dst, [rip+disp32] via typed constructors (encoder 字节与手写等价).
-        let lea_rip = |dst: u8, disp: i32| -> Insn {
-            Insn::new(
-                crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
-                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                        dst,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                    ),
-                    mem: crate::codegen::x86_64::opcode::MemOperand {
-                        disp,
-                        base: None,
-                        index: None,
-                        seg: None,
-                    },
-                    rip_relative: true,
-                },
-                &[],
-            )
-        };
+        let rex_base = 0x48u8 | if dst >= 8 { 0x44 } else { 0 };
+        let modrm = 0x05 | ((dst & 7) << 3);
         if !self.relocatable {
             // ET_EXEC: LEA + label_addr_refs
-            self.emit_insn(&lea_rip(dst, 0));
+            self.emit(&[rex_base, 0x8D, modrm, 0, 0, 0, 0]);
             let disp32_pos = self.pos() - 4;
             self.label_addr_refs.push((disp32_pos, name.to_string()));
         } else if self.defined_funcs.contains(name)
@@ -315,18 +264,13 @@ impl Codegen {
             || self.target.kernel_code_model
         {
             // 内部函数或内核代码模型: LEA dst, [RIP+disp32] → 直接地址
-            self.emit_insn(&lea_rip(dst, 0));
+            // 内核不使用 GOT, 所有符号在链接时直接解析
+            self.emit(&[rex_base, 0x8D, modrm, 0, 0, 0, 0]);
             let disp32_pos = self.pos() - 4;
             self.pending_func_rels.push((disp32_pos, name.to_string()));
         } else {
             // 外部/未定义函数 (small model): MOV dst, [RIP+disp32] → GOT 间接
-            // mov dst, [rip+disp32] B64 via typed MovRm rip (字节等价).
-            self.emit_insn(&Insn::mov_rm_rip(
-                true,
-                crate::codegen::shared::asm_operand::Width::B64,
-                dst,
-                0,
-            ));
+            self.emit(&[rex_base, 0x8B, modrm, 0, 0, 0, 0]);
             let disp32_pos = self.pos() - 4;
             // MOV 指令加载 GOT 条目地址 → GOTPCREL
             self.pending_func_addr_rels
@@ -365,35 +309,15 @@ impl Codegen {
             ty
         };
         if self.float_in_st0(effective_ty) {
-            // TLS（ET_REL）：`fld %fs:disp32`（local-exec）。RIP 相对形态在这里
-            // 读到的是模板，不是本线程副本 —— 见 instructions.rs 的 TLS 段注释。
-            let resolved_tls = self.resolve_global_key(name).to_string();
-            if self.relocatable && self.is_tls_global(&resolved_tls) {
-                let width: u8 = match effective_ty {
-                    Type::Float => 4,
-                    Type::LongDouble => 10,
-                    _ => 8,
-                };
-                self.emit_tls_rel_x87_load(&resolved_tls, width);
-                return;
-            }
             let (opcode, modrm) = match effective_ty {
                 Type::Float => (0xD9u8, 0x05u8),
                 Type::LongDouble => (0xDBu8, 0x2Du8),
                 _ => (0xDDu8, 0x05u8),
             };
-            // fld m32/m64/m80 [rip+disp32]：disp32 是指令末尾的 4 字节。
-            // 段限定全局走同一个口：前缀在 opcode 之前，pos 在其后取。
-            //
-            // 为什么不在 `emit_insn` 之前算 `pos()+2`：发射入口现在可能在**本次发射的
-            // 字节之前**插入若干事（区内家 的存出回写），那会把预算的绝对位置整条
-            // 推前，disp32 补丁就落到上一条指令中间（实测表现为 RIP 相对 store 被写成
-            // 一 SIB 存出 + 一串零）。改为「先发射，再按 `pos()-4` 定位」，与同文件
-            // 其他几个 RIP 发射点同一个口径。
-            let resolved = self.resolve_global_key(name).to_string();
-            self.emit_global_seg(&resolved);
-            self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
-            self.push_global_float_rel(self.pos() - 4, name);
+            // fld m32/m64/m80 [rip+disp32]：disp32 位于字节 2（指令长 6）。
+            let disp_pos = self.pos() + 2;
+            self.emit(&[opcode, modrm, 0, 0, 0, 0]);
+            self.push_global_float_rel(disp_pos, name);
             return;
         }
         self.emit_global_float_load_to_xmm(0, name, ty);
@@ -406,9 +330,6 @@ impl Codegen {
         } else {
             ty
         };
-        // binary128：整 16 字节有效载荷，mandatory prefix (F3/F2) 会让 movs[sd]
-        // 只读 4/8 字节并清零高半 → 静默丢尾数高位。必须无前缀的 movups 整块读。
-        let is_float128 = matches!(effective_ty, Type::Float128);
         let is_float = matches!(effective_ty, Type::Float);
         let mut rex = 0u8;
         if xmm >= 8 {
@@ -416,28 +337,19 @@ impl Codegen {
         }
         let modrm = 0x05 | ((xmm & 7) << 3);
         let mut ins = Vec::new();
-        // mandatory prefix 必须在 REX 之前；Float128 不加（→ movups 16B）
-        if !is_float128 {
-            if is_float {
-                ins.push(0xF3);
-            } else {
-                ins.push(0xF2);
-            }
+        // mandatory prefix 必须在 REX 之前
+        if is_float {
+            ins.push(0xF3);
+        } else {
+            ins.push(0xF2);
         }
         if rex != 0 {
             ins.push(0x40 | rex);
         }
         ins.extend_from_slice(&[0x0F, 0x10, modrm, 0, 0, 0, 0]);
-        let resolved = self.resolve_global_key(name).to_string();
-        // TLS（ET_REL）：`movs[sd] %fs:disp32`（binary128 用无前缀 movups）。
-        if self.relocatable && self.is_tls_global(&resolved) {
-            self.emit_tls_rel_sse(xmm, &resolved, is_float, is_float128, false);
-            return;
-        }
-        self.emit_global_seg(&resolved);
-        self.emit_insn(&Insn::raw_bytes(&ins));
-        // disp32 总在 RIP 相对形态的最后 4 字节，所发射后的 `pos()-4` 就是它。
-        self.push_global_float_rel(self.pos() - 4, name);
+        let disp_pos = self.pos() + ins.len() as u64 - 4;
+        self.emit(&ins);
+        self.push_global_float_rel(disp_pos, name);
     }
     pub(crate) fn emit_global_float_load_to_xmm_offset(
         &mut self,
@@ -457,22 +369,22 @@ impl Codegen {
         // 加偏移
         if offset != 0 {
             if (-128..=127).contains(&offset) {
-                // add rax, offset (REX.W 83 C0 ib)
-                self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 0, offset as i64));
+                self.emit(&[0x48, 0x83, 0xC0, offset as u8]); // add rax, imm8
             } else {
-                // add rax, offset (REX.W 05 id) = ADD EAX, id (opcode 05, reg=rax implicit)
-                // 与 alu_rm_reg_imm32_b64(0, 0, offset) 字节等价 (48 05 id = 48 81 C0 id).
-                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 0, offset as i64));
+                self.emit(&[0x48, 0x05]); // will use add rax, imm32
+                                          // Actually: 48 05 is add rax, imm32 without ModRM
+                                          // Correction: REX.W + 05 = add rax, imm32
+                self.emit(&offset.to_le_bytes());
             }
         }
         // 从 [rax] 加载到 xmm
-        // movss/movsd xmm, [rax] via typed simd_mov_mem_base.
-        let swidth = if is_float {
-            crate::codegen::x86_64::opcode::SimdWidth::SS
-        } else {
-            crate::codegen::x86_64::opcode::SimdWidth::SD
-        };
-        self.emit_insn(&Insn::simd_mov_mem_base(false, swidth, xmm, 0, 0));
+        let pfx = if is_float { 0xF3u8 } else { 0xF2u8 };
+        // mandatory prefix 必须在 REX 之前
+        self.emit(&[pfx]);
+        if xmm >= 8 {
+            self.emit(&[0x44]);
+        }
+        self.emit(&[0x0F, 0x10, 0x00]); // movss/movsd xmm0, [rax]
     }
 
     /// 全局量 `name + offset` 的 x87 `fld`（用于 `_Complex long double`
@@ -483,22 +395,18 @@ impl Codegen {
         self.emit_global_addr(0, name);
         if offset != 0 {
             if (-128..=127).contains(&offset) {
-                self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 0, offset as i64));
+                self.emit(&[0x48, 0x83, 0xC0, offset as u8]); // add rax, imm8
             } else {
-                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 0, offset as i64));
+                self.emit(&[0x48, 0x05]); // add rax, imm32
+                self.emit(&offset.to_le_bytes());
             }
         }
-        // fld [rax] via typed x87_mem.
-        let width: u8 = match ty {
-            Type::Float => 4,
-            Type::LongDouble => 10,
-            _ => 8,
+        let (opcode, reg_field) = match ty {
+            Type::Float => (0xD9u8, 0u8),
+            Type::LongDouble => (0xDBu8, 5u8),
+            _ => (0xDDu8, 0u8),
         };
-        self.emit_insn(&Insn::x87_mem(
-            crate::codegen::x86_64::opcode::X87Op::FldMem { width },
-            0,
-            0,
-        ));
+        self.emit(&[opcode, (reg_field << 3) | 0x00]); // fld [rax]
     }
     /// 全局标量浮点 store 的**单一真源**。
     /// 前置：`src_ty` 的 rvalue 已按通道约定求值（整数在 rax、float/double 在
@@ -516,26 +424,6 @@ impl Codegen {
         } else {
             dst_ty
         };
-        // TLS（ET_REL）：按值通道选 `fstp %fs:disp32` 或 `movs[sd] %fs:disp32`。
-        // 必须在通道分叉之前判：两条通道的指令形态都要换。
-        let tls_resolved = self.resolve_global_key(name).to_string();
-        if self.relocatable && self.is_tls_global(&tls_resolved) {
-            if self.float_in_st0(effective_ty) {
-                // 同一前置：源操作数 → st(0)。
-                self.emit_operand_to_st0(src_ty, 0);
-                let width: u8 = match effective_ty {
-                    Type::Float => 4,
-                    Type::LongDouble => 10,
-                    _ => 8,
-                };
-                self.emit_tls_rel_x87_store(&tls_resolved, width);
-            } else {
-                let is_binary128 = matches!(effective_ty, Type::Float128);
-                let is_float = matches!(effective_ty, Type::Float);
-                self.emit_tls_rel_sse(0, &tls_resolved, is_float, is_binary128, true);
-            }
-            return;
-        }
         if self.float_in_st0(effective_ty) {
             // 源操作数 → st(0)（整数/f32/f64 经精确拓宽，long double 已在 st0）。
             self.emit_operand_to_st0(src_ty, 0);
@@ -544,11 +432,9 @@ impl Codegen {
                 Type::LongDouble => (0xDBu8, 0x3Du8),
                 _ => (0xDDu8, 0x1Du8),
             };
-            let resolved = self.resolve_global_key(name).to_string();
-            self.emit_global_seg(&resolved);
-            // 同上：先发射再按 `pos()-4` 取 disp32，不在发射前算绝对位置。
-            self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
-            self.push_global_float_rel(self.pos() - 4, name);
+            let disp_pos = self.pos() + 2;
+            self.emit(&[opcode, modrm, 0, 0, 0, 0]);
+            self.push_global_float_rel(disp_pos, name);
             return;
         }
         let resolved = self.resolve_global_key(name).to_string();
@@ -559,28 +445,9 @@ impl Codegen {
             .unwrap_or((8, false, 0));
         let tls_exec = is_tls && !self.relocatable;
         let is_float = matches!(effective_ty, Type::Float);
-        // binary128: 整 16 字节写回，必须无前缀的 movups（simd_mov_rip 仅
-        // 支持 SS/SD，对其它 width 返回 None → 不能走那条路）。
-        if matches!(effective_ty, Type::Float128) {
-            self.emit_global_seg(&resolved);
-            // movups [rip+disp32], xmm0：两字节 opcode `0F 11` 后紧跟 modrm
-            // `05`（rip-rel），disp32 落在索引 3..6。disp_pos 必须在 emit_global_seg
-            // **之后**测量，否则段前缀会把整条指令右移一字节、错位到 modrm 上。
-            let before = self.pos();
-            self.emit_insn(&Insn::raw_bytes(&[0x0F, 0x11, 0x05, 0, 0, 0, 0]));
-            let disp_pos = before + 3;
-            if tls_exec {
-                self.pending_tls_rels.push((disp_pos, resolved.clone()));
-            } else {
-                self.pending_data_rels.push((disp_pos, resolved.clone()));
-            }
-            return;
-        }
-        let width = if is_float { SimdWidth::SS } else { SimdWidth::SD };
-        self.emit_global_seg(&resolved);
-        self.emit_insn(&Insn::simd_mov_rip(true, width, 0));
-        // 先发射再定位（理由见上面那几条）。
-        let pos = self.pos() - 4;
+        let pfx = if is_float { 0xF3 } else { 0xF2 };
+        let pos = self.pos() + 4;
+        self.emit(&[pfx, 0x0F, 0x11, 0x05, 0, 0, 0, 0]);
         if tls_exec {
             self.pending_tls_rels.push((pos, resolved.clone()));
         } else {
@@ -590,12 +457,6 @@ impl Codegen {
     pub(crate) fn emit_global_float_store_from_xmm(&mut self, xmm: u8, name: &str, ty: &Type) {
         let resolved = self.resolve_global_key(name).to_string();
         let is_float = matches!(ty, Type::Float);
-        // TLS（ET_REL）：`movs[sd] %fs:disp32`。
-        if self.relocatable && self.is_tls_global(&resolved) {
-            let is_binary128 = matches!(ty, Type::Float128);
-            self.emit_tls_rel_sse(xmm, &resolved, is_float, is_binary128, true);
-            return;
-        }
         let mut rex = 0u8;
         if xmm >= 8 {
             rex |= 0x04;
@@ -612,10 +473,9 @@ impl Codegen {
             ins.push(0x40 | rex);
         }
         ins.extend_from_slice(&[0x0F, 0x11, modrm, 0, 0, 0, 0]);
-        self.emit_global_seg(&resolved);
-        // 先发射再取 disp32：发射入口可能在本条之前插入存出，预算位置会被推前。
-        self.emit_insn(&Insn::raw_bytes(&ins));
-        self.pending_data_rels.push((self.pos() - 4, resolved));
+        let disp_pos = self.pos() + ins.len() as u64 - 4;
+        self.emit(&ins);
+        self.pending_data_rels.push((disp_pos, resolved));
     }
 
     /// 全局标量浮点 lvalue → 指定 xmm（inline asm xmm 约束输入）。
@@ -629,28 +489,26 @@ impl Codegen {
             ty
         };
         if self.float_in_st0(effective_ty) {
-            self.emit_insn(&Insn::sub_rsp_imm(16)); // sub rsp,16
-                                                    // fld tbyte [rip+x]
+            self.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp,16
+                                                  // fld tbyte [rip+x]
             let (opcode, modrm) = match effective_ty {
                 Type::Float => (0xD9u8, 0x05u8),
                 Type::LongDouble => (0xDBu8, 0x2Du8),
                 _ => (0xDDu8, 0x05u8),
             };
-            let resolved = self.resolve_global_key(name).to_string();
-            self.emit_global_seg(&resolved);
-            // 先发射再取 disp32（发射入口可能在本条之前插存出，预算位置会被推前）。
-            self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
-            self.push_global_float_rel(self.pos() - 4, name);
+            let dp1 = self.pos() + 2;
+            self.emit(&[opcode, modrm, 0, 0, 0, 0]);
+            self.push_global_float_rel(dp1, name);
             self.emit_x87_fstp_at(4, 0, effective_ty); // fstp tbyte [rsp]
             let is_float = matches!(effective_ty, Type::Float);
-            let swidth = if is_float {
-                crate::codegen::x86_64::opcode::SimdWidth::SS
-            } else {
-                crate::codegen::x86_64::opcode::SimdWidth::SD
-            };
-            // movss/movsd xmm, [rsp] via typed constructor.
-            self.emit_insn(&Insn::simd_mov_mem_base(false, swidth, xmm, 4, 0));
-            self.emit_insn(&Insn::add_rsp_imm(16)); // add rsp,16
+            let pfx: u8 = if is_float { 0xF3 } else { 0xF2 };
+            // REX 必须在 mandatory prefix 之后
+            self.emit(&[pfx]);
+            if xmm >= 8 {
+                self.emit(&[0x44]);
+            }
+            self.emit(&[0x0F, 0x10, 0x04 | ((xmm & 7) << 3), 0x24]);
+            self.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp,16
             return;
         }
         self.emit_global_float_load_to_xmm(xmm, name, ty);
@@ -677,26 +535,28 @@ impl Codegen {
             src_ty
         };
         debug_assert!(self.float_in_st0(effective_dst));
-        self.emit_insn(&Insn::sub_rsp_imm(16)); // sub rsp,16
-        let swidth = if matches!(effective_src, Type::Float) {
-            crate::codegen::x86_64::opcode::SimdWidth::SS
+        self.emit(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp,16
+        let pfx: u8 = if matches!(effective_src, Type::Float) {
+            0xF3
         } else {
-            crate::codegen::x86_64::opcode::SimdWidth::SD
+            0xF2
         };
-        // movss/movsd [rsp], xmm via typed constructor.
-        self.emit_insn(&Insn::simd_mov_mem_base(true, swidth, xmm, 4, 0));
+        // REX 必须在 mandatory prefix 之后
+        self.emit(&[pfx]);
+        if xmm >= 8 {
+            self.emit(&[0x44]);
+        }
+        self.emit(&[0x0F, 0x11, 0x04 | ((xmm & 7) << 3), 0x24]); // mov [rsp],xmm
         self.emit_x87_fld_at(4, 0, effective_src); // fld [rsp]
         let (opcode, modrm) = match effective_dst {
             Type::Float => (0xD9u8, 0x1Du8),
             Type::LongDouble => (0xDBu8, 0x3Du8),
             _ => (0xDDu8, 0x1Du8),
         };
-        let resolved = self.resolve_global_key(name).to_string();
-        self.emit_global_seg(&resolved);
-        // 同上：先发射再按 `pos()-4` 取 disp32。
-        self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0])); // fstp [rip+x]
-        self.push_global_float_rel(self.pos() - 4, name);
-        self.emit_insn(&Insn::add_rsp_imm(16)); // add rsp,16
+        let dp = self.pos() + 2;
+        self.emit(&[opcode, modrm, 0, 0, 0, 0]); // fstp [rip+x]
+        self.push_global_float_rel(dp, name);
+        self.emit(&[0x48, 0x83, 0xC4, 0x10]); // add rsp,16
     }
 
     pub(crate) fn emit_ident_base_addr(&mut self, name: &str, arr_ty: &Type, dst: u8) {
@@ -715,35 +575,13 @@ impl Codegen {
             self.load_stack(dst, self.static_chain_offset);
             for &ioff in &intermediates {
                 if Self::fits_disp32(ioff) {
-                    // mov dst,[dst+ioff] via typed constructor
-                    // (self-relative load, base==dst, disp32).
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        dst,
-                        dst,
-                        ioff as i32,
-                    ));
+                    let rex = 0x48u8 | if dst >= 8 { 0x05u8 } else { 0 };
+                    let modrm = 0x83 | ((dst & 7) << 3);
+                    self.emit(&[rex, 0x8B, modrm]);
+                    self.emit(&(ioff as i32).to_le_bytes());
                 } else {
                     self.mov_imm(10, ioff as i128);
-                    // lea r11, [r11+r10] — typed Lea SIB.
-                    let insn = Insn::new(
-                        X86_64Opcode::Lea {
-                            dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
-                            mem: MemOperand {
-                                disp: 0,
-                                base: Some(11),
-                                index: Some((10, 1)),
-                                seg: None,
-                            },
-                            rip_relative: false,
-                        },
-                        &[],
-                    );
-                    if !self.emit_insn(&insn) {
-                        self.emit_insn(&Insn::raw_bytes(&[0x4F, 0x8D, 0x1C, 0xD3]));
-                        // 兜底
-                    }
+                    self.emit(&[0x4D, 0x8D, 0x1C, 0xD3]);
                 }
             }
             if Self::type_has_vla(arr_ty) {
@@ -753,50 +591,24 @@ impl Codegen {
                 // 原 bug 用 0x03 (mod=00, rm=rbx) 导致 mov (%rbx), dst +
                 // 垃圾字节被后续指令流误解析 → SIGILL.
                 if Self::fits_disp32(parent_off) {
-                    // mov dst,[dst+parent_off] via typed constructor
-                    // (self-relative load, mod=10 disp32).
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        dst,
-                        dst,
-                        parent_off as i32,
-                    ));
+                    let rex = 0x48 | if dst >= 8 { 0x04 } else { 0 };
+                    let modrm = 0x80 | ((dst & 7) << 3) | (dst & 7);
+                    self.emit(&[rex, 0x8B, modrm]);
+                    self.emit(&(parent_off as i32).to_le_bytes());
                 } else {
                     self.mov_imm(10, parent_off as i128);
-                    // lea dst, [dst + r10] via typed Lea SIB.
-                    // REX.WXB=0x4F, modrm=0x1C, sib=0xD0|(dst&7) (index=r10, base=dst).
-                    let insn = Insn::new(
-                        X86_64Opcode::Lea {
-                            dst: Operand::Reg(dst, crate::codegen::shared::asm_operand::Width::B64),
-                            mem: MemOperand {
-                                disp: 0,
-                                base: Some(dst),
-                                index: Some((10, 1)),
-                                seg: None,
-                            },
-                            rip_relative: false,
-                        },
-                        &[],
-                    );
-                    if !self.emit_insn(&insn) {
-                        self.emit_insn(&Insn::raw_bytes(&[0x4D, 0x8D, 0x1C, 0xD0 | (dst & 7)]));
-                        // 兜底
-                    }
-                    // mov dst, [dst] via typed MovRm (mod=00, no disp).
-                    // 与原手写 [rex, 0x8B, (dst&7)] 逐字节等价.
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        dst,
-                        dst,
-                        0,
-                    ));
+                    // lea dst, [dst + r10]
+                    self.emit(&[0x4D, 0x8D, 0x1C, 0xD0 | (dst & 7)]);
+                    // mov dst, [dst]
+                    let rex = 0x48 | if dst >= 8 { 0x04 } else { 0 };
+                    self.emit(&[rex, 0x8B, (dst & 7)]);
                 }
             } else {
                 // 普通数组/向量: 起源帧 + parent_off 即数据地址
                 if parent_off != 0 {
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off));
+                    let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
+                    self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
+                    self.emit(&(parent_off as i32).to_le_bytes());
                 }
             }
             return;
@@ -828,10 +640,9 @@ impl Codegen {
                 // 全局指针/标量: 加载值
                 self.emit_global_load(dst, &resolved_key);
             } else {
-                // 局部变量: 从家读取（物理寄存器家 / spill 槽 / 栈槽三态统一由
-                // `mov_from_stack` 按名字翻译；裸 `load_stack(var_offset)` 只认识栈槽，
-                // 绑了寄存器的指针会在下标基址处读到从未写入的帧槽）。
-                self.mov_from_stack(dst, name);
+                // 局部变量: 从栈加载
+                let off = self.var_offset(name);
+                self.load_stack(dst, off);
             }
         }
     }
@@ -843,19 +654,11 @@ impl Codegen {
         {
             if let Some(slot) = self.vm_size_slot(elem_ty) {
                 self.emit_mov_mem_r13(2, slot);
-                self.emit_insn(&Insn::imul_rm_reg(
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    1,
-                    2, // rcx, rdx
-                ));
+                self.emit(&[0x48, 0x0F, 0xAF, 0xCA]); // imul rcx, rdx
             } else {
                 self.gen_sizeof_runtime(elem_ty, 11);
-                // imul rcx, r11
-                self.emit_insn(&Insn::imul_rm_reg(
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    1,
-                    11, // rcx, r11
-                ));
+                // imul rcx, r11: REX.W+B (r11 作 r/m), modrm reg=rcx
+                self.emit(&[0x49, 0x0F, 0xAF, 0xCB]);
             }
             return;
         }
@@ -865,14 +668,10 @@ impl Codegen {
         if let Some(slot) = self.vla_runtime_stride_slot(arr, elem_ty) {
             // mov rdx, [r13+slot]; imul rcx, rdx
             self.emit_mov_mem_r13(2, slot);
-            self.emit_insn(&Insn::imul_rm_reg(
-                crate::codegen::shared::asm_operand::Width::B64,
-                1,
-                2, // rcx, rdx
-            ));
+            self.emit(&[0x48, 0x0F, 0xAF, 0xCA]);
         } else {
-            // imul rcx, rcx, imm32 via typed constructor.
-            self.emit_insn(&Insn::imul_rm_reg_imm32_b64(1, es));
+            self.emit(&[0x48, 0x69, 0xC9]); // imul rcx, rcx, imm32
+            self.emit(&es.to_le_bytes());
         }
     }
     pub(crate) fn emit_load_global_indexed(
@@ -883,51 +682,19 @@ impl Codegen {
         elem_size: u8,
         elem_ty: &Type,
     ) {
-        // 符号本体带段限定（`__seg_gs int arr[4];` 的 `arr[i]`）：前缀只能贴在**真正做
-        // 内存访问**的那一笔上（上面的 LEA 不算访问，贴了是空操作）。本函数是「全局数组
-        // 下标」这一族的单一入口，所以在此处统一处理，而不是回到各个调用点分支。
-        let seg = self.global_seg_prefix(global);
-        // 基址号：这张表要是已经被本函数常驻进 `%rbp`，那条 lea 就不必再发，
-        // 下面每一笔变址访问的基座跟着换成 5。其余情形（没常驻、或常驻的是另一张表）逐字节
-        // 维持原形状：`lea` 进 `%r11`（帧寻址 scratch）+ 以 11 为基的变址访问。
-        let hoisted_base = self.disptab_base_reg_sym.as_deref() == Some(global);
-        let base: u8 = if hoisted_base { 5 } else { 11 };
-        // 报障用（`DCC_DUMP_JT=1`，只读一次 env）：这一条是「全局数组下标」族的单一入口，
-        // 基址号选 5 还是 11 全看这个比较；把它和站点自己的符号一起打出来。
-        if Self::dump_jt_enabled() {
-            eprintln!(
-                "JT-LOAD| fn={} global={} hoisted={:?} base={} lea={}",
-                self.current_func_name, global, self.disptab_base_reg_sym, base, !hoisted_base
-            );
-        }
+        let scale = match elem_size {
+            2 => 1u8,
+            4 => 2,
+            8 => 3,
+            _ => 0,
+        };
         // lea r11, [rip + disp32] (RIP-relative, 链接时修补 PC 相对位移)
-        // typed Lea RIP-relative (encoder 字节: 4C 8D 1D disp32).
-        // 参考 emit_global_addr (instructions.rs:1380) 的做法: 必须在此显式挂 gas_text,
-        // 否则反汇编回填会用 op.render() 兜底, 而 render() 在 rip_relative=true && disp=0
-        // 时只输出 "leaq 0, %r11", 丢失用户原文里的 `idx(%rip)` 符号引用.
-        if !hoisted_base {
-            let lea_pos = self.pos();
-            let mut lea_insn = Insn::new(
-                crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
-                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                        11,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                    ),
-                    mem: crate::codegen::x86_64::opcode::MemOperand {
-                        disp: 0,
-                        base: None,
-                        index: None,
-                        seg: None,
-                    },
-                    rip_relative: true,
-                },
-                &[],
-            );
-            lea_insn.gas_text = Some(format!("lea {global}(%rip), %r11"));
-            self.emit_insn(&lea_insn);
-            self.pending_data_rels
-                .push((lea_pos + 3, global.to_string()));
-        }
+        let lea_pos = self.pos();
+        self.emit(&[0x4C, 0x8D, 0x1D, 0, 0, 0, 0]);
+        self.pending_data_rels
+            .push((lea_pos + 3, global.to_string()));
+        let sib = (scale << 6) | ((idx_reg & 7) << 3) | 3; // base=r11 (REX.B)
+        let modrm = 0x04; // mod=00, rm=100 (SIB), reg 字段在下方按目标寄存器填充
         let is_float = matches!(elem_ty, Type::Float);
         let is_double = matches!(elem_ty, Type::Double | Type::LongDouble);
         if matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble)
@@ -936,548 +703,171 @@ impl Codegen {
             // long double（及 -mno-sse 下的全部浮点）：`fld tbyte [r11 + idx*scale]`。
             // 旧写法对 LongDouble 发 movsd，只拿到低 8 字节。
             // 16 字节元素无法用 SIB scale 表达（最大 8），先把索引乘成字节偏移。
-            use crate::codegen::x86_64::opcode::X87Op;
-            let x87_op = match elem_ty {
-                Type::Float => X87Op::FldMem { width: 4 },
-                Type::LongDouble => X87Op::FldMem { width: 10 },
-                _ => X87Op::FldMem { width: 8 },
+            let (opcode, rf) = match elem_ty {
+                Type::Float => (0xD9u8, 0u8),
+                Type::LongDouble => (0xDBu8, 5u8),
+                _ => (0xDDu8, 0u8),
             };
-            let sib_scale: u8 = if elem_size == 16 {
-                // imul idx, idx, 16 via typed imul_rm_reg_imm32_b64.
-                self.emit_insn(&Insn::imul_rm_reg_imm32_b64(idx_reg, 16));
-                1 // 已经 imul 过, 这里 scale=1 (字节偏移)
+            let (scale2, sib2) = if elem_size == 16 {
+                // imul idx, idx, 16
+                let rex_i = 0x48u8 | if idx_reg >= 8 { 0x01 } else { 0 };
+                self.emit(&[rex_i, 0x69, 0xC0 | ((idx_reg & 7) << 3) | (idx_reg & 7)]);
+                self.emit(&16i32.to_le_bytes());
+                (0u8, (0u8 << 6) | ((idx_reg & 7) << 3) | 3)
             } else {
-                // 与上面 scale (log2) 对应: 2->2, 4->4, 8->8, else->1.
-                match elem_size {
-                    2 => 2,
-                    4 => 4,
-                    8 => 8,
-                    _ => 1,
-                }
+                (scale, sib)
             };
-            self.emit_seg(seg);
-            self.emit_insn(&Insn::x87_mem_sib(x87_op, base, idx_reg, sib_scale))
-                .expect("typed-opcode: x87_mem_sib");
+            let _ = scale2;
+            let mut rex = 0x41u8; // REX.B: SIB base=r11
+            if idx_reg >= 8 {
+                rex |= 0x02; // REX.X
+            }
+            self.emit(&[rex, opcode, 0x04 | ((rf & 7) << 3), sib2]);
         } else if is_float {
-            // movss xmm0, [r11 + idx*scale] via typed simd_mov_mem_base_sib.
-            // elem_size_to_sib_scale: 2->2,4->4,8->8,else->1 (与上面 sib_scale 一致).
-            let sib_scale: u8 = match elem_size {
-                2 => 2,
-                4 => 4,
-                8 => 8,
-                _ => 1,
-            };
-            self.emit_seg(seg);
-            self.emit_insn(&Insn::simd_mov_mem_base_sib(
-                false,
-                crate::codegen::x86_64::opcode::SimdWidth::SS,
-                0,
-                base,
-                idx_reg,
-                sib_scale,
-            ))
-            .expect("typed-opcode: simd_mov_mem_base_sib");
+            let xmm = 0u8; // 浮点表达式结果约定在 xmm0
+            let mut rex = 0x41u8; // REX.B: SIB base=r11 (REX 前缀必须 0x40-0x4F)
+            if xmm >= 8 {
+                rex |= 0x04;
+            }
+            if idx_reg >= 8 {
+                rex |= 0x02;
+            }
+            let mut ins = Vec::new();
+            // 前缀顺序: F3 (legacy) 必须在 REX 之前, 否则 REX 字节被当成指令
+            ins.push(0xF3);
+            if rex != 0 {
+                ins.push(rex);
+            }
+            ins.extend_from_slice(&[0x0F, 0x10, modrm | ((xmm & 7) << 3), sib]);
+            self.emit(&ins);
         } else if is_double {
-            // movsd xmm0, [r11 + idx*scale] via typed simd_mov_mem_base_sib.
-            let sib_scale: u8 = match elem_size {
-                2 => 2,
-                4 => 4,
-                8 => 8,
-                _ => 1,
-            };
-            self.emit_seg(seg);
-            self.emit_insn(&Insn::simd_mov_mem_base_sib(
-                false,
-                crate::codegen::x86_64::opcode::SimdWidth::SD,
-                0,
-                base,
-                idx_reg,
-                sib_scale,
-            ))
-            .expect("typed-opcode: simd_mov_mem_base_sib");
+            let xmm = 0u8;
+            let mut rex = 0x41u8; // REX.B: SIB base=r11 (REX 前缀必须 0x40-0x4F)
+            if xmm >= 8 {
+                rex |= 0x04;
+            }
+            if idx_reg >= 8 {
+                rex |= 0x02;
+            }
+            let mut ins = Vec::new();
+            // 前缀顺序: F2 (legacy) 必须在 REX 之前, 否则 REX 字节被当成指令
+            ins.push(0xF2);
+            if rex != 0 {
+                ins.push(rex);
+            }
+            ins.extend_from_slice(&[0x0F, 0x10, modrm | ((xmm & 7) << 3), sib]);
+            self.emit(&ins);
         } else {
             // 按 elem_size 和符号性选加载指令:
             // signed: movsbq/movswq/movsxd (符号扩展)
             // unsigned: movzbq/movzwq/mov (零扩展)
-            // 收敛到 typed mov_ext_mem_sib / mov_rm_mem_sib.
-            // base=r11(11), index=idx_reg, scale = elem_size (真实乘数 1/2/4/8).
-            // elem_size==16 时上面已经 imul idx,idx,16, 这里用 scale=1 (字节偏移).
-            use crate::codegen::shared::asm_operand::Width::*;
             let is_signed = Self::is_signed_int(elem_ty);
-            let sib_scale: u8 = match elem_size {
-                2 => 2,
-                4 => 4,
-                8 => 8,
-                _ => 1,
-            };
-            self.emit_seg(seg);
-            match (is_signed, elem_size) {
-                (true, 1) => {
-                    self.emit_insn(&Insn::mov_ext_mem_sib(
-                        true, B8, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_ext_mem_sib");
-                },
-                (true, 2) => {
-                    self.emit_insn(&Insn::mov_ext_mem_sib(
-                        true, B16, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_ext_mem_sib");
-                },
-                (true, 4) => {
-                    self.emit_insn(&Insn::mov_ext_mem_sib(
-                        true, B32, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_ext_mem_sib");
-                },
-                (true, _) => {
-                    self.emit_insn(&Insn::mov_rm_mem_sib(
-                        true, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_rm_mem_sib");
-                },
-                (false, 1) => {
-                    self.emit_insn(&Insn::mov_ext_mem_sib(
-                        false, B8, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_ext_mem_sib");
-                },
-                (false, 2) => {
-                    self.emit_insn(&Insn::mov_ext_mem_sib(
-                        false, B16, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_ext_mem_sib");
-                },
-                (false, 8) => {
-                    self.emit_insn(&Insn::mov_rm_mem_sib(
-                        true, B64, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_rm_mem_sib");
-                },
-                (false, _) => {
-                    self.emit_insn(&Insn::mov_rm_mem_sib(
-                        true, B32, dst_gp, base, idx_reg, sib_scale,
-                    ))
-                    .expect("typed-opcode: mov_rm_mem_sib");
-                },
+            let mut rex = 0x48u8 | 0x01; // REX.W + REX.B (SIB base=r11)
+            if dst_gp >= 8 {
+                rex |= 0x04; // REX.R
+            }
+            if idx_reg >= 8 {
+                rex |= 0x02; // REX.X
+            }
+            if is_signed {
+                // 符号扩展加载: 保留 REX.W
+                match elem_size {
+                    1 => self.emit(&[rex, 0x0F, 0xBE, modrm | ((dst_gp & 7) << 3), sib]), // movsbq
+                    2 => self.emit(&[rex, 0x0F, 0xBF, modrm | ((dst_gp & 7) << 3), sib]), // movswq
+                    4 => self.emit(&[rex, 0x63, modrm | ((dst_gp & 7) << 3), sib]),       // movsxd
+                    _ => self.emit(&[rex, 0x8B, modrm | ((dst_gp & 7) << 3), sib]), // mov 64-bit
+                }
+            } else {
+                // 零扩展加载: 去掉 REX.W
+                if elem_size != 8 {
+                    rex &= !0x08;
+                }
+                match elem_size {
+                    1 => self.emit(&[rex, 0x0F, 0xB6, modrm | ((dst_gp & 7) << 3), sib]), // movzbq
+                    2 => self.emit(&[rex, 0x0F, 0xB7, modrm | ((dst_gp & 7) << 3), sib]), // movzwq
+                    _ => self.emit(&[rex, 0x8B, modrm | ((dst_gp & 7) << 3), sib]), // mov 32/64
+                }
             }
         }
     }
     pub(crate) fn emit_load_mem_typed_disp(&mut self, size: usize, ty: &Type, disp: i64) {
-        // 收敛到 typed 构造器. 基址恒为 rax (调用方约定);
-        // ModRM mod/disp 由 encode() 自动处理 (disp=0 → mod=00; disp8 → mod=01; disp32 → mod=10).
-        let disp_i32 = disp as i32;
+        let (modrm, has_disp) = if disp == 0 {
+            (0x00u8, false)
+        } else if (-128..=127).contains(&disp) {
+            (0x40u8, true)
+        } else {
+            (0x80u8, true)
+        };
         match ty {
             Type::Float | Type::Double | Type::LongDouble => {
                 // long double 走 `fld tbyte`（见 emit_load_scalar_float_at），
-                // 旧写法把 LongDouble 归入 movsd 分支依赖"高 8 字节为 0"的旧不变量。
+                // 旧写法把 LongDouble 归入 movsd 分支依赖“高 8 字节为 0”的旧不变量。
+                // `modrm` 已按 disp 选好 mod 且 reg 域为 0，x87 只需把 reg 域换 /0 /5。
                 if self.float_in_st0(ty) {
-                    let width: u8 = match ty {
-                        Type::Float => 4,
-                        Type::LongDouble => 10,
-                        _ => 8,
+                    let (opcode, rf) = match ty {
+                        Type::Float => (0xD9u8, 0u8),
+                        Type::LongDouble => (0xDBu8, 5u8),
+                        _ => (0xDDu8, 0u8),
                     };
-                    self.emit_insn(&Insn::x87_mem(
-                        crate::codegen::x86_64::opcode::X87Op::FldMem { width },
-                        0,
-                        disp_i32,
-                    ));
+                    self.emit(&[opcode, (rf << 3) | modrm]);
                 } else {
-                    let swidth = if matches!(ty, Type::Float) {
-                        crate::codegen::x86_64::opcode::SimdWidth::SS
-                    } else {
-                        crate::codegen::x86_64::opcode::SimdWidth::SD
-                    };
-                    // movss/movsd xmm0, [rax+disp]
-                    self.emit_insn(&Insn::simd_mov_mem_base(false, swidth, 0, 0, disp_i32));
+                    let pfx: u8 = if matches!(ty, Type::Float) { 0xF3 } else { 0xF2 };
+                    self.emit(&[pfx, 0x0F, 0x10, modrm]);
                 }
             },
             _ => {
-                let signed4 = Self::is_signed_int(ty);
-                if size < 8 && signed4 {
+                if size < 8 && Self::is_signed_int(ty) {
                     match size {
-                        1 => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                true,
-                                crate::codegen::shared::asm_operand::Width::B8,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
-                        },
-                        2 => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                true,
-                                crate::codegen::shared::asm_operand::Width::B16,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
-                        },
-                        _ => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                true,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
-                        },
+                        1 => self.emit(&[0x48, 0x0F, 0xBE, modrm]),
+                        2 => self.emit(&[0x48, 0x0F, 0xBF, modrm]),
+                        _ => self.emit(&[0x48, 0x63, modrm]),
                     }
                 } else {
                     match size {
-                        1 => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B8,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
-                        },
-                        2 => {
-                            self.emit_insn(&Insn::mov_ext_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B16,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                0,
-                                disp_i32,
-                            ))
-                            .expect("typed-opcode: mov_ext_mem");
-                        },
-                        _ => {
-                            // 4 字节: B32 load (无 REX.W); 8 字节: B64 load.
-                            let w = if size == 4 {
-                                crate::codegen::shared::asm_operand::Width::B32
-                            } else {
-                                crate::codegen::shared::asm_operand::Width::B64
-                            };
-                            self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 0, disp_i32));
-                        },
+                        1 => self.emit(&[0x48, 0x0F, 0xB6, modrm]),
+                        2 => self.emit(&[0x48, 0x0F, 0xB7, modrm]),
+                        4 => self.emit(&[0x8B, modrm]),
+                        _ => self.emit(&[0x48, 0x8B, modrm]),
                     }
                 }
             },
+        }
+        if has_disp {
+            if (-128..=127).contains(&disp) {
+                self.emit(&[disp as u8]);
+            } else {
+                self.emit(&disp.to_le_bytes());
+            }
         }
     }
     pub(crate) fn emit_load_mem_typed_seg(&mut self, size: usize, ty: &Type, seg_prefix: u8) {
-        self.emit_insn(&Insn::seg_prefix(seg_prefix));
+        self.emit(&[seg_prefix]);
         self.emit_load_mem_typed(size, ty);
     }
-    /// 段限定（`__seg_gs`/`__seg_fs`）目标上的聚合拷贝：`rsi` = 源，`rdi` = 目标。
-    ///
-    /// 为什么不能沿用 `rep movsb`：64 位模式下字符串指令的段前缀被 CPU 忽略，
-    /// 所以上面挂一枚 `65` 的 `rep movsb` **等于写到非段内存** —— 不报错、不改字节，
-    /// 只是写错地方（旧实现把前缀发在 `cld` 前面，连“给 movsb 用”都说不上）。
-    /// gcc 同一形状发的是带前缀的普通存取（`movaps %xmm0,%gs:(%rdi)` 等）。
-    ///
-    /// 这里按 8/4/2/1 字节展开搬运，**每一笔落点单独带前缀**（前缀只作用下一条指令）。
-    /// 尺寸是编译期常量（VLA + 段限定的聚合不在本路径：上面 `size()` 对 VLA 不可信）。
-    pub(crate) fn copy_agg_to_seg(&mut self, size: usize, seg: u8) {
-        // rax 在本路径上是存活值（聚合赋值的地址/值约定），当暂存器用前先压后复。
-        self.emit_insn(&Insn::new(
-            crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
-                op: crate::codegen::x86_64::opcode::StackOp::Push,
-                width: crate::codegen::shared::asm_operand::Width::B64,
-                dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                    0,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                ),
-            },
-            &[],
-        )); // push rax
-            // 一笔「读 [rsi+off] 的 w 字节」：rax 作暂存（源侧是通用地址空间，不需前缀）
-            // 收敛到 typed mov_rm_mem (base=rsi=6, reg=rax=0).
-        macro_rules! load_at {
-            ($w:expr, $off:expr) => {{
-                let off_i32: i32 = $off as i32;
-                match $w {
-                    8 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            true,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                            0,
-                            6,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    4 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            true,
-                            crate::codegen::shared::asm_operand::Width::B32,
-                            0,
-                            6,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    2 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            true,
-                            crate::codegen::shared::asm_operand::Width::B16,
-                            0,
-                            6,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    _ => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            true,
-                            crate::codegen::shared::asm_operand::Width::B8,
-                            0,
-                            6,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                }
-            }};
+    pub(crate) fn emit_rsp_modrm_disp(&mut self, reg_field: u8, off: i64) {
+        if off == 0 {
+            self.emit(&[0x04 | ((reg_field & 7) << 3), 0x24]);
+        } else if Self::fits_disp8(off) {
+            self.emit(&[0x44 | ((reg_field & 7) << 3), 0x24, off as i8 as u8]);
+        } else {
+            self.emit(&[0x84 | ((reg_field & 7) << 3), 0x24]);
+            self.emit(&(off as i32).to_le_bytes());
         }
-        // 一笔「写 al/rax 到 seg:[rdi+off]」—— 前缀逐笔发，不共享
-        macro_rules! store_at {
-            ($w:expr, $off:expr) => {{
-                let off_i32: i32 = $off as i32;
-                self.emit_insn(&Insn::seg_prefix(seg));
-                match $w {
-                    8 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            false,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                            0,
-                            7,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    4 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            false,
-                            crate::codegen::shared::asm_operand::Width::B32,
-                            0,
-                            7,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    2 => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            false,
-                            crate::codegen::shared::asm_operand::Width::B16,
-                            0,
-                            7,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                    _ => {
-                        self.emit_insn(&Insn::mov_rm_mem(
-                            false,
-                            crate::codegen::shared::asm_operand::Width::B8,
-                            0,
-                            7,
-                            off_i32,
-                        ))
-                        .expect("typed-opcode: mov_rm_mem");
-                    },
-                }
-            }};
-        }
-        let mut off = 0usize;
-        while size - off >= 8 {
-            load_at!(8, off);
-            store_at!(8, off);
-            off += 8;
-        }
-        for w in [4usize, 2, 1] {
-            if size - off >= w {
-                load_at!(w, off);
-                store_at!(w, off);
-                off += w;
-            }
-        }
-        self.emit_insn(&Insn::new(
-            crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
-                op: crate::codegen::x86_64::opcode::StackOp::Pop,
-                width: crate::codegen::shared::asm_operand::Width::B64,
-                dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                    0,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                ),
-            },
-            &[],
-        )); // pop rax
-    }
-    /// 尺寸只有运行期才能定（VLA 聚合）且目标带段时的逐字节搬运：
-    /// `rsi` = 源、`rdi` = 目标、`rcx` = 己计好的字节数（与 `rep movsb` 同一约定）。
-    /// 循环体定长，所以 `jnz` 的反向位移是编译期常量：不能拿运行期长度算。
-    pub(crate) fn copy_bytes_to_seg_runtime(&mut self, seg: u8) {
-        // 位移算术（循环体定长 16 字节）：
-        //   0: 48 85 C9  test rcx,rcx
-        //   3: 74 10     jz   +16  （跳到 jnz 之后，即 21）
-        //   5: 8A 06     mov  al,[rsi]
-        //   7: <seg> 88 07  mov  seg:[rdi],al
-        //  10: 48 FF C6  inc  rsi
-        //  13: 48 FF C7  inc  rdi
-        //  16: 48 FF C9  dec  rcx
-        //  19: 75 F0     jnz  -16  （回到 5）
-        // test rcx, rcx: alu_rm_reg_reg(B64, Test, dst=1, src=1)
-        self.emit_insn(&Insn::test_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 1, 1));
-        self.emit_insn(&Insn::short_jump_rel8(0x74, 0x10)); // jz +16
-                                                            // mov al, [rsi] (B8 load: 8A /r, no REX needed since al/rsi < 8)
-        self.emit_insn(&Insn::mov_rm_mem(
-            true,
-            crate::codegen::shared::asm_operand::Width::B8,
-            0,
-            6,
-            0,
-        ));
-        self.emit_insn(&Insn::seg_prefix(seg)); // seg prefix
-                                                // mov seg:[rdi], al (B8 store: 88 /r)
-        self.emit_insn(&Insn::mov_rm_mem(
-            false,
-            crate::codegen::shared::asm_operand::Width::B8,
-            0,
-            7,
-            0,
-        ));
-        // inc rsi/rdi + dec rcx via UnaryRm typed opcode.
-        self.emit_insn(&Insn::unary_rm_reg(
-            crate::codegen::x86_64::opcode::UnaryOp::Inc,
-            crate::codegen::shared::asm_operand::Width::B64,
-            6,
-        ));
-        self.emit_insn(&Insn::unary_rm_reg(
-            crate::codegen::x86_64::opcode::UnaryOp::Inc,
-            crate::codegen::shared::asm_operand::Width::B64,
-            7,
-        ));
-        self.emit_insn(&Insn::unary_rm_reg(
-            crate::codegen::x86_64::opcode::UnaryOp::Dec,
-            crate::codegen::shared::asm_operand::Width::B64,
-            1,
-        ));
-        self.emit_insn(&Insn::short_jump_rel8(0x75, -16)); // jnz -> 回到 mov al,[rsi]
     }
     pub(crate) fn emit_store_rsp0(&mut self, inner_sz: i64) {
         match inner_sz {
-            8 => {
-                self.emit_insn(&Insn::new(
-                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                        rip_relative: false,
-                        width: crate::codegen::shared::asm_operand::Width::B64,
-                        dst: crate::codegen::x86_64::opcode::Operand::Mem(
-                            crate::codegen::x86_64::opcode::MemOperand {
-                                disp: 0,
-                                base: Some(4),
-                                index: None,
-                                seg: None,
-                            },
-                        ),
-                        src: crate::codegen::x86_64::opcode::Operand::Reg(
-                            0,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                        ),
-                    },
-                    &[],
-                ))
-                .expect("typed-opcode: new");
-            },
-            4 => {
-                self.emit_insn(&Insn::new(
-                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                        rip_relative: false,
-                        width: crate::codegen::shared::asm_operand::Width::B32,
-                        dst: crate::codegen::x86_64::opcode::Operand::Mem(
-                            crate::codegen::x86_64::opcode::MemOperand {
-                                disp: 0,
-                                base: Some(4),
-                                index: None,
-                                seg: None,
-                            },
-                        ),
-                        src: crate::codegen::x86_64::opcode::Operand::Reg(
-                            0,
-                            crate::codegen::shared::asm_operand::Width::B32,
-                        ),
-                    },
-                    &[],
-                ))
-                .expect("typed-opcode: new");
-            },
-            2 => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B16,
-                    0,
-                    4,
-                    0,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
-            _ => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    4,
-                    0,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
+            8 => self.emit(&[0x48, 0x89, 0x04, 0x24]),
+            4 => self.emit(&[0x89, 0x04, 0x24]),
+            2 => self.emit(&[0x66, 0x89, 0x04, 0x24]),
+            _ => self.emit(&[0x88, 0x04, 0x24]),
         }
     }
     pub(crate) fn emit_store_rspi(&mut self, inner_sz: i64) {
         match inner_sz {
-            8 => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    0,
-                    4,
-                    inner_sz as i32,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
-            4 => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B32,
-                    0,
-                    4,
-                    inner_sz as i32,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
-            2 => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B16,
-                    0,
-                    4,
-                    inner_sz as i32,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
-            _ => {
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B8,
-                    0,
-                    4,
-                    inner_sz as i32,
-                ))
-                .expect("typed-opcode: mov_rm_mem");
-            },
+            8 => self.emit(&[0x48, 0x89, 0x44, 0x24, inner_sz as u8]),
+            4 => self.emit(&[0x89, 0x44, 0x24, inner_sz as u8]),
+            2 => self.emit(&[0x66, 0x89, 0x44, 0x24, inner_sz as u8]),
+            _ => self.emit(&[0x88, 0x44, 0x24, inner_sz as u8]),
         }
     }
     pub(crate) fn lookup_global_info(&self, source_name: &str) -> Option<&GlobalVar> {
@@ -1516,15 +906,11 @@ impl Codegen {
             MA::LoadScalar => {
                 // 从地址加载标量值
                 if dst != 0 {
-                    // 地址在 dst, 需要移到 rax 再加载（纯寄存器搬运，不走栈）
-                    self.mov(0, dst);
+                    // 地址在 dst, 需要移到 rax 再加载
+                    self.push(dst);
+                    self.pop(0); // rax = addr
                 }
                 let elem_ty = original_expr.ty();
-                // 基址是 `__seg_gs`/`__seg_fs` 指针时（`p[i]`、`q->a`、`a[i].f`）必须
-                // 带段前缀；判据单一入口见 [`Codegen::lvalue_seg_prefix`]。
-                if let Some(seg) = self.lvalue_seg_prefix(original_expr) {
-                    self.emit_insn(&Insn::seg_prefix(seg));
-                }
                 self.emit_load_mem_typed(elem_size, &elem_ty);
                 if dst != 0 && !self.is_scalar_float_channel_ty(&elem_ty) {
                     self.mov(dst, 0);
@@ -1536,112 +922,36 @@ impl Codegen {
                 if dst != 1 {
                     // 把地址移到 rcx
                     if dst == 0 {
-                        self.emit_insn(&Insn::new(
-                            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                                rip_relative: false,
-                                width: crate::codegen::shared::asm_operand::Width::B64,
-                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    1,
-                                    crate::codegen::shared::asm_operand::Width::B64,
-                                ),
-                                src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    0,
-                                    crate::codegen::shared::asm_operand::Width::B64,
-                                ),
-                            },
-                            &[],
-                        )); // mov rcx, rax
+                        self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax
                     } else {
-                        // 上面 `dst == 0` 那支已经老老实实发 `mov rcx, rax`：这里同形。
-                        self.mov(1, dst); // rcx = addr
+                        self.push(dst);
+                        self.pop(1); // rcx = addr
                     }
                 }
                 let elem_ty = original_expr.ty();
-                // 同 LoadScalar：地址已经算在 rcx，段限定基址必须让这一笔写入落在段里。
-                let seg = self.lvalue_seg_prefix(original_expr);
                 if self.is_scalar_float_channel_ty(&elem_ty) {
                     // 单一真源：值可能在 xmm0（f32/f64）或 st(0)（long double），
                     // 旧写法无条件 `movsd [rcx], xmm0` 会把陈旧 xmm0 写进
                     // long double 对象，并把真正的 80-bit 值漏在 x87 栈上。
-                    if let Some(seg) = seg {
-                        self.emit_insn(&Insn::seg_prefix(seg));
-                    }
                     self.emit_store_scalar_float_at(&elem_ty, &elem_ty, 1);
                 } else {
-                    if let Some(seg) = seg {
-                        self.emit_insn(&Insn::seg_prefix(seg));
-                    }
                     match elem_size {
-                        1 => {
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B8,
-                                0,
-                                1,
-                                0,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem");
-                        },
-                        2 => {
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B16,
-                                0,
-                                1,
-                                0,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem");
-                        },
-                        4 => {
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                                0,
-                                1,
-                                0,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem");
-                        },
-                        16 => {
-                            // __int128: rax = 低 64 位, rdx = 高 64 位
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                1,
-                                0,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem"); // mov %rax, (%rcx)
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                2,
-                                1,
-                                8,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem"); // mov %rdx, 8(%rcx)
-                        },
-                        _ => {
-                            self.emit_insn(&Insn::mov_rm_mem(
-                                false,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                                0,
-                                1,
-                                0,
-                            ))
-                            .expect("typed-opcode: mov_rm_mem");
-                        },
+                        1 => self.emit(&[0x88, 0x01]),
+                        2 => self.emit(&[0x66, 0x89, 0x01]),
+                        4 => self.emit(&[0x89, 0x01]),
+                        _ => self.emit(&[0x48, 0x89, 0x01]),
                     }
                 }
             },
             MA::ComplexLoad => {
                 // 复数加载: 地址在 dst, 加载到临时槽并返回地址
                 if dst != 0 {
-                    // 地址在 dst, 需要移到 rax（纯寄存器搬运，不走栈）
-                    self.mov(0, dst);
+                    // 地址在 dst, 需要移到 rax
+                    self.push(dst);
+                    self.pop(0); // rax = addr
                 }
                 let elem_ty = original_expr.ty();
-                let result_off = self.complex_result_off();
+                let result_off = -self.frame_size + 8;
                 if let Type::Complex(ref inner) = elem_ty {
                     let inner_sz = inner.base.size();
                     let pfx = if matches!(inner.base, Type::Float) {
@@ -1651,89 +961,32 @@ impl Codegen {
                     };
                     let base_off = result_off;
                     // 加载实部: [rax] → xmm0
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                6,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                        },
-                        &[],
-                    )); // mov rsi, rax
+                    self.emit(&[0x48, 0x89, 0xc6]); // mov rsi, rax
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            6,
-                            0,
-                        )); // movss xmm0, [rsi]
+                        self.emit(&[0xF3, 0x0F, 0x10, 0x06]); // movss xmm0, [rsi]
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            6,
-                            0,
-                        )); // movsd xmm0, [rsi]
+                        self.emit(&[0xF2, 0x0F, 0x10, 0x06]); // movsd xmm0, [rsi]
                     }
                     // 保存实部 → [r13 + base_off]
                     self.emit_lea_r13(7, base_off);
-                    self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], base_off);
+                    self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], base_off);
                     // 加载虚部: [rax + inner_sz] → xmm0
                     let inner_sz_i64 = inner_sz as i64;
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 0, inner_sz_i64)); // add rax, inner_sz
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                6,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                        },
-                        &[],
-                    )); // mov rsi, rax
+                    self.emit(&[0x48, 0x81, 0xc0, 0x00]); // add rax, inner_sz
+                    self.emit(&inner_sz_i64.to_le_bytes());
+                    self.emit(&[0x48, 0x89, 0xc6]); // mov rsi, rax
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            6,
-                            0,
-                        )); // movss xmm0, [rsi]
+                        self.emit(&[0xF3, 0x0F, 0x10, 0x06]); // movss xmm0, [rsi]
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            6,
-                            0,
-                        )); // movsd xmm0, [rsi]
+                        self.emit(&[0xF2, 0x0F, 0x10, 0x06]); // movsd xmm0, [rsi]
                     }
                     // 保存虚部 → [r13 + base_off + inner_sz]
                     self.emit_lea_r13(7, base_off + inner_sz_i64);
-                    self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], base_off + inner_sz_i64);
+                    self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], base_off + inner_sz_i64);
                     // 恢复 xmm0 到实部
                     self.emit_lea_r13(6, base_off);
-                    // movss/movsd xmm0, [r13+base_off] via typed constructor.
-                    let swidth = if matches!(inner.base, Type::Float) {
-                        crate::codegen::x86_64::opcode::SimdWidth::SS
-                    } else {
-                        crate::codegen::x86_64::opcode::SimdWidth::SD
-                    };
-                    self.emit_insn(&Insn::simd_mov_mem_base(false, swidth, 0, 13, base_off as i32));
-                    // 返回地址在 rax/dst
+                    self.emit(&[pfx, 0x49, 0x0F, 0x10, 0xf0]); // movss xmm0, [r13 + off]
+                                                               // 返回地址在 rax/dst
                     self.emit_lea_r13(0, base_off);
                     if dst != 0 {
                         self.mov(dst, 0);
@@ -1746,118 +999,45 @@ impl Codegen {
                 if dst != 1 {
                     // 把地址移到 rcx
                     if dst == 0 {
-                        self.emit_insn(&Insn::new(
-                            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                                rip_relative: false,
-                                width: crate::codegen::shared::asm_operand::Width::B64,
-                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    1,
-                                    crate::codegen::shared::asm_operand::Width::B64,
-                                ),
-                                src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                    0,
-                                    crate::codegen::shared::asm_operand::Width::B64,
-                                ),
-                            },
-                            &[],
-                        )); // mov rcx, rax
+                        self.emit(&[0x48, 0x89, 0xc1]); // mov rcx, rax
                     } else {
-                        self.mov(1, dst); // rcx = addr
+                        self.push(dst);
+                        self.pop(1); // rcx = addr
                     }
                 }
                 let elem_ty = original_expr.ty();
                 if let Type::Complex(ref inner) = elem_ty {
                     // rvalue 已经在 result_off 生成，直接拷贝
                     let inner_sz = inner.base.size();
-                    let result_off = self.complex_result_off();
+                    let result_off = -self.frame_size + 8;
                     self.emit_lea_r13(6, result_off); // rsi = source
                                                       // 存储实部: xmm0 → [rcx]
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                2,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                6,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                        },
-                        &[],
-                    )); // mov rdx, rsi
+                    self.emit(&[0x48, 0x89, 0xf2]); // mov rdx, rsi
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            2,
-                            0,
-                        )); // movss xmm0, [rdx]
+                        self.emit(&[0xF3, 0x0F, 0x10, 0x02]); // movss xmm0, [rdx]
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            2,
-                            0,
-                        )); // movsd xmm0, [rdx]
+                        self.emit(&[0xF2, 0x0F, 0x10, 0x02]); // movsd xmm0, [rdx]
                     }
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            true,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            1,
-                            0,
-                        )); // movss [rcx], xmm0
+                        self.emit(&[0xF3, 0x0F, 0x11, 0x01]); // movss [rcx], xmm0
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            true,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            1,
-                            0,
-                        )); // movsd [rcx], xmm0
+                        self.emit(&[0xF2, 0x0F, 0x11, 0x01]); // movsd [rcx], xmm0
                     }
                     // 存储虚部: [rdx + inner_sz] → [rcx + inner_sz]
                     let inner_sz_i64 = inner_sz as i64;
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 2, inner_sz_i64)); // add rdx, inner_sz
-                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, inner_sz_i64)); // add rcx, inner_sz
+                    self.emit(&[0x48, 0x81, 0xc2, 0x00]); // add rdx, inner_sz
+                    self.emit(&inner_sz_i64.to_le_bytes());
+                    self.emit(&[0x48, 0x81, 0xc1, 0x00]); // add rcx, inner_sz
+                    self.emit(&inner_sz_i64.to_le_bytes());
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            2,
-                            0,
-                        )); // movss xmm0, [rdx]
+                        self.emit(&[0xF3, 0x0F, 0x10, 0x02]); // movss xmm0, [rdx]
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            false,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            2,
-                            0,
-                        )); // movsd xmm0, [rdx]
+                        self.emit(&[0xF2, 0x0F, 0x10, 0x02]); // movsd xmm0, [rdx]
                     }
                     if matches!(inner.base, Type::Float) {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            true,
-                            crate::codegen::x86_64::opcode::SimdWidth::SS,
-                            0,
-                            1,
-                            0,
-                        )); // movss [rcx], xmm0
+                        self.emit(&[0xF3, 0x0F, 0x11, 0x01]); // movss [rcx], xmm0
                     } else {
-                        self.emit_insn(&Insn::simd_mov_mem_base(
-                            true,
-                            crate::codegen::x86_64::opcode::SimdWidth::SD,
-                            0,
-                            1,
-                            0,
-                        )); // movsd [rcx], xmm0
+                        self.emit(&[0xF2, 0x0F, 0x11, 0x01]); // movsd [rcx], xmm0
                     }
                 }
             },
@@ -1865,130 +1045,15 @@ impl Codegen {
 
         true
     }
-    /// 变量存取宽度口径的**唯一真源**：返回 `(字节数, 4 字节有符号?, 窄有符号枚举?, 是聚合?)`。
-    ///
-    /// 为什么要把这段计算抽出来而不是各写一遍：栈槽路径的宽度规则是专门修过的（窄写
-    /// 只写那么多字节、读时按符号性 `movsxd`/`movzx`），而 `register asm` 绑定路径原来是
-    /// 两次裸 64 位 `mov` —— 同一个变量在两条通路下给出两个值。实测
-    /// `register unsigned int v asm("rbx"); v = 0x100000001UL; unsigned long back = v;`
-    /// 在 -O0 读出 `back=4294967297`，而栈槽路径与 gcc 都是 `1`。
-    ///
-    /// 类型来源:`var_map`（局部变量，`pre_register_vars` 必然登记过）→ 绑定表里携带的
-    /// 声明类型（file-scope 的 `register asm` 变量在收集全局时被 `continue` 掉，既不在
-    /// `var_map` 也不在 `globals_raw`）→ 8 字节有符号回退。
-    fn var_access_shape(&self, name: &str) -> (usize, bool, bool, bool) {
-        let Some(t) = self
-            .var_map
-            .get(name)
-            .map(|(_, t)| t)
-            .or_else(|| self.homes.get(name).map(|(_, t)| t))
-        else {
-            return (8, true, false, false);
-        };
-        let s = t.size();
-        // 符号性: int / 默认枚举 / _Atomic(int) 视为 signed;
-        // C23 固定底层类型枚举按底层类型判定 (如 enum E : int),
-        // 否则负枚举值会被零扩展成巨大正数.
-        let signed = |ty: &Type| -> bool {
-            match ty {
-                Type::Int => true,
-                Type::Enum(_, _, None) => true,
-                Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
-                Type::Atomic(b) => match &b.base {
-                    Type::Int => true,
-                    Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
-                    _ => false,
-                },
-                _ => false,
-            }
-        };
-        // signed_narrow: 窄类型 (1/2 字节) 且 signed, 但调用方的
-        // gen_int_promote 不处理枚举 (ty.is_int() 不含 Enum),
-        // 需在此处补 movsx 符号扩展.
-        let sn = s < 4 && matches!(t, Type::Enum(_, _, Some(u)) if Self::is_signed_int(&u.base));
-        // For struct/union types, treat as unsigned to avoid
-        // sign-extension loads that truncate the value.
-        let is_struct = matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
-        (s, signed(t) && !is_struct, sn, is_struct)
-    }
-    /// 名字 → 家：**唯一的读入口**（取代「先查 `var_map` 再查 `homes`」
-    /// 这种在每个消费点各自定优先级的写法）。
-    ///
-    /// 双轨的害不在「有两条路」，而在**每个点自己决定谁优先**——/实测结论
-    /// 是「所有权判据一旦有两套，弱的那一套决定产物」。现在优先级只在本函数里定一次，
-    /// 消费点只能 `match` 到底（不留 `_ => {}`，新增变体会在这里编不过/立刻报内部错误）。
-    ///
-    /// 没有家的名字返回 `Stack(off)`，偏移由 `var_offset` 按今天的懒注册口径给出（同一
-    /// 个名字永远得到同一个偏移），所以这一步对产物没有任何改变；把偏移在发射前全部
-    /// 定完是「会长的那一段」（晚分配搬进解算阶段）的事。
-    pub(crate) fn home_for(&mut self, name: &str) -> crate::location::Location {
-        // 程序点级覆盖优先：在一个 call 序列的存/取窗口里，某个寄存器家的值
-        // 暂时只在内存里。读入口只有这一个，所以地址类消费点与存取两侧看到的是同一个
-        // 答案；把这条判定再抄到各消费点就是第六个现场推算位置的人。
-        if let Some(&loc) = self.home_overrides.get(name) {
-            return loc;
-        }
-        if let Some((loc, _)) = self.homes.get(name) {
-            return *loc;
-        }
-        let o = self.var_offset(name);
-        crate::location::Location::Stack(o)
-    }
-
-    /// 后端还没接线的家（`Imm`、非 GP 通道）。今天没有任何生产者会给出它们，所以这里
-    /// 既不 `unreachable!` 也不静默回退：**报内部错误并退回该名字的栈槽**，让「新增了
-    /// 没接线的家」在测试与产物上立刻可见（同 那族错的处理方式：宁可可见地失败）。
-    ///
-    /// `Spill` 不在这条路上：它是**已接线**的家，翻译只发生在
-    /// [`crate::codegen::x86_64::abi::layout::LayoutMap::spill_off`]（见 `Location::Spill` 上的
-    /// 单位约定：携带的是槽序号）。
-    fn unplumbed_home(&mut self, site: &str, loc: &crate::location::Location, name: &str) -> i64 {
-        self.report_internal_bug(
-            DIAG_UNPLUMBED_HOME,
-            format!("{} 读到尚未接线的家 {:?}（变量 '{}'）", site, loc, name),
-            "接多通道（XMM/x87）或常量家时必须同时更新本文件的消费点，不得让新家静默走回退",
-        );
-        self.var_offset(name)
-    }
-
-    /// 取地址类消费点（`AddrOf` / `MemberAddr` / `IndexAddr` 与地址计算）用的帧内偏移。
-    ///
-    /// 它走同一个 `home_for` 读入口，所以「先查 `var_map` 再查绑定表」的优先级在全后端
-    /// 只有 `home_for` 一处。名字如果带着**非栈**的家（住在寄存器里），就是「地址逸出的
-    /// 对象不得绑寄存器」那条判据漏了 —— 今天由 `register_binding_allowed` 与
-    /// `bindable_ty` 挡着，但「现在挡着」不等于「不可能」；而静默把 `&v` 指向一个
-    /// 从未写过的栈槽，正是 /已经实测过的那族错值。所以这里报内部错误，
-    /// 不拿 `debug_assert` 充数（release 构建里 debug_assert 不成立就仍是静默错值）。
-    pub(crate) fn stack_home_off(&mut self, name: &str) -> i64 {
-        match self.home_for(name) {
-            crate::location::Location::Stack(o) => o,
-            // spill 槽就是内存：取地址与变量槽同形（地址只在帧内有效，跳帧逸出由
-            // `register_binding_allowed`/`collect_addr_escaped` 挡在外面）。
-            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
-            other => self.unplumbed_home("取地址", &other, name),
-        }
-    }
-
     pub(crate) fn mov_from_stack(&mut self, reg: u8, name: &str) {
-        let (sz, signed4, signed_narrow, is_struct) = self.var_access_shape(name);
-        // 家只有一个读入口（`home_for`）；下面每个分支只回答「这个家怎么读」。
-        // 寄存器路的宽度口径与栈槽路同源：写入侧立的是规范形态（低位有效、高位为 0），
-        // 所以无符号与 8 字节就是普通 64 位搬运，有符号窄类型补 movsx/movsxd。
-        // 先取到一个局部再匹配：诊断臂需要把同一个家按引用递出去，而在 match 的 scrutinee
-        // 上再调一次 `home_for` 就是多一个读入口（旧代码正是这么写的）。
-        let home = self.home_for(name);
-        let off = match home {
-            crate::location::Location::Reg(r) => {
-                if r.bank == crate::location::RegBank::Gp {
-                    self.mov_reg_extend(reg, r.n, sz, signed4 || signed_narrow);
-                    return;
-                }
-                self.unplumbed_home("mov_from_stack", &home, name)
-            },
-            crate::location::Location::Stack(o) => o,
-            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
-            crate::location::Location::Imm(_) => self.unplumbed_home("mov_from_stack", &home, name),
-        };
+        // P1-5: register asm 变量直接从绑定寄存器加载
+        if let Some(&bound_reg) = self.reg_bindings.get(name) {
+            if reg != bound_reg {
+                self.mov(reg, bound_reg);
+            }
+            return;
+        }
+        let off = self.var_offset(name);
         // 按声明类型宽度加载. 槽可能被窄写污染 (如 *ip = v 只写 4 字节,
         // 高 4 字节是启动代码残留的栈垃圾), 恒用 64 位 load 会把未定义
         // 高位一起读入 (64 位比较/传参即出错).
@@ -1996,36 +1061,63 @@ impl Codegen {
         // (写 32 位寄存器自动清零高位); 1/2 字节用 movzx, 普通窄类型的
         // 符号语义由调用方的 gen_int_promote 处理, 窄有符号枚举在此处
         // 补 movsx (promote 不覆盖枚举); 8 字节维持 64 位 load.
+        let (sz, signed4, signed_narrow) = match self.var_map.get(name) {
+            Some((_, t)) => {
+                let s = t.size();
+                // 符号性: int / 默认枚举 / _Atomic(int) 视为 signed;
+                // C23 固定底层类型枚举按底层类型判定 (如 enum E : int),
+                // 否则负枚举值会被零扩展成巨大正数.
+                let signed = |ty: &Type| -> bool {
+                    match ty {
+                        Type::Int => true,
+                        Type::Enum(_, _, None) => true,
+                        Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
+                        Type::Atomic(b) => match &b.base {
+                            Type::Int => true,
+                            Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                };
+                // signed_narrow: 窄类型 (1/2 字节) 且 signed, 但调用方的
+                // gen_int_promote 不处理枚举 (ty.is_int() 不含 Enum),
+                // 需在此处补 movsx 符号扩展.
+                let sn =
+                    s < 4 && matches!(t, Type::Enum(_, _, Some(u)) if Self::is_signed_int(&u.base));
+                // For struct/union types, treat as unsigned to avoid
+                // sign-extension loads that truncate the value.
+                let is_struct = matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _));
+                (s, signed(t) && !is_struct, sn)
+            },
+            None => (8, true, false),
+        };
         // For struct/union types, always load 8 bytes to avoid truncation.
         // Structs may have sizes like 6 bytes, but we need to load the full
         // 8-byte register to preserve all fields.
-        if is_struct {
+        let is_struct_type = match self.var_map.get(name) {
+            Some((_, t)) => matches!(t, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)),
+            None => false,
+        };
+        if is_struct_type {
             self.load_stack(reg, off);
             return;
         }
         match sz {
             4 => {
-                // movsxd r64,[r13+off] / mov r32,[r13+off] via typed constructors.
-                // base=13 (r13) forces disp32 when off==0 (encode() 对 base==5 & !SIB 强制 mod=10),
-                // 与原手写 mod=01 disp8=0 / mod=10 disp32 分支等价; off 实际非零, 走 mod=01/10 自然路径.
-                let off_i32 = off as i32;
+                let rex_r = if reg >= 8 { 0x04 } else { 0 };
                 if signed4 {
-                    self.emit_insn(&Insn::mov_ext_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        reg,
-                        13,
-                        off_i32,
-                    ));
+                    // movsxd reg, dword [r13+off] (REX.W + 0x63 /r)
+                    self.emit(&[0x49 | rex_r, 0x63]);
                 } else {
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        reg,
-                        13,
-                        off_i32,
-                    ));
+                    // mov reg32, dword [r13+off] (无 REX.W: 高 32 位清零)
+                    self.emit(&[0x41 | rex_r, 0x8B]);
+                }
+                if off.abs() < 128 {
+                    self.emit(&[0x45 | ((reg & 7) << 3), off as i8 as u8]);
+                } else {
+                    self.emit(&[0x85 | ((reg & 7) << 3)]);
+                    self.emit(&(off as i32).to_le_bytes());
                 }
             },
             1 | 2 => {
@@ -2033,167 +1125,43 @@ impl Codegen {
                 if signed_narrow {
                     // movsx reg, reg_lowN: 窄有符号枚举 (C23 enum E : signed char/short)
                     // 零扩展读后符号扩展到 64 位 (调用方 promote 不覆盖枚举)
-                    // mov_ext(sign=true, from=B8/B16, to=B64, dst=reg, src=reg)
-                    let from = if sz == 1 {
-                        crate::codegen::shared::asm_operand::Width::B8
-                    } else {
-                        crate::codegen::shared::asm_operand::Width::B16
-                    };
-                    self.emit_insn(&Insn::mov_ext(
-                        true,
-                        from,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        reg,
-                        reg,
-                    ));
+                    let rex = 0x48 | if reg >= 8 { 0x44 } else { 0 };
+                    let op = if sz == 1 { 0xBE } else { 0xBF };
+                    self.emit(&[rex, 0x0F, op, 0xC0 | ((reg & 7) << 3) | (reg & 7)]);
                 }
             },
             _ => self.load_stack(reg, off),
         }
     }
-    /// 名字是否是 `_Bool` 对象（含 `_Atomic(_Bool)`）。
-    ///
-    /// store 侧必须问这个：C11 6.3.1.2p1 要求任何标量存入 `_Bool` 对象时先归
-    /// 一化为 0/1，而 `_Bool` 只占 1 字节 —— 「按宽度截断」在 `movzbq` 上看
-    /// 像同一个转换，实际把 0x200 存成 0（内核停点）。
-    fn var_is_bool(&self, name: &str) -> bool {
-        let t = self
-            .var_map
-            .get(name)
-            .map(|(_, t)| t)
-            .or_else(|| self.homes.get(name).map(|(_, t)| t));
-        match t {
-            Some(Type::Bool) => true,
-            Some(Type::Atomic(b)) => matches!(&b.base, Type::Bool),
-            _ => false,
-        }
-    }
     pub(crate) fn mov_to_stack(&mut self, reg: u8, name: &str) {
-        // `_Bool` 目标的 store 先归一化（C11 6.3.1.2p1）。具名变量的**所有**
-        // store 都经过这里：声明初始化（stmt.rs / functions.rs 两处）、普通赋值、
-        // ++/--、opmap 路径 —— 逐个站点补必然漏，而漏掉的那条通道就是
-        // 内核停点（`bool b = 0x200;` 的初值原先连截断都没有）。
-        if self.var_is_bool(name) {
-            self.emit_normalize_bool(reg);
+        // P1-5: register asm 变量直接存入绑定寄存器
+        if let Some(&bound_reg) = self.reg_bindings.get(name) {
+            if reg != bound_reg {
+                self.mov(bound_reg, reg);
+            }
+            return;
         }
-        let (sz, _, _, _) = self.var_access_shape(name);
-        // 与读出侧共用同一个读入口；按声明宽度截断成规范形态与下面栈槽路径的
-        // 「按宽度 store」同口径（缺陷与实测见 `var_access_shape`）。
-        let home = self.home_for(name);
-        let off = match home {
-            crate::location::Location::Reg(r) => {
-                if r.bank == crate::location::RegBank::Gp {
-                    self.mov_reg_truncate(r.n, reg, sz);
-                    return;
-                }
-                self.unplumbed_home("mov_to_stack", &home, name)
-            },
-            crate::location::Location::Stack(o) => o,
-            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
-            crate::location::Location::Imm(_) => self.unplumbed_home("mov_to_stack", &home, name),
-        };
+        let off = self.var_offset(name);
         // 按变量声明类型宽度存储, 避免 64 位 store 把高位垃圾
         // 写入小类型变量的栈槽 (后续 idiv 等指令加载时会读
         // 到错误的高位). 例如 `signed int xx = ulong_x` 必须只
         // 写 4 字节, 使 movsxd 加载时能正确符号扩展.
+        let sz = self.var_map.get(name).map(|(_, t)| t.size()).unwrap_or(8);
         match sz {
             1 | 2 | 4 => self.emit_store(reg, off, sz),
             _ => self.store_stack(reg, off),
         }
     }
-    /// `__int128`/`unsigned __int128` 值的**唯一落槽入口**（三个声明发射点共用：
-    /// `emit/stmt.rs::gen_block_item`、`emit/functions.rs` 顶层声明、
-    /// `emit/expr/dispatch.rs` 的 `Expr::StmtExpr` 臂）。
-    ///
-    /// 值通道是 `rdx:rax`（低半 rax、高半 rdx），而 `store_stack` 一次只写 8 字节，
-    /// 所以 16 字节对象必须写两次。漏掉高半不是「高半保持旧值」而是**读到栈残值**：
-    /// 循环里的 `__int128 v = va_arg(...)` 之后再 `v >> 64` 会读到上一轮的字节，
-    /// 内联展开出的 `({ __int128 k = (__int128)0; switch (k) … })` 则让选择子
-    /// 永远不匹配任何 case（第五形状 /的`switch_dispatch_shapes.c`）。
-    ///
-    /// `extend_narrow`：源不是 128 位时，是否先把 rdx 归一再整存。
-    ///   * `true`  —— 窄整型源按有无符号零/符号扩展（与顶层声明的口径一致）；
-    ///     浮点源仍然只落低半（float→int128 的转换通道只备 rax，rdx 无定义）。
-    ///   * `false` —— 历史口径：只落低半（`gen_block_item` 的历史行为，
-    ///     逐字节 A/B 认的就是它；语义插入的 `Cast` 已经让绝大多数初始化器变成
-    ///     128 位源，所以这条兜底只覆盖没有插入转换的形态）。
-    pub(crate) fn store_int128_value(&mut self, name: &str, init_ty: &Type, extend_narrow: bool) {
-        if !matches!(init_ty, Type::Int128 | Type::UInt128) {
-            if !extend_narrow || !Self::is_integer_type(init_ty) {
-                // 只落低半：`mov_to_stack` 对 16 字节对象同样只写一个 8 字节 store。
-                self.mov_to_stack(0, name);
-                return;
-            }
-            // 窄整型源：高半由 rdx 归一得到。无符号源清零，有符号源 cqo（与顶层声明
-            // 那条路径逐指令一致，两处不再各写一份）。
-            let unsigned = matches!(
-                init_ty,
-                Type::Bool
-                    | Type::UChar
-                    | Type::UShort
-                    | Type::UInt
-                    | Type::ULong
-                    | Type::ULongLong
-            );
-            if unsigned {
-                let insn = Insn::new(
-                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
-                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
-                        width: crate::codegen::shared::asm_operand::Width::B64,
-                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                            2,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                        ),
-                        src: crate::codegen::x86_64::opcode::Operand::Reg(
-                            2,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                        ),
-                    },
-                    &[],
-                );
-                if !self.emit_insn(&insn) {
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
-                            op: crate::codegen::x86_64::opcode::AluOp::Xor,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                2,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                2,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                        },
-                        &[],
-                    ));
-                }
-            } else {
-                // cqo: rdx = rax 的符号扩展（有符号窄源的高半）。
-                self.emit_insn(&Insn::sign_extend_rax_to_rdx(
-                    crate::codegen::shared::asm_operand::Width::B64,
-                ));
-            }
-        }
-        // 落槽位置同理只问 `home_for`（128 位对象没有 Reg 家：`bindable_ty` 限 ≤8B）。
-        let home = self.home_for(name);
-        let off = match home {
-            crate::location::Location::Stack(o) => o,
-            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
-            other => self.unplumbed_home("store_int128_value", &other, name),
-        };
-        self.store_stack(0, off); // 低半 rax → [r13+off]
-        self.store_stack(2, off + 8); // 高半 rdx → [r13+off+8]
-    }
     pub(crate) fn store_stack_imm32(&mut self, off: i64, val: i32) {
-        // mov dword [r13+off], imm32 via store_imm32_mem.
-        // r13=13 (>=8) 自动发 REX.B=0x01 (0x41); C7 /0 id.
+        // mov dword [r13+off], imm32
         if Self::fits_disp32(off) {
-            self.emit_insn(&Insn::store_imm32_mem(13, off as i32, val));
+            self.emit(&[0x41, 0xC7]);
+            self.emit_r13_modrm_disp(0, off);
         } else {
             self.emit_lea_r13(11, off);
-            // [r11] direct store: base=11 (>=8) REX.B. disp=0, rm=11&7=3, mod=00.
-            self.emit_insn(&Insn::store_imm32_mem(11, 0, val));
+            self.emit(&[0x41, 0xC7]);
+            self.emit_reg_indirect_modrm(0, 11);
         }
+        self.emit(&val.to_le_bytes());
     }
 }

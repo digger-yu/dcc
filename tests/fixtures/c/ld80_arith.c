@@ -77,11 +77,11 @@ int main(void) {
     for (i = 0; i < 10; i++) s = s + q;
     printf("s=%.27Lf\n", s);
 
-    /* 对象表示：必须是真 80-bit 位型，不是 f64 拓宽 */
+    /* ── 对象表示：必须是真 80-bit 位型，不是 f64 拓宽 ── */
     CHK(obj10_eq(&q, Q80), "q object is not 80-bit 1/3");
     CHK(obj10_eq(&s, S80), "s object is not 80-bit 10/3");
 
-    /* 算术：精确可表示的组合仍须逐位一致 */
+    /* ── 算术：精确可表示的组合仍须逐位一致 ── */
     long double sum = 2.0L + 3.0L;
     long double prod = q * 7.0L;
     long double diff = 5.0L - 2.0L;

@@ -22,7 +22,7 @@ SKIP_FILE="$REPO_ROOT/tests/skip/torture_skip.txt"
 
 SUITE_DIR="$TORTURE_DIR/gcc/testsuite/gcc.c-torture"
 
-# 前置检查
+# ── 前置检查 ──
 if [[ ! -x "$DCC" ]]; then
     echo "错误: dcc 不存在或不可执行: $DCC" >&2
     echo "请先运行: cargo build --release" >&2
@@ -35,7 +35,7 @@ if [[ ! -d "$SUITE_DIR" ]]; then
     exit 1
 fi
 
-# 跳过列表
+# ── 跳过列表 ──
 declare -a SKIP_PATTERNS=()
 if [[ -f "$SKIP_FILE" ]]; then
     while IFS= read -r line; do
@@ -58,26 +58,11 @@ should_skip() {
     return 1
 }
 
-# 测试可能 #include ../../gcc.dg/... 或 ../../gcc.target/... 这类
-# gcc.c-torture 之外的兄弟文件。文件缺失时 (套件子集/稀疏检出没带)
-# 自动跳过, 避免把「套件缺文件」算成编译器失败; 文件齐备时返回 1
-# (不跳过), 测试正常参与运行。
-sibling_include_missing() {
-    local src="$1" dir resolved inc
-    dir="$(dirname "$src")"
-    while IFS= read -r inc; do
-        [[ "$inc" == ../* ]] || continue
-        resolved="$dir/$inc"
-        [[ -f "$resolved" ]] || return 0
-    done < <(grep -oP '#\s*include\s+"\K[^"]+' "$src" 2>/dev/null)
-    return 1
-}
-
-# 临时目录
+# ── 临时目录 ──
 TMPDIR_TORTURE=$(mktemp -d /tmp/dcc-torture-execute.XXXXXX)
 trap 'rm -rf "$TMPDIR_TORTURE"' EXIT
 
-# 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项)
+# ── 提取 GCC dg-options 指令 (仅保留 dcc 支持的选项) ──
 # 从 /* { dg-options "..." } */ 和 /* { dg-additional-options "..." } */ 中提取选项
 extract_dg_options() {
     local src="$1"
@@ -106,12 +91,11 @@ extract_dg_options() {
 }
 export -f extract_dg_options
 
-# execute 测试函数
+# ── execute 测试函数 ──
 run_execute_test() {
     local src="$1"
     local name
-    name="${src##*/}"
-    name="${name%.c}"
+    name="$(basename "$src" .c)"
     local exe="$TMPDIR_TORTURE/${name}.exe"
 
     local extra_opts
@@ -138,7 +122,7 @@ run_execute_test() {
 export -f run_execute_test
 export DCC TMPDIR_TORTURE
 
-# 主流程
+# ── 主流程 ──
 echo "== GCC C Torture Suite - Execute Tests =="
 echo "   dcc: $DCC"
 echo "   suite: $SUITE_DIR/execute"
@@ -166,18 +150,10 @@ if [[ $total -eq 0 ]]; then
 fi
 
 # 过滤跳过列表
-# 只有极少数用例 #include 了 gcc.c-torture 之外的兄弟文件。先一次性
-# 挑出来, 逐例过滤时不再为每个 .c 启动一次 grep。
-declare -A ext_include_tests=()
-while IFS= read -r src; do
-    ext_include_tests["$src"]=1
-done < <(grep -rlP '#\s*include\s+"\.\./' "$dir" --include='*.c' 2>/dev/null)
-
 declare -a skipped_names=()
 while IFS= read -r src; do
-    name="${src##*/}"
-    if should_skip "$name" \
-        || { [[ -n "${ext_include_tests[$src]:-}" ]] && sibling_include_missing "$src"; }; then
+    name="$(basename "$src")"
+    if should_skip "$name"; then
         skip=$((skip + 1))
         skipped_names+=("$name")
     else
@@ -197,7 +173,7 @@ fi
 : > "$TMPDIR_TORTURE/results.txt"
 cat "$TMPDIR_TORTURE/run_list.txt" | xargs -P "$JOBS" -I{} bash -c '
     src="$1"
-    name="${src##*/}"
+    name="$(basename "$src")"
     result=$(run_execute_test "$src")
     echo "$name $result"
 ' _ {} > "$TMPDIR_TORTURE/results.txt"

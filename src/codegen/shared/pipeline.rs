@@ -1,6 +1,7 @@
 // src/codegen/shared/pipeline.rs - 完整编译流水线
+// Phase C: 数据驱动代码生成架构重构
 //
-// 编译阶段划分在所有 ISA 后端中是相同的
+// 第一性原理：编译阶段划分在所有 ISA 后端中是相同的
 // 目标：提取通用编译器流水线逻辑
 
 use crate::codegen::EmitOptions;
@@ -320,12 +321,8 @@ mod tests {
         let options = EmitOptions {
             relocatable: false,
             emit_asm: false,
-            asm_fallback: crate::cli::AsmFallback::default(),
-
             source_name: "test.c".to_string(),
             debug_level: 0,
-            debug_line_tables_only: false,
-            opt_level: 0,
             dwarf_version: 4,
             sanitizers: Default::default(),
             lto_enabled: false,

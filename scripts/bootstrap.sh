@@ -27,11 +27,11 @@ log_pass() { echo "  ✅ $1"; PASS=$((PASS + 1)); }
 log_fail() { echo "  ❌ $1"; FAIL=$((FAIL + 1)); }
 
 echo "========================================"
-echo "  DCC 自举验证 (Bootstrap)"
+echo "  DCC 自举验证 (M5 Bootstrap)"
 echo "========================================"
 echo ""
 
-# 阶段 0: 构建 dcc0
+# ── 阶段 0: 构建 dcc0 ──
 echo "── 阶段 0: 构建 dcc0 (cargo build --release) ──"
 if cargo build --release 2>/dev/null; then
     log_pass "dcc0 构建成功"
@@ -46,7 +46,7 @@ DCC_VERSION="$("$DCC" --version 2>&1 | head -1)"
 echo "  dcc: $DCC_VERSION"
 echo ""
 
-# 阶段 1: dcc0 编译 bootstrap_selftest.c
+# ── 阶段 1: dcc0 编译 bootstrap_selftest.c ──
 echo "── 阶段 1: dcc0 编译自举测试程序 ──"
 
 SELFTEST_EXE="$WORK_DIR/bootstrap_selftest"
@@ -69,7 +69,7 @@ fi
 
 echo ""
 
-# 阶段 2: 运行编译后的程序
+# ── 阶段 2: 运行编译后的程序 ──
 echo "── 阶段 2: 运行自举测试程序 ──"
 
 if [ -x "$SELFTEST_EXE" ]; then
@@ -89,7 +89,7 @@ fi
 
 echo ""
 
-# 阶段 3: 编译确定性验证
+# ── 阶段 3: 编译确定性验证 ──
 echo "── 阶段 3: 编译确定性验证 (dcc0 第二次编译 + 对比) ──"
 
 if "$DCC" -c -O0 -std=gnu23 "$SELFTEST_SRC" -o "$SELFTEST_O2" 2>/dev/null; then
@@ -129,14 +129,14 @@ fi
 
 echo ""
 
-# 阶段 4: 多文件编译测试
+# ── 阶段 4: 多文件编译测试 ──
 echo "── 阶段 4: 多文件编译压力测试 ──"
 
 EXTRA_SRCS=(
-    "$REPO_ROOT/tests/fixtures/smoke/hello.c"
-    "$REPO_ROOT/tests/fixtures/smoke/arith.c"
-    "$REPO_ROOT/tests/fixtures/smoke/fib.c"
-    "$REPO_ROOT/tests/fixtures/smoke/control_flow.c"
+    "$REPO_ROOT/examples/basics/hello.c"
+    "$REPO_ROOT/examples/basics/arith.c"
+    "$REPO_ROOT/examples/basics/fib.c"
+    "$REPO_ROOT/examples/basics/control_flow.c"
 )
 
 MULTI_PASS=0
@@ -162,7 +162,7 @@ fi
 
 echo ""
 
-# 汇总
+# ── 汇总 ──
 echo "========================================"
 echo "  自举验证结果: $PASS passed, $FAIL failed"
 echo "========================================"

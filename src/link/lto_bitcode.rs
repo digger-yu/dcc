@@ -160,10 +160,6 @@ fn serialize_expr(out: &mut Vec<u8>, e: &TypedExpr) {
                     out.push(2u8);
                     out.extend_from_slice(&b);
                 },
-                crate::ast::FloatConst::Float128(bits) => {
-                    out.push(3u8);
-                    out.extend_from_slice(&bits);
-                },
             }
         },
         None => {
@@ -260,9 +256,6 @@ fn encode_type(out: &mut Vec<u8>, t: &ValueType) {
             out.push(2);
             out.extend_from_slice(&bits.to_le_bytes());
         },
-        ValueType::Float128 => {
-            out.push(9);
-        },
         ValueType::Pointer(inner) => {
             out.push(3);
             encode_type(out, inner);
@@ -310,10 +303,7 @@ fn encode_type(out: &mut Vec<u8>, t: &ValueType) {
             encode_type(out, inner);
         },
         ValueType::Imaginary(inner) => {
-            // 10，不是 9：9 已经是 `Float128`（无载荷），两者共用标签会让解码侧
-            // 第一条 `9 =>` 吃掉 Imaginary 的载荷字节并把类型认成 Float128
-            // （`match_overlapping_arm` 抓到的就是这个真 bug）。
-            out.push(10);
+            out.push(9);
             encode_type(out, inner);
         },
     }
@@ -504,11 +494,6 @@ fn deserialize_expr(data: &[u8], cur: &mut usize) -> Result<TypedExpr, String> {
                     *cur += 10;
                     crate::ast::FloatConst::LongDouble(b)
                 },
-                3 => {
-                    let b: [u8; 16] = data[*cur..*cur + 16].try_into().unwrap();
-                    *cur += 16;
-                    crate::ast::FloatConst::Float128(b)
-                },
                 _ => return Err("invalid FloatConst variant tag".to_string()),
             };
             Some(ExprLiteral::Float(v))
@@ -550,7 +535,6 @@ fn decode_type(data: &[u8], cur: &mut usize) -> Result<ValueType, String> {
             *cur += 2;
             Ok(ValueType::Float { bits })
         },
-        9 => Ok(ValueType::Float128),
         3 => {
             let inner = decode_type(data, cur)?;
             Ok(ValueType::Pointer(Box::new(inner)))
@@ -606,7 +590,7 @@ fn decode_type(data: &[u8], cur: &mut usize) -> Result<ValueType, String> {
             let inner = decode_type(data, cur)?;
             Ok(ValueType::Complex(Box::new(inner)))
         },
-        10 => {
+        9 => {
             let inner = decode_type(data, cur)?;
             Ok(ValueType::Imaginary(Box::new(inner)))
         },
@@ -691,7 +675,7 @@ pub fn run_cross_tu_lto(modules: &mut [BitcodeModule]) -> Vec<String> {
 ///
 /// 简化实现：多个优化 pass 在一个函数内顺序执行。
 pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConfig) -> Vec<String> {
-    // Pass 0: 全局符号汇总
+    // ----- Pass 0: 全局符号汇总 -----
     let mut global_const_values: HashMap<String, Option<ExprLiteral>> = HashMap::new();
     let mut all_globals: HashSet<String> = HashSet::new();
     let mut referenced_globals: HashSet<String> = HashSet::new();
@@ -707,7 +691,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 1: 跨 TU 常量传播
+    // ----- Pass 1: 跨 TU 常量传播 -----
     // 把引用 const 全局的 ExprKind::Local 替换为 ExprKind::Constant 字面量
     if !global_const_values.is_empty() {
         for m in modules.iter_mut() {
@@ -722,7 +706,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 2: 收集被引用的函数名
+    // ----- Pass 2: 收集被引用的函数名 -----
     let mut referenced: HashSet<String> = HashSet::new();
     for m in modules.iter() {
         for f in &m.functions {
@@ -735,7 +719,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
     for ep in &["main", "_start", "_init", "_fini", "call_init", "call_fini"] {
         referenced.insert(ep.to_string());
     }
-    // Pass 3: 收集被引用的全局
+    // ----- Pass 3: 收集被引用的全局 -----
     for m in modules.iter() {
         for f in &m.functions {
             for stmt in &f.body {
@@ -744,7 +728,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 4: 跨函数内联 (cross-TU inlining)
+    // ----- Pass 4: 跨函数内联 (cross-TU inlining) -----
     // 收集可内联的小函数：static 限定 + body 简短 (≤ 16 表达式)
     // 必须先克隆出 Function, 否则 &Function 借用会阻止后续 modules.iter_mut()
     let inline_candidates: HashMap<String, Function> = {
@@ -772,7 +756,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 5: 删除未引用的 static / .L 函数
+    // ----- Pass 5: 删除未引用的 static / .L 函数 -----
     let mut dead_functions: Vec<String> = Vec::new();
     for m in modules.iter_mut() {
         let before: HashSet<String> = m.functions.iter().map(|f| f.name.clone()).collect();
@@ -790,7 +774,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 6: 删除未引用的全局 (DAE)
+    // ----- Pass 6: 删除未引用的全局 (DAE) -----
     if cfg.global_dae {
         for m in modules.iter_mut() {
             m.globals.retain(|g| {
@@ -803,7 +787,7 @@ pub fn run_cross_tu_lto_with_config(modules: &mut [BitcodeModule], cfg: &LtoConf
         }
     }
 
-    // Pass 7: no_semantic_interposition
+    // ----- Pass 7: no_semantic_interposition -----
     // 当启用时，将外部可见的全局/函数标记为可直接访问
     // 这意味着它们不会被动态链接器插入覆盖
     // 在 dcc 的 IR 层面，我们将这些符号的 visibility 设为 hidden
@@ -896,7 +880,7 @@ fn has_recursive_call_expr(e: &TypedExpr, name: &str) -> bool {
 }
 
 /// 在 stmt 内的 Call 子节点展开为内联的 body
-/// 简化实现：用注释表达式代替 (阶段；后续版本可生成 SSA 形式)
+/// 简化实现：用注释表达式代替 (M12 阶段；后续版本可生成 SSA 形式)
 fn inline_calls_in_stmt(stmt: &mut TypedStmt, candidates: &HashMap<String, Function>) {
     for e in stmt.expressions.iter_mut() {
         inline_calls_in_expr(e, candidates);
@@ -922,7 +906,9 @@ fn inline_calls_in_expr(e: &mut TypedExpr, candidates: &HashMap<String, Function
     }
 }
 
+// =============================================================================
 // 增强的跨 TU 内联
+// =============================================================================
 
 /// 内联上下文，跟踪跨 TU 的内联决策
 #[derive(Debug, Clone, Default)]
@@ -1172,7 +1158,9 @@ fn extract_const_literal(expr: &TypedExpr) -> Option<ExprLiteral> {
     None
 }
 
+// =============================================================================
 // 增强的跨 TU 常量传播
+// =============================================================================
 
 /// 常量传播上下文，跟踪跨 TU 的已知常量
 #[derive(Debug, Clone, Default)]
@@ -1528,7 +1516,9 @@ pub fn serialize_module_from_bc(m: &BitcodeModule) -> Vec<u8> {
     out
 }
 
+// =============================================================================
 // 跨 TU IR 合并
+// =============================================================================
 
 /// 合并后的统一模块，包含来自多个 TU 的函数和全局变量
 #[derive(Debug, Clone, Default)]
@@ -2274,7 +2264,9 @@ mod inline_tests {
     }
 }
 
+// =============================================================================
 // 跨 TU 死存储消除 (Dead Store Elimination)
+// =============================================================================
 
 /// 死存储消除上下文
 #[derive(Debug, Clone, Default)]
@@ -2662,7 +2654,9 @@ mod dse_tests {
     }
 }
 
+// =============================================================================
 // 跨 TU 别名分析 (Alias Analysis)
+// =============================================================================
 
 /// 别名分析上下文
 #[derive(Debug, Clone, Default)]

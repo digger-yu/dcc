@@ -36,7 +36,7 @@ static int fails = 0;
 } while (0)
 
 int main(void) {
-    /* Basic read/write */
+    /* === Basic read/write === */
     struct bits s;
     s.a = 3;
     s.b = 15;
@@ -45,19 +45,19 @@ int main(void) {
     CHECK(s.b == 15, "s.b != 15");
     CHECK(s.c == 42, "s.c != 42");
 
-    /* Signed negative */
+    /* === Signed negative === */
     s.a = -1;
     s.b = -8;
     CHECK(s.a == -1, "s.a != -1");
     CHECK(s.b == -8, "s.b != -8");
 
-    /* Zero */
+    /* === Zero === */
     s.a = 0;
     s.b = 0;
     CHECK(s.a == 0, "s.a != 0 after zero");
     CHECK(s.b == 0, "s.b != 0 after zero");
 
-    /* Cross-container */
+    /* === Cross-container === */
     struct cross cr;
     cr.x = 63;
     cr.y = 1023;
@@ -66,14 +66,14 @@ int main(void) {
     CHECK(cr.y == 1023, "cr.y != 1023");
     CHECK(cr.z == 65535, "cr.z != 65535");
 
-    /* Small container (short) */
+    /* === Small container (short) === */
     struct small sm;
     sm.a = 7;
     sm.b = 2047;
     CHECK(sm.a == 7, "sm.a != 7");
     CHECK(sm.b == 2047, "sm.b != 2047");
 
-    /* Mixed fields */
+    /* === Mixed fields === */
     struct mixed mx;
     mx.flag = 1;
     mx.mode = 5;
@@ -84,18 +84,18 @@ int main(void) {
     CHECK(mx.count == 200, "mx.count != 200");
     CHECK(mx.normal == 99, "mx.normal != 99");
 
-    /* Bitfield arithmetic */
+    /* === Bitfield arithmetic === */
     s.a = 2;
     s.b = 10;
     int sum = s.a + s.b;
     CHECK(sum == 12, "sum != 12");
 
-    /* sizeof */
+    /* === sizeof === */
     CHECK(sizeof(struct bits) == 8, "sizeof(bits) != 8");
     CHECK(sizeof(struct cross) == 4, "sizeof(cross) != 4");
     CHECK(sizeof(struct small) == 2, "sizeof(small) != 2");
 
-    /* Overwrite preserves neighbors */
+    /* === Overwrite preserves neighbors === */
     cr.x = 0;
     cr.y = 0;
     cr.z = 0;

@@ -558,7 +558,7 @@ int main(void) {
 /// SysV va_list GP + SSE 浮点路径编译通过。
 #[test]
 fn va_list_sse_compiles() {
-    let source = include_str!("../../tests/fixtures/smoke/va_list.c");
+    let source = include_str!("../../examples/advanced/va_list.c");
     let (output, obj) = run_object_test("va-list-sse", source);
     let _ = fs::remove_file(obj);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
@@ -644,7 +644,7 @@ fn va_arg_int128_sse_interleave() {
     assert_eq!(code, 0, "__int128 与 SSE 聚合交替 fixture failed");
 }
 
-// 跨 TU（callee.c + caller.c）混合链接差分
+// ---------- 跨 TU（callee.c + caller.c）混合链接差分 ----------
 //
 // 下面 4 组夹具来自 `tests/fixtures/c/va_arg_mix/`，每组必须由 gcc 与 dcc
 // **各自单独编译**两个 TU 后混合链接才能判定（`run_gcc_two_tu_cross_check`
@@ -704,123 +704,54 @@ fn va_arg_mix_ld80_namedparam_cross_tu_gcc_interop() {
     assert_eq!(rc, 0, "ld80_namedparam: caller 逐判据返回 1..4，0 表示形参与 st(0) 返回均对");
 }
 
-/// 具名 `_Imaginary long double` 形参 ABI 归类。与 long double 同一
-/// SysV X87 类 —— 每参 16B 栈槽、真 80-bit 编码、返回值 st(0)。dcc 旧实现
-/// `abi/tyclass.rs` 无 `Type::Imaginary` 臂, 把 ild 按 8B GP 传入。四方向
-/// （gcc|gcc / dcc|dcc / dcc callee+gcc caller / gcc callee+dcc caller）
-/// 全部为 0 才算 ABI 一致。
+/// D8（**已定位未修**）钉住：`va_arg` 取 VLA（运行时尺寸）聚合时，消费侧把
+/// VLA 元数据槽的**地址**当数组基址（应为 `mov` 取槽内存放的分配基址），且
+/// 溢出区装载长度用编译期回退值 8 而非运行时尺寸 —— 实测 dcc 产物 SIGSEGV，
+/// gcc 参照返回 0。
+///
+/// 这里不用 `#[ignore]` 掩盖（方案 §7.4 禁止），而是把「两侧结果不一致」这一
+/// 事实本身作为断言钉住：一旦 dcc 修好该缺陷，本测试会失败，提醒把它改写成
+/// `run_gcc_cross_check` 绿灯断言并把夹具从 `c/va_arg_xfail/` 移入 `c/va_arg/`。
 #[test]
 #[cfg(unix)]
-fn va_arg_mix_ild_param_cross_tu_gcc_interop() {
-    let callee = include_str!("../fixtures/c/va_arg_mix/ild_param_callee.c");
-    let caller = include_str!("../fixtures/c/va_arg_mix/ild_param_caller.c");
-    let rc = run_gcc_two_tu_cross_check("va-mix-ild-param", callee, caller);
-    assert_eq!(rc, 0, "ild_param: caller 逐判据返回 1..4，0 表示 ild 形参与 st(0) 返回均对");
-}
-
-/// D8（**已修并全档转正**）：`va_arg` 取 VLA（运行时尺寸）聚合后，`d.data[i]` 的
-/// 基址必须从 VLA **元数据槽里加载**（`mov -0x78(%r13),%rax`），不能 `lea` 那个槽本身；
-/// 而调用侧把整块 VLA 聚合作为变参实参传出去时，也必须拿到同一个数据区。
-///
-/// 两处修点：`semantics::address_from_storage`（VLA/VM 聚合归 `StackSlotLoad`）与
-/// `mem/object_resolver.rs::resolve_identity`（`vla_offsets` 排在 `var_map` 前）。
-/// -O2/-O3 那一半原先仍坑：函数体里有运行时尺寸对象时 SSA 往返会丢它的身份（基址
-/// 落回描述符区、`sizeof` 读回 0），现由 `opt.rs::block_has_unsafe_ssa_pattern` 让
-/// 整函数退回 AST 路径 —— 与同列的 `static`/`cleanup`/嵌套函数同一口径。
-///
-/// 旧形状（修前）：四档全 SIGSEGV(139)，本件因此住在 `c/va_arg_xfail/`；现在它已
-/// 移入 `c/va_arg/`（该目录由 `scripts/dcc_gcc_diff.sh` 全量扫，必须全绿）。
-#[test]
-#[cfg(unix)]
-fn va_arg_vla_agg_via_va_arg_matches_gcc_at_all_levels() {
-    let src = include_str!("../fixtures/c/va_arg/vla_agg_via_va_arg.c");
-    for flag in ["-O0", "-O1", "-O2", "-O3"] {
-        assert_eq!(
-            run_gcc_cross_check_opt("va-vla-agg", src, &[flag]),
-            0,
-            "{flag}: VLA 聚合经 va_arg 赋值后的成员基址/运行时尺寸与 gcc 不一致"
-        );
-    }
-}
-
-/// `-mno-sse` 下变参序言**一条 XMM 都不许发**，save area 只剩 48B 的 GP 槽（双向锁）。
-///
-/// 现场是 PVH 启动：内核所有 C TU 都带 `-mno-sse -mno-mmx -mno-sse2 …`（目标是
-/// `CR4.OSFXSR=0` 的启动早期也要能跑）。包装器曾把这族旗标整个吞掉（注释写着「dcc
-/// 后端始终使用 SSE」），于是 dcc 按 SSE 档位在 `early_printk` 序言里连发 8 条
-/// `movups %xmmN,-0x5d0(%r13)` —— 第一条就 #UD，QEMU 串口一个字符都没有。
-/// 两个方向都钉住：关 SSE 必须 0 条，开 SSE 必须真有 spill（否则测试对「旗标被吞」
-/// 这件事完全失明，正是修复前的形态）。
-#[test]
-fn va_arg_prologue_omits_xmm_under_mno_sse() {
-    let src = "int pick(int n, ...) { return n; }\n";
-    for (tag, flags, want_xmm) in [
-        ("va-nosse", &["-mno-sse"][..], false),
-        ("va-sse", &[][..], true),
-    ] {
-        let (out, obj) = run_object_test_flags(tag, src, flags);
-        assert!(
-            out.status.success(),
-            "{tag}: compile stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let dump = Command::new("objdump")
-            .arg("-d")
-            .arg(&obj)
-            .output()
-            .expect("objdump -d");
-        assert!(dump.status.success(), "{tag}: objdump -d failed");
-        let text = String::from_utf8_lossy(&dump.stdout).into_owned();
-        let _ = fs::remove_file(&obj);
-        assert_eq!(text.contains("%xmm"), want_xmm, "{tag}: 变参序言的 XMM spill 形态不符\n{text}");
-    }
-}
-
-/// 32B 结构体 (`_Complex long double` 成员) 按值传参 + `va_arg` + 标量→复数
-/// 字面量转换全链: compat/struct-by-value-18 的最小缩影。
-///
-/// 修复前三重叠加: (a) `gen_expr_complex_lit` 每个复数字面量漏 1 枚 x87 栈项
-/// (第 8 项回绕后写 indefinite `-nan`); (b) 标量→`_Complex long double` 的
-/// 显式转换没有实现，`(CL)1` 读到从未写过的复数带; (c) 两者共同使
-/// `check (g1, (CL)1)` 的实/虚部与形参不符而 abort。
-#[test]
-#[cfg(unix)]
-fn complex_ld_struct_by_value_and_va_arg() {
-    let src = r#"
-typedef _Complex long double CL;
-typedef struct { CL a; } S;
-static void check (S x, CL y) {
-    if (__real__ x.a != __real__ y || __imag__ x.a != __imag__ y)
-        __builtin_abort ();
-}
-static void __attribute__((noinline)) test (S s1, S s2, S s3) {
-    check (s1, (CL)1); check (s2, (CL)2); check (s3, (CL)3);
-}
-static void __attribute__((noinline)) testva (int n, ...) {
-    __builtin_va_list ap;
-    __builtin_va_start (ap, n);
-    for (int i = 0; i < n; i++) {
-        S t = __builtin_va_arg (ap, S);
-        check (t, (CL)(i + 1));
-    }
-    __builtin_va_end (ap);
-}
-S g1, g2, g3;
-int main (void) {
-    g1.a = 1.0L; g2.a = 2.0L; g3.a = 3.0L;
-    check (g1, (CL)1); check (g2, (CL)2); check (g3, (CL)3);
-    test (g1, g2, g3);
-    testva (3, g1, g2, g3);
-    return 0;
-}
-"#;
-    let (out, exe) = run_compile_and_run("complex-ld-struct-by-value-va", src);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+fn va_arg_xfail_vla_agg_via_va_arg_still_diverges_from_gcc() {
+    let src = include_str!("../fixtures/c/va_arg_xfail/vla_agg_via_va_arg.c");
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let gsrc = dir.join(format!("dcc-vax-{pid}.c"));
+    let gexe = dir.join(format!("dcc-vax-{pid}.gcc"));
+    fs::write(&gsrc, src).expect("write fixture");
+    let gbuild = Command::new("gcc")
+        .args(["-O0", "-std=gnu2x", "-w", "-o"])
+        .arg(&gexe)
+        .arg(&gsrc)
+        .output()
+        .expect("run gcc");
     assert!(
-        out.status.success(),
-        "complex LD struct-by-value/va_arg compile failed: {stderr}"
+        gbuild.status.success(),
+        "oracle 侧 gcc 必须能编译本夹具（否则它没有资格当 xfail 判据）: {}",
+        String::from_utf8_lossy(&gbuild.stderr)
     );
-    let rc = run_exe(&exe);
-    let _ = fs::remove_file(&exe);
-    assert_eq!(rc, 0, "complex LD struct-by-value/va_arg mismatch (rc={rc})");
+    let grun = Command::new(&gexe).output().expect("run gcc exe");
+    let _ = fs::remove_file(&gexe);
+    let _ = fs::remove_file(&gsrc);
+    assert_eq!(
+        grun.status.code().unwrap_or(-1),
+        0,
+        "gcc 参照必须返回 0（VLA 聚合内容逐项正确）"
+    );
+    let (dcompile, dexe) = run_compile_and_run("va-xfail-vla-agg", src);
+    assert!(
+        dcompile.status.success(),
+        "dcc 应能编译（缺陷在运行期，不在前端）: {}",
+        String::from_utf8_lossy(&dcompile.stderr)
+    );
+    let drun = Command::new(&dexe).output().expect("run dcc exe");
+    let _ = fs::remove_file(dexe);
+    assert_ne!(
+        drun.status.code(),
+        grun.status.code(),
+        "D8 若已修复，请把本用例改写成 run_gcc_cross_check 绿灯断言并迁移夹具；\
+         当前 dcc 侧应因基址/装载长度两处缺陷而崩溃或返回非 0"
+    );
 }

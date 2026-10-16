@@ -1,4 +1,4 @@
-//! GCC ABI 兼容运行时
+//! GCC ABI 兼容运行时 (M26)
 //!
 //! 产出 C 端运行时定义, 供 lower 生成的 C 代码链接. 覆盖:
 //! 1. `__cxa_guard_acquire/release/abort` - 静态局部变量线程安全单次初始化

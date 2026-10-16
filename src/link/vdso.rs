@@ -1,6 +1,6 @@
 // src/link/vdso.rs - vDSO 集成基础设施
 //
-// vDSO (virtual dynamic shared object) 是内核映射到用户空间的
+// 第一性原理: vDSO (virtual dynamic shared object) 是内核映射到用户空间的
 // 一段 ELF .so, 包含 __vdso_clock_gettime / __vdso_gettimeofday 等
 // 高频系统调用替代函数. 编译器侧的 vDSO 集成要做三件事:
 //

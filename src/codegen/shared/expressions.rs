@@ -1,6 +1,7 @@
 // src/codegen/shared/expressions.rs - 表达式求值框架
+// Phase C: 数据驱动代码生成架构重构
 //
-// 表达式求值逻辑在所有 ISA 后端中是相同的
+// 第一性原理：表达式求值逻辑在所有 ISA 后端中是相同的
 // 目标：提取通用表达式处理逻辑
 
 use crate::ast::{BinOp, Expr, Type, UnOp};

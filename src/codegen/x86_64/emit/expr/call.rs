@@ -5,26 +5,9 @@
 // 新方法 `gen_expr_call`, 语义 diff 为 0。旧影子 `gen_call_expr` 自由函数一并作废。
 
 use crate::ast::{Expr, Type};
-use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
-    /// `callee` 的 `Ident` 是否指向**变量**（局部 / 嵌套函数的 upvar / 全局），
-    /// 而不是一个函数符号。直接调用判定的单一真源：本文件的 `direct_name` 与
-    /// `aggregate.rs::gen_aggregate_assign_to` 的聚合 Call 快路径共用。
-    ///
-    /// 为什么必须共用：聚合 Call 快路径按**符号名**直呼
-    /// （`emit_sysv_call(Some(name))`），只有「名字是函数符号」时才等价。
-    /// 函数指针变量的值是运行时读到的入口，按名字直呼会发出 `call fp` ——
-    /// 一个未定义符号。内核实测 `net/ipv4/tcp_input.c` 的
-    /// `INDIRECT_CALL_INET(...)`：8 B union `tcp_seq_and_ts_off` 的三元走聚合
-    /// 路径后，臂里的 `__f1(...)` 变成 `undefined reference to '__f1'`
-    pub(crate) fn ident_callee_is_variable(&self, name: &str) -> bool {
-        self.var_map.contains_key(name)
-            || (self.current_func_is_nested && self.upvar_offsets.contains_key(name))
-            || self.is_global_var(name)
-    }
-
     /// 调用返回值的“落到约定位置”收尾（单一真源，取代三处逐字副本）。
     /// - sret：rax = 缓冲地址；
     /// - 一般标量：结果在 rax，按 dst 搬走；
@@ -71,7 +54,10 @@ impl Codegen {
         };
         // 检查是否为直接调用 (callee 是 Ident 且不是局部函数指针变量)
         let direct_name = if let Expr::Ident { name, .. } = call_target {
-            if self.ident_callee_is_variable(&name.name) {
+            if self.var_map.contains_key(&name.name)
+                || (self.current_func_is_nested && self.upvar_offsets.contains_key(&name.name))
+                || self.is_global_var(&name.name)
+            {
                 None // 函数指针变量: 走间接调用
             } else {
                 Some(name.name.clone())
@@ -79,7 +65,7 @@ impl Codegen {
         } else {
             None
         };
-        // gen_builtin 已完整物化 complex 返回的 builtin (conj/complex 系列):
+        // gen_builtin 已完整物化 complex 返回的 builtin (conj 系列):
         // result_off 含实/虚部, xmm0=实部 — 下方统一物化须跳过,
         // 否则 movq 打包 store 会覆盖虚部 (20020411-1)
         let mut complex_builtin_done = false;
@@ -94,7 +80,7 @@ impl Codegen {
                 // 已成功处理 __builtin_* 函数
                 if matches!(
                     name_name.as_str(),
-                    "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl" | "__builtin_complex"
+                    "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl"
                 ) {
                     complex_builtin_done = true;
                 }
@@ -134,31 +120,12 @@ impl Codegen {
                     // __builtin_conjl 已在内部物化, 标记统一物化跳过
                     complex_builtin_done = true;
                 }
-            } else if name_name.starts_with("__compiletime_assert") {
-                // 内核 `compiletime_assert()` 的桩（include/linux/compiler_types.h）：
-                //   do { __noreturn extern void __compiletime_assert_NNN(void)
-                //            __compiletime_error(msg);
-                //        if (!(condition)) __compiletime_assert_NNN(); } while (0)
-                // 走到这里 = 条件没被折掉。gcc 靠自己的值域推理把 `min()` /
-                // `min_not_zero()` 的 `__types_ok()` 判成恒真后消掉调用；dcc 证不出
-                // 来时，条件里的 `__builtin_constant_p(...)` 退化成 0，`if (!(cond))`
-                // 于是变成**运行期恒真** —— 所以这条绝不能像 error 属性那样发 ud2
-                // （会一进函数就崩），只能按「未证明即视为通过」丢掉调用：静态断言
-                // 只用于打断构建，不影响运行语义。
-                // 遗留风险：真该失败的断言（例如某个 struct 布局被算错）也会被一并
-                // 放行，故置 DCC_CT_ASSERT_WARN=1 时逐条打出来供审计。
-                if std::env::var_os("DCC_CT_ASSERT_WARN").is_some() {
-                    eprintln!(
-                        "dcc: warning: BUILD_BUG_ON not folded in '{}': {}",
-                        self.current_func_name, name_name
-                    );
-                }
             } else if self.error_attr_fns.contains(&name_name) {
                 // __attribute__((error("..."))) 函数: 编译期断言失败时
                 // 理论上不应到达此处 (常量折叠应消除调用).
                 // 作为安全网, 发射 ud2 (unreachable) 避免生成对外部
                 // 未定义函数的调用, 防止链接失败.
-                self.emit_insn(&Insn::ud2()); // ud2
+                self.emit(&[0x0f, 0x0b]); // ud2
             } else {
                 self.emit_sysv_call(Some(&name_name), None, args, sret_off);
                 self.gen_call_result_move(ty, dst, sret_off);
@@ -167,7 +134,7 @@ impl Codegen {
             self.emit_sysv_call(None, Some(call_target), args, sret_off);
             self.gen_call_result_move(ty, dst, sret_off);
         }
-        // `long double` 在 st(0) 返回，而 st(0) 就是本后端
+        // D10-3（已简化）：`long double` 在 st(0) 返回，而 st(0) 就是本后端
         // `long double` 的 rvalue 值通道，所以调用后**不需要任何搬送**。
         // 旧实现在此处做 `fstp qword (%rsp)` + `movsd (%rsp),%xmm0`：那是为了满
         // 足“ld 内部值通道是 xmm0-f64”的旧不变量，代价是每次调用返回都把真
@@ -194,7 +161,7 @@ impl Codegen {
         // (赋值/spill/传参) 统一按内存对读取, 避免整数 _Complex
         // 返回被按 xmm 读取得垃圾 (complex-6: ctest_int)。
         if let Type::Complex(inner) = ty {
-            let result_off = self.complex_result_off();
+            let result_off = -self.frame_size + 8;
             if complex_builtin_done {
                 // conj 系列已在 gen_builtin 内自物化 (实部
                 // result_off, 虚部 result_off+isz, xmm0=实部),
@@ -205,8 +172,7 @@ impl Codegen {
                 self.mov(6, 0); // rsi = rax (缓冲地址)
                 self.emit_lea_r13(7, result_off); // rdi = r13+result_off
                 self.mov_imm(1, ty.size() as i128);
-                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
-                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // cld; rep movsb
+                self.emit(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
                 let _ = off;
             } else if matches!(inner.base, Type::Float) {
                 // SysV ABI: _Complex float 是单个 8 字节 SSE 类,
@@ -214,19 +180,19 @@ impl Codegen {
                 // [real@0..4][imag@4..8])。旧实现按 xmm0/xmm1 两
                 // 寄存器约定拆分 (那是 _Complex double 的分类),
                 // float complex 虚部丢失 (complex-6 test_float)。
-                self.emit_xmm0_r13_disp(&[0x66, 0x41, 0x0F, 0xD6], result_off);
+                self.emit_xmm0_r13_disp(&[0x66, 0x49, 0x0F, 0xD6], result_off);
                 // 实部重载 xmm0 (dcc complex rvalue 约定, movss 4B)
-                self.emit_xmm0_r13_disp(&[0xF3, 0x41, 0x0F, 0x10], result_off);
+                self.emit_xmm0_r13_disp(&[0xF3, 0x49, 0x0F, 0x10], result_off);
             } else if matches!(inner.base, Type::Double) {
                 let pfx = 0xF2u8;
                 let isz = inner.base.size() as i64;
                 // xmm0=实部 → [result_off]
-                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off);
+                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], result_off);
                 // xmm1=虚部 → xmm0 → [result_off+isz]
-                self.emit_insn(&Insn::movsd_xmm(0, 1)); // movsd xmm0, xmm1
-                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off + isz);
+                self.emit(&[pfx, 0x0F, 0x10, 0xC1]); // movsd xmm0, xmm1
+                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], result_off + isz);
                 // 实部重载 xmm0 (dcc complex rvalue 约定)
-                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], result_off);
+                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x10], result_off);
             } else if matches!(inner.base, Type::LongDouble) {
                 // SysV: _Complex long double 经 x87 返回 st0=real、st1=imag,
                 // 非 sret。先 fstp tbyte real@result_off（弹出后 imag 升到

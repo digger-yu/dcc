@@ -37,7 +37,9 @@ impl Riscv64Codegen {
         }
     }
 
+    // ========================================================================
     // 原子操作内建函数 (__atomic_* 系列)
+    // ========================================================================
 
     /// 获取指针参数所指元素的大小
     pub(crate) fn atomic_elem_size(&self, args: &[TypedExpr], idx: usize) -> usize {
@@ -375,7 +377,7 @@ impl Riscv64Codegen {
                 self.li_a0(1);
                 true
             },
-            // __sync_* legacy atomic operations
+            // ===== __sync_* legacy atomic operations =====
             "__sync_fetch_and_add" => {
                 if args.len() < 2 {
                     return false;

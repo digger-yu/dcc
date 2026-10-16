@@ -5,7 +5,6 @@ use crate::ast::{find_field, BinOp, UnOp};
 use crate::codegen::aarch64::codegen::{
     is_complex_ty, is_float_ty, is_vector_ty, trunc_i32, value_type_size, Aarch64Codegen,
 };
-use crate::codegen::aarch64::insn::Insn;
 use crate::ir::{ExprKind, ExprLiteral, TypedExpr, ValueType};
 
 impl Aarch64Codegen {
@@ -19,7 +18,7 @@ impl Aarch64Codegen {
                 if let Some(ExprLiteral::Int(v)) = expr.literal {
                     self.mov_w0_imm(trunc_i32(v));
                     // int 转 float: scvtf s0, w0
-                    self.emit_insn(&Insn::raw(0x1e180000));
+                    self.emit(&[0x00, 0x00, 0x18, 0x1e]);
                     return true;
                 }
             },
@@ -51,19 +50,19 @@ impl Aarch64Codegen {
                         ValueType::Float { bits: 32 } => {
                             if is_unsigned {
                                 // UCVTF S0, W0: 0x1E190000
-                                self.emit_insn(&Insn::raw(0x1E190000));
+                                self.emit(&0x1E190000u32.to_le_bytes());
                             } else {
                                 // SCVTF S0, W0: 0x1E180000
-                                self.emit_insn(&Insn::raw(0x1E180000));
+                                self.emit(&0x1E180000u32.to_le_bytes());
                             }
                         },
                         ValueType::Float { bits: 64 } => {
                             if is_unsigned {
                                 // UCVTF D0, W0: 0x9E190000
-                                self.emit_insn(&Insn::raw(0x9E190000));
+                                self.emit(&0x9E190000u32.to_le_bytes());
                             } else {
                                 // SCVTF D0, W0: 0x9E180000
-                                self.emit_insn(&Insn::raw(0x9E180000));
+                                self.emit(&0x9E180000u32.to_le_bytes());
                             }
                         },
                         _ => {},
@@ -71,7 +70,7 @@ impl Aarch64Codegen {
                 }
                 return true;
             },
-            // 浮点型 __builtin_va_arg(ap, T) — v0..v7 已在入口保存到 va_save_base+64
+            // M25: 浮点型 __builtin_va_arg(ap, T) — v0..v7 已在入口保存到 va_save_base+64
             // 按类型分派: double 用 ldr d0 (64-bit), float 用 ldr s0 (32-bit)
             ExprKind::VaArg { ap, ref arg_ty, .. } => {
                 match arg_ty {
@@ -85,7 +84,7 @@ impl Aarch64Codegen {
                 self.gen_call(expr);
                 return true;
             },
-            // 浮点局部变量从栈加载到 s0 (避免回退 0.0)
+            // M25: 浮点局部变量从栈加载到 s0 (避免回退 0.0)
             ExprKind::Local(ref name) => {
                 if let Some(&off) = self.locals.get(name) {
                     self.ldr_s0_sp(off);
@@ -152,7 +151,7 @@ impl Aarch64Codegen {
                     }
                 }
             },
-            // 浮点条件表达式: cond ? true_val : false_val
+            // M25: 浮点条件表达式: cond ? true_val : false_val
             // 用分支实现, 避免 fcsel 寄存器约束
             ExprKind::Conditional if expr.children.len() >= 3 => {
                 let lbl_false = self.fresh_label(".Lflt_cond_f");
@@ -173,7 +172,7 @@ impl Aarch64Codegen {
                 // gen_expr 不会调 gen_float_expr (ty 不是 float), 所以这里
                 // expr.ty 必然是 float, 直接返回 false 让上层走 fallback.
                 if !is_float_ty(&expr.ty) && !is_vector_ty(&expr.ty) && self.gen_expr(expr) {
-                    self.emit_insn(&Insn::raw(0x1e180000)); // scvtf s0, w0
+                    self.emit(&[0x00, 0x00, 0x18, 0x1e]); // scvtf s0, w0
                     return true;
                 }
             },
@@ -298,7 +297,7 @@ impl Aarch64Codegen {
                 if let Some(ExprLiteral::Int(v)) = expr.literal {
                     self.mov_w0_imm(trunc_i32(v));
                     // int to float: scvtf s0, w0
-                    self.emit_insn(&Insn::raw(0x1e180000));
+                    self.emit(&[0x00, 0x00, 0x18, 0x1e]);
                     self.zero_v1();
                     return true;
                 }
@@ -359,7 +358,7 @@ impl Aarch64Codegen {
                         // (gen_expr for float puts result in s0)
                     } else {
                         // int in w0 -> float in s0
-                        self.emit_insn(&Insn::raw(0x1e180000)); // scvtf s0, w0
+                        self.emit(&[0x00, 0x00, 0x18, 0x1e]); // scvtf s0, w0
                     }
                     self.zero_v1();
                 }

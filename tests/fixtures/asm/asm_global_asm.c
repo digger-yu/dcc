@@ -1,4 +1,4 @@
-// GlobalAsm/asm goto 残余测试
+// Phase 2: GlobalAsm/asm goto 残余测试
 // 编译: dcc -c -o /dev/null asm_global_asm.c
 // 预期: stderr 不包含 "emitted as nop"
 

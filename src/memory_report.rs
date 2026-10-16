@@ -116,6 +116,7 @@ pub fn print_size_report<W: Write>(
 /// Output format:
 /// ```text
 /// Memory region         Used Size  Available  % Used
+/// -------------------   ---------  ---------  -----
 /// FLASH (rx)               13023      65536   19.9%
 /// RAM (rwx)                  901      32768    2.8%
 /// ```

@@ -1,39 +1,5 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-/// GCC 把「const 局部 + 常量初值」当 ICE 用只在优化档位下成立（`-O2` 过、`-O0` 报
-/// “expression in static assertion is not constant”）。内核
-/// `drivers/nvme/common/auth.c` 的 `const size_t label_len = sizeof(label) - 1;`
-/// 后接 `static_assert(label_len <= 255)` 就是靠这个口径编过的；dcc 以 `-O2` 编
-/// 内核，解析期静态断言按同一口径折（可见 const 局部值表）。
-#[test]
-fn static_assert_accepts_const_local_with_constant_initialiser() {
-    let output = run_syntax_test(
-        "static-assert-const-local",
-        "int f(void)\n\
-         {\n\
-             static const char label[] = \"tls13 nvme-tls-psk\";\n\
-             const unsigned long label_len = sizeof(label) - 1;\n\
-             _Static_assert(label_len <= 255, \"label too long\");\n\
-             return (int)label_len;\n\
-         }\n",
-    );
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-}
-
-/// 反过来：运行时值不能进常量表，否则假的静态断言会被当成真。
-#[test]
-fn static_assert_rejects_runtime_variable() {
-    let output = run_syntax_test(
-        "static-assert-runtime-var",
-        "int f(int n)\n\
-         {\n\
-             _Static_assert(n <= 255, \"runtime value\");\n\
-             return n;\n\
-         }\n",
-    );
-    assert!(!output.status.success(), "runtime value must not be folded into a constant");
-}
-
 #[test]
 fn failed_static_assert_is_a_hard_error() {
     // 注意：_Static_assert 失败已降级为警告 (W0010) 以支持内核构建
@@ -178,7 +144,7 @@ fn typeof_generic_read_once_compiles() {
     assert_eq!(run_exe(&exe), 0);
 }
 
-// C23 constexpr
+// =================== C23 constexpr ===================
 
 /// constexpr 与 static 组合应正确解析
 #[test]
@@ -195,7 +161,7 @@ fn c23_constexpr_static_compile_and_run() {
     let _ = fs::remove_file(exe);
 }
 
-// C23 constexpr 函数
+// =================== C23 constexpr 函数 ===================
 
 /// C23 constexpr 函数: 解析为声明说明符, 等价 inline + always_inline
 #[test]
@@ -316,54 +282,6 @@ int main(void) { return (int)(__savesegment_ds() + __savesegment_cs()); }
     // ## 应被令牌拼接
     assert!(text.contains("__savesegment_ds"), "paste 'ds' missing: {text}");
     assert!(text.contains("__savesegment_cs"), "paste 'cs' missing: {text}");
-}
-
-/// 自引用宏名作为实参传进外层宏后必须仍然“涂蓝”（C11 6.10.3.4：被跳过的宏名
-/// token 此后不可再被替换），而 `##` 把它拼成**新 token** 后又是可展开的。
-///
-/// 两个站点：
-/// * `drivers/scsi/esp_scsi.c`：`#define esp_read8(REG) esp->ops->esp_read8(esp, REG)`
-///   在 `ESP_FAMILY(esp_read8(ESP_UID))` 里先作为实参展开，代换进 ESP_FAMILY
-///   替换体后重扫时禁用集换成了 {ESP_FAMILY}，旧实现于是把成员名 `esp_read8`
-///   当成新调用、收到 2 个实参而误报 E0211。
-/// * `include/linux/minmax.h`：`min(x,y)` 把已涂蓝的 `min` 传给 `__cmp(op,...)`
-///   去 `__cmp_op_##op`；拼接产物 `__cmp_op_min` 必须继续展开成 `<`。
-#[test]
-fn paint_blue_survives_argument_substitution_and_paste() {
-    let src = r#"
-#define rd(REG) p->ops->rd(p, REG)
-#define FAM(x) (((x) >> 4) & 0x0f)
-int a = FAM(rd(1));
-
-#define cmpop_min <
-#define cmp(op, x, y) ((x) cmpop_##op (y) ? (x) : (y))
-#define once(op, x, y) ({ int ux = (x); int uy = (y); cmp(op, ux, uy); })
-#define twice(op, x, y) once(op, x, y)
-#define mymin(x, y) twice(min, x, y)
-int b = mymin(2, 3);
-"#;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-E", "-x", "c", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn dcc");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(src.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let text = String::from_utf8_lossy(&out.stdout);
-    // 涂蓝的成员名不得被当成宏调用（错就会报 E0211 或留下占位符）。
-    assert!(text.contains("p->ops->rd(p, 1)"), "painted member call broken: {text}");
-    assert!(!text.contains('\u{3}'), "paint placeholder leaked into output: {text}");
-    // 拼出的新 token 仍可展开。
-    assert!(!text.contains("cmpop_min"), "pasted macro name left unexpanded: {text}");
-    assert!(text.contains("(ux) < (uy)"), "pasted token did not expand to '<': {text}");
 }
 
 /// #pragma pack / weak / STDC FENV_ACCESS / GCC diagnostic
@@ -538,7 +456,7 @@ fn m19_pragma_locale_accepted() {
     let _ = fs::remove_file(exe);
 }
 
-// C23 预处理全家族端到端
+// ====== M26: C23 预处理全家族端到端 ======
 // #elifdef / #elifndef 分支选择
 #[test]
 #[cfg(unix)]
@@ -753,7 +671,7 @@ fn fenv_pragma_parses_without_error() {
     );
 }
 
-/// typeof / __typeof__ operator.
+/// M3.4: typeof / __typeof__ operator.
 #[test]
 #[cfg(unix)]
 fn m3_4_typeof() {
@@ -978,7 +896,7 @@ fn preprocess_only_stdout() {
     );
 }
 
-// __pragma
+// =================== __pragma ===================
 
 /// __pragma(...) 应被接受 (无操作)
 #[test]
@@ -1001,6 +919,7 @@ int main(void) { return 0; }
 /// #error 宏展开后消息: 宏参数应出现在 error 消息中
 #[test]
 fn error_message_after_macro_expansion() {
+
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-macro-{}.c", std::process::id()));
     // 使用函数式宏展开后触发 #error
@@ -1034,6 +953,7 @@ int main(void) { CHECK(1); return 0; }
 /// #error 在头文件中的诊断应携带头文件源码行 (回归测试)
 #[test]
 fn error_in_header_carries_header_source_line_regression() {
+
     let dir = std::env::temp_dir();
     let hdr = dir.join(format!("dcc-err-hdr-{}.h", std::process::id()));
     let src = dir.join(format!("dcc-err-hdr-src-{}.c", std::process::id()));
@@ -1060,11 +980,11 @@ fn error_in_header_carries_header_source_line_regression() {
     assert!(stderr.contains("E0203"), "should have E0203: {stderr}");
 }
 
-// debug consumers: DWARF / BTF / addr2line validation
+// ====== debug consumers: DWARF / BTF / addr2line validation ======
 
-// COMDAT group (SHF_GROUP) integration tests
+// ===== COMDAT group (SHF_GROUP) integration tests =====
 
-// Cross-compile predefined macro tests
+// ===== Cross-compile predefined macro tests =====
 
 /// Verify that -fmacro-backtrace-limit=N configures the macro expansion
 /// recursion depth limit.
@@ -1121,61 +1041,7 @@ fn macro_backtrace_limit_configurable() {
     );
 }
 
-/// 顺序出现的「简单标识符别名」调用**不得**消耗宏递归深度。
-///
-/// `security/selinux/ss/policydb.c` 用 dcc 编出的 `.o` 里
-/// `.discard.annotate_insn` 的第 2 条重定位指向未定义符号 `__COUNTER__b`，objtool 报
-/// `bad .discard.annotate_insn entry: 1 of type 3`，整棵树的构建卡在
-/// `security/selinux/ss/policydb.o`。
-///
-/// 根因不在 `instrumentation_begin()`：`expand_with_disabled_inner` 对
-/// 「body 只有单个标识符」的宏（`#define cpu_to_le32 __cpu_to_le32` 这类转发别名）
-/// 走 tail_call 优化 —— 展开 `body+args` 后，把**同一层级的后续文本**丢给
-/// `expand_macros_map` 递归处理。递归本身没问题，但它用的是嵌套深度：块里每出现
-/// 一个这样的调用就 +1，而 `-fmacro-backtrace-limit` 默认 128。policydb.c 末尾有
-/// 上百个 `cpu_to_le32(...)`，深度爬过 128 后 `expand_with_disabled` 直接返回原文，
-/// 于是 `instrumentation_begin()` 的实参 `__COUNTER__` 没被展开，
-/// `__ASM_BREF` 的 `##` 把它拼成 `__COUNTER__b`。
-///
-/// 判据：同一函数里 200 次别名调用必须能编过，且不能出现深度上限告警
-/// （旧实现从第 ~129 个调用起把 `ALIAS` 原样留给解析器，直接报语法/隐式声明错误）。
-#[test]
-#[cfg(unix)]
-fn sequential_alias_calls_do_not_consume_macro_depth() {
-    let dir = std::env::temp_dir();
-    let tag = std::process::id();
-    let src = dir.join(format!("dcc-alias-depth-{tag}.c"));
-    let obj = dir.join(format!("dcc-alias-depth-{tag}.o"));
-    let mut content = String::from(
-        "static int identity(int x) { return x; }\n\
-         #define ALIAS identity\n\
-         int probe(void)\n{\n\tint s = 0;\n",
-    );
-    for _ in 0..200 {
-        content.push_str("\ts += ALIAS(1);\n");
-    }
-    content.push_str("\treturn s;\n}\n");
-    fs::write(&src, &content).expect("write fixture");
-    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-O1", "-fno-PIE", "-c", "-o"])
-        .arg(&obj)
-        .arg(&src)
-        .output()
-        .expect("run dcc");
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&obj);
-    assert!(
-        out.status.success(),
-        "200 个顺序别名调用应当编过（旧实现会因深度耗尽把 ALIAS 原样留下）: {stderr}"
-    );
-    assert!(
-        !stderr.contains("W0201") && !stderr.contains("depth limit"),
-        "顺序别名调用不是嵌套，不应触发宏深度上限: {stderr}"
-    );
-}
-
-// vDSO integration tests
+// ====== vDSO integration tests ======
 
 /// C99 hexadecimal floating-point constants: 0x1.5p3 form
 #[test]
@@ -1500,62 +1366,6 @@ _Static_assert(offsetof(struct s, a) == 0, "a offset");
         output.status.success(),
         "offsetof macro should work. stderr: {}",
         String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// `offsetof(T, arr[i])`：C11 6.7.9p6 的 member-designator 允许带下标，内核拿它写
-/// 布局断言（`drivers/tty/serial/serial_core.c:3581` 的
-/// `offsetof(struct serial_rs485, padding[1])`）。旧实现把 `[...]` **截掉不看**，
-/// 于是下标一律算成首元素偏移（该处给 12 而不是 16），断言假失败：实测 W0010 2 条，
-/// gcc 同文件 0 条。顺带钉住「顶层联合体」与「匿名联合体/结构体提升成员」两条路径。
-#[test]
-fn offsetof_member_path_accepts_array_subscripts() {
-    let src = r#"
-struct s {
-	unsigned int flags;
-	unsigned int a;
-	unsigned int b;
-	union {
-		unsigned int padding[5];
-		struct {
-			unsigned char addr_recv;
-			unsigned char addr_dest;
-			unsigned char padding0[2];
-			unsigned int padding1[4];
-		};
-	};
-};
-_Static_assert(offsetof(struct s, padding[1]) == 16, "one subscript");
-_Static_assert(offsetof(struct s, padding[4]) + 4u == sizeof(struct s), "tail subscript");
-_Static_assert(offsetof(struct s, padding1) == 16, "promoted through anon union+struct");
-struct m { int v[3][4]; };
-_Static_assert(offsetof(struct m, v[2][1]) == 2 * 4 * 4 + 1 * 4, "two subscripts");
-union u { long l; char c[8]; };
-_Static_assert(offsetof(union u, c[3]) == 3, "top-level union + subscript");
-"#;
-    let output = run_syntax_test("offsetof-subscripts", src);
-    assert!(
-        output.status.success(),
-        "offsetof 下标形式应能折叠. stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("W0010"), "这些断言 gcc 全部成立，不该有 W0010:\n{stderr}");
-}
-
-/// 反向对照：下标算出的偏移与断言不符时必须照样报 W0010 —— 修 `[...]` 不能顺手
-/// 把布局断言钝掉。
-#[test]
-fn offsetof_subscript_mismatch_is_still_reported() {
-    let src = r#"
-struct s { unsigned int a; unsigned int padding[5]; };
-_Static_assert(offsetof(struct s, padding[2]) == 8, "deliberately wrong");
-"#;
-    let output = run_syntax_test("offsetof-subscript-mismatch", src);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("W0010") || stderr.contains("deliberately wrong"),
-        "真写错的布局断言必须仍被报出来:\n{stderr}"
     );
 }
 
@@ -2012,7 +1822,7 @@ fn c23_attributes_compile_and_run() {
     assert!(stdout.contains("PASS"), "c23 attrs test should print PASS. got: {stdout}");
 }
 
-// Commit 10: OpenMP parallelization
+// ===== Commit 10: OpenMP parallelization =====
 
 #[test]
 fn openmp_parallel_for_pragma() {
@@ -2080,7 +1890,7 @@ int main(void) { return 0; }
     );
 }
 
-/// preprocessor verification — macro expansion, conditional
+/// M1.3: preprocessor verification — macro expansion, conditional
 /// compilation, token pasting, stringification, #undef, #ifndef,
 /// defined() operator.  Compare dcc -E output with gcc -E.
 #[test]
@@ -2152,7 +1962,10 @@ fn c11_std_headers_compat_macros_compile() {
         String::from_utf8_lossy(&coutput.stderr)
     );
     let bytes = fs::read(&obj).expect("read object");
-    let names: Vec<String> = elf64_syms(&bytes).into_iter().map(|s| s.name).collect();
+    let names: Vec<String> = elf64_syms(&bytes)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     for expected in ["a", "x", "foo", "main"] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -2257,326 +2070,4 @@ fn forced_include_comment_header_matches_gcc() {
     assert_eq!(dcc_lines, gcc_lines, "force-include 预处理输出与 gcc 不一致");
     // 夹具自身的两个宏必须真的被展开（而不是原样输出名字）
     assert_eq!(dcc_lines, vec!["int value = 7;".to_string(), "int w = 99;".to_string()]);
-}
-
-/// C23 `_BitInt` 字面量后缀 `wb` / `uwb`：必须作为整型常量的合法后缀被接受，
-/// 且在数值上等价于去掉后缀后的值（dcc 把位精确整型按宽度降级到标准整型）。
-/// 宿主 gcc 13 还不支持该后缀（GCC 14 才落地），因此这里是 dcc 自洽的运行期校验，
-/// 不依赖 gcc 对照。
-#[test]
-fn bitint_literal_suffix_wb_uwb_compiles_and_runs() {
-    let src = "\
-int a = 5wb;
-int b = 5uwb;
-int c = 0x1'fuwb;
-int d = 0xffuwb;
-_BitInt(12) f = 300wb;
-int main(void) {
-    int r = a + (int)b + c + (int)d + (int)f;
-    return r == (5 + 5 + 31 + 255 + 300) ? 0 : 1;
-}
-";
-    let (output, exe) = run_compile_and_run_flags("bitint-lit-suffix", src, &[]);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, "wb/uwb 字面量应求得 5+5+31+255+300 == 596");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// C23 `wb` / `uwb` 后缀在 `#if` 条件表达式里也必须被正确求值（不能把 `uwb`
-/// 的 `wb` 当成未知标识符），否则预处理器会静默给出错误结果。
-#[test]
-fn bitint_literal_suffix_evaluated_in_if_conditional() {
-    let src = "\
-#if 5uwb == 5 && 0x1fuwb == 31
-int ok = 1;
-#else
-#error \"wb/uwb 未在 #if 中被正确求值\"
-#endif
-int main(void) { return 0; }
-";
-    let output = run_syntax_test("bitint-lit-suffix-if", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-}
-
-/// C23 扩展浮点类型 `_FloatN` / `_FloatNx` 与字面量后缀 f16/f32/f64/f128/
-/// f32x/f64x/f128x：类型宽度须遵循 x86-64 的 TS 18661 格式等价，且字面量
-/// 后缀必须被正确剥离并求得正确值（此前 `1.5f16` 因后缀未被识别而被算成 0）。
-#[test]
-fn c23_extended_float_types_and_suffixes() {
-    let src = "\
-#include <stdio.h>
-int s32x = sizeof(_Float32x);
-int s64x = sizeof(_Float64x);
-int s128 = sizeof(_Float128);
-int s128x = sizeof(_Float128x);
-int main(void) {
-    _Float16 h = 1.5f16;
-    _Float32 f32 = 2.5f32;
-    _Float64 f64 = 3.5f64;
-    _Float128 f128 = 4.5f128;
-    _Float32x f32x = 5.5f32x;
-    _Float64x f64x = 6.5f64x;
-    _Float128x f128x = 7.5f128x;
-    int ok = (s32x == 8 && s64x == 16 && s128 == 16 && s128x == 16
-              && (int)(h * 2) == 3 && (int)f32 == 2 && (int)f64 == 3
-              && (int)f128 == 4 && (int)f32x == 5 && (int)f64x == 6
-              && (int)f128x == 7);
-    return ok ? 0 : 1;
-}
-";
-    let (output, exe) = run_compile_and_run_flags("c23-ext-float", src, &[]);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, "扩展浮点类型宽度/字面量后缀应求得预期值");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// `#if` 内的无符号运算按 `uintmax_t` 求值（C11 6.10.1p4）：`ULONG_MAX` 连续
-/// 右移不能在 `i64` 里溢出成 0，`0xffffffffffffffffu > 0` 也必须为真。
-/// 这条曾让 `lmathlib.c` 选中 32 位 PRN 分支，`math.random` 与 gcc 不同。
-#[test]
-#[cfg(unix)]
-fn pp_if_uintmax_arithmetic() {
-    let source = include_str!("../fixtures/c/pp_if_uintmax.c");
-    let rc = run_gcc_cross_check_opt("pp-if-uintmax", source, &["-O2"]);
-    assert_eq!(rc, 0, "`#if` 的 64 位分支选择应与 gcc 一致，got rc={rc}");
-}
-
-/// C23 `<stdfloat.h>` 由 dcc 内置提供（宿主 glibc 不一定带）：其 typedef
-/// float16_t..float128x_t 与 bfloat16_t 必须能被识别并正确参与运算。
-#[test]
-fn c23_stdfloat_h_typedefs_compile_and_run() {
-    let src = "\
-#include <stdfloat.h>
-float16_t a = 1.25f16;
-float32_t b = 2.5f32;
-float64_t c = 3.5f64;
-float128_t d = 4.5f128;
-float32x_t e = 5.5f32x;
-float64x_t f = 6.5f64x;
-float128x_t g = 7.5f128x;
-bfloat16_t h = 0;
-int main(void) {
-    return (int)(a + b + c + d + e + f + g) == 31 ? 0 : 1;
-}
-";
-    let (output, exe) = run_compile_and_run_flags("c23-stdfloat-h", src, &[]);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, "<stdfloat.h> typedefs 应正确参与运算");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// #define 落在函数式宏调用的实参中间：指令在扫描实参时立即执行，
-/// 实参在收尾 ')' 处一次性展开（C11 6.10.3.1）。预处理若在指令处切段，
-/// 宏调用会只看到前半截实参，后半截与 ')' 原样漏出（E0003）。
-/// 内核实例：drivers/gpu/drm/nouveau/include/nvif/ioctl.h 在
-/// struct_group_tagged(...) 实参里插 #define NVIF_IOCTL_V0_*。
-#[test]
-fn define_directive_inside_macro_arguments() {
-    let src = r#"
-#define TAG_(T) T
-#define GROUP_(TAG, NAME, ATTRS, MEMBERS...) \
-    union { \
-        struct { MEMBERS } ATTRS; \
-        struct TAG_(TAG) { MEMBERS } ATTRS NAME; \
-    } ATTRS
-#define GROUP(TAG, NAME, MEMBERS...) GROUP_(TAG, NAME, , MEMBERS)
-
-#define VAL 7
-struct s {
-    GROUP(hdr, __hdr,
-#define NAME_OFFSET 1
-        unsigned char version;
-        unsigned long token;
-    );
-    unsigned char data[];
-};
-
-int main(void) {
-    struct s v;
-    v.version = VAL;
-    v.__hdr.token = sizeof(v.__hdr);
-    return (v.version == 7 && v.__hdr.token == 16
-            && sizeof(v) == 16) ? 0 : 1;
-}
-"#;
-    let (output, exe) = run_compile_and_run("pp-define-inside-macro-args", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, "宏实参里的 #define 后成员列表/布局不对");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// 跨边界宏调用的链需要**多轮**重扫，两轮不够。
-///
-/// 函数式宏的替换体若以宏名结尾、实参表留在替换体外，展开结果要重扫
-/// 才能接成新调用；而新展开出的替换体又可能再留下跨边界调用。
-/// 下面是 nouveau push.h 的 PUSH_MTHD 派发链简化版（保留真实宏体形状）：
-///   PUSH_MTHD → PUSH_NV →(## 选 PUSH_NV_4)→ PUSH_NVSQ → PUSH
-///   →(## 选 PUSH_4D)→ PUSH_4 →…→ PUSH_1 →(## 拼 PUSH_MTHD_HDR)
-/// 旧实现只重扫一轮，实测 chan906f.c 残留 `PUSH_4D(,MTHD, …)` 报
-/// E0006 expected expression, got Comma。
-#[test]
-fn cross_boundary_macro_chain_needs_iterative_rescan() {
-    let src = r##"
-#define PUSH_ASSERT(c, m) do { } while (0)
-#define PUSH_HDR(p,o,n,f,s,m,c) do { } while (0)
-#define PUSH_DATA__(p, d, f, ...) do { (void)(d); } while (0)
-#define PUSH_MTHD_INC 4:4
-#define PUSH_DATA_(X,p,m,i0,i1,d,s,f,a...) PUSH_DATA__((p), (d), "-> "#m f, ##a)
-#define PUSH_1(X,f,ds,n,o,p,s,mA,dA) do {                             \
-	PUSH_##o##_HDR((p), s, mA, (ds)+(n));                         \
-	PUSH_##f(X, (p), X##mA, 1, o, (dA), ds, "");                  \
-} while(0)
-#define PUSH_2(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
-	PUSH_ASSERT((mB) - (mA) == (1?PUSH_##o##_INC), "mthd1");      \
-	PUSH_1(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
-	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
-} while(0)
-#define PUSH_3(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
-	PUSH_ASSERT((mB) - (mA) == (0?PUSH_##o##_INC), "mthd2");      \
-	PUSH_2(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
-	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
-} while(0)
-#define PUSH_4(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
-	PUSH_ASSERT((mB) - (mA) == (0?PUSH_##o##_INC), "mthd3");      \
-	PUSH_3(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
-	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
-} while(0)
-#define PUSH_1D(X,o,p,s,mA,dA) PUSH_1(X, DATA_, 1, 0, o, (p), s, X##mA, (dA))
-#define PUSH_2D(X,o,p,s,mA,dA,mB,dB) PUSH_2(X, DATA_, 1, 0, o, (p), s, X##mB, (dB), X##mA, (dA))
-#define PUSH_3D(X,o,p,s,mA,dA,mB,dB,mC,dC) PUSH_3(X, DATA_, 1, 0, o, (p), s, X##mC, (dC), X##mB, (dB), X##mA, (dA))
-#define PUSH_4D(X,o,p,s,mA,dA,mB,dB,mC,dC,mD,dD) PUSH_4(X, DATA_, 1, 0, o, (p), s, X##mD, (dD), X##mC, (dC), X##mB, (dB), X##mA, (dA))
-#define PUSH_(A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,IMPL,...) IMPL
-#define PUSH(A...) PUSH_(A, PUSH_10P, PUSH_10D,          \
-			    PUSH_9P , PUSH_9D,           \
-			    PUSH_8P , PUSH_8D,           \
-			    PUSH_7P , PUSH_7D,           \
-			    PUSH_6P , PUSH_6D,           \
-			    PUSH_5P , PUSH_5D,           \
-			    PUSH_4P , PUSH_4D,           \
-			    PUSH_3P , PUSH_3D,           \
-			    PUSH_2P , PUSH_2D,           \
-			    PUSH_1P , PUSH_1D)(, ##A)
-#define PUSH_NV_1(X,o,p,c,mA,d...) PUSH_##o(p,c,c##_##mA,d)
-#define PUSH_NV_2(X,o,p,c,mA,dA,mB,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,d)
-#define PUSH_NV_3(X,o,p,c,mA,dA,mB,dB,mC,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,dB, c##_##mC,d)
-#define PUSH_NV_4(X,o,p,c,mA,dA,mB,dB,mC,dC,mD,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,dB, c##_##mC,dC, c##_##mD,d)
-#define PUSH_NV_(A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,IMPL,...) IMPL
-#define PUSH_NV(A...) PUSH_NV_(A, PUSH_NV_10, PUSH_NV_10,       \
-				  PUSH_NV_9 , PUSH_NV_9,        \
-				  PUSH_NV_8 , PUSH_NV_8,        \
-				  PUSH_NV_7 , PUSH_NV_7,        \
-				  PUSH_NV_6 , PUSH_NV_6,        \
-				  PUSH_NV_5 , PUSH_NV_5,        \
-				  PUSH_NV_4 , PUSH_NV_4,        \
-				  PUSH_NV_3 , PUSH_NV_3,        \
-				  PUSH_NV_2 , PUSH_NV_2,        \
-				  PUSH_NV_1 , PUSH_NV_1)(, ##A)
-#define PUSH_NVSQ(A...) PUSH(MTHD, ##A)
-#define PUSH_MTHD_HDR(p,c,m,n) PUSH_HDR(p, INC_METHOD, "incr", "size %d", PUSH906F_SUBC_##c, m, n)
-#define PUSH_MTHD(A...) PUSH_NV(NVSQ, ##A)
-#define PUSH906F_SUBC_NV906F 0
-#define NV906F_SEMAPHOREA 0x10
-#define NV906F_SEMAPHOREB 0x14
-#define NV906F_SEMAPHOREC 0x18
-#define NV906F_SEMAPHORED 0x1C
-void f(void *push, unsigned addr, unsigned data) {
-    PUSH_MTHD(push, NV906F, SEMAPHOREA, 1, SEMAPHOREB, 2, SEMAPHOREC, 3, SEMAPHORED, 4);
-}
-"##;
-    let output = run_syntax_test("pp-cross-boundary-chain", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-}
-
-/// 对象式宏的替换体里也要执行 `##`（C11 6.10.3.3 对两类宏都适用；
-/// `##` 的操作数**不做**宏展开，所以拼的是原始 token `RATES` 而不是 `3`）。
-/// 内核实例：`drivers/usb/gadget/function/f_uac1.c` 把
-/// `DECLARE_UAC_FORMAT_TYPE_I_DISCRETE_DESC(UAC_MAX_RATES)` 声明出来的
-/// tag 用 `#define uac_format_type_i_discrete_descriptor \
-///  uac_format_type_i_discrete_descriptor_##UAC_MAX_RATES` 别名回去；
-/// 旧实现把 `##` 原样留在替换体里（E0004 expected identifier, got Hash）。
-#[test]
-fn object_like_macro_paste_in_replacement() {
-    let src = r#"
-#define RATES 3
-#define DECLARE_DESC(n) struct desc_##n { int freq[n]; }
-DECLARE_DESC(RATES);
-#define desc_type desc_##RATES
-static struct desc_type d = { { 1, 2, 3 } };
-int main(void) {
-    return (sizeof(d.freq) == 12 && d.freq[2] == 3) ? 0 : 1;
-}
-"#;
-    let (output, exe) = run_compile_and_run("pp-object-like-paste", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, "对象式宏替换体里的 ## 没有拼成标识符");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// GNU comma elision `,##A` 的**非空**语义：逗号 + A 原样展开（A 可以是
-/// 多个逗号分隔的实参），既不做 token 粘贴、也不套拼接保护标记。
-///
-/// 形状取自 `drivers/gpu/drm/nouveau/include/nvhw/drf.h`：
-/// `DRF_TD(A...) DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)(X, ##A)`，以及
-/// `nouveau_bo.h` 的 `NVBO_TD32(A...) DRF_TD(NVBO_RD32_, ##A)`。
-/// 旧实现把 A 展开后的整个实参串包进 `\x01..\x02` 保护标记，调用点的
-/// 实参切分只数得到 1 个 → "DRF_TD_ requires 11 arguments, but only 3
-/// given"，连带 nouveau dispnv50 (core507d/base507c/ovly827e) 与 tegra
-/// 全组 E0006。真实调用是 7 个参数（走 DRF_TD_N 分支），这里一并验证
-/// 展开后的值语义（`d##_##r` 等三重拼接仍成立）。
-#[test]
-fn variadic_comma_elision_keeps_args_separate() {
-    let src = r#"
-#define NVVAL_TEST_X(a, f, cmp, v) ((void)(f), ((a) cmp (v)))
-#define DRF_RD_X(e, p, o, d) (d)
-#define DRF_TD_N(X, e, p, o, d, r, f, cmp, v) \
-    NVVAL_TEST_X(DRF_RD_X(e, (p), (o), d##_##r), d##_##r##_##f, cmp, d##_##r##_##f##_##v)
-#define DRF_TD_I(X, e, p, o, d, r, i, f, cmp, v) 0
-#define DRF_TD_(X, _1, _2, _3, _4, _5, _6, _7, _8, _9, IMPL, ...) IMPL
-#define DRF_TD(A...) DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)(X, ##A)
-#define NVBO_RD32_(bo, off) 0
-#define NVBO_TD32(A...) DRF_TD(NVBO_RD32_, ##A)
-enum { N1_C0 = 1, N1_C0_DONE = 1, N1_C0_DONE_TRUE = 1 };
-int main(void) {
-    int bo = N1_C0;
-    int r = NVBO_TD32(&bo, 0, N1, C0, DONE, ==, TRUE);
-    return r == 1 ? 0 : 1;
-}
-"#;
-    let (output, exe) = run_compile_and_run("pp-comma-elision", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0, ",##A 非空时应把 A 的多个实参原样并入调用点参数列表");
-    let _ = std::fs::remove_file(&exe);
-}
-
-/// `##__VA_ARGS__` / `,##A` 插入的实参文本不得被后续 replace_all_params
-/// 二次替换：实参里的独立标识符与宏形参同名时（内核 `dev_err(dev, fmt, ...)`
-/// 两层转发下的 `daifmt->fmt`），旧实现会把 `daifmt->fmt` 的 `fmt` 改写成
-/// 格式串实参，得到 `daifmt->"%s: ..."`。
-///
-/// 站点：`drivers/gpu/drm/mediatek/mtk_hdmi_common.c` 的 E0004
-/// (expected identifier, got StringLit) 与 meson 的 E0004 (got Amp)。
-#[test]
-fn va_args_inserted_text_not_parameter_substituted() {
-    let src = r#"
-struct disp_fmt { int fmt; };
-static int sink(void *d, const char *f, ...) { (void)d; (void)f; return 0; }
-#define INNER(dev, fmt, ...) sink(dev, fmt, ##__VA_ARGS__)
-#define OUTER(dev, fmt, ...) INNER(dev, fmt, ##__VA_ARGS__)
-int main(void) {
-    struct disp_fmt daifmt = { 7 };
-    OUTER((void *)0, "%d\n", daifmt.fmt);
-    return 0;
-}
-"#;
-    let (output, exe) = run_compile_and_run("pp-vaargs-no-resubst", src);
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
-    let rc = run_exe(&exe);
-    assert_eq!(rc, 0);
-    let _ = std::fs::remove_file(&exe);
 }

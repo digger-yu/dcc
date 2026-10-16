@@ -3,7 +3,7 @@
 // 编译: dcc -c -o /dev/null asm_extended_forms.c
 // 预期: stderr 不包含 "emitted as nop"
 
-// 1. 随机数: rdrand/rdseed 非寄存器操作数
+// === 1. 随机数: rdrand/rdseed 非寄存器操作数 ===
 void test_rdrand_mem(void) {
     // rdrand 内存形式: F3 0F C7 /6
     asm volatile("rdrand (%rsp)");
@@ -16,7 +16,7 @@ void test_rdseed_mem(void) {
     asm volatile("rdseed 16(%rbx)");
 }
 
-// 2. 远控制流: 无后缀 ljmp/lcall + 间接形式 + imm16
+// === 2. 远控制流: 无后缀 ljmp/lcall + 间接形式 + imm16 ===
 void test_far_direct_nosuffix(void) {
     // ljmp/lcall 无后缀 (默认 32 位偏移)
     asm volatile("ljmp $0x08, $0x12345678");
@@ -49,7 +49,7 @@ void test_far_sized(void) {
     asm volatile("lcallw $0x1234, $0x08");
 }
 
-// 3. TSX: xbegin rel32 + xabort imm8 + xend
+// === 3. TSX: xbegin rel32 + xabort imm8 + xend ===
 void test_tsx_extended(void) {
     // xbegin 带大偏移立即数 (rel32 形式)
     asm volatile("xbegin $0x1000");
@@ -61,7 +61,7 @@ void test_tsx_extended(void) {
     asm volatile("xend");
 }
 
-// 4. AVX 带 imm 三操作数: 内存源操作数
+// === 4. AVX 带 imm 三操作数: 内存源操作数 ===
 void test_aeskeygen_mem(unsigned long long a) {
     __asm__ volatile (
         "movd %0, %%xmm0\n"
@@ -150,7 +150,7 @@ void test_insertps_mem(unsigned long long a) {
     );
 }
 
-// 5. SSE4.1 pinsr/pextr/extractps 内存操作数
+// === 5. SSE4.1 pinsr/pextr/extractps 内存操作数 ===
 void test_pinsrb_mem(void) {
     asm volatile("pinsrb $0, (%rsp), %%xmm0" : : : "xmm0", "memory");
 }
@@ -171,7 +171,7 @@ void test_extractps_mem(void) {
     asm volatile("extractps $0, %%xmm0, (%rsp)" : : : "xmm0", "memory");
 }
 
-// 6. AVX vpinsr*/vpextr*/vcvtps2ph 内存操作数
+// === 6. AVX vpinsr*/vpextr*/vcvtps2ph 内存操作数 ===
 void test_vpinsrb_mem(void) {
     asm volatile("vpinsrb $0, (%rsp), %%xmm0, %%xmm1" : : : "xmm0", "xmm1", "memory");
 }
@@ -184,12 +184,12 @@ void test_vcvtps2ph_mem(void) {
     asm volatile("vcvtps2ph $0, %%xmm0, (%rsp)" : : : "xmm0", "memory");
 }
 
-// 7. vextractpd XMM 寄存器目标
+// === 7. vextractpd XMM 寄存器目标 ===
 void test_vextractpd_xmm(void) {
     asm volatile("vextractpd $1, %%xmm0, %%xmm1" : : : "xmm0", "xmm1");
 }
 
-// 8. MMX: pshufw 寄存器 + 内存源
+// === 8. MMX: pshufw 寄存器 + 内存源 ===
 void test_pshufw_reg(void) {
     asm volatile("pshufw $0x1B, %mm0, %mm1");
     asm volatile("pshufw $0, %mm2, %mm3");
@@ -200,13 +200,13 @@ void test_pshufw_mem(void) {
     asm volatile("pshufw $0, 8(%rax), %mm1");
 }
 
-// 9. AMX: tilezero tmm 寄存器
+// === 9. AMX: tilezero tmm 寄存器 ===
 void test_tilezero(void) {
     asm volatile("tilezero %tmm0");
     asm volatile("tilezero %tmm1");
 }
 
-// 10. vextractps 内存目标
+// === 10. vextractps 内存目标 ===
 void test_vextractps_mem(unsigned long long a) {
     __asm__ volatile (
         "movd %0, %%xmm0\n"

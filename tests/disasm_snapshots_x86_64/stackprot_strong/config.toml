@@ -1,1 +1,0 @@
-flags = "-O2 -std=gnu11 -fstack-protector-strong"

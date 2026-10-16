@@ -8,7 +8,7 @@
  * avoid float varargs promotion differences.
  */
 
-/* SSE scalar baseline */
+/* ---- SSE scalar baseline ---- */
 
 __attribute__((noinline))
 double test_sse_addsd(double a, double b) {
@@ -54,7 +54,7 @@ double test_sse_divsd(double a, double b) {
     return result;
 }
 
-/* AVX-512 EVEX masked instructions */
+/* ---- AVX-512 EVEX masked instructions ---- */
 
 /* 16-element SIMD add via vaddps_z (512-bit EVEX 3-operand) */
 __attribute__((noinline))
@@ -117,7 +117,7 @@ float test_evex_vmovdqu32(float s) {
     return r;
 }
 
-/* CPU feature detection */
+/* ---- CPU feature detection ---- */
 
 /* Check if AVX-512F is supported via CPUID */
 static int has_avx512f(void) {

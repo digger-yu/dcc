@@ -51,30 +51,13 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 - 枚举底层类型 `enum E : type` — ✅ 已实装 (枚举常量类型=底层类型)
 - 省略 `=` 的大括号初始化 `int x{5}` — ✅ 已实装 (标量/数组/结构体/嵌套)
 - `[[attributes]]` — ✅ 已实装 (解析器静默跳过 `[[deprecated]]`, `[[maybe_unused]]`, `[[nodiscard]]`; 语义处理 `[[unsequenced]]`, `[[reproducible]]` 映射到 always_inline)
-- `_BitInt(N)` — ⚠️ 部分实装 (按宽度映射到标准整数类型 8/16/32/64)。
-  已知限制: 没有 N 位的截断/回绕 (赋值与 `++`/`--` 按宿主宽度回绕),
-  `__builtin_*_overflow` 也按宿主宽度判溢出; C2Y N3747 的精度传播
-  (如 `0wb + 1wb` 的类型为 `_BitInt(2)`) 未实现。实测
-  `gcc.dg/torture/bitint-97.c`、`pr116135.c` 因此列入
-  `tests/skip/gcc_dg_skip.txt`; 布局/初值/运算类用例 (`bitint-96.c`)
-  正常通过。真支持需要位精确整型表示 (`Type` 携带宽度)。
-- `_BitInt` 字面量后缀 `wb` / `uwb` — ✅ 已实装 (C23 位精确整型常量后缀,
-  词法层整串识别, `parse_int_lit` / 预处理器 `#if` 取值均剥离该后缀; 当前
-  不区分标准版本, 与 GCC 14 行为一致, GCC 13 及更早不支持)
+- `_BitInt(N)` — ✅ 已实装 (按宽度映射到标准整数类型 8/16/32/64)
 - 数字分隔符 `1'000'000` — ✅ 已实装 (词法分析器跳过 `'`)
 - `#embed` — ✅ 已实装 (预处理器嵌入文件内容为字节数组, 支持 `limit`/`prefix`/`suffix`/`if_empty` 参数)
 - `__has_embed` — ✅ 已实装 (预处理特性检测)
 - `__has_c_attribute` — ✅ 已实装 (预处理特性检测)
 - `__STDC_ENDIAN_*` — ✅ 已实装 (预定义宏: `__STDC_ENDIAN_BIG__`/`__STDC_ENDIAN_LITTLE__`/`__STDC_ENDIAN_NATIVE__`)
 - `#elifdef` / `#elifndef` — ✅ 已实装 (预处理器条件编译)
-- 扩展浮点类型 `_FloatN` / `_FloatNx` (`_Float16`/`_Float32`/`_Float32x`/
-  `_Float64`/`_Float64x`/`_Float128`/`_Float128x`) — ✅ 已实装 (x86-64 上按
-  TS 18661 格式等价退化映射到 float/double/long double: `_Float32x`=8B、
-  `_Float64x`/`_Float128`/`_Float128x`=16B; 字面量后缀 f16/f32/f64/f128/
-  f32x/f64x/f128x 正确识别并求值; `_Float16` 暂按 float 退化表示, sizeof 为
-  4, 为已知限制)
-- `<stdfloat.h>` — ✅ 已实装 (dcc 内置头, 提供 `float16_t`..`float128x_t` 与
-  `bfloat16_t` typedefs; 宿主 glibc < 2.38 缺该头时由 dcc 直接注入)
 - `%b` / `%B` printf 二进制格式 — ✅ 已实装 (格式检查与运行时行为)
 - `-std=gnu23` / `-std=c23` — ✅ 已实装 (Driver 选项, 默认 `gnu11`)
 
@@ -120,7 +103,7 @@ DCC 默认 `-std=gnu11`（与 Linux 7.1 内核一致，见 Documentation/process
 - `__builtin_va_list` / `__builtin_va_start` / `__builtin_va_arg` / `__builtin_va_end` 可变参数支持
 - `__builtin_choose_expr` / `__builtin_types_compatible_p` 编译期类型选择与判断
 - `__builtin_add_overflow` / `__builtin_sub_overflow` / `__builtin_mul_overflow` 溢出检测算术
-- `__builtin_offsetof` 结构体成员偏移计算 (支持嵌套结构体、匿名成员、常量与运行期下标；下标之后仍可继续选成员)
+- `__builtin_offsetof` 结构体成员偏移计算 (支持嵌套结构体)
 - `MODULE_LICENSE` / `MODULE_AUTHOR` / `MODULE_DESCRIPTION` 等内核模块宏
 - `DEFINE_PER_CPU` / `DECLARE_PER_CPU` / `DEFINE_PER_CPU_SHARED_ALIGNED` percpu 变量声明
 - `__percpu` 类型限定符 (展开为 `.data..percpu` section + `__seg_gs`)

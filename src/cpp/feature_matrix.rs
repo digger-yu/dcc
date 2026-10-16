@@ -5,9 +5,9 @@
 //! - auto mode: 判断是否可以走 native path
 //! - smoke test: 标记迁移保护用例
 //!
-//! 能力按迁移推进顺序排列，逐步从 legacy 迁移到 native。
+//! 能力按方案文档的 Stage 顺序排列，逐步从 legacy 迁移到 native。
 //!
-//! ## 多档支持级别
+//! ## 多档支持级别 (Stage 0)
 //!
 //! 每个特性分为四档支持度，反映"该特性已经走到哪一步":
 //!
@@ -18,14 +18,14 @@
 //!   (Auto 模式下此档会走 native)
 //!
 //! `native_supported()` 历史上等价于"end_to_end_supported"——为避免
-//! 一次性收紧该断言后产生大量依赖该语义的回归,
+//! 在 Stage 0 一次性收紧该断言后产生大量依赖该语义的回归,
 //! 这里保持 `native_supported()` 含义不变, 但额外提供 `level()` 与
 //! `end_to_end_supported()` 给 driver 与测试使用.
 
-/// C++ 特性能力标识。
+/// C++ 特性能力标识。每个能力对应方案中一个迁移里程碑。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CppFeature {
-    // 普通 class / 函数 (端到端 native 默认候选)
+    // --- Stage 3: 普通 class / 函数 (端到端 native 默认候选) ---
     /// 自由函数（无类，无模板）
     FreeFunction,
     /// 普通 class (字段 + 方法, 无继承, 无虚函数)
@@ -37,7 +37,7 @@ pub enum CppFeature {
     /// 引用类型（T&，ABI 降级为指针）
     ReferenceType,
 
-    // 非虚继承
+    // --- Stage 4: 非虚继承 ---
     /// 单继承 / 多重非虚继承
     NonVirtualInheritance,
     /// 基类构造顺序
@@ -45,7 +45,7 @@ pub enum CppFeature {
     /// 构造委托
     DelegatingCtor,
 
-    // 虚函数
+    // --- Stage 5: 虚函数 ---
     /// 虚函数 / vtable（无虚继承）
     VirtualFunction,
     /// vptr 初始化
@@ -53,19 +53,19 @@ pub enum CppFeature {
     /// this-adjust thunk（非虚偏移）
     ThisAdjustThunk,
 
-    // 虚继承
+    // --- Stage 6: 虚继承 ---
     /// 虚继承 / vbase offset
     VirtualInheritance,
     /// diamond 虚继承
     DiamondVirtualInheritance,
 
-    // RTTI
+    // --- Stage 7: RTTI ---
     /// typeid / type_info
     TypeId,
     /// dynamic_cast（upcast / downcast / cross-cast）
     DynamicCast,
 
-    // 模板
+    // --- Stage 8: 模板 ---
     /// 函数模板实例化
     FunctionTemplate,
     /// 类模板实例化
@@ -73,13 +73,13 @@ pub enum CppFeature {
     /// 模板偏特化
     PartialSpecialization,
 
-    // 异常
+    // --- Stage 9: 异常 ---
     /// throw / catch
     Exception,
     /// 栈对象析构 cleanup（异常路径）
     DtorCleanup,
 
-    // 其他高级特性（长期目标）
+    // --- 其他高级特性（长期目标） ---
     /// namespace
     Namespace,
     /// operator 重载
@@ -96,7 +96,7 @@ pub enum CppFeature {
     Concept,
     /// module
     Module,
-    /// 依赖名代入 (修过的 `NtExpr` / `TplMember` 路径):
+    /// 依赖名代入 (Stage 8 修过的 `NtExpr` / `TplMember` 路径):
     /// 形如 `enable_if<is_pointer<T>::value, int>::type` /
     /// `TplStaticAccess<T>` 等需要在实例化期把模板形参替换进表达式
     /// 与类型表达式的情形. 独立登记以便 verbose 看到具体哪种特性
@@ -104,12 +104,12 @@ pub enum CppFeature {
     DependentTemplateArg,
 }
 
-/// C++ 特性当前所达到的支持档位 (多档支持矩阵).
+/// C++ 特性当前所达到的支持档位 (Stage 0 多档支持矩阵).
 ///
 /// 各档是单调升级的:
 /// `Parsed` ≤ `SemaResolved` ≤ `Lowered` ≤ `EndToEnd`.
 ///
-/// 升级由原生后端实现推进; 当前真实状态由单元测试锁定.
+/// 升级由原生后端 Stage 推进推进; 当前真实状态由单元测试锁定.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CppSupportLevel {
     /// 仅被 lexer/parser 识别, 未做语义 / 降级
@@ -134,7 +134,7 @@ impl CppSupportLevel {
 }
 
 impl CppFeature {
-    /// 特性对应的 **PascalCase 变体名** (`FunctionTemplate` /
+    /// Stage 10.3: 特性对应的 **PascalCase 变体名** (`FunctionTemplate` /
     /// `PartialSpecialization` / `DependentTemplateArg` 等), 用于
     /// `feature@level` 形式的 fallback 聚合键, 与 `verbose --features=class`
     /// 等已有口径保持一致。
@@ -202,32 +202,32 @@ impl CppFeature {
             Self::StaticInitGuard => "static init guard",
             Self::Coroutine => "coroutine",
             Self::Concept => "concept",
-            Self::Module => "module",
-            Self::DependentTemplateArg => "dependent template arg",
+        Self::Module => "module",
+        Self::DependentTemplateArg => "dependent template arg",
         }
     }
 
     /// 当前特性达到的支持档位.
     ///
-    /// 当前基准反映最小端到端子集 (plain class / free
-    /// function / member function / ctor/dtor / reference type)，以及
-    /// 已完成的 throw/catch (zero-cost EH: invoke + landing pad + LSDA + 表驱动
+    /// 当前基准反映 Stage 3 完成的最小端到端子集 (plain class / free
+    /// function / member function / ctor/dtor / reference type) 与 Stage 9
+    /// 完成的 throw/catch (zero-cost EH: invoke + landing pad + LSDA + 表驱动
     /// 展开)。其他特性按"已解析但未端到端验证"标记为 `Parsed`/`Lowered`/...,
-    /// 逐档升级。
+    /// 由 Stage 推进逐档升级。
     ///
     /// 注意: Auto 模式仅在 `EndToEnd` 档特性上才走 native; 其它档位触发
     /// fallback, 由 driver 的 capability tracing 记录.
     pub fn level(&self) -> CppSupportLevel {
         use CppSupportLevel as Lvl;
         match self {
-            // 已端到端验证
+            // Stage 3: 已端到端验证
             Self::FreeFunction => Lvl::EndToEnd,
             Self::PlainClass => Lvl::EndToEnd,
             Self::MemberFunction => Lvl::EndToEnd,
             Self::CtorDtor => Lvl::EndToEnd,
             Self::ReferenceType => Lvl::EndToEnd,
 
-            // 已有 native lowering 与集成测试覆盖的能力. 保持这些
+            // 已有 native lowering 与集成测试覆盖的能力. Stage 0 保持这些
             // 能力的默认路径不变, 避免 Auto 因矩阵细化而回退到不兼容的
             // legacy C 文本路径.
             Self::NonVirtualInheritance
@@ -252,18 +252,18 @@ impl CppFeature {
             | Self::Concept
             // 协程由 `coroutine_lower` 在 native 管线之前重写为普通函数 +
             // 状态机; 模块由 driver 的 BMF 接口/导入 splice 后走同一条
-            // native 管线, 两者都有端到端集成测试 (能力矩阵)。
+            // native 管线, 两者都有端到端集成测试 (Stage 0 矩阵)。
             | Self::Coroutine
             | Self::Module => Lvl::EndToEnd,
 
-            // 异常端到端已通 (zero-cost EH, 与 g++ 产物交叉验证)
+            // Stage 9: 异常端到端已通 (zero-cost EH, 与 g++ 产物交叉验证)
             Self::Exception => Lvl::EndToEnd,
 
-            // 依赖名代入 (NtExpr / TplMember 替换路径) 已能
+            // Stage 10.2: 依赖名代入 (NtExpr / TplMember 替换路径) 已能
             // 在 sema / template 管线产出替换后的实参, 但实例化期还需
             // Sema::can_serve_features 二次校验. 落到 `Parsed` 档以让
             // monotonic 测试不被破坏, verbose 仍能看到具体哪种 fallback
-            // (`record_unsupported_feature` 会读取这里).
+            // (Stage 10.3 的 `record_unsupported_feature` 会读取这里).
             Self::DependentTemplateArg => Lvl::Parsed,
         }
     }
@@ -464,8 +464,8 @@ mod tests {
     #[test]
     fn feature_levels_are_monotonic_and_end_to_end_subset() {
         // 端到端支持的特性集合必须只来自 EndToEnd 档.
-        // 这个测试锁死能力矩阵的对外契约.
-        // 端到端基线由 level() 唯一决定，测试显式检查矩阵中所有
+        // 这个测试锁死 Stage 0 能力矩阵的对外契约.
+        // Stage 0 的端到端基线由 level() 唯一决定，测试显式检查矩阵中所有
         // EndToEnd 特性，而不是维护一份容易过期的子集列表.
         // 矩阵契约: 任何声称 EndToEnd 的特性都必须能被 native lowering
         // 处理, 否则 Auto 模式会把 TU 交给无法表达该语义的路径.
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn native_supported_includes_end_to_end_features() {
-        // native_supported() 保留 lowering 覆盖面语义,
+        // Stage 0: native_supported() 保留 lowering 覆盖面语义,
         // 因此它至少包含所有端到端支持的特性. 同样遍历全量矩阵.
         for f in ALL {
             assert!(!f.end_to_end_supported() || f.native_supported());

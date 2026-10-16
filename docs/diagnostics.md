@@ -1,6 +1,6 @@
 # DCC 错误诊断码参考
 
-> 最后更新：2026-11-06  
+> 最后更新：2026-08-28  
 > 实现：`src/diagnostics.rs` · 回归：`tests/errors.rs` + `tests/fixtures/errors/`
 
 本文档是 DCC **Diagnostic 错误/警告码**的权威说明。CLI 参数错误（`dcc: error: …`，无 `[Exxxx]`）不在编号体系内，见 [CLI 非编号错误](#cli-非编号错误)。
@@ -75,7 +75,7 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 | `E01xx` | 0103–0104 | C++20 Modules（ODR / 接口缺失） | `src/driver.rs`, `src/cpp/modules.rs` |
 | `E02xx` | 0200–0209 | Preprocessor（`#` 指令） | `src/preproc.rs` |
 | `W02xx` | 0200–0201 | Preprocessor 警告 | `src/preproc.rs` |
-| `E03xx` | 0300–0312 | 目标/代码生成/链接 | `src/driver.rs`, `src/codegen/x86_64.rs`, `src/link/mod.rs` |
+| `E03xx` | 0300–0311 | 目标/代码生成/链接 | `src/driver.rs`, `src/codegen/x86_64.rs`, `src/link/mod.rs` |
 | `E10xx` | 1001–1010 | Typed IR（语义/降级） | `src/ir.rs` |
 | `W03xx` | 0301–0313 | 类型转换/OpenMP 警告 | `src/parser.rs`, `src/driver.rs` |
 | `W04xx` | 0400–0403 | PCH 警告 | `src/preproc.rs` |
@@ -136,7 +136,7 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 
 ---
 
-## 4. Driver：`E0100`–`E0104`、`E0300`–`E0312`
+## 4. Driver：`E0100`–`E0104`、`E0300`–`E0311`
 
 驱动层：读源、写产物、调汇编器、目标选项、代码生成后端，以及 C++20 Modules 接口装载/ODR。
 
@@ -150,9 +150,7 @@ SARIF 输出经 `render_sarif` 统一序列化，消息体走 JSON 转义（`"` 
 | **E0300** | `floating-point code requires SSE…` | SSE 与浮点代码冲突 | `-mno-sse` 且 TU 含 float/double | `e0300.stderr.snap` |
 | **E0301** | `dcc C backend failed for …` / `cannot write …` | 代码生成后端失败或写输出失败 | dcc C 后端非零退出；输出文件写入失败 | — |
 | **E0310** | `a __global__ function '…' cannot also be __host__ or __device__` | CUDA 函数限定符冲突 | `__global__` 与 `__host__`/`__device__` 同时出现 | — |
-| **E0311** | `unsupported inline asm instruction …` / `… cannot be encoded by dcc …` | mini-asm 编码失败：助记符不在表内，或操作数形态超出表能力 | `--asm-fallback=error`（默认）且内联汇编不可编码 | `asm_fallback_default_is_hard_error`、`mini_asm_*_is_hard_error` |
-| **E0312** | `--asm-fallback=gas is unavailable for <arch> target` | 目标后端还不能把整个 TU 渲染成真 GAS 文本（`Feature::GasTextOutput`） | `--asm-fallback=gas` 用于不具备该能力的后端 | `asm_fallback_requires_gas_text_capability` |
-| **E0321** | `inline asm output operands N and M are both bound to storage '…'` | 同一条 asm 的两个输出被绑到同一块存储（绑定错，不是编码器能力问题） | `codegen/x86_64/asm/opmap.rs` 的 fail-closed 闸门命中；不走 `E0311` 透传通道，因为 `--asm-fallback=gas` 的提示在这里是误导 | `e0321_asm_output_conflict`（另见 `tests/fixtures/opt/ssa_asm_output_slot_alignment.c` 的绿灯对照） |
+| **E0311** | `unsupported inline asm instruction …` / `… needs …` | mini-asm 编码失败 | 未识别 mnemonic 或已识别指令的不合法操作数 | `mini_asm_*_is_hard_error` 测试 |
 
 **CLI 形式的 E0100**：无输入文件时，`cli.rs` 直接输出 `dcc: error: no input file`（无 `[E0100]`），exit 2。语义等价于 Diagnostic E0100。
 
@@ -251,7 +249,7 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 | **W0007** | `mixing named and unnamed asm operands` | 命名/位置混用 | asm 语句中部分操作数有 `[name]` 部分没有 | — |
 | **W0008** | `…` | mini-asm 非法操作数降级 | 模板操作数缺失/越界、matching constraint 数字无效、重复 asm 操作数名等 | — |
 
-IR/Parser 降级警告 `W1000`–`W1015` 详见 第 3 节 末尾表格。
+IR/Parser 降级警告 `W1000`–`W1015` 详见 §3 末尾表格。
 
 ### 类型转换警告：`W0301`–`W0302`
 
@@ -307,7 +305,7 @@ dcc: error: <message>
 | 路径归一化 | 绝对路径 → `<file>`；`secret.h` → `<secret.h>` |
 | 更新命令 | `DCC_UPDATE_SNAPSHOTS=1 cargo test --test errors --release` |
 | 脚本 | `bash scripts/update_error_snapshots.sh`（Linux） |
-| CI | `.github/workflows/ci.yml` 中 `cargo test --release` |
+| CI | `.github/workflows/e2e.yml` 中 `cargo test --release` |
 
 **平台限制**：
 
@@ -345,7 +343,7 @@ dcc: error: <message>
 ## 11. 添加新错误码 checklist
 
 1. 在对应子系统 `src/*.rs` 中使用 `Diagnostic::err` / `warn` 或 `err_here` / `warn_here`
-2. 选用未占用编号（参见 第 2 节 号段表，注意 Legacy Link 仍用 `E02xx`）
+2. 选用未占用编号（参见 §2 号段表，注意 Legacy Link 仍用 `E02xx`）
 3. 在 `tests/fixtures/errors/` 添加最小触发 `.c` + 运行 snapshot 更新
 4. **更新本文档**对应表格行
 5. 若用户可见频率高，在 `docs/architecture.md` 保留一行链接即可

@@ -1,6 +1,7 @@
 // src/codegen/shared/control_flow.rs - 控制流处理框架
+// Phase C: 数据驱动代码生成架构重构
 //
-// IF/ELSE/WHILE/DO/FOR/SWITCH 的控制流模式在所有 ISA 后端中相同
+// 第一性原理：IF/ELSE/WHILE/DO/FOR/SWITCH 的控制流模式在所有 ISA 后端中相同
 // 目标：提取通用控制流生成逻辑，智能选择最佳实现策略
 
 use crate::ast::{Block, Expr, Stmt, Type, UnOp};
@@ -35,7 +36,6 @@ fn expr_span(expr: &Expr) -> crate::diagnostics::Span {
         | Expr::CompoundLit { span, .. }
         | Expr::AsmExpr { span, .. }
         | Expr::VaArg { span, .. }
-        | Expr::VaArgPack { span, .. }
         | Expr::Cast { span, .. }
         | Expr::InitList { span, .. }
         | Expr::StmtExpr { span, .. } => span.clone(),
@@ -136,7 +136,7 @@ pub trait ControlFlowBackend {
     /// Create a new control flow state
     fn create_state(&self) -> ControlFlowState;
 
-    // ISA-SPECIFIC HOOKS
+    // === ISA-SPECIFIC HOOKS (Critical for Phase 2 Migration) ===
 
     /// Emit jump with explicit kind (Je, Jne, Jl, Jb, etc.)
     /// This replaces the generic conditional_jump for complex cases
@@ -601,14 +601,6 @@ impl<'a, CF: ControlFlowBackend> ControlFlowLoweringEngine<'a, CF> {
     }
 
     /// Determine optimal switch lowering strategy
-    ///
-    /// **死脚手架，不要照抄**：全仓零个 `impl ControlFlowBackend`，
-    /// 所以本函数与下面的 `lower_switch_with_jump_table` 从未被调用过。x86_64 真实的
-    /// switch 降级在 `src/ssa/structure.rs`（if 链）与同处的稠密跳表改写（`goto *表[idx]`）
-    /// 里，两边都按**源码物理次序**发臂体（`default` 排到末尾会让上一个臂误落入它）。
-    /// 本函数的「density > 50% 且 ≥ 3 臂」看着合理，但与真实降级共享的那套拒接判据
-    /// （区间 case、非整型 selector、非空 prelude、`__int128`）都没算 —— 照抄它就静默误编译。
-    #[deprecated(note = "未接线的脚手架：真实降级在 src/ssa/structure.rs；不要在这里扩")]
     fn should_use_jump_table(&self, cases: &[crate::ast::Case]) -> bool {
         // Count dense case values
         let mut min_val = u64::MAX;
@@ -636,12 +628,6 @@ impl<'a, CF: ControlFlowBackend> ControlFlowLoweringEngine<'a, CF> {
     }
 
     /// Lower switch using jump table
-    ///
-    /// **未接线，且形态本身就是错的**：它收下 `_cases` 却根本不读，
-    /// 只发一个空标号表 + default 臂 ⇒ 任何按它扩的实现都会把命中的 `case` 静默丢掉。
-    /// 真实的跳表降级（静态局部表 + 界检 + `goto *表[idx]`，以及为什么必须只
-    /// 对非结构化函数做）在 `src/ssa/structure.rs::lower_switch_to_jumptable`。
-    #[deprecated(note = "未接线且丢弃 cases：真实降级在 src/ssa/structure.rs")]
     fn lower_switch_with_jump_table(
         &mut self,
         scrutinee: &Expr,

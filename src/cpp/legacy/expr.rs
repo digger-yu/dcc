@@ -1,6 +1,6 @@
 //! Legacy 表达式降级: C++ 表达式/语句形态到 C 文本的转换 pass。
 //!
-//! 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 成员访问、构造/析构调用点、
+//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 成员访问、构造/析构调用点、
 //! 花括号初始化、函数式转换、`new`/`delete`、成员函数定义等**语句与表达式**级别的文本改写。
 //! native path 由 `cpp::sema` 建 HIR、`cpp::lower_ir` 出 IR, 不经过本模块。
 
@@ -1102,7 +1102,7 @@ pub(crate) fn replace_cpp_constructs(s: &str) -> String {
     result = strip_gcc_attributes(&result);
     // 展平 namespace 限定符: std::string → std_string
     // 必须在 clean_struct_bodies 之前运行, 否则 struct 体内
-    // 类型名仍含 :: 导致后续处理出错
+    // 的类型名仍含 :: 导致后续处理出错
     result = flatten_scope_operators(&result);
     // 删除模板定义 (C 不支持模板)
     result = remove_template_definitions(&result);
@@ -1373,7 +1373,7 @@ pub(crate) fn replace_constructors(s: &str) -> String {
                 i += 1;
                 continue;
             }
-            // 后面应该是相同的类名 (构造函数)
+            // :: 后面应该是相同的类名 (构造函数)
             let j = i + 2;
             let mut name_end = j;
             while name_end < len && is_ident_char(bytes[name_end]) {

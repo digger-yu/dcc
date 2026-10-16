@@ -27,7 +27,7 @@
 //   -flto-partition=N   : 接受但忽略 (单分区已够)
 //   --lto-partitions=N  : 同上
 //
-// 所有这些特性都映射到 ELF 文件的某个具体节/段/动态项
+// 第一性原理：所有这些特性都映射到 ELF 文件的某个具体节/段/动态项
 // (program header / section header / dynamic entry / 节标志位)。
 // 真正可观测的产出是 ELF 文件,不是 CLI 参数本身。
 
@@ -580,7 +580,7 @@ mod tests {
         assert!(entries.contains(&0x8u64)); // DF_BIND_NOW
     }
 
-    // --compress-debug-sections=zstd 压入 .debug_*
+    // P3.1: --compress-debug-sections=zstd 压入 .debug_*
     // 节, 走 zstd::encode_all(级别 3), 并加 ELF 压缩头
     // (ch_type=2, ch_size=原始大小, ch_addralign=对齐).
     // 验证: 调用 compress_debug_sections(layout, "zstd") 后

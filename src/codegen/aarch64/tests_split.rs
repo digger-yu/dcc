@@ -18,7 +18,7 @@ fn aarch64_ir_return_add() {
     assert_eq!(u16::from_le_bytes([obj[18], obj[19]]), 183);
 }
 
-// div/mod 真实 sdiv/msub 替代 0
+// M7 修复: div/mod 真实 sdiv/msub 替代 0
 // 验证: aarch64 编译 (a / b) 与 (a % b) 不再退化为 0
 // 注: 使用 opaque 函数防止常量折叠
 #[test]
@@ -40,7 +40,7 @@ fn aarch64_ir_div_mod_emit_sdiv_msub() {
     assert!(text, "expected sdiv w0, w0, w1 (0x9ac00c20) in aarch64 text");
 }
 
-// 移位真实 lslv/lsrv 替代 0
+// M7 修复: 移位真实 lslv/lsrv 替代 0
 // lslv w0, w0, w1: 0x1A302000 LE = 00 20 30 1A
 // lsrv w0, w0, w1: 0x1A342000 LE = 00 20 34 1A
 #[test]
@@ -62,7 +62,7 @@ fn aarch64_ir_shifts_emit_lslv_lsrv() {
     assert!(has_lslv || has_lsrv, "expected lslv/lsrv in aarch64 text");
 }
 
-// 聚合类型参数按引用传递
+// M7 修复: 聚合类型参数按引用传递
 // 验证: 调函数时,若参数是 local struct, 发射 add xN, sp, #off
 // add x0, sp, #imm12 编码: bits[31:24]=0x91, bits[7:5]=0b000 (sf=1)
 // 简化检测: byte3 == 0x91
@@ -82,10 +82,10 @@ fn aarch64_aggregate_arg_by_ref() {
     cg.compile(&module);
     let obj = cg.build_output();
     let has_adr = obj.windows(4).any(|w| w[3] == 0x91 && w[2] == 0x00);
-    assert!(has_adr, "expected add xN, sp, #imm (by-ref aggregate)");
+    assert!(has_adr, "expected add xN, sp, #imm (M7 by-ref aggregate)");
 }
 
-// 谓词指令 CCMP/CSEL/CSINC 发射验证
+// M8: 谓词指令 CCMP/CSEL/CSINC 发射验证
 #[test]
 fn aarch64_ccmp_csel_csinc_emit() {
     let mut cg = Aarch64Codegen::new(
@@ -116,7 +116,7 @@ fn aarch64_ccmp_csel_csinc_emit() {
     assert!(has_csinc, "expected csinc w0, w0, w1, eq");
 }
 
-// 双精度浮点比较发射验证
+// M8: 双精度浮点比较发射验证
 #[test]
 fn aarch64_fcmp_double_emit() {
     let mut cg = Aarch64Codegen::new(
@@ -136,7 +136,7 @@ fn aarch64_fcmp_double_emit() {
     assert!(has_fcmp_s0, "expected fcmp s0, #0.0");
 }
 
-// 缓存维护指令发射验证
+// M8: 缓存维护指令发射验证
 #[test]
 fn aarch64_cache_maintain_emit() {
     let mut cg = Aarch64Codegen::new(
@@ -164,7 +164,7 @@ fn aarch64_cache_maintain_emit() {
     assert!(has_ic_iallu, "expected ic iallu");
 }
 
-// 后置索引寻址发射验证
+// M8: 后置索引寻址发射验证
 #[test]
 fn aarch64_post_index_addring_emit() {
     let mut cg = Aarch64Codegen::new(
@@ -195,7 +195,7 @@ fn aarch64_post_index_addring_emit() {
     assert!(has_pre_str, "expected str pre-index");
 }
 
-// BL 范围校验
+// M8: BL 范围校验
 #[test]
 fn aarch64_bl_range_check() {
     assert!(Aarch64Codegen::bl_offset_in_range(0));
@@ -205,7 +205,7 @@ fn aarch64_bl_range_check() {
     assert!(!Aarch64Codegen::bl_offset_in_range(-0x8000001));
 }
 
-// ADR 范围校验
+// M8: ADR 范围校验
 #[test]
 fn aarch64_adr_range_check() {
     assert!(Aarch64Codegen::adr_offset_in_range(0));
@@ -215,7 +215,7 @@ fn aarch64_adr_range_check() {
     assert!(!Aarch64Codegen::adr_offset_in_range(-0x100001));
 }
 
-// AArch64 TLSDESC 访问序列 单元测试
+// M25: AArch64 TLSDESC 访问序列 单元测试
 // 验证 emit_tlsdesc_access 发出
 //   adrp x0, :tlsdesc:sym          (R_AARCH64_TLSDESC_ADR_PAGE21)
 //   ldr  x1, [x0, :tlsdesc_lo12:sym] (R_AARCH64_TLSDESC_LD64_LO12)
@@ -331,7 +331,7 @@ fn aarch64_tlsdesc_opt_emits_5_relocations() {
     }
 }
 
-// AArch64 va_list 寄存器保区 单元测试
+// M25: AArch64 va_list 寄存器保区 单元测试
 // 验证变参函数入口发出 8 条 str xn, [sp, #off] 保存指令.
 #[test]
 fn aarch64_va_save_area_stores_x0_through_x7() {
@@ -372,7 +372,7 @@ fn aarch64_va_save_area_stores_x0_through_x7() {
     }
 }
 
-// AArch64 va_arg 整数路径 单元测试
+// M25: AArch64 va_arg 整数路径 单元测试
 // 验证 gen_va_arg_int 生成运行时偏移读取代码
 #[test]
 fn aarch64_va_arg_int_reads_sequentially_from_save_area() {
@@ -585,7 +585,7 @@ fn no_mte_no_tag_instructions() {
     assert_eq!(cg.tag_frame_size, 0, "tag_frame_size should stay 0 without MTE");
 }
 
-// gen_float_expr 处理 Local float 变量时
+// M25: gen_float_expr 处理 Local float 变量时
 // 应从栈加载到 s0 而非回退 0.0
 #[test]
 fn aarch64_gen_float_expr_local_loads_from_stack() {

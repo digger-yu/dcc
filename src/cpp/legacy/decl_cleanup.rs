@@ -1,6 +1,6 @@
 //! Legacy 声明区清理: 属性/存储类/重复定义/泄漏语句等顶层文本修补。
 //!
-//! 拆分: 从 `lower.rs` 原样搬来, 行为不变。这些 pass 只关心「lowering 产物能不能
+//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。这些 pass 只关心「lowering 产物能不能
 //! 被 C 编译器接受」, 与 C++ 语义无关, 因此不与 `legacy/runtime.rs` 的运行时符号修补混在一起。
 
 use crate::cpp::legacy::{
@@ -25,7 +25,7 @@ fn is_weak_attribute(content: &str) -> bool {
     inner == "weak"
 }
 
-/// 剥离 __attribute__((...)) 和 __attribute__(...) 属性标记.
+/// M30.3: 剥离 __attribute__((...)) 和 __attribute__(...) 属性标记.
 /// C 后端不支持 __attribute__ 语法, 需要移除.
 /// 但保留 __attribute__((weak)) - 用于多 TU 安全.
 pub(crate) fn strip_attributes(s: &str) -> String {
@@ -193,11 +193,11 @@ pub(crate) fn convert_inline_to_static_inline(s: &str) -> String {
     result
 }
 
-/// 将 std_* 函数定义转为 static inline.
+/// M30.3: 将 std_* 函数定义转为 static inline.
 /// C++ 标准库头文件中的 inline 函数 (如 std_strlen, std_memcpy 等)
 /// 被 parser 当作普通函数定义, 导致多 TU 链接冲突.
 /// 检测这些函数并添加 static inline 前缀.
-/// 排除含 _ZN 的 C++ mangled 名函数 (模块导出等), 这些需要
+/// M26: 排除含 _ZN 的 C++ mangled 名函数 (模块导出等), 这些需要
 /// 保持外部链接; 只针对 std_ 前缀的函数.
 pub(crate) fn staticize_std_functions(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
@@ -206,7 +206,7 @@ pub(crate) fn staticize_std_functions(s: &str) -> String {
         let trimmed = line.trim();
         // 检测 std_* 函数定义 (返回类型 + std_ 前缀函数名)
         // 排除 main 函数 (trampoline 必须是全局的, 否则链接器找不到 main)
-        // 排除含 _ZN 的 C++ mangled 名函数 (模块导出需要外部链接)
+        // M26: 排除含 _ZN 的 C++ mangled 名函数 (模块导出需要外部链接)
         let is_main_fn = trimmed.contains("main") && trimmed.contains('(') && trimmed.contains('{');
         let has_cpp_mangled = trimmed.contains("_ZN");
         let is_std_fn = !is_main_fn
@@ -249,7 +249,7 @@ pub(crate) fn staticize_std_functions(s: &str) -> String {
     result
 }
 
-/// 将 _sch_* 全局变量定义转为 extern 声明.
+/// M30.3: 将 _sch_* 全局变量定义转为 extern 声明.
 /// safe-ctype.h 中的 `extern const unsigned short _sch_istable[256]` 等
 /// 被 parser 当作定义 `unsigned short _sch_istable;`, 导致多 TU 链接冲突.
 /// 转为 extern 声明.
@@ -277,7 +277,7 @@ pub(crate) fn fix_sch_extern_decls(s: &str) -> String {
     result
 }
 
-/// 将 gengtype 全局变量定义转为 extern 声明.
+/// M30.3: 将 gengtype 全局变量定义转为 extern 声明.
 /// gengtype.h 中声明的全局变量 (如 gt_files, num_gt_files 等)
 /// 被 parser 当作定义发射, 导致多 TU 链接冲突.
 /// 转为 extern 声明, 实际定义应在一个 TU 中.
@@ -336,7 +336,7 @@ pub(crate) fn fix_gengtype_global_vars(s: &str) -> String {
     result
 }
 
-/// 清理泄漏到全局作用域的函数体语句.
+/// M30.3: 清理泄漏到全局作用域的函数体语句.
 /// parser 有时会将函数体内的局部变量声明泄漏到全局作用域,
 /// 导致 conflicting types 错误. 检测并移除这些泄漏语句.
 /// 泄漏语句的特征: 在函数定义之间的连续简单声明行.
@@ -344,7 +344,7 @@ pub(crate) fn remove_leaked_fn_body_stmts(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let mut result = String::with_capacity(s.len());
     let mut i = 0;
-    // 跟踪花括号深度, 只在顶层 `}` (深度回到 0) 后才检测泄漏.
+    // M26: 跟踪花括号深度, 只在顶层 `}` (深度回到 0) 后才检测泄漏.
     // 避免将函数体内 if/while 块后的局部变量声明误判为“泄漏语句”.
     let mut brace_depth: i32 = 0;
     while i < lines.len() {
@@ -412,7 +412,7 @@ pub(crate) fn remove_leaked_fn_body_stmts(s: &str) -> String {
                     }
                     let is_before_fn = after_leak >= lines.len()
                         || lines[after_leak].trim().ends_with('{')
-                        || lines[after_leak].starts_with("/* dynamic global initializers");
+                        || lines[after_leak].starts_with("/* M30.3");
                     if is_before_fn {
                         // 输出 `}` 后跳过泄漏的声明块
                         result.push_str(lines[i]);
@@ -430,7 +430,7 @@ pub(crate) fn remove_leaked_fn_body_stmts(s: &str) -> String {
     result
 }
 
-/// 去重全局函数定义.
+/// M30.3: 去重全局函数定义.
 /// parser 可能将同一函数声明解析为多个定义 (如 snprintf, strtoimax 等),
 /// 导致链接时 multiple definition. 保留第一个定义, 后续重复转为声明.
 pub(crate) fn dedup_global_fn_defs(s: &str) -> String {
@@ -541,7 +541,7 @@ pub(crate) fn dedup_global_fn_defs(s: &str) -> String {
     result
 }
 
-/// 动态全局初始化转换.
+/// M30.3: 动态全局初始化转换.
 /// C++ 允许全局变量用函数调用初始化, C 不允许.
 /// 转换为: 声明 `Type var;` + 生成 `__dcc_init_var()` 函数.
 /// 注意: 这只是简单文本转换, 复杂情况可能不完整.
@@ -612,7 +612,7 @@ pub(crate) fn convert_dynamic_global_inits(s: &str) -> String {
         result.push('\n');
     }
     if !init_fns.is_empty() {
-        result.push_str("\n/* dynamic global initializers */\n");
+        result.push_str("\n/* M30.3: dynamic global initializers */\n");
         result.push_str(&init_fns);
         result.push_str("void __dcc_run_global_inits(void) {\n");
         for line in init_fns.lines() {

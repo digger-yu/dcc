@@ -1,9 +1,10 @@
-//! # Copyright (C) 2025 DCC Project
-//! # MIT License - See LICENSE file for details
+//!# Copyright (C) 2025 DCC Project
+//!# MIT License - See LICENSE file for details
 
 // src/codegen/shared/types.rs - 共享类型系统
+// Phase C: 数据驱动代码生成架构重构
 //
-// 类型提升规则在所有 ISA 后端中都是相同的
+// 第一性原理：类型提升规则在所有 ISA 后端中都是相同的
 // 目标：提取通用类型逻辑，减少重复代码
 
 use crate::ast::Type;
@@ -118,9 +119,7 @@ impl TypePromotionEngine {
             | Type::Int128
             | Type::UInt128
             | Type::Bool => TypeClass::Integer,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128 => {
-                TypeClass::FloatingPoint
-            },
+            Type::Float | Type::Double | Type::LongDouble => TypeClass::FloatingPoint,
             Type::Vector(..) => TypeClass::Vector,
             Type::Ptr(..) => TypeClass::Pointer,
             Type::Struct(..) => TypeClass::Struct,

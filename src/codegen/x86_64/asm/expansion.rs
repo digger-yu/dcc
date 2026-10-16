@@ -56,11 +56,23 @@ pub fn parse_asm_constraint_flags(constraint: &str) -> (bool, bool, bool, Option
 }
 
 /// Check if constraint prefers memory operand
-///
-/// 判据本体在 `codegen::shared::asm_constraints`：SSA 往返（降级成地址 / 包回左值）
-/// 读的是同一份表，两边分叉就是「写进帧槽而不是 MMIO」。
 pub fn asm_constraint_prefers_memory(constraint: &str, is_inout: bool) -> bool {
-    crate::codegen::shared::asm_constraints::constraint_prefers_memory(constraint, is_inout)
+    if constraint.is_empty() {
+        return false;
+    }
+    let letters: Vec<char> = constraint
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    let has_m = letters.contains(&'m');
+    // let _has_p = letters.contains(&'p');
+    let has_r = letters
+        .iter()
+        .any(|c| matches!(c, 'r' | 'R' | 'q' | 'Q' | 'a' | 'b' | 'c' | 'd' | 'S' | 'D'));
+    if has_m && (!has_r || is_inout) {
+        return true;
+    }
+    letters == vec!['m']
 }
 
 /// Check if constraint requires immediate operand
@@ -250,16 +262,79 @@ pub fn parse_explicit_reg_name(name: &str) -> Option<ExplicitRegInfo> {
     None
 }
 
-/// Parse register name → (index, width_bits, AT&T name without %).
-/// 名字表只有一份（`abi/regnames.rs`）：这里以前是 `emit/expr/utils.rs`
-/// 那份的逐字拷贝（名字、号、位宽、规范名全同），两者一起演化就会
-/// 漂移。strict 口径（不认 `%`、不认大写、不认 APX）由 `NAME_FORMS_STRICT` 描述。
+/// Parse register name → (index, width_bits, AT&T name without %)
 fn parse_reg_name_bits(name: &str) -> Option<(u8, u8, &'static str)> {
-    crate::codegen::x86_64::abi::regnames::lookup_reg_name(
-        name,
-        &crate::codegen::x86_64::abi::regnames::NAME_FORMS_STRICT,
-    )
-    .map(|e| (e.num, e.bits, e.name))
+    Some(match name {
+        "rax" => (0, 64, "rax"),
+        "eax" => (0, 32, "eax"),
+        "ax" => (0, 16, "ax"),
+        "al" => (0, 8, "al"),
+        "ah" => (0, 8, "ah"),
+        "rbx" => (3, 64, "rbx"),
+        "ebx" => (3, 32, "ebx"),
+        "bx" => (3, 16, "bx"),
+        "bl" => (3, 8, "bl"),
+        "bh" => (3, 8, "bh"),
+        "rcx" => (1, 64, "rcx"),
+        "ecx" => (1, 32, "ecx"),
+        "cx" => (1, 16, "cx"),
+        "cl" => (1, 8, "cl"),
+        "ch" => (1, 8, "ch"),
+        "rdx" => (2, 64, "rdx"),
+        "edx" => (2, 32, "edx"),
+        "dx" => (2, 16, "dx"),
+        "dl" => (2, 8, "dl"),
+        "dh" => (2, 8, "dh"),
+        "rsi" => (6, 64, "rsi"),
+        "esi" => (6, 32, "esi"),
+        "si" => (6, 16, "si"),
+        "sil" => (6, 8, "sil"),
+        "rdi" => (7, 64, "rdi"),
+        "edi" => (7, 32, "edi"),
+        "di" => (7, 16, "di"),
+        "dil" => (7, 8, "dil"),
+        "rsp" => (4, 64, "rsp"),
+        "esp" => (4, 32, "esp"),
+        "sp" => (4, 16, "sp"),
+        "spl" => (4, 8, "spl"),
+        "rbp" => (5, 64, "rbp"),
+        "ebp" => (5, 32, "ebp"),
+        "bp" => (5, 16, "bp"),
+        "bpl" => (5, 8, "bpl"),
+        "r8" => (8, 64, "r8"),
+        "r8d" => (8, 32, "r8d"),
+        "r8w" => (8, 16, "r8w"),
+        "r8b" => (8, 8, "r8b"),
+        "r9" => (9, 64, "r9"),
+        "r9d" => (9, 32, "r9d"),
+        "r9w" => (9, 16, "r9w"),
+        "r9b" => (9, 8, "r9b"),
+        "r10" => (10, 64, "r10"),
+        "r10d" => (10, 32, "r10d"),
+        "r10w" => (10, 16, "r10w"),
+        "r10b" => (10, 8, "r10b"),
+        "r11" => (11, 64, "r11"),
+        "r11d" => (11, 32, "r11d"),
+        "r11w" => (11, 16, "r11w"),
+        "r11b" => (11, 8, "r11b"),
+        "r12" => (12, 64, "r12"),
+        "r12d" => (12, 32, "r12d"),
+        "r12w" => (12, 16, "r12w"),
+        "r12b" => (12, 8, "r12b"),
+        "r13" => (13, 64, "r13"),
+        "r13d" => (13, 32, "r13d"),
+        "r13w" => (13, 16, "r13w"),
+        "r13b" => (13, 8, "r13b"),
+        "r14" => (14, 64, "r14"),
+        "r14d" => (14, 32, "r14d"),
+        "r14w" => (14, 16, "r14w"),
+        "r14b" => (14, 8, "r14b"),
+        "r15" => (15, 64, "r15"),
+        "r15d" => (15, 32, "r15d"),
+        "r15w" => (15, 16, "r15w"),
+        "r15b" => (15, 8, "r15b"),
+        _ => return None,
+    })
 }
 
 /// Explicit register info
@@ -285,20 +360,6 @@ pub struct ExplicitRegInfo {
 /// val is the original value from op_map (register name without % prefix like "rax")
 /// Returns the substituted text with % prefix; None if conversion fails
 pub fn asm_reg_modifier_subst(val: &str, modifier: char) -> Option<String> {
-    // 非寄存器操作数（立即数 `$33`、符号 `sym`、内存 `4(%eax)`）：GAS 对它们**不**改宽度
-    // —— `%b1`/`%w1`/`%k1`/`%q1` 原样输出操作数文本，指令宽度由助记符后缀承担（内核
-    // `asm/shared/io.h` 的 BUILDIO 就吃这条：`outb %b0, %w1` 端口常量时 `%w1` 就是 `$0x21`）。
-    // 只有 `%hN`（寄存器高 8 位）在寄存器之外没有意义，继续不给结果。
-    // `%aN` 也不在这一条里：它不是宽度修饰符，模板解析那边对它有专门的「拿操作数原文」
-    // 兼底（`template_resolve.rs` 里 `asm_reg_modifier_subst(val,'a')` 拿不到结果时退回
-    // `asm_raw_operand`），立即数走的是那条路（`.byte 99` 而不是 `.byte $99`），
-    // 这里抢下来会把那条路堵死（用例 `asm_raw_modifiers_p_a_text_output`）。
-    // 以前这里不分操作数类型先 `parse_asm_reg(val)?` 直接退出 ⇒ 端口是编译期常量时 `%w1`
-    // 原样留在模板文本里，操作数解析成 None，报 `unsupported in/out port operand`（实测
-    // `arch/x86/kernel/i8259.o`、`arch/x86/kernel/x86_init.o`）。
-    if matches!(modifier, 'b' | 'w' | 'k' | 'q') && parse_asm_reg(val).is_none() {
-        return Some(val.to_string());
-    }
     let (idx, sz) = parse_asm_reg(val)?;
     if sz >= 128 {
         return None; // Vector/mask registers have no b/w/k/q modifiers
@@ -322,8 +383,7 @@ pub fn asm_reg_modifier_subst(val: &str, modifier: char) -> Option<String> {
         'a' => sz,
         _ => return None,
     };
-    // 号→名只有一份表（`abi/regnames.rs`）。
-    crate::codegen::x86_64::abi::regnames::att_name_of_num(idx, bits)
+    gp_reg_name_bits(idx, bits).map(|s| s.to_string())
 }
 
 /// Parse ASM register string → (index, size)
@@ -525,7 +585,73 @@ pub fn asm_reg_is_gpr(sz: u8) -> bool {
     sz <= 64
 }
 
-// 号→名（AT&T 形态）住在 `abi/regnames.rs`。这里以前是
-// 一份 68 条的本地副本，与 `emit/expr/utils.rs` 里那一份逐字相同（对拍过），
-// 两份各自演化就会漂移 —— 第四份（`codegen/asm_event.rs` 的四张宽度表）正是
-// 已经漂移的那一份。
+/// Helper function to get register name in AT&T format
+pub fn gp_reg_name_bits(idx: u8, bits: u8) -> Option<&'static str> {
+    Some(match (idx, bits) {
+        (0, 8) => "%al",
+        (0, 16) => "%ax",
+        (0, 32) => "%eax",
+        (0, 64) => "%rax",
+        (1, 8) => "%cl",
+        (1, 16) => "%cx",
+        (1, 32) => "%ecx",
+        (1, 64) => "%rcx",
+        (2, 8) => "%dl",
+        (2, 16) => "%dx",
+        (2, 32) => "%edx",
+        (2, 64) => "%rdx",
+        (3, 8) => "%bl",
+        (3, 16) => "%bx",
+        (3, 32) => "%ebx",
+        (3, 64) => "%rbx",
+        (4, 8) => "%spl",
+        (4, 16) => "%sp",
+        (4, 32) => "%esp",
+        (4, 64) => "%rsp",
+        (5, 8) => "%bpl",
+        (5, 16) => "%bp",
+        (5, 32) => "%ebp",
+        (5, 64) => "%rbp",
+        (6, 8) => "%sil",
+        (6, 16) => "%si",
+        (6, 32) => "%esi",
+        (6, 64) => "%rsi",
+        (7, 8) => "%dil",
+        (7, 16) => "%di",
+        (7, 32) => "%edi",
+        (7, 64) => "%rdi",
+        (8, 8) => "%r8b",
+        (8, 16) => "%r8w",
+        (8, 32) => "%r8d",
+        (8, 64) => "%r8",
+        (9, 8) => "%r9b",
+        (9, 16) => "%r9w",
+        (9, 32) => "%r9d",
+        (9, 64) => "%r9",
+        (10, 8) => "%r10b",
+        (10, 16) => "%r10w",
+        (10, 32) => "%r10d",
+        (10, 64) => "%r10",
+        (11, 8) => "%r11b",
+        (11, 16) => "%r11w",
+        (11, 32) => "%r11d",
+        (11, 64) => "%r11",
+        (12, 8) => "%r12b",
+        (12, 16) => "%r12w",
+        (12, 32) => "%r12d",
+        (12, 64) => "%r12",
+        (13, 8) => "%r13b",
+        (13, 16) => "%r13w",
+        (13, 32) => "%r13d",
+        (13, 64) => "%r13",
+        (14, 8) => "%r14b",
+        (14, 16) => "%r14w",
+        (14, 32) => "%r14d",
+        (14, 64) => "%r14",
+        (15, 8) => "%r15b",
+        (15, 16) => "%r15w",
+        (15, 32) => "%r15d",
+        (15, 64) => "%r15",
+        _ => return None,
+    })
+}

@@ -1,7 +1,7 @@
 //! C++ 前端侧助手：native（sema/HIR）与 legacy C 文本降级的**对照键**定义。
 //!
 //! 由 `tests/common/harness.rs` 挂载，经 `pub(crate) use` 注入 integration crate root，
-//! 供 `tests/integration/cpp_runtime.rs`（三向对照）与
+//! 供 `tests/integration/cpp_runtime.rs`（Stage 2 三向对照）与
 //! `tests/integration/cpp_lang.rs`（变参模板 AST 构造）复用。
 //!
 //! 对照轴取自**同一份 AST**：源码里写出定义（`!body.is_decl`）的每个实体都必须
@@ -24,7 +24,7 @@ use dcc::cpp::legacy;
 use dcc::cpp::parser::{ClassDecl, CppBody, CppDecl, CppParser};
 use dcc::cpp::sema::{CxxSymbol, CxxSymbolKind, Sema};
 
-/// 构造一个空成员的 `ClassDecl` (`member_access` 是必选字段,
+/// 构造一个空成员的 `ClassDecl` (G22 起 `member_access` 是必选字段,
 /// 合成的模板体没有访问说明符, 表为空 -> sema 按语言默认回退).
 pub(crate) fn empty_class(name: &str, is_struct: bool) -> ClassDecl {
     ClassDecl {
@@ -125,7 +125,9 @@ pub(crate) fn collect_expected(decls: &[CppDecl], out: &mut BTreeSet<Entity>) {
 }
 
 /// 同一份源码分别过两条路径。
-pub(crate) fn lower_both(src: &str) -> (Vec<CppDecl>, Vec<CxxSymbol>, HirTranslationUnit, String) {
+pub(crate) fn lower_both(
+    src: &str,
+) -> (Vec<CppDecl>, Vec<CxxSymbol>, HirTranslationUnit, String) {
     let mut parser = CppParser::new(src.as_bytes(), "correspondence.cpp");
     let decls = parser
         .parse_top_level()
@@ -257,7 +259,7 @@ pub(crate) fn legacy_plain_definition_names(lines: &[String]) -> BTreeSet<String
     out
 }
 
-/// 对照样本: 覆盖声明的实体种类 (free function / 成员函数 / ctor / dtor /
+/// 对照样本: 覆盖 Stage 2 声明的实体种类 (free function / 成员函数 / ctor / dtor /
 /// const 方法 / 命名空间 / 类外定义 / 继承 + 虚函数)。
 pub(crate) const CORPUS: &[&str] = &[
     // 1. 普通 class + ctor + 成员函数 + dtor

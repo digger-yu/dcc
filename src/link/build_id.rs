@@ -57,7 +57,7 @@ pub fn build_note_section(style: BuildIdStyle, image: &[u8]) -> (usize, Vec<u8>)
     (descsz, out)
 }
 
-// 内置 SHA-1
+// ---- 内置 SHA-1 ----
 fn sha1(data: &[u8]) -> [u8; 20] {
     // 简化 SHA-1: 使用 FIPS 180-4 公开域实现
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -118,7 +118,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-// 内置 MD5
+// ---- 内置 MD5 ----
 fn md5(data: &[u8]) -> [u8; 16] {
     // 初始化状态
     let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
@@ -194,7 +194,7 @@ const MD5_S: [u32; 64] = [
     21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
-// UUID v4 (random)
+// ---- UUID v4 (random) ----
 fn uuid_v4() -> [u8; 16] {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()

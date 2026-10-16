@@ -1,16 +1,17 @@
 #!/bin/bash
+# ===========================================================================
 # scripts/gen_coverage_index.sh — 测试覆盖索引全量生成器（L-C 的核心）
 #
-# 权威规格: docs/test_coverage.md（本文的结构 / 索引的维护契约 / 主题划分口径 /
-#           判据与 Tier 口径 / C++ ABI 五主题）+ tests/README.md （主题子文件规则）
-#           + tests/fixtures/README.md（fixture 引用面）
+# 权威规格: docs/tests_quality_system_plan.md §10.1（生成器规格）+ §10.2 与 §11
+#           （C++ ABI 主题小节 / 文档一致性）+ §5.2（主题子文件规则）
+#           + §7.3（fixture 引用面）+ §9（Tier 权威表）+ §14（L-C 机器判据）
 # 依赖: 仅 bash + coreutils + awk/sed/grep/find —— 不使用 python/perl/ruby/jq
 #
 # 输入:
-#   tests/integration/*.rs        24 个主题子文件（被壳 include!，非独立 target）
-#   tests/*.rs                    7 个顶层 target（含壳 tests/integration.rs）
+#   tests/integration/*.rs        15 个主题子文件（被壳 include!，非独立 target）
+#   tests/*.rs                    6 个顶层 target（含壳 tests/integration.rs）
 #   tests/common/harness.rs       公共 harness —— 判据面的真值来源
-#   tests/common/harness/*.rs     harness 子模块（elf / cpp_frontend / driver_cli / probe）
+#   tests/common/harness/*.rs     harness 子模块（elf / cpp_frontend / driver_cli）
 #   tests/fixtures/               磁盘真值（fixture 解析与存在性）
 # 输出:
 #   只重写 docs/test_coverage.md 中
@@ -18,6 +19,7 @@
 #   包裹的区域；区间外的人工校订内容一字不改（落盘前用哈希双向核对）。
 #   全部内容由代码 + 磁盘真值推导、不含时间戳，因此重复执行字节级幂等。
 #
+# ---------------------------------------------------------------------------
 # 判据推断表 —— 由函数体调用的助手推断；一个函数体命中多条时按优先级取最强：
 #   report-only > cross-check > sanitize > run > compile
 #   * #[ignore] 覆盖一切 → report-only（默认 cargo test 不执行，只出报告）
@@ -27,39 +29,29 @@
 #     本地 fn。新增助手没登记判据 → JAC-UNMAPPED（exit 1），不会悄悄降级。
 #
 #   run         编译产物真的跑起来（主机或 qemu），观察退出码/输出
-#               run_exe, run_exe_bounded, run_compile_and_run,
-#               run_compile_and_run_flags, qemu_runtime_target
+#               run_exe, run_compile_and_run, run_compile_and_run_flags,
+#               qemu_runtime_target
 #   compile     只看编译产物（.o / .s / stderr / IR），不承诺运行时
 #               run_syntax_test, run_object_test, run_object_test_flags,
-#               run_asm_output_test, run_asm_output_test_flags,
-#               compile_asm_text_with_env,
-#               run_compile_o, run_cpp_object_test,
+#               run_asm_output_test, run_compile_o, run_cpp_object_test,
 #               compile_legacy_asm_object, run_cpp_with_mode, path_decision_in,
 #               assert_bytes_present, assert_disasm_present, extract_function_body,
 #               object_symbol_size, readelf_relocations, elf64_sections,
-#               elf64_shdrs, elf64_section_data, elf64_syms, elf64_func_symbols,
+#               elf64_section_data, elf64_syms, elf64_func_symbols,
 #               elf64_undefined_symbols, elf64_dynamic_needed, elf64_read_cstr,
 #               assert_kernel_corpus_object, dcc_compile_module,
 #               parse_offload_section, compile_to_object, compile_timed,
 #               compile_runs, assert_all_identical,
 #               assert_no_pid_shaped_hostlink_name, run_dcc, assert_snapshot,
-#               validate_diagnostic_snapshot,
-#               seg_asm_body, seg_has_prefix, asm_fallback_compile,
-#               elf64_rela, elf64_section_names, elf64_syms_by_type, elf64_all_rela,
-#               dcc_link_exe, dcc_obj_bytes, assert_dynamically_linked,
-#               dcc_link_capture_flags, dcc_asm_with_pipe,
-#               dcc_fn_body_at, count_mnemonic, count_mnemonic_prefix,
-#               count_cond_jump, non_frame_push_pop, count_jmp_to_next
+#               validate_diagnostic_snapshot
 #   cross-check 与外部真值逐字节/逐槽对照（g++ / gcc / 宿主链接器），或与另一条
 #               lowering 路径对照（HIR vs legacy）
-#               run_gcc_cross_check, run_gcc_cross_check_opt,
-#               run_gcc_two_tu_cross_check,
+#               run_gcc_cross_check, run_gcc_two_tu_cross_check,
 #               cpp_gcc_cross_check, cpp_coroutine_cross_check,
 #               cpp_std20_exit_code_cross_check, gxx_native_cpp_exit_code,
 #               lower_both, run_host_link_and_run, run_host_link_and_run_with,
 #               host_link_objects_and_run, host_link_cpp_object_and_run,
-#               gxx_truth, dcc_result, check_one, check_group,
-#               assert_all_levels_match_gcc
+#               gxx_truth, dcc_result, check_one, check_group
 #   sanitize    带 -fsanitize=（UBSan/ASan）运行，或断言「运行时必须失败」
 #               run_sanitized_binary, assert_runtime_fails_with, assert_exit_code
 #   aux         只做路径/字符串/门控准备，不贡献判据
@@ -72,58 +64,9 @@
 #               empty_class, callable_key, class_key, is_backend_internal,
 #               owner_name, expected_entities, collect_expected, push_if_defined,
 #               native_entities, legacy_definition_lines, legacy_defines,
-#               line_mentions, legacy_plain_definition_names, asm_body
+#               line_mentions, legacy_plain_definition_names
 #
-# 本轮从主题子文件上移到 harness 的 13 个助手，类别按「助手自己做什么」定，
-# 不按「调用它的用例最终证明了什么」定（运行与 gcc 对拍由调用方自己的 run_* /
-# cross-check 助手贡献，不会被以下标签掩盖或抬高）：
-#   compile    seg_asm_body / seg_has_prefix：只从已发出的 .s 文本里取函数体、
-#              看段前缀（与 extract_function_body / path_decision_in 同类）；
-#              asm_fallback_compile / dcc_asm_with_pipe / dcc_obj_bytes：只跑 dcc
-#              拿 .s / .o / stderr；elf64_rela / elf64_section_names /
-#              elf64_syms_by_type / elf64_all_rela：只解析产物字节（与
-#              elf64_sections / elf64_syms 同一族）；assert_dynamically_linked：
-#              只断言产物的 .interp / DT_NEEDED / `file` 读数；
-#              dcc_link_exe / dcc_link_capture_flags：只回答「编链是否成功 +
-#              stderr + 产物在哪」——宿主 cc 在这两条里是流水线上的一环，不是被
-#              逐槽对照的真值，助手也不运行产物，所以记 compile 而不是 cross-check。
-#   cross-check assert_all_levels_match_gcc：把同一份夹具逐档（-O0/-O1/-O2/-O3）
-#              交给 gcc 与 dcc 各自编+跑，退出码逐条对照 ⇒ 真正的 gcc 对拍。
-#   aux        asm_body：只做汇编文本归一（摘掉 `.file` 行），不取产物、不断言，
-#              与 normalize_stderr / strip_ansi 同类，不贡献判据。
-#   compile    P13 的发射形态助手（dcc_fn_body_at / count_mnemonic /
-#              count_mnemonic_prefix / count_cond_jump / non_frame_push_pop /
-#              count_jmp_to_next）：只从已发出的 `.s` 文本里取函数体、按助记符
-#              计数，不跑产物、不与外部真值对照 ⇒ 与 extract_function_body /
-#              seg_asm_body 同类。它们钉的是「发射层发了哪条指令」，而这条问题的
-#              真值只有产物本身；算对没有仍由调用方的 `_matches_gcc_at_all_levels`
-#              那一族负责，不会被这些标签抬高或掩盖。
-#
-# 第二批量：`tests/integration/` 的主题子文件只能有 `#[test] fn`（STRUCT-HELPER），
-# 所以原先写在子文件里的 17 个助手统一上移到 `tests/common/harness/probe.rs`：
-#   run        cold_outline_pair / param_home_run / run_exe_and_check：编译后真的把
-#              夹具跑起来读退出码与 stdout（两档对照），运行时行为就是判据本身。
-#   compile    compile_only / compile_s1_with / region_obj_with_env /
-#              param_home_objects：只编到 .o/.s 并取字节或文本；
-#              elf_section_names / elf_dump_section / elf_readelf：只解析产物
-#              （readelf 文本），与 elf64_* 一族同类；
-#              frame_loads_in_asm / insn_count / call_site_rsp_offsets / has_insn_line：
-#              只从 `.s` 文本取读数（与 count_mnemonic 同类）；
-#              assert_cold_same_value：只对照已取得的退出码/stdout（与
-#              assert_bytes_present / assert_all_identical 同类）。
-#   aux        cg_wrap：只把夹具体包成「带计算转移的 main」，是源文本准备；
-#              regex_like_numeric_ref：纯字符串谓词。
-#
-# 顶层 target 的本地助手同样要登记（JAC-UNMAPPED 拦）：
-#   tests/disasm_snapshot.rs    snapshots_root / is_hex_byte / read_config /
-#                               unified_diff → aux（路径、字符串谓词、配置解析、
-#                               文本 diff 渲染）；run_case → compile（编译 +
-#                               objdump + 快照文本比对，不跑产物）。
-#   tests/g10_snapshot_baseline.rs  sha256 / sha256_hex / sha256_path → aux（纯计算）；
-#                               elf64_text → compile（解析 ELF 文本节）；
-#                               compile_to_o → compile（只编到 .o 取字节）。
-#
-# Tier 推断（权威表；本脚本只区分 0/3 两档 —— Tier 1/2 是 CI job 的划分，
+# Tier 推断（§9 权威表；本脚本只区分 0/3 两档 —— Tier 1/2 是 CI job 的划分，
 # 不是用例本身的属性）:
 #   T3  #[ignore]、#[cfg(feature = "...")]（正向特征门控，默认不构建）、
 #       #[cfg(any())]（永不构建）、或函数体调用 gcc_src_tree_or_skip（需 GCC 源树）
@@ -132,12 +75,13 @@
 #       在 Linux CI 的默认 feature 下恒成立 → 仍是 T0，但一律作为标注写出，
 #       不留「看不见的门控」。
 #
+# ---------------------------------------------------------------------------
 # 校验（任何一条不成立 → 打印纯 ASCII 标签 + exit 1；失败时既不打印成功文案，
 # 也不留下半成品文档）:
 #   FATAL / PRE           前置：repo root、输入清单、文档标记（缺失即终止）
 #   STRUCT-INCLUDE        壳里 `include!("` 条数 == 主题子文件个数
-#   STRUCT-USE            主题子文件出现 `^use ` / `^mod `（规则 2 禁止）
-#   STRUCT-HELPER         主题子文件出现非测试的 `^fn`（fn 数 == test 数）
+#   STRUCT-USE            主题子文件出现 `^use ` / `^mod `（§5.2 规则 2 禁止）
+#   STRUCT-HELPER         主题子文件出现非测试的 `^fn`（§14：fn 数 == test 数）
 #   STRUCT-DANGLE         `#[test]` 之后紧跟的不是 `^fn`（悬挂属性 = 用例被吃掉）
 #   COUNT-PER-FILE        逐文件生成行数 == 该文件 `grep -c '#\[test\]'`
 #   COUNT-TOTAL           主题文件生成行数之和 == `grep -h '#\[test\]' | wc -l`
@@ -150,6 +94,7 @@
 #                         判据写 disabled、Tier 写 T3
 #   WRITE-MISMATCH        待落盘文档的生成区行数或区外内容与预期不符
 # 用法: bash scripts/gen_coverage_index.sh
+# ===========================================================================
 set -o pipefail
 export LC_ALL=C
 
@@ -185,7 +130,7 @@ bail() { # 累积型错误统一出口（在写文档之前）
     fi
 }
 
-# REPO_ROOT 由 BASH_SOURCE 解析；解析失败立即 FATAL
+# --- REPO_ROOT 由 BASH_SOURCE 解析；解析失败立即 FATAL ----------------------
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
 if [[ -z "${REPO_ROOT:-}" || ! -d "$REPO_ROOT/tests/integration" ]]; then
     fatal "repo root 解析失败: '${REPO_ROOT:-<empty>}' 或 tests/integration 不存在"
@@ -213,7 +158,7 @@ index($0, B) > 0 && !b { b = NR } index($0, E) > 0 && !e { e = NR }
 END { exit (b > 0 && e > b) ? 0 : 1 }' "$DOC" ||
     fatal "$DOC 的 BEGIN/END GENERATED 标记顺序错误（END 必须在 BEGIN 之后）"
 
-# 输入清单
+# --- 输入清单 ---------------------------------------------------------------
 # 主题文件顺序 = 壳里 include! 的书写顺序（人工组织的语义顺序，不做字母排序）
 THEME_FILES=()
 while IFS= read -r inc; do
@@ -236,10 +181,11 @@ for f in "${ALL_FILES[@]}"; do [[ -r "$f" ]] || fatal "输入不可读: $f"; don
 WORK="$(mktemp -d)" || fatal "mktemp 失败"
 trap 'rm -rf "$WORK"' EXIT
 
+# ---------------------------------------------------------------------------
 # 判据表（与文件头注释逐条对应；label 只允许 run/compile/cross-check/sanitize/aux）
+# ---------------------------------------------------------------------------
 CRIT_TABLE='
 run_exe run
-run_exe_bounded run
 run_compile_and_run run
 run_compile_and_run_flags run
 qemu_runtime_target run
@@ -247,8 +193,6 @@ run_syntax_test compile
 run_object_test compile
 run_object_test_flags compile
 run_asm_output_test compile
-run_asm_output_test_flags compile
-compile_asm_text_with_env compile
 run_compile_o compile
 run_cpp_object_test compile
 compile_legacy_asm_object compile
@@ -260,7 +204,6 @@ extract_function_body compile
 object_symbol_size compile
 readelf_relocations compile
 elf64_sections compile
-elf64_shdrs compile
 elf64_section_data compile
 elf64_syms compile
 elf64_func_symbols compile
@@ -278,22 +221,8 @@ assert_no_pid_shaped_hostlink_name compile
 run_dcc compile
 assert_snapshot compile
 validate_diagnostic_snapshot compile
-seg_asm_body compile
-seg_has_prefix compile
-asm_fallback_compile compile
-elf64_rela compile
-elf64_section_names compile
-elf64_syms_by_type compile
-elf64_all_rela compile
-dcc_link_exe compile
-dcc_obj_bytes compile
-assert_dynamically_linked compile
-dcc_link_capture_flags compile
-dcc_asm_with_pipe compile
 run_gcc_cross_check cross-check
-run_gcc_cross_check_opt cross-check
 run_gcc_two_tu_cross_check cross-check
-assert_all_levels_match_gcc cross-check
 cpp_gcc_cross_check cross-check
 cpp_coroutine_cross_check cross-check
 cpp_std20_exit_code_cross_check cross-check
@@ -350,58 +279,6 @@ legacy_definition_lines aux
 legacy_defines aux
 line_mentions aux
 legacy_plain_definition_names aux
-asm_body aux
-dcc_fn_body_at compile
-count_mnemonic compile
-count_mnemonic_prefix compile
-count_cond_jump compile
-non_frame_push_pop compile
-count_jmp_to_next compile
-dwarf_gdb_unavailable aux
-dwarf_gdb_build compile
-dwarf_gdb_build_env compile
-gdb_batch run
-gdb_bp_addr aux
-readelf_attr compile
-readelf_int compile
-readelf_debug_info_dump compile
-parse_debug_info compile
-var_location aux
-dwarf_reg_name aux
-write_kernel_style_headers aux
-discard_out aux
-objdump_insns_of compile
-run_compile_and_run_env run
-run_compile_object_env compile
-run_gcc_cross_check_both_opts cross-check
-temp_tag aux
-compile_only compile
-has_insn_line compile
-regex_like_numeric_ref aux
-frame_loads_in_asm compile
-insn_count compile
-compile_s1_with compile
-region_obj_with_env compile
-elf_section_names compile
-elf_dump_section compile
-elf_readelf compile
-run_exe_and_check run
-call_site_rsp_offsets compile
-cg_wrap aux
-cold_outline_pair run
-assert_cold_same_value compile
-param_home_run run
-param_home_objects compile
-snapshots_root aux
-is_hex_byte aux
-read_config aux
-run_case compile
-unified_diff aux
-sha256 aux
-sha256_hex aux
-elf64_text compile
-sha256_path aux
-compile_to_o compile
 '
 declare -A CRIT
 while IFS=' ' read -r h lab; do
@@ -413,7 +290,7 @@ while IFS=' ' read -r h lab; do
     CRIT["$h"]="$lab"
 done <<<"$CRIT_TABLE"
 
-# 夹具磁盘真值 → basename 索引（供「只给文件名」的引用收敛）
+# --- 夹具磁盘真值 → basename 索引（供「只给文件名」的引用收敛）-------------
 find tests/fixtures -type f \( -name '*.c' -o -name '*.s' -o -name '*.cpp' -o -name '*.h' \) \
     -print 2>/dev/null | sort >"$WORK/fixtures.txt" || fatal "find tests/fixtures 失败"
 [[ -s "$WORK/fixtures.txt" ]] || fatal "tests/fixtures 下未发现任何夹具源文件"
@@ -424,7 +301,7 @@ while IFS= read -r p; do
     BASE_COUNT["$b"]=$(( ${BASE_COUNT["$b"]:-0} + 1 ))
 done <"$WORK/fixtures.txt"
 
-# 助手真值之一：harness 的 pub(crate) fn（判据面的权威来源）
+# --- 助手真值之一：harness 的 pub(crate) fn（判据面的权威来源）-------------
 HARNESS_FNS="$(grep -hoE '^pub\(crate\) (async )?fn [A-Za-z0-9_]+' "${HARNESS_SRCS[@]}" |
     awk '{ print $NF }' | sort -u | tr '\n' ' ')"
 [[ -n "${HARNESS_FNS// /}" ]] || fatal "harness 中没有 pub(crate) fn（判据面真值缺失）"
@@ -434,11 +311,13 @@ for h in $HARNESS_FNS; do
 done
 bail
 
-# 抽取器（awk）。主题子文件按 是「纯 #[test] fn 序列」，所以
+# ---------------------------------------------------------------------------
+# 抽取器（awk）。主题子文件按 §5.2 是「纯 #[test] fn 序列」，所以
 #   测试体 = [fn 行, 下一个 #[test] 的前一行]，再从尾部裁掉空行与注释行
 # 这样既不需要脆弱的花括号配对（夹具里的 C 源码会在第 0 列写出 `}` / `struct ...`，
 # 计数法必然被带偏），也不会把下一个用例的 /// 文档注释（里面常写夹具名）
 # 误算进上一个用例。属性由 #[test] 的上下两侧一起收集（两种书写顺序都在用）。
+# ---------------------------------------------------------------------------
 cat >"$WORK/extract.awk" <<'AWK'
 function norm(s) { sub(/^#\[/, "", s); sub(/\][ \t]*$/, "", s); gsub(/[ \t]+/, " ", s); return s }
 BEGIN {
@@ -502,7 +381,7 @@ END {
                 }
             }
             if (line ~ /Command::new|assert!|assert_eq!|assert_ne!|panic!\(|\.expect\(|todo!\(/) signal = 1
-            if (line ~ /include_str!|[Ff]ixture/) {
+            if (line ~ /include_str!|[Ff]ixture|examples/) {
                 r2 = line
                 while (match(r2, /"[^"]*\.(c|s|cpp|h)"/)) {
                     t = substr(r2, RSTART + 1, RLENGTH - 2)
@@ -546,11 +425,11 @@ for f in "${ALL_FILES[@]}"; do
         -f "$WORK/extract.awk" "$f" || fatal "抽取器在 $f 上失败"
 done
 
-# 结构性校验
+# --- 结构性校验 -------------------------------------------------------------
 while IFS=$'\t' read -r file name; do
     [[ -n "$file" ]] || continue
     if [[ "$file" == tests/integration/* ]]; then
-        note_err "STRUCT-HELPER: $file 定义了非测试 fn \`$name\`（要求 ^fn 数 == #[test] 数）"
+        note_err "STRUCT-HELPER: $file 定义了非测试 fn \`$name\`（§14 要求 ^fn 数 == #[test] 数）"
     elif [[ ! -v CRIT["$name"] ]]; then
         note_err "JAC-UNMAPPED: $file 的本地助手 \`$name\` 未登记判据（见脚本头部推断表）"
     fi
@@ -564,16 +443,19 @@ done <"$WORK/dangle.tsv"
 for f in "${THEME_FILES[@]}"; do
     bad="$(grep -nE '^(use|mod)[ (]' "$f" 2>/dev/null || true)"
     [[ -z "$bad" ]] || while IFS= read -r hit; do
-        note_err "STRUCT-USE: $f:${hit%%:*} 出现顶层 use/mod（规则 2 禁止）"
+        note_err "STRUCT-USE: $f:${hit%%:*} 出现顶层 use/mod（§5.2 规则 2 禁止）"
     done <<<"$bad"
 done
 bail
 
+# ---------------------------------------------------------------------------
 # 行渲染：夹具 token → 仓库相对路径 + 存在性；助手 → 判据；属性 → Tier + 标注
+# ---------------------------------------------------------------------------
 resolve_tok() { # $1=token → stdout: 仓库相对路径（解析不出则空）
     local t="$1" cnt first
     case "$t" in
         *fixtures/*) printf 'tests/fixtures/%s' "${t##*fixtures/}"; return ;;
+        *examples/*) printf 'examples/%s' "${t##*examples/}"; return ;;
         cpp_abi_*)   printf 'tests/fixtures/%s' "$t"; return ;;
     esac
     if [[ -f "tests/fixtures/$t" ]]; then printf 'tests/fixtures/%s' "$t"; return; fi
@@ -658,7 +540,7 @@ while IFS=$'\t' read -r kind file fn ign feat cfgs helps fixtok signal; do
         p="$(resolve_tok "$t")"
         if [[ -z "$p" ]]; then
             case "$t" in
-                *fixtures/* | cpp_abi_*)
+                *fixtures/* | *examples/* | cpp_abi_*)
                     warn_err "FIXTURE-ABSENT: $file::$fn 引用 \`$t\` 在 tests/fixtures 下不存在"
                     printf '%s\t%s\t%s\n' "$file" "$fn" "$t" >>"$WORK/gaps.tsv" ;;
             esac
@@ -701,7 +583,9 @@ while IFS=$'\t' read -r kind file fn ign feat cfgs helps fixtok signal; do
 done <"$WORK/tests.tsv"
 bail
 
-# 交叉校验（写文档之前）—— 「索引与代码不会悄悄漂移」
+# ---------------------------------------------------------------------------
+# 交叉校验（写文档之前）—— §10.1 的「索引与代码不会悄悄漂移」
+# ---------------------------------------------------------------------------
 theme_expect=$(grep -h '#\[test\]' tests/integration/*.rs 2>/dev/null | wc -l | tr -d ' ')
 theme_rows=$(awk -F'\t' '$1 ~ /^tests\/integration\// { c++ } END { print c + 0 }' "$WORK/rows.tsv")
 [[ "$theme_rows" == "$theme_expect" ]] ||
@@ -725,9 +609,11 @@ theme_fn=$(grep -h '^fn ' tests/integration/*.rs 2>/dev/null | wc -l | tr -d ' '
 [[ "$theme_fn" == "$theme_expect" ]] ||
     note_err "STRUCT-HELPER: tests/integration/*.rs 的 ^fn 数 $theme_fn != #[test] 数 $theme_expect"
 
-# C++ ABI 夹具族对账：人工小节「C++ ABI 五主题」引用的行号与组集合，
+# ---------------------------------------------------------------------------
+# §10.2 C++ ABI 夹具族对账：人工小节「C++ ABI 五主题」引用的行号与组集合，
 # 必须与 tests/cpp_abi_gcc_cross_check.rs 的代码真值逐条一致。行号是抄来的，
 # 代码不会自己打招呼就移动，所以这里把它变成会红的断言（ABI-CITE-STALE）。
+# ---------------------------------------------------------------------------
 ABI_RS="tests/cpp_abi_gcc_cross_check.rs"
 ABI_META_FN="cpp_abi_groups_are_all_covered"
 if [[ ! -f "$ABI_RS" ]]; then
@@ -788,7 +674,9 @@ else
 fi
 bail
 
+# ---------------------------------------------------------------------------
 # 渲染生成区（统计 + 全量索引；数据行的唯一锚是行首 "| \`tests/"）
+# ---------------------------------------------------------------------------
 top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }' "$WORK/rows.tsv")
 {
     echo '> 本区域由 `scripts/gen_coverage_index.sh` 从 tests/ 代码与 tests/fixtures/ 磁盘真值'
@@ -811,7 +699,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     awk -F'\t' '{ c[$4]++ } END { for (k in c) printf "%s\t%d\n", k, c[k] }' "$WORK/rows.tsv" |
         sort | while IFS=$'\t' read -r k v; do echo "| $k | $v |"; done
     echo
-    echo "### Tier 分布（权威表；T1/T2 是 CI job 划分，不是用例属性）"
+    echo "### Tier 分布（§9 权威表；T1/T2 是 CI job 划分，不是用例属性）"
     echo
     echo "| Tier | 用例数 |"
     echo "|------|--------|"
@@ -858,7 +746,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     echo '列义：**判据** = 该用例实际验收的东西（`compile` 只看编译产物 / `run` 跑起来看退出码'
     echo '或输出 / `cross-check` 与 g++、宿主链接器或另一条 lowering 路径对照 / `sanitize` 带'
     echo 'sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认不执行；`disabled` ='
-    echo '被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = 档位（`T0` = cargo test --release'
+    echo '被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = §9 档位（`T0` = cargo test --release'
     echo '默认执行，`T3` = 特征门控 / 永不构建 / 需 GCC 源树）。Tier 列 `·` 之后是该用例携带的'
     echo '门控标注（含文件级 `#![cfg(unix)]`）。fixture 列的 `(inline)` 表示源码在函数体内联'
     echo '构造、没有外部夹具；`+N more` 表示同一用例还引用了更多夹具（完整清单由'
@@ -875,7 +763,9 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     done
 } >"$WORK/gen.md"
 
+# ---------------------------------------------------------------------------
 # 只重写 BEGIN/END 区间；区外内容用哈希双向核对（人工校订区不得被覆盖）
+# ---------------------------------------------------------------------------
 awk -v B="$BEGIN_MARK" -v E="$END_MARK" -v GEN="$WORK/gen.md" '
 index($0, B) > 0 && !done {
     print
@@ -916,7 +806,7 @@ bail
 
 cat "$WORK/doc.new" >"$DOC" || fatal "写入 $DOC 失败"
 
-# 落盘后复核（幂等性的直接证据）
+# --- 落盘后复核（幂等性的直接证据）-----------------------------------------
 final_theme=$(awk -v B="$BEGIN_MARK" -v E="$END_MARK" '
 index($0, B) > 0 { inb = 1; next } index($0, E) > 0 { inb = 0 }
 inb && /^\| `tests\/integration\// { c++ } END { print c + 0 }' "$DOC")

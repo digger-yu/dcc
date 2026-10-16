@@ -1,44 +1,36 @@
 # DCC 测试体系
 
 > 本目录是 DCC 编译器全部集成与回归测试的根目录。
-> 本 README 是「**怎么跑、怎么加**」的权威，Tier 分层与主题子文件规则以本文为准；
-> fixture 细则见 [`tests/fixtures/README.md`](fixtures/README.md)，
-> 「特性 → 夹具 → 用例」的机器生成索引见
-> [`docs/test_coverage.md`](../docs/test_coverage.md)（本文不复制那份索引，
-> 避免出现第二套真源）。
+> 本 README 是「**怎么跑、怎么加**」的权威；结构与规则契约见
+> [`docs/tests_quality_system_plan.md`](../docs/tests_quality_system_plan.md)（下称**方案**），
+> 本文对它**单向引用**，不复制清单，避免出现第二套真源。
+> fixture 目录细则见 [`tests/fixtures/README.md`](fixtures/README.md)。
 
 ---
 
 ## 1. 分层与入口
 
 ```text
-Tier 0  PR 必绿（本地等价：make test）——本文 第 1.1 节
-Tier 1  Linux CI（.github/workflows：ci.yml / gcc-dg.yml / torture.yml / sqlite-suite.yml）
+Tier 0  PR 必绿（本地等价：make test）——本文 §1.1
+Tier 1  Linux CI（.github/workflows：e2e.yml / gcc-dg.yml / torture.yml / check_feature_matrix.yml）
 Tier 2  内核 / 性能（scripts/kernel_full_check.sh、QEMU 启动矩阵、kernel-bench.yml）
-Tier 3  可选深测（libiberty / GCC 源树：设 `GCC_SRC` 环境变量、STRICT_FULL_BUILD=1）
+Tier 3  可选深测（libiberty / GCC 源树 --features gcc_src、STRICT_FULL_BUILD=1）
 ```
 
-Tier 的**权威命令表**就是本文 第 1.1 节；CI 侧的分层导航见 [`docs/ci_guide.md`](../docs/ci_guide.md) 第 6 节。
+Tier 的**权威命令表**是方案 §9；CI 侧的分层导航见 [`docs/ci_guide.md`](../docs/ci_guide.md) §6。
 
 ### 1.1 Tier 0 命令清单（提交前逐条跑）
 
 ```bash
 cargo build --tests
-cargo test --release                                  # 全部 8 个顶层 target
+cargo test --release                                  # 全部 6 个顶层 target
 bash scripts/check_fixtures.sh                        # fixture 引用完整性：硬失败，无过渡开关
 bash scripts/check_fixtures_selftest.sh               # 元门禁：证明上一条真的会红（5 类反向注入逐条 exit 1）
 ```
 
 Makefile 入口与 Tier 0 的对应关系（终态：`make test` 逐字跑完上面四条；`make test-all` = `make test`
-+ `scripts/test_all.sh`，后者只做 smoke 端到端冒烟的薄编排，不复制断言逻辑）以本文 第 1.1 节
-与 `Makefile` 里 `test:` 目标上方的注释为准。
-
-上面四条是“该跑什么”的清单，不是“提交前会自动跑什么”：本地装一个钩子可以把
-gcc.c-torture 零失败变成硬约束（`make hooks`，装的是
-[`scripts/git-hooks/pre-commit`](../scripts/git-hooks/pre-commit)）。钩子比 第 1.1 节 更窄
-（只守 torture 一项，不代替上面四条），判据与代价以该脚本头注释为准，本节不重述。
-钩子装在 `.git/hooks/` 下，不入库，所以它是个人级便利而非 CI 保证；PR 侧的权威仍是
-Tier 1 的 `.github/workflows/torture.yml`。
++ `scripts/test_all.sh`，后者只做 examples 端到端冒烟的薄编排，不复制断言逻辑）以方案 §9 的
+「入口职责」表为准。
 
 ### 1.2 单测过滤习惯
 
@@ -59,20 +51,18 @@ tests/
 ├── README.md                      # 本文件
 ├── common/
 │   ├── harness.rs                 # 公共 harness 总入口（条目全部 pub(crate)；以 #[path] 挂载
-│   │                              #  下列子模块并 pub(crate) use …::* 重导出，契约见本文 第 5 节）
+│   │                              #  下列子模块并 pub(crate) use …::* 重导出，契约见方案 §6）
 │   └── harness/
 │       ├── elf.rs                 # ELF64 节/符号/动态段解析（elf64_*、readelf_relocations…）
 │       ├── driver_cli.rs          # 驱动 CLI 面（dcc_cmd、fixtures_dir、write_src、temp_dir）
-│       ├── cpp_frontend.rs        # C++ native/legacy 对照助手（callable_key、lower_both…）
-│       └── probe.rs               # 编译探针与读数（compile_only、cg_wrap、frame_loads_in_asm…）
-├── integration.rs                 # 壳：< 300 行，只有 use + #[path] mod harness + 24 行 include!
+│       └── cpp_frontend.rs        # C++ native/legacy 对照助手（callable_key、lower_both…）
+├── integration.rs                 # 壳：< 300 行，只有 use + #[path] mod harness + 15 行 include!
 ├── integration/                   # 主题子文件（被 include!，不是独立 cargo target）
 │   ├── c_lang.rs                  # 通用 C 语义
 │   ├── c_asm.rs                   # inline asm / mini-asm（关联 fixtures/asm/）
 │   ├── c_kernel.rs                # 内核构造（percpu/static_key/objtool/…）
 │   ├── c_attr_builtin.rs          # __attribute__ / __builtin__
 │   ├── c_pp_c23.rs                # 预处理器与 C89/C11/C23 特性
-│   ├── c_pp_cache.rs              # 预处理 include 缓存的跨 TU 复用边界
 │   ├── c_abi_vararg.rs            # va_list/va_arg/va_copy/SSE-up ABI
 │   ├── c_link_debug.rs            # DWARF/reloc/section/ifunc/vdso/ELF 结构
 │   ├── c_cross.rs                 # 交叉目标（aarch64/riscv/mips/qemu/windows/darwin）
@@ -81,16 +71,8 @@ tests/
 │   ├── cpp_stdlib.rs              # C++ 标准库面（chrono/string/fstream/filesystem）
 │   ├── cpp_runtime.rs             # C++ 运行期/链接面（vtable/ctor-dtor/eh/throw/catch/abi）
 │   ├── opt.rs                     # 优化 pass（lto/ssa/fold/inline/dce/devirt/vector）
-│   ├── opt_licm.rs                # LICM（循环不变式外提）执行级判据
-│   ├── opt_ssa_gate.rs            # SSA 管线准入/重建顺序/循环形态的执行级判据
-│   ├── p16_rotation.rs            # P16 真轮转寄存器的接受、排布与反向对照
-│   ├── codegen_cold_layout.rs     # 冷格外置（DCC_COLD_OUTLINE）
-│   ├── codegen_param_home.rs      # 形参当家（DCC_HOME_PARAMS）
-│   ├── codegen_frame_facts.rs     # 帧槽事实/屏障重划/非局部控制流护栏
 │   ├── xfail.rs                   # 已知预期失败（关联 fixtures/c_xfail/）
-│   ├── glue_misc.rs               # 兜底，硬上限 60 test / 1200 行（防新杂物堆）
-│   ├── parallel_rodata.rs         # 并行发射下 .rodata 内部化的产物一致性
-│   └── dwarf_gdb.rs               # DWARF 信息 + gdb 批处理验证
+│   └── glue_misc.rs               # 兜底，硬上限 60 test / 1200 行（防新杂物堆）
 ├── errors.rs                      # 错误快照测试（独立 target，写法范本）
 ├── profile.rs                     # PGO/profile CLI 面（独立 target）
 ├── perf_regression.rs             # 性能回归（独立 target）
@@ -120,10 +102,11 @@ tests/
     └── _archive/                  # 无引用的历史件：禁止被任何 include_str!/.join() 引用
 ```
 
-**顶层 `tests/*.rs` cargo target = 8 个**：`integration`、`errors`、`profile`、
-`perf_regression`、`reproducibility`、`cpp_abi_gcc_cross_check`、`disasm_snapshot`、
-`g10_snapshot_baseline`。
+**顶层 `tests/*.rs` cargo target = 6 个**：`integration`、`errors`、`profile`、
+`perf_regression`、`reproducibility`、`cpp_abi_gcc_cross_check`。
 新增顶层 target 不是默认动作：先把测试挂进合适的主题子文件。
+（`tests/backend_parity.rs` 由 [`docs/backend_refactor_plan.md`](../docs/backend_refactor_plan.md)
+引入为独立 target，不属于上述 6 个，接口规则见方案 §12。）
 
 `tests/gcc-dg/`、`tests/gcc-torture/` 是 GCC 官方套件的本地副本（`.gitignore` 排除，
 由 `scripts/setup_torture.sh` 与 `scripts/gcc_dg_test.sh` 等驱动），**不是** `fixtures/` 成员。
@@ -132,26 +115,25 @@ tests/
 
 1. 首行注释固定为 `// included from tests/integration.rs — not a standalone cargo target`。
 2. 子文件内**禁止**出现 `use` / `mod` / `fn main`（导入权与 harness 挂载权只属于壳）。
-3. 夹具路径一律 `include_str!("../fixtures/…")`（冒烟语料同在 `../fixtures/smoke/…`）。
+3. 夹具路径一律 `include_str!("../fixtures/…")`；`../examples/…` 同理加一层。
 4. 运行时路径继续用 `env!("CARGO_MANIFEST_DIR")`，**不得**改成相对路径。
 5. 单文件 ≤ 4000 行，超限按二级主题再切并同样走 `include!`。
 6. 跨主题复用的助手进 `tests/common/harness.rs`（体量自成一体时可落它的 `harness/` 子模块，
-   再由 harness.rs 重导出），不得在子文件里重复定义（分流表见本文 第 5 节）。
+   再由 harness.rs 重导出），不得在子文件里重复定义（分流表见方案 §6.2）。
 
-主题归属规则见本文 第 2.1 节；test 总数守恒与引用面的机器判据见
-[`docs/test_coverage.md`](../docs/test_coverage.md)「索引的维护契约」表（`STRUCT-*` / `COUNT-*` / `FIXTURE-MISSING`）。
+主题归属规则与 test 总数守恒判据见方案 §5.3 / §2 / §14。
 
 ---
 
 ## 3. 如何加一条测试
 
 ```text
-1. 放夹具：选定 fixtures 子目录（第 4 节 表），按 <domain>_<feature>[_<qualifier>].<ext> 命名
+1. 放夹具：选定 fixtures 子目录（§4 表），按 <domain>_<feature>[_<qualifier>].<ext> 命名
 2. 挂测试：在对应主题子文件 tests/integration/<theme>.rs 追加 #[test]，
            include_str!("../fixtures/<dir>/<file>") 引用夹具，复用 harness 入口
 3. 验门禁：cargo test --test integration <名字子串>
            bash scripts/check_fixtures.sh
-           （再跑 bash scripts/gen_coverage_index.sh 重新生成 docs/test_coverage.md 覆盖索引，使新行进入索引）
+           （再按方案 §10.1 重新生成 docs/test_coverage.md 覆盖索引，使新行进入索引）
 ```
 
 三步的判据是**同一条链**：夹具存在 → 被引用 → 被跑到 → 被索引到。
@@ -183,7 +165,7 @@ tests/
 ## 4. fixture 目录 = 语言 / 角色（速览）
 
 细则、白名单与零引用处置流程的权威在
-[`tests/fixtures/README.md`](fixtures/README.md)；此处只给速览表（与本文 第 4 节 同源）。
+[`tests/fixtures/README.md`](fixtures/README.md)；此处只给速览表（与方案 §7.1 同源）。
 
 | 目录 | 放什么 | 禁止 |
 |------|--------|------|
@@ -193,7 +175,7 @@ tests/
 | `errors/` | `eNNNN.c` + `eNNNN.stderr.snap`（含 W 码） | 正例功能测试 |
 | `opt/` | 优化 pass 样例 | 散落进 `c/` |
 | `c_xfail/` | 已知预期失败 | 被当成正例引用 |
-| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具，按目录名被动态发现 | 手工在 `.rs` 里加**夹具文件**硬编码清单（主题组名仍需登记，见 第 3.2 节） |
+| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具，按目录名被动态发现 | 手工在 `.rs` 里加**夹具文件**硬编码清单（主题组名仍需登记，见 §3.2） |
 | `gcc_tools/` | libiberty 探测组合 | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本 | 源码 |
 | `probe/` | 后端能力探针（归 backend 案） | 语言/行为面主题化改动 |
@@ -222,10 +204,10 @@ tests/
 ## 5. harness 用法
 
 `tests/common/harness.rs` 由壳以 `#[path = "common/harness.rs"] mod harness; use harness::*;`
-挂载，条目全部 `pub(crate)`；`harness/elf.rs`、`harness/driver_cli.rs`、`harness/cpp_frontend.rs`、
-`harness/probe.rs` 四个子模块由 harness.rs 自己以 `#[path]` 挂载并 `pub(crate) use …::*` 重导出，所以主题子文件
-看到的仍是 `harness::*` 单一入口（主题子文件内部不得出现 `mod` / `use`，见 第 2.1 节 规则 2）。
-按用途分组（完整契约与分流表见本文 第 5 节）：
+挂载，条目全部 `pub(crate)`；`harness/elf.rs`、`harness/driver_cli.rs`、`harness/cpp_frontend.rs`
+三个子模块由 harness.rs 自己以 `#[path]` 挂载并 `pub(crate) use …::*` 重导出，所以主题子文件
+看到的仍是 `harness::*` 单一入口（主题子文件内部不得出现 `mod` / `use`，见 §2.1 规则 2）。
+按用途分组（完整契约与分流表见方案 §6.1 / §6.2）：
 
 | 组 | 代表入口 |
 |----|----------|
@@ -234,7 +216,6 @@ tests/
 | 链接/宿主 | `run_host_link_and_run` / `_with`、`host_link_objects_and_run`、`host_link_cpp_object_and_run`、`run_cpp_object_test`、`run_cpp_with_mode` |
 | ELF/DWARF | `elf64_sections`、`elf64_section_data`、`elf64_syms`、`elf64_func_symbols`、`elf64_undefined_symbols`、`elf64_dynamic_needed`、`readelf_relocations`、`compile_legacy_asm_object` |
 | 断言 | `assert_exit_code`、`assert_bytes_present`、`assert_disasm_present`、`assert_runtime_fails_with`、`assert_kernel_corpus_object` |
-| 编译探针/读数 | `compile_only`、`region_obj_with_env`、`compile_s1_with`、`cold_outline_pair`、`param_home_run`、`cg_wrap`、`frame_loads_in_asm`、`insn_count`、`elf_readelf` |
 | sanitizer/环境 | `run_sanitized_binary`、`tool_exists`、`qemu_runtime_target`、`gcc_src_tree_or_skip`、`host_cc_available`、`path_decision_in`、`object_symbol_size` |
 
 ---
@@ -245,7 +226,7 @@ tests/
 - `tests/skip/torture_skip.txt`：`scripts/torture_test.sh`、`scripts/torture_compile_test.sh`、
   `scripts/torture_execute_test.sh`、`scripts/torture_summary.sh` 读取
 
-它们属于外部套件（gcc-dg / torture）的裁剪面，对应本文 第 1 节 的 Tier 1 CI job `gcc-dg.yml` 与
+它们属于外部套件（gcc-dg / torture）的裁剪面，对应方案 §9 Tier 1 的 `gcc-dg.yml` 与
 `torture.yml`；**Tier 0 门禁不读这两个文件**。用跳过列表掩盖回归是禁止的
 （判据见 `tests/skip/README.md`）。
 
@@ -258,4 +239,4 @@ tests/
 `scripts/check_fixtures_selftest.sh` 用 5 类**反向注入**证明它真的会红，并在结束时校验
 `git status --porcelain tests/fixtures` 为空（注入不留残留）。
 两者的关系是元门禁：**门禁脚本自身假绿 = 一次测试体系事故**，改 `check_fixtures.sh` 必须同时让 selftest 保持 5/5 PASS。
-注入用例与期望标签表见本文 第 7 节 与 `scripts/check_fixtures_selftest.sh` 头部。
+注入用例与期望标签表见方案 §8.3。

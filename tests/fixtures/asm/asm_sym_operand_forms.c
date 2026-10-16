@@ -3,7 +3,7 @@
 // 编译: dcc -c -o /dev/null asm_sym_operand_forms.c
 // 预期: stderr 不包含 "emitted as nop"
 
-// 1. 随机数: rdrand/rdseed 符号操作数 (RIP-relative)
+// === 1. 随机数: rdrand/rdseed 符号操作数 (RIP-relative) ===
 unsigned short rand_val;
 unsigned short seed_val;
 
@@ -19,13 +19,13 @@ void test_rdseed_sym(void) {
     asm volatile("rdseed seed_val");
 }
 
-// 2. 远控制流: retf/lret 符号操作数
+// === 2. 远控制流: retf/lret 符号操作数 ===
 void test_retf_sym(void) {
     asm volatile("retf $stack_cleanup");
     asm volatile("lret $stack_cleanup");
 }
 
-// 3. 远跳转: ljmpw/ljmpl 带符号偏移
+// === 3. 远跳转: ljmpw/ljmpl 带符号偏移 ===
 void test_ljmp_sym(void) {
     asm volatile("ljmpl $0x08, far_target");
     asm volatile("lcalll $0x08, far_target");
@@ -33,12 +33,12 @@ void test_ljmp_sym(void) {
     asm volatile("lcallw $0x08, far_target_w");
 }
 
-// 4. TSX: xbegin 符号目标
+// === 4. TSX: xbegin 符号目标 ===
 void test_xbegin_sym(void) {
     asm volatile("xbegin txn_abort_handler");
 }
 
-// 5. AVX 带 imm: 符号源操作数
+// === 5. AVX 带 imm: 符号源操作数 ===
 void test_aeskeygen_sym(unsigned long long a) {
     __asm__ volatile (
         "movd %0, %%xmm0\n"
@@ -83,12 +83,12 @@ void test_insertps_sym(unsigned long long a) {
     );
 }
 
-// 6. MMX pshufw 符号源
+// === 6. MMX pshufw 符号源 ===
 void test_pshufw_sym(void) {
     asm volatile("pshufw $0x1B, mmx_const(%rip), %mm0");
 }
 
-// 7. vextractps/vextractpd 符号目标
+// === 7. vextractps/vextractpd 符号目标 ===
 void test_vextractps_sym(unsigned long long a) {
     __asm__ volatile (
         "movd %0, %%xmm0\n"

@@ -1,4 +1,4 @@
-// __attribute__((retain)) —— 变量和函数均应被保留，gc-sections 不应移除
+// M23: __attribute__((retain)) —— 变量和函数均应被保留，gc-sections 不应移除
 // 测试目标: 编译通过，变量可读，结果正确
 __attribute__((retain)) int retain_var = 41;
 

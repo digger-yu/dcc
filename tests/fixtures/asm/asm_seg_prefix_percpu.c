@@ -11,7 +11,7 @@ static long gs_val = 0x100;
 static long fs_val = 0x200;
 static int gs_counter = 10;
 
-/* Segment prefix encode-only tests */
+/* === Segment prefix encode-only tests === */
 int encode_gs_mov_load(void) {
     long r = 0;
     asm volatile("mov %%gs:%1, %0" : "=r"(r) : "m"(gs_val));
@@ -68,7 +68,7 @@ int encode_multi_seg_ops(void) {
     return 1;
 }
 
-/* Runtime modifier tests */
+/* === Runtime modifier tests === */
 
 /* %b modifier: 8-bit sub-register */
 int test_b_modifier(void) {

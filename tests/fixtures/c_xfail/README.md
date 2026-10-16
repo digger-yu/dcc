@@ -36,6 +36,7 @@ return 1;` 没有触发（rc=0 假绿）。
   位型；`<main>` 与链接产物里读 `<gh>` 必须是 `fldt` 而不是 `movsd`），落点
   `tests/integration/c_lang.rs::ld_global_read_long_double_uses_80bit_load_and_exact_data`（主体：x87 80-bit
   数据布局与装载，属通用 C 语义簇）。
+- **历史根因与两侧反汇编对照**见 `docs/longdouble_80bit_migration.md`。
 
-本目录当前已无 xfail 用例（`c_xfail/` = 已知预期失败）；保留目录与本文档作为
+本目录当前已无 xfail 用例（§7.1 的 `c_xfail/` = 已知预期失败）；保留目录与本文档作为
 后续跨领域已定位未修缺陷的存放约定。

@@ -1,10 +1,12 @@
 // src/codegen/mod.rs - 代码生成调度
-// codegen 入口只做"按 target 选后端"。
+// 第一性原理：codegen 入口只做"按 target 选后端"。
 
+pub mod asm_event;
 pub mod coff;
+pub mod data;
+pub mod disasm;
 // Note: backend, registry, features, elf, asm_constraints, mini_asm moved to shared/
 pub mod shared;
-pub mod x86_16;
 pub mod x86_64;
 
 // 全部后端 family 无条件参与构建: aarch64/arm (AAPCS 家族) 与 mips/mips64/riscv64
@@ -235,7 +237,6 @@ fn validate_inline_asm_expr(expr: &Expr, diags: &mut Vec<Diagnostic>) {
         | Expr::SizeofTy { .. }
         | Expr::AlignofTy { .. }
         | Expr::LabelAddr { .. }
-        | Expr::VaArgPack { .. }
         | Expr::Offsetof { .. } => {},
     }
 }
@@ -392,7 +393,7 @@ fn validate_inline_asm_operands(
         validate_inline_asm_operand(expr, effective, false, span, diags);
     }
 
-    // 4. 早期约束模式验证 — 拒绝不支持的约束字母
+    // 4. P0-5: 早期约束模式验证 — 拒绝不支持的约束字母
     let constraint_errors =
         shared::asm_constraints::validate_asm_constraints(output_constraints, input_constraints);
     for err_msg in &constraint_errors {
@@ -514,11 +515,6 @@ fn constraint_allows_type(
 ) -> bool {
     let core = constraint.trim_start_matches(['=', '+', '&', '%']);
     if core.is_empty() {
-        return true;
-    }
-    // 具名匹配 `[name]`（含 `[name],m` 备选）：字母是名字不是约束，`[f]` 里的
-    // `f` 并非 x87 约束。类型约束由被匹配的目标操作数自己把关，这里直接放过。
-    if shared::asm_constraints::matching_constraint_name(core).is_some() {
         return true;
     }
     if core.starts_with("@cc") {
@@ -724,11 +720,6 @@ fn value_type_to_dwarf(vt: &crate::ir::ValueType) -> debug::DwarfType {
                 kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
             }
         },
-        ValueType::Float128 => debug::DwarfType {
-            name: "__float128".to_string(),
-            byte_size: 16,
-            kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
-        },
         ValueType::Pointer(inner) => debug::DwarfType {
             name: format!("{}*", value_type_to_dwarf(inner).name),
             byte_size: 8,
@@ -836,20 +827,7 @@ pub fn qual_type_to_dwarf(
 }
 
 /// Convert AST Type to DWARF type for BTF generation
-pub(crate) fn ast_type_to_dwarf(ty: &crate::ast::Type) -> debug::DwarfType {
-    ast_type_to_dwarf_ex(ty, true)
-}
-
-/// 与 `ast_type_to_dwarf` 同一套名字规则，但聚合类型的成员表**不展开**。
-///
-/// 只用来做类型缓存的名字键：`struct T` 的 DIE 名字/size 在 AST 里就能 O(1) 拿到，
-/// 没必要为了取个名字把整棵成员树（可能上万节点）也造一遍。名字与 `ast_type_to_dwarf`
-/// 由同一份代码产生，不会漂移。
-pub(crate) fn ast_type_to_dwarf_shallow(ty: &crate::ast::Type) -> debug::DwarfType {
-    ast_type_to_dwarf_ex(ty, false)
-}
-
-fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::DwarfType {
+fn ast_type_to_dwarf(ty: &crate::ast::Type) -> debug::DwarfType {
     use crate::ast::Type;
     match ty {
         Type::Void => debug::DwarfType {
@@ -952,18 +930,13 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             byte_size: 16,
             kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
         },
-        Type::Float128 => debug::DwarfType {
-            name: "__float128".to_string(),
-            byte_size: 16,
-            kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
-        },
         Type::Bool => debug::DwarfType {
             name: "_Bool".to_string(),
             byte_size: 1,
             kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Boolean),
         },
         Type::Ptr(inner) => {
-            let inner_dw = ast_type_to_dwarf_ex(&inner.base, expand_members);
+            let inner_dw = ast_type_to_dwarf(&inner.base);
             debug::DwarfType {
                 name: format!("{}*", inner_dw.name),
                 byte_size: 8,
@@ -971,7 +944,7 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             }
         },
         Type::Array(elem, count) => {
-            let elem_dw = ast_type_to_dwarf_ex(&elem.base, expand_members);
+            let elem_dw = ast_type_to_dwarf(&elem.base);
             let cnt = match count {
                 crate::ast::ArraySize::Const(n) => *n as u64,
                 crate::ast::ArraySize::Var(_) => 0,
@@ -991,7 +964,6 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             kind: debug::DwarfTypeKind::Void, // 占位
         },
         Type::Struct(name, fields, size, _) => {
-            let fields: &[_] = if expand_members { fields } else { &[] };
             let members: Vec<debug::DwarfMember> = fields
                 .iter()
                 .map(|f| {
@@ -1016,7 +988,6 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             }
         },
         Type::Union(name, fields, size, _) => {
-            let fields: &[_] = if expand_members { fields } else { &[] };
             let members: Vec<debug::DwarfMember> = fields
                 .iter()
                 .map(|f| {
@@ -1031,7 +1002,6 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             }
         },
         Type::Enum(name, variants, _underlying) => {
-            let variants: &[_] = if expand_members { variants } else { &[] };
             let members: Vec<(String, i128)> = variants
                 .iter()
                 .map(|(n, v)| (n.clone(), *v as i128))
@@ -1053,28 +1023,21 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             name: "function".to_string(),
             byte_size: 0,
             kind: debug::DwarfTypeKind::Func {
-                ret: Box::new(ast_type_to_dwarf_ex(&ret.base, expand_members)),
-                params: if expand_members {
-                    params
-                        .iter()
-                        .map(|p| ast_type_to_dwarf_ex(&p.base, expand_members))
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                ret: Box::new(ast_type_to_dwarf(&ret.base)),
+                params: params.iter().map(|p| ast_type_to_dwarf(&p.base)).collect(),
             },
         },
         Type::Complex(inner) => debug::DwarfType {
-            name: format!("_Complex {}", ast_type_to_dwarf_ex(&inner.base, expand_members).name),
-            byte_size: ast_type_to_dwarf_ex(&inner.base, expand_members).byte_size * 2,
+            name: format!("_Complex {}", ast_type_to_dwarf(&inner.base).name),
+            byte_size: ast_type_to_dwarf(&inner.base).byte_size * 2,
             kind: debug::DwarfTypeKind::Struct { members: vec![] },
         },
         Type::Imaginary(inner) => debug::DwarfType {
-            name: format!("_Imaginary {}", ast_type_to_dwarf_ex(&inner.base, expand_members).name),
-            byte_size: ast_type_to_dwarf_ex(&inner.base, expand_members).byte_size,
+            name: format!("_Imaginary {}", ast_type_to_dwarf(&inner.base).name),
+            byte_size: ast_type_to_dwarf(&inner.base).byte_size,
             kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
         },
-        Type::Atomic(inner) => ast_type_to_dwarf_ex(&inner.base, expand_members),
+        Type::Atomic(inner) => ast_type_to_dwarf(&inner.base),
         Type::Fract => debug::DwarfType {
             name: "_Fract".to_string(),
             byte_size: 4,
@@ -1086,7 +1049,7 @@ fn ast_type_to_dwarf_ex(ty: &crate::ast::Type, expand_members: bool) -> debug::D
             kind: debug::DwarfTypeKind::Base(debug::TypeEncoding::Float),
         },
         Type::Vector(elem, count) => {
-            let elem_dw = ast_type_to_dwarf_ex(&elem.base, expand_members);
+            let elem_dw = ast_type_to_dwarf(&elem.base);
             debug::DwarfType {
                 name: format!("vector({},{})", elem_dw.name, count),
                 byte_size: elem_dw.byte_size * (*count as u64),
@@ -1106,7 +1069,6 @@ fn build_dwarf_cu(
     source_name: &str,
     func_pcs: &[(&str, u64, u64)],
     line_entries: Vec<debug::LineEntry>,
-    line_tables_only: bool,
 ) -> debug::CompileUnit {
     // Build AST lookup: function name → param names
     let ast_param_names: std::collections::HashMap<&str, Vec<Option<String>>> = module
@@ -1163,21 +1125,13 @@ fn build_dwarf_cu(
         })
         .collect();
 
-    debug::dbg_mem("cu:functions");
     let low_pc = functions.first().map(|f| f.low_pc).unwrap_or(0);
     let high_pc = functions.last().map(|f| f.high_pc).unwrap_or(0);
     let func_ranges: Vec<(u64, u64)> = functions.iter().map(|f| (f.low_pc, f.high_pc)).collect();
 
-    debug::dbg_mem("cu:before_types");
     // 从 AST 声明中收集类型信息（struct/union/enum/typedef）
-    //
-    // `-gmlt` 到此为止：类型 DIE **一个都不发**。这一步不是微优化 ——
-    // `DwarfType` 的嵌套成员类型是**值语义**的，把 kernel TU（几千个结构体全从
-    // 头文件里带进来）递归展开成成员表是个随嵌套深度起来的爆炸：实测
-    // `init/main.c` 在这一个循环里从 2 GB 爬到 15.5 GB 被 OOM 杀，而
-    // `-gmlt` 的语义（line-tables-only）本来就不含类型。
     let mut types: Vec<debug::DwarfType> = Vec::new();
-    for decl in module.source().decls.iter().filter(|_| !line_tables_only) {
+    for decl in &module.source().decls {
         match decl {
             crate::ast::Decl::StructDef(sd) => {
                 let members: Vec<debug::DwarfMember> = sd
@@ -1261,7 +1215,6 @@ fn build_dwarf_cu(
         }
     }
 
-    debug::dbg_mem("cu:types");
     debug::CompileUnit {
         source_name: source_name.to_string(),
         comp_dir: None,
@@ -1297,24 +1250,13 @@ fn debug_abs_reloc_type(arch: crate::cli::Arch) -> u32 {
 }
 
 /// Unified code generation entry point
-/// 用 registry 查后端再委派，替代巨型 match。
-///
-/// 返回 `Emitted` 而不是 `Vec<u8>`: “这次发的是 ELF 还是 GAS 文本”必须
-/// 在类型上不可省略, 否则降级后的文本会被写进 `.o` 并按可执行文件算权限位。
-///
-/// Ok 的第二项是**非致命诊断**（警告）。为什么要在类型上带出来：以前后端的
-/// `self.diagnostics` 里的警告在 `image.diagnostics` 里只参与「是否致命」的判定就
-/// 被丢掉，于是 codegen 阶段根本没有警告通道 —— 而「不得静默」与「不得把 gcc
-/// 能编的源码弄红」两件事只能靠这个通道同时成立（否则只能选一边）。
+/// First Principle: use registry to find backend, then delegate
+/// This replaces the giant match statement with a clean abstraction
 pub fn emit(
     module: &Module,
     target: &Target,
     opts: EmitOptions,
-) -> Result<(shared::asm_source::Emitted, Vec<Diagnostic>), Vec<Diagnostic>> {
-    use crate::cli::AsmFallback;
-    use shared::asm_source::{passthrough_diagnostics, Emitted};
-    use shared::features::Feature;
-
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
     // -S 与 -c 都需后端以可重定位模式构建 (旧行为: relocatable || emit_asm)
     let relocatable = opts.relocatable || opts.emit_asm;
     // Check if backend exists for this architecture (no panic!)
@@ -1333,24 +1275,9 @@ pub fn emit(
         opts: &opts,
     };
 
-    // 「这个后端的家能力面」必须在后端被调用**之前**查：-S 与 -c 走
-    // 是两条不同的发射入口，只在其中一条上查就会给出「同一个源 -c 报错、
-    // -S 静默产出」的分裂答案。今天只有 x86_64 能认寄存器家，其他六个后端收到
-    // 非栈家或非法寄存器名都是硬错误；合法名但本后端实现不了是警告（不改变更
-    // 能编的事实），所以这里把非致命的几条一路带到最后再交给调用方。
-    let home_diags = shared::homes::check_program_homes(target.arch, module.source());
-    if has_fatal_diagnostics(&home_diags) {
-        return Err(home_diags);
-    }
-    let home_warnings: Vec<Diagnostic> = home_diags
-        .into_iter()
-        .filter(|d| !matches!(d.sev, Severity::Error))
-        .collect();
-
-    // -S 路径: 直接返回汇编文本, 不做 ELF 打包
+    // -S 路径: 直接返回汇编文本字节, 不做 ELF 打包
     if opts.emit_asm {
-        let bytes = backend.render_asm(&input)?;
-        return Ok((Emitted::Text(utf8_text(bytes, &opts.source_name)?), home_warnings));
+        return backend.render_asm(&input);
     }
 
     // Perform compilation through unified trait
@@ -1360,56 +1287,7 @@ pub fn emit(
     if has_fatal_diagnostics(&image.diagnostics) {
         return Err(image.diagnostics);
     }
-    // 后端自己采集的非致命诊断（以前在这一步被丢掉）现在与家能力面的警告一起上行。
-    let mut notes = home_warnings;
-    notes.extend(
-        image
-            .diagnostics
-            .iter()
-            .filter(|d| !matches!(d.sev, Severity::Error))
-            .cloned(),
-    );
-
-    // TU 级降级判定 (全仓唯一一处)
-    //
-    // 判据是结构化的 `image.asm_passthrough`, 不是扫 diagnostic 字符串。
-    // 降级动作调 `render_asm_from_state`: 消费刚跑完的那一次 codegen,
-    // 绝不重跑 —— 重跑就是这套设计要消灭的“同一源码两次结果不同”。
-    if !image.asm_passthrough.is_empty() {
-        match opts.asm_fallback {
-            AsmFallback::Error => return Err(passthrough_diagnostics(&image.asm_passthrough)),
-            AsmFallback::Gas => {
-                // 降级的前提: 本后端的 -S 是真文本。不具备时给出准确的
-                // 能力缺失错误, 而不是写一个汇编不过的 .s 冒充成功。
-                if !backend.features().has(Feature::GasTextOutput) {
-                    return Err(vec![Diagnostic::err(
-                        "E0312",
-                        format!(
-                            "--asm-fallback=gas is unavailable for {:?} target: this backend's \
-                             -S output is not yet a complete, assemblable translation of the TU",
-                            target.arch
-                        ),
-                        Span::point(&opts.source_name, 0, 0),
-                    )]);
-                }
-                let bytes = backend.render_asm_from_state(module)?;
-                return Ok((Emitted::Text(utf8_text(bytes, &opts.source_name)?), notes));
-            },
-        }
-    }
 
     // Packaging (ELF ET_REL / ET_EXEC / COFF) is the backend's own responsibility
-    Ok((Emitted::Object(backend.build_object()?), notes))
-}
-
-/// 后端文本均以 ASCII/GAS 语法输出; 非 UTF-8 字节意味着后端渲染出错,
-/// 必须作为硬错误报出而非用 lossy 转换静默替换成 U+FFFD。
-fn utf8_text(bytes: Vec<u8>, source: &str) -> Result<String, Vec<Diagnostic>> {
-    String::from_utf8(bytes).map_err(|_| {
-        vec![Diagnostic::err(
-            "E0301",
-            format!("assembly text output for '{source}' is not valid UTF-8"),
-            Span::point(source, 0, 0),
-        )]
-    })
+    backend.build_object()
 }

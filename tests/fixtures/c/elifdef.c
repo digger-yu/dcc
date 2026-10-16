@@ -1,4 +1,4 @@
-// C23 #elifdef / #elifndef 条件指令端到端 
+// C23 #elifdef / #elifndef 条件指令端到端 (M26)
 #define FEATURE_A 1
 int main(void) {
     int r = 0;

@@ -1,4 +1,4 @@
-//! C++ → dcc C 风格声明 降级 .
+//! C++ → dcc C 风格声明 降级 (M7 + M8).
 //!
 //! 策略: 把 C++ 类 / 命名空间 / 继承 / 运算符 / 异常 / lambda / 模板
 //! 翻译成纯 C 代码, 复用 dcc 的 C 前端处理. 关键映射:
@@ -38,7 +38,7 @@ pub struct LowerOptions {
     pub mangle_fields: bool,
 }
 
-/// 当前命名空间栈 (累积限定名, 用于 mangle)
+/// 当前命名空间栈 (M8: 累积限定名, 用于 mangle)
 #[derive(Debug, Clone, Default)]
 pub struct NamespaceCtx {
     pub stack: Vec<String>,
@@ -52,17 +52,17 @@ pub struct Lower {
     pub ns: NamespaceCtx,
     /// 已知类集合 (用于 typeid / dynamic_cast)
     pub classes: Vec<String>,
-    /// 已知 enum 类型集合 (lower 时输出真实 C enum; 类型引用不前缀 struct)
+    /// M26: 已知 enum 类型集合 (lower 时输出真实 C enum; 类型引用不前缀 struct)
     pub enum_types: std::collections::HashSet<String>,
-    /// noexcept 函数名集合 (自由函数用函数名; 成员用 `Class::method`)
+    /// M26.1: noexcept 函数名集合 (自由函数用函数名; 成员用 `Class::method`)
     /// `noexcept(expr)` 求值时查被调函数是否 noexcept.
     pub noexcept_fns: std::collections::HashSet<String>,
-    /// 函数返回类型注册表 (自由函数用函数名; 成员用 `Class::method`).
+    /// M26.1: 函数返回类型注册表 (自由函数用函数名; 成员用 `Class::method`).
     /// `auto x = foo()` / `auto y = obj.m()` 推导返回类型用.
     pub fn_ret_types: std::collections::HashMap<String, MangleType>,
     /// 已知类方法 (class -> [method_name, ...])
     pub class_methods: std::collections::HashMap<String, Vec<String>>,
-    /// 已知类 ctor (class -> [CppDecl::Ctor, ...]) - 供 using Base::Base 真 wrapper
+    /// M17.0: 已知类 ctor (class -> [CppDecl::Ctor, ...]) - 供 using Base::Base 真 wrapper
     pub class_ctors: std::collections::HashMap<String, Vec<CppDecl>>,
     /// 已知类成员 (class -> [(name, type), ...])
     pub class_fields: std::collections::HashMap<String, Vec<(String, MangleType)>>,
@@ -72,16 +72,16 @@ pub struct Lower {
     pub local_var_types: std::collections::HashMap<String, MangleType>,
     /// 形参 -> 类型映射
     pub param_var_types: std::collections::HashMap<String, MangleType>,
-    /// 已输出的 typedef alias 集合, 避免重复 (e.g. system_clock/steady_clock
+    /// M18.0: 已输出的 typedef alias 集合, 避免重复 (e.g. system_clock/steady_clock
     /// 都尝试 typedef ... clock). 重复的 alias 跳过 typedef 输出.
     pub emitted_typedefs: std::collections::HashSet<String>,
     /// 当前所在类 (用于 this 隐式注入)
     pub current_class: Option<String>,
-    /// 当前正在降级的模板实例类名 (如 __dcc_template_is_same_int_int).
+    /// M29: 当前正在降级的模板实例类名 (如 __dcc_template_is_same_int_int).
     /// 类内 enum 常量发射时以此为前缀, 避免不同实例的同名常量
     /// (如 is_same<int,int>::value / is_same<int,long>::value) 在 C 中重名.
     pub tpl_inst_prefix: Option<String>,
-    /// 模板实例类内的 typedef 成员映射 (实例 key -> [(别名, 目标类型)]).
+    /// M30: 模板实例类内的 typedef 成员映射 (实例 key -> [(别名, 目标类型)]).
     /// 目标类型已由 instantiate_decl 替换形参; TplMember 类型引用
     /// (`Tpl<Args>::member`) 展开时查此表得到真实 C 类型.
     pub inst_typedefs: std::collections::HashMap<String, Vec<(String, MangleType)>>,
@@ -94,63 +94,63 @@ pub struct Lower {
     pub lambdas: Vec<LambdaExpr>,
     /// 临时计数器 (lambda 编号)
     pub lambda_counter: usize,
-    /// 结构化绑定临时变量计数器
+    /// M30.4: 结构化绑定临时变量计数器
     pub binding_counter: usize,
-    /// if constexpr 求值时使用的整型常量池 (Ident -> i128)
+    /// M17.0: if constexpr 求值时使用的整型常量池 (Ident -> i128)
     pub const_local_i128: std::collections::HashMap<String, i128>,
-    /// 协程状态机计数器
+    /// M17.0: 协程状态机计数器
     pub coro_state: i64,
-    /// 当前协程函数名 (per-function 状态变量前缀)
+    /// M26: 当前协程函数名 (per-function 状态变量前缀)
     pub coro_var: String,
-    /// 当前协程函数返回类型的 C 文本 ("void" 跳过返回槽)
+    /// M26: 当前协程函数返回类型的 C 文本 ("void" 跳过返回槽)
     pub coro_ret_c: String,
-    /// 模块收集: 当前 module 名 (export module 声明后非空)
+    /// M26: 模块收集: 当前 module 名 (export module 声明后非空)
     pub module_name: String,
-    /// 模块收集: export module 之后进入收集模式
+    /// M26: 模块收集: export module 之后进入收集模式
     pub module_collect: bool,
-    /// 模块收集: import 依赖列表
+    /// M26: 模块收集: import 依赖列表
     pub module_imports: Vec<String>,
-    /// 模块收集: 导出声明 (函数/类/变量)
+    /// M26: 模块收集: 导出声明 (函数/类/变量)
     pub module_exports: Vec<BmfExport>,
-    /// 模板注册表 (模板/偏特化注册 + 实例化缓存)
+    /// M26: 模板注册表 (模板/偏特化注册 + 实例化缓存)
     pub templates: TemplateRegistry,
-    /// 已输出定义的模板实例化 key (类/函数去重)
+    /// M26: 已输出定义的模板实例化 key (类/函数去重)
     pub inst_emitted: std::collections::HashSet<String>,
-    /// 普通 (非模板) 函数名 - 模板函数调用裁决用
+    /// M26: 普通 (非模板) 函数名 - 模板函数调用裁决用
     pub plain_fns: std::collections::HashSet<String>,
-    /// 待输出定义的函数模板实例化 (name, args)
+    /// M26: 待输出定义的函数模板实例化 (name, args)
     pub pending_fn_insts: std::collections::VecDeque<(String, Vec<MangleType>)>,
-    /// 概念定义注册表 (concept name -> body_text)
+    /// M26: 概念定义注册表 (concept name -> body_text)
     pub concepts: std::collections::HashMap<String, String>,
-    /// 虚继承: 类的传递虚基列表 (DFS 首次出现顺序, 去重)
+    /// M26.3: 虚继承: 类的传递虚基列表 (DFS 首次出现顺序, 去重)
     pub transitive_vbases: std::collections::HashMap<String, Vec<String>>,
-    /// 虚继承: 类的 vbtable (vbase_offset 项, 相对本类 __vbptr 字段偏移;
+    /// M26.3: 虚继承: 类的 vbtable (vbase_offset 项, 相对本类 __vbptr 字段偏移;
     /// 第 0 项恒为 0, 即 vbptr 自身)
     pub vbase_tables: std::collections::HashMap<String, Vec<i64>>,
-    /// 虚继承: 模拟类布局, 记录字段/子对象名 -> 字节偏移
+    /// M26.3: 虚继承: 模拟类布局, 记录字段/子对象名 -> 字节偏移
     /// (供 vbtable 常量计算; 与 C struct 实际布局一致才可链接)
     pub field_offsets: std::collections::HashMap<String, std::collections::HashMap<String, i64>>,
-    /// 模拟类大小 (字节)
+    /// M26.3: 模拟类大小 (字节)
     pub class_sizes: std::collections::HashMap<String, i64>,
-    /// 模拟类对齐 (字节)
+    /// M26.3: 模拟类对齐 (字节)
     pub class_aligns: std::collections::HashMap<String, i64>,
-    /// 多态类 (有虚函数/虚析构, 或继承多态基类) - 决定 __vptr 布局
+    /// M26.3: 多态类 (有虚函数/虚析构, 或继承多态基类) - 决定 __vptr 布局
     pub class_polymorphic: std::collections::HashSet<String>,
-    /// mutable 成员跟踪 (class -> [field_name, ...])
+    /// M27: mutable 成员跟踪 (class -> [field_name, ...])
     /// const 方法中 mutable 字段仍可写, C 端通过注释标记 + const-cast 实现
     pub mutable_fields: std::collections::HashMap<String, Vec<String>>,
-    /// 导入的模块接口 (BMF), 由 driver 预加载; `import foo;` 据此
+    /// M26.4: 导入的模块接口 (BMF), 由 driver 预加载; `import foo;` 据此
     /// 生成 extern 声明并注册名字, 而非当作 `#include <foo>`
     pub imported_modules: Vec<crate::cpp::bmf::BmfModule>,
-    /// 当前模块分区名 (`export module foo:part;` -> Some("part"))
+    /// M26.4: 当前模块分区名 (`export module foo:part;` -> Some("part"))
     pub module_partition: Option<String>,
-    /// 当前模块导入的分区列表 (`import :part;`)
+    /// M26.4: 当前模块导入的分区列表 (`import :part;`)
     pub module_part_imports: Vec<String>,
-    /// 顶层 typedef 别名表 (name -> target type).
+    /// M30.3: 顶层 typedef 别名表 (name -> target type).
     /// 用于将 `MangleType::Class("linenum_arith_t")` 等误判为类的
     /// typedef 名解析到底层类型, 避免生成 `struct` 前缀和构造函数调用.
     pub typedef_aliases: std::collections::HashMap<String, MangleType>,
-    /// constexpr 自由函数表 (parser 登记, driver 交接给本降级器).
+    /// M54: constexpr 自由函数表 (parser 登记, driver 交接给本降级器).
     ///
     /// 静态存储的初始化器必须是**编译期**可表示的量: C 后端对静态初始化里的
     /// 函数调用直接报错, 所以 `int a[2][2] = {{square(1), 2}, {3, 4}};` 这类
@@ -159,7 +159,7 @@ pub struct Lower {
     pub constexpr_fns: std::collections::HashMap<String, ConstexprFunction>,
 }
 
-// 特性提交检查清单
+// === 特性提交检查清单 ===
 // 添加新 C++ 特性测试 fixture 时, 需同步更新:
 // 1. 本列表 (CPP_FEATURE_KEYWORDS) — 添加新关键字/构造模式
 // 2. strip_cpp_keywords — 如需特殊剥离逻辑 (如 import 整句删除)
@@ -410,7 +410,7 @@ pub fn apply_post_lowering_conversions(s: &str) -> String {
             result.insert_str(0, "#ifndef HAVE_UCHAR\ntypedef unsigned char uchar;\n#endif\n");
         }
     }
-    // 注入 GCC/glibc 内建类型前向声明.
+    // M30.2: 注入 GCC/glibc 内建类型前向声明.
     // AST 降级可能丢失系统头文件中的 typedef 定义 (如 __fsid_t,__u_char 等),
     // 导致后续 typedef __fsid_t fsid_t; 中 __fsid_t 未知.
     // 这些类型在 glibc 中都是整数/结构体类型的别名, 统一用 typedef 占位.
@@ -620,69 +620,69 @@ pub fn apply_post_lowering_conversions(s: &str) -> String {
     }
     // Fix broken constructor definitions: "ClassName_\nClassName(...)" -> "void _ctor_ClassName(struct ClassName *this_, ...)"
     result = fix_broken_constructors(&result);
-    // 剥离 __attribute__((...)) 属性标记.
+    // M30.3: 剥离 __attribute__((...)) 属性标记.
     // C 后端不支持 __attribute__ 语法, 需要移除.
     result = strip_attributes(&result);
-    // 解混淆 C 标准库函数.
+    // M30.3: 解混淆 C 标准库函数.
     // parser 可能将 extern "C" 块中的函数误作为 C++ 函数混淆.
     // _ZN6strlenEv -> strlen, _ZN6strcmpEv -> strcmp, 等.
     result = demangle_c_functions(&result);
-    // 修复基本类型被错误添加 struct 前缀的问题.
+    // M30.3: 修复基本类型被错误添加 struct 前缀的问题.
     // parser 可能将 `signed long int` 等基本类型误加上 `struct` 前缀,
     // 生成无效的 `struct signed long int`. 需要移除.
     result = fix_struct_primitive_types(&result);
-    // 修复模板实例化缺少 struct 关键字的问题.
+    // M30.3: 修复模板实例化缺少 struct 关键字的问题.
     // 模板 struct 实例化可能生成 `identifier {` 而非 `struct identifier {`.
     result = fix_missing_struct_keywords(&result);
-    // 将 glibc inline 函数定义转为声明.
+    // M30.3: 将 glibc inline 函数定义转为声明.
     // glibc 头文件中的 `extern __inline` 函数被 parser 当作普通函数定义,
     // 链接时与 libc 冲突 (multiple definition). 转为声明避免冲突.
     result = staticize_clib_inline_fns(&result);
-    // 将 C 标准库函数的空定义转换为声明.
+    // M30.3: 将 C 标准库函数的空定义转换为声明.
     // parser 可能将系统头文件中的函数声明解析为空函数体 `{ }`,
     // 导致链接时与 libc/libiberty 的实现冲突 (multiple definition).
     result = convert_empty_clib_defs_to_decls(&result);
-    // 动态全局初始化转换.
+    // M30.3: 动态全局初始化转换.
     // C++ 允许全局变量用函数调用初始化, C 不允许.
     // 将 `Type var = func(args);` 转换为无初始化声明 + __dcc_init_var 函数.
     result = convert_dynamic_global_inits(&result);
-    // 清理泄漏到全局作用域的函数体语句.
+    // M30.3: 清理泄漏到全局作用域的函数体语句.
     // parser 有时会将函数体内的局部变量声明泄漏到全局作用域,
     // 导致 conflicting types 错误. 检测并移除这些泄漏语句.
     result = remove_leaked_fn_body_stmts(&result);
-    // 去重全局函数定义.
+    // M30.3: 去重全局函数定义.
     // parser 可能将同一函数声明解析为多个定义 (如 snprintf, strtoimax),
     // 导致链接时 multiple definition. 保留第一个, 后续转为声明.
     result = dedup_global_fn_defs(&result);
-    // 将 std_* 模板函数转为 static inline.
+    // M30.3: 将 std_* 模板函数转为 static inline.
     // C++ 标准库头文件中的 inline 函数被 parser 当作普通函数定义,
     // 导致多 TU 链接冲突. 转为 static inline 避免冲突.
     result = staticize_std_functions(&result);
-    // 将 _sch_* 全局变量转为 extern 声明.
+    // M30.3: 将 _sch_* 全局变量转为 extern 声明.
     // safe-ctype.h 中的 extern 变量被 parser 当作定义,
     // 导致多 TU 链接冲突. 转为 extern 声明.
     result = fix_sch_extern_decls(&result);
-    // 修复缺失的指针 typedef.
+    // M30.3: 修复缺失的指针 typedef.
     // parser 可能不发射 `typedef struct X *X_p;` 形式的 typedef,
     // 但后续代码使用了 X_p 类型. 检测并添加缺失的 typedef.
     result = fix_missing_ptr_typedefs(&result);
-    // 修复可变参数函数语法.
+    // M30.3: 修复可变参数函数语法.
     // C++ 的 `void ...` 应转为 C 的 `...`.
     result = result.replace(", void ...", ", ...");
     result = result.replace("(void ...)", "(...)");
-    // 将 gengtype 全局变量转为 extern 声明.
+    // M30.3: 将 gengtype 全局变量转为 extern 声明.
     // 这些变量在 gengtype.h 中声明为 extern, 但 parser 发射为定义,
     // 导致多 TU 链接冲突. 转为 extern 声明.
     result = fix_gengtype_global_vars(&result);
     result
 }
 
-/// `strip_cpp_keywords` 默认编译下不再存在.
-/// 仅 `--features legacy-strip-debug` 启用时该函数才会编译,
-/// 配套的两个内部调用点 (extern "C" 块递归 + 模板文本清洗) 也同步
-/// 门控. native 路径不再依赖字符级关键字剥离.
-#[cfg(feature = "legacy-strip-debug")]
-pub fn strip_cpp_keywords(s: &str) -> String {
+/// Stage 10.4: `strip_cpp_keywords` 默认编译下不再存在.
+    /// 仅 `--features legacy-strip-debug` 启用时该函数才会编译,
+    /// 配套的两个内部调用点 (extern "C" 块递归 + 模板文本清洗) 也同步
+    /// 门控. native 路径不再依赖字符级关键字剥离.
+    #[cfg(feature = "legacy-strip-debug")]
+    pub fn strip_cpp_keywords(s: &str) -> String {
     // 先做整体文本替换 (多 token 构造需要先处理)
     let s = replace_cpp_constructs(s);
     // 前置 C++ 内置类型定义, 确保系统头文件中的类型可用
@@ -697,7 +697,7 @@ pub fn strip_cpp_keywords(s: &str) -> String {
     result.push_str(
         "#define std_swap(a, b) do { __typeof__(a) _tmp = (a); (a) = (b); (b) = _tmp; } while(0)\n",
     );
-    // C++23: stdfloat 类型降级
+    // M26/C++23: stdfloat 类型降级
     result.push_str("typedef float std_float32_t;\n");
     result.push_str("typedef double std_float64_t;\n");
     // std::print → printf 降级
@@ -947,7 +947,7 @@ pub fn strip_cpp_keywords(s: &str) -> String {
                 }
             }
         }
-        // import 语句 (import module_name;) → 整句删除
+        // M18: import 语句 (import module_name;) → 整句删除
         if i + 6 <= len && &bytes[i..i + 6] == b"import" {
             let before_ok = i == 0 || !is_ident_char(bytes[i - 1]);
             let after_ok = i + 6 >= len || !is_ident_char(bytes[i + 6]);
@@ -1015,7 +1015,7 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
         MangleType::Array(t, _n) => mangle_to_c(t),
         // 函数类型: 旧 C 发射器一直把 `T (*f)(U)` 近似成 `T* f`（形参从不当
         // 作可调用对象使用）。这里只输出返回类型，从而 `Pointer(Function)`
-        // 产物与改动前的 `Pointer(ret)` **逐字一致**，不改变 legacy 后端
+        // 的产物与改动前的 `Pointer(ret)` **逐字一致**，不改变 legacy 后端
         // 行为；native 路径 (sema::convert_type) 则使用完整的函数类型。
         MangleType::Function { ret, params: _ } => mangle_to_c(ret),
         MangleType::Class(n) => {
@@ -1027,10 +1027,10 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
             }
         },
         MangleType::Ellipsis => "...".into(),
-        // Auto / DecltypeAuto 在所有变量声明点都应已被解析;
+        // M17.0: Auto / DecltypeAuto 在所有变量声明点都应已被解析;
         // 若此处仍出现, 说明 lower 顺序错误, 输出占位 int 并发出警告.
-        MangleType::Auto | MangleType::DecltypeAuto => "int /*unresolved auto*/".into(),
-        // T<U1, U2, ...> 模板实例化 — C 端没有等价表达, 用占位 typedef.
+        MangleType::Auto | MangleType::DecltypeAuto => "int /*M17 unresolved auto*/".into(),
+        // M18: T<U1, U2, ...> 模板实例化 — C 端没有等价表达, 用占位 typedef.
         // 真实单态化由 dcc 模板子系统按需生成; 这里降级为 T_<U1>_<U2> 形态.
         MangleType::Template { name, args } => {
             // Flatten namespace qualifiers: std::vector -> std_vector
@@ -1042,20 +1042,20 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
             }
             format!("struct {}", s)
         },
-        // TplMember 应在 Lower::mangle_to_c_ns 中展开为实例类
+        // M30: TplMember 应在 Lower::mangle_to_c_ns 中展开为实例类
         // typedef 成员的真实类型；到达此模块级函数说明展开未发生，
         // 输出占位并注释 (同 Auto 处理).
-        MangleType::TplMember { .. } => "int /*unresolved tpl-member*/".into(),
-        // 非类型实参不是 C 类型，到达此处说明它被误当类型使用;
+        MangleType::TplMember { .. } => "int /*M30 unresolved tpl-member*/".into(),
+        // M30.1: 非类型实参不是 C 类型，到达此处说明它被误当类型使用;
         // 输出占位 int 便于后续 C 后端报错定位.
-        MangleType::NonType(_) => "int /*non-type arg*/".into(),
+        MangleType::NonType(_) => "int /*M30 non-type arg*/".into(),
         // [temp.dep.constexpr]: 依赖非类型子式同样不是 C 类型。它应在单态化时
         // 被 `TemplateRegistry::fold_args` 折成 `NonType`; 走到这里意味着折叠未发生.
         MangleType::NtExpr(..) => "int /*dcc unresolved nt-expr*/".into(),
-        // 参数包在类型系统中出现，降级为 pack<int,double,...>形式
-        // Template template param placeholder - encode as template name
+        // G12: 参数包在类型系统中出现，降级为 pack<int,double,...>形式
+        // G11: Template template param placeholder - encode as template name
         MangleType::TemplateParam(sym) => format!("tt_{}", sym.0),
-        MangleType::VariadicPack(_) => "/*variadic_pack_placeholder*/".into(),
+        MangleType::VariadicPack(_) => "/*G12 variadic_pack_placeholder*/".into(),
     }
 }
 
@@ -1115,7 +1115,7 @@ fn template_arg_to_c(ty: &MangleType) -> String {
             s.push_str(member);
             s
         },
-        // 非类型实参序列化为 `n<值>`标识符片段
+        // M30.1: 非类型实参序列化为 `n<值>`标识符片段
         MangleType::NonType(v) => format!("n{}", v),
         // [temp.dep.constexpr]: 未折叠的依赖非类型子式 → `nt_<运算>_<操作数...>`,
         // 与 `template::type_key` 同一口径 (两者必须给同一个表达式同一个名字)。
@@ -1127,9 +1127,9 @@ fn template_arg_to_c(ty: &MangleType) -> String {
             }
             s
         },
-        // 模板模板参数 - 编码为 tt_模板名
+        // G11: 模板模板参数 - 编码为 tt_模板名
         MangleType::TemplateParam(sym) => format!("tt_{}", sym.0),
-        // 参数包展开为 pack_<type1>_<type2>_...形式
+        // G12: 参数包展开为 pack_<type1>_<type2>_...形式
         MangleType::VariadicPack(tys) => {
             let mut s = String::from("pack_");
             for (i, t) in tys.iter().enumerate() {
@@ -1150,7 +1150,7 @@ impl Default for Lower {
 }
 
 impl Lower {
-    /// namespace-aware mangle_to_c, 自动 qualify 类引用
+    /// M18.0: namespace-aware mangle_to_c, 自动 qualify 类引用
     /// 当类在 std:: 内被引用, 且名字不含 std_ 前缀, 加 std_ 前缀
     fn mangle_to_c_ns(&self, ty: &MangleType) -> String {
         match ty {
@@ -1161,7 +1161,7 @@ impl Lower {
                 } else {
                     n.clone()
                 };
-                // 检查 typedef 别名表, 若 name 是已知 typedef,
+                // M30.3: 检查 typedef 别名表, 若 name 是已知 typedef,
                 // 直接输出名字 (不加 struct 前缀). C 编译器会通过
                 // 降级器发射的 typedef 声明解析到真实类型.
                 if self.typedef_aliases.contains_key(&n) {
@@ -1179,13 +1179,13 @@ impl Lower {
                     | "blksize_t" | "blkcnt_t" | "fsblkcnt_t" | "fsfilcnt_t"
                     | "id_t" | "key_t" | "clock_t" | "suseconds_t"
                     | "useconds_t" | "dev_t"
-                    // C++23: stdfloat 类型 (std::float32_t 等降级后名字)
+                    // M26/C++23: stdfloat 类型 (std::float32_t 等降级后名字)
                     | "std_float16_t" | "std_float32_t" | "std_float64_t"
                     | "std_float128_t" | "std_bfloat16_t"
                     | "std_decimal32_t" | "std_decimal64_t" | "std_decimal128_t" => return n,
                     _ => {}
                 }
-                // enum 类型已降级为 `typedef enum {...} ns_E;`, 类型引用
+                // M26: enum 类型已降级为 `typedef enum {...} ns_E;`, 类型引用
                 // 直接使用 typedef 名, 不再前缀 `struct `.
                 if self.enum_types.contains(&n) {
                     return self.qualify_name(&n);
@@ -1212,12 +1212,12 @@ impl Lower {
             MangleType::Pointer(t) | MangleType::Reference(t) => {
                 format!("{}*", self.mangle_to_c_ns(t))
             },
-            // Template 类型直接走 instantiated_class_name, 确保与
+            // M27: Template 类型直接走 instantiated_class_name, 确保与
             // template.rs 单态化生成的类名一致 (不再走占位 typedef)
             MangleType::Template { name, args } => {
                 format!("struct {}", instantiated_class_name(name, args))
             },
-            // TplMember 展开为实例类内 typedef 成员的形参替换后类型.
+            // M30: TplMember 展开为实例类内 typedef 成员的形参替换后类型.
             // 实例化由 scan_decl_types 的 TplMember 分支提前触发; 若映射
             // 不存在 (模板未注册 / 引用先于扫描), 输出占位.
             MangleType::TplMember { name, args, member } => {
@@ -1227,7 +1227,7 @@ impl Lower {
                         return self.mangle_to_c_ns(target);
                     }
                 }
-                "int /*unresolved tpl-member*/".into()
+                "int /*M30 unresolved tpl-member*/".into()
             },
             _ => mangle_to_c(ty),
         }
@@ -1285,14 +1285,14 @@ impl Lower {
         }
     }
 
-    /// 带上 constexpr 函数表的构造器 (driver 在 AST 交接处调用).
+    /// M54: 带上 constexpr 函数表的构造器 (driver 在 AST 交接处调用).
     pub fn with_constexpr_fns(fns: std::collections::HashMap<String, ConstexprFunction>) -> Self {
         let mut l = Self::new();
         l.constexpr_fns = fns;
         l
     }
 
-    /// 把数组类型拆成 (元素类型, 维度列表).
+    /// M54: 把数组类型拆成 (元素类型, 维度列表).
     ///
     /// `MangleType::Array` 存的是**最外层**维度 (parser 套层时由内向外),
     /// 所以逐层剥壳得到的顺序就是 C declarator `T name[N][M]` 的书写顺序;
@@ -1308,7 +1308,7 @@ impl Lower {
         (cur, dims)
     }
 
-    /// `Call` 的被调名 —— 只有裸标识符 / 限定名末段 / 模板名才可能
+    /// M54: `Call` 的被调名 —— 只有裸标识符 / 限定名末段 / 模板名才可能
     /// 命中 constexpr 函数表 (函数指针调用、成员调用不折).
     fn constexpr_callee_name(callee: &CppExpr) -> Option<String> {
         match callee {
@@ -1319,14 +1319,14 @@ impl Lower {
         }
     }
 
-    /// 用 constexpr 函数表 + 已知整型常量池求值一个调用表达式.
+    /// M54: 用 constexpr 函数表 + 已知整型常量池求值一个调用表达式.
     fn eval_constexpr_call(&self, call: &CppExpr) -> Option<i128> {
         let mut ctx =
             ConstexprContext::with_functions(true, &self.const_local_i128, &self.constexpr_fns);
         eval_cpp_const_full_with_calls(call, &mut ctx)
     }
 
-    /// 把静态初始化器里的 constexpr 函数调用折成字面量.
+    /// M54: 把静态初始化器里的 constexpr 函数调用折成字面量.
     ///
     /// C 的静态初始化只接受常量表达式, 函数调用会被 C 前端拒掉; 而
     /// `int a[4] = {square(2), 1, 2, 3};` 在 C++ 里合法。本函数递归改写
@@ -1396,7 +1396,7 @@ impl Lower {
         }
     }
 
-    /// 发射静态初始化器.
+    /// M54: 发射静态初始化器.
     ///
     /// `emit_expr` 对 [`CppExpr::InitList`] 默认生成 `(int){...}` 复合字面量,
     /// 那在 C 的静态初始化位置不合法 (只能出现在表达式里); 数组/聚合全局
@@ -1434,7 +1434,7 @@ impl Lower {
         }
     }
 
-    /// 编译期求值表达式 e 的"静态类名" (用于 typeid 静态路径).
+    /// M17.0: 编译期求值表达式 e 的"静态类名" (用于 typeid 静态路径).
     /// 启发式:
     /// - Ident: 查 local_var_types / param_var_types
     /// - Member: 形如 obj.field, 若 obj 已知类, 用 obj 类 (保守: field 类未知)
@@ -1459,17 +1459,17 @@ impl Lower {
         }
     }
 
-    /// 推导 `auto x = expr;` / `decltype(auto) x = expr;` 的真实类型
+    /// M17.0: 推导 `auto x = expr;` / `decltype(auto) x = expr;` 的真实类型
     /// 规则 (C++14):
     /// - auto: 从 init 表达式的"值类别 + 类型" 去引用 + 去顶层 cv -> 推导
     /// - decltype(auto): 完整保留 decltype(expr) 的规则
     ///
-    /// 增强: 调用 / 成员调用 / 成员访问 / new 均查真实类型注册表,
+    /// M26.1 增强: 调用 / 成员调用 / 成员访问 / new 均查真实类型注册表,
     /// 不再全部保守降级为 int / Unknown.
     fn infer_type(&self, e: &CppExpr, is_decltype_auto: bool) -> MangleType {
         let ty = match e {
             CppExpr::IntLit(_) => MangleType::Int,
-            // 浮点字面量推导为 double
+            // M26.1: 浮点字面量推导为 double
             CppExpr::FloatLit(_) => MangleType::Double,
             CppExpr::StrLit(_) => MangleType::Pointer(Box::new(MangleType::Char)),
             CppExpr::StrConcat(_) => MangleType::Pointer(Box::new(MangleType::Char)),
@@ -1491,14 +1491,14 @@ impl Lower {
             CppExpr::Cast(t, _) => t.clone(),
             CppExpr::Call(f, _) => {
                 if let CppExpr::Member(_, method) = &**f {
-                    // 成员调用 `obj.method()` -> 查方法返回类型注册表
+                    // M26.1: 成员调用 `obj.method()` -> 查方法返回类型注册表
                     self.member_call_ret_type(f, method)
                         .unwrap_or(MangleType::Int)
                 } else if let CppExpr::PtrMember(_, method) = &**f {
                     self.member_call_ret_type(f, method)
                         .unwrap_or(MangleType::Int)
                 } else if let CppExpr::Ident(name) = &**f {
-                    // 先查已声明的函数返回类型 (`auto x = foo()`)
+                    // M26.1: 先查已声明的函数返回类型 (`auto x = foo()`)
                     if let Some(ret) = self.fn_ret_types.get(name) {
                         ret.clone()
                     } else if self.classes.contains(name) {
@@ -1519,18 +1519,18 @@ impl Lower {
                 }
             },
             CppExpr::New(ty, _) | CppExpr::PlacementNew { ty, .. } => {
-                // new T -> T* (不再 Unknown)
+                // M26.1: new T -> T* (不再 Unknown)
                 MangleType::Pointer(Box::new(MangleType::Class(ty.clone())))
             },
             CppExpr::NewArr { ty, .. } => {
                 MangleType::Pointer(Box::new(MangleType::Class(ty.clone())))
             },
             CppExpr::Member(o, m) | CppExpr::PtrMember(o, m) => {
-                // `auto x = obj.field` -> 查类成员类型
+                // M26.1: `auto x = obj.field` -> 查类成员类型
                 self.member_field_type(o, m).unwrap_or(MangleType::Int)
             },
             CppExpr::Ternary { then, .. } => self.infer_type(then, is_decltype_auto),
-            // 多维下标返回元素类型 (与单下标一致)
+            // M18.0: 多维下标返回元素类型 (与单下标一致)
             CppExpr::MultiIndex(obj, _) => self.infer_type(obj, is_decltype_auto),
             _ => MangleType::Int,
         };
@@ -1543,7 +1543,7 @@ impl Lower {
         ty
     }
 
-    /// 成员调用 `obj.method()` / `obj->method()` 的返回类型.
+    /// M26.1: 成员调用 `obj.method()` / `obj->method()` 的返回类型.
     fn member_call_ret_type(&self, f: &CppExpr, method: &str) -> Option<MangleType> {
         let obj = match f {
             CppExpr::Member(o, _) | CppExpr::PtrMember(o, _) => o,
@@ -1555,7 +1555,7 @@ impl Lower {
             .cloned()
     }
 
-    /// 成员访问 `obj.field` / `obj->field` 的字段类型.
+    /// M26.1: 成员访问 `obj.field` / `obj->field` 的字段类型.
     fn member_field_type(&self, obj: &CppExpr, field: &str) -> Option<MangleType> {
         let class = self.lookup_var_class(obj)?;
         let fields = self.class_fields.get(&class)?;
@@ -1565,7 +1565,7 @@ impl Lower {
             .map(|(_, ty)| ty.clone())
     }
 
-    /// 表达式求值是否会抛异常 (`noexcept(expr)` 编译期谓词).
+    /// M26.1: 表达式求值是否会抛异常 (`noexcept(expr)` 编译期谓词).
     /// 规则 (近似 C++ 标准):
     /// - 字面量 / 标识符 / 内建运算 / 成员访问 / sizeof / cast: 不抛
     /// - `throw` 表达式: 抛
@@ -1664,7 +1664,7 @@ impl Lower {
         matches!(self.infer_type(e, false), MangleType::Class(_))
     }
 
-    /// 查找表达式 (通常是 Ident 或 Member) 对应的类名 (仅局部变量)
+    /// 查找表达式 (通常是 Ident 或 Member) 对应的类名 (M9: 仅局部变量)
     fn lookup_var_class(&self, e: &CppExpr) -> Option<String> {
         if let CppExpr::Ident(name) = e {
             // 先查局部变量
@@ -1683,7 +1683,7 @@ impl Lower {
         None
     }
 
-    /// 递归查找继承链中包含指定成员的基类
+    /// M26: 递归查找继承链中包含指定成员的基类
     /// 返回完整 __base_ 访问链 (从直接基类到目标基类)
     /// 例如 Child : Parent : GrandParent, 成员 x 在 GrandParent 中:
     ///   返回 Some(vec!["Parent", "GrandParent"])
@@ -1730,7 +1730,7 @@ impl Lower {
         // 先递归处理基类
         if let Some(bases) = class_bases.get(class) {
             for base in bases {
-                // 虚基成员经 vbtable 运行时调整, 静态 __base_ 链无效,
+                // M26.3: 虚基成员经 vbtable 运行时调整, 静态 __base_ 链无效,
                 // 跳过 (成员指针指向虚基成员由 __dcc_mbr_<派生> 不覆盖).
                 if base.is_virtual {
                     continue;
@@ -1755,7 +1755,7 @@ impl Lower {
     }
 
     /// 从 MangleType 中提取类名 (支持 Pointer / Reference / Class 包装)
-    /// 模板类型 `Box<int>` 返回实例化类名 (方法调用 / typeid 用)
+    /// M26: 模板类型 `Box<int>` 返回实例化类名 (方法调用 / typeid 用)
     fn extract_class(ty: &MangleType) -> Option<String> {
         match ty {
             MangleType::Class(c) => Some(c.clone()),
@@ -1765,7 +1765,7 @@ impl Lower {
         }
     }
 
-    /// 类类型名 (Class 或模板实例化) - 仅值类型, 不含指针 (ctor 调用用)
+    /// M26: 类类型名 (Class 或模板实例化) - 仅值类型, 不含指针 (ctor 调用用)
     fn inst_class_of(ty: &MangleType) -> Option<String> {
         match ty {
             MangleType::Class(c) => Some(c.clone()),
@@ -1818,7 +1818,7 @@ impl Lower {
         )
     }
 
-    /// 递归解析 typedef 别名链.
+    /// M30.3: 递归解析 typedef 别名链.
     /// 如 `MangleType::Class("linenum_arith_t")` -> `MangleType::LongLong`.
     /// 防止 typedef 名被误判为类类型而生成 struct 前缀和构造函数调用.
     fn resolve_typedef_chain(&self, ty: &MangleType) -> MangleType {
@@ -1883,7 +1883,7 @@ impl Lower {
         c.to_string()
     }
 
-    /// 查找 Ident 表达式对应的 MangleType (用于 . vs -> 选择)
+    /// 查找 Ident 表达式对应的 MangleType (M18.0: 用于 . vs -> 选择)
     fn lookup_ident_type(&self, e: &CppExpr) -> Option<MangleType> {
         if let CppExpr::Ident(name) = e {
             // 局部变量
@@ -1894,7 +1894,7 @@ impl Lower {
             if let Some(ty) = self.param_var_types.get(name) {
                 return Some(ty.clone());
             }
-            // 类字段 - 当在成员函数中, ident 可能是当前类的字段
+            // M18.0: 类字段 - 当在成员函数中, ident 可能是当前类的字段
             // (解析器不会自动加 this->, 需 lower 阶段识别)
             if let Some(cls) = &self.current_class {
                 if let Some(fields) = self.class_fields.get(cls) {
@@ -1916,7 +1916,8 @@ impl Lower {
 
     /// 入口
     pub fn lower_decls(&mut self, decls: &[CppDecl]) {
-        self.out.push_str("/* dcc C++ frontend lowered output */\n");
+        self.out
+            .push_str("/* dcc C++ frontend M7+M8 lowered output */\n");
         // 根据代码是否使用 new/delete/throw 决定是否引入系统头文件.
         // 注意: 系统头文件在 __cplusplus 下会包含 C++ 代码 (如 decltype),
         // C 后端无法解析, 因此仅在必要时引入.
@@ -2045,7 +2046,7 @@ impl Lower {
         // 通用 ABI 运行时
         self.out.push_str("extern void *_Znwm(size_t);\n");
         self.out.push_str("extern void _ZdlPv(void*);\n");
-        // 数组版本
+        // M17.0: 数组版本
         self.out.push_str("extern void *_Znam(size_t);\n");
         self.out.push_str("extern void _ZdaPv(void*);\n");
         self.out
@@ -2060,14 +2061,14 @@ impl Lower {
         self.out
             .push_str("extern void* __cxa_begin_catch(void*);\n");
         self.out.push_str("extern void __cxa_end_catch(void);\n");
-        // GCC ABI 兼容运行时 (__cxa_guard_* / typeinfo / __dynamic_cast /
+        // M26: GCC ABI 兼容运行时 (__cxa_guard_* / typeinfo / __dynamic_cast /
         // initializer_list / 成员指针偏移) - 自包含 C 定义, 幂等追加
         self.out.push_str(&gcc_runtime_prologue());
         // 第一次遍历: 收集类名 + 注册模板 + 扫描模板类型触发类实例化
         for d in decls {
             self.collect_classes(d);
         }
-        // 虚继承预遍历 - 构建完整 class_bases, 计算传递虚基列表、
+        // M26.3: 虚继承预遍历 - 构建完整 class_bases, 计算传递虚基列表、
         // 多态标记与模拟布局 (vbtable 常量偏移; 必须与 C struct 实际布局一致)
         for d in decls {
             self.collect_class_bases(d);
@@ -2075,11 +2076,11 @@ impl Lower {
         self.compute_transitive_vbases();
         self.compute_polymorphic_flags();
         self.compute_class_layouts();
-        // 收集 noexcept 函数名 (noexcept(expr) 求值用)
+        // M26.1: 收集 noexcept 函数名 (noexcept(expr) 求值用)
         for d in decls {
             self.collect_noexcept_fns(d);
         }
-        // 收集函数返回类型 (auto 变量推导用; 先于 collect_noexcept
+        // M26.1: 收集函数返回类型 (auto 变量推导用; 先于 collect_noexcept
         // 之后运行, 因为 resolve_class_name 依赖 class_methods)
         for d in decls {
             self.collect_fn_ret_types(d);
@@ -2112,7 +2113,7 @@ impl Lower {
         match d {
             CppDecl::Class(c) => {
                 self.classes.push(c.name.clone());
-                // 用 qualified name 作 key, 避免 namespace 内同名
+                // M18.0: 用 qualified name 作 key, 避免 namespace 内同名
                 // 类 (如 std::duration) 与全局类冲突
                 let qname = self.qualify_name(&c.name);
                 let mut methods = vec![];
@@ -2129,11 +2130,11 @@ impl Lower {
                 }
                 self.class_methods.insert(qname.clone(), methods);
                 self.class_fields.insert(qname, fields);
-                // 扫描类成员类型, 触发模板类实例化
+                // M26: 扫描类成员类型, 触发模板类实例化
                 self.scan_decl_types(d);
             },
             CppDecl::Namespace { name, body } => {
-                // 跟踪 namespace stack 让 qualify_name 出正确名字
+                // M18.0: 跟踪 namespace stack 让 qualify_name 出正确名字
                 if let Some(n) = name {
                     self.ns.stack.push(n.clone());
                 }
@@ -2156,7 +2157,7 @@ impl Lower {
                     self.ns.stack.pop();
                 }
             },
-            // 模板声明只注册 (不再展开); 模板体在实例化时替换形参
+            // M26: 模板声明只注册 (不再展开); 模板体在实例化时替换形参
             CppDecl::Template {
                 params,
                 decl,
@@ -2186,7 +2187,7 @@ impl Lower {
                     );
                 }
             },
-            // 概念定义注册 (concept Name = body_text)
+            // M26: 概念定义注册 (concept Name = body_text)
             CppDecl::Concept { name, body_text } => {
                 self.concepts.insert(name.clone(), body_text.clone());
                 // 同步注册到模板注册表 (供 requires 子句求值时展开)
@@ -2195,20 +2196,20 @@ impl Lower {
                     .insert(name.clone(), body_text.clone());
             },
             _ => {
-                // 收集顶层 typedef 别名, 用于后续
+                // M30.3: 收集顶层 typedef 别名, 用于后续
                 // Class(name) 解析到底层类型.
                 // 跳过自引用 typedef (如 `typedef struct X X;`),
                 // 这类 typedef 的 target 是 Class(name) 且 name 相同.
                 if let CppDecl::Typedef { target, name } = d {
                     let is_self_ref = matches!(target, MangleType::Class(cn) if cn == name);
                     if !is_self_ref {
-                        // 命名空间内的 typedef 使用限定名
+                        // M26: 命名空间内的 typedef 使用限定名
                         // (如 std::float32_t → std_float32_t)
                         let qname = self.qualify_name(name);
                         self.typedef_aliases.insert(qname, target.clone());
                     }
                 }
-                // 普通声明扫描类型, 触发模板类实例化 (定义先于使用)
+                // M26: 普通声明扫描类型, 触发模板类实例化 (定义先于使用)
                 if let CppDecl::FreeFn { name, .. } = d {
                     self.plain_fns.insert(name.clone());
                 }
@@ -2217,7 +2218,7 @@ impl Lower {
         }
     }
 
-    // 虚继承 (Itanium ABI 布局)
+    // ===== M26.3: 虚继承 (Itanium ABI 布局) =====
 
     /// 递归收集所有类的基类信息 (完整 class_bases), 并登记自有虚函数类.
     /// 先于实际 lower 运行, 保证任意声明顺序下都能计算虚基布局.
@@ -2609,7 +2610,7 @@ impl Lower {
         vbs.iter().position(|v| *v == vbk).map(|i| i + 1)
     }
 
-    /// 递归收集 noexcept 函数名, 供 `noexcept(expr)` 求值.
+    /// M26.1: 递归收集 noexcept 函数名, 供 `noexcept(expr)` 求值.
     /// 自由函数以函数名登记; 成员/构造/析构以 `Class::name` 登记.
     fn collect_noexcept_fns(&mut self, d: &CppDecl) {
         match d {
@@ -2672,7 +2673,7 @@ impl Lower {
         }
     }
 
-    /// 递归收集函数返回类型, 供 `auto x = foo()` 推导.
+    /// M26.1: 递归收集函数返回类型, 供 `auto x = foo()` 推导.
     /// 自由函数 key = 函数名; 成员 key = `Class::method` (Class 为解析后的
     /// qualified 名, 与 lookup_var_class / class_methods 的 key 一致).
     fn collect_fn_ret_types(&mut self, d: &CppDecl) {
@@ -2719,7 +2720,7 @@ impl Lower {
         }
     }
 
-    // 模板单态化 lower 集成
+    // ===== M26: 模板单态化 lower 集成 =====
 
     /// 递归扫描声明树中的模板实例化类型, 触发类实例化 (定义先于使用).
     fn scan_decl_types(&mut self, d: &CppDecl) {
@@ -2759,7 +2760,7 @@ impl Lower {
             CppDecl::MemberVar { ty, .. } => {
                 self.scan_ty(ty);
             },
-            // 顶层全局变量 (含 TplMember 类型触发实例化)
+            // M30: 顶层全局变量 (含 TplMember 类型触发实例化)
             CppDecl::GlobalVar { ty, init, .. } => {
                 self.scan_ty(ty);
                 if let Some(e) = init {
@@ -2798,7 +2799,7 @@ impl Lower {
                 }
                 self.emit_inst_class(name, args);
             },
-            // TplMember 同样触发实例化 (收集 inst_typedefs 供展开)
+            // M30: TplMember 同样触发实例化 (收集 inst_typedefs 供展开)
             MangleType::TplMember { name, args, .. } => {
                 for a in args {
                     self.scan_ty(a);
@@ -2983,16 +2984,16 @@ impl Lower {
                 }
             },
             CppExpr::TplStaticAccess { name, args, .. } => {
-                // 扫描阶段触发模板类实例化 (此时输出位置在函数定义
+                // M29: 扫描阶段触发模板类实例化 (此时输出位置在函数定义
                 // 之前, 保证类内 enum 常量定义先于引用); 表达式发射阶段
-                // emit_inst_class 依赖 inst_emitted 幂等跳过.
+                // 的 emit_inst_class 依赖 inst_emitted 幂等跳过.
                 self.emit_inst_class(name, args);
             },
             _ => {},
         }
     }
 
-    /// 类模板实例化 + 输出定义 (递归: 嵌套模板类先于自身输出).
+    /// M26: 类模板实例化 + 输出定义 (递归: 嵌套模板类先于自身输出).
     /// 触发点都在普通函数定义输出之前 (collect_classes 阶段).
     fn emit_inst_class(&mut self, name: &str, args: &[MangleType]) {
         let key = TemplateRegistry::key_for(name, args);
@@ -3007,7 +3008,7 @@ impl Lower {
         self.scan_decl_types(&inst);
         // 注册类信息: 方法改写 / ctor 查找 / typeid
         self.register_inst_class(&inst);
-        // 收集实例类内的 typedef 成员 (形参已替换为实参类型),
+        // M30: 收集实例类内的 typedef 成员 (形参已替换为实参类型),
         // 供 `Tpl<Args>::member` 类型引用展开. typedef 成员本身
         // 不产生 C 输出, 无需实例类完整定义先行.
         if let CppDecl::Class(c) = &inst {
@@ -3026,7 +3027,7 @@ impl Lower {
         // 实例化类名是全局唯一名, 与命名空间限定无关
         let saved_ns = self.ns.stack.clone();
         self.ns.stack.clear();
-        // 实例名作类内 enum 常量前缀 (避免不同实例同名常量冲突)
+        // M29: 实例名作类内 enum 常量前缀 (避免不同实例同名常量冲突)
         let saved_prefix = self.tpl_inst_prefix.take();
         self.tpl_inst_prefix = Some(instantiated_class_name(name, args));
         self.lower_decl(&inst);
@@ -3034,7 +3035,7 @@ impl Lower {
         self.ns.stack = saved_ns;
     }
 
-    /// 解析类实例 (偏特化优先), 失败 = requires 不满足 / 模板未注册
+    /// M26: 解析类实例 (偏特化优先), 失败 = requires 不满足 / 模板未注册
     fn resolve_class_inst(&mut self, name: &str, args: &[MangleType]) -> Option<CppDecl> {
         // 偏特化优先: `Foo<T*>` 匹配实参 `int*`
         if let Some((pdecl, pnames, pargs)) = self.templates.pick_partial(name, args) {
@@ -3049,7 +3050,7 @@ impl Lower {
         self.templates.instantiate_class(name, args)
     }
 
-    /// 注册实例化类的 class_methods / class_fields / class_ctors
+    /// M26: 注册实例化类的 class_methods / class_fields / class_ctors
     fn register_inst_class(&mut self, inst: &CppDecl) {
         if let CppDecl::Class(c) = inst {
             let qname = c.name.clone(); // 已是实例化类名
@@ -3073,13 +3074,13 @@ impl Lower {
         }
     }
 
-    /// 模板函数实例化 C 名: `foo<int>` -> `__dcc_tplfn_foo_int`
+    /// M26: 模板函数实例化 C 名: `foo<int>` -> `__dcc_tplfn_foo_int`
     fn tplfn_c_name(name: &str, args: &[MangleType]) -> String {
         let keys: Vec<String> = args.iter().map(type_key).collect();
         format!("__dcc_tplfn_{}_{}", name, keys.join("_"))
     }
 
-    /// 输出模板函数实例化调用 (调用点), 并把实例化定义排入待输出队列.
+    /// M26: 输出模板函数实例化调用 (调用点), 并把实例化定义排入待输出队列.
     /// 定义在 lower_decls 2.5 阶段统一输出 (emit_pending_fns).
     fn emit_template_fn_call(&mut self, name: &str, args: &[MangleType]) {
         // 验证可实例化 (requires 约束); 失败 = SFINAE 跳过
@@ -3103,7 +3104,7 @@ impl Lower {
         self.out.push_str(&Self::tplfn_c_name(name, args));
     }
 
-    /// 输出所有函数模板实例化定义 (lower_decls 2.5 阶段).
+    /// M26: 输出所有函数模板实例化定义 (lower_decls 2.5 阶段).
     /// 函数体内触发的类实例化先输出 (struct 定义先于使用).
     fn emit_pending_fns(&mut self) {
         while let Some((name, args)) = self.pending_fn_insts.pop_front() {
@@ -3231,7 +3232,7 @@ impl Lower {
             },
             CppExpr::Comma(exprs) => exprs.iter().any(|e| self.expr_needs_system_headers(e)),
             CppExpr::Typeid(_) => true,
-            // 多维下标按 obj 递归 (与单下标一致)
+            // M18.0: 多维下标按 obj 递归 (与单下标一致)
             CppExpr::MultiIndex(obj, _) => self.expr_needs_system_headers(obj),
             _ => false,
         }
@@ -3239,7 +3240,7 @@ impl Lower {
 
     fn lower_decl(&mut self, d: &CppDecl) {
         match d {
-            // 顶层匿名聚合实例 `struct { ... } x;` - 原样发射
+            // M30.2: 顶层匿名聚合实例 `struct { ... } x;` - 原样发射
             CppDecl::AnonAggr {
                 is_union,
                 members: am,
@@ -3255,7 +3256,7 @@ impl Lower {
                 }
                 self.out.push_str(&format!("}} {};\n", an));
             },
-            // 顶层全局变量 (`int g = 5;` / `static unsigned long h;`)
+            // M30: 顶层全局变量 (`int g = 5;` / `static unsigned long h;`)
             CppDecl::GlobalVar {
                 ty,
                 name,
@@ -3264,7 +3265,7 @@ impl Lower {
                 is_volatile: _,
                 is_const: _,
             } => {
-                // 数组维度必须补成 declarator 后缀. `mangle_to_c` 故意丢掉
+                // M54: 数组维度必须补成 declarator 后缀. `mangle_to_c` 故意丢掉
                 // 数组性 (它服务 mangled 名), 旧实现因此把 `int g[10];` 发成
                 // `int g;` —— 降级路径下全局数组只有元素大小的存储 (与 native
                 // 路径修复前的同一个错).
@@ -3280,7 +3281,7 @@ impl Lower {
                 }
                 match init {
                     Some(e) => {
-                        // 静态初始化先折 constexpr 调用再交给 C 后端
+                        // M54: 静态初始化先折 constexpr 调用再交给 C 后端
                         // (C 拒绝静态初始化里的函数调用), 聚合初值直接发
                         // 大括号列表而不是复合字面量.
                         let folded = self.fold_static_init_expr(e);
@@ -3294,9 +3295,9 @@ impl Lower {
                 }
             },
             CppDecl::Class(c) => {
-                // BMF - export module 后的类记为导出 (含成员布局)
+                // M26: BMF - export module 后的类记为导出 (含成员布局)
                 if self.module_collect {
-                    // layout 记单行 C struct 字段体 (`int x; double y;`),
+                    // M26.4: layout 记单行 C struct 字段体 (`int x; double y;`),
                     // import 端直接拼成 `struct <name> { <body> };`
                     let layout = c
                         .members
@@ -3327,15 +3328,15 @@ impl Lower {
                 trailing_ret_type,
                 ..
             } => {
-                // Use trailing return type if present
+                // Use trailing return type if present (M30.5)
                 let final_ret = trailing_ret_type.as_ref().unwrap_or(ret);
                 let n = NestedName::from_dotted(vec![self.qualify_name(name)]);
                 let m = mangle_member_function(&n, &[], final_ret);
-                // BMF - export module 后的顶层自由函数记为导出 (main 除外)
+                // M26: BMF - export module 后的顶层自由函数记为导出 (main 除外)
                 if self.module_collect && name != "main" {
                     self.module_exports.push(BmfExport {
                         kind: BmfKind::Function,
-                        // name 记源码名 (import 端注册用); signature 记
+                        // M26.4: name 记源码名 (import 端注册用); signature 记
                         // 完整 C 声明文本 `ret mangled(args)` (含 Itanium 符号)
                         name: name.clone(),
                         signature: self.fn_decl_c(&m, final_ret, params),
@@ -3344,13 +3345,13 @@ impl Lower {
                 }
                 // 注册用户定义的自由函数，供调用处 mangled name 使用
                 self.plain_fns.insert(name.clone());
-                // noexcept 函数体按声明输出 __attribute__((nothrow))
+                // M26.1: noexcept 函数体按声明输出 __attribute__((nothrow))
                 if *is_noexcept {
                     self.out.push_str("__attribute__((nothrow)) ");
                 }
                 self.emit_fn(&m, final_ret, params, body);
             },
-            // static_assert(condition, "message")
+            // M30.9: static_assert(condition, "message")
             CppDecl::StaticAssert { condition, message } => {
                 // Emit as C _Static_assert (C11 feature)
                 // Note: full evaluation happens in check_static_assert for compile-time errors
@@ -3379,7 +3380,7 @@ impl Lower {
                 is_friend,
                 ..
             } => {
-                // friend 函数声明是自由函数, 不属于类成员
+                // M17.0: friend 函数声明是自由函数, 不属于类成员
                 // (即: 没有 this 形参, 不放在类作用域中, 也不做 mangle)
                 if *is_friend {
                     // 直接当作自由函数处理; lower 端不再加 this 形参
@@ -3387,7 +3388,7 @@ impl Lower {
                     let _ = (is_override, is_final, is_volatile);
                     return;
                 }
-                // 类内纯声明 (无 body) → 输出原型; 空定义会与类外
+                // M30.2: 类内纯声明 (无 body) → 输出原型; 空定义会与类外
                 // 定义产生重复符号 (链接器可能选空的那个, 静默丢实现).
                 if body.is_decl {
                     let class_q = self.qualify_name(class);
@@ -3408,7 +3409,7 @@ impl Lower {
                 let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
                 let mut all_params: Vec<(String, MangleType)> = vec![("this".to_string(), this_ty)];
                 all_params.extend(params.iter().cloned());
-                // BMF - 导出成员函数 (import 端声明 + class_methods 注册)
+                // M26.4: BMF - 导出成员函数 (import 端声明 + class_methods 注册)
                 if self.module_collect {
                     self.module_exports.push(BmfExport {
                         kind: BmfKind::Function,
@@ -3419,31 +3420,31 @@ impl Lower {
                 }
                 if *is_virtual {
                     // 输出 vtable 项
-                    // final / override / volatile 标记影响 vtable 项语义
+                    // M17.0: final / override / volatile 标记影响 vtable 项语义
                     self.emit_vtable_entry(class, name, &m, *is_const);
                 }
-                // noexcept -> 形参前加 __attribute__((nothrow))
+                // M17.0: noexcept -> 形参前加 __attribute__((nothrow))
                 if *is_noexcept {
                     self.out.push_str("__attribute__((nothrow)) ");
                 }
                 // 类体内定义的成员函数隐式 inline (Itanium ABI: weak linkage)
                 // 多 TU 包含相同类定义时不报 multiple definition
-                // 模块导出模式下用 extern 链接, 供跨 TU import 使用
+                // M26: 模块导出模式下用 extern 链接, 供跨 TU import 使用
                 if self.module_collect {
                     self.out.push_str("/* module export: external linkage */ ");
                 } else {
                     self.out.push_str("static inline ");
                 }
-                // volatile 成员函数 - 标记此函数; lower 端不区分 volatile
+                // M17.0: volatile 成员函数 - 标记此函数; lower 端不区分 volatile
                 // (C 端 volatile 与 C++ volatile 语义在 ABI 上等价, 由 caller 决定
                 // this 访问的 volatile 属性).
                 if *is_volatile {
-                    self.out.push_str("/* volatile member */ ");
+                    self.out.push_str("/* M17.0: volatile member */ ");
                 }
                 // 设置 current_class, 让 body 内 n_ -> this->n_
                 self.current_class = Some(class_q);
                 self.emit_fn(&m, ret, &all_params, body);
-                // final 阻止派生覆盖 (codegen 端, 派生若尝试覆盖会 mangled 冲突)
+                // M17.0: final 阻止派生覆盖 (codegen 端, 派生若尝试覆盖会 mangled 冲突)
                 // override 在派生类声明时检查基类是否存在; 当前简化不做
                 let _ = (is_override, is_final, is_friend);
             },
@@ -3464,7 +3465,7 @@ impl Lower {
                 let this_ty = MangleType::Pointer(Box::new(MangleType::Class(class_q.clone())));
                 let mut all_params: Vec<(String, MangleType)> = vec![("this".to_string(), this_ty)];
                 all_params.extend(params.iter().cloned());
-                // BMF - 导出构造函数 (import 端 extern + 类注册)
+                // M26.4: BMF - 导出构造函数 (import 端 extern + 类注册)
                 if self.module_collect {
                     self.module_exports.push(BmfExport {
                         kind: BmfKind::Function,
@@ -3477,16 +3478,16 @@ impl Lower {
                     self.out.push_str("__attribute__((nothrow)) ");
                 }
                 // 类体内定义的构造函数隐式 inline (weak linkage)
-                // 模块导出模式下用外部链接, 供跨 TU import 使用
+                // M26: 模块导出模式下用外部链接, 供跨 TU import 使用
                 if self.module_collect {
                     self.out.push_str("/* module export: external linkage */ ");
                 } else {
                     self.out.push_str("static inline ");
                 }
                 if *is_explicit {
-                    // explicit 标记不生成特殊代码 (C++ 端禁止隐式转换)
+                    // M17.0: explicit 标记不生成特殊代码 (C++ 端禁止隐式转换)
                     // 我们通过函数注释标记; C 端不强制 (没有隐式转换)
-                    self.out.push_str("/* explicit ctor */ ");
+                    self.out.push_str("/* M17.0: explicit ctor */ ");
                 }
                 self.emit_ctor(&m, &class_q, &all_params, inits, body);
                 let _ = is_virtual;
@@ -3507,7 +3508,7 @@ impl Lower {
                     self.out.push_str("__attribute__((nothrow)) ");
                 }
                 // 类体内定义的析构函数隐式 inline (weak linkage)
-                // 模块导出模式下用外部链接
+                // M26: 模块导出模式下用外部链接
                 if self.module_collect {
                     self.out.push_str("/* module export: external linkage */ ");
                 } else {
@@ -3534,12 +3535,10 @@ impl Lower {
                         "    /* static member {} {}{} */\n",
                         self.mangle_to_c_ns(ty),
                         name,
-                        init.as_ref()
-                            .map(|_| " with in-class initializer")
-                            .unwrap_or("")
+                        init.as_ref().map(|_| " with in-class initializer").unwrap_or("")
                     ));
                 } else if *is_mutable {
-                    // mutable 成员跟踪 + C 端注释标记
+                    // M27: mutable 成员跟踪 + C 端注释标记
                     // C 语言无 mutable 概念, 但语义上 mutable 字段在 const 方法中可写.
                     // 我们跟踪 mutable 字段, 并在输出中添加注释标记.
                     if let Some(cls) = &self.current_class {
@@ -3586,7 +3585,7 @@ impl Lower {
                 self.lower_decl(inner);
             },
             CppDecl::Using { is_namespace, path } => {
-                // 仅注释提示 (lower 阶段忽略)
+                // M8: 仅注释提示 (lower 阶段忽略)
                 let _ = (is_namespace, path);
             },
             CppDecl::UsingEnum { ref name } => {
@@ -3611,7 +3610,7 @@ impl Lower {
                         vec![("this".to_string(), this_ty)];
                     all_params.extend(params.iter().cloned());
                     // 类体内定义的运算符隐式 inline (weak linkage)
-                    // 模块导出模式下用外部链接
+                    // M26: 模块导出模式下用外部链接
                     if self.module_collect {
                         self.out.push_str("/* module export: external linkage */ ");
                     } else {
@@ -3633,19 +3632,19 @@ impl Lower {
                 requires,
                 is_export,
             } => {
-                // 模板已在 collect_classes 注册, 按需实例化.
+                // M26: 模板已在 collect_classes 注册, 按需实例化.
                 // 未被使用的模板不产生 C 输出 (避免 T 未定义占位类型).
-                // 若内层是 Concept, 输出概念占位
+                // 若内层是 Concept, 输出概念占位 (M10+)
                 if let CppDecl::Concept { name, body_text } = decl.as_ref() {
                     let _ = requires;
                     let c = crate::cpp::feature_degrade::Concept::parse(body_text);
                     self.out.push_str(&format!(
-                        "/* dcc C++ concept: {} = {} (parsed, evaluated) */\n",
+                        "/* dcc C++ concept (M10+): {} = {} (parsed, evaluated) */\n",
                         name, body_text
                     ));
                     let _ = c;
                 } else {
-                    // export template 时, 将模板记为 BMF 导出
+                    // M26: export template 时, 将模板记为 BMF 导出
                     if *is_export && self.module_collect {
                         // 提取模板内层声明的名字 (类名或函数名)
                         let tpl_name = match decl.as_ref() {
@@ -3684,7 +3683,7 @@ impl Lower {
                 pattern_text,
                 decl,
             } => {
-                // 偏特化已在 collect_classes 注册; 实参匹配时优先选用
+                // M26: 偏特化已在 collect_classes 注册; 实参匹配时优先选用
                 let _ = decl;
                 self.out.push_str(&format!(
                     "/* partial specialization <{}> for pattern `{}` (registered) */\n",
@@ -3697,12 +3696,12 @@ impl Lower {
                     pattern_text
                 ));
             },
-            // using Base::Base 真 wrapper - 为基类每个 ctor 生成派生 wrapper
+            // M17.0: using Base::Base 真 wrapper - 为基类每个 ctor 生成派生 wrapper
             // 实际策略: 查 class_methods[Base] 获取基类 ctor 列表, 派生类生成转发
             CppDecl::InheritingCtor { class, base } => {
                 if class.is_empty() {
                     self.out.push_str(&format!(
-                        "/* using {}::{} (parsed at class scope) */\n",
+                        "/* M17.0: using {}::{} (parsed at class scope) */\n",
                         base, base
                     ));
                     return; // 等价于 continue, 但 match 块内不能 continue
@@ -3718,7 +3717,7 @@ impl Lower {
                         ..
                     } = m
                     {
-                        // 派生类 ctor 转发到基类 ctor, 不重复 inline
+                        // M17.0: 派生类 ctor 转发到基类 ctor, 不重复 inline
                         // emit: void Derived_ctor(this, params) { Base_ctor(this, params); }
                         let class_q = self.qualify_name(class);
                         let n_d = NestedName::from_dotted(vec![class_q.clone()]);
@@ -3773,16 +3772,16 @@ impl Lower {
                 if base_ctors.is_empty() {
                     // 没找到基类 ctor 列表 (基类未在此 TU 定义), 退化为注释
                     self.out.push_str(&format!(
-                        "/* using {}::{} - base ctors not visible */\n",
+                        "/* M17.0: using {}::{} - base ctors not visible */\n",
                         base, base
                     ));
                 }
             },
-            // concept 求值 (而非 的简单占位)
+            // M10+: concept 求值 (而非 M9 的简单占位)
             CppDecl::Concept { name, body_text } => {
                 let c = crate::cpp::feature_degrade::Concept::parse(body_text);
                 self.out.push_str(&format!(
-                    "/* dcc C++ concept: {} = {} (parsed, evaluated) */\n",
+                    "/* dcc C++ concept (M10+): {} = {} (parsed, evaluated) */\n",
                     name, body_text
                 ));
                 let _ = c; // 概念定义仅作声明, 实际约束在 use 处求值
@@ -3792,7 +3791,7 @@ impl Lower {
                 partition,
                 is_export,
             } => {
-                // 支持分区
+                // M10+: 支持分区
                 let kind = if *is_export { "export module" } else { "module" };
                 let n = name.as_deref().unwrap_or("(global)");
                 let sig = if let Some(p) = partition {
@@ -3801,13 +3800,13 @@ impl Lower {
                     n.to_string()
                 };
                 self.out
-                    .push_str(&format!("/* dcc C++ {}: {} */\n", kind, sig));
-                // BMF 序列化 - export module 声明后进入导出收集模式
+                    .push_str(&format!("/* dcc C++ {} (M10+): {} */\n", kind, sig));
+                // M26: BMF 序列化 - export module 声明后进入导出收集模式
                 if *is_export {
                     if let Some(n) = name {
                         self.module_name = n.clone();
                     }
-                    // 分区模块 `export module foo:part;`
+                    // M26.4: 分区模块 `export module foo:part;`
                     if let Some(p) = partition {
                         self.module_partition = Some(p.clone());
                     }
@@ -3815,17 +3814,17 @@ impl Lower {
                 }
             },
             CppDecl::PrivateFragment => {
-                // `module :private;` - 之后的声明不导出
+                // M26.4: `module :private;` - 之后的声明不导出
                 self.module_collect = false;
                 self.out
-                    .push_str("/* dcc C++ module :private: exports end here */\n");
+                    .push_str("/* dcc C++ module :private (M26.4): exports end here */\n");
             },
             CppDecl::Import { path } => {
-                // BMF - 记录 import 依赖 (module 收集模式下)
+                // M26: BMF - 记录 import 依赖 (module 收集模式下)
                 if self.module_collect {
                     self.module_imports.push(path.join("::"));
                 }
-                // 分区导入 `import :part;` - 并入本模块导出
+                // M26.4: 分区导入 `import :part;` - 并入本模块导出
                 if path.len() == 1 && path[0].starts_with(':') {
                     let part = &path[0][1..];
                     let found = self
@@ -3844,7 +3843,7 @@ impl Lower {
                     ));
                     return;
                 }
-                // 常规 `import foo;` - 若能找到 foo.bmf (driver 预加载),
+                // M26.4: 常规 `import foo;` - 若能找到 foo.bmf (driver 预加载),
                 // 生成 extern 声明 + 注册名字; 否则回退为 include / 注释占位.
                 if path.len() == 1 {
                     let p = &path[0];
@@ -3859,17 +3858,20 @@ impl Lower {
                         return;
                     }
                 }
-                self.out
-                    .push_str(&format!("/* dcc C++ import: {} */\n", path.join("::")));
+                self.out.push_str(&format!(
+                    "/* dcc C++ import (M9 placeholder): {} */\n",
+                    path.join("::")
+                ));
             },
             CppDecl::ExportBlock(body) => {
-                self.out.push_str("/* dcc C++ export block */\n");
+                self.out
+                    .push_str("/* dcc C++ export block (M9 placeholder) */\n");
                 for x in body {
                     self.lower_decl(x);
                 }
             },
             CppDecl::RawExternC(text) => {
-                /* 透传 extern "C" { ... } 块原文.
+                /* M18.0: 透传 extern "C" { ... } 块原文.
                  * 内部 C 函数声明 (如 dccpp_dur_from_nanos) 必须保留,
                  * 否则 lower 后的 C 代码会找不到 dccpp_* 运行时符号.
                  *
@@ -3891,7 +3893,7 @@ impl Lower {
                  * 因为那是函数名, 不是 type.
                  */
                 self.out
-                    .push_str("/* dcc++ extern \"C\" block (de-wrapped) */\n");
+                    .push_str("/* dcc++ M18: extern \"C\" block (de-wrapped) */\n");
                 /* 先注入 int64_t/uint64_t 等本项目常用 typedef,
                  * 让 extern "C" 块内 `int64_t dccpp_fs_file_size(...)`
                  * 也能被 dcc C 接受. */
@@ -3968,7 +3970,7 @@ impl Lower {
                 self.out.push('\n');
             },
             CppDecl::Typedef { target, name } => {
-                // 发射 typedef 到 C 输出, 确保后续使用
+                // M30.3: 发射 typedef 到 C 输出, 确保后续使用
                 // 该类型名时 C 编译器能识别.
                 // 跳过已在 lower_decls 硬编码的 typedef (避免重复定义)
                 static SKIP_TYPEDEFS: &[&str] = &[
@@ -4040,7 +4042,7 @@ impl Lower {
                     // 跳过已硬编码的 typedef
                 } else {
                     let c_target = self.mangle_to_c_ns(target);
-                    // 命名空间内 typedef 使用限定名
+                    // M26: 命名空间内 typedef 使用限定名
                     // (如 std::float32_t → typedef float std_float32_t;)
                     let qname = self.qualify_name(name);
                     // 跳过目标类型带 struct 前缀但实际不是类的情况
@@ -4058,7 +4060,7 @@ impl Lower {
                 }
             },
             CppDecl::Empty => {
-                /* enum / 修饰后无实际声明时使用, 不产生 C 输出. */
+                /* M18.0: enum / 修饰后无实际声明时使用, 不产生 C 输出. */
             },
             CppDecl::Enum {
                 name,
@@ -4068,7 +4070,7 @@ impl Lower {
             } => {
                 self.emit_enum_decl(name, *scoped, underlying, variants);
             },
-            // Full specialization - emit as weak symbol
+            // G13: Full specialization - emit as weak symbol
             CppDecl::FullSpec { .. } => {
                 // Skip full spec in legacy mode for now - native will handle properly
                 // TODO: Implement proper lowering for FullSpec when needed
@@ -4096,7 +4098,7 @@ impl Lower {
         underlying: &Option<String>,
         variants: &[(String, Option<String>)],
     ) {
-        // 保留枚举类型语义: 枚举名 + 枚举值 + 可选的底层类型.
+        // M18.0+: 保留枚举类型语义: 枚举名 + 枚举值 + 可选的底层类型.
         // 降级为真实 C enum, 枚举常量名不加重名 (C++ 端 `E::A` 在
         // lower 时只取末段, 见 QualifiedAccess 分支).
         if name != "_anon" {
@@ -4109,7 +4111,7 @@ impl Lower {
             if i > 0 {
                 body.push_str(", ");
             }
-            // 模板实例类内的 enum 常量加实例名前缀,
+            // M29: 模板实例类内的 enum 常量加实例名前缀,
             // 避免不同实例的同名常量在 C 中重名 (引用处由
             // TplStaticAccess 同步前缀).
             if let Some(pfx) = &self.tpl_inst_prefix {
@@ -4135,16 +4137,16 @@ impl Lower {
         }
     }
 
-    /// 虚继承已由预遍历 (compute_transitive_vbases / compute_class_layouts)
+    /// M26.3: 虚继承已由预遍历 (compute_transitive_vbases / compute_class_layouts)
     /// 降级为 Itanium ABI 布局: 传递虚基子对象嵌入对象尾部, `__vbptr` 指向
     /// 每类 `__vbt_<C>` vbtable (vbase_offset 项), 成员访问/上转型经
     /// vbtable 运行时 this-adjust.
     fn lower_class(&mut self, c: &ClassDecl) {
-        // 用 qualified name 避免 namespace 内类与全局类冲突
+        // M18.0: 用 qualified name 避免 namespace 内类与全局类冲突
         let qname = self.qualify_name(&c.name);
         // Store base class information for inherited member access
         self.class_bases.insert(qname.clone(), c.bases.clone());
-        // 传递虚基列表与 vbtable (预遍历已计算)
+        // M26.3: 传递虚基列表与 vbtable (预遍历已计算)
         let vbs = self
             .transitive_vbases
             .get(&qname)
@@ -4176,7 +4178,7 @@ impl Lower {
                 self.emit_enum_decl(name, *scoped, underlying, variants);
             }
         }
-        // 先收集并发射嵌套类, 在 enclosing struct 定义之前.
+        // M30.3: 先收集并发射嵌套类, 在 enclosing struct 定义之前.
         // 避免嵌套类的 post-class 代码 (constructor, typedef, offsetof)
         // 被发射到 enclosing struct 内部.
         let nested_classes: Vec<&ClassDecl> = c
@@ -4196,7 +4198,7 @@ impl Lower {
             self.lower_class(nested);
         }
         // 阶段 1: 仅 struct/union 定义 (成员字段 + vptr + vbptr + 虚基子对象)
-        // union 聚合发射 union 关键字 (成员重叠语义; vptr/vbtable
+        // M30.2: union 聚合发射 union 关键字 (成员重叠语义; vptr/vbtable
         // 等类机制降级路径仅适用于 class/struct, union 不含虚函数).
         let agg_kw = if c.is_union { "union" } else { "struct" };
         self.out.push_str(&format!("{} {} {{\n", agg_kw, qname));
@@ -4214,14 +4216,14 @@ impl Lower {
                 self.out
                     .push_str(&format!("    struct {} __base_{};\n", base_c_name, b.name));
             }
-            // 虚基不再用指针占位; 子对象在尾部统一嵌入
+            // M26.3: 虚基不再用指针占位; 子对象在尾部统一嵌入
         }
-        // 检查是否有 virtual 方法 -> 添加 vptr (与布局模拟一致)
+        // 检查是否有 virtual 方法 -> 添加 vptr (M26.3: 与布局模拟一致)
         let has_virt = self.class_polymorphic.contains(&qname);
         if has_virt {
             self.out.push_str("    void* __vptr;\n");
         }
-        // 虚基指针 (vbptr) - 位于 vptr 之后, 指向 __vbt_<C>
+        // M26.3: 虚基指针 (vbptr) - 位于 vptr 之后, 指向 __vbt_<C>
         if !vbs.is_empty() {
             self.out.push_str("    long* __vbptr;\n");
         }
@@ -4232,7 +4234,7 @@ impl Lower {
                         .push_str(&format!("    {} {};\n", self.mangle_to_c_ns(ty), name));
                 },
                 CppDecl::Class(nested) => {
-                    // 嵌套类已在 struct 定义前发射,
+                    // M30.3: 嵌套类已在 struct 定义前发射,
                     // 这里只发射成员变量实例.
                     let kw = if nested.is_union { "union" } else { "struct" };
                     // 注意: 原始成员名可能不是 "val", 但 parser 未保留
@@ -4244,7 +4246,7 @@ impl Lower {
                     members: am,
                     name: an,
                 } => {
-                    // 匿名聚合实例成员 - 原样发射 C 匿名聚合定义
+                    // M30.2: 匿名聚合实例成员 - 原样发射 C 匿名聚合定义
                     // + 变量 (`union { size_t i; void *p; } temp;`),
                     // 字段引用 `h->temp.i` 在 C 中合法, 重叠语义保留.
                     let kw = if *is_union { "union" } else { "struct" };
@@ -4263,13 +4265,13 @@ impl Lower {
                 _ => {}, // 成员函数 / 构造 / 析构 -> 阶段 2
             }
         }
-        // 虚基子对象嵌入尾部 (传递虚基, DFS 顺序, 去重 - 菱形共享)
+        // M26.3: 虚基子对象嵌入尾部 (传递虚基, DFS 顺序, 去重 - 菱形共享)
         for vb in &vbs {
             let vb_c = self.mangle_to_c_ns(&MangleType::Class(vb.clone()));
             self.out.push_str(&format!("    {} __vb_{};\n", vb_c, vb));
         }
         self.out.push_str("};\n");
-        // 无用户 ctor -> 自动生成默认 ctor.
+        // M26.3/M30.2: 无用户 ctor -> 自动生成默认 ctor.
         //   含虚基: 初始化 vbptr + 依次调用虚基 ctor (共享基只初始化一次)
         //   否则: weak 空体 - 调用点 `_ZN<C>C1Ev(&obj)` (局部对象默认构造)
         //   需要符号可链; C++ 语义上 POD 不初始化, 空体即正确.
@@ -4295,7 +4297,7 @@ impl Lower {
                 self.out.push_str("}\n");
             }
         }
-        // 同时输出 typedef 让 unqualified 类名可作为类型
+        // M18.0: 同时输出 typedef 让 unqualified 类名可作为类型
         // 例如 `std::duration` -> `typedef struct std_duration duration;`
         // 这样测试代码可以直接用 `duration ms(100);` 而 C 也能识别.
         // 规则: 如果 qname 包含下划线 (说明是 namespace-qualified),
@@ -4305,12 +4307,12 @@ impl Lower {
         // alias 是 C 关键字 (int/char/void/...) 时跳过, 否则 dcc C 报 E0004.
         if qname.contains('_') {
             if let Some(last) = qname.rsplit('_').next() {
-                // 模板实例名尾段是非类型 key (`n<值>`) 时不是有意义的
+                // M30.1: 模板实例名尾段是非类型 key (`n<值>`) 时不是有意义的
                 // 短别名 (`__dcc_template_picker_char_n1` -> "n1"), 跳过
                 let nontype_seg = qname.starts_with("__dcc_template_")
                     && last.starts_with('n')
                     && last[1..].chars().all(|c| c.is_ascii_digit() || c == '-');
-                // 别名必须以字母或下划线开头 (合法 C 标识符).
+                // M30.4: 别名必须以字母或下划线开头 (合法 C 标识符).
                 // `__anon_aggr_1` 的尾段 `1` 是数字, 不能作为 typedef 名.
                 let valid_ident = last
                     .chars()
@@ -4329,7 +4331,7 @@ impl Lower {
                 }
             }
         }
-        // 对每个数据成员, 输出 offsetof 函数 (供 `obj.*p` / `obj->*p` 使用)
+        // M17.0: 对每个数据成员, 输出 offsetof 函数 (供 `obj.*p` / `obj->*p` 使用)
         // 用函数而非 offsetof 宏: dcc C 前端不识别 offsetof 宏, 但能正确计算指针差
         for m in &c.members {
             if let CppDecl::MemberVar { name, .. } = m {
@@ -4345,7 +4347,7 @@ impl Lower {
         let mut emitted_inherited_mbrs = std::collections::HashSet::new();
         if let Some(bases) = self.class_bases.get(&c.name).cloned() {
             for base in &bases {
-                // 虚基成员经 vbtable 运行时调整, 静态 __base_ 链无效, 跳过
+                // M26.3: 虚基成员经 vbtable 运行时调整, 静态 __base_ 链无效, 跳过
                 if base.is_virtual {
                     continue;
                 }
@@ -4387,7 +4389,7 @@ impl Lower {
         for m in &c.members {
             self.lower_class_member_fn(m);
         }
-        // 输出 typeinfo 符号 (真正 struct, 不是 char*)
+        // 输出 typeinfo 符号 (M17.0: 真正 struct, 不是 char*)
         self.emit_typeinfo(&c.name);
         // 输出 vtable 符号
         if has_virt {
@@ -4446,14 +4448,14 @@ impl Lower {
         }
     }
 
-    /// 输出 typeinfo 符号 (真 struct, 字段为 name 字符串指针)
+    /// 输出 typeinfo 符号 (M17.0: 真 struct, 字段为 name 字符串指针)
     /// `__dcc_ti_<Name>` 是 typeinfo 唯一标识, `typeid(T)` 与 `typeid(e)` 均返回此符号地址.
     fn emit_typeinfo(&mut self, name: &str) {
         let zti = mangle_typeinfo(name);
         self.out
             .push_str(&format!("static char __dcc_ti_{}_name[] = \"{}\";\n", name, name));
-        // typeinfo struct, 含 name 字段; address 即 typeinfo 指针
-        // 承载类型为 gcc_compat 的 __dcc_typeinfo_t (prologue 已定义)
+        // M17.0: typeinfo struct, 含 name 字段; address 即 typeinfo 指针
+        // M26: 承载类型为 gcc_compat 的 __dcc_typeinfo_t (prologue 已定义)
         self.out.push_str(&format!(
             "static __dcc_typeinfo_t __dcc_ti_{0} = {{ __dcc_ti_{0}_name }};\n",
             name
@@ -4527,7 +4529,7 @@ impl Lower {
             MangleType::Reference(inner) => Some(inner.clone()),
             _ => None,
         };
-        // 协程真状态机 (Duff's device) - body 含 co_await/co_yield/co_return
+        // M26: 协程真状态机 (Duff's device) - body 含 co_await/co_yield/co_return
         // 时包裹 switch(<fn>_coro_state) { case 0: ... }, 每个挂起点生成恢复标签
         let is_coro = body_has_coro(body);
         if is_coro {
@@ -4851,7 +4853,7 @@ impl Lower {
                 is_volatile: _,
                 is_const: _,
             } => {
-                // auto / decltype(auto) 真类型推导
+                // M17.0: auto / decltype(auto) 真类型推导
                 let resolved_ty = if ty.is_unresolved() {
                     if let Some(e) = init {
                         self.infer_type(e, matches!(ty, MangleType::DecltypeAuto))
@@ -4862,13 +4864,13 @@ impl Lower {
                 } else {
                     ty.clone()
                 };
-                // 解析 typedef 别名链
+                // M30.3: 解析 typedef 别名链
                 // 如 linenum_arith_t -> long long, 避免被误判为类类型.
                 let resolved_ty = self.resolve_typedef_chain(&resolved_ty);
                 // 记录局部变量类型, 用于 c.method() 改写
                 self.local_var_types
                     .insert(name.clone(), resolved_ty.clone());
-                // 若 init 是整型常量, 记录到 i128 池 (供 if constexpr 使用)
+                // M17.0: 若 init 是整型常量, 记录到 i128 池 (供 if constexpr 使用)
                 if let Some(e) = init {
                     if let Some(v) =
                         crate::cpp::cpp_const_eval::eval_cpp_const(e, &self.const_local_i128)
@@ -4876,9 +4878,9 @@ impl Lower {
                         self.const_local_i128.insert(name.clone(), v);
                     }
                 }
-                // 检测 init 是不是类构造 `KnownClass(args)`.
+                // M17.0: 检测 init 是不是类构造 `KnownClass(args)`.
                 // 若如此, 拆为两步: 1) 声明变量, 2) 调用 mangle 后的 ctor.
-                // 模板类 `Box<int> b(1)` 同样走 ctor 路径
+                // M26: 模板类 `Box<int> b(1)` 同样走 ctor 路径
                 // (callee 名与模板名相同).
                 let is_class_ctor_init = matches!(init,
                     Some(CppExpr::Call(f, _))
@@ -4907,8 +4909,8 @@ impl Lower {
                     vec![]
                 };
                 // 把 C++ 类型名映射到 C 类型 (`Counter` -> `struct Counter`)
-                // 在命名空间内, 用 namespace-aware mangle 让 qualified 类被正确解析
-                // TplMember 需查 inst_typedefs 展开, 同样走 ns 版本
+                // M18.0: 在命名空间内, 用 namespace-aware mangle 让 qualified 类被正确解析
+                // M30: TplMember 需查 inst_typedefs 展开, 同样走 ns 版本
                 let c_type = if matches!(
                     &resolved_ty,
                     MangleType::Class(_) | MangleType::TplMember { .. }
@@ -4939,7 +4941,7 @@ impl Lower {
                         self.out.push_str(" = 0 /*ctor*/");
                         let _ = e; // 抑制未使用警告
                     } else if matches!(e, CppExpr::InitList(_)) {
-                        // 聚合大括号初始化 `Type var = {a, b, c}`.
+                        // M30.3: 聚合大括号初始化 `Type var = {a, b, c}`.
                         // 直接发射 `{a, b, c}` 而非经 emit_expr 生成 `(int){...}`.
                         // emit_expr 对 InitList 默认 int 复合字面量,
                         // 但作为变量初始化器时 C 语言允许直接聚合初始化.
@@ -4963,7 +4965,7 @@ impl Lower {
                 // 若是类类型, 显式调用默认/重载 ctor
                 if let Some(class) = &class_ctor_name {
                     // 走到这里说明 init 是 Class(args), 调 ctor(args)
-                    // 模板类型用实例化类名 (`Box<int>` -> __dcc_template_Box_int)
+                    // M26: 模板类型用实例化类名 (`Box<int>` -> __dcc_template_Box_int)
                     let inst_class = match &resolved_ty {
                         MangleType::Template { name: tn, args: ta } => {
                             instantiated_class_name(tn, ta)
@@ -5008,7 +5010,7 @@ impl Lower {
                 is_volatile: _,
                 is_const: _,
             } => {
-                // 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
+                // M10+: 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
                 // Itanium C++ ABI: 静态局部变量存放在 .rodata/.data, 初始化由 guard 保护
                 self.local_var_types.insert(name.clone(), ty.clone());
                 // 生成 guard 变量名: _ZStL<len>name<suffix> (Itanium 风格, 但简化)
@@ -5044,7 +5046,7 @@ impl Lower {
                 init: _,
                 is_volatile: _,
             } => {
-                // 结构化绑定降级 - 暂时输出注释警告
+                // M30.4: 结构化绑定降级 - 暂时输出注释警告
                 self.out
                     .push_str("// structured binding not yet fully implemented: ");
                 self.out.push_str(&format!("{:?}\n", names));
@@ -5065,9 +5067,9 @@ impl Lower {
                     self.out.push_str("}\n");
                 }
             },
-            // `if constexpr` with enhanced compile-time evaluation
+            // M17.0 + Phase 3: `if constexpr` with enhanced compile-time evaluation
             CppStmt::IfConstexpr { cond, then, els } => {
-                // Try full evaluation with context awareness first
+                // Phase 3: Try full evaluation with context awareness first
                 let context = ConstexprContext::new(true, &self.const_local_i128);
                 let result = eval_cpp_const_full(cond, &context);
 
@@ -5220,7 +5222,7 @@ impl Lower {
                 }
                 self.out.push_str("}\n");
             },
-            // 真协程状态机 (Duff's device) - 每个挂起点:
+            // M26: 真协程状态机 (Duff's device) - 每个挂起点:
             //   state = N+1; value = (expr); return value;  + 恢复标签 case N+1:
             // 状态/返回槽/完成标志变量 per-function 命名 (见 coroutine.rs)
             CppStmt::CoAwait(e) => {
@@ -5307,7 +5309,7 @@ impl Lower {
     fn emit_expr(&mut self, e: &CppExpr) {
         match e {
             CppExpr::IntLit(v) => self.out.push_str(&v.to_string()),
-            // 浮点字面量原样透传 (含 0x / 指数 / 后缀)
+            // M26.1: 浮点字面量原样透传 (含 0x / 指数 / 后缀)
             CppExpr::FloatLit(s) => self.out.push_str(s),
             CppExpr::StrLit(s) => self.out.push_str(&format!("\"{}\"", s)),
             CppExpr::StrConcat(parts) => {
@@ -5320,7 +5322,7 @@ impl Lower {
             CppExpr::Ident(s) => {
                 // 当前在类方法内, 且 s 是该类的成员, 改写为 this->s
                 if let Some(cls) = &self.current_class {
-                    // 虚基成员 -> vbtable this-adjust 访问
+                    // M26.3: 虚基成员 -> vbtable this-adjust 访问
                     if let Some((vb, idx, tail)) = self.vbase_member_access(cls, s) {
                         let this_expr = CppExpr::This;
                         self.emit_vbase_member(&this_expr, true, &vb, idx, &tail, s);
@@ -5337,7 +5339,7 @@ impl Lower {
             },
             CppExpr::This => self.out.push_str("this"),
             CppExpr::ThisMember(s) => {
-                // 虚基成员 -> vbtable this-adjust 访问
+                // M26.3: 虚基成员 -> vbtable this-adjust 访问
                 if let Some(cls) = &self.current_class {
                     if let Some((vb, idx, tail)) = self.vbase_member_access(cls, s) {
                         let this_expr = CppExpr::This;
@@ -5349,7 +5351,7 @@ impl Lower {
             },
             CppExpr::QualifiedAccess(_, s) => self.out.push_str(s),
             CppExpr::TplStaticAccess { name, args, member } => {
-                // `Tpl<Args>::member` - 先触发模板类实例化 (保证类内
+                // M29: `Tpl<Args>::member` - 先触发模板类实例化 (保证类内
                 // enum 常量已发射), 实例类内常量以实例名为前缀, 引用处同步.
                 let inst_name = instantiated_class_name(name, args);
                 self.emit_inst_class(name, args);
@@ -5363,7 +5365,7 @@ impl Lower {
                 }
             },
             CppExpr::Member(b, s) => {
-                // 若 b 是指针/引用类型 (e.g. const path& 参数, 或 dccpp_* 指针),
+                // M18.0: 若 b 是指针/引用类型 (e.g. const path& 参数, 或 dccpp_* 指针),
                 // 输出 `b->s` 而不是 `b.s`.
                 let use_arrow = if let Some(ty) = self.lookup_ident_type(b) {
                     Self::is_ptr_like(&ty)
@@ -5371,7 +5373,7 @@ impl Lower {
                     false
                 };
 
-                // 虚基成员 -> vbtable this-adjust 访问 (优先于 __base_ 链)
+                // M26.3: 虚基成员 -> vbtable this-adjust 访问 (优先于 __base_ 链)
                 if let Some(class) = self.lookup_var_class(b) {
                     if let Some((vb, idx, tail)) = self.vbase_member_access(&class, s) {
                         self.emit_vbase_member(b, use_arrow, &vb, idx, &tail, s);
@@ -5380,7 +5382,7 @@ impl Lower {
                 }
 
                 // Check if member is inherited from a base class
-                // 递归查找继承链, 获取完整 __base_ 访问路径
+                // M26: 递归查找继承链, 获取完整 __base_ 访问路径
                 let inherited_chain = if let Some(class) = self.lookup_var_class(b) {
                     self.find_inherited_base(&class, s)
                 } else {
@@ -5408,14 +5410,14 @@ impl Lower {
                 }
             },
             CppExpr::PtrMember(b, s) => {
-                // 虚基成员 -> vbtable this-adjust 访问 (指针 obj 用 ->)
+                // M26.3: 虚基成员 -> vbtable this-adjust 访问 (指针 obj 用 ->)
                 if let Some(class) = self.lookup_var_class(b) {
                     if let Some((vb, idx, tail)) = self.vbase_member_access(&class, s) {
                         self.emit_vbase_member(b, true, &vb, idx, &tail, s);
                         return;
                     }
                 }
-                // operator-> 重载链
+                // M10+: operator-> 重载链
                 // 若 base 是 PtrLike 类型 (Ptr/Wrapper/Iter/ptr/iter/iter 名字),
                 // 展开为 base.operator->()->s
                 let use_chain = if let CppExpr::Ident(name) = &**b {
@@ -5435,24 +5437,24 @@ impl Lower {
                 }
             },
             CppExpr::MemberPtr { class, name } => {
-                // &Class::method -> 成员函数指针
+                // M10+: &Class::method -> 成员函数指针
                 // 降级为带 self 参数的函数指针: void (void* self, ...) __member_fn
                 self.out
                     .push_str(&format!("&_member_fn_{}_{}", class, name));
             },
             CppExpr::TemplateIdent { name, args } => {
-                // 非调用上下文的模板名 (e.g. `&foo<int>`): 输出实例化函数名
+                // M26: 非调用上下文的模板名 (e.g. `&foo<int>`): 输出实例化函数名
                 self.out.push_str(&Self::tplfn_c_name(name, args));
             },
             CppExpr::InitList(elems) => {
-                // initializer_list {1, 2, 3}
+                // M10+: initializer_list {1, 2, 3}
                 // 降级为复合字面量: (int[]){1, 2, 3}
                 // 类型推断为第一个元素的类型, 默认为 int
                 let elem_ty = if let Some(CppExpr::IntLit(_)) = elems.first() {
                     "int"
                 } else {
                     "int"
-                }; // 简化
+                }; // M10 简化
                 self.out.push_str(&format!("(({}){{", elem_ty));
                 for (i, e) in elems.iter().enumerate() {
                     if i > 0 {
@@ -5463,7 +5465,7 @@ impl Lower {
                 self.out.push_str("})");
             },
             CppExpr::TypedInitList { ty, elems } => {
-                // initializer_list<T> T{1, 2, 3}
+                // M10+: initializer_list<T> T{1, 2, 3}
                 self.out
                     .push_str(&format!("(({}){{", self.mangle_to_c_ns(ty)));
                 for (i, e) in elems.iter().enumerate() {
@@ -5475,7 +5477,7 @@ impl Lower {
                 self.out.push_str("})");
             },
             CppExpr::Call(f, args) => {
-                // 模板函数调用 (显式实参 foo<int>(...) / 隐式推导 foo(...))
+                // M26: 模板函数调用 (显式实参 foo<int>(...) / 隐式推导 foo(...))
                 if let CppExpr::TemplateIdent { name, args: targs } = &**f {
                     self.emit_template_fn_call(name, targs);
                     self.out.push('(');
@@ -5511,7 +5513,7 @@ impl Lower {
                         }
                         // 推导失败 (SFINAE): 回退普通调用
                     }
-                    // 用户定义的自由函数调用 -> mangled 名，与定义一致
+                    // M26.1: 用户定义的自由函数调用 -> mangled 名，与定义一致
                     // (修复：之前定义 mangled 但调用 unmangled, 链接必失败)
                     if self.plain_fns.contains(fname) && self.fn_ret_types.contains_key(fname) {
                         let _ret_ty = &self.fn_ret_types[fname];
@@ -5572,7 +5574,7 @@ impl Lower {
                 self.out.push(')');
             },
             CppExpr::New(ty, args) => {
-                // 走 mangle_op_new / mangle_op_new_array /
+                // P2.4: 走 mangle_op_new / mangle_op_new_array /
                 // mangle_op_delete / mangle_op_delete_array 命名常量,
                 // 不再硬编码 "_Znwm" / "_Znam" / "_ZdlPv" / "_ZdaPv".
                 self.out.push_str(&format!(
@@ -5598,11 +5600,11 @@ impl Lower {
                     self.out.push(')');
                 }
             },
-            // `new T[n]` 真数组分配 - 调用 _Znam (array new) 而非 _Znwm (scalar)
+            // M17.0: `new T[n]` 真数组分配 - 调用 _Znam (array new) 而非 _Znwm (scalar)
             CppExpr::NewArr { ty, count } => {
                 // _Znam(size): Itanium C++ ABI 数组 operator new;
                 // 我们的 ABI 桩负责分配, 元素 ctor 在使用时由代码显式调用.
-                // 区分内建类型 (int/char/...) 和类类型.
+                // M17.0: 区分内建类型 (int/char/...) 和类类型.
                 // 内建类型不需要 ctor, 直接用 (ty*) 强转; 类类型用 (struct ty*).
                 let is_builtin = matches!(
                     ty.as_str(),
@@ -5631,7 +5633,7 @@ impl Lower {
                 self.emit_expr(count);
                 self.out.push_str(")))");
             },
-            // placement new - 构造在已有 ptr 上, 不分配新内存
+            // M17.0: placement new - 构造在已有 ptr 上, 不分配新内存
             CppExpr::PlacementNew { ptr, ty, args } => {
                 // 形如: ((T*)ptr)->ctor_init(ptr, args)
                 // 我们用 mangle_ctor 加 (this, args) 形式
@@ -5655,7 +5657,7 @@ impl Lower {
                 self.emit_expr(p);
                 self.out.push(')');
             },
-            // `delete[] p` 数组释放 - 调用 _ZdaPv
+            // M17.0: `delete[] p` 数组释放 - 调用 _ZdaPv
             CppExpr::DeleteArr(p) => {
                 self.out.push_str(&format!("{}(", mangle_op_delete_array()));
                 self.emit_expr(p);
@@ -5737,7 +5739,7 @@ impl Lower {
                 self.emit_expr(e);
             },
             CppExpr::Cast(ty, e) => {
-                // 虚基 this-adjust 上转型: (Base*)&obj / (Base*)p / (Base)obj
+                // M26.3: 虚基 this-adjust 上转型: (Base*)&obj / (Base*)p / (Base)obj
                 // 目标是源类的传递虚基时, 指针需经 vbtable 调整到虚基子对象
                 let vb_name = match ty {
                     MangleType::Class(vb) => Some(vb.clone()),
@@ -5786,7 +5788,7 @@ impl Lower {
                 self.out.push(')');
             },
             CppExpr::Typeid(e) => {
-                // 动态 RTTI - 多态表达式通过 vtable RTTI slot 获取真实类型
+                // M27: 动态 RTTI - 多态表达式通过 vtable RTTI slot 获取真实类型
                 // 非多态表达式仍用静态类 RTTI (与 C++ 标准一致)
                 let cls = self.expr_static_class(e);
                 let is_poly = if !cls.is_empty() {
@@ -5807,18 +5809,18 @@ impl Lower {
                     self.out.push(')');
                 }
             },
-            // 静态 typeid(T) -> &_ZTI<T>
+            // M17.0: 静态 typeid(T) -> &_ZTI<T>
             CppExpr::TypeidType(ty) => {
                 let cname = match ty {
                     MangleType::Class(n) => n.clone(),
-                    // typeid(Box<int>) 取实例化类 typeinfo
+                    // M26: typeid(Box<int>) 取实例化类 typeinfo
                     MangleType::Template { name, args } => instantiated_class_name(name, args),
                     other => self.mangle_to_c_ns(other),
                 };
                 self.out.push_str(&format!("(&__dcc_ti_{})", cname));
             },
             CppExpr::DynamicCast { ty, expr } => {
-                // 完整 dynamic_cast 跨虚继承
+                // M10+: 完整 dynamic_cast 跨虚继承
                 // Itanium C++ ABI: __cxa_* 跨虚继承通过 vtable RTTI 查找
                 // 简化为调用 __dynamic_cast helper
                 self.out.push_str("((");
@@ -5898,15 +5900,15 @@ impl Lower {
                 }
                 self.out.push(')');
             },
-            // `obj.*ptr_to_member` 真解引用
-            // ptr 是 size_t 偏移 (简化: 我们用 mangle 时把 &T::f 编码为 size_t)
+            // M17.0: `obj.*ptr_to_member` 真解引用
+            // ptr 是 size_t 偏移 (M17.0 简化: 我们用 mangle 时把 &T::f 编码为 size_t)
             // 实际语义: 取 obj 地址 + 偏移, 按字段类型 deref
             // 我们用 _ZN3mbrE<Class><field>_offset 全局作为偏移常量
             CppExpr::MemberStar(obj, member) => {
                 // 我们约定: 成员指针 "Class.field" 解析为 offsetof(struct Class, field)
                 // 找出 obj 的类名 (用 lookup_var_class 启发式), 取偏移
                 let class = self.lookup_var_class(obj).unwrap_or_default();
-                // 查找字段真实类型, 不再硬编码 int*
+                // M27: 查找字段真实类型, 不再硬编码 int*
                 let field_ty = self
                     .member_field_type(obj, member)
                     .unwrap_or(MangleType::Int);
@@ -5919,11 +5921,11 @@ impl Lower {
                 self.out.push_str(member);
                 self.out.push_str("()))");
             },
-            // `obj->*ptr_to_member` 真解引用
+            // M17.0: `obj->*ptr_to_member` 真解引用
             CppExpr::PtrMemberStar(obj, member) => {
-                // `obj->*p` 真解引用 (obj 是指针, 偏移同上)
+                // M17.0: `obj->*p` 真解引用 (obj 是指针, 偏移同上)
                 let class = self.lookup_var_class(obj).unwrap_or_default();
-                // 查找字段真实类型, 不再硬编码 int*
+                // M27: 查找字段真实类型, 不再硬编码 int*
                 let field_ty = self
                     .member_field_type(obj, member)
                     .unwrap_or(MangleType::Int);
@@ -5936,8 +5938,8 @@ impl Lower {
                 self.out.push_str(member);
                 self.out.push_str("()))");
             },
-            // `noexcept(expr)` 编译期 bool.
-            // 分析 expr 是否可能抛异常, 输出 0/1 (不再恒为 true).
+            // M17.0: `noexcept(expr)` 编译期 bool.
+            // M26.1: 分析 expr 是否可能抛异常, 输出 0/1 (不再恒为 true).
             CppExpr::Noexcept(e) => {
                 if self.expr_can_throw(e) {
                     self.out.push('0');
@@ -5947,7 +5949,7 @@ impl Lower {
             },
             // 兜底: pack 展开应由 template 层单态化消化, 残留时递归发射展开体
             CppExpr::PackExpansion(x) => self.emit_expr(x),
-            // C++23 多维下标 `obj[i, j, k]` 改写为
+            // M18.0: C++23 多维下标 `obj[i, j, k]` 改写为
             // `__dcc_multi_index_N(obj, i, j, k)` C 辅助函数
             // (N = 2..4, 真实实现在 dccpp_runtime.c)
             CppExpr::MultiIndex(obj, indices) => {
@@ -6045,7 +6047,7 @@ impl Lower {
                 self.out.push(')');
             },
             crate::cpp::parser::CppExpr::Noexcept(e) => {
-                // 与表达式发射路径同一真源 (expr_can_throw), 不再恒为 1
+                // M26.1: 与表达式发射路径同一真源 (expr_can_throw), 不再恒为 1
                 self.out
                     .push_str(if self.expr_can_throw(e) { "0" } else { "1" });
             },
@@ -6122,7 +6124,7 @@ impl Lower {
         format!("{}({})", self.mangle_to_c_ns(ret), args.join(", "))
     }
 
-    /// 完整 C 函数声明文本 (BMF 导出/导入): `ret mangled(arg1, arg2)`
+    /// M26.4: 完整 C 函数声明文本 (BMF 导出/导入): `ret mangled(arg1, arg2)`
     /// 含 Itanium mangled 符号, import 端直接 `extern <此文本>;`
     fn fn_decl_c(
         &self,
@@ -6134,7 +6136,7 @@ impl Lower {
         format!("{} {}({})", self.mangle_to_c_ns(ret), mangled, args.join(", "))
     }
 
-    /// 注入导入模块 (BMF) 的 C 声明, 并注册名字供调用点降级:
+    /// M26.4: 注入导入模块 (BMF) 的 C 声明, 并注册名字供调用点降级:
     ///   - 函数: `extern <decl>;` + 注册 srcname (plain_fns / fn_ret_types)
     ///   - 类:   `struct <name> { <body> };` + typedef + 注册类/字段
     ///   - 成员函数 (name `Class::method` / `Class::ctor`): extern + 注册方法
@@ -6181,7 +6183,7 @@ impl Lower {
         }
     }
 
-    /// 输出导入类的 struct 定义并注册
+    /// M26.4: 输出导入类的 struct 定义并注册
     fn emit_imported_class(&mut self, e: &BmfExport) {
         let name = &e.name;
         if !self.classes.contains(name) {
@@ -6213,7 +6215,7 @@ impl Lower {
         self.class_fields.insert(name.clone(), fields);
     }
 
-    /// 模块接口序列化 (BMF 文本). 无 export module 声明时返回 None.
+    /// M26: 模块接口序列化 (BMF 文本). 无 export module 声明时返回 None.
     pub fn module_bmf(&self) -> Option<String> {
         if self.module_name.is_empty() {
             return None;
@@ -6230,7 +6232,7 @@ impl Lower {
         )
     }
 
-    /// 跨 TU ODR 检查 - 把本模块导出与所有已加载导入模块的导出
+    /// M26.5: 跨 TU ODR 检查 - 把本模块导出与所有已加载导入模块的导出
     /// 注册进 OdrChecker, 返回格式化的违规信息; None 表示无违规.
     ///
     /// 判定依据: 同名实体的函数签名 (完整 C 声明文本, 含 Itanium 符号)
@@ -6245,7 +6247,7 @@ impl Lower {
     }
 }
 
-/// 从 C 声明文本推导函数返回类型 (`int _ZN6answerEv()` -> Int)
+/// M26.4: 从 C 声明文本推导函数返回类型 (`int _ZN6answerEv()` -> Int)
 fn infer_c_decl_ret_type(decl: &str) -> MangleType {
     let head = decl.trim_start();
     // 取第一个 token 前 (含 struct/unsigned 等多词类型)
@@ -6270,7 +6272,7 @@ fn infer_c_decl_ret_type(decl: &str) -> MangleType {
     }
 }
 
-/// C 类型文本 -> MangleType (import 端字段注册用, 尽力而为)
+/// M26.4: C 类型文本 -> MangleType (import 端字段注册用, 尽力而为)
 fn c_decl_type_to_mangle(ty: &str) -> MangleType {
     let t = ty.trim();
     if let Some(rest) = t.strip_prefix("struct ") {
@@ -6346,7 +6348,7 @@ mod tests {
 
     #[test]
     fn lower_namespace() {
-        // 命名空间内的类名降级时会被 qualify_name 限定 (std::vector -> std_vector)
+        // M18.0: 命名空间内的类名降级时会被 qualify_name 限定 (std::vector -> std_vector)
         let src = b"namespace std { class vector { public: int x; }; }";
         let mut p = CppParser::new(src, "test.cpp");
         let decls = p.parse_top_level().unwrap();
@@ -6354,7 +6356,7 @@ mod tests {
         l.lower_decls(&decls);
         let s = l.finish();
         assert!(s.contains("struct std_vector"), "{}", s);
-        // 同时还应有 typedef 别名 `vector` (内联类方便上层用短名)
+        // 同时还应有 typedef 别名 `vector` (M18.0: 内联类方便上层用短名)
         assert!(s.contains("typedef struct std_vector vector;"), "{}", s);
     }
 
@@ -6371,7 +6373,7 @@ mod tests {
 
     #[test]
     fn lower_local_var_class() {
-        // 函数体内 `Counter c;` 应被降为 `struct Counter c;`
+        // M9: 函数体内 `Counter c;` 应被降为 `struct Counter c;`
         let src = b"void f() { Counter c; }";
         let mut p = CppParser::new(src, "test.cpp");
         let decls = p.parse_top_level().unwrap();
@@ -6497,7 +6499,7 @@ mod tests {
     #[test]
     fn lower_full_program_namespace_class_inherit() {
         // 综合: namespace + class + 继承 + 运算符 + lambda + 模板
-        // 命名空间类会输出 qualified name (std_complex) + typedef alias (complex)
+        // M18.0: 命名空间类会输出 qualified name (std_complex) + typedef alias (complex)
         let src = b"namespace std { class complex { public: int re, im; complex(int r, int i); complex operator+(complex const& o); }; }";
         let mut p = CppParser::new(src, "test.cpp");
         let decls = p.parse_top_level().unwrap();
@@ -6581,7 +6583,7 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // 模板类只注册, 不展开 (无实例化请求)
+        // M26: 模板类只注册, 不展开 (无实例化请求)
         assert!(s.contains("template"), "{}", s);
         assert!(s.contains("registered"), "{}", s);
     }
@@ -6604,7 +6606,7 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // 模板类只注册, 不展开; 命名空间输出保留
+        // M26: 模板类只注册, 不展开; 命名空间输出保留
         assert!(s.contains("std_complex") || s.contains("registered"), "{}", s);
         assert!(s.contains("template"), "{}", s);
     }
@@ -6617,8 +6619,8 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // module 升级, 输出包含 C++ module 注释
-        assert!(s.contains("dcc C++ module"), "{}", s);
+        // M10+: module 升级, 输出包含 "M10+"
+        assert!(s.contains("module (M10+)"), "{}", s);
     }
 
     #[test]
@@ -6629,8 +6631,8 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // concept 升级, 输出包含 C++ concept 注释
-        assert!(s.contains("dcc C++ concept"), "{}", s);
+        // M10+: concept 升级, 输出包含 "M10+"
+        assert!(s.contains("concept (M10+)"), "{}", s);
     }
 
     #[test]
@@ -6641,7 +6643,7 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // 真状态机 - per-function 状态变量 + switch + Duff's device 标签
+        // M26: 真状态机 - per-function 状态变量 + switch + Duff's device 标签
         assert!(s.contains("_ZN1fEv_coro_state"), "{}", s);
         assert!(s.contains("switch (_ZN1fEv_coro_state) {"), "{}", s);
         assert!(s.contains("case 0:"), "{}", s);
@@ -6698,7 +6700,7 @@ mod tests {
 
     #[test]
     fn lower_method_call_rewrites_to_mangled_fn() {
-        // c.inc() 应改写为 _ZN7Counter3incEv(&c)
+        // M9: c.inc() 应改写为 _ZN7Counter3incEv(&c)
         let src = b"class Counter { public: void inc() {} int get() const { return 0; } };
                    int main() { Counter c; c.inc(); return c.get(); }";
         let mut p = CppParser::new(src, "test.cpp");
@@ -6712,7 +6714,7 @@ mod tests {
 
     #[test]
     fn lower_no_system_headers_when_unused() {
-        // 不使用 new/delete/throw 时, 不引入 stddef.h/stdint.h
+        // M9: 不使用 new/delete/throw 时, 不引入 stddef.h/stdint.h
         let src = b"class Foo { public: int x; };
                    int main() { Foo f; return f.x; }";
         let mut p = CppParser::new(src, "test.cpp");
@@ -6729,7 +6731,7 @@ mod tests {
         );
     }
 
-    // C++ lower unit tests
+    // ===== C++ lower unit tests =====
 
     #[test]
     fn cpp_sfinae_substitute() {
@@ -6893,7 +6895,7 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        assert!(s.contains("dcc C++ module"), "{}", s);
+        assert!(s.contains("M10+"), "{}", s);
         assert!(s.contains("foo:part1"), "{}", s);
     }
 
@@ -6907,14 +6909,14 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // 验证包含 Base::Base 子结构 (简化为重复 ctor)
+        // 验证包含 Base::Base 子结构 (M10+ 简化为重复 ctor)
         assert!(s.contains("struct Base") && s.contains("struct Derived"), "{}", s);
     }
 
     #[test]
     fn lower_m10_init_list_emit() {
         // {1, 2, 3} 在数组初始化中, 应能降级
-        // 简化: 通过 InitList 节点手动 emit
+        // M10 简化: 通过 InitList 节点手动 emit
         use crate::cpp::feature_degrade::InitList;
         let mut il = InitList::new("int".to_string());
         il.push("1".to_string());
@@ -6934,7 +6936,7 @@ mod tests {
         let mut l = Lower::new();
         l.lower_decls(&decls);
         let s = l.finish();
-        // 真状态机驱动 - per-function 状态变量 + switch + Duff's device 标签
+        // M26: 真状态机驱动 - per-function 状态变量 + switch + Duff's device 标签
         assert!(s.contains("_ZN1fEv_coro_state"), "{}", s);
         assert!(s.contains("case 0:"), "{}", s);
         assert!(s.contains("case 2:"), "{}", s);
@@ -6942,7 +6944,7 @@ mod tests {
 
     #[test]
     fn lower_m10_dynamic_cast_rtti() {
-        // 跨虚继承 dynamic_cast - 仅作 模块单元测试
+        // 跨虚继承 dynamic_cast - 仅作 M10 模块单元测试
         use crate::cpp::feature_degrade::DynamicCast;
         let s = DynamicCast::cross_virtual("p", "Derived", "Base");
         assert!(s.contains("__dynamic_cast"), "{}", s);
@@ -6963,7 +6965,7 @@ mod tests {
 
     #[test]
     fn lower_module_bmf_collects_exports() {
-        // export module 后的自由函数/类/import 收集为 BMF 导出记录
+        // M26: export module 后的自由函数/类/import 收集为 BMF 导出记录
         let src = b"export module mymod;
                    import other;
                    export int answer(int x) { return x + 1; }
@@ -6983,7 +6985,7 @@ mod tests {
 
     #[test]
     fn lower_odr_check_conflicting_imports() {
-        // 两个导入模块导出**同一链接身份** (`_ZN3fooEv`) 但类型
+        // M26.5/M28.6: 两个导入模块导出**同一链接身份** (`_ZN3fooEv`) 但类型
         // 文本不同的实体 -> ODR 违规. (mangled 名已是比较键, 所以 `foo()` 与
         // `foo(int)` 这类重载不再算冲突 —— 那是两个不同的合法实体)
         let mut l = Lower::new();
@@ -7022,7 +7024,7 @@ mod tests {
 
     #[test]
     fn lower_odr_check_identical_definitions_ok() {
-        // 同名同定义 (签名一致) 不算 ODR 违规
+        // M26.5: 同名同定义 (签名一致) 不算 ODR 违规
         let mut l = Lower::new();
         let exports = vec![BmfExport {
             kind: BmfKind::Function,
@@ -7051,7 +7053,7 @@ mod tests {
 
     #[test]
     fn lower_odr_check_own_module_exports() {
-        // 本模块导出与导入模块导出冲突也被检查
+        // M26.5: 本模块导出与导入模块导出冲突也被检查
         let mut l = Lower::new();
         l.module_name = "my".to_string();
         l.module_exports = vec![BmfExport {
@@ -7078,7 +7080,7 @@ mod tests {
 
     #[test]
     fn lower_export_template() {
-        // export template <typename T> class Box { ... };
+        // M26: export template <typename T> class Box { ... };
         let src = b"export module mymod;
                    export template <typename T>
                    class Box { public: T value; };";
@@ -7095,7 +7097,7 @@ mod tests {
 
     #[test]
     fn lower_virtual_inheritance_diamond_detection() {
-        // 菱形虚继承 -> Itanium ABI 布局 (vbtable + vbptr + 尾部虚基子对象)
+        // M26.3: 菱形虚继承 -> Itanium ABI 布局 (vbtable + vbptr + 尾部虚基子对象)
         // class A {};
         // class B : public virtual A {};
         // class C : public A {};   // 非 virtual
@@ -7121,7 +7123,7 @@ mod tests {
 
     #[test]
     fn lower_virtual_inheritance_diamond_layout() {
-        // 经典菱形 - 共享虚基 Base 只出现一次 (去重), vbtable 偏移正确
+        // M26.3: 经典菱形 - 共享虚基 Base 只出现一次 (去重), vbtable 偏移正确
         let src = b"struct Base { int b; };
                    struct Mid1 : virtual Base { int m1; };
                    struct Mid2 : virtual Base { int m2; };
@@ -7159,7 +7161,7 @@ mod tests {
 
     #[test]
     fn lower_enum_emits_real_c_enum() {
-        // enum 保留枚举值语义, 不再降级为 typedef int
+        // M26: enum 保留枚举值语义, 不再降级为 typedef int
         let src = b"enum Color { RED, GREEN = 5, BLUE };
                    enum class Scoped : unsigned char { A = 1, B = A + 2 };
                    enum { ANON_X = 42 };";
@@ -7196,7 +7198,7 @@ mod tests {
 
     #[test]
     fn lower_noexcept_expr_analyzes_throwing() {
-        // noexcept(expr) 不再恒为 true
+        // M26.1: noexcept(expr) 不再恒为 true
         let src = b"int maybe(int x);
                    int safe_fn(int x) noexcept { return x; }
                    class Widget {
@@ -7240,7 +7242,7 @@ mod tests {
 
     #[test]
     fn lower_auto_deduces_call_member_and_new() {
-        // auto 变量从 函数调用 / 成员调用 / 成员访问 / new 推导真实类型
+        // M26.1: auto 变量从 函数调用 / 成员调用 / 成员访问 / new 推导真实类型
         let src = b"double get_double() { return 0; }
                    char* get_str() { return 0; }
                    class Widget {
@@ -7282,7 +7284,7 @@ mod tests {
 
     #[test]
     fn lower_free_fn_call_uses_mangled_name() {
-        // 自由函数调用与定义使用同一 mangled 名 (修复链接失败)
+        // M26.1: 自由函数调用与定义使用同一 mangled 名 (修复链接失败)
         let src = b"int add(int a, int b) { return a + b; }
                    int f() { return add(1, 2); }";
         let mut p = CppParser::new(src, "test.cpp");
@@ -7307,7 +7309,7 @@ mod tests {
 
     #[test]
     fn lower_rtti_typeinfo_and_vtable() {
-        // RTTI 完善 - typeinfo 和 vtable 生成
+        // M26: RTTI 完善 - typeinfo 和 vtable 生成
         let src = b"class Base { public: virtual void foo() {} };
                    class Derived : public Base { public: void foo() override {} };";
         let mut p = CppParser::new(src, "test.cpp");
@@ -7327,7 +7329,7 @@ mod tests {
 
     #[test]
     fn lower_recursive_inherited_member_access() {
-        // 递归继承成员访问
+        // M26: 递归继承成员访问
         // GrandParent has member x, Parent inherits from GrandParent, Child inherits from Parent
         // Accessing child.x should rewrite to child.__base_Parent.__base_GrandParent.x
         let src = b"class GrandParent { public: int x; };

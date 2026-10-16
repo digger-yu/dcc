@@ -3,27 +3,14 @@
 # 所有清理项均为可自动再生的数据，删除后无任何不良影响。
 #
 # 用法:
-#   bash scripts/cleanup_disk.sh          # 交互式（默认清理 1-6）
-#   bash scripts/cleanup_disk.sh --all    # 全量清理（含 Rust target）
+#   bash scripts/cleanup_disk.sh          # 交互式（默认清理 1-5）
+#   bash scripts/cleanup_disk.sh --all    # 全量清理（含 Rust target/）
 #   bash scripts/cleanup_disk.sh --dry    # 仅显示占用，不删除
-#   bash scripts/cleanup_disk.sh --only 1 # 只清指定项（逗号分隔，如 --only 1,2）
-#                                         # 全树构建中途腾磁盘请用这一条：默认模式会连
-#                                         # 项 6（.work_tmp/，文档里引用的复现夹具）一起清
-#   bash scripts/cleanup_disk.sh --cache-prune-minutes 90
-#                                         # 只删 ~/.dcc 里超过 N 分钟没写过的条目。
-#                                         # 全树构建**正在跑**时腾磁盘用这一条：本次构建
-#                                         # 刚写下的缓存（正在命中）全部保留，只清旧编译器/
-#                                         # 旧构建留下的死重量（缓存指纹里混了编译器二进制
-#                                         # 内容，换 dcc 后旧条目必然失效）。
 #
 # 重要提示:
-#   「改完前端必须手工清缓存」已经是**机制而不是纪律**：`incremental::hash_compiler_binary`
-#   （单份实现）把当前编译器二进制的**内容**同时混进 compile 缓存与预处理缓存的指纹，
-#   预处理缓存版本号也在 `preproc.rs::hash_macro_state` 里（当前 V14）。所以改完 dcc
-#   不需要跑本脚本项 1 来保正确性。
-#   取内容而不是 size+mtime 是有原因的：按 把 target/release/dcc 装成全树只读快照时
-#   字节相同、mtime 不同，旧写法会把整批预处理缓存作废（实测一个内核 TU 冷读 46 s、
-#   命中 0.8 s）。本脚本项 1 现在的定位是**腾磁盘**（缓存可达 40+ GB），不是保正确性。
+#   在更新 dcc 源码（特别是 parser.rs、preproc.rs、ast.rs）后，
+#   必须运行此脚本清理缓存（至少清理项 1），否则旧缓存可能导致
+#   编译结果不一致。因为缓存键不包含 dcc 编译器本身的哈希。
 #
 # 清理项:
 #   1. ~/.dcc/cache/          — dcc 预处理缓存（可达 40+ GB）
@@ -37,7 +24,7 @@ set -euo pipefail
 
 DCC_ROOT="${DCC_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 
-# 颜色
+# ── 颜色 ──────────────────────────────────────────────
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
@@ -45,7 +32,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# 工具函数
+# ── 工具函数 ──────────────────────────────────────────
 human_size() {
     local bytes=$1
     if (( bytes >= 1073741824 )); then
@@ -100,7 +87,7 @@ count_files() {
     find "$@" 2>/dev/null | wc -l
 }
 
-# 统计各项大小
+# ── 统计各项大小 ──────────────────────────────────────
 declare -a SIZES=()
 declare -a LABELS=()
 declare -a DETAILS=()
@@ -131,29 +118,23 @@ for pat in 't_*' 'kernel_dcc_files.txt' 'kernel_dir_compile.log' \
            '*.o' '*.s' '*.log' \
            'avx512_*' 'asm_*' 'bf*' 'a[0-9]' \
            'build_policy*' 'noinitramfs*' \
-           '*_test_output.log' '*_test.log' \
-           'opteq_*' 'n10*' 'parse*' 'audit' \
-           'dcc_p62_*' 'dcc_head' 'dccrv' \
-           'fx*' 'n[0-9]*' 'p[0-9]*' \
-           'orig_ssa.rs' 'review_test.txt' \
-           'p1_names.txt' 'base_names.txt' 'cur_raw.txt'; do
+           '*_test_output.log' '*_test.log'; do
     s=$(glob_size /tmp -maxdepth 1 -name "$pat")
     tmp_misc=$((tmp_misc + s))
 done
 SIZES+=("$tmp_misc")
-LABELS+=("${CYAN}/tmp 杂项${NC}  (调试 .o/.s / 内核日志 / PCH / 测试产物 / 专家 agent 调试目录)")
-DETAILS+=("*.o / *.s / kernel_build*.log / avx512_* / opteq_* / n10* / parse* / audit / dcc_p62_* 等")
+LABELS+=("${CYAN}/tmp 杂项${NC}  (调试 .o/.s / 内核日志 / PCH / 测试产物)")
+DETAILS+=("*.o / *.s / kernel_build*.log / avx512_* / test_* / dcc-pch-* 等")
 
-# 4) 工作区 profile / coverage / perf 文件
+# 4) 工作区 profile / coverage 文件
 prof_size=0
-for ext in '*.profraw' '*.profdata' '*.dcc.profdata' '*.gcda' '*.gcno' \
-           'perf.data' 'perf.data.old' '*.pgort.c'; do
-    s=$(recursive_size "$DCC_ROOT" -name "$ext" -not -path '*/target/*' -not -path '*/.work_tmp/*')
+for ext in '*.profraw' '*.profdata' '*.dcc.profdata' '*.gcda' '*.gcno'; do
+    s=$(recursive_size "$DCC_ROOT" -name "$ext")
     prof_size=$((prof_size + s))
 done
 SIZES+=("$prof_size")
-LABELS+=("${CYAN}工作区 profile/coverage/perf${NC}  (.profraw / .profdata / .gcda / .gcno / perf.data / *.pgort.c)")
-DETAILS+=("路径: $DCC_ROOT 下递归查找（排除 target/ 与 .work_tmp/）")
+LABELS+=("${CYAN}工作区 profile/coverage${NC}  (.profraw / .profdata / .gcda / .gcno)")
+DETAILS+=("路径: $DCC_ROOT 下递归查找")
 
 # 5) 工作区 PCH 文件
 pch_size=0
@@ -165,21 +146,14 @@ SIZES+=("$pch_size")
 LABELS+=("${CYAN}工作区 PCH${NC}  (*.pch / *.gch)")
 DETAILS+=("路径: $DCC_ROOT 下递归查找")
 
-# 6) .work_tmp/（专家 agent A/B 对比 target 副本 / 探针二进制 / 快照日志）
-WORK_TMP="$DCC_ROOT/.work_tmp"
-s=$(dir_size "$WORK_TMP")
-SIZES+=("$s")
-LABELS+=("${CYAN}.work_tmp/${NC}  (专家 agent 临时工作区：A/B target 副本 / 探针 / 快照日志)")
-DETAILS+=("路径: $WORK_TMP  (内容可再生，清空后仅留 README.md)")
-
-# 7) Rust target/
+# 6) Rust target/
 TARGET_DIR="$DCC_ROOT/target"
 s=$(dir_size "$TARGET_DIR")
 SIZES+=("$s")
 LABELS+=("${CYAN}target/${NC}  (Rust 构建缓存，清理后需 cargo build 重新编译)")
 DETAILS+=("路径: $TARGET_DIR")
 
-# 显示摘要
+# ── 显示摘要 ──────────────────────────────────────────
 total=0
 echo ""
 echo -e "${BOLD}═══ dcc 磁盘占用分析 ═══${NC}"
@@ -197,44 +171,15 @@ echo ""
 echo -e "  ${BOLD}合计${NC}  $(human_size "$total")"
 echo ""
 
-# 模式判断
+# ── 模式判断 ──────────────────────────────────────────
 MODE="${1:-interactive}"
-# 只删旧缓存条目（按 mtime 截断）。构建进行中腾磁盘时，比 `--only 1` 温和：本次构建
-# 正在命中的条目全都留着，不会把预处理缓存打成冷读。
-if [[ "$MODE" == "--cache-prune-minutes" ]]; then
-    PRUNE_MIN="${2:?--cache-prune-minutes 需要分钟数，例如 90}"
-    if [[ ! "$PRUNE_MIN" =~ ^[0-9]+$ ]]; then
-        echo "分钟数必须是正整数：$PRUNE_MIN" >&2
-        exit 2
-    fi
-    echo -e "${YELLOW}清理 ~/.dcc 中超过 ${PRUNE_MIN} 分钟未写入的条目 ...${NC}"
-    if [[ ! -d "$DCC_CACHE" ]]; then
-        echo "  跳过（目录不存在）"
-        exit 0
-    fi
-    before=$(dir_size "$DCC_CACHE")
-    # 只删文件，保留目录骨架（init_cache_dir 依赖它存在，重建也便宜）。
-    find "$DCC_CACHE" -type f ! -newermt "-${PRUNE_MIN} minutes" -delete 2>/dev/null || true
-    after=$(dir_size "$DCC_CACHE")
-    echo -e "  ${GREEN}已释放${NC} $(human_size $((before - after)))（现占用 $(human_size "$after")）"
-    echo ""
-    exit 0
-fi
-# `--only 1,3` 只跑指定项。全树构建中途要腾磁盘时只能用这一条（或 `--dry`）：默认模式
-# 连项 6（`.work_tmp/`）一起清，而那里现在放着从文档里引用过的复现夹具与量测装置
-# （`repro/jl*.c`、`kw*.sh`），清掉等于把文档里的证据链剪断。
-ITEMS="1,2,3,4,5,6"
-if [[ "$MODE" == "--only" ]]; then
-    MODE="select"
-    ITEMS="${2:?--only 需要逗号分隔的项号，例如 --only 1}"
-fi
 
 if [[ "$MODE" == "--dry" ]]; then
     echo -e "${GREEN}--dry 模式：仅显示占用，不执行删除。${NC}"
     exit 0
 fi
 
-# 清理函数
+# ── 清理函数 ──────────────────────────────────────────
 clean_dcc_cache() {
     echo -e "${YELLOW}[1/6] 清理 ~/.dcc/ ...${NC}"
     if [[ -d "$DCC_CACHE" ]]; then
@@ -284,12 +229,7 @@ clean_tmp_misc() {
                '/tmp/avx512_*' '/tmp/asm_*' \
                '/tmp/bf' '/tmp/bf2' '/tmp/a1' '/tmp/a2' \
                '/tmp/build_policy*' '/tmp/noinitramfs*' \
-               '/tmp/*_test_output.log' '/tmp/*_test.log' \
-               '/tmp/opteq_*' '/tmp/n10*' '/tmp/parse*' '/tmp/audit' \
-               '/tmp/dcc_p62_*' '/tmp/dcc_head' '/tmp/dccrv' \
-               '/tmp/fx*' '/tmp/n[0-9]*' '/tmp/p[0-9]*' \
-               '/tmp/orig_ssa.rs' '/tmp/review_test.txt' \
-               '/tmp/p1_names.txt' '/tmp/base_names.txt' '/tmp/cur_raw.txt'; do
+               '/tmp/*_test_output.log' '/tmp/*_test.log'; do
         for f in $pat; do
             [[ -e "$f" ]] || continue
             rm -rf "$f"
@@ -300,21 +240,19 @@ clean_tmp_misc() {
 }
 
 clean_profile() {
-    echo -e "${YELLOW}[4/7] 清理工作区 profile/coverage/perf ...${NC}"
+    echo -e "${YELLOW}[4/6] 清理工作区 profile/coverage ...${NC}"
     local n=0
-    for ext in '*.profraw' '*.profdata' '*.dcc.profdata' '*.gcda' '*.gcno' \
-               'perf.data' 'perf.data.old' '*.pgort.c'; do
+    for ext in '*.profraw' '*.profdata' '*.dcc.profdata' '*.gcda' '*.gcno'; do
         while IFS= read -r -d '' f; do
             rm -f "$f"
             n=$((n + 1))
-        done < <(find "$DCC_ROOT" -name "$ext" \
-                     -not -path '*/target/*' -not -path '*/.work_tmp/*' -print0 2>/dev/null)
+        done < <(find "$DCC_ROOT" -name "$ext" -print0 2>/dev/null)
     done
     echo -e "  ${GREEN}已删除${NC} $n 个文件"
 }
 
 clean_pch() {
-    echo -e "${YELLOW}[5/7] 清理工作区 PCH ...${NC}"
+    echo -e "${YELLOW}[5/6] 清理工作区 PCH ...${NC}"
     local n=0
     for ext in '*.pch' '*.gch'; do
         while IFS= read -r -d '' f; do
@@ -325,20 +263,8 @@ clean_pch() {
     echo -e "  ${GREEN}已删除${NC} $n 个文件"
 }
 
-clean_work_tmp() {
-    echo -e "${YELLOW}[6/7] 清理 .work_tmp/ ...${NC}"
-    if [[ -d "$WORK_TMP" ]]; then
-        # 保留 README.md，清空其他所有内容
-        find "$WORK_TMP" -mindepth 1 ! -name 'README.md' -exec rm -rf {} +
-        local n=$(count_files "$WORK_TMP" -mindepth 1 ! -name 'README.md')
-        echo -e "  ${GREEN}已删除${NC} $n 项（保留 README.md）"
-    else
-        echo "  跳过（目录不存在）"
-    fi
-}
-
 clean_target() {
-    echo -e "${YELLOW}[7/7] 清理 Rust target/ ...${NC}"
+    echo -e "${YELLOW}[6/6] 清理 Rust target/ ...${NC}"
     if [[ -d "$TARGET_DIR" ]]; then
         rm -rf "$TARGET_DIR"
         echo -e "  ${GREEN}已删除${NC} $TARGET_DIR"
@@ -348,31 +274,18 @@ clean_target() {
     fi
 }
 
-# 项号→函数的表与驱动器只写一份（定义在三个分支**之前**）：加一项只需往表里加一行，
-# 不会漏改分支——同一规则两份实现正是本仓一路在拆的东西。
-ITEM_FUNCS=([1]=clean_dcc_cache [2]=clean_tmp_dcc [3]=clean_tmp_misc [4]=clean_profile
-            [5]=clean_pch [6]=clean_work_tmp [7]=clean_target)
-run_items() {
-    local want=$1 i fn
-    IFS=',' read -ra sel <<<"$want"
-    for i in "${sel[@]}"; do
-        fn="${ITEM_FUNCS[$i]:-}"
-        if [ -z "$fn" ]; then echo "  未知项号：$i" >&2; continue; fi
-        "$fn"
-    done
-}
-
-# 执行
+# ── 执行 ──────────────────────────────────────────────
 if [[ "$MODE" == "--all" ]]; then
     echo -e "${RED}${BOLD}═══ 全量清理（含 Rust target/）═══${NC}"
     echo ""
-    run_items "1,2,3,4,5,6,7"
-elif [[ "$MODE" == "select" ]]; then
-    echo -e "${CYAN}${BOLD}═══ 指定项清理：$ITEMS ═══${NC}"
-    echo ""
-    run_items "$ITEMS"
+    clean_dcc_cache
+    clean_tmp_dcc
+    clean_tmp_misc
+    clean_profile
+    clean_pch
+    clean_target
 else
-    # 交互式：默认清理 1-6（不含 target）
+    # 交互式：默认清理 1-5（不含 target/）
     echo -e "${GREEN}${BOLD}═══ 安全清理（不含 Rust target/）═══${NC}"
     echo -e "  使用 ${CYAN}--all${NC} 可额外清理 target/（需重新 cargo build）"
     echo ""
@@ -381,7 +294,6 @@ else
     clean_tmp_misc
     clean_profile
     clean_pch
-    clean_work_tmp
 fi
 
 echo ""

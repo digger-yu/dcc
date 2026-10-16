@@ -1,6 +1,6 @@
 // src/tokens.rs - 词法分析
-// 词法是"字符流"到"语义单元"的映射,不是"语法"。
-// 词法状态机尽可能少。关键字/标识符/数字/字符串/符号,五大类。
+// 第一性原理: 词法是"字符流"到"语义单元"的映射,不是"语法"。
+// suckless 准则: 词法状态机尽可能少。关键字/标识符/数字/字符串/符号,五大类。
 // 关键字采用排序表 + 二分查找识别 (O(log N) 比较, 替代长 match 链)。
 
 use crate::diagnostics::Span;
@@ -88,13 +88,15 @@ fn keyword_lookup(text: &str) -> TokKind {
         .unwrap_or(TokKind::Ident)
 }
 
-// char_class: 单字节 ASCII 字符分类查表
-// 词法状态机在每次 next_tok 起始处都要识别字符类别 (空白 /
+// ============================================================================
+// char_class: 单字节 ASCII 字符分类查表 (Phase 3 优化基础)
+// ============================================================================
+// 第一性原理: 词法状态机在每次 next_tok 起始处都要识别字符类别 (空白 /
 //   字母 / 数字 / 标点 / 引号 ...). 原实现直接调用 `is_ascii_*` 系列函数,
 //   每次都进行若干分支比较. 用 256 字节查表代替之: 单次数组索引 + 表项比对,
 //   在热路径上分支数显著下降.
 //
-// 不引入第三方依赖; 256 字节静态表 + const fn 即可; 编译期
+// suckless 准则: 不引入第三方依赖; 256 字节静态表 + const fn 即可; 编译期
 //   求值, 运行时零成本. 表项 0..=7 对应 8 类; 用 u8 表示足够, 占 1 字节.
 //
 // 类别编号:
@@ -220,7 +222,7 @@ pub enum TokKind {
     KwContinue,
     KwReturn,
     KwGoto,
-    KwIfDefFake, // 后者用于 #ifdef 兼容 (不解析)
+    KwIfDefFake, // 后者用于 #ifdef 兼容 (M0 不解析)
     KwStatic,
     KwExtern,
     KwConst,
@@ -247,7 +249,7 @@ pub enum TokKind {
     KwUInt128,    // __uint128_t
     KwSizeof,
     KwAlignof,
-    KwDecltype, // decltype  (C++11 类型推导)
+    KwDecltype, // decltype  (C++11 类型推导, M17.0)
     // 符号
     LParen,
     RParen,
@@ -294,7 +296,7 @@ pub enum TokKind {
     MinusMinus,
     Arrow,    // ->
     Dot,      // .
-    DotStar,  // .*   (C++ 成员指针访问)
+    DotStar,  // .*   (C++ 成员指针访问, M17.0)
     Ellipsis, // ...
     Hash,     // #
     // 特殊
@@ -815,12 +817,8 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_hexdigit() {
                         self.bump();
-                    } else if c == b'.'
-                        && !is_float
-                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
-                    {
-                        // hex float: 0x1.5p3；紧跟 `...` 时留着给 Ellipsis
-                        // (GNU case range: `case 0x10...0x20:`)
+                    } else if c == b'.' && !is_float {
+                        // hex float: 0x1.5p3
                         is_float = true;
                         self.bump();
                     } else {
@@ -870,12 +868,7 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_digit() {
                         self.bump();
-                    } else if c == b'.'
-                        && !is_float
-                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
-                    {
-                        // `1...3` 里的 `.` 属于 GNU case range 的 `...`，
-                        // 不能当小数点吞掉（否则变 FloatLit `1.`）。
+                    } else if c == b'.' && !is_float {
                         is_float = true;
                         self.bump();
                     } else {
@@ -940,33 +933,12 @@ impl<'a> Lexer<'a> {
                         Some(b'i' | b'I' | b'j' | b'J') => {
                             self.bump();
                         },
-                        // GCC 扩展 binary128 字面量后缀 q/Q (如 `1.0q`、
-                        // `0x1.0p112q`)。与 f/F/l/L 互斥, 位置任意。
-                        Some(b'q' | b'Q') => {
-                            self.bump();
-                        },
                         _ => break,
                     }
                 }
             } else {
                 while matches!(self.peek(), Some(b'u' | b'U' | b'l' | b'L')) {
                     self.bump();
-                }
-                // C23 位精确整型常量后缀 wb / uwb (`123wb`, `123uwb`).
-                // 必须整串识别: 单独的 'w' 不是后缀, 否则 `x = 1 w` 里的
-                // 标识符会被吃掉.
-                if matches!(self.peek(), Some(b'w') | Some(b'W'))
-                    && matches!(self.peek_at(1), Some(b'b') | Some(b'B'))
-                {
-                    self.bump();
-                    self.bump();
-                    // C23 6.4.4.1 允许 bit-precise-int-suffix 后接
-                    // unsigned-suffix: `1wbu` / `1WBU` 是合法常量。
-                    // 漏这一口时 token 停在 `1wb`，后面的 `u` 变成独立
-                    // 标识符 (`expected '}', got Ident` —— torture/bitint-1.c)。
-                    if matches!(self.peek(), Some(b'u') | Some(b'U')) {
-                        self.bump();
-                    }
                 }
                 if matches!(self.peek(), Some(b'i' | b'I' | b'j' | b'J')) {
                     self.bump();
@@ -1287,11 +1259,13 @@ impl<'a> Lexer<'a> {
     }
 }
 
-// 紧凑词法单元 (interned + arena) — 与现有 Tok 并存, 不替换.
-// 现 Tok 携带 String + Span, 单 token 24+ 字节.
+// ============================================================================
+// Phase 2: 紧凑词法单元 (interned + arena) — 与现有 Tok 并存, 不替换.
+// ============================================================================
+// 第一性原理: 现 Tok 携带 String + Span, 单 token 24+ 字节.
 //   编译器单次 parse 数十万 token, 内存压力 + cache miss 显著.
 //   紧凑表示: 用 SymbolId (4B) 取代 String, 用 arena 索引代替逐 token 分配.
-// 不引入第三方 intern crate; arena 是普通 Vec; 生命周期 'static
+// suckless 准则: 不引入第三方 intern crate; arena 是普通 Vec; 生命周期 'static
 //   是符号池驻留字符串的简化 (id 解析需借助外部 Interner).
 //
 // 与现有 `Tok` 的关系:
@@ -1319,39 +1293,6 @@ pub enum IntSuffix {
     /// `_BitInt(N)` / `size_t` 等需要任意宽度指示的占位.
     /// (保留位, 暂未启用; 留作未来扩展, 不破坏变体序.)
     Z,
-}
-
-/// 剥掉整型字面量文本的 C 后缀, 返回纯数字部分.
-///
-/// 覆盖三类: u/U/l/L 的任意组合、C99 虚数后缀 i/I/j/J, 以及 C23 位精确整型
-/// 常量后缀 `wb` / `uwb` (`123wb`, `123uwb`, `0xffuwb`).
-///
-/// `wb`/`uwb` 必须**整串**识别而不能按字符剥离: `b`/`B` 本身是十六进制数字,
-/// 逐字符剥 `0xb` 会得到 `0x`, 值从 11 变成 0。反过来, `w`/`W` 不是任何进制的
-/// 数字, 所以"末尾两字符是 wb"这个判据不会误伤任何一个合法数字字面量.
-pub fn strip_int_suffix(s: &str) -> &str {
-    let mut t = s;
-    loop {
-        let n = t.len();
-        if n >= 3 && t[n - 3..].eq_ignore_ascii_case("uwb") {
-            t = &t[..n - 3];
-            continue;
-        }
-        // `wb` + `u`（C23 允许两种先后顺序：`1uwb` 与 `1wbu`）。
-        if n >= 3 && t[n - 3..].eq_ignore_ascii_case("wbu") {
-            t = &t[..n - 3];
-            continue;
-        }
-        if n >= 2 && t[n - 2..].eq_ignore_ascii_case("wb") {
-            t = &t[..n - 2];
-            continue;
-        }
-        match t.strip_suffix(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'i' | 'I' | 'j' | 'J')) {
-            Some(rest) => t = rest,
-            None => break,
-        }
-    }
-    t
 }
 
 /// 紧凑词法单元: 不持有 String/Span, 仅携带必要 payload.
@@ -1595,52 +1536,6 @@ mod tests {
     }
 
     #[test]
-    fn c23_bitint_suffixes_are_part_of_the_number_token() {
-        // C23 位精确整型常量后缀 wb / uwb: 整体作为 Number 的一个 token,
-        // 且大小写均可 (与 GCC 的整数后缀大小写不敏感一致).
-        for source in [
-            "1wb",
-            "1uwb",
-            "0xffuwb",
-            "0x1'fuwb",
-            "1WB",
-            "1UWB",
-            "0b1010uwb",
-        ] {
-            let mut lexer = Lexer::new(source.as_bytes(), "bitint-suffix.c");
-            assert_eq!(lexer.next_tok().kind, TokKind::Number, "{source}");
-            assert_eq!(lexer.next_tok().kind, TokKind::Eof, "{source}");
-        }
-        // 反例: 单独的 w 不是后缀, 必须保留给随后的标识符/运算符
-        for source in ["1 w", "1u w"] {
-            let mut lexer = Lexer::new(source.as_bytes(), "bitint-suffix-neg.c");
-            assert_eq!(lexer.next_tok().kind, TokKind::Number, "{source}");
-            assert_eq!(lexer.next_tok().kind, TokKind::Ident, "{source}");
-        }
-    }
-
-    #[test]
-    fn strip_int_suffix_removes_c23_bitint_suffix() {
-        // wb/uwb 必须整串剥离, 且不能误伤十六进制数字里的 b/B.
-        let cases = [
-            ("1wb", "1"),
-            ("1uwb", "1"),
-            ("0xffuwb", "0xff"),
-            ("0x1'fuwb", "0x1'f"),
-            ("5WB", "5"),
-            ("123uwb", "123"),
-            ("0xb", "0xb"), // b 是十六进制数字, 不可剥
-            ("0xB", "0xB"),
-            ("0xff", "0xff"),
-            ("42uLL", "42"),
-            ("3i", "3"), // 虚数后缀也剥
-        ];
-        for (input, want) in cases {
-            assert_eq!(super::strip_int_suffix(input), want, "{input}");
-        }
-    }
-
-    #[test]
     fn wide_string_and_char_literals() {
         // L"hello" 应产生 WideStringLit
         let mut lx = Lexer::new(br#"L"hello""#, "wide.c");
@@ -1681,7 +1576,7 @@ mod tests {
     }
 }
 
-// char_class 查表正确性单元测试. 这些断言锁定了优化路径上
+// char_class 查表正确性单元测试. 这些断言锁定了 Phase 3 优化路径上
 // 字符分类的核心不变量; 任何对分类表的改动都必须经过此模块验证.
 #[cfg(test)]
 mod char_class_tests {

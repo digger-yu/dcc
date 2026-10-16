@@ -1,6 +1,6 @@
 // src/ipa_sra.rs - IPA-SRA (Interprocedural Scalar Replacement of Aggregates)
 //
-// 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
+// 第一性原理: 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
 // 消除不必要的内存拷贝, 并为后续标量优化 (SROA / GVN / 内联) 创造机会。
 // 与 GCC -fipa-sra 行为一致: 仅作用于 static (内部链接) 函数, 保证
 // 不会修改跨 TU 的 ABI。
@@ -640,9 +640,6 @@ fn rewrite_function_params(
                         }),
                         span: param.span.clone(),
                         vla_dim: None,
-                        // 标量化后的新形参不沿用聚合原形的家：签名已经变了，原家的
-                        // 寄存器号与新参数的大小/位置无关。
-                        home: None,
                     });
                 }
             }
@@ -700,7 +697,6 @@ fn inject_scalar_locals(
         visibility: None,
         is_unused: false,
         register_name: None,
-        home: None,
         cleanup_fn: None,
         is_thread_local: false,
         no_sanitize: vec![],
@@ -1132,7 +1128,6 @@ mod tests {
                 }),
                 span: span_zero(),
                 vla_dim: None,
-                home: None,
             }],
             body: Some(Block {
                 items: vec![BlockItem::Stmt(Stmt::Return {
@@ -1241,7 +1236,6 @@ mod tests {
                 }),
                 span: span_zero(),
                 vla_dim: None,
-                home: None,
             }],
             body: Some(Block {
                 items: vec![BlockItem::Stmt(Stmt::Expr {
@@ -1350,7 +1344,6 @@ mod tests {
                 }),
                 span: span_zero(),
                 vla_dim: None,
-                home: None,
             }],
             body: Some(Block {
                 items: vec![BlockItem::Stmt(Stmt::Return {
@@ -1488,7 +1481,6 @@ mod tests {
                 }),
                 span: span_zero(),
                 vla_dim: None,
-                home: None,
             }],
             body: Some(Block {
                 items: vec![BlockItem::Stmt(Stmt::Return {

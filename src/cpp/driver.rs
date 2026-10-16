@@ -1,10 +1,10 @@
-//! C++ 编译驱动 (最小).
+//! C++ 编译驱动 (M7 最小).
 //!
 //! 流程: 读入 C++ 源 -> C 预处理器 (展开 #include) -> lex/parse ->
 //! lower 到 C 字符串 -> 写到临时 .c 文件 -> 调 dcc C 驱动编译.
 //!
-//! 限制: 阶段只支持 .cpp → .o 一次性编译, 不支持单独头文件.
-//! stdlib: 默认 include 路径加入 src/cpp/stdlib/headers,
+//! 限制: M7 阶段只支持 .cpp → .o 一次性编译, 不支持单独头文件.
+//! M11 stdlib: 默认 include 路径加入 src/cpp/stdlib/headers,
 //!   允许 `#include <string>` / `#include <vector>` 等直接被解析.
 
 use std::fs;
@@ -16,7 +16,7 @@ use crate::cpp::lower::Lower;
 use crate::cpp::parser::CppParser;
 use crate::cpp::CppError;
 
-/// stdlib 默认 include 路径 (含本 crate 的 stdlib/headers)
+/// M11 stdlib 默认 include 路径 (含本 crate 的 stdlib/headers)
 /// 搜索顺序: CWD 相对路径 → 二进制位置相对路径 (支持从任意目录运行 dcc)
 pub fn default_stdlib_include() -> Option<PathBuf> {
     // 1. CWD 相对 (开发时 cargo run / 测试)
@@ -44,7 +44,7 @@ pub fn default_stdlib_include() -> Option<PathBuf> {
 }
 
 /// 编译 C++ 源到 .o
-/// 该函数仅在 `--features legacy-strip-debug` 启用时才走
+/// Stage 10.4: 该函数仅在 `--features legacy-strip-debug` 启用时才走
 /// `strip_cpp_keywords` 的 legacy C 文本路径. 默认编译下, C++ 后端
 /// 直接走 native (sema → hir → lower_ir), 不再产生剥离后的 C 文本.
 /// `DCC_KEEP_TEMP` 行为保持不变.
@@ -61,7 +61,7 @@ pub fn compile_cpp(
     let bytes = src.as_bytes();
     let file = cpp_src.to_str().unwrap_or("input.cpp");
 
-    // stdlib: 先用 dcc C 预处理器展开 #include / #define / #ifndef
+    // M11 stdlib: 先用 dcc C 预处理器展开 #include / #define / #ifndef
     // 等预处理指令, 这样 dcc++ 的 parser 就可以处理已展开的源.
     // 始终把 stdlib headers 加到 include 路径, 允许 #include <string>.
     let mut all_includes: Vec<PathBuf> = include_paths.iter().map(PathBuf::from).collect();
@@ -87,7 +87,6 @@ pub fn compile_cpp(
         128,                                    /* macro_depth_limit */
         false,                                  /* trigraphs */
         false,                                  /* warn_undef */
-        false,                                  /* undef_builtins */
         0,                                      /* opt_level */
     );
     if !pp_out.diags.is_empty() {
@@ -104,7 +103,7 @@ pub fn compile_cpp(
     let decls = parser
         .parse_top_level()
         .map_err(|e| CppError::Diagnostics(vec![e.to_diag(file)]))?;
-    // constexpr 函数表必须随 AST 一起交接给降级器 —— 静态初始化器里的
+    // M54: constexpr 函数表必须随 AST 一起交接给降级器 —— 静态初始化器里的
     // constexpr 调用要在发射前折成字面量 (C 后端不接受静态初始化里的函数调用)。
     // 表里只有「能完整转换成解释器语句」的函数, 转换失败的本来就没登记。
     let mut lower = Lower::with_constexpr_fns(parser.into_constexpr_fns());

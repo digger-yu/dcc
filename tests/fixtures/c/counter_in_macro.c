@@ -1,4 +1,4 @@
-// __COUNTER__ 在宏体中也能递增 
+// __COUNTER__ 在宏体中也能递增 (M19)
 #define MAKE_VAR(name) int name = __COUNTER__
 int main(void) {
     MAKE_VAR(a);

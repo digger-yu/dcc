@@ -1,4 +1,4 @@
-// C23 __has_* 家族 + __STDC_ENDIAN_* 端到端 
+// C23 __has_* 家族 + __STDC_ENDIAN_* 端到端 (M26)
 #if !__has_include(<stdio.h>)
 #error "__has_include(<stdio.h>) should be true"
 #endif

@@ -1,4 +1,4 @@
-/* Verify kernel arch/x86/ inline asm instruction coverage.
+/* P0-5: Verify kernel arch/x86/ inline asm instruction coverage.
  * Each asm block uses instructions found in the Linux kernel's
  * arch/x86/ code.  Compile + run to ensure correct encoding.
  */

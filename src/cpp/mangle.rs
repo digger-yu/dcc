@@ -1,11 +1,11 @@
-//! Itanium C++ ABI 名字修饰 ( 扩展).
+//! Itanium C++ ABI 名字修饰 (M7 + M8 扩展).
 //!
-//! 实现 Itanium C++ ABI 5.1 中 必需的子集:
+//! 实现 Itanium C++ ABI 5.1 中 M7/M8 必需的子集:
 //!   - 类名 / 限定名 / 嵌套名
 //!   - 构造 (C1/C2/C3) / 析构 (D0/D1/D2)
 //!   - 运算符重载 (operator+/-/*/.../()/<</>>/==/...)
-//!   - 模板 (留作模板参数后缀)
-//!   - vtable / typeinfo (_ZTV / _ZTI)
+//!   - 模板 (M8: 留作模板参数后缀)
+//!   - vtable / typeinfo (M8: _ZTV / _ZTI)
 //!
 //! 修饰格式 (简化):
 //!   _ZN<name>E                   -- 嵌套名
@@ -20,13 +20,13 @@
 //!   Foo::bar()                 -> _ZN3Foo3barEv
 //!   Foo::Foo(int)              -> _ZN3FooC1Ei
 //!   Foo::~Foo()                -> _ZN3FooD1Ev
-//!   Foo::operator+(int)        -> _ZN3FooaddEi (简化为 add/sub/mul/..)
+//!   Foo::operator+(int)        -> _ZN3FooaddEi (M8 简化为 add/sub/mul/..)
 //!   vtable for Foo             -> _ZTV3Foo
 //!   typeinfo for Foo           -> _ZTI3Foo
 
 use crate::tokens::TokKind;
 
-/// 类型编码 (范围: 内置类型 + 类引用)
+/// 类型编码 (M7 范围: 内置类型 + 类引用)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MangleType {
     Void,
@@ -86,7 +86,7 @@ pub enum MangleType {
         args: Vec<MangleType>,
         member: String,
     },
-    /// 非类型模板实参 (`conditional<false, T, F>` 的 `false`,
+    /// M30.1: 非类型模板实参 (`conditional<false, T, F>` 的 `false`,
     /// `arr<int, 16>` 的 `16`). 编译期常量，不作为 C 类型出现;
     /// 参与实例 key / 偏特化匹配。Itanium 编码 `Li<val>E`.
     NonType(i64),
@@ -94,7 +94,7 @@ pub enum MangleType {
     /// 表示一组类型的 pack，用于 `std::tuple<int, double, char>` 等.
     /// Itanium 编码时作为多个连续参数处理.
     VariadicPack(Vec<MangleType>),
-    /// 模板模板参数 - 指向被传递的模板定义
+    /// G11: 模板模板参数 - 指向被传递的模板定义
     /// 用于 `template<typename T, template<typename> class Container> Adapter<T, Container>`
     /// 中的 `Container` 形参，实际传入时绑定到 `std::vector` 等模板符号
     TemplateParam(SymbolId),
@@ -161,7 +161,7 @@ pub enum NtOp {
     Sizeof,
 }
 
-/// 模板模板参数符号 ID - 引用一个模板名称
+/// G11: 模板模板参数符号 ID - 引用一个模板名称
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolId(pub String);
 
@@ -256,11 +256,11 @@ impl MangleType {
                 out.push_str(&format!("{}N{}E", n.len(), n));
             },
             Self::Ellipsis => out.push('z'),
-            // TemplateParam - encode as class-like reference
+            // G11: TemplateParam - encode as class-like reference
             Self::TemplateParam(sym) => {
                 out.push_str(&format!("{}N{}E", sym.0.len(), sym.0));
             },
-            // Auto / DecltypeAuto 由 lower 阶段解析, 不进入 mangle.
+            // M17.0: Auto / DecltypeAuto 由 lower 阶段解析, 不进入 mangle.
             // 显式抛错: 若某条路径未完成 auto 推导, 编译时报错而非输出错符号.
             Self::Auto => out.push_str("__auto_unresolved__"),
             Self::DecltypeAuto => out.push_str("__decltype_auto_unresolved__"),
@@ -281,7 +281,7 @@ impl MangleType {
                 out.push('E');
                 out.push_str(&format!("{}{}", member.len(), member));
             },
-            // 非类型实参编码成整数字面量 (Li1E / LiN3E),
+            // M30.1: 非类型实参编码成整数字面量 (Li1E / LiN3E),
             // 与 GCC `int_const` 形式的 Itanium 编码一致.
             Self::NonType(v) => {
                 if *v < 0 {
@@ -290,7 +290,7 @@ impl MangleType {
                     out.push_str(&format!("Li{}E", v));
                 }
             },
-            // 参数包展开 - 依次编码包内的每个类型
+            // G12: 参数包展开 - 依次编码包内的每个类型
             Self::VariadicPack(packed) => {
                 for ty in packed {
                     ty.encode(out);
@@ -308,13 +308,13 @@ impl MangleType {
         }
     }
 
-    /// 推断类型是否"待解析" (auto / decltype(auto) 在 lower 阶段解析)
+    /// 推断类型是否"待解析" (M17.0: auto / decltype(auto) 在 lower 阶段解析)
     pub fn is_unresolved(&self) -> bool {
         match self {
             Self::Auto | Self::DecltypeAuto => true,
-            // TemplateParam already bound to concrete template
+            // G11: TemplateParam already bound to concrete template
             Self::TemplateParam(_) => false,
-            // 参数包中的子类型也需要检查
+            // G12: 参数包中的子类型也需要检查
             Self::VariadicPack(packed) => packed.iter().any(|t| t.is_unresolved()),
             _ => false,
         }
@@ -423,7 +423,7 @@ pub fn mangle_global_function(name: &str, params: &[MangleType]) -> String {
 /// 全局变量 (命名空间作用域, 无类作用域) 修饰: _Z<name>
 ///
 /// Itanium ABI 里变量不参与重载, 因此 <unqualified-name> 之后不跟类型编码
-/// (只有静态数据成员才追加 <d-name> 之外的类型)。用它做模块导出
+/// (只有静态数据成员才追加 <d-name> 之外的类型)。M28.6 用它做模块导出
 /// 变量的发射符号名, 与同名全局函数 / 类成员区分。
 pub fn mangle_global_variable(name: &str) -> String {
     format!("_Z{}{}", name.len(), name)
@@ -489,7 +489,7 @@ pub enum Operator {
     CastTo(MangleType),
     // 特殊
     Comma,
-    // 分配 / 释放运算符 (类成员 operator new/delete)
+    // M26.1: 分配 / 释放运算符 (类成员 operator new/delete)
     New,
     Delete,
     NewArr,
@@ -543,7 +543,7 @@ impl Operator {
             Self::AddrOf => "ad",
             Self::Comma => "cm",
             Self::CastTo(_) => "cv",
-            // Itanium ABI operator new/delete 编码
+            // M26.1: Itanium ABI operator new/delete 编码
             Self::New => "nw",
             Self::Delete => "dl",
             Self::NewArr => "na",
@@ -598,7 +598,7 @@ impl Operator {
     }
 }
 
-/// 把 lexer 输出的 TokKind 直接映射到 Operator (stdlib).
+/// 把 lexer 输出的 TokKind 直接映射到 Operator (M11 stdlib).
 /// lexer 会把 `+=` 合并成 `PlusEq` 等, 因此按字符字面量匹配不可靠.
 /// 这里按 TokKind 一对一映射, 避免重复消费.
 pub fn from_tok_kind(kind: &TokKind) -> Option<Operator> {
@@ -734,7 +734,7 @@ pub fn mangle_ttt(name: &str) -> String {
 }
 
 /// 模板实例化: 在 nested name 末尾追加类型参数
-/// 例: std::vector<int>   ->   St6vectorIiSaIiEE (简化)
+/// 例: std::vector<int>   ->   St6vectorIiSaIiEE (M8 简化)
 pub fn mangle_template_args(prefix: &str, args: &[MangleType]) -> String {
     let mut out = String::new();
     out.push_str("_Z");
@@ -751,7 +751,7 @@ mod tests {
     use super::*;
     #[test]
     fn t_mangle_void_void() {
-        // 空参函数 = 编码为 `v` (void arg, no trailing E)
+        // M7: 空参函数 = 编码为 `v` (void arg, no trailing E)
         let n = NestedName::from_dotted(vec!["Foo".into(), "bar".into()]);
         let m = mangle_member_function(&n, &[], &MangleType::Void);
         assert_eq!(m, "_ZN3Foo3barEv");
@@ -786,7 +786,7 @@ mod tests {
             "_ZN3Foo3barEPi"
         );
     }
-    // operator new / new[] / delete / delete[] Itanium
+    // P2.4: operator new / new[] / delete / delete[] Itanium
     // 名称常量, lower 阶段以前硬编码 "_Znwm" / "_Znam" 等
     // 字符串, 现统一走 mangle.rs 命名常量以避免 typo.
     #[test]
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(mangle_global_function("foo", &[MangleType::Int, MangleType::Int]), "_Z3fooii");
     }
 
-    // 模板实例化 T<U> 编码 — 与 St6vectorIiSaIiEE 一致
+    // M18.1: 模板实例化 T<U> 编码 — 与 St6vectorIiSaIiEE 一致
     #[test]
     fn encode_template_int() {
         let t = MangleType::Template {

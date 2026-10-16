@@ -1,4 +1,4 @@
-/* multi-file compilation - helper module */
+/* M1.2: multi-file compilation - helper module */
 int global_counter = 0;
 
 int m1_2_add(int a, int b) {

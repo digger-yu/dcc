@@ -16,7 +16,7 @@ impl Riscv64Codegen {
         }
     }
 
-    // 计算 sp + off 的地址到指定 a 寄存器
+    // M7 修复: 计算 sp + off 的地址到指定 a 寄存器
     // 编码: add rd, sp, #off   (off >= 0)   => 0x0000_? ? ?B 形式 addi
     //       addi rd, sp, #off  (off 在 ±2048)
     // 限制: 偏移 12-bit 有符号; 越界需 auipc+addi 序列
@@ -88,7 +88,7 @@ impl Riscv64Codegen {
                 | ((off >> 11) & 1) << 7
                 | (1u32) << 12
                 | 0x63;
-            self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(bne));
+            self.emit(&bne.to_le_bytes());
         }
     }
 
@@ -108,7 +108,7 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn ecall(&mut self) {
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::ecall());
+        self.emit(&[0x73, 0x00, 0x00, 0x00]);
     }
 
     pub(crate) fn beqz_a0(&mut self, label: &str) {
@@ -134,7 +134,7 @@ impl Riscv64Codegen {
     }
 
     pub(crate) fn emit_jal_placeholder(&mut self, rd: u8) {
-        // JAL 范围占位, 后续 patch_jal 填充偏移
+        // M8: JAL 范围占位, 后续 patch_jal 填充偏移
         // JAL 偏移范围: ±1MiB (21-bit 有符号, bit 0 恒为 0)
         self.emit_jal(rd, 0);
     }
@@ -265,7 +265,7 @@ impl Riscv64Codegen {
         self.emit_jal_to("__stack_chk_fail");
     }
 
-    // RISC-V 指令编码
+    // ===== RISC-V 指令编码 =====
 
     pub(crate) fn emit_addi(&mut self, rd: u8, rs1: u8, imm: i32) {
         // 压缩指令自动选择: C.ADDI / C.LI / C.NOP
@@ -283,7 +283,7 @@ impl Riscv64Codegen {
         }
         let imm = imm as u32 & 0xfff;
         let insn = (imm << 20 | (rs1 as u32) << 15) | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// MV rd, rs — pseudo-instruction: ADDI rd, rs, 0
@@ -310,7 +310,7 @@ impl Riscv64Codegen {
         }
         let imm = (imm as u32 & 0xfffff) << 12;
         let insn = imm | (rd as u32) << 7 | 0x37;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_add(&mut self, rd: u8, rs1: u8, rs2: u8) {
@@ -326,21 +326,21 @@ impl Riscv64Codegen {
             return;
         }
         let insn = ((rs2 as u32) << 20 | (rs1 as u32) << 15) | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_sub(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = ((rs2 as u32) << 20 | (rs1 as u32) << 15) | (rd as u32) << 7 | 0x33 | 0x40000000;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_mul(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn =
             (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b0000001 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
-    // 整数除/取模 (RV64M 扩展)
+    // M7 修复: 整数除/取模 (RV64M 扩展)
     // div  : funct7=0000001, funct3=100 (有符号)
     // divu : funct7=0000001, funct3=101 (无符号)
     // rem  : funct7=0000001, funct3=110 (有符号)
@@ -355,7 +355,7 @@ impl Riscv64Codegen {
             | (rd as u32) << 7
             | 0x02000000
             | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_divu(&mut self, rd: u8, rs1: u8, rs2: u8) {
@@ -365,7 +365,7 @@ impl Riscv64Codegen {
             | (rd as u32) << 7
             | 0x02000000
             | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_rem(&mut self, rd: u8, rs1: u8, rs2: u8) {
@@ -375,7 +375,7 @@ impl Riscv64Codegen {
             | (rd as u32) << 7
             | 0x02000000
             | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_remu(&mut self, rd: u8, rs1: u8, rs2: u8) {
@@ -385,10 +385,10 @@ impl Riscv64Codegen {
             | (rd as u32) << 7
             | 0x02000000
             | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
-    // 移位指令 (RV64I 基础)
+    // M7 修复: 移位指令 (RV64I 基础)
     // sll : funct7=0000000, funct3=001 (逻辑左移)
     // srl : funct7=0000000, funct3=101 (逻辑右移)
     // sra : funct7=0100000, funct3=101 (算术右移)
@@ -396,12 +396,12 @@ impl Riscv64Codegen {
     // IR 的 Shr 暂视为无符号 (srl), 有符号另由 AST 端 cast 处理
     pub(crate) fn emit_sll(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b001 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_srl(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b101 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_sra(&mut self, rd: u8, rs1: u8, rs2: u8) {
@@ -411,28 +411,28 @@ impl Riscv64Codegen {
             | (rd as u32) << 7
             | 0x40000000
             | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_and(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b111 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_or(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b110 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_xor(&mut self, rd: u8, rs1: u8, rs2: u8) {
         let insn = (rs2 as u32) << 20 | (rs1 as u32) << 15 | 0b100 << 12 | (rd as u32) << 7 | 0x33;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     pub(crate) fn emit_xori(&mut self, rd: u8, rs1: u8, imm: i32) {
         let imm = imm as u32 & 0xfff;
         let insn = imm << 20 | (rs1 as u32) << 15 | 0b100 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// SRLI rd, rs1, shamt — 64-bit logical right shift immediate
@@ -443,7 +443,7 @@ impl Riscv64Codegen {
         let shamt = (shamt as u32) & 0x3f;
         // I-type: imm[5:0]=shamt, rs1, funct3=101, rd, opcode=0010011
         let insn = shamt << 20 | (rs1 as u32) << 15 | 0b101 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// SLLI rd, rs1, shamt — 64-bit logical left shift immediate
@@ -453,7 +453,7 @@ impl Riscv64Codegen {
         }
         let shamt = (shamt as u32) & 0x3f;
         let insn = shamt << 20 | (rs1 as u32) << 15 | 0b001 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// SRAI rd, rs1, shamt — 64-bit arithmetic right shift immediate
@@ -465,21 +465,21 @@ impl Riscv64Codegen {
         // I-type: imm[11:0] = 0100000|shamt[5:0], rs1, funct3=101, rd, opcode=0010011
         let insn =
             0x40000000 | shamt << 20 | (rs1 as u32) << 15 | 0b101 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// ANDI rd, rs1, imm — AND immediate (12-bit signed)
     pub(crate) fn emit_andi(&mut self, rd: u8, rs1: u8, imm: i32) {
         let imm = imm as u32 & 0xfff;
         let insn = imm << 20 | (rs1 as u32) << 15 | 0b111 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// ORI rd, rs1, imm — OR immediate (12-bit signed)
     pub(crate) fn emit_ori(&mut self, rd: u8, rs1: u8, imm: i32) {
         let imm = imm as u32 & 0xfff;
         let insn = imm << 20 | (rs1 as u32) << 15 | 0b110 << 12 | (rd as u32) << 7 | 0x13;
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// Load a 64-bit constant into a0 using AUIPC + LD from rodata.

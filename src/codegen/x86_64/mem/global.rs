@@ -23,14 +23,14 @@ pub fn eval_global_lvalue_offset(
             // &x - peel off one level
             eval_global_lvalue_offset(inner, globals_raw)
         },
-        Expr::Cast { e: inner, .. } => {
-            // Cast expressions like (T*)&expr: a pointer cast does not change
-            // the address of the pointee. Do NOT add elem_ty.size() -- that was
-            // confusing pointer *type* with pointer *arithmetic* (`p + 1`).
-            // Adding elem_ty.size() here corrupted static initializers like
-            // `(void*)&posixIoFinder` by storing `&posixIoFinder + 8`, landing
-            // inside the next static object.
-            eval_global_lvalue_offset(inner, globals_raw)
+        Expr::Cast { e: inner, ty, .. } => {
+            // Cast expressions like (T*)&expr
+            let base_off = eval_global_lvalue_offset(inner, globals_raw)?;
+            let offset_adjustment = match ty {
+                Type::Ptr(elem_ty) => elem_ty.size(),
+                _ => 1, // Pointer arithmetic by bytes
+            };
+            Some((base_off.0, base_off.1 + offset_adjustment as i64))
         },
         Expr::Index { arr, idx, .. } => {
             // Array indexing: arr[i]
@@ -153,20 +153,14 @@ pub fn encode_complex_parts_i(re: i128, im: i128, inner: &Type) -> Vec<u8> {
 }
 
 /// 单个浮点分量按目标类型编码为字节：
-/// - Float：4 字节 IEEE-754 binary32
-/// - Double：8 字节 IEEE-754 binary64
+/// - Float  ：4 字节 IEEE-754 binary32
+/// - Double ：8 字节 IEEE-754 binary64
 /// - LongDouble：16 字节对象 = 真 10 字节 80-bit + 6 字节 padding
 fn encode_float_component(c: FloatConst, inner: &Type) -> Vec<u8> {
     match inner {
         Type::Float => {
             // F32 精确；F64/LongDouble 在此显式降级到 f32。
             (c.as_f64() as f32).to_bits().to_le_bytes().to_vec()
-        },
-        // binary128: 位数组本身就是 16 字节小端内存镜像；跨精度先显式
-        // 转换（见 `FloatConst::coerce_to` 的精度边界说明）。
-        Type::Float128 => match c.coerce_to(&Type::Float128) {
-            FloatConst::Float128(bits) => bits.to_vec(),
-            _ => unreachable!(),
         },
         Type::LongDouble => match c {
             FloatConst::LongDouble(b) => {
@@ -199,18 +193,6 @@ pub fn encode_complex_parts_f(re: FloatConst, im: FloatConst, inner: &Type) -> V
 /// 整数域加/减，全程不经 f64 中转。
 fn combine_float_consts(l: FloatConst, r: FloatConst, subtract: bool, inner: &Type) -> FloatConst {
     match inner {
-        Type::Float128 => {
-            // 常量折叠的 binary128 加减：真 113 位尾数没有软件实现（
-            // `crate::float128` 只有转换），这里在 f64 域求值后回写
-            // binary128 —— 仅对可精确 f64 表示的子集无损，属于已知
-            // 精度边界（LongDouble 走真 80-bit，见下）。
-            let v = if subtract {
-                l.as_f64() - r.as_f64()
-            } else {
-                l.as_f64() + r.as_f64()
-            };
-            FloatConst::Float128(crate::float128::from_f64(v))
-        },
         Type::LongDouble => {
             let (la, lb) = match (l, r) {
                 (FloatConst::LongDouble(a), FloatConst::LongDouble(b)) => (a, b),
@@ -358,17 +340,6 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
     if is_float {
         match const_eval::eval_full(init, false).ok()? {
             const_eval::ConstValue::Float(f) => {
-                // binary128 目标: 16 字节 IEEE quad 位型（113 位尾数）。
-                // 必须与 long double 分开 —— `float_data_bytes` 的 size>=16
-                // 分支给出的是**真 80-bit x87** 编码, 那是 long double 的
-                // 对象表示, 与 binary128 的字节布局完全不同。
-                if matches!(ty, Type::Float128) {
-                    return Some(crate::codegen::x86_64::Codegen::float128_data_bytes(f, sz));
-                }
-                // 目标不是 binary128: 常量先转换到目标精度 —— binary128 的
-                // 16 字节位型写进 long double 槽（x87 80-bit）会被读成垃圾
-                // （`long double g = 1.0q;` 曾因此读回 0.0）。
-                let f = f.coerce_to(ty);
                 // 字节编码交给单一真源 `Codegen::float_data_bytes`。
                 // 旧写法在这里内联发“f64 位型 + 高 8 零”（注释还写着
                 // xmm0-double convention），而读侧在对象表示迁移后已统一
@@ -390,18 +361,6 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
                 }
             },
             const_eval::ConstValue::Int(v) => {
-                // 整型字面量初始化浮点字段: 按目标字段宽度正确编码.
-                // sz == 16 → long double (80-bit x87), 必须走 from_int 而非
-                // F64+zero-pad, 否则读侧 fld tbyte 会把 f64 位型当 80-bit
-                // 解析成 garbage long double (960215-1 / align-2 失败的根因).
-                if matches!(ty, Type::Float128) {
-                    // binary128 目标: 与 long double 同为 16 字节, 但对象表示
-                    // 不同, 只能靠**类型**区分（size 无法区分）。
-                    return Some(crate::codegen::x86_64::Codegen::float128_data_bytes(
-                        FloatConst::from_int(&Type::Float128, v),
-                        sz,
-                    ));
-                }
                 if sz == 32 {
                     // _Complex long double 实部源为整型：精确 RNE 转换 +
                     // LongDouble 精度零虚部。
@@ -415,12 +374,6 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
                         16,
                     ));
                     Some(b)
-                } else if sz == 16 {
-                    // long double 字段
-                    Some(crate::codegen::x86_64::Codegen::float_data_bytes(
-                        FloatConst::from_int(&Type::LongDouble, v),
-                        16,
-                    ))
                 } else {
                     Some(crate::codegen::x86_64::Codegen::float_data_bytes(
                         crate::ast::FloatConst::F64(crate::float80::i128_to_f64(v)),
@@ -431,21 +384,16 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
             _ => None,
         }
     } else {
-        const_eval::eval(init).ok().map(|value| {
-            // `_Bool` 静态初始化同样要归一化（C11 6.3.1.2p1）：直接取低字节
-            // 会把 `static _Bool g = 512;` 在 .data 里折成 0（objdump 实测为 0）。
-            if matches!(ty, Type::Bool) {
-                return vec![(value != 0) as u8];
-            }
-            value.to_le_bytes()[..sz].to_vec()
-        })
+        const_eval::eval(init)
+            .ok()
+            .map(|value| value.to_le_bytes()[..sz].to_vec())
     }
 }
 
 /// Generate bytes for complex constant initialization.
 pub fn complex_init_bytes(init: &Expr, inner: &Type) -> Option<Vec<u8>> {
     match inner {
-        Type::Float | Type::Double | Type::LongDouble | Type::Float128 => {
+        Type::Float | Type::Double | Type::LongDouble => {
             let (re, im) = complex_init_parts(init, inner)?;
             Some(encode_complex_parts_f(re, im, inner))
         },

@@ -1,11 +1,12 @@
 // src/link/lto_call_graph_stubs.rs
 /// Cross-TU Call Graph Infrastructure for LTO Optimization
 ///
-/// Placeholder implementation. Full implementation TBD.
+/// Placeholder implementation for PR-LTO-1. Full implementation TBD.
 ///
 /// References:
 /// - GCC IPA (Interprocedural Analysis) call graph implementation
-/// - LLVM IR level call graph
+/// - LLVM IR level call graph  
+/// - `docs/PHASE_5_EXTENSION_PLAN.md` §5A
 use crate::ir::Module;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -182,7 +183,7 @@ impl CallGraph {
     pub fn build_from_modules(modules: &[Module]) -> Self {
         let mut cg = Self::new();
 
-        // Create all function nodes
+        // Phase 1: Create all function nodes
         for module in modules {
             for func in &module.functions {
                 if !cg.nodes.contains_key(&func.name) {
@@ -196,7 +197,7 @@ impl CallGraph {
             }
         }
 
-        // Extract calls from all functions and record them
+        // Phase 2: Extract calls from all functions and record them
         // Simplified implementation - recursively traverse all statements/expressions
         for module in modules {
             for func in &module.functions {
@@ -204,7 +205,7 @@ impl CallGraph {
             }
         }
 
-        // Mark entry points
+        // Phase 3: Mark entry points
         if cg.nodes.contains_key("main") {
             cg.entry_points.insert("main".to_string());
         }
@@ -335,7 +336,7 @@ impl CallGraph {
         }
     }
 
-    /// Inline small, hot functions
+    /// Inline small, hot functions (PR-LTO-4)
     pub fn optimize_inlining(&mut self) -> Vec<String> {
         let mut inlined = Vec::new();
 

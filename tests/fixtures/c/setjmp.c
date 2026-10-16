@@ -1,5 +1,5 @@
 // tests/fixtures/setjmp_longjmp_x86_64.c
-// setjmp CFI 寄存器保存表
+// Section 11.5: setjmp CFI 寄存器保存表
 // 验证 dcc 编译的 setjmp/longjmp 调用在运行时能正确恢复
 // callee-saved 寄存器 (dcc 用 r13 当 frame pointer, 此处验证 r13
 // 被 longjmp 正确恢复后, 函数返回到正确的位置).

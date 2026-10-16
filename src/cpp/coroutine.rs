@@ -1,4 +1,4 @@
-//! 协程真状态机
+//! 协程真状态机 (M26)
 //!
 //! 职责: 把含 `co_await` / `co_yield` / `co_return` 的函数体降级为
 //! Duff's device 状态机 (switch + case 标签混排):
@@ -16,6 +16,7 @@
 //!     <fn>_coro_value = (<expr>);
 //!     return <fn>_coro_value;      // 挂起: 产出值给调用方
 //! case 1:                          // 恢复点: 下次调用从这里继续
+//!     ...
 //! }
 //! return 0;
 //! }

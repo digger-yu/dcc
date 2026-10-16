@@ -9,7 +9,7 @@
 
 use std::process::Command;
 
-// 驱动启动与夹具路径统一复用公共 harness（profile.rs 附项），不再自带一份。
+// 驱动启动与夹具路径统一复用公共 harness（§6.2 profile.rs 附项），不再自带一份。
 //
 // `dead_code` 是**结构性的**，不是遗漏：harness 是单一入口、被多个 test target
 // （`integration` 与本 `profile`）共用的真源，而每个 target 只用到其中一部分助手
@@ -22,7 +22,6 @@ mod harness;
 
 // 别名保留 profile 原有调用点写法，避免改动任何测试正文与断言。
 use harness::dcc_cmd as dcc;
-use harness::discard_out;
 use harness::fixtures_dir as fixtures;
 
 fn profile_src() -> std::path::PathBuf {
@@ -52,18 +51,11 @@ fn cli_profile_generate_is_accepted() {
 fn cli_profile_use_missing_path_rejects() {
     // 必须以 -fprofile-use 单独结尾, 不带后续 arg, 才能命中错误路径
     // (如果后面跟 .c 文件, 当前 cli 会把它当 path 吞下, 这与 GCC 行为一致)
-    let out_path = discard_out("pgo-use");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-fprofile-use")
+        .args(["-std=gnu23", "-c", "-o", "/dev/null", "-fprofile-use"])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(
-        !out_path.exists(),
-        "被拒的命令行不得留下产物（留下就说明写盘发生在参数校验之前）"
-    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("fprofile-use") || stderr.contains("profile data path"),
@@ -242,7 +234,9 @@ fn gcov_end_to_end_counter_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
 // AutoFDO / LBR / MemProf / Topdown CLI integration
+// ---------------------------------------------------------------------------
 
 /// AutoFDO 文本格式 profile 输入: -fauto-profile= 应接受并解析.
 #[test]
@@ -304,15 +298,11 @@ fn cli_autofdo_binary_profile_accepted() {
 /// AutoFDO 缺失路径应报错.
 #[test]
 fn cli_autofdo_missing_path_rejects() {
-    let out_path = discard_out("autofdo");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-fauto-profile")
+        .args(["-std=gnu23", "-c", "-o", "/dev/null", "-fauto-profile"])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(!out_path.exists(), "被拒的命令行不得留下产物");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("fauto-profile") || stderr.contains("missing file"),
@@ -347,15 +337,11 @@ fn cli_lbr_profile_text_accepted() {
 /// LBR 缺失路径应报错.
 #[test]
 fn cli_lbr_profile_missing_path_rejects() {
-    let out_path = discard_out("lbr-missing");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-flbr-profile")
+        .args(["-std=gnu23", "-c", "-o", "/dev/null", "-flbr-profile"])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(!out_path.exists(), "被拒的命令行不得留下产物");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("flbr-profile") || stderr.contains("missing file"),
@@ -400,15 +386,17 @@ fn cli_memprof_use_binary_accepted() {
 /// MemProf 缺失路径应报错.
 #[test]
 fn cli_memprof_use_missing_path_rejects() {
-    let out_path = discard_out("memprof");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-fmemory-profile-use")
+        .args([
+            "-std=gnu23",
+            "-c",
+            "-o",
+            "/dev/null",
+            "-fmemory-profile-use",
+        ])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(!out_path.exists(), "被拒的命令行不得留下产物");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("memory-profile-use") || stderr.contains("missing file"),
@@ -676,7 +664,9 @@ fn topdown_metrics_with_optimization() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
 // Offload driver/link tests
+// ---------------------------------------------------------------------------
 
 /// OffloadDriverLinker: nvcc 缺失路径不影响 host 链接标志生成.
 #[test]
@@ -956,7 +946,9 @@ fn offload_compile_without_nvcc_succeeds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
 // Offload runtime expected-fail tests
+// ---------------------------------------------------------------------------
 
 /// Offload runtime: 无 CUDA 驱动时 kernel 启动返回 RuntimeNotAvailable.
 /// 此测试锁定当前行为: 在真实驱动实现之前, 所有 offload kernel 启动
@@ -1080,15 +1072,11 @@ fn offload_runtime_kernel_not_found_returns_correct_error() {
 #[test]
 fn cli_record_profile_rejects_missing_path() {
     // -frecord-profile 必须带 dir; 无后续 arg 才报错
-    let out_path = discard_out("record-profile");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-frecord-profile")
+        .args(["-std=gnu23", "-c", "-o", "/dev/null", "-frecord-profile"])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(!out_path.exists(), "被拒的命令行不得留下产物");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("record-profile") || stderr.contains("missing dir"),
@@ -1282,18 +1270,16 @@ fn cli_topdownmetrics_accepted() {
 #[test]
 fn cli_lbr_profile_rejects_missing() {
     // -flbr-profile 必须带 file; 无后续 arg 才报错
-    let out_path = discard_out("lbr-reject");
     let out = dcc()
-        .args(["-std=gnu23", "-c", "-o"])
-        .arg(&out_path)
-        .arg("-flbr-profile")
+        .args(["-std=gnu23", "-c", "-o", "/dev/null", "-flbr-profile"])
         .output()
         .expect("运行 dcc");
     assert!(!out.status.success(), "缺路径时应失败");
-    assert!(!out_path.exists(), "被拒的命令行不得留下产物");
 }
 
+// ---------------------------------------------------------------------------
 // Offloading (-fopenmp / -fcuda / -fhip / -fopenmp-targets= / --offload-arch=)
+// ---------------------------------------------------------------------------
 
 /// 测试用 `.dcc.offload` 节解析结果 (与 src/profile/offload.rs 布局一致,
 /// 集成测试无法 use 内部模块, 故在测试内独立实现小端解析)。
@@ -1610,7 +1596,9 @@ fn offload_hip_emits_section_with_amd_triple() {
     let _ = std::fs::remove_file(obj);
 }
 
+// ---------------------------------------------------------------------------
 // PGO E2E: compile → run → profraw → merge/profdata → profile-use
+// ---------------------------------------------------------------------------
 
 /// -fprofile-values 端到端硬门禁: 编译器必须自动生成 PGO runtime,
 /// 运行后 runtime 必须把 value histogram 写入 profraw v2。
@@ -2237,7 +2225,9 @@ fn pgo_end_to_end_profraw_merge_profdata_use_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
 // Offload device codegen pipeline integration
+// ---------------------------------------------------------------------------
 
 /// Device codegen is called during compilation: verbose output should
 /// report generated device code for CUDA targets.

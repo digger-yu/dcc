@@ -47,16 +47,16 @@ static struct q3 g3;
 static struct q8 gg8;
 
 int main(void) {
-    /* 1. 局部目标 ← Call (32B, sret) */
+    /* --- 1. 局部目标 ← Call (32B, sret) --- */
     {
         struct q4 s;
         s = mk4(0);
         put4("local_call", s.a, s.b, s.c, s.d, 1, 2, 3, 4);
     }
-    /* 2. 全局目标 ← Call (staged: 无帧偏移, 必须物化后整块拷) */
+    /* --- 2. 全局目标 ← Call (staged: 无帧偏移, 必须物化后整块拷) --- */
     g4 = mk4(2);
     put4("global_call", g4.a, g4.b, g4.c, g4.d, 21, 22, 23, 24);
-    /* 3. 结构体成员目标 ← Call (运行时地址) */
+    /* --- 3. 结构体成员目标 ← Call (运行时地址) --- */
     {
         struct holder h;
         h.tail = -1;
@@ -64,21 +64,21 @@ int main(void) {
         put4("member_call", h.f.a, h.f.b, h.f.c, h.f.d, 31, 32, 33, 34);
         put4("member_tail", h.tail, h.f.a, 0, 0, -1, 31, 0, 0);
     }
-    /* 4. 数组元素目标 ← Call */
+    /* --- 4. 数组元素目标 ← Call --- */
     {
         struct q4 arr[3];
         arr[0].a = arr[0].b = arr[0].c = arr[0].d = -7;
         arr[2] = mk4(4);
         put4("elem_call", arr[2].a, arr[2].b, arr[2].c, arr[2].d, 41, 42, 43, 44);
         put4("elem_nbr", arr[0].a, arr[0].b, arr[0].c, arr[0].d, -7, -7, -7, -7);
-        /* 5. 聚合 lvalue → 聚合 lvalue (24B) */
+        /* --- 5. 聚合 lvalue → 聚合 lvalue (24B) --- */
         {
             struct q3 u;
             u = mk3(5);
             g3 = u;
             put4("agg_copy", g3.a, g3.b, g3.c, 0, 51, 52, 53, 0);
         }
-        /* 6. 指针解引用目标 ← Call */
+        /* --- 6. 指针解引用目标 ← Call --- */
         {
             struct q4 *p = &arr[1];
             *p = mk4(6);
@@ -86,25 +86,25 @@ int main(void) {
             /* 经元素指针写入后再从数组视角读出 */
             put4("deref_view", arr[1].a, arr[1].b, arr[1].c, arr[1].d, 61, 62, 63, 64);
         }
-        /* 7. 赋值链: `x = y = f()` 的值本身是聚合 */
+        /* --- 7. 赋值链: `x = y = f()` 的值本身是聚合 --- */
         {
             struct q4 a, b;
             a = b = mk4(7);
             put4("chain_a", a.a, a.b, a.c, a.d, 71, 72, 73, 74);
             put4("chain_b", b.a, b.b, b.c, b.d, 71, 72, 73, 74);
         }
-        /* 8. 64B 聚合 (8 quad) ← Call, 目标为全局 */
+        /* --- 8. 64B 聚合 (8 quad) ← Call, 目标为全局 --- */
         gg8 = mk8(8);
         put4("g64_lo", gg8.v[0], gg8.v[1], gg8.v[2], gg8.v[3], 800, 801, 802, 803);
         put4("g64_hi", gg8.v[4], gg8.v[5], gg8.v[6], gg8.v[7], 804, 805, 806, 807);
     }
-    /* 9. 16B 聚合走寄存器对返回 (不得被 >16B 路径改写而漏第二字) */
+    /* --- 9. 16B 聚合走寄存器对返回 (不得被 >16B 路径改写而漏第二字) --- */
     {
         struct q2 v;
         v = mk2(9);
         put4("q2_reg", v.a, v.b, v.c, 0, 91, 92, 93, 0);
     }
-    /* 10. 混合 ABI 类 (Integer/Sse/Integer) 24B ← Call */
+    /* --- 10. 混合 ABI 类 (Integer/Sse/Integer) 24B ← Call --- */
     {
         struct mix m;
         m = mkm(1);
@@ -112,7 +112,7 @@ int main(void) {
         g3 = mk3(0);
         put4("g24", g3.a, g3.b, g3.c, 0, 1, 2, 3, 0);
     }
-    /* 11. 复合字面量 → 运行时地址目标 */
+    /* --- 11. 复合字面量 → 运行时地址目标 --- */
     {
         struct holder h2;
         h2.f = (struct q4){111, 112, 113, 114};

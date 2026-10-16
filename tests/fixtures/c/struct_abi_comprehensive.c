@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stddef.h>
 
-// 8 字节 SSE 结构体
+// --- 8 字节 SSE 结构体 ---
 struct S1d { double x; };
 
 double get_1d(struct S1d s) { return s.x; }
@@ -17,7 +17,7 @@ struct S1d make_1d(double v) {
     struct S1d s; s.x = v; return s;
 }
 
-// 16 字节 SSE 结构体
+// --- 16 字节 SSE 结构体 ---
 struct S2d { double x; double y; };
 
 double sum_2d(struct S2d s) { return s.x + s.y; }
@@ -26,12 +26,12 @@ struct S2d make_2d(double a, double b) {
     struct S2d s; s.x = a; s.y = b; return s;
 }
 
-// 16 字节整数结构体
+// --- 16 字节整数结构体 ---
 struct S2l { long a; long b; };
 
 long sum_2l(struct S2l s) { return s.a + s.b; }
 
-// 24 字节结构体 (stack_t 布局)
+// --- 24 字节结构体 (stack_t 布局) ---
 struct stack_like {
     void *ss_sp;
     int ss_flags;
@@ -45,7 +45,7 @@ void check_stack(struct stack_like s) {
     printf("PASS: check_stack\n");
 }
 
-// 混合参数: 结构体 + 标量
+// --- 混合参数: 结构体 + 标量 ---
 double mix_call(struct S1d s, double extra) {
     return s.x + extra;
 }

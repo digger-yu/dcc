@@ -49,11 +49,11 @@ impl Codegen {
                 // xmm0 当中转寄存器, 循环结束时它留的是**最后一个** eightbyte
                 // (`_Complex double` 即虚部), 而溢出区的 `rep movsb` 根本不经过
                 // xmm0 —— 故必须从内存对显式重载实部。`_Complex long double`
-                // 分量只经内存对/x87 交付, 无此要求 (见 `gen_complex_part`)。
+                // 的分量只经内存对/x87 交付, 无此要求 (见 `gen_complex_part`)。
                 if let Some(inner) = cplx_inner {
                     if matches!(inner, Type::Float | Type::Double) {
                         let pfx = if matches!(inner, Type::Float) { 0xF3u8 } else { 0xF2u8 };
-                        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], slot);
+                        self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x10], slot);
                     }
                 }
                 self.emit_lea_r13(0, slot); // rax = 槽地址

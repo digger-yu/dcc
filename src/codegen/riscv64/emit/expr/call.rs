@@ -6,7 +6,7 @@ use crate::ir::{ExprKind, ExprLiteral, TypedExpr, ValueType};
 
 impl Riscv64Codegen {
     pub(crate) fn gen_call(&mut self, expr: &TypedExpr) {
-        // 识别 __builtin_va_start / __builtin_va_end / __builtin_va_copy
+        // M25: 识别 __builtin_va_start / __builtin_va_end / __builtin_va_copy
         // 内置函数, 不生成实际 jal 调用.
         let callee = match expr.children[0].kind {
             ExprKind::Local(ref n) => n.clone(),
@@ -99,20 +99,9 @@ impl Riscv64Codegen {
             self.li_a0(value);
             return;
         }
-        // __builtin_object_size(ptr, type): parser 已折叠成常量；IR 兜底按
-        // `type & 2` 给出未知值 —— mode 0/1 → (size_t)-1，mode 2/3 → 0。
-        // 极性必须与 x86_64 / aarch64 / const_eval 一致。
+        // __builtin_object_size(ptr, type): 未知时返回 (size_t)-1
         if callee == "__builtin_object_size" || callee == "__builtin_dynamic_object_size" {
-            let mode = args
-                .get(1)
-                .and_then(|a| a.literal.as_ref())
-                .and_then(|l| match l {
-                    ExprLiteral::Int(v) => Some(*v),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let unknown = crate::const_eval::object_size_unknown(mode);
-            self.li_reg(10, unknown as i32);
+            self.li_a0(-1);
             return;
         }
         // __builtin_mul_loop: 非标准, 返回 0
@@ -176,7 +165,7 @@ impl Riscv64Codegen {
             return;
         }
 
-        // 聚合类型返回 > 16 字节, 走 sret (隐藏 a0 = sret slot)
+        // M7 修复: 聚合类型返回 > 16 字节, 走 sret (隐藏 a0 = sret slot)
         // 限制: 仅 caller 分配 <sret> local, callee 写到 [a0]
         let mut sret_reg_idx = 0usize;
         let needs_sret = is_aggregate(&expr.ty) && aggregate_size(&expr.ty).is_some_and(|s| s > 16);
@@ -188,7 +177,7 @@ impl Riscv64Codegen {
             sret_reg_idx = 1;
         }
 
-        // 聚合类型参数 by-ref; > 8 args 走栈 (varargs 基础)
+        // M7 修复: 聚合类型参数 by-ref; > 8 args 走栈 (varargs 基础)
         // 编码: add aN, sp, #off   (RV64I 形式: addi + 大常量走 mv + addi)
         //       sw t0, off(sp)     => S-type, imm[11:5]|rs2|rs1|010|imm[4:0]|0100011
         // 限制: 偏移 12-bit 对齐, 否则需 auipc 序列
@@ -205,7 +194,7 @@ impl Riscv64Codegen {
                 let target_reg = (10 + sret_reg_idx + i) as u8;
                 self.li_reg(target_reg, 0);
             } else if sret_reg_idx + i >= 8 {
-                // varargs: 溢出的实参压栈 (最小)
+                // varargs: 溢出的实参压栈 (M7 最小)
                 self.gen_expr(arg);
                 if let ValueType::Float { bits } = &arg.ty {
                     if *bits <= 32 {

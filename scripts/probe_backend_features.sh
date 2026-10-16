@@ -1,7 +1,7 @@
 #!/bin/bash
 # scripts/probe_backend_features.sh - 后端能力**行为**探针
 #
-# 能力矩阵的唯一 truth 是「产物里到底有什么」，不是文档、也不是
+# 第一性原理：能力矩阵的唯一 truth 是「产物里到底有什么」，不是文档、也不是
 # features.rs 里的手工声明。本脚本把三者钉在一起：
 #     dcc 实测产物  ==  docs/backend_feature_matrix.md  ==  FeatureSet::*() 声明
 #
@@ -85,7 +85,9 @@ cleanup() { [ "$KEEP_WORK" = 1 ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 [ "$KEEP_WORK" = 1 ] && echo "workdir=$WORK" >&2
 
+# ---------------------------------------------------------------------------
 # 1. 架构清单：从 src/cli.rs 单一来源推导，不再抄第二份表
+# ---------------------------------------------------------------------------
 # Arch::ALL 是枚举全集，Arch::has_backend() 是开关，二者都在 cli.rs。
 # 以前脚本自己写死一份 triple 表，新增后端时探针不会覆盖它却仍然 exit 0。
 arch_all_variants() {
@@ -134,17 +136,19 @@ ENABLED_COUNT=$(echo $ENABLED_LIST | wc -w)
 REG_SOME_COUNT=$(awk '
     /pub fn backend_for\(/ { inf = 1 }
     inf && /^}/ { exit }
-    inf && /Some\(/ { n++ }
+    inf && /=> Some\(/ { n++ }
     END { print n + 0 }
-' src/codegen/shared/registry.rs)
+' src/codegen/registry.rs)
 if [ "$ENABLED_COUNT" != "$REG_SOME_COUNT" ]; then
     die2 "cli.rs 推导的已注册架构数 ($ENABLED_COUNT) != registry.rs backend_for 的 Some() 分支数 ($REG_SOME_COUNT)"
 fi
 
+# ---------------------------------------------------------------------------
 # 2. 声明侧：FeatureSet 构造函数 -> 特性 token；arch -> 用了哪个构造函数
+# ---------------------------------------------------------------------------
 # token 规范化: Feature::X -> X ; InlineAsm(AsmLevel::Full) -> InlineAsm:Full ;
 #               Dwarf(4) -> Dwarf:4
-FEATURES_RS="src/codegen/shared/features.rs"
+FEATURES_RS="src/codegen/features.rs"
 parse_feature_tokens() {
     # 先剥掉 `Feature::` 之前的前缀（riscv64_cross 里是 `fs.features.push(Feature::…`）。
     sed -e 's/.*Feature::/Feature::/' \
@@ -206,12 +210,12 @@ done < <(cut -f1 "$CTOR_TABLE" | sort -u)
 ctor_of_variant() {
     local v="$1" src toks
     case "$v" in
-        X86_64)  src="src/codegen/x86_64/backend.rs" ;;
-        AArch64) src="src/codegen/aarch64/backend.rs" ;;
-        RiscV64) src="src/codegen/riscv64/backend.rs" ;;
-        Arm)     src="src/codegen/arm/backend.rs" ;;
-        Mips)    src="src/codegen/mips/baseline_mips.rs" ;;
-        Mips64)  src="src/codegen/mips/mips64.rs" ;;
+        X86_64)  src="src/codegen/x86_64/backend.rs src/codegen/x86_64.rs" ;;
+        AArch64) src="src/codegen/aarch64/backend.rs src/codegen/aarch64.rs" ;;
+        RiscV64) src="src/codegen/riscv64.rs" ;;
+        Arm)     src="src/codegen/arm.rs" ;;
+        Mips)    src="src/codegen/mips.rs" ;;
+        Mips64)  src="src/codegen/mips64.rs" ;;
         *)       src="" ;;
     esac
     for s in $src; do
@@ -225,15 +229,11 @@ ctor_of_variant() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
 # 3. 探针判据
+# ---------------------------------------------------------------------------
 # 每条: 特性 token | fixture | 额外 flags | 判据种类 | 判据参数 | 证据级别
 # 证据级别: artifact / accept / none
-# 注意: 本 heredoc 只能是**纯数据**, 不得写 `#` 注释行 —— SPEC_ROWS /
-# FEATURE_ORDER / LEVEL_OF 都用 `awk 'NF'` 统计, 会把注释行算进去, 而跑探针
-# 循环用 `grep -v '^#'` 排除注释, 两者不一致会让格数断言失败、生成表被污染。
-# GasTextOutput 判据走 `--asm-fallback=gas`: 后端把整 TU 渲染成真 GAS 文本再喂
-# `<triple>-as` 汇出 .o; 缺该能力时 dcc 直接 E0312, 有该能力且交叉 as 就位才得
-# YES. 因此 matrix job 必须装齐对应交叉 binutils, 否则缺 as = 门禁空跑 = 假绿。
 SPEC="$WORK/spec.tsv"
 cat >"$SPEC" <<'SPECEOF'
 CoreArith|core_arith.c|-c|text_nonempty|-|accept
@@ -258,7 +258,6 @@ BoundsCheck|bounds_basic.c|-fbounds-check|text_nonempty|-|accept
 Trapv|trapv_basic.c|-ftrapv|und_sym|__dcc_trapv_overflow|artifact
 ObjectFormat:Elf|core_arith.c|-c|elf_rel|-|artifact
 ObjectFormat:Coff|core_arith.c|-c|coff|-|artifact
-GasTextOutput|core_arith.c|--asm-fallback=gas|text_nonempty|-|artifact
 Dwarf:4|core_call.c|-g|all_sections|.debug_info,.debug_line,.debug_abbrev|artifact
 ParallelCodegen||-|abstain|-|none
 RiscVBorrowedRegs||-|abstain|-|none
@@ -406,7 +405,9 @@ is_unverifiable_variant() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
 # 4. 跑探针
+# ---------------------------------------------------------------------------
 RESULTS="$WORK/results.tsv"   # variant | feature | verdict | evidence
 : >"$RESULTS"
 while IFS='|' read -r feat fixture flags kind arg level; do
@@ -539,7 +540,9 @@ case "$OUTPUT_FMT" in
   none) ;; # --check 专用: 只要退出码与 stderr 上的 FAIL/WARN, 不污染 stdout
 esac
 
+# ---------------------------------------------------------------------------
 # 5. --check：三方一致（实测 == 文档 == FeatureSet 声明）
+# ---------------------------------------------------------------------------
 # STATUS         : 矩阵说谎（文档漂移 / 言过其实）-> exit 1
 # CONTAINER_FAIL : 存在容器不可解析的后端产物（已单独立型的已知缺陷）-> exit 3
 # 两者分开是因为 CI 对它们的处理语义不同：前者必须当场修后者，后者是红得有原因、

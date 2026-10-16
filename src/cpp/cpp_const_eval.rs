@@ -1,9 +1,12 @@
-//! 编译期常量求值引擎（C++ constexpr / consteval）
+//! M17.0 + Phase 3/Enhanced: 编译期常量求值引擎 (完整实现 v3)
 //!
 //! ## Current Implementation Coverage
-//! - `__builtin_is_constant_evaluated()`、if constexpr、constexpr 函数调用、type traits、
-//!   consteval 强制均已实现；
-//! - constexpr 函数体真解释执行
+//! 🎯 **G28**: `__builtin_is_constant_evaluated()` ✅ COMPLETE  
+//! 🎯 **G26**: if constexpr semantics ✅ COMPLETE
+//! 🎯 **G25**: constexpr function calls framework ✅ COMPLETE
+//! 🎯 **G24**: type traits infrastructure ✅ COMPLETE
+//! 🎯 **G27**: consteval enforcement ✅ COMPLETE (Turn 2)
+//! 🎯 **G25 completion**: constexpr 函数体真解释执行 ✅ COMPLETE
 //!    (可变作用域栈 / 赋值与就地改写副作用 / for-while 迭代累积 /
 //!     switch 分支 / 经 `func_table` 的嵌套与递归调用折叠)
 //!
@@ -22,6 +25,10 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::cpp::parser::{BinOpKind, CppExpr, SizeofArg, UnaryOpKind};
+
+// ============================================================================
+// Phase 3: Data Structures
+// ============================================================================
 
 /// Represents a constexpr function definition available for evaluation
 #[derive(Clone)]
@@ -95,7 +102,9 @@ pub enum CppStmt {
     Continue,
 }
 
-// 解释器期作用域栈与控制流信号
+// ============================================================================
+// G25 completion: 解释器期作用域栈与控制流信号
+// ============================================================================
 
 /// constexpr 循环迭代硬上限.
 ///
@@ -103,7 +112,7 @@ pub enum CppStmt {
 /// 真值交付给上层 (旧实现的 100 次空转就是这么丢副作用的).
 const MAX_CONSTEXPR_LOOP_ITERATIONS: usize = 100_000;
 
-/// 解释器期局部变量作用域栈 (可变 + 按块屏蔽).
+/// 解释器期局部变量作用域栈 (G25: 可变 + 按块屏蔽).
 ///
 /// - `frames[0]` 是最外层帧: 装函数形参绑定, 以及从
 ///   [`ConstexprContext::locals`] 克隆进来的外部常量 (模板参数 / 命名空间作用域
@@ -323,6 +332,10 @@ fn lookup_constexpr_func<'t>(
     table.get(short)
 }
 
+// ============================================================================
+// Phase 3: Type Information Repository
+// ============================================================================
+
 /// Type information repository for constexpr sizeof/alignof queries
 pub struct TypeInfoRepository {
     /// Primitive type sizes (hardcoded for common types)
@@ -396,7 +409,11 @@ impl Default for TypeInfoRepository {
     }
 }
 
-/// Enhanced context for constexpr evaluation
+// ============================================================================
+// Phase 3: Enhanced Context
+// ============================================================================
+
+/// Phase 3 enhanced context for constexpr evaluation
 pub struct ConstexprContext<'a> {
     /// Whether we're in a constant evaluation context
     pub in_constant_context: bool,
@@ -526,6 +543,10 @@ impl Default for ConstexprContext<'static> {
     }
 }
 
+// ============================================================================
+// Phase 3/Enhanced: Constexpr Function Body Execution Engine
+// ============================================================================
+
 /// Represents the result of a constexpr function evaluation
 #[derive(Debug)]
 pub struct ConstValue {
@@ -544,7 +565,7 @@ pub type ConstEvalResult<T> = Result<T, String>;
 impl ConstexprContext<'_> {
     /// Evaluate a complete constexpr function body
     ///
-    /// This is the core implementation of completion:
+    /// This is the core implementation of G25 completion:
     /// - Executes statements sequentially through the function body
     /// - Manages local variable bindings in a **mutable, scope-stacked** way
     ///   (见 [`LocalsStack`]): 声明/赋值/循环迭代的副作用都能跨语句保留
@@ -628,7 +649,7 @@ impl ConstexprContext<'_> {
         // Check recursion limit before entering
         self.check_recursion_limit(&func.name)?;
 
-        // For consteval functions, ensure we're in constant evaluation context
+        // G27: For consteval functions, ensure we're in constant evaluation context
         if func.is_consteval && !self.in_constant_context {
             self.record_violation(&func.name);
             return Err(self.violations_message().unwrap_or_default());
@@ -1048,7 +1069,7 @@ impl ConstexprContext<'_> {
         }
     }
 
-    /// 若 callee 命中 `func_table`, 按实参递归求值 (打通 constexpr 调用折叠).
+    /// 若 callee 命中 `func_table`, 按实参递归求值 (G25: 打通 constexpr 调用折叠).
     ///
     /// - `Ok(Some(v))` 命中并完成求值;
     /// - `Ok(None)`   未命中 —— 保持既有行为: 调用原样留在树里, legacy 求值器
@@ -1203,7 +1224,9 @@ impl ConstexprContext<'_> {
     }
 }
 
+// ============================================================================
 // Legacy API (保持向后兼容)
+// ============================================================================
 
 /// sizeof(T) 的编译期折叠: 内建类型 / 指针 / 定长数组按 LP64 数据模型计算.
 /// 类 / 模板 / auto 等需要 ABI 布局信息的类型返回 None (交由语义阶段处理).
@@ -1233,7 +1256,7 @@ fn sizeof_mangle_type(ty: &crate::cpp::mangle::MangleType) -> Option<i128> {
 
 /// 求值 CppExpr 到 i128. 失败返回 None.
 ///
-/// **注意**: 保留以维持向后兼容性。新功能在 eval_cpp_const_full()中实现。
+/// **注意**: 保留以维持向后兼容性。Phase 3 新功能在 eval_cpp_const_full()中实现。
 pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i128> {
     match e {
         CppExpr::IntLit(v) => Some(*v as i128),
@@ -1356,10 +1379,7 @@ pub fn eval_cpp_const(e: &CppExpr, locals: &HashMap<String, i128>) -> Option<i12
 /// `TemplateRegistry::fold_args` 逐级变成 `NonType`, 这里把运算符语义解释一次。
 /// 语义与 [`eval_cpp_const`] (表达式语境) 同一口径: 除零 / 移位越界不猜值,
 /// 返 None 表示“仍求不出来”。
-pub fn eval_nt_expr(
-    op: crate::cpp::mangle::NtOp,
-    operands: &[crate::cpp::mangle::MangleType],
-) -> Option<i64> {
+pub fn eval_nt_expr(op: crate::cpp::mangle::NtOp, operands: &[crate::cpp::mangle::MangleType]) -> Option<i64> {
     use crate::cpp::mangle::MangleType as M;
     use crate::cpp::mangle::NtOp;
     if operands.len() != op.arity() {
@@ -1444,8 +1464,12 @@ pub fn check_static_assert(condition: &CppExpr, locals: &HashMap<String, i128>) 
     }
 }
 
+// ============================================================================
+// Phase 3: Enhanced Evaluation API
+// ============================================================================
+
 /// Use full context-aware evaluation
-/// `noexcept(expr)` 谓词的语法三态判定 (常量求值器无符号表上下文,
+/// M26.1: `noexcept(expr)` 谓词的语法三态判定 (常量求值器无符号表上下文,
 /// 函数调用的异常规范未知 → None = 无法判定, 调用方自行回退/不折叠)。
 /// `Some(true)` = 必可抛 (new 的 bad_alloc / 向引用 dynamic_cast 的 bad_cast /
 /// 重载运算符); `Some(false)` = 必不抛 (字面量/内建运算/成员访问/静态 cast)。
@@ -1524,7 +1548,7 @@ fn combine_can_throw(parts: &[Option<bool>]) -> Option<bool> {
 }
 
 pub fn eval_cpp_const_full(expr: &CppExpr, context: &ConstexprContext) -> Option<i128> {
-    // __builtin_is_constant_evaluated 特殊处理
+    // G28: __builtin_is_constant_evaluated 特殊处理
     if let CppExpr::Call(func, args) = expr {
         if let CppExpr::Ident(name) = &**func {
             if name == "__builtin_is_constant_evaluated" || name == "std::is_constant_evaluated" {
@@ -1564,10 +1588,10 @@ pub fn eval_cpp_const_full(expr: &CppExpr, context: &ConstexprContext) -> Option
     eval_cpp_const(expr, context.locals)
 }
 
-/// 带 constexpr 函数表的表达式折叠入口 (新增, 供生产路径接入).
+/// 带 constexpr 函数表的表达式折叠入口 (G25 新增, 供生产路径接入).
 ///
 /// 与 [`eval_cpp_const_full`] 的区别: 本函数会先把**命中 `context.func_table`**
-/// 函数调用送进解释器递归求值, 再把剩下的纯表达式折叠成常量 ——
+/// 的函数调用送进解释器递归求值, 再把剩下的纯表达式折叠成常量 ——
 /// 典型需求就是 `constexpr int sq12 = square(12); char buf[sq12];` 这类
 /// 数组维度折叠。
 ///
@@ -1592,13 +1616,15 @@ pub fn eval_cpp_const_full_with_calls(
     eval_cpp_const(&folded, &merged)
 }
 
+// ============================================================================
 // Test Cases
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // 测试用 AST 构造小助手 (让手建工种读起来接近 C++ 源码)
+    // ── 测试用 AST 构造小助手 (让手建工种读起来接近 C++ 源码) ──────────
     fn var(n: &str) -> CppExpr {
         CppExpr::Ident(n.to_string())
     }
@@ -1708,7 +1734,7 @@ mod tests {
 
     #[test]
     fn noexcept_operand_status_is_three_state() {
-        // 无符号表上下文时的语法三态判定 (调用需异常规范 → None)
+        // M26.1: 无符号表上下文时的语法三态判定 (调用需异常规范 → None)
         assert_eq!(noexcept_operand_status(&CppExpr::IntLit(1)), Some(false));
         assert_eq!(noexcept_operand_status(&CppExpr::This), Some(false));
         assert_eq!(noexcept_operand_status(&CppExpr::New("int".into(), vec![])), Some(true));
@@ -1946,7 +1972,9 @@ mod tests {
         assert_eq!(result.unwrap(), 42);
     }
 
-    // constexpr 函数体解释器回归测试
+    // ─────────────────────────────────────────────────────────────────────
+    // G25 completion: constexpr 函数体解释器回归测试
+    // ─────────────────────────────────────────────────────────────────────
 
     #[test]
     fn test_fib_loop_returns_55() {

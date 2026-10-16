@@ -1,8 +1,9 @@
 # DCC 测试夹具（fixtures）目录约定
 
-> 本文是 `tests/fixtures/` 下**目录 = 语言/角色**、命名与引用完整性规则的**唯一真源**；
-> `scripts/check_fixtures.sh` 逐条实现的就是本文的判据。
-> 如何跑、如何加测试见 [`tests/README.md`](../README.md)。
+> 本文是 `tests/fixtures/` 下**目录 = 语言/角色**、命名与引用完整性规则的就近细则。
+> 上位契约：[`docs/tests_quality_system_plan.md`](../../docs/tests_quality_system_plan.md) §7（下称**方案 §7**）。
+> 如何跑、如何加测试见 [`tests/README.md`](../README.md)。本文与方案**单向从属**：
+> 规则语义以方案 §7 为准，本文负责落到"该放哪个目录、叫什么名、怎么算被引用"。
 
 ---
 
@@ -11,25 +12,25 @@
 | 目录 | 放什么 | 禁止 |
 |------|--------|------|
 | `c/` | 通用 C 正例 | `.cpp`、asm 专用件、零引用死件、`m\d+_` 前缀 |
-| `asm/` | `asm_*.c/h` 与 asm 专用头（asm 夹具**只**住这里；`asm_*` 前缀只管 **`asm/` 顶层散件**，带名字的子目录算工具级语料，如 `asm/parity/`） | 非 asm 的语言测试 |
+| `asm/` | `asm_*.c/h` 与 asm 专用头（asm 夹具**只**住这里） | 非 asm 的语言测试 |
 | `cpp/` | `.cpp` C++ 正例 | `.c` |
 | `errors/` | `eNNNN.c` + `eNNNN.stderr.snap`（含 `wNNNN` 警告码）；实测还存在变体形态：带限定后缀的 `eNNNN_<feature>.c`、汇编件 `e0102.s`、C++ 件 `w0501_cpp.cpp`，以及按用例名配对的无编号件 `bad.c` / `diagnostic_format.stderr.snap`（快照与源文件同名配对） | 正例功能测试 |
 | `opt/` | 优化 pass 样例 | 散落进 `c/` |
 | `c_xfail/` | 已知预期失败 | 被当成正例引用 |
-| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | C++ Itanium ABI 的 GCC 差分夹具，按**目录名**被 `tests/cpp_abi_gcc_cross_check.rs` 动态发现 | 在 `.rs` 里逐个硬编码**夹具文件**清单（主题组名仍需登记，见 第 3 节） |
+| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | C++ Itanium ABI 的 GCC 差分夹具，按**目录名**被 `tests/cpp_abi_gcc_cross_check.rs` 动态发现 | 在 `.rs` 里逐个硬编码**夹具文件**清单（主题组名仍需登记，见 §3） |
 | `gcc_tools/` | libiberty 探测组合（`config.h`/`gstdint.h`/`libdecnumber_combined.c`/`test_decbasic.c`） | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本（`io_delay.o`、`fair.o`、`clz_ctz.o`） | 源码 |
-| `probe/` | 后端能力探针（由 `scripts/probe_backend_features.sh` 消费，结果对应 [`docs/backend_feature_matrix.md`](../../docs/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
+| `probe/` | 后端能力探针（归 [`docs/backend_refactor_plan.md`](../../docs/backend_refactor_plan.md)） | 本体系的语言/行为面主题化改动 |
 | `_archive/` | 无测试引用的历史件 | **任何 `include_str!` / `.join()` / `Path` 引用** |
 
 三条边界说明：
 
 - **asm 夹具的位置**：`asm_*.c/h` 一律 `fixtures/asm/asm_*`，`fixtures/c/` 内不存在也不得再出现 asm 专用件。
 - **`c/` 下的同族二级子目录**：仅用于"一族多 TU / 批量同题"夹具（实测：`c/va_arg/`、`c/va_arg_mix/`、
-  `c/va_arg_xfail/`）。它不是新的角色目录，不享受白名单豁免，同样受 第 3 节 引用完整性约束；
+  `c/va_arg_xfail/`）。它不是新的角色目录，不享受白名单豁免，同样受 §3 引用完整性约束；
   预期失败角色的夹具终态应落 `c_xfail/`。
-- **新增角色目录 = 改契约**：先在本文 第 1 节 增行，再建目录；未登记的目录既过不了 第 2 节 的
-  目录-扩展名一致检查，也过不了 第 4 节 的白名单规则。
+- **新增角色目录 = 改契约**：先在方案 §7.1 增行，再建目录；未登记的目录既过不了 §2 的
+  目录-扩展名一致检查，也过不了 §4 的白名单规则。
 
 ---
 
@@ -40,7 +41,7 @@
 ```
 
 - 合法示例：`asm_avx.c`（在 `asm/`）、`attr_alias_var.c`、`builtin_trap.c`、`generic_ptr.c`
-- **禁止新增** `m\d+_` 前缀（存量改名记录见 第 6 节）、禁止 `test_` 前缀（存量已清零，`c/`+`cpp/` 实测 0 件）
+- **禁止新增** `m\d+_` 前缀（存量改名记录见 §6）、禁止 `test_` 前缀（存量已清零，`c/`+`cpp/` 实测 0 件）
 - `e\d{4}` / `w\d{4}` 由 `errors/` **独占**，其它目录不得使用该形态
 - `cpp_abi_` 前缀仅出现在 `cpp_abi_<主题>/` 目录族
 
@@ -60,7 +61,7 @@
 
 扫描面（`check_fixtures.sh` 与 `gen_coverage_index.sh` 共用同一定义）：
 `tests/*.rs`、`tests/integration/*.rs`、`tests/common/*.rs`、`scripts/*.sh`、
-`.github/workflows/*.yml`。
+`.github/workflows/*.yml`、`examples/`。
 
 `cpp_abi_*/` 目录族的语义是**整目录被 `check_group()` 引用**：夹具文件清单不在 `.rs` 里维护
 （`fixtures_in(group)` 仍按目录列举 `*.cpp`）。但**主题组本身必须登记**：新增 `cpp_abi_<主题>/`
@@ -77,12 +78,11 @@
 
 | 目录 | 豁免理由 |
 |------|----------|
-| `corpus/` | 二进制样本，按 第 3 节 规则 4 整目录豁免 |
+| `corpus/` | 二进制样本，按 §3 规则 4 整目录豁免 |
 | `gcc_tools/` | libiberty 探测组合，由 `scripts/*.sh` 与 GCC 源树用例消费 |
-| `asm/parity/` | 汇编对拍语料：`scripts/check_asm_text_parity.sh` **整目录枚举**它（`CORPUS` 默认值），磁盘上逐个 `.c` 不出现在任何字面量里 —— 与 `gcc_tools/` 同一条理由。此前未登记，代价是 Tier 0（`make test`）长期挂着 30 条 `UNREFERENCED` + 30 条 `DIR-MISMATCH` 的假红（exit=1），把下一个真问题埋进噪声里；现已登记并记录于此 |
 | `probe/` | 后端探针，归 backend 案，不由本体系索引 |
 | `errors/` | `eNNNN.c`/`wNNNN.c` + `*.stderr.snap` 的路径由 `tests/errors.rs` 的 `ErrorCase{name, fixture_ext}` **动态拼接**，逐个文件不出现在字面量中；动态名匹配（Pattern-D）已把它们标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报 |
-| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具族，由 `tests/cpp_abi_gcc_cross_check.rs` 按**目录名**动态发现（`cpp_abi_groups_are_all_covered`），等价于「整目录被 `check_group()` 引用」（见 第 3 节）；豁免途径是 `is_whitelisted()` 的 `cpp_abi_*` 前缀匹配 |
+| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具族，由 `tests/cpp_abi_gcc_cross_check.rs` 按**目录名**动态发现（`cpp_abi_groups_are_all_covered`），等价于「整目录被 `check_group()` 引用」（见 §3）；豁免途径是 `is_whitelisted()` 的 `cpp_abi_*` 前缀匹配 |
 
 **白名单变更必须在本文留原因**（一行即可：目录 + 谁消费 + 为什么），无记录的白名单视为违规。
 
@@ -123,7 +123,7 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 | `m27_trap_test.c` | `builtin_trap.c` | `m27_unreachable_test.c` | `builtin_unreachable.c` |
 
 - 三个 `*_call.c` 后缀用于避开已存在的 `attr_deprecated.c`；其余新名均已核对无同名冲突。
-- 改名后按 第 5 节 的再判定：16 件新名中 **15 件现住 `c/`**，`builtin_lowlevel_simple.c` 已作为「与
+- 改名后按 §5 的再判定：16 件新名中 **15 件现住 `c/`**，`builtin_lowlevel_simple.c` 已作为「与
   `builtin_lowlevel.c` 语义重复」进 `_archive/c/`，所以在 `c/` 里按新名 `builtin_lowlevel_simple.c`
   找不到它是正常的（历史件仍在 `_archive/c/`，禁止引用）。
 - 规则从此生效：**新增 `m\d+_` 前缀 = `FORBIDDEN-NAME` 硬失败**（相对 `git ls-tree HEAD` 的增量判定）。
@@ -139,13 +139,13 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 - 壳 `tests/integration.rs` 不含任何夹具引用（它只有 `use` + `#[path] mod harness` + `include!` 列表）。
 - **禁止**子文件写裸 `fixtures/...`（`include_str!` 按当前文件位置解析，会指向 `tests/integration/fixtures/`）。
 - 运行时拼出来的路径继续用 `env!("CARGO_MANIFEST_DIR")`，**不得**改成相对路径（它与文件位置无关）。
-- 冒烟语料在 `tests/fixtures/smoke/`，从 `tests/integration/*.rs` 用 `include_str!` 引用时写作 `../../fixtures/smoke/...`。
+- `examples/` 从 `tests/integration/*.rs` 引用时同样加一层：`../../examples/...`。
 
 ---
 
 ## 8. 新增一条夹具的最小清单
 
-1. 按 第 1 节 选定**角色目录**，按 第 2 节 命名（`<domain>_<feature>[_<qualifier>]`，无 `m\d+_` / `test_` 前缀）
+1. 按 §1 选定**角色目录**，按 §2 命名（`<domain>_<feature>[_<qualifier>]`，无 `m\d+_` / `test_` 前缀）
 2. 在对应主题子文件里用 `include_str!("../fixtures/…")`（或 `.join()`）挂上引用，并写 `#[test]`
 3. `bash scripts/check_fixtures.sh` 绿（五类标签：`MISSING` / `UNREFERENCED` /
    `FORBIDDEN-ARCHIVE-REF` / `FORBIDDEN-NAME` / `DIR-MISMATCH` 全部为空）

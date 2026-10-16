@@ -4,7 +4,7 @@
 use crate::codegen::riscv64::codegen::Riscv64Codegen;
 
 impl Riscv64Codegen {
-    // 原子操作辅助指令
+    // ===== 原子操作辅助指令 =====
 
     /// AMOSWAP - 原子交换
     pub(crate) fn emit_amoswap(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
@@ -22,7 +22,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// AMOADD - 原子加
@@ -41,7 +41,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// AMOAND - 原子与
@@ -60,7 +60,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// AMOOR - 原子或
@@ -79,7 +79,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// AMOXOR - 原子异或
@@ -98,7 +98,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// LR (Load Reserved) - 原子加载
@@ -115,7 +115,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// SC (Store Conditional) - 条件存储
@@ -134,7 +134,7 @@ impl Riscv64Codegen {
                 | ((rd as u32 & 0x1f) << 7)
             },
         };
-        self.emit_insn(&crate::codegen::riscv64::insn::Insn::raw(insn));
+        self.emit(&insn.to_le_bytes());
     }
 
     /// 按尺寸加载 (用于原子操作)
@@ -167,5 +167,7 @@ impl Riscv64Codegen {
         self.emit_bne(rs, 0, label);
     }
 
+    // ========================================================================
     // TLS 访问序列 (Local Exec)
+    // ========================================================================
 }

@@ -1,4 +1,4 @@
-/* struct layout - bitfields, alignment, padding */
+/* M2.2: struct layout - bitfields, alignment, padding */
 #include <stdio.h>
 #include <stddef.h>
 

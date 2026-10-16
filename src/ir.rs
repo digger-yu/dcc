@@ -21,13 +21,6 @@ pub enum ValueType {
     Float {
         bits: u16,
     },
-    /// IEEE binary128 (`__float128` / `_Float128`)：113 位尾数 + 15 位指数。
-    ///
-    /// 为什么不复用 `Float { bits: 128 }`：x86-64 上 `long double` 是 x87
-    /// 扩展精度（80 位有效数，16 字节槽里只有前 10 字节有效），而 binary128 是
-    /// 严格的 IEEE 128 位格式、走 xmm0 16 字节通道。两者位型与调用约定都不同，
-    /// 塌缩成同一个 `bits: 128` 会让后端无法区分值通道，故单独成变体。
-    Float128,
     Pointer(Box<ValueType>),
     Array(Box<ValueType>, Option<usize>),
     Aggregate {
@@ -64,7 +57,7 @@ pub enum ExprKind {
     Index,
     Member(String),
     Call,
-    /// `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
+    /// M25: `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
     /// 需特殊处理 (走寄存器保存区, 跟普通 Call 区别开).
     /// `ap` 保留 ap 变量名便于 codegen 查 var_map.
     /// `arg_ty` 保留要读取的类型信息, 便于 codegen 层类型分派.
@@ -117,16 +110,6 @@ pub struct Function {
     pub params: Vec<ValueType>,
     pub body: Vec<TypedStmt>,
     pub span: Span,
-}
-
-impl Function {
-    /// Get the function type for this Function.
-    pub fn unknown_ty(&self) -> ValueType {
-        ValueType::Function {
-            ret: Box::new(self.return_type.clone()),
-            params: self.params.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -447,7 +430,6 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
         ast::Type::Float => ValueType::Float { bits: 32 },
         ast::Type::Double => ValueType::Float { bits: 64 },
         ast::Type::LongDouble => ValueType::Float { bits: 128 },
-        ast::Type::Float128 => ValueType::Float128,
         ast::Type::Fract => ValueType::Integer {
             bits: 32,
             signed: true,
@@ -515,26 +497,6 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
 /// Returns `Err(errors)` only when there are actual `Severity::Error`
 /// diagnostics that prevent further compilation.
 pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diagnostic>> {
-    let (functions, globals, type_defs, warnings) = lower_ir(&source)?;
-    Ok((
-        Module {
-            functions,
-            globals,
-            type_defs,
-            type_info_cache: Vec::new(),
-            source,
-        },
-        warnings,
-    ))
-}
-
-/// 只读地从 AST 生成 IR 分量；`lower` 与 `resync` 共用。
-///
-/// 之所以单独拆出，是为了让 `resync` 能借 `Module::source` 重新 lower，
-/// 而不必先 `Program::clone()` 整棵树。
-pub(crate) type LoweredIr = (Vec<Function>, Vec<Global>, Vec<ast::Decl>, Vec<Diagnostic>);
-
-fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     // Pre-scan type definitions for Type::Named resolution
     let mut type_map: HashMap<String, Type> = HashMap::new();
     for decl in &source.decls {
@@ -585,7 +547,7 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
         }
     }
     // 预分析 static local 变量, 用于 IR 层名字解析
-    let sl_map = crate::static_locals::analyze_static_locals(source);
+    let sl_map = crate::static_locals::analyze_static_locals(&source);
     let mut cx = Lowering {
         diagnostics: Vec::new(),
         type_defs: type_map,
@@ -620,11 +582,6 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
             Decl::Var(v) => {
                 if let Some(init) = &v.init {
                     if !is_static_initializer(init) {
-                        // 排障：E1006 的 span 只指变量名，而内核的
-                        // `static struct … x = { … }` 动辄几百项，靠肉眼二分太贵。
-                        if std::env::var_os("DCC_STATIC_INIT_TRACE").is_some() {
-                            trace_static_init(init, &v.name.name, 0);
-                        }
                         cx.diagnostics.push(Diagnostic::err(
                             "E1006",
                             format!("global initializer for '{}' is not a supported constant expression", v.name.name),
@@ -683,7 +640,16 @@ fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
         }
     }
     if errors.is_empty() {
-        Ok((functions, globals, type_defs, warnings))
+        Ok((
+            Module {
+                functions,
+                globals,
+                type_defs,
+                type_info_cache: Vec::new(),
+                source,
+            },
+            warnings,
+        ))
     } else {
         // Include warnings alongside fatal errors so the user sees them.
         errors.extend(warnings);
@@ -739,19 +705,10 @@ pub fn validate(module: &Module) -> Result<(), Vec<Diagnostic>> {
 
 /// opt 改写 AST 后，从 `Module::source` 重新 lower 函数/全局 IR 图。
 pub fn resync(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
-    // 默认借 source 重新 lower，避免整棵 Program 深拷。
-    // DCC_RESYNC_CLONE=1 保留旧的 clone 路径作为回退。
-    let cloned;
-    let source: &ast::Program = if std::env::var_os("DCC_RESYNC_CLONE").is_some() {
-        cloned = module.source().clone();
-        &cloned
-    } else {
-        module.source()
-    };
-    let (functions, globals, type_defs, _warnings) = lower_ir(source)?;
-    module.functions = functions;
-    module.globals = globals;
-    module.type_defs = type_defs;
+    let (fresh, _warnings) = lower(module.source().clone())?;
+    module.functions = fresh.functions;
+    module.globals = fresh.globals;
+    module.type_defs = fresh.type_defs;
     module.type_info_cache = Vec::new(); // invalidate cache
     Ok(())
 }
@@ -809,10 +766,6 @@ const VECTOR_BINOPS: &[BinOp] = &[
 const VECTOR_UNOPS: &[UnOp] = &[UnOp::Neg, UnOp::Plus, UnOp::BitNot, UnOp::Not];
 
 /// 与 codegen 复数路径一致的二元运算符集合。
-///
-/// `AndAnd`/`OrOr` 在列：C11 6.5.13p1 / 6.5.14p1 允许任何**标量**作逻辑
-/// 操作数，复数也是标量。真值判据由 `emit_truth_flags` 的 `Type::Complex`
-/// 那支给（实/虚部同为零才算假），不经过任何复数算术。
 const COMPLEX_BINOPS: &[BinOp] = &[
     BinOp::Add,
     BinOp::Sub,
@@ -820,15 +773,13 @@ const COMPLEX_BINOPS: &[BinOp] = &[
     BinOp::Div,
     BinOp::EqEq,
     BinOp::Ne,
-    BinOp::AndAnd,
-    BinOp::OrOr,
 ];
 
 /// 与 codegen 复数路径一致的一元运算符集合。
 const COMPLEX_UNOPS: &[UnOp] = &[UnOp::Neg, UnOp::Plus, UnOp::BitNot, UnOp::Not];
 
 fn is_float_ty(ty: &ValueType) -> bool {
-    matches!(ty, ValueType::Float { .. } | ValueType::Float128)
+    matches!(ty, ValueType::Float { .. })
 }
 
 fn is_vector_ty(ty: &ValueType) -> bool {
@@ -860,22 +811,18 @@ fn is_supported_float_cast(from: &ValueType, to: &ValueType) -> bool {
         return true;
     }
     // 浮点到复数的隐式转换
-    if is_float_ty(from) && is_complex_ty(to) {
+    if matches!(from, ValueType::Float { .. }) && is_complex_ty(to) {
         return true;
     }
     // 复数到浮点的转换 (取实部)
-    if is_complex_ty(from) && is_float_ty(to) {
+    if is_complex_ty(from) && matches!(to, ValueType::Float { .. }) {
         return true;
     }
-    // binary128 与 float/double/整数之间的转换全部由 libgcc TFmode 承担，
-    // 与 float/double 的那一族同权（`is_float_ty` 已含 `Float128`）。
     matches!(
         (from, to),
-        (
-            ValueType::Float { .. } | ValueType::Float128,
-            ValueType::Float { .. } | ValueType::Float128
-        ) | (ValueType::Float { .. } | ValueType::Float128, ValueType::Integer { .. })
-            | (ValueType::Integer { .. }, ValueType::Float { .. } | ValueType::Float128)
+        (ValueType::Float { .. }, ValueType::Float { .. })
+            | (ValueType::Float { .. }, ValueType::Integer { .. })
+            | (ValueType::Integer { .. }, ValueType::Float { .. })
     )
 }
 
@@ -883,7 +830,6 @@ pub fn value_type_size(ty: &ValueType) -> usize {
     match ty {
         ValueType::Void => 0,
         ValueType::Integer { bits, .. } | ValueType::Float { bits } => (*bits as usize) / 8,
-        ValueType::Float128 => 16,
         ValueType::Pointer(_) | ValueType::Function { .. } => 8,
         ValueType::Array(inner, Some(n)) | ValueType::Vector(inner, n) => {
             value_type_size(inner) * *n
@@ -1157,21 +1103,24 @@ struct Lowering {
     current_func: Option<String>,
 }
 
+// ============================================================================
 // IMPLEMENTATIONS FOR VALUE TYPES
+// ============================================================================
 
 impl ValueType {
     /// Compute the size in bytes of this type.
     pub fn size(&self) -> usize {
-        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 0,
             Self::Integer { bits, .. } => (*bits as usize).div_ceil(8),
             Self::Float { bits } => (*bits as usize).div_ceil(8),
-            Self::Float128 => 16,
-            Self::Pointer(_pointee) => dm.ptr as usize,
+            Self::Pointer(_pointee) => {
+                // On all supported targets, pointers are 8 bytes (64-bit)
+                std::mem::size_of::<usize>()
+            },
             Self::Array(elem, count) => elem.size().saturating_mul(count.unwrap_or(0)),
             Self::Aggregate { size, .. } => *size,
-            Self::Function { .. } => dm.ptr as usize, // Function pointer
+            Self::Function { .. } => std::mem::size_of::<usize>(), // Function pointer
             Self::Vector(elem, len) => elem.size().saturating_mul(*len),
             Self::Complex(inner) => inner.size().saturating_mul(2),
             Self::Imaginary(inner) => inner.size(),
@@ -1180,18 +1129,16 @@ impl ValueType {
 
     /// Get alignment requirement in bytes.
     pub fn align(&self) -> usize {
-        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 1,
             Self::Integer { bits, .. } | Self::Float { bits } => {
                 let bytes = (*bits as usize).div_ceil(8);
                 bytes.min(8)
             },
-            Self::Float128 => 16,
-            Self::Pointer(_) => dm.ptr as usize,
+            Self::Pointer(_) => 8,
             Self::Array(elem, _) => elem.align(),
             Self::Aggregate { .. } => 1,
-            Self::Function { .. } => dm.ptr as usize,
+            Self::Function { .. } => 8,
             Self::Vector(elem, _) => elem.align(),
             Self::Complex(inner) => inner.align(),
             Self::Imaginary(inner) => inner.align(),
@@ -1271,7 +1218,9 @@ impl ValueType {
     }
 }
 
+// ============================================================================
 // IMPLEMENTATION FOR TYPED EXPR
+// ============================================================================
 
 impl TypedExpr {
     /// Get byte representation size.
@@ -1295,7 +1244,9 @@ impl TypedExpr {
     }
 }
 
+// ============================================================================
 // IMPLEMENTATION FOR EXPR LITERAL
+// ============================================================================
 
 impl ExprLiteral {
     /// Convert to i128 value.
@@ -1384,7 +1335,6 @@ impl Lowering {
             Type::Float => ValueType::Float { bits: 32 },
             Type::Double => ValueType::Float { bits: 64 },
             Type::LongDouble => ValueType::Float { bits: 128 },
-            Type::Float128 => ValueType::Float128,
             Type::Ptr(inner) => ValueType::Pointer(Box::new(self.lower_type(&inner.base, span))),
             Type::Array(inner, size) => ValueType::Array(
                 Box::new(self.lower_type(&inner.base, span)),
@@ -1526,9 +1476,7 @@ impl Lowering {
             Stmt::Block { b, span } => {
                 (Vec::new(), b.items.iter().filter_map(|i| self.lower_item(i)).collect(), span)
             },
-            Stmt::Switch {
-                expr, cases, span, ..
-            } => (
+            Stmt::Switch { expr, cases, span } => (
                 vec![self.lower_expr(expr)],
                 cases
                     .iter()
@@ -1775,7 +1723,6 @@ impl Lowering {
                     vec![self.lower_expr(ap)],
                 )
             },
-            Expr::VaArgPack { .. } => (ExprKind::ControlFlow, Vec::new()),
             Expr::SizeofTy { ty: ref sty, .. } => {
                 literal = Some(ExprLiteral::Int(sty.size() as i128));
                 (ExprKind::SizeAlignOffset, Vec::new())
@@ -1833,11 +1780,6 @@ fn is_addr_target_ok(e: &Expr) -> bool {
         Expr::Ident { .. } | Expr::String { .. } => true,
         Expr::Index { arr, idx, .. } => is_addr_target_ok(arr) && const_eval::eval(idx).is_ok(),
         Expr::Member { expr, .. } => is_addr_of_member_ok(expr),
-        // C11 6.5.3.2p3: `&*E` ≡ `E`。内核 `sysrq_key_table[]` 的元素是
-        // `&(*(const struct sysrq_key_op *)((void *)0))`（配置关闭时的占位），
-        // 合法性与 `E` 自身一致。const_eval 已能折叠时走不到这里，
-        // 保留此臂让 `&*<地址常量链>` 与 `<地址常量链>` 同判定。
-        Expr::Deref { e, .. } => is_static_initializer(e),
         Expr::CompoundLit { inits, .. } => inits.iter().all(|item| match item {
             InitItem::Expr(e) => is_static_initializer(e),
             InitItem::Designated { value, .. } => is_static_initializer(value),
@@ -1850,11 +1792,6 @@ fn is_static_initializer(expr: &Expr) -> bool {
     if const_eval::eval(expr).is_ok() {
         return true;
     }
-    // 浮点常量表达式 (如 __builtin_nan("") / __builtin_inf()) 折叠为
-    // ConstValue::Float, 也是合法的静态初始化器。
-    if matches!(const_eval::eval_full(expr, false), Ok(const_eval::ConstValue::Float(_))) {
-        return true;
-    }
     // 地址常量 (ConstValue::Addr): 指针算术/成员偏移折叠成功即为
     // 链接期可重定位常量 (C11 6.6p9), 如 &((arr + 1)->field)
     if matches!(const_eval::eval_full(expr, false), Ok(const_eval::ConstValue::Addr { .. })) {
@@ -1865,12 +1802,7 @@ fn is_static_initializer(expr: &Expr) -> bool {
         | Expr::Float { .. }
         | Expr::Char { .. }
         | Expr::String { .. }
-        | Expr::LabelAddr { .. }
-        // 复数常量字面量 (`1.0 + 2.0i` / `__builtin_complex` 的脱糖产物):
-        // 两个分量都是编译期 FloatConst, `gen_global_init_list` 会按目标
-        // 内型走 `complex_init_bytes` 逐分量编码 (gcc-dg torture/floatn-complex.h)。
-        | Expr::ComplexLit { .. }
-        | Expr::ComplexIntLit { .. } => true,
+        | Expr::LabelAddr { .. } => true,
         Expr::Ident { .. } => true,
         Expr::SizeofTy { .. }
         | Expr::SizeofExpr { .. }
@@ -1941,48 +1873,6 @@ fn is_static_initializer(expr: &Expr) -> bool {
     }
 }
 
-/// 排障用：把聚合初始化器里**不满足 `is_static_initializer` 的项**打印出来
-/// （`DCC_STATIC_INIT_TRACE=1`）。E1006 的 span 只指变量名，而内核的
-/// `static struct … x = { … }` 动辄几百项，靠肉眼二分太贵。
-fn trace_static_init(e: &Expr, path: &str, depth: usize) {
-    if depth > 6 || is_static_initializer(e) {
-        return;
-    }
-    let brief = |x: &Expr| {
-        let s = format!("{x:?}");
-        if s.chars().count() > 160 {
-            s.chars().take(160).collect::<String>() + "…"
-        } else {
-            s
-        }
-    };
-    match e {
-        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
-            for (i, item) in inits.iter().enumerate() {
-                match item {
-                    InitItem::Expr(x) => {
-                        if !is_static_initializer(x) {
-                            eprintln!("[static-init] {} [{}] = {}", path, i, brief(x));
-                            trace_static_init(x, &format!("{} [{}]", path, i), depth + 1);
-                        }
-                    },
-                    InitItem::Designated { designator, value } => {
-                        if !is_static_initializer(value) {
-                            eprintln!("[static-init] {} {:?} = {}", path, designator, brief(value));
-                            trace_static_init(
-                                value,
-                                &format!("{} {:?}", path, designator),
-                                depth + 1,
-                            );
-                        }
-                    },
-                }
-            }
-        },
-        _ => eprintln!("[static-init] {} = {}", path, brief(e)),
-    }
-}
-
 /// 嵌套 `&ident.field...` 中基址是标识符的简单形式是链接期常量。
 /// 例如 `&init_uts_ns.ns_unified_node` 或 `&a.b.c.d`。
 /// 也接受 `(&x)->field` (等价 `x.field`) 与 `&(x.field)` 形式。
@@ -1999,13 +1889,6 @@ fn is_addr_of_member_ok(e: &Expr) -> bool {
                 Expr::Member { expr, .. } => is_addr_of_member_ok(expr),
                 // 嵌套索引
                 Expr::Index { .. } => is_static_initializer(arr),
-                // 复合字面量数组：`(&((struct X[]){...})[0].field)`。C11 6.5.2.5p5：
-                // 文件作用域的复合字面量对象有静态存储期，取它的地址是链接期可重定位
-                // 常量。内核 `I915_PMU_FORMAT_ATTR()`（drivers/gpu/drm/i915/i915_pmu.c）
-                // 展开成 `(&((struct i915_str_attribute[]){ { .attr = __ATTR(...),
-                // .str = ... } })[0].attr.attr)`，以前这里 `_ => false` 把整张表判成
-                // E1006。
-                Expr::CompoundLit { .. } => is_static_initializer(arr),
                 _ => false,
             };
             base_ok && const_eval::eval(idx).is_ok()
@@ -2057,7 +1940,6 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::AsmExpr { span, .. }
         | Expr::LabelAddr { span, .. }
         | Expr::VaArg { span, .. }
-        | Expr::VaArgPack { span, .. }
         | Expr::Offsetof { span, .. } => span.clone(),
     }
 }

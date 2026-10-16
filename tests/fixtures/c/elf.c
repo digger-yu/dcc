@@ -1,4 +1,4 @@
-/* ELF object file format verification */
+/* M1.4: ELF object file format verification */
 #include <stdio.h>
 
 static int static_var = 42;

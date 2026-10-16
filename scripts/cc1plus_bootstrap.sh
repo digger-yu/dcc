@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 可复现的 cc1/cc1plus bootstrap 门禁.
+# 可复现的 cc1/cc1plus bootstrap 门禁 (M26.6).
 #
 # 用 dcc 作为 CC/CXX 配置并构建 GCC 的 cc1/cc1plus 目标, 输出进度
 # 报告 (对象数 / 错误数 / 首批失败文件), 用于跟踪 dcc 对 GCC 主体

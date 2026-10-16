@@ -1,6 +1,6 @@
 // src/node_pool.rs - Typed AST node arena
 //
-// 解析阶段大量创建小节点, 默认 Box/Vec/String 分配开销大.
+// 第一性原理: 解析阶段大量创建小节点, 默认 Box/Vec/String 分配开销大.
 // 把每种 AST 节点按 variant 类型分桶放在连续向量中, 减少分配次数并改善缓存局部性.
 //
 // 这是 ADDITIVE 基础设施 - 不改变现有 Expr / Stmt / Decl / Program 类型.
@@ -124,7 +124,7 @@ impl NodePool {
     }
 }
 
-// 内部: variant -> bucket id 映射
+// ---------- 内部: variant -> bucket id 映射 ----------
 // 用手工编号 (而非 std::mem::discriminant) 是为了:
 //   1. 不依赖运行时内存地址 (PIE/ASLR 下稳定)
 //   2. 桶 id 在序列化/日志中可读
@@ -325,7 +325,6 @@ mod tests {
             visibility: None,
             is_unused: false,
             register_name: None,
-            home: None,
             cleanup_fn: None,
             is_thread_local: false,
             no_sanitize: Vec::new(),
