@@ -1609,10 +1609,74 @@ fn qualified_path_without_global_marker(parts: &[String]) -> Vec<String> {
     parts[head..parts.len() - 1].to_vec()
 }
 
+/// D213: 该 token 之后紧跟的 `template` 是否只能是**消歧关键字**。
+///
+/// [basic.qual.name]/3 与 [temp.names]/4 给出该关键字的全部三个宿主: 嵌套名说明符
+/// `::` 之后, 以及依赖成员访问的 `.` / `->` 之后 ([member.access]/4 的
+/// `x.template f<int>()` / `p->template f<int>()`)。
+/// `TokKind::Dot` 只可能是成员访问: 词法器把 `...` 产成独立的 `Ellipsis`、
+/// `.*` / `->*` 并入 `Star`, 浮点字面量里的 `.` 属于数字 token 内部, 均不在此列。
+fn tok_opens_nested_name(t: &CppTok) -> bool {
+    match t {
+        CppTok::ColonColon(_) => true,
+        CppTok::C(Tok {
+            kind: TokKind::Dot | TokKind::Arrow,
+            ..
+        }) => true,
+        _ => false,
+    }
+}
+
+/// D213: [`CppParser::tok_from`] —— 解析器取 token 入口所在的 impl 块。
+impl<'a> CppParser<'a> {
+    /// D213: 解析器**唯一**的取 token 入口 (主流 + 全部前瞻克隆都走它)。
+    ///
+    /// 职责之一: 摘掉 [basic.qual.name]/3 的 `template` **消歧关键字**。该关键字不携带
+    /// 任何语义 —— dcc 的限定名 IR (`MangleType::TplSegment { name, args }`) 本来就按
+    /// 「段名 + 实参表」建模, 消歧关键字在其中没有对应物; 站内唯一的消费者
+    /// [`Self::parse_tpl_member_tail_after_cc`] (19167) 正是这样处理它的, 原注释
+    /// 「消歧关键字, 不改变解析结果」。
+    ///
+    /// 为什么在**取 token 边界**归一, 而不是逐点补臂: 同一条 [basic.qual.name] 文法
+    /// 散落在几十个站点 ( `self.bump(); // ::` + `expect_ident()` 就有 17286/17314 两处,
+    /// 外加 `qualified_chain_ends_with` / `parse_qualified_name` / 各前瞻分类器), 只有
+    /// 一部分有 `CppKw::Template` 臂。逐点补会把「主 token 流」和「前瞻分类器」推向
+    /// 不同的 token 序列 —— 它们今天是彼此独立的 lexer 克隆, 正是 D196/D209 事后不得不
+    /// 回头修的口径分裂。实测后果: GCC `gcc/poly-int.h:466-472` 的
+    /// `poly_coeff_traits<C>::template init_cast<Cs>::type` 在构造器 mem-init 里
+    /// `expected identifier, got 'Kw(Template)'` → **整条** out-of-class 构造器定义降级成
+    /// Opaque, 负载被报成外层模板头 `<unsigned int N, typename C>`, 一条消息吃掉 generator
+    /// 25/26 与 gcc/c、gcc/cp 全部首错 (A/B 实测: 把 v17.cpp 里的 `template` 一词删掉
+    /// 得到 v18.cpp, 同一二进制立刻零恢复通过)。
+    ///
+    /// 安全性 (可机械检查, 与 D54 / M54 同一形状): `template` 是**保留关键字**, 不可能
+    /// 是名字。它在 C++ 里只有三种出现: 模板头 `template<...>`、显式特化头 `template<>`、
+    /// 以及本条消歧记号; 前两种所在的文法位置 (decl-specifier-seq 之前 / 之内) 永不吃
+    /// `::` / `.` / `->` 作前驱, 故「上一 token 是作用域或成员访问运算符」是消歧记号的
+    /// **充分**判据。唯一的合法过食是 `::template X` (全局作用域前缀后直接跟消歧关键字),
+    /// 它本身不是合法 C++, 摘与不摘都不会把合法程序解析成错值。
+    ///
+    /// 状态: 判据从 `prev` (本次取 token 之前的 `self.peek`) **就地导出**, 解析器结构体
+    /// 里没有游标状态位。11 处回溯点 (`self.lex = saved_lex; self.peek = saved_peek;`)
+    /// 都成对还原 lex 与 peek, 因此该导出方式对回溯天然一致 —— 若把状态塞进 lexer 或
+    /// parser 字段, 每一处回溯都得跟着还原, 反而会新增一类漏还原的错。
+    fn tok_from(lex: &mut CppLexer<'_>, prev: Option<&CppTok>) -> Option<CppTok> {
+        let mut t = lex.next_tok()?;
+        if matches!(t, CppTok::Kw(CppKw::Template, _)) && prev.is_some_and(|p| tok_opens_nested_name(p))
+        {
+            // 消歧关键字被摘掉后继续取下一个; 不把 `template` 本身当作新的 `prev`
+            // (摘一次即止, `A::template template B` 是非法输入, 无需二次吸收)。
+            t = lex.next_tok()?;
+        }
+        Some(t)
+    }
+}
+
 impl<'a> CppParser<'a> {
     pub fn new(src: &'a [u8], file: &str) -> Self {
         let mut lex = CppLexer::new(src, file);
-        let peek = lex.next_tok();
+        // D213: 首 token 没有前驱, 故 `prev = None` (流的起点不可能是消歧关键字之后)。
+        let peek = Self::tok_from(&mut lex, None);
         let mut p = Self {
             lex,
             peek,
@@ -2734,7 +2798,9 @@ impl<'a> CppParser<'a> {
 
     fn bump(&mut self) -> Option<CppTok> {
         let cur = self.peek.take();
-        self.peek = self.lex.next_tok();
+        // D213: 走唯一取 token 入口; 「前驱」就是刚被取走的 `cur`, 就地导出, 无新增状态。
+        let prev = cur.as_ref();
+        self.peek = Self::tok_from(&mut self.lex, prev);
         self.absorb_truncated_exponent();
         cur
     }
@@ -2821,8 +2887,10 @@ impl<'a> CppParser<'a> {
     /// 前瞻 `self.peek` 之后的一个 token (不改变解析器状态).
     /// `self.peek` 已被 lex, 故从 `self.lex` 当前位置向前扫一个 token 即可.
     fn peek_after_peek(&self) -> Option<CppTok> {
-        let mut lx = self.lex.clone();
-        lx.next_tok()
+        // D213: 与 `peek_token_at(1)` 共用同一取 token 入口, 保证前瞻与主流看到的
+        // token 序列一致 (消歧关键字在一边被摘、另一边还在, 会让分类器与解析器
+        // 对同一条文法得出相反结论)。
+        self.peek_token_at(1)
     }
 
     /// class/struct 聚合关键字嗅探 (C++ 中 class 与 struct 等价;
@@ -3202,11 +3270,16 @@ impl<'a> CppParser<'a> {
         }
         let mut clone = self.lex.clone();
         let mut result = None;
+        // D213: 前瞻克隆与主流走同一取 token 入口。链式前驱在循环里就地传递:
+        // 第 0 轮的前驱是 `self.peek` (已被 lex 取出), 之后每轮的前驱是上一轮产出的
+        // token —— 于是 `A::template B<C>::type` 在前瞻里与在 `bump` 里看到同一个形状。
+        let mut prev = self.peek.clone();
         for _ in 0..n {
-            result = clone.next_tok();
+            result = Self::tok_from(&mut clone, prev.as_ref());
             if result.is_none() {
                 return result;
             }
+            prev = result.clone();
         }
         result
     }
@@ -3216,7 +3289,10 @@ impl<'a> CppParser<'a> {
     fn collect_remaining_tokens(&self) -> Vec<CppTok> {
         let mut clone = self.lex.clone();
         let mut tokens = Vec::new();
-        while let Some(tok) = clone.next_tok() {
+        // D213: 同 `peek_token_at` —— 剩余 token 流也必须是归一后的那一份。
+        let mut prev = self.peek.clone();
+        while let Some(tok) = Self::tok_from(&mut clone, prev.as_ref()) {
+            prev = Some(tok.clone());
             tokens.push(tok);
         }
         tokens
