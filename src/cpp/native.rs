@@ -26,13 +26,45 @@ use crate::cpp::mangle::MangleType;
 use crate::cpp::parser::{
     ClassDecl, CppBody, CppDecl, CppExpr, CppStmt, DeclSpec, InitDeclarator, TemplateArgs,
 };
-use crate::cpp::sema::{Access, ClassId, CxxSymbol, CxxSymbolKind, CxxType, Sema, SymbolId};
+use crate::cpp::sema::{
+    params_end_with_ellipsis, Access, ClassId, CxxLinkage, CxxSymbol, CxxSymbolKind, CxxType, Sema,
+    SymbolId,
+};
 use crate::cpp::template::{instantiated_class_name, TemplateRegistry};
 use crate::diagnostics::Span;
 use crate::ssa;
 
-/// 模板实例化扫描的产出: `(改写后的原始声明, [(定义锚点, 实例化声明)])`.
-type InstantiatedDecls = (Vec<CppDecl>, Vec<(usize, CppDecl)>);
+/// 模板实例化扫描的产出: `(改写后的原始声明, [(实例化点, 实例化声明)])`.
+type InstantiatedDecls = (Vec<CppDecl>, Vec<(usize, InstPoint, CppDecl)>);
+
+/// 一个模板实例的**实例化点** ([temp.point]/1): 触发它的那次使用在 TU 声明树里
+/// 的词法位置。
+///
+/// `top` 是使用点所在**顶层声明**在 `filter_template_decls` 之后序列里的下标
+/// (与 `TemplateRegistry::anchors` 同一坐标系: 只数非模板顶层声明);
+/// `ns` 是当使用点落在命名空间体内时, 从该顶层声明往内的逐段
+/// `(命名空间名, 使用点在该体内的下标)`。只描述**纯命名空间链**: 一旦穿过
+/// 类体 / `extern "C"` 块 / `export` 块这类不能容纳独立类定义的词法层,
+/// 链就在该处截断 (实例退回按 `top` 落位, 与截断前的旧行为一致)。
+///
+/// 为什么需要它 (本类型的存在理由): 实例声明过去**只**按「模板定义锚点」落位
+/// (M51)。命名空间里的模板, 其定义锚点就是那个 `CppDecl::Namespace` 顶层声明
+/// 的下标 —— 合并循环把实例插在该命名空间声明**之前**, 于是命名空间体内排在
+/// 模板之前的所有类型定义 (class / struct / enum) 在实例类体被 sema 处理时还
+/// 只是 `register_classes_deep` 留下的**不完整占位符**。受害形状是一切「按值
+/// 使用命名空间内类型」的实例成员: `T items[N];` / `T one;` / `T m;`, 它们都
+/// 要求实参类型完整才能定尺寸, 实测报 `invalid use of incomplete type 'context'`
+/// (libcpp `lex.cc`: 全局模板 `semi_embedded_vec` 在 `namespace bidi` 内以
+/// `semi_embedded_vec<context, 16> vec;` 使用)。定义锚点还保证「实例体依赖的
+/// 名字已在模板定义点之前出现」, 所以取 `max(定义锚点, 使用点)`: 既守住 C++
+/// 「定义先于使用」, 又让实例落在它真正的实例化点。
+#[derive(Clone, Debug, Default)]
+struct InstPoint {
+    /// 使用点所在的顶层声明下标 (`filter_template_decls` 后的坐标系)
+    top: usize,
+    /// 命名空间链: (命名空间名, 使用点在该体内的下标), 由外向内
+    ns: Vec<(String, usize)>,
+}
 
 /// 桥接入口错误
 #[derive(Debug, Clone)]
@@ -85,6 +117,10 @@ fn tplfn_c_name(name: &str, cand: usize, args: &[MangleType]) -> String {
     format!("__dcc_tplfn_{}_{}_{}", flat, cand, keys.join("_"))
 }
 
+/// D114: 成员别名链解析的深度上界。递进只沿「别名 -> 目标」一条路走, 环 (`A -> B -> A`)
+/// 与过长链在一律保留原名 —— 保留即交给依赖判定保守拦下, **绝不无限展开也绝不猜**。
+const ALIAS_RESOLVE_DEPTH: u8 = 8;
+
 /// 从声明列表中收集所有模板声明, 构建 TemplateRegistry.
 ///
 /// M51: 同时记录每个模板/概念的**定义锚点** = 其前面存活的 (不会被
@@ -92,7 +128,11 @@ fn tplfn_c_name(name: &str, cand: usize, args: &[MangleType]) -> String {
 /// 插回定义点之后: C++ 要求类定义先于使用, 而实例化类体里又会出现源码中
 /// 在模板**之前**声明的类型 (如 `std::vector` 头里 `extern "C"` 块内的
 /// `struct dccpp_vector;`). 把所有实例无条件排在最前会让他们找不到.
-fn collect_templates(decls: &[CppDecl]) -> TemplateRegistry {
+///
+/// D204: `pub(crate)` 只为测试可见 —— 「省略默认实参 vs 写全实参必须算同一个特化」
+/// 这类身份判据要问的就是**这张表本身**, 而 Step 0 的填充规则 (命名空间前缀、
+/// 定义锚点、前置声明默认实参并入) 没有任何测试替身可以复制。
+pub(crate) fn collect_templates(decls: &[CppDecl]) -> TemplateRegistry {
     let mut reg = TemplateRegistry::default();
     let mut live = 0usize;
     for d in decls {
@@ -161,7 +201,34 @@ fn collect_templates_from_decl(
             // 类模板也不是函数模板: 使用点已在 parser 类型解析处展开成目标类型,
             // 这里若再注册, 就得到一个永远实例化不出类体的伪类模板
             // (`__dcc_template_enable_if_t_...`).
-            if let CppDecl::Typedef { .. } = &**decl {
+            if let CppDecl::Typedef { name, target } = &**decl {
+                // D101: 区分"别名模板"与"类模板的前置声明". 后者的体是自指占位
+                // `Typedef { target: Class(X), name: X }` (与 sema / register_alias_template
+                // 同一判据): 它没有类体可实例化, 不能 `register` 成类模板, 但它确实
+                // 声明了一个类模板 —— 记下末段裸名 + 元数 + 命名空间前缀, 供 sema
+                // convert_type 在元数合法且无跨命名空间歧义时把 `X<args>` 特化登记
+                // 成不完整类 (详见 `FwdClassTemplate`). 真正的别名模板不记.
+                if matches!(target, MangleType::Class(t) if t == name) {
+                    // 变参形参使元数区间向两端开放: 最少 0、最多不限。
+                    let has_pack = params.params.iter().any(|p| p.is_pack);
+                    let required = if has_pack {
+                        0
+                    } else {
+                        params.params.iter().filter(|p| p.default.is_none()).count()
+                    };
+                    let total = if has_pack { usize::MAX } else { params.params.len() };
+                    // D106: 记下前置声明上的默认模板实参 (形参名 -> 默认), 供后续
+                    // 定义 `register` 时并回形参表 (见 `FwdClassTemplate::defaults`)。
+                    let defaults: Vec<(String, MangleType)> = params
+                        .params
+                        .iter()
+                        .filter_map(|p| p.default.clone().map(|d| (p.name.clone(), d)))
+                        .collect();
+                    reg.fwd_class_templates
+                        .entry(name.clone())
+                        .or_default()
+                        .note(ns_prefix, required, total, defaults);
+                }
                 return;
             }
             // 模板名按**限定形态**补登记一份: 注册表主键是不带前缀的短名
@@ -206,8 +273,20 @@ fn collect_templates_from_decl(
         // G13: Collect full specializations
         CppDecl::FullSpec {
             specific_args,
+            has_body,
             class,
         } => {
+            // D201: [temp.spec]/6 允许「先声明显式特化、之后再定义」。声明形态
+            // (`template<> class allocator<void>;`, 替身头 `bits/memoryfwd.h:66`)
+            // **不是实体**: 它的 `class.members` 恒空, 一旦进了 `full_specs`,
+            // `find_full_spec` 就会把它当成真特化体命中 —— `allocator<void>`
+            // 静默退化成 1 字节空类 (错值而非错码)。既不注册、也不 `set_anchor`
+            // (锚点按主模板名记账, 声明点通常远早于定义点, 记下会把实例化插入点
+            // 一起提前)。后到的定义体照常只注册一枚, 于是「同一条特化只有一个
+            // 定义」是结构性的, 不需要第二份合并真源。
+            if !*has_body {
+                return;
+            }
             reg.register_full(class.name.clone(), specific_args.clone(), class);
             reg.set_anchor(&class.name, anchor);
             if !ns_prefix.is_empty() {
@@ -216,7 +295,7 @@ fn collect_templates_from_decl(
                 reg.set_anchor(&q, anchor);
             }
         },
-        CppDecl::Namespace { name, body } => {
+        CppDecl::Namespace { name, body } | CppDecl::InlineNamespace { name, body } => {
             let inner = match name {
                 Some(n) => join_prefix(ns_prefix, n),
                 // 匿名命名空间不引入可书写的限定前缀
@@ -224,6 +303,18 @@ fn collect_templates_from_decl(
             };
             for d in body {
                 collect_templates_from_decl(d, anchor, &inner, reg);
+            }
+        },
+        // D168: `extern "C"` / `extern "C++"` 块与 Namespace 同路递归下降。
+        // libstdc++ 头几乎整份包在 `extern "C++" { namespace std { ... } }` 里,
+        // 缺本臂时块内**全部**类模板不进注册表 (实测语料仅剩块外 2 枚), 依赖
+        // 别名到 sema 才具体化的 `integral_constant<bool, N>` 便无人实例化 →
+        // `unknown class type: __dcc_template_integral_constant_bool_n1`
+        // (errors.ii 首错)。与 D167 `filter_template_decls` 的 `RawExternC`
+        // 递归是同一处「extern-C 块未下降」遗漏的两半, 形状与 Namespace 完全一致。
+        CppDecl::RawExternC(_text, inner) => {
+            for d in inner {
+                collect_templates_from_decl(d, anchor, ns_prefix, reg);
             }
         },
         CppDecl::Class(c) => {
@@ -263,6 +354,8 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             body,
             is_noexcept,
             trailing_ret_type,
+            is_static,
+            is_inline: _,
         } => CppDecl::FreeFn {
             ret: ret.clone(),
             name: new_name,
@@ -270,6 +363,14 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             body: body.clone(),
             is_noexcept: *is_noexcept,
             trailing_ret_type: trailing_ret_type.clone(),
+            // D-LINKAGE: 单态化出来的模板函数**必然**是模糊链接 ([temp.inst]/1
+            // + [basic.link]/6: 函数模板的特化有 vague linkage), 与源模板有没有写
+            // `inline` 无关 —— g++ 对 `template<class T> T tpl(T)` 实例发 `W`。
+            // dcc 实测 (两个 TU 各 `#include` 同一头再各调一次) 在改前发的是两个
+            // 强 `T __dcc_tplfn_tpl_helper_0_int` => `multiple definition`。
+            // `static` 源模板的内部链接仍然优先 (sema 的 linkage 合并取 Internal)。
+            is_static: *is_static,
+            is_inline: true,
         },
         other => other.clone(),
     }
@@ -291,6 +392,23 @@ fn instantiate_templates_from_decls(
     reg: &mut TemplateRegistry,
     decls: &[CppDecl],
 ) -> Result<InstantiatedDecls, NativeError> {
+    // D112: 预收集本 TU 全体模板形参名 (依赖类型的单一真源, [temp.dep]),
+    // 供 `fn_call_site` 判定实参是否仍是裸形参。必须在 `reg` 被搬进结构体前算。
+    // m-3 返工: 一并收集偏特 (partials) 的形参名，去掉「只靠 primary 偶然覆盖」。
+    let dep_params: HashSet<String> = reg
+        .templates
+        .iter()
+        .flat_map(|t| t.param_names.iter().cloned())
+        .chain(
+            reg.partials
+                .iter()
+                .flat_map(|p| p.param_names.iter().cloned()),
+        )
+        .collect();
+    // D195: 别名表在实例化循环外建一次 (它只描述源声明, 不随实例增长)。
+    let mut alias_map = HashMap::new();
+    collect_scope_typedefs(decls, &mut alias_map);
+    let aliases = std::rc::Rc::new(alias_map);
     let mut r = TplResolver {
         reg,
         env: TplEnv::from_decls(decls),
@@ -303,15 +421,32 @@ fn instantiate_templates_from_decls(
         rewritten: Vec::with_capacity(decls.len()),
         in_template_body: false,
         no_match: None,
-        queue: decls
-            .iter()
-            .cloned()
-            .map(|decl| QueueItem {
-                in_template_body: matches!(decl, CppDecl::Template { .. }),
-                decl,
-                out_index: None,
-            })
-            .collect(),
+        dep_params,
+        point: InstPoint::default(),
+        aliases,
+        // 工作表初值: 每个顶层声明带上它的**使用点下标** (`collect_templates`
+        // 的 `live` 同一坐标系: 只数非模板顶层声明, 才与 `filter_template_decls`
+        // 之后的序列对齐)。
+        queue: {
+            let mut q = Vec::with_capacity(decls.len());
+            let mut live = 0usize;
+            for decl in decls {
+                q.push(QueueItem {
+                    in_template_body: matches!(decl, CppDecl::Template { .. }),
+                    decl: decl.clone(),
+                    out_index: None,
+                    point: InstPoint {
+                        top: live,
+                        ns: Vec::new(),
+                    },
+                });
+                if !is_template_like_decl(decl) {
+                    live += 1;
+                }
+            }
+            q
+        }
+        .into(),
     };
     while let Some(mut item) = r.queue.pop_front() {
         r.in_template_body = item.in_template_body;
@@ -319,18 +454,30 @@ fn instantiate_templates_from_decls(
         // 记一条边, 供 emit_order 做后序拓扑 (见该函数注释).
         r.current_out = item.out_index;
         r.pending.clear();
+        // 本项自身的实例化点: 项内**任何**使用点 (调用点推导 / 嵌套实例) 都
+        // 属于这一层, 命名空间链由下面两个走查器在各自递归里逐段补上。
+        r.point = item.point.clone();
         // 1) 类模板引用 (内层先于外层, 见 collect_template_refs_from_type 后序);
         // 已入过表的 key 整棵子树跳过, 避免深嵌套类型被反复全量展开
-        let mut refs: Vec<(String, Vec<MangleType>)> = Vec::new();
-        collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut refs);
-        for (name, args) in refs {
+        let mut sink = RefSink {
+            point: item.point.clone(),
+            aliases: r.aliases.clone(),
+            alias_depth: 0,
+            vars: vec![HashMap::new()],
+            items: Vec::new(),
+        };
+        collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
+        let refs = std::mem::take(&mut sink.items);
+        for (name, args, point) in refs {
+            r.point = point;
             r.instantiate_class_ref(&name, &args);
         }
         // 2) 函数模板调用 (显式实参 + 隐式推导), 就地改写被调名
+        r.point = item.point.clone();
         r.decl(&mut item.decl);
         if let Some(i) = item.out_index {
             r.deps[i].append(&mut r.pending);
-            r.out[i].1 = item.decl;
+            r.out[i].2 = item.decl;
         } else {
             r.rewritten.push(item.decl);
         }
@@ -387,7 +534,16 @@ struct QueueItem {
     out_index: Option<usize>,
     /// 本项是否是一个原始模板声明 (体里名字仍是形参)
     in_template_body: bool,
+    /// 本项 own 的实例化点 (顶层下标 + 命名空间链)
+    point: InstPoint,
 }
+
+/// D107: 直接基类的源形态 —— (基类名, 可选模板实参)。
+///
+/// 基类名保留源码里写的名字 (`"Base"`); 当基类是**类模板特化**
+/// (`struct D : Base<int>`) 时实参一并记下, 供守卫用 `reg.instance_class_name`
+/// 换算成成员名表实际的实例化键 (见 [`TplEnv::class_bases`])。
+type ClassBaseRef = (String, Option<Vec<MangleType>>);
 
 /// 调用点模板实参推导所需的轻量类型环境.
 ///
@@ -412,6 +568,69 @@ struct TplEnv {
     /// **“实参本身是成员调用”** 的形态推出实参类型 (之前返回 None 而
     /// 静默不实例化, 最后变成 sema 的 `undeclared identifier: id`).
     class_mfns: HashMap<String, HashMap<String, MangleType>>,
+    /// D107: 类名 -> 该类**类体引入的全部成员名** (数据成员 / 成员函数 /
+    /// 成员函数模板 / 嵌套类名).
+    ///
+    /// 这是非限定调用守卫的**单一真源** (不能用 `class_mfns` 侧写: 它只收
+    /// `MemberFn`、不含成员函数模板与数据成员, 会漏捣同族静默错值。见
+    /// [`fn_call_site`] 的 D107 注释)。由 [`index_class`] 单点填充。
+    ///
+    /// **短类名局限**: 键是 `c.name` 短名, 同短名不同作用域的类 (`OuterA::Inner`
+    /// 与 `OuterB::Inner`、`a::S` 与 `b::S`) 共用一个键; [`index_class`] 因而用**并集**
+    /// (extend 而非覆盖) 保证守卫宁多勿漏、绝不静默劫持。代价是同短名兄弟类里本应
+    /// 命中全局模板的非限定调用会被误交棒 sema (保守假阴性/过度抑制, 非静默错值)。
+    /// 彻底精确需 parser 透传限定路径 (与 D101/D106 同根的系统性局限、独立站), 已登记 §0.3。
+    class_member_names: HashMap<String, HashSet<String>>,
+    /// D107: 类名 -> 直接基类 (基类名 + 可选模板实参) 列表。非限定名字查找沿
+    /// 继承链上溯, 基类同名成员同样遮蔽外层函数模板。由 [`index_class`] 填充。
+    /// 存 `template_args` 是因为**类模板特化作基类** (`struct D : Base<int>`,
+    /// gcc `wide-int.h` 一族现场) 的成员名表按**实例化名**建键, 源形态基名
+    /// (`"Base"`) 命不中; 守卫用 `reg.instance_class_name` 把 (基名, 实参) 换算成
+    /// 实例化键后再上栈。
+    class_bases: HashMap<String, Vec<ClassBaseRef>>,
+    /// D114: 类名 -> (成员别名 (typedef / using) 名 -> 其目标类型, `None` = 冲突不可解析)。
+    ///
+    /// [temp.dep]/3: 在类模板 `hash_table<Descriptor>` 的定义里, 成员别名
+    /// `value_type` (`hash-table.h:376 typedef typename Descriptor::value_type
+    /// value_type;`) 是**当前实例的成员**, 其目标在模板实参代入前不是具体类型。
+    /// 更关键的是本后端的单态化只替换**模板形参名** (`Descriptor` -> 具体类),
+    /// 原先从不替换「类自身成员别名」这类间接依赖名 —— 于是实例 `__dcc_template_
+    /// hash_table_...` 的成员体里 `std::move (x)` (`x : value_type`) 推得的实参
+    /// 仍是裸别名名 `Class("value_type")`, 被拿去单态化会产出签名含该裸名的伪
+    /// 实体 `__dcc_tplfn_std_move_<cand>_value_type`; 而它按**被调模板锚点**插回
+    /// 声明流 (早于提供该别名的实例类), sema 在全局作用域解析不到成员别名,
+    /// 只能报 `unknown class type: value_type` (GCC generator 组件 19/26 的首错)。
+    ///
+    /// 本表是这张墙**单一真源的两条出路**:
+    ///   1. 目标**已具体** (`struct S { using vt = int; }` -> `Some(Int)`) 就沿本表
+    ///      把裸别名名**折成具体类型**再单态化 ([`TplResolver::resolve_member_aliases`]),
+    ///      既不产出裸名伪实体, 也**不抑制** 那类本来就能正常实例化的调用 (若只做
+    ///      「判依赖 -> 交棒 sema」会把 `id (v)` 也一起拦掉 = 回归);
+    ///   2. 目标仍**不可解析** (`value_type` -> `Descriptor::value_type`, 形参未代入)
+    ///      才落回 [`Self::type_is_dependent`] 的第二依赖源, 保守不单态化。
+    ///
+    /// 与 `class_member_names` 同一 posture: 键是**短类名**、同名多作用域类用**并集**,
+    /// 但并集只到「名字 -> 目标」这一层: 同一短名下同名别名给出**不同**目标时无法判定
+    /// 该用哪个, 直接置 `None` (不可解析) —— 于是它走出路 2 被保守抑制, 宁可不实例化
+    /// 也**绝不静默取错另一个类的别名目标**。由 [`index_class`] 单点填充。
+    /// 彻底精确需 parser 透传限定路径 (与 D101/D106/D107 同根的系统性局限、独立站)。
+    ///
+    /// **不覆盖清单** (登记不进的形态 → 折不动 → 退到保守抑制那一条, 绝不 bake)：
+    ///   - 函数体内**局部类**的别名 (整条声明被上游降级 `OpaqueStmt`，根本到不了这里);
+    ///   - `seed` 不走查未实例化模板体, 故只有类模板**本体**及其嵌套类经
+    ///     [`index_class_typedefs_only`] 进表 (偏特/全特类体只在实例化后经 `index_class` 补)。
+    class_typedefs: HashMap<String, HashMap<String, Option<MangleType>>>,
+    /// D114 (CodeReview M1 返工): 本 TU 内**全部成员别名短名**的并集 (不分属哪个类)。
+    ///
+    /// 为何需要它: [`TplResolver::member_alias_status`] 对**裸名**只能沿「当前类作用域链」
+    /// 上溯 (非限定名查找语义), 而调用点在**全局/命名空间作用域**时链是空的 —— 于是
+    /// `tpl_id (s.v)` (`v : S::vt`) 这类「实参类型是某个类的成员别名、但调用点不在该类
+    /// 体内」的形状两边都不拦: 既折不动、也不判依赖, 裸别名名照旧被 bake 进伪实体签名
+    /// (与 D114 原症状同一根因、只是另一个调用点形状)。本表把「这个名字在本 TU 里确实
+    /// 是某个类的成员别名」做成 TU 级事实: 裸名链上未命中但在此集内 → [`AliasStatus::Unresolvable`]
+    /// (判依赖、保守交棒 sema), 而不是当成「不是别名」照常 bake。只会把「bake」变成「抑制」,
+    /// 不改任何现已正确的路径; 代价是同名全局类可能遭保守假阴性 (sema 有完整类型表, 仍能正解)。
+    alias_names: HashSet<String>,
     /// 块作作用域栈
     scopes: Vec<HashMap<String, MangleType>>,
     /// 当前成员函数所属类 (None = 自由函数 / 全局上下文)
@@ -425,6 +644,10 @@ struct TplEnv {
 fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
     let mut fields = HashMap::new();
     let mut mfns = HashMap::new();
+    let mut names: HashSet<String> = HashSet::new();
+    // D114: 本类类体引入的成员别名名 -> 目标类型 (依赖判定与解析的共同真源, 见
+    // `TplEnv::class_typedefs`)。
+    let mut tds: HashMap<String, MangleType> = HashMap::new();
     for m in &c.members {
         match m {
             CppDecl::MemberVar { name, ty, .. } => {
@@ -433,11 +656,222 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
             CppDecl::MemberFn { name, ret, .. } => {
                 mfns.insert(name.clone(), ret.clone());
             },
+            // D107: 成员函数模板同样遮蔽外层同名函数, 必须进守卫的名字集合;
+            // 否则成员体内非限定调用它会被自由模板劫持。注意其**两种 AST 形状**:
+            //   - 写在类体内的 `template<..> RET f(..)` 经顶层 parse_decl_list
+            //     解析, 存成 `Template { decl: FreeFn }` (无 class 注入);
+            //   - 写在类外的 `template<..> RET C::f(..)` 由 parser 并回类体,
+            //     存成 `Template { decl: MemberFn }`。
+            // 两者都是本类的成员函数模板, 都要收进 mfns / 守卫名集合。
+            CppDecl::Template { decl, .. } => {
+                match &**decl {
+                    CppDecl::MemberFn { name, ret, .. } | CppDecl::FreeFn { name, ret, .. } => {
+                        mfns.insert(name.clone(), ret.clone());
+                    },
+                    _ => {},
+                }
+                // 嵌套类模板: 递归登记内层类自身 (使内层作用域的守卫可命中).
+                if let CppDecl::Class(nested) = &**decl {
+                    index_class(env, nested);
+                }
+            },
+            // D107: 嵌套具类同样递归登记 (否则内层类作用域的非限定调用因
+            // `class_member_names` 无内层键而守卫失效, 墙以另一形状重现).
+            CppDecl::Class(nested) => {
+                index_class(env, nested);
+            },
             _ => {},
+        }
+        // 类体引入的任何可被非限定引用拦截的名字 (含数据成员 / 嵌套类名 /
+        // 成员函数模板) 统一收入集合, 作为守卫单一真源。
+        if let Some(n) = member_intro_name(m) {
+            names.insert(n);
+        }
+        // D114: 成员别名名单独成表 (依赖判定与解析的共同真源, 见 `TplEnv::class_typedefs`)。
+        // 类体内 `typedef ... value_type;` / `using iterator = ...;` (alias-declaration)
+        // 都走 `Typedef`; `using Base::value_type;` (using-declaration) 走 `Using` ——
+        // 它把名字引入本类作用域但**目标在另一个类里**, 本表拿不到目标, 以 `None`
+        // (不可解析) 显式登记 (CodeReview m2 返工: 不登就会「不是别名」论, 裸名被 bake)。
+        if let CppDecl::Typedef { name, target } = m {
+            // 同类体内同名别名重复引入 (含嵌套类递归 index 后的并集) 按「后写覆盖」即可:
+            // 真正的**跨作用域**冲突在下方并集处统一置 None。
+            tds.insert(name.clone(), target.clone());
+        }
+        if let CppDecl::Using {
+            is_namespace: false,
+            path,
+        } = m
+        {
+            if let Some(last) = path.last() {
+                merge_class_typedef(env, &c.name, last, None);
+            }
         }
     }
     env.class_fields.insert(c.name.clone(), fields);
     env.class_mfns.insert(c.name.clone(), mfns);
+    // D107 (三轮 CodeReview Blocker): 本表按**短类名**建键, 而同短名的不同作用域
+    // 类 (`OuterA::Inner` 与 `OuterB::Inner`、`a::S` 与 `b::S`) 在 parser 里都携
+    // 短名 (`env.class` 也只是短名, 守卫无从区分二者)。若直接 `insert` 覆盖, 后写
+    // 一份会把先写那份的成员名集合整段擦掉 -> 守卫在真正需要遮蔽的那份类上看不
+    // 到该成员名 -> 同名全局函数模板劫持 = **静默错值** (踩红线)。守卫起点 `env.class`
+    // 只有短名, 要**精确**区分必须靠 parser 透传限定路径 (与 D101/D106 同根的
+    // 「parser 剥前缀系统性局限」、独立站), 本处先以**并集**消除静默错值: `extend` 而非
+    // 覆盖, 只会让遮蔽名集合变大 -> 更多非限定调用交棒 sema (当前类真有该成员则 sema
+    // 正确解析、拿则干净硬错), **绝不产生静默错值**, 安侧。残留不精确 (同短名
+    // 兄弟类里本应命中全局模板的非限定调用被误交棒 = 保守假阴性/过度抑制) 已登记 §0.3。
+    env.class_member_names
+        .entry(c.name.clone())
+        .or_default()
+        .extend(names);
+    // D114: 同上一条并集 posture (短类名共用键时宁多勿漏, 绝不覆盖)；但**同名别名给出
+    // 不同目标**时并集无法判定该用哪个, 取 `None` (不可解析) 使其退到保守抑制那一条,
+    // 绝不静默取另一个类的别名目标 (那会直接是静默错类型)。登记细则见
+    // [`merge_class_typedef`] (与 [`index_class_typedefs_only`] 同一真源)。
+    for (n, t) in tds {
+        merge_class_typedef(env, &c.name, &n, Some(&t));
+    }
+    let base_refs: Vec<ClassBaseRef> = c
+        .bases
+        .iter()
+        .map(|b| (b.name.clone(), b.template_args.clone()))
+        .collect();
+    // 同理并集: 同名多作用域类的基类链合并只会让守卫沿链上溯**多**命中几个名字,
+    // 仍是安侧 (多做交棒、不会漏遮蔽); `name_hidden_by_current_class` 的 `seen` 自然吸重。
+    env.class_bases
+        .entry(c.name.clone())
+        .or_default()
+        .extend(base_refs);
+}
+
+/// D114: 成员别名并集登记的**单一真源** (由 [`index_class`] 与
+/// [`index_class_typedefs_only`] 共用, 避免两处 posture 漂移)。
+///
+/// 同短名的不同作用域类 (`OuterA::Inner` 与 `OuterB::Inner`) 共用一个键, 故
+/// 同名别名给出**不同**目标时无法判定该用哪个 -> 置 `None` (不可解析), 让它退到
+/// 保守抑制那一条; 绝不静默取另一个类的别名目标 (那会直接是静默错类型)。
+///
+/// `target = None` 也是**显式登记**的一种: 类体内的 using-声明 (`using Base::value_type;`)
+/// 把名字引入本类作用域但目标在另一个类里, 本表拿不到 -> 登 `None` 使其被**判依赖**,
+/// 而不是被当成「不是别名」照常 bake (CodeReview m2 返工)。
+///
+/// 无论目标是什么, 别名**短名**都同时进 [`TplEnv::alias_names`] (TU 级事实, 见其文档)。
+fn merge_class_typedef(
+    env: &mut TplEnv,
+    class_name: &str,
+    alias_name: &str,
+    target: Option<&MangleType>,
+) {
+    let slot = env
+        .class_typedefs
+        .entry(class_name.to_string())
+        .or_default();
+    let incoming = target.cloned();
+    match slot.get(alias_name) {
+        // 同目标重登记: 幂等, 不动。
+        Some(cur) if *cur == incoming => {},
+        // 首次登记。
+        None => {
+            slot.insert(alias_name.to_string(), incoming);
+        },
+        // 目标不同 (或已被冲突置 None): 保守不可解析。
+        Some(_) => {
+            slot.insert(alias_name.to_string(), None);
+        },
+    }
+    env.alias_names.insert(alias_name.to_string());
+}
+
+/// D114: 只登记「类 (含嵌套类) 的成员别名表」而不填其它任何表。与 [`index_class`]
+/// 拆开的原因见 [`TplEnv::seed`] 里的 D114 注释 (不能顺带扩大 D107 守卫的遮蔽集)。
+fn index_class_typedefs_only(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
+    for m in &c.members {
+        match m {
+            CppDecl::Typedef { name, target } => {
+                merge_class_typedef(env, &c.name, name, Some(target));
+            },
+            // CodeReview m2: using-声明形态与 `index_class` 同口径登记为不可解析。
+            CppDecl::Using {
+                is_namespace: false,
+                path,
+            } => {
+                if let Some(last) = path.last() {
+                    merge_class_typedef(env, &c.name, last, None);
+                }
+            },
+            CppDecl::Class(nested) => index_class_typedefs_only(env, nested),
+            CppDecl::Template { decl, .. } => {
+                if let CppDecl::Class(nested) = &**decl {
+                    index_class_typedefs_only(env, nested);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// D114 (CodeReview M3 防御护栏): 一个类型是否**结构地**出现某个模板形参名 ——
+/// 整名命中 (`Class("T")`) 或限定名**首段**命中 (`Class("T::vt")`) 都算。
+/// 与 [`TplResolver::type_is_dependent`] 的形参那一条同源, 但**不查别名表**
+/// (否则会递归回 [`TplResolver::member_alias_status`]) —— 只回答「名字里还带着形参」。
+///
+/// 两个用途:
+///   1. 折叠前先挡住依赖名 ([`TplResolver::resolve_member_aliases`]) —— 否则「首段是形参」
+///      的限定名 `T::vt` 可能被当成「头段短名 `T` 是某个同名具体类」而静默折成那个类
+///      的别名目标 = 静默错类型 (踩红线; 别名表按短名建键, 无法区分形参名与同名类);
+///   2. 链上聚合时跳过**未代入**的模板别名目标
+///      ([`TplResolver::member_alias_status`], CodeReview M2)。
+///
+/// 写成接受 `dep_params` 的自由函数 (而非方法) 以便直接单测判据本身。
+fn mentions_dep_param(dep_params: &HashSet<String>, t: &MangleType) -> bool {
+    let hit = |n: &str| {
+        let bare = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+        dep_params.contains(bare)
+            || bare
+                .split("::")
+                .next()
+                .is_some_and(|head| dep_params.contains(head))
+    };
+    match t {
+        MangleType::Class(n) => hit(n),
+        MangleType::Pointer { to, .. } | MangleType::Reference { to, .. } => {
+            mentions_dep_param(dep_params, to)
+        },
+        MangleType::Array(inner, _)
+        | MangleType::ArrayDyn(inner, _)
+        | MangleType::Complex(inner) => mentions_dep_param(dep_params, inner),
+        MangleType::Template { args, .. } => args.iter().any(|a| mentions_dep_param(dep_params, a)),
+        // D169: 成员实参表同样可能提及外层形参 (`__conditional<T>::template
+        // type<K, V>` 的 K/V), 不查就会把含依赖成员实参的类型误判成非依赖。
+        MangleType::TplMember {
+            args, member_args, ..
+        } => args
+            .iter()
+            .chain(member_args.iter())
+            .any(|a| mentions_dep_param(dep_params, a)),
+        MangleType::Function { ret, params } => {
+            mentions_dep_param(dep_params, ret)
+                || params.iter().any(|p| mentions_dep_param(dep_params, p))
+        },
+        MangleType::VariadicPack(items) => items.iter().any(|i| mentions_dep_param(dep_params, i)),
+        _ => false,
+    }
+}
+
+/// D107: 取一个类体成员向类作用域**引入**的非限定可引用名 (供守卫单一真源).
+/// 覆盖数据成员 / 成员函数 / 成员函数模板 (类内 `Template{FreeFn}` 与类外
+/// `Template{MemberFn}` 两种形状) / 嵌套类 / 嵌套类模板; 构造/析构/转换
+/// 运算符不靠非限定 Ident 调用, 此处不展开。
+fn member_intro_name(m: &CppDecl) -> Option<String> {
+    match m {
+        CppDecl::MemberVar { name, .. } | CppDecl::MemberFn { name, .. } => Some(name.clone()),
+        CppDecl::Class(c) => Some(c.name.clone()),
+        CppDecl::Template { decl, .. } => match &**decl {
+            CppDecl::MemberFn { name, .. } | CppDecl::FreeFn { name, .. } => Some(name.clone()),
+            CppDecl::Class(c) => Some(c.name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// M53: 从表达式类型取出“所属类名” (实例化后的 C 链接名).
@@ -456,7 +890,11 @@ impl TplEnv {
             plain_fns: HashSet::new(),
             fn_ret: HashMap::new(),
             class_fields: HashMap::new(),
+            class_typedefs: HashMap::new(),
+            alias_names: HashSet::new(),
             class_mfns: HashMap::new(),
+            class_member_names: HashMap::new(),
+            class_bases: HashMap::new(),
             scopes: Vec::new(),
             class: None,
         };
@@ -482,9 +920,31 @@ impl TplEnv {
             CppDecl::Class(c) => {
                 index_class(self, c);
             },
-            CppDecl::Namespace { body, .. } => {
+            // D114: **类模板**的嵌套类同样得登记成员别名。`seed` 原先只走顶层
+            // `Class`/`Namespace`, 一个 `template<..> class hash_map { struct hash_entry
+            // { typedef hash_entry value_type; }; }` 落在 `_ => {}` 里被整个跳过,
+            // 于是 `hash_entry::value_type` 在别名表里无键可查 -> 折不动。
+            // 这里**只**补 `class_typedefs`、不走 [`index_class`]: 后者会同时填
+            // `class_member_names` (D107 非限定调用守卫的真源), 把未实例化模板体里的
+            // `hash`/`equal`/`remove` 这类常见名字加进遮蔽集会让大量本来能正常命中的
+            // 自由模板调用被误交棒 sema (过度抑制 = 回归)。别名表则不存在这个风险:
+            // 它只在「当前类链 / 显式限定头」上查, 目标仍含形参名的会退回依赖判定。
+            CppDecl::Template { decl, .. } => {
+                if let CppDecl::Class(c) = &**decl {
+                    index_class_typedefs_only(self, c);
+                }
+            },
+            CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
                 for inner in body {
                     self.seed(inner);
+                }
+            },
+            // D168: `extern "C"` / `extern "C++"` 块与 Namespace 同路下降 (libstdc++
+            // 整份包头在块内; 与 collect_templates / filter_template_decls 的
+            // `RawExternC` 臂同源同形)。
+            CppDecl::RawExternC(_text, inner) => {
+                for d in inner {
+                    self.seed(d);
                 }
             },
             _ => {},
@@ -532,8 +992,8 @@ struct TplResolver<'a> {
     /// 类模板与函数模板 (如 `struct hash<T>` 与 `hash<T>()`) 共用一个集合
     /// 会让后者被静吞掉 → 调用点找不到符号.
     seen_fn: HashSet<String>,
-    /// 输出: (模板定义锚点, 实例化声明)
-    out: Vec<(usize, CppDecl)>,
+    /// 输出: (实例化点锚点, 实例化点, 实例化声明)
+    out: Vec<(usize, InstPoint, CppDecl)>,
     /// M53: `deps[i]` = `out[i]` 这个实例**依赖**的实例下标 (它调用了谁 /
     /// 它的成员用了哪个类模板). 发射时必须被依赖者先于依赖者.
     deps: Vec<Vec<usize>>,
@@ -553,6 +1013,37 @@ struct TplResolver<'a> {
     /// 候选集被全部剔除的调用点 (首个) —— 等价于 g++ 的
     /// "no matching function for call to ...", 必须硬报错而不是静默漏过.
     no_match: Option<String>,
+    /// D112: 本 TU 全体模板形参名集合。命中即为**依赖类型** ([temp.dep]):
+    /// 未实例化模板 (含被 parser 并回类体、走查器认作普通类成员的偏特类外
+    /// 定义 `vec<T,va_heap,vl_ptr>::reverse`) 体里的调用, 其推得实参仍是裸形参
+    /// `T`, 对它单态化会得到签名含裸形参的伪实体 (`__dcc_tplfn_std_swap_T` 形参
+    /// `T&`), 下游 sema 只能报 `unknown class type: T`。此类调用必须保持未解析
+    /// (不改写、不发实例), 留待外层模板以真正实参实例化时再单态化; 从不实例化
+    /// 则本就是死代码 —— 与既有「推不出实参类型即保守不改写」同向, 绝不静默错值。
+    dep_params: HashSet<String>,
+    /// 当前使用点的**实例化点** (见 [`InstPoint`])。由工作表主循环在每个项 /
+    /// 每个类模板引用前设置, `decl` 走查器在下降进命名空间体时逐段延长。
+    point: InstPoint,
+    /// D195: 作用域级别名表 (`T` -> 目标类型), 供引用走查器穿透别名。共享一份,
+    /// 每个队列项的 `RefSink` 只 `clone` 一个 `Rc`。
+    aliases: std::rc::Rc<HashMap<String, MangleType>>,
+}
+
+/// D114: 一个名字作为**成员别名**的三态判定 —— 「能不能折成具体类型」与「是不是
+/// 依赖名」这两条判定**必须共用同一个谓词** ([`TplResolver::member_alias_status`]),
+/// 否则会出现「依赖判定说不认、别名解析本应能折」这种两边都不拦的漏洞 (静默产出
+/// 签名含裸别名名的伪实体 = 踩红线)。
+///
+/// 三态不能压成布尔: `Unresolvable` (是别名但目标冲突/不可得) 与 `NotAnAlias`
+/// (根本不是别名, 是普通类名) 的下游处置完全不同 —— 前者必须保守判依赖交棒 sema,
+/// 后者是正常的具体类型, 照常单态化。
+enum AliasStatus {
+    /// 当前作用域链 / 限定头里根本没有这个别名名 -> 不是别名。
+    NotAnAlias,
+    /// 确实是别名, 但目标不可确定 (同名别名并集冲突、链上多层给出不同目标)。
+    Unresolvable,
+    /// 确实是别名, 且目标已确定。
+    Resolved(MangleType),
 }
 
 impl<'a> TplResolver<'a> {
@@ -561,43 +1052,90 @@ impl<'a> TplResolver<'a> {
     /// M53: 出队一项 (某个已产出的实例) 时, 它体内又发现了新实例 —— 那都是它的
     /// 被调方 / 成员类型, 必须排在它前面, 否则下游 sema 会在线性扫到调用点时
     /// 报 `undeclared identifier: __dcc_tplfn_xxx`.
-    fn push_out(&mut self, anchor: usize, decl: CppDecl) -> usize {
+    fn push_out(&mut self, point: InstPoint, decl: CppDecl) -> usize {
         let idx = self.out.len();
         if self.current_out.is_some_and(|cur| cur != idx) {
             self.pending.push(idx);
         }
-        self.out.push((anchor, decl));
+        self.out.push((point.top, point, decl));
         self.deps.push(Vec::new());
         idx
     }
 
-    /// 按依赖边重排 `out` (见 `emit_order`), 返回最终 (锚点, 声明) 序列.
-    fn finalize_out(&mut self) -> Vec<(usize, CppDecl)> {
+    /// 按依赖边重排 `out`, 返回最终 (锚点, 实例化点, 声明) 序列.
+    fn finalize_out(&mut self) -> Vec<(usize, InstPoint, CppDecl)> {
         let order = emit_order(self.out.len(), &self.deps);
-        let mut eff: Vec<usize> = self.out.iter().map(|(a, _)| *a).collect();
+        let mut eff: Vec<usize> = self.out.iter().map(|(a, _, _)| *a).collect();
+        // 命名空间链内的落位下标同样要按依赖收紧 (同一容器里的两个实例若互为
+        // 依赖, 被依赖者的体内下标必须不大于依赖者), 否则下面按体内下标的稳定
+        // 排序会把调用方排到被调方之前 —— 与 `top` 那条收紧完全同构。
+        let mut eff_local: Vec<usize> = self
+            .out
+            .iter()
+            .map(|(_, p, _)| p.ns.first().map(|(_, l)| *l).unwrap_or(usize::MAX))
+            .collect();
         // order 是后序 (被依赖者在前), 正向扫一遍就能把“传递依赖里的最小锚点”
         // 上传到调用方, 使下游那条按锚点的稳定排序不会又把它们倒过来.
         for &n in &order {
             let mut min_child = usize::MAX;
+            let mut min_local = usize::MAX;
             for &c in &self.deps[n] {
                 if eff[c] < min_child {
                     min_child = eff[c];
+                }
+                if eff_local[c] < min_local {
+                    min_local = eff_local[c];
                 }
             }
             if min_child < eff[n] {
                 eff[n] = min_child;
             }
+            if min_local < eff_local[n] {
+                eff_local[n] = min_local;
+            }
         }
-        let mut slots: Vec<Option<(usize, CppDecl)>> = std::mem::take(&mut self.out)
+        let mut slots: Vec<Option<(usize, InstPoint, CppDecl)>> = std::mem::take(&mut self.out)
             .into_iter()
             .map(Some)
             .collect();
         let mut out = Vec::with_capacity(slots.len());
         for n in order {
-            let (_, d) = slots[n].take().expect("emit_order 返回的下标互不重复");
-            out.push((eff[n], d));
+            let (_, mut p, d) = slots[n]
+                .take()
+                .expect("emit_order 返回的下标互不重复");
+            // 收紧到**更早**的顶层锚点后, 原来那条命名空间链不再描述这个位置
+            // (链是相对「使用点所在顶层声明」记的) —— 就地作废, 实例退回顶层
+            // 落位, 与收紧前的旧行为一致, 绝不带着错链下沉。
+            if p.top != eff[n] {
+                p.ns.clear();
+            } else if let Some((_, local)) = p.ns.first_mut() {
+                *local = eff_local[n];
+            }
+            out.push((eff[n], p, d));
         }
         out
+    }
+
+    /// 本次使用点的实例化位置: `max(模板定义锚点, 使用点顶层下标)`。
+    ///
+    /// 取 max 的两半各守一条 C++ 规则:
+    /// * **不早于定义锚点** (M51): 实例体里引用的名字至少在模板定义点之前出现过,
+    ///   否则 sema 连前向声明都还没登记;
+    /// * **不早于使用点** (本次修复): 实例必须在「它自己需要完整性的那些实参类型」
+    ///   之后落地 —— 只按定义锚点落位会把命名空间内的实参类型 (如
+    ///   `namespace bidi { struct context {…}; }`) 留在实例**之后**, 于是按值成员
+    ///   `T items[N];` / `T one;` 撞上 `invalid use of incomplete type`。
+    /// 命名空间链只在**使用点胜出**时有效 (链是相对使用点那个顶层声明记的);
+    /// 定义锚点更靠后时链作废, 退回顶层落位。
+    fn inst_point(&self, def_anchor: usize) -> InstPoint {
+        if self.point.top >= def_anchor {
+            self.point.clone()
+        } else {
+            InstPoint {
+                top: def_anchor,
+                ns: Vec::new(),
+            }
+        }
     }
 
     /// 实例化一个类模板引用; 已处理过 / 名字不是类模板时跳过,
@@ -610,8 +1148,13 @@ impl<'a> TplResolver<'a> {
         // [temp.arg.nontype]: 实参表里的依赖常量子式 (`is_pointer<T*>::value`) 必须先
         // 折成 `NonType`, 否则它既匹配不到 `enable_if<true, T>` 这类偏特化, 又把整棵
         // 子式编码进实例名。key / 实例名 / typedef 展开三处都从同一份折叠后实参出发。
-        let folded = self.reg.fold_args(args);
+        // D203: 折叠依赖常量子式 + 补齐**省略的默认实参**一起做完 (`normalize_template_id`
+        // 是这一步的唯一入口), key / 实例名 / typedef 展开三处才从同一份实参表出发。
+        let folded = self.reg.normalize_template_id(name, args);
         let args = folded.as_slice();
+        if std::env::var("DCC_D196_DEBUG").is_ok() {
+            eprintln!("[d196-inst] {} <{:?}>", name, args);
+        }
         let key = TemplateRegistry::key_for(name, args);
         if !self.seen_class.insert(key) {
             return;
@@ -634,11 +1177,13 @@ impl<'a> TplResolver<'a> {
             if let CppDecl::Class(c) = &inst {
                 index_class(&mut self.env, c);
             }
-            let out_idx = self.push_out(anchor, inst.clone());
+            let point = self.inst_point(anchor);
+            let out_idx = self.push_out(point.clone(), inst.clone());
             self.queue.push_back(QueueItem {
                 decl: inst,
                 out_index: Some(out_idx),
                 in_template_body: false,
+                point,
             });
             return;
         }
@@ -677,17 +1222,340 @@ impl<'a> TplResolver<'a> {
             if let CppDecl::FreeFn { ret, name: rn, .. } = &renamed {
                 self.env.fn_ret.insert(rn.clone(), ret.clone());
             }
-            let out_idx = self.push_out(anchor, renamed.clone());
+            let point = self.inst_point(anchor);
+            let out_idx = self.push_out(point.clone(), renamed.clone());
             self.queue.push_back(QueueItem {
                 decl: renamed,
                 out_index: Some(out_idx),
                 in_template_body: false,
+                point,
             });
         }
     }
 
+    /// D114/D107: 当前类作用域链的**单一真源**遍历 —— 从 `env.class` 出发,
+    /// 沿 `class_bases` 上溯、`seen` 防环; 基类若为类模板特化 (`D : Base<int>`,
+    /// gcc `wide-int.h` 一族现场) 额外用 `reg.instance_class_name` 把
+    /// (基名, 实参) 换算成实例化键 (成员名表 / 成员别名表按实例化名建键,
+    /// 源形态基名命不中)。自由函数 / 全局上下文返空 (无当前类)。
+    fn current_class_chain(&self) -> Vec<String> {
+        let start = match &self.env.class {
+            Some(c) => c.clone(),
+            None => return Vec::new(),
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = vec![start];
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            out.push(c.clone());
+            if let Some(bases) = self.env.class_bases.get(&c) {
+                for (bname, bargs) in bases {
+                    stack.push(bname.clone());
+                    if let Some(args) = bargs {
+                        if let Some(inst) = self.reg.instance_class_name(bname, args) {
+                            stack.push(inst);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// D107: 名字 `name` 在当前类作用域 (含沿直接基类链上溯) 是否被某个
+    /// 成员遮蔽。真源是 `class_member_names` (由 `index_class` 单点填充, 数据
+    /// 成员/成员函数/成员函数模板/嵌套类名全收)；命中则说明这是一个非限定
+    /// 成员引用, 不得进入自由函数模板单态化。链遍历见 [`Self::current_class_chain`]。
+    fn name_hidden_by_current_class(&self, name: &str) -> bool {
+        self.current_class_chain().iter().any(|c| {
+            self.env
+                .class_member_names
+                .get(c)
+                .is_some_and(|s| s.contains(name))
+        })
+    }
+
+    /// D114 (CodeReview M3 防御护栏): 一个类型里是否**结构地**出现本 TU 某个模板形参名
+    /// (整名命中或限定名**首段**命中)。与 [`Self::type_is_dependent`] 的形参那一条同源,
+    /// 但**不查别名表** (否则会递归回 `member_alias_status`)。细则见 [`mentions_dep_param`]。
+    #[inline]
+    fn mentions_dep_param(&self, t: &MangleType) -> bool {
+        mentions_dep_param(&self.dep_params, t)
+    }
+
+    /// D114: 把类型里出现的「成员别名名」沿 [`TplEnv::class_typedefs`] 折成具体目标
+    /// 类型 (传递, 带上界防环)。这是本站根因的**第一条出路**: 别名目标已经具体时,
+    /// 调用点就该拿到真正的具体类型去单态化, 而不是拿着裸别名名产生下游无人能解析的
+    /// 伪实体, 也不是「一律判依赖 -> 交棒 sema」那样把本来能正常实例化的调用一起拦掉。
+    ///
+    /// 限定依赖名有三层真源, 本函数按形取用、不自拼副本:
+    ///   - 裸名 (`value_type`): 在当前类作用域链 `alias_scope` 上查 (非限定名查找语义);
+    ///   - 限定名 `C::x` (平粘类名): 按 (短类名, 末段) 查 [`TplEnv::class_typedefs`];
+    ///   - 限定名规范形态 `TplMember{模板名, 实例, 成员}`: 走已有的
+    ///     [`TemplateRegistry::instance_typedef`] (M55: `enable_if<B,T>::type` /
+    ///     `iterator_traits<P>::value_type` 就这么展开)。
+    ///
+    /// 折不动的一律**原样保留** (不是别名 / 目标不可解析 / 实例未进 `inst_cache` /
+    /// 超出深度), 由紧随的 [`Self::type_is_dependent`] 接手。本函数绝不猜测、
+    /// 绝不返回近似类型: 多折一步错值 = 踩红线。
+    fn resolve_member_aliases(
+        &self,
+        t: &MangleType,
+        alias_scope: &[String],
+        budget: u8,
+    ) -> MangleType {
+        if budget == 0 {
+            return t.clone();
+        }
+        let next = budget - 1;
+        let sub = |x: &MangleType| self.resolve_member_aliases(x, alias_scope, next);
+        match t {
+            MangleType::Class(n) => {
+                let bare = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+                // CodeReview M3: 依赖名**不得进折叠**。本函数在调用点是**先折后判**的,
+                // 一旦折成功形参名就被洗掉、随后的依赖判定再也看不见; 而别名表按**短名**
+                // 建键, `T::vt` 的头段 `T` 可能与某个同名具体类`T` 共用一个键 -> 静默拿到
+                // 那个类的别名目标 = 静默错类型 (踩红线)。当前因 `decl()` 不走查未实例化
+                // 模板体而不可达, 但 D112 既定方向随时可能激活它 —— 这里先按构造挡住。
+                if self.mentions_dep_param(t) {
+                    return t.clone();
+                }
+                match self.member_alias_status(bare, alias_scope) {
+                    // 折一次后继续递进 (别名指向另一个别名)
+                    AliasStatus::Resolved(target) => {
+                        self.resolve_member_aliases(&target, alias_scope, next)
+                    },
+                    AliasStatus::NotAnAlias | AliasStatus::Unresolvable => t.clone(),
+                }
+            },
+            MangleType::Pointer { to_cv, to } => MangleType::ptr_cv(*to_cv, Box::new(sub(to))),
+            MangleType::Reference { to_cv, to } => MangleType::lref_cv(*to_cv, Box::new(sub(to))),
+            MangleType::Array(inner, n) => MangleType::Array(Box::new(sub(inner)), *n),
+            MangleType::ArrayDyn(inner, sz) => {
+                MangleType::ArrayDyn(Box::new(sub(inner)), sz.clone())
+            },
+            MangleType::Complex(inner) => MangleType::Complex(Box::new(sub(inner))),
+            MangleType::Template { name, args } => MangleType::Template {
+                name: name.clone(),
+                args: args.iter().map(sub).collect(),
+            },
+            MangleType::TplMember {
+                name,
+                args,
+                member,
+                member_args,
+            } => {
+                // 限定依赖名的**规范形态**就是 `TplMember` (模板名 + 实例 + 成员),
+                // 而「取实例类里一个别名目标」早已有真源 —— 直接沿它拿目标再递进,
+                // 不另拼一份限定名字符串去查 (那会与已有真源漂移)。拿不到 (实例未进
+                // `inst_cache` / 不是别名) 时只递归实参、原名保留。
+                // D169: 成员实参表一并传进真源 (成员是成员别名模板时按位代入)。
+                match self.reg.instance_typedef(name, args, member, member_args) {
+                    Some(target) => self.resolve_member_aliases(&target, alias_scope, next),
+                    None => MangleType::TplMember {
+                        name: name.clone(),
+                        args: args.iter().map(sub).collect(),
+                        member: member.clone(),
+                        member_args: member_args.iter().map(sub).collect(),
+                    },
+                }
+            },
+            MangleType::Function { ret, params } => MangleType::Function {
+                ret: Box::new(sub(ret)),
+                params: params.iter().map(sub).collect(),
+            },
+            MangleType::VariadicPack(items) => {
+                MangleType::VariadicPack(items.iter().map(sub).collect())
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// D114: 名 `bare` 作为**成员别名**的三态判定 —— 「能不能折」与「是不是依赖」
+    /// 两条判定的共同真源 (两者必须共用一个谓词, 否则会出现「判定说不是别名、
+    /// 解析却本应能折」这种两边都不拦的漏洞)。
+    ///
+    /// 限定名按**末段**查 (表键是短类名): `a::Conf::value_type` 用 (头段短名 `Conf`,
+    /// 末段 `value_type`)。这一层不精确 (跨 namespace 的同短名类共用一个键) 由
+    /// [`merge_class_typedef`] 的冲突置 `None` 兜住 —— 目标不同就一律不可解析, 只有
+    /// 目标相同才折得出, 因此这里不会把限定头弄错就静默拿到另一个类的别名目标。
+    fn member_alias_status(&self, bare: &str, alias_scope: &[String]) -> AliasStatus {
+        if let Some(pos) = bare.rfind("::") {
+            let (head, tail) = (&bare[..pos], &bare[pos + 2..]);
+            // 头段可能仍是限定名 (`a::Conf` / `Outer::Inner`), 表按短类名建键 -> 取末段
+            let head_short = match head.rfind("::") {
+                Some(p) => &head[p + 2..],
+                None => head,
+            };
+            return match self
+                .env
+                .class_typedefs
+                .get(head_short)
+                .and_then(|m| m.get(tail))
+            {
+                Some(Some(t)) => AliasStatus::Resolved(t.clone()),
+                Some(None) => AliasStatus::Unresolvable,
+                // 头段类根本没进表 (函数体内局部类 / 未实例化偏特体等不覆盖形态):
+                // 若末段名在本 TU 里**确实是某个类的成员别名**, 就不敢断言「这不是别名」
+                // —— 同一个短名可能属于另一个未登记的类, 拼不拼得对无法判定 -> 保守不可解析。
+                None if self.env.alias_names.contains(tail) => AliasStatus::Unresolvable,
+                None => AliasStatus::NotAnAlias,
+            };
+        }
+        // 裸名: 沿当前类作用域链上溯 (非限定名查找语义), 多层都给目标时要一致
+        let mut found: Option<MangleType> = None;
+        let mut saw_conflict = false;
+        for c in alias_scope {
+            match self.env.class_typedefs.get(c).and_then(|m| m.get(bare)) {
+                // 该类没有这个成员别名: 沿链继续上溯
+                None => {},
+                // 有, 但并集时发现跨作用域同名给出不同目标 -> 不可解析
+                Some(None) => saw_conflict = true,
+                Some(Some(t)) => {
+                    // CodeReview M2 返工: **未代入**的模板别名目标必须跳过。派生于类模板时
+                    // (`struct derived : base_d<int>`, 链 = [derived, base_d, base_d_int])
+                    // 模板**源**键 `base_d` 存的是未代入的 `Class("D")`, 与实例键 `base_d_int`
+                    // 的 `Int` 截然不同 -> 旧实现当成冲突置不可解析, 把 libstdc++ 最高频的
+                    // 「继承来的成员别名」一整族误抑。它本来也折不动 (是依赖名), 跳过它对
+                    // 任何现已正确的路径无影响 (不会把原本 Resolved 的东西改成不 Resolved)。
+                    if self.mentions_dep_param(t) {
+                        continue;
+                    }
+                    if let Some(prev) = &found {
+                        // 链上多层同名且目标不同: 同样不可解析 (目标相同则幂等)
+                        if prev != t {
+                            return AliasStatus::Unresolvable;
+                        }
+                    } else {
+                        found = Some(t.clone());
+                    }
+                },
+            }
+        }
+        if saw_conflict {
+            return AliasStatus::Unresolvable;
+        }
+        match found {
+            Some(t) => AliasStatus::Resolved(t),
+            // CodeReview M1 返工: 链上未命中, 但该短名在本 TU 里**确是某个类的成员别名**
+            // (`tpl_id (s.v)` 在全局作用域、`v : S::vt`) -> 不可解析, 而不是「不是别名」。
+            // 否则两条判定会**两边都不拦** (调用点链为空时既折不动、也不判依赖),
+            // 裸别名名照旧被 bake 进伪实体签名 = D114 原症状在非成员调用点原样存活。
+            None if self.env.alias_names.contains(bare) => AliasStatus::Unresolvable,
+            None => AliasStatus::NotAnAlias,
+        }
+    }
+
+    /// D112: 一个类型 (含指针/引用/数组/模板实参/函数签名等嵌套位置) 是否
+    /// **依赖** —— 即其里出现本 TU 某个模板形参名 (`T`/`_Tp`/...)。[temp.dep]:
+    /// 形参名在模板被真正实参代入前不是具体类型, 对它的调用不能单态化。
+    ///
+    /// D114 扩第二条正交来源 ([temp.dep]/3「当前实例的成员」): 裸名是**成员别名**
+    /// (`hash_table::value_type`) 时同样依赖 —— 包含两种未命中情形 (共用
+    /// [`Self::member_alias_status`] 三态谓词): 当前类链上某类有该别名, 以及链上未命中
+    /// 但该短名在本 TU 里确是某个类的成员别名 (调用点在全局/命名空间作用域, 见
+    /// [`TplEnv::alias_names`])。本后端单态化
+    /// 只替换模板形参名、原先不替换类自身成员别名, 这类裸名在实例体内依旧未代入;
+    /// 而单态化产物按**被调模板锚点**插回声明流、早于提供该别名的实例类, sema 在
+    /// 全局作用域解析不到成员别名 → `unknown class type: value_type`。保守不单态化
+    /// (交棒 sema 在类作用域内解析) 宁可过度抑制, 绝不产出签名含裸别名名的伪实体。
+    ///
+    /// 注: 调用点已经先跑过 [`Self::resolve_member_aliases`] —— 能折成具体类型的别名
+    /// 到不了本判定 (因此不会把 `id (v)` (`v : S::vt`, `vt = int`) 这类本来可正常
+    /// 实例化的调用误拦); 这里只命中真正折不动的 (依赖目标 / 并集冲突 / 超深度)。
+    ///
+    /// `alias_scope` = 当前类作用域链 ([`Self::current_class_chain`], 全局上下文为空);
+    /// 由调用点算一次、随递归透传, 不在每个 `Class` 节点重走链 (避免大图二次开销)。
+    fn type_is_dependent(&self, t: &MangleType, alias_scope: &[String]) -> bool {
+        match t {
+            MangleType::Class(n) => {
+                let bare = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+                if self.dep_params.iter().any(|p| p == bare) {
+                    return true;
+                }
+                // D114: 限定名的**首段**是模板形参 (`Descriptor::value_type`) 同样是依赖名。
+                if let Some(pos) = bare.find("::") {
+                    let head = &bare[..pos];
+                    if self.dep_params.iter().any(|p| p == head) {
+                        return true;
+                    }
+                }
+                // 与 [`Self::resolve_member_aliases`] 共用同一个三态谓词: 只要该名**确实是**
+                // 成员别名 (无论是 Unresolvable 冲突, 还是 Resolved 但解析预算耗尽后原名
+                // 残留), 都判依赖 —— 两边口径不一致就会漏出签名含裸别名名的伪实体。
+                !matches!(self.member_alias_status(bare, alias_scope), AliasStatus::NotAnAlias)
+            },
+            MangleType::Pointer { to, .. } | MangleType::Reference { to, .. } => {
+                self.type_is_dependent(to, alias_scope)
+            },
+            MangleType::Array(inner, _) | MangleType::ArrayDyn(inner, _) => {
+                self.type_is_dependent(inner, alias_scope)
+            },
+            MangleType::Complex(inner) => self.type_is_dependent(inner, alias_scope),
+            MangleType::Template { args, .. } => {
+                args.iter().any(|a| self.type_is_dependent(a, alias_scope))
+            },
+            // D169: 成员实参表也参与依赖性判断 (与 mentions_dep_param 同一口径)。
+            MangleType::TplMember {
+                args, member_args, ..
+            } => args
+                .iter()
+                .chain(member_args.iter())
+                .any(|a| self.type_is_dependent(a, alias_scope)),
+            MangleType::Function { ret, params } => {
+                self.type_is_dependent(ret, alias_scope)
+                    || params
+                        .iter()
+                        .any(|p| self.type_is_dependent(p, alias_scope))
+            },
+            MangleType::VariadicPack(items) => {
+                items.iter().any(|i| self.type_is_dependent(i, alias_scope))
+            },
+            // M-2 返工: NtExpr 操作数可含 Class(形参名)，与同 TU 其它三处依赖遍历对齐。
+            MangleType::NtExpr(_, operands) => operands
+                .iter()
+                .any(|o| self.type_is_dependent(o, alias_scope)),
+            _ => false,
+        }
+    }
+
+    /// D112: 实参表 (已代入的模板实参 / 推得的调用实参类型) 是否含依赖项。
+    /// D114: `alias_scope` 为当前类作用域链 (成员别名依赖来源), 由调用点算一次。
+    fn any_arg_dependent(&self, args: &[MangleType], alias_scope: &[String]) -> bool {
+        args.iter().any(|a| self.type_is_dependent(a, alias_scope))
+    }
+
     /// 处理一个调用点: 把被调模板名改写为单态化后的 C 链接名
-    fn fn_call_site(&mut self, f: &mut CppExpr, args: &[CppExpr]) {
+    /// `args`: 调用点的实参列表 (D111: 可变, 用于补齐被省略的尾部默认实参)。
+    /// `is_call`: 是否真正的函数调用位 (`Call` 分支 = true; 而 `TemplateIdent` 作
+    /// **值**用时 = false, 此时绝不能补默认实参 —— 那会把一个取址/函数指针值变成调用)。
+    fn fn_call_site(&mut self, f: &mut CppExpr, args: &mut Vec<CppExpr>, is_call: bool) {
+        // D107: 非限定调用——无显式实参的 `foo(...)` (Ident) 或有显式模板实参的
+        // `foo<int>(...)` (TemplateIdent)——命中当前类 (含沿非依赖基类链上溯) 的
+        // 成员名时, 必须先交给 sema 的成员解析, 绝不能进入下面的自由函数模板单态化
+        // 路径。C++ [class.member.lookup]: 非限定名字查找在类作用域即命中成员并
+        // 停止, 外层/全局同名函数模板 (gcc wide-int.h 的 `wi::signop::sign_mask
+        // (const T&)` 与成员 `sign_mask()` 同名) 被成员遮蔽、根本不进候选集。
+        // 否则既会误入模板推导后假报 `no matching function`, 更会把成员调用劫持成
+        // 自由模板的**静默错值**。真源是 `class_member_names` (数据成员/成员函数/
+        // 成员函数模板/嵌套类全收), 不能用 `class_mfns` 侧写 (漏成员模板与数据成员)。
+        // 限定名 `ns::foo()` 由调用者显式指定作用域、语义绕过类成员查找, 不守卫。
+        let called = match &*f {
+            CppExpr::Ident(n) => Some(n.clone()),
+            CppExpr::TemplateIdent { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(called) = called {
+            if self.name_hidden_by_current_class(&called) {
+                return;
+            }
+        }
+        // D114: 当前类作用域链 (成员别名依赖判定的真源作用域), 本调用点只算一次、
+        // 随参数递归透传。全局上下文 (非成员函数体) 为空 不打开第二条依赖源。
+        let alias_scope = self.current_class_chain();
         // (a) 显式模板实参 `foo<int>(x)`
         if let CppExpr::TemplateIdent { name, args: targs } = &*f {
             let (name, targs) = (name.clone(), targs.clone());
@@ -700,6 +1568,43 @@ impl<'a> TplResolver<'a> {
                 },
             };
             let (idx, resolved) = resolved;
+            // D114: 先把实参里的成员别名折成具体类型, 再做依赖判定。
+            let resolved: Vec<MangleType> = resolved
+                .iter()
+                .map(|t| self.resolve_member_aliases(t, &alias_scope, ALIAS_RESOLVE_DEPTH))
+                .collect();
+            // D112: 显式模板实参本身依赖 (`vec<T>::f<T>()` 里写 `T`) —— 同样不能
+            // 单态化, 保持未解析交棒后续真正实例化。
+            if self.any_arg_dependent(&resolved, &alias_scope) {
+                return;
+            }
+            // D111(M-1): 显式模板实参 `foo<int>(x)` 也可省带默认值的尾部形参。补齐只在
+            // **安全**时进行 —— 形参表不含变参包、且被省略的恰是尾部连续段、且这段形参全部带
+            // Some(已解析默认)。省略了一个无默认/默认不可补齐的形参 = 非法调用, 干净拒绝,
+            // **绝不改写成缺参调用** (否则被调方读垃圾 -> 静默错值; `normalize_args` 只校验
+            // 模板形参元数、**不校验函数声明符形参元数**, 故此处必须自守, 不能声称已被 deduce/normalize 保证)。
+            if is_call {
+                let (nparams, has_pack) = match &self.reg.templates[idx].decl {
+                    CppDecl::FreeFn { params, .. } => (
+                        params.len(),
+                        params
+                            .iter()
+                            .any(|(_, t)| matches!(t, MangleType::VariadicPack(_))),
+                    ),
+                    _ => (0, false),
+                };
+                if !has_pack && args.len() < nparams {
+                    let d = &self.reg.templates[idx].fn_param_defaults;
+                    if d.len() != nparams || d[args.len()..].iter().any(|x| x.is_none()) {
+                        self.note_no_match(&name, &targs);
+                        return;
+                    }
+                    // 上方守卫已确证该段全 `Some`, 用 `flatten` 直取 (语义不变)。
+                    for e in d[args.len()..].iter().flatten() {
+                        args.push(e.clone());
+                    }
+                }
+            }
             // 实例名与候选下标都由**规范名**得出: 调用点重写出的 C 链接名必须与
             // `ensure_fn_instance` 产出的定义名一字不差。
             let canon = self.reg.canonical_name(&name);
@@ -732,12 +1637,24 @@ impl<'a> TplResolver<'a> {
             },
             _ => return,
         };
+        // NOTE(D107): 非限定调用命中当前类成员的遮蔽判定已上移到 fn_call_site
+        // 头部统一守卫 (对 Ident 与 TemplateIdent 同判, 真源 class_member_names,
+        // 含成员函数模板/数据成员/嵌套类/沿基类链)。此处不再重复侧写。
+        //
+        // 已知局限 (诚实登记, 不声称有兜底): 守卫只做「名字是否被成员遮蔽」这一件事,
+        // 命中即交棒 sema。而 sema **当前也不做成员侧重载集/元数可行性决议**——若类内
+        // 只有 `gg()` 而调用写成 `gg(3)`, 交棒后被 sema 静默按 0 参发成员调用 (得 -1),
+        // g++ 则是硬错 (`no matching function`)。这不是劫持成自由模板错值 (劫持会得到
+        // 全局 `gg` 的 200, 已由守卫消除), 而是「对非法调用过度宽容」——另一条失败轴。
+        // 在守卫里塞廉价元数粗筛反而会因**重载/默认参/可变参**而误硬拒合法代码 (如类内
+        // 同时有 `m()` 与 `m(int)`), 属负收益; 彻底修需在 sema 侧做成员候选可行性决议,
+        // 独立成站 (见收敛计划 §0.3 登记)。
         if !self.reg.has_template_named(&name) || self.env.plain_fns.contains(&name) {
             // 非模板名 / 已有同名普通函数: 让 sema 的常规重载决议接手
             return;
         }
         let mut tys: Vec<MangleType> = Vec::with_capacity(args.len());
-        for a in args {
+        for a in args.iter() {
             match infer_expr_ty(a, &self.env) {
                 Some(t) => tys.push(t),
                 // 推不出某个实参类型: 不做隐式实例化 (保守, 也不能据此报无匹配)
@@ -748,6 +1665,14 @@ impl<'a> TplResolver<'a> {
                     return;
                 },
             }
+        }
+        // D114: 推得的实参类型里可能是**当前类的成员别名** (`x : value_type`)。先沿
+        // `class_typedefs` 折成具体类型再推导, 让 `std::move (x)` 绑定到 `T = int`
+        // 而不是 `T = value_type` —— 后者会产出签名含裸别名名、下游无人能解析的
+        // 伪实体 (本站根因)。折不动的 (依赖目标 / 并集冲突 / 超深度) 原样保留,
+        // 由紧随的依赖判定保守拦下。
+        for t in tys.iter_mut() {
+            *t = self.resolve_member_aliases(t, &alias_scope, ALIAS_RESOLVE_DEPTH);
         }
         let Some((idx, resolved)) = self.reg.deduce_for_call(&name, &tys) else {
             if std::env::var_os("DCC_TPL_DEBUG").is_some() {
@@ -761,6 +1686,40 @@ impl<'a> TplResolver<'a> {
             self.note_no_match(&name, &tys);
             return;
         };
+        // M-1 返工: 守卫前置于任何 AST 变更 (D111 push) 之前，恢复「bail=零副作用」不变式。
+        // 同时检查 tys (推得且已折开别名) 与 resolved (代入后模板实参)。
+        let resolved: Vec<MangleType> = resolved
+            .iter()
+            .map(|t| self.resolve_member_aliases(t, &alias_scope, ALIAS_RESOLVE_DEPTH))
+            .collect();
+        if self.any_arg_dependent(&tys, &alias_scope)
+            || self.any_arg_dependent(&resolved, &alias_scope)
+        {
+            return;
+        }
+        // D111(M-1): 补齐被省略尾部形参的缺省实参 —— 与 deduce(B-1 已逐参保证省略段
+        // 带 Some 默认、且仅对非包模板放宽) 同一不变式: 只在「无变参包 且 省略的是尾部
+        // 连续段 且该段全 Some」时逐位补齐; 含包时不用 args.len() 倒推槽位 (会错补)。仅真调用 (is_call) 补。
+        if is_call {
+            let (nparams, has_pack) = match &self.reg.templates[idx].decl {
+                CppDecl::FreeFn { params, .. } => (
+                    params.len(),
+                    params
+                        .iter()
+                        .any(|(_, t)| matches!(t, MangleType::VariadicPack(_))),
+                ),
+                _ => (0, false),
+            };
+            if !has_pack && args.len() < nparams {
+                let d = &self.reg.templates[idx].fn_param_defaults;
+                if d.len() == nparams && d[args.len()..].iter().all(|x| x.is_some()) {
+                    // 上方守卫已确证该段全 `Some`, 用 `flatten` 直取 (语义不变)。
+                    for e in d[args.len()..].iter().flatten() {
+                        args.push(e.clone());
+                    }
+                }
+            }
+        }
         let canon = self.reg.canonical_name(&name);
         let name = canon.as_str();
         self.ensure_fn_instance(name, idx, &resolved);
@@ -849,9 +1808,18 @@ impl<'a> TplResolver<'a> {
                 }
                 self.env.class = prev;
             },
-            CppDecl::Namespace { body, .. } => {
+            CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
                 for inner in body.iter_mut() {
                     self.decl(inner);
+                }
+            },
+            // D168: extern "C"/"C++" 块体与 Namespace 同路重写/实例化驱动 ——
+            // libstdc++ 几乎整份头包在 `extern "C++" { ... }` 里, 缺本臂则块内
+            // 类模板既不实例化也不替换, 残留的 template-id 引用直落 sema
+            // 报 `unknown class type: __dcc_template_integral_constant_bool_n1`。
+            CppDecl::RawExternC(_text, inner) => {
+                for d in inner.iter_mut() {
+                    self.decl(d);
                 }
             },
             CppDecl::GlobalVar { ty, name, init, .. } => {
@@ -983,7 +1951,7 @@ impl<'a> TplResolver<'a> {
                 }
                 // 先尝试把被调名当模板调用解析/改写, 再递归 callee 子表达式
                 // (处理 `f(g(1))` 与 `obj.method()` 内嵌调用)
-                self.fn_call_site(f, args);
+                self.fn_call_site(f, args, true);
                 self.expr(f);
             },
             CppExpr::BinOp(_, l, r) => {
@@ -1047,6 +2015,21 @@ impl<'a> TplResolver<'a> {
                 self.env.pop_scope();
                 self.env.class = prev;
             },
+            // D71: **template-id 出现在非调用位**（作函数指针值 / 取址 / 赋值或
+            // 初始化的 RHS / 作实参传给非模板函数等）。调用位由 `Call` 分支经
+            // `fn_call_site` 把被调模板名单态化并改写成 C 链接名；但 `foo<T>` 作
+            // **值**用时不走 `Call`，原样留给 sema 的 `TemplateIdent` 分支，那里只
+            // 按普通 Ident `lookup_unqualified` 查具体函数符号 —— 函数模板名从未作
+            // 普通符号登记，查不中 → `undeclared template identifier`（libcpp
+            // `identifiers.cc` 首错 `alloc_node<cpp_hashnode>` 赋给函数指针字段）。
+            // 复用同一套单态化 + 改写逻辑（显式模板实参已完备，无需调用实参，
+            // 故传空 `args`）：命中注册表即产出实例并改写为 `Ident(C 名)`；
+            // `normalize_args` 无匹配时保持原样交回 sema（与改前行为一致，
+            // 绝不把已成功的路径变坏 —— 值位 template-id 此前一律失败）。
+            CppExpr::TemplateIdent { .. } => {
+                let mut no_args: Vec<CppExpr> = Vec::new();
+                self.fn_call_site(e, &mut no_args, false);
+            },
             _ => {},
         }
     }
@@ -1070,7 +2053,7 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             })
         },
         CppExpr::StrLit(_) | CppExpr::StrConcat(_) => {
-            Some(MangleType::Pointer(Box::new(MangleType::Char)))
+            Some(MangleType::ptr(Box::new(MangleType::Char)))
         },
         CppExpr::Ident(n) => env.lookup(n),
         CppExpr::This => env.class.clone().map(MangleType::Class),
@@ -1087,12 +2070,12 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
         CppExpr::PtrMember(o, m) => {
             let bt = infer_expr_ty(o, env)?;
             match bt {
-                MangleType::Pointer(inner) => field_of(&inner, m, env),
+                MangleType::Pointer { to: inner, .. } => field_of(&inner, m, env),
                 _ => None,
             }
         },
-        CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::Reference(Box::new(t))),
-        CppExpr::AddrOf(x) => infer_expr_ty(x, env).map(|t| MangleType::Pointer(Box::new(t))),
+        CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
+        CppExpr::AddrOf(x) => infer_expr_ty(x, env).map(|t| MangleType::ptr(Box::new(t))),
         CppExpr::Cast(t, _)
         | CppExpr::StaticCast { ty: t, .. }
         | CppExpr::ConstCast { ty: t, .. }
@@ -1107,9 +2090,8 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
                 let bt = infer_expr_ty(obj, env)?;
                 let owner = match bt {
-                    MangleType::Pointer(inner) | MangleType::Reference(inner) => {
-                        class_owner_of(&inner)
-                    },
+                    MangleType::Pointer { to: inner, .. }
+                    | MangleType::Reference { to: inner, .. } => class_owner_of(&inner),
                     other => class_owner_of(&other),
                 }?;
                 env.class_mfns.get(&owner)?.get(m.as_str()).cloned()
@@ -1124,7 +2106,8 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             crate::cpp::parser::UnaryOpKind::Deref => {
                 let t = infer_expr_ty(x, env)?;
                 match t {
-                    MangleType::Pointer(inner) | MangleType::Reference(inner) => Some(*inner),
+                    MangleType::Pointer { to: inner, .. }
+                    | MangleType::Reference { to: inner, .. } => Some(*inner),
                     _ => None,
                 }
             },
@@ -1143,8 +2126,10 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             crate::cpp::parser::BinOpKind::Index => {
                 let t = infer_expr_ty(l, env)?;
                 match t {
-                    MangleType::Pointer(inner) | MangleType::Reference(inner) => Some(*inner),
+                    MangleType::Pointer { to: inner, .. }
+                    | MangleType::Reference { to: inner, .. } => Some(*inner),
                     MangleType::Array(inner, _) => Some(*inner),
+                    MangleType::ArrayDyn(inner, _) => Some(*inner),
                     _ => None,
                 }
             },
@@ -1167,15 +2152,221 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
     env.class_fields.get(&owner)?.get(field).cloned()
 }
 
+/// 模板引用走查器的**去向**: 产出表 + 当前使用点的实例化位置。
+///
+/// 各 `collect_template_refs_from_*` 只把它原样往下传, 唯一改动 `point.ns` 的
+/// 地方是跨过命名空间边界 (见 `RefSink::enter_ns_child` / `leave_ns_child`),
+/// 于是每一条产出的引用都自带**它自己**那条使用点路径 —— 这是「按实例化点落位」
+/// (见 [`InstPoint`]) 能精确到命名空间体内位置的原因。
+struct RefSink {
+    /// 当前使用点 (top 由触发它的顶层声明给定, ns 随下降逐段延长)
+    point: InstPoint,
+    /// D195: 顶层 / 命名空间级 typedef·using 别名 → 目标类型 (共享, 每 TU 建一次)。
+    ///
+    /// 别名只是**另一个名字**, 完整性要求穿透到目标: `T v;` 要求 `T` 的目标
+    /// 完整。D195 把别名行的实例化推迟之后, 若不顺着别名再走一遍, 被推迟的
+    /// 实例化就永远等不到它真正的完整性使用点 (`wide_int` 全是这么用的)。
+    aliases: std::rc::Rc<std::collections::HashMap<String, MangleType>>,
+    /// D195: 别名链展开深度, 防自指别名 (`typedef A B;` 且 B 的目标又含 A) 递归。
+    alias_depth: usize,
+    /// 是否在命名空间**链**上 (一旦穿过类体 / `extern "C"` 块 / `export` 块,
+    /// 链就不再描述可容纳独立类定义的词法层 —— 清空, 实例退回顶层落位)
+    items: Vec<(String, Vec<MangleType>, InstPoint)>,
+    /// D199: 当前**词法可见**的「名字 → 声明类型」表 (所在函数的形参 + 已走过的
+    /// 局部声明)。收集器是纯句法走查, 看不见类型; 而「成员访问 / `sizeof(表达式)`」
+    /// 这两类完整性使用点的类型就藏在被访问的那个**对象名**的声明里
+    /// (`x.len` 要求 `x` 的类型完整)。没有这张表, 只经由引用/指针形参被用到的
+    /// 特化 (`int f (const wide_int_ref &x) { return x.len; }`) 永远不会进工作表 ——
+    /// 实测 24/26 只 generator TU 与 `gcc/cp` 的同一首错就是这么来的
+    /// (`invalid use of incomplete type
+    /// '__dcc_template_generic_wide_int_t_wide_int_ref_storage_n0'`, 触发点是
+    /// `gcc/wide-int.h:1289` `wide_int_storage::from` 体里的 `x.len` / `x.val`)。
+    /// 按函数进入/退出 (见 [`RefSink::enter_fn_scope`]), 与 [basic.scope.hiding] 一致。
+    ///
+    /// 存的是**作用域栈**而不是单张表: 成员访问的使用点可以在声明它的那个块之外
+    /// (循环体、嵌套块), 所以查名字必须沿栈由内向外看 ([basic.scope.block]);
+    /// 出块时整层丢弃, 于是同名变量在相邻块里换类型也不会互相污染。
+    vars: Vec<HashMap<String, MangleType>>,
+}
+
+impl RefSink {
+    fn push_ref(&mut self, name: &str, args: &[MangleType]) {
+        self.items
+            .push((name.to_string(), args.to_vec(), self.point.clone()));
+    }
+
+    /// 压一层词法作用域 (函数体 = 形参层, 复合语句 = 局部层)。
+    fn push_var_scope(&mut self, initial: Vec<(String, MangleType)>) {
+        let mut m = HashMap::new();
+        for (n, t) in initial {
+            if !n.is_empty() {
+                m.insert(n, t);
+            }
+        }
+        self.vars.push(m);
+    }
+
+    fn pop_var_scope(&mut self) {
+        self.vars.pop();
+    }
+
+    /// 声明一个本层可见的名字 (局部变量 / 形参)。
+    fn declare_var(&mut self, name: &str, ty: &MangleType) {
+        if !name.is_empty() {
+            if let Some(top) = self.vars.last_mut() {
+                top.insert(name.to_string(), ty.clone());
+            }
+        }
+    }
+
+    /// 沿作用域栈由内向外查名字 ([basic.scope.block] / [basic.scope.hiding])。
+    fn lookup_var(&self, name: &str) -> Option<MangleType> {
+        self.vars.iter().rev().find_map(|s| s.get(name).cloned())
+    }
+
+    /// 进入一个函数/构造/析构体的词法层: 形参名遮蔽外层一切同名, 离开时整层还原。
+    /// 顶层 `GlobalVar` 的名字不需要进来 —— 它们自己的臂已按 `Complete` 收集过类型,
+    /// 成员访问那次只是重复命中 `done` 短路, 无副作用。
+    fn enter_fn_scope(&mut self, params: &[(String, MangleType)]) {
+        self.push_var_scope(params.to_vec());
+    }
+
+    fn leave_fn_scope(&mut self) {
+        self.pop_var_scope();
+    }
+
+    /// 进入命名空间的一个子声明: 压上 `(命名空间名, 子声明在该体内的下标)`。
+    fn enter_ns_child(&mut self, ns: &str, local: usize) {
+        self.point.ns.push((ns.to_string(), local));
+    }
+
+    fn leave_ns_child(&mut self) {
+        self.point.ns.pop();
+    }
+
+    /// 穿过不能容纳独立类定义的词法层 (类体 / extern 块 / export 块):
+    /// 记录并清空链, 离开时恢复。
+    fn suspend_ns_chain(&mut self) -> Vec<(String, usize)> {
+        std::mem::take(&mut self.point.ns)
+    }
+
+    fn resume_ns_chain(&mut self, saved: Vec<(String, usize)>) {
+        self.point.ns = saved;
+    }
+}
+
+/// D195: 某个类型位置是否**要求完整类型**。
+///
+/// [temp.inst]/2: 类模板特化只在类型被「要求完整」的地方才被隐式实例化
+/// (定义对象、`sizeof`、成员访问、基类子句、按值形参…)。typedef/using 目标、
+/// 指针/引用所指、纯声明 (无体) 的返回/形参都**不**触发实例化。
+///
+/// 这不是学术洁癖, 而是 `gcc/wide-int.h` 的形状: `:336` 只前向声明
+/// `class wide_int_storage;`, `:343` 就是 `typedef generic_wide_int
+/// <wide_int_storage> wide_int;`, 而那个类的定义要到 `:1125`。g++ 在 `:343`
+/// 不实例化 (基类此时不完整也不报错), dcc 此前在收集阶段把它当使用点强行
+/// 实例化, 于是 generator 24/26、gcc/cp 大部分 TU 首错都是
+/// `base class 'wide_int_storage' is incomplete`。
+///
+/// `Deferred` 位置的引用因此**不进工作表** (也不进 `seen_class`), 留给后面
+/// 真正要求完整性的使用点按标准语义实例化。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Complete,
+    Deferred,
+}
+
+/// D195→D199: 一条**函数声明**的完整性画像: `(返回类型, 按值形参表)`。
+///
+/// 判据只有一个: 这条声明是不是**定义** ([dcl.fct]/6 + [temp.inst]/2)。
+///   * 定义 —— 函数体要构造返回对象、要按值拷贝/销毁形参, 两者都必须能量尺寸
+///     ⇒ `Complete`, 特化在这里被隐式实例化;
+///   * 纯声明 —— 既不要求返回类型完整, 也不要求按值形参完整 ⇒ `Deferred`。
+///
+/// g++ 15.3 逐条实测 (见夹具 `d199_completeness_def_vs_decl.cpp` 的 12 行
+/// oracle 表, 用「实例化必报错」的 `bad<N> : inc<N>` 形状区分实例化与否):
+/// `bad<1> f();` / `void h(bad<1> a);` 接受且不实例化;
+/// `bad<1> f() { return bad<1>(); }` / `void h(bad<1> a) {}` 则实例化并报错。
+///
+/// 两条历史偏差都由「判据取错位置」引起, 现在在这里一次收口:
+/// 1. 旧版返回类型**无条件** `Deferred` (注释写的是「返回类型无论声明还是定义
+///    都不要求」)。但 [dcl.fct]/6 的完整性要求恰恰在**定义**上, 于是
+///    `answer<1> g() { return answer<1>(); }` 这种「函数定义按值返回特化」的
+///    实例永远不进工作表 —— 而 sema 端 `build_function` 对定义本来就要求返回
+///    类型完整 (`src/cpp/sema.rs` 的 `require_complete_type(&ret_ty)`),
+///    两端口径不一致就得到 D184/D199 的那一墙:
+///    `invalid use of incomplete type '__dcc_template_*'`。`gcc/wide-int.h`
+///    里成百条 `inline wide_int_ref get_range (...) { ... }` **定义**全是这个
+///    形状, 这就是 generator 24/26 与整个 `gcc/` mainline 的首错。
+/// 2. 旧版形参用 `body.stmts.is_empty()` 当「是否定义」的代理 —— 空体定义
+///    (`void h(answer<1> a) {}`) 因此被误判成声明而推迟, 同上错位。
+///    `CppBody::is_decl` 才是解析端给出的唯一真源, 且与 sema 端同一个位。
+///
+/// 注意与 [`MangleType::Function`] 的区别: 函数**类型** (`void cb(bad<1>)`、
+/// `typedef bad<1> (*fp)(bad<1>)`) 无论出现在声明还是定义里都不要求签名类型
+/// 完整 (实测 g++ 三条全接受), 那条走它自己的臂, 不在这里。
+fn fn_needs(body: &CppBody) -> (Need, Need) {
+    if body.is_decl {
+        (Need::Deferred, Need::Deferred)
+    } else {
+        (Need::Complete, Need::Complete)
+    }
+}
+
+/// 函数类声明 (自由函数 / 成员函数 / 运算符函数) 的唯一收集口径:
+/// 签名按 [`fn_needs`] 判定, 然后下钻函数体。三条臂过去各写各的
+/// (运算符函数干脆没有臂, 落进 `_ => {}` 整体不收集 —— GCC 的
+/// `wide-int.h` 里 `operator-`/`operator+` 全是按值返回, 那些实例就这样
+/// 静默丢了), 现在一律走这里, 完整性规则只此一处。
+fn collect_fn_signature_and_body(
+    ret: &MangleType,
+    params: &[(String, MangleType)],
+    body: &CppBody,
+    done: &HashSet<String>,
+    out: &mut RefSink,
+) {
+    let (ret_need, param_need) = fn_needs(body);
+    collect_template_refs_from_type(ret, done, out, ret_need);
+    for (_, t) in params {
+        collect_template_refs_from_type(t, done, out, param_need);
+    }
+    // D199: 体要在**有形参名**的词法环境里走查 —— `x.len` 这类完整性使用点靠
+    // `RefSink::vars` 才知道 `x` 声明的是什么类型 (见该字段的注释)。
+    out.enter_fn_scope(params);
+    collect_template_refs_from_body(body, done, out);
+    out.leave_fn_scope();
+}
+
+/// D195: 收集**词法作用域级** (顶层与命名空间体内) 的 typedef / using 别名 → 目标类型。
+///
+/// 只收这一层: 类体内的成员别名 (`struct X { typedef T type; }`) 裸名高度重名,
+/// 按裸名建表会把两个不相干的别名当成同一个类型 —— 那是静默错值, 宁可不穿透。
+/// 头文件被 include 两次时的同名别名取先到的一条 (目标相同, 无差别)。
+fn collect_scope_typedefs(decls: &[CppDecl], out: &mut HashMap<String, MangleType>) {
+    for d in decls {
+        match d {
+            CppDecl::Typedef { target, name } => {
+                if !matches!(target, MangleType::Class(n) if n == name) {
+                    out.entry(name.clone()).or_insert_with(|| target.clone());
+                }
+            },
+            CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
+                collect_scope_typedefs(body, out);
+            },
+            _ => {},
+        }
+    }
+}
+
 /// 从声明中收集所有模板类型引用 (类模板)
 fn collect_template_refs_from_decl(
     d: &CppDecl,
     done: &HashSet<String>,
-    out: &mut Vec<(String, Vec<MangleType>)>,
+    out: &mut RefSink,
 ) {
     match d {
         CppDecl::GlobalVar { ty, init, .. } => {
-            collect_template_refs_from_type(ty, done, out);
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
             // 初始化式里的模板实例 (`int a = is_pointer<int*>::value;`) 同样是**使用点**:
             // 不走表达式遍历就不会触发实例化, sema 随后找不到那个类符号,
             // 只能报 `undeclared tpl static access: value`。
@@ -1186,39 +2377,90 @@ fn collect_template_refs_from_decl(
         CppDecl::FreeFn {
             ret, params, body, ..
         } => {
-            collect_template_refs_from_type(ret, done, out);
-            for (_, t) in params {
-                collect_template_refs_from_type(t, done, out);
-            }
-            collect_template_refs_from_body(body, done, out);
+            // D199: 返回类型与按值形参的完整性都由「声明 vs 定义」这一个判据决定,
+            // 见 `fn_needs`。旧版把返回类型无条件 `Deferred`, 正是
+            // `answer<1> g() { return answer<1>(); }` 那一墙的根因。
+            collect_fn_signature_and_body(ret, params, body, done, out);
         },
         CppDecl::Class(c) => {
+            if std::env::var("DCC_D196_DEBUG").is_ok() {
+                eprintln!(
+                    "[d196-class] {} members={}",
+                    c.name,
+                    c.members
+                        .iter()
+                        .map(|m| match m {
+                            CppDecl::MemberVar { name, init, .. } => {
+                                format!("{}:{:?}", name, init.as_ref().map(|e| format!("{:?}", e)).unwrap_or_default())
+                            },
+                            other => format!("{:?}", std::mem::discriminant(other)),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
             // 基类中的模板引用
             for base in &c.bases {
                 if let Some(args) = &base.template_args {
-                    out.push((base.name.clone(), args.clone()));
+                    out.push_ref(&base.name, args);
                 }
             }
+            // 类体内的使用点不能把实例落在类体里 (那会变成嵌套类), 链在此截断。
+            let saved = out.suspend_ns_chain();
             for m in &c.members {
                 collect_template_refs_from_decl(m, done, out);
             }
+            out.resume_ns_chain(saved);
         },
-        CppDecl::MemberVar { ty, .. } => {
-            collect_template_refs_from_type(ty, done, out);
+        CppDecl::MemberVar { ty, init, .. } => {
+            // 非静态数据成员决定类的大小, 必然要求完整类型。
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
+            // D196: 类内**静态成员初值**也是一个使用点 ([class.static.data]/5 的
+            // 常量要在本类被看见时就有值)。不收集它, 只出现在初值里的特化就永远不会
+            // 被实例化 —— `static const int v = traits<box<T>>::s;` 里的
+            // `traits<box<int>>` 正是这种引用 (GCC `gcc/wide-int.h:835-838` 的
+            // `is_sign_extended` / `needs_write_val_arg` 全是这个形状), sema 随后
+            // 既找不到实例类也折不出常量, 只能在 `box<int>::v` 的使用点报
+            // `identifier '__dcc_template_box_int' is not a value`。
+            // 与 `GlobalVar` 臂同一口径: 初值里的模板 id 走表达式遍历。
+            //
+            // 依赖形态不会在这里漏成噪声: 源模板体 (`CppDecl::Template`) 根本不进本
+            // 收集器 (上面 `Template` 无臂, 落 `_ => {}`), 能走到这里的只有代入实参
+            // 之后的实例声明, 其初值里的 `TplStaticAccess` 实参已是具体类型。
+            if let Some(e) = init {
+                if std::env::var("DCC_D196_DEBUG").is_ok() {
+                    eprintln!("[d196-collect] MemberVar init={:?}", e);
+                }
+                collect_template_refs_from_expr(e, done, out);
+            }
         },
         CppDecl::MemberFn {
             ret, params, body, ..
         } => {
-            collect_template_refs_from_type(ret, done, out);
-            for (_, t) in params {
-                collect_template_refs_from_type(t, done, out);
-            }
-            collect_template_refs_from_body(body, done, out);
+            // D199: 与自由函数同口径 (类内声明的返回/按值形参不要求完整,
+            // 类外定义要求) —— 见 `fn_needs`。
+            collect_fn_signature_and_body(ret, params, body, done, out);
         },
-        CppDecl::Ctor { params, inits, body, .. } => {
+        // D199: 运算符函数此前**没有臂** (落进 `_ => {}`, 连函数体都不收集),
+        // 于是 `wide_int_ref operator- (const wide_int_ref&)` 这类按值返回的
+        // 定义既不实例化返回类型也不下钻体 —— 与 FreeFn/MemberFn 同一规则。
+        CppDecl::OperatorFn {
+            ret, params, body, ..
+        } => {
+            collect_fn_signature_and_body(ret, params, body, done, out);
+        },
+        CppDecl::Ctor {
+            params,
+            inits,
+            body,
+            ..
+        } => {
+            // 构造函数没有返回类型, 形参表仍按「声明 vs 定义」判定。
+            let (_, param_need) = fn_needs(body);
             for (_, t) in params {
-                collect_template_refs_from_type(t, done, out);
+                collect_template_refs_from_type(t, done, out, param_need);
             }
+            out.enter_fn_scope(params);
             // 构造初始化列表的实参 (`X() : v(is_pointer<int*>::value) {}`)
             for i in inits {
                 for a in &i.args {
@@ -1226,17 +2468,52 @@ fn collect_template_refs_from_decl(
                 }
             }
             collect_template_refs_from_body(body, done, out);
+            out.leave_fn_scope();
         },
         CppDecl::Dtor { body, .. } => {
+            // 析构没有形参, 但仍要开一层干净词法环境 (体内的局部声明只在本层可见)。
+            out.enter_fn_scope(&[]);
             collect_template_refs_from_body(body, done, out);
+            out.leave_fn_scope();
         },
         CppDecl::Typedef { target, .. } => {
-            collect_template_refs_from_type(target, done, out);
+            // D195: 别名只是给类型起名, 不要求完整类型 ([temp.inst]/2) ——
+            // 这里若照样实例化, `typedef generic_wide_int<wide_int_storage> wide_int;`
+            // 就会在基类还不完整的行上实例化它 (见 `Need` 的注释)。
+            collect_template_refs_from_type(target, done, out, Need::Deferred);
         },
-        CppDecl::Namespace { body, .. } => {
+        CppDecl::Namespace { name, body } | CppDecl::InlineNamespace { name, body } => {
+            // 命名空间是可容纳独立类定义的**词法层**: 把使用点在体内的下标
+            // (与 `filter_template_decls` 同口径 —— 模板声明不占位) 压进链,
+            // 让实例落回它真正的实例化点。匿名命名空间没有可书写的名字,
+            // 维持顶层落位。
+            let ns = match name.as_deref() {
+                Some(n) => n.to_string(),
+                None => String::new(),
+            };
+            let mut local = 0usize;
             for inner in body {
+                if !ns.is_empty() {
+                    out.enter_ns_child(&ns, local);
+                }
                 collect_template_refs_from_decl(inner, done, out);
+                if !ns.is_empty() {
+                    out.leave_ns_child();
+                }
+                if !is_template_like_decl(inner) {
+                    local += 1;
+                }
             }
+        },
+        // D168: 与 Namespace 同路 (extern "C++" 块内的模板引用也要被收集驱动)。
+        // 但 `extern "C"` 块会把落进来的声明推成 C 链接, 实例类绝不能落进去
+        // —— 链在此截断 (见 `suspend_ns_chain`)。
+        CppDecl::RawExternC(_, inner) | CppDecl::ExportBlock(inner) => {
+            let saved = out.suspend_ns_chain();
+            for d in inner {
+                collect_template_refs_from_decl(d, done, out);
+            }
+            out.resume_ns_chain(saved);
         },
         _ => {},
     }
@@ -1256,35 +2533,91 @@ fn collect_template_refs_from_decl(
 fn collect_template_refs_from_type(
     ty: &MangleType,
     done: &HashSet<String>,
-    out: &mut Vec<(String, Vec<MangleType>)>,
+    out: &mut RefSink,
+    need: Need,
 ) {
     match ty {
         MangleType::Template { name, args } => {
             if done.contains(&TemplateRegistry::key_for(name, args)) {
                 return;
             }
-            for a in args {
-                collect_template_refs_from_type(a, done, out);
+            // D195: 不要求完整类型的位置 (别名目标 / 指针所指 / 声明的返回类型…)
+            // 不触发隐式实例化, 整棵子树跳过 —— 内层实参只在外层真被实例化时才要。
+            if need == Need::Deferred {
+                return;
             }
-            out.push((name.clone(), args.clone()));
+            for a in args {
+                collect_template_refs_from_type(a, done, out, need);
+            }
+            out.push_ref(name, args);
         },
-        MangleType::Pointer(t) | MangleType::Reference(t) | MangleType::Array(t, _) => {
-            collect_template_refs_from_type(t, done, out)
+        MangleType::Pointer { to: t, .. } | MangleType::Reference { to: t, .. } => {
+            // 指针/引用永远不需要所指类型完整 ([basic.types]/4)。
+            collect_template_refs_from_type(t, done, out, Need::Deferred)
         },
-        MangleType::TplMember { name, args, .. } => {
+        // 数组元素要求完整类型, 但数组类型自己只是别名目标时沿用外层判定。
+        MangleType::Array(t, _) => collect_template_refs_from_type(t, done, out, need),
+        // [dcl.array]/5: `Deferred` 边界是一个**显式**边界表达式 (例如
+        // `int globals[traits<int>::s + 2]`), 它的值要靠类模板特化的成员常量 ——
+        // 不触发实例化, sema 那边就永远查不到值 (旧代码在这里连维度都直接丢掉,
+        // 于是这个对象被静默编成 4 字节)。依赖边界 `Dep` 仍不触发 (它要的是实参)。
+        MangleType::ArrayDyn(t, sz) => {
+            collect_template_refs_from_type(t, done, out, need);
+            if let Some(b) = sz.deferred() {
+                collect_template_refs_from_expr(&b.expr, done, out);
+            }
+        },
+        MangleType::Function { ret, params } => {
+            // D199: 函数**类型** (不是函数声明) 的签名永不要求完整类型 ——
+            // `void f(void cb(bad<1>));`、`typedef bad<1> (*fp)(bad<1>);`、
+            // 甚至定义里的 `void f(bad<1> (*cb)(bad<1>)) {}` 三条 g++ 全部接受
+            // 且不实例化。旧代码把外层 `need` 透传给形参, 在「定义 = Complete」
+            // 的新口径下会把签名类型误升级成要求完整 (过度纠正), 这里显式封口。
+            collect_template_refs_from_type(ret, done, out, Need::Deferred);
+            for p in params {
+                collect_template_refs_from_type(p, done, out, Need::Deferred);
+            }
+        },
+        MangleType::TplMember {
+            name,
+            args,
+            member_args,
+            ..
+        } => {
+            // 限定成员类型 (`__conditional<C>::type`) 的**解析本身**就要有实例类,
+            // 与完整性要求无关, 故这一支不受 `need` 抑制。
             if done.contains(&TemplateRegistry::key_for(name, args)) {
                 return;
             }
             for a in args {
-                collect_template_refs_from_type(a, done, out);
+                collect_template_refs_from_type(a, done, out, need);
             }
-            out.push((name.clone(), args.clone()));
+            // D169: 成员实参表自身也可能引用需要实例化的类模板
+            // (`__conditional<C>::template type<vector<int>, X>`), 不递进就漏开。
+            for a in member_args {
+                collect_template_refs_from_type(a, done, out, Need::Complete);
+            }
+            out.push_ref(name, args);
         },
         // [temp.dep.constexpr]: 依赖非类型子式的操作数可能引用类模板
         // (`enable_if<!is_pointer<T>::value, int>`), 不递进就会漏开实例化。
         MangleType::NtExpr(_, operands) => {
             for a in operands {
-                collect_template_refs_from_type(a, done, out);
+                collect_template_refs_from_type(a, done, out, Need::Complete);
+            }
+        },
+        // D195: **别名穿透** —— `T v;` 里 `T` 若是 `typedef G<A> T;`, 要求完整的是
+        // `G<A>` 本身。D195 不再在别名声明处实例化, 于是完整性使用点必须顺着别名
+        // 表再走一层, 否则被推迟的实例化永远等不到触发它的点 (`gcc/wide-int.h`
+        // 的 `wide_int` 全是这个形状)。深度上限只防自指别名。
+        MangleType::Class(n) => {
+            let target = out.aliases.get(n.as_str()).cloned();
+            if let Some(target) = target {
+                if out.alias_depth < 8 {
+                    out.alias_depth += 1;
+                    collect_template_refs_from_type(&target, done, out, need);
+                    out.alias_depth -= 1;
+                }
             }
         },
         _ => {},
@@ -1295,7 +2628,7 @@ fn collect_template_refs_from_type(
 fn collect_template_refs_from_body(
     body: &CppBody,
     done: &HashSet<String>,
-    out: &mut Vec<(String, Vec<MangleType>)>,
+    out: &mut RefSink,
 ) {
     for stmt in &body.stmts {
         collect_template_refs_from_stmt(stmt, done, out);
@@ -1306,22 +2639,27 @@ fn collect_template_refs_from_body(
 fn collect_template_refs_from_stmt(
     s: &CppStmt,
     done: &HashSet<String>,
-    out: &mut Vec<(String, Vec<MangleType>)>,
+    out: &mut RefSink,
 ) {
     match s {
-        CppStmt::LocalVar { ty, init, .. } | CppStmt::StaticLocal { ty, init, .. } => {
-            collect_template_refs_from_type(ty, done, out);
+        // D199: 局部变量声明要把**名字**记进词法表 —— 它是体内成员访问使用点
+        // (`FIXED_WIDE_INT (N) result; result.set_len (result.write_val (...))`) 唯一
+        // 的类型来源。没有这一步, 只有形参能被解析, 体里现场定义的特化对象就仍然
+        // 只能靠它自己的类型位置 (那本来已按 `Complete` 收集), 而其后续 `.` 访问
+        // 走不到任何使用点。
+        CppStmt::LocalVar { ty, name, init, .. } | CppStmt::StaticLocal { ty, name, init, .. } => {
+            out.declare_var(name, ty);
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
             if let Some(e) = init {
                 collect_template_refs_from_expr(e, done, out);
             }
         },
-        CppStmt::LocalVarList { spec, declarators } => {
-            // 共享的 decl-specifier 只出现一次, 但每个 declarator 的初始化式都要扫。
-            collect_template_refs_from_type(&spec.ty, done, out);
-            for d in declarators {
-                if let Some(e) = &d.init {
-                    collect_template_refs_from_expr(e, done, out);
-                }
+        CppStmt::LocalVarList { .. } => {
+            // 共享的 decl-specifier 只出现一次, 但每个 declarator 的**类型与名字**
+            // 各不相同。统一走 `as_local_var_stmts` 归约 (与下游同一真源), 于是不必
+            // 在这里重写一遍「哪个 declarator 是指针 / 数组」的规则, 也不会漏登记名字。
+            for one in s.as_local_var_stmts().unwrap_or_default() {
+                collect_template_refs_from_stmt(&one, done, out);
             }
         },
         CppStmt::Expr(e) | CppStmt::Return(Some(e)) => {
@@ -1344,6 +2682,8 @@ fn collect_template_refs_from_stmt(
             step,
             body,
         } => {
+            // D199: `for` 的 init 声明有自己的作用域 ([stmt.select]/1), 出循环即失效。
+            out.push_var_scope(Vec::new());
             if let Some(i) = init {
                 collect_template_refs_from_stmt(i, done, out);
             }
@@ -1354,8 +2694,16 @@ fn collect_template_refs_from_stmt(
                 collect_template_refs_from_stmt(s, done, out);
             }
             collect_template_refs_from_body(body, done, out);
+            out.pop_var_scope();
         },
-        CppStmt::Block(b) => collect_template_refs_from_body(b, done, out),
+        // D199: 复合语句是一层词法作用域, 块内声明的名字出了块就不可见 ——
+        // 不弹层会让后一个块里同名不同类型的变量查到一个错ing的类型, 那正是
+        // 「静默错值」的形状, 所以按块进出。
+        CppStmt::Block(b) => {
+            out.push_var_scope(Vec::new());
+            collect_template_refs_from_body(b, done, out);
+            out.pop_var_scope();
+        },
         CppStmt::Decl(d) => collect_template_refs_from_decl(d, done, out),
         _ => {},
     }
@@ -1365,11 +2713,11 @@ fn collect_template_refs_from_stmt(
 fn collect_template_refs_from_expr(
     e: &CppExpr,
     done: &HashSet<String>,
-    out: &mut Vec<(String, Vec<MangleType>)>,
+    out: &mut RefSink,
 ) {
     match e {
         CppExpr::Cast(ty, inner) | CppExpr::StaticCast { ty, expr: inner } => {
-            collect_template_refs_from_type(ty, done, out);
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
             collect_template_refs_from_expr(inner, done, out);
         },
         CppExpr::Call(f, args) => {
@@ -1393,19 +2741,65 @@ fn collect_template_refs_from_expr(
         CppExpr::UnaryOp(_, x) | CppExpr::Ref(x) | CppExpr::AddrOf(x) => {
             collect_template_refs_from_expr(x, done, out);
         },
+        // D199: **成员访问 = 完整性使用点** ([temp.inst]/2 的用法表: 「access to a
+        // member required for an incomplete class is ill-formed」)。
+        //
+        // 这是本机制的第二个触发通道, 也是 24/26 只 generator TU 与 `gcc/cp` 那一墙
+        // 的真正来源: 被访问的对象是**引用/指针形参**, 于是它从未出现在任何「要求
+        // 完整类型」的类型位置上 ——
+        //   wide-int.h:1442  template <int N>
+        //                    inline FIXED_WIDE_INT (N)
+        //                    fixed_wide_int_storage <N>::from (const wide_int_ref &x, signop sgn)
+        //                    { ... x.len ... x.val ... x.precision ... }
+        //   `const wide_int_ref &` 是引用 ⇒ [basic.types]/4 ⇒ 收集端天然 `Deferred`
+        //   (D195 的契约, 不能改), 而 `x.len` 要求 `wide_int_ref` 的目标
+        //   `generic_wide_int<wide_int_ref_storage<false>>` **完整** ⇒ 必须在这里触发
+        //   隐式实例化。指针成员访问 (`p->m`) 同一个理由, 解一层指针即可。
+        //
+        // 类型来自被访问对象**名字**的声明 ([basic.lookup.unqual] 的词法查找, 见
+        // [`RefSink::vars`]), 因为表达式树上没有类型信息; 名字查不到就什么都不做
+        // —— 宁可少一个实例化候选 (那会回到今天这条诚实硬错), 也不许凭猜测把一个
+        // 无关特化塞进工作表 (那是静默错值的形状)。
         CppExpr::Member(o, _) | CppExpr::PtrMember(o, _) => {
+            if let CppExpr::Ident(n) = &**o {
+                if let Some(declared) = out.lookup_var(n) {
+                    // `.` 剥引用, `->` 剥指针; 剩下的目标类型按 `Complete` 收集
+                    // (别名会由 `MangleType::Class` 臂自己穿透)。
+                    let target = match (e, &declared) {
+                        (CppExpr::Member(..), MangleType::Reference { to, .. }) => Some((**to).clone()),
+                        (CppExpr::PtrMember(..), MangleType::Pointer { to, .. }) => Some((**to).clone()),
+                        _ => Some(declared),
+                    };
+                    if let Some(t) = target {
+                        collect_template_refs_from_type(&t, done, out, Need::Complete);
+                    }
+                }
+            }
             collect_template_refs_from_expr(o, done, out);
         },
         CppExpr::TypedInitList { ty, elems } => {
-            collect_template_refs_from_type(ty, done, out);
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
             for e in elems {
                 collect_template_refs_from_expr(e, done, out);
             }
         },
+        // D195: `sizeof(T)` / `typeid(T)` **要求完整类型** ([temp.inst]/2 的用法表),
+        // 类型操作数必须参与实例化收集。此前只有别的使用点 (定义对象 / 基类子句)
+        // 会触发实例化, 于是「仅在 sizeof 里出现的特化」永远不完整 —— 实测
+        // `sizeof(G<int>)` 单独一条就报 `invalid use of incomplete type
+        // '__dcc_template_G_int'`。
+        CppExpr::Sizeof(arg) => match arg {
+            crate::cpp::parser::SizeofArg::Type(t) => {
+                collect_template_refs_from_type(t, done, out, Need::Complete)
+            }
+            crate::cpp::parser::SizeofArg::Expr(x) => collect_template_refs_from_expr(x, done, out),
+            crate::cpp::parser::SizeofArg::Pack(_) => {},
+        },
+        CppExpr::TypeidType(t) => collect_template_refs_from_type(t, done, out, Need::Complete),
         CppExpr::TplStaticAccess { name, args, .. }
             if !done.contains(&TemplateRegistry::key_for(name, args)) =>
         {
-            out.push((name.clone(), args.clone()));
+            out.push_ref(name, args);
         },
         _ => {},
     }
@@ -1447,6 +2841,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             body,
             is_noexcept,
             trailing_ret_type,
+            is_static,
+            is_inline,
         } => CppDecl::FreeFn {
             ret: replace_template_type(ret, reg),
             name: name.clone(),
@@ -1459,6 +2855,18 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             trailing_ret_type: trailing_ret_type
                 .as_ref()
                 .map(|t| replace_template_type(t, reg)),
+            // D-LINKAGE: 链接性属于**声明本身**, 类型替换不得丢弃它
+            // (丢了就把 `static inline` 变回强符号, 本函数改写的是同一条声明)。
+            is_static: *is_static,
+            // D175: 同理 `inline` 位必须原样带过。本函数对**整个 TU 的每一条声明**
+            // 都跑 (见 [`lower_decls_native`] 里的
+            // `replace_template_types_in_decls(&all_decls, ..)`), 它只是把类型树里的
+            // 模板引用换成实例名 —— **不是**实例化本身。在这里写死 `is_inline: true`
+            // 等于把 TU 里所有自由函数都判成模糊链接 (普通外部链接函数被发成 `W`,
+            // 与「全都改成 weak 不是本问题的解」同一条禁令)。真正的实例化产物由
+            // `template::substitute_decl` / [`rename_tpl_fn_inst`] 打上隐式 inline,
+            // 那里跑的就只有实例化出来的声明。
+            is_inline: *is_inline,
         },
         CppDecl::Class(c) => {
             let new_bases = c
@@ -1500,6 +2908,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_const,
             is_static,
             init,
+            bit_width,
         } => CppDecl::MemberVar {
             ty: replace_template_type(ty, reg),
             name: name.clone(),
@@ -1508,6 +2917,9 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_const: *is_const,
             is_static: *is_static,
             init: init.clone(),
+            // 位宽必须**原样透传**: 这一遍只换类型, 把位域换成普通成员就等于
+            // 悄悄改掉了布局 (见 `BitWidth`)。
+            bit_width: bit_width.clone(),
         },
         CppDecl::MemberFn {
             class,
@@ -1523,6 +2935,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_volatile,
             is_friend,
             is_static,
+            is_inline,
         } => CppDecl::MemberFn {
             class: class.clone(),
             ret: replace_template_type(ret, reg),
@@ -1540,6 +2953,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_volatile: *is_volatile,
             is_friend: *is_friend,
             is_static: *is_static,
+            // D175: 类型替换不改链接性 (见上面 FreeFn 臂的同一依据)。
+            is_inline: *is_inline,
         },
         CppDecl::Ctor {
             class,
@@ -1549,6 +2964,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_virtual,
             is_explicit,
             is_noexcept,
+            is_inline,
         } => CppDecl::Ctor {
             class: class.clone(),
             params: params
@@ -1571,17 +2987,22 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_virtual: *is_virtual,
             is_explicit: *is_explicit,
             is_noexcept: *is_noexcept,
+            // D175: 类型替换不改链接性 (见上面 FreeFn 臂的同一依据)。
+            is_inline: *is_inline,
         },
         CppDecl::Dtor {
             class,
             body,
             is_virtual,
             is_noexcept,
+            is_inline,
         } => CppDecl::Dtor {
             class: class.clone(),
             body: replace_template_types_in_body(body, reg),
             is_virtual: *is_virtual,
             is_noexcept: *is_noexcept,
+            // D175: 类型替换不改链接性 (见上面 FreeFn 臂的同一依据)。
+            is_inline: *is_inline,
         },
         CppDecl::Typedef { target, name } => CppDecl::Typedef {
             target: replace_template_type(target, reg),
@@ -1591,6 +3012,16 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             name: name.clone(),
             body: replace_template_types_in_decls(body, reg),
         },
+        // D160: inline namespace 体同样需要模板类型替换 (与 Namespace 同路)。
+        CppDecl::InlineNamespace { name, body } => CppDecl::InlineNamespace {
+            name: name.clone(),
+            body: replace_template_types_in_decls(body, reg),
+        },
+        // D168: extern "C"/"C++" 块体同样需要替换 (字段 0 原文交 lower 再发射,
+        // 不变; 只对字段 1 已解析块体递归, 与 D167 filter 同形)。
+        CppDecl::RawExternC(text, inner) => {
+            CppDecl::RawExternC(text.clone(), replace_template_types_in_decls(inner, reg))
+        },
         // 模板声明本身保留（会被过滤掉），但内部不替换
         other => other.clone(),
     }
@@ -1599,46 +3030,41 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
 /// 把类型里的**依赖限定名前缀**绑定到模板实参。
 ///
 /// `typedef typename Iter::value_type value_type;` 在模板体里被 parser 存成整体
-/// 限定名 `MangleType::Class("Iter::value_type")`，而 `template::substitute_type`
-/// 只替换「整名恰好等于形参」的类型，所以形参会作为前缀残留在实例类体里，
+/// 限定名 `MangleType::Class("Iter::value_type")`。形参会作为前缀残留在实例类体里,
 /// 导致 `traits<MyIt>::value_type` / `std::iterator_traits<It>::reference` 这类
 /// 「模板成员 typedef」在 sema 里解析不出来 (报 unknown class type)。
 ///
 /// 规则是通用的：仅当限定名的**首段**等于某个模板形参名，且对应实参是类类型时，
 /// 把首段换成实参类名 (`Iter::value_type` → `MyIt::value_type`)；其它限定名
-/// (`std::X` 等) 原样保留。不按任何具体类型名/夹具名特判。
+/// (`std::X` 等) 原样保留。不按任何具体类型名/夹具名特判。两条规则的真源是
+/// `template::substitute_type`（D114 后它已覆盖「整名」与「限定名首段」两形，
+/// 并在实参是类模板时给出 `TplMember` 规范形态），本函数只多留一条它没有的
+/// `TplMember` 空实参规则。
 fn bind_dependent_qualifier(ty: &MangleType, params: &[String], args: &[MangleType]) -> MangleType {
-    /// 首段命中形参且实参为类类型时返回替换后的整体名
-    fn rebind_prefix(n: &str, params: &[String], args: &[MangleType]) -> Option<String> {
-        let pos = n.find("::")?;
-        let idx = params.iter().position(|p| *p == n[..pos])?;
-        match args.get(idx) {
-            Some(MangleType::Class(an)) => Some(format!("{}{}", an, &n[pos..])),
-            _ => None,
-        }
-    }
     match ty {
-        MangleType::Class(n) => {
-            if let Some(idx) = params.iter().position(|p| p == n) {
-                if let Some(a) = args.get(idx) {
-                    return a.clone();
-                }
-            }
-            match rebind_prefix(n, params, args) {
-                Some(new_name) => MangleType::Class(new_name),
-                None => ty.clone(),
-            }
-        },
+        // D114 去重: 「形参整名代入」与「限定名首段代入」这两条规则的**单一真源**是
+        // `template::substitute_type`。此处曾各持一份 `rebind_prefix` 副本, 两份在
+        // 「实参类名带 elaborated 前缀」时口径不同 (副本留 `struct Foo::Inner`,
+        // 真源去前缀后再拼), 漂移会导致同一个依赖限定名在两条路径下得到不同实例名。
+        // 本函数只保留真源**没有**的那条独有规则: 下面的 `TplMember` 空实参形态。
+        MangleType::Class(_) => crate::cpp::template::substitute_type(ty, params, args),
         MangleType::TplMember {
             name,
             args: ta,
             member,
+            member_args,
         } => {
-            // `Param::member` 的 TplMember 形态 (args 为空): 展开成实参类的嵌套名
-            if ta.is_empty() {
+            // `Param::member` 的 TplMember 形态 (args 为空): 展开成实参类的嵌套名。
+            // D169: 仅当成员实参表为空时才能塌成 `Class(实参类名::成员)` ——
+            // 带实参表时目标是**成员别名模板**, 必须保留结构交给真源展开。
+            if ta.is_empty() && member_args.is_empty() {
                 if let Some(idx) = params.iter().position(|p| p == name) {
                     if let Some(MangleType::Class(an)) = args.get(idx) {
-                        return MangleType::Class(format!("{}::{}", an, member));
+                        // CodeReview m1: 与已委派出去的 `substitute_type` 同一口径 ——
+                        // 先剔 elaborated 前缀再拼, 否则同一个依赖限定名走两条路会得到
+                        // `Foo::m` / `struct Foo::m` 两种实例名 (正是本函数去重要消除的漂移)。
+                        let an_bare = crate::cpp::sema::elaborated_tag_name(an).unwrap_or(an);
+                        return MangleType::Class(format!("{an_bare}::{member}"));
                     }
                 }
             }
@@ -1649,22 +3075,40 @@ fn bind_dependent_qualifier(ty: &MangleType, params: &[String], args: &[MangleTy
                     .map(|a| bind_dependent_qualifier(a, params, args))
                     .collect(),
                 member: member.clone(),
+                member_args: member_args
+                    .iter()
+                    .map(|a| bind_dependent_qualifier(a, params, args))
+                    .collect(),
             }
         },
-        MangleType::Pointer(t) => {
-            MangleType::Pointer(Box::new(bind_dependent_qualifier(t, params, args)))
+        // D87: 依赖限定符折叠也不得丢所指 cv (与 `replace_template_type` 同一口径)。
+        MangleType::Pointer { to_cv, to: t } => {
+            MangleType::ptr_cv(*to_cv, Box::new(bind_dependent_qualifier(t, params, args)))
         },
-        MangleType::Reference(t) => {
-            MangleType::Reference(Box::new(bind_dependent_qualifier(t, params, args)))
+        MangleType::Reference { to_cv, to: t } => {
+            MangleType::lref_cv(*to_cv, Box::new(bind_dependent_qualifier(t, params, args)))
         },
         MangleType::Array(t, n) => {
             MangleType::Array(Box::new(bind_dependent_qualifier(t, params, args)), *n)
+        },
+        MangleType::ArrayDyn(t, sz) => {
+            MangleType::ArrayDyn(Box::new(bind_dependent_qualifier(t, params, args)), sz.clone())
         },
         MangleType::Template { name, args: ta } => MangleType::Template {
             name: name.clone(),
             args: ta
                 .iter()
                 .map(|a| bind_dependent_qualifier(a, params, args))
+                .collect(),
+        },
+        // D105: 函数类型的 ret 与 params 都递归回绑依赖限定前缀（与
+        // `replace_template_type` 同口径），否则未实例化类模板内 `typedef Ret Name(T);`
+        // 形参里的 `T::x` 在此漏绑、残留未绑定的 `Class("T::x")`。
+        MangleType::Function { ret, params: fp } => MangleType::Function {
+            ret: Box::new(bind_dependent_qualifier(ret, params, args)),
+            params: fp
+                .iter()
+                .map(|p| bind_dependent_qualifier(p, params, args))
                 .collect(),
         },
         other => other.clone(),
@@ -1691,6 +3135,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_const,
             is_static,
             init,
+            bit_width,
         } => CppDecl::MemberVar {
             ty: b(ty),
             name: name.clone(),
@@ -1699,6 +3144,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_const: *is_const,
             is_static: *is_static,
             init: init.clone(),
+            // 同上: 类型替换一遍**不得**丢位宽, 否则布局层看到的位域变成整字节成员。
+            bit_width: bit_width.clone(),
         },
         CppDecl::GlobalVar {
             ty,
@@ -1722,6 +3169,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             body,
             is_noexcept,
             trailing_ret_type,
+            is_static,
+            is_inline,
         } => CppDecl::FreeFn {
             ret: b(ret),
             name: name.clone(),
@@ -1729,6 +3178,10 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             body: body.clone(),
             is_noexcept: *is_noexcept,
             trailing_ret_type: trailing_ret_type.as_ref().map(&b),
+            // D-LINKAGE: 纯类型改写, 链接性必须原样带过 (丢了就等于把声明降级
+            // 成外部强符号)。
+            is_static: *is_static,
+            is_inline: *is_inline,
         },
         CppDecl::MemberFn {
             class,
@@ -1744,6 +3197,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_volatile,
             is_friend,
             is_static,
+            is_inline,
         } => CppDecl::MemberFn {
             class: class.clone(),
             ret: b(ret),
@@ -1758,6 +3212,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_volatile: *is_volatile,
             is_friend: *is_friend,
             is_static: *is_static,
+            is_inline: *is_inline,
         },
         CppDecl::Ctor {
             class,
@@ -1767,6 +3222,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_virtual,
             is_explicit,
             is_noexcept,
+            is_inline,
         } => CppDecl::Ctor {
             class: class.clone(),
             params: bp(ps),
@@ -1775,6 +3231,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_virtual: *is_virtual,
             is_explicit: *is_explicit,
             is_noexcept: *is_noexcept,
+            is_inline: *is_inline,
         },
         CppDecl::OperatorFn {
             class,
@@ -1783,6 +3240,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             body,
             ret,
             is_unary,
+            is_static,
+            is_inline,
         } => CppDecl::OperatorFn {
             class: class.clone(),
             op: op.clone(),
@@ -1790,6 +3249,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             body: body.clone(),
             ret: b(ret),
             is_unary: *is_unary,
+            is_static: *is_static,
+            is_inline: *is_inline,
         },
         CppDecl::Class(c) => CppDecl::Class(ClassDecl {
             name: c.name.clone(),
@@ -1822,6 +3283,22 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
                 .map(|d| bind_dependent_names(d, params, args))
                 .collect(),
         },
+        // D168: extern "C"/"C++" 块体同样绑定依赖名 (与 Namespace 同路)。
+        CppDecl::RawExternC(text, inner) => CppDecl::RawExternC(
+            text.clone(),
+            inner
+                .iter()
+                .map(|d| bind_dependent_names(d, params, args))
+                .collect(),
+        ),
+        // D160: inline namespace 体同样绑定依赖名 (与 Namespace 同路)。
+        CppDecl::InlineNamespace { name, body } => CppDecl::InlineNamespace {
+            name: name.clone(),
+            body: body
+                .iter()
+                .map(|d| bind_dependent_names(d, params, args))
+                .collect(),
+        },
         other => other.clone(),
     }
 }
@@ -1830,9 +3307,12 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
 fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType {
     match ty {
         MangleType::Template { name, args } => {
-            // [temp.arg.nontype]: 依赖常量子式先折成 `NonType` 再查实例名 (与
-            // `instantiate_class_ref` 的 key 同源, 否则类型替换静默不发生)
-            let folded = reg.fold_args(args);
+            // D203 / [temp.arg.nontype]: 折叠依赖常量子式 + 补齐省略的默认实参, 一次
+            // 到位 (`normalize_template_id`)。省略式 `rs<false>` 与完整式 `rs<false,true>`
+            // 必须是**同一个**实例名: 名字就地重算而实参表没补齐, 同一个类就会有两个
+            // 实体名 —— 一个有类体、一个只有壳 (实测 `member 'len' not found` 与
+            // `base class '..._n0' not found` 两条同一缺陷的不同报错)。
+            let folded = reg.normalize_template_id(name, args);
             let args = folded.as_slice();
             // 检查是否是已实例化的类模板
             //
@@ -1844,18 +3324,29 @@ fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType 
                 return MangleType::Class(inst_name);
             }
             // 未实例化，递归替换参数后保留
-            let new_args: Vec<MangleType> = args
-                .iter()
-                .map(|a| replace_template_type(a, reg))
-                .collect();
+            let new_args: Vec<MangleType> =
+                args.iter().map(|a| replace_template_type(a, reg)).collect();
             MangleType::Template {
                 name: name.clone(),
                 args: new_args,
             }
         },
-        MangleType::Pointer(t) => MangleType::Pointer(Box::new(replace_template_type(t, reg))),
-        MangleType::Reference(t) => MangleType::Reference(Box::new(replace_template_type(t, reg))),
-        MangleType::TplMember { name, args, member } => {
+        // D87: 折叠必须保持类型身份不变 —— 所指 cv 是身份的一部分。旧写法用
+        // `ptr`/`lref` 重建, 把 `const S *` 折成 `S *`: 本函数对**每个 TU 的每一条
+        // 声明**都跑 (上面的 `replace_template_types_in_decls`), 所以即使无模板的
+        // 自由函数重载也在这里丢了 cv, 与选错支/同名的两个症状同一个根。
+        MangleType::Pointer { to_cv, to: t } => {
+            MangleType::ptr_cv(*to_cv, Box::new(replace_template_type(t, reg)))
+        },
+        MangleType::Reference { to_cv, to: t } => {
+            MangleType::lref_cv(*to_cv, Box::new(replace_template_type(t, reg)))
+        },
+        MangleType::TplMember {
+            name,
+            args,
+            member,
+            member_args,
+        } => {
             // 先按**常量**试折: `is_pointer<int*>::value` 是值而不是类型,
             // 把它当成嵌套类名折成 `Class("实例::value")` 只能得到一个不存在的类。
             if let MangleType::NonType(v) = reg.fold_constant(ty) {
@@ -1869,34 +3360,55 @@ fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType 
             //
             // 实参表先折叠 (`enable_if<is_pointer<T*>::value,int>::type` 的首实参
             // 是个常量子式), 折叠后的 key 才与实例化时登记的一致。
-            let folded = reg.fold_args(args);
+            // D203: 实参表先归一 (折叠依赖常量子式 + 补齐省略的默认实参), 归一后的
+            // key 才与实例化时登记的一致: `enable_if<is_pointer<T*>::value,int>` 的首
+            // 实参是个常量子式, 而 `wide_int_ref_storage<false>` 少写了一个带默认的实参。
+            let folded = reg.normalize_template_id(name, args);
             let args = folded.as_slice();
-            if let Some(target) = reg.instance_typedef(name, args, member) {
+            // D169: 成员实参表同步折叠后传给真源; 带实参表时不能塌成
+            // `Class(实例::成员)` (那会把成员别名模板错当成嵌套类)。
+            let folded_m = reg.fold_args(member_args);
+            if let Some(target) = reg.instance_typedef(name, args, member, &folded_m) {
                 // 目标自身仍可能是模板引用 (`typedef A<T> type;`) -> 递归展开
                 return replace_template_type(&target, reg);
             }
-            if let Some(inst) = reg.instance_class_name(name, args) {
-                // 嵌套**类**成员 (`X<T>::node`) 才是“实例名::成员”这个类名
-                MangleType::Class(format!("{}::{}", inst, member))
-            } else {
-                let new_args: Vec<MangleType> = args
-                    .iter()
-                    .map(|a| replace_template_type(a, reg))
-                    .collect();
-                MangleType::TplMember {
-                    name: name.clone(),
-                    args: new_args,
-                    member: member.clone(),
+            if folded_m.is_empty() {
+                if let Some(inst) = reg.instance_class_name(name, args) {
+                    // 嵌套**类**成员 (`X<T>::node`) 才是“实例名::成员”这个类名
+                    return MangleType::Class(format!("{}::{}", inst, member));
                 }
+            }
+            let new_args: Vec<MangleType> =
+                args.iter().map(|a| replace_template_type(a, reg)).collect();
+            let new_margs: Vec<MangleType> = folded_m
+                .iter()
+                .map(|a| replace_template_type(a, reg))
+                .collect();
+            MangleType::TplMember {
+                name: name.clone(),
+                args: new_args,
+                member: member.clone(),
+                member_args: new_margs,
             }
         },
         // [temp.dep.constexpr]: 依赖非类型子式。操作数先递归展开 (内层可能本身就是
         // 一个能折的 `X<Args>::member`), 然后整棵试折 —— 叶子全成常量时子式就得到
         // `NonType`, 否则保留结构 (下一次实例化代入更多实参后再折)。
         MangleType::NtExpr(op, operands) => {
-            let new_ops: Vec<MangleType> =
-                operands.iter().map(|a| replace_template_type(a, reg)).collect();
+            let new_ops: Vec<MangleType> = operands
+                .iter()
+                .map(|a| replace_template_type(a, reg))
+                .collect();
             reg.fold_constant(&MangleType::NtExpr(*op, new_ops))
+        },
+        // D105: 函数类型的 ret 与 params 都要递归替换（否则模板内 `typedef Ret Name(T);`
+        // 实例化后 ret 随 spec.ty 被替换、params 里的依赖 T 却不替换，ret/params 身份不对称）。
+        MangleType::Function { ret, params } => MangleType::Function {
+            ret: Box::new(replace_template_type(ret, reg)),
+            params: params
+                .iter()
+                .map(|p| replace_template_type(p, reg))
+                .collect(),
         },
         other => other.clone(),
     }
@@ -1962,11 +3474,13 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
                     .map(|d| InitDeclarator {
                         layers: d.layers.clone(),
                         array_dims: d.array_dims.clone(),
+                        fn_params: d.fn_params.clone(),
                         name: d.name.clone(),
                         init: d
                             .init
                             .as_ref()
                             .map(|e| replace_template_types_in_expr(e, reg)),
+                        bit_width: d.bit_width.clone(),
                     })
                     .collect(),
             }
@@ -2092,6 +3606,14 @@ fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExp
 /// 需递归进入 namespace / export 块: 否则 `namespace std { template<class M>
 /// class lock_guard {...} }` 里的未实例化模板类体会交给 Sema, 其模板参数
 /// 类型 (如 `M`) 无法解析.
+///
+/// D167: `extern "C"` / `extern "C++"` 块 (`RawExternC`) 同样必须递归。libstdc++
+/// 几乎整份头文件都包在 `extern "C++" { namespace std { ... } }` 里, 早先这一路
+/// 缺失使块内**未实例化**的类模板 (如 `integral_constant`) 漏过滤、直落 `build_decl`
+/// 递归进主模板类体, 其成员 `static constexpr _Tp value` 的类型是裸模板形参
+/// `Class("_Tp")`, `convert_type` 只能报 `unknown class type: _Tp` (硬错) —— 正是本
+/// 函数 doc 头一句描述的失效形态, 只是此前只对 namespace / export 兑现。字段 0 是
+/// 交 `lower` 原样再发射的 extern "C" 原文, 保持不变; 只对字段 1 (已解析块体) 过滤。
 fn filter_template_decls(decls: &[CppDecl]) -> Vec<CppDecl> {
     decls
         .iter()
@@ -2106,10 +3628,141 @@ fn filter_template_decls(decls: &[CppDecl]) -> Vec<CppDecl> {
                 name: name.clone(),
                 body: filter_template_decls(body),
             },
+            // D160: inline namespace 体同样需过滤模板声明 (与 Namespace 同路)。
+            CppDecl::InlineNamespace { name, body } => CppDecl::InlineNamespace {
+                name: name.clone(),
+                body: filter_template_decls(body),
+            },
             CppDecl::ExportBlock(inner) => CppDecl::ExportBlock(filter_template_decls(inner)),
+            // D167: extern "C" / "C++" 块体同路递归过滤模板 (保留字段 0 的原文供
+            // `lower` 再发射), 否则 `extern "C++" { namespace std { template<...> … } }`
+            // 里的未实例化类模板会漏过滤、在 sema 撞 `unknown class type: <形参名>`。
+            CppDecl::RawExternC(text, inner) => {
+                CppDecl::RawExternC(text.clone(), filter_template_decls(inner))
+            },
             other => other.clone(),
         })
         .collect()
+}
+
+/// 调试用: 一条声明的简短标签 (DCC_DECL_ORDER)。
+fn decl_label(d: &CppDecl) -> String {
+    use CppDecl::*;
+    match d {
+        Class(c) => format!("Class({})", c.name),
+        Namespace { name, body } => format!(
+            "Ns({:?})[{}]",
+            name,
+            body.iter().map(decl_label).collect::<Vec<_>>().join(";")
+        ),
+        InlineNamespace { name, body } => format!(
+            "INs({:?})[{}]",
+            name,
+            body.iter().map(decl_label).collect::<Vec<_>>().join(";")
+        ),
+        RawExternC(_, inner) => {
+            format!("ExtC[{}]", inner.iter().map(decl_label).collect::<Vec<_>>().join(";"))
+        },
+        ExportBlock(inner) => {
+            format!("Export[{}]", inner.iter().map(decl_label).collect::<Vec<_>>().join(";"))
+        },
+        GlobalVar { name, .. } => format!("GVar({})", name),
+        FreeFn { name, .. } => format!("Fn({})", name),
+        Template { decl, .. } => format!("Tpl<{}>", decl_label(decl)),
+        CppDecl::Opaque(t) => format!("Opaque({})", t.trim().to_string().replace(' ', "_")),
+        _ => String::from("_"),
+    }
+}
+
+/// 合并声明: 把实例化声明按**实例化点**插回原始 (已剔除模板声明的) 序列。
+///
+/// 顶层那条循环是 M51 的原样: 锚点 `a` 的实例插在 `decls[a]` **之前** (= 紧跟在
+/// 它的实例化点声明之前)。新增的是「下沉」: 使用点在某个**具名命名空间体内**时,
+/// 实例插进那个命名空间的体内、使用点声明之前 —— 仅当 `decls[a]` 正是该链首段
+/// 所命名的命名空间时才成立, 否则退回顶层落位 (与修复前行为逐字一致)。
+///
+/// 为什么必须下沉: sema 是把 `CppDecl::Namespace` 当作**一条顶层声明**处理的
+/// (`build_decl` 进命名空间作用域后按序构建其成员)。所以插在命名空间声明之前
+/// = 排在命名空间体内一切定义之前 —— 实例类体里那些按值使用命名空间内类型的
+/// 成员 (`T items[N];` / `T one;`) 在 sema 的 `require_complete_type` 眼里还是
+/// 只有 `register_classes_deep` 登记过的**不完整占位类**, 报
+/// `invalid use of incomplete type`。下沉把「定义先于使用」这条 C++ 规则在
+/// 正确的词法层兑现, 与命名空间无关的形状 (模板与使用点都在顶层) 走原路。
+/// `decls[a]` 是否正是名为 `name` 的命名空间声明 (`merge_instantiated` 的下沉闸门)。
+///
+/// 下沉只在链首段与落位槽**逐字对上**时才做: 槽位是别的声明 (类 / 自由函数 /
+/// 匿名或不同名的命名空间 / extern 块) 就说明这条链不描述一个能容纳独立类定义的
+/// 词法层, 退回顶层落位 —— 保持修复前的行为, 绝不把声明塞进错误的可见作用域。
+fn is_named_namespace_at(decls: &[CppDecl], a: usize, name: &str) -> bool {
+    matches!(
+        decls.get(a),
+        Some(CppDecl::Namespace { name: n, .. })
+            | Some(CppDecl::InlineNamespace { name: n, .. })
+            if n.as_deref() == Some(name)
+    )
+}
+
+fn merge_instantiated(
+    decls: Vec<CppDecl>,
+    items: Vec<(usize, InstPoint, CppDecl)>,
+) -> Vec<CppDecl> {
+    use std::collections::{HashMap, VecDeque};
+    // 1. 分流: 能下沉的按「目标容器的顶层下标」分组, 其余留在本层。
+    let mut own: VecDeque<(usize, InstPoint, CppDecl)> = VecDeque::with_capacity(items.len());
+    let mut descend: HashMap<usize, Vec<(usize, InstPoint, CppDecl)>> = HashMap::new();
+    for (a, pt, d) in items {
+        // 先只**读**实例化点做决定, 再把声明 move 进对应的桶 (两条臂互斥)。
+        let sink = match pt.ns.first() {
+            Some((name, local)) if is_named_namespace_at(&decls, a, name) => Some((
+                *local,
+                InstPoint {
+                    top: *local,
+                    ns: pt.ns[1..].to_vec(),
+                },
+            )),
+            _ => None,
+        };
+        match sink {
+            Some((local, child)) => descend.entry(a).or_default().push((local, child, d)),
+            None => own.push_back((a, pt, d)),
+        }
+    }
+    // 2. 本层按锚点稳排插入 (own 已按锚点排好, 组内顺序 = 产生顺序 = 依赖顺序)。
+    let mut out: Vec<CppDecl> = Vec::with_capacity(decls.len() + own.len());
+    for (i, d) in decls.into_iter().enumerate() {
+        loop {
+            match own.front() {
+                Some((a, _, _)) if *a <= i => {
+                    let (_, _, dd) = own.pop_front().expect("front 已确认");
+                    out.push(dd);
+                },
+                _ => break,
+            }
+        }
+        // 3. 收到下沉实例的命名空间: 递归重排它的体内声明。
+        let d = match descend.remove(&i) {
+            Some(mut kids) => {
+                kids.sort_by_key(|(a, _, _)| *a);
+                match d {
+                    CppDecl::Namespace { name, body } => CppDecl::Namespace {
+                        name,
+                        body: merge_instantiated(body, kids),
+                    },
+                    CppDecl::InlineNamespace { name, body } => CppDecl::InlineNamespace {
+                        name,
+                        body: merge_instantiated(body, kids),
+                    },
+                    other => other,
+                }
+            },
+            None => d,
+        };
+        out.push(d);
+    }
+    for (_, _, d) in own {
+        out.push(d);
+    }
+    out
 }
 
 /// 把 C++ 顶层声明通过原生路径降级为 ast::Program.
@@ -2157,27 +3810,33 @@ pub fn lower_decls_native(decls: &[CppDecl]) -> Result<NativeLowered, NativeErro
 
     // 合并声明: 实例化声明 + 原始声明（过滤掉模板声明）
     let filtered = filter_template_decls(&rewritten);
-    // M51: 实例化声明按"模板定义锚点"插回定义点之后, 而不是无条件排在最前.
+    // M51: 实例化声明按"实例化点锚点"插回定义点之后, 而不是无条件排在最前.
     // 锚点保证 C++ 的"定义先于使用" (实例化类体里引用的前置声明 / 外部类型
     // 已在模板定义点之前出现过); 把实例全排最前会让那些依赖还没被 sema 登记
     // (`std::vector<int>` 报 "unknown class type: dccpp_vector").
     // 稳排同锚点保持产生顺序 = 依赖顺序 (内层模板先于外层).
+    // D172: 锚点取 `max(定义锚点, 使用点)`, 并且使用点在命名空间体内时**下沉**
+    // 进那个体内 —— 详见 `merge_instantiated` / [`InstPoint`]。
     let mut inst = instantiated;
-    inst.sort_by_key(|(a, _)| *a);
-    let capacity = filtered.len() + inst.len();
-    let mut pending = inst.into_iter().peekable();
-    let mut all_decls: Vec<CppDecl> = Vec::with_capacity(capacity);
-    for (i, d) in filtered.into_iter().enumerate() {
-        while let Some(&(anchor, _)) = pending.peek() {
-            if anchor > i {
-                break;
-            }
-            all_decls.push(pending.next().expect("peeked").1);
-        }
-        all_decls.push(d);
+    inst.sort_by_key(|(a, _, _)| *a);
+    if std::env::var("DCC_DECL_ORDER").is_ok() {
+        eprintln!(
+            "[INST] {:?}",
+            inst.iter()
+                .map(|(a, p, d)| (*a, p.ns.clone(), decl_label(d)))
+                .collect::<Vec<_>>()
+        );
     }
-    for (_, d) in pending {
-        all_decls.push(d);
+    let all_decls = merge_instantiated(filtered, inst);
+    if std::env::var("DCC_DECL_ORDER").is_ok() {
+        eprintln!(
+            "[ORDER] {}",
+            all_decls
+                .iter()
+                .map(decl_label)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
     }
     let all_decls = replace_template_types_in_decls(&all_decls, &reg);
 
@@ -2244,7 +3903,13 @@ pub fn lower_decls_native(decls: &[CppDecl]) -> Result<NativeLowered, NativeErro
 
 /// 从 Sema 中收集每个类的直接基类列表（非虚基类和虚基类分开）。
 /// 返回 (non_virtual_bases, virtual_bases)。
-fn collect_class_bases(
+///
+/// D200: `pub(crate)` 的原因是**布局只有一份**: `Sema` 折叠数组边界/`static_assert`
+/// 里的 `sizeof(类)` / `offsetof(类, 字段)` 时也需要同样的布局表, 而它**必须**走
+/// 与发射端同一个喂入函数 —— 各处自己拼一份字段/基类清单, 就是「常量里算的偏移」
+/// 与「代码里读的偏移」漂移的诞生地 (`scripts/cpp_abi_layout_gcc_diff.sh` 逐条抓的
+/// 正是这类静默错值)。
+pub(crate) fn collect_class_bases(
     sema: &Sema,
     symbols: &[CxxSymbol],
 ) -> (HashMap<ClassId, Vec<ClassId>>, HashMap<ClassId, Vec<ClassId>>) {
@@ -2272,7 +3937,13 @@ fn collect_class_bases(
     (non_virtual, virtual_bases)
 }
 
-fn build_class_abis(
+/// D200: 同样是 `pub(crate)` —— 常量折叠 (`sizeof(类)`) 在**布局存在之前**够不着尺寸,
+/// 而它要的表和发射要的是**同一张**。sema 侧按需调用时传的是**当时的符号表前缀**;
+/// 这是安全的, 因为 [expr.sizeof] 要求完整类型, 而一个完整类的字段/基类子树在它的
+/// 类体结束前就必须完整 ([class.mem]), 所以「此刻已登记的类」集合对被查类而言是闭包。
+/// 调用点另外拒绝正在定义中的包围类 (`Sema::current_class`), 那条闭包前提不成立的
+/// 形态在标准里本就是 ill-formed。
+pub(crate) fn build_class_abis(
     sema: &Sema,
     symbols: &[CxxSymbol],
     class_bases: &HashMap<ClassId, Vec<ClassId>>,
@@ -2287,16 +3958,25 @@ fn build_class_abis(
         }
         let cid = ClassId::from(sym.id);
         let mut fields: Vec<(String, CxxType)> = Vec::new();
+        // 与 `fields` 同序同长的位域表 ([class.bit]): 布局层的位域位置按**位置**索引,
+        // 因为匿名位域 (`int : 3;`, parser 给 `__bf_pad_N` 占位名) 一个类里可出现多次。
+        let mut field_bits: Vec<Option<crate::cpp::abi_layout::BitFieldMeta>> = Vec::new();
         for s2 in symbols {
             if s2.owner == Some(sym.id)
                 && matches!(s2.kind, CxxSymbolKind::Field | CxxSymbolKind::Variable)
                 && !s2.name.is_empty()
+                // D199: [class.mem]/7 —— 子对象只由**非静态**数据成员构成。静态数据
+                // 成员有独立存储, 一个字节都不占对象; 漏掉这一判就把 `static const bool`
+                // 排成普通字段 (`struct {static const bool b; long v;}` 实测 g++=8 /
+                // dcc=16), 而 GCC 的 `generic_wide_int` 每个都带两个这种成员。
+                && !s2.is_static
                 // 虚基子对象句柄 (`__vb_<Base>`) 是 sema 为"取虚基子对象地址"
                 // 登记的合成符号, 不代表真实数据成员: 子对象由布局层的
                 // virtual_bases 列表放到尾部, 不能当成普通字段再排一次。
                 && !crate::cpp::abi_layout::is_vbase_subobject_field(&s2.name)
             {
                 fields.push((s2.name.clone(), s2.ty.clone()));
+                field_bits.push(sema.bitfield_of(s2.id));
             }
         }
         let bases = class_bases.get(&cid).cloned().unwrap_or_default();
@@ -2317,13 +3997,16 @@ fn build_class_abis(
             has_virtual,
             // `union` 与 `struct` 的字段布局完全不同 ([class.union]), 这个标记
             // 只能从声明带来, 不能由布局结果反推。
-            sema.get_class_info(cid).map(|i| i.is_union).unwrap_or(false),
+            sema.get_class_info(cid)
+                .map(|i| i.is_union)
+                .unwrap_or(false),
         );
         // ABI 符号 (_ZTV/_ZTI/_ZTS) 必须用**限定**名: `ns::Widget` 的 typeinfo
         // 是 `_ZTIN2ns6WidgetE`, 不是 `_ZTI6Widget` (后者会和全局 `Widget` 撞
         // 符号, 也无法与 g++ 产物互操作)。简单名继续供布局层合成 `__vb_Base`
         // 这类与 sema 协商的内部标识。
         calc.register_class_mangle_name(cid, sema.qualified_class_name(cid));
+        calc.set_class_field_bits(cid, field_bits);
     }
 
     // 第二遍: 注册方法 (需要 class 已经注册好; 现在补充 has_virtual / method 列表)
@@ -2408,9 +4091,9 @@ fn build_class_abis(
 fn class_ids_in_type(ty: &CxxType, out: &mut Vec<ClassId>) {
     match ty {
         CxxType::Class(cid) => out.push(*cid),
-        CxxType::Pointer(inner)
-        | CxxType::LValueRef(inner)
-        | CxxType::RValueRef(inner)
+        CxxType::Pointer { to: inner, .. }
+        | CxxType::LValueRef { to: inner, .. }
+        | CxxType::RValueRef { to: inner, .. }
         | CxxType::Array(inner, _) => class_ids_in_type(inner, out),
         CxxType::MemberPointer { member, .. } => class_ids_in_type(member, out),
         CxxType::Function { ret, params, .. } => {
@@ -2480,8 +4163,14 @@ fn collect_rtti_needed(
     // 基类闭包: 每条 typeinfo 都会引用它的基类 typeinfo
     let mut frontier: Vec<ClassId> = needed.iter().copied().collect();
     while let Some(cid) = frontier.pop() {
-        let Some(abi) = abi_map.get(&cid) else { continue };
-        for b in abi.bases.iter().map(|b| b.base).chain(abi.virtual_bases.iter().map(|v| v.base))
+        let Some(abi) = abi_map.get(&cid) else {
+            continue;
+        };
+        for b in abi
+            .bases
+            .iter()
+            .map(|b| b.base)
+            .chain(abi.virtual_bases.iter().map(|v| v.base))
         {
             if needed.insert(b) {
                 frontier.push(b);
@@ -2552,6 +4241,10 @@ fn build_program(
     // 这里按符号把链接名 (`ga` / `ns_a`) 与初始化式对上, 发射时附上。
     // 同一链接名有多条声明 (`extern int g;` 在前, `int g = 5;` 在后) 时取
     // **第一个带初值**的那条 —— 无初值的声明不参与登记, 不会覆盖真初值。
+    //
+    // D192: 折叠用的布局上下文在此建**一份** —— `sizeof(class)` / `offsetof(class, f)`
+    // 的尺寸真源是刚算完的 `abi_map`, parse 期还不存在它 (见 [`StaticInitLayout`])。
+    let layout = StaticInitLayout::new(abi_map, hir, symbols);
     let mut obj_inits: HashMap<String, &CppExpr> = HashMap::new();
     for sym in symbols {
         if !matches!(sym.kind, CxxSymbolKind::Variable) {
@@ -2568,12 +4261,13 @@ fn build_program(
     for so in &output.static_objects {
         // M54: 「有初值但发不出来」绝不能退化成零初始化 —— 那会让 `int ga = 7;`
         // 这类源码静默读到 0, 是比编译失败严重得多的错误。parser 侧已把
-        // constexpr 调用（含聚合初值里的每一项）折成字面量, 仍然折不成的
-        // 形态（真正的运行期动态初始化, 需要 .init_array）在此显式报错。
+        // constexpr 调用（含聚合初值里的每一项）折成字面量, 布局侧 (D192) 已把
+        // `sizeof` / `offsetof` 折成常量, 仍然折不成的形态（真正的运行期动态初始化,
+        // 需要 .init_array）在此显式报错。
         let raw_init = obj_inits.get(&so.name).copied();
         let init = match raw_init {
             Some(e) => {
-                let folded = cpp_static_initializer(e, &so.ty, symbols);
+                let folded = cpp_static_initializer(e, &so.ty, symbols, &layout);
                 if folded.is_none() {
                     return Err(NativeError::Unsupported(format!(
                         "global object '{}' has a static initializer that is not \
@@ -2586,6 +4280,14 @@ fn build_program(
             },
             None => None,
         };
+        // D190 (未完成的半边, 已回退): 这里曾把命名空间作用域对象的绑定改成
+        // 由 `CxxSymbol::linkage` 决定 (`External` ⇒ 强 `D`, `Vague` ⇒ `V`)。定义侧
+        // 单独翻是**错**的: 引用侧仍会在 C 后端替引用者凭空分配一份本地 .bss
+        // (`extern int g;` 的引用没发 `U` 外部引用), 于是同一个变量在一个程序里
+        // 出现「定义侧 D + 引用侧另一份定义」⇒ 装载期 abort, 实测
+        // `cpp_abi_gcc_cross_check` 全部夹具 dcc=-3。要修就得两侧一起修:
+        // 声明 (无定义) 发 `is_extern` 声明 + 引用落成 `U` + 区分「定义/仅声明」
+        // (D190 行的完整修法)。当前保持旧形状: 内部链接 + 无初值 .bss 零初始化。
         prog.decls.push(ast::Decl::Var(ast::VarDecl {
             name: ast::Ident {
                 name: so.name.clone(),
@@ -2618,8 +4320,50 @@ fn build_program(
 
     // 再发射函数 (FuncDecl): SSA -> ast::Block -> FuncDecl
     //
-    // 成员函数 / 构造 / 析构都在类体内定义 (= 隐式 inline), 多 TU 包含同一
-    // 个类时会各生成一份定义 —— 必须 weak, 否则 multiple definition。
+    // D175: **链接性的唯一消费点**。真源是 sema 每个符号上的 `CxxSymbol::linkage`
+    // ([basic.link]/3、/5、/6 + [dcl.fct.spec]/4 + [class.member.functions]/1 +
+    // [temp.inst]/1, 声明与定义已在 `build_function` 里 `join` 过一次), 这里只做
+    // 「链接名 -> 链接性」的一次投影, 由 `build_func_decl` 翻成 `ast::FuncDecl` 的
+    // `is_static` / `is_weak`, 再由 ELF 层落成 `st_bind`
+    // (`src/codegen/x86_64/elf/symbols.rs:87-95`: local / weak / global)。
+    //
+    // WHY 按链接名建表而不是按 `SymbolId`: `output.functions` 是 lower_ir 的产物,
+    // 那里已经按 `symbol_link_name` 把符号**摊平成了字符串符号名** (vtable 槽、
+    // 调用点、外部声明用的都是这个坐标), 到这里已经没有 `SymbolId` 可查。
+    // 同名多条目 (重载摊平后同名 / 声明与定义各登记一次) 用 `join` 合并, 偏序
+    // Internal > Vague > External 使合并与登记顺序无关 ([basic.link]/6)。
+    //
+    // WHY 必须来自 sema 而不是在这里反推: 反推只能看「名字/是不是成员」, 而
+    //   * `static inline f()` 与 `inline f()` 的链接名**一模一样**, 前者的名字
+    //     绝不能进链接视图 ([basic.link]/3);
+    //   * 「类体内定义的成员函数」(隐式 inline => `W`) 与「类体外定义的成员
+    //     函数」(外部链接 => `T`) 都是成员, g++ 实测两种绑定不同。
+    // 老代码正是在这里写死 `is_static: false` + 用 `is_member` 猜 weak, 于是
+    // 头文件里的 `static inline` 在每个 TU 各发一份强 `T` —— 两个 TU 相链即
+    // `multiple definition` (实测 libcpp 13 只 .o 里 66 个符号如此)。
+    let mut fn_linkage: HashMap<String, CxxLinkage> = HashMap::new();
+    for sym in symbols {
+        if !matches!(
+            sym.kind,
+            CxxSymbolKind::Function
+                | CxxSymbolKind::Method
+                | CxxSymbolKind::Constructor
+                | CxxSymbolKind::Destructor
+        ) {
+            continue;
+        }
+        match fn_linkage.entry(symbol_link_name(symbols, sym)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let merged = e.get().join(sym.linkage);
+                e.insert(merged);
+            },
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(sym.linkage);
+            },
+        }
+    }
+    // 成员函数 / 构造 / 析构的名字集: 无符号表条目的**合成**函数 (vtable thunk、
+    // 变体壳之类) 靠它兜底 —— 类体内定义 = 隐式 inline = 模糊链接。
     let member_fns: HashSet<String> = symbols
         .iter()
         .filter(|s| {
@@ -2631,7 +4375,7 @@ fn build_program(
         .map(|s| symbol_link_name(symbols, s))
         .collect();
     for func in &output.functions {
-        let decl = build_func_decl(func, &member_fns)?;
+        let decl = build_func_decl(func, &member_fns, &fn_linkage)?;
         prog.decls.push(decl);
     }
 
@@ -3117,8 +4861,11 @@ fn collect_flat_struct_fields(
             name: fl.name.clone(),
             ty: field_ty,
             offset: fl.offset as usize,
-            bit_width: None,
-            bit_offset: 0,
+            // 位域随字段表一起发射: C 后端 `Type::layout_struct_with_pack` 会对这张表
+            // **重算**偏移, 而它用的就是布局层同一份 `BitFieldCursor` —— 位宽在这里
+            // 丢掉的话, 重算结果就与 `offsetof` 折出来的常量不一致 (成员读落错位置)。
+            bit_width: fl.bit_width,
+            bit_offset: fl.bit_offset,
             quals: ast::QualifierFlags::NONE,
             ptr_quals: Vec::new(),
             field_align: None,
@@ -3164,14 +4911,58 @@ fn cxx_ty_to_ast_ty(ty: &CxxType, abi_map: &HashMap<ClassId, ClassAbi>) -> Optio
 fn build_func_decl(
     func: &ssa::Function,
     member_fns: &HashSet<String>,
+    fn_linkage: &HashMap<String, CxxLinkage>,
 ) -> Result<ast::Decl, NativeError> {
     let name = func.name.clone();
     let is_member = member_fns.contains(&name);
     let ret_ty = func.ret_ty.clone();
 
+    // D175: **链接性 -> `st_bind`** —— 三个值与 ELF 绑定一对一
+    // (`src/codegen/x86_64/elf/symbols.rs:87-95`: `is_static`→STB_LOCAL、
+    // `is_weak`→STB_WEAK、否则 STB_GLOBAL), 所以这里只需要按 `CxxLinkage` 拆位,
+    // 后端不需要任何额外判断。
+    //
+    // 表里没有 = 这个符号名不是 sema 登记的实体 (合成产物: 全局初始化函数、
+    // 变体壳): 退回「成员函数必在类体内定义 => 隐式 inline => 模糊链接」, 与
+    // 改动前的 `is_weak: is_member` 逐位一致, 因此本次改动不会挪动任何一条
+    // 「sema 无从判断链接性」的产物的绑定。
+    let linkage = fn_linkage.get(&name).copied().unwrap_or(if is_member {
+        CxxLinkage::Vague
+    } else {
+        CxxLinkage::External
+    });
+    // WHY `is_inline` 保持 `false` 而只用 `is_weak`: `ast::FuncDecl.is_inline` 在
+    // C 侧 carries C99/GNU89 的 **inline 语义** (影响「未使用则不发定义」等等),
+    // 那是 C 前端自己的规则; C++ 的模糊链接已经由 sema 判完, 这里只表达「发成
+    // weak 定义」这一件事。两个 ELF 写者都把 `is_weak`/`is_inline` 同样折成
+    // STB_WEAK, 但 `rel_symbols.rs:345` 先判 `is_weak||is_inline` 再判 `is_static`,
+    // 因此**内部链接必须两位都不置**才能拿到 STB_LOCAL —— 这不是笔误而是硬约束。
+    let (f_is_static, f_is_weak) = match linkage {
+        // 内部链接: 本 TU 私有。绝不能发成 weak/global —— 那会把 A 的调用接到
+        // B 的实现上 (静默错值, 比链接失败更坏, 见 `CxxLinkage::Internal` 注释)。
+        CxxLinkage::Internal => (true, false),
+        // 模糊链接: 允许多 TU 各发一份相同定义, 链接器任选其一。
+        CxxLinkage::Vague => (false, true),
+        // 外部链接: 本 TU 唯一强定义。
+        CxxLinkage::External => (false, false),
+    };
+
     // SSA -> AST: 重建参数列表
+    //
+    // B3: C++ 前端用名为 `...` 的**伪形参**表达 C 风格变参
+    // (`parse_param_list` 里 `params.push(("...".into(), Void))`)。它必须在这里
+    // 翻成 `ast::FuncDecl.is_variadic`, 否则同时错两处:
+    //   1. 后端序言不 spill rdi..r9 / xmm0..7 → reg save area 是空的,
+    //      `va_arg` 从 gp_offset 读回 0 (整串变参全错);
+    //   2. `variadic_named_gp` 把这个伪形参当成真参数, gp_offset 初值多算 8,
+    //      连第一个变参的位置都偏一格。
     let mut params = Vec::new();
+    let mut is_variadic = false;
     for p in &func.params {
+        if p.base == "..." {
+            is_variadic = true;
+            continue;
+        }
         params.push(ast::Param {
             ty: p.ty.clone(),
             name: Some(ast::Ident {
@@ -3207,11 +4998,11 @@ fn build_func_decl(
         body: Some(body),
         span: dummy_span(),
         is_extern: false,
-        is_static: false,
+        is_static: f_is_static,
         section: None,
         alignment: None,
-        // 类内定义的成员函数 = 隐式 inline: 发成 weak, 允许多 TU 重复定义。
-        is_weak: is_member,
+        // D175: 见上面 `linkage` 的三条映射 (模糊链接 => weak 定义)。
+        is_weak: f_is_weak,
         visibility: None,
         is_unused: false,
         is_cold: func.is_cold,
@@ -3219,7 +5010,7 @@ fn build_func_decl(
         is_noinline: false,
         is_always_inline: false,
         is_inline: false,
-        is_variadic: false,
+        is_variadic,
         is_constructor: false,
         is_destructor: false,
         alias_name: None,
@@ -3304,6 +5095,265 @@ fn weak_static_var(name: &str, ty: ast::Type, init: ast::Expr) -> ast::Decl {
     })
 }
 
+/// D192: 把链接期初值里的 `sizeof` / `offsetof` 折成常量所需的**布局上下文**。
+///
+/// WHY 需要它: 类尺寸与字段偏移只存在于布局层 (`ClassAbi`), 而布局要等
+/// `build_class_abis` 算完才存在 —— parse 期连 `struct S` 有多大都不知道, 所以
+/// `cpp_const_eval` 的 sizeof 表对 class 只能返回 `None`。后果是 libcpp 收敛与
+/// `scripts/cpp_abi_layout_gcc_diff.sh` 整张对拍表都需要的
+/// `const unsigned long LP[] = { sizeof(cpp_options), offsetof(cpp_options, cplusplus), ... };`
+/// 在 `cpp_static_initializer` 里折不出来, 被调用方按「不可链接期表示」拒收
+/// (`native.rs` 静态对象循环, 见那里的 fail-loud 注释)。
+///
+/// 本结构**只做名字→类型**这一件事: 尺寸与偏移一律转交
+/// [`IrLowerer::size_of_cxx_type`] / [`IrLowerer::offset_of_class_member`] ——
+/// 那正是运行期 `sizeof` (`HirExprKind::SizeOf`) 与 `&obj.f` 成员寻址共用的同一条
+/// 算式, 于是「初值里写的偏移」与「代码里读的偏移」不可能各算一份而漂移。在这里
+/// 再写一份布局数学, 就是静默错偏移的诞生地。
+struct StaticInitLayout<'a> {
+    /// 借真源用: 注册了本 TU 全部 `ClassAbi` 与符号表的 lowerer。
+    /// `build_program` 里只建**一份** (尺寸/偏移查询按 class 数量摊销)。
+    lowerer: IrLowerer<'a>,
+}
+
+impl<'a> StaticInitLayout<'a> {
+    fn new(
+        abi_map: &HashMap<ClassId, ClassAbi>,
+        hir: &'a HirTranslationUnit,
+        symbols: &'a [CxxSymbol],
+    ) -> Self {
+        let mut lowerer = IrLowerer::new(hir, symbols);
+        for (cid, abi) in abi_map {
+            lowerer.register_abi(*cid, abi.clone());
+        }
+        Self { lowerer }
+    }
+
+    /// `sizeof` 的两种实参形态 ([expr.sizeof]/1: 结果是字节数, 类型为 `size_t`)。
+    fn sizeof_value(&self, arg: &crate::cpp::parser::SizeofArg) -> Option<i128> {
+        use crate::cpp::parser::SizeofArg as S;
+        match arg {
+            S::Type(t) => self.size_of_mangle(t),
+            S::Expr(e) => self.size_of_expr(e),
+            // `sizeof...(pack)` 由模板单态化替成字面量; 走到这里说明包大小未知,
+            // 折成任何数字都是猜。
+            S::Pack(_) => None,
+        }
+    }
+
+    /// `offsetof(T, f)` ([cmacro]/4)。结果类型 `size_t` 由 sema 决定, 这里只给值。
+    ///
+    /// `f` 是**基类**字段时也正确: `ClassAbi::flatten_fields` 的展平表里就带着
+    /// 继承来的字段 (与 `&o.f` 的寻址同一张表); `T` 是 typedef 别名时由
+    /// [`Self::ty_of_name`] 展开到真实的 `CxxType::Class`。
+    fn offset_of(&self, ty: &MangleType, member: &str) -> Option<i128> {
+        let cxx = self.class_ty_of_mangle(ty)?;
+        self.lowerer
+            .offset_of_class_member(&cxx, member)
+            .ok()
+            .map(i128::from)
+    }
+
+    /// 聚合类型位置的 MangleType → CxxType (class / union / typedef 别名 / 模板实例)。
+    ///
+    /// `Template` 的候选顺序与 sema `convert_type` 的同名臂一致: 实例化名优先,
+    /// 再退裸名 (替身头里手写的实例结构体走后者)。其余形态 (`TplMember` 的依赖
+    /// 成员别名、`Auto`/`DecltypeAuto` 占位) 在本阶段没有可靠展开路径 → `None`,
+    /// 由调用方保持显式报错。
+    fn class_ty_of_mangle(&self, ty: &MangleType) -> Option<CxxType> {
+        match ty {
+            MangleType::Class(name) => self.ty_of_name(name),
+            MangleType::Template { name, args } => self
+                .ty_of_name(&instantiated_class_name(name, args))
+                .or_else(|| self.ty_of_name(name)),
+            _ => None,
+        }
+    }
+
+    /// 类型名 → 可求尺寸的 `CxxType`。
+    ///
+    /// 名字规则**不在这里重写**: 走 sema 的类型符号解析
+    /// ([`Sema::resolve_type_symbol_by_name`], Class / TypeAlias / Enum 三 kind,
+    /// 限定名按末段回查) —— 运行期代码里的 `sizeof(S)` 与 `&s.f` 用的就是它,
+    /// 两处各查一份的话, 同名不同类型时初值会算到**另一个**类身上。
+    /// 另外剥掉 parser 为 legacy C 输出塑进类名的 elaborated-type-specifier 前缀
+    /// (`sizeof(struct S)` → `S`, [dcl.type.elab], 与 sema `convert_type` 同处理)。
+    fn ty_of_name(&self, name: &str) -> Option<CxxType> {
+        let bare = crate::cpp::sema::elaborated_tag_name(name).unwrap_or(name);
+        Sema::resolve_type_symbol_by_name(self.lowerer.symbols, bare)
+    }
+
+    /// `sizeof(T)`: 结构 (标量宽度 / 指针 / 数组 `元素 × 边界`) 用 parse 期同一张
+    /// 表, 只是把表里 `_ => None` 那一格交给布局层 ([`cpp_const_eval::sizeof_mangle_type_with`]
+    /// 的 `complete` 回调), 于是两个语境的能力面**只有一处定义**, 不会各写一份
+    /// 宽度而漂移。
+    fn size_of_mangle(&self, ty: &MangleType) -> Option<i128> {
+        // 不完整类型没有 sizeof ([basic.types])。未定边界数组在 `lower_type` 里按
+        // C 的退化规则变成指针 (8 字节), 折成 8 就是把非法程序静默算错; 闸门与
+        // parse 期折叠共用同一个 `CppParser::array_bounds_known`。
+        if !crate::cpp::parser::CppParser::array_bounds_known(ty) {
+            return None;
+        }
+        crate::cpp::cpp_const_eval::sizeof_mangle_type_with(ty, &mut |t| {
+            self.class_ty_of_mangle(t)
+                .and_then(|c| self.cxx_ty_size(&c))
+        })
+    }
+
+    /// `sizeof e` / `sizeof (e)` —— 只覆盖操作数类型能从符号表**唯一**解析的形态:
+    /// 具名全局对象、限定名、下标、解引用、成员访问。其余 (函数调用结果、依赖模板
+    /// 参数的表达式) 拿不到类型, 返回 `None` 交调用方显式报错。
+    fn size_of_expr(&self, e: &CppExpr) -> Option<i128> {
+        self.cxx_ty_size(&self.expr_cxx_ty(e)?)
+    }
+
+    fn expr_cxx_ty(&self, e: &CppExpr) -> Option<CxxType> {
+        use crate::cpp::parser::{BinOpKind as B, UnaryOpKind as U};
+        match e {
+            // 歧义策略沿用 `resolve_global_var`: 多个不同链接名的同名变量 → 不折。
+            CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) => {
+                resolve_global_var(self.lowerer.symbols, n).map(|s| s.ty.clone())
+            },
+            CppExpr::Member(base, field) | CppExpr::PtrMember(base, field) => {
+                let base_ty = self.expr_cxx_ty(base)?;
+                self.lowerer.member_cxx_type(&base_ty, field)
+            },
+            CppExpr::BinOp(B::Index, base, _) => {
+                element_or_pointee(self.expr_cxx_ty(base)?)
+            },
+            CppExpr::MultiIndex(base, idxs) => {
+                let mut ty = self.expr_cxx_ty(base)?;
+                for _ in 0..idxs.len() {
+                    ty = element_or_pointee(ty)?;
+                }
+                Some(ty)
+            },
+            CppExpr::UnaryOp(U::Deref, p) => element_or_pointee(self.expr_cxx_ty(p)?),
+            // 括号/转换不改变类型 ([expr.prim.paren] / 常量转换)。
+            CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
+                self.expr_cxx_ty(inner)
+            },
+            _ => None,
+        }
+    }
+
+    /// 一个**完整对象类型**的字节数。
+    fn cxx_ty_size(&self, ty: &CxxType) -> Option<i128> {
+        if cxx_ty_has_unknown_bound(ty) {
+            return None;
+        }
+        self.lowerer.size_of_cxx_type(ty).ok().map(i128::from)
+    }
+}
+
+/// 类型是否含**未定边界的数组**层 ([basic.types]: 不完整数组没有大小)。
+/// `sizeof` 的两侧语境 (parse 期用 MangleType、链接期用 CxxType) 各自守这一条,
+/// 因为同一事实到这两个类型表示上是两种形状 (parser 用 `n == 0` 编码, 符号表用
+/// `Array(_, None)`), 但都不允许把它折成 `0` 或退化后的指针宽度。
+fn cxx_ty_has_unknown_bound(ty: &CxxType) -> bool {
+    match ty {
+        CxxType::Array(_, None) => true,
+        CxxType::Array(inner, Some(_)) => cxx_ty_has_unknown_bound(inner),
+        _ => false,
+    }
+}
+
+/// `a[i]` / `*p` 的**元素或所指**类型 ([expr.sub] / [expr.unary.op])。
+fn element_or_pointee(ty: CxxType) -> Option<CxxType> {
+    match ty {
+        CxxType::Array(inner, _) | CxxType::Complex(inner) => Some(*inner),
+        CxxType::Pointer { to, .. }
+        | CxxType::LValueRef { to, .. }
+        | CxxType::RValueRef { to, .. } => Some(*to),
+        _ => None,
+    }
+}
+
+/// M54/D36: 把一个初始化式表达式折成链接期**整型常量** (`i128`)。
+///
+/// 与 `cpp_static_initializer` 的标量分支同构, 但只求整数值（不附 `ty`）,
+/// 供算术两侧递归求值。覆盖: 整字面量、到非-class 标量别名的函数式 cast
+/// `location_t(x)`、常量转换 `Cast`/`StaticCast`、一元负、整数二元算术（见
+/// `apply_const_binop`）、D192 的 `sizeof` / `offsetof`（见 [`StaticInitLayout`]）。
+/// 其余（真函数调用/成员访问/数组下标）返回 `None`。
+fn const_init_int(e: &CppExpr, symbols: &[CxxSymbol], layout: &StaticInitLayout) -> Option<i128> {
+    match e {
+        CppExpr::IntLit(v) => Some(*v as i128),
+        // D192: `sizeof(S) - 1` / `(unsigned long)sizeof(S) << 3` 这类**算术里**
+        // 的 sizeof: 折叠能力必须与顶层初值一致, 否则同一个形状在 `InitList` 的
+        // 一项里能折、嵌进 `BinOp` 就判「不可表示」(两个语境能力不一致是本族的
+        // 典型形状)。
+        CppExpr::Sizeof(arg) => layout.sizeof_value(arg),
+        CppExpr::Offsetof { ty, member } => layout.offset_of(ty, member),
+        CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
+            const_init_int(inner, symbols, layout)
+        },
+        // 到非-class 标量类型的 typedef 别名 (`typedef uint64_t location_t;`) 的
+        // 函数式 cast: 剥掉 cast 折内层（与 `cpp_static_initializer` 的 Call 臂同源）。
+        CppExpr::Call(callee, args) if args.len() == 1 => {
+            if let CppExpr::Ident(name) = callee.as_ref() {
+                let scalar_alias = symbols.iter().any(|s| {
+                    s.name == *name
+                        && matches!(s.kind, CxxSymbolKind::TypeAlias)
+                        && !matches!(s.ty, CxxType::Class(_))
+                });
+                if scalar_alias {
+                    return const_init_int(&args[0], symbols, layout);
+                }
+            }
+            None
+        },
+        CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Neg, inner) => {
+            Some(-const_init_int(inner, symbols, layout)?)
+        },
+        CppExpr::BinOp(op, l, r) => {
+            let lv = const_init_int(l, symbols, layout)?;
+            let rv = const_init_int(r, symbols, layout)?;
+            apply_const_binop(*op, lv, rv)
+        },
+        _ => None,
+    }
+}
+
+/// 对两个链接期整型常量施加算术/位运算。移位量限 [0,128)。非算术类
+/// (比较/逻辑/赋值/下标) 一律返回 `None`。用 wrapping 语义避免常量溢出 panic。
+fn apply_const_binop(op: crate::cpp::parser::BinOpKind, l: i128, r: i128) -> Option<i128> {
+    use crate::cpp::parser::BinOpKind as B;
+    Some(match op {
+        B::Add => l.wrapping_add(r),
+        B::Sub => l.wrapping_sub(r),
+        B::Mul => l.wrapping_mul(r),
+        B::Div => {
+            if r == 0 {
+                return None;
+            }
+            l.wrapping_div(r)
+        },
+        B::Mod => {
+            if r == 0 {
+                return None;
+            }
+            l.wrapping_rem(r)
+        },
+        B::Shl => {
+            if r < 0 || r >= 128 {
+                return None;
+            }
+            l.wrapping_shl(r as u32)
+        },
+        B::Shr => {
+            if r < 0 || r >= 128 {
+                return None;
+            }
+            l.wrapping_shr(r as u32)
+        },
+        B::And => l & r,
+        B::Or => l | r,
+        B::Xor => l ^ r,
+        _ => return None,
+    })
+}
+
 /// M54: 把一条全局变量的 C++ 初始化式转成 C 后端可接受的**静态初始化器**。
 ///
 /// 只覆盖**链接期可表示**的常量形态：整/浮点/字符串字面量、`&具名全局对象`、
@@ -3311,11 +5361,35 @@ fn weak_static_var(name: &str, ty: ast::Type, init: ast::Expr) -> ast::Decl {
 /// 递归）。parser 已把 constexpr 函数调用等常量表达式折成字面量，因此这里不再做
 /// 求值 —— 折不成的形态一律返回 `None`，调用方保持零初始化（不猜值）。
 /// 动态初始化（需 `.init_array`）与类构造器调用仍属未建模项。
-fn cpp_static_initializer(e: &CppExpr, ty: &ast::Type, symbols: &[CxxSymbol]) -> Option<ast::Expr> {
+fn cpp_static_initializer(
+    e: &CppExpr,
+    ty: &ast::Type,
+    symbols: &[CxxSymbol],
+    layout: &StaticInitLayout,
+) -> Option<ast::Expr> {
     let span = dummy_span();
     match e {
         CppExpr::IntLit(v) => Some(ast::Expr::Int {
             v: *v as i128,
+            span,
+            ty: ty.clone(),
+        }),
+        // D192: `sizeof(T)` / `offsetof(T, f)` 折成链接期整数常量 ([expr.sizeof],
+        // [cmacro]/4)。为什么必须在**这里**折而不是在 parse 期: 类尺寸与字段偏移
+        // 只存在于布局层 (`ClassAbi`), 而布局要到 `build_class_abis` 才算得出来,
+        // parse 期连 `struct S` 有多大都不知道 (见 `cpp_const_eval::
+        // sizeof_mangle_type_with` 的 `complete` 回调)。libcpp 的
+        // `const unsigned long LP[] = { sizeof(cpp_options), ... }` 与
+        // `scripts/cpp_abi_layout_gcc_diff.sh` 的整张表都卡在这两个臂上。
+        // 折不动的形态 (依赖类型 / 名字有歧义 / 不完整类型) 保持 `None`, 由调用方
+        // 报「不可链接期表示」—— 绝不退化成零初始化。
+        CppExpr::Sizeof(arg) => Some(ast::Expr::Int {
+            v: layout.sizeof_value(arg)?,
+            span,
+            ty: ty.clone(),
+        }),
+        CppExpr::Offsetof { ty: agg, member } => Some(ast::Expr::Int {
+            v: layout.offset_of(agg, member)?,
             span,
             ty: ty.clone(),
         }),
@@ -3334,7 +5408,7 @@ fn cpp_static_initializer(e: &CppExpr, ty: &ast::Type, symbols: &[CxxSymbol]) ->
             let mut inits = Vec::with_capacity(items.len());
             for (i, it) in items.iter().enumerate() {
                 let elem_ty = aggregate_element_ty(ty, i).unwrap_or(ast::Type::Int);
-                inits.push(ast::InitItem::Expr(cpp_static_initializer(it, &elem_ty, symbols)?));
+                inits.push(ast::InitItem::Expr(cpp_static_initializer(it, &elem_ty, symbols, layout)?));
             }
             Some(ast::Expr::InitList {
                 inits,
@@ -3346,7 +5420,7 @@ fn cpp_static_initializer(e: &CppExpr, ty: &ast::Type, symbols: &[CxxSymbol]) ->
         // 初值上的常量转换：去掉 cast 节点后形状不变（宽度由对象类型决定），
         // 因此可逐层剥开。其余形态（函数调用 / 成员访问 …）不建模。
         CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
-            cpp_static_initializer(inner, ty, symbols)
+            cpp_static_initializer(inner, ty, symbols, layout)
         },
         // [expr.type.conv]/2 函数式 cast 的静态初值形态: 剥掉 cast 后
         // 折 inner。callee 必须是一个**到非-class 型**的 TypeAlias
@@ -3362,19 +5436,38 @@ fn cpp_static_initializer(e: &CppExpr, ty: &ast::Type, symbols: &[CxxSymbol]) ->
                         && !matches!(s.ty, CxxType::Class(_))
                 });
                 if scalar_alias {
-                    return cpp_static_initializer(&args[0], ty, symbols);
+                    return cpp_static_initializer(&args[0], ty, symbols, layout);
                 }
             }
             None
         },
+        // M54/D36: 常量整数算术 (`location_t(0x50000000) << 31` 等)。纯字面量算术
+        // parser 已折成 `IntLit`；但只要某一操作数是**函数式 cast** `location_t(...)`
+        // (Call)，parser 无法把整个算术折成字面量, 于是 `<< 31` 以
+        // `BinOp(Shl, Call, IntLit)` 形态送到这里。两侧各经 `const_init_int` 折成
+        // 整数后按运算符求值, 结果作为 `ast::Expr::Int` 链接期常量初值。
+        // 排除 Add：指针算术 `arr + k` 由下面专门分支先占（guard 失败则跳到它）。
+        CppExpr::BinOp(op, l, r) if !matches!(*op, crate::cpp::parser::BinOpKind::Add) => {
+            let lv = const_init_int(l, symbols, layout)?;
+            let rv = const_init_int(r, symbols, layout)?;
+            let v = apply_const_binop(*op, lv, rv)?;
+            Some(ast::Expr::Int {
+                v,
+                span,
+                ty: ty.clone(),
+            })
+        },
         // M54: 数组名衰减成指针 (`int *q = garr;`) —— 词法上初值只是一个 `Ident`,
         // 能不能当地址用取决于被引用对象是不是**数组**：标量对象的“值”不是链接期
         // 常量, 必须落到调用方的不支持路径 (绝不静默零初始化)。
+        // D62: 函数名同样在这个 `Ident` 位置衰减成**函数指针**
+        // (`{ do_define, ... }` 的 handler 槽), 与数组衰减同属链接期可重定位地址。
         CppExpr::Ident(name) => {
-            if !named_object_is_array(name, symbols) {
-                return None;
+            if named_object_is_array(name, symbols) {
+                static_addr_from_base(name, 0, ty, symbols)
+            } else {
+                function_addr_initializer(name, ty, symbols)
             }
-            static_addr_from_base(name, 0, ty, symbols)
         },
         // M54: 指针常量算术 (`int *r = garr + 2;` / `arr + 2` / `2 + arr`)，偏移以
         // 元素为单位, 折成 `arr + 常量` 的地址初值交回 `static_addr_from_base`。
@@ -3382,7 +5475,18 @@ fn cpp_static_initializer(e: &CppExpr, ty: &ast::Type, symbols: &[CxxSymbol]) ->
             let (base, off) = match (l.as_ref(), r.as_ref()) {
                 (CppExpr::Ident(n), CppExpr::IntLit(k)) => (n.as_str(), *k),
                 (CppExpr::IntLit(k), CppExpr::Ident(n)) => (n.as_str(), *k),
-                _ => return None,
+                // 非「数组名 + 常量」形态: 尝试作整数常量加法（如
+                // `(location_t(1)<<16) + (location_t(2)<<8)`），两侧各折成整数后相加。
+                _ => {
+                    let lv = const_init_int(l, symbols, layout)?;
+                    let rv = const_init_int(r, symbols, layout)?;
+                    let v = apply_const_binop(crate::cpp::parser::BinOpKind::Add, lv, rv)?;
+                    return Some(ast::Expr::Int {
+                        v,
+                        span,
+                        ty: ty.clone(),
+                    });
+                },
             };
             if !named_object_is_array(base, symbols) {
                 return None;
@@ -3444,7 +5548,13 @@ fn static_addr_initializer(
     symbols: &[CxxSymbol],
 ) -> Option<ast::Expr> {
     match inner {
-        CppExpr::Ident(name) => static_addr_from_base(name, 0, ty, symbols),
+        // `&x` / `&arr`: 任意变量取址 (标量也可, 与数组衰减不同)。
+        // D62: `&func` 与裸函数名 `func` 同值, 都衰减成函数指针 —— 变量解析
+        // 拿不到时退到函数解析 (发射名走 `symbol_link_name` 真源)。
+        CppExpr::Ident(name) => match static_addr_from_base(name, 0, ty, symbols) {
+            Some(e) => Some(e),
+            None => function_addr_initializer(name, ty, symbols),
+        },
         // `&arr[k]`：下标只接常量偏移，否则不是链接期可表示量。
         CppExpr::BinOp(crate::cpp::parser::BinOpKind::Index, base, idx) => {
             let (CppExpr::Ident(name), CppExpr::IntLit(k)) = (base.as_ref(), idx.as_ref()) else {
@@ -3514,6 +5624,50 @@ fn named_object_is_array(name: &str, symbols: &[CxxSymbol]) -> bool {
     matches!(resolve_global_var(symbols, name), Some(s) if matches!(s.ty, CxxType::Array(..)))
 }
 
+/// D62: 函数名在初值语境衰减成函数指针 (`{ do_define, ... }` 的 handler 槽)。
+///
+/// 发射名走 [`symbol_link_name`] 这一份真源, 与函数定义/调用侧完全一致
+/// (文件作用域自由函数无重载对手时就是源名 `do_define`, 有对手时带签名后缀);
+/// 本函数不自立第二套命名规则。形态与 `.init_array` 条目同源: `Expr::AddrOf` 一个
+/// 以发射链接名为 `Ident` 的函数, 链接期落 `R_X86_64_64` 重定位。
+fn function_addr_initializer(
+    name: &str,
+    ty: &ast::Type,
+    symbols: &[CxxSymbol],
+) -> Option<ast::Expr> {
+    let sym = resolve_global_fn(symbols, name)?;
+    let link = symbol_link_name(symbols, sym);
+    let span = dummy_span();
+    Some(ast::Expr::AddrOf {
+        e: Box::new(ast::Expr::Ident {
+            name: ast::Ident {
+                name: link,
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: ty.clone(),
+        }),
+        span,
+        ty: ty.clone(),
+    })
+}
+
+/// 按源名解析出**唯一**的全局函数符号 (D62: 函数指针静态初值用)。
+///
+/// 与 [`resolve_global_var`] 同源: 先按名字定位到唯一 `Function` 符号, 发射名
+/// 交 [`symbol_link_name`] (真源), 本函数不复刻命名规则。多个**不同发射名**的同名
+/// 重载视为歧义 -> `None` (不知道取哪一个函数地址, 绝不随便挑一个)。
+fn resolve_global_fn<'a>(symbols: &'a [CxxSymbol], name: &str) -> Option<&'a CxxSymbol> {
+    let mut cands = symbols
+        .iter()
+        .filter(|s| matches!(s.kind, CxxSymbolKind::Function) && s.name == name);
+    let first = cands.next()?;
+    if cands.any(|s| symbol_link_name(symbols, s) != symbol_link_name(symbols, first)) {
+        return None;
+    }
+    Some(first)
+}
+
 /// 聚合类型（`ty` 是数组/结构体/联合体）的第 `i` 个位置元素类型。
 fn aggregate_element_ty(ty: &ast::Type, i: usize) -> Option<ast::Type> {
     match ty {
@@ -3528,26 +5682,31 @@ fn aggregate_element_ty(ty: &ast::Type, i: usize) -> Option<ast::Type> {
 /// 静态初始化里的浮点字面量文本 -> `FloatConst`。
 ///
 /// 解析失败一律返回 `None`（不发初值），绝不拿 `0.0` 当成真值。
+///
+/// 解码规则**不在这里复制** —— 十进制 / 十六进制 ([lex.fcon]) / `'` 数字分隔符 / 类型
+/// 后缀均走 [`crate::cpp::const_text::float_literal_value`] 真源。旧实现在这里自己判
+/// `0x` 前缀再 `parse::<f64>()`, 于是 `1'000.25` 这类**合法**文本在全局初值上解不出 →
+/// 报 “not representable at link time”, 而同一字面量在局部语境算得对（两个语境能力
+/// 不一致是本族的典型形状）。`long double` 必须拿原始文本走 80 位直接舍入, 不经
+/// f64 中转 (否则丢尾数)。
 fn parse_float_initializer(text: &str, ty: &ast::Type) -> Option<ast::FloatConst> {
-    let trimmed = text.trim_end_matches(['f', 'F', 'l', 'L', 'u', 'U']);
-    // `0x1.8p3` 这类十六进制浮点 `parse::<f64>()` 不支持：不支持则不发。
-    if trimmed.contains("0x") || trimmed.contains("0X") {
-        return None;
-    }
+    // 旧实现容忍整数后缀 u/U 出现在浮点文本上 (不是 [lex.fcon] 的合法后缀), 保留这份
+    // 宽容以免改动解锁面; 标准后缀 f/F/l/L 由真源自行剥除。
+    let trimmed = text.trim_end_matches(['u', 'U']);
     match ty {
-        ast::Type::Float => trimmed.parse::<f32>().ok().map(ast::FloatConst::F32),
+        ast::Type::Float => {
+            crate::cpp::const_text::float_literal_value_f32(trimmed).map(ast::FloatConst::F32)
+        },
         // 80 位 `long double` 的全局初值: 必须发 `FloatConst::LongDouble`, 否则
         // 一个 16 字节的存储栌里只写了 8 字节的 double 位模式, 读回来是 0/nan
         // (实测 `long double g_ld = 1.5L;` 打印 0.000000 / g++ 1.500000)。
         ast::Type::LongDouble => crate::float80::from_decimal(trimmed)
             .map(ast::FloatConst::LongDouble)
             .or_else(|| {
-                trimmed
-                    .parse::<f64>()
-                    .ok()
+                crate::cpp::const_text::float_literal_value(trimmed)
                     .map(|v| ast::FloatConst::LongDouble(crate::float80::from_f64(v)))
             }),
-        _ => trimmed.parse::<f64>().ok().map(ast::FloatConst::F64),
+        _ => crate::cpp::const_text::float_literal_value(trimmed).map(ast::FloatConst::F64),
     }
 }
 
@@ -3692,7 +5851,11 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
             || s.linkage_name.as_deref() == Some(name)
             || symbol_link_name(symbols, s) == name)
     });
-    let (ret_ty, params) = match proto {
+    // 变参身份与形参表都从 callee 的**类型** (单一真源) 取。旧写法是
+    // `is_variadic = params.is_empty()`, 即拿「形参个数」去猜「有没有 `...`」:
+    // `int printf(const char*, ...)` 有一个形参 → 被判成不是变参 (D67 的另一半),
+    // 而 `void f()` 这种真零形参原型反而被判成变参 (float 实参被错误地促升)。
+    let (ret_ty, params, is_variadic) = match proto {
         Some(s) => match &s.ty {
             CxxType::Function { ret, params, .. } => {
                 let r = if matches!(**ret, CxxType::Void) {
@@ -3700,20 +5863,34 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
                 } else {
                     extern_param_ast_type(ret)
                 };
-                (r, params.iter().map(extern_param_ast_type).collect::<Vec<_>>())
+                (
+                    r,
+                    // `...` 不是形参也不是一种 ast 类型: 把它发进原型会让后端把
+                    // **第一个变参**按指针分类 (落到 GP 而非 XMM 槽)。
+                    params
+                        .iter()
+                        .filter(|p| !matches!(**p, CxxType::Ellipsis))
+                        .map(extern_param_ast_type)
+                        .collect::<Vec<_>>(),
+                    params_end_with_ellipsis(params),
+                )
             },
-            _ => (ast::Type::Void, Vec::new()),
+            // 符号存在但类型不是函数: 无真可取, 保持旧行为 (`void* f(...)` 兜底)
+            _ => (ast::Type::Void, Vec::new(), true),
         },
         // 2) 内置 libc 函数表 (memcpy/malloc/... 单一真源)
         None if builtins::is_builtin(name) => {
             let bf = builtins::lookup(name).expect("is_builtin");
             let conv = |t: BuiltinTy| extern_param_ast_type(&t.to_cxx());
-            (conv(bf.ret), bf.params.iter().copied().map(conv).collect::<Vec<_>>())
+            (
+                conv(bf.ret),
+                bf.params.iter().copied().map(conv).collect::<Vec<_>>(),
+                bf.variadic,
+            )
         },
-        // 3) 兜底: `void* f(...)`
-        None => (ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::Void))), Vec::new()),
+        // 3) 兜底: `void* f(...)` —— 这个兜底原型按构造就是变参的
+        None => (ast::Type::Ptr(Box::new(ast::QualType::new(ast::Type::Void))), Vec::new(), true),
     };
-    let is_variadic = params.is_empty();
     let ast_params: Vec<ast::Param> = params
         .iter()
         .map(|t| ast::Param {
@@ -3850,10 +6027,17 @@ fn detect_features_from_decl(d: &CppDecl, features: &mut HashSet<CppFeature>) {
                 features.insert(CppFeature::ThisAdjustThunk);
             }
         },
-        CppDecl::Namespace { body, .. } => {
+        CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
             features.insert(CppFeature::Namespace);
             for inner in body {
                 detect_features_from_decl(inner, features);
+            }
+        },
+        // D168: extern "C"/"C++" 块体同样参与特性探测 (与 Namespace 同路递归,
+        // 但块本身不是 namespace, 不插 Namespace 特性)。
+        CppDecl::RawExternC(_text, inner) => {
+            for d in inner {
+                detect_features_from_decl(d, features);
             }
         },
         CppDecl::Using { .. } | CppDecl::UsingEnum { .. } => {
@@ -3924,7 +6108,7 @@ fn detect_features_from_decl(d: &CppDecl, features: &mut HashSet<CppFeature>) {
 /// 从类型中检测特性
 fn detect_features_from_type(ty: &MangleType, features: &mut HashSet<CppFeature>) {
     match ty {
-        MangleType::Reference(_) => {
+        MangleType::Reference { .. } => {
             features.insert(CppFeature::ReferenceType);
         },
         MangleType::Template { args, .. } => {
@@ -3933,7 +6117,7 @@ fn detect_features_from_type(ty: &MangleType, features: &mut HashSet<CppFeature>
                 detect_features_from_type(a, features);
             }
         },
-        MangleType::Pointer(t) | MangleType::Reference(t) => {
+        MangleType::Pointer { to: t, .. } | MangleType::Reference { to: t, .. } => {
             detect_features_from_type(t, features);
         },
         MangleType::TplMember { args, .. } => {
@@ -4187,6 +6371,7 @@ pub fn current_path() -> CppPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpp::mangle::CvBits;
     use crate::cpp::parser::CppParser;
 
     /// 统计降级产物里的**用户** struct/union 定义数。
@@ -4208,6 +6393,806 @@ mod tests {
             .count()
     }
 
+    /// 走**真实编译入口**把源码降到 native 产物: parser → `lower_decls_native`
+    /// (Step 0 `collect_templates` 填充 `sema.templates.fwd_class_templates` →
+    /// 实例化 → 过滤 → `sema.build_hir_from_decls`)。与 sema 单测里的 `hir_of_src`
+    /// 区别: 后者只跑裸 `Sema::new()` + `build_hir_from_decls`, 不经 Step 0,
+    /// 因此 `fwd_class_templates` 恒空、前置声明类模板守卫根本不触发。
+    /// 凡断言依赖模板注册表 (`fwd_class_templates` 等) 的用例必须走本入口。
+    fn native_hir_of_src(src: &str) -> Result<(), String> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        lower_decls_native(&decls)
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
+    }
+
+    /// D107: 走真实入口把源码降到 native 产物, 返回其中**所有函数定义名**
+    /// (供符号名断言)。反「自由模板劫持」的牙: 被劫持时调用点会被改写成
+    /// 单态化后的自由模板符号 `__dcc_tplfn_<name>_<cand>_<args>`; 守卫生效时该
+    /// 符号**绝不出现** (成员调用交 sema 解析成成员链接名, 或干净硬错)。仅断言
+    /// 成功/失败不足以区分这两种结局, 故必须看产物里的符号名。
+    fn native_fn_names_of_src(src: &str) -> Result<Vec<String>, String> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        let out = lower_decls_native(&decls).map_err(|e| format!("{e}"))?;
+        Ok(out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// D175: 走真实入口把源码降级, 返回每个**函数定义**的 ELF 绑定档 (按名字)。
+    ///
+    /// 判据直接取 `ast::FuncDecl` 的三个位旗, 与 x86_64 ELF 写者
+    /// (`src/codegen/x86_64/elf/symbols.rs:87-95`) 的 `st_bind` 决策**同一份真源**:
+    /// `is_static` => `LOCAL`、`is_weak`/`is_inline` => `WEAK`、否则 `GLOBAL`。
+    /// 之所以在 native 层测而不是只看 sema 的 `CxxLinkage`: 本站的缺陷恰好是
+    /// 「sema 判完了但发射端不消费」—— 只测符号会全绿而产物照旧是强 `T`。
+    fn d175_bindings_of_src(src: &str) -> Vec<(String, &'static str)> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let out = lower_decls_native(&decls).expect("lower");
+        out.prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) if f.body.is_some() => Some((
+                    f.name.name.clone(),
+                    if f.is_static {
+                        "LOCAL"
+                    } else if f.is_weak || f.is_inline {
+                        "WEAK"
+                    } else {
+                        "GLOBAL"
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// D175 的一个名字 => 绑定 (`LOCAL`/`WEAK`/`GLOBAL`)。
+    ///
+    /// 同名多条 (重载摊平后仍同名) 时必须给同一个答案, 否则发射端就只能任选一个
+    /// —— 这条断言同时是「链接性在符号表里已合并」的牙。
+    fn d175_binding(bindings: &[(String, &'static str)], name: &str) -> &'static str {
+        let hits: Vec<_> = bindings
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, b)| *b)
+            .collect();
+        assert!(
+            !hits.is_empty(),
+            "`{name}` 没有被发射成函数定义: {bindings:?}"
+        );
+        for b in &hits {
+            assert_eq!(*b, hits[0], "`{name}` 的多条定义绑定不一致: {hits:?}");
+        }
+        hits[0]
+    }
+
+    /// **验收面全表**: 三档链接性各走一遍真实降级, 绑定必须一对一。
+    ///
+    /// 缺陷 (D175 本体): `native.rs` 把 `is_inline` 解构出来后就丢弃, 并在
+    /// `build_func_decl` 里把 `is_static`/`is_inline` 写死成 `false`、用
+    /// 「是不是成员」猜 weak —— 于是头文件里的 `static inline` 与 `inline` 在每个
+    /// TU 各发一份强 `T`, `scripts/dcc_link_gate.sh` 的 G1/G2/G4 全红 (实测 libcpp
+    /// 13 只 .o 里 66 个符号如此, 两只真 TU 相链 56 个 multiple definition)。
+    /// 修法: 链接性由 sema 的 `CxxSymbol::linkage` 一处定, `build_program` 投影成
+    /// 「链接名 => 链接性」表交给 `build_func_decl`, 后者只做一对一映射。
+    /// 牙: 把 `build_func_decl` 的 `f_is_static`/`f_is_weak` 写回 `false`/`is_member`
+    ///     —— 下面每一行都会翻红。
+    #[test]
+    fn d175_linkage_maps_one_to_one_onto_elf_binding() {
+        let src = "\
+static int internal_helper(int x) { return x + 1; }
+inline int vague_inline(int y) { return y * 2; }
+static inline int both(int z) { return z; }
+int external_fn(int w) { return w; }
+constexpr int cx(int v) { return v; }
+struct S {
+  int m() { return 1; }
+  int dm();
+};
+int S::dm() { return 2; }
+";
+        let b = d175_bindings_of_src(src);
+        assert_eq!(
+            d175_binding(&b, "internal_helper"),
+            "LOCAL",
+            "内部链接必须是 STB_LOCAL —— 发成 WEAK/GLOBAL 等于把 A 的调用接到 B 的实现"
+        );
+        assert_eq!(d175_binding(&b, "vague_inline"), "WEAK");
+        assert_eq!(
+            d175_binding(&b, "both"),
+            "LOCAL",
+            "`static inline` 归内部链接, 不许被 `inline` 升成 weak"
+        );
+        assert_eq!(
+            d175_binding(&b, "external_fn"),
+            "GLOBAL",
+            "普通外部链接函数不得被拖成 weak (那会放过真正的重复定义)"
+        );
+        assert_eq!(d175_binding(&b, "cx"), "WEAK", "constexpr 隐式 inline");
+        // 成员走 C 侧的降级名 `类名_成员名` (`S::m` → `S_m`), 不是源语言里的裸名。
+        assert_eq!(d175_binding(&b, "S_m"), "WEAK", "类体内定义隐式 inline");
+        assert_eq!(d175_binding(&b, "S_dm"), "GLOBAL", "类体外定义没有隐式 inline");
+    }
+
+    /// D175: 模板实例化 ([temp.inst]/1) 的产物是模糊链接, 而**普通函数不受影响**。
+    ///
+    /// 缺陷的两面都在这条里:
+    ///   1. 实例化产物过去发强 `T` —— 两个 TU 各自单态化同一个模板即
+    ///      `multiple definition of __dcc_tplfn_*`;
+    ///   2. 类型替换遍 `replace_template_types_in_decl` 对**整个 TU 的每一条声明**
+    ///      都跑, 一度在里面写死 `is_inline: true`, 等于把 TU 里所有普通函数都
+    ///      判成模糊链接 (与「全都改成 weak 不是解」同一条禁令)。
+    /// 修法: 隐式 inline 只在实例化真源打 (`template::substitute_decl` /
+    /// [`rename_tpl_fn_inst`]), 类型替换遍原样带过这一位。
+    /// 牙: 把 `replace_template_types_in_decl` 的 `is_inline: *is_inline` 改回
+    ///     `true` => `external_fn` 那行翻红; 撤 `substitute_decl` 的 `true`
+    ///     => 实例翻红。
+    #[test]
+    fn d175_template_instantiation_is_vague_without_inflating_normal_functions() {
+        let src = "\
+template <class T> T tpl_helper(T x) { return x; }
+template <class T> struct Box {
+  T v;
+  T get() { return v; }
+};
+int external_fn(int w) { return w; }
+int use_tpl(int a) { Box<int> b; b.v = a; return tpl_helper(b.get()); }
+";
+        let b = d175_bindings_of_src(src);
+        let inst = b
+            .iter()
+            .filter(|(n, _)| n.starts_with("__dcc_tplfn_"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            !inst.is_empty(),
+            "本夹具必须真的单态化出函数模板实例, 否则这条断言是空测: {b:?}"
+        );
+        for (n, bind) in &inst {
+            assert_eq!(*bind, "WEAK", "函数模板实例 `{n}` 是特化实体 => 模糊链接");
+        }
+        assert_eq!(
+            d175_binding(&b, "external_fn"),
+            "GLOBAL",
+            "实例化的模糊链接性不得外溢到同 TU 的普通函数"
+        );
+        // 实例类体内定义的成员 (同样来自 `substitute_decl`) 也必须是 WEAK。
+        let box_member = b
+            .iter()
+            .filter(|(n, _)| n.contains("Box_int") && n.contains("_get"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            !box_member.is_empty(),
+            "类模板实例的成员定义应当被发射 (名字里应含实例名): {b:?}"
+        );
+        for (n, bind) in &box_member {
+            assert_eq!(*bind, "WEAK", "类模板实例成员 `{n}` => 模糊链接");
+        }
+    }
+
+    /// D175: 合成产物 (命名空间作用域对象的动态初始化函数) 没有链接。
+    ///
+    /// g++ 对同一份代码发的是 `t _GLOBAL__sub_I_gs`。它是**本 TU 合成**的实体,
+    /// 发成强 `T` 时两个 TU 只要各自有同名对象就 `multiple definition`; 而对象本身
+    /// 是内部链接时, 强符号还会把 A 的初始化接到 B 的对象上 (静默错值)。
+    #[test]
+    fn d175_global_dynamic_init_function_has_no_linkage() {
+        let src = "\
+struct S { int v; S() : v(7) {} ~S() {} };
+S gs;
+";
+        let b = d175_bindings_of_src(src);
+        let inits: Vec<_> = b
+            .iter()
+            .filter(|(n, _)| n.starts_with("__dcc_global_init_"))
+            .cloned()
+            .collect();
+        assert!(
+            !inits.is_empty(),
+            "类类型的全局对象必须发动态初始化函数, 否则这条断言是空测: {b:?}"
+        );
+        for (n, bind) in &inits {
+            assert_eq!(
+                *bind, "LOCAL",
+                "`{n}` 是本 TU 合成的初始化函数, 不该进链接视图 (g++: `t _GLOBAL__sub_I_gs`)"
+            );
+        }
+    }
+
+
+    /// 按值定义仍必须硬拒; 指针/引用放行。同时验证非塔缩: 两个只差特化实参的
+    /// 重载签名不得塔缩成同一个函数 (否则本例会因重复定义而硬错)。
+    #[test]
+    fn fwd_class_template_typedef_accepted_but_stays_incomplete() {
+        // typedef + 指针、以及靠特化实参区分的重载: 必须接受 (不塔缩)。
+        native_hir_of_src(
+            "template<typename T> struct m;\n\
+             typedef m<int> mi;\n\
+             typedef m<long> ml;\n\
+             int f(mi*);\nint f(ml*);\n\
+             mi* a; ml* b;\n\
+             int g() { return 0; }",
+        )
+        .expect("前置声明类模板的特化 typedef/指针/重载应放行且非塔缩");
+        // 对不完整特化按值定义必须硬拒 (不得静默给出 size=1)。
+        let e =
+            native_hir_of_src("template<typename T> struct m;\nint f() { m<int> x; return 0; }")
+                .expect_err("对不完整类模板特化按值定义必须报错");
+        assert!(e.contains("incomplete"), "实得: {e}");
+    }
+
+    /// D101 M-1: 前置声明类模板的特化写错**实参个数**时不得被静默接受。
+    /// `mode` 只有一个形参, `mode<int,long>` 元数非法 (g++: wrong number of
+    /// template arguments), 必须维持干净硬错 (不能只按名字兜底放行)。
+    #[test]
+    fn fwd_class_template_wrong_arity_is_rejected() {
+        let e = native_hir_of_src(
+            "template<typename T> struct mode;\ntypedef mode<int,long> bad;\nbad* p;",
+        )
+        .expect_err("前置类模板特化元数非法必须报错");
+        assert!(e.contains("unknown class type"), "实得: {e}");
+        // 带默认尾部形参时 `mm<char>` 元数合法, 必须放行。
+        native_hir_of_src(
+            "template<typename T, typename U = int> struct mm;\ntypedef mm<char> mc;\nmc* p;",
+        )
+        .expect("默认尾部形参下合法元数的 typedef/指针应放行");
+    }
+
+    /// D101 M-2: 同一裸名在**不同命名空间**各前置声明一个类模板时, 其特化不得
+    /// 塔成同一 ClassId (静默错类型身份). 与既有「已定义」跨命名空间同裸名模板
+    /// 一致地维持干净拒绝 (后者本就是 parser 剥前缀的系统性局限, 非 D101 新引入)。
+    #[test]
+    fn fwd_class_template_cross_namespace_same_name_is_not_merged() {
+        let e = native_hir_of_src(
+            "namespace a { template<typename T> class X; }\n\
+             namespace b { template<typename T> class X; }\n\
+             void consume(b::X<int>*);\n\
+             int main(){ a::X<int>* p = 0; consume(p); return 0; }",
+        )
+        .expect_err("跨命名空间同裸名的前置类模板特化不得被静默合并");
+        assert!(e.contains("unknown class type"), "实得: {e}");
+    }
+
+    /// D106: 类模板的**默认模板实参只写在前置声明、定义里省略**
+    /// (GCC `wide-int.h` 惯用法: `template<bool SE, bool HDP = true> class
+    /// wide_int_ref_storage;` 带默认, 定义省略) 时, 少给实参的使用点
+    /// (`wide_int_ref_storage<false>`) 必须被接受 —— 前置声明走 D101 自指占位
+    /// 分支从不 `register`, 若其默认不并回定义的形参表就会凑不齐形参、误报
+    /// deduction 失败。同时锁非塔缩: `w<false>`(默认补 true) 与 `w<true>` 必须是
+    /// 不同特化, 靠它们区分的重载不得塌成同一签名。
+    #[test]
+    fn fwd_class_template_default_arg_merged_from_forward_decl() {
+        // 前置声明带默认、定义省略默认: `w<false>` 少给实参必须放行 (靠默认补齐)。
+        native_hir_of_src(
+            "template<bool SE, bool HDP = true> struct w;\n\
+             template<bool SE, bool HDP> struct w { int x; };\n\
+             int f() { w<false> o; o.x = 1; return o.x; }",
+        )
+        .expect("前置声明带默认、定义省略默认时少实参特化必须放行 (D106)");
+        // 非塔缩身份锁: 两个重载只差特化实参, 少给实参靠默认补齐。
+        native_hir_of_src(
+            "template<bool SE, bool HDP = true> struct w;\n\
+             template<bool SE, bool HDP> struct w { int x; };\n\
+             int pick(w<false>*); int pick(w<true>*);",
+        )
+        .expect("少实参特化与另一实参特化的重载不得塌缩成同一签名");
+    }
+
+    /// D106 护栏 (1): 默认并回只针对合法元数。定义形参表有 2 个, 使用点给
+    /// 3 个实参超出上界, 必须维持干净硬错 (g++: wrong number of template
+    /// arguments), 不得因默认并回而放宽。
+    #[test]
+    fn fwd_class_template_default_merge_keeps_arity_guard() {
+        let e = native_hir_of_src(
+            "template<bool SE, bool HDP = true> struct w;\n\
+             template<bool SE, bool HDP> struct w { int x; };\n\
+             int f() { w<false, true, false> o; }",
+        )
+        .expect_err("实参个数超出形参上界必须报错");
+        assert!(e.contains("deduction"), "实得: {e}");
+    }
+
+    /// D106 护栏 (2): `a::W` 的默认绝不得串味到同名 `b::W` 的定义 (后者无默认,
+    /// `b::W<false>` 元数非法)。`fwd_class_templates` 只按末段裸名建键, 同裸名
+    /// 跳命名空间时 `unambiguous()` 为假 -> `apply_fwd_defaults` 不并默认, 维持
+    /// 干净硬错 (而非静默代入 `a::W` 的默认把 `b::W<false>` 错接受)。
+    #[test]
+    fn fwd_class_template_default_not_carried_across_namespaces() {
+        let e = native_hir_of_src(
+            "namespace a { template<bool SE, bool HDP = true> struct W; template<bool SE, bool HDP> struct W{int x;}; }\n\
+             namespace b { template<bool SE, bool HDP> struct W; template<bool SE, bool HDP> struct W{int x;}; }\n\
+             int f(){ b::W<false> o; }",
+        )
+        .expect_err("跳命名空间同裸名: a 的默认实参不得串味到 b 的定义");
+        assert!(e.contains("unknown class type"), "实得: {e}");
+    }
+
+    /// D107: 类成员函数体内**非限定调用**同名成员时, 若本 TU 另有一个同名
+    /// 全局/命名空间**函数模板** (`gcc/wide-int.h` 的 `wi::signop::sign_mask
+    /// (const T&)` 与成员 `sign_mask()` 同名), 不得被 `fn_call_site` 的自由模板
+    /// 单态化路径劫持。C++ [class.member.lookup]: 非限定名字查找在类作用域即
+    /// 命中成员并停止, 外层同名模板被遮蔽。必须放行 (交 sema 成员解析)。
+    #[test]
+    fn unqualified_member_call_not_hijacked_by_same_name_global_template() {
+        // 普通 struct: 成员体内非限定调用同名成员, 外层有竞争全局模板。
+        native_hir_of_src(
+            "template<typename T> int collision(const T&);\n\
+             struct S { int collision() const; int pick() const; };\n\
+             int S::collision() const { return -1; }\n\
+             int S::pick() const { return collision(); }",
+        )
+        .expect("非限定成员调用不得被同名全局函数模板劫持 (D107)");
+        // 类模板 + 类外定义 (复刻 wide-int 形状): `elt` 内非限定调 `sign_mask()`。
+        native_hir_of_src(
+            "namespace ns { namespace signop { template<typename T> int sign_mask(const T&); } }\n\
+             template<typename storage> class gw { public: int sign_mask() const; int elt(unsigned i) const; };\n\
+             template<typename storage> int gw<storage>::sign_mask() const { return -1; }\n\
+             template<typename storage> int gw<storage>::elt(unsigned i) const { if(i>=1u) return sign_mask(); return 0; }\n\
+             struct st{};\n\
+             int run(){ gw<st> x; return x.elt(5); }",
+        )
+        .expect("类模板类外定义成员的非限定调用不得被同名命名空间模板劫持 (D107)");
+    }
+
+    /// D107 护栏: 守卫只作用于非限定 `Ident` 调用; 显式限定名 `ns::tmpl<int>(x)`
+    /// 由调用者指定作用域、语义绕过类成员查找, 仍必须走模板单态化 (不得过度抑制)。
+    #[test]
+    fn qualified_template_call_inside_member_still_monomorphizes() {
+        native_hir_of_src(
+            "namespace ns2 { template<typename T> int tmpl(T x) { return (int)x * 3; } }\n\
+             struct S { int via_qual(int x) const { return ns2::tmpl<int>(x); } };",
+        )
+        .expect("限定名函数模板调用仍应走模板单态化 (D107 护栏)");
+    }
+
+    /// D107 负例: 当前类**无同名成员**、只有外层一个需要 1 参的全局函数模板被
+    /// 0 参非限定调用时, 仍必须维持干净硬错 (守卫是精确绕行而非一刀切抑制)。
+    #[test]
+    fn unqualified_call_with_no_member_still_errors() {
+        let e = native_hir_of_src(
+            "template<typename T> int sign_mask(const T&);\n\
+             struct S { int elt(unsigned i) const { if(i>=1u) return sign_mask(); return 0; } };",
+        )
+        .expect_err("无同名成员时 0 参调用需 1 参的模板必须报错");
+        assert!(e.contains("no matching function"), "实得: {e}");
+    }
+
+    /// D107 验牙 (1): **元数匹配的** 0 参竞争全局模板 (t7 形状) —— 这是唯一能把
+    /// 成员调用真正劫持成**静默错值**的形态 (全局模板带默认形参 `T=int`、与
+    /// 成员同为零参 -> 无守卫时 `deduce_for_call` 能推出实例并劫持)。
+    /// 守卫生效时: 普通成员 `collision()` 被 sema 正确解析, 产物里**绝不出现**
+    /// 自由模板单态化符号 `__dcc_tplfn_collision_*` (被劫持才会多出它)。
+    #[test]
+    fn d107_teeth_regular_member_emits_no_free_template_symbol() {
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int collision() { return 999; }\n\
+             struct S { int collision() const { return -1; } int pick() const { return collision(); } };\n\
+             int run(){ S s; return s.pick(); }",
+        )
+        .expect("普通成员被同名零参全局模板遮蔽应放行且解析成功 (D107)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_collision")),
+            "非限定成员调用被自由模板劫持, 产物混入单态化符号: {names:?}"
+        );
+    }
+
+    /// D107 验牙 (2): CodeReview Blocker 同族 —— 成员函数模板 (类内 `Template{FreeFn}`)
+    /// 与数据成员被同名 0 参全局模板遮蔽时, **绝不得静默劫持成错值** (即产物里
+    /// 不得出现自由模板单态化符号 `__dcc_tplfn_<name>_*`)。当前 sema 尚未解析成员
+    /// 函数模板的非限定调用, 会干净硬错 (安全侧); 无论 Ok 还是 Err, 都不得出现
+    /// 劫持符号 —— 这条锁死「零静默错值」红线, 与 p1/p2 的接受度局限正交。
+    #[test]
+    fn d107_teeth_member_template_and_datamember_never_hijacked() {
+        for (name, src) in [
+            // 成员函数模板被同名**元数匹配**全局模板遮蔽 (p1/p2 族): 无守卫时
+            // `f(7)` 会因全局 `f(T)` 推得出 `int` 而被劫持成 `__dcc_tplfn_f_*` (错值 107)。
+            (
+                "f",
+                "template<typename T> int f(T x) { return 107 + (int)x; }\n\
+                 struct S { template<typename U> int f(U x) const { return -1; } int g() const { return f(7); } };\n\
+                 int run(){ S s; return s.g(); }",
+            ),
+            // 数据成员遮蔽同名全局模板: `cnt` 是 int, `cnt(1)` 在 g++ 是硬错;
+            // 不得被自由模板劫持成 200 的静默错值。
+            (
+                "cnt",
+                "template<typename T> int cnt(const T& x) { return 200 + (int)x; }\n\
+                 struct S { int cnt; int g() { return cnt(1); } };\n\
+                 int run(){ S s{5}; return s.g(); }",
+            ),
+        ] {
+            match native_fn_names_of_src(src) {
+                Ok(names) => assert!(
+                    !names.iter().any(|n| n.starts_with(&format!("__dcc_tplfn_{name}_"))),
+                    "[{name}] 被自由模板劫持成错值: {names:?}"
+                ),
+                // 干净硬错 = 安全侧 (无错值), 可接受。
+                Err(_) => {},
+            }
+        }
+    }
+
+    /// D107 验牙 (3): CodeReview Major 2/1 —— 基类成员与嵌套类成员被同名全局
+    /// 模板遮蔽时, 守卫须沿 `class_bases` 上溯 / 递归登记的嵌套类命中, 交 sema
+    /// 正确解析成成员, 产物不得混入劫持符号 `__dcc_tplfn_*`。竞争全局模板一律带
+    /// **默认形参 `T=int`** (与成员同为零参), 使「去掉守卫后」`deduce_for_call` 能
+    /// 真的推出实例并劫持成静默错值 —— 这样 `starts_with` 断言才真的有牙
+    /// (三轮 CodeReview Warning: 无默认形的旧写法撤守卫只会得到硬错、符号本不出现、断言恒真)。
+    #[test]
+    fn d107_teeth_base_and_nested_member_shadow() {
+        // 继承基类成员: `Der::elt` 内非限定 `sign_mask()` 命中基类 `Base::sign_mask()`。
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int sign_mask() { return 200; }\n\
+             struct Base { int sign_mask() const { return -1; } };\n\
+             struct Der : Base { int elt(unsigned i) const { if(i>=1u) return sign_mask(); return 0; } };\n\
+             int run(){ Der d; return d.elt(5); }",
+        )
+        .expect("基类成员遮蔽同名全局模板应放行 (D107 Major 2)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_sign_mask")),
+            "基类成员调用被自由模板劫持: {names:?}"
+        );
+        // 嵌套类: `Inner::g` 内非限定 `nm()` 命中 `Inner::nm()`, 外层同名全局模板遮蔽。
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int nm() { return 200; }\n\
+             struct Outer { struct Inner { int nm() const { return -1; } int g() const { return nm(); } } };\n\
+             int run(){ Outer::Inner i; return i.g(); }",
+        )
+        .expect("嵌套类成员遮蔽同名全局模板应放行 (D107 Major 1)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_nm")),
+            "嵌套类成员调用被自由模板劫持: {names:?}"
+        );
+        // **类模板特化作基类** (`struct Der : Base<int>`, gcc `wide-int.h` 一族现场):
+        // 成员名表按实例化名建键, 守卫必须用 `instance_class_name` 把源形态基名换算
+        // 成实例化键才能命中。锁住二轮 CodeReview 揪出的 Blocker 回归 (无该修复时
+        // `gm()` 被同名零参全局模板劫持成 `__dcc_tplfn_gm_*`, 静默错值 200)。
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int gm() { return 200; }\n\
+             template<typename U> struct Base { int gm() const { return -1; } };\n\
+             struct Der : Base<int> { int h() const { return gm(); } };\n\
+             int run(){ Der d; return d.h(); }",
+        )
+        .expect("非依赖的类模板特化基类成员也应遮蔽同名全局模板 (D107 Major 2)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_gm")),
+            "类模板特化基类成员被自由模板劫持成静默错值: {names:?}"
+        );
+    }
+
+    /// D107 验牙 (4): 三轮 CodeReview Blocker —— `class_member_names` / `class_bases`
+    /// 按**短类名**建键, 同短名但不同作用域的两个类 (`OuterA::Inner` 与 `OuterB::Inner`、
+    /// `a::S` 与 `b::S`) 若后写覆盖前写, 守卫会在真正需要遮蔽的那份类上看不到
+    /// 成员名 -> 同名零参全局模板劫持成静默错值。现 `index_class` 改用**并集**
+    /// (`entry().or_default().extend()`) 而非覆盖。两例均需产物里**不出现**
+    /// `__dcc_tplfn_nm` 劫持符号 (撤并集改回覆盖则先写那份被擦、符号重现翻红)。
+    #[test]
+    fn d107_teeth_same_short_name_across_scopes_not_overwritten() {
+        // 跨不同外层类的嵌套同名类: OuterB::Inner 后定义, 不得擦掉 OuterA::Inner 的名集合。
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int nm() { return 200; }\n\
+             struct OuterA { struct Inner { int nm() const { return -1; } int g() const { return nm(); } } };\n\
+             struct OuterB { struct Inner { int q() const { return 0; } } };\n\
+             int run(){ OuterA::Inner i; return i.g(); }",
+        )
+        .expect("同短名嵌套类跨外层不应互相擦除守卫真源 (D107 三轮 Blocker)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_nm")),
+            "OuterA::Inner::g 的非限定 nm() 被同短名 OuterB::Inner 覆盖守卫真源后劫持成错值: {names:?}"
+        );
+        // 跳命名空间同名类: b::S 后定义, 不得擦掉 a::S 的名集合。
+        let names = native_fn_names_of_src(
+            "template<typename T = int> int nm() { return 200; }\n\
+             namespace a { struct S { int nm() const { return -1; } int g() const { return nm(); } }; }\n\
+             namespace b { struct S { int q() const { return 0; } }; }\n\
+             int run(){ a::S i; return i.g(); }",
+        )
+        .expect("同短名类跳命名空间不应互相擦除守卫真源 (D107 三轮 Blocker)");
+        assert!(
+            !names.iter().any(|n| n.starts_with("__dcc_tplfn_nm")),
+            "a::S::g 的非限定 nm() 被同短名 b::S 覆盖守卫真源后劫持成错值: {names:?}"
+        );
+    }
+
+    /// D109: 模板**非类型形参默认值**允许依赖 / 限定常量表达式 (GCC `coretypes.h:175-181`
+    /// 的 `bitmap_view` 前置声明 `bool has_constant_size = Traits::has_constant_size`)。
+    /// 旧实现非类型默认只经 `parse_non_type_value`(字面量专用), 遇限定名落 `Err` →
+    /// 整条声明沿顶层容错降级 `CppDecl::Opaque` → sema 硬报 `unsupported opaque
+    /// declaration` → 阻塞整个 TU。修法: 非字面量默认复用模板**实参**位置真源
+    /// `parse_nt_expr_template_arg`(按结构保留 `TplMember`), 字面量保留既有快路。
+    #[test]
+    fn d109_nttp_qualified_default_not_downgraded_to_opaque() {
+        // ① 真实触发形状 (coretypes.h 逐字): 限定名 NTTP 默认的前置声明必须能降到 native。
+        //    撤路由 (回旧 parser) 则本句 Err 含 `opaque` —— 这是 D109 翻牙锚。
+        native_hir_of_src(
+            "template<typename T> struct array_traits;\n\
+             template<typename T, typename Traits = array_traits<T>,\n\
+                      bool has_constant_size = Traits::has_constant_size> class bitmap_view;\n\
+             int probe() { return 0; }",
+        )
+        .expect("限定名非类型形参默认的模板前置声明不得降级 Opaque (D109)");
+        // ② 依赖默认 + 全显式实参实例化取成员: 解析期按结构保留、显式代入后折叠取成员。
+        native_hir_of_src(
+            "template<typename T> struct sized { static const bool has_constant_size = true; };\n\
+             template<typename T, typename Traits = sized<T>, bool c = Traits::has_constant_size>\n\
+             struct view { static const int kind = 40 + (int)c; };\n\
+             int probe() { return view<int, sized<int>, true>::kind; }",
+        )
+        .expect("依赖非类型默认在全显式实参下应可解析并取成员 (D109)");
+        // ③ 字面量非类型默认走既有快路 (`at_non_type_literal` 判定), 零回归。
+        native_hir_of_src(
+            "template<typename T, bool C = true, int N = 42> struct w;\n\
+             int probe() { return 0; }",
+        )
+        .expect("字面量非类型形参默认仍走快路、零回归 (D109)");
+        // ④ 以字面量开头、但后面还有运算符的常量式默认 (`= 1 + 1`) —— CodeReview Major
+        //    揪出的判据残口: 旧路由只看首 token 会误走快路只吃掉 `1`、残式 `+ 1` 降级
+        //    Opaque。补齐与实参位置同款合取 `&& !at_const_expr_nttp_start()` 后送入真源。
+        native_hir_of_src(
+            "template<typename T, int N = 1 + 1, int M = 8 * 1024> struct w;\n\
+             int probe() { return 0; }",
+        )
+        .expect("字面量开头的常量式非类型默认必须送入真源、不降级 Opaque (D109 Major)");
+    }
+
+    /// D109 护栏: 非类型形参默认 `= f()` 是函数调用、不是常量表达式 ([temp.arg.nontype])。
+    /// 修法只放行合法依赖常量式, 非常量式必须保持**干净硬错** (降级 Opaque 或解析错均可),
+    /// 绝不静默接受成 0 / 错值 —— 守零静默错值红线。
+    #[test]
+    fn d109_nttp_non_constant_default_stays_hard_error() {
+        let e = native_hir_of_src(
+            "int f();\n\
+             template<typename T, bool B = f()> struct w;\n\
+             int probe() { return 0; }",
+        )
+        .expect_err("非常量表达式非类型形参默认必须保持干净硬错 (D109 护栏)");
+        assert!(
+            e.contains("opaque")
+                || e.contains("non-type")
+                || e.contains("template argument")
+                || e.contains("constant-expression")
+                || e.contains("parse"),
+            "非常量默认应干净硬错 (非静默), 实得: {e}"
+        );
+    }
+
+    /// D110: decl-specifier **以 `typename` 起始** + 限定名 (nested-name-specifier)
+    /// 返回类型的**函数** —— GCC `wide-int.h:602` 的 `wi::bit_not`（宏 `UNARY_FUNCTION`
+    /// 展开为 `template <typename T> typename wi::binary_traits<T, T>::result_type
+    /// bit_not (const T &)`）。旧 `parse_decl` 顶层「自由函数 vs 带类型变量」前瞻扫描
+    /// 在「Ident 紧跟 `::`」这段 nested-name-specifier 前缀**不推进游标** → 停在首段
+    /// `ns`/`wi`, name_pos 落错、名后是 `::` 而非 `(`, 整条既不像函数也不落变量分支 →
+    /// 沿顶层容错降级 `CppDecl::Opaque` → sema 硬报 `unsupported opaque declaration` →
+    /// 阻塞整个 TU（generator 探针 top-1 `bit_not` 曾 24 枚）。修法: Ident 分支补一条
+    /// 「紧跟 `::` 即视为限定名前缀段、跳过本段」判据, 让游标越过整条限定链落到真正的
+    /// declarator 名。触发三条件合取: `typename` 起始 + 限定返回 + 函数 declarator。
+    #[test]
+    fn d110_typename_qualified_return_fn_not_downgraded_to_opaque() {
+        // ① 真实触发形状 (p16, 非依赖): **顶层**普通函数 + `typename` 起始限定返回类型。
+        //    declarator 必须在**文件作用域** —— 命名空间体内成员走另一条本就正常的路径、
+        //    不经此顶层前瞻支。撤修法 (回旧 parser) 则本句 Err 含 `opaque` —— D110 翻牙锚。
+        native_hir_of_src(
+            "namespace ns { struct X { typedef int result_type; }; }\n\
+             typename ns::X::result_type f();\n\
+             int probe() { return 0; }",
+        )
+        .expect("typename 起始 + 顶层限定非依赖返回类型的函数不得降级 Opaque (D110)");
+        // ② 真实触发形状 (p14, template-id 限定): 顶层普通函数 + `typename` 限定模板返回。
+        native_hir_of_src(
+            "namespace ns { template<typename T> struct traits { typedef int result_type; }; }\n\
+             typename ns::traits<int>::result_type q();\n\
+             int probe() { return 0; }",
+        )
+        .expect("typename 起始 + 顶层限定 template-id 返回类型的函数不得降级 Opaque (D110)");
+        // ③ 真实形状 (bit_not, 依赖): 顶层函数模板 + `typename` 限定依赖返回类型
+        //    (`template <typename T> typename wi::binary_traits<T, T>::result_type bit_not (const T &)`)。
+        native_hir_of_src(
+            "namespace wi { template<typename T> struct binary_traits { typedef T result_type; }; }\n\
+             template<typename T> typename wi::binary_traits<T, T>::result_type bit_not(const T& x) { return x; }\n\
+             int probe() { return 0; }",
+        )
+        .expect("typename 起始 + 顶层限定依赖返回类型的函数模板不得降级 Opaque (D110)");
+        // ④ 零回归对照: 同一 `typename` 限定类型落在**形参位** (p18 修前修后均 PASS),
+        //    旧 parser 本就走对分支 (形参解析、非本站前瞻路径), 修后照旧放行。
+        native_hir_of_src(
+            "namespace ns { struct X { typedef int result_type; }; }\n\
+             void use(ns::X::result_type p);\n\
+             int probe() { return 0; }",
+        )
+        .expect("限定 typename 类型在形参位应照常放行、零回归 (D110)");
+        // ⑤ CodeReview Blocker 锁牙: 「类型关键字起始 + 限定名的类外 / 命名空间限定静态
+        //    数据成员定义」(`int Foo::bar = 0;` / `int ns::x = 5;`) 不得被本站 Ident-`::` 推进支
+        //    误伤而反降级 Opaque —— 修法必须像 D11 template-id 分支那样先停首段交回类外
+        //    定义识别路径 (撤守卫回无判据的 `j+=1;continue` 则本两句同报 opaque)。
+        native_hir_of_src(
+            "struct Foo { static int bar; };\n\
+             int Foo::bar = 0;\n\
+             int probe() { return 0; }",
+        )
+        .expect("类外静态数据成员定义不得被 D110 推进支反降级 Opaque (CodeReview Blocker 锁牙)");
+        native_hir_of_src(
+            "namespace ns { extern int x; }\n\
+             int ns::x = 5;\n\
+             int probe() { return 0; }",
+        )
+        .expect(
+            "命名空间限定静态数据成员定义不得被 D110 推进支反降级 Opaque (CodeReview Blocker 锁牙)",
+        );
+    }
+
+    /// D111: 函数模板**声明符**带默认值的尾部形参 (`signop sgn = SIGNED`) 被调用点**省略**
+    /// (GCC `wide-int.h:2224` 的 `wi::neg_p(xi)` 只给 1 个实参)。旧 `deduce_args` 元数闸门
+    /// 不看函数形参默认, 把这条 g++ 完全合法的少实参调用判成 `no matching function` 硬拒
+    /// (generator 探针 top-1 `neg_p` 曾 24 枚)。
+    ///
+    /// 修法: parser `parse_param_list` 尝试解析默认表达式, 仅「安全叶子」随 `fn_param_defaults`
+    /// 携带到 `TemplateDecl`; `deduce_args` 只在**被省略的每个尾部形参都是已解析默认**时放宽
+    /// 元数, 且 native `fn_call_site` 单态化改写时把缺省实参**补齐** (保证值正确、不静默错值)。
+    #[test]
+    fn d111_defaulted_trailing_fn_param_call_is_deduced_not_rejected() {
+        // ① 隐式推导 + 少给带默认尾形参 (neg_p 真实调用形, branch (b)): 撤修法则报
+        //    `no matching function` → 本句翻红 (D111 翻牙锚)。
+        native_hir_of_src(
+            "enum signop { SIGNED, UNSIGNED };\n\
+             template<typename T> T widen(const T& x, signop sgn = SIGNED) {\n\
+                 if (sgn == SIGNED) return x * 2; return x + 100;\n\
+             }\n\
+             int probe() { return widen(20); }",
+        )
+        .expect(
+            "函数模板少给带默认尾形参 (隐式推导) 必须可推导、不得报 no matching function (D111)",
+        );
+        // ② 显式模板实参 + 少给带默认尾形参 (branch (a))。
+        native_hir_of_src(
+            "enum signop { SIGNED, UNSIGNED };\n\
+             template<typename T> T widen(const T& x, signop sgn = SIGNED) {\n\
+                 if (sgn == SIGNED) return x * 2; return x + 100;\n\
+             }\n\
+             long probe() { return widen<long>(5); }",
+        )
+        .expect("函数模板少给带默认尾形参 (显式模板实参) 必须可推导、不得报 no matching function (D111)");
+        // ③ 反向锁牙 (防过度放宽): 尾形参**无默认**、调用少给实参, g++ 硬错, dcc 也必须
+        //    维持 no matching function —— 若闸门对无默认少实参也放宽就是静默错值。
+        native_hir_of_src(
+            "template<typename T> T f(const T& x, int s) { return x + s; }\n\
+             int probe() { return f(20); }",
+        )
+        .expect_err("无默认尾形参的少实参调用必须仍硬拒 (D111 防过度放宽锁牙)");
+        // ④ 反向锁牙 (防安全叶子守卫失效): 默认表达式**引用本函数形参** (`int b = a`) 时,
+        //    在调用点原样补齐会把被调方形参名当调用方变量 -> 静默错值, 故 parser 必须将其
+        //    判为不可解析默认 (None) -> deduce 不放宽 -> 仍硬拒。
+        native_hir_of_src(
+            "template<typename T> T f(const T& a, T b = a) { return a + b; }\n\
+             int probe() { return f(20); }",
+        )
+        .expect_err("引用形参的默认实参不得被当作可补齐默认 (D111 安全叶子守卫锁牙)");
+        // ⑤ CodeReview Blocker B-1 锁牙 (防静默错值): 形参表含**变参包**且其后非包形参
+        //    **无默认**、被调用点省略 (`g()` 对 `T... pack, int tail`)。旧 deduce 元数 gate
+        //    遇包整体旁路、循环内 continue 不校验即放行 -> native 补不出 tail -> 读垃圾静默错
+        //    值; 修后 deduce 对含包模板的省略一律剔除候选 -> 与 g++ 同为干净硬拒。
+        native_hir_of_src(
+            "template<typename... T> int g(T... pack, int tail) { (void)sizeof...(pack); return tail * 10; }\n\
+             int probe() { return g(); }",
+        )
+        .expect_err("含变参包时省略无默认尾形参必须硬拒、绝不放宽到静默错值 (D111 B-1 锁牙)");
+        // ⑥ CodeReview Blocker B-2 锁牙 (防静默错值): 默认表达式**引用本模板非类型形参名**
+        //    (`template<int N> ... int b = N`)。旧安全叶子只排除「本函数形参名」、把 `N` 当裸
+        //    Ident 携带到调用点、由调用方作用域求值 (若调用方恰有同名 `N` 就取错值)。修后
+        //    parser 排除 cur_nttp_names、且非编译期常量 Ident 一律折不成字面量 -> 记 None 硬拒。
+        native_hir_of_src(
+            "template<int N> int pick(int a, int b = N) { return a * 10 + b; }\n\
+             int probe() { return pick<7>(1); }",
+        )
+        .expect_err("默认引用模板非类型形参名不得携带到调用点求值 (D111 B-2 锁牙)");
+    }
+
+    /// D112 机制一: 类内成员 typedef / using 别名 (`using iterator = T*;`、别名链
+    /// `using alias2 = value_type;`) 被**非静态数据成员**的类型引用。旧 `build_class_members`
+    /// 把成员 typedef 迟至第 3 遍登记, 而数据成员在第 1 遍就 `convert_type` 解析, 于是
+    /// `iterator m_base;` 查不到 `iterator` → `unknown class type: iterator` (GCC `vec.h:2424`
+    /// `array_slice<T>::iterator m_base;`, generator 探针曾现 top-1 `unknown class type: T`)。
+    ///
+    /// 修法: 仿 D20/D31 在数据成员遍前加 pass0c, 前置登记被数据成员类型引用的成员 typedef
+    /// (别名链迭代到不动点), best-effort、不重复 push、绝不静默错值。
+    #[test]
+    fn d112_member_typedef_used_as_data_member_type_is_registered_before_fields() {
+        // ① 非模板类: 成员别名 (含别名链) 作数据成员类型。撤 pass0c 则 build_class_members
+        //    报 `unknown class type` → 本句翻红 (D112 翻牙锚)。
+        native_hir_of_src(
+            "struct H { using vt = int; using pt = int*; using al = vt;\n\
+                 vt a; pt p; al b; };\n\
+             int probe() { return 0; }",
+        )
+        .expect("成员别名 (含别名链) 作数据成员类型必须在字段遍前登记 (D112 机制一)");
+        // ② 模板类真形 (对应 GCC vec.h array_slice<T>): 成员别名 `iterator = T*` 作数据
+        //    成员类型, 且该类型参与成员函数体求值。
+        native_hir_of_src(
+            "template<typename T> struct slice {\n\
+                 using value_type = T; using iterator = T*;\n\
+                 iterator m_base; value_type m_val;\n\
+                 T get() const { return *m_base + m_val; }\n\
+             };\n\
+             int probe() { return 0; }",
+        )
+        .expect("模板类成员别名 (T*) 作数据成员类型必须可解析 (D112 机制一 vec.h 真形)");
+        // ③ 零回归对照: 成员别名只作**函数返回类型** (pass3 本就能解析, 非本站数据成员路径),
+        //    修前修后均放行, 不得因 pass0c 前置登记而回归。
+        native_hir_of_src(
+            "struct R { using vt = int; vt f() { return 0; } };\n\
+             int probe() { return 0; }",
+        )
+        .expect("成员别名作函数返回类型照常放行、零回归 (D112)");
+    }
+
+    /// D87: 只差首参**所指 const** 的两个重载, 在 sema 的类型层就必须是两个类型值。
+    ///
+    /// 这一条打的是「parser → convert_type → 符号表」整条桥: 解析器给了 cv 但
+    /// 符号表拿不到, 后面选错支与同名重复定义就都救不回来。
+    #[test]
+    fn d87_overloads_differ_by_pointee_cv_in_the_symbol_table() {
+        // 夹具 `p1.cpp` 的逐字形状 (含 libc 原型与调用点) —— 本缺陷的真实现场就有
+        // 调用点, 只写两个定义不足以跨过完整管线。
+        let src = b"extern \"C\" int printf(const char *, ...);\n\
+                    struct S { unsigned used; };\n\
+                    inline unsigned g(const S *s) { return s->used; }\n\
+                    inline unsigned g(S *s) { return s->used + 1u; }\n\
+                    static S so;\n\
+                    int main() { S *p = &so; return (int)g(p); }\n";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let mut sema = Sema::new();
+        sema.build_hir_from_decls(&decls).expect("hir");
+        let gs: Vec<&CxxSymbol> = sema
+            .symbols()
+            .iter()
+            .filter(|s| s.name == "g" && s.kind == CxxSymbolKind::Function)
+            .collect();
+        assert_eq!(gs.len(), 2, "两支 g 都得在符号表里");
+        let cv_of = |s: &CxxSymbol| match &s.ty {
+            CxxType::Function { params, .. } => match &params[0] {
+                CxxType::Pointer { to_cv, .. } => *to_cv,
+                other => panic!("g 的首参不是指针: {other:?}"),
+            },
+            other => panic!("g 的符号类型不是 Function: {other:?}"),
+        };
+        assert_eq!(
+            gs.iter().map(|s| cv_of(s)).collect::<Vec<_>>(),
+            vec![CvBits::CONST, CvBits::NONE],
+            "两支 g 在符号表里必须是两个不同的类型值 (按声明顺序: const 支、非 const 支)"
+        );
+        // 类型身份分家必须一直带到链接名: 同名两个定义 = 链接期 multiple definition。
+        let n0 = crate::cpp::lower_ir::symbol_link_name(sema.symbols(), gs[0]);
+        let n1 = crate::cpp::lower_ir::symbol_link_name(sema.symbols(), gs[1]);
+        assert_ne!(n0, n1, "只差所指 cv 的两支不得修饰出同一个链接名");
+        // 发射层走的是同一个真源: 最终 IR 里的两个函数定义也必须分家。
+        let mut p2 = CppParser::new(src, "test.cpp");
+        let decls2 = p2.parse_top_level().expect("parse");
+        let out = lower_decls_native(&decls2).expect("native lower");
+        let emitted: Vec<String> = out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) if f.name.name.starts_with('g') => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted.len(), 2, "两支 g 的定义都得发射: {emitted:?}");
+        assert_ne!(emitted[0], emitted[1], "发射名未分家: {emitted:?} (应为 {n0}/{n1})");
+    }
+
     #[test]
     fn lower_free_function_native() {
         let src = b"int add(int a, int b) { return a + b; }\n\
@@ -4223,6 +7208,302 @@ int main() { return add(1, 2); }\n";
             .filter(|d| matches!(d, ast::Decl::Func(_)))
             .count();
         assert_eq!(fn_count, 2);
+    }
+
+    /// D67: 外部函数声明的变参身份必须来自**类型层**, 不是「形参个数」的猜测。
+    ///
+    /// 旧写法 `is_variadic = params.is_empty()` 在两个方向上都是反的:
+    /// `int e_var(const char*, ...)` 有一个形参 → 判成非变参; `int e_zero()`
+    /// 零个形参 → 判成变参 (非变参调用的 float 实参会被错误促升)。
+    #[test]
+    fn extern_decl_variadic_comes_from_the_type_layer() {
+        let src = b"extern \"C\" int e_var(const char *fmt, ...);\n\
+                    extern \"C\" int e_zero();\n\
+                    extern \"C\" int e_one(float f);\n";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let mut sema = Sema::new();
+        sema.build_hir_from_decls(&decls).expect("hir");
+        let symbols = sema.symbols();
+        let decl_of = |name: &str| match build_extern_func_decl(name, symbols) {
+            ast::Decl::Func(f) => f,
+            other => panic!("{name}: 期望函数声明, 实得 {other:?}"),
+        };
+
+        let var = decl_of("e_var");
+        assert!(var.is_variadic, "`const char*, ...` 必须是变参");
+        assert_eq!(var.params.len(), 1, "`...` 不得作为形参进原型");
+        let zero = decl_of("e_zero");
+        assert!(!zero.is_variadic, "零形参原型不是变参");
+        assert_eq!(zero.params.len(), 0);
+        let one = decl_of("e_one");
+        assert!(!one.is_variadic, "单形参非变参原型不是变参");
+        assert_eq!(one.params.len(), 1);
+    }
+
+    /// D62: 全局聚合静态初值必须能表示 `dtable` 形状 —— handler 槽是函数名
+    /// 衰减出的 `AddrOf`(指向发射名 `do_x`), length 槽是 parser 已折的
+    /// `sizeof "x" - 1` = 1。旧行为: 一个成员不可表示就整个聚合被拒。
+    #[test]
+    fn d62_agg_static_init_fnptr_and_string_sizeof_are_representable() {
+        let src = b"typedef int (*handler)(int);\n\
+                    struct S { handler h; unsigned short len; };\n\
+                    int do_x(int x) { return x + 1; }\n\
+                    static const S t[] = { { do_x, sizeof \"x\" - 1 } };\n";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let out = lower_decls_native(&decls).expect("dtable 形状应可链接期表示");
+        // 取全局 `t` 的定义初值: InitList[ struct ] -> struct InitList[ handler, len ]。
+        let t_init = out
+            .prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                ast::Decl::Var(v) if v.name.name == "t" => v.init.clone(),
+                _ => None,
+            })
+            .expect("应有全局 t");
+        let elem0 = match &t_init {
+            ast::Expr::InitList { inits, .. } => inits,
+            other => panic!("t 初值应为 InitList, 实得 {other:?}"),
+        };
+        let struct_fields = match &elem0[0] {
+            ast::InitItem::Expr(ast::Expr::InitList { inits, .. }) => inits,
+            other => panic!("t[0] 应为结构体 InitList, 实得 {other:?}"),
+        };
+        // handler 槽: AddrOf(Ident "do_x") —— 发射名就是源名 (文件作用域无重载对手)。
+        match &struct_fields[0] {
+            ast::InitItem::Expr(ast::Expr::AddrOf { e, .. }) => match e.as_ref() {
+                ast::Expr::Ident { name, .. } => {
+                    assert_eq!(name.name, "do_x", "函数指针槽必须指向 do_x 的发射名")
+                },
+                other => panic!("AddrOf 内层应为 Ident, 实得 {other:?}"),
+            },
+            other => panic!("handler 槽应为 AddrOf, 实得 {other:?}"),
+        }
+        // length 槽: parser 把 `sizeof "x" - 1` 折成字面量 1。
+        match &struct_fields[1] {
+            ast::InitItem::Expr(ast::Expr::Int { v, .. }) => {
+                assert_eq!(*v, 1, "sizeof \"x\" - 1 应折成 1")
+            },
+            other => panic!("length 槽应为 Int 字面量, 实得 {other:?}"),
+        }
+    }
+
+    /// D62 护栏: 名字解析不出唯一目标时 **绝不猜** —— 两个不同发射名的同名
+    /// 重载 (`do_x(int)` / `do_x(char)`) 作为函数指针初值是歧义的, 必须仍
+    /// 拒收 (报不可表示), 不能随手挑一个地址发出去。
+    #[test]
+    fn d62_ambiguous_fnptr_overload_refuses_static_init() {
+        let src = b"typedef int (*handler)(int);\n\
+                    struct S { handler h; };\n\
+                    int do_x(int x) { return x; }\n\
+                    int do_x(char c) { return c; }\n\
+                    static const S t[] = { { do_x } };\n";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let err = lower_decls_native(&decls)
+            .err()
+            .expect("歧义函数名初值必须被拒 (绝不猜一个地址)");
+        assert!(
+            matches!(&err, NativeError::Unsupported(m) if m.contains("not representable")),
+            "应为 not-representable 拒收, 实得 {err:?}"
+        );
+    }
+
+    // === D192: 链接期 `sizeof` / `offsetof` 折叠 ([expr.sizeof] / [cmacro]/4) ===
+
+    /// 把初值里所有**整数常量**按书写序摊平 (数组/结构体逐层展开)。
+    fn d192_init_ints(init: &ast::Expr) -> Vec<i128> {
+        match init {
+            ast::Expr::Int { v, .. } => vec![*v],
+            ast::Expr::InitList { inits, .. } => inits
+                .iter()
+                .map(|it| match it {
+                    ast::InitItem::Expr(e) | ast::InitItem::Designated { value: e, .. } => e,
+                })
+                .flat_map(d192_init_ints)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 走真实入口编译, 取全局 `name` 的链接期初值常量表。
+    ///
+    /// 期望值一律取自 **g++** (同一段源码在 g++ 下把表读出来比对), 不是按心算写死:
+    /// 这张表存在的意义就是「dcc 算出的尺寸 == g++ 算出的尺寸」。
+    fn d192_fold(src: &str, name: &str) -> Vec<i128> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().unwrap_or_else(|e| panic!("parse: {e:?}"));
+        let out = lower_decls_native(&decls)
+            .unwrap_or_else(|e| panic!("{name}: 初值应可链接期表示, 实得 {e}"));
+        let init = out
+            .prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                ast::Decl::Var(v) if v.name.name == name => v.init.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("应有全局 {name}"));
+        d192_init_ints(&init)
+    }
+
+    /// 期望初值**折不出来** (fail-loud 契约): 必须报 not-representable, 绝不零初始化。
+    fn d192_refuses(src: &str) {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().unwrap_or_else(|e| panic!("parse: {e:?}"));
+        let err = lower_decls_native(&decls)
+            .err()
+            .expect("折不出来的 sizeof 必须被拒 (绝不静默零初始化)");
+        assert!(
+            matches!(&err, NativeError::Unsupported(m) if m.contains("not representable")),
+            "应为 not-representable 拒收, 实得 {err:?}"
+        );
+    }
+
+    /// D192 主案: 全局表的元素是 `sizeof(类)`。
+    ///
+    /// 旧行为: parse 期的 sizeof 表只认标量 (类布局那时还不存在), 于是
+    /// `unsigned long A[] = { sizeof(S) };` 在 `cpp_static_initializer` 返回 `None`,
+    /// 被调用方按「不可链接期表示」**拖死整个 TU** —— libcpp 的
+    /// `scripts/cpp_abi_layout_gcc_diff.sh` 全部输入都是这个形状。
+    #[test]
+    fn d192_sizeof_class_folds_into_link_time_init() {
+        let v = d192_fold(
+            "struct S { int a; char b; long c; };\n\
+             unsigned long A[] = { sizeof(S) };\n",
+            "A",
+        );
+        assert_eq!(v, vec![16], "g++: sizeof(S)={{int,char,long}} = 16");
+    }
+
+    /// 同一条尺寸必须与**运行期** `sizeof` (`HirExprKind::SizeOf`) 一致: 两者共用
+    /// `IrLowerer::size_of_cxx_type`, 这里锁住 union 那一支 —— `ast::Type` 从字段
+    /// 推出来的 union 尺寸不含尾部补齐, 布局层含 (g++ 16 / 字段推 9)。
+    ///
+    /// 数组元素是 union 时也要按**对象尺寸**乘 (`sizeof u_arr` = 3×16), 而不是
+    /// 按字段推出的 3×9; 类型位置的 `union U` 是 elaborated-type-specifier
+    /// ([dcl.type.elab]), 名字解析要先剥掉关键字。
+    #[test]
+    fn d192_sizeof_union_uses_layout_not_field_sum() {
+        let v = d192_fold(
+            "union U { char c[9]; long l; };\n\
+             U u_arr[3];\n\
+             unsigned long A[] = { sizeof(U), sizeof(union U), sizeof u_arr };\n",
+            "A",
+        );
+        assert_eq!(v, vec![16, 16, 48], "g++: sizeof(U)=16, sizeof(U[3])=48");
+    }
+
+    /// typedef 别名的类、枚举 (无 Enum 变体, 由类型符号解析到底层整数)。
+    #[test]
+    fn d192_sizeof_typedef_class_and_enum() {
+        let v = d192_fold(
+            "typedef struct { int a; char b; long c; } T;\n\
+             enum E { EA, EB };\n\
+             unsigned long A[] = { sizeof(T), sizeof(E) };\n",
+            "A",
+        );
+        assert_eq!(v, vec![16, 4], "g++: sizeof(T)=16, sizeof(E)=4");
+    }
+
+    /// `offsetof`: 基类字段 (展平布局) 与 typedef 别名两种形态。
+    #[test]
+    fn d192_offsetof_base_field_and_typedef_alias() {
+        let v = d192_fold(
+            "struct B { int x; long y; };\n\
+             struct D : B { char c; };\n\
+             typedef D DA;\n\
+             unsigned long A[] = { offsetof(D, y), offsetof(DA, y), sizeof(D), offsetof(struct B, x) };\n",
+            "A",
+        );
+        assert_eq!(v, vec![8, 8, 24, 0], "g++: offsetof(D,y)=8, sizeof(D)=24");
+    }
+
+    /// 数组层: 已知边界 (含嵌套) 与「元素是类」的数组; 指针 (含指向类)。
+    ///
+    /// 元素个数取自**符号表里的对象类型** (`sizeof s_arr` / `sizeof m`) 与 typedef
+    /// 别名 (`sizeof SA`), 而不是类型位置的 `S[3]` —— 后者是带数组声明符的
+    /// type-id, `parse_mangle_type` 只吃 elaborated `struct Tag` 而无法消费 `[3]`,
+    /// 整条初值在 parse 期就落空 (与 D192 的折叠无关, 属解析器的 type-id 缺口)。
+    #[test]
+    fn d192_sizeof_nested_array_and_pointer_to_class() {
+        let v = d192_fold(
+            "struct S { int a; char b; long c; };\n\
+             typedef S SA[3];\n\
+             int m[3][4];\n\
+             S s_arr[3];\n\
+             S *p;\n\
+             unsigned long A[] = { sizeof(m), sizeof s_arr, sizeof(SA), sizeof(p), sizeof(S*), sizeof(char*) };\n",
+            "A",
+        );
+        assert_eq!(v, vec![48, 48, 48, 8, 8, 8], "g++: 三层数组都是 48");
+    }
+
+    /// 标量/字符串的 parse 期折叠**必须保持** (本任务只补 class 那一格, 不能把
+    /// 已经能折的形态改成不折 —— 那会让今天的 libcpp 语料重新卡在别处)。
+    #[test]
+    fn d192_scalar_sizeof_still_folds_at_parse_time() {
+        let v = d192_fold(
+            "unsigned long A[] = { sizeof(int), sizeof(long), sizeof(long double), sizeof(int*), sizeof \"abc\" };\n",
+            "A",
+        );
+        assert_eq!(v, vec![4, 8, 16, 8, 4], "g++: LP64 标量宽度 + 字符串含 \\0");
+    }
+
+    /// sizeof 嵌在**算术**里: 折叠能力必须与顶层初值一致 (const_init_int 那一路)。
+    #[test]
+    fn d192_sizeof_inside_arithmetic_folds() {
+        let v = d192_fold(
+            "struct S { int a; char b; long c; };\n\
+             unsigned long A[] = { sizeof(S) - 1, sizeof(S) + 1, (unsigned long)sizeof(S) << 3, offsetof(S, c) * 2 };\n",
+            "A",
+        );
+        assert_eq!(v, vec![15, 17, 128, 16]);
+    }
+
+    /// sizeof 嵌在**嵌套聚合**初值里: `aggregate_element_ty` 递推的字段/元素类型
+    /// 决定发射宽度, 表项必须是 8 字节槽 (值本身由布局层给出)。
+    #[test]
+    fn d192_sizeof_inside_nested_aggregate_init() {
+        let v = d192_fold(
+            "struct S { int a; char b; long c; };\n\
+             struct W { unsigned long n; char pad; };\n\
+             const W tabs[] = { { sizeof(S), 0 }, { offsetof(S, c), 0 } };\n",
+            "tabs",
+        );
+        assert_eq!(v, vec![16, 0, 8, 0]);
+    }
+
+    /// `sizeof 表达式` ([expr.sizeof]/1 的第二形): 全局对象本体、它的成员、
+    /// 下标/解引用 —— 类型从符号表唯一解析得到时才折。
+    ///
+    /// 对象声明用 `extern`: 命名空间作用域的**类对象定义**要走运行期构造
+    /// (`register_global_dynamic_init` → `.init_array`), 那是另一个未建模项, 会把
+    /// 本用例拖到与 sizeof 折叠无关的报错点上。
+    #[test]
+    fn d192_sizeof_of_expr_operands_from_symbol_table() {
+        let v = d192_fold(
+            "struct S { int a; char b; long c; };\n\
+             extern S g_s;\n\
+             extern S g_arr[4];\n\
+             S *g_p;\n\
+             unsigned long A[] = { sizeof g_s, sizeof g_s.c, sizeof g_arr[1], sizeof *g_p, sizeof g_p->c };\n",
+            "A",
+        );
+        assert_eq!(v, vec![16, 8, 16, 16, 8], "g++: S=16, S::c=8");
+    }
+
+    /// fail-loud 边界: 操作数类型**拿不到** (函数调用结果) 时仍按不可表示拒收,
+    /// 不猜宽度。g++ 接受 `sizeof f()` (=4), dcc 目前把这条留给「类型可解析」之外
+    /// 的形态 —— 宁可整条初值报错, 也不能发一个猜出来的数。
+    #[test]
+    fn d192_unresolvable_sizeof_operand_still_refuses() {
+        d192_refuses(
+            "int f();\n\
+             unsigned long A[] = { sizeof(f()) };\n",
+        );
     }
 
     #[test]
@@ -4884,6 +8165,81 @@ long both() {
         );
     }
 
+    #[test]
+    fn d71_template_id_used_as_value_instantiates() {
+        // D71: `foo<T>` 作**函数指针值** (非调用位) 也必须被单态化并改写成 C 链接名。
+        // 此前 native walker 只在 `Call` 分支处理 template-id, 值位的 `TemplateIdent`
+        // 原样落到 sema 的普通标识符查找 -> `undeclared template identifier`。
+        // 本例仅以值方式使用函数模板 (赋给函数指针字段再间接调用), 断言 lowering
+        // 仍产出对应特化实例函数。
+        let src = b"\
+template <typename Node>
+static int alloc_node(int *table) {
+    table[0] = (int)sizeof(Node);
+    return table[0];
+}
+struct ht { int (*fn)(int*); };
+int use_ptr() {
+    ht t;
+    int a[4] = {0,0,0,0};
+    t.fn = alloc_node<char>;
+    return t.fn(a);
+}
+";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        assert!(native_supported(&decls).is_ok());
+        let out = lower_decls_native(&decls).expect("native lower");
+        let names: Vec<String> = out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| n.contains("alloc_node") && n.contains("char")),
+            "值位 alloc_node<char> 必须产出实例函数: {:?}",
+            names
+        );
+    }
+
+    #[test]
+    fn d71_template_id_never_used_emits_no_instance() {
+        // 反护栏: 声明了函数模板但从不以 template-id 使用 (既无调用位也无值位) 时,
+        // 不应凭空产出实例 —— 证明 D71 的值位改写只在真正出现 template-id 值时
+        // 触发, 不扩大实例发射面。
+        let src = b"\
+template <typename Node>
+static int unused_fn(int *table) {
+    return (int)sizeof(Node);
+}
+int caller() { return 1; }
+";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        assert!(native_supported(&decls).is_ok());
+        let out = lower_decls_native(&decls).expect("native lower");
+        let names: Vec<String> = out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("unused_fn")),
+            "未使用的函数模板不应凭空产出实例: {:?}",
+            names
+        );
+    }
+
     // === Stage 9: 异常处理测试 ===
 
     #[test]
@@ -5318,6 +8674,120 @@ concept Foo = true;
         collect_templates(&decls)
     }
 
+    /// D201: [temp.spec]/6 —— 显式特化的**声明**不是实体, 绝不能进 `full_specs`。
+    ///
+    /// 为什么必须看注册表而不是只看「编译过」: 声明形态的 `class.members` 恒空,
+    /// 一旦注册, `find_full_spec` 会把它当成真特化体命中, `allocator<void>`
+    /// 就静默退化成 1 字节的空类 —— 错值而不是错码 (红线级)。
+    /// 替身头 `bits/memoryfwd.h:66` 的 `template<> class allocator<void>;`
+    /// 正是这个形状, 每份拉 `<new>`/`<type_traits>` 的 GCC C++ TU 都会命中。
+    #[test]
+    fn d201_full_spec_declaration_without_body_is_not_registered() {
+        let reg = registry_of(
+            b"template<typename T> struct allocator { long w; }; \
+              template<> struct allocator<void>; \
+              int x;",
+        );
+        assert!(
+            reg.full_specs.is_empty(),
+            "只有声明的显式特化不得注册: {:?}",
+            reg.full_specs.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+        assert!(
+            reg.find_full_spec("allocator", &[MangleType::Void]).is_none(),
+            "声明形态不可被 find_full_spec 命中 (否则空类体会顶替真正的定义)"
+        );
+    }
+
+    /// D201: 「先声明、后定义」合并成**同一个实体** ([temp.spec]/6 +
+    /// [basic.link]/6) —— 注册表里恰好一枚, 且命中的是带定义体的那一枚。
+    #[test]
+    fn d201_full_spec_declared_then_defined_registers_exactly_one_definition() {
+        let reg = registry_of(
+            b"template<typename T> struct alloc { long w; }; \
+              template<> struct alloc<void>; \
+              template<> struct alloc<void> { int w; }; \
+              int x;",
+        );
+        assert_eq!(reg.full_specs.len(), 1, "声明 + 定义只能合并出一个实体");
+        let e = reg
+            .find_full_spec("alloc", &[MangleType::Void])
+            .expect("定义体必须可被命中");
+        assert_eq!(
+            e.class.members.len(),
+            1,
+            "命中的必须是定义体 (int w), 而不是声明形态的空类体"
+        );
+    }
+
+    /// D201: 书写序无关 —— 定义在前、声明在后同样只留一枚 ([temp.spec]/6)。
+    #[test]
+    fn d201_full_spec_defined_then_declared_registers_exactly_one_definition() {
+        let reg = registry_of(
+            b"template<typename T> struct alloc { long w; }; \
+              template<> struct alloc<void> { int w; }; \
+              template<> struct alloc<void>; \
+              int x;",
+        );
+        assert_eq!(reg.full_specs.len(), 1, "后补的声明不得变成第二枚实体");
+        let e = reg
+            .find_full_spec("alloc", &[MangleType::Void])
+            .expect("定义体必须可被命中");
+        assert_eq!(e.class.members.len(), 1, "后补的声明不得遮蔽定义体");
+    }
+
+    /// D201: 走**真实编译入口**时, 声明形态既不出符号、也不多出类定义 ——
+    /// 「合并为一个定义」必须在产物层同样成立, 不只在注册表层。
+    ///
+    /// 反「静默空类」的牙也在这里: 若声明形态被误注册, `alloc<void>` 会按**空类**
+    /// instantiate, 定义体的 `int w` 整个丢失 —— 表现不是错码而是错值
+    /// (`sizeof` 从 4 变 1、取不到成员), 所以必须比字段而不是比「编不编得过」。
+    #[test]
+    fn d201_full_spec_declaration_emits_no_extra_definition() {
+        let with_decl = "template<typename T> struct alloc { long w; };\n\
+                         template<> struct alloc<void>;\n\
+                         template<> struct alloc<void> { int w; };\n\
+                         alloc<void> a;\n\
+                         int main() { return a.w; }\n";
+        let without_decl = "template<typename T> struct alloc { long w; };\n\
+                            template<> struct alloc<void> { int w; };\n\
+                            alloc<void> a;\n\
+                            int main() { return a.w; }\n";
+        let lower = |src: &str| {
+            let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+            let decls = p.parse_top_level().expect("parse");
+            lower_decls_native(&decls).expect("native 管线必须通过")
+        };
+        let fields = |out: &NativeLowered| -> Vec<(String, usize)> {
+            out.prog
+                .decls
+                .iter()
+                .filter_map(|d| match d {
+                    ast::Decl::StructDef(sd)
+                        if sd.name.name
+                            != crate::cpp::builtin_decls_prelude::VA_LIST_STRUCT_NAME =>
+                    {
+                        Some((sd.name.name.clone(), sd.fields.len()))
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = lower(with_decl);
+        let b = lower(without_decl);
+        assert_eq!(
+            user_struct_count(&a),
+            user_struct_count(&b),
+            "多写一句特化**声明**不得多出一份类定义"
+        );
+        assert_eq!(fields(&a), fields(&b), "定义体的字段必须原样保留, 不被空声明顶替");
+        assert_eq!(
+            native_fn_names_of_src(with_decl).expect("函数符号集"),
+            native_fn_names_of_src(without_decl).expect("函数符号集"),
+            "声明形态不得新增/改名为第二枚函数符号"
+        );
+    }
+
     const TRAITS_SRC: &[u8] = b"\
 struct true_type { enum { value = 1 }; };
 struct false_type { enum { value = 0 }; };
@@ -5336,14 +8806,16 @@ template<typename T> struct enable_if<true, T> { typedef T type; };
         let reg = registry_of(TRAITS_SRC);
         let args = vec![MangleType::TplMember {
             name: "is_pointer".to_string(),
-            args: vec![MangleType::Pointer(Box::new(MangleType::Int))],
+            args: vec![MangleType::ptr(Box::new(MangleType::Int))],
             member: "value".to_string(),
+            member_args: Vec::new(),
         }];
         assert_eq!(reg.fold_args(&args), vec![MangleType::NonType(1)]);
         let args_np = vec![MangleType::TplMember {
             name: "is_pointer".to_string(),
             args: vec![MangleType::Int],
             member: "value".to_string(),
+            member_args: Vec::new(),
         }];
         assert_eq!(reg.fold_args(&args_np), vec![MangleType::NonType(0)]);
     }
@@ -5358,7 +8830,8 @@ template<typename T> struct enable_if<true, T> { typedef T type; };
         // ```
         // `true_type` 不是类名而是别名, `value` 的初值又是个裸形参名, 两者都要能
         // 展开, 否则整个 `<type_traits>` 惯用法在实参折叠里都是 0。
-        let reg = registry_of(b"\
+        let reg = registry_of(
+            b"\
 template<typename T, T v> struct integral_constant {
   static const T value = v;
   typedef T value_type;
@@ -5367,17 +8840,20 @@ typedef integral_constant<bool, true> true_type;
 typedef integral_constant<bool, false> false_type;
 template<typename T> struct is_pointer : false_type {};
 template<typename T> struct is_pointer<T*> : true_type {};
-");
+",
+        );
         let ptr = MangleType::TplMember {
             name: "is_pointer".to_string(),
-            args: vec![MangleType::Pointer(Box::new(MangleType::Int))],
+            args: vec![MangleType::ptr(Box::new(MangleType::Int))],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         assert_eq!(reg.fold_constant(&ptr), MangleType::NonType(1));
         let nonptr = MangleType::TplMember {
             name: "is_pointer".to_string(),
             args: vec![MangleType::Int],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         assert_eq!(reg.fold_constant(&nonptr), MangleType::NonType(0));
         // 直接取别名指向的实例常量: `integral_constant<int, 42>::value`
@@ -5385,6 +8861,7 @@ template<typename T> struct is_pointer<T*> : true_type {};
             name: "integral_constant".to_string(),
             args: vec![MangleType::Int, MangleType::NonType(42)],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         assert_eq!(reg.fold_constant(&ic), MangleType::NonType(42));
     }
@@ -5398,6 +8875,7 @@ template<typename T> struct is_pointer<T*> : true_type {};
             name: "enable_if".to_string(),
             args: vec![MangleType::NonType(1), MangleType::Int],
             member: "type".to_string(),
+            member_args: Vec::new(),
         }];
         let folded = reg.fold_args(&args);
         assert!(
@@ -5416,21 +8894,24 @@ template<typename T> struct is_pointer<T*> : true_type {};
             name: "is_pointer".to_string(),
             args: vec![arg],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         let neg = vec![MangleType::NtExpr(
             NtOp::LNot,
-            vec![is_ptr(MangleType::Pointer(Box::new(MangleType::Int)))],
+            vec![is_ptr(MangleType::ptr(Box::new(MangleType::Int)))],
         )];
         assert_eq!(reg.fold_args(&neg), vec![MangleType::NonType(0)]);
         let same_ii = MangleType::TplMember {
             name: "is_same".to_string(),
             args: vec![MangleType::Int, MangleType::Int],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         let same_il = MangleType::TplMember {
             name: "is_same".to_string(),
             args: vec![MangleType::Int, MangleType::Long],
             member: "value".to_string(),
+            member_args: Vec::new(),
         };
         let either = vec![MangleType::NtExpr(NtOp::Lor, vec![same_ii, same_il])];
         assert_eq!(reg.fold_args(&either), vec![MangleType::NonType(1)]);
@@ -5444,8 +8925,9 @@ template<typename T> struct is_pointer<T*> : true_type {};
         let args = vec![
             MangleType::TplMember {
                 name: "is_pointer".to_string(),
-                args: vec![MangleType::Pointer(Box::new(MangleType::Int))],
+                args: vec![MangleType::ptr(Box::new(MangleType::Int))],
                 member: "value".to_string(),
+                member_args: Vec::new(),
             },
             MangleType::Int,
         ];
@@ -5455,10 +8937,7 @@ template<typename T> struct is_pointer<T*> : true_type {};
         };
         assert_eq!(c.name, "__dcc_template_enable_if_n1_int");
         // 未折叠的实参表也必须得到同一个实例 (折叠是入口的必做步骤)
-        assert_eq!(
-            reg.instance_typedef("enable_if", &args, "type"),
-            Some(MangleType::Int)
-        );
+        assert_eq!(reg.instance_typedef("enable_if", &args, "type", &[]), Some(MangleType::Int));
         assert_eq!(
             reg.instance_class_name("enable_if", &args),
             Some("__dcc_template_enable_if_n1_int".to_string())
@@ -5483,17 +8962,20 @@ template<typename T> typename enable_if<!is_pointer<T>::value, int>::type pick(T
 ";
         let reg = registry_of(src);
         // 候选下标是注册表主表的全局位置 (前面还有 traits 模板), 按重载集自己取
-        let picks: Vec<usize> = reg.candidates_named("pick").into_iter().map(|(i, _)| i).collect();
+        let picks: Vec<usize> = reg
+            .candidates_named("pick")
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(picks.len(), 2, "两个 pick 候选应全部在候选集里: {picks:?}");
-        let ptr_arg = MangleType::Pointer(Box::new(MangleType::Int));
-        let (idx_ptr, _) = reg.deduce_for_call("pick", &[ptr_arg]).expect("指针候选可选");
+        let ptr_arg = MangleType::ptr(Box::new(MangleType::Int));
+        let (idx_ptr, _) = reg
+            .deduce_for_call("pick", &[ptr_arg])
+            .expect("指针候选可选");
         let (idx_val, _) = reg
             .deduce_for_call("pick", &[MangleType::Int])
             .expect("非指针候选可选");
-        assert_ne!(
-            idx_ptr, idx_val,
-            "SFINAE 没有剔除不可行候选 (两个实参选了同一个)"
-        );
+        assert_ne!(idx_ptr, idx_val, "SFINAE 没有剔除不可行候选 (两个实参选了同一个)");
         assert_eq!(idx_ptr, picks[0], "指针实参应选到 is_pointer 为真的那个候选");
         assert_eq!(idx_val, picks[1], "非标量实参应选到取反子式为真的那个候选");
     }
@@ -5525,5 +9007,720 @@ namespace b { template<typename T> struct vector { T v; }; }
         let reg = registry_of(src);
         assert_eq!(reg.canonical_name("vector"), "vector");
         assert_eq!(reg.canonical_name("a::vector"), "a::vector");
+    }
+
+    // ===== D114: 成员别名作函数模板实参 (不得把裸别名名 bake 进实例签名) =====
+
+    /// 走 Stage-8 实例化的**真实入口** (`collect_templates` +
+    /// `instantiate_templates_from_decls`), 返回 (改写后的原始声明, 实例化声明)。
+    /// D114 的验牙必须看**产出的符号名与签名**本身, 而不是只看编没编过。
+    fn instantiated_of(src: &[u8]) -> InstantiatedDecls {
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse top level");
+        for d in &decls {
+            if let CppDecl::Opaque(text) = d {
+                panic!("夹具里有声明被降级成 Opaque: {text:?}");
+            }
+        }
+        let mut reg = collect_templates(&decls);
+        instantiate_templates_from_decls(&mut reg, &decls).expect("instantiate")
+    }
+
+    /// 收集 Stage-8 产出的全部 `__dcc_tplfn_*` 自由函数: (符号名, 签名字符串)。
+    /// 签名 = `type_key(ret)` + 各 `type_key(param)`, 用来看**有没有裸成员别名名
+    /// 被 bake 进实例签名** (D114 的牙)。
+    fn tplfn_sigs(inst: &[(usize, InstPoint, CppDecl)]) -> Vec<(String, String)> {
+        use crate::cpp::template::type_key;
+        let mut out = Vec::new();
+        for (_, _, d) in inst {
+            if let CppDecl::FreeFn {
+                name, ret, params, ..
+            } = d
+            {
+                if !name.starts_with("__dcc_tplfn_") {
+                    continue;
+                }
+                let mut sig = type_key(ret);
+                for (_, t) in params {
+                    sig.push('|');
+                    sig.push_str(&type_key(t));
+                }
+                out.push((name.clone(), sig));
+            }
+        }
+        out
+    }
+
+    /// GCC `hash-table.h:376/:887` 真形（成员别名目标本身是个依赖限定名）。
+    ///
+    /// 末尾必须有个使用点: `table` 是类模板, 不拿实参实例化它就没有实例体可走,
+    /// 也就根本没有 `tpl_move (x)` 这个调用点可验。
+    const D114_DEPENDENT_ALIAS_SRC: &[u8] = b"\
+template <typename T> struct traits { typedef T value_type; };
+template <typename Descriptor> class table {
+public:
+  typedef typename Descriptor::value_type value_type;
+  value_type entries[4];
+  void collide ();
+};
+template <typename T> T tpl_move (T& x) { T t = x; return t; }
+template <typename Descriptor> void table<Descriptor>::collide () {
+  value_type x = entries[0];
+  value_type *q = &entries[1];
+  *q = tpl_move (x);
+}
+int main () { table<traits<int>> t; t.collide (); return 0; }
+";
+
+    #[test]
+    fn d114_member_alias_arg_is_folded_to_concrete_type_not_baked_as_bare_name() {
+        // 本站根因的正反两面同一钉:
+        //   反面 —— 实例签名里不得出现裸成员别名名 (`value_type`); 旧行为会产出
+        //     `__dcc_tplfn_std_move_<cand>_value_type` 这种下游无人能解析的伪实体
+        //     (它按被调模板锚点插回声明流, 早于提供该别名的实例类)。
+        //   正面 —— 必须真的**折到具体类型并实例化** (`tpl_move<int>`); 若只做
+        //     「一律判依赖 -> 不实例化」这一面, 下一条断言会翻红 (过度抑制)。
+        let (_, inst) = instantiated_of(D114_DEPENDENT_ALIAS_SRC);
+        let sigs = tplfn_sigs(&inst);
+        for (name, sig) in &sigs {
+            assert!(
+                !sig.contains("value_type") && !name.ends_with("_value_type"),
+                "D114: 伪实体签名里残留裸成员别名名: name={name} sig={sig}"
+            );
+        }
+        assert!(
+            sigs.iter()
+                .any(|(n, s)| n.contains("tpl_move") && s.contains("int")),
+            "D114: `tpl_move (x)` (`x : value_type`) 应被折成 `int` 并实例化, 实际产物: {sigs:?}"
+        );
+    }
+
+    #[test]
+    fn d114_concrete_member_alias_call_is_not_over_suppressed() {
+        // 目标**已具体**的成员别名 (含两跳别名链 `vt2 -> vt -> int`) 不得被依赖判定
+        // 拦掉: 拦了就等于把本来能正常实例化的调用交棒给不做函数模板解析的 sema。
+        let src: &[u8] = b"\
+struct S {
+  using vt = int;
+  using vt2 = vt;
+  vt v;
+  vt2 w;
+  int f () { vt x = v; return tpl_id (x); }
+  int g () { vt2 y = w; return tpl_thr (y); }
+};
+template <typename T> T tpl_id (const T& x) { return x + 1; }
+template <typename T> T tpl_thr (const T& x) { return x + 3; }
+";
+        let (_, inst) = instantiated_of(src);
+        let sigs = tplfn_sigs(&inst);
+        assert!(
+            sigs.iter()
+                .any(|(n, s)| n.contains("tpl_id") && s.contains("int")),
+            "D114: `tpl_id (x)` (`x : vt`, `vt = int`) 应实例化成 tpl_id<int>, 实际: {sigs:?}"
+        );
+        assert!(
+            sigs.iter()
+                .any(|(n, s)| n.contains("tpl_thr") && s.contains("int")),
+            "D114: 两跳别名链 `vt2 -> vt -> int` 应被传递地折到底, 实际: {sigs:?}"
+        );
+        for (name, sig) in &sigs {
+            assert!(
+                !sig.contains("|vt")
+                    && !sig.starts_with("vt")
+                    && !name.ends_with("_vt")
+                    && !name.ends_with("_vt2"),
+                "D114: 别名链未折净, 签名残留裸别名名: name={name} sig={sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn d114_short_name_alias_conflict_is_never_silently_guessed() {
+        // 同短名的两个类 (`a::Conf` 与 `b::Conf`) 对同名别名给出**不同**目标时,
+        // 并集表无法判定该用哪个 -> 必须置成不可解析并保守不单态化。若有人为了
+        // 「能编过」而取第一个命中的目标, 这里会得到另一个类的别名类型 = 静默错值。
+        let src: &[u8] = b"\
+namespace a { struct Conf { typedef int value_type; }; }
+namespace b { struct Conf { typedef long value_type; }; }
+template <typename Descriptor> class table {
+public:
+  typedef typename Descriptor::value_type value_type;
+  void collide ();
+};
+template <typename T> T tpl_move (T& x) { T t = x; return t; }
+template <typename Descriptor> void table<Descriptor>::collide () {
+  value_type y = 0;
+  y = tpl_move (y);
+}
+int main () { table<a::Conf> t; t.collide (); return 0; }
+";
+        let (_, inst) = instantiated_of(src);
+        let sigs = tplfn_sigs(&inst);
+        // 先确证**本例真的走到了** `collide` 实例体 (否则下面两条都是空过)。
+        assert!(
+            inst.iter().any(|(_, _, d)| match d {
+                CppDecl::Class(c) => c.name.contains("table"),
+                _ => false,
+            }),
+            "D114: 夹具里的 `table<a::Conf>` 未被实例化, 本例根本没走到调用点"
+        );
+        // 既不得产出含裸别名名的伪实体……
+        for (name, sig) in &sigs {
+            assert!(
+                !sig.contains("value_type") && !name.ends_with("_value_type"),
+                "D114: 冲突场景下仍 bake 了裸别名名: name={name} sig={sig}"
+            );
+        }
+        // ……也不得猜一个具体类型静默实例化 (`int` / `long` 哪个都不对)。
+        assert!(
+            !sigs.iter().any(|(n, _)| n.contains("tpl_move")),
+            "D114: 同短名别名目标冲突时必须保守抑制, 不得猜测目标: {sigs:?}"
+        );
+    }
+
+    #[test]
+    fn d114_alias_at_nonmember_call_site_is_suppressed_not_baked() {
+        // CodeReview M1 返工锁牙: 调用点在**全局作用域** (类链为空) 时, 实参类型
+        // `Class("wt")` 沿链上溯不到所属类 (native 递过来的类型只带别名短名、不带
+        // owner), 因此**折不动**。旧行为把它当成「不是别名」照常单态化 ->
+        // 产出 `__dcc_tplfn_tpl_one_<cand>_wt` 这种伪实体 (实测预修报
+        // `unknown class type: wt`)。现在必须走 TU 级别名名全集判依赖、保守交棒。
+        //
+        // 同一个源里放两个形状避免空过: 类体内那条 (链上能命中) **必须**真的
+        // 折成 `int` 并实例化 —— 它证明走查确实跑到了、且别名表不空。
+        let src: &[u8] = b"\
+template <typename X> X tpl_one (const X& x) { return x + 1; }
+struct InCls {
+  using vt = int;
+  vt v;
+  int m () { vt a = v; return tpl_one (a); }
+};
+struct AtGlobal {
+  using wt = int;
+  wt w;
+};
+int g (AtGlobal t) { wt b = t.w; return tpl_one (b); }
+";
+        let (_, inst) = instantiated_of(src);
+        let sigs = tplfn_sigs(&inst);
+        assert!(
+            sigs.iter()
+                .any(|(n, s)| n.contains("tpl_one") && s.contains("int")),
+            "D114: 类体内调用点 (`a : vt`, `vt = int`) 应折成 int 并实例化 (否则本例空过): {sigs:?}"
+        );
+        for (name, sig) in &sigs {
+            assert!(
+                !name.ends_with("_wt") && !sig.contains("|wt") && !sig.starts_with("wt"),
+                "D114: 全局作用域调用点把裸别名名 bake 进了伪实体签名: name={name} sig={sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn d114_member_alias_inherited_from_class_template_is_folded() {
+        // CodeReview M2 返工锁牙: 派生于类模板 (`struct derived : base_d<int>`) 时,
+        // 链上同时有模板**源**键 `base_d` (目标未代入, `Class("D")`) 与实例键
+        // `base_d_int` (目标 `Int`)。旧实现把两者当成冲突置不可解析 ->
+        // 整个「继承来的成员别名」族被过度抑制 (实测预修报
+        // `undeclared identifier: tpl_two`)。现在必须跳过依赖目标、把 `value_type`
+        // 真的折成 `int` 并实例化 (g++ 对同形接受)。
+        let src: &[u8] = b"\
+template <typename D> struct base_d { typedef D value_type; };
+template <typename X> X tpl_two (const X& x) { return x + 1; }
+struct derived : base_d<int> { int run (int x); };
+int derived::run (int x) { value_type a = x; return tpl_two (a); }
+";
+        let (_, inst) = instantiated_of(src);
+        let sigs = tplfn_sigs(&inst);
+        assert!(
+            sigs.iter()
+                .any(|(n, s)| n.contains("tpl_two") && s.contains("int")),
+            "D114: 继承自类模板的 `value_type` 应被折成 int 并实例化, 实际: {sigs:?}"
+        );
+        for (name, sig) in &sigs {
+            assert!(
+                !name.ends_with("_value_type") && !sig.contains("value_type"),
+                "D114: 继承别名链未折净, 签名残留裸别名名: name={name} sig={sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn d114_mentions_dep_param_blocks_dependent_qualified_names() {
+        // CodeReview M3 防御护栏的判据本身。别名表按**短名**建键, 因此
+        // `Class("T::vt")` 的头段 `T` 与某个同名具体类共用一个键时, 折叠会
+        // **静默拿到那个类的别名目标** = 静默错类型。折叠前必须先挡住依赖名。
+        let mut dp = HashSet::new();
+        dp.insert("T".to_string());
+        dp.insert("_It".to_string());
+        // 整名 / 限定名首段命中都算依赖
+        assert!(mentions_dep_param(&dp, &MangleType::Class("T".to_string())));
+        assert!(mentions_dep_param(&dp, &MangleType::Class("T::vt".to_string())));
+        assert!(mentions_dep_param(&dp, &MangleType::Class("struct T::vt".to_string())));
+        assert!(mentions_dep_param(&dp, &MangleType::Class("T::_It::x".to_string())));
+        // 嵌套位置 (指针/引用/数组/模板实参/函数签名) 一样要看穿
+        assert!(mentions_dep_param(
+            &dp,
+            &MangleType::ptr(Box::new(MangleType::Class("_It::reference".to_string(),)))
+        ));
+        assert!(mentions_dep_param(
+            &dp,
+            &MangleType::Template {
+                name: "vec".to_string(),
+                args: vec![MangleType::Class("T".to_string())],
+            }
+        ));
+        // 反向护栏: 不是形参的限定头 (`std::X`) 不得被误拦, 否则所有限定名都折不动
+        assert!(!mentions_dep_param(&dp, &MangleType::Class("std::iterator_traits".to_string())));
+        assert!(!mentions_dep_param(
+            &dp,
+            &MangleType::Class("traits_int::value_type".to_string())
+        ));
+        assert!(!mentions_dep_param(&dp, &MangleType::Int));
+        // 空集 = 非模板上下文, 一律不依赖
+        let empty = HashSet::new();
+        assert!(!mentions_dep_param(&empty, &MangleType::Class("T::vt".to_string())));
+    }
+
+    /// D167: `extern "C"` / `extern "C++"` 块 (`RawExternC`) 内的**未实例化**类模板
+    /// 必须被 `filter_template_decls` 递归剔除, 而不是漏过滤后直落 `build_decl`
+    /// 去急建主模板类体。libstdc++ 几乎整份头都包在 `extern "C++" { namespace std
+    /// { ... } }` 里: 修法之前这条递归缺失, `integral_constant` 的静态成员
+    /// `static constexpr _Tp value` 类型是裸模板形参 `Class("_Tp")`, `convert_type`
+    /// 只能硬报 `unknown class type: _Tp` (E0500)。反牙: 把 `filter_template_decls`
+    /// 的 `RawExternC` 臂删掉, 下面两个形状都会重新在 sema 撞该硬错。
+    #[test]
+    fn d167_raw_extern_c_block_templates_are_filtered_not_built() {
+        // 形状一 (语料真实形态): extern "C++" 套 namespace std 套模板类。
+        native_hir_of_src(
+            "extern \"C++\" {\n\
+             namespace std {\n\
+             template<typename _Tp, _Tp __v>\n\
+             struct integral_constant { static constexpr _Tp value = __v; };\n\
+             }\n\
+             }\n",
+        )
+        .expect("D167: extern \"C++\" 内未实例化类模板应被过滤, 不得在 sema 撞 unknown class type");
+        // 形状二 (最裸形): 无内层 namespace, 直接 extern "C++" 套模板类 —— 同一递归臂。
+        native_hir_of_src(
+            "extern \"C++\" {\n\
+             template<typename _Tp, _Tp __v>\n\
+             struct integral_constant { static constexpr _Tp value = __v; };\n\
+             }\n",
+        )
+        .expect("D167: 裸 extern \"C++\" 内未实例化类模板同样应被过滤");
+    }
+
+    /// D168: `extern "C"` / `extern "C++"` 块内的类模板必须被模板注册表
+    /// **收集并实例化驱动**, 而不只是被过滤 —— libstdc++ 几乎整份头包在
+    /// `extern "C++" { namespace std { ... } }` 里, 修法之前 `collect_templates_from_decl`
+    /// 与 TplResolver 的 seed/decl/收集引用/替换/绑依赖名/特性探测六处遍历都不降
+    /// `RawExternC` 块体 (实测 errors.ii 语料的模板注册表只剩块外 2 枚), 块内
+    /// 实例化链 `integral_constant<bool, N>` 无人合成 → sema 硬报
+    /// `unknown class type: __dcc_template_integral_constant_bool_n1`。
+    /// 反牙: 删掉 `collect_templates_from_decl` 的 `RawExternC` 臂 (或 TplResolver::decl
+    /// 的同名臂), 下面两形都重新硬错。
+    #[test]
+    fn d168_extern_cxx_block_class_template_instantiates() {
+        // 形一 (语料真实形态): 块内成员别名 ::type 解析到块内类模板的实例,
+        // 实例必须由 Step 0 合成 (别名链 integral_constant<bool,true>::type)。
+        native_hir_of_src(
+            "extern \"C++\" {\n\
+             namespace std {\n\
+             template<typename _Tp, _Tp __v> struct integral_constant {\n\
+               static constexpr _Tp value = __v;\n\
+               using type = integral_constant<_Tp, __v>;\n\
+             };\n\
+             }\n\
+             }\n\
+             typename std::integral_constant<bool, true>::type g;\n\
+             int main() { return g.value; }\n",
+        )
+        .expect("D168: extern \"C++\" 块内类模板应被收集实例化, ::type 解析到实例");
+        // 形二 (最裸形, extern "C"): 块内模板类的字段/成员函数在实例化后完整可用。
+        native_hir_of_src(
+            "extern \"C\" {\n\
+             namespace ns {\n\
+             template<typename T> struct box { T v; T get() { return v; } };\n\
+             }\n\
+             }\n\
+             int main() { ns::box<int> b; b.v = 42; return b.get(); }\n",
+        )
+        .expect("D168: extern \"C\" 块内模板实例化后成员应可用");
+    }
+
+    /// D169 反牙: 类模板成员**别名模板**的限定引用 `Tpl<Args>:: [template]
+    /// member<MArgs>` 必须被解析 (非降级 Opaque) 并在真源 `instance_typedef`
+    /// 按位代入成员实参表。旧 parser 只吃 `::` 后裸 ident: `::template` 撞上
+    /// expect_ident 硬错、`::type<I, E>` 的实参表不被消费, 整条 `using
+    /// __conditional_t = ...` 降级 Opaque (errors.ii 首错)。
+    /// 反牙: 把 `parse_tpl_member_tail_after_cc` 换回裸 ident 版 (不吞
+    /// `template` 关键字、不读成员实参表), 形一/形二都重新硬错。
+    #[test]
+    fn d169_member_alias_template_reference_resolves() {
+        // 形一 (真源层): 主模板成员别名 `template<typename _Tp, typename> using
+        // type = _Tp` (第二形参未命名), 按位代入后 `cond<true>::template
+        // type<X, Y>` 必须归约到首实参 X。registry_of 自带 Opaque 守卫: parser
+        // 不消费 `::template type<X, Y>` 就在此处 panic。
+        let mut reg = registry_of(
+            b"\
+template<bool C> struct cond {
+  template<typename _Tp, typename> using type = _Tp;
+};
+",
+        );
+        let args = [MangleType::NonType(1)];
+        reg.instantiate_class("cond", &args)
+            .expect("cond<true> 实例化");
+        let margs = [
+            MangleType::Class("X".to_string()),
+            MangleType::Class("Y".to_string()),
+        ];
+        assert_eq!(
+            reg.instance_typedef("cond", &args, "type", &margs),
+            Some(MangleType::Class("X".to_string())),
+            "D169: 成员别名模板必须按位归约到首实参"
+        );
+        // 形二 (真源层, 未命名形参在前的交换形): `template<typename, typename _Up>
+        // using type = _Up` 归约到次实参 Y (位置配对, 与形参命名无关)。
+        let mut reg2 = registry_of(
+            b"\
+template<bool C> struct cond2 {
+  template<typename, typename _Up> using type = _Up;
+};
+",
+        );
+        reg2.instantiate_class("cond2", &args)
+            .expect("cond2<true> 实例化");
+        assert_eq!(
+            reg2.instance_typedef("cond2", &args, "type", &margs),
+            Some(MangleType::Class("Y".to_string())),
+            "D169: 未命名形参占位下位置配对必须取到次实参"
+        );
+        // 形三 (全流水线, 语料形态): 别名模板目标经 `::template` 引用成员模板,
+        // 使用点 `ct<true, int, char>` 完整走通 parser→实例化→替换→lower。
+        native_hir_of_src(
+            "template<bool C> struct cond {\n\
+             template<typename _Tp, typename> using type = _Tp;\n\
+             };\n\
+             template<bool C, typename I, typename E>\n\
+             using ct = typename cond<C>::template type<I, E>;\n\
+             ct<true, int, char> x;\n\
+             int main() { return sizeof(x) > 0; }\n",
+        )
+        .expect("D169: 别名模板目标的 ::template 成员引用应全流水线走通");
+        // 形四 (无 `template` 关键字的同行省略形, v_c 取证发现同样缺口):
+        // `cond<true>::pick<X, Y>` 不带消歧关键字也必须解析并展开。
+        native_hir_of_src(
+            "template<typename A, typename B> struct pick { using value = A; };\n\
+             template<bool> struct cond { template<typename X, typename Y> using t = X; };\n\
+             template<typename X, typename Y> using p2 = typename cond<true>::t<X, Y>;\n\
+             p2<int, char> z;\n\
+             int main() { return sizeof(z) > 0; }\n",
+        )
+        .expect("D169: 不带 template 关键字的成员模板引用同样应走通");
+    }
+
+    /// D170 反牙: 全特化实参表必须与使用点同一真源编码。
+    /// 旧 `parse_template_args_text_list` 经文本缓冲 + `parse_mangle_type_from_str`
+    /// 把非基本类型词一律塌成 `Class(文本)`: `template<> struct cond<false>` 登记
+    /// `Class("false")` (key="false") 而使用点得 `NonType(0)` (key="n0"),
+    /// `find_full_spec` 的 type_key 精确比对永不命中 ⇒ 全特化形同不存在,
+    /// `cond<false>::type` **静默拿主模板目标 (错值而非错码)**。int/指针形同根。
+    /// 反牙: 把 `parse_template_args_text_list` 改回文本版, 四形全红。
+    #[test]
+    fn d170_full_specialization_nttp_literals_match_use_site() {
+        // 形一 (真源层, bool): `cond<false>` 实例必须取到全特化体 (type=long)。
+        let mut reg = registry_of(
+            b"\
+template<bool C> struct cond { using type = int; };
+template<> struct cond<false> { using type = long; };
+",
+        );
+        let inst = reg
+            .instantiate_class("cond", &[MangleType::NonType(0)])
+            .expect("cond<false> 实例化");
+        let CppDecl::Class(c) = &inst else {
+            panic!("期望类实例, 得到 {inst:?}")
+        };
+        let t = c
+            .members
+            .iter()
+            .find_map(|m| match m {
+                CppDecl::Typedef { name, target } if name == "type" => Some(target.clone()),
+                _ => None,
+            })
+            .expect("实例类应带 typedef type");
+        assert_eq!(t, MangleType::Long, "D170: bool 全特化必须命中特化体");
+        // 形二 (真源层, int): `ci<0>` 同样命中 (文本版塌 Class("0"))。
+        let mut reg2 = registry_of(
+            b"\
+template<int N> struct ci { using type = int; };
+template<> struct ci<0> { using type = long; };
+",
+        );
+        let inst2 = reg2
+            .instantiate_class("ci", &[MangleType::NonType(0)])
+            .expect("ci<0> 实例化");
+        let CppDecl::Class(c2) = &inst2 else {
+            panic!("期望类实例, 得到 {inst2:?}")
+        };
+        assert!(
+            c2.members.iter().any(|m| matches!(
+                m,
+                CppDecl::Typedef { name, target } if name == "type" && *target == MangleType::Long
+            )),
+            "D170: int 全特化必须命中特化体, 得到 {c2:?}"
+        );
+        // 形三 (全流水线, 语料消费形): `typename cond<false>::type` 经
+        // TplResolver 实例化驱动＋instance_typedef 展开到特化体目标。
+        native_hir_of_src(
+            "template<bool C> struct cond {\n\
+             using type = int;\n\
+             };\n\
+             template<> struct cond<false> { using type = long; };\n\
+             typename cond<true>::type a;\n\
+             typename cond<false>::type b;\n\
+             int main() { return (int)(sizeof(a) + sizeof(b)); }\n",
+        )
+        .expect("D170: bool 全特化消费链应全流水线走通");
+        // 形四 (非基本类型实参 `int*`): 文本版把 `int*` 塔成 Class 丢信息,
+        // 真源版指针实参精确命中特化 (sizeof 差异: 特化=8, 主模板=4)。
+        native_hir_of_src(
+            "template<typename T> struct w { using type = int; };\n\
+             template<> struct w<int*> { using type = long; };\n\
+             typename w<int*>::type v;\n\
+             int main() { return (int)sizeof(v); }\n",
+        )
+        .expect("D170: 指针实参全特化应命中特化体");
+    }
+
+    /// D171 反牙: [dcl.spec.auto] `auto` 函数声明符形态必须在 parser 层被接受。
+    /// 旧 `parse_free_fn` 把 `auto` 与 static/inline 同列「剥离即遗忘」, 于是
+    /// 声明符首段 `f` 被 `parse_mangle_type` 当返回类型吞掉, `expect_ident`
+    /// 撞 `(` 失败 → 整条降级 `CppDecl::Opaque` (sema 硬报 `unsupported opaque
+    /// declaration`, 语料 errors.ii line 7866 `__or_fn` 首错)。修法: spec 循环
+    /// 收下 `saw_auto` → ret 编码成 `Auto` 叶子 (`*`/`&` 修饰按层套回), sema
+    /// 顶层/freeFn 臂用 `trailing_ret_type.unwrap_or(ret)` 取真实返回类型;
+    /// 无 trailing 的推导形从「误诊 Opaque」改判**干净拒绝** (绝不静默登错签名)。
+    /// 反牙: 把 `saw_auto` 臂改回剥离即遗忘 → 形一/二/三/五全红 (Opaque)。
+    #[test]
+    fn d171_auto_function_declarator_forms() {
+        // 形一 (parser 层): `auto f(int) -> char;` 必须产 FreeFn{ret=Auto,
+        // trailing=Some(Char)}, 零 Opaque 降级。
+        let mut p = CppParser::new(b"auto f(int) -> char;\n", "t.cpp");
+        let decls = p.parse_top_level().expect("D171 形一: parse 不应报错");
+        assert!(
+            !decls.iter().any(|d| matches!(d, CppDecl::Opaque(_))),
+            "D171 形一: auto 函数原型不得降级 Opaque: {decls:?}"
+        );
+        let found = decls.iter().find_map(|d| match d {
+            CppDecl::FreeFn {
+                ret,
+                trailing_ret_type,
+                ..
+            } => Some((ret, trailing_ret_type)),
+            _ => None,
+        });
+        match found {
+            Some((MangleType::Auto, Some(MangleType::Char))) => {},
+            other => panic!("D171 形一: 期望 ret=Auto + trailing=Char, 得到 {other:?}"),
+        }
+        // 形二 (全流水线, 定义 + trailing): 返回类型取 trailing 真身, 可被调用。
+        native_hir_of_src(
+            "auto f() -> int { return 7; }\n\
+             int main() { return f(); }\n",
+        )
+        .expect("D171 形二: 定义 + trailing 返回类型应全流水线走通");
+        // 形三 (模板包裹的语料原形, v_a 同形): pack 包裹的 auto 原型声明。
+        native_hir_of_src(
+            "struct A {};\n\
+             template<typename _Tp, typename...> using ft = _Tp;\n\
+             template<typename... Ts> auto f(int) -> ft<A, Ts...>;\n\
+             int main() { return 0; }\n",
+        )
+        .expect("D171 形三: 语料 __or_fn 同形的模板包裹 auto 原型应走通");
+        // 形四 (干净拒绝): 无 trailing 的推导形不得被误诊为 Opaque —— 必须报
+        // 专属信息 (防回归到静默降级或错报错)。
+        let err = native_hir_of_src("auto f(int);\nint main() { return 0; }\n")
+            .expect_err("D171 形四: 推导形必须被拒绝 (本 pass 不反推返回类型)");
+        assert!(
+            err.contains("deduced function return type"),
+            "D171 形四: 拒绝原因应是专属的推导形信息, 实际: {err}"
+        );
+        // 形五 (指针修饰 + trailing): `auto *f() -> char*;` 声明符前修饰套
+        // Pointer(Auto), trailing 仍取真身 char*。
+        native_hir_of_src(
+            "auto *f() -> char* { return 0; }\n\
+             int main() { return (int)(*f()); }\n",
+        )
+        .expect("D171 形五: 指针修饰 auto + trailing 应全流水线走通");
+    }
+
+    /// D172 反牙: C++ 保留字 `bool` 必须在 cpp 词法层产出 KwBool, 进而接通
+    /// 下游 functional-cast / NNTP 实参位全部消费点。
+    /// 旧 `c_keyword_kind` 只把 `_Bool` 映射成 KwBool, `bool` 被吐成
+    /// Ident("bool") —— 全管线 11 处 KwBool 消费位全部空等: 语料 errors.ii
+    /// (line 7866 区) `S<!bool(_Bn::value)>` 实参位解析失败 → 降级 Opaque。
+    /// 修法三层: ①lex 加 `"bool" => KwBool` (真源, 一行); ②
+    /// `parse_template_arg` 加 `at_func_cast_nttp_start` 分流臂 (基本类型
+    /// 关键字 + `(` → 表达式实参, 当场折叠成 NonType / 依赖子式保留 NtExpr);
+    /// ③`parse_template_decl` 补无名 NNTP 臂 (`template<bool>` /
+    /// `template<bool...>`, bool 关键字**后**才暴露的缺口, 与 D100 无名
+    /// 类型形参臂同构)。
+    /// 注意: 本牙**不**断言 `bool(5)` 运行时值 —— [conv.bool] 归一化是
+    /// 先于本站的既有 codegen 红线 (D173), 此处钉值会把错值固化进基线。
+    /// 反牙: 还原 lexer 到 pre-D172 (删 `"bool"` 词条) → 形一/二/三/五全红
+    /// (失败形态 = 原 Ident 词法下的实参位降级与关键字断言失败)。
+    #[test]
+    fn d172_bool_keyword_lex_and_functional_cast_nttp() {
+        use crate::cpp::lexer::{CppLexer, CppTok};
+        use crate::tokens::{Tok, TokKind};
+        // 形一 (lex 真源): `bool` 首词必须是 KwBool, 不得再是 Ident("bool")。
+        let mut lx = CppLexer::new(b"bool x = true;", "t.cpp");
+        let first = lx.next_tok().expect("D172 形一: 词法必须产出首词");
+        assert!(
+            matches!(
+                first,
+                CppTok::C(Tok {
+                    kind: TokKind::KwBool,
+                    ..
+                })
+            ),
+            "D172 形一: `bool` 必须在词法层归一 KwBool, 实际: {first:?}"
+        );
+        // 形二 (全流水线, NNTP 实参位 functional cast + 全特化命中): 实参
+        // `bool(1)`/`bool(0)` 折成 1/0 —— 该二值本就处归一形态, 不触 D173
+        // 红线, 断言的是「解析走通 + 特化选择零报错」而非运行时归一。
+        native_hir_of_src(
+            "template<bool C> struct S { static constexpr int v = 1; };\n\
+             template<> struct S<false> { static constexpr int v = 2; };\n\
+             template<> struct S<true> { static constexpr int v = 3; };\n\
+             int main() { return S<bool(1)>::v * 10 + S<bool(0)>::v; }\n",
+        )
+        .expect("D172 形二: bool(x) 实参位应全流水线走通并命中全特化");
+        // 形三 (parser 层, 语料 v_e 同形): 依赖 `!bool(T::value)` 在 trailing
+        // 实参位; 旧词法下 Ident 使该实参解析失败 → 整条降级 Opaque。
+        let mut p = CppParser::new(
+            b"struct X { static constexpr bool value = false; };\n\
+               template<bool C> struct S {};\n\
+               template<typename T> auto fn(int) -> S<!bool(T::value)>;\n",
+            "t.cpp",
+        );
+        let decls = p.parse_top_level().expect("D172 形三: parse 不应报错");
+        assert!(
+            !decls.iter().any(|d| matches!(d, CppDecl::Opaque(_))),
+            "D172 形三: 依赖 bool cast 实参不得降级 Opaque: {decls:?}"
+        );
+        // 形四 (无名 NNTP 形参, d169 防线): [temp.param]/1 无名形
+        // `template<bool>` 与无名 pack `template<bool...>`。
+        let mut p4 = CppParser::new(
+            b"template<bool> struct cond { int x; };\n\
+               template<bool...> struct pack {};\n",
+            "t.cpp",
+        );
+        let decls4 = p4.parse_top_level().expect("D172 形四: 无名 NNTP 不应报错");
+        assert!(
+            !decls4.iter().any(|d| matches!(d, CppDecl::Opaque(_))),
+            "D172 形四: template<bool> 无名非类型形参不得降级 Opaque: {decls4:?}"
+        );
+        // 形五 (函数体消费位): `bool(x)` 与 `!bool(x)` functional cast 在
+        // 表达式语境全流水线走通 (D60 门控靠 KwBool 识别, 旧词法永不到达)。
+        native_hir_of_src(
+            "struct X { static constexpr bool value = true; };\n\
+             bool f(int x) { return !bool(x) && bool(X::value); }\n\
+             int main() { return (int)f(0); }\n",
+        )
+        .expect("D172 形五: 函数体 bool(x) functional cast 应全流水线走通");
+    }
+
+    // === D197: 声明符里的**显式数组边界**必须可求, 否则硬诊断 ([dcl.array]/5) ===
+
+    /// D197 正例: 边界的值只在符号表里 (类的 `static const` / 类模板特化成员 /
+    /// 继承链), parser 折不动 -> `ArrayDim::Deferred` 把**表达式本身**挂进类型,
+    /// sema 走 D196 的唯一折叠入口求值, 对象拿到 g++ 同款的 size 与初值布局。
+    /// 断言方式是「产物里该全局的字节数」, 只看编过不算证据。
+    #[test]
+    fn d197_qualified_class_constant_array_bound_sizes_correctly() {
+        let src = "struct S { static const int K = 4; };\n\
+                   int h[S::K];\n\
+                   int main() { return h[3]; }\n";
+        native_hir_of_src(src).expect("D197: int h[S::K] 必须编过 (边界由 sema 求值)");
+        // 同一形状在局部 / 类成员 / 命名空间限定 / 继承链 / 算术里都要折得出来。
+        native_hir_of_src(
+            "struct S { static const int K = 4; };\n\
+             int f() { int h[S::K]; return h[3]; }\n",
+        )
+        .expect("D197: 局部 int h[S::K] 不得再退化成 OpaqueStmt");
+        native_hir_of_src(
+            "struct S { static const int K = 4; };\n\
+             struct X { int a[S::K]; };\n\
+             int f() { X x; return x.a[3]; }\n",
+        )
+        .expect("D197: 成员数组 int a[S::K] 必须留住数组层");
+        native_hir_of_src(
+            "namespace ns { struct C { static const int M = 6; }; }\n\
+             int b[ns::C::M];\n",
+        )
+        .expect("D197: 命名空间限定的类常量边界必须折得出来");
+        native_hir_of_src(
+            "struct B { static const int v = 2; };\n\
+             struct D : B {};\n\
+             int a[D::v * 3];\n",
+        )
+        .expect("D197: 继承链上的类常量边界必须折得出来");
+        // 类模板**特化**成员: 值必须按实参解析出的那个特化算 (主模板的 3 拿来猜
+        // 就会静默给出 12 而不是 36) —— 这正是本修复必须落在 sema 的理由。
+        native_hir_of_src(
+            "template <typename T> struct traits { static const int s = 3; };\n\
+             template <> struct traits<char> { static const int s = 9; };\n\
+             int a[traits<int>::s + 2];\n\
+             int b[traits<char>::s];\n",
+        )
+        .expect("D197: traits<args>::s 作显式边界必须由 sema 折出");
+        // 省略边界 + extern 定义、以及由初值推出边界, 都是**合法**的不完整数组,
+        // 不许被上面那条硬诊断顺手打死。
+        native_hir_of_src("extern int ea[];\nint ea[6];\nint f(){ return ea[3]; }")
+            .expect("D197: `extern int ea[]` + 定义必须继续合法");
+        native_hir_of_src(
+            "struct S { static const int K = 4; };\n\
+             extern int eb[S::K];\n\
+             int eb[S::K] = {1,2,3,4};\n",
+        )
+        .expect("D197: 带类常量边界的 extern 重声明 + 定义必须合法");
+        native_hir_of_src("char s[] = \"abc\";\nint l[] = {1,2,3};\nint f(){ return l[2]; }")
+            .expect("D197: 由初值推出最外层省略边界必须继续合法");
+    }
+
+    /// D197 反例 (红线): 显式边界**证不出**是整型常量表达式时, 必须干净硬错并
+    /// 点名边界原文, 绝不能像旧代码那样丢掉整个维度、把数组静默编成标量大小。
+    #[test]
+    fn d197_unprovable_array_bound_is_a_hard_diagnostic() {
+        // 函数调用作边界 (g++: "size of array 'vla' is not an integral
+        // constant-expression")。
+        let e = native_hir_of_src("int make_n();\nint vla[make_n()];\nint f(){return 0;}")
+            .expect_err("D197: 非恒等式的显式边界必须硬错, 不许静默降级成标量");
+        assert!(
+            e.contains("array bound 'make_n()' is not an integer constant expression"),
+            "硬诊断必须点名边界原文, 实得: {e}"
+        );
+        // 运行期变量作边界 (GNU VLA 扩展在标准 C++ 里本就不合法)。
+        let e = native_hir_of_src("int f(int n) { int a[n]; return a[0]; }")
+            .expect_err("D197: VLA 边界必须硬错 (旧行为是整条语句退化成 OpaqueStmt)");
+        assert!(e.contains("array bound 'n'"), "实得: {e}");
+        // 零长度数组: ISO 非法, 但 **GCC 扩展接受**且 glibc 头里就有
+        // (`unsigned char f_handle[0]`, 由 `gcc/libcpp/system.h` 拉进每个 TU)。
+        // 真值口径 = g++: `struct { unsigned char z[0]; }` 是 0 字节, 故按扩展接受,
+        // 见 `sema.rs` 的 `ArrayDyn` 臂。
+        native_hir_of_src("int a[0];\nstruct B { unsigned char z[0]; };\nint f(){return 0;}")
+            .expect("D200: GNU 零长度数组必须接受 (g++ 真值, glibc f_handle[0])");
+        // 负的显式边界仍然非法 ([dcl.array]/5)。
+        let e = native_hir_of_src("int a[-1];\nint f(){return 0;}")
+            .expect_err("D200: 负边界必须硬错");
+        assert!(e.contains("array bound '-1'"), "实得: {e}");
+        // 压根不存在的路径名: 查不到值同样是硬错, 不是 size=标量。
+        let e = native_hir_of_src("int a[Nope::missing];\nint f(){return 0;}")
+            .expect_err("D197: 查无此名的边界必须硬错");
+        assert!(e.contains("array bound 'Nope::missing'"), "实得: {e}");
     }
 }
