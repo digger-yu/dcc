@@ -1535,6 +1535,57 @@ base class '__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_he
 (`vec_safe_space(r_p_t_vec_p_char_va_heap_vl_embed, uint)` 里的 `vl_embed` 应当是
 `vl_ptr`), 记为任务 #35。
 
+## D237 (2026-10-17 06:14–06:26): 推导用的是**表达式的类型**, 引用实参要先剥一层
+
+D236 之后榜首 22 例:
+
+```
+no matching function for call to 'vec_safe_space(r_p_t_vec_p_char_heap_vl_embed, uint)':
+all template candidates were excluded by substitution failure or unsatisfied constraints
+```
+
+先按 GCC 源码把形状读准 (`gcc/vec.h`): 被调 `:676` 是
+`template<typename T, typename A> bool vec_safe_space (const vec<T, A, vl_embed> *v, unsigned)`,
+调用点 `:715` 在 `vec_safe_reserve (vec<T, A, vl_embed> *&v, …)` 的体里 ——
+**实参的声明类型是「指针的引用」, 形参是「指针」**。
+
+两条候选原因用**只差一个限定符**的夹具分开 (都先过 g++):
+
+| 夹具 | 形参 | 实参 | dcc (改前) |
+| --- | --- | --- | --- |
+| `/tmp/d233/cv5.cpp` | `vec<T,A,vl_embed> *` (无 const) | `… *&` | **no matching function** |
+| `/tmp/d233/cv4.cpp` | `const vec<T,A,vl_embed> *` | `… *&` | no matching function |
+
+⇒ 与 `const` 无关, 缺的就是 [temp.deduct.call]/1-2 那条: 参与推导的是表达式的类型,
+而左值的那是**它所指对象**的类型, 引用只是别名。`collect_bindings` (P↔A 的唯一真源)
+过去只有「形参是引用」的两个方向 (`Reference`↔`Reference`、`Reference`↔值),
+「值形参 ← 引用实参」这一支落进 `_ => {}` **什么都不绑** ⇒ 推不出 T/A ⇒ 候选全体被
+当成替换失败剔除。修在该函数入口: 形参不是引用时剥掉实参的首层引用再比结构;
+形参是引用 (`T&`/`const T&`/`T&&`) 时原样保留 (转发引用要让 `T` 吃掉引用那一层)。
+
+判据 `cpp::native::tests::d237_deduction_strips_argument_reference_for_non_reference_parameter`
+(g++ 干净的同形夹具 `/tmp/d233/cv7.cpp` 手工对测亦通过)。
+**纠正任务 #35 最初的假设**: 这不是「派生实例被当成基类实例」—— 报错里出现的
+`vl_embed` 恰恰是 `vec_safe_space` 形参**本该**有的类型 (调用点传的就是 `…vl_embed>*&`),
+真正的缺陷在推导侧。剥掉引用后 cv4/cv5 一起前进到下一层:
+`invalid use of incomplete type '__dcc_template_vec_p_char_heap_vl_embed'` ——
+即「穿过指针引用实例成员」时那个实例从未被要求实例化 (D195 把指针使用一律判成
+`Need::Deferred`, 而 [temp.point]/8 要求**需要完整类型的使用点**触发实例化),
+记为任务 #36。
+
+度量: 单测 **2261 passed / 2 failed** (基线 2260 + 本次 1 条, 两条老失败不变, 零回归)。
+generator 探针 (二进制 md5 前缀 52e05729, JOBS=3, 34 只): 计数仍 8/26 (首错即止), 但
+`no matching function for call to 'vec_safe_space(…)'` 一族 **22 例 → 2 例**;
+新榜首 21 例
+`base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete` —— 即
+`class auto_vec : public vec<T, va_heap>` (`gcc/vec.h:1655`) 的**基类实例本身**没有被
+建成完整类型 (D235 之后这个基类的键已经正确归一到 `…_vl_ptr`)。连同上面那 2 例
+`invalid use of incomplete type '…_vl_embed'`, 现在整片阵地是同一个问题:
+**「需要完整类型的使用点」没有触发实例化** —— D195 把指针/别名/基类之类的位置一律
+判成 `Need::Deferred` (那一侧的语义是对的: 声明指针不要求完整), 但要求完整的使用点
+([temp.point]/8) 必须把实例**建出来**, 而 `resolve_type_chain`/`instance_class_of`
+明写「只查不造」(template.rs:2735 一带)。记为任务 #36/#37。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
