@@ -237,6 +237,44 @@ impl TemplateDecl {
         }
         s
     }
+
+    /// D253: **类型身份**指纹 —— 名字 + 模板形参表 + requires + 逐位**参数类型** + 返回类型,
+    /// 其中 `FreeFn` 与 `MemberFn` 同一支 ([over.load] 重载只看类型; [temp.decls]/1.2
+    /// 成员函数模板的声明与定义是同一个实体)。
+    /// 与 [`Self::fingerprint`] 的分工: 那个决定「表里是否再多一条候选」(不改, 改了会误并
+    /// 别的候选, 实测过), 这个只在 `deduce_for_call` 里判「两条候选是否同一实体的两种书写」,
+    /// 因此**绝不删表项**。非函数形态退化成 `fingerprint`, 保持「不同形态不互并」。
+    pub fn type_fingerprint(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&self.name);
+        s.push('|');
+        s.push_str(&self.param_names.join(","));
+        s.push('|');
+        s.push_str(self.requires.as_deref().unwrap_or(""));
+        s.push('|');
+        match &self.decl {
+            CppDecl::FreeFn { ret, params, .. } | CppDecl::MemberFn { ret, params, .. } => {
+                s.push_str("fn(");
+                for (_, t) in params {
+                    s.push_str(&type_key(t));
+                    s.push(',');
+                }
+                s.push_str("):");
+                s.push_str(&type_key(ret));
+            }
+            _ => s.push_str(&self.fingerprint()),
+        }
+        s
+    }
+}
+
+/// D253: 这条模板声明的函数体是否**只是声明** (无体)。非函数形态按「有体」处理,
+/// 使 `deduce_for_call` 的偏好不会把类模板候选卷进来。
+fn decl_body_is_decl_only(decl: &CppDecl) -> bool {
+    match decl {
+        CppDecl::FreeFn { body, .. } | CppDecl::MemberFn { body, .. } => body.is_decl,
+        _ => false,
+    }
 }
 
 /// 偏特化条目：`template <typename T> class Foo<T*> { ... }`
@@ -1270,9 +1308,18 @@ impl TemplateRegistry {
     /// [`Self::only_fn_templates_named`] 早已认识「类模板名在调用位不是函数调用」,
     /// 只在报错门控上用; 候选集这一侧的同一事实由本函数一处承载。
     pub fn call_candidates_named(&self, name: &str) -> Vec<(usize, &TemplateDecl)> {
+        // D253: 候选集必须收**成员函数模板**。这里原先只认 `FreeFn`, 而
+        // `struct va_heap { template<typename T> static void reserve (…); }`
+        // (gcc/vec.h:282) 的类内声明被登记成 `FreeFn` 形状、它的类外定义
+        // (`vec.h:304`, 带体) 是 `MemberFn{class}` 形状 ⇒ 定义根本进不了候选集,
+        // 推导只能命中「只有声明」那条, 产出的实例符号有引用无定义
+        // (`nm`: `U __dcc_tplfn_va_heap_reserve_397_p_char`), 编译期报
+        // `undeclared identifier` (generator 23/34 TU 榜首)。
+        // [temp.decls]/1.2: 成员函数模板与自由函数模板一样是函数模板;
+        // [over.load]: 候选身份是「名字 + 函数类型」, 与 AST 里写成 FreeFn 还是 MemberFn 无关。
         self.candidates_named(name)
             .into_iter()
-            .filter(|(_, td)| matches!(td.decl, CppDecl::FreeFn { .. }))
+            .filter(|(_, td)| matches!(td.decl, CppDecl::FreeFn { .. } | CppDecl::MemberFn { .. }))
             .collect()
     }
 
@@ -1866,7 +1913,7 @@ impl TemplateRegistry {
         name: &str,
         call_arg_tys: &[MangleType],
     ) -> Option<(usize, Vec<MangleType>)> {
-        self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
+        let found = self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
             let r = self.deduce_args(td, call_arg_tys)?;
             // [temp.deduct]/8: 推导成功但签名里的依赖名代入后不存在 —— 替换
             // 失败, 该候选从候选集剔除 (下一个候选仍可能被选中)
@@ -1874,7 +1921,39 @@ impl TemplateRegistry {
                 return None;
             }
             Some((i, r))
-        })
+        })?;
+        // D253: 同一个成员函数模板会以两种书写形态并存于表里 (类内 `FreeFn` 形状的声明 +
+        // 类外 `MemberFn` 形状的定义), 顺序命中会挑中**只有声明**的那条, 于是实例
+        // 「有引用无定义」。[temp.decls]/1.2 + [over.load] + [basic.def.odr]: 名字与函数类型
+        // 相同、只有参数名/书写形态不同的两条声明是同一个实体, 定义才是可实例化形态
+        // ⇒ 在同类型候选里优先取**有体**的那一条, 并对它重新推导 (参数名可能不同, 不复用
+        // 声明那条的实参表)。只改选择, **不删表项**: 重载集里「只给声明」的同名候选
+        // 必须继续参与决议 (上一轮把合并做进 `fingerprint` 因此误删了别的候选,
+        // 实测把 `heap::reserve` 与 `wi::neg_p` 一并抹掉, 已回滚)。
+        if decl_body_is_decl_only(&self.templates[found.0].decl) {
+            let fp = self.templates[found.0].type_fingerprint();
+            let alt = self
+                .call_candidates_named(name)
+                .into_iter()
+                .find(|(j, td)| {
+                    *j != found.0 && td.type_fingerprint() == fp && !decl_body_is_decl_only(&td.decl)
+                })
+                .map(|(j, _)| j);
+            if let Some(j) = alt {
+                if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                    eprintln!(
+                        "[tpl] prefer-def {} decl-only#{} -> definition#{}",
+                        name, found.0, j
+                    );
+                }
+                // 实参表**沿用已推导成功的那一份**: 两条候选是同一个实体
+                // (`type_fingerprint` 相等), 推出来的是**模板实参**而不是函数形参,
+                // 与命中哪一条书写无关; 对定义那条重新推导只会因书写形态差异而平白失败
+                // (实测如此)。
+                return Some((j, found.1));
+            }
+        }
+        Some(found)
     }
 
     /// D113/D2xx: 主模板第 `slot` 个形参的**默认实参**, 按本次已定型的更早实参代入
