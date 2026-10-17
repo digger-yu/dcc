@@ -152,7 +152,16 @@ pub fn member_access_key(d: &CppDecl) -> Option<String> {
         CppDecl::MemberFn { name, .. } => Some(name.clone()),
         CppDecl::Ctor { class, .. } => Some(class.clone()),
         CppDecl::Dtor { class, .. } => Some(format!("~{}", class)),
-        CppDecl::OperatorFn { op, .. } => Some(format!("operator{}", op.encode_name())),
+        // D221: 转型函数的身份**含转换目标**: `operator int` 与
+        // `operator machine_mode` 是两个不同的成员函数, 都取 `op.encode_name()`
+        // (`CastTo` 的 Itanium 短码是 `cv`) 会让它们登记成同一个名字 ——
+        // 同一个类里两个转型互相覆盖, 是静默错值那一类。
+        CppDecl::OperatorFn { op, .. } => match op {
+            crate::cpp::mangle::Operator::CastTo(t) => {
+                Some(format!("operator{}", crate::cpp::template::mangle_type_to_text(t)))
+            }
+            other => Some(format!("operator{}", other.encode_name())),
+        },
         CppDecl::Class(cd) => Some(cd.name.clone()),
         CppDecl::Typedef { name, .. } => Some(name.clone()),
         CppDecl::Using { path, .. } => path.last().cloned(),
@@ -4175,10 +4184,20 @@ impl<'a> CppParser<'a> {
         (is_kw || is_ident_aggr) && self.aggr_looks_like_def()
     }
 
-    /// M30.2: 跳过 token 直到成员声明结束 (`;` 或平衡所有括号后的 `}`).
+    /// M30.2: 跳过 token 直到**这一条**成员声明结束.
     /// 用于类/结构体成员解析失败时的容错恢复.
+    ///
+    /// D221: 结束边界是声明本身的终止符, 按 [class.mem]/1 的两种成员形态取先到者:
+    /// **无体声明**止于 `;`, **带函数体的定义**止于闭合其最外层 `{…}` 的 `}`
+    /// (之后可以跟一个 C++11 允许的空声明符 `;`, 一并消费)。旧实现只有前者一条,
+    /// 于是任何**带函数体**的成员解析失败都会越过自己的 `}`, 把紧随其后的
+    /// **下一条**成员声明一起吞掉: 一条降级变成两条, 后续诊断指向错误的成员
+    /// (实测 `operator machine_mode () const {…}` 失败时连带丢掉下一个
+    /// `static bool includes_p (…)` 的注册, 让根因定位绕了整圈)。
     fn skip_to_member_end(&mut self) {
         let mut depth = 0i32;
+        // 是否在声明的最外层 (`depth == 0`) 打开过一个 `{…}` 体
+        let mut body_opened_at_zero = false;
         while let Some(tok) = &self.peek {
             match tok {
                 CppTok::C(Tok {
@@ -4198,8 +4217,14 @@ impl<'a> CppParser<'a> {
                 CppTok::C(Tok {
                     kind: TokKind::LBrace,
                     ..
-                })
-                | CppTok::C(Tok {
+                }) => {
+                    if depth == 0 {
+                        body_opened_at_zero = true;
+                    }
+                    depth += 1;
+                    self.bump();
+                },
+                CppTok::C(Tok {
                     kind: TokKind::LParen,
                     ..
                 })
@@ -4224,6 +4249,19 @@ impl<'a> CppParser<'a> {
                         depth -= 1;
                     }
                     self.bump();
+                    if depth == 0 && body_opened_at_zero {
+                        // 成员自己的函数体/花括号初值表闭合 = 声明结束
+                        if matches!(
+                            &self.peek,
+                            Some(CppTok::C(Tok {
+                                kind: TokKind::Semi,
+                                ..
+                            }))
+                        ) {
+                            self.bump();
+                        }
+                        return;
+                    }
                 },
                 _ => {
                     self.bump();
@@ -9850,16 +9888,28 @@ impl<'a> CppParser<'a> {
                 }
             }
         }
-        // M56: 形式 D —— **类外定义的 operator-id 成员**
+        // M56: 形式 D —— **operator-id 成员**, `operator` 关键字之前可以有前缀
         // `T& V<T, N>::operator[] (int)` / `const T& semi_embedded_vec<T, N>::operator[] (int) const`
         // / `int geo::Point::operator<< (int)`.
         // 上面三条形式都要求 `operator` 之前的类型串里**不出现** `::` 或 `<...>`,
         // 而类模板的限定名恰好两者都有, 于是三条形式全部落空, 整条声明掉出
         // 分类器降级成 `CppDecl::Opaque` (实测 libcpp 12/16 TU 的统一首错)。
-        // 只接管 `operator` 前面确实有前缀 (返回类型或嵌套名说明符) 的形态:
-        // 裸 `operator` 开头的那条 (类内定义, 返回类型省略) 由 parse_member_decl
-        // 自己的显式分支分流, 在这里一起认领会打乱既有的分支顺序。
-        matches!(self.operator_fn_kw_index(j), Some(p) if p > j)
+        //
+        // D221: `p == j` (裸 `operator` 起手) 同样必须认领。转换函数的
+        // operator-function-id **就是**这条 simple-declaration 的第一个 token ——
+        // [class.conv.fct]/1 规定转型函数没有书写出来的返回类型, 转换目标是它
+        // 的**算符名** (`operator machine_mode ()`), 而 `explicit operator bool ()`
+        // 这一 C++11 智能布尔惯用法的前缀 `explicit` 已在 is_operator_fn_start
+        // 里被跳过, 同样落到 `p == j`。旧实现在这里要求 `p > j`, 注释的理由是
+        // 「裸 operator 开头的那条由 parse_member_decl 自己的显式分支分流」, 但
+        // 该前提不成立: parse_member_decl 的三条 operator 调用点全部经由本判据,
+        // 没有任何分支认领 `Kw(Operator)` 起始的成员声明, 于是整条落到
+        // `Err(Unsupported("class member"))`, 类体容错再把它**和下一条成员**一起
+        // 吞掉 (实测 GCC `machmode` 的 `operator machine_mode () const {…}` →
+        // 紧随的 `static bool includes_p (…)` 未注册)。词法上能作为成员声明首个
+        // token 的 `operator` 只有 operator-function-id 一种来源 ([over.oper]/1),
+        // 认领它不与 ctor / 成员变量 / 函数指针分支争抢。
+        matches!(self.operator_fn_kw_index(j), Some(p) if p >= j)
     }
 
     /// 是否类型起始 token (C 类型关键字 或 C++ const/volatile).
@@ -10267,6 +10317,12 @@ impl<'a> CppParser<'a> {
         let operator_is_static = class.is_none() && spec_static;
         self.expect_kw(CppKw::Operator)?;
         let op = self.parse_operator_name()?;
+        // D221: 转型函数**没有**书写出来的返回类型 —— 转换目标就是它的返回类型
+        // ([class.conv.fct]/1)。上面 `ret` 的默认是 `Void`, 留着它等于把
+        // `operator machine_mode` 登记成「返回 void」, 那是错码而不是缺特性。
+        if let Operator::CastTo(t) = &op {
+            ret = t.clone();
+        }
         let params = self.parse_param_list()?;
         let is_unary = params.is_empty() || matches!(op, Operator::CastTo(_));
         let _is_const = self.skip_cv_qual();
@@ -10342,8 +10398,56 @@ impl<'a> CppParser<'a> {
         })
     }
 
+    /// D221: `operator` 之后是否跟着一个 **conversion-type-id** ([over.oper]/1,
+    /// [class.conv.fct]/1) —— 转型函数的判据。
+    ///
+    /// 只认「类型起始」这一类 token: 运算符记号 (`+` `<<` `()` `[]` …) 由
+    /// [`Self::parse_operator_name`] 的既有词法表负责, `new` / `delete` 是
+    /// `CppTok::Kw(CppKw::New|Delete)` 而不是类型, 都不从本判据走。
+    /// 标识符一支**不要求**它已是已知类型名: 转型函数的目标类型可以是本 TU 里
+    /// 稍后声明的类 (`operator later_class ()`) 也可以是模板形参 (`operator T ()`),
+    /// 要求「已知」会把合法写法继续留在硬错里; 真不是类型时
+    /// `parse_mangle_type` 自己会报错, 不存在静默通过。
+    fn at_conversion_type_id_start(&self) -> bool {
+        match &self.peek {
+            Some(CppTok::ColonColon(_)) => true,
+            Some(CppTok::C(Tok { kind, .. })) => matches!(
+                kind,
+                TokKind::Ident
+                    | TokKind::KwInt
+                    | TokKind::KwUnsigned
+                    | TokKind::KwSigned
+                    | TokKind::KwChar
+                    | TokKind::KwShort
+                    | TokKind::KwLong
+                    | TokKind::KwFloat
+                    | TokKind::KwDouble
+                    | TokKind::KwVoid
+                    | TokKind::KwBool
+                    | TokKind::KwStruct
+                    | TokKind::KwUnion
+                    | TokKind::KwEnum
+            ),
+            _ => false,
+        }
+    }
+
     /// 解析 operator 后的运算符名 (如 + - * / << >> < > == != () [] -> etc.)
     fn parse_operator_name(&mut self) -> Result<Operator, CppParseError> {
+        // D221: [over.oper]/1 的**第二种** operator-function-id ——
+        // `operator conversion-type-id` (`operator machine_mode () const`)。
+        // 这里过去只认「运算符记号」那一支, 类型起始一路落到函数末尾的
+        // `Err(Unsupported("operator name"))` → 整条声明降级 Opaque →
+        // **类体里排在它后面的所有成员一起消失** (实测 GCC `machmode.h:446`
+        // 的 `ALWAYS_INLINE CONSTEXPR operator machine_mode () const`,
+        // 于是 `static bool includes_p (machine_mode)` 查不到, 是 D220 之后
+        // 25/34 generator TU 的首错)。
+        // 表示法 `Operator::CastTo(MangleType)` 在枚举里**早就有**
+        // (`mangle.rs:982`, Itanium 编码 `cv`), 缺的只是解析器把它产出来。
+        if self.at_conversion_type_id_start() {
+            let ty = self.parse_mangle_type()?;
+            return Ok(Operator::CastTo(ty));
+        }
         // 优先解析多元 (>=2 char)
         let saved = self.peek.clone();
         let t1 = self.bump();
@@ -23774,6 +23878,112 @@ mod tests {
         // 最后一个应为 FreeFn
         assert!(
             matches!(decls.last(), Some(CppDecl::FreeFn { name, .. }) if name == "another_good_fn")
+        );
+    }
+
+    /// D221 判据: 类体内**裸 `operator` 起手**的成员声明是 operator-function-id
+    /// ([over.oper]/1); 转换函数没有书写出来的返回类型 ([class.conv.fct]/1),
+    /// 转型目标即算符名, 必须登记成 `OperatorFn { op: CastTo(T) }` 而不是降级
+    /// Opaque —— 后者会连带吞掉紧随其后的成员 (GCC `scalar_int_mode::includes_p`)。
+    #[test]
+    fn class_body_conversion_operator_is_an_operator_fn() {
+        let src = b"enum machine_mode { VOIDmode, QImode, NUM };\n\
+                    class scalar_int_mode {\n\
+                    public:\n\
+                      operator machine_mode () const { return VOIDmode; }\n\
+                      static bool a (machine_mode);\n\
+                      static bool b (machine_mode);\n\
+                    };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let class = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::Class(c) if c.name == "scalar_int_mode" => Some(c),
+                _ => None,
+            })
+            .expect("class scalar_int_mode");
+        let kinds: Vec<&str> = class
+            .members
+            .iter()
+            .map(|m| match m {
+                CppDecl::OperatorFn { .. } => "OperatorFn",
+                CppDecl::MemberFn { .. } => "MemberFn",
+                CppDecl::Opaque(_) => "Opaque",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["OperatorFn", "MemberFn", "MemberFn"],
+            "转换函数降级或连带丢成员: {:?}",
+            class.members
+        );
+        assert!(
+            matches!(&class.members[0], CppDecl::OperatorFn { op, ret, .. }
+                      if matches!(op, Operator::CastTo(_)) && !matches!(ret, MangleType::Void)),
+            "转型函数应带 CastTo 算符名与真实返回类型: {:?}",
+            class.members[0]
+        );
+    }
+
+    /// D221: `explicit operator bool ()` —— C++11 智能布尔惯用法。前导 `explicit`
+    /// 被分类器跳过后同样落在「`operator` 是声明首 token」这一形态上, 与转换函数
+    /// 同一个根因; libstdc++ 与 GCC 的 `unique_ptr` / `optional` 一类都靠它。
+    #[test]
+    fn class_body_explicit_conversion_operator_is_an_operator_fn() {
+        let src = b"struct ptr {\n\
+                      int v;\n\
+                      explicit operator bool () const { return v != 0; }\n\
+                      int after () { return 1; }\n\
+                    };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let class = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::Class(c) if c.name == "ptr" => Some(c),
+                _ => None,
+            })
+            .expect("class ptr");
+        assert!(
+            !class.members.iter().any(|m| matches!(m, CppDecl::Opaque(_))),
+            "explicit 转换函数被降级: {:?}",
+            class.members
+        );
+        let ops = class
+            .members
+            .iter()
+            .filter(|m| matches!(m, CppDecl::OperatorFn { .. }))
+            .count();
+        assert_eq!(ops, 1, "explicit operator bool 未登记为 OperatorFn");
+    }
+
+    /// D221 判据: 一条**带函数体**的成员声明解析失败时, 恢复边界是它自己的 `}`,
+    /// 不得越过它去消费下一条声明 (`;` 是「无体声明」的终止符, 不是唯一的边界)。
+    #[test]
+    fn member_resync_stops_at_own_function_body() {
+        let src = b"void f() { return 1; } static int b;";
+        let mut p = CppParser::new(src, "test.cpp");
+        p.skip_to_member_end();
+        assert!(
+            matches!(&p.peek, Some(CppTok::Kw(CppKw::Static, _))),
+            "恢复越过了本条声明的 `}}`: {:?}",
+            p.peek
+        );
+    }
+
+    /// D221: 花括号初值表同样是最外层 `{…}`, 其后的 `;` 属于本条声明
+    /// (`struct S { int a[] = {1,2}; ... }` 的形态)。
+    #[test]
+    fn member_resync_consumes_brace_init_terminator() {
+        let src = b"int arr[] = { 1, 2 }; static int b;";
+        let mut p = CppParser::new(src, "test.cpp");
+        p.skip_to_member_end();
+        assert!(
+            matches!(&p.peek, Some(CppTok::Kw(CppKw::Static, _))),
+            "花括号初值表后的 `;` 未被本条声明消费: {:?}",
+            p.peek
         );
     }
 
