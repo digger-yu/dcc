@@ -550,8 +550,28 @@ pub struct TemplateRegistry {
     /// `: false_type` 都不在 `plain_classes` 里 —— 必须有一张别名表把名字还原成
     /// 目标类型后再走同一条常量/成员查找, 否则继承链在这里断掉。
     pub type_aliases: std::collections::HashMap<String, MangleType>,
-    /// D101: **前置声明但尚无定义的类模板**的元信息, 以末段裸名为键.
+    /// **类体内的成员 typedef**: 限定名 `Owner::member` → 目标类型。
     ///
+    /// D235 [difflib]/1 + [temp.arg.type]: typedef 名与它的目标**是同一个类型**,
+    /// 所以「限定名作为一个模板实参出现」时必须按目标类型参与身份判定。这条与
+    /// [`Self::type_aliases`] 分开记账, 因为后者的键是命名空间作用域的别名, 其
+    /// 短名回退口径 (`get(short_name)`) 不适用于「不同包围类里的同名成员」。
+    ///
+    /// 真身是 `gcc/vec.h:448` 的
+    /// ```cpp
+    /// template<typename T, typename A = va_heap,
+    ///          typename L = typename A::default_layout> class vec;
+    /// ```
+    /// `A` 绑到 `va_heap` 后默认实参成了 `va_heap::default_layout`, 而
+    /// `struct va_heap { typedef vl_ptr default_layout; }` (`:286`) 说明它就是
+    /// `vl_ptr`。不查这张表, 使用点 `vec<char*>` 的实参表停在**别名本身**, 于是
+    ///   * 实例键算成 `__dcc_template_vec_p_char_va_heap_va_heap_default_layout`
+    ///     (一个从未被定义的实体) → `base class '…' is incomplete`
+    ///     (实测 generator 16/26 TU 的首错),
+    ///   * 偏特化 `vec<T, va_heap, vl_ptr>` (`:41209` 那一支) 因第三段
+    ///     concrete 名不等而**永不匹配** → 成员退到主模板 (`member not found`)。
+    pub member_typedefs: std::collections::HashMap<String, MangleType>,
+    /// D101: **前置声明但尚无定义的类模板**的元信息, 以末段裸名为键.    ///
     /// `template<typename> class opt_mode;` 这类声明的体是 `Typedef{Class(name),name}`
     /// 自指占位: 既无类体可实例化, 也绝不能登记成别名模板 (否则 `opt_mode<int>`
     /// 会被塌成裸基名). 但使用点 `opt_mode<scalar_mode>` 是**合法的** (typedef
@@ -3158,6 +3178,21 @@ impl TemplateRegistry {
                 .entry(key)
                 .or_insert_with(|| info.clone());
         }
+        // D235: 成员 typedef 按**限定名**记账 (`Owner::member` → 目标)。
+        // 两个键形与 `plain_classes` 同规 (`qualified` 与 `c.name`): 使用点可能写成
+        // 全限定 (`ns::va_heap::default_layout`), 也可能只写包围类的短名
+        // (`va_heap::default_layout`) —— 短名键在跨命名空间同名时会先登记者赢,
+        // 但那两个类是同一个 `Owner::member` 的两种书写, 判据与上面一致。
+        for m in &c.members {
+            if let CppDecl::Typedef { name, target } = m {
+                for key in [
+                    format!("{}::{}", qualified, name),
+                    format!("{}::{}", c.name, name),
+                ] {
+                    self.member_typedefs.entry(key).or_insert_with(|| target.clone());
+                }
+            }
+        }
         for m in &c.members {
             if let CppDecl::Class(inner) = m {
                 self.index_plain_class_rec(&qualified, inner, true);
@@ -3840,6 +3875,22 @@ impl TemplateRegistry {
                 } else {
                     n.as_str()
                 };
+                // D235 [difflib]/1 + [temp.arg.type]: 限定名指向**成员 typedef** 时,
+                // 它指的就是那个目标类型 —— `va_heap::default_layout` 与 `vl_ptr`
+                // 是同一个类型, 不是两个。别名不参与身份判定的后果不是报错而是
+                // **同一个类两份实体**: 使用点 `vec<char*>` 的默认实参代入 `A` 后停在
+                // `va_heap::default_layout`, 实例键按别名算, 而偏特化
+                // `vec<T, va_heap, vl_ptr>` 按目标书写 ⇒ 第三段 concrete 名不等,
+                // 偏特化永不匹配。症状两套: `base class
+                // '__dcc_template_vec_p_char_va_heap_va_heap_default_layout' is
+                // incomplete` (实测 generator 16/26 TU 首错) 与 `member not found`。
+                // 目标自身可能又是别名、又是省略了默认实参的 template-id, 因此
+                // **回到本函数**再折一次 (`depth + 1`, 自指环由 MAX_FOLD_DEPTH 兜住)。
+                if n.contains("::") {
+                    if let Some(target) = self.member_typedefs.get(n).cloned() {
+                        return self.fold_arg(&target, depth + 1);
+                    }
+                }
                 match self.resolve_bare_nttp_name(n) {
                     Some(v) => MangleType::NonType(v),
                     // D204 ([temp.type]/1: 「同一个特化」的判据是**补全后的实参表**, 而一个

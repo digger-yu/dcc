@@ -1442,6 +1442,73 @@ generator 探针 (二进制 md5 前缀 ac6f62dd, JOBS=3, 34 只): 仍 **8 通过
 6 例各自的 `no matching function` (`vec_safe_space` / `maybe_ne` 实参推导) 等。
 (降级在首个硬错即止 —— 任务 #23; 所以清掉一面墙表现为「露出下一面」而非计数上涨。)
 
+## D235 (2026-10-17 05:38–05:52): 成员 typedef 的限定名必须折成**它的目标类型**再算模板身份
+
+D234 之后榜首 16 例:
+
+```
+base class '__dcc_template_vec_p_char_va_heap_va_heap_default_layout' is incomplete
+```
+
+`DCC_NTF_TRACE=1` 一眼定死 (夹具 `/tmp/d233/v1.cpp`, g++ 干净):
+
+```
+[ntf] default_at vec slot=2 bound=[p_char,va_heap] raw=A_default_layout sub=va_heap_default_layout -> folded=va_heap_default_layout (UNCHANGED)
+[ntf] fill_template_id vec written=[p_char] -> normalized=[p_char,va_heap,va_heap_default_layout]
+[ntf] pick_partial vec written=[p_char,va_heap,va_heap_default_layout] -> matched=[p_char,va_heap,va_heap_default_layout]
+[ntf]   partial vec params=[T] patterns=[formal(T),concrete(va_heap),concrete(vl_ptr)]
+```
+
+真源 `fill_template_id` 把**形参名**代入了 (`A` → `va_heap`), 却没有把代入后得到的
+**限定成员 typedef** 还原成它的目标: `gcc/vec.h:286` 的
+`struct va_heap { typedef vl_ptr default_layout; }` 说明 `va_heap::default_layout`
+**就是** `vl_ptr` ([difflib]/1 同义性, [temp.arg.type] 实参身份)。于是
+`vec<char*>` 的第三段停在别名上, 而偏特化按 `vl_ptr` 书写 ⇒ `concrete(vl_ptr)` ≠
+`concrete(va_heap_default_layout)` ⇒ **偏特化永不匹配**, 实例名与实体各成一份:
+一处报 `base class … is incomplete` (16 TU 首错), 一处报 `member not found`
+(`ptr_only` 退到主模板外壳)。
+
+修在三处, 全部落在既有唯一真源上, 没有新增第二条口径:
+
+1. `TemplateRegistry` 新增 `member_typedefs: HashMap<限定名, 目标>`
+   ([src/cpp/template.rs:573](file:///root/dcc/src/cpp/template.rs#L573))。它与
+   `type_aliases` **分开记账**: 后者的键是命名空间作用域别名并带短名回退, 而不同包围类
+   里的同名成员 typedef 是两个不同的名字, 不能共用那条回退。
+2. `index_plain_class_rec` 登记普通类时顺手记下类体内每个 `Typedef`, 键形与
+   `plain_classes` 同规 (全限定 + `Owner::member` 两种), 先登记者赢。
+3. `fold_arg` 的 `Class(n)` 臂: `n` 含 `::` 且命中这张表时**回到本函数**再折目标
+   (`depth+1`, 环由 `MAX_FOLD_DEPTH` 兜)。放在 `fold_arg` 而不是 `default_at`, 是因为
+   折叠是「key / 特化匹配 / 实例命名 / typedef 展开」共用的唯一入口 —— 使用点手写
+   `vec<char*, va_heap, va_heap::default_layout>` 与省略式必须是同一个类。
+
+判据: `cpp::native::tests::d235_member_typedef_default_argument_is_resolved_before_spec_matching`
+(端到端, 改前 `base class … is incomplete`, 改后通过)。
+`[ntf] normalized=[p_char,va_heap,vl_ptr]` 且 `pick_partial` 命中偏特化 —— 这两行是
+本修复的直接证据。
+
+**顺带查清但与本缺陷无关的一条** (实测 `/tmp/d233/v3.cpp`: 默认实参写成裸 `vl_ptr`,
+不含任何 typedef, 因此与 D235 无因果关系, 改前改后同错):
+
+```
+base class '__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_heap_vl_embed' not found
+```
+
+偏特化体里的基类 `vec<T, va_heap, vl_embed>` 被再实例化时, **模板名**用的是那份偏特化
+自己的实例名 (`__dcc_template_vec_…`), 于是前缀叠了两层。这是「实例的基类子句要按
+*原模板* 名重新求实例」这一条独立空缺 (任务 #34)。
+
+度量: 单测 **2259 passed / 2 failed** (基线 2258 + 本次 1 条新判据, 两条失败仍是老的);
+`/tmp/d233/lay1.cpp` 布局差分不变 (`4 8 56 0 4 20 44 52 0`);
+m8a/m8b/m3 夹具不退化。generator 探针 (二进制 ac6f62dd → 本次重建, JOBS=3, 34 只):
+计数仍 **8 通过 / 26 失败** (降级在首个硬错即止), 但
+`base class '… va_heap_default_layout' is incomplete` 的 **16 例全部消失** (归零),
+`member 'iterate' not found` 的 2 例也一并归零; 榜首整合成一族
+**22 例 `no matching function for call to
+'vec_safe_space(r_p_t_vec_p_char_va_heap_vl_embed, uint)'`** (+1 例 `vec<int,…>`) ——
+即 `vec` 的实例身份修对之后, 下一步卡在「`vec_safe_space` 对一个 `vec<char*>` 的
+**基类实例** (`vl_embed`) 做模板实参推导」。这一族与任务 #34 (实例基类子句按
+*原模板* 名重新求实例, 现在叠成 `__dcc_template___dcc_template_…`) 是同一片阵地。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
