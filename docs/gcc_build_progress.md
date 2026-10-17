@@ -1817,6 +1817,50 @@ emit#73 ns=[]     __dcc_template_wi_int_traits_trailing_wide_int_storage  bases=
 本轮未验证到那一步, 已整体回退到 D240 (共享二进制 `990cf69c…` 不变, 工作树
 `src/` 干净), 判据留在任务 #39。
 
+## D242 (2026-10-17 08:18–08:32): 锚点上传的方向错了, 一整片 int_traits 墙随之消失
+
+`emit_order` 的收紧只做**下调** (`eff[n] = min(eff[n], 被依赖者的最小锚点)`)。这一半
+保证「依赖者不会排到被依赖者之后」, 但对**另一半无能为力**: 依赖者自己的锚点比被依赖者
+更早时, 按锚点排序就把派生类放到了基类前面。现场 (D240 扩好的发射序诊断):
+
+```
+[tpl] emit#63 anchor=611 __dcc_template_vec_p_char_va_heap_vl_ptr   bases=[]
+[tpl] emit#64 anchor=602 __dcc_template_auto_vec_p_char_n0          bases=[vec<char*,va_heap>]
+error: base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete
+       (派生类 '__dcc_template_auto_vec_p_char_n0')
+```
+
+[class.derived]/1 要的是「基类在派生类登记处已完整」⇒ 边只能靠
+**依赖者 ≥ 被依赖者** 成立, 于是把上传改成 `max` (后序遍历保证被依赖者已定稿)。
+体内下标同构处理, 但 `usize::MAX` 那枚含义是「这个实例落**顶层**、没有体内下标」,
+不能当成一个很大的体内下标传上来 (加了这条守卫)。
+
+实测 (全量 + 真语料, 不是只看单测):
+
+| 项 | 结果 |
+| --- | --- |
+| 单测 | `2262 passed / 2 failed` (那两条既有失败原样, **零回归**) |
+| 夹具 | `it1`/`it2`/`it4` 全绿; `it5` 端到端仍 `256 1 7 42 4 0` == g++ |
+| generator 探针 | **24 TU 的 int_traits 墙 (`base class '…' not found`) 整族消失**, 排行榜 26 个失败里一条不剩; 首墙换成下面这条新暴露的 |
+
+⇒ 顺带的结论要如实记下: 任务 #39 那条「同一个特化被两种书写实例化成两个实体」**仍在**
+(发射序里两枚同名异写实的实例还在), 但它**不再是拦路的那一条** —— 之前把它当成 18/24 TU
+的首因, 是因为降级在首个硬错就停 (任务 #23), 排序一修, 真正的首墙换成了别的。身份问题
+仍然要修 (两套 ABI/成员表是静默错值的温床), 判据与下一步见 #39。
+
+## 新榜首 (2026-10-17 08:32): 21 TU `auto_vec<char*,0>` 作为基类不完整 (任务 #41)
+
+```
+base class '__dcc_template_auto_vec_p_char_n0' is incomplete
+  (派生类 'auto_string_vec')
+```
+
+来源 `gcc/vec.h:1782` `class auto_string_vec : public auto_vec <char *>` (`N` 省略,
+补成 0)。基类的实例**已存在** (发射序里有 `__dcc_template_auto_vec_p_char_n0`), 但到
+`auto_string_vec` 登记时仍不完整 —— 这是 D239 那一族 (已实例化的基类还差一条边/一次
+完成), 不是 D242 的锚点方向问题。2 个 TU 的另一条
+`invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'` 同源 (任务 #36)。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
