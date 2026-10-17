@@ -424,6 +424,7 @@ fn instantiate_templates_from_decls(
         deps: Vec::new(),
         current_out: None,
         pending: Vec::new(),
+        caps: Vec::new(),
         rewritten: Vec::with_capacity(decls.len()),
         in_template_body: false,
         no_match: None,
@@ -488,22 +489,39 @@ fn instantiate_templates_from_decls(
         // (实测 `genattr.cc` + `DCC_D239_TRACE`), 于是 sema 按序构建派生类时基类还
         // 只有前置符号 ⇒ `base class '…' is incomplete` (generator 21/26 TU 首错)。
         // 名字换算仍走 `instance_class_name` 这一条真源 (与使用点/实例命名同源)。
-        if item.out_index.is_some() {
+        {
+            let mut base_inst_idx: Vec<usize> = Vec::new();
             if let CppDecl::Class(c) = &item.decl {
                 for b in &c.bases {
                     let Some(args) = &b.template_args else { continue };
                     let Some(nm) = r.reg.instance_class_name(&b.name, args) else {
                         continue;
                     };
-                    let idx = r
+                    if let Some(idx) = r
                         .out
                         .iter()
-                        .position(|(_, _, d)| matches!(d, CppDecl::Class(cc) if cc.name == nm));
-                    if let Some(idx) = idx {
-                        if Some(idx) != r.current_out && !r.pending.contains(&idx) {
-                            r.pending.push(idx);
+                        .position(|(_, _, d)| matches!(d, CppDecl::Class(cc) if cc.name == nm))
+                    {
+                        if idx != r.current_out.unwrap_or(usize::MAX) && !base_inst_idx.contains(&idx)
+                        {
+                            base_inst_idx.push(idx);
                         }
                     }
+                }
+            }
+            if item.out_index.is_some() {
+                // D239: 依赖边 (实例派生自实例)。
+                for idx in base_inst_idx {
+                    if !r.pending.contains(&idx) {
+                        r.pending.push(idx);
+                    }
+                }
+            } else {
+                // D244: 原生类派生自某个模板实例时, 那个实例**必须落在这个原生类之前**
+                // —— 它不是实例, 没有 `deps` 可挂, 只能记一条「落位上界」, 由
+                // `finalize_out` 连同它的被依赖者一起上提 (见 `TplResolver::caps`)。
+                for idx in base_inst_idx {
+                    r.caps.push((idx, item.point.top));
                 }
             }
         }
@@ -1050,6 +1068,16 @@ struct TplResolver<'a> {
     current_out: Option<usize>,
     /// M53: 本轮 `current_out` 期间新发现的实例下标暂存
     pending: Vec<usize>,
+    /// D244: 「实例 i 必须落在顶层下标 ≤ cap 的位置」的约束 (i, cap)。
+    ///
+    /// 来源是**原生**(非模板)类声明的基类子句: [class.derived]/1 要求基类在派生类
+    /// 定义处已完整, 而那派生类的下标与模板的「定义锚点 / 首个请求点」无关 ——
+    /// 实测 `gcc/vec.h`: `auto_vec<char*,0>` 的实例按其锚点落在 611, 而消费它的
+    /// `auto_string_vec` 在 593, 于是合并后的声明流里派生类 (637) 排在基类 (655)
+    /// 之前, sema 报 `base class '__dcc_template_auto_vec_p_char_n0' is incomplete`
+    /// (generator 21/34 TU 榜首)。`seen_class` 的短路又把更早那次请求整棵子树跳过,
+    /// 所以实例的落位点根本不知道有这个更早的消费者。
+    caps: Vec<(usize, usize)>,
     /// 改写后的原始顶层声明 (与入参顺序一致)
     rewritten: Vec<CppDecl>,
     /// 待处理声明 (原始 + 新实例化出来的)
@@ -1152,6 +1180,34 @@ impl<'a> TplResolver<'a> {
             }
             if max_local > eff_local[n] {
                 eff_local[n] = max_local;
+            }
+        }
+        // D244: 落位**上界**。原生类派生自模板实例时, 那个实例必须落在该原生类之前
+        // ([class.derived]/1 的完整性要求), 而上界既不是模板的定义锚点也不是首个请求点
+        // —— 实测 `gcc/vec.h` 里 `auto_vec<char*,0>` 按锚点落在 611, 消费它的原生类
+        // `auto_string_vec` 在更前面, 合并后声明流里派生类 (637) 反而先于基类 (655),
+        // 报 `base class '__dcc_template_auto_vec_p_char_n0' is incomplete`
+        // (generator 21/34 TU 榜首)。
+        // 上界要沿依赖边**下传**给被依赖者: 只压派生实例自己会把它自己的基类留在后面,
+        // 等于把同一堵墙挪高一格。`order` 是后序 (被依赖者在前), 逆序扫即为
+        // 「依赖者先定, 被依赖者后收」。
+        let caps = std::mem::take(&mut self.caps);
+        let mut cap: Vec<usize> = vec![usize::MAX; self.out.len()];
+        for (i, c) in caps {
+            if i < cap.len() && c < cap[i] {
+                cap[i] = c;
+            }
+        }
+        for &n in order.iter().rev() {
+            for &c in &self.deps[n] {
+                if cap[n] < cap[c] {
+                    cap[c] = cap[n];
+                }
+            }
+        }
+        for i in 0..eff.len() {
+            if cap[i] < eff[i] {
+                eff[i] = cap[i];
             }
         }
         let mut slots: Vec<Option<(usize, InstPoint, CppDecl)>> = std::mem::take(&mut self.out)
