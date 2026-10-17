@@ -4366,6 +4366,25 @@ fn bind_pack(
 
 // ===== AST 级替换 =====
 
+/// 替换 `new` / `new[]` / placement-`new` 里的类型拼写。
+///
+/// 这三处 AST 字段 (`CppExpr::New.0`、`NewArr.ty`、`PlacementNew.ty`) 的合同是
+/// **C++ 源码拼写**: sema 用 `type_name_to_cxx_type` 把它读回类型 (它认
+/// `char*`、`unsigned char`、类名, 见 sema.rs 的同名函数)。此前这里在替换后
+/// 落回 `type_key` —— 那是 mangle key, 只用于**身份比较**, 不是任何语法:
+/// `T` 实参为 `char*` 时拼写变成 `p_char`, 于是 `unknown type name: p_char`
+/// 把一条合法的 placement new 判成不支持。反过来渲染必须走
+/// [`mangle_type_to_text`] (源码形态), 与字段合同同侧。
+///
+/// 替换本身先把整段拼写当作类型名 (`MangleType::Class`) 交给
+/// [`substitute_type`]: 模板实参代入后若仍是一个名字, 原样返回即可。
+fn substitute_type_spelling(ty: &str, params: &[String], args: &[MangleType]) -> String {
+    match substitute_type(&MangleType::Class(ty.to_string()), params, args) {
+        MangleType::Class(n) => n,
+        other => mangle_type_to_text(&other),
+    }
+}
+
 /// 把类型中的模板形参替换为实参
 pub fn substitute_type(ty: &MangleType, params: &[String], args: &[MangleType]) -> MangleType {
     substitute_type_ex(ty, params, args, false)
@@ -4630,27 +4649,18 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             )
         },
         CppExpr::New(ty, as_) => CppExpr::New(
-            match substitute_type(&MangleType::Class(ty.clone()), params, args) {
-                MangleType::Class(n) => n,
-                other => type_key(&other),
-            },
+            substitute_type_spelling(ty, params, args),
             as_.iter()
                 .map(|a| substitute_expr(a, params, args))
                 .collect(),
         ),
         CppExpr::NewArr { ty, count } => CppExpr::NewArr {
-            ty: match substitute_type(&MangleType::Class(ty.clone()), params, args) {
-                MangleType::Class(n) => n,
-                other => type_key(&other),
-            },
+            ty: substitute_type_spelling(ty, params, args),
             count: Box::new(substitute_expr(count, params, args)),
         },
         CppExpr::PlacementNew { ptr, ty, args: as_ } => CppExpr::PlacementNew {
             ptr: Box::new(substitute_expr(ptr, params, args)),
-            ty: match substitute_type(&MangleType::Class(ty.clone()), params, args) {
-                MangleType::Class(n) => n,
-                other => type_key(&other),
-            },
+            ty: substitute_type_spelling(ty, params, args),
             args: as_
                 .iter()
                 .map(|a| substitute_expr(a, params, args))
