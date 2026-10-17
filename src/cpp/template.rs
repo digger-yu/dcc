@@ -5239,6 +5239,7 @@ pub fn substitute_decl(
             is_static,
             init,
             bit_width,
+            align,
         } => CppDecl::MemberVar {
             ty: substitute_type(ty, params, args),
             name: name.clone(),
@@ -5253,6 +5254,19 @@ pub fn substitute_decl(
             init: init.as_ref().map(|e| substitute_expr(e, params, args)),
             // 位宽不参与类型替换, 但绝不能在这条路上被吞掉 (见 `BitWidth`)。
             bit_width: bit_width.clone(),
+            // D256: `alignas` 的类型实参是**依赖**的 (`alignas (T)`), 与字段类型同步
+            // 代入; 常量实参原样带上。丢掉它 = 实例类的对齐要求凭空消失。
+            align: align
+                .iter()
+                .map(|a| match a {
+                    crate::cpp::parser::AlignSpec::Type(t) => {
+                        crate::cpp::parser::AlignSpec::Type(substitute_type(t, params, args))
+                    },
+                    crate::cpp::parser::AlignSpec::Bytes(n) => {
+                        crate::cpp::parser::AlignSpec::Bytes(*n)
+                    },
+                })
+                .collect(),
         },
         CppDecl::OperatorFn {
             class,
@@ -5695,6 +5709,7 @@ mod tests {
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                     },
                 CppDecl::Ctor {
                     is_inline: false,
@@ -6088,6 +6103,7 @@ mod tests {
                 is_static: true,
                 init: Some(CppExpr::IntLit(7)),
                 bit_width: None,
+                align: Vec::new(),
             }],
         });
         reg.register_partial(
@@ -6558,6 +6574,7 @@ mod g14_tests {
                 is_static: false,
                 init: None,
                 bit_width: None,
+                align: Vec::new(),
             }],
         });
 
@@ -6637,6 +6654,7 @@ mod g14_tests {
             is_static: false,
             init: None,
             bit_width: None,
+            align: Vec::new(),
         }
     }
 
@@ -7243,6 +7261,7 @@ fn substitute_template_refs_in_decl(
                         is_static,
                         init,
                         bit_width,
+                        align,
                     } => CppDecl::MemberVar {
                         ty: substitute_template_refs_in_type(ty, bindings),
                         name: name.clone(),
@@ -7253,6 +7272,18 @@ fn substitute_template_refs_in_decl(
                         init: init.clone(),
                         // 位宽原样透传: 模板模板参数替换只动类型。
                         bit_width: bit_width.clone(),
+                        // D256: `alignas` 的类型实参同属类型位, 一起替换。
+                        align: align
+                            .iter()
+                            .map(|a| match a {
+                                crate::cpp::parser::AlignSpec::Type(t) => {
+                                    crate::cpp::parser::AlignSpec::Type(
+                                        substitute_template_refs_in_type(t, bindings),
+                                    )
+                                },
+                                other => other.clone(),
+                            })
+                            .collect(),
                     },
                     _ => m.clone(),
                 })

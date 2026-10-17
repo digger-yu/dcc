@@ -177,6 +177,7 @@ fn member_var(ty: MangleType, name: &str) -> CppDecl {
         is_static: false,
         init: None,
         bit_width: None,
+        align: Vec::new(),
     }
 }
 /// 协程降级的**合成辅助函数**声明 (step / done / destroy / 路由跳板的原型)。

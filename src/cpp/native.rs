@@ -3690,6 +3690,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_static,
             init,
             bit_width,
+            align,
         } => CppDecl::MemberVar {
             ty: replace_template_type(ty, reg),
             name: name.clone(),
@@ -3701,6 +3702,20 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             // 位宽必须**原样透传**: 这一遍只换类型, 把位域换成普通成员就等于
             // 悄悄改掉了布局 (见 `BitWidth`)。
             bit_width: bit_width.clone(),
+            // D256: `alignas (T)` 里的 `T` 也是类型, 跟着这一遍一起代入; 原样透传
+            // 会把依赖形参带进实例类体, 语义层换算不出类型就只能报一条假错。
+            align: align
+                .iter()
+                .map(|a| match a {
+                    crate::cpp::parser::AlignSpec::Type(t) => {
+                        crate::cpp::parser::AlignSpec::Type(replace_template_type(
+                            &t.clone(),
+                            reg,
+                        ))
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
         },
         CppDecl::MemberFn {
             class,
@@ -3922,6 +3937,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_static,
             init,
             bit_width,
+            align,
         } => CppDecl::MemberVar {
             ty: b(ty),
             name: name.clone(),
@@ -3932,6 +3948,17 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             init: init.clone(),
             // 同上: 类型替换一遍**不得**丢位宽, 否则布局层看到的位域变成整字节成员。
             bit_width: bit_width.clone(),
+            // D256: `alignas (T)` 的依赖实参在这里换成具体类型 (`gcc/vec.h:655` 的
+            // `alignas (T)` 代入 `char *`), 语义层才问得出对齐。
+            align: align
+                .iter()
+                .map(|a| match a {
+                    crate::cpp::parser::AlignSpec::Type(t) => {
+                        crate::cpp::parser::AlignSpec::Type(b(t))
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
         },
         CppDecl::GlobalVar {
             ty,
@@ -4838,6 +4865,9 @@ pub(crate) fn build_class_abis(
         // 与 `fields` 同序同长的位域表 ([class.bit]): 布局层的位域位置按**位置**索引,
         // 因为匿名位域 (`int : 3;`, parser 给 `__bf_pad_N` 占位名) 一个类里可出现多次。
         let mut field_bits: Vec<Option<crate::cpp::abi_layout::BitFieldMeta>> = Vec::new();
+        // D256: 与 `fields` 同序的 `alignas` 要求表 ([dcl.attr.alignment]), 同样按
+        // 位置索引 —— 一次遍历同时构造, 不会与字段表错开下标。
+        let mut field_aligns: Vec<Vec<crate::cpp::abi_layout::AlignReq>> = Vec::new();
         for s2 in symbols {
             if s2.owner == Some(sym.id)
                 && matches!(s2.kind, CxxSymbolKind::Field | CxxSymbolKind::Variable)
@@ -4854,6 +4884,7 @@ pub(crate) fn build_class_abis(
             {
                 fields.push((s2.name.clone(), s2.ty.clone()));
                 field_bits.push(sema.bitfield_of(s2.id));
+                field_aligns.push(sema.declared_aligns_of(s2.id));
             }
         }
         let bases = class_bases.get(&cid).cloned().unwrap_or_default();
@@ -4884,6 +4915,7 @@ pub(crate) fn build_class_abis(
         // 这类与 sema 协商的内部标识。
         calc.register_class_mangle_name(cid, sema.qualified_class_name(cid));
         calc.set_class_field_bits(cid, field_bits);
+        calc.set_class_field_aligns(cid, field_aligns);
     }
 
     // 第二遍: 注册方法 (需要 class 已经注册好; 现在补充 has_virtual / method 列表)
