@@ -1149,38 +1149,131 @@ impl TemplateRegistry {
     ///   (`std::print` 的多个重载都来自 `std`) -> 归一到 `前缀::短名`;
     /// - 前缀不止一个 (`ns_a::vector` 与 `ns_b::vector`) 时**不猜**: 短名使用点
     ///   本来就不明确, 误归一会把两个不相关模板合并成一个候选集。
+    ///
+    /// D268 [basic.link]/2-3 + [temp.spec]/4: 一条模板**声明**在一个命名空间作用域
+    /// 里只引入一个实体, 它的名字是「声明命名空间链 + 名字」; 使用点的书写形态
+    /// (`int_traits<T>` / `wi::int_traits<T>`) 只是同实体的两种**_LOOKUP_**, 不参与
+    /// 身份。归一的唯一真值因此是**声明侧**记录的命名空间链, 而不是使用点那条串。
+    /// 前缀集合的来源必须是**全部四张声明表**, 少一张就漏:
+    ///   * `templates` —— 有体的主模板 (`register_with_prefix` 已按限定名登记);
+    ///   * `fwd_class_templates` —— **只有前置声明**的主模板: parser 把它编成自指
+    ///     `Typedef` 占位 (D101), 从不 `register`, 于是 `gcc/wide-int.h:427` 的
+    ///     `template <typename T> struct int_traits;` 这一族在旧版里对归一**完全
+    ///     不可见** —— 实测 (D268) `templates=["wi::uses"]` 而使用点写 `int_traits`
+    ///     与 `wi::int_traits`: 两侧都自匹配不了、短名侧又拿不到前缀, 于是
+    ///     `__dcc_template_int_traits_int` 与 `__dcc_template_wi_int_traits_int`
+    ///     两枚实体各自出生, 派生类按其中一枚命名、基类子句按另一枚命名 →
+    ///     `base class '__dcc_template_int_traits_wide_int_storage' not found`
+    ///     (generator 18/34 TU 的首错);
+    ///   * `partials` / `full_specs` —— 偏特化与显式特化的声明点也携带命名空间链
+    ///     (真源里主模板常常只有前置声明, 唯一体就写在这两张表里, 见
+    ///     `gcc/poly-int.h:65` 的 `poly_coeff_traits`)。
+    ///
+    /// 刻意不覆盖的两类 (都是「宁可维持旧行为, 也不静默合并」):
+    ///   * **不跨命名空间合并**: 只有当声明侧前缀集合恰好等于一枚**非空**前缀时,
+    ///     裸名使用点才归一到它。`a::T` 与 `b::T` 同现 (或全局 `T` 与 `a::T` 同现)
+    ///     时前缀集合 size>1, 裸名保持原样、限定名各自自匹配 —— 两条声明身份仍是
+    ///     两个实体 (`native.rs` 的
+    ///     `d268_same_short_name_in_two_namespaces_stays_two_entities` 守这一条)。
+    ///   * **不改写带前缀的使用点**: `want` 非空时只承认它自己就是那条声明前缀,
+    ///     绝不把 `a::T` 挪到 `b::T` (与旧版 `[only]` 分支同判据)。
     pub fn canonical_name(&self, name: &str) -> String {
         if self.templates.iter().any(|t| t.name == name) {
             return name.to_string();
         }
         let short = short_name(name);
-        let mut prefixes: Vec<&str> = Vec::new();
-        for t in &self.templates {
-            if short_name(&t.name) != short {
-                continue;
-            }
-            if let Some(pos) = t.name.rfind("::") {
-                let p = &t.name[..pos];
-                if !prefixes.contains(&p) {
-                    prefixes.push(p);
-                }
-            }
-        }
+        let prefixes = self.declared_prefixes_of(short);
         match prefixes.as_slice() {
+            // 声明侧恰好一枚**非空**前缀: 裸名使用点归一到它; 带前缀的使用点必须
+            // 自己就是那条声明前缀 (`a::print` 不能归到 `std::print`)。
             [only] => {
-                // 使用点自己带了前缀时必须是同一个前缀 (`a::print` 不能归到 `std::print`)
                 let want = name
                     .strip_suffix(short)
                     .unwrap_or("")
                     .trim_end_matches("::");
-                if want.is_empty() || want == *only {
+                if want.is_empty() && !only.is_empty() {
+                    format!("{only}::{short}")
+                } else if want.is_empty() {
+                    // 声明侧唯一前缀就是全局 —— 使用点写的也就是这个裸名。
+                    name.to_string()
+                } else if want == *only {
                     format!("{only}::{short}")
                 } else {
                     name.to_string()
                 }
             },
+            // 空集合 (本 TU 内该短名没有任何声明侧记录) 与 size>1 (跨命名空间歧义)
+            // 都不猜: 原样返回, 与 D268 之前逐字一致。
             _ => name.to_string(),
         }
+    }
+
+    /// D268: 短名 `short` 在本 TU 内的**声明侧命名空间前缀集合** (`""` = 全局)。
+    ///
+    /// 只做「收集 + 去重」, 不含任何选择判断 —— 判据留在 [`Self::canonical_name`]
+    /// 一处, 免得两条通道各持半套规则 (D268 的教训正是规则散落在书写形态上)。
+    /// 顺序稳定性: 按 `templates → partials → full_specs → fwd_class_templates`
+    /// 首次出现的顺序去重, 使同一输入永远得到同一集合 (归一是单调函数, 实例名与
+    /// 缓存 key 都依赖它, 不能随迭代顺序漂移)。
+    fn declared_prefixes_of(&self, short: &str) -> Vec<&str> {
+        // 1. 先收齐**声明侧**的登记名 (三张表里的模板名), 再统一取前缀 —— 前缀取法
+        //    只有一处 (`::` 左侧, 裸名记 `""` = 全局), 不会三张表各有一套口径。
+        let mut names: Vec<&str> = Vec::new();
+        for t in &self.templates {
+            if short_name(&t.name) == short {
+                names.push(&t.name);
+            }
+        }
+        for p in &self.partials {
+            if short_name(&p.name) == short {
+                names.push(&p.name);
+            }
+        }
+        for f in &self.full_specs {
+            if short_name(&f.name) == short {
+                names.push(&f.name);
+            }
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for n in names {
+            let pre = match n.rfind("::") {
+                Some(pos) => &n[..pos],
+                None => "",
+            };
+            if !out.contains(&pre) {
+                out.push(pre);
+            }
+        }
+        // 2. 只有前置声明的主模板 (`fwd_class_templates`, D101) 从不进上面三张表,
+        //    它的命名空间链单独记在 `prefixes` 里 —— D268 的实测缺口正在这:
+        //    `gcc/wide-int.h:427` 的 `template <typename T> struct int_traits;`。
+        if let Some(fwd) = self.fwd_class_templates.get(short) {
+            for p in &fwd.prefixes {
+                let ps: &str = p.as_str();
+                if !out.contains(&ps) {
+                    out.push(ps);
+                }
+            }
+        }
+        out
+    }
+
+    /// D268: `(声明身份, 折叠后实参)` → **实例类名**, 与缓存里有没有这条实例无关。
+    ///
+    /// 存在的理由: 实例名此前有两条独立算路 —— 命中缓存时取
+    /// [`Self::instance_class_name`] (经注册表规范名), 没命中时调用方就地用
+    /// `instantiated_class_name(使用点书写的名字, 实参)` 现算。后者**不经规范名**,
+    /// 于是同一特化在基类子句里 (`int_traits<char>`) 与在引用点里
+    /// (`wi::int_traits<char>`) 会算出两个名字, 「同源」只剩巧合。本函数把这条
+    /// 兜底也收进注册表这一条真源: 规范名 + [`Self::fold_args`] 之后才拼实例名,
+    /// 与 `instantiate_class` 落地实例名用的完全是同一条命名规则。
+    ///
+    /// 不覆盖: 默认实参补齐 (那是 `instance_class_name` 命中缓存那一侧的事; 这里
+    /// 只在**缓存里没有**该实例时被调用, 补齐与否都不改变「两条通道同名」这一目的)。
+    pub fn declared_instance_name(&self, name: &str, args: &[MangleType]) -> String {
+        let canon = self.canonical_name(name);
+        let folded = self.fold_args(args);
+        instantiated_class_name(&canon, &folded)
     }
 
     /// 注册偏特化
@@ -5482,6 +5575,65 @@ mod tests {
             name: name.to_string(),
             args: args.to_vec(),
         }
+    }
+
+    /// D268: 实例身份 = (声明命名空间链 + 模板名, 规范实参), 与使用点书写无关。
+    ///
+    /// 这一条把归一的两个方向都在**注册表层**钉死 (端到端的两枚 `d268_*` 用例见
+    /// `native.rs`): 归一的输入是声明侧记录, 不是使用点那条串。
+    /// 关键现场是「主模板**只有前置声明**」—— parser 把它编成自指 `Typedef` 占位
+    /// (D101), 从不进 `templates`, 所以旧版 `canonical_name` 短名通道拿不到任何前缀,
+    /// `int_traits<int>` 与 `wi::int_traits<int>` 各成一枚实体 (`gcc/wide-int.h:427`
+    /// 正是这一形, 实测 generator 18/34 TU 首错 `base class '…' not found`)。
+    /// 前缀集合的来源见 [`TemplateRegistry::declared_prefixes_of`]。
+    #[test]
+    fn d268_canonical_name_is_the_declaration_identity() {
+        // 方向一: 裸名与限定名归一到同一条声明身份 (主模板只有前置声明)。
+        let mut reg = TemplateRegistry::default();
+        reg.fwd_class_templates
+            .entry("int_traits".to_string())
+            .or_default()
+            .note("wi", 1, 1, Vec::new());
+        assert_eq!(reg.canonical_name("int_traits"), "wi::int_traits");
+        assert_eq!(reg.canonical_name("wi::int_traits"), "wi::int_traits");
+        // 实例名同源于此: 基类子句那一路 (`declared_instance_name`) 与引用点那一路
+        // 必须一字不差, 否则派生实例的基类名指向一枚从未发射的类。
+        let args = [MangleType::Int];
+        assert_eq!(
+            reg.declared_instance_name("int_traits", &args),
+            reg.declared_instance_name("wi::int_traits", &args)
+        );
+        assert_eq!(
+            reg.declared_instance_name("int_traits", &args),
+            "__dcc_template_wi_int_traits_int"
+        );
+
+        // 方向二: 同名模板分属两个命名空间时**绝不合并** ([basic.link]/4)。
+        // 前缀集合此时有两票, 裸名使用点本身就不明确, 维持原样 (不猜);
+        // 两条限定名各自仍是独立身份, 实例名也各带自己的命名空间段。
+        let mut two = TemplateRegistry::default();
+        for ns in ["a", "b"] {
+            two.fwd_class_templates
+                .entry("it".to_string())
+                .or_default()
+                .note(ns, 1, 1, Vec::new());
+        }
+        assert_eq!(two.canonical_name("it"), "it", "歧义时不得挑任何一个命名空间");
+        assert_eq!(two.canonical_name("a::it"), "a::it");
+        assert_eq!(two.canonical_name("b::it"), "b::it");
+        assert_ne!(
+            two.declared_instance_name("a::it", &args),
+            two.declared_instance_name("b::it", &args),
+            "两个命名空间的同名特化必须是两个类型实体"
+        );
+
+        // 全局声明 (唯一前缀是空串) 不被凭空加前缀: 归一只补「声明侧确有命名空间」的情况。
+        let mut glob = TemplateRegistry::default();
+        glob.fwd_class_templates
+            .entry("box".to_string())
+            .or_default()
+            .note("", 1, 1, Vec::new());
+        assert_eq!(glob.canonical_name("box"), "box");
     }
 
     #[test]

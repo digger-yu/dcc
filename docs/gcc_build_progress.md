@@ -2538,3 +2538,58 @@ generator 34 只 TU 里那 18 枚的语句墙消失, 榜首下沉为
 明明叠着三四层墙, 探针一次只看得见最上面那层)。
 测试 `d267_operator_id_as_call_callee_uses_the_declaration_spelling` 钉「不降级」与
 「被调名 = 声明侧公式」。套件 **2273 passed / 2 既有失败**, 零回归。
+
+## D268 (2026-10-17): 一条特化只有**一个实体** —— 实例身份来自声明侧, 与使用点书写无关
+
+D267 之后榜首是 `base class '__dcc_template_int_traits_wide_int_storage' not found
+(派生类 '__dcc_template_wi_int_traits_trailing_wide_int_storage')` **18/34**, 源头
+`gcc/wide-int.h:1744-1746`:
+
+```cpp
+namespace wi { template <> struct int_traits <trailing_wide_int_storage>
+                 : public int_traits <wide_int_storage> {}; }
+```
+
+最小复现 `/tmp/d268/a5.cpp` (g++ 编过且值 7, dcc 硬错)。`DCC_TPL_DEBUG=1` 直接看见分裂:
+同一个特化发出了**两枚**类 —— `__dcc_template_int_traits_int` (裸名引用) 与
+`__dcc_template_wi_int_traits_int` (限定名引用)。派生实例按其中一枚命名, 基类子句按
+另一枚命名 ⇒ 「基类没找到」。这是台账 #39 从「隐患」升级成「堵路的墙」的那一条。
+
+根因在**声明侧对归一不可见**: `canonical_name` 的短名通道只从 `templates` 表取命名
+空间前缀, 而 `gcc/wide-int.h:427` 的主模板**只有前置声明** —— parser 把它编成自指
+`Typedef` 占位 (D101), 从不 `register`, 于是前缀集合为空, 裸名与限定名谁也不归一到谁,
+各成一枚实体。
+
+改法 (三层, 判据只有一份):
+1. `TemplateRegistry::declared_prefixes_of`: 前缀集合的来源是**全部四张声明表**
+   (`templates` / `partials` / `full_specs` / `fwd_class_templates`, 后者把命名空间链
+   单独记在 `prefixes`)。顺序固定, 归一是单调函数 —— 实例名与缓存 key 都吃它, 不能随
+   迭代顺序漂移。
+2. `canonical_name` 只在「声明侧恰好一枚**非空**前缀」时把裸名归一到它; 两票 (a::T 与
+   b::T 同名) **不猜**, 原样返回。带前缀的使用点只承认自己那条前缀, 绝不把 `a::T` 挪到
+   `b::T`。全局声明 (唯一前缀是空串) 也不会被凭空加前缀。
+   `d268_same_short_name_in_two_namespaces_stays_two_entities` 钉住不合并这一侧 ——
+   合并就是静默把两个类型当一个用。
+3. `TemplateRegistry::declared_instance_name`: 实例名的**第二条算路**收进同一条真源。
+   此前命中缓存走注册表规范名、没命中就走 `instantiated_class_name(使用点书写名, 实参)`
+   现算 —— 后者不经规范名, 「同源」只剩巧合。基类子句与引用点现在用同一个函数。
+   另外 `register_full` / `register_partial` 改为按 `declared_template_name` 一条声明
+   记一条实体 (原来一条声明按书写形态记多条), sema 的基类解析补上类型位置早就有的
+   唯一性门控回退 (`resolve_unique_class_by_name`)。
+
+实测 (全部在主工作区自建自跑, 不是转述): `git apply` 后 `cargo build --release` 干净;
+`/tmp/d268/a1·a4·a5` 编过, a5 **链接运行 = 7 = g++**, 且 `emit#` 里 int_traits 实例
+**只剩一枚** (计数 1); generator 34 只 TU 的 `int_traits_wide_int_storage not found`
+**18 → 0**, 通过数 7/34 与失败集合不变 (首错遮蔽 #23); 榜首下沉为
+`unsupported opaque declaration: <>` **18 枚** —— 新缺陷: `template <> inline bool
+is_a_helper <expr_kind *>::test (...)` 这类**「类模板成员的显式特化」定义**
+(`gcc/gimple.h:966` 起一族) 被 parser 降级成 Opaque, 复现 `/tmp/d268/e1.cpp`
+(pristine HEAD 二进制同样拒, 即不是本站引入)。套件 **2276 passed / 2 既有失败**。
+
+**未覆盖 / 待验 (如实登记)**:
+- 实例类名现在带上声明命名空间段 ⇒ 命名空间作用域模板实例的**内部符号名变了**。同 TU
+  自洽已验, **跨 TU 与 g++ 的符号一致性未测** —— 这一条必须在下一次真实链接 (zlib /
+  fixincludes, 台账 #17) 时复核, 否则「声明一致」只会表现为链接期 duplicate/undefined。
+  既有的 `d204_bare_and_qualified_…` 用例期望值也因此改写 (`ns___dcc_template_ns_tr_…`)。
+- 实例类沉在命名空间体内、外层按裸名查它仍要靠这条唯一性回退 —— 落位/查找层的结构
+  错配 (b) 还在, 本站没有假装解决。

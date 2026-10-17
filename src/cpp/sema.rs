@@ -4971,7 +4971,63 @@ impl Sema {
                 return Ok(id);
             }
         }
+        // D268 (2): 类模板**实例**的全局按名兜底, 与类型位置早已有的
+        // `resolve_class_symbol` 同构, 只是基类子句这一路一直没接上。
+        //
+        // 成因 (实测 `/tmp/d268/a5.cpp`, 真源 `gcc/wide-int.h:1744`): native Step 0
+        // 把「使用点在命名空间体内」的实例**下沉**进那个命名空间 (`merge_instantiated`,
+        // D243 为了让 `T items[N];` 这类按值成员拿到完整性)。于是显式特化
+        // `wi::int_traits<int>` 的实例类落在 `namespace wi { … }` 体内, 而在**全局**
+        // 实例化的派生类 (`template <typename T> struct uses_qualified : public
+        // wi::int_traits<T> {}`) 的基类子句里写的是展平后的实例名 `__dcc_template_…`
+        // —— 一个不带 `::` 的名字。`lookup_unqualified` 沿使用点的词法链向外走
+        // ([basic.lookup.unqual]/1) 永远走不进 `namespace wi`, 因此在 D268 之前
+        // 只有两种结局: 命名空间内自派的特化链 (a1.cpp) 侥幸通过, 一旦派生实例落在
+        // 命名空间外就 `base class '…' not found` (a2/a5/c2 三份夹具同一形态)。
+        //
+        // 为什么这里可以按名兜底而**不会**合并两个不同的类: 实例类名是
+        // `instantiated_class_name(声明规范名, 实参)` 的产物, 命名空间链已经编码进
+        // 名字本身 (`__dcc_template_wi_int_traits_int`), 不同命名空间的同名模板得到
+        // 不同名字。守卫仍保留「候选必须唯一」: `a::T<int>` 与 `b::T<int>` 若因任何
+        // 原因撞出两枚同名类符号, 那是重复登记的缺陷, 静默挑第一枚会把今天的硬错
+        // 变成明天的静默错布局 —— 宁可继续报 `not found` (D238 的同名候选清单由
+        // `parse_base_specs` 那条 `same_named_class_report` 负责), 也不猜。
+        if let Some(id) = self.resolve_unique_class_by_name(name) {
+            return Ok(id);
+        }
         Err(format!("base class '{name}' not found"))
+    }
+
+    /// D268 (2): 全局按名找类, **仅当命中唯一**时返回。
+    ///
+    /// 与 `resolve_class_symbol` 的差别只在歧义处理: 后者取第一枚 (类型位置的既有
+    /// 口径, 改动它会牵动所有已通过的 TU), 这里要求唯一, 多枚时交由调用方报
+    /// 「基类找不到」—— 保持硬错, 不猜。
+    ///
+    /// 「唯一」按**完整定义**计数: `register_classes_deep` 会先给每个类名登记一枚
+    /// 前向壳、随后才补完整体 (D243 的 `[同名类符号 N 枚]` 就是这种现场), 只数符号
+    /// 枚数会把「一壳一体」误判成歧义。判据: 完整候选恰一枚 → 用它; 一枚完整都没有
+    /// 且全部候选恰一枚 → 用它 (让调用方的 `is_class_complete` 去报 `incomplete`,
+    /// 语义不变); 其余一律 None (歧义)。
+    fn resolve_unique_class_by_name(&self, name: &str) -> Option<ClassId> {
+        let cands: Vec<ClassId> = self
+            .symbols
+            .iter()
+            .filter(|s| s.name == name && matches!(s.kind, CxxSymbolKind::Class))
+            .map(|s| ClassId(s.id.0))
+            .collect();
+        let complete: Vec<ClassId> = cands
+            .iter()
+            .copied()
+            .filter(|id| self.is_class_complete(*id))
+            .collect();
+        if complete.len() == 1 {
+            return complete.into_iter().next();
+        }
+        if complete.is_empty() && cands.len() == 1 {
+            return cands.into_iter().next();
+        }
+        None
     }
 
     /// 符号 → 类 id。类符号直接命中；别名符号沿 alias 链展开
@@ -18226,10 +18282,15 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             }\n\
             int main () { ns::X x {7}; return ns::tr<ns::X>::f (x); }\n";
         let inline_names = native_fn_names_of_src(inline_src).expect("同形状就地定义必须为绿");
+        // D268 之后实例类前缀带**声明命名空间** (`__dcc_template_ns_tr_…`), 因为
+        // 身份是「声明命名空间链 + 模板名 + 规范实参」而不是使用点书写 (见
+        // `TemplateRegistry::canonical_name`)。本用例的判据从来不是那个字面前缀,
+        // 而是「两种书写落在同一枚实例类上」, 所以这里按 `_tr_` 定位实例段,
+        // 另用一条断言把「前缀必须带声明命名空间 ns」这条新契约钉住。
         let prefix_of = |names: &[String]| -> String {
             names
                 .iter()
-                .find(|n| n.contains("__dcc_template_tr_"))
+                .find(|n| n.contains("__dcc_template_") && n.contains("_tr_"))
                 .and_then(|n| n.split("__f").next().map(|s| s.to_string()))
                 .unwrap_or_default()
         };
@@ -18237,6 +18298,10 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         assert!(
             !a.is_empty() && a == b,
             "类外定义与就地定义必须是同一个实例类 (前缀 {a:?} vs {b:?})"
+        );
+        assert!(
+            a.contains("__dcc_template_ns_tr_"),
+            "D268: 实例名必须以**声明命名空间** (`ns`) 打头, 而不是使用点书写形态; 实得 {a:?}"
         );
     }
 
