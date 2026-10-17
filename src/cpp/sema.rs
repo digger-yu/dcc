@@ -3916,6 +3916,24 @@ impl Sema {
     /// auto declarator 类型, 返回指针层数 `Some(k)` (k >= 1)。裸 `Auto` (k=0) 由
     /// `LocalVar` 的专用臂处理, 本谓词对它返回 `None`; 叶子非 Auto、或含指针以外的
     /// 修饰 (Reference/Array/Function…) 也返回 `None`。
+    /// D216: 块作用域 `extern` 声明与外层实体的**类型一致性**判据 ([basic.link]/4)。
+    ///
+    /// 数组只比**元素类型**, 不比边界: `CxxType::Array(elem, Option<usize>)` 的
+    /// 边界本就是 `None`-可知的 ([dcl.array]/2 允许 `extern int a[];` 之后再给
+    /// 边界), 而文件作用域与块作用域两条书写路径对 `NUM_MACHINE_MODES` 这类
+    /// 依赖边界的折叠时点也不同 —— 比边界只会造出假诊断, 不是实体身份的一部分。
+    ///
+    /// 这不是「放松检查」: 元素类型 (含 `Class` 身份、指针层、函数签名) 全都要
+    /// 相等, 而那才是 redeclare 一个**别的**对象会碰到的那位。
+    fn extern_entity_ty_matches(entity: &CxxType, written: &CxxType) -> bool {
+        match (entity, written) {
+            (CxxType::Array(a, _), CxxType::Array(b, _)) => {
+                Self::extern_entity_ty_matches(a, b)
+            },
+            _ => entity == written,
+        }
+    }
+
     fn auto_leaf_ptr_depth(ty: &MangleType) -> Option<usize> {
         let mut depth = 0usize;
         let mut cur = ty;
@@ -7402,6 +7420,102 @@ impl Sema {
                     Some(tmp_decl) => self.add_stmt(HirStmtKind::Compound(vec![tmp_decl, decl_stmt])),
                     None => decl_stmt,
                 })
+            },
+            CppStmt::ExternDecl(inner) => {
+                // D216: 块作用域 `extern` 声明。语义 ([dcl.stor.spec]/6 +
+                // [basic.scope.pdecl] + [basic.link]/4) 与普通局部声明**相反**:
+                // 它不在块作用域引入实体, 名字指向命名空间作用域的同一对象,
+                // 因此既没有栈槽、没有构造、也没有析构 —— 本臂一条 HIR 声明语句
+                // 也不产出。
+                //
+                // 为什么不能像 `StaticLocal` 那样「建个全局符号再改名」: 那样
+                // `extern T a;` 会变成**定义** (静态存储期 + 可能的 guard),
+                // 而这里的对象归另一个 TU 所有。
+                //
+                // 触发源: `build/gcc/insn-modes-inline.h:18` 在函数体内重声明
+                // `extern poly_uint16 mode_size[NUM_MACHINE_MODES];`, 该 inline
+                // 函数经 `machmode.h` 展开进几乎每一个 gcc TU。
+                //
+                // 声明符可能有多个 (`extern int a, b;`), 用与 `LocalVarList`
+                // 同一真源的归约关系 [`CppStmt::as_local_var_stmts`] 逐个处理。
+                let items: Vec<(String, MangleType, bool)> = match inner.as_ref() {
+                    CppStmt::LocalVarList { .. } => inner
+                        .as_local_var_stmts()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|s| match s {
+                            CppStmt::LocalVar {
+                                ty, name, init, ..
+                            }
+                            | CppStmt::StaticLocal {
+                                ty, name, init, ..
+                            } => Some((name, ty, init.is_some())),
+                            _ => None,
+                        })
+                        .collect(),
+                    CppStmt::LocalVar {
+                        ty, name, init, ..
+                    }
+                    | CppStmt::StaticLocal {
+                        ty, name, init, ..
+                    } => vec![(name.clone(), ty.clone(), init.is_some())],
+                    other => {
+                        return Err(format!(
+                            "block-scope extern: unsupported declaration form {other:?}"
+                        ))
+                    },
+                };
+                for (name, mty, has_init) in &items {
+                    // `extern int x = 5;` 在块作用域里是**定义** ([dcl.stor.spec]/6),
+                    // 需要走全局定义路径。这里不假装成功: 宁可在名字上硬错, 也不
+                    // 静默丢掉初始化式 (那会产出一个未定义符号 + 错值)。
+                    if *has_init {
+                        return Err(format!(
+                            "block-scope extern declaration of '{name}' has an initializer ([dcl.stor.spec]/6 defines the entity; not modeled)"
+                        ));
+                    }
+                    let want = self.convert_type(mty)?;
+                    let found = self.lookup_unqualified(name);
+                    if found.is_empty() {
+                        // [basic.scope.pdecl]: 外层还没有这个实体, 由**本条声明**
+                        // 在命名空间作用域声明它 (声明, 不是定义: 无 init 的全局
+                        // Variable 符号即 extern 对象)。
+                        let saved_scope = self.current_scope;
+                        self.current_scope = self.global_scope;
+                        self.add_symbol(
+                            name.clone(),
+                            CxxSymbolKind::Variable,
+                            want,
+                            Access::Public,
+                        );
+                        self.current_scope = saved_scope;
+                        continue;
+                    }
+                    // [basic.link]/4: 同一实体的再次声明必须同类型。数组的**边界**
+                    // 在这里不参与比较 —— 块作用域与文件作用域两条书写路径对
+                    // 依赖边界 (`NUM_MACHINE_MODES` 这类) 的折叠时点不同, 比它只会
+                    // 造出假诊断; 元素/函数类型才是实体的身份。
+                    let same = found.iter().any(|sid| {
+                        self.get_symbol(*sid)
+                            .map(|sym| Self::extern_entity_ty_matches(&sym.ty, &want))
+                            .unwrap_or(false)
+                    });
+                    if !same {
+                        let got = found
+                            .first()
+                            .and_then(|sid| self.get_symbol(*sid))
+                            .map(|sym| sym.ty.clone())
+                            .unwrap_or(CxxType::Void);
+                        return Err(format!(
+                            "block-scope extern declaration of '{name}' redeclares an entity of a different type: outer is '{}', here '{}'",
+                            self.type_display(&got),
+                            self.type_display(&want)
+                        ));
+                    }
+                }
+                // 没有任何块作用域实体要建 —— 空 Compound 就是「本条语句不产出代码」
+                // (lower_ir 里就地依次降级, 不开新作用域)。
+                Ok(self.add_stmt(HirStmtKind::Compound(Vec::new())))
             },
             CppStmt::LocalVarList { .. } => {
                 // 一条声明里的多个 init-declarator (`int a = 0, *p, q[2];`):
@@ -15420,6 +15534,69 @@ enum EC : u64 { C0, C1 };
         let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
         let mut sema = Sema::new();
         sema.build_hir_from_decls(&decls).map(|_| ())
+    }
+
+    /// D216 正向: **块作用域 `extern` 声明**不在块作用域引入实体。
+    ///
+    /// 触发源是 GCC `build/gcc/insn-modes-inline.h:18` —— 函数体内
+    /// `extern poly_uint16 mode_size[NUM_MACHINE_MODES];`, 该 inline 函数经
+    /// `machmode.h` 展开进几乎每一个 cc1plus / generator TU; 修复前整条语句在
+    /// `is_local_var_decl_start` 判假、落进表达式路径, 连同**下一条**语句一起
+    /// 降级 `OpaqueStmt`, 是 25/34 generator TU 的首错 ( cleared 于二进制
+    /// be30f8f8, 实测排行从 `mode_size` 换成下一条墙)。
+    ///
+    /// 判据不止「编得过」: [dcl.stor.spec]/6 说它指向外层同一对象, 所以函数体里
+    /// **一条声明语句都不许产出** —— 产出了就是给一个属于别的 TU 的对象在栈上
+    /// 分配存储 (那种代码编得过、运行期错)。
+    #[test]
+    fn block_scope_extern_decl_does_not_introduce_entity() {
+        let src = "int g = 5;\n\
+                   int arr[4] = { 1, 2, 3, 4 };\n\
+                   int poke () { extern int g; g = 7; extern int arr[4]; return arr[2] + g; }";
+        let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p
+            .parse_top_level()
+            .expect("块作用域 extern 声明必须 parse 成功 ([dcl.stor.spec]/1)");
+        let mut sema = Sema::new();
+        sema.build_hir_from_decls(&decls)
+            .expect("块作用域 extern 声明必须编过");
+        // [dcl.stor.spec]/6 的可检验形式: 全符号表里 `g` 与 `arr` **各只有一个实体**。
+        // 若本实现把块作用域的再声明当局部声明, 就会出现第二个同名符号 (外加一个
+        // 栈槽), 而那是「编得过、运行期错」的形状。
+        for name in ["g", "arr"] {
+            let n = sema.symbols.iter().filter(|s| s.name == name).count();
+            assert_eq!(n, 1, "'{name}' 必须只有一个实体, 实得 {n} 个 (块作用域 extern 不得引入新实体)");
+        }
+        let n_decl = sema
+            .hir
+            .stmts
+            .iter()
+            .filter(|s| matches!(s.kind, HirStmtKind::Decl { .. }))
+            .count();
+        assert_eq!(n_decl, 0, "函数体里的两条 extern 不得产出声明语句");
+    }
+
+    /// D216 反向护栏 (红线一): 再次声明必须**同类型** ([basic.link]/4)。
+    /// 旧路径根本不建模这条语句 (整条降级 Opaque), 所以这不是放宽既有检查,
+    /// 而是新能力必须自带的硬错 —— 否则「换个类型再声明」会被静默当成同实体。
+    #[test]
+    fn block_scope_extern_with_different_type_is_rejected() {
+        let src = "long g;\nint f () { extern int g; return (int) g; }";
+        let err = hir_of_src(src).expect_err("块作用域 extern 换类型必须报错");
+        assert!(
+            err.contains("redeclares an entity of a different type"),
+            "实得: {err}"
+        );
+    }
+
+    /// D216 反向护栏 (红线二): `extern int x = 5;` 在块作用域是**定义**。
+    /// 本实现不走全局定义路径, 必须在名字上硬错, 绝不静默丢掉初始化式 ——
+    /// 那是「编得过、语义错」的那一类。
+    #[test]
+    fn block_scope_extern_with_initializer_is_not_silently_dropped() {
+        let src = "int f () { extern int x = 5; return x; }";
+        let err = hir_of_src(src).expect_err("块作用域 extern 定义必须硬错, 不许静默降级");
+        assert!(err.contains("has an initializer"), "实得: {err}");
     }
 
     /// 回归 (semantic_enum_type_traits_runtime / cpp98_iterator_traits):

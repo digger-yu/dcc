@@ -1057,6 +1057,8 @@ fn stmt_kind(s: &CppStmt) -> &'static str {
         CppStmt::ThisMember(..) => "this-> member",
         CppStmt::LocalVar { .. } => "local variable",
         CppStmt::StaticLocal { .. } => "static local",
+        // D216: 块作用域 extern 声明的诊断短名 (与 `static local` 同一档)。
+        CppStmt::ExternDecl(_) => "block-scope extern declaration",
         CppStmt::LocalVarList { .. } => "local variable list",
         CppStmt::Try { .. } => "try",
         CppStmt::Throw(_) => "throw",

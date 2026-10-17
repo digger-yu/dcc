@@ -732,6 +732,46 @@ pub fn type_key(ty: &MangleType) -> String {
             }
             s
         },
+        // D215: 成员指针**类型** key。三段 (所指类 / 所指签名 / 函数 cv) 全进 key:
+        // `int (A::*)()` 与 `int (A::*)() const`、`int (A::*)()` 与 `int (B::*)()`
+        // 是两个不同类型 ([dcl.mptr]/3), 塌成同一个实例键就是静默错值。
+        MangleType::MemberPointer {
+            class,
+            pointee,
+            fn_cv,
+        } => {
+            format!(
+                "mp_{}{}_{}",
+                fn_cv.sig_suffix(),
+                type_key(class),
+                type_key(pointee)
+            )
+        },
+        // D215: 成员指针**实参** `&C::m` 的 key。身份是「哪个类的哪个成员」——
+        // 成员名必进 key (否则 `&A::f` 与 `&A::g` 同一个实例); 已解析的签名**也**
+        // 进 key, 用来区分重载成员 (`&A::f(int)` vs `&A::f(char*)`)。签名尚未解析
+        // (依赖上下文 `&T::f`) 时以 `u` 结尾, 与「已解析但无参」的可辨。
+        MangleType::MemberPtrConst {
+            class,
+            member,
+            pointee,
+            fn_cv,
+        } => {
+            let mut s = format!(
+                "mpc_{}{}_{}",
+                fn_cv.sig_suffix(),
+                type_key(class),
+                member.replace("::", "_")
+            );
+            match pointee {
+                Some(p) => {
+                    s.push('_');
+                    s.push_str(&type_key(p));
+                },
+                None => s.push_str("_u"),
+            }
+            s
+        },
         MangleType::NonType(v) => format!("n{}", v),
         // [temp.dep.constexpr]: 未折叠的依赖非类型子式。操作数名进入 key,
         // 保证 `!is_pointer<T*>::value` 与 `is_pointer<T*>::value` 不是同一个实例。
@@ -7281,6 +7321,68 @@ pub fn mangle_type_to_text(ty: &MangleType) -> String {
             s
         },
         MangleType::Ellipsis => "...".into(),
+        // D215: 成员指针的**源码形态** (诊断与 typedef 名用)。写成 C++ 合法的
+        // `D C::*` / `R (C::*)(A...) cv`, 与解析器接受的写法同形 —— 反过来
+        // (`C::*D`) 会把一段真实源码渲染成读不懂的文本。
+        MangleType::MemberPointer {
+            class,
+            pointee,
+            fn_cv,
+        } => {
+            let cv = match (fn_cv.is_const, fn_cv.is_volatile) {
+                (true, true) => " const volatile",
+                (true, false) => " const",
+                (false, true) => " volatile",
+                (false, false) => "",
+            };
+            match &**pointee {
+                MangleType::Function { ret, params } => {
+                    let mut s = mangle_type_to_text(ret);
+                    s.push_str(" (");
+                    s.push_str(&mangle_type_to_text(class));
+                    s.push_str("::*)(");
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        s.push_str(&mangle_type_to_text(p));
+                    }
+                    s.push(')');
+                    s.push_str(cv);
+                    s
+                },
+                other => {
+                    let mut s = mangle_type_to_text(other);
+                    s.push(' ');
+                    s.push_str(&mangle_type_to_text(class));
+                    s.push_str("::*");
+                    s
+                },
+            }
+        },
+        MangleType::MemberPtrConst {
+            class,
+            member,
+            pointee,
+            ..
+        } => {
+            // `&C::m`; 签名已知时带上参数表, 让重载成员在文本里也可辨
+            // (文本渲染进诊断与符号别名, 不该把两个 `f` 写成同一个)。
+            let sig = match pointee.as_deref() {
+                Some(MangleType::Function { params, .. }) if !params.is_empty() => {
+                    let mut s = String::new();
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        s.push_str(&mangle_type_to_text(p));
+                    }
+                    format!("({})", s)
+                },
+                _ => String::new(),
+            };
+            format!("&{}::{}{}", mangle_type_to_text(class), member, sig)
+        },
         MangleType::Auto => "auto".into(),
         MangleType::DecltypeAuto => "decltype(auto)".into(),
         MangleType::NonType(n) => n.to_string(),

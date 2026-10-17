@@ -1074,6 +1074,12 @@ pub fn mangle_to_c(ty: &MangleType) -> String {
         // G11: Template template param placeholder - encode as template name
         MangleType::TemplateParam(sym) => format!("tt_{}", sym.0),
         MangleType::VariadicPack(_) => "/*G12 variadic_pack_placeholder*/".into(),
+        // 成员指针在 C 降级路径里**没有**表示法 —— `int (A::*)()` 不是 C 类型,
+        // 近似成 `int*` 会产出「编得过、语义错」的代码。沿用上面 VariadicPack
+        // 的约定: 留注释形态的毒标记, 让下游编译失败可见。
+        MangleType::MemberPointer { .. } | MangleType::MemberPtrConst { .. } => {
+            "/*D215 member pointer: no C lowering*/".into()
+        },
     }
 }
 
@@ -1116,6 +1122,39 @@ fn template_arg_to_c(ty: &MangleType) -> String {
         MangleType::Function { ret, params } => {
             let mut s = format!("fn_{}", template_arg_to_c(ret));
             for p in params {
+                s.push('_');
+                s.push_str(&template_arg_to_c(p));
+            }
+            s
+        },
+        // D215: 成员指针的**标识符片段** (与 `template::type_key` 同一口径:
+        // 所指类、所指签名、函数 cv 三者都进名字, 少一个就是两个不同类型塔成
+        // 同一个 C 标识符的静默碰撞)。
+        MangleType::MemberPointer {
+            class,
+            pointee,
+            fn_cv,
+        } => {
+            format!(
+                "mp_{}{}_{}",
+                fn_cv.sig_suffix(),
+                template_arg_to_c(class),
+                template_arg_to_c(pointee)
+            )
+        },
+        MangleType::MemberPtrConst {
+            class,
+            member,
+            pointee,
+            fn_cv,
+        } => {
+            let mut s = format!(
+                "mpc_{}{}_{}",
+                fn_cv.sig_suffix(),
+                template_arg_to_c(class),
+                member.replace("::", "_")
+            );
+            if let Some(p) = pointee {
                 s.push('_');
                 s.push_str(&template_arg_to_c(p));
             }
@@ -5093,6 +5132,14 @@ impl Lower {
                         self.out.push_str(&format!("    {}(&{});\n", m, name));
                     }
                 }
+            },
+            // D216: 块作用域 `extern` 声明在 C 降级路径里**不产出**。
+            // 它是「指向外层实体的再声明」, 而本路径没有实体表: 按 `LocalVar`
+            // 打印会把它变成**定义** (`T a[N];` 分配栈槽), 语义与 [dcl.stor.spec]/6
+            // 正好相反 —— 那是静默错码。留一行注释让降级可见。
+            CppStmt::ExternDecl(_) => {
+                self.out
+                    .push_str("/*D216 block-scope extern: not emitted by C lowering*/\n");
             },
             CppStmt::StaticLocal {
                 ty,
