@@ -2794,3 +2794,29 @@ D270 一站的教训, 记下来免得再被误判成回归:
 本来就是两条不同的规则 (后者才需要 `template<>`), 所以判据应当是**成员是不是成员模板** ——
 它直接对应合法性, 而不是对应某一种书写。注意这条路的未知数: 实例类的成员表里到底有没有
 `test` 这一枚成员模板 (台账 #44「把类外成员模板定义并回宿主成员表」仍未完成), 下站先查这个。
+
+## D273 未成立 (已回滚, 记录查证结果, 不留死代码)
+
+按上一站定下的判据实现了「成员是不是成员模板」这道闸 (`out_of_line_member_template_class`:
+前缀末段是 template-id ⇒ `written_spec_args` 换实参 ⇒ `template_instance_class_symbols_at`
+找**已实例化**的那枚类 ⇒ 在 `inst_cache` 里按类名取它的 AST 成员表, 要求存在
+`CppDecl::Template { decl: MemberFn { name == m } }`), 编译干净, 但**实测为零进展**:
+
+- `/tmp/d269/f1.cpp` 与 `/tmp/d268/e1.cpp` 仍停在 `out-of-line member 'test': unknown class …`;
+- `genattr.cc` 首错不变;
+- `cargo test --release cpp::` = 986 passed / 1 failed, 与基线逐字相同,
+  两条 D204 契约 (`..._stays_error`) 仍 ok —— 即这道闸**既没修坏东西, 也没走到**。
+
+闸没有命中, 只剩两个候选断点 (下站按这个顺序查, 别再从头猜):
+1. **符号侧**: `template_instance_class_symbols_at(&[], "is_a_helper", args)` 给空。D269 的
+   `emit#` 已证明 `__dcc_template_is_a_helper_p_der_s` 这枚类**被发出来了**, 所以这里更可能
+   是「发出的实例类落在哪个作用域 / 按什么名字可查」(D268 之后实例名带声明命名空间段,
+   台账 #12/#37 那条「落位与查找层错配」还没修完)。
+2. **成员表侧**: 实例类体里那条 `template <typename U> static inline bool test (U *p);`
+   在单态化后**不再是** `CppDecl::Template { decl: MemberFn }` 形状 (D11 把成员定义并回类体、
+   `substitute_decl` 代入形参、成员模板也可能被展平掉)。这条一旦成立, 判据就要问
+   「主模板声明里 `m` 是不是模板」而不是问实例类体。
+
+**先做一个只读实验再动代码**: 拿 f1.cpp 打印 `inst_cache` 里 `__dcc_template_is_a_helper_p_der_s`
+的 `members` 列表 (每条的判别式与名字), 一次就能分辨是 1 还是 2。实现存档:
+`/tmp/d273_gate_attempt.patch` (回滚前的 sema.rs)。
