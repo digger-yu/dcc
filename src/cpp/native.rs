@@ -6838,6 +6838,25 @@ scalar_int_mode f (machine_mode m) { return my_dyn_cast<scalar_int_mode> (m); }
         native_hir_of_src(src).expect("限定嵌套 enum 必须能作函数式转换的目标类型");
     }
 
+    /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的
+    /// `struct stringop_algs { const struct stringop_strategy {…} size [4]; }` ——
+    /// 内联聚合定义作成员声明的类型主体, 声明符带数组层。旧 parser 只吃第一个名字,
+    /// 整条降级 Opaque; 修好后必须能降级并且**布局与 g++ 一致** (手工差分
+    /// `/tmp/d233/lay1.cpp`: g++ 与 dcc 同为 `4 8 56 0 4 20 44 52 0`)。
+    #[test]
+    fn d234_inline_aggregate_array_member_lowers() {
+        let src = "\
+struct stringop_algs {
+  const int unknown_size;
+  const struct stringop_strategy {
+    int max;
+  } size[4];
+};
+int probe (stringop_algs *p, int i) { return p->size[i].max; }
+";
+        native_hir_of_src(src).expect("内联聚合 + 数组声明符的成员必须能降级");
+    }
+
     /// D233 [dcl.typedef]/1: 「`typedef X X;` 是空声明」的判据是**作用域同一性**,
     /// 不是拼写相同。`typedef mode_traits<scalar_mode>::from_int from_int;` 的链解析
     /// 结果按 D212/D232 的登记约定就是键 `Class("from_int")` —— 与别名同名, 旧判据

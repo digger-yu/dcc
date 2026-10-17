@@ -7339,13 +7339,34 @@ impl<'a> CppParser<'a> {
     /// 定义 + 尾随裸实例名时, 额外发一个类型为该聚合 tag 的 `GlobalVar`,
     /// 与类内成员位 (D20/D21) 同构。匿名 + 实例由 `parse_aggr_decl_impl`
     /// 直接返回 `AnonAggr` (sema 拆成合成类 + 变量), 无需在此重复登记。
+    ///
+    /// D234 [dcl.meaning]/1: 定义之后的那一段是 **init-declarator-list**, 不是一个
+    /// 裸名字 —— `struct i {…} gv[4], gs;` / `struct s {…} v = {…};` 都是合法声明,
+    /// 但旧实现只吃第一个 Ident, 于是 `[4], gs;` 整段留给顶层容错降级成
+    /// `unsupported opaque declaration: 4];` (GCC `optabs-tree.h` 的
+    /// `} size [4];` 与 generator 14/26 TU 首错同源)。现在只要名字后面**还有**
+    /// 声明符语法 (`[`/`,`/`=`/`{`), 就把这条声明交回全局变量的唯一真源
+    /// [`Self::finish_global_var`] —— 数组层、逗号续列、聚合初值都在它那一条规则里,
+    /// 不在此处再写第二份。
     fn emit_top_aggr(&mut self, is_union: bool) -> Result<Vec<CppDecl>, CppParseError> {
         let (classdecl, tag, inst) = self.parse_aggr_decl_impl(is_union, true, None)?;
         let mut out = vec![classdecl];
         if let (Some(tagname), Some(inst_name)) = (tag, inst) {
             let kw = if is_union { "union" } else { "struct" };
+            let ty = MangleType::Class(format!("{} {}", kw, tagname));
+            let more_declarators = matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LBracket | TokKind::Comma | TokKind::Assign | TokKind::LBrace,
+                    ..
+                }))
+            );
+            if more_declarators {
+                out.extend(self.finish_global_var(ty, inst_name, GlobalVarQuals::default())?);
+                return Ok(out);
+            }
             out.push(CppDecl::GlobalVar {
-                ty: MangleType::Class(format!("{} {}", kw, tagname)),
+                ty,
                 name: inst_name,
                 init: None,
                 is_static: false,
@@ -7770,13 +7791,17 @@ impl<'a> CppParser<'a> {
                         ..
                     }))
                 );
-                // D20: `union Tag { ... } val;` / `struct Tag { ... } obj;` ——
-                // **具 tag** 的内联定义后面还跟一个成员声明符。匿名定义
-                // (`union { .. } temp;`) 由 `parse_aggr_decl` → AnonAggr 一体发射,
-                // 但具 tag 时 `parse_aggr_decl` 只发类定义、丢弃尾随实例名 (D18
-                // 遗留)。这里直取 `parse_aggr_decl_impl` 的第三返回值 (尾随实例名),
-                // 据此额外发一个类型为该聚合 tag 的成员变量 —— libcpp
-                // `cpp_token { union cpp_token_u {..} val; }` 的 `token->val.str.len`。
+                // D20/D234: `union Tag { ... } val;` / `struct Tag { ... } obj[4];`
+                // —— **具 tag** 的内联定义后面跟的是 init-declarator-list
+                // ([dcl.meaning]/1)。旧这里另开一条支路, 只吃 `}` 后第一个裸 Ident
+                // (D18 遗留), 于是数组层/逗号续列被留给成员容错, 整条降级
+                // `unsupported opaque declaration: 4];` —— GCC `gcc/optabs-tree.h` 的
+                // `struct stringop_algs { const struct stringop_strategy {..} size [4]; }`
+                // 正是这一形态 (实测 generator 14/26 TU 的首错)。现在整条声明交回
+                // 成员变量的唯一真源 [`Self::parse_member_var`]: 它认得这个内联定义,
+                // 并把声明符列表 (含 `[N]`、`,`、NSDMI、位域) 按同一规则折进 AST。
+                // 匿名定义 (`union { .. } temp;`) 仍由 `parse_aggr_decl` → AnonAggr
+                // 一体发射, 不经这条路。
                 if matches!(
                     self.peek_token_at(1),
                     Some(CppTok::C(Tok {
@@ -7784,22 +7809,7 @@ impl<'a> CppParser<'a> {
                         ..
                     }))
                 ) {
-                    let (classdecl, tag, inst) = self.parse_aggr_decl_impl(is_u, true, None)?;
-                    let mut out = vec![classdecl];
-                    if let (Some(tagname), Some(inst_name)) = (tag, inst) {
-                        let kw = if is_u { "union" } else { "struct" };
-                        out.push(CppDecl::MemberVar {
-                            ty: MangleType::Class(format!("{} {}", kw, tagname)),
-                            name: inst_name,
-                            is_mutable: false,
-                            is_volatile: false,
-                            is_const: false,
-                            is_static: false,
-                            init: None,
-                            bit_width: None,
-                        });
-                    }
-                    return Ok(out);
+                    return self.parse_member_var();
                 }
                 return Ok(vec![self.parse_aggr_decl(is_u)?]);
             }
@@ -11010,7 +11020,62 @@ impl<'a> CppParser<'a> {
             }
             self.bump();
         }
-        let ty = self.parse_mangle_type()?;
+        // D234 [dcl.meaning]/1: decl-specifier-seq 的类型主体**可以就是**一个内联
+        // 聚合定义, 定义之后才是 init-declarator-list ——
+        // ```cpp
+        // struct stringop_algs { const struct stringop_strategy {…} size [4]; };
+        // ```
+        // (GCC `gcc/optabs-tree.h`)。旧实现把这一形态单点在 `parse_member_decl` 里
+        // 「只吃 `}` 后的第一个裸 Ident」, 于是 `[4]` 数组层与逗号续列留给成员容错,
+        // 整条降级 `unsupported opaque declaration: 4];` (实测 generator 14/26 TU
+        // 的首错)。这里收下定义、拿它的 tag 名作类型, 声明符列表仍走**同一条**既有
+        // 真源 (下面的循环); 类定义随成员一起返回, 且排在前面 (它必须先于引用它的
+        // 字段被 sema 登记)。
+        let mut prepended: Vec<CppDecl> = Vec::new();
+        let ty = if self.at_inline_aggr_def() {
+            let is_u = matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::KwUnion,
+                    ..
+                }))
+            );
+            // consume_inst=false: 实例名归下面的声明符循环管。
+            let (def, tag, _inst) = self.parse_aggr_decl_impl(is_u, false, None)?;
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident | TokKind::Star,
+                    ..
+                }))
+            ) {
+                // 纯定义 `struct T {…};` —— 没有声明符, 只发类。
+                return Ok(vec![def]);
+            }
+            let mut ty = match (tag, &def) {
+                (Some(t), _) => MangleType::Class(format!(
+                    "{} {}",
+                    if is_u { "union" } else { "struct" },
+                    t
+                )),
+                (None, CppDecl::Class(c)) => MangleType::Class(c.name.clone()),
+                _ => return Ok(vec![def]),
+            };
+            while matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Star,
+                    ..
+                }))
+            ) {
+                self.bump();
+                ty = MangleType::ptr(Box::new(ty));
+            }
+            prepended.push(def);
+            ty
+        } else {
+            self.parse_mangle_type()?
+        };
         // M30.2: 无名位域 `int :32;` (结构体 padding, glibc __fd_set) —— 它**参与
         // 布局** (占 N 位 padding), 所以必须作为成员进入符号表; 但匿名成员在同一个
         // 类里可以出现多次, 旧实现给它们同名 `_`, 于是 `ClassAbi::flatten_fields`
@@ -11179,19 +11244,17 @@ impl<'a> CppParser<'a> {
         ) {
             self.bump();
         }
-        Ok(declarators
-            .into_iter()
-            .map(|d| CppDecl::MemberVar {
-                ty: d.full_ty(&spec),
-                name: d.name.clone(),
-                is_mutable,
-                is_volatile: spec.is_volatile,
-                is_const: spec.is_const,
-                is_static: spec.is_static,
-                init: d.init,
-                bit_width: d.bit_width,
-            })
-            .collect())
+        prepended.extend(declarators.into_iter().map(|d| CppDecl::MemberVar {
+            ty: d.full_ty(&spec),
+            name: d.name.clone(),
+            is_mutable,
+            is_volatile: spec.is_volatile,
+            is_const: spec.is_const,
+            is_static: spec.is_static,
+            init: d.init,
+            bit_width: d.bit_width,
+        }));
+        Ok(prepended)
     }
 
     /// 解析并**折叠**位域宽度 (调用点已吃掉 `:`)。
@@ -14318,6 +14381,24 @@ impl<'a> CppParser<'a> {
             ) {
                 self.bump();
                 declarator.init = Some(self.parse_expr()?);
+            }
+            // D234 [dcl.init]/16: 名字后**直接**跟 braced-init-list 也是初始化
+            // (`T v{…};` 与 `T v = {…};` 同义), 但这里过去只认 `=`, 于是
+            // `vnull vNULL {};` / `outer g {};` 这类声明在名字之后撞上 `{`, 既不是
+            // `[` 也不是 `,`/`;`, 整条降级 `unsupported opaque declaration:  g{};`
+            // (实测 generator 5/26 TU 的首错)。初始化式仍用**同一个**真源
+            // [`Self::parse_init_list`] —— 全局/局部/成员三处的花括号初值都是它。
+            // 只有还没有 `= init` 时才走这一支: 名字后紧跟 `{` 不可能是函数体
+            // (函数体的 `(` 在更早的位置), 也不会与聚合的 `{` 混淆 (类型主体已在
+            // 上游消费)。
+            if declarator.init.is_none() && matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LBrace,
+                    ..
+                }))
+            ) {
+                declarator.init = Some(self.parse_init_list()?);
             }
             // M54: 最外层边界省略 (`char s[] = "abc";`) 由初始化式长度推出
             // [dcl.init]: 字符串推 N+1 (含 `\0`), 列表推元素个数。
@@ -23924,6 +24005,115 @@ mod tests {
                       if matches!(op, Operator::CastTo(_)) && !matches!(ret, MangleType::Void)),
             "转型函数应带 CastTo 算符名与真实返回类型: {:?}",
             class.members[0]
+        );
+    }
+
+    /// D234 [dcl.meaning]/1 + [dcl.array]/2: 「内联聚合定义 + 声明符」的声明符那一段
+    /// 是 **init-declarator-list**, 不是一个裸名字。旧实现 (D18 遗留) 在类体支里只吃
+    /// `}` 后第一个 Ident, 于是数组层与逗号续列被留给成员容错, 整条降级
+    /// `unsupported opaque declaration: 4];` —— GCC `gcc/optabs-tree.h` 的
+    /// `struct stringop_algs { const struct stringop_strategy {..} size [4]; }` 正是
+    /// 这一形态 (实测 generator 14/26 TU 首错)。
+    #[test]
+    fn d234_inline_aggregate_member_keeps_array_and_comma_declarators() {
+        let src = b"struct outer {\n\
+                    const int unknown_size;\n\
+                    struct nested { int a; } size[4];\n\
+                    struct pair { int p; int q; } two[3], three;\n\
+                    int tail;\n\
+                    };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let class = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::Class(c) if c.name == "outer" => Some(c),
+                _ => None,
+            })
+            .expect("class outer");
+        assert!(
+            !class.members.iter().any(|m| matches!(m, CppDecl::Opaque(_))),
+            "内联聚合 + 数组/逗号声明符被降级成 Opaque: {:?}",
+            class.members
+        );
+        let fields: Vec<(String, Option<usize>)> = class
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                CppDecl::MemberVar { ty, name, .. } => Some((
+                    name.clone(),
+                    match ty {
+                        MangleType::Array(_, n) => Some(*n),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("unknown_size".to_string(), None),
+                ("size".to_string(), Some(4)),
+                ("two".to_string(), Some(3)),
+                ("three".to_string(), None),
+                ("tail".to_string(), None),
+            ],
+            "数组层或逗号 declarator 丢失: {:?}",
+            fields
+        );
+        // 内联定义本身就是**成员类型名** ([dcl.typedef]/1), 必须与字段并列在类体里。
+        let nested: Vec<&str> = class
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                CppDecl::Class(c) => Some(c.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nested, vec!["nested", "pair"], "内联聚合定义没进类体: {:?}", class.members);
+    }
+
+    /// D234 的全局位: 同一形态在 namespace 作用域 (`struct i {…} gv[4], gs;`) 过去
+    /// 只发 `gv` 且把 `[4], gs;` 留给顶层容错 (牙: 把 `emit_top_aggr` 的
+    /// `more_declarators` 判据退回 `false` 即翻红)。
+    #[test]
+    fn d234_inline_aggregate_at_global_scope_expands_whole_declarator_list() {
+        let src = b"struct gi { int x; } gv[4], gs;\n\
+                    struct bi { int y; } bobj{};\n";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        assert!(
+            !decls.iter().any(|d| matches!(d, CppDecl::Opaque(_))),
+            "声明符列表被降级成 Opaque: {:?}",
+            decls
+        );
+        let vars: Vec<(String, Option<usize>, bool)> = decls
+            .iter()
+            .filter_map(|d| match d {
+                CppDecl::GlobalVar { ty, name, init, .. } => Some((
+                    name.clone(),
+                    match ty {
+                        MangleType::Array(_, n) => Some(*n),
+                        _ => None,
+                    },
+                    init.is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vars,
+            vec![
+                ("gv".to_string(), Some(4), false),
+                ("gs".to_string(), None, false),
+                // D234 [dcl.init]/16: 名字后直接跟 braced-init-list 也是初始化
+                // (`T v{…};` 与 `T v = {…};` 同义) —— GCC 的 `vNULL {}` 一族
+                // (实测 generator 5/26 TU 首错)。
+                ("bobj".to_string(), None, true),
+            ],
+            "全局位丢了数组层/逗号 declarator 或花括号初值: {:?}",
+            vars
         );
     }
 
