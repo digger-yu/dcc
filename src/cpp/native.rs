@@ -473,6 +473,7 @@ fn instantiate_templates_from_decls(
         }
         .into(),
     };
+    let dbg_tpl_refs = std::env::var("DCC_TPL_DEBUG").is_ok();
     while let Some(mut item) = r.queue.pop_front() {
         r.in_template_body = item.in_template_body;
         // M53: 处理某实例期间新发现的实例都**被它依赖** (调用方 → 被调方),
@@ -493,6 +494,19 @@ fn instantiate_templates_from_decls(
         };
         collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
         let refs = std::mem::take(&mut sink.items);
+        // #43 的判据: 「落位边缺失」的唯一上游就是「这一项**收集到几条**类引用」。
+        // 函数模板实例的体是 `v->space (n)` 时, 引用要从形参表 (`enter_fn_scope`) 里
+        // 拿到 `v` 的类型才生得了 —— 先确认这一项到底进没进 FreeFn 臂、进了几条。
+        if dbg_tpl_refs {
+            let (k, nm) = decl_kind_name(&item.decl);
+            eprintln!(
+                "[tpl] refs item#{} {} {} n={}",
+                item.out_index.map(|v| v.to_string()).unwrap_or_else(|| "src".to_string()),
+                k,
+                nm,
+                refs.len()
+            );
+        }
         for (name, args, point) in refs {
             r.point = point;
             r.instantiate_class_ref(&name, &args);
