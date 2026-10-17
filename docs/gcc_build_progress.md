@@ -1373,6 +1373,75 @@ which it is declared` (实测 `/tmp/d233/q1.cpp`)。所以把守卫改成
   5 × `unsupported opaque declaration:  vnull vNULL{ };`、1 × `maybe_ne(…)`、
   1 × `fscanf` 逗号表达式 OpaqueStmt。
 
+## D234 (2026-10-17 05:00–05:25): 内联聚合定义之后是 **init-declarator-list**, 不是一个裸名字
+
+D233 之后 generator 榜首换成 14 例
+`unsupported opaque declaration: 4];`。用 `DCC_PARSE_TRACE` 直接钉到源位置
+(`genmddump` 的展平流 34893:10), 真身是 `gcc/optabs-tree.h` 的
+
+```cpp
+struct stringop_algs {
+  const enum stringop_alg unknown_size;
+  const struct stringop_strategy { constexpr stringop_strategy (...) : … {} …; } size [4];
+};
+```
+
+先用 g++ 干净的夹具把范围量出来 (`/tmp/d233/h*.cpp`, `g*.cpp`) —— 墙比「数组层」宽得多:
+
+| 形态 | g++ | dcc (改前) |
+| --- | --- | --- |
+| `struct i {…} gs;` (全局, 标量) | 干净 | 通过 |
+| `struct i {…} gv[4];` (全局 + 数组) | 干净 | **Opaque `4];`** |
+| `struct i {…} a, b;` (全局 + 逗号续列) | 干净 | **Opaque ` b;`** |
+| `struct inner {…} size;` (类内 + `const`) | 干净 | **Opaque `;`** |
+| `struct inner {…} size [4];` (类内 + 数组) | 干净 | **Opaque `4];`** |
+| `struct i {…} v{};` (全局 + 花括号初值) | 干净 | **Opaque `{};`** |
+
+三条各自独立、又都指向**同一个缺失概念**: 「聚合定义后面那一段是声明符列表」。
+落点 (全部复用既有真源, 没有新写第二份声明符语法):
+
+1. [src/cpp/parser.rs:14082](file:///root/dcc/src/cpp/parser.rs#L14082)
+   `parse_global_var_decl` 的 D32 支早就把内联定义后的列表交给
+   `finish_global_var`; 顶层分流入口
+   [`emit_top_aggr`](file:///root/dcc/src/cpp/parser.rs#L7351) 却没有 (它只取
+   `parse_aggr_decl_impl` 的第三返回值 = 一个裸 Ident)。现在名字后面若还有
+   `[`/`,`/`=`/`{`, 整条交回 `finish_global_var`。
+2. [src/cpp/parser.rs:11003](file:///root/dcc/src/cpp/parser.rs#L11003)
+   `parse_member_var` 的类型主体现在认内联聚合定义 (含 `*` 层), 类定义与字段
+   **并列返回** 且排在前面; 没有声明符时 (`struct T {…};`) 只发类。`parse_member_decl`
+   里 D18/D20 那条「只吃第一个名字」的支路删除, 交回这一真源。
+3. [src/cpp/sema.rs:11131](file:///root/dcc/src/cpp/sema.rs#L11131) 新增
+   `collect_byval_class_names`: 第 0 遍「被按值引用的嵌套类要前置构建」必须**穿过数组层**
+   ([dcl.array]/2 数组只有元素类型完整时才完整), 否则字段类型 `Array(Class("nested"),4)`
+   的 `nested` 不被 hoist, 报 `invalid use of incomplete type 'nested'` —— 这是修完
+   parser 之后立刻露出的第二层, 属同一语义 (D20 的判据写窄了)。
+4. `finish_global_var` 的 declarator 现在接受名字后**直接**跟 braced-init-list
+   ([dcl.init]/16, `T v{…};` 与 `T v = {…};` 同义) —— 这就是 5 例
+   `unsupported opaque declaration:  vnull vNULL{ };`。仍复用 `parse_init_list`。
+
+**语义判据 (不只是「能编过」)**: `/tmp/d233/lay1.cpp` 同时打印
+`sizeof(nested)/sizeof(outer)/sizeof(pair)` 与每个字段的**实际偏移**再加一次下标求值,
+g++ 与 dcc (dcc 出 .o + 宿主链) 逐字节一致:
+
+```
+gcc = 4 8 56 0 4 20 44 52 0
+dcc = 4 8 56 0 4 20 44 52 0
+```
+
+度量: 单测 **2258 passed / 2 failed** = 基线 2253 + 本次 5 条新判据
+(2 条 D233 + 3 条 D234), 两条失败仍是老的
+(`cpp::sema::tests::member_access_on_reference_param_drives_instantiation`、
+`ssa_gvn::tests::gvn_reuses_prior_add`) —— 零回归。
+
+generator 探针 (二进制 md5 前缀 ac6f62dd, JOBS=3, 34 只): 仍 **8 通过 / 26 失败**,
+但 `unsupported opaque declaration: 4];` (14 例) 与
+`unsupported opaque declaration:  vnull vNULL{ };` (5 例) **双双归零**, 榜首换成
+16 例 `base class '__dcc_template_vec_p_char_va_heap_va_heap_default_layout' is incomplete`
+(`gcc/vector.h` 的 `vec<T, VA_heap, VA_heap_default_layout>` 三元组: 作基类的
+**成员类模板实例**没有被实例化/标完整), 加 2 例 `member 'iterate' not found`、
+6 例各自的 `no matching function` (`vec_safe_space` / `maybe_ne` 实参推导) 等。
+(降级在首个硬错即止 —— 任务 #23; 所以清掉一面墙表现为「露出下一面」而非计数上涨。)
+
 ## Key Fixes Applied
 
 ### Parser Fixes

@@ -11118,6 +11118,28 @@ impl Sema {
         }
     }
 
+    /// D234: 一个非静态数据成员的**按值存储**要求哪些嵌套类先完整。
+    ///
+    /// 指针/引用的所指不必完整 ([basic.types]/4), 但数组元素就是存储本身
+    /// ([dcl.array]/2: 数组类型只有元素类型完整时才完整), 所以要**穿过数组层**继续
+    /// 找。第 0 遍 (`byval_refd`) 过去只看顶层 `Class(n)`, 于是
+    /// ```cpp
+    /// struct outer { struct nested { int a; } size[4]; };
+    /// ```
+    /// (GCC `gcc/optabs-tree.h` 的 `stringop_algs::size`) 的 `nested` 没被前置构建,
+    /// 第 1 遍 `require_complete_type` 报 `invalid use of incomplete type 'nested'`。
+    fn collect_byval_class_names(ty: &MangleType, out: &mut Vec<String>) {
+        match ty {
+            MangleType::Class(n) => {
+                out.push(elaborated_tag_name(n).unwrap_or(n.as_str()).to_string())
+            },
+            MangleType::Array(t, _) | MangleType::ArrayDyn(t, _) => {
+                Self::collect_byval_class_names(t, out)
+            },
+            _ => {},
+        }
+    }
+
     /// 按 **complete-class context** 处理一个类体的全部成员。
     ///
     /// C++ 语义要求类体的所有成员对整个类体可见: [class.mem]/6 把成员函数体、
@@ -11157,9 +11179,7 @@ impl Sema {
                 if *is_static {
                     continue;
                 }
-                if let MangleType::Class(n) = ty {
-                    byval_refd.push(elaborated_tag_name(n).unwrap_or(n.as_str()).to_string());
-                }
+                Self::collect_byval_class_names(ty, &mut byval_refd);
             }
         }
         // 0b. D31: **嵌套 enum 的类型身份前置登记**。上面第 0 遍只为被按值直接
