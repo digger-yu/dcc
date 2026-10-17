@@ -3515,6 +3515,23 @@ impl Sema {
             .unwrap_or_default()
     }
 
+    /// 同名类符号的 `[名#id 完整=yes/no …]` 清单 (仅诊断用, 见 `parse_base_specs`)。
+    /// 只列**能当成类**的同名符号, 顺序与 `resolve_base_class` 的命中顺序一致, 第一个
+    /// 就是本次实际选中的那枚。
+    fn same_named_class_report(&self, name: &str) -> String {
+        let list = self.lookup_unqualified(name);
+        let items: Vec<String> = list
+            .iter()
+            .filter_map(|&sym| self.class_of_symbol(sym, 0))
+            .map(|id| format!("{}#{} complete={}", name, id.0, self.is_class_complete(id)))
+            .collect();
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!(" [同名类符号 {} 枚: {}]", items.len(), items.join(", "))
+        }
+    }
+
     /// 沿作用域链打印包围上下文 (`fn::name <- class::name <- ns`), 仅诊断用。
     fn completion_context(&self) -> String {
         let mut out = Vec::new();
@@ -4890,9 +4907,16 @@ impl Sema {
             // 布局都依赖基类定义。前向声明 (只有符号没有类体) 不能当基类。
             if !self.is_class_complete(bc) {
                 return Err(format!(
-                    "base class '{}' is incomplete (派生类 '{}')",
+                    "base class '{}' is incomplete (派生类 '{}'){}",
                     self.incomplete_type_name(bc),
-                    derived
+                    derived,
+                    // D243 诊断: 同一个类名有几个 ClassId、各自完整与否。
+                    // `base class '…' is incomplete` 有两种成因: (a) 那条类确实还没
+                    // 登记完整 (发射顺序问题), (b) 名字命中了一枚**早先登记的占位
+                    // 符号**, 而完整的那枚在另一个 id 上 (重复登记) —— 两者的修法完全
+                    // 相反, 只看类名分不开 (实测手写夹具 av1.cpp 复现不出来, 只能靠
+                    // 真语料里这一列)。
+                    self.same_named_class_report(&base_spec.name)
                 ));
             }
             base_classes.push(BaseClass {
@@ -10611,6 +10635,15 @@ impl Sema {
                     self.class_infos.push(ClassInfo::default());
                 }
                 self.class_infos[class_id.0].is_complete = true;
+                // 「这枚类在哪一刻变完整」是 `base class '…' is incomplete` 唯一缺的
+                // 一环证据: 发射序能说明实例**应当**落在哪里, 但真正决定成败的是
+                // sema 处理到它的那一步。`DCC_TPL_NAMES` 子串过滤, 免得整份 TU 刷屏。
+                if let Ok(filter) = std::env::var("DCC_TPL_NAMES") {
+                    let nm = self.incomplete_type_name(class_id);
+                    if filter.split(',').any(|f| !f.is_empty() && nm.contains(f)) {
+                        eprintln!("[sema] complete {} (#{})", nm, class_id.0);
+                    }
+                }
 
                 // 处理成员 (complete-class context 三遍, 见 `build_class_members`)
                 self.build_class_members(class_decl, class_id)?;

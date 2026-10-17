@@ -1191,19 +1191,59 @@ impl<'a> TplResolver<'a> {
         // 它在 sema 符号表里的可见作用域 —— 基类实例沉进 `wi` 体内、派生类留在顶层
         // 时, 顶层的非限定查找就命中不了它 (`base class '…' not found`)。
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
+            // 锚点**指向原始声明流里的哪一条**也要打 (注意: 这里的下标是**未过滤**的
+            // `rewritten`, 而插入用的锚点是 `filter_template_decls` 之后的口径, 所以
+            // 这一列只用于认「那个位置大概是什么」, 不能当成落位坐标读)。D243 的定位
+            // 全靠它: 看到 611 指向的是模板声明而非派生类, 才排除了「锚点算错」这一类。
+            let at = |a: usize| -> String {
+                self.rewritten
+                    .get(a)
+                    .map(|d| match d {
+                        CppDecl::Class(c) => format!("class {}", c.name),
+                        CppDecl::Template { decl, .. } => {
+                            format!("template {}", template_entity_name(decl).unwrap_or_default())
+                        }
+                        CppDecl::PartialSpec { decl, .. } => {
+                            format!("partialspec {}", template_entity_name(decl).unwrap_or_default())
+                        }
+                        CppDecl::FullSpec { class, .. } => format!("fullspec {}", class.name),
+                        CppDecl::Namespace { name, .. } => {
+                            format!("namespace {}", name.clone().unwrap_or_default())
+                        }
+                        CppDecl::FreeFn { name, .. } => format!("fn {}", name),
+                        CppDecl::Typedef { name, .. } => format!("typedef {}", name),
+                        _ => String::from("(other)"),
+                    })
+                    .unwrap_or_else(|| "<out of range>".to_string())
+            };
+            // `DCC_TPL_NAMES=a,b`: 把原始顶层声明里名字含这些子串的项连下标一起打。
+            // 实例发射序里看不见**原生**声明, 而「基类实例排在派生原生类之前还是之后」
+            // 恰恰要拿两者对齐才能判 (D243 的 `auto_string_vec` 就是这么定位的)。
+            if let Ok(filter) = std::env::var("DCC_TPL_NAMES") {
+                for a in 0..self.rewritten.len() {
+                    let s = at(a);
+                    if filter.split(',').any(|f| !f.is_empty() && s.contains(f)) {
+                        eprintln!("[tpl] top#{} {}", a, s);
+                    }
+                }
+            }
             for (i, (anchor, pt, d)) in out.iter().enumerate() {
                 if let CppDecl::Class(c) = d {
                     eprintln!(
-                        "[tpl] emit#{} anchor={} top={} ns=[{}] {} bases=[{}]",
+                        "[tpl] emit#{} anchor={}@{} top={} ns=[{}] members={} bases=[{}] {}",
                         i,
                         anchor,
+                        at(*anchor),
                         pt.top,
                         pt.ns
                             .iter()
                             .map(|(n, l)| format!("{}@{}", n, l))
                             .collect::<Vec<_>>()
                             .join(","),
-                        c.name,
+                        // 成员数入诊断: `base class '…' is incomplete` 有两种相反成因 ——
+                        // 发射/登记顺序排在派生类之后, 或发出来的那枚**体是空的**
+                        // (前置声明被当成模板体)。这一列把后者排除掉。
+                        c.members.len(),
                         c.bases
                             .iter()
                             .map(|b| match &b.template_args {
@@ -1218,7 +1258,8 @@ impl<'a> TplResolver<'a> {
                                 None => b.name.clone(),
                             })
                             .collect::<Vec<_>>()
-                            .join(",")
+                            .join(","),
+                        c.name
                     );
                 }
             }
