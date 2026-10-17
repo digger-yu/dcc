@@ -407,6 +407,17 @@ fn expand_stmt(s: &mut CppStmt, ctx: &mut PackCtx) -> Result<(), String> {
             ));
         }
     }
+    // D260: 块作用域 typedef 的目标类型不能残留包 (`typedef Pack... A;` 不是合法
+    // C++, 残留同样意味着替换没走这条语境)。
+    if let CppStmt::Typedef { names } = s {
+        for (name, ty) in names {
+            if matches!(ty, MangleType::VariadicPack(_)) {
+                return Err(format!(
+                    "块作用域 typedef '{name}' 的目标类型仍是参数包 ({ty:?}): 模板实例化未处理该语境"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

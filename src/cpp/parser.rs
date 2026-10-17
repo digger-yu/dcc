@@ -924,6 +924,23 @@ pub enum CppStmt {
     /// `OpaqueStmt(" poly_uint16 mode_size[NUM_MACHINE_MODES];\n  (")`, 是 25/34
     /// generator TU 的首错。
     ExternDecl(Box<CppStmt>),
+    /// D260: **块作用域 `typedef`** —— `typedef std::pair<A *, B *> pair_t;`
+    ///
+    /// [dcl.typedef]/1 的 typedef-name 可以在声明语句里引入, 也可以在**块作用域**里
+    /// 引入 (后者与前者同一条文法, 只是作用域不同)。本前端此前只有顶层
+    /// `CppDecl::Typedef`: 语句路径没有 `typedef` 判据, 整条声明连同下一条一起降级
+    /// `OpaqueStmt`, 于是 GCC `gcc/mem-stats.h:193` (随 `genattr.cc` 等展开) 的
+    /// ```cpp
+    ///   typedef std::pair<mem_location *, mem_usage *> mem_pair_t;
+    ///   const mem_pair_t f = *(const mem_pair_t *) first;
+    /// ```
+    /// 变成 `unsupported statement kind`, 且第二行那个**使用点**也一起消失。
+    ///
+    /// 每个 declarator 自带**完整**类型 (`InitDeclarator::full_ty`: 指针层、数组维、
+    /// 函数参数表都在里面), 所以 `typedef int *A, B;` 的两个别名类型本就不同 —— 这与
+    /// [`Self::LocalVarList`] 的语义一致, 与「共享一个类型的多个对象」不同。别名在
+    /// 块作用域注册成 `TypeAlias` 符号, 随块弹出 ([basic.scope.block])。
+    Typedef { names: Vec<(String, MangleType)> },
     /// 同一条声明里的**多个** init-declarator: `int i = 0, j = 1;` /
     /// `int *p, q;` / `for (int i = 0, j = n; ...)`。
     ///
@@ -1305,6 +1322,9 @@ impl CppStmt {
             // 必须照样被替换/展开 (包展开与模板类型替换都走这座真源)。
             CppStmt::ExternDecl(inner) => inner.sub_exprs_mut(),
             CppStmt::Try { .. } | CppStmt::Block(_) | CppStmt::Decl(_) => Vec::new(),
+            // D260: typedef 只引入类型名, 没有初始化式; 目标类型里的模板形参由
+            // `substitute_stmt` / native 的类型替换路负责, 不在表达式真源里。
+            CppStmt::Typedef { .. } => Vec::new(),
             // D203: range-for 的表达式只有 range-expression (for-range-declaration 在
             // parser 里恒无初始化式, 初值 `*__begin` 是 sema 展开时才造的), 循环体
             // 里的表达式由 [`Self::sub_bodies_mut`] 驱动的嵌套遍历负责。
@@ -16127,6 +16147,8 @@ impl<'a> CppParser<'a> {
             | CppStmt::RangeFor { .. }
             // D216: 一条声明语句不终止控制流 (`case 1: extern int x;` 会贯穿)。
             | CppStmt::ExternDecl(_)
+            // D260: typedef 名同理 (`case 1: typedef int I;` 不终止控制流)。
+            | CppStmt::Typedef { .. }
             | CppStmt::CoAwait(_)
             | CppStmt::CoYield(_)
             | CppStmt::CoReturn(_) => false,
@@ -16347,6 +16369,8 @@ impl<'a> CppParser<'a> {
             | CppStmt::LocalVar { .. }
             | CppStmt::StaticLocal { .. }
             | CppStmt::LocalVarList { .. }
+            // D260: 块作用域别名声明没有子语句, 也不含 fallthrough 判定需要的控制流。
+            | CppStmt::Typedef { .. }
             | CppStmt::Decl(_)
             | CppStmt::ThisMember(_, _)
             | CppStmt::Fallthrough { .. }
@@ -19125,6 +19149,14 @@ impl<'a> CppParser<'a> {
         if is_static {
             i += 1;
         }
+        // D260: `typedef` 与 `extern`/`static` 同为 decl-specifier-seq 的一元
+        // ([dcl.stor.spec]/1), 跳过它让下面的「类型 + 名」形状判定照常运行 —— 块作用域
+        // typedef 的**声明符文法**与普通变量逐字相同, 区别只在语义 (引入别名而不是
+        // 对象)。不跳过则首词是 `typedef`, 形状判断从它开始, 于是整条声明被当成
+        // 非声明落进表达式路径, 连同下一条一起降级 OpaqueStmt。
+        if self.at_typedef_storage() {
+            i += 1;
+        }
         // D216: `extern` 同样是 decl-specifier-seq 的一元 ([dcl.stor.spec]/1)。
         // 不跳过它, 下面的「类型 + 名」形状判断就从 `extern` 这个词开始, 于是
         // 块作用域的 `extern T a[N];` 被判成**不是声明** → 落进表达式路径 →
@@ -19565,6 +19597,18 @@ impl<'a> CppParser<'a> {
             &self.peek,
             Some(CppTok::C(Tok {
                 kind: TokKind::KwExtern,
+                ..
+            }))
+        )
+    }
+
+    /// D260: 块作用域声明的 `typedef` 前缀 ([dcl.typedef]/1)。与 `extern` 同一个
+    /// 词法形状 (C 关键字走 `CppTok::C`, 不在 `CppKw` 里), 同一个判据写法。
+    fn at_typedef_storage(&self) -> bool {
+        matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::KwTypedef,
                 ..
             }))
         )
@@ -20240,7 +20284,69 @@ impl<'a> CppParser<'a> {
         Ok(MangleType::Class(ty_name))
     }
 
+    /// D260 [dcl.typedef]/1: 块作域 `typedef` 的入口。
+    ///
+    /// typedef 的 declarator 文法与普通变量**逐字相同** ([dcl.typedef]/1 的
+    /// `typedef decl-specifier-seq abstract-declarator_opt`), 所以这里不改
+    /// [`Self::parse_local_var_decl_impl`] 一个字: 复用同一条声明符机器 (指针层、
+    /// 数组维、函数参数表都由 `InitDeclarator::full_ty` 折进别名目标类型), 只在出口
+    /// 把「引入对象」换成「引入类型名」。语义的分叉只发生在 sema。
     fn parse_local_var_decl(&mut self) -> Result<CppStmt, CppParseError> {
+        if !self.at_typedef_storage() {
+            return self.parse_local_var_decl_impl();
+        }
+        if !self.block_local_scopes.is_empty() {
+            // 语句表达式块里的局部名会被改成唯一名 (D44), 而**类型位置**的别名使用
+            // 不走那条改名路 (它按类型名解析), 于是别名与使用点会分叉。宁响不猜。
+            return Err(CppParseError::Unsupported(
+                "typedef inside a statement-expression block",
+                self.span(),
+            ));
+        }
+        self.bump(); // 'typedef'
+        let stmt = self.parse_local_var_decl_impl()?;
+        let names = match stmt {
+            // `typedef int x = 3;` / 位域: 文法上不是合法的 typedef。
+            CppStmt::LocalVar {
+                ty,
+                name,
+                init: None,
+                ..
+            } => vec![(name, ty)],
+            CppStmt::LocalVarList {
+                spec, declarators, ..
+            } => {
+                for d in &declarators {
+                    if d.init.is_some() || d.bit_width.is_some() {
+                        return Err(CppParseError::Unsupported(
+                            "typedef with an initializer or a bit-field",
+                            self.span(),
+                        ));
+                    }
+                }
+                declarators
+                    .iter()
+                    .map(|d| (d.name.clone(), d.full_ty(&spec)))
+                    .collect()
+            }
+            CppStmt::ExternDecl(_) | CppStmt::StaticLocal { .. } | CppStmt::LocalVar { .. } => {
+                return Err(CppParseError::Unsupported(
+                    "typedef with a storage-class or an initializer",
+                    self.span(),
+                ))
+            }
+            other => {
+                return Err(CppParseError::Unexpected(
+                    "typedef declarator",
+                    format!("{other:?}"),
+                    self.span(),
+                ))
+            }
+        };
+        Ok(CppStmt::Typedef { names })
+    }
+
+    fn parse_local_var_decl_impl(&mut self) -> Result<CppStmt, CppParseError> {
         // D216: 块作用域 storage-class-specifier `extern`。这里只**消费**它,
         // 由调用点把整条声明包成 [`CppStmt::ExternDecl`] (语义在 sema);
         // 声明符本身与普通局部声明**同一条文法**, 所以不另写一套解析。

@@ -4979,6 +4979,16 @@ impl Lower {
                 }
                 self.out.push_str(";\n");
             },
+            // D260: 块作用域 typedef。legacy 路径按 C 文本产出, 类型名在使用点经
+            // `resolve_typedef_chain` 展开, 而 `typedef_aliases` 就是本路径的别名真源
+            // —— 所以这里只登记别名、不产出语句 (typedef 不引入对象)。
+            // 已知局限: 这张表不带作用域, 块结束后别名仍可解析 (legacy 的既有 typedef
+            // 同样如此); GCC 走的 native 路径按 [basic.scope.block] 建块作用域符号。
+            CppStmt::Typedef { names } => {
+                for (name, ty) in names {
+                    self.typedef_aliases.insert(name.clone(), ty.clone());
+                }
+            },
             CppStmt::LocalVar {
                 ty,
                 name,

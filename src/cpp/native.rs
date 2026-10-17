@@ -3394,6 +3394,15 @@ fn collect_template_refs_from_stmt(
                 collect_template_refs_from_expr(e, done, out);
             }
         },
+        // D260 [dcl.typedef]/1: 块作用域别名声明的目标类型是一个**使用点** ——
+        // `typedef std::pair<mem_location *, mem_usage *> mem_pair_t;` 若不在这里
+        // 登记, 该特化永远不会进实例化工作表, 后面的 `const mem_pair_t f` 只能撞上
+        // incomplete/unknown。别名不引入对象, 所以不进词法变量表。
+        CppStmt::Typedef { names } => {
+            for (_, ty) in names {
+                collect_template_refs_from_type(ty, done, out, Need::Complete);
+            }
+        },
         CppStmt::LocalVarList { .. } => {
             // 共享的 decl-specifier 只出现一次, 但每个 declarator 的**类型与名字**
             // 各不相同。统一走 `as_local_var_stmts` 归约 (与下游同一真源), 于是不必
@@ -4316,6 +4325,15 @@ fn replace_template_types_in_body(body: &CppBody, reg: &TemplateRegistry) -> Cpp
 /// 替换语句中的模板类型
 fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStmt {
     match s {
+        // D260: 第三条替换路 (`replace_template_*`) 与 `substitute_stmt` /
+        // `bind_dependent_names` 同判 —— 别名目标里的形参名必须一并代入, 漏一条路
+        // 就会留下一个谁也折不回去的 `T` (D256 的同一课)。
+        CppStmt::Typedef { names } => CppStmt::Typedef {
+            names: names
+                .iter()
+                .map(|(n, ty)| (n.clone(), replace_template_type(ty, reg)))
+                .collect(),
+        },
         CppStmt::LocalVar {
             ty,
             name,
@@ -11006,5 +11024,43 @@ char **mkn2 () { return mkn<char *> (); }
 "#;
         native_hir_of_src(src)
             .expect("`new T` / `new T[n]` 的 T 代入指针后必须仍是源码拼写");
+    }
+
+    /// D260 [dcl.typedef]/1: **块作用域** typedef 名。
+    ///
+    /// GCC `gcc/mem-stats.h:193` (随 `genattr.cc` 等展开) 的比较器体里写
+    /// ```cpp
+    ///   typedef std::pair<mem_location *, mem_usage *> mem_pair_t;
+    ///   const mem_pair_t f = *(const mem_pair_t *) first;
+    /// ```
+    /// 语句文法里原先没有 typedef 这条产生式: 整条声明连同**使用点那一条**一起降级
+    /// `OpaqueStmt` → `unsupported statement kind`。别名必须在使用点之前就把目标类型
+    /// 折出来 (实测 `dcc` 产物与 g++ 同值: `f.b - g.b` = 33)。
+    #[test]
+    fn block_scope_typedef_names_the_alias_target() {
+        let src = r#"
+struct P { int *a; unsigned long b; };
+int cmp (const void *x, const void *y)
+{
+    typedef P pair_t;
+    pair_t f;
+    f.b = ((const pair_t *) x)->b;
+    return (int) f.b;
+}
+"#;
+        native_hir_of_src(src).expect("块作用域 typedef 必须引入可用的类型别名");
+
+        // 多 declarator 的 typedef: 每个名字带**自己的**完整类型 (`int *A, B;`)。
+        native_hir_of_src("int f() { typedef long *lp, nn; lp p = 0; nn *q = 0; (void)p; (void)q; return 0; }")
+            .expect("typedef 的多 declarator 必须各自成别名");
+
+        // 非法形态必须**响错**: `Unsupported` 会被语句级容错恢复接住, 但恢复的结果是
+        // 一条 OpaqueStmt, 而 lowering 对它硬错并点名被吞掉的原文 —— 不是静默通过。
+        let e = native_hir_of_src("int f() { typedef int x = 3; return 0; }")
+            .expect_err("typedef 带初始化式是非法的");
+        assert!(
+            e.contains("int x = 3"),
+            "硬诊断必须点名非法的声明原文, 实得: {e}"
+        );
     }
 }

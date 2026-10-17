@@ -4804,6 +4804,15 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             body: Box::new(substitute_body(body, params, args)),
         },
         CppStmt::Block(b) => CppStmt::Block(substitute_body(b, params, args)),
+        // D260: 块作用域 typedef 的目标类型同样是**依赖**的 (`typedef std::pair<T *, U *>
+        // pair_t;`), 实例化时必须代入实参 —— 别名一旦留成形参名, 下游没有任何一处能
+        // 把它折回真类型 (使用点写的是别名名, 不是 `T`)。
+        CppStmt::Typedef { names } => CppStmt::Typedef {
+            names: names
+                .iter()
+                .map(|(n, ty)| (n.clone(), substitute_type(ty, params, args)))
+                .collect(),
+        },
         CppStmt::ThisMember(n, inner) => {
             CppStmt::ThisMember(n.clone(), Box::new(substitute_stmt(inner, params, args)))
         },

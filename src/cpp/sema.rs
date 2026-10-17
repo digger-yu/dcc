@@ -7700,6 +7700,35 @@ impl Sema {
                 // (lower_ir 里就地依次降级, 不开新作用域)。
                 Ok(self.add_stmt(HirStmtKind::Compound(Vec::new())))
             },
+            CppStmt::Typedef { names } => {
+                // D260 [dcl.typedef]/1,3: 块作用域 typedef 名**只引入类型别名**, 不引入
+                // 对象 —— 没有栈槽、没有构造/析构, 与 `extern` 声明同一条「本条语句不
+                // 产出代码」的出口。别名登记在**当前块作用域** ([basic.scope.block]:
+                // 离开块后 `mem_pair_t` 不再是类型名), 消费端与命名空间作用域的别名
+                // 完全同一路 (`convert_type` 的具名分支命中 `TypeAlias` 即展开)。
+                //
+                // 目标类型当场换算: 换不出来就是硬错, 不登记一个「日后再说」的别名 ——
+                // 别名一旦进表, 后续每个使用点都会安静地拿到一个错类型。
+                for (name, mt) in names {
+                    let target_ty = self.convert_type(mt)?;
+                    match self.existing_type_alias_in_scope(name) {
+                        Some(sym) => {
+                            if let Some(s) = self.get_symbol_mut(sym) {
+                                s.ty = target_ty;
+                            }
+                        },
+                        None => {
+                            self.add_symbol(
+                                name.clone(),
+                                CxxSymbolKind::TypeAlias,
+                                target_ty,
+                                Access::Public,
+                            );
+                        },
+                    }
+                }
+                Ok(self.add_stmt(HirStmtKind::Compound(Vec::new())))
+            },
             CppStmt::LocalVarList { .. } => {
                 // 一条声明里的多个 init-declarator (`int a = 0, *p, q[2];`):
                 // 先用单一真源的归约关系 [`CppStmt::as_local_var_stmts`] 按声明顺序
