@@ -1152,12 +1152,19 @@ impl<'a> TplResolver<'a> {
             let (_, mut p, d) = slots[n]
                 .take()
                 .expect("emit_order 返回的下标互不重复");
-            // 收紧到**更早**的顶层锚点后, 原来那条命名空间链不再描述这个位置
-            // (链是相对「使用点所在顶层声明」记的) —— 就地作废, 实例退回顶层
-            // 落位, 与收紧前的旧行为一致, 绝不带着错链下沉。
-            if p.top != eff[n] {
-                p.ns.clear();
-            } else if let Some((_, local)) = p.ns.first_mut() {
+            // 收紧到更早的顶层锚点后, 链不能一概作废: 链描述的是「这个实体属于哪个
+            // 词法作用域」, 而这条归属由 C++ 规则决定 ([basic.scope.namespace]:
+            // 显式特化是它所限定的那个命名空间的成员), 与落在哪个顶层下标无关。
+            // 实测 gcc/wide-int.h 的 `namespace wi` 被重开多次, 基类实例
+            // `int_traits<wide_int_storage>` 带链沉进 `wi` 体内, 派生实例
+            // `int_traits<trailing_wide_int_storage>` 却因锚点上收被清链、落到顶层 ——
+            // 顶层的非限定查找命中不了 `wi` 体内的基类, 于是
+            // `base class '…' not found` (generator 24/34 TU 的榜首错误)。
+            // 保留链是否安全由 `merge_instantiated` 的闸门逐段校验 (`is_named_namespace_at`:
+            // 落位槽必须是**同名**命名空间声明, 否则退回顶层落位 —— 与作废时的旧行为
+            // 一致), 所以绝不会把声明塞进错作用域; 体内下标与 `top` 同构地按依赖收紧
+            // (`eff_local`), 同桶内靠稳定排序保持被依赖者在前。
+            if let Some((_, local)) = p.ns.first_mut() {
                 *local = eff_local[n];
             }
             out.push((eff[n], p, d));
@@ -1165,22 +1172,43 @@ impl<'a> TplResolver<'a> {
         // 实例发射序的常驻诊断 (`DCC_TPL_DEBUG`): 「谁在谁的基类之后被发出」只能从
         // `out` 的终序看出来, 而它错一次就是一整片 TU 的 `base class '…' is
         // incomplete` (D239 的定位全靠这一行)。
+        // 无基类的实例也必须打: `base class '…' not found` 的正解正是「那个基类的
+        // 实例根本没被发出」, 只列有基类的类会把这条证据筛掉 (D238 同类的诊断教训)。
+        // 基类打印带上实参 (`name<a,b>`): 实参决定它指向哪个实例, 只有名字看不出
+        // 「基类子句还写着主模板名 + 实参」这一层。
+        // 还要打**落位作用域链** (`ns=[wi@12]`): 实例按锚点插回声明流的哪一层, 决定
+        // 它在 sema 符号表里的可见作用域 —— 基类实例沉进 `wi` 体内、派生类留在顶层
+        // 时, 顶层的非限定查找就命中不了它 (`base class '…' not found`)。
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
-            for (i, (anchor, _, d)) in out.iter().enumerate() {
+            for (i, (anchor, pt, d)) in out.iter().enumerate() {
                 if let CppDecl::Class(c) = d {
-                    if !c.bases.is_empty() {
-                        eprintln!(
-                            "[tpl] emit#{} anchor={} {} bases=[{}]",
-                            i,
-                            anchor,
-                            c.name,
-                            c.bases
-                                .iter()
-                                .map(|b| b.name.clone())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        );
-                    }
+                    eprintln!(
+                        "[tpl] emit#{} anchor={} top={} ns=[{}] {} bases=[{}]",
+                        i,
+                        anchor,
+                        pt.top,
+                        pt.ns
+                            .iter()
+                            .map(|(n, l)| format!("{}@{}", n, l))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        c.name,
+                        c.bases
+                            .iter()
+                            .map(|b| match &b.template_args {
+                                Some(args) => format!(
+                                    "{}<{}>",
+                                    b.name,
+                                    args.iter()
+                                        .map(crate::cpp::template::mangle_type_to_text)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                ),
+                                None => b.name.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
                 }
             }
         }
@@ -6964,6 +6992,32 @@ unsigned r (vec<char *, heap> *&v) { return caller (v); }
 ";
         native_hir_of_src(src)
             .expect("值形参 + 引用实参: 必须剥掉实参首层引用再推 T/A");
+    }
+
+    /// D240 判据: GCC `gcc/wide-int.h` 的 `namespace wi` 被**重开**多次, 显式特化
+    /// 分别写在不同的块里, 一个派生自另一个 (`:1745` 派生自 `:1163`), 而使用点在
+    /// 很远的全局位置 (`:835` 一类)。使用点让派生实例的顶层锚点被依赖关系**上收**,
+    /// 旧处置是「锚点变了就作废命名空间链」, 于是派生实例落到顶层、基类实例仍沉在
+    /// `wi` 体内 —— 顶层的非限定查找命中不了它, 报
+    /// `base class '…' not found` (generator 24/34 TU 的榜首)。链记的是实体**属于哪个
+    /// 作用域** ([basic.scope.namespace]), 与落在哪个下标无关; 能否按链下沉由
+    /// `merge_instantiated` 的闸门逐段校验, 不满足自然退回顶层, 所以这里不该清链。
+    /// 端到端差分 (手工 `/tmp/d233/it5.cpp`): g++ 与 dcc 同为 `256 1 7 42 4 0`
+    /// (继承来的静态量、基类字段偏移、sizeof 全部一致)。
+    #[test]
+    fn d240_hoisted_anchor_keeps_the_instance_namespace_chain() {
+        let src = "\
+struct wide_int_storage { int len; };
+struct trailing_wide_int_storage { int x; };
+namespace wi { template <typename T> struct int_traits; }
+namespace wi { template <> struct int_traits<wide_int_storage> { static const int precision = 256; int base_field; }; }
+namespace wi { template <> struct int_traits<trailing_wide_int_storage> : public int_traits<wide_int_storage> {}; }
+struct filler1 { int f; };
+struct filler2 { int f; };
+int g (wi::int_traits<trailing_wide_int_storage> *t) { return t->precision; }
+";
+        native_hir_of_src(src)
+            .expect("锚点上收不得改变实例所属命名空间: 基类与派生类必须在同一作用域");
     }
 
     /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的

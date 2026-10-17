@@ -4879,7 +4879,13 @@ impl Sema {
             if base_spec.template_args.is_none() && self.is_dependent_base_name(&base_spec.name) {
                 continue;
             }
-            let bc = self.resolve_base_class(&base_spec.name)?;
+            // D238 的教训对「查无此名」这条分支同样成立: 只报基类名, 排查就要从
+            // 「谁派生了它」倒推 (实测 `base class '__dcc_template_int_traits_wide_int_storage'
+            // not found` 有 24 个 TU, 而两个同名实例在发射序里都存在, 光看基类名
+            // 根本定不了位)。
+            let bc = self
+                .resolve_base_class(&base_spec.name)
+                .map_err(|e| format!("{} (派生类 '{}')", e, derived))?;
             // 基类必须是完整类型 ([class.derived]/1): 指向基类的偏移、子对象
             // 布局都依赖基类定义。前向声明 (只有符号没有类体) 不能当基类。
             if !self.is_class_complete(bc) {
