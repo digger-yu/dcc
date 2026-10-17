@@ -2737,3 +2737,38 @@ D270 一站的教训, 记下来免得再被误判成回归:
 `unsupported statement kind: …` —— 那是 D261 的 `CppDecl::Empty` 在 sema 侧还没有语句臂,
 本站**没有**与 HEAD 对照过这条 (它是我在改动之后才写的夹具), 所以不下「已修好/未弄坏」的结论,
 只登记为待查。
+
+## D270 [class.static.mdecl]/1 + [class.member.lookup]/2: `Tpl<实参>::m` 的 m 也可以是**静态成员函数**
+
+**规则与根因**。限定名里的成员**先在类作用域里查** ([class.member.lookup]/2), 而
+`Sema::build_expr` 的 `TplStaticAccess` 臂此前只做非限定查找 (`lookup_unqualified`),
+类作用域成员不可能出现在非限定作用域链上 —— 于是 `gcc/is-a.h:208/213` 一族
+(`is_a_helper<T *>::cast / ::test`, 以及经 `is_a<T>()` 展开的成千上万个调用点) 一律
+`undeclared tpl static access: test`。修法不是再写一套查找: 该臂改为问**同一座桥**
+`lookup_in_class` (经新增的 `static_member_of_class_scope` / `ClassScopeMember`), 它与
+「写类名 `C::m`」「写实例名 `__dcc_template_C_int::m`」两种既有书写用的是同一个函数、同一套
+判据, 因此三种书写不可能选中不同符号 (D202/D204 反复要求的单源性)。静态成员函数无 `this`,
+所以发 `HirExprKind::Global(sym)` 即普通调用。
+
+**三条绝不猜的边界** (每条都是「静默错值」的形状, 全部落回既有路径保持**如实失败**):
+- 重载集: 本臂站在**被调表达式**位置, 手上没有实参类型, 做不了 [over.match.funcs] 的决议;
+  而下游 `refine_free_function_overload` 只认 `kind == Function`, 对 Method 原样返回 ——
+  在那里取第一个候选就是调错函数体。
+- 候选是类型名 (嵌套类 / typedef): 那是 [expr.type.conv] 的另一条语义, 已在
+  `native.rs::called_type_member_name` 就地处理。
+- `lookup_in_class` 报歧义 (菱形/多基同名): 交回调用方既有诊断。
+- **静态数据成员故意不放行**: 类外定义 `int box_t<int*>::counter = 5;` 的存储在 dcc 里还没有
+  实体 (连非模板同形 `plain::counter` 也报 `'counter' is not a value`), 发 `Global(sym)` 等于
+  把读接到没分配过的槽 —— 实测 `box_t<int*>::counter == 5` 打 3 而 g++ 打 7
+  (`/tmp/d270/d2b.cpp`), 正是红线。存储那一半另站处理 ([basic.static.def]/2 + [temp.static]/1)。
+  非静态成员被限定名当值用则**如实硬错** (`non_static_member_via_tpl_qualifier`), 绝不落回
+  非限定查找去撞一个同名无关实体。
+
+**实测** (release 二进制, 逐条对拍 `/tmp/d270` 全部夹具): **27 条**两边都编过且**运行退出码
+相同** (含 a1 = 3 = g++), 7 条两边都拒 (故意负例), 8 条 g++ 过而 dcc 如实失败
+(c2/c3 = 链接期 `_Unwind_Resume`, 属台账 #4 的既有链接门; d2/d2b/d2c = 上面故意挡住的静态
+数据成员; a4/n2/n4 = 重载集与既有形状, 保持原诊断), 2 条 dcc 过而 g++ 拒 (conv/d1, 记录为
+宽松度差异, 非本站引入)。**普查不变**: `genattr.cc` 仍停在
+`out-of-line member 'test': unknown class 'is_a_helper<rtx_expr_list *>'` —— 榜首还是 #57,
+本站修的是它后面的那一层。套件 `cargo test --release cpp::` = **986 passed / 1 failed** (基线 982/1, 多出的 4 条是本站新增用例),
+唯一失败仍是既有的 `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`。

@@ -1312,6 +1312,25 @@ fn denoted_object_is_const(ty: &CxxType) -> bool {
     ) && to_cv.is_const
 }
 
+/// D270 [expr.prim.id.qual]/2 + [class.static.data]/1: 一个**限定名** `C::m`
+/// (C 可以是普通类、也可以是一个 template-id `Tpl<Args>` 实例化的那个类) 指着
+/// 类作用域里唯一实体时的三种结局。
+///
+/// 为什么不是 `Option`: 「查不到」与「查到了但它根本不能这么用」是两件不同的事。
+/// 前者调用方要原样落回自己既有的诊断 (绝不猜一个身份); 后者是**程序本身**非法 ——
+/// g++ 在 `gcc/cp/call.cc:12191` 发 `cannot call member function %qD without
+/// object`, dcc 也必须硬错, 而不是降级成「找不到」继续往上翻作用域链。
+#[derive(Debug, Clone)]
+enum ClassScopeMember {
+    /// 唯一候选且是**静态**成员: 给出那个符号和它的类型 (无 `this`)。
+    Static(SymbolId, CxxType),
+    /// 唯一候选, 但它是**非静态**成员 —— 限定名合法地指着它, 只是没有对象就不能用。
+    NonStatic(SymbolId),
+    /// 此刻给不出可信答案: 类作用域里没有这个名字、同名候选不止一个 (重载集)、
+    /// 或候选不是值实体 (嵌套类型名 / 模板名)。调用方必须落回原有路径。
+    Unknown,
+}
+
 impl Sema {
     /// 创建新的语义分析器，包含一个全局作用域。
     pub fn new() -> Self {
@@ -1852,28 +1871,93 @@ impl Sema {
     /// (实测 24 只 generator TU 与 23 只 gcc/cp TU 的共同首错就是这个使用点, 函数
     /// `from`)。发射节点与 `QualifiedAccess` 臂对同一事实的选择**逐字一致**
     /// (`HirExprKind::Global`), 于是「写类名」与「写实例名/别名」不可能各走一套语义。
+    ///
+    /// D270: 「在类作用域里挑那一个静态成员」这一步整块搬进
+    /// [`Self::static_member_of_class_scope`], 本函数只负责把**左侧表达式**折成类符号
+    /// —— template-id 那一形 (`Tpl<Args>::m`, 左侧压根不是可求值的表达式) 用同一个
+    /// 选择函数, 两种书写不可能再各选一个符号。判据逐字不变 (`len != 1` / 非静态 /
+    /// 非值实体都回 `None`), 因此 `Member` 臂的既有行为一字未动。
     fn static_member_via_class_qualifier(
         &self,
         obj: &CppExpr,
         name: &str,
     ) -> Option<(SymbolId, CxxType)> {
         let cls = self.class_symbol_of_qualifier(obj)?;
+        match self.static_member_of_class_scope(cls, name) {
+            ClassScopeMember::Static(sym, ty) => Some((sym, ty)),
+            // 其余三形在这里**维持原样返回 None**: `Member` 臂的下一条路径要靠
+            // `build_expr(obj)` 给出「左侧不是一个值」的既有诊断, 而非静态成员的
+            // 硬错由 `TplStaticAccess` 臂那一侧统一发 (那里左侧是 template-id,
+            // 不可能被误当成对象表达式)。
+            _ => None,
+        }
+    }
+
+    /// D270: 类作用域里「**这个限定名指着的那个静态成员**」的唯一选择真源。
+    ///
+    /// 名字查找只走 [`Self::lookup_in_class`] 这一座桥 ([class.member.lookup]/2:
+    /// 先在类自身, 再沿基类链; 多条基类路径给出不同实体时它是 `ambiguous`), 因此
+    /// 「写类名 `C::m`」「写实例名 `__dcc_template_C_int::m`」「写 template-id
+    /// `C<int>::m`」三种书写必然选中同一个符号 —— 这正是 D202/D204 反复要求的单源性:
+    /// 过去只有前两种写法认得 (它们都落在 `Member` 臂上), 第三种写法到了
+    /// `TplStaticAccess` 臂只能问 `lookup_unqualified`, 而类作用域的成员**不可能**
+    /// 出现在非限定作用域链上, 于是 `gcc/is-a.h:213` 的 `is_a_helper<T *>::test (p)`
+    /// (以及 `:208` 的 `::cast`) 整族静态成员调用一律报
+    /// `undeclared tpl static access: test`。
+    ///
+    /// `Unknown` 的三种情形**都不许猜**:
+    ///   * 重载集 (`syms.len() > 1`): 本函数站在**被调表达式**的位置上, 手上没有实参
+    ///     类型, 做不了 [over.match.funcs] 的重载决议; 而下游 `Call` 臂的
+    ///     [`Self::refine_free_function_overload`] 只认 `kind == Function`, 对 Method
+    ///     符号原样返回 —— 在那里挑第一个候选就是静默绑错实现 (两支函数体不同 ⇒ 静默
+    ///     错值)。落回调用方原有路径, 让程序如实失败。
+    ///   * 候选是类型名 (嵌套类 / typedef): 那是 [expr.type.conv] 的另一条语义
+    ///     (`native.rs` 的 `called_type_member_name` 已就地处理), 不是值。
+    ///   * `lookup_in_class` 报歧义 (菱形/多基类同名): 交回调用方, 由其给出既有诊断。
+    fn static_member_of_class_scope(&self, cls: SymbolId, name: &str) -> ClassScopeMember {
         let (syms, ambiguous) = self.lookup_in_class(ClassId::from(cls), name);
         if ambiguous || syms.len() != 1 {
-            return None;
+            return ClassScopeMember::Unknown;
         }
         let m = syms[0];
-        let s = self.get_symbol(m)?;
-        if !s.is_static {
-            return None;
-        }
-        if !matches!(
+        let Some(s) = self.get_symbol(m) else {
+            return ClassScopeMember::Unknown;
+        };
+        // 值实体只有这三类 ([class.mem]/1 的两个声明空间: 类型名不在此列)。
+        let is_value_entity = matches!(
             s.kind,
             CxxSymbolKind::Method | CxxSymbolKind::Variable | CxxSymbolKind::Field
-        ) {
-            return None;
+        );
+        if !is_value_entity {
+            return ClassScopeMember::Unknown;
         }
-        Some((m, s.ty.clone()))
+        if !s.is_static {
+            return ClassScopeMember::NonStatic(m);
+        }
+        ClassScopeMember::Static(m, s.ty.clone())
+    }
+
+    /// D270 [expr.prim.id.qual]/2: 非静态成员**不能**被限定名当值使用 —— 诊断口径与
+    /// g++ 一致 (`gcc/cp/call.cc:12191`: `cannot call member function %qD without
+    /// object`); [class.mfct.non-static]/2 明写非静态成员函数「没有对象不得被调用」。
+    /// 这是**程序本身**的错误, 绝不落回「找不到」再去搜别的作用域 (那里可能真的
+    /// 搜到一个同名无关实体, 那就是静默绑错)。
+    fn non_static_member_via_tpl_qualifier(
+        &self,
+        name: &str,
+        member: &str,
+        sym: SymbolId,
+    ) -> String {
+        let kind_word = match self.get_symbol(sym).map(|s| s.kind) {
+            Some(CxxSymbolKind::Method) => "member function",
+            Some(CxxSymbolKind::Field) | Some(CxxSymbolKind::Variable) => "non-static data member",
+            _ => "member",
+        };
+        format!(
+            "cannot use {} '{}::{}' without an object: the qualified-id names a \
+             non-static member of the template instantiation",
+            kind_word, name, member
+        )
     }
 
     /// 一个符号是否是**编译期整数常量**: 枚举量或类内 static const/constexpr 成员。
@@ -5615,7 +5699,68 @@ impl Sema {
                         },
                     ));
                 }
-                let _ = args;
+                // D270 [expr.prim.id.qual]/1 + [class.member.lookup]/1: `Tpl<Args>` 是
+                // **nested-name-specifier**, 末段名字只在它指的那个实例类作用域 (含基类链)
+                // 里查找。下面这条 `lookup_unqualified(member)` 问的却是「当前作用域链上的
+                // 非限定名」([basic.lookup.unqual]/1 的作用域链根本不含那个类), 于是类作用域
+                // 里的成员函数**永远查不到** —— 常量 (`::value`) 因为上面那条折叠路径恰好
+                // 按实例类符号取值才活下来, 静态成员函数没有整数可折, 只能撞上
+                // `undeclared tpl static access: <member>`。
+                // 实测首错面 (`docs/gcc_build_progress.md` D269 普查): `gcc/is-a.h:213` 的
+                // `is_a_helper<T *>::test (p)` 与 `:208` 的 `is_a_helper<T *>::cast (...)`,
+                // 定义侧在 `gcc/gimple.h:968` 起 20+ 处 `is_a_helper <gassign *>::test`;
+                // 同一族还有 `gcc/wide-int.h:325` 的
+                // `wi::int_traits <WI_BINARY_RESULT (T1, T2)>::get_binary_result (X, Y)`。
+                //
+                // 现在把「在类作用域里挑那个静态成员」交给唯一的选择真源
+                // [`Self::static_member_of_class_scope`], 它与单态化**之后**那形写法
+                // (`Member(Ident(实例名), m)` → `static_member_via_class_qualifier`) 用的是
+                // 同一个函数、同一套判据, 因此两种书写不可能选中不同符号。
+                //
+                // 静态成员函数无 `this` ([class.static.mdecl]/1), 所以发
+                // `HirExprKind::Global(sym)` 而**不是** `MethodRef`: `Call` 臂看到 Method
+                // 符号会先问 `is_static` (`is_static_callee`), 静态那支按无 this 的
+                // `HirCallee::Direct` 发射, `lower_ir::lower_call` 的
+                // `!(kind is Method.. && !sym.is_static)` 判据与之同口径 (见
+                // `CxxSymbol::is_static` 的注释: 错位一个 `this` 就是实参错位 → 静默错值)。
+                // 访问检查也与 `Member` 臂同一口径 ([class.access.base]/1)。
+                for cls in self.template_instance_class_symbols(name, args) {
+                    match self.static_member_of_class_scope(cls, member) {
+                        // 本站的覆盖面是**静态成员函数**。静态**数据**成员不放过去走:
+                        // 类外定义 `int box_t<int*>::counter = 5;` 那份存储在 dcc 里根本
+                        // 没有实体 —— 连非模板同形 `plain::counter` 也报 `'counter' is not
+                        // a value` (`/tmp/d270/d2c.cpp` 实测), 于是这里发一个 `Global(sym)`
+                        // 就是把读操作接到没分配的槽上: 实测 `box_t<int*>::counter == 5`
+                        // 打 3 而 g++ 打 7 (`/tmp/d270/d2b.cpp`), 正是本项目红线「静默错值」。
+                        // 因此数据成员原样落回下面的既有路径, 保持**如实失败**;
+                        // 存储那一半是另一站的事 ([basic.static.def]/2 + [temp.static]/1)。
+                        ClassScopeMember::Static(sym, ty)
+                            if matches!(
+                                self.get_symbol(sym).map(|s| s.kind),
+                                Some(CxxSymbolKind::Method)
+                            ) =>
+                        {
+                            self.check_member_access(sym, member, Some(ClassId::from(cls)))?;
+                            return Ok(self.add_expr(HirExprKind::Global(sym), ty));
+                        },
+                        // 静态数据成员 (`Static` 但不是 Method): 见上一条注释, 继续往下落。
+                        ClassScopeMember::Static(..) => {},
+                        // 非静态成员被限定名当值用: 如实硬错 (g++ `call.cc:12191`)。
+                        // 绝不落回下面的非限定查找 —— 那里若搜到一个同名无关实体就是静默绑错。
+                        ClassScopeMember::NonStatic(sym) => {
+                            return Err(
+                                self.non_static_member_via_tpl_qualifier(name, member, sym)
+                            );
+                        },
+                        // `Unknown` = 重载集 / 候选是类型名 / 这个候选类里压根没有它。
+                        // 前两种**不能**在这里猜一个候选 (被调表达式位置拿不到实参类型,
+                        // 而 `refine_free_function_overload` 对 Method 符号原样返回, 于是
+                        // 「取第一个」= 静默调错函数); 第三种正是既有路径负责的形状。
+                        // 因此原样落回下面的折叠/非限定查找, 诊断与本改动前逐字一致 ——
+                        // 「宁可失败, 也不给错值」。
+                        ClassScopeMember::Unknown => {},
+                    }
+                }
                 match self.lookup_unqualified(member) {
                     syms if !syms.is_empty() => {
                         let sym = syms[0];
@@ -18387,6 +18532,153 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 "形状 #{i} 没有发出静态成员 f 的实体: {names:?}"
             );
         }
+    }
+
+    /// D270 夹具: 抽出产物里**每一条调用的被调目标名** (`Expr::Call { callee: Ident }`)。
+    ///
+    /// 为什么不能只看发射符号表: 本夹具里两个实例的 `id` **都有定义**, 于是
+    /// 「程序里有 `__dcc_template_box_t_p_int_id_Pi` 这个实体」对「调用点其实绑到了
+    /// 另一个实例」同样成立 —— 判据必须落在调用点接的是哪个符号上。走 Debug 文本
+    /// 而不是再养一份 AST 遍历器: `ast::Expr` 有四十多个变体, 这里要的只是
+    /// `Call.callee` 一处, 多一个遍历器就多一份会与 ast 漂移的副本。
+    fn native_call_callees_of_src(src: &str) -> Result<Vec<String>, String> {
+        let mut p = CppParser::new(src.as_bytes(), "unit.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        let out = crate::cpp::native::lower_decls_native(&decls).map_err(|e| format!("{e}"))?;
+        let text = format!("{:?}", out.prog)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        const MARKER: &str = "Call { callee: Ident { name: Ident { name: \"";
+        let mut callees: Vec<String> = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find(MARKER) {
+            let tail = &rest[pos + MARKER.len()..];
+            let Some(end) = tail.find('"') else { break };
+            callees.push(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+        Ok(callees)
+    }
+
+    /// D270 [expr.prim.id.qual]/1 + [class.static.mdecl]/1: `Tpl<Args>::static_fn (…)`
+    /// 是一条**限定名**, 末段名字只在 `Tpl<Args>` 指的那个实例类作用域里查找。旧代码
+    /// 在这里折不出整数常量之后就落回 `lookup_unqualified(member)` —— 非限定作用域链
+    /// ([basic.lookup.unqual]/1) **不包含**那个类的作用域, 于是类里的成员函数永远查不到,
+    /// 只能报 `undeclared tpl static access: <member>`。实测首错面 (`gcc/is-a.h:213` 的
+    /// `is_a_helper<T *>::test (p)`、`:208` 的 `is_a_helper<T *>::cast (...)`, 定义侧在
+    /// `gcc/gimple.h:968` 起 20+ 处 `is_a_helper <gassign *>::test`; 同族还有
+    /// `gcc/wide-int.h:325` 的 `wi::int_traits <WI_BINARY_RESULT (T1, T2)>::get_binary_result`)
+    /// —— D269 普查里 #57 之后的第二个榜首就是它。
+    ///
+    /// 夹具里两处形状都是**必需**的, 少一处本臂根本走不到:
+    ///   * 使用点写在 `?:` 的条件位上 —— `native.rs` 的 `replace_template_types_in_expr`
+    ///     不下钻 `Ternary`, 这个 `TplStaticAccess` 因此不会被改名成
+    ///     `Member(Ident(实例名), m)` 而原样落到 sema 这条臂上。(改写后那一形早就由
+    ///     `static_member_via_class_qualifier` 认得; 两条书写现在共用
+    ///     `static_member_of_class_scope` 这同一个选择真源, 所以不可能各选一个符号。)
+    ///   * 同时实例化 `box_t<int*>` 与 `box_t<char*>` 且两支都有定义 ⇒ 必须查**调用点**
+    ///     的符号名才能证明「解析到了写出来那个实例」。
+    #[test]
+    fn d270_static_member_fn_through_template_id_binds_instance_symbol() {
+        let src = "\
+            template <typename T> struct box_t { static int id (T *p); };\n\
+            template <> struct box_t<int *> { static int id (int *p); };\n\
+            template <> struct box_t<char *> { static int id (char *p); };\n\
+            inline int box_t<int *>::id (int *p) { return *p; }\n\
+            inline int box_t<char *>::id (char *p) { return 3; }\n\
+            int use (int *p) { return box_t<int *>::id (p) == 4 ? 7 : 3; }\n\
+            int main () { int x = 4; return use (&x); }\n";
+        // (1) 调用点绑的是 `box_t<int*>` 那个实例的静态成员符号。
+        let callees = native_call_callees_of_src(src)
+            .expect("`Tpl<Args>::静态成员函数` 必须解析到实例类作用域里的那个符号");
+        assert!(
+            callees
+                .iter()
+                .any(|n| n == "__dcc_template_box_t_p_int_id_Pi"),
+            "调用点没有接到 int* 实例的静态成员 (被调目标表 = {callees:?}); \
+             这条 Call 必须**发射**出来, 不是折成字面量"
+        );
+        // (2) 也没有静默绑到另一个实例 —— 两支都有定义, 只有调用点能分辨。
+        assert!(
+            !callees.iter().any(|n| n.contains("_p_char_")),
+            "调用点绑到了 char* 实例的那一支 (被调目标表 = {callees:?}) —— 静默错实例"
+        );
+        // (3) 定义侧发出的确实是实例类的成员实体 (与调用点同一个符号名)。
+        let names = native_fn_names_of_src(src).expect("同一程序必须整体降低成功");
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "__dcc_template_box_t_p_int_id_Pi"),
+            "没有发出实例类静态成员的实体: {names:?}"
+        );
+    }
+
+    /// D270 的另一半 (反向, **必须继续失败**): 同一个位置写的是**非静态**成员。
+    /// 限定名确实指着它, 但没有对象就用不了 ([expr.prim.id.qual]/2 +
+    /// [class.mfct.non-static]/2), g++ 在 `gcc/cp/call.cc:12191` 发
+    /// `cannot call member function %qD without object`。dcc 必须如实硬错, 不许:
+    ///   * 落回非限定查找去凑一个同名实体 (那里真可能搜到无关函数 ⇒ 静默绑错), 也不许
+    ///   * 给一个没有对象的调用补 `this` (形参表错位 ⇒ 静默错值, 见 `CxxSymbol::is_static`)。
+    #[test]
+    fn d270_non_static_member_through_template_id_stays_error() {
+        let src = "\
+            template <typename T> struct box_t { int test (T *p); };\n\
+            template <> struct box_t<int *> { int test (int *p); };\n\
+            inline int box_t<int *>::test (int *p) { return *p; }\n\
+            int main () { int x = 1; return box_t<int *>::test (&x) ? 7 : 3; }\n";
+        let err = native_fn_names_of_src(src)
+            .expect_err("非静态成员经 `Tpl<Args>::m` 无对象调用必须失败 (g++ 同样拒绝)");
+        assert!(
+            err.contains("without an object"),
+            "没有按 g++ `call.cc:12191` 的口径报出「无对象调用非静态成员」, 实得: {err}"
+        );
+    }
+
+    /// D270 的红线守卫 #2: 本站**只**放开静态成员函数, 静态成员**数据**不放行。
+    /// 类外那份定义 (`int box_t<int *>::counter = 5;`) 在 dcc 里至今没有存储实体
+    /// —— 连非模板同形 `struct plain { static int counter; }; int plain::counter = 5;`
+    /// 也报 `'counter' is not a value` (实测 `/tmp/d270/d2c.cpp`)。若本臂照
+    /// `static_member_of_class_scope` 的 `Static` 一形直接发 `Global(sym)`, 读到的就是
+    /// 没分配的槽: 实测 `box_t<int *>::counter == 5` 打 **3** 而 g++ 打 **7**
+    /// (`/tmp/d270/d2b.cpp`) —— 静默错值, 比原先的「如实失败」更坏。
+    /// 因此数据成员必须继续落回既有路径失败; 补上存储 ([basic.static.def]/2 +
+    /// [temp.static]/1) 是另一站的事, 那一站要同时放开这条臂与 `d2c` 的非模板同形。
+    #[test]
+    fn d270_static_data_member_through_template_id_still_refuses_without_storage() {
+        let src = "\
+            template <typename T> struct box_t { static int counter; };\n\
+            template <> struct box_t<int *> { static int counter; };\n\
+            int box_t<int *>::counter = 5;\n\
+            int main () { return box_t<int *>::counter == 5 ? 7 : 3; }\n";
+        let err = native_fn_names_of_src(src)
+            .expect_err("静态数据成员在类外定义还没有存储实体, 这里必须失败而不是读垃圾");
+        assert!(
+            err.contains("counter"),
+            "失败点应当仍落在这个成员上, 实得: {err}"
+        );
+    }
+
+    /// D270 的红线守卫 #1: 类作用域里同名候选**不止一个** (重载集) 时**绝不挑一个**。
+    /// 本臂站在被调表达式的位置上, 拿不到实参类型, 做不了 [over.match.funcs]; 而下游
+    /// `Call` 臂的 `refine_free_function_overload` 只认 `kind == Function`, 对 Method
+    /// 符号原样返回 —— 于是「取第一个候选」= 静默调错函数 (两支函数体不同 ⇒ 静默错值,
+    /// 本项目红线)。因此这里必须原样落回既有路径并**如实失败** (g++ 能编过, dcc 不能,
+    /// 那是已知缺口 #23/#57 系的另一站, 不是本站可以含糊过去的含糊)。
+    #[test]
+    fn d270_overloaded_static_member_through_template_id_refuses_to_guess() {
+        let src = "\
+            template <typename T> struct tr;\n\
+            template <> struct tr<int *> { static int f (int *p); static int f (int v); };\n\
+            inline int tr<int *>::f (int *p) { return *p; }\n\
+            inline int tr<int *>::f (int v) { return v + 100; }\n\
+            int main () { int x = 4; return tr<int *>::f (&x) ? 7 : 3; }\n";
+        let err = native_fn_names_of_src(src)
+            .expect_err("重载集里没有实参类型可决议, 必须失败而不是猜一个候选");
+        assert!(
+            err.contains("tpl static access"),
+            "落回了本改动之外的诊断形状 (期望保留既有 `undeclared tpl static access`), 实得: {err}"
+        );
     }
 
     /// (4) 特化的**重声明可以带 nested-name-specifier** ([temp.expl.spec]/4):
