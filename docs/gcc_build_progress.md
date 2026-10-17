@@ -2389,8 +2389,10 @@ parser 认不下, 整条类声明降级成 Opaque (下一站 D265 的靶子)。
 (`undeclared identifier: is_gty`, 使用点 `gcc/gengtype-parse.cc:916/950`) —— 已用两个
 最小复现 (`enum {…} is_gty = NO_GTY;` 裸函数体 / 同一形状放进 `switch` 的 case 块 +
 紧随其后的 `enum typekind kind = …`) 排除 D264: 两者在 dcc 下都正常且与 g++ 同值, 而
-该 TU 里**没有任何 C++ 模板** (`template_depth` 恒 0, 第 1 层的搬迁不可能触发)。归因
-待 pre-D264 二进制复核, 记在下面这条未决项里。
+该 TU 里**没有任何 C++ 模板** (`template_depth` 恒 0, 第 1 层的搬迁不可能触发)。
+**归因已坐实**: 用 `git worktree` 把 D263 (`27dde0e`) 的二进制单独建出来跑同一 TU,
+首错逐字相同 (`undeclared identifier: is_gty`) —— 这一只是 D262/D263 那一站带进来的,
+不是 D264; 新开台账 #54 追它 (复现比真实文件小, 说明还有第三个上下文因素)。
 测试 `d264_dependent_local_class_belongs_to_instantiations_not_tu_scope` 钉住三条契约。
 套件 **2270 passed / 2 既有失败** (`member_access_on_reference_param_drives_instantiation`、
 `gvn_reuses_prior_add`), 零回归。
@@ -2404,3 +2406,59 @@ parser 认不下, 整条类声明降级成 Opaque (下一站 D265 的靶子)。
 - 偏特化**内联类体**那条解析路径 (parse_template_decl 里的 partial-spec 探针) 没有
   套 `in_template_scope`, 那里的体内依赖型定义仍按旧行为拉平 (实测未挡路, 因为
   真实 vec.h 的体内定义都在行外定义里)。
+
+## D265 (2026-10-17): 非类型模板形参可以写成**函数指针 declarator**
+
+D264 之后 generator 榜首换成 `unsupported opaque declaration: <typename Descriptor, bool Lazy,`
+**20/34**。`DCC_PARSE_TRACE=1` 把真实失败点定在 `gcc/hash-table.h:463-470` 的迭代器惯用法:
+
+```cpp
+template<typename Descriptor, bool Lazy,
+	  template<typename Type> class Allocator>
+template<typename Argument,
+	 int (*Callback) (value_type *slot, Argument argument)>
+void hash_table<Descriptor, Lazy, Allocator>::for_each (Argument argument);
+```
+
+模板模板形参带默认实参 (`template<typename Type> class Allocator = xcallocator`) 本身是
+支持的 (G11 的 `TemplateParam::template_params` + 既有默认值臂, 夹具 `/tmp/d265/a1.cpp`
+当场通过), 真正拒收的是**第二条头里的 NNTP 写成 `int (*Callback) (…)`**:
+`[temp.param]/1` 的 `parameter-declaration` 在 `decl-specifier-seq` 之后可以跟**任何**
+declarator, 而既有三条臂 (无名 pack / D100·D172·D206 无名形参 / M30.1 有名形参) 一律
+要求类型词后面直接是标识符, 于是撞上 `(` 即整条 `Err` → 顶层容错把声明吞成
+`CppDecl::Opaque` → sema 硬报那句 `unsupported opaque declaration`。
+
+改法 (`src/cpp/parser.rs`): 新增一条只接管「此前必败」形态的臂 +
+`try_parse_fn_pointer_nttp` / `parse_fn_pointer_nttp_inner`, 把种类折成
+`Pointer { to: Function { ret, params } }`; **参数表复用函数 declarator 的同一台机器**
+`parse_param_list`, 所以 `value_type *slot` / `Argument argument` / 引用 / cv / `...`
+不必再写第二份规则 (规则重复必然漂移, 这里漂移就是静默错类型)。形态不符时恢复词法位置,
+逐字不改任何既有成功路径; `(*name)(params) = 默认值` 显式**不接手** (GCC 树里没有这一
+形态), 让旧路径给出它原本的硬错, 而不是把默认值吞成「无默认」。
+
+实测 (`DCC_BIN` 指向新二进制, JOBS=3):
+- 夹具 `/tmp/d265/a1.cpp` (模板模板形参带默认) 与 `/tmp/d265/a2.cpp` (hash-table.h:463-470
+  的 `for_each` 完整形状, 含 `typedef typename Descriptor::value_type`) 都 `wrote`, g++
+  `-fsyntax-only` 同判。
+- generator 34 只 TU: 那条 20 枚的墙**整族消失**, 榜首下沉为
+  `unsupported opaque declaration: <typename T, T zero = T (0)>` **18 枚** ——
+  `gcc/wide-int.h` 的 `template <typename T, T zero = T (0)> class generic_wide_int`,
+  即**NNTP 的默认值是函数式转换 `T (0)`** (依赖类型 + 括号常量), 下一站 D266 的靶子。
+  同一次排行里新露出的单点: `member access on non-class type` 4 枚、
+  `genmatch` 的 `struct { … } args[30];` + 后续语句整条 OpaqueStmt、
+  `gencfn-macros` 的 `'Traits' not found in qualified name`。
+- 通过数 7/34 不变 (台账 #23: lowering 遇第一个硬错即返回, 计数只看首错)。
+- 测试 `d265_fn_pointer_non_type_template_param` 钉住「形参名 / 种类 = 指向函数的指针 /
+  参数表逐项留下 / 外层既有臂的默认值不丢 / 两条路径都不降级 Opaque」。
+套件 **2271 passed / 2 既有失败** (`member_access_on_reference_param_drives_instantiation`、
+`gvn_reuses_prior_add`), 零回归。
+
+**未覆盖 (如实登记)**: 函数指针 NNTP 的**实例化** (以真实函数作实参去推 `Callback`) 没有
+建模 —— `for_each` 被真正调用时会在下游硬错, 本轮只保证「声明语法不再整条吞掉」;
+`(*name)(params) = 默认值` 形态照旧硬错; 成员模板那层的类外定义并回 (`D11`) 与这条新臂
+的相互作用未经端到端验证 (18 枚 TU 走不到那里, 因为更前面的 `T (0)` 先挡)。
+
+另: `gengtype-parse` 的 `undeclared identifier: is_gty` 已用 `git worktree` 建出的
+**D263 (27dde0e) 二进制**复核 —— 首错逐字相同, 即这一只不是 D264 造成的, 是 D262/D263
+那一站带进来的 (台账 #54)。两个最小复现都能编过, 说明还有第三个上下文因素, 需要拿真实
+函数体 shrink。

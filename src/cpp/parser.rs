@@ -5891,6 +5891,46 @@ impl<'a> CppParser<'a> {
                     },
                 }
             }
+            // D265 [temp.param]/1 + [dcl.fct.type]: **函数指针形态的非类型模板形参**
+            // ```cpp
+            // template<typename Argument,
+            //          int (*Callback) (value_type *slot, Argument argument)>
+            // void hash_table<Descriptor, Lazy>::for_each (Argument argument);
+            // ```
+            // (`gcc/hash-table.h:463-470` 与 `:1153-1186` 的迭代器惯用法, 实测
+            // **20/34** 只 generator TU 的首错)。NNTP 的 declarator 可以是
+            // `(* 名字) (参数表)`, 而既有三臂一律要求「类型词后面是标识符」
+            // (`expect_ident`), 撞上 `(` 就整条 Err → 顶层容错降级 Opaque →
+            // sema 硬报 `unsupported opaque declaration: <typename Descriptor, bool Lazy,`。
+            // 参数表复用**函数 declarator 的同一台机器** `parse_param_list`, 于是
+            // `value_type *slot` / `Argument argument` / 引用 / cv / `...` 都不必再写
+            // 一份规则 (规则重复必然漂移, 而漂移在这里是静默错类型)。
+            if !has_kw {
+                let saved_lex = self.lex.clone();
+                let saved_peek = self.peek.clone();
+                if let Some((pname, pty)) = self.try_parse_fn_pointer_nttp() {
+                    params.push(TemplateParam {
+                        name: pname,
+                        default: None,
+                        non_type: Some(pty),
+                        is_pack: false,
+                        template_params: None,
+                    });
+                    if matches!(
+                        &self.peek,
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::Comma,
+                            ..
+                        }))
+                    ) {
+                        self.bump();
+                        continue;
+                    }
+                    break;
+                }
+                self.lex = saved_lex;
+                self.peek = saved_peek;
+            }
             let non_type = if has_kw {
                 None
             } else {
@@ -10837,6 +10877,58 @@ impl<'a> CppParser<'a> {
             }
         }
         Ok(Some(MangleType::ptr(Box::new(pointee))))
+    }
+
+    /// D265: 尝试解析**函数指针形态的非类型模板形参** `type (*name) (params)`。
+    ///
+    /// 形态不符时恢复词法位置并返回 `None`, 让调用方把这一参数交回既有各臂 ——
+    /// 这条臂只接管「此前必败」的形态, 逐字不改任何既有成功路径。
+    ///
+    /// 不支持 `= 默认值` (GCC 树里没有这一形态): declarator 之后紧跟 `=` 时回滚,
+    /// 由既有路径给出它原本的硬错, 而不是把默认值吞掉当无默认。
+    fn try_parse_fn_pointer_nttp(&mut self) -> Option<(String, MangleType)> {
+        let (name, fty) = self.parse_fn_pointer_nttp_inner()?;
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Assign,
+                ..
+            }))
+        ) {
+            return None;
+        }
+        Some((name, fty))
+    }
+
+    fn parse_fn_pointer_nttp_inner(&mut self) -> Option<(String, MangleType)> {
+        use crate::cpp::mangle::CvBits;
+        let ret = self.parse_mangle_type().ok()?;
+        // `(`
+        if !matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        ) {
+            return None;
+        }
+        self.bump();
+        if !self.at_tok(TokKind::Star) {
+            return None;
+        }
+        self.bump(); // *
+        let name = self.expect_ident().ok()?;
+        if !self.at_tok(TokKind::RParen) {
+            return None;
+        }
+        self.bump(); // )
+        let ps = self.parse_param_list().ok()?;
+        let fty = MangleType::Function {
+            ret: Box::new(ret),
+            params: ps.into_iter().map(|(_, t)| t).collect(),
+        };
+        Some((name, MangleType::ptr_cv(CvBits::default(), Box::new(fty))))
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<(String, MangleType)>, CppParseError> {
@@ -23899,6 +23991,65 @@ mod tests {
         let q = &params.params[2];
         assert_eq!(q.non_type, Some(MangleType::Bool), "种类必须是 bool: {q:?}");
         assert!(q.default.is_some(), "sizeof==sizeof 的默认式必须留在 AST: {q:?}");
+    }
+
+    /// D265 [temp.param]/1 + [dcl.fct.type]: 非类型模板形参可以写成**函数指针
+    /// declarator** —— `gcc/hash-table.h:463-470` 的迭代器惯用法
+    /// ```cpp
+    /// template<typename Argument,
+    ///          int (*Callback) (value_type *slot, Argument argument)>
+    /// void hash_table<Descriptor, Lazy>::for_each (Argument argument);
+    /// ```
+    /// 实测 **20/34** 只 generator TU 的首错就是它: 旧代码的三条臂一律要求「类型词
+    /// 后面是标识符」(`expect_ident`), 撞上 `(` 就整条 `Err` → 顶层容错把整段声明
+    /// 吞成 `CppDecl::Opaque` → sema 硬报
+    /// `unsupported opaque declaration: <typename Descriptor, bool Lazy,`。
+    #[test]
+    fn d265_fn_pointer_non_type_template_param() {
+        let src = b"template<typename Argument, int (*Callback) (int *slot, Argument argument)>\n\
+             struct for_each_traits;";
+        let mut p = CppParser::new(src, "test.cpp");
+        let d = p.parse_top_level().unwrap();
+        assert!(
+            !d.iter().any(|x| matches!(x, CppDecl::Opaque(_))),
+            "函数指针 NNTP 不得降级成 Opaque: {d:?}"
+        );
+        let params = d206_find_template_params(&d, "for_each_traits")
+            .unwrap_or_else(|| panic!("D265AST {d:?}"));
+        assert_eq!(params.params.len(), 2, "{:?}", params.params);
+        let q = &params.params[1];
+        assert_eq!(q.name, "Callback", "形参名在 `(* 名字)` 里: {q:?}");
+        assert!(q.default.is_none(), "这一形态没有默认实参: {q:?}");
+        let Some(MangleType::Pointer { to, .. }) = q.non_type.as_ref() else {
+            panic!("NNTP 的种类必须是指向函数的指针, 实得 {:?}", q.non_type);
+        };
+        match &**to {
+            MangleType::Function { ret, params: ps } => {
+                assert!(matches!(**ret, MangleType::Int), "返回类型 int: {ret:?}");
+                assert_eq!(ps.len(), 2, "参数表要逐项留下, 不许吞掉: {ps:?}");
+            },
+            other => panic!("期望函数类型, 实得 {other:?}"),
+        }
+
+        // 真实形状: 函数指针 NNTP 出现在**类模板成员模板**的头里 (hash-table.h 就是
+        // 这一层), 同样不得降级; 外层 `bool Lazy = false` 的默认值走既有臂, 逐字不变。
+        let src2 = b"template<typename Descriptor, bool Lazy = false> class hash_table {\n\
+             public:\n\
+             template<typename Argument, int (*Callback) (int *slot, Argument argument)>\n\
+             void for_each (Argument argument);\n\
+             };";
+        let mut p2 = CppParser::new(src2, "test.cpp");
+        let d2 = p2.parse_top_level().unwrap();
+        assert!(
+            !d2.iter().any(|x| matches!(x, CppDecl::Opaque(_))),
+            "成员模板里的函数指针 NNTP 不得降级成 Opaque: {d2:?}"
+        );
+        let outer = d206_find_template_params(&d2, "hash_table").unwrap_or_else(|| panic!("{d2:?}"));
+        assert!(
+            outer.params[1].default.is_some(),
+            "既有臂 (bool Lazy = false) 的默认值不得丢失: {:?}",
+            outer.params[1]
+        );
     }
 
     /// D206 测试助手: 递归 (含 namespace 体内) 找**被模板化的那个类名**对应的
