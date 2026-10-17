@@ -945,6 +945,54 @@ D219 之后首错文本变成 `'includes_p' not found in qualified name`。本�
 `hir_of_src` (纯 sema 路线) 上仍报 `'T' not found in qualified name`, 而 driver 路线替换正确
 —— 函数模板实参表在两条路线上代入的节点集不同, 那是 [temp.dep.type] 的第二个落点。
 
+## D221 (2026-10-17 01:28–01:54): 类内转换函数从未被认领 + 容错越界
+
+上一档把目标钉在「`scalar_int_mode` 自己的成员表就是缺的」。今天把它读到底, 结论是
+**两个各自独立的缺陷叠在一起**, 都不是 GNU 属性、也不是 ctor:
+
+### 1. 类体内裸 `operator` 起手的成员声明没有任何分支认领它
+
+`is_operator_fn_start_at` 的形式 D 写作 `Some(p) if p > j`, 注释的理由是「裸 `operator`
+开头的那条由 `parse_member_decl` 自己的显式分支分流」。**这个前提是假的**:
+`parse_member_decl` 里三条 operator 调用点 (7837 / 8106 / 8241) 全部经由同一个判据,
+没有任何分支认领 `CppTok::Kw(CppKw::Operator)` 起始的成员声明 —— 于是整条落到
+`Err(Unsupported("class member"))`。
+
+这不是「GCC 恰好踩到的生僻写法」, 而是 [class.conv.fct]/1 的核心形态: **转型函数没有
+书写出来的返回类型**, 转换目标属于 operator-function-id 本身, 所以它在类体里**必然**以
+`operator` 起手 (`operator machine_mode () const`)。同理 `explicit operator bool ()`
+这一 C++11 智能布尔惯用法 (前导 `explicit` 已被判据跳过, 仍是 `p == j`) 今天也全部降级。
+
+修法改判据本身 (`p >= j`)。词法上能作为成员声明首 token 的 `operator` 只有
+operator-function-id 一种来源 ([over.oper]/1), 不与 ctor / 成员变量 / 函数指针分支争抢。
+
+### 2. 容错恢复把「下一条成员」一起吃掉 (放大器, 也是误导源)
+
+`skip_to_member_end` 只把 `;` 当边界。带函数体的成员失败时, 它会越过自己的 `}`,
+沿 `(` `)` `{` `}` 的平衡计数一路走到**下一条**声明的 `;` 才停 —— 一次降级损失两条成员。
+这正是我此前反复二分不出「为什么只丢紧跟其后的那一个」的原因: 丢的从来不止一个,
+而诊断只报第一个被引用的。
+
+边界按 [class.mem]/1 的两种成员形态取先到者: 无体声明止于 `;`, **带函数体的定义止于
+闭合其最外层 `{…}` 的 `}`** (其后 C++11 允许的空声明符 `;` 一并消费)。
+
+### 实测
+
+| 判据 | 修前 | 修后 |
+| --- | --- | --- |
+| `/tmp/y2_body_two_statics.cpp` (转换函数带体, 类内首位) | `'a' not found` | 干净 |
+| `/tmp/t58.cpp`, `/tmp/v4_convop.cpp` (GCC machmode 原形) | `'includes_p' not found` | 干净 |
+| `explicit operator bool ()` (`/tmp` 新夹具) | 降级 Opaque | 登记为 OperatorFn |
+| lib 测试 | 2243 passed / 2 failed | **2247 passed / 2 failed** (新增 4 条, 2 条既有失败不变) |
+| generator 探针 (`JOBS=3`, 01:53) | 8 pass / 26 fail, 25 例同报 `includes_p` | 8 pass / 26 fail, **错误面全换**: 19 例 `no matching function for call to 'safe_as_a(p_rtx_expr_list)'`, 6 例 `__dcc_template_mode_traits_scalar_int_mode is not a value`, 1 例 `fscanf` OpaqueStmt |
+
+通过数没动 (墙从来不是靠通过数排队的), 但 qualified-name / 类体成员这一整层**已经清空**:
+没有任何一例还报「成员找不到」。新榜首 `safe_as_a` 是重载决议/模板候选排除
+(`gcc/gensupport.h`、`rtx.h` 一族, 19/26), 下一档从它开始。
+次要的 `__dcc_template_mode_traits_scalar_int_mode is not a value` (6 例) 是本档那条
+转换函数的**下游**: `mode_traits<scalar_int_mode>` 的 `dyn_cast` 桩里把类别名当值用,
+待 `safe_as_a` 之后一起复测。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
