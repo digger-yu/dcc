@@ -1641,7 +1641,17 @@ impl<'a> TplResolver<'a> {
                     // D223 排查: 显式实参分支的推导**必须**先拿到每个调用实参的类型。
                     // 走到这里说明某个实参表达式推不出类型, 保守不实例化 (与隐式支
                     // 同向), 但代价是本例随后被记成「候选全灭」。
-                    eprintln!("[tpl] {name}: 显式前缀分支实参类型推导失败 (targs={targs:?})");
+                    eprintln!(
+                        "[tpl] {name}: 显式前缀分支实参类型推导失败 (targs={:?} 实参={})",
+                        targs,
+                        args.iter()
+                            .map(|a| {
+                                let s = format!("{a:?}");
+                                s.chars().take(300).collect::<String>()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    );
                 }
             }
             let Some((idx, resolved)) = resolved else {
@@ -2148,7 +2158,17 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             Some(MangleType::ptr(Box::new(MangleType::Char)))
         },
         CppExpr::Ident(n) => env.lookup(n),
-        CppExpr::This => env.class.clone().map(MangleType::Class),
+        // D225 [class.this]: `this` 是**指针** prvalue ("pointer to cv T"), 不是 T 本身。
+        // 过去这里返回按值的 `Class(当前类)`, 于是 `this->fld` 这条链在
+        // `PtrMember` 的 `match bt { Pointer{..} => .., _ => None }` 上直接落空 ——
+        // **类体内**内联成员函数里凡是 `this->…` 进模板调用实参位置的都推不出类型
+        // (实测 GCC `rtx_jump_insn::jump_target ()` 的
+        // `safe_as_a <rtx_code_label *> (((this)->u.fld[7]).rt_rtx)`, generator
+        // 18/26 TU 的当前首错)。`ThisMember` 是另一条支 (非限定 `x` 直接命中成员),
+        // 它按成员名查本类字段, 不经这个类型, 因此本处改动不影响它。
+        // cv 位不在这里补: `TplEnv::class` 只记类名, const/volatile 的隐式对象参数
+        // 信息由签名一侧承担, 指针本体身份先修对。
+        CppExpr::This => env.class.clone().map(|c| MangleType::ptr(Box::new(MangleType::Class(c)))),
         CppExpr::ThisMember(m) => env
             .class
             .as_ref()
@@ -6764,6 +6784,25 @@ struct B : rtx_def {};
 B *g(rtx_insn *insn) { return safe_as_a <B *> (((insn)->u.fld[7]).rt_rtx); }
 ";
         native_hir_of_src(src).expect("继承来的成员必须能在基类里查到");
+    }
+
+    /// D225 判据: `this` 是**指针** ([class.this])。类体内内联成员函数里
+    /// `this->u.fld[7].rt_rtx` 这类链作模板调用实参时, 过去 `This` 按值返回当前类,
+    /// `PtrMember` 的 `Pointer{..}` 匹配落空 → 实参类型推不出 → 候选全灭
+    /// (GCC `rtx_jump_insn::jump_target ()` 的 `safe_as_a <rtx_code_label *>` 形态)。
+    #[test]
+    fn d225_this_pointer_chain_infers_inside_a_member_function() {
+        let src = "\
+union rtunion { struct rtx_def *rt_rtx; long rtl_int; };
+struct rtx_def { int code; union u { rtunion fld[8]; } u; };
+struct rtx_insn : public rtx_def {};
+template <typename T, typename U> inline T safe_as_a (U *p) { return p ? (T) p : (T) 0; }
+struct B : rtx_def {};
+struct jump : rtx_insn {
+  B *target () const { return safe_as_a <B *> (((this)->u.fld[7]).rt_rtx); }
+};
+";
+        native_hir_of_src(src).expect("this->… 链在成员函数里必须推得出类型");
     }
 
     /// **验收面全表**: 三档链接性各走一遍真实降级, 绑定必须一对一。
