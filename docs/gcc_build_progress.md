@@ -1226,6 +1226,49 @@ D224 之后 18 例的首错键推进到 `safe_as_a(p_rtx_code_label)`, 而 `fiel
 `dyn_cast<T>` 的实例体里把「类」身份的名字当**值**用 —— 即 `mode_traits<X>::…` 这类
 依赖名的**取值**路径没走通 (task #19/#28 的近亲)。下一档从 `genconstants.cc` 的最小式起。
 
+## D232 (2026-10-17 03:35–03:56): 嵌套 enum 是**成员类型名** —— `typename C<T>::E (x)` 是函数式转换
+
+D225 之后榜首 18 例换成
+`identifier '__dcc_template_mode_traits_scalar_int_mode' is not a value (它登记的类别是 class; 使用点: __dcc_tplfn_dyn_cast_280_scalar_int_mode)`。
+
+忠实复现 `/tmp/sa/m3.cpp` (逐字照 `gcc/machmode.h` 抄: 主模板里 `enum from_int { dummy = MAX_MACHINE_MODE };`
++ `machine_mode` 特化 + `scalar_int_mode::from_int` typedef + `dyn_cast` 体里的
+`return T (typename mode_traits<T>::from_int (m));`) —— g++ `-fsyntax-only` 干净,
+dcc 报错与真机**逐字一致**。排除法钉死到 enum 这一位:
+
+| 夹具 | `mode_traits<T>` 里的 `from_int` | g++ | dcc |
+| --- | --- | --- | --- |
+| `/tmp/sa/m5.cpp` | `typedef machine_mode from_int;` | 干净 | **通过** |
+| `/tmp/sa/m3.cpp` | `enum from_int { dummy = … };` | 干净 | `… is not a value` |
+
+⇒ 根因只有一处: 取「类作用域里的类型成员」的**唯一真源**
+[`TemplateRegistry::class_alias_target`](../src/cpp/template.rs) 只认 `CppDecl::Typedef`
+(以及成员别名模板), 完全不看 `CppDecl::Enum`。而 [dcl.enum]/2 规定带标识符的
+enum-specifier 把该标识符引入为**类型名** —— 写在类体里它就是成员类型名, 与 typedef 同
+一地位。[expr.type.conv] 的函数式转换 `typename C<T>::E (x)` 因此取不到目标类型,
+调用点退化成品名当值用的硬错。
+
+修法: `class_alias_target` 的空实参分支加一条 `CppDecl::Enum` → `MangleType::Class(名字)`,
+键的书写沿用 [`resolve_links`] 对嵌套类同一约定 (嵌套类型按自己的名字登记)。
+`instance_typedef` 与链式解析都走这条真源, 所以一处改动同时覆盖两段与多段形态。
+
+### 实测
+
+- `/tmp/sa/m3.cpp`: 修前报错 → 修后 `-c` 通过。
+- 运行时对拍 `/tmp/sa/m6.cpp` (带 `main`, 打印 `dyn_cast` 结果的 mode): **dcc `0` == g++ `0`**。
+- lib 测试: 2252 → 2253 passed / 2 failed (新增 1 条 `d232_…`, 既有 2 条不变; 无回归)。
+- generator 探针 (03:55): 8 pass / 26 fail 总数不变, 但 18 例的
+  `__dcc_template_mode_traits_… is not a value` **全部消失**; 新榜首 19 例是同族的另一张表:
+
+  ```
+  'from_int' not found in qualified name (完整路径 scalar_mode::, 限定符解析为类别名 'scalar_mode')
+  ```
+
+  即 `machmode.h:495` 的 `class scalar_mode { typedef mode_traits<scalar_mode>::from_int from_int; … }`
+  —— 普通类 (非实例) 的**限定成员查表**这一侧还没有同样的类型成员口径 (sema 的类成员符号表,
+  与刚修的注册表是两张表)。次席: `vec_safe_space(…)` 5 例 (GCC 自己 `vec.h` 的
+  变参模板调用) 与 `maybe_ne` / `fscanf` 逗号式各 1 例。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
