@@ -3753,6 +3753,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
                 .collect();
             CppDecl::Class(ClassDecl {
                 name: c.name.clone(),
+                align: Vec::new(),
                 is_struct: c.is_struct,
                 is_union: c.is_union,
                 bases: new_bases,
@@ -4150,6 +4151,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
         },
         CppDecl::Class(c) => CppDecl::Class(ClassDecl {
             name: c.name.clone(),
+            align: Vec::new(),
             is_struct: c.is_struct,
             is_union: c.is_union,
             bases: c.bases.clone(),
