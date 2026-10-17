@@ -2772,3 +2772,25 @@ D270 一站的教训, 记下来免得再被误判成回归:
 `out-of-line member 'test': unknown class 'is_a_helper<rtx_expr_list *>'` —— 榜首还是 #57,
 本站修的是它后面的那一层。套件 `cargo test --release cpp::` = **986 passed / 1 failed** (基线 982/1, 多出的 4 条是本站新增用例),
 唯一失败仍是既有的 `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`。
+
+## 普查 (HEAD f3363a7, D269+D270+D272 之后, generator 34 只)
+
+**通过 7 → 8** (`gengtype-parse` 在普查口径下确认恢复, 不只是手工单 TU 复现)。身份:
+
+| 枚数 | 首错 | 台账 |
+|---|---|---|
+| 18 | `out-of-line member 'test': unknown class 'is_a_helper<rtx_expr_list *>'` | #57 |
+| 4  | `member access on non-class type` | 未立账 (D272 后新露) |
+| 2  | `OpaqueStmt(...)` (`genhooks` 的逗号表达式组; `genmatch` 的 `enum arg_kind {…} args[30];` 块作用域定义 + 数组声明符) | #59 家族 / 待立账 |
+| 1  | `no matching function for call to 'maybe_ne(t_poly_int_n1_ushort, ushort)'` | #48 候选 |
+| 1  | `'Traits' not found in qualified name` | #19 |
+
+#57 仍是唯一榜首, 且它的实现路线在本站查清了一件事, 记下来免得下站重走: **不要用
+「有没有 `template<>` 头」当判据去放宽 `resolve_template_id_class_symbol`** —— D204 那两条
+契约钉的形状 (`template <typename T> struct tr { static int f(const T&); }; int tr<int>::f(...)`
+与 `wi::traits<int>::get`) 的**共同点是成员非模板**, 而 rtl.h:476 / is-a.h 的 `test`
+是**成员模板** (`template <typename U> static inline bool test (U *p);`)。按 [basic.def.outside]/2
++ [temp.expl.spec]/1, 「为某个特化定义一个成员模板」与「为某个特化定义一个非模板成员」在语言里
+本来就是两条不同的规则 (后者才需要 `template<>`), 所以判据应当是**成员是不是成员模板** ——
+它直接对应合法性, 而不是对应某一种书写。注意这条路的未知数: 实例类的成员表里到底有没有
+`test` 这一枚成员模板 (台账 #44「把类外成员模板定义并回宿主成员表」仍未完成), 下站先查这个。
