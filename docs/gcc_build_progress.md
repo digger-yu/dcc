@@ -1733,6 +1733,44 @@ emit#73 ns=[]     __dcc_template_wi_int_traits_trailing_wide_int_storage  bases=
 `canonical_name` / `key_for` / `instance_class_name`, 且要防「全局 `Foo` 与 `ns::Foo`
 被误判同一个」这种静默错绑 —— 单独一轮做, 顺序不能压缩。
 
+## D241 尝试与结论 (2026-10-17 07:51–08:01): 身份归一的真源找到了, 但它会撞开第二道墙
+
+按「同一个特化只能有一个类实体」([temp.spec]/5) 直接动手, 三处改动 (完整补丁留在
+`.work_tmp/D241_identity_fix.patch`, 未提交):
+
+1. `template.rs::canonical_name` 的前缀扫描**只看 `templates` 一张表**。主模板只有前置
+   声明、全部实体是特化的模板 (`gcc/wide-int.h:427` 的 `int_traits`, 前置声明按 D204
+   **从不** `register`) 在 `templates` 里一枚都没有 ⇒ 扫不到前缀 ⇒ 短名原样返回 ⇒
+   `int_traits<X>` 与 `wi::int_traits<X>` 两种书写各走各的键。改成同时扫
+   `templates` / `partials` / `full_specs` / `fwd_class_templates.prefixes`
+   (后者本来就按「裸名 -> 前缀集」记账, 且空串=全局, 按既有歧义规则**不猜**)。
+2. `native.rs::collect_templates_from_decl` 的 `PartialSpec`/`FullSpec` 臂原本按
+   **书写形态登记两枚** (短名 + `前缀::短名`) —— 这正是两种书写能各命中一枚的原因。
+   改成命名空间内只登记限定名一枚 (全局仍登记裸名)。
+
+实测 (仅迭代 target, 未污染共享二进制):
+
+- **双实体确实塌成一个**: genattr-common 的发射序里
+  `__dcc_template_int_traits_trailing_wide_int_storage` 与
+  `__dcc_template_wi_int_traits_trailing_wide_int_storage` 两行合成一行 (旧 emit#8 +
+  #73 → 新 emit#7)。
+- 既有夹具 `it1`/`it2`/`it4` 全绿, `it5` 端到端仍与 g++ 同为 `256 1 7 42 4 0`。
+- **两条 D204 单测转红** (2260 passed / 4 failed, 多出的两条正是这两条):
+  1. `d204_bare_and_qualified_type_argument_are_the_same_entity` 的
+     `prefix_of` 在函数名里找 `__dcc_template_tr_` 这个**旧形状的针**; 实例名归一到
+     限定形 (`__dcc_template_ns_tr_…`) 后两侧都取不到前缀 ⇒ 报 `前缀 "" vs ""`。
+     这是**测试的针过时**, 不是两侧不一致 —— 但把它改针之前必须先确认真的是同一实体。
+  2. `d204_specialization_redeclared_with_qualified_head_is_parsed` 是**真缺口**:
+     `out-of-line member 'f': unknown class 'ns::tr<ns :: X>'` —— 类头文本是 parser 的
+     token 拼接 (`ns :: X` 带空白), 原本走短名那条路时被绕过, 归一之后这条文本进了
+     「按字面类名查 sema」的路径。`normalize_written_arg_text` 目前只在
+     `register_partial`/模式匹配那几处跑 (template.rs:1179/3060/3635/3897),
+     **类外定义的类头这一侧没有**。
+
+⇒ 结论: 归一方向是对的, 但它下面压着**两个**独立缺口 (过时的测试针 + 类头书写态未
+归一), 必须一起补完再落地, 否则就是把 18 个 TU 的墙换成 2 条回归。已回退到 D240,
+共享二进制仍是 D240 那次测过的 `990cf69c…`。任务 #39 保留完整现场与顺序要求。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
