@@ -2005,3 +2005,37 @@ D239 / D244 / D246 是同一件事的三个侧面: **去重短路只该省掉重
 2. genchecksum: Link errors for missing runtime functions
    - dccpp_make_shared, dccpp_shared_ptr_inc/dec
    - dccpp_swap_bytes, strlen, strncmp, memcmp (C library name mangling)
+
+## D247 (07efe5e) 实例落位缺的上界: 首次请求点 (poly_int 家族 24 TU -> 0)
+
+判据: 落位锚点原先只有**下界** `max(模板定义锚点, 使用点)`。D242 会按依赖边把锚点**上抬**
+(依赖者不得早于被依赖者)。工作表先把源声明扫完、之后才回头处理实例, 所以「被依赖者被
+一条更晚的源声明首次请求」是常态 —— 上抬于是可以把依赖者抬到它自己的第一个消费者之后,
+违反 [class]/2 (成员类型在类定义处须已完整), 报 `invalid use of incomplete type`。
+
+实测 (`gcc/insn-modes.h` + `gcc/machmode.h`, genmddeps.cc):
+`mode_size_inline` 在过滤后顶层 472, 它按值用 `poly_uint16` = `poly_int<1, unsigned short>`。
+该实例首次请求 472 → 被抬到 527 (其成员 `poly_int<1, unsigned long>` 首次请求 517,
+再往下 `poly_int<1, long>` 527) → 被第二个消费者 `mode_nunits_inline` (473) 的 D246 cap
+拉回 **473** —— 差一格, 落在自己的第一个消费者之后。generator 24/34 TU 卡在这条上。
+
+修法 (`push_out` 一处, 不挑模板种类): 首次请求同时记成**上界** `caps.push((idx, point.top))`;
+上界照旧沿依赖边下传, 所以「依赖者不早于被依赖者」不被破坏, 父子一起提前到同一桶内按后序排。
+
+诊断同步修好三处会误导人的地方 (都进 `DCC_TPL_DEBUG`):
+* 锚点列原先索引**未过滤**的 `rewritten`, 打的「这条锚点是什么」全是错位的那一条 (现在按
+  `filter_template_decls` 同判据过滤后取, 与 `collect_templates` 的 `live` 同源);
+* 发射项只打 `Class` —— 而上抬的父项常是**函数模板实例**, 筛掉等于把那条边藏起来
+  (`DCC_TPL_DEBUG_ALL=1` 现在连 `fn/typedef/namespace` 一起打);
+* 新增 `raise#<slot> eff a->b by child#<slot> <kind> <name>` 与 `slot=` 列:
+  `emit#` 是排序后的**终序**, `raise#` 用的是 `out` 的**槽号**, 两者不同源, 不对齐就会把
+  「谁抬我」读到完全不相干的一项上。
+
+新夹具 (判别式): `d247_first_request_point_caps_the_raised_anchor` —— `C1{P<int>}` 在 472
+那一类位置首次请求 `P<int>`, `C2{Q<int>}` 更晚请求 `P<int>` 的成员类型 `Q<int>`;
+把 cap 那一行注掉即翻红 `invalid use of incomplete type '__dcc_template_P_int'`。
+
+测量: generator 8/34 (未变, 因为 lowering 在第一条硬错就停 = #23), 榜首从
+`poly_int_n1_ushort` (24 TU) 换成 `vec_p_char_va_heap_vl_embed` (23 TU)。后者是**另一条**
+根因 (同锚点桶内缺依赖边, 不是 cap 缺失), 记账为 #43。套件 2262 passed / 2 既有失败,
+零回归; `/tmp/d233/it1 it2 it4` 通过, `it5` 端到端 `256 1 7 42 4 0` 与 g++ 一致。
