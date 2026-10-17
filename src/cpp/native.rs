@@ -396,6 +396,27 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             is_static: *is_static,
             is_inline: true,
         },
+        // D251: 静态成员函数模板的单态化产物是**一个函数实体** ([basic.def.outside]/1 +
+        // [temp.inst]/1); 静态成员本来没有 `this` ([class.static.data]/1), 所以按顶层
+        // FreeFn 发出即可被 sema 与链接层照常处理。这里 `is_static` 取 false: 成员声明上
+        // 的 `static` 说的是「无 this」, 不是内部链接 —— 模板特化是模糊链接
+        // ([temp.spec]/6 + [basic.link]/6), 与上面 FreeFn 支同一判据。
+        CppDecl::MemberFn {
+            ret,
+            params,
+            body,
+            is_noexcept,
+            ..
+        } => CppDecl::FreeFn {
+            ret: ret.clone(),
+            name: new_name,
+            params: params.clone(),
+            body: body.clone(),
+            is_noexcept: *is_noexcept,
+            trailing_ret_type: None,
+            is_static: false,
+            is_inline: true,
+        },
         other => other.clone(),
     }
 }
@@ -2093,14 +2114,28 @@ impl<'a> TplResolver<'a> {
         let name = match &*f {
             CppExpr::Ident(n) => n.clone(),
             CppExpr::QualifiedAccess(path, n) => {
-                if path.is_empty()
-                    || path.iter().any(|p| {
-                        self.env.class_fields.contains_key(p) || self.reg.has_template_named(p)
-                    })
-                {
+                if path.is_empty() {
                     return;
                 }
-                n.clone()
+                // D251: 限定名里出现**类**时原先一律早退 (判据见上面 M52 注释), 这一条
+                // 把「静态成员函数模板的限定调用」也挡在推导之外: `va_heap::reserve (v, n)`
+                // ([basic.lookup.qual]/1 + [temp.decls]/1.2) 走不到单态化, 而 sema 的限定
+                // 查找只认 Function/Variable 符号 ⇒ `'reserve' not found in qualified name`
+                // (GCC gcc/vec.h:282/304/1973, generator 23/34 TU 榜首)。
+                // 现在按**全限定名**问注册表: 只有 `heap::reserve` 确实登记成模板才进推导,
+                // 其余类限定调用 (普通静态成员、非模板) 保持旧行为交回 sema, 不扩权。
+                let qname = format!("{}::{}", path.join("::"), n);
+                let path_has_class = path.iter().any(|p| self.env.class_fields.contains_key(p));
+                if path_has_class && self.reg.has_template_named(&qname) {
+                    qname
+                } else if path
+                    .iter()
+                    .any(|p| self.env.class_fields.contains_key(p) || self.reg.has_template_named(p))
+                {
+                    return;
+                } else {
+                    n.clone()
+                }
             },
             _ => return,
         };
@@ -2169,7 +2204,9 @@ impl<'a> TplResolver<'a> {
         // 连续段 且该段全 Some」时逐位补齐; 含包时不用 args.len() 倒推槽位 (会错补)。仅真调用 (is_call) 补。
         if is_call {
             let (nparams, has_pack) = match &self.reg.templates[idx].decl {
-                CppDecl::FreeFn { params, .. } => (
+                // D251: 成员函数模板与自由函数模板同一条补齐默认实参的规则 (两支都有
+                // 同类型的 `params`)。
+                CppDecl::FreeFn { params, .. } | CppDecl::MemberFn { params, .. } => (
                     params.len(),
                     params
                         .iter()
