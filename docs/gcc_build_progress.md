@@ -2106,3 +2106,69 @@ D250 = 另一半。引用补齐后 139→105 的边**确实长出来了**, 顺�
 pass 计数仍 8/34 (lowering 首错即停, #23 仍未解)。套件 2264 passed / 2 既有失败, 零回归;
 新判据 `d249_member_access_inside_ternary_drives_instantiation`; `it1/it2/it4` 通过,
 `it5` 端到端 `256 1 7 42 4 0` 与 g++ 一致。
+
+## D253-D255 (237613c): 成员函数模板是同一个实体, 去重不许丢落位边
+
+榜首换人: `'reserve' not found in qualified name` → `undeclared identifier:
+__dcc_tplfn_va_heap_reserve_399_p_char` (24/34 TU)。三层各是一次「同一事实只补了一半」:
+
+- **D253 候选集** (`template.rs`)。`struct va_heap { template<typename T> static void
+  reserve (…); }` 的类内声明在 AST 里是 `FreeFn` 形状, 它的类外定义 (`vec.h:304`, 带体)
+  是 `MemberFn` 形状; `call_candidates_named` 只收 `FreeFn` ⇒ 定义根本进不了候选集,
+  推导命中「只有声明」那枚, 产出**有引用无定义**的符号 (`nm`: `U …`)。放开到
+  `FreeFn | MemberFn` ([temp.decls]/1.2), 再用新的 `type_fingerprint` (只看类型,
+  [over.load]) 在同类型候选里优先取有体的那条。反例要记住: 上一轮把合并做进
+  `fingerprint` 因此**误删**了 `heap::reserve` 与 `wi::neg_p` 两条候选 —— 只改选择、
+  不删表项才是对的。
+- **D254 层剥离** (`native.rs` 收集端)。[expr.ref]/4 的形态按实际来: GCC 全树把向量句柄
+  写成**引用套指针** (`vec<T, va_heap, vl_embed> *&v`), 旧判据只配单层 `Pointer`, 于是
+  `v->space (n)` 既不剥引用也不剥指针, 所指类从不被要求完整。改成「剥尽引用层, `->`
+  再剥一层指针」。
+- **D255 函数侧去重**。`ensure_fn_instance` 的 `seen_fn` 短路整条 `return`, 把 cap 与
+  `deps` 边一起丢了 —— 类侧同一事实 D246/D247 已承载, 函数侧此前完全没有。实测
+  `genattr.cc` 消费者 slot#147 与被调者 slot#108 **锚点同为 2556**, 少了边就排出
+  emit#66(调用方) 早于 emit#70(被调方)。补 `fn_slot: fn_inst_key → out 下标`, 去重时
+  照记 cap + 依赖边。
+
+测量: `va_heap_reserve` 家族 **24 TU → 0**; 夹具 `/tmp/d244/mt3.cpp` 实例符号由 `U` 变
+`W`, 运行值 `14 3 8` 与 g++ 逐位相同; 按 vec.h 写的 `/tmp/d244/mt4.cpp` (引用套指针 +
+`vec<T,va_heap,vl_embed>::embedded_size` 静态成员模板 + 指针成员调用) 运行 rc=6 与 g++
+相同。套件 2264/2 既有, 零回归。
+
+诊断仪器补了一条: `scripts/tpl_probe_one.sh` 用探针记录的**真实 flags** 复现单个
+generator TU (免手拼 `-I/-D`, 手拼出来的首错不是证据)。踩过的坑: `cargo check` 不编
+`#[cfg(test)]`, 加 AST 字段后 13 处测试内构造点要单独 `cargo test` 才暴露。
+
+## D256 (f9db310): `alignas` 从来不在 C++ 词法表里 ⇒ 字段无声消失
+
+新榜首 `member 'm_vecpfx' not found` (23/34 TU)。根因不是模板也不是查找, 是**整条语言
+特性缺失**: `grep alignas src/cpp/*.rs` 零命中。`alignas` 按普通 Ident 落进
+`is_type_specifier` 的「不是保留字就当类型名」判据, 于是
+`alignas (T) alignas (vec_prefix) vec_prefix m_vecpfx;` (`vec.h:655`) 整条成员声明降级成
+`CppDecl::Opaque`, sema 的 Opaque 臂直接跳过 ⇒ 字段**凭空消失**, 下游只剩一句看不出
+根因的 `member not found`。
+
+按 [dcl.attr.alignment] 逐层补齐: 词法 (`CppKw::Alignas`) → 语法
+(`parse_align_specifiers` 吃掉 decl-specifier 位置的全部 `alignas (...)`, 类型实参存
+`AlignSpec::Type` / 常量存 `Bytes`; 同时进「能开始一条声明」判据与 `is_reserved_word`) →
+语义 (`MemberVar.align` 在三条替换路 (`bind_dependent_names` / `substitute_decl` /
+`substitute_template_refs`) 上与字段类型**同步代入**; sema 换算成 `CxxType` 记进
+`declared_aligns`) → 布局 (`AlignReq` 进 `ClassDef.field_aligns`, 字段对齐取
+max(自然, 声明要求), 只抬升不降级)。
+
+主模板定义点上的依赖实参 (`alignas (T)` 的 `T`) 不报错 —— 要求由代入实参后的实例承载;
+其余换算不出的类型名一律硬错 (不许静默按自然对齐排版)。新增
+`alignas_decl_specifier_keeps_the_member` 钉住「字段必须进成员表 + 假名字必须硬错」。
+
+实测对拍 (`dcc` 编译 + `g++` 链接运行 vs g++ 直编): `alignas (16)` / `alignas (pfx)` /
+`alignas (long double)` / 模板内 `alignas (T)` 四组的 sizeof 与逐字段偏移**完全一致**
+(`one 32 16 24 | two 32 4 16 24 | boxD 24 8 16 | boxC 16 4 12`)。榜首下沉到
+`undeclared identifier: vec_destruct` (#46, [expr.pseudo] 伪析构调用零支持:
+`dst->~T ()`, `vec.h:209`)。套件 2265 passed / 2 既有失败, 零回归。pass 仍 8/34 ——
+lowering 首错即停 (#23) 让每个 TU 只露出最浅的一条墙, 计数不是推进的唯一读数,
+榜首身份的整体下沉才是。
+
+未覆盖的 `alignas` 位置 (刻意留下, 不是漏): **语句作用域** (`cse.cc:4981`
+`alignas (tree_node) unsigned char buf[…]`, `CppStmt::LocalVar` 无处存要求) 与
+**记录级** (`vec.h:1387` `struct alignas (T) U {…}`, 需接 `ClassAbi.align`)。这两处今天
+仍是响错的 OpaqueStmt, 不是静默错布局。
