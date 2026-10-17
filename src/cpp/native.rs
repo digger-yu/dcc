@@ -467,6 +467,7 @@ fn instantiate_templates_from_decls(
         caps: Vec::new(),
         rewritten: Vec::with_capacity(decls.len()),
         in_template_body: false,
+        body_local_types: Vec::new(),
         no_match: None,
         dep_params,
         point: InstPoint::default(),
@@ -512,10 +513,19 @@ fn instantiate_templates_from_decls(
             aliases: r.aliases.clone(),
             alias_depth: 0,
             vars: vec![HashMap::new()],
+            local_ty_scopes: vec![Vec::new()],
             items: Vec::new(),
         };
         collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
         let refs = std::mem::take(&mut sink.items);
+        // D264: 上面那条 walk 见过的块作用域类型名, 现在交给「调用点推导」那一路
+        // (`r.decl` 在下面, 它不经 `push_ref`, 看不见这批名字)。非模板项必须清空,
+        // 否则上一个项的名字会把这一项**真实**的实例化请求错误跳过。
+        r.body_local_types = if item.in_template_body {
+            sink.flatten_local_types()
+        } else {
+            Vec::new()
+        };
         // #43 的判据: 「落位边缺失」的唯一上游就是「这一项**收集到几条**类引用」。
         // 函数模板实例的体是 `v->space (n)` 时, 引用要从形参表 (`enter_fn_scope`) 里
         // 拿到 `v` 的类型才生得了 —— 先确认这一项到底进没进 FreeFn 臂、进了几条。
@@ -1166,6 +1176,11 @@ struct TplResolver<'a> {
     /// 模板体内对依赖名字的调用在形参未定之前必然推不出实参, 不能据此
     /// 报"无匹配函数" (那是实例化点才成立的结论).
     in_template_body: bool,
+    /// D264 [local.classes]: 当前项的**体里**引入的块作用域类型名 (展平)。
+    ///
+    /// 引用收集那一路已在 [`RefSink::push_ref`] 里挡住; 这一份是给「调用点推导」
+    /// (`TplResolver::decl` 走的路, 不经 push_ref) 用的同一判据。
+    body_local_types: Vec<String>,
     /// 候选集被全部剔除的调用点 (首个) —— 等价于 g++ 的
     /// "no matching function for call to ...", 必须硬报错而不是静默漏过.
     no_match: Option<String>,
@@ -1512,6 +1527,18 @@ impl<'a> TplResolver<'a> {
 
     /// 实例化一个类模板引用; 已处理过 / 名字不是类模板时跳过,
     /// **已知类模板实例化失败** 报硬错误 (见函数尾的 M52 注释).
+    /// D264 [local.classes]: 这批实参提到了本项**体里**引入的块作用域类型名吗?
+    ///
+    /// 命中即不生成实例 —— 与 [`RefSink::push_ref`] 同一条判据, 只是这条路
+    /// (`TplResolver::decl` 的调用点推导) 不经那个入口。
+    fn refs_body_local_type(&self, args: &[MangleType]) -> bool {
+        if !self.in_template_body {
+            return false;
+        }
+        args.iter()
+            .any(|a| crate::cpp::template::type_mentions_name(a, &self.body_local_types))
+    }
+
     fn instantiate_class_ref(&mut self, name: &str, args: &[MangleType]) {
         // 名字先归一: `vector<int>` 与 `std::vector<int>` 是同一个类型, 必须得到
         // 同一个实例名与同一个去重 key (否则同一个类体会被发两次)。
@@ -1524,6 +1551,13 @@ impl<'a> TplResolver<'a> {
         // 是这一步的唯一入口), key / 实例名 / typedef 展开三处才从同一份实参表出发。
         let folded = self.reg.normalize_template_id(name, args);
         let args = folded.as_slice();
+        // D264: 实参里有本项体内的块作用域类型名 ⇒ 这个特化不属于本 TU, 不生成。
+        if self.refs_body_local_type(args) {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] skip-body-local-inst class {}", name);
+            }
+            return;
+        }
         if std::env::var("DCC_D196_DEBUG").is_ok() {
             eprintln!("[d196-inst] {} <{:?}>", name, args);
         }
@@ -1619,6 +1653,14 @@ impl<'a> TplResolver<'a> {
     /// M51: `idx` 是重载集里选定的**候选下标**. 它必须参与去重 key 和实例
     /// C 名: 同名同实参的不同候选 (约束版 vs 无约束版) 是两个不同的函数.
     fn ensure_fn_instance(&mut self, name: &str, idx: usize, args: &[MangleType]) {
+        // D264: 同 `instantiate_class_ref` —— 实参含本项体内的块作用域类型名时,
+        // 这个函数特化也不属于本 TU。
+        if self.refs_body_local_type(args) {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] skip-body-local-inst fn {}#{}", name, idx);
+            }
+            return;
+        }
         let canon = self.reg.canonical_name(name);
         let name = canon.as_str();
         let folded = self.reg.fold_args(args);
@@ -2894,12 +2936,73 @@ struct RefSink {
     /// (循环体、嵌套块), 所以查名字必须沿栈由内向外看 ([basic.scope.block]);
     /// 出块时整层丢弃, 于是同名变量在相邻块里换类型也不会互相污染。
     vars: Vec<HashMap<String, MangleType>>,
+    /// D264 [local.classes]: 每层词法作用域里**块作用域引入的类型名** (体里的
+    /// `struct U {…};` / `enum E {…}`), 与 [`Self::vars`] 同进同出
+    /// (见 [`RefSink::push_var_scope`])。
+    ///
+    /// 存在的理由: 引用实参里出现这样一个名字时, 该实例化请求**不属于本 TU** ——
+    /// 那个名字只在它所在的那个模板体 (以及该体的每一个实例化) 里有意义。
+    /// `gcc/vec.h:1387` 的 `typedef vec<U, A, vl_embed> vec_embedded;` 正是这一形
+    /// 状: 为它生成 `__dcc_template_vec_U_va_heap_vl_embed` 会要求 `U` 的布局,
+    /// 而 `U` 的 `char data[sizeof (T)];` 在 `T` 不在场的情况下根本无值可折。
+    /// g++ 在这个体未被实例化时两者都不生成 —— 不生成才是真值。
+    local_ty_scopes: Vec<Vec<String>>,
 }
 
 impl RefSink {
     fn push_ref(&mut self, name: &str, args: &[MangleType]) {
+        // D264 [local.classes] + [temp.inst]: 实参提到**块作用域类型名**的引用不是
+        // 本 TU 的使用点。那个名字随它所在的体一起存在 (或被 `filter_template_decls`
+        // 挡在语义层之外), 为它生成实例就会要求它的布局 —— 而模板体里它的布局可能
+        // 依赖尚未绑定的形参 (`struct alignas (T) U { char data[sizeof (T)]; };`)。
+        // 不生成 = g++ 在同一位置的作为 (体未实例化时什么都不产出)。
+        if self.local_types_hit(args) {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                let keys: Vec<String> = args
+                    .iter()
+                    .map(crate::cpp::template::type_key)
+                    .collect();
+                eprintln!(
+                    "[tpl] skip-body-local {}<{}> (块作用域类型, 不属于本 TU)",
+                    name,
+                    keys.join(", ")
+                );
+            }
+            return;
+        }
         self.items
             .push((name.to_string(), args.to_vec(), self.point.clone()));
+    }
+
+    /// D264: 本层往外的可见块作用域类型名里, 有没有被这批实参提到的。
+    fn local_types_hit(&self, args: &[MangleType]) -> bool {
+        // 热路径: 只有本项**确实见过**块作用域类型定义时才摊平一次。
+        if !self.local_ty_scopes.iter().any(|s| !s.is_empty()) {
+            return false;
+        }
+        let flat: Vec<String> = self.local_ty_scopes.iter().flatten().cloned().collect();
+        args.iter()
+            .any(|a| crate::cpp::template::type_mentions_name(a, &flat))
+    }
+
+    /// D264: 记下本层引入的块作用域类型名 ([basic.scope.block] 内它与同名全局类型
+    /// 互相遮蔽, 所以只在声明它的那一层及其内层可见)。
+    fn declare_local_type(&mut self, name: &str) {
+        if !name.is_empty() {
+            if let Some(top) = self.local_ty_scopes.last_mut() {
+                top.push(name.to_string());
+            }
+        }
+    }
+
+    /// D264: 展平当前所有层里可见的块作用域类型名, 交给 [`TplResolver`] 在
+    /// 「调用点推导」那条路上用同一条判据 (`r.decl` 阶段不走 [`Self::push_ref`])。
+    fn flatten_local_types(&self) -> Vec<String> {
+        self.local_ty_scopes
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// 压一层词法作用域 (函数体 = 形参层, 复合语句 = 局部层)。
@@ -2911,10 +3014,14 @@ impl RefSink {
             }
         }
         self.vars.push(m);
+        // D264: 块作用域类型名与变量名共用同一条作用域链 —— 同生同灭, 否则
+        // 出块之后的引用会被块里的名字错误跳过 (那是漏实例化)。
+        self.local_ty_scopes.push(Vec::new());
     }
 
     fn pop_var_scope(&mut self) {
         self.vars.pop();
+        self.local_ty_scopes.pop();
     }
 
     /// 声明一个本层可见的名字 (局部变量 / 形参)。
@@ -3453,6 +3560,13 @@ fn collect_template_refs_from_stmt(
             collect_template_refs_from_body(b, done, out);
             out.pop_var_scope();
         },
+        // D264 [local.classes]: 体里的**类/枚举定义**引入的是一个块作用域类型名,
+        // 它自己**不是**使用点 —— 定义留在体内时, 它的成员类型仍是这个体的形参的
+        // 函数 (`sizeof (T)`), 按 TU 的口径去收集引用会要求一个尚未实例化的布局。
+        // 因此记名字、不递归 (`struct U { V v; };` 里 `V` 的实例化要等这个体被
+        // 实例化时由实例自己的引用收集负责)。
+        CppStmt::Decl(CppDecl::Class(c)) => out.declare_local_type(&c.name),
+        CppStmt::Decl(CppDecl::Enum { name, .. }) => out.declare_local_type(name),
         CppStmt::Decl(d) => collect_template_refs_from_decl(d, done, out),
         _ => {},
     }
@@ -10930,6 +11044,60 @@ template<> struct ci<0> { using type = long; };
         .expect("D197: 带类常量边界的 extern 重声明 + 定义必须合法");
         native_hir_of_src("char s[] = \"abc\";\nint l[] = {1,2,3};\nint f(){ return l[2]; }")
             .expect("D197: 由初值推出最外层省略边界必须继续合法");
+    }
+
+    /// D264 [local.classes] + [temp.inst]: 模板体里**依赖形参的**块作用域类定义
+    /// 不属于 TU 作用域 —— 它属于这个体的每一个实例化。
+    ///
+    /// 真源形状是 `gcc/vec.h:1387` 的
+    /// ```cpp
+    /// template<typename T, typename A> inline size_t
+    /// vec<T, A, vl_embed>::embedded_size (unsigned alloc)
+    ///   { struct alignas (T) U { char data[sizeof (T)]; }; ... }
+    /// ```
+    /// D43 把体内定义一律拉平到顶层, 于是 `U` 变成一个 TU 级类, 而它的边界
+    /// `sizeof (T)` 与 `alignas (T)` 里的 `T` 根本不在它的作用域里 —— 实测
+    /// `genattr.cc` 等 **23/34** 个 generator TU 的首错
+    /// `array bound 'sizeof (T)' is not an integer constant expression` 就是这么来的。
+    /// 该函数在本 TU **从未被实例化**, g++ 在这里连 `U` 都不生成。
+    ///
+    /// 三条契约 (缺一条就是撒谎):
+    ///  1. 体未实例化 ⇒ 整个 TU 干净降级 (`U` 与依赖它的 `vec<U, A, vl_embed>` 一概不生成);
+    ///  2. 体被实例化 ⇒ **硬错并点名那个类** (绝不按主模板拼写登记成一个错尺寸的类,
+    ///     那是本项目红线禁止的静默错布局);
+    ///  3. **不依赖**形参的体内定义照旧拉平可用 —— 判据收窄到依赖性, 是为了不把
+    ///     今天已经能编译的代码变成新硬错 (实测值 `7` 与 g++ 逐字节相同)。
+    #[test]
+    fn d264_dependent_local_class_belongs_to_instantiations_not_tu_scope() {
+        // 契约 1: 体未实例化 ⇒ `U` 与依赖它的别名一概不生成。这里用**自由函数模板**
+        // 而不是 vec.h 的类外定义形状, 因为后者的成员定义会被 D11 并回主模板类体,
+        // 一旦该类被实例化, 成员体就跟着被构建 (那是契约 2 的领域, 已由 `INSTANTIATED`
+        // 覆盖)。真实 `genattr.cc` 里 `embedded_size` 从未实例化, 端到端实测通过。
+        const UNINSTANTIATED: &str = "template <typename T> int never_called (T *p)\n\
+             {\n\
+             struct alignas (T) U { char data[sizeof (T)]; };\n\
+             typedef U *pU;\n\
+             return (int) sizeof (U);\n\
+             }\n\
+             int other (int *p) { return *p; }\n";
+        native_hir_of_src(UNINSTANTIATED)
+            .expect("D264: 未实例化的模板体里的依赖型局部类不该进语义层");
+
+        const INSTANTIATED: &str = "template <typename T> int f (T *p)\n\
+             { struct Loc { char d[sizeof (T)]; }; Loc l; l.d[0] = 1; return (int) l.d[0]; }\n\
+             int g (int *p) { return f (p); }\n";
+        let e = native_hir_of_src(INSTANTIATED)
+            .expect_err("D264: 实例化体里的依赖型局部类必须硬错, 不许静默按主模板排版");
+        assert!(
+            e.contains("block-scope definition (class 'Loc')"),
+            "硬诊断必须点名那个类, 实得: {e}"
+        );
+
+        const PLAIN_LOCAL: &str = "template <typename T> int uses_local (T *p)\n\
+             { struct Loc { int n; }; Loc l; l.n = 3; return l.n + (int) sizeof (T); }\n\
+             int caller (int *p) { return uses_local (p); }\n";
+        native_hir_of_src(PLAIN_LOCAL)
+            .expect("D264: 不依赖形参的体内局部类必须照 D43 拉平 (值对拍 = 7, 与 g++ 相同)");
     }
 
     /// D197 反例 (红线): 显式边界**证不出**是整型常量表达式时, 必须干净硬错并
