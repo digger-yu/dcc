@@ -1470,6 +1470,15 @@ impl<'a> TplResolver<'a> {
                 })
             {
                 self.caps.push((idx, self.point.top));
+                // D247 后续定位 (#43): 「去重支找到的这枚实例, 有没有可能挂成边」
+                // 完全取决于 `current_out` —— 它是 None (消费方是**源声明**) 时只能记
+                // cap, 记不了 deps, 于是同锚点桶里的先后就没人管。把两边的值一起打出来。
+                if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                    eprintln!(
+                        "[tpl] dedge idx={} from current_out={:?} point.top={}",
+                        idx, self.current_out, self.point.top
+                    );
+                }
                 // D246: 消费者自己也是实例化产物 (函数模板实例的体里用到了那枚类) 时,
                 // cap 只压得动**锚点**, 压不动同锚点桶内的先后 —— 那一层由 `deps` +
                 // 后序稳定排序决定。两条都要: 实测 vl_embed 实例的锚点被压到 602 之后,
