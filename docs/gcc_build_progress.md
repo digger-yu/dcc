@@ -1185,6 +1185,47 @@ B *h(const rtx_insn *insn) { rtunion t = ((insn)->u.fld[7]); return safe_as_a <B
 显式实参表 (`note_no_match` 打的是 `targs`), 看不到实参类型, 更看不到断在哪一步;
 `DCC_TPL_DEBUG` 的两个新出口把「推不出」和「推得出但无候选」分开, 才第一次拿到可操作的证据。
 
+## D225 (2026-10-17 03:12–03:33): `this` 是指针 —— 成员函数里的 `this->…` 链整族清空
+
+D224 之后 18 例的首错键推进到 `safe_as_a(p_rtx_code_label)`, 而 `field_of miss` 打印
+**已经消失** —— 说明断点不在字段表, 而在链的更上游。给「实参类型推不出」这条出口补上
+**实参表达式的 Debug 原文**后, 一条就钉死了:
+
+```
+[tpl] safe_as_a: 显式前缀分支实参类型推导失败
+      (targs=[Pointer { .. to: Class("rtx_code_label") }]
+       实参=Member(BinOp(Index, Member(PtrMember(This, "u"), "fld"), IntLit(7)), "rt_rtx"))
+```
+
+即 `this->u.fld[7].rt_rtx`。`CppExpr::This` 那一支过去返回**按值**的
+`MangleType::Class(当前类)`, 而 [class.this] 规定 `this` 是 "pointer to cv T" 的 prvalue。
+`CppExpr::PtrMember` 的匹配是 `match bt { Pointer { to } => field_of(..), _ => None }` ——
+按值的类类型落在 `_` 上, 于是**类体内内联成员函数**里凡是 `this->x` 进模板调用实参位置的
+都推不出类型。GCC 的 `rtx_jump_insn::jump_target ()` / `rtx_insn_list::next ()` 一族
+(`is-a.h` 全部调用点都在成员函数里) 因此整族候选全灭。
+
+修法一处: `This` 返回 `Pointer(Class(当前类))`。`ThisMember` (非限定 `x` 直接命中成员名)
+是另一支, 不经这个类型, 不受影响; cv 位不在这里补 (`TplEnv::class` 只记类名)。
+
+### 实测
+
+- 新判据 `/tmp/sa/v22.cpp` (成员函数里 `this->u.fld[7].rt_rtx` 作模板调用实参): g++ 干净, dcc 通过。
+- lib 测试: 2251 → **2252 passed / 2 failed** (新增 1 条, 既有 2 条不变; 无回归)。
+- generator 探针 (03:32, `JOBS=3`): 8 pass / 26 fail 总数未变, 但 **`safe_as_a` 一族 19 例全部消失**,
+  榜首换成 18 例的
+
+  ```
+  identifier '__dcc_template_mode_traits_scalar_int_mode' is not a value
+  (它登记的类别是 class; 使用点: __dcc_tplfn_dyn_cast_280_scalar_int_mode)
+  ```
+
+  其余: `vec_safe_space(...)` 5 例 (各不相同的 `r_p_t_vec_*` 实参键)、`maybe_ne` 1 例、
+  `fscanf` 逗号式 OpaqueStmt 1 例。
+
+`__dcc_template_*` / `__dcc_tplfn_*` 是 dcc 单态化后的 C 链接名, 这条错误的意思是:
+`dyn_cast<T>` 的实例体里把「类」身份的名字当**值**用 —— 即 `mode_traits<X>::…` 这类
+依赖名的**取值**路径没走通 (task #19/#28 的近亲)。下一档从 `genconstants.cc` 的最小式起。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
