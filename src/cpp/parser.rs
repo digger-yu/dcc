@@ -18612,6 +18612,70 @@ impl<'a> CppParser<'a> {
                 )),
             };
         }
+        // D267 [over.match.oper]/5 + [expr.prim.id]: **operator-id 本身可以作被调名**。
+        // GCC 全树的 `return !operator== (other);` (`bool operator!=` 转发 `operator==`,
+        // 实测 18/34 只 generator TU 的榜首) 就是这一形, 而这里此前只认标识符,
+        // `operator` 关键字直接落终端 `Unsupported("expression")` → 整条语句降级
+        // `OpaqueStmt`。
+        //
+        // 被调名折成 `operator{encode_name()}` —— 与**声明侧同一个真源**
+        // (`Sema::build_class_member` / `CppDecl::OperatorFn` 登记符号名用的就是这条
+        // 公式), 于是这一臂不引入第二份名字映射; 两个真源分叉的话, 调用点会查不到
+        // 而声明点却登记成功, 症状是莫名的 `undeclared identifier`。
+        // 转型函数 (`operator T`) 的调用形态不接手: 它的身份含转换目标, 猜错就是把
+        // 两个不同的成员函数当一个用 —— 那是静默错值, 宁可按旧路硬错。
+        if matches!(&self.peek, Some(CppTok::Kw(CppKw::Operator, _))) {
+            let op_span = self.span();
+            self.bump(); // operator
+            let op = self.parse_operator_name()?;
+            let spelling = match &op {
+                crate::cpp::mangle::Operator::CastTo(_) => {
+                    return Err(CppParseError::Unsupported(
+                        "conversion-function operator-id as a call callee",
+                        op_span,
+                    ));
+                },
+                other => format!("operator{}", other.encode_name()),
+            };
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LParen,
+                    ..
+                }))
+            ) {
+                return Err(CppParseError::Unexpected(
+                    "(",
+                    format!("{:?}", self.peek),
+                    self.span(),
+                ));
+            }
+            self.bump(); // 吞 `(`
+            let mut args: Vec<CppExpr> = Vec::new();
+            while !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::RParen,
+                    ..
+                }))
+            ) {
+                args.push(self.parse_expr()?);
+                if matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::Comma,
+                        ..
+                    }))
+                ) {
+                    self.bump();
+                }
+            }
+            self.bump(); // 吞 `)`
+            return Ok(CppExpr::Call(
+                Box::new(CppExpr::Ident(spelling)),
+                args,
+            ));
+        }
         Err(CppParseError::Unsupported("expression", self.span()))
     }
 
@@ -24026,6 +24090,35 @@ mod tests {
         let q = &params.params[2];
         assert_eq!(q.non_type, Some(MangleType::Bool), "种类必须是 bool: {q:?}");
         assert!(q.default.is_some(), "sizeof==sizeof 的默认式必须留在 AST: {q:?}");
+    }
+
+    /// D267 [over.match.oper]/5 + [expr.prim.id]: **operator-id 本身可以作被调名** ——
+    /// `return !operator== (other);` 是 GCC 全树 `operator!=` 转发 `operator==` 的
+    /// 惯用法 (实测 18/34 只 generator TU 的榜首
+    /// `unsupported statement kind: OpaqueStmt(" !operator== (other);")`)。
+    ///
+    /// 钉两件事: 语句不再降级, 且被调名折成**声明侧同一个**名字
+    /// (`operator{encode_name}` = `operatoreq`, 见 `Sema` 的 `CppDecl::OperatorFn` 臂)。
+    /// 两条路分叉的话, 症状是「声明登记成功而调用点 undeclared」这种最难查的组合。
+    /// 值对拍: 同一夹具 dcc 产物与 g++ 都返回 7 (`/tmp/d267/a1.cpp`)。
+    #[test]
+    fn d267_operator_id_as_call_callee_uses_the_declaration_spelling() {
+        let src = b"struct M {\n\
+             int v;\n\
+             bool operator== (const M &o) const { return v == o.v; }\n\
+             bool operator!= (const M &o) const { return !operator== (o); }\n\
+             };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let d = p.parse_top_level().unwrap();
+        let text = format!("{d:?}");
+        assert!(
+            !text.contains("OpaqueStmt"),
+            "`!operator== (o)` 不得降级成 OpaqueStmt: {text}"
+        );
+        assert!(
+            text.contains("Ident(\"operatoreq\")"),
+            "被调名必须与声明侧同一公式 (operatoreq): {text}"
+        );
     }
 
     /// D266 [expr.type.conv]/1-2 + [dcl.init]/7.1: **NNTP 默认值写成函数式转换**

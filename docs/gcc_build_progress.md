@@ -2502,3 +2502,39 @@ D265 之后榜首换成 `unsupported opaque declaration: <typename T, T zero = T
 **未覆盖 (如实登记)**: 多操作数 `T (a, b)` (类类型的构造, [expr.type.conv]/3) 与
 `T()` 值初始化在 NNTP 默认值位置都不归约 —— 前者本来就不是标量转换, 后者 GCC 树里
 没有这一写法; 模板**实参**位置的 `int (3)` 仍按调用处理并落回既有硬错, 本站不触碰。
+
+## D267 (2026-10-17): operator-id 本身可以作**被调名**
+
+D266 之后榜首是 `unsupported statement kind: OpaqueStmt(" !operator== (other);\n  }")`
+**18/34**。真源是 GCC 全树的 `operator!=` 转发惯用法 ——
+`gcc/function-abi.h:203`、`gcc/hard-reg-set.h:113`、`gcc/tree-vect-slp.cc:5318`:
+
+```cpp
+bool operator!= (const function_abi &other) const { return !operator== (other); }
+```
+
+`[over.match.oper]/5` 明写「运算符函数也可以用它的 operator-id 直接调用」, 而
+`parse_primary` 只认标识符: `operator` 关键字一路落到终端
+`Unsupported("expression")`, 语句级容错把整条 `return` 吞成 `OpaqueStmt`
+(台账 #15 从探针排行里认出来已有若干轮)。
+
+修法是在 `parse_primary` 的终点之前加一条臂: `operator` + `parse_operator_name()`
+(与**声明侧同一个** operator-id 解析器) + `(` 实参表, 被调名折成
+`format!("operator{}", op.encode_name())` —— 这一条公式的唯一作者是 `Sema` 的
+`CppDecl::OperatorFn` 登记路径, 调用点必须用同一个名字, 否则症状会是「声明登记成功、
+调用点 `undeclared identifier`」这种两侧都说自己没错的组合。
+转型函数 (`operator T`) 的调用形态**不接手**: 它的身份含转换目标
+(`member_decl_name` 那一处已经为此分开), 在这里猜就是把两个不同成员函数当一个用。
+
+实测 (夹具 `/tmp/d267/a1.cpp` = 类内 `operator==` + `operator!=` 转发 + `a != b`):
+`dcc -c` 通过、链接后可运行, **产物返回值 7 与 g++ 逐字相同**;
+generator 34 只 TU 里那 18 枚的语句墙消失, 榜首下沉为
+`base class '__dcc_template_int_traits_wide_int_storage' not found
+ (派生类 '__dcc_template_wi_int_traits…')` **18 枚** —— 台账 #34/#37 那一族
+(实例的基类子句按主模板名换算), 不是新面孔。
+其余: `member access on non-class type` 4 枚、`genmatch` 的 `struct { … } args[30];`、
+`gencfn-macros` 的 `'Traits' not found in qualified name`、`gengtype-parse` 的 `is_gty` (#54)。
+通过数 7/34 不变 (首错遮蔽, 台账 #23 —— 这也是 #23 值得排站的第 N 条证据: 一只 TU 身上
+明明叠着三四层墙, 探针一次只看得见最上面那层)。
+测试 `d267_operator_id_as_call_callee_uses_the_declaration_spelling` 钉「不降级」与
+「被调名 = 声明侧公式」。套件 **2273 passed / 2 既有失败**, 零回归。
