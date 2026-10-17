@@ -1134,6 +1134,57 @@ B *h(const rtx_insn *insn) { rtunion t = ((insn)->u.fld[7]); return safe_as_a <B
 (`env.lookup` / `class_fields` 那条), 以及 `rtunion` 这类**联合体别名**字段取出 `rt_rtx`
 时的类型归属。判据现成: v7 的两行 `[tpl]` 出口 + `note_no_match`。
 
+## D224 (2026-10-17 02:44–03:12): 字段查找的两个键不合一 —— elaborated tag 与基类链
+
+上一档把 18 例的嫌疑错挂在「内联聚合 + 数组声明符」上 (v1/v2 夹具不忠实, 已在该档更正)。
+按调用点逐层重建夹具做排除法 (每条都先确认 g++ `-fsyntax-only` 干净):
+
+| 夹具 | 形态 | 修前 |
+| --- | --- | --- |
+| v3 `rtunion arr[8];` / G 顶层具名 union + 数组 | 具名类型成员 | 通过 |
+| v18 同样的链写在 **return** 位置 | 同链不同语境 | 通过 (假信号: `-fsyntax-only` 不跑 native 后端, 而 return 语境也不走 `infer_expr_ty`) |
+| v19 / H 顶层具名 union 的链写在**调用实参**位置 | 具名类型 | 通过 |
+| I / K `struct H6 { union nested {…} u; };` 链写在调用实参位置 | **内联嵌套定义**的成员 | 失败 |
+
+给 `field_of` / `Index` 两个推断出口补上 `DCC_TPL_DEBUG` 打印后, 一句话定死:
+
+```
+[tpl] field_of miss: bt=union nested owner=Some("union nested") field=fld
+```
+
+### 根因 A: 同一个类的两个书写形态用了两个键
+
+声明子写成 elaborated-type-specifier (`union nested` / `struct S`) 时,
+`parse_mangle_type` **有意**把 tag 前缀带进 `Class` 的键 (B4: 下游要靠它区分
+「首次引入的不完整 tag」与「未声明的名字」); 而 `TplEnv::class_fields` 由
+`index_class` 按 `ClassDecl.name` (裸名) 建键。`class_owner_of` 原样返回带前缀的键,
+两者永不合一 → 字段查不到 → 整条表达式类型推不出 → 该调用点候选全灭。
+修法: `class_owner_of` 用既有真源 `sema::elaborated_tag_name` 归一 (与 D114 的
+`resolve_member_aliases` 同一处用法), **不改** parser 的编码 (那是 B4 的输入)。
+
+### 根因 B: 成员只在基类里时不上溯
+
+修 A 之后 v7/v9 仍失败, 出口打印变成 `field_of miss: bt=rtx_insn field=u` ——
+`struct rtx_insn : public rtx_def` 一个自有成员都没有, `insn->u` 全靠继承
+([class.member.lookup]/1)。`field_of` 过去只查本类键。修法: 沿 `TplEnv::class_bases`
+(与 D114 `current_class_chain` 同一张表) 遍历, `seen` 防环; 同一字段在两条路径上
+类型不一致判为歧义 → **返回推不出**, 不猜 (与本站「宁可保守拒绝也不静默错值」一致)。
+
+### 实测
+
+- 夹具族 (`/tmp/sa`): 修前 10 通过 / 6 失败 → 修后 **16 夹具全部 g++ 干净且 dcc 通过**
+  (I K v19 v7 v9 v5 v4 v3 G H v12 v20 sa2 sa11 t2 t4)。
+- lib 测试: 2249 → **2251 passed / 2 failed** (新增 2 条 D224 判据, 既有 2 条不变)。
+- generator 探针 (03:07, `JOBS=3`): 8 pass / 26 fail 不变, 18 例的首错键从
+  `safe_as_a(p_rtx_insn)` 推进到 `safe_as_a(p_rtx_code_label)` —— 同一族调用点又清掉一层,
+  且 `field_of miss` 打印**已消失**, 说明这两条根因确实被覆盖, 剩下的是新形态:
+  `opt_mode(...) (实参=)` (0 实参的调用) 与 `traverse_noresize(Argument,Callback) (实参=Argument)`
+  (显式 2 个形参、只有 1 个实参键) —— 都带上了同一套出口打印, 下一步直接可读。
+
+方法论记一条: 这轮的进展**全部**来自给保守出口加打印。此前 25 例的错误消息里只有
+显式实参表 (`note_no_match` 打的是 `targs`), 看不到实参类型, 更看不到断在哪一步;
+`DCC_TPL_DEBUG` 的两个新出口把「推不出」和「推得出但无候选」分开, 才第一次拿到可操作的证据。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
