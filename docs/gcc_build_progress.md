@@ -2067,3 +2067,42 @@ D239 / D244 / D246 是同一件事的三个侧面: **去重短路只该省掉重
 而 D247 之后两者锚点同桶 (2556), 同桶先后**只**由 `deps` + 后序稳定排序决定 —— 边缺了就必然倒。
 下一轮的第一个动作也只有一个: 查清 n=0 是在哪一层断的 (函数实例的 `item.decl` 有没有体 /
 有没有走到 `enter_fn_scope(params)` / `lookup_var("v")` 命中没有)。
+
+## D249 + D250 (441252d): n=0 断在收集端的缺臂, 榜首 23 TU -> 0
+
+那条「查清 n=0 断在哪一层」的动作一次就到位了。把打点补成
+`refs item#<槽> <种类> <名> n=<条数> is_decl=<> stmts=<>` 之后:
+
+```
+[tpl] refs item#139 fn __dcc_tplfn_vec_safe_space_321_p_char_va_heap n=0 is_decl=false stmts=1
+```
+
+体带着 (`stmts=1`)、也不是纯声明 (`is_decl=false`), 却一条引用都不长 ——
+`collect_template_refs_from_expr` 的 `match` **缺 `CppExpr::Ternary` 这一臂**, 而
+`gcc/vec.h:676` 整个函数体就是一条三元 `return v ? v->space (nelems) : nelems == 0;`。
+缺臂的后果不是「少一条边」而是「这条完整性使用点静默不存在」: 既不开实例化也不长落位边。
+
+D249 = 把收集端补齐到「凡承载子表达式的构造都下钻」: `Ternary`(三操作数)、
+`DynamicCast`(两侧类都须完整)、`ConstCast`/`ReinterpretCast`(目标按 `Deferred` ——
+[expr.const.cast] 只改指针/引用的 cv, 不动对象尺寸, 操作数照走)、`InitList`、`MultiIndex`、
+`MemberStar`/`PtrMemberStar`、`Noexcept`/`Typeid`(表达式形式)、`OpCall`、
+`PlacementNew`(目标 `Complete`, [expr.new]/9)、`Delete`/`DeleteArr`(所指类只能从被删**名字**
+的声明取, 与 `->` 那条臂同法, [expr.delete]/7)。同一轮把 D246 那条规则补在
+`TplStaticAccess` 臂上 —— 原先的 `!done.contains(key)` 守卫连引用本身一起短路。
+反面也要记: `TemplateIdent` (被调名 `f<Args>(...)`) **不是**类模板, 硬推进类引用工作表会撞
+M52「已知模板名却实例化不出类」, 实测把 genattr/genconditions 的首错换成
+`template argument deduction/substitution failed` ⇒ 只按 `Deferred` 下钻实参类型。
+
+D250 = 另一半。引用补齐后 139→105 的边**确实长出来了**, 顺序照旧倒: 这张图里类与函数互相依赖
+(`vec<…,vl_embed>` 自己的成员函数又调 `vec_safe_space`), `emit_order` 遇回边只能任选一边。
+这一边其实有确定的对错, 不是权衡: 函数实例的体在 sema pass 3 才检查 (那时全部声明都已登记),
+而类定义的成员在它就座那一格就要能量尺寸 ([class]/2)。所以发射序在 `anchor` 主键之下加一桶内
+定序「类在前、函数在后」, 第三键保留后序 (deps 拓扑)。
+
+测量 (`systemd-run --scope -p CPUQuota=170%` + `nice -n 19`, `JOBS=3`):
+榜首 `invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'`
+**23 TU -> 0**; 首错整体推进到 `'reserve' not found in qualified name (限定符解析为类别名
+'va_heap')` 23 TU —— 「类实例化 + 落位定序」这一层已过, 下一层是**成员查找** (#44)。
+pass 计数仍 8/34 (lowering 首错即停, #23 仍未解)。套件 2264 passed / 2 既有失败, 零回归;
+新判据 `d249_member_access_inside_ternary_drives_instantiation`; `it1/it2/it4` 通过,
+`it5` 端到端 `256 1 7 42 4 0` 与 g++ 一致。
