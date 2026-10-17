@@ -1699,6 +1699,8 @@ impl Lower {
                 // 多态表达式 typeid 可能抛 bad_typeid
                 self.expr_can_throw(x) || self.is_polymorphic_expr(x)
             },
+            // D257: 伪析构调用会进用户析构函数 (它可能抛), 递归到操作数。
+            CppExpr::PseudoDtor { obj, .. } => self.expr_can_throw(obj),
             CppExpr::Member(o, _)
             | CppExpr::PtrMember(o, _)
             | CppExpr::MemberStar(o, _)
@@ -5809,6 +5811,13 @@ impl Lower {
             CppExpr::DeleteArr(p) => {
                 self.out.push_str(&format!("{}(", mangle_op_delete_array()));
                 self.emit_expr(p);
+                self.out.push(')');
+            }
+            // D257: 伪析构调用在 C 文本降级路径**没有对应实体** (那条路径没有析构
+            // 合成)。发一个永不定义的调用, 让它在链接期响亮失败, 而不是静默丢掉析构。
+            CppExpr::PseudoDtor { obj, .. } => {
+                self.out.push_str("__dcc_unsupported_pseudo_dtor(");
+                self.emit_expr(obj);
                 self.out.push(')');
             },
             CppExpr::BinOp(op, l, r) => {

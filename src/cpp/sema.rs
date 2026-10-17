@@ -6846,6 +6846,57 @@ impl Sema {
                     CxxType::Void,
                 ))
             },
+            // D257 [expr.pseudo]: 伪析构调用 `dst->~T ()` / `x.~T ()`
+            // (GCC `gcc/vec.h:209` 的 `vec_destruct`, 实测 generator 23/34 TU 榜首)。
+            // 与 `delete` 的分界是本质的: 这里**没有释放存储**, 而且对象类型是标量时
+            // 连析构都不做 —— 只保证操作数被求职一次 ([expr.pseudo]/5)。
+            CppExpr::PseudoDtor { obj, ty, is_arrow } => {
+                let obj_id = self.build_expr(obj)?;
+                let obj_ty = self.hir.exprs[obj_id.0].ty.clone();
+                // 对象类型与 `.`/`->` 成员访问同一判据 ([expr.ref]/4: `->` 先解一层指针)。
+                let target = match &obj_ty {
+                    CxxType::Pointer { to, .. } if *is_arrow => (**to).clone(),
+                    _ => obj_ty.clone(),
+                };
+                // `~` 之后写的 type-id 必须就是对象的类型 ([expr.pseudo]/1 要求两者相符);
+                // 折不出类型的 (写错的名字) 与指针成员形式 `~X::f()` 一律硬错, 不许降级。
+                let want = self.convert_type(ty)?;
+                let class = match (&want, &target) {
+                    (CxxType::Class(a), CxxType::Class(b)) if a == b => *b,
+                    (CxxType::Class(_), _) | (_, CxxType::Class(_)) => {
+                        return Err(format!(
+                            "pseudo-destructor call: named type {:?} does not match object type {:?}",
+                            want, target
+                        ));
+                    },
+                    // 标量/枚举对象: 什么都不销毁, 只留操作数的求职。
+                    _ => return Ok(obj_id),
+                };
+                self.require_complete_type(&target)?;
+                if !self.class_needs_destruction(class) {
+                    // 平凡可析构的类对象: 没有要调的析构函数, 同上只求值。
+                    return Ok(obj_id);
+                }
+                // `.` 形态要的是子对象地址。构造一条 `&obj` 交给**同一条** AddrOf 路径
+                // (它已把 `&a[i]` 这类形态改写成指针算术, 直接建 `AddressOf(Index)` 会撞
+                // `address of complex expression`); `->` 形态的操作数本身就是地址。
+                let place = if *is_arrow {
+                    obj_id
+                } else {
+                    let addr = CppExpr::AddrOf(obj.clone());
+                    self.build_expr(&addr)?
+                };
+                // 显式析构调用是**非虚**的 ([expr.pseudo]/1 调的是所写类型的析构),
+                // 所以取 Complete 变体的直接调用, 不借 `delete` 的 vtable 派发。
+                Ok(self.add_expr(
+                    HirExprKind::Destroy {
+                        class,
+                        place,
+                        variant: crate::cpp::hir::DtorVariant::Complete,
+                    },
+                    CxxType::Void,
+                ))
+            },
             CppExpr::InitList(elems) => {
                 let mut hir_elems = Vec::new();
                 for e in elems {
@@ -9822,8 +9873,6 @@ impl Sema {
     /// 多态点型 (本类析构在 `virtual_methods` 里) 必须走 **vtable 虚派发**,
     /// 否则 `delete (Base*)derived` 只会销毁基类部分。
     fn delete_dtor_for(&self, ptr_id: HirExprId) -> Option<crate::cpp::hir::HirDeleteDtor> {
-        use crate::cpp::hir::HirDeleteDtor;
-
         let class = match &self.hir.exprs.get(ptr_id.0)?.ty {
             CxxType::Pointer { to: inner, .. } => match inner.as_ref() {
                 CxxType::Class(cid) => *cid,
@@ -9831,6 +9880,15 @@ impl Sema {
             },
             _ => return None,
         };
+        self.dtor_for_class(class)
+    }
+
+    /// D257: 上面那段「该类的析构怎么调」的判据, 抽出来给 `delete` 与伪析构调用
+    /// (`p->~T()`, [expr.pseudo]) 共用 —— 两者的析构形态完全一致, 区别只在 `delete`
+    /// 之后还要释放存储。
+    fn dtor_for_class(&self, class: ClassId) -> Option<crate::cpp::hir::HirDeleteDtor> {
+        use crate::cpp::hir::HirDeleteDtor;
+
         if !self.class_needs_destruction(class) {
             return None;
         }
@@ -16198,6 +16256,37 @@ enum EC : u64 { C0, C1 };
         )
         .expect_err("alignas 的实参不是类型时必须硬错");
         assert!(err.contains("alignas"), "实得: {err}");
+    }
+
+    /// D257 [expr.pseudo]: 伪析构调用 `dst->~T ()`。GCC `gcc/vec.h:209` 的
+    /// `vec_destruct` 全树都在用, 而前端此前**完全没有**这个文法形态: `~` 撞上
+    /// `expect_ident`, 整条语句降级成 OpaqueStmt ⇒ 模板体作废 ⇒ 调用点只剩
+    /// `undeclared identifier: vec_destruct` (实测 D256 之后 generator 榜首)。
+    ///
+    /// 钉三件事: 依赖形态可实例化、标量对象**不销毁只求职** ([expr.pseudo]/5)、
+    /// 所写类型与对象类型不符必须硬错 (不许静默按「没有析构」处理)。
+    #[test]
+    fn pseudo_destructor_call_lowers_for_class_and_scalar() {
+        native_hir_of_src(
+            "int destroyed = 0;\n\
+             struct counter { ~counter (); };\n\
+             template<typename T> inline void destruct (T *dst, unsigned nn)\n\
+             { for ( ; nn; ++dst, --nn) dst->~T (); }\n\
+             int probe (counter *b) { destruct (b, 3u); return destroyed; }",
+        )
+        .expect("依赖类型的伪析构调用必须能实例化");
+        native_hir_of_src(
+            "struct C { ~C (); };\n\
+             int both_forms (C *p, unsigned n)\n\
+             { p->~C (); p[0].~C (); return n; }",
+        )
+        .expect("`->` 与 `.` 两形都要支持");
+        native_hir_of_src("int scalars (int *p, unsigned n)\n\
+                           { for ( ; n; ++p, --n) p->~int (); return *p; }")
+            .expect("标量伪析构调用必须通过 (不销毁)");
+        let err = native_hir_of_src("struct C { ~C (); };\nint bad (int *p) { p->~C (); return 0; }")
+            .expect_err("伪析构类型与对象类型不符必须硬错");
+        assert!(err.contains("pseudo-destructor"), "实得: {err}");
     }
 
     /// 不完整类型的**数组对象** (元素需完整) 必须报错。
