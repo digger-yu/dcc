@@ -831,6 +831,9 @@ struct ClassDef {
     /// 按位置而不是按名字索引: 匿名位域 (`int : 3;`) 是 padding, 一个类里可以出现
     /// 多次, 拿名字当键会把后面的 padding 覆盖掉 —— 而它照样参与布局。
     field_bits: Vec<Option<BitFieldMeta>>,
+    /// 与 `fields` **同序**的 D256 `alignas` 要求表 ([dcl.attr.alignment]);
+    /// 空内层 = 该字段没有声明对齐。按位置索引的理由与 `field_bits` 相同。
+    field_aligns: Vec<Vec<AlignReq>>,
     /// 方法（按声明顺序）
     methods: Vec<MethodInfo>,
     /// 实现符号 -> **声明该类**的映射。
@@ -845,6 +848,28 @@ struct ClassDef {
     has_virtual: bool,
     /// 是否是 `union` ([class.union]): 全部字段重叠在偏移 0, 对象尺寸取最大字段。
     is_union: bool,
+}
+
+/// D256 [dcl.attr.alignment]: 一条 `alignas (...)` 说明符带来的**对齐要求**。
+///
+/// 与「类型的自然对齐」取 max 才是字段的最终对齐 ([dcl.attr.alignment]/3), 而且
+/// 要求可能写成类型 (`alignas (vec_prefix)`) 或常量 (`alignas (16)`)。类型形态要
+/// 留到布局期才能换算 —— 类模板里的 `alignas (T)` 是依赖的, 只有实例化后代入了
+/// 具体类型才有对齐可问 (`gcc/vec.h:655`)。
+#[derive(Debug, Clone)]
+pub enum AlignReq {
+    Type(CxxType),
+    Bytes(u64),
+}
+
+impl AlignReq {
+    /// 本条要求换算成字节数; 算不出 (`Type` 指向未注册的类) 时返回 0 = 不抬升。
+    fn bytes(&self, calc: &ItaniumAbiCalculator) -> u64 {
+        match self {
+            AlignReq::Bytes(n) => *n,
+            AlignReq::Type(t) => type_size_align(t, calc).1,
+        }
+    }
 }
 
 /// x86_64 指针大小
@@ -1039,6 +1064,7 @@ impl ItaniumAbiCalculator {
                 bases,
                 virtual_bases,
                 field_bits: Vec::new(),
+                field_aligns: Vec::new(),
                 fields,
                 methods: Vec::new(),
                 symbol_decl: HashMap::new(),
@@ -1063,6 +1089,21 @@ impl ItaniumAbiCalculator {
         v.resize(n, None);
         v.truncate(n);
         def.field_bits = v;
+    }
+
+    /// D256: 登记某类字段表的 `alignas` 要求 ([dcl.attr.alignment])。
+    ///
+    /// 与 `set_class_field_bits` 同一「按位置、长度不符逐位补空而不是放弃整表」的
+    /// 设计: 少一条要求只让一个字段退回自然对齐, 放弃整表会让这个类所有声明对齐一起失效。
+    pub fn set_class_field_aligns(&mut self, class: ClassId, reqs: Vec<Vec<AlignReq>>) {
+        let Some(def) = self.classes.get_mut(&class) else {
+            return;
+        };
+        let n = def.fields.len();
+        let mut v = reqs;
+        v.resize(n, Vec::new());
+        v.truncate(n);
+        def.field_aligns = v;
     }
 
     /// 注册一个简单类（无基类、无虚函数）。
@@ -1973,7 +2014,20 @@ impl AbiCalculator for ItaniumAbiCalculator {
             // 所以这条改写不会移动任何非位域类。
             let mut cur = BitFieldCursor::new(current_offset);
             for (idx, (name, ty)) in def.fields.iter().enumerate() {
-                let (field_size, field_align) = type_size_align(ty, self);
+                let (field_size, natural_align) = type_size_align(ty, self);
+                // D256 [dcl.attr.alignment]/3: 字段的对齐是「声明的 alignas 要求」与
+                // 「类型自然对齐」的**最大值** —— alignas 只抬升、从不降级, 多条要求
+                // 之间也取 max (`gcc/vec.h:655` 一次写了两条: `alignas (T) alignas (vec_prefix)`)。
+                let mut declared_align: u64 = 0;
+                if let Some(reqs) = def.field_aligns.get(idx) {
+                    for r in reqs {
+                        let n = r.bytes(self);
+                        if n > declared_align {
+                            declared_align = n;
+                        }
+                    }
+                }
+                let field_align = natural_align.max(declared_align);
                 let bit = def.field_bits.get(idx).copied().flatten();
                 let (field_offset, bit_offset) = match bit {
                     Some(m) => {

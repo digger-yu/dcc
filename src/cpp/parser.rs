@@ -125,6 +125,19 @@ pub enum BitWidth {
     NonConstant(String),
 }
 
+/// D256 [dcl.attr.alignment]/2: 一条 `alignas (...)` 的实参形态。
+///
+/// 类型实参 (`alignas (T)`) 与常量实参 (`alignas (16)`) 都要能写出。类型实参在类
+/// 模板里可以是**依赖**的 (`gcc/vec.h:655` 的 `alignas (T)`), 它要等实例化把 `T`
+/// 换成具体类型才知道对齐是多少 —— 所以解析期只记录形态, 求值留给布局层。
+#[derive(Debug, Clone)]
+pub enum AlignSpec {
+    /// `alignas ( type-id )`: 取该类型的对齐要求。
+    Type(MangleType),
+    /// `alignas ( 整型常量 )`: 直接给出的字节数。
+    Bytes(u64),
+}
+
 /// 类 / 结构体声明
 #[derive(Debug, Clone)]
 pub struct ClassDecl {
@@ -416,6 +429,10 @@ pub enum CppDecl {
         init: Option<CppExpr>,
         /// 位域宽度 ([class.bit]); `None` = 普通对象成员。详见 [`BitWidth`]。
         bit_width: Option<BitWidth>,
+        /// D256 [dcl.attr.alignment]/1: 本声明上的 `alignas (...)` 列表 (可多个,
+        /// 语义取逐条 max)。GCC `gcc/vec.h:655` 的
+        /// `alignas (T) alignas (vec_prefix) vec_prefix m_vecpfx;` 就是两条。
+        align: Vec<AlignSpec>,
     },
     /// M30.2: 匿名聚合实例成员 `union { ... } temp;` / `struct {...} x;`
     /// (obstack temp/chunkfun/freefun, cpp_hash_table val) - 定义与
@@ -7208,6 +7225,8 @@ impl<'a> CppParser<'a> {
                     | CppKw::Inline
                     | CppKw::Explicit
                     | CppKw::Mutable
+                    // D256: `alignas` 是 decl-specifier, 必须算「能开始一条声明」。
+                    | CppKw::Alignas
                     | CppKw::Volatile
                     | CppKw::Friend
                     | CppKw::Using
@@ -7701,6 +7720,11 @@ impl<'a> CppParser<'a> {
         // M18.0: 类内允许 template 成员 (member template), 透传到 parse_template_decl
         if self.at(CppKw::Template) {
             return self.parse_template_decl(false);
+        }
+        // D256 [dcl.attr.alignment]/1: 以 `alignas (...)` 开头的成员声明就是「带对齐
+        // 说明符的变量成员」, 交 `parse_member_var` (它自己吃掉全部 alignas 前缀)。
+        if self.at(CppKw::Alignas) {
+            return self.parse_member_var();
         }
         // M54: 类内 `static_assert (...)` ([assert]): 与顶层同一份解析器,
         // 否则它在类体里也会被当成成员变量/成员函数起点而失败.
@@ -8201,6 +8225,7 @@ impl<'a> CppParser<'a> {
                             is_static: false,
                             init: None,
                             bit_width: None,
+                            align: Vec::new(),
                         }]);
                     }
                     return Err(CppParseError::Unsupported("T& member", self.span()));
@@ -10997,10 +11022,62 @@ impl<'a> CppParser<'a> {
     /// M17.0: 识别 `mutable int n;` 修饰, 标记 is_mutable=true.
     /// 解析类内成员变量声明: `<decl-specifier-seq> init-declarator-list ;`
     ///
+    /// D256 [dcl.attr.alignment]/1: 吃掉 decl-specifier-seq 里的**全部** `alignas (...)`。
+    ///
+    /// `alignas` 是**说明符**, 不是类型名也不是属性: 它后面照常跟着类型与声明符 ——
+    /// ```cpp
+    /// alignas (T) alignas (vec_prefix) vec_prefix m_vecpfx;   // GCC gcc/vec.h:655
+    /// ```
+    /// 它此前根本不在 C++ 词法表里 (grep `alignas` 在 `src/cpp/*.rs` 零命中), 于是
+    /// `alignas` 被 `is_type_specifier` 当成语句里任意一个「不是保留字」的类型名,
+    /// 整条成员声明降级成 `CppDecl::Opaque` (sema 直接跳过) ⇒ **字段凭空消失**,
+    /// 引用点报 `member 'm_vecpfx' not found` (实测 generator 23/34 TU 榜首)。
+    ///
+    /// 实参两种形态分开记录: 整型常量当场折成字节数; 类型名只保留**形态**, 因为类
+    /// 模板里它可以是依赖的 (`alignas (T)`), 要等实例化代入之后才谈得上求值。
+    fn parse_align_specifiers(&mut self) -> Result<Vec<AlignSpec>, CppParseError> {
+        let mut out = Vec::new();
+        while self.at(CppKw::Alignas) {
+            self.bump();
+            self.expect_c_tok(TokKind::LParen, "(")?;
+            let lit = match &self.peek {
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Number,
+                    text,
+                    ..
+                })) => Some(text.clone()),
+                _ => None,
+            };
+            let spec = if let Some(text) = lit {
+                self.bump();
+                // 字面量可能带后缀 (`16u`): 剥掉字母后缀再折。
+                let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                match digits.parse::<u64>() {
+                    Ok(v) => AlignSpec::Bytes(v),
+                    Err(_) => {
+                        return Err(CppParseError::Unexpected(
+                            "integer constant",
+                            text,
+                            self.span(),
+                        ))
+                    },
+                }
+            } else {
+                AlignSpec::Type(self.parse_mangle_type()?)
+            };
+            self.expect_c_tok(TokKind::RParen, ")")?;
+            out.push(spec);
+        }
+        Ok(out)
+    }
+
     /// 按 init-declarator 列表展开成 N 个 `CppDecl::MemberVar` (`int a, b;` 两个
     /// 字段); 指针/引用/数组层级属于**各自的** declarator ([dcl.name]),
     /// `int *p, q;` 里 `q` 是 `int` 而不是 `int*`。
     fn parse_member_var(&mut self) -> Result<Vec<CppDecl>, CppParseError> {
+        // D256: `alignas` 属于 decl-specifier-seq, 可以在其它说明符前后交错出现,
+        // 所以头尾各收一次, 合并成一条列表。
+        let mut align = self.parse_align_specifiers()?;
         let is_mutable = if self.at(CppKw::Mutable) {
             self.bump();
             true
@@ -11020,6 +11097,7 @@ impl<'a> CppParser<'a> {
             }
             self.bump();
         }
+        align.extend(self.parse_align_specifiers()?);
         // D234 [dcl.meaning]/1: decl-specifier-seq 的类型主体**可以就是**一个内联
         // 聚合定义, 定义之后才是 init-declarator-list ——
         // ```cpp
@@ -11253,6 +11331,8 @@ impl<'a> CppParser<'a> {
             is_static: spec.is_static,
             init: d.init,
             bit_width: d.bit_width,
+            // 说明符属于**整条声明**, init-declarator 列表里每个成员都带上它。
+            align: align.clone(),
         }));
         Ok(prepended)
     }
@@ -11397,6 +11477,7 @@ impl<'a> CppParser<'a> {
                 is_static: false,
                 init: None,
                 bit_width: None,
+                align: Vec::new(),
             });
         }
         self.lex = saved_lex;
@@ -11473,6 +11554,7 @@ impl<'a> CppParser<'a> {
             is_static: false,
             init: None,
             bit_width: None,
+            align: Vec::new(),
         })
     }
 
@@ -21337,6 +21419,10 @@ fn is_reserved_word(s: &str) -> bool {
             | "operator"
             | "sizeof"
             | "alignof"
+            // D256: `alignas` 是关键字。漏在这一表里时 `is_type_specifier` 会把它
+            // 当成一个普通类型名放行, 于是 `alignas (T) X x;` 整条成员声明降级成
+            // Opaque —— 字段**无声消失** (GCC gcc/vec.h:655 的 m_vecpfx 现场)。
+            | "alignas"
             | "typeid"
             | "constexpr"
             | "consteval"

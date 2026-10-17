@@ -1461,6 +1461,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_static: false,
                         init: None,
                         bit_width: None,
+                        align: Vec::new(),
                     });
                 }
             },

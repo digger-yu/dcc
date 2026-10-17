@@ -124,6 +124,8 @@ pub enum CppKw {
     Char8T,
     ConstevalAuto,
     Constinit, // C++20: constinit 说明符
+    /// D256 [dcl.attr.alignment]: `alignas (...)` 对齐说明符 (C++11 起是关键字)
+    Alignas,
     // G3: User-defined literal operator
     UserDefinedLiteral,
 }
@@ -185,6 +187,7 @@ impl CppKw {
             "export" => Self::Export,
             "char8_t" => Self::Char8T,
             "constinit" => Self::Constinit,
+            "alignas" => Self::Alignas,
             "operator\"\"" => Self::UserDefinedLiteral,
             _ => return None,
         })
@@ -241,6 +244,7 @@ impl CppKw {
             Self::Char8T => "char8_t",
             Self::ConstevalAuto => "consteval",
             Self::Constinit => "constinit",
+            Self::Alignas => "alignas",
             Self::UserDefinedLiteral => "operator\"\"",
         }
     }

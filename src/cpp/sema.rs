@@ -1053,6 +1053,11 @@ pub struct Sema {
     /// 布局层 (`abi_layout::set_class_field_bits`) 只吃这张表: 位域位置的算法
     /// 全仓只有一份 (`crate::bitfield_layout`), 语义层在这里把 AST 的裁决做完。
     bitfield_widths: HashMap<SymbolId, crate::cpp::abi_layout::BitFieldMeta>,
+    /// D256: 每个字段声明的 `alignas` 要求 ([dcl.attr.alignment]), 按 SymbolId 索引。
+    ///
+    /// 与 `bitfield_widths` 同一分工: 语义层在这里把 AST 的裁决做完 (把类型实参换算
+    /// 成 `CxxType`), 布局层只从 `declared_aligns_of` 这一入口取表并按 max 抬升对齐。
+    declared_aligns: HashMap<SymbolId, Vec<crate::cpp::abi_layout::AlignReq>>,
     /// M54: 全局 / 命名空间作用域变量的**静态初始化表达式** (按 SymbolId 索引)。
     ///
     /// HIR 的 `HirTopLevelDecl::Variable` 只携带 SymbolId, 而链接名由
@@ -1336,6 +1341,7 @@ impl Sema {
             deduce_ret: None,
             deduced_ret_undefined: Vec::new(),
             bitfield_widths: HashMap::new(),
+            declared_aligns: HashMap::new(),
             global_var_inits: HashMap::new(),
             noexcept_pos: HashSet::new(),
             noexcept_neg: HashSet::new(),
@@ -3385,6 +3391,12 @@ impl Sema {
     /// 布局层只从这一个入口取位域信息。
     pub fn bitfield_of(&self, sym: SymbolId) -> Option<crate::cpp::abi_layout::BitFieldMeta> {
         self.bitfield_widths.get(&sym).copied()
+    }
+
+    /// D256: 本字段声明的 `alignas` 要求列表 (无声明 = 空表)。
+    /// 布局层只从这一个入口取这张表。
+    pub fn declared_aligns_of(&self, sym: SymbolId) -> Vec<crate::cpp::abi_layout::AlignReq> {
+        self.declared_aligns.get(&sym).cloned().unwrap_or_default()
     }
 
     /// 从 `start` 作用域沿父链逐级向上, 收集 Namespace / Class 作用域的名字
@@ -11441,6 +11453,7 @@ impl Sema {
                 is_static,
                 init,
                 bit_width,
+                align,
                 ..
             } => {
                 // D176-A/C: 类内 `static constexpr auto value = ...;` 的成员类型按
@@ -11506,6 +11519,60 @@ impl Sema {
                             ));
                         },
                     }
+                }
+                // D256 [dcl.attr.alignment]/3: 把 `alignas` 的要求按字段存进表, 由布局层
+                // 与类型自然对齐取 max。类型实参在这里换算成 `CxxType` —— 走到语义层的
+                // 只会是**实例化后**的类体 (`alignas (T)` 早被代入成具体类型), 换算不动
+                // 就是真错, 不能默默退回自然对齐 (那是静默错布局)。
+                if !align.is_empty() {
+                    let mut reqs = Vec::with_capacity(align.len());
+                    for a in align {
+                        match a {
+                            crate::cpp::parser::AlignSpec::Bytes(n) => {
+                                reqs.push(crate::cpp::abi_layout::AlignReq::Bytes(*n));
+                            },
+                            crate::cpp::parser::AlignSpec::Type(mt) => {
+                                match self.convert_type(mt) {
+                                    Ok(t) => reqs.push(crate::cpp::abi_layout::AlignReq::Type(t)),
+                                    Err(e) => {
+                                        // [temp.dep.constexpr]: 形参名在对**主模板**定义做语义
+                                        // 时折不出类型 (`alignas (T)` 的 `T`), 这是合法的依赖
+                                        // 形态 —— 要求由代入实参后的**实例类**承载 (实测对拍:
+                                        // `box<double>` 的 `f` 偏移 8、`box<char>` 偏移 4, 与
+                                        // g++ 逐字节相同)。只有「名字既不是模板形参、又不是类型」
+                                        // 才是真错, 不许蒙过去。
+                                        let class_name = self
+                                            .current_class
+                                            .and_then(|c| {
+                                                self.get_symbol(c.as_symbol()).map(|s| s.name.clone())
+                                            })
+                                            .unwrap_or_default();
+                                        let dependent = matches!(
+                                            mt,
+                                            MangleType::Class(n)
+                                                if self.current_template_params.iter().any(|p| p == n)
+                                                    || self.templates.templates.iter().any(|t| {
+                                                        t.name == class_name
+                                                            && t.param_names.iter().any(|p| p == n)
+                                                    })
+                                        );
+                                        if !dependent {
+                                            if std::env::var("DCC_ALIGNAS_DEBUG").is_ok() {
+                                                eprintln!(
+                                                    "[alignas] member={} mt={:?} params={:?}",
+                                                    name, mt, self.current_template_params
+                                                );
+                                            }
+                                            return Err(format!(
+                                                "alignas argument of member '{name}' is not a complete type: {e}"
+                                            ));
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                    self.declared_aligns.insert(field_sym, reqs);
                 }
                 // [class.static.data]: 类内带初值的 `static const` / `constexpr` 成员是
                 // **编译期常量** (不占子对象存储)。traits 的 `value` 就写在这里
@@ -11956,6 +12023,7 @@ impl Sema {
                         is_static: false,
                         init: None,
                         bit_width: None,
+                        align: Vec::new(),
                     },
                     class_id,
                     access,
@@ -14632,6 +14700,7 @@ enum EC : u64 { C0, C1 };
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                     },
                 CppDecl::MemberFn {
                     is_inline: false,
@@ -14769,6 +14838,7 @@ enum EC : u64 { C0, C1 };
                 is_static: false,
                 init: None,
                 bit_width: None,
+                align: Vec::new(),
             }],
         });
         vec![inst, arg]
@@ -15189,6 +15259,7 @@ enum EC : u64 { C0, C1 };
                         is_static: false,
                         init: None,
                         bit_width: None,
+                        align: Vec::new(),
                         },
                     CppDecl::Ctor {
                         is_inline: false,
@@ -15226,6 +15297,7 @@ enum EC : u64 { C0, C1 };
                         is_static: false,
                         init: None,
                         bit_width: None,
+                        align: Vec::new(),
                         },
                     CppDecl::Ctor {
                         is_inline: false,
@@ -15300,6 +15372,7 @@ enum EC : u64 { C0, C1 };
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                     },
                 CppDecl::Ctor {
                     is_inline: false,
@@ -15540,6 +15613,7 @@ enum EC : u64 { C0, C1 };
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                 }],
             }),
             CppDecl::Class(ClassDecl {
@@ -15624,6 +15698,7 @@ enum EC : u64 { C0, C1 };
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                 }],
             }),
             CppDecl::Class(ClassDecl {
@@ -15646,6 +15721,7 @@ enum EC : u64 { C0, C1 };
                     is_static: false,
                     init: None,
                     bit_width: None,
+                    align: Vec::new(),
                 }],
             }),
         ];
@@ -16088,6 +16164,40 @@ enum EC : u64 { C0, C1 };
         let src = "struct Fwd;\nint f (const Fwd &x) { return x.a; }";
         let err = hir_of_src(src).expect_err("不完整非模板类型的成员访问必须报错");
         assert!(err.contains("incomplete"), "实得: {err}");
+    }
+
+    /// D256 [dcl.attr.alignment]: `alignas` 是**关键字兼 decl-specifier**, 不是类型名。
+    /// C++ 词法表里原本没有这个词, 于是它被 `is_type_specifier` 当成「随便一个不是
+    /// 保留字的类型名」, 整条成员声明降级成 `CppDecl::Opaque` —— 字段**无声消失**,
+    /// 引用点只剩一句 `member 'm_vecpfx' not found` (GCC `gcc/vec.h:655`
+    /// `alignas (T) alignas (vec_prefix) vec_prefix m_vecpfx;`, 实测 generator 23/34 TU
+    /// 榜首)。这条测试钉住「带 alignas 的成员必须进成员表」, 依赖形参 `alignas (T)`
+    /// 要能在实例化后代入 (`box<double>` 的 `T`)。
+    ///
+    /// 布局侧 (声明对齐与自然对齐取 max) 的真实对拍用 `dcc` + `g++` 双跑量 sizeof 与
+    /// 字段偏移: `alignas (16)` / `alignas (pfx)` / `alignas (long double)` /
+    /// 模板里 `alignas (T)` 四组, 两边逐字节相同 (`one 32 16 24 / two 32 4 16 24 /
+    /// boxD 24 8 16 / boxC 16 4 12`)。
+    #[test]
+    fn alignas_decl_specifier_keeps_the_member() {
+        let src = "struct pfx { unsigned a; unsigned b; };\n\
+                   template<typename T> struct box {\n\
+                     char c; alignas (T) pfx f; char d;\n\
+                     unsigned use () const { return f.a + d; }\n\
+                   };\n\
+                   unsigned probe (box<double> *b) { return b->use (); }";
+        native_hir_of_src(src).expect("alignas 声明的成员必须进入成员表");
+        // 常量形态同样不许掉字段。
+        native_hir_of_src("struct pfx { unsigned a; };\n\
+                    struct s { char c; alignas (16) pfx f; unsigned use () { return f.a; } };\n\
+                    unsigned probe (s *x) { return x->use (); }")
+            .expect("alignas (常量) 声明的成员必须进入成员表");
+        // 反向护栏: 名字既不是模板形参也不是类型 ⇒ 必须**报错**, 不许按自然对齐静默排版。
+        let err = native_hir_of_src(
+            "struct pfx { unsigned a; };\nstruct s { alignas (Nosuch) pfx f; unsigned use () { return f.a; } };\nunsigned probe (s *x) { return x->use (); }",
+        )
+        .expect_err("alignas 的实参不是类型时必须硬错");
+        assert!(err.contains("alignas"), "实得: {err}");
     }
 
     /// 不完整类型的**数组对象** (元素需完整) 必须报错。
@@ -16556,6 +16666,7 @@ public:
                 is_static: false,
                 init: None,
                 bit_width: None,
+                align: Vec::new(),
             }],
         });
         let fn_of = |name: &str, param: Option<(&str, MangleType)>, e: CppExpr| CppDecl::FreeFn {

@@ -3634,6 +3634,7 @@ impl Lower {
                 is_static,
                 init,
                 bit_width,
+                align: _,
             } => {
                 // [class.static.data]: 静态数据成员**不是子对象字段**, 不能进 C struct
                 // (否则布局与 sizeof 都会错)。类内常量初值已在语义层被折叠使用,
