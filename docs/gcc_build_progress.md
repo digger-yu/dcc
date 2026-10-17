@@ -2039,3 +2039,31 @@ D239 / D244 / D246 是同一件事的三个侧面: **去重短路只该省掉重
 `poly_int_n1_ushort` (24 TU) 换成 `vec_p_char_va_heap_vl_embed` (23 TU)。后者是**另一条**
 根因 (同锚点桶内缺依赖边, 不是 cap 缺失), 记账为 #43。套件 2262 passed / 2 既有失败,
 零回归; `/tmp/d233/it1 it2 it4` 通过, `it5` 端到端 `256 1 7 42 4 0` 与 g++ 一致。
+
+## D247 之后的两条弯路 + #43 的真缺口 (诊断 commit 79e89bd 与其后)
+
+写下来是为了别让下一轮再走一遍:
+
+1. **「去重支按名字回查 `out` 落空」是假线索。** 我先前据此说 `dedge` 计数为 0 —— 那次跑的是
+   **过期二进制**: `cargo build --release --bin dcc` 落在 `target/release`, 而我 index 的是
+   `.work_tmp/tgt_d215/release/dcc` (早一个版本, 里面根本没有那段打点)。换成正确二进制重测:
+   genattr 里去重支进了 **226 次**, 只有 6 次定位不到 (`int_traits<wide_int>` /
+   `Allocator<value_type>` 这类本来就不在 `out` 里的键)。教训: 打点改动之后先
+   `strings -a <bin> | grep -c "<新串>"` 验一遍, 便宜且挡住一整类假证据。
+2. **身份键表 (key → `out` 槽号, 替掉按名字回查) 无测量效果**: generator 榜首 23 TU 一个没变、
+   pass 8/34 不变 ⇒ 已回滚, 不留无据的复杂度 (#39 那条拼写依赖键仍然挂着, 但它是**身份**问题,
+   不是这堵墙的成因)。
+
+真缺口 (新打点 `refs item#<槽> <种类> <名> n=<收集到几条>` 给出):
+
+```
+[tpl] refs item#139 fn __dcc_tplfn_vec_safe_space_321_p_char_va_heap n=0
+```
+
+即**函数模板实例一项都不贡献类引用**, 而它的体正是 `return v ? v->space (nelems) : nelems == 0;`
+(`gcc/vec.h:676`) —— `v` 是 `const vec<T, A, vl_embed> *` 形参, 按 `CppExpr::PtrMember` 那条臂
+应当剥一层指针、按 `Complete` 收 `vec<char*, va_heap, vl_embed>`。`vec<p_char,va_heap,vl_embed>`
+的三次去重全部来自别的项 (slot 63 的 `vl_ptr` 实例 + 它自己), 所以 139 → 105 这条边根本不存在;
+而 D247 之后两者锚点同桶 (2556), 同桶先后**只**由 `deps` + 后序稳定排序决定 —— 边缺了就必然倒。
+下一轮的第一个动作也只有一个: 查清 n=0 是在哪一层断的 (函数实例的 `item.decl` 有没有体 /
+有没有走到 `enter_fn_scope(params)` / `lookup_var("v")` 命中没有)。
