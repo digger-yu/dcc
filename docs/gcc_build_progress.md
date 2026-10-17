@@ -2593,3 +2593,59 @@ is_a_helper <expr_kind *>::test (...)` 这类**「类模板成员的显式特化
   既有的 `d204_bare_and_qualified_…` 用例期望值也因此改写 (`ns___dcc_template_ns_tr_…`)。
 - 实例类沉在命名空间体内、外层按裸名查它仍要靠这条唯一性回退 —— 落位/查找层的结构
   错配 (b) 还在, 本站没有假装解决。
+
+## D269 [temp.expl.spec]/2 + [basic.def.outside]/2: `template <>` 头后面的那条 declaration 未必要是类定义
+
+**规则**。explicit-specialization 的产生式是 `template < > declaration-seq` ([temp.expl.spec]/2),
+而 declaration-seq 完全可以是一条**成员函数定义**。GCC 自己用的正是这条书写:
+`gcc/is-a.h:193-196` 主模板 `is_a_helper<T>` 里只给成员原型 `template <typename U> static inline
+bool test (U *p);`, `gcc/gimple.h:964` 起 20+ 处
+`template <> template <> inline bool is_a_helper <gasm *>::test (gimple *gs) {…}` ——
+「类模板特化头 + 成员模板特化头」的双头形式 ([temp.expl.spec]/16 的标准形状)。
+另一半: [basic.def.outside]/2 要求定义成员时**它所属的类已经定义**, 所以对
+`Tpl<实参>::m` 而言, 那个限定前缀本身就是一条完整性使用点 (g++ 在此隐式实例化)。
+
+**根因 (两处, 同源)**。
+1. `parse_template_decl` 的 `is_full_spec` 分支**无条件**进 `parse_full_specialization`,
+   而后者只认 `template<> <aggr>`: 于是它在紧随其后的第二个 `template` 或 `inline` 上
+   `expect_ident()` 失败, 冒泡到顶层容错把**整条声明**吞成 Opaque →
+   `unsupported opaque declaration: <>` (实测 18/34 generator TU 的榜首)。
+   现在只在头后面确实是聚合关键字时才走那条路; 其余形态消费掉空形参表后
+   **交回普通声明机器** —— 第二个头由 `parse_template_decl` 递归消化, 声明本体由
+   D209/D211 那条 `Class<args>::member` 真源own身份 (特化头不改变被定义成员的符号身份,
+   所以丢弃头而不新建 AST 形状)。聚合判据抽成 `is_aggr_kw_tok` 一份书写, 主流与前瞻共用
+   (同 D213 的教训: 两条各写一遍必漂移)。
+2. 解析过去之后, 没有人把限定前缀当使用点: 只有显式特化的**声明**会推引用
+   (D204 的 `CppDecl::FullSpec` 臂)。新增 `native::outside_class_prefix_ref` ——
+   定义形态 (非 `body.is_decl`) 的 `MemberFn/Ctor/Dtor/OperatorFn` 前缀末段若是
+   template-id, 就按注册表真源 `TemplateRegistry::written_spec_args` 换成与使用点
+   **同一份**实参编码再 `push_ref` (D170 红线: 换第二份编码会造出第二个实体)。
+
+**实测** (主工作区自建自跑)。
+- `/tmp/d269/f1.cpp` (忠实照抄 is-a.h + gimple.h 双头形状, g++ 编过并返回 7):
+  `unsupported opaque declaration: <>` **消失**; `DCC_TPL_DEBUG` 的 `d269-probe` 行给出
+  `class="is_a_helper<der_s *>" ref=Some("is_a_helper_p_der_s")`, `emit#` 里
+  `__dcc_template_is_a_helper_p_der_s` **恰好一枚** (members=1, bases=[reinterpret_is_a_helper<der_s*>])
+  —— 前缀驱动实例化生效。
+- 套件 `cargo test --release cpp::`: **982 passed / 1 failed**, 唯一失败是既有那条
+  `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`。
+  新用例 `d269_explicit_specialization_header_is_a_declaration_not_an_opaque` 两条契约都在:
+  (a) 双头解析成 `MemberFn` 且产物里零条 Opaque; (b) 已声明类级特化时
+  `template <> inline bool box_t<int *>::test (int *p)` 整条编得动且 `box_t` 实例恰一枚。
+- generator 34 只 TU 的普查**本站未重跑**: 榜首只会从 Opaque 换成下面这条未覆盖项,
+  通过数受首错遮蔽 (#23) 影响不可作为前进指标。
+
+**未覆盖 / 明确拒绝的错法 (如实登记)**。
+- 前缀指向**主模板派生**的特化 (没有类级特化声明, 例如 is-a.h 的 `is_a_helper<der_s *>`)
+  在 sema 仍硬错 `out-of-line member 'test': unknown class '…'`。本站试过放宽
+  `resolve_template_id_class_symbol` 的「只认显式特化」守卫 (放行「注册表里确实存在这一枚
+  实例」), 结果打掉两条既有契约 `d204_global_primary_template_member_definition_stays_error`
+  与 `d204_out_of_line_member_of_undeclared_specialization_stays_error` —— 那两条钉的是
+  「不带 `template<>` 头就特化成员」这种非法书写必须硬错 (g++ 报
+  `specializing member … requires 'template<>' syntax`)。**合法书写与非法书写在这条 AST 上
+  唯一的差别就是有没有那个头**, 而 `CppDecl::MemberFn` 没有承载它的位 (97 处构造点),
+  所以守卫原样回滚, 没有留任何静默回退。正解是把「这条定义带显式特化头」建成 AST 事实
+  (台账 #57), 不是在查表处放宽判据。
+- `template <> inline bool is_a_helper<int *>::test<int> (int *gs)` —— 成员名**后面**再挂
+  实参表 (`<int>`) 的书写仍解析不过 (parser 的声明符不接 template-id 尾); gimple.h 不带这一形,
+  是 [temp.expl.spec]/16 的另一半, 记在 #57 同一站。

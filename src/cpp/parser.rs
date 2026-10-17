@@ -3086,7 +3086,13 @@ impl<'a> CppParser<'a> {
     /// class/struct 聚合关键字嗅探 (C++ 中 class 与 struct 等价;
     /// struct 可能来自 C lexer 的 KwStruct 或裸 Ident)
     fn at_aggr_kw(&self) -> bool {
-        match &self.peek {
+        Self::is_aggr_kw_tok(self.peek.as_ref())
+    }
+
+    /// 聚合关键字判据的**唯一一份**书写: 主流 (`at_aggr_kw`) 与任意前瞻位共用,
+    /// 否则同一条文法在两个调用点会得出相反结论 (D213 同一教训)。
+    fn is_aggr_kw_tok(t: Option<&CppTok>) -> bool {
+        match t {
             Some(CppTok::Kw(CppKw::Class, _)) => true,
             Some(CppTok::C(Tok {
                 kind: TokKind::KwStruct,
@@ -5464,6 +5470,28 @@ impl<'a> CppParser<'a> {
         let is_full_spec = self.lookahead_is_full_specialization();
 
         if is_full_spec {
+            // D269 [temp.expl.spec]/2: explicit-specialization 的产生式是
+            // `template < > declaration-seq`, 那条 declaration **未必要是类定义**。
+            // 真实站点是 GCC 的 `gcc/gimple.h:964` 系列:
+            //   template <> template <>
+            //   inline bool is_a_helper <gasm *>::test (gimple *gs) { ... }
+            // (主模板与成员原型在 `gcc/is-a.h:193-196`, 是「类模板特化头 + 成员模板
+            // 特化头」的双头成员函数定义, [temp.expl.spec]/16 的标准形态)。旧实现在
+            // 这里无条件进 `parse_full_specialization`, 它只认 `template<> <aggr>`,
+            // 于是撞上下一个 `template` / `inline` 就在 `expect_ident()` 上失败,
+            // **整条声明**降级 Opaque → `unsupported opaque declaration: <>`
+            // (实测 18/34 generator TU 的首错)。
+            // 非聚合形态一律交回普通声明机器: 第二个 `template` 头由
+            // `parse_template_decl` 递归消化 (它本就是「头 + 声明」的完整机器),
+            // 声明本体由 D209/D211 的 `Class<args>::member` 真源own身份 —— 特化头
+            // 不改变被定义成员的符号身份, 所以这里丢弃头而不新建 AST 形状。
+            if !Self::is_aggr_kw_tok(self.peek_token_at(1).as_ref()) {
+                self.bump(); // 空形参表的闭合 `>` (开 `<` 已在上面吃掉)
+                if self.at(CppKw::Template) {
+                    return self.parse_template_decl(false);
+                }
+                return self.parse_decl_list();
+            }
             // 全特化: `template<> struct X<实参> { ... }`
             return Ok(vec![self.parse_full_specialization()?]);
         }
