@@ -1895,6 +1895,48 @@ base class '__dcc_template_auto_vec_p_char_n0' is incomplete
 再定义** (vec.h:1534 / :1655) 且存在 `auto_vec<T, 0>` 的**偏特化** (vec.h:1746 区),
 实例成员数 10 而不是主模板的全量。
 
+## D244 (2026-10-17 09:03–09:24): 原生类的基类子句要的是「落位上界」, 不是依赖边
+
+D243 的三件仪表把 #41 收窄成一句话就能验证的形状。实测 (`DCC_DECL_ORDER` 打合并后的声明流):
+
+```
+Class(auto_string_vec)                       ← 合并后位置 637 (派生类)
+Class(__dcc_template_vec_p_char_va_heap_vl_ptr)  ← 654
+Class(__dcc_template_auto_vec_p_char_n0)     ← 655 (它要的基类)
+```
+
+即**派生类排在基类实例之前**。`[sema-trace]` 也证实 `auto_vec_p_char_n0` 那条在
+`auto_string_vec` 之前根本没被走到 (不是「没发出」, 也不是「发出但体是空的」——
+D243 已经排除了这两条)。坐标系是对齐的 (`instantiate_templates_from_decls` 的工作表初值
+与 `collect_templates` 的 `live` 同一口径, 代码注释明写), 所以这不是下标算错, 而是:
+
+> 一个**原生**(非模板)类以模板实例作基类时, 那条「基类必须在这条声明之前完成」
+> ([class.derived]/1) 在发射层**没有任何承载**。
+
+实例的锚点只由「模板定义锚点 / 首个请求点」决定 (M51 的 `max`), 而这两者都可能晚于
+消费它的原生类; `deps` 图里也没有原生类的节点可挂 (D239 那条边只在
+`item.out_index.is_some()` 时加)。于是 D239/D240/D242 一直在搬动**实例之间**的顺序,
+而这堵墙要的是**实例对原生声明**的位置关系 —— 这就是为什么前面三次都只把墙往上挪。
+
+修法 (`native.rs`): 给 `TplResolver` 加一条 `caps: Vec<(实例下标, 落位上界)>`,
+原生类声明的基类子句命中已发出实例时记下 `item.point.top`;
+`finalize_out` 里先把上界沿 `deps` **下传给被依赖者** (逆后序, 否则只压派生实例会把它
+自己的基类留在后面, 等于把同一堵墙抬高一级), 再 `eff = min(eff, cap)`。
+`seen_class` 的短路丢掉更早/更晚使用点这一事实, 由这条 cap 补偿。
+
+实测:
+
+| 项 | 结果 |
+| --- | --- |
+| generator 首错排行 | D243 前的 `21 × auto_string_vec` + 若干零散墙 ⇒ **只剩 1 条主墙 `23 × invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'`** + 3 条零散 |
+| 单测 | `2262 passed / 2 failed` (两条既有失败原样, 零回归) |
+| 通过数 | 仍 8/34 (降级在首个硬错就停, 任务 #23) |
+
+试过**不落地**的一条: 把同样的 cap 记在 `instantiate_class_ref` 的 `seen_class` 短路里
+(想让所有「要求完整类型的使用点」都受用, 直接对上 #36 那条 23-TU 墙) —— 实测
+genmddeps / genattr / genmatch 的首错**一字未变**, 说明 `vl_embed` 那条不完整另有成因
+(不在这条短路路径上), 该 hunk 已回退, 不留没证据的复杂度。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
