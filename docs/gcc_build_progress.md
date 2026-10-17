@@ -2820,3 +2820,23 @@ D270 一站的教训, 记下来免得再被误判成回归:
 **先做一个只读实验再动代码**: 拿 f1.cpp 打印 `inst_cache` 里 `__dcc_template_is_a_helper_p_der_s`
 的 `members` 列表 (每条的判别式与名字), 一次就能分辨是 1 还是 2。实现存档:
 `/tmp/d273_gate_attempt.patch` (回滚前的 sema.rs)。
+
+## D274 成员模板那道闸命中了 (但榜首只挪动一半)
+
+上一站查到的形状是对的: 成员模板在 dcc 的 AST 里是 `CppDecl::Template { decl: FreeFn }`
+(**不是** `MemberFn`), 判据按 `DCC_D196_DEBUG` 的实测输出改正后:
+
+- `/tmp/d269/f1.cpp` (is-a.h + gimple.h 的双头形状, 成员是 `template <typename U> test (U *)`)
+  **越过** `unknown class`, 前进到下一层 `tpl static access 'is_a_helper::test' is not a value`
+  —— 即限定前缀现在能落到那枚已实例化的类上, 剩下的是「成员模板的定义怎样在实例类上生成
+  可调用实体」(台账 #44, 以及 D270 故意挡住的静态数据成员那一半同族)。
+- `/tmp/d268/e1.cpp` **仍然** `unknown class`, 这是**正确**行为: 它的 `test (void *gs)` 是
+  **非模板**静态成员, 按 [temp.expl.spec]/1 给具体特化定义它必须写 `template<>` 头,
+  g++ 同样拒 (`specializing member ... requires 'template<>' syntax`) —— 判据没有把非法书写
+  一起放行, 两条 D204 契约实测仍 ok。
+- `genattr.cc` (榜首那 18 只的共同首错) **未变**。⇒ 18 只 TU 里的 `is_a_helper` 成员形态与
+  is-a.h 的 `test<U>` 不完全一致, 下一站先把 `gcc/rtl.h:476` 处 `is_a_helper` 的**主模板声明**
+  打出来 (`DCC_D196_DEBUG` 的 `[d196-src]` 行) 再动判据; 若那里的 `test` 也带 `U` 形参而闸仍
+  不命中, 断点就回到候选 1 (实例类的作用域落位与裸名查找错配, 台账 #12/#37)。
+
+套件: 见本次提交说明。

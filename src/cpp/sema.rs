@@ -8962,6 +8962,55 @@ impl Sema {
         Ok(out)
     }
 
+
+    /// D273: 类外定义的限定前缀 `Tpl<实参>::m` 若指向**已实例化**的特化, 且 `m` 在该实例
+    /// 类体里是**成员模板**, 给出那枚实例类; 任一环不成立一律 `None` (由调用方如实硬错),
+    /// 不退到主模板, 也不凭空登记第二个实体。
+    ///
+    /// 判据取自实例类的 **AST 成员表**: sema 不给成员模板建符号 (本文件
+    /// `CppDecl::Template { .. } => Ok(())` 那条臂, 台账 #44), 所以问的是「`m` 在这类里
+    /// 是不是模板」, 而不是「`m` 有没有符号」—— 后者在成员模板上恒为假, 拿它当判据就等于
+    /// 什么也没查。
+    ///
+    /// 成员模板在 dcc 的 AST 里是 `CppDecl::Template { decl: CppDecl::FreeFn { is_static,
+    /// .. } }` (**不是** `MemberFn`) —— 实测 `DCC_D196_DEBUG` 对 `gcc/is-a.h` 的
+    /// `template <typename U> static inline bool test (U *p);` 打出的正是
+    /// `Template { decl: FreeFn { name: "test", is_static: true, .. } }`, 而单态化后的
+    /// `__dcc_template_is_a_helper_p_der_s members=Discriminant(12)` 就是这一条。
+    /// 上一版按 `MemberFn` 匹配, 因此整道闸一次都没命中 (f1/e1/genattr 首错不变, 套件与
+    /// 基线逐字相同) —— 这条判据的形状必须以实测为准, 不能按名字猜。
+    fn out_of_line_member_template_class(
+        &self,
+        class: &str,
+        member: &str,
+    ) -> Option<ClassId> {
+        let parts = crate::cpp::template::split_qualified_depth0(class);
+        let last = *parts.last()?;
+        let (base, args_text) = crate::cpp::template::split_template_id_segment(last);
+        let args_text = args_text?;
+        let args = self.templates.written_spec_args(base, args_text)?;
+        if args.is_empty() {
+            return None;
+        }
+        let walked: Vec<String> = parts[..parts.len() - 1]
+            .iter()
+            .map(|s| s.trim().to_string())
+            .collect();
+        let cls = *self
+            .template_instance_class_symbols_at(&walked, base, &args)
+            .first()?;
+        let sym_name = self.get_symbol(cls)?.name.clone();
+        let body = self.templates.inst_cache.values().find_map(|d| match d {
+            CppDecl::Class(c) if c.name == sym_name => Some(c),
+            _ => None,
+        })?;
+        body.members
+            .iter()
+            .any(|m| matches!(m, CppDecl::Template { decl, .. }
+                if matches!(&**decl, CppDecl::FreeFn { name, .. } if *name == member)))
+            .then_some(ClassId::from(cls))
+    }
+
     /// 类外定义 `int V::fv() { ... }`。
     fn build_out_of_line_member_fn(
         &mut self,
@@ -8972,7 +9021,19 @@ impl Sema {
         body: &CppBody,
         quals: MemberFnQuals,
     ) -> Result<(), String> {
-        let class_id = match self.resolve_class_path(class) {
+        // D273 [basic.def.outside]/2 + [temp.expl.spec]/1: 「为某个类模板特化定义一个
+        // **成员模板**」与「定义一个非模板成员」是两条规则 —— 只有后者必须写 `template<>`
+        // (D204 钉住的 `tr<int>::f` / `wi::traits<int>::get` 都是**非模板**静态成员,
+        // g++ 对它们报 `specializing member ... requires 'template<>' syntax`)。前者是
+        // 合法书写: `gcc/is-a.h:196` 声明 `template <typename U> static inline bool test
+        // (U *p);`, `gcc/rtl.h:476` 与 `gcc/gimple.h:964` 起成十处给具体特化在类外定义它。
+        // 定义成员要求该特化此刻已定义, 也就是 D269 的 `native::outside_class_prefix_ref`
+        // 按这条前缀建出来的那枚实例, 所以这里不是放宽 D204 的归属守卫去猜主模板, 而是按
+        // 语言规则放行另一类声明 (判据见 `out_of_line_member_template_class`)。
+        let class_id = match self
+            .resolve_class_path(class)
+            .or_else(|| self.out_of_line_member_template_class(class, name))
+        {
             Some(id) => id,
             // [basic.def.outside]/1 + [namespace.memdef]/2: 限定前缀也可能是
             // **命名空间** (`int geo::total(const Point& p) { ... }`)。parser 只有词形,
