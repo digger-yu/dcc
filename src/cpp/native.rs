@@ -6865,6 +6865,32 @@ int g (auto_vec_char *p) { return p->f (); }
             .expect("成员 typedef 的限定名必须折成它的目标类型再算实例身份");
     }
 
+    /// D236 [class.name]/2 + [temp.names]/1: 注入类名**只在没有实参表时**指本特化;
+    /// 写成 `vec<…>` 是 template-id, 指主模板。旧实现在实例化偏特化时把基类模板名
+    /// `vec` 也换成「本特化的实例名」, 于是那句
+    /// `struct vec<T, va_heap, vl_ptr> : public vec<T, va_heap, vl_embed>` 的基类被算成
+    /// 双层前缀的 `__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_heap_vl_embed`
+    /// —— 一个从未定义的实体 (`base class '…' not found`, 实测 /tmp/d233/v3.cpp;
+    /// 默认实参写成裸 `vl_ptr` 也复现, 故与 D235 无因果关系)。
+    #[test]
+    fn d236_base_template_id_is_not_renamed_to_the_derived_instance_name() {
+        let src = "\
+struct vl_embed {};
+struct vl_ptr {};
+struct va_heap { typedef vl_ptr default_layout; };
+template<typename T, typename A = va_heap, typename L = vl_ptr> struct vec;
+template<typename T> struct vec<T, va_heap, vl_ptr> : public vec<T, va_heap, vl_embed> { int ptr_only; };
+template<typename T> struct vec<T, va_heap, vl_embed> { int embed_only; };
+class auto_vec_char : public vec<char *> {
+public:
+  int f () { return ptr_only + this->embed_only; }
+};
+int g (auto_vec_char *p) { return p->f (); }
+";
+        native_hir_of_src(src)
+            .expect("偏特化体里 `vec<…>` 基类必须按主模板重新求实例, 不能叠两层前缀");
+    }
+
     /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的
     /// `struct stringop_algs { const struct stringop_strategy {…} size [4]; }` ——
     /// 内联聚合定义作成员声明的类型主体, 声明符带数组层。旧 parser 只吃第一个名字,

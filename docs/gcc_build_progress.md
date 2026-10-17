@@ -1499,7 +1499,7 @@ base class '__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_he
 
 度量: 单测 **2259 passed / 2 failed** (基线 2258 + 本次 1 条新判据, 两条失败仍是老的);
 `/tmp/d233/lay1.cpp` 布局差分不变 (`4 8 56 0 4 20 44 52 0`);
-m8a/m8b/m3 夹具不退化。generator 探针 (二进制 ac6f62dd → 本次重建, JOBS=3, 34 只):
+m8a/m8b/m3 夹具不退化。generator 探针 (二进制 md5 前缀 8b2f3041, JOBS=3, 34 只):
 计数仍 **8 通过 / 26 失败** (降级在首个硬错即止), 但
 `base class '… va_heap_default_layout' is incomplete` 的 **16 例全部消失** (归零),
 `member 'iterate' not found` 的 2 例也一并归零; 榜首整合成一族
