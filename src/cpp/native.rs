@@ -1723,30 +1723,7 @@ impl<'a> TplResolver<'a> {
     /// (基名, 实参) 换算成实例化键 (成员名表 / 成员别名表按实例化名建键,
     /// 源形态基名命不中)。自由函数 / 全局上下文返空 (无当前类)。
     fn current_class_chain(&self) -> Vec<String> {
-        let start = match &self.env.class {
-            Some(c) => c.clone(),
-            None => return Vec::new(),
-        };
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out = Vec::new();
-        let mut stack = vec![start];
-        while let Some(c) = stack.pop() {
-            if !seen.insert(c.clone()) {
-                continue;
-            }
-            out.push(c.clone());
-            if let Some(bases) = self.env.class_bases.get(&c) {
-                for (bname, bargs) in bases {
-                    stack.push(bname.clone());
-                    if let Some(args) = bargs {
-                        if let Some(inst) = self.reg.instance_class_name(bname, args) {
-                            stack.push(inst);
-                        }
-                    }
-                }
-            }
-        }
-        out
+        class_scope_chain(&self.env, Some(self.reg))
     }
 
     /// D107: 名字 `name` 在当前类作用域 (含沿直接基类链上溯) 是否被某个
@@ -2619,6 +2596,38 @@ impl<'a> TplResolver<'a> {
 
 /// 推导表达式的类型 (仅供模板实参推导).
 /// 覆盖常量/变量/取址/解引用/转型/嵌套调用等常见形态; 推不出返回 None.
+/// D114/D107 + D258: 当前类作用域链的**单一真源**遍历 (自由函数版, 见
+/// [`TplResolver::current_class_chain`]) —— 从 `env.class` 出发, 沿 `class_bases`
+/// 上溯、`seen` 防环。`reg` 只在把「派生自类模板特化」的基类名换算成实例化键时用到
+/// (GCC `wide-int.h` 一族现场); 只有 `env` 的调用方 (如 `infer_expr_ty`) 传 `None`,
+/// 它查的键是源形态类名。自由函数 / 全局上下文返空 (无当前类)。
+fn class_scope_chain(env: &TplEnv, reg: Option<&TemplateRegistry>) -> Vec<String> {
+    let start = match &env.class {
+        Some(c) => c.clone(),
+        None => return Vec::new(),
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut stack = vec![start];
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        out.push(c.clone());
+        if let Some(bases) = env.class_bases.get(&c) {
+            for (bname, bargs) in bases {
+                stack.push(bname.clone());
+                if let Some(args) = bargs {
+                    if let Some(inst) = reg.and_then(|r| r.instance_class_name(bname, args)) {
+                        stack.push(inst);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
     match e {
         CppExpr::IntLit(v) => Some(if *v > i32::MAX as i64 || *v < i32::MIN as i64 {
@@ -2676,7 +2685,20 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
         | CppExpr::TypeidType(t) => Some(t.clone()),
         CppExpr::TypedInitList { ty, .. } => Some(ty.clone()),
         CppExpr::Call(f, _) => match &**f {
-            CppExpr::Ident(n) => env.fn_ret.get(n).cloned(),
+            CppExpr::Ident(n) => {
+                if let Some(t) = env.fn_ret.get(n) {
+                    return Some(t.clone());
+                }
+                // D258 [basic.lookup.unqual]/1: 成员函数体里的**非限定调用**带隐含 `this`
+                // —— GCC `gcc/vec.h:342` 的 `vec_destruct (v->address (), v->length ())`
+                // 在实例体里写成 `address ()` 时, 它是成员调用而不是全局调用。此前这里只看
+                // `fn_ret` (全局函数表) ⇒ 实参类型推不出来 ⇒ 候选被 [temp.deduct] 判死 ⇒
+                // 调用点名字不改写 ⇒ `undeclared identifier: vec_destruct`
+                // (实测 D257 之后 generator 榜首)。
+                class_scope_chain(env, None)
+                    .iter()
+                    .find_map(|c| env.class_mfns.get(c).and_then(|m| m.get(n.as_str())).cloned())
+            }
             // M53: 成员调用 `h.get()` / `p->get()` 也是函数模板实参的常见形态.
             // 之前只当 None 回去, 使 `id(h.get())` 整个调用点不被实例化.
             CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
