@@ -883,6 +883,36 @@ extern const unsigned char mode_class[NUM_MACHINE_MODES];      // 同名的对�
 * `D215` 的成员指针**实参折叠与 `->*` 降级**仍未完成 (task #27 保持 in_progress),
   `CppExpr::MemberPtr` 现在静默折成 `IntLiteral(0)` 那一位必须在同一档里清掉。
 
+## 00:27–00:40 实测块 (D219 单态化代入限定名首段, 协调者亲测)
+
+二进制: D217 `bca377c6` → D219 `a8210d931cd21f89c0e49ccc2aa81713`。
+回归套件: **2241 passed / 2 failed** (= 00:25 块 2240/2 + 本块 1 条; 残留仍是同一对旧失败)。
+
+D217 之后的首错 `'T' not found in qualified name` 根因在**单态化**这一侧:
+`substitute_expr` (`src/cpp/template.rs:4274`) 有 `Ident` / `TplStaticAccess` / `TemplateIdent` /
+`Member` 等臂, 却**没有 `QualifiedAccess` 臂** —— 于是 `T::includes_p (m)`
+(GCC `machmode.h:375` `template<typename T> inline bool is_a (machine_mode m)`) 替换后留下裸 `T`,
+sema 的限定名解析在第一段就失败。补的是**同一条代入规则** ([temp.dep.type]) 的漏臂, 不是新机制。
+
+实测 (`/tmp/t53.cpp`, g++ 零诊断 + 运行 19): dcc 由硬错 → 编过并**运行 19 == g++ 19**。
+generator 探针: 排行文本再前移一格 —— 25 例现在报
+`'includes_p' not found in qualified name`, 即限定名的**首段已代入**, 剩下的是**成员查找**:
+
+- `/tmp/t54.cpp` (`struct S { static bool includes_p(int); } … S::includes_p(m)`): dcc **过**
+- `/tmp/t55.cpp` (`pod : base` 继承 `includes_p`, 模板里 `T::includes_p(m)` 以 `T = pod` 实例化):
+  g++ 运行 11, dcc 报 `'includes_p' not found in qualified name`
+
+⇒ 下一档精确定位为: **限定静态成员查找不走基类链** ([class.member.lookup]/1-2,
+`lookup_qualifier_segment` 之后的成员段只在**本类**符号表里找)。真实语料里
+`scalar_int_mode : pod_mode<…>` 一系全靠继承拿到 `includes_p`, 所以这一格填掉之前
+generator 不会有任何 TU 通过。已记为 task #29 (描述已按这条 A/B 改写)。
+
+同一块里顺手确认的**未完成**部分 (不外扩成「已解决」):
+* D215 的成员指针**实参折叠 + `->*` 降级**还没做 (`/tmp/t38.cpp` 使用点仍失败;
+  `CppExpr::MemberPtr` 今天静默折成 `IntLiteral(0)`, 那位必须清)。
+* 三层墙连续前移, 但 generator 通过数仍是 8/26 —— 每一层都是同一批 25 例的**下一个**首错,
+  这是本项目的常态而不是异常; 判据始终是「首错文本可复现地前移 + 复刻用例的运行值对上 g++」。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
