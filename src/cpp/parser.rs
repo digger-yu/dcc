@@ -1531,6 +1531,17 @@ pub struct CppParser<'a> {
     /// 另一个同名类型的值」的静默错值 —— 与 D31 `resolve_enum_symbol` 的唯一
     /// 候选守卫同一纪律。
     stmt_hoisted_names: std::collections::HashSet<String>,
+    /// D262: **由 AST 声明真正定义过**的类型名 (`register_type_name` 的四个调用点全是
+    /// 定义位: typedef declarator 与语句作用域内联定义)。
+    ///
+    /// `is_known_type_name` 走的是 `type_names`, 而后者由 `ensure_type_names` 的**全文
+    /// 惰性扫描**填充 —— 一次 `struct U { … }` 的书写、一处 `sizeof (struct U)` 的引用
+    /// 都会把 `U` 记进去。用它做「内联定义的名字是否已被占用」的守卫, 等于让**每一个**
+    /// 具名块作用域类定义都被自己的名字判成冲突 (实测 `int f(){ struct U { int x; }; }`
+    /// 恒失败, 匿名 + 实例的 D43 形态却通过), 症状是整条语句连同下一条一起降级
+    /// OpaqueStmt。这里只登记「定义」, 于是同一 TU 里第二个 `struct U` 仍然被拦
+    /// (D43 的拉平作用域防护逐字保留), 而首次定义不再被自己挡住。
+    ast_defined_type_names: std::collections::HashSet<String>,
     /// 原始源文本引用, 用于容错恢复时提取被跳过区域的原文.
     /// 与 lex.src 相同, 但 parser 级别直接访问更方便.
     src: &'a [u8],
@@ -1789,6 +1800,7 @@ impl<'a> CppParser<'a> {
             anon_counter: 0,
             stmt_hoisted_decls: Vec::new(),
             stmt_hoisted_names: std::collections::HashSet::new(),
+            ast_defined_type_names: std::collections::HashSet::new(),
             src,
             type_names: std::collections::HashSet::new(),
             type_names_seeded: false,
@@ -2655,7 +2667,10 @@ impl<'a> CppParser<'a> {
     /// 只有实例化点知道名字, 需主动登记后才能在其成员函数体内写 `typeid(T)`.
     pub fn register_type_name(&mut self, name: &str) {
         if !name.is_empty() {
+            // D262: 本函数只被**定义位**调用, 所以这里同时维护一张「定义过的类型名」
+            // 表, 与全文扫描得来的 `type_names` 分开。
             self.type_names.insert(name.to_string());
+            self.ast_defined_type_names.insert(name.to_string());
         }
     }
 
@@ -15002,6 +15017,12 @@ impl<'a> CppParser<'a> {
                     stmts.push(s);
                 },
                 Err(e) => {
+                    // 语句级容错的**原始错误**只进 diags, 而 native 管线在诊断输出之前
+                    // 就硬错, 于是症状永远是「整条语句变成了 OpaqueStmt」, 看不出是哪条
+                    // 产生式拒的。`DCC_PARSE_DEBUG=1` 时把原始错误一起打出来。
+                    if std::env::var_os("DCC_PARSE_DEBUG").is_some() {
+                        eprintln!("[stmt-recover] {e:?}");
+                    }
                     self.diags.push(e.to_diag(&self.file));
                     // 跳过到语句边界 (`;` 或平衡括号后), 保持花括号配对
                     self.skip_to_stmt_boundary();
@@ -20323,7 +20344,7 @@ impl<'a> CppParser<'a> {
                 .iter()
                 .any(|(cn, _)| cn == n);
             let clashes_glob = self.global_obj_tys.contains_key(n.as_str());
-            if self.is_known_type_name(n)
+            if self.ast_defined_type_names.contains(n.as_str())
                 || clashes_const
                 || clashes_glob
                 || self.stmt_hoisted_names.contains(n.as_str())
@@ -20449,20 +20470,32 @@ impl<'a> CppParser<'a> {
             // 拿到类型名), 下面的声明符尾流 (多 declarator / 数组 / 初值) 与平时
             // 逐字同路 —— 与 D32 全局侧同一个入口先后的拆解。
             let ty = self.parse_local_inline_aggr_def()?;
-            // D261 [class]/1 + [dcl.dcls]/1: 定义后面**直接是 `;`** —— 这是一条
+            // D261 [class]/1 + [dcl.dcls]/1: 定义后面**没有声明符** —— 这是一条
             // init-declarator-list 为空的声明 (`struct U { … };`), 它只引入类型名,
-            // 不引入对象。定义本体已经由 `parse_local_inline_aggr_def` 前置进
-            // `stmt_hoisted_decls` 交给 sema 登记, 所以本条语句在 HIR 里没有产物。
-            // 此前这一形态直接落进声明符解析 (期望一个标识符) 而失败, 整条声明连同
-            // 下一条一起降级 OpaqueStmt —— GCC `vec.h:1387` 的 `embedded_size` 即此。
-            if matches!(
+            // 不引入对象。注意 `parse_aggr_decl_impl` 已经吃掉定义结尾的 `;`
+            // (M30.2 的「声明结尾的 `;` 统一在这里吞掉」), 所以这里的判据是
+            // 「下一个 token 不是声明符的开头」而不是「下一个是 `;`」—— 写成后者会
+            // 永远不成立, `struct U { … };` 继续走声明符解析, 撞上后面的 `return` /
+            // `struct` 才失败, 整条声明连同下一条一起降级 OpaqueStmt (GCC
+            // `vec.h:1387` 的 `embedded_size` 体即此形态)。
+            // 定义本体已由 `parse_local_inline_aggr_def` 前置进 `stmt_hoisted_decls`,
+            // 语义在 sema 完成, 本条语句在 HIR 里没有产物。
+            if !matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
-                    kind: TokKind::Semi,
+                    kind: TokKind::Ident,
                     ..
                 }))
             ) {
-                self.bump();
+                if matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::Semi,
+                        ..
+                    }))
+                ) {
+                    self.bump();
+                }
                 return Ok(CppStmt::Decl(CppDecl::Empty));
             }
             ty
@@ -25543,17 +25576,43 @@ export template <class T> struct B {};\n";
     }
 
     #[test]
-    fn stmt_local_named_inline_def_stays_clean_reject() {
-        // 本轮**只收匿名**形态: `type_names` 由全文件懒种子扫描填充, 判不出
-        // 「定义自身的 tag 名」与「别处同名类型」, 放开具名形态有静默错值风险。
+    fn stmt_local_named_inline_def_is_parsed_and_only_collides_on_redefinition() {
+        // D262: 这一条以前钉的是「具名内联定义被干净拒绝」, 理由写在当时的注释里 ——
+        // 守卫用 `is_known_type_name`, 而 `type_names` 由**全文懒扫描**填充, 于是
+        // `struct U { … }` 的定义名与 `sizeof (struct U)` 的一次引用都算「已占用」,
+        // 具名形态永远过不了守卫, 整条声明连同下一条一起降级 OpaqueStmt。
+        // 守卫现在看 `ast_defined_type_names` (只有**定义位**登记), 所以:
+        //   1) 具名内联定义解析通过, 不再吞掉后面的语句;
+        //   2) **同名第二次**内联定义仍然被拦 —— 那才是 D43 担心的拉平作用域真冲突。
         let src = b"int f() {\n\
             enum Phase { PHASE_PREFIX = -2, PHASE_NONE = -1 } phase = PHASE_PREFIX;\n\
             return (int)phase;\n\
         }";
         let stmts = fn_body_stmts(src, "f");
         assert!(
+            !stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
+            "具名内联定义 (带尾随声明符) 必须解析成功: {stmts:?}"
+        );
+
+        let bare = b"int g() {\n\
+            struct U { int x; };\n\
+            return 0;\n\
+        }";
+        let stmts = fn_body_stmts(bare, "g");
+        assert!(
+            !stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
+            "`struct U {{ … }};` (空 init-declarator-list) 必须解析成功: {stmts:?}"
+        );
+
+        let clash = b"int h() {\n\
+            struct W { int a; };\n\
+            struct W { int b; };\n\
+            return 0;\n\
+        }";
+        let stmts = fn_body_stmts(clash, "h");
+        assert!(
             stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
-            "具名形态应仍被干净拒绝 (登记为独立缺口): {stmts:?}"
+            "同名第二次内联定义必须仍被干净拒绝 (拉平作用域后按名会挑错定义): {stmts:?}"
         );
     }
 

@@ -2274,3 +2274,39 @@ but not yet modeled in layout"), 因为按自然对齐排版是一条会一路�
 依赖 `sizeof` 边界 + 布局消费记录对齐三件都落地才会松开。
 
 套件 2269 passed / 2 既有失败, 零回归。
+
+## D262 (2026-10-17): 具名块作用域类定义被**自己的名字**判成冲突
+
+D261a 留下的表格里三行 `struct U { … }` 全灭、匿名 + 实例通过, 现在有了确证:
+新增的 `DCC_PARSE_DEBUG=1` 语句级容错 trace 打出的原始错误是
+`Unexpected("inline definition with a fresh name", "名字 U 已被占用…")`。
+根因不在文法而在**守卫用错了集合**: `parse_local_inline_aggr_def` 用
+`is_known_type_name` 判「名字是否已被占用」, 而 `type_names` 由 `ensure_type_names`
+的**全文懒扫描**填充 —— 书写一次 `struct U {`、引用一次 `sizeof (struct U)` 都会把
+`U` 记进去。于是每一个具名块作用域类定义都被**它自己**判成重名, 整条声明连同下一条
+一起降级 OpaqueStmt (那条测试 `stmt_local_named_inline_def_stays_clean_reject`
+当时的注释就写着「`type_names` 判不出定义自身的 tag 名与别处同名类型」—— 这是把
+缺陷钉成期望行为, 不是设计)。
+
+修法是把「定义」与「提到」分开: 新增 `ast_defined_type_names`, 只在
+`register_type_name` 的**四个定义位**调用点登记 (typedef declarator ×3 + 语句作用域
+内联定义), 守卫改看这张表。于是同名**第二次**内联定义仍被拦 (D43 担心的拉平作用域真
+冲突逐字保留), 而首次定义不再被自己挡住。
+
+第二处: 空 init-declarator-list 的出口判据。`parse_aggr_decl_impl` 已经吞掉定义结尾
+的 `;` (M30.2「声明结尾的 `;` 统一在这里吞掉」), 所以 D261a 里 `if at(Semi)` 永远不
+成立, 语句继续走声明符解析、撞上后面的 `return`/`struct` 才失败。判据改成
+「下一个 token 不是声明符开头 (Ident) 就结束本条声明」, 产出
+`CppStmt::Decl(CppDecl::Empty)`。
+
+实测四个形态全部通过: `struct U { int x; };`、`struct U { int x; } u;`、
+`struct { int x; } u;`、以及同一函数里「匿名定义 + 另一个具名定义 + `sizeof(struct U)`」。
+测试 `stmt_local_named_inline_def_stays_clean_reject` 改名并重写为
+`stmt_local_named_inline_def_is_parsed_and_only_collides_on_redefinition`, 三条断言
+分别钉住「具名 + 尾随声明符解析」「空 declarator-list 解析」「同名二次仍拒」。
+
+**仍不达 23/34**: 用局部类名作变量类型 (`int f(){ struct U { int x; }; U u; }`) 还是
+`undeclared identifier: u`, 即 `U u;` 没被认成声明 —— 同一个 `type_names` 预扫描在
+「定义之后」仍没把 `U` 当已知类型 (`ensure_type_names` 的按名取末 Ident 规则看不到
+`struct U {` 里的 tag 名)。这一环 + 依赖 `sizeof (T)` 边界 + 布局消费记录对齐, 才
+是 #52/#51 剩下的三步。套件 2269 passed / 2 既有失败, 零回归。
