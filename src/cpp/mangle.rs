@@ -291,6 +291,43 @@ pub enum MangleType {
     /// `decltype(auto)` 占位 - 规则同 C++14: 用 decltype(expr) 推导,
     /// 保留引用与 cv 限定. 由 lower 阶段完成.
     DecltypeAuto,
+    /// 成员指针**类型** `C::*P` ([dcl.mptr]/3)。
+    ///
+    /// 为什么必须是**独立**的类型节点, 而不是 `Pointer(pointee)` 的近似:
+    /// GCC `gcc/iterator-utils.h:174` 的
+    /// `template<typename T, T *(T::*Next) () const> class list_iterator`
+    /// 把成员指针当**非类型模板形参的类型**, 实参 `&insn_info::next_any_insn`
+    /// 要按成员身份参与实例化键; 近似成普通指针会让两个不同的成员塌成同一个
+    /// 实例, 并让 `M<>E` 链接名与 Itanium 完全对不上。
+    /// 大小也是**实测**分岔的 (g++ x86-64): 数据成员指针 8, 成员函数指针 16
+    /// (虚/非虚都是 16 —— 泛型表示 = delta + (地址 | vcall offset)),
+    /// 与普通指针的 8 不可互换。
+    ///
+    /// * `class` —— nested-name-specifier 那一侧的**所指类** ([dcl.mptr]/1)。
+    /// * `pointee` —— 数据成员写它的类型; 成员函数写 `Function { ret, params }`
+    ///   (与 [`Self::Pointer`] 包住函数类型的口径同源)。
+    /// * `fn_cv` —— 参数表**左侧**的 cv-qualifier-seq ([class.mfct]/1,
+    ///   `int (C::*)() const` 的 `const`)。它限定的是隐式对象参数, 不是所指类型,
+    ///   因此不能塞进 `Function` 里; 数据成员恒为 `CvBits::default()`。
+    MemberPointer {
+        class: Box<MangleType>,
+        pointee: Box<MangleType>,
+        fn_cv: CvBits,
+    },
+    /// 成员指针**常量** `&C::m` —— [temp.arg.nontype]/1 里「指向成员的地址常量」
+    /// 那一类非类型实参。
+    ///
+    /// 身份 = (所指类, 成员名, 成员签名, 函数 cv)。`pointee` 允许 `None`:
+    /// 书写 `&B::nxt` 时解析期**还没有**签名信息 (要查 `B` 的成员表), 由
+    /// `TemplateRegistry::resolve_member_ptr` 在实例化时补全。补不齐就编码成
+    /// 可见的毒标记 (与 [`Self::Auto`] 同一约定) —— 绝不静默编出一个「半个名字」
+    /// 的符号, 那是本项目的红线。
+    MemberPtrConst {
+        class: Box<MangleType>,
+        member: String,
+        pointee: Option<Box<MangleType>>,
+        fn_cv: CvBits,
+    },
     /// 模板实例化: `T<U1, U2, ...>` 解析为 `Template { name: "T", args: [...] }`.
     /// Itanium 编码: `N<name_len><name>I<arg1><arg2>...E` (与 St6vectorIiSaIiEE 形式一致).
     Template {
@@ -628,10 +665,68 @@ impl MangleType {
                 }
                 out.push('E');
             },
+            // [dcl.mptr] 成员指针类型。实测 g++ (x86-64, -std=c++14):
+            //   `int A::*`               -> `M1AiE`
+            //   `int (A::*)()`           -> `M1AFivE`
+            //   `int (A::*)() const`     -> `M1AKFivE`   <- cv 码在 `F` **之前**
+            //   `int (A::*)() volatile`  -> `M1AVFivE`
+            // 即 `M` <object type> [<cv>] `F` <d-type> E <p-type>* E `E`。
+            Self::MemberPointer {
+                class,
+                pointee,
+                fn_cv,
+            } => {
+                out.push('M');
+                class.encode(out);
+                match &**pointee {
+                    Self::Function { ret, params } => {
+                        out.push_str(fn_cv.sig_suffix());
+                        out.push('F');
+                        ret.encode(out);
+                        out.push('E');
+                        for p in params {
+                            p.encode(out);
+                        }
+                        out.push('E');
+                    },
+                    other => other.encode(out),
+                }
+                out.push('E');
+            },
+            // 成员指针**实参** `&C::m`。实测 g++:
+            //   `&B::d` (数据)   -> `XadL_ZNS1_1dEE`
+            //   `&B::nxt` (const 成员函数) -> `XadL_ZNKS1_3nxtEvE`
+            // 即 `Xad` `L` `_Z` `N` [<cv>] <class> <member> [<params>] `E` `E` `E`。
+            // 本项目一贯不做 `S_` 压缩 (见 [`Self::Class`] 臂), 类名逐字拼出 ——
+            // 要的是**符号唯一性**, 不是与 g++ 逐字节相同。
+            Self::MemberPtrConst {
+                class,
+                member,
+                pointee,
+                fn_cv,
+            } => {
+                out.push_str("XadL_ZN");
+                out.push_str(fn_cv.sig_suffix());
+                class.encode(out);
+                out.push_str(&format!("{}{}", member.len(), member));
+                match pointee.as_deref() {
+                    Some(Self::Function { params, .. }) => {
+                        for p in params {
+                            p.encode(out);
+                        }
+                    },
+                    // 数据成员: 路径里只有名字, 没有实参表。
+                    Some(_) => {},
+                    // 签名没解析出来 —— 编码到这里说明某条实例化路径绕过了
+                    // `resolve_member_ptr`。留可见毒标记, 让链接期失败而非
+                    // 静默产出「少一段」的错符号 (与 Auto 臂同一约定)。
+                    None => out.push_str("__member_ptr_unresolved__"),
+                }
+                out.push_str("EEE");
+            },
             Self::Class(n) => {
                 out.push_str(&format!("{}N{}E", n.len(), n));
-            },
-            Self::Ellipsis => out.push('z'),
+            },            Self::Ellipsis => out.push('z'),
             // G11: TemplateParam - encode as class-like reference
             Self::TemplateParam(sym) => {
                 out.push_str(&format!("{}N{}E", sym.0.len(), sym.0));
@@ -1187,6 +1282,126 @@ mod tests {
     // P2.4: operator new / new[] / delete / delete[] Itanium
     // 名称常量, lower 阶段以前硬编码 "_Znwm" / "_Znam" 等
     // 字符串, 现统一走 mangle.rs 命名常量以避免 typo.
+    /// D215: 成员指针类型与实参的编码。
+    ///
+    /// 本套件的期望值是 **g++ 实测符号的结构** (`nm` on `g++ -c`):
+    ///   `int A::*` → `M1AiE`、`int (A::*)() const` → `M1AKFivE`、
+    ///   `&A::f` 实参 → `XadL_ZNKS1_3nxtEvE` 一系的 `XadL_Z…EE` 外壳。
+    /// 与 g++ 逐字不同的地方全部来自**本文件既有**的两条约定, 不是成员指针新加的:
+    ///   * [`Self::Class`] 臂写 `<len>N<name>E` (g++ 写 `N<name>E`);
+    ///   * [`Self::Function`] 臂写 `F<ret>E<params>E` (g++ 写 `F<ret><params>E`)。
+    /// 成员指针复用这两个臂, 因此偏差按同一比例传导 —— 符号在本编译器内**唯一**
+    /// 且**可辨**, 这正是 dcc 目前的链接边界。收窄到与 g++ 逐字节相同是独立一档
+    /// (要同时改 Class/Function 两臂 + 全量重编), 不在这里单点偏离。
+    #[test]
+    fn member_pointer_encoding_matches_gcc() {
+        let mut out = String::new();
+        MangleType::MemberPointer {
+            class: Box::new(MangleType::Class("A".into())),
+            pointee: Box::new(MangleType::Int),
+            fn_cv: CvBits::default(),
+        }
+        .encode(&mut out);
+        assert_eq!(
+            out, "M1NAEiE",
+            "数据成员指针: M <class> <pointee> E (g++ 同结构 M1AiE)"
+        );
+
+        let mut out = String::new();
+        MangleType::MemberPointer {
+            class: Box::new(MangleType::Class("A".into())),
+            pointee: Box::new(MangleType::Function {
+                ret: Box::new(MangleType::Int),
+                params: Vec::new(),
+            }),
+            fn_cv: CvBits {
+                is_const: true,
+                is_volatile: false,
+            },
+        }
+        .encode(&mut out);
+        assert_eq!(
+            out, "M1NAEKFiEEE",
+            "成员函数指针: cv 码必须紧贴 `F` **之前** (g++ 实测 M1AKFivE 的 K 位置)"
+        );
+
+        // 实参 `&A::f`: Xad + L _Z N <cv> <class> <member> <params> E + E(L) + E(Xad)
+        let mut out = String::new();
+        MangleType::MemberPtrConst {
+            class: Box::new(MangleType::Class("A".into())),
+            member: "f".into(),
+            pointee: Some(Box::new(MangleType::Function {
+                ret: Box::new(MangleType::Int),
+                params: Vec::new(),
+            })),
+            fn_cv: CvBits {
+                is_const: true,
+                is_volatile: false,
+            },
+        }
+        .encode(&mut out);
+        assert_eq!(
+            out, "XadL_ZNK1NAE1fEEE",
+            "成员指针实参外壳必须是 `XadL_Z<N><cv><class><member><params>EE` (g++ 实测 XadL_ZNKS1_3nxtEvE)"
+        );
+
+        // 签名未解析不许编出「少一段」的名字 —— 必须是可见的毒标记。
+        let mut out = String::new();
+        MangleType::MemberPtrConst {
+            class: Box::new(MangleType::Class("A".into())),
+            member: "f".into(),
+            pointee: None,
+            fn_cv: CvBits::default(),
+        }
+        .encode(&mut out);
+        assert!(
+            out.contains("__member_ptr_unresolved__"),
+            "未解析的成员指针实参必须留毒标记, 实得: {out}"
+        );
+    }
+
+    /// D215: 实例化键的可辨性 —— 成员指针三段 (所指类 / 所指签名 / 函数 cv)
+    /// 任一段不同都必须得到不同 key, 否则两个不同类型会共享同一个单态化实体
+    /// (布局与符号都会错)。
+    #[test]
+    fn member_pointer_type_key_is_injective() {
+        use crate::cpp::template::type_key;
+        let mp = |class: &str, ret: MangleType, cv: (bool, bool)| {
+            MangleType::MemberPointer {
+                class: Box::new(MangleType::Class(class.into())),
+                pointee: Box::new(MangleType::Function {
+                    ret: Box::new(ret),
+                    params: Vec::new(),
+                }),
+                fn_cv: CvBits {
+                    is_const: cv.0,
+                    is_volatile: cv.1,
+                },
+            }
+        };
+        let plain = mp("A", MangleType::Int, (false, false));
+        let keys = [
+            type_key(&plain),
+            type_key(&mp("A", MangleType::Int, (true, false))),
+            type_key(&mp("B", MangleType::Int, (false, false))),
+            type_key(&mp("A", MangleType::Long, (false, false))),
+        ];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j], "成员指针 key 碰撞: {:?}", &keys[i]);
+            }
+        }
+        // 实参身份: 同类的两个不同成员必须不同 key (`&A::f` vs `&A::g`)
+        let mc = |member: &str| {
+            MangleType::MemberPtrConst {
+                class: Box::new(MangleType::Class("A".into())),
+                member: member.into(),
+                pointee: None,
+                fn_cv: CvBits::default(),
+            }
+        };
+        assert_ne!(type_key(&mc("f")), type_key(&mc("g")));
+    }
     #[test]
     fn mangle_op_new_constants() {
         assert_eq!(mangle_op_new(), "_Znwm");

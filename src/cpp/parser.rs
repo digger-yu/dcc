@@ -875,6 +875,29 @@ pub enum CppStmt {
         /// `const` 限定 (重载决议用)
         is_const: bool,
     },
+    /// D216: **块作用域 `extern` 声明** —— `int f() { extern T arr[N]; return arr[0]; }`
+    ///
+    /// 文法上它和普通局部声明是同一条产生式 ([dcl.stor.spec]/1 的
+    /// decl-specifier-seq 含 storage-class-specifier), 但**语义完全相反**:
+    /// [basic.scope.pdecl] + [dcl.stor.spec]/6 规定它**不在块作用域引入实体** ——
+    /// 名字指向外层 (命名空间作用域) 的同一对象; 既不分配栈槽, 也不构造/析构。
+    ///
+    /// 负载仍是同一套 declarator 机器产出的声明语句 (`LocalVar` / `StaticLocal`
+    /// / `LocalVarList`, 多 declarator `extern int a, b;` 一并覆盖), 区别全部由
+    /// sema 解释。这样「声明符怎么解析」只有一座真源, 而链接性这条语义有**自己**
+    /// 的节点, 不会被塞进 `LocalVar` 的某个布尔位里被下游忽略。
+    ///
+    /// 触发源: GCC `build/gcc/insn-modes-inline.h:18` 的
+    /// ```c
+    /// inline poly_uint16 mode_size_inline (machine_mode mode) {
+    ///   extern poly_uint16 mode_size[NUM_MACHINE_MODES];   // 函数体内
+    ///   ...
+    /// ```
+    /// 该函数随 `machmode.h` 展开进**几乎每一个** cc1plus/generator TU; 此前本
+    /// 形态在 `is_local_var_decl_start` 处判假 → 落进表达式路径 → 整条语句降级
+    /// `OpaqueStmt(" poly_uint16 mode_size[NUM_MACHINE_MODES];\n  (")`, 是 25/34
+    /// generator TU 的首错。
+    ExternDecl(Box<CppStmt>),
     /// 同一条声明里的**多个** init-declarator: `int i = 0, j = 1;` /
     /// `int *p, q;` / `for (int i = 0, j = n; ...)`。
     ///
@@ -1237,6 +1260,9 @@ impl CppStmt {
                 .iter_mut()
                 .flat_map(|d| d.init.iter_mut())
                 .collect(),
+            // D216: 负载是同一套声明符机器产的声明语句, 初始化式里的表达式
+            // 必须照样被替换/展开 (包展开与模板类型替换都走这座真源)。
+            CppStmt::ExternDecl(inner) => inner.sub_exprs_mut(),
             CppStmt::Try { .. } | CppStmt::Block(_) | CppStmt::Decl(_) => Vec::new(),
             // D203: range-for 的表达式只有 range-expression (for-range-declaration 在
             // parser 里恒无初始化式, 初值 `*__begin` 是 sema 展开时才造的), 循环体
@@ -5011,6 +5037,204 @@ impl<'a> CppParser<'a> {
 
     /// G10: Parse 'extern template <...>;'
     /// Suppresses implicit instantiation of template (explicit instantiation TU has it)
+    /// D215: [dcl.mptr] 成员指针声明符。
+    ///
+    /// **入口状态**: decl-specifier 类型 `base` 已吃掉。**出口**: 返回
+    /// `(声明符名, 完整类型)`; 词法不匹配成员指针文法时返回 `None`, 且本函数
+    /// 保证词法状态**已回滚到入口**, 调用方可以原样回落既有解析臂。
+    ///
+    /// 文法 ([dcl.fct]/1 + [dcl.mptr]/1) 的两种形态:
+    /// ```text
+    ///   R ( C::* p ) ( A... ) cv      成员**函数**指针  (base = R)
+    ///   R C::* p                      成员**数据**指针  (base = R)
+    /// ```
+    /// `C` 是 nested-name-specifier (`T` / `ns::S` / `a::b::S`)。
+    ///
+    /// 为什么 leading `*` 归 `base` 而不是外层指针: 在
+    /// `T *(T::*Next) () const` 里第一个 `*` 属于**返回类型** ([dcl.fct]/1:
+    /// `D ( * ) ( P )` 声明「返回 `D` 的函数」, 括号只把名字嵌进去),
+    /// `parse_mangle_type` 已经把它吃成 `Pointer(T)` —— 进来的 `base` 正是 `T *`。
+    ///
+    /// 触发源是 GCC `gcc/iterator-utils.h:174`
+    /// `template<typename T, T *(T::*Next) () const> class list_iterator`,
+    /// 它是整条 `machmode.h` 依赖链的首错; 但本实现按**文法**走, 不是按那条写法特化。
+    fn try_parse_member_ptr_declarator(
+        &mut self,
+        base: MangleType,
+    ) -> Option<(String, MangleType)> {
+        let saved_lex = self.lex.clone();
+        let saved_peek = self.peek.clone();
+        let out = self.parse_member_ptr_declarator_inner(base);
+        if out.is_none() {
+            self.lex = saved_lex;
+            self.peek = saved_peek;
+        }
+        out
+    }
+
+    fn parse_member_ptr_declarator_inner(
+        &mut self,
+        base: MangleType,
+    ) -> Option<(String, MangleType)> {
+        use crate::cpp::mangle::CvBits;
+        // 括号形态: `R ( C::* p ) ( A... ) cv`
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        ) {
+            self.bump(); // '('
+            // 括号内**必须**是 `<类> :: * <名>` —— 成员指针的 `*` 就写在 `::` 之后
+            // ([dcl.mptr]/1: `int (X::*pmi)(int)`)。普通函数指针 `(*fp)()` 的括号内
+            // 是 `*` 开头, `parse_member_ptr_class` 对此返回 None, 于是那条写法
+            // 原样留给既有路径 (本函数不吃它)。
+            let class_ty = self.parse_member_ptr_class()?;
+            // `::*` —— 此刻 `::` 之后必须是 `*`, 否则这不是成员指针声明符
+            if !matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+                return None;
+            }
+            self.bump();
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Star,
+                    ..
+                }))
+            ) {
+                return None;
+            }
+            self.bump();
+            let name = self.expect_ident().ok()?;
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::RParen,
+                    ..
+                }))
+            ) {
+                return None;
+            }
+            self.bump(); // ')'
+            // `()` 之后有参数表 => 成员**函数**; 没有 => 只是给成员数据指针加了层
+            // 多余括号 ([dcl.mptr]/1 的 `R (C::*p)`)。
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LParen,
+                    ..
+                }))
+            ) {
+                let ps = self.parse_param_list().ok()?;
+                let pointee = MangleType::Function {
+                    ret: Box::new(base),
+                    params: ps.into_iter().map(|(_, t)| t).collect(),
+                };
+                let fn_cv = self.parse_declarator_cv();
+                return Some((
+                    name,
+                    MangleType::MemberPointer {
+                        class: Box::new(class_ty),
+                        pointee: Box::new(pointee),
+                        fn_cv,
+                    },
+                ));
+            }
+            return Some((
+                name,
+                MangleType::MemberPointer {
+                    class: Box::new(class_ty),
+                    pointee: Box::new(base),
+                    fn_cv: CvBits::default(),
+                },
+            ));
+        }
+        // 无括号形态: `R C::* p` (成员**数据**指针)。
+        // 与普通 `<type> <name>` 形态的歧义只有一处, 而它可判: 那里的 `::`
+        // 根本不存在, 所以「ident 链之后紧跟 `::` 且 `::` 后紧跟 `*`」是本形态
+        // 唯一的识别点。
+        let class_ty = self.parse_member_ptr_class()?;
+        if !matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+            return None;
+        }
+        self.bump();
+        if !matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Star,
+                ..
+            }))
+        ) {
+            return None;
+        }
+        self.bump();
+        let name = self.expect_ident().ok()?;
+        Some((
+            name,
+            MangleType::MemberPointer {
+                class: Box::new(class_ty),
+                pointee: Box::new(base),
+                fn_cv: CvBits::default(),
+            },
+        ))
+    }
+
+    /// D215: 成员指针声明符里的 nested-name-specifier (`T` / `ns::S`)。
+    /// 与 [`Self::parse_qualified_name`] 的唯一差别是**必须在 `::*` 前停下**:
+    /// 那里的 `::` 是「成员指针」标记的一节, 不是链的一节。
+    fn parse_member_ptr_class(&mut self) -> Option<MangleType> {
+        let mut parts: Vec<String> = Vec::new();
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Star,
+                ..
+            }))
+        ) {
+            return None;
+        }
+        parts.push(self.expect_ident().ok()?);
+        while matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+            if matches!(
+                self.peek_token_at(1),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Star,
+                    ..
+                }))
+            ) {
+                break; // 这是 `::*`
+            }
+            self.bump();
+            parts.push(self.expect_ident().ok()?);
+        }
+        Some(MangleType::Class(parts.join("::")))
+    }
+
+    /// D215: 参数表**右侧**的 cv-qualifier-seq ([class.mfct]/1 ——
+    /// `int (A::*)() const` 的 `const` 限定的是隐式对象参数, 不是返回类型,
+    /// 所以它只能活在这里, 不能塞进 `Function`)。
+    /// 引用限定 (`&` / `&&`) 与 `noexcept` 留在调用点之外: 本函数不吃它们,
+    /// 于是那种写法照旧落回既有路径 (今天的硬错不变), 而不是被静默吞掉。
+    fn parse_declarator_cv(&mut self) -> crate::cpp::mangle::CvBits {
+        let mut cv = crate::cpp::mangle::CvBits::default();
+        loop {
+            // 本前端的 C++ 关键字是 `CppTok::Kw(CppKw::…)`, **不是** `TokKind::KwConst`
+            // (后者属于 C 词法)。用错变体会「成功返回但不吃 token」, 于是 `const`
+            // 原封不动留在流里, 参数表后立刻 `expected '>'` —— 症状比硬错更难查。
+            if self.at(CppKw::Const) {
+                cv.is_const = true;
+                self.bump();
+            } else if self.at(CppKw::Volatile) {
+                cv.is_volatile = true;
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        cv
+    }
+
     fn parse_extern_template_decl(&mut self) -> Result<CppDecl, CppParseError> {
         // Expect 'template'
         self.expect_kw(CppKw::Template)?;
@@ -5422,6 +5646,58 @@ impl<'a> CppParser<'a> {
             // 的实现地基 —— pair 的 piecewise ctor 签名依赖它。
             // 尝试 <类型> [...] <名> 形态; 失败回退原路径 (保留旧容忍度)。
             let mut non_type_pack = false;
+            // D215: 成员指针形参 (`T *(T::*Next) () const`) —— 类型与声明符**一次**
+            // 给出, 因为既有的「`non_type` 探测 + `expect_ident`」两段式在这里连 `(`
+            // 那关都过不去 (类型后不是标识符), 于是整条模板声明降级 Opaque 并**污染
+            // 后续声明**。必须排在 D172/D206 无名臂与 M30.1 有名臂**之后**、任何
+            // `expect_ident` 之前: 它更特定, 且失败时自己回滚词法, 对既有形态零影响。
+            if !has_kw {
+                let saved_lex = self.lex.clone();
+                let saved_peek = self.peek.clone();
+                match self.parse_mangle_type() {
+                    Ok(base) => {
+                        if let Some((pname, pty)) = self.try_parse_member_ptr_declarator(base) {
+                            // 默认值 (`= nullptr`) 复用有名 NNTP 的同一真源, 不另造。
+                            let default = if matches!(
+                                &self.peek,
+                                Some(CppTok::C(Tok {
+                                    kind: TokKind::Assign,
+                                    ..
+                                }))
+                            ) {
+                                self.bump();
+                                Some(self.parse_nt_expr_template_arg()?)
+                            } else {
+                                None
+                            };
+                            params.push(TemplateParam {
+                                name: pname,
+                                default,
+                                non_type: Some(pty),
+                                is_pack: false,
+                                template_params: None,
+                            });
+                            if matches!(
+                                &self.peek,
+                                Some(CppTok::C(Tok {
+                                    kind: TokKind::Comma,
+                                    ..
+                                }))
+                            ) {
+                                self.bump();
+                                continue;
+                            }
+                            break;
+                        }
+                        self.lex = saved_lex;
+                        self.peek = saved_peek;
+                    },
+                    Err(_) => {
+                        self.lex = saved_lex;
+                        self.peek = saved_peek;
+                    },
+                }
+            }
             let non_type = if has_kw {
                 None
             } else {
@@ -14765,7 +15041,16 @@ impl<'a> CppParser<'a> {
         // 严格说应单独走 CppStmt::LocalVar, 这里降级为 Lower 阶段识别:
         // 暂作为 Expr 处理 (Lower 阶段根据 ty/=expr 重写)
         if self.is_local_var_decl_start() {
-            return self.parse_local_var_decl();
+            // D216: 块作用域 `extern` 声明用同一套声明符机器解析, 但整条语句
+            // 包进 [`CppStmt::ExternDecl`] —— 「不在块作用域引入实体」这一语义
+            // 由 sema 解释, 不在这里复制一份 declarator 解析。
+            let is_extern_decl = self.at_extern_storage();
+            let stmt = self.parse_local_var_decl()?;
+            return Ok(if is_extern_decl {
+                CppStmt::ExternDecl(Box::new(stmt))
+            } else {
+                stmt
+            });
         }
         let e = self.parse_comma_expr()?;
         if matches!(
@@ -15558,6 +15843,8 @@ impl<'a> CppParser<'a> {
             // D203: range-for 与经典 for 同判 —— 循环体可能一次都不执行
             // (空容器), 所以它**不**终止控制流。
             | CppStmt::RangeFor { .. }
+            // D216: 一条声明语句不终止控制流 (`case 1: extern int x;` 会贯穿)。
+            | CppStmt::ExternDecl(_)
             | CppStmt::CoAwait(_)
             | CppStmt::CoYield(_)
             | CppStmt::CoReturn(_) => false,
@@ -15744,6 +16031,10 @@ impl<'a> CppParser<'a> {
                     self.check_fallthrough_stmt(stmt);
                 }
             },
+            // D216: 块作用域 extern 声明里没有嵌套语句, 但它**不**终止控制流,
+            // 所以 `case 1: extern int x; case 2:` 的贯穿由上面的
+            // `stmt_terminates => false` 负责报告, 这里无需下降。
+            CppStmt::ExternDecl(_) => {},
             CppStmt::Block(b) => {
                 for stmt in &b.stmts {
                     self.check_fallthrough_stmt(stmt);
@@ -18502,6 +18793,20 @@ impl<'a> CppParser<'a> {
         if is_static {
             i += 1;
         }
+        // D216: `extern` 同样是 decl-specifier-seq 的一元 ([dcl.stor.spec]/1)。
+        // 不跳过它, 下面的「类型 + 名」形状判断就从 `extern` 这个词开始, 于是
+        // 块作用域的 `extern T a[N];` 被判成**不是声明** → 落进表达式路径 →
+        // 整条语句连同其后一条一起降级 OpaqueStmt (insn-modes-inline.h:18 的
+        // `mode_size_inline` 即此, 展开进几乎每一个 gcc TU)。
+        if matches!(
+            self.peek_token_at(i),
+            Some(CppTok::C(Tok {
+                kind: TokKind::KwExtern,
+                ..
+            }))
+        ) {
+            i += 1;
+        }
         // C++20: `constexpr` / `constinit` / `consteval` 是声明说明符而非类型的一部分,
         // 与全局路径 parse_decl 的处理保持一致 (降级时剥离), 否则局部
         // `constexpr int x = 1;` 会被误判为非声明语句.
@@ -18918,6 +19223,21 @@ impl<'a> CppParser<'a> {
     }
 
     /// 语句位置的局部变量声明判据 (名字后必须是 `;` `=` `(` `{` `,` `[`)。
+    /// D216: 当前 token 是否是 storage-class-specifier `extern`。
+    /// 词法形态与文件作用域那条路径**同一个** `C(Tok { kind: KwExtern })`
+    /// (见 `parse_decl` 一侧的匹配); `CppKw` 里**没有** `Extern` 变体, 所以
+    /// 只有这一种写法要认 —— 写成 `Kw(CppKw::Extern)` 会静默永假, 而静默永假
+    /// 正是本形态此前降级 OpaqueStmt 的同族错误。
+    fn at_extern_storage(&self) -> bool {
+        matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::KwExtern,
+                ..
+            }))
+        )
+    }
+
     fn is_local_var_decl_start(&mut self) -> bool {
         self.is_local_var_decl_start_impl(false)
     }
@@ -19589,6 +19909,12 @@ impl<'a> CppParser<'a> {
     }
 
     fn parse_local_var_decl(&mut self) -> Result<CppStmt, CppParseError> {
+        // D216: 块作用域 storage-class-specifier `extern`。这里只**消费**它,
+        // 由调用点把整条声明包成 [`CppStmt::ExternDecl`] (语义在 sema);
+        // 声明符本身与普通局部声明**同一条文法**, 所以不另写一套解析。
+        if self.at_extern_storage() {
+            self.bump();
+        }
         // M10+: 检测 static 关键字
         let is_static = self.at(CppKw::Static);
         if is_static {

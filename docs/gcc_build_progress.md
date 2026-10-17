@@ -761,6 +761,91 @@ fixture 电池 18/18 全绿, 完全看不出这个回归; 是 `cargo test` 的
 - 我写脚本批量改测试字面量时把 `template.rs` 的注释边界吃掉了两处, 靠 `git checkout --`
   回退到已提交状态再手工改 —— 批量正则改生产代码这件事, 没有逐处 diff 复核就不该做。
 
+## 23:50–00:05 实测块 (D215 成员指针 + D216 块作用域 extern, 协调者亲测)
+
+二进制: 修复前 `target/release/dcc` md5 `d48859e5` (22:55), 修复后 `be30f8f89e28b9736f5efd2500a16271` (00:06)。
+回归套件: `cargo test --release --lib -- --test-threads=1` = **2238 passed / 2 failed**
+(= 22:56 基线 2233/2 + 本块新增 5 条测试; 残留两条仍是
+`member_access_on_reference_param_drives_instantiation`、`gvn_reuses_prior_add`, 同一对名字, 不是新的)。
+
+### 先纠正一条我自己的错误归因 (重要)
+
+22:56 块里我记的「`t39` vs `t40` 证明 pointer-to-member NTTP 是 `mode_size` 那堵墙的根因」**不成立**:
+`t39` 是我自己手写的极简复刻, 里面 `mode_size` 的元素类型是 `typedef unsigned short pu16` —— 而真实的
+`poly_uint16` 是 `poly_int<1, unsigned short>` **类类型**, 且那条声明在真实语料里位于**函数体内**。
+证据是 `g++ -E genconditions.cc` 的第 39768 行:
+
+```
+# 10 "…/build/gcc/insn-modes-inline.h"
+inline … poly_uint16 mode_size_inline (machine_mode mode) {
+  extern poly_uint16 mode_size[NUM_MACHINE_MODES];   <- 块作用域
+```
+
+即 `CONST_MODE_SIZE` 在 `build/gcc/insn-modes.h:1010` **定义成空宏**, 而 `NUM_MACHINE_MODES` 不是宏而是
+`enum machine_mode` 的枚举量 (所以 -E 里它保持原样)。真正的墙是**块作用域的 `extern` 声明**, 与成员指针无关。
+教训: A/B 复刻必须包含原语的**每一条**上下文性质 (此处是「声明所在的作用域」), 否则测的是自己的复刻而不是语料。
+
+### D216 — 块作用域 `extern` 声明 (真正的 25/34 generator 首错)
+
+`is_local_var_decl_start` 不认 storage-class-specifier `extern` → 整条声明落进表达式路径 →
+连同**下一条**语句一起降级 `OpaqueStmt(" poly_uint16 mode_size[…];\n  (")`。
+
+- `src/cpp/parser.rs`: 新增 `CppStmt::ExternDecl(Box<CppStmt>)`、`at_extern_storage()`;
+  `is_local_var_decl_start_impl` 跳过前导 `extern`; `parse_local_var_decl` 消费它;
+  语句派发点把整条声明包成 `ExternDecl` (声明符解析仍只有**一座**真源)。
+- `src/cpp/sema.rs`: 新臂按 [dcl.stor.spec]/6 + [basic.scope.pdecl] + [basic.link]/4 实现 ——
+  **不**在块作用域引入实体、不分配栈槽、不构造/析构、不产出任何声明语句;
+  外层找不到实体时由本条声明在 `global_scope` 登记 (仍是声明不是定义);
+  类型不一致 → 硬错 (`redeclares an entity of a different type`);
+  带初始化式 (`extern int x = 5;` 是定义) → 硬错, **绝不**静默丢掉初始化式。
+  数组只比元素类型 (`extern int a[];` 与 `int a[10];` 是同一实体的合法再声明, 比边界只会造假诊断)。
+- 五个语句遍历点 (`sub_exprs_mut` / `stmt_terminates` / `check_fallthrough_stmt` /
+  C 降级 `emit_stmt` / 协程 `stmt_kind`) 全部补齐, 其中 C 降级路径**不产出**并留可见注释
+  (按 `LocalVar` 打印会把它变成定义, 语义正好相反)。
+
+实测: `/tmp/t41.cpp` (块作用域 extern + 枚举量边界) 由 `OpaqueStmt` 硬错 → 编译通过;
+`/tmp/t44.cpp` 运行值 **19 == g++ 19** —— 这条才是关键: 函数体内 `extern int g; g = 7;` 改的是
+**同一个全局对象**, main 里读到 `g == 7`, 证明没有偷偷分配局部存储。
+`/tmp/t45.cpp` (`extern` 一个全新名字) 编译通过 (在外层作用域登记实体)。
+generator 探针 (JOBS=3, `DCC_BIN` 指向新二进制): 25 例的首错**整层换人** ——
+`mode_size` 从排行里消失, 全部 25 例前进到下一条墙
+`identifier 'mode_class' is not a value (它登记的类别是 enum; 使用点: includes_p)`
+(枚举类型名与同名变量并存, 使用点按类型解析了 —— 下一档)。
+**通过数不变**: `pass.txt` 8 / `fail.txt` 26, 与 22:56 基线同数 (`genchecksum gengenrtl gengtype-lex
+gengtype-parse gengtype-state gengtype genmodes genversion`) —— 这是本项目一贯的「清一层墙就露出
+下一层」形态; 变化在于 25 例的首错文本可复现地整体前移了一格, 而 `mode_size` 那一格已被彻底填掉。
+
+### D215 — 成员指针类型建模 (`iterator-utils.h` 的 `list_iterator`)
+
+`template<typename T, T *(T::*Next) () const>` (`gcc/iterator-utils.h:174/186/194`, rtl-ssa 全系用
+`list_iterator<X, &X::next_y>`) 此前整条模板声明降级 Opaque。按**文法**而不是按那条写法实现:
+
+- `src/cpp/mangle.rs`: `MangleType::MemberPointer { class, pointee, fn_cv }` (数据成员 / 成员函数两种
+  pointee, `fn_cv` 是参数表**左侧**的 cv —— 它限定隐式对象参数, 不能塞进 `Function`) 与
+  `MemberPtrConst { class, member, pointee: Option<..>, fn_cv }` (实参 `&C::m`, 签名可待解析)。
+- `src/cpp/parser.rs`: `try_parse_member_ptr_declarator` + `parse_member_ptr_class` (在 `::*` 前必停) +
+  `parse_declarator_cv`; 括号形态是 `( C::* p )` **不是** `( * C::* p )` —— 第一版写反, 实测才纠正;
+  前导 `*` 归**返回类型** ([dcl.fct]/1), 所以 `parse_mangle_type` 交回来的 `base` 已是 `T *`。
+  失败一律回滚词法, 普通函数指针 `(*fp)()` 原样留给既有路径。
+- 编码按 `nm` 实测钉住: `int A::*` → `M1AiE`, `int (A::*)() const` → `M1AKFivE` (cv 在 `F` **前**),
+  实参 `&B::nxt` → `XadL_ZNKS1_3nxtEvE`。签名未解析时编码留可见毒标记
+  `__member_ptr_unresolved__` (与 `Auto` 臂同一约定), 不编「少一段」的名字。
+  偏差只来自本文件既有的 `Class`/`Function` 两臂写法, 已在测试注释里写明。
+- 大小实测 (g++ x86-64): 数据成员指针 **8**, 成员函数指针 **16** (虚/非虚都 16) —— 与普通指针不可互换。
+- `type_key` / `template_arg_to_c` / `mangle_type_to_text` / `mangle_to_c` 四个全序遍历点补齐;
+  C 降级路径明确「无表示」并留注释毒标记。
+
+实测: `/tmp/t38.cpp` 的模板头已干净 parse (`DCC_PARSE_TRACE` 里第 2 行零诊断), 但**使用点**
+`iter<MM, &MM::nxt>` 仍失败 → `MemberPtrConst` 的**实参折叠与 `->*` 降级**是未完成的一半
+(task #27 保持 in_progress, 不许把它说成已闭合)。
+另: `CppExpr::MemberPtr` (`&Class::method`) 今天在 sema 里降级成 `IntLiteral(0)` 占位
+(`src/cpp/sema.rs` `MemberPtr { .. }` 臂), 那是**静默错值**, 属于同一档未完成部分, 已随本次记录点名。
+
+### 电池复核 (无回归)
+
+`t20c` run 7 == g++ 7; `t28c` 7 == 7; `rf2` 6 == 6; `t36` rc=0; `xs4` **仍是硬错** (负向闸门)。
+CPU 全程 `nice 19 + ionice -c2 + systemd-run -p CPUQuota=170%`, `load average` 0.05–0.86, sshd/node 未被挤压。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
