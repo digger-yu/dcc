@@ -20629,6 +20629,16 @@ impl<'a> CppParser<'a> {
         // 后「名字已在常量表里」对**自己**恒真。本分支只关心**解析前**已存在的
         // 名字, 而 `int_consts` 是按登记顺序追加的 Vec → 记下水位, 只看前缀。
         let int_consts_mark = self.int_consts.len();
+        // D272 [dcl.dcls]/1: 「定义后面还有没有声明符」是**本条定义**的属性, 必须在这里
+        // 由本次解析给出。`aggr_def_terminated_by_semi` 只由 `parse_aggr_decl_impl` 写
+        // (入口复位 / 定义后直接 `;` 时置真), 而本函数的**枚举分支**走 `parse_enum_decl`,
+        // 它从不碰这个位 —— 于是枚举读到的是**上一条聚合定义**留下的值: 文件作用域只要
+        // 出现过一次 `struct S { int c; };`, 这个位就恒真, 之后任何块作用域
+        // `enum {…} v = …;` 都在调用方 (见 `at_local_inline_aggr_def` 之后的 D261 判据)
+        // 被判成「init-declarator-list 为空」, 声明符连同那个变量一起被丢弃。
+        // 实测站点 `gcc/gengtype-parse.cc:916` 的 `is_gty`: 整个 TU **零条**恢复诊断,
+        // 即变量是静默消失的, 最后以 `undeclared identifier: is_gty` 才露头。
+        self.aggr_def_terminated_by_semi = false;
         let is_enum = matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -20658,7 +20668,20 @@ impl<'a> CppParser<'a> {
             })) if text == "union"
         );
         let mut def = if is_enum {
-            self.parse_enum_decl()?
+            let d = self.parse_enum_decl()?;
+            // 与 `parse_aggr_decl_impl` 同口径: 定义后面直接 `;` 说明这条声明只引入类型名,
+            // 不引入对象, 那个 `;` 在这里吃掉, 调用方据此发 `CppDecl::Empty`。
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Semi,
+                    ..
+                }))
+            ) {
+                self.bump();
+                self.aggr_def_terminated_by_semi = true;
+            }
+            d
         } else {
             // consume_inst=false: 定义后的实例声明符留给调用方的尾流。
             self.parse_aggr_decl_impl(is_union, false, None)?.0

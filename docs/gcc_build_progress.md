@@ -2705,3 +2705,35 @@ D270 一站的教训, 记下来免得再被误判成回归:
 ⇒ 修法应从「标签语句之后同一块内的声明语句」这条链找: `case`/`default` 的处理与
 `stmt_hoisted_decls` (D43 拉平 + D264 按依赖性分流) 的交界 —— 尾随声明符那条 `GlobalVar`
 必须在 hoist 之后仍然落回**同一块的语句序列**, 而不是随定义一起被搬走或被丢弃。
+
+## D272 [dcl.dcls]/1: 「定义后面还有没有声明符」必须是**本条定义**的属性 (找回一只 generator TU)
+
+**症状**。`gengtype-parse.cc` 首错 `undeclared identifier: is_gty`, 而整个 TU 的
+`DCC_PARSE_TRACE` / `DCC_PARSE_DEBUG` 恢复计数是 **0** —— 变量不是被降级丢掉的, 是**静默**
+丢掉的 (#54 挂了几站, 之前所有最小复现都编得过, 因此一直找不到触发条件)。
+
+**根因**。`CppParser::aggr_def_terminated_by_semi` 是 D263 加的 parser **字段**, 只在
+`parse_aggr_decl_impl` 里写 (入口复位 / 定义后紧跟 `;` 时置真), 由语句侧的
+`parse_local_inline_aggr_def` 之后的 D261 判据读 (`parser.rs:20847`: 位为真 ⇒ 这条声明只
+引入类型名, 发 `CppDecl::Empty`)。但 `parse_local_inline_aggr_def` 的**枚举分支**走
+`parse_enum_decl`, 它从不碰这个位 ⇒ 读到的是**上一条聚合定义**留下的值。后果: 文件作用域
+只要出现过一次 `struct S { int c; };` (GCC 里到处都是), 这个位就恒真, 之后任何块作用域
+`enum {…} v = …;` 都被判成「没有声明符」, 声明符连同变量一起丢弃。
+
+**定位方法** (逐条排除, 全部用 HEAD 的 release 二进制跑, 不做任何猜测性修改):
+`switch` + `case`/`default` 在前 → 正常 (我最初的假设, **被证伪**); 匿名枚举在具名 struct
+定义之后 → 失败; 具名 `enum E {…} v;` → 同样失败; 匿名 **struct** + 声明符 → 正常 (它走
+`parse_aggr_decl_impl`, 自己复位)。⇒ 触发条件是「本 TU 里有聚合定义」∧「块作用域枚举带声明符」。
+
+**修法**。`parse_local_inline_aggr_def` 入口把该位复位 (每条内联定义自己判定), 枚举分支自己
+给出结论: `parse_enum_decl` 之后若紧跟 `;` 就吃掉它并置真 —— 与 `parse_aggr_decl_impl`
+逐字同口径, 不是给 `is_gty` 这个拼写开后门。
+
+**实测**。`/tmp/d271/{v3,x1,x2,y2,y4}` (带/不带 switch、具名/匿名枚举) 现在都编过且
+**运行值与 g++ 相同** (=1); 不相关的 `{y1,y6,w1,w4}` 保持原值; **真实 TU
+`gcc/gengtype-parse.cc` 用探针记录的真实 flags 编过** (rc=0, 之前是 126c208 上的首错) ——
+即 generator 回到 8/34 (普查留待下一站重跑确认)。
+**未覆盖 (如实登记)**: 块作用域「只有定义、没有声明符」的枚举 (`enum {C,D};`) 仍硬错
+`unsupported statement kind: …` —— 那是 D261 的 `CppDecl::Empty` 在 sema 侧还没有语句臂,
+本站**没有**与 HEAD 对照过这条 (它是我在改动之后才写的夹具), 所以不下「已修好/未弄坏」的结论,
+只登记为待查。
