@@ -1061,6 +1061,37 @@ TU 级 typedef 一律原样返回; 而 D195 早就为引用走查器建了作用
 保守拦下不实例化)。榜首因此是「宏展开后的表达式类型推断」而非重载/推导规则, 下一步从
 `XEXP` / `JUMP_LABEL` 这一类宏的实际形态查起。
 
+## D224 定位 (2026-10-17 02:36–02:41): 剩下 18 例的唯一根因是「内联聚合定义 + 数组声明符」丢掉数组
+
+D222/D223 之后 18 例仍报同一条 `safe_as_a(p_rtx_insn)`。给显式实参分支补上
+`DCC_TPL_DEBUG` 的两个出口 (实参类型推不出 / 推得出但无候选) 后, 实测:
+
+```
+[tpl] safe_as_a: 显式前缀分支实参类型推导失败 (targs=[Pointer { .. to: Class("rtx_insn") }])
+[tpl] safe_as_a: 显式实参表无候选 (targs=p_rtx_insn 实参=)
+```
+
+即这 18 例的调用实参是**推不出类型**的表达式, 不是推导规则问题。表达式形态是
+`(((insn)->u.fld[1]).rt_rtx)`, 于是做最小夹具 (全部 g++ 干净):
+
+| 夹具 | 成员写法 | dcc |
+| --- | --- | --- |
+| `/tmp/sa/v3.cpp` | `Inner in[4];` (已命名类型 + 数组) | **通过** |
+| `/tmp/sa/v2.cpp` | `struct Inner {…} in[4];` (内联具名定义 + 数组) | `subscripted value is not an array or pointer` |
+| `/tmp/sa/v1.cpp` | `union {…} u[12];` (内联匿名定义 + 数组) | `subscripted value is not an array or pointer` |
+| `/tmp/sa/u2a.cpp` | `rtx t = x->u[1].rt_rtx;` | 同上报错 |
+| `/tmp/sa/u2b.cpp` | 直接把该表达式作模板实参调用 | 表现为 `no matching function` |
+
+⇒ **一条根因, 两种表象**: 类体内「内联聚合定义后面跟一个声明符」这条支路
+(`parser.rs:7744` 起的 D20 分支与匿名聚合的 AnonAggr 支) 只取回**实例名**,
+丢掉了声明符上的 `[…]` (以及同族的 `*` / `&` 层级), 于是成员类型记成
+`Class("struct Inner")` 而不是 `Array(Class(…), 4)`。下标直接报错; 而当它作为
+模板调用实参时, 表象变成「实参类型推不出」→ 候选全灭 → 那条 GCC 树里 18 例统一的
+`no matching function for call to 'safe_as_a(...)'`。
+
+`int a[12];` (v3) 走 `parse_member_var` 的正常 declarator 解析, 数组保住了 —— 缺失
+只在**内联定义携带实例名**这一条支路上, 修点因此是唯一的。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
