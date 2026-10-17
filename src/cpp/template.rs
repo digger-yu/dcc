@@ -4022,7 +4022,24 @@ fn substitute_base_specs(
             if let Some(i) = params.iter().position(|p| *p == nb.name) {
                 match args.get(i) {
                     // 实参是普通类名 (`wrapper<Real>` 的 `storage` = `Real`)
-                    Some(MangleType::Class(cn)) => nb.name = cn.clone(),
+                    //
+                    // D236 的界线: 只有基类**写成裸名**时这个名字才可能指一个类型
+                    // 形参 (或 M51 追加的注入类名), 才允许换成它绑定的类。写成
+                    // `vec<…>` 的是 **template-id** ([temp.names]/1), 它指**主模板**,
+                    // 而 [class.name]/2 的注入类名恰恰是「不带实参表时」才指本特化。
+                    // 旧实现无条件替换, 于是偏特化体里的
+                    // `struct vec<T, va_heap, vl_ptr> : public vec<T, va_heap, vl_embed>`
+                    // 的基类模板名 `vec` 被换成**本特化自己的实例名**, 下游
+                    // `instantiated_class_name` 再按实参表加一层前缀, 得到一个从未定义
+                    // 的双层名字:
+                    // `base class '__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_heap_vl_embed' not found`
+                    // (实测 /tmp/d233/v3.cpp —— 默认实参写成裸 `vl_ptr` 也照样复现, 与
+                    // D235 的 typedef 折叠无因果关系)。
+                    Some(MangleType::Class(cn)) => {
+                        if b.template_args.is_none() {
+                            nb.name = cn.clone();
+                        }
+                    },
                     // 实参本身是类模板特化 (`: Base<T>` 实例化后是 `Base<int>`):
                     // 名字取模板名, 实参表由下面统一代入。
                     Some(MangleType::Template { name, args: ta }) => {
