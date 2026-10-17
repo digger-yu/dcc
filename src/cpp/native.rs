@@ -144,6 +144,24 @@ pub(crate) fn collect_templates(decls: &[CppDecl]) -> TemplateRegistry {
     reg
 }
 
+/// 发射项的 (类别标签, 名字) —— 诊断专用。非 `Class` 的发射项同样要有可读身份,
+/// 否则「哪一条边把锚点抬上去的」在 `DCC_TPL_DEBUG` 里根本看不见。
+fn decl_kind_name(d: &CppDecl) -> (&'static str, String) {
+    match d {
+        CppDecl::Class(c) => ("class", c.name.clone()),
+        CppDecl::FreeFn { name, .. } => ("fn", name.clone()),
+        CppDecl::Namespace { name, .. } => ("namespace", name.clone().unwrap_or_default()),
+        CppDecl::Typedef { name, .. } => ("typedef", name.clone()),
+        CppDecl::Template { decl, .. } => (
+            "template",
+            template_entity_name(decl).unwrap_or_default(),
+        ),
+        CppDecl::PartialSpec { .. } => ("partialspec", String::new()),
+        CppDecl::FullSpec { class, .. } => ("fullspec", class.name.clone()),
+        _ => ("other", String::new()),
+    }
+}
+
 /// 会被 `filter_template_decls` 从输出声明序列中剔除的模板声明
 fn is_template_like_decl(d: &CppDecl) -> bool {
     matches!(
@@ -553,6 +571,16 @@ fn instantiate_templates_from_decls(
 /// **被依赖者在前** 的发射序列, 并把每个实例的锚点收紧为
 /// "自身与全部传递依赖里最小的锚点", 使下游那条按锚点的稳定排序
 /// 不会把调用方重新排到被调方之前.
+/// 诊断用: 在 `n` 的被依赖者里找出把锚点抬到 `want` 的那一枚 (`finalize_out` 的
+/// `raise#` 行需要指名道姓, 只知道「抬到 473」看不出是谁抬的)。
+fn best_child(n: usize, deps: &[Vec<usize>], eff: &[usize], want: usize) -> usize {
+    deps[n]
+        .iter()
+        .copied()
+        .find(|&c| eff[c] == want)
+        .unwrap_or(usize::MAX)
+}
+
 fn emit_order(out_len: usize, deps: &[Vec<usize>]) -> Vec<usize> {
     // 0 = white (未访问), 1 = gray (在栈上), 2 = black (已发射)
     let mut state = vec![0u8; out_len];
@@ -1134,6 +1162,20 @@ impl<'a> TplResolver<'a> {
         if self.current_out.is_some_and(|cur| cur != idx) {
             self.pending.push(idx);
         }
+        // D247: **首次请求点同时是落位上界**。`point.top` 是
+        // `max(模板定义锚点, 使用点)` —— 一条下界; 而它作为「谁第一个要求这枚实例」
+        // 的那个使用点, 也是一条上界: [class.derived]/1、[basic.scope.namespace] 都
+        // 只要求实例在它被使用的地方**之前**完整, 落在使用点之后就是
+        // `invalid use of incomplete type`。
+        // 缺了这条上界时, 后面的两条会把实例推过它自己的第一个消费者 (实测
+        // `gcc/machmode.h` + 生成的 `insn-modes.h`: `poly_int<1, unsigned short>`
+        // 首次请求在 `mode_size_inline` (顶层 472), 却被 D242 的依赖上传抬到 527
+        // (它的成员 `poly_int<1, unsigned long>` 首次请求在 517), 再由第二个消费者
+        // `mode_nunits_inline` (473) 的 D246 cap 拉回 473 —— 恰好落在自己的第一个
+        // 消费者**之后** 1 格, generator 24/34 TU 的榜首错误就是这么来的)。
+        // 上界沿依赖边下传 (`finalize_out` 的 D244 那段), 所以被依赖者一起提前,
+        // 「依赖者不早于被依赖者」不会被这条 cap 破坏。
+        self.caps.push((idx, point.top));
         self.out.push((point.top, point, decl));
         self.deps.push(Vec::new());
         idx
@@ -1141,6 +1183,7 @@ impl<'a> TplResolver<'a> {
 
     /// 按依赖边重排 `out`, 返回最终 (锚点, 实例化点, 声明) 序列.
     fn finalize_out(&mut self) -> Vec<(usize, InstPoint, CppDecl)> {
+        let dbg_tpl = std::env::var("DCC_TPL_DEBUG").is_ok();
         let order = emit_order(self.out.len(), &self.deps);
         let mut eff: Vec<usize> = self.out.iter().map(|(a, _, _)| *a).collect();
         // 命名空间链内的落位下标同样要按依赖收紧 (同一容器里的两个实例若互为
@@ -1176,6 +1219,22 @@ impl<'a> TplResolver<'a> {
                 }
             }
             if max_child > eff[n] {
+                // 「谁把我抬到这一格」只能从这条边看出来: 依赖者的锚点由被依赖者的
+                // 锚点取下界, 而被压下去的 cap 不参与这一轮 (cap 在上传**之后**才应用),
+                // 所以一格的上抬可能来自一枚后来被 cap 拉回的子项 (#42 的形状)。
+                if dbg_tpl {
+                    let c = best_child(n, &self.deps, &eff, max_child);
+                    let (k, nm) = decl_kind_name(&self.out[c].2);
+                    eprintln!(
+                        "[tpl] raise#{} eff {}->{} by child#{} {} {}",
+                        n,
+                        eff[n],
+                        max_child,
+                        c,
+                        k,
+                        nm
+                    );
+                }
                 eff[n] = max_child;
             }
             if max_local > eff_local[n] {
@@ -1215,6 +1274,7 @@ impl<'a> TplResolver<'a> {
             .map(Some)
             .collect();
         let mut out = Vec::with_capacity(slots.len());
+        let mut slot_ids: Vec<usize> = Vec::with_capacity(slots.len());
         for n in order {
             let (_, mut p, d) = slots[n]
                 .take()
@@ -1234,6 +1294,7 @@ impl<'a> TplResolver<'a> {
             if let Some((_, local)) = p.ns.first_mut() {
                 *local = eff_local[n];
             }
+            slot_ids.push(n);
             out.push((eff[n], p, d));
         }
         // 实例发射序的常驻诊断 (`DCC_TPL_DEBUG`): 「谁在谁的基类之后被发出」只能从
@@ -1247,12 +1308,18 @@ impl<'a> TplResolver<'a> {
         // 它在 sema 符号表里的可见作用域 —— 基类实例沉进 `wi` 体内、派生类留在顶层
         // 时, 顶层的非限定查找就命中不了它 (`base class '…' not found`)。
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
-            // 锚点**指向原始声明流里的哪一条**也要打 (注意: 这里的下标是**未过滤**的
-            // `rewritten`, 而插入用的锚点是 `filter_template_decls` 之后的口径, 所以
-            // 这一列只用于认「那个位置大概是什么」, 不能当成落位坐标读)。D243 的定位
-            // 全靠它: 看到 611 指向的是模板声明而非派生类, 才排除了「锚点算错」这一类。
+            // 锚点的坐标系是「`filter_template_decls` 之后」(与 `collect_templates` 的
+            // `live` 同口径: 只数非模板顶层声明), 所以这里必须先按同一判据过滤再取第 a
+            // 条 —— 直接索引 `rewritten` 会把锚点读成未过滤下标, 打出来的「这条锚点是
+            // 什么」全是错位的那一条 (D243/D244 当时只能另开 `DCC_DECL_ORDER` 才看清
+            // 真实落位; #42 要判的正是「锚点 473 到底钉在哪条声明上」)。
+            let filtered: Vec<&CppDecl> = self
+                .rewritten
+                .iter()
+                .filter(|d| !is_template_like_decl(d))
+                .collect();
             let at = |a: usize| -> String {
-                self.rewritten
+                filtered
                     .get(a)
                     .map(|d| match d {
                         CppDecl::Class(c) => format!("class {}", c.name),
@@ -1283,22 +1350,48 @@ impl<'a> TplResolver<'a> {
                     }
                 }
             }
-            for (i, (anchor, pt, d)) in out.iter().enumerate() {
+            // `slot` 是该项在 `self.out` 里的原始槽号 —— `raise#` 行用的就是这套
+            // 编号, 而 `emit#` 是按锚点排序后的**终序**, 两者不同源 (读诊断时必须
+            // 靠 slot 对齐, 否则「谁抬我」这条边会指向完全不相干的一项)。
+            for (i, ((anchor, pt, d), &slot)) in
+                out.iter().zip(slot_ids.iter()).enumerate()
+            {
+                // 非 Class 的发射项 (函数模板实例等) 也要打: `anchor` 是被依赖者
+                // 上**最先**被读到的量 (D242 的 max_child 上传), 只列类会把「谁把
+                // 我抬到这一格」这条边彻底藏起来 (#42 的 473 就是这么丢的)。
+                let (kind, name) = decl_kind_name(d);
+                if !matches!(d, CppDecl::Class(_)) && std::env::var("DCC_TPL_DEBUG_ALL").is_err()
+                {
+                    continue;
+                }
+                let capv = if cap[slot] == usize::MAX {
+                    String::from("none")
+                } else {
+                    cap[slot].to_string()
+                };
+                eprintln!(
+                    "[tpl] emit#{} slot={} anchor={}@{} top={} cap={} ns=[{}] kind={} {}",
+                    i,
+                    slot,
+                    anchor,
+                    at(*anchor),
+                    pt.top,
+                    capv,
+                    pt.ns
+                        .iter()
+                        .map(|(n, l)| format!("{}@{}", n, l))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    kind,
+                    name
+                );
                 if let CppDecl::Class(c) = d {
                     eprintln!(
-                        "[tpl] emit#{} anchor={}@{} top={} ns=[{}] members={} bases=[{}] {}",
-                        i,
-                        anchor,
-                        at(*anchor),
-                        pt.top,
-                        pt.ns
-                            .iter()
-                            .map(|(n, l)| format!("{}@{}", n, l))
-                            .collect::<Vec<_>>()
-                            .join(","),
+                        "[tpl]      #{} members={} bases=[{}]",
                         // 成员数入诊断: `base class '…' is incomplete` 有两种相反成因 ——
                         // 发射/登记顺序排在派生类之后, 或发出来的那枚**体是空的**
                         // (前置声明被当成模板体)。这一列把后者排除掉。
+                        i,
                         c.members.len(),
                         c.bases
                             .iter()
@@ -1315,7 +1408,6 @@ impl<'a> TplResolver<'a> {
                             })
                             .collect::<Vec<_>>()
                             .join(","),
-                        c.name
                     );
                 }
             }
@@ -7162,6 +7254,27 @@ int g (wi::int_traits<trailing_wide_int_storage> *t) { return t->precision; }
 ";
         native_hir_of_src(src)
             .expect("锚点上收不得改变实例所属命名空间: 基类与派生类必须在同一作用域");
+    }
+
+    /// D247 判据: **首次请求点既是落位下界也是上界**。实例的锚点取
+    /// `max(模板定义锚点, 使用点)` 只保证「不早于」; 而 D242 会把锚点按依赖边**上抬**
+    /// 到被依赖者的锚点, 一旦被依赖者是被**更晚**那条声明首次请求的 (工作表先扫完
+    /// 源声明、再回头处理实例, 所以完全可能), 依赖者就会被抬到自己的第一个消费者
+    /// 之后 —— [class]/2 要求成员类型在类定义处已完整, 于是
+    /// `invalid use of incomplete type` (实测 GCC `insn-modes.h` 的 `mode_size_inline`
+    /// 与 `poly_int<1, unsigned short>`, generator 24/34 TU 的榜首)。
+    /// 上界必须来自**首次请求**那一次: 后续使用点各自记 cap 是不够的 (它们都更晚)。
+    #[test]
+    fn d247_first_request_point_caps_the_raised_anchor() {
+        let src = "\
+template <typename T> struct Q { int x; };
+template <typename T> struct P { Q<T> q; };
+struct C1 { P<int> p; };
+struct C2 { Q<int> qq; };
+int probe (C1 *c, C2 *d) { return c->p.q.x + d->qq.x; }
+";
+        native_hir_of_src(src)
+            .expect("被依赖者的晚请求点不得把依赖者抬到它自己的首个消费者之后");
     }
 
     /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的
