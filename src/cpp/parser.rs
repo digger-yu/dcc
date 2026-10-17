@@ -1531,6 +1531,12 @@ pub struct CppParser<'a> {
     /// 另一个同名类型的值」的静默错值 —— 与 D31 `resolve_enum_symbol` 的唯一
     /// 候选守卫同一纪律。
     stmt_hoisted_names: std::collections::HashSet<String>,
+    /// D263: `parse_aggr_decl_impl` 是否在**没有尾随声明符**的情况下吃掉了定义结尾的
+    /// `;`。这就是「本条声明到此结束」的事实本身, 比事后猜「下一个 token 像不像声明符」
+    /// 可靠: `struct U { int x; }; U u;` 里下一条语句的 `U` 是 Ident, 用形状判会把它
+    /// 当成本条声明的实例声明符, 于是 `U u;` 被吞进上一条 (实测症状是 sema 的
+    /// `undeclared identifier: u`, 而不是任何解析错误)。
+    aggr_def_terminated_by_semi: bool,
     /// D262: **由 AST 声明真正定义过**的类型名 (`register_type_name` 的四个调用点全是
     /// 定义位: typedef declarator 与语句作用域内联定义)。
     ///
@@ -1800,6 +1806,7 @@ impl<'a> CppParser<'a> {
             anon_counter: 0,
             stmt_hoisted_decls: Vec::new(),
             stmt_hoisted_names: std::collections::HashSet::new(),
+            aggr_def_terminated_by_semi: false,
             ast_defined_type_names: std::collections::HashSet::new(),
             src,
             type_names: std::collections::HashSet::new(),
@@ -7482,6 +7489,7 @@ impl<'a> CppParser<'a> {
         // `gcc/vec.h:1387`)。它在类型上, 抬升的是**整个记录**的对齐, 与字段级
         // `alignas` (D256) 是两条规则。
         let record_align = self.parse_align_specifiers()?;
+        self.aggr_def_terminated_by_semi = false;
         // M30.2: tag 名可选 (`union { ... } temp;` 匿名定义实例成员)
         let name = if matches!(
             &self.peek,
@@ -7597,6 +7605,11 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             self.bump();
+            // D263: 只有「定义后面直接 `;`」才置位 —— 有尾随实例时 `;` 属调用方的
+            // 声明符尾流, 本条声明还没结束。
+            if inst.is_none() {
+                self.aggr_def_terminated_by_semi = true;
+            }
         }
         match (name, inst) {
             // 匿名定义 + 实例: AnonAggr 一体发射 (实例名保留, 成员
@@ -20480,22 +20493,7 @@ impl<'a> CppParser<'a> {
             // `vec.h:1387` 的 `embedded_size` 体即此形态)。
             // 定义本体已由 `parse_local_inline_aggr_def` 前置进 `stmt_hoisted_decls`,
             // 语义在 sema 完成, 本条语句在 HIR 里没有产物。
-            if !matches!(
-                &self.peek,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Ident,
-                    ..
-                }))
-            ) {
-                if matches!(
-                    &self.peek,
-                    Some(CppTok::C(Tok {
-                        kind: TokKind::Semi,
-                        ..
-                    }))
-                ) {
-                    self.bump();
-                }
+            if self.aggr_def_terminated_by_semi {
                 return Ok(CppStmt::Decl(CppDecl::Empty));
             }
             ty
@@ -25602,6 +25600,21 @@ export template <class T> struct B {};\n";
         assert!(
             !stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
             "`struct U {{ … }};` (空 init-declarator-list) 必须解析成功: {stmts:?}"
+        );
+
+        // D263: 定义结尾的 `;` 由 `parse_aggr_decl_impl` 吃掉, 所以「本条声明是否
+        // 结束」不能靠后面那个 token 的形状猜 —— 猜错过一次: `U u;` 的 `U` 被当成
+        // 上一条声明的实例声明符吞掉, 症状是 sema 的 `undeclared identifier: u`。
+        let use_it = b"int k() {\n\
+            struct U { int x; };\n\
+            U u;\n\
+            u.x = 41;\n\
+            return u.x;\n\
+        }";
+        let stmts = fn_body_stmts(use_it, "k");
+        assert!(
+            !stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
+            "局部类名必须能作为后续声明的类型使用: {stmts:?}"
         );
 
         let clash = b"int h() {\n\
