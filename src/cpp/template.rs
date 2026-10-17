@@ -2797,7 +2797,7 @@ impl TemplateRegistry {
         self.resolve_links(&nested, rest, hop + 1)
     }
 
-    /// D212: 类体里名为 `member` 的 **typedef / 成员别名模板** 的目标类型。
+    /// D212: 类体里名为 `member` 的 **typedef / 成员别名模板 / 嵌套 enum** 的目标类型。
     ///
     /// D169: `member_args` 非空时成员是**成员别名模板**
     /// (`__conditional<C>::template type<I, E>`): 在实例类体里找包装该 typedef 的
@@ -2813,6 +2813,18 @@ impl TemplateRegistry {
         if member_args.is_empty() {
             return class.members.iter().find_map(|m| match m {
                 CppDecl::Typedef { name: tn, target } if tn == member => Some(target.clone()),
+                // D232 [dcl.enum]/2: 类体里写 `enum E { … };` 同样把 `E` 引入成**类型名**
+                // —— 它是成员类型名, 与 typedef 同一地位 (scoped enum 亦同)。过去这条
+                // 查找只认 `Typedef`, 于是 GCC `machmode.h:36` 的
+                // `template<typename T> struct mode_traits { enum from_int {…}; }`
+                // 在 `[expr.type.conv]` 的函数式转换
+                // `typename mode_traits<T>::from_int (m)` 上取不到类型, 调用点退化成
+                // 「把类名当值用」的硬错 (实测 generator 18/26 TU 的首错)。
+                // 键的书写沿用嵌套类同一约定 ([`Self::resolve_links`] 返回
+                // `Class(嵌套类名)`): 嵌套 enum 也按**自己的名字**登记。
+                CppDecl::Enum { name: en, .. } if en == member => {
+                    Some(MangleType::Class(en.clone()))
+                },
                 _ => None,
             });
         }

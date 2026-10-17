@@ -6805,6 +6805,39 @@ struct jump : rtx_insn {
         native_hir_of_src(src).expect("this->… 链在成员函数里必须推得出类型");
     }
 
+    /// D232 判据: 类体里的 `enum E {…}` 是**成员类型名** ([dcl.enum]/2), 与 typedef 同
+    /// 一地位 —— 限定形式 `typename C<T>::E (x)` 是 [expr.type.conv] 的函数式转换,
+    /// 不是函数调用。GCC `machmode.h` 的 `mode_traits<T>::from_int` 正是嵌套 enum,
+    /// 过去类型成员查找只认 typedef, 于是 `dyn_cast` 一族报
+    /// `identifier '__dcc_template_mode_traits_…' is not a value`。
+    #[test]
+    fn d232_nested_enum_member_is_a_type_for_qualified_functional_cast() {
+        let src = "\
+enum machine_mode { VOIDmode, MAX_MACHINE_MODE };
+template<typename T> struct mode_traits { enum from_int { dummy = MAX_MACHINE_MODE }; };
+template<> struct mode_traits<machine_mode> { typedef machine_mode from_int; };
+class scalar_int_mode {
+public:
+  typedef mode_traits<scalar_int_mode>::from_int from_int;
+  scalar_int_mode () {}
+  scalar_int_mode (from_int m) : m_mode (machine_mode (m)) {}
+  static bool includes_p (machine_mode) { return true; }
+  machine_mode mode () const { return m_mode; }
+private:
+  machine_mode m_mode;
+};
+template<typename T>
+T my_dyn_cast (machine_mode m)
+{
+  if (T::includes_p (m))
+    return T (typename mode_traits<T>::from_int (m));
+  return T ();
+}
+scalar_int_mode f (machine_mode m) { return my_dyn_cast<scalar_int_mode> (m); }
+";
+        native_hir_of_src(src).expect("限定嵌套 enum 必须能作函数式转换的目标类型");
+    }
+
     /// **验收面全表**: 三档链接性各走一遍真实降级, 绑定必须一对一。
     ///
     /// 缺陷 (D175 本体): `native.rs` 把 `is_inline` 解构出来后就丢弃, 并在
