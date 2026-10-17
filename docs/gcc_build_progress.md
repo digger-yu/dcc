@@ -1061,7 +1061,7 @@ TU 级 typedef 一律原样返回; 而 D195 早就为引用走查器建了作用
 保守拦下不实例化)。榜首因此是「宏展开后的表达式类型推断」而非重载/推导规则, 下一步从
 `XEXP` / `JUMP_LABEL` 这一类宏的实际形态查起。
 
-## D224 定位 (2026-10-17 02:36–02:41): 剩下 18 例的唯一根因是「内联聚合定义 + 数组声明符」丢掉数组
+## D224 定位 (2026-10-17 02:36–02:42): 剩下 18 例 —— 一条**确实存在**的数组声明符缺陷, 但**不是**这 18 例的根因
 
 D222/D223 之后 18 例仍报同一条 `safe_as_a(p_rtx_insn)`。给显式实参分支补上
 `DCC_TPL_DEBUG` 的两个出口 (实参类型推不出 / 推得出但无候选) 后, 实测:
@@ -1071,26 +1071,68 @@ D222/D223 之后 18 例仍报同一条 `safe_as_a(p_rtx_insn)`。给显式实参
 [tpl] safe_as_a: 显式实参表无候选 (targs=p_rtx_insn 实参=)
 ```
 
-即这 18 例的调用实参是**推不出类型**的表达式, 不是推导规则问题。表达式形态是
-`(((insn)->u.fld[1]).rt_rtx)`, 于是做最小夹具 (全部 g++ 干净):
+⇒ 这 18 例卡在「调用实参表达式的类型推不出」这一保守门上, 不是推导规则问题。
+该表达式形态是 `(((insn)->u.fld[7]).rt_rtx)` (`genconditions.i:69677` 等), 其中
+`u` 是 `union u { rtunion fld[1]; ... } u;` 这一**内联聚合定义 + 尾随实例名**成员。
+
+### 一条已被夹具证实的独立缺陷 (与本档错误**无关**, 另立任务)
+
+最小夹具 (三条都 g++ 干净):
 
 | 夹具 | 成员写法 | dcc |
 | --- | --- | --- |
-| `/tmp/sa/v3.cpp` | `Inner in[4];` (已命名类型 + 数组) | **通过** |
-| `/tmp/sa/v2.cpp` | `struct Inner {…} in[4];` (内联具名定义 + 数组) | `subscripted value is not an array or pointer` |
-| `/tmp/sa/v1.cpp` | `union {…} u[12];` (内联匿名定义 + 数组) | `subscripted value is not an array or pointer` |
-| `/tmp/sa/u2a.cpp` | `rtx t = x->u[1].rt_rtx;` | 同上报错 |
-| `/tmp/sa/u2b.cpp` | 直接把该表达式作模板实参调用 | 表现为 `no matching function` |
+| `/tmp/sa/v3.cpp` | `Inner in[4];` (已命名类型 + 数组) | 通过 |
+| `/tmp/sa/v2.cpp` | `struct Inner {…} in[4];` (内联具 tag 定义 + 数组) | `subscripted value is not an array or pointer` |
+| `/tmp/sa/v1.cpp` | `union {…} u[12];` (内联匿名定义 + 数组) | 同上 |
 
-⇒ **一条根因, 两种表象**: 类体内「内联聚合定义后面跟一个声明符」这条支路
-(`parser.rs:7744` 起的 D20 分支与匿名聚合的 AnonAggr 支) 只取回**实例名**,
-丢掉了声明符上的 `[…]` (以及同族的 `*` / `&` 层级), 于是成员类型记成
-`Class("struct Inner")` 而不是 `Array(Class(…), 4)`。下标直接报错; 而当它作为
-模板调用实参时, 表象变成「实参类型推不出」→ 候选全灭 → 那条 GCC 树里 18 例统一的
-`no matching function for call to 'safe_as_a(...)'`。
+⇒ 类体内「内联聚合定义后跟实例名」这条支路 (D20 分支与匿名聚合支) 只取回**实例名**,
+丢掉声明符上的 `[…]` (同族的 `*` / `&` 层级同病), 成员类型退化成标量 `Class(…)`。
+这是**一条真实的、独立的**缺陷, 已单列任务; 但见下条, 它不是这 18 例的根因。
 
-`int a[12];` (v3) 走 `parse_member_var` 的正常 declarator 解析, 数组保住了 —— 缺失
-只在**内联定义携带实例名**这一条支路上, 修点因此是唯一的。
+### 自我更正: 上面那条被误当成了 18 例的根因
+
+按 GCC 原形写出的忠实夹具 `/tmp/sa/v4.cpp` ——
+
+```cpp
+union rtunion { struct rtx_def *rt_rtx; long rtl_int; };
+struct rtx_def {
+  int code;
+  union u { rtunion fld[1]; long hwint[1]; } u;
+};
+rtunion f(rtx_def *x) { return x->u.fld[0]; }
+```
+
+**dcc 编过** (`-c` 成功)。也就是说 `union u { rtunion fld[1]; … } u;` 这一形态
+(内联聚合定义 + 标量实例名, 数组在**内层**成员上) 是好的; v1/v2 的失败形态是数组
+挂在**外层实例名**上, 与 GCC 这里的写法不同。本档先前把 v1/v2 直接写成 18 例的根因,
+是没做忠实性检查就下的结论 (与 D215 档、D221 档记过的同一条教训: 夹具必须逐项保留
+原构造的上下文属性, 否则它不是证据)。
+
+18 例的真实卡点**已复现**。忠实最小夹具 `/tmp/sa/v7.cpp` (g++ `-fsyntax-only` 干净,
+`dcc -c` 失败, 且带与真机逐字一致的两行 `[tpl]` 出口):
+
+```cpp
+union rtunion { struct rtx_def *rt_rtx; long rtl_int; };
+struct rtx_def { int code; union u { rtunion fld[8]; long hwint[8]; } u; };
+struct rtx_insn : public rtx_def { int iid; };
+template <typename T, typename U> inline T safe_as_a (U *p) { return p ? (T) p : (T) 0; }
+struct B : rtx_def {};
+B *g(const rtx_insn *insn) { return safe_as_a <B *> (((insn)->u.fld[7]).rt_rtx); }
+B *h(const rtx_insn *insn) { rtunion t = ((insn)->u.fld[7]); return safe_as_a <B *> (t.rt_rtx); }
+```
+
+排除法已做掉三条嫌疑 (都 g++ 干净 + dcc **通过**, 因此都不是根因):
+`union u {…} u;` 内联聚合 + 标量实例名 (v4)、`const` 限定指针上的同一条链 (v5)、
+数组成员本身 (`rtunion fld[8]` 具名类型 + 数组, v3)。剩下三条同时成立才失败的特征是:
+
+1. 被链的对象 `u` 是**继承来**的成员 (`rtx_insn : public rtx_def`), 不是本类直接成员;
+2. 指针是 `const` 限定的 (与 1 的组合未单独验证 —— v5 无继承、v6/v7 有继承);
+3. 表达式**直接**作调用实参 (`g`), 而 `h` 这条经由一个具名中间量也同样失败,
+   说明 `t.rt_rtx` (结构体成员的指针字段) 这一条也在同一门上。
+
+⇒ 下一步查 `infer_expr_ty` 的 `Member`/`Index` 链在「基类成员 + const 对象」下的解析
+(`env.lookup` / `class_fields` 那条), 以及 `rtunion` 这类**联合体别名**字段取出 `rt_rtx`
+时的类型归属。判据现成: v7 的两行 `[tpl]` 出口 + `note_no_match`。
 
 ## Key Fixes Applied
 
