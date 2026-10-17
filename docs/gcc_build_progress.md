@@ -1937,6 +1937,44 @@ D243 已经排除了这两条)。坐标系是对齐的 (`instantiate_templates_f
 genmddeps / genattr / genmatch 的首错**一字未变**, 说明 `vl_embed` 那条不完整另有成因
 (不在这条短路路径上), 该 hunk 已回退, 不留没证据的复杂度。
 
+## D246 (2026-10-17 09:26–09:45): `done`/`seen_class` 两级短路各丢了一次「落位次序」
+
+D244 之后只剩一条主墙 (`invalid use of incomplete type '…vl_embed'`, 23 TU)。
+`DCC_SEMA_TRACE` 把触发声明直接点名了:
+
+```
+[sema-trace] FreeFn(__dcc_tplfn_vec_safe_space_321_p_char_va_heap)   ← 报错就发生在这一条
+error: invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'
+```
+
+即**实例化出来的函数模板**的体里要求那枚 `vec<char*,va_heap,vl_embed>` 是完整类型。
+为什么它不完整: 收集引用时 `collect_template_refs_from_type` 的 `done` 短路 (M51 为了
+避免深嵌套实参树被反复全量展开) 直接 `return`, 连这条引用都不推 —— 所以
+`instantiate_class_ref` 根本没被叫到, 更谈不上挂约束。D245 当时只想在
+`seen_class` 的短路里补 cap, 因此**一字无效** (实测首错完全没变), 这就是那条死路的根。
+
+修法分两处配套:
+
+1. `collect_template_refs_from_type`: `done` 命中时**仍然推这一层引用** (只一层,
+   不递归内层子树 ⇒ M51 的复杂度初衷不受影响), 且把 `Need::Deferred` 的判**挪到前面**
+   —— 否则「不要求完整的指针目标」也会因这条补推而多出落位约束。
+2. `instantiate_class_ref` 的去重分支: 记下 (实例下标, 使用点) 的 cap (复用 D244 的
+   `finalize_out` 上提), **并且**当消费者自己也是实例化产物时补一条 `deps` 边。
+   两条都要: 实测只做 (1)+cap 时, `vl_embed` 的锚点确实被压到 602, 但使用它的函数
+   实例与之**同锚点**, 同桶内的先后由 `deps` + 后序稳定排序决定, cap 压不动那一层。
+
+实测:
+
+| 项 | 结果 |
+| --- | --- |
+| generator 首错 | `23 × vl_embed` + `1 × member access on non-class type` ⇒ **0**; 换成 `24 × invalid use of incomplete type '__dcc_template_poly_int_n1_ushort'` (+ `maybe_ne(t_poly_int_n1_ushort, ushort)` 1 条 + OpaqueStmt 1 条) ⇒ 26 个失败里 25 个现在同源于 poly-int.h 的一条类型 |
+| 单测 | `2262 passed / 2 failed` (两条既有失败原样, 零回归) |
+| 通过数 | 仍 8/34 (降级在首个硬错就停, #23) |
+
+D239 / D244 / D246 是同一件事的三个侧面: **去重短路只该省掉重复劳动, 不该把顺序约束
+一起丢掉** —— 基类子句、原生类对实例的使用、实例函数体对实例的使用, 三个入口此前各自
+丢过一次。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
