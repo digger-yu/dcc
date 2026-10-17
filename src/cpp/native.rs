@@ -6891,6 +6891,30 @@ int g (auto_vec_char *p) { return p->f (); }
             .expect("偏特化体里 `vec<…>` 基类必须按主模板重新求实例, 不能叠两层前缀");
     }
 
+    /// D237 [temp.deduct.call]/1-2: 参与推导的是**表达式的类型**, 左值的那是它所指
+    /// 对象的类型 (引用只是别名)。形参不是引用而实参声明成引用时, 不剥掉实参的首层
+    /// 引用就推不出任何绑定, 候选全体被当成「替换失败」剔除 —— GCC `gcc/vec.h:676`
+    /// 的 `vec_safe_space (const vec<T, A, vl_embed> *v, …)` 被 `:715` 里声明为
+    /// `vec<T, A, vl_embed> *&` 的 `v` 调用, 实测 generator 22/26 TU 首错
+    /// `no matching function for call to 'vec_safe_space(r_p_t_vec_p_char_heap_vl_embed, uint)'`
+    /// (最小复现 `/tmp/d233/cv5.cpp`, 不含 `const` 也复现, 故与 cv 限定无关)。
+    #[test]
+    fn d237_deduction_strips_argument_reference_for_non_reference_parameter() {
+        let src = "\
+struct vl_embed {};
+struct heap {};
+template<typename T, typename A = heap, typename L = vl_embed> class vec {
+public:
+  unsigned space (unsigned n) { return n; }
+};
+template<typename T, typename A> unsigned callee (vec<T, A, vl_embed> *v) { return v ? 1u : 0u; }
+template<typename T, typename A> unsigned caller (vec<T, A, vl_embed> *&v) { return callee (v); }
+unsigned r (vec<char *, heap> *&v) { return caller (v); }
+";
+        native_hir_of_src(src)
+            .expect("值形参 + 引用实参: 必须剥掉实参首层引用再推 T/A");
+    }
+
     /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的
     /// `struct stringop_algs { const struct stringop_strategy {…} size [4]; }` ——
     /// 内联聚合定义作成员声明的类型主体, 声明符带数组层。旧 parser 只吃第一个名字,

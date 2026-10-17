@@ -4188,6 +4188,29 @@ fn collect_bindings(
     names: &[String],
     out: &mut Vec<(String, MangleType)>,
 ) {
+    // D237 [temp.deduct.call]/1-2: 参与推导的是**表达式的类型**, 而对一个左值那是它
+    // **所指对象的**类型 —— 引用只是别名, 不属于实参类型。所以形参**不是引用**时,
+    // 实参类型的首层引用必须先剥掉再比结构。旧代码只写了反方向的两种剥法
+    // (`Reference`↔`Reference`、`Reference`↔值), 而「值形参 ← 引用实参」这一支落进
+    // `_ => {}` 什么都不绑, 于是
+    // ```cpp
+    // template<typename T, typename A> bool callee (const vec<T, A, vl_embed> *v, unsigned);
+    // template<typename T, typename A> bool caller (vec<T, A, vl_embed> *&v, unsigned n)
+    //   { return callee (v, n); }          // v 的声明类型是 `…* &`
+    // ```
+    // 推不出任何绑定 ⇒ 候选全体按「替换失败」剔除 ⇒
+    // `no matching function for call to 'vec_safe_space(r_p_t_vec_p_char_heap_vl_embed, uint)'`
+    // (GCC `gcc/vec.h:676` 的被调 + `:715` 的调用点; 实测 generator 22/26 TU 首错)。
+    // 形参本身是引用 (`T&` / `const T&` / `T&&`) 时原样保留: 转发引用要让 `T` 吃掉
+    // 引用的那一层依赖 A 带引用的形态, 现有行为不动。
+    let derefed: Option<MangleType> = match at {
+        MangleType::Reference { to, .. }
+            if !matches!(pt, MangleType::Reference { .. }) => {
+            Some((**to).clone())
+        },
+        _ => None,
+    };
+    let at = derefed.as_ref().unwrap_or(at);
     match (pt, at) {
         (MangleType::Class(n), _) if names.iter().any(|x| x == n) => {
             // 形参名直接对应实参 (整棵)
