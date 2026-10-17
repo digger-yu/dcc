@@ -2210,3 +2210,36 @@ mangle 串。`T = char *` 于是写成 `p_char`，一条合法的 placement new 
 
 未覆盖 (刻意留下，均响错不静默): 类类型 `->` 走 `operator->` 的重载形态 (未实现，
 `member_object_ty` 把类类型交回类表判定，行为与旧的一致)；块作用域 `typedef` (#50)。
+
+## D260 (2026-10-17): 块作用域 `typedef` —— C++ 语句文法里根本没有这条产生式
+
+D259 之后 `genattr.cc` 的首错是
+`unsupported statement kind: OpaqueStmt(" std::pair<mem_location *, mem_usage *> mem_pair_t;\n const")`。
+根因不在这个名字、也不在这个头文件: `grep KwTypedef src/cpp/parser.rs` 在语句路径零命中 ——
+**块作用域 typedef 在 C++ 语句文法里不存在**。后果比"少一条语句"更坏: 语句级容错把
+`typedef` 之后一路扫到 `;` 再吞掉**下一条**, 于是别名声明和它唯一的**使用点**
+(`const mem_pair_t f = *(const mem_pair_t *) first;`) 一起消失 (GCC `gcc/mem-stats.h:193-196`)。
+
+按 [dcl.typedef]/1 补齐, 分叉点选在最小的一处: typedef 的 declarator 文法与普通变量
+**逐字相同** ([dcl.dcls]/1 的 init-declarator 列表), 所以 `parse_local_var_decl` 改成
+薄壳 —— 命中 `typedef` 就消费掉前缀、调用同一条声明符机器 (`InitDeclarator::full_ty`
+把指针层/数组维/函数参数表都折进别名目标, 因此 `typedef int *A, B;` 的两个别名类型
+本就不同), 只在出口把「引入对象」换成引入类型名 [`CppStmt::Typedef { names }`]。
+不改文法机器, 就不会出现「typedef 的声明符与普通声明符各自漂移」的第二座真源。
+
+语义与替换各站同步: sema 在**当前块作用域**登记 `TypeAlias` 符号 (随块弹出,
+[basic.scope.block]), 目标类型当场换算不出即硬错 —— 别名一旦进表, 之后每个使用点都会
+安静地拿到错类型; 语句不产出代码 (与 D216 的 `extern` 同一条空 `Compound` 出口)。
+三条替换路 (D256 的教训: 漏一条就留下谁也折不回去的 `T`) 与包展开守卫、
+`collect_template_refs_from_stmt` (别名目标是**使用点**, `Need::Complete`)、
+legacy C 文本路径 (`typedef_aliases` 表) 一并接上。语句表达式块里的 typedef
+(`({ … })` 的局部改名只作用于对象名, 不作用于类型名) 直接响错, 不猜。
+
+实测: `/tmp/d260/td2.cpp` (mem-stats.h 的形状) dcc 产物与 g++ **同值 33**;
+`/tmp/d260/td1.cpp` (真 `std::pair`) 编译通过, 运行期段错 —— 那是 shim 的
+`std::pair`/`std_swap_bytes` 自身的问题 (链接需要 `dccpp_swap_bytes`, 与本站无关, 已登记)。
+`genattr.cc` 首错下沉到
+`alignas argument of member 'm_vecpfx' is not a complete type: unknown class type: U`
+—— D256 刻意未覆盖的**记录级/嵌套类** alignas 位置 (#51)。
+新增 `block_scope_typedef_names_the_alias_target` (别名 + 多 declarator + 非法初始化式
+必须响错)。套件 2269 passed / 2 既有失败, 零回归。
