@@ -199,6 +199,20 @@ fn collect_templates_from_decl(
             format!("{prefix}::{name}")
         }
     }
+    /// D268: 一条模板**声明**的登记名 = 声明身份 (`声明命名空间链 :: 模板名`)。
+    ///
+    /// 与 `register_with_prefix` 同一判据 (`name` 自己已带 `::` 时说明书写点就是
+    /// 限定名, 如类外显式特化 `template <> struct wi::int_traits<X> {}`, 不再叠加
+    /// 前缀), 目的是「一条声明 = 一条记录 = 一个实体」: 使用点无论写裸名还是限定名,
+    /// 都经 `TemplateRegistry::canonical_name` 归到这一条, 实例类名与缓存 key 因此
+    /// 与书写形态无关。
+    fn declared_template_name(prefix: &str, name: &str) -> String {
+        if prefix.is_empty() || name.contains("::") {
+            name.to_string()
+        } else {
+            join_prefix(prefix, name)
+        }
+    }
     match d {
         CppDecl::Template {
             params,
@@ -285,11 +299,22 @@ fn collect_templates_from_decl(
         } => {
             if let CppDecl::Class(c) = &**decl {
                 let names: Vec<String> = params.params.iter().map(|p| p.name.clone()).collect();
-                reg.register_partial(c.name.clone(), &names, pattern_text.clone(), decl);
+                // D268 [basic.link]/2-3: 一条偏特化声明在声明作用域里只引入**一个**
+                // 实体, 登记表也必须只有**一条**记录。旧版按书写形态登记两份
+                // (裸名 + 限定名), 而 `pick_partial` 查的是规范名 —— 裸名那份永远
+                // 查不到, 却仍向 `declared_prefixes_of` 投出一票 `""` (全局), 把
+                // 「唯一非空前缀」这条归一判据打成歧义, 于是同一特化的两种书写
+                // 各自算出不同的实例名。锚点仍两份都记 (`anchor_of` 自带归一,
+                // 双记只是历史调用方的便利, 不参与类型身份)。
+                reg.register_partial(
+                    declared_template_name(ns_prefix, &c.name),
+                    &names,
+                    pattern_text.clone(),
+                    decl,
+                );
                 reg.set_anchor(&c.name, anchor);
                 if !ns_prefix.is_empty() {
                     let q = join_prefix(ns_prefix, &c.name);
-                    reg.register_partial(q.clone(), &names, pattern_text.clone(), decl);
                     reg.set_anchor(&q, anchor);
                 }
             }
@@ -311,11 +336,23 @@ fn collect_templates_from_decl(
             if !*has_body {
                 return;
             }
-            reg.register_full(class.name.clone(), specific_args.clone(), class);
+            // D268 [basic.link]/2-3 + [temp.spec]/4: 与偏特化同一条判据 —— 一条显式
+            // 特化声明只引入一个实体, 因此只登记**一条**记录, 名字取声明身份
+            // (`声明命名空间链 :: 模板名`), 不再按使用点书写形态补登记第二份。
+            // 双记是 `wi::int_traits<T>` 与 `int_traits<T>` 分裂成两枚类实体的直接
+            // 成因: 两份记录都能被 `find_full_spec` 命中 (取决于使用点怎么写),
+            // 各自的实例名 `__dcc_template_wi_int_traits_*` /
+            // `__dcc_template_int_traits_*` 于是同时存在, 而派生实例的基类子句只
+            // 会引用其中一枚 —— 另一枚从未发射 → `base class '…' not found`
+            // (实测 generator 18/34 TU 首错, 真源 `gcc/wide-int.h:1744`)。
+            reg.register_full(
+                declared_template_name(ns_prefix, &class.name),
+                specific_args.clone(),
+                class,
+            );
             reg.set_anchor(&class.name, anchor);
             if !ns_prefix.is_empty() {
                 let q = join_prefix(ns_prefix, &class.name);
-                reg.register_full(q.clone(), specific_args.clone(), class);
                 reg.set_anchor(&q, anchor);
             }
         },
@@ -1569,7 +1606,7 @@ impl<'a> TplResolver<'a> {
             if let Some(idx) = self
                 .reg
                 .instance_class_name(name, args)
-                .or_else(|| Some(crate::cpp::template::instantiated_class_name(name, args)))
+                .or_else(|| Some(self.reg.declared_instance_name(name, args)))
                 .and_then(|nm| {
                     self.out
                         .iter()
@@ -3852,9 +3889,17 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
                 .iter()
                 .map(|base| {
                     if let Some(args) = &base.template_args {
+                        // D268: 基类子句的实例名与引用点必须**同一条算路**。旧版兜底
+                        // 直接 `instantiated_class_name(基类子句书写的名字, 实参)`,
+                        // 不经注册表的声明身份 —— 于是 `: int_traits<char>` (裸名) 与
+                        // 使用点 `wi::int_traits<char>` (限定名) 算出两枚不同的类名,
+                        // 其中一枚从来没有对应的发射类, sema 在基类子句上撞
+                        // `base class '…' not found`。缓存命中那一路本来就经
+                        // `instance_class_name` (已归一), 兜底这一路补齐同一判据,
+                        // 「同源」由结构保证而不是靠两次查表恰好对上。
                         let new_name = reg
                             .instance_class_name(&base.name, args)
-                            .unwrap_or_else(|| instantiated_class_name(&base.name, args));
+                            .unwrap_or_else(|| reg.declared_instance_name(&base.name, args));
                         crate::cpp::parser::BaseSpec {
                             name: new_name,
                             template_args: None,
@@ -11098,6 +11143,116 @@ template<> struct ci<0> { using type = long; };
              int caller (int *p) { return uses_local (p); }\n";
         native_hir_of_src(PLAIN_LOCAL)
             .expect("D264: 不依赖形参的体内局部类必须照 D43 拉平 (值对拍 = 7, 与 g++ 相同)");
+    }
+
+    /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
+    ///
+    /// 断言必须看发射出来的类清单: 只判「编译成不成功」分不清
+    /// 「一实体两书写」和「两实体各发一次」—— 后者照样能编译, 却把同一类型
+    /// 排成两个 ABI 身份 (静默错布局)。名字里带的命名空间段就是注册表的
+    /// 声明身份, 所以这里数的是**实体**, 不是书写。
+    fn d268_emitted_instance_names_of_src(src: &str) -> Result<Vec<String>, String> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        let out = lower_decls_native(&decls).map_err(|e| format!("{e}"))?;
+        Ok(out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::StructDef(sd)
+                    if sd.name.name.starts_with("__dcc_template_") =>
+                {
+                    Some(sd.name.name.clone())
+                },
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// D268 (a) [basic.link]/2-3 + [temp.spec]/4: **一枚特化 = 一枚实体**,
+    /// 与使用点怎么写命名空间无关。
+    ///
+    /// 形状取自 `/tmp/d268/a5.cpp` (真源 `gcc/wide-int.h:1744`): 主模板**只有前置
+    /// 声明** (`template <typename T> struct int_traits;`) 时, 旧版注册表里既没有
+    /// 裸名也没有限定名那条模板声明, 于是使用点写 `int_traits<T>` (特化体内裸名)
+    /// 与 `wi::int_traits<T>` (全局模板里的限定名) 各自算出一枚实体; 派生实例按
+    /// `__dcc_template_wi_int_traits_*` 出生, 它的基类子句却按 `__dcc_template_int_traits_*`
+    /// 命名 → `base class '…' not found` (generator 18/34 TU 的首错)。
+    /// 三条断言把这条壁钉死: 编得过、每特化只发一枚、且发的是**声明身份**那枚名字。
+    #[test]
+    fn d268_one_entity_per_specialization_regardless_of_use_site_spelling() {
+        const SRC: &str = "namespace wi {\n\
+             template <typename T> struct int_traits;\n\
+             template <> struct int_traits<char> { static const bool v = true; };\n\
+             template <> struct int_traits<int> : public int_traits<char> {};\n\
+             }\n\
+             template <typename T> struct uses_qualified : public wi::int_traits<T> {};\n\
+             struct A { uses_qualified<int> u; };\n\
+             int main () { return A().u.v ? 7 : 3; }\n";
+        let names = d268_emitted_instance_names_of_src(SRC)
+            .expect("D268: 限定/裸名两种书写不得分裂成两枚实例实体 (a5.cpp 形态)");
+        // 每种 (声明身份, 实参) 恰好一枚, 名字带声明命名空间 `wi_`。
+        for expect in ["__dcc_template_wi_int_traits_char", "__dcc_template_wi_int_traits_int"] {
+            assert_eq!(
+                names.iter().filter(|n| n.as_str() == expect).count(),
+                1,
+                "D268: {expect} 必须恰好发射一枚, 实得清单: {names:?}"
+            );
+        }
+        // 反面: 旧缺陷产出的**裸名孪生体**绝不允许再出现 (它才是 `not found` 的另一半)。
+        for ghost in ["__dcc_template_int_traits_char", "__dcc_template_int_traits_int"] {
+            assert!(
+                !names.iter().any(|n| n == ghost),
+                "D268: 书写形态派生的孪生实体 {ghost} 不该存在, 实得清单: {names:?}"
+            );
+        }
+        // 派生实例也在, 且它只可能通过「与基类同源的名字」编得过 (基类子句里
+        // 写的就是上面那两枚声明身份名) —— 这一条由 `lower` 成功本身保证。
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "__dcc_template_uses_qualified_int"),
+            "D268: 全局模板的实例必须照常发射, 实得清单: {names:?}"
+        );
+    }
+
+    /// D268 (b) [basic.link]/4: **不同命名空间里的同名模板是两个实体**,
+    /// 归一只在「声明侧唯一非空前缀」时发生, 歧义一律不猜。
+    ///
+    /// 这是 (a) 的反面契约: 若 `canonical_name` 退化成「按短名归一」, `a::it<int>`
+    /// 与 `b::it<int>` 会塌成同一枚类 —— 两枚特化的成员值 (1 与 2) 从此共用一个
+    /// 类型身份, 是静默错值而不是错码。两条臂各自带**同名前置声明的主模板**,
+    /// 把 `fwd_class_templates` 的前缀集合真正撑成两票, 正是归一必须拒绝的情形。
+    #[test]
+    fn d268_same_short_name_in_two_namespaces_stays_two_entities() {
+        const SRC: &str = "namespace a {\n\
+             template <typename T> struct it;\n\
+             template <> struct it<int> { static const int v = 1; };\n\
+             }\n\
+             namespace b {\n\
+             template <typename T> struct it;\n\
+             template <> struct it<int> { static const int v = 2; };\n\
+             }\n\
+             template <typename T> struct ua : public a::it<T> {};\n\
+             template <typename T> struct ub : public b::it<T> {};\n\
+             struct A { ua<int> x; ub<int> y; };\n\
+             int main () { return A().x.v * 10 + A().y.v; }\n";
+        let names = d268_emitted_instance_names_of_src(SRC)
+            .expect("D268: 两个命名空间的同名模板特化必须各自成立");
+        // 两枚实体各恰好一次, 名字分别带自己的声明命名空间。
+        for expect in ["__dcc_template_a_it_int", "__dcc_template_b_it_int"] {
+            assert_eq!(
+                names.iter().filter(|n| n.as_str() == expect).count(),
+                1,
+                "D268: {expect} 必须恰好一枚 (不得与另一命名空间合并), 实得: {names:?}"
+            );
+        }
+        // 反面: 没有任何一枚「丢掉命名空间段」的合并体 —— 那正是静默合并的形状。
+        assert!(
+            !names.iter().any(|n| n == "__dcc_template_it_int"),
+            "D268: 跨命名空间合并出的 __dcc_template_it_int 不该存在, 实得: {names:?}"
+        );
     }
 
     /// D197 反例 (红线): 显式边界**证不出**是整型常量表达式时, 必须干净硬错并
