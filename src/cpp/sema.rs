@@ -4860,8 +4860,17 @@ impl Sema {
             .any(|layer| layer.iter().any(|p| p == last))
     }
 
-    /// 解析基类列表为 BaseClass 向量
-    fn parse_base_specs(&self, base_specs: &[BaseSpec]) -> Result<Vec<BaseClass>, String> {
+    /// 解析基类列表为 BaseClass 向量。
+    ///
+    /// D238 诊断: 报错必须同时给出**是哪个派生类**的基类子句。只说「某个类不完整」时,
+    /// 排查只能靠整文件二分 (实测 `base class '__dcc_template_vec_p_char_va_heap_vl_ptr'
+    /// is incomplete` 就是这样: 手写夹具 inc1/inc3 全绿, 说明触发条件在真实语料里,
+    /// 而真实语料里看不出是谁在派生它)。
+    fn parse_base_specs(
+        &self,
+        derived: &str,
+        base_specs: &[BaseSpec],
+    ) -> Result<Vec<BaseClass>, String> {
         let mut base_classes = Vec::new();
         for base_spec in base_specs {
             // D179: 依赖基类在定义期没有可解析的类 —— 真正的基类由实例化时把
@@ -4875,8 +4884,9 @@ impl Sema {
             // 布局都依赖基类定义。前向声明 (只有符号没有类体) 不能当基类。
             if !self.is_class_complete(bc) {
                 return Err(format!(
-                    "base class '{}' is incomplete",
-                    self.incomplete_type_name(bc)
+                    "base class '{}' is incomplete (派生类 '{}')",
+                    self.incomplete_type_name(bc),
+                    derived
                 ));
             }
             base_classes.push(BaseClass {
@@ -10564,13 +10574,13 @@ impl Sema {
                             sym.scope = class_scope;
                         }
                         // 解析并更新基类
-                        let base_classes = self.parse_base_specs(&class_decl.bases)?;
+                        let base_classes = self.parse_base_specs(&class_decl.name, &class_decl.bases)?;
                         self.update_class_bases(existing_id, &base_classes);
                         (existing_id, class_scope)
                     },
                     None => {
                         // 未注册过，完整注册
-                        let base_classes = self.parse_base_specs(&class_decl.bases)?;
+                        let base_classes = self.parse_base_specs(&class_decl.name, &class_decl.bases)?;
                         self.register_class(class_decl.name.clone(), access, &base_classes)
                     },
                 };

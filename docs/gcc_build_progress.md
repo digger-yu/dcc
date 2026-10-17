@@ -1586,6 +1586,29 @@ generator 探针 (二进制 md5 前缀 52e05729, JOBS=3, 34 只): 计数仍 8/26
 ([temp.point]/8) 必须把实例**建出来**, 而 `resolve_type_chain`/`instance_class_of`
 明写「只查不造」(template.rs:2735 一带)。记为任务 #36/#37。
 
+## D238 (2026-10-17 06:38–06:44): 「基类不完整」的诊断必须点出**派生类**
+
+新榜首 21 例只有半句话: `base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete`
+—— 不说是**谁**在派生它。手写夹具两轮都没命中 (`/tmp/d233/inc1.cpp`、`inc3.cpp` 都绿,
+分别试了「基类在前/在后」与「非类型形参 N 带默认」), 说明触发条件在真实语料的某个细节上,
+而只看这一行无法二分。改成
+
+```
+base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete (派生类 '__dcc_template_auto_vec_p_char_n0')
+```
+
+(`sema.rs:4869` `parse_base_specs` 多收一个 `derived`, 两个调用点都传 `class_decl.name`)。
+一句诊断直接把问题钉成可下手的形状:
+
+* 派生者 = `auto_vec<char*, 0>` 的实例 (`gcc/vec.h:1655`, 其前置声明 `:1534` 带
+  `size_t N = 0` 而定义处把默认注释掉了 —— 与 D208 的「默认只写在声明上」同一形态);
+* 被派生者 = `vec<char*, va_heap, vl_ptr>` 的实例, 且 `DCC_NTF_TRACE` 证明它**确实被
+  实例化过** (`instantiate_class vec wrote=[p_char,va_heap,vl_ptr]` → `-> PARTIAL SPEC`),
+  所以这不是「没造」而是「造了却没在该派生点被登记成完整类型」—— 发射序/完整性
+  传递的问题 (任务 #37), 不是名字计算的问题。
+
+单测 **2261 passed / 2 failed** 不变 (没有任何测试断言这条旧文案)。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
