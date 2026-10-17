@@ -1771,6 +1771,25 @@ emit#73 ns=[]     __dcc_template_wi_int_traits_trailing_wide_int_storage  bases=
 归一), 必须一起补完再落地, 否则就是把 18 个 TU 的墙换成 2 条回归。已回退到 D240,
 共享二进制仍是 D240 那次测过的 `990cf69c…`。任务 #39 保留完整现场与顺序要求。
 
+### 08:09 复跑把那两条钉成了**一条** (同一补丁, 只跑 `d204_` 子集: 12 passed / 2 failed)
+
+- `d204_bare_and_qualified_type_argument_are_the_same_entity` 只是**测试针过时**:
+  它在函数名里找 `__dcc_template_tr_`, 而实例名归一到限定形之后是
+  `__dcc_template_ns_tr_…`, 两侧都取空 ⇒ 报 `前缀 "" vs ""`。把它改成形状无关的取法
+  (含 `__dcc_template_` 且含 `_tr_` 的名字, 取 `__f` 之前那段) 后仍要求
+  「非空且两侧相等」, 判据不削弱。
+- `d204_specialization_redeclared_with_qualified_head_is_parsed` 才是**真缺口**, 而且
+  根因比 07:57 那次记的更清楚: 模板键改成命名空间精确之后, 查询侧的实参是
+  `ns::X` (类外书写), 而 `full_specs` 里存的 `specific_args` 是登记时**类内书写**的
+  裸名 `X` —— `type_key` 一个是 `ns_X` 一个是 `X`, `get_best_match` 落 `NotFound` ⇒
+  `explicit_spec_class_name` 返回 None ⇒ `unknown class 'ns::tr<…>'`。旧实现之所以不报,
+  是因为短名键 `tr` 本身也并存, 查询用短名就撞上了同一枚 (正是这次要消灭的双枚)。
+  补它需要**新增一条注册事实**: 普通类 (`struct X`) 的归属命名空间也要记下,
+  于是 `canonical_name("X")` 能在无歧义时折成 `ns::X` ([temp.type]/1: 类内写的 `X`
+  与类外写的 `ns::X` 是同一个类型实参)。歧义 (两个命名空间各有一个 `X`) 沿用现有
+  「不猜」闸门。改动点: `collect_templates_from_decl` 记普通类归属 + `canonical_name`
+  扫这张表 + 测试针改形。三者一起才成立, 缺任何一条都会把 18 TU 的墙换成 2 条回归。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
