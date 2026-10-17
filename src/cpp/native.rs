@@ -6838,6 +6838,33 @@ scalar_int_mode f (machine_mode m) { return my_dyn_cast<scalar_int_mode> (m); }
         native_hir_of_src(src).expect("限定嵌套 enum 必须能作函数式转换的目标类型");
     }
 
+    /// D235 [difflib]/1 + [temp.arg.type]: 成员 typedef 与它的目标是**同一个类型**,
+    /// 所以它必须参与模板实参的身份判定。GCC `gcc/vec.h:448` 的
+    /// `template<typename T, typename A = va_heap, typename L = typename A::default_layout>
+    ///  class vec;` 在 `A` 绑到 `va_heap` 后代入成 `va_heap::default_layout`, 而
+    /// `struct va_heap { typedef vl_ptr default_layout; }` (`:286`) 说它就是 `vl_ptr`。
+    /// 不查这张表, `vec<char*>` 的实例键停在别名上, 偏特化
+    /// `vec<T, va_heap, vl_ptr>` 永不匹配 —— 症状是
+    /// `base class '__dcc_template_vec_p_char_va_heap_va_heap_default_layout' is
+    /// incomplete` (实测 generator 16/26 TU 首错)。
+    #[test]
+    fn d235_member_typedef_default_argument_is_resolved_before_spec_matching() {
+        let src = "\
+struct vl_embed {};
+struct vl_ptr {};
+struct va_heap { typedef vl_ptr default_layout; };
+template<typename T, typename A = va_heap, typename L = typename A::default_layout> struct vec;
+template<typename T> struct vec<T, va_heap, vl_ptr> { int ptr_only; };
+class auto_vec_char : public vec<char *> {
+public:
+  int f () { return ptr_only; }
+};
+int g (auto_vec_char *p) { return p->f (); }
+";
+        native_hir_of_src(src)
+            .expect("成员 typedef 的限定名必须折成它的目标类型再算实例身份");
+    }
+
     /// D234 判据 (端到端): GCC `gcc/optabs-tree.h` 的
     /// `struct stringop_algs { const struct stringop_strategy {…} size [4]; }` ——
     /// 内联聚合定义作成员声明的类型主体, 声明符带数组层。旧 parser 只吃第一个名字,
