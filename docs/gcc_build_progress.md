@@ -2310,3 +2310,29 @@ D261a 留下的表格里三行 `struct U { … }` 全灭、匿名 + 实例通过
 「定义之后」仍没把 `U` 当已知类型 (`ensure_type_names` 的按名取末 Ident 规则看不到
 `struct U {` 里的 tag 名)。这一环 + 依赖 `sizeof (T)` 边界 + 布局消费记录对齐, 才
 是 #52/#51 剩下的三步。套件 2269 passed / 2 既有失败, 零回归。
+
+## D263 (2026-10-17): 「声明结束了」是事实, 不是形状猜测 —— 局部类名现在可用
+
+D262 之后 `struct U { … };` 能解析, 但 `int f(){ struct U { int x; }; U u; }` 仍然
+`undeclared identifier: u`。原因在 D261a 自己引入的判据: `parse_aggr_decl_impl` 在
+**没有尾随声明符**时已经把定义结尾的 `;` 吃掉 (M30.2 的「声明结尾的 `;` 统一在这里吞
+掉」), 于是我写的「下一个 token 不是 Ident ⇒ 本条声明结束」永远不成立, 反过来还更糟 ——
+下一条语句 `U u;` 的 `U` 被当成本条声明的**实例声明符**吞进上一条。
+
+改法是把这条信息变成**事实**: `parse_aggr_decl_impl` 只有在「体内无实例 + 吃掉 `;`」时
+置 `aggr_def_terminated_by_semi`, 局部路径直接读它。这也把 D261a 那个 `if at(Semi)`
+的空转判据消掉了 (它对 `;` 已被吃的形态恒假)。
+
+实测 (函数体内, `dcc -c` vs `g++` 对拍): `struct U { int x; };` / `struct U { int x; } u;` /
+`struct { int x; } u;` / 匿名+具名混用 + `sizeof(struct U)` 四种形态全通过, 并且
+`U u; u.x = 41; return u.x;` 的 dcc 产物与 g++ **同值 41**。
+测试 `stmt_local_named_inline_def_is_parsed_and_only_collides_on_redefinition`
+加了第四条断言钉住「局部类名可用作后续声明的类型」。
+
+**榜首再次下沉**: `genattr.cc` 的 `unknown class type: U` 已经消失, 现在
+23/34 这一面墙只剩一环 —— 前置到 TU 作用域的局部类里
+`char data[sizeof (T)];` 的**依赖边界** (`array bound 'sizeof (T)' is not an integer
+constant expression`)。诚实登记: 按 [local.classes] + [temp.dep.constexpr], 函数模板
+体内的局部类属于**每次实例化**, 而 dcc 的 D43 前置机制把它拉平到 TU 作用域一次成型,
+于是 `T` 悬空。彻底解法是「实例化作用域内的局部类」(#52 剩余的第一步),
+而不是在这里把边界折成一个猜出来的数。套件 2269 passed / 2 既有失败, 零回归。
