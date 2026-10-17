@@ -2840,3 +2840,21 @@ D270 一站的教训, 记下来免得再被误判成回归:
   不命中, 断点就回到候选 1 (实例类的作用域落位与裸名查找错配, 台账 #12/#37)。
 
 套件: 见本次提交说明。
+
+## D274 之后的一次只读诊断 (不改代码, 把 #57 的断点收窄到一条)
+
+对 `genattr.cc` 用**记录的真实 flags** 跑 `DCC_D196_DEBUG`:
+- `[d196-src] is_a_helper members=Template { decl: FreeFn { name: "test", params: [("p", Pointer{ to: Class("U") })], is_static: true, is_inline: true } }`
+  ⇒ rtl.h 这一族的 `test` **确实是成员模板**, D274 的判据方向没有错;
+- `[d196-class] __dcc_template_is_a_helper_p_rtx_expr_list members=Discriminant(12)`
+  ⇒ 实例类也确实被建出来了 (D269 的前缀驱动在真实 TU 里生效)。
+- 但首错变成 `out-of-line member 'test': unknown class 'is_a_helper<cons…'` —— **const 限定的
+  指针实参** (`gcc/rtl.h` 的 `is_a_helper <const gassign *>` 一族)。f1/e1 用的是 `der_s *`
+  (无 const) 能通过, 带 `const` 的书写过不了。
+
+⇒ 断点既不是「成员是不是模板」(已排除), 也不是「实例有没有建」(已排除), 而是**书写实参文本
+经 `written_spec_args` 编码后与使用点/登记键不一致** (cv 位丢在哪一格:
+`Pointer { to_cv, to: Class("const gassign") }` vs `Pointer{ to: Class("gassign") }` +
+const 记在 `to_cv`)。下站第一件事: 打印 `written_spec_args("is_a_helper", "const gassign *")`
+的 `type_key`, 与实例类登记名 `__dcc_template_is_a_helper_p_rtx_insn_list` 一侧的 key 对齐,
+差在哪一格补哪一格 (D170/D268 的同一口径: 两侧必须同一真源, 不许再写第二份编码器)。
