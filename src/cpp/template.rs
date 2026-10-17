@@ -4667,6 +4667,13 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
         CppExpr::Ref(x) => CppExpr::Ref(Box::new(substitute_expr(x, params, args))),
         CppExpr::AddrOf(x) => CppExpr::AddrOf(Box::new(substitute_expr(x, params, args))),
         CppExpr::Delete(x) => CppExpr::Delete(Box::new(substitute_expr(x, params, args))),
+        // D257: 伪析构调用 `dst->~T ()` —— `~` 后那个类型在模板体里就是**形参名**,
+        // 必须与对象操作数一起代入 (`gcc/vec.h:209` 的 `vec_destruct`)。
+        CppExpr::PseudoDtor { obj, ty, is_arrow } => CppExpr::PseudoDtor {
+            obj: Box::new(substitute_expr(obj, params, args)),
+            ty: substitute_type(ty, params, args),
+            is_arrow: *is_arrow,
+        },
         CppExpr::DeleteArr(x) => CppExpr::DeleteArr(Box::new(substitute_expr(x, params, args))),
         CppExpr::Noexcept(x) => CppExpr::Noexcept(Box::new(substitute_expr(x, params, args))),
         CppExpr::Typeid(x) => CppExpr::Typeid(Box::new(substitute_expr(x, params, args))),

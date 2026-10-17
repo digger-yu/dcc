@@ -1060,6 +1060,19 @@ pub enum CppExpr {
     Delete(Box<CppExpr>),
     /// M17.0: `delete[] p` 数组释放
     DeleteArr(Box<CppExpr>),
+    /// D257 [expr.pseudo]: 伪析构调用 `obj.~type-id ()` / `obj->~type-id ()`。
+    ///
+    /// GCC `gcc/vec.h:209` 的 `dst->~T ()` 就是这个形态, `T` 是**依赖**类型、实例化后
+    /// 才代入。它和 `delete` 的区别是本质的: 这里**没有内存释放** ([expr.delete] 不参与),
+    /// 而且当对象类型是标量时整个表达式只是把 `obj` 求职一次、什么都不销毁
+    /// ([expr.pseudo]/5); 只有类类型才真正调用该类的析构函数。
+    PseudoDtor {
+        obj: Box<CppExpr>,
+        /// `~` 之后写的 type-id (`vec_destruct` 里就是形参 `T`)。
+        ty: MangleType,
+        /// `->` (操作数是指针) 还是 `.`。
+        is_arrow: bool,
+    },
     /// M17.0: `noexcept(expr)` 编译期 bool
     Noexcept(Box<CppExpr>),
     BinOp(BinOpKind, Box<CppExpr>, Box<CppExpr>),
@@ -1177,6 +1190,8 @@ impl CppExpr {
             | CppExpr::PtrMemberStar(o, _)
             | CppExpr::Delete(o)
             | CppExpr::DeleteArr(o)
+            // D257: 伪析构调用的操作数照样要参与依赖名/包展开遍历。
+            | CppExpr::PseudoDtor { obj: o, .. }
             | CppExpr::Noexcept(o)
             | CppExpr::Ref(o)
             | CppExpr::AddrOf(o) => vec![o],
@@ -17603,6 +17618,23 @@ impl<'a> CppParser<'a> {
                         self.bump();
                         let m = self.expect_ident()?;
                         e = CppExpr::MemberStar(Box::new(e), m);
+                    } else if matches!(
+                        &self.peek,
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::Tilde,
+                            ..
+                        }))
+                    ) {
+                        // D257 [expr.pseudo]/1: `x.~type-id ()` —— `~` 之后是**类型**而不是名字。
+                        self.bump();
+                        let ty = self.parse_mangle_type()?;
+                        self.expect_c_tok(TokKind::LParen, "(")?;
+                        self.expect_c_tok(TokKind::RParen, ")")?;
+                        e = CppExpr::PseudoDtor {
+                            obj: Box::new(e),
+                            ty,
+                            is_arrow: false,
+                        };
                     } else {
                         let m = self.expect_ident()?;
                         e = CppExpr::Member(Box::new(e), m);
@@ -17629,6 +17661,25 @@ impl<'a> CppParser<'a> {
                     self.bump();
                     let m = self.expect_ident()?;
                     e = CppExpr::PtrMemberStar(Box::new(e), m);
+                } else if matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::Tilde,
+                        ..
+                    }))
+                ) {
+                    // D257 [expr.pseudo]/1: `dst->~T ()` (GCC `gcc/vec.h:209` 的
+                    // `vec_destruct`) —— 此前 `~` 撞上 `expect_ident`, 整条语句降级成
+                    // OpaqueStmt, 模板体作废, 调用点只剩 `undeclared identifier`。
+                    self.bump();
+                    let ty = self.parse_mangle_type()?;
+                    self.expect_c_tok(TokKind::LParen, "(")?;
+                    self.expect_c_tok(TokKind::RParen, ")")?;
+                    e = CppExpr::PseudoDtor {
+                        obj: Box::new(e),
+                        ty,
+                        is_arrow: true,
+                    };
                 } else {
                     let m = self.expect_ident()?;
                     e = CppExpr::PtrMember(Box::new(e), m);
@@ -26483,6 +26534,8 @@ pub fn analyze_dependent_names_for_decl(
                 collect_identifiers(obj, ids);
                 ids.push(member);
             },
+            // D257: 伪析构调用 `dst->~T ()` —— 操作数里的名字照算一次使用。
+            CppExpr::PseudoDtor { obj, .. } => collect_identifiers(obj, ids),
             CppExpr::Call(f, args) => {
                 collect_identifiers(f, ids);
                 for arg in args {

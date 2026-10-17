@@ -3464,6 +3464,12 @@ fn collect_template_refs_from_expr(
             }
             collect_template_refs_from_expr(x, done, out);
         },
+        // D257 [expr.pseudo]: `dst->~T ()` 要按 `T` 的析构排版 ⇒ 所命名的类要求完整
+        // (与 `delete` 同一判据); 标量 `T` 走这条臂只是多一个无副作用的引用候选。
+        CppExpr::PseudoDtor { obj, ty, .. } => {
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
+            collect_template_refs_from_expr(obj, done, out);
+        },
         // 模板名用作值 (多是被调名 `f<Args>(...)`): 这是**函数模板**, 由改写端
         // (`r.decl` 的 `fn_call_site`) 负责实例化, 不能推进类引用工作表 —— 否则会撞上
         // `instantiate_class_ref` 的 M52「已知模板名却实例化不出类」硬错误 (实测把
@@ -4472,6 +4478,13 @@ fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExp
         },
         CppExpr::PtrMember(o, s) => {
             CppExpr::PtrMember(Box::new(replace_template_types_in_expr(o, reg)), s.clone())
+        }
+        // D257: `~T ()` 里 `T` 写在**类型位**上, 与 `PlacementNew` 同一判据;
+        // 漏掉这条臂会把裸形参名 `T` 带进实例体, 语义层只能报一句假错。
+        CppExpr::PseudoDtor { obj, ty, is_arrow } => CppExpr::PseudoDtor {
+            obj: Box::new(replace_template_types_in_expr(obj, reg)),
+            ty: replace_template_type(&ty.clone(), reg),
+            is_arrow: *is_arrow,
         },
         CppExpr::TypedInitList { ty, elems } => CppExpr::TypedInitList {
             ty: replace_template_type(ty, reg),
