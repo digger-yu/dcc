@@ -2685,3 +2685,23 @@ D270 一站的教训, 记下来免得再被误判成回归:
 ⇒ 本站之后的判据一律以 `--release` 那份为准; 任何在 debug profile 上做的「回归检查」
 必须先立 debug 基线, 否则会把 10 条既有失败当成新伤 (本站就差点为此把一个未被证明有害
 的改动直接判死)。
+
+## #54 定位 (本站实测到确定复现, 未修)
+
+`gengtype-parse` 首错 `undeclared identifier: is_gty` 源自 `gcc/gengtype-parse.cc:916` 的
+`enum { NO_GTY, GTY_BEFORE_ID, GTY_AFTER_ID } is_gty = NO_GTY;` —— 块作用域「匿名枚举定义
++ 尾随声明符」。此前判据不足 (最小复现全部编得过), 本站把上下文逐一排干, 拿到确定复现
+`/tmp/d271/v3.cpp`: **同一个块里, 尾随声明符的枚举定义之前若有带 `case`/`default` 标签的
+`switch`, 那条声明的变量就不进符号表**; 没有 switch 的同形写法一律正常。
+
+排除项 (HEAD 126c208 的 release 二进制实测, 四个变体同一份 flags):
+- `v1` 前置 typedef 变量 + 枚举前多行注释 → 正常 (rc=2 = `GTY_AFTER_ID`, 与 g++ 同值)
+- `v2` 前置普通 int 变量 + 多次赋值 → 正常 (rc=2)
+- `v4` 前置空 `if` 块 + `for` 循环内再赋值 → 正常
+- `v3` 前置 `switch (k) { case 0: break; default: break; }` → **`undeclared identifier: is_gty`**
+- 整个 TU `DCC_PARSE_TRACE=1 / DCC_PARSE_DEBUG=1` 的恢复计数为 **0**: 解析层没有任何降级
+  发生, 变量是**静默消失**的 (这正是本项目最忌讳的形状, 所以这条优先于新特性)。
+
+⇒ 修法应从「标签语句之后同一块内的声明语句」这条链找: `case`/`default` 的处理与
+`stmt_hoisted_decls` (D43 拉平 + D264 按依赖性分流) 的交界 —— 尾随声明符那条 `GlobalVar`
+必须在 hoist 之后仍然落回**同一块的语句序列**, 而不是随定义一起被搬走或被丢弃。
