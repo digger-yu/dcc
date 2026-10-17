@@ -142,6 +142,14 @@ pub enum AlignSpec {
 #[derive(Debug, Clone)]
 pub struct ClassDecl {
     pub name: String,
+    /// D261 [dcl.attr.alignment]/1-2: **记录级** `alignas (...)`。
+    ///
+    /// 位置在 decl-specifier-seq 里、tag 名之前 (`struct alignas (T) U { … }`,
+    /// `gcc/vec.h:1387`), 语义是「这个**类型**的对齐至少是 X」([dcl.attr.alignment]/2),
+    /// 与字段级 `alignas` (只抬升该字段) 是两条不同的规则: 记录级抬升整个记录的
+    /// 对齐, 进而改变 `sizeof` 与所有同类对象之间的间隔。
+    /// 多条要求取 max, 且只抬升不降级 (与 D256 字段侧同一口径)。
+    pub align: Vec<AlignSpec>,
     /// `class` 或 `struct` (M8: 统一为 struct 在 C 中表达)
     pub is_struct: bool,
     /// M30.2: `union` 聚合 - lower 发射 union 关键字 (成员重叠语义).
@@ -6003,6 +6011,7 @@ impl<'a> CppParser<'a> {
                 self.cur_nttp_names = saved_nttps.clone();
                 let decl = CppDecl::Class(ClassDecl {
                     name: _name,
+                    align: Vec::new(),
                     is_struct,
                     is_union: false,
                     bases,
@@ -6566,6 +6575,7 @@ impl<'a> CppParser<'a> {
                 has_body: false,
                 class: ClassDecl {
                     name: primary_name,
+                    align: Vec::new(),
                     is_struct: is_aggr && !is_class_kw,
                     is_union: false,
                     bases: Vec::new(),
@@ -6644,6 +6654,7 @@ impl<'a> CppParser<'a> {
             has_body: true,
             class: ClassDecl {
                 name: primary_name,
+                align: Vec::new(),
                 is_struct: is_aggr && !is_class_kw,
                 is_union: false,
                 bases,
@@ -7372,6 +7383,9 @@ impl<'a> CppParser<'a> {
         }
         Ok(CppDecl::Class(ClassDecl {
             name,
+            // D261: `class` 头目前没有解析记录级 `alignas` 的位置 (写下
+            // `class alignas (X) Y {}` 会在 `expect_ident` 处**响错**, 不是静默丢弃)。
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             bases,
@@ -7448,6 +7462,11 @@ impl<'a> CppParser<'a> {
     ) -> Result<(CppDecl, Option<String>, Option<String>), CppParseError> {
         // 'struct'/'union' already peeked
         self.bump();
+        // D261 [dcl.attr.alignment]/1: **记录级** `alignas (...)` 写在 tag 关键字与
+        // tag 名之间的 decl-specifier 位置 (`struct alignas (T) U { … }`,
+        // `gcc/vec.h:1387`)。它在类型上, 抬升的是**整个记录**的对齐, 与字段级
+        // `alignas` (D256) 是两条规则。
+        let record_align = self.parse_align_specifiers()?;
         // M30.2: tag 名可选 (`union { ... } temp;` 匿名定义实例成员)
         let name = if matches!(
             &self.peek,
@@ -7567,20 +7586,31 @@ impl<'a> CppParser<'a> {
         match (name, inst) {
             // 匿名定义 + 实例: AnonAggr 一体发射 (实例名保留, 成员
             // 字段引用 `h->temp.i` 在 C 中合法).
-            (None, Some(inst)) => Ok((
-                CppDecl::AnonAggr {
-                    is_union,
-                    members,
-                    name: inst,
-                },
-                None,
-                None,
-            )),
+            (None, Some(inst)) => {
+                // D261: `CppDecl::AnonAggr` 这一形态还没有承载记录对齐的位置。宁可
+                // 响错, 也不能把 `alignas` 吃掉后按自然对齐排版 (静默错布局)。
+                if !record_align.is_empty() {
+                    return Err(CppParseError::Unsupported(
+                        "alignas on an anonymous aggregate with an instance declarator",
+                        self.span(),
+                    ));
+                }
+                Ok((
+                    CppDecl::AnonAggr {
+                        is_union,
+                        members,
+                        name: inst,
+                    },
+                    None,
+                    None,
+                ))
+            }
             // 带 tag 定义: 尾随实例声明符 (`struct X {...} v;`) 交给调用方
             // (成员位需要据此额外发一个成员变量), 顶层位则忽略 —— 第三返回值。
             (Some(n), inst_opt) => Ok((
                 CppDecl::Class(ClassDecl {
                     name: n.clone(),
+                    align: record_align.clone(),
                     is_struct: true,
                     is_union,
                     bases,
@@ -7594,6 +7624,7 @@ impl<'a> CppParser<'a> {
             (None, None) => Ok((
                 CppDecl::Class(ClassDecl {
                     name: anon_name,
+                    align: record_align,
                     is_struct: true,
                     is_union,
                     bases,
@@ -19133,6 +19164,15 @@ impl<'a> CppParser<'a> {
     /// for-range-declaration 那个语法位置为真 (见
     /// [`Self::is_for_range_declaration_start`])。其余调用点传 `false`, 行为逐字不变。
     fn is_local_var_decl_start_impl(&mut self, colon_after_name: bool) -> bool {
+        // D261 [class]/1: 语句位置上的 `struct U { … };` / `struct alignas (T) U { … }`
+        // 没有歧义 —— tag 关键字开头在词法上**不可能**是表达式。原判据把 `{` 当作
+        // 「花括号初始化符」处理, 并要求前面的名字是**已知类型名**
+        // (`first_is_known_type`), 于是一个全新的 tag 名判成「不是声明」→ 整条语句
+        // 连同下一条一起降级 OpaqueStmt (GCC `vec.h:1387` 的 `embedded_size` 体即此)。
+        // 判据与解析端共用同一个 [`Self::at_local_inline_aggr_def`], 不写第二份形状。
+        if self.at_local_inline_aggr_def() {
+            return true;
+        }
         let mut i = 0;
         // 第一个类型说明符是否是内置类型关键字 (决定能否跟数组声明符)
         let mut first_is_builtin = false;
@@ -20154,13 +20194,32 @@ impl<'a> CppParser<'a> {
                 })) if matches!(text.as_str(), "struct" | "union" | "enum")
             );
         is_tag_kw
-            && matches!(
-                self.peek_token_at(1),
-                Some(CppTok::C(Tok {
-                    kind: TokKind::LBrace,
-                    ..
-                }))
-            )
+            && {
+                // D261 [class]/1 + [dcl.attr.alignment]/1: tag 关键字与 `{` 之间可以
+                // 有记录级 `alignas (...)` 与 tag 名 (`struct alignas (T) U { … }`,
+                // `gcc/vec.h:1387`; `struct U { … };`, mem-stats.h 的
+                // `embedded_size` 体)。原判据要求二者**紧邻**, 于是这两种写法整条
+                // 语句降级 OpaqueStmt, 还把后面的语句一起吞掉。
+                let mut k = 1;
+                while matches!(self.peek_token_at(k), Some(CppTok::Kw(CppKw::Alignas, _))) {
+                    k += 1; // `alignas` + `(args)` 三个 token
+                    if matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::LParen, .. }))) {
+                        k += 1;
+                        while k < 64 && !matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::RParen, .. })) | None) {
+                            k += 1;
+                        }
+                        k += 1;
+                    }
+                }
+                match self.peek_token_at(k) {
+                    Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
+                    Some(CppTok::C(Tok { kind: TokKind::Ident, .. })) => matches!(
+                        self.peek_token_at(k + 1),
+                        Some(CppTok::C(Tok { kind: TokKind::LBrace, .. }))
+                    ),
+                    _ => false,
+                }
+            }
     }
 
     /// D43: 解析**语句作用域**内联定义的本体, 把登记所需的 [`CppDecl`] 存进
@@ -20389,7 +20448,24 @@ impl<'a> CppParser<'a> {
             // 这里先把定义本体交给 [`Self::parse_local_inline_aggr_def`] (登记前置 +
             // 拿到类型名), 下面的声明符尾流 (多 declarator / 数组 / 初值) 与平时
             // 逐字同路 —— 与 D32 全局侧同一个入口先后的拆解。
-            self.parse_local_inline_aggr_def()?
+            let ty = self.parse_local_inline_aggr_def()?;
+            // D261 [class]/1 + [dcl.dcls]/1: 定义后面**直接是 `;`** —— 这是一条
+            // init-declarator-list 为空的声明 (`struct U { … };`), 它只引入类型名,
+            // 不引入对象。定义本体已经由 `parse_local_inline_aggr_def` 前置进
+            // `stmt_hoisted_decls` 交给 sema 登记, 所以本条语句在 HIR 里没有产物。
+            // 此前这一形态直接落进声明符解析 (期望一个标识符) 而失败, 整条声明连同
+            // 下一条一起降级 OpaqueStmt —— GCC `vec.h:1387` 的 `embedded_size` 即此。
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Semi,
+                    ..
+                }))
+            ) {
+                self.bump();
+                return Ok(CppStmt::Decl(CppDecl::Empty));
+            }
+            ty
         } else if self.is_qualified_type_start() {
             // 解析限定名为 class 类型，存为 (last segment, qualified path)
             let parts = self.parse_qualified_name()?;

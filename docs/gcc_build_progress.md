@@ -2243,3 +2243,34 @@ legacy C 文本路径 (`typedef_aliases` 表) 一并接上。语句表达式块�
 —— D256 刻意未覆盖的**记录级/嵌套类** alignas 位置 (#51)。
 新增 `block_scope_typedef_names_the_alias_target` (别名 + 多 declarator + 非法初始化式
 必须响错)。套件 2269 passed / 2 既有失败, 零回归。
+
+## D261a (2026-10-17): 记录级 `alignas` 进了 AST, 布局还没吃它 —— 因此**响错**而不是排版
+
+23/34 generator TU 如今钉在同一句话上:
+`alignas argument of member 'm_vecpfx' is not a complete type: unknown class type: U`。
+链条是 `vec.h:1387-1388`: `embedded_size` 体里的局部类 `struct alignas (T) U { char data[sizeof (T)]; };`
++ `typedef vec<U, A, vl_embed> vec_embedded;`。D260 让那条 typedef 真的被解析之后,
+`vec<U, …>` 才第一次进入实例化工作表, 于是 `vec.h:655` 的 `alignas (T)` 代入成 `U` 时
+暴露出 `U` **从未被登记**。实测四个形态 (函数体内):
+
+| 写法 | 结果 |
+|---|---|
+| `struct { int x; } u;` | 通过 (D43 支持的匿名 + 实例) |
+| `struct U { int x; };` | OpaqueStmt, 降级从 `struct` **之后**开始 |
+| `struct U { int x; } u;` | OpaqueStmt (同上) |
+| `struct alignas (8) U { int x; };` | OpaqueStmt (同上) |
+
+本站先落**能自洽的一层**: 记录级 `alignas` 在类头 (`struct alignas (T) U`) 被解析,
+存进新的 `ClassDecl.align`, 与字段级 (D256) 同一套 `AlignSpec`; 匿名带实例的聚合体与
+`class` 头这两个尚未建模的位置一律**响错** (`sema`: "record-level alignas ... is parsed
+but not yet modeled in layout"), 因为按自然对齐排版是一条会一路带到链接期之后的
+静默错布局。`sizeof (T)` 作依赖边界 (a3) 现在也浮出水面, 那是 #52 的下一层。
+
+**不掩盖**: 具名块作用域类定义 (`struct U { … };`) 仍然降级 OpaqueStmt —— 语句判据
+(`is_local_var_decl_start` / `at_local_inline_aggr_def`) 已放宽到 `tag [alignas] 名 {`,
+空 init-declarator-list 也接了 `CppStmt::Decl(CppDecl::Empty)`, 但解析仍从 `struct`
+之后被容错吞掉, 说明失败点在 `parse_local_inline_aggr_def` 之前的分派里 (它的三道守卫
+是为**匿名**定义设计的, 具名形态没有走过)。这条留作 #52 的第一步, 23/34 的墙要等它 +
+依赖 `sizeof` 边界 + 布局消费记录对齐三件都落地才会松开。
+
+套件 2269 passed / 2 既有失败, 零回归。

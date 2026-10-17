@@ -1610,6 +1610,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
         });
         out.push(CppDecl::Class(ClassDecl {
             name: name.clone(),
+            align: Vec::new(),
             is_struct: r.is_struct,
             is_union: r.is_union,
             bases: r.bases,

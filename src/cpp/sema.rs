@@ -7971,6 +7971,12 @@ impl Sema {
                 self.check_static_assert(condition, message)?;
                 Ok(self.add_stmt(HirStmtKind::Compound(vec![])))
             },
+            // D261 [class]/1 + [dcl.dcls]/1: `struct U { … };` 这样 init-declarator-list
+            // 为空的声明语句**只引入类型名**, 不引入对象 —— 定义本体由 parser 前置到
+            // 顶层声明容器 (`stmt_hoisted_decls`, 与 D43 同一条登记顺序要求), 语义在
+            // 那里完成。本条语句自身在 HIR 里没有产物, 与 `static_assert` / 块作用域
+            // `extern` 共用「空 Compound = 不产出代码」这一出口。
+            CppStmt::Decl(CppDecl::Empty) => Ok(self.add_stmt(HirStmtKind::Compound(vec![]))),
             CppStmt::Decl(_d) => Err("nested declaration statement not yet supported".into()),
             // 带上原文: OpaqueStmt 是 parser 容错降级得到的占位语句,
             // 只报枚举判别值 (Discriminant(24)) 无法定位被丢掉的到底是哪条语句。
@@ -10721,6 +10727,17 @@ impl Sema {
                     self.class_infos.push(ClassInfo::default());
                 }
                 self.class_infos[class_id.0].is_union = class_decl.is_union;
+                // D261 [dcl.attr.alignment]/2: 记录级 `alignas` 已经解析进
+                // `ClassDecl.align` (`struct alignas (T) U { … }`), 但布局层还没有
+                // 消费它的位置 (#51: 要接进 `ClassAbi.align`, 它决定 `sizeof` 与同类
+                // 对象之间的间隔)。这里**响错**, 绝不默默退回自然对齐 —— 那是一条
+                // 静默错布局, 会一路带到链接期之后。
+                if !class_decl.align.is_empty() {
+                    return Err(format!(
+                        "record-level alignas on '{}' is parsed but not yet modeled in layout",
+                        class_decl.name
+                    ));
+                }
 
                 // 进入类作用域处理成员
                 let old_class = self.current_class;
@@ -11031,6 +11048,7 @@ impl Sema {
                 let class_name = format!("__dcc_anon_aggr_{}", name);
                 let class = crate::cpp::parser::ClassDecl {
                     name: class_name.clone(),
+                    align: Vec::new(),
                     // parser 对 struct/union 都置 is_struct, 由 is_union 区分
                     // 联合语义 (与 `parse_aggr_decl_impl` 同一约定)。
                     is_struct: true,
@@ -12092,6 +12110,7 @@ impl Sema {
                 let class_name = format!("__dcc_anon_aggr_{}", name);
                 let class = crate::cpp::parser::ClassDecl {
                     name: class_name.clone(),
+                    align: Vec::new(),
                     // parser 对 struct/union 都置 is_struct, 由 is_union 区分联合语义。
                     is_struct: true,
                     is_union: *is_union,
@@ -14105,6 +14124,7 @@ struct W { int v; W() { v = 1; } };
         let mut sema = Sema::new();
         let nested = CppDecl::Class(ClassDecl {
             name: "velt".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: Vec::new(),
@@ -14113,6 +14133,7 @@ struct W { int v; W() { v = 1; } };
         });
         let outer = CppDecl::Class(ClassDecl {
             name: "mkdeps".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: Vec::new(),
@@ -14773,6 +14794,7 @@ enum EC : u64 { C0, C1 };
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Counter".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -14781,13 +14803,13 @@ enum EC : u64 { C0, C1 };
                 CppDecl::MemberVar {
                     ty: MangleType::Int,
                     name: "value".into(),
+                    align: Vec::new(),
                     is_mutable: false,
                     is_volatile: false,
                     is_const: false,
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    align: Vec::new(),
                     },
                 CppDecl::MemberFn {
                     is_inline: false,
@@ -14835,6 +14857,7 @@ enum EC : u64 { C0, C1 };
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Foo".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -14885,6 +14908,7 @@ enum EC : u64 { C0, C1 };
     fn d74_synthetic_instance_returning_later_class() -> Vec<CppDecl> {
         let inst = CppDecl::Class(ClassDecl {
             name: "__dcc_template_vec_velt".into(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             member_access: vec![],
@@ -14912,6 +14936,7 @@ enum EC : u64 { C0, C1 };
         // `velt` 定义排在实例之后 —— 体延迟遍构建时它才已完整。
         let arg = CppDecl::Class(ClassDecl {
             name: "velt".into(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             member_access: vec![],
@@ -14919,13 +14944,13 @@ enum EC : u64 { C0, C1 };
             members: vec![CppDecl::MemberVar {
                 ty: MangleType::Int,
                 name: "n".into(),
+                align: Vec::new(),
                 is_mutable: false,
                 is_volatile: false,
                 is_const: false,
                 is_static: false,
                 init: None,
                 bit_width: None,
-                align: Vec::new(),
             }],
         });
         vec![inst, arg]
@@ -14964,6 +14989,7 @@ enum EC : u64 { C0, C1 };
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Plain".into(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             member_access: vec![],
@@ -15332,6 +15358,7 @@ enum EC : u64 { C0, C1 };
         let decls = vec![
             CppDecl::Class(ClassDecl {
                 name: "Base".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -15340,13 +15367,13 @@ enum EC : u64 { C0, C1 };
                     CppDecl::MemberVar {
                         ty: MangleType::Int,
                         name: "b".into(),
+                        align: Vec::new(),
                         is_mutable: false,
                         is_volatile: false,
                         is_const: false,
                         is_static: false,
                         init: None,
                         bit_width: None,
-                        align: Vec::new(),
                         },
                     CppDecl::Ctor {
                         is_inline: false,
@@ -15365,6 +15392,7 @@ enum EC : u64 { C0, C1 };
             }),
             CppDecl::Class(ClassDecl {
                 name: "Derived".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -15445,6 +15473,7 @@ enum EC : u64 { C0, C1 };
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Foo".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -15453,13 +15482,13 @@ enum EC : u64 { C0, C1 };
                 CppDecl::MemberVar {
                     ty: MangleType::Int,
                     name: "x".into(),
+                    align: Vec::new(),
                     is_mutable: false,
                     is_volatile: false,
                     is_const: false,
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    align: Vec::new(),
                     },
                 CppDecl::Ctor {
                     is_inline: false,
@@ -15576,6 +15605,7 @@ enum EC : u64 { C0, C1 };
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Foo".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -15687,6 +15717,7 @@ enum EC : u64 { C0, C1 };
         let decls = vec![
             CppDecl::Class(ClassDecl {
                 name: "Base".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![("b".into(), crate::cpp::parser::Access::Public)],
@@ -15694,17 +15725,18 @@ enum EC : u64 { C0, C1 };
                 members: vec![CppDecl::MemberVar {
                     ty: MangleType::Int,
                     name: "b".into(),
+                    align: Vec::new(),
                     is_mutable: false,
                     is_volatile: false,
                     is_const: false,
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    align: Vec::new(),
                 }],
             }),
             CppDecl::Class(ClassDecl {
                 name: "Derived".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![("get_b".into(), crate::cpp::parser::Access::Public)],
@@ -15772,6 +15804,7 @@ enum EC : u64 { C0, C1 };
         let decls = vec![
             CppDecl::Class(ClassDecl {
                 name: "Base".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -15779,17 +15812,18 @@ enum EC : u64 { C0, C1 };
                 members: vec![CppDecl::MemberVar {
                     ty: MangleType::Int,
                     name: "x".into(),
+                    align: Vec::new(),
                     is_mutable: false,
                     is_volatile: false,
                     is_const: false,
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    align: Vec::new(),
                 }],
             }),
             CppDecl::Class(ClassDecl {
                 name: "Derived".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -16515,6 +16549,7 @@ public:
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Poly".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -16580,6 +16615,7 @@ public:
         let mut sema = Sema::new();
         let decls = vec![CppDecl::Class(ClassDecl {
             name: "Poly".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -16662,6 +16698,7 @@ public:
         let decls = vec![
             CppDecl::Class(ClassDecl {
                 name: "VB".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -16688,6 +16725,7 @@ public:
             }),
             CppDecl::Class(ClassDecl {
                 name: "VD".into(),
+                align: Vec::new(),
                 is_struct: false,
                 is_union: false,
                 member_access: vec![],
@@ -16745,6 +16783,7 @@ public:
         let mut sema = Sema::new();
         let poly = CppDecl::Class(ClassDecl {
             name: "Poly".into(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             member_access: vec![],
@@ -16771,6 +16810,7 @@ public:
         });
         let plain = CppDecl::Class(ClassDecl {
             name: "Plain".into(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             member_access: vec![],
@@ -16778,13 +16818,13 @@ public:
             members: vec![CppDecl::MemberVar {
                 ty: MangleType::Int,
                 name: "x".into(),
+                align: Vec::new(),
                 is_mutable: false,
                 is_volatile: false,
                 is_const: false,
                 is_static: false,
                 init: None,
                 bit_width: None,
-                align: Vec::new(),
             }],
         });
         let fn_of = |name: &str, param: Option<(&str, MangleType)>, e: CppExpr| CppDecl::FreeFn {

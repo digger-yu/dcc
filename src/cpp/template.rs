@@ -5091,6 +5091,7 @@ pub fn substitute_decl(
                 .collect();
             CppDecl::Class(ClassDecl {
                 name: new_name,
+                align: Vec::new(),
                 is_struct: c.is_struct,
                 is_union: c.is_union,
                 bases: substitute_base_specs(&c.bases, &mem_params, &mem_args),
@@ -5721,6 +5722,7 @@ mod tests {
         // template <class T> struct Box { T payload; Box(T v) : payload(v) {} };
         let inner = CppDecl::Class(ClassDecl {
             name: "Box".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -5729,13 +5731,13 @@ mod tests {
                 CppDecl::MemberVar {
                     ty: MangleType::Class("T".to_string()),
                     name: "payload".to_string(),
+                    align: Vec::new(),
                     is_mutable: false,
                     is_volatile: false,
                     is_const: false,
                     is_static: false,
                     init: None,
                     bit_width: None,
-                    align: Vec::new(),
                     },
                 CppDecl::Ctor {
                     is_inline: false,
@@ -5931,6 +5933,7 @@ mod tests {
             patterns: None,
             decl: CppDecl::Class(ClassDecl {
                 name: "Foo".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
@@ -5958,6 +5961,7 @@ mod tests {
             patterns: None,
             decl: CppDecl::Class(ClassDecl {
                 name: "traits".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
@@ -6017,6 +6021,7 @@ mod tests {
         ];
         let primary = CppDecl::Class(ClassDecl {
             name: "vec".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6090,6 +6095,7 @@ mod tests {
             &None,
             &CppDecl::Class(ClassDecl {
                 name: "S".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
@@ -6106,6 +6112,7 @@ mod tests {
             &None,
             &CppDecl::Class(ClassDecl {
                 name: "tr".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
@@ -6116,6 +6123,7 @@ mod tests {
         // template <bool B, bool D> struct tr< S<B,D> > { static const int v = 7; };
         let spec = CppDecl::Class(ClassDecl {
             name: "tr".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6211,6 +6219,7 @@ mod tests {
             &None,
             &CppDecl::Class(ClassDecl {
                 name: "U".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
@@ -6252,6 +6261,7 @@ mod tests {
         ];
         let primary = CppDecl::Class(ClassDecl {
             name: "Pack".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6587,6 +6597,7 @@ mod g14_tests {
         // Create a simple template class
         let inner = CppDecl::Class(ClassDecl {
             name: "Box".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6594,13 +6605,13 @@ mod g14_tests {
             members: vec![CppDecl::MemberVar {
                 ty: MangleType::Class("T".to_string()),
                 name: "payload".to_string(),
+                align: Vec::new(),
                 is_mutable: false,
                 is_volatile: false,
                 is_const: false,
                 is_static: false,
                 init: None,
                 bit_width: None,
-                align: Vec::new(),
             }],
         });
 
@@ -6707,6 +6718,7 @@ mod g14_tests {
     fn d115_mp_source() -> CppDecl {
         let he = CppDecl::Class(ClassDecl {
             name: "he".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6740,6 +6752,7 @@ mod g14_tests {
         });
         CppDecl::Class(ClassDecl {
             name: "mp".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6914,6 +6927,7 @@ mod g14_tests {
         // `hash_map::iterator::reference_pair` 形状)。
         let pair = CppDecl::Class(ClassDecl {
             name: "reference_pair".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -6925,6 +6939,7 @@ mod g14_tests {
         });
         let it = CppDecl::Class(ClassDecl {
             name: "iterator".to_string(),
+            align: Vec::new(),
             is_struct: false,
             is_union: false,
             bases: vec![],
@@ -6933,6 +6948,7 @@ mod g14_tests {
         });
         let outer = CppDecl::Class(ClassDecl {
             name: "box".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -7020,6 +7036,7 @@ mod g14_tests {
     fn d115_nested_stub(name: &str) -> CppDecl {
         CppDecl::Class(ClassDecl {
             name: name.to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -7034,6 +7051,7 @@ mod g14_tests {
         // 且后一条绑定不得踩到前一条 (体内旧名 / 访问表键都要按位对应)。
         let src = CppDecl::Class(ClassDecl {
             name: "mp".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -7088,6 +7106,7 @@ mod g14_tests {
         // Simulate nested type pattern: _Iterator::difference_type
         let inner = CppDecl::Class(ClassDecl {
             name: "reverse_iterator".to_string(),
+            align: Vec::new(),
             is_struct: true,
             is_union: false,
             bases: vec![],
@@ -7317,6 +7336,7 @@ fn substitute_template_refs_in_decl(
 
             CppDecl::Class(ClassDecl {
                 name: c.name.clone(),
+                align: Vec::new(),
                 is_struct: c.is_struct,
                 is_union: c.is_union,
                 bases: c.bases.clone(),
@@ -7507,6 +7527,7 @@ mod m51_tests {
             &None,
             &CppDecl::Class(ClassDecl {
                 name: "pick".to_string(),
+                align: Vec::new(),
                 is_struct: true,
                 is_union: false,
                 bases: vec![],
