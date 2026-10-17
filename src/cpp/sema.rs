@@ -7977,7 +7977,25 @@ impl Sema {
             // 那里完成。本条语句自身在 HIR 里没有产物, 与 `static_assert` / 块作用域
             // `extern` 共用「空 Compound = 不产出代码」这一出口。
             CppStmt::Decl(CppDecl::Empty) => Ok(self.add_stmt(HirStmtKind::Compound(vec![]))),
-            CppStmt::Decl(_d) => Err("nested declaration statement not yet supported".into()),
+            // D264 [local.classes] + [temp.inst]: 块作用域的**类/枚举定义**只可能来自
+            // 模板体 (parser 不再把模板体里的定义拉平到 TU 作用域)。走到这里 = 那个体
+            // 被当作普通函数构建了, 也就是实例化路径还没有按实参重造这个局部类。
+            // 必须点名: 它的成员 (`char data[sizeof (T)];`) 与 `alignas (T)` 都依赖实参,
+            // 按主模板的拼写登记成一个 TU 类就是把尺寸排版错而不吭声。
+            CppStmt::Decl(d) => {
+                let intro = match d {
+                    CppDecl::Class(c) => Some(format!("class '{}'", c.name)),
+                    CppDecl::Enum { name, .. } => Some(format!("enum '{name}'")),
+                    _ => None,
+                };
+                match intro {
+                    Some(s) => Err(format!(
+                        "a block-scope definition ({s}) reached statement building: it belongs to \
+                         each instantiation of its template body and is not re-created there yet"
+                    )),
+                    None => Err("nested declaration statement not yet supported".into()),
+                }
+            },
             // 带上原文: OpaqueStmt 是 parser 容错降级得到的占位语句,
             // 只报枚举判别值 (Discriminant(24)) 无法定位被丢掉的到底是哪条语句。
             other => Err(format!("unsupported statement kind: {other:?}")),

@@ -4364,6 +4364,101 @@ fn bind_pack(
     }
 }
 
+// ===== D264: 「这个名字出现在哪里」的唯一走查器 =====
+
+/// 类型 (含 `ArrayDyn` 的**依赖边界表达式**) 里出现的名字是否命中 `names`。
+///
+/// 存在的理由: D264 有两处要问同一个问题 —— parser 要判断「体内这个类定义是否
+/// 依赖包围它的模板形参」(不依赖就照旧拉平到 TU 作用域), native 要判断「这个实例化
+/// 请求的实参是否提到了体内那个块作用域类型名」。两处各写一份遍历必然漂移,
+/// 于是这里是一份唯一真源。
+pub fn type_mentions_name(t: &MangleType, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let hit = |n: &str| names.iter().any(|x| x == n);
+    match t {
+        MangleType::Class(n) => hit(n),
+        MangleType::Pointer { to, .. } | MangleType::Reference { to, .. } => {
+            type_mentions_name(to, names)
+        },
+        MangleType::Array(t, _) => type_mentions_name(t, names),
+        // 依赖既可能在元素类型上 (`U *p`), 也可能**只在边界表达式里**
+        // (`char data[sizeof (U)];` —— `gcc/vec.h:1387` 就是这个形状)。
+        MangleType::ArrayDyn(t, sz) => {
+            type_mentions_name(t, names)
+                || sz
+                    .deferred()
+                    .map(|d| expr_mentions_name(&d.expr, names))
+                    .unwrap_or(false)
+        },
+        MangleType::Template { name, args } => {
+            hit(name) || args.iter().any(|a| type_mentions_name(a, names))
+        },
+        MangleType::TplMember { name, args, tail } => {
+            hit(name)
+                || args.iter().any(|a| type_mentions_name(a, names))
+                || tail.iter().any(|l| {
+                    hit(&l.name) || l.args.iter().any(|a| type_mentions_name(a, names))
+                })
+        },
+        MangleType::VariadicPack(p) => p.iter().any(|a| type_mentions_name(a, names)),
+        MangleType::Function { ret, params } => {
+            type_mentions_name(ret, names)
+                || params.iter().any(|a| type_mentions_name(a, names))
+        },
+        MangleType::NtExpr(_, operands) => {
+            operands.iter().any(|a| type_mentions_name(a, names))
+        },
+        _ => false,
+    }
+}
+
+/// **未求值表达式** ([expr.const] 的常量表达式子式) 里出现的类型名 / 标识符。
+///
+/// 覆盖数组边界与 `alignas` 实参可能写出的形态: `sizeof (T)`、`sizeof (T) * N`、
+/// 一元 / 括号 / 转换包装、以及裸名字 (`data[N]` 的 `N`)。
+pub fn expr_mentions_name(e: &crate::cpp::parser::CppExpr, names: &[String]) -> bool {
+    use crate::cpp::parser::{CppExpr, SizeofArg};
+    if names.is_empty() {
+        return false;
+    }
+    let sub = |x: &crate::cpp::parser::CppExpr| expr_mentions_name(x, names);
+    let ty = |t: &MangleType| type_mentions_name(t, names);
+    let word = |n: &str| names.iter().any(|m| m == n);
+    match e {
+        CppExpr::Ident(n) => word(n),
+        CppExpr::Sizeof(SizeofArg::Pack(n)) => word(n),
+        CppExpr::Sizeof(SizeofArg::Type(t)) => ty(t),
+        CppExpr::Sizeof(SizeofArg::Expr(x)) => sub(x),
+        // 类型槽
+        CppExpr::TypeidType(t) | CppExpr::Offsetof { ty: t, .. } => ty(t),
+        CppExpr::Cast(t, x)
+        | CppExpr::StaticCast { ty: t, expr: x }
+        | CppExpr::ConstCast { ty: t, expr: x }
+        | CppExpr::ReinterpretCast { ty: t, expr: x }
+        | CppExpr::DynamicCast { ty: t, expr: x } => ty(t) || sub(x),
+        CppExpr::VaArg { ap, ty: t } => ty(t) || sub(ap),
+        // 表达式槽
+        CppExpr::UnaryOp(_, x)
+        | CppExpr::Ref(x)
+        | CppExpr::AddrOf(x)
+        | CppExpr::Noexcept(x)
+        | CppExpr::Typeid(x)
+        | CppExpr::PackExpansion(x)
+        | CppExpr::Member(x, _)
+        | CppExpr::PtrMember(x, _) => sub(x),
+        CppExpr::BinOp(_, l, r) => sub(l) || sub(r),
+        CppExpr::Ternary { cond, then, els } => sub(cond) || sub(then) || sub(els),
+        CppExpr::Call(callee, args) => sub(callee) || args.iter().any(sub),
+        CppExpr::New(_, args) | CppExpr::Comma(args) | CppExpr::OpCall { args, .. } => {
+            args.iter().any(sub)
+        },
+        CppExpr::MultiIndex(obj, idx) => sub(obj) || idx.iter().any(sub),
+        _ => false,
+    }
+}
+
 // ===== AST 级替换 =====
 
 /// 替换 `new` / `new[]` / placement-`new` 里的类型拼写。

@@ -138,6 +138,64 @@ pub enum AlignSpec {
     Bytes(u64),
 }
 
+/// D264 [local.classes]: 一个**块作用域定义**是否依赖包围它的模板的形参?
+///
+/// 只看**布局输入**: 基类子句 (名字与实参)、每个数据成员的类型 (含 `ArrayDyn` 的
+/// 依赖边界表达式)、成员与记录级的 `alignas` 实参、枚举底层类型。成员函数的体不算 ——
+/// 体内引用的形参不参与这个类本身的排版。
+///
+/// 判据的唯一真源是 [`crate::cpp::template::type_mentions_name`] /
+/// [`crate::cpp::template::expr_mentions_name`]: native 侧「实参提到块作用域类型名就
+/// 不生成实例」问的是同一个问题, 两份遍历必然漂移, 所以共用。
+fn def_depends_on_params(d: &CppDecl, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    use crate::cpp::template::type_mentions_name;
+    match d {
+        CppDecl::Class(c) => {
+            aligns_dependent(&c.align, names)
+                || c.members.iter().any(|m| member_depends(m, names))
+                || c.bases.iter().any(|b| {
+                    names.iter().any(|n| n == &b.name)
+                        || b.template_args
+                            .iter()
+                            .flatten()
+                            .any(|a| type_mentions_name(a, names))
+                })
+        },
+        CppDecl::Enum { underlying, .. } => underlying
+            .as_ref()
+            .map(|t| names.iter().any(|n| t == n))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// [`def_depends_on_params`] 的两条递归支。写成模块级 `fn` 而不是闭包:
+/// 匿名聚合 (`union { … } u;` 那一族) 可以嵌套, 而闭包不能自引用。
+fn aligns_dependent(specs: &[AlignSpec], names: &[String]) -> bool {
+    specs.iter().any(|a| match a {
+        AlignSpec::Type(t) => crate::cpp::template::type_mentions_name(t, names),
+        AlignSpec::Bytes(_) => false,
+    })
+}
+
+fn member_depends(m: &CppDecl, names: &[String]) -> bool {
+    match m {
+        CppDecl::MemberVar { ty, init, align, .. } => {
+            crate::cpp::template::type_mentions_name(ty, names)
+                || aligns_dependent(align, names)
+                || init
+                    .as_ref()
+                    .map(|e| crate::cpp::template::expr_mentions_name(e, names))
+                    .unwrap_or(false)
+        },
+        CppDecl::AnonAggr { members, .. } => members.iter().any(|x| member_depends(x, names)),
+        _ => false,
+    }
+}
+
 /// 类 / 结构体声明
 #[derive(Debug, Clone)]
 pub struct ClassDecl {
@@ -1490,6 +1548,12 @@ pub struct CppParser<'a> {
     /// 只有在某个模板体内时非空, 用于把 `T items[N];` 里属于形参的依赖边界
     /// 编成 `ArrayDim::Sym`; 非模板上下文 (如同名类 static const 作边界) 保持旧的降级行为。
     cur_nttp_names: Vec<String>,
+    /// D264: 当前正在解析的模板的**全部形参名** (含外层嵌套模板累计)。
+    ///
+    /// 与 [`Self::cur_nttp_names`] 的分工: 那边只收非类型形参 (给依赖数组边界用),
+    /// 这里要的是「这个名字是不是包围模板的形参」—— 体内一个块作用域类定义**只有
+    /// 依赖形参时**才必须留在体内 ([local.classes] + [temp.inst])。
+    cur_tpl_param_names: Vec<String>,
     /// D111: `parse_param_list` 每次返回时, 记录**本次**所解析形参表中各形参的
     /// 默认实参表达式 (`= expr`, `Some`= 已解析 / `None`= 无默认或解析失败)。
     /// 递归调用以「外层返回时最后写入」为准, 故外层调用方紧随其
@@ -1617,6 +1681,13 @@ pub struct CppParser<'a> {
     /// 里的 `g` 不是全局 `g`), 而本解析器没有作用域链, 故函数体内一律
     /// **不**使用 [`Self::global_obj_tys`] 折 sizeof 表达式形式。
     fn_body_depth: u32,
+    /// D264 [local.classes] + [temp.inst]: **模板定义语境**的嵌套深度。
+    ///
+    /// >0 表示正在解析一个模板声明 (头后面的那部分): 它的函数体属于**每一个实例化**,
+    /// 体里的块作用域定义 (`struct alignas (T) U { char data[sizeof (T)]; };`) 因变量
+    /// 名字域只在实例化时才有意义, 不得按 D43 拉平到 TU 作用域。判据见
+    /// [`Self::parse_body`] 末尾那段搬迁。
+    template_depth: u32,
     /// D44: GCC 语句表达式 `({...})` 在解析点被拆成「块语句 + 末值表达式」,
     /// 块语句挂在这里等待由外层 [`Self::parse_body`] 排到使用它的那条语句之前
     /// (见 [`Self::parse_stmt_expr`])。非空 ⟺ 本 TU 至少出现过一次 `({...})`,
@@ -1799,6 +1870,7 @@ impl<'a> CppParser<'a> {
             deferred_gt: 0,
             nttp_angle_stop: 0,
             cur_nttp_names: Vec::new(),
+            cur_tpl_param_names: Vec::new(),
             param_default_exprs: Vec::new(),
             decl_fn_param_defaults: Vec::new(),
             typedef_alias: std::collections::HashMap::new(),
@@ -1819,6 +1891,7 @@ impl<'a> CppParser<'a> {
             pending_decl_spec: PendingDeclSpec::default(),
             global_obj_tys: std::collections::HashMap::new(),
             fn_body_depth: 0,
+            template_depth: 0,
             stmt_prelude: Vec::new(),
             block_local_scopes: Vec::new(),
             block_local_serial: 0,
@@ -6059,7 +6132,10 @@ impl<'a> CppParser<'a> {
         }
         // D111: 重置声明符形参默认位快照, 使其只反映本模板 parse_decl_list 内 parse_free_fn 的写入。
         self.decl_fn_param_defaults = Vec::new();
-        let decls = match self.parse_decl_list() {
+        // D264: 头后面的这部分是一个**模板定义** —— 形参名要在场, 体里的块作用域定义
+        // 才知道自己是否依赖它们 (不依赖的定义仍照 D43 拉平到 TU 作用域)。
+        let tpl_param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let decls = match self.in_template_scope(&tpl_param_names, |p| p.parse_decl_list()) {
             Ok(d) => d,
             Err(e) => {
                 self.cur_nttp_names = saved_nttps.clone();
@@ -14971,6 +15047,26 @@ impl<'a> CppParser<'a> {
         }
     }
 
+    /// D264: 在**模板定义语境**里解析 `f` —— 把 [`Self::template_depth`] 与
+    /// [`Self::cur_tpl_param_names`] 一起加/减, 因此闭包里无论走 `?` 还是正常返回,
+    /// 两者都不会泄漏 (泄漏会把后面的**普通函数**体也当成模板体, 那些块作用域定义
+    /// 就会凭空消失 —— 那是静默错值, 必须结构上排除)。
+    fn in_template_scope<T>(
+        &mut self,
+        param_names: &[String],
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved_params = std::mem::take(&mut self.cur_tpl_param_names);
+        let mut active = saved_params.clone();
+        active.extend(param_names.iter().cloned());
+        self.cur_tpl_param_names = active;
+        self.template_depth += 1;
+        let r = f(self);
+        self.template_depth -= 1;
+        self.cur_tpl_param_names = saved_params;
+        r
+    }
+
     fn parse_body(&mut self) -> Result<CppBody, CppParseError> {
         if !matches!(
             &self.peek,
@@ -15055,6 +15151,42 @@ impl<'a> CppParser<'a> {
         }
         self.bump();
         self.fn_body_depth -= 1;
+        // D264 [local.classes] + [temp.inst]: **模板体**里的块作用域定义不属于 TU。
+        //
+        // D43 的拉平 (把 `struct {…};` 这类语句作用域定义前置到顶层声明列表) 对普通
+        // 函数是正确的: 那个类确实存在一次, 布局与名字都要在体构建前登记。但模板体
+        // 属于**每一个实例化** —— `gcc/vec.h:1387` 的
+        // ```cpp
+        // template<typename T, typename A> inline size_t
+        // vec<T, A, vl_embed>::embedded_size (unsigned alloc)
+        //   { struct alignas (T) U { char data[sizeof (T)]; }; ... }
+        // ```
+        // 里 `U` 的大小/对齐依赖 `T`, 而拉平之后 `T` 根本不在它的作用域里: 实测
+        // `genattr.cc` 等 23/34 个 generator TU 的首错
+        // `array bound 'sizeof (T)' is not an integer constant expression` 就是这么来的
+        // (`embedded_size` 在本 TU **从未被实例化** —— g++ 在这里连 `U` 都不生成)。
+        //
+        // 出路按**依赖性**分叉:
+        //  - 定义依赖包围模板的某个形参 (`data[sizeof (T)]` / `alignas (T)`) ⇒ 留在
+        //    本体里 (`CppStmt::Decl`, 前置以保证「先定义后使用'), 随 `CppDecl::Template`
+        //    一起被 `filter_template_decls` 挡在语义层之外 —— 这个 TU 没实例化它时,
+        //    它和依赖它的特化一概不存在, 与 g++ 在同一位置的作为一致。
+        //  - 定义不依赖任何形参 ⇒ 照 D43 拉平到 TU 作用域 (布局与实例化无关, 拉平
+        //    等价, 而且这条路径今天就能编译 —— 收窄判据就是为了不把已能编译的代码
+        //    变成新硬错)。
+        // 实例化时按实参重造依赖型局部类那条路尚未实现 (台账 #52): 走到那里会以
+        // `a block-scope definition (class 'U') reached statement building` 硬错,
+        // 绝不静默按主模板拼写排出一个错尺寸。
+        if self.template_depth > 0 && !self.stmt_hoisted_decls.is_empty() {
+            let params = self.cur_tpl_param_names.clone();
+            let hoisted = std::mem::take(&mut self.stmt_hoisted_decls);
+            let (dependent, plain): (Vec<CppDecl>, Vec<CppDecl>) =
+                hoisted.into_iter().partition(|d| def_depends_on_params(d, &params));
+            self.stmt_hoisted_decls.extend(plain);
+            for d in dependent.into_iter().rev() {
+                stmts.insert(0, CppStmt::Decl(d));
+            }
+        }
         // D97: 本体结束, 弹出遮蔽层 (形参与局部都不再参与外层查名)。
         self.value_name_scopes.pop();
         Ok(CppBody {
@@ -15897,7 +16029,7 @@ impl<'a> CppParser<'a> {
             // **单个** declarator, 且不能带初始化式 (初值由 sema 填 `*__begin`)。
             CppStmt::LocalVar { init: None, .. } => Ok(stmt),
             CppStmt::LocalVarList { declarators, .. } if declarators.len() == 1 => Ok(stmt),
-            CppStmt::LocalVarList { declarators, .. } => Err(CppParseError::Unsupported(
+            CppStmt::LocalVarList { declarators: _, .. } => Err(CppParseError::Unsupported(
                 "range-for declaration with more than one declarator",
                 self.span(),
             )),

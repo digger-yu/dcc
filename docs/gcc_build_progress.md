@@ -2336,3 +2336,71 @@ constant expression`)。诚实登记: 按 [local.classes] + [temp.dep.constexpr]
 体内的局部类属于**每次实例化**, 而 dcc 的 D43 前置机制把它拉平到 TU 作用域一次成型,
 于是 `T` 悬空。彻底解法是「实例化作用域内的局部类」(#52 剩余的第一步),
 而不是在这里把边界折成一个猜出来的数。套件 2269 passed / 2 既有失败, 零回归。
+
+## D264 (2026-10-17): 模板体里的块作用域定义属于**实例化**, 不属于 TU 作用域
+
+`[local.classes]` + `[temp.inst]`: 函数模板体里定义的类是**每次实例化各有一份**;
+而 dcc 的 D43 机制把「语句作用域内的内联定义」一律前置到顶层声明容器, 于是
+`gcc/vec.h:1387`
+
+```cpp
+template<typename T, typename A> inline size_t
+vec<T, A, vl_embed>::embedded_size (unsigned alloc)
+  { struct alignas (T) U { char data[sizeof (T)]; }; ... }
+```
+
+里的 `U` 变成一个 **TU 级**类, 它的边界 `sizeof (T)` 与 `alignas (T)` 里的 `T` 不在
+它的作用域里 —— `array bound 'sizeof (T)' is not an integer constant expression`
+就是这条拉平的产物。实测 `embedded_size` 在 `genattr.cc` **从未被实例化** (整个探针
+日志里 0 次出现), 也就是说 g++ 在这里连 `U` 都不生成, 而 dcc 却要给它排版。
+
+改法分三层, 判据只有**一个** (依赖与否):
+
+1. `CppParser::template_depth` + `cur_tpl_param_names` (由 `in_template_scope` 统一
+   加/减, 闭包写法保证 `?` 早退也不泄漏): `parse_body` 结束时, 体内**依赖包围模板
+   形参**的内联定义 (看基类子句、成员类型、成员/记录级 `alignas` 实参、依赖边界
+   表达式、枚举底层类型 —— 即布局输入) 留在体内成为 `CppStmt::Decl`, 于是随
+   `CppDecl::Template` 一起被 `filter_template_decls` 挡在语义层之外; **不依赖形参的
+   定义照 D43 拉平** —— 判据收窄到依赖性, 是为了不把今天已能编译的代码变成新硬错
+   (实测 `template <class T> int f(T*){ struct Loc{int n;}; ... }` 被调用时值仍是 7,
+   与 g++ 相同)。
+2. `TplResolver` 不再从未实例化的体里**物化依赖实例**: `RefSink` 与 `vars` 同进同出
+   地维护 `local_ty_scopes`, 引用收集遇到「实参提到块作用域类型名」就丢弃
+   (`[tpl] skip-body-local …`), 调用点推导那条路用同一份展平名单
+   (`instantiate_class_ref` / `ensure_fn_instance` 各自的 `refs_body_local_type` 闸口)。
+   这一步必须与第 1 层同批落地: 只藏定义不藏引用, 下游会在 `vec<U, va_heap, vl_embed>`
+   的实例里要 `U` 的完整类型。
+3. `Sema::build_stmt` 对 `CppStmt::Decl(Class|Enum)` 给**点名硬错**
+   (`a block-scope definition (class 'Loc') reached statement building: ...`):
+   实例化时按实参重造依赖型局部类那条路尚未实现 (#52/#51 剩下的活), 而按主模板拼写
+   登记成一个定长类就是静默错布局, 这条红线不能踩。
+
+判据实现只有一份: `template::type_mentions_name` / `expr_mentions_name` (含
+`ArrayDyn` 的 `Deferred` 边界表达式 —— `char data[sizeof (T)]` 的依赖只在表达式里,
+不在元素类型上)。parser 的依赖性判断与 native 的引用过滤问的是同一个问题, 因此
+共用一条走查器。
+
+实测: `genattr.cc` 的 `array bound 'sizeof (T)'` **整族消失** —— 34 只 generator TU 的
+首错排行换成了 `unsupported opaque declaration: <typename Descriptor, bool Lazy,`
+**20 只**, 即 `gcc/hash-table.h:372` 的**模板模板形参带默认实参**
+`template <typename Descriptor, bool Lazy = false, template<typename Type> class Allocator = xcallocator>`
+parser 认不下, 整条类声明降级成 Opaque (下一站 D265 的靶子)。
+通过数 `pass.txt` 从 8 变成 7: 少的那只是 `gengtype-parse`
+(`undeclared identifier: is_gty`, 使用点 `gcc/gengtype-parse.cc:916/950`) —— 已用两个
+最小复现 (`enum {…} is_gty = NO_GTY;` 裸函数体 / 同一形状放进 `switch` 的 case 块 +
+紧随其后的 `enum typekind kind = …`) 排除 D264: 两者在 dcc 下都正常且与 g++ 同值, 而
+该 TU 里**没有任何 C++ 模板** (`template_depth` 恒 0, 第 1 层的搬迁不可能触发)。归因
+待 pre-D264 二进制复核, 记在下面这条未决项里。
+测试 `d264_dependent_local_class_belongs_to_instantiations_not_tu_scope` 钉住三条契约。
+套件 **2270 passed / 2 既有失败** (`member_access_on_reference_param_drives_instantiation`、
+`gvn_reuses_prior_add`), 零回归。
+
+**未覆盖 (如实登记)**:
+- 实例化体内的依赖型局部类仍硬错 (第 3 层), 彻底解法是把局部类按实参重造并改名
+  (#52 剩余), 顺带才能消费记录级 `alignas` (#51)。
+- `ArrayBound::Deferred` 依然**不参与**模板替换 (`substitute_type` 的 `ArrayDyn` 臂把
+  `Deferred` 原样带着走), 所以 `auto_vec<T, N>` 里的 `unsigned char m_data[sizeof (T) * N];`
+  (`gcc/vec.h:1699`) 在实例类里仍是悬空 `T` —— 那是同一条依赖的第二个出口, 归 D266。
+- 偏特化**内联类体**那条解析路径 (parse_template_decl 里的 partial-spec 探针) 没有
+  套 `in_template_scope`, 那里的体内依赖型定义仍按旧行为拉平 (实测未挡路, 因为
+  真实 vec.h 的体内定义都在行外定义里)。
