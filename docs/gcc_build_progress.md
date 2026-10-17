@@ -2649,3 +2649,39 @@ bool test (U *p);`, `gcc/gimple.h:964` 起 20+ 处
 - `template <> inline bool is_a_helper<int *>::test<int> (int *gs)` —— 成员名**后面**再挂
   实参表 (`<int>`) 的书写仍解析不过 (parser 的声明符不接 template-id 尾); gimple.h 不带这一形,
   是 [temp.expl.spec]/16 的另一半, 记在 #57 同一站。
+
+### D269 普查补测 (HEAD 126c208, JOBS=3 / CPUQuota=300%)
+
+generator 34 只 TU: **通过 7 / 失败 27**, 与 D268 后持平 —— 首错遮蔽 (#23) 之下通过数
+不是前进指标, 身份才是。榜首**整体下沉一档**, `unsupported opaque declaration: <>` **18 → 0**:
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `out-of-line member 'test': unknown class 'is_a_helper<…>'` (= 台账 #57) |
+| 4  | `member access on non-class type` (被上一条遮蔽, 本站才露出来) |
+| 1  | `undeclared identifier: is_gty` (#54) |
+| 1  | `no matching function for call to 'maybe_ne(t_poly_…)'` |
+| 1  | `'Traits' not found in qualified name` |
+| 2  | `OpaqueStmt(...)` 两条 |
+
+即本站的解析修复**确实吃掉了那 18 枚 Opaque**, 而它们全部转移到「前缀指向主模板派生的
+特化」这一条 —— 也就是说 #57 现在是唯一榜首, 且它后面还排着 is-a 系列的**静态成员调用**
+(`undeclared tpl static access: test`, D270)。顺序: 先 D270 (调用点机制, 与 #57 无关也
+必须存在), 再 #57 (把头建成 AST 事实), 否则 #57 落地后这 18 只 TU 只会换成第三个错。
+
+### 台账注记: `cargo test cpp::` 的 debug 与 release 基线不同 (实测, 不要混用)
+
+D270 一站的教训, 记下来免得再被误判成回归:
+- `cargo test --release cpp::` (HEAD 126c208): **982 passed / 1 failed**
+  (唯一失败 `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`)。
+- 同一份源码 `cargo test cpp::` (debug): **975 passed / 11 failed** —— 多出来的 10 条
+  (`d110_…` / `d168_…` / `d169_…` / `d170_…` / `d232_…` / `d233_…` /
+  `sfinae_drops_candidate_whose_nested_name_is_missing` / `d113_…` /
+  `qualified_alias_template_return_type_is_not_opaque` /
+  `cpp::stdlib::header_parse_tests::header_type_traits_parses`)
+  在**回滚全部改动之后仍然一模一样地失败**, 即它们是 debug 配置自身的既有状态
+  (疑与 debug 下的模板递归深度/栈水位有关, 未查), 不是任何一站引入的回归。
+
+⇒ 本站之后的判据一律以 `--release` 那份为准; 任何在 debug profile 上做的「回归检查」
+必须先立 debug 基线, 否则会把 10 条既有失败当成新伤 (本站就差点为此把一个未被证明有害
+的改动直接判死)。
