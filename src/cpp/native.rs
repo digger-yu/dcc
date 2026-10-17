@@ -459,6 +459,7 @@ fn instantiate_templates_from_decls(
         env: TplEnv::from_decls(decls),
         seen_class: HashSet::new(),
         seen_fn: HashSet::new(),
+        fn_slot: HashMap::new(),
         out: Vec::new(),
         deps: Vec::new(),
         current_out: None,
@@ -1133,6 +1134,10 @@ struct TplResolver<'a> {
     /// 类模板与函数模板 (如 `struct hash<T>` 与 `hash<T>()`) 共用一个集合
     /// 会让后者被静吞掉 → 调用点找不到符号.
     seen_fn: HashSet<String>,
+    /// D255: `fn_inst_key` → 该实例在 `out` 里的下标。`seen_fn` 短路只证明「实例已建」,
+    /// 而落位约束 (cap + 依赖边) 属于**本次请求点** ⇒ 去重时必须能从 key 找回那枚实例。
+    /// (类侧同一事实由 `instantiate_class_ref` 的去重支按名定位承载。)
+    fn_slot: HashMap<String, usize>,
     /// 输出: (实例化点锚点, 实例化点, 实例化声明)
     out: Vec<(usize, InstPoint, CppDecl)>,
     /// M53: `deps[i]` = `out[i]` 这个实例**依赖**的实例下标 (它调用了谁 /
@@ -1619,7 +1624,34 @@ impl<'a> TplResolver<'a> {
         let folded = self.reg.fold_args(args);
         let args = folded.as_slice();
         let key = TemplateRegistry::fn_inst_key(idx, name, args);
-        if !self.seen_fn.insert(key) {
+        if !self.seen_fn.insert(key.clone()) {
+            // D255: 函数侧的去重短路**只该省掉「再实例化一遍」**, 落位约束必须留下。
+            // 此前它整条 `return`, 于是同一实例被第二次请求时 (消费者是另一枚实例,
+            // 或另一个源声明) 既记不到 cap, 也记不到 `deps` 边 —— `emit_order` 完全按
+            // `deps` 排「被依赖者先出」, 同锚点桶内又只看后序, 实测 `genattr.cc`:
+            //   slot#108 `__dcc_tplfn_va_heap_reserve_399_p_char` (首个请求点建的)
+            //   slot#147 `__dcc_tplfn_vec_safe_reserve_416_p_char_va_heap` (体里调用它)
+            // 二者锚点同为 2556, 终序排出 emit#66(调用方) 早于 emit#70(被调方),
+            // 降级即报 `undeclared identifier: __dcc_tplfn_va_heap_reserve_399_p_char`
+            // (generator 23/34 TU 榜首)。类侧同一事实由 D246/D247 承载, 这里是补齐另一半。
+            let hit = self.fn_slot.get(&key).copied();
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!(
+                    "[tpl] fndedup key={} slot={:?} current_out={:?} top={}",
+                    key,
+                    hit,
+                    self.current_out,
+                    self.point.top
+                );
+            }
+            if let Some(slot) = hit {
+                self.caps.push((slot, self.point.top));
+                if let Some(cur) = self.current_out {
+                    if slot != cur && !self.pending.contains(&slot) {
+                        self.pending.push(slot);
+                    }
+                }
+            }
             return;
         }
         let anchor = self.reg.anchor_of(name);
@@ -1675,6 +1707,7 @@ impl<'a> TplResolver<'a> {
             }
             let point = self.inst_point(anchor);
             let out_idx = self.push_out(point.clone(), renamed.clone());
+            self.fn_slot.insert(key, out_idx);
             self.queue.push_back(QueueItem {
                 decl: renamed,
                 out_index: Some(out_idx),
@@ -3492,12 +3525,30 @@ fn collect_template_refs_from_expr(
                     );
                 }
                 if let Some(declared) = out.lookup_var(n) {
-                    // `.` 剥引用, `->` 剥指针; 剩下的目标类型按 `Complete` 收集
-                    // (别名会由 `MangleType::Class` 臂自己穿透)。
-                    let target = match (e, &declared) {
-                        (CppExpr::Member(..), MangleType::Reference { to, .. }) => Some((**to).clone()),
-                        (CppExpr::PtrMember(..), MangleType::Pointer { to, .. }) => Some((**to).clone()),
-                        _ => Some(declared),
+                    // D254: 层的剥离要按 [expr.ref]/4 的**实际**形态来, 不是「一层引用/指针」:
+                    // GCC 全树把向量句柄写成引用套指针 (`vec<T, va_heap, vl_embed> *&v`,
+                    // `gcc/vec.h:304`), 于是 `v->space (n)` 的声明类型是
+                    // `Reference{Pointer{Template<vec>}}`。旧判据只配 `Pointer` 一支,
+                    // 引用套指针时既不剥引用也不剥指针, 收进去的是「引用」本身
+                    // (`Reference` 按 D195 是 `Deferred` 使用点) ⇒ 所指类**从不**被要求完整,
+                    // 既不开实例化也不长度落位边。
+                    // 判据: `.` 先剥尽引用层 ([expr.ref]/4 的 lhs 是 glvalue), 剩下的对象类型
+                    // 按 Complete; `->` 剥尽引用层后再剥**一层指针** (解引用), 所指类按 Complete。
+                    let peel_refs = |mut t: MangleType| -> MangleType {
+                        loop {
+                            match t {
+                                MangleType::Reference { to, .. } => t = *to,
+                                other => break other,
+                            }
+                        }
+                    };
+                    let base = peel_refs(declared.clone());
+                    let target = match e {
+                        CppExpr::PtrMember(..) => match base {
+                            MangleType::Pointer { to, .. } => Some(*to),
+                            _ => Some(declared),
+                        },
+                        _ => Some(base),
                     };
                     if let Some(t) = target {
                         collect_template_refs_from_type(&t, done, out, Need::Complete);
