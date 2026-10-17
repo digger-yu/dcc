@@ -1657,6 +1657,82 @@ generator 探针 (二进制 md5 前缀 32e0a045, JOBS=3, 34 只): 仍 8 通过 /
 (gcc/wide-int.h), 说明「发射序/完整性」这一面已整片让开, 前进到「基类实例根本没被
 创建」那一类 (任务 #38)。
 
+## D240 (2026-10-17 07:12–07:46): 实例的**作用域归属**不得被锚点上收抹掉
+
+D239 之后榜首 24 例 `base class '__dcc_template_int_traits_wide_int_storage' not found`
+(来源 `gcc/wide-int.h:1163` 与 `:1745` 两条显式特化, 后者派生自前者)。手写夹具
+`/tmp/d233/it1.cpp` (无命名空间) 与 `it2.cpp` (单个 `namespace wi` 块) **都过**, 说明触发
+条件不在「特化派生自特化」本身。
+
+真判据来自把 D239 的发射序诊断补全 (① 无基类的实例也要打, ② 基类打印实参
+`name<args>`, ③ 打印**落位作用域链** `top=`/`ns=`), 再用 D238 的「报错必须点名派生类」
+推广到 `not found` 这一支:
+
+```
+emit#0  anchor=394 top=394 ns=[wi@0] __dcc_template_int_traits_wide_int_storage        bases=[]
+emit#8  anchor=394 top=411 ns=[]     __dcc_template_int_traits_trailing_wide_int_storage bases=[int_traits<wide_int_storage>]
+```
+
+基类实例**明明发出了**, 且在派生类之前 —— 但它的链让它沉进 `namespace wi` 体内,
+而派生实例因为 `emit_order` 把锚点从 411 上收到 394 (`p.top != eff[n]`), 按当时的规则
+**整条链作废**、落到顶层。顶层的非限定查找命中不了 `wi` 体内的类 ⇒ `not found`。
+顺序没错、名字没错, 错的是**两个实体的可见作用域被拆开了**。
+
+夹具 `it4.cpp` (= 三条分别重开的 `namespace wi` 块 + 远一点的全局使用点) 精确复现,
+`g++ rc=0` / `dcc` 同一条 24-TU 错误。
+
+真源在 `native.rs::finalize_out` 那条 `if p.top != eff[n] { p.ns.clear() }`。链记录的
+是 [basic.scope.namespace] 的事实 —— **显式特化是它所限定的那个命名空间的成员**,
+与实例落在哪个顶层下标无关; 而「按链下沉是否安全」早已由 `merge_instantiated` 的闸门
+`is_named_namespace_at` **逐段**校验 (落位槽必须是同名命名空间声明, 否则退回顶层落位,
+即清链后的旧行为)。所以清链是**多余的保守**, 它抹掉的正是 C++ 要求保持的东西。
+改成保留链、体内下标与 `top` 同构地按依赖收紧 (`eff_local`, 同桶内靠稳定排序保持
+被依赖者在前)。
+
+判据 (全部实跑):
+
+| 项 | 结果 |
+| --- | --- |
+| `it4.cpp` | `g++ rc=0`; dcc 修前 `base class '…' not found`, 修后 `wrote it4.o` |
+| `it5.cpp` 端到端语义 | g++ 与 dcc 同为 `256 1 7 42 4 0` (继承来的 `precision`、`is_sign_extended`、基类字段 `base_field` 偏移 0、`sizeof` 4) —— 不是「编过了」而是继承真的成立 |
+| 发射序牙齿 | `emit#1 anchor=114 top=115 ns=[wi@0]` ⇒ 夹具里上收确实发生且链被保住 |
+| 单测 | `d240_hoisted_anchor_keeps_the_instance_namespace_chain`; 全量 `2262 passed / 2 failed` (那两条是既有失败, 零回归) |
+| generator 探针 | 榜首 24 → **18**; 6 个 TU 的首墙清掉, 露出下一墙: 3 × `base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete (派生类 '__dcc_template_auto_vec_p_char_n0')` + 2 × `invalid use of incomplete type '…_vl_embed'` (任务 #36)。通过数仍 8/34, 因为降级在首个硬错就停 (任务 #23) |
+
+## 新墙 (2026-10-17 07:46): 同一个特化被**两种书写**实例化成两个实体 (18 TU)
+
+剩下的 18 例首错是
+
+```
+base class '__dcc_template_int_traits_wide_int_storage' not found
+  (派生类 '__dcc_template_wi_int_traits_trailing_wide_int_storage')
+```
+
+发射序里同一条特化有**两个**实例类:
+
+```
+emit#8  ns=[wi@0] __dcc_template_int_traits_trailing_wide_int_storage     bases=[int_traits<wide_int_storage>]
+emit#73 ns=[]     __dcc_template_wi_int_traits_trailing_wide_int_storage  bases=[int_traits<wide_int_storage>]
+```
+
+即命名空间内的书写 `int_traits<…>` (`:1745` 的基类子句) 与命名空间外的书写
+`wi::int_traits<…>` (`:1028` 的限定基类、`:835` 一类的全局引用) 各造了一个实体 ——
+`collect_templates_from_decl` 的文档把这当成设计: 「模板名按源码书写形态登记
+(`std::vector` 与 `vector` 是两个键, 使用点写哪个就查哪个)」, 而 `canonical_name`
+只在**登记名本身带前缀**时才能把短名折上去; 主模板在这里既留下了短名键也留下了
+带前缀键, 于是两键并存。后果有两层, 都是真缺陷:
+
+1. **可见性**: 限定书写造的实体落在顶层 (`ns=[]`, 因为使用点在 `wi` 之外), 它要派的
+   基类实体在 `wi` 体内 —— D240 只能救「链存在但被抹掉」那种, 救不了「链从来就没记」。
+2. **类型同一性** (更危险): 同一特化两个类名 ⇒ 两套 ABI/成员表, 靠不同书写走到的
+   代码互不兼容。这不是报错而是静默错值的温床。
+
+正解是把模板登记改成**命名空间精确** (`namespace wi` 体内的模板一律登记成 `wi::int_traits`),
+让 `canonical_name` 既有的 `[only]` 前缀分支把短名折上去, 实例名与落位作用域都由
+模板的**归属命名空间**决定, 与使用点书写无关。改动跨 `collect_templates_from_decl` /
+`canonical_name` / `key_for` / `instance_class_name`, 且要防「全局 `Foo` 与 `ns::Foo`
+被误判同一个」这种静默错绑 —— 单独一轮做, 顺序不能压缩。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
