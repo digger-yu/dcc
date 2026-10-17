@@ -913,6 +913,38 @@ generator 不会有任何 TU 通过。已记为 task #29 (描述已按这条 A/B
 * 三层墙连续前移, 但 generator 通过数仍是 8/26 —— 每一层都是同一批 25 例的**下一个**首错,
   这是本项目的常态而不是异常; 判据始终是「首错文本可复现地前移 + 复刻用例的运行值对上 g++」。
 
+## 01:00–01:08 实测块 (D220 限定静态成员沿基类链 + 诊断补全, 协调者亲测)
+
+二进制: D219 `a8210d93` → 本块 `5b4813398aefdf47a5afcd62cddf0862` (+诊断改动后重编)。
+回归套件: **2243 passed / 2 failed** (= 00:40 块 2241/2 + 本块 2 条)。
+
+D219 之后首错文本变成 `'includes_p' not found in qualified name`。本块做了两件事:
+
+1. **D220**: 限定名的成员段原先只查该类**自己的**成员表 (`lookup_qualified(scope, name)`),
+   补成「本类为空时走基类链」, 且复用非限定名**已有**的唯一真源 [`Sema::lookup_in_class`]
+   (它已实现「先本类, 再全部基类, 含虚基逐层」), 不另写第二份 BFS/歧义判定。
+   A/B 实测 (`/tmp/t57.cpp`, 无模板的最小式):
+   `target/release/dcc` (只到 D219) 报 `'includes_p' not found`, 加 D220 后编过;
+   `/tmp/t55.cpp`/`t56.cpp` (模板式) 运行 **11 == g++ 11**。
+2. **诊断补全**: 那条错误过去只给成员名, 排查只能整文件二分。现在带
+   **完整限定路径 + 限定符解析到的类别名**。
+
+结果要如实记: generator 探针**没有**因为 D220 前进 —— 25 例仍报同一条, 但新诊断把目标钉死了:
+
+```
+'includes_p' not found in qualified name (完整路径 scalar_int_mode::, 限定符解析为类别名 'scalar_int_mode')
+```
+
+⇒ **不是继承问题**: `machmode.h:448` 的 `static bool includes_p (machine_mode);` 就声明在
+`scalar_int_mode` **自己**的类体里。也就是说 dcc 手里那个 `scalar_int_mode` 的**成员表本身就是缺的**
+(类体注册被某处降级/截断), 而不是查不到基类。下一档因此是「类体成员登记」这一层
+(task #29 描述已按这条改写; `struct GTY(())` 前缀属性与类内 `ALWAYS_INLINE` ctor 是首批嫌疑,
+与 task #9「GNU 属性建模」相连)。
+
+同时记下一条**路线分歧** (不在本档内修, 也不在测试里掩盖): 同一份带模板的源码在
+`hir_of_src` (纯 sema 路线) 上仍报 `'T' not found in qualified name`, 而 driver 路线替换正确
+—— 函数模板实参表在两条路线上代入的节点集不同, 那是 [temp.dep.type] 的第二个落点。
+
 ## Key Fixes Applied
 
 ### Parser Fixes

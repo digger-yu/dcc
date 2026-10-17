@@ -6841,6 +6841,9 @@ impl Sema {
                 // 限定名访问: ns1::ns2::name / Enum::member
                 // 首段向外查找, 后续段在已解析作用域内查找
                 let mut scope = self.global_scope();
+                // D220: 路径最后解析到的**类** (不是它的 scope, 是 ClassId 本身),
+                // 因为基类链查询的入口是 ClassId。见下面的 [class.member.lookup] 臂。
+                let mut final_class: Option<ClassId> = None;
                 for (idx, part) in path.iter().enumerate() {
                     // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
                     let syms = self.lookup_qualifier_segment(scope, part, idx == 0);
@@ -6855,6 +6858,10 @@ impl Sema {
                             match sym.kind {
                                 CxxSymbolKind::Class | CxxSymbolKind::Namespace => {
                                     found_scope = Some(sym.scope);
+                                    // D220: 只有**类**才有基类链; 命名空间没有成员继承可言。
+                                    if matches!(sym.kind, CxxSymbolKind::Class) {
+                                        final_class = Some(ClassId(s.0));
+                                    }
                                     break;
                                 },
                                 // D202 [dcl.typedef]/1 + [basic.lookup.qual]/1: typedef
@@ -6866,6 +6873,8 @@ impl Sema {
                                     if let CxxType::Class(id) = sym.ty.clone() {
                                         if let Some(c) = self.get_symbol(id.as_symbol()) {
                                             found_scope = Some(c.scope);
+                                            // D220: 别名作限定符时基类链属于**被指向的类**。
+                                            final_class = Some(id);
                                             break;
                                         }
                                     }
@@ -6895,8 +6904,40 @@ impl Sema {
                         syms.push(sym);
                     }
                 }
+                // D220 [class.member.lookup]/1-2: 限定静态成员访问必须沿**基类链**继续找。
+                // `lookup_qualified(scope, name)` 只查该类**自己**的成员表, 于是
+                // ```cpp
+                // struct base { static bool includes_p (int); };
+                // struct pod : base { };
+                // template<typename T> bool is_a (int m) { return T::includes_p (m); }
+                // ```
+                // 以 `T = pod` 实例化后报 `'includes_p' not found in qualified name`
+                // (实测 /tmp/t55.cpp, g++ 正常; GCC `machmode.h` 的
+                // `scalar_int_mode : pod_mode<…>` 一系全靠继承拿 `includes_p`,
+                // 这是 D219 之后 25/34 generator TU 的首错)。
+                // 查找算法**复用**既有唯一真源 [`Self::lookup_in_class`] —— 它已经实现
+                // 「先本类, 再全部基类 (含虚基、逐层)」, 与非限定成员名同一套规则;
+                // 不在这里再写一份 BFS/歧义判定, 否则两条链会随时间漂移。
                 if syms.is_empty() {
-                    return Err(format!("'{}' not found in qualified name", name));
+                    if let Some(cid) = final_class {
+                        let (inherited, _ambiguous) = self.lookup_in_class(cid, name);
+                        syms = inherited;
+                    }
+                }
+                if syms.is_empty() {
+                    // 诊断必须带上**整条限定路径**与解析到的类: 只给成员名时, 排查
+                    // 只能靠整文件二分 (实测 generator 的 `includes_p` 就是这样)。
+                    let resolved_class = final_class
+                        .and_then(|cid| self.get_symbol(cid.as_symbol()))
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "<not a class>".to_string());
+                    return Err(format!(
+                        "'{}' not found in qualified name (完整路径 {}{}, 限定符解析为类别名 '{}')",
+                        name,
+                        path.join("::"),
+                        if path.is_empty() { "" } else { "::" },
+                        resolved_class
+                    ));
                 }
                 let sym = syms[0];
                 let sym_info = self
@@ -15573,6 +15614,38 @@ enum EC : u64 { C0, C1 };
         let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
         let mut sema = Sema::new();
         sema.build_hir_from_decls(&decls).map(|_| ())
+    }
+
+    /// D220 ([class.member.lookup]/1-2): **限定**静态成员访问必须沿基类链继续找。
+    ///
+    /// 形状取「无模板」的最小式 (`pod::includes_p(3)`), 因为本条缺陷就在**限定名解析**
+    /// 这一层 —— 实测 A/B: `target/release/dcc` (只到 D219) 在同一份源码上报
+    /// `'includes_p' not found in qualified name`, 加上本修复后通过。
+    /// 语料里的真实触发源是 GCC `machmode.h:375` 的 `T::includes_p (m)`:
+    /// `scalar_int_mode : pod_mode<…>` 一系**只从基类**拿到 `includes_p`
+    /// (那是 D219 之后 25/34 generator TU 的首错)。
+    ///
+    /// 观察 (不在本档内修): 同一份带模板的源码在 `hir_of_src` (纯 sema 路线) 上仍报
+    /// `'T' not found in qualified name`, 而 driver 路线正确 —— 说明**函数模板实参表
+    /// 在两条路线上代入的节点集不同**; 那是 [temp.dep.type] 的第二个落点, 不是基类链
+    /// 这一条。记入进度文档, 不在测试里掩盖它。
+    #[test]
+    fn qualified_static_member_resolves_through_base_chain() {
+        let src = "struct base { static bool includes_p (int m) { return m == 3; } };\n\
+                   struct pod : base { };\n\
+                   int f () { return pod::includes_p (3) ? 1 : 0; }";
+        if let Err(e) = hir_of_src(src) {
+            panic!("限定静态成员必须沿基类链找到 ([class.member.lookup]): {e}");
+        }
+    }
+
+    /// D220 反向护栏 (红线): 基类链里**也没有**这个成员时仍必须硬错 ——
+    /// 新增的回退不许把「查无此成员」静默成 0/空表达式。
+    #[test]
+    fn qualified_static_member_absent_everywhere_is_still_rejected() {
+        let src = "struct base { };\nstruct pod : base { };\nint f () { return pod::no_such (); }";
+        let err = hir_of_src(src).expect_err("基类链里也没有成员时必须报错");
+        assert!(err.contains("not found in qualified name"), "实得: {err}");
     }
 
     /// D217 ([basic.name]/1): 同一个标识符可以同时是一个**类型名**和一个**对象名**。
