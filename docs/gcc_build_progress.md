@@ -1269,6 +1269,49 @@ enum-specifier 把该标识符引入为**类型名** —— 写在类体里它�
   与刚修的注册表是两张表)。次席: `vec_safe_space(…)` 5 例 (GCC 自己 `vec.h` 的
   变参模板调用) 与 `maybe_ne` / `fscanf` 逗号式各 1 例。
 
+## D232 后续 (2026-10-17 03:55–03:58): 新榜首 19 例 = **模板-id 打头的限定类型 id 在 sema 符号表里无处可解**
+
+D232 之后榜首换成 (19/26)
+
+```
+'from_int' not found in qualified name (完整路径 scalar_mode::, 限定符解析为类别名 'scalar_mode')
+```
+
+来源 `gcc/machmode.h:495` 的 `class scalar_mode { typedef mode_traits<scalar_mode>::from_int from_int; … }`
+被 `:604/:608` 以 `return scalar_mode::from_int (mode_inner[mode]);` ([expr.type.conv] 函数式转换) 使用。
+
+用两条**只差一层别名**的 g++ 干净夹具把它钉死 (实测命令与结果):
+
+| 夹具 | 写法 | g++ | dcc |
+| --- | --- | --- | --- |
+| `/tmp/sa/m8a.cpp` | `mode_traits<scalar_mode>::from_int (v)` (直接用模板-id 的类型成员) | 干净 | **通过** (D232 的注册表链解析) |
+| `/tmp/sa/m8b.cpp` | `scalar_mode::from_int (v)` (经类内 typedef 转一手) | 干净 | `not found in qualified name` |
+
+⇒ 断点不在 [expr.type.conv] 的出口, 而在**成员 typedef 的登记**:
+`sema.rs:12063` 的 `CppDecl::Typedef` 臂先 `convert_type(target)`, 失败时**只**对
+`MangleType::Class(t)` 且 `t` 含 `::` 的形态补一个 `CxxType::Dependent(t)` 占位。
+本例的 target 是「模板-id + 成员」形状 (`TplMember` / `Template{..}` + tail), 既过不了
+`convert_type`, 也不属于那条 `Class(t)` 兜底 → **这条成员别名根本没进符号表**, 于是
+`scalar_mode::from_int` 查无此名。
+
+引用侧的链式展开 (`sema.rs:4560-4578`) 本身是能吃的: 它把 `qname` 在最后一个 `::` 处
+拆开再问 `resolve_nested_type_name(owner, member)` —— 但对
+`resolve_nested_type_name("mode_traits<scalar_mode>", "from_int")` 它只按
+`s.name == "mode_traits<scalar_mode>" && kind == Class` 找符号, 而实例类的符号名是
+`__dcc_template_mode_traits_…` (在 native 的 `inst_cache` 里), **sema 这一侧没有
+「模板-id → 实例」的换算**。
+
+因此这是两处、且只有两处的工作 (顺序不能反, 缺任何一处都不会有外部信号):
+
+1. `sema.rs:12078` 的兜底从「只有 `Class(t)` 带 `::`」放宽到「任何解不出的 target 都按
+   原文存 `Dependent(mangle_type_to_text(target))`」—— 不新增静默丢失这一类。
+2. `resolve_nested_type_name` 在**限定符是 template-id** 时改问注册表链解析真源
+   (`TemplateRegistry::resolve_type_chain` / `instance_typedef`, 即 D212+D232 那一条),
+   这是 sema 符号表与 native 实例表之间缺的那座桥。
+
+`m8a`/`m8b` 这对夹具是现成判据 (改完必须两条形都绿, 且 `/tmp/sa/m3.cpp` 与
+`/tmp/sa/m6.cpp` 运行时 `0` == g++ 不许退化)。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
