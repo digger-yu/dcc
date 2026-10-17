@@ -499,12 +499,23 @@ fn instantiate_templates_from_decls(
         // 拿到 `v` 的类型才生得了 —— 先确认这一项到底进没进 FreeFn 臂、进了几条。
         if dbg_tpl_refs {
             let (k, nm) = decl_kind_name(&item.decl);
+            // #43: n=0 的两种成因必须分开 —— 「体根本没带进来」与「带了体但一条引用
+            // 都没收集到」是完全不同的修法 (前者在实例化产物里, 后者在收集端的臂里)。
+            let body_info = match &item.decl {
+                CppDecl::FreeFn { body, .. } => format!(
+                    "is_decl={} stmts={}",
+                    body.is_decl,
+                    body.stmts.len()
+                ),
+                _ => String::new(),
+            };
             eprintln!(
-                "[tpl] refs item#{} {} {} n={}",
+                "[tpl] refs item#{} {} {} n={} {}",
                 item.out_index.map(|v| v.to_string()).unwrap_or_else(|| "src".to_string()),
                 k,
                 nm,
-                refs.len()
+                refs.len(),
+                body_info
             );
         }
         for (name, args, point) in refs {
@@ -1287,9 +1298,31 @@ impl<'a> TplResolver<'a> {
             .into_iter()
             .map(Some)
             .collect();
-        let mut out = Vec::with_capacity(slots.len());
-        let mut slot_ids: Vec<usize> = Vec::with_capacity(slots.len());
-        for n in order {
+        // D250: 同锚点桶内的先后, 类实例排在函数实例之前。
+        // 实例化图里 `vec<T,A,vl_embed>`(类) 与 `vec_safe_space<T,A>`(函数) 是**互相**
+        // 依赖的: 函数体要用到类的成员, 类的成员函数又要调那个函数。`emit_order` 对回边
+        // 只能任选一边 (实测选出来的是「函数在前」, 于是类的定义晚于用到它的函数体,
+        // `invalid use of incomplete type`, generator 23/34 TU 榜首)。
+        // 这一边其实有确定的对错: 函数实例的体是**晚检查**的 (sema pass 3, 此时全部声明
+        // 都已登记), 而类定义的成员在它就座的那一格就要能量尺寸 ([class]/2)。所以
+        // 「类在前、函数在后」不是权衡, 是 [temp.inst]/2 加上检查时机共同要求的定序。
+        // 主键仍是锚点 (跨锚点的相对次序不变), 第三键是后序位置 (deps 拓扑保留)。
+        let class_rank = |n: usize| -> u8 {
+            if matches!(slots[n].as_ref().map(|t| &t.2), Some(CppDecl::Class(_))) {
+                0
+            } else {
+                1
+            }
+        };
+        let mut emit_seq: Vec<(usize, (usize, u8, usize))> = order
+            .iter()
+            .enumerate()
+            .map(|(pos, &n)| (n, (eff[n], class_rank(n), pos)))
+            .collect();
+        emit_seq.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut slot_ids: Vec<usize> = Vec::with_capacity(emit_seq.len());
+        let mut out: Vec<(usize, InstPoint, CppDecl)> = Vec::with_capacity(emit_seq.len());
+        for (n, _) in emit_seq {
             let (_, mut p, d) = slots[n]
                 .take()
                 .expect("emit_order 返回的下标互不重复");
@@ -3250,6 +3283,82 @@ fn collect_template_refs_from_expr(
                 collect_template_refs_from_expr(a, done, out);
             }
         },
+        // D249: **子表达式承载位**必须全部下钻。收集端的契约是「凡要求完整性的使用点
+        // 都要长成一条引用」(D195/D199/D239/D244/D246/D247 同一条规则), 而 `match` 缺一条
+        // 臂就落进 `_ => {}` —— 那条使用点**静默不存在**, 既不开实例化也不产生落位边。
+        // 实测 GCC `gcc/vec.h:676` 的 `return v ? v->space (nelems) : nelems == 0;`:
+        // 整个函数体就是一条三元, `v->space` 因此从没被走到
+        // (`DCC_TPL_MEMACCESS` 打遍全 TU 都没有 `ident=v` 这一行), 于是
+        // `vec<char*, va_heap, vl_embed>` 与用它的那个函数实例之间没有依赖边, 同锚点桶里
+        // 消费者排在生产者之前 ⇒ `invalid use of incomplete type` (generator 23/34 TU 榜首)。
+        CppExpr::Ternary { cond, then, els } => {
+            for x in [cond, then, els] {
+                collect_template_refs_from_expr(x, done, out);
+            }
+        },
+        // 转换: `static_cast`/C 转按值目标类型要能量尺寸 (与既有 `Cast`/`StaticCast` 臂
+        // 同一口径); `dynamic_cast` 两侧类都必须完整 ([expr.dynamic.cast]);
+        // `const_cast`/`reinterpret_cast` 只改指针/引用的 cv, 不要求目标完整
+        // ([expr.const.cast]) ⇒ 目标按 `Deferred`, 但操作数照样下钻。
+        CppExpr::DynamicCast { ty, expr } => {
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
+            collect_template_refs_from_expr(expr, done, out);
+        },
+        CppExpr::ConstCast { ty, expr } | CppExpr::ReinterpretCast { ty, expr } => {
+            collect_template_refs_from_type(ty, done, out, Need::Deferred);
+            collect_template_refs_from_expr(expr, done, out);
+        },
+        CppExpr::InitList(elems) => {
+            for x in elems {
+                collect_template_refs_from_expr(x, done, out);
+            }
+        },
+        CppExpr::MultiIndex(base, idxs) => {
+            collect_template_refs_from_expr(base, done, out);
+            for x in idxs {
+                collect_template_refs_from_expr(x, done, out);
+            }
+        },
+        // 成员指针访问 `o.*m` / `o->*m`: 左操作数是对象/指针, 与 `.`/`->` 同理下钻。
+        CppExpr::MemberStar(x, _) | CppExpr::PtrMemberStar(x, _) => {
+            collect_template_refs_from_expr(x, done, out);
+        },
+        CppExpr::Noexcept(x) | CppExpr::Typeid(x) => {
+            collect_template_refs_from_expr(x, done, out);
+        },
+        CppExpr::OpCall { args, .. } => {
+            for x in args {
+                collect_template_refs_from_expr(x, done, out);
+            }
+        },
+        // `new (p) T(...)`: 构造 `T` 的对象存储已在手, 但 `T` 必须完整才能构造
+        // ([expr.new]/9); `delete p` / `delete[] p` 同理要求所指类完整
+        // ([expr.delete]/7), 所指类型只能从被删**名字**的声明拿 (与 `->` 那条臂同法)。
+        CppExpr::PlacementNew { ptr, ty, args } => {
+            collect_template_refs_from_expr(ptr, done, out);
+            collect_template_refs_from_type(&MangleType::Class(ty.clone()), done, out, Need::Complete);
+            for x in args {
+                collect_template_refs_from_expr(x, done, out);
+            }
+        },
+        CppExpr::Delete(x) | CppExpr::DeleteArr(x) => {
+            if let CppExpr::Ident(n) = &**x {
+                if let Some(MangleType::Pointer { to, .. }) = out.lookup_var(n) {
+                    collect_template_refs_from_type(&to, done, out, Need::Complete);
+                }
+            }
+            collect_template_refs_from_expr(x, done, out);
+        },
+        // 模板名用作值 (多是被调名 `f<Args>(...)`): 这是**函数模板**, 由改写端
+        // (`r.decl` 的 `fn_call_site`) 负责实例化, 不能推进类引用工作表 —— 否则会撞上
+        // `instantiate_class_ref` 的 M52「已知模板名却实例化不出类」硬错误 (实测把
+        // genattr/genconditions 从原有墙挪成了 `template argument deduction/substitution
+        // failed`)。这里只把实参类型按 `Deferred` 下钻: 作为函数模板实参本身不要求完整。
+        CppExpr::TemplateIdent { args, .. } => {
+            for a in args {
+                collect_template_refs_from_type(a, done, out, Need::Deferred);
+            }
+        },
         CppExpr::New(_, args) => {
             for a in args {
                 collect_template_refs_from_expr(a, done, out);
@@ -3334,9 +3443,10 @@ fn collect_template_refs_from_expr(
             crate::cpp::parser::SizeofArg::Pack(_) => {},
         },
         CppExpr::TypeidType(t) => collect_template_refs_from_type(t, done, out, Need::Complete),
-        CppExpr::TplStaticAccess { name, args, .. }
-            if !done.contains(&TemplateRegistry::key_for(name, args)) =>
-        {
+        // D249: 这条臂原先带 `!done.contains(key)` 守卫, 与 D246 在类型收集端废掉的
+        // 那条短路同形 —— 短路该省的只是「再实例化一遍」, 不是这条**引用本身**:
+        // 引用还要负责长成落位上界与依赖边 (`instantiate_class_ref` 的去重支)。
+        CppExpr::TplStaticAccess { name, args, .. } => {
             out.push_ref(name, args);
         },
         _ => {},
@@ -7296,6 +7406,25 @@ int g (wi::int_traits<trailing_wide_int_storage> *t) { return t->precision; }
 ";
         native_hir_of_src(src)
             .expect("锚点上收不得改变实例所属命名空间: 基类与派生类必须在同一作用域");
+    }
+
+    /// D249 判据: 三元运算符里的成员访问**也是**完整性使用点。
+    /// 端到端形状取自 GCC `gcc/vec.h:676` `return v ? v->space (nelems) : nelems == 0;`
+    /// —— 函数体只有这一条三元, 收集端缺 `Ternary` 臂时 `v->space` 整个被跳过:
+    /// 既不开 `Vec<T>` 的实例化, 也不长出「消费者 → 类实例」的落位边, sema 于是在
+    /// 实例体里报 `invalid use of incomplete type` (generator 23/34 TU 榜首)。
+    #[test]
+    fn d249_member_access_inside_ternary_drives_instantiation() {
+        let src = "\
+template <typename T> struct Vec {
+  T *data;
+  int space (int n) const { return n; }
+};
+template <typename T>
+int safe_space (Vec<T> *v, int n) { return v ? v->space (n) : n == 0; }
+int use_it (Vec<int> *p) { return safe_space (p, 3); }
+";
+        native_hir_of_src(src).expect("三元里的 v->space 必须触发 Vec<int> 的实例化");
     }
 
     /// D247 判据: **首次请求点既是落位下界也是上界**。实例的锚点取
