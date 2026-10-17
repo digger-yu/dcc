@@ -1861,6 +1861,40 @@ base class '__dcc_template_auto_vec_p_char_n0' is incomplete
 完成), 不是 D242 的锚点方向问题。2 个 TU 的另一条
 `invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'` 同源 (任务 #36)。
 
+## D243 (2026-10-17 08:37–09:00): 诊断补齐后, #41 那堵墙被排除掉了**三种**成因
+
+榜首 21 TU `base class '__dcc_template_auto_vec_p_char_n0' is incomplete (派生类 'auto_string_vec')`
+(源 `gcc/vec.h:1782` `class auto_string_vec : public auto_vec <char *>`, `N` 省略补成 0)。
+本轮把三件诊断补齐 (`cargo test --release --lib` 全程 2262 passed / 2 failed 不变, 纯仪表):
+
+1. `parse_base_specs` 的不完整分支现在报**同名类符号有几枚、各自完整与否**
+   (`sema.rs` `same_named_class_report`)。实测
+   `[同名类符号 1 枚: __dcc_template_auto_vec_p_char_n0#190 complete=false]`
+   ⇒ 排除「同一个名字两枚 ClassId、查到了旧的占位那枚」这一类。
+2. 发射序诊断加了 `members=` 与 `anchor=<下标>@<那条声明是什么>`, 以及
+   `DCC_TPL_NAMES` 过滤下打印**原生**顶层声明的下标 (`native.rs::finalize_out`)。
+   实测 `emit#64 … members=10` ⇒ 排除「发出来的是空壳 (前置声明被当成模板体)」;
+   实测 `top#968 class auto_string_vec` 而实例锚点 611 ⇒ 排除「锚点算到了派生类之后」。
+   注意口径: `anchor@` 打的是**未过滤**的 `rewritten` 下标, 插入用的是
+   `filter_template_decls` 之后的口径, 这一列只能认「那大概是什么」, 不能当落位坐标读。
+3. `sema.rs` 顶层 `build_decl::Class` 在标 `is_complete` 处加了
+   `[sema] complete <名>` 过滤打印。实测: 三枚实例 (vl_embed / vl_ptr / auto_vec)
+   **一条 complete 都没打**, 而墙照旧 ⇒ 结论: 不是顺序问题, 是这些实例类声明**根本没走到
+   这个完成点** (而 D242 之后 `vl_ptr` 那条墙确实消失了 ⇒ 别处还有另一条把它标完整的
+   路径, 只是 `auto_vec<char*,0>` 没走到)。
+
+试过的两个**不落地**的方向 (都实测无效, 已回退, 别重复):
+- 手写夹具 `/tmp/d233/av1.cpp` (前置声明 + 定义 + 普通类派生自 `auto_vec<char*>`) 直接绿,
+  复现不出来 ⇒ 触发条件在真实语料里 (与 D239/D240 同款教训: 先修真语料, 别造玩具)。
+- `out.sort_by_key(anchor)` (想让 `merge_instantiated` 的「只看队首」出队不再堵塞):
+  genmddeps 的墙与 `[sema] complete` 输出**完全没变** ⇒ 堵塞不是本墙成因; 该排序未落地。
+
+⇒ #41 的下一步因此非常具体: 找出 `is_complete` 的**其他**赋值点 (以及
+`Need::Complete`/D195 那条「按需完成」通道), 弄清为什么 `vec<T,va_heap,vl_ptr>` 的实例
+走到了、而 `auto_vec<char*,0>` 的实例没走到。`auto_vec` 的差别特征: 主模板**先前置声明
+再定义** (vec.h:1534 / :1655) 且存在 `auto_vec<T, 0>` 的**偏特化** (vec.h:1746 区),
+实例成员数 10 而不是主模板的全量。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
