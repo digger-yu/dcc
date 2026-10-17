@@ -4458,6 +4458,26 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             body: substitute_body(&lam.body, params, args),
             closure_name: lam.closure_name.clone(),
         }),
+        // D219: 限定名 `T::m` 里**与模板形参同名的段**必须一起代入。单态化后留下裸
+        // `T` 的话, sema 的 QualifiedAccess 解析在第一段就报
+        // `'T' not found in qualified name` —— 实测触发源是 GCC `machmode.h:375`
+        // ```cpp
+        // template<typename T> inline bool is_a (machine_mode m) { return T::includes_p (m); }
+        // ```
+        // 它是 D216 + D217 连清两层之后 25/34 generator TU 的新首错。
+        // 代入规则与下面 [`CppExpr::Ident`] 臂**同源** (类型形参 → 实参类名);
+        // 逐段判断而不是只判首段: 命名空间段与形参同名即代入, 不同名原样保留,
+        // 因此既有 `std::x` / `ns::Cls::y` 的替换结果逐字不变。
+        CppExpr::QualifiedAccess(path, name) => {
+            let mut new_path = Vec::with_capacity(path.len());
+            for seg in path {
+                match params.iter().position(|p| p == seg).and_then(|idx| args.get(idx)) {
+                    Some(MangleType::Class(n)) => new_path.push(n.clone()),
+                    _ => new_path.push(seg.clone()),
+                }
+            }
+            CppExpr::QualifiedAccess(new_path, name.clone())
+        },
         // 模板**类型**参数在值语境中以类型名使用时 (如 `new T` 的类型段、
         // 类型位置引用) 替换为实际类名。非类型形参 (`template<int N>` 里的
         // `N`) 在值语境里就是那个常量: 不替换会让实例化出来的成员体留下
@@ -5146,6 +5166,47 @@ mod tests {
         let n1 = M::NonType(1);
         assert_ne!(type_key(&n0), type_key(&n1));
         assert_eq!(type_key(&n1), "n1");
+    }
+
+    /// D219: 单态化必须代入**限定名的首段**。
+    /// 触发源是 GCC `machmode.h:375` 的
+    /// `template<typename T> inline bool is_a (machine_mode m) { return T::includes_p (m); }`
+    /// —— 留下裸 `T` 时 sema 报 `'T' not found in qualified name`, 是 D216/D217
+    /// 连清两层之后的下一堵墙 (25/34 generator TU)。
+    /// 反向半边同样钉住: 与形参不同名的段 (命名空间) 不许被动过。
+    #[test]
+    fn substitute_expr_rewrites_qualified_formal_segment() {
+        // `CppExpr` 没有 PartialEq (节点太多, 结构比较会跟着每次加变体漂),
+        // 与本文件既有测试一样用 Debug 文本比对 —— 断言的是**替换后的结构**。
+        let params = vec!["T".to_string()];
+        let args = vec![MangleType::Class("scalar_int_mode".to_string())];
+        let e = CppExpr::QualifiedAccess(vec!["T".to_string()], "includes_p".to_string());
+        assert_eq!(
+            format!("{:?}", substitute_expr(&e, &params, &args)),
+            format!(
+                "{:?}",
+                CppExpr::QualifiedAccess(
+                    vec!["scalar_int_mode".to_string()],
+                    "includes_p".to_string()
+                )
+            ),
+            "限定名里与模板形参同名的段必须代入实参类名 ([temp.dep.type])"
+        );
+        // 命名空间段不与形参同名 → 逐字不变
+        let ns = CppExpr::QualifiedAccess(
+            vec!["std".to_string(), "move".to_string()],
+            "x".to_string(),
+        );
+        assert_eq!(
+            format!("{:?}", substitute_expr(&ns, &params, &args)),
+            format!(
+                "{:?}",
+                CppExpr::QualifiedAccess(
+                    vec!["std".to_string(), "move".to_string()],
+                    "x".to_string()
+                )
+            )
+        );
     }
 
     #[test]
