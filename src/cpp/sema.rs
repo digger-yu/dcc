@@ -3934,6 +3934,30 @@ impl Sema {
         }
     }
 
+    /// [basic.name]/1: 同一个名字在符号表里可以**并存**一个类型实体与一个值实体
+    /// (`enum mode_class {…}` 与 `extern const unsigned char mode_class[N]`)。
+    /// 本函数是**值上下文**的选择器: 在候选里取第一个真正能当值用的实体
+    /// (对象 / 函数 / 成员函数 / 枚举量 / 字段); 一个都没有时返回 `None`,
+    /// 由调用点保留「第一个候选」让 `is not a value` 那条点名类别的硬错照旧触发。
+    ///
+    /// 为什么必须有它而不是 `syms[0]`: 登记表顺序是实现细节, 把它当名字解析规则
+    /// 会让「先写类型后写同名对象」与「先写同名对象后写类型」得到两种不同结果 ——
+    /// 而 C++ 对这两种书写都给同一个答案。
+    fn select_value_symbol(&self, syms: &[SymbolId]) -> Option<SymbolId> {
+        syms.iter().copied().find(|sid| {
+            matches!(
+                self.get_symbol(*sid).map(|s| s.kind),
+                Some(
+                    CxxSymbolKind::Variable
+                        | CxxSymbolKind::Function
+                        | CxxSymbolKind::Method
+                        | CxxSymbolKind::EnumConstant
+                        | CxxSymbolKind::Field
+                )
+            )
+        })
+    }
+
     fn auto_leaf_ptr_depth(ty: &MangleType) -> Option<usize> {
         let mut depth = 0usize;
         let mut cur = ty;
@@ -5714,7 +5738,22 @@ impl Sema {
                 if syms.is_empty() {
                     return Err(format!("undeclared identifier: {}", name));
                 }
-                let sym = syms[0];
+                // [basic.name]/1 + [basic.lookup.unqual]: 同一个标识符可以**同时**
+                // 表示一个类型和一个对象 —— GCC `machmode.h:97 + 104` 正是
+                // ```cpp
+                // enum mode_class { MODE_CLASSES, MAX_MODE_CLASS };
+                // extern const unsigned char mode_class[NUM_MACHINE_MODES];
+                // #define GET_MODE_CLASS(MODE) ((enum mode_class) mode_class[MODE])
+                // ```
+                // `syms[0]` 拿的是「先登记的那一个」, 于是**类型名把同名对象遮住了**,
+                // 值上下文报 `identifier 'mode_class' is not a value (类别 enum)` ——
+                // 实测这是 25/34 generator TU 在 D216 之后的首错, 而 `GET_MODE_CLASS`
+                // 系宏与 `includes_p` 一类的 inline 函数展开进几乎每一个 cc1plus TU。
+                // 规则本身分 namespaces: **值上下文**要挑可当值用的实体 (对象/函数/
+                // 枚举量/字段), 类型上下文才挑类型名 (走 `convert_type` 那一侧, 不经这里)。
+                // 一个可值用的实体都没有时**保留原样** (`syms[0]`), 让下面那条
+                // 点名类别的诊断照旧生效 —— 类型名被当值用仍是硬错, 不许静默通过。
+                let sym = self.select_value_symbol(&syms).unwrap_or(syms[0]);
                 let sym_info = self
                     .get_symbol(sym)
                     .ok_or_else(|| "symbol not found".to_string())?;
@@ -15534,6 +15573,51 @@ enum EC : u64 { C0, C1 };
         let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
         let mut sema = Sema::new();
         sema.build_hir_from_decls(&decls).map(|_| ())
+    }
+
+    /// D217 ([basic.name]/1): 同一个标识符可以同时是一个**类型名**和一个**对象名**。
+    /// 触发源是 GCC `machmode.h:97 + 104`
+    /// ```cpp
+    /// enum mode_class { MODE_CLASSES, MAX_MODE_CLASS };
+    /// extern const unsigned char mode_class[NUM_MACHINE_MODES];
+    /// #define GET_MODE_CLASS(MODE) ((enum mode_class) mode_class[MODE])
+    /// ```
+    /// 值解析过去取 `syms[0]` —— 即「先登记的那一个」, 于是类型名把同名对象遮住,
+    /// 报 `identifier 'mode_class' is not a value (类别 enum)`; 那是 D216 之后
+    /// 25/34 generator TU 的首错。正向判据是**取到值**, 而不只是编得过。
+    #[test]
+    fn type_name_and_object_name_of_same_identifier_both_resolve() {
+        let src = "enum mode_class { MODE_CLASSES, MAX_MODE_CLASS };\n\
+                   const unsigned char mode_class[4] = { 1, 2, 7, 4 };\n\
+                   int f (int m) { return (int) ((enum mode_class) mode_class[m]); }";
+        let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p
+            .parse_top_level()
+            .expect("类型名与同名对象并存必须 parse 成功 ([basic.name]/1)");
+        let mut sema = Sema::new();
+        let _hir = sema
+            .build_hir_from_decls(&decls)
+            .expect("类型名与同名对象并存必须编过");
+        // 两个实体都必须在表里: 类型名 (Enum) 与对象 (Variable) 同名并存。
+        let kinds: Vec<CxxSymbolKind> = sema
+            .symbols
+            .iter()
+            .filter(|s| s.name == "mode_class")
+            .map(|s| s.kind)
+            .collect();
+        assert!(
+            kinds.contains(&CxxSymbolKind::Enum) && kinds.contains(&CxxSymbolKind::Variable),
+            "同名类型与对象应并存, 实得: {kinds:?}"
+        );
+    }
+
+    /// D217 反向护栏 (红线): 名字**只**是类型时, 值上下文仍必须硬错 ——
+    /// 选择器不许把类型名当值放过 (那才是真正危险的静默)。
+    #[test]
+    fn pure_type_name_used_as_value_is_still_rejected() {
+        let src = "enum only_a_type { A, B };\nint f (int m) { return (int) only_a_type[m]; }";
+        let err = hir_of_src(src).expect_err("纯类型名当值用必须报错");
+        assert!(err.contains("is not a value"), "实得: {err}");
     }
 
     /// D216 正向: **块作用域 `extern` 声明**不在块作用域引入实体。
