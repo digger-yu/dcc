@@ -1595,6 +1595,7 @@ impl<'a> TplResolver<'a> {
             // 「实参数 < 形参数」直接落进 no_match, 实测 generator 19/26 例卡在此。
             // 先走既有全元数路径 (它同时管默认实参与 `requires`), 解不动才带前缀重推。
             let mut resolved = self.reg.normalize_args(&name, &targs);
+            let mut dbg_arg_keys = String::new();
             if resolved.is_none() && !targs.is_empty() {
                 let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
                 let mut inferable = true;
@@ -1615,10 +1616,33 @@ impl<'a> TplResolver<'a> {
                     }
                 }
                 if inferable {
+                    if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                        dbg_arg_keys = arg_tys
+                            .iter()
+                            .map(crate::cpp::template::type_key)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
                     resolved = self.reg.normalize_args_partial(&name, &targs, &arg_tys);
+                } else if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                    // D223 排查: 显式实参分支的推导**必须**先拿到每个调用实参的类型。
+                    // 走到这里说明某个实参表达式推不出类型, 保守不实例化 (与隐式支
+                    // 同向), 但代价是本例随后被记成「候选全灭」。
+                    eprintln!("[tpl] {name}: 显式前缀分支实参类型推导失败 (targs={targs:?})");
                 }
             }
             let Some((idx, resolved)) = resolved else {
+                if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                    eprintln!(
+                        "[tpl] {name}: 显式实参表无候选 (targs={} 实参={})",
+                        targs
+                            .iter()
+                            .map(crate::cpp::template::type_key)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        dbg_arg_keys
+                    );
+                }
                 self.note_no_match(&name, &targs);
                 return;
             };
