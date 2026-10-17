@@ -1364,6 +1364,31 @@ impl<'a> TplResolver<'a> {
         }
         let key = TemplateRegistry::key_for(name, args);
         if !self.seen_class.insert(key) {
+            // D246: 短路只该省「再实例化一遍」, 落位约束要留下 —— 与
+            // `collect_template_refs_from_type` 那条 `done` 短路配套 (那边补推引用,
+            // 这里接住并记 cap), 由 `finalize_out` 连同被依赖者一起上提。
+            if let Some(idx) = self
+                .reg
+                .instance_class_name(name, args)
+                .or_else(|| Some(crate::cpp::template::instantiated_class_name(name, args)))
+                .and_then(|nm| {
+                    self.out
+                        .iter()
+                        .position(|(_, _, d)| matches!(d, CppDecl::Class(cc) if cc.name == nm))
+                })
+            {
+                self.caps.push((idx, self.point.top));
+                // D246: 消费者自己也是实例化产物 (函数模板实例的体里用到了那枚类) 时,
+                // cap 只压得动**锚点**, 压不动同锚点桶内的先后 —— 那一层由 `deps` +
+                // 后序稳定排序决定。两条都要: 实测 vl_embed 实例的锚点被压到 602 之后,
+                // 使用它的 `__dcc_tplfn_vec_safe_space_…` 与之同锚点, 仍排在前面。
+                // (D239 给基类子句补的就是这条边, 但那时只看 `Class` 项的 `bases`。)
+                if let Some(cur) = self.current_out {
+                    if idx != cur && !self.pending.contains(&idx) {
+                        self.pending.push(idx);
+                    }
+                }
+            }
             return;
         }
         let anchor = self.reg.anchor_of(name);
@@ -2908,12 +2933,23 @@ fn collect_template_refs_from_type(
 ) {
     match ty {
         MangleType::Template { name, args } => {
-            if done.contains(&TemplateRegistry::key_for(name, args)) {
-                return;
-            }
             // D195: 不要求完整类型的位置 (别名目标 / 指针所指 / 声明的返回类型…)
             // 不触发隐式实例化, 整棵子树跳过 —— 内层实参只在外层真被实例化时才要。
+            // 必须先于 `done` 判: 否则「已实例化过 + 不要求完整」这一组会因 D246
+            // 补推一条引用, 把根本不要求完整的指针目标也变成落位约束。
             if need == Need::Deferred {
+                return;
+            }
+            if done.contains(&TemplateRegistry::key_for(name, args)) {
+                // D246: M51 的短路该省的是「再展开一遍 O(d) 实参子树」, 不是这条
+                // 引用本身 —— 直接 `return` 会把「这个已发出的实例必须早于本使用点」
+                // 的次序约束一起丢掉: 派生实例自己不再入队, 也不挂依赖边/落位上界,
+                // 于是 sema 走到使用点时那枚类还只是前向占位。实测
+                // `invalid use of incomplete type '__dcc_template_vec_p_char_va_heap_vl_embed'`
+                // (触发声明是实例化出来的函数 `__dcc_tplfn_vec_safe_space_…`,
+                // generator 23/34 TU 榜首)。
+                // 这里**只补推这一层** (不递归内层子树), 复杂度与 M51 的初衷一致。
+                out.push_ref(name, args);
                 return;
             }
             for a in args {
