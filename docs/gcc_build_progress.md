@@ -1609,6 +1609,54 @@ base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete (派生类 '
 
 单测 **2261 passed / 2 failed** 不变 (没有任何测试断言这条旧文案)。
 
+## D239 (2026-10-17 06:45–06:56): 已存在的实例也要记**依赖边**, 否则发射序把派生类排在基类之前
+
+D238 的诊断给出成对的实体名之后, 手写夹具 (`inc1`/`inc3`) 仍不复现, 于是直接在展开器里
+加一条发射序 trace (`DCC_TPL_DEBUG` 的 `[tpl] emit#…`) 看真实语料:
+
+```
+out#56  anchor=2556  __dcc_template_auto_vec_p_char_n0   bases=[vec]
+out#117 anchor=4802  __dcc_template_vec_p_char_va_heap_vl_embed
+out#120 anchor=4802  __dcc_template_vec_p_char_va_heap_vl_ptr
+```
+
+派生类比它的基类**早发出** 64 个位置。根因不在名字计算 (`instance_class_name` 与 sema
+算出的名字一致), 而在**依赖边**: `collect_template_refs_from_*` 对已经入过表的 key
+整棵子树跳过 (M51 为 899 层 `Wrap<…>` 加的复杂度短路), 这一跳过同时省掉了
+「把它记成本项的依赖」—— 而 `emit_order` 唯一的排序依据就是 `deps`。
+「基类指向一个早已实例化好的类」因此没有任何边, 拓扑序就按创建先后把派生类排在前面,
+sema 按声明序构建到派生类时基类还只有前置符号 ⇒
+`base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete`
+(generator 21/26 TU 首错)。
+
+修在展开器主循环 (取完 refs 并实例化之后): 若本项是实例化的类体, 逐个基类用
+`instance_class_name` 真源算出它该指向的实例, 在 `out` 里找到下标记入 `pending`
+(自环与重复边都不加)。这条边只补依赖关系, 不改任何名字、不额外实例化, 所以对既有
+路径零语义变化。trace 复核新序:
+
+```
+emit#61 __dcc_template_vec_p_char_va_heap_vl_embed
+emit#64 __dcc_template_vec_p_char_va_heap_vl_ptr
+emit#65 __dcc_template_auto_vec_p_char_n0   bases=[vec]
+```
+
+`genattr.cc` 因此越过了这一面墙, 首错前进到
+`base class '__dcc_template_int_traits_wide_int_storage' not found`
+(`gcc/wide-int.h` 的另一条基类链, 任务 #38)。
+
+诚实记录两点: (1) 本修复**没有**最小复现夹具 —— 我按「基类实例晚于派生类被创建」构造的
+两份手写样例 (`/tmp/d233/inc1.cpp`、`inc3.cpp`) 在改前改后都通过, 说明触发还需要真实
+语料里的队列交错; 因此这里的证据是真实 TU 的首错移动 + 上面那三行 trace,
+判据面是探针排行。(2) 常驻 trace 只在 `DCC_TPL_DEBUG` 下打印, 默认零开销。
+
+度量: 单测 **2261 passed / 2 failed** (与 D238 同基线, 零回归)。
+generator 探针 (二进制 md5 前缀 32e0a045, JOBS=3, 34 只): 仍 8 通过 / 26 失败, 但
+`base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is incomplete` 的 21 例与
+`invalid use of incomplete type '…_vl_embed'` 的 2 例**全部归零**; 新榜首 24 例
+`base class '__dcc_template_int_traits_wide_int_storage' not found` —— 另一条基类链
+(gcc/wide-int.h), 说明「发射序/完整性」这一面已整片让开, 前进到「基类实例根本没被
+创建」那一类 (任务 #38)。
+
 ## Key Fixes Applied
 
 ### Parser Fixes

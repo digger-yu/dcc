@@ -478,6 +478,35 @@ fn instantiate_templates_from_decls(
             r.point = point;
             r.instantiate_class_ref(&name, &args);
         }
+        // D239: 基类子句所指的实例必须是**本项的依赖**, 即使它早已实例化过。
+        // `collect_template_refs_from_*` 对已入表的 key 整棵子树跳过 (M51 为深嵌套
+        // `Wrap<…>` 加的复杂度短路) —— 那条短路本该只省掉「再实例化一遍」, 却把
+        // **依赖边**一起省掉了: `emit_order` 完全按 `deps` 排「被依赖者在前」, 少了
+        // 这条边就会排出
+        //   out#56  __dcc_template_auto_vec_p_char_n0   bases=[vec]
+        //   out#120 __dcc_template_vec_p_char_va_heap_vl_ptr
+        // (实测 `genattr.cc` + `DCC_D239_TRACE`), 于是 sema 按序构建派生类时基类还
+        // 只有前置符号 ⇒ `base class '…' is incomplete` (generator 21/26 TU 首错)。
+        // 名字换算仍走 `instance_class_name` 这一条真源 (与使用点/实例命名同源)。
+        if item.out_index.is_some() {
+            if let CppDecl::Class(c) = &item.decl {
+                for b in &c.bases {
+                    let Some(args) = &b.template_args else { continue };
+                    let Some(nm) = r.reg.instance_class_name(&b.name, args) else {
+                        continue;
+                    };
+                    let idx = r
+                        .out
+                        .iter()
+                        .position(|(_, _, d)| matches!(d, CppDecl::Class(cc) if cc.name == nm));
+                    if let Some(idx) = idx {
+                        if Some(idx) != r.current_out && !r.pending.contains(&idx) {
+                            r.pending.push(idx);
+                        }
+                    }
+                }
+            }
+        }
         // 2) 函数模板调用 (显式实参 + 隐式推导), 就地改写被调名
         r.point = item.point.clone();
         r.decl(&mut item.decl);
@@ -1132,6 +1161,28 @@ impl<'a> TplResolver<'a> {
                 *local = eff_local[n];
             }
             out.push((eff[n], p, d));
+        }
+        // 实例发射序的常驻诊断 (`DCC_TPL_DEBUG`): 「谁在谁的基类之后被发出」只能从
+        // `out` 的终序看出来, 而它错一次就是一整片 TU 的 `base class '…' is
+        // incomplete` (D239 的定位全靠这一行)。
+        if std::env::var("DCC_TPL_DEBUG").is_ok() {
+            for (i, (anchor, _, d)) in out.iter().enumerate() {
+                if let CppDecl::Class(c) = d {
+                    if !c.bases.is_empty() {
+                        eprintln!(
+                            "[tpl] emit#{} anchor={} {} bases=[{}]",
+                            i,
+                            anchor,
+                            c.name,
+                            c.bases
+                                .iter()
+                                .map(|b| b.name.clone())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
+                    }
+                }
+            }
         }
         out
     }
