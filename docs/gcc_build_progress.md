@@ -1509,6 +1509,32 @@ m8a/m8b/m3 夹具不退化。generator 探针 (二进制 md5 前缀 8b2f3041, JO
 **基类实例** (`vl_embed`) 做模板实参推导」。这一族与任务 #34 (实例基类子句按
 *原模板* 名重新求实例, 现在叠成 `__dcc_template___dcc_template_…`) 是同一片阵地。
 
+## D236 (2026-10-17 06:01–06:13): 注入类名只指**本特化**, 且仅在不带实参表时
+
+D235 之后 `/tmp/d233/v1.cpp` 露出下一层:
+
+```
+base class '__dcc_template___dcc_template_vec_p_char_va_heap_vl_ptr_p_char_va_heap_vl_embed' not found
+```
+
+`substitute_base_specs` (真源) 把基类**模板名** `vec` 也过了一遍替换表, 而 M51 往表尾
+追加的正是「注入类名 → 本特化实例名」。于是偏特化体里的
+`struct vec<T, va_heap, vl_ptr> : public vec<T, va_heap, vl_embed>` 的基类名被换成
+*本特化自己* 的实例名, 下游 `instantiated_class_name` 再按实参表加一层前缀 ⇒
+双层前缀的幽灵实体。C++ 的界线是现成的: [temp.names]/1 写成 `vec<…>` 的是
+**template-id**, 指主模板; [class.name]/2 的注入类名**只在不带实参表时**指本特化。
+修法即把这条界线写进替换 (只有裸名基类才允许被换成绑定的类名),
+判据 `/tmp/d233/v3.cpp` (默认实参写成裸 `vl_ptr`, 不含任何 typedef ⇒ 与 D235 无因果)。
+
+夹具 v1/v2/v3 全绿, 端到端测试
+`cpp::native::tests::d236_base_template_id_is_not_renamed_to_the_derived_instance_name`
+还顺带要求「经两层基类拿到继承成员」(`this->embed_only`) 成立。
+单测 **2260 passed / 2 failed** (同一批老失败, 零回归); 探针 (二进制 003c3f6f)
+仍 8/26 通过, 榜首 22 例不变 —— 本修复解掉的是**实例继承链的名字**, 而那 22 例卡在
+另一处: 调用点把 `auto_vec<char*>` 这个**声明类型**算成了它的基类实例
+(`vec_safe_space(r_p_t_vec_p_char_va_heap_vl_embed, uint)` 里的 `vl_embed` 应当是
+`vl_ptr`), 记为任务 #35。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
