@@ -1123,24 +1123,35 @@ impl<'a> TplResolver<'a> {
             .iter()
             .map(|(_, p, _)| p.ns.first().map(|(_, l)| *l).unwrap_or(usize::MAX))
             .collect();
-        // order 是后序 (被依赖者在前), 正向扫一遍就能把“传递依赖里的最小锚点”
-        // 上传到调用方, 使下游那条按锚点的稳定排序不会又把它们倒过来.
+        // order 是后序 (被依赖者在前), 正向扫一遍把**依赖侧的锚点**上传到依赖者,
+        // 使下游那条按锚点的稳定排序不可能把它们倒过来。
+        // D242: 方向必须是 **max**, 原来的 min 只堵住了「依赖者锚点晚于被依赖者」
+        // 那一半, 而另一半照样坏 —— 实测 gcc/vec.h: `auto_vec` 定义在顶层 602, 它派生自
+        // `vec<T, va_heap>` (省略的第三实参补成 `vl_ptr`), 而那枚偏特化体在 611,
+        // 于是基类实例落 611、派生实例落 602 —— 按锚点排序把派生类放在基类**之前**,
+        // sema 随即报 `base class '__dcc_template_vec_p_char_va_heap_vl_ptr' is
+        // incomplete (派生类 '__dcc_template_auto_vec_p_char_n0')` (generator 3/34 TU)。
+        // [class.derived]/1 要求基类在派生类定义处**已完整**, 这条边只能靠
+        // 「依赖者不早于被依赖者」成立; min 上传反而会把依赖者拉到被依赖者之前的槽位,
+        // 修不好这一形。体内下标 (`eff_local`) 同构处理。
         for &n in &order {
-            let mut min_child = usize::MAX;
-            let mut min_local = usize::MAX;
+            let mut max_child = 0usize;
+            let mut max_local = 0usize;
             for &c in &self.deps[n] {
-                if eff[c] < min_child {
-                    min_child = eff[c];
+                if eff[c] > max_child {
+                    max_child = eff[c];
                 }
-                if eff_local[c] < min_local {
-                    min_local = eff_local[c];
+                // `usize::MAX` = 被依赖者**没有**命名空间链 (落顶层), 它对「体内下标」
+                // 这条边没有约束力, 不能把它当成一个很大的体内下标传上来。
+                if eff_local[c] != usize::MAX && eff_local[c] > max_local {
+                    max_local = eff_local[n].max(eff_local[c]);
                 }
             }
-            if min_child < eff[n] {
-                eff[n] = min_child;
+            if max_child > eff[n] {
+                eff[n] = max_child;
             }
-            if min_local < eff_local[n] {
-                eff_local[n] = min_local;
+            if max_local > eff_local[n] {
+                eff_local[n] = max_local;
             }
         }
         let mut slots: Vec<Option<(usize, InstPoint, CppDecl)>> = std::mem::take(&mut self.out)
