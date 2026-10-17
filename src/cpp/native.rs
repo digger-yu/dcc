@@ -884,7 +884,20 @@ fn member_intro_name(m: &CppDecl) -> Option<String> {
 /// M53: 从表达式类型取出“所属类名” (实例化后的 C 链接名).
 fn class_owner_of(t: &MangleType) -> Option<String> {
     match t {
-        MangleType::Class(n) => Some(n.clone()),
+        // D224: 声明子写成 elaborated-type-specifier (`union nested` / `struct S`) 时,
+        // `parse_mangle_type` 把 tag 前缀**原样带进** `Class` 的键 (那是 B4 有意的:
+        // 下游要靠它区分「首次引入的不完整 tag」与「未声明的名字」)。但这一层的类表
+        // (`TplEnv::class_fields` / `class_mfns` / `class_member_names`, 由 `index_class`
+        // 按 `ClassDecl.name` 建键) 用的是**裸类名** —— 同一个类的两个书写形态必须是
+        // 同一个键, 否则字段查找整条链断在这里。实测 GCC `rtx_def` 的
+        // `union u { rtunion fld[8]; } u;` 让 `(insn)->u.fld[7].rt_rtx` 查不到 `fld`,
+        // 于是该表达式在模板调用点推不出类型, 整个 `safe_as_a` / `as_a` / `dyn_cast`
+        // 一族候选全灭 (generator 组件 18/26 TU 的统一首错)。
+        // 裸名↔带 tag 的归一真源是 `sema::elaborated_tag_name` (与 D114 的
+        // `resolve_member_aliases` 同一处用法), 不在这里另写一份前缀切分。
+        MangleType::Class(n) => {
+            Some(crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n.as_str()).to_string())
+        }
         MangleType::Template { name, args } => Some(instantiated_class_name(name, args)),
         _ => None,
     }
@@ -2204,13 +2217,20 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             // `a[i]` 的元素类型 = 基类型解引用
             crate::cpp::parser::BinOpKind::Index => {
                 let t = infer_expr_ty(l, env)?;
-                match t {
+                let hit = match &t {
                     MangleType::Pointer { to: inner, .. }
-                    | MangleType::Reference { to: inner, .. } => Some(*inner),
-                    MangleType::Array(inner, _) => Some(*inner),
-                    MangleType::ArrayDyn(inner, _) => Some(*inner),
+                    | MangleType::Reference { to: inner, .. } => Some((**inner).clone()),
+                    MangleType::Array(inner, _) => Some((**inner).clone()),
+                    MangleType::ArrayDyn(inner, _) => Some((**inner).clone()),
                     _ => None,
+                };
+                if hit.is_none() && std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                    eprintln!(
+                        "[tpl] index_of miss: 基类型={}",
+                        crate::cpp::template::type_key(&t)
+                    );
                 }
+                hit
             },
             _ => infer_expr_ty(l, env),
         },
@@ -2228,7 +2248,47 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
 /// 取类类型的字段类型 (`bt` 可以是 Class / Template / 已实例化名)
 fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
     let owner = class_owner_of(bt)?;
-    env.class_fields.get(&owner)?.get(field).cloned()
+    // D224: 被访问的成员可能**只存在于基类**里 —— GCC 的
+    // `struct rtx_insn : public rtx_def` 没有任何自有成员, `(insn)->u` 的 `u` 全部来自
+    // 基类 ([class.member.lookup]/1: 非限定成员名先在派生类里找, 再沿基类链上溯)。
+    // 过去这里只看本类键, 于是该表达式类型推不出 → `safe_as_a` / `as_a` / `dyn_cast`
+    // 一族候选全灭 (generator 18/26 TU 的统一首错的第二半)。
+    // 遍历真源是 `TplEnv::class_bases` (与 D114 的 `current_class_chain` 同一张表)。
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack = vec![owner];
+    let mut found: Option<MangleType> = None;
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        if let Some(f) = env.class_fields.get(&c).and_then(|m| m.get(field)) {
+            match &found {
+                None => found = Some(f.clone()),
+                // 同一字段在两条基类路径上类型不同 = 歧义, 不猜 (宁可推不出)
+                Some(prev) if prev != f => {
+                    if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                        eprintln!("[tpl] field_of ambiguous: field={} in {} / {}", field, c, seen.len());
+                    }
+                    return None;
+                },
+                Some(_) => {},
+            }
+        }
+        if let Some(bases) = env.class_bases.get(&c) {
+            for (bname, _bargs) in bases {
+                stack.push(bname.clone());
+            }
+        }
+    }
+    if found.is_none() && std::env::var_os("DCC_TPL_DEBUG").is_some() {
+        eprintln!(
+            "[tpl] field_of miss: bt={} field={} 查过的类={:?}",
+            crate::cpp::template::type_key(bt),
+            field,
+            seen
+        );
+    }
+    found
 }
 
 /// 模板引用走查器的**去向**: 产出表 + 当前使用点的实例化位置。
@@ -6672,6 +6732,38 @@ mod tests {
             assert_eq!(*b, hits[0], "`{name}` 的多条定义绑定不一致: {hits:?}");
         }
         hits[0]
+    }
+
+    /// D224 判据 A: 字段的类类型写成 **elaborated-type-specifier** 时, 与注册表的裸类名
+    /// 是同一个类。`union u { … } inst;` 这一成员的类型键是 `Class("union u")`, 而
+    /// `index_class` 按 `ClassDecl.name` 建键 —— 过去两者不合一, 整条
+    /// `x->u.fld[7].rt_rtx` 在模板调用点推不出类型。
+    #[test]
+    fn d224_elaborated_tag_member_type_still_finds_its_fields() {
+        let src = "\
+union rtunion { struct rtx_def *rt_rtx; long rtl_int; };
+struct rtx_def;
+template <typename T, typename U> inline T safe_as_a (U *p) { return p ? (T) p : (T) 0; }
+struct B {};
+struct H6 { union nested { rtunion fld[8]; } u; };
+B *g(H6 *x) { return safe_as_a <B *> (x->u.fld[7].rt_rtx); }
+";
+        native_hir_of_src(src).expect("内联聚合成员链上的字段必须查得到");
+    }
+
+    /// D224 判据 B: 成员只存在于**基类**时, 非限定成员访问沿基类链上溯
+    /// ([class.member.lookup]/1)。GCC 的 `rtx_insn : public rtx_def` 一个自有成员都没有。
+    #[test]
+    fn d224_inherited_member_is_found_through_the_base_chain() {
+        let src = "\
+union rtunion { struct rtx_def *rt_rtx; long rtl_int; };
+struct rtx_def { int code; union u { rtunion fld[8]; long hwint[8]; } u; };
+struct rtx_insn : public rtx_def { int iid; };
+template <typename T, typename U> inline T safe_as_a (U *p) { return p ? (T) p : (T) 0; }
+struct B : rtx_def {};
+B *g(rtx_insn *insn) { return safe_as_a <B *> (((insn)->u.fld[7]).rt_rtx); }
+";
+        native_hir_of_src(src).expect("继承来的成员必须能在基类里查到");
     }
 
     /// **验收面全表**: 三档链接性各走一遍真实降级, 绑定必须一对一。
