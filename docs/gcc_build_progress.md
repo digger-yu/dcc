@@ -846,6 +846,43 @@ gengtype-parse gengtype-state gengtype genmodes genversion`) —— 这是本项
 `t20c` run 7 == g++ 7; `t28c` 7 == 7; `rf2` 6 == 6; `t36` rc=0; `xs4` **仍是硬错** (负向闸门)。
 CPU 全程 `nice 19 + ionice -c2 + systemd-run -p CPUQuota=170%`, `load average` 0.05–0.86, sshd/node 未被挤压。
 
+## 00:10–00:25 实测块 (D217 [basic.name]/1 类型名与同名对象并存, 协调者亲测)
+
+二进制: D216 后 `be30f8f8` → D217 后 `bca377c60d5ed4143d2adab616a22342`。
+回归套件: **2240 passed / 2 failed** (= 23:50 块 2238/2 + 本块新增 2 条; 残留仍是同一对
+`member_access_on_reference_param_drives_instantiation`、`gvn_reuses_prior_add`)。
+
+D216 把 `mode_size` 那一格填掉之后, 25 例的首错是
+`identifier 'mode_class' is not a value (它登记的类别是 enum; 使用点: includes_p)`, 根因是
+`machmode.h:97 + 104` 的**同名并存**:
+
+```cpp
+enum mode_class { MODE_CLASSES, MAX_MODE_CLASS };              // 类型名
+extern const unsigned char mode_class[NUM_MACHINE_MODES];      // 同名的对象
+#define GET_MODE_CLASS(MODE)  ((enum mode_class) mode_class[MODE])
+```
+
+值解析 (`src/cpp/sema.rs` 的 `Ident` 臂) 取的是 `syms[0]` —— 「先登记的那一个」, 于是**类型名把
+同名对象遮住**。登记顺序是实现细节, 拿它当名字解析规则就会让「先写类型」与「先写对象」两种书写
+得到两种结果, 而 C++ 对两者给同一个答案 ([basic.name]/1 允许同一标识符同时是类型与对象)。
+
+- 修复 = 值上下文的选择器 `Sema::select_value_symbol`: 在候选里取第一个**能当值用**的实体
+  (Variable / Function / Method / EnumConstant / Field); 一个都没有时**保留** `syms[0]`,
+  让「纯类型名当值用」那条点名类别的硬错照旧生效 (新增反向护栏测试
+  `pure_type_name_used_as_value_is_still_rejected` 钉住这一点, 不许静默放过)。
+- 实测: `/tmp/t46.cpp`/`t48.cpp` (3 行复刻, g++ 零诊断) 由硬错 → 编过;
+  `/tmp/t49.cpp` 运行值 **23 == g++ 23** (经 `mode_class[2]` 读到 7, 证明取的是对象而不是类型)。
+- generator 探针 (JOBS=3): 首错**再前移一层** —— `mode_class` 从排行里消失, 25 例现在报
+  `'T' not found in qualified name` (依赖限定名 `T::…` 在未实例化的模板定义体里被按具体类解析,
+  下一档, task #29)。通过数仍 8/26。
+
+顺手记下两个**没有**跟着修的观察 (诚实边界, 不是新缺陷):
+* 镜像方向 (类型上下文用同名对象) 在本形状下 g++ **自己也拒绝** (`mode_class m = A;` 报
+  `expected ';' before 'm'`), 而 dcc 接受 —— 这是「过度宽容」的诊断差, 且该书写不在语料里,
+  与真实代码生成无关。
+* `D215` 的成员指针**实参折叠与 `->*` 降级**仍未完成 (task #27 保持 in_progress),
+  `CppExpr::MemberPtr` 现在静默折成 `IntLiteral(0)` 那一位必须在同一档里清掉。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
