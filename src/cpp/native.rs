@@ -554,7 +554,25 @@ fn instantiate_templates_from_decls(
             items: Vec::new(),
         };
         collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
-        let refs = std::mem::take(&mut sink.items);
+        let mut refs = std::mem::take(&mut sink.items);
+        // D269: 类外成员定义的限定前缀 `Tpl<实参>::m` 也是一个完整性使用点
+        // (见 [`outside_class_prefix_ref`])。它走 sink 之外的这条路, 因为实参文本
+        // 只有注册表能换成与使用点同一份编码; 去重与 D264 的块作用域类型守卫都在
+        // `instantiate_class_ref` 里, 与收集器推的引用完全同法。
+        let outside_ref = outside_class_prefix_ref(r.reg, &item.decl);
+        if dbg_tpl_refs {
+            if let CppDecl::MemberFn { class, .. } = &item.decl {
+                eprintln!(
+                    "[tpl] d269-probe class={class:?} ref={:?}",
+                    outside_ref.as_ref().map(|(n, a)| TemplateRegistry::key_for(n, a))
+                );
+            }
+        }
+        if let Some((name, args)) = outside_ref {
+            if !r.seen_class.contains(&TemplateRegistry::key_for(&name, &args)) {
+                refs.push((name, args, item.point.clone()));
+            }
+        }
         // D264: 上面那条 walk 见过的块作用域类型名, 现在交给「调用点推导」那一路
         // (`r.decl` 在下面, 它不经 `push_ref`, 看不见这批名字)。非模板项必须清空,
         // 否则上一个项的名字会把这一项**真实**的实例化请求错误跳过。
@@ -3207,6 +3225,43 @@ fn collect_scope_typedefs(decls: &[CppDecl], out: &mut HashMap<String, MangleTyp
             _ => {},
         }
     }
+}
+
+/// D269: 类外成员定义 `Tpl<实参>::m` 的限定前缀 → 那个特化的实例化请求。
+///
+/// [basic.def.outside]/2: 定义一个成员要求它所属的类**已经定义**; 对类模板特化
+/// 而言那就是「此刻把它实例化出来」(g++ 正是在这里隐式实例化)。此前只有显式特化的
+/// **声明**会推引用 (D204 的 `CppDecl::FullSpec` 臂), 于是「主模板里只写成员原型 +
+/// 定义在类外 + 全 TU 没有别的使用点」这一形状 —— `gcc/is-a.h:196` 声明
+/// `template <typename U> static inline bool test (U *p);`, 定义在
+/// `gcc/gimple.h:964` 的 `is_a_helper <gasm *>::test` —— 在 sema 那一刻查不到实例类:
+/// `out-of-line member 'test': unknown class 'is_a_helper<int *>'`。
+///
+/// 实参文本必须换成与使用点**同一份**编码, 否则同一个特化会得到两个实体 (D170 红线);
+/// 唯一真源是 [`TemplateRegistry::written_spec_args`] (sema 查同名特化用的就是它)。
+fn outside_class_prefix_ref(
+    reg: &TemplateRegistry,
+    d: &CppDecl,
+) -> Option<(String, Vec<MangleType>)> {
+    let (class, body) = match d {
+        CppDecl::MemberFn { class, body, .. } => (class, body),
+        CppDecl::Ctor { class, body, .. } => (class, body),
+        CppDecl::Dtor { class, body, .. } => (class, body),
+        CppDecl::OperatorFn { class, body, .. } => (class.as_ref()?, body),
+        _ => return None,
+    };
+    // 纯声明不要求完整类型 ([temp.inst]/2), 与 `fn_needs` 同一判据。
+    if body.is_decl {
+        return None;
+    }
+    let seg = *crate::cpp::template::split_qualified_depth0(class).last()?;
+    let (base, args_text) = crate::cpp::template::split_template_id_segment(seg);
+    let args_text = args_text?;
+    let args = reg.written_spec_args(base, args_text)?;
+    if args.is_empty() {
+        return None;
+    }
+    Some((base.to_string(), args))
 }
 
 /// 从声明中收集所有模板类型引用 (类模板)
@@ -11143,6 +11198,70 @@ template<> struct ci<0> { using type = long; };
              int caller (int *p) { return uses_local (p); }\n";
         native_hir_of_src(PLAIN_LOCAL)
             .expect("D264: 不依赖形参的体内局部类必须照 D43 拉平 (值对拍 = 7, 与 g++ 相同)");
+    }
+
+    /// D269 [temp.expl.spec]/2: explicit-specialization 的产生式是
+    /// `template < > declaration-seq`, 那条 declaration **未必要是类定义**。
+    ///
+    /// 契约 (a) —— 语法侧: `template <> template <> Ret Tpl<实参>::m (参数) {体}`
+    /// (真源 `gcc/is-a.h:193-196` 主模板 + 成员原型, `gcc/gimple.h:964` 起 20+ 处双头
+    /// 定义) 必须解析成**一条成员函数定义**, 绝不整条降级 Opaque。旧行为在这里
+    /// `expect_ident()` 撞上 `template`/`inline` → `unsupported opaque declaration: <>`
+    /// (18/34 generator TU 首错)。
+    /// 契约 (b) —— 实例化侧: 类外定义 `Tpl<实参>::m` 要求那个特化此刻已定义
+    /// ([basic.def.outside]/2), 所以限定前缀是一条完整性使用点
+    /// (`outside_class_prefix_ref`), 产物里**恰好一枚**该特化的类实体。
+    /// 用「已声明特化」的形状测 (b): 主模板派生 (没有类级特化声明) 的前缀解析还要求
+    /// AST 里带上「这条定义有 `template<>` 头」这一位, 否则与 D204 钉住的非法书写
+    /// (`d204_out_of_line_member_of_undeclared_specialization_stays_error`) 无法区分 ——
+    /// 那是台账 #57, 本站不假装解决。
+    #[test]
+    fn d269_explicit_specialization_header_is_a_declaration_not_an_opaque() {
+        const DOUBLE_HEADER: &str = "template <typename T> struct reinterpret_h\
+             { template <typename U> static inline T cast (U *p) { return (T) p; } };\n\
+             template <typename T> struct is_a_helper : reinterpret_h<T>\n\
+             { template <typename U> static inline bool test (U *p); };\n\
+             struct base_s { int code; };\n\
+             struct der_s { };\n\
+             template <> template <>\n\
+             inline bool is_a_helper <der_s *>::test (base_s *p)\n\
+             { return p->code == 42; }\n";
+        let mut p = CppParser::new(DOUBLE_HEADER.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().expect("D269(a): 双头成员定义必须解析");
+        let opaque: Vec<&String> = decls
+            .iter()
+            .filter_map(|d| match d {
+                CppDecl::Opaque(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            opaque.is_empty(),
+            "D269(a): 整条特化定义不许降级成 Opaque, 实得: {opaque:?}"
+        );
+        assert!(
+            matches!(decls.iter().find(|d| matches!(d, CppDecl::MemberFn { .. })), Some(_)),
+            "D269(a): 双头后面那条声明必须是 MemberFn, 实得: {decls:?}"
+        );
+
+        // (b) 前缀驱动实例化: 与真源同形, 但类级特化已声明 (解析走 D204 那条真源)。
+        const WITH_DECLARED_SPEC: &str = "template <typename T> struct box_t\
+             { static bool test (T *p); };\n\
+             template <> struct box_t<int *> { static bool test (int *p); };\n\
+             template <> inline bool box_t<int *>::test (int *p) { return p != 0; }\n";
+        native_hir_of_src(WITH_DECLARED_SPEC)
+            .expect("D269(b): `template<>` 头后的类外成员定义必须编得动");
+        let names = d268_emitted_instance_names_of_src(WITH_DECLARED_SPEC)
+            .expect("D269(b): 带头的类外成员定义不许降级成 Opaque");
+        let hits: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("__dcc_template_box_t"))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "限定前缀 box_t<int *> 必须对应恰好一枚实体, 实得: {names:?}"
+        );
     }
 
     /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
