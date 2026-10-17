@@ -2211,13 +2211,13 @@ impl<'a> TplResolver<'a> {
             return;
         }
         let mut tys: Vec<MangleType> = Vec::with_capacity(args.len());
-        for a in args.iter() {
+        for (i, a) in args.iter().enumerate() {
             match infer_expr_ty(a, &self.env) {
                 Some(t) => tys.push(t),
                 // 推不出某个实参类型: 不做隐式实例化 (保守, 也不能据此报无匹配)
                 None => {
                     if std::env::var_os("DCC_TPL_DEBUG").is_some() {
-                        eprintln!("[tpl] {name}: 实参类型推导失败");
+                        eprintln!("[tpl] {name}: 实参类型推导失败 arg#{i} {a:?} got={tys:?}");
                     }
                     return;
                 },
@@ -2664,16 +2664,9 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             .and_then(|c| env.class_fields.get(c))
             .and_then(|m2| m2.get(m))
             .cloned(),
-        CppExpr::Member(o, m) => {
+        CppExpr::Member(o, m) | CppExpr::PtrMember(o, m) => {
             let bt = infer_expr_ty(o, env)?;
-            field_of(&bt, m, env)
-        },
-        CppExpr::PtrMember(o, m) => {
-            let bt = infer_expr_ty(o, env)?;
-            match bt {
-                MangleType::Pointer { to: inner, .. } => field_of(&inner, m, env),
-                _ => None,
-            }
+            field_of(&member_object_ty(bt), m, env)
         },
         CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
         CppExpr::AddrOf(x) => infer_expr_ty(x, env).map(|t| MangleType::ptr(Box::new(t))),
@@ -2701,13 +2694,12 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             }
             // M53: 成员调用 `h.get()` / `p->get()` 也是函数模板实参的常见形态.
             // 之前只当 None 回去, 使 `id(h.get())` 整个调用点不被实例化.
+            // D259: 对象类型经 `member_object_ty` 归一 (引用层任意多, 再吃一层指针),
+            // `vec<T> *&v` 的 `v->address ()` 以前在这里被判成「不是指针」而推不出。
             CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
                 let bt = infer_expr_ty(obj, env)?;
-                let owner = match bt {
-                    MangleType::Pointer { to: inner, .. }
-                    | MangleType::Reference { to: inner, .. } => class_owner_of(&inner),
-                    other => class_owner_of(&other),
-                }?;
+                let owner = class_owner_of(&member_object_ty(bt))?;
+                trace_owner_miss(env, &owner, m);
                 env.class_mfns.get(&owner)?.get(m.as_str()).cloned()
             },
             CppExpr::QualifiedAccess(_, n) => env.fn_ret.get(n.as_str()).cloned(),
@@ -2719,9 +2711,8 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             },
             crate::cpp::parser::UnaryOpKind::Deref => {
                 let t = infer_expr_ty(x, env)?;
-                match t {
-                    MangleType::Pointer { to: inner, .. }
-                    | MangleType::Reference { to: inner, .. } => Some(*inner),
+                match peel_refs(t) {
+                    MangleType::Pointer { to: inner, .. } => Some(*inner),
                     _ => None,
                 }
             },
@@ -2738,10 +2729,9 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             | crate::cpp::parser::BinOpKind::LOr => Some(MangleType::Bool),
             // `a[i]` 的元素类型 = 基类型解引用
             crate::cpp::parser::BinOpKind::Index => {
-                let t = infer_expr_ty(l, env)?;
+                let t = peel_refs(infer_expr_ty(l, env)?);
                 let hit = match &t {
-                    MangleType::Pointer { to: inner, .. }
-                    | MangleType::Reference { to: inner, .. } => Some((**inner).clone()),
+                    MangleType::Pointer { to: inner, .. } => Some((**inner).clone()),
                     MangleType::Array(inner, _) => Some((**inner).clone()),
                     MangleType::ArrayDyn(inner, _) => Some((**inner).clone()),
                     _ => None,
@@ -2767,9 +2757,65 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
     }
 }
 
+/// 剥掉**任意层**引用 ([dcl.ref]/1: 引用不是新对象, 是所指对象的别名; 表达式先做
+/// 引用调整, 所以 `T *`、`T *&`、`T * const &` 三种书写指的是同一个对象)。
+///
+/// 要剥几层由类型的形状决定, 写死一层就会在「引用到指针」这类声明上断掉:
+/// GCC `gcc/vec.h:342` 的 `va_heap::release (vec<T, va_heap, vl_embed> *&v)` 里
+/// `v->address ()` 以前被判成「不是指针」, 实参类型推不出 ⇒ `vec_destruct` 的调用点
+/// 不改写 ⇒ `undeclared identifier: vec_destruct` (实测 D259 之后 generator 榜首)。
+/// 与 D254 同一口径。
+fn peel_refs(t: MangleType) -> MangleType {
+    let mut t = t;
+    loop {
+        match t {
+            MangleType::Reference { to, .. } => t = *to,
+            other => break other,
+        }
+    }
+}
+
+/// 成员访问的**对象**类型归一: 先剥引用层, 再吃一层指针。
+///
+/// 指针层对 `.` 也剥: `(*p).m` / `p[0].m` 的对象类型同样是指针, 与 M53 旧的
+/// 「`.|->` 合并、剥一层」行为一致, 不新增误接受。类类型的 `->` 只有走
+/// `operator->` 才合法 (未实现), 交回原类型让类表判定。
+fn member_object_ty(ty: MangleType) -> MangleType {
+    match peel_refs(ty) {
+        MangleType::Pointer { to, .. } => *to,
+        other => other,
+    }
+}
+
+/// D259 诊断: 「对象类型 → 类表键」这一步断掉时打印**求得的键**与**同子串的已有键**。
+/// 成员访问推不出类型有两种病因相反的表现: 实例类根本没进表 (登记缺口), 与类在表里
+/// 但键的**拼法**不同 (任务 #39 的拼写依赖 key)。前者要补登记, 后者要统一身份,
+/// 只看 `推导失败` 无法区分, 所以把键名与候选一起打出来。
+fn trace_owner_miss(env: &TplEnv, owner: &str, member: &str) {
+    if std::env::var_os("DCC_TPL_DEBUG").is_none() {
+        return;
+    }
+    if env.class_fields.contains_key(owner) || env.class_mfns.contains_key(owner) {
+        return;
+    }
+    let mut alike: Vec<&String> = env
+        .class_fields
+        .keys()
+        .chain(env.class_mfns.keys())
+        .filter(|k| k.contains(owner))
+        .take(6)
+        .collect();
+    alike.sort();
+    eprintln!(
+        "[tpl] owner-miss member={} owner={} alike={:?}",
+        member, owner, alike
+    );
+}
+
 /// 取类类型的字段类型 (`bt` 可以是 Class / Template / 已实例化名)
 fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
     let owner = class_owner_of(bt)?;
+    trace_owner_miss(env, &owner, field);
     // D224: 被访问的成员可能**只存在于基类**里 —— GCC 的
     // `struct rtx_insn : public rtx_def` 没有任何自有成员, `(insn)->u` 的 `u` 全部来自
     // 基类 ([class.member.lookup]/1: 非限定成员名先在派生类里找, 再沿基类链上溯)。
@@ -10896,5 +10942,69 @@ template<> struct ci<0> { using type = long; };
         let e = native_hir_of_src("int a[Nope::missing];\nint f(){return 0;}")
             .expect_err("D197: 查无此名的边界必须硬错");
         assert!(e.contains("array bound 'Nope::missing'"), "实得: {e}");
+    }
+
+    /// D259 [expr.ref]/1-2 + [dcl.ref]/1: **引用到指针**的形参上做成员访问, 必须仍能
+    /// 推出实参类型并驱动自由模板的隐式实例化。
+    ///
+    /// 真源形状是 GCC `gcc/vec.h:342` 的
+    /// ```cpp
+    /// template<typename T> void va_heap::release (vec<T, va_heap, vl_embed> *&v)
+    ///   { vec_destruct (v->address (), v->length ()); }
+    /// ```
+    /// 形参类型是 `vec * &` —— 引用层与指针层**叠在一起**。成员访问只剥一层时
+    /// `v->address ()` 推不出类型, 于是 `vec_destruct` 的模板实参无从推导, 调用点
+    /// 不被改写成单态化名字, 落回 sema 只剩一句 `undeclared identifier: vec_destruct`。
+    #[test]
+    fn reference_to_pointer_param_drives_member_deduction() {
+        let src = r#"
+template <typename T> struct vec { T *address (); unsigned length (); };
+template <typename T> inline void vec_destruct (T *dst, unsigned n) { (void) dst; (void) n; }
+template <typename T> void release (vec<T> *&v) { vec_destruct (v->address (), v->length ()); }
+void use (vec<char> *&v) { release (v); }
+"#;
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let out = lower_decls_native(&decls).expect("引用层不得断掉成员推导");
+        let names: Vec<String> = out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) if f.body.is_some() => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("__dcc_tplfn_vec_destruct")),
+            "调用点必须被改写成 vec_destruct 的单态化实体, 实得: {names:?}"
+        );
+    }
+
+    /// D259 [expr.new]/1,7 + 替换的**拼写**合同: `::new (p) T ()` 里 `T` 代入成指针类型
+    /// 后, `CppExpr::PlacementNew.ty` 必须还是 C++ 源码拼写。
+    ///
+    /// 该字段的合同由消费端决定: sema 用 `type_name_to_cxx_type` 把拼写读回类型
+    /// (认 `char*`、`unsigned char`、类名)。以前替换失败时退回 `type_key` —— 那是
+    /// **mangle key**, 只用于身份比较, 不是任何语法 —— 于是 `T = char *` 写成
+    /// `p_char`, 一条合法的 placement new 被判成 `unknown type name: p_char`
+    /// (GCC `gcc/vec.h` 的 `vec_construct`, generator 榜首)。
+    #[test]
+    fn qualified_placement_new_substitutes_a_source_spelling() {
+        let src = r#"
+template <typename T> void construct (T *dst) { ::new (static_cast<void *> (dst)) T (); }
+void use (char **p) { construct (p); }
+"#;
+        native_hir_of_src(src).expect("`::new (p) T ()` 必须解析并单态化 (T = char *)");
+
+        // 同一替换在标量 / 数组 new 上也不许落回 mangle key。
+        let src = r#"
+template <typename T> T *mk () { return new T (); }
+template <typename T> T *mkn () { return new T[2]; }
+char **mkp () { return mk<char *> (); }
+char **mkn2 () { return mkn<char *> (); }
+"#;
+        native_hir_of_src(src)
+            .expect("`new T` / `new T[n]` 的 T 代入指针后必须仍是源码拼写");
     }
 }

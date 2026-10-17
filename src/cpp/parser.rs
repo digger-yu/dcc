@@ -17736,6 +17736,20 @@ impl<'a> CppParser<'a> {
             self.bump();
             return Ok(CppExpr::IntLit(0));
         }
+        // D259 [expr.new]/1,7: `:: new (placement-args) T ()` —— GCC `gcc/vec.h` 的
+        // `vec_construct`/`vec_safe_grow` 全用这一写法。前置 `::` 的语义是「只用全局
+        // 分配函数, 不查类作用域的 `operator new` 重载」; 本前端还不支持用户写的
+        // `operator new` 重载 (因此也没有可跳过的类作用域版本), 这里把 `::` 消费掉后
+        // 交同一条 `parse_new` 真源, 不另造节点。
+        if matches!(&self.peek, Some(CppTok::ColonColon(_)))
+            && matches!(
+                self.peek_after_peek(),
+                Some(CppTok::Kw(CppKw::New, _))
+            )
+        {
+            self.bump(); // '::'
+            return self.parse_new();
+        }
         if self.at(CppKw::New) {
             return self.parse_new();
         }

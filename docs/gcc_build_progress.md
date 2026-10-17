@@ -2172,3 +2172,41 @@ lowering 首错即停 (#23) 让每个 TU 只露出最浅的一条墙, 计数不�
 `alignas (tree_node) unsigned char buf[…]`, `CppStmt::LocalVar` 无处存要求) 与
 **记录级** (`vec.h:1387` `struct alignas (T) U {…}`, 需接 `ClassAbi.align`)。这两处今天
 仍是响错的 OpaqueStmt, 不是静默错布局。
+
+## D259 (2026-10-17): `::new (p) T ()` 与「引用层数」——成员访问只剥一层类型，推导整条断掉
+
+`va_heap::release` 那面墙下沉到榜首后，症状是一句看不出根因的
+`undeclared identifier: vec_destruct`。三段彼此独立的缺口叠在一起：
+
+**(1) `::new` 前缀形态从不被解析。** `vec_construct` 全写 `::new (static_cast<void *> (dst)) T ();`
+([expr.new]/7: 前置 `::` = 只用全局分配函数，不查类作用域重载)。词法给得出 `::`、`new`，
+但语句/表达式路径只在 `at(CppKw::New)` 上分派，于是整条语句连同下一条一起被吞成
+`OpaqueStmt`。修法是消费掉 `::` 后交回同一条 `parse_new` 真源，不另造节点。
+
+**(2) 替换把源码拼写写成了 mangle key。** `CppExpr::New/.NewArr/.PlacementNew` 的 `ty` 是
+**拼写**字段 (合同在消费端: `Sema::type_name_to_cxx_type` 认 `char*`、`unsigned char`、类名)。
+替换 `T` 成功后若结果不是 `Class`，旧代码退回 `type_key(&other)` —— 那是**身份比较**用的
+mangle 串。`T = char *` 于是写成 `p_char`，一条合法的 placement new 报
+`unknown type name: p_char`。三处同一形状，收进唯一的 `substitute_type_spelling`，
+渲染走 `mangle_type_to_text` (与字段合同同侧)。
+
+**(3) 成员访问只剥**一层**类型。** 这是 `undeclared identifier` 的真根因:
+`vec<T, va_heap, vl_embed> *&v` 的引用层与指针层叠在一起，`infer_expr_ty` 的
+`Member/PtrMember` 与成员调用臂各只剥一层，于是 `v->address ()` 推不出类型 ⇒
+`vec_destruct` 的实参表拿不到 ⇒ [temp.deduct] 判死 ⇒ 调用点不改写 ⇒ sema 只剩一个
+找不到的名字。新增 `peel_refs` / `member_object_ty` 两条原语，把「要剥几层」交还给
+类型形状 ([expr.ref]/1-2 + [dcl.ref]/1)，`*p` ([expr.unary.op]/1) 与 `p[i]`
+([expr.sub]/1，等价 `*(p+i)`) 同批改正 —— 旧的 Deref 臂把 `T *&` 解引用成 `T *`，
+是同一个「一层」假设的另一半。诊断补 `owner-miss` (区分「实例没进类表」与「键的
+拼法不同」= 任务 #39) 与推导失败的 `arg#` 原文。
+
+实测: `vec.h:342` 最小形状 (`/tmp/d259/r1..r3.cpp`) 三例编译通过且无推导失败；
+`genattr.cc` 首错从 `undeclared identifier: vec_destruct` 移到
+`unsupported statement kind: OpaqueStmt(" std::pair<mem_location *, mem_usage *> mem_pair_t;…")`
+—— 即**块作用域 typedef** (#50, [dcl.typedef]/1)，下一条墙。新增
+`reference_to_pointer_param_drives_member_deduction` (钉住「调用点必须被改写成单态化
+实体」) 与 `qualified_placement_new_substitutes_a_source_spelling` (钉住拼写合同，
+含 `new T` / `new T[n]`)。套件 2268 passed / 2 既有失败，零回归。
+
+未覆盖 (刻意留下，均响错不静默): 类类型 `->` 走 `operator->` 的重载形态 (未实现，
+`member_object_ty` 把类类型交回类表判定，行为与旧的一致)；块作用域 `typedef` (#50)。
