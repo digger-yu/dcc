@@ -3286,6 +3286,20 @@ fn collect_template_refs_from_expr(
         // 无关特化塞进工作表 (那是静默错值的形状)。
         CppExpr::Member(o, _) | CppExpr::PtrMember(o, _) => {
             if let CppExpr::Ident(n) = &**o {
+                if std::env::var("DCC_TPL_MEMACCESS").is_ok() {
+                    // #43: 「函数实例的体不贡献引用」断在哪一层 —— 体根本没走到这条臂,
+                    // 还是走到而 `lookup_var` 没命中形参名? 两者的修法完全不同。
+                    eprintln!(
+                        "[tpl] maccess {} ident={} lookup={:?}",
+                        if matches!(e, CppExpr::PtrMember(..)) {
+                            "->"
+                        } else {
+                            "."
+                        },
+                        n,
+                        out.lookup_var(n)
+                    );
+                }
                 if let Some(declared) = out.lookup_var(n) {
                     // `.` 剥引用, `->` 剥指针; 剩下的目标类型按 `Complete` 收集
                     // (别名会由 `MangleType::Class` 臂自己穿透)。
