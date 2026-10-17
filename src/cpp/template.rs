@@ -930,6 +930,24 @@ impl TemplateRegistry {
         let name = match &decl {
             CppDecl::Class(c) => c.name.clone(),
             CppDecl::FreeFn { name, .. } => name.clone(),
+            // D251: 成员函数模板也是**函数模板** ([temp.decls]/1.2: 成员函数模板的
+            // 声明在类体内, 定义可以在类外), 以前只认 Class/FreeFn 两支, 于是
+            // `struct va_heap { template<typename T> static void reserve (…) }`
+            // (gcc/vec.h:282) 连同它的类外定义 (`va_heap::reserve`, vec.h:304) 都
+            // 根本不进注册表, 限定调用点也就无从推导。名字要按**限定**口径登记
+            // (`class` 字段就是所属类): 类内声明与类外定义于是同一个键, 后到的
+            // 定义覆盖前到的声明 (同一 fingerprint, 见 `register_with_prefix`)。
+            CppDecl::MemberFn {
+                class,
+                name,
+                ..
+            } => {
+                if class.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}::{}", class, name)
+                }
+            },
             _ => return None,
         };
         // G12: Determine which params are packs
