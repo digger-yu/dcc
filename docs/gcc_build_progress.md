@@ -1790,6 +1790,33 @@ emit#73 ns=[]     __dcc_template_wi_int_traits_trailing_wide_int_storage  bases=
   「不猜」闸门。改动点: `collect_templates_from_decl` 记普通类归属 + `canonical_name`
   扫这张表 + 测试针改形。三者一起才成立, 缺任何一条都会把 18 TU 的墙换成 2 条回归。
 
+### 08:16 再试: 「普通类归属」这条**不该新造**, 现成的那条才对 (仍 red, 已再次回退)
+
+把 08:09 记的「补一条普通类归属表」先按最省事的写法试了一版 (在 `canonical_name`
+的前缀扫描里再串上 `plain_classes.keys()`), 结果**更坏**: `d204_` 子集从 12/2 变成
+11/3 —— 多红的 `d204_elided_and_written_default_args_resolve_to_same_class_id`
+(`undeclared tpl static access: get`) 是因为 `plain_classes` 里除了源码作用域的普通类
+还装着**实例化出来的类 / 嵌套类**, 它们的短名把主模板名 `A` 顶成了
+「带前缀的名字」, 类头解析随即落空。该臂已撤回。
+
+正确的现成真源是 D204 自己留下的两件事:
+
+1. `type_name_prefixes` + `canonical_type_arg_name` (template.rs:3258) —— 只记
+   **命名空间作用域**的类型名 (`index_plain_class_rec` 里 `is_nested` 为假才
+   `note_type_name_prefix`), 歧义 / 形参名 / 已限定一律不折; `fold_arg` 的 `Class`
+   臂已经在用它把裸名实参折成 `ns::X` (那段代码的注释写的就是本例
+   `tr<X>` / `ns::tr<ns::X>`)。
+2. `find_full_spec` 的**兜底**比较 (template.rs:2986) 两侧都过
+   `fold_args` + 默认实参补齐, 口径对称; 但它的**快路** (2968) 拿
+   `full.specific_args` 的**原始**形态去比已经折过的查询实参 —— 非对称。
+   旧实现里这条非对称被短名键 `tr` 掩盖 (查询与存储两侧都写裸名), 模板键改成
+   命名空间精确之后掩盖消失。
+
+⇒ 下一版 (1)+(2) 落地时的**第三件事**因此不是造新表, 而是把快路也改成两侧同折
+(与兜底同一口径), 并复跑 `d204_` 子集确认 `unknown class 'ns::tr<…>'` 这条真消失。
+本轮未验证到那一步, 已整体回退到 D240 (共享二进制 `990cf69c…` 不变, 工作树
+`src/` 干净), 判据留在任务 #39。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
