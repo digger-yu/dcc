@@ -1312,6 +1312,67 @@ D232 之后榜首换成 (19/26)
 `m8a`/`m8b` 这对夹具是现成判据 (改完必须两条形都绿, 且 `/tmp/sa/m3.cpp` 与
 `/tmp/sa/m6.cpp` 运行时 `0` == g++ 不许退化)。
 
+## D233 (2026-10-17 04:16–04:53): 「自指 typedef」的判据是**作用域同一性**, 不是拼写相同
+
+### 先纠正上一条 (D232 后续) 我自己的归因
+
+上一块断言「这是两处、且只有两处的工作」—— **两处都不成立**, 现按实测撤回:
+
+1. 我把 `DCC_D233_TRACE` 打出来的 `Typedef(from_int<-Class("from_int"))` 读成了
+   「parser 把嵌套名限定符截掉了」。用一个临时单测直接打印 `parse_top_level()` 的
+   类体成员, 真相是 parser **完全正确**:
+   `Typedef { target: TplMember{ name:"mode_traits", args:[Class("scalar_mode")],
+   tail:[TplSegment{"from_int"}] }, name:"from_int" }`。
+   那个 `Class("from_int")` 是**展开器/`convert_type` 走完
+   `TemplateRegistry::resolve_type_chain` 之后的结果** (D212/D232 的登记约定:
+   嵌套 enum/嵌套类按**自己的名字**作键), 不是解析产物。
+2. 因此「sema 符号表缺 template-id → 实例的桥」也不成立 —— 链解析在 sema 问
+   `convert_type` 之前就已经把目标交出来了。上一轮照这条假设改的
+   `resolve_nested_type_name` 实测**墙纹丝不动**, 已整体 revert。
+
+### 真根因 (一行判据)
+
+`sema.rs` 类体成员 `CppDecl::Typedef` 臂里的
+`self_forward_decl = matches!(target, Class(t) if !t.contains("::") && t == name)`
+只比**拼写**。GCC `gcc/machmode.h:486` 的
+`class scalar_mode { typedef mode_traits<scalar_mode>::from_int from_int; }`
+其链解析结果恰好就是 `Class("from_int")` —— 别名名与目标名同拼写, 于是这条**真实**
+的成员别名被当成 `typedef struct X X;` 那样的空声明**静默丢掉**, 引用点
+`scalar_mode::from_int (v)` ([expr.type.conv]) 在类作用域查无此名。
+
+C++ 侧的判据本来就不是拼写: `typedef struct X X;` 之所以什么也不声明, 是因为
+限定符为空、`X` 在**同一个作用域**里就是本类自己 (injected-class-name); g++ 对
+`class X { typedef struct X X; }` 直接报 `‘X::X’ has the same name as the class in
+which it is declared` (实测 `/tmp/d233/q1.cpp`)。所以把守卫改成
+「目标不带 `::` ∧ 与别名同名 ∧ **该名字就是本类自己**」, 两条语义各归其位:
+
+| 夹具 | 写法 | g++ | dcc |
+| --- | --- | --- | --- |
+| `/tmp/sa/m8a.cpp` | `mode_traits<scalar_mode>::from_int (v)` | 干净 | 通过 (改前也通过) |
+| `/tmp/sa/m8b.cpp` | `scalar_mode::from_int (v)` 经成员别名转一手 | 干净 | **改后通过** |
+| `/tmp/d233/p3.cpp` | 非模板版 `typedef Outer::E E;` + `Use::E(0)` | 干净 | 通过 (说明丢的只是链式那一支) |
+| `/tmp/d233/q1.cpp` | `class X { typedef struct X X; }` | **报错** (C++ 本就禁止) | 仍按空声明跳过 |
+
+判据落点 [src/cpp/sema.rs:12063](file:///root/dcc/src/cpp/sema.rs#L12063),
+回归测试 `cpp::native::tests::d233_member_typedef_named_like_its_target_is_registered`
+与 `…self_forward_declaring_member_typedef_is_still_skipped` (一正一反, 后者锁住守卫
+不被整条删掉)。
+
+### 度量 (二进制 md5 前缀 2873bc90, 共享 `target/release/dcc`)
+
+- 单测 `cargo test --release --lib -- --test-threads=1`: **2255 passed / 2 failed**
+  = 基线 2253/2 + 本次新增 2, 两条失败仍是老的
+  (`cpp::sema::tests::member_access_on_reference_param_drives_instantiation`、
+  `ssa_gvn::tests::gvn_reuses_prior_add`) —— **零回归**。
+- `/tmp/sa/m6.cpp` 运行时输出 `0` == g++ 的 `0`; m3/m5 编译干净。
+- generator 探针 (JOBS=3, 34 只): 仍 **8 通过 / 26 失败**, 但**墙换了一整面** ——
+  `from_int` 那条首错**归零** (原 19 例)。降级在首个硬错即止 (任务 #23), 所以清掉
+  一面墙表现为「这些 TU 露出下一面墙」而不是计数上涨。新榜首:
+  14 × `unsupported opaque declaration: 4];` (即任务 #31: 内联聚合/实例声明符上的
+  数组层被丢)、6 × `no matching function for call to 'vec_safe_space(…)'`、
+  5 × `unsupported opaque declaration:  vnull vNULL{ };`、1 × `maybe_ne(…)`、
+  1 × `fscanf` 逗号表达式 OpaqueStmt。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
