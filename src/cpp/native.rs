@@ -1623,6 +1623,51 @@ impl<'a> TplResolver<'a> {
             return;
         }
         let anchor = self.reg.anchor_of(name);
+        // #44: 选定候选的**来源**必须能看出来 —— 类内声明 (`is_decl`) 与类外定义是同一个
+        // 模板实体的两行 AST, 若注册表里两者都在而推导取了声明那一枚, 产出的就是
+        // 「有引用无定义」的符号 (`nm` 里 `U`), 编译能过链接必炸。候选条数一起打,
+        // 用来判指纹是否把同一个实体登记了两次。
+        if std::env::var("DCC_TPL_DEBUG").is_ok() {
+            let cands = self
+                .reg
+                .templates
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.name == name)
+                .map(|(i, t)| match &t.decl {
+                    // #44: 两条同名候选的**登记名**与 AST 里的 (class, name) 必须一起打 ——
+                    // 只打 `is_decl` 会把「同一实体两条候选」与「两条不同名的候选」混成一样
+                    // (实测把候选按类型并起来反而让 `heap::reserve` 整条消失, 就是因为
+                    //  幸存的那条登记的是**不带类前缀**的裸名)。
+                    CppDecl::FreeFn {
+                        body, name, ..
+                    } => format!(
+                        "{}:fn(reg={} name={} is_decl={})",
+                        i,
+                        t.name,
+                        name,
+                        body.is_decl
+                    ),
+                    CppDecl::MemberFn {
+                        class,
+                        name,
+                        body,
+                        ..
+                    } => format!(
+                        "{}:mf(reg={} class={} name={} is_decl={})",
+                        i, t.name, class, name, body.is_decl
+                    ),
+                    other => format!(
+                        "{}:{}(reg={})",
+                        i,
+                        decl_kind_name(other).0,
+                        t.name
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!("[tpl] fninst name={} idx={} cands=[{}]", name, idx, cands);
+        }
         if let Some(inst) = self.reg.instantiate_fn_at(idx, name, args) {
             let renamed = rename_tpl_fn_inst(&inst, name, idx, args);
             if let CppDecl::FreeFn { ret, name: rn, .. } = &renamed {
