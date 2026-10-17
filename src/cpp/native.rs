@@ -6838,6 +6838,44 @@ scalar_int_mode f (machine_mode m) { return my_dyn_cast<scalar_int_mode> (m); }
         native_hir_of_src(src).expect("限定嵌套 enum 必须能作函数式转换的目标类型");
     }
 
+    /// D233 [dcl.typedef]/1: 「`typedef X X;` 是空声明」的判据是**作用域同一性**,
+    /// 不是拼写相同。`typedef mode_traits<scalar_mode>::from_int from_int;` 的链解析
+    /// 结果按 D212/D232 的登记约定就是键 `Class("from_int")` —— 与别名同名, 旧判据
+    /// 据此把它当自指前向声明丢掉, 引用点 `scalar_mode::from_int (v)` 于是报
+    /// `'from_int' not found in qualified name` (GCC `gcc/machmode.h:486`,
+    /// 实测 generator 19/26 TU 的首错; 牙: 把 `Sema::build_class_member` 的
+    /// `self_forward_decl` 退回 `t == name` 一支即翻红)。
+    #[test]
+    fn d233_member_typedef_named_like_its_target_is_registered() {
+        let src = "\
+enum machine_mode { VOIDmode, MAX_MACHINE_MODE };
+template<typename T> struct mode_traits { enum from_int { dummy = MAX_MACHINE_MODE }; };
+class scalar_mode {
+public:
+  typedef mode_traits<scalar_mode>::from_int from_int;
+  scalar_mode () {}
+};
+auto b (int v) { return scalar_mode::from_int (v); }
+";
+        native_hir_of_src(src).expect("别名与目标同名但住在别的类作用域时仍须登记");
+    }
+
+    /// D233 的另一半: 真正被 C++ 禁止的自指形态 (`class X { typedef struct X X; }`,
+    /// g++ 报 `‘X::X’ has the same name as the class in which it is declared`) 必须
+    /// 继续被跳过, 否则本类作用域里同名符号会既有类别名又有别名。
+    #[test]
+    fn d233_self_forward_declaring_member_typedef_is_still_skipped() {
+        let src = "\
+class X {
+public:
+  typedef struct X X;
+  int v;
+};
+int f () { X a; a.v = 1; return a.v; }
+";
+        native_hir_of_src(src).expect("自指前向声明形态不能因新判据变成硬错误");
+    }
+
     /// **验收面全表**: 三档链接性各走一遍真实降级, 绑定必须一对一。
     ///
     /// 缺陷 (D175 本体): `native.rs` 把 `is_inline` 解构出来后就丢弃, 并在

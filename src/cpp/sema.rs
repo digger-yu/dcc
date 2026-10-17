@@ -12067,11 +12067,32 @@ impl Sema {
                 // (历史实现直接丢弃, 导致所有依赖嵌套 typedef 的 stdlib _traits_
                 // 头与用户代码都退化)。
                 // 依赖类型此刻可能解析不了, 保持宽松跳过, 不变成硬错误。
-                // 只跳过真正的自指前向声明形态 `typedef struct X X;` —— 必须限定
-                // 目标名不带 `::`，否则 `typedef typename Iter::value_type value_type;`
-                // 这类「成员名 = 嵌套名末段」的合法别名会被误丢。
+                //
+                // D233 [dcl.typedef]/1: 「自指前向声明」`typedef struct X X;` 之所以
+                // 什么也不声明, 判据是**作用域同一性** —— 目标名在本类作用域里就是
+                // 本类自己 (injected-class-name)。旧判据只比拼写 (「目标不带 `::` 且
+                // 与别名同名」), 于是把
+                // ```cpp
+                // class scalar_mode {
+                //   typedef mode_traits<scalar_mode>::from_int from_int;
+                // };
+                // ```
+                // (GCC `gcc/machmode.h:486`) 一并误杀: 实例展开器把那条限定类型 id
+                // 链解成嵌套 enum 的键 `Class("from_int")` (D212/D232 的登记约定),
+                // 于是「目标 == 别名」在拼写上成立 —— 可它住在
+                // `mode_traits<scalar_mode>` 的作用域里, 是货真价实的成员别名。
+                // 丢掉它, 引用点 `scalar_mode::from_int (v)` 的函数式转换就在类作用域
+                // 里找不到成员 (实测 generator 19/26 TU 的首错)。
+                let owner_name = self
+                    .get_symbol(class_id.as_symbol())
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
                 let self_forward_decl = matches!(target,
-                    MangleType::Class(t) if !t.contains("::") && t == name);
+                    MangleType::Class(t)
+                        if !t.contains("::")
+                            && t == name
+                            && elaborated_tag_name(t).unwrap_or(t.as_str())
+                                == owner_name.as_str());
                 if !self_forward_decl {
                     if let Ok(ty) = self.convert_type(target) {
                         self.add_symbol(name.clone(), CxxSymbolKind::TypeAlias, ty, access);
