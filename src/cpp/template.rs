@@ -1491,6 +1491,23 @@ impl TemplateRegistry {
         td: &TemplateDecl,
         call_arg_tys: &[MangleType],
     ) -> Option<Vec<MangleType>> {
+        self.deduce_args_with_prefix(td, call_arg_tys, &[])
+    }
+
+    /// [`Self::deduce_args`] 的带前缀形态 (D222)。
+    ///
+    /// [temp.arg.explicit]/3: 函数模板的显式实参表**可以只给前缀** —— 未显式给出的
+    /// 尾部形参按普通调用一样从实参类型推导; 显式给出的那些**不再推导**, 而若推导
+    /// 结果与显式值不同则候选不可行 (deduction fails)。这里因此把前缀直接**作为已知
+    /// 绑定注入**同一条 `collect_bindings` → 默认值 → `resolve_args` 流程:
+    /// 已绑定的槽位由 [`Self::deduced_for`] 取到显式值, 推导若给出**不同**值就是它
+    /// 既有的冲突失败, 两种来源共用一个真源, 不另写第二份推导机。
+    fn deduce_args_with_prefix(
+        &self,
+        td: &TemplateDecl,
+        call_arg_tys: &[MangleType],
+        prefix: &[MangleType],
+    ) -> Option<Vec<MangleType>> {
         // 从函数参数类型推导: 形参类型中出现的形参名 ← 实参类型
         let fn_params: Vec<MangleType> = match &td.decl {
             CppDecl::FreeFn { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
@@ -1521,7 +1538,14 @@ impl TemplateRegistry {
         let has_pack = fn_params
             .iter()
             .any(|t| matches!(t, MangleType::VariadicPack(_)));
-        let mut bindings: Vec<(String, MangleType)> = Vec::new();
+        // D222: 显式前缀 = 这些形参的已知绑定, 后续推导不得覆盖它
+        // (给出不同值即冲突 -> 候选不可行, 见本函数文档)。
+        let mut bindings: Vec<(String, MangleType)> = prefix
+            .iter()
+            .enumerate()
+            .take(td.param_names.len())
+            .map(|(i, t)| (td.param_names[i].clone(), t.clone()))
+            .collect();
         let mut pi = 0usize;
         let mut ci = 0usize;
         while pi < fn_params.len() {
@@ -1615,6 +1639,32 @@ impl TemplateRegistry {
             }
             Some((i, r))
         })
+    }
+
+    /// [`Self::normalize_args`] 的**部分显式实参**形态 (D222, [temp.arg.explicit]/3)。
+    ///
+    /// `explicit_args` 是调用点写出来的那段前缀 (可短于形参表), `call_arg_tys` 是
+    /// 调用实参的类型, 用于推导剩下的尾部形参。仅在 `explicit_args` 短于形参表时
+    /// 尝试 —— 全元数与「省略带默认值的尾部」仍归 [`Self::normalize_args`]
+    /// (它同时管 `requires` 与默认实参), 两条路不互相抢先。
+    pub fn normalize_args_partial(
+        &self,
+        name: &str,
+        explicit_args: &[MangleType],
+        call_arg_tys: &[MangleType],
+    ) -> Option<(usize, Vec<MangleType>)> {
+        self.call_candidates_named(name)
+            .into_iter()
+            .find_map(|(i, td)| {
+                if explicit_args.len() >= td.param_names.len() {
+                    return None;
+                }
+                let r = self.deduce_args_with_prefix(td, call_arg_tys, explicit_args)?;
+                if !self.signature_is_viable(td, &r) {
+                    return None;
+                }
+                Some((i, r))
+            })
     }
 
     /// [temp.deduct]/8: 候选的**签名** (返回类型 + 形参类型 + 被用到的默认实参)
@@ -6001,6 +6051,62 @@ mod tests {
 
     fn d208_keys(v: &[MangleType]) -> Vec<String> {
         v.iter().map(type_key).collect()
+    }
+
+    /// D222 [temp.arg.explicit]/3: 显式实参表只给前缀时, 尾部形参照常从调用实参推导。
+    /// GCC 的 `safe_as_a <rtx_expr_list *> (tmp)` (is-a.h, 对
+    /// `template <typename T, typename U> T safe_as_a (U *p)`) 正是这一形态, 实测
+    /// generator 组件 19/26 例的首错。
+    #[test]
+    fn d222_partial_explicit_args_deduce_the_trailing_parameter() {
+        let src = "\
+struct A {};
+struct B : A {};
+template<typename T, typename U> inline T safe_as_a (U *p) { return p; }
+";
+        let reg = d208_reg(src);
+        let explicit = [MangleType::ptr(Box::new(MangleType::Class(
+            "B".to_string(),
+        )))];
+        // 实参类型 = A* (推导 U = A)
+        let call_arg_tys = [MangleType::ptr(Box::new(MangleType::Class("A".to_string())))];
+        let got = reg
+            .normalize_args_partial("safe_as_a", &explicit, &call_arg_tys)
+            .expect("省略可推导的尾部形参是合法写法");
+        let resolved = got.1;
+        assert_eq!(
+            d208_keys(&resolved),
+            d208_keys(&[
+                MangleType::ptr(Box::new(MangleType::Class("B".to_string()))),
+                MangleType::Class("A".to_string()),
+            ]),
+            "显式前缀必须保留、未写出的形参由实参推出: {resolved:?}"
+        );
+    }
+
+    /// D222 的另一半: 显式给出的形参**同时也参与推导**, 两者不一致时 deduction fails
+    /// (候选不可行), 不能静默取显式值发出一个实参表自相矛盾的实例。
+    #[test]
+    fn d222_explicit_arg_conflicting_with_deduction_is_not_viable() {
+        let src = "\
+struct A {};
+struct B : A {};
+template<typename T, typename U> inline T both (U *p, T q) { return q; }
+";
+        let reg = d208_reg(src);
+        let explicit = [MangleType::ptr(Box::new(MangleType::Class(
+            "B".to_string(),
+        )))];
+        // 第二个实参是 int, 而显式已给 T = B* -> 冲突
+        let call_arg_tys = [
+            MangleType::ptr(Box::new(MangleType::Class("A".to_string()))),
+            MangleType::Int,
+        ];
+        assert!(
+            reg.normalize_args_partial("both", &explicit, &call_arg_tys)
+                .is_none(),
+            "显式实参与推导结果冲突时必须剔除候选"
+        );
     }
 
     /// 根因 1+2: 主模板**带体**时, 依赖默认式 `int_traits<T>::precision_type` 必须折成

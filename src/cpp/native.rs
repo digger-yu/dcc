@@ -1335,7 +1335,26 @@ impl<'a> TplResolver<'a> {
                     AliasStatus::Resolved(target) => {
                         self.resolve_member_aliases(&target, alias_scope, next)
                     },
-                    AliasStatus::NotAnAlias | AliasStatus::Unresolvable => t.clone(),
+                    // D223 [difflib]/1: typedef 名就是它所命名之类型的**同义词**,
+                    // 不是一个新的类型 —— 模板实参推导 ([temp.deduct.call]) 比的是类型,
+                    // 所以 `typedef struct rtx_def * rtx;` 声明的 `rtx tmp` 必须以
+                    // `Pointer(rtx_def)` 的身份参与 `U *p` 的匹配。过去这里只认
+                    // **成员**别名 (`C::x`), TU 级 typedef 一律原样返回, 于是 GCC
+                    // is-a.h 一族 (`safe_as_a <rtx_expr_list *> (tmp)` / 纯隐式
+                    // `dyn_cast <T> (rtx)`) 的推导拿到的键是裸别名 `Class("rtx")`,
+                    // 与 `Pointer(U)` 永不合一 -> 候选全灭 (实测 generator 19/26)。
+                    // 表本身 (D195 的 `aliases`, 由 `collect_scope_typedefs` 建) 只收
+                    // 「目标 != 自己名字」的 typedef, 自指不入表, 加上预算递进无环。
+                    AliasStatus::NotAnAlias | AliasStatus::Unresolvable => match
+                        self.aliases
+                            .get(n.as_str())
+                            .or_else(|| self.aliases.get(bare))
+                        {
+                            Some(target) => {
+                                self.resolve_member_aliases(&target.clone(), alias_scope, next)
+                            },
+                            None => t.clone(),
+                        },
                 }
             },
             MangleType::Pointer { to_cv, to } => MangleType::ptr_cv(*to_cv, Box::new(sub(to))),
@@ -1568,14 +1587,42 @@ impl<'a> TplResolver<'a> {
         if let CppExpr::TemplateIdent { name, args: targs } = &*f {
             let (name, targs) = (name.clone(), targs.clone());
             // 候选不可行 (约束不满足等) -> 不改写, 并记录"无匹配函数"
-            let resolved = match self.reg.normalize_args(&name, &targs) {
-                Some(r) => r,
-                None => {
-                    self.note_no_match(&name, &targs);
-                    return;
-                },
+            //
+            // D222 [temp.arg.explicit]/3: 显式实参表**可以只给前缀** —— 没写出来的
+            // 尾部形参照常从调用实参推导。`safe_as_a <rtx_expr_list *> (tmp)` 对
+            // `template <typename T, typename U> T safe_as_a (U *p)` 正是这一形态
+            // (GCC 全树的 `as_a` / `dyn_cast` / `is_a` / `XCT` 一族都这么写), 过去
+            // 「实参数 < 形参数」直接落进 no_match, 实测 generator 19/26 例卡在此。
+            // 先走既有全元数路径 (它同时管默认实参与 `requires`), 解不动才带前缀重推。
+            let mut resolved = self.reg.normalize_args(&name, &targs);
+            if resolved.is_none() && !targs.is_empty() {
+                let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
+                let mut inferable = true;
+                for a in args.iter() {
+                    match infer_expr_ty(a, &self.env) {
+                        // D223: 与隐式路径 (下面 (b) 支) 同一件事 —— 实参类型必须先沿
+                        // 别名表折成具体类型再进推导, 否则 `typedef B * bptr; bptr b;`
+                        // 的 `b` 以裸别名 `Class("bptr")` 的身份去配 `U *`, 永不合一。
+                        Some(t) => arg_tys.push(self.resolve_member_aliases(
+                            &t,
+                            &alias_scope,
+                            ALIAS_RESOLVE_DEPTH,
+                        )),
+                        None => {
+                            inferable = false;
+                            break;
+                        },
+                    }
+                }
+                if inferable {
+                    resolved = self.reg.normalize_args_partial(&name, &targs, &arg_tys);
+                }
+            }
+            let Some((idx, resolved)) = resolved else {
+                self.note_no_match(&name, &targs);
+                return;
             };
-            let (idx, resolved) = resolved;
+            let (idx, resolved) = (idx, resolved);
             // D114: 先把实参里的成员别名折成具体类型, 再做依赖判定。
             let resolved: Vec<MangleType> = resolved
                 .iter()

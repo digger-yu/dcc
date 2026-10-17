@@ -993,6 +993,74 @@ operator-function-id 一种来源 ([over.oper]/1), 不与 ctor / 成员变量 / 
 转换函数的**下游**: `mode_traits<scalar_int_mode>` 的 `dyn_cast` 桩里把类别名当值用,
 待 `safe_as_a` 之后一起复测。
 
+## D222 + D223 (2026-10-17 02:00–02:35): `[temp.arg.explicit]/3` 部分显式实参 + typedef 在推导中的透明性
+
+D221 清空类体那一层后, generator 榜首换成一条 19/26 的统一错误:
+
+```
+no matching function for call to 'safe_as_a(p_rtx_expr_list)': all template candidates
+were excluded by substitution failure or unsatisfied constraints
+```
+
+`p_rtx_expr_list` 是 dcc 内部键 (`lower.rs:1104` 把 `MangleType::Pointer` 印成 `p_{}`),
+不是 GCC 的名字 —— 这条消息里带的是**显式实参表**, 不是实参类型, 排查时不能当证据读。
+它是**两个**各自独立的缺陷叠出来的:
+
+### D222 显式模板实参表可以只给前缀
+
+`gcc/is-a.h:262` 的 `template <typename T, typename U> inline T safe_as_a (U *p)`
+在 `gcc/rtl.h:1409` 以 `safe_as_a <rtx_expr_list *> (tmp)` 被调用: 只写第一个形参,
+`U` 由调用实参推导 ([temp.arg.explicit]/3)。**整族 `is_a` / `as_a` / `dyn_cast` /
+`safe_dyn_cast` / `XCT` 都是这个写法。**
+
+`native.rs` 的显式实参分支只调 `normalize_args` → `resolve_args`, 而后者对
+「实参不足且无默认」直接 `return None` → 候选全灭 → `note_no_match`。
+
+修在推导机本身: `deduce_args` 拆出 `deduce_args_with_prefix`, 把显式前缀**作为已知绑定
+注入**同一条 `collect_bindings` → 默认值 → `resolve_args` 之路。于是
+「显式已给出的形参不再推导」与「推导结果与显式值不同即 deduction fails」
+([temp.arg.explicit]/3 原文) 都由既有的 `deduced_for` 冲突判定给出, 不新增第二份推导机。
+`normalize_args_partial` 只在显式表**短于**形参表时尝试, 全元数与默认实参路径不互抢。
+
+### D223 typedef 名在类型身份层面是**同义词**, 推导看不见
+
+`typedef struct rtx_def * rtx;` 声明的 `rtx tmp`, dcc 的 `infer_expr_ty` 给出的类型是
+`Class("rtx")` —— 裸别名, 而不是 `Pointer(rtx_def)`。`U *` 与 `Class("rtx")` 永不合一,
+于是纯隐式调用 (`dyn_cast <T> (rtx)`) 与带前缀的调用都推不出 `U`。
+[test.deduct.call] 比的是**类型**, 而 [difflib]/1 规定 typedef-name 就是其所命名类型的
+同义词, 不是一个新类型 —— 别名在推导前必须折开。
+
+D114 的 `resolve_member_aliases` 正是这条折叠路, 但它只认**成员**别名 (`C::x`),
+TU 级 typedef 一律原样返回; 而 D195 早就为引用走查器建了作用域别名表
+(`collect_scope_typedefs` → `TplResolver::aliases`), 只是推导这条路没接。
+修法是把两处接上: (1) `resolve_member_aliases` 的 `Class(n)` 支在成员别名查不到时
+下钻 TU 级别名表; (2) D222 新加的显式实参分支**同样**先折别名再推导 ——
+隐式支在 `deduce_for_call` 前就折, 新写的支路一开始漏了, 实测同一份夹具
+(`sa11.cpp`) 折前失败、折后通过。
+表只收「目标 != 自身名字」的 typedef (`collect_scope_typedefs` 既有约束), 加上
+`ALIAS_RESOLVE_DEPTH` 预算递进, 无环。
+
+### 实测
+
+| 判据 | D222 前 | D222 | D222+D223 |
+| --- | --- | --- | --- |
+| `/tmp/sa` 夹具族 (agent 复现, 全部 g++ 干净) | 13 例报 no matching | 8 例通过 | **12/13 通过** (剩 `sa1` 是另一条墙: `unsupported opaque declaration: template <> inline …` 函数模板显式特化) |
+| 运行时对拍 `/tmp/w/sa_rt2.cpp` (`safe_as_a <A*>` + 虚析构基类) | 不可编译 | — | **dcc 运行 `1 42` == g++ `1 42`** |
+| lib 测试 | 2247/2 | 2249/2 | 2249 passed / 2 failed (新增 2 条, 既有 2 条不变) |
+| generator 探针 (02:34, `JOBS=3`) | 19 例 `safe_as_a(p_rtx_expr_list)` | 同一行不变 (见下) | 8 pass / 26 fail, **18 例键变成 `safe_as_a(p_rtx_insn)`**, 另出现 1 例 `maybe_ne(t_poly_int_n1_ushort, ushort)` |
+
+两条如实记:
+
+1. **D222 单独跑探针没有动排行** —— 因为 D223 才是那条调用实参的类型来源。这提醒:
+   显式实参前缀与实参类型推导是**同一条**判定的两半, 只修一半不会有任何外部信号。
+2. 探针的 `-fsyntax-only` 手工复现**不算证据**: `genconditions.cc` 在 `-fsyntax-only`
+   下静默通过 (native 后端不跑), `-c` 才复现。此前我据此把「最小夹具编过」当成
+   D222 前就正常的证据, 是同一类误判 (g++ 也拒绝那份夹具, 见 D221 档同条教训)。
+
+剩下的 18 例: 同一条 `safe_as_a`, 但**实参表达式**的类型推不出 (`infer_expr_ty` → None,
+保守拦下不实例化)。榜首因此是「宏展开后的表达式类型推断」而非重载/推导规则, 下一步从
+`XEXP` / `JUMP_LABEL` 这一类宏的实际形态查起。
+
 ## Key Fixes Applied
 
 ### Parser Fixes
