@@ -2462,3 +2462,43 @@ declarator, 而既有三条臂 (无名 pack / D100·D172·D206 无名形参 / M3
 **D263 (27dde0e) 二进制**复核 —— 首错逐字相同, 即这一只不是 D264 造成的, 是 D262/D263
 那一站带进来的 (台账 #54)。两个最小复现都能编过, 说明还有第三个上下文因素, 需要拿真实
 函数体 shrink。
+
+## D266 (2026-10-17): NNTP 默认值是**函数式转换** —— 目标类型在这里是已知的
+
+D265 之后榜首换成 `unsupported opaque declaration: <typename T, T zero = T (0)>` **18/34**,
+即 `gcc/wide-int.h` 的 `template <typename T, T zero = T (0)> class generic_wide_int`。
+`DCC_PARSE_TRACE=1` 把拒绝点定在同一处 (`src/cpp/parser.rs` 的
+`parse_nt_expr_template_arg`): 表达式按普通调用解析成 `Call(Ident("T"), [IntLit(0)])`,
+折叠入口 `eval_cpp_const` 不认 `Call`, `nt_arg_from_expr` 也不认, 于是
+`expected constant-expression template argument, got 'Call(Ident("T"), [IntLit(0)])'`
+→ 整条声明降级 Opaque。
+
+标准侧 ([expr.type.conv]/1-2): 标量类型 `T` 的 `T(v)` 与 `(T)v` 是**同一个转换**;
+([dcl.init]/7.1) 又规定默认实参按**形参自己声明的类型**拷贝初始化。所以默认值位置
+的**目标类型是已知的** —— 修法就是把这条信息交给折叠器: `parse_nt_expr_template_arg`
+多一个 `cast_target` 形参, 三个默认值臂分别传刚解析出的声明类型
+(无名臂 `Some(&ty)` / 有名臂 `non_type.as_ref()`), 而**模板实参位置传 `None`**。
+成员指针 declarator 那条臂也传 `None`: 它的目标类型不是 `base` 本身, 归约会张冠李戴。
+
+判据是「被调名逐字等于声明类型的裸名 (含 `A::B` 的末段)」, **不是**「这个名字是不是
+类型」—— [basic.name]/1 下同一标识符可以同时是类型名与函数名 (台账 #28 的 `mode_class`
+就是实例), 按后者猜会把真实函数调用静默读成转换。测试
+`d266_functional_cast_non_type_default_uses_declared_type` 两面都钉: `T zero = T (0)`
+折出 `NonType(0)`, 而 `T z = f (0)` (f 是函数) 绝不得留下任何折出的常量。
+`eval_cpp_const` 对 `Cast` 本来就是透明的 (`src/cpp/cpp_const_eval.rs:1393`), 所以
+这里没有新增第二份求值规则。
+
+实测 (夹具 `/tmp/d266/a1.cpp` = wide-int 那一族的最小形状, dcc `wrote` 且
+`generic_wide_int<int>` 实例化成功, g++ `-fsyntax-only` 同判): generator 34 只 TU 的
+`T (0)` 墙 **18 枚整族消失**, 榜首下沉为
+`unsupported statement kind: OpaqueStmt(" !operator== (other);\n  }")` **18 枚** ——
+即台账 #15 早已登记的「operator-id 作被调名」惯用法
+(`bool operator!= (const X &o) const { return !operator== (o); }`), 不是新面孔。
+其余排行: `member access on non-class type` 4 枚、`genmatch` 的
+`struct { … } args[30];` 整条 OpaqueStmt、`gencfn-macros` 的
+`'Traits' not found in qualified name`、`gengtype-parse` 的 `is_gty` (#54)。
+通过数 7/34 不变 (首错遮蔽, 台账 #23)。套件 **2272 passed / 2 既有失败**, 零回归。
+
+**未覆盖 (如实登记)**: 多操作数 `T (a, b)` (类类型的构造, [expr.type.conv]/3) 与
+`T()` 值初始化在 NNTP 默认值位置都不归约 —— 前者本来就不是标量转换, 后者 GCC 树里
+没有这一写法; 模板**实参**位置的 `int (3)` 仍按调用处理并落回既有硬错, 本站不触碰。

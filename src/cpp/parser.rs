@@ -5803,7 +5803,8 @@ impl<'a> CppParser<'a> {
                             if self.at_non_type_literal() && !self.at_const_expr_nttp_start() {
                                 Some(self.parse_non_type_value()?)
                             } else {
-                                Some(self.parse_nt_expr_template_arg()?)
+                                // D266: 无名 NNTP 的默认值同样按声明类型拷贝初始化。
+                                Some(self.parse_nt_expr_template_arg(Some(&ty))?)
                             }
                         } else {
                             None
@@ -5859,7 +5860,7 @@ impl<'a> CppParser<'a> {
                                 }))
                             ) {
                                 self.bump();
-                                Some(self.parse_nt_expr_template_arg()?)
+                                Some(self.parse_nt_expr_template_arg(None)?)
                             } else {
                                 None
                             };
@@ -5995,7 +5996,8 @@ impl<'a> CppParser<'a> {
                     if self.at_non_type_literal() && !self.at_const_expr_nttp_start() {
                         Some(self.parse_non_type_value()?)
                     } else {
-                        Some(self.parse_nt_expr_template_arg()?)
+                        // D266: 目标类型 = 本 NNTP 声明的类型 (`T zero = T (0)`)。
+                        Some(self.parse_nt_expr_template_arg(non_type.as_ref())?)
                     }
                 } else {
                     Some(self.parse_mangle_type()?)
@@ -12705,7 +12707,7 @@ impl<'a> CppParser<'a> {
         // 以标识符开头的子式则在读完嵌套名后剩下 `||` 无法收尾 —— 两种都让整条
         // 声明被顶层容错降级成 `CppDecl::Opaque`.
         if self.at_const_expr_nttp_start() || self.at_nt_expr_arg() {
-            return self.parse_nt_expr_template_arg();
+            return self.parse_nt_expr_template_arg(None);
         }
         // D172: 函数式 cast 形实参 `S<bool(1)>` / `S<bool(T::value)>` —— 首词是
         // 基本类型关键字且紧跟 `(`。此前两个谓词都不认 (无运算符可扫、类型词
@@ -12716,7 +12718,7 @@ impl<'a> CppParser<'a> {
         // 零回归: 该形态在类型分支必败 (原为红), 本臂只把失败变成功;
         // 纯类型实参 `S<bool>` 的 `bool` 后跟 `>`/`,` 而非 `(`, 不落入。
         if self.at_func_cast_nttp_start() {
-            return self.parse_nt_expr_template_arg();
+            return self.parse_nt_expr_template_arg(None);
         }
         let ty = self.parse_mangle_type_depth(depth)?;
         // G12: 模板实参位置包展开 `tuple<Types...>` —— 与形参表同一约定:
@@ -12768,11 +12770,44 @@ impl<'a> CppParser<'a> {
     /// 当场能求出值 -> `NonType`; 含模板形参 (依赖子式) -> 保留结构 (`NtExpr` /
     /// `TplMember`), 单态化代入实参后再折 (见 `TemplateRegistry::fold_args`);
     /// 两者都做不到 (不是常量表达式的形态, 如取地址 / 调用) -> 保持解析期硬错。
-    fn parse_nt_expr_template_arg(&mut self) -> Result<MangleType, CppParseError> {
+    fn parse_nt_expr_template_arg(
+        &mut self,
+        cast_target: Option<&MangleType>,
+    ) -> Result<MangleType, CppParseError> {
         self.nttp_angle_stop += 1;
         let expr = self.parse_expr();
         self.nttp_angle_stop -= 1;
         let expr = expr?;
+        // D266 [expr.type.conv]/1-2: `T (v)` 与 `(T) v` 是**同一个**转换。NNTP 的
+        // 默认值位置 ([dcl.init]/7.1: 默认实参按形参声明类型拷贝初始化) 的目标类型是
+        // **已知**的 —— `gcc/wide-int.h` 的 `template <typename T, T zero = T (0)>`
+        // (实测 18/34 只 generator TU 的首错) 里被调名逐字等于该形参声明类型时, 就地
+        // 归约成 `Cast(ty, v)`, 然后仍只走唯一折叠入口 `eval_cpp_const`。
+        //
+        // 判据是「与声明类型同名」而**不是**「这个名字是不是类型」: [basic.name]/1 下
+        // 同一个标识符可以同时是类型名与函数名 (`mode_class` 那一族), 按后者猜会把一个
+        // 真实函数调用静默读成转换。非默认值语境 (`模板实参` 位置) 传 `None`, 一条都不生效。
+        let cast_name = match cast_target {
+            Some(MangleType::Class(n)) => Some(n.clone()),
+            _ => None,
+        };
+        let expr = match cast_name {
+            Some(name) => match expr {
+                CppExpr::Call(callee, args)
+                    if args.len() == 1
+                        && matches!(&*callee, CppExpr::Ident(c)
+                            if *c == name
+                                || c.rsplit("::").next() == Some(name.as_str())) =>
+                {
+                    CppExpr::Cast(
+                        cast_target.cloned().unwrap(),
+                        Box::new(args.into_iter().next().unwrap()),
+                    )
+                },
+                other => other,
+            },
+            None => expr,
+        };
         if let Some(v) =
             crate::cpp::cpp_const_eval::eval_cpp_const(&expr, &std::collections::HashMap::new())
         {
@@ -23991,6 +24026,53 @@ mod tests {
         let q = &params.params[2];
         assert_eq!(q.non_type, Some(MangleType::Bool), "种类必须是 bool: {q:?}");
         assert!(q.default.is_some(), "sizeof==sizeof 的默认式必须留在 AST: {q:?}");
+    }
+
+    /// D266 [expr.type.conv]/1-2 + [dcl.init]/7.1: **NNTP 默认值写成函数式转换**
+    /// `template <typename T, T zero = T (0)>` (`gcc/wide-int.h` 的
+    /// `generic_wide_int`, 实测 **18/34** 只 generator TU 的榜首
+    /// `unsupported opaque declaration: <typename T, T zero = T (0)>`)。
+    ///
+    /// 契约两面都要钉: (a) 默认值位置的目标类型已知 ⇒ `T (0)` 归约成转换并折出 `0`;
+    /// (b) **实参位置**没有已知目标类型 ⇒ 同形写法绝不被读成转换 ([basic.name]/1:
+    /// 同一标识符可以既是类型名又是函数名, 猜错就是静默错值)。
+    #[test]
+    fn d266_functional_cast_non_type_default_uses_declared_type() {
+        let src = b"template <typename T, T zero = T (0)> struct generic_wide_int {\n\
+             static const bool is_sign_extended = false;\n\
+             T val;\n\
+             };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let d = p.parse_top_level().unwrap();
+        assert!(
+            !d.iter().any(|x| matches!(x, CppDecl::Opaque(_))),
+            "`T zero = T (0)` 不得降级成 Opaque: {d:?}"
+        );
+        let params = d206_find_template_params(&d, "generic_wide_int").unwrap_or_else(|| panic!("{d:?}"));
+        assert_eq!(
+            params.params[1].default,
+            Some(MangleType::NonType(0)),
+            "函数式转换的默认值必须折出 0, 而不是丢掉或留成调用: {:?}",
+            params.params[1]
+        );
+
+        // 有牙的反例: 被调名与**声明类型不同名**时绝不归约。`T z = f (0)` 里 `f` 是一个
+        // 函数, 归约成 `Cast(T, 0)` 就是把「非常量的调用」静默当成常量 0 —— 那正是
+        // [basic.name]/1 下同名的类型与函数最容易踩的静默错值。契约: 这条必须失败
+        // (降级成 Opaque), 而不是成功地把默认值记成 NonType。
+        let mut p2 = CppParser::new(
+            b"int f (int);\ntemplate <typename T, T z = f (0)> struct s;\nstruct h { s<int> x; };",
+            "test.cpp",
+        );
+        let d2 = p2.parse_top_level().unwrap();
+        if let Some(params) = d206_find_template_params(&d2, "s") {
+            assert!(
+                params.params[1].default.is_none(),
+                "`T z = f (0)` 不得把函数调用静默折成常量: {:?}",
+                params.params[1]
+            );
+        }
+        // 另一条出路同样合格: 整条声明降级成 Opaque (旧行为) —— 因为它没有编造任何值。
     }
 
     /// D265 [temp.param]/1 + [dcl.fct.type]: 非类型模板形参可以写成**函数指针
