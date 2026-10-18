@@ -2945,3 +2945,20 @@ cv 在编码里**整个消失**, `is_a_helper<const base_t *>` 被算成与 `is_
 - 实例名现在带 cv 段 ⇒ **跨 TU 符号一致性**仍未测 (台账 #17 的既有未验项, 与 D268 同一格)。
 - 普查待跑: 18 只 TU 的 `unknown class 'is_a_helper<…>'` 应当整族消失, 下沉成
   `'T' not found in qualified name` 或 #44 那一层。
+
+### 普查 (HEAD `40da467`, D276+D277 之后)
+
+**通过 8 / 失败 26 (计数不变, 首错遮蔽 #23), 但榜首整族换墙**:
+
+| 枚数 | 首错 | 说明 |
+|---|---|---|
+| 18 | `'T' not found in qualified name` | **原 `unknown class 'is_a_helper<…>'` 那 18 只全部下沉到这里** |
+| 4  | `member access on non-class type` | 不变 |
+| 2  | `OpaqueStmt(...)` | 不变 (genhooks / genmatch) |
+| 1  | `no matching function for call to 'maybe_ne(t_poly_int_n1_ushort, ushort)'` | 不变 |
+| 1  | `'Traits' not found in qualified name` | 不变 (gencfn-macros) |
+
+即 `unknown class` 这一类在 generator 里 **18 → 0**。新榜首是「限定名里的 `T` 找不到」——
+形状是成员模板定义体/形参里的**自己那一层形参名** (`template <typename U> … box_t<X>::test(U *)`)
+在落到具体特化时没有被代入/绑定, 与 #44 (类外成员模板定义并回宿主成员表) 是同一家族,
+`'Traits' not found in qualified name` 很可能是同一处的另一条书写。下一站从这两条一起查。
