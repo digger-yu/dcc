@@ -3098,8 +3098,26 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             .and_then(|m2| m2.get(m))
             .cloned(),
         CppExpr::Member(o, m) | CppExpr::PtrMember(o, m) => {
-            let bt = infer_expr_ty(o, env)?;
-            field_of(&member_object_ty(bt), m, env)
+            // D292 诊断补口: 这条链原先只在 `field_of` 内部打「类表键求错」的 miss,
+            // 而**对象表达式本身推不出类型**时静默 `?` 返回 —— 于是真源
+            // (`gcc/rtl.h` 的 `x->u.cpi.coeffs[i]`) 只剩一句 `实参类型推导失败`,
+            // 看不出断在哪一层。两层都记账, 才能区分「名字查不到 / 层数不对」。
+            let Some(bt) = infer_expr_ty(o, env) else {
+                if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                    eprintln!("[tpl] mem-miss layer=object field={} obj={:?}", m, o);
+                }
+                return None;
+            };
+            let obj = member_object_ty(bt);
+            let got = field_of(&obj, m, env);
+            if got.is_none() && std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                eprintln!(
+                    "[tpl] mem-miss layer=field field={} obj_type={}",
+                    m,
+                    crate::cpp::template::type_key(&obj)
+                );
+            }
+            got
         },
         // D284 [expr.sub]/1: `a[i]` **就是** `*((a)+(i))` —— 元素类型只由 `a` 决定,
         // 下标不参与。少这一臂时 GCC `rtl.h` 的 `u.fld[N].rt_rtx` 一族 (RTX_FIELD /
@@ -3114,7 +3132,19 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             match peel_refs(bt) {
                 MangleType::Array(inner, _) => Some(*inner),
                 MangleType::Pointer { to, .. } => Some(*to),
-                _ => None,
+                peeled => {
+                    // D292 诊断补口: 被下标的对象**推得出类型但不是数组/指针**时,
+                    // 整条链在日志里毫无痕迹 (上面两层只在断链时才说话)。真源
+                    // `gcc/rtl.h:2420` 的 `CONST_POLY_INT_COEFFS (x)[i]` 就是这么停在
+                    // 「系数数组」那一层, 看不出是字段类型记错了还是下标层丢了。
+                    if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                        eprintln!(
+                            "[tpl] index-miss got={}",
+                            crate::cpp::template::type_key(&peeled)
+                        );
+                    }
+                    None
+                },
             }
         },
         CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
@@ -3275,7 +3305,21 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
         },
         other => other,
     };
-    let owner = class_owner_of(bt)?;
+    let owner = match class_owner_of(bt) {
+        Some(o) => o,
+        // D292: 对象类型**不是类/特化** (Opaque / Auto / 未折的别名…) 时也必须有记录,
+        // 否则「哪一层断的」在日志里彻底隐形。
+        None => {
+            if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                eprintln!(
+                    "[tpl] field_of no-class-key: bt={} field={}",
+                    crate::cpp::template::type_key(bt),
+                    field
+                );
+            }
+            return None;
+        },
+    };
     trace_owner_miss(env, &owner, field);
     // D224: 被访问的成员可能**只存在于基类**里 —— GCC 的
     // `struct rtx_insn : public rtx_def` 没有任何自有成员, `(insn)->u` 的 `u` 全部来自
@@ -11938,6 +11982,43 @@ template<> struct ci<0> { using type = long; };
                 .iter()
                 .any(|l| l.starts_with("fn:__dcc_tplfn_") && l.contains("maybe_ne")),
             "命名空间里的类体调用同样要发出实例, 实得: {labels:?}"
+        );
+    }
+
+    /// D292 [temp.names]/1 + [class.mem]/7: 限定 template-id 当形参类型时, **字段链必须
+    /// 还能走通**, 因为模板实参推导要靠它推出实参类型。
+    ///
+    /// 复现 `/tmp/d292/c2.cpp` (真源 `gcc/rtl.h:2420` 的
+    /// `wi::fits_shwi_p (CONST_POLY_INT_COEFFS (x)[i])`)。parser 剥掉 `N::` 之后,
+    /// `p.coeffs` 的类表键算成 `__dcc_template_poly_long`, 而实体叫
+    /// `__dcc_template_N_poly_long` ⇒ 字段类型推不出 ⇒ `N::fits` 的实参推导**静默**
+    /// 跳过 (本站红线: 悄悄少一枚实例化) ⇒ 交给 sema 的只剩裸模板名 ⇒
+    /// `'fits_shwi_p' not found in qualified name`。
+    /// 三条断言: 编得过 (推导没跳过)、`N::fits` 的单态化实体恰好一枚、实例类只有
+    /// 一枚且叫**声明身份**那个名字 (裸名会再分裂一枚)。
+    #[test]
+    fn d292_qualified_template_id_parameter_type_still_drives_deduction() {
+        const SRC: &str = "namespace N {\n\
+             template <typename T> struct poly { T coeffs[2]; };\n\
+             template <typename T> inline bool fits (const T &x) { return x < 100; }\n\
+             }\n\
+             inline bool g (N::poly<long> p, unsigned int i) { return N::fits (p.coeffs[i]); }\n\
+             int main () { N::poly<long> p; p.coeffs[0] = 5; return g (p, 0) ? 7 : 3; }\n";
+        let fns = native_fn_names_of_src(SRC)
+            .expect("D292: 限定 template-id 形参 + 命名空间函数模板调用必须降低成功");
+        let instances: Vec<&String> = fns.iter().filter(|n| n.contains("fits")).collect();
+        assert_eq!(
+            instances.len(),
+            1,
+            "`N::fits` 必须被单态化**恰好一枚** (`long` 那一形); 0 枚就是推导静默跳过, 实得: {fns:?}"
+        );
+        let names =
+            d268_emitted_instance_names_of_src(SRC).expect("D292: 同一程序里的实例类清单");
+        let poly: Vec<&String> = names.iter().filter(|n| n.contains("poly")).collect();
+        assert_eq!(
+            poly,
+            vec![&String::from("__dcc_template_N_poly_long")],
+            "同一特化只许一枚实体, 且名字带**声明侧**的命名空间段 (实得: {names:?})"
         );
     }
 
