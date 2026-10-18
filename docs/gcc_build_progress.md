@@ -2962,3 +2962,62 @@ cv 在编码里**整个消失**, `is_a_helper<const base_t *>` 被算成与 `is_
 形状是成员模板定义体/形参里的**自己那一层形参名** (`template <typename U> … box_t<X>::test(U *)`)
 在落到具体特化时没有被代入/绑定, 与 #44 (类外成员模板定义并回宿主成员表) 是同一家族,
 `'Traits' not found in qualified name` 很可能是同一处的另一条书写。下一站从这两条一起查。
+
+## D279 [over.match.viable]/1: 显式模板实参的调用必须按**函数形参表**筛候选
+
+**榜首墙**: `'T' not found in qualified name` (18/26 只 generator TU)。上一条普查记录把它的
+猜测写在「成员模板那一层的形参名没代入」(=#44 家族) —— **这个猜测是错的**, 实测证明如下。
+
+**真源** (`gcc/machmode.h:371` 与 `gcc/gimple-range-*`/rtl 侧同名的 `is_a`):
+
+```cpp
+template <typename T> inline bool is_a (machine_mode mm) { return T::includes_p (mm); }   // A
+template <typename T> inline bool is_a (rtx_expr_list *p) { return …; }                   // B
+is_a <rtx_expr_list *> (rt);   // 调用点
+```
+
+调用点写的是 B 的显式实参, 实参类型也是 `rtx_expr_list *`, 但 dcc 选中了 **A** —— A 的体里
+`T::includes_p` 的 `T` 已被代成 `rtx_expr_list *`, 于是报 `path=[T] name=includes_p`
+(在 sema 里新加的 `QUALFAIL` 探针实测打印, 随后该探针留在 `sema.rs`)。
+
+**根因**: 候选可行性判定 `normalize_args` 只做两件事 —— `resolve_args` (**模板形参**元数 +
+默认实参 + `requires`) 与 `signature_is_viable` (签名里的依赖名 `X<A>::m` 是否存在)。
+两者都**与函数声明符的形参表无关**, 所以 [over.match.viable]/1 的「参数个数与类型要能配」
+这一步整个缺失。`gcc/is-a.h` 一族 (`is_a / as_a / dyn_cast / safe_as_a`) 恰恰是
+**同名、同模板形参表、只差函数形参类型**的重载集, 因此在真树上必然踩中。
+这也解释了 `/tmp/d278/o2.cpp` (只有一支候选) 一直是对的、`o1.cpp` (两支) 一直是错的。
+
+**修法** (`template.rs`, 全局机制, 不认名字):
+- `TemplateRegistry::normalize_args_for_call(name, args, arg_tys)` = 既有 `normalize_args`
+  的两步 + 新第三步 `params_accept_call_args`;
+- `params_accept_call_args`: 用**实例化同一份** `substitute_type` 把形参类型代入模板实参,
+  再逐位调用 `call_arg_compatible`;
+- `call_arg_compatible`: **保守**判据 —— 键相等放行; 两侧都是「类族名 / 恰好一层指向类族的
+  指针或引用」时才比较, 值与指针/引用之间没有隐式转换 ⇒ 否决, 类名不同 ⇒ 否决。
+  其余形状 (整型↔枚举、数组→指针、`0`→指针、更深一层指针、`Template`/`TplMember`) 一律
+  返回 true **不否决**。推不出类型的实参位置 (`None`) 同样不参与否决。
+  这是刻意的: 没有完整 [conv] 表时, 宁可不剪也不误剪 (踢光合法候选会比选错更难查)。
+- 调用点 (`native.rs` 支 (a)) 只在 `is_call` 时走新函数, 非调用形态 (取地址等) 仍是
+  `normalize_args`; D222 的前缀重推支 (`normalize_args_partial`) 原样保留在后面。
+
+**实测** (release 二进制, 真实记录 flags):
+- `/tmp/d278/o1.cpp`: dcc 与 g++ 同为 7 (原 FAIL); `/tmp/d278/o2.cpp` 仍 7;
+- cv 身份守口未破: `/tmp/d275/{v1,v2,p3,k1}` = 1/1/1/16, 与 g++ 逐值一致;
+  `p1/p2` (叶子 cv, #60) 与 `p4` (#48)、`c3/c2` (#44) 停在点**逐字不变** —— 即 D279 没有
+  把任何一条已知墙挪位;
+- **榜首换墙 (第二次)**: `genattr.cc` / `genopinit.cc` 不再停 `'T' not found in qualified name`,
+  前进到 `identifier '__dcc_template_is_a_helper_p_rtx_expr_list' is not a value
+  (使用点: __dcc_tplfn_is_a_…_p_rtx_expr_list)`; `gengtype.cc` 用记录 flags **rc=0 通过**;
+  `genconstants.cc` 下沉到 `member access on non-class type` (原普查的第 2 类, 4 只)。
+  新首错正是台账 **#44** 那一层 (成员模板的实体没进宿主成员表 ⇒ 裸名按类实体登记)。
+- 用例: `d279_explicit_arg_call_selects_the_parameter_viable_overload` (恰好实例化一支,
+  且是 rtx 那支)、`d279_viable_overload_still_selected_when_argument_matches`
+  (实参配得上时不许被筛光); 两条都断在 `__dcc_tplfn_is_a_` 前缀内 —— 第一轮我把断言写成
+  「名字里不含 `machine_mode`」, 被无关的普通成员函数
+  `scalar_int_mode_includes_p_Cmachine_mode` 误触发, 契约本身没变, 是断言口径错。
+- `cargo test --release cpp::` = 991 passed / 1 既有失败; 全量 = 2286 passed / 2 既有失败。
+
+**仍未覆盖 (登记)**: 榜首 `… is not a value` = #44; `'Traits' not found in qualified name`
+(gencfn-macros) 待普查确认是否同一条 (现在有两个原因相似的形参表缺口: #48 数组到指针、
+#43 变参元数)。`normalize_args_partial` (D222 前缀支) **尚未**接形参表筛选, 若普查显示
+仍有选错重载的形状, 下一步把它接同一判据。
