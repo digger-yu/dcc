@@ -1676,6 +1676,12 @@ impl<'a> TplResolver<'a> {
             // 把实例化类的字段类型登记进环境: 后续成员访问实参要推类型
             if let CppDecl::Class(c) = &inst {
                 index_class(&mut self.env, c);
+                // D282: 实例类的成员模板也要进候选表 (键 = 实例类名::成员名), 否则
+                // `is_a_helper<rtx_expr_list *>::cast (p)` 这一类「实例自己的成员模板」
+                // 在调用点无人认领。判据与覆盖面见
+                // `TemplateRegistry::register_instance_member_templates`。
+                let name = c.name.clone();
+                self.reg.register_instance_member_templates(&name, c);
             }
             let point = self.inst_point(anchor);
             let out_idx = self.push_out(point.clone(), inst.clone());
@@ -1831,6 +1837,39 @@ impl<'a> TplResolver<'a> {
     /// 源形态基名命不中)。自由函数 / 全局上下文返空 (无当前类)。
     fn current_class_chain(&self) -> Vec<String> {
         class_scope_chain(&self.env, Some(self.reg))
+    }
+
+    /// D282 [class.member.lookup]/2: 从一枚**实例类**出发, 沿基类链找「哪个类把
+    /// `member` 登记成了成员模板」, 返回**拥有它的那个类名**。
+    ///
+    /// 只认**实例名**: 源 AST 里那条 `reinterpret_is_a_helper::cast` 的函数类型还带着
+    /// 裸形参 `T` (`is-a.h:176` 的返回类型就是 `T`), 拿它当候选会实例化出一个返回
+    /// 未代入 `T` 的函数 —— 那不是这一枚调用点要的实体。基类 (名, 实参) → 实例名的
+    /// 换算与 D107/D114 的 `class_scope_chain` 走同一座桥 (`reg.instance_class_name`)。
+    ///
+    ///  breadth-first: 派生类遮蔽基类 ([class.member.lookup]/1), 近的先答。
+    fn member_template_owner_via_bases(&self, class_name: &str, member: &str) -> Option<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(class_name.to_string());
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            if c != class_name && self.reg.has_template_named(&format!("{c}::{member}")) {
+                return Some(c);
+            }
+            if let Some(bases) = self.env.class_bases.get(&c) {
+                for (bname, bargs) in bases {
+                    if let Some(args) = bargs {
+                        if let Some(inst) = self.reg.instance_class_name(bname, args) {
+                            queue.push_back(inst);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// D107: 名字 `name` 在当前类作用域 (含沿直接基类链上溯) 是否被某个
@@ -2284,6 +2323,81 @@ impl<'a> TplResolver<'a> {
             let name = canon.as_str();
             self.ensure_fn_instance(name, idx, &resolved);
             *f = CppExpr::Ident(tplfn_c_name(name, idx, &resolved));
+            return;
+        }
+        // (c) D282 [temp.decls]/1.2 + [temp.inst]/1: 被调名是**某一枚类模板实例自己的
+        // 成员模板** —— 书写形态 `CppExpr::TplStaticAccess`, 真源
+        // `gcc/is-a.h:176` 的 `reinterpret_is_a_helper::cast` 经
+        // `gcc/is-a.h:253` 的 `safe_as_a <T> (U *p) { return is_a_helper<T>::cast (p); }`
+        // 到达调用点。类形参在实例化那一步已经折掉 (候选来自
+        // `TemplateRegistry::register_instance_member_templates`, 键是**实例类名**),
+        // 这里只剩成员模板自己的 `U` 要从实参推 —— 与 (b) 里 D251 的
+        // `va_heap::reserve` 是同一套机制: 按全限定名问候选表, 命中就单态化并把被调名
+        // 换成实例 C 名 (静态成员无 `this`, 直调正确, 见 D270 的同一判据)。
+        //
+        // 四条出口一律**原样交回**既有路径, 且绝不 `note_no_match`: 非调用形态 /
+        // 实例类还没登记 / 候选表里没有这个成员 (= 「只声明不定义」的成员模板, 它的
+        // 实体在类外特化那一行, 归 sema 的 D270+D281 类作用域那条路) / 某个实参推不出
+        // 类型。在这里报「无匹配函数」会把合法书写判死。
+        if let CppExpr::TplStaticAccess {
+            name: tname,
+            args: targs,
+            member,
+        } = &*f
+        {
+            if !is_call {
+                return;
+            }
+            let (tname, targs, member) = (tname.clone(), targs.clone(), member.clone());
+            // D203: 实参表先归一, 得到的 key 才与实例化时登记的那个类一致。
+            let folded = self.reg.normalize_template_id(&tname, &targs);
+            let Some(class_name) = self.reg.instance_class_name(&tname, &folded) else {
+                return;
+            };
+            let mut qname = format!("{class_name}::{member}");
+            // D282 第二半 [class.member.lookup]/2: 成员模板可能定义在**基类**里 ——
+            // `is_a_helper<T>` 的 `cast` 就来自依赖基类 `reinterpret_is_a_helper<T>`
+            // (`gcc/is-a.h:172-197`)。基类若是模板实例, 候选键就是**那枚基实例**的名字:
+            // 实体归属于定义它的类, 不按派生名再登记一份 (同一函数两枚实例正是 D268
+            // 钉住的「一特化一实体」红线)。找不到就原样交回既有路径。
+            if !self.reg.has_template_named(&qname) {
+                match self.member_template_owner_via_bases(&class_name, &member) {
+                    Some(owner) => qname = format!("{owner}::{member}"),
+                    None => return,
+                }
+            }
+            let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
+            for a in args.iter() {
+                // D223: 与上面两支同法 —— 别名必须先折成具体类型再去推, 否则
+                // `typedef B * bptr` 的实参以裸别名身份永不与 `U *` 合一。
+                match infer_expr_ty(a, &self.env) {
+                    Some(t) => arg_tys.push(self.resolve_member_aliases(
+                        &t,
+                        &alias_scope,
+                        ALIAS_RESOLVE_DEPTH,
+                    )),
+                    None => return,
+                }
+            }
+            let Some((idx, resolved)) = self.reg.deduce_for_call(&qname, &arg_tys) else {
+                return;
+            };
+            let canon = self.reg.canonical_name(&qname);
+            let qname = canon.as_str();
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!(
+                    "[tpl] d282 member-template call {} idx={} args={}",
+                    qname,
+                    idx,
+                    arg_tys
+                        .iter()
+                        .map(crate::cpp::template::type_key)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
+            self.ensure_fn_instance(qname, idx, &resolved);
+            *f = CppExpr::Ident(tplfn_c_name(qname, idx, &resolved));
             return;
         }
         // (b) 隐式实参推导 `identity(42)` / `std::print(fmt, args...)`
@@ -11404,6 +11518,36 @@ template<> struct ci<0> { using type = long; };
                 _ => None,
             })
             .collect())
+    }
+
+    /// D282 [temp.inst]/1 + [class.member.lookup]/2: 类模板实例**自己的**成员模板要在
+    /// 调用点单态化, 实体归属于**定义它的那个类** (这里是依赖基类
+    /// `reinterpret_is_a_helper<T>`, 真源 `gcc/is-a.h:172-197` + `:253` 的 `safe_as_a`)。
+    ///
+    /// 三条判据都必须是**计数**而不是「编得过」:
+    ///   * `cast` 恰好一枚实体 —— 按派生名再登记一份就是同一函数两个 ABI 身份 (D268 红线);
+    ///   * 只声明不定义的 `test` 不许从这里产出实例 ([temp.inst]/1 不触发实例化), 它的
+    ///     实体是「该特化的类外定义并回宿主类作用域」那一形 (D281) —— 若这条断言挂了,
+    ///     说明 (c) 支把声明也实例化了, 产出的是「有引用无定义」的符号。
+    #[test]
+    fn d282_member_template_of_an_instance_instantiates_at_the_call_site() {
+        const SRC: &str = "struct rb { int code; };\n             typedef rb * rtx;\n             struct der { int code; };\n             template <typename T> struct rih\n             { template <typename U> static inline T cast (U *p) { return reinterpret_cast <T> (p); } };\n             template <typename T> struct iah : rih<T>\n             { template <typename U> static inline bool test (U *p); };\n             template <> template <> inline bool iah<der *>::test (rtx rt) { return rt->code == 7; }\n             template <typename T, typename U> inline T safe_as_a (U *p) { return iah<T>::cast (p); }\n             int g () { rb x; x.code = 7; return safe_as_a<der *> (&x)->code == 7 ? 7 : 3; }\n";
+        let fns = d279_emitted_fn_names_of_src(SRC)
+            .expect("D282: 经实例的成员模板调用必须能单态化并降低成功");
+        let casts: Vec<&String> = fns
+            .iter()
+            .filter(|n| n.starts_with("__dcc_tplfn_") && n.contains("cast"))
+            .collect();
+        assert_eq!(
+            casts.len(),
+            1,
+            "`cast` 必须恰好一枚实体 (按派生名再登记就是两个 ABI 身份), 实得: {fns:?}"
+        );
+        assert!(
+            !fns.iter()
+                .any(|n| n.starts_with("__dcc_tplfn_") && n.contains("test")),
+            "只声明不定义的成员模板 `test` 不许从调用点产出实例 (那是有引用无定义), 实得: {fns:?}"
+        );
     }
 
     /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
