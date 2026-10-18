@@ -3076,3 +3076,61 @@ g++ 运行得 7, dcc 原报榜首那条)。诊断链 (新探针 `DCC_SEMA_TRACE`
 类内定义的成员模板)。sema 不给 `CppDecl::Template` 成员建符号, 于是「类内定义的成员模板」
 **完全没有实体** —— 需要真正的成员模板实例化: 调用点按实参类型推导成员模板自己的形参
 (这里 `U`), 产出一枚具体的类成员函数实体并排在消费者之前。那是 D282 的站。
+
+## D282 类模板实例的成员模板: 调用点单态化, 实体归属于定义它的类
+
+**榜首**: 18 只 TU 停在 `identifier '__dcc_template_is_a_helper_p_rtx_expr_list' is not a
+value` —— D281 修好了 `test` (类外特化定义那一形), `genattr.cc` 前进一格停在
+`safe_as_a` 的 `is_a_helper<T>::cast (p)`。同一处 g++ 给 7 (`/tmp/d280/r4.cpp`, 逐形抄
+`gcc/is-a.h:172-197` + `:253`)。
+
+**根因**: `cast` 是**类模板实例自己的成员模板**, 而且定义在**依赖基类**
+`reinterpret_is_a_helper<T>` 里。dcc 的成员模板实例化只覆盖了两形 (D251 的
+`va_heap::reserve` = 普通类的成员模板, D253 的类外定义), 「某一枚实例的成员模板」这一形
+整条不存在: 注册表里那条 `is_a_helper::cast` 的函数类型还带着**裸形参 `T`**
+(返回类型就是 `T`), 拿它当候选会实例化出一个没代入 `T` 的函数; 而调用点的被调名
+`TplStaticAccess` 在 `fn_call_site` 里根本没有分支, 直接 `_ => return` 交回 sema,
+sema 那一侧只认「已经有符号的成员」(D270/D281) —— 成员模板没有符号, 于是折出来的
+`Member(Ident(实例名), cast)` 在**基表达式**上就死了 (报的是类标识符不是值, 与 `cast`
+无关, 这也是这条诊断一直误导人的原因)。
+
+**修法** (三处, 全在通用机制上):
+1. `TemplateRegistry::register_instance_member_templates(class_name, c)` —— 实例化产物
+   进工作表时 (`instantiate_class_ref`), 把该类**成员表里已定义的成员模板**以
+   `实例类名::成员名` 为键补登记一条候选。此时类形参已折成具体类型, 只剩成员模板自己的
+   `U` 待推。**只登记有体的** ([temp.inst]/1: 未定义的成员模板声明不触发实例化;
+   把 `test` 那种声明也登记进来就是「有引用无定义」, D253 实测过的同一件事)。
+   登记必须**幂等** (先 `has_template_named` 再进): `register_with_prefix` 里的指纹去重
+   会 `templates.retain(...)`, 真删了元素就让之后所有候选下标错位, 已发出去的 `idx`
+   指向别的函数 —— 这是本项目「一处改动动全表下标」的已知雷。
+2. `TplResolver::member_template_owner_via_bases` —— [class.member.lookup]/2: 成员可能
+   在基类里。广度优先沿 `env.class_bases` 上溯, 基类 (名, 实参) 换算实例名走的是
+   D107/D114 `class_scope_chain` 同一座桥; **只认实例名** (理由同上, 源形态带裸 `T`)。
+   返回的是**拥有该成员的那个类**, 于是实体仍然只有一枚 —— 不按派生名再登记一份,
+   那是 D268 钉住的「一特化一实体」红线。
+3. `fn_call_site` 新增 (c) 支: 被调名是 `TplStaticAccess` 时, 归一实参表 → 实例类名 →
+   (自己then基类链) 找候选键 → `deduce_for_call` 推 `U` → `ensure_fn_instance` 发射 →
+   被调名换成实例 C 名。静态成员无 `this` ([class.static.mdecl]/1), 直调正确, 与 D270
+   同一判据。四条出口 (非调用形态 / 实例类未登记 / 候选表没有这个成员 = 只声明不定义 /
+   实参推不出类型) 一律原样交回既有路径且**绝不** `note_no_match`。
+
+**实测** (release 二进制):
+- `/tmp/d280/r1·r2·r3·r4` = 7/7/7/7, 与 g++ 逐值一致 (r3 是 `cast` 定义在本类,
+  r4 是定义在依赖基类 —— 两形各覆盖一条上面的分支); `nm r4.o` 里 `cast` **恰好一枚**;
+- `/tmp/d269/f1.cpp` 前进到 **7 = g++** (原来停在 `tpl static access … is not a value`);
+- 守口未破: `/tmp/d275/{v1,v2,p3,k1}` = 1/1/1/16, `/tmp/d278/{o1,o2}` = 7/7,
+  `/tmp/d268/e1.cpp` 仍如实被拒 ([temp.expl.spec]/1, g++ 同拒);
+- 用例 `d282_member_template_of_an_instance_instantiates_at_the_call_site`
+  (断言是**计数**: `cast` 一枚 + `test` 不得从这里出实例);
+- `cargo test --release` = 2288 passed / 2 既有失败。
+- `genattr.cc`: `cast` 那一处过了, 现在又回到 `'T' not found in qualified name` ——
+  **同名不同因** (D279 修的是选错重载导致 `T` 代入成指针; 这一处要用
+  `DCC_SEMA_TRACE=1` 的 `QUALFAIL` 行重新定位)。
+
+**登记 (没有假装解决)**:
+- 新实例的链接性: `nm` 打出的 `cast` 实例是 `t` (本地), 而同一 TU 里命名空间作用域的
+  inline 模板实例是 `W`。同一 TU 内引用正常; 跨 TU 是否要弱符号还没测 (台账 #17 的
+  cross-TU 符号一致性那一格, 与 D268/cv-in-name 同批)。
+- 成员模板的**重载集** (>1 候选) 仍不由 sema 决议: D270 明写不猜, 本支只在「候选表里
+  有该键」时实例化, `deduce_for_call` 取首个可行候选 —— 与 (b) 支同一口径, 未新增能力。
+- 成员**类模板** (实例里的嵌套模板类) 不走这条路 (登记时按 `_ => continue` 跳过)。

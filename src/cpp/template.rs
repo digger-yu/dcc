@@ -1911,6 +1911,47 @@ impl TemplateRegistry {
         true
     }
 
+    /// D282 [temp.decls]/1.2 + [temp.inst]/1: 类模板实例的**成员模板**本身也是模板,
+    /// 只在被调用时才实例化。注册表里已有的那条成员模板条目来自源 AST (前缀是源类名
+    /// `is_a_helper`, 函数类型里还留着裸形参 `T`), 它与某一枚实例的 `cast` 不是同一个
+    /// 实体 —— 实例类形参已折成具体类型, 只剩成员模板自己的 `U` 待推。这里以**实例类名**
+    /// 为前缀补登记, 调用点才可能按 `__dcc_template_is_a_helper_p_rtx_expr_list::cast`
+    /// 找到唯一候选并单态化 (书写形态见 `native.rs` 的 `fn_call_site` 支 (c))。
+    ///
+    /// 只登记**类体内已定义**的那几条: 只声明不定义的成员模板 (`is-a.h:196` 的 `test`)
+    /// 依 [temp.inst]/1 不触发实例化, 它的实体来自「某个特化的类外定义」那一形, 由
+    /// `sema::build_out_of_line_member_fn` + D281 并回宿主类作用域。把声明也登记进来就
+    /// 会产出「有引用无定义」的实例 (D253 实测过的同一件事)。
+    pub fn register_instance_member_templates(&mut self, class_name: &str, c: &ClassDecl) {
+        for m in &c.members {
+            let CppDecl::Template {
+                params,
+                requires,
+                decl,
+                ..
+            } = m
+            else {
+                continue;
+            };
+            if decl_body_is_decl_only(decl) {
+                continue;
+            }
+            let short = match &**decl {
+                CppDecl::FreeFn { name, .. } | CppDecl::MemberFn { name, .. } => name.clone(),
+                _ => continue,
+            };
+            // 同一枚实例可能被多次请求 (`instantiate_class` 走缓存返回同一份 AST)。
+            // 成员模板登记**必须幂等**: `register_with_prefix` 里的指纹去重会
+            // `templates.retain(...)`, 一旦真删了东西, 之后所有候选下标全部错位,
+            // 已发出去的 `idx` 就指向别的函数。已登记过就跳过, 不进那条路。
+            let full = format!("{class_name}::{short}");
+            if self.has_template_named(&full) {
+                continue;
+            }
+            self.register_with_prefix(class_name, params, requires, decl);
+        }
+    }
+
     /// [temp.deduct]/8: 候选的**签名** (返回类型 + 形参类型 + 被用到的默认实参)
     /// 代入实参后, 其中的依赖名 `X<Args>::member` 必须能在选中的特化体里找到;
     /// 找不到则该候选不可行 (SFINAE 剔除), 而不是拉到下游报错。
