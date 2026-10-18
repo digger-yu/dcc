@@ -4271,3 +4271,86 @@ pass 仍 8/34, 但这三连 (D299→D301) 是同一串 `hash_map/hash_set/hash_t
 * 交叉夹具 `d115_nested_class_of_class_template_instance` 仍是
   `invalid use of incomplete type 'entry'` (不是 `unknown class type`) ⇒ #72 那一站的
   本体另有其事, 继续开着。
+## D302: 类型谓词 `__has_trivial_destructor (type-id)` —— 括号里写的是类型, 不是值
+
+### 怎么撞上的
+
+D301 之后榜首是 `identifier '<某枚 hash_table 实例类>' is not a value (它登记的类别是
+class; 使用点: __dcc_tplfn_need_finalization_p_453_…)` (**17 只** generator TU)。
+真源 `gcc/ggc.h:182-186`:
+
+```cpp
+template<typename T> inline bool need_finalization_p () { return !__has_trivial_destructor (T); }
+```
+
+最小复现 `/tmp/d301/t1.cpp` → `/tmp/d301/t5.cpp` (非模板那一形)。
+`grep -ohE '__(has|is)[a-z_]*' gcc/*.h gcc/*.cc` 的普查: **这一条类型谓词是 GCC 自己
+C++ 源码里唯一的 `__has_*` / `__is_*` 类型谓词** (其余命中是 `__isl_*` 与预处理器谓词
+`__has_builtin` / `__has_attribute`, 只在 `#if` 里有意义)。所以「补这一族」不是把
+libstdc++ 的 traits 搬进来, 而是补这条真实依赖。
+
+### 定性: 缺的是**语法形**, 不是某个名字
+
+`Offsetof` / `VaArg` / `Sizeof(Type)` 三条早就有「实参是 type-id」的专用变体, 理由写得
+明白: 走 `parse_expr` 会把类型名当值找, `parse_primary` 直接 Err, 冒泡到语句容错后
+**整条语句降级成 OpaqueStmt**。类型谓词是同一条形, 却没有变体 ⇒ `T` 进了表达式语境 ⇒
+`identifier 'C' is not a value`。
+
+补的是一条通用规则, 不是一个关键字的特判: `TraitKind` + `trait_kind_of` 一张表,
+`CppExpr::TypeTrait { k, ty }` 一个变体 (操作数留在 [`MangleType`] 上, 三条代入路才能
+把依赖的 `T` 折成实参类型 —— D256/D260 的「漏一条路就留下谁也折不回去的 T」)。
+新变体必须过的三处穷尽 match (`sub_exprs_mut` / `expr_can_throw` / 旧 C 文本
+`emit_expr`) 都由编译器点名, 不靠 `_ =>` 兜底 —— 旧路径那一条发的是**不存在的函数名**
+`__dcc_unsupported_type_trait_*`, 漏网时链接期失败, 而不是折成 `0` 悄悄编过。
+
+### 判据: g++ 实测推翻了标准的措辞
+
+一开始按 [class.dtor] 的「无虚函数、无虚基类」写了 `class_needs_vptr` 那一臂, 实测**错**:
+
+| 类型 | 写法 | g++ | 用 class_needs_vptr |
+| --- | --- | --- | --- |
+| `Plain` | 无析构 | 1 | 1 |
+| `PolyFn` | `virtual int f ();`, 析构非虚 | **1** | 0 ✗ |
+| `Der` | `: virtual VB` | **1** | 0 ✗ |
+| `VirtualDefaulted` | `virtual ~C () = default;` | **0** | 0 |
+| `DeclaredOnly` | `~C ();` 本 TU 无定义 | **0** | — |
+| `Holds/Derived/ArrHolder` | 成员/基类/数组元素有不平凡析构 | 0 | 0 |
+| `PtrHolder` | `WithDtor *p;` | 1 | 1 |
+
+⇒ GCC 这个内建说的是「**销毁这个对象要不要做任何事**」: 析构 user-provided ⇒ 做事;
+析构本身是虚的 ⇒ 做事 (写 vptr + D1/D2 两个体); 类里有别的虚函数、或有虚基类而析构非虚
+⇒ 不做任何事。判据最终落成三条: `dtor_written == UserProvided` / `dtor_is_virtual` /
+直接基类与非静态成员递归。`ArrHolder` 靠数组那一臂 (`[basic.life]`: 数组的析构 = 逐元素),
+`PtrHolder` 靠「指针是标量, 不递归进所指」—— 两条都与 g++ 同值。
+
+`DeclaredOnly = 0` 这一格要求「声明了但没给 `= default`」与「`= default`」分得开, 而
+`body.is_decl` 把两者写成同一个形状 ⇒ **`CppDecl::Dtor` 补 `is_defaulted` 位**
+(8 处构造 + 3 处 pattern 全机械补齐, `WrittenDtor{NotWritten,Defaulted,UserProvided}`
+按「取最严」合进 `ClassInfo`)。顺带一条必须写下来的坑: `ClassInfo.destructor.is_some()`
+**不能**当「用户声明过析构」用 —— 隐式析构的合成路径 (`sema.rs` 的「隐式析构」分支) 同样
+会填它。同理不复用 `class_needs_destruction`: 那一条问的是「本 TU 要不要发一次析构调用」,
+判据里带「体是否已登记」这种发射时机信息, 拿它回答谓词在「声明在头文件、定义在另一个 TU」
+的类型上必然给错值。
+
+### 实测: 17 只 TU 的墙整段消失
+
+`JOBS=3` generator census: `need_finalization_p` 那一格 **0 只** (修前 17), 榜首换成
+`member access on non-class type` (**14 只**, 修前 4 —— 那 17 只往前拱了一格就撞在原来
+那堵墙上)。pass 仍 **8/34**。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_template/type_trait_has_trivial_destructor.cpp` (新, 12 枚观察
+  逐字节 `1 0 0 1 1 0 0 0 0 1 1 0`): 六种析构写法 + 成员/基类/数组/指针四形 + 依赖 `T`
+  的两枚实例。修前同一枚夹具在第一行就 `identifier 'Plain' is not a value`。
+* 旧 C 文本路径那一臂有测试可写之前先靠**链接期**失败兜住 (见上), 不伪装成已支持。
+
+### 仍开
+
+* `/tmp/d301/t3.cpp`: `__has_trivial_destructor (box<int>)` 用在 `main` 里, 报
+  `type trait requires a complete type: '__dcc_template_box_int' is incomplete` ——
+  为这一枚谓词**当场**实例化的类还没被完成 (D240/D242/D243 那一条「实例落在消费者之后」
+  的排序族)。方向是诚实硬错, 不是错值; 真源那一形是从形参代入的, 本站 census 未受影响。
+* 普查里另两条与本次相邻的缺口: `undeclared identifier: __builtin_printf`
+  (`/tmp/d301/{t6,a2b}.cpp` 都撞它) 属 shim/内建名单; 新榜首 `member access on
+  non-class type` (14 只) 另立站。

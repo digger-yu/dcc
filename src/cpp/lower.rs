@@ -1685,6 +1685,8 @@ impl Lower {
             | CppExpr::Sizeof(_)
             | CppExpr::TypeidType(_)
             | CppExpr::Offsetof { .. }
+            // D302: 类型谓词是编译期常量, 不抛。
+            | CppExpr::TypeTrait { .. }
             | CppExpr::StrConcat(_)
             | CppExpr::Lambda(_) => false,
             CppExpr::New(..) | CppExpr::NewArr { .. } => true,
@@ -5468,6 +5470,15 @@ impl Lower {
 
     fn emit_expr(&mut self, e: &CppExpr) {
         match e {
+            // D302: 类型谓词的求值在 sema (要看类型模型的可见性), 旧 C 文本路径没有这套
+            // 判据。发一个**不存在**的函数名 (与 `__dcc_unsupported_pseudo_dtor` 同一
+            // 姿态): 漏网时链接期点名失败, 而不是折成常量 0 悄悄编过。
+            CppExpr::TypeTrait { k, .. } => {
+                self.out.push_str(&format!(
+                    "__dcc_unsupported_type_trait_{}(",
+                    k.keyword()
+                ));
+            }
             CppExpr::IntLit(v) => self.out.push_str(&v.to_string()),
             // M26.1: 浮点字面量原样透传 (含 0x / 指数 / 后缀)
             CppExpr::FloatLit(s) => self.out.push_str(s),

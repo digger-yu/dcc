@@ -487,6 +487,16 @@ pub enum CppDecl {
         is_noexcept: bool,
         /// 链接性: 析构函数的模糊链接判据, 同 [`Self::Ctor`] 的 `is_inline`。
         is_inline: bool,
+        /// D302 [class.dtor]/4-5: 这一枚声明是不是写成的 `= default`。
+        ///
+        /// 「有没有函数体」分不开 `~C() = default;` 与 `~C();` —— 两者在 parser 层都是
+        /// `body.is_decl = true` 且 `stmts` 为空, 而**平凡析构**的判据只看前者
+        /// (第一次声明处 `= default` ⇒ 不是 user-provided ⇒ 可能平凡;
+        /// 只声明不写 ⇒ 一旦这个类型被要求析构就得有定义, GCC 对该谓词答「不平凡」)。
+        /// 谓词 `__has_trivial_destructor` 没有第三条路可走: 猜哪一边都是静默错值
+        /// (`gcc/vec.h:1548` 的 `~vec () = default;` 与 `gcc/hash-table.h:390` 的
+        /// `~hash_table ();` 走的是两个答案)。
+        is_defaulted: bool,
     },
     /// 成员变量
     MemberVar {
@@ -1260,6 +1270,54 @@ pub enum CppExpr {
         ty: MangleType,
         member: String,
     },
+    /// D302 [meta.unary.trait]/1 + GCC 的类型谓词扩展 (`__has_trivial_destructor`,
+    /// `__is_empty`, …): 圆括号里的实参在语法上是 **type-id**, 求值是编译期常量。
+    ///
+    /// 单列变体的理由与 `VaArg`/`Offsetof` 完全同构: 走 `parse_expr` 会把 `T` 当**值**
+    /// 找, 于是真源 `gcc/ggc.h:184` 的 `return !__has_trivial_destructor (T);` 报
+    /// `identifier '<类>' is not a value` (实测 D301 之后 17 只 generator TU 的榜首)。
+    /// 类型操作数留在 `ty` 上而不是折成文本: 三条代入路 (`substitute_type` /
+    /// `replace_template_type` / `bind_dependent_qualifier`) 都以 [`MangleType`] 为定义,
+    /// 依赖名 `__has_trivial_destructor (T)` 必须由它们把 `T` 换成实参 —— 存文本就会
+    /// 留下一个谁也折不回去的 `T` (D256/D260 的同一课)。
+    TypeTrait {
+        k: TraitKind,
+        ty: MangleType,
+    },
+}
+
+/// D302: 类型谓词的种类。
+///
+/// 表只列**求值得到实现**的名字: 名字写了但语义没实现时, sema 发具名硬错
+/// (`type trait '<name>' is not implemented`), 绝不猜一个常量把编译蒙过去 ——
+/// 猜错的方向是「该注册终结器的类型没注册」, 那是会静默改变程序行为的错值。
+///
+/// 刻意**不**收 `__has_builtin` / `__has_attribute` / `__has_include`: 那三条是
+/// 预处理器谓词 (只在 `#if` 里有意义, [cpp.cond]/4 的 implementation-defined
+/// predicates), 不是表达式层的类型谓词。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitKind {
+    /// [class.dtor]/16-18: 析构函数是否平凡 (没有 user-provided 析构、没有虚函数与
+    /// 虚基类, 且所有直接基类与所有非静态数据成员都平凡可析构)。
+    HasTrivialDestructor,
+}
+
+impl TraitKind {
+    /// 源码里写的那个关键字。
+    pub fn keyword(self) -> &'static str {
+        match self {
+            TraitKind::HasTrivialDestructor => "__has_trivial_destructor",
+        }
+    }
+
+}
+
+/// 一个标识符是不是类型谓词关键字。
+pub fn trait_kind_of(n: &str) -> Option<TraitKind> {
+    match n {
+        "__has_trivial_destructor" => Some(TraitKind::HasTrivialDestructor),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1316,6 +1374,9 @@ impl CppExpr {
                 SizeofArg::Type(_) | SizeofArg::Pack(_) => Vec::new(),
             },
             CppExpr::VaArg { ap, .. } => vec![ap],
+            // D302: 类型谓词只有**类型**操作数, 没有子表达式; 类型由三条代入路各自
+            // 递归 (`substitute_type` / `replace_template_type`), 不经这条表达式遍历。
+            CppExpr::TypeTrait { .. } => Vec::new(),
             CppExpr::Typeid(a) => vec![a],
             CppExpr::InitList(v) | CppExpr::Comma(v) => v.iter_mut().collect(),
             CppExpr::TypedInitList { elems, .. } => elems.iter_mut().collect(),
@@ -12347,7 +12408,7 @@ impl<'a> CppParser<'a> {
         // 类外析构丢掉前缀 (`geo::Point::~Point` 变成 `Point`), sema 报 unknown class。
         if name.starts_with('~') {
             let _params = self.parse_param_list()?;
-            let _spec = self.skip_specifiers();
+            let spec = self.skip_specifiers();
             let body = if matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -12372,6 +12433,10 @@ impl<'a> CppParser<'a> {
                 // D-LINKAGE: 类外定义只有显式 `inline` 才是模糊链接 (注入点在
                 // `inject_class_name`, 那条才是类体内隐式 inline)。
                 is_inline,
+                // D302: 类外的 `C::~C () = default;` 同样是「第一次声明处 default」
+                // 之外的另一种写法, 但 [class.dtor]/4 的判据看的是**声明**那一处,
+                // 这里如实把 spec 读到的位带下去, 不在 lowering 侧重新猜。
+                is_defaulted: spec.is_defaulted,
             }]);
         }
         // 构造 `Class::Class(params) [: inits] {...}` - 方法名与**最内层类名**相同
@@ -12665,6 +12730,9 @@ impl<'a> CppParser<'a> {
                 is_noexcept: true,
                 // D-LINKAGE: 无函数体 => 无隐式 inline (显式前缀由 inline 臂写回)。
                 is_inline: false,
+                // D302: `= default` 与 `= delete` / `= 0` 都由这一臂收, 但只有
+                // `= default` 在 [class.dtor]/4 里是「不是 user-provided」。
+                is_defaulted: spec.is_defaulted,
             });
         }
         if matches!(
@@ -12686,6 +12754,8 @@ impl<'a> CppParser<'a> {
                 is_noexcept: true,
                 // D-LINKAGE: 无函数体 => 无隐式 inline (显式前缀由 inline 臂写回)。
                 is_inline: false,
+                // D302: `~C ();` 是**声明**, 不是 `= default`。
+                is_defaulted: false,
             });
         }
         let body = self.parse_body()?;
@@ -12697,6 +12767,8 @@ impl<'a> CppParser<'a> {
             // C++11 [except.spec]/3: destructors are implicitly noexcept
             is_noexcept: true,
             is_inline: vague,
+            // D302: 写得出函数体就是 user-provided ([class.dtor]/4)。
+            is_defaulted: false,
         })
     }
 
@@ -17856,6 +17928,36 @@ impl<'a> CppParser<'a> {
                     e = CppExpr::Offsetof { ty, member };
                     continue;
                 }
+                // D302: 类型谓词 `__has_trivial_destructor (type-id)` —— 实参在语法上是
+                // 类型, 与 `Offsetof` / `VaArg` 同一处理: 走 `parse_expr` 会把类名当**值**找
+                // (真源 `gcc/ggc.h:184` 的 `return !__has_trivial_destructor (T);` 因此报
+                // `identifier '<类>' is not a value`, D301 之后 17 只 generator TU 的榜首)。
+                // 进来时这个 `(` 已被本分支吃掉 ([meta.unary.trait]/1 只接受 type-id, 没有
+                // 表达式形), 所以不像 `sizeof` 那样「先试类型再回滚试表达式」: 解析不了就是
+                // 程序非法, 与 GCC 在同一位置报错。
+                let trait_kw = match &e {
+                    CppExpr::Ident(n) => crate::cpp::parser::trait_kind_of(n),
+                    _ => None,
+                };
+                if let Some(k) = trait_kw {
+                    let ty = self.parse_mangle_type()?;
+                    if !matches!(
+                        &self.peek,
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::RParen,
+                            ..
+                        }))
+                    ) {
+                        return Err(CppParseError::Unexpected(
+                            ")",
+                            format!("{:?}", self.peek),
+                            self.span(),
+                        ));
+                    }
+                    self.bump();
+                    e = CppExpr::TypeTrait { k, ty };
+                    continue;
+                }
                 // B3: `__builtin_va_arg(ap, T)` 的第二实参在语法上是**类型**，
                 // 走 `parse_expr` 会在 `parse_primary` 直接 Err，冒泡到 `parse_body`
                 // 容错分支后整条语句降级成 OpaqueStmt —— 任何含 `<stdarg.h>` 变参
@@ -21976,6 +22078,7 @@ fn inject_class_name(d: CppDecl, class: &str, _saved: &Option<CppTok>) -> CppDec
             is_virtual,
             is_noexcept,
             is_inline,
+            is_defaulted,
         } => {
             let vague = inline_of_definition(&body, is_inline);
             CppDecl::Dtor {
@@ -21984,6 +22087,7 @@ fn inject_class_name(d: CppDecl, class: &str, _saved: &Option<CppTok>) -> CppDec
                 is_virtual,
                 is_noexcept,
                 is_inline: vague,
+                is_defaulted,
             }
         },
         CppDecl::OperatorFn {
