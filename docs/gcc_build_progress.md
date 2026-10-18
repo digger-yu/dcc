@@ -4495,3 +4495,100 @@ it belongs to each instantiation of its template` (#51/#52 那一族, `vec.h` �
 * 判据的可信面取决于 `add_expr` 这座漏斗: 若将来新增一种「引用函数符号」的 HIR 节点形
   而没进 `odr_used_sym_of`, 后果是**少建** —— 表现为链接期 undefined reference (而不是
   静默错值), 因为未构建的体绝不进 `hir.functions`。
+
+## D306: 类体内联聚合定义后面的 `;` —— 下一条成员声明被当成自己的声明符吞掉
+
+### 怎么撞上的
+
+D303 之后普查榜首是块作用域局部类那一墙 (14 只), 而交叉夹具 `cpp_abi_template_group`
+里同时红着 4 枚, 其中三枚都写着「实例的嵌套类」:
+`d115_nested_class_of_class_template_instance` (`invalid use of incomplete type 'entry'`)、
+`nested_class_type_template_argument` 与 `template_instance_lazy_member_body`
+(两条都是 `vpath` 找不到)。#72 的登记写的是「**实例化**的嵌套类停在 incomplete」,
+方向指向单态化改名 —— 本站要证的第一件事就是这个名字到底从哪来。
+
+沿 D199 的口径先给错误补现场 (`build_class_member` 的 MemberVar 臂): 所属类 + 字段名 +
+**原始 `MangleType`** 一起点名, 于是同一句错误变成
+
+```
+invalid use of incomplete type 'entry' (字段 'entry' of __dcc_template_pair_like_int_int 的声明类型 Class("struct entry"))
+```
+
+两个当场翻案的事实: 出错的「字段」名字叫 `entry` (源里写的是 `entry e;`, 字段名该是 `e`),
+而它的类型带着 `struct ` 前缀 —— 那是 **elaborated-type-specifier** 的编码, 不是嵌套类
+改名不足的产物。也就是说: 实例体里**根本没有 `e` 这个字段**, 是解析层把
+`struct entry {…};` 后面那条 `entry e;` 的开头 `entry` 当成了前一条声明的声明符名,
+`e` 掉进成员容错。`DCC_D196_DEBUG` 的源模板成员表直接印证:
+`Class(entry), entry:"", Opaque("; … }")` —— 类体里多出一条名为 `entry` 的字段和一条
+降级 Opaque。
+
+### 定性: 缺的是 [dcl.sec]/1 的「声明符列表可以为空」
+
+```cpp
+struct outer {
+  struct entry { int key; int val; };
+  entry e;                 // ← `entry` 被登记成字段名, `e` 留给成员容错
+};
+```
+
+`gcc/hash-map.h:42-47` 的 `hash_entry`、`gcc/vec.h` 的 `vec_iterator` 全是这一形。判据
+错在类体支只问「下一个 token 是不是 Ident/Star」就算「有声明符」:
+[`src/cpp/parser.rs:11518`](../src/cpp/parser.rs) 的 `parse_member_var` 里
+`parse_aggr_decl_impl` **已经把定义后面那个 `;` 吞掉了** (D261 同一处注释记着这件事),
+所以「下一个是 Ident」在这里说的其实是**下一条声明的开头**。
+
+块作用域那一叉早就有唯一真源: `aggr_def_terminated_by_semi` (D261/D263 —— 只有「`}` 后
+直接 `;`」才置位, 带尾随实例时 `;` 属调用方的声明符尾流, 不算)。类作用域漏读这面旗,
+不是判据不够, 而是**同一个判据少接了一个读者**。本站不另起第二套形状猜测。
+
+### 修
+
+类体支的「纯定义」出口改成: 真源旗置位 **或** 下一个 token 不是声明符开头 ⇒ 只发类。
+语法上是 [`[dcl.sec]/1`](https://eel.is/c++draft/dcl.sec): decl-specifier-seq 后面的
+init-declarator-list 是**可选**的, 定义后紧跟 `;` 就是空列表, 之后的一切属于下一条声明。
+
+### 反证与影响面
+
+* 全局作用域同形 (`struct S { int a; }; S s;`) 本来就走 `parse_aggr_decl` 的纯定义出口,
+  不经这条支路 —— `/tmp/d305/{g1,g2}.cpp` 实测修前修后都通过, 所以本站的收紧不触及
+  全局线 (`/tmp/d305/`: a1 字段用短名 / a3 只用指针 / a4 非模板同形 / a5 块作用域限定名)。
+* 收紧不许过头: `struct inner {…} first, second;` 「定义后确实带声明符」那一形 (D234
+  的 `size[4]` / 逗号续列) 必须照旧 —— 反护栏写进同一条测试的第二段。
+* `a5` (`typename tplain<int>::entry e;` 在函数体里) 仍失败, 报
+  `identifier '__dcc_template_tplain_int' is not a value` —— 那是块作用域**限定名类型**
+  的另一条形 (#19/#32 族), 与本站无关, 另立任务。
+
+### census
+
+pass 仍 **8/34** (名单逐字节不变), 14 只 TU 仍停在块作用域局部类墙 —— 那堵墙是 D305
+(#80), 与本站的解析缺陷只是同名不同根。**真正的移动在交叉夹具**:
+`cpp_abi_template_group` 从 4 枚红降到 **1 枚**, 新绿三枚正是上面那三枚嵌套类夹具
+(`d115` 五枚观察逐值 `v1=406 v2=1012 v3=8 v4=16 v5=909`, 其中 `v3/v4` 是「两个实例的
+嵌套类必须不同」的反静默错值护栏); 剩下那枚 `d199_member_access_use_point_via_alias_ref`
+是 `via_ref=2` vs `7` 的静默错值 (#73/D297)。两枚 `vpath` 夹具一并转绿 = 同一个吞字段
+的根因在两条不同的线上显形。
+
+### 牙
+
+* `cpp::parser::tests::d306_class_scope_definition_only_aggregate_does_not_eat_next_declaration`:
+  正例钉「字段表长度 2、含 `e`、**不含** `entry`、无 Opaque、嵌套类仍在类体」; 反护栏钉
+  `struct inner { int a; } first, second;` 的声明符列表不被收掉。修前第一段直接得到
+  `["entry", "tail"]`。
+* `tests/fixtures/cpp_abi_template/d115_nested_class_of_class_template_instance.cpp`
+  (既有夹具, 修前红、修后逐值绿)。
+* 全量: lib **2306 passed / 2 failed** (基线 2305/2, 新增 1 条; 两条旧失败原样),
+  integration **979/1** (原样), cross-check 红名单从 4 枚缩到 1 枚。
+
+### 仍开
+
+* **#72 的原「实例化」假设部分作废**: 单态化的嵌套类改名 (D115) 一直是按实参给出自己的
+  实例名并把旧短名并进替换表尾的, 这条没坏; 坏在类体压根没发出那条字段声明。台账里
+  「实例的嵌套类停在 incomplete」这句话里, 本站修掉的那一半其实是「字段压根没被声明」;
+  真正 incomplete 的那一半仍然成立 (见下面 #72 的复测)。
+* **#80/D305** 的「体内新请求是否被受理」已由 `/tmp/d305/w3.cpp` 修后重跑回答: 请求**受理了**
+  (`holder<Inner>` 被实例化, `Inner` 也带出了平名), 撞的是那个平名实体**从未被完成** ——
+  诊断现在直接说: `invalid use of incomplete type '__dcc_template_box_int_Inner' (字段 'x'
+  of __dcc_template_holder_…)`。这就是 #72 真正剩下的那一半: 名字登记了、定义没跟上
+  (或构建顺序落在消费者之后)。本站解开的是同一批夹具里「类体压根没有那个字段」的另一半。
+  D305 身后另有两环: 按实参重造局部类、`char data[sizeof (T)]` 的依赖型数组界 (#52) 与
+  记录级 `alignas` 进布局 (#51)。
