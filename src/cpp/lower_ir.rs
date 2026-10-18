@@ -1816,6 +1816,25 @@ fn ref_init_form(sym_ty: &CxxType, init_ty: &CxxType) -> RefInitForm {
     RefInitForm::BindReferentAddr
 }
 
+/// D289: 引用形参的实参是否必须在**调用方栈上物化一个临时量** ([dcl.init.ref]/5)。
+///
+/// 只在「表说*绑源对象地址* (实参不是引用) **且** 实参节点没有既存存放位置 (右值)」
+/// 时才需要新栈槽。两条否决各自挡掉一类真实回归:
+///
+/// * 实参**是引用型表达式** (`const_cast<S &>(cref)`、返回 `S &` 的调用、条件/逗号
+///   结果) —— 它已经是别名, 要的就是它持有的那个地址; 物化会另开一槽把对象复制过去,
+///   于是别名与实参分家 (实测 `read_a (const_cast<S&> (cref))` 从 30 变垃圾);
+/// * 实参是**具名左值** (`set (p)`) —— 对象已有存放位置, 取它的地址, 复制一份就丢了
+///   别名语义 (`f (q)` 之后写 `q` 调用方看不到)。
+fn ref_arg_needs_temp(
+    param_ty: &CxxType,
+    arg_ty: &CxxType,
+    arg_kind: &HirExprKind,
+) -> bool {
+    ref_init_form(param_ty, arg_ty) == RefInitForm::BindObjectAddr
+        && !FuncLowerer::<'_, '_>::is_addressable_glvalue(arg_kind)
+}
+
 /// D91: 复合赋值左侧「只求值一次」路径所需的地址材料。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemLvalue {
@@ -4347,8 +4366,15 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 被调函数解引用到的"地址"其实是对象的头几个字节 —— 实测
     /// `void set(P& a){ a.x = 9; } set(p);` 直接 SIGSEGV。
     ///
-    /// 只对具名左值做隐式取址; 字面量/临时量绑定 `const T&` 需要临时量物化
-    /// (见 `materialize_ref_temp`), 类类型的临时量需拷贝构造, 保持原路径不新增硬错。
+    /// D289: 「实参该绑地址还是取值」不再就地重写第二份判据, 直接复用引用初始化的
+    /// 那张表 [`ref_init_form`] (经 [`lower_operand_for_target`])。原来这里按**节点形态**
+    /// 只认「具名引用变量」和「可取址具名左值」两种, 剩下的无差别当右值处理, 于是
+    /// 引用型表达式的实参 (`read_a (const_cast<S&> (cref))`、`read_z (static_cast<B&> (gd))`、
+    /// 返回引用的调用、条件/逗号结果) 掉进右值支 —— 而那条支当时对**类所指**又整支
+    /// `return self.lower_expr (arg_id)` 原样交出 (`lower_expr` 对引用型节点给的正是地址形
+    /// 表示), 才使 8/25 号观察**侥幸**正确。D289 补类临时量物化时必须同时把这一族
+    /// 收进真源, 否则物化支一旦接通, 那个侥幸立刻变成把地址存进对象槽 (实测 8 号
+    /// 输出 30 → 垃圾)。形态判据只留下「是不是需要物化的右值」这一条。
     fn lower_call_arg(
         &mut self,
         param_ty: Option<&CxxType>,
@@ -4357,44 +4383,38 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         if let Some(pt @ (CxxType::LValueRef { .. } | CxxType::RValueRef { .. })) = param_ty {
             let arg_expr = self.get_expr(arg_id)?;
-            // 实参**自身是引用变量** (`int& r = x; f(r)`): 它已经按 ABI 存放
-            // 为地址, 直接传那个存放值 —— 走 `lower_expr` 会插入一次载入
-            // (引用现在被建模为「按地址间接访问的对象'), 被调函数收到
-            // 对象值当指针用 —— 实测 `ti.before(ti)` SIGSEGV。
-            // 具名左值实参 (`f (p)` 里 `P&`): 传那个对象的左值地址。
-            //
-            // D116 f9 (复审 M2 的另一半): 这两条支路拿到的地址都必须再经
-            // [`bind_referent_addr`] 修整。形参是基类引用而实参是派生对象
-            // (`read_z (d)`, `d` 是 `D`; 或 `D& r = d; read_z (r)`) 时要加**基类子对象
-            // 偏移** —— sema 只在它能记账的隐式转换前插 `BaseCast`, 引用绑定的实参
-            // 这一族它不插, 于是被调函数按 `B` 的布局读派生对象的首地址, 拿到的却是
-            // `d.x` (实测 g++ `30` / dcc `1`, 静默错值)。偏移只从布局层查询, 与
-            // `lower_base_cast` 同一个真源; 绑地址的类型记账也只在同一处做。
-            let bound = if let Some(addr) = self.named_ref_slot_addr(arg_id) {
-                Some(addr)
-            } else if Self::is_addressable_glvalue(&arg_expr.kind) {
-                Some(self.lower_object_lvalue_addr(arg_id)?)
-            } else {
-                None
-            };
-            if let Some(addr) = bound {
-                return self.bind_referent_addr(addr, &arg_expr.ty, pt);
+            // 实参是**左值** (具名对象、成员、下标、解引用) 或**本身就是引用型表达式**:
+            // 与引用初始化同一条真源 —— 绑源对象/源引用的地址, 再经 `bind_referent_addr`
+            // 加基类子对象偏移 (形参是基类引用而实参是派生对象: sema 只在它能记账的
+            // 隐式转换前插 `BaseCast`, 引用绑定的实参这一族它不插)。
+            let needs_temp = ref_arg_needs_temp(pt, &arg_expr.ty, &arg_expr.kind);
+            if !needs_temp {
+                return self.lower_operand_for_target(pt, arg_id);
             }
-            // M53: 走到这里 = 实参是**右值** (字面量 / 表达式结果), 而形参是引用.
-            // C++ 要在调用方的栈上物化一个临时对象再把它的地址传过去.
-            let inner = match param_ty {
-                Some(CxxType::LValueRef { to: t, .. }) | Some(CxxType::RValueRef { to: t, .. }) => {
-                    t.clone()
-                },
+            // M53 + D289: 走到这里 = 实参是**右值** (字面量、表达式结果、brace 临时对象),
+            // 而形参是引用。[dcl.init.ref]/5 要在调用方的栈上物化一个临时对象, 再把
+            // **那个临时量**的地址传过去。所指是标量还是聚合**不影响这条结论** ——
+            // D84 当年把「类所指」整支退回 `lower_expr` 的理由 (「结构体值操作数即可」)
+            // 早被 D116 的 objdump 铁证否 (`mov` 而非 `lea`, 实测 rc=139), 本站是同一
+            // 条真相的最后一处: 被调方按 `T&` 读那个槽的地址, 调用方却发了对象本体。
+            let inner = match pt {
+                CxxType::LValueRef { to: t, .. } | CxxType::RValueRef { to: t, .. } => t.as_ref(),
                 _ => unreachable!(),
             };
-            if matches!(&*inner, CxxType::Class(_)) {
-                // 类类型临时量要跑拷贝构造 (对象模型侧的事), 不在此跨界
-                return self.lower_expr(arg_id);
-            }
-            let ir_ty = self.lowerer.lower_type(&inner)?;
+            // 临时量的**类型**是右值表达式的类型与形参所指中「站得住」的那个:
+            // 右值需要到引用所指的转换 (`f (3)` 绑 `const long&`) → 物化成所指;
+            // 右值是派生类而形参是基类引用 (`g (D {})` 绑 `const B&`) → [dcl.init.ref]/5
+            // 物化的是**派生对象本体**, 引用绑它的子对象, 于是临时量按实参类型开,
+            // 地址再经 `bind_referent_addr` 加偏移。按所指宽度存派生对象是静默截断。
+            let as_derived = needs_base_offset_adjustment(&arg_expr.ty, pt);
+            let temp_ty = if as_derived { &arg_expr.ty } else { inner };
+            let ir_ty = self.lowerer.lower_type(temp_ty)?;
             let value = self.lower_expr(arg_id)?;
-            return self.materialize_ref_temp(value, &ir_ty);
+            let addr = self.materialize_ref_temp(value, &ir_ty)?;
+            if as_derived {
+                return self.bind_referent_addr(addr, &arg_expr.ty, pt);
+            }
+            return Ok(addr);
         }
         let op = self.lower_value(arg_id)?;
         // 变参槽的实参要过默认参数促升 ([expr.call]/7)。引用形参分支在上面
@@ -5428,15 +5448,18 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
     /// 把「源对象的地址」修整成「**可以绑给 target 那个引用**的地址」 (f9 复审 M2 + m1)。
     ///
-    /// 两件事都收在这一条真源里, 因为本函数服务的五个入口 (引用变量初值、cast 到引用
-    /// 的操作数、条件式两个分支、逗号式结果、聚合初始化的叶子) 过去各自少做一件:
+    /// 两件事都收在这一条真源里, 因为本函数服务的六个入口 (引用变量初值、cast 到引用
+    /// 的操作数、条件式两个分支、逗号式结果、聚合初始化的叶子、**引用形参的实参** ——
+    /// 前五条经 [`lower_operand_for_target`], 引用实参自 D289 起也并进同一条) 过去各自
+    /// 少做一件:
     ///
     /// 1. **派生 → 基类要加基类子对象偏移** ([conv.ref]/1、[dcl.ref]/6: 绑定绑的是
     ///    被引用对象本体, 而 `B& br = d;` 里那个 `B` 对象是 `d` **内部**的子对象)。
-    ///    `lower_call_arg` 那条路没有这个问题 —— sema 在实参前插了 `BaseCast`; 而
-    ///    **声明的初始化式**、cast 到引用、条件/逗号结果、聚合叶子都没有那个插入,
-    ///    于是实测 `B& br = d; br.z = 30;` 写到 `d.x` (静默改坏另一个字段)。偏移只从
-    ///    布局层查询 (`find_base_layout`, 与 `lower_base_cast` 同一个真源), 这里不重算。
+    ///    sema 只在它**能记账的隐式转换**前插 `BaseCast`; 引用绑定的那一族实参
+    ///    (`read_z (gd)`) 与**声明的初始化式**、cast 到引用、条件/逗号结果、聚合叶子
+    ///    都没有那个插入, 于是实测 `B& br = d; br.z = 30;` 写到 `d.x` (静默改坏另一个
+    ///    字段)。偏移只从布局层查询 (`find_base_layout`, 与 `lower_base_cast` 同一个
+    ///    真源), 这里不重算。
     ///    **虚基类**子对象的偏移在 vbtable 里, 静态布局无解 → 响亮拒绝, 绝不盲绑;
     ///    查不到基类关系同样拒绝: 按「大概是个地址」盲绑就是把派生对象的头几个字节
     ///    当成基类对象用。
@@ -6493,8 +6516,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // D116 R7: D84 当年只放行**标量**所指, 并把「类引用形参已逐值正确」写成了注释里的
         // 论据 —— 本站实测证否 (`W w (g);` 绑 `W(S& x)`、`P q (p);` 绑拷贝构造全部 rc=139,
         // objdump 铁证是调用方发 `mov` 而非 `lea`)。判据收回 [`ctor_arg_binds_reference`]:
-        // 只看形参是不是引用, 不再看所指是标量还是聚合; 右值类实参仍由 `lower_call_arg`
-        // 内部按原样回退 `lower_expr` (那条是 §0.3 D130), 非引用形参路径逐字不变。
+        // 只看形参是不是引用, 不再看所指是标量还是聚合; 实参是右值时由 `lower_call_arg`
+        // 物化临时量再传地址 (§0.3 D130 已于 D289 站闭合), 非引用形参路径逐字不变。
         let ctor_params: Vec<CxxType> = ctor
             .and_then(|c| self.lowerer.get_symbol(c).ok())
             .map(|sym| match &sym.ty {
@@ -11164,6 +11187,55 @@ mod tests {
         ] {
             assert!(!ctor_arg_binds_reference(pt), "非引用形参不该被拖进引用绑定通路: {pt:?}");
         }
+    }
+
+    #[test]
+    fn d289_only_a_non_reference_rvalue_argument_needs_a_materialized_temp() {
+        // D289 的分岔牙。旧写法按**节点形态**认「具名引用变量 / 可取址具名左值」两种,
+        // 其余一律当右值去物化, 于是引用型表达式的实参 (`const_cast<S&> (cref)`) 也被
+        // 拖进物化支; 那时它恰好被上一支的类类型 punt 救回, 而 punt 一撤就变成
+        // 「把地址当对象值存进临时量」—— 实测同一枚夹具从 30 变垃圾。
+        // 现在的判据只有两条, 每条都必须挡住一类真实形状:
+        let i = CxxType::Integer {
+            bits: 32,
+            signed: true,
+        };
+        let cls = CxxType::Class(ClassId(7));
+        let ref_cls = CxxType::lref(Box::new(cls.clone()));
+        let call = HirExprKind::Call {
+            callee: HirCallee::Direct(SymbolId(3)),
+            args: vec![],
+        };
+        // 1) 非引用**右值** (字面量、按值返回的调用结果) 绑引用形参 → 必须物化,
+        //    否则指针槽里装的是对象本体 (实测旧二进制 rc=139, /tmp/d287/t1)。
+        assert!(ref_arg_needs_temp(&ref_cls, &cls, &call));
+        assert!(ref_arg_needs_temp(
+            &ref_cls,
+            &cls,
+            &HirExprKind::IntLiteral(3)
+        ));
+        assert!(ref_arg_needs_temp(&CxxType::lref(Box::new(i.clone())), &i, &call));
+        // 2) 实参**本身是引用型表达式** → 它是别名, 绑它持有的地址, 物化就是复制
+        //    (夹具 8/25 号观察: `read_a (const_cast<S&> (cref))`)。
+        assert!(!ref_arg_needs_temp(&ref_cls, &ref_cls, &call));
+        assert!(!ref_arg_needs_temp(
+            &ref_cls,
+            &CxxType::rref(Box::new(cls.clone())),
+            &call
+        ));
+        // 3) 实参是**具名左值** → 取那个对象自己的地址, 不许另开一槽 (`set (p)`)。
+        assert!(!ref_arg_needs_temp(
+            &ref_cls,
+            &cls,
+            &HirExprKind::Local(SymbolId(1))
+        ));
+        assert!(!ref_arg_needs_temp(
+            &ref_cls,
+            &cls,
+            &HirExprKind::Global(SymbolId(1))
+        ));
+        // 4) 形参不是引用 → 这条通路根本不进 (值语境照旧)。
+        assert!(!ref_arg_needs_temp(&cls, &cls, &call));
     }
 
     #[test]

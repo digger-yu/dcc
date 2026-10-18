@@ -3816,3 +3816,110 @@ dcc 的普通成员函数线 (`CppDecl::MemberFn::is_const` →
    `/tmp/d287/{t1,t2,m6,m8}` 早就栽在同一条上)。把硬错换成错码, 正是本站反复
    划的那条红线; 而 GCC 现场 (`wi::fits_shwi_p (const T &)`) 恰恰全是这一形。
    ⇒ 顺序定了: **先 #64 (D289), 再 #69 (成员 `operator[]` 进推导通道)**。
+
+## D289: 引用形参的实参分拨必须问引用初始化那张表, 不能按节点形态再写一份 (§0.3 D130 闭合)
+
+### 怎么撞上的
+
+上一站的结论是「先修 D289」。D289 不是新号: 它就是 §0.3 **D130** —— D116 站自己登记的
+一条 (「把**类 prvalue** 直接绑给引用形参时不物化临时量 → 段错误」), 现场件
+`.work_tmp/d116/m9_nested_return.cpp` 就躺在仓里:
+
+```cpp
+struct P { int a; };
+P copy_ref (const P &o) { return o; }
+int main () { P p; p.a = 63; P z = copy_ref (copy_ref (p)); printf ("%d\n", z.a); }
+```
+
+g++ `63`, dcc **rc=139** (一行都不打)。同族最小件 `/tmp/d287/t1.cpp`
+(`int g (const pair_ &a){ return a.v + 3; } return g (pair_ {});`) 也一样红。
+
+### 定性: 一条真相同时有两份判据, 缺的是两份之间的那道缝
+
+`lower_call_arg` 的引用支原本按**节点形态**三分:
+
+```
+named_ref_slot_addr (arg)  →  具名引用变量: 传它存放的那个地址
+is_addressable_glvalue      →  Local/Global/FieldAccess/Index/Deref: 传对象地址
+其余                        →  当右值: 物化临时量 (只放行标量所指)
+最后一支里另有一句整支 punt:  所指是 Class ⇒ 直接 `return self.lower_expr (arg_id)`
+```
+
+而「形参是引用时该绑地址还是取值」这条真相**早已存在**, 就是 D116 站为引用初始化写的
+纯判定 `ref_init_form (目标类型, 源类型)` —— 它按**两个类型是否带引用**分拨, 三条结论
+`ValueContext / BindObjectAddr / BindReferentAddr`, 由唯一入口 `lower_operand_for_target`
+服务五个消费点 (引用变量初值、cast 到引用的操作数、条件式两支、逗号式结果、聚合初始化
+叶子)。调用点的实参是**第六个**消费点, 却没有接它, 于是两份判据在缝里各自漏一半:
+
+1. **引用型表达式的实参被当成右值**。`read_a (const_cast<S&> (cref))` 与
+   `read_z (static_cast<B&> (gd))` 的节点类型是 `S&`/`B&` —— 表会说
+   `BindReferentAddr` (绑它持有的地址), 形态分拨却只认「具名引用变量」和「可取址左值」
+   两种, 把它送进右值支。当时**没翻车**, 是因为右值支对类所指整支 punt 回
+   `lower_expr`, 而 `lower_expr` 对引用型节点给的正是地址形表示 —— 侥幸。
+2. **类右值实参根本没物化** (`sum(pair_{40,2})` / `sum(make(3))` / `copy_ref(copy_ref(p))`)
+   —— 那句 punt 就是这条, 注释写的理由是「类类型临时量要跑拷贝构造, 不在此跨界」。
+
+两条互为掩护: 撤掉 punt 补物化 (只做第 2 条) 会立刻把第 1 条从「侥幸对」变成
+**静默错值**。实测正是这样 —— 只删 punt 那一版跑全量交叉夹具:
+`d116_ref_result_context_binds_address` 第 8 号观察 g++ `30` / dcc `-215410088`,
+第 25 号 `30 30` / dcc `30 4252260`。**修复必须先撤形态判据本身**。
+
+### 修法: 分拨上收到已有真源, 形态只留「要不要物化」一条
+
+`src/cpp/lower_ir.rs`:
+
+* 新纯判定 `ref_arg_needs_temp (形参类型, 实参类型, 实参节点)`, 定义就是那条缝:
+  `ref_init_form (形参, 实参) == BindObjectAddr && !is_addressable_glvalue (节点)`。
+  引用型实参 (`BindReferentAddr`) 与具名左值 (`BindObjectAddr` 且形态可取址) 各被一条
+  挡住, 都进不了物化支。
+* `lower_call_arg` 的引用支改成两句: 不物化 ⇒ **整条交回 `lower_operand_for_target`**
+  (与引用初始化同一个函数, 含 `bind_referent_addr` 的派生→基类偏移与目标指针类型记账);
+  要物化 ⇒ `materialize_ref_temp`, 其中临时量的**类型**按标准分两种:
+  需要转换的右值 (`f (3)` 绑 `const long&`) 按**所指类型**开, 派生类右值绑基类引用
+  (`read_z (mkd ())`) 按**实参本体类型**开再走 `bind_referent_addr` 加子对象偏移
+  —— 按所指宽度存派生对象就是截断。
+* 消费点不需要一个个补: 自由函数、成员函数、构造调用点 (`lower_construct`) 与 `new`
+  的实参全部已经走 `lower_call_arg` (D116 R7 收的那条), 一处改全部生效。
+
+D84/D116 留在 `lower_construct` 注释里的那句「右值类实参仍由 `lower_call_arg` 按原样回退
+`lower_expr` (那条是 §0.3 D130)」同步订正 —— 它描述的就是本站撤掉的那句 punt。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_lifecycle/temp_bound_to_reference_param.cpp` (新, 十枚观察,
+  printf 与 g++ 逐字节): 聚合 brace 临时量 / 按值返回结果 / 临时量再喂引用形参 /
+  同一式两枚临时量 / 具名左值反护栏 / **派生右值绑基类引用** / **引用型表达式实参** /
+  需转换的标量右值 / 带用户拷贝构造的类 (钉住「物化的是那个**已有的**临时量」—— g++ 在
+  `-std=c++14` 与 `-std=c++17` 下都给 `5 0`, 这条不额外造第二份) / D130 原现场
+  `copy_ref (copy_ref (q))`。旧二进制 (`d43512d`, 无本站改动) 在这枚夹具上**一行都不打**
+  就 rc=139。
+* 单测 `cpp::lower_ir::tests::d289_only_a_non_reference_rvalue_argument_needs_a_materialized_temp`
+  (直测分拨表四形: 右值要物化、引用型实参不物化、具名左值不物化、非引用形参不进这条路)。
+  这条牙的意义在于它不需要跑通整条管线就能拦住「再把引用型表达式当右值」的写法。
+* 反护栏 (已存在, 本站必须不动): `d116_ref_result_context_binds_address` 的 8/25 号观察、
+  `d116_agg_ref_in_value_context_loads_object`、`d84_ctor_ref_param`、`d82_ref_binds_to_ref`。
+  只删 punt 不接真源的那一版正是红在这四条上。
+
+### 量
+
+* `cargo test --release`: 单测 **2298 passed / 2 failed** (仍是那两条已知:
+  `member_access_on_reference_param_drives_instantiation`、`gvn_reuses_prior_add`);
+  integration **979/1**、交叉夹具 **8/9**。
+* **两条红是本站第一次跑「整份交叉夹具 + 全量 integration」暴露出来的既有件, 不是本站引入**:
+  用 661effa (D287/D288 之前) 单独构建的二进制复测, `cpp_abi_template_group` 的
+  `d115_nested_class_of_class_template_instance.cpp` (`invalid use of incomplete type
+  'entry'`) 与 `attr_malloc_family_decls_keep_external_linkage` (`my_alloc 应作为未定义
+  引用保留`) 在那个提交上**同样红**。前者已立号 **#72 (D296)** —— 它正是
+  `gcc/hash-map.h` 的 `hash_entry` 形状; 后者属 #4 链接门族, 不另立号。
+  以前只跑单组 (lifecycle) 看不到它们, 这是量法的一次失守, 记在此处。
+* generator 普查 `JOBS=3`: **8/34 不变, `first-errors.txt` 与修前逐行相同**。
+  本站修的是**运行期**交付形状, compile-only 探针按构造看不见它 —— 不许拿「没退步」
+  冒充「有进步」。真正的产出是: §0.3 **D130 行已标已修**, 且 #69 的红线阻塞解除
+  (`/tmp/d293/d2.cpp` 那形 `wi::fits_shwi_p (const T &)` 的实参从此是地址而不是值,
+  通道接通时不会再「把硬错换成错码」)。
+
+### 仍开 (不由本站掩盖)
+
+* 临时量的**析构时刻**仍未按 [class.temporary]/6 排到全表达式末尾, 移动构造的选择仍缺
+  —— 属 §0.3 D137 / D131 对象模型族, D130 行里已写明「不由本行关闭」。
+* `f (静态数据成员)` 一类仍是 `'n' is not a value` (探 D289 边界时撞上, 未展开)。
