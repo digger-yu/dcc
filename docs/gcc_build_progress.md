@@ -4592,3 +4592,114 @@ pass 仍 **8/34** (名单逐字节不变), 14 只 TU 仍停在块作用域局部
   (或构建顺序落在消费者之后)。本站解开的是同一批夹具里「类体压根没有那个字段」的另一半。
   D305 身后另有两环: 按实参重造局部类、`char data[sizeof (T)]` 的依赖型数组界 (#52) 与
   记录级 `alignas` 进布局 (#51)。
+
+## D307: 成员体里发出的实例化请求, 必须落在包围类**之后**
+
+### 怎么撞上的
+
+D306 之后 #72 的现场只剩一枚最小复现 (`/tmp/d305/w3.cpp`, 即
+`nested_class_type_template_argument` 那一族的骨架):
+
+```cpp
+template<typename T> struct holder { T x; };
+template<typename T> struct box { struct Inner { int v; }; int f(); };
+template<typename T> int box<T>::f() { holder<Inner> h; h.x.v = 5; return h.x.v; }
+int use(box<int>& b) { return b.f(); }
+```
+
+`DCC_SEMA_TRACE` 说第一个用户类就是**消费者** `holder<…>`, 于是
+`invalid use of incomplete type '__dcc_template_box_int_Inner'`。#72 的原判据写的是
+「包围的类特化被实例化了却**没被发射**」。`DCC_TPL_DEBUG` 一打发射序就把这条判据否了 ——
+两者都发了, 只是**倒着发**:
+
+```
+[tpl] dedup key=holder<__dcc_template_box_int_Inner> idx=1 current_out=Some(0) point.top=111
+[tpl] emit#0 slot=1 … kind=class __dcc_template_holder___dcc_template_box_int_Inner   ← 消费者在前
+[tpl] emit#1 slot=0 … kind=class __dcc_template_box_int                                ← 提供方在后
+```
+
+### 定性: 请求的**出处**决定边的方向, 而出处这个事实此前没有被携带
+
+`holder<Inner>` 的实参是包围类的**嵌套类** ([temp.local]/1: 它是依赖实体, 代入之后才成为
+`__dcc_template_box_int_Inner` 这个真实类型), 而 `holder` 的定义要求实参完整。包围类又是
+谁发射的 —— `Inner` 由 `box<int>` 自己在**它被构建时**登记。所以这枚请求的实例必须落在
+包围类之后。
+
+方向不是猜出来的, 它来自 [temp.inst]/8 + D303: 类特化的实例化只建成员的**声明**, 成员
+函数的**定义**要到被使用时才建, 而 dcc 正是把实例的成员体排在**全部顶层声明之后**
+(D303 的 drain 遍) 才构建的。既然体的分析在最后一遍, 体里的使用点就没有「必须在前」这
+个自由度。反过来, 同一枚类的**字段类型** (`mid<T> m`) 是布局使用点, `sizeof` 当场要算,
+那条边必须照旧向前 —— 所以方向判据只能是「这条请求是不是从体里发出来的」, 不能是
+「请求者是不是类」。
+
+这个事实在旧结构里**没有被携带**:`(name, args, point)` 里的 `point` 只有 `top` + `ns`
+两轴。两条收集路 (引用收集器与重写走查器) 各自在自己的体入口什么也不记, 出了体就无从
+区分。给 `InstPoint` 补上这一位, 而不是在外面再造一个标志位, 是为了让**两条路共用同一
+个真源**:
+
+* [`src/cpp/native.rs`](../src/cpp/native.rs) `collect_template_refs_from_body` —— 收集端
+  唯一的体入口, 在 `out.point` 上置位, 于是 `push_ref` 原样带出去, 每条引用自带出身;
+* `TplResolver::body` —— 重写端唯一的体入口, 同一位;
+* `TplResolver::class_request_from_body` = `point.from_body && current_is_class &&
+  current_out.is_some()` —— 唯一读者。函数实例的体 (`current_is_class == false`) 与顶层
+  请求 (`current_out == None`) 都留原位, 各自有自己的理由: 前者第 2 遍就地构建 (D246 的
+  边), 后者没有包围者可锚。
+
+处置: `push_out` 与 D246 的去重短路把这类边记进新的 `after` 而不是 `pending`, 出队项
+落位时翻成**反向依赖边** (`deps[被请求者].push(包围者)`), 于是 `emit_order` 的后序自然把
+包围类排前; 同时这一类请求**不记 cap** —— cap 说的是「消费者在它自己那一格就要能用」,
+体里的消费者要到最后一遍才到场。
+
+### 一件不能漏的事: `from_body` 按队列项归零
+
+`item.point` 是从**第一次请求它的那个使用点**克隆来的, 所以一枚在别人体里被请求到的实例
+类, 它的 `from_body` 天生是 `true`。若不在出队时清掉, 这枚实例自己的**字段类型**请求也会
+被误判成「来自体」, 于是
+`invalid use of incomplete type '__dcc_template_mid_int' (字段 'm' of __dcc_template_top_int)`
+—— 这条不是假想, 是本站第一版实现实测出来的失败 (`/tmp/d307/d307c.cpp`), 也正是 D288
+在同一个位置清 `in_class_ctx` 的同一个理由:`from_body` 描述的是**请求点**, 不是**请求者**。
+
+### 反证与影响面
+
+* 三条方向各自有夹具与单测 (见下), 其中两条是反护栏: 函数实例的体、类的布局使用点 ——
+  这两条**必须**保持正向, 撤销它们就是把 D246/D247 那两站改回去。
+* 生成器集合上本站**没有任何 TU 越线, 也没有任何回归**: 修前 (5edafd9 的二进制) 与修后
+  各跑一遍普查, 34 只 TU 的 `first-errors.txt` **md5 逐字节相同**
+  (`65c2a7c84c5f72f778b31e4a04dc66c2`), pass 名单同样逐字节不变 (`8/34`)。这条负结果不是
+  坏事: 它把本站的影响面钉在「只有从类实例成员体里发出的请求」这一格里。
+
+### census
+
+pass 仍 **8/34** (修前修后逐字节相同, 见上)。榜首仍是块作用域局部类那一墙 (实测 **13** 只
+TU, `a block-scope definition (class 'U') reached statement building … (使用点: embedded_size)`)
+—— 顺带纠正 D306 那节写的「14 只」: 同一个二进制现在数出 13, 那一支数错了。
+本站的移动不在 pass 数上, 而在**把 #80/D305 的前置条件打通**: `vec.h:1384`
+`vec<T, A, vl_embed>::embedded_size` 的体里 `typedef vec<U, A, vl_embed> vec_embedded;` 正是
+「从类实例成员体请求一枚实例, 且实参 (局部类 `U`) 只在那个体里存在」—— 修前那种请求会
+被排到包围类之前, 于是重造局部类这条路即便接通也会立刻撞在落位上。
+
+### 牙
+
+* `cpp::native::tests::d307_instance_class_requested_from_a_member_body_lands_after_its_owner`
+  断**终序** (`struct:__dcc_template_box_int` 在 `struct:__dcc_template_holder_…` 之前);
+* `…d307_class_layout_use_point_still_lands_before_its_consumer` 断 `mid<int>` 在
+  `top<int>` 之前 (钉住「按项归零」那一步);
+* `…d307_function_instance_body_still_completes_through_classes_before_it` 断
+  `payload<host>` 在 `__dcc_tplfn_drive…` 之前 (D246 那条边没被撤销);
+* `tests/fixtures/cpp_abi_template/nested_class_argument_requested_from_member_body.cpp`
+  (g++ 逐值 `nested_arg=5 layout=10 fn_body=42 twice=5/5`; `twice` 那一臂专钉 dedup 短路
+  那支不记 cap);
+* 全量: lib **2309 passed / 2 failed** (基线 2306/2, 新增 3 条, 两条旧失败原样),
+  integration **979/1** (原样), cross-check 红名单仍是**1** 枚
+  (`d199_member_access_use_point_via_alias_ref`, 原样)。
+
+### 仍开
+
+* #72 的判据要按本站改写: 不是「没发射」, 是「发射在消费者之后」。嵌套类的实体由包围类
+  构建时登记, 所以这条落位一翻正, `Inner` 当场可见。
+* **#80/D305** 剩下三环: 按实参重造依赖型块作用域类 (`struct alignas (T) U`)、它的
+  `char data[sizeof (T)]` 依赖型数组界 (#52)、记录级 `alignas` 进布局 (#51)。前两环
+  在 `substitute_decl`/实例体替换那一条路上, 第三环在布局层。
+* `gentarget-def` 的首错 `invalid use of incomplete type
+  '__dcc_template_hash_table_insn_hasher_n0_xcallocator_xcallocator'` 里实参重复了一次
+  (`xcallocator, xcallocator`) —— 那是**实参身份**那族 (#60/#70 同族), 与本站无关, 另案。
