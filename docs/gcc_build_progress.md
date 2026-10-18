@@ -4195,3 +4195,79 @@ rtx_def_n0_xcallocator_xcallocator::iterator` (**18 只** + 1 只 `nofree_string
 * 旧二进制对夹具本身跑不动 (`include file not found: cstdio` —— 那两个引用构建的 shim
   搜索路径指向已删除的 worktree), 所以「修前翻车」的证据取 `/tmp/d299/{a8,a9}.cpp`
   (无 include, 同一条因子), 在 af901d6 上实测硬错。
+## D301: 实例体里的嵌套类改了名, 而限定名那条路还在按源短名找
+
+### 怎么撞上的
+
+D299 之后榜首换成 `unknown class type:
+__dcc_template_hash_table_t_default_hash_traits_p_struct rtx_def_n0_xcallocator_xcallocator::iterator`
+(**18 只** + 1 只 `nofree_string_hash` 变体)。真源写法是 `gcc/hash-set.h:112,135` 的
+`typename hash_table<Traits, Lazy>::iterator`。最小复现
+`/tmp/d301/n2.cpp` (`table<int,5>::iterator x;` —— 直接在外层写限定名, 与真源同一条链)。
+
+### 定性: 同一个实体有两套名字, 而查找只用了一套
+
+D115 的实例化把实例体里的嵌套类**改名**成
+[`nested_instance_name(外层实例名, 源短名)`](../src/cpp/template.rs#L950) =
+`__dcc_template_table_int_n5_iterator`, 体内使用点、访问表键、符号登记三处一致用新名
+(`class_member_class` 的成员类模板那一臂早就用它算实例名, 见
+[src/cpp/template.rs:3204](../src/cpp/template.rs#L3204))。
+
+但**非模板嵌套类**的查找
+([`class_member_class`](../src/cpp/template.rs#L3188) 的 `args.is_empty()` 臂) 只按源短名
+`iterator` 比 —— 在实例体里必然落空。落空之后调用链没有别的出口,
+[`native::replace_template_type`](../src/cpp/native.rs#L5188) 只能走那条「拼文本
+`实例名::成员名`」的兜底 (D212 当时把它写成注释里的既有形态), 而那一拼写从来没有对应
+的符号 ⇒ `unknown class type`。对照实验: `/tmp/d301/n1.cpp` (体内短名用) 一直是**对的**,
+`n4.cpp` (普通类的 `Outer::inner`) 也一直是**对的** —— 只有「实例 + 限定拼写」这一格缺。
+
+### 修法: 把 (owner, 源短名) 再交给同一个编码器问一次
+
+不是新规则, 是把 D115 已有的那一条补到缺的那一臂上: `args.is_empty()` 时先用源短名找,
+找不到且**owner 是实例名**时, 按 `nested_instance_name(owner, name)` 再找一次。
+[expr.type]/1 与 [temp.local]/1: 嵌套类名在它的外层类作用域中就是那个名字, 两种书写是
+同一枚类, 因此这里必须给同一个答案 (D291 同一口径)。
+
+「owner 是实例名」这条判据新立了
+[`is_instance_class_name`](../src/cpp/template.rs#L927), 与
+`instantiated_class_name` 的前缀**同源** (顺手把那个字面量收成 `INSTANCE_NAME_PREFIX`)。
+为什么必须有: 普通类 `struct Outer { struct Outer_inner {}; }` 里, 若无条件再问一次
+`Outer_inner`, 那么 `Outer::inner` 会命中一个**不同**的实体 —— 那是「两个实体塌成一条
+查找」的红线形状, 与本项目历次静默错值同形。单测
+`instance_name_predicate_follows_the_instantiator_prefix` 钉住这一半。
+
+### 实测: 榜首又前进一格, pass 仍 8/34
+
+`JOBS=3` generator census: 19 只 `unknown class type: …::iterator` 全部消失, 新榜首
+17 只
+
+```
+identifier '__dcc_template_hash_table_t_default_hash_traits_p_struct rtx_def_n0_
+xcallocator_xcallocator' is not a value (它登记的类别是 class;
+使用点: __dcc_tplfn_need_finalization_p_453___dcc_template_hash_table_…)
+```
+
+—— 函数模板 `need_finalization_p` 的实例把一个**类**当值传给形参 (下一站, 立号 **#77**)。
+pass 仍 8/34, 但这三连 (D299→D301) 是同一串 `hash_map/hash_set/hash_table` 依赖链上
+依次露出的三层, 每层都清掉了全部 19 只 TU 的头错。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_template/nested_class_of_instance_by_qualified_spelling.cpp`
+  (新, 逐字节 `direct=5 alias=5 two_instances=5 9 assigned=5`): 限定拼写的嵌套类 /
+  别名模板过一条依赖嵌套名 / 两个实例的嵌套类互不串 / 体内短名造的对象能用外面写的
+  限定名接住。修前 `/tmp/d301/n2.cpp` 同形硬错。
+* 刻意**不**写进夹具的一形: `t5.begin().get()` —— 在右值临时量上调成员函数
+  (`address of complex expression`) 是既有的独立缺口, **非模板类同样翻车**
+  (`/tmp/d301/b4.cpp`, 在 661effa 的二进制上同一句报错) ⇒ 属 #14 那一族, 写进来只会把
+  「拒绝」固化成期望。
+* 单测 `instance_name_predicate_follows_the_instantiator_prefix` (前缀判据的反向半边)。
+
+### 仍开
+
+* 新榜首 `identifier '<类>' is not a value` (17 只 TU) —— **#77 (D302)**。
+* `/tmp/d301/n6.cpp` (`table<int,7>::begin()` 那形) 报 `member 'begin' not found`,
+  与 n2 不是同一格; 先记下, 别当成 D301 没修完。
+* 交叉夹具 `d115_nested_class_of_class_template_instance` 仍是
+  `invalid use of incomplete type 'entry'` (不是 `unknown class type`) ⇒ #72 那一站的
+  本体另有其事, 继续开着。
