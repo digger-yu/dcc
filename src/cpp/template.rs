@@ -5176,6 +5176,12 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
         // 硬错; 换成实例名则要在代入点重算实例身份, 而实例身份只能在
         // [`TemplateRegistry`] 那条唯一归一路径上算 (D170), 本函数没有 reg。
         // 因此这里只做**保结构的改写**, 不猜名字。
+        // D302: 类型谓词的实参是**类型**, 依赖形参 (`__has_trivial_destructor (T)`) 必须
+        // 跟着代入 —— 留在 `T` 上就没人能把它折回真类型 (D256/D260 的同一课)。
+        CppExpr::TypeTrait { k, ty } => CppExpr::TypeTrait {
+            k: *k,
+            ty: substitute_type(ty, params, args),
+        },
         CppExpr::QualifiedAccess(path, name) => {
             if let [seg] = path.as_slice() {
                 if let Some(MangleType::Template { name: tn, args: ta }) =
@@ -5697,6 +5703,7 @@ pub fn substitute_decl(
             is_virtual,
             is_noexcept,
             is_inline: _,
+            is_defaulted,
         } => {
             let new_class = class_rename
                 .map(|n| n.to_string())
@@ -5707,6 +5714,8 @@ pub fn substitute_decl(
                 is_virtual: *is_virtual,
                 is_noexcept: *is_noexcept,
                 is_inline: true,
+                // D302: 实例化出来的析构与源体那一枚是同一个实体, `= default` 位跟着走。
+                is_defaulted: *is_defaulted,
             }
         },
         CppDecl::MemberVar {
@@ -7347,6 +7356,7 @@ mod g14_tests {
                     },
                     is_virtual: false,
                     is_noexcept: false,
+                is_defaulted: false,
                 },
             ],
             // ctor 的访问表键是**类名**、dtor 的键是 `~类名` (见 `member_access_key`),

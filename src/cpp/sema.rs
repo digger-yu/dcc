@@ -806,6 +806,41 @@ pub struct ClassInfo {
     /// `friend class ...` 整条降级成一个空名的 `CppDecl::FreeFn` 标记, 名字被丢弃,
     /// 因此友元类无法在这里登记 (前端语法层的既有缺口, 不是访问检查的判定问题)。
     pub friend_fns: Vec<SymbolId>,
+    /// D302 [class.dtor]/4-5: 这个类里**写出来的**析构函数是哪一种。
+    ///
+    /// 为什么不能拿 [`ClassInfo::destructor`] 反推: 隐式析构的合成路径
+    /// (`sema.rs` 的「隐式析构」那一段) 同样会把 `destructor` 填上, 于是
+    /// `destructor.is_some()` 说的是「有一个析构实体」, 而不是「用户声明过析构」。
+    /// 平凡析构的判据要的恰好是后者。
+    ///
+    /// 取「多条登记里最严的那一个」: 类体内 `~C ();` 与类外 `C::~C () {…}` 是同一个
+    /// 实体的两条登记, 后者是 user-provided, 不能被前者盖回。
+    pub dtor_written: WrittenDtor,
+    /// D302: 声明里写了 `virtual` 的析构函数。
+    ///
+    /// GCC 的 `__has_trivial_destructor` 说的不是标准里的 `is_trivially_destructible`,
+    /// 而是「销毁这个对象要不要做任何事」: 虚析构要写 vptr、要走 D1/D2 两个体, 所以
+    /// `virtual ~C () = default;` 也答 0 (实测 `struct VD { virtual ~VD () = default; }`
+    /// g++ 给 0), 而**只有虚成员函数、析构非虚**的类答 1 (实测 `struct P { virtual int f
+    /// () { return 1; } }` g++ 给 1)。所以这里要的是「析构本身虚不虚」, 不是
+    /// 「这个类要不要 vptr」(见 [`Self::class_dtor_is_trivial`] 里那条注释)。
+    pub dtor_is_virtual: bool,
+}
+
+/// D302: 类里**源码写出来的**析构函数的种类 ([class.dtor]/4)。
+///
+/// 顺序有意义 (`Ord` 用于「取最严」): `NotWritten < Defaulted < UserProvided`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum WrittenDtor {
+    /// 源码里没写析构 (合成的隐式析构不算写出来)。
+    #[default]
+    NotWritten,
+    /// 第一次声明处写成 `~C () = default;` —— **不是** user-provided, 因此本身
+    /// 不破坏平凡性 (`gcc/vec.h:1548` 的 `~vec () = default;` 全靠这一位)。
+    Defaulted,
+    /// 用户给了定义, 或声明了但没给 `= default` (`~C ();`) —— 析构不平凡。
+    /// GCC 对 `struct C { ~C (); };` 的 `__has_trivial_destructor(C)` 就答 0。
+    UserProvided,
 }
 
 // === 符号 ===
@@ -6000,6 +6035,15 @@ impl Sema {
             // D34: `__builtin_offsetof(type, member)` —— 结果类型是 size_t（与 sizeof
             // 同形）; 偏移在 lower_ir 用布局层 `field_offset_in_class` 算。要求完整
             // 类型（不完整类无法定位字段偏移）。
+            CppExpr::TypeTrait { k, ty } => {
+                // D302: 谓词的实参是**类型**, 求值是编译期常量 ([meta.unary.trait]/1)。
+                let cxx_ty = self.convert_type(ty)?;
+                let v = self.trait_value(*k, &cxx_ty)?;
+                Ok(self.add_expr(
+                    HirExprKind::IntLiteral(if v { 1 } else { 0 }),
+                    CxxType::Bool,
+                ))
+            },
             CppExpr::Offsetof { ty, member } => {
                 let cxx_ty = self.convert_type(ty)?;
                 self.require_complete_type(&cxx_ty)?;
@@ -9732,6 +9776,12 @@ impl Sema {
                 info.destructor = Some(dtor_sym);
             }
         }
+        // D302: 走到这一支说明类外给出了析构**定义**, 即 user-provided
+        // ([class.dtor]/4)。类外写 `= default` 也不是「第一次声明」, 同样不平凡 ——
+        // 因此这里不需要看声明上的 default 位。
+        if let Some(info) = self.get_class_info_mut(class_id) {
+            info.dtor_written = info.dtor_written.max(WrittenDtor::UserProvided);
+        }
         // 类外定义才是析构**实体**: 类内只写了原型时, 下面两件收尾动作在
         // 类内路径里因 `body.is_decl` 被跳过, 必须在定义处补上 (与类内定义
         // 路径同一不变式, 见 CppDecl::Dtor 分支):
@@ -10499,6 +10549,97 @@ impl Sema {
             }
         }
         false
+    }
+
+    /// D302 [class.dtor]/16-18: 类型 `ty` 的析构函数是否**平凡**。
+    ///
+    /// 与 [`Self::class_needs_destruction`] 是两个问题, 刻意不合并: 那一条问的是
+    /// 「本 TU 里要不要为这个类发一次析构调用」, 判据里带着「体是否已登记」这类
+    /// **发射时机**信息; 本条问的是类型的语法性质 —— 平凡与否只取决于有没有
+    /// user-provided 析构、有没有虚函数/虚基类、直接基类与非静态成员的析构是否
+    /// 平凡, 与本 TU 写了多少定义无关。拿发射判据回答谓词, 在「声明在头文件、
+    /// 定义在另一个 TU」的类型上必然给错值。
+    fn trait_dtor_is_trivial(&self, ty: &CxxType, seen: &mut Vec<ClassId>) -> Result<bool, String> {
+        match ty {
+            CxxType::Class(cid) => self.class_dtor_is_trivial(*cid, seen),
+            // 数组的析构 = 逐元素的析构 ([basic.life]/1 的数组对象生命周期)。
+            CxxType::Array(inner, _) => self.trait_dtor_is_trivial(inner, seen),
+            // 指针与引用是标量 ([basic.types]/1): 它们**平凡可析构**, 且不递归进所指
+            // 对象 —— `T *` 平凡, 即使 `T` 有不平凡析构 (对象的生命周期与指针无关)。
+            _ => Ok(true),
+        }
+    }
+
+    /// [`Self::trait_dtor_is_trivial`] 的类那一层。`seen` 只防同一趟里重复展开
+    /// 同一个已判定为平凡的类 (两个字段同类型), 不参与判据本身。
+    fn class_dtor_is_trivial(
+        &self,
+        class_id: ClassId,
+        seen: &mut Vec<ClassId>,
+    ) -> Result<bool, String> {
+        let name = self.class_simple_name(class_id);
+        let info = self
+            .get_class_info(class_id)
+            .cloned()
+            .ok_or_else(|| format!("type trait: unknown class '{}'", name))?;
+        if !info.is_complete {
+            // [meta.unary.trait]/1 要求完整类型; GCC 在同一位置硬错
+            // (`invalid use of incomplete type`), 这里也硬错, 不猜平凡与否。
+            return Err(format!(
+                "type trait requires a complete type: '{}' is incomplete",
+                name
+            ));
+        }
+        if seen.contains(&class_id) {
+            return Ok(true);
+        }
+        seen.push(class_id);
+        // (1) user-provided 析构 ([class.dtor]/17)。`Defaulted` 那一档**不**在这一条里
+        // —— 第一次声明处 `= default` 不是 user-provided, 平凡与否继续看 (2)(3)(4)。
+        if matches!(info.dtor_written, WrittenDtor::UserProvided) {
+            return Ok(false);
+        }
+        // (2) **析构本身**是虚的 ⇒ 销毁对象要做事 (写 vptr + D1/D2 两个体)。
+        // 刻意不看 `class_needs_vptr`: 那一条把「有虚成员函数」「有虚基类」也算进去了,
+        // 而 g++ 对这两形都答 1 (实测 `struct P { virtual int f (); }` = 1,
+        // `struct Der : virtual VB { int z; }` = 1) —— 拿它当判据会多答一批 0。
+        if info.dtor_is_virtual {
+            return Ok(false);
+        }
+        // (3) 直接基类 (含虚基: 虚基的析构要不要做事, 由那一层自己回答)。
+        for base in &info.bases {
+            if !self.class_dtor_is_trivial(base.class, seen)? {
+                return Ok(false);
+            }
+        }
+        // (4) 非静态数据成员。字段表只有 [`Self::class_field_symbols`] 这一条真源
+        // (与构造初始化序列、布局字段顺序同一张表)。
+        for f in self.class_field_symbols(class_id) {
+            let Some(t) = self.get_symbol(f).map(|s| s.ty.clone()) else {
+                continue;
+            };
+            if !self.trait_dtor_is_trivial(&t, seen)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// D302: 类型谓词的求值。
+    ///
+    /// 这个 match 是**穷尽**的: 往 [`crate::cpp::parser::TraitKind`] 加一个名字而没有
+    /// 在这里给语义, 编译就过不去 —— 比在运行时落一个默认常量安全得多 (猜错的方向是
+    /// 「该注册终结器的类型没注册」, 那是会静默改变程序行为的错值)。
+    fn trait_value(
+        &self,
+        k: crate::cpp::parser::TraitKind,
+        ty: &CxxType,
+    ) -> Result<bool, String> {
+        match k {
+            crate::cpp::parser::TraitKind::HasTrivialDestructor => {
+                self.trait_dtor_is_trivial(ty, &mut Vec::new())
+            }
+        }
     }
 
     /// `delete p` 前的析构调用形态 (C++ [expr.delete]/3: “若所删对象类型需要
@@ -12604,6 +12745,7 @@ impl Sema {
                 body,
                 is_virtual,
                 is_inline,
+                is_defaulted,
                 ..
             } => {
                 let class_id = self.current_class.unwrap();
@@ -12658,6 +12800,19 @@ impl Sema {
                 // 记录到 ClassInfo
                 if let Some(info) = self.get_class_info_mut(class_id) {
                     info.destructor = Some(dtor_sym);
+                    // D302 [class.dtor]/4: 只有「第一次声明处 `= default` 且没有体」才是
+                    // Defaulted; 给了体、或声明成 `~C ();` 都落进 UserProvided。取 max
+                    // 而不是覆盖: 类内声明与类外定义是同一实体的两条登记。
+                    let written = if *is_defaulted && body.is_decl {
+                        WrittenDtor::Defaulted
+                    } else {
+                        WrittenDtor::UserProvided
+                    };
+                    info.dtor_written = info.dtor_written.max(written);
+                    // D302: 虚性只能写在类内的成员声明上 ([class.virtual]/1 的
+                    // 「在类内声明为 virtual」), 类外定义那条不带这一位, 所以这一处就是
+                    // 唯一真源。
+                    info.dtor_is_virtual |= *is_virtual;
                 }
 
                 if is_virtual_dtor {
@@ -15532,6 +15687,7 @@ enum EC : u64 { C0, C1 };
                         is_decl: false,
                     },
                     is_virtual: false,
+                    is_defaulted: false,
                     is_noexcept: false,
                 },
             ],
@@ -16294,6 +16450,7 @@ enum EC : u64 { C0, C1 };
                     },
                     is_virtual: false,
                     is_noexcept: false,
+                    is_defaulted: false,
                 },
             ],
         })];
@@ -17296,6 +17453,7 @@ public:
                         is_decl: false,
                     },
                     is_virtual: true,
+                    is_defaulted: false,
                     is_noexcept: false,
                 },
             ],

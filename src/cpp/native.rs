@@ -3244,6 +3244,9 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
                 }),
             }
         },
+        // D302 [meta.unary.trait]/1: 谓词的结果是编译期 `bool` 常量, 与实参是哪个类型
+        // 无关 (值才是判据, 类型恒定)。
+        CppExpr::TypeTrait { .. } => Some(MangleType::Bool),
         CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
         CppExpr::AddrOf(x) => infer_expr_ty(x, env).map(|t| MangleType::ptr(Box::new(t))),
         CppExpr::Cast(t, _)
@@ -4788,6 +4791,7 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_virtual,
             is_noexcept,
             is_inline,
+            is_defaulted,
         } => CppDecl::Dtor {
             class: class.clone(),
             body: replace_template_types_in_body(body, reg),
@@ -4795,6 +4799,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_noexcept: *is_noexcept,
             // D175: 类型替换不改链接性 (见上面 FreeFn 臂的同一依据)。
             is_inline: *is_inline,
+            // D302: `= default` 是函数**声明**的性质, 类型替换不改它。
+            is_defaulted: *is_defaulted,
         },
         CppDecl::Typedef { target, name } => CppDecl::Typedef {
             target: replace_template_type(target, reg),
@@ -5379,6 +5385,12 @@ fn called_type_member_name(f: &CppExpr, reg: &TemplateRegistry) -> Option<Mangle
 /// 替换表达式中的模板类型
 fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExpr {
     match e {
+        // D302: 第三条替换路也要认类型谓词的**类型**操作数 (D260 的同一教训:
+        // 漏一条路就留下一个谁也折不回去的 `T`)。
+        CppExpr::TypeTrait { k, ty } => CppExpr::TypeTrait {
+            k: *k,
+            ty: replace_template_type(ty, reg),
+        },
         CppExpr::Cast(ty, inner) => CppExpr::Cast(
             replace_template_type(ty, reg),
             Box::new(replace_template_types_in_expr(inner, reg)),
