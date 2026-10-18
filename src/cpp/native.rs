@@ -4761,6 +4761,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_unary,
             is_static,
             is_inline,
+            is_const,
         } => CppDecl::OperatorFn {
             class: class.clone(),
             op: op.clone(),
@@ -4770,6 +4771,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_unary: *is_unary,
             is_static: *is_static,
             is_inline: *is_inline,
+            is_const: *is_const,
         },
         CppDecl::Class(c) => CppDecl::Class(ClassDecl {
             name: c.name.clone(),

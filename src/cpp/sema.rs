@@ -5359,6 +5359,21 @@ impl Sema {
         }
     }
 
+    /// D293 [over.load]/1 + [conv.qual]/1: 候选函数 `this` 的 const 位。
+    ///
+    /// 成员运算符的候选筛以前不看这一位 (两枚同名 `operator[]` 里按声明序随便取
+    /// 一枚), 于是 const 对象会绑到非 const 那一枚 —— 实测
+    /// `/tmp/d293/d3.cpp` 得 3 而 g++ 得 7 (静默错值, 红线)。判据单向:
+    /// **不许丢 const** (`!fn_is_const && obj_is_const` ⇒ 该候选不可行),
+    /// 而非 const 对象调 const 版始终可行, 只是两枚都可行时要选 cv 相符的那枚
+    /// ([over.match.best]/2)。
+    fn fn_this_is_const(ty: &CxxType) -> Option<bool> {
+        match ty {
+            CxxType::Function { is_const, .. } => Some(*is_const),
+            _ => None,
+        }
+    }
+
     /// 中缀运算符的重载分发: `a op b` → `a.operatorop(b)` (成员) 或
     /// `operatorop(a, b)` (自由函数).
     ///
@@ -5392,6 +5407,10 @@ impl Sema {
                 CxxType::Class(id) | CxxType::Enum(id) => *id,
                 _ => unreachable!(),
             };
+            // D293: 隐式对象实参就是 lhs ([over.match.oper]/3.2), 它的 cv 决定哪些
+            // 成员候选可行。`best` 的序改成 `(等级, cv 是否相符)` 的字典序:
+            // 等级仍是主判据, cv 只在等级打平时决定取舍 ([over.match.best]/2)。
+            let obj_is_const = self.expr_is_const_object(lhs_id);
             let (cands, _ambiguous) = self.lookup_in_class(class_id, &sym_name);
             for (idx, &sym) in cands.iter().enumerate() {
                 let ty = match self.get_symbol(sym) {
@@ -5402,6 +5421,13 @@ impl Sema {
                     Some(p) => p.clone(),
                     None => continue,
                 };
+                let fn_is_const = match Self::fn_this_is_const(&ty) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                if !fn_is_const && obj_is_const {
+                    continue;
+                }
                 if params.len() != 1 {
                     continue;
                 }
@@ -5409,8 +5435,9 @@ impl Sema {
                     // 同分时取**声明序靠前**的候选 (与 GCC 的
                     // “不可区分则歧义”相比, 这里保守选第一个, 避免把
                     // 既有能编过的代码变成硬错误).
-                    if best.is_none() || best.as_ref().unwrap().0 > rank {
-                        best = Some((rank, idx, sym));
+                    let eff = rank * 2 + u32::from(fn_is_const != obj_is_const);
+                    if best.is_none() || best.as_ref().unwrap().0 > eff {
+                        best = Some((eff, idx, sym));
                     }
                 }
             }
@@ -5497,7 +5524,12 @@ impl Sema {
         // 成员形式形参数: 前置 0, 后缀 1 (`int` 哨兵); 自由函数各 +1。
         let member_arity: usize = usize::from(postfix);
         let free_arity = member_arity + 1;
+        // D293: 与二元支同一判据 —— 不许丢 const, 两枚都可行时选 cv 相符的那枚。
+        // 原先这里直接取**第一个** arity 相符的候选, 所以 const 版与非 const 版的
+        // 取舍完全由声明序决定。
+        let obj_is_const = self.expr_is_const_object(operand_id);
         let (cands, _ambiguous) = self.lookup_in_class(class_id, &sym_name);
+        let mut cv_ok: Option<SymbolId> = None;
         for &sym in cands.iter() {
             let ty = match self.get_symbol(sym) {
                 Some(s) => s.ty.clone(),
@@ -5507,9 +5539,25 @@ impl Sema {
                 Some(p) => p.clone(),
                 None => continue,
             };
+            let fn_is_const = match Self::fn_this_is_const(&ty) {
+                Some(c) => c,
+                None => continue,
+            };
+            if !fn_is_const && obj_is_const {
+                continue;
+            }
             if params.len() != member_arity {
                 continue;
             }
+            if fn_is_const == obj_is_const {
+                cv_ok = Some(sym);
+                break;
+            }
+            if cv_ok.is_none() {
+                cv_ok = Some(sym);
+            }
+        }
+        if let Some(sym) = cv_ok {
             let args = self.unary_operator_args(operand_id, postfix);
             return Ok(Some(self.build_operator_call(sym, operand_id, args)?));
         }
@@ -11471,6 +11519,7 @@ impl Sema {
                 is_unary,
                 is_static,
                 is_inline,
+                is_const,
             } => {
                 // 运算符重载函数: 全局或类外成员运算符, 符号名 operator<encode>
                 // D-LINKAGE: 非成员运算符按自由函数判 (可 `static` 可 `inline`);
@@ -11525,13 +11574,13 @@ impl Sema {
                         &sym_name,
                         CxxSymbolKind::Method,
                         &plain,
-                        false,
+                        *is_const,
                     );
                     let props = match existing {
-                        Some(sym) => FnSym::method(Access::Public, owner, false, false)
+                        Some(sym) => FnSym::method(Access::Public, owner, *is_const, false)
                             .on_existing(sym)
                             .with_linkage(op_linkage),
-                        None => FnSym::method(Access::Public, owner, false, false)
+                        None => FnSym::method(Access::Public, owner, *is_const, false)
                             .with_linkage(op_linkage),
                     };
                     let saved_scope = self.current_scope;
@@ -12072,6 +12121,7 @@ impl Sema {
                 is_unary: _,
                 is_static: _,
                 is_inline,
+                is_const,
             } => {
                 // 类内运算符重载: 以 Method 注册, 符号名 operator<encode>
                 let ret_ty = self.convert_type(ret)?;
@@ -12085,13 +12135,16 @@ impl Sema {
                 let sym_name = format!("operator{}", op.encode_name());
                 // complete-class context: 预声明遍已登记本运算符的符号, 必须复用
                 // (同一实体两条符号会让布局层把它登记成两条 vtable 槽)。
+                // D293 [over.load]/1: 复用判据必须含 `this` 的 cv —— const 版与非
+                // const 版是两枚不同的方法, 按旧判据 (写死 false) 找第二枚时会命中
+                // 第一枚并把它的 cv 一起覆盖掉。
                 let plain: Vec<CxxType> = param_tys.iter().map(|(_, t)| t.clone()).collect();
                 let existing = self.find_class_member_symbol(
                     class_id,
                     &sym_name,
                     CxxSymbolKind::Method,
                     &plain,
-                    false,
+                    *is_const,
                 );
                 // D74: 合成实例的运算符体延后构建 (符号已在预声明遍登记, 复用不重复
                 // 登记; 运算符线外路径不复用 existing, 故不剥其体以免重复登记)。
@@ -12105,7 +12158,10 @@ impl Sema {
                 }
                 // D-LINKAGE: 类体内成员运算符的 `is_inline` 已由 parser 按
                 // 「显式 inline ⊔ 类体内有定义」算好 (inject_class_name)。
-                let props = FnSym::method(access, owner, false, false)
+                // D293: 第三参是 `this` 的 const 位 (进 `CxxType::Function::is_const`,
+                // 调用点按它筛候选) —— 写死 false 就是把 const 版运算符与非 const 版
+                // 塌成同一枚 (`/tmp/d293/d3.cpp` 的静默错值)。
+                let props = FnSym::method(access, owner, *is_const, false)
                     .with_linkage(CxxLinkage::from_decl(false, *is_inline));
                 let method_sym = self.build_function(
                     &sym_name,
@@ -19058,6 +19114,69 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         assert!(
             !callees.iter().any(|c| c == di_eq),
             "`double_int::operator==` 与本调用点无关, 绑上它就是静默错调 ({callees:?})"
+        );
+    }
+
+    /// D293 [over.load]/1 + [conv.qual]/1 + [over.match.best]/2: 成员运算符的 `this`
+    /// cv 是**函数身份的一部分**, 类符号表与调用点都必须带著它。
+    ///
+    /// 修前两处都没有这一位: parser 把 `operator[] (…) const` 的 cv 吞在
+    /// `let _is_const = self.skip_cv_qual();` 里, `CppDecl::OperatorFn` 没有该字段,
+    /// 注册侧写死 `FnSym::method(…, false, false)`, 调用点按声明序取第一枚 arity
+    /// 相符的候选。于是同一类里的 const/非 const 两版塌成一枚:
+    /// `/tmp/d293/d3.cpp` (`operator[]` 与 `operator[] const` 返回不同值) 的产物是
+    /// **两个同名同地址的符号** (`nm`: `W ints_operatorix_j` × 2), 第二枚的函数体
+    /// 被整条丢掉, 运行值 dcc=3 而 g++=7 —— 「两枚塌成一枚 + 静默错值」双红线。
+    /// 反向 (`/tmp/d293/d5.cpp`: const 对象只有非 const 版可绑) 原先**照收**,
+    /// g++ 则硬错 `passing 'const ints' as 'this' argument discards qualifiers`;
+    /// 现在落回内建判据报 `subscripted value is not an array or pointer` (如实拒,
+    /// 措辞精度是残留)。
+    #[test]
+    fn d293_const_and_non_const_member_operators_are_two_entities() {
+        let src = "\
+            struct ints { long vals[2]; long operator[] (unsigned int i) { return vals[i]; }\n\
+              long operator[] (unsigned int i) const { return vals[i] + 100; } };\n\
+            int main () { ints s; s.vals[0] = 5; const ints c = s;\n\
+              return (c[0u] == 105 && s[0u] == 5) ? 7 : 3; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("D293: const 与非 const 两版成员运算符并存的程序必须降低成功");
+        let ix: Vec<&String> = names.iter().filter(|n| n.contains("operatorix")).collect();
+        assert_eq!(
+            ix.len(),
+            2,
+            "一个类里的 `operator[]` 两版必须各发一枚实体 (修前塌成一枚), 实得: {names:?}"
+        );
+        assert_ne!(ix[0], ix[1], "两枚实体的符号名必须可区分: {ix:?}");
+        let callees = native_call_callees_of_src(src)
+            .expect("D293: 两处下标都必须解析到成员运算符实体");
+        for def in ix.iter() {
+            assert!(
+                callees.iter().any(|c| c == *def),
+                "`{def}` 必须有一个调用点绑到它 (被调目标 {callees:?}) —— 少了就是有一版被塌掉/体被丢"
+            );
+        }
+    }
+
+    /// D293 的另一半: 类外定义的 cv 也要跟着走 —— 声明与定义是**同一枚**实体
+    /// (D290 的复用判据现在含 cv), 且 const 版的类外定义不得顶掉非 const 版的声明
+    /// (`place_member_in_class_body` 修前比对里没有 cv 这一项)。
+    /// 复现 `/tmp/d293/d8.cpp` (7 = g++)。
+    #[test]
+    fn d293_out_of_line_definitions_of_both_cv_versions_stay_two_entities() {
+        let src = "\
+            struct ints { long vals[2]; long operator[] (unsigned int i);\n\
+              long operator[] (unsigned int i) const; };\n\
+            long ints::operator[] (unsigned int i) { return vals[i]; }\n\
+            long ints::operator[] (unsigned int i) const { return vals[i] + 100; }\n\
+            int main () { ints s; s.vals[0] = 5; const ints c = s;\n\
+              return (c[0u] == 105 && s[0u] == 5) ? 7 : 3; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("D293: 两版类外成员运算符定义必须降低成功");
+        let ix: Vec<&String> = names.iter().filter(|n| n.contains("operatorix")).collect();
+        assert_eq!(
+            ix.len(),
+            2,
+            "类外定义不得把两版再分裂成四枚、也不得并成一枚, 实得: {names:?}"
         );
     }
 

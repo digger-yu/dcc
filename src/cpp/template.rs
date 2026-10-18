@@ -5702,6 +5702,7 @@ pub fn substitute_decl(
             is_unary,
             is_static,
             is_inline: _,
+            is_const,
         } => {
             let new_class = class_rename
                 .map(|n| n.to_string())
@@ -5721,6 +5722,8 @@ pub fn substitute_decl(
                 // 成员运算符 (`class` 有值) 没有内部链接这一位, 见 parse_operator_fn。
                 is_static: internal,
                 is_inline: true,
+                // D293: `this` 的 cv 与实参代入无关, 原样带进实例。
+                is_const: *is_const,
             }
         },
         CppDecl::Namespace { name, body } => CppDecl::Namespace {
