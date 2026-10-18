@@ -138,7 +138,7 @@ fn dcc_runtime_obj() -> Option<&'static std::path::Path> {
 }
 
 /// 用 dcc 编译出 .o, 再由宿主链接器链 libc++/libstdc++ 运行。
-fn dcc_result(fixture: &Path, dir: &Path) -> RunResult {
+fn dcc_result(fixture: &Path, dir: &Path) -> Result<RunResult, String> {
     let obj = dir.join("dcc.o");
     let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .arg("-c")
@@ -147,11 +147,17 @@ fn dcc_result(fixture: &Path, dir: &Path) -> RunResult {
         .arg(fixture)
         .output()
         .expect("run dcc");
-    assert!(
-        compile.status.success(),
-        "dcc -c 失败: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    // 编不过 / 链不上 = **一枚夹具的失败**, 不是整组的终止条件。以前这里直接 `assert!`,
+    // 于是一枚夹具的硬错把同组其余全部夹具的检查一起抹掉 (实测 `cpp_abi_template` 组里
+    // `d115_*` 一条红就挡住了新加的 `member_operator_subscript_element_type` ——
+    // 新牙在修好的那一版上根本不会被跑到)。汇总口径由 [`check_group`] 负责, 判据不变:
+    // 这一枚仍然计为失败。
+    if !compile.status.success() {
+        return Err(format!(
+            "dcc -c 失败: {}",
+            String::from_utf8_lossy(&compile.stderr).trim()
+        ));
+    }
     let exe = dir.join("dcc.bin");
     let mut link = Command::new("g++");
     link.arg("-no-pie").arg("-o").arg(&exe).arg(&obj);
@@ -160,16 +166,17 @@ fn dcc_result(fixture: &Path, dir: &Path) -> RunResult {
         link.arg(rt).arg("-lstdc++");
     }
     let link = link.output().expect("run g++ link");
-    assert!(
-        link.status.success(),
-        "链接 dcc 产物失败: {}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    if !link.status.success() {
+        return Err(format!(
+            "链接 dcc 产物失败: {}",
+            String::from_utf8_lossy(&link.stderr).trim()
+        ));
+    }
     let run = Command::new(&exe).output().expect("run dcc binary");
-    RunResult {
+    Ok(RunResult {
         code: run.status.code().unwrap_or(-3),
         stdout: String::from_utf8_lossy(&run.stdout).to_string(),
-    }
+    })
 }
 
 /// 对单个夹具跑一遍 GCC 对照; 返回不一致的描述, `None` = 一致。
@@ -189,7 +196,13 @@ fn check_one(fixture: &Path) -> Option<String> {
             want.code, want.stdout
         ));
     }
-    let got = dcc_result(fixture, &dir);
+    let got = match dcc_result(fixture, &dir) {
+        Ok(r) => r,
+        Err(msg) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Some(format!("{name}: {msg}"));
+        }
+    };
     let _ = fs::remove_dir_all(&dir);
     if want.code != got.code {
         return Some(format!("{name}: 退出码 gcc={} dcc={}", want.code, got.code));

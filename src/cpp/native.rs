@@ -742,6 +742,12 @@ struct QueueItem {
 /// 换算成成员名表实际的实例化键 (见 [`TplEnv::class_bases`])。
 type ClassBaseRef = (String, Option<Vec<MangleType>>);
 
+/// D295: 一条成员运算符候选 (`op 的 mangle 编码名`, `this` 的 const 位, 形参数,
+/// 返回类型)。编码名取 `Operator::encode_name()` (与注册侧符号名同一真源:
+/// `format!("operator{}", op.encode_name())`), 所以 `[]` 是 `"ix"`。
+/// 形参数含隐式 `this` 之外的全部形参 (成员运算符的 `operator[] (unsigned int)` = 1)。
+type ClassOpEntry = (&'static str, bool, usize, MangleType);
+
 /// 调用点模板实参推导所需的轻量类型环境.
 ///
 /// sema 是类型信息的唯一真源, 但函数模板的隐式实例化必须发生在 sema **之前**
@@ -765,6 +771,20 @@ struct TplEnv {
     /// **“实参本身是成员调用”** 的形态推出实参类型 (之前返回 None 而
     /// 静默不实例化, 最后变成 sema 的 `undeclared identifier: id`).
     class_mfns: HashMap<String, HashMap<String, MangleType>>,
+    /// D295 [over.sub]/1 + [over.match.oper]/3.2: 类名 -> 该类**成员运算符**的候选表
+    /// (`(op 的 mangle 编码名, this 的 const 位, 形参数, 返回类型)`)。
+    ///
+    /// 「类类型的下标 `E1[E2]` 就是 `E1.operator[](E2)`」这一条在**类型推导通道**里
+    /// 原先无处可查: `class_mfns` 只收 `MemberFn` (按成员函数名建键), 运算符那条
+    /// `CppDecl::OperatorFn` 整条不进任何表, 于是 `infer_expr_ty` 的下标臂对类类型
+    /// 一律返回 `None` (D284 的「不猜」), 实参推不出 ⇒ 模板实参推导静默跳过 ⇒
+    /// sema 只剩裸模板名 ⇒ `'fits_shwi_p' not found in qualified name`
+    /// (真源 `gcc/rtl.h:2420` 的 `CONST_POLY_INT_COEFFS (x)[i]`, 被下标的
+    /// `trailing_wide_ints<NUM_POLY_INT_COEFFS>` 用
+    /// `gcc/wide-int.h:1782-1783` 的两枚 `operator[]` 取元素; generator 18/34 TU)。
+    /// `None` 只许在**判不出唯一答案**时给出: 两枚 cv 版返回类型不同而调用点对象
+    /// cv 又不可见时, 猜一边就是静默错类型。
+    class_ops: HashMap<String, Vec<ClassOpEntry>>,
     /// D107: 类名 -> 该类**类体引入的全部成员名** (数据成员 / 成员函数 /
     /// 成员函数模板 / 嵌套类名).
     ///
@@ -845,13 +865,50 @@ struct TplEnv {
     class: Option<String>,
 }
 
-/// M53: 把一个类声明的字段 / 成员函数返回类型索引进环境.
+/// D295: 登记成员运算符候选时, 把它的**返回类型**沿限定链折成目标类型。
 ///
+/// 现场 (`/tmp/d295/r1.cpp` 复现 GCC `gcc/wide-int.h:1777+1782-1783`): 同一个
+/// `operator[]` 的 cv 两版, 非 const 版写 TU typedef (`trailing_wide_int` → `SW`),
+/// const 版写**实例自己的成员别名** (`typename ints<N>::const_reference`)。
+/// [dcl.typedef]/1: 别名与它命名的是同一个类型, 所以「两种书写」不是歧义;
+/// 但查询侧 [`member_operator_ret`] 只有 `TplEnv`, 它的 `fold_typedef` 只认 TU 作用域
+/// typedef, 吃不动成员别名链 —— 于是把同一个类型当成两个候选而放弃, 下标推不出元素
+/// 类型 (真源 18 只 TU 停在 `wi::fits_shwi_p (CONST_POLY_INT_COEFFS (x)[i])`)。
+///
+/// 折的唯一真源是 [`TemplateRegistry::resolve_type_chain`] (限定依赖名取类型, D212),
+/// 本处只是**在注册表还在手边的时刻**问它一次; 折不动 (seed 侧没有注册表、实例未进
+/// `inst_cache`、目标仍含形参名) 就原样登记, 查询侧照旧保守放弃 —— 宁可推不出,
+/// 绝不猜一个类型进来 (与 D284/D285 同一口径)。
+fn fold_operator_ret(
+    env: &TplEnv,
+    reg: Option<&TemplateRegistry>,
+    ret: &MangleType,
+) -> MangleType {
+    let Some(reg) = reg else {
+        return ret.clone();
+    };
+    let mut cur = ret.clone();
+    for _ in 0..ALIAS_RESOLVE_DEPTH {
+        let (name, args, tail) = match &cur {
+            MangleType::TplMember { name, args, tail } => (name.clone(), args.clone(), tail.clone()),
+            _ => break,
+        };
+        match reg.resolve_type_chain(&name, &args, &tail) {
+            Some(target) => cur = env.fold_typedef(&target),
+            None => break,
+        }
+    }
+    cur
+}
+
+/// M53: 把一个类声明的字段 / 成员函数返回类型索引进环境.
 /// `seed` (原始声明) 与 `instantiate_class_ref` (实例化产物) 以前各自写
 /// 一遂字段循环, 现在收敛到这里, 避免两边行为漂移.
-fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
+fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<&TemplateRegistry>) {
     let mut fields = HashMap::new();
     let mut mfns = HashMap::new();
+    // D295: 本类的成员运算符候选 (见 `TplEnv::class_ops`)。
+    let mut ops: Vec<ClassOpEntry> = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
     // D114: 本类类体引入的成员别名名 -> 目标类型 (依赖判定与解析的共同真源, 见
     // `TplEnv::class_typedefs`)。
@@ -863,6 +920,27 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
             },
             CppDecl::MemberFn { name, ret, .. } => {
                 mfns.insert(name.clone(), ret.clone());
+            },
+            // D295 [over.sub]/1: 成员运算符以前不进任何表, 于是「类类型的下标」在
+            // 推导通道里无路可走。`class: None` 是自由运算符, 与本类无关。
+            //
+            // 返回类型在**登记时**就沿限定链折一次 (见 [`fold_operator_ret`]): 查询侧
+            // (`member_operator_ret`) 只有 `TplEnv`, 拿不到注册表, 而「实例自己的成员
+            // 别名」这条链的唯一真源是 `TemplateRegistry::resolve_type_chain`。
+            CppDecl::OperatorFn {
+                class,
+                op,
+                params,
+                ret,
+                is_const,
+                ..
+            } if class.is_some() => {
+                ops.push((
+                    op.encode_name(),
+                    *is_const,
+                    params.len(),
+                    fold_operator_ret(env, reg, ret),
+                ));
             },
             // D107: 成员函数模板同样遮蔽外层同名函数, 必须进守卫的名字集合;
             // 否则成员体内非限定调用它会被自由模板劫持。注意其**两种 AST 形状**:
@@ -880,13 +958,13 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
                 }
                 // 嵌套类模板: 递归登记内层类自身 (使内层作用域的守卫可命中).
                 if let CppDecl::Class(nested) = &**decl {
-                    index_class(env, nested);
+                    index_class(env, nested, reg);
                 }
             },
             // D107: 嵌套具类同样递归登记 (否则内层类作用域的非限定调用因
             // `class_member_names` 无内层键而守卫失效, 墙以另一形状重现).
             CppDecl::Class(nested) => {
-                index_class(env, nested);
+                index_class(env, nested, reg);
             },
             _ => {},
         }
@@ -917,6 +995,10 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl) {
     }
     env.class_fields.insert(c.name.clone(), fields);
     env.class_mfns.insert(c.name.clone(), mfns);
+    // D295: 与 `class_mfns` 同一层、同一按类建键的口径。短名局限 (D107 记过) 在这里
+    // 是**安全方向**的: 两个同短名类给出不同返回类型时, 查询侧的「全等才取」判据会
+    // 直接放弃 (宁可不推), 不会挑一边 = 静默错类型。
+    env.class_ops.insert(c.name.clone(), ops);
     // D107 (三轮 CodeReview Blocker): 本表按**短类名**建键, 而同短名的不同作用域
     // 类 (`OuterA::Inner` 与 `OuterB::Inner`、`a::S` 与 `b::S`) 在 parser 里都携
     // 短名 (`env.class` 也只是短名, 守卫无从区分二者)。若直接 `insert` 覆盖, 后写
@@ -1116,6 +1198,7 @@ impl TplEnv {
             typedefs: HashMap::new(),
             alias_names: HashSet::new(),
             class_mfns: HashMap::new(),
+            class_ops: HashMap::new(),
             class_member_names: HashMap::new(),
             class_bases: HashMap::new(),
             scopes: Vec::new(),
@@ -1141,7 +1224,10 @@ impl TplEnv {
                 let _ = params;
             },
             CppDecl::Class(c) => {
-                index_class(self, c);
+                // seed 侧只有 `TplEnv`, 没有注册表: 此刻根本还没有实例, 成员别名链
+                // 也无从折 (`resolve_type_chain` 按实例键查)。传 `None` = 运算符返回
+                // 类型原样登记, 由真正实例化时那次 `index_class` 折。
+                index_class(self, c, None);
             },
             // D285: 别名目标必须进表 (判据与实测后果见 `TplEnv::typedefs`)。
             CppDecl::Typedef { name, target } => {
@@ -1773,7 +1859,7 @@ impl<'a> TplResolver<'a> {
             };
             // 把实例化类的字段类型登记进环境: 后续成员访问实参要推类型
             if let CppDecl::Class(c) = &inst {
-                index_class(&mut self.env, c);
+                index_class(&mut self.env, c, Some(&self.reg));
                 // D282: 实例类的成员模板也要进候选表 (键 = 实例类名::成员名), 否则
                 // `is_a_helper<rtx_expr_list *>::cast (p)` 这一类「实例自己的成员模板」
                 // 在调用点无人认领。判据与覆盖面见
@@ -3132,7 +3218,16 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             match peel_refs(bt) {
                 MangleType::Array(inner, _) => Some(*inner),
                 MangleType::Pointer { to, .. } => Some(*to),
-                peeled => {
+                // D295 [over.sub]/1: 类类型的下标是成员运算符调用, 元素类型 =
+                // `operator[]` 的返回类型。判据仍属「不猜」那一类: 只有候选全给
+                // 同一个返回类型才答 ([`member_operator_ret`])。
+                other => member_operator_ret(
+                    &other,
+                    crate::cpp::mangle::Operator::Index.encode_name(),
+                    1,
+                    env,
+                )
+                .or_else(|| {
                     // D292 诊断补口: 被下标的对象**推得出类型但不是数组/指针**时,
                     // 整条链在日志里毫无痕迹 (上面两层只在断链时才说话)。真源
                     // `gcc/rtl.h:2420` 的 `CONST_POLY_INT_COEFFS (x)[i]` 就是这么停在
@@ -3140,11 +3235,11 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
                     if std::env::var_os("DCC_TPL_DEBUG").is_some() {
                         eprintln!(
                             "[tpl] index-miss got={}",
-                            crate::cpp::template::type_key(&peeled)
+                            crate::cpp::template::type_key(&other)
                         );
                     }
                     None
-                },
+                }),
             }
         },
         CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
@@ -3292,6 +3387,94 @@ fn trace_owner_miss(env: &TplEnv, owner: &str, member: &str) {
     );
 }
 
+/// D295: 「一个成员名要在哪些类里找」的**单一真源** —— 本类 + 沿
+/// [`TplEnv::class_bases`] 上溯的传递闭包 ([class.member.lookup]/1)。
+///
+/// 抽出来的理由: 字段查找 (`field_of`, D224) 原先自带一份栈遍历, 而成员运算符查找
+/// ( [`member_operator_ret`]) 是同一条名字查找的另一类成员 —— 两处各写一份遍历,
+/// 基类表的读法就会分叉 (D170 反复踩过的「两条通道各持半套规则」)。
+fn class_lookup_chain(env: &TplEnv, owner: &str) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut stack = vec![owner.to_string()];
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        if let Some(bases) = env.class_bases.get(&c) {
+            for (bname, _bargs) in bases {
+                stack.push(bname.clone());
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// D295 [over.sub]/1 + [over.match.oper]/3.2: 类类型 `E1[E2]` 就是
+/// `E1.operator[](E2)` —— 元素类型是那个成员运算符的**返回类型**。
+///
+/// 只在**全部候选折掉别名之后给出同一个返回类型**时才给答案。cv 两版
+/// (`operator[]` 与 `operator[] const`) 返回*不同*类型时, 这一层判不出对象的顶层
+/// cv (`MangleType` 的 cv 只挂在指针/引用上, 类类型本身不带), 挑一边就是静默错类型
+/// —— 与 D284 在下标臂上「不猜」同一口径: 宁可少一枚实例化候选 (回到那条诚实
+/// 硬错), 不许凭猜测塞一枚错的进来。折别名在先则是 [dcl.typedef]/1: 两种书写是
+/// 同一个类型, 不折就把它们当成两个候选, 本 TU 里恰好就是这一条把答案挡掉
+/// (`trailing_wide_int` 与 `const_reference` 同指 `generic_wide_int<trailing_wide_int_storage>`)。
+fn member_operator_ret(
+    bt: &MangleType,
+    op: &'static str,
+    arity: usize,
+    env: &TplEnv,
+) -> Option<MangleType> {
+    let owner = class_owner_of(bt)?;
+    let mut found: Option<MangleType> = None;
+    let mut any = false;
+    for c in class_lookup_chain(env, &owner) {
+        let entries = match env.class_ops.get(&c) {
+            Some(v) => v,
+            None => continue,
+        };
+        for (o, _cv, n, ret) in entries {
+            if *o != op || *n != arity {
+                continue;
+            }
+            any = true;
+            // [dcl.typedef]/1: 别名与它命名的是同一个类型, 所以两版 `operator[]`
+            // 一个写 `trailing_wide_int`、一个写 `const_reference` 时**不是歧义** ——
+            // 先按别名折成具体类型再比 (与 D285 的字段查找、D291 的实参身份同一
+            // 判据; 不折就把两种书写当成两个候选类型, 结果是本格整个推不出)。
+            let ret = env.fold_typedef(ret);
+            match &found {
+                None => found = Some(ret),
+                // 同一字段在两条基类路径上类型不同 = 歧义, 不猜 (宁可推不出)
+                Some(prev) if prev != &ret => {
+                    if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                        eprintln!(
+                            "[tpl] op-ret ambiguous: op={} arity={} owner={} 本类={} 已得={} 又得={}",
+                            op,
+                            arity,
+                            owner,
+                            c,
+                            crate::cpp::template::type_key(prev),
+                            crate::cpp::template::type_key(&ret)
+                        );
+                    }
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if !any && std::env::var_os("DCC_TPL_DEBUG").is_some() {
+        eprintln!(
+            "[tpl] op-ret miss: op={} arity={} owner={}",
+            op, arity, owner
+        );
+    }
+    found
+}
+
 /// 取类类型的字段类型 (`bt` 可以是 Class / Template / 已实例化名)
 fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
     // D285: 对象的**拼写**可能是 typedef 名 (`rtx` = `struct rtx_def *`), 而类表按目标
@@ -3326,30 +3509,22 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
     // 基类 ([class.member.lookup]/1: 非限定成员名先在派生类里找, 再沿基类链上溯)。
     // 过去这里只看本类键, 于是该表达式类型推不出 → `safe_as_a` / `as_a` / `dyn_cast`
     // 一族候选全灭 (generator 18/26 TU 的统一首错的第二半)。
-    // 遍历真源是 `TplEnv::class_bases` (与 D114 的 `current_class_chain` 同一张表)。
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut stack = vec![owner];
+    // 遍历真源是 [`class_lookup_chain`] (`TplEnv::class_bases` 那张表, 与 D114 的
+    // `current_class_chain` 同源); 成员运算符查询共用同一条链。
+    let chain = class_lookup_chain(env, &owner);
     let mut found: Option<MangleType> = None;
-    while let Some(c) = stack.pop() {
-        if !seen.insert(c.clone()) {
-            continue;
-        }
-        if let Some(f) = env.class_fields.get(&c).and_then(|m| m.get(field)) {
+    for c in &chain {
+        if let Some(f) = env.class_fields.get(c).and_then(|m| m.get(field)) {
             match &found {
                 None => found = Some(f.clone()),
                 // 同一字段在两条基类路径上类型不同 = 歧义, 不猜 (宁可推不出)
                 Some(prev) if prev != f => {
                     if std::env::var_os("DCC_TPL_DEBUG").is_some() {
-                        eprintln!("[tpl] field_of ambiguous: field={} in {} / {}", field, c, seen.len());
+                        eprintln!("[tpl] field_of ambiguous: field={} in {} / {}", field, c, chain.len());
                     }
                     return None;
                 },
                 Some(_) => {},
-            }
-        }
-        if let Some(bases) = env.class_bases.get(&c) {
-            for (bname, _bargs) in bases {
-                stack.push(bname.clone());
             }
         }
     }
@@ -3358,7 +3533,7 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
             "[tpl] field_of miss: bt={} field={} 查过的类={:?}",
             crate::cpp::template::type_key(bt),
             field,
-            seen
+            chain
         );
     }
     found
