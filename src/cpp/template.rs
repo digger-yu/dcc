@@ -1850,6 +1850,67 @@ impl TemplateRegistry {
             })
     }
 
+    /// D279 [over.match.viable]/1 + [over.match.funcs]/1: 函数模板候选要**可行**,
+    /// 它的声明符形参表必须能接收调用实参。既有 `normalize_args` 只看模板形参元数
+    /// (`resolve_args`) 与签名里的依赖名是否存在 (`signature_is_viable`), 两者都与
+    /// 函数形参表无关, 于是同名重载里形参完全不同的那支会被选中。
+    ///
+    /// 实测 `/tmp/d278/o1.cpp` (GCC 全树 `is_a / as_a / dyn_cast / safe_as_a` 的形状):
+    /// `machmode.h:371` 的 `template <typename T> bool is_a (machine_mode)` 与
+    /// rtl 侧的 `template <typename T> bool is_a (rtx_expr_list *)` 同名, 调用
+    /// `is_a<rtx_expr_list *> (rtx)` 命中了 **machine_mode** 那支, 随后它的体里
+    /// `T::includes_p` 的 `T` 代入成指针类型, 报
+    /// `'T' not found in qualified name` —— 这正是 generator 榜首 18 只 TU 的停在点上。
+    ///
+    /// `arg_tys` 里 `None` = 这个位置的实参类型推不出来 (既有代码同样推不出来就保守
+    /// 不动), 该位置**不参与否决**; 判据只在「两侧都是类族/指向类族的指针引用而类型不同」
+    /// 这种确定不可行的形状上否决, 其余一律放行, 免得把合法调用踢光。
+    pub fn normalize_args_for_call(
+        &self,
+        name: &str,
+        args: &[MangleType],
+        arg_tys: &[Option<MangleType>],
+    ) -> Option<(usize, Vec<MangleType>)> {
+        self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
+            let r = self.resolve_args(td, args)?;
+            if !self.signature_is_viable(td, &r) {
+                return None;
+            }
+            if !self.params_accept_call_args(td, &r, arg_tys) {
+                return None;
+            }
+            Some((i, r))
+        })
+    }
+
+    /// [`Self::normalize_args_for_call`] 的形参表那一步: 把模板实参代入形参类型
+    /// (真源 [`substitute_type`], 与实例化同一份), 再逐位与调用实参的类型比对。
+    fn params_accept_call_args(
+        &self,
+        td: &TemplateDecl,
+        resolved: &[MangleType],
+        arg_tys: &[Option<MangleType>],
+    ) -> bool {
+        let params = match &td.decl {
+            CppDecl::FreeFn { params, .. } => params,
+            // 类模板候选不在调用点选, 交回既有路径
+            _ => return true,
+        };
+        if arg_tys.iter().all(|t| t.is_none()) {
+            return true;
+        }
+        // 少给的尾部实参必须都有默认 —— 这条既有守卫负责 (native 的 D111(M-1) 段),
+        // 这里只按已有的实参逐位配对, 不重复判元数。
+        for (i, aty) in arg_tys.iter().enumerate().take(params.len()) {
+            let Some(aty) = aty else { continue };
+            let pty = substitute_type(&params[i].1, &td.param_names, resolved);
+            if !call_arg_compatible(&pty, aty) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// [temp.deduct]/8: 候选的**签名** (返回类型 + 形参类型 + 被用到的默认实参)
     /// 代入实参后, 其中的依赖名 `X<Args>::member` 必须能在选中的特化体里找到;
     /// 找不到则该候选不可行 (SFINAE 剔除), 而不是拉到下游报错。
@@ -4601,6 +4662,45 @@ fn substitute_type_spelling(ty: &str, params: &[String], args: &[MangleType]) ->
 }
 
 /// 把类型中的模板形参替换为实参
+/// D279: 「这个形参能不能由这个实参初始化」的**保守**判据 —— 只在可以确定不可行的
+/// 形状上否决, 其余一律放行 (整型/枚举/浮点之间的转换、数组到指针、`0` 到指针等
+/// 都留给下游既有机制, 这里没有完整 [conv] 表, 宁可不剪也不误剪)。
+pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
+    fn by_ref(t: &MangleType) -> bool {
+        matches!(
+            t,
+            MangleType::Pointer { .. } | MangleType::Reference { .. }
+        )
+    }
+    // 类族名: 值本身就是类/联合/枚举, 或**恰好一层**指向类族。更深一层与模板类型
+    // (`Template`/`TplMember`) 一律返回 None ⇒ 不参与否决。
+    fn record(t: &MangleType) -> Option<&str> {
+        match t {
+            MangleType::Class(n) => Some(n.as_str()),
+            MangleType::Pointer { to, .. } | MangleType::Reference { to, .. } => {
+                match &**to {
+                    MangleType::Class(n) => Some(n.as_str()),
+                    _ => None,
+                }
+            },
+            _ => None,
+        }
+    }
+    if type_key(param) == type_key(arg) {
+        return true;
+    }
+    match (record(param), record(arg)) {
+        (Some(p), Some(a)) => {
+            // 值与指针/引用之间没有隐式转换 (0/NULL 那一类实参推出来是标量, 走不到这里)
+            if by_ref(param) != by_ref(arg) {
+                return false;
+            }
+            p == a
+        },
+        _ => true,
+    }
+}
+
 pub fn substitute_type(ty: &MangleType, params: &[String], args: &[MangleType]) -> MangleType {
     substitute_type_ex(ty, params, args, false)
 }

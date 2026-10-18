@@ -2145,7 +2145,30 @@ impl<'a> TplResolver<'a> {
             // (GCC 全树的 `as_a` / `dyn_cast` / `is_a` / `XCT` 一族都这么写), 过去
             // 「实参数 < 形参数」直接落进 no_match, 实测 generator 19/26 例卡在此。
             // 先走既有全元数路径 (它同时管默认实参与 `requires`), 解不动才带前缀重推。
-            let mut resolved = self.reg.normalize_args(&name, &targs);
+            // D279 [over.match.viable]/1: 调用点的候选必须**能用形参表接收实参**。
+            // 之前这里只问模板形参元数, 于是同名重载里形参完全不同的一支会被选中
+            // (见 `TemplateRegistry::normalize_args_for_call` 的注释与 /tmp/d278/o1.cpp)。
+            // 实参类型推不出来就退化成 `None`, 该位置不参与否决 —— 与下面
+            // 前缀重推分支同样的保守口径。
+            let mut known_arg_tys: Vec<Option<MangleType>> = Vec::with_capacity(args.len());
+            if is_call {
+                for a in args.iter() {
+                    known_arg_tys.push(match infer_expr_ty(a, &self.env) {
+                        Some(t) => Some(self.resolve_member_aliases(
+                            &t,
+                            &alias_scope,
+                            ALIAS_RESOLVE_DEPTH,
+                        )),
+                        None => None,
+                    });
+                }
+            }
+            let mut resolved = if is_call {
+                self.reg
+                    .normalize_args_for_call(&name, &targs, &known_arg_tys)
+            } else {
+                self.reg.normalize_args(&name, &targs)
+            };
             let mut dbg_arg_keys = String::new();
             if resolved.is_none() && !targs.is_empty() {
                 let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
@@ -11309,6 +11332,68 @@ template<> struct ci<0> { using type = long; };
                 "D277: 带 cv 的书写实参不许再落回 `unknown class` (那是                  `written_spec_args` 返回 None 的形状), 实得: {e}"
             ),
         }
+    }
+
+    /// D279 [over.match.viable]/1: 带**显式模板实参**的调用要在候选选择阶段就用
+    /// 函数形参表筛掉不可行的那支。既有 `normalize_args` 只看模板形参元数
+    /// (`resolve_args`) 与签名里的依赖名是否存在 (`signature_is_viable`), 两者都
+    /// 与函数形参表无关, 于是 `gcc/machmode.h:371` 的
+    /// `template <typename T> bool is_a (machine_mode)` 会抢走
+    /// `is_a<rtx_expr_list *> (rtx)` —— 被挑中那支的体里 `T::includes_p` 的 `T`
+    /// 代入成指针类型, 报 `'T' not found in qualified name` (generator 榜首 18 只
+    /// TU 的停在点, 最小复现 `/tmp/d278/o1.cpp`)。
+    #[test]
+    fn d279_explicit_arg_call_selects_the_parameter_viable_overload() {
+        const SRC: &str = "struct machine_mode { int m; };\n             struct scalar_int_mode { static bool includes_p (machine_mode mm) { return mm.m == 1; } };\n             template <typename T> inline bool is_a (machine_mode mm) { return T::includes_p (mm); }\n             struct rtx_expr_list { int code; };\n             template <typename T> inline bool is_a (rtx_expr_list *p) { return p != 0; }\n             int g () { rtx_expr_list x; x.code = 5; return is_a<rtx_expr_list *> (&x) ? 7 : 3; }\n";
+        let fns = d279_emitted_fn_names_of_src(SRC)
+            .expect("D279: 形参可行的那支必须实例化成功");
+        let is_a: Vec<&String> = fns
+            .iter()
+            .filter(|n| n.starts_with("__dcc_tplfn_is_a_"))
+            .collect();
+        assert!(
+            is_a.iter().any(|n| n.contains("rtx_expr_list")),
+            "调用点必须绑到 rtx 指针那支, 实得: {is_a:?}"
+        );
+        assert_eq!(
+            is_a.len(),
+            1,
+            "不可行那支 (`is_a (machine_mode)`) 不许因这个调用点被实例化, 实得: {is_a:?}"
+        );
+    }
+
+    /// 另一侧: 实参确实是 `machine_mode` 时, 原候选仍须可行 (筛候选不许把合法
+    /// 调用踢光 —— 剪掉的只能是确定不可行的形状)。
+    #[test]
+    fn d279_viable_overload_still_selected_when_argument_matches() {
+        const SRC: &str = "struct machine_mode { int m; };\n             struct scalar_int_mode { static bool includes_p (machine_mode mm) { return mm.m == 1; } };\n             template <typename T> inline bool is_a (machine_mode mm) { return T::includes_p (mm); }\n             struct rtx_expr_list { int code; };\n             template <typename T> inline bool is_a (rtx_expr_list *p) { return p != 0; }\n             int g () { machine_mode mm; mm.m = 1; return is_a<scalar_int_mode> (mm) ? 7 : 3; }\n";
+        let fns = d279_emitted_fn_names_of_src(SRC)
+            .expect("D279: 可行的重载不许被形参筛选踢掉");
+        let is_a: Vec<&String> = fns
+            .iter()
+            .filter(|n| n.starts_with("__dcc_tplfn_is_a_"))
+            .collect();
+        assert_eq!(
+            is_a.len(),
+            1,
+            "`is_a<scalar_int_mode> (machine_mode)` 必须实例化出恰好一支, 实得: {is_a:?}"
+        );
+    }
+
+    /// D279: 列出降级产物里所有**函数**名 (含模板实例 `__dcc_tplfn_` 前缀)。
+    fn d279_emitted_fn_names_of_src(src: &str) -> Result<Vec<String>, String> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        let out = lower_decls_native(&decls).map_err(|e| format!("{e}"))?;
+        Ok(out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) => Some(f.name.name.clone()),
+                _ => None,
+            })
+            .collect())
     }
 
     /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。

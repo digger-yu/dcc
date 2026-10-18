@@ -7152,6 +7152,17 @@ impl Sema {
                     // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
                     let syms = self.lookup_qualifier_segment(scope, part, idx == 0);
                     if syms.is_empty() {
+                        if std::env::var("DCC_SEMA_TRACE").is_ok() {
+                            // 诊断: 这条硬错只给出末段名, 看不出整条限定链与它是在
+                            // **哪一个**被构建的声明里失败的 (依赖名未代入 vs 作用域
+                            // 真的没有这个名字, 两种修法完全不同)。
+                            eprintln!(
+                                "[sema-trace] QUALFAIL path=[{}] name={} idx={}",
+                                path.join("::"),
+                                name,
+                                idx
+                            );
+                        }
                         return Err(format!("'{}' not found in qualified name", part));
                     }
                     // 找 namespace/class/enum 作为路径段
