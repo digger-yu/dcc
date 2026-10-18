@@ -3134,3 +3134,72 @@ sema 那一侧只认「已经有符号的成员」(D270/D281) —— 成员模�
 - 成员模板的**重载集** (>1 候选) 仍不由 sema 决议: D270 明写不猜, 本支只在「候选表里
   有该键」时实例化, `deduce_for_call` 取首个可行候选 —— 与 (b) 支同一口径, 未新增能力。
 - 成员**类模板** (实例里的嵌套模板类) 不走这条路 (登记时按 `_ => continue` 跳过)。
+
+### 普查 (HEAD `7be46fb`, D279+D281+D282 之后)
+
+**通过 8 / 失败 26** (计数仍被 #23 首错遮蔽), 榜首文字回到 `'T' not found in qualified name`
+(18 只) —— **同名不同因**: D279 修的是「选错重载导致 `T` 代进指针」, 这一处是**推不出实参
+类型**导致筛不动。链路实测 (`DCC_TPL_DEBUG` 的 `d279-blind` 行 + `DCC_SEMA_TRACE` 的
+`QUALFAIL … in=<被构建的声明>` 行, 两条都是本站新加的诊断):
+
+```
+QUALFAIL path=[T] name=includes_p idx=0 in=__dcc_tplfn_as_a_367_p_rtx_insn
+d279-blind name=as_a targs=[p_rtx_insn] 推不出类型的实参=
+  Member(BinOp(Index, Member(PtrMember(Ident("ref"), "u"), "fld"), IntLit(0)), "rt_rtx")
+```
+
+即 `as_a <rtx_insn *> (…->u.fld[N].rt_rtx)` (GCC `rtl.h` 的 `RTX_FIELD` 展开形状) 选中了
+`machmode.h` 的 `as_a (machine_mode)`。候选列表实测 `[367, 368, 545]`, 首命中即 367。
+
+## D284 + D285 实参类型推不出 ⇒ 选错重载 ⇒ 静默错值
+
+**这不是「报错不好看」那一类**。最小复现 `/tmp/d284/s1.cpp` (两支 `as_a`: 一支
+`(machine_mode)`, 一支 `(U *p)`, 与 `machmode.h` / `is-a.h` 同形):
+
+| 站点 | 实参 | 修前 | 修后 |
+|---|---|---|---|
+| `g2 (rtx ref)` | `ref->u.fld[0].rt_rtx` | **dcc 5 / g++ 7** | 7 |
+| `g3 (rtx_def *ref)` | `ref->u.fld[1].rt_rtx` | 绑对支 (D284 之后) | 7 |
+
+`g2` 编得过、链接得过、跑出**错值**: 绑到 `as_a (machine_mode)` 那一支, 返回空指针。
+根因链两步, 各自独立:
+
+1. **D284 [expr.sub]/1** —— `infer_expr_ty` 没有 `BinOp(Index, base, idx)` 这一臂。
+   `a[i]` 就是 `*((a)+(i))`, 元素类型只由 `a` 决定。缺它 ⇒ 凡是「数组下标再取成员」的
+   实参整条链推不出类型。补臂: 基类型 `peel_refs` 后是 `Array(T, N)` 取 `T`、是指针取
+   `to`; **其它 (重载 `operator[]` 的类) 一律 None**, 与缺臂时同行为, 不猜。
+2. **D285 [dcl.typedef]/1** —— typedef 名与目标是**同一个类型**, 但 `TplEnv` 的
+   `class_fields` / `class_mfns` 全按**书写名**建键。`typedef struct rtx_def * rtx;`
+   让形参 `rtx ref` 的类型登记成 `Class("rtx")`, 于是在 `class_fields` 里查不到 `rtx`
+   这个键 —— `g3` 之所以能推、`g2` 不能, 差别就只在**这一个拼写** (实测: 只补 D284 时
+   `g2` 仍 blind)。修法: `TplEnv` 补一张 TU/命名空间作用域的 `typedefs` 表
+   (`seed` 原先在 `_ => {}` 里把 `CppDecl::Typedef` 整个跳过), `fold_typedef` 沿链折
+   (深度上界 `ALIAS_RESOLVE_DEPTH`, 环与超长原样返回 = 推不出), 用在
+   `field_of` 与「成员调用求宿主」那两处。两处细则:
+   - **类优先**: 名字在类表里有键就不折 (折错等于拿别的类的成员去配, 是静默错值);
+   - 折叠**改变了类型**且结果是指针/引用时, 再吃一层对象层 —— 调用方给的
+     是别名拼写 (`Class("rtx")`), 它按值那层已剥过, 而别名目标本身可能正是
+     指针 (`p->m`)。第一次没做这一步, `class_owner_of(Pointer)` 返回 None, 现象一模一样。
+
+**为什么修的是推断而不是「筛候选」**: D279 的筛在推不出类型的位置**不否决** (宁可不剪也
+不误剪, 见该站注释)。这里不是筛选逻辑弱, 而是它拿不到的信息本来就该拿得到。反过来在筛
+那里加「machine_mode 那种按值类型先猜」的规则, 就是把「不知道」当「知道」—— 另一条红线。
+
+**实测**: `/tmp/d284/s1.cpp` = **7 = g++** (原 5), `d279-blind` 计数 0;
+`/tmp/d280/{r1,r2,r3,r4}` + `/tmp/d269/f1` + `/tmp/d275/{v1,v2,p3,k1}` +
+`/tmp/d278/{o1,o2}` 全部与 g++ 逐值一致 (11 只夹具), `/tmp/d268/e1.cpp` 仍如实被拒;
+`cargo test --release` = **2289 passed / 2 既有失败**;
+新用例 `d284_d285_subscript_and_typedef_keep_the_viable_overload` —— 判据借真源形状
+`machmode.h:373` 体里的 `T::includes_p`: 绑错支必然在那个 `T` 上硬错, 绑对支才编得动,
+两支分别钉 (具体指针 = D284, typedef 名 = D285)。
+`genattr.cc`: `'T' not found` 消失, 前进到
+`identifier '__dcc_template_is_a_helper_p_rtx_jump_table_data' is not a value`
+(使用点 `__dcc_tplfn_is_a_543_p_rtx_jump_table_data_rtx_insn`)。
+
+**下一墙 (登记, 已定性)**: 同一个实例类里有**两条** `test` 的类外特化定义
+(`gcc/rtl.h:963` 的 `is_a_helper<rtx_jump_table_data *>::test (rtx)` 与 `:971` 的
+`::test (rtx_insn *)`), 于是 `static_member_of_class_scope` 拿到重载集 ⇒ `Unknown` ⇒
+落回「不是值」。这正是 D270 明写**不许猜**的那一格 (被调表达式位置手上没有实参类型)。
+修它的正确形状是把这一形下推到 sema 的 `Call` 臂: 先构实参、再按实参类型在类作用域的
+候选里做可行性决议 (可复用 D279 的 `call_arg_compatible` 与既有
+`rank_candidate_params` / `pick_best_candidate`), 定不下来就如实报歧义。
