@@ -924,6 +924,19 @@ fn pattern_formal_names(pats: &[PatternArg]) -> Vec<String> {
         .collect()
 }
 
+/// 实例化生成名的前缀 ([`instantiated_class_name`] 与 [`nested_instance_name`] 共用)。
+const INSTANCE_NAME_PREFIX: &str = "__dcc_template_";
+
+/// 这个名字是不是**实例化生成**的类名 (而非源码里写的名字)。
+///
+/// 需要它是因为「实例体里的嵌套类已被改名成 [`nested_instance_name`]」这条规则只对
+/// 生成的类成立: 普通类 `struct Outer { struct Outer_inner {}; }` 里按 `inner` 查找
+/// 必须**不**命中 `Outer_inner` (那是两个不同的实体, [compat]/2 的同一性看的是
+/// 声明, 不是拼写的巧合)。
+pub fn is_instance_class_name(name: &str) -> bool {
+    name.starts_with(INSTANCE_NAME_PREFIX)
+}
+
 /// 实例化后的类名：`Box<int>` → `__dcc_template_Box_int`
 /// 必须与 lower.rs `mangle_to_c` 的 Template 分支一致.
 pub fn instantiated_class_name(name: &str, args: &[MangleType]) -> String {
@@ -932,7 +945,7 @@ pub fn instantiated_class_name(name: &str, args: &[MangleType]) -> String {
 
     // Flatten namespace qualifiers: std::vector -> std_vector
     let flat_name = name.replace("::", "_");
-    let mut s = format!("__dcc_template_{}", flat_name);
+    let mut s = format!("{INSTANCE_NAME_PREFIX}{flat_name}");
     for a in &expanded_args {
         s.push('_');
         s.push_str(&type_key(a));
@@ -3172,10 +3185,30 @@ impl TemplateRegistry {
     /// 成员类模板的实例名沿用 D115 的嵌套命名规则 (`<owner 实例名>_<段名>`), 实参表
     /// 再拼进名字以保证不同实参是不同实体 —— 与 [`instantiated_class_name`] 的
     /// 「同一个 template-id 只有一个类」口径一致。
+    ///
+    /// D301: **非模板嵌套类在实例体里也是改过名的** (实例化时 `nested` 表把体内那枚
+    /// `CppDecl::Class` 的名字从源短名换成 [`nested_instance_name`], 体内使用点、访问表
+    /// 键、符号登记三处都用新名)。所以只按源短名找必然落空, 而落空之后调用方
+    /// [`Self::resolve_links`] 给不出类型, [`super::native::replace_template_type`] 只能退回
+    /// 拼文本 `实例名::嵌套名` —— 那一拼写从未登记过, 下游报
+    /// `unknown class type: __dcc_template_table_int_n5::iterator` (真源
+    /// `gcc/hash-set.h:112,135` 的 `typename hash_table<Traits, Lazy>::iterator`,
+    /// 实测 D299 之后 18 只 generator TU 的榜首)。
+    /// 两个拼写是同一个实体 ([temp.local]/1: 嵌套类名在它的外层类作用域中就是那个名字),
+    /// 所以这里把 (owner, 源短名) 再交给**同一个**编码器 [`nested_instance_name`] 问一次,
+    /// 不新增第二条命名规则; 且**只对实例名**生效 (见 [`is_instance_class_name`]),
+    /// 否则普通类里 `Outer` 的嵌套类 `Outer_inner` 会被 `Outer::inner` 误命中。
     fn class_member_class(&self, class: &ClassDecl, name: &str, args: &[MangleType]) -> Option<ClassDecl> {
         if args.is_empty() {
+            let flat = if is_instance_class_name(&class.name) {
+                nested_instance_name(&class.name, name)
+            } else {
+                String::new()
+            };
             return class.members.iter().find_map(|m| match m {
-                CppDecl::Class(inner) if inner.name == name => Some(inner.clone()),
+                CppDecl::Class(inner) if inner.name == name || inner.name == flat => {
+                    Some(inner.clone())
+                },
                 _ => None,
             });
         }
@@ -7420,6 +7453,26 @@ mod g14_tests {
             "__dcc_template_box_int_iterator_reference_pair"
         );
         assert_eq!(nested_instance_name("X", "A::B"), "X_A_B");
+    }
+
+    /// D301: [`class_member`] 那条「按摊平名再问一次」的规则**只对实例名**生效。
+    /// 判据必须与 [`instantiated_class_name`] 的前缀同源, 否则普通类里
+    /// `struct Outer { struct Outer_inner {}; }` 的 `Outer::inner` 会误命中
+    /// `Outer_inner` —— 那是两个不同的实体。
+    #[test]
+    fn instance_name_predicate_follows_the_instantiator_prefix() {
+        assert!(is_instance_class_name(&instantiated_class_name(
+            "table",
+            &[MangleType::Int, MangleType::NonType(5)]
+        )));
+        assert!(is_instance_class_name(&nested_instance_name(
+            "__dcc_template_table_int_n5",
+            "iterator"
+        )));
+        // 源码里写的名字 (含嵌套类限定名) 一律不是实例名
+        for src in ["table", "Outer", "Outer::inner", "std::pair"] {
+            assert!(!is_instance_class_name(src), "{src} 不是实例化生成的名字");
+        }
     }
 
     #[test]
