@@ -2894,3 +2894,54 @@ cv 在编码里**整个消失**, `is_a_helper<const base_t *>` 被算成与 `is_
 (1) 定出 cv 在 key/实例名里的唯一编码口径, (2) 一次性改真源 (不使用第二份编码器),
 (3) 用 v1/v2/k1 + 布局 sizeof/offset 对拍 (g++ 为 oracle) 作为验收, (4) 复核既有全部实例
 命名变化后的跨 TU 符号一致性 (台账 #17 那条未验项)。
+
+## D276 + D277 模板实参的身份必须带所指类型的 cv (静默错值修复 + #57 的 const 墙塌了)
+
+**缺陷与症状** (HEAD `61b4394` 实测, 与本站改动无关): dcc 看不见类型模板实参上的 cv。
+- 实体层面: `W<base_t *>` 与 `W<const base_t *>` 只发**一枚** `__dcc_template_W_p_base_t`;
+- 取值层面 (决定性): 只特化 `tr<const int *>` (v=2) 而问 `tr<int *>::v` ⇒ **dcc 2 / g++ 1**,
+  反过来只特化 `tr<int *>` 而问 `tr<const int *>::v` 同样 **dcc 2 / g++ 1**。
+  即为一个特化写的实现被静默套到另一个类型上 —— 本项目红线, 不是「编不过」而是「编出错答案」。
+夹具: `/tmp/d275/{k1,v1,v2,p3}.cpp`。
+
+**两个缺口, 一条链**:
+1. **D276 (编码端)**: `type_key` 当年写的是 `MangleType::Pointer { to: t, .. }` —— D87 把
+   `to_cv` 加进类型模型时**没人读它**, cv 在键里根本不存在。修法是给 `CvBits` 加唯一一份
+   `key_tag()` (`""` / `"c_"` / `"v_"` / `"cv_"`), `Pointer`/`Reference` 两条臂都接上。
+   **无限定返回空串**, 所以既有键与既有实例名逐字不变 —— 只有带 cv 的实参得到新键,
+   这条改动的爆炸半径因此是零 (全量套件 2284 passed / 2 既有失败, 与改前同一组失败)。
+2. **D277 (书写端)**: 类外定义/查找用的 `written_spec_args` 走的是**偏特化模式通道**
+   `PatternArg` (`Concrete/Ptr/Ref/Spec/Const`, 表示「这里是个类型」), 它既没有 cv 位,
+   末尾对带空白的书写 (`const base_t`) 还直接判否 ⇒ `is_a_helper<const base_t *>` 一律
+   返回 `None`。修法是把**身份编码**从模式匹配里摘出来: 具体实参一律交回使用点同一个
+   编码器 (token 流上的 `parse_mangle_type`, 新增 `parser::parse_written_type_text`,
+   尾部有剩余 token 就如实 None), 依赖实参改由真源 `type_mentions_name` 判定,
+   非类型字面量留在原通道。
+
+**为什么必须两条一起落**: 只做 D277 会把**响亮失败**换成**静默绑错实体** —— 当时实测
+`ref=Some("is_a_helper<p_base_t>")` (cv 没了), 所以我先回滚了单独的 D277 存档
+(`/tmp/d275_written_arg_encoder.patch`), 补上 D276 之后再一起落。顺序错了就是拿红线换进度。
+
+**实测** (release 二进制, 真实记录 flags):
+- `/tmp/d275/v1·v2·p3·k1`: 取值全部与 g++ 一致 (1/1/1/16), k1 现在发**两枚**
+  `__dcc_template_W_p_base_t` + `__dcc_template_W_p_c_base_t`;
+- `/tmp/d269/f1.cpp`、`/tmp/d275/c3.cpp` (is-a.h + gimple.h 的双头形状) 越过
+  `unknown class`, 前进到 `tpl static access 'is_a_helper::test' is not a value` (= 台账 #44);
+- **榜首换墙**: `genattr.cc` 不再停 `unknown class 'is_a_helper<…>'`, 变成
+  `'T' not found in qualified name`; `/tmp/d268/e1.cpp` 仍 `unknown class` —— 这是**正确**
+  的 (它的 `test` 是非模板静态成员, [temp.expl.spec]/1 要求 `template<>` 头, g++ 同样拒),
+  两条 `d204_*_stays_error` 契约实测 ok;
+- 用例: `d276_type_key_encodes_pointee_cv` (含「无限定键逐字不变」这条守口)、
+  `d276_const_and_nonconst_pointer_arguments_are_two_entities` (两枚实体 + 计数 2)、
+  `d277_written_cv_qualified_argument_resolves_to_its_own_instance`;
+  `cargo test --release cpp::` = 989 passed / 1 既有失败; 全量 = 2284 passed / 2 既有失败。
+
+**仍未覆盖 (登记)**:
+- **叶子类型的 cv** 不在身份里: `tr<const int>` 与 `tr<int>` 仍塔 (`/tmp/d275/p1.cpp`:
+  dcc 2 / g++ 1), **指针本身的顶层 cv** 同样 (`int *const`, `/tmp/d275/p2.cpp`)。
+  根因不同: `MangleType` 的叶子 (`Int`/`Class(名)`) 与 `Pointer` 的**顶层**位置根本没有
+  cv 字段 (D87 只给了「所指类型的 cv」)。要修得给类型模型加一份 cv 承载 (新变体或叶子字段),
+  并把 `convert_type`/布局/替换各处接上 —— 那是独立一站, 台账 #60 保留这条。
+- 实例名现在带 cv 段 ⇒ **跨 TU 符号一致性**仍未测 (台账 #17 的既有未验项, 与 D268 同一格)。
+- 普查待跑: 18 只 TU 的 `unknown class 'is_a_helper<…>'` 应当整族消失, 下沉成
+  `'T' not found in qualified name` 或 #44 那一层。

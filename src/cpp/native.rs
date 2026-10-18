@@ -11264,6 +11264,53 @@ template<> struct ci<0> { using type = long; };
         );
     }
 
+    /// D276/D277: `T *` 与 `const T *` 是**两枚**不同的类模板实参 ⇒ 两枚实体。
+    ///
+    /// 这条断言钉的是本项目最忌的一类错法: 身份编码丢信息。cv 之前既没进 `type_key`
+    /// (D276), 书写形态的实参也压根编不出来 (`PatternArg` 没有 cv 位, D277),
+    /// 两个缺口叠起来让 `is_a_helper<const base_t *>` 一类特化在注册/查找两侧
+    /// 统统落到非 const 的那枚实体上。取值层面的原始症状见 `/tmp/d275/{v1,v2,p3,k1}.cpp`
+    /// (dcc 给特化的 2 / g++ 给主模板的 1)。
+    #[test]
+    fn d276_const_and_nonconst_pointer_arguments_are_two_entities() {
+        const SRC: &str = "template <typename T> struct W { T v; };\n             struct base_t { int code; };\n             int f () { W<base_t *> a; W<const base_t *> b;\n             a.v = 0; b.v = 0; return (int) sizeof (a) + (int) sizeof (b); }\n";
+        let names = d268_emitted_instance_names_of_src(SRC)
+            .expect("D276: const 与非 const 指针实参必须各自实例化");
+        assert!(
+            names.contains(&"__dcc_template_W_p_base_t".to_string()),
+            "非 const 那枚的键不许变: {names:?}"
+        );
+        assert!(
+            names.contains(&"__dcc_template_W_p_c_base_t".to_string()),
+            "const 那枚必须是**另一个**实体: {names:?}"
+        );
+        let w_count = names
+            .iter()
+            .filter(|n| n.starts_with("__dcc_template_W_"))
+            .count();
+        assert_eq!(w_count, 2, "两枚书写 = 两枚实体, 实得: {names:?}");
+    }
+
+    /// D277: **书写形态**的模板实参 (`Tpl<const X *>::m` 这种限定名前缀) 也必须
+    /// 交回同一个编码器, 不再走偏特化的 `PatternArg` 通道 (它只有
+    /// `Concrete/Ptr/Ref/Spec/Const`, 没有 cv 位, 于是这类实参一律 `None`)。
+    #[test]
+    fn d277_written_cv_qualified_argument_resolves_to_its_own_instance() {
+        const SRC: &str = "template <typename T> struct box_t             { template <typename U> static bool test (U *p); };\n             struct bt { int code; };\n             template <> template <> bool box_t<const bt *>::test (const bt *p)             { return p->code == 1; }\n";
+        match d268_emitted_instance_names_of_src(SRC) {
+            Ok(names) => assert!(
+                names
+                    .iter()
+                    .any(|n| n.contains("box_t") && n.contains("p_c_bt")),
+                "书写实参 `const bt *` 必须编出带 cv 的那枚实例, 实得: {names:?}"
+            ),
+            Err(e) => assert!(
+                !e.contains("unknown class"),
+                "D277: 带 cv 的书写实参不许再落回 `unknown class` (那是                  `written_spec_args` 返回 None 的形状), 实得: {e}"
+            ),
+        }
+    }
+
     /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
     ///
     /// 断言必须看发射出来的类清单: 只判「编译成不成功」分不清

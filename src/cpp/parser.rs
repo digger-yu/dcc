@@ -147,6 +147,19 @@ pub enum AlignSpec {
 /// 判据的唯一真源是 [`crate::cpp::template::type_mentions_name`] /
 /// [`crate::cpp::template::expr_mentions_name`]: native 侧「实参提到块作用域类型名就
 /// 不生成实例」问的是同一个问题, 两份遍历必然漂移, 所以共用。
+/// D275 [temp.spec]/4 + D170 的编码器纪律: 把**书写形态**的模板实参文本编成 `MangleType`,
+/// 唯一真源是 token 流上的 [`CppParser::parse_mangle_type`] —— 注册侧、查找侧、使用点侧
+/// 必须走同一个编码器, 否则同一个类型会得到两个键。cv 限定是这条纪律上第一次露馅的形态:
+/// 文本侧的 `PatternArg` (template.rs) 只有 `Concrete(文本)` / `Ptr` / `Ref`, **根本没有 cv
+/// 位**, 于是 `is_a_helper<const base_t *>` 这类书写一律编不出实参
+/// (`written_spec_args` 返回 `None`), 类外成员定义与被引用的实例双双落空。
+/// 尾部还有剩余 token 说明这不是一个类型, 如实 `None` —— 不塌成 `Class(文本)`, 不猜。
+pub fn parse_written_type_text(text: &str) -> Option<MangleType> {
+    let mut p = CppParser::new(text.as_bytes(), "<written-template-arg>");
+    let ty = p.parse_mangle_type().ok()?;
+    p.peek.is_none().then_some(ty)
+}
+
 fn def_depends_on_params(d: &CppDecl, names: &[String]) -> bool {
     if names.is_empty() {
         return false;

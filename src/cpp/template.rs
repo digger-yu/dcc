@@ -724,8 +724,13 @@ pub fn type_key(ty: &MangleType) -> String {
         MangleType::Float => "float".into(),
         MangleType::Double => "double".into(),
         MangleType::LongDouble => "ldouble".into(),
-        MangleType::Pointer { to: t, .. } => format!("p_{}", type_key(t)),
-        MangleType::Reference { to: t, .. } => format!("r_{}", type_key(t)),
+        // D276: `to_cv` 必须进身份键。D87 把 cv 加进类型模型时这里仍是 `..` 丢弃它,
+        // 于是 `const S *` 与 `S *` 得到同一个 key / 同一个实例名 (实测
+        // /tmp/d275/{p3,k1}.cpp: 两个不同的 C++ 类型发同一枚实例, 取值层面
+        // dcc 给特化的 2 而 g++ 给主模板的 1 —— 静默错值, 红线)。
+        // 编码口径由 [`CvBits::key_tag`] 独写一份; 无限定是空串, 故既有键逐字不变。
+        MangleType::Pointer { to_cv, to: t } => format!("p_{}{}", to_cv.key_tag(), type_key(t)),
+        MangleType::Reference { to_cv, to: t } => format!("r_{}{}", to_cv.key_tag(), type_key(t)),
         MangleType::Class(n) => n.replace("::", "_"),
         MangleType::Template { name, args } => {
             let flat_name = name.replace("::", "_");
@@ -3222,8 +3227,30 @@ impl TemplateRegistry {
         };
         let mut args: Vec<MangleType> = Vec::new();
         for raw in split_pattern_args(args_text) {
-            let pat = parse_pattern_arg(&normalize_written_arg_text(&raw), &params)?;
-            args.push(pattern_arg_to_type(&pat)?);
+            let text = normalize_written_arg_text(&raw);
+            // 非类型字面量 (`true` / `false` / `4`) 不是类型, 走 pattern 通道。
+            if let Some(v) = TemplateRegistry::parse_non_type_pattern(&text) {
+                args.push(MangleType::NonType(v));
+                continue;
+            }
+            // 其余一律交回**使用点同一个编码器** (token 流上的 `parse_mangle_type`)。
+            //
+            // 为什么不再先问 `parse_pattern_arg`: 那条通道是**偏特化模式匹配**用的
+            // (它的 `Concrete(文本)` 表示「这里是一个类型名」, 末尾对带空白的书写
+            // 如 `const base_t` 直接判否), 而这里要的是**身份编码**。旧写法
+            // `pattern_arg_to_type(parse_pattern_arg(..))?` 把两件事绑在一起, 于是
+            // 模式通道一拒, cv 限定实参 (`is_a_helper<const base_t *>`,
+            // `gcc/rtl.h` 的 `is_a_helper <const gassign *>` 一族) 在注册/查找两侧
+            // 统统编不出实参 —— 实测 `written_spec_args` 返回 `None`, 类外成员定义
+            // 与被引用的实例双双落空 (台账 #57 那 18 只 TU 的共同首错)。
+            let ty = crate::cpp::parser::parse_written_type_text(&text)?;
+            // 依赖实参 (形参名) 没有类型可给: 与旧口径一致, 交回调用方如实拒绝
+            // ([temp.expl.spec] 本来就要求类外定义指向的实参表完全具体)。判据用
+            // `type_mentions_name` 这一条真源, 而不是模式通道的 `Formal` 形状。
+            if type_mentions_name(&ty, &params) {
+                return None;
+            }
+            args.push(ty);
         }
         Some(self.normalize_template_id(name, &args))
     }
@@ -5568,6 +5595,52 @@ pub fn instantiate_decl(
 
 #[cfg(test)]
 mod tests {
+    /// D276: 类型**身份键**必须编进所指类型的 cv —— D87 把 `to_cv` 加进类型模型后,
+    /// `type_key` 一直用 `Pointer { to: t, .. }` 把它丢掉, 于是 `const S *` 与 `S *`
+    /// 得到同一个键、同一枚实例 (实测取值层面 dcc 给 2 而 g++ 给 1)。
+    /// 断言写成「无限定的键逐字不变」+「带限定的各得一个不同键」, 这样这条改动
+    /// 只影响带 cv 的实参, 既有实例名一个都不动。
+    #[test]
+    fn d276_type_key_encodes_pointee_cv() {
+        use crate::cpp::mangle::{CvBits, MangleType};
+        let ptr = |cv: CvBits, to: MangleType| MangleType::Pointer {
+            to_cv: cv,
+            to: Box::new(to),
+        };
+        assert_eq!(
+            type_key(&ptr(CvBits::NONE, MangleType::Int)),
+            "p_int",
+            "无限定必须与改动前逐字一致"
+        );
+        assert_eq!(type_key(&ptr(CvBits::CONST, MangleType::Int)), "p_c_int");
+        assert_eq!(
+            type_key(&ptr(CvBits::VOLATILE, MangleType::Int)),
+            "p_v_int",
+            "volatile 与 const 不能塔成同一个键 (/tmp/d275/p3.cpp 的原形状)"
+        );
+        assert_eq!(
+            type_key(&ptr(CvBits { is_const: true, is_volatile: true }, MangleType::Int)),
+            "p_cv_int"
+        );
+        assert_eq!(
+            type_key(&ptr(CvBits::CONST, MangleType::Class("base_t".into()))),
+            "p_c_base_t"
+        );
+        assert_eq!(
+            type_key(&MangleType::Reference {
+                to_cv: CvBits::CONST,
+                to: Box::new(MangleType::Int)
+            }),
+            "r_c_int",
+            "引用同一条规则"
+        );
+        assert_ne!(
+            type_key(&ptr(CvBits::CONST, MangleType::Int)),
+            type_key(&ptr(CvBits::NONE, MangleType::Int)),
+            "[temp.arg.type]: `const int *` 与 `int *` 是两个不同的类型模板实参"
+        );
+    }
+
     use super::*;
 
     fn t(name: &str, args: &[MangleType]) -> MangleType {
