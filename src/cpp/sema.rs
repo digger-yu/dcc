@@ -3184,9 +3184,29 @@ impl Sema {
         member: SymbolId,
         from_class: ClassId,
     ) -> Result<HirExprId, String> {
-        let member_base = self
-            .find_member_base_class(member, from_class)
-            .ok_or_else(|| "member does not belong to this class hierarchy".to_string())?;
+        let member_base = self.find_member_base_class(member, from_class).ok_or_else(|| {
+            // 这条诊断此前只有一句话, 不带任何名字: 一个 3 万行的 TU 里「哪个成员、
+            // 从哪个类、成员登记在哪个类名下」三者全看不见, 只能整文件二分。
+            // 尤其 owner 那一栏是本站的判据 —— 「查不到」有两种完全不同的成因
+            // (成员根本没有登记 owner / 登记在了另一棵继承树上), 修法不同。
+            let (mname, mowner) = match self.get_symbol(member) {
+                Some(s) => (
+                    s.name.clone(),
+                    s.owner
+                        .map(|o| self.qualified_class_name(ClassId::from(o)))
+                        .unwrap_or_else(|| "<无 owner>".to_string()),
+                ),
+                None => ("<已消失的符号>".to_string(), "<无 owner>".to_string()),
+            };
+            format!(
+                "member does not belong to this class hierarchy: '{}' \
+                 (访问类型 '{}', 成员登记于 '{}', 使用点 {})",
+                mname,
+                self.qualified_class_name(from_class),
+                mowner,
+                self.completion_context()
+            )
+        })?;
 
         if member_base == from_class {
             return Ok(ptr_expr);
@@ -6515,6 +6535,39 @@ impl Sema {
                             ) && !is_static_callee
                                 && self.current_class.is_some();
                             if is_member_call {
+                                // 隐式 this 支的「裸名 → 他类成员」是本站的病灶:
+                                // 名字被展平成 `operatoreq` 之后, 普通作用域查找可能
+                                // 命中**另一个类**的同名运算符, 而下游只看「成员属于
+                                // 这棵树吗」, 报出来的是一句没有名字的
+                                // `member does not belong to this class hierarchy`。
+                                // 这里把「哪个书写名、选中了哪枚符号、它登记在哪个类、
+                                // 当前类是谁」一次打全。
+                                if std::env::var_os("DCC_SEMA_TRACE").is_some() {
+                                    let written = match callee.as_ref() {
+                                        CppExpr::Ident(n) => n.clone(),
+                                        other => format!("<{other:?}>"),
+                                    };
+                                    let (sname, sowner) = self
+                                        .get_symbol(*sym)
+                                        .map(|s| {
+                                            (
+                                                s.name.clone(),
+                                                s.owner
+                                                    .map(|o| {
+                                                        self.qualified_class_name(ClassId::from(o))
+                                                    })
+                                                    .unwrap_or_else(|| "<无 owner>".to_string()),
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    eprintln!(
+                                        "[sema-trace] implicit-this written={written} sym={sname} \
+                                         owner={sowner} cur_class={}",
+                                        self.current_class
+                                            .map(|c| self.qualified_class_name(c))
+                                            .unwrap_or_else(|| "<无>".to_string())
+                                    );
+                                }
                                 // [class.member.lookup]/1 + [expr.ref]: 隐式 this
                                 // 必须是**成员所属子对象**的指针, 不是最派生对象首
                                 // 地址。`lookup_in_class` 沿基类链命中的方法属于基类,
@@ -11451,19 +11504,54 @@ impl Sema {
                         })
                         .ok_or_else(|| format!("operator class '{}' not found", class_name))?;
                     let owner = class_id.as_symbol();
+                    let plain: Vec<CxxType> = param_tys.iter().map(|(_, t)| t.clone()).collect();
+                    // D290 [basic.def.outside]/1 + [class.member.lookup]/1: 类外成员
+                    // 运算符与类内声明是**同一个实体** —— 先前既不找回那条声明, 也不换
+                    // 作用域, 于是定义处的符号留在文件作用域:
+                    //   * 同一实体两条符号 (类内声明 + 类外定义), 布局层登记成两条虚槽;
+                    //   * 运算符的展平名 (`operator==` -> `operatoreq`) 全 TU 共用一个,
+                    //     落到文件作用域就等于**每个类**的同名运算符互相可见 —— 实测
+                    //     `gcc/rtl.h:2160` 的 `subreg_shape::operator!=` 体里
+                    //     `!operator == (other)` 绑到先登记的 `double_int::operator==`
+                    //     (`[sema-trace] implicit-this written=operatoreq
+                    //       owner=double_int cur_class=subreg_shape`), 下游 base-adjust
+                    //     只能报 `member does not belong to this class hierarchy`
+                    //     (generator 18/34 TU 榜首)。绑对类型时这就是静默错调。
+                    // 处置与 `build_out_of_line_member_fn` (D281) 逐字同法: 能复用就复用,
+                    // 新建的那枚登记进**宿主类作用域**。Method 的链接名与此无关
+                    // (`compute_linkage_name` 对 Method 返回 None), 符号身份不变。
+                    let existing = self.find_class_member_symbol(
+                        class_id,
+                        &sym_name,
+                        CxxSymbolKind::Method,
+                        &plain,
+                        false,
+                    );
+                    let props = match existing {
+                        Some(sym) => FnSym::method(Access::Public, owner, false, false)
+                            .on_existing(sym)
+                            .with_linkage(op_linkage),
+                        None => FnSym::method(Access::Public, owner, false, false)
+                            .with_linkage(op_linkage),
+                    };
+                    let saved_scope = self.current_scope;
+                    if existing.is_none() {
+                        if let Some(cs) = self.class_scope(class_id) {
+                            self.current_scope = cs;
+                        }
+                    }
                     let saved_class = self.current_class;
                     self.current_class = Some(class_id);
-                    let method_sym = self.build_function(
-                        &sym_name,
-                        ret_ty,
-                        &param_tys,
-                        body,
-                        FnSym::method(Access::Public, owner, false, false)
-                            .with_linkage(op_linkage),
-                    )?;
+                    let method_sym =
+                        self.build_function(&sym_name, ret_ty, &param_tys, body, props)?;
                     self.current_class = saved_class;
-                    if let Some(info) = self.get_class_info_mut(class_id) {
-                        info.methods.push(method_sym);
+                    self.current_scope = saved_scope;
+                    // 只有类内未声明过的新成员才进 methods: 已声明的那条已在列表里,
+                    // 再推一次会让布局层把同一个运算符登记成两条虚槽。
+                    if existing.is_none() {
+                        if let Some(info) = self.get_class_info_mut(class_id) {
+                            info.methods.push(method_sym);
+                        }
                     }
                     Ok(())
                 } else {
@@ -18919,6 +19007,57 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         assert!(
             callees.iter().any(|c| c == defs[0]),
             "调用点与定义必须是**同一个**符号 (定义 {defs:?}, 被调目标 {callees:?})"
+        );
+    }
+
+    /// D290 [basic.def.outside]/1 + [class.member.lookup]/1: 类外**成员运算符**定义
+    /// 既是「同一个实体的另一行书写」(必须复用类内声明的符号), 又必须落在**宿主类
+    /// 作用域**里。修前两条都不成立: 定义新建符号、且留在文件作用域 —— 而运算符名被
+    /// 展平成 `operator==` -> `operatoreq` 是全 TU 共用一个标识符, 于是任何类体内
+    /// `operator == (other)` 这种非限定书写都可能绑到**别一个类**的运算符。实测
+    /// `gcc/rtl.h:2160` 的 `subreg_shape::operator!=` 绑到 `double_int::operator==`
+    /// (`[sema-trace] implicit-this written=operatoreq owner=double_int
+    ///   cur_class=subreg_shape`), 下游 base-adjust 报
+    /// `member does not belong to this class hierarchy` (generator 18/34 TU 榜首);
+    /// 形参类型恰好兼容时它不报错而是**静默调错实现** —— 那才是这条的真代价。
+    /// 复现 `/tmp/d290/a4.cpp` (7 = g++)。
+    #[test]
+    fn d290_out_of_line_member_operator_is_one_entity_in_the_class_scope() {
+        let src = "\
+            class double_int { public: int hi, lo; bool operator== (const double_int &o) const; };\n\
+            inline bool double_int::operator== (const double_int &o) const { return hi == o.hi && lo == o.lo; }\n\
+            class subreg_shape { public: int m; bool operator== (const subreg_shape &) const; bool operator!= (const subreg_shape &) const; };\n\
+            inline bool subreg_shape::operator== (const subreg_shape &o) const { return m == o.m; }\n\
+            inline bool subreg_shape::operator!= (const subreg_shape &o) const { return !operator == (o); }\n\
+            int main () { subreg_shape x, y; x.m = 1; y.m = 2; return x != y ? 7 : 3; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("D290: 类外成员运算符定义 + 体内非限定 `operator ==` 调用必须降低成功");
+        let eqs: Vec<&String> = names.iter().filter(|n| n.contains("operatoreq")).collect();
+        assert_eq!(
+            eqs.len(),
+            2,
+            "两个类各一枚 `operator==` 实体, 类外定义不得再发第二枚: {names:?}"
+        );
+        let sub_eq = eqs
+            .iter()
+            .find(|n| n.contains("subreg"))
+            .copied()
+            .expect("`subreg_shape::operator==` 必须发出");
+        let di_eq = eqs
+            .iter()
+            .find(|n| n.contains("double_int"))
+            .copied()
+            .expect("`double_int::operator==` 必须发出");
+        assert_ne!(sub_eq, di_eq, "两类不得塌成同一枚实体: {eqs:?}");
+        let callees = native_call_callees_of_src(src)
+            .expect("D290: `!operator == (o)` 必须解析到一个运算符实体");
+        assert!(
+            callees.iter().any(|c| c == sub_eq),
+            "体内非限定 `operator ==` 必须绑到**本类**那枚 (定义 {sub_eq:?}, 被调目标 {callees:?})"
+        );
+        assert!(
+            !callees.iter().any(|c| c == di_eq),
+            "`double_int::operator==` 与本调用点无关, 绑上它就是静默错调 ({callees:?})"
         );
     }
 
