@@ -3410,3 +3410,93 @@ genmodes genversion`), 因为 #23 的首错遮蔽: 一堵墙消失只是让**下
 即「按成员所属基类子对象调整指针」这一步找不到成员的 owner。D77 收过一形
 (他类**静态**成员被当隐式 this 调用), 这次是另一形。第一步仍是让错误**可定位**
 (打出成员名 + 访问类型 + 成员所属类), 再定性。
+
+## D290: 类外成员运算符把符号留在了文件作用域
+
+### 让榜首错误先「可读」
+
+`member does not belong to this class hierarchy` 是 18 只 TU 的榜首, 而这句话里
+**一个名字都没有** —— 既不说哪个成员, 也不说从哪个类访问、成员登记在哪个类名下。
+先补诊断 ([`src/cpp/sema.rs:3181`](../src/cpp/sema.rs)):
+
+```
+member does not belong to this class hierarchy: 'operatoreq' (访问类型 'subreg_shape',
+成员登记于 'double_int', 使用点 global :: fn(operatorne) :: block())
+```
+
+再在隐式 this 那一条支上加 `DCC_SEMA_TRACE` 的 `implicit-this` 行 (打「书写名 /
+选中符号 / 该符号的 owner / 当前类」), 一跑就看见病灶:
+
+```
+[sema-trace] implicit-this written=operatoreq sym=operatoreq owner=double_int cur_class=subreg_shape
+```
+
+### 定性
+
+`gcc/rtl.h:2132` 声明 `class subreg_shape { bool operator == (...); bool operator != (...); }`,
+两个运算符都在**类外**定义 (2152 / 2160), 而 `operator!=` 的体写的是
+`return !operator == (other);` —— 非限定的运算符名调用。sema 的
+`build_decl` `CppDecl::OperatorFn` 臂里, `class: Some(_)` 那一支 (类外成员运算符定义)
+既**不找回类内那条声明**, 也**不换作用域**: 新符号登记在 `current_scope` = 文件作用域。
+运算符名在 AST 里是展平的 (`operator==` -> `operatoreq`, 全 TU 只有这一个标识符),
+所以这个名字一旦落到文件作用域, **任何**类体里写 `operator == (x)` 都能捞到
+**别人家**的运算符 —— 这里捞到了先登记的 `double_int::operator==`
+(`gcc/wide-int.h`), 随后 base-adjust 只问「这成员属于这棵树吗」就如实报错。
+
+两条后果 (都由「符号落错作用域」这一个成因导出):
+* 同一实体两条符号 (类内声明 + 类外定义各一枚) —— D268 那一族的「一特化一实体」;
+* 这个名字出现在**非限定**作用域链上, 于是别的类体里 `operator == (x)` 会捞到它。
+  g++ 在这一点上直接拒绝 (`gcc/rtl.h:2160` 那种书写在 g++ 眼里是本类成员查找),
+  dcc 则绑到先登记的 `double_int::operator==`。
+
+**「静默错值」这一条已实测排除, 但只在试过的两形上成立**:
+* `/tmp/d290/a5.cpp` (A 与 B 的 `operator== (int)` **签名完全兼容**, 非限定调用写在
+  `B::probe` 的类外定义里): HEAD 直接如实报错, 没有静默绑错;
+* `/tmp/d290/a7.cpp` (`B : A`, 于是 owner 确实在层次里、base-adjust 那一步拦不住):
+  HEAD 与修复后都跑 3 = g++ —— 选中的仍是本类那枚。
+也就是说这一族的**可见后果目前是报错而不是错值**; 「将来某形会静默绑错」是残留风险
+(台账 #66: 非限定查找没有把「Method 只能经类成员查找看见」立成通用闸门), 不是实测结论。
+
+### 修法
+
+照 `build_out_of_line_member_fn` (D281) 逐字同法, 不新增机制:
+`find_class_member_symbol` 找回类内声明 → `FnSym::method(...).on_existing(sym)`;
+新建的那枚把 `current_scope` 切到 `class_scope(class_id)` 再 `build_function`;
+只有 `existing.is_none()` 才 `info.methods.push` (重复 push 会把同一运算符登记成两条虚槽)。
+Method 的链接名与此无关 (`compute_linkage_name` 对 Method 返回 None), 符号身份与发射的
+符号名都不变 —— 变的只有「登记在哪张作用域表」与「是不是同一枚实体」。
+
+复现 `/tmp/d290/a4.cpp` (rtl.h 那一形, `operator==`/`operator!=` 都类外定义 + 体内
+非限定调用): **7 = g++**。前三枚 a1/a2/a3 是二分过程中逐层加的对照 (类内定义 /
+类外定义但不写非限定调用 / 非限定调用但 `double_int` 在类内定义), 三枚修复前后都
+是 7 —— a3 恰好因为 `double_int::operator==` 留在**类作用域**里才没撞上, 这正是
+「运气对才编得过」的那一类, 也说明榜首错误只覆盖了形状的一半。
+
+### 判据与普查
+
+* `/tmp/d290/{a1,a2,a3,a4}` 全 7 = g++; **归因**: 用 `0b57e7d` (本站之前) 在 worktree
+  里单独构建的二进制跑 `a4`/`a5`, 两条都停在 `member does not belong to this class
+  hierarchy`, 修复后 a4 = 7、a5 仍如实报错 —— 榜首错误确实是被本站消掉的。 `/tmp/d287/{m1,m3,m4,m5,m7,m10,m11,t3}`、
+  `/tmp/d280/{r1..r5}`、`/tmp/d275/{v1,v2,p3,k1}`、`/tmp/d278/{o1,o2}`、`/tmp/d284/s1`、
+  `/tmp/d286/v1` 逐值一致; `/tmp/d268/e1.cpp` 仍如实被拒。
+* 新单测 `cpp::sema::tests::d290_out_of_line_member_operator_is_one_entity_in_the_class_scope`:
+  断言终序里 `operatoreq` **恰好两枚** (两类各一, 类外定义不再发第二枚), 且
+  `!operator == (o)` 的被调目标是本类那枚、**不是** `double_int` 那枚 —— 后半条才是
+  这条墙的真正红线。`cargo test --release` = **2292 passed / 2 既有失败**。
+* `genattr.cc` 首错从 `member does not belong…` 前进到
+  `undeclared tpl static access: get_precision` (即 `wi::traits<int>::get_precision`,
+  台账 #44/#19 那一族)。普查 **8 / 26**, 榜首整族换人:
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `undeclared tpl static access: get_precision` |
+| 4  | `member access on non-class type` |
+| 2  | `OpaqueStmt(...)` |
+| 1  | `no matching function for call to 'maybe_ne(…)'` |
+| 1  | `'Traits' not found in qualified name` |
+
+**残留 (本站没做完的那一半)**: 根因层面「成员符号只能经类成员查找看见」
+([class.member.lookup]) 还没有在 `lookup_unqualified` 里立成通用闸门 —— 只要还有别的
+路径把 Method 落进非类作用域, 跨类绑错就仍然可能。现在的防线是那条**已命名**的硬错误
+(不静默), 真正的收口应是「非限定查找跳过 owner 不在当前类层次里的 Method」。这一条
+单独一站做, 因为它改动的是每个 TU 都会走的作用域链。
