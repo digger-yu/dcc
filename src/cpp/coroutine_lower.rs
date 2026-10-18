@@ -295,8 +295,11 @@ impl<'a> Rewriter<'a> {
         }
         if matches!(self.mode, Mode::HandleTypes) {
             let hit = match t {
+                // D292: 类型语境现在**如实保留**书写的那段命名空间 (`std::coroutine_handle`),
+                // 判定按末段短名做, 两种书写都认。
                 MangleType::Template { name, args }
-                    if name == "coroutine_handle" && !args.is_empty() =>
+                    if crate::cpp::template::short_name(name.as_str()) == "coroutine_handle"
+                        && !args.is_empty() =>
                 {
                     Some(args[0].clone())
                 },
@@ -444,7 +447,8 @@ impl<'a> Rewriter<'a> {
         };
         // `std::coroutine_handle<P>::from_promise(*p)` / `::from_address(a)`
         if let CppExpr::TplStaticAccess { name, member, .. } = &**callee {
-            if name == "coroutine_handle" {
+            // D292: 判定按末段短名, `coroutine_handle` 与 `std::coroutine_handle` 都认。
+            if crate::cpp::template::short_name(name.as_str()) == "coroutine_handle" {
                 match member.as_str() {
                     "from_promise" => {
                         if args.len() == 1 {

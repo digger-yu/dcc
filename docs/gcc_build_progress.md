@@ -3590,3 +3590,111 @@ b2/b4/b7 三条一动不动。)
 本 TU 里这条折叠一共触发 9 个别名 (`rtx` / `tree` / `location_t` / `target_unit` /
 `wide_int` / `wide_int_ref` / `widest_int` / `offset_int` / `rtx_mode_t`), 打在
 `[tpl] d291 fold-alias <名> -> <目标键>` 这一行上。
+
+## D292: 限定 template-id 的命名空间被语法层丢掉了 —— 身份只能在一条编码器里归一
+
+### 榜首错误怎么读出来的
+
+D291 之后 18 只 TU 停在 `'fits_shwi_p' not found in qualified name (完整路径 wi::,
+限定符解析为类别名 '<not a class>')`。使用点是 `gcc/rtl.h:2420` 的
+
+```c
+if (!wi::fits_shwi_p (CONST_POLY_INT_COEFFS (x)[i]))      /* = x->u.cpi.coeffs[i] */
+```
+
+`wi::fits_shwi_p` 是命名空间作用域的函数模板 (`wide-int.h:571` 声明 / `2202` 定义),
+调用**不写实参表** ⇒ 唯一的出路是 `TplResolver::fn_call_site` 的隐式推导支 (b):
+推出实参类型 → `deduce_for_call` → 把被调名改写成单态化后的 C 名。那条支一旦静默
+放弃, sema 拿到的就是裸模板名, 而它的限定查找只认 Function/Variable 符号
+(M52 注释钉过) ⇒ 本墙。日志里放弃的那一行:
+
+```
+[tpl] fits_shwi_p: 实参类型推导失败 arg#0 BinOp(Index, Member(Member(PtrMember(Ident("x"), "u"), "cpi"), "coeffs"), Ident("i")) got=[]
+```
+
+推不出实参类型只是**结果**; 断在哪一层当时看不出来 —— 成员访问链上有三处可能断
+(名字查不到 / 类表键求错 / 下标层不是数组), 旧仪器只记第二类
+(`owner-miss` / `field_of miss`), 而 `genextract.cc` 整条日志里一类都没命中
+(唯一一枚是无关的 `std::pair<rtx, machine_mode>::second`)。于是先补仪器再定性。
+
+### 补的三条永久仪器 (`src/cpp/native.rs`, 全在 `DCC_TPL_DEBUG` 下)
+
+| 行 | 记的是哪一层 |
+|---|---|
+| `[tpl] mem-miss layer=object field=… obj=…` | 成员访问的**对象表达式**本身推不出类型 (原先这里直接 `?` 静默返回) |
+| `[tpl] mem-miss layer=field field=… obj_type=…` | 对象类型有了, 字段查不到 |
+| `[tpl] index-miss got=…` | `E[i]` 的被下标对象推得出类型, 但**不是数组/指针** |
+| `[tpl] field_of no-class-key: bt=… field=…` | `class_owner_of` 求不出类表键 (Opaque / 未折别名…) |
+
+补完立刻定性, `genextract.cc` 只差一行:
+
+```
+5331: [tpl] index-miss got=t_trailing_wide_ints_n1
+5332: [tpl] fits_shwi_p: 实参类型推导失败 arg#0 … got=[]
+```
+
+`coeffs` 的类型是 `trailing_wide_ints<NUM_POLY_INT_COEFFS>` (`gcc/rtl.h:293`), 它的
+元素访问是**成员 `operator[]`** (`gcc/wide-int.h:1782-1783`)。`infer_expr_ty` 的下标臂
+按 D284 的口径对类类型一律 `None` (「不猜」), 于是推导跳过、裸名交给 sema。
+⇒ 榜首那 18 只 TU 的真实缺口是 **[over.sub] 成员 `operator[]` 整条没建模**
+(登记为台账 #69/D293, 与 #14 的 `operator()` 同族但不同物)。本站不动它 ——
+那是特性级的一块, 塞进本刀就是把两件事混成一件。
+
+### 本站真正修掉的: 语法层不该丢掉前缀 (`/tmp/d292/c2.cpp`, 12 行, g++=7)
+
+追下标层时同一份仪器把另一条断链也照了出来 (`c2` 把 `coeffs` 换成裸数组绕开
+`operator[]`):
+
+```cpp
+namespace N { template <typename T> struct poly { T coeffs[2]; };
+              template <typename T> inline bool fits (const T &x) { return x < 100; } }
+inline bool g (N::poly<long> p, unsigned int i) { return N::fits (p.coeffs[i]); }
+```
+
+`parse_mangle_type` 的 template-id 分支取的是 `full_name` 的**末段裸名**
+(`let tpl_name = full_name.rsplit("::").next()…`, `60293c3` 留下, 早于注册表按命名空间
+登记模板名), 于是
+
+```
+[tmp] field_of bt=Template { name: "poly", args: [Long] } owner=__dcc_template_poly_long
+[tpl] owner-miss member=coeffs owner=__dcc_template_poly_long alike=[]
+```
+
+而实体叫 `__dcc_template_N_poly_long` (`emit#0 … kind=class __dcc_template_N_poly_long`)。
+(`[tmp] field_of …` 那行是本站的一次性探针 `DCC_TMP_DEBUG`, 用完已撤 —— 永久仪器是上表那四条。)
+同一函数里 `Class` 分支**保留** `full_name`, 两支相反; 更要紧的是这一剥**不可逆**:
+前缀没了, 后面谁也分不清 `a::poly<long>` 与 `b::poly<long>` (D268 的
+`canonical_name` 靠「声明侧前缀集合唯一」归一, 集合的原料就是书写)。
+[temp.names]/1 的 template-id 含 qualified-name, 所以语法层的如实记录是正解,
+命名空间拼写的归一交给唯一的身份编码器 —— 这正是 D268/D170 的分工。
+
+修法: `tpl_name = full_name.clone()` (不再取末段)。下游按已知类型名判定的两处改用
+`template::short_name` 取末段再比 (`coroutine_lower` 认 `coroutine_handle` 的两处),
+`short_name` 的注释同步改掉「AST 里只带短名」这句已经不成立的断言。
+
+### 普查与归因 (HEAD `2e33885` 的 worktree 逐夹具对跑)
+
+* 普查 **8 / 26**, 通过清单与首错清单**逐字不变** —— 本站没有移动任何一只 TU,
+  榜首 18 只仍停在同一句 (真因是 #69 的 `operator[]`)。这条如实记下, 不拿
+  `c2` 修好冒充「壁已过」。
+* 归因表 (`/tmp/d292/*`, 左列 = HEAD):
+
+| 夹具 | HEAD | 本站之后 |
+|---|---|---|
+| `c2.cpp` 限定 template-id 形参 + `N::fits (p.coeffs[i])` | REJECT (`'fits' not found in qualified name`) | **7 = g++** |
+| `c1.cpp` / `c3.cpp` 同上但形参写作 `N::poly2` 别名 | REJECT (`invalid use of incomplete type '__dcc_template_N_poly_long'`) | 同 HEAD (登记 #70/D294) |
+| `/tmp/d275/{p1,p2}` (叶上 cv) | dcc=2 / g++=1 | 同 HEAD (台账 #60) |
+| `/tmp/d275/p4`、`/tmp/d268/{e1,e2}`、`/tmp/d287/{m6,m8,m9,t1,t2}`、`/tmp/d290/a6` | 各自既有墙 | 同 HEAD, 一条未变差 |
+| 回归面 `/tmp/d275/{v1,v2,p3,k1,c2,c3}`、`/tmp/d278/{o1,o2}`、`/tmp/d280/{r1..r5}`、`/tmp/d284/s1`、`/tmp/d286/v1`、`/tmp/d268/{a1,a5,b1,b2,c1,c2,d1,d2,d204}`、`/tmp/d291/{b1,b2,b4,b6,b7}`、`/tmp/d290/{a1,a2,a3,a4,a5,a7}`、`/tmp/d287/{m1,m3,m4,m5,m7,m10,m11,t3}` | 逐值 | 逐值一致 |
+
+* 新单测两条: `cpp::parser::tests::d292_qualified_template_id_keeps_its_namespace_prefix`
+  (直接钉 AST 里的书写) 与
+  `cpp::native::tests::d292_qualified_template_id_parameter_type_still_drives_deduction`
+  (断言实体数: `N::fits` 的单态化恰好一枚 + 实例类恰好一枚且叫**声明身份**那名)。
+* `cargo test --release` = **2295 passed / 2 既有失败**
+  (`cpp::sema::tests::member_access_on_reference_param_drives_instantiation`、
+  `ssa_gvn::tests::gvn_reuses_prior_add`)。第一版全站跑出来是 3 失败:
+  多出的 `cpp::coroutine_lower::tests::type_erased_handle_is_reported` 是本改动的
+  **真回归** —— 那条「类型擦除句柄必须如实报错」的判定按裸名 `coroutine_handle`
+  比, 前缀一保留就再也不命中, 于是 `((void*)0).resume()` 会带着错类型往下走。
+  按上表改用 `short_name` 后恢复。

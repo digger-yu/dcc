@@ -638,9 +638,12 @@ pub struct TemplateRegistry {
 
 /// 取限定名的**末段** (`std::vector` -> `vector`); 无 `::` 时原样返回。
 ///
-/// 命名空间里的模板在 AST 里只带短名, 而使用点可能写限定名 (或反过来);
-/// 名字归一 ([`TemplateRegistry::canonical_name`]) 就是按这条短名对齐两种书写。
-fn short_name(name: &str) -> &str {
+/// D292: AST 里模板名**如实携带书写的那段命名空间前缀** (parser 不再剥), 所以
+/// 「按某个已知类型名判定」的下游必须用本函数取末段再比, 否则 `std::T` 与 `T`
+/// 两种书写只认一种。名字归一 ([`TemplateRegistry::canonical_name`]) 同样按这条
+/// 短名对齐两种书写 —— 两者职责不同: 前者是「这个类型是不是它」, 后者是
+/// 「这两个书写是不是同一个实体」。
+pub(crate) fn short_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 

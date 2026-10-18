@@ -13527,7 +13527,19 @@ impl<'a> CppParser<'a> {
                          // (此前此处与 `parse_template_id_tail` 各持一份同形循环)。
             let (args, split_close) = self.parse_template_args_until_gt(depth + 1)?;
             // M18: `T<U1, U2, ...>` 模板实例化语法 (升级为 Template 或带成员尾巴的 TplMember)
-            let tpl_name = full_name.rsplit("::").next().unwrap_or(&name).to_string();
+            // D292: **保留书写的那段限定前缀**。这里原本取 `rsplit("::").next()` =
+            // 末段裸名 (60293c3 时代留下, 那时注册表里的模板名还没有命名空间), 于是
+            // `N::poly<long>` 在 AST 里塌成 `poly<long>` —— 与同一函数里 `Class`
+            // 分支保留 `full_name` 的做法相反, 且**不可逆**: 下游算类表键
+            // (`native::class_owner_of`) 按裸名拼出 `__dcc_template_poly_long`, 而发射
+            // 出来的实例类叫 `__dcc_template_N_poly_long`, 字段查找整条断掉 ⇒ 实参
+            // 类型推不出 ⇒ 模板实参推导静默放弃 ⇒ 限定调用只剩裸模板名交给 sema
+            // (`'fits_shwi_p' not found in qualified name`, gcc/rtl.h:2420, 18 个
+            // generator TU)。命名空间拼写的**归一**是身份编码器的职责
+            // ([`TemplateRegistry::canonical_name`], D268), 不是语法层的: 语法层只许
+            // 如实记录。两个命名空间各有一枚 `poly<long>` 时, 旧的剥前缀还会把两个
+            // 实体塌成一个 (canonical_name 见到 size>1 的前缀集就不猜, 但键已被丢)。
+            let tpl_name = full_name.clone();
             // D196: `>>` 拆分时本层只吃了一半, 后面那个 `::` 属于外层模板 id
             // ([temp.names]/2) —— 不能在这里当成 `Tpl<Args>::member` 吃掉。
             ty = if matches!(&self.peek, Some(CppTok::ColonColon(_))) && !split_close {
@@ -27269,6 +27281,46 @@ export template <class T> struct B {};\n";
             matches!(stmts.last(), Some(CppStmt::OpaqueStmt(_))),
             "`sizeof (S).x` 不是合法 C++, 应继续降级而不是被静默接受: {:?}",
             stmts.last()
+        );
+    }
+
+    /// D292 [temp.names]/1 + [basic.name]/1: 类型里的 template-id **如实保留**书写的那段
+    /// 命名空间前缀。
+    ///
+    /// `parse_mangle_type` 的 template-id 分支原先取 `full_name` 的末段裸名
+    /// (60293c3 留下, 那时注册表还没有按命名空间登记模板名), 于是 `N::poly<long>`
+    /// 在 AST 里塌成 `poly<long>` —— 同一个函数里 `Class` 分支保留 `full_name`,
+    /// 两支相反。丢掉的前缀**不可逆**: 下游按裸名算类表键
+    /// (`native::class_owner_of` → `__dcc_template_poly_long`), 而发射出来的实例类
+    /// 叫 `__dcc_template_N_poly_long`, 字段查找整条断掉 ⇒ 调用实参推不出类型 ⇒
+    /// 模板实参推导静默跳过 ⇒ 交给 sema 的只剩裸模板名 ⇒
+    /// `'fits_shwi_p' not found in qualified name` (真源 `gcc/rtl.h:2420`,
+    /// generator 组件 18 只 TU)。
+    /// 命名空间拼写的归一是身份编码器的职责 ([`TemplateRegistry::canonical_name`],
+    /// D268), 语法层只许记录书写。
+    #[test]
+    fn d292_qualified_template_id_keeps_its_namespace_prefix() {
+        let src = b"namespace N { template <typename T> struct poly { T v; }; }\n\
+                    void g (N::poly<long> p);";
+        let mut p = CppParser::new(src, "t.cpp");
+        let decls = p.parse_top_level().unwrap();
+        let params: Vec<(String, MangleType)> = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::FreeFn { params, .. } => Some(params.clone()),
+                _ => None,
+            })
+            .expect("D292: `void g (N::poly<long>);` 必须解析成自由函数");
+        assert_eq!(
+            params
+                .iter()
+                .find(|(n, _)| n == "p")
+                .map(|(_, t)| t.clone()),
+            Some(MangleType::Template {
+                name: "N::poly".to_string(),
+                args: vec![MangleType::Long],
+            }),
+            "`N::poly<long>` 的命名空间前缀必须留在类型里 (实参表同样如实), 实得 {params:?}"
         );
     }
 }
