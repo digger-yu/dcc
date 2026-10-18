@@ -64,6 +64,17 @@ struct InstPoint {
     top: usize,
     /// 命名空间链: (命名空间名, 使用点在该体内的下标), 由外向内
     ns: Vec<(String, usize)>,
+    /// D307: 这条请求点是不是落在一个**函数体**里。
+    ///
+    /// 它是「请求来自体」这件事的唯一真源, 因为两条收集路 (引用收集器
+    /// [`collect_template_refs_from_body`] 与重写走查器 [`TplResolver::body`]) 都
+    /// 只在自己的体入口置这一位, 不必各自再造一个标志位。
+    ///
+    /// 为什么要分这一位: [temp.inst]/8 + D303 —— 实例的**成员体**在全部顶层声明
+    /// 之后才构建, 体里那次使用不参与「声明之前要能定尺寸」这条约束; 而体的模板
+    /// 实参可能正是包围类自己的嵌套实体 ([temp.local]/1), 于是这枚请求的实例必须
+    /// 落在包围类**之后**。顶层/签名里的请求没有这条自由度, 照旧在前。
+    from_body: bool,
 }
 
 /// 桥接入口错误
@@ -509,6 +520,9 @@ fn instantiate_templates_from_decls(
         dep_params,
         point: InstPoint::default(),
         in_class_ctx: false,
+        current_is_class: false,
+        after: Vec::new(),
+        body_derived: false,
         aliases,
         // 工作表初值: 每个顶层声明带上它的**使用点下标** (`collect_templates`
         // 的 `live` 同一坐标系: 只数非模板顶层声明, 才与 `filter_template_decls`
@@ -524,6 +538,7 @@ fn instantiate_templates_from_decls(
                     point: InstPoint {
                         top: live,
                         ns: Vec::new(),
+                        from_body: false,
                     },
                 });
                 if !is_template_like_decl(decl) {
@@ -540,7 +555,17 @@ fn instantiate_templates_from_decls(
         // M53: 处理某实例期间新发现的实例都**被它依赖** (调用方 → 被调方),
         // 记一条边, 供 emit_order 做后序拓扑 (见该函数注释).
         r.current_out = item.out_index;
+        // D307: 本项的语境决定新实例的边方向 (类的成员体在最后才构建 ⇒ 反向边)。
+        r.current_is_class = matches!(item.decl, CppDecl::Class(_));
+        // D307: `item.point.from_body` 描述的是「谁**第一次**要求了这枚实例」, 不是
+        // 这一项自己的使用点性质, 所以每一项都必须按**顶层声明**重新起算 —— 否则一枚
+        // 在别人体里被请求到的实例类, 它自己**字段类型**的布局请求也会被当成来自体,
+        // 把字段拉到它自己之后 (`invalid use of incomplete type '__dcc_template_mid_int'
+        // (字段 'm' of __dcc_template_top_int …)`, 实测 `top<int> t;` 在 `main` 体里)。
+        // 与 D288 在下面清 `in_class_ctx` 同一手法, 同一个理由。
+        item.point.from_body = false;
         r.pending.clear();
+        r.after.clear();
         // 本项自身的实例化点: 项内**任何**使用点 (调用点推导 / 嵌套实例) 都
         // 属于这一层, 命名空间链由下面两个走查器在各自递归里逐段补上。
         r.point = item.point.clone();
@@ -664,6 +689,13 @@ fn instantiate_templates_from_decls(
         r.decl(&mut item.decl);
         if let Some(i) = item.out_index {
             r.deps[i].append(&mut r.pending);
+            // D307: 反向边 —— 体里请求到的那枚实例**依赖包围类** (它的模板实参可能
+            // 正是这个类的嵌套实体 / 成员别名), 所以包围类必须先发射。
+            for j in std::mem::take(&mut r.after) {
+                if j != i && !r.deps[j].contains(&i) {
+                    r.deps[j].push(i);
+                }
+            }
             r.out[i].2 = item.decl;
         } else {
             r.rewritten.push(item.decl);
@@ -1391,6 +1423,18 @@ struct TplResolver<'a> {
     /// 而调用点只需要**声明**, 所以这一位同时触发 [`TplResolver::ensure_fn_instance`]
     /// 里的「使用点纯声明孪生体」—— 定义晚到, 名字先就位。
     in_class_ctx: bool,
+    /// D307: `current_out` 那一项是不是**类**实例。函数实例的体是第 2 遍就地构建的,
+    /// 它体里用到的类必须照旧在前 —— 反向边只属于类实例的体。
+    ///
+    /// 「请求来自体」这一半不在这里, 它是 [`InstPoint::from_body`] (两条收集路各自
+    /// 的体入口唯一置位), 于是判据只有一个真源:
+    /// [`TplResolver::class_request_from_body`]。
+    current_is_class: bool,
+    /// D307: 本轮发现的「必须落在包围类**之后**」的实例下标; 与 `pending` (在前) 反向。
+    after: Vec<usize>,
+    /// D307: 仅包住 [`TplResolver::push_out`] 的一次调用, 声明「这次产出是体里发出的
+    /// 类实例请求」, 让 push_out 把边记进 `after` 而不是 `pending`。
+    body_derived: bool,
     /// D195: 作用域级别名表 (`T` -> 目标类型), 供引用走查器穿透别名。共享一份,
     /// 每个队列项的 `RefSink` 只 `clone` 一个 `Rc`。
     aliases: std::rc::Rc<HashMap<String, MangleType>>,
@@ -1414,6 +1458,18 @@ enum AliasStatus {
 }
 
 impl<'a> TplResolver<'a> {
+    /// D307: 本次类实例请求是不是从「某枚**类实例**的成员体」里发出来的。
+    ///
+    /// 三个条件缺一即回到旧路径:
+    /// - `point.from_body`: 只有在走查函数体时才可能成立 (两位收集端各自在体入口置);
+    /// - `current_is_class`: 包围者必须是**类**实例 —— 自由函数/函数模板实例的体
+    ///   是第 2 遍就地构建的, 它用到的类照旧要排在这个函数之前 (D246 那条边);
+    /// - `current_out.is_some()`: 反向边需要一个明确的「包围者」终点, 顶层请求
+    ///   (`current_out == None`) 没有包围者, 只能记 cap。
+    fn class_request_from_body(&self) -> bool {
+        self.point.from_body && self.current_is_class && self.current_out.is_some()
+    }
+
     /// 把一个新的实例化声明收进 `out`, 并登记“当前正在处理的实例 依赖 它”这条边.
     ///
     /// M53: 出队一项 (某个已产出的实例) 时, 它体内又发现了新实例 —— 那都是它的
@@ -1422,7 +1478,13 @@ impl<'a> TplResolver<'a> {
     fn push_out(&mut self, point: InstPoint, decl: CppDecl) -> usize {
         let idx = self.out.len();
         if self.current_out.is_some_and(|cur| cur != idx) {
-            self.pending.push(idx);
+            // D307: `body_derived` 只包住类实例那一条产出路 —— 体的构建在最后,
+            // 而体的实参可能叫得出包围类的嵌套实体, 所以这枚实例要落在包围类**之后**。
+            if self.body_derived {
+                self.after.push(idx);
+            } else {
+                self.pending.push(idx);
+            }
         }
         // D247: **首次请求点同时是落位上界**。`point.top` 是
         // `max(模板定义锚点, 使用点)` —— 一条下界; 而它作为「谁第一个要求这枚实例」
@@ -1437,7 +1499,14 @@ impl<'a> TplResolver<'a> {
         // 消费者**之后** 1 格, generator 24/34 TU 的榜首错误就是这么来的)。
         // 上界沿依赖边下传 (`finalize_out` 的 D244 那段), 所以被依赖者一起提前,
         // 「依赖者不早于被依赖者」不会被这条 cap 破坏。
-        self.caps.push((idx, point.top));
+        //
+        // D307: 体里发出的请求**不记 cap**。cap 说的是「消费者在它自己那一格就要
+        // 能用」, 而成员体的构建排在全部顶层声明之后 ([temp.inst]/8 + D303 的 drain),
+        // 这个前提不成立; 记了反而把这枚实例按回包围类之前 —— 正是本条反向边要消除
+        // 的方向 (它的下界改由 `after` 那条反向依赖边给出)。
+        if !self.body_derived {
+            self.caps.push((idx, point.top));
+        }
         self.out.push((point.top, point, decl));
         self.deps.push(Vec::new());
         idx
@@ -1717,6 +1786,7 @@ impl<'a> TplResolver<'a> {
             InstPoint {
                 top: def_anchor,
                 ns: Vec::new(),
+                from_body: self.point.from_body,
             }
         }
     }
@@ -1760,6 +1830,7 @@ impl<'a> TplResolver<'a> {
             InstPoint {
                 top: def_anchor,
                 ns: Vec::new(),
+                from_body: raised.from_body,
             }
         }
     }
@@ -1829,6 +1900,17 @@ impl<'a> TplResolver<'a> {
                         self.point.top
                     );
                 }
+                // D307: 请求来自类实例的成员体时, 连「落位上界」都不记 —— cap 说的是
+                // 「消费者在它自己那一格就要能用」, 而体的构建排在全部顶层声明之后,
+                // 记了反而把被用者拉到包围类之前 (正是本站那条反向边要消除的方向)。
+                if self.class_request_from_body() {
+                    if let Some(cur) = self.current_out {
+                        if idx != cur && !self.after.contains(&idx) {
+                            self.after.push(idx);
+                        }
+                    }
+                    return;
+                }
                 self.caps.push((idx, self.point.top));
                 // D246: 消费者自己也是实例化产物 (函数模板实例的体里用到了那枚类) 时,
                 // cap 只压得动**锚点**, 压不动同锚点桶内的先后 —— 那一层由 `deps` +
@@ -1868,7 +1950,10 @@ impl<'a> TplResolver<'a> {
                 self.reg.register_instance_member_templates(&name, c);
             }
             let point = self.inst_point(anchor);
+            // D307: 请求来自类实例的成员体 ⇒ 走反向边 (包围类在前)。
+            self.body_derived = self.class_request_from_body();
             let out_idx = self.push_out(point.clone(), inst.clone());
+            self.body_derived = false;
             self.queue.push_back(QueueItem {
                 decl: inst,
                 out_index: Some(out_idx),
@@ -2912,11 +2997,16 @@ impl<'a> TplResolver<'a> {
     }
 
     fn body(&mut self, b: &mut CppBody) {
+        // D307: 这座漏斗是重写走查器一侧「请求来自函数体」的唯一置位点 —— 与收集端的
+        // `collect_template_refs_from_body` 同法, 共同写 `InstPoint::from_body` 这
+        // 一位 (反向落位边的判据, 见该字段注释)。
+        let prev_body = std::mem::replace(&mut self.point.from_body, true);
         self.env.push_scope();
         for s in b.stmts.iter_mut() {
             self.stmt(s);
         }
         self.env.pop_scope();
+        self.point.from_body = prev_body;
     }
 
     fn stmt(&mut self, s: &mut CppStmt) {
@@ -4270,9 +4360,14 @@ fn collect_template_refs_from_body(
     done: &HashSet<String>,
     out: &mut RefSink,
 ) {
+    // D307: 体的入口就是「这条请求来自体」这件事在收集端的唯一置位点 ——
+    // `push_ref` 原样带上 `out.point`, 所以每条体里产出的引用自带这个标记,
+    // 不需要在外面再猜一次 (见 [`InstPoint::from_body`])。
+    let prev_body = std::mem::replace(&mut out.point.from_body, true);
     for stmt in &body.stmts {
         collect_template_refs_from_stmt(stmt, done, out);
     }
+    out.point.from_body = prev_body;
 }
 
 /// 从语句中收集模板类型引用
@@ -5649,6 +5744,7 @@ fn merge_instantiated(
                 InstPoint {
                     top: *local,
                     ns: pt.ns[1..].to_vec(),
+                    from_body: pt.from_body,
                 },
             )),
             _ => None,
@@ -12660,6 +12756,88 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
         assert!(
             !names.iter().any(|n| n.contains("never")),
             "同类的未使用成员体仍不该被碰, 实得: {names:?}"
+        );
+    }
+
+    /// D307 [temp.local]/1 + [temp.inst]/8: **类实例的成员体**里请求到的另一枚类实例,
+    /// 若它的模板实参正是包围类自己的嵌套实体, 它必须落在包围类**之后**。
+    ///
+    /// 复现 `/tmp/d307/d307a.cpp` (即 `/tmp/d305/w3.cpp` 加一个 `main`)。判据不是
+    /// 「编得过」而是**终序**: 成员体的构建排在全部顶层声明之后 ([temp.inst]/8 +
+    /// D303 的 drain), 所以这条请求没有「必须在前」的自由度; 而 `holder<Inner>` 的
+    /// 定义要求 `Inner` 完整, `Inner` 又是 `box<int>` 的嵌套类 —— 把 holder 排前面
+    /// 就撞 `invalid use of incomplete type '__dcc_template_box_int_Inner'`。
+    #[test]
+    fn d307_instance_class_requested_from_a_member_body_lands_after_its_owner() {
+        const SRC: &str = "template<typename T> struct holder { T x; };\n\
+             template<typename T> struct box { struct Inner { int v; }; int f(); };\n\
+             template<typename T> int box<T>::f() { holder<Inner> h; h.x.v = 5; return h.x.v; }\n\
+             int use(box<int>& b) { return b.f(); }\n";
+        let labels = d288_emitted_top_level_labels_of_src(SRC)
+            .expect("D307: 成员体里以包围类嵌套类为实参的请求要能降低");
+        let owner = labels
+            .iter()
+            .position(|l| l == "struct:__dcc_template_box_int")
+            .expect("包围类必须在终序里");
+        let requested = labels
+            .iter()
+            .position(|l| l.starts_with("struct:__dcc_template_holder_"))
+            .expect("holder 实例必须真的发射");
+        assert!(
+            requested > owner,
+            "体里请求的 holder 必须排在包围类**之后** (实参是它的嵌套类), 终序: {labels:?}"
+        );
+    }
+
+    /// 反护栏 (爆炸半径界定): 后移只属于**体**。同一枚包围类, 它的**字段类型**是布局
+    /// 使用点 (`top<int>` 的 `mid<T> m`), 被请求者必须照旧留在包围类**之前**,
+    /// 否则 `sizeof` 无从算起。这一条钉住「`from_body` 按项归零」这一步 ——
+    /// 队列项自己的 `point.from_body` 说的是「谁第一次要求了这枚实例」, 不是这一项
+    /// 的使用点性质; 忘了归零就会把字段类型也拉到它自己之后。
+    #[test]
+    fn d307_class_layout_use_point_still_lands_before_its_consumer() {
+        const SRC: &str = "template<typename T> struct leaf { T v; };\n\
+             template<typename T> struct mid { leaf<T> a; int n; };\n\
+             template<typename T> struct top { mid<T> m; };\n\
+             int make() { top<int> t; t.m.a.v = 7; t.m.n = 3; return t.m.a.v + t.m.n; }\n";
+        let labels = d288_emitted_top_level_labels_of_src(SRC)
+            .expect("D307: 字段类型的布局请求照旧要能降低");
+        let mid = labels
+            .iter()
+            .position(|l| l == "struct:__dcc_template_mid_int")
+            .expect("mid 实例必须真的发射");
+        let consumer = labels
+            .iter()
+            .position(|l| l == "struct:__dcc_template_top_int")
+            .expect("top 实例必须真的发射");
+        assert!(
+            mid < consumer,
+            "字段 `mid<T> m` 是布局使用点 ⇒ mid 必须在 top**之前**, 终序: {labels:?}"
+        );
+    }
+
+    /// 反护栏 (另一半方向): **函数**模板实例的体在第 2 遍就地构建, 它体里用到的类
+    /// 必须先完整 (D246 那条边)。这条与上一条合起来把 `from_body` 的反向作用域
+    /// 夹在「类实例的成员体」这一格里, 不多不少。
+    #[test]
+    fn d307_function_instance_body_still_completes_through_classes_before_it() {
+        const SRC: &str = "template<typename T> struct payload { T* self; int twice() const { return self->tag * 2; } };\n\
+             struct host { int tag; };\n\
+             template<typename T> int drive(T* p) { payload<T> q; q.self = p; return q.twice(); }\n\
+             int make(host* h) { return drive(h); }\n";
+        let labels = d288_emitted_top_level_labels_of_src(SRC)
+            .expect("D307: 函数模板实例体里的类请求照旧要能降低");
+        let payload = labels
+            .iter()
+            .position(|l| l.starts_with("struct:__dcc_template_payload_"))
+            .expect("payload 实例必须真的发射");
+        let caller = labels
+            .iter()
+            .position(|l| l.starts_with("fn:__dcc_tplfn_") && l.contains("drive"))
+            .expect("drive 的单态化实体必须真的发射");
+        assert!(
+            payload < caller,
+            "函数实例的体就地构建 ⇒ 它用到的类必须在它**之前**, 终序: {labels:?}"
         );
     }
 }
