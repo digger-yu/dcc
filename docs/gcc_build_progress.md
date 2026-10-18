@@ -3203,3 +3203,51 @@ d279-blind name=as_a targs=[p_rtx_insn] 推不出类型的实参=
 修它的正确形状是把这一形下推到 sema 的 `Call` 臂: 先构实参、再按实参类型在类作用域的
 候选里做可行性决议 (可复用 D279 的 `call_arg_compatible` 与既有
 `rank_candidate_params` / `pick_best_candidate`), 定不下来就如实报歧义。
+
+## D286 类作用域静态成员重载集: 决议挪到实参已经建好的那一格
+
+**榜首**: `identifier '__dcc_template_is_a_helper_p_rtx_jump_table_data' is not a value`。
+形状实测在 `gcc/rtl.h:963` 与 `:971` —— 同一枚 `is_a_helper <rtx_jump_table_data *>` 有
+**两条** `test` 的类外特化 (`test (rtx)` 与 `test (rtx_insn *)`), 于是
+`static_member_of_class_scope` 看到候选数 > 1 ⇒ `Unknown` ⇒ 落回「不是值」。
+
+这一格 D270 是**故意**留白并钉了契约的 (`d270_overloaded_static_member_through_template_id_refuses_to_guess`,
+理由写在案: 被调表达式位置上没有实参类型, 而 `refine_free_function_overload` 对 Method
+符号原样返回, 于是「取第一个」= 静默调错实现)。本站不是把那条守卫放宽, 而是把决议
+**挪到有实参的那一格**: `Call` 臂里实参在 `build_expr(callee)` 之后、ADL 回落之前就已经
+全部建好 ([basic.lookup.argdep] 那段注释说的正是这件事: 类型只有建过节点才有)。
+
+**实现** (`sema.rs`):
+- `static_member_overload_from_args(callee, hir_args)`: 认两形书写
+  (`Member(Ident(实例名), m)` 与 `TplStaticAccess{…, m}`), 候选来自唯一真源
+  `lookup_in_class`, 决议复用 `pick_best_candidate` —— **与 ADL 那一支同一个决议器**,
+  不新开第二条重载机器;
+- 只在「被调表达式解析**已经失败**」那一支里接, 且要求类作用域里**至少两枚静态 Method**
+  候选: 单候选仍归 D270, 非静态成员与静态数据成员各自的如实诊断/落回路径**不开门**
+  (那两条是 D270 分别钉过的红线: 无对象调用、以及没有存储实体的 `Global` 读数);
+- 决议不出来 (0 枚可行 / 平局) 返回 `None` → 原样报既有诊断。**绝不** `unwrap_or(第一个)`
+  (ADL 那一支的 `unwrap_or` 是它自己的历史选择, 本站不继承)。
+
+**契约变更 (诚实记录, 不是删守卫)**: 上面那条 D270 用例改写成
+`d286_overloaded_static_member_through_template_id_resolves_by_arguments` —— 同一个源,
+期望从「如实失败」换成「编得动 **且** 两个调用点各绑各的符号」(`tr<int*>::f(&x)` 与
+`tr<int*>::f(5)` 的被调目标必须是两枚不同实体)。只断言「编得过」区分不了「决议正确」与
+「固定取第一条」, 所以断言的是符号不同 + 值不同 (`*p` 给 4, `v+100` 给 105)。
+
+**实测** (release 二进制):
+- `/tmp/d286/v1.cpp` (上面那个源的可执行版): **7 = g++**;
+- `/tmp/d280/r5.cpp` (真源形状: 同一枚特化两条 `test`, 四个调用点要求
+  `test(rtx)`/`test(rtx_insn)` 各自成立且不成立的那两支必须给 false): **7 = g++**;
+- 回归面: `/tmp/d280/{r1,r2,r3,r4}` 全 7, `/tmp/d269/f1` 7, `/tmp/d275/{v1,v2,p3,k1}`
+  1/1/1/16, `/tmp/d278/{o1,o2}` 7/7, `/tmp/d284/s1` 7; `/tmp/d268/e1.cpp` 仍如实被拒;
+  另两条 D270 红线守卫 (`non_static_…_stays_error`、`static_data_member_…_refuses_without_storage`)
+  实测仍 ok;
+- `cargo test --release` = 2289 passed / 2 既有失败。
+- **`genattr.cc` 的整族 is-a.h 墙消失**: 首错变成 `undeclared identifier: maybe_ne`
+  (`gcc/poly-tree.h`/`wide-int.h` 的 `maybe_ne` 那一族, 与普查里 `generic-match-head`
+  原先那条 `no matching function for call to 'maybe_ne(t_poly_int_n1_ushort, ushort)'`
+  同一名字 —— 现在两条形态都要看: 声明找不到 vs 候选全被剔)。
+
+**#44 收口情况**: 类外成员模板定义并回宿主类作用域 (D281)、实例自己的成员模板实例化
+(D282)、类作用域静态成员重载集决议 (D286) 三块都落了。台账 #44 剩下的已知形状:
+成员**类模板** (实例里的嵌套模板类) 与「静态数据成员的类外存储」(D270 那一站的姊妹)。

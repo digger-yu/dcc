@@ -1976,6 +1976,63 @@ impl Sema {
         )
     }
 
+    /// D286 [over.match.funcs]/1 + [class.member.lookup]/1: 被调表达式**解析失败**那一支
+    /// 里, 认「限定名指着类作用域里一个静态成员函数的重载集」这一形, 用已经建好的实参
+    /// 节点做一次真正的可行性决议。
+    ///
+    /// 为什么必须站在「实参已建好」的位置上: 被调表达式本身看不到实参类型, D270 因此在
+    /// 那一格明写「不许猜」。真源形状确实要这一位: `gcc/rtl.h:963` 与 `:971` 给同一枚
+    /// `is_a_helper <rtx_jump_table_data *>::test` 提供了 `test (rtx)` 与
+    /// `test (rtx_insn *)` 两条类外特化, 任选其一就是静默调错实现。
+    ///
+    /// 判据全部复用既有真源 (`lookup_in_class` 求候选、`pick_best_candidate` 做决议,
+    /// 与 ADL 那一支同一个决议器)。选不出 (0 枚可行 / 平局) 返回 None, 由调用方原样报出
+    /// 既有诊断 —— 不新增「猜一个」的路径, 也绝不重复建实参节点 (双份临时量析构)。
+    fn static_member_overload_from_args(
+        &mut self,
+        callee: &CppExpr,
+        hir_args: &[HirExprId],
+    ) -> Option<HirExprId> {
+        let (cls, member) = match callee {
+            CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
+                (self.class_symbol_of_qualifier(obj)?, m.clone())
+            },
+            CppExpr::TplStaticAccess {
+                name,
+                args,
+                member,
+            } => {
+                let cls = *self.template_instance_class_symbols(name, args).first()?;
+                (cls, member.clone())
+            },
+            _ => return None,
+        };
+        let (syms, ambiguous) = self.lookup_in_class(ClassId::from(cls), &member);
+        if ambiguous || syms.len() < 2 {
+            return None;
+        }
+        // 只放行「静态成员函数重载集」。单候选那一形归 D270 的
+        // `static_member_of_class_scope`; 非静态成员与静态数据成员仍由它各自的
+        // 如实诊断/落回路径负责, 这里不替它们开门 (那两条各自的红线见其注释)。
+        let cands: Vec<SymbolId> = syms
+            .into_iter()
+            .filter(|s| {
+                self.get_symbol(*s)
+                    .map(|i| matches!(i.kind, CxxSymbolKind::Method) && i.is_static)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if cands.len() < 2 {
+            return None;
+        }
+        let arg_tys = self.arg_type_list(hir_args);
+        let arg_lv = self.arg_is_lvalue_list(hir_args);
+        let chosen = self.pick_best_candidate(&cands, &arg_tys, &arg_lv)?;
+        let ty = self.get_symbol(chosen)?.ty.clone();
+        // 静态成员函数无 `this` ([class.static.mdecl]/1) ⇒ `Global(sym)`, 与 D270 同一形状。
+        Some(self.add_expr(HirExprKind::Global(chosen), ty))
+    }
+
     /// 一个符号是否是**编译期整数常量**: 枚举量或类内 static const/constexpr 成员。
     ///
     /// 两者走同一张「常量表」口径: 限定名 `Cls::value`、基类链上溯、裸名三者
@@ -6328,10 +6385,19 @@ impl Sema {
                 let callee_id = match callee_attempt {
                     Ok(id) => id,
                     Err(e) => {
-                        return match self.adl_call_from_built_args(callee, hir_args) {
-                            Some(res) => res,
-                            None => Err(e),
-                        };
+                        // D286: 实参此刻已经建好 —— 这正是 D270 在被调表达式位置上
+                        // 缺的那块信息。类作用域的静态成员**重载集**在这里做真正的
+                        // 可行性决议 (判据与不猜的理由见该函数)。选中就用它当被调节点,
+                        // 选不出仍走下面的 ADL 回落并原样报出 `e`。
+                        if let Some(id) = self.static_member_overload_from_args(callee, &hir_args)
+                        {
+                            id
+                        } else {
+                            return match self.adl_call_from_built_args(callee, hir_args) {
+                                Some(res) => res,
+                                None => Err(e),
+                            };
+                        }
                     },
                 };
                 let callee_ty = self.hir.exprs[callee_id.0].ty.clone();
@@ -7198,10 +7264,13 @@ impl Sema {
                             // **哪一个**被构建的声明里失败的 (依赖名未代入 vs 作用域
                             // 真的没有这个名字, 两种修法完全不同)。
                             eprintln!(
-                                "[sema-trace] QUALFAIL path=[{}] name={} idx={}",
+                                "[sema-trace] QUALFAIL path=[{}] name={} idx={} in={}",
                                 path.join("::"),
                                 name,
-                                idx
+                                idx,
+                                self.current_fn_sym
+                                    .and_then(|s| self.get_symbol(s).map(|x| x.name.clone()))
+                                    .unwrap_or_else(|| "<global>".to_string())
                             );
                         }
                         return Err(format!("'{}' not found in qualified name", part));
@@ -18883,25 +18952,36 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
         );
     }
 
-    /// D270 的红线守卫 #1: 类作用域里同名候选**不止一个** (重载集) 时**绝不挑一个**。
-    /// 本臂站在被调表达式的位置上, 拿不到实参类型, 做不了 [over.match.funcs]; 而下游
-    /// `Call` 臂的 `refine_free_function_overload` 只认 `kind == Function`, 对 Method
-    /// 符号原样返回 —— 于是「取第一个候选」= 静默调错函数 (两支函数体不同 ⇒ 静默错值,
-    /// 本项目红线)。因此这里必须原样落回既有路径并**如实失败** (g++ 能编过, dcc 不能,
-    /// 那是已知缺口 #23/#57 系的另一站, 不是本站可以含糊过去的含糊)。
+    /// D270 的红线守卫 #1 的**兑现** (D286): 类作用域里同名候选不止一个 (重载集) 时
+    /// 过去**绝不挑一个** —— 被调表达式位置拿不到实参类型, 而 `refine_free_function_overload`
+    /// 对 Method 符号原样返回, 于是「取第一个候选」= 静默调错函数。当时钉的是「如实失败」。
+    ///
+    /// D286 把这一格接到它该在的位置: `Call` 臂里实参**已经建好**, 类作用域候选 +
+    /// `pick_best_candidate` (与 ADL 那一支同一个决议器) 做真正的 [over.match.funcs]/1
+    /// 决议; 决议不出来 (0 枚可行 / 平局) 仍原样报既有诊断, 不新增猜一条路径。
+    /// 因此本用例断言的是**两个调用点各绑各的符号** —— 只断言「编得过」不足以区分
+    /// 「决议正确」与「固定取第一条」。
     #[test]
-    fn d270_overloaded_static_member_through_template_id_refuses_to_guess() {
+    fn d286_overloaded_static_member_through_template_id_resolves_by_arguments() {
         let src = "\
             template <typename T> struct tr;\n\
             template <> struct tr<int *> { static int f (int *p); static int f (int v); };\n\
             inline int tr<int *>::f (int *p) { return *p; }\n\
             inline int tr<int *>::f (int v) { return v + 100; }\n\
-            int main () { int x = 4; return tr<int *>::f (&x) ? 7 : 3; }\n";
-        let err = native_fn_names_of_src(src)
-            .expect_err("重载集里没有实参类型可决议, 必须失败而不是猜一个候选");
+            int main () { int x = 4; return (tr<int *>::f (&x) == 4\n\
+                && tr<int *>::f (5) == 105) ? 7 : 3; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("D286: 重载集按实参类型决议后, 这条合法调用必须编得动 (g++ 同值 7)");
+        let callees = native_call_callees_of_src(src)
+            .expect("D286: 两个调用点都要接到类作用域里的那两枚实体");
+        let f_cands: Vec<&String> = callees.iter().filter(|c| c.contains("_f_")).collect();
         assert!(
-            err.contains("tpl static access"),
-            "落回了本改动之外的诊断形状 (期望保留既有 `undeclared tpl static access`), 实得: {err}"
+            f_cands.len() >= 2,
+            "两个调用点应当各自绑到一枚候选, 实得: {callees:?} (产物 {names:?})"
+        );
+        assert!(
+            f_cands.windows(2).all(|w| w[0] != w[1]),
+            "两枚候选必须是**不同**的符号, 实得: {f_cands:?}"
         );
     }
 
