@@ -2858,3 +2858,39 @@ D270 一站的教训, 记下来免得再被误判成回归:
 const 记在 `to_cv`)。下站第一件事: 打印 `written_spec_args("is_a_helper", "const gassign *")`
 的 `type_key`, 与实例类登记名 `__dcc_template_is_a_helper_p_rtx_insn_list` 一侧的 key 对齐,
 差在哪一格补哪一格 (D170/D268 的同一口径: 两侧必须同一真源, 不许再写第二份编码器)。
+
+## D275 未落地 (已回滚), 但挖出一条**静默错值**级缺陷: 模板实参身份丢掉了所指类型的 cv 限定
+
+**动手动机**: #57 的 18 只 TU 全部停在 `unknown class 'is_a_helper<const …>'`, 而上一站的
+只读诊断给出 `written_spec_args("is_a_helper", "const base_t *") -> None`。查下去发现:
+文本通道的 `PatternArg` 只有 `Concrete(文本) / Ptr / Ref / Spec / Const`, **没有 cv 位**,
+所以带 cv 的书写实参一律编不出来。
+
+**改法** (存档 `/tmp/d275_written_arg_encoder.patch`): 把「身份编码」从模式匹配通道里摘出来,
+`written_spec_args` 的具体实参一律交回**使用点同一个编码器** (token 流上的
+`parse_mangle_type`, 新增 `parser::parse_written_type_text`), 依赖实参改由真源
+`type_mentions_name` 判定。效果实测: `f1`/`c3` 越过 `unknown class`, **`genattr.cc` 首次
+离开这 18 只 TU 共同的那堵墙** (变成 `'T' not found in qualified name`), 套件 986/1 不变,
+两条 D204 契约仍 ok。
+
+**但这条路本身是错的, 所以我把它退回了** —— 因为 `ref=Some("is_a_helper<p_base_t>")`:
+cv 在编码里**整个消失**, `is_a_helper<const base_t *>` 被算成与 `is_a_helper<base_t *>`
+同一个键。也就是说改动把一个**响亮失败**换成了**静默绑到另一个实体**。
+
+**顺带查出真缺陷 (HEAD 61b4394 实测, 与本次改动无关)**: cv 丢失不是写入侧独有的,
+使用点侧同样丢。两条证据:
+1. `template <typename T> struct W { T v; };` 同时用 `W<base_t *>` 与 `W<const base_t *>`
+   ⇒ `DCC_TPL_DEBUG` 只发**一枚** `__dcc_template_W_p_base_t` ([/tmp/d275/k1.cpp])。
+2. 取值层面 (决定性): `template <> struct tr<const int *> { static const int v = 2; };`
+   与主模板 `v = 1` 并存时, `tr<int *>::v` **dcc 给 2, g++ 给 1**; 反过来只特化
+   `tr<int *>` 时 `tr<const int *>::v` 同样 **dcc 2 / g++ 1**
+   ([/tmp/d275/v1.cpp], [/tmp/d275/v2.cpp]) —— 即「为一个特化写的实现被静默套到另一个类型上」。
+
+**定性**: 这不是「编不过」, 是 [temp.spec]/4 + [diff.typedef]/类型身份层面的**静默错值**:
+两个不同的 C++ 类型得到一个实体、一份布局、一组成员。GCC 里 `const T *` 形式的实参极多
+(`is_a_helper<const T *>` 偏特化、`int_traits<const …>` 等), 因此这条必须在 #57 之前修,
+否则 #57 修完也是错值。修法方向 (下一站): 令类型身份包含 cv —— `MangleType::Pointer.to_cv`
+已存在, 但 `type_key` 与实例命名没有把「所指类型的 cv」编进去; 需要
+(1) 定出 cv 在 key/实例名里的唯一编码口径, (2) 一次性改真源 (不使用第二份编码器),
+(3) 用 v1/v2/k1 + 布局 sizeof/offset 对拍 (g++ 为 oracle) 作为验收, (4) 复核既有全部实例
+命名变化后的跨 TU 符号一致性 (台账 #17 那条未验项)。
