@@ -11514,13 +11514,28 @@ impl<'a> CppParser<'a> {
             );
             // consume_inst=false: 实例名归下面的声明符循环管。
             let (def, tag, _inst) = self.parse_aggr_decl_impl(is_u, false, None)?;
-            if !matches!(
-                &self.peek,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Ident | TokKind::Star,
-                    ..
-                }))
-            ) {
+            // D306: 「定义后面直接 `;`」时 init-declarator-list 恒为空 ([dcl.sec]/1:
+            // decl-specifier-seq 后面的声明符列表是**可选**的), 而 `parse_aggr_decl_impl`
+            // 已经把那个 `;` 吞掉了 —— 于是「下一个 token 是 Ident」不再是「本条声明还有
+            // 声明符」的证据: 它是**下一条成员声明**的开头。类内
+            // ```cpp
+            // struct entry { K key; V val; };
+            // entry e;                 // ← `entry` 被当成上面那条的声明符名
+            // ```
+            // (`gcc/hash-map.h:42-47` 的 `hash_entry`、`gcc/vec.h` 的 `vec_iterator` 一族)
+            // 因此把 `entry` 登记成字段名、把 `e` 留给成员容错, 实例体里既没有字段 `e`
+            // 也查不到完整类型 —— 交叉夹具 d115 的 `invalid use of incomplete type 'entry'`。
+            // 块作用域那一叉早就按这面真源旗判 (D261/D263, 见 `parse_body` 的
+            // `aggr_def_terminated_by_semi` 读点), 类作用域此前漏读, 不是另立判据。
+            if self.aggr_def_terminated_by_semi
+                || !matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::Ident | TokKind::Star,
+                        ..
+                    }))
+                )
+            {
                 // 纯定义 `struct T {…};` —— 没有声明符, 只发类。
                 return Ok(vec![def]);
             }
@@ -25105,6 +25120,97 @@ mod tests {
             })
             .collect();
         assert_eq!(nested, vec!["nested", "pair"], "内联聚合定义没进类体: {:?}", class.members);
+    }
+
+    /// D306 [dcl.sec]/1: 内联聚合定义后面**直接 `;`** 时 init-declarator-list 恒为空,
+    /// 而 `parse_aggr_decl_impl` 已经吞掉那个 `;` —— 类体支的旧判据「下一个 token 是
+    /// Ident 就是有声明符」于是把**下一条成员声明的开头**当成本条声明的声明符:
+    /// ```cpp
+    /// struct outer {
+    ///   struct entry { int key; int val; };
+    ///   entry e;                 // ← `entry` 被登记成字段名, `e` 掉进成员容错
+    /// };
+    /// ```
+    /// GCC `gcc/hash-map.h:42-47` 的 `hash_entry` / `gcc/vec.h` 的 `vec_iterator` 都是
+    /// 这一形, 交叉夹具 d115 的 `invalid use of incomplete type 'entry'` 真身在此 ——
+    /// 不是实例化改名不足 (那是此前的判断), 而是**类体压根没有那个字段**。
+    /// 块作用域那一叉早就读真源旗 `aggr_def_terminated_by_semi` (D261/D263), 本站把
+    /// 同一条判据补到类作用域, 不另立第二套形状猜测。
+    #[test]
+    fn d306_class_scope_definition_only_aggregate_does_not_eat_next_declaration() {
+        let src = b"struct outer {\n\
+                    struct entry { int key; int val; };\n\
+                    entry e;\n\
+                    int tail;\n\
+                    };";
+        let mut p = CppParser::new(src, "test.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let class = decls
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::Class(c) if c.name == "outer" => Some(c),
+                _ => None,
+            })
+            .expect("class outer");
+        assert!(
+            !class.members.iter().any(|m| matches!(m, CppDecl::Opaque(_))),
+            "被吞掉的 `e;` 落进了成员容错: {:?}",
+            class.members
+        );
+        let fields: Vec<(String, String)> = class
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                CppDecl::MemberVar { ty, name, .. } => Some((name.clone(), format!("{:?}", ty))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields.len(),
+            2,
+            "字段应当是 `e` 与 `tail`: {:?}",
+            fields
+        );
+        assert!(
+            fields.iter().any(|(n, t)| n == "e" && t.contains("entry")),
+            "字段 `e` 缺失或其类型没指向嵌套类: {:?}",
+            fields
+        );
+        assert!(
+            !fields.iter().any(|(n, _)| n == "entry"),
+            "嵌套类名 `entry` 被当成字段名吞掉了: {:?}",
+            fields
+        );
+        assert!(
+            class
+                .members
+                .iter()
+                .any(|m| matches!(m, CppDecl::Class(c) if c.name == "entry")),
+            "嵌套类定义本身必须在类体里: {:?}",
+            class.members
+        );
+
+        // 反护栏: 「定义后面紧跟声明符」那一形 (D234 的支路) 不许被本站收紧掉 ——
+        // 收紧成「一律只发类」会让 `size[4]` / 逗号续列重新降级成 Opaque。
+        let src2 = b"struct outer2 { struct inner { int a; } first, second; };";
+        let mut p2 = CppParser::new(src2, "test.cpp");
+        let d2 = p2.parse_top_level().expect("parse");
+        let c2 = d2
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::Class(c) if c.name == "outer2" => Some(c),
+                _ => None,
+            })
+            .expect("class outer2");
+        let names: Vec<String> = c2
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                CppDecl::MemberVar { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["first", "second"], "声明符列表被误收: {:?}", names);
     }
 
     /// D234 的全局位: 同一形态在 namespace 作用域 (`struct i {…} gv[4], gs;`) 过去

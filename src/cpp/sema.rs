@@ -12465,8 +12465,23 @@ impl Sema {
                 };
                 // 非静态数据成员占据对象存储, 要求完整类型 (指针/引用字段
                 // 天然放行); 静态成员是另一 TU 的定义, 允许不完整。
+                //
+                // D199 的口径: 这条硬错只带类型名, 而合成实例里「字段类型名」与
+                // 「嵌套类成员名」**应当**是同一个平名 (`__dcc_template_<…>_entry`) ——
+                // 两者不一致时 (实例的嵌套类改了名、字段还留着源短名) 只报类型名就
+                // 分不出是「改名不足」还是「登记顺序在后」。把所属类 + 字段 + 原始
+                // `MangleType` 一起点名, 一处错误就能自证是哪一半没跟上。
                 if !*is_static {
-                    self.require_complete_type(&field_ty)?;
+                    if let Err(e) = self.require_complete_type(&field_ty) {
+                        let owner = self
+                            .get_symbol(class_id.as_symbol())
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "{e} (字段 '{}' of {} 的声明类型 {:?})",
+                            name, owner, ty
+                        ));
+                    }
                 }
                 let field_sym =
                     self.add_symbol(name.clone(), CxxSymbolKind::Field, field_ty, access);
