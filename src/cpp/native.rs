@@ -813,6 +813,17 @@ struct TplEnv {
     ///   - `seed` 不走查未实例化模板体, 故只有类模板**本体**及其嵌套类经
     ///     [`index_class_typedefs_only`] 进表 (偏特/全特类体只在实例化后经 `index_class` 补)。
     class_typedefs: HashMap<String, HashMap<String, Option<MangleType>>>,
+    /// D285 [dcl.typedef]/1: TU/命名空间作用域的 `typedef 目标 别名;` → 目标类型。
+    ///
+    /// 为什么单开一张表 (与上面的 `class_typedefs` 不同源不同键): 那些表全部按**书写名**
+    /// 建键, 而 typedef 名与目标类型是同一个类型、两个拼法。GCC `gcc/rtl.h` 的
+    /// `typedef struct rtx_def * rtx;` 让形参 `rtx ref` 的类型登记成 `Class("rtx")`,
+    /// 于是 `ref->u.fld[N].rt_rtx` 在 `class_fields` 里没有 `rtx` 这个键 —— 整条链推不出
+    /// 类型。实测后果不是「报不出来」而是**静默选错重载**: D279 的形参可行性筛在推不出
+    /// 类型的位置不否决, 于是 `as_a <rtx> (ref->u.fld[0].rt_rtx)` 选中
+    /// `machmode.h` 的 `as_a (machine_mode)`, 返回值变成空指针
+    /// (`/tmp/d284/s1.cpp`: g++ 7 / dcc 5)。
+    typedefs: HashMap<String, MangleType>,
     /// D114 (CodeReview M1 返工): 本 TU 内**全部成员别名短名**的并集 (不分属哪个类)。
     ///
     /// 为何需要它: [`TplResolver::member_alias_status`] 对**裸名**只能沿「当前类作用域链」
@@ -1098,6 +1109,7 @@ impl TplEnv {
             fn_ret: HashMap::new(),
             class_fields: HashMap::new(),
             class_typedefs: HashMap::new(),
+            typedefs: HashMap::new(),
             alias_names: HashSet::new(),
             class_mfns: HashMap::new(),
             class_member_names: HashMap::new(),
@@ -1126,6 +1138,10 @@ impl TplEnv {
             },
             CppDecl::Class(c) => {
                 index_class(self, c);
+            },
+            // D285: 别名目标必须进表 (判据与实测后果见 `TplEnv::typedefs`)。
+            CppDecl::Typedef { name, target } => {
+                self.typedefs.insert(name.clone(), target.clone());
             },
             // D114: **类模板**的嵌套类同样得登记成员别名。`seed` 原先只走顶层
             // `Class`/`Namespace`, 一个 `template<..> class hash_map { struct hash_entry
@@ -1158,11 +1174,36 @@ impl TplEnv {
         }
     }
 
-    fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+    /// D285 [dcl.typedef]/1: 把一个**书写形态**折成它真正的类型 (沿 TU 作用域的
+    /// typedef 链, 深度上界 `ALIAS_RESOLVE_DEPTH`; 环 / 超长链 / 不是别名 → 原样返回,
+    /// 即「推不出」, 绝不猜)。
+    ///
+    /// 只在「这个名字在类表里没有键」时折叠: 合法程序里同一个名字不可能既是类名又是
+    /// 别名, 而登记顺序可能让它看起来两者皆是 —— 类那一侧是更安全的键 (折错就是拿
+    /// 别的类的成员去配, 那是静默错值那一类)。
+    fn fold_typedef(&self, t: &MangleType) -> MangleType {
+        let mut cur = t.clone();
+        for _ in 0..ALIAS_RESOLVE_DEPTH {
+            let n = match &cur {
+                MangleType::Class(n) => crate::cpp::sema::elaborated_tag_name(n)
+                    .unwrap_or(n.as_str())
+                    .to_string(),
+                _ => return cur,
+            };
+            if self.class_fields.contains_key(&n) || self.class_mfns.contains_key(&n) {
+                return cur;
+            }
+            match self.typedefs.get(&n) {
+                Some(target) => cur = target.clone(),
+                None => return cur,
+            }
+        }
+        cur
     }
 
-    fn pop_scope(&mut self) {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }    fn pop_scope(&mut self) {
         self.scopes.pop();
     }
 
@@ -2218,6 +2259,32 @@ impl<'a> TplResolver<'a> {
             } else {
                 self.reg.normalize_args(&name, &targs)
             };
+            // D279 的判据只能筛掉「两侧类型都知道且确定不兼容」的候选。哪个位置的
+            // 类型推不出来, 就必须看得见 (否则「选错重载」与「筛不动」在现场分不开,
+            // 而这两者的修法完全不同)。
+            if std::env::var("DCC_TPL_DEBUG").is_ok()
+                && is_call
+                && known_arg_tys.iter().any(|t| t.is_none())
+            {
+                eprintln!(
+                    "[tpl] d279-blind name={} targs=[{}] 推不出类型的实参={}",
+                    name,
+                    targs
+                        .iter()
+                        .map(crate::cpp::template::type_key)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    args.iter()
+                        .enumerate()
+                        .filter(|(i, _)| known_arg_tys[*i].is_none())
+                        .map(|(_, a)| {
+                            let s = format!("{a:?}");
+                            s.chars().take(220).collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+            }
             let mut dbg_arg_keys = String::new();
             if resolved.is_none() && !targs.is_empty() {
                 let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
@@ -2912,6 +2979,22 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             let bt = infer_expr_ty(o, env)?;
             field_of(&member_object_ty(bt), m, env)
         },
+        // D284 [expr.sub]/1: `a[i]` **就是** `*((a)+(i))` —— 元素类型只由 `a` 决定,
+        // 下标不参与。少这一臂时 GCC `rtl.h` 的 `u.fld[N].rt_rtx` 一族 (RTX_FIELD /
+        // XEXP / RTVEC_ELT 展开出来的「联合数组下标再取成员」) 整条链推不出类型,
+        // 而 D279 的形参可行性筛在推不出类型的位置**不否决** (宁可不剪也不误剪),
+        // 于是 `as_a <rtx_insn *> (…)` 选中 `machmode.h` 的 `as_a (machine_mode)`,
+        // 它体里的 `T::includes_p` 拿 `T = rtx_insn *` 去限定名查找 —— 实测这正是
+        // D282 之后 generator 榜首 18 只 TU 的停在点 (`/tmp/d283` 的 d279-blind 行)。
+        // 非数组/指针 (重载了 `operator[]` 的类) 一律 None, 与缺臂时同行为: 不猜。
+        CppExpr::BinOp(crate::cpp::parser::BinOpKind::Index, base, _) => {
+            let bt = env.fold_typedef(&infer_expr_ty(base, env)?);
+            match peel_refs(bt) {
+                MangleType::Array(inner, _) => Some(*inner),
+                MangleType::Pointer { to, .. } => Some(*to),
+                _ => None,
+            }
+        },
         CppExpr::Ref(x) => infer_expr_ty(x, env).map(|t| MangleType::lref(Box::new(t))),
         CppExpr::AddrOf(x) => infer_expr_ty(x, env).map(|t| MangleType::ptr(Box::new(t))),
         CppExpr::Cast(t, _)
@@ -2942,7 +3025,8 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
             // `vec<T> *&v` 的 `v->address ()` 以前在这里被判成「不是指针」而推不出。
             CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
                 let bt = infer_expr_ty(obj, env)?;
-                let owner = class_owner_of(&member_object_ty(bt))?;
+                // D285: 同 `field_of` —— 对象的拼写可能是 typedef 名。
+                let owner = class_owner_of(&member_object_ty(env.fold_typedef(&bt)))?;
                 trace_owner_miss(env, &owner, m);
                 env.class_mfns.get(&owner)?.get(m.as_str()).cloned()
             },
@@ -3058,6 +3142,17 @@ fn trace_owner_miss(env: &TplEnv, owner: &str, member: &str) {
 
 /// 取类类型的字段类型 (`bt` 可以是 Class / Template / 已实例化名)
 fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
+    // D285: 对象的**拼写**可能是 typedef 名 (`rtx` = `struct rtx_def *`), 而类表按目标
+    // 类名建键, 不折就在这一步断链。折出来是指针/引用时要把对象层再吃一次 —— 调用方
+    // 拿到的是「别名名」, 它按值那一层已经剥过 (`member_object_ty`), 别名目标却可能
+    // 本身是指针 (`p->m` 的 `p : rtx`)。只在**折叠改变了类型**时吃, 否则会多剥一层。
+    let folded = env.fold_typedef(bt);
+    let bt = &match folded {
+        MangleType::Pointer { .. } | MangleType::Reference { .. } if &folded != bt => {
+            member_object_ty(folded)
+        },
+        other => other,
+    };
     let owner = class_owner_of(bt)?;
     trace_owner_miss(env, &owner, field);
     // D224: 被访问的成员可能**只存在于基类**里 —— GCC 的
@@ -11550,9 +11645,37 @@ template<> struct ci<0> { using type = long; };
         );
     }
 
-    /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
+    /// D284 [expr.sub]/1 + D285 [dcl.typedef]/1: 「`a[i]` 的元素类型」与「typedef 名
+    /// 就是它的目标类型」两件事都必须让**实参类型推得出来** —— 推不出来时 D279 的形参
+    /// 可行性筛不否决 (宁可不剪也不误剪), 于是同名的另一支重载被选中。选错支不是报错
+    /// 而是**静默错值**: 实测 `/tmp/d284/s1.cpp` 里 `as_a <rtx> (ref->u.fld[0].rt_rtx)`
+    /// 绑到 `as_a (machine_mode)` 那一支, 返回空指针, g++ 给 7 而 dcc 给 5。
     ///
-    /// 断言必须看发射出来的类清单: 只判「编译成不成功」分不清
+    /// 这里用真源的形状 (`gcc/machmode.h:373` 的体里写 `T::includes_p`) 当判据: 绑错支
+    /// 就必然在那个 `T` 上硬错, 绑对支才编得动。两支分别钉:
+    ///   * `arr` 形参写**具体指针** → 只有 `BinOp(Index)` 那一臂需要成立 (D284);
+    ///   * `td` 形参写 **typedef 名** → 还需要别名折叠 (D285)。
+    #[test]
+    fn d284_d285_subscript_and_typedef_keep_the_viable_overload() {
+        const BAIT: &str = "struct machine_mode { int m; };\n\
+             struct scalar_int_mode { static bool includes_p (machine_mode x) { return x.m == 1; } };\n\
+             struct rtx_def;\n\
+             struct field_info { rtx_def *rt_rtx; };\n\
+             struct u_tag { field_info fld[8]; };\n\
+             struct rtx_def { int code; u_tag u; };\n\
+             typedef rtx_def * rtx;\n\
+             template <typename T> inline T as_a (machine_mode mm) { return T::includes_p (mm) ? T (0) : T (0); }\n\
+             template <typename T, typename U> inline T as_a (U *p) { return (T) p; }\n";
+        let arr = format!("{BAIT}int g (rtx_def *p) {{ as_a<rtx> (p->u.fld[3].rt_rtx); return 1; }}\n");
+        d279_emitted_fn_names_of_src(&arr)
+            .expect("D284: `p->u.fld[3].rt_rtx` 必须推出 rtx, 不许绑到 machine_mode 那支");
+        let td = format!("{BAIT}int g (rtx p) {{ as_a<rtx> (p->u.fld[3].rt_rtx); return 1; }}\n");
+        d279_emitted_fn_names_of_src(&td)
+            .expect("D285: 形参写 typedef 名 `rtx` 时同一条链也必须推得出");
+    }
+
+    /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
+    ///    /// 断言必须看发射出来的类清单: 只判「编译成不成功」分不清
     /// 「一实体两书写」和「两实体各发一次」—— 后者照样能编译, 却把同一类型
     /// 排成两个 ABI 身份 (静默错布局)。名字里带的命名空间段就是注册表的
     /// 声明身份, 所以这里数的是**实体**, 不是书写。
