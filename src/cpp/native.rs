@@ -11796,6 +11796,56 @@ template<> struct ci<0> { using type = long; };
             .expect("D285: 形参写 typedef 名 `rtx` 时同一条链也必须推得出");
     }
 
+    /// D291 [dcl.typedef]/1: 别名与它命名的是**同一个类型**, 所以「按别名书写的特化」
+    /// 与「按目标书写的特化」必须是同一枚实体。真源形状: `gcc/rtl.h:2273`
+    /// `typedef pair <rtx, machine_mode> rtx_mode_t` + `rtl.h:2280`
+    /// `template <> struct int_traits <rtx_mode_t>`, 而使用点在
+    /// `wi::get_precision<T>` 的体里 (`int_traits<T>::get_precision (x)`), T 代入后是
+    /// **目标** `pair<...>` —— 别名不参与实参身份判定时, 两把键不等, 那一枚特化永不
+    /// 匹配, 报 `undeclared tpl static access: get_precision` (generator 18/34 TU 榜首)。
+    /// 两个书写方向分别钉 (`/tmp/d291/b2.cpp` 与 `b4.cpp`), 断言的是**实体数**, 不是
+    /// 「编得过」: 两枚实体照样能编, 却把同一个类型排成两个 ABI 身份 (D268 同一红线)。
+    #[test]
+    fn d291_typedef_and_its_target_name_one_specialization() {
+        const HEAD: &str = "template <typename T1, typename T2> struct pair { T1 first; T2 second; };\n\
+             struct rtx_def { int code; };\n\
+             typedef rtx_def * rtx;\n\
+             enum machine_mode { VOIDmode };\n";
+        // 特化按别名书写, 使用点经函数模板拿到目标。
+        let via_alias = format!(
+            "{HEAD}typedef pair<rtx, machine_mode> rtx_mode_t;\n\
+             namespace wi {{\n\
+             template <typename T> struct int_traits;\n\
+             template <> struct int_traits<rtx_mode_t> {{ static unsigned int get_precision (const rtx_mode_t &x) {{ return 8; }} }};\n\
+             template <typename T> inline unsigned int get_precision (const T &x) {{ return int_traits<T>::get_precision (x); }}\n\
+             }}\n\
+             int g (rtx_mode_t p) {{ return (int) wi::get_precision (p); }}\n"
+        );
+        // 反方向: 特化按目标书写, 使用点给别名。
+        let via_target = format!(
+            "{HEAD}using rtx_mode_t = pair<rtx, machine_mode>;\n\
+             namespace wi {{\n\
+             template <typename T> struct int_traits;\n\
+             template <> struct int_traits<pair<rtx, machine_mode> > {{ static unsigned int get_precision (const pair<rtx, machine_mode> &x) {{ return 8; }} }};\n\
+             template <typename T> inline unsigned int get_precision (const T &x) {{ return int_traits<T>::get_precision (x); }}\n\
+             }}\n\
+             int g (rtx_mode_t p) {{ return (int) wi::get_precision (p); }}\n"
+        );
+        for (label, src) in [("按别名书写", via_alias), ("按目标书写", via_target)] {
+            let names = d268_emitted_instance_names_of_src(&src)
+                .unwrap_or_else(|e| panic!("D291: {label} 的那一形必须降低成功: {e}"));
+            let traits: Vec<&String> = names
+                .iter()
+                .filter(|n| n.contains("int_traits"))
+                .collect();
+            assert_eq!(
+                traits.len(),
+                1,
+                "D291 ({label}): `int_traits` 的同一枚特化只许发一个实体, 实得: {names:?}"
+            );
+        }
+    }
+
     /// D288: 列出降级产物里**顶层声明**的顺序标签 (`fn:<名>` / `struct:<名>`)。
     /// 落位问题只能从终序看出来: 「实例编得过」分不清定义在类之前还是在之后,
     /// 而这两种落位分别对应 `invalid use of incomplete type` 与符号未登记。

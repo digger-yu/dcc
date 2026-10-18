@@ -4210,6 +4210,45 @@ impl TemplateRegistry {
                         return self.fold_arg(&target, depth + 1);
                     }
                 }
+                // D291 [dcl.typedef]/1: 命名空间作用域的 typedef / using 名与它命名的
+                // 类型是**同一个类型**, 所以它作为模板实参时也必须按目标参与身份判定 ——
+                // 与上面 D235 对成员 typedef 做的事逐字同构, 只是这张表的键是命名空间
+                // 作用域名。不折的后果不是报错而是「同一个特化两枚实体」: 实测
+                // `gcc/rtl.h:2273` 的 `typedef pair <rtx, machine_mode> rtx_mode_t`,
+                // 显式特化按**别名**书写 (`template <> struct int_traits <rtx_mode_t>`,
+                // `rtl.h:2280`), 而使用点在 `wi::get_precision<T>` 的体里, T 已被代入成
+                // **目标** `pair<...>` ⇒ 两个键不等, 那一枚特化永远匹配不上,
+                // `undeclared tpl static access: get_precision` (generator 18/34 TU 榜首)。
+                // 反过来的书写 (特化写目标 / 使用点给别名, `/tmp/d291/b4.cpp`) 同样裂开。
+                //
+                // 歧义判据与 D204 的 `canonical_type_arg_name` 同源 (真源是
+                // `type_name_prefixes`: 一个裸名在本 TU 里见过的命名空间前缀集合),
+                // 但**口径要放宽到含 `""`**: 那里是「把裸名改写成一个限定名」, 全局书写
+                // 本来就不必改; 这里是「裸名敢不敢按别名折」, 唯一前缀 (哪怕那就是全局)
+                // 就够了。零条 (`type_aliases` 只有短名回退键) 或多条 (跨命名空间同名
+                // 别名) 一律不折 —— 短名键是先登记者赢, 拿它折叠就是静默错类型。
+                // 形参名是依赖名 ([temp.dep.type]), 一律不动。
+                let bare_prefix_unique = matches!(
+                    self.type_name_prefixes.get(n).map(|v| v.len()),
+                    Some(1)
+                );
+                let may_fold = if n.contains("::") {
+                    self.type_aliases.contains_key(n)
+                } else {
+                    bare_prefix_unique && self.type_aliases.contains_key(n)
+                };
+                if may_fold && !self.formal_param_names.contains(n) {
+                    let target = self.type_aliases[n].clone();
+                    // 自指别名 (`typedef struct S S;` 这一形: 目标就是这个名字自己)
+                    // 折了不改变身份, 却要把「别名 ↔ 目标」的环交给深度上界去兜 ——
+                    // 直接不动它, 保持原书写。
+                    if !type_mentions_name(&target, &[n.to_string()]) {
+                        if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                            eprintln!("[tpl] d291 fold-alias {} -> {}", n, type_key(&target));
+                        }
+                        return self.fold_arg(&target, depth + 1);
+                    }
+                }
                 match self.resolve_bare_nttp_name(n) {
                     Some(v) => MangleType::NonType(v),
                     // D204 ([temp.type]/1: 「同一个特化」的判据是**补全后的实参表**, 而一个

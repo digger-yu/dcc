@@ -3500,3 +3500,93 @@ Method 的链接名与此无关 (`compute_linkage_name` 对 Method 返回 None),
 路径把 Method 落进非类作用域, 跨类绑错就仍然可能。现在的防线是那条**已命名**的硬错误
 (不静默), 真正的收口应是「非限定查找跳过 owner 不在当前类层次里的 Method」。这一条
 单独一站做, 因为它改动的是每个 TU 都会走的作用域链。
+
+## D291: 别名与它的目标是同一个类型 —— 模板实参身份必须按类型算
+
+### 榜首错误怎么读出来的
+
+D290 之后 18 只 TU 停在 `undeclared tpl static access: get_precision`。这条消息本身
+说不出「哪个 template-id、什么实参」, 但两条既有仪器就够了:
+
+```
+[sema-trace] TPLSTATIC head=int_traits n_args=1 member=get_precision classes=
+[tpl] emit#1 … kind=class __dcc_template_wi_int_traits_rtx_mode_t
+[tpl-body] __dcc_tplfn_wi_get_precision_1_t_pair_p_rtx_def_machine_mode …
+             Call(TplStaticAccess{name:"int_traits", args:[Template{pair,[Pointer{Class("struct rtx_def")}, Class("machine_mode")]}], member:"get_precision"})
+```
+
+`classes=` 空 = 这一侧算出的实例名在符号表里不存在, 而 `emit#1` 说明那枚特化**确实
+发出来了**, 只是名字叫 `…_rtx_mode_t`。
+
+### 定性 (`/tmp/d291/b2.cpp`, 20 行, g++=7)
+
+```cpp
+typedef pair<rtx, machine_mode> rtx_mode_t;              // gcc/rtl.h:2273
+template <> struct int_traits <rtx_mode_t> { … };        // gcc/rtl.h:2280 (按别名书写)
+template <typename T> unsigned int get_precision (const T &x)
+  { return int_traits<T>::get_precision (x); }           // T 代入后是「目标」pair<…>
+```
+
+[dcl.typedef]/1: 别名与它命名的是**同一个类型**, 所以 `int_traits<rtx_mode_t>` 与
+`int_traits<pair<rtx, machine_mode>>` 必须是同一枚特化。dcc 的实参身份
+(`type_key` / 实例类名) 是按**书写**算的 ⇒ 两把键不等 ⇒ 特化永不匹配、落到只有声明的
+主模板上, 使用点查不到类。对照探针把这条判据钉死:
+
+| 夹具 | 书写 | 修前 | 修后 |
+|---|---|---|---|
+| `/tmp/d291/b2.cpp` | 特化写别名, 使用点给目标 | REJECT (本墙) | **7 = g++** |
+| `/tmp/d291/b4.cpp` | 特化写目标, 使用点给别名 | REJECT (同一墙) | **7 = g++** |
+| `/tmp/d291/b7.cpp` | 同 b2, 别名是 `typedef int` | REJECT (同一墙) | **7 = g++** |
+| `/tmp/d291/b6.cpp` | 两侧同书写 | 7 | 7 |
+| `/tmp/d291/b1.cpp` | 偏特化 (`int_traits<pair<T1,T2>>`), 无别名 | 7 | 7 |
+
+b6/b1 修前就过 —— 说明缺的正是「别名那一刀」, 不是限定名查找。b2/b4/b7 三条在
+`a83ff0a` (本站之前) 实测全部 REJECT, 就是本墙的归因。
+
+### 修法: 折进唯一的实参归一通道, 而不是在某个使用点补一次
+
+身份判定只有一个入口 [`TemplateRegistry::fold_arg`](../src/cpp/template.rs) 的
+`MangleType::Class` 臂 —— 那里已经有两次同族归一 (D235 折**成员** typedef、D204 把裸名
+归一到唯一限定名), 缺的正是「命名空间作用域 typedef / using」这一刀。补在这一处,
+注册侧与使用点侧才可能共用同一把键 (`full_specs` 的匹配本来就走
+`fold_args(spec.specific_args)` vs `fold_args(使用点实参)` 的两侧同折兜底) ——
+这就是 D170 的「一条编码只用一次」。
+
+两条判据照抄 D204 的口径, 都是「唯一才归一, 歧义一律不动」:
+* 裸名只有在 `type_name_prefixes` 里见过**恰好一个**前缀 (含「那就是全局」的 `""`) 时才折 ——
+  `type_aliases` 的短名键是先登记者赢, 跨命名空间同名别名拿它折叠就是静默错类型;
+* 目标里再次出现这个名字 (`typedef struct S S;`) 时不折: 折了不改变身份, 却把环交给
+  深度上界去兜。
+(`canonical_type_arg_name` 只认非空前缀, 因为它的任务是「把裸名改写成限定名」, 全局
+书写本来就不用改写; 本条的任务是「敢不敢按别名折」, 唯一前缀就够 —— 这个差别在第一版
+实现里踩过一次: 直接复用 `canonical_type_arg_name` 的判据, 全局 typedef 永远不折,
+b2/b4/b7 三条一动不动。)
+
+### 判据与普查
+
+* `/tmp/d291/{b1,b2,b4,b6,b7}` 全 7 = g++ (逐值 + 运行一致); 回归面
+  `/tmp/d290/{a1,a2,a3,a4,a7}`、`/tmp/d287/{m1,m3,m4,m5,m7,m10,m11,t3}`、
+  `/tmp/d280/{r1..r5}`、`/tmp/d275/{v1,v2,p3,k1}`、`/tmp/d278/{o1,o2}`、`/tmp/d284/s1`、
+  `/tmp/d286/v1` 逐值一致; `/tmp/d268/e1.cpp` 仍如实被拒。
+* 新单测 `cpp::native::tests::d291_typedef_and_its_target_name_one_specialization`:
+  两种书写各跑一遍, 断言产物里 `int_traits` 的实例类**恰好一枚** —— 断言的是实体数,
+  不是「编得过」 (两枚实体照样能编, 那是 D268 红线)。
+  `cargo test --release` = **2293 passed / 2 既有失败**。
+* 普查 **8 / 26** (通过清单不变), 榜首整族再次换人: 18 只 TU 现在停在
+  `'fits_shwi_p' not found in qualified name` —— 还是 `wide-int.h` 的 `wi::` 名字解析,
+  与剩下那一枚 `'Traits' not found in qualified name` 同族 (台账 #19/#16)。
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `'fits_shwi_p' not found in qualified name` |
+| 4  | `member access on non-class type` |
+| 2  | `OpaqueStmt(...)` |
+| 1  | `no matching function for call to 'maybe_ne(…)'` |
+| 1  | `'Traits' not found in qualified name` |
+
+顺带 (同一 TU、同一 flags, `DCC_TPL_DEBUG` 两条 log 对数 `/tmp/ga5.log` vs
+`/tmp/ga6.log`): 按别名书写的实例类发射次数从 **`vec_rtx_…` 2 次 + `int_traits_rtx_mode_t`
+1 次** 降到 **0 次** —— 它们并进了按目标书写的那一枚实体 (`vec_p_struct rtx_def_…`)。
+本 TU 里这条折叠一共触发 9 个别名 (`rtx` / `tree` / `location_t` / `target_unit` /
+`wide_int` / `wide_int_ref` / `widest_int` / `offset_int` / `rtx_mode_t`), 打在
+`[tpl] d291 fold-alias <名> -> <目标键>` 这一行上。
