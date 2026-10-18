@@ -4354,3 +4354,144 @@ libstdc++ 的 traits 搬进来, 而是补这条真实依赖。
 * 普查里另两条与本次相邻的缺口: `undeclared identifier: __builtin_printf`
   (`/tmp/d301/{t6,a2b}.cpp` 都撞它) 属 shim/内建名单; 新榜首 `member access on
   non-class type` (14 只) 另立站。
+
+## D303: 实例化一个类不等于实例化它的成员体 —— [temp.inst]/8 的按需构建
+
+### 怎么撞上的
+
+D302 之后榜首是 `member access on non-class type` (**14 只** generator TU)。这条诊断原先
+既不带对象类型也不带使用点, 只能先做一件事: 把「对象是什么类型、要哪个成员、在哪个函数
+里」写进错误 (保留旧子串, `contains` 型断言不受影响) —— [`src/cpp/sema.rs`](../src/cpp/sema.rs)
+`build_expr` 成员访问那一臂。重跑普查, 墙当场自报:
+
+```
+member access on non-class type: 对象是 Integer { bits: 64, signed: true }, 要求成员 'to_uhwi' (使用点: force_uhwi)
+```
+
+`Integer { bits: 64, signed: true }` = `HOST_WIDE_INT`, `force_uhwi` 是
+`gcc/poly-int.h:675-683` 的那一枚:
+
+```cpp
+template<unsigned int N, typename C>
+inline poly_int<N, unsigned HOST_WIDE_INT>
+poly_int<N, C>::force_uhwi () const
+{
+  poly_int<N, unsigned HOST_WIDE_INT> r;
+  for (unsigned int i = 0; i < N; i++)
+    r.coeffs[i] = this->coeffs[i].to_uhwi ();   // ← C = long 时这句不合法
+  return r;
+}
+```
+
+`typedef poly_int<NUM_POLY_INT_COEFFS, HOST_WIDE_INT> poly_int64;`
+([`gcc/poly-int-types.h:24`](../../gcc-15.3.0/gcc/poly-int-types.h)) 是每个 include
+`tree.h` 的 TU 都会实例化到的类, 而 `coeffs` 的元素类型就是 `long` —— **g++ 从不为
+`poly_int64` 生成这个体, 因为没有任何地方调用它**。
+
+### 定性: 缺的是**实例化的粒度**, 不是某个成员名
+
+三探针把这件事钉死 (`/tmp/d303/`):
+
+| 探针 | 源 | g++ | dcc (修前) |
+|---|---|---|---|
+| p2 | 只有模板定义, 从不实例化 | 接受 | 接受 |
+| p1 | 声明一个对象 `poly<1, long> p;`, **不调** `force()` | 接受 | `member access on non-class type` |
+| p5 | 同上但真调 `scaled()` (它再调 `helper()`) | 逐值 | 同形错误 |
+
+即: 「类的隐式实例化」在 dcc 里连带把**全部成员定义**一起构建了。标准把这两件事分开 ——
+[temp.inst]/8: 隐式实例化类模板特化会实例化其成员的**声明**, 非静态数据成员与静态成员的
+定义各自另有触发条件, 而**成员函数的定义要到被使用时才实例化**; [temp.res]/8 更明说:
+一组使某个未使用成员体不成立的实参不使程序非法。所以这不是「少了一个名字」, 而是
+「多建了不该建的东西」—— 与静默降级相反方向的缺陷: 过度 eagerly。
+
+`gcc/poly-int.h` 的 `to_shwi`/`to_uhwi`/`force_shwi`/`force_uhwi` 四枚全按这条规则写
+(体里对 `C` 提要求, 只对 wide-int 系实参成立), `vec.h`/`wide-int.h` 里同形的还有成片的
+成员模板。不补这条规则, 头文件的每一枚未使用体都是一堵墙。
+
+### 修: 一条判据 + 一座登记漏斗 + 一个不动点
+
+1. **唯一的「使用」登记点 = [`Sema::add_expr`](../src/cpp/sema.rs)**。每条 HIR 节点都要
+   经过这座漏斗, 所以「本 TU 真正引用了哪个函数符号」在此一处就能问出来 (`odr_used_sym_of`:
+   `Call` 的 `Direct`/`Virtual` 目标、`MethodRef`、函数名 decay 成值的 `Global`)。不选
+   「在十几个调用构造点各补一句」那种写法: 那种写法必然漏掉后加的形。
+   `Sema::odr_used` 这张表 + `mark_odr_used` 早就在结构体里, 却**没有任何调用点** ——
+   本站把它接上, 而不是另起一张并行表。
+2. **延后池带上身份**: `deferred_instance_members` 由 `(ClassId, CppDecl, Access)` 改成
+   `(ClassId, SymbolId, CppDecl, Access)`。池子的每一项要知道「这是哪一个成员」, 否则
+   「有没有被使用」无从问起; 符号沿用预声明遍那枚 (D74 的「一个实体一个符号」不变)。
+3. **drain 改成按需 + 不动点**: `instance_member_body_required` 三选一 ——
+   * **ctor / dtor**: 隐式构造与析构由对象生命周期驱动, HIR 里只带 `ClassId`
+     (`HirCallee::{Constructor,Destructor}`、`Construct`/`Destroy`), 没有符号引用可查 ⇒ 一律构建;
+   * **虚函数**: vtable 槽需要定义 ([class.virtual] 的 key function 规则), 槽位是布局层
+     记账 (`info.virtual_methods`), 同样不经 `add_expr` ⇒ 一律构建。实测 g++ 对同一份源
+     同样发射 `W poly_v<int>::tag() const` (`/tmp/d303/p6.cpp` 的 `nm`), 所以这不是 dcc 的
+     额外负担, 而是同一条规则;
+   * **被本 TU 的 HIR 引用过** ⇒ 构建。
+   判定**迭代到不动点**: 建一个体会往 HIR 追加新的符号引用, 从而把池子里别的成员变成
+   「用得到」(p5 的 `helper` 走的就是这一支 —— 单遍扫池子扫不到它, 因为扫到时那条引用
+   还不存在)。
+4. **记号必须跟着真相走**: 永不构建的体从 `deferred_member_syms` 撤号。那张表的语义是
+   「稍后 drain 会补上」(D74 为 `class_needs_destruction` 那一类门控设的), 留着就是宣称
+   有一个永远不会到来的定义。未构建的成员留在池子里 (= 「声明在册、定义未实例化」的真实
+   状态, 布局与重载查找照旧看得见它), 不丢。
+
+对**非模板类**没有任何行为变化: 延迟模式只对名以 `__dcc_template_` 起的合成实例置位
+(D74 的既有开关), 普通类的成员体照旧一律构建 —— 那里「体对这组实参不成立」根本不是
+一个合法形。
+
+### census
+
+`JOBS=3 ./scripts/gcc_tree_cpp_probe.sh --component=generator`: pass 仍 **8/34**
+(名单逐字节不变: genchecksum, gengenrtl, gengtype*, genmodes, genversion), fail 仍 26,
+但 **14 只 TU 全部离开了这堵墙**: `to_uhwi` 那一臂从 histogram 里彻底消失。新榜首是同一条
+既有缺口的 14 只 —— `a block-scope definition (class 'U') reached statement building:
+it belongs to each instantiation of its template` (#51/#52 那一族, `vec.h` 的
+`struct alignas (T) U`)。`gencheck` 落到 `address of complex expression`: 本站实测它正是
+「在**下标出来的对象**上调用成员」(`this->coeffs[i].to_uhwi ()`, `/tmp/d303/m7.cpp` 最小复现;
+同类 `p.coeffs[i] = …` 赋值与 `this->helper()` 都正常) —— 一条独立的 lowering 缺口, 另立站。
+
+### 牙
+
+* `cpp::sema::tests::d303_unused_instance_member_body_is_not_instantiated` 与
+  `d74_synthetic_instance_member_body_deferred_then_drained` **共用一个夹具构造函数**,
+  只差「TU 里有没有那句调用」: 有 ⇒ 体进 `hir.functions`、池子清空、pending 记号撤走;
+  没有 ⇒ 体不进表、留在池子、记号撤走、成员**声明**照旧在册。D74 那条测试的旧断言
+  (「drain 应消费掉全部延迟成员体」) 在新规则下不成立, 改成按用法各判。
+* `native.rs` 四条走真实编译入口 (`native_fn_names_of_src` 看**产物里的函数名**, 只断言
+  「编过了」分不清「没建」与「建了但没发射」):
+  `d303_instance_member_bodies_are_instantiated_only_when_used` (set/helper/scaled 三枚
+  都在, never_called 不在)、
+  `d303_calling_the_member_instantiates_its_body_and_reports_honestly` (反护栏: 只多一句
+  调用, 同一个体就被构建并**如实报错**, 诊断点名 `to_uhwi` —— 证明「跳过」的理由是未使用,
+  不是「这个成员被忽略」)、
+  `d303_virtual_member_body_is_built_even_when_never_called`、
+  `d303_ctor_and_dtor_bodies_of_an_instance_are_always_built`。
+* `tests/fixtures/cpp_abi_template/member_body_instantiated_only_when_used.cpp` (新, 与
+  g++ 逐字节): `scaled=30 / live=1 / live_after=0 / q_scaled=110` —— 四臂各钉一条判据
+  (直接使用、只被延后体使用、用户写的 ctor 体、用户写的 dtor 体)。修前同一份源在
+  HEAD (`7364608`) 上 `dcc -c` 即失败: `member 'to_uhwi' not found` (夹具里 `cell` 是类,
+  所以落点是「成员找不到」那一臂; 真源里是 `long`, 落点是「非类类型」那一臂 —— 同一个
+  根: 未使用的体被分析了)。
+* 全量: lib **2305 passed / 2 failed** (基线 2300/2, 新增 5 条全绿, 两条旧失败原样),
+  integration **979/1** (`attr_malloc_family_decls_keep_external_linkage`, 原样),
+  cross-check 仍只 `cpp_abi_template_group` 红, 且**恰好**是既知那 4 枚夹具
+  (d115_nested_class_of_class_template_instance, d199_member_access_use_point_via_alias_ref,
+  nested_class_type_template_argument, template_instance_lazy_member_body) —— 新夹具不在失败名单里。
+
+### 仍开
+
+* **#79 / D304** (本站做夹具时撞出来的独立缺陷, 无模板参与也复现): 平凡可析构的字段
+  被包围类的析构体调用 `cell_dtor_base`, 而它自己的定义从不发射 ⇒ `-c` 产物链接期
+  `undefined reference` (`/tmp/d303/{l1,l2}.cpp`)。同一对象图里隐式**构造**是发射的
+  (`W cell_ctor_base`), 两侧不对称 ⇒ 「谁被调用」与「谁有定义」必须是同一次判定。
+  影响面是每个含类类型字段的 TU, 会在链接期集中爆发。夹具里 `cell` 的析构写成
+  `~cell() {}` 正是为了不把这条缺陷的期望固化进 D303。
+* 「在下标出来的对象上调用成员」→ `address of complex expression` (`/tmp/d303/m7.cpp`,
+  `gencheck` 的新落点; 与 #14 的「临时量上调成员」同一族, 但那是 prvalue, 这里是 lvalue
+  的下标形)。
+* 本站的「未使用 ⇒ 不建」只在**合成实例**上生效。非模板类的未使用成员体照旧被构建:
+  那是普通语义, 不是 [temp.inst]/8 管辖, 真源里那些头文件的非模板 inline 成员定义若对
+  本 TU 不成立就会照旧报出来 —— 这条边界是有意保留的, 不要顺手推广。
+* 判据的可信面取决于 `add_expr` 这座漏斗: 若将来新增一种「引用函数符号」的 HIR 节点形
+  而没进 `odr_used_sym_of`, 后果是**少建** —— 表现为链接期 undefined reference (而不是
+  静默错值), 因为未构建的体绝不进 `hir.functions`。

@@ -12568,4 +12568,98 @@ int cmp (const void *x, const void *y)
             "硬诊断必须点名非法的声明原文, 实得: {e}"
         );
     }
+
+    // --- D303: [temp.inst]/8 类模板成员的**定义**只在被使用时实例化 ---
+
+    /// 一条与 `gcc/poly-int.h:677-683` 同形的源: `never_called` 的体对这组实参**不
+    /// 合法** (`cell` 没有 `to_uhwi`), 但本 TU 从不叫它。`helper` 只被另一个延后体
+    /// `scaled` 调用 —— 这一支专门钉住 drain 的**不动点迭代** (单遍扫池子扫不到它,
+    /// 因为扫到时那条引用还不存在)。
+    const D303_SRC: &str = r#"
+struct cell { int v; cell() : v(0) {} ~cell() {} };
+template <unsigned N, typename C>
+struct poly {
+  C coeffs[N];
+  void set(unsigned i, int x) { coeffs[i].v = x; }
+  int helper() const { return coeffs[0].v + coeffs[1].v; }
+  int scaled() const { return this->helper() * 10; }
+  int never_called() const { return this->coeffs[0].to_uhwi (); }
+};
+int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
+"#;
+
+    /// 正例 + 反例在同一条源里: 用到的三个体 (含**只被延后体用到的** `helper`) 全部
+    /// 发射, 从未用到的那个体不发射。发射名用 `native_fn_names_of_src` 直接看产物 ——
+    /// 只断言「编译成功」分不清「没建」与「建了但没发射」。
+    #[test]
+    fn d303_instance_member_bodies_are_instantiated_only_when_used() {
+        let names = native_fn_names_of_src(D303_SRC).expect("未使用的成员体不该被实例化");
+        for used in ["set", "helper", "scaled"] {
+            assert!(
+                names.iter().any(|n| n.contains(used)),
+                "`{used}` 被用到 ⇒ 体必须构建并发射, 实得名字: {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("never_called")),
+            "`never_called` 从未被使用, 其体对 C = cell 也不合法 ⇒ 绝不构建, 实得: {names:?}"
+        );
+    }
+
+    /// 反护栏: 上面那句「不构建」的理由必须是**未使用**, 而不是「这个成员被忽略了」。
+    /// 同一份源只多一句调用, 那个体就必须被构建 —— 并且对它这组实参的不合法处**如实
+    /// 硬错**并点名对象类型与成员名 (修复前整个 TU 无论用不用都撞在这一句上)。
+    #[test]
+    fn d303_calling_the_member_instantiates_its_body_and_reports_honestly() {
+        let e = native_hir_of_src(&format!("{}\nint use_it(poly<2, cell> &p) {{ return p.never_called(); }}\n", D303_SRC))
+            .expect_err("被调用的成员体必须实例化; 它对这组实参不合法, 就该报错");
+        assert!(
+            e.contains("to_uhwi"),
+            "诊断必须点名那个够不着的成员, 实得: {e}"
+        );
+    }
+
+    /// 虚成员是「即使没人调用也必须构建」的那一类: vtable 槽需要它的定义
+    /// ([class.virtual] 的 key function 规则), 而槽位是布局层记账, 不经 `add_expr`
+    /// 这个登记漏斗。实测 g++ 对同一份源同样发射 `W poly_v<int>::tag() const`
+    /// (`/tmp/d303/p6.cpp`), 所以这一支不是dcc 的额外负担, 而是同一条规则。
+    #[test]
+    fn d303_virtual_member_body_is_built_even_when_never_called() {
+        let names = native_fn_names_of_src(
+            "template<typename C> struct poly_v { C v; virtual int tag() const { return 4; } };\n\
+             int make_one() { poly_v<int> x; x.v = 1; return x.v; }",
+        )
+        .expect("创建对象就要发 vtable, vtable 槽要虚成员的定义");
+        assert!(
+            names.iter().any(|n| n.contains("tag")),
+            "本 TU 从不叫 `tag`, 它的体仍须构建, 实得: {names:?}"
+        );
+    }
+
+    /// 构造/析构同属「隐式使用, HIR 里只有 ClassId 没有符号引用」的一类: 只创建对象、
+    /// 从不调用任何成员, 用户写的 ctor/dtor 体也必须构建 (否则 `live` 观察点就是静默
+    /// 错值)。与交叉夹具 `member_body_instantiated_only_when_used.cpp` 的
+    /// `live=1 / live_after=0` 同一判据, 这里在符号层再钉一遍。
+    #[test]
+    fn d303_ctor_and_dtor_bodies_of_an_instance_are_always_built() {
+        let names = native_fn_names_of_src(
+            "struct cell { int v; cell() : v(0) {} ~cell() {} };\n\
+             int live_count;\n\
+             template <typename C> class guarded { public: C v; guarded() { ++live_count; } ~guarded() { --live_count; } int never() const { return this->v.to_uhwi(); } };\n\
+             int make() { guarded<cell> g; return live_count; }",
+        )
+        .expect("实例的 ctor/dtor 体须一律构建");
+        assert!(
+            names.iter().any(|n| n.contains("guarded") && n.contains("ctor")),
+            "用户写的实例构造体必须发射, 实得: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("guarded") && n.contains("dtor")),
+            "用户写的实例析构体必须发射, 实得: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("never")),
+            "同类的未使用成员体仍不该被碰, 实得: {names:?}"
+        );
+    }
 }
