@@ -558,6 +558,18 @@ pub enum CppDecl {
         /// 链接性: 模糊链接 (显式 `inline`, 或成员运算符在类体内的隐式 inline)
         /// => STB_WEAK。同 [`CppDecl::FreeFn`] 的 `is_inline`。
         is_inline: bool,
+        /// D293 [over.load]/1: 成员运算符函数尾随的 `const` (即 `this` 的 cv 限定)。
+        ///
+        /// 与 [`CppDecl::MemberFn::is_const`] 同义 —— 「同一个运算符名的 const 版与
+        /// 非 const 版是**两个不同函数**」是重载决议的输入, 不是可有可无的修饰:
+        /// `trailing_wide_ints` (`gcc/wide-int.h:1782-1783`) 就同时声明了
+        /// `operator[]` 与 `operator[] const`。此前这一位在 parser 里
+        /// `let _is_const = self.skip_cv_qual();` 吞掉, 类符号表里两枚都登记成
+        /// 非 const, 于是 const 对象取元素会**静默绑到非 const 那一枚**
+        /// (`/tmp/d293/d3.cpp`: dcc=3, g++=7 —— 红线)。
+        /// 非成员运算符 (`class: None`) 没有 `this`, 该位恒为 false。
+        /// 残留: `volatile` 版 `this` 仍未建模 (`skip_cv_qual` 只回 const 判据)。
+        is_const: bool,
     },
     /// 模板声明 (M8: 简化, 仅作语法占位 + 立即展开)
     /// requires: 模板头后的 `requires 约束` 文本 (M26: 实例化时求值过滤)
@@ -3825,6 +3837,7 @@ impl<'a> CppParser<'a> {
                         is_unary,
                         is_static: _,
                         is_inline,
+                        is_const,
                         ..
                     } => {
                         // 归回类成员后按「类体内定义」规则处理: 有体即隐式 inline。
@@ -3839,6 +3852,9 @@ impl<'a> CppParser<'a> {
                             // 成员运算符没有内部链接这一位 (见 parse_operator_fn)。
                             is_static: false,
                             is_inline: vague,
+                            // D293: 类外定义写在 `C::operator[] (…) const` 上, 这一位
+                            // 必须跟着搬进类体, 否则合并回类时 cv 版又被抹平。
+                            is_const,
                         }
                     },
                     other => {
@@ -3888,14 +3904,20 @@ impl<'a> CppParser<'a> {
     /// 把一条成员定义放进类体: operator 先**替换**类体内同一条 operator 的纯声明,
     /// 其余情况沿用 D11 的「重复定义保留第一份, 否则追加」。
     ///
-    /// 为什么 operator 要替换而不是追加: `CppDecl::OperatorFn` 里没有 `is_const`
-    /// 字段, sema 的运算符分支也不做 `find_class_member_symbol` 复用 (普通
-    /// `MemberFn` 的类外定义会复用类内声明那条符号), 于是「类内声明 + 类外定义」
-    /// 追加进去就是两条同符号方法。替换保持了重载对的个数 (const 与非 const
-    /// 各占一个声明槽), 又把函数体真正带进类体。
+    /// 为什么 operator 要替换而不是追加: sema 的运算符分支不做
+    /// `find_class_member_symbol` 复用 (普通 `MemberFn` 的类外定义会复用类内声明那条
+    /// 符号), 于是「类内声明 + 类外定义」追加进去就是两条同符号方法。替换保持了重载
+    /// 对的个数, 又把函数体真正带进类体。
+    /// D293: 「同一条」必须含 `this` 的 cv —— [over.load]/1 里 `operator[]` 与
+    /// `operator[] const` 是**两个函数**, 各占一个声明槽。以前 `OperatorFn` 没有
+    /// `is_const`, 比对里没有这一项, 类外定义的 const 版会去顶掉非 const 版的声明。
     fn place_member_in_class_body(class: &mut ClassDecl, member: CppDecl) {
         if let CppDecl::OperatorFn {
-            op, params, body, ..
+            op,
+            params,
+            body,
+            is_const,
+            ..
         } = &member
         {
             if !body.is_decl {
@@ -3906,8 +3928,9 @@ impl<'a> CppParser<'a> {
                             op: o,
                             params: p,
                             body: b,
+                            is_const: c,
                             ..
-                        } if o == op && p.len() == params.len() && b.is_decl
+                        } if o == op && p.len() == params.len() && b.is_decl && c == is_const
                     )
                 }) {
                     // 位置也要保住: 虚槽编号按成员声明顺序分配
@@ -10613,7 +10636,9 @@ impl<'a> CppParser<'a> {
         }
         let params = self.parse_param_list()?;
         let is_unary = params.is_empty() || matches!(op, Operator::CastTo(_));
-        let _is_const = self.skip_cv_qual();
+        // D293: 这一位以前叫 `_is_const` (吞掉不回录), 现在进 AST —— 见
+        // `CppDecl::OperatorFn::is_const`。
+        let is_const = self.skip_cv_qual();
         // D163: 运算符函数(尤其 `operator new` / `operator delete` 等分配函数)的
         // 声明符后置修饰——`__attribute__((...))` / `noexcept` / `[[...]]` /
         // `throw(...)`——与自由函数路径(`parse_free_fn`: skip_cv_qual → skip_gnu_suffixes
@@ -10644,6 +10669,7 @@ impl<'a> CppParser<'a> {
                 // 纯声明 (无函数体): 只有显式说明符给链接性。
                 is_static: operator_is_static,
                 is_inline: spec_inline,
+                is_const,
             });
         }
         if matches!(
@@ -10668,6 +10694,7 @@ impl<'a> CppParser<'a> {
                 // 纯声明 (无函数体): 只有显式说明符给链接性。
                 is_static: operator_is_static,
                 is_inline: spec_inline,
+                is_const,
             });
         }
         self.note_body_param_names(&params);
@@ -10683,6 +10710,7 @@ impl<'a> CppParser<'a> {
             // 有函数体: 类体内定义的隐式 inline 由 `inject_class_name` 补,
             // 这里只记显式 `inline` 那一半。
             is_inline: spec_inline,
+            is_const,
         })
     }
 
@@ -21967,6 +21995,7 @@ fn inject_class_name(d: CppDecl, class: &str, _saved: &Option<CppTok>) -> CppDec
             is_unary,
             is_static,
             is_inline,
+            is_const,
         } => {
             let vague = inline_of_definition(&body, is_inline);
             CppDecl::OperatorFn {
@@ -21985,6 +22014,8 @@ fn inject_class_name(d: CppDecl, class: &str, _saved: &Option<CppTok>) -> CppDec
                     false
                 },
                 is_inline: vague,
+                // D293: `this` 的 cv 属于函数身份, 注入类体时原样带走。
+                is_const,
             }
         },
         other => other,

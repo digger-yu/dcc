@@ -3698,3 +3698,87 @@ inline bool g (N::poly<long> p, unsigned int i) { return N::fits (p.coeffs[i]); 
   **真回归** —— 那条「类型擦除句柄必须如实报错」的判定按裸名 `coroutine_handle`
   比, 前缀一保留就再也不命中, 于是 `((void*)0).resume()` 会带着错类型往下走。
   按上表改用 `short_name` 后恢复。
+
+## D293: 成员运算符的 `this` cv 是函数身份的一部分 —— 两枚塌成一枚 + 静默错值
+
+### 怎么撞上的
+
+D292 追 `x->u.cpi.coeffs[i]` 那条链时补的下标仪器 (`index-miss`) 指出: 真源那 18 只
+TU 停在**成员 `operator[]`** 上 (`trailing_wide_ints` 的元素访问是
+`gcc/wide-int.h:1782-1783` 的两枚 `operator[]`)。写最小夹具探成员运算符的下发时,
+第一条就翻车:
+
+```cpp
+struct ints { long vals[2];
+  long operator[] (unsigned int i)        { return vals[i]; }
+  long operator[] (unsigned int i) const  { return vals[i] + 100; } };
+int main () { ints s; s.vals[0] = 5; const ints c = s;
+              return (c[0u] == 105 && s[0u] == 5) ? 7 : 3; }   // /tmp/d293/d3.cpp
+```
+
+g++ = 7, **dcc = 7 编得过、跑出来 3**。产物里更直白:
+
+```
+修前 nm:  W ints_operatorix_j  @0x51
+          W ints_operatorix_j  @0x51      ← 同名同地址, const 版的体整条丢了
+修后 nm:  W ints_operatorix_j  @0x00
+          W ints_operatorix_jK @0x51      ← K = const 位
+```
+
+「两枚塌成一枚」和「静默错值」两条红线一次占满。
+
+### 定性: 三个位置都缺同一位
+
+[over.load]/1: `f() const` 与 `f()` 是两个不同函数; [conv.qual]/1: 限定转换只能
+**加** cv, 不能丢; [over.match.oper]/3.2: 成员运算符的隐式对象实参就是 lhs。
+dcc 的普通成员函数线 (`CppDecl::MemberFn::is_const` →
+`CxxType::Function::is_const` → 调用点 `*is_const == expr_is_const_object(object)`,
+`sema.rs:8746-8756`) 这三条都齐 —— 实测 `/tmp/d293/d6.cpp` (`long f()` / `long f() const`)
+一直是 7 = g++。缺的只有**运算符**那条平行线:
+
+1. `parse_operator_fn`: `let _is_const = self.skip_cv_qual();` —— 收了不回录;
+   `CppDecl::OperatorFn` 也没有这一位 (`parser.rs:543` 那串字段里只有
+   `is_static`/`is_inline`)。
+2. 注册侧两处 (`build_decl` 的类外形 + `build_class_member` 的类内形) 写死
+   `FnSym::method(access, owner, false, false)`, 复用判据 `find_class_member_symbol`
+   最后参也写死 `false` ⇒ const 版那次「复用」直接把非 const 版的符号拿去覆盖。
+3. 调用点 `try_binary_operator_overload` / `try_unary_operator_overload` 的成员候选
+   筛里只有 arity 与实参等级, 一元支还直接取**第一个** arity 相符者 —— cv 完全不参与。
+
+连 `place_member_in_class_body` (D290 为「类内声明 + 类外定义」写的替换) 也没有 cv
+这一项, 类外定义的 const 版会去顶掉**非 const** 版那条声明。
+
+### 修法: 把这一位补进同一条已有通道, 不另起一套
+
+* AST: `CppDecl::OperatorFn` 增 `is_const`, parser 回录 `skip_cv_qual()` 的结果;
+  搬运运算符的三处改写 (`inject_class_name`、`place_out_of_class_operators`、
+  `template::substitute_decl` 与 `native` 的类型替换) 都按「身份位原样带走」补上,
+  `place_member_in_class_body` 的「同一条」判据加上 `c == is_const`。
+* 注册: 两处的 `find_class_member_symbol(…, *is_const)` 与
+  `FnSym::method(…, *is_const, false)`。符号名由 mangle 层自己带 `K` 后缀区分。
+* 调用: 新增单一真源 `Sema::fn_this_is_const`, 两支候选筛统一判据 ——
+  `!fn_is_const && obj_is_const` ⇒ 不可行 (不许丢 const); 都可行时按
+  `(实参等级, cv 是否相符)` 字典序取 (二元), 一元则先扫 cv 相符者。
+  对象 cv 沿用既有 `expr_is_const_object` (识别 Ident/FieldAccess/Dereference/
+  BaseCast/`&` 链), 不在运算符支里另写一份取 cv 的规则。
+
+### 判据、普查与残留
+
+* 逐值对 g++: `d1` 非模板成员 `operator[]` = 7; **`d3` 由 3 修成 7**;
+  `d4` 只有 const 版 = 7; `d6` 普通成员函数 const 对 (本来就对) = 7;
+  `d7` virtual 的 const/非 const 运算符对走虚表分派 = 7 (链接需 `-lstdc++`,
+  `__gxx_personality_v0` 是运行库符号, 与 dcc 无关);
+  `d8` 两版都类外定义 = 7。
+* 反向 `d5` (const 对象只有非 const 版): g++ 硬错
+  `passing 'const ints' as 'this' argument discards qualifiers`, dcc 现在也如实拒 ——
+  落到内建判据报 `subscripted value is not an array or pointer`。**残留**: 措辞没点到
+  cv 头上; 精确报错要在「成员候选全被 cv 筛掉」时留记号, 而记号必须等**自由函数**
+  那一支也搜完才成立 ([over.match.oper] 成员与非成员同集竞争), 早报错会把合法程序
+  误拒, 故独立成一条 (见下)。
+* 新单测两条 (`cpp::sema::tests::d293_*`): 断言的是**实体数与绑定对象**
+  (两枚 `operatorix`、符号名可区分、两个调用点各自绑到一枚), 不是「编得过」;
+  类外定义那一形另断「不多发也不并枚」。`cargo test --release` =
+  **2297 passed / 2 既有失败**。
+* 普查 **8 / 26**, 首错排行逐字不变 —— 本站修的是**已经跑出错值**的那条线,
+  不动榜首。榜首 18 只要等 #69 (成员 `operator[]` 进推导通道), 它正站在本站这条
+  cv 判据上: const 对象该取哪一枚 `operator[]` 的返回类型, 没有这一位就只能猜。
