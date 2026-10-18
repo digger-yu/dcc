@@ -8528,10 +8528,15 @@ impl Sema {
                     CppDecl::Enum { name, .. } => Some(format!("enum '{name}'")),
                     _ => None,
                 };
+                let at = self
+                    .current_fn_sym
+                    .and_then(|sy| self.get_symbol(sy).map(|x| x.name.clone()))
+                    .unwrap_or_else(|| "<global>".to_string());
                 match intro {
                     Some(s) => Err(format!(
                         "a block-scope definition ({s}) reached statement building: it belongs to \
-                         each instantiation of its template body and is not re-created there yet"
+                         each instantiation of its template body and is not re-created there yet \
+                         (使用点: {at})"
                     )),
                     None => Err("nested declaration statement not yet supported".into()),
                 }
@@ -14431,6 +14436,17 @@ impl Sema {
                 // 体即将进 `hir.functions`: 从「稍后补上」的记号里移出, 使
                 // `member_body_exists` 改由真实体回答。
                 self.deferred_member_syms.remove(&sym);
+                // D199 同一仪器: drain 的错误发生在**全部顶层声明打点之后**, 只带成员名
+                // 不带「哪一枚实例的哪个体」就没法定位 (本站的块作用域类墙正是这样)。
+                if trace {
+                    let cls = self
+                        .get_symbol(class_id.as_symbol())
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    let m = self.get_symbol(sym).map(|s| s.name.clone()).unwrap_or_default();
+                    eprintln!("[sema-trace] lazy-build {}::{}", cls, m);
+                }
+
                 let saved_class = self.current_class;
                 self.current_class = Some(class_id);
                 self.build_class_member(&member, class_id, acc)?;
