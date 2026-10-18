@@ -3782,3 +3782,37 @@ dcc 的普通成员函数线 (`CppDecl::MemberFn::is_const` →
 * 普查 **8 / 26**, 首错排行逐字不变 —— 本站修的是**已经跑出错值**的那条线,
   不动榜首。榜首 18 只要等 #69 (成员 `operator[]` 进推导通道), 它正站在本站这条
   cv 判据上: const 对象该取哪一枚 `operator[]` 的返回类型, 没有这一位就只能猜。
+
+## 探壁记录 (本轮**未落地代码**): D295 的第一里, 以及它必须排在 D289 之后
+
+榜首那 18 只 TU 的下一步已经探明并**实测过一版实现**, 但量到它会把一条红线打开,
+所以代码回退、结论留在台账里 (`/tmp/d295_class_ops.patch` 是那份实现的原样, 259 行,
+含 `TplEnv::class_ops` 表 + `member_operator_ret` + `class_lookup_chain` 抽取)。
+
+### 实测到的三件事
+
+1. **成员 `operator[]` 的下发本身已经能用**: `/tmp/d293/{d1,d4,d8}` 都是 7 = g++
+   (非模板类、只有 const 版、两版类外定义三种形)。缺的只有**类型推导通道** ——
+   `infer_expr_ty` 的下标臂对类类型一律 `None` (D284「不猜」), 于是
+   `wi::fits_shwi_p (CONST_POLY_INT_COEFFS (x)[i])` 的实参推不出。
+2. 补上通道后 (表按 `Operator::encode_name()` 建键, 取回类型按 cv 两版全等才答),
+   `/tmp/d293/d9.cpp` (`fits` 形参**按值**) 从「REJECT: undeclared identifier: fits」
+   变成 **7 = g++**; 全量单测 2297/2 不变, 普查仍 8/26。
+   真源那格的日志停在:
+   ```
+   [tpl] op-ret ambiguous: op=ix arity=1 owner=__dcc_template_trailing_wide_ints_n1
+         已得=t_generic_wide_int_trailing_wide_int_storage
+         又得=tm_trailing_wide_ints_n1_const_reference
+   ```
+   即两版 `operator[]` 的返回类型**书写**不同: `trailing_wide_int` (TU 级 typedef,
+   `TplEnv::fold_typedef` 折得动) 与 `const_reference` (实例类的**成员别名**,
+   真源是 `TemplateRegistry::resolve_type_chain`, 只有 `TplResolver` 那一层拿得到)。
+   ⇒ 最后一里的形状很清楚: 要么把注册表的链解析引进入 `infer_expr_ty`
+   (16 个调用点, 其中收集器一侧没有注册表), 要么让下标臂返回「候选集」交回
+   `fn_call_site` 折叠后再判等 (两处都是签名级改动, 独立一站)。
+3. **为什么不能现在就落**: `/tmp/d293/d2.cpp` 与 d9 只差一处 —— `fits` 的形参是
+   `const T &`。通道一通, 这形从「如实报错」变成**编得过且运行段错误**, 因为
+   临时量绑引用形参传的是**取到的值而不是地址** (台账 #64 / D289,
+   `/tmp/d287/{t1,t2,m6,m8}` 早就栽在同一条上)。把硬错换成错码, 正是本站反复
+   划的那条红线; 而 GCC 现场 (`wi::fits_shwi_p (const T &)`) 恰恰全是这一形。
+   ⇒ 顺序定了: **先 #64 (D289), 再 #69 (成员 `operator[]` 进推导通道)**。
