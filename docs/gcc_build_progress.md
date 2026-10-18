@@ -3295,3 +3295,118 @@ struct wi { int v; bool operator== (const wi &o) const { return !maybe_ne (v, o.
 (与 D251 `va_heap::reserve` 同一套 `fn_call_site` 机制, 差别只在**遍历入口**没把普通类
 成员体里的调用交给调用点解析)。判据形状: `m1` = 7 (与 g++ 逐值一致), `m2` 必须落到
 「体里 `a.v` 不存在」那一类**推导成功之后**的诊断, 而不是「未声明标识符」。
+
+## D287 + D288: 运算符体没人走, 类体里的使用点落错了格
+
+### D287: `TplResolver::decl` 缺 `OperatorFn` 臂
+
+上一站的定性只差最后一步: `fn_call_site` 根本没被走到。读重写侧的走查器就看出原因 ——
+[`TplResolver::decl`](../src/cpp/native.rs) 有
+FreeFn/MemberFn/Ctor/Dtor/Class/Namespace/`RawExternC`/GlobalVar 臂, **没有
+`CppDecl::OperatorFn` 臂**, 运算符体直落 `_ => {}`。收集侧早在 D199 就补了这条臂
+(`collect_template_refs_from_decl`), 于是同一个函数**收集得到、重写不到**: 引用进了
+工作表, 调用点却没被单态化 —— `[tpl]` 追踪里 `refs item#src template maybe_ne n=0`
+却没有一行 `fninst`, 正是这个形状。
+
+修法是照 `MemberFn` 臂走, 差别只在 `class: Option<String>`: 成员运算符 `Some(类名)`,
+非成员运算符 `None` —— 后者就是自由函数, 作用域规则同 `FreeFn` (`env.class.take()`,
+不是 `replace`)。
+
+### D288: 类体是完整类上下文, 使用点必须落在**包围类之后**
+
+补上 D287 后 `m1` 不再报「未声明」, 却换了一堵新墙:
+`invalid use incomplete type 'wi'`。`DCC_DECL_ORDER` 直接指出病因:
+
+```
+Class(pair_) | Fn(__dcc_tplfn_maybe_ne_0_wi_wi) | Class(wi) | Fn(main)
+[dcc-incomplete] 'wi' <- global :: fn(__dcc_tplfn_maybe_ne_0_wi_wi) :: block()
+```
+
+实例排在 `Class(wi)` **之前** —— 因为使用点在 `wi` 体里, 而 `point.top` 记的是使用点
+所在的那条**顶层声明**。D247 那条规则 (「实例落在首次请求点」) 对基类子句、按值成员
+都对, 但对**成员函数体里的使用**差一格: [class.mem]/7 规定类在它的成员函数体里已算
+完整, 所以那次使用要到「包围类之后」才发生 ([temp.point]/1 的 POI 跟着使用点走)。
+
+`/tmp/d287/{m3,m4,m5,m6}.cpp` 把这条判据钉死: 类外成员定义 (m3) 与类模板实例
+(m4, 它的成员体本就被 D74 延到 pass 3) 一直是对的, 只有**普通类体内的内联体**
+(m1/m5/m6, 成员名不限, 运算符也一样) 落错格 —— 即这不是运算符的问题, 而是一整族
+「类体内联成员体 ⇒ 实例化点」的问题, D287 只是让运算符也加入了它。
+
+两条半各守一面:
+1. **落位** (`fn_inst_point` / `eff_fn_top`): 走查处在类体里时, 函数特化的实例化点
+   取 `point.top + 1` (命名空间链同时作废 —— 链描述的是「类体内第 k 条」, 而本规则
+   要的正是「这个类之后」)。只对**函数**特化生效: 类实例在被使用的那一格就要能量
+   尺寸 ([class]/2), 延后只会更残缺, 所以 `inst_point` 原样不动。
+2. **调用只需要声明**: 定义后移一格后, 类体里的调用点在 sema pass 2 走到该类时符号
+   还没登记 ⇒ 会在原使用点补一枚**纯声明孪生体** (`CppBody{is_decl:true}`)。这与
+   普通 C++ 的「原型 + 定义」完全同形: `find_fn_redeclaration` 合并同一实体, 符号
+   身份与发射记账不变 (不是把定义丢掉, 也不是发两份体)。
+3. `ensure_fn_instance` 去重支的 cap 同步改用 `eff_fn_top()` —— 用未后移的 `point.top`
+   会把这枚实例再按回包围类**之前**, 等于撤销本条修复。
+
+### 判据 (逐值 oracle)
+
+| 夹具 | 形状 | g++ | dcc |
+|---|---|---|---|
+| `/tmp/d287/m1.cpp` | 类体内联 `operator==` 调自由模板 | 7 | **7** |
+| `/tmp/d287/m2.cpp` | 同上但实参是 `int` (体里 `a.v` 非法) | 拒绝 | **拒绝**: `member access on non-class type` (推导成功**之后**的诊断) |
+| `/tmp/d287/m3.cpp` | 类外成员定义 | 7 | 7 |
+| `/tmp/d287/m4.cpp` | 类模板实例的成员体 | 7 | 7 |
+| `/tmp/d287/m5.cpp` | 类体内联**普通命名**成员函数 | 7 | **7** |
+| `/tmp/d287/m6.cpp` | 实参是别的类的**临时量** | 3 | 编得过但**段错误** (⇒ D289, 见下) |
+| `/tmp/d287/m7.cpp` | m6 改用具名局部量 | 3 | 3 |
+| `/tmp/d287/m10.cpp` | m1 包进 `namespace N` | 7 | **7** (后移落在容器体内下标上) |
+| `/tmp/d287/m11.cpp` | m10 的类模板版 (实例类成员体) | 7 | **7** |
+
+回归面: `/tmp/d280/{r1..r5}` 全 7, `/tmp/d275/{v1,v2,p3,k1}` 1/1/1/16,
+`/tmp/d278/{o1,o2}` 7/7, `/tmp/d284/s1` 7, `/tmp/d286/v1` 7, `/tmp/d287/t3` 3;
+`/tmp/d268/e1.cpp` 仍如实被拒 (`out-of-line member 'test': unknown class
+'is_a_helper<int *>'`)。`cargo test --release` = **2289 passed / 2 既有失败**。
+
+### 顺带查出的**既有**错值 (台账 #64, D289)
+
+`m6` 一度显示 dcc 段错误, 二分后与 D287/D288 无关 (`/tmp/d287/t1.cpp` 连模板都没有):
+
+```bash
+objdump -d t1.dcc.o   # 传临时量:  mov -0x40(%r13),%rax  -> %rdi   (取值!)
+objdump -d t3.dcc.o   # 传具名量:  lea -0x40(%r13),%rax  -> %rdi   (取地址)
+```
+
+临时量本身**被正确物化并零初始化**了, 错的是把「绑定到引用形参的类类型右值」按
+**值**传了过去。`g (pair_ {})` 直接段错误, 而段错误至少还看得见 —— 同一形状落在
+`const T&` + 只读第一个字段的代码里就是静默错值。这是下一站 (D289)。
+
+### 普查 (D287+D288 之后)
+
+**通过 8 / 失败 26** —— 与上一站同数 (`genchecksum gengenrtl gengtype-{lex,parse,state}
+genmodes genversion`), 因为 #23 的首错遮蔽: 一堵墙消失只是让**下一堵**显形。榜首整族换人:
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `member does not belong to this class hierarchy` |
+| 4  | `member access on non-class type` |
+| 2  | `OpaqueStmt(...)` |
+| 1  | `no matching function for call to 'maybe_ne(t_poly_int_n1_ushort, ushort)'` |
+| 1  | `'Traits' not found in qualified name` |
+
+`undeclared identifier: maybe_ne` 那一族 (18 只) 全部走完, `is-a.h` 那一族 (先前 18 只)
+也早已走完 —— 十站里第三次看到「同一枚 18」整族换人, 这正是遮蔽效应下唯一的正向指标。
+
+**命名空间那一轴的补修**: 首版只把顶层锚点 +1, 实测在 `namespace N` 里 (m10) 也编得过,
+但那会把实例挤出容器 (`is_named_namespace_at` 闸门不命中 → 落回顶层), 而实例形参里
+`wi` 的限定拼写只在 `N` 内解析得到。改成**与链同轴后移**: 有链时 `ns[0].local += 1`
+(容器还是那个命名空间), 无链时才动 `top`; 孪生声明留在原始请求点 (与定义同容器,
+作用域不分叉)。补修前后的普查逐条一致 (8/26, 同一张首错表) —— 这条不是吞吐量,
+是**落位作用域的正确性**, 判据是 m10/m11 与新增的两条单测。
+
+单测 (release 套件 2291 passed / 2 既有失败):
+* `cpp::native::tests::d287_call_inside_an_operator_body_reaches_deduction`
+* `cpp::native::tests::d288_instance_requested_from_a_class_body_is_declared_before_and_defined_after`
+  —— 后者钉的是**终序**: 实例定义排在 `struct:wi` 之后、且只发一份体 (前置孪生体不得
+  产生第二份体)；「使用点先看到声明」由降低本身担保。
+
+**下一站 (D290)**: `member does not belong to this class hierarchy` —— 该诊断出自
+[`src/cpp/sema.rs:3189`](../src/cpp/sema.rs) 的 `adjust_pointer_to_member_base`,
+即「按成员所属基类子对象调整指针」这一步找不到成员的 owner。D77 收过一形
+(他类**静态**成员被当隐式 this 调用), 这次是另一形。第一步仍是让错误**可定位**
+(打出成员名 + 访问类型 + 成员所属类), 再定性。

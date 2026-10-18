@@ -508,6 +508,7 @@ fn instantiate_templates_from_decls(
         no_match: None,
         dep_params,
         point: InstPoint::default(),
+        in_class_ctx: false,
         aliases,
         // 工作表初值: 每个顶层声明带上它的**使用点下标** (`collect_templates`
         // 的 `live` 同一坐标系: 只数非模板顶层声明, 才与 `filter_template_decls`
@@ -657,6 +658,9 @@ fn instantiate_templates_from_decls(
         }
         // 2) 函数模板调用 (显式实参 + 隐式推导), 就地改写被调名
         r.point = item.point.clone();
+        // D288: 每一项的走查都从**顶层**开始, 上一项留下的完整类上下文位必须清零,
+        // 否则顶层声明里的调用会被误判成类体内的调用而延后落位。
+        r.in_class_ctx = false;
         r.decl(&mut item.decl);
         if let Some(i) = item.out_index {
             r.deps[i].append(&mut r.pending);
@@ -1291,6 +1295,16 @@ struct TplResolver<'a> {
     /// 当前使用点的**实例化点** (见 [`InstPoint`])。由工作表主循环在每个项 /
     /// 每个类模板引用前设置, `decl` 走查器在下降进命名空间体时逐段延长。
     point: InstPoint,
+    /// D288: 当前走查是否**位于某个类体之内** (由 [`TplResolver::decl`] 的
+    /// `CppDecl::Class` 臂置位, 嵌套类不重复置位)。
+    ///
+    /// 本类型存在的理由 = [class.mem]/7: 类在它自己的**成员函数体**里视为已完整
+    /// (complete-class context), 所以体里那次使用要到「包围类之后」才发生 ⇒ 它请求
+    /// 的函数特化必须落在**这个类之后**, 否则实例体里的 `a.v` 撞上
+    /// `invalid use incomplete type` (实测 `wi::operator==` 里调 `maybe_ne (*this, o)`)。
+    /// 而调用点只需要**声明**, 所以这一位同时触发 [`TplResolver::ensure_fn_instance`]
+    /// 里的「使用点纯声明孪生体」—— 定义晚到, 名字先就位。
+    in_class_ctx: bool,
     /// D195: 作用域级别名表 (`T` -> 目标类型), 供引用走查器穿透别名。共享一份,
     /// 每个队列项的 `RefSink` 只 `clone` 一个 `Rc`。
     aliases: std::rc::Rc<HashMap<String, MangleType>>,
@@ -1621,6 +1635,49 @@ impl<'a> TplResolver<'a> {
         }
     }
 
+    /// [`TplResolver::fn_inst_point`] 的**顶层轴**投影 —— `caps` 只描述顶层锚点
+    /// (命名空间体内下标由 `finalize_out` 的 `eff_local` 那条同构收紧), 所以这里的
+    /// 判据必须与 `fn_inst_point` 落在同一坐标轴上: 有链时后移发生在体内下标那一轴,
+    /// 顶层锚点不动; 无链时才动 `top`。
+    fn eff_fn_top(&self) -> usize {
+        if self.in_class_ctx && self.point.ns.is_empty() {
+            self.point.top + 1
+        } else {
+            self.point.top
+        }
+    }
+
+    /// D288: **函数**特化的实例化点 = 完整类上下文里再后移一格。
+    ///
+    /// [class.mem]/7 把成员函数体算作「类已完整」的上下文, 所以体里那次使用发生在
+    /// 包围类**之后** ([temp.point]/1 的 POI 跟着使用点走)。类实例不走这条路:
+    /// 类在被使用的**那一格**就要能定尺寸, 提前才是对的, 延后反而残缺。
+    ///
+    /// 「后移一格」落在哪一轴上由链决定: 使用点在命名空间体内时, 包围类是**那个容器
+    /// 的第 k 条**, 于是后移的是 `ns[0].local` 而不是顶层 `top` —— 顶层锚点一旦 +1,
+    /// `merge_instantiated` 的 `is_named_namespace_at` 闸门就不再命中, 实例会掉到
+    /// 命名空间**外面**去, 而它的形参类型 (`wi` 的限定拼写) 只在 `N` 里解析得到。
+    /// 无链时 (源类就在顶层) 才动 `top`。
+    fn fn_inst_point(&self, def_anchor: usize) -> InstPoint {
+        if !self.in_class_ctx {
+            return self.inst_point(def_anchor);
+        }
+        let mut raised = self.point.clone();
+        match raised.ns.first_mut() {
+            Some((_, local)) => *local += 1,
+            None => raised.top += 1,
+        }
+        if raised.top >= def_anchor {
+            raised
+        } else {
+            // 定义锚点更靠后: 链是相对使用点记的, 这时作废 (与 `inst_point` 同规)
+            InstPoint {
+                top: def_anchor,
+                ns: Vec::new(),
+            }
+        }
+    }
+
     /// 实例化一个类模板引用; 已处理过 / 名字不是类模板时跳过,
     /// **已知类模板实例化失败** 报硬错误 (见函数尾的 M52 注释).
     /// D264 [local.classes]: 这批实参提到了本项**体里**引入的块作用域类型名吗?
@@ -1781,15 +1838,18 @@ impl<'a> TplResolver<'a> {
             let hit = self.fn_slot.get(&key).copied();
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!(
-                    "[tpl] fndedup key={} slot={:?} current_out={:?} top={}",
+                    "[tpl] fndedup key={} slot={:?} current_out={:?} top={} eff_top={}",
                     key,
                     hit,
                     self.current_out,
-                    self.point.top
+                    self.point.top,
+                    self.eff_fn_top()
                 );
             }
             if let Some(slot) = hit {
-                self.caps.push((slot, self.point.top));
+                // D288: cap 必须与**定义的实际落位**同判据 —— 用未后移的 `point.top`
+                // 会把这枚实例重新按回包围类**之前**, 等于把本条修复撤销。
+                self.caps.push((slot, self.eff_fn_top()));
                 if let Some(cur) = self.current_out {
                     if slot != cur && !self.pending.contains(&slot) {
                         self.pending.push(slot);
@@ -1859,9 +1919,29 @@ impl<'a> TplResolver<'a> {
                     }
                 }
             }
-            let point = self.inst_point(anchor);
+            let point = self.fn_inst_point(anchor);
             let out_idx = self.push_out(point.clone(), renamed.clone());
             self.fn_slot.insert(key, out_idx);
+            // D288: 定义落在包围类**之后**, 而使用点在类体里 —— 调用只需要声明
+            // ([dcl.fct]/6 的完整性要求只在定义上)。于是在原始使用点补一枚
+            // 「纯声明孪生体」: 声明 + 定义是同一实体的两条声明, sema 端由
+            // `find_fn_redeclaration` 合并 (与普通 C++ 原型 + 定义完全同形),
+            // 符号身份与发射记账都不变。
+            // 判据是**位置**而非「在类体里」: 只有定义确实排在本次请求点之后才需要
+            // 这枚前置声明 (比较两轴: 顶层锚点 + 容器体内下标, 与 `fn_inst_point`
+            // 的后移同一坐标)。孪生体留在原始请求点, 与定义同容器, 作用域不会分叉。
+            let def_after_use = (point.top, point.ns.first().map(|(_, l)| *l))
+                > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
+            if self.in_class_ctx && def_after_use {
+                let mut fwd = renamed.clone();
+                if let CppDecl::FreeFn { body, .. } = &mut fwd {
+                    *body = CppBody {
+                        stmts: Vec::new(),
+                        is_decl: true,
+                    };
+                }
+                self.push_out(self.point.clone(), fwd);
+            }
             self.queue.push_back(QueueItem {
                 decl: renamed,
                 out_index: Some(out_idx),
@@ -2218,6 +2298,12 @@ impl<'a> TplResolver<'a> {
         };
         if let Some(called) = called {
             if self.name_hidden_by_current_class(&called) {
+                if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                    eprintln!(
+                        "[tpl] d107-guard name={} class={:?}",
+                        called, self.env.class
+                    );
+                }
                 return;
             }
         }
@@ -2519,6 +2605,14 @@ impl<'a> TplResolver<'a> {
         // 独立成站 (见收敛计划 §0.3 登记)。
         if !self.reg.has_template_named(&name) || self.env.plain_fns.contains(&name) {
             // 非模板名 / 已有同名普通函数: 让 sema 的常规重载决议接手
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!(
+                    "[tpl] b-skip name={} tpl={} plain={}",
+                    name,
+                    self.reg.has_template_named(&name),
+                    self.env.plain_fns.contains(&name)
+                );
+            }
             return;
         }
         let mut tys: Vec<MangleType> = Vec::with_capacity(args.len());
@@ -2645,6 +2739,30 @@ impl<'a> TplResolver<'a> {
                 self.env.pop_scope();
                 self.env.class = prev;
             },
+            // D287: 运算符函数此前**没有重写臂** (落进 `_ => {}`), 于是体里的模板
+            // 调用永不经 `fn_call_site` —— `tree.h` 的 `bool operator== (const rtx
+            // &)` 里 `maybe_ne (...)` 就这样直落 sema 报 `undeclared identifier`。
+            // 收集侧早在 D199 就有本臂, 重写侧漏掉是同一函数的两半只做了一半。
+            // `class: Option`: 成员运算符 Some(类名), 非成员运算符 None —— 后者是
+            // 自由函数, 作用域规则同 `FreeFn` (`take`, 不是 `replace`)。
+            CppDecl::OperatorFn {
+                class,
+                params,
+                body,
+                ..
+            } => {
+                let prev = match class {
+                    Some(c) => self.env.class.replace(c.clone()),
+                    None => self.env.class.take(),
+                };
+                self.env.push_scope();
+                for (n, t) in params.iter() {
+                    self.env.declare(n.clone(), t.clone());
+                }
+                self.body(body);
+                self.env.pop_scope();
+                self.env.class = prev;
+            },
             CppDecl::Ctor {
                 class,
                 params,
@@ -2673,9 +2791,13 @@ impl<'a> TplResolver<'a> {
             },
             CppDecl::Class(c) => {
                 let prev = self.env.class.replace(c.name.clone());
+                // D288: 类体是完整类上下文 ([class.mem]/7) —— 嵌套类不重复置位,
+                // 因为要后移的只是「最外层那个顶层声明之后」这一格。
+                let prev_ctx = std::mem::replace(&mut self.in_class_ctx, true);
                 for m in c.members.iter_mut() {
                     self.decl(m);
                 }
+                self.in_class_ctx = prev_ctx;
                 self.env.class = prev;
             },
             CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
@@ -11672,6 +11794,101 @@ template<> struct ci<0> { using type = long; };
         let td = format!("{BAIT}int g (rtx p) {{ as_a<rtx> (p->u.fld[3].rt_rtx); return 1; }}\n");
         d279_emitted_fn_names_of_src(&td)
             .expect("D285: 形参写 typedef 名 `rtx` 时同一条链也必须推得出");
+    }
+
+    /// D288: 列出降级产物里**顶层声明**的顺序标签 (`fn:<名>` / `struct:<名>`)。
+    /// 落位问题只能从终序看出来: 「实例编得过」分不清定义在类之前还是在之后,
+    /// 而这两种落位分别对应 `invalid use of incomplete type` 与符号未登记。
+    fn d288_emitted_top_level_labels_of_src(src: &str) -> Result<Vec<String>, String> {
+        let mut p = CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().map_err(|e| format!("parse: {e:?}"))?;
+        let out = lower_decls_native(&decls).map_err(|e| format!("{e}"))?;
+        Ok(out
+            .prog
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                ast::Decl::Func(f) => Some(format!("fn:{}", f.name.name)),
+                ast::Decl::StructDef(sd) => Some(format!("struct:{}", sd.name.name)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// D287: 重写侧的 `decl` 走查器缺 `OperatorFn` 臂时, 运算符体**整个不被走查**,
+    /// 体里的自由函数模板调用既不入工作表也不被改写 —— `gcc/poly-int.h:1248` 的
+    /// `#define known_eq (A, B) (!maybe_ne (A, B))` 被 `poly_int` 一族成员
+    /// `operator==` 展开使用, 实测 18 只 generator TU 停在
+    /// `undeclared identifier: maybe_ne (使用点: operatoreq)`。
+    /// 收集侧 (D199) 早有这条臂, 两侧不对称就是「引用得到、单态化不到」。
+    #[test]
+    fn d287_call_inside_an_operator_body_reaches_deduction() {
+        const SRC: &str = "template <typename Ca, typename Cb>\n\
+             inline bool maybe_ne (const Ca &a, const Cb &b) { return a.v != b.v; }\n\
+             struct wi { int v; bool operator== (const wi &o) const { return !maybe_ne (*this, o); } };\n\
+             int g (wi *p, wi *q) { return (*p == *q) ? 7 : 3; }\n";
+        let fns = d279_emitted_fn_names_of_src(SRC)
+            .expect("D287: 成员 `operator==` 体里的自由模板调用必须被单态化");
+        assert!(
+            fns.iter()
+                .any(|n| n.starts_with("__dcc_tplfn_") && n.contains("maybe_ne")),
+            "`maybe_ne` 的实例必须真的发出来, 实得: {fns:?}"
+        );
+    }
+
+    /// D288 [class.mem]/7 + [temp.point]/1: **普通类的内联成员体**里请求的函数特化,
+    /// 其实例化点在「包围类之后」—— 类在体里已算完整, 实例体里的 `a.v` 才成立
+    /// (`invalid use of incomplete type 'wi'` 就是这个后移没做, 实测 18 只 TU)。
+    /// 后移不能把调用点一起推空: 调用只需要**声明** ([dcl.fct]/6 的完整性要求只在
+    /// 定义上), 所以使用点还要留一枚纯声明。两条各断一面, 命名空间内的同形 (m10)
+    /// 也一起钉 —— 那一形的后移落在容器体内下标上, 不是顶层锚点。
+    #[test]
+    fn d288_instance_requested_from_a_class_body_is_declared_before_and_defined_after() {
+        const COMMON: &str = "template <typename Ca, typename Cb>\n\
+             inline bool maybe_ne (const Ca &a, const Cb &b) { return a.v != b.v; }\n";
+        // 非运算符的普通命名成员同样成立: 这条墙不属于运算符, 属于「类体内联体」。
+        let plain = format!(
+            "{COMMON}struct wi {{ int v; int eq (const wi &o) const {{ return maybe_ne (*this, o) ? 1 : 7; }} }};\n\
+             int g (wi *p, wi *q) {{ return p->eq (*q); }}\n"
+        );
+        let labels = d288_emitted_top_level_labels_of_src(&plain)
+            .expect("D288: 类体内联成员体里的调用要能降低");
+        let inst: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("fn:__dcc_tplfn_") && l.contains("maybe_ne"))
+            .map(|(i, _)| i)
+            .collect();
+        let class_at = labels
+            .iter()
+            .position(|l| l == "struct:wi")
+            .expect("D288: 包围类必须在终序里");
+        assert_eq!(
+            inst.len(),
+            1,
+            "实例**定义**只许发一次 (使用点那枚孪生体是纯声明, 不产生第二份体), 终序: {labels:?}"
+        );
+        assert!(
+            inst[0] > class_at,
+            "定义必须排在包围类**之后** (类在成员体里已完整), 终序: {labels:?}"
+        );
+        // 「使用点先看到声明」这一半由**降低本身**担保: 少了那枚前置声明,
+        // `wi::eq` 的体在类那一格就查不到符号, 上面那句 expect 会直接失败。
+
+        let ns = format!(
+            "namespace N {{\n{COMMON}\
+             struct wi {{ int v; bool operator== (const wi &o) const {{ return !maybe_ne (*this, o); }} }};\n\
+             }}\n\
+             int g (N::wi *p, N::wi *q) {{ return (*p == *q) ? 7 : 3; }}\n"
+        );
+        let labels = d288_emitted_top_level_labels_of_src(&ns)
+            .expect("D288: 命名空间内的同形 (后移落在容器体内下标) 也要能降低");
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with("fn:__dcc_tplfn_") && l.contains("maybe_ne")),
+            "命名空间里的类体调用同样要发出实例, 实得: {labels:?}"
+        );
     }
 
     /// D268: 列出降级产物里所有**实例类**名 (`__dcc_template_` 前缀)。
