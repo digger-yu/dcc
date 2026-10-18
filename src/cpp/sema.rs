@@ -6087,7 +6087,22 @@ impl Sema {
                     }
                 }
                 if syms.is_empty() {
-                    return Err(format!("undeclared identifier: {}", name));
+                    // 与下面 `is not a value` 同一口径: 诊断必须说得出**在哪一处**没找到
+                    // 这个名字。真实头文件里一个 `maybe_ne` 可能出现在几十个点, 只给
+                    // 「未声明」就等于让人整文件二分 (本站实测就是拿这条墙起步的)。
+                    let site = self
+                        .current_fn_sym
+                        .and_then(|s| self.get_symbol(s).map(|x| x.name.clone()))
+                        .or_else(|| {
+                            self.current_class
+                                .and_then(|c| self.get_symbol(c.as_symbol()))
+                                .map(|x| x.name.clone())
+                        })
+                        .unwrap_or_else(|| "<global>".to_string());
+                    return Err(format!(
+                        "undeclared identifier: {} (使用点: {})",
+                        name, site
+                    ));
                 }
                 // [basic.name]/1 + [basic.lookup.unqual]: 同一个标识符可以**同时**
                 // 表示一个类型和一个对象 —— GCC `machmode.h:97 + 104` 正是
