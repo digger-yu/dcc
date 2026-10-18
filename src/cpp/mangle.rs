@@ -72,6 +72,24 @@ impl CvBits {
         !self.is_const && !self.is_volatile
     }
 
+    /// D276: 类型**身份键** (`type_key` / 实例名) 里的 cv 标记, 唯一一份书写。
+    ///
+    /// 无限定时返回**空串**, 所以这条改动只给带 cv 的实参产生新键, 既有 key 与实例名
+    /// 逐字不变 —— 这是 D87 把 `to_cv` 加进类型模型后**欠下的最后一格**: 字段有了,
+    /// 身份编码里却没人读它 (`type_key` 当时写的是 `Pointer { to: t, .. }`), 于是
+    /// `const S *` / `S *` / `volatile S *` 在特化身份上塔成同一个键。实测
+    /// `/tmp/d275/p3.cpp` (只特化 `tr<int *>`, 问 `tr<volatile int *>::v`) 给 2,
+    /// g++ 给 1 —— 为某个特化写的实现被静默套到另一个类型上。
+    /// 顺序固定 (`c` 在前 `v` 在后), 不随字段遍历漂移。
+    pub fn key_tag(self) -> &'static str {
+        match (self.is_const, self.is_volatile) {
+            (false, false) => "",
+            (true, false) => "c_",
+            (false, true) => "v_",
+            (true, true) => "cv_",
+        }
+    }
+
     /// 把两个来源的 cv 合并（声明符的 `const` 与类型说明符的 `const` 可同时出现）。
     pub fn union_with(self, other: Self) -> Self {
         Self {
