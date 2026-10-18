@@ -5133,7 +5133,28 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
         // 代入规则与下面 [`CppExpr::Ident`] 臂**同源** (类型形参 → 实参类名);
         // 逐段判断而不是只判首段: 命名空间段与形参同名即代入, 不同名原样保留,
         // 因此既有 `std::x` / `ns::Cls::y` 的替换结果逐字不变。
+        //
+        // D299: 形参绑到的实参是 **template-id** (`template<K, typename Traits =
+        // default_hash_traits<K>> class hash_set` 的 `Traits::hash (k)`, 真源
+        // `gcc/hash-set.h:35-39,58`) 时, 那不是一个可以塞进限定名段里的**名字** ——
+        // 目标是 `default_hash_traits<K>::hash`, 只能换成源语法同一形态的节点
+        // [`CppExpr::TplStaticAccess`] (parser 写 `Tpl<Args>::m` 时产的就是它, D270
+        // 已教会 sema 沿这枚节点解析静态成员函数)。留在段里 = 裸形参名 = 同一个
+        // 硬错; 换成实例名则要在代入点重算实例身份, 而实例身份只能在
+        // [`TemplateRegistry`] 那条唯一归一路径上算 (D170), 本函数没有 reg。
+        // 因此这里只做**保结构的改写**, 不猜名字。
         CppExpr::QualifiedAccess(path, name) => {
+            if let [seg] = path.as_slice() {
+                if let Some(MangleType::Template { name: tn, args: ta }) =
+                    params.iter().position(|p| p == seg).and_then(|idx| args.get(idx))
+                {
+                    return CppExpr::TplStaticAccess {
+                        name: tn.clone(),
+                        args: ta.clone(),
+                        member: name.clone(),
+                    };
+                }
+            }
             let mut new_path = Vec::with_capacity(path.len());
             for seg in path {
                 match params.iter().position(|p| p == seg).and_then(|idx| args.get(idx)) {
@@ -6000,6 +6021,53 @@ mod tests {
                 "{:?}",
                 CppExpr::QualifiedAccess(
                     vec!["std".to_string(), "move".to_string()],
+                    "x".to_string()
+                )
+            )
+        );
+    }
+
+    /// D299: 形参绑到的实参是 **template-id** 时, 限定名 `Traits::hash` 必须换成
+    /// `TplStaticAccess` —— 源语法写 `Tpl<Args>::m` 时 parser 产的就是这枚节点,
+    /// sema 的 D270 那条通道认它。
+    ///
+    /// 触发源 `gcc/hash-set.h:35-39,58`:
+    /// ```cpp
+    /// template<typename KeyId, typename Traits = default_hash_traits<KeyId> >
+    /// class hash_set { bool add (const KeyId &k) { ... Traits::hash (k) ... } };
+    /// ```
+    /// 复现 `/tmp/d299/a8.cpp` (实参换成普通类名 `/tmp/d299/a7.cpp` 一直通过 ——
+    /// 差别只在实参是不是 template-id), 修前 19 只 generator TU 的首错。
+    #[test]
+    fn substitute_expr_rewrites_qualified_segment_bound_to_a_template_id() {
+        let params = vec!["KeyId".to_string(), "Traits".to_string()];
+        let args = vec![MangleType::Int, t("dflt", &[MangleType::Int])];
+        let e = CppExpr::QualifiedAccess(vec!["Traits".to_string()], "hash".to_string());
+        assert_eq!(
+            format!("{:?}", substitute_expr(&e, &params, &args)),
+            format!(
+                "{:?}",
+                CppExpr::TplStaticAccess {
+                    name: "dflt".to_string(),
+                    args: vec![MangleType::Int],
+                    member: "hash".to_string(),
+                }
+            ),
+            "template-id 实参必须保结构下发, 不许留下裸形参名"
+        );
+        // 反向半边: **多段**限定名里那一枚 template-id 无法在 `path` 中建模
+        // (`TplStaticAccess` 只有一枚限定符), 逐段代入规则对它不适用 —— 原样保留,
+        // 由 sema 那层发它既有的硬错。这一条钉住「不能表示就不猜」。
+        let deep = CppExpr::QualifiedAccess(
+            vec!["Traits".to_string(), "Inner".to_string()],
+            "x".to_string(),
+        );
+        assert_eq!(
+            format!("{:?}", substitute_expr(&deep, &params, &args)),
+            format!(
+                "{:?}",
+                CppExpr::QualifiedAccess(
+                    vec!["Traits".to_string(), "Inner".to_string()],
                     "x".to_string()
                 )
             )

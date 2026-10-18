@@ -4113,3 +4113,85 @@ qualified name` (19 只), 次位 `member access on non-class type` (4 只)。D29
   从弃答变成必答, 于是这条保守防线少了一格覆盖 —— 若两个不同作用域的同短名类各有一枚
   `operator[]` 且返回类型不同, 现在会误筛而不是弃答。风险点已在代码注释里点名, 尚无真源
   实例命中。
+## D299: 形参绑到 **template-id 实参** 时, 限定名不能只换一个名字
+
+### 怎么撞上的
+
+D298 之后榜首是 `'Traits' not found in qualified name` (**19 只** generator TU)。这条硬错
+只给末段名, 看不出整条限定链死在哪个声明里 —— 用既有的两件套直接定位:
+`DCC_SEMA_TRACE=1` 的逐条顶层声明打点 (D199 装的) + 限定名解析失败处的 `QUALFAIL` 痕。
+`gcc/genopinit.cc` 的最后一条打点与失败痕:
+
+```
+[sema-trace] Class(__dcc_template_hash_set_p_struct rtx_def_n0_t_default_hash_traits_p_struct rtx_def)
+[sema-trace] QUALFAIL path=[Traits] name=hash idx=0 in=add
+```
+
+即 `gcc/hash-set.h:35-39,58` ——
+`template<typename KeyId, typename Traits = default_hash_traits<KeyId> > class hash_set`
+的 `add` 体里 `Traits::hash (k)`。
+
+### 二分出唯一的因子: 实参是不是 template-id
+
+四只最小探针 (`/tmp/d299/`), 同一形只换实参的写法:
+
+| 探针 | Traits 的实参 | 成员 | af901d6 | D299 后 |
+| --- | --- | --- | --- | --- |
+| a7 | `tr` (普通类名) | 非 static | 通过 = g++ | 通过 |
+| a3 | `tr` | static | 通过 | 通过 |
+| a8 | `dflt<int>` (template-id) | static | **`'Traits' not found in qualified name`** | 通过 = g++ |
+| a9 | `dflt<int>` | 非 static | 同上 | 通过 |
+
+static / 非 static 与「默认实参」都不是因子 (a4b 显式写出第二枚实参同样翻车), **实参的
+写法是 template-id** 才是。
+
+### 定性: 一处代入规则只建模了「实参是一个类名」
+
+`template::substitute_expr` 的 `QualifiedAccess` 臂 (D219 装的那条) 写成
+`Some(MangleType::Class(n)) => push(n)`, 其余形态一律 `push(seg.clone())` —— 于是
+`Traits = dflt<int>` 时代入**整条不生效**, 段里留下的还是裸形参名 `Traits`, sema 在第一段
+就断。这不是「查找少了作用域」, 是**替换后的表达式形状不够**: 限定名的段是一串
+`String`, 装不下「带实参表的限定符」。
+
+### 修法: 换成源语法同一形态的节点, 不猜名字
+
+`CppExpr::TplStaticAccess { name, args, member }` 正是 parser 面对源码
+`Tpl<Args>::m` 时产的那枚节点 (M29), 而 D270 已经教会 sema 沿它解析静态成员函数。
+所以代入规则补一臂: **单段**限定名的那一枚段是形参、且其实参是
+`MangleType::Template{…}` 时, 整条换成 `TplStaticAccess{name, args, member}` ——
+实参表原样带走, 不在代入点重算实例名 (实例身份只能在 `TemplateRegistry` 那条唯一归一
+路径上算, D170; `substitute_expr` 没有 reg, 硬造一份第二编码器正是本项目反复出事的形状)。
+
+**多段**限定名 (`Traits::Inner::x`) 不换: 那一形需要「限定链中间带实参表」的表达式节点,
+本层表示不了 ⇒ 原样保留 ⇒ sema 发它既有的硬错。宁可不代入, 不许猜成半个名字。
+测试 `substitute_expr_rewrites_qualified_segment_bound_to_a_template_id` 把正反两半都钉住
+(反向那半同时钉住「命名空间段不许被动」)。
+
+### 榜首确实前进了 (这是 D298 之后第一条真推进)
+
+`JOBS=3` generator census: 19 只 `'Traits'` **全部消失**, 换成
+`unknown class type: __dcc_template_hash_table_t_default_hash_traits_p_struct
+rtx_def_n0_xcallocator_xcallocator::iterator` (**18 只** + 1 只 `nofree_string_hash`
+变体 = 19 只)。pass 仍 **8/34**。
+
+新榜首的形状是 `hash_table<Traits, Lazy>::iterator` —— **类模板实例的嵌套类**在限定名
+里取不到, 与 #72 (D296, 交叉夹具 `d115` 的 `invalid use of incomplete type 'entry'`) 同族,
+现在它有 18 只 TU 的权重。立站时把 census 这一条一起带上。
+
+### 顺带查到的另一条 (不属本站)
+
+`/tmp/d299/a2.cpp`: 类模板的**嵌套 struct 的静态成员** `entry::hash` 里写
+`Traits::hash (x)`, 实参是普通类名 `tr` (所以与本站无关), 编得过但**值是错的**
+(g++ 7, dcc 非 7)。af901d6 与本站修后同样错 ⇒ 先于本站存在, 立号 **#76 (D300)**。
+符号表里 `__dcc_template_hash_map_int_int_tr_entry_hash_RKi` 有实体, 同文件的
+`tr_hash_RKi` 落在 value=0 —— 这条是静默错值 (红线类), 优先级按 #72/#76 同族一起排。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_template/formal_param_bound_to_template_id_qualifier.cpp` (新,
+  四枚 printf 观察逐字节): `tplid=22 named=22 eq=1 ne=0` —— template-id 实参与普通类名
+  实参必须给出**同一个值**, 且成员函数模板参数 (`KeyId`) 在同一条链上照常代入。
+* `src/cpp/template.rs` 的单测一正一反 (见上)。
+* 旧二进制对夹具本身跑不动 (`include file not found: cstdio` —— 那两个引用构建的 shim
+  搜索路径指向已删除的 worktree), 所以「修前翻车」的证据取 `/tmp/d299/{a8,a9}.cpp`
+  (无 include, 同一条因子), 在 af901d6 上实测硬错。
