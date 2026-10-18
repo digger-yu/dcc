@@ -1916,6 +1916,22 @@ impl Sema {
     ///   * `lookup_in_class` 报歧义 (菱形/多基类同名): 交回调用方, 由其给出既有诊断。
     fn static_member_of_class_scope(&self, cls: SymbolId, name: &str) -> ClassScopeMember {
         let (syms, ambiguous) = self.lookup_in_class(ClassId::from(cls), name);
+        if std::env::var("DCC_SEMA_TRACE").is_ok() {
+            // `Unknown` 有四条互不相干的原因 (类里没这个名字 / 重载集 / 歧义基类链 /
+            // 候选是类型名), 修法各不相同 —— 不分清就只能整文件二分。
+            eprintln!(
+                "[sema-trace] CLSSCOPE cls={} name={} amb={} cands=[{}]",
+                self.get_symbol(cls).map(|s| s.name.clone()).unwrap_or_default(),
+                name,
+                ambiguous,
+                syms.iter()
+                    .filter_map(|s| self
+                        .get_symbol(*s)
+                        .map(|i| format!("{}:{:?}:st={}", i.name, i.kind, i.is_static)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
         if ambiguous || syms.len() != 1 {
             return ClassScopeMember::Unknown;
         }
@@ -5724,8 +5740,33 @@ impl Sema {
                 // `!(kind is Method.. && !sym.is_static)` 判据与之同口径 (见
                 // `CxxSymbol::is_static` 的注释: 错位一个 `this` 就是实参错位 → 静默错值)。
                 // 访问检查也与 `Member` 臂同一口径 ([class.access.base]/1)。
-                for cls in self.template_instance_class_symbols(name, args) {
-                    match self.static_member_of_class_scope(cls, member) {
+                let tsc = self.template_instance_class_symbols(name, args);
+                if std::env::var("DCC_SEMA_TRACE").is_ok() {
+                    eprintln!(
+                        "[sema-trace] TPLSTATIC head={} n_args={} member={} classes={}",
+                        name,
+                        args.len(),
+                        member,
+                        tsc.iter()
+                            .filter_map(|c| self.get_symbol(*c).map(|s| s.name.clone()))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                }
+                for cls in tsc {
+                    let picked = self.static_member_of_class_scope(cls, member);
+                    if std::env::var("DCC_SEMA_TRACE").is_ok() {
+                        // 「类作用域里那个静态成员为什么没选中」有四种完全不同的原因
+                        // (实例类符号为空 / 该类里没有这个名字 / 重载集 / 不是 static),
+                        // 只看最终那条 `is not a value` 一律分不出来。
+                        eprintln!(
+                            "[sema-trace] TPLSTATIC cls={} member={} -> {:?}",
+                            self.get_symbol(cls).map(|s| s.name.clone()).unwrap_or_default(),
+                            member,
+                            picked
+                        );
+                    }
+                    match picked {
                         // 本站的覆盖面是**静态成员函数**。静态**数据**成员不放过去走:
                         // 类外定义 `int box_t<int*>::counter = 5;` 那份存储在 dcc 里根本
                         // 没有实体 —— 连非模板同形 `plain::counter` 也报 `'counter' is not
@@ -9022,6 +9063,36 @@ impl Sema {
             .then_some(ClassId::from(cls))
     }
 
+    /// D281 [class.static.mdecl]/1: 成员函数的**静态性只写在类内声明上** —— 类外定义
+    /// 不得重复 `static`。 normally 那条静态性由类内声明建的 Method 符号带着, 类外定义
+    /// 经 [`Self::build_function`] 的 `is_static |= …` 单调吸收合并。成员模板是唯一的
+    /// 例外: sema 不给 `CppDecl::Template` 成员建符号 (本文件那条臂, 台账 #44), 类外
+    /// 定义只能新建实体, 于是静态性在「声明那一行」丢失 —— 实测 `/tmp/d280/r1.cpp`
+    /// (`gcc/is-a.h:196` 声明 + `gcc/rtl.h:476` 类外定义) 把
+    /// `static bool test (U *p)` 建成**非静态**成员, 限定名调用如实报
+    /// `cannot use member function 'is_a_helper::test' without an object`。
+    /// 静态性的真源就是 AST 里那条类内声明, 这里按 (实例类, 成员名) 问它一次。
+    fn member_template_decl_is_static(&self, class_id: ClassId, member: &str) -> bool {
+        let Some(sym_name) = self
+            .get_symbol(class_id.as_symbol())
+            .map(|s| s.name.clone())
+        else {
+            return false;
+        };
+        let Some(body) = self.templates.inst_cache.values().find_map(|d| match d {
+            CppDecl::Class(c) if c.name == sym_name => Some(c),
+            _ => None,
+        }) else {
+            return false;
+        };
+        body.members.iter().any(|m| {
+            matches!(m, CppDecl::Template { decl, .. }
+                if matches!(&**decl,
+                    CppDecl::FreeFn { name, is_static, .. } | CppDecl::MemberFn { name, is_static, .. }
+                    if *name == member && *is_static))
+        })
+    }
+
     /// 类外定义 `int V::fv() { ... }`。
     fn build_out_of_line_member_fn(
         &mut self,
@@ -9076,11 +9147,31 @@ impl Sema {
             &param_tys.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
             quals.is_const,
         );
+        if std::env::var("DCC_SEMA_TRACE").is_ok() {
+            // 类外成员定义的实体只有两条来源: 类内已声明 (复用符号) 或这里新建。
+            // 「新建」那一支会不会进 `lookup_in_class` 读的那张类作用域表, 决定了
+            // 限定名调用 (`Cls<args>::m`) 能否看见它 —— 不打印就分不清「没建」与
+            // 「建在别的作用域」。
+            eprintln!(
+                "[sema-trace] OOLMEMBER class={} name={} existing={} in_class_scope={:?}",
+                class,
+                name,
+                existing.is_some(),
+                self.lookup_in_class(class_id, name).0
+            );
+        }
         // D-LINKAGE: 类外成员定义 (`Ret C::f() { }`) 的模糊链接只来自显式 `inline`
         // —— 类体外定义不享受 [class.member.functions]/1 的隐式 inline。g++ 实测:
         // 类内定义的 `S::m` = `W`, 类外定义的 `S::dm` = `T`。
-        let props = FnSym::method(Access::Public, owner, quals.is_const, quals.is_static)
-            .with_linkage(CxxLinkage::from_decl(false, quals.is_inline));
+        let props = FnSym::method(
+            Access::Public,
+            owner,
+            quals.is_const,
+            // D281: 类外定义不许写 `static`, 静态性只能来自类内声明; 成员模板那条声明
+            // 在 sema 没有符号, 于是这一位要从 AST 问 (判据见同名函数)。
+            quals.is_static || self.member_template_decl_is_static(class_id, name),
+        )
+        .with_linkage(CxxLinkage::from_decl(false, quals.is_inline));
         let props = match existing {
             Some(sym) => props.on_existing(sym),
             None => props,
@@ -9088,9 +9179,28 @@ impl Sema {
         // 体内成员名/`this` 的查找需要类上下文
         let saved_class = self.current_class;
         self.current_class = Some(class_id);
+        // D281 [class.member.lookup]/1: 成员名字属于**宿主类作用域**。类外定义第一次
+        // 引入这个成员时 (类内没有可复用的声明 —— 成员模板正是这一形: sema 不给
+        // `CppDecl::Template` 成员建符号, 台账 #44), 新符号留在原地 = 文件作用域,
+        // 两个后果都实测成立:
+        //   * `lookup_in_class` 看不见它, 于是限定名调用 `Cls<args>::test (p)` 只能
+        //     报 `tpl static access '…::test' is not a value` (`/tmp/d280/r1.cpp`,
+        //     真源 `gcc/is-a.h:196` 声明 + `gcc/rtl.h:476` 起成十处类外定义);
+        //   * 它反倒出现在**非限定**作用域链上 (同一处落回 `lookup_unqualified` 就
+        //     捞到了这个 Method) —— 那是 g++ 拒绝的裸调用形状。
+        // 换作用域只改变「符号登记在哪」和体内非限定查找的起点 ([basic.lookup.classref]
+        // 本就先看类作用域); Method 的链接名与此无关
+        // (`compute_linkage_name` 对 Method 直接返回 None)。
+        let saved_scope = self.current_scope;
+        if existing.is_none() {
+            if let Some(cs) = self.class_scope(class_id) {
+                self.current_scope = cs;
+            }
+        }
         // D176-C: 标记紧贴调用放下 (build_function 入口即消费)。
         self.deduce_ret = deduce;
         let method_sym = self.build_function(name, ret_ty, &param_tys, body, props)?;
+        self.current_scope = saved_scope;
         self.current_class = saved_class;
         // 只有类内未声明过的新成员才进 methods: 已声明的那条已在列表里,
         // 再推一次会让布局层把同一个虚函数登记成两条虚槽。
@@ -18683,6 +18793,48 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
                 .iter()
                 .any(|n| n == "__dcc_template_box_t_p_int_id_Pi"),
             "没有发出实例类静态成员的实体: {names:?}"
+        );
+    }
+
+    /// D281 [class.static.mdecl]/1 + [class.member.lookup]/1: 「为某个特化在**类外**
+    /// 定义一个成员模板」这一形, 静态性与成员归属都只写在类内声明上, 而 sema 不给成员
+    /// 模板建符号 (台账 #44) —— 于是类外定义新建的那枚实体必须
+    ///   (a) 登记在**宿主类作用域**里: 留在文件作用域时 `lookup_in_class` 查不到它,
+    ///       限定名 `Tpl<Args>::m` 只能报 `is not a value`, 同时这个名字反倒漏进
+    ///       **非限定**作用域链 (g++ 拒的裸调用形态);
+    ///   (b) 从 AST 里那条类内声明继承 `static`: 否则被当成要 `this` 的成员调用,
+    ///       实参错位 = 静默错值 (红线)。
+    /// 复现 `/tmp/d280/r1.cpp` / `r2.cpp` (真源 `gcc/is-a.h:196` 声明 +
+    /// `gcc/rtl.h:476` 类外定义), 两枚都取过 g++ 同值 (7)。
+    #[test]
+    fn d281_out_of_line_member_template_definition_binds_as_static_class_member() {
+        let src = "\
+            struct base_t { int code; };\n\
+            typedef base_t * btx;\n\
+            struct der_t { int x; };\n\
+            template <typename T> struct help_t\n\
+              { template <typename U> static int probe (U *p, int q); };\n\
+            template <> template <> int help_t<der_t *>::probe (btx p, int q)\n\
+              { return p->code * 10 + q; }\n\
+            template <typename T, typename U> int call (U *p, int q)\n\
+              { return help_t<T>::probe (p, q); }\n\
+            int main () { base_t x; x.code = 3; return call<der_t *> (&x, 4) == 34 ? 7 : 3; }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("D281: 类外成员模板定义 + 经限定名调用, 整个程序必须降低成功");
+        let defs: Vec<&String> = names
+            .iter()
+            .filter(|n| n.contains("help_t") && n.contains("probe"))
+            .collect();
+        assert_eq!(
+            defs.len(),
+            1,
+            "类外定义必须发出**恰好一枚**宿主类成员实体, 实得: {names:?}"
+        );
+        let callees = native_call_callees_of_src(src)
+            .expect("D281: `help_t<der_t *>::probe` 必须解析到类作用域里那个实体");
+        assert!(
+            callees.iter().any(|c| c == defs[0]),
+            "调用点与定义必须是**同一个**符号 (定义 {defs:?}, 被调目标 {callees:?})"
         );
     }
 

@@ -1802,6 +1802,16 @@ impl<'a> TplResolver<'a> {
             if let CppDecl::FreeFn { ret, name: rn, .. } = &renamed {
                 self.env.fn_ret.insert(rn.clone(), ret.clone());
             }
+            // `DCC_TPL_BODY=<子串>`: 打出实例化后的**函数体 AST**。sema 的报错只说
+            // 「这个标识符不是值」, 看不出替换后表达式究竟塌成了什么形状 (依赖名没代入
+            // / 限定链被截断, 是两种完全不同的修法), 没有这一步只能整文件二分。
+            if let Ok(f) = std::env::var("DCC_TPL_BODY") {
+                if let CppDecl::FreeFn { body, name: rn, .. } = &renamed {
+                    if f.split(',').any(|p| !p.is_empty() && rn.contains(p)) {
+                        eprintln!("[tpl-body] {} {:#?}", rn, body.stmts);
+                    }
+                }
+            }
             let point = self.inst_point(anchor);
             let out_idx = self.push_out(point.clone(), renamed.clone());
             self.fn_slot.insert(key, out_idx);

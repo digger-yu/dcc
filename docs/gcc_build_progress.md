@@ -3021,3 +3021,58 @@ is_a <rtx_expr_list *> (rt);   // 调用点
 (gencfn-macros) 待普查确认是否同一条 (现在有两个原因相似的形参表缺口: #48 数组到指针、
 #43 变参元数)。`normalize_args_partial` (D222 前缀支) **尚未**接形参表筛选, 若普查显示
 仍有选错重载的形状, 下一步把它接同一判据。
+
+### 普查 (HEAD `b7bfd84`, D279 之后)
+
+**通过仍是 8 / 失败 26** —— 但榜首整族再下沉一层 (`'T' not found` 18 → 0):
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `identifier '__dcc_template_is_a_helper_p_rtx_expr_list' is not a value (类别 class; 使用点 __dcc_tplfn_is_a_…_p_rtx_expr_list)` |
+| 4  | `member access on non-class type` |
+| 2  | `OpaqueStmt(...)` |
+| 1  | `no matching function for call to 'maybe_ne(...)'` |
+| 1  | `'Traits' not found in qualified name` |
+
+那 18 只的停在点正是台账 **#44** (类外成员模板定义并回宿主成员表), 也就是 D279 之前那一墙
+的下一层 —— 换墙不换计数是 #23 (首错遮蔽) 的预期形态。
+
+## D281 类外定义的成员模板: 归属与静态性都只在类内声明那一行
+
+**最小复现** `/tmp/d280/r1.cpp` (逐形取自 `gcc/is-a.h:192-197` + `gcc/rtl.h:473-479`,
+g++ 运行得 7, dcc 原报榜首那条)。诊断链 (新探针 `DCC_SEMA_TRACE` 的
+`TPLSTATIC` / `CLSSCOPE` / `OOLMEMBER` 三行, 加 `DCC_TPL_BODY` 打实例化后的函数体):
+
+1. 实例类符号**找得到**, 但 `lookup_in_class(cls,"test")` 给 `cands=[]`;
+2. 同时 `OOLMEMBER … existing=false` —— 类外定义确实到达 sema 并**新建**了实体;
+3. 于是根因是**登记位置**: `build_out_of_line_member_fn` 走 `existing=None` 那一支时
+   把符号加在**当前 (文件) 作用域**, 而 `lookup_in_class` 读的是宿主类作用域那张表。
+   副作用还有一条: 这个名字反倒出现在非限定作用域链上 (榜首那条 `is not a value`
+   就是落回 `lookup_unqualified` 捞到 Method 之后的诊断)。
+4. 修好 (3) 之后诊断变成 `cannot use member function 'is_a_helper::test' without an
+   object` —— 静态性也没了。同一条理由: `static` 只写在类内声明 ([class.static.mdecl]/1,
+   类外定义**不得**重复), 而成员模板的类内声明在 sema 没有符号 (`CppDecl::Template =>
+   Ok(())` 那一臂), 新建实体时无处继承这一位。这一位不是修饰性的: 非静态走 `this`,
+   实参整体错位 ⇒ 静默错值那一类红线。
+
+**修法** (`sema.rs`, 两条都在真源上):
+- `build_out_of_line_member_fn`: `existing=None` 且宿主类有作用域时, 把
+  `current_scope` 切到类作用域再 `build_function` ([class.member.lookup]/1: 成员名字
+  属于类作用域; 体内非限定查找的起点也随之正确, [basic.lookup.classref])。
+  Method 的链接名与此无关 (`compute_linkage_name` 对 Method 直接返回 None), 已实测符号
+  名逐字不变 (`__dcc_template_is_a_helper_p_rtx_expr_list_test_PCrtx_def`, `T` 不是 `U`)。
+- `member_template_decl_is_static(class_id, member)`: 从 `inst_cache` 里那枚实例类体的
+  AST 成员表问「同名成员模板声明是否 `static`」, 或进 `FnSym::method` 的静态位。判据
+  形状沿用 D274 的实测结论 (成员模板在 AST 里是 `Template{FreeFn}`, 也收 `MemberFn`)。
+
+**实测**: `r1.cpp` 编译+链接+运行 **7 = g++**; `/tmp/d280/r2.cpp` (两个形参 `U *p, int q`,
+专门测「有没有多塞一个 this」) 也是 **34→7 = g++**; `cargo test --release` = 2286 passed /
+2 既有失败 (零回归); 新用例 `d281_out_of_line_member_template_definition_binds_as_static_class_member`
+断言「定义恰好一枚实体」且「调用点的被调目标与定义是**同一个符号名**」。
+`genattr.cc` 榜首再下沉: `is_a` 那一处过了, 现在停在 `safe_as_a` 的 `is_a_helper<T>::cast`。
+
+**#44 剩下的另一半 (登记, 本站不假装解决)**: `cast` 定义在**类体内**的成员模板上
+(`gcc/is-a.h:177` 的 `reinterpret_is_a_helper::cast`, 以及 `:206-214` 偏特化里那两个
+类内定义的成员模板)。sema 不给 `CppDecl::Template` 成员建符号, 于是「类内定义的成员模板」
+**完全没有实体** —— 需要真正的成员模板实例化: 调用点按实参类型推导成员模板自己的形参
+(这里 `U`), 产出一枚具体的类成员函数实体并排在消费者之前。那是 D282 的站。
