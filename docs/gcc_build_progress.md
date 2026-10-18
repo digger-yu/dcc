@@ -4018,3 +4018,98 @@ D289 落了, #69 的前提解除, 于是把探壁记录里那份 `/tmp/d295_clas
   `subscripted value is not an array or pointer` 而不是点名 cv。
 * `class_ops` / `class_mfns` 按**短类名**建键 (D107 同族局限): 同短名不同作用域的类给出
   不同返回类型时靠「全等才答」保守弃答 —— 方向安全 (宁可不推), 但不是精确。
+## D298: 按**对象的 cv** 选成员运算符 —— 一条通道补一半会造出新的硬错
+
+### 怎么撞上的
+
+D295 站「仍开」的第一项 (#74)。当时留下的痕写得明白: `member_operator_ret` 的判据是
+「候选折完必须给同一个返回类型才答」, 而真源那一族 (`gcc/wide-int.h:1777+1782-1783`)
+两枚 `operator[]` 折完别名仍然返回**两个不同的类** (非 const 版 `trailing_wide_int`,
+const 版 `WIDE_INT_REF_FOR(...)` = `generic_wide_int<wide_int_ref_storage<…,false>>`),
+所以 D295 通道的实际产出是 **0 只 TU 前进**。缺的就是「按对象的 cv 丢掉不可行那一枚」。
+
+### 三态实测 (同一组四条形状, 逐值)
+
+`/tmp/d298/{pconst,pnonc,pref,r2}.cpp` + 夹具
+`tests/fixtures/cpp_abi_overload/member_operator_cv_selects_element_type.cpp`;
+g++ 真值 201 / 101 / 201 / 200。
+
+| 形状 | af901d6 (只有 D295) | 只补 native 筛 (本站前半) | 两侧都补 |
+| --- | --- | --- | --- |
+| `const box *b → fits (b->u.coeffs[1])` | 硬错 `undeclared identifier: fits` | 201 = g++ | 201 |
+| `box *b → fits (b->u.coeffs[1])` | 同上 | 101 | 101 |
+| `const box &b → fits (b.u.coeffs[1])` | 同上 | **新硬错** `reference binding a class 9 object to 8, which is not a base class of it` | 201 |
+| `const box *b → fits ((b->u).coeffs[0])` | 同上 | 200 | 200 |
+
+中间那一列是本站最重要的一条证据: **只补推导通道会把「编不过」换成「两个通道对同一次
+调用给出不同的实体」**。native 按 cv 折出 `ref_res`, sema 按 `is_const` 选了非 const 版
+的 `val_res` ⇒ 调用点拿着一个类型的对象去初始化另一个类型的引用形参。这不是「多修了一条
+形状」, 而是**同一处语义在两条通道里必须同一口径**, 否则红线从「不剪」变成「剪错」。
+
+### 定性: cv 这一位有两个住处
+
+1. **推导通道** (`src/cpp/native.rs`): `object_is_const(env, obj)` 沿表达式链算「被当成
+   隐式对象实参的那个对象是不是 const」—— `p->m` 取所指 cv、`*p` 取所指 cv、`a[i]` 取
+   元素 cv、`x.m` 递归到 `x`、标识符只看引用形参的所指。volatile 一律 `None` (不猜)。
+   `member_operator_ret` 先按 cv 筛可行集 ([over.match.viable]/1), 再跑既有的「折完必须
+   全等才答」门。筛的口径是 [conv.qual]/1: `Some(false)` 时两枚都可行 ⇒ 非 const 版更优
+   ([over.match.best]/2), 只剩 const 版 ⇒ 可行 (加 cv 合法)。
+2. **sema 重载决议** (`src/cpp/sema.rs:9112+` `expr_is_const_object`): 普通成员函数那条线
+   D293 已经齐, 唯一漏的是**引用**。[dcl.ref]/1: 引用不是对象, 它是所指对象的另一个名字 ⇒
+   `const M &r; r.f()` 的隐式对象实参是那个 const `M`。符号上 `r` 的 `is_const` 位为空
+   (引用的顶层 cv 被 [dcl.ref]/1 忽略), 过去这一支只看它 ⇒ 选中非 const 版。
+
+指针那一层不动: `p->f()` 已由 `Dereference` 支按所指 cv 定夺, 把「指针自身是 const」
+(`M *const p`) 也算成 const 对象会越过那一层 —— 实测
+`/tmp/d298b/cv_pointer_and_ref.cpp` 六个位置 (含 `M *const pc → 101`) 逐位与 g++ 相同。
+
+### 顺手收的一条: 候选集只取**第一层声明它的作用域**
+
+补 cv 筛的时候发现 `member_operator_ret` 把整条基类链上的同名声明**汇成一个候选集**,
+只靠「折完全等才答」挡歧义。这与 [class.member.lookup]/1 不同形: 派生类里的同名声明
+**屏蔽**基类里的那些。cv 筛一加, 这个旧写法就有了一个具体的错向 —— 「派生类只有非
+const 版 + 基类有 const 版」在 const 对象上会越过屏蔽去答**基类**那一枚, 而 g++ 在那里
+是硬错。改成「沿链找到第一层声明 `(op, arity)` 的作用域就停, 候选集只来自这一层, 再按
+cv 筛; 筛空了如实弃答 (新痕 `op-ret cv-infeasible`)」。
+
+实测 (`/tmp/d298d/`): 合法形 `derived *d → fits ((*d)[1])` 修前修后都是 205 = g++;
+非法形 `const derived *d → fits ((*d)[1])` 与 `const derived c → fits (c[0])` 修前修后
+**都由 sema 那层硬错** (消息点名不对, 见「仍开」)。即这一条改的是**规则的形**, 没有
+observed 的值变化 —— 不作为推进榜首的证据, 只作为「cv 筛不会引出越过屏蔽的候选」的防线。
+
+### 本站不是 wall-mover
+
+`JOBS=3` 重跑 generator census: **8/34 不变**, 榜首仍是 `'Traits' not found in
+qualified name` (19 只), 次位 `member access on non-class type` (4 只)。D295 拆掉
+`fits_shwi_p` 那 18 只之后就没有再前进过, 本站补的是**错值/通道分叉**这一类, 不是新的
+可达性。这一点要写死在账上, 免得后面把「cv 筛」当成推进了榜首的证据。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_overload/member_operator_cv_selects_element_type.cpp` (新, 四枚
+  观察逐字节, 落在 `cpp_abi_overload_group`)。af901d6 的二进制在这枚上硬错
+  `undeclared identifier: fits (使用点: via_const_ptr)` ⇒ 牙有效, 且量的正是「cv 选重载」
+  而不是「成员运算符可不可见」(后者是 D295 的牙)。
+* 刻意**不**写进夹具的一形: `const arr<2> c; fits (c[0])` —— `MangleType` 的顶层 cv 只挂在
+  指针/引用上, 「对象自身的 cv」在推导通道里没有表示。此时 `object_is_const` 如实给
+  `None`, `member_operator_ret` 退回「折完全等才答」⇒ 整条推不出 (诚实硬错), 绝不猜一边。
+  把它写进来只会把「拒绝」固化成期望。这是 **#60 (cv-on-leaves)** 那一站的本体。
+
+### 仍开
+
+* **新榜首 `'Traits' not found in qualified name` (19 只 generator TU)** —— 立号 **#75 (D299)**。
+  入口形状在 `gcc/hash-map.h:36-42` / `gcc/hash-set.h:35-39` /
+  `gcc/ordered-hash-map.h:33-36,212` / `gcc/bitmap.h:974-1004`: 模板**形参**当限定名的
+  限定符用 (`typename Traits::key_type`、`Traits::hash (k)`), 且常与「默认实参引用同模板
+  另一个形参」(`typename Traits = default_hash_traits<KeyId>`)、嵌套类的静态成员、
+  成员函数模板的非类型实参 (`bool (*f)(const typename Traits::value_type &, Arg)`) 混在一起。
+  最小两形 (`/tmp/d299/{a1,a2}.cpp`: 顶层 typedef、嵌套 struct 里静态成员调 `Traits::hash`)
+  **都过** ⇒ 洞在更里面的组合, 不能照 D278/D279 的结论猜。
+* 精度项 (D293 留, 本站未动): const 对象只有非 const 版时, g++ 报
+  `passing 'const box' as 'this' argument discards qualifiers`, dcc 报
+  `subscripted value is not an array or pointer` (`/tmp/d298c/`)。**方向一致** (两侧都硬错,
+  dcc 没有静默接受), 但点名不对 —— 是诊断口径问题, 不是语义问题。
+* `class_ops` / `class_mfns` 按**短类名**建键 (D107 同族局限): cv 筛让「两枚不同返回类型」
+  从弃答变成必答, 于是这条保守防线少了一格覆盖 —— 若两个不同作用域的同短名类各有一枚
+  `operator[]` 且返回类型不同, 现在会误筛而不是弃答。风险点已在代码注释里点名, 尚无真源
+  实例命中。

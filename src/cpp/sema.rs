@@ -9108,14 +9108,33 @@ impl Sema {
     /// 覆盖 `const M c; c.f()` (Local/Global 符号的顶层 cv)、const 成员函数体内
     /// 的 `this->f()` / 裸调 `f()`、沿 `a.b.f()` 链传递的 const 性, 以及 D87 补上的
     /// `p->f()` / `pr->f()` —— 后两者走 [`denoted_object_is_const`], 按指针/引用类型
-    /// 那一层的 `to_cv` 定夺。
+    /// 那一层的 `to_cv` 定夺。D298 补 `r.f()` (`r` 是 `const M &` 变量或形参): 隐式对象
+    /// 实参是**所指对象**, 引用本身不带 cv 位。
     fn expr_is_const_object(&self, object: HirExprId) -> bool {
         let Some(expr) = self.hir.exprs.get(object.0) else {
             return false;
         };
         match &expr.kind {
             HirExprKind::Local(sym) | HirExprKind::Global(sym) => {
-                self.get_symbol(*sym).map(|s| s.is_const).unwrap_or(false)
+                let Some(sym) = self.get_symbol(*sym) else {
+                    return false;
+                };
+                if sym.is_const {
+                    return true;
+                }
+                // D298 [dcl.ref]/1: **引用不是对象, 它是所指对象的另一个名字** —— 所以
+                // `const M &r; r.f()` 的隐式对象实参是那个 const `M`。符号 `r` 自己不带
+                // const 位 (引用的顶层 cv 被 [dcl.ref]/1 忽略, 存的是「所指是不是 const」),
+                // 过去这一支只看 `is_const` ⇒ 引用形参的 const 对象被当成非 const 交给
+                // 重载决议 ⇒ 选中非 const 版 (实测 `fits (b.u.coeffs[1])` 里 `b : const box &`
+                // 拿到 `val_res`, 与 native 通道按 cv 折出的 `ref_res` 分叉 ⇒ 调用点把
+                // 一个类型的对象塞进另一个类型的引用形参)。
+                // 只补**引用**: `p->f()` 那条已经有 `Dereference` 支按所指 cv 定夺,
+                // 指针变量本身不是所指对象, 这里把它算成 const 会越过那一层。
+                matches!(
+                    sym.ty,
+                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
+                ) && denoted_object_is_const(&sym.ty)
             },
             HirExprKind::FieldAccess { object, .. } | HirExprKind::MethodRef { object, .. } => {
                 self.expr_is_const_object(*object)
