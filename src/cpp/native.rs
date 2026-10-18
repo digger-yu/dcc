@@ -3219,13 +3219,15 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {
                 MangleType::Array(inner, _) => Some(*inner),
                 MangleType::Pointer { to, .. } => Some(*to),
                 // D295 [over.sub]/1: 类类型的下标是成员运算符调用, 元素类型 =
-                // `operator[]` 的返回类型。判据仍属「不猜」那一类: 只有候选全给
-                // 同一个返回类型才答 ([`member_operator_ret`])。
+                // `operator[]` 的返回类型。D298: 选哪一枚由**被下标对象的 cv** 决定
+                // (真源 `const_rtx x` 的 `x->u.cpi.coeffs[i]` 两版返回不同类型, 只能靠
+                // 这一位选对); cv 看不出来时退回「候选全等才答」([`member_operator_ret`])。
                 other => member_operator_ret(
                     &other,
                     crate::cpp::mangle::Operator::Index.encode_name(),
                     1,
                     env,
+                    object_is_const(env, base),
                 )
                 .or_else(|| {
                     // D292 诊断补口: 被下标的对象**推得出类型但不是数组/指针**时,
@@ -3411,66 +3413,179 @@ fn class_lookup_chain(env: &TplEnv, owner: &str) -> Vec<String> {
     out
 }
 
+/// D298 [over.match.viable]/1 + [over.match.best]/2: 「被下标的那个对象是不是 const」——
+/// 它决定 `E[I]` 该选哪一枚成员 `operator[]` (const 对象不能绑非 const 的隐式对象参数,
+/// 非 const 对象两枚都可行而非 const 版更优)。
+///
+/// **三态, `None` 只许在看不出来时给出**, 调用方据此退回「候选全等才答」。把 `None`
+/// 当成 `Some(false)` 会让 const 对象选到非 const 版 —— 实测 `arr<2>` 两版返回不同类型时
+/// 错选直接给出另一个值 (`/tmp/d298/r2.cpp`: g++ `201 101`), 正是这道判据要挡的静默错类型。
+///
+/// 本层能看见的 cv 只有两条来路, 都是「经由指针/引用」的: `MangleType` 的顶层 cv 挂在
+/// 指针/引用上 (`to_cv`, D87/D276), 而**对象自身的顶层 cv** (`const arr<2> c;`) 在这一层
+/// 根本没有表示 (§0.3 cv-on-leaves 缺口, 独立站)。所以真源 `const_rtx x` 的
+/// `x->u.cpi.coeffs[i]` 走得通 (const 从指针所指进来), `const arr<2> c; c[0]` 走不通
+/// (如实 `None`, 仍由 sema 那一层管)。`volatile` 同样如实 `None`: 成员运算符的 `this`
+/// 只建模了 const 位 (D293 记的残留)。
+fn object_is_const(env: &TplEnv, obj: &CppExpr) -> Option<bool> {
+    match obj {
+        // `p->m` 就是 `(*p).m` ([expr.ref]/4): 所在对象的 cv = 所指的 cv。
+        CppExpr::PtrMember(base, _) => {
+            let bt = env.fold_typedef(&infer_expr_ty(base, env)?);
+            referent_is_const(&bt)
+        },
+        // `o.m`: 成员的 cv 跟着它所在的对象 ([expr.ref]/1 的左值性质), 一路上溯到
+        // 那个看得见 cv 的层 (指针/引用) 为止; 上溯到裸对象就 `None`。
+        CppExpr::Member(base, _) => object_is_const(env, base),
+        // `*p`: 剥一层间接后看所指。
+        CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, p) => {
+            let bt = env.fold_typedef(&infer_expr_ty(p, env)?);
+            referent_is_const(&bt)
+        },
+        // `a[i]` / `p[i]` ([expr.sub]/1 给出的是左值): 元素的 cv 来自数组/所指那一层。
+        CppExpr::BinOp(crate::cpp::parser::BinOpKind::Index, base, _) => {
+            let bt = peel_refs(env.fold_typedef(&infer_expr_ty(base, env)?));
+            if matches!(bt, MangleType::Pointer { .. }) {
+                referent_is_const(&bt)
+            } else {
+                object_is_const(env, base)
+            }
+        },
+        // 引用变量就是被引用对象 ([dcl.ref]/1): `const T &r; r.m` 的 `m` 是 const。
+        CppExpr::Ident(n) => match env.lookup(n)? {
+            t @ MangleType::Reference { .. } => referent_is_const(&t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 一个**指针/引用类型**的所指是否 `const` (非指针/引用 = 看不出来)。`volatile` 一律
+/// `None` —— 本层的成员运算符候选只有 const 一位可判 (见 [`object_is_const`])。
+fn referent_is_const(t: &MangleType) -> Option<bool> {
+    let cv = match t {
+        MangleType::Pointer { to_cv, .. } | MangleType::Reference { to_cv, .. } => *to_cv,
+        _ => return None,
+    };
+    if cv.is_volatile {
+        return None;
+    }
+    Some(cv.is_const)
+}
+
 /// D295 [over.sub]/1 + [over.match.oper]/3.2: 类类型 `E1[E2]` 就是
 /// `E1.operator[](E2)` —— 元素类型是那个成员运算符的**返回类型**。
 ///
-/// 只在**全部候选折掉别名之后给出同一个返回类型**时才给答案。cv 两版
-/// (`operator[]` 与 `operator[] const`) 返回*不同*类型时, 这一层判不出对象的顶层
-/// cv (`MangleType` 的 cv 只挂在指针/引用上, 类类型本身不带), 挑一边就是静默错类型
-/// —— 与 D284 在下标臂上「不猜」同一口径: 宁可少一枚实例化候选 (回到那条诚实
-/// 硬错), 不许凭猜测塞一枚错的进来。折别名在先则是 [dcl.typedef]/1: 两种书写是
-/// 同一个类型, 不折就把它们当成两个候选, 本 TU 里恰好就是这一条把答案挡掉
-/// (`trailing_wide_int` 与 `const_reference` 同指 `generic_wide_int<trailing_wide_int_storage>`)。
+/// 候选筛两步, 顺序固定:
+///
+/// 1. **定候选集**: 沿基类链在**第一层声明这个名字的作用域**停下来 ([class.member.lookup]/1,
+///    派生类的同名声明屏蔽基类的), 再**按对象的 cv 筛可行集** (判据来自 [`object_is_const`]):
+///    对象确是 const ⇒ 只有 `operator[] const` 可行 ([over.match.viable]/1: 非 const 的
+///    隐式对象参数 `X&` 绑不上 const 对象); 对象确**非** const ⇒ 两枚都可行, 非 const 版
+///    更优 ([over.match.best]/2 走同一族排序), 非 const 版不存在时才用 const 版;
+///    对象 cv **看不出来** ⇒ 不筛 (保持全候选)。
+/// 2. **折掉别名后必须全等才答** ([dcl.typedef]/1)。cv 两版返回*不同*类型而第 1 步又
+///    筛不出唯一一枚时, 挑一边就是静默错类型 —— 与 D284 在下标臂上「不猜」同一口径:
+///    宁可少一枚实例化候选 (回到那条诚实硬错), 不许凭猜测塞一枚错的进来。
+///    GCC 现场正是这一形: `trailing_wide_int` 与 `WIDE_INT_REF_FOR(trailing_wide_int_storage)`
+///    是两个不同的类 (`gcc/wide-int.h:1777+1782-1783`), 只有第 1 步给出 const 才能答。
+///
+/// 折别名在先则是 [dcl.typedef]/1: 两种书写是同一个类型, 不折就把它们当成两个候选,
+/// 这一条曾把答案整个挡掉 (`trailing_wide_int` 与 `const_reference` 同指一个类型)。
 fn member_operator_ret(
     bt: &MangleType,
     op: &'static str,
     arity: usize,
     env: &TplEnv,
+    obj_const: Option<bool>,
 ) -> Option<MangleType> {
     let owner = class_owner_of(bt)?;
-    let mut found: Option<MangleType> = None;
-    let mut any = false;
+    // 第 1 步: 定候选集。(类, op, arity, 返回类型) 里带上 cv 位, 好让「非 const 版优先、
+    // 没有再退 const 版」这条偏序一次算完, 而不是逐类各自决定。
+    //
+    // [class.member.lookup]/1: 沿基类链找这个名字, **在第一层声明它的作用域停下来** ——
+    // 派生类里的同名声明屏蔽基类里的那些。把整条链的候选汇在一起 (改前的写法) 会让
+    // 「派生类只有非 const 版 + 基类有 const 版」在 const 对象上越过屏蔽去答基类那一枚,
+    // 而 g++ 在那里是硬错 (`passing 'const box' as 'this' argument discards qualifiers`) ——
+    // 那是静默接受非法程序, 比少推一枚实例化候选严重。
+    let mut viable: Vec<(bool, MangleType)> = Vec::new();
+    let mut declared = false;
     for c in class_lookup_chain(env, &owner) {
         let entries = match env.class_ops.get(&c) {
             Some(v) => v,
             None => continue,
         };
-        for (o, _cv, n, ret) in entries {
+        let mut here = false;
+        for (o, is_const, n, ret) in entries {
             if *o != op || *n != arity {
                 continue;
             }
-            any = true;
+            here = true;
             // [dcl.typedef]/1: 别名与它命名的是同一个类型, 所以两版 `operator[]`
             // 一个写 `trailing_wide_int`、一个写 `const_reference` 时**不是歧义** ——
             // 先按别名折成具体类型再比 (与 D285 的字段查找、D291 的实参身份同一
             // 判据; 不折就把两种书写当成两个候选类型, 结果是本格整个推不出)。
             let ret = env.fold_typedef(ret);
-            match &found {
-                None => found = Some(ret),
-                // 同一字段在两条基类路径上类型不同 = 歧义, 不猜 (宁可推不出)
-                Some(prev) if prev != &ret => {
-                    if std::env::var_os("DCC_TPL_DEBUG").is_some() {
-                        eprintln!(
-                            "[tpl] op-ret ambiguous: op={} arity={} owner={} 本类={} 已得={} 又得={}",
-                            op,
-                            arity,
-                            owner,
-                            c,
-                            crate::cpp::template::type_key(prev),
-                            crate::cpp::template::type_key(&ret)
-                        );
+            match obj_const {
+                // 对象确是 const: 非 const 版的隐式对象参数 `X&` 绑不上它 ([over.match.viable]/1)。
+                Some(true) => {
+                    if *is_const {
+                        viable.push((true, ret));
                     }
-                    return None;
-                }
-                Some(_) => {}
+                },
+                // 对象确**非** const: 两枚都可行 (非 const 版更优, 见下面那步)。
+                // cv 看不出来: 不筛, 交给第 2 步的全等判据。
+                Some(false) | None => viable.push((*is_const, ret)),
             }
         }
+        if here {
+            declared = true;
+            break;
+        }
     }
-    if !any && std::env::var_os("DCC_TPL_DEBUG").is_some() {
+    if !declared && std::env::var_os("DCC_TPL_DEBUG").is_some() {
         eprintln!(
             "[tpl] op-ret miss: op={} arity={} owner={}",
             op, arity, owner
         );
+    }
+    if declared
+        && viable.is_empty()
+        && std::env::var_os("DCC_TPL_DEBUG").is_some()
+    {
+        // 名字找到了, 但这一层的每一枚都被 cv 筛掉了 —— 程序本身非法 (g++ 报丢限定符)。
+        // 本层如实弃答, 不猜。
+        eprintln!(
+            "[tpl] op-ret cv-infeasible: op={} arity={} owner={} obj_const={:?}",
+            op, arity, owner, obj_const
+        );
+    }
+    // 「非 const 版优先」在这一层落进可行集: 对象非 const 且存在非 const 版时,
+    // 把 const 版那条筛掉 (它们返回不同类型时, 选错 = 静默错值)。
+    if obj_const == Some(false) && viable.iter().any(|(c, _)| !*c) {
+        viable.retain(|(c, _)| !*c);
+    }
+    let mut found: Option<MangleType> = None;
+    for (_c, ret) in viable {
+        match &found {
+            None => found = Some(ret),
+            // 同一字段在两条基类路径上类型不同 = 歧义, 不猜 (宁可推不出)
+            Some(prev) if prev != &ret => {
+                if std::env::var_os("DCC_TPL_DEBUG").is_some() {
+                    eprintln!(
+                        "[tpl] op-ret ambiguous: op={} arity={} owner={} obj_cv={:?} 已得={} 又得={}",
+                        op,
+                        arity,
+                        owner,
+                        obj_const,
+                        crate::cpp::template::type_key(prev),
+                        crate::cpp::template::type_key(&ret)
+                    );
+                }
+                return None;
+            }
+            Some(_) => {}
+        }
     }
     found
 }
