@@ -3251,3 +3251,47 @@ d279-blind name=as_a targs=[p_rtx_insn] 推不出类型的实参=
 **#44 收口情况**: 类外成员模板定义并回宿主类作用域 (D281)、实例自己的成员模板实例化
 (D282)、类作用域静态成员重载集决议 (D286) 三块都落了。台账 #44 剩下的已知形状:
 成员**类模板** (实例里的嵌套模板类) 与「静态数据成员的类外存储」(D270 那一站的姊妹)。
+
+### 普查 (HEAD `de3a5af`, D286 之后) + 新榜首的定性
+
+**通过 8 / 失败 26** (计数被 #23 首错遮蔽), 但 **is-a.h 那一族整族消失** —— 榜首换成
+`undeclared identifier: maybe_ne`, 18 只 TU:
+
+| 枚数 | 首错 |
+|---|---|
+| 18 | `undeclared identifier: maybe_ne` |
+| 4  | `member access on non-class type` |
+| 2  | `OpaqueStmt(...)` |
+| 1  | `no matching function for call to 'maybe_ne(t_poly_int_n1_ushort, ushort)'` |
+| 1  | `'Traits' not found in qualified name` |
+
+本站顺手把 `undeclared identifier` 的诊断补上**使用点** (与 `is not a value` 同一口径:
+真实头文件里一个名字可能出现在几十个点, 只给「未声明」就只能整文件二分)。有了这一位,
+18 只 TU 的首错立刻可读:
+
+```
+undeclared identifier: maybe_ne (使用点: operatoreq)
+```
+
+**定性 (最小复现, 不必读 GCC 也能重放)**: `/tmp/d287/m1.cpp` 与 `m2.cpp` ——
+
+```cpp
+template <typename Ca, typename Cb> inline bool maybe_ne (const Ca &a, const Cb &b)
+  { return a.v != b.v; }
+struct wi { int v; bool operator== (const wi &o) const { return !maybe_ne (v, o.v); } };
+```
+
+一个**自由函数模板的调用写在普通 (非模板) 类的成员函数体里**时, dcc 完全没有单态化它
+(`m2` 的实参是再普通不过的 `int`, 与实参推导无关; `[tpl]` 追踪里也只有收集期的
+`refs item#src template maybe_ne n=0`, 没有任何 `fninst`/`fndedup` 行 —— 即
+`fn_call_site` 那一步根本没被走到)。g++ 在 `m1` 上给 7, 在 `m2` 上如实报体里的
+`a.v` 错误 (说明它至少推导并实例化过), dcc 两条都停在「未声明标识符」。
+
+**真源为什么是 18 只**: `gcc/poly-int.h:1248` 的 `#define known_eq (A, B) (!maybe_ne (A, B))`
+被 `poly_int` / `widest_int` 一族**成员函数 `operator==`** 展开使用, 于是每一个带 poly_int
+比较的 TU 都撞在这一格上; 它是 `wide-int.h`/`poly-int.h` 比较运算的公共通路。
+
+**下一站 (D287, 台账 #63)**: 让「成员函数体里的自由函数模板调用」进入候选推导与重写
+(与 D251 `va_heap::reserve` 同一套 `fn_call_site` 机制, 差别只在**遍历入口**没把普通类
+成员体里的调用交给调用点解析)。判据形状: `m1` = 7 (与 g++ 逐值一致), `m2` 必须落到
+「体里 `a.v` 不存在」那一类**推导成功之后**的诊断, 而不是「未声明标识符」。
