@@ -3817,6 +3817,12 @@ dcc 的普通成员函数线 (`CppDecl::MemberFn::is_const` →
    划的那条红线; 而 GCC 现场 (`wi::fits_shwi_p (const T &)`) 恰恰全是这一形。
    ⇒ 顺序定了: **先 #64 (D289), 再 #69 (成员 `operator[]` 进推导通道)**。
 
+> 后续订正 (D295 站): 这份实现已接回, 上面记的两条「最后一里」出路 (把注册表引进
+> `infer_expr_ty` / 下标臂返回候选集再判等) 都不必走 —— 折别名只需在**注册表还在手边的
+> 那一刻** (`index_class` 由 `instantiate_class_ref` 调用时) 问一次已有真源
+> `resolve_type_chain`。而折完之后量到的真相是: 真源两版返回的**本来就是两个不同类型**,
+> 缺的是「按对象的顶层 cv 选重载」, 另立 #74 (D298)。详见下面 D295 一节。
+
 ## D289: 引用形参的实参分拨必须问引用初始化那张表, 不能按节点形态再写一份 (§0.3 D130 闭合)
 
 ### 怎么撞上的
@@ -3922,4 +3928,93 @@ D84/D116 留在 `lower_construct` 注释里的那句「右值类实参仍由 `lo
 
 * 临时量的**析构时刻**仍未按 [class.temporary]/6 排到全表达式末尾, 移动构造的选择仍缺
   —— 属 §0.3 D137 / D131 对象模型族, D130 行里已写明「不由本行关闭」。
-* `f (静态数据成员)` 一类仍是 `'n' is not a value` (探 D289 边界时撞上, 未展开)。
+* 经**静态数据成员**取值 (`Q::n`) 仍是 `'n' is not a value` —— 探 D289 的拷贝构造边界时
+  撞上, 与引用绑定无关, 未展开。
+
+## D295: 类类型的下标要能问成员运算符 —— 通道接通了, 榜首还差「按对象的 cv 选重载」
+
+### 怎么撞上的
+
+D289 落了, #69 的前提解除, 于是把探壁记录里那份 `/tmp/d295_class_ops.patch` 接回工作树,
+再补它记下的「最后一里」。最小夹具 `/tmp/d295/r1.cpp` 照 GCC
+`gcc/wide-int.h:1777+1782-1783` 的形状写: 一枚 `operator[]` 的非 const 版返回 TU typedef
+(`trailing_wide_int`), const 版返回**实例自己的成员别名** (`typename ints<N>::const_reference`)。
+
+### 两层根因, 一层半新发现
+
+1. **通道层** (原记的主因, 成立): `CppDecl::OperatorFn` 整条不进 `TplEnv` 的任何表
+   (`class_mfns` 只收 `MemberFn`), 于是 `infer_expr_ty` 的下标臂对类类型恒 `None`
+   (D284 的「不猜」) ⇒ 模板实参推导静默跳过 ⇒ sema 只剩裸模板名。
+   补 `TplEnv::class_ops` (与 `class_mfns` 同层、同按类建键) + 下标臂查它。
+2. **身份层** (原记的「最后一里」, 方向对但不完整): 两版返回类型的**书写**不同,
+   `fold_typedef` 只认 TU 作用域 typedef, 吃不动成员别名链 ⇒ 同一个类型被当成两个候选
+   ⇒ 保守判据整个弃答。痕 (修前):
+   ```
+   [tpl] op-ret ambiguous: op=ix arity=1 owner=__dcc_template_ints_n2
+         已得=storage 又得=tm_ints_n2_const_reference
+   ```
+   修法**不引入第二份折叠器**: 「沿限定链取类型」的唯一真源是
+   [`TemplateRegistry::resolve_type_chain`], 而查询侧 (`member_operator_ret`) 只有
+   `TplEnv`, 拿不到注册表 —— 所以把这一次折叠放到**注册表还在手边的那一刻**:
+   `index_class` 由 `instantiate_class_ref` 调用时 (实例刚进 `inst_cache`) 折返回类型
+   (`fold_operator_ret`), `TplEnv::seed` 那一侧传 `None` (那时根本还没有实例, 链也无处可查)。
+
+### 折完之后量到的新事实: 真源的歧义是**真的**
+
+`/tmp/d295/r1.cpp` 从「`fits` 永不被实例化」变成 7 = g++, `/tmp/d293/{d2,d9}` 同步转绿。
+但真源 `genextract.cc` 纹丝不动:
+
+```
+[tpl] op-ret ambiguous: op=ix arity=1 owner=__dcc_template_trailing_wide_ints_n1
+      已得=t_generic_wide_int_trailing_wide_int_storage
+      又得=t_generic_wide_int_t_wide_int_ref_storage_n1_n0
+[tpl] index-miss got=t_trailing_wide_ints_n1
+[tpl] fits_shwi_p: 实参类型推导失败 arg#0 BinOp(Index, Member(Member(PtrMember(Ident("x"), "u"), "cpi"), "coeffs"), Ident("i"))
+```
+
+两版返回的是**两个不同类型** (`gcc/wide-int.h:1777`: `const_reference` =
+`WIDE_INT_REF_FOR(trailing_wide_int_storage)` = `generic_wide_int<wide_int_ref_storage<trailing_wide_int_storage,false>>`,
+而 1782 行的非 const 版返回 `generic_wide_int<trailing_wide_int_storage>`), 而
+`gcc/rtl.h:2420` 的对象是 `const_rtx x` ⇒ 正确解法是**按对象的顶层 cv 选重载**
+([over.match.viable]/1), 不是继续折别名。这一层现在整条缺失 (`ClassOpEntry` 的 `is_const`
+位被 `_cv` 丢弃, `class_mfns` 按名字建键同样不分 cv), 独立立号 **#74 (D298)**。
+
+### 量
+
+* generator 普查 `JOBS=3`: **8/34, `pass.txt` 与 `first-errors.txt` 与 D289 之后逐行相同**
+  —— 本站**移动了 0 只 TU**。通道接通 + 别名折叠是必需的一半, 但不是够的一半;
+  把这条写死在这里, 不许用「功能已支持」冒充「墙已塌」。
+* 单测 2298/2 (那两条已知)、integration 979/1、交叉夹具 8/9 组 —— 无回归。
+
+### 测量基建返工 (本站顺带抓出三条被遮住的红)
+
+`tests/cpp_abi_gcc_cross_check.rs` 的 `dcc_result` 原本对「编不过 / 链不上」直接
+`assert!` panic, 于是**一枚夹具的硬错把同组其余全部检查一起抹掉**。改成
+`Result<RunResult, String>` 交回 `check_one` 计入失败汇总 (判据不变: 这一枚仍算红),
+`cpp_abi_template` 组立刻从「1 条可见」变成「4 条可见」:
+
+| 夹具 | 现象 | 归因 |
+| --- | --- | --- |
+| `d115_nested_class_of_class_template_instance` | `invalid use of incomplete type 'entry'` | 先于本站, 立号 **#72 (D296)** |
+| `d199_member_access_use_point_via_alias_ref` | **静默错值** `via_ref` g++ 7 / dcc 2 | 先于本站 (d43512d 同样给 2), 立号 **#73 (D297)** |
+| `nested_class_type_template_argument` | `undeclared identifier: vpath` | 夹具头自登记旧号 D73 |
+| `template_instance_lazy_member_body` | `member 'vpath' not found` | 夹具头自登记旧号 D74 |
+
+四条全部用 d43512d 的二进制逐条复测过, 与修后同形 —— 都不是 D289/D295 引入的。
+「只判编不编得过」和「第一枚红抹掉整组」这两条测量口径的漏洞, 是本站真正的收获。
+
+### 牙
+
+* `tests/fixtures/cpp_abi_template/member_operator_subscript_element_type.cpp` (新, 五枚
+  printf 观察逐字节): 非 const 对象选非 const 版 / const 对象选 const 版 / 两版各自驱动
+  一次按值推导 / 同一推导落在引用形参上 (踩 D289) / 元素类型当值用。旧二进制在这枚上
+  硬错 `undeclared identifier: fits_val` ⇒ 牙是有效的。
+* 保留 `op-ret ambiguous` / `op-ret miss` / `index-miss` 三条痕 —— 本站的定位全靠它们,
+  #74 开工时第一手证据就在这里。
+
+### 仍开
+
+* **按对象 cv 选重载** (#74), 含 D293 留的精度项: const 对象只有非 const 版时, 现在报
+  `subscripted value is not an array or pointer` 而不是点名 cv。
+* `class_ops` / `class_mfns` 按**短类名**建键 (D107 同族局限): 同短名不同作用域的类给出
+  不同返回类型时靠「全等才答」保守弃答 —— 方向安全 (宁可不推), 但不是精确。
