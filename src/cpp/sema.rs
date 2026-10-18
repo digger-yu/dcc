@@ -1147,6 +1147,11 @@ pub struct Sema {
     /// `instantiate_class` / `instantiate_fn` 消费。
     pub(crate) instantiation_worklist_items: Vec<(String, Vec<crate::cpp::mangle::MangleType>)>,
     /// 已 odr-used 的符号集合 ([temp.inst] 触发隐式实例化的依据)。
+    ///
+    /// D303: 登记点是 [`Sema::add_expr`] —— 每一条 HIR 节点都要经过它, 所以「本 TU
+    /// 真正引用了哪个函数符号」在这唯一一个漏斗里就能问出来, 不需要在每个调用
+    /// 构造点各补一句。合成实例成员体的按需构建读这张表 (见
+    /// [`Sema::deferred_instance_members`])。
     pub(crate) odr_used: std::collections::HashSet<SymbolId>,
     /// 实例化缓存命中 / 未命中计数 (供单元测试与 verbose summary)。
     pub(crate) cache_hit_count: u32,
@@ -1158,11 +1163,16 @@ pub struct Sema {
     /// 会误报 `invalid use of incomplete type 'velt'`。故把这些**成员函数体**从锚点
     /// 剥出、延到全部顶层声明处理完 (所有类型均已完整) 后统一构建: 布局/签名/符号
     /// 仍在锚点登记 (满足包围类按值字段的布局前置 C1), 体在末尾补上 (满足实参完整
-    /// 后置 C2)。存储 `(class_id, 成员声明, 访问级)`; drain 时仅需重设 `current_class`
+    /// 后置 C2)。存储 `(class_id, 复用符号, 成员声明, 访问级)`; drain 时仅需重设 `current_class`
     /// ——体内成员名/`this` 按 `current_class` 查 (见 `lookup_unqualified` 类链回退)。
     /// 与预声明遍复用同一符号 (各臂的 `find_class_member_symbol` + `FnSym::*_existing`),
     /// 符号身份与发射记账不变, 仅构建时机后移。
-    deferred_instance_members: Vec<(ClassId, CppDecl, Access)>,
+    ///
+    /// D303: 这一池子同时是 [temp.inst]/8 的**按需**构建池 —— 建到末尾不等于全建,
+    /// 只有「本 TU 用得着定义」的那些体会被构建 (判据见
+    /// [`Sema::instance_member_body_required`])。存 `SymbolId` 正是为了这个判定:
+    /// 符号即「这次延后属于哪一个成员」的唯一身份。
+    deferred_instance_members: Vec<(ClassId, SymbolId, CppDecl, Access)>,
     /// D74: 被延迟了**函数体**的构造/析构符号集。`class_needs_construction` /
     /// `class_needs_destruction` / `delete_dtor_for` 以「ctor/dtor 体已在 `hir.functions`」
     /// 判「有实体可调」; 延迟后这些体尚未进表, 会让**稍后内联构建的包围类**误判
@@ -3918,9 +3928,45 @@ impl Sema {
     // --- HIR 构建辅助 ---
 
     fn add_expr(&mut self, kind: HirExprKind, ty: CxxType) -> HirExprId {
+        // D303 [temp.inst]/8: 「使用」是隐式成员体实例化的唯一触发器。每条 HIR 节点
+        // 都经这座漏斗, 因此引用到哪个函数符号只需在此登记一处 (而不是在十几个
+        // 调用构造点各补一句, 那种写法必然漏掉后加的形)。
+        if let Some(sym) = self.odr_used_sym_of(&kind) {
+            self.odr_used.insert(sym);
+        }
         let id = HirExprId(self.hir.exprs.len());
         self.hir.exprs.push(HirExpr { id, kind, ty });
         id
+    }
+
+    /// D303: 一条 HIR 节点里有没有「被用到的函数符号」。三类:
+    ///   * `Call` 的 `Direct` / `Virtual` 目标 —— 实打实的调用;
+    ///   * `MethodRef` —— 成员名作为值出现 (取函数指针、绑 `->*`)；
+    ///   * `Global` 且符号是函数样 —— 函数名 decay 成指针 (初值表、实参都算使用)。
+    ///
+    /// 构造/析构**不在这里**: 它们走 `HirCallee::{Constructor,Destructor}` 与
+    /// `Construct`/`Destroy`, 只带 `ClassId` 不带符号 (隐式构造/析构由对象生命周期
+    /// 驱动)。因此实例的 ctor/dtor 体一律构建, 见 [`Sema::instance_member_body_required`]。
+    fn odr_used_sym_of(&self, kind: &HirExprKind) -> Option<SymbolId> {
+        match kind {
+            HirExprKind::Call { callee, .. } => match callee {
+                HirCallee::Direct(sym) | HirCallee::Virtual { method: sym, .. } => Some(*sym),
+                _ => None,
+            },
+            HirExprKind::MethodRef { method, .. } => Some(*method),
+            HirExprKind::Global(sym) => match self.get_symbol(*sym) {
+                Some(s)
+                    if matches!(
+                        s.kind,
+                        CxxSymbolKind::Function | CxxSymbolKind::Method
+                    ) =>
+                {
+                    Some(*sym)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn add_stmt(&mut self, kind: HirStmtKind) -> HirStmtId {
@@ -6344,7 +6390,19 @@ impl Sema {
                         },
                         _ => return Err("member access on non-class pointer".into()),
                     },
-                    _ => return Err("member access on non-class type".into()),
+                    _ => {
+                        // 这条硬错原本只说「不是类」, 看不出被访问的对象推导成了什么类型、
+                        // 要的是哪个成员、在哪个函数里 —— 而这三件正是下一步唯一的线索
+                        // (D199 给 `build_decl` 装打点、D292 给下标装 `index-miss` 同一课)。
+                        return Err(format!(
+                            "member access on non-class type: 对象是 {}, 要求成员 '{}' (使用点: {})",
+                            format!("{:?}", deref_obj_ty),
+                            name,
+                            self.current_fn_sym
+                                .and_then(|sy| self.get_symbol(sy).map(|x| x.name.clone()))
+                                .unwrap_or_else(|| "<global>".to_string())
+                        ));
+                    }
                 };
                 // 成员访问要求对象类型完整 ([class.member.access]/2):
                 // `Incomplete *p; p->x;` 不能默默退化成「无成员」的
@@ -10505,9 +10563,36 @@ impl Sema {
     /// 体可能因合成模板实例惰性成员体 (见 `deferred_instance_members`) 尚未进
     /// `hir.functions`, 但已登记在 `deferred_member_syms` 表示稍后 drain 会补上。
     /// 所有「以 `hir.functions` 是否含该符号判实体」的门控都应走此函数。
+    ///
+    /// D303: drain 改成按需后, 「在池子里」不再自动等于「会补上」—— 被判定为未使用
+    /// 的成员体会从 `deferred_member_syms` 里**移出**, 使本函数对它们如实回答 false。
+    /// 三个现存调用点 (`class_needs_destruction_rec` / 隐式析构 / `class_needs_construction`)
+    /// 问的都是 ctor/dtor, 而这两类体一律构建, 因此语义不变。
     fn member_body_exists(&self, sym: SymbolId) -> bool {
         self.deferred_member_syms.contains(&sym)
             || self.hir.functions.iter().any(|f| f.symbol == sym)
+    }
+
+    /// D303 [temp.inst]/8: 延后到第三遍的合成实例成员体, 这个 TU 到底需不需要它的
+    /// **定义**。三类「需要」:
+    ///   * ctor / dtor —— 隐式构造与析构由对象生命周期驱动, HIR 里只带 `ClassId`
+    ///     (`HirCallee::{Constructor,Destructor}`、`Construct`/`Destroy`), 没有符号
+    ///     引用可查, 因此一律构建;
+    ///   * 虚函数 —— vtable 槽需要定义 ([class.virtual]/9 的 key function 规则),
+    ///     槽位是布局层记账 (`info.virtual_methods`), 同样不经 [`Sema::add_expr`];
+    ///   * 本 TU 的 HIR 引用过这个符号 —— 调用、方法引用、函数名 decay 成指针,
+    ///     全部记在 [`Sema::odr_used`] 里。
+    /// 其余成员的体从未被使用: 标准既不要求实例化其定义, 也**允许它对这组实参不成
+    /// 立** —— 这正是 `gcc/poly-int.h` 的 `force_uhwi` 对 `C = HOST_WIDE_INT` 的情形。
+    fn instance_member_body_required(&self, class_id: ClassId, sym: SymbolId, decl: &CppDecl) -> bool {
+        if matches!(decl, CppDecl::Ctor { .. } | CppDecl::Dtor { .. }) {
+            return true;
+        }
+        if self.odr_used.contains(&sym) {
+            return true;
+        }
+        self.get_class_info(class_id)
+            .is_some_and(|info| info.virtual_methods.iter().any(|v| v.symbol == sym))
     }
 
     fn class_needs_destruction_rec(&self, class_id: ClassId, seen: &mut Vec<ClassId>) -> bool {
@@ -12312,7 +12397,7 @@ impl Sema {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
-                            .push((class_id, member.clone(), access));
+                            .push((class_id, sym, member.clone(), access));
                         return Ok(());
                     }
                 }
@@ -12556,7 +12641,7 @@ impl Sema {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
-                            .push((class_id, member.clone(), access));
+                            .push((class_id, sym, member.clone(), access));
                         return Ok(());
                     }
                 }
@@ -12713,7 +12798,7 @@ impl Sema {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
-                            .push((class_id, member.clone(), access));
+                            .push((class_id, sym, member.clone(), access));
                         return Ok(());
                     }
                 }
@@ -12779,7 +12864,7 @@ impl Sema {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
-                            .push((class_id, member.clone(), access));
+                            .push((class_id, sym, member.clone(), access));
                         return Ok(());
                     }
                 }
@@ -14312,19 +14397,60 @@ impl Sema {
         // 在第三遍构建成员函数体**之前**跑, 因为体内 `Cls::m` 的折叠要读这张表。
         self.finish_pending_static_const_folds();
 
-        // D74 (第三遍): 构建此前为合成模板实例类延迟的成员函数体。此时全部顶层
-        // 声明已处理、所有类型 (含嵌套实参如 `mkdeps::velt`) 均已完整, 体内
-        // `delete[] ary` / 按值赋值等对实参完整性的要求才成立。体构建复用预声明
-        // 遍登记的符号 (各臂 `find_class_member_symbol` + `FnSym::*_existing`),
-        // 符号身份与发射记账不变; 体内成员名/`this` 靠重设 `current_class` 解析
-        // (与类外成员定义同构), 无需重建词法类作用域。
-        let deferred = std::mem::take(&mut self.deferred_instance_members);
-        for (class_id, member, acc) in deferred {
-            let saved_class = self.current_class;
-            self.current_class = Some(class_id);
-            self.build_class_member(&member, class_id, acc)?;
-            self.current_class = saved_class;
+        // D74 (第三遍) + D303 [temp.inst]/8: 构建此前为合成模板实例类延迟的成员函数
+        // 体——但**只建这个 TU 用得到定义的那些**。此时全部顶层声明已处理、所有类型
+        // (含嵌套实参如 `mkdeps::velt`) 均已完整, 体内 `delete[] ary` / 按值赋值等对
+        // 实参完整性的要求才成立。体构建复用预声明遍登记的符号 (各臂
+        // `find_class_member_symbol` + `FnSym::*_existing`), 符号身份与发射记账不变;
+        // 体内成员名/`this` 靠重设 `current_class` 解析 (与类外成员定义同构), 无需
+        // 重建词法类作用域。
+        //
+        // 为什么「全都建」是错的 (而不是 merely 慢): 隐式实例化一个类模板特化只实例化
+        // 其成员的**声明**, 成员函数的**定义**要到被使用时才实例化 ([temp.inst]/8),
+        // 而对一组实参从未被使用的成员体完全可以对这组实参不合法 —— 程序依然合法
+        // ([temp.res]/8 的「no diagnostic required」)。GCC 就靠这条规则写 `poly-int.h`:
+        //   template<unsigned N, typename C> poly_int<N,uhwi> poly_int<N,C>::force_uhwi()
+        //   { … r.coeffs[i] = this->coeffs[i].to_uhwi (); … }
+        // `C = HOST_WIDE_INT` (即 `poly_int64`, 每个 `gen*.c` 都会实例化到) 时
+        // `coeffs[i]` 是 `long`, 没有 `to_uhwi` —— g++ 从不为它生成这个体, 因为没人调用。
+        // 原先无条件 drain 整池, 于是 14 只 generator TU 全撞在
+        // `member access on non-class type` 上。
+        //
+        // 「用得到定义」的判据见 [`Sema::instance_member_body_required`]。需要**迭代到
+        // 不动点**: 建一个体会往 HIR 里追加新的符号引用, 从而把池子里别的成员变成
+        // 「用得到」。
+        let mut pool = std::mem::take(&mut self.deferred_instance_members);
+        loop {
+            let mut built = 0usize;
+            let mut rest = Vec::with_capacity(pool.len());
+            for (class_id, sym, member, acc) in std::mem::take(&mut pool) {
+                if !self.instance_member_body_required(class_id, sym, &member) {
+                    rest.push((class_id, sym, member, acc));
+                    continue;
+                }
+                // 体即将进 `hir.functions`: 从「稍后补上」的记号里移出, 使
+                // `member_body_exists` 改由真实体回答。
+                self.deferred_member_syms.remove(&sym);
+                let saved_class = self.current_class;
+                self.current_class = Some(class_id);
+                self.build_class_member(&member, class_id, acc)?;
+                self.current_class = saved_class;
+                built += 1;
+            }
+            pool = rest;
+            if built == 0 {
+                break;
+            }
         }
+        // 剩下的成员体这个 TU 从未用到 ⇒ 标准不要求实例化其定义 ([temp.inst]/8)。
+        // 把它们留在池子里 (而不是丢掉): 「声明已登记、定义未实例化」是这个类此刻
+        // 的真实状态, 布局与重载查找照旧看得见这些成员, 只有体不在 `hir.functions`。
+        // 同时把它们的符号从「稍后补上」的记号里撤掉, 让 `member_body_exists` 如实
+        // 回答 false —— 留在表里就是宣称有一个永远不会到来的定义。
+        for (_, sym, _, _) in &pool {
+            self.deferred_member_syms.remove(sym);
+        }
+        self.deferred_instance_members = pool;
 
         // D176-C: [dcl.spec.auto]/10 —— 写了推导返回类型 (`auto f()` /
         // `decltype(auto) f()`) 却在本 TU 内始终没有定义, 调用点就永远拿不到真实
@@ -15709,7 +15835,12 @@ enum EC : u64 { C0, C1 };
     /// (在 `build_function` 对**非纯声明**体才查), 而 `velt` 只在其自身 `build_decl`
     /// 里被标记完整。若体在实例锚点内联构建 → 查不完整 → 报错 (修复前形状);
     /// 体延到全部顶层声明后的 drain 构建 → `velt` 已完整 → 通过 (修复后)。
-    fn d74_synthetic_instance_returning_later_class() -> Vec<CppDecl> {
+    ///
+    /// D303: `used` 决定本 TU 有没有**调用** `make`。[temp.inst]/8 把「实例化一个
+    /// 类」与「实例化它的成员定义」分成两件事, 只有被使用的体才需要构建, 所以
+    /// D74 的「延到末尾再建」只对 `used = true` 有意义 —— `used = false` 时体根本
+    /// 不建 (见 `d303_unused_instance_member_body_is_not_instantiated`)。
+    fn d74_synthetic_instance_returning_later_class(used: bool) -> Vec<CppDecl> {
         let inst = CppDecl::Class(ClassDecl {
             name: "__dcc_template_vec_velt".into(),
             align: Vec::new(),
@@ -15757,23 +15888,55 @@ enum EC : u64 { C0, C1 };
                 bit_width: None,
             }],
         });
-        vec![inst, arg]
+        let mut decls = vec![inst, arg];
+        if used {
+            // 本 TU 里对 `make` 的一次真实调用 = [temp.inst]/8 说的那个「使用」。
+            decls.push(CppDecl::GlobalVar {
+                ty: MangleType::Class("__dcc_template_vec_velt".into()),
+                name: "vv".into(),
+                init: None,
+                is_static: false,
+                is_volatile: false,
+                is_const: false,
+            });
+            decls.push(CppDecl::FreeFn {
+                is_inline: false,
+                is_static: false,
+                ret: MangleType::Class("velt".into()),
+                name: "drive".into(),
+                params: vec![],
+                body: CppBody {
+                    stmts: vec![CppStmt::Return(Some(CppExpr::Call(
+                        Box::new(CppExpr::Member(
+                            Box::new(CppExpr::Ident("vv".into())),
+                            "make".into(),
+                        )),
+                        vec![],
+                    )))],
+                    is_decl: false,
+                },
+                is_noexcept: false,
+                trailing_ret_type: None,
+            });
+        }
+        decls
     }
 
-    /// 正例: 合成实例成员体在 drain 遍构建 —— 返回的按值类类型在体构建时已完整,
-    /// 不再报 `invalid use of incomplete type`; 且延迟队列已清空、体确已进 HIR。
+    /// 正例: **被使用**的合成实例成员体在 drain 遍构建 —— 返回的按值类类型在体
+    /// 构建时已完整, 不再报 `invalid use of incomplete type`; 池子随之清空、体进 HIR。
     #[test]
     fn d74_synthetic_instance_member_body_deferred_then_drained() {
         let mut sema = Sema::new();
-        let decls = d74_synthetic_instance_returning_later_class();
+        let decls = d74_synthetic_instance_returning_later_class(true);
         let result = sema.build_hir_from_decls(&decls);
         assert!(result.is_ok(), "惰性成员体应让延迟构建等到实参完整, 却报错: {:?}", result.err());
-        // drain 后延迟队列必须清空。
-        assert!(sema.deferred_instance_members.is_empty(), "drain 应消费掉全部延迟成员体");
-        // 被延迟的函数符号登记进了 pending 集 (供构造/析构门控与体时机解耦)。
+        // 用到了 ⇒ 建了 ⇒ 池子清空。
+        assert!(sema.deferred_instance_members.is_empty(), "被使用的延迟成员体必须建完");
+        // 建完后符号离开 pending 集: 「稍后补上」的记号不能留下, 否则
+        // `member_body_exists` 会对同一个实体回答两次。
         assert!(
-            !sema.deferred_member_syms.is_empty(),
-            "合成实例成员体应被记入 deferred_member_syms"
+            sema.deferred_member_syms.is_empty(),
+            "已构建的体不该再占据 deferred_member_syms"
         );
         // 体最终进 HIR: `make` 的返回类型是类 `velt`。
         let hir = sema.into_hir();
@@ -15782,6 +15945,49 @@ enum EC : u64 { C0, C1 };
                 .iter()
                 .any(|f| matches!(&f.ret_ty, CxxType::Class(_))),
             "延迟构建的成员体应以正确的按值返回类型进入 hir.functions"
+        );
+    }
+
+    /// D303 [temp.inst]/8 的牙: **没被使用**的实例成员体不构建, 但类照旧完整、
+    /// 成员符号照旧在册。
+    ///
+    /// 这条与正例只差「TU 里有没有那句调用」。修复前两者同形 (体一律构建), 所以
+    /// 必须两半都在: 少建会让真正被调用的体缺失 (链接期谜案), 多建则会去分析对
+    /// 这组实参根本不合法的体 —— `gcc/poly-int.h:681` 的
+    /// `this->coeffs[i].to_uhwi ()` 对 `C = HOST_WIDE_INT` 正是后者 (14 只
+    /// generator TU 的墙)。这里用「返回类型要求 `velt` 完整、而 `velt` 定义排在
+    /// 实例之后」当那个「不该被碰的体」的替身。
+    #[test]
+    fn d303_unused_instance_member_body_is_not_instantiated() {
+        let mut sema = Sema::new();
+        let decls = d74_synthetic_instance_returning_later_class(false);
+        let result = sema.build_hir_from_decls(&decls);
+        assert!(result.is_ok(), "未使用的成员体不该被实例化, 却报错: {:?}", result.err());
+        // 体没建 ⇒ 它留在池子里 (= 「声明在册、定义未实例化」的真实状态)。
+        assert_eq!(
+            sema.deferred_instance_members.len(),
+            1,
+            "未使用的实例成员体应留在池子里, 而不是被建掉或丢弃"
+        );
+        // 且不再宣称「稍后补上」。
+        assert!(
+            sema.deferred_member_syms.is_empty(),
+            "永不构建的体必须从 deferred_member_syms 撤号, 否则 member_body_exists 在撒谎"
+        );
+        // 成员**声明**照旧在册 (隐式实例化类会实例化成员声明, [temp.inst]/8)。
+        assert!(
+            sema.symbols
+                .iter()
+                .any(|s| s.name == "make" && matches!(s.kind, CxxSymbolKind::Method)),
+            "不建体不等于不登记成员声明"
+        );
+        // 没有任何以类为返回类型的函数实体 —— 只有真被调用时才会出现。
+        let hir = sema.into_hir();
+        assert!(
+            !hir.functions
+                .iter()
+                .any(|f| matches!(&f.ret_ty, CxxType::Class(_))),
+            "未被使用的成员体不得进入 hir.functions"
         );
     }
 
