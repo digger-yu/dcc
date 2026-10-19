@@ -18,6 +18,8 @@ pub struct Aarch64Codegen {
     pub(crate) relocations: Vec<ElfRela>,
     pub(crate) rodata_relocations: Vec<ElfRela>,
     pub(crate) func_sizes: HashMap<String, u64>,
+    /// 迁移期: 写入侧继续用此 HashMap; 读取侧请走 `Self::snapshot_layout()`
+    /// 或 `LayoutMap::snapshot(&self.labels, &self.func_sizes, ...)`。
     pub(crate) labels: HashMap<String, u64>,
     /// 当前函数局部变量: name -> 栈偏移
     pub(crate) locals: HashMap<String, i32>,
@@ -70,9 +72,12 @@ pub struct Aarch64Codegen {
     pub(crate) raw_global_asm_lines: Vec<String>,
     /// 函数级内联 asm 原始文本行: (函数名, 行列表)
     pub(crate) raw_func_asm_lines: Vec<(String, Vec<String>)>,
-    /// -S 模式标志: true 时保留 asm 文本输出, false 时编码机器码
-    pub(crate) asm_text_mode: bool,
-    /// 编译诊断 (未识别内联汇编指令等)
+    /// dcc 编不出、必须透传给 GAS 的行记录 (TU 级降级判据, 由 asm_source 产出)。
+    /// 注意: 这里只记事实, 不在本后端报错也不降级。
+    pub(crate) asm_passthrough: Vec<crate::codegen::shared::asm_source::AsmPassthroughRecord>,
+    /// 透传语句在 .text 内的起点与其 GAS 行 (降级时按位插入文本)。
+    pub(crate) asm_passthrough_regions: Vec<(u64, Vec<String>)>,
+    /// 编译诊断
     pub(crate) diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// -mrecord-mcount: ftrace call site positions for __mcount_loc section
     pub(crate) mcount_loc_entries: Vec<(u64, String)>,

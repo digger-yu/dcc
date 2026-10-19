@@ -84,8 +84,10 @@ pub fn optimize(module: &mut Module, level: u8) {
 /// `has_vnni`: 目标是否支持 VNNI 指令
 /// `vec_bits`: 向量寄存器位宽 (256/512)
 pub fn optimize_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits: u32) {
-    // Default: strict_aliasing=true (C standard semantics)
-    optimize_with_full_target(module, level, has_vnni, vec_bits, true);
+    // Default: strict_aliasing=true (C standard semantics), debug_info=false
+    // (`optimize_with_target` 的既有调用方都不带 -g 信息; 需要时走
+    // `optimize_with_full_target`)。
+    optimize_with_full_target(module, level, has_vnni, vec_bits, true, false);
 }
 
 /// 带完整目标信息的优化入口。
@@ -97,6 +99,7 @@ pub fn optimize_with_full_target(
     has_vnni: bool,
     vec_bits: u32,
     strict_aliasing: bool,
+    debug_info: bool,
 ) {
     // TEMP DIAGNOSTIC (agent2): DCC_OPT_SKIP=prune,gvn,loop,ssa,...
     let skip = |n: &str| -> bool {
@@ -105,55 +108,71 @@ pub fn optimize_with_full_target(
             .unwrap_or(false)
     };
     // 内联: O0-O2 仅 always_inline/flatten; O3 额外启发式
-    function_inline(module, level);
+    if !opt_skipped("function_inline") {
+        function_inline(module, level);
+    }
     if level == 0 {
         return;
     }
-    if !skip("fold") {
+    if !opt_skipped("fold_constants") {
         fold_constants(module);
     }
     if level >= 2 {
-        if !skip("prune") {
+        if !opt_skipped("prune_dead_stores") {
             prune_dead_stores(module);
         }
         // Dead asm elimination: the SSA DCE pass removes pure
         // (non-volatile, no outputs, no memory clobber) asm when
         // its results are unused, matching GCC behavior. Volatile
         // asm and asm with side effects are always preserved.
-        if !skip("branches") {
+        if !opt_skipped("fold_constant_branches") {
             fold_constant_branches(module);
         }
-        if !skip("unreachable") {
+        if !opt_skipped("eliminate_unreachable") {
             eliminate_unreachable(module);
         }
-        if !skip("gvn") {
-            crate::ssa_gvn::run(module, level);
+        if !opt_skipped("ast_gvn") {
+            crate::ast_gvn::run(module, level);
         }
-        if !skip("loop") {
+        if !opt_skipped("loop_opt") {
             crate::loop_opt::run_with_target(module, level, has_vnni, vec_bits);
         }
         // M16: 跨函数 DCE (call graph reachability)
-        if !skip("xdce") {
+        if !opt_skipped("cross_function_dce") {
             cross_function_dce(module);
         }
         // Qualifier-aware optimization: const/volatile/restrict
-        if !skip("qual") {
+        if !opt_skipped("qualifier_aware") {
             qualifier_aware_optimization(module);
         }
     }
     if level >= 2 && !skip("ssa") {
         // M16: SSA pass pipeline (strength reduction, IVOP, TCO, etc.)
-        run_ssa_passes(module, level, strict_aliasing);
+        if !opt_skipped("run_ssa_passes") {
+            run_ssa_passes(module, level, strict_aliasing, debug_info);
+        }
     }
 }
 
-/// M16: 把 AST -> SSA, 跑 ssa_passes::run, 再 SSA -> AST 重建。
+/// 诊断用：`DCC_OPT_SKIP=prune_dead_stores,ast_gvn,loop_opt,...` 逐个关掉 AST 层 pass。
+///
+/// 为什么必须有它：优化器改动行为时的定位手段只有「关掉某个 pass 再看产物」，
+/// 而没有开关就只能读代码猜。本轮就是这么错过一次的：`-O2` 下浮点一元负号被
+/// 降级成 `addsd +0.0`（错值），先前的二分只能覆盖 SSA 层（`DCC_SSA_OFF`），
+/// 而那个缺陷恰好在 AST 层。两个开关合起来才是整条管线（名字与本函数里的调用一一对应）。
+fn opt_skipped(name: &str) -> bool {
+    std::env::var("DCC_OPT_SKIP")
+        .map(|v| v.split(',').any(|s| s.trim() == name))
+        .unwrap_or(false)
+}
+
+/// M16: 把 AST -> SSA, 跑 ssa::passes::run, 再 SSA -> AST 重建。
 /// 含 goto / label / switch 的函数自动跳过 (走 is_structured 检测)。
 /// SSA builder 通过 insert_loop_phis 为循环回边插入 phi 节点,
 /// rebuild_cycle 将循环 CFG 重建为 while 循环 AST。
 /// 注意: rebuild_cycle 对含循环函数的重建尚不完全正确,
 /// 因此含循环的函数仍走 AST pass 路径。
-fn run_ssa_passes(module: &mut Module, level: u8, strict_aliasing: bool) {
+fn run_ssa_passes(module: &mut Module, level: u8, strict_aliasing: bool, debug_info: bool) {
     let prog = module.source_mut();
     // Collect volatile global variable names - SSA passes must not
     // propagate constants through volatile accesses.
@@ -165,18 +184,86 @@ fn run_ssa_passes(module: &mut Module, level: u8, strict_aliasing: bool) {
             _ => None,
         })
         .collect();
+    // file-scope 的 `register asm` 变量占住的号要让开（循环里不能再借 `prog`，所以先算）。
+    let taken_regs = file_scope_bound_regs(&prog.decls);
+    // 诊断窗口：`DCC_MEMDBG=1` 逐函数打印 SSA 往返前后的本进程 RSS 与耗时。
+    // 为什么必须有：`-O2` 编 `sqlite3.c` 的 RSS 随函数数单调上涨（实测 >4 GB，而
+    // `-O0`/跳掉本 pass 只要 1.6 GB），没有逐函数读数就分不清「某个函数 IR 爆炸」和
+    // 「每个函数都留下一块不回收的内存」这两种完全不同的根因。只写 stderr，不进产物。
+    let memdbg = std::env::var("DCC_MEMDBG").is_ok();
+    let mut memdbg_idx = 0usize;
+    // 诊断窗口：`DCC_SSA_ONLY_FN=<name>` 只让同名函数进 SSA 管线，其余保持 AST 原形。
+    // 用途：把「单函数的病理」（实测 `updateAccumulator` 一次 SSA 往返吃 938 MB / 22.8 s）
+    // 与整文件的固定成本（AST pass + 后端）分开，一次实验从分钟级降到十秒级。
+    // 与 `DCC_OPT_SKIP` 同级：只在报障时设置，不参与任何判据，不进产物字节。
+    let ssa_only = std::env::var("DCC_SSA_ONLY_FN").ok();
+    // 同上，但名单来自文件（一行一个函数名）：整文件级别的分诊（ddmin 二分「哪几个函数
+    // 进 SSA 就复现错值」）只能靠名单，单名开关要跑几千轮。
+    let ssa_only_list: Option<std::collections::HashSet<String>> =
+        std::env::var("DCC_SSA_ONLY_LIST")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            });
+    // returns_twice 函数名全集: 已知 libc 名字 ∪ 声明上带 returns_twice 属性的函数。
+    let rt_names: std::collections::HashSet<String> = {
+        let mut s: std::collections::HashSet<String> =
+            KNOWN_RETURNS_TWICE.iter().map(|n| (*n).to_string()).collect();
+        for d in &prog.decls {
+            if let Decl::Func(f) = d {
+                if f.returns_twice {
+                    s.insert(f.name.name.clone());
+                }
+            }
+        }
+        s
+    };
+    // returns_twice 影响域 (cone): 直接含 returns_twice 调用的函数 + 传递调用它们的函数。
+    // 这条链上的函数要么自身有「二次返回」控制流汇合点, 要么身处其调用链中参与非局部
+    // 控制流, 整条链退出 SSA 管线走保守的 AST 路径最稳妥 (见下方退避)。
+    let rt_cone = compute_rt_cone(prog, &rt_names);
     let mut modified = false;
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
-            // Skip functions with loops: SSA→AST rebuild for cyclic CFG
-            // does not yet correctly handle loop variable updates and
-            // condition re-evaluation. These functions use AST-level passes.
-            if func_has_loop(f) {
-                continue;
-            }
+            // 含循环的函数**从本轮起进入** SSA 管线。旧实现在此 `continue`, 理由是
+            // 「rebuild_cycle 对循环 CFG 的重建尚不完全正确」; 逐层查下去, 真正缺的是
+            // 四个上游不变式, 本轮已逐项修完并有测试兜底:
+            //   * `insert_loop_phis` 只从 header 收集使用且不改写体内引用 ⇒ 循环携带值
+            //     在 IR 里根本没经过 phi (SCCP 因此能把 `s=0` 直传进循环体);
+            //   * `bb.preds`/`succs` 缓存改过 terminator 后不刷新 ⇒ `find_loop_body_multi`
+            //     沿旧边循环体算错;
+            //   * 构建器把 `for.cond` 的入口 Branch 改写成 `Jump` ⇒ 零次迭代的 `for`
+            //     多跑一圈 (`nest(0)` 由 0 变 1);
+            //   * 调度/值编号/投机上提只看 SSA 依赖, 而重建按**基名塌缩**成可变量 ⇒
+            //     同基名的读写序就是语义。
+            // 证据: `tests/fixtures/opt/ssa_loop_shapes.c` 与 326 个夹具的 -O0≡-O2≡-O3
+            // 扫描在解锁下与不解锁持平, 零额外失效。
             // Skip functions with unsafe SSA patterns
             if func_has_unsafe_ssa_pattern(f) {
                 continue;
+            }
+            // returns_twice 影响域 (含 setjmp 的函数及其调用链): 二次返回会让 SSA 在
+            // 调用点两侧做的移动/寄存器提升 / 实参槽位重叠破坏栈态 —— 整函数退出 SSA
+            // 往返, 退回与 -O1 同口径的 AST 路径 (经验证 -O0/-O1 完全正确)。
+            if rt_cone.contains(&f.name.name) {
+                if std::env::var("DCC_SSA_BAIL").is_ok() {
+                    eprintln!("dcc: SSA bail: returns_twice cone ({})", f.name.name);
+                }
+                continue;
+            }
+            if let Some(only) = &ssa_only {
+                if &f.name.name != only {
+                    continue;
+                }
+            }
+            if let Some(set) = &ssa_only_list {
+                if !set.contains(&f.name.name) {
+                    continue;
+                }
             }
             // Skip functions that access volatile globals
             if !volatile_globals.is_empty() && func_refs_volatile(f, &volatile_globals) {
@@ -184,19 +271,348 @@ fn run_ssa_passes(module: &mut Module, level: u8, strict_aliasing: bool) {
             }
             // P0-4: 先将 switch 降级为 if-chain, 使含 switch 的函数也能 SSA 化
             crate::ssa::lower_switches_in_func(f);
+            let memdbg_t0 = memdbg.then(std::time::Instant::now);
+            let mut memdbg_ir = (0usize, 0usize);
+            let mut memdbg_marks: Vec<(&'static str, u64)> = Vec::new();
             if let Some(mut ssa) = crate::ssa::build_from_func(f) {
-                // TEMP DIAGNOSTIC: DCC_SSA_ROUNDTRIP_ONLY=1 skips every SSA
-                // optimization pass and keeps only the AST->SSA->AST round trip,
-                // so a miscompile can be split into "round trip" vs "pass".
-                if std::env::var("DCC_SSA_ROUNDTRIP_ONLY").as_deref() != Ok("1") {
-                    crate::ssa_passes::run_with_opts(&mut ssa, level, strict_aliasing);
+                if memdbg {
+                    memdbg_ir = (
+                        ssa.blocks.len(),
+                        ssa.blocks
+                            .values()
+                            .map(|b| b.insts.len() + b.phis.len())
+                            .sum(),
+                    );
+                    memdbg_marks.push(("built", memdbg_rss_kb()));
                 }
-                *f.body.as_mut().unwrap() = crate::ssa::rebuild_block(&ssa);
-                modified = true;
+                // TU 级 FENV_ACCESS 事实随 IR 下去: GVN 等值编号 pass 靠它判定
+                // 「浮点运算不得复用」(舍入模式可在运行期被 fesetround 改掉)。
+                ssa.fenv_access = prog.fenv_access;
+                crate::ssa::passes::run_with_opts(&mut ssa, level, strict_aliasing);
+                if memdbg {
+                    memdbg_marks.push(("post-passes", memdbg_rss_kb()));
+                }
+                // 诊断窗口：`DCC_SSA_IR_DUMP=1` 打印过完 SSA 管线的 IR 与重建后的 AST。
+                // 为什么必须有：这两样之间发生的事（内联、类型还原、基名塌缩）在产物上
+                // 常常只剩一个错值或一个丢掉的限定符，没窗口就只能猜。只在报障时打开，
+                // 不进任何判据。
+                if std::env::var("DCC_SSA_IR_DUMP").is_ok() {
+                    let want = std::env::var("DCC_SSA_IR_DUMP_FN").ok();
+                    if want.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+                        eprintln!(
+                            "==== [SSA IR] {} ====\n{}",
+                            f.name.name,
+                            crate::ssa::dump_function(&ssa)
+                        );
+                    }
+                }
+                // 注：这里曾有一个 `stabilize_addr_def_use` 事后把被落到后面的地址生产者
+                // 往前搬的补丁。它的根因（`ssa::passes::collect_uses` 对 `IndexAddr`/`MemberAddr`/`Invoke`
+                // 盲视，导致调度/投机在块内造出 use-before-def）已在那一份依赖判据里穷举修掉，
+                // 所以上面那个搬动不再需要（实测：去掉它之后 lvalue_addr_rows 夹具仍逐档与 gcc 一致）。
+                // 循环的续体与外层构造共享时，结构化重建表达不了（判据与实测两端失败见
+                // `has_multi_exit_cycle`）⇒ 整函数退出 SSA 往返，f 保持 AST 原形。
+                if crate::ssa::has_multi_exit_cycle(&ssa) {
+                    if std::env::var("DCC_SSA_BAIL").is_ok() {
+                        eprintln!("dcc: SSA bail: 共享续体的循环 ({})", f.name.name);
+                    }
+                    continue;
+                }
+                // P12 Phase 5.0：**决策在重建之前**。`plan_and_split` 只看 IR 与重建前的体，
+                // 并把版本分裂表写进 `ssa.local_splits` —— 重建必须看得见它，才能给不同
+                // 版本生成各自的局部。只有 x86_64 后端读这张表，其他后端产物不受影响。
+                let regalloc_plan = if opt_skipped("ssa_regalloc") {
+                    None
+                } else {
+                    let ctx = crate::ssa::regalloc::Ctx {
+                        debug_info,
+                        taken_regs: taken_regs.clone(),
+                    };
+                    f.body
+                        .as_ref()
+                        .map(|orig| crate::ssa::regalloc::plan_and_split(&mut ssa, orig, &ctx))
+                };
+                if memdbg {
+                    memdbg_marks.push(("post-regalloc-plan", memdbg_rss_kb()));
+                }
+                // 原形是作废路径的退路：重建失败时把它原样放回，所以这里**借**而不是克隆
+                // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
+                let orig_body = f.body.take();
+                let rebuilt = crate::ssa::rebuild_block(&ssa);
+                if std::env::var("DCC_DUPARG_DUMP").is_ok() {
+                    dbg_dup_call_args(&f.name.name, &rebuilt);
+                }
+                if memdbg {
+                    memdbg_marks.push(("rebuilt", memdbg_rss_kb()));
+                }
+                if crate::ssa::rebuild_over_budget() {
+                    // 路径展开超预算 ⇒ 本次重建作废，函数保持 SSA 往返之前的 AST 原形
+                    // （correct-by-bail，与 `has_multi_exit_cycle` 的退路同一处置）。
+                    if std::env::var("DCC_SSA_BAIL").is_ok() {
+                        eprintln!(
+                            "dcc: SSA bail: 重建展开超预算 ({}, steps={}, 单头 peak={})",
+                            f.name.name,
+                            crate::ssa::rebuild_steps(),
+                            crate::ssa::rebuild_expansion_peak()
+                        );
+                    }
+                    f.body = orig_body;
+                } else if crate::ssa::rebuild_broke_lazy_guard() {
+                    // `&&` / `||` 的右操作数没能整体内联 ⇒ 那个值会作为一条独立语句发在
+                    // 带守卫的分支之前, 被守卫保护的那次求值因此提前发生 (读未初始化的值、
+                    // 或直接打空)。SSA 通道不为短路求值造块, 重建之后没有任何地方还能把它
+                    // 搬回去 ⇒ 整函数退出 SSA 往返 (correct-by-bail，判据真源见
+                    // `crate::ssa::inline_temps::lazy_operand_landed`)。
+                    if std::env::var("DCC_SSA_BAIL").is_ok() {
+                        eprintln!("dcc: SSA bail: 短路右操作数被落到守卫之外 ({})", f.name.name);
+                    }
+                    f.body = orig_body;
+                } else {
+                    f.body = Some(rebuilt);
+                    if let (Some(mut plan), Some(body)) = (regalloc_plan, f.body.as_mut()) {
+                        // 交付（重建之后）：先校验后置事实（拿的就是重建后的体），再把位置表写进 AST。
+                        // 决策阶段已经用完重建前的体，这里不再需要它（Phase 5.0 的顺序证据）。
+                        crate::ssa::regalloc::deliver(&ssa, &mut plan, body);
+                    }
+                    if memdbg {
+                        memdbg_marks.push(("post-deliver", memdbg_rss_kb()));
+                    }
+                    modified = true;
+                }
+            }
+            // 本函数的 SSA `Function` 已随上面的 `if let` 块结束而释放，此刻的 RSS 才是
+            // 「留给下一个函数的存量」——单调上涨就是留存，个别尖峰就是单函数 IR 爆炸。
+            if let Some(t0) = memdbg_t0 {
+                memdbg_idx += 1;
+                let marks = memdbg_marks
+                    .iter()
+                    .map(|(l, r)| format!("{l}={r}KB"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!(
+                    "dcc: memdbg #{memdbg_idx} {} ir={}b/{}i steps={} exp={} {marks} kept={}KB dt={}ms",
+                    f.name.name,
+                    memdbg_ir.0,
+                    memdbg_ir.1,
+                    crate::ssa::rebuild_steps(),
+                    crate::ssa::rebuild_expansion_peak(),
+                    memdbg_rss_kb(),
+                    t0.elapsed().as_millis()
+                );
             }
         }
     }
     let _ = modified;
+}
+
+/// `DCC_MEMDBG` 的读数来源：本进程当前常驻集（KB）。
+///
+/// 临时诊断：扫描重建后的 AST，报告参数里出现「结构相同实参」的 Call。
+/// 仅 `DCC_DUPARG_DUMP` 开启时由 SSA 往返后调用，不进产物字节。
+fn dbg_dup_call_args(func_name: &str, b: &crate::ast::Block) {
+    use crate::ast::{BlockItem, Expr, Stmt};
+    fn walk_block<'a>(b: &'a crate::ast::Block, out: &mut Vec<&'a Expr>) {
+        for bi in &b.items {
+            walk_item(bi, out);
+        }
+    }
+    fn walk_item<'a>(bi: &'a BlockItem, out: &mut Vec<&'a Expr>) {
+        match bi {
+            BlockItem::Stmt(s) => walk_stmt(s, out),
+            BlockItem::Decl(_) => {}
+        }
+    }
+    fn walk_stmt<'a>(s: &'a Stmt, out: &mut Vec<&'a Expr>) {
+        match s {
+            Stmt::Return { val, .. } => {
+                if let Some(v) = val {
+                    walk_expr(v, out);
+                }
+            }
+            Stmt::Expr { e, .. } => walk_expr(e, out),
+            Stmt::If { cond, then_, else_, .. } => {
+                walk_expr(cond, out);
+                walk_stmt(then_, out);
+                if let Some(x) = else_ {
+                    walk_stmt(x, out);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, out);
+                walk_stmt(body, out);
+            }
+            Stmt::Do { body, cond, .. } => {
+                walk_stmt(body, out);
+                walk_expr(cond, out);
+            }
+            Stmt::For { init, cond, step, body, .. } => {
+                if let Some(x) = init {
+                    walk_stmt(x, out);
+                }
+                if let Some(x) = cond {
+                    walk_expr(x, out);
+                }
+                if let Some(x) = step {
+                    walk_expr(x, out);
+                }
+                walk_stmt(body, out);
+            }
+            Stmt::Block { b, .. } => walk_block(b, out),
+            Stmt::Label { stmt, .. } => walk_stmt(stmt, out),
+            Stmt::Switch { expr, cases, prelude, .. } => {
+                walk_expr(expr, out);
+                for p in prelude {
+                    walk_item(p, out);
+                }
+                for c in cases {
+                    if let Some(v) = &c.val {
+                        walk_expr(v, out);
+                    }
+                    if let Some(v) = &c.range_end {
+                        walk_expr(v, out);
+                    }
+                    walk_block(&c.body, out);
+                }
+            }
+            Stmt::Invoke { call, .. } => walk_stmt(call, out),
+            Stmt::AsmGoto { outputs, inputs, .. } => {
+                for o in outputs {
+                    walk_expr(o, out);
+                }
+                for i in inputs {
+                    walk_expr(i, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_expr<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                out.push(e);
+                walk_expr(callee, out);
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            Expr::Binop { l, r, .. } => {
+                walk_expr(l, out);
+                walk_expr(r, out);
+            }
+            Expr::Unary { e: x, .. } => walk_expr(x, out),
+            Expr::Cast { e: x, .. } => walk_expr(x, out),
+            Expr::AddrOf { e: x, .. } => walk_expr(x, out),
+            Expr::Deref { e: x, .. } => walk_expr(x, out),
+            Expr::Index { arr, idx, .. } => {
+                walk_expr(arr, out);
+                walk_expr(idx, out);
+            }
+            Expr::Member { expr, .. } => walk_expr(expr, out),
+            Expr::Assign { l, r, .. } => {
+                walk_expr(l, out);
+                walk_expr(r, out);
+            }
+            Expr::Cond { cond, then_, else_, .. } => {
+                walk_expr(cond, out);
+                walk_expr(then_, out);
+                walk_expr(else_, out);
+            }
+            Expr::Comma { l, r, .. } => {
+                walk_expr(l, out);
+                walk_expr(r, out);
+            }
+            Expr::StmtExpr { block, .. } => walk_block(block, out),
+            Expr::PostInc { e: x, .. }
+            | Expr::PostDec { e: x, .. }
+            | Expr::PreInc { e: x, .. }
+            | Expr::PreDec { e: x, .. } => walk_expr(x, out),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    walk_block(b, &mut all);
+    for e in &all {
+        if let Expr::Call { callee, args, .. } = e {
+            if args.len() >= 2 {
+                let dbgs: Vec<String> = args.iter().map(|a| format!("{:?}", a)).collect();
+                let mut dup = false;
+                for i in 0..dbgs.len() {
+                    for j in (i + 1)..dbgs.len() {
+                        // 只在「涉及变量/地址」的实参上判定：常量重复（如两个字面量 0）
+                        // 通常是源码本意，不是塌缩 bug。塌缩 bug 的标志是多个本应不同的
+                        // 变量/取址实参变成同一个 Ident。
+                        if dbgs[i] == dbgs[j]
+                            && (dbgs[i].contains("Ident")
+                                || dbgs[i].contains("AddrOf")
+                                || dbgs[i].contains("Deref"))
+                        {
+                            dup = true;
+                        }
+                    }
+                }
+                if dup {
+                    let callee_name = match callee.as_ref() {
+                        Expr::Ident { name, .. } => name.name.clone(),
+                        _ => "<?>".to_string(),
+                    };
+                    let sigs: Vec<String> =
+                        args.iter().map(|a| dbg_short_arg(a)).collect();
+                    eprintln!(
+                        "[DUPARGS] {}: callee={} args=[{}]",
+                        func_name,
+                        callee_name,
+                        sigs.join(", ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn dbg_short_arg(e: &crate::ast::Expr) -> String {
+    match e {
+        crate::ast::Expr::Ident { name, .. } => format!("Id:{}", name.name),
+        crate::ast::Expr::AddrOf { e: x, .. } => match x.as_ref() {
+            crate::ast::Expr::Ident { name, .. } => format!("&{}", name.name),
+            _ => "AddrOf".to_string(),
+        },
+        crate::ast::Expr::Deref { e: x, .. } => format!("*{:?}", x),
+        crate::ast::Expr::Int { v, .. } => format!("I:{}", v),
+        crate::ast::Expr::Float { c, .. } => format!("F:{:?}", c),
+        _ => "Other".to_string(),
+    }
+}
+
+/// 读 `/proc/self/statm` 第二字段（常驻页数）。页大小按 4 KB 计（x86_64 默认，本机
+/// `getconf PAGESIZE` 实测就是这个值）—— 诊断窗口只看趋势，不值得为跨平台再引依赖。
+fn memdbg_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|p| p.parse::<u64>().ok())
+                .map(|pages| pages * 4)
+        })
+        .unwrap_or(0)
+}
+
+/// file-scope 的 `register asm` 变量占住了哪些 callee-saved 号（自动分配要让开）。
+///
+/// 为什么必须让开而不是复用：后端对每个函数都会把 file-scope 绑定重新灌进绑定表，
+/// 两个变量共享一个寄存器就是静默错值（§7.15 修的是同一类问题）。
+fn file_scope_bound_regs(decls: &[crate::ast::Decl]) -> std::collections::HashSet<u8> {
+    let mut out = std::collections::HashSet::new();
+    for d in decls {
+        if let crate::ast::Decl::Var(v) = d {
+            if let Some(rn) = &v.register_name {
+                if let Some(r) = crate::ssa::regalloc::pooled_reg_of(rn) {
+                    out.insert(r);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Returns true if the function references any volatile global variable.
@@ -314,6 +730,331 @@ fn expr_refs_volatile(e: &Expr, vol: &std::collections::HashSet<String>) -> bool
     }
 }
 
+/// 已知会「返回两次」(returns_twice) 的 libc 函数名。这些函数 (setjmp 族、
+/// vfork、getcontext 等) 在第一次返回后, 可能经 longjmp/longjmp 再次从调用点
+/// 返回; 编译器必须把它们当作控制流汇合点, 不能在调用点两侧做会让「二次返回」
+/// 后寄存器 / 栈态不一致的优化 (否则踩栈崩溃, 见 Lua 的 `luaD_rawrunprotected`)。
+///
+/// glibc 头在 `__GNUC__ >= 11` 时会给它们打 `__attribute__((__returns_twice__))`,
+/// 但这是最后的兜底: 任何头都不保证标记 (dcc 也刚补齐 `__returns_twice__` 拼写),
+/// 且自举 / 其它 libc / 交叉头都不会。因此这里按名字全局识别, 与声明上的
+/// `returns_twice` 属性取并集, 保证无论头怎么说, SSA 管线都能正确识别。
+const KNOWN_RETURNS_TWICE: &[&str] = &[
+    "setjmp", "_setjmp", "__setjmp", "__sigsetjmp", "sigsetjmp", "savectx", "savectx_rt",
+    "vfork", "getcontext", "setcontext",
+];
+
+/// 函数体是否调用了任一 returns_twice 函数。
+fn func_contains_rt_call(f: &FuncDecl, rt_names: &std::collections::HashSet<String>) -> bool {
+    f.body
+        .as_ref()
+        .is_some_and(|b| block_contains_rt_call(b, rt_names))
+}
+
+fn block_contains_rt_call(b: &Block, rt_names: &std::collections::HashSet<String>) -> bool {
+    b.items
+        .iter()
+        .any(|i| block_item_contains_rt_call(i, rt_names))
+}
+
+fn block_item_contains_rt_call(
+    item: &BlockItem,
+    rt_names: &std::collections::HashSet<String>,
+) -> bool {
+    match item {
+        BlockItem::Stmt(s) => stmt_contains_rt_call(s, rt_names),
+        BlockItem::Decl(Decl::Var(v)) => {
+            v.init.as_ref().is_some_and(|e| expr_contains_rt_call(e, rt_names))
+        },
+        _ => false,
+    }
+}
+
+fn stmt_contains_rt_call(s: &Stmt, rt_names: &std::collections::HashSet<String>) -> bool {
+    match s {
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+            expr_contains_rt_call(e, rt_names)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            expr_contains_rt_call(cond, rt_names)
+                || stmt_contains_rt_call(then_, rt_names)
+                || else_.as_ref().is_some_and(|e| stmt_contains_rt_call(e, rt_names))
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            expr_contains_rt_call(cond, rt_names) || stmt_contains_rt_call(body, rt_names)
+        },
+        Stmt::For {
+            init, cond, step, body, ..
+        } => {
+            init.as_ref().is_some_and(|i| stmt_contains_rt_call(i, rt_names))
+                || cond.as_ref().is_some_and(|c| expr_contains_rt_call(c, rt_names))
+                || step.as_ref().is_some_and(|s| expr_contains_rt_call(s, rt_names))
+                || stmt_contains_rt_call(body, rt_names)
+        },
+        Stmt::Block { b, .. } => block_contains_rt_call(b, rt_names),
+        Stmt::Switch { expr, cases, .. } => {
+            expr_contains_rt_call(expr, rt_names)
+                || cases.iter().any(|c| {
+                    c.body
+                        .items
+                        .iter()
+                        .any(|i| block_item_contains_rt_call(i, rt_names))
+                })
+        },
+        // C++ 零成本异常: returns_twice 调用可藏在受保护调用里, 同样要下降。
+        Stmt::Invoke { call, .. } => stmt_contains_rt_call(call, rt_names),
+        Stmt::EhLandingPad {
+            object, selector, ..
+        } => expr_contains_rt_call(object, rt_names) || expr_contains_rt_call(selector, rt_names),
+        _ => false,
+    }
+}
+
+fn expr_contains_rt_call(e: &Expr, rt_names: &std::collections::HashSet<String>) -> bool {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            callee_rt_name(callee).map_or(false, |n| rt_names.contains(&n))
+                || args.iter().any(|a| expr_contains_rt_call(a, rt_names))
+        },
+        Expr::Binop { l, r, .. }
+        | Expr::Assign { l, r, .. }
+        | Expr::Comma { l, r, .. } => {
+            expr_contains_rt_call(l, rt_names) || expr_contains_rt_call(r, rt_names)
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. } => expr_contains_rt_call(x, rt_names),
+        Expr::Index { arr, idx, .. } => {
+            expr_contains_rt_call(arr, rt_names) || expr_contains_rt_call(idx, rt_names)
+        },
+        Expr::Member { expr, .. } => expr_contains_rt_call(expr, rt_names),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            expr_contains_rt_call(cond, rt_names)
+                || expr_contains_rt_call(then_, rt_names)
+                || expr_contains_rt_call(else_, rt_names)
+        },
+        Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. } => expr_contains_rt_call(x, rt_names),
+        Expr::StmtExpr { block, .. } => block_contains_rt_call(block, rt_names),
+        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+            inits.iter().any(|init| match init {
+                crate::ast::InitItem::Expr(x) => expr_contains_rt_call(x, rt_names),
+                crate::ast::InitItem::Designated { value, .. } => {
+                    expr_contains_rt_call(value, rt_names)
+                },
+            })
+        },
+        _ => false,
+    }
+}
+
+/// 从调用表达式的 callee 中取出被调函数名 (剥掉 `Cast` 包裹), 用于 returns_twice 判定。
+/// 直接调用 `foo(...)` 的 callee 是 `Expr::Ident`; 经过函数指针转换的 `((T)fp)(...)`
+/// 仍是 `Ident` 经 `Cast` 包裹, 一并处理。函数指针间接调用 (`(*fp)(...)`) 取不到名字,
+/// 保守地不触发退避 —— 这类调用在 Lua/SQLite 等真实项目里不出现于 setjmp 路径。
+fn callee_rt_name(callee: &Expr) -> Option<String> {
+    match callee {
+        Expr::Ident { name, .. } => Some(name.name.clone()),
+        Expr::Cast { e, .. } => callee_rt_name(e),
+        _ => None,
+    }
+}
+
+/// 收集函数体内所有「直接调用」的被调函数名 (构建调用图用)。
+fn func_direct_callees(f: &FuncDecl) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if let Some(b) = &f.body {
+        collect_callees_block(b, &mut out);
+    }
+    out
+}
+
+fn collect_callees_block(b: &Block, out: &mut std::collections::HashSet<String>) {
+    for i in &b.items {
+        match i {
+            BlockItem::Stmt(s) => collect_callees_stmt(s, out),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(e) = &v.init {
+                    collect_callees_expr(e, out);
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn collect_callees_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => collect_callees_expr(e, out),
+        Stmt::If { cond, then_, else_, .. } => {
+            collect_callees_expr(cond, out);
+            collect_callees_stmt(then_, out);
+            if let Some(e) = else_ {
+                collect_callees_stmt(e, out);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            collect_callees_expr(cond, out);
+            collect_callees_stmt(body, out);
+        },
+        Stmt::For { init, cond, step, body, .. } => {
+            if let Some(i) = init {
+                collect_callees_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_callees_expr(c, out);
+            }
+            if let Some(s) = step {
+                collect_callees_expr(s, out);
+            }
+            collect_callees_stmt(body, out);
+        },
+        Stmt::Block { b, .. } => collect_callees_block(b, out),
+        Stmt::Switch { expr, cases, .. } => {
+            collect_callees_expr(expr, out);
+            for c in cases {
+                for i in &c.body.items {
+                    collect_callees_block_item(i, out);
+                }
+            }
+        },
+        Stmt::Invoke { call, .. } => collect_callees_stmt(call, out),
+        Stmt::EhLandingPad { object, selector, .. } => {
+            collect_callees_expr(object, out);
+            collect_callees_expr(selector, out);
+        },
+        _ => {}
+    }
+}
+
+fn collect_callees_block_item(i: &BlockItem, out: &mut std::collections::HashSet<String>) {
+    match i {
+        BlockItem::Stmt(s) => collect_callees_stmt(s, out),
+        BlockItem::Decl(Decl::Var(v)) => {
+            if let Some(e) = &v.init {
+                collect_callees_expr(e, out);
+            }
+        },
+        _ => {}
+    }
+}
+
+fn collect_callees_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            if let Some(n) = callee_rt_name(callee) {
+                out.insert(n);
+            }
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        },
+        Expr::Binop { l, r, .. }
+        | Expr::Assign { l, r, .. }
+        | Expr::Comma { l, r, .. } => {
+            collect_callees_expr(l, out);
+            collect_callees_expr(r, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. } => collect_callees_expr(x, out),
+        Expr::Index { arr, idx, .. } => {
+            collect_callees_expr(arr, out);
+            collect_callees_expr(idx, out);
+        },
+        Expr::Member { expr, .. } => collect_callees_expr(expr, out),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_callees_expr(cond, out);
+            collect_callees_expr(then_, out);
+            collect_callees_expr(else_, out);
+        },
+        Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. } => collect_callees_expr(x, out),
+        Expr::StmtExpr { block, .. } => collect_callees_block(block, out),
+        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+            for init in inits {
+                match init {
+                    crate::ast::InitItem::Expr(x) => collect_callees_expr(x, out),
+                    crate::ast::InitItem::Designated { value, .. } => {
+                        collect_callees_expr(value, out)
+                    },
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// 计算 `returns_twice` 影响域 (cone): 直接含 returns_twice 调用的函数, 以及 (传递地)
+/// 调用这类函数的所有函数。这些函数要么自身有「二次返回」控制流汇合点, 要么身处其
+/// 调用链中参与非局部控制流, 整条链都退出 SSA 管线走保守的 AST 路径最稳妥。
+fn compute_rt_cone(
+    prog: &Program,
+    rt_names: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    // seed: 直接含 returns_twice 调用的函数
+    let mut cone: std::collections::HashSet<String> = prog
+        .decls
+        .iter()
+        .filter_map(|d| {
+            if let Decl::Func(f) = d {
+                if func_contains_rt_call(f, rt_names) {
+                    Some(f.name.name.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // 调用图: caller -> 直接被调函数名集合
+    let mut graph: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for d in &prog.decls {
+        if let Decl::Func(f) = d {
+            graph.insert(f.name.name.clone(), func_direct_callees(f));
+        }
+    }
+
+    // 反向传播: 若 g ∈ cone 且 f 直接调用 g, 则 f ∈ cone (直到不动点)
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for d in &prog.decls {
+            if let Decl::Func(f) = d {
+                if cone.contains(&f.name.name) {
+                    continue;
+                }
+                if let Some(callees) = graph.get(&f.name.name) {
+                    if callees.iter().any(|c| cone.contains(c)) {
+                        cone.insert(f.name.name.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    cone
+}
+
 /// Qualifier-aware optimization: const/volatile/restrict utilization.
 ///
 /// - **const**: Collect global `const` variables and warn on stores to them.
@@ -323,7 +1064,7 @@ fn expr_refs_volatile(e: &Expr, vol: &std::collections::HashSet<String>) -> bool
 ///   skip SSA optimization to preserve load/store ordering.
 /// - **restrict**: Function parameters with restrict qualifier indicate
 ///   non-aliasing pointers. This information is available for future alias
-///   analysis improvements (currently alias_analysis in ssa_passes.rs does
+///   analysis improvements (currently alias_analysis in src/ssa/passes.rs does
 ///   not use restrict hints).
 fn qualifier_aware_optimization(module: &mut Module) {
     let prog = module.source();
@@ -479,31 +1220,6 @@ fn check_expr_for_const_stores(expr: &Expr, const_globals: &std::collections::Ha
     }
 }
 
-/// 检测函数体是否包含循环 (while/for/do-while)。
-/// 含循环的函数暂时跳过 SSA pass, 走 AST 层优化。
-/// rebuild_cycle 对循环 CFG 的重建尚不完全正确。
-fn func_has_loop(f: &FuncDecl) -> bool {
-    f.body.as_ref().is_some_and(block_has_loop)
-}
-
-fn block_has_loop(b: &Block) -> bool {
-    b.items.iter().any(|item| match item {
-        BlockItem::Stmt(s) => stmt_has_loop(s),
-        _ => false,
-    })
-}
-
-fn stmt_has_loop(s: &Stmt) -> bool {
-    match s {
-        Stmt::While { .. } | Stmt::For { .. } | Stmt::Do { .. } => true,
-        Stmt::Block { b, .. } => block_has_loop(b),
-        Stmt::If { then_, else_, .. } => {
-            stmt_has_loop(then_) || else_.as_ref().is_some_and(|e| stmt_has_loop(e))
-        },
-        _ => false,
-    }
-}
-
 /// 检测函数是否包含 SSA→AST 重建当前无法正确处理的模式:
 ///   - asm goto (非结构化控制流)
 ///   - 数组类型带初始化式 (SSA 无法表示复合字面量)
@@ -522,7 +1238,36 @@ fn block_has_unsafe_ssa_pattern(b: &Block) -> bool {
                 && v.init.as_ref().is_some())
             // static 局部变量跨调用持久, SSA 无法正确建模
             || v.is_static
+            // `__attribute__((cleanup(f)))` 是块作用域上的一个**隐式调用**，而 IR 里没有它
+            // 的表示：实测 `rebuild_block` 重建声明时写的是 `cleanup_fn: None`
+            // （`ssa/rebuild.rs:183`），于是 -O2/-O3 把清理**整个丢掉**（普通块与语句
+            // 表达式两类作用域都受影响），同一个源在 -O0/-O1 与 -O2 给出两个答案。
+            // 这里让整函数退回 AST 路径（与同列的 static/extern/VLA 同一处理口径），
+            // 而不是在 IR 里新增一个副作用调用 —— 后者是另一个数量级的改动。
+            || v.cleanup_fn.is_some()
+            // **VLA / VM 聚合（带运行时尺寸的对象）整函数退回 AST 路径**。
+            // IR 里没有「运行时尺寸对象」这个表示：`collect_local_decls` 存的是名字
+            // 与类型快照，`rebuild_block` 重建后那个对象在两张表（`var_map` /
+            // `vla_offsets`）里的身份不再是发射期那条判据 —— 实测：
+            //   `int n=c+3; long a[n]; …; a[2]=7; sizeof a/8 + a[2] - 12`
+            //     gcc / dcc -O0 / -O1 = 255，dcc -O2 / -O3 = **252**（`sizeof a` 读回 0，
+            //     元素访问与写各自落进描述符区，自洽但错）；
+            //   `struct { char data[size]; } a; …; probe(1, a)`
+            //     -O2/-O3 **SIGSEGV(139)**（调用侧 `mov -104(%r13),%rcx; mov (%rcx),%rax`
+            //     解引用一个被数据踩掉的描述符槽）。
+            // 与 `vla.c` 那种「写完再读回」的夹具不同，上面两条把 `sizeof`/传参与
+            // 元素访问放在一起，才把「基址错但自洽」照出来。
+            // 真正的修法是让 IR 能表达运行时尺寸对象（尺寸槽、运行时 stride、
+            // 地址身份三件），那是另一个数量级的改动；在此之前正确的口径与
+            // `static`/`cleanup`/嵌套函数同一档：IR 表达不了的就留在 AST 上。
+            || v.ty.has_vla()
         },
+        // 嵌套函数：重建后的体里**没有** `Decl::Func`（被前面的降低步骤按帧偏移另存），
+        // 于是 -O2 产物里它的定义直接消失。实测最小复现
+        // `int main(void){ int id(void){ return 3; } return id()==3?0:1; }`：
+        // -O0 链得过、-O2 `undefined reference to 'id'`。§7.20 为寄存器分配记过同一事实
+        // （那边是「不能把被嵌套函数访达的变量绑进寄存器」），这边把整函数退出 SSA。
+        BlockItem::Decl(Decl::Func(_)) => true,
         BlockItem::Stmt(s) => stmt_has_unsafe_ssa_pattern(s),
         _ => false,
     })
@@ -546,7 +1291,80 @@ fn stmt_has_unsafe_ssa_pattern(s: &Stmt) -> bool {
                 || stmt_has_unsafe_ssa_pattern(body)
         },
         Stmt::Switch { cases, .. } => cases.iter().any(|c| block_has_unsafe_ssa_pattern(&c.body)),
+        // 标号语句的体里也能带声明（`out: struct {int d[n];} b;`）：不递归就与
+        // 上面那条注释里「只看顶层 item 会漏掉语句表达式里的声明」同一病灶。
+        Stmt::Label { stmt, .. } => stmt_has_unsafe_ssa_pattern(stmt),
+        // 语句表达式 `({...})` 里的声明也是声明：只看顶层 item 会漏掉它（实测：
+        // `({ __attribute__((cleanup(cb))) long c = 4; ... })` 的清理在 -O2 静默消失）。
+        Stmt::Expr { e, .. } => expr_has_unsafe_ssa_pattern(e),
         _ => false,
+    }
+}
+
+/// 表达式树里有没有「只能待在 AST 上」的形态（目前就是语句表达式块里的声明）。
+///
+/// 与 `ast_asm::walk_expr` 同构地穷举写：新增 `Expr` 变体会直接编不过，而不是静默
+/// 漏掉一个子树（漏一个就是上面那条注释里那个静默错值的又一个版本）。
+fn expr_has_unsafe_ssa_pattern(e: &Expr) -> bool {
+    use crate::ast::Expr as E;
+    match e {
+        E::Int { .. }
+        | E::Float { .. }
+        | E::ComplexLit { .. }
+        | E::ComplexIntLit { .. }
+        | E::String { .. }
+        | E::Char { .. }
+        | E::SizeofTy { .. }
+        | E::AlignofTy { .. }
+        | E::Offsetof { .. }
+        | E::LabelAddr { .. }
+        | E::VaArgPack { .. }
+        | E::Ident { .. } => false,
+        E::Unary { e: x, .. }
+        | E::Cast { e: x, .. }
+        | E::AddrOf { e: x, .. }
+        | E::Deref { e: x, .. }
+        | E::Real { e: x, .. }
+        | E::Imag { e: x, .. }
+        | E::SizeofExpr { e: x, .. }
+        | E::AlignofExpr { e: x, .. }
+        | E::PostInc { e: x, .. }
+        | E::PostDec { e: x, .. }
+        | E::PreInc { e: x, .. }
+        | E::PreDec { e: x, .. } => expr_has_unsafe_ssa_pattern(x),
+        E::Member { expr: x, .. } => expr_has_unsafe_ssa_pattern(x),
+        E::Binop { l, r, .. }
+        | E::Assign { l, r, .. }
+        | E::Comma { l, r, .. }
+        | E::Index { arr: l, idx: r, .. } => {
+            expr_has_unsafe_ssa_pattern(l) || expr_has_unsafe_ssa_pattern(r)
+        },
+        E::Cond {
+            cond, then_, else_, ..
+        } => {
+            expr_has_unsafe_ssa_pattern(cond)
+                || expr_has_unsafe_ssa_pattern(then_)
+                || expr_has_unsafe_ssa_pattern(else_)
+        },
+        E::Call { callee, args, .. } => {
+            expr_has_unsafe_ssa_pattern(callee) || args.iter().any(expr_has_unsafe_ssa_pattern)
+        },
+        E::StmtExpr { block, .. } => block_has_unsafe_ssa_pattern(block),
+        E::CompoundLit { inits, .. } | E::InitList { inits, .. } => {
+            inits.iter().any(|it| match it {
+                crate::ast::InitItem::Expr(x) => expr_has_unsafe_ssa_pattern(x),
+                crate::ast::InitItem::Designated { value, .. } => {
+                    expr_has_unsafe_ssa_pattern(value)
+                },
+            })
+        },
+        E::VaArg { ap, .. } => expr_has_unsafe_ssa_pattern(ap),
+        E::AsmExpr {
+            outputs, inputs, ..
+        } => {
+            outputs.iter().any(expr_has_unsafe_ssa_pattern)
+                || inputs.iter().any(expr_has_unsafe_ssa_pattern)
+        },
     }
 }
 
@@ -558,7 +1376,18 @@ fn cross_function_dce(module: &mut Module) {
     let mut extra_roots = Vec::new();
     for d in prog.decls.drain(..) {
         match d {
-            Decl::Func(f) => funcs.push(f),
+            Decl::Func(f) => {
+                // `__attribute__((copy(fn)))` 在产物里是 `.set 别名, 目标`；目标必须当根，
+                // 否则它因「没人直接调用」被 DCE 吃掉，剩下一条指向上定义已消失的
+                // `.set` —— 链接期只报 `undefined reference to 别名`，完全看不出真正被
+                // 删的是谁。实测（-O0 对、-O2/-O3 链接失败）：
+                //     static int _internal_impl(int a,int b){return a+b;}
+                //     int public_api(int,int) __attribute__((copy("_internal_impl")));
+                if let Some(target) = f.alias_name.clone() {
+                    extra_roots.push(target);
+                }
+                funcs.push(f);
+            },
             Decl::Var(v) => {
                 if let Some(init) = &v.init {
                     collect_global_func_roots(init, &mut extra_roots);
@@ -578,7 +1407,7 @@ fn cross_function_dce(module: &mut Module) {
             other => others.push(other),
         }
     }
-    crate::ssa_passes::cross_function_dce_with_roots(&mut funcs, true, &extra_roots);
+    crate::ssa::passes::cross_function_dce_with_roots(&mut funcs, true, &extra_roots);
     let mut all: Vec<Decl> = others;
     for f in funcs {
         all.push(Decl::Func(f));
@@ -1155,8 +1984,16 @@ fn dce_block(items: &mut Vec<BlockItem>) {
     let mut stopped = false;
     items.retain(|item| {
         if stopped {
-            // goto 仍可跳入 return 之后的标签，不能当不可达代码删除
+            // G2: `Stmt::Label { stmt }` 只把紧随标签的**一条语句**纳入自己，
+            // 标签之后到下一个 Label/terminator 之间的顶层 item（典型形态是
+            // `out: <body>; return s;` 里的 `return s;`）仍然是「跳到 out 之后
+            // 可达」的路径。旧实现只保 Label 本身、把中间的 Return 全清掉 ⇒
+            // `goto out` 从 `out:` 直落进下一个标签、再从函数尾 fall-off，
+            // `%eax` 只剩最后一条对 `s` 的写，实测 `out:` 少 3 变成少 3+5。
+            // 正确的语义是：Label 是跳入入口，遇到它就把 stopped 复位；此后
+            // 的 item 保留到本 block 末尾或下一个顶层 Return（再触发 stopped）。
             if matches!(item, BlockItem::Stmt(Stmt::Label { .. })) {
+                stopped = false;
                 return true;
             }
             return false;
@@ -1268,6 +2105,7 @@ fn expr_node_count(e: &Expr) -> usize {
         | Expr::Offsetof { .. }
         | Expr::ComplexLit { .. }
         | Expr::ComplexIntLit { .. }
+        | Expr::VaArgPack { .. }
         | Expr::LabelAddr { .. } => 1,
         Expr::Unary { e, .. }
         | Expr::Cast { e, .. }
@@ -1777,6 +2615,7 @@ fn plain_var_decl(ty: crate::ast::Type, name: String, init: Option<Expr>, span: 
         visibility: None,
         is_unused: false,
         register_name: None,
+        home: None,
         cleanup_fn: None,
         is_thread_local: false,
         no_sanitize: vec![],
@@ -1827,6 +2666,13 @@ fn try_stmt_inline_call(
         Some(f) => f,
         None => return false,
     };
+    // returns_twice 函数 (setjmp 族/vfork/getcontext) 绝不能内联: 内联会把
+    // 「二次返回」点复制进调用方, 破坏调用方的栈/寄存器恢复语义。即使
+    // always_inline/flatten 也拒绝 (与 GCC 行为一致)。
+    if f.returns_twice {
+        trace_inline_decision(&callee_name, "REJECT", "returns_twice");
+        return false;
+    }
     if !(f.is_always_inline || caller_flatten) {
         return false;
     }
@@ -1996,7 +2842,10 @@ fn expr_calls_name(expr: &Expr, name: &str) -> bool {
     }
 }
 
-fn substitute_params(expr: Expr, params: &[(String, Expr)]) -> Expr {
+/// 形参绑定替换 (内联展开的核心)。`pack_args` 非空时, 表达式里出现的
+/// `Expr::VaArgPack` 展开为这串实参 (原地 splicing 进所在 Call 的实参表)
+/// —— `__builtin_va_arg_pack ()` 的内联语义, 见 `try_inline_variadic_pack`。
+fn substitute_params(expr: Expr, params: &[(String, Expr)], pack_args: &[Expr]) -> Expr {
     match expr {
         Expr::Ident { name, span, ty } => {
             if let Some((_, arg)) = params.iter().find(|(n, _)| n == &name.name) {
@@ -2007,20 +2856,20 @@ fn substitute_params(expr: Expr, params: &[(String, Expr)]) -> Expr {
         },
         Expr::Binop { op, l, r, span, ty } => Expr::Binop {
             op,
-            l: Box::new(substitute_params(*l, params)),
-            r: Box::new(substitute_params(*r, params)),
+            l: Box::new(substitute_params(*l, params, pack_args)),
+            r: Box::new(substitute_params(*r, params, pack_args)),
             span,
             ty,
         },
         Expr::Unary { op, e, span, ty } => Expr::Unary {
             op,
-            e: Box::new(substitute_params(*e, params)),
+            e: Box::new(substitute_params(*e, params, pack_args)),
             span,
             ty,
         },
         Expr::Cast { ty, e, span } => Expr::Cast {
             ty,
-            e: Box::new(substitute_params(*e, params)),
+            e: Box::new(substitute_params(*e, params, pack_args)),
             span,
         },
         Expr::Cond {
@@ -2030,15 +2879,15 @@ fn substitute_params(expr: Expr, params: &[(String, Expr)]) -> Expr {
             span,
             ty,
         } => Expr::Cond {
-            cond: Box::new(substitute_params(*cond, params)),
-            then_: Box::new(substitute_params(*then_, params)),
-            else_: Box::new(substitute_params(*else_, params)),
+            cond: Box::new(substitute_params(*cond, params, pack_args)),
+            then_: Box::new(substitute_params(*then_, params, pack_args)),
+            else_: Box::new(substitute_params(*else_, params, pack_args)),
             span,
             ty,
         },
         Expr::Comma { l, r, span, ty } => Expr::Comma {
-            l: Box::new(substitute_params(*l, params)),
-            r: Box::new(substitute_params(*r, params)),
+            l: Box::new(substitute_params(*l, params, pack_args)),
+            r: Box::new(substitute_params(*r, params, pack_args)),
             span,
             ty,
         },
@@ -2048,10 +2897,18 @@ fn substitute_params(expr: Expr, params: &[(String, Expr)]) -> Expr {
             span,
             ty,
         } => Expr::Call {
-            callee: Box::new(substitute_params(*callee, params)),
+            callee: Box::new(substitute_params(*callee, params, pack_args)),
+            // `f(a, __builtin_va_arg_pack())` → `f(a, pack0, pack1, ...)`:
+            // pack 占一个实参位, 展开成调用方多余实参的**整串**。
             args: args
                 .into_iter()
-                .map(|a| substitute_params(a, params))
+                .flat_map(|a| match a {
+                    Expr::VaArgPack { .. } if !pack_args.is_empty() => {
+                        pack_args.iter().cloned().map(Some).collect::<Vec<_>>()
+                    },
+                    other => vec![Some(substitute_params(other, params, pack_args))],
+                })
+                .flatten()
                 .collect(),
             span,
             ty,
@@ -2084,7 +2941,27 @@ fn try_inline_call(
     depth: u32,
 ) -> Option<Expr> {
     let f = funcs.get(name)?;
+    // returns_twice 函数 (setjmp 族/vfork/getcontext) 绝不能内联: 内联会把
+    // 「二次返回」点复制进调用方, 破坏调用方的栈/寄存器恢复语义。即使
+    // always_inline/flatten 也拒绝 (与 GCC 行为一致)。
+    if f.returns_twice {
+        trace_inline_decision(name, "REJECT", "returns_twice");
+        return None;
+    }
     let body = f.body.as_ref()?;
+
+    // --- 变参 + `__builtin_va_arg_pack ()` 的强制内联 (先行判定) ---
+    // GCC 语义: 该内建只在函数被内联后有意义 —— 展开为「把调用方的多余
+    // 实参原地塞回 pack 出现处」。非内联时 GCC 直接报错, dcc 则落到
+    // codegen 的寄存器保存区镜像转发 (只能覆盖"全寄存器在前"的布局,
+    // va-arg-pack-1 的 long double 在前形状会错位)。这里只放行
+    // always_inline/flatten 且实参数 ≥ 形参数的调用, 其余变参形状仍走
+    // 下面的统一拒绝, 不改变既有行为。
+    if f.is_variadic && (f.is_always_inline || caller_flatten) && args.len() >= f.params.len() {
+        if let Some(inlined) = try_inline_variadic_pack(f, args, name) {
+            return Some(inlined);
+        }
+    }
     if f.is_variadic || args.len() != f.params.len() {
         trace_inline_decision(name, "SKIP", "variadic/arity mismatch");
         return None;
@@ -2186,7 +3063,109 @@ fn substitute_call(f: &FuncDecl, ret: &Expr, args: &[Expr]) -> Expr {
     if bindings.len() != f.params.len() {
         return ret.clone();
     }
-    substitute_params(ret.clone(), &bindings)
+    substitute_params(ret.clone(), &bindings, &[])
+}
+
+/// 变参 + `__builtin_va_arg_pack ()` 的强制内联 (va-arg-pack-1)。
+///
+/// 放行条件 (全部满足才展开, 否则返回 None 保留普通调用):
+///   1. 被调方是变参函数且带 `always_inline` (或调用方 flatten);
+///   2. 实参数 ≥ 形参数 (多出的就是要转发的变参);
+///   3. 函数体形状是 `[Return(v)]` 或
+///      `[If{c, then: Return(a), else: None}, Return(b)]`
+///      (后者等价 `return c ? a : b;`, GCC 的 va_arg_pack 转发函数正是它);
+///   4. 返回值表达式里确实出现 `Expr::VaArgPack` —— 否则多余实参会被
+///      静默丢弃, 必须拒绝。
+///
+/// 展开: 形参 ← 前 n 个实参; `VaArgPack` ← 剩余实参列表 (原地 splicing 进
+/// 所在 Call 的实参表, 与 GCC「pack 展开为调用方实参」同源)。
+fn try_inline_variadic_pack(f: &FuncDecl, args: &[Expr], name: &str) -> Option<Expr> {
+    let body = f.body.as_ref()?;
+    let ret = inline_body_return_expr(body)?;
+    if !expr_contains_va_arg_pack(&ret) {
+        trace_inline_decision(name, "REJECT", "variadic body without va_arg_pack");
+        return None;
+    }
+    if expr_calls_name(&ret, name) {
+        trace_inline_decision(name, "REJECT", "forced variadic but direct recursion");
+        return None;
+    }
+    let bindings: Vec<(String, Expr)> = f
+        .params
+        .iter()
+        .zip(args.iter())
+        .filter_map(|(p, a)| p.name.as_ref().map(|id| (id.name.clone(), a.clone())))
+        .collect();
+    if bindings.len() != f.params.len() {
+        return None; // 无形名实参 (如 `void f(int, ...)`): 无法绑定
+    }
+    let pack_args = &args[f.params.len()..];
+    trace_inline_decision(name, "INLINE", "always_inline variadic + va_arg_pack");
+    Some(substitute_params(ret, &bindings, pack_args))
+}
+
+/// 取 always_inline 函数体的返回值表达式。除单 `Return` 外, 还认
+/// `[If{c, then: Return(a), else: None}, Return(b)]` (≡ `return c ? a : b;`)
+/// —— 变参 va_arg_pack 转发函数的典型形状 (va-arg-pack-1 的 bar)。
+fn inline_body_return_expr(body: &Block) -> Option<Expr> {
+    if let [BlockItem::Stmt(Stmt::Return { val: Some(ret), .. })] = body.items.as_slice() {
+        return Some(ret.clone());
+    }
+    if let [
+        BlockItem::Stmt(Stmt::If {
+            cond,
+            then_,
+            else_: None,
+            span,
+        }),
+        BlockItem::Stmt(Stmt::Return { val: Some(ret2), .. }),
+    ] = body.items.as_slice()
+    {
+        let then_ret = match then_.as_ref() {
+            Stmt::Return { val: Some(v), .. } => v.clone(),
+            Stmt::Block { b, .. } => match b.items.as_slice() {
+                [BlockItem::Stmt(Stmt::Return { val: Some(v), .. })] => v.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        return Some(Expr::Cond {
+            cond: Box::new(cond.clone()),
+            then_: Box::new(then_ret),
+            else_: Box::new(ret2.clone()),
+            span: span.clone(),
+            ty: ret2.ty(),
+        });
+    }
+    None
+}
+
+/// 表达式里是否出现 `__builtin_va_arg_pack ()` (递归扫描, 含 Call 实参表)。
+fn expr_contains_va_arg_pack(e: &Expr) -> bool {
+    match e {
+        Expr::VaArgPack { .. } => true,
+        Expr::Call { callee, args, .. } => {
+            expr_contains_va_arg_pack(callee) || args.iter().any(expr_contains_va_arg_pack)
+        },
+        Expr::Binop { l, r, .. } => {
+            expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r)
+        },
+        Expr::Unary { e, .. } | Expr::Cast { e, .. } => expr_contains_va_arg_pack(e),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            expr_contains_va_arg_pack(cond)
+                || expr_contains_va_arg_pack(then_)
+                || expr_contains_va_arg_pack(else_)
+        },
+        Expr::Comma { l, r, .. } => {
+            expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r)
+        },
+        Expr::Assign { l, r, .. } => {
+            expr_contains_va_arg_pack(l) || expr_contains_va_arg_pack(r)
+        },
+        _ => false,
+    }
 }
 
 fn inline_expr(
@@ -2653,6 +3632,130 @@ mod tests {
                 BlockItem::Stmt(Stmt::Label { .. })
             ));
         }
+    }
+
+    /// G2：`dce_block` 不得把 Label 后面到本 block 末尾（或下一个顶层 Return）
+    /// 之间的顶层 item 当不可达清掉。旧实现只保 Label 本身、把 `out: <body>; return s;`
+    /// 里的 `return s;` 清掉 ⇒ `goto out` 从 out 直落进 late 再从函数尾 fall-off。
+    ///
+    /// 直接对 `dce_block` 单元测（不走完整 `optimize`），避免其他 pass 混进信号。
+    /// 修复前：items.len()==5（两个顶层 Return 被清）；修复后：items.len()==7。
+    #[test]
+    fn g2_dce_block_retains_items_after_label() {
+        let src = b"int f(int n) {\n\
+                      int s = n;\n\
+                      goto out;\n\
+                      return 999;\n\
+                    out:\n\
+                      s -= 3;\n\
+                      return s;\n\
+                    late:\n\
+                      s -= 5;\n\
+                      return s;\n\
+                  }\n";
+        let (prog, diags) = crate::parser::parse(src, "g2-dce.c");
+        assert!(
+            diags
+                .iter()
+                .all(|d| !matches!(d.sev, crate::diagnostics::Severity::Error)),
+            "parse errors: {:?}",
+            diags
+        );
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| {
+                if let Decl::Func(f) = d {
+                    if f.name.name == "f" {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .expect("func f");
+        let mut items = f.body.as_ref().unwrap().items.clone();
+        // 预处理：确认入参形状已如预期（Goto + Return + Label + Return + Label + Return）。
+        let pre_returns = items
+            .iter()
+            .filter(|it| matches!(it, BlockItem::Stmt(Stmt::Return { .. })))
+            .count();
+        let pre_labels = items
+            .iter()
+            .filter(|it| matches!(it, BlockItem::Stmt(Stmt::Label { .. })))
+            .count();
+        assert_eq!(pre_labels, 2, "夹具应含 out: / late: 两个 Label");
+        assert!(pre_returns >= 3, "夹具应有 ≥ 3 个顶层 Return (999/s/s)，实得 {pre_returns}");
+
+        dce_block(&mut items);
+
+        let post_returns = items
+            .iter()
+            .filter(|it| matches!(it, BlockItem::Stmt(Stmt::Return { .. })))
+            .count();
+        let post_labels = items
+            .iter()
+            .filter(|it| matches!(it, BlockItem::Stmt(Stmt::Label { .. })))
+            .count();
+        assert_eq!(post_labels, 2, "两个 Label 必须保留");
+        assert!(
+            post_returns >= 3,
+            "G2: Label 后面的顶层 Return 不能当不可达清掉 — 实得 {post_returns} 个 Return, 得 ≥ 3 (999 + out后的 s + late后的 s)"
+        );
+    }
+
+    /// 修 G2 后仍须确保：**没有 Label** 时，Return 后的真不可达仍被清掉（dce 不能完全不删）。
+    #[test]
+    fn g2_dce_block_still_prunes_pure_dead_after_return() {
+        let src = b"int f(int n) {\n\
+                      if (n == 0) {\n\
+                          return 1;\n\
+                          n = 42;\n\
+                          n = 43;\n\
+                      }\n\
+                      return 2;\n\
+                  }\n";
+        let (prog, _diags) = crate::parser::parse(src, "g2-dce-still.c");
+        let f = prog
+            .decls
+            .iter()
+            .find_map(|d| {
+                if let Decl::Func(f) = d {
+                    if f.name.name == "f" {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .expect("func f");
+        // 直接将 内层 If-then block 拉出来 dce。
+        // 入参 then_ block: [Return 1, n=42, n=43] → dce 后: [Return 1] (1 个)。
+        let mut found_then_items: Option<Vec<BlockItem>> = None;
+        for it in &f.body.as_ref().unwrap().items {
+            if let BlockItem::Stmt(Stmt::If { then_, .. }) = it {
+                if let Stmt::Block { b, .. } = &**then_ {
+                    found_then_items = Some(b.items.clone());
+                    break;
+                }
+            }
+        }
+        let mut then_items = found_then_items.expect("if-then block");
+        assert!(
+            then_items.len() >= 3,
+            "夹具内部预期 [Return 1, n=42, n=43], 实得 len={}",
+            then_items.len()
+        );
+        dce_block(&mut then_items);
+        assert_eq!(
+            then_items.len(),
+            1,
+            "G2 修后仍需将 Return 后的**非 Label** 不可达清掉 (len 应为 1)"
+        );
     }
 
     #[test]

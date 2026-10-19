@@ -43,6 +43,12 @@ pub enum Feature {
 
     // Output format
     ObjectFormat(ObjectFmt), // Elf / Coff (Coff only on x86+Windows)
+    /// 本后端的 `-S` 能产出可被真 GAS 汇编的**完整**文本 (函数体不是占位桩)。
+    ///
+    /// 这是 `--asm-fallback=gas` (整 TU 降级给 GAS) 的前置能力: 降级意味着
+    /// 放弃直发 ELF、改由 `as` 接手, 如果 `-S` 本身产不出真指令文本, 降级
+    /// 只会得到一个无法汇编的文件。因此该能力必须显式声明, 不得默认成立。
+    GasTextOutput,
 
     // Debugging info
     Dwarf(u8), // DWARF version (0 if not supported)
@@ -134,6 +140,7 @@ impl FeatureSet {
                 Feature::Trapv,
                 Feature::ObjectFormat(ObjectFmt::Elf),
                 Feature::ObjectFormat(ObjectFmt::Coff),
+                Feature::GasTextOutput,
                 Feature::Dwarf(4),
                 // RiscVBorrowedRegs 不在 full() 里: 它是 RISC-V 专属特性，
                 // 由 riscv64_cross() 单独声明; 放在 full() 会让 x86_64 谎报。
@@ -183,6 +190,10 @@ impl FeatureSet {
                 Feature::CfiUnwind,
                 Feature::ObjectFormat(ObjectFmt::Elf),
                 Feature::Dwarf(4),
+                // 2026-10 本机已具备 aarch64-linux-gnu-as:
+                // -S 渲染由 shared/asm_engine 完成, 透传行逐字来自同一次 analyze,
+                // 因此产出的 .s 可被真 GAS 接受 (G4/G5 反假绿由门禁脚本钉住)。
+                Feature::GasTextOutput,
             ],
         }
     }
@@ -212,6 +223,9 @@ impl FeatureSet {
                 Feature::ObjectFormat(ObjectFmt::Elf),
                 Feature::Dwarf(4),
                 Feature::RiscVBorrowedRegs,
+                // 2026-10 本机具备 riscv64-linux-gnu-as; riscv64 是变长 ISA,
+                // 降级粒度为 WholeTu (见 AsmIsa::degrade_granularity)。
+                Feature::GasTextOutput,
             ],
         }
     }
@@ -252,6 +266,16 @@ impl FeatureSet {
                 Feature::Dwarf(4),
             ],
         }
+    }
+
+    /// 为 tier2_cross 追加 `GasTextOutput`。
+    ///
+    /// 三个 tier2 后端对该能力的可达性**不一致** (本机工具链:
+    /// `arm-linux-gnueabi-as` 与 `mips-linux-gnu-as` 齐备, 缺 mips64),
+    /// 因此不放进共用 ctor —— 那会让 mips64 谎报能力。
+    pub fn with_gas_text_output(mut self) -> Self {
+        self.features.push(Feature::GasTextOutput);
+        self
     }
 }
 

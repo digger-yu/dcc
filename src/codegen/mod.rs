@@ -1,10 +1,7 @@
 // src/codegen/mod.rs - 代码生成调度
 // 第一性原理：codegen 入口只做"按 target 选后端"。
 
-pub mod asm_event;
 pub mod coff;
-pub mod data;
-pub mod disasm;
 // Note: backend, registry, features, elf, asm_constraints, mini_asm moved to shared/
 pub mod shared;
 pub mod x86_64;
@@ -237,6 +234,7 @@ fn validate_inline_asm_expr(expr: &Expr, diags: &mut Vec<Diagnostic>) {
         | Expr::SizeofTy { .. }
         | Expr::AlignofTy { .. }
         | Expr::LabelAddr { .. }
+        | Expr::VaArgPack { .. }
         | Expr::Offsetof { .. } => {},
     }
 }
@@ -827,7 +825,7 @@ pub fn qual_type_to_dwarf(
 }
 
 /// Convert AST Type to DWARF type for BTF generation
-fn ast_type_to_dwarf(ty: &crate::ast::Type) -> debug::DwarfType {
+pub(crate) fn ast_type_to_dwarf(ty: &crate::ast::Type) -> debug::DwarfType {
     use crate::ast::Type;
     match ty {
         Type::Void => debug::DwarfType {
@@ -1252,11 +1250,23 @@ fn debug_abs_reloc_type(arch: crate::cli::Arch) -> u32 {
 /// Unified code generation entry point
 /// First Principle: use registry to find backend, then delegate
 /// This replaces the giant match statement with a clean abstraction
+///
+/// 返回 `Emitted` 而不是 `Vec<u8>`: “这次发的是 ELF 还是 GAS 文本”必须
+/// 在类型上不可省略, 否则降级后的文本会被写进 `.o` 并按可执行文件算权限位。
+///
+/// Ok 的第二项是**非致命诊断**（警告）。为什么要在类型上带出来：以前后端的
+/// `self.diagnostics` 里的警告在 `image.diagnostics` 里只参与「是否致命」的判定就
+/// 被丢掉，于是 codegen 阶段根本没有警告通道 —— 而 Phase 6.4 要求的「不得静默」
+/// 与「不得把 gcc 能编的源码弄红」两件事只能靠这个通道同时成立（否则只能选一边）。
 pub fn emit(
     module: &Module,
     target: &Target,
     opts: EmitOptions,
-) -> Result<Vec<u8>, Vec<Diagnostic>> {
+) -> Result<(shared::asm_source::Emitted, Vec<Diagnostic>), Vec<Diagnostic>> {
+    use crate::cli::AsmFallback;
+    use shared::asm_source::{passthrough_diagnostics, Emitted};
+    use shared::features::Feature;
+
     // -S 与 -c 都需后端以可重定位模式构建 (旧行为: relocatable || emit_asm)
     let relocatable = opts.relocatable || opts.emit_asm;
     // Check if backend exists for this architecture (no panic!)
@@ -1275,9 +1285,24 @@ pub fn emit(
         opts: &opts,
     };
 
-    // -S 路径: 直接返回汇编文本字节, 不做 ELF 打包
+    // 「这个后端的家能力面」必须在后端被调用**之前**查（Phase 6.4）：-S 与 -c 走
+    // 的是两条不同的发射入口，只在其中一条上查就会给出「同一个源 -c 报错、
+    // -S 静默产出」的分裂答案。今天只有 x86_64 能认寄存器家，其他六个后端收到
+    // 非栈家或非法寄存器名都是硬错误；合法名但本后端实现不了是警告（不改变更
+    // 能编的事实），所以这里把非致命的几条一路带到最后再交给调用方。
+    let home_diags = shared::homes::check_program_homes(target.arch, module.source());
+    if has_fatal_diagnostics(&home_diags) {
+        return Err(home_diags);
+    }
+    let home_warnings: Vec<Diagnostic> = home_diags
+        .into_iter()
+        .filter(|d| !matches!(d.sev, Severity::Error))
+        .collect();
+
+    // -S 路径: 直接返回汇编文本, 不做 ELF 打包
     if opts.emit_asm {
-        return backend.render_asm(&input);
+        let bytes = backend.render_asm(&input)?;
+        return Ok((Emitted::Text(utf8_text(bytes, &opts.source_name)?), home_warnings));
     }
 
     // Perform compilation through unified trait
@@ -1287,7 +1312,56 @@ pub fn emit(
     if has_fatal_diagnostics(&image.diagnostics) {
         return Err(image.diagnostics);
     }
+    // 后端自己采集的非致命诊断（以前在这一步被丢掉）现在与家能力面的警告一起上行。
+    let mut notes = home_warnings;
+    notes.extend(
+        image
+            .diagnostics
+            .iter()
+            .filter(|d| !matches!(d.sev, Severity::Error))
+            .cloned(),
+    );
+
+    // ===== TU 级降级判定 (全仓唯一一处) =====
+    //
+    // 判据是结构化的 `image.asm_passthrough`, 不是扫 diagnostic 字符串。
+    // 降级动作调 `render_asm_from_state`: 消费刚跑完的那一次 codegen,
+    // 绝不重跑 —— 重跑就是本方案要消灭的“同一源码两次结果不同”。
+    if !image.asm_passthrough.is_empty() {
+        match opts.asm_fallback {
+            AsmFallback::Error => return Err(passthrough_diagnostics(&image.asm_passthrough)),
+            AsmFallback::Gas => {
+                // 降级的前提: 本后端的 -S 是真文本。不具备时给出准确的
+                // 能力缺失错误, 而不是写一个汇编不过的 .s 冒充成功。
+                if !backend.features().has(Feature::GasTextOutput) {
+                    return Err(vec![Diagnostic::err(
+                        "E0312",
+                        format!(
+                            "--asm-fallback=gas is unavailable for {:?} target: this backend's \
+                             -S output is not yet a complete, assemblable translation of the TU",
+                            target.arch
+                        ),
+                        Span::point(&opts.source_name, 0, 0),
+                    )]);
+                }
+                let bytes = backend.render_asm_from_state(module)?;
+                return Ok((Emitted::Text(utf8_text(bytes, &opts.source_name)?), notes));
+            },
+        }
+    }
 
     // Packaging (ELF ET_REL / ET_EXEC / COFF) is the backend's own responsibility
-    backend.build_object()
+    Ok((Emitted::Object(backend.build_object()?), notes))
+}
+
+/// 后端文本均以 ASCII/GAS 语法输出; 非 UTF-8 字节意味着后端渲染出错,
+/// 必须作为硬错误报出而非用 lossy 转换静默替换成 U+FFFD。
+fn utf8_text(bytes: Vec<u8>, source: &str) -> Result<String, Vec<Diagnostic>> {
+    String::from_utf8(bytes).map_err(|_| {
+        vec![Diagnostic::err(
+            "E0301",
+            format!("assembly text output for '{source}' is not valid UTF-8"),
+            Span::point(source, 0, 0),
+        )]
+    })
 }

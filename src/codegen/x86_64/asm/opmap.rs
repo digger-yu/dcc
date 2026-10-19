@@ -7,6 +7,7 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -58,6 +59,35 @@ impl Codegen {
         // 对于指针变量, 加载其值; 对于其他表达式, 按值求值
         self.gen_expr(expr, reg);
     }
+
+    /// 该约束是否要求 x86-64 的 legacy 寄存器类（`q` / `Q`）。
+    /// 只服务于「规划器返回 None 之后要不要报 impossible constraint」这一个判定，
+    /// 不参与分配本身，所以不必与规划器的字母表严格同步。
+    fn constraint_demands_legacy_gp(raw: &str) -> bool {
+        let digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+        let core = raw
+            .trim_start_matches(['=', '+', '&', '%'])
+            .trim_start_matches(digits);
+        !core.contains('{') && core.chars().any(|c| c == 'q' || c == 'Q')
+    }
+
+    /// 本条 asm 实际用过的 callee-saved 号必须登记回占用真源（P12 Phase 6.1/6.2）。
+    ///
+    /// GP 池现在含 rbx/r12/r14/r15：操作数多于 9 个 GP 号时，过去会**静默复用同一个号**
+    /// （实测十个 `"=r"` 输出得 `s=64`，gcc 是 55：第十个输出落在了第一个的家上）。
+    /// 而 callee-saved 拿来做操作数，有两件事必须同时成立：
+    ///   (a) 序言那条保存不得被 `patch_callee_saves` 改成 nop，否则本函数毁掉调用者存在
+    ///       %rbx 里的值（§7.15 实测过同一族：修前 `caller_holds_rbx` 得 1500，gcc 是 500）；
+    ///   (b) 表达式溅出池（`alloc_temp`）不得再把同一个号发出去，否则会盖掉已就位的操作数。
+    /// `RegBank::claim` 一次做完这两件（它置的就是那两个位）。
+    ///
+    /// caller-saved 的号不进 claim：它们本来就不在溅出池里，钉住它们只会让后续每条 asm
+    /// 可选的号逐步耗空（规划器已在 `finish` 内按池内/池外分流）。
+    ///
+    /// 历史路径：旧实现靠调用点在「输出分配完后」「整张表建完后」各调一次
+    /// `own_asm_operand_gp`（幂等）来登记。Phase 6.2 之后这件事由
+    /// `AsmRegisterPlanner::finish(&mut reg_bank)` 一次性完成，旧入口已删除。
+
     pub(crate) fn build_asm_operand_map(
         &mut self,
         outputs: &[Expr],
@@ -88,10 +118,22 @@ impl Codegen {
         let mut slots: Vec<Slot> = Vec::new();
         let mut meta: Vec<(u8, u8, bool, bool, u8)> = Vec::new(); // (reg, xmm_width, is_output, is_mem, flags_raw)
                                                                   // flags_raw: bit 0 = early_clobber
+                                                                  // For non-Ident inout (`+r`) outputs, prepare_asm_binding evaluates the
+                                                                  // current value into the bound register (triggering side-effects like
+                                                                  // bar() in `*bar()`).  The lvalue address is computed once here and held
+                                                                  // in a callee-saved scratch across the asm, so writeback can reuse it
+                                                                  // instead of re-running gen_lvalue_addr (which would re-trigger bar()).
+        let mut saved_inout_addrs: Vec<Option<u8>> = Vec::new();
 
         // 解析 clobber 列表, 把被 clobber 的寄存器加入统一规划器的排除集合。
         let (clobber_gp, clobber_xmm, _x87_count) = Self::parse_clobber_registers(clobbers);
-        let mut planner = AsmRegisterPlanner::new(&clobber_gp, &clobber_xmm);
+        // 寄存器所有权只有一个真源：`RegBank`。构造时一次性把「本条 asm 之外已有主人」
+        // 的 GP 号（函数级 pinned + 溅出池正占的号）快照进规划器的排除集合；
+        // 规划期不再持有 `&mut RegBank`，因此操作数求值（`prepare_asm_binding` 等
+        // `&mut self` 方法）可以与规划器同时活跃。规划结束后由 `planner.finish(&mut reg_bank)`
+        // 一次性把 callee-saved 号 claim 回占用真源。
+        let owned_gp: Vec<u8> = self.reg_bank.owned_gp();
+        let mut planner = AsmRegisterPlanner::new(&owned_gp, &clobber_gp, &clobber_xmm);
 
         // 预扫描输出约束: 预留固定寄存器 (a/b/c/d/S/D),
         // 避免 =r 等通用分配抢占后续 =a 等固定约束所需的寄存器。
@@ -241,6 +283,18 @@ impl Codegen {
             // 立即数约束且操作数可常量求值
             if matches!(letter, "i") && Self::asm_constraint_is_immediate(raw) {
                 if let Some(val) = Self::eval_asm_operand(op) {
+                    // 字符串字面量立即数: eval_asm_operand 返回 .L.str.const.<hash> label,
+                    // 但 codegen 之前没把这个字符串落进 string_pool (g_expr_literal 才会
+                    // 落池; 内联汇编里 "%c" 把 label 直接嵌入自定义节, 不经 gen_expr).
+                    // 这里补落一份 rodata, 保证自定义节里对 .L.str.const.N 的引用能
+                    // 反向定位到 rodata 偏移 (resolve.rs lookup_str_const_label_offset).
+                    if let Expr::String { data, .. } = op {
+                        if !self.string_pool.contains_key(data) {
+                            let o = self.rodata.len() as u64;
+                            self.rodata.extend_from_slice(data);
+                            self.string_pool.insert(data.clone(), o);
+                        }
+                    }
                     let att_val = if val.starts_with('$') {
                         val.clone()
                     } else if val.starts_with('-')
@@ -272,7 +326,7 @@ impl Codegen {
             // XMM 寄存器约束
             if let Some(xmm_bits) = Self::asm_constraint_wants_xmm(raw) {
                 if !Self::asm_type_allows_xmm(&op.ty()) {
-                    self.asm_warn(
+                    self.asm_reject(
                         "inconsistent operand constraints in an 'asm': long double needs an x87 constraint (t/u/f)",
                     );
                     map.insert(format!("%{idx}"), String::new());
@@ -297,20 +351,24 @@ impl Codegen {
             if let Some((chosen, _fixed)) =
                 planner.alloc_gp_for_constraint(raw, idx, AsmRegUse::Output)
             {
-                let name = Self::gp_reg_name(chosen as usize);
+                let name = self.asm_reg_name_or_report(chosen);
                 self.prepare_asm_binding(op, chosen, !is_inout);
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, true, false, if early { 1 } else { 0 }));
                 idx += 1;
                 continue;
+            } else if Self::constraint_demands_legacy_gp(raw) {
+                // 与输入侧同一条判据：legacy 类耗尽时报 impossible constraint，
+                // 不静默换成别的寄存器（那会丢写回，实测第 7 个输出全是 0）。
+                self.asm_reject("impossible constraint: 'q' has no free legacy register");
             }
 
             // 内存地址 (p): lea 到一个 GP 寄存器, 模板里就是 %reg
             if Self::asm_constraint_is_address(raw) {
                 let chosen = planner.alloc_gp(idx, AsmRegUse::Output);
                 self.asm_load_address_to_reg(op, chosen);
-                let name = Self::gp_reg_name(chosen as usize);
+                let name = self.asm_reg_name_or_report(chosen);
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, true, false, if early { 1 } else { 0 }));
@@ -320,12 +378,67 @@ impl Codegen {
 
             // 默认: GP 寄存器
             let chosen = planner.alloc_gp(idx, AsmRegUse::Output);
-            let name = Self::gp_reg_name(chosen as usize);
-            // +r (读写): 加载变量值; =r (只写): lea 地址 (将被 asm 覆写)
-            self.prepare_asm_binding(op, chosen, !is_inout);
+            let name = self.asm_reg_name_or_report(chosen);
+            // 对非 Ident inout (`+r`) 输出 (如 `"+r"(*bar())`): 先把 lvalue 地址
+            // 算到 callee-saved scratch (bar() 在此调用一次), 再从该地址 load
+            // 旧值到绑定寄存器 (无副作用). writeback 复用 scratch 里的地址, 不再
+            // 重新 gen_lvalue_addr —— 否则 bar() 会被调两次 (990130-1.c).
+            let saved = if is_inout && !matches!(op, Expr::Ident { .. }) {
+                match self.alloc_callee_saved() {
+                    Some(scratch) if self.gen_lvalue_addr(op, scratch) => {
+                        // mov chosen, [scratch]: 从已算好的地址 load 旧值.
+                        let sz = op.ty().size();
+                        let mut rex = 0x40u8;
+                        if chosen >= 8 {
+                            rex |= 0x04;
+                        }
+                        if scratch >= 8 {
+                            rex |= 0x01;
+                        }
+                        match sz {
+                            1 => {
+                                // movzx eax, byte [scratch]: 0F B6 /r
+                                if rex != 0x40 {
+                                    self.emit_insn(&Insn::raw_bytes(&[rex]));
+                                }
+                                self.emit_insn(&Insn::raw_bytes(&[0x0F, 0xB6]));
+                            },
+                            2 => {
+                                // movzx eax, word [scratch]: 0F B7 /r
+                                self.emit_insn(&Insn::raw_bytes(&[0x66]));
+                                if rex != 0x40 {
+                                    self.emit_insn(&Insn::raw_bytes(&[rex]));
+                                }
+                                self.emit_insn(&Insn::raw_bytes(&[0x0F, 0xB7]));
+                            },
+                            4 => {
+                                if rex != 0x40 {
+                                    self.emit_insn(&Insn::raw_bytes(&[rex]));
+                                }
+                                self.emit_insn(&Insn::raw_bytes(&[0x8B]));
+                            },
+                            _ => {
+                                self.emit_insn(&Insn::raw_bytes(&[rex | 0x08]));
+                                self.emit_insn(&Insn::raw_bytes(&[0x8B]));
+                            },
+                        }
+                        self.emit_reg_indirect_modrm(chosen, scratch);
+                        Some(scratch)
+                    },
+                    Some(scratch) => {
+                        self.free_callee_saved(scratch);
+                        None
+                    },
+                    None => None,
+                }
+            } else {
+                self.prepare_asm_binding(op, chosen, !is_inout);
+                None
+            };
             map.insert(format!("%{idx}"), name.to_string());
             slots.push(Slot::Reg(chosen, name));
             meta.push((chosen, 0, true, false, if early { 1 } else { 0 }));
+            saved_inout_addrs.push(saved);
             idx += 1;
         }
 
@@ -452,6 +565,13 @@ impl Codegen {
             // 立即数约束且操作数可常量求值
             if Self::asm_constraint_is_immediate(raw) {
                 if let Some(val) = Self::eval_asm_operand(op) {
+                    if let Expr::String { data, .. } = op {
+                        if !self.string_pool.contains_key(data) {
+                            let o = self.rodata.len() as u64;
+                            self.rodata.extend_from_slice(data);
+                            self.string_pool.insert(data.clone(), o);
+                        }
+                    }
                     let att_val = if val.starts_with('$') {
                         val.clone()
                     } else if val.starts_with('-')
@@ -483,7 +603,7 @@ impl Codegen {
             // XMM
             if let Some(xmm_bits) = Self::asm_constraint_wants_xmm(raw) {
                 if !Self::asm_type_allows_xmm(&op.ty()) {
-                    self.asm_warn(
+                    self.asm_reject(
                         "inconsistent operand constraints in an 'asm': long double needs an x87 constraint (t/u/f)",
                     );
                     map.insert(format!("%{idx}"), String::new());
@@ -502,15 +622,15 @@ impl Codegen {
                     // movq/movd 进 XMM，避免把 GP 当 XMM 直接使用而崩溃。
                     self.prepare_asm_binding(op, 0, false);
                     if op.ty().size() <= 4 {
-                        self.emit(&[0x66]);
+                        self.emit_insn(&Insn::raw(&[0x66]));
                         if xi >= 8 {
-                            self.emit(&[0x44]);
+                            self.emit_insn(&Insn::raw(&[0x44]));
                         }
-                        self.emit(&[0x0F, 0x6E, 0xC0 | ((xi & 7) << 3)]);
+                        self.emit_insn(&Insn::raw(&[0x0F, 0x6E, 0xC0 | ((xi & 7) << 3)]));
                     } else {
-                        self.emit(&[0x66]);
+                        self.emit_insn(&Insn::raw(&[0x66]));
                         let rex = 0x48 | if xi >= 8 { 0x44 } else { 0 };
-                        self.emit(&[rex, 0x0F, 0x6E, 0xC0 | ((xi & 7) << 3)]);
+                        self.emit_insn(&Insn::raw(&[rex, 0x0F, 0x6E, 0xC0 | ((xi & 7) << 3)]));
                     }
                 }
                 map.insert(format!("%{idx}"), name.to_string());
@@ -528,7 +648,7 @@ impl Codegen {
                     // 将浮点位型加载到 GP 寄存器 (而非 XMM).
                     // 常量浮点值: 直接 mov 位型; 非变量: 从内存加载位型.
                     let chosen = planner.alloc_gp(idx, AsmRegUse::Input);
-                    let name = Self::gp_reg_name(chosen as usize);
+                    let name = self.asm_reg_name_or_report(chosen);
                     // 尝试直接求值浮点常量位型
                     if let Expr::Float { c, ty, .. } = op {
                         // 浮点常量的位型加载到 GP 寄存器。
@@ -559,23 +679,23 @@ impl Codegen {
                     } else {
                         // 其他表达式: 走 gen_expr (可能加载到 xmm0, 再 mov 到 gp)
                         // 对非常量表达式, 从临时区加载位型
-                        self.gen_expr(op, 0);
+                        self.gen_expr(op, Self::EVAL_BASE);
                         // xmm0 → GP (按类型大小复制位型)
                         if matches!(op.ty(), Type::Float) {
-                            self.emit(&[
+                            self.emit_insn(&Insn::raw(&[
                                 0x66,
                                 0x0F,
                                 0x7E,
                                 0xC0 | ((chosen & 7) << 3) | (chosen & 7),
-                            ]);
+                            ]));
                         } else {
-                            self.emit(&[
+                            self.emit_insn(&Insn::raw(&[
                                 0x66,
                                 0x48,
                                 0x0F,
                                 0x7E,
                                 0xC0 | ((chosen & 7) << 3) | (chosen & 7),
-                            ]);
+                            ]));
                         }
                     }
                     map.insert(format!("%{idx}"), name.to_string());
@@ -605,20 +725,26 @@ impl Codegen {
             if let Some((chosen, _fixed)) =
                 planner.alloc_gp_for_constraint(raw, idx, AsmRegUse::Input)
             {
-                let name = Self::gp_reg_name(chosen as usize);
+                let name = self.asm_reg_name_or_report(chosen);
                 self.prepare_asm_binding(op, chosen, false);
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, false, false, 0));
                 idx += 1;
                 continue;
+            } else if Self::constraint_demands_legacy_gp(raw) {
+                // legacy 类（rax/rbx/rcx/rdx/rsi/rdi）里已经没有空闲号 —— 这就是约束
+                // 满足不了。绝不退成「换一个别的寄存器」：实测那样会丢最后一个操作数
+                // 的写回，只是换一种错值。报 impossible constraint，出路是既有的
+                // --asm-fallback=gas（整 TU 交给 GAS 编码）。
+                self.asm_reject("impossible constraint: 'q' has no free legacy register");
             }
 
             // 内存地址 (p)
             if Self::asm_constraint_is_address(raw) {
                 let chosen = planner.alloc_gp(idx, AsmRegUse::Input);
                 self.asm_load_address_to_reg(op, chosen);
-                let name = Self::gp_reg_name(chosen as usize);
+                let name = self.asm_reg_name_or_report(chosen);
                 map.insert(format!("%{idx}"), name.to_string());
                 slots.push(Slot::Reg(chosen, name));
                 meta.push((chosen, 0, false, false, 0));
@@ -628,7 +754,7 @@ impl Codegen {
 
             // GP 寄存器
             let chosen = planner.alloc_gp(idx, AsmRegUse::Input);
-            let name = Self::gp_reg_name(chosen as usize);
+            let name = self.asm_reg_name_or_report(chosen);
             self.prepare_asm_binding(op, chosen, false);
             map.insert(format!("%{idx}"), name.to_string());
             slots.push(Slot::Reg(chosen, name));
@@ -677,7 +803,7 @@ impl Codegen {
             }
             // 找一个不冲突的 GP
             if let Some(cand) = planner.reassign_early_gp(reg, i) {
-                let new_name = Self::gp_reg_name(cand as usize);
+                let new_name = self.asm_reg_name_or_report(cand);
                 let key = format!("%{i}");
                 if let Some(op) = outputs.get(i) {
                     let raw = output_constraints
@@ -693,11 +819,12 @@ impl Codegen {
             }
         }
 
-        // x87 FPU 栈加载: 所有 operand 已登记到 slots/meta, 现在按
-        // st() 从高到低顺序统一 fld — 保证最后一次 fld 落在 st(0),
-        // 前一次落在 st(1), 以此类推.
+        // x87 FPU 栈加载: 每 fld 都会把栈顶 (st(0)) 压向 st(1), 因此
+        // **目标 st 号大的最后加载** 才能让 st(0) = st_idx=0 的操作数.
+        // 先加载 st_idx=N (N>=1), 最后加载 st_idx=0; 这样 st(0) 是最后一次
+        // fld 的结果 (对应 st_idx=0), st(1)/st(N) 是先前 fld 压下来的旧顶.
         if !pending_x87.is_empty() {
-            pending_x87.sort_by(|a, b| b.0.cmp(&a.0)); // st_idx 降序
+            pending_x87.sort_by(|a, b| b.0.cmp(&a.0)); // st_idx 降序: 大的先 fld
             for (st_idx, expr) in pending_x87 {
                 self.prepare_asm_x87_binding(expr, st_idx);
             }
@@ -705,17 +832,34 @@ impl Codegen {
 
         // 把 meta 转成 AsmOpBinding
         bindings.clear();
+        // 本条 asm 收尾：规划期所有 callee-saved 号（rbx/r12/r14/r15）在这里一次性
+        // claim 进 RegBank（置 allocated+used_by_self）；caller-saved 号不在溅出池里，
+        // 无需登记。取 planner 所有权，因此这是「规划期结束」的类型边界。
+        let exhausted = planner.gp_exhausted();
+        planner.finish(&mut self.reg_bank);
+        // GP 池（含 callee-saved 四个）全被占时 `alloc_gp` 只能复用已发出去的号，那是静默
+        // 错值；点名它（与 legacy `q` 池耗空那条同一口径），而不是把一个确定会盖值的
+        // 分配交出去。
+        if exhausted {
+            self.asm_reject(
+                "impossible constraint: inline asm has more GP operands than free registers",
+            );
+        }
         for (i, (reg, xmm_w, is_out, is_mem, flags)) in meta.iter().enumerate() {
-            let _ = i;
+            let saved = if i < saved_inout_addrs.len() {
+                saved_inout_addrs[i]
+            } else {
+                None
+            };
             bindings.push(AsmOpBinding {
                 reg: *reg,
                 is_output: *is_out,
                 is_mem: *is_mem,
                 early_clobber: (flags & 1) != 0,
                 xmm_width: *xmm_w,
+                saved_inout_addr_reg: saved,
             });
         }
-
         // name aliases
         for (i, name) in output_names.iter().enumerate() {
             if let Some(n) = name {
@@ -734,28 +878,41 @@ impl Codegen {
         }
         map
     }
-    fn prepare_asm_binding(&mut self, expr: &Expr, reg: u8, is_output: bool) {
+    /// Prepare an asm operand.  `is_pure_output` is true when the constraint is
+    /// `=r` (write-only — asm will completely overwrite, no need to pre-load
+    /// the current value).  It is false for `+r` (inout — must pre-load) and
+    /// for pure inputs.
+    ///
+    /// Returns `Some(addr_reg)` only when the operand is a non-Ident inout
+    /// lvalue and the caller should remember this callee-saved scratch across
+    /// the asm so writeback can reuse the address instead of re-evaluating
+    /// side-effecting sub-expressions (e.g. `"+r"(*bar())` calling `bar()`
+    /// twice — see 990130-1.c).
+    fn prepare_asm_binding(&mut self, expr: &Expr, reg: u8, is_pure_output: bool) -> Option<u8> {
         if let Expr::Ident { name, .. } = expr {
-            // 局部优先: 与全局同名的参数/局部变量不得误入 rip 全局路径
             if self.is_global_not_local(&name.name) {
-                if is_output {
-                    // 只写输出 (如 "=r"): asm 将完全覆盖, 只需要地址给 writeback
+                if is_pure_output {
                     self.emit_global_addr(reg, &name.name);
                 } else {
-                    // 输入或读写 (如 "+r"): 必须加载当前值到寄存器
                     self.gen_expr(expr, reg);
                 }
-            } else if is_output {
-                // 输出: lea 出变量地址, writeback 通过 [r13+off] 写回
+            } else if is_pure_output {
                 let off = self.var_offset(&name.name);
                 self.emit_lea_r13(reg, off);
             } else {
-                // 输入: 直接 load 变量值, asm 模板里使用该值
                 self.gen_expr(expr, reg);
             }
-        } else {
-            self.gen_expr(expr, reg);
+            return None;
         }
+        // 非 Ident 表达式
+        if is_pure_output {
+            // `=r`: asm 完全覆盖, 无需预加载, 也不需要保存地址 (writeback 时再算一次即可).
+            return None;
+        }
+        // inout (`+r`) 或纯输入: 求值当前值到绑定寄存器.
+        self.gen_expr(expr, reg);
+        // 对 inout (由输出侧调用) 我们再单独在 caller 里计算一次地址并溅到 scratch.
+        None
     }
     fn prepare_asm_mmx_binding(&mut self, expr: &Expr, mm: u8) {
         if let Expr::Ident { name, ty, .. } = expr {
@@ -767,21 +924,21 @@ impl Codegen {
             // 但方向是内存→寄存器: movd mm, [r13+off] = 0F 6E
             // movq mm, [r13+off] = 0F 6F
             if sz <= 4 {
-                self.emit(&[0x41, 0x0F, 0x6E]);
+                self.emit_insn(&Insn::raw(&[0x41, 0x0F, 0x6E]));
             } else {
-                self.emit(&[0x41, 0x0F, 0x6F]);
+                self.emit_insn(&Insn::raw(&[0x41, 0x0F, 0x6F]));
             }
             if off.abs() < 128 {
-                self.emit(&[0x45 | ((mm & 7) << 3), off as i8 as u8]);
+                self.emit_insn(&Insn::raw(&[0x45 | ((mm & 7) << 3), off as i8 as u8]));
             } else {
-                self.emit(&[0x85 | ((mm & 7) << 3)]);
-                self.emit(&(off as i32).to_le_bytes());
+                self.emit_insn(&Insn::raw(&[0x85 | ((mm & 7) << 3)]));
+                self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
             }
             return;
         }
         // 非变量: gen_expr 到 rax, 再 movd/mm
-        self.gen_expr(expr, 0);
-        self.emit(&[0x0F, 0x6E, 0xC0 | ((mm & 7) << 3)]); // movd mm, eax
+        self.gen_expr(expr, Self::EVAL_BASE);
+        self.emit_insn(&Insn::raw(&[0x0F, 0x6E, 0xC0 | ((mm & 7) << 3)])); // movd mm, eax
     }
     fn prepare_asm_seg_binding(&mut self, expr: &Expr, seg_code: u8) {
         if let Expr::Ident { name, .. } = expr {
@@ -790,22 +947,22 @@ impl Codegen {
                 // 全局: lea 到 rax, 再 mov Sreg, [rax]
                 self.emit_global_addr(0, &name.name);
                 // mov Sreg, [rax] = 8E /r (mod=00, reg=seg, r/m=0)
-                self.emit(&[0x8E, (seg_code & 7) << 3]);
+                self.emit_insn(&Insn::raw(&[0x8E, (seg_code & 7) << 3]));
             } else {
                 let off = self.var_offset(&name.name);
                 // mov Sreg, [r13+off] = 8E /r (REX.B, reg=seg, r/m=5)
-                self.emit(&[0x41, 0x8E]);
+                self.emit_insn(&Insn::raw(&[0x41, 0x8E]));
                 if off.abs() < 128 {
-                    self.emit(&[0x45 | ((seg_code & 7) << 3), off as i8 as u8]);
+                    self.emit_insn(&Insn::raw(&[0x45 | ((seg_code & 7) << 3), off as i8 as u8]));
                 } else {
-                    self.emit(&[0x85 | ((seg_code & 7) << 3)]);
-                    self.emit(&(off as i32).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x85 | ((seg_code & 7) << 3)]));
+                    self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
                 }
             }
             return;
         }
-        self.gen_expr(expr, 0);
-        self.emit(&[0x8E, (seg_code & 7) << 3]);
+        self.gen_expr(expr, Self::EVAL_BASE);
+        self.emit_insn(&Insn::raw(&[0x8E, (seg_code & 7) << 3]));
     }
     fn prepare_asm_x87_binding(&mut self, expr: &Expr, st_idx: u8) {
         let _ = st_idx; // 仅作注释, 不影响本函数行为
@@ -825,7 +982,7 @@ impl Codegen {
                     _ => (0xDDu8, 0x05u8),
                 };
                 let disp_pos = self.pos() + 2;
-                self.emit(&[opcode, modrm, 0, 0, 0, 0]);
+                self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
                 self.push_global_float_rel(disp_pos, &name.name);
             } else {
                 let off = self.var_offset(&name.name);
@@ -836,7 +993,7 @@ impl Codegen {
         // 非变量表达式: gen_expr 按通道约定求值（ld 在 st0、f32/f64 在
         // xmm0、整数在 rax），再统一搬到 st0；旧代码无条件发 fld m64
         // [rax]，把整数/指针位型当 double 且漏掉 xmm0/st0 两种来源。
-        self.gen_expr(expr, 0);
+        self.gen_expr(expr, Self::EVAL_BASE);
         self.emit_operand_to_st0(&expr.ty(), 0);
     }
     fn prepare_asm_xmm_binding(&mut self, expr: &Expr, xmm: u8, _is_inout: bool) {
@@ -860,7 +1017,7 @@ impl Codegen {
                 return;
             }
         }
-        self.gen_expr(expr, 0);
+        self.gen_expr(expr, Self::EVAL_BASE);
         let ty = expr.ty();
         if self.float_in_st0(&ty) {
             // long double 表达式结果在 st0：经栈 scratch 单步舍入到 f64
@@ -873,12 +1030,116 @@ impl Codegen {
         }
     }
     pub(crate) fn warn_unresolved_asm_operand(&mut self, line: &str, asm_line: usize) {
-        self.asm_warn(&format!(
+        self.asm_reject(&format!(
             "unsupported inline asm operand pattern '{}' (asm line {})",
             line, asm_line
         ));
     }
-    pub(crate) fn writeback_asm_operand(&mut self, expr: &Expr, reg: u8, xmm_width: u8) {
+    /// 把 asm 输出寄存器写回一个**非 Ident** 左值（`a[i]` / `*p` / `s.f` / `a[i].f`）。
+    ///
+    /// 为什么需要它：`writeback_asm_operand` 的每个分支都以
+    /// `let Expr::Ident { .. } = expr else { return }` 开头，于是这类输出被**静默丢掉**。
+    /// 实测 `__asm__ volatile("movq $5, %0" : "=q"(a[1]))` 之后 `a[1]` 仍是 0（gcc 是 5），
+    /// `"=r"(a[2])`、`"=q"(gs[0])`（全局数组）同样丢 —— 而「把结果取到数组元素」是
+    /// 内核与库代码里的常见写法。
+    ///
+    /// 返回 `false` 表示这条路走不了（地址算不出，或宽度不是一条 store 能表达的：
+    /// 聚合 / 向量 / long double / 128 位整数）。调用方保留原有行为：宁可维持旧状态，
+    /// 也不把值写到一个算错的位置。
+    ///
+    /// scratch 必须来自 callee-saved 池：GP 分配池 (`AsmRegisterPlanner::GP_POOL`) 只含
+    /// caller-saved 号，所以这个 scratch 一定不是本句 asm 的任何操作数寄存器；
+    /// `alloc_callee_saved` 同时置 `reg_allocated` 与 `callee_saved_used`，因此它也不会
+    /// 与外层表达式的溅出槽相撞，并且序言会真的保存它。写回结束立刻归还。
+    fn writeback_asm_general_lvalue(
+        &mut self,
+        expr: &Expr,
+        src: u8,
+        xmm_width: u8,
+        saved_addr_reg: Option<u8>,
+    ) -> bool {
+        let ty = expr.ty();
+        let effective_ty = match &ty {
+            Type::Imaginary(inner) => inner.base.clone(),
+            other => other.clone(),
+        };
+        let excluded = matches!(
+            &effective_ty,
+            Type::Void
+                | Type::LongDouble
+                | Type::Complex(_)
+                | Type::Imaginary(_)
+                | Type::Array(..)
+                | Type::Vector(..)
+                | Type::Struct(..)
+                | Type::Union(..)
+                | Type::Func(..)
+                | Type::Named(_)
+                | Type::Int128
+                | Type::UInt128
+        );
+        let sz = effective_ty.size();
+        if excluded || sz == 0 || sz > 8 {
+            return false;
+        }
+        // float / double 的输出寄存器是 xmm，存法不同（movss / movsd）。注意
+        // `"=x"` 的 `xmm_width` 一律是 128（见 `asm_constraint_wants_xmm`），所以
+        // 宽度必须按**类型**判，而不是照抄 xmm_width。这一条现在才敢做：
+        // `movsd %xmm1, %xmm0` 以前被编成字符串搬移 0xA5（见 emit_lines.rs 里
+        // `movsd` 的守卫），写回还没走到程序就已经崩了。
+        let float_bits = match &effective_ty {
+            Type::Float => Some(32u8),
+            Type::Double => Some(64u8),
+            _ => None,
+        };
+        if xmm_width != 0 && float_bits.is_none() {
+            // 操作数在 xmm 里但类型不是 float/double：不知道该怎么存，保持旧行为。
+            return false;
+        }
+        // 调用方已在 prepare 阶段算好 lvalue 地址并溅到一个 callee-saved scratch；
+        // 直接用它，避免重跑 gen_lvalue_addr 触发副作用子表达式二次求值
+        // (如 `"+r"(*bar())` 里 bar() 被调两次 —— 见 990130-1.c)。
+        let scratch = match saved_addr_reg {
+            Some(r) => r,
+            None => match self.alloc_callee_saved() {
+                Some(r) => r,
+                None => return false,
+            },
+        };
+        let addr_ready = saved_addr_reg.is_some() || self.gen_lvalue_addr(expr, scratch);
+        if !addr_ready {
+            if saved_addr_reg.is_none() {
+                self.free_callee_saved(scratch);
+            }
+            return false;
+        }
+        match float_bits {
+            Some(bits) => self.store_xmm_to_ptr(src, scratch, bits),
+            None => self.store_reg_to_ptr(src, scratch, sz),
+        }
+        if saved_addr_reg.is_none() {
+            self.free_callee_saved(scratch);
+        }
+        true
+    }
+
+    pub(crate) fn writeback_asm_operand(
+        &mut self,
+        expr: &Expr,
+        reg: u8,
+        xmm_width: u8,
+        saved_addr_reg: Option<u8>,
+    ) {
+        // 非 Ident 左值先走通用写回（原因与实测见 `writeback_asm_general_lvalue`）。
+        // 必须放在最前面：下面每个分支都以 `Expr::Ident` 为前提，非 Ident 落进去就是
+        // 静默丢值。x87 / MMX / 段寄存器 / 条件码（`xmm_width` 的 2xx 编码）仍走各自
+        // 的分支 —— 它们的宽度语义与 GP/SSE 两条不同，混进来只会让诊断变模糊。
+        if !matches!(expr, Expr::Ident { .. })
+            && matches!(xmm_width, 0 | 32 | 64 | 128)
+            && self.writeback_asm_general_lvalue(expr, reg, xmm_width, saved_addr_reg)
+        {
+            return;
+        }
         // x87 FPU 栈寄存器写回 (f/t/u 约束): fstp 存储 st(0) 到内存
         if xmm_width == 200 || xmm_width == 201 {
             let Expr::Ident { name, ty, .. } = expr else {
@@ -898,7 +1159,7 @@ impl Codegen {
                     _ => (0xDDu8, 0x1Du8),
                 };
                 let disp_pos = self.pos() + 2;
-                self.emit(&[opcode, modrm, 0, 0, 0, 0]);
+                self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
                 self.push_global_float_rel(disp_pos, &name.name);
             } else {
                 let off = self.var_offset(&name.name);
@@ -916,15 +1177,15 @@ impl Codegen {
             // movq mm, [r13+off] = 0F 7F ; movd mm, [r13+off] = 0F 7E
             // reg 字段 = mm 索引, r/m = 5 (r13)
             if sz <= 4 {
-                self.emit(&[0x41, 0x0F, 0x7E]);
+                self.emit_insn(&Insn::raw(&[0x41, 0x0F, 0x7E]));
             } else {
-                self.emit(&[0x41, 0x0F, 0x7F]);
+                self.emit_insn(&Insn::raw(&[0x41, 0x0F, 0x7F]));
             }
             if off.abs() < 128 {
-                self.emit(&[0x45 | ((reg & 7) << 3), off as i8 as u8]);
+                self.emit_insn(&Insn::raw(&[0x45 | ((reg & 7) << 3), off as i8 as u8]));
             } else {
-                self.emit(&[0x85 | ((reg & 7) << 3)]);
-                self.emit(&(off as i32).to_le_bytes());
+                self.emit_insn(&Insn::raw(&[0x85 | ((reg & 7) << 3)]));
+                self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
             }
             return;
         }
@@ -936,12 +1197,12 @@ impl Codegen {
             let off = self.var_offset(&name.name);
             // mov [r13+off], Sreg = 8C /r (16-bit)
             // REX.B for r13, reg = seg code, r/m = 5
-            self.emit(&[0x41, 0x8C]);
+            self.emit_insn(&Insn::raw(&[0x41, 0x8C]));
             if off.abs() < 128 {
-                self.emit(&[0x45 | ((reg & 7) << 3), off as i8 as u8]);
+                self.emit_insn(&Insn::raw(&[0x45 | ((reg & 7) << 3), off as i8 as u8]));
             } else {
-                self.emit(&[0x85 | ((reg & 7) << 3)]);
-                self.emit(&(off as i32).to_le_bytes());
+                self.emit_insn(&Insn::raw(&[0x85 | ((reg & 7) << 3)]));
+                self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
             }
             return;
         }
@@ -953,12 +1214,12 @@ impl Codegen {
             };
             let off = self.var_offset(&name.name);
             // reg 字段 = setcc opcode (0F 90+off)
-            self.emit(&[0x50]); // push %rax (preserve across setcc)
-            self.emit(&[0x0F, reg, 0xC0]); // setcc %al
-            self.emit(&[0x0F, 0xB6, 0xC0]); // movzx %al, %eax
-            self.emit(&[Self::rex(true, 0, 0, 13), 0x89, 0x85]); // mov %rax, [r13+off]
-            self.emit(&(off as i32).to_le_bytes());
-            self.emit(&[0x58]); // pop %rax (restore)
+            self.emit_insn(&Insn::raw(&[0x50])); // push %rax (preserve across setcc)
+            self.emit_insn(&Insn::raw(&[0x0F, reg, 0xC0])); // setcc %al
+            self.emit_insn(&Insn::raw(&[0x0F, 0xB6, 0xC0])); // movzx %al, %eax
+            self.emit_insn(&Insn::raw(&[Self::rex(true, 0, 0, 13), 0x89, 0x85])); // mov %rax, [r13+off]
+            self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
+            self.emit_insn(&Insn::raw(&[0x58])); // pop %rax (restore)
             return;
         }
         // 显式子寄存器写回 ({ecx}/{cx}/{cl} 约束)
@@ -970,16 +1231,20 @@ impl Codegen {
             let size_bits = (xmm_width - 204) * 8; // 8, 16, 32, 64
             match size_bits {
                 8 => {
-                    self.emit(&[0x41, 0x88, 0x85 | ((reg & 7) << 3)]);
-                    self.emit(&(off as i32).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x41, 0x88, 0x85 | ((reg & 7) << 3)]));
+                    self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
                 },
                 16 => {
-                    self.emit(&[0x66, 0x41, 0x89, 0x85 | ((reg & 7) << 3)]);
-                    self.emit(&(off as i32).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x66, 0x41, 0x89, 0x85 | ((reg & 7) << 3)]));
+                    self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
                 },
                 32 => {
-                    self.emit(&[Self::rex(true, reg, 0, 13), 0x89, 0x85 | ((reg & 7) << 3)]);
-                    self.emit(&(off as i32).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[
+                        Self::rex(true, reg, 0, 13),
+                        0x89,
+                        0x85 | ((reg & 7) << 3),
+                    ]));
+                    self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
                 },
                 _ => {
                     self.store_stack(reg, off);
@@ -1028,6 +1293,40 @@ impl Codegen {
         let Expr::Ident { name, ty, .. } = expr else {
             return;
         };
+        // 全局变量写回：使用 RIP-relative store，不得走 var_offset 栈槽路径
+        // (pr98096.c 里 "+r"(i) 全局触发 E1134/E1133)。
+        if self.is_global_not_local(&name.name) {
+            self.emit_global_store(reg, &name.name);
+            return;
+        }
+        // 变量绑在寄存器里（用户的 `register asm`，或 P12 的自动分配）时，它的家
+        // 不是栈槽。旧代码无条件按 `[r13+off]` 写回，于是 asm 的结果落进一个再没
+        // 人读的槽里：实测 `register long v asm("rbx")` +
+        // `__asm__ volatile("movq $5, %0" : "=r"(v))` 之后 `v` 仍是 0，gcc 是 5。
+        // 走 `mov_to_stack` 顺带把宽度口径也统一掉（见 `var_access_shape`）。
+        if self.homes.contains_key(&name.name) {
+            if xmm_width == 0 {
+                self.mov_to_stack(reg, &name.name);
+                return;
+            }
+            // SSE 的输出值在 xmm 里，而变量的家是 GP 寄存器：先按宽度存进栈槽，
+            // 再从槽读进一个临时 callee-saved 号，最后仍由 `mov_to_stack` 进绑定
+            // 寄存器。这个组合（`register double v asm("rbx")` + `"=x"(v)`）偏到
+            // 角落，但没有任何理由让它变成静默错值。
+            let off = self.var_offset(&name.name);
+            let sz = ty.size();
+            if matches!(ty, Type::Float) {
+                self.store_xmm32_stack(reg, off);
+            } else {
+                self.store_xmm64_stack(reg, off);
+            }
+            if let Some(tmp) = self.alloc_callee_saved() {
+                self.load_stack_sized(tmp, off, sz);
+                self.mov_to_stack(tmp, &name.name);
+                self.free_callee_saved(tmp);
+            }
+            return;
+        }
         if matches!(ty, Type::Float | Type::Double | Type::LongDouble)
             || matches!(ty, Type::Imaginary(_))
         {
@@ -1051,18 +1350,22 @@ impl Codegen {
         let off = self.var_offset(&name.name);
         let sz = ty.size();
         if sz <= 1 {
-            self.emit(&[0x41, 0x88, 0x85 | ((reg & 7) << 3)]);
-            self.emit(&(off as i32).to_le_bytes());
+            self.emit_insn(&Insn::raw(&[0x41, 0x88, 0x85 | ((reg & 7) << 3)]));
+            self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
         } else if sz <= 2 {
-            self.emit(&[0x66, 0x41, 0x89, 0x85 | ((reg & 7) << 3)]);
-            self.emit(&(off as i32).to_le_bytes());
+            self.emit_insn(&Insn::raw(&[0x66, 0x41, 0x89, 0x85 | ((reg & 7) << 3)]));
+            self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
         } else if sz <= 4 {
             // 32-bit 整型写回需零扩展到 64 位槽, 否则后续 64-bit 重载读到栈残留
             // 旧实现用 `mov %eax, [r13+off]` (4 字节), C codegen 后续用 64-bit 读
             // (mov -off(%r13), %rax) 会读到未初始化高 32 位.
             // 改为 `mov %rax, [r13+off]` (REX.W + REX.B, 8 字节), 保证 64-bit 槽整体更新.
-            self.emit(&[Self::rex(true, reg, 0, 13), 0x89, 0x85 | ((reg & 7) << 3)]);
-            self.emit(&(off as i32).to_le_bytes());
+            self.emit_insn(&Insn::raw(&[
+                Self::rex(true, reg, 0, 13),
+                0x89,
+                0x85 | ((reg & 7) << 3),
+            ]));
+            self.emit_insn(&Insn::raw(&(off as i32).to_le_bytes()));
         } else {
             self.store_stack(reg, off);
         }

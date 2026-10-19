@@ -37,6 +37,39 @@ pub enum StackGuardReg {
     Gs, // per-CPU: %gs:0x28
 }
 
+/// 内联汇编不可编码时的处理策略 (`--asm-fallback=`)。
+///
+/// 定义在 cli 而非 codegen: 它是一个用户选项的语义, 且 `EmitOptions` 已经
+/// 依赖 `cli::Arch` —— 把策略类型放在下层会反向依赖上层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AsmFallback {
+    /// 每个不可编码行报 E0311 硬错误 (默认, 保持历史行为向后兼容)
+    #[default]
+    Error,
+    /// 整个 TU 降级为 GAS 文本, 交 `as` 汇编
+    Gas,
+}
+
+impl AsmFallback {
+    /// 只接受 `gas` / `error`: 未知值必须报错, 绝不能静默当成默认值。
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "error" => Ok(AsmFallback::Error),
+            "gas" => Ok(AsmFallback::Gas),
+            other => {
+                Err(format!("unknown --asm-fallback value '{other}' (expected 'gas' or 'error')"))
+            },
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AsmFallback::Error => "error",
+            AsmFallback::Gas => "gas",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub inputs: Vec<PathBuf>,
@@ -56,9 +89,11 @@ pub struct Config {
     pub defines: Vec<(String, Option<String>)>, // -D NAME=VALUE
     pub dump_ast: bool,
     pub verbose: bool,
-    pub relocatable: bool,                    // -c / -r
-    pub link_mode: bool,                      // -r 合并 .o（依赖 host ld/objcopy，非内置链接器）
-    pub emit_asm: bool,                       // -S: 输出汇编文本 .s
+    pub relocatable: bool, // -c / -r
+    pub link_mode: bool,   // -r 合并 .o（依赖 host ld/objcopy，非内置链接器）
+    pub emit_asm: bool,    // -S: 输出汇编文本 .s
+    /// --asm-fallback=gas|error: 内联汇编编不出时是报错还是整 TU 降级为 GAS 文本
+    pub asm_fallback: AsmFallback,
     pub preprocess_only: bool,                // -E: 只做预处理
     pub dump_macros: bool,                    // -dM: 预处理后输出所有宏定义
     pub force_includes: Vec<String>,          // -include file: 强制包含文件
@@ -176,7 +211,14 @@ pub struct Config {
     pub stack_protector_guard_reg: StackGuardReg,
     /// -fstack-clash-protection: 大块栈分配逐页探测
     pub stack_clash_protection: bool,
-    /// -fno-strict-aliasing: 关闭类型双关优化假设 (默认 true)
+    /// 严格别名假设（默认 true，与 gcc 一致）。
+    ///
+    /// 注意：**这个值当前没有消费者**。上一轮删掉了 P4/P13 别名分析（它们的
+    /// 结果从入口到管线都被丢弃，对机器码零影响，见 docs/missing_features.md 的
+    /// `-fstrict-aliasing` 行），而 dcc 的优化器至今**不做**类型标签假设（TBAA）—— 也就是说产物
+    /// 永远按「保守 aliasing」那一侧行为。因此：
+    ///   * `-fno-strict-aliasing` 静默接受：它要求的保守行为本来就是现状；
+    ///   * `-fstrict-aliasing` 发一条警告：用户要的优化不存在，不能默默假装做了。
     pub strict_aliasing: bool,
     /// -fno-strict-overflow: 关闭有符号溢出优化假设 (默认 true)
     pub strict_overflow: bool,
@@ -1310,6 +1352,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut verbose = false;
     let mut relocatable = false;
     let mut emit_asm = false;
+    let mut asm_fallback = AsmFallback::default();
     let mut preprocess_only = false;
     let mut dump_macros = false;
     let mut force_includes: Vec<String> = vec![];
@@ -1449,6 +1492,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             "-S" => {
                 emit_asm = true;
+            }
+            // --asm-fallback=gas|error: 内联汇编编不出时的策略。
+            // 未知取值直接报错, 不静默回退到默认值 —— 否则用户以为自己在用透传。
+            opt if opt.starts_with("--asm-fallback=") => {
+                asm_fallback =
+                    AsmFallback::parse(&opt["--asm-fallback=".len()..]).map_err(|m| CliError::new(&m))?;
             }
             "-E" => {
                 preprocess_only = true;
@@ -2480,6 +2529,19 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-fstack-clash-protection" => stack_clash_protection = true,
             // Optimizer semantics flags
             "-fno-strict-aliasing" => strict_aliasing = false,
+            // `-fstrict-aliasing` 在 dcc 里是个**没有实现**的请求：优化器不做基于类型
+            // 标签的别名假设（TBAA 消费者从未存在过，原先那份别名分析因结果被丢弃
+            // 而在 §7.37 删除）。静默接受就是「假装做了」；这里明确告知，开关仍然有效
+            // 接受（不改变行为、不报错）。
+            "-fstrict-aliasing" => {
+                strict_aliasing = true;
+                cli_warnings.push(
+                    "ignoring '-fstrict-aliasing': DCC's optimizer makes no type-based \
+                     aliasing assumptions (no TBAA consumer exists), so the product is \
+                     already what this flag asks for"
+                        .to_string(),
+                );
+            }
             "-fno-strict-overflow" => strict_overflow = false,
             // Fast math
             "-ffast-math" => {
@@ -2586,6 +2648,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-Wno-long-long"
             | "-Wc++-compat"
             | "-Wcast-qual" => {}
+            // -w: 抑制所有警告 (GCC 语义). dcc 默认不因警告而失败, 故接受为无操作.
+            "-w" => {}
             // GCC -U 取消宏定义 - 接受但忽略（预处理阶段已处理）
             a if a.starts_with("-U") => {}
             // -fcf-protection: 控制流保护 - 接受但忽略
@@ -2838,7 +2902,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             "--version" => {
                 println!("dcc {}", env!("CARGO_PKG_VERSION"));
-                println!("A suckless C compiler.");
+                println!("Digger C compiler. A suckless C compiler.");
                 println!("Target: {}", target.as_str());
                 println!("Default std: {}", std.as_str());
                 std::process::exit(0);
@@ -3060,6 +3124,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             relocatable,
             link_mode,
             emit_asm,
+            asm_fallback,
             preprocess_only,
             dump_macros,
             force_includes,
@@ -3189,6 +3254,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             relocatable,
             link_mode: false,
             emit_asm,
+            asm_fallback,
             preprocess_only,
             dump_macros,
             force_includes,
@@ -3360,17 +3426,24 @@ fn print_help() {
     println!();
     println!("OPTIONS:");
     println!("    -c                  emit relocatable object (.o), do not link");
+    println!("    -S                  emit assembly text (.s)");
+    println!("    --asm-fallback=gas|error");
+    println!("                        inline asm beyond dcc's instruction table:");
+    println!("                          error (default) -> hard E0311 per statement");
+    println!("                          gas             -> emit whole TU as GAS text");
+    println!("                                            (needs backend GasTextOutput,");
+    println!("                                             otherwise E0312)");
     println!("    -r                  merge .o files (requires host ld, objcopy)");
     println!("    -flto               per-function sections + .llvm.lto summary");
     println!("    -O0|-O1|-O2|-O3     optimization level (default O0)");
     println!("    -o <file>           output file (default a.out)");
     println!("    -j<N>               multi-file parallel compilation jobs (default: auto)");
     println!("    --target <triple>   target triple (e.g. aarch64-linux-gnu)");
-    println!("    -std=c99|gnu11|...  C standard (default gnu23)");
+    println!("    -std=c99|gnu11|...  C standard (default gnu11)");
     println!("    -ffreestanding      freestanding (no libc)");
     println!("    -dump-ast           print AST and exit");
-    // C++ 原生后端开关 (方案 docs/cpp_native_backend_implementation_plan.md §5.1):
-    // 不在 help 里就等于没有落地 —— 用户与脚本需要能显式选路径并验证 native 覆盖率。
+    // C++ 原生后端开关（行为由 tests/integration/cpp_runtime.rs 的 cpp_cxx_native_*
+    // 用例钉住）: 不在 help 里就等于没有落地 —— 用户与脚本需要能显式选路径并验证 native 覆盖率。
     println!("    --cxx-native=<mode> C++ backend: auto (default, native C++ path; fallback to legacy if feature matrix says no) | off (legacy C-text) | on");
     println!("                        on never falls back silently (unsupported => E0500)");
     println!("                        -v prints the decision, fallback reason and path summary");

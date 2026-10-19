@@ -1,9 +1,8 @@
 # DCC 测试夹具（fixtures）目录约定
 
-> 本文是 `tests/fixtures/` 下**目录 = 语言/角色**、命名与引用完整性规则的就近细则。
-> 上位契约：[`docs/tests_quality_system_plan.md`](../../docs/tests_quality_system_plan.md) §7（下称**方案 §7**）。
-> 如何跑、如何加测试见 [`tests/README.md`](../README.md)。本文与方案**单向从属**：
-> 规则语义以方案 §7 为准，本文负责落到"该放哪个目录、叫什么名、怎么算被引用"。
+> 本文是 `tests/fixtures/` 下**目录 = 语言/角色**、命名与引用完整性规则的**唯一真源**；
+> `scripts/check_fixtures.sh` 逐条实现的就是本文的判据。
+> 如何跑、如何加测试见 [`tests/README.md`](../README.md)。
 
 ---
 
@@ -20,7 +19,7 @@
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | C++ Itanium ABI 的 GCC 差分夹具，按**目录名**被 `tests/cpp_abi_gcc_cross_check.rs` 动态发现 | 在 `.rs` 里逐个硬编码**夹具文件**清单（主题组名仍需登记，见 §3） |
 | `gcc_tools/` | libiberty 探测组合（`config.h`/`gstdint.h`/`libdecnumber_combined.c`/`test_decbasic.c`） | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本（`io_delay.o`、`fair.o`、`clz_ctz.o`） | 源码 |
-| `probe/` | 后端能力探针（归 [`docs/backend_refactor_plan.md`](../../docs/backend_refactor_plan.md)） | 本体系的语言/行为面主题化改动 |
+| `probe/` | 后端能力探针（由 `scripts/probe_backend_features.sh` 消费，结果对应 [`docs/backend_feature_matrix.md`](../../docs/backend_feature_matrix.md)） | 本体系的语言/行为面主题化改动 |
 | `_archive/` | 无测试引用的历史件 | **任何 `include_str!` / `.join()` / `Path` 引用** |
 
 三条边界说明：
@@ -29,7 +28,7 @@
 - **`c/` 下的同族二级子目录**：仅用于"一族多 TU / 批量同题"夹具（实测：`c/va_arg/`、`c/va_arg_mix/`、
   `c/va_arg_xfail/`）。它不是新的角色目录，不享受白名单豁免，同样受 §3 引用完整性约束；
   预期失败角色的夹具终态应落 `c_xfail/`。
-- **新增角色目录 = 改契约**：先在方案 §7.1 增行，再建目录；未登记的目录既过不了 §2 的
+- **新增角色目录 = 改契约**：先在本文 §1 增行，再建目录；未登记的目录既过不了 §2 的
   目录-扩展名一致检查，也过不了 §4 的白名单规则。
 
 ---
@@ -46,7 +45,8 @@
 - `cpp_abi_` 前缀仅出现在 `cpp_abi_<主题>/` 目录族
 
 扩展名与目录必须一致（`check_fixtures.sh` 的 `DIR-MISMATCH` 项）：`c/` 内不得有 `.cpp`，
-`cpp/` 与 `cpp_abi_*/` 内不得有 `.c`，`asm/` 内只允许 `asm_*` 前缀。
+`cpp/` 与 `cpp_abi_*/` 内不得有 `.c`，`asm/` 内只允许 `asm_*` 前缀（`asm/parity/` 子目录
+除外——那是 G4 的整目录 glob 语料，golden 名按 `<triple>_<base>.sha256` 锁定，见 §4）。
 
 ---
 
@@ -61,7 +61,7 @@
 
 扫描面（`check_fixtures.sh` 与 `gen_coverage_index.sh` 共用同一定义）：
 `tests/*.rs`、`tests/integration/*.rs`、`tests/common/*.rs`、`scripts/*.sh`、
-`.github/workflows/*.yml`、`examples/`。
+`.github/workflows/*.yml`。
 
 `cpp_abi_*/` 目录族的语义是**整目录被 `check_group()` 引用**：夹具文件清单不在 `.rs` 里维护
 （`fixtures_in(group)` 仍按目录列举 `*.cpp`）。但**主题组本身必须登记**：新增 `cpp_abi_<主题>/`
@@ -82,6 +82,7 @@
 | `gcc_tools/` | libiberty 探测组合，由 `scripts/*.sh` 与 GCC 源树用例消费 |
 | `probe/` | 后端探针，归 backend 案，不由本体系索引 |
 | `errors/` | `eNNNN.c`/`wNNNN.c` + `*.stderr.snap` 的路径由 `tests/errors.rs` 的 `ErrorCase{name, fixture_ext}` **动态拼接**，逐个文件不出现在字面量中；动态名匹配（Pattern-D）已把它们标进 REFERENCED，白名单只是双保险，避免快照件与负向件被误报 |
+| `asm/parity/` | G4「`-c` 直产 vs `-S --asm-fallback=gas`」专用语料（含 `known_g4_bugs/` 子目录），由 `scripts/check_asm_text_parity.sh` 以 `SOURCES=("$CORPUS"/*.c)` **整目录 glob** 消费，逐个 `.c` 不出现在任何字面量中 —— 与 `cpp_abi_*` 同理，等价于「整目录被该门禁引用」。`asm/` 其余文件仍受 §5 `asm_*` 前缀与逐个引用约束 |
 | `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具族，由 `tests/cpp_abi_gcc_cross_check.rs` 按**目录名**动态发现（`cpp_abi_groups_are_all_covered`），等价于「整目录被 `check_group()` 引用」（见 §3）；豁免途径是 `is_whitelisted()` 的 `cpp_abi_*` 前缀匹配 |
 
 **白名单变更必须在本文留原因**（一行即可：目录 + 谁消费 + 为什么），无记录的白名单视为违规。
@@ -127,8 +128,9 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
   `builtin_lowlevel.c` 语义重复」进 `_archive/c/`，所以在 `c/` 里按新名 `builtin_lowlevel_simple.c`
   找不到它是正常的（历史件仍在 `_archive/c/`，禁止引用）。
 - 规则从此生效：**新增 `m\d+_` 前缀 = `FORBIDDEN-NAME` 硬失败**（相对 `git ls-tree HEAD` 的增量判定）。
-- **测试函数名**（`fn m27_attr_alias…`）的改名归
-  [`docs/cpp_test_naming_unification_plan.md`](../../docs/cpp_test_naming_unification_plan.md)；
+- **测试函数名**（`fn m27_attr_alias…`）的改名原载
+  `docs/cpp_test_naming_unification_plan.md`（该「修复过程记录」类文档已随上游 docs 清理
+  退役，见 `docs/architecture.md` 的「退役计划文档的引用归口」）；结论以本文与代码注释为准：
   若 `fn m27_*` 与新夹具名不一致，允许，但必须能在 `docs/test_coverage.md` 索引里检索到。
 
 ---
@@ -139,7 +141,7 @@ C++ 侧同理：语义属模板等**语言面**的补测进 `cpp_lang.rs`，不�
 - 壳 `tests/integration.rs` 不含任何夹具引用（它只有 `use` + `#[path] mod harness` + `include!` 列表）。
 - **禁止**子文件写裸 `fixtures/...`（`include_str!` 按当前文件位置解析，会指向 `tests/integration/fixtures/`）。
 - 运行时拼出来的路径继续用 `env!("CARGO_MANIFEST_DIR")`，**不得**改成相对路径（它与文件位置无关）。
-- `examples/` 从 `tests/integration/*.rs` 引用时同样加一层：`../../examples/...`。
+- 冒烟语料在 `tests/fixtures/smoke/`，从 `tests/integration/*.rs` 用 `include_str!` 引用时写作 `../../fixtures/smoke/...`。
 
 ---
 

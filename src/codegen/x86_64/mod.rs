@@ -20,6 +20,10 @@ use crate::target::Target;
 use std::collections::{HashMap, HashSet};
 
 mod abi;
+// 共享层 `codegen::shared::homes` 需要「x86_64 上哪个 `register asm`
+// 名字合法」与「号→名」这两条判据（它自己有各 target 的名字表，x86_64 这张是 132 条的
+// 那一份）。`abi` 本身保持私有：只导出这几个函数，不放开整个模块。
+pub(crate) use self::abi::regnames::{att_name_of_num, bare_name_of_num, is_user_register_name};
 /// x86_64 代码生成器 - 所有子模块声明
 mod asm;
 mod backend;
@@ -28,9 +32,25 @@ mod codegen;
 pub mod eh_tables;
 mod elf;
 mod emit;
+/// `target_clones` / IFUNC / `__builtin_cpu_*` 的 codegen 侧真实现
+/// （AST 展开 + resolver/CPUID 合成体发射）；driver 与 `elf/rel_symbols.rs`
+/// 都消费本模块，展开只在 `ir::lower` 之前跑一次。
+pub mod ifunc;
+mod insn;
 mod instructions;
 mod mem;
+mod opcode;
+/// P12-B: encode() 矩阵单测基础设施. 只在 `cargo test` 下编译.
+#[cfg(test)]
+mod opcode_encode_matrix;
 mod parallel;
+/// P10: x86-64 指令解码器 → GAS AT&T 文本.
+/// 原生发射路径在 -S 渲染时用它把字节反推为文本 (等价于之前的
+/// `render_one`, P10 起从 asm/ 移出, 不再是内联汇编专属).
+pub(crate) mod render_one;
+/// REX 位序穷举门禁（编字节 → 自家解码器读回 → 比对意图寄存器名）
+#[cfg(test)]
+mod rex_matrix;
 mod special;
 
 // ============================================================================
@@ -38,9 +58,9 @@ mod special;
 // All production exports flow through this section.
 // ============================================================================
 pub use self::codegen::{
-    AbiClass, AggDst, ArgLoc, Codegen, CustomSecRel, DeferredPushsectionFixup, FuncAsmLayout,
-    FuncEmitChunk, GlobalVar, JumpKind, ParallelEmitCtx, ParallelGlobalSnap, PendingCodeRel,
-    PendingJump, VaListAddress,
+    AbiClass, AggDst, ArgLoc, Codegen, CustomSecRel, DebugVarLoc, DeferredPushsectionFixup,
+    FuncAsmLayout, FuncEmitChunk, GlobalVar, JumpKind, ParallelEmitCtx, ParallelGlobalSnap,
+    PendingCodeRel, PendingJump, SymbolFacts, VaListAddress,
 };
 
 // ============================================================================

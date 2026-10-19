@@ -21,8 +21,8 @@ git push origin main
 **push/PR 自动跑**:
 - `dcc-e2e`: ~1–2 分钟
   - `cargo test --release`（单元 + integration + errors snapshot）
-  - hello/arith/control/call 等 example 编译运行
-  - `examples/advanced/bad_syntax.c` 错误诊断断言（`error[E0006]` + `hint:`）
+  - hello/arith/control/call 等 smoke 用例编译运行
+  - `tests/fixtures/smoke/bad_syntax.c` 错误诊断断言（`error[E0006]` + `hint:`）
 
 **仅手动触发**（不自动跑，节省 Actions 额度）:
 - `kernel-benchmark`: 约 15–20 分钟, 编 Linux 内核 (Actions → kernel-benchmark → Run workflow)
@@ -66,35 +66,59 @@ bash scripts/update_error_snapshots.sh
 
 DCC 的测试按**门禁强度**分四层。本节只做导航与概览；
 **每个 Tier 的权威命令清单只有一处**：
-[`docs/tests_quality_system_plan.md`](./tests_quality_system_plan.md) §9「门禁与命令（权威 Tier 表）」。
-本节**有意不复制完整清单**，避免出现第二套真源后与方案漂移。
+[`tests/README.md`](../tests/README.md) §1.1「Tier 0 命令清单」。
+本节**有意不复制完整清单**，避免出现第二套真源后漂移。
 
 ```text
 Tier 0  PR 必绿（本地等价：make test）
-        cargo build --tests / cargo test --release（全部 6 个顶层 target）
+        cargo build --tests / cargo test --release（全部 8 个顶层 target）
         + scripts/check_fixtures.sh（fixture 引用完整性，硬失败无开关）
         + scripts/check_fixtures_selftest.sh（对上述门禁本身做反向注入的元门禁）
 
 Tier 1  Linux CI（.github/workflows）
-        e2e.yml / gcc-dg.yml / torture.yml / check_feature_matrix.yml
-        └─ check_fixtures 落在 e2e.yml 的 "Unit + integration tests" job（独立 step，不带 continue-on-error）
+        ci.yml / gcc-dg.yml / torture.yml
+        └─ ci.yml = build 一次 → test / reproducibility / e2e / parity / matrix 五个
+           job 并行 needs: build。原先 e2e.yml / check_asm_text_parity.yml /
+           check_feature_matrix.yml 各编一遍 release（同一 push 编 3 遍），已合并；
+           下游四个 job 下载 dcc-bin artifact，连 Rust 工具链都不装。
+        └─ check_fixtures 落在 ci.yml 的 "Unit + integration tests" job（独立 step，不带 continue-on-error）
+        └─ 故意**不加** paths-ignore：被 path filtering 跳过的 workflow，其 check 会
+           停在 Pending，而 required status check 因此会把 docs-only PR 永远挡死；
+           何况矩阵门禁的输入之一就是 docs/backend_feature_matrix.md，过滤 docs
+           等于让只改这个 .md 的 PR 跳过唯一能验证它的检查（假绿）。
+        └─ ⚠ 合并改了 check 名（三个 workflow → 一个 dcc-ci 的六个 job），
+           branch protection 的 required status checks 必须同步改指新 job 名。
 
 Tier 2  内核 / 性能
         scripts/kernel_full_check.sh、QEMU 启动矩阵、kernel-bench.yml（手动触发）
 
 Tier 3  可选深测
-        libiberty / GCC 源树（`--features gcc_src`）、STRICT_FULL_BUILD=1
+        libiberty / GCC 源树（需设 `GCC_SRC` 环境变量）、STRICT_FULL_BUILD=1
 ```
 
 | Tier | 何时必须跑 | 是否挡合并 | 触发入口 |
 |------|------------|------------|----------|
 | Tier 0 | 每个 PR / 提交前 | **挡**（任一条红即不可合并） | `make test`（= §9 四条逐字对应：`cargo build --tests` → `cargo test --release` → `scripts/check_fixtures.sh` → 元门禁 `scripts/check_fixtures_selftest.sh`）；`make test-all` = Tier 0 全量 + `scripts/test_all.sh`（examples 端到端冒烟） |
-| Tier 1 | push / PR 自动跑（外部套件按需手动） | `e2e.yml`、`check_feature_matrix.yml` 挡；`gcc-dg.yml`、`torture.yml` 是 `workflow_dispatch` 手动作业（不挡单个 PR） | `.github/workflows/e2e.yml`、`check_feature_matrix.yml`（push/PR）＋ `gcc-dg.yml`、`torture.yml`（手动） |
+| Tier 1 | push / PR 自动跑（外部套件按需手动） | `ci.yml` 挡（build / test / reproducibility / e2e / parity / matrix 六个 job 全为 required）；`gcc-dg.yml`、`torture.yml` 是 `workflow_dispatch` 手动作业（不挡单个 PR） | `.github/workflows/ci.yml`（push/PR）＋ `gcc-dg.yml`、`torture.yml`（手动） |
 | Tier 2 | 需要内核级回归时（手动/定时） | 不挡单个 PR | `scripts/kernel_full_check.sh`、`kernel-bench.yml` |
-| Tier 3 | 深测/取证 | 不挡 | `--features gcc_src`、`STRICT_FULL_BUILD=1` |
+| Tier 3 | 深测/取证 | 不挡 | `GCC_SRC=~/gcc-src cargo test`、`STRICT_FULL_BUILD=1` |
 
-两条补充规则：
+四条补充规则：
 
-- **优先级**：Tier 2 的内核红灯（`docs/next_steps.md` 记为 P0）优先于测试体系自身的整改，不得被 Tier 0 的改造挤占。
+- **优先级**：Tier 2 的内核红灯优先于测试体系自身的整改，不得被 Tier 0 的改造挤占。
 - **元门禁**：Tier 0 里 `check_fixtures_selftest.sh` 的作用是证明 `check_fixtures.sh` **真的会红**（反向注入 5 类违规，逐条 exit 1）；
-  它自身失败同样视为主门禁失败。具体注入用例与期望标签见方案 §8.3。
+  它自身失败同样视为主门禁失败。具体注入用例与期望标签见
+  [`tests/README.md`](../tests/README.md) §7 与该脚本头部注释。
+- **fail-fast 会遮住其余 target**：`make test` 第一条红即早退，所以「只要 lib 里有一条已知红」
+  时它给出的是**单个 target 的读数**（integration / cpp_abi / disasm_snapshot 等根本没跑）。
+  要看跨全部 target 的总量得直接 `bash scripts/cargo_test_summary.sh --no-fail-fast`
+  （汇总器退出码仍透传 cargo 的，不判绿，因此这条不会把红项洗成绿）。本轮 M1 的完整读数就是这么取的。
+- **`make test-all` 的覆盖面大于本表所列，且其中五条根本不在 CI 里**：除 Tier 0 四条与
+  `scripts/test_all.sh` 冒烟外，它还会跑 `check_opt_equivalence.sh`、`check_rex_hygiene.sh`、
+  `check_pipe_structure.sh`、`check_disasm_coverage.sh`（`LEVELS="0 2" CEILING=0`）与
+  `arm_mips_golden_baseline.sh verify`。这五条在任何 `.github/workflows/*.yml` 里都没有调用点
+  （`ci.yml` 只跑 `cargo test --release`、`check_reproducible_output.sh determinism` 与 e2e /
+  parity / matrix 那几件），所以**「CI 绿」不构成对它们的任何保证**：改了 codegen 或交叉后端必须
+  在本机跑 `make test-all`。判据本身的口径写在各脚本头注释与 `Makefile` 对应 target 上方 ——
+  例如 disasm-cov 的 `CEILING` 必须给显式数字（不设就等于本次实测值，判据永不红），
+  golden-cross 的 `verify` 模式明确禁止在 CI 里悄悄重写基线。

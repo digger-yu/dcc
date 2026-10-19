@@ -6,6 +6,8 @@
 
 use crate::ast::*;
 use crate::codegen::shared::elf as shared_elf;
+use crate::codegen::x86_64::abi::layout::LayoutMap;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::{AbiClass, Codegen};
 use std::collections::HashMap;
 
@@ -63,26 +65,100 @@ impl Codegen {
             self.compile_func(f, prog);
         }
     }
+    /// 汇总全程序里「地址被取走」的对象根名，一个 Codegen 实例只算一次。
+    ///
+    /// 为什么是程序级而不是当前函数级：file-scope 的 `register asm` 变量可以在
+    /// **任何**一个函数里被取址，只看本函数体会漏。判据本身复用
+    /// `ast_gvn::addr_escaped_names`，后端不再自己爬一遍 AST —— 两套逸出判据里弱的
+    /// 那一套会决定产物正确性。集合按名字索引，所以同名变量在别处被取址会一并
+    /// 取消绑定（偏保守：只丢绑定，不丢正确性）。
+    fn collect_addr_escaped(&mut self, prog: &Program) {
+        if self.addr_escaped_done {
+            return;
+        }
+        self.addr_escaped_done = true;
+        // 只递一个入口：嵌套函数体由判据本身递归（`ast_gvn::walk_addr_of` 的
+        // `Decl::Func` 臂）。后端再手写一份递归就是第二套逸出判据，
+        // 而两套里弱的那一套会决定产物（§11.13 的 N8）。
+        for d in &prog.decls {
+            let crate::ast::Decl::Func(f) = d else {
+                continue;
+            };
+            let Some(b) = &f.body else {
+                continue;
+            };
+            self.addr_escaped
+                .extend(crate::ast_gvn::addr_escaped_names(b));
+        }
+    }
+
+    /// 该名字是否允许绑定到物理寄存器（地址逸出者不允许）。声明处的两条路径共用。
+    pub(crate) fn register_binding_allowed(&self, name: &str) -> bool {
+        !self.addr_escaped.contains(name)
+    }
+
     pub fn compile_func(&mut self, f: &FuncDecl, prog: &Program) {
         let arg_regs: [u8; 6] = [7, 6, 2, 1, 8, 9];
         self.var_map.clear();
+        // 段地址槽登记表是逐函数状态：不清就会把上一个函数的 `t = &gv` 广播到
+        // 下一个函数的同名槽位（误发前缀 = 访存到错误的段）。
+        self.local_addr_seg.clear();
         self.var_map_total_slots = 0;
         self.vla_offsets.clear();
         // VM 类型尺寸绑定槽是每函数帧内状态 (槽偏移在各函数独立
         // 分配), 跨函数残留会导致 sizeof 读到别的函数帧的槽
         // (20040423-1: 匿名 struct 的空 tag 在 main/sub1 同 key)
         self.vm_struct_size_slots.clear();
-        self.reg_bindings.clear();
-        self.reg_bindings.extend(self.global_reg_bindings.clone());
+        self.homes.clear();
+        // file-scope 绑定也要过同一道逸出判据：地址被取走的对象必须留在内存里。
+        self.collect_addr_escaped(prog);
+        for (n, b) in self.global_homes.clone() {
+            if !self.register_binding_allowed(&n) {
+                continue;
+            }
+            self.homes.insert(n, b);
+        }
+        // 绑定表定稿了，把钉住集合重投影一遍。**为什么现在就要做**：`naked` 分支在
+        // 下面的 `reset_reg_tracker()` 之前就 `return`，而旧代码的 `owned_gp` 是当时现查
+        // `reg_bindings` 算的；如果 `pinned` 等到 reset 才清，naked 函数里的内联 asm
+        // 就会拿上一个函数的绑定当本函数家的名单（多排除会换发号，少排除会盖掉变量）。
+        // 只同步名单，不动位图 —— 位图在 naked 路径上旧代码就是保留残值的。
+        self.reg_bank.resync_pins(
+            self.homes
+                .values()
+                .filter_map(|(l, _)| l.reg())
+                .map(|r| r.n),
+        );
         self.cleanup_vars.clear();
         self.sret_watermark = 0;
         self.sret_region_base = 0;
+        // 帧解算表也是**逐函数**状态：`frame_size` 要等本函数的 `LayoutMap::resolve` 才算出来，
+        // 在那之前 `check_frame_budget` 必须处于「尚未知帧底」而不检查的状态（`unresolved()`
+        // 的 frame_size = 0，正是那个状态）。不复位就是拿**上一个函数**的帧底来量本函数
+        // 规划期的分配：实测 `long_double_abi.cpp` 的 `main`（帧 1000B 左右）在规划期登记
+        // `<agg_member_tmp>` 时，被上一个函数的 976B 帧判成 `E1128` 越界 —— 一条假硬错误。
+        self.frame_layout = crate::codegen::x86_64::abi::layout::LayoutMap::unresolved();
+        // 晚分配账面也是逐函数的（§11.23 步 2/3）。
+        self.late_slot_budget = 0;
+        self.late_slot_used = 0;
+        self.late_var_cursor = 0;
+        self.frame_planned = false;
+        // 持有记录不得活过一个函数：不准则本函数开头的任何一次 `eval_held()` 会拿到
+        // 上一个函数留下的号（那时代码里那个寄存器早已不是那个值）。
+        self.eval_holding = None;
+        // 前置二/三的两个函数级事实同样不得活过一个函数：覆盖表泄漏会把下一个函数的
+        // 变量钉在错误的内存位置上；保存槽表则是本帧坐标，跳帧用它们是直接错值。
+        self.home_overrides.clear();
+        self.ext_home_saves.clear();
         self.vla_total_size = 0;
         // 静态扫描函数体是否含 VLA 声明 (决定跳转前是否恢复动态栈基)
         self.cur_func_has_vla = f
             .body
             .as_ref()
             .is_some_and(|b| Self::block_contains_vla(&b.items));
+        // naked 形态必须在下面那个早返**之前**就定下来：内联 asm 的保存/恢复守护
+        // （P12 Phase 5.2a）不得往用户的裸汇编里插 push/pop。
+        self.cur_func_is_naked = f.is_naked;
         self.current_sret_offset = None;
         // 记录当前函数名 (用于嵌套函数重命名作用域)
         self.current_func_name = f.name.name.clone();
@@ -129,21 +205,21 @@ impl Codegen {
         let func_align = f.alignment.unwrap_or(1).max(min_align).max(1);
         self.text_align = self.text_align.max(func_align as u64);
         while !self.code.len().is_multiple_of(func_align) {
-            self.code.push(0x90);
+            self.emit_insn(&Insn::nop());
         }
         let func_start = if let Some((n, m)) = self.patchable_function_entry {
             let prefix_len = m.min(n);
             let suffix_len = n.saturating_sub(prefix_len);
             self.text_align = self.text_align.max(n.max(1) as u64);
             for _ in 0..prefix_len {
-                self.code.push(0x90);
+                self.emit_insn(&Insn::nop());
             }
             let func_start = self.pos();
             // 使用 asm label 覆盖符号名 (如果有)
             let sym_name = self.resolve_asm_label(&f.name.name).to_string();
             self.label(&sym_name);
             for _ in 0..suffix_len {
-                self.code.push(0x90);
+                self.emit_insn(&Insn::nop());
             }
             func_start
         } else {
@@ -173,11 +249,35 @@ impl Codegen {
             }
         }
         if self.target.frame_pointer {
-            self.emit(&[0x55]); // push rbp
+            self.emit_insn(
+                &Insn::stack_op_reg(crate::codegen::x86_64::opcode::StackOp::Push, 5)
+                    .with_gas("push %rbp".to_string()),
+            );
         }
-        self.emit(&[0x41, 0x55, 0x49, 0x89, 0xe5]);
+        // 序言固定序列: push %r13; mov %rsp, %r13. 拆成两条 Insn 以便 -S 渲染各自的 gas 行.
+        // 单条 5 字节发射会被 disasm 拆成两行 gas 文本, 渲染器无 gas_text 时只能 fallback.
+        self.emit_insn(
+            &Insn::stack_op_reg(crate::codegen::x86_64::opcode::StackOp::Push, 13)
+                .with_gas("push %r13".to_string()),
+        );
+        self.emit_insn(
+            &Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 13, 4)
+                .with_gas("mov %rsp, %r13".to_string()),
+        );
         if self.target.frame_pointer {
-            self.emit(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            self.emit_insn(
+                &Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 5, 4)
+                    .with_gas("mov %rsp, %rbp".to_string()),
+            );
+            // frame-pointer 模式下序言推了**两个**寄存器（rbp 与 r13），而入口时
+            // rsp ≡ 8 (mod 16)，两次 8 字节之后仍就是 8 —— 本端的不变式是「体内每个 call
+            // 点 rsp ≡ 0 (mod 16)」（`emit/stmt.rs` 里 pr44575 就是它的代价）。实测
+            // `-fno-omit-frame-pointer` 下调用 printf("%.1f") 直接 SIGSEGV(139)，
+            // 而 gcc 同一源正常。这里多下推 8 字节把它对齐；尾声用 `mov %rsp, %r13`
+            // 复位栈指针，所以这 8 字节不需要（也不应该）手写回去。
+            // 它必须在 `cur_prologue_end` 之前发出：FDE 的 CFA 规则从那个偏移之后才生效，
+            // 落在规则之外的 prologue 差异展开器就看不到了。
+            self.emit_insn(&Insn::sub_rsp_imm(8).with_gas("sub $8, %rsp".to_string()));
         }
         // C++ 零成本异常: 序言到此结束 —— FDE 的 CFA 规则必须从这一偏移之后
         // 才生效 (之前 rsp 还在变动, CFA 沿用 CIE 的 `rsp + 8`)。
@@ -186,7 +286,15 @@ impl Codegen {
         self.max_expr_depth = 0;
         self.temp_slots = 0;
         self.bf_rmw_depth = 0;
+        // 序章结束时 rsp 已恢复 16 对齐 (push r13 [+ rbp] [+ 补推 8] 之后,
+        // 帧 sub 的字节数也是 16 的倍数)。`stack_shift` 从这一刻起计量
+        // 「相对 16 对齐基线的偏移」—— 序章里那些 push 不再计入, 否则
+        // 每个调用点都会凭空多算 8 (见 call.rs 的 misalign 补偿)。
+        self.stack_shift = 0;
         self.reset_reg_tracker();
+        // 逃逸用的 `asm goto` clobber 掉的池号不得再当临时值发出（必须在任何发射**之前**
+        // 定完，H1：第一个表达式就可能把值放进那个号）。与分配器读同一个判据。
+        self.ban_escaping_asm_regs(f.body.as_ref());
         // 本函数序言/尾声补丁点在 sites 中的起始下标 (与嵌套函数隔离)
         let callee_sites_base = self.callee_save_patch_sites.len();
         if let Some(body) = &f.body {
@@ -217,6 +325,11 @@ impl Codegen {
         // 一维 VLA 形参被丢弃的最外层维度表达式 (Param::vla_dim):
         // 仅需在入口求值副作用, 不影响类型语义 (C11 6.9.1p10)
         let mut param_dim_effects: Vec<Expr> = Vec::new();
+        // spill band 的尺寸（P12 Phase 5.1.b）：由 `pre_register_vars` 在同一个逐声明循环里
+        // 从**已交付的家**（`VarDecl::home == Spill(slot)`）数出来，而不是另开一份分配或扫描。
+        // 今天分配器还不产出 Spill 家 ⇒ 两个分支都是 0 ⇒ 帧与今天逐字节相同（设计 §11.4 的
+        // 「band 是解算输入，不是事后发明」在这里兑现）。
+        let mut spill_slots: i64 = 0;
         if f.name.name != "main" || self.relocatable {
             // 先预注册函数体中的局部变量 (使参数偏移自然在局部变量下方).
             // 使用 var_map_total_slots 累加器替代 O(n) 遍历.
@@ -229,22 +342,16 @@ impl Codegen {
                     &self.static_local_map,
                     &f.name.name,
                     &mut self.var_map_total_slots,
+                    &mut spill_slots,
                 );
             }
             // 预计算已注册局部变量的总大小, 用于参数偏移计算.
             // limits-fndefn.c 有 100,000 个参数, 每次重新遍历 var_map
             // 会导致 O(n²) 超时. 使用累加值避免重复扫描.
-            let var_contribution = |ty: &Type| -> i64 {
-                match ty {
-                    t if Self::type_has_vla(t) => t.size() as i64 + 16,
-                    Type::Ptr(q)
-                        if matches!(&q.base, Type::Array(_, crate::ast::ArraySize::Var(_))) =>
-                    {
-                        16
-                    },
-                    t => (t.size().div_ceil(8) * 8) as i64,
-                }
-            };
+            // 统一口径: 直接复用 var_alloc_slots (分配侧的真源),
+            // 避免两处对同类类型给出不同字节数 (如 Ptr-to-VLA
+            // 曾给出 16 vs 8, 导致参数偏移整体漂移 8B).
+            let var_contribution = |ty: &Type| -> i64 { Self::var_alloc_slots(ty) * 8 };
             let mut param_used_total: i64 = self
                 .var_map
                 .values()
@@ -330,7 +437,7 @@ impl Codegen {
                     let aligned = (stack_arg_off + 15) & !15;
                     stack_arg_off = aligned + 32;
                     if let Some(nm) = nm_opt {
-                        let hdr = 48i64 + temp_slots as i64 * 8;
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64);
                         // 32 字节 (real@off, imag@off+16) 在帧槽中占 4 个
                         // 8 字节槽。局部槽公式与标量 LD (16B→-(SIZE-8)=-8)
                         // 及通用聚合 base=-(u+hdr)-(chunks-1)*8 一致:
@@ -354,7 +461,7 @@ impl Codegen {
                     // SysV ABI: 聚合参数可以部分通过寄存器、部分通过栈传递。
                     // 例如 _Complex double 在只有 1 个 XMM 可用时，实部用寄存器，
                     // 虚部通过栈传递。必须逐个 chunk 处理，不能整体判断。
-                    let hdr = 48i64 + temp_slots as i64 * 8;
+                    let hdr = LayoutMap::hdr_of(temp_slots as i64);
                     let base_off = -(used_before + hdr) - (chunks as i64 - 1) * 8;
                     if let Some(nm) = nm_opt {
                         self.var_map
@@ -479,7 +586,7 @@ impl Codegen {
                     let aligned = (stack_arg_off + 15) & !15;
                     stack_arg_off = aligned + 16;
                     if let Some(nm) = nm_opt {
-                        let hdr = 48i64 + temp_slots as i64 * 8;
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64);
                         let off = -(used_before + hdr) - 8;
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         // 不走逐字 8+8 搬运：改由 ld_param_stores 在入口降级。
@@ -492,7 +599,7 @@ impl Codegen {
                         let saved_fp = fp_idx;
                         fp_idx += 1;
                         if let Some(nm) = nm_opt {
-                            let hdr = 48i64 + temp_slots as i64 * 8;
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64);
                             let off = -(used_before + hdr);
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             xmm_param_stores.push((saved_fp as u8, off, p.ty.clone(), false));
@@ -502,7 +609,7 @@ impl Codegen {
                         let my_stack_off = stack_arg_off;
                         stack_arg_off += 8;
                         if let Some(nm) = nm_opt {
-                            let hdr = 48i64 + temp_slots as i64 * 8;
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64);
                             let off = -(used_before + hdr);
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             stack_param_stores.push((my_stack_off, off));
@@ -515,7 +622,7 @@ impl Codegen {
                     param_used_total += 8;
                     gp_idx += 1;
                     if let Some(nm) = nm_opt {
-                        let hdr = 48i64 + temp_slots as i64 * 8;
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64);
                         let off = -(used_before + hdr);
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         param_stores.push((reg, off));
@@ -527,7 +634,7 @@ impl Codegen {
                     let my_stack_off = stack_arg_off;
                     stack_arg_off += 8;
                     if let Some(nm) = nm_opt {
-                        let hdr = 48i64 + temp_slots as i64 * 8;
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64);
                         let off = -(used_before + hdr);
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         stack_param_stores.push((my_stack_off, off));
@@ -546,12 +653,29 @@ impl Codegen {
             let param_slots = param_used_total / 8;
             self.var_map_total_slots = self.var_map_total_slots.saturating_add(param_slots);
             // 与上面同一根因、同一条轴: 复合字面量 / VM 尺寸元信息等只在代码生成
-            // 时才 `register_var` 的对象也走变量区, 需在定 `sret_region_base` 前预扣。
-            self.reserve_late_var_slots(f.body.as_ref());
-            // frame_size = 变量实际字节 + 16(保存寄存器) + temp_slots*8
-            // 包含 padding 条目, 每个占 8 字节. 使用累加器替代 O(n) 遍历.
+            // 时才 `register_var` 的对象现在有自己的一条带（§11.23 步 3），它的尺寸就是
+            // 本函数在这里定下的 `late_slot_budget`，没有再挤变量区。
+            self.plan_late_slot_budget(f.body.as_ref(), &f.params);
+            // 帧布局**解算**（P12 Phase 2）：以前这里是一段现场求和，现在只保留
+            // 输入；所有带边界由 `abi::layout::LayoutMap::resolve` 一次算完。
+            // 求和项与求和顺序与搬迁前字面一致（`var_bytes + hdr + sret_need +
+            // sc_slot + cx_band + va_slots + vec_reserve + bf_rmw_reserve +
+            // tramp_reserve + stack_reserve`，再 16 对齐）。
             let var_bytes: i64 = self.var_map_total_slots.saturating_mul(8);
             let sc_slot: i64 = if f.is_nested { 8 } else { 0 }; // 嵌套函数需要静态链槽位
+                                                                // P3 (honest reservation): 有多少直接嵌套函数就需要多少个 32B trampoline。
+                                                                // 之前固定 256B 意味着无嵌套函数每帧白开 256B；现在从「全函数统一」
+                                                                // 变成「按 body.items 里直接嵌套函数个数 × 32B」。
+            let mut p3_nested_count: i64 = 0;
+            if let Some(body) = &f.body {
+                let mut collected: Vec<crate::ast::FuncDecl> = Vec::new();
+                Self::collect_direct_nested_funcs(&body.items, &mut collected);
+                p3_nested_count = collected.len() as i64;
+            }
+            let tramp_reserve_honest: i64 = p3_nested_count.saturating_mul(32);
+            // bf_rmw: 无静态扫描时沿用固定 64B (P3 之后会接入位域深度扫描)。
+            let bf_rmw_reserve_honest: i64 = crate::codegen::x86_64::abi::layout::BF_RMW_RESERVE;
+            let vec_reserve_honest: i64 = crate::codegen::x86_64::abi::layout::VEC_RESERVE;
             let va_slots: i64 = if f.is_variadic {
                 if self.target.sse {
                     48 + 128
@@ -561,66 +685,68 @@ impl Codegen {
             } else {
                 0
             };
-            // 向量临时槽区: 预留 512 字节 (32 个 16B 槽), 位于 va save/静态链上方,
-            // 避免 vector_temp_base 与变量区重叠。嵌套向量 binop 每层
-            // 需要更深的操作数槽 (XMM 路径每层 2 槽), 128 字节只够
-            // 3 层嵌套, 深链式表达式会溢出到变量区 (pr23135)
-            let vec_reserve: i64 = 512;
-            // 帧底复数/16B 聚合 rvalue 物化带 (见 `CX_FRAME_BAND`)。本函数其余
-            // 帧底偏移一律从带**之上**起算, 使 `-frame_size+8` 的复数内存对既不
-            // 落在变参 GP 保存槽里, 也不与向量临时槽 0 重叠。
-            let cx_band = Self::CX_FRAME_BAND;
-            // 位域 RMW 临时槽: 预留 32 字节 (2 级嵌套, 每级 16 字节)
-            let bf_rmw_reserve: i64 = 32;
-            // 嵌套函数 trampoline 空间: 预留 256 字节 (最多 8 个 trampoline, 每个 32 字节)
-            // 实际 trampoline 代码在代码生成阶段按需写入栈帧
-            let tramp_reserve: i64 = 256;
-            // 帧头: 16 (saved r13 + ret addr) + 32 (callee-saved) + temp_slots*8
-            let hdr: i64 = 48 + temp_slots as i64 * 8;
-            let raw: i64 = var_bytes
-                .saturating_add(hdr)
-                .saturating_add(sret_need)
-                .saturating_add(sc_slot)
-                .saturating_add(cx_band)
-                .saturating_add(va_slots)
-                .saturating_add(vec_reserve)
-                .saturating_add(bf_rmw_reserve)
-                .saturating_add(tramp_reserve)
-                .saturating_add(self.stack_reserve_bytes());
-            self.frame_size = (raw + 15) & !15; // 16 字节对齐
-                                                // sret/物化槽区顶界: 紧邻变量区底 (变量区占 -(hdr+var_bytes))。
-            self.sret_region_base = -(hdr + var_bytes);
-            // vec 区下移 sret 槽深度, 使槽区夹在变量区与 vec 区之间。
-            // 帧底先留出复数物化带 (cx_band), 变参 save area 紧随其后。
-            self.vec_temp_off = -self.frame_size + cx_band + va_slots + sc_slot + 8;
-            if self.frame_size > 0 {
-                if self.target.stack_clash_protection && self.frame_size > 4096 {
-                    self.emit_stack_clash_probes(self.frame_size);
+            // spill band：尺寸来自上面那个逐声明循环（`spill_slots`）。Phase 5.1 今天
+            // 分配器不产出 Spill 家 ⇒ 它仍是 0，但band 已经是布局解算的**输入**，所以
+            // 打开溢出时不会再长出第七个推算者。
+            let layout = crate::codegen::x86_64::abi::layout::LayoutMap::resolve(
+                &crate::codegen::x86_64::abi::layout::FramePlan {
+                    temp_slots: temp_slots as i64,
+                    var_bytes,
+                    // 晚分配带（§11.23 步 3）：尺寸就是规划期那份可枚举预算。
+                    // 带为 0 的函数（一个发射期对象也没有）仍与今天逐字节相同。
+                    late_slots: self.late_slot_budget,
+                    sret_need,
+                    va_slots,
+                    static_chain_slot: sc_slot,
+                    bf_rmw_reserve: bf_rmw_reserve_honest,
+                    vec_reserve: vec_reserve_honest,
+                    tramp_reserve: tramp_reserve_honest,
+                    stack_reserve: self.stack_reserve_bytes(),
+                    spill_slots,
+                },
+            );
+            self.frame_layout = layout;
+            // sret/物化槽区顶界：紧邻变量区底（变量区占 -(hdr+var_bytes)）。
+            // 这一条**生成期会变**（`register_var` 会把它跟变量区一起往下压），
+            // 所以它留在 Codegen 当游标；而 `frame_size` / `vec_temp_off` 解算后不再变，
+            // 镜像字段已删，花费者一律直读 `LayoutMap`（帧的坐标从此只有一份）。
+            self.sret_region_base = layout.sret_region_base;
+            if self.frame_layout.frame_size > 0 {
+                if self.target.stack_clash_protection && self.frame_layout.frame_size > 4096 {
+                    self.emit_stack_clash_probes(self.frame_layout.frame_size);
                 } else {
-                    self.emit_sub_rsp(self.frame_size);
+                    self.emit_sub_rsp(self.frame_layout.frame_size);
                 }
             }
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
-                && self.frame_size > 0
-                && self.frame_size <= 16 * 1024 * 1024
+                && self.frame_layout.frame_size > 0
+                && self.frame_layout.frame_size <= 16 * 1024 * 1024
             {
-                self.emit_zero_init_frame(self.frame_size);
+                self.emit_zero_init_frame(self.frame_layout.frame_size);
             }
             // Stack canary: 在帧顶部 (r13-8) 存储金丝雀值
-            if self.target.stack_protector && self.frame_size >= 8 {
+            if self.target.stack_protector && self.frame_layout.canary_fits() {
                 // mov rax, seg:[0x28]  → 加载 canary
                 // seg = fs (0x64) or gs (0x65) based on guard register
                 let seg_prefix = match self.target.stack_protector_guard_reg {
                     crate::cli::StackGuardReg::Gs => 0x65u8,
                     _ => 0x64u8, // Fs is default
                 };
-                self.emit(&[seg_prefix, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00]);
+                self.emit_insn(&Insn::raw_bytes(&[
+                    seg_prefix, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+                ]));
                 // mov [r13 - 8], rax  → 存储在帧顶部
-                self.emit(&[0x49, 0x89, 0x85, 0xf8, 0xff, 0xff, 0xff]);
+                self.emit_insn(&Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    13,
+                    -8,
+                ));
             }
             // KASAN 栈红区: 毒化整个帧, 然后解除变量区域的毒化
-            if self.kasan && self.frame_size > 0 {
+            if self.kasan && self.frame_layout.frame_size > 0 {
                 self.emit_kasan_stack_poison_all();
                 self.emit_kasan_stack_unpoison_vars();
             }
@@ -632,16 +758,55 @@ impl Codegen {
             // 未使用的寄存器指令由 patch_callee_saves 改写为 nop.
             // mov [r13 - 16], rbx  (REX.WB: r13 needs REX.B)
             self.callee_save_patch_sites.push((self.pos(), 0x01));
-            self.emit(&[0x49, 0x89, 0x5d, 0xf0]);
+            self.emit_insn(
+                &Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    3,
+                    13,
+                    -16,
+                )
+                .with_gas("mov %rbx, -16(%r13)".to_string()),
+            );
             // mov [r13 - 24], r12  (REX.WRB: r12 needs REX.R, r13 needs REX.B)
             self.callee_save_patch_sites.push((self.pos(), 0x02));
-            self.emit(&[0x4d, 0x89, 0x65, 0xe8]);
+            self.emit_insn(
+                &Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    12,
+                    13,
+                    -24,
+                )
+                .with_gas("mov %r12, -24(%r13)".to_string()),
+            );
             // mov [r13 - 32], r14  (REX.WRB: r14 needs REX.R, r13 needs REX.B)
             self.callee_save_patch_sites.push((self.pos(), 0x04));
-            self.emit(&[0x4d, 0x89, 0x75, 0xe0]);
-            // mov [r13 - 40], r15  (REX.WRB: r15 needs REX.R+REX.B, r13 needs REX.B)
+            self.emit_insn(
+                &Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    14,
+                    13,
+                    -32,
+                )
+                .with_gas("mov %r14, -32(%r13)".to_string()),
+            );
+            // mov [r13 - 40], r15  (REX.WRB: r15 需要 REX.R, r13 需要 REX.B)
+            // 这里的 modrm 是 `mod=01 rm=101`（r13+disp8），**没有 SIB**，所以 REX.X
+            // 是多余的：旧代码发 0x4F = W|R|X|B，产物里被 objdump 老实标成
+            // `rex.WRXB mov %r15,-0x28(%r13)`。X 只在有 SIB 时表达 index 扩展。
             self.callee_save_patch_sites.push((self.pos(), 0x08));
-            self.emit(&[0x4f, 0x89, 0x7d, 0xd8]);
+            self.emit_insn(
+                &Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    15,
+                    13,
+                    -40,
+                )
+                .with_gas("mov %r15, -40(%r13)".to_string()),
+            );
             // 变参 reg save area 放在 frame 底部 (紧贴 rsp 之后).
             // 帧布局 (自下而上):
             //   r13+0 saved r13 / r13+8 ret addr
@@ -655,7 +820,7 @@ impl Codegen {
             //       错误返回循环变量值. 而 save area 下方还要留出复数物化带,
             //       否则复数内存对会写坏 GP 槽 1 (保存的 rsi), 使后续
             //       `va_arg` 从 gp_offset=8 读回复数位模式。
-            self.variadic_reg_save_offset = -self.frame_size + cx_band;
+            self.variadic_reg_save_offset = self.frame_layout.variadic_reg_save_off;
             if f.is_variadic {
                 for (i, reg) in arg_regs.iter().enumerate() {
                     self.store_stack(*reg, self.variadic_reg_save_offset + i as i64 * 8);
@@ -674,7 +839,7 @@ impl Codegen {
             // 保存同一寄存器. 注意不能用 rdx: rdx 是第 3 个整型参数寄存器,
             // 嵌套函数有 ≥3 个整型参数时静态链会覆盖第 3 个参数.
             if f.is_nested {
-                self.static_chain_offset = self.variadic_reg_save_offset + va_slots;
+                self.static_chain_offset = self.frame_layout.static_chain_off;
                 // mov [r13 + static_chain_offset], r10
                 self.store_stack(10, self.static_chain_offset);
                 // 登记本帧链槽偏移: 后代嵌套函数多层上溯静态链时逐帧使用
@@ -695,25 +860,19 @@ impl Codegen {
                     // callee 必须先将 xmm 中的 double 转为 float 再存储.
                     if f.is_old_style {
                         // cvtsd2ss xmmN, xmmN: double → float
-                        let lo = xmm & 7;
-                        let mut rex = 0u8;
-                        if lo >= 8 {
-                            rex |= 0x01;
-                        } // REX.B
-                        if lo >= 8 {
-                            rex |= 0x04;
-                        } // REX.R
-                        if rex != 0 {
-                            self.emit(&[
-                                0xF2,
-                                rex | 0x40,
-                                0x0F,
-                                0x5A,
-                                0xC0 | ((lo & 7) << 3) | (lo & 7),
-                            ]);
-                        } else {
-                            self.emit(&[0xF2, 0x0F, 0x5A, 0xC0 | (lo << 3) | lo]);
+                        // 两个 ModRM 字段都是同一个号 ⇒ xmm>=8 必须同时置 REX.R 与 REX.B。
+                        // 旧写法先算 `let lo = xmm & 7` 再拿 `lo >= 8` 判扩张，而掩蔽后的
+                        // 值永远 <8，于是 xmm 落在 8..15 时两个字段都编成了低 8 号
+                        // （写的不是 %xmm8-15而是 %xmm0-7）。
+                        self.emit_insn(&Insn::raw_bytes(&[0xF2]));
+                        if xmm >= 8 {
+                            self.emit_insn(&Insn::raw_bytes(&[0x45])); // REX.R+B，同一个号既在 reg 又在 r/m
                         }
+                        self.emit_insn(&Insn::raw_bytes(&[
+                            0x0F,
+                            0x5A,
+                            0xC0 | ((xmm & 7) << 3) | (xmm & 7),
+                        ]));
                     }
                     self.store_xmm32_stack(xmm, off);
                 } else if wide128 || (ty.size() == 16 && matches!(ty, Type::Vector(_, _))) {
@@ -737,13 +896,9 @@ impl Codegen {
                 // 不写指数字节，配合槽高位清零会把值读成 0）。故改为槽→槽的
                 // `fldt`/`fstpt` 直拷，不再有任何精度损失。
                 let incoming = 16i64 + arg_off;
-                // fld tbyte [r13+incoming]  DB /5: mod=10|reg=5|rm=101 = 0xAD, REX.B=0x41
-                // （写成 0x85 会漏掉 reg 字段而变成 `fildl m32int`，静默读 4 字节整数）
-                self.emit(&[0x41, 0xDB, 0xAD]);
-                self.emit(&(incoming as i32).to_le_bytes());
-                // fstp tbyte [r13+off]      DB /7: mod=10 reg=7 rm=101 → 0xBD
-                self.emit(&[0x41, 0xDB, 0xBD]);
-                self.emit(&(off as i32).to_le_bytes());
+                // P11 Bucket AR: typed x87 fldt/fstpt via emit_x87_fld_at/fstp_at (base=r13).
+                self.emit_x87_fld_at(13, incoming as i32, &Type::LongDouble);
+                self.emit_x87_fstp_at(13, off as i32, &Type::LongDouble);
             }
             for (arg_off, off) in cld_param_stores {
                 // complex LD: 两个 16 字节栈槽, 逐分量 fldt/fstpt 直拷
@@ -751,10 +906,8 @@ impl Codegen {
                 for k in 0..2 {
                     let incoming = 16i64 + arg_off + k * 16;
                     let dst = off + k * 16;
-                    self.emit(&[0x41, 0xDB, 0xAD]);
-                    self.emit(&(incoming as i32).to_le_bytes());
-                    self.emit(&[0x41, 0xDB, 0xBD]);
-                    self.emit(&(dst as i32).to_le_bytes());
+                    self.emit_x87_fld_at(13, incoming as i32, &Type::LongDouble);
+                    self.emit_x87_fstp_at(13, dst as i32, &Type::LongDouble);
                 }
             }
             for (arg_off, off) in stack_param_stores {
@@ -769,7 +922,7 @@ impl Codegen {
             // A1: 保存 sret 指针 (rdi) 到帧底部专用槽, 供返回时写回聚合结果
             if has_sret {
                 // 位于变参保存区之上、向量临时区之下 (静态链同位置, 二者互斥)
-                let sret_off = -self.frame_size + cx_band + va_slots + sc_slot;
+                let sret_off = self.frame_layout.sret_ptr_off;
                 self.store_stack(7, sret_off);
                 self.current_sret_offset = Some(sret_off);
             }
@@ -783,54 +936,70 @@ impl Codegen {
                     &self.static_local_map,
                     &f.name.name,
                     &mut self.var_map_total_slots,
+                    &mut spill_slots,
                 );
             }
             // 包含 padding 条目, 每个占 8 字节. 使用累加器替代 O(n) 遍历.
-            self.reserve_late_var_slots(f.body.as_ref());
+            self.plan_late_slot_budget(f.body.as_ref(), &f.params);
             let var_bytes: i64 = self.var_map_total_slots.saturating_mul(8);
-            // 帧头: 16 (saved r13 + ret addr) + 32 (callee-saved) + temp_slots*8
-            let hdr: i64 = 48 + temp_slots as i64 * 8;
-            let tramp_reserve: i64 = 256; // 嵌套函数 trampoline 空间
-            let raw = var_bytes
-                .saturating_add(hdr)
-                .saturating_add(sret_need)
-                .saturating_add(Self::CX_FRAME_BAND) // 帧底复数 rvalue 物化带
-                .saturating_add(512) // 向量临时槽区 (嵌套 binop 操作数槽)
-                .saturating_add(tramp_reserve)
-                .saturating_add(self.stack_reserve_bytes());
-            self.frame_size = (raw + 15) & !15;
+            // 同一份布局解算（无参/`main` 分支）。该分支今天不**参与**变参 save area /
+            // 静态链 / 位域 RMW 三个预留（见 `abi/layout.rs` 文件头记的「不对称 1」），
+            // 于是这三个带在这里传 0：不对称从「两份公式」变成「可见的输入」，
+            // Phase 2 不改它（改了就是改产物）。
+            let layout = crate::codegen::x86_64::abi::layout::LayoutMap::resolve(
+                &crate::codegen::x86_64::abi::layout::FramePlan {
+                    temp_slots: temp_slots as i64,
+                    var_bytes,
+                    late_slots: self.late_slot_budget,
+                    sret_need,
+                    va_slots: 0,
+                    static_chain_slot: 0,
+                    bf_rmw_reserve: 0,
+                    vec_reserve: crate::codegen::x86_64::abi::layout::VEC_RESERVE,
+                    tramp_reserve: 0,
+                    stack_reserve: self.stack_reserve_bytes(),
+                    spill_slots,
+                },
+            );
+            self.frame_layout = layout;
             // sret/物化槽区顶界: 紧邻变量区底 (变量区占 -(hdr+var_bytes))。
-            self.sret_region_base = -(hdr + var_bytes);
-            // 向量临时区从复数物化带之上开始 (`-frame_size+8` 属于复数内存对)。
-            self.vec_temp_off = -self.frame_size + Self::CX_FRAME_BAND + 8;
-            if self.frame_size > 0 {
-                if self.target.stack_clash_protection && self.frame_size > 4096 {
-                    self.emit_stack_clash_probes(self.frame_size);
+            self.sret_region_base = layout.sret_region_base;
+            if self.frame_layout.frame_size > 0 {
+                if self.target.stack_clash_protection && self.frame_layout.frame_size > 4096 {
+                    self.emit_stack_clash_probes(self.frame_layout.frame_size);
                 } else {
-                    self.emit_sub_rsp(self.frame_size);
+                    self.emit_sub_rsp(self.frame_layout.frame_size);
                 }
             }
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
-                && self.frame_size > 0
-                && self.frame_size <= 16 * 1024 * 1024
+                && self.frame_layout.frame_size > 0
+                && self.frame_layout.frame_size <= 16 * 1024 * 1024
             {
-                self.emit_zero_init_frame(self.frame_size);
+                self.emit_zero_init_frame(self.frame_layout.frame_size);
             }
             // Stack canary: 在帧顶部 (r13-8) 存储金丝雀值
-            if self.target.stack_protector && self.frame_size >= 8 {
+            if self.target.stack_protector && self.frame_layout.canary_fits() {
                 // mov rax, seg:[0x28]  → 加载 canary
                 // seg = fs (0x64) or gs (0x65) based on guard register
                 let seg_prefix = match self.target.stack_protector_guard_reg {
                     crate::cli::StackGuardReg::Gs => 0x65u8,
                     _ => 0x64u8, // Fs is default
                 };
-                self.emit(&[seg_prefix, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00]);
+                self.emit_insn(&Insn::raw_bytes(&[
+                    seg_prefix, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,
+                ]));
                 // mov [r13 - 8], rax  → 存储在帧顶部
-                self.emit(&[0x49, 0x89, 0x85, 0xf8, 0xff, 0xff, 0xff]);
+                self.emit_insn(&Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    13,
+                    -8,
+                ));
             }
             // KASAN 栈红区: 毒化整个帧, 然后解除变量区域的毒化
-            if self.kasan && self.frame_size > 0 {
+            if self.kasan && self.frame_layout.frame_size > 0 {
                 self.emit_kasan_stack_poison_all();
                 self.emit_kasan_stack_unpoison_vars();
             }
@@ -843,40 +1012,24 @@ impl Codegen {
         // 一维 VLA 形参维度副作用求值 (声明顺序, 先于 stride 求值:
         // 多维参数的内层维度表达式可能依赖外层维度副作用后的值)
         for se in &param_dim_effects {
-            self.gen_expr(se, 0);
+            self.gen_expr(se, Self::EVAL_BASE);
         }
         for (pname, se, elem_sz) in &vla_param_dims {
             let off = self.var_offset(pname);
-            self.gen_expr(se, 0);
+            self.gen_expr(se, Self::EVAL_BASE);
             if *elem_sz != 1 {
                 self.imul_imm(0, *elem_sz as i128);
             }
             self.emit_store_rax_r13(off - 8);
         }
-        // 预收集嵌套函数并预注册重命名 (在编译函数体之前，这样调用点能使用正确的名称)
+        // 预收集嵌套函数（编译体之前需要它们的声明列表拿 trampoline 槽）。
+        // 唯一符号名已由 `compile_module` 的预扫描一次性定完（见
+        // `elf::prescan_nested_names`）：这里**只查不分配**。旧形状在本函数里递增
+        // 全局计数并改写三张表，并行下每个 worker 从同一份快照起号、回传又不存
+        // 这些表 ⇒ 并行与串行符号名不同且嵌套函数符号整个失踪（N1）。
         let mut nested_decls: Vec<FuncDecl> = Vec::new();
         if let Some(body) = &f.body {
             Self::collect_direct_nested_funcs(&body.items, &mut nested_decls);
-            let parent_name = f.name.name.clone();
-            for nf_decl in &nested_decls {
-                let orig_name = nf_decl.name.name.clone();
-                let unique_name =
-                    format!("{}_{}.{}", orig_name, parent_name, self.nested_func_rename_counter);
-                self.nested_func_rename_counter += 1;
-                // 使用作用域化的重命名: (父函数名, 原名) → 唯一名
-                self.nested_func_renames
-                    .entry(parent_name.clone())
-                    .or_default()
-                    .insert(orig_name.clone(), unique_name.clone());
-                // 记录定义父函数: 后代嵌套函数引用兄弟/祖先嵌套函数时,
-                // 沿此映射上溯静态链找到定义父帧
-                self.nested_func_parent
-                    .insert(unique_name.clone(), parent_name.clone());
-                // 更新 nested_funcs 映射
-                if let Some(upvars) = self.nested_funcs.remove(&orig_name) {
-                    self.nested_funcs.insert(unique_name, upvars);
-                }
-            }
         }
         // 嵌套函数 trampoline 预分配 + 运行时写入 (在重命名之后):
         // 为全部直接嵌套函数预分配 trampoline 槽 (不仅是被取地址者):
@@ -904,16 +1057,29 @@ impl Codegen {
         }
         let ends_ret = if let Some(body) = &f.body {
             for item in &body.items {
-                // Stmt 边界 save/restore 物化槽水位；Decl 变量槽已加入 var_map，全程保留
-                // (va_arg 分配的聚合临时槽属于 Stmt，需回收，变量定义槽无需回收)。
+                // 顶层声明的行号必须在这里记：本循环把 `BlockItem::Decl(Decl::Var)` 就地
+                // 展开（不经过 `gen_block_item`），而 `Stmt` 分支走 `gen_stmt` 自带行号。
+                // 缺了这一条，`int t = sink(0);` 这样的声明行在 `.debug_line` 里根本没有
+                // entry，gdb 的 `break file.c:那一行` 依旧绑不上。
+                if let BlockItem::Decl(Decl::Var(v)) = item {
+                    self.note_src_line(v.span.line);
+                }
+                // Stmt/Decl 边界 save/restore 物化槽水位; Decl 变量本身已加入 var_map,
+                // 全程保留; 但初始化表达式内部经 alloc_sret_slot / alloc_local
+                // 分配的 materialize 临时槽须在 item 结束后回收, 否则长 cld/ild
+                // 链会一路累加导致 sret_watermark 与静态扫描口径失配。
                 match item {
                     BlockItem::Stmt(s) => {
-                        // Stmt 单独处理：从当前水位开始，结束时回收槽位（Decl 变量槽全程保留）
                         let mark = self.save_sret_watermark();
                         self.gen_stmt(s);
                         self.restore_sret_watermark(mark);
                     },
                     BlockItem::Decl(Decl::Var(v)) => {
+                        let mark = self.save_sret_watermark();
+                        // extern 声明不分配栈槽 (与 gen_block_items / collect_frame_var_decls 口径一致)
+                        if v.is_extern && v.init.is_none() {
+                            continue;
+                        }
                         if v.is_static
                             && self
                                 .static_local_map
@@ -925,18 +1091,37 @@ impl Codegen {
                             {
                                 // static local 需要运行时初始化: 发射初始化代码到全局地址
                                 if let Some(init) = &v.init {
-                                    self.gen_expr(init, 0);
-                                    self.emit_global_store(0, &v.name.name);
+                                    if let Expr::InitList { inits, .. } = init {
+                                        if let Type::Array(elem_ty, _) = &v.ty {
+                                            let elem_size = elem_ty.size();
+                                            let mut off: i32 = 0;
+                                            for item in inits.iter() {
+                                                if let InitItem::Expr(e) = item {
+                                                    self.gen_expr(e, Self::EVAL_BASE);
+                                                    self.emit_global_store_offset(
+                                                        0,
+                                                        &v.name.name,
+                                                        off,
+                                                    );
+                                                    off += elem_size as i32;
+                                                }
+                                            }
+                                        } else {
+                                            self.gen_expr(init, Self::EVAL_BASE);
+                                            self.emit_global_store(0, &v.name.name);
+                                        }
+                                    } else {
+                                        self.gen_expr(init, Self::EVAL_BASE);
+                                        self.emit_global_store(0, &v.name.name);
+                                    }
                                 }
                                 continue;
                             }
                             continue; // static 局部变量已在全局数据段分配
                         }
-                        if let Some(ref reg_name) = v.register_name {
-                            if let Some(reg_idx) = Self::parse_reg_name(reg_name) {
-                                self.reg_bindings.insert(v.name.name.clone(), reg_idx);
-                            }
-                        }
+                        // 声明处的绑定走唯一入口 `bind_decl_home`（以前这里是 `compile_func`
+                        // 自己抄的一份 `gen_block_items` 逻辑，两处必须同步改）。
+                        self.bind_decl_home(v);
                         if let Some(ref fn_name) = v.cleanup_fn {
                             self.cleanup_vars
                                 .push((v.name.name.clone(), fn_name.clone()));
@@ -971,7 +1156,7 @@ impl Codegen {
                                     }
                                 } else {
                                     // 指针初始化: 生成字符串地址
-                                    self.gen_expr(init, 0);
+                                    self.gen_expr(init, Self::EVAL_BASE);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             } else {
@@ -1006,13 +1191,13 @@ impl Codegen {
                                     &v.ty,
                                     Type::Float | Type::Double | Type::LongDouble
                                 ) {
-                                    self.gen_expr(init, 0);
+                                    self.gen_expr(init, Self::EVAL_BASE);
                                     // int 常量初始化浮点变量: 先转换到 xmm0 (double x = 1;)
                                     self.emit_scalar_to_xmm0_if_needed(init, &v.ty);
                                     self.gen_float_store(&v.name.name, &v.ty);
                                 } else if matches!(&v.ty, Type::Int128 | Type::UInt128) {
                                     // P1-4 fix: __int128 变量初始化 (rax=low, rdx=high)
-                                    self.gen_expr(init, 0);
+                                    self.gen_expr(init, Self::EVAL_BASE);
                                     // 如果初始化器不是 int128 类型，需要符号扩展
                                     if !matches!(init.ty(), Type::Int128 | Type::UInt128) {
                                         if matches!(
@@ -1024,16 +1209,36 @@ impl Codegen {
                                                 | Type::ULong
                                                 | Type::ULongLong
                                         ) {
-                                            self.emit(&[0x48, 0x31, 0xD2]);
+                                            // P11: 收敛到 AluRm{Xor, B64, rdx, rdx}.
+                                            let insn = Insn::new(
+                                                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                                    op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                                        2,
+                                                        crate::codegen::shared::asm_operand::Width::B64,
+                                                    ),
+                                                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                                        2,
+                                                        crate::codegen::shared::asm_operand::Width::B64,
+                                                    ),
+                                                },
+                                                &[],
+                                            );
+                                            if !self.emit_insn(&insn) {
+                                                self.emit_insn(&Insn::new(crate::codegen::x86_64::opcode::X86_64Opcode::AluRm { op: crate::codegen::x86_64::opcode::AluOp::Xor, width: crate::codegen::shared::asm_operand::Width::B64, dst: crate::codegen::x86_64::opcode::Operand::Reg(2, crate::codegen::shared::asm_operand::Width::B64), src: crate::codegen::x86_64::opcode::Operand::Reg(2, crate::codegen::shared::asm_operand::Width::B64)}, &[]));
+                                            }
                                         } else {
-                                            self.emit(&[0x48, 0x99]); // cqo
+                                            self.emit_insn(&Insn::sign_extend_rax_to_rdx(
+                                                crate::codegen::shared::asm_operand::Width::B64,
+                                            )); // cqo
                                         }
                                     }
                                     let off = self.var_offset(&v.name.name);
                                     self.store_stack(0, off); // low → [r13+off]
                                     self.store_stack(2, off + 8); // high → [r13+off+8]
                                 } else {
-                                    self.gen_expr(init, 0);
+                                    self.gen_expr(init, Self::EVAL_BASE);
                                     // Implicit float→int conversion
                                     let init_ty = init.ty();
                                     if matches!(
@@ -1047,6 +1252,7 @@ impl Codegen {
                                 }
                             }
                         }
+                        self.restore_sret_watermark(mark);
                     },
                     // 函数体顶层的局部 struct/union 定义: 含 VLA 字段时
                     // 声明点绑定总大小槽 (与 gen_block_items 同处理)
@@ -1067,7 +1273,18 @@ impl Codegen {
             // C99 5.1.2.2.3: main 无 return 语句时隐式 return 0.
             // 否则 epilogue 直接 ret, eax 为启动代码残留值.
             if f.name.name == "main" && matches!(f.ret_ty, Type::Int) {
-                self.emit(&[0xB8, 0, 0, 0, 0]); // mov eax, 0
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B32,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B32,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Imm(0),
+                    },
+                    &[],
+                )); // mov eax, 0
             }
             // -finstrument-functions: 自然结尾的函数也需要 exit hook
             // (之前只在 Stmt::Return 路径发射, fallthrough 到函数末尾时遗漏)
@@ -1094,7 +1311,7 @@ impl Codegen {
             f.name.name.clone(),
             crate::codegen::x86_64::eh_tables::FuncCfi {
                 prologue_end: self.cur_prologue_end,
-                callee_saved_used: self.callee_saved_used,
+                callee_saved_used: self.reg_bank.used_mask(),
                 frame_pointer: self.target.frame_pointer,
             },
         );
@@ -1102,6 +1319,10 @@ impl Codegen {
         // 未使用寄存器的保存/恢复指令为 nop. 必须在嵌套函数生成前
         // (嵌套函数会 reset tracker 并追加自己的 sites).
         self.patch_callee_saves(callee_sites_base);
+        // Phase 6.2：本帧的位置表在此刻是完整的（`homes` 与 `var_map` 都是最终值），
+        // 而下一个函数一开始就把两者复位 —— 所以采集必须卡在这里，嵌套函数之前
+        // （见 `collect_debug_var_facts` 的注释）。
+        self.collect_debug_var_facts(f);
         // 父函数布局确定后再生成嵌套函数，把捕获变量的真实 r13 偏移传入。
         // 使用预收集的 nested_decls 和预注册的重命名
         if !nested_decls.is_empty() {
@@ -1139,6 +1360,12 @@ impl Codegen {
                     if let Some((parent_off, _)) = parent_var_map.get(name) {
                         // 直接父级 upvar: depth=1, intermediates=[]
                         *off = *parent_off;
+                        new_upvars.push((name.clone(), *off, 1, vec![]));
+                    } else if let Some(&parent_off) = self.vla_offsets.get(name) {
+                        // VLA upvar: 元数据槽在 vla_offsets 里 (不在 var_map),
+                        // 父帧 [parent_off] 是元数据指针槽, 二次加载才是数据基址
+                        // (921017-1.c: 嵌套函数 g 读外层 VLA a)。
+                        *off = parent_off;
                         new_upvars.push((name.clone(), *off, 1, vec![]));
                     } else if let Some((origin_off, parent_depth, parent_intermediates)) =
                         parent_upvar_info.get(name)
@@ -1188,5 +1415,43 @@ impl Codegen {
                 self.upvar_intermediate_offsets = saved_upvar_intermediate;
             }
         }
+        // 缺陷 B: 本函数 (含上面刚发的嵌套函数) 收尾时, 指向内部 `.L` 标号的
+        // 跳转必须已全部可解析。并行 worker 里这一条把「标号在别的 chunk 被
+        // 同名覆盖」从静默误编译变成发射期错误 (而不是等到合并/回填之后)。
+        self.check_pending_labels_closed(&f.name.name);
+        // P1 对账：生成期 sret_watermark 峰值不得超过规划期 sret_need 预算。
+        // 漏算的站点 (F9 那类复数变宽 cast 链) 会在这里以 ICE 现形，而不是
+        // 在运行期压穿帧底 (C1 的"静默错值" → 编译期归因)。
+        self.reconcile_sret_watermark();
+    }
+
+    /// P1: `reconcile_frame_demand` 的第一个子对账——sret/物化带。
+    /// 对比生成期累积的实际水位 `sret_watermark` 与规划期静态扫描得出的
+    /// `frame_layout.sret_need`。溢出即 ICE (E1128)，同时给出行级提示指
+    /// 到 `func_setup.rs::sret_bytes_expr` 需要登记的站点。
+    fn reconcile_sret_watermark(&mut self) {
+        if self.frame_layout.frame_size <= 0 {
+            // unresolved() 占位帧 (规划尚未走)：裸函数 / naked / 内联 asm。
+            return;
+        }
+        let peak = self.sret_watermark;
+        let budget = self.frame_layout.sret_need;
+        if peak <= budget {
+            return;
+        }
+        self.report_internal_bug(
+            "E1128",
+            format!(
+                "sret watermark exceeded plan in `{}`: generated {}B peak vs planned {}B budget \
+                 (overshoot {}B). A new `alloc_sret_slot` call site was not reflected in \
+                 `max_sret_bytes` in func_setup.rs.",
+                self.current_func_name,
+                peak,
+                budget,
+                peak - budget,
+            ),
+            "Look for an unregistered alloc_sret_slot site and add its bytes to \
+             sret_bytes_expr / SretRule.  Silence until P3 rolls out honest scanning.",
+        );
     }
 }

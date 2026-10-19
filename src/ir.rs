@@ -112,6 +112,16 @@ pub struct Function {
     pub span: Span,
 }
 
+impl Function {
+    /// Get the function type for this Function.
+    pub fn unknown_ty(&self) -> ValueType {
+        ValueType::Function {
+            ret: Box::new(self.return_type.clone()),
+            params: self.params.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Global {
     pub name: String,
@@ -1476,7 +1486,9 @@ impl Lowering {
             Stmt::Block { b, span } => {
                 (Vec::new(), b.items.iter().filter_map(|i| self.lower_item(i)).collect(), span)
             },
-            Stmt::Switch { expr, cases, span } => (
+            Stmt::Switch {
+                expr, cases, span, ..
+            } => (
                 vec![self.lower_expr(expr)],
                 cases
                     .iter()
@@ -1752,6 +1764,7 @@ impl Lowering {
                     vec![self.lower_expr(ap)],
                 )
             },
+            Expr::VaArgPack { .. } => (ExprKind::ControlFlow, Vec::new()),
             Expr::SizeofTy { ty: ref sty, .. } => {
                 literal = Some(ExprLiteral::Int(sty.size() as i128));
                 (ExprKind::SizeAlignOffset, Vec::new())
@@ -1969,6 +1982,7 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::AsmExpr { span, .. }
         | Expr::LabelAddr { span, .. }
         | Expr::VaArg { span, .. }
+        | Expr::VaArgPack { span, .. }
         | Expr::Offsetof { span, .. } => span.clone(),
     }
 }

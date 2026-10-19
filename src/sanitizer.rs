@@ -1014,6 +1014,7 @@ fn instrument_expr(
             instrument_expr(ap, flags, ctx, guard_var, guard_base);
             ExprKind::Trivial
         },
+        Expr::VaArgPack { .. } => ExprKind::Trivial,
         Expr::PreInc { e, .. }
         | Expr::PreDec { e, .. }
         | Expr::PostInc { e, .. }
@@ -1271,6 +1272,7 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::StmtExpr { span, .. }
         | Expr::Comma { span, .. }
         | Expr::VaArg { span, .. }
+        | Expr::VaArgPack { span, .. }
         | Expr::AsmExpr { span, .. }
         | Expr::LabelAddr { span, .. } => span.clone(),
         Expr::SizeofTy { span, .. }
@@ -2634,6 +2636,7 @@ fn guard_array_decl(name: &str, span: &Span) -> BlockItem {
         visibility: Some("hidden".to_string()),
         is_unused: false,
         register_name: None,
+        home: None,
         cleanup_fn: None,
         is_thread_local: false,
         no_sanitize: vec![],
@@ -3662,6 +3665,7 @@ mod tests {
             visibility: None,
             is_unused: false,
             register_name: None,
+            home: None,
             cleanup_fn: None,
             is_thread_local: false,
             no_sanitize: vec![],
@@ -4709,6 +4713,7 @@ mod tests {
                     span: Span::point("t.c", 1, 1),
                     ty: Type::Int,
                 },
+                prelude: vec![],
                 cases: vec![crate::ast::Case {
                     val: Some(Expr::Int {
                         v: 1,

@@ -1185,7 +1185,7 @@ fn cmp_values<F: Fn(f64, f64) -> i128>(
 /// 字符串字面量稳定性 ID: 不直接哈希 (避免开销), 仅在 const_eval
 /// 内部使用, codegen 仍按需要 dedup。 实际 label 由 codegen
 /// 分配; const_eval 这里给的是 logical label。
-fn const_str_id(data: &[u8]) -> u64 {
+pub fn const_str_id(data: &[u8]) -> u64 {
     // FNV-1a 64-bit
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data {
@@ -1383,6 +1383,25 @@ impl<'a> std::fmt::Display for ExprDebug<'a> {
             Expr::Offsetof { ty, member, .. } => write!(f, "offsetof({}, {})", ty, member),
             _ => write!(f, "<expr>"),
         }
+    }
+}
+
+/// 剥掉「末端是字符串字面量」的强制转换链：`(u8*)" "` 与 `" "` 在静态
+/// 初始化槽里指向同一地址。只有末端确实是 `Expr::String` 时才剥，
+/// 其余转换原样返回，以免影响整型截断等语义。
+/// 静态数据发射器只认 `Expr::String` 形态，缺了这一步 `(T*)"x"` 初始化
+/// 的指针槽会被 0 填充（sqlite3.c trimFunc 的 `azOne = {(u8*)" "}`）。
+pub fn unwrap_string_cast(e: &Expr) -> &Expr {
+    match e {
+        Expr::Cast { e: inner, .. } => {
+            let stripped = unwrap_string_cast(inner);
+            if matches!(stripped, Expr::String { .. }) {
+                stripped
+            } else {
+                e
+            }
+        },
+        _ => e,
     }
 }
 

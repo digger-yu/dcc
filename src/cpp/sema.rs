@@ -12888,6 +12888,31 @@ impl Sema {
                         return Ok(());
                     }
                 }
+                // `~X () = default;` 的**定义**由编译器提供 ([dcl.fct.def.default]/1 +
+                // [class.dtor]/5): 这里把它兑现成一份空体, 于是「虚析构入口写自己 vptr」
+                // 与 D2 变体发射都走与用户析构同一条路, 而成员/基类的销毁由
+                // `lower_ir.rs::lower_dtor_epilogue` 按 `dtor_order` 补 —— 不在这里手写。
+                // 不兑现的后果不是「表里少一个符号」而是链接期断链: `is_decl` 时
+                // `build_function` 只登记符号、不进 HIR 函数表 (见那里的注释: 进了就会与
+                // 真正提供实体的 TU 重复定义), 可引用它的两处照发 —— 虚析构的 vtable D1
+                // 槽、含需析构成员/基类的销毁调用 —— 实测 `undefined reference to
+                // 'VirtualDefaulted_dtor_complete'`
+                // (tests/fixtures/cpp_abi_template/type_trait_has_trivial_destructor.cpp)
+                // 与 `struct H { WithDtor w; ~H () = default; };`。
+                // `body_src_is_decl` 记的是**源码形态** (兑现之前), 供下面 `dtor_written`
+                // 判 Defaulted / UserProvided —— 那个判据只看用户写了什么, 与编译器有没有
+                // 补体无关, 否则第二遍登记会把 `~C () = default;` 升成 UserProvided,
+                // `__has_trivial_destructor` 就答错 (本类内声明与类外定义是同一实体两条登记)。
+                let body_src_is_decl = body.is_decl;
+                // `member_body_exists` 一位防重复: 类的 complete-class context 会被走多遍,
+                // 第一遍已补过体时再补就是同符号两份定义 (实测链接期
+                // `multiple definition of 'Defaulted_dtor_complete'`)。
+                let defaulted_without_body = *is_defaulted
+                    && body_src_is_decl
+                    && !existing.is_some_and(|s| self.member_body_exists(s));
+                let implicit_body =
+                    crate::cpp::parser::CppBody { stmts: Vec::new(), is_decl: false };
+                let body = if defaulted_without_body { &implicit_body } else { body };
                 // D175: 类体内定义的析构 = 隐式 inline => 模糊链接 (与上面 Ctor 臂
                 // 同一条 [class.member.functions]/1)。
                 let dtor_sym = self.build_function(
@@ -12908,7 +12933,7 @@ impl Sema {
                     // D302 [class.dtor]/4: 只有「第一次声明处 `= default` 且没有体」才是
                     // Defaulted; 给了体、或声明成 `~C ();` 都落进 UserProvided。取 max
                     // 而不是覆盖: 类内声明与类外定义是同一实体的两条登记。
-                    let written = if *is_defaulted && body.is_decl {
+                    let written = if *is_defaulted && body_src_is_decl {
                         WrittenDtor::Defaulted
                     } else {
                         WrittenDtor::UserProvided
@@ -17278,7 +17303,9 @@ enum EC : u64 { C0, C1 };
         let param = hir_of_src("struct Fwd;\nvoid f(struct Fwd v) { }")
             .expect_err("不完整类型按值形参定义必须报错");
         assert!(param.contains("incomplete"), "实得: {param}");
-        // 定义: 返回类型要求完整。
+        // 指针形参天然放行 (下面不得报错)。
+        hir_of_src("struct Fwd;\nvoid f(struct Fwd *v);").expect("不完整类型指针形参应放行");
+        // 按值返回: 仅当函数有定义时要求完整 (纯声明允许)。
         let ret = hir_of_src("struct Fwd;\nstruct Fwd g() { return g(); }")
             .expect_err("不完整类型按值返回定义必须报错");
         assert!(ret.contains("incomplete"), "实得: {ret}");

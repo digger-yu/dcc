@@ -8,14 +8,15 @@
 // 占位, 与生产 Cond arm 的 emit_truth_flags 约定不一致) 已按"以生产代码为准"作废。
 
 use crate::ast::{Expr, InitItem, Type};
-use crate::codegen::x86_64::{Codegen, JumpKind};
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::{AggDst, Codegen, JumpKind};
 
 impl Codegen {
     /// gen_expr Comma 分支 (batch F3 逐字搬迁: Expr::Comma arm)。
     pub fn gen_expr_comma(&mut self, e: &Expr, dst: u8) {
         if let Expr::Comma { l, r, .. } = e {
             // 逗号运算符: 求值 lhs 丢弃, 求值 rhs 结果放入 dst
-            self.gen_expr(l, 0);
+            self.gen_expr(l, Self::EVAL_BASE);
             self.gen_expr(r, dst);
         }
     }
@@ -26,7 +27,35 @@ impl Codegen {
             cond, then_, else_, ..
         } = e
         {
-            self.gen_expr(cond, 0);
+            let ty = e.ty();
+            // 聚合三元 (`c ? s1 : s2`) 的值是一整个对象, 装不进 rax(:rdx)。
+            // 交付形态与复合字面量 / 链式赋值 / 语句表达式同一条轴
+            // (`rvalue_is_buffer_addr`): 选中支整块拷进帧内临时槽, dst = 槽地址。
+            // 旧分发把两支按标量落进 dst, 只有首个 8 字节是真数据, 其余是残值:
+            // lemon parser 的
+            // `yymsp[-10].minor.yy0 = (…n==0 ? yymsp[-7].minor.yy0 : yymsp[-6].minor.yy0);`
+            // 于是把 `Token.n` 留成垃圾, sqlite3 的 CREATE TRIGGER 按 7.9MB
+            // 调 sqlite3DbStrNDup (段错误或假 OOM)。
+            if matches!(ty, Type::Struct(..) | Type::Union(..)) && Self::value_is_whole_copy(&ty) {
+                let slot = self.alloc_sret_slot(ty.size());
+                let agg = AggDst::Local {
+                    off: slot,
+                    vla: None,
+                };
+                self.gen_expr(cond, Self::EVAL_BASE);
+                self.emit_truth_flags(&cond.ty());
+                let le = self.fresh_label();
+                let lend = self.fresh_label();
+                self.jmp_rel32(&le, JumpKind::Je);
+                self.gen_aggregate_assign_to(&agg, &ty, then_);
+                self.jmp_rel32(&lend, JumpKind::Jmp);
+                self.label(&le);
+                self.gen_aggregate_assign_to(&agg, &ty, else_);
+                self.label(&lend);
+                self.emit_lea_r13(dst, slot);
+                return;
+            }
+            self.gen_expr(cond, Self::EVAL_BASE);
             self.emit_truth_flags(&cond.ty());
             let le = self.fresh_label();
             let lend = self.fresh_label();
@@ -51,8 +80,9 @@ impl Codegen {
                 return;
             }
             // 复合字面量: (type){...} - 在栈上分配可变内存, 初始化后返回地址
-            // 用唯一名称注册到 var_map, 复用 register_var 的栈分配逻辑
-            let compound_name = format!("__compound_lit_{}", self.pos());
+            // 用唯一名称注册到 var_map, 复用 register_var 的栈分配逻辑。名字后缀用发射序
+            // 而不是 `pos()`（已发射字节数），见 `Codegen::next_late_site` 的注释。
+            let compound_name = format!("__compound_lit_{}", self.next_late_site());
             let base_offset = self.register_var(&compound_name, ty);
             // 生成初始化代码
             self.gen_init_list_at(base_offset, ty, inits);
@@ -91,7 +121,7 @@ impl Codegen {
                         e.ty()
                     ),
                 );
-                self.emit(&[0x0F, 0x0B]); // ud2
+                self.emit_insn(&Insn::ud2()); // ud2
                 self.mov_imm(dst, 0);
             }
         }
@@ -109,7 +139,7 @@ impl Codegen {
                     _ => Type::Double,
                 };
                 let inner_sz = inner.size() as i64;
-                let result_off = -self.frame_size + 8;
+                let result_off = self.complex_result_off();
                 if matches!(inner, Type::Float | Type::Double | Type::LongDouble) {
                     self.gen_float_imm_load(*real, &inner); // xmm0 = 实部
                     self.gen_float_store_at(result_off, &inner);
@@ -139,7 +169,7 @@ impl Codegen {
                     other => other.clone(),
                 };
                 let inner_sz = inner.size() as i64;
-                let result_off = -self.frame_size + 8;
+                let result_off = self.complex_result_off();
                 self.mov_imm(0, *real);
                 self.emit_store(0, result_off, inner_sz as usize);
                 self.mov_imm(0, *imag);

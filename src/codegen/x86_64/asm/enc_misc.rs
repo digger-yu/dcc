@@ -7,6 +7,7 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -21,9 +22,9 @@ impl Codegen {
     pub(crate) fn emit_asm_clflush(&mut self, op: &AsmOperand, opt: bool, reg: u8) {
         let emit_mem = |c: &mut Self, disp: i32, base: u8, index: Option<u8>, scale: u8| {
             if opt {
-                c.emit(&[0x66]);
+                c.emit_insn(&Insn::raw(&[0x66]));
             }
-            c.emit(&[Self::rex(false, 0, index.unwrap_or(0), base), 0x0F, 0xAE]);
+            c.emit_insn(&Insn::raw(&[Self::rex(false, 0, index.unwrap_or(0), base), 0x0F, 0xAE]));
             c.emit_asm_modrm_mem_only(reg, disp, base, index, scale);
         };
         match op {
@@ -41,29 +42,29 @@ impl Codegen {
                 scale,
             } => {
                 let (_code, pfx) = Self::seg_meta(*seg);
-                self.emit(&[pfx]);
+                self.emit_insn(&Insn::raw(&[pfx]));
                 emit_mem(self, *disp, *base, *index, *scale);
             },
             AsmOperand::SymDisp(sym, _) => {
                 if opt {
-                    self.emit(&[0x66]);
+                    self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit(&[0x0F, 0xAE, 0x3D, 0, 0, 0, 0]);
+                self.emit_insn(&Insn::raw(&[0x0F, 0xAE, 0x3D, 0, 0, 0, 0]));
                 let pos = self.pos() - 4;
                 self.pending_data_rels.push((pos, sym.clone()));
             },
             _ => {
-                self.asm_warn("unsupported clflush operand pattern");
+                self.asm_reject("unsupported clflush operand pattern");
             },
         }
     }
     pub(crate) fn emit_asm_fsgsbase(&mut self, op: &AsmOperand, ext: u8) {
         if let AsmOperand::Reg(r, _) = op {
-            self.emit(&[0xF3]);
-            self.emit(&[Self::rex(true, 0, 0, *r)]);
-            self.emit(&[0x0F, 0xAE, ((ext & 7) << 3) | (r & 7)]);
+            self.emit_insn(&Insn::raw(&[0xF3]));
+            self.emit_insn(&Insn::raw(&[Self::rex(true, 0, 0, *r)]));
+            self.emit_insn(&Insn::raw(&[0x0F, 0xAE, ((ext & 7) << 3) | (r & 7)]));
         } else {
-            self.asm_warn("fsgsbase requires a register operand");
+            self.asm_reject("fsgsbase requires a register operand");
         }
     }
     pub(crate) fn emit_asm_gdt(&mut self, op: &AsmOperand, ext: u8) {
@@ -74,7 +75,11 @@ impl Codegen {
                 index,
                 scale,
             } => {
-                self.emit(&[Self::rex(false, 0, index.unwrap_or(0), *base), 0x0F, 0x01]);
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(false, 0, index.unwrap_or(0), *base),
+                    0x0F,
+                    0x01,
+                ]));
                 self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
             },
             AsmOperand::SegMem {
@@ -85,16 +90,16 @@ impl Codegen {
                 scale,
             } => {
                 let (_code, pfx) = Self::seg_meta(*seg);
-                self.emit(&[
+                self.emit_insn(&Insn::raw(&[
                     pfx,
                     Self::rex(false, 0, index.unwrap_or(0), *base),
                     0x0F,
                     0x01,
-                ]);
+                ]));
                 self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
             },
             _ => {
-                self.asm_warn("unsupported gdt operand pattern");
+                self.asm_reject("unsupported gdt operand pattern");
             },
         }
     }
@@ -108,13 +113,13 @@ impl Codegen {
                     index,
                     scale,
                 } => {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0x66,
                         Self::rex(false, *d, index.unwrap_or(0), *base),
                         0x0F,
                         0x38,
                         0x82,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
                 },
                 AsmOperand::SegMem {
@@ -125,16 +130,20 @@ impl Codegen {
                     scale,
                 } => {
                     let (_code, pfx) = Self::seg_meta(*seg);
-                    self.emit(&[pfx, 0x66, Self::rex(false, *d, index.unwrap_or(0), *base)]);
-                    self.emit(&[0x0F, 0x38, 0x82]);
+                    self.emit_insn(&Insn::raw(&[
+                        pfx,
+                        0x66,
+                        Self::rex(false, *d, index.unwrap_or(0), *base),
+                    ]));
+                    self.emit_insn(&Insn::raw(&[0x0F, 0x38, 0x82]));
                     self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
                 },
                 _ => {
-                    self.asm_warn("invpcid needs memory operand");
+                    self.asm_reject("invpcid needs memory operand");
                 },
             }
         } else {
-            self.asm_warn("invpcid needs register operand");
+            self.asm_reject("invpcid needs register operand");
         }
     }
     pub(crate) fn emit_asm_prefetch(&mut self, op: &AsmOperand, hint: u8) {
@@ -145,7 +154,11 @@ impl Codegen {
             scale,
         } = op
         {
-            self.emit(&[Self::rex(false, 0, index.unwrap_or(0), *base), 0x0F, 0x18]);
+            self.emit_insn(&Insn::raw(&[
+                Self::rex(false, 0, index.unwrap_or(0), *base),
+                0x0F,
+                0x18,
+            ]));
             self.emit_asm_modrm_mem_only(hint, *disp, *base, *index, *scale);
         } else if let AsmOperand::SegMem {
             seg,
@@ -156,31 +169,31 @@ impl Codegen {
         } = op
         {
             let (_code, pfx) = Self::seg_meta(*seg);
-            self.emit(&[
+            self.emit_insn(&Insn::raw(&[
                 pfx,
                 Self::rex(false, 0, index.unwrap_or(0), *base),
                 0x0F,
                 0x18,
-            ]);
+            ]));
             self.emit_asm_modrm_mem_only(hint, *disp, *base, *index, *scale);
         } else if let AsmOperand::SymDisp(sym, _) = op {
             // 全局符号: RIP-relative 0F 18 /hint
-            self.emit(&[0x0F, 0x18, 0x05 | ((hint & 7) << 3), 0, 0, 0, 0]);
+            self.emit_insn(&Insn::raw(&[0x0F, 0x18, 0x05 | ((hint & 7) << 3), 0, 0, 0, 0]));
             let pos = self.pos() - 4;
             self.pending_data_rels.push((pos, sym.clone()));
         } else {
-            self.asm_warn("unsupported prefetch operand pattern");
+            self.asm_reject("unsupported prefetch operand pattern");
         }
     }
     pub(crate) fn emit_asm_rdpid(&mut self, op: &AsmOperand) {
         if let AsmOperand::Reg(r, _) = op {
-            self.emit(&[0xF3]);
+            self.emit_insn(&Insn::raw(&[0xF3]));
             if *r >= 8 {
-                self.emit(&[0x41]);
+                self.emit_insn(&Insn::raw(&[0x41]));
             }
-            self.emit(&[0x0F, 0xC7, 0xF8 | (r & 7)]);
+            self.emit_insn(&Insn::raw(&[0x0F, 0xC7, 0xF8 | (r & 7)]));
         } else {
-            self.asm_warn("rdpid requires a register operand");
+            self.asm_reject("rdpid requires a register operand");
         }
     }
 }

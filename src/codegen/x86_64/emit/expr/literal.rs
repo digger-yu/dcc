@@ -5,6 +5,7 @@
 // 与 `mask_imm_to_type` / `make_string_label` 影子实现一并作废。
 
 use crate::ast::{Expr, Type};
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
@@ -38,8 +39,7 @@ impl Codegen {
                 }
                 let at = self.pos();
                 // LEA dst, [RIP + disp32]  (7 bytes, disp32 = placeholder 0)
-                let rex = 0x48 | if dst >= 8 { 0x44 } else { 0 };
-                self.emit(&[rex, 0x8D, 0x05 | ((dst & 7) << 3), 0, 0, 0, 0]);
+                self.emit_insn(&Insn::lea_rip(dst));
                 self.string_refs.push((at, data));
             },
             _ => {
@@ -136,7 +136,24 @@ impl Codegen {
                             let idx_ty = idx_expr.ty();
                             if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
                                 // movslq %ecx, %rcx: 48 63 C9
-                                self.emit(&[0x48, 0x63, 0xC9]);
+                                let insn = Insn::new(
+                                    crate::codegen::x86_64::opcode::X86_64Opcode::MovExt {
+                                        rip_relative: false,
+                                        sign: true,
+                                        from: crate::codegen::shared::asm_operand::Width::B32,
+                                        to: crate::codegen::shared::asm_operand::Width::B64,
+                                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                            1,
+                                            crate::codegen::shared::asm_operand::Width::B64,
+                                        ),
+                                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                            1,
+                                            crate::codegen::shared::asm_operand::Width::B32,
+                                        ),
+                                    },
+                                    &[],
+                                );
+                                self.emit_insn(&insn);
                             }
                             // 计算 stride = sizeof(elem) 并乘到 rcx
                             if Self::type_has_vla(&elem.base) {
@@ -150,16 +167,21 @@ impl Codegen {
                                 if stride > 1 {
                                     if stride.is_power_of_two() {
                                         let shift = (stride.trailing_zeros() as u8).min(31);
-                                        self.emit(&[0x48, 0xC1, 0xE1, shift]); // shl rcx, shift
+                                        self.emit_insn(&Insn::shift_reg_imm8_c1_b64(
+                                            0b100, 1, shift,
+                                        )); // shl rcx, shift
                                     } else {
                                         self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
                                     }
                                 }
                             }
                             // dst += rcx
-                            // add r/m64=dst(B), reg=rcx(R): dst>=8 需 REX.B(0x01)
-                            let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
-                            self.emit(&[rex, 0x01, 0xC0 | ((1 & 7) << 3) | (dst & 7)]);
+                            self.emit_insn(&Insn::alu_rm_reg_reg(
+                                crate::codegen::x86_64::opcode::AluOp::Add,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                dst,
+                                1,
+                            ));
                             // 下降到元素类型
                             cur_ty = elem.base.clone();
                         }

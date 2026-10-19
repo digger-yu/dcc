@@ -5,6 +5,7 @@
 // 新方法 `gen_expr_call`, 语义 diff 为 0。旧影子 `gen_call_expr` 自由函数一并作废。
 
 use crate::ast::{Expr, Type};
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
@@ -138,7 +139,7 @@ impl Codegen {
                 // 理论上不应到达此处 (常量折叠应消除调用).
                 // 作为安全网, 发射 ud2 (unreachable) 避免生成对外部
                 // 未定义函数的调用, 防止链接失败.
-                self.emit(&[0x0f, 0x0b]); // ud2
+                self.emit_insn(&Insn::ud2()); // ud2
             } else {
                 self.emit_sysv_call(Some(&name_name), None, args, sret_off);
                 self.gen_call_result_move(ty, dst, sret_off);
@@ -174,7 +175,7 @@ impl Codegen {
         // (赋值/spill/传参) 统一按内存对读取, 避免整数 _Complex
         // 返回被按 xmm 读取得垃圾 (complex-6: ctest_int)。
         if let Type::Complex(inner) = ty {
-            let result_off = -self.frame_size + 8;
+            let result_off = self.complex_result_off();
             if complex_builtin_done {
                 // conj 系列已在 gen_builtin 内自物化 (实部
                 // result_off, 虚部 result_off+isz, xmm0=实部),
@@ -185,7 +186,8 @@ impl Codegen {
                 self.mov(6, 0); // rsi = rax (缓冲地址)
                 self.emit_lea_r13(7, result_off); // rdi = r13+result_off
                 self.mov_imm(1, ty.size() as i128);
-                self.emit(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
+                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
+                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // cld; rep movsb
                 let _ = off;
             } else if matches!(inner.base, Type::Float) {
                 // SysV ABI: _Complex float 是单个 8 字节 SSE 类,
@@ -193,19 +195,19 @@ impl Codegen {
                 // [real@0..4][imag@4..8])。旧实现按 xmm0/xmm1 两
                 // 寄存器约定拆分 (那是 _Complex double 的分类),
                 // float complex 虚部丢失 (complex-6 test_float)。
-                self.emit_xmm0_r13_disp(&[0x66, 0x49, 0x0F, 0xD6], result_off);
+                self.emit_xmm0_r13_disp(&[0x66, 0x41, 0x0F, 0xD6], result_off);
                 // 实部重载 xmm0 (dcc complex rvalue 约定, movss 4B)
-                self.emit_xmm0_r13_disp(&[0xF3, 0x49, 0x0F, 0x10], result_off);
+                self.emit_xmm0_r13_disp(&[0xF3, 0x41, 0x0F, 0x10], result_off);
             } else if matches!(inner.base, Type::Double) {
                 let pfx = 0xF2u8;
                 let isz = inner.base.size() as i64;
                 // xmm0=实部 → [result_off]
-                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], result_off);
+                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off);
                 // xmm1=虚部 → xmm0 → [result_off+isz]
-                self.emit(&[pfx, 0x0F, 0x10, 0xC1]); // movsd xmm0, xmm1
-                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x11], result_off + isz);
+                self.emit_insn(&Insn::movsd_xmm(0, 1)); // movsd xmm0, xmm1
+                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off + isz);
                 // 实部重载 xmm0 (dcc complex rvalue 约定)
-                self.emit_xmm0_r13_disp(&[pfx, 0x49, 0x0F, 0x10], result_off);
+                self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], result_off);
             } else if matches!(inner.base, Type::LongDouble) {
                 // SysV: _Complex long double 经 x87 返回 st0=real、st1=imag,
                 // 非 sret。先 fstp tbyte real@result_off（弹出后 imag 升到

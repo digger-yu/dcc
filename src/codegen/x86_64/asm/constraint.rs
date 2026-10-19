@@ -3,10 +3,12 @@
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
+use crate::codegen::shared::asm_source::AsmPassthroughRecord;
 use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -247,7 +249,9 @@ impl Codegen {
             'a' => sz,
             _ => return None,
         };
-        Self::gp_reg_name_bits(idx, bits).map(|s| s.to_string())
+        // 号→名只有一份表（`abi/regnames.rs`，Phase 6.1 的后半）：本文件以前自己保了
+        // 一份 68 条的副本，与 `asm/expansion.rs` 里那一份逐字相同。
+        crate::codegen::x86_64::abi::regnames::att_name_of_num(idx, bits)
     }
     pub(crate) fn asm_rel32_symbol(&mut self, label: &str, opcode_len: u64) {
         let disp_off = self.pos() - 4;
@@ -261,7 +265,7 @@ impl Codegen {
             is_push_imm: false,
         });
     }
-    fn asm_src_pos(&self) -> (String, u32) {
+    pub(crate) fn asm_src_pos(&self) -> (String, u32) {
         let line = self.current_asm_src_line;
         if line == 0 || self.line_map.is_empty() {
             return (self.source_name.clone(), line);
@@ -296,12 +300,23 @@ impl Codegen {
             .trim_matches('"')
             .to_string()
     }
-    pub(crate) fn asm_warn(&mut self, msg: &str) {
+    /// 内联汇编某一行的编码被本后端拒收。
+    ///
+    /// 旧实现叫 `asm_warn` 但实际 push 的是 `E0311` Error, 把“这个缺陷意味着
+    /// 什么”的判定留在最底层。现在只记事实: 诊断由
+    /// `asm_source::passthrough_diagnostics` 统一生成, 是否降级由
+    /// `codegen::emit()` 根据 `--asm-fallback` 统一决定。
+    pub(crate) fn asm_reject(&mut self, msg: &str) {
         let (file, line) = self.asm_src_pos();
-        let span = Span::point(&file, line, 1);
-        let mut diag = Diagnostic::err("E0311", msg, span);
-        diag.hint = Some("fix the mini-asm mnemonic or operand pattern".to_string());
-        self.diagnostics.push(diag);
+        let ordinal = self.current_asm_line;
+        crate::codegen::shared::asm_source::note_backend_reject(
+            self,
+            crate::codegen::shared::asm_source::AsmIsa::X86_64,
+            msg,
+            ordinal,
+            &file,
+            line,
+        );
     }
     pub(crate) fn asm_xmm_name(idx: usize) -> &'static str {
         const NAMES: [&str; 16] = [
@@ -360,6 +375,13 @@ impl Codegen {
         let expr = expr.trim();
         if expr.is_empty() {
             return (0, None, None);
+        }
+        // 纯数字算术表达式 (含括号、*、+、-): 在交给 find_expr_operator 之前先
+        // 尝试求值. 典型样本: `.altinstructions` 里 `.long (20*32+ 2)` — 整个
+        // 表达式是一个"无符号名"的立即数, 但因为带括号/星号, 老代码会把它整串
+        // 当 symbol 名发出去, 链接时报 undefined reference to '(20*32+ 2)'.
+        if let Some(v) = Self::eval_pure_numeric_arith(expr) {
+            return (v, None, None);
         }
         // 查找 '-' 和 '+' 操作符 (不在引号/括号内)
         let (expr_before, op, expr_after) = Self::find_expr_operator(expr);
@@ -427,13 +449,11 @@ impl Codegen {
                 }
             }
         }
-        // 纯数字
-        if let Some(hex) = expr.strip_prefix("0x").or_else(|| expr.strip_prefix("0X")) {
-            if let Ok(v) = i64::from_str_radix(hex, 16) {
-                return (v, false);
-            }
-        }
-        if let Ok(v) = expr.parse::<i64>() {
+        // 纯数字。十六进制必须按 **u64** 宽度接受: `0xdeadbeefcafebabe` 这类 64 位全宽
+        // 常量超过 `i64::MAX`, 旧实现 `i64::from_str_radix` 直接失败 ⇒ 落到「其他符号名」
+        // 分支, 于是 `.quad 0xdeadbeefcafebabe` 变成一条**针对数字文本的符号引用**。
+        // GAS 把它当绝对量编码, 不产生任何重定位 —— 这里必须与 GAS 一致。
+        if let Some(v) = Self::parse_asm_number(expr) {
             return (v, false);
         }
         // 其他符号名
@@ -442,13 +462,144 @@ impl Codegen {
         }
         (0, false)
     }
-    pub(crate) fn parse_asm_imm_token(s: &str) -> Option<i64> {
-        let s = s.trim().trim_end_matches(',');
-        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            i64::from_str_radix(hex, 16).ok()
-        } else {
-            s.parse().ok()
+
+    /// asm 数据伪指令里的数值字面量: 十进制(可带符号) 与 0x/0X 十六进制。
+    /// 十六进制按 u64 接受后再按位当作 i64 (GAS 对 `.quad` 的处理口径),
+    /// 因此「看起来像数字」的串一律**不会**被误判成符号名。
+    pub(crate) fn parse_asm_number(expr: &str) -> Option<i64> {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return None;
         }
+        if let Some(hex) = expr.strip_prefix("0x").or_else(|| expr.strip_prefix("0X")) {
+            if let Ok(v) = u64::from_str_radix(hex, 16) {
+                return Some(v as i64);
+            }
+            return None;
+        }
+        if let Ok(v) = expr.parse::<i64>() {
+            return Some(v);
+        }
+        // 无符号十进制 (0..u64::MAX) 也是合法常量, 例如 `.quad 18446744073709551615`。
+        expr.parse::<u64>().ok().map(|v| v as i64)
+    }
+
+    /// 求值"纯数字算术表达式": 仅由数字、空白、括号以及 + - * 组成 (GAS 对
+    /// `.long (20*32+ 2)` 这类 CPU 位号宏的立即数展开). 遇到任何字母/下划线
+    /// 或其他符号直接返回 None, 让上层走 symbol ± number 路径.
+    ///
+    /// 手写一个最小 Pratt parser (优先级: `*` > `+` `-`, 支持括号). 不引入
+    /// 外部依赖. 返回 None 当表达式含非数字 token 或求值失败.
+    pub(crate) fn eval_pure_numeric_arith(expr: &str) -> Option<i64> {
+        let s = expr.trim();
+        if s.is_empty() {
+            return None;
+        }
+        // 快速前置过滤: 不允许出现字母或下划线 (那一定是 symbol 引用).
+        if s.chars().any(|c| c.is_ascii_alphabetic() || c == '_') {
+            return None;
+        }
+        // 再过滤: 只允许数字、空白、括号、+ - * . ('.' 用作 PC, 但在纯数字上下文
+        // 出现说明不是纯数字, 直接 None).
+        if s.chars().any(|c| {
+            !c.is_ascii_digit()
+                && !c.is_ascii_whitespace()
+                && c != '('
+                && c != ')'
+                && c != '+'
+                && c != '-'
+                && c != '*'
+        }) {
+            return None;
+        }
+        let bytes = s.as_bytes();
+        let mut pos: usize = 0;
+        Self::parse_arith_expr(bytes, &mut pos)
+    }
+
+    fn parse_arith_expr(b: &[u8], pos: &mut usize) -> Option<i64> {
+        let mut lhs = Self::parse_arith_term(b, pos)?;
+        loop {
+            Self::skip_ws(b, pos);
+            if *pos >= b.len() {
+                return Some(lhs);
+            }
+            let op = b[*pos];
+            if op != b'+' && op != b'-' {
+                return Some(lhs);
+            }
+            *pos += 1;
+            let rhs = Self::parse_arith_term(b, pos)?;
+            lhs = if op == b'+' {
+                lhs.checked_add(rhs)?
+            } else {
+                lhs.checked_sub(rhs)?
+            };
+        }
+    }
+
+    fn parse_arith_term(b: &[u8], pos: &mut usize) -> Option<i64> {
+        let mut lhs = Self::parse_arith_atom(b, pos)?;
+        loop {
+            Self::skip_ws(b, pos);
+            if *pos >= b.len() || b[*pos] != b'*' {
+                return Some(lhs);
+            }
+            *pos += 1;
+            let rhs = Self::parse_arith_atom(b, pos)?;
+            lhs = lhs.checked_mul(rhs)?;
+        }
+    }
+
+    fn parse_arith_atom(b: &[u8], pos: &mut usize) -> Option<i64> {
+        Self::skip_ws(b, pos);
+        if *pos >= b.len() {
+            return None;
+        }
+        match b[*pos] {
+            b'(' => {
+                *pos += 1;
+                let v = Self::parse_arith_expr(b, pos)?;
+                Self::skip_ws(b, pos);
+                if *pos >= b.len() || b[*pos] != b')' {
+                    return None;
+                }
+                *pos += 1;
+                Some(v)
+            },
+            b'-' => {
+                *pos += 1;
+                let v = Self::parse_arith_atom(b, pos)?;
+                Some(v.checked_neg()?)
+            },
+            b'+' => {
+                *pos += 1;
+                Self::parse_arith_atom(b, pos)
+            },
+            c if c.is_ascii_digit() => {
+                let start = *pos;
+                while *pos < b.len() && b[*pos].is_ascii_digit() {
+                    *pos += 1;
+                }
+                std::str::from_utf8(&b[start..*pos])
+                    .ok()?
+                    .parse::<i64>()
+                    .ok()
+            },
+            _ => None,
+        }
+    }
+
+    fn skip_ws(b: &[u8], pos: &mut usize) {
+        while *pos < b.len() && b[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    }
+    pub(crate) fn parse_asm_imm_token(s: &str) -> Option<i64> {
+        // 与数据伪指令共用同一份数值判据 (旧写法只按 i64 解 16 进制,
+        // 与 `parse_asm_expr_atom` 不一致 ⇒ 同一个字面量在不同路径一边是立即数、
+        // 一边是符号)。
+        Self::parse_asm_number(s.trim().trim_end_matches(','))
     }
     fn parse_asm_mem(s: &str) -> AsmOperand {
         // 格式: [disp](%base[,%idx[,scale]])
@@ -1013,5 +1164,27 @@ impl Codegen {
             }
         }
         expr.to_string()
+    }
+}
+
+// asm_source 的数据容器接入 (x86_64 只实现基础面)。
+//
+// x86_64 的 -S 文本由反汇编自己刚编码的字节得到, 不保存用户 asm 原文容器,
+// 因此只实现 AsmOutcomeSink 而不实现 AsmStmtSink —— 能力差异留在类型上,
+// 不用空实现掩盖。
+impl crate::codegen::shared::asm_source::AsmOutcomeSink for Codegen {
+    fn pc(&self) -> u64 {
+        self.code.len() as u64
+    }
+    fn push_code(&mut self, bytes: &[u8]) {
+        // 走 `emit` 而不是直接追写 `self.code`：「一条指令被发出去了」必须只有一个出口，
+        // 否则任何以「上一次发射」为依据的事实（如求值落点的持有记录）在这里会被静默绕过。
+        self.emit_insn(&Insn::raw(bytes));
+    }
+    fn save_passthrough_region(&mut self, pc: u64, lines: Vec<String>) {
+        self.asm_passthrough_regions.push((pc, lines));
+    }
+    fn add_passthrough_records(&mut self, recs: Vec<AsmPassthroughRecord>) {
+        self.asm_passthrough.extend(recs);
     }
 }

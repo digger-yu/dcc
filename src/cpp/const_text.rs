@@ -45,9 +45,15 @@ pub fn parse_integer_literal_text(text: &str) -> Option<i128> {
     {
         return None;
     }
-    // 剥掉整数后缀 (u/U/l/L 的任意组合)
-    let digits = t.trim_end_matches(['u', 'U', 'l', 'L']);
-    if digits.is_empty() {
+    // 后缀语法只有一份真源: `crate::tokens::strip_int_suffix` (u/U/l/L 任意组合
+    // + C23 `wb`/`uwb` + C99 虚数 i/I/j/J)。
+    //
+    // 但本函数**不接受虚数后缀**: 调用点是枚举量初值 / case 标签 / 非类型模板实参,
+    // `3i` 在那里不是整数常量。真源会把 `i` 剥掉, 于是照抄它会静默得到 3 —— 与本文件
+    // 「解不出就 None, 绝不静默给值」的口径相反, 所以在委托之前先把这一形拒掉。
+    let imaginary = t.ends_with(|c: char| "iIjJ".contains(c));
+    let digits = crate::tokens::strip_int_suffix(t);
+    if imaginary || digits.is_empty() {
         return None;
     }
     let cleaned: String = digits.chars().filter(|&c| c != '\'').collect();
@@ -486,7 +492,7 @@ pub fn char_escape_body_value(body: &str) -> i64 {
 /// 里首个能表示者), 抽成单一真源是因为同一件事有两处需要它:
 ///
 /// * `src/cpp/sema.rs` 给整数字面量推 HIR 类型 (以前硬写 `Integer{bits:32}`);
-/// * `src/ssa.rs` 的 SSA→AST 重建 —— `Operand::Int(i128)` 本身无类型, 常量节点
+/// * `src/ssa/expr_rebuild.rs` 的 SSA→AST 重建 —— `Operand::Int(i128)` 本身无类型, 常量节点
 ///   的 `ty` 决定立即数物化宽度与 `usual_arith_type` 的推导结果。
 ///
 /// 局限 (已记录): 本函数只看量级。字面量的**后缀** (`1L << 40` 这类小量级 +

@@ -7,6 +7,8 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::emit::gas::{gp as gas_gp, REG32 as GAS_REG32, REG64 as GAS_REG64};
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -44,11 +46,22 @@ impl Codegen {
             && is_unsigned;
         if !is_cmp && !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Mul | BinOp::Shl | BinOp::Shr)
         {
+            // P9 方案 C: REX 前缀与 opcode+ModRM 合并为单条 raw_with_gas,
+            // 不再分成两次 emit_insn (否则 gas_text 丢了整条指令, 且发射两份 record).
             // Add/Sub/And/Or/Xor (0x01/0x29/...): dst 在 r/m 字段 (需 REX.B),
-            // src 在 reg 字段 (需 REX.R). 二者独立判断, 不可 else-if,
-            // 否则双高位寄存器时 REX.B 丢失, dst 被截断为 dst&7.
-            // Note: Shl/Shr/Mul/Div/Mod emit their own REX prefixes internally.
+            // src 在 reg 字段 (需 REX.R). 二者独立判断, 不可 else-if.
             // REX.W=0 for 32-bit ops (auto zero-extend), REX.W=1 for 64-bit ops.
+        }
+        let r = (src & 7) << 3;
+        let m = dst & 7;
+        // GAS 宽度: 32 位用 %eXX, 64 位用 %rXX.
+        let (src_name, dst_name): (&str, &str) = if use_32bit {
+            (GAS_REG32[(src & 15) as usize], GAS_REG32[(dst & 15) as usize])
+        } else {
+            (GAS_REG64[(src & 15) as usize], GAS_REG64[(dst & 15) as usize])
+        };
+        // 通用: 拼完整 REX 前缀 (Add/Sub/And/Or/Xor 用).
+        let build_rex = |use_32bit: bool| -> u8 {
             let mut rex = if use_32bit { 0x40u8 } else { 0x48u8 };
             if src >= 8 {
                 rex |= 0x04;
@@ -56,26 +69,76 @@ impl Codegen {
             if dst >= 8 {
                 rex |= 0x01;
             }
-            self.emit(&[rex]);
-        }
-        let r = (src & 7) << 3;
-        let m = dst & 7;
+            rex
+        };
         match op {
-            BinOp::Add => self.emit(&[0x01, 0xC0 | r | m]),
-            BinOp::Sub => self.emit(&[0x29, 0xC0 | r | m]),
-            BinOp::And => self.emit(&[0x21, 0xC0 | r | m]),
-            BinOp::Or => self.emit(&[0x09, 0xC0 | r | m]),
-            BinOp::Xor => self.emit(&[0x31, 0xC0 | r | m]),
+            BinOp::Add => {
+                let modrm = 0xC0 | r | m;
+                let rex = build_rex(use_32bit);
+                let bytes: Vec<u8> = if rex != 0x40 {
+                    vec![rex, 0x01, modrm]
+                } else {
+                    vec![0x01, modrm]
+                };
+                // AT&T: add src, dst (reg 字段=src 在前, r/m=dst 在后).
+                let gas = format!("add {src_name}, {dst_name}");
+                self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            },
+            BinOp::Sub => {
+                let modrm = 0xC0 | r | m;
+                let rex = build_rex(use_32bit);
+                let bytes: Vec<u8> = if rex != 0x40 {
+                    vec![rex, 0x29, modrm]
+                } else {
+                    vec![0x29, modrm]
+                };
+                let gas = format!("sub {src_name}, {dst_name}");
+                self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            },
+            BinOp::And => {
+                let modrm = 0xC0 | r | m;
+                let rex = build_rex(use_32bit);
+                let bytes: Vec<u8> = if rex != 0x40 {
+                    vec![rex, 0x21, modrm]
+                } else {
+                    vec![0x21, modrm]
+                };
+                let gas = format!("and {src_name}, {dst_name}");
+                self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            },
+            BinOp::Or => {
+                let modrm = 0xC0 | r | m;
+                let rex = build_rex(use_32bit);
+                let bytes: Vec<u8> = if rex != 0x40 {
+                    vec![rex, 0x09, modrm]
+                } else {
+                    vec![0x09, modrm]
+                };
+                let gas = format!("or {src_name}, {dst_name}");
+                self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            },
+            BinOp::Xor => {
+                let modrm = 0xC0 | r | m;
+                let rex = build_rex(use_32bit);
+                let bytes: Vec<u8> = if rex != 0x40 {
+                    vec![rex, 0x31, modrm]
+                } else {
+                    vec![0x31, modrm]
+                };
+                let gas = format!("xor {src_name}, {dst_name}");
+                self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            },
             BinOp::Mul => {
-                // imul dst, src: dst is in reg field (needs REX.R), src in r/m (needs REX.B)
-                let mut rex = 0x48u8;
-                if dst >= 8 {
-                    rex |= 0x04;
-                }
-                if src >= 8 {
-                    rex |= 0x01;
-                }
-                self.emit(&[rex, 0x0F, 0xAF, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+                // imul dst, src: 总是 B64 (REX.W=1). 走 ImulRm typed opcode 保带 GAS.
+                let insn =
+                    Insn::imul_rm_reg(crate::codegen::shared::asm_operand::Width::B64, dst, src);
+                use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                let gas = format!(
+                    "imul {}, {}",
+                    GAS_REG64[(src & 15) as usize],
+                    GAS_REG64[(dst & 15) as usize]
+                );
+                self.emit_insn(&insn.with_gas(gas));
             },
             BinOp::Div | BinOp::Mod => {
                 // 有符号: cqto (符号扩展 rax→rdx:rax) + idiv
@@ -84,49 +147,162 @@ impl Codegen {
                 let op_size = lt.size().max(rt.size());
                 let need_zero_ext = !is_signed && op_size <= 4;
                 if src == 2 {
-                    self.emit(&[0x52]); // push rdx (save divisor)
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
+                            op: crate::codegen::x86_64::opcode::StackOp::Push,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                2,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    )); // push rdx (save divisor)
                 }
                 if dst != 0 {
                     self.mov(0, dst); // rax = 被除数
                 }
                 // 零扩展被除数 (rax) 从32位到64位
                 if need_zero_ext {
-                    self.emit(&[0x89, 0xC0]); // mov eax, eax (zero-extends to rax)
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: crate::codegen::shared::asm_operand::Width::B32,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                            ),
+                        },
+                        &[],
+                    )); // mov eax, eax (zero-extends to rax)
                 }
                 if src == 2 {
-                    self.emit(&[0x59]); // pop rcx (restore divisor)
-                                        // 零扩展除数 (rcx) 从32位到64位
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
+                            op: crate::codegen::x86_64::opcode::StackOp::Pop,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                1,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    )); // pop rcx (restore divisor)
+                        // 零扩展除数 (rcx) 从32位到64位
                     if need_zero_ext {
-                        self.emit(&[0x89, 0xC9]); // mov ecx, ecx (zero-extends to rcx)
+                        self.emit_insn(&Insn::new(
+                            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                rip_relative: false,
+                                width: crate::codegen::shared::asm_operand::Width::B32,
+                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    1,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                ),
+                                src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    1,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                ),
+                            },
+                            &[],
+                        )); // mov ecx, ecx (zero-extends to rcx)
                     }
                     if is_signed {
-                        self.emit(&[0x48, 0x99]); // cqto
-                        self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx
+                        self.emit_insn(&Insn::sign_extend_rax_to_rdx(
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        )); // cqto
+                        self.emit_insn(&Insn::idiv_rm_reg_b64(1)); // idiv rcx
                     } else {
-                        self.emit(&[0x48, 0x31, 0xD2]); // xor rdx, rdx
-                        self.emit(&[0x48, 0xF7, 0xF1]); // div rcx
+                        // P11: xor rdx, rdx via typed opcode.
+                        let insn = Insn::new(
+                            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                                width: crate::codegen::shared::asm_operand::Width::B64,
+                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    2,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                                src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    2,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                            },
+                            &[],
+                        );
+                        if !self.emit_insn(&insn) {
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                    op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        2,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        2,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                },
+                                &[],
+                            )); // xor rdx, rdx
+                        }
+                        self.emit_insn(&Insn::div_rm_reg_b64(1)); // div rcx
                     }
                 } else {
                     // 零扩展除数从32位到64位
                     if need_zero_ext {
                         // mov src, src (zero-extends to 64-bit)
-                        let src_byte = src & 7;
-                        self.emit(&[0x89, 0xC0 | (src_byte << 3) | src_byte]);
+                        self.emit_insn(&Insn::mov_rm_reg(
+                            crate::codegen::shared::asm_operand::Width::B32,
+                            src,
+                            src,
+                        ));
                     }
                     if is_signed {
-                        self.emit(&[0x48, 0x99]); // cqto
-                        let mut rex = 0x48u8;
-                        if src >= 8 {
-                            rex |= 0x41;
-                        }
-                        self.emit(&[rex, 0xF7, 0xF8 | (src & 7)]); // idiv src
+                        self.emit_insn(&Insn::sign_extend_rax_to_rdx(
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        )); // cqto
+                        self.emit_insn(&Insn::idiv_rm_reg_b64(src));
+                    // idiv src
                     } else {
-                        self.emit(&[0x48, 0x31, 0xD2]); // xor rdx, rdx
-                        let mut rex = 0x48u8;
-                        if src >= 8 {
-                            rex |= 0x41;
+                        // P11: xor rdx, rdx via typed opcode.
+                        let insn = Insn::new(
+                            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                                width: crate::codegen::shared::asm_operand::Width::B64,
+                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    2,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                                src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    2,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                            },
+                            &[],
+                        );
+                        if !self.emit_insn(&insn) {
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                    op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        2,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        2,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                },
+                                &[],
+                            )); // xor rdx, rdx
                         }
-                        self.emit(&[rex, 0xF7, 0xF0 | (src & 7)]); // div src
+                        self.emit_insn(&Insn::div_rm_reg_b64(src));
+                        // div src
                     }
                 }
                 if matches!(op, BinOp::Mod) {
@@ -146,33 +322,35 @@ impl Codegen {
                     0xE8 // shr: 逻辑右移, 高位补 0
                 };
                 if src == 1 {
-                    // 移位量已在 cl
-                    let mut rex = 0x48u8;
-                    if dst >= 8 {
-                        rex |= 0x41;
-                    }
-                    self.emit(&[rex, 0xD3, sub | m]);
+                    // 移位量已在 cl; sub 为 0xE0/0xE8/0xF8, ModRM /n 字段在 bit[5:3].
+                    let op_field = (sub >> 3) & 0x07;
+                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, dst));
                 } else if dst == 1 {
                     // dst=rcx 且移位量在 src: xchg 后在 src 上移位, 再搬回 rcx
+                    self.emit_insn(&Insn::xchg_reg(
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        1,
+                        src,
+                        false,
+                    )); // xchg rcx, src
+                    let op_field = (sub >> 3) & 0x07;
+                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, src)); // shl/shr src, cl
+                                                                            // mov rcx, src: 手写用 0x8B (mov r/m64, r64 反向), 非 0x89 形式; 保留 raw.
                     let mut rex = 0x48u8;
                     if src >= 8 {
                         rex |= 0x41;
                     }
-                    self.emit(&[rex, 0x87, 0xC8 | (src & 7)]); // xchg rcx, src
-                    self.emit(&[rex, 0xD3, sub | (src & 7)]); // shl/shr src, cl
-                    self.emit(&[rex, 0x8B, 0xC8 | (src & 7)]); // mov rcx, src
+                    self.emit_insn(&Insn::raw_bytes(&[rex, 0x8B, 0xC8 | (src & 7)]));
+                // mov rcx, src
                 } else {
                     // 移位量搬到 cl 后对 dst 移位
                     let mut rex1 = 0x48u8;
                     if src >= 8 {
                         rex1 |= 0x41;
                     }
-                    self.emit(&[rex1, 0x8B, 0xC8 | (src & 7)]); // mov rcx, src
-                    let mut rex = 0x48u8;
-                    if dst >= 8 {
-                        rex |= 0x41;
-                    }
-                    self.emit(&[rex, 0xD3, sub | m]);
+                    self.emit_insn(&Insn::raw_bytes(&[rex1, 0x8B, 0xC8 | (src & 7)])); // mov rcx, src
+                    let op_field = (sub >> 3) & 0x07;
+                    self.emit_insn(&Insn::shift_reg_cl_b64(op_field, dst));
                 }
             },
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne => {
@@ -189,50 +367,73 @@ impl Codegen {
                     self.zero_extend_for_cmp(dst, lt);
                     self.zero_extend_for_cmp(src, rt);
                 }
-                let mut rex = if use_32bit { 0u8 } else { 0x48u8 };
-                if src >= 8 {
-                    rex |= 0x44;
-                } else if dst >= 8 {
-                    rex |= 0x41;
-                }
-                if rex != 0 {
-                    self.emit(&[rex]);
-                }
-                self.emit(&[0x39, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
-                let cc = match op {
-                    BinOp::Lt => {
-                        if is_signed {
-                            0x9C
-                        } else {
-                            0x92
-                        }
-                    },
-                    BinOp::Le => {
-                        if is_signed {
-                            0x9E
-                        } else {
-                            0x96
-                        }
-                    },
-                    BinOp::Gt => {
-                        if is_signed {
-                            0x9F
-                        } else {
-                            0x97
-                        }
-                    },
-                    BinOp::Ge => {
-                        if is_signed {
-                            0x9D
-                        } else {
-                            0x93
-                        }
-                    },
-                    BinOp::EqEq => 0x94,
-                    BinOp::Ne => 0x95,
-                    _ => unreachable!(),
+                // `cmp r/m(dst), r(src)`：dst 在 r/m 字段 ⇒ 只可能贡献 REX.B，src 在 reg
+                // 字段 ⇒ 只可能贡献 REX.R。两个字段各自独立判，不可 else-if：P16 把右操作数
+                // 暂存号从写死的 %rcx 换成候选表首号（%r8）之后，「src 与 dst 同属高 8 号」
+                // 从死分支变成常走分支，漏掉的 REX.B 会让 `cmp %r8d,%r12d` 解码成
+                // `cmp %r8d,%esp`（mod=3 rm=100 是非法编码，objdump 直接点名 %esp）。
+                // 位序判据由 `rex_matrix::binop_matrix` 穷举锁住，产物级判据见
+                // scripts/check_rex_hygiene.sh。
+                // P9 方案 C: cmp+setcc+movzbq 合并发射时挂 gas_text, 避免事后反推.
+                let (cmp_src_name, cmp_dst_name): (&str, &str) = if use_32bit {
+                    (GAS_REG32[(src & 15) as usize], GAS_REG32[(dst & 15) as usize])
+                } else {
+                    (GAS_REG64[(src & 15) as usize], GAS_REG64[(dst & 15) as usize])
                 };
-                self.emit(&[0x0F, cc, 0xC0, 0x48, 0x0F, 0xB6, 0xC0]);
+                // AT&T 序: cmp src, dst (reg 字段在前, r/m 字段在后).
+                let cmp_insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Cmp,
+                        width: if use_32bit {
+                            crate::codegen::shared::asm_operand::Width::B32
+                        } else {
+                            crate::codegen::shared::asm_operand::Width::B64
+                        },
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            dst,
+                            if use_32bit {
+                                crate::codegen::shared::asm_operand::Width::B32
+                            } else {
+                                crate::codegen::shared::asm_operand::Width::B64
+                            },
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            src,
+                            if use_32bit {
+                                crate::codegen::shared::asm_operand::Width::B32
+                            } else {
+                                crate::codegen::shared::asm_operand::Width::B64
+                            },
+                        ),
+                    },
+                    &[],
+                );
+                self.emit_insn(&cmp_insn.with_gas(format!("cmp {cmp_src_name}, {cmp_dst_name}")));
+                // setcc al + movzbq %al, %rax 拆开各自挂 gas.
+                let (cc_letter, cond_code): (&str, crate::codegen::x86_64::opcode::CondCode) =
+                    match op {
+                        BinOp::Lt if is_signed => {
+                            ("setl", crate::codegen::x86_64::opcode::CondCode::Lt)
+                        },
+                        BinOp::Lt => ("setb", crate::codegen::x86_64::opcode::CondCode::B),
+                        BinOp::Le if is_signed => {
+                            ("setle", crate::codegen::x86_64::opcode::CondCode::Le)
+                        },
+                        BinOp::Le => ("setbe", crate::codegen::x86_64::opcode::CondCode::Be),
+                        BinOp::Gt if is_signed => {
+                            ("setg", crate::codegen::x86_64::opcode::CondCode::Gt)
+                        },
+                        BinOp::Gt => ("seta", crate::codegen::x86_64::opcode::CondCode::A),
+                        BinOp::Ge if is_signed => {
+                            ("setge", crate::codegen::x86_64::opcode::CondCode::Ge)
+                        },
+                        BinOp::Ge => ("setae", crate::codegen::x86_64::opcode::CondCode::Ae),
+                        BinOp::EqEq => ("sete", crate::codegen::x86_64::opcode::CondCode::Eq),
+                        BinOp::Ne => ("setne", crate::codegen::x86_64::opcode::CondCode::Ne),
+                        _ => unreachable!(),
+                    };
+                self.emit_insn(&Insn::setcc_reg(cond_code, 0).with_gas(format!("{cc_letter} %al")));
+                self.emit_insn(&Insn::raw_with_gas(&[0x48, 0x0F, 0xB6, 0xC0], "movzbq %al, %rax"));
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -369,6 +570,17 @@ impl Codegen {
                     let n = size.max(1);
                     return (f as f32).to_bits().to_le_bytes()[..n].to_vec();
                 }
+                // 目标是 long double (16 字节对象): 把 f64 提升为真 80-bit
+                // 编码. 否则写出去的 f64 位型会被读侧 `fld tbyte` 当 80-bit
+                // x87 解释成 garbage long double. 这是 960215-1 / align-2 中
+                // 形如 `long double C = 2;` / `{ 'e', 27.0 }` 这种 "字面量
+                // 被求值成 F64 字段却要落到 16 字节槽" 场景的兜底修复.
+                if size >= 16 {
+                    let ld = crate::float80::from_f64(f);
+                    let mut out = ld.to_vec();
+                    out.resize(size, 0);
+                    return out;
+                }
                 let bytes = f.to_bits().to_le_bytes();
                 let mut b = bytes[..size.min(8)].to_vec();
                 if b.len() < size {
@@ -413,7 +625,7 @@ impl Codegen {
         // 下方 _ 分支会被 0 填充 (char buf[][8] = {"hello"} 元素全为 0)。
         // 指针类型由调用方在 Ptr 上下文特判 (emit_string_ptr_slot);
         // 此处 (char 数组元素等) 返回内容字节。
-        if let Expr::String { data, .. } = e {
+        if let Expr::String { data, .. } = const_eval::unwrap_string_cast(e) {
             // 截断到 width (如 char[3] = "1234" 只取前 3 字节 "123")
             let mut d = data.clone();
             if width > 0 && d.len() > width {
@@ -489,7 +701,7 @@ impl Codegen {
             let size = width.max(8);
             if let Some((off, sec)) = rel {
                 let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
-                let prefixed = self.c_label_to_asm(&label.name);
+                let prefixed = self.c_label_to_asm_resolve_nested(&label.name);
                 self.pending_data64_rels
                     .push((off, prefixed, sec, rel_type, 0));
             }
@@ -507,8 +719,8 @@ impl Codegen {
         {
             let (la, lb) = (Self::extract_label_addr(l), Self::extract_label_addr(r));
             if let (Some(label_a), Some(label_b)) = (la, lb) {
-                let prefixed_a = self.c_label_to_asm(&label_a);
-                let prefixed_b = self.c_label_to_asm(&label_b);
+                let prefixed_a = self.c_label_to_asm_resolve_nested(&label_a);
+                let prefixed_b = self.c_label_to_asm_resolve_nested(&label_b);
                 if let Some((off, _sec)) = rel {
                     let size = width.max(4);
                     self.pending_label_diff_rels
@@ -797,38 +1009,13 @@ impl Codegen {
         let byte_off = offset.min(data.len());
         self.emit_string_ptr_slot(rel, &data[byte_off..], rodata_slots)
     }
+    /// 副作用判据：**实体已移到后端无关的语义层**（`crate::semantics::expr_has_side_effects`）。
+    ///
+    /// 为什么：同一件判据 codegen（复合赋值单求值）与 SSA 构建器（自增自减/复合赋值的
+    /// 读—改—写）两边都要用，只写在后端里会让 SSA 侧没法区分「重复降级无害」与
+    /// 「把 `i++` 跑两遍」。这里保留 `Self::` 入口是为了不拆改动 20 多个调用点。
     pub(crate) fn expr_has_side_effects(e: &Expr) -> bool {
-        match e {
-            Expr::Unary { op, e: inner, .. } => {
-                matches!(op, UnOp::Neg) // PreDecr/PostDecr/PreIncr/PostIncr are separate variants
-                    || Self::expr_has_side_effects(inner)
-            },
-            Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
-                Self::expr_has_side_effects(l) || Self::expr_has_side_effects(r)
-            },
-            Expr::Assign { .. } => true,
-            Expr::Call { .. } => true,
-            Expr::PreInc { .. }
-            | Expr::PreDec { .. }
-            | Expr::PostInc { .. }
-            | Expr::PostDec { .. } => true,
-            Expr::Deref { e, .. }
-            | Expr::Cast { e, .. }
-            | Expr::Real { e, .. }
-            | Expr::Imag { e, .. } => Self::expr_has_side_effects(e),
-            Expr::Index { arr, idx, .. } => {
-                Self::expr_has_side_effects(arr) || Self::expr_has_side_effects(idx)
-            },
-            Expr::Member { expr, .. } => Self::expr_has_side_effects(expr),
-            Expr::Cond {
-                cond, then_, else_, ..
-            } => {
-                Self::expr_has_side_effects(cond)
-                    || Self::expr_has_side_effects(then_)
-                    || Self::expr_has_side_effects(else_)
-            },
-            _ => false,
-        }
+        crate::semantics::expr_has_side_effects(e)
     }
     pub(crate) fn expr_span(e: &Expr) -> &crate::diagnostics::Span {
         match e {
@@ -866,6 +1053,7 @@ impl Codegen {
             | Expr::AsmExpr { span, .. }
             | Expr::LabelAddr { span, .. }
             | Expr::VaArg { span, .. }
+            | Expr::VaArgPack { span, .. }
             | Expr::Offsetof { span, .. } => span,
         }
     }
@@ -891,73 +1079,10 @@ impl Codegen {
         }
         (fallback_file, line, span.col)
     }
+    /// 结构相等判据：**实体已移到后端无关的语义层**，与上面的副作用判据同一理由
+    /// （复合赋值的「r 里哪一半是 lvalue 拷贝」在 codegen 与 SSA 两侧都要判）。
     pub(crate) fn exprs_structurally_equal(a: &Expr, b: &Expr) -> bool {
-        match (a, b) {
-            (Expr::Ident { name: na, .. }, Expr::Ident { name: nb, .. }) => na.name == nb.name,
-            (Expr::Int { v: va, .. }, Expr::Int { v: vb, .. }) => va == vb,
-            (Expr::Deref { e: ea, .. }, Expr::Deref { e: eb, .. }) => {
-                Self::exprs_structurally_equal(ea, eb)
-            },
-            (
-                Expr::Index {
-                    arr: aa, idx: ia, ..
-                },
-                Expr::Index {
-                    arr: ab, idx: ib, ..
-                },
-            ) => Self::exprs_structurally_equal(aa, ab) && Self::exprs_structurally_equal(ia, ib),
-            (
-                Expr::Member {
-                    expr: ea,
-                    field: fa,
-                    is_arrow: aa,
-                    ..
-                },
-                Expr::Member {
-                    expr: eb,
-                    field: fb,
-                    is_arrow: ab,
-                    ..
-                },
-            ) => aa == ab && fa.name == fb.name && Self::exprs_structurally_equal(ea, eb),
-            (Expr::Unary { op: oa, e: ea, .. }, Expr::Unary { op: ob, e: eb, .. }) => {
-                oa == ob && Self::exprs_structurally_equal(ea, eb)
-            },
-            (Expr::PreInc { e: ea, .. }, Expr::PreInc { e: eb, .. })
-            | (Expr::PreDec { e: ea, .. }, Expr::PreDec { e: eb, .. })
-            | (Expr::PostInc { e: ea, .. }, Expr::PostInc { e: eb, .. })
-            | (Expr::PostDec { e: ea, .. }, Expr::PostDec { e: eb, .. }) => {
-                Self::exprs_structurally_equal(ea, eb)
-            },
-            (
-                Expr::Binop {
-                    op: oa,
-                    l: la,
-                    r: ra,
-                    ..
-                },
-                Expr::Binop {
-                    op: ob,
-                    l: lb,
-                    r: rb,
-                    ..
-                },
-            ) => {
-                oa == ob
-                    && Self::exprs_structurally_equal(la, lb)
-                    && Self::exprs_structurally_equal(ra, rb)
-            },
-            (Expr::Cast { e: ea, .. }, Expr::Cast { e: eb, .. }) => {
-                Self::exprs_structurally_equal(ea, eb)
-            },
-            (Expr::Comma { l: la, r: ra, .. }, Expr::Comma { l: lb, r: rb, .. }) => {
-                Self::exprs_structurally_equal(la, lb) && Self::exprs_structurally_equal(ra, rb)
-            },
-            (Expr::AddrOf { e: ea, .. }, Expr::AddrOf { e: eb, .. }) => {
-                Self::exprs_structurally_equal(ea, eb)
-            },
-            _ => false,
-        }
+        crate::semantics::exprs_structurally_equal(a, b)
     }
     pub(crate) fn expr_warn(&self, e: &Expr, msg: &str) {
         eprintln!("{}", self.expr_warning(e, msg));
@@ -1019,75 +1144,8 @@ impl Codegen {
         // 一份经 f64 中转的副本（见 global.rs 中的根因注释）。
         crate::codegen::x86_64::mem::global::global_init_bytes(init, sz, is_float, ty)
     }
-    pub(crate) fn gp_reg_name_bits(idx: u8, bits: u8) -> Option<&'static str> {
-        Some(match (idx, bits) {
-            (0, 8) => "%al",
-            (0, 16) => "%ax",
-            (0, 32) => "%eax",
-            (0, 64) => "%rax",
-            (1, 8) => "%cl",
-            (1, 16) => "%cx",
-            (1, 32) => "%ecx",
-            (1, 64) => "%rcx",
-            (2, 8) => "%dl",
-            (2, 16) => "%dx",
-            (2, 32) => "%edx",
-            (2, 64) => "%rdx",
-            (3, 8) => "%bl",
-            (3, 16) => "%bx",
-            (3, 32) => "%ebx",
-            (3, 64) => "%rbx",
-            (4, 8) => "%spl",
-            (4, 16) => "%sp",
-            (4, 32) => "%esp",
-            (4, 64) => "%rsp",
-            (5, 8) => "%bpl",
-            (5, 16) => "%bp",
-            (5, 32) => "%ebp",
-            (5, 64) => "%rbp",
-            (6, 8) => "%sil",
-            (6, 16) => "%si",
-            (6, 32) => "%esi",
-            (6, 64) => "%rsi",
-            (7, 8) => "%dil",
-            (7, 16) => "%di",
-            (7, 32) => "%edi",
-            (7, 64) => "%rdi",
-            (8, 8) => "%r8b",
-            (8, 16) => "%r8w",
-            (8, 32) => "%r8d",
-            (8, 64) => "%r8",
-            (9, 8) => "%r9b",
-            (9, 16) => "%r9w",
-            (9, 32) => "%r9d",
-            (9, 64) => "%r9",
-            (10, 8) => "%r10b",
-            (10, 16) => "%r10w",
-            (10, 32) => "%r10d",
-            (10, 64) => "%r10",
-            (11, 8) => "%r11b",
-            (11, 16) => "%r11w",
-            (11, 32) => "%r11d",
-            (11, 64) => "%r11",
-            (12, 8) => "%r12b",
-            (12, 16) => "%r12w",
-            (12, 32) => "%r12d",
-            (12, 64) => "%r12",
-            (13, 8) => "%r13b",
-            (13, 16) => "%r13w",
-            (13, 32) => "%r13d",
-            (13, 64) => "%r13",
-            (14, 8) => "%r14b",
-            (14, 16) => "%r14w",
-            (14, 32) => "%r14d",
-            (14, 64) => "%r14",
-            (15, 8) => "%r15b",
-            (15, 16) => "%r15w",
-            (15, 32) => "%r15d",
-            (15, 64) => "%r15",
-            _ => return None,
-        })
-    }
+    // 号→名（含 AT&T 形态）只有一份表：`abi/regnames.rs::att_name_of_num`
+    // （Phase 6.1 的后半）。这里以前是与 `asm/expansion.rs` 逐字相同的第二份副本。
     pub(crate) fn has_field_data_in_range(ty: &Type, lo: usize, hi: usize) -> bool {
         match ty {
             Type::Struct(_, fields, _, false) => {
@@ -1437,78 +1495,17 @@ impl Codegen {
             kind: ExplicitRegKind::Gp,
         })
     }
+    /// 显式寄存器引用的名字 → (号, 位宽, 规范名)。名字表只有一份
+    /// （`abi/regnames.rs`，Phase 6.1）：这里以前是那张 68 条的本地拷贝，与
+    /// `asm/expansion.rs` 里那一份逐字相同（本轮逐条对拍确认），两份各自演化就会
+    /// 漂移。strict 口径不认 `%`、不认大写、不认 APX —— 扩大接受集会改变 asm 展开的
+    /// 字节，所以这个分寸由表里的 `percent_ok`/`extended` 逐条描述而不是堆在调用点。
     pub(crate) fn parse_reg_name_bits(name: &str) -> Option<(u8, u8, &'static str)> {
-        Some(match name {
-            "rax" => (0, 64, "rax"),
-            "eax" => (0, 32, "eax"),
-            "ax" => (0, 16, "ax"),
-            "al" => (0, 8, "al"),
-            "ah" => (0, 8, "ah"),
-            "rbx" => (3, 64, "rbx"),
-            "ebx" => (3, 32, "ebx"),
-            "bx" => (3, 16, "bx"),
-            "bl" => (3, 8, "bl"),
-            "bh" => (3, 8, "bh"),
-            "rcx" => (1, 64, "rcx"),
-            "ecx" => (1, 32, "ecx"),
-            "cx" => (1, 16, "cx"),
-            "cl" => (1, 8, "cl"),
-            "ch" => (1, 8, "ch"),
-            "rdx" => (2, 64, "rdx"),
-            "edx" => (2, 32, "edx"),
-            "dx" => (2, 16, "dx"),
-            "dl" => (2, 8, "dl"),
-            "dh" => (2, 8, "dh"),
-            "rsi" => (6, 64, "rsi"),
-            "esi" => (6, 32, "esi"),
-            "si" => (6, 16, "si"),
-            "sil" => (6, 8, "sil"),
-            "rdi" => (7, 64, "rdi"),
-            "edi" => (7, 32, "edi"),
-            "di" => (7, 16, "di"),
-            "dil" => (7, 8, "dil"),
-            "rsp" => (4, 64, "rsp"),
-            "esp" => (4, 32, "esp"),
-            "sp" => (4, 16, "sp"),
-            "spl" => (4, 8, "spl"),
-            "rbp" => (5, 64, "rbp"),
-            "ebp" => (5, 32, "ebp"),
-            "bp" => (5, 16, "bp"),
-            "bpl" => (5, 8, "bpl"),
-            "r8" => (8, 64, "r8"),
-            "r8d" => (8, 32, "r8d"),
-            "r8w" => (8, 16, "r8w"),
-            "r8b" => (8, 8, "r8b"),
-            "r9" => (9, 64, "r9"),
-            "r9d" => (9, 32, "r9d"),
-            "r9w" => (9, 16, "r9w"),
-            "r9b" => (9, 8, "r9b"),
-            "r10" => (10, 64, "r10"),
-            "r10d" => (10, 32, "r10d"),
-            "r10w" => (10, 16, "r10w"),
-            "r10b" => (10, 8, "r10b"),
-            "r11" => (11, 64, "r11"),
-            "r11d" => (11, 32, "r11d"),
-            "r11w" => (11, 16, "r11w"),
-            "r11b" => (11, 8, "r11b"),
-            "r12" => (12, 64, "r12"),
-            "r12d" => (12, 32, "r12d"),
-            "r12w" => (12, 16, "r12w"),
-            "r12b" => (12, 8, "r12b"),
-            "r13" => (13, 64, "r13"),
-            "r13d" => (13, 32, "r13d"),
-            "r13w" => (13, 16, "r13w"),
-            "r13b" => (13, 8, "r13b"),
-            "r14" => (14, 64, "r14"),
-            "r14d" => (14, 32, "r14d"),
-            "r14w" => (14, 16, "r14w"),
-            "r14b" => (14, 8, "r14b"),
-            "r15" => (15, 64, "r15"),
-            "r15d" => (15, 32, "r15d"),
-            "r15w" => (15, 16, "r15w"),
-            "r15b" => (15, 8, "r15b"),
-            _ => return None,
-        })
+        crate::codegen::x86_64::abi::regnames::lookup_reg_name(
+            name,
+            &crate::codegen::x86_64::abi::regnames::NAME_FORMS_STRICT,
+        )
+        .map(|e| (e.num, e.bits, e.name))
     }
     pub fn pos(&self) -> u64 {
         self.code.len() as u64

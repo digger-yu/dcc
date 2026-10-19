@@ -1,10 +1,12 @@
 // src/codegen/x86_64/codegen.rs - x86_64 Codegen 结构体定义
 // Phase 1b Migration: Extract struct from monolithic mod.rs
 
-use crate::ast::{Decl, Designator, Expr, Field, Program, Type};
+use crate::ast::{AddrSpace, Decl, Designator, Expr, Field, Program, Type};
 use crate::codegen::shared::elf;
 use crate::codegen::shared::elf::{ComdatGroup, ElfRela, ElfSection, ElfSym, ExtraRelaSection};
 use crate::codegen::x86_64::elf::attr_diag::AttrDiagFn;
+use crate::codegen::x86_64::ifunc;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::mem::global;
 use crate::codegen::x86_64::FuncDecl;
 use crate::const_eval;
@@ -58,18 +60,93 @@ pub struct Codegen {
     pub ubsan_ptr_refs: Vec<(u64, u64, u64)>,
     // 全局变量 (通过 lookup_global_info / lookup_global_by_key 受控访问)
     pub globals_raw: HashMap<String, GlobalVar>,
+    /// 符号 → 段地址空间（`__seg_fs` / `__seg_gs` 加在**对象本体**上）。
+    ///
+    /// 存在理由：对象本体的段不属于任何一个表达式的类型（它是**符号**的属性），
+    /// 而访存发射点是 `emit_global_addr/load/store` 这一族中央入口（66 个调用点）。
+    /// 把「哪个符号属于哪个段」记成一张表，前缀就只需要在那三个入口贴一次 ——
+    /// 若在调用点各贴各的，就是项目规范禁止的分阶段缺口。
+    ///
+    /// 与 pointee 一侧的段限定（`int __seg_gs *p`）是两条独立的轴：那条走类型系统
+    /// `QualType::addr_space`（见 `abi::tyclass::ptr_seg_prefix`），这张表只管符号本体。
+    pub global_seg: HashMap<String, AddrSpace>,
+    /// 局部**槽** → 该槽里的指针值所指向对象所在的段（`%gs`=0x65 / `%fs`=0x64）。
+    ///
+    /// 为什么必须有它（`-O2` 才出现的形，判据
+    /// `seg_qualifier_on_object_body_emits_segment_prefixes` 两档都跑）：`-O2` 的 SSA
+    /// 降把「对象本体带段限定的全局」的访问拆成两条语句 `t = &gv; *t = v;`（真源见
+    /// `src/ssa/build.rs` 的 `named_addr_operand`），而 `AddrOf` 造出的指针类型是就地新建的
+    /// `Ptr(QualType::new(obj_ty))`，**不带地址空间** —— `ptr_seg_prefix` 那条轴到这里
+    /// 必然为空。段信息只能在 codegen 侧按赋值流补回来：登记只发生在
+    /// 「左值是单个标识符」的赋值点（一处），查询只发生在
+    /// `abi::tyclass::seg_prefix_of_base`（一处）。
+    ///
+    /// 保守方向：任何其它赋值都会清除该槽的登记（宁可漏发也不误发）。
+    ///
+    /// **不进并行快照**：它是「一个函数体内推导出来的」逐函数状态，在
+    /// `compile_func` 入口清空、只由本函数体的赋值语句重新登记；并行 worker 里
+    /// 新造的 `Codegen` 从空表开始，与串行路径得到同一结果（快照反而会引入
+    /// 「跳函数残留」这条不一致）。
+    pub local_addr_seg: HashMap<String, u8>,
     // CompoundLit 去重缓存：同类型同内容的 CompoundLit 只物化一次
     // key = format!("{:?}", Expr) (类型 +inits 序列化),
     // value = (anon_name, rodata_offset)
     pub compound_lit_cache: HashMap<String, (String, u64)>,
-    pub frame_size: i64,
-    pub expr_depth: u32,     // 当前表达式嵌套深度 (用于帧临时槽分配)
+    /// 本函数帧布局的**解算结果**（P12 Phase 2）。
+    ///
+    /// 搬迁前这里同时有 `frame_size` / `vec_temp_off` 两个裸字段，与各消费者现场
+    /// 推算的算式构成「同一个帧坐标有多个理解」（实测 42 处 `-self.frame_size + 8`、
+    /// 10 处 `48 + temp_slots*8`）。现在帧里**解算后不再变**的坐标只有本表这一个出处；
+    /// 而 `sret_region_base` / `var_map_total_slots` / `sret_watermark` 仍是 Codegen 字段，
+    /// 因为它们是**生成期会往下压的游标**，不是布局读数。
+    ///
+    /// 初值取 `unresolved()`：它等于「旧公式喂旧零镜像」的结果，所以下游即使在
+    /// 解算之前读帧底坐标（串行/并行首函数、`naked` 早返）也与搬迁前逐字相同。
+    pub frame_layout: crate::codegen::x86_64::abi::layout::LayoutMap,
+    pub expr_depth: u32, // 当前表达式嵌套深度 (用于帧临时槽分配)
+    /// 晚分配站点的**发射序**计数（P12 Phase 5.1.a 配套，见 `Codegen::next_late_site`）。
+    /// 逐函数复位（与 `expr_depth` 同处）。
+    pub late_site_seq: u32,
+    /// §11.23 步 2：规划期为「发射期才会冒出来的帧内对象」预扣的槽数上界。
+    /// 由 `plan_late_slot_budget()` 一次写下，逐函数复位。
+    pub late_slot_budget: i64,
+    /// 发射期**实际**新增的槽数（只统计 `frame_planned` 之后的新名字 `register_var`）。
+    /// 它与 `late_slot_budget` 的差就是静态扫描的余量；超出即 `E1133`。
+    pub late_slot_used: i64,
+    /// 晚分配带的**字节游标**（§11.23 步 3）：带顶往下已吃了多少。它取代了
+    /// 「晚分配挤在变量区水位里 + `min_used` 夹逼」那套现场让步，逐函数复位。
+    pub late_var_cursor: i64,
+    /// 本函数的帧规划是否已经走完（`plan_late_slot_budget()` 的最后一件事）。
+    /// 只有在此之后的 `register_var` 新名字才算「晚分配」，才进 `late_slot_used`。
+    pub frame_planned: bool,
+    /// 最近一次「求值到基址」留下的**持有记录**：`Some(号)` 意思是「那个号里现在就是刚
+    /// 求出来的值」（Phase 5.1 前置一·下）。
+    ///
+    /// 为什么它可以被信任：失效点只有一个 —— `Codegen::emit`，即「又发了一条指令出去」。
+    /// 本轮已把函数体内所有绕开 `emit` 的直接追写收进 `emit`（nop 填充、`mov r13,r10`、
+    /// 内联 asm 的 `push_code`），所以「发了新指令但记录仍声称有效」这个形状在结构上不成立。
+    /// 写入点在 `gen_expr_value` 里、发生在它内部所有发射**之后**，顺序不能反。
+    pub eval_holding: Option<crate::location::RegId>,
+    /// **程序点级家覆盖**（Phase 5.1 前置二）：名字 → 「在这一段里它其实住在哪里」。
+    ///
+    /// 声明级的家（`homes`）只能回答「这个变量的家是哪个号」，而前置三需要的恰好是它的
+    /// 反面：在一段代码里（一个 call 序列）那个号**会被毁掉**，值暂时只在内存里。没有
+    /// 这一层，参数装载就会在「已存下、尚未取回」的窗口里读到被自己盖掉的号（形状与
+    /// 成因见 `abi/call.rs` 与 `src/ssa/regalloc.rs::AUTO_EXT_POOL` 的注释）。
+    ///
+    /// 只有一个读入口能看到它：`home_for`。地址类消费点也走同一个入口，所以「先查覆盖
+    /// 再查家表」的优先级在全后端只有一份。
+    pub home_overrides: HashMap<String, crate::location::Location>,
+    /// 延伸池家的保存槽（前置三的存/取两头都要的那个内存位置）。
+    ///
+    /// 在**规划期**建好（满足 H1：家在发射前定完），内容不随发射变化；每个条目就是一个
+    /// 住在 caller-saved 号里的自动绑定变量：它的号、它的槽偏移与它的宽度。
+    pub ext_home_saves: Vec<ExtHomeSave>,
     pub max_expr_depth: u32, // 最大表达式嵌套深度
     pub temp_slots: i32,     // 帧临时槽数量 (用于变量偏移计算)
     /// 已注册固定栈对象占用的 8 字节槽数。
     /// 只记录真实布局用量，不再为大数组创建 __pad_ 占位项。
     pub var_map_total_slots: i64,
-    pub vec_temp_off: i64, // 向量临时槽区基址 (r13 相对)
     pub vla_offsets: HashMap<String, i64>,
     pub vla_total_size: i64,
     /// 局部 variable-sized struct (含 VLA 字段) 的声明时绑定总大小槽:
@@ -81,7 +158,22 @@ pub struct Codegen {
     // 当前函数体含 VLA 声明：goto/break/continue 跳转前需恢复动态栈基，
     // 否则循环内重复进入 VLA 作用域会累积泄漏直至栈耗尽 (vla-dealloc-1)
     pub cur_func_has_vla: bool,
+    /// 当前函数是 `__attribute__((naked))`：没有序言/尾声，也没有帧，函数体就是用户的汇编。
+    ///
+    /// 两个读取方靠它区分形态（P12 Phase 5.2a）：
+    ///   * 内联 asm 的「保存/恢复守护」不得在 naked 函数里插 `push`/`pop` —— 栈是用户在管；
+    ///   * 而且这条路径上 `reset_reg_tracker()` 根本没跑，`RegBank` 的两个位图还是上一个
+    ///     函数的残值（那是旧代码就有的行为，本阶段不顺手改），据它算出的守护集合不可信。
+    pub cur_func_is_naked: bool,
     pub bf_rmw_depth: u32, // 位域 read-modify-write 嵌套深度 (动态帧槽分配)
+    /// 未配平的 `push`/`pop` 字节数 (push +8 / pop -8, 由 emit_insn 按
+    /// 类型化 Stack 指令累计)。SysV ABI 要求 **call 指令处** rsp 16 对齐;
+    /// 函数序章对齐后, 中途为"保存左值地址跨调用"而 push 的值会让 rsp
+    /// 偏离 8, 调用点的 sub frame_bytes 必须补回同样偏移, 否则被调方把
+    /// 第一个栈参按 16 对齐取 (va_arg 的 overflow 对齐、align>16 的
+    /// MEMORY 聚合), 整体错位 (pr92904: `v.b = f1(4,...)` 的 __int128
+    /// 高半读成栈上垃圾)。
+    pub stack_shift: i64,
     /// 向量 binop 操作数物化槽号。嵌套向量 binop 时每层结果槽 R 的
     /// 操作数物化到 R+1 (XMM 快速路径 R+1/R+2), 避免内层子表达式
     /// 结果覆盖外层已写入的结果槽 (pr23135: 链式 k0+k1+k3+...
@@ -100,6 +192,7 @@ pub struct Codegen {
     pub defined_funcs: HashSet<String>,                   // 本 TU 中有函数体的函数名
     pub error_attr_fns: HashSet<String>, // __attribute__((error)) 函数名 (调用时发射 ud2)
     pub pending_data_rels: Vec<(u64, String)>, // (disp32_pos, var_name) - 全局变量重定位
+    pub pending_data_rels_with_off: Vec<(u64, String, i32)>, // (disp32_pos, var_name, elem_off) - 带元素偏移的全局重定位(数组 static local 逐元素初始化)
     pub pending_sib_data_rels: Vec<(u64, String)>, // SIB base=101 (disp32 绝对寻址) - 需要 R_X86_64_32S
     pub data_section: Vec<u8>,                     // .data 节 (已初始化全局变量)
     pub bss_size: u64,                             // .bss 大小
@@ -187,10 +280,19 @@ pub struct Codegen {
     pub upvar_intermediate_offsets: HashMap<String, Vec<i64>>,
     // &&label 地址引用：(disp32_pos, label_name)
     pub label_addr_refs: Vec<(u64, String)>,
-    // register asm 变量绑定：变量名 → 寄存器编号
-    pub reg_bindings: HashMap<String, u8>,
-    // file-scope register asm 变量绑定：每个函数入口恢复
-    pub global_reg_bindings: HashMap<String, u8>,
+    /// 变量名 → **家** + 声明类型。这张表就是「哪些变量住物理寄存器」的唯一答案
+    /// （P12 Phase 4.1c 之前叫 `reg_bindings: HashMap<String,(u8,Type)>`；改成携带
+    /// `Location` 是为了 Phase 5 能表达 `Spill` 而不必再造第二张表）。
+    ///
+    /// 类型必须与家**同表携带**：绑定路径的读写要按声明宽度截断/扩展，与栈槽路径同一
+    /// 口径，否则同一个变量在两条通路下会给出不同的值（§7.16 实测）。
+    pub homes: HashMap<String, (crate::location::Location, Type)>,
+    // file-scope 绑定的家：每个函数入口恢复
+    pub global_homes: HashMap<String, (crate::location::Location, Type)>,
+    /// 全程序里「地址被取走」的对象根名；只有 `addr_escaped_done` 为真时才参与判定
+    /// （区分「扫过且为空」与「还没扫」）。判据本身在 `ast_gvn::addr_escaped_names`。
+    pub addr_escaped: std::collections::HashSet<String>,
+    pub addr_escaped_done: bool,
     // data 节 64 位符号引用重定位：(data_section_offset, symbol_name)
     /// (data_off, symbol, custom_sec, rel_type, addend) — addend 用于 &arr[i] 等
     pub pending_data64_rels: Vec<(u64, String, Option<usize>, u32, i64)>,
@@ -211,6 +313,10 @@ pub struct Codegen {
     pub comdat_groups: Vec<ComdatGroup>,
     // .debug_info relocations: (offset_in_section, symbol_name)
     pub pending_debug_info_relocs: Vec<(u64, String)>,
+    /// Phase 6.2：逐函数采集的「局部 → 帧内位置」表（函数名 → 条目），只在 `-g` 下填。
+    /// 它存在的理由与 `SymbolFacts` 同类：那是一张**函数级**事实表，而 DWARF 在
+    /// 整个 TU 编译完之后才拼，当时单函数的 `homes`/`var_map` 早已被下一个函数复位。
+    pub debug_var_facts: Vec<(String, Vec<DebugVarLoc>)>,
     // .pushsection 非文本节数据收集
     pub pushsection_stack: Vec<usize>,
     /// .section/.previous 节切换栈 (独立于 pushsection_stack)
@@ -222,6 +328,16 @@ pub struct Codegen {
     pub pushsection_exec_stack: Vec<(usize, u64)>,
     /// 可执行 pushsection 代码区间：(text 起始偏移，size, extra_sections 索引，节内偏移)
     pub pushsection_code_ranges: Vec<(u64, u64, usize, u64)>,
+    /// 非执行 pushsection 内命名 label 在自定义节数据中的位置：
+    /// label 名 → (extra_sections 索引, 节内偏移).
+    ///
+    /// 为什么需要独立一张表: `self.labels` 一律用 `self.code.len()` (text 坐标) 登记,
+    /// 对可执行 pushsection 后续由 `pushsection_code_ranges` 反查搬迁映射; 但非执行
+    /// pushsection (`.discard.call_table` / `.discard.retpoline_sites` 等) 内的 label
+    /// 位置不在 `self.code` 而在 `extra_sections[sec_idx].data`, 无法反推. 这张表
+    /// 在 `emit_pushsection_data` 的 label 分支显式记录 (sec_idx, data.len()), 供
+    /// symtab 构建阶段把 label 编码为 STT_SECTION + offset 本地符号.
+    pub pushsection_label_offsets: HashMap<String, (usize, u64)>,
     /// 延迟解析：pushsection 数据中标签差值表达式 (前向引用)
     pub deferred_pushsection_fixups: Vec<DeferredPushsectionFixup>,
     // -S 汇编文本输出
@@ -257,8 +373,35 @@ pub struct Codegen {
     /// 用于在 -g 下生成 per-instruction.debug_line 条目，
     /// 使 GDB 能单步进入 asm 块内部每条指令 (类似 GCC.debug_insn 效果)
     pub asm_insn_debug_entries: Vec<(u64, u32, u16)>,
-    // --- AsmEvent structured logging for -S output ---
-    pub asm_events: Vec<crate::codegen::asm_event::AsmEvent>,
+    /// P9 步骤 5: 内联汇编每条指令的 (起始 pc, 包装好的 Raw Insn) 日志。
+    /// -S 渲染时按 pc 区间切片读这张表, 不再对这些字节跑 disasm 反汇编。
+    /// 原生 C 代码发射的指令不进这张表 (步骤 6 另起 self.insns)。
+    /// 当前只是"事后观察 self.code 增量"写入, 尚未有读取方 —— 步骤 6 起消费。
+    pub(crate) asm_insn_log: Vec<(u64, Insn)>,
+    /// P9 方案 C: 原生 C 代码每条发射指令的 (起始 pc, Insn) 记录.
+    /// -S 渲染器按 pc 遍历这张表直接输出 Insn.gas_text, 不再走 disasm 反推.
+    /// 与 asm_insn_log 分两张表的原因: asm_insn_log 只覆盖内联汇编块,
+    /// 原生 C 路径走 emit_insn → 这里. 两张表在 build_asm_output_v2 合并.
+    pub(crate) insn_records: Vec<(u64, Insn)>,
+    /// P9 方案 C 临时统计: DCC_GAS_STATS=1 时记录每个发射点的调用频率.
+    pub(crate) emit_insn_stats: std::collections::HashMap<String, usize>,
+    /// P9 方案 C 临时统计: (has_gas, count).
+    pub(crate) emit_insn_gas_hits: std::collections::HashMap<bool, usize>,
+    /// 普通 C 语句的 DWARF 行号记录：(语句起始 PC, 源码行)。
+    ///
+    /// 为什么单开一张表：上面两张只覆盖内联 asm 块，它们的 PC 区间是「整块」且带
+    /// discriminator 语义（`backend.rs` 拼表时按「同址时语句边界优先」的规则喂进去）。把
+    /// C 语句塞进同一条通道会让那套规则失真。本表填上之前，纯 C 单元的
+    /// `CompileUnit::line_entries` 恒空，`src/debug.rs` 只能退到「每函数一行（声明行）」的
+    /// 兜底表 —— 症状是 gdb 里 `break file.c:5` 报 `No line 5 in file`（语句级断点绑不上）。
+    /// aarch64 / riscv 后端早就在语句发射入口记这一条（`src/codegen/aarch64/emit/block.rs`）。
+    pub stmt_line_entries: Vec<(u64, u32)>,
+    /// dcc 编不出、必须透传给 GAS 的内联汇编行 (TU 级降级判据的唯一真源)。
+    pub asm_passthrough: Vec<crate::codegen::shared::asm_source::AsmPassthroughRecord>,
+    /// 透传语句在 .text 内的起点与其原始行 (降级文本按位置插入)。
+    pub asm_passthrough_regions: Vec<(u64, Vec<String>)>,
+    /// 当前 asm 行被本后端编码器拒收的标记 (由 `emit_asm_line` 消费)。
+    pub asm_line_rejected: bool,
     pub rodata_string_init_globals: Vec<String>,
     pub rodata_string_slots: Vec<u64>,
     pub pending_data_rodata_rels: Vec<(u64, u64, Option<usize>)>,
@@ -266,15 +409,30 @@ pub struct Codegen {
     pub asm_label_map: HashMap<String, String>,
     pub tls_var_models: HashMap<String, String>,
     pub func_alignments: HashMap<String, usize>,
-    // ── 寄存器分配器：caller/callee-saved 显式建模 ──
-    pub callee_saved_pool: [u8; 4],
-    pub reg_allocated: u8,
-    pub callee_saved_used: u8,
+    // ── 寄存器占用真源：池定义 + 两个位图 + 钉住集合，全在 `RegBank` 里 ──
+    // 见 `abi/regbank.rs` 头注释与 docs/p12-physreg-spill-design.md §3 H4。
+    // 旧的 `callee_saved_pool` / `reg_allocated` / `callee_saved_used` 三个裸字段
+    // 已收进本类型：位图仍是内部表示，但外部只能经查询方法读，写路径只剩
+    // `claim`/`alloc_temp`/`release`/`reset` 四条。
+    pub reg_bank: crate::codegen::x86_64::abi::regbank::RegBank,
     pub callee_save_patch_sites: Vec<(u64, u8)>,
     // ── 嵌套函数 trampoline ──
     pub trampoline_slots: HashMap<String, i64>,
     pub trampoline_total_size: i32,
     pub complete_struct_types: HashMap<String, Type>,
+    // ── IFUNC / CPUID 合成（见 `ifunc.rs`）──
+    /// 本 TU 合成出来的函数清单（`__dcc_cpu_indicator_init` + 每个 `<f>.resolver`）。
+    /// 它们不在 `prog.decls` 里，所 `elf/rel_symbols.rs` 需要这份显式清单才能给它们
+    /// 发「已定义」符号。
+    pub ifunc_synth: Vec<ifunc::SynthFunc>,
+    /// IFUNC 基符号清单（`st_value`/`st_size` 取自 `resolver` 的合成体）。
+    pub ifunc_defs: Vec<ifunc::IfuncDef>,
+    /// 本 TU 是否用过 `__builtin_cpu_*`（决定要不要合成 CPUID 部分）。
+    /// 由 `special/builtins.rs` 的分支置位，合成 pass 在函数发射全部结束后跑。
+    pub cpu_builtin_used: bool,
+    /// `__dcc_cpu_model` 是否已登记进 `.data` 布局（只登记一次；为何用 `.data` 而非
+    /// `.bss` 见 `ifunc.rs::ensure_cpu_model`）。
+    pub cpu_model_registered: bool,
 }
 #[derive(Clone)]
 pub struct GlobalVar {
@@ -419,6 +577,15 @@ pub struct ParallelGlobalSnap {
     pub size: usize,
     pub section: u16,
     pub is_tls: bool,
+    /// 声明类型。**必须跟着快照走**：worker 里拿 `Type::Int` 占位就是把「全局变量的
+    /// 符号性/宽度」这个程序级事实丢在了并行路径外——实测 `_Bool g; … = g;` 在串行下发
+    /// `movzbl`、在并行下发 `movsbl`（§11.13 的 N12，与 N1 同一类）。
+    pub ty: Type,
+    /// 已机化好的初始化字节（与 `GlobalVar::init` 同形）。少了它，worker 就无法像串行
+    /// 那样从初值折叠。
+    pub init: Option<Vec<u8>>,
+    /// 该变量是否已经在数据段里有实体。发射点的分派读它，不能拿默认值凑。
+    pub in_data_section: bool,
 }
 
 #[derive(Clone)]
@@ -432,6 +599,16 @@ pub struct ParallelEmitCtx {
     pub source_name: String,
     pub line_map: Vec<LineSpan>,
     pub globals: HashMap<String, ParallelGlobalSnap>,
+    /// 静态局部变量的程序级地图（名字 mangle / 需运行时初始化集合）。
+    /// 不下行时 worker 里 `is_static` 的局部走不了「实体在 data/bss」那条路，同一个
+    /// 函数的字节比串行一大截（§11.13 的 N12：实测 `static_local_arrays.c` 串行 1458B /
+    /// 并行 1610B）。主 cg 在 `pre_register_static_locals()` 回填之后才取本快照，
+    /// 所以 worker 拿到的就是发射点实际读到的那一份。
+    pub static_local_map: crate::static_locals::StaticLocalMap,
+    /// 符号 → 段地址空间。并行发射下**必须**跟着快照走：否则 worker 里的
+    /// `emit_global_load/store/addr` 查不到段，同一个源文件在“并行/不并行”两条路上
+    /// 产出不同的字节 —— 那是比不发前缀更难查的错。
+    pub global_seg: HashMap<String, AddrSpace>,
     pub variadic_funcs: HashMap<String, bool>,
     pub old_style_funcs: std::collections::HashSet<String>,
     pub nested_funcs: HashMap<String, Vec<(String, i64)>>,
@@ -441,12 +618,60 @@ pub struct ParallelEmitCtx {
     pub nested_chain_offsets: HashMap<String, i64>,
     pub nested_func_rename_counter: u32,
     pub func_param_types: HashMap<String, Vec<Type>>,
-    pub defined_funcs: HashSet<String>,
+    /// 程序级符号事实的下行快照（与 `FuncEmitChunk::facts` 同一张字段表）。
+    pub facts: SymbolFacts,
     pub error_attr_fns: HashSet<String>,
-    pub global_reg_bindings: HashMap<String, u8>,
+    pub global_homes: HashMap<String, (crate::location::Location, Type)>,
     pub rodata: Vec<u8>,
     pub string_pool: HashMap<Vec<u8>, u64>,
     pub text_align: u64,
+    /// 完整 struct/union 定义表（名字 → 字段内联的完整类型）。worker 用
+    /// `Codegen::new` 重建时不带这张表，遇到「先前向声明、后定义」产生的不透明
+    /// 命名 struct（字段为空）就无法补全成员偏移，`->field` 会静默退化为偏移 0。
+    /// 故与 global_seg / static_local_map 一样必须跟着快照下行。
+    pub complete_struct_types: HashMap<String, Type>,
+    /// 本 worker 的 `.L` 内部标号命名空间基址。
+    ///
+    /// `Codegen::next_label` 是 `.L<n>` 唯一的号源 (见 `instructions::fresh_label`),
+    /// 而 worker 用 `Codegen::new` 重建 ⇒ 默认全从 0 起号 ⇒ 合并时同名覆盖。
+    /// 由 `emit_functions_parallel` 按 **slot 下标** 静态分配互不重叠的区间。
+    pub label_base: u32,
+    /// 本 worker 可消耗的标号数; 高水位 = `label_base + label_span`。
+    pub label_span: u32,
+}
+
+/// 一个住在 caller-saved 号里的自动绑定变量，它在帧内的**保存槽**（前置三）。
+///
+/// 为什么存的是偏移而不是 `Spill(slot)`：发射侧存/取用的就是 `store_stack`/`load_stack`
+/// 这两个按帧内偏移工作的函数（它们也是 `Location::Stack` 走的那两个），拿偏移就不必
+/// 再造一个「谁会把槽序号翻译成偏移」的第二知道。翻译仍只有 `LayoutMap::spill_off` 一处。
+#[derive(Debug, Clone)]
+pub struct ExtHomeSave {
+    /// 变量名（覆盖表与存/取都用它作键）
+    pub name: String,
+    /// 它的家（一定在 `AUTO_EXT_POOL` 里，否则不会进本表）
+    pub reg: u8,
+    /// 帧内保存槽偏移
+    pub slot_off: i64,
+    /// 存取宽度（按该变量的类型，不是按 8 字节默认）
+    pub size: usize,
+}
+
+/// 一个局部变量在**本帧**里的位置（Phase 6.2 交给 DWARF 的唯一读数）。
+///
+/// 为什么需要它与它的采集点：以前 `-g` 下一个变量 DIE 都不发（`local_vars` 恒空），
+/// 而 `src/ssa/regalloc.rs` 因此必须在 `-g` 下禁止寄存器家（DWARF 只能发栈槽位置，
+/// 绑上去就是让调试器读一个从未写过的槽）。取消那条限制的前提就是本结构：
+/// 「每个局部住在哪」由发射器在函数体生成完之后交付（那时 `homes` 与 `var_map`
+/// 都是最终值），而不让 debug 侧自己再推一遍帧坐标 —— 那是第六个现场推算偏移的人。
+#[derive(Debug, Clone)]
+pub struct DebugVarLoc {
+    pub name: String,
+    /// 与 DWARF 的偏移基准无关：这里就是 `%r13 + off`（`Stack`）、物理寄存器（`Reg`）
+    /// 或溢出槽序号（`Spill`）；换算（CFA 关系、DWARF 寄存器号）只发生在 `debug.rs` 那一侧。
+    pub loc: crate::location::Location,
+    pub ty: crate::ast::Type,
+    pub decl_line: u32,
 }
 
 #[derive(Clone)]
@@ -465,6 +690,14 @@ pub struct FuncEmitChunk {
     pub pending_func_addr_rels: Vec<(u64, String, bool)>,
     pub pending_data_rels: Vec<(u64, String)>,
     pub pending_sib_data_rels: Vec<(u64, String)>,
+    /// 带元素偏移的全局重定位 (数组型 static local 逐元素运行时初始化,
+    /// 如 Lua 的 `static const void *disptab[] = {&&L_OP_*, ...}` 计算跳转表)。
+    ///
+    /// **必须随 chunk 合并**: 漏了它, 并行发射 (-O2 起) 里 worker 为跳转表各元素发的
+    /// store 的重定位就永远回不到主 Codegen, disp32 停留在 `elem_off` 占位值上, 于是一条
+    /// `mov %rax, disp32(%rip)` 落到 `rip + elem_off` —— 函数自己的 .text 里, 写只读文本
+    /// 直接段错误 (Lua `luaV_execute` 的 disptab 初始化即此形状)。
+    pub pending_data_rels_with_off: Vec<(u64, String, i32)>,
     pub label_addr_refs: Vec<(u64, String)>,
     pub pending_custom_sec_rels: Vec<CustomSecRel>,
     pub pushsection_code_ranges: Vec<(u64, u64, usize, u64)>,
@@ -480,10 +713,90 @@ pub struct FuncEmitChunk {
     /// worker 内归档, 偏移相对 chunk 代码起点, 合并时加上落位基址)。
     pub eh_funcs: Vec<crate::codegen::x86_64::eh_tables::EhFuncInfo>,
     pub disasm_calls: HashMap<u64, String>,
+    /// Phase 6.2：本 chunk 函数的「局部 → 位置」表（只在 `-g` 下非空）。不随 chunk
+    /// 带回，并行 `-g` 构建里由 worker 发的那些函数就一个变量 DIE 都没有 ——
+    /// 与 N1/N12 同一族（函数级事实只存在于主 Codegen），所以必须带。
+    pub debug_var_facts: Vec<(String, Vec<DebugVarLoc>)>,
+    /// Phase 6.2：本 chunk 采集的**行号条目**（只在 `-g` 下非空），PC 相对 chunk 代码起点。
+    ///
+    /// 三张表都必须带回：`-O2` 起默认走并行发射（`cli.rs` 的 `opt >= 2`），而
+    /// `.debug_line` 只由主 Codegen 的这三张表拼装（`backend.rs::build_debug_sections`）。
+    /// 不带回就是「`-g -O0` 有语句行、`-g -O2` 整张表退化成每函数一行」——`break file.c:N`
+    /// 在被 Phase 6.2 放开寄存器家的那一档（`-g -O2`）里全部绑不上，与 N1/N12/debug_var_facts
+    /// 同一族（函数级事实只存在于 worker，没有回程）。
+    pub stmt_line_entries: Vec<(u64, u32)>,
+    pub asm_line_entries: Vec<(u64, u64, u32)>,
+    pub asm_insn_debug_entries: Vec<(u64, u32, u16)>,
+    /// P9 步骤 5: worker 采集的内联汇编指令日志 (chunk 相对 pc), 回主 Codegen 合并。
+    pub(crate) asm_insn_log: Vec<(u64, Insn)>,
+    /// P9 方案 C: worker 采集的原生 C 指令记录 (chunk 相对 pc), 合并时加 base。
+    pub(crate) insn_records: Vec<(u64, Insn)>,
+    /// P9 方案 C 临时统计 (worker 副本).
+    pub(crate) emit_insn_stats: std::collections::HashMap<String, usize>,
+    pub(crate) emit_insn_gas_hits: std::collections::HashMap<bool, usize>,
     /// rodata 增量：chunk 编译期间新增的 rodata 数据
     pub new_rodata: Vec<u8>,
     /// chunk 开始时的 rodata 大小 (用于计算增量)
     pub rodata_base: u64,
+    /// 本 chunk **新登记**的内部化条目 `(内容键, chunk 局部 rodata 偏移)`，按偏移升序。
+    ///
+    /// 这是 N10 的唯一修复抓手。串行发射下「谁第一次写到这个键，谁就定字节位置」，
+    /// 而 worker 只看见自己的 `string_pool` 快照 ⇒ 跨 worker 重复的字符串各自落一份
+    /// 字节、并且主 Codegen 的 `string_pool` 根本不知道有这回事（于是 `compile_rel`
+    /// 末尾那趟「把 `string_refs` 里的键补进 rodata」又加第三份）。回传这张表，
+    /// 合并阶段就能按 **源码序重放**「字节落位 + 按内容键去重」这件事本身，
+    /// 并把引用里那些按偏移的读数从 chunk 局部坐标映射到最终坐标（N10，§11.33）。
+    /// 必须按偏移升序：`HashMap` 的迭代序随运行变化，直接遍历它会让产物依赖哈希随机度。
+    pub pool_add: Vec<(Vec<u8>, u64)>,
+    /// 本 chunk 的 `.L` 标号区间基址 / 容量 / 实际用量。
+    ///
+    /// `label_used > label_span` 意味着本函数越进了下一个 slot 的命名空间,
+    /// 合并后两个函数的同名 `.L<n>` 会互相覆盖 —— 必须报错, 不能静默降级。
+    pub label_base: u32,
+    pub label_span: u32,
+    pub label_used: u32,
+    /// worker 侧新增的程序级符号事实（上行回传）。
+    ///
+    /// 不回传 ⇒ 主 Codegen 的 `defined_funcs` 里没有嵌套函数，ELF 侧把它当外部
+    /// 符号发成 UND，链接期 `undefined reference to 'inner_parent.0'`；`func_sizes`
+    /// 缺失则符号 size 退回 `compute_func_size_fallback`（§11.13 的 N1）。
+    pub facts: SymbolFacts,
+}
+
+/// 跨函数共享、且在 `compile_func` 期间还会**新增**的程序级符号事实。
+///
+/// 为什么收成一张表而不是散字段：并行发射的 N1 病根就是「worker 新增的事实没有
+/// 回程」，而散字段意味着下行快照、worker 重建、chunk 结构、合并四处各自记住一份
+/// 「哪几个字段算程序级」。下行与上行共用这一个类型，将来新增一条事实只有一处可漏。
+#[derive(Clone, Default)]
+pub struct SymbolFacts {
+    /// 本 TU 中有函数体的函数名（含嵌套函数的唯一名）
+    pub defined_funcs: HashSet<String>,
+    /// 函数名 → 代码大小（嵌套函数的 size 只有编译它的那个 worker 知道）
+    pub func_sizes: HashMap<String, u64>,
+}
+
+impl Codegen {
+    /// 取当前程序级符号事实的快照（并行发射下行的那一份）。
+    pub(in crate::codegen::x86_64) fn capture_symbol_facts(&self) -> SymbolFacts {
+        SymbolFacts {
+            defined_funcs: self.defined_funcs.clone(),
+            func_sizes: self.func_sizes.clone(),
+        }
+    }
+
+    /// 合并 worker 带回的程序级符号事实：**只插缺的**。
+    ///
+    /// 这个语义成立的前提是「所有 worker 都从同一份快照出发，且每个函数只会被
+    /// 一个 worker 编译」⇒ 两侧同名键的值必然相同，谁先落表都一样。
+    pub(in crate::codegen::x86_64) fn merge_symbol_facts(&mut self, facts: &SymbolFacts) {
+        for name in &facts.defined_funcs {
+            self.defined_funcs.insert(name.clone());
+        }
+        for (name, size) in &facts.func_sizes {
+            self.func_sizes.entry(name.clone()).or_insert(*size);
+        }
+    }
 }
 
 impl Codegen {
@@ -510,18 +823,29 @@ impl Codegen {
             ubsan_lea_refs: vec![],
             ubsan_ptr_refs: vec![],
             globals_raw: HashMap::new(),
+            global_seg: HashMap::new(),
+            local_addr_seg: HashMap::new(),
             compound_lit_cache: HashMap::new(),
-            frame_size: 0,
+            frame_layout: crate::codegen::x86_64::abi::layout::LayoutMap::unresolved(),
             expr_depth: 0,
+            late_site_seq: 0,
+            late_slot_budget: 0,
+            late_slot_used: 0,
+            late_var_cursor: 0,
+            frame_planned: false,
+            eval_holding: None,
+            home_overrides: HashMap::new(),
+            ext_home_saves: Vec::new(),
             max_expr_depth: 0,
             temp_slots: 0,
             var_map_total_slots: 0,
-            vec_temp_off: 0,
             vla_offsets: HashMap::new(),
             vla_total_size: 0,
             vm_struct_size_slots: HashMap::new(),
             cur_func_has_vla: false,
+            cur_func_is_naked: false,
             bf_rmw_depth: 0,
+            stack_shift: 0,
             vector_op_slot: 1,
             relocatable: false,
             function_sections: false,
@@ -535,6 +859,7 @@ impl Codegen {
             defined_funcs: HashSet::new(),
             error_attr_fns: HashSet::new(),
             pending_data_rels: vec![],
+            pending_data_rels_with_off: vec![],
             pending_sib_data_rels: vec![],
             data_section: vec![],
             bss_size: 0,
@@ -588,8 +913,10 @@ impl Codegen {
             upvar_chain_depth: HashMap::new(),
             upvar_intermediate_offsets: HashMap::new(),
             label_addr_refs: vec![],
-            reg_bindings: HashMap::new(),
-            global_reg_bindings: HashMap::new(),
+            homes: HashMap::new(),
+            addr_escaped: std::collections::HashSet::new(),
+            addr_escaped_done: false,
+            global_homes: HashMap::new(),
             pending_data64_rels: vec![],
             pending_rodata_rels: vec![],
             pending_label_diff_rels: vec![],
@@ -598,12 +925,14 @@ impl Codegen {
             extra_rela_sections: vec![],
             comdat_groups: vec![],
             pending_debug_info_relocs: vec![],
+            debug_var_facts: Vec::new(),
             pushsection_stack: vec![],
             section_stack: vec![],
             section_active: false,
             pending_custom_sec_rels: vec![],
             pushsection_exec_stack: vec![],
             pushsection_code_ranges: vec![],
+            pushsection_label_offsets: HashMap::new(),
             deferred_pushsection_fixups: vec![],
             emit_asm_text: false,
             debug_level: 0,
@@ -624,8 +953,14 @@ impl Codegen {
             func_asm_layout: HashMap::new(),
             asm_line_entries: Vec::new(),
             asm_insn_debug_entries: Vec::new(),
-            // --- AsmEvent structured logging ---
-            asm_events: Vec::new(),
+            asm_insn_log: Vec::new(),
+            insn_records: Vec::new(),
+            emit_insn_stats: std::collections::HashMap::new(),
+            emit_insn_gas_hits: std::collections::HashMap::new(),
+            stmt_line_entries: Vec::new(),
+            asm_passthrough: Vec::new(),
+            asm_passthrough_regions: Vec::new(),
+            asm_line_rejected: false,
             current_asm_line: 0,
             current_asm_src_line: 0,
             diagnostics: Vec::new(),
@@ -638,10 +973,8 @@ impl Codegen {
             mcount_loc_entries: vec![],
             asm_label_map: HashMap::new(),
             tls_var_models: HashMap::new(),
-            // 寄存器分配器初始化
-            callee_saved_pool: [3, 12, 14, 15], // rbx, r12, r14, r15
-            reg_allocated: 0,
-            callee_saved_used: 0,
+            // 寄存器占用真源（逐函数复位见 `reset_reg_tracker`）
+            reg_bank: crate::codegen::x86_64::abi::regbank::RegBank::new(),
             callee_save_patch_sites: vec![],
             // 嵌套函数 trampoline
             trampoline_slots: HashMap::new(),
@@ -650,6 +983,11 @@ impl Codegen {
             func_alignments: HashMap::new(),
             // 完整 struct/union 定义映射 (前向引用解析)
             complete_struct_types: HashMap::new(),
+            // IFUNC / CPUID 合成：展开产物在 `compile_rel` 尾部消费
+            ifunc_synth: Vec::new(),
+            ifunc_defs: Vec::new(),
+            cpu_builtin_used: false,
+            cpu_model_registered: false,
         }
     }
 
@@ -757,12 +1095,14 @@ impl Codegen {
                     Self::collect_nested_funcs(&body.items, &mut nested);
                     for nf in nested {
                         Self::register_func_sig(&nf, &mut self.func_param_types);
-                        self.nested_funcs
-                            .insert(nf.name.name.clone(), nf.upvars.clone());
                         if nf.is_old_style {
                             self.old_style_funcs.insert(nf.name.name.clone());
                         }
                     }
+                    // 嵌套函数的唯一符号名在此一次性预分配（以**唯一名**进
+                    // `nested_funcs`），发射期只查不分配：并行下 worker 改不了全局
+                    // 计数，也不把新登记的事实带回来（N1）。
+                    self.prescan_nested_names(&body.items, &f.name.name);
                 }
             }
         }
@@ -787,6 +1127,12 @@ impl Codegen {
                                 .insert(v.name.name.clone(), model.clone());
                         }
                     }
+                    // 段寄存器限定符加在**对象本体**上（`__seg_gs int gv;`）：那是符号的
+                    // 属性，不挂在任何表达式的类型上，所以只能在此处进表。与 TLS 是两条
+                    // 独立的轴（上面 `is_thread_local` 那支不干涉本支）。
+                    if v.addr_space.is_segment() {
+                        self.global_seg.insert(v.name.name.clone(), v.addr_space);
+                    }
                 },
                 _ => {},
             }
@@ -798,11 +1144,96 @@ impl Codegen {
         }
     }
 
+    /// 收集函数体内 `static` 局部变量的段限定，以 **mangled 名**进 `global_seg`。
+    ///
+    /// 为什么不能走上面那个 file-scope 循环：函数体里的 `static __seg_fs int x;` 在
+    /// `globals_raw` / 发射侧都以 `.Lsl<N>.<func>.<x>` 登记（`resolve_global_key` 把源名
+    /// 映到 mangled 名），用源名进表永远查不到 —— 那是“看起来接了、其实没接”。
+    /// 本 pass 必须跑在 `analyze_static_locals` 之后（要靠它提供 mangled 名）。
+    fn collect_static_local_segments(&mut self, prog: &Program) {
+        for decl in &prog.decls {
+            if let Decl::Func(f) = decl {
+                if let Some(body) = &f.body {
+                    let found = Self::collect_seg_statics(body);
+                    for (src, addr) in found {
+                        if let Some(m) = self.static_local_map.resolve(&f.name.name, &src) {
+                            let m = m.to_string();
+                            self.global_seg.insert(m, addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 递归收集一个块（含 switch 分支与嵌套函数体）里带段限定的 `static` 声明。
+    /// 只读 AST，返回 (源名, 地址空间)；避开 `&mut self` 重入借用的同时少一处可变状态。
+    fn collect_seg_statics(b: &crate::ast::Block) -> Vec<(String, AddrSpace)> {
+        let mut out = Vec::new();
+        for item in &b.items {
+            match item {
+                crate::ast::BlockItem::Decl(Decl::Var(v)) => {
+                    if v.is_static && v.addr_space.is_segment() {
+                        out.push((v.name.name.clone(), v.addr_space));
+                    }
+                },
+                crate::ast::BlockItem::Decl(Decl::Func(nf)) => {
+                    // 嵌套函数体里的 static 同样要 cover（发射时归属那个嵌套函数）
+                    if let Some(body) = &nf.body {
+                        out.extend(Self::collect_seg_statics(body));
+                    }
+                },
+                crate::ast::BlockItem::Stmt(s) => out.extend(Self::collect_seg_statics_of_stmt(s)),
+                // StructDef/UnionDef/EnumDef/Typedef 等声明不含对象本体
+                _ => {},
+            }
+        }
+        out
+    }
+
+    /// 语句里的子块/子语句递归（非块状语句包一层不会找到声明，直接返回空）。
+    fn collect_seg_statics_of_stmt(s: &crate::ast::Stmt) -> Vec<(String, AddrSpace)> {
+        use crate::ast::Stmt;
+        match s {
+            Stmt::Block { b, .. } => Self::collect_seg_statics(b),
+            Stmt::Switch { cases, .. } => {
+                let mut out = Vec::new();
+                for c in cases {
+                    out.extend(Self::collect_seg_statics(&c.body));
+                }
+                out
+            },
+            Stmt::If { then_, else_, .. } => {
+                let mut out = Self::collect_seg_statics_of_stmt(then_);
+                if let Some(e) = else_ {
+                    out.extend(Self::collect_seg_statics_of_stmt(e));
+                }
+                out
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::For { body, .. } => {
+                Self::collect_seg_statics_of_stmt(body)
+            },
+            Stmt::Label { stmt, .. } => Self::collect_seg_statics_of_stmt(stmt),
+            _ => Vec::new(),
+        }
+    }
+
     /// ET_EXEC 模式: 生成可直接执行的 ELF
     fn compile_exec(&mut self, prog: &Program) {
+        // IFUNC / CPUID 合成只在 ET_REL 路径实现（resolver 需要重定位与动态链接器
+        // 的 R_X86_64_IRELATIVE 机制）。这里绝不能“继续但发一个指向实现体的 IFUNC”
+        // —— 那正是本轮要修的静默降级缺陷的源头：符号表看上去有 IFUNC，实际没有
+        // resolver，链接期只能挑一条路径，而且很可能是一条错的路径。
+        if ifunc::needs_ifunc_synthesis(prog) {
+            self.report_no_exec_ifunc_support();
+            return;
+        }
         self.entry = 0x400000 + 64 + 56;
         // 收集本 TU 中有函数体的函数名
         self.defined_funcs.clear();
+        // 逐 TU 采集的调试信息表也逐 TU 清空：不准则上一次的局部会被当成这一次的名字
+        // （同一进程里跑两次编译、或串行/串行对比时都会露）。
+        self.debug_var_facts.clear();
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
@@ -973,31 +1404,156 @@ impl Codegen {
         ctors.sort_by_key(|(p, _)| *p);
         dtors.sort_by_key(|(p, _)| *p);
         self.label("_start");
-        self.emit(&[0x49, 0x89, 0xe4]); // mov r12, rsp (保存原始 rsp, 用于 leave 后恢复)
-        self.emit(&[0x55]); // push rbp
-        self.emit(&[0x48, 0x89, 0xe5]); // mov rbp, rsp
-                                        // 调用 constructor 函数
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 12, 4)); // mov r12, rsp (保存原始 rsp, 用于 leave 后恢复)
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
+                op: crate::codegen::x86_64::opcode::StackOp::Push,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    5,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+            },
+            &[],
+        )); // push rbp
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 5, 4)); // mov rbp, rsp
+                                                                                                  // 调用 constructor 函数
         for (_p, ctor) in &ctors {
-            self.emit(&[0x48, 0x31, 0xc0]); // xor rax, rax (no variadic args)
+            // P11: xor rax, rax via typed opcode (no variadic args)
+            {
+                let insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                );
+                if !self.emit_insn(&insn) {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    )); // xor rax, rax (no variadic args)
+                }
+            }
             self.call_label(ctor);
         }
-        self.emit(&[0x48, 0x31, 0xc0]); // xor rax, rax
+        // P11: xor rax, rax via typed opcode (main call)
+        {
+            let insn = Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                },
+                &[],
+            );
+            if !self.emit_insn(&insn) {
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                )); // xor rax, rax
+            }
+        }
         self.call_label("main");
         // 保存 main 返回值
-        self.emit(&[0x41, 0x89, 0xc5]); // mov r13d, eax
-                                        // 调用 destructor 函数
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B32, 13, 0)); // mov r13d, eax
+                                                                                                   // 调用 destructor 函数
         for (_p, dtor) in &dtors {
-            self.emit(&[0x48, 0x31, 0xc0]); // xor rax, rax
+            // P11: xor rax, rax via typed opcode
+            {
+                let insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                );
+                if !self.emit_insn(&insn) {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                0,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    )); // xor rax, rax
+                }
+            }
             self.call_label(dtor);
         }
-        self.emit(&[0x4c, 0x89, 0xe4]); // mov rsp, r12 (恢复原始 rsp)
-        self.emit(&[0x44, 0x89, 0xef]); // mov edi, r13d (main 返回值)
-        self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 0x3c
-        self.emit(&[0x0f, 0x05]); // syscall
-        self.emit(&[0xeb, 0xfe]); // jmp self
-                                  // 静态局部变量分析 pass + 预注册到 data/bss
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 4, 12)); // mov rsp, r12 (恢复原始 rsp)
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B32, 7, 13)); // mov edi, r13d (main 返回值)
+                                                                                                   // mov eax, 0x3c
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: crate::codegen::shared::asm_operand::Width::B32,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    0,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Imm(0x3c),
+            },
+            &[],
+        ));
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Syscall));
+        self.emit_insn(&Insn::short_jump_rel8(0xEB, -2)); // jmp self
+                                                          // 静态局部变量分析 pass + 预注册到 data/bss
         self.static_local_map = crate::static_locals::analyze_static_locals(prog);
         self.pre_register_static_locals();
+        self.collect_static_local_segments(prog);
         self.emit_functions(prog);
         // 修补 data_section 里的 label 地址差值
         // (`&&A - &&B` 在静态初始化式中出现, 编译期 label 未知,
@@ -1031,6 +1587,9 @@ impl Codegen {
     fn compile_rel(&mut self, prog: &Program) {
         // 收集本 TU 中有函数体的函数名 (用于 emit_func_addr 区分内部/外部)
         self.defined_funcs.clear();
+        // 逐 TU 采集的调试信息表也逐 TU 清空：不准则上一次的局部会被当成这一次的名字
+        // （同一进程里跑两次编译、或串行/串行对比时都会露）。
+        self.debug_var_facts.clear();
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_some() {
@@ -1042,11 +1601,16 @@ impl Codegen {
         // 收集全局变量 → .data / .bss (或自定义 section)
         for decl in &prog.decls {
             if let Decl::Var(v) = decl {
-                if let Some(ref reg_name) = v.register_name {
-                    if let Some(reg_idx) = Self::parse_reg_name(reg_name) {
-                        self.global_reg_bindings
-                            .insert(v.name.name.clone(), reg_idx);
-                    }
+                // Phase 3.2: 判据读 `v.home`（IR 位置表已解析出来的家），不再独立判
+                // `register_name.is_some()` —— 同一事实只有一处。用户文本名仍由
+                // `resolve_asm_reg` 这一份解析器翻译；没拿到家（非法名/保留号）就继续往下
+                // 走正常存储分配，与 rel_symbols 那侧（`global_homes.contains_key`）同源。
+                if let Some(loc) = v.home.or_else(|| self.resolve_asm_reg(v)) {
+                    // 文件作用域是唯一需要这句话的地方：与局部绑定不同，全局对象看起来
+                    // 「应该住在某处」，而绑到一个会被调用毁掉的号上时这个期望正是错的。
+                    self.diag_call_clobbered_global_binding(v, &loc);
+                    self.global_homes
+                        .insert(v.name.name.clone(), (loc, v.ty.clone()));
                     continue;
                 }
                 let sz_raw = v.ty.size().max(1);
@@ -1480,7 +2044,7 @@ impl Codegen {
                 let has_init = if static_addr_handled {
                     true
                 } else if let Some(init) = &v.init {
-                    match init {
+                    match const_eval::unwrap_string_cast(init) {
                         Expr::String { data, .. } => {
                             // 指针类型 (char *s = "hello"): 字符串进 rodata 池,
                             // data 节指针槽通过 .rodata section 符号 + R_X86_64_64
@@ -1575,6 +2139,33 @@ impl Codegen {
                                 false
                             }
                         },
+                        // 函数指针 / 外部符号初始化: T *fp = other_fn; 或
+                        // static T (*fp)(...) = other_fn;
+                        // 这里 init 直接是 Expr::Ident (不是 &ident), 需要发出
+                        // R_X86_64_64 重定位, 在链接时填入符号地址。
+                        Expr::Ident { name: ref_name, .. } => {
+                            if matches!(&v.ty, Type::Ptr(_) | Type::Func(..)) {
+                                let ref_off = self.data_section.len() as u64;
+                                let width = if sz <= 4 { 4 } else { 8 };
+                                self.data_section
+                                    .resize(ref_off as usize + sz.max(width), 0);
+                                let rel_type = if width == 4 {
+                                    crate::codegen::shared::elf::R_X86_64_32
+                                } else {
+                                    crate::codegen::shared::elf::R_X86_64_64
+                                };
+                                self.pending_data64_rels.push((
+                                    ref_off,
+                                    ref_name.name.clone(),
+                                    None,
+                                    rel_type,
+                                    0,
+                                ));
+                                true
+                            } else {
+                                false
+                            }
+                        },
                         _ => {
                             // 浮点目标: eval_full 取位模式 (double x = 1 / 1.5;)
                             let is_float =
@@ -1644,6 +2235,7 @@ impl Codegen {
         // 静态局部变量分析 pass + 预注册到 data/bss
         self.static_local_map = crate::static_locals::analyze_static_locals(prog);
         self.pre_register_static_locals();
+        self.collect_static_local_segments(prog);
         // 生成函数代码 (无 _start)
         self.emit_functions(prog);
         // 修补 data_section 里的 label 地址差值 (同 compile_exec 路径)
@@ -1792,11 +2384,39 @@ impl Codegen {
             }
         }
 
-        // 处理字符串引用 → 确保所有字符串在 rodata 中
+        // 字符串引用 → rodata 定址的前置条件：每个被引用过的内容键都已在池里。
+        //
+        // N10: 这里原本是一趟「兜底补拷贝」—— 把 `string_refs` 里还没进池的键再
+        // `extend` 进 `rodata`。它把并行发射的「漏登记」掩盖成「产物看起来合法但
+        // `.rodata` 多存一份」：旧 `merge_func_chunk` 从不把 chunk 的新键写回主
+        // `string_pool`，于是每个被引用过的字符串都会在这里再落一份字节（实测
+        // `tests/fixtures/c/main.c` 的 `.rodata` 28B → 56B，符号地址随之改变）。
+        // 现在合并期按内容键重放已经保证「每个内部化条目在池里恰好一份字节、
+        // 引用必然命中」，命中不了就是后端内部不变量破坏：只能报 E1105，绝不
+        // 能再静默补一份（补一份就是把本缺陷写回产物）。
+        // 保留补拷贝本身只为诊断可继续（否则会走到 `string_pool[&data]` 直接
+        // panic），但报了 E1105 就是硬错，产物不会被当作合法输出交付。
         let string_data_list: Vec<Vec<u8>> =
             self.string_refs.iter().map(|(_, d)| d.clone()).collect();
         for data in &string_data_list {
             if !self.string_pool.contains_key(data) {
+                self.report_internal_bug(
+                    "E1105",
+                    format!(
+                        "string reference at .text+{:#x} has no interned rodata entry for {:?} \
+                         (pool has {} entries, .rodata is {} bytes)",
+                        self.string_refs
+                            .iter()
+                            .find(|(_, d)| *d == *data)
+                            .map(|(p, _)| *p)
+                            .unwrap_or(0),
+                        data,
+                        self.string_pool.len(),
+                        self.rodata.len()
+                    ),
+                    "rodata 内部化条目的登记与引用必须同时到达主 Codegen; \
+                     不要用 DCC_NO_PARALLEL / -j1 绕过, 请修 merge_chunk_rodata",
+                );
                 let off = self.rodata.len() as u64;
                 self.rodata.extend_from_slice(data);
                 self.string_pool.insert(data.clone(), off);
@@ -1808,6 +2428,12 @@ impl Codegen {
             .map(|(fs, s, e, i, _)| (*fs, *s, *e, *i))
             .chain(self.pushsection_code_ranges.iter().copied())
             .collect();
+
+        // IFUNC / CPUID 合成体：必须晚于上面那个 `move_ranges` 快照（自定义节搬迁只
+        // 覆盖用户函数区间，合成代码不能被搬走），又必须早于 `patch_local_jumps`
+        // （resolver 里的 `.L` 前向跳转要和其他函数一起回填，未定义即 E1102）与
+        // `collect_rel_symbols`（resolver / IFUNC / `__dcc_cpu_model` 要进 symtab）。
+        self.emit_ifunc_synthesis(prog);
 
         // 所有标签已发射完成后, 先修补本地跳转, 并把最终仍未解析
         // 的 asm 符号跳转转换为 pending code relocation。符号表收集
@@ -1880,10 +2506,46 @@ impl Codegen {
             .unwrap_or((1u16, pos))
     }
 
+    /// 后端内部不变量破坏的统一上报通道。
+    ///
+    /// 这类诊断与用户代码无关 (不是前端错误), 但绝不能再往下降级成静默产物。
+    /// 走既有的 `Diagnostic` / `Severity::Error` 通道 (与 E1100 同一条路径),
+    /// 由 driver 统一以非零退出码终止编译。
+    pub(in crate::codegen::x86_64) fn report_internal_bug(
+        &mut self,
+        code: &'static str,
+        msg: String,
+        hint: &str,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            sev: crate::diagnostics::Severity::Error,
+            code,
+            msg,
+            span: crate::diagnostics::Span::point("<codegen>", 0, 0),
+            hint: Some(hint.to_string()),
+            source_line: None,
+        });
+    }
+
     fn patch_local_jumps(&mut self, move_ranges: &[(u64, u64, usize, u64)]) {
         let pending = std::mem::take(&mut self.pending);
         for p in pending {
             let Some(&dst) = self.labels.get(&p.target) else {
+                // 缺陷 D: 只能降级「合法外部符号」。编译器自己造的 `.L` 标号不进
+                // symtab, 把它的跳转当成一条 PC32 重定位发出去, 链接期只能解析成
+                // 空符号 / 未定义全局 —— 静默误编译。
+                if Self::is_internal_label(&p.target) {
+                    self.report_internal_bug(
+                        "E1102",
+                        format!(
+                            "jump at .text+{:#x} targets internal label '{}' which is never defined \
+                             in this TU",
+                            p.at, p.target
+                        ),
+                        "do not fall back to an external relocation for a compiler-generated .L label",
+                    );
+                    continue;
+                }
                 if self.relocatable && !p.is_push_imm {
                     let rel_off = p.disp_offset;
                     self.pending_code_rels.push(PendingCodeRel {
@@ -1922,5 +2584,270 @@ impl Codegen {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Abi, Arch, Os, TargetTriple};
+    use crate::diagnostics::Severity;
+
+    fn x86() -> Codegen {
+        Codegen::new(Target::resolve(&TargetTriple {
+            arch: Arch::X86_64,
+            vendor: "unknown".into(),
+            os: Os::Linux,
+            abi: Abi::Gnu,
+        }))
+    }
+
+    fn jump(target: &str) -> PendingJump {
+        PendingJump {
+            at: 0,
+            target: target.to_string(),
+            kind: JumpKind::Jmp,
+            disp_offset: 1,
+            next_ip: 5,
+            is_push_imm: false,
+        }
+    }
+
+    fn err_codes(cg: &Codegen) -> Vec<&'static str> {
+        cg.diagnostics
+            .iter()
+            .filter(|d| d.sev == Severity::Error)
+            .map(|d| d.code)
+            .collect()
+    }
+
+    /// 缺陷 D: `patch_local_jumps` 只能把「合法外部符号」降级成一条 PC32 重定位。
+    /// 编译器自己造的 `.L` 标号不进 symtab, 降级后链接期只能解析成空符号,
+    /// 而 `jmp_rel32` 留下的 `0,0,0,0` 占位若不回填语义等于「跳下一条」。
+    #[test]
+    fn undefined_internal_label_jump_is_not_downgraded_to_a_relocation() {
+        let mut cg = x86();
+        cg.relocatable = true;
+        cg.code = vec![0xE9, 0, 0, 0, 0];
+        cg.pending.push(jump(".Lnope"));
+        cg.patch_local_jumps(&[]);
+        assert!(cg.pending_code_rels.is_empty(), "内部标号不得变成外部重定位");
+        assert_eq!(err_codes(&cg), vec!["E1102"]);
+        assert!(cg.diagnostics[0].msg.contains(".Lnope"));
+    }
+
+    /// 反向守卫: 外部符号在 `-c` 下仍必须降级成重定位, 不得误报。
+    /// 把这一条误报成后端 bug 等于封死所有 `-c` 外部跳转。
+    #[test]
+    fn external_jump_still_downgrades_to_pc32_relocation() {
+        let mut cg = x86();
+        cg.relocatable = true;
+        cg.code = vec![0xE9, 0, 0, 0, 0];
+        cg.pending.push(jump("printf"));
+        cg.patch_local_jumps(&[]);
+        assert_eq!(cg.pending_code_rels.len(), 1);
+        assert_eq!(cg.pending_code_rels[0].symbol, "printf");
+        assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", err_codes(&cg));
+    }
+
+    /// 已定义的内部标号仍须就地回填 (本改动不得改变正常路径的任何字节)。
+    #[test]
+    fn defined_internal_label_is_patched_in_place() {
+        let mut cg = x86();
+        cg.relocatable = true;
+        cg.code = vec![0xE9, 0, 0, 0, 0, 0x90, 0x90];
+        cg.labels.insert(".L0".to_string(), 6);
+        cg.pending.push(jump(".L0"));
+        cg.patch_local_jumps(&[]);
+        assert!(cg.pending_code_rels.is_empty());
+        assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", err_codes(&cg));
+        let disp = i32::from_le_bytes(cg.code[1..5].try_into().unwrap());
+        assert_eq!(disp, 6 - 5, "disp32 必须等于 dst - next_ip");
+    }
+
+    /// Phase 5.1.c：**`Spill(槽号)` 与「同一个偏移的 `Stack` 家」必须发出逐字节相同的指令**。
+    ///
+    /// 这条对拍就是「翻译只发生在一处」的证据：三个消费臂（取地址 / 读 / 写）如果此哪个
+    /// 自己拿槽号当偏移用（少翻译一次）或翻译两次（多减一层），字节流当场分叉。比直接匹配
+    /// 位移字节好：它不依赖宽度/寻址形式，将来改 `load_stack` 的编码不会把用例弄假。
+    ///
+    /// 最后一句钉住「不是靠回退到 var_map 旧槽凑上的」：同一个名字没有家时算出来的
+    /// 坐标必须与带里那个不同（否则本用例三个臂可以全部走回退而照样绿）。
+    #[test]
+    fn spill_home_goes_through_the_single_translation_point() {
+        use crate::codegen::x86_64::abi::layout::{
+            FramePlan, LayoutMap, TRAMP_RESERVE, VEC_RESERVE,
+        };
+        use crate::location::Location;
+        let mut cg = x86();
+        cg.frame_layout = LayoutMap::resolve(&FramePlan {
+            temp_slots: 2,
+            var_bytes: 512,
+            // 晚分配带与本用例无关（测的是 spill 翻译点），传 0 保持原有坐标
+            late_slots: 0,
+            sret_need: 64,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            vec_reserve: VEC_RESERVE,
+            tramp_reserve: TRAMP_RESERVE,
+            stack_reserve: 48,
+            spill_slots: 3,
+        });
+        assert_eq!(cg.frame_layout.spill_band_bytes, 24, "本用例需要一个非零 band");
+        let want = cg.frame_layout.spill_off(1);
+        cg.homes
+            .insert("v".to_string(), (Location::Spill(1), Type::Long));
+        assert_eq!(cg.stack_home_off("v"), want, "取地址必须走 spill_off");
+
+        cg.code.clear();
+        cg.mov_from_stack(0, "v");
+        let read_spill = cg.code.clone();
+        cg.code.clear();
+        cg.mov_to_stack(0, "v");
+        let write_spill = cg.code.clone();
+
+        // 换成显式 `Stack(want)`（同一个坐标）：两条发射序列必须逐字节相同
+        cg.homes
+            .insert("v".to_string(), (Location::Stack(want), Type::Long));
+        cg.code.clear();
+        cg.mov_from_stack(0, "v");
+        let read_stack = cg.code.clone();
+        cg.code.clear();
+        cg.mov_to_stack(0, "v");
+        let write_stack = cg.code.clone();
+        assert_eq!(read_spill, read_stack, "读路的 spill_off 与 Stack 家发的字节不一样");
+        assert_eq!(write_spill, write_stack, "写路的 spill_off 与 Stack 家发的字节不一样");
+        assert!(
+            !read_spill.is_empty() && !write_spill.is_empty(),
+            "两侧都是空字节流 ⇒ 上面两条等式是空跑的相等"
+        );
+
+        // 没家时走 var_map：坐标与带里那个不同（排除「靠回退凑绿」）。这里**显式**
+        // `register_var` 而不是拿 `var_offset` 的兜底：§11.23 步 1 之后那条兜底已是
+        // `E1134` 后端不变量破坏，本用例不得依赖一个错路才能成立。
+        cg.homes.remove("v");
+        cg.register_var("v", &crate::ast::Type::Long);
+        assert_ne!(cg.stack_home_off("v"), want, "本用例必须真的在比较两个不同的坐标");
+        // 而带外的家（Imm）仍得走点名报错，不得静默当成帧内坐标
+        cg.homes
+            .insert("w".to_string(), (Location::Imm(7), Type::Long));
+        cg.stack_home_off("w");
+        assert!(
+            err_codes(&cg).contains(&"E1129"),
+            "Imm 家必须仍报 E1129（没接线的家要可见地失败），实得 {:?}",
+            err_codes(&cg)
+        );
+    }
+
+    /// §11.23 步 3：**发射期晚分配只能住在自己的带里**。
+    ///
+    /// 本用例把布局解算、预算、账面、到位判据四件事拉在一起对拍，因为它们只要有一件
+    /// 与实际不一致，产物就会静默重叠（旧写法靠 `min_used` 夹逼避免那一幕，但夹逼本身
+    /// 就是在已发射出去的 `sub rsp` 之下现场推坐标）：
+    /// * 两个对象从带顶往下排，第三个就出带 ⇒ `E1133`；
+    /// * 带里用掉的字节不得再压变量区水位（`var_map_total_slots` 不动），也不得
+    ///   压低 `sret_region_base` 锚点（解算完它就不再动）；
+    /// * 预算不足但位置还在帧内 ⇒ 仍要报 `E1133`（账面判据与到位判据两条独立）。
+    #[test]
+    fn late_allocation_lands_in_the_band_and_rejects_overrun() {
+        use crate::codegen::x86_64::abi::layout::{
+            FramePlan, LayoutMap, TRAMP_RESERVE, VEC_RESERVE,
+        };
+        let mut cg = x86();
+        cg.frame_layout = LayoutMap::resolve(&FramePlan {
+            temp_slots: 2,
+            var_bytes: 128,
+            late_slots: 2,
+            sret_need: 64,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            vec_reserve: VEC_RESERVE,
+            tramp_reserve: TRAMP_RESERVE,
+            stack_reserve: 48,
+            spill_slots: 0,
+        });
+        // 本用例需要非零带：带顶/带底不得重合，否则「在带内」是空条件
+        assert_eq!(cg.frame_layout.late_band_bytes, 16, "需要一个两槽的带");
+        // 预算与「规划已结束」由 `plan_late_slot_budget()` 写下，这里给同形的值
+        cg.late_slot_budget = 2;
+        cg.frame_planned = true;
+        let sret_anchor_before = cg.sret_region_base;
+        let var_slots_before = cg.var_map_total_slots;
+
+        let a = cg.register_var("__compound_lit_1", &crate::ast::Type::Long);
+        let b = cg.register_var("__compound_lit_2", &crate::ast::Type::Long);
+        assert_eq!(a, cg.frame_layout.late_band_top - 8, "第一槽从带顶开始");
+        assert_eq!(b, cg.frame_layout.late_band_top - 16, "第二槽接着往下");
+        assert_eq!(b, cg.frame_layout.late_band_bottom(), "第二槽的最低字节恰在带底");
+        assert_eq!(cg.late_slot_used, 2, "账面必须逐笔累加");
+        assert!(cg.diagnostics.is_empty(), "带内分配不得报错: {:?}", err_codes(&cg));
+        // 晚分配不得再动变量区水位与 sret 锚点（那两段现场推坐标的代码就是被删掉的）
+        assert_eq!(cg.var_map_total_slots, var_slots_before, "带里的对象不占变量区");
+        assert_eq!(cg.sret_region_base, sret_anchor_before, "锚点不再被晚分配压低");
+
+        // 第三个：带里没地方了 ⇒ 账面与到位两条判据都得响
+        let c = cg.register_var("__compound_lit_3", &crate::ast::Type::Long);
+        assert_eq!(c, cg.frame_layout.late_band_bottom() - 8);
+        assert!(
+            err_codes(&cg).contains(&"E1133"),
+            "超出预算的晚分配必须报 E1133，实得 {:?}",
+            err_codes(&cg)
+        );
+        assert_eq!(cg.late_slot_used, 3, "报错后仍分配一个槽，只为后续流程不崩");
+    }
+
+    /// 「刚求出来的值在哪」必须是一条**可作废的记录**，而不是一个永远声称成立的常量。
+    /// 本用例同时钉三件事：两种写法字节全等（不改产物）、记得到、任何新指令出去就作废。
+    #[test]
+    fn eval_holding_is_recorded_and_invalidated_by_the_single_sink() {
+        use crate::location::{RegBank as RBank, RegId};
+        let e = Expr::Int {
+            v: 7,
+            span: crate::diagnostics::Span::point("t.c", 1, 1),
+            ty: Type::Int,
+        };
+        let mut a = x86();
+        let mut b = x86();
+        let held = a.gen_expr_value(&e);
+        b.gen_expr(&e, Codegen::EVAL_BASE);
+        assert_eq!(a.code, b.code, "持有记录不是只读事实：它改了发射字节");
+        assert_eq!(
+            held,
+            RegId {
+                bank: RBank::Gp,
+                n: Codegen::EVAL_BASE
+            },
+            "落点必须由求值基址给出，而不是用例里手写一个 0"
+        );
+        assert_eq!(a.eval_held(), Some(held), "刚求完就应该查得到");
+        // 核心语义：失效点就是唯一的追写出口。
+        a.emit(&[0x90]);
+        assert_eq!(a.eval_held(), None, "发了新指令后记录还声称有效 —— 那是陈旧值");
+    }
+
+    /// 持有记录不得活过一个函数：不准则新函数开头的 `eval_held()` 会拿到上一个函数留下的号。
+    #[test]
+    fn eval_holding_is_reset_per_function() {
+        use crate::location::{RegBank as RBank, RegId};
+        let (prog, _d) = crate::parser::parse(b"int q(void) { return 1; }", "t.c");
+        let (m, _w) = crate::ir::lower(prog).unwrap();
+        let src = m.source();
+        let f = src
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                crate::ast::Decl::Func(f) if f.name.name == "q" => Some(f.clone()),
+                _ => None,
+            })
+            .expect("源里没有带体的 q");
+        let mut cg = x86();
+        cg.eval_holding = Some(RegId {
+            bank: RBank::Gp,
+            n: 3,
+        });
+        cg.compile_func(&f, src);
+        assert_eq!(cg.eval_holding, None, "compile_func 必须复位持有记录");
     }
 }

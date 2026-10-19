@@ -7,6 +7,8 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::{MemOperand, Operand, X86_64Opcode};
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -74,23 +76,18 @@ impl Codegen {
         // rdi = r13 & ~0xFFF
         // 注意: mov rdi, r13 需要 REX.W + REX.B (r13 >= 8)
         // 4C 89 EF = mov rdi, r13 (REX.WR, src=r13 in r/m, dst=rdi in reg)
-        self.emit(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
-        self.emit(&[0x48, 0x81, 0xE7]); // and rdi, ~0xFFF
-        self.emit(&0xFFFFF000u32.to_le_bytes());
-        // rdi -= 0x1000 (下方页)
-        self.emit(&[0x48, 0x81, 0xEF]); // sub rdi, 0x1000
-        self.emit(&0x1000u32.to_le_bytes());
-        // rsi = 0x2000 (两页)
-        self.emit(&[0x48, 0xC7, 0xC6]); // mov rsi, 0x2000
-        self.emit(&0x2000i32.to_le_bytes());
-        // rdx = 7 (PROT_READ|PROT_WRITE|PROT_EXEC)
-        self.emit(&[0x48, 0xC7, 0xC2]); // mov rdx, 7
-        self.emit(&7i32.to_le_bytes());
-        // rax = 10 (SYS_mprotect)
-        self.emit(&[0x48, 0xC7, 0xC0]); // mov rax, 10
-        self.emit(&10i32.to_le_bytes());
-        // syscall
-        self.emit(&[0x0F, 0x05]);
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 7, 13)); // mov rdi, r13
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 7, 0xFFFFF000u32 as i64)); // and rdi, ~0xFFF
+                                                                                 // rdi -= 0x1000 (下方页)
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(5, 7, 0x1000)); // sub rdi, 0x1000
+                                                                   // rsi = 0x2000 (两页)
+        self.emit_insn(&Insn::mov_reg_imm32_b64(6, 0x2000)); // mov rsi, 0x2000
+                                                             // rdx = 7 (PROT_READ|PROT_WRITE|PROT_EXEC)
+        self.emit_insn(&Insn::mov_reg_imm32_b64(2, 7)); // mov rdx, 7
+                                                        // rax = 10 (SYS_mprotect)
+        self.emit_insn(&Insn::mov_reg_imm32_b64(0, 10)); // mov rax, 10
+                                                         // syscall
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Syscall));
         // syscall 破坏: rax, rcx, r11
         // 恢复 rax (可能被后续代码使用)
         // 注意: rcx, r11 被 syscall 破坏，但它们是 caller-saved，所以没问题
@@ -99,10 +96,22 @@ impl Codegen {
         if self.trampoline_slots.is_empty() {
             return;
         }
-        // 收集所有 trampoline 名称，避免借用冲突
-        let tramp_names: Vec<String> = self.trampoline_slots.keys().cloned().collect();
-        for name in &tramp_names {
-            let tramp_off = self.trampoline_slots[name];
+        // 收集所有 trampoline 名称，避免借用冲突。
+        // **按名字排序**：`trampoline_slots` 是 HashMap，直接 `keys()` 会让多个
+        // 嵌套函数时这些写入块的发射序随进程随机（实测同一份源 8 连编，
+        // `lea -768(%r13)` 与 `lea -800(%r13)` 两块会互换 ⇒ 产物不可复现）。
+        // 槽位**偏移**由 `gen_trampoline` 按 `nested_decls` 的源码序分配，本身
+        // 就确定；这里只固定发射序。
+        let mut tramp_names: Vec<&String> = self.trampoline_slots.keys().collect();
+        tramp_names.sort();
+        // 名字与槽位一起拿成 owned 列表：循环体里全是 `&mut self`，借着
+        // HashMap 的键就不能再发射。
+        let ordered: Vec<(String, i64)> = tramp_names
+            .iter()
+            .map(|n| ((*n).clone(), self.trampoline_slots[*n]))
+            .collect();
+        for (name, tramp_off) in &ordered {
+            let tramp_off = *tramp_off;
             // 加载嵌套函数地址到 rax
             self.emit_func_addr(0, name);
             // rdi = trampoline 目标地址 = r13 + tramp_off
@@ -119,25 +128,31 @@ impl Codegen {
             // 关键: 静态链必须在写入时捕获定义父帧的 r13 值烘焙为立即数,
             // 而非调用时读取调用者 r13 — 否则外部函数调用函数指针时
             // 静态链会指向调用者帧, 嵌套函数访问父帧 upvar 时读到垃圾。
+            use crate::codegen::shared::asm_operand::Width::*;
             // 写入字节 0-1: movabs r10 = 49 ba
-            self.emit(&[0x48, 0xC6, 0x07, 0x49]); // mov BYTE [rdi+0], 0x49
-            self.emit(&[0x48, 0xC6, 0x47, 0x01, 0xBA]); // mov BYTE [rdi+1], 0xBA
-                                                        // 写入字节 2-9: 定义父帧指针 (当前 r13 值)
-                                                        // mov [rdi+2], r13 = 4C 89 6F 02 (REX.WB, r13 为源寄存器)
-            self.emit(&[0x4C, 0x89, 0x6F, 0x02]);
+            // store_imm_mem(B8, base=rdi=7, disp=0, imm=0x49) = C6 07 49
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0, 0x49));
+            // store_imm_mem(B8, 7, 1, 0xBA) = C6 47 01 BA
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 1, 0xBA));
+            // 写入字节 2-9: 定义父帧指针 (当前 r13 值)
+            // mov_rm_mem(load=false, B64, src=r13=13, base=rdi=7, disp=2) = 4C 89 6F 02
+            self.emit_insn(&Insn::mov_rm_mem(false, B64, 13, 7, 2));
             // 写入字节 10-11: movabs r11 = 49 bb
-            self.emit(&[0x48, 0xC6, 0x47, 0x0A, 0x49]); // mov BYTE [rdi+10], 0x49
-            self.emit(&[0x48, 0xC6, 0x47, 0x0B, 0xBB]); // mov BYTE [rdi+11], 0xBB
-                                                        // 写入字节 12-19: 函数地址 (rax 中的 8 字节)
-            self.emit(&[0x48, 0x89, 0x47, 0x0C]); // mov [rdi+12], rax
-                                                  // 写入字节 20-22: jmp r11 = 41 ff e3
-            self.emit(&[0x48, 0xC6, 0x47, 0x14, 0x41]); // mov BYTE [rdi+20], 0x41
-            self.emit(&[0x48, 0xC6, 0x47, 0x15, 0xFF]); // mov BYTE [rdi+21], 0xFF
-            self.emit(&[0x48, 0xC6, 0x47, 0x16, 0xE3]); // mov BYTE [rdi+22], 0xE3
-                                                        // 写入字节 23-31: nop 填充 (不执行)
-            self.emit(&[0x48, 0xC6, 0x47, 0x17, 0x90]); // mov BYTE [rdi+23], 0x90
-            self.emit(&[0x48, 0xC7, 0x47, 0x18]); // mov QWORD [rdi+24]
-            self.emit(&0x9090909090909090u64.to_le_bytes());
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x0A, 0x49));
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x0B, 0xBB));
+            // 写入字节 12-19: 函数地址 (rax 中的 8 字节)
+            // mov_rm_mem(false, B64, rax=0, rdi=7, 0x0C) = 48 89 47 0C
+            self.emit_insn(&Insn::mov_rm_mem(false, B64, 0, 7, 0x0C));
+            // 写入字节 20-22: jmp r11 = 41 ff e3
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x14, 0x41));
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x15, 0xFF));
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x16, 0xE3));
+            // 写入字节 23: nop 填充 (不执行)
+            self.emit_insn(&Insn::store_imm_mem(B8, 7, 0x17, 0x90));
+            // 写入字节 24-31: nop 填充 (不执行)
+            // store_imm_mem(B64, 7, 0x18, 0x9090909090909090)
+            //   = 48 C7 47 18 90 90 90 90 90 90 90 90 (12 bytes, imm32=0x90909090 零扩展)
+            self.emit_insn(&Insn::store_imm_mem(B64, 7, 0x18, 0x9090909090909090u64 as i64));
         }
     }
     pub(crate) fn gen_trampoline(&mut self, nested_name: &str) -> i64 {
@@ -148,8 +163,8 @@ impl Codegen {
         // 每个 trampoline 32 字节 (16 字节对齐)
         let tramp_size: i64 = 32;
         // Trampoline 槽位位于帧底部 trampoline reserve (256 字节) 内
-        // 从 reserve 顶部向下分配: 第一个槽在 -frame_size + 256 - 32
-        let offset = -self.frame_size + (256i64 - self.trampoline_total_size as i64 - tramp_size);
+        // 从 reserve 顶部向下分配: 第一个槽在 tramp_top(-frame_size+256) 之下
+        let offset = self.frame_layout.tramp_top - self.trampoline_total_size as i64 - tramp_size;
         self.trampoline_total_size += tramp_size as i32;
         self.trampoline_slots
             .insert(nested_name.to_string(), offset);
@@ -161,22 +176,46 @@ impl Codegen {
             if i == 0 {
                 self.load_stack(dst, off);
             } else if Self::fits_disp32(off) {
-                let rex = 0x48u8 | 0x01 | if dst >= 8 { 0x05 } else { 0 };
-                self.emit(&[rex, 0x8B, 0x80 | ((dst & 7) << 3) | (dst & 7)]);
-                self.emit(&(off as i32).to_le_bytes());
+                // mov dst, [dst + off]: REX.W.RB 自反 ModRM (同一寄存器既在 reg 又在 r/m).
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    dst,
+                    dst,
+                    off as i32,
+                ));
             } else {
                 // 罕见: 链槽偏移超出 disp32, 用 r10 作缩放槽
                 self.mov_imm(10, off as i128);
-                // mov dst, [dst + r10]: REX.X (r10 索引) + REX.R/B (dst 扩展)
-                let rex = 0x48u8 | 0x02 | if dst >= 8 { 0x05 } else { 0 };
-                self.emit(&[rex, 0x8B, 0x80 | ((dst & 7) << 3) | 0x04, 0x10 | (dst & 7)]);
+                // mov dst, [dst + r10]: REX.W.X.RB (自反 ModRM + SIB).
+                // base=dst, index=r10, disp=0.
+                let insn = Insn::new(
+                    X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: Operand::Reg(dst, crate::codegen::shared::asm_operand::Width::B64),
+                        src: Operand::Mem(MemOperand {
+                            disp: 0,
+                            base: Some(dst),
+                            index: Some((10, 1)),
+                            seg: None,
+                        }),
+                    },
+                    &[],
+                );
+                self.emit_insn(&insn);
             }
         }
     }
     pub(crate) fn load_static_chain_for_call(&mut self, hops: i32, offs: &[i64]) {
         if hops <= 0 {
-            // mov r10, r13 (REX.WRB + 89 /r)
-            self.emit(&[0x4F, 0x89, 0xEA]);
+            // mov r10, r13: reg 字段是 r13（REX.R），r/m 字段是 r10（REX.B）。
+            // mod=11 没有 SIB，旧代码发的 0x4F 多了一个 REX.X（产物被 objdump 标成 rex.WRXB）。
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B64,
+                10,
+                13,
+            ));
             return;
         }
         self.load_frame_via_chain(10, hops, offs);
@@ -190,15 +229,38 @@ impl Codegen {
         self.load_frame_via_chain(11, hops, offs);
         let off = self.nested_tramp_offsets.get(unique).copied().unwrap_or(0);
         if Self::fits_disp32(off) {
-            let rex = 0x48u8 | 0x01 | if dst >= 8 { 0x04 } else { 0 };
-            self.emit(&[rex, 0x8D, 0x80 | ((dst & 7) << 3) | 0x03]);
-            self.emit(&(off as i32).to_le_bytes());
+            // lea dst, [r11 + off]: REX.W.B (r11>=8), reg=dst, r/m=3.
+            let insn = Insn::new(
+                X86_64Opcode::Lea {
+                    dst: Operand::Reg(dst, crate::codegen::shared::asm_operand::Width::B64),
+                    mem: MemOperand {
+                        disp: off as i32,
+                        base: Some(11),
+                        index: None,
+                        seg: None,
+                    },
+                    rip_relative: false,
+                },
+                &[],
+            );
+            self.emit_insn(&insn);
         } else {
             self.mov_imm(10, off as i128);
             // lea dst, [r11 + r10]: REX.X (r10) + REX.B (r11) + REX.R (dst 扩展)
-            let rex = 0x48u8 | 0x03 | if dst >= 8 { 0x04 } else { 0 };
-            self.emit(&[rex, 0x8D]);
-            self.emit(&[0x80 | ((dst & 7) << 3) | 0x04, 0x10 | 0x03]);
+            let insn = Insn::new(
+                X86_64Opcode::Lea {
+                    dst: Operand::Reg(dst, crate::codegen::shared::asm_operand::Width::B64),
+                    mem: MemOperand {
+                        disp: 0,
+                        base: Some(11),
+                        index: Some((10, 1)),
+                        seg: None,
+                    },
+                    rip_relative: false,
+                },
+                &[],
+            );
+            self.emit_insn(&insn);
         }
     }
     pub(crate) fn load_upvar(&mut self, reg: u8, parent_off: i64, size: usize, upvar_name: &str) {
@@ -212,41 +274,138 @@ impl Codegen {
             .unwrap_or_default();
         for &off in &intermediates {
             if Self::fits_disp32(off) {
-                // mov r11, [r11 + off]  (REX.W.RB if r11>=8)
-                let rex = 0x48u8 | if 11 >= 8 { 0x05u8 } else { 0 };
-                let modrm = 0x83 | ((11 & 7) << 3);
-                self.emit(&[rex, 0x8B, modrm]);
-                self.emit(&(off as i32).to_le_bytes());
+                // mov r11, [r11 + off]: REX.W.B (r11>=8), mod=10 (disp32).
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    11,
+                    11,
+                    off as i32,
+                ));
             } else {
                 self.mov_imm(10, off as i128);
-                // lea r11, [r11 + r10]
-                self.emit(&[0x4D, 0x8D, 0x1C, 0xD3]);
+                // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+                let insn = Insn::new(
+                    X86_64Opcode::Lea {
+                        dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
+                        mem: MemOperand {
+                            disp: 0,
+                            base: Some(11),
+                            index: Some((10, 1)),
+                            seg: None,
+                        },
+                        rip_relative: false,
+                    },
+                    &[],
+                );
+                self.emit_insn(&insn);
             }
         }
         if Self::fits_disp32(parent_off) {
-            let rex = 0x41 | if reg >= 8 { 0x04 } else { 0 };
-            let modrm = 0x83 | ((reg & 7) << 3);
-            match size {
-                1 => self.emit(&[rex, 0x0F, 0xB6, modrm]),
-                2 => self.emit(&[rex, 0x0F, 0xB7, modrm]),
-                4 => self.emit(&[rex, 0x8B, modrm]),
-                _ => self.emit(&[rex | 0x08, 0x8B, modrm]),
-            }
-            self.emit(&(parent_off as i32).to_le_bytes());
-        } else {
-            self.mov_imm(10, parent_off as i128);
-            self.emit(&[0x4D, 0x8D, 0x1C, 0x13]); // lea r11, [r11+r10]
-            let rex = match size {
-                1 | 2 | 4 => 0x41 | if reg >= 8 { 0x04 } else { 0 },
-                _ => 0x49 | if reg >= 8 { 0x04 } else { 0 },
+            // [reg <- [r11 + parent_off]] load.
+            // size=1: movzx reg8, byte [r11+off] (0F B6 /r)  to B64 (REX.W)
+            // size=2: movzx reg16, word [r11+off] (0F B7 /r)  to B64 (REX.W)
+            // size=4: mov reg32, dword [r11+off] (0x8B /r)    to B32 (无 REX.W)
+            // size=_: mov reg64, qword [r11+off] (0x8B /r)   to B64 (REX.W)
+            // 注: 原 REX 用 0x41+B(reg>=8) (无 REX.W) for size 1/2/4;
+            // 0x49+B(reg>=8) for size>=8. 与 typed encoder 的 (from=B8/B16/B32, to=B64)
+            // 完全同形.
+            let (sign, from) = match size {
+                1 => (false, crate::codegen::shared::asm_operand::Width::B8),
+                2 => (false, crate::codegen::shared::asm_operand::Width::B16),
+                _ => (false, crate::codegen::shared::asm_operand::Width::B32),
             };
             match size {
-                1 => self.emit(&[rex, 0x0F, 0xB6]),
-                2 => self.emit(&[rex, 0x0F, 0xB7]),
-                4 => self.emit(&[rex, 0x8B]),
-                _ => self.emit(&[rex, 0x8B]),
+                1 | 2 => {
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        from,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        reg,
+                        11,
+                        parent_off as i32,
+                    ));
+                },
+                4 | _ => {
+                    let width = if size == 4 {
+                        crate::codegen::shared::asm_operand::Width::B32
+                    } else {
+                        crate::codegen::shared::asm_operand::Width::B64
+                    };
+                    self.emit_insn(&Insn::mov_rm_mem(true, width, reg, 11, parent_off as i32));
+                },
+            };
+        } else {
+            self.mov_imm(10, parent_off as i128);
+            // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+            let insn = Insn::new(
+                X86_64Opcode::Lea {
+                    dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
+                    mem: MemOperand {
+                        disp: 0,
+                        base: Some(11),
+                        index: Some((10, 1)),
+                        seg: None,
+                    },
+                    rip_relative: false,
+                },
+                &[],
+            );
+            self.emit_insn(&insn);
+            // size=1/2/4: movzx/mov 从 [r11] (SIB 后 r11 已是合成基址, 无 disp=0).
+            // size>=8:   mov reg, [r11] (REX.W).
+            // 走 mov_ext_mem_sib / mov_rm_mem_sib 不可行 (r11+index*1), 但 typed
+            // MovRm/MovExt 的 SIB 分支本身已能覆盖. 这里直接调用 typed encoder:
+            // 仅在 typed encoder 失败时才落到手写 rex+opcode+modrm 组合.
+            match size {
+                1 | 2 => {
+                    let from = if size == 1 {
+                        crate::codegen::shared::asm_operand::Width::B8
+                    } else {
+                        crate::codegen::shared::asm_operand::Width::B16
+                    };
+                    // movzx reg, byte[r11] SIB 形态: index=r10 (恒为 10).
+                    let sib_insn = Insn::new(
+                        X86_64Opcode::MovExt {
+                            rip_relative: false,
+                            sign: false,
+                            from,
+                            to: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: Operand::Reg(reg, crate::codegen::shared::asm_operand::Width::B64),
+                            src: Operand::Mem(MemOperand {
+                                disp: 0,
+                                base: Some(11),
+                                index: Some((10, 1)),
+                                seg: None,
+                            }),
+                        },
+                        &[],
+                    );
+                    self.emit_insn(&sib_insn);
+                },
+                4 | _ => {
+                    let width = if size == 4 {
+                        crate::codegen::shared::asm_operand::Width::B32
+                    } else {
+                        crate::codegen::shared::asm_operand::Width::B64
+                    };
+                    let mov_insn = Insn::new(
+                        X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width,
+                            dst: Operand::Reg(reg, width),
+                            src: Operand::Mem(MemOperand {
+                                disp: 0,
+                                base: Some(11),
+                                index: Some((10, 1)),
+                                seg: None,
+                            }),
+                        },
+                        &[],
+                    );
+                    self.emit_insn(&mov_insn);
+                },
             }
-            self.emit_reg_indirect_modrm(reg, 11);
         }
     }
     pub(crate) fn materialize_nested_compound_lits(&mut self, inits: &[InitItem]) {
@@ -304,50 +463,86 @@ impl Codegen {
             .unwrap_or_default();
         for &off in &intermediates {
             if Self::fits_disp32(off) {
-                let rex = 0x48u8 | if 11 >= 8 { 0x05u8 } else { 0 };
-                let modrm = 0x83 | ((11 & 7) << 3);
-                self.emit(&[rex, 0x8B, modrm]);
-                self.emit(&(off as i32).to_le_bytes());
+                // mov r11, [r11 + off]: REX.W.B (r11>=8), mod=10 (disp32).
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    11,
+                    11,
+                    off as i32,
+                ));
             } else {
                 self.mov_imm(10, off as i128);
-                self.emit(&[0x4D, 0x8D, 0x1C, 0xD3]);
+                // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+                let insn = Insn::new(
+                    X86_64Opcode::Lea {
+                        dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
+                        mem: MemOperand {
+                            disp: 0,
+                            base: Some(11),
+                            index: Some((10, 1)),
+                            seg: None,
+                        },
+                        rip_relative: false,
+                    },
+                    &[],
+                );
+                self.emit_insn(&insn);
             }
         }
         if Self::fits_disp32(parent_off) {
-            let rex = 0x41 | if reg >= 8 { 0x04 } else { 0 };
-            let modrm = 0x83 | ((reg & 7) << 3);
-            match size {
-                1 => self.emit(&[rex, 0x88, modrm]),
-                2 => self.emit(&[0x66, rex, 0x89, modrm]),
-                4 => self.emit(&[rex, 0x89, modrm]),
-                _ => self.emit(&[rex | 0x08, 0x89, modrm]),
-            }
-            self.emit(&(parent_off as i32).to_le_bytes());
+            // [r11+off] <- reg store.
+            // size=1: mov byte [r11+off], reg8 (0x88 /r)
+            // size=2: mov word [r11+off], reg16 (66 0x89 /r)
+            // size=4: mov dword [r11+off], reg32 (0x89 /r, 无 REX.W)
+            // size=_: mov qword [r11+off], reg64 (REX.W 0x89 /r)
+            let width = match size {
+                1 => crate::codegen::shared::asm_operand::Width::B8,
+                2 => crate::codegen::shared::asm_operand::Width::B16,
+                4 => crate::codegen::shared::asm_operand::Width::B32,
+                _ => crate::codegen::shared::asm_operand::Width::B64,
+            };
+            self.emit_insn(&Insn::mov_rm_mem(false, width, reg, 11, parent_off as i32));
         } else {
             self.mov_imm(10, parent_off as i128);
-            self.emit(&[0x4D, 0x8D, 0x1C, 0x13]); // lea r11, [r11+r10]
-            match size {
-                1 => {
-                    let rex = 0x41 | if reg >= 8 { 0x04 } else { 0 };
-                    self.emit(&[rex, 0x88]);
-                    self.emit_reg_indirect_modrm(reg, 11);
+            // lea r11, [r11 + r10] — P11 Bucket P typed Lea SIB.
+            let insn = Insn::new(
+                X86_64Opcode::Lea {
+                    dst: Operand::Reg(11, crate::codegen::shared::asm_operand::Width::B64),
+                    mem: MemOperand {
+                        disp: 0,
+                        base: Some(11),
+                        index: Some((10, 1)),
+                        seg: None,
+                    },
+                    rip_relative: false,
                 },
-                2 => {
-                    let rex = 0x41 | if reg >= 8 { 0x04 } else { 0 };
-                    self.emit(&[0x66, rex, 0x89]);
-                    self.emit_reg_indirect_modrm(reg, 11);
+                &[],
+            );
+            self.emit_insn(&insn);
+            // size=1/2/4/_: mov reg8/16/32/64 -> [r11] SIB 形态 (index=r10).
+            // 走 typed MovRm 编码; 仅在 typed encoder 失败时才落到手写兜底.
+            let width = match size {
+                1 => crate::codegen::shared::asm_operand::Width::B8,
+                2 => crate::codegen::shared::asm_operand::Width::B16,
+                4 => crate::codegen::shared::asm_operand::Width::B32,
+                _ => crate::codegen::shared::asm_operand::Width::B64,
+            };
+            let store_insn = Insn::new(
+                X86_64Opcode::MovRm {
+                    rip_relative: false,
+                    width,
+                    dst: Operand::Mem(MemOperand {
+                        disp: 0,
+                        base: Some(11),
+                        index: Some((10, 1)),
+                        seg: None,
+                    }),
+                    src: Operand::Reg(reg, width),
                 },
-                4 => {
-                    let rex = 0x41 | if reg >= 8 { 0x04 } else { 0 };
-                    self.emit(&[rex, 0x89]);
-                    self.emit_reg_indirect_modrm(reg, 11);
-                },
-                _ => {
-                    let rex = 0x49 | if reg >= 8 { 0x04 } else { 0 };
-                    self.emit(&[rex, 0x89]);
-                    self.emit_reg_indirect_modrm(reg, 11);
-                },
-            }
+                &[],
+            );
+            self.emit_insn(&store_insn);
         }
     }
 }

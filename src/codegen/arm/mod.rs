@@ -19,6 +19,7 @@ mod backend;
 mod codegen;
 mod elf_attributes;
 mod emit;
+mod insn;
 mod special;
 
 #[cfg(test)]
