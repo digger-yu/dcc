@@ -7160,7 +7160,7 @@ template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
 template<typename T, int = Unknown::thing> struct zed { static const int rank = 1; };
 template<typename T> struct zed<T, 3> { static const int rank = 7; };
 ";
-        let mut reg = d208_reg(src);
+        let reg = d208_reg(src);
         let norm = reg.normalize_template_id("zed", &[MangleType::Int]);
         assert_eq!(norm.len(), 2, "默认式存在就该补齐到完整元数");
         assert!(
@@ -7186,7 +7186,7 @@ namespace wi { enum pt { CONST, VAR }; template<typename T> struct int_traits { 
 template<typename T, wi::pt = wi::int_traits<T>::precision_type> struct pct { static const int rank = 1; };
 template<typename T> struct pct<T, wi::VAR> { static const int rank = 7; };
 ";
-        let mut reg = d208_reg(src);
+        let reg = d208_reg(src);
         let one = reg.normalize_template_id("pct", &[MangleType::Int]);
         let two = reg.normalize_template_id("pct", &one.clone());
         assert_eq!(d208_keys(&one), d208_keys(&two), "归一化必须幂等");

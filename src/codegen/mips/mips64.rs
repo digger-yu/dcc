@@ -28,10 +28,6 @@ impl Mips64Codegen {
         self.inner.set_source_name(name);
     }
 
-    pub fn set_asm_text_mode(&mut self, v: bool) {
-        self.inner.set_asm_text_mode(v);
-    }
-
     pub fn push_extra_section(&mut self, sec: crate::codegen::shared::elf::ElfSection) {
         self.inner.push_extra_section(sec);
     }
@@ -52,8 +48,9 @@ impl Mips64Codegen {
         self.inner.build_asm_output(module)
     }
 
-    pub fn labels(&self) -> &std::collections::HashMap<String, u64> {
-        &self.inner.labels
+    /// 当前布局快照 (`LayoutMap`)。外部读取标签一律走此只读入口。
+    pub fn layout(&self) -> crate::codegen::shared::asm_operand::LayoutMap {
+        self.inner.snapshot_layout()
     }
 
     pub fn func_sizes(&self) -> &std::collections::HashMap<String, u64> {
@@ -86,7 +83,7 @@ mod tests {
         let cg = Mips64Codegen::new(target, true);
         // 验证 MIPS64 后端正确创建
         assert!(cg.func_sizes().is_empty());
-        assert!(cg.labels().is_empty());
+        assert!(cg.layout().get("_start").is_none());
     }
 
     #[test]
@@ -128,7 +125,6 @@ mod backend {
         }
         fn compile(&mut self, input: &CompileInput<'_>) -> Result<CommonImage, Vec<Diagnostic>> {
             self.set_source_name(&input.opts.source_name);
-            self.set_asm_text_mode(input.opts.emit_asm);
             self.compile(input.module);
             build_aux_sections(self, input);
             let inner = &self.inner;
@@ -168,16 +164,24 @@ mod backend {
                     .iter()
                     .map(|(k, v)| (k.clone(), *v))
                     .collect(),
+                asm_passthrough: inner.asm_passthrough.clone(),
+                asm_passthrough_regions: inner.asm_passthrough_regions.clone(),
             })
         }
         fn render_asm(&mut self, input: &CompileInput<'_>) -> Result<Vec<u8>, Vec<Diagnostic>> {
+            // -S 与 -c 共用同一次 codegen 运行, 仅渲染器不同。
             self.set_source_name(&input.opts.source_name);
-            self.set_asm_text_mode(true);
             self.compile(input.module);
+            self.render_asm_from_state(input.module)
+        }
+        fn render_asm_from_state(
+            &mut self,
+            module: &crate::ir::Module,
+        ) -> Result<Vec<u8>, Vec<Diagnostic>> {
             if crate::codegen::has_fatal_diagnostics(&self.inner.diagnostics) {
                 return Err(self.inner.diagnostics.clone());
             }
-            Ok(self.build_asm_output(input.module).into_bytes())
+            Ok(self.build_asm_output(module).into_bytes())
         }
         fn build_object(&mut self) -> Result<Vec<u8>, Vec<Diagnostic>> {
             Ok(self.build_output())
@@ -191,16 +195,14 @@ mod backend {
         let module = input.module;
 
         if opts.debug_level > 0 && opts.relocatable {
-            let func_pcs: Vec<(&str, u64, u64)> = module
-                .functions
-                .iter()
-                .filter_map(|f| {
-                    cg.inner
-                        .labels
-                        .get(&f.name)
-                        .map(|&pc| (f.name.as_str(), pc, pc + 64))
-                })
-                .collect();
+            let func_pcs: Vec<(&str, u64, u64)> = {
+                let layout = cg.inner.snapshot_layout();
+                module
+                    .functions
+                    .iter()
+                    .filter_map(|f| layout.get(&f.name).map(|pc| (f.name.as_str(), pc, pc + 64)))
+                    .collect()
+            };
             let dbg_opts = crate::debug::DebugOptions {
                 level: opts.debug_level,
                 dwarf_version: opts.dwarf_version,

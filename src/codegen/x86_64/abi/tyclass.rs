@@ -7,6 +7,7 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -89,6 +90,13 @@ impl Codegen {
             ty,
             Type::Complex(c) if matches!(&c.base, Type::Float | Type::Double)
         );
+        // P4 V4: `_Imaginary` 标量与同内型实型同 ABI。`_Imaginary long double`
+        // 是 80-bit x87 tbyte, st(0) 返回, 参数走内存 (与 `long double` 对称);
+        // `_Imaginary float/double` 走 SSE 单 eightbyte, 不需要独立分类臂。
+        let is_imag_ld = matches!(
+            ty,
+            Type::Imaginary(i) if matches!(&i.base, Type::LongDouble)
+        );
         // 对齐 **大于 16 字节** 的类型整体走内存: SysV ABI 3.2.3p2 的
         // "如果对齐超过 16 字节, 则归类为 MEMORY" 与 GCC `classify_argument`
         // 里的 `if (align > 128) return CLASS_MEMORY;` (GCC 4.6 起的 ABI 变更)。
@@ -100,6 +108,7 @@ impl Codegen {
         // SSE/GP 路径 (见下方 X87 分类), 不能让此规则抢先压成 Memory。
         let force_memory = size > 64
             || matches!(ty, Type::LongDouble)
+            || is_imag_ld
             || (matches!(ty, Type::Complex(_)) && !is_complex_ld && !is_complex_sse)
             || Self::type_has_vla(ty)
             || (ty.align() > 16 && !is_complex_ld);
@@ -299,24 +308,47 @@ impl Codegen {
             let expr_ty = e.ty();
             if Self::is_integer_type(&expr_ty) {
                 // 整数表达式 → rax → xmm0 (cvtsi2sd)
-                self.gen_expr(e, 0);
+                self.gen_expr(e, Self::EVAL_BASE);
                 self.emit_scalar_to_xmm0_if_needed(e, &declared_ret);
             } else {
                 // 浮点表达式 → xmm0; float 需提升到 double
-                self.gen_expr(e, 0);
+                self.gen_expr(e, Self::EVAL_BASE);
                 if matches!(expr_ty, Type::Float) && !matches!(declared_ret, Type::Float) {
-                    self.emit(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
+                    self.emit_insn(&Insn::simd_arith_reg(
+                        crate::codegen::x86_64::opcode::SimdArithOp::CvtSdSs,
+                        crate::codegen::x86_64::opcode::SimdWidth::SS,
+                        0,
+                        0,
+                    ));
                 }
             }
             self.load_stack(7, sret_off); // rdi = sret 指针
             if matches!(declared_ret, Type::Float) {
-                self.emit(&[0xF3, 0x0F, 0x11, 0x07]); // movss [rdi], xmm0
+                self.emit_insn(&Insn::simd_mov_mem_base(
+                    true,
+                    crate::codegen::x86_64::opcode::SimdWidth::SS,
+                    0,
+                    7,
+                    0,
+                )); // movss [rdi], xmm0
             } else if matches!(declared_ret, Type::LongDouble) {
                 // long double: 低 8 字节 double + 高 8 字节零
-                self.emit(&[0x66, 0x0F, 0xD6, 0x07]); // movq [rdi], xmm0
-                self.emit(&[0x48, 0xC7, 0x47, 0x08, 0, 0, 0, 0]); // mov qword [rdi+8], 0
+                self.emit_insn(&Insn::raw_bytes(&[0x66, 0x0F, 0xD6, 0x07])); // movq [rdi], xmm0
+                self.emit_insn(&Insn::store_imm_mem(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    7,
+                    8,
+                    0,
+                ));
+            // mov qword [rdi+8], 0
             } else {
-                self.emit(&[0xF2, 0x0F, 0x11, 0x07]); // movsd [rdi], xmm0
+                self.emit_insn(&Insn::simd_mov_mem_base(
+                    true,
+                    crate::codegen::x86_64::opcode::SimdWidth::SD,
+                    0,
+                    7,
+                    0,
+                )); // movsd [rdi], xmm0
             }
             return;
         }
@@ -338,7 +370,7 @@ impl Codegen {
             return;
         } else if matches!(e, Expr::Call { .. }) {
             // sret/寄存器返回调用: gen_expr 后 rax = &内部 sret 槽
-            self.gen_expr(e, 0);
+            self.gen_expr(e, Self::EVAL_BASE);
             self.mov(6, 0);
             got_src = true;
         } else if self.gen_lvalue_addr(e, 6) {
@@ -347,7 +379,7 @@ impl Codegen {
         }
         if !got_src {
             // 兜底: 求值后按 rax 指向物化结果 (与既有聚合赋值语义一致)
-            self.gen_expr(e, 0);
+            self.gen_expr(e, Self::EVAL_BASE);
             self.mov(6, 0);
         }
         // 2. 目标地址 → rdi (reg 7)
@@ -362,35 +394,41 @@ impl Codegen {
         let qwords = sz / 8;
         let remainder = sz % 8;
         if qwords > 0 {
-            self.emit(&[0x48, 0xC7, 0xC1]); // mov rcx, imm32 (qwords)
-            self.emit(&(qwords as u32).to_le_bytes());
-            self.emit(&[0xF3, 0x48, 0xA5]); // rep movsq
+            self.emit_insn(&Insn::mov_reg_imm32_b64(1, qwords as i32));
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsq));
+            // rep movsq
         }
         if remainder > 0 {
-            self.emit(&[0x48, 0xC7, 0xC1]); // mov rcx, imm32 (remainder)
-            self.emit(&(remainder as u32).to_le_bytes());
-            self.emit(&[0xF3, 0xA4]); // rep movsb
+            self.emit_insn(&Insn::mov_reg_imm32_b64(1, remainder as i32));
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
+            // rep movsb
         }
     }
-    pub(crate) fn gp_reg_name(idx: usize) -> &'static str {
-        match idx {
-            0 => "rax",
-            1 => "rcx",
-            2 => "rdx",
-            3 => "rbx",
-            4 => "rsp",
-            5 => "rbp",
-            6 => "rsi",
-            7 => "rdi",
-            8 => "r8",
-            9 => "r9",
-            10 => "r10",
-            11 => "r11",
-            12 => "r12",
-            13 => "r13",
-            14 => "r14",
-            15 => "r15",
-            _ => "rax",
+    /// 号 → 64 位裸规范名。名字表只有一份（`abi/regnames.rs::bare_name_of_num`，
+    /// Phase 6.1 的后半）。这里以前是它的又一份副本，而且 `0..15` 之外**静默折成
+    /// "rax"** —— 那是把「无此号」变成一个合法寄存器（与 §11.15 担心的同一个形状）。
+    /// 现在查不到就是 `None`，由调用方点名（见 `asm_reg_name_or_report`）。
+    pub(crate) fn gp_reg_name(idx: u8) -> Option<&'static str> {
+        crate::codegen::x86_64::abi::regnames::bare_name_of_num(idx, 64)
+    }
+
+    /// 发射/展开侧取寄存器名的唯一入口：号查不到就报后端内部不变量破坏
+    /// （`E1132`，Error 级 ⇒ 本次编译失败），返回值只用于让后续流程不崩。
+    /// 旧的「静默回退 rax」会把一个不存在的号编成 `%rax`，那是错值而不是错误。
+    pub(crate) fn asm_reg_name_or_report(&mut self, idx: u8) -> &'static str {
+        match Self::gp_reg_name(idx) {
+            Some(n) => n,
+            None => {
+                self.report_internal_bug(
+                    "E1132",
+                    format!(
+                        "inline-asm operand register number {idx} is out of range \
+                         (REX encodes 0..31)"
+                    ),
+                    "规划器发出了池外的寄存器号：检查 asm/planner 的号源与 abi/regbank 的池定义",
+                );
+                "rax"
+            },
         }
     }
     pub(crate) fn is_integer_type(ty: &Type) -> bool {
@@ -541,6 +579,11 @@ impl Codegen {
         if matches!(ty, Type::LongDouble) {
             return false;
         }
+        // P4 V4: `_Imaginary long double` 与 `long double` 对称 — st(0) 返回,
+        // 参数走内存 (force_memory 已置位)。
+        if matches!(ty, Type::Imaginary(i) if matches!(&i.base, Type::LongDouble)) {
+            return false;
+        }
         // `_Complex long double` 同样是例外：SysV ABI 3.2.3p2 规定
         // 其分类 [X87, X87Up, ComplexX87, X87Up] 的返回值经 x87 交付 —
         // st0=实部, st1=虚部 (gcc 真值: 两条 `fldt` 后 `ret`)，不走 sret。
@@ -559,6 +602,199 @@ impl Codegen {
             None
         }
     }
+    /// 一条**左值表达式**的最终访问需要哪个段前缀：沿 `Deref`/`Index`/`Member`/`Cast`
+    /// 的基址链下潜，取第一个 pointee 带 `__seg_gs`/`__seg_fs` 的指针。
+    ///
+    /// 单一入口。所有「先算地址、再访问内存」的站点（语义层 `materialize_address`、
+    /// 解引用、下标/成员的旧路径、inc/dec、聚合写入）都必须走它，而不是各自只瞥
+    /// 最外面那一层 —— 只看一层的实测后果是 `p[i]` / `q->a` / `a[i].f` 这类「基址是
+    /// 段指针、外面还包一层下标或成员」的访问静默按普通地址读写（与 gcc 产物不一致，
+    /// 在内核 per-cpu 场景下是写错内存）。
+    ///
+    /// 本函数现在同时认**两条轴**：
+    /// - pointee 带段（`int __seg_gs *p`）—— 凭表达式的类型，`ptr_seg_prefix`；
+    /// - 符号本体带段（`__seg_gs int gv;` / `__seg_gs int arr[]`）—— 类型里没有这个信息
+    ///   （它是符号的属性），只能查 `Codegen::global_seg`。
+    /// 第二条轴必须挂在这里而不是 `emit_global_addr`：LEA 不做内存访问，段前缀对它是
+    /// **空操作**（gas：“segment override on `lea' is ineffectual”），前缀只能逐笔贴在
+    /// 真实的 load/store 上 —— 而那正是本函数的全部消费者所在的位置。
+    pub(crate) fn lvalue_seg_prefix(&self, e: &Expr) -> Option<u8> {
+        if let Expr::Ident { name, .. } = e {
+            // 整个左值就是那个对象（`gv++` / `gs = …` / `struct S l = gs`）：
+            // 访问的就是对象自身的存储 ⇒ 符号本体的段适用。
+            return self.object_seg_prefix(&name.name);
+        }
+        let base: Option<&Expr> = match e {
+            Expr::Deref { e, .. } => Some(&**e),
+            Expr::Index { arr, .. } => Some(&**arr),
+            Expr::Member { expr, .. } => Some(&**expr),
+            Expr::Cast { e, .. } => Some(&**e),
+            // 取址后再被解引用 / 下标 / 取成员（`*&x`、`*(&a[i])`）：按 C 语义 `*&x ≡ x`，
+            // 访问的就是 `x` 自身的存储，所以 `x` 的段决定这一笔访存的段。
+            // 这条臂不是摆设：`-O2` 的 SSA 降把全局标量的读/写统一降到
+            // `InstKind::AddrOf` + `Load`/`Store`，重建回来的 AST 正是
+            // `Deref{AddrOf{Ident}}`（见 src/ssa/expr_rebuild.rs 的 `InstKind::Store` 重建），
+            // 且 `AddrOf` 的指针类型是**就地重建**的、不带地址空间标注，
+            // 所以只看 `ptr_seg_prefix` 会漏。少了这条臂，`-O2` 下所有
+            // 「对象本体带段限定」的全局访问都会退化成默认段。
+            Expr::AddrOf { e, .. } => Some(&**e),
+            // 地址算术（`*(p + 1)` / `*(p + i)`）：结果类型已带段，但万一上游只
+            // 给了一侧的操作数带段，这里一并下潜。
+            Expr::Binop { l, r, .. } => {
+                return self
+                    .lvalue_seg_prefix(l)
+                    .or_else(|| self.lvalue_seg_prefix(r))
+            },
+            _ => None,
+        };
+        match base {
+            Some(b) => self.seg_prefix_of_base(b),
+            None => None,
+        }
+    }
+    /// 同上，但入参已经是「被解引用 / 被取成员 / 被下标的**基址表达式**」（`*p` 的 `p`、
+    /// `p->a` 的 `p`、`*(pp+1)` 的 `pp`）：先看这一层指针的 pointee 带不带段，
+    /// 不带再往下潜。
+    pub(crate) fn seg_prefix_of_base(&self, base: &Expr) -> Option<u8> {
+        if let Some(seg) = Self::ptr_seg_prefix(&base.ty()) {
+            return Some(seg);
+        }
+        if let Expr::Ident { name, .. } = base {
+            // 基址是一个变量名。只有当被访问的是**这个变量自身的存储**时，符号本体的
+            // 段才适用：数组名 / 结构体对象名正是这种情形（`arr[i]` / `gs.b` —— 基址就是
+            // 那个对象的前字节）；而**指针**变量被解引用时，访问的是它所指对象的存储，
+            // 与这个指针对象自己住在哪个段无关（`__seg_gs int *p; *p = 1;` 按默认段写，
+            // 只有读/写 `p` 本体那一笔贴前缀，那笔走 `emit_global_load/store`）。
+            // 判据用**声明类型**（`globals_raw`）而不是 `base.ty()`：数组表达式在语义层可能
+            // 已经 decay 成指针，用表达式类型会把 `arr[i]` 误判成指针基址而漏前缀。
+            if self.is_global_not_local(&name.name) {
+                return self.object_seg_prefix_of_base(&name.name);
+            }
+            // 局部（包括 `-O2` SSA 重建出来的临时量）：局部本身在栈上、不属任何段，
+            // 但若这个槽里的**指针值**指向一个带段限定的对象（`t = &gv` 后 `*t`），
+            // 这一笔访问就要贴那个段。存在理由与只在何处登记见 `Codegen::local_addr_seg`。
+            return self.local_addr_seg_prefix(&name.name);
+        }
+        self.lvalue_seg_prefix(base)
+    }
+    /// 某个局部槽里的指针值所指向对象的段（`None` = 不携带段地址）。
+    /// 存理由（为何只能在 codegen 侧按赋值流推）见 `Codegen::local_addr_seg`。
+    pub(crate) fn local_addr_seg_prefix(&self, name: &str) -> Option<u8> {
+        self.local_addr_seg.get(name).copied()
+    }
+    /// 「左值是单个标识符」的赋值完成后更新该槽的段地址登记（理由见
+    /// `Codegen::local_addr_seg`）。只有这一个登记点，查询点也只有
+    /// `seg_prefix_of_base` 一处 —— 不在 66 个发射点各自贴补丁。
+    pub(crate) fn track_addr_seg_assign(&mut self, name: &str, rhs: &Expr) {
+        let seg = Self::addr_seg_carried_by_value(rhs, self);
+        if let Some(seg) = seg {
+            self.local_addr_seg.insert(name.to_string(), seg);
+        } else {
+            // 清除而不是保留：槽里现在装的是一个**不带段**的位模式（或另一个
+            // 对象的地址），继续按旧段贴前缀就是误发。
+            self.local_addr_seg.remove(name);
+        }
+    }
+    /// 一个**指针值表达式**是否携带段地址（`&x` —— x 的存储带段；或从另一个已
+    /// 登记的槽/带段 pointee 的指针拷贝）。写成自由函数是为了不拿 `&mut self`，
+    /// 以便在 `track_addr_seg_assign` 里先算完再改表。
+    fn addr_seg_carried_by_value(e: &Expr, cg: &Codegen) -> Option<u8> {
+        match e {
+            // `t = &x`：`*(&x) ≡ x`，段属于被取址对象的存储。
+            Expr::AddrOf { e: inner, .. } => {
+                if let Expr::Ident { name, .. } = &**inner {
+                    if cg.is_global_not_local(&name.name) {
+                        return cg.object_seg_prefix(&name.name);
+                    }
+                    return cg.local_addr_seg_prefix(&name.name);
+                }
+                cg.lvalue_seg_prefix(inner)
+            },
+            // 括号 / 指针到指针的隐式转换等薄壳：继续看里层值
+            Expr::Cast { e: inner, .. } => {
+                Self::addr_seg_carried_by_value(inner, cg).or_else(|| Self::ptr_seg_prefix(&e.ty()))
+            },
+            // `(a, &gv)` （sanitizer 包裹也是这形）：逗号表达式的值是右操作数
+            Expr::Comma { r, .. } => Self::addr_seg_carried_by_value(r, cg),
+            // 三目 `cond ? t1 : t2`：两侧同段才登记（宁漏不误）。
+            Expr::Cond { then_, else_, .. } => {
+                let a = Self::addr_seg_carried_by_value(then_, cg);
+                let b = Self::addr_seg_carried_by_value(else_, cg);
+                match (a, b) {
+                    (Some(s), Some(t)) if s == t => Some(s),
+                    _ => None,
+                }
+            },
+            other => {
+                // 声明就带段的指针（`int __seg_gs *q; p = q;`）本来就走类型系统那条轴，
+                // 这里一并传下去，使 `p` 的后续访问与 `q` 同段（与 gcc 的
+                // “段跟着指针类型走”一致）。
+                if let Expr::Ident { name, .. } = other {
+                    cg.local_addr_seg_prefix(&name.name)
+                        .or_else(|| Self::ptr_seg_prefix(&other.ty()))
+                } else {
+                    Self::ptr_seg_prefix(&other.ty())
+                }
+            },
+        }
+    }
+    /// 符号**本体**所在的段（`__seg_gs int gv;`）。入参是源码里的变量名，
+    /// 函数体里的 `static` 会先经 `resolve_global_key` 换成 mangled 名再查表。
+    pub(crate) fn object_seg_prefix(&self, name: &str) -> Option<u8> {
+        // 局部遮蔽全局（`int __seg_gs gv; int f(){ int gv; gv++; }`）必须走默认段：
+        // 表是按符号登记的，若不先排局部就会把全局的段贴到栈槽访问上。
+        if !self.is_global_not_local(name) {
+            return None;
+        }
+        let resolved = self.resolve_global_key(name);
+        self.global_seg_prefix(resolved)
+    }
+    /// 同上，但用在「基址」位置上：指针类型的对象本体不适用（解释见 `seg_prefix_of_base`）。
+    fn object_seg_prefix_of_base(&self, name: &str) -> Option<u8> {
+        if !self.is_global_not_local(name) {
+            return None;
+        }
+        let resolved = self.resolve_global_key(name).to_string();
+        let decl_is_ptr = self
+            .globals_raw
+            .get(&resolved)
+            .map(|g| g.ty.is_ptr())
+            .unwrap_or(false);
+        if decl_is_ptr {
+            None
+        } else {
+            self.global_seg_prefix(&resolved)
+        }
+    }
+    /// 发一枚已算好的段前缀（`None` 时不发任何东西 —— 误发会污染下一条指令）。
+    pub(crate) fn emit_seg(&mut self, seg: Option<u8>) {
+        if let Some(seg) = seg {
+            self.emit_insn(&Insn::seg_prefix(seg));
+        }
+    }
+    /// 紧接其后的那一笔内存访问要不要带段前缀：就地判、就地发。
+    ///
+    /// 调用约定：必须**紧贴** load/store 的字节序列，中间不能插别的指令字节 ——
+    /// 段前缀只作用于它后面的那一条指令。
+    pub(crate) fn emit_seg_for(&mut self, lv: &Expr) {
+        if let Some(seg) = self.lvalue_seg_prefix(lv) {
+            self.emit_insn(&Insn::seg_prefix(seg));
+        }
+    }
+    /// `Self::rex()` 恒返回 ≥0x40，因此「一个字段都不用扩」时它给出的是一枚**不扩任何字段
+    /// 的裸前缀**。它不改变语义，但会被 objdump 标成 `rex add %ebx,%eax` —— 那是多余位的
+    /// 唯一读数，也是下一个人照抄的源头。这个助手把「按需才发」集中到一处。
+    ///
+    /// 8 位上下文**不走这里**：%spl/%bpl/%sil/%dil（字段值 4..7）需要的是「存在 REX」，
+    /// 那些调用点自己显式发 `0x40 | …`（见 enc_alu / enc_mov 的 bits == 8 分支）。
+    /// `byte_ctx` 为真表示本条指令可能是 8 位形式，此时一律发前缀（保守，不弱化正确性）。
+    pub(crate) fn emit_rex_if_used(&mut self, w: bool, r: u8, x: u8, b: u8, byte_ctx: bool) {
+        if byte_ctx || w || r >= 8 || x >= 8 || b >= 8 {
+            let v = Self::rex(w, r, x, b);
+            self.emit_insn(&Insn::raw_bytes(&[v]));
+        }
+    }
+
     pub(crate) fn rex(w: bool, r: u8, x: u8, b: u8) -> u8 {
         let mut v = 0x40u8;
         if w {

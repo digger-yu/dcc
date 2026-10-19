@@ -4,6 +4,9 @@
 // 到 `impl Codegen` 块内, 语义 diff 为 0。
 
 use crate::ast::*;
+use crate::codegen::shared::asm_operand::Width;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::{MemOperand, Operand, X86_64Opcode};
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
@@ -27,23 +30,39 @@ impl Codegen {
                         if Self::fits_disp32(ioff) {
                             let rex = 0x48u8 | if dst >= 8 { 0x05u8 } else { 0 };
                             let modrm = 0x83 | ((dst & 7) << 3);
-                            self.emit(&[rex, 0x8B, modrm]);
-                            self.emit(&(ioff as i32).to_le_bytes());
+                            self.emit_insn(&Insn::raw_bytes(&[rex, 0x8B, modrm]));
+                            self.emit_insn(&Insn::raw_bytes(&(ioff as i32).to_le_bytes()));
                         } else {
                             self.mov_imm(10, ioff as i128);
-                            self.emit(&[0x4D, 0x8D, 0x1C, 0xD3]);
+                            // lea r11, [r11+r10] — P11 Bucket P typed Lea SIB.
+                            let insn = Insn::new(
+                                X86_64Opcode::Lea {
+                                    dst: Operand::Reg(11, Width::B64),
+                                    mem: MemOperand {
+                                        disp: 0,
+                                        base: Some(11),
+                                        index: Some((10, 1)),
+                                        seg: None,
+                                    },
+                                    rip_relative: false,
+                                },
+                                &[],
+                            );
+                            if !self.emit_insn(&insn) {
+                                self.emit_insn(&Insn::raw_bytes(&[0x4F, 0x8D, 0x1C, 0xD3]));
+                                // 兜底
+                            }
                         }
                     }
                     if Self::type_has_vla(ty) {
                         let rex = 0x48 | if dst >= 8 { 0x04 } else { 0 };
                         let modrm = 0x03 | ((dst & 7) << 3);
-                        self.emit(&[rex, 0x8B, modrm]);
-                        self.emit(&(parent_off as i32).to_le_bytes());
+                        self.emit_insn(&Insn::raw_bytes(&[rex, 0x8B, modrm]));
+                        self.emit_insn(&Insn::raw_bytes(&(parent_off as i32).to_le_bytes()));
                     } else {
                         if parent_off != 0 {
-                            let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
-                            self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
-                            self.emit(&(parent_off as i32).to_le_bytes());
+                            // add dst, imm32: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
+                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off as i64));
                         }
                     }
                     return true;
@@ -52,10 +71,10 @@ impl Codegen {
                     self.emit_global_addr(dst, &name.name);
                 } else if self.vla_offsets.contains_key(&name.name) {
                     // VLA: 基址存储在变量栈槽中
-                    let off = self.var_offset(&name.name);
+                    let off = self.stack_home_off(&name.name);
                     self.load_stack(dst, off);
                 } else {
-                    let off = self.var_offset(&name.name);
+                    let off = self.stack_home_off(&name.name);
                     self.emit_lea_r13(dst, off);
                 }
                 true
@@ -89,12 +108,10 @@ impl Codegen {
                     return true;
                 }
                 if let Some(off) = field_off {
-                    let off = off as i32;
-                    if off != 0 {
-                        let rex = 0x48 | if dst >= 8 { 0x41 } else { 0 };
-                        self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
-                        self.emit(&off.to_le_bytes());
-                    }
+                    // 字段偏移可能超过 disp32 (超大结构体, 991014-1):
+                    // 统一走 add_reg_byte_offset —— imm32 放得下时字节与旧
+                    // 手写路径一致 (81 /0 id), 放不下时 movabs+add。
+                    self.add_reg_byte_offset(dst, off as i64);
                 }
                 true
             },
@@ -136,22 +153,27 @@ impl Codegen {
                 if matches!(arr_ty, Type::Array(_, _) | Type::Vector(_, _)) {
                     match &**arr {
                         Expr::Ident { .. } | Expr::Index { .. } => {
-                            if !self.gen_lvalue_addr(arr, 0) {
-                                self.gen_expr(arr, 0);
+                            if !self.gen_lvalue_addr(arr, Self::EVAL_BASE) {
+                                self.gen_expr(arr, Self::EVAL_BASE);
                             }
                         },
                         _ => {
-                            self.gen_expr(arr, 0);
+                            self.gen_expr(arr, Self::EVAL_BASE);
                         },
                     }
                 } else {
-                    self.gen_expr(arr, 0);
+                    self.gen_expr(arr, Self::EVAL_BASE);
                 }
                 self.push(0); // 保存基址 (gen_expr(idx) 可能破坏 rax)
                 self.gen_expr(idx, 1); // rcx = index
                 self.pop(0);
                 self.emit_index_scale(es, arr, elem_ty);
-                self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::Add,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                )); // add rax, rcx
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -173,16 +195,25 @@ impl Codegen {
                     // 全局数组: RIP-relative LEA 取地址
                     self.emit_global_addr(dst, &name.name);
                 } else {
-                    let off = self.var_offset(&name.name);
+                    let off = self.stack_home_off(&name.name);
                     // REX.W + REX.B (r13) + REX.R (dst >= 8 → r10/r11/...)
                     let rex = 0x48u8 | 0x01 | (if dst >= 8 { 0x04 } else { 0 });
-                    self.emit(&[rex, 0x8D]);
+                    use crate::codegen::x86_64::emit::gas::mem_disp as gas_mem_disp;
+                    use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                    let gas = format!(
+                        "lea {}, {}",
+                        gas_mem_disp(13, off),
+                        GAS_REG64[(dst & 15) as usize]
+                    );
+                    let mut bytes = vec![rex, 0x8D];
                     if off.abs() < 128 {
-                        self.emit(&[0x45 | ((dst & 7) << 3), off as i8 as u8]);
+                        bytes.push(0x45 | ((dst & 7) << 3));
+                        bytes.push(off as i8 as u8);
                     } else {
-                        self.emit(&[0x85 | ((dst & 7) << 3)]);
-                        self.emit(&(off as i32).to_le_bytes());
+                        bytes.push(0x85 | ((dst & 7) << 3));
+                        bytes.extend_from_slice(&(off as i32).to_le_bytes());
                     }
+                    self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
                 }
                 return;
             }
@@ -226,16 +257,25 @@ impl Codegen {
                     // 返回对象首地址, 非元数据槽)
                     self.load_stack(dst, off);
                 } else {
-                    let off = self.var_offset(&name.name);
+                    let off = self.stack_home_off(&name.name);
                     // REX.W + REX.B (r13) + REX.R (当 dst >= 8, 编码 r10/r11/r12/...)
                     let rex = 0x48u8 | 0x01 | (if dst >= 8 { 0x04 } else { 0 });
-                    self.emit(&[rex, 0x8D]);
+                    use crate::codegen::x86_64::emit::gas::mem_disp as gas_mem_disp;
+                    use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+                    let gas = format!(
+                        "lea {}, {}",
+                        gas_mem_disp(13, off),
+                        GAS_REG64[(dst & 15) as usize]
+                    );
+                    let mut bytes = vec![rex, 0x8D];
                     if off.abs() < 128 {
-                        self.emit(&[0x45 | ((dst & 7) << 3), off as i8 as u8]);
+                        bytes.push(0x45 | ((dst & 7) << 3));
+                        bytes.push(off as i8 as u8);
                     } else {
-                        self.emit(&[0x85 | ((dst & 7) << 3)]);
-                        self.emit(&(off as i32).to_le_bytes());
+                        bytes.push(0x85 | ((dst & 7) << 3));
+                        bytes.extend_from_slice(&(off as i32).to_le_bytes());
                     }
+                    self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
                 }
             } else if let Expr::Member {
                 expr,
@@ -251,15 +291,10 @@ impl Codegen {
                     if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(dst, &name.name);
                     } else {
-                        let off = self.var_offset(&name.name);
-                        let rex = 0x49u8;
-                        self.emit(&[rex, 0x8D]);
-                        if off.abs() < 128 {
-                            self.emit(&[0x45 | ((dst & 7) << 3), off as i8 as u8]);
-                        } else {
-                            self.emit(&[0x85 | ((dst & 7) << 3)]);
-                            self.emit(&(off as i32).to_le_bytes());
-                        }
+                        let off = self.stack_home_off(&name.name);
+                        // 同一件事的另一份手抄本：dst>=8 时缺 REX.R ⇒ lea 的目的被
+                        // 编成低 8 号。改走单源入口 `emit_lea_r13`（它已经在算 REX.R）。
+                        self.emit_lea_r13(dst, off);
                     }
                 } else {
                     // 通用路径: 基址来自任意 lvalue (如 &s.a.b, &s.i[k].f)
@@ -282,12 +317,9 @@ impl Codegen {
                     _ => None,
                 };
                 if let Some(ref f) = field_info {
-                    let field_off = f.offset as i32;
-                    if field_off != 0 {
-                        let rex = 0x48 | if dst >= 8 { 0x44 } else { 0 };
-                        self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
-                        self.emit(&field_off.to_le_bytes());
-                    }
+                    // 同 gen_lvalue_addr 的 Member arm: 偏移 > disp32 时
+                    // 必须走 movabs+add, `as i32` 截断会算错成员地址。
+                    self.add_reg_byte_offset(dst, f.offset as i64);
                 }
             } else if let Expr::Deref { e: inner, .. } = e.as_ref() {
                 // *ptr: 地址就是指针值
@@ -315,33 +347,38 @@ impl Codegen {
                             self.emit_global_load(0, &arr_name.name);
                         }
                     } else if self.vla_offsets.contains_key(&arr_name.name) {
-                        let off = self.var_offset(&arr_name.name);
+                        let off = self.stack_home_off(&arr_name.name);
                         self.load_stack(0, off);
                     } else if matches!(arr_ty, Type::Array(_, _) | Type::Vector(_, _)) {
                         // 局部数组: LEA 取地址
-                        let off = self.var_offset(&arr_name.name);
+                        let off = self.stack_home_off(&arr_name.name);
                         self.emit_lea_r13(0, off);
                     } else {
                         // 局部指针: 加载指针值
-                        let off = self.var_offset(&arr_name.name);
+                        let off = self.stack_home_off(&arr_name.name);
                         self.load_stack(0, off);
                     }
                 } else {
                     // 通用路径: 基址来自任意 lvalue/指针表达式 (如 &s.i[k])
                     let arr_ty = arr.ty();
                     if matches!(arr_ty, Type::Array(_, _) | Type::Vector(_, _)) {
-                        if !self.gen_lvalue_addr(arr, 0) {
-                            self.gen_expr(arr, 0);
+                        if !self.gen_lvalue_addr(arr, Self::EVAL_BASE) {
+                            self.gen_expr(arr, Self::EVAL_BASE);
                         }
                     } else {
-                        self.gen_expr(arr, 0);
+                        self.gen_expr(arr, Self::EVAL_BASE);
                     }
                 }
                 self.push(0);
                 self.gen_expr(idx, 1);
                 self.pop(0);
                 self.emit_index_scale(es, arr, elem_ty);
-                self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::Add,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                )); // add rax, rcx
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -354,7 +391,7 @@ impl Codegen {
                     if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(dst, &name.name);
                     } else {
-                        let off = self.var_offset(&name.name);
+                        let off = self.stack_home_off(&name.name);
                         self.emit_lea_r13(dst, off);
                     }
                 } else if !self.gen_lvalue_addr(inner, dst) {
@@ -372,7 +409,7 @@ impl Codegen {
                     if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(dst, &name.name);
                     } else {
-                        let off = self.var_offset(&name.name);
+                        let off = self.stack_home_off(&name.name);
                         self.emit_lea_r13(dst, off);
                     }
                 } else if !self.gen_lvalue_addr(inner, dst) {
@@ -380,9 +417,8 @@ impl Codegen {
                 }
                 // 加上虚部偏移
                 if inner_sz != 0 {
-                    let rex = 0x48 | if dst >= 8 { 0x44 } else { 0 };
-                    self.emit(&[rex, 0x81, 0xC0 | (dst & 7)]);
-                    self.emit(&(inner_sz as i32).to_le_bytes());
+                    // add dst, inner_sz: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, inner_sz));
                 }
             }
         }
@@ -394,10 +430,9 @@ impl Codegen {
             // &&label: 加载标签地址到 dst (GNU 扩展)
             // 使用 LEA dst, [RIP + disp32] + label_addr_refs 延迟解析
             // 前缀标签名以避免与函数符号名冲突
-            let label_name = self.c_label_to_asm(&label.name);
-            let rex = 0x48 | if dst >= 8 { 0x44 } else { 0 };
-            let modrm = 0x05 | ((dst & 7) << 3);
-            self.emit(&[rex, 0x8D, modrm, 0, 0, 0, 0]);
+            // 嵌套函数内 &&父标签: 走 resolve_nested, 与 Stmt::Goto 保持一致
+            let label_name = self.c_label_to_asm_resolve_nested(&label.name);
+            self.emit_insn(&Insn::lea_rip(dst));
             let disp32_pos = self.pos() - 4;
             self.label_addr_refs.push((disp32_pos, label_name));
         }

@@ -7,13 +7,14 @@ pub mod binding; // AsmOpBinding / AsmDataExprValue (asm 操作数绑定数据)
                  // encoder 已按职责簇拆分为 constraint/opmap/template_resolve/directive_emit/
                  // naked/emit_lines/enc_mov/enc_alu/enc_ctrl/enc_simd/enc_misc（见本文件底部声明）
 pub mod directive;
-pub mod disasm; // Disassembler helper module
 pub mod emit;
 pub mod expansion; // Assembly directive expansion
 pub mod label;
 pub mod labels; // NEW: Numeric local label handling (Turn 34)
 pub mod operand;
 pub mod planner;
+// P10: render_one 已移出本目录 (x86_64/render_one.rs), 它现在只服务原生
+// 发射路径的 -S 文本反推, 不再是内联汇编专属.
 pub mod template; // NEW: Register allocator planning
 
 // Re-export main utilities
@@ -40,3 +41,4 @@ pub(crate) mod global;
 pub(crate) mod naked;
 pub(crate) mod opmap;
 pub(crate) mod template_resolve;
+pub(crate) mod to_typed; // AsmOperand→X86_64Opcode 转换层 (方案 3)

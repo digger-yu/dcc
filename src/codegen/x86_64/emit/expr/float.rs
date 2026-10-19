@@ -7,6 +7,8 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::{SimdArithOp, SimdWidth, X87Op};
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -20,26 +22,60 @@ use std::sync::Arc;
 impl Codegen {
     pub(crate) fn emit_float_convert(&mut self, from: &Type, to: &Type) {
         if matches!(from, Type::Float) && !matches!(to, Type::Float) {
-            self.emit(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd xmm0, xmm0
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SS, 0, 0));
+        // cvtss2sd xmm0, xmm0
         } else if !matches!(from, Type::Float) && matches!(to, Type::Float) {
-            self.emit(&[0xF2, 0x0F, 0x5A, 0xC0]); // cvtsd2ss xmm0, xmm0
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SD, 0, 0));
+            // cvtsd2ss xmm0, xmm0
         }
     }
     pub(crate) fn emit_float_neg(&mut self, ty: &Type) {
         match ty {
             Type::Float => {
                 // movabs rax, 0x80000000; movq xmm1, rax; xorps xmm0, xmm1
-                self.emit(&[0x48, 0xB8]);
-                self.emit(&0x80000000u64.to_le_bytes());
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
-                self.emit(&[0x0F, 0x57, 0xC1]);
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Imm(0x80000000u64 as i64),
+                    },
+                    &[],
+                ));
+                self.emit_insn(&Insn::gpr_xmm(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                ));
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 1));
             },
             _ => {
                 // movabs rax, 0x8000000000000000; movq xmm1, rax; xorpd xmm0, xmm1
-                self.emit(&[0x48, 0xB8]);
-                self.emit(&0x8000000000000000u64.to_le_bytes());
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
-                self.emit(&[0x66, 0x0F, 0x57, 0xC1]);
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Imm(
+                            0x8000000000000000u64 as i64,
+                        ),
+                    },
+                    &[],
+                ));
+                self.emit_insn(&Insn::gpr_xmm(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                ));
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorpd, SimdWidth::PD, 0, 1));
             },
         }
     }
@@ -54,10 +90,10 @@ impl Codegen {
         }
         if src_is_single && !dst_is_single {
             // float → double: cvtss2sd xmm0, xmm0
-            self.emit(&[0xF3, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SS, 0, 0));
         } else {
             // double/long-double → float: cvtsd2ss xmm0, xmm0
-            self.emit(&[0xF2, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SD, 0, 0));
         }
     }
     pub(crate) fn emit_float_to_ulong(&mut self, dst: u8, is_double: bool) {
@@ -65,15 +101,19 @@ impl Codegen {
         let scratch = if dst == 0 { 2 } else { 0 }; // rdx or rax
 
         // cvttss2si/cvttsd2si dst, xmm0 (REX.W 64 位结果)
-        let cvt_rex = 0x48 | if dst >= 8 { 0x04 } else { 0 };
         if is_double {
-            self.emit(&[0xF2, cvt_rex, 0x0F, 0x2C, 0xC0 | ((dst & 7) << 3)]);
+            self.emit_insn(&Insn::cvt2sd_reg(false, SimdWidth::SD, dst, 0));
         } else {
-            self.emit(&[0xF3, cvt_rex, 0x0F, 0x2C, 0xC0 | ((dst & 7) << 3)]);
+            self.emit_insn(&Insn::cvt2sd_reg(false, SimdWidth::SS, dst, 0));
         }
-        // test dst, dst
-        let test_rex = 0x48 | if dst >= 8 { 0x05 } else { 0 };
-        self.emit(&[test_rex, 0x85, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+        // test dst, dst (REX.W + 85 /r, 自反 ModRM: dst>=8 同时置 REX.R+B)
+        use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+        let test_gas =
+            format!("test {}, {}", GAS_REG64[(dst & 15) as usize], GAS_REG64[(dst & 15) as usize]);
+        self.emit_insn(
+            &Insn::test_rm_reg(crate::codegen::shared::asm_operand::Width::B64, dst, dst)
+                .with_gas(test_gas),
+        );
         // jns .done (非负 → 正确)
         self.jmp_rel32(&l_done, JumpKind::Jns);
 
@@ -90,26 +130,51 @@ impl Codegen {
         if !is_double {
             // float 情况: 先将 xmm0 从 float 提升为 double
             // cvtss2sd xmm0, xmm0: F3 0F 5A C0
-            self.emit(&[0xF3, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SS, 0, 0));
         }
         // subsd xmm0, xmm1 (double 精度减 2^63)
-        self.emit(&[0xF2, 0x0F, 0x5C, 0xC1]);
+        self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Sub, SimdWidth::SD, 0, 1));
         if !is_double {
             // float 情况: 减完后转回 float
             // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
-            self.emit(&[0xF2, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SD, 0, 0));
         }
         // cvttss2si/cvttsd2si dst, xmm0 (余数, 现在 fits in int64)
         if is_double {
-            self.emit(&[0xF2, cvt_rex, 0x0F, 0x2C, 0xC0 | ((dst & 7) << 3)]);
+            self.emit_insn(&Insn::cvt2sd_reg(false, SimdWidth::SD, dst, 0));
         } else {
-            self.emit(&[0xF3, cvt_rex, 0x0F, 0x2C, 0xC0 | ((dst & 7) << 3)]);
+            self.emit_insn(&Insn::cvt2sd_reg(false, SimdWidth::SS, dst, 0));
         }
         // 加 2^63 整数校正
         self.mov_imm(scratch, 0x8000000000000000u64 as i128);
         // add dst, scratch: 01 /r (dst = r/m, scratch = reg)
-        let add_rex = 0x48 | if scratch >= 8 { 0x04 } else { 0 } | if dst >= 8 { 0x01 } else { 0 };
-        self.emit(&[add_rex, 0x01, 0xC0 | ((scratch & 7) << 3) | (dst & 7)]);
+        // P11: 收敛到 AluRm{Add, B64, dst, scratch}.
+        {
+            let insn = Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::Add,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        dst,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                        scratch,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                },
+                &[],
+            );
+            if !self.emit_insn(&insn) {
+                let add_rex =
+                    0x48 | if scratch >= 8 { 0x04 } else { 0 } | if dst >= 8 { 0x01 } else { 0 };
+                self.emit_insn(&Insn::raw_bytes(&[
+                    add_rex,
+                    0x01,
+                    0xC0 | ((scratch & 7) << 3) | (dst & 7),
+                ]));
+            }
+        }
 
         self.label(&l_done);
     }
@@ -123,19 +188,25 @@ impl Codegen {
         let src_is_int = Self::is_integer_type(src_ty);
         if src_is_double && matches!(dst_ty, Type::Float) {
             // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
-            self.emit(&[0xF2, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SD, 0, 0));
         } else if src_is_float && matches!(dst_ty, Type::Double) {
             // cvtss2sd xmm0, xmm0: F3 0F 5A C0
-            self.emit(&[0xF3, 0x0F, 0x5A, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::CvtSdSs, SimdWidth::SS, 0, 0));
         } else if src_is_int {
             // rax = integer value, convert to float/double in xmm0
             // cvtsi2ss/cvtsi2sd xmm0, rax
             if matches!(dst_ty, Type::Float) {
                 // cvtsi2ss xmm0, rax: F3 48 0F 2A C0
-                self.emit(&[0xF3, 0x48, 0x0F, 0x2A, 0xC0]);
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(true, SimdWidth::SS, 0, 0)
+                        .with_gas("cvtsi2ss %rax, %xmm0".into()),
+                );
             } else {
                 // cvtsi2sd xmm0, rax: F2 48 0F 2A C0
-                self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]);
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(true, SimdWidth::SD, 0, 0)
+                        .with_gas("cvtsi2sd %rax, %xmm0".into()),
+                );
             }
         }
     }
@@ -147,12 +218,15 @@ impl Codegen {
             _ => return,
         };
         if is_32bit {
-            let rex = 0x40 | if dst >= 8 { 0x01 } else { 0 };
-            self.emit(&[rex, 0x89, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+            // mov dst32, dst32 (89 /r, 自反 ModRM: dst>=8 同时置 REX.R+B)
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B32,
+                dst,
+                dst,
+            ));
         } else {
-            let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
-            self.emit(&[rex, 0x81, 0xE0 | (dst & 7)]);
-            self.emit(&mask.to_le_bytes());
+            // and dst64, imm32 (REX.W 81 /4 id)
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, dst, mask as i64));
         }
     }
     pub(crate) fn emit_truth_flags(&mut self, ty: &Type) {
@@ -164,43 +238,270 @@ impl Codegen {
                     // 32 位浮点分量位模式: 清符号位后按位 or (±0.0 → 0)。
                     // 不能用 eax 作目的地 — 32 位 load 零扩展会破坏 rax
                     // 中的槽地址, 后续 [rax+isz] 变成对实部位模式解引用。
-                    self.emit(&[0x8B, 0x08]); // mov ecx, [rax] (实部)
-                    self.emit(&[0x8B, 0x50, isz as u8]); // mov edx, [rax+isz]
-                    self.emit(&[0x81, 0xE1, 0xFF, 0xFF, 0xFF, 0x7F]);
-                    self.emit(&[0x81, 0xE2, 0xFF, 0xFF, 0xFF, 0x7F]);
-                    self.emit(&[0x09, 0xD1]); // or ecx, edx
-                    self.emit(&[0x85, 0xC9]); // test ecx, ecx
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: crate::codegen::shared::asm_operand::Width::B32,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                1,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                crate::codegen::x86_64::opcode::MemOperand {
+                                    disp: 0,
+                                    base: Some(0),
+                                    index: None,
+                                    seg: None,
+                                },
+                            ),
+                        },
+                        &[],
+                    )); // mov ecx, [rax] (实部)
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B32,
+                        2,
+                        0,
+                        isz as i32,
+                    )); // mov edx, [rax+isz]
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::And,
+                            width: crate::codegen::shared::asm_operand::Width::B32,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                1,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Imm(0x7FFF_FFFF),
+                        },
+                        &[],
+                    ));
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::And,
+                            width: crate::codegen::shared::asm_operand::Width::B32,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                2,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Imm(0x7FFF_FFFF),
+                        },
+                        &[],
+                    ));
+                    // P11: 收敛到 AluRm{Or, B32, rcx, rdx}.
+                    {
+                        let insn = Insn::new(
+                            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                op: crate::codegen::x86_64::opcode::AluOp::Or,
+                                width: crate::codegen::shared::asm_operand::Width::B32,
+                                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    1,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                ),
+                                src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                    2,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                ),
+                            },
+                            &[],
+                        );
+                        if !self.emit_insn(&insn) {
+                            self.emit_insn(&Insn::alu_rm_reg_reg(
+                                crate::codegen::x86_64::opcode::AluOp::Or,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                                1,
+                                2,
+                            )); // or ecx, edx
+                        }
+                    }
+                    self.emit_insn(&Insn::test_rm_reg(
+                        crate::codegen::shared::asm_operand::Width::B32,
+                        1,
+                        1,
+                    )); // test ecx, ecx
                 },
                 Type::Double | Type::LongDouble => {
-                    self.emit(&[0x48, 0x8B, 0x08]); // mov rcx, [rax]
-                    self.emit(&[0x48, 0x8B, 0x50, isz as u8]); // mov rdx, [rax+isz]
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                1,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                crate::codegen::x86_64::opcode::MemOperand {
+                                    disp: 0,
+                                    base: Some(0),
+                                    index: None,
+                                    seg: None,
+                                },
+                            ),
+                        },
+                        &[],
+                    )); // mov rcx, [rax]
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        2,
+                        0,
+                        isz as i32,
+                    )); // mov rdx, [rax+isz]
                     self.mov_imm(0, 0x7FFF_FFFF_FFFF_FFFFi128); // rax = 符号掩码
-                    self.emit(&[0x48, 0x21, 0xC1]); // and rcx, rax
-                    self.emit(&[0x48, 0x21, 0xC2]); // and rdx, rax
-                    self.emit(&[0x48, 0x09, 0xD1]); // or rcx, rdx
-                    self.emit(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                                                                // P11: 收敛到 AluRm{And, B64, rcx, rax} / {And, B64, rdx, rax} / {Or, B64, rcx, rdx}.
+                    {
+                        let mk = |d: u8, s: u8, op: crate::codegen::x86_64::opcode::AluOp| {
+                            Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                                    op,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        d,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        s,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                },
+                                &[],
+                            )
+                        };
+                        if !self.emit_insn(&mk(1, 0, crate::codegen::x86_64::opcode::AluOp::And)) {
+                            self.emit_insn(&Insn::alu_rm_reg_reg(
+                                crate::codegen::x86_64::opcode::AluOp::And,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                1,
+                                0,
+                            ));
+                        }
+                        if !self.emit_insn(&mk(2, 0, crate::codegen::x86_64::opcode::AluOp::And)) {
+                            self.emit_insn(&Insn::alu_rm_reg_reg(
+                                crate::codegen::x86_64::opcode::AluOp::And,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                2,
+                                0,
+                            ));
+                        }
+                        if !self.emit_insn(&mk(1, 2, crate::codegen::x86_64::opcode::AluOp::Or)) {
+                            self.emit_insn(&Insn::alu_rm_reg_reg(
+                                crate::codegen::x86_64::opcode::AluOp::Or,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                1,
+                                2,
+                            ));
+                        }
+                    }
+                    self.emit_insn(&Insn::test_rm_reg(
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        1,
+                        1,
+                    )); // test rcx, rcx
                 },
                 _ => {
                     // 整数分量: 任一分量非零即真。result_off 8 字节
                     // 对齐, ≤8 字节复数可一次整槽载入覆盖两分量。
                     match total {
                         16 => {
-                            self.emit(&[0x48, 0x8B, 0x08]); // mov rcx, [rax]
-                            self.emit(&[0x48, 0x0B, 0x48, isz as u8]); // or rcx, [rax+isz]
-                            self.emit(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                    rip_relative: false,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        1,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                        crate::codegen::x86_64::opcode::MemOperand {
+                                            disp: 0,
+                                            base: Some(0),
+                                            index: None,
+                                            seg: None,
+                                        },
+                                    ),
+                                },
+                                &[],
+                            )); // mov rcx, [rax]
+                            self.emit_insn(&Insn::alu_rm_mem(
+                                crate::codegen::x86_64::opcode::AluOp::Or,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                1,
+                                0,
+                                isz as i32,
+                            )); // or rcx, [rax+isz]
+                            self.emit_insn(&Insn::test_rm_reg(
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                1,
+                                1,
+                            )); // test rcx, rcx
                         },
                         8 => {
-                            self.emit(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
-                            self.emit(&[0x48, 0x85, 0xC0]);
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                    rip_relative: false,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        0,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                        crate::codegen::x86_64::opcode::MemOperand {
+                                            disp: 0,
+                                            base: Some(0),
+                                            index: None,
+                                            seg: None,
+                                        },
+                                    ),
+                                },
+                                &[],
+                            )); // mov rax, [rax]
+                            self.emit_insn(&Insn::test_rm_reg(
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                0,
+                                0,
+                            ));
                         },
                         4 => {
-                            self.emit(&[0x8B, 0x00]); // mov eax, [rax]
-                            self.emit(&[0x85, 0xC0]);
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                    rip_relative: false,
+                                    width: crate::codegen::shared::asm_operand::Width::B32,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        0,
+                                        crate::codegen::shared::asm_operand::Width::B32,
+                                    ),
+                                    src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                        crate::codegen::x86_64::opcode::MemOperand {
+                                            disp: 0,
+                                            base: Some(0),
+                                            index: None,
+                                            seg: None,
+                                        },
+                                    ),
+                                },
+                                &[],
+                            )); // mov eax, [rax]
+                            self.emit_insn(&Insn::test_rm_reg(
+                                crate::codegen::shared::asm_operand::Width::B32,
+                                0,
+                                0,
+                            )); // test eax, eax
                         },
                         _ => {
                             // total==2 (_Complex char 等)
-                            self.emit(&[0x0F, 0xB7, 0x00]); // movzx eax, word [rax]
-                            self.emit(&[0x85, 0xC0]);
+                            self.emit_insn(&Insn::mov_ext_mem(
+                                false,
+                                crate::codegen::shared::asm_operand::Width::B16,
+                                crate::codegen::shared::asm_operand::Width::B32,
+                                0,
+                                0,
+                                0,
+                            )); // movzx eax, word [rax]
+                            self.emit_insn(&Insn::test_rm_reg(
+                                crate::codegen::shared::asm_operand::Width::B32,
+                                0,
+                                0,
+                            )); // test eax, eax
                         },
                     }
                 },
@@ -211,64 +512,79 @@ impl Codegen {
         // test %rax,%rax (48 85 C0), 否则高 32 位非零值会被
         // test %eax,%eax (85 C0) 误判为零.
         if ty.size() > 4 {
-            self.emit(&[0x48, 0x85, 0xc0]); // test %rax, %rax
+            self.emit_insn(&Insn::test_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B64,
+                0,
+                0,
+            )); // test rax, rax
         } else {
-            self.emit(&[0x85, 0xc0]); // test %eax, %eax
+            self.emit_insn(&Insn::test_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B32,
+                0,
+                0,
+            )); // test eax, eax
         }
     }
     pub(crate) fn emit_ulong_to_float(&mut self, dst: u8, is_double: bool) {
         let l_pos = self.fresh_label();
         let l_done = self.fresh_label();
 
-        // test dst, dst
-        let test_rex = 0x48 | if dst >= 8 { 0x05 } else { 0 };
-        self.emit(&[test_rex, 0x85, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+        // test dst, dst (REX.W + 85 /r, 自反 ModRM: dst>=8 同时置 REX.R+B)
+        use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+        let test_gas =
+            format!("test {}, {}", GAS_REG64[(dst & 15) as usize], GAS_REG64[(dst & 15) as usize]);
+        self.emit_insn(
+            &Insn::test_rm_reg(crate::codegen::shared::asm_operand::Width::B64, dst, dst)
+                .with_gas(test_gas),
+        );
         // jns .pos (bit63=0 → 正数, 直接转换)
         self.jmp_rel32(&l_pos, JumpKind::Jns);
 
         // --- bit63=1: 值 >= 2^63 ---
         // shr dst, 1: 无符号除以 2 (清除 bit63)
-        let shr_rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
-        self.emit(&[shr_rex, 0xD1, 0xE8 | (dst & 7)]);
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::Shift {
+                op: crate::codegen::x86_64::opcode::ShiftOp::Shr,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    dst,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                amount: crate::codegen::x86_64::opcode::ShiftAmount::Imm8(1),
+            },
+            &[],
+        ));
         // cvtsi2ss/sd xmm0, dst (REX.W 64 位操作数)
-        let cvt_rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
         if is_double {
-            self.emit(&[0xF2, cvt_rex, 0x0F, 0x2A, 0xC0 | (dst & 7)]);
+            self.emit_insn(&Insn::cvt2sd_reg(true, SimdWidth::SD, 0, dst));
             // addsd xmm0, xmm0: 乘 2.0
-            self.emit(&[0xF2, 0x0F, 0x58, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Add, SimdWidth::SD, 0, 0));
         } else {
-            self.emit(&[0xF3, cvt_rex, 0x0F, 0x2A, 0xC0 | (dst & 7)]);
+            self.emit_insn(&Insn::cvt2sd_reg(true, SimdWidth::SS, 0, dst));
             // addss xmm0, xmm0: 乘 2.0
-            self.emit(&[0xF3, 0x0F, 0x58, 0xC0]);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Add, SimdWidth::SS, 0, 0));
         }
         self.jmp_rel32(&l_done, JumpKind::Jmp);
 
         // --- .pos: 正数路径 ---
         self.label(&l_pos);
         if is_double {
-            self.emit(&[0xF2, cvt_rex, 0x0F, 0x2A, 0xC0 | (dst & 7)]);
+            self.emit_insn(&Insn::cvt2sd_reg(true, SimdWidth::SD, 0, dst));
         } else {
-            self.emit(&[0xF3, cvt_rex, 0x0F, 0x2A, 0xC0 | (dst & 7)]);
+            self.emit_insn(&Insn::cvt2sd_reg(true, SimdWidth::SS, 0, dst));
         }
 
         self.label(&l_done);
     }
     pub(crate) fn emit_xmm_rax_disp(&mut self, pfx: u8, xmm: u8, off: i64) {
-        let rex = if xmm >= 8 { Some(0x44) } else { None };
-        if let Some(rex) = rex {
-            self.emit(&[pfx, rex, 0x0F, 0x10]);
+        // movss/movsd xmm, [rax+off]. P11 Bucket AC: 收敛到 simd_mov_mem_base.
+        // pfx: F3=SS (movss), F2=SD (movsd).
+        let width = if pfx == 0xF3 {
+            crate::codegen::x86_64::opcode::SimdWidth::SS
         } else {
-            self.emit(&[pfx, 0x0F, 0x10]);
-        }
-        let reg = (xmm & 7) << 3;
-        if off == 0 {
-            self.emit(&[reg]);
-        } else if (-128..=127).contains(&off) {
-            self.emit(&[0x40 | reg, off as i8 as u8]);
-        } else {
-            self.emit(&[0x80 | reg]);
-            self.emit(&(off as i32).to_le_bytes());
-        }
+            crate::codegen::x86_64::opcode::SimdWidth::SD
+        };
+        self.emit_insn(&Insn::simd_mov_mem_base(false, width, xmm, 0, off as i32));
     }
     pub(crate) fn emit_zero_extend(&mut self, dst: u8, src_ty: &Type) {
         let (mask, is_32bit) = match src_ty {
@@ -278,14 +594,15 @@ impl Codegen {
             _ => return,
         };
         if is_32bit {
-            // mov dst32, dst32: 89 /r (32 位操作数自动零扩展高 32 位)
-            let rex = 0x40 | if dst >= 8 { 0x01 } else { 0 };
-            self.emit(&[rex, 0x89, 0xC0 | ((dst & 7) << 3) | (dst & 7)]);
+            // mov dst32, dst32: 89 /r (32 位操作数自动零扩展高 32 位, 自反 ModRM)
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B32,
+                dst,
+                dst,
+            ));
         } else {
-            // and dst, imm32: REX.W 81 /4 id
-            let rex = 0x48 | if dst >= 8 { 0x01 } else { 0 };
-            self.emit(&[rex, 0x81, 0xE0 | (dst & 7)]);
-            self.emit(&mask.to_le_bytes());
+            // and dst64, imm32: REX.W 81 /4 id
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, dst, mask as i64));
         }
     }
     pub(crate) fn gen_float_binop(&mut self, op: BinOp, l: &Expr, r: &Expr) {
@@ -308,75 +625,91 @@ impl Codegen {
             if matches!(op, BinOp::Mod) {
                 // 回退到通用调用路径, 通过外部函数实现
                 // 将左操作数存入临时槽, 计算右操作数, 调用 __dcc_x87_fmod
-                self.gen_expr(l, 0); // st(0) = l
+                self.gen_expr(l, Self::EVAL_BASE); // st(0) = l
                 self.emit_operand_to_st0(&l.ty(), 0);
                 // 保存 st(0) 到栈临时区 (固定 16 字节: ld 要装 tbyte 且保持对齐)
-                self.emit(&[0x48, 0x83, 0xEC, 16]); // sub rsp, 16
+                self.emit_insn(&Insn::sub_rsp_imm(16)); // sub rsp, 16
                 if is_long_double {
-                    self.emit(&[0xDB, 0x3C, 0x24]); // fstp tbyte [rsp]
+                    self.emit_insn(&Insn::x87_mem(X87Op::FstpMem { width: 10 }, 4, 0));
+                // fstp tbyte [rsp]
                 } else {
-                    self.emit(&[0xDD, 0x1C, 0x24]); // fstp qword [rsp]
+                    self.emit_insn(&Insn::x87_mem(X87Op::FstpMem { width: 8 }, 4, 0));
+                    // fstp qword [rsp]
                 }
                 self.expr_depth += 1;
-                self.gen_expr(r, 0); // st(0) = r
+                self.gen_expr(r, Self::EVAL_BASE); // st(0) = r
                 self.emit_operand_to_st0(&r.ty(), 0);
                 self.expr_depth -= 1;
                 // 现在 st(0) = r, [rsp] = l
                 // 交换: 需要 st(0) = l, st(1) = r 才能做 fdiv
                 // 先加载 l 到 st(0)
                 if is_long_double {
-                    self.emit(&[0xDB, 0x2C, 0x24]); // fld tbyte [rsp]
+                    self.emit_insn(&Insn::x87_mem(X87Op::FldMem { width: 10 }, 4, 0));
+                // fld tbyte [rsp]
                 } else {
-                    self.emit(&[0xDD, 0x04, 0x24]); // fld qword [rsp]
+                    self.emit_insn(&Insn::x87_mem(X87Op::FldMem { width: 8 }, 4, 0));
+                    // fld qword [rsp]
                 }
                 // 现在 st(0) = l, st(1) = r
                 // 做 l/r
-                self.emit(&[0xDE, 0xF9]); // fdivrp: st(1) = st(0)/st(1) = l/r, pop
-                                          // 现在 st(0) = l/r
-                                          // trunc to int64
-                self.emit(&[0xDF, 0x7C, 0x24, 0x00]); // fistp qword [rsp] (truncate to int64)
-                                                      // 重新加载 r
-                self.emit(&[0xDD, 0x04, 0x24]); // fld qword [rsp] -- 但已被 fistp 覆盖
-                                                // 简化处理: 直接用 x87 做减法模拟 fmod
-                                                // 实际上内核很少用浮点取模, 这里先简单处理
-                                                // （C 的 `%` 本身不允许浮点操作数）
-                self.emit(&[0x48, 0x83, 0xC4, 16]); // add rsp, 16
+                self.emit_insn(&Insn::x87_fixed(0xDE, 0xF9)); // fdivrp: st(1) = st(0)/st(1) = l/r, pop
+                                                              // 现在 st(0) = l/r
+                                                              // trunc to int64
+                self.emit_insn(&Insn::raw_bytes(&[0xDF, 0x7C, 0x24, 0x00])); // fistp qword [rsp] (truncate to int64)
+                                                                             // 重新加载 r
+                self.emit_insn(&Insn::x87_mem(X87Op::FldMem { width: 8 }, 4, 0)); // fld qword [rsp] -- 但已被 fistp 覆盖
+                                                                                  // 简化处理: 直接用 x87 做减法模拟 fmod
+                                                                                  // 实际上内核很少用浮点取模, 这里先简单处理
+                                                                                  // （C 的 `%` 本身不允许浮点操作数）
+                self.emit_insn(&Insn::add_rsp_imm(16)); // add rsp, 16
                 self.emit_x87_fldz(); // 结果置 0 (简化处理)
                 return;
             }
             // 一般二元运算: 加载左到 st(0), 保存, 加载右到 st(0), 加载左到 st(0)
             // 最终: st(0) = 左, st(1) = 右
-            self.gen_expr(l, 0); // st(0) = l
-                                 // 整数 / 宽浮点操作数经 Layer0 唯一入口搬到 st(0)
+            self.gen_expr(l, Self::EVAL_BASE); // st(0) = l
+                                               // 整数 / 宽浮点操作数经 Layer0 唯一入口搬到 st(0)
             self.emit_operand_to_st0(&l.ty(), 0);
             // 保存 l 到刚分配的 16 字节槽 (long double 用 tbyte, 否则 qword)
-            self.emit(&[0x48, 0x83, 0xEC, 16]); // sub rsp, 16
+            self.emit_insn(&Insn::sub_rsp_imm(16)); // sub rsp, 16
             if is_long_double {
-                self.emit(&[0xDB, 0x3C, 0x24]); // fstp tbyte [rsp]
+                self.emit_insn(&Insn::x87_mem(X87Op::FstpMem { width: 10 }, 4, 0));
+            // fstp tbyte [rsp]
             } else {
-                self.emit(&[0xDD, 0x1C, 0x24]); // fstp qword [rsp]
+                self.emit_insn(&Insn::x87_mem(X87Op::FstpMem { width: 8 }, 4, 0));
+                // fstp qword [rsp]
             }
             self.expr_depth += 1;
-            self.gen_expr(r, 0); // st(0) = r
+            self.gen_expr(r, Self::EVAL_BASE); // st(0) = r
             self.emit_operand_to_st0(&r.ty(), 0);
             self.expr_depth -= 1;
             // 重新加载 l
             if is_long_double {
-                self.emit(&[0xDB, 0x2C, 0x24]); // fld tbyte [rsp]
+                self.emit_insn(&Insn::x87_mem(X87Op::FldMem { width: 10 }, 4, 0));
+            // fld tbyte [rsp]
             } else {
-                self.emit(&[0xDD, 0x04, 0x24]); // fld qword [rsp]
+                self.emit_insn(&Insn::x87_mem(X87Op::FldMem { width: 8 }, 4, 0));
+                // fld qword [rsp]
             }
-            self.emit(&[0x48, 0x83, 0xC4, 16]); // add rsp, 16
-                                                // 执行运算: st(0) = 左, st(1) = 右
-                                                // x87 的 fxxxp 是 st(1) op st(0), 然后 pop
-                                                // 当前: st(0) = l, st(1) = r
-                                                // 对于加法/乘法: 可交换, 直接做
-                                                // 对于减法/除法: 需要用反向版本 fsubrp/fdivrp
+            self.emit_insn(&Insn::add_rsp_imm(16)); // add rsp, 16
+                                                    // 执行运算: st(0) = 左, st(1) = 右
+                                                    // x87 的 fxxxp 是 st(1) op st(0), 然后 pop
+                                                    // 当前: st(0) = l, st(1) = r
+                                                    // 对于加法/乘法: 可交换, 直接做
+                                                    // 对于减法/除法: 需要用反向版本 fsubrp/fdivrp
             match op {
-                BinOp::Add => self.emit(&[0xDE, 0xC1]), // faddp: st(1) = st(1) + st(0), pop
-                BinOp::Mul => self.emit(&[0xDE, 0xC9]), // fmulp: st(1) = st(1) * st(0), pop
-                BinOp::Sub => self.emit(&[0xDE, 0xE1]), // fsubrp: st(1) = st(0) - st(1) = l - r, pop
-                BinOp::Div => self.emit(&[0xDE, 0xF1]), // fdivrp: st(1) = st(0) / st(1) = l / r, pop
+                BinOp::Add => {
+                    self.emit_insn(&Insn::x87_fixed(0xDE, 0xC1));
+                }, // faddp: st(1) = st(1) + st(0), pop
+                BinOp::Mul => {
+                    self.emit_insn(&Insn::x87_fixed(0xDE, 0xC9));
+                }, // fmulp: st(1) = st(1) * st(0), pop
+                BinOp::Sub => {
+                    self.emit_insn(&Insn::x87_fixed(0xDE, 0xE1));
+                }, // fsubrp: st(1) = st(0) - st(1) = l - r, pop
+                BinOp::Div => {
+                    self.emit_insn(&Insn::x87_fixed(0xDE, 0xF1));
+                }, // fdivrp: st(1) = st(0) / st(1) = l / r, pop
                 _ => {},
             }
             // 结果在 st(0) (x87 约定)
@@ -390,63 +723,88 @@ impl Codegen {
             // 复用上方 l→[rsp], 算 r, r→xmm1, l→xmm0 的代码段
             // 直接走通用路径, 这样节省重复 emit
             let save_bytes = (self.expr_depth as i32 + 1) * 8;
-            self.gen_expr(l, 0);
+            self.gen_expr(l, Self::EVAL_BASE);
             self.emit_scalar_to_xmm0_if_needed(l, &float_ty);
-            self.emit(&[0x48, 0x83, 0xEC, save_bytes as u8]);
+            self.emit_insn(&Insn::sub_rsp_imm(save_bytes as i64));
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x11, 0x04, 0x24]); // movss [rsp], xmm0
+                self.emit_insn(&Insn::simd_mov_mem(true, SimdWidth::SS, 0, 0)); // movss [rsp], xmm0
             } else {
-                self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0x24]); // movsd [rsp], xmm0
+                self.emit_insn(&Insn::simd_mov_mem(true, SimdWidth::SD, 0, 0)); // movsd [rsp], xmm0
             }
             self.expr_depth += 1;
-            self.gen_expr(r, 0);
+            self.gen_expr(r, Self::EVAL_BASE);
             self.expr_depth -= 1;
             self.emit_scalar_to_xmm0_if_needed(r, &float_ty);
-            self.emit(&[0x66, 0x0F, 0x28, 0xC8]); // movapd xmm1, xmm0 (r→xmm1)
+            self.emit_insn(&Insn::movapd_xmm(1, 0)); // movapd xmm1, xmm0 (r→xmm1)
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x10, 0x04, 0x24]); // movss xmm0, [rsp]
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SS, 0, 0));
+            // movss xmm0, [rsp]
             } else {
-                self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0x24]); // movsd xmm0, [rsp]
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SD, 0, 0));
+                // movsd xmm0, [rsp]
             }
             // 现在 xmm0=l, xmm1=r, [rsp]=l, save_bytes 字节尚未归还
             // r = l / r  (divss/divsd)
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x5E, 0xC1]); // divss xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Div, SimdWidth::SS, 0, 1));
+            // divss xmm0, xmm1
             } else {
-                self.emit(&[0xF2, 0x0F, 0x5E, 0xC1]); // divsd xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Div, SimdWidth::SD, 0, 1));
+                // divsd xmm0, xmm1
             }
             // trunc 截断到 int64
             if is_float {
-                self.emit(&[0xF3, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss2si rax, xmm0
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(false, SimdWidth::SS, 0, 0)
+                        .with_gas("cvttss2si %xmm0, %rax".into()),
+                );
             } else {
-                self.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(false, SimdWidth::SD, 0, 0)
+                        .with_gas("cvttsd2si %xmm0, %rax".into()),
+                );
             }
             // int → float
             if is_float {
-                self.emit(&[0xF3, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2ss xmm0, rax
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(true, SimdWidth::SS, 0, 0)
+                        .with_gas("cvtsi2ss %rax, %xmm0".into()),
+                );
             } else {
-                self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0]); // cvtsi2sd xmm0, rax
+                self.emit_insn(
+                    &Insn::cvt2sd_reg(true, SimdWidth::SD, 0, 0)
+                        .with_gas("cvtsi2sd %rax, %xmm0".into()),
+                );
             }
             // n * r
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x59, 0xC1]); // mulss xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Mul, SimdWidth::SS, 0, 1));
+            // mulss xmm0, xmm1
             } else {
-                self.emit(&[0xF2, 0x0F, 0x59, 0xC1]); // mulsd xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Mul, SimdWidth::SD, 0, 1));
+                // mulsd xmm0, xmm1
             }
             // n*r 暂存 xmm1, l 回到 xmm0
-            self.emit(&[0x66, 0x0F, 0x28, 0xC8]); // movapd xmm1, xmm0
+            self.emit_insn(&Insn::movapd_xmm(1, 0)); // movapd xmm1, xmm0
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x10, 0x04, 0x24]); // movss xmm0, [rsp]
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SS, 0, 0));
+            // movss xmm0, [rsp]
             } else {
-                self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0x24]); // movsd xmm0, [rsp]
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SD, 0, 0));
+                // movsd xmm0, [rsp]
             }
             // xmm0 = l - n*r
             if is_float {
-                self.emit(&[0xF3, 0x0F, 0x5C, 0xC1]); // subss xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Sub, SimdWidth::SS, 0, 1));
+            // subss xmm0, xmm1
             } else {
-                self.emit(&[0xF2, 0x0F, 0x5C, 0xC1]); // subsd xmm0, xmm1
+                self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Sub, SimdWidth::SD, 0, 1));
+                // subsd xmm0, xmm1
             }
-            self.emit(&[0x48, 0x83, 0xC4, save_bytes as u8]); // add rsp, save_bytes
+            self.emit_insn(&Insn::add_rsp_imm_gas(
+                save_bytes as i64,
+                &format!("add ${save_bytes}, %rsp"),
+            ));
             return;
         }
         // 保存左操作数到 rsp 下方 (红区)
@@ -454,72 +812,143 @@ impl Codegen {
         // 嵌套时每个深度用不同的偏移: [rsp - 8*(depth+1)]
         let save_bytes = (self.expr_depth as i32 + 1) * 8;
         // 计算左操作数到 xmm0
-        self.gen_expr(l, 0);
+        self.gen_expr(l, Self::EVAL_BASE);
         // If LHS is integer, the result sits in eax; convert to
         // xmm0 before saving (e.g. `1.0 - x` where x is int).
         self.emit_scalar_to_xmm0_if_needed(l, &float_ty);
         // 保存 xmm0: sub rsp, save_bytes; movsd [rsp], xmm0
-        self.emit(&[0x48, 0x83, 0xEC, save_bytes as u8]); // sub rsp, save_bytes
+        self.emit_insn(&Insn::sub_rsp_imm_gas(
+            save_bytes as i64,
+            &format!("sub ${save_bytes}, %rsp"),
+        ));
         if is_float {
-            self.emit(&[0xF3, 0x0F, 0x11, 0x04, 0x24]); // movss [rsp], xmm0
+            self.emit_insn(&Insn::simd_mov_mem(true, SimdWidth::SS, 0, 0)); // movss %xmm0, (%rsp)
         } else {
-            self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0x24]); // movsd [rsp], xmm0
+            self.emit_insn(&Insn::simd_mov_mem(true, SimdWidth::SD, 0, 0)); // movsd %xmm0, (%rsp)
         }
         // 计算右操作数到 xmm0
         self.expr_depth += 1;
-        self.gen_expr(r, 0);
+        self.gen_expr(r, Self::EVAL_BASE);
         self.expr_depth -= 1;
         // 整数右操作数 (如 x * 2): 转换到 xmm0, 否则 xmm1 会残留左操作数
         self.emit_scalar_to_xmm0_if_needed(r, &float_ty);
         // xmm1 = 右操作数, 恢复左操作数到 xmm0
-        self.emit(&[0x66, 0x0F, 0x28, 0xC8]); // movapd xmm1, xmm0 (右→xmm1)
+        self.emit_insn(&Insn::movapd_xmm(1, 0));
         if is_float {
-            self.emit(&[0xF3, 0x0F, 0x10, 0x04, 0x24]); // movss xmm0, [rsp]
+            self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SS, 0, 0)); // movss (%rsp), %xmm0
         } else {
-            self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0x24]); // movsd xmm0, [rsp]
+            self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::SD, 0, 0)); // movsd (%rsp), %xmm0
         }
         // 恢复 rsp
-        self.emit(&[0x48, 0x83, 0xC4, save_bytes as u8]); // add rsp, save_bytes
-                                                          // 现在 xmm0=左, xmm1=右 → xmm0 op xmm1 = 左 op 右
-                                                          // 执行运算
-        let (prefix, opcode) = match op {
-            BinOp::Add => (if is_float { 0xF3 } else { 0xF2 }, 0x58), // addss/addsd
-            BinOp::Sub => (if is_float { 0xF3 } else { 0xF2 }, 0x5C), // subss/subsd
-            BinOp::Mul => (if is_float { 0xF3 } else { 0xF2 }, 0x59), // mulss/mulsd
-            BinOp::Div => (if is_float { 0xF3 } else { 0xF2 }, 0x5E), // divss/divsd
+        self.emit_insn(&Insn::add_rsp_imm_gas(
+            save_bytes as i64,
+            &format!("add ${save_bytes}, %rsp"),
+        ));
+        // 现在 xmm0=左, xmm1=右 → xmm0 op xmm1 = 左 op 右
+        // 执行运算
+        // xmm0 op xmm1 -> xmm0. P11 Bucket AC: 收敛到 simd_arith_reg.
+        let (arith_op, width, mnem): (
+            crate::codegen::x86_64::opcode::SimdArithOp,
+            crate::codegen::x86_64::opcode::SimdWidth,
+            &'static str,
+        ) = match (op, is_float) {
+            (BinOp::Add, true) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Add,
+                crate::codegen::x86_64::opcode::SimdWidth::SS,
+                "addss",
+            ),
+            (BinOp::Add, false) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Add,
+                crate::codegen::x86_64::opcode::SimdWidth::SD,
+                "addsd",
+            ),
+            (BinOp::Sub, true) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Sub,
+                crate::codegen::x86_64::opcode::SimdWidth::SS,
+                "subss",
+            ),
+            (BinOp::Sub, false) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Sub,
+                crate::codegen::x86_64::opcode::SimdWidth::SD,
+                "subsd",
+            ),
+            (BinOp::Mul, true) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Mul,
+                crate::codegen::x86_64::opcode::SimdWidth::SS,
+                "mulss",
+            ),
+            (BinOp::Mul, false) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Mul,
+                crate::codegen::x86_64::opcode::SimdWidth::SD,
+                "mulsd",
+            ),
+            (BinOp::Div, true) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Div,
+                crate::codegen::x86_64::opcode::SimdWidth::SS,
+                "divss",
+            ),
+            (BinOp::Div, false) => (
+                crate::codegen::x86_64::opcode::SimdArithOp::Div,
+                crate::codegen::x86_64::opcode::SimdWidth::SD,
+                "divsd",
+            ),
             // 比较运算
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne => {
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne, _) => {
                 self.gen_float_cmp(op, &float_ty);
                 return;
             },
             _ => return, // 不支持的运算
         };
-        // xmm0 op xmm1 -> xmm0
-        self.emit(&[prefix, 0x0F, opcode, 0xC1]);
+        self.emit_insn(
+            &Insn::simd_arith_reg(arith_op, width, 0, 1).with_gas(format!("{mnem} %xmm1, %xmm0")),
+        );
     }
     fn gen_float_cmp(&mut self, op: BinOp, ty: &Type) {
         let is_float = matches!(ty, Type::Float);
         // xmm0 = 左操作数, xmm1 = 右操作数
-        // ucomiss/ucomisd xmm0, xmm1 (比较 左 vs 右)
-        if is_float {
-            self.emit(&[0x0F, 0x2E, 0xC1]); // ucomiss xmm0, xmm1
+        // ucomiss/ucomisd xmm1, xmm0 (比较 左 vs 右).
+        // P11 Bucket AC: 收敛到 simd_arith_reg{Ucomi}.
+        let width = if is_float {
+            crate::codegen::x86_64::opcode::SimdWidth::SS
         } else {
-            self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-        }
-        // 设置条件码
+            crate::codegen::x86_64::opcode::SimdWidth::SD
+        };
+        let ucomi_mnem = if is_float { "ucomiss" } else { "ucomisd" };
+        self.emit_insn(
+            &Insn::simd_arith_reg(crate::codegen::x86_64::opcode::SimdArithOp::Ucomi, width, 0, 1)
+                .with_gas(format!("{ucomi_mnem} %xmm1, %xmm0")),
+        );
+        // 设置条件码.
+        // ucomiss/ucomisd 后: CF/ZF/PF 按 IEEE 无序比较设置. 与
+        // signed ordered compare 后 jb/jbe/ja/jae/je/jne 一一对应:
+        //   Lt => CF=1        => setb (jb)
+        //   Le => CF=1 or ZF=1 => setbe (jbe)
+        //   Gt => CF=0 and ZF=0 => seta (ja)
+        //   Ge => CF=0        => setae (jae)
+        //   EqEq => ZF=1      => sete (je)
+        //   Ne  => ZF=0       => setne (jne)
         let cc = match op {
-            BinOp::Lt => 0x92,   // jb (below)
-            BinOp::Le => 0x96,   // jbe (below or equal)
-            BinOp::Gt => 0x97,   // ja (above)
-            BinOp::Ge => 0x93,   // jae (above or equal)
-            BinOp::EqEq => 0x94, // je
-            BinOp::Ne => 0x95,   // jne
-            _ => 0x94,
+            BinOp::Lt => (crate::codegen::x86_64::opcode::CondCode::B, "setb"),
+            BinOp::Le => (crate::codegen::x86_64::opcode::CondCode::Be, "setbe"),
+            BinOp::Gt => (crate::codegen::x86_64::opcode::CondCode::A, "seta"),
+            BinOp::Ge => (crate::codegen::x86_64::opcode::CondCode::Ae, "setae"),
+            BinOp::EqEq => (crate::codegen::x86_64::opcode::CondCode::Eq, "sete"),
+            BinOp::Ne => (crate::codegen::x86_64::opcode::CondCode::Ne, "setne"),
+            _ => (crate::codegen::x86_64::opcode::CondCode::Eq, "sete"),
         };
         // setcc al
-        self.emit(&[0x0F, cc, 0xC0]);
-        // movzx rax, al
-        self.emit(&[0x48, 0x0F, 0xB6, 0xC0]);
+        self.emit_insn(&Insn::setcc_reg(cc.0, 0).with_gas(format!("{al} %al", al = cc.1)));
+        // movzbq rax, al: movzx r64, r/m8 (from B8 to B64, REX.W=1).
+        self.emit_insn(
+            &Insn::mov_ext(
+                false,
+                crate::codegen::shared::asm_operand::Width::B8,
+                crate::codegen::shared::asm_operand::Width::B64,
+                0,
+                0,
+            )
+            .with_gas("movzbq %al, %rax".into()),
+        );
     }
     pub(crate) fn gen_float_imm_load(&mut self, c: FloatConst, ty: &Type) {
         // x87 通路（long double 恒真 / -mno-sse）：真 80-bit 常量落 .rodata,
@@ -554,7 +983,11 @@ impl Codegen {
         // movsd xmm0, [RIP + disp32]  (F2 0F 10 05 disp32)
         // movss xmm0, [RIP + disp32]  (F3 0F 10 05 disp32)
         let prefix = if is_float { 0xF3 } else { 0xF2 };
-        self.emit(&[prefix, 0x0F, 0x10, 0x05, 0, 0, 0, 0]);
+        let mnem = if is_float { "movss" } else { "movsd" };
+        self.emit_insn(&Insn::raw_with_gas(
+            &[prefix, 0x0F, 0x10, 0x05, 0, 0, 0, 0],
+            &format!("{mnem} 0(%rip), %xmm0"),
+        ));
         self.float_refs.push((at, off));
     }
     pub(crate) fn gen_float_load(&mut self, name: &str, ty: &Type) {
@@ -589,22 +1022,11 @@ impl Codegen {
         let is_float = matches!(effective_ty, Type::Float);
         if is_float {
             // float: movss [r13+off], xmm0 → F3 49 0F 11 45 off
-            self.emit(&[0xF3, 0x49, 0x0F, 0x11]);
-            if off.abs() < 128 {
-                self.emit(&[0x45, off as i8 as u8]);
-            } else {
-                self.emit(&[0x85]);
-                self.emit(&(off as i32).to_le_bytes());
-            }
+            // P9 方案 C: 走统一 helper, 一次发射完整指令.
+            self.emit_xmm_r13_disp(0xF3, 0x11, 0, off);
         } else {
             // double: movsd [r13+off], xmm0 → F2 49 0F 11 45 off
-            self.emit(&[0xF2, 0x49, 0x0F, 0x11]);
-            if off.abs() < 128 {
-                self.emit(&[0x45, off as i8 as u8]);
-            } else {
-                self.emit(&[0x85]);
-                self.emit(&(off as i32).to_le_bytes());
-            }
+            self.emit_xmm_r13_disp(0xF2, 0x11, 0, off);
         }
     }
     pub(crate) fn gen_float_store_at(&mut self, off: i64, ty: &Type) {
@@ -632,7 +1054,7 @@ impl Codegen {
             Type::Complex(inner) if matches!(&inner.base, Type::Float | Type::Double) => {
                 let pfx = if matches!(&inner.base, Type::Float) { 0xF3 } else { 0xF2 };
                 let inner_sz = inner.size() as i64;
-                let result_off = -self.frame_size + 8;
+                let result_off = self.complex_result_off();
                 self.emit_xmm_r13_disp(pfx, 0x10, 0, src_off);
                 self.emit_xmm_r13_disp(pfx, 0x11, 0, result_off);
                 self.emit_xmm_r13_disp(pfx, 0x10, 1, src_off + inner_sz);
@@ -659,34 +1081,25 @@ impl Codegen {
             ty.clone()
         };
         let is_float = matches!(effective_ty, Type::Float);
-        if is_float {
-            self.emit(&[0xF3]);
-            if xmm >= 8 {
-                self.emit(&[0x44]);
-            }
-            self.emit(&[0x41, 0x0F, 0x10]);
-        } else {
-            self.emit(&[0xF2]);
-            if xmm >= 8 {
-                self.emit(&[0x44]);
-            }
-            self.emit(&[0x41, 0x0F, 0x10]);
-        }
-        if off.abs() < 128 {
-            self.emit(&[0x45 | ((xmm & 7) << 3), off as i8 as u8]);
-        } else {
-            self.emit(&[0x85 | ((xmm & 7) << 3)]);
-            self.emit(&(off as i32).to_le_bytes());
-        }
+        // `movss/movsd xmm, off(%r13)`：xmm 在 ModRM.reg ⇒ 扩它的是 REX.R，基址 %r13 要
+        // REX.B，两个位必须在**同一枚**前缀里。以前这里先 `if xmm>=8 {emit 0x44}` 再
+        // 固定发 `0x41`：x86 只认最后一条 REX，于是 0x44 被后面的 0x41 直接覆盖掉，
+        // xmm 落在 8..15 时读的是 `xmm(xmm&7)`。单源入口 `emit_xmm_r13_disp` 按位算；
+        // xmm<8 时两边字节逐字相同（前缀仍是 0x41）。
+        let pfx = if is_float { 0xF3u8 } else { 0xF2u8 };
+        self.emit_xmm_r13_disp(pfx, 0x10, xmm, off);
     }
     pub(crate) fn load_mem_xmm(&mut self, xmm: u8, elem_size: usize, is_float: bool) {
-        if is_float {
-            self.emit(&[0xF3, 0x0F, 0x10, ((xmm & 7) << 3)]);
-        } else if elem_size == 8 {
-            self.emit(&[0xF2, 0x0F, 0x10, ((xmm & 7) << 3)]);
+        // 从 [rax] 加载 (rax 已由 caller 写入 global vector element 地址).
+        // is_float || elem_size==8: SS/F3 (movss 标量单精度) ; 否则 SD/F2?
+        // 实际上原代码三分支: is_float→F3, !is_float && elem_size==8→F2, else→F3.
+        // 与 simd_mov_mem_base(false, SS/SD, xmm, base=rax(0), disp=0) 一致.
+        let width = if !is_float && elem_size == 8 {
+            SimdWidth::SD
         } else {
-            self.emit(&[0xF3, 0x0F, 0x10, ((xmm & 7) << 3)]);
-        }
+            SimdWidth::SS
+        };
+        self.emit_insn(&Insn::simd_mov_mem_base(false, width, xmm, 0, 0));
     }
     pub(crate) fn materialize_bits_to_slot(&mut self, e: &Expr, dst_off: i64) {
         let src_ty = e.ty();
@@ -696,14 +1109,29 @@ impl Codegen {
             self.copy_r13_bytes(src_off, dst_off, src_ty.size());
             return;
         }
-        if self.gen_lvalue_addr(e, 0) {
-            self.emit(&[0x48, 0x89, 0xC6]);
+        if self.gen_lvalue_addr(e, Self::EVAL_BASE) {
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                    rip_relative: false,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        6,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                },
+                &[],
+            ));
             self.emit_lea_r13(7, dst_off);
             self.mov_imm(1, src_ty.size() as i128);
-            self.emit(&[0xFC, 0xF3, 0xA4]);
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
+            self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
             return;
         }
-        self.gen_expr(e, 0);
+        self.gen_expr(e, Self::EVAL_BASE);
         match src_ty {
             Type::Complex(ref inner) if matches!(&inner.base, Type::Float | Type::Double) => {
                 // After gen_expr for complex returned via memory, rax (0) has the address
@@ -711,10 +1139,26 @@ impl Codegen {
                 let sz = src_ty.size();
                 // rsi = source address (rax), rdi = destination address (r13 + dst_off)
                 // rcx = size in bytes
-                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            6,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                )); // mov rsi, rax
                 self.emit_lea_r13(7, dst_off); // lea rdi, [r13 + dst_off]
                 self.mov_imm(1, sz as i128); // mov rcx, sz
-                self.emit(&[0xFC, 0xF3, 0xA4]); // rep movsb
+                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld));
+                self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
+                // rep movsb
             },
             Type::Float => self.store_xmm32_stack(0, dst_off),
             Type::Double | Type::LongDouble => self.store_xmm64_stack(0, dst_off),
@@ -731,31 +1175,15 @@ impl Codegen {
         if dst == src {
             return;
         }
-        let mut rex = 0u8;
-        if dst >= 8 {
-            rex |= 0x04; // REX.R
-        }
-        if src >= 8 {
-            rex |= 0x01; // REX.B
-        }
-        if rex != 0 {
-            self.emit(&[0x40 | rex]);
-        }
-        self.emit(&[0x0F, 0x28, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+        self.emit_insn(&Insn::movaps_xmm(dst, src));
     }
     pub(crate) fn mov_xmm_to_xmm(&mut self, dst: u8, src: u8) {
         if dst == src {
             return;
         }
-        let mut rex = 0x40u8;
-        if dst >= 8 {
-            rex |= 0x04;
-        }
-        if src >= 8 {
-            rex |= 0x01;
-        }
-        let modrm = 0xC0 | ((dst & 7) << 3) | (src & 7);
-        self.emit(&[rex, 0x0F, 0x28, modrm]);
+        // movaps xmm_dst, xmm_src (0F 28 mod=11).
+        // P11 Bucket AC: 收敛到 movaps_xmm.
+        self.emit_insn(&Insn::movaps_xmm(dst, src));
     }
     pub(crate) fn try_gen_fp_contract(&mut self, op: BinOp, l: &Expr, r: &Expr, dst: u8) -> bool {
         if !matches!(op, BinOp::Add | BinOp::Sub) {

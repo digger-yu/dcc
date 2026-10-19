@@ -6,6 +6,8 @@
 #![allow(dead_code, unreachable_patterns, dropping_references)]
 
 pub mod ast;
+pub mod ast_asm;
+pub mod ast_gvn;
 #[cfg(test)]
 mod ast_tests;
 pub mod bitfield_layout;
@@ -26,6 +28,7 @@ pub mod ipa_sra;
 pub mod ir;
 pub mod link;
 pub mod linker_script;
+pub mod location;
 pub mod loop_opt;
 pub mod lto;
 pub mod memory_report;
@@ -42,8 +45,6 @@ pub mod riscv32;
 pub mod sanitizer;
 pub mod semantics;
 pub mod ssa;
-pub mod ssa_gvn;
-pub mod ssa_passes;
 pub mod static_locals;
 pub mod symbol;
 pub mod target;

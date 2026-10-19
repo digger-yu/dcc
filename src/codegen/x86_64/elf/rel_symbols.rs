@@ -18,79 +18,80 @@ use crate::codegen::x86_64::{Codegen, GlobalVar, PendingCodeRel};
 use std::collections::HashMap;
 
 impl Codegen {
-    /// 本 TU 里**真正被引用**的符号名集合 (原始名 + `__asm__` 解析后的名字都在里面)。
+    /// 本 TU 里全部「日后会以符号名发一条重定位」的待处理名字 —— symtab 建表与重定位
+    /// 回填共用的**唯一**枚举点。
     ///
-    /// 第一性原理: `.symtab` 里的 `SHN_UNDEF` 条目代表「本 TU 有一条重定位指向它」,
-    /// 而不是「本 TU 的某个头文件里声明过它」。声明 (declaration) 不产生引用 ——
-    /// 宿主 gcc 编 `fopen.c` 只发 4 条 UND (`fopen/fread/fclose/printf`), 而 dcc 按
-    /// `prog.decls` 遍历发射手写替身头里 **每一个** 无体函数声明, 同一份源码
-    /// `readelf --syms` 是 95 vs 9 条。后果是链式反应:
-    ///   1. 内置链接器 (`src/link/resolve.rs`) 按 symtab 而非重定位收集未定义引用,
-    ///      于是 `dcc -pie foo.c` 对 80 多个从未调用的 libc 函数报 E0302;
-    ///   2. 一旦改成「按 DSO 生成导入表」, 这些假引用会变成 80 多个 JUMP_SLOT 槽 +
-    ///      无用的 DT_NEEDED, 产物虚胖且把真正的「没链上」信号淹掉。
-    /// 引用侧的事实全都在 `pending_*` 重定位清单里 (它们就是 Phase 3 要发的 rela),
-    /// 所以这里逐项收集; 宁可多留不可漏留 —— 漏掉的后果是 Phase 3 查不到符号索引。
+    /// 为什么必须只有一份: Phase 2 要给每个被引用名补上 symtab 条目 (本文件), Phase 3
+    /// (`elf/resolve.rs::reloc_sym_index`) 只能按名字查索引。两处各自枚举一遍必然漂移 ——
+    /// 旧版 UND 登记只盖住了 3 条列表, 而发射重定位的列表有 11 条, 剩下的名字在 symtab
+    /// 里根本不存在。迁就它们的旧行为是 `sym_index.get(..).unwrap_or(0)`: 把「无此符号」
+    /// 降级成 `STN_UNDEF` (索引 0), 链接期按 ELF 规格取 `S = 0`, 重定位静默落到镜像起点。
+    ///
+    /// `.L` 前缀的内部标号必须排除: 按 GAS/ELF 约定它们不进 symtab, 给它们建 UND 条目
+    /// 等于把「发射器漏回填」的缺陷掩盖成合法未定义符号 (那条路径归 E1102/E1103 管)。
+    /// 以 `.` 开头的名字一律不进这个名单: `.rodata` / `.text` 这类 **section 符号**已在
+    /// local_syms 里定过义, 再补一条同名 UND 会得到两个同名符号并把重定位指到错的节。
+    ///
+    /// 输出**保序去重**: symtab 条目序直接进入产物字节, 建立在 HashMap 迭代序上会
+    /// 让同一份源码编出不一致的 .o。
+    pub(crate) fn referenced_reloc_symbols(&self) -> Vec<String> {
+        // 只收集引用, 不对 pending 列表做任何写入 —— 保证不动发射与回填语义。
+        let mut raw: Vec<&String> = Vec::new();
+        raw.extend(self.pending_func_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_func_addr_rels.iter().map(|(_, n, _)| n));
+        raw.extend(self.pending_code_rels.iter().map(|r| &r.symbol));
+        raw.extend(self.pending_data_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_sib_data_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_tls_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_data64_rels.iter().map(|(_, n, _, _, _)| n));
+        raw.extend(self.pending_rodata_rels.iter().map(|(_, n, _, _)| n));
+        raw.extend(self.pending_debug_info_relocs.iter().map(|(_, n)| n));
+        raw.extend(self.pending_custom_sec_rels.iter().map(|r| &r.symbol));
+        // `&&label` 取址与 EH LSDA 同样以符号名发重定位, 早期清单漏过这两张表 ——
+        // 漏掉的后果不是「少一条 UND」而是 Phase 3 查不到索引后静默落到索引 0。
+        raw.extend(self.label_addr_refs.iter().map(|(_, n)| n));
+        raw.extend(self.eh_lsda_relocs.iter().map(|(_, n)| n));
+        raw.extend(
+            self.pending_label_diff_rels
+                .iter()
+                .flat_map(|(_, a, b, _)| [a, b]),
+        );
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for name in raw {
+            // 归一化 asm label: 与 `reloc_sym_index` 用的是同一份 asm_label_map。
+            let resolved = self
+                .asm_label_map
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            if resolved.is_empty() || Self::is_internal_label(&resolved) {
+                continue;
+            }
+            if resolved.starts_with('.') || resolved.starts_with(".L") {
+                continue;
+            }
+            if seen.insert(resolved.clone()) {
+                out.push(resolved);
+            }
+        }
+        out
+    }
+
+    /// 「本 TU 真正引用了哪些名字」的**成员视图** —— 与
+    /// [`Self::referenced_reloc_symbols`] 共用同一份枚举，绝不另起一张表。
+    ///
+    /// 消费侧是抑制判定：遍历 `prog.decls` 时决定某个**声明**要不要发 `SHN_UNDEF`
+    /// （声明本身不产生引用）。它只做集合查询、不参与 symtab 条目排序，所以这里可以用
+    /// HashSet，而产物字节序仍由那一侧的有序 Vec 决定。
+    ///
+    /// 多加一道保险：本 TU 里已有定义的符号（函数体 / 标号）永远算「有引用」，不能被
+    /// 抑制掉。这一条只作用于本视图，**不写回** `referenced_reloc_symbols` —— 否则会给
+    /// 已定义符号补出同名 UND 条目，正是那一份枚举要避免的事。
     pub(crate) fn referenced_symbol_names(&self) -> std::collections::HashSet<String> {
-        let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut insert = |name: &str| {
-            if name.is_empty() {
-                return;
-            }
-            set.insert(name.to_string());
-            // asm label 解析后的名字也要算进来: 引用侧写的是解析后的名字,
-            // 而声明表里遍历到的是 C 名 (或反之)。
-            if let Some(resolved) = self.asm_label_map.get(name) {
-                if !resolved.is_empty() {
-                    set.insert(resolved.clone());
-                }
-            }
-        };
-        for (_, name) in &self.pending_func_rels {
-            insert(name);
-        }
-        for rel in &self.pending_code_rels {
-            insert(&rel.symbol);
-        }
-        for (_, name, _) in &self.pending_func_addr_rels {
-            insert(name);
-        }
-        for (_, name) in &self.pending_data_rels {
-            insert(name);
-        }
-        for (_, name) in &self.pending_sib_data_rels {
-            insert(name);
-        }
-        for (_, name) in &self.pending_tls_rels {
-            insert(name);
-        }
-        for (_, name) in &self.label_addr_refs {
-            insert(name);
-        }
-        for (_, name, _, _, _) in &self.pending_data64_rels {
-            insert(name);
-        }
-        for (_, name, _, _) in &self.pending_rodata_rels {
-            insert(name);
-        }
-        for (_, a, b, _) in &self.pending_label_diff_rels {
-            insert(a);
-            insert(b);
-        }
-        for (_, name) in &self.pending_debug_info_relocs {
-            insert(name);
-        }
-        for rel in &self.pending_custom_sec_rels {
-            insert(&rel.symbol);
-        }
-        for (_, name) in &self.eh_lsda_relocs {
-            insert(name);
-        }
-        // 已经在符号表里有定义的符号 (函数/标签) 永远是「有引用」的: 它们的条目
-        // 不靠UND 机制, 但下面过滤只作用于 SHN_UNDEF 分支, 这里再加一道保险。
-        for name in self.labels.keys() {
-            insert(name);
-        }
+        let mut set: std::collections::HashSet<String> =
+            self.referenced_reloc_symbols().into_iter().collect();
+        set.extend(self.labels.keys().cloned());
         set
     }
 
@@ -120,7 +121,10 @@ impl Codegen {
         let var_has_definition = |name: &str| -> bool { var_defined.contains(name) };
         for decl in &prog.decls {
             if let Decl::Var(v) = decl {
-                if v.register_name.is_some() {
+                // 住在寄存器里的对象不进符号表：判据读**家表**（收集阶段已解析完的那一份），
+                // 不再独立判 `register_name.is_some()` —— 否则一个没认出的寄存器名会让对象
+                // 既无存储又无符号（§11.6.3 记的静默消失缺陷）。同一事实只有一处判据。
+                if self.global_homes.contains_key(v.name.name.as_str()) {
                     continue;
                 }
                 // __attribute__((alias)): 变量别名由 alias 路径处理
@@ -246,6 +250,15 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if f.body.is_none() && f.alias_name.is_none() {
+                    // IFUNC 基名不能发 UND：它们的有效定义是下面 `ifunc_defs` / 本 TU
+                    // 合成循环里那条 `STT_GNU_IFUNC` 已定义符号（`st_value` 指向真
+                    // resolver 体）。发 UND 会让 `.o` 里「IFUNC 名字未定义」，链接期只能
+                    // 报 undefined reference（旧行为：`attr_ifunc.c` 全链接 E0202）。
+                    // 判据与 `ifunc::collect_clone_bases` 一致：无体 + 保留 target_clones
+                    // 标记 = 已被 `expand_target_clones` 展开的基名。
+                    if !f.target_clones.is_empty() || f.ifunc_resolver.is_some() {
+                        continue;
+                    }
                     // 检查 C 名和 asm label 解析后的名字
                     let resolved = self.resolve_asm_label(&f.name.name).to_string();
                     // Skip functions with empty names
@@ -415,11 +428,27 @@ impl Codegen {
                     continue;
                 }
                 if f.body.is_some() {
-                    // 收集此函数的嵌套函数 (递归, 不含自身)
-                    let mut nested = vec![];
-                    if let Some(body) = &f.body {
-                        Self::collect_nested_funcs(&body.items, &mut nested);
+                    // `target_clones` 的函数体不应再走到这里：`ifunc::expand_target_clones`
+                    // 会把基名换成**无体**声明 + 每个变体一份体。基名带体到这里 = 展开
+                    // 没跑过，再往下只能产出「IFUNC 与实现体同址」那份旧坏形状。
+                    if !f.target_clones.is_empty() {
+                        self.report_internal_bug(
+                            "E1126",
+                            format!(
+                                "function '{}' with a body still carries target_clones {:?} at \
+                                 symtab time",
+                                f.name.name, f.target_clones
+                            ),
+                            "driver must call ifunc::expand_target_clones before ir::lower; a \
+                                 bodiless base name plus one real body per variant is the only \
+                                 shape that can carry a resolver",
+                        );
                     }
+                    // 嵌套函数的符号不在这里发：本函数只能按**顶层父函数**查
+                    // `nested_func_renames`，孙层的原名存在中间那层的表里，查不到
+                    // 就退回原名 ⇒ 标签查不到 ⇒ 整个符号被静默跳过。全部嵌套函数
+                    // 已由 `compile_module` 预扫描以唯一名登进 `nested_funcs`，下面
+                    // 那一段是唯一发射入口。
                     // 先处理顶层函数自身
                     // Use resolved asm label name for label lookup
                     let label_key = self.resolve_asm_label(&f.name.name).to_string();
@@ -446,8 +475,11 @@ impl Codegen {
                             } else {
                                 STB_GLOBAL
                             },
-                            // ifunc / target_clones 属性: 函数符号类型为 STT_GNU_IFUNC
-                            ty: if f.ifunc_resolver.is_some() || !f.target_clones.is_empty() {
+                            // `__attribute__((ifunc(...)))` 挂在**有体**函数上时，只能把
+                            // 它自己的体当 IFUNC 值（gcc 拒绝那种写法）。`target_clones`
+                            // **不再**在这里参与判定：它的 IFUNC 符号由下面 `ifunc_defs`
+                            // 那一段以真 resolver 体产出，基名到这里必然无体。
+                            ty: if f.ifunc_resolver.is_some() {
                                 STT_GNU_IFUNC
                             } else {
                                 STT_FUNC
@@ -460,56 +492,18 @@ impl Codegen {
                             global_syms.push(sym);
                         }
                     }
-                    // 再处理嵌套函数
-                    for func in &nested {
-                        let orig_nested_name = &func.name.name;
-                        // 查找重命名后的名称 (如果有)
-                        let effective_name = self
-                            .nested_func_renames
-                            .get(&f.name.name)
-                            .and_then(|m| m.get(orig_nested_name))
-                            .cloned()
-                            .unwrap_or_else(|| orig_nested_name.clone());
-                        let nested_sym_name = self.resolve_asm_label(&effective_name).to_string();
-                        if nested_sym_name.is_empty() {
-                            continue;
-                        }
-                        if let Some(&func_start) = self.labels.get(&effective_name) {
-                            let func_size = self
-                                .func_sizes
-                                .get(&effective_name)
-                                .copied()
-                                .unwrap_or_else(|| {
-                                    self.compute_func_size_fallback(&effective_name, func_start)
-                                });
-                            let (sec_idx, sym_value) = if let Some(&(si, off)) =
-                                custom_func_offsets.get(&effective_name)
-                            {
-                                (si, off)
-                            } else {
-                                (1u16, func_start)
-                            };
-                            let sym = ElfSym {
-                                name: nested_sym_name,
-                                section: sec_idx,
-                                value: sym_value,
-                                size: func_size,
-                                bind: STB_LOCAL, // 嵌套函数使用局部绑定
-                                ty: STT_FUNC,
-                                visibility: STV_DEFAULT,
-                            };
-                            local_syms.push(sym);
-                        }
-                    }
                 }
             }
         }
-        // 发射所有嵌套函数的符号 (处理深层嵌套或未被上层循环处理的情况)
-        for nested_name in self.nested_funcs.keys() {
-            // 跳过已发射的符号
-            if self.sym_index.contains_key(nested_name) {
-                continue;
-            }
+        // 嵌套函数符号的**唯一**发射入口：事实只有一份（`nested_funcs`，预扫描
+        // 按源码序以唯一名登表），不再按 prog.decls 递归重走一遍 AST —— 两套枚举
+        // 必然漂移，今天就是漂成了「两个同名同址项」。
+        //
+        // 遍历序必须固定：`nested_funcs` 是 HashMap，直接 `keys()` 会让 .symtab 里的
+        // 符号次序随进程随机（实测同一份源五连编有一次不一致）。
+        let mut nested_names: Vec<&String> = self.nested_funcs.keys().collect();
+        nested_names.sort();
+        for nested_name in nested_names {
             if let Some(&func_start) = self.labels.get(nested_name) {
                 let func_size = self
                     .func_sizes
@@ -563,36 +557,149 @@ impl Codegen {
             }
         }
 
-        // __attribute__((target_clones(...))): 创建变体符号别名
-        // 对每个 target_clones 函数 foo("sse4.2,default")，
-        // 创建 foo.sse4.2 和 foo.default 作为 foo 的别名符号。
+        // ====================================================================
+        // IFUNC / CPUID 合成体与 IFUNC 基符号
+        // ====================================================================
+        //
+        // 旧形状（本轮之前）：`target_clones` 的基名**有体**，于是基名与每个变体
+        // 都以「基名的地址」发成 `STT_GNU_IFUNC` + 一堆同址别名 —— `.o` 里没有
+        // CPUID、没有 resolver，整份判定被搬到内置链接器里现拼字节流，链接因此
+        // 只能静默从动态降级为静态（docs/missing_features.md 的 IFUNC 行）。
+        //
+        // 新形状：`ifunc::expand_target_clones` 把每个变体展开成**独立函数体**
+        // （上面的函数定义循环按真实地址给它们发 `STB_LOCAL` + `STT_FUNC`），基名
+        // 只留无体声明；`ifunc::emit_ifunc_synthesis` 在 `.text` 尾部合成真 resolver。
+        // 所以下面两段只登记「不在 `prog.decls` 里的合成体」与「基名的 IFUNC 符号」，
+        // 变体别名循环在这里**整块删除**：变体不再需要别名，它有自己的体。
+        //
+        // 1) 合成函数：`__dcc_cpu_indicator_init` 与每个 `<f>.resolver`。必须在
+        //    `known_syms` 建立之前登记，否则下面「按 labels 补符号」那一轮会把它们
+        //    发成 `size = 0` 的 `STT_NOTYPE`（`call`/`jmp` 的目标语义全靠 type+size）。
+        for sf in &self.ifunc_synth.clone() {
+            let Some(func_start) = self.labels.get(&sf.name).copied() else {
+                self.report_internal_bug(
+                    "E1126",
+                    format!(
+                        "synthesized function '{}' is on the ifunc synth list but has no label",
+                        sf.name
+                    ),
+                    "emit_ifunc_synthesis must label every body it emits into .text",
+                );
+                continue;
+            };
+            let size = self
+                .func_sizes
+                .get(&sf.name)
+                .copied()
+                .unwrap_or_else(|| self.compute_func_size_fallback(&sf.name, func_start));
+            let sym = ElfSym {
+                name: sf.name.clone(),
+                // 合成体总是走 `self.emit`，即 `.text`（section 1）；它不可能属于
+                // 自定义节，因为 `move_ranges` 快照在合成之前就已经取定了。
+                section: 1u16,
+                value: func_start,
+                size,
+                bind: sf.bind,
+                ty: STT_FUNC,
+                visibility: STV_DEFAULT,
+            };
+            if sf.bind == STB_LOCAL {
+                local_syms.push(sym);
+            } else {
+                global_syms.push(sym);
+            }
+        }
+
+        // 2) IFUNC 基符号：`st_value`/`st_size` 取自它自己的 resolver（与 gcc 实测同形：
+        //    `IFUNC f` 与 `FUNC f.resolver` 的 value/size 完全一致，见
+        //    docs/wp_ifunc_real_fix.md 的 `readelf -sW` 对照表）。
+        for d in &self.ifunc_defs.clone() {
+            let Some(func_start) = self.labels.get(&d.resolver).copied() else {
+                self.report_internal_bug(
+                    "E1126",
+                    format!(
+                        "IFUNC '{}' references resolver '{}' which has no label",
+                        d.name, d.resolver
+                    ),
+                    "the IFUNC symbol's value must be the resolver body; emitting the same \
+                     address as the implementation body is the silent-static-downgrade defect \
+                     this path exists to remove",
+                );
+                continue;
+            };
+            let size = self
+                .func_sizes
+                .get(&d.resolver)
+                .copied()
+                .unwrap_or_else(|| self.compute_func_size_fallback(&d.resolver, func_start));
+            let sym = ElfSym {
+                name: d.name.clone(),
+                section: 1u16,
+                value: func_start,
+                size,
+                bind: d.bind,
+                ty: STT_GNU_IFUNC,
+                visibility: Self::parse_visibility(&d.visibility),
+            };
+            if d.bind == STB_LOCAL {
+                local_syms.push(sym);
+            } else {
+                global_syms.push(sym);
+            }
+        }
+
+        // 3) `__attribute__((ifunc("r")))`：基名是 IFUNC，值/大小取自 `r` 的函数体
+        //    （gcc 实测：`IFUNC GLOBAL ifunc_func` 与 `FUNC LOCAL resolver` 同 value/size）。
         for decl in &prog.decls {
-            if let Decl::Func(f) = decl {
-                if !f.target_clones.is_empty() {
-                    if let Some(func_sym) = global_syms
-                        .iter()
-                        .find(|s| s.name == f.name.name)
-                        .or_else(|| local_syms.iter().find(|s| s.name == f.name.name))
-                    {
-                        // 克隆字段以避免借用冲突
-                        let sec = func_sym.section;
-                        let val = func_sym.value;
-                        let sz = func_sym.size;
-                        for variant in &f.target_clones {
-                            let variant_name = format!("{}.{}", f.name.name, variant);
-                            let variant_sym = ElfSym {
-                                name: variant_name,
-                                section: sec,
-                                value: val,
-                                size: sz,
-                                bind: STB_GLOBAL,
-                                ty: STT_FUNC,
-                                visibility: STV_DEFAULT,
-                            };
-                            global_syms.push(variant_sym);
-                        }
-                    }
-                }
+            let Decl::Func(f) = decl else { continue };
+            let Some(resolver) = f.ifunc_resolver.clone() else {
+                continue;
+            };
+            if !f.target_clones.is_empty() {
+                continue; // 两个属性同时挂：target_clones 已在上面产出 IFUNC
+            }
+            if f.body.is_some() {
+                continue; // 有体形状由上面的函数定义循环处理（避免同名发两份）
+            }
+            let name = self.resolve_asm_label(&f.name.name).to_string();
+            let resolver_label = self.resolve_asm_label(&resolver).to_string();
+            let Some(func_start) = self.labels.get(&resolver_label).copied() else {
+                self.report_internal_bug(
+                    "E1125",
+                    format!(
+                        "__attribute__((ifunc(\"{resolver}\"))) on '{name}': resolver is not \
+                         defined in this TU (no label '{resolver_label}')",
+                    ),
+                    "an IFUNC resolver must have a body in the same translation unit; do not \
+                     emit an IFUNC symbol whose value cannot point at a resolver",
+                );
+                continue;
+            };
+            let size = self
+                .func_sizes
+                .get(&resolver_label)
+                .copied()
+                .unwrap_or_else(|| self.compute_func_size_fallback(&resolver_label, func_start));
+            let bind = if f.is_weak {
+                STB_WEAK
+            } else if f.is_static {
+                STB_LOCAL
+            } else {
+                STB_GLOBAL
+            };
+            let sym = ElfSym {
+                name,
+                section: 1u16,
+                value: func_start,
+                size,
+                bind,
+                ty: STT_GNU_IFUNC,
+                visibility: Self::parse_visibility(&f.visibility),
+            };
+            if bind == STB_LOCAL {
+                local_syms.push(sym);
+            } else {
+                global_syms.push(sym);
             }
         }
 
@@ -737,6 +844,26 @@ impl Codegen {
             }
         }
 
+        // 其余「日后会以符号名发一条重定位」的条目: 同一口径补 UND 登记。
+        // 旧版只枚举了函数调用表 + pending_code_rels, `pending_data_rels` /
+        // `pending_sib_data_rels` / `pending_tls_rels` / `pending_data64_rels` /
+        // `pending_rodata_rels` / `pending_debug_info_relocs` / `pending_custom_sec_rels` /
+        // `pending_label_diff_rels` 里的名字全靠碰巧命中已注册符号 —— inline asm 引用的
+        // 外部符号 (`retf $stack_cleanup` / `ljmp $0x08, far_target`) 因此查无索引。
+        for name in self.referenced_reloc_symbols() {
+            if !known_syms.contains(&name) && implicit_und.insert(name.clone()) {
+                global_syms.push(ElfSym {
+                    name,
+                    section: SHN_UNDEF,
+                    value: 0,
+                    size: 0,
+                    bind: STB_GLOBAL,
+                    ty: STT_NOTYPE,
+                    visibility: STV_DEFAULT,
+                });
+            }
+        }
+
         // .rodata section 符号 (LOCAL)
         if !self.rodata.is_empty() {
             local_syms.push(ElfSym {
@@ -797,6 +924,21 @@ impl Codegen {
         // .pushsection 非文本节: 为数字标签引用创建本地符号
         for rel in &self.pending_custom_sec_rels {
             if !self.sym_index.contains_key(&rel.symbol) {
+                // 优先从 pushsection_label_offsets 查 (sec_idx, sec_off) —— 这张表
+                // 在 emit_pushsection_data 的 label 分支显式登记非执行 pushsection 内
+                // 的 label 位置 (那些 label 位置不在 self.code, 不能走 pushsection_code_ranges).
+                if let Some(&(sec_idx, sec_off)) = self.pushsection_label_offsets.get(&rel.symbol) {
+                    local_syms.push(ElfSym {
+                        name: rel.symbol.clone(),
+                        section: (sec_idx + 7) as u16,
+                        value: sec_off,
+                        size: 0,
+                        bind: STB_LOCAL,
+                        ty: STT_NOTYPE,
+                        visibility: STV_DEFAULT,
+                    });
+                    continue;
+                }
                 if let Some(&pos) = self.labels.get(&rel.symbol) {
                     // 若标签位于可执行 pushsection (.fixup/.altinstr_replacement)
                     // 代码区间内, 符号需指向自定义节而非 .text (代码已搬迁).

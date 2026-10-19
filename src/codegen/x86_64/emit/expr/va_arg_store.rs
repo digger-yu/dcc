@@ -7,6 +7,9 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::BoolExpect;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::{MemOperand, Operand, X86_64Opcode};
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -120,35 +123,41 @@ impl Codegen {
         }
     }
 
-    /// `movsd xmm0, disp(%rcx,%rdx)` —— 从 FP 保存区第 `disp` 字节读低 8 字节。
-    ///
-    /// SIB `0x11` = scale 1 / index=rdx / base=rcx；mod 按偏移宽度选 00/01/10。
-    fn va_sse_load_save_disp(disp: i32) -> Vec<u8> {
-        if disp == 0 {
-            vec![0xF2, 0x0F, 0x10, 0x04, 0x11]
-        } else if (-128..=127).contains(&disp) {
-            vec![0xF2, 0x0F, 0x10, 0x44, 0x11, disp as u8]
-        } else {
-            let mut v = vec![0xF2, 0x0F, 0x10, 0x84, 0x11];
-            v.extend_from_slice(&disp.to_le_bytes());
-            v
-        }
-    }
-
     /// FP 槽的读出指令按**对象宽度**归一化：16→movups、4→movss、其余→movsd。
     ///
     /// 旧实现对 `Float` 写 `movss`、其余一律 `movsd`，于是 16 字节的
     /// `__m128d` 只能取到低 8 字节。`base_index` 选基址形态：保存区需加
     /// `fp_offset`（`(%rcx,%rax)`），overflow 游标已在指针里（`(%rcx)`）。
-    fn va_sse_load(sz: usize, base_index: bool) -> Vec<u8> {
-        let mut v: Vec<u8> = match sz {
-            16 => vec![],
-            4 => vec![0xF3],
-            _ => vec![0xF2],
+    fn emit_va_sse_load(&mut self, sz: usize, base_index: bool) {
+        let width = match sz {
+            16 => crate::codegen::x86_64::opcode::SimdWidth::PS, // movups
+            4 => crate::codegen::x86_64::opcode::SimdWidth::SS,  // movss
+            _ => crate::codegen::x86_64::opcode::SimdWidth::SD,  // movsd
         };
-        v.extend_from_slice(&[0x0F, 0x10]);
-        v.extend_from_slice(if base_index { &[0x04, 0x01] } else { &[0x01] });
-        v
+        let mem = if base_index {
+            MemOperand {
+                disp: 0,
+                base: Some(1),
+                index: Some((0, 1)),
+                seg: None,
+            }
+        } else {
+            MemOperand {
+                disp: 0,
+                base: Some(1),
+                index: None,
+                seg: None,
+            }
+        };
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::SimdMov {
+                width,
+                opcode10: true,
+                dst: Operand::Reg(0, crate::codegen::shared::asm_operand::Width::B128),
+                src: Operand::Mem(mem),
+            },
+            &[],
+        ));
     }
 
     /// 寄存器保存区路径的公共装载体：按 ABI 分类逐 eightbyte 把值搬进 `rdi`
@@ -164,30 +173,80 @@ impl Codegen {
             match cls {
                 AbiClass::Integer => {
                     // 一个 GP eightbyte = 一个 8 字节槽, 逐块读 + 推进。
-                    self.emit(&[0x4C, 0x8B, 0x0C, 0x01]); // mov r9, (%rcx,%rax)
+                    // mov r9, (%rcx,%rax): 4C 8B 0C 01 (SIB scale=0 idx=rax=0 base=rcx=1)
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                9,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                crate::codegen::x86_64::opcode::MemOperand {
+                                    disp: 0,
+                                    base: Some(1),
+                                    index: Some((0, 1)),
+                                    seg: None,
+                                },
+                            ),
+                        },
+                        &[],
+                    )); // mov r9, (%rcx,%rax)
                     if off8 == 0 {
-                        self.emit(&[0x4C, 0x89, 0x0F]); // mov [rdi], r9
+                        self.emit_insn(&Insn::mov_rm_mem(
+                            false,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                            9,
+                            7,
+                            0,
+                        )); // mov [rdi], r9
                     } else if off8 < 128 {
-                        self.emit(&[0x4C, 0x89, 0x4F]); // mov [rdi+disp8], r9
-                        self.emit(&[off8 as u8]);
+                        self.emit_insn(&Insn::mov_rm_mem(
+                            false,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                            9,
+                            7,
+                            off8,
+                        )); // mov [rdi+disp8], r9
                     } else {
-                        self.emit(&[0x4C, 0x89, 0x8F]); // mov [rdi+disp32], r9
-                        self.emit(&off8.to_le_bytes());
+                        self.emit_insn(&Insn::mov_rm_mem(
+                            false,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                            9,
+                            7,
+                            off8,
+                        )); // mov [rdi+disp32], r9
                     }
-                    self.emit(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8
+                    self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 0, 8)); // add $8, %rax
                 },
                 AbiClass::Sse | AbiClass::SseUp => {
                     // 槽内位置由分组规则算出(见 `va_arg_sse_disp`), 不能按奇偶近似。
-                    let bytes = Self::va_sse_load_save_disp(Self::va_arg_sse_disp(classes, c));
-                    self.emit(&bytes); // movsd xmm0, disp(%rcx,%rdx)
+                    let disp = Self::va_arg_sse_disp(classes, c);
+                    // movsd xmm0, disp(%rcx,%rdx): SIB scale=1, idx=rdx(2), base=rcx(1).
+                    self.emit_insn(&Insn::new(
+                        X86_64Opcode::SimdMov {
+                            width: crate::codegen::x86_64::opcode::SimdWidth::SD,
+                            opcode10: true,
+                            dst: Operand::Reg(0, crate::codegen::shared::asm_operand::Width::B128),
+                            src: Operand::Mem(MemOperand {
+                                disp,
+                                base: Some(1),
+                                index: Some((2, 1)),
+                                seg: None,
+                            }),
+                        },
+                        &[],
+                    ));
                     if off8 == 0 {
-                        self.emit(&[0x66, 0x0F, 0xD6, 0x07]); // movq [rdi], xmm0
+                        self.emit_insn(&Insn::raw_bytes(&[0x66, 0x0F, 0xD6, 0x07]));
+                    // movq [rdi], xmm0
                     } else if off8 < 128 {
-                        self.emit(&[0x66, 0x0F, 0xD6, 0x47]); // movq [rdi+disp8], xmm0
-                        self.emit(&[off8 as u8]);
+                        self.emit_insn(&Insn::raw_bytes(&[0x66, 0x0F, 0xD6, 0x47])); // movq [rdi+disp8], xmm0
+                        self.emit_insn(&Insn::raw_bytes(&[off8 as u8]));
                     } else {
-                        self.emit(&[0x66, 0x0F, 0xD6, 0x87]); // movq [rdi+disp32], xmm0
-                        self.emit(&off8.to_le_bytes());
+                        self.emit_insn(&Insn::raw_bytes(&[0x66, 0x0F, 0xD6, 0x87])); // movq [rdi+disp32], xmm0
+                        self.emit_insn(&Insn::raw_bytes(&off8.to_le_bytes()));
                     }
                 },
                 _ => {},
@@ -197,21 +256,75 @@ impl Codegen {
         // 不再在循环里按奇偶逐次 `add rdx,16`。
         let n_xmm = Self::va_arg_reg_counts(classes).1;
         if n_xmm > 0 {
-            self.emit(&[0x48, 0x81, 0xC2]); // add rdx, imm32
-            self.emit(&(n_xmm * 16).to_le_bytes());
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 2, (n_xmm * 16) as i64));
+            // add rdx, imm32
         }
     }
     fn emit_va_arg_int_load(&mut self, sz: usize, signed: bool, rex: u8, modrm: &[u8]) {
-        match (sz, signed) {
-            (1, true) => self.emit(&[rex, 0x0F, 0xBE]),  // movsx
-            (1, false) => self.emit(&[rex, 0x0F, 0xB6]), // movzx
-            (2, true) => self.emit(&[rex, 0x0F, 0xBF]),  // movsx
-            (2, false) => self.emit(&[rex, 0x0F, 0xB7]), // movzx
-            (4, true) => self.emit(&[rex | 0x48, 0x63]), // movsxd (REX.W)
-            (4, false) => self.emit(&[rex, 0x8B]),       // mov eax (零扩展)
-            _ => self.emit(&[rex | 0x48, 0x8B]),         // mov rax (REX.W)
+        use crate::codegen::shared::asm_operand::Width;
+        // 统一映射成 typed MovExt / MovRm mem-load, SIB (base+rax*1) 或纯 base.
+        // 手写历史约定: dst=rax(0); base 由 rex 决定 (rcx=1 无REX, r11=11 带REX.B);
+        // index=rax(0) 时 modrm 是 [0x04, sib=0x01 or 0x03]; 无 index 时 modrm=[rm_byte].
+        let base: u8 = if rex & 0x01 != 0 { 11 } else { 1 };
+        let use_sib_index_rax = modrm.first() == Some(&0x04);
+        let (from, to) = match sz {
+            1 => (Width::B8, Width::B32),
+            2 => (Width::B16, Width::B32),
+            4 if signed => (Width::B32, Width::B64),
+            4 if !signed => {
+                // mov eax, [base]: 48/REX.B + 8B 不是 MovExt; 走 MovRm load B32.
+                if use_sib_index_rax {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: Width::B32,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(0, Width::B32),
+                            src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                crate::codegen::x86_64::opcode::MemOperand {
+                                    disp: 0,
+                                    base: Some(base),
+                                    index: Some((0, 1)),
+                                    seg: None,
+                                },
+                            ),
+                        },
+                        &[],
+                    ));
+                } else {
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 0, base, 0));
+                }
+                return;
+            },
+            _ => {
+                // mov rax, [base+rax*1] 或 mov rax, [base] — 走 MovRm B64.
+                if use_sib_index_rax {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                            rip_relative: false,
+                            width: Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(0, Width::B64),
+                            src: crate::codegen::x86_64::opcode::Operand::Mem(
+                                crate::codegen::x86_64::opcode::MemOperand {
+                                    disp: 0,
+                                    base: Some(base),
+                                    index: Some((0, 1)),
+                                    seg: None,
+                                },
+                            ),
+                        },
+                        &[],
+                    ));
+                } else {
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 0, base, 0));
+                }
+                return;
+            },
+        };
+        if use_sib_index_rax {
+            self.emit_insn(&Insn::mov_ext_mem_sib(signed, from, to, 0, base, 0, 1));
+        } else {
+            self.emit_insn(&Insn::mov_ext_mem(signed, from, to, 0, base, 0));
         }
-        self.emit(modrm);
     }
     pub(crate) fn emit_va_start(&mut self, ap_name: &str) {
         if self.is_global_not_local(ap_name) {
@@ -302,46 +415,110 @@ impl Codegen {
             self.gen_va_arg_global(ap_name, arg_ty, dst);
             return;
         }
-        let ap_off = self.var_offset(ap_name);
+        let ap_off = self.var_offset(ap_name) as i32;
         let step = (arg_ty.size().div_ceil(8) * 8) as i32;
         let overflow = self.fresh_label();
         let done = self.fresh_label();
         // eax = gp_offset
-        self.emit(&[0x41, 0x8B, 0x85]);
-        self.emit(&(ap_off as i32).to_le_bytes());
-        self.emit(&[0x83, 0xF8, 0x30]); // cmp $48, %eax
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            13,
+            ap_off,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8(7, 0, 0x30)); // cmp $48, %eax
         self.jmp_rel32(&overflow, JumpKind::Jge);
         // reg_save_area + gp_offset
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 16) as i32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 16,
+        ));
         let sz = arg_ty.size();
         let signed = Self::va_arg_ty_signed(arg_ty);
         match sz {
             1 => self.emit_va_arg_int_load(1, signed, 0x40, &[0x04, 0x01]),
             2 => self.emit_va_arg_int_load(2, signed, 0x40, &[0x04, 0x01]),
             4 => self.emit_va_arg_int_load(4, signed, 0x40, &[0x04, 0x01]),
-            _ => self.emit(&[0x48, 0x8B, 0x04, 0x01]),
+            _ => {
+                // mov rax, (%rcx,%rax): 48 8B 04 01 (SIB scale=0 idx=rax=0 base=rcx=1)
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand {
+                                disp: 0,
+                                base: Some(1),
+                                index: Some((0, 1)),
+                                seg: None,
+                            },
+                        ),
+                    },
+                    &[],
+                ));
+            },
         }
-        self.emit(&[0x41, 0x83, 0x85]);
-        self.emit(&(ap_off as i32).to_le_bytes());
-        self.emit(&step.to_le_bytes()[..1]);
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 13, ap_off, step as i32));
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
         match sz {
             1 => self.emit_va_arg_int_load(1, signed, 0x40, &[0x01]),
             2 => self.emit_va_arg_int_load(2, signed, 0x40, &[0x01]),
             4 => self.emit_va_arg_int_load(4, signed, 0x40, &[0x01]),
-            _ => self.emit(&[0x48, 0x8B, 0x01]),
+            _ => {
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand {
+                                disp: 0,
+                                base: Some(1),
+                                index: None,
+                                seg: None,
+                            },
+                        ),
+                    },
+                    &[],
+                ))
+                .expect("typed-opcode: new");
+            },
         }
         self.push(0);
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
-        self.emit(&[0x48, 0x83, 0xC1]);
-        self.emit(&step.to_le_bytes()[..1]);
-        self.emit(&[0x49, 0x89, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, step as i64)); // add rcx, imm8
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -354,7 +531,7 @@ impl Codegen {
             self.gen_va_arg_fp_global(ap_name, arg_ty, dst);
             return;
         }
-        let ap_off = self.var_offset(ap_name);
+        let ap_off = self.var_offset(ap_name) as i32;
         let sz = arg_ty.size();
         let reg_step = 16i32; // reg_save_area 中 XMM 槽为 16 字节对齐
                               // overflow_arg_area 按对象自身向上取整到 8 字节：float/double 走 8，
@@ -363,30 +540,52 @@ impl Codegen {
         let overflow = self.fresh_label();
         let done = self.fresh_label();
         // eax = fp_offset (va_list + 4)
-        self.emit(&[0x41, 0x8B, 0x85]);
-        self.emit(&((ap_off + 4) as i32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            13,
+            ap_off + 4,
+        ));
         // cmp $176, %eax — 176 超出 imm8 范围，须用 32 位立即数
-        self.emit(&[0x3D, 0xB0, 0x00, 0x00, 0x00]);
+        self.emit_insn(&Insn::cmp_eax_imm32(176));
         self.jmp_rel32(&overflow, JumpKind::Jge);
         // reg_save_area + fp_offset
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 16) as i32).to_le_bytes());
-        self.emit(&Self::va_sse_load(sz, true));
-        self.emit(&[0x41, 0x83, 0x85]);
-        self.emit(&((ap_off + 4) as i32).to_le_bytes());
-        self.emit(&reg_step.to_le_bytes()[..1]);
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 16,
+        ));
+        self.emit_va_sse_load(sz, true);
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 13, ap_off + 4, reg_step));
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
-        self.emit(&Self::va_sse_load(sz, false));
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
+        self.emit_va_sse_load(sz, false);
         self.push(0);
-        self.emit(&[0x49, 0x8B, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
-        self.emit(&[0x48, 0x83, 0xC1]);
-        self.emit(&overflow_step.to_le_bytes()[..1]);
-        self.emit(&[0x49, 0x89, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, overflow_step as i64)); // add rcx, imm8
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            13,
+            ap_off + 8,
+        ));
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -399,21 +598,50 @@ impl Codegen {
         let overflow = self.fresh_label();
         let done = self.fresh_label();
         self.emit_global_addr(10, ap_name); // lea r10, [rip+gap]
-        self.emit(&[0x41, 0x8B, 0x42, 0x04]); // mov eax, [r10+4] (fp_offset)
-        self.emit(&[0x3D, 0xB0, 0x00, 0x00, 0x00]); // cmp $176, %eax
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            10,
+            4,
+        )); // mov eax, [r10+4] (fp_offset)
+        self.emit_insn(&Insn::cmp_eax_imm32(176)); // cmp $176, %eax
         self.jmp_rel32(&overflow, JumpKind::Jge);
-        self.emit(&[0x49, 0x8B, 0x4A, 0x10]); // mov rcx, [r10+16]
-        self.emit(&Self::va_sse_load(sz, true));
-        self.emit(&[0x41, 0x83, 0x42, 0x04, 0x10]); // add dword [r10+4], 16
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            16,
+        )); // mov rcx, [r10+16]
+        self.emit_va_sse_load(sz, true);
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 10, 4, 16)); // add dword [r10+4], 16
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
-        self.emit(&[0x49, 0x8B, 0x4A, 0x08]); // mov rcx, [r10+8]
-        self.emit(&Self::va_sse_load(sz, false));
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        )); // mov rcx, [r10+8]
+        self.emit_va_sse_load(sz, false);
         self.push(0);
-        self.emit(&[0x49, 0x8B, 0x4A, 0x08]);
-        self.emit(&[0x48, 0x83, 0xC1]);
-        self.emit(&overflow_step.to_le_bytes()[..1]);
-        self.emit(&[0x49, 0x89, 0x4A, 0x08]); // mov [r10+8], rcx
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, overflow_step as i64)); // add rcx, imm8
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        )); // mov [r10+8], rcx
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -440,34 +668,97 @@ impl Codegen {
         // eax = gp_offset (必须 32 位读: 高 4 字节是 fp_offset, 按 64 位读会把它灌进高位)
         match loc {
             VaListLoc::Slot(off) => {
-                self.emit(&[0x41, 0x8B, 0x85]); // mov eax, [r13+disp32]
-                self.emit(&off.to_le_bytes());
+                // mov eax, [r13+disp32]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    0,
+                    13,
+                    off,
+                ));
             },
-            VaListLoc::R10 => self.emit(&[0x41, 0x8B, 0x02]), // mov eax, [r10]
-            VaListLoc::Rcx => self.emit(&[0x8B, 0x01]),       // mov eax, [rcx]
+            VaListLoc::R10 => {
+                // mov eax, [r10]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    0,
+                    10,
+                    0,
+                ));
+            },
+            VaListLoc::Rcx => {
+                // mov eax, [rcx]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    0,
+                    1,
+                    0,
+                ));
+            },
         }
-        self.emit(&[0x83, 0xF8, 0x27]); // cmp $39, %eax
+        self.emit_insn(&Insn::alu_rm_reg_imm8(7, 0, 0x27)); // cmp $39, %eax
         self.jmp_rel32(&mem, JumpKind::Ja);
 
         // ---- 寄存器保存区路径 ----
         // rdx = reg_save_area; rax = rdx + gp_offset; gp_offset += 16
         match loc {
             VaListLoc::Slot(off) => {
-                self.emit(&[0x49, 0x8B, 0x95]); // mov rdx, [r13+disp32]
-                self.emit(&(off + 16).to_le_bytes());
+                // mov rdx, [r13+disp32]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    2,
+                    13,
+                    off + 16,
+                ));
             },
-            VaListLoc::R10 => self.emit(&[0x49, 0x8B, 0x52, 0x10]), // mov rdx, [r10+16]
-            VaListLoc::Rcx => self.emit(&[0x48, 0x8B, 0x51, 0x10]), // mov rdx, [rcx+16]
+            VaListLoc::R10 => {
+                // mov rdx, [r10+16]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    2,
+                    10,
+                    16,
+                ));
+            },
+            VaListLoc::Rcx => {
+                // mov rdx, [rcx+16]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    2,
+                    1,
+                    16,
+                ));
+            },
         }
-        self.emit(&[0x48, 0x8D, 0x04, 0x02]); // lea rax, (%rdx,%rax)
+        // P11 Bucket P: lea rax, (%rdx,%rax) → typed Lea SIB.
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::Lea {
+                dst: Operand::Reg(0, crate::codegen::shared::asm_operand::Width::B64),
+                mem: MemOperand {
+                    disp: 0,
+                    base: Some(2),
+                    index: Some((0, 1)),
+                    seg: None,
+                },
+                rip_relative: false,
+            },
+            &[],
+        ));
         match loc {
             VaListLoc::Slot(off) => {
-                self.emit(&[0x41, 0x83, 0x85]); // add dword [r13+disp32], 16
-                self.emit(&off.to_le_bytes());
-                self.emit(&[0x10]);
+                self.emit_insn(&Insn::alu_mem_imm8_b32(0, 13, off, 16)); // add dword [r13+disp32], 16
             },
-            VaListLoc::R10 => self.emit(&[0x41, 0x83, 0x02, 0x10]), // add dword [r10], 16
-            VaListLoc::Rcx => self.emit(&[0x83, 0x01, 0x10]),       // add dword [rcx], 16
+            VaListLoc::R10 => {
+                self.emit_insn(&Insn::alu_mem_imm8_b32(0, 10, 0, 16));
+            }, // add dword [r10], 16
+            VaListLoc::Rcx => {
+                self.emit_insn(&Insn::alu_mem_imm8_b32(0, 1, 0, 16));
+            }, // add dword [rcx], 16
         }
         self.jmp_rel32(&done, JumpKind::Jmp);
 
@@ -475,38 +766,86 @@ impl Codegen {
         self.label(&mem);
         match loc {
             VaListLoc::Slot(off) => {
-                self.emit(&[0x49, 0x8B, 0x85]); // mov rax, [r13+disp32]
-                self.emit(&(off + 8).to_le_bytes());
-            },
-            VaListLoc::R10 => self.emit(&[0x49, 0x8B, 0x42, 0x08]), // mov rax, [r10+8]
-            VaListLoc::Rcx => self.emit(&[0x48, 0x8B, 0x41, 0x08]), // mov rax, [rcx+8]
-        }
-        self.emit(&[0x48, 0x83, 0xC0, 0x0F]); // add rax, 15
-        self.emit(&[0x48, 0x83, 0xE0, 0xF0]); // and rax, -16
-        match loc {
-            VaListLoc::Slot(off) => {
-                self.emit(&[0x49, 0x89, 0x85]); // mov [r13+disp32], rax
-                self.emit(&(off + 8).to_le_bytes());
-                self.emit(&[0x49, 0x81, 0x85]); // add qword [r13+disp32], 16
-                self.emit(&(off + 8).to_le_bytes());
-                self.emit(&16i32.to_le_bytes());
+                // mov rax, [r13+disp32]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    13,
+                    off + 8,
+                ));
             },
             VaListLoc::R10 => {
-                self.emit(&[0x49, 0x89, 0x42, 0x08]); // mov [r10+8], rax
-                self.emit(&[0x49, 0x81, 0x42, 0x08]); // add qword [r10+8], 16
-                self.emit(&16i32.to_le_bytes());
+                // mov rax, [r10+8]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    10,
+                    8,
+                ));
             },
             VaListLoc::Rcx => {
-                self.emit(&[0x48, 0x89, 0x41, 0x08]); // mov [rcx+8], rax
-                self.emit(&[0x48, 0x81, 0x41, 0x08]); // add qword [rcx+8], 16
-                self.emit(&16i32.to_le_bytes());
+                // mov rax, [rcx+8]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                    8,
+                ));
+            },
+        }
+        // SysV 3.5.7: 当 gp_offset > 39 时, 整个 __int128 从 overflow_arg_area 取.
+        // caller 在 call 前 push 目标地址后, rsp 落入 (8 mod 16). 即使 caller 侧
+        // 做了 +8 静态 padding (见 abi/call.rs), 这个 +8 是 frame_bytes 的一部分,
+        // 从 callee 视角看 overflow_arg_area = r13 + 16, 该地址本身已是 16 对齐
+        // (因为 call 指令 push ret addr 前 rsp 是 16 对齐, push 后 r13 = rsp - 8,
+        // r13 + 16 = 16 对齐地址 + 8 = 8 mod 16). 所以 va_arg 必须把 overflow
+        // 地址舍入到 16 对齐再读.
+        // 注意: 不能把 rax (刚 load 的 overflow_arg_area 指针) 再 store 回
+        // va_list 的 overflow_arg_area 字段 — 那是在原地覆写同一个槽,
+        // 等于把指针写回它自己刚 load 出来的值 (无意义), 且会破坏后续
+        // va_arg 的游标推进 (pr92904 f1 路径 segfault: 读到垃圾地址).
+        // 正确做法: rax = (overflow + 15) & ~15 (16 对齐), 然后推进游标 += 16.
+        // add rax, 15
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 0, 15));
+        // and rax, -16
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 0, -16i64));
+        // 推进 overflow_arg_area 游标 += 16 (原地在 va_list 字段上加, 不覆写 rax)
+        match loc {
+            VaListLoc::Slot(off) => {
+                // add qword [r13+disp32], 16
+                self.emit_insn(&Insn::alu_mem_imm32_b64(0, 13, off + 8, 16));
+            },
+            VaListLoc::R10 => {
+                // add qword [r10+8], 16
+                self.emit_insn(&Insn::alu_mem_imm32_b64(0, 10, 8, 16));
+            },
+            VaListLoc::Rcx => {
+                // add qword [rcx+8], 16
+                self.emit_insn(&Insn::alu_mem_imm32_b64(0, 1, 8, 16));
             },
         }
 
         // ---- done: __int128 固定以 rdx:rax 交付 (SysV) ----
         self.label(&done);
-        self.emit(&[0x48, 0x8B, 0x50, 0x08]); // mov rdx, 8(%rax)
-        self.emit(&[0x48, 0x8B, 0x00]); // mov rax, (%rax)
+        // mov rdx, 8(%rax)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            2,
+            0,
+            8,
+        ));
+        // mov rax, (%rax)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            0,
+            0,
+            0,
+        ));
     }
 
     /// 全局 `va_list` + `__int128`：基址由 `lea r10, [rip+name]` 固定后交给
@@ -531,34 +870,98 @@ impl Codegen {
         }
 
         self.emit_global_addr(10, ap_name); // lea r10, [rip+gap]
-        self.emit(&[0x41, 0x8B, 0x02]); // mov eax, [r10] (gp_offset)
-        self.emit(&[0x83, 0xF8, 0x30]); // cmp $48, %eax
+                                            // mov eax, [r10] (gp_offset)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            10,
+            0,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8(7, 0, 0x30)); // cmp $48, %eax
         self.jmp_rel32(&overflow, JumpKind::Jge);
         // 寄存器保存区路径：rcx = reg_save_area
-        self.emit(&[0x49, 0x8B, 0x4A, 0x10]); // mov rcx, [r10+16]
+        // mov rcx, [r10+16]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            16,
+        ));
         let gsz = arg_ty.size();
         let gsigned = Self::va_arg_ty_signed(arg_ty);
         match gsz {
             1 => self.emit_va_arg_int_load(1, gsigned, 0x40, &[0x04, 0x01]),
             2 => self.emit_va_arg_int_load(2, gsigned, 0x40, &[0x04, 0x01]),
             4 => self.emit_va_arg_int_load(4, gsigned, 0x40, &[0x04, 0x01]),
-            _ => self.emit(&[0x48, 0x8B, 0x04, 0x01]),
+            _ => {
+                // mov rax, (%rcx,%rax): 48 8B 04 01 (SIB scale=0 idx=rax=0 base=rcx=1)
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand {
+                                disp: 0,
+                                base: Some(1),
+                                index: Some((0, 1)),
+                                seg: None,
+                            },
+                        ),
+                    },
+                    &[],
+                ));
+            },
         }
-        self.emit(&[0x41, 0x83, 0x02, 0x08]); // add dword [r10], 8
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 10, 0, 8)); // add dword [r10], 8
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
-        self.emit(&[0x49, 0x8B, 0x4A, 0x08]); // mov rcx, [r10+8]
+        // mov rcx, [r10+8]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        ));
         match gsz {
             1 => self.emit_va_arg_int_load(1, gsigned, 0x40, &[0x01]),
             2 => self.emit_va_arg_int_load(2, gsigned, 0x40, &[0x01]),
             4 => self.emit_va_arg_int_load(4, gsigned, 0x40, &[0x01]),
-            _ => self.emit(&[0x48, 0x8B, 0x01]),
+            _ => {
+                // mov rax, [rcx]
+                self.emit_insn(&Insn::mov_rm_mem(
+                    true,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    0,
+                    1,
+                    0,
+                ));
+            },
         }
         self.push(0);
-        self.emit(&[0x49, 0x8B, 0x4A, 0x08]); // mov rcx, [r10+8]
-        self.emit(&[0x48, 0x83, 0xC1]); // add rcx, imm8
-        self.emit(&step.to_le_bytes()[..1]);
-        self.emit(&[0x49, 0x89, 0x4A, 0x08]); // mov [r10+8], rcx
+        // mov rcx, [r10+8]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        ));
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, step as i64)); // add rcx, imm8
+                                                                       // mov [r10+8], rcx
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        ));
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -587,9 +990,17 @@ impl Codegen {
     fn emit_ld80_load_to_st0(&mut self, base_r9: bool) {
         if base_r9 {
             // REX.B=1 使 rm=001→r9; ModRM = 00_101_001 (fld 是 x87 /5)
-            self.emit(&[0x41, 0xDB, 0x29]); // fld tbyte (%r9)
+            self.emit_insn(&Insn::x87_mem(
+                crate::codegen::x86_64::opcode::X87Op::FldMem { width: 10 },
+                9,
+                0,
+            )); // fld tbyte (%r9)
         } else {
-            self.emit(&[0xDB, 0x29]); // fld tbyte (%rcx)
+            self.emit_insn(&Insn::x87_mem(
+                crate::codegen::x86_64::opcode::X87Op::FldMem { width: 10 },
+                1,
+                0,
+            )); // fld tbyte (%rcx)
         }
     }
     fn gen_va_arg_long_double(&mut self, ap_name: &str, _dst: u8) {
@@ -600,35 +1011,79 @@ impl Codegen {
         }
         let ap_off = self.var_offset(ap_name);
         // r8 = overflow_arg_area (va_list + 8)
-        self.emit(&[0x4D, 0x8B, 0x85]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
-        // r9 = (r8 + 15) & ~15 (16 字节对齐)
-        self.emit(&[0x4D, 0x8D, 0x48, 0x0F]); // lea r9, [r8+15] (REX.WB: B=1 for r8)
-        self.emit(&[0x49, 0x81, 0xE1]); // and r9d, imm32
-        self.emit(&(!15u32).to_le_bytes());
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            8,
+            13,
+            ap_off as i32 + 8,
+        )); // mov r8, [r13+ap_off+8]
+            // r9 = (r8 + 15) & ~15 (16 字节对齐)
+        self.emit_insn(&Insn::lea_reg_base_disp(9, 8, 15)); // lea r9, [r8+15]
+                                                            // and r9, ~15: B64 0x81 id form (imm32 = -16 = 0xFFFFFFF0)
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 9, -16));
         // 从 overflow_arg_area 把真 80-bit 对象直接 load 到 st(0)（D9）。
         self.emit_ld80_load_to_st0(true); // fld tbyte (%r9) → st(0)，无损
                                           // r9 += 16 (推进到下一个 16 字节对齐位置)
-        self.emit(&[0x49, 0x83, 0xC1, 0x10]); // add r9, 16
-                                              // 写回 overflow_arg_area: [r13+ap_off+8] = r9
-        self.emit(&[0x4D, 0x89, 0x8D]);
-        self.emit(&((ap_off + 8) as i32).to_le_bytes());
-        // 结果在 st(0)（`long double` 的 rvalue 通道）
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 9, 16)); // add r9, 16
+                                                              // 写回 overflow_arg_area: [r13+ap_off+8] = r9
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            9,
+            13,
+            ap_off as i32 + 8,
+        )); // mov [r13+ap_off+8], r9 (disp32)
+            // 结果在 st(0)（`long double` 的 rvalue 通道）
     }
     fn gen_va_arg_long_double_global(&mut self, ap_name: &str) {
         self.emit_global_addr(10, ap_name); // lea r10, [rip+gap]
                                             // rcx = overflow_arg_area ([r10+8]): REX.W+B (0x49) 使 rm=010→r10
-        self.emit(&[0x49, 0x8B, 0x4A, 0x08]); // mov rcx, [r10+8]
-                                              // r9 = (rcx + 15) & ~15 (16 字节对齐)
-        self.emit(&[0x48, 0x8D, 0x49, 0x0F]); // lea rcx, [rcx+15]
-        self.emit(&[0x48, 0x83, 0xE1, 0xF0]); // and rcx, ~15
-                                              // 从 overflow_arg_area load 真 80-bit 到 st(0) (D9)。
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        )); // mov rcx, [r10+8]
+            // r9 = (rcx + 15) & ~15 (16 字节对齐)
+        self.emit_insn(&Insn::lea_reg_base_disp(1, 1, 15)); // lea rcx, [rcx+15]
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                op: crate::codegen::x86_64::opcode::AluOp::And,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    1,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Imm(-16),
+            },
+            &[],
+        )); // and rcx, ~15
+            // 从 overflow_arg_area load 真 80-bit 到 st(0) (D9)。
         self.emit_ld80_load_to_st0(false); // fld tbyte (%rcx) → st(0)，无损
                                            // rcx += 16 (推进到下一个 16 字节对齐位置)
-        self.emit(&[0x48, 0x83, 0xC1, 0x10]); // add rcx, 16
-                                              // 写回 [r10+8]: REX.W+B 使 rm=010→r10, reg=001→rcx 源
-        self.emit(&[0x49, 0x89, 0x4A, 0x08]); // mov [r10+8], rcx
-                                              // 结果在 st(0)（`long double` 的 rvalue 通道）
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                op: crate::codegen::x86_64::opcode::AluOp::Add,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    1,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Imm(16),
+            },
+            &[],
+        )); // add rcx, 16
+            // 写回 [r10+8]: REX.W+B 使 rm=010→r10, reg=001→rcx 源
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            10,
+            8,
+        )); // mov [r10+8], rcx
+            // 结果在 st(0)（`long double` 的 rvalue 通道）
     }
     pub(crate) fn gen_va_arg_ptr(&mut self, arg_ty: &Type, dst: u8) {
         if matches!(arg_ty, Type::Float | Type::Double) && self.target.sse {
@@ -646,32 +1101,94 @@ impl Codegen {
         // Long double: SysV MEMORY 类, 从 overflow_arg_area 读取
         // (值通道是 st(0)，与其他 long double rvalue 一致)
         if matches!(arg_ty, Type::LongDouble) {
-            self.emit(&[0x49, 0x89, 0xCB]); // mov r11, rcx (回写基址)
-            self.emit(&[0x48, 0x8B, 0x49, 0x08]); // mov rcx, [rcx+8] (overflow)
-                                                  // rcx = (rcx + 15) & ~15 (16 字节对齐)
-            self.emit(&[0x48, 0x8D, 0x49, 0x0F]); // lea rcx, [rcx+15]
-            self.emit(&[0x48, 0x83, 0xE1, 0xF0]); // and rcx, ~15
-                                                  // 从 overflow_arg_area load 真 80-bit 到 st(0) (D9)。
+            self.emit_insn(&Insn::mov_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B64,
+                11,
+                1,
+            )); // mov r11, rcx (回写基址)
+            self.emit_insn(&Insn::mov_rm_mem(
+                true,
+                crate::codegen::shared::asm_operand::Width::B64,
+                1,
+                1,
+                8,
+            )); // mov rcx, [rcx+8] (overflow)
+                // rcx = (rcx + 15) & ~15 (16 字节对齐)
+            self.emit_insn(&Insn::lea_reg_base_disp(1, 1, 15)); // lea rcx, [rcx+15]
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::And,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        1,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Imm(-16),
+                },
+                &[],
+            )); // and rcx, ~15
+                // 从 overflow_arg_area load 真 80-bit 到 st(0) (D9)。
             self.emit_ld80_load_to_st0(false); // fld tbyte (%rcx) → st(0)，无损
                                                // rcx += 16
-            self.emit(&[0x48, 0x83, 0xC1, 0x10]); // add rcx, 16
-                                                  // 写回推进后的 overflow_arg_area 到 [r11+8] (r11 = va_list 地址)。
-                                                  // 旧编码 0x4C,0x89,0x4B 实际是 mov [rbx+8],r9 (REX.R=1 无 REX.B,
-                                                  // reg→r9, rm→rbx), 写入错误基址导致 stdarg-1 segfault; 正确的
-                                                  // mov [r11+8],rcx 需 REX.B (reg=rcx 源, rm=r11 目标)。
-            self.emit(&[0x49, 0x89, 0x4B, 0x08]);
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::Add,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        1,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Imm(16),
+                },
+                &[],
+            )); // add rcx, 16
+                // 写回推进后的 overflow_arg_area 到 [r11+8] (r11 = va_list 地址)。
+                // 旧编码 0x4C,0x89,0x4B 实际是 mov [rbx+8],r9 (REX.R=1 无 REX.B,
+                // reg→r9, rm→rbx), 写入错误基址导致 stdarg-1 segfault; 正确的
+                // mov [r11+8],rcx 需 REX.B (reg=rcx 源, rm=r11 目标)。
+            self.emit_insn(&Insn::mov_rm_mem(
+                false,
+                crate::codegen::shared::asm_operand::Width::B64,
+                1,
+                11,
+                8,
+            ));
             return;
         }
         let step = (arg_ty.size().div_ceil(8) * 8) as i32;
         let overflow = self.fresh_label();
         let done = self.fresh_label();
         // eax = gp_offset (rcx + 0)
-        self.emit(&[0x8B, 0x01]); // mov eax, (rcx)
-        self.emit(&[0x83, 0xF8, 0x30]); // cmp $48, %eax
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: crate::codegen::shared::asm_operand::Width::B32,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    0,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Mem(
+                    crate::codegen::x86_64::opcode::MemOperand {
+                        disp: 0,
+                        base: Some(1),
+                        index: None,
+                        seg: None,
+                    },
+                ),
+            },
+            &[],
+        )); // mov eax, (rcx)
+        self.emit_insn(&Insn::alu_rm_reg_imm8(7, 0, 0x30)); // cmp $48, %eax
         self.jmp_rel32(&overflow, JumpKind::Jge);
         // reg_save_area + gp_offset: 从 (rcx+16) 加载到 r11
         // REX 0x4C: R=1 使 reg=r11, B=0 使 rm=rcx (rm=001+REX.B 会变 r9)
-        self.emit(&[0x4C, 0x8B, 0x59, 0x10]); // mov r11, 16(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            16,
+        )); // mov r11, 16(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
         let sz = arg_ty.size();
         let signed = Self::va_arg_ty_signed(arg_ty);
         match sz {
@@ -681,12 +1198,17 @@ impl Codegen {
             _ => self.emit_va_arg_int_load(8, signed, 0x41, &[0x04, 0x03]),
         }
         // gp_offset += step
-        self.emit(&[0x83, 0x01]); // add (rcx), imm8
-        self.emit(&step.to_le_bytes()[..1]);
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 1, 0, step as i32)); // add dword [rcx], imm8
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
         // overflow_arg_area: 从 (rcx+8) 加载
-        self.emit(&[0x4C, 0x8B, 0x59, 0x08]); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
         match sz {
             1 => self.emit_va_arg_int_load(1, signed, 0x41, &[0x03]),
             2 => self.emit_va_arg_int_load(2, signed, 0x41, &[0x03]),
@@ -694,10 +1216,21 @@ impl Codegen {
             _ => self.emit_va_arg_int_load(8, signed, 0x41, &[0x03]),
         }
         self.push(0);
-        self.emit(&[0x4C, 0x8B, 0x59, 0x08]); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
-        self.emit(&[0x49, 0x83, 0xC3]); // add r11, step
-        self.emit(&step.to_le_bytes()[..1]);
-        self.emit(&[0x4C, 0x89, 0x59, 0x08]); // mov 8(rcx), r11 (REX.R=1: reg=r11)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 11, step as i64)); // add r11, step
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov 8(rcx), r11 (REX.R=1: reg=r11)
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -710,33 +1243,111 @@ impl Codegen {
         let overflow = self.fresh_label();
         let done = self.fresh_label();
         // eax = fp_offset (rcx + 4)
-        self.emit(&[0x8B, 0x41, 0x04]); // mov eax, 4(rcx)
-        self.emit(&[0x3D, 0xB0, 0x00, 0x00, 0x00]); // cmp $176, %eax
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            1,
+            4,
+        )); // mov eax, 4(rcx)
+        self.emit_insn(&Insn::cmp_eax_imm32(176)); // cmp $176, %eax
         self.jmp_rel32(&overflow, JumpKind::Jge);
         // reg_save_area + fp_offset
-        self.emit(&[0x4C, 0x8B, 0x59, 0x10]); // mov r11, 16(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            16,
+        )); // mov r11, 16(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
         if matches!(arg_ty, Type::Float) {
-            self.emit(&[0xF3, 0x41, 0x0F, 0x10, 0x04, 0x03]); // movss (r11,rax), xmm0
+            // movss (r11,rax), xmm0: F3 41 0F 10 04 03
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::SimdMov {
+                    width: crate::codegen::x86_64::opcode::SimdWidth::SS,
+                    opcode10: false,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B128,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Mem(
+                        crate::codegen::x86_64::opcode::MemOperand {
+                            disp: 0,
+                            base: Some(11),
+                            index: Some((0, 1)),
+                            seg: None,
+                        },
+                    ),
+                },
+                &[],
+            ));
         } else {
-            self.emit(&[0xF2, 0x41, 0x0F, 0x10, 0x04, 0x03]); // movsd (r11,rax), xmm0
+            // movsd (r11,rax), xmm0: F2 41 0F 10 04 03
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::SimdMov {
+                    width: crate::codegen::x86_64::opcode::SimdWidth::SD,
+                    opcode10: false,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B128,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Mem(
+                        crate::codegen::x86_64::opcode::MemOperand {
+                            disp: 0,
+                            base: Some(11),
+                            index: Some((0, 1)),
+                            seg: None,
+                        },
+                    ),
+                },
+                &[],
+            ));
         }
         // fp_offset += reg_step
-        self.emit(&[0x83, 0x41, 0x04]); // add 4(rcx), reg_step
-        self.emit(&reg_step.to_le_bytes()[..1]);
+        self.emit_insn(&Insn::alu_mem_imm8_b32(0, 1, 4, reg_step)); // add dword [rcx+4], reg_step
         self.jmp_rel32(&done, JumpKind::Jmp);
         self.label(&overflow);
         // overflow_arg_area
-        self.emit(&[0x4C, 0x8B, 0x59, 0x08]); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
         if matches!(arg_ty, Type::Float) {
-            self.emit(&[0xF3, 0x41, 0x0F, 0x10, 0x03]); // movss (r11), xmm0
+            self.emit_insn(&Insn::simd_mov_mem_base(
+                false,
+                crate::codegen::x86_64::opcode::SimdWidth::SS,
+                0,
+                11,
+                0,
+            )); // movss (r11), xmm0
         } else {
-            self.emit(&[0xF2, 0x41, 0x0F, 0x10, 0x03]); // movsd (r11), xmm0
+            self.emit_insn(&Insn::simd_mov_mem_base(
+                false,
+                crate::codegen::x86_64::opcode::SimdWidth::SD,
+                0,
+                11,
+                0,
+            )); // movsd (r11), xmm0
         }
         self.push(0);
-        self.emit(&[0x4C, 0x8B, 0x59, 0x08]); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
-        self.emit(&[0x49, 0x83, 0xC3]); // add r11, overflow_step
-        self.emit(&overflow_step.to_le_bytes()[..1]);
-        self.emit(&[0x4C, 0x89, 0x59, 0x08]); // mov 8(rcx), r11 (REX.R=1: reg=r11)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov r11, 8(rcx) (REX 0x4C=W|R: reg=r11, B=0 使 rm=rcx)
+        self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 11, overflow_step as i64)); // add r11, overflow_step
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B64,
+            11,
+            1,
+            8,
+        )); // mov 8(rcx), r11 (REX.R=1: reg=r11)
         self.pop(0);
         self.label(&done);
         if dst != 0 {
@@ -754,9 +1365,39 @@ impl Codegen {
 
         // 从 va_list 结构体 [rcx] 加载字段:
         //   rax = gp_offset, rdx = fp_offset, r8 = overflow_arg_area
-        self.emit(&[0x8B, 0x01]); // mov eax, [rcx]
-        self.emit(&[0x8B, 0x51, 0x04]); // mov edx, [rcx+4]
-        self.emit(&[0x4C, 0x8B, 0x41, 0x08]); // mov r8, [rcx+8]
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: crate::codegen::shared::asm_operand::Width::B32,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    0,
+                    crate::codegen::shared::asm_operand::Width::B32,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Mem(
+                    crate::codegen::x86_64::opcode::MemOperand {
+                        disp: 0,
+                        base: Some(1),
+                        index: None,
+                        seg: None,
+                    },
+                ),
+            },
+            &[],
+        )); // mov eax, [rcx]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B32,
+            2,
+            1,
+            4,
+        )); // mov edx, [rcx+4]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            8,
+            1,
+            8,
+        )); // mov r8, [rcx+8]
 
         // 先把 va_list 指针留在 r11 (溢出区的 `rep movsb` 会毁 rcx, 且下面的
         // 偏移回写要靠 r11), 再把 reg_save_area 装进 rcx —— 装载体
@@ -766,8 +1407,14 @@ impl Codegen {
         // 缺 REX.B)，于是读的是 **va_list 结构体自身 + gp_offset** 的栈垃圾
         // (D1：指针型 va_list 参数读聚合全错)。
         self.push(3); // push r11
-        self.emit(&[0x49, 0x89, 0xCB]); // mov r11, rcx (保存 va_list 指针)
-        self.emit(&[0x48, 0x8B, 0x49, 0x10]); // mov rcx, [rcx+16] = reg_save_area
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 11, 1)); // mov r11, rcx (保存 va_list 指针)
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            1,
+            1,
+            16,
+        )); // mov rcx, [rcx+16] = reg_save_area
 
         // 与 named / global 两个落点共用同一决策体。旧副本在此额外加了
         // `align >= 16` 的“高对齐 struct 强制走溢出区”近似：GCC 的判据只看
@@ -783,23 +1430,14 @@ impl Codegen {
     /// `u32` + 一个指针），按 `emit_store_reg_mem` 直接存 64 位会越界写坏相邻
     /// 字段。三个落点的偏移回写收敛到这里，基址/偏移由 `wb` 描述。
     fn emit_store_reg32_mem(&mut self, base: u8, disp: i32, src: u8) {
-        let mut rex: u8 = 0x40;
-        if src >= 8 {
-            rex |= 0x04; // REX.R
-        }
-        if base >= 8 {
-            rex |= 0x01; // REX.B
-        }
-        let rm = base & 7;
-        if disp == 0 && rm != 5 {
-            self.emit(&[rex, 0x89, ((src & 7) << 3) | rm]);
-        } else if disp.abs() < 128 {
-            self.emit(&[rex, 0x89, 0x40 | ((src & 7) << 3) | rm]);
-            self.emit(&(disp as i8).to_le_bytes());
-        } else {
-            self.emit(&[rex, 0x89, 0x80 | ((src & 7) << 3) | rm]);
-            self.emit(&disp.to_le_bytes());
-        }
+        // mov [base+disp], r32 (0x89, no REX.W; REX.R/B 仅在 src/base>=8 时由编码器自动发).
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            crate::codegen::shared::asm_operand::Width::B32,
+            src,
+            base,
+            disp,
+        ));
     }
 
     /// 聚合变参装载的**唯一**决策体 + 两路装载体（named 局部 / 全局 / 已退化为
@@ -843,12 +1481,24 @@ impl Codegen {
             // 本对象占用的**每一个**槽都必须还在保存区内：
             // `offset > MAX - n*step` → 溢出（GCC 真值 `cmpl $175/159; ja`，与
             // caller 侧 `fits_fp = fp + need_fp <= 8` 是同一判据的两侧）。
-            self.emit(&[0x3D]); // cmp eax, imm32
-            self.emit(&(48 - 8 * n_gp).to_le_bytes());
+            self.emit_insn(&Insn::cmp_eax_imm32(48 - 8 * n_gp)); // cmp eax, imm32
             self.jmp_rel32(&overflow, JumpKind::Jg);
             if n_xmm > 0 {
-                self.emit(&[0x81, 0xFA]); // cmp edx, imm32
-                self.emit(&(176 - 16 * n_xmm).to_le_bytes());
+                // cmp edx, imm32: B32 0x81 /7 id (no REX.W)
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Cmp,
+                        width: crate::codegen::shared::asm_operand::Width::B32,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B32,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Imm(
+                            (176 - 16 * n_xmm) as i64,
+                        ),
+                    },
+                    &[],
+                ));
                 self.jmp_rel32(&overflow, JumpKind::Jg);
             }
             self.jmp_rel32(&regs, JumpKind::Jmp);
@@ -863,40 +1513,71 @@ impl Codegen {
         self.label(&overflow);
         if align > 8 {
             // r8 = (r8 + align - 1) & ~(align - 1)  — 向上对齐到 agg align
-            self.emit(&[0x49, 0x81, 0xC0]); // add r8, imm32
-            self.emit(&(align - 1).to_le_bytes());
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 8, (align - 1) as i64)); // add r8, imm32
             let mask: i32 = !(align - 1);
-            self.emit(&[0x49, 0x81, 0xE0]); // and r8, imm32
-            self.emit(&mask.to_le_bytes());
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 8, mask as i64)); // and r8, imm32
         }
-        self.emit(&[0x4C, 0x89, 0xC6]); // mov rsi, r8
-        self.emit(&[0xFC]); // cld
+        self.emit_insn(&Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 6, 8)); // mov rsi, r8
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld
         match vla_size_reg {
             // VLA: 运行时尺寸在 `sr`（不能放 rcx/rax：rcx = reg_save_area 已在
             // 字段装载时占用，而 `mov rcx, sz` 本身是 `rep movsb` 的计数）。
             Some(sr) => {
-                self.emit(&[0x49, 0x8D, 0x40 | (sr & 7)]); // lea rax, [sr+7]
-                self.emit(&[0x07]);
-                self.emit(&[0x48, 0x83, 0xE0, 0xF8]); // and rax, -8
-                self.emit(&[0x49, 0x89, 0xC3]); // mov r11, rax (暂存 step)
-                self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (计数 = 对齐后尺寸)
+                // lea rax, [sr+7]: REX.W R/B 取决于 sr>=8. disp=7 装 i8, mod=01.
+                self.emit_insn(&Insn::lea_reg_base_disp(0, sr, 7)); // lea rax, [sr+7]
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::And,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Imm(-8),
+                    },
+                    &[],
+                )); // and rax, -8
+                self.emit_insn(&Insn::mov_rm_reg(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    11,
+                    0,
+                )); // mov r11, rax (暂存 step)
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            1,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                )); // mov rcx, rax (计数 = 对齐后尺寸)
             },
             None => {
-                self.emit(&[0x48, 0xC7, 0xC1]); // mov rcx, imm32 (= sz)
-                self.emit(&(sz as u32).to_le_bytes());
+                self.emit_insn(&Insn::mov_reg_imm32_b64(1, sz as i32)); // mov rcx, imm32 (= sz)
             },
         }
-        self.emit(&[0xF3, 0xA4]); // rep movsb
-                                  // 推进 overflow_arg_area: 当前对齐位置 + step。step 要么是编译期常量
-                                  // (imm32)，要么在 r11 (VLA)；两者编码必须分开写——旧副本用同一条
-                                  // `49 01 D0`（= `add r8, rdx`）冒充两者，两路都错。
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // rep movsb
+                                                                                         // 推进 overflow_arg_area: 当前对齐位置 + step。step 要么是编译期常量
+                                                                                         // (imm32)，要么在 r11 (VLA)；两者编码必须分开写——旧副本用同一条
+                                                                                         // `49 01 D0`（= `add r8, rdx`）冒充两者，两路都错。
         match vla_size_reg {
             Some(_) => {
-                self.emit(&[0x4C, 0x01, 0xD8]); // add r8, r11
+                // add r8, r11: 4C 01 D8 (REX.WRB: W|R=1(r11=3? no, r11=11>=8), B=1(r8>=8))
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::Add,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    8,
+                    11,
+                ));
             },
             None => {
-                self.emit(&[0x49, 0x81, 0xC0]); // add r8, imm32
-                self.emit(&step.to_le_bytes());
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 8, step as i64)); // add r8, imm32
             },
         }
         // mov [wb_base + wb_off + 8], r8
@@ -916,14 +1597,11 @@ impl Codegen {
 
     /// named 变体公共前置：把 `va_list` 四字段装进 rax/rdx/rcx/r8。
     fn emit_va_list_fields_slot(&mut self, ap_off: i32) {
-        self.emit(&[0x41, 0x8B, 0x85]); // mov eax, [r13+disp32] (gp_offset)
-        self.emit(&ap_off.to_le_bytes());
-        self.emit(&[0x41, 0x8B, 0x95]); // mov edx, [r13+disp32] (fp_offset)
-        self.emit(&(ap_off + 4).to_le_bytes());
-        self.emit(&[0x49, 0x8B, 0x8D]); // mov rcx, [r13+disp32] (reg_save_area)
-        self.emit(&(ap_off + 16).to_le_bytes());
-        self.emit(&[0x4D, 0x8B, 0x85]); // mov r8, [r13+disp32] (overflow_arg_area)
-        self.emit(&(ap_off + 8).to_le_bytes());
+        use crate::codegen::shared::asm_operand::Width;
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 0, 13, ap_off)); // mov eax, [r13+disp32] (gp_offset)
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 2, 13, ap_off + 4)); // mov edx, [r13+disp32] (fp_offset)
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 1, 13, ap_off + 16)); // mov rcx, [r13+disp32] (reg_save_area)
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 8, 13, ap_off + 8)); // mov r8, [r13+disp32] (overflow_arg_area)
     }
     pub(crate) fn gen_va_arg_struct(&mut self, ap_name: &str, arg_ty: &Type) {
         // 全局 va_list: 直接 rip 相对访问 (r10 基址)
@@ -976,10 +1654,11 @@ impl Codegen {
         // 加载 va_list 字段: rax=gp_offset, rdx=fp_offset,
         // rcx=reg_save_area, r8=overflow_arg_area, r10=&va_list
         self.emit_global_addr(10, ap_name); // lea r10, [rip+gap]
-        self.emit(&[0x41, 0x8B, 0x02]); // mov eax, [r10]
-        self.emit(&[0x41, 0x8B, 0x52, 0x04]); // mov edx, [r10+4]
-        self.emit(&[0x49, 0x8B, 0x4A, 0x10]); // mov rcx, [r10+16]
-        self.emit(&[0x4D, 0x8B, 0x42, 0x08]); // mov r8, [r10+8]
+        use crate::codegen::shared::asm_operand::Width;
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 0, 10, 0)); // mov eax, [r10]
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 2, 10, 4)); // mov edx, [r10+4]
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 1, 10, 16)); // mov rcx, [r10+16]
+        self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 8, 10, 8)); // mov r8, [r10+8]
 
         self.emit_va_arg_agg_body(
             &classes,
@@ -996,7 +1675,7 @@ impl Codegen {
         if let Expr::Ident { name, .. } = ap {
             if ap_is_ptr {
                 // va_list 作为函数参数时退化为指针，加载指针值到 rcx
-                self.gen_expr(ap, 0);
+                self.gen_expr(ap, Self::EVAL_BASE);
                 self.mov(1, 0); // rcx = rax
                 VaListAddress::InReg
             } else {
@@ -1004,12 +1683,12 @@ impl Codegen {
             }
         } else if let Expr::Deref { ref e, .. } = ap {
             // *ptr: 加载指针值到 rcx
-            self.gen_expr(e, 0);
+            self.gen_expr(e, Self::EVAL_BASE);
             self.mov(1, 0); // rcx = rax
             VaListAddress::InReg
         } else if ap_is_ptr {
             // 指针类型表达式 (如数组元素): 加载指针值到 rcx
-            self.gen_expr(ap, 0);
+            self.gen_expr(ap, Self::EVAL_BASE);
             self.mov(1, 0);
             VaListAddress::InReg
         } else if self.gen_lvalue_addr(ap, 1) {
@@ -1033,7 +1712,9 @@ impl Codegen {
                 | Type::UInt128
         )
     }
-    fn va_list_slot_ty() -> Type {
+    /// `va_list` 对象在本帧里的真实尺寸（24B = 3 槽）。规划期的晚分配预算读的就是它，
+    /// 所以不得在别处再写一份「3 槽」。
+    pub(crate) fn va_list_slot_ty() -> Type {
         Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(3))
     }
 }

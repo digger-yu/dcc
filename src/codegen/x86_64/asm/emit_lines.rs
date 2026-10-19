@@ -7,6 +7,8 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::X86_64Opcode;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -18,71 +20,233 @@ use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 impl Codegen {
-    fn emit_asm_instr(&mut self, mnemonic: &str, ops: &[AsmOperand]) {
+    /// 无后缀整数助记符（mov / add / and / cmp / test …）的运算宽度。**由操作数定**，
+    /// 写死 64 是错的：`mov $1, %eax` 是 32 位写（不碰高 32 位），而按 64 位编会清掉
+    /// %rax 的高 32 位；`add %eax, %ebx` 按 64 位编则连标志位口径都换了。
+    /// 先看**目的**（它决定写入宽度），再看源；两边都没寄存器（只能
+    /// `mov $imm, mem` 这种本身就不完整的写法）时保持原来的 64，不改变既有行为。
+    fn asm_int_bits(src: &AsmOperand, dst: &AsmOperand) -> u8 {
+        for op in [dst, src] {
+            if let AsmOperand::Reg(_, bits) = op {
+                if *bits != 0 {
+                    return *bits;
+                }
+            }
+        }
+        64
+    }
+
+    fn emit_asm_instr(&mut self, mnemonic: &str, ops: &[AsmOperand], gas_line_full: &str) {
+        // P9 步骤 5 (路线 5-X): 头尾薄包裹。不修改 724 个 match 分支体 ——
+        // 只在入口记下 self.code.len(), match 走完后把这一段增量包装成带
+        // mnemonic 的 Raw Insn, 追加进 asm_insn_log (供步骤 6 起的 -S 渲染消费)。
+        // 分支体若走 asm_line_rejected 透传通道 (_, 不发字节), 则 __emitted
+        // 为空, 不 push 日志 —— 这是预期行为。
+        // DCC_GAS_STATS: 统计被命中的助记符 (用于识别死分支, 验证后删除).
+        if std::env::var_os("DCC_GAS_STATS").is_some() {
+            let key = format!("ASM-HIT {mnemonic}");
+            self.emit_insn_stats
+                .entry(key)
+                .and_modify(|c| *c += 1)
+                .or_insert(1);
+        }
+        let __step5_start = self.code.len() as u64;
+
+        // 方案 3: 高频助记符先尝试映射到类型化 X86_64Opcode, 复用统一 encode().
+        // 成功则直接发射并 return, 不进下面的手写 match 也不重复 push asm_insn_log
+        // (emit_insn 已经把 (pc, rec) 写进 insn_records, -S 渲染器从那里读 gas_text).
+        // encode() 返回 None (无法编码该形态) 时自动落回手写分支, 零风险渐进迁移.
+        // gas_text 用用户原文 gas_line_full, 保证 -S 输出逐字节不变 (G10 门禁).
+        let __mapped =
+            if let Some(op) = crate::codegen::x86_64::asm::to_typed::try_map_typed(mnemonic, ops) {
+                let mut rec = Insn::new(op, &[]);
+                rec.gas_text = Some(gas_line_full.to_string());
+                self.emit_insn(&rec)
+            } else {
+                false
+            };
+        if __mapped {
+            return;
+        }
+
         match mnemonic {
             // 无操作数指令
-            "nop" => self.emit(&[0x90]),
+            "nop" => {
+                self.emit_insn_expect(&Insn::raw(&[0x90]));
+            },
             // 裸段前缀作为独立指令 (旧式汇编风格)
-            "ds" => self.emit(&[0x3E]),
-            "es" => self.emit(&[0x26]),
-            "cs" => self.emit(&[0x2E]),
-            "ss" => self.emit(&[0x36]),
-            "fs" => self.emit(&[0x64]),
-            "gs" => self.emit(&[0x65]),
+            "ds" => {
+                self.emit_insn_expect(&Insn::raw(&[0x3E]));
+            },
+            "es" => {
+                self.emit_insn_expect(&Insn::raw(&[0x26]));
+            },
+            "cs" => {
+                self.emit_insn_expect(&Insn::raw(&[0x2E]));
+            },
+            "ss" => {
+                self.emit_insn_expect(&Insn::raw(&[0x36]));
+            },
+            "fs" => {
+                self.emit_insn_expect(&Insn::raw(&[0x64]));
+            },
+            "gs" => {
+                self.emit_insn_expect(&Insn::raw(&[0x65]));
+            },
             "ret" | "retq" => self.emit_return_tail(),
-            "leave" | "leaveq" => self.emit(&[0xC9]),
-            "cdq" => self.emit(&[0x99]),
-            "cdqe" => self.emit(&[0x48, 0x98]),
-            "cqo" => self.emit(&[0x48, 0x99]),
-            "cbtw" => self.emit(&[0x66, 0x98]),
-            "cwtl" => self.emit(&[0x98]),
-            "cltd" => self.emit(&[0x99]),
-            "clac" => self.emit(&[0x0F, 0x01, 0xCA]),
-            "stac" => self.emit(&[0x0F, 0x01, 0xCB]),
-            "cli" => self.emit(&[0xFA]),
-            "sti" => self.emit(&[0xFB]),
-            "cld" => self.emit(&[0xFC]),
-            "std" => self.emit(&[0xFD]),
-            "hlt" => self.emit(&[0xF4]),
-            "fwait" => self.emit(&[0x9B]),
+            "leave" | "leaveq" => {
+                self.emit_insn_expect(&Insn::raw(&[0xC9]));
+            },
+            "cdq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x99]));
+            },
+            "cdqe" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0x98]));
+            },
+            "cqo" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0x99]));
+            },
+            "cbtw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0x98]));
+            },
+            "cwtl" => {
+                self.emit_insn_expect(&Insn::raw(&[0x98]));
+            },
+            "cltd" => {
+                self.emit_insn_expect(&Insn::raw(&[0x99]));
+            },
+            "clac" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xCA]));
+            },
+            "stac" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xCB]));
+            },
+            "cli" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFA]));
+            },
+            "sti" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFB]));
+            },
+            "cld" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFC]));
+            },
+            "std" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFD]));
+            },
+            "hlt" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF4]));
+            },
+            "fwait" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9B]));
+            },
             // x87 无操作数指令 (D9 编码空间)
-            "fnop" => self.emit(&[0xD9, 0xD0]),
-            "fchs" => self.emit(&[0xD9, 0xE0]),
-            "fabs" => self.emit(&[0xD9, 0xE1]),
-            "ftst" => self.emit(&[0xD9, 0xE4]),
-            "fxam" => self.emit(&[0xD9, 0xE5]),
-            "fld1" => self.emit(&[0xD9, 0xE8]),
-            "fldl2t" => self.emit(&[0xD9, 0xE9]),
-            "fldl2e" => self.emit(&[0xD9, 0xEA]),
-            "fldpi" => self.emit(&[0xD9, 0xEB]),
-            "fldlg2" => self.emit(&[0xD9, 0xEC]),
-            "fldln2" => self.emit(&[0xD9, 0xED]),
-            "fldz" => self.emit(&[0xD9, 0xEE]),
-            "f2xm1" => self.emit(&[0xD9, 0xF0]),
-            "fyl2x" => self.emit(&[0xD9, 0xF1]),
-            "fptan" => self.emit(&[0xD9, 0xF2]),
-            "fpatan" => self.emit(&[0xD9, 0xF3]),
-            "fxtract" => self.emit(&[0xD9, 0xF4]),
-            "fprem1" => self.emit(&[0xD9, 0xF5]),
-            "fdecstp" => self.emit(&[0xD9, 0xF6]),
-            "fincstp" => self.emit(&[0xD9, 0xF7]),
-            "fprem" => self.emit(&[0xD9, 0xF8]),
-            "fyl2xp1" => self.emit(&[0xD9, 0xF9]),
-            "fsqrt" => self.emit(&[0xD9, 0xFA]),
-            "fsincos" => self.emit(&[0xD9, 0xFB]),
-            "frndint" => self.emit(&[0xD9, 0xFC]),
-            "fscale" => self.emit(&[0xD9, 0xFD]),
-            "fsin" => self.emit(&[0xD9, 0xFE]),
-            "fcos" => self.emit(&[0xD9, 0xFF]),
+            "fnop" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xD0]));
+            },
+            "fchs" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE0]));
+            },
+            "fabs" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE1]));
+            },
+            "ftst" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE4]));
+            },
+            "fxam" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE5]));
+            },
+            "fld1" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE8]));
+            },
+            "fldl2t" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xE9]));
+            },
+            "fldl2e" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xEA]));
+            },
+            "fldpi" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xEB]));
+            },
+            "fldlg2" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xEC]));
+            },
+            "fldln2" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xED]));
+            },
+            "fldz" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xEE]));
+            },
+            "f2xm1" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF0]));
+            },
+            "fyl2x" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF1]));
+            },
+            "fptan" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF2]));
+            },
+            "fpatan" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF3]));
+            },
+            "fxtract" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF4]));
+            },
+            "fprem1" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF5]));
+            },
+            "fdecstp" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF6]));
+            },
+            "fincstp" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF7]));
+            },
+            "fprem" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF8]));
+            },
+            "fyl2xp1" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xF9]));
+            },
+            "fsqrt" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFA]));
+            },
+            "fsincos" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFB]));
+            },
+            "frndint" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFC]));
+            },
+            "fscale" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFD]));
+            },
+            "fsin" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFE]));
+            },
+            "fcos" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD9, 0xFF]));
+            },
             // x87 比较 (无操作数/栈顶)
-            "fcom" => self.emit(&[0xD8, 0xD1]),
-            "fcomp" => self.emit(&[0xD8, 0xD9]),
-            "fcompp" => self.emit(&[0xDE, 0xD9]),
-            "fucom" => self.emit(&[0xDD, 0xE1]),
-            "fucomp" => self.emit(&[0xDD, 0xE9]),
-            "fucomip" => self.emit(&[0xDF, 0xE9]),
+            "fcom" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD8, 0xD1]));
+            },
+            "fcomp" => {
+                self.emit_insn_expect(&Insn::raw(&[0xD8, 0xD9]));
+            },
+            "fcompp" => {
+                self.emit_insn_expect(&Insn::raw(&[0xDE, 0xD9]));
+            },
+            "fucom" => {
+                self.emit_insn_expect(&Insn::raw(&[0xDD, 0xE1]));
+            },
+            "fucomp" => {
+                self.emit_insn_expect(&Insn::raw(&[0xDD, 0xE9]));
+            },
+            "fucomip" => {
+                self.emit_insn_expect(&Insn::raw(&[0xDF, 0xE9]));
+            },
             // x87 控制 (无操作数)
-            "fninit" => self.emit(&[0xDB, 0xE3]),
+            "fninit" => {
+                self.emit_insn_expect(&Insn::raw(&[0xDB, 0xE3]));
+            },
             // x87 加载/存储 (单操作数: 内存或 st(i))
             "fld" | "flds" | "fldl" | "fldt" if ops.len() == 1 => {
                 self.emit_asm_x87_mem(&ops[0], 0xD9, 0, false)
@@ -154,37 +318,99 @@ impl Codegen {
             "fcomp" | "fcomps" | "fcompl" if ops.len() == 1 => {
                 self.emit_asm_x87_mem(&ops[0], 0xD8, 3, false)
             },
-            "pause" => self.emit(&[0xF3, 0x90]),
-            "mfence" => self.emit(&[0x0F, 0xAE, 0xF0]),
-            "lfence" => self.emit(&[0x0F, 0xAE, 0xE8]),
-            "sfence" => self.emit(&[0x0F, 0xAE, 0xF8]),
-            "syscall" => self.emit(&[0x0F, 0x05]),
-            "sysenter" => self.emit(&[0x0F, 0x34]),
-            "sysexit" => self.emit(&[0x0F, 0x35]),
-            "rdtsc" => self.emit(&[0x0F, 0x31]),
-            "rdpmc" => self.emit(&[0x0F, 0x33]),
-            "xchg%eax,%eax" | "xchg %eax,%eax" => self.emit(&[0x90]), // nop alias
-            "ud2" => self.emit(&[0x0F, 0x0B]),
-            "clc" => self.emit(&[0xF8]),
-            "stc" => self.emit(&[0xF9]),
-            "cmc" => self.emit(&[0xF5]),
-            "sahf" => self.emit(&[0x9E]),
-            "lahf" => self.emit(&[0x9F]),
+            "pause" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF3, 0x90]));
+            },
+            "mfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xF0]));
+            },
+            "lfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xE8]));
+            },
+            "sfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xF8]));
+            },
+            "syscall" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x05]));
+            },
+            "sysenter" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x34]));
+            },
+            "sysexit" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x35]));
+            },
+            "rdtsc" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x31]));
+            },
+            "rdpmc" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x33]));
+            },
+            "xchg%eax,%eax" | "xchg %eax,%eax" => {
+                self.emit_insn_expect(&Insn::raw(&[0x90]));
+            }, // nop alias
+            "ud2" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x0B]));
+            },
+            "clc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF8]));
+            },
+            "stc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF9]));
+            },
+            "cmc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF5]));
+            },
+            "sahf" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9E]));
+            },
+            "lahf" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9F]));
+            },
 
             // cpuid
-            "cpuid" => self.emit(&[0x0F, 0xA2]),
+            "cpuid" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xA2]));
+            },
 
             // 字符串操作
-            "movsb" => self.emit(&[0xA4]),
-            "movsw" => self.emit(&[0x66, 0xA5]),
-            "movsl" | "movsd" => self.emit(&[0xA5]),
-            "movsq" => self.emit(&[0x48, 0xA5]),
-            "stosb" => self.emit(&[0xAA]),
-            "stosw" => self.emit(&[0x66, 0xAB]),
-            "stosl" | "stosd" => self.emit(&[0xAB]),
-            "stosq" => self.emit(&[0x48, 0xAB]),
-            "scasb" => self.emit(&[0xAE]),
-            "cmpsb" => self.emit(&[0xA6]),
+            "movsb" => {
+                self.emit_insn_expect(&Insn::raw(&[0xA4]));
+            },
+            "movsw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0xA5]));
+            },
+            // `movsd` 有两个互不相干的意思：没有操作数时是字符串搬移 ([rsi] -> [rdi])，
+            // 带两个操作数时是 SSE 标量双精度搬移。这里必须按操作数个数分开：以前这一支
+            // 没有守卫，先于下面 `"movsd" if ops.len() == 2` 的 SSE 分支命中，于是
+            // `movsd %xmm1, %xmm0` 被编成 0xA5（`rep movsd`）—— 实测带 `"=x"` 输出的
+            // 程序一跑就段错误。`movsl` 没有这层歧义（SSE 侧叫 movss/movsd），保持原样。
+            "movsl" => {
+                self.emit_insn_expect(&Insn::raw(&[0xA5]));
+            },
+            "movsd" if ops.is_empty() => {
+                self.emit_insn_expect(&Insn::raw(&[0xA5]));
+            },
+            "movsq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xA5]));
+            },
+            "stosb" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAA]));
+            },
+            "stosw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0xAB]));
+            },
+            "stosl" | "stosd" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAB]));
+            },
+            "stosq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xAB]));
+            },
+            "scasb" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAE]));
+            },
+            "cmpsb" => {
+                self.emit_insn_expect(&Insn::raw(&[0xA6]));
+            },
 
             // push/pop 寄存器
             "push" | "pushq" | "pushl" | "pushw" if ops.len() == 1 => {
@@ -209,7 +435,12 @@ impl Codegen {
             },
 
             // 数据移动
-            "mov" | "movq" if ops.len() == 2 => self.emit_asm_mov(&ops[0], &ops[1], 64),
+            // 无后缀的整数助记符宽度由**操作数**决定（GAS 规则）；见 asm_int_bits。
+            "mov" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_mov(&ops[0], &ops[1], bits)
+            },
+            "movq" if ops.len() == 2 => self.emit_asm_mov(&ops[0], &ops[1], 64),
             "movl" if ops.len() == 2 => self.emit_asm_mov(&ops[0], &ops[1], 32),
             "movw" if ops.len() == 2 => self.emit_asm_mov(&ops[0], &ops[1], 16),
             // movd: 32-bit 整数与 xmm 之间的传送 (66 0F 6E / 66 0F 7E)
@@ -244,41 +475,80 @@ impl Codegen {
                 if let Some(cc) = cc {
                     self.emit_asm_cmov(&ops[0], &ops[1], cc, bits);
                 } else {
-                    self.asm_warn(&format!("unsupported cmov condition '{}'", cond));
+                    self.asm_reject(&format!("unsupported cmov condition '{}'", cond));
                 }
             },
 
             // 算术
-            "add" | "addq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 0, 64),
+            // 无后缀的一支（add/or/adc/sbb/and/sub/xor/cmp/test）同样按操作数定宽：
+            // 旧代码把它们与 `*q` 归成同一条、写死 64，于是 `add %eax,%ebx` 被编成
+            // REX.W 的 64 位加（高 32 位参与运算、标志位口径也不同）。
+            "add" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 0, bits)
+            },
+            "addq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 0, 64),
             "addl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 0, 32),
             "addw" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 0, 16),
             "addb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 0, 8),
-            "adc" | "adcq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 2, 64),
+            "adc" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 2, bits)
+            },
+            "adcq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 2, 64),
             "adcl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 2, 32),
             "adcb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 2, 8),
-            "sbb" | "sbbq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 3, 64),
+            "sbb" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 3, bits)
+            },
+            "sbbq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 3, 64),
             "sbbl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 3, 32),
             "sbbb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 3, 8),
-            "sub" | "subq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 5, 64),
+            "sub" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 5, bits)
+            },
+            "subq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 5, 64),
             "subl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 5, 32),
             "subw" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 5, 16),
             "subb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 5, 8),
-            "and" | "andq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 4, 64),
+            "and" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 4, bits)
+            },
+            "andq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 4, 64),
             "andl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 4, 32),
             "andw" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 4, 16),
             "andb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 4, 8),
-            "or" | "orq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 1, 64),
+            "or" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 1, bits)
+            },
+            "orq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 1, 64),
             "orl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 1, 32),
             "orw" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 1, 16),
             "orb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 1, 8),
-            "xor" | "xorq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 6, 64),
+            "xor" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 6, bits)
+            },
+            "xorq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 6, 64),
             "xorl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 6, 32),
             "xorb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 6, 8),
-            "cmp" | "cmpq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 7, 64),
+            "cmp" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_alu(&ops[0], &ops[1], 7, bits)
+            },
+            "cmpq" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 7, 64),
             "cmpl" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 7, 32),
             "cmpw" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 7, 16),
             "cmpb" if ops.len() == 2 => self.emit_asm_alu(&ops[0], &ops[1], 7, 8),
-            "test" | "testq" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 64),
+            "test" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_test(&ops[0], &ops[1], bits)
+            },
+            "testq" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 64),
             "testl" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 32),
             "testb" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 8),
             "imul" if ops.len() == 2 => self.emit_asm_imul2(&ops[0], &ops[1]),
@@ -342,12 +612,12 @@ impl Codegen {
             // lar reg, r/m: 0F 02 /r
             "lar" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(d, _), AsmOperand::Reg(s, _)) = (&ops[0], &ops[1]) {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         Self::rex(false, *d, 0, *s),
                         0x0F,
                         0x02,
                         Self::modrm_reg_reg(*d, *s),
-                    ]);
+                    ]));
                 } else if let (
                     AsmOperand::Reg(d, _),
                     AsmOperand::Mem {
@@ -358,10 +628,14 @@ impl Codegen {
                     },
                 ) = (&ops[0], &ops[1])
                 {
-                    self.emit(&[Self::rex(false, *d, index.unwrap_or(0), *base), 0x0F, 0x02]);
+                    self.emit_insn(&Insn::raw(&[
+                        Self::rex(false, *d, index.unwrap_or(0), *base),
+                        0x0F,
+                        0x02,
+                    ]));
                     self.emit_asm_modrm_mem_only(*d & 7, *disp, *base, *index, *scale);
                 } else {
-                    self.asm_warn("lar needs reg, reg/mem operands");
+                    self.asm_reject("lar needs reg, reg/mem operands");
                 }
             },
             // 描述符表: str (0F 00 /1) 与 sgdt/sidt/lgdt/lidt (0F 01 /0-/3)
@@ -379,36 +653,56 @@ impl Codegen {
             "outb" if ops.len() == 2 => self.emit_asm_out(&ops[0], &ops[1], 8),
             "outw" if ops.len() == 2 => self.emit_asm_out(&ops[0], &ops[1], 16),
             "outl" if ops.len() == 2 => self.emit_asm_out(&ops[0], &ops[1], 32),
-            "outsb" => self.emit(&[0x6E]),
-            "outsw" => self.emit(&[0x66, 0x6F]),
-            "outsl" => self.emit(&[0x6F]),
+            "outsb" => {
+                self.emit_insn_expect(&Insn::raw(&[0x6E]));
+            },
+            "outsw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0x6F]));
+            },
+            "outsl" => {
+                self.emit_insn_expect(&Insn::raw(&[0x6F]));
+            },
             "inb" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 8),
             "inw" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 16),
             "inl" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 32),
             // 裸 in/out (无后缀): 默认 32 位, 支持立即数/DX/内存间接端口
             "in" if ops.len() == 2 => self.emit_asm_in_bare(&ops[0], &ops[1]),
             "out" if ops.len() == 2 => self.emit_asm_out_bare(&ops[0], &ops[1]),
-            "insb" => self.emit(&[0x6C]),
-            "insw" => self.emit(&[0x66, 0x6D]),
-            "insl" => self.emit(&[0x6D]),
-            "iret" | "iretl" => self.emit(&[0xCF]),
-            "iretq" => self.emit(&[0x48, 0xCF]),
+            "insb" => {
+                self.emit_insn_expect(&Insn::raw(&[0x6C]));
+            },
+            "insw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0x6D]));
+            },
+            "insl" => {
+                self.emit_insn_expect(&Insn::raw(&[0x6D]));
+            },
+            "iret" | "iretl" => {
+                self.emit_insn_expect(&Insn::raw(&[0xCF]));
+            },
+            "iretq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xCF]));
+            },
             // 位扫描: tzcnt/lzcnt = F3 + bsf/bsr
             "tzcnt" if ops.len() == 2 => {
-                self.emit(&[0xF3]);
+                self.emit_insn(&Insn::raw(&[0xF3]));
                 self.emit_asm_scan(&ops[0], &ops[1], 0xBC, 64);
             },
             "lzcnt" if ops.len() == 2 => {
-                self.emit(&[0xF3]);
+                self.emit_insn(&Insn::raw(&[0xF3]));
                 self.emit_asm_scan(&ops[0], &ops[1], 0xBD, 64);
             },
             // PKRU: rdpkru 0F 01 EE, wrpkru 0F 01 EF
-            "rdpkru" => self.emit(&[0x0F, 0x01, 0xEE]),
-            "wrpkru" => self.emit(&[0x0F, 0x01, 0xEF]),
+            "rdpkru" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xEE]));
+            },
+            "wrpkru" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xEF]));
+            },
             // rdrand: F3 0F C7 /6; rdseed: F3 0F C7 /7 (reg or mem)
             "rdrand" if ops.len() == 1 => match &ops[0] {
                 AsmOperand::Reg(d, _) => {
-                    self.emit(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7)]);
+                    self.emit_insn(&Insn::raw(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7)]));
                 },
                 AsmOperand::Mem {
                     disp,
@@ -416,12 +710,12 @@ impl Codegen {
                     index,
                     scale,
                 } => {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0xF3,
                         Self::rex(false, 0, index.unwrap_or(0), *base),
                         0x0F,
                         0xC7,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(6, *disp, *base, *index, *scale);
                 },
                 AsmOperand::SegMem {
@@ -431,27 +725,27 @@ impl Codegen {
                     index,
                     scale,
                 } => {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0xF3,
                         Self::rex(false, 0, index.unwrap_or(0), *base),
                         0x0F,
                         0xC7,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(6, *disp, *base, *index, *scale);
                 },
                 AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                     // RIP-relative: F3 0F C7 /6 with modrm = 0x35
-                    self.emit(&[0xF3, 0x48, 0x0F, 0xC7, 0x35, 0, 0, 0, 0]);
+                    self.emit_insn(&Insn::raw(&[0xF3, 0x48, 0x0F, 0xC7, 0x35, 0, 0, 0, 0]));
                     let pos = self.pos() - 4;
                     self.pending_data_rels.push((pos, sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("rdrand needs register or memory operand");
+                    self.asm_reject("rdrand needs register or memory operand");
                 },
             },
             "rdseed" if ops.len() == 1 => match &ops[0] {
                 AsmOperand::Reg(d, _) => {
-                    self.emit(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7) | (1 << 3)]);
+                    self.emit_insn(&Insn::raw(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7) | (1 << 3)]));
                 },
                 AsmOperand::Mem {
                     disp,
@@ -459,12 +753,12 @@ impl Codegen {
                     index,
                     scale,
                 } => {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0xF3,
                         Self::rex(false, 0, index.unwrap_or(0), *base),
                         0x0F,
                         0xC7,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(7, *disp, *base, *index, *scale);
                 },
                 AsmOperand::SegMem {
@@ -474,44 +768,82 @@ impl Codegen {
                     index,
                     scale,
                 } => {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0xF3,
                         Self::rex(false, 0, index.unwrap_or(0), *base),
                         0x0F,
                         0xC7,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(7, *disp, *base, *index, *scale);
                 },
                 AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                     // RIP-relative: F3 0F C7 /7 with modrm = 0x3D
-                    self.emit(&[0xF3, 0x48, 0x0F, 0xC7, 0x3D, 0, 0, 0, 0]);
+                    self.emit_insn(&Insn::raw(&[0xF3, 0x48, 0x0F, 0xC7, 0x3D, 0, 0, 0, 0]));
                     let pos = self.pos() - 4;
                     self.pending_data_rels.push((pos, sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("rdseed needs register or memory operand");
+                    self.asm_reject("rdseed needs register or memory operand");
                 },
             },
             "invlpg" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x01),
-            "invlpga" => self.emit(&[0x0F, 0x01, 0xDF]),
-            "swapgs" => self.emit(&[0x0F, 0x01, 0xF8]),
-            "monitor" => self.emit(&[0x0F, 0x01, 0xC8]),
-            "mwait" => self.emit(&[0x0F, 0x01, 0xC9]),
-            "monitorx" => self.emit(&[0x0F, 0x01, 0xFA]),
-            "mwaitx" => self.emit(&[0x0F, 0x01, 0xFB]),
-            "wbinvd" => self.emit(&[0x0F, 0x09]),
-            "invd" => self.emit(&[0x0F, 0x08]),
-            "cpuid" => self.emit(&[0x0F, 0xA2]),
-            "rdtsc" => self.emit(&[0x0F, 0x31]),
-            "rdtscp" => self.emit(&[0x0F, 0x01, 0xF9]),
-            "rdpmc" => self.emit(&[0x0F, 0x33]),
-            "syscall" => self.emit(&[0x0F, 0x05]),
-            "sysret" => self.emit(&[0x0F, 0x07]),
-            "sysenter" => self.emit(&[0x0F, 0x34]),
-            "sysexit" => self.emit(&[0x0F, 0x35]),
-            "vmlaunch" => self.emit(&[0x0F, 0x01, 0xC2]),
-            "vmresume" => self.emit(&[0x0F, 0x01, 0xC3]),
-            "vmxoff" => self.emit(&[0x0F, 0x01, 0xC4]),
+            "invlpga" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDF]));
+            },
+            "swapgs" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xF8]));
+            },
+            "monitor" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC8]));
+            },
+            "mwait" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC9]));
+            },
+            "monitorx" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xFA]));
+            },
+            "mwaitx" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xFB]));
+            },
+            "wbinvd" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x09]));
+            },
+            "invd" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x08]));
+            },
+            "cpuid" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xA2]));
+            },
+            "rdtsc" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x31]));
+            },
+            "rdtscp" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xF9]));
+            },
+            "rdpmc" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x33]));
+            },
+            "syscall" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x05]));
+            },
+            "sysret" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x07]));
+            },
+            "sysenter" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x34]));
+            },
+            "sysexit" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x35]));
+            },
+            "vmlaunch" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC2]));
+            },
+            "vmresume" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC3]));
+            },
+            "vmxoff" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC4]));
+            },
             "vmptrld" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x03),
             "vmptrst" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x07),
             "vmclear" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x04),
@@ -526,15 +858,15 @@ impl Codegen {
                     scale,
                 } = &ops[0]
                 {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         0xF3,
                         Self::rex(false, 0, index.unwrap_or(0), *base),
                         0x0F,
                         0xC7,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(6, *disp, *base, *index, *scale);
                 } else {
-                    self.asm_warn("vmxon needs memory operand");
+                    self.asm_reject("vmxon needs memory operand");
                 }
             },
             // wrussq: 0F 38 F5 /r (reg, mem) — CET user shadow stack write
@@ -549,36 +881,74 @@ impl Codegen {
                     },
                 ) = (&ops[0], &ops[1])
                 {
-                    self.emit(&[
+                    self.emit_insn(&Insn::raw(&[
                         Self::rex(true, *s, index.unwrap_or(0), *base),
                         0x0F,
                         0x38,
                         0xF5,
-                    ]);
+                    ]));
                     self.emit_asm_modrm_mem_only(*s & 7, *disp, *base, *index, *scale);
                 } else {
-                    self.asm_warn("wrussq needs reg, mem operands");
+                    self.asm_reject("wrussq needs reg, mem operands");
                 }
             },
-            "ud2" => self.emit(&[0x0F, 0x0B]),
-            "hlt" => self.emit(&[0xF4]),
-            "cli" => self.emit(&[0xFA]),
-            "sti" => self.emit(&[0xFB]),
-            "cld" => self.emit(&[0xFC]),
-            "std" => self.emit(&[0xFD]),
-            "clc" => self.emit(&[0xF8]),
-            "stc" => self.emit(&[0xF9]),
-            "cmc" => self.emit(&[0xF5]),
-            "lahf" => self.emit(&[0x9F]),
-            "sahf" => self.emit(&[0x9E]),
-            "pushf" | "pushfl" => self.emit(&[0x9C]),
-            "popf" | "popfl" => self.emit(&[0x9D]),
-            "pushfq" => self.emit(&[0x9C]),
-            "popfq" => self.emit(&[0x9D]),
-            "stac" => self.emit(&[0x0F, 0x01, 0xCB]),
-            "clac" => self.emit(&[0x0F, 0x01, 0xCA]),
-            "endbr64" => self.emit(&[0xF3, 0x0F, 0x1E, 0xFA]),
-            "endbr32" => self.emit(&[0xF3, 0x0F, 0x1E, 0xFB]),
+            "ud2" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x0B]));
+            },
+            "hlt" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF4]));
+            },
+            "cli" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFA]));
+            },
+            "sti" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFB]));
+            },
+            "cld" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFC]));
+            },
+            "std" => {
+                self.emit_insn_expect(&Insn::raw(&[0xFD]));
+            },
+            "clc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF8]));
+            },
+            "stc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF9]));
+            },
+            "cmc" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF5]));
+            },
+            "lahf" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9F]));
+            },
+            "sahf" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9E]));
+            },
+            "pushf" | "pushfl" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9C]));
+            },
+            "popf" | "popfl" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9D]));
+            },
+            "pushfq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9C]));
+            },
+            "popfq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x9D]));
+            },
+            "stac" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xCB]));
+            },
+            "clac" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xCA]));
+            },
+            "endbr64" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF3, 0x0F, 0x1E, 0xFA]));
+            },
+            "endbr32" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF3, 0x0F, 0x1E, 0xFB]));
+            },
             // fxsave/fxrstor = 0F AE /0 /1, ldmxcsr/stmxcsr = 0F AE /2 /3
             "fxsave" if ops.len() == 1 => self.emit_asm_fpu_load(&ops[0], 0xAE, 0, true, false),
             "fxrstor" if ops.len() == 1 => self.emit_asm_fpu_load(&ops[0], 0xAE, 1, true, false),
@@ -589,11 +959,21 @@ impl Codegen {
             // fnsave/fnstenv = D9/DD /6 (无 0F 前缀)
             "fnsave" if ops.len() == 1 => self.emit_asm_fpu_load(&ops[0], 0xDD, 6, false, false),
             "fnstenv" if ops.len() == 1 => self.emit_asm_fpu_load(&ops[0], 0xD9, 6, false, false),
-            "lfence" => self.emit(&[0x0F, 0xAE, 0xE8]),
-            "sfence" => self.emit(&[0x0F, 0xAE, 0xF8]),
-            "mfence" => self.emit(&[0x0F, 0xAE, 0xF0]),
-            "pause" => self.emit(&[0xF3, 0x90]),
-            "int3" => self.emit(&[0xCC]),
+            "lfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xE8]));
+            },
+            "sfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xF8]));
+            },
+            "mfence" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0xAE, 0xF0]));
+            },
+            "pause" => {
+                self.emit_insn_expect(&Insn::raw(&[0xF3, 0x90]));
+            },
+            "int3" => {
+                self.emit_insn_expect(&Insn::raw(&[0xCC]));
+            },
             "int" if ops.len() == 1 => self.emit_asm_int(&ops[0]),
 
             // 标量 SSE（内联 asm 约束常用）
@@ -689,14 +1069,32 @@ impl Codegen {
             "cvttpd2dq" if ops.len() == 2 => self.emit_asm_sse_arith(&ops[0], &ops[1], 0x66, 0xE6),
 
             // 移位
-            "shl" | "sal" | "shlq" if ops.len() == 2 => {
-                self.emit_asm_shift(&ops[0], &ops[1], 4, 64)
+            // 无后缀的一支按操作数定宽（见 asm_int_bits）；另补上 b/w 两个窄宽度，
+            // 否则 `shlb` 只能报 E0311（编码层已支持 8 位的 C0/D0）。
+            "shl" | "sal" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_shift(&ops[0], &ops[1], 4, bits)
             },
+            "shlq" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 4, 64),
             "shll" | "sall" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 4, 32),
-            "shr" | "shrq" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 5, 64),
+            "shlw" | "salw" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 4, 16),
+            "shlb" | "salb" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 4, 8),
+            "shr" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_shift(&ops[0], &ops[1], 5, bits)
+            },
+            "shrq" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 5, 64),
             "shrl" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 5, 32),
-            "sar" | "sarq" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 7, 64),
+            "shrw" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 5, 16),
+            "shrb" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 5, 8),
+            "sar" if ops.len() == 2 => {
+                let bits = Self::asm_int_bits(&ops[0], &ops[1]);
+                self.emit_asm_shift(&ops[0], &ops[1], 7, bits)
+            },
+            "sarq" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 7, 64),
             "sarl" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 7, 32),
+            "sarw" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 7, 16),
+            "sarb" if ops.len() == 2 => self.emit_asm_shift(&ops[0], &ops[1], 7, 8),
 
             // 双精度移位 / 位测试
             "shld" | "shldq" if ops.len() == 3 => {
@@ -744,11 +1142,19 @@ impl Codegen {
             "movntiq" if ops.len() == 2 => self.emit_asm_movnt(&ops[0], &ops[1], 64),
             // invpcid: 66 0F 38 82 /r (reg, m128)
             "invpcid" if ops.len() == 2 => self.emit_asm_invpcid(&ops[0], &ops[1]),
-            "vmcall" => self.emit(&[0x0F, 0x01, 0xC1]),
-            "vmmcall" => self.emit(&[0x0F, 0x01, 0xD9]),
+            "vmcall" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC1]));
+            },
+            "vmmcall" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD9]));
+            },
             // SVM: clgi (0F 01 DD), stgi (0F 01 DC), vmsave (0F 01 DB)
-            "clgi" => self.emit(&[0x0F, 0x01, 0xDD]),
-            "stgi" => self.emit(&[0x0F, 0x01, 0xDC]),
+            "clgi" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDD]));
+            },
+            "stgi" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDC]));
+            },
             "vmsave" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x06),
 
             // 跳转
@@ -772,76 +1178,80 @@ impl Codegen {
             "call" if ops.len() == 1 => self.emit_asm_call(&ops[0]),
 
             // 远跳转/远调用/远返回 (far jumps/calls/returns)
-            "retf" | "retfw" | "retfl" | "retfq" if ops.is_empty() => self.emit(&[0xCB]),
+            "retf" | "retfw" | "retfl" | "retfq" if ops.is_empty() => {
+                self.emit_insn_expect(&Insn::raw(&[0xCB]));
+            },
             "retf" | "retfw" | "retfl" | "retfq" if ops.len() == 1 => {
                 match &ops[0] {
                     AsmOperand::Imm(v) => {
-                        self.emit(&[0xCA]);
-                        self.emit(&(*v as i16).to_le_bytes());
+                        self.emit_insn(&Insn::raw(&[0xCA]));
+                        self.emit_insn(&Insn::raw(&(*v as i16).to_le_bytes()));
                     },
                     AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                         // retf $sym: CA iw with link-time relocation
-                        self.emit(&[0xCA, 0x00, 0x00]);
+                        self.emit_insn(&Insn::raw(&[0xCA, 0x00, 0x00]));
                         let pos = self.pos() - 2;
                         self.pending_data_rels.push((pos, sym.clone()));
                     },
                     _ => {
-                        self.asm_warn("retf needs imm16");
+                        self.asm_reject("retf needs imm16");
                     },
                 }
             },
-            "lret" | "lretw" | "lretl" | "lretq" if ops.is_empty() => self.emit(&[0xCB]),
+            "lret" | "lretw" | "lretl" | "lretq" if ops.is_empty() => {
+                self.emit_insn_expect(&Insn::raw(&[0xCB]));
+            },
             "lret" | "lretw" | "lretl" | "lretq" if ops.len() == 1 => {
                 match &ops[0] {
                     AsmOperand::Imm(v) => {
-                        self.emit(&[0xCA]);
-                        self.emit(&(*v as i16).to_le_bytes());
+                        self.emit_insn(&Insn::raw(&[0xCA]));
+                        self.emit_insn(&Insn::raw(&(*v as i16).to_le_bytes()));
                     },
                     AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                         // lret $sym: CA iw with link-time relocation
-                        self.emit(&[0xCA, 0x00, 0x00]);
+                        self.emit_insn(&Insn::raw(&[0xCA, 0x00, 0x00]));
                         let pos = self.pos() - 2;
                         self.pending_data_rels.push((pos, sym.clone()));
                     },
                     _ => {
-                        self.asm_warn("lret needs imm16");
+                        self.asm_reject("lret needs imm16");
                     },
                 }
             },
             "ljmpw" if ops.len() == 2 => match (&ops[0], &ops[1]) {
                 (AsmOperand::Imm(seg), AsmOperand::Imm(off)) => {
-                    self.emit(&[0xEA]);
-                    self.emit(&(*off as i16).to_le_bytes());
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0xEA]));
+                    self.emit_insn(&Insn::raw(&(*off as i16).to_le_bytes()));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                 },
                 (AsmOperand::Imm(seg), AsmOperand::Sym(off_sym))
                 | (AsmOperand::Imm(seg), AsmOperand::SymDisp(off_sym, _)) => {
-                    self.emit(&[0xEA]);
-                    self.emit(&[0x00, 0x00]);
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0xEA]));
+                    self.emit_insn(&Insn::raw(&[0x00, 0x00]));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                     let pos = self.pos() - 4;
                     self.pending_data_rels.push((pos, off_sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("ljmpw needs $seg, $off");
+                    self.asm_reject("ljmpw needs $seg, $off");
                 },
             },
             "ljmpl" | "ljmp" if ops.len() == 2 => match (&ops[0], &ops[1]) {
                 (AsmOperand::Imm(seg), AsmOperand::Imm(off)) => {
-                    self.emit(&[0xEA]);
-                    self.emit(&(*off as i32).to_le_bytes());
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0xEA]));
+                    self.emit_insn(&Insn::raw(&(*off as i32).to_le_bytes()));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                 },
                 (AsmOperand::Imm(seg), AsmOperand::Sym(off_sym))
                 | (AsmOperand::Imm(seg), AsmOperand::SymDisp(off_sym, _)) => {
-                    self.emit(&[0xEA]);
-                    self.emit(&[0x00, 0x00, 0x00, 0x00]);
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0xEA]));
+                    self.emit_insn(&Insn::raw(&[0x00, 0x00, 0x00, 0x00]));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                     let pos = self.pos() - 6;
                     self.pending_data_rels.push((pos, off_sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("ljmpl needs $seg, $off");
+                    self.asm_reject("ljmpl needs $seg, $off");
                 },
             },
             // ljmpw/ljmpl/ljmp 间接形式: FF /5 (mem)
@@ -853,38 +1263,38 @@ impl Codegen {
             },
             "lcallw" if ops.len() == 2 => match (&ops[0], &ops[1]) {
                 (AsmOperand::Imm(seg), AsmOperand::Imm(off)) => {
-                    self.emit(&[0x9A]);
-                    self.emit(&(*off as i16).to_le_bytes());
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x9A]));
+                    self.emit_insn(&Insn::raw(&(*off as i16).to_le_bytes()));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                 },
                 (AsmOperand::Imm(seg), AsmOperand::Sym(off_sym))
                 | (AsmOperand::Imm(seg), AsmOperand::SymDisp(off_sym, _)) => {
-                    self.emit(&[0x9A]);
-                    self.emit(&[0x00, 0x00]);
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x9A]));
+                    self.emit_insn(&Insn::raw(&[0x00, 0x00]));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                     let pos = self.pos() - 4;
                     self.pending_data_rels.push((pos, off_sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("lcallw needs $seg, $off");
+                    self.asm_reject("lcallw needs $seg, $off");
                 },
             },
             "lcalll" | "lcall" if ops.len() == 2 => match (&ops[0], &ops[1]) {
                 (AsmOperand::Imm(seg), AsmOperand::Imm(off)) => {
-                    self.emit(&[0x9A]);
-                    self.emit(&(*off as i32).to_le_bytes());
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x9A]));
+                    self.emit_insn(&Insn::raw(&(*off as i32).to_le_bytes()));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                 },
                 (AsmOperand::Imm(seg), AsmOperand::Sym(off_sym))
                 | (AsmOperand::Imm(seg), AsmOperand::SymDisp(off_sym, _)) => {
-                    self.emit(&[0x9A]);
-                    self.emit(&[0x00, 0x00, 0x00, 0x00]);
-                    self.emit(&(*seg as i16).to_le_bytes());
+                    self.emit_insn(&Insn::raw(&[0x9A]));
+                    self.emit_insn(&Insn::raw(&[0x00, 0x00, 0x00, 0x00]));
+                    self.emit_insn(&Insn::raw(&(*seg as i16).to_le_bytes()));
                     let pos = self.pos() - 6;
                     self.pending_data_rels.push((pos, off_sym.clone()));
                 },
                 _ => {
-                    self.asm_warn("lcalll needs $seg, $off");
+                    self.asm_reject("lcalll needs $seg, $off");
                 },
             },
             // lcallw/lcalll/lcall 间接形式: FF /3 (mem)
@@ -942,10 +1352,18 @@ impl Codegen {
             "cmpxchg8b" if ops.len() == 1 => self.emit_asm_cmpxchg8b(&ops[0]),
 
             // 特殊寄存器
-            "rdmsr" => self.emit(&[0x0F, 0x32]),
-            "wrmsr" => self.emit(&[0x0F, 0x30]),
-            "xgetbv" => self.emit(&[0x0F, 0x01, 0xD0]),
-            "xsetbv" => self.emit(&[0x0F, 0x01, 0xD1]),
+            "rdmsr" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x32]));
+            },
+            "wrmsr" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x30]));
+            },
+            "xgetbv" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD0]));
+            },
+            "xsetbv" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD1]));
+            },
             "movq" if ops.len() == 2 && mnemonic == "movq" => {
                 self.emit_asm_mov(&ops[0], &ops[1], 64)
             },
@@ -954,16 +1372,16 @@ impl Codegen {
             // xbegin rel16/rel32: C7 F8 iw/id
             "xbegin" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
-                    self.emit(&[0xC7, 0xF8]);
+                    self.emit_insn(&Insn::raw(&[0xC7, 0xF8]));
                     if *v >= i16::MIN as i64 && *v <= i16::MAX as i64 {
-                        self.emit(&(*v as i16).to_le_bytes());
+                        self.emit_insn(&Insn::raw(&(*v as i16).to_le_bytes()));
                     } else {
                         // rel32 形式
-                        self.emit(&(*v as i32).to_le_bytes());
+                        self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
                     }
                 } else if let AsmOperand::Sym(s) = &ops[0] {
                     let at = self.pos();
-                    self.emit(&[0xC7, 0xF8, 0, 0, 0, 0]);
+                    self.emit_insn(&Insn::raw(&[0xC7, 0xF8, 0, 0, 0, 0]));
                     self.pending.push(PendingJump {
                         at,
                         target: s.clone(),
@@ -973,22 +1391,26 @@ impl Codegen {
                         is_push_imm: false,
                     });
                 } else {
-                    self.asm_warn("xbegin needs label or imm");
+                    self.asm_reject("xbegin needs label or imm");
                 }
             },
-            "xend" => self.emit(&[0x0F, 0x01, 0xD5]),
+            "xend" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD5]));
+            },
             "xabort" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
-                    self.emit(&[0xC6, 0xF8, *v as u8]);
+                    self.emit_insn(&Insn::raw(&[0xC6, 0xF8, *v as u8]));
                 } else if let AsmOperand::Sym(s) = &ops[0] {
                     // 符号作为立即数: 解析为 0 (占位, 链接时重定位)
                     let _ = s;
-                    self.emit(&[0xC6, 0xF8, 0x00]);
+                    self.emit_insn(&Insn::raw(&[0xC6, 0xF8, 0x00]));
                 } else {
-                    self.asm_warn("xabort needs imm8");
+                    self.asm_reject("xabort needs imm8");
                 }
             },
-            "xtest" => self.emit(&[0x0F, 0x01, 0xD6]),
+            "xtest" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD6]));
+            },
 
             // === AES-NI (66 0F 38 DC-DF) ===
             // aesenc aesi, xesi   : 66 0F 38 DC /r
@@ -1019,10 +1441,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_sse_2op_imm_mem(*d, src, 3, 0, 0, 0, 1, 0xDF, *imm);
                     } else {
-                        self.asm_warn("aeskeygenassist dst must be xmm");
+                        self.asm_reject("aeskeygenassist dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("aeskeygenassist needs imm, reg/mem, reg");
+                    self.asm_reject("aeskeygenassist needs imm, reg/mem, reg");
                 }
             },
 
@@ -1035,10 +1457,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_sse_2op_imm_mem(*d, src, 3, 0, 0, 0, 0, 0xCC, *imm);
                     } else {
-                        self.asm_warn("sha1rnds4 dst must be xmm");
+                        self.asm_reject("sha1rnds4 dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("sha1rnds4 needs imm, reg/mem, reg");
+                    self.asm_reject("sha1rnds4 needs imm, reg/mem, reg");
                 }
             },
             // sha1nexte xmm1, xmm2/m128 : 0F 38 C8 /r
@@ -1245,7 +1667,11 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x1D, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x1D,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else if let (
                     AsmOperand::Imm(imm),
@@ -1260,9 +1686,9 @@ impl Codegen {
                 {
                     if *ss == 128 {
                         self.emit_vex4_prefix(*s, *base, 3, 0, 0, 0, 1);
-                        self.emit(&[0x1D]);
+                        self.emit_insn(&Insn::raw(&[0x1D]));
                         self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
-                        self.emit(&[*imm as u8]);
+                        self.emit_insn(&Insn::raw(&[*imm as u8]));
                     }
                 } else if let (
                     AsmOperand::Imm(imm),
@@ -1275,12 +1701,20 @@ impl Codegen {
                     if *ss == 128 {
                         // RIP-relative dest: mod=00 r/m=101
                         self.emit_vex4_prefix(*s, 0, 3, 0, 0, 0, 1);
-                        self.emit(&[0x1D, 0x05 | ((s & 7) << 3), 0, 0, 0, 0, *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x1D,
+                            0x05 | ((s & 7) << 3),
+                            0,
+                            0,
+                            0,
+                            0,
+                            *imm as u8,
+                        ]));
                         let pos = self.pos() - 5;
                         self.pending_data_rels.push((pos, sym.clone()));
                     }
                 } else {
-                    self.asm_warn("vcvtps2ph needs imm, reg, reg/mem");
+                    self.asm_reject("vcvtps2ph needs imm, reg, reg/mem");
                 }
             },
 
@@ -1298,7 +1732,11 @@ impl Codegen {
                         match src {
                             AsmOperand::Reg(s, ss) if *ss == 128 => {
                                 self.emit_vex3_prefix(*d, 0, 0, 1);
-                                self.emit(&[0x70, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             AsmOperand::Mem {
                                 disp,
@@ -1307,25 +1745,33 @@ impl Codegen {
                                 scale,
                             } => {
                                 self.emit_vex3_prefix(*d, 0, 0, 1);
-                                self.emit(&[0x70]);
+                                self.emit_insn(&Insn::raw(&[0x70]));
                                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
-                                self.emit(&[*imm as u8]);
+                                self.emit_insn(&Insn::raw(&[*imm as u8]));
                             },
                             AsmOperand::SymDisp(sym, _) | AsmOperand::Sym(sym) => {
                                 self.emit_vex3_prefix(*d, 0, 0, 1);
-                                self.emit(&[0x70, 0x05 | ((d & 7) << 3), 0, 0, 0, 0, *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    0x05 | ((d & 7) << 3),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    *imm as u8,
+                                ]));
                                 let pos = self.pos() - 5;
                                 self.pending_data_rels.push((pos, sym.clone()));
                             },
                             _ => {
-                                self.asm_warn("pshufd src must be xmm or mem");
+                                self.asm_reject("pshufd src must be xmm or mem");
                             },
                         }
                     } else {
-                        self.asm_warn("pshufd dst must be xmm");
+                        self.asm_reject("pshufd dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pshufd needs imm, xmm/mem, xmm");
+                    self.asm_reject("pshufd needs imm, xmm/mem, xmm");
                 }
             },
             "pshufhw" if ops.len() == 3 => {
@@ -1336,7 +1782,11 @@ impl Codegen {
                         match src {
                             AsmOperand::Reg(s, ss) if *ss == 128 => {
                                 self.emit_vex3_prefix(*d, 0, 0, 3);
-                                self.emit(&[0x70, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             AsmOperand::Mem {
                                 disp,
@@ -1345,25 +1795,33 @@ impl Codegen {
                                 scale,
                             } => {
                                 self.emit_vex3_prefix(*d, 0, 0, 3);
-                                self.emit(&[0x70]);
+                                self.emit_insn(&Insn::raw(&[0x70]));
                                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
-                                self.emit(&[*imm as u8]);
+                                self.emit_insn(&Insn::raw(&[*imm as u8]));
                             },
                             AsmOperand::SymDisp(sym, _) | AsmOperand::Sym(sym) => {
                                 self.emit_vex3_prefix(*d, 0, 0, 3);
-                                self.emit(&[0x70, 0x05 | ((d & 7) << 3), 0, 0, 0, 0, *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    0x05 | ((d & 7) << 3),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    *imm as u8,
+                                ]));
                                 let pos = self.pos() - 5;
                                 self.pending_data_rels.push((pos, sym.clone()));
                             },
                             _ => {
-                                self.asm_warn("pshufhw src must be xmm or mem");
+                                self.asm_reject("pshufhw src must be xmm or mem");
                             },
                         }
                     } else {
-                        self.asm_warn("pshufhw dst must be xmm");
+                        self.asm_reject("pshufhw dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pshufhw needs imm, xmm/mem, xmm");
+                    self.asm_reject("pshufhw needs imm, xmm/mem, xmm");
                 }
             },
             "pshuflw" if ops.len() == 3 => {
@@ -1374,7 +1832,11 @@ impl Codegen {
                         match src {
                             AsmOperand::Reg(s, ss) if *ss == 128 => {
                                 self.emit_vex3_prefix(*d, 0, 0, 2);
-                                self.emit(&[0x70, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             AsmOperand::Mem {
                                 disp,
@@ -1383,25 +1845,33 @@ impl Codegen {
                                 scale,
                             } => {
                                 self.emit_vex3_prefix(*d, 0, 0, 2);
-                                self.emit(&[0x70]);
+                                self.emit_insn(&Insn::raw(&[0x70]));
                                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
-                                self.emit(&[*imm as u8]);
+                                self.emit_insn(&Insn::raw(&[*imm as u8]));
                             },
                             AsmOperand::SymDisp(sym, _) | AsmOperand::Sym(sym) => {
                                 self.emit_vex3_prefix(*d, 0, 0, 2);
-                                self.emit(&[0x70, 0x05 | ((d & 7) << 3), 0, 0, 0, 0, *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x70,
+                                    0x05 | ((d & 7) << 3),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    *imm as u8,
+                                ]));
                                 let pos = self.pos() - 5;
                                 self.pending_data_rels.push((pos, sym.clone()));
                             },
                             _ => {
-                                self.asm_warn("pshuflw src must be xmm or mem");
+                                self.asm_reject("pshuflw src must be xmm or mem");
                             },
                         }
                     } else {
-                        self.asm_warn("pshuflw dst must be xmm");
+                        self.asm_reject("pshuflw dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pshuflw needs imm, xmm/mem, xmm");
+                    self.asm_reject("pshuflw needs imm, xmm/mem, xmm");
                 }
             },
             // pmulhrsw xmm1, xmm2/m128 : 66 0F 38 0B /r
@@ -1430,10 +1900,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_sse_2op_imm_mem(*d, src, 3, 0, 0, 0, 1, 0x0F, *imm);
                     } else {
-                        self.asm_warn("palignr dst must be xmm");
+                        self.asm_reject("palignr dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("palignr needs imm, reg/mem, reg");
+                    self.asm_reject("palignr needs imm, reg/mem, reg");
                 }
             },
             // pblendw xmm1, xmm2/m128, imm8 : 66 0F 3A 0E /r ib
@@ -1444,10 +1914,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_sse_2op_imm_mem(*d, src, 3, 0, 0, 0, 1, 0x0E, *imm);
                     } else {
-                        self.asm_warn("pblendw dst must be xmm");
+                        self.asm_reject("pblendw dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pblendw needs imm, reg/mem, reg");
+                    self.asm_reject("pblendw needs imm, reg/mem, reg");
                 }
             },
             // phminposuw xmm1, xmm2/m128, imm8 : 66 0F 38 41 /r ib
@@ -1513,10 +1983,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_pinsr_imm8(*imm, src, *d, 0x20, 0);
                     } else {
-                        self.asm_warn("pinsrb dst must be xmm");
+                        self.asm_reject("pinsrb dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pinsrb needs imm, src, xmm");
+                    self.asm_reject("pinsrb needs imm, src, xmm");
                 }
             },
             "pinsrd" if ops.len() == 3 => {
@@ -1526,10 +1996,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_pinsr_imm8(*imm, src, *d, 0x22, 0);
                     } else {
-                        self.asm_warn("pinsrd dst must be xmm");
+                        self.asm_reject("pinsrd dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pinsrd needs imm, src, xmm");
+                    self.asm_reject("pinsrd needs imm, src, xmm");
                 }
             },
             "pinsrq" if ops.len() == 3 => {
@@ -1539,10 +2009,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_pinsr_imm8(*imm, src, *d, 0x22, 1);
                     } else {
-                        self.asm_warn("pinsrq dst must be xmm");
+                        self.asm_reject("pinsrq dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("pinsrq needs imm, src, xmm");
+                    self.asm_reject("pinsrq needs imm, src, xmm");
                 }
             },
             // pextrb/pextrd/pextrq : 66 0F 3A 14/16/15 /r ib
@@ -1553,10 +2023,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_pextr_imm8(*imm, *s, dst, 0x14, 0);
                     } else {
-                        self.asm_warn("pextrb src must be xmm");
+                        self.asm_reject("pextrb src must be xmm");
                     }
                 } else {
-                    self.asm_warn("pextrb needs imm, xmm, dst");
+                    self.asm_reject("pextrb needs imm, xmm, dst");
                 }
             },
             "pextrd" if ops.len() == 3 => {
@@ -1566,10 +2036,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_pextr_imm8(*imm, *s, dst, 0x16, 0);
                     } else {
-                        self.asm_warn("pextrd src must be xmm");
+                        self.asm_reject("pextrd src must be xmm");
                     }
                 } else {
-                    self.asm_warn("pextrd needs imm, xmm, dst");
+                    self.asm_reject("pextrd needs imm, xmm, dst");
                 }
             },
             "pextrq" if ops.len() == 3 => {
@@ -1579,10 +2049,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_pextr_imm8(*imm, *s, dst, 0x16, 1);
                     } else {
-                        self.asm_warn("pextrq src must be xmm");
+                        self.asm_reject("pextrq src must be xmm");
                     }
                 } else {
-                    self.asm_warn("pextrq needs imm, xmm, dst");
+                    self.asm_reject("pextrq needs imm, xmm, dst");
                 }
             },
             // extractps : 66 0F 3A 17 /r ib
@@ -1593,10 +2063,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_pextr_imm8(*imm, *s, dst, 0x17, 0);
                     } else {
-                        self.asm_warn("extractps src must be xmm");
+                        self.asm_reject("extractps src must be xmm");
                     }
                 } else {
-                    self.asm_warn("extractps needs imm, xmm, dst");
+                    self.asm_reject("extractps needs imm, xmm, dst");
                 }
             },
             // insertps xmm1, xmm2/m128, imm8 : 66 0F 3A 21 /r ib
@@ -1608,7 +2078,11 @@ impl Codegen {
                         match src {
                             AsmOperand::Reg(s, ss) if *ss == 128 => {
                                 self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                                self.emit(&[0x21, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x21,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             AsmOperand::Mem {
                                 disp,
@@ -1617,25 +2091,33 @@ impl Codegen {
                                 scale,
                             } => {
                                 self.emit_vex4_prefix(*d, *base, 3, 0, 0, 0, 1);
-                                self.emit(&[0x21]);
+                                self.emit_insn(&Insn::raw(&[0x21]));
                                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
-                                self.emit(&[*imm as u8]);
+                                self.emit_insn(&Insn::raw(&[*imm as u8]));
                             },
                             AsmOperand::SymDisp(sym, _) | AsmOperand::Sym(sym) => {
                                 self.emit_vex4_prefix(*d, 0, 3, 0, 0, 0, 1);
-                                self.emit(&[0x21, 0x05 | ((d & 7) << 3), 0, 0, 0, 0, *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x21,
+                                    0x05 | ((d & 7) << 3),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    *imm as u8,
+                                ]));
                                 let pos = self.pos() - 5;
                                 self.pending_data_rels.push((pos, sym.clone()));
                             },
                             _ => {
-                                self.asm_warn("insertps src must be xmm or mem");
+                                self.asm_reject("insertps src must be xmm or mem");
                             },
                         }
                     } else {
-                        self.asm_warn("insertps dst must be xmm");
+                        self.asm_reject("insertps dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("insertps needs imm, xmm/mem, xmm");
+                    self.asm_reject("insertps needs imm, xmm/mem, xmm");
                 }
             },
             // AVX vpinsrb/vpinsrd/vpinsrq : VEX.128.66.0F3A.W0 20/22/22 /r ib
@@ -1646,10 +2128,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *d, *d, 0x20, 0);
                     } else {
-                        self.asm_warn("vpinsrb dst must be xmm");
+                        self.asm_reject("vpinsrb dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpinsrb needs imm, src, xmm");
+                    self.asm_reject("vpinsrb needs imm, src, xmm");
                 }
             },
             "vpinsrb" if ops.len() == 4 => {
@@ -1659,10 +2141,10 @@ impl Codegen {
                     if *vs == 128 && *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *v, *d, 0x20, 0);
                     } else {
-                        self.asm_warn("vpinsrb needs xmm vvvv/dst");
+                        self.asm_reject("vpinsrb needs xmm vvvv/dst");
                     }
                 } else {
-                    self.asm_warn("vpinsrb needs imm, src, xmm, xmm");
+                    self.asm_reject("vpinsrb needs imm, src, xmm, xmm");
                 }
             },
             "vpinsrd" if ops.len() == 3 => {
@@ -1672,10 +2154,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *d, *d, 0x22, 0);
                     } else {
-                        self.asm_warn("vpinsrd dst must be xmm");
+                        self.asm_reject("vpinsrd dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpinsrd needs imm, src, xmm");
+                    self.asm_reject("vpinsrd needs imm, src, xmm");
                 }
             },
             "vpinsrd" if ops.len() == 4 => {
@@ -1685,10 +2167,10 @@ impl Codegen {
                     if *vs == 128 && *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *v, *d, 0x22, 0);
                     } else {
-                        self.asm_warn("vpinsrd needs xmm vvvv/dst");
+                        self.asm_reject("vpinsrd needs xmm vvvv/dst");
                     }
                 } else {
-                    self.asm_warn("vpinsrd needs imm, src, xmm, xmm");
+                    self.asm_reject("vpinsrd needs imm, src, xmm, xmm");
                 }
             },
             "vpinsrq" if ops.len() == 3 => {
@@ -1698,10 +2180,10 @@ impl Codegen {
                     if *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *d, *d, 0x22, 1);
                     } else {
-                        self.asm_warn("vpinsrq dst must be xmm");
+                        self.asm_reject("vpinsrq dst must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpinsrq needs imm, src, xmm");
+                    self.asm_reject("vpinsrq needs imm, src, xmm");
                 }
             },
             "vpinsrq" if ops.len() == 4 => {
@@ -1711,10 +2193,10 @@ impl Codegen {
                     if *vs == 128 && *ds == 128 {
                         self.emit_asm_vpinsr_imm8(*imm, src, *v, *d, 0x22, 1);
                     } else {
-                        self.asm_warn("vpinsrq needs xmm vvvv/dst");
+                        self.asm_reject("vpinsrq needs xmm vvvv/dst");
                     }
                 } else {
-                    self.asm_warn("vpinsrq needs imm, src, xmm, xmm");
+                    self.asm_reject("vpinsrq needs imm, src, xmm, xmm");
                 }
             },
             // AVX vpextrb/vpextrd/vpextrq、vextractps/vextractpd
@@ -1725,10 +2207,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_vpextr_imm8(*imm, *s, dst, 0x14, 0);
                     } else {
-                        self.asm_warn("vpextrb src must be xmm");
+                        self.asm_reject("vpextrb src must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpextrb needs imm, xmm, dst");
+                    self.asm_reject("vpextrb needs imm, xmm, dst");
                 }
             },
             "vpextrd" if ops.len() == 3 => {
@@ -1738,10 +2220,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_vpextr_imm8(*imm, *s, dst, 0x16, 0);
                     } else {
-                        self.asm_warn("vpextrd src must be xmm");
+                        self.asm_reject("vpextrd src must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpextrd needs imm, xmm, dst");
+                    self.asm_reject("vpextrd needs imm, xmm, dst");
                 }
             },
             "vpextrq" if ops.len() == 3 => {
@@ -1751,10 +2233,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_vpextr_imm8(*imm, *s, dst, 0x16, 1);
                     } else {
-                        self.asm_warn("vpextrq src must be xmm");
+                        self.asm_reject("vpextrq src must be xmm");
                     }
                 } else {
-                    self.asm_warn("vpextrq needs imm, xmm, dst");
+                    self.asm_reject("vpextrq needs imm, xmm, dst");
                 }
             },
             "vextractps" if ops.len() == 3 => {
@@ -1764,10 +2246,10 @@ impl Codegen {
                     if *ss == 128 {
                         self.emit_asm_vpextr_imm8(*imm, *s, dst, 0x17, 0);
                     } else {
-                        self.asm_warn("vextractps src must be xmm");
+                        self.asm_reject("vextractps src must be xmm");
                     }
                 } else {
-                    self.asm_warn("vextractps needs imm, xmm, dst_reg/mem");
+                    self.asm_reject("vextractps needs imm, xmm, dst_reg/mem");
                 }
             },
             "vextractpd" if ops.len() == 3 => {
@@ -1779,7 +2261,11 @@ impl Codegen {
                             // vextractpd to XMM register: VEX.NDS.128.66.0F3A.WIG 19 /r
                             AsmOperand::Reg(d, ds) if *ds == 128 => {
                                 self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                                self.emit(&[0x19, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x19,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             // vextractpd to GPR or memory: same as vpextr path
                             _ => {
@@ -1787,10 +2273,10 @@ impl Codegen {
                             },
                         }
                     } else {
-                        self.asm_warn("vextractpd src must be xmm");
+                        self.asm_reject("vextractpd src must be xmm");
                     }
                 } else {
-                    self.asm_warn("vextractpd needs imm, xmm, dst_reg/mem");
+                    self.asm_reject("vextractpd needs imm, xmm, dst_reg/mem");
                 }
             },
             // pmovsxbw / pmovsxbd / pmovsxbq / pmovsxwd / pmovsxwq / pmovsxdq
@@ -1840,10 +2326,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x08, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x08,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "roundpd" if ops.len() == 3 => {
@@ -1852,10 +2342,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x09, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x09,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "roundss" if ops.len() == 3 => {
@@ -1864,10 +2358,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x0A, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x0A,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "roundsd" if ops.len() == 3 => {
@@ -1876,10 +2374,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x0B, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x0B,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
 
@@ -1998,10 +2500,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x0C, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x0C,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vblendpd" if ops.len() == 3 => {
@@ -2010,10 +2516,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 0, 1);
-                        self.emit(&[0x0D, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x0D,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vshufps : 0F C6 /r ib ; vshufpd : 66 0F C6 /r ib
@@ -2024,10 +2534,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *s, 0, 0);
-                        self.emit(&[0xC6, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0xC6,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vshufpd" if ops.len() == 3 => {
@@ -2036,10 +2550,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *s, 0, 1);
-                        self.emit(&[0xC6, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0xC6,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vunpcklps/vunpckhps : 0F 14/15 /r
@@ -2061,40 +2579,40 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, ds)) = (&ops[0], &ops[1]) {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *d, 0, 0);
-                        self.emit(&[0x14, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x14, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vunpckhps" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, ds)) = (&ops[0], &ops[1]) {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *d, 0, 0);
-                        self.emit(&[0x15, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x15, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vunpcklpd" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, ds)) = (&ops[0], &ops[1]) {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *d, 0, 1);
-                        self.emit(&[0x14, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x14, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vunpckhpd" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, ds)) = (&ops[0], &ops[1]) {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, *d, 0, 1);
-                        self.emit(&[0x15, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x15, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vpermilps/vpermilpd : 0F 38 0C/0D /r (reg-reg-reg 3-op)
@@ -2123,10 +2641,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 1, 1);
-                        self.emit(&[0x06, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x06,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vperm2i128" if ops.len() == 4 => {
@@ -2135,10 +2657,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 1, 1);
-                        self.emit(&[0x46, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x46,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vinsertf128/vinserti128 : 66 0F 3A 18/38 /r ib
@@ -2148,10 +2674,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 1, 1);
-                        self.emit(&[0x18, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x18,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vinserti128" if ops.len() == 4 => {
@@ -2160,10 +2690,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*d, *s, 3, 0, 0, 1, 1);
-                        self.emit(&[0x38, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x38,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vextractf128/vextracti128 : 66 0F 3A 19/39 /r ib
@@ -2173,10 +2707,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*s, *d, 3, 0, 0, 1, 1);
-                        self.emit(&[0x19, Self::modrm_reg_reg(*s, *d), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x19,
+                            Self::modrm_reg_reg(*s, *d),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vextracti128" if ops.len() == 3 => {
@@ -2185,10 +2723,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex4_prefix(*s, *d, 3, 0, 0, 1, 1);
-                        self.emit(&[0x39, Self::modrm_reg_reg(*s, *d), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x39,
+                            Self::modrm_reg_reg(*s, *d),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
 
@@ -2259,10 +2801,14 @@ impl Codegen {
                 {
                     if *ss == 128 && *ds == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 1);
-                        self.emit(&[0x70, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0x70,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vpshufb" if ops.len() == 2 => {
@@ -2413,18 +2959,22 @@ impl Codegen {
             },
 
             // vzeroupper / vzeroall : 0F 77 (vex.128.0F)
-            "vzeroupper" => self.emit(&[0xC5, 0xF8, 0x77]),
-            "vzeroall" => self.emit(&[0xC5, 0xFC, 0x77]),
+            "vzeroupper" => {
+                self.emit_insn_expect(&Insn::raw(&[0xC5, 0xF8, 0x77]));
+            },
+            "vzeroall" => {
+                self.emit_insn_expect(&Insn::raw(&[0xC5, 0xFC, 0x77]));
+            },
 
             // vpmovmskb : 0F D7 /r (vex.128/256.0F D7)
             "vpmovmskb" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, _)) = (&ops[0], &ops[1]) {
                     if *ss == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 1);
-                        self.emit(&[0xD7, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xD7, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             // vmovmskps : 0F 50 /r ; vmovmskpd : 66 0F 50 /r
@@ -2432,20 +2982,20 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, _)) = (&ops[0], &ops[1]) {
                     if *ss == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 0);
-                        self.emit(&[0x50, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x50, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vmovmskpd" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, _)) = (&ops[0], &ops[1]) {
                     if *ss == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 1);
-                        self.emit(&[0x50, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x50, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
 
@@ -2460,20 +3010,20 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, _)) = (&ops[0], &ops[1]) {
                     if *ss == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 2);
-                        self.emit(&[0x2D, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x2D, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vcvtsd2si" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, ss), AsmOperand::Reg(d, _)) = (&ops[0], &ops[1]) {
                     if *ss == 128 {
                         self.emit_vex3_prefix(*d, 0, 0, 3);
-                        self.emit(&[0x2D, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x2D, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vcvtsi2ss" if ops.len() == 3 => {
@@ -2482,10 +3032,10 @@ impl Codegen {
                 {
                     if *ds == 128 {
                         self.emit_vex3_prefix(*d, *s, 0, 2);
-                        self.emit(&[0x2A, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x2A, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
             "vcvtsi2sd" if ops.len() == 3 => {
@@ -2494,10 +3044,10 @@ impl Codegen {
                 {
                     if *ds == 128 {
                         self.emit_vex3_prefix(*d, *s, 0, 3);
-                        self.emit(&[0x2A, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x2A, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
 
@@ -2526,12 +3076,12 @@ impl Codegen {
             "tilezero" if ops.len() == 1 => {
                 if let AsmOperand::Reg(d, sz) = &ops[0] {
                     if *sz == ASM_REG_TMM {
-                        self.emit(&[0xC4, 0xE2, 0x7B, 0x49, 0xC0 | (d & 7)]);
+                        self.emit_insn(&Insn::raw(&[0xC4, 0xE2, 0x7B, 0x49, 0xC0 | (d & 7)]));
                     } else {
-                        self.asm_warn("tilezero needs tmm register");
+                        self.asm_reject("tilezero needs tmm register");
                     }
                 } else {
-                    self.asm_warn("tilezero needs tmm register");
+                    self.asm_reject("tilezero needs tmm register");
                 }
             },
             // tileloadd tmm1, sibmem : VEX.128.F2.0F38.W0 4B /r
@@ -2601,10 +3151,10 @@ impl Codegen {
                     if *ss <= 16 && *ds <= 16 {
                         // 0F 90 /r (vex.L0.0F.W0)
                         self.emit_vex3_prefix(*d, 0, 0, 0);
-                        self.emit(&[0x90, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0x90, Self::modrm_reg_reg(*d, *s)]));
                     }
                 } else {
-                    self.emit(&[0x90]);
+                    self.emit_insn(&Insn::raw(&[0x90]));
                 }
             },
 
@@ -2621,7 +3171,9 @@ impl Codegen {
             "movbel" if ops.len() == 2 => self.emit_asm_movbe(&ops[0], &ops[1], 32),
 
             // === MMX 指令 ===
-            "emms" => self.emit(&[0x0F, 0x77]),
+            "emms" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x77]));
+            },
             "packsswb" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x63),
             "packssdw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x6B),
             "packuswb" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x67),
@@ -2638,7 +3190,12 @@ impl Codegen {
                     if *ds == ASM_REG_MMX {
                         match src {
                             AsmOperand::Reg(s, ss) if *ss == ASM_REG_MMX => {
-                                self.emit(&[0x0F, 0x70, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                                self.emit_insn(&Insn::raw(&[
+                                    0x0F,
+                                    0x70,
+                                    Self::modrm_reg_reg(*d, *s),
+                                    *imm as u8,
+                                ]));
                             },
                             AsmOperand::Mem {
                                 disp,
@@ -2646,17 +3203,17 @@ impl Codegen {
                                 index,
                                 scale,
                             } => {
-                                self.emit(&[
+                                self.emit_insn(&Insn::raw(&[
                                     Self::rex(false, 0, index.unwrap_or(0), *base),
                                     0x0F,
                                     0x70,
-                                ]);
+                                ]));
                                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
-                                self.emit(&[*imm as u8]);
+                                self.emit_insn(&Insn::raw(&[*imm as u8]));
                             },
                             AsmOperand::SymDisp(sym, _) | AsmOperand::Sym(sym) => {
                                 // RIP-relative source: mod=00 r/m=101
-                                self.emit(&[
+                                self.emit_insn(&Insn::raw(&[
                                     0x0F,
                                     0x70,
                                     0x05 | ((d & 7) << 3),
@@ -2665,19 +3222,19 @@ impl Codegen {
                                     0,
                                     0,
                                     *imm as u8,
-                                ]);
+                                ]));
                                 let pos = self.pos() - 5;
                                 self.pending_data_rels.push((pos, sym.clone()));
                             },
                             _ => {
-                                self.asm_warn("pshufw src must be mmx or mem");
+                                self.asm_reject("pshufw src must be mmx or mem");
                             },
                         }
                     } else {
-                        self.asm_warn("pshufw dst must be mmx");
+                        self.asm_reject("pshufw dst must be mmx");
                     }
                 } else {
-                    self.asm_warn("pshufw needs imm, mmx/mem, mmx");
+                    self.asm_reject("pshufw needs imm, mmx/mem, mmx");
                 }
             },
             "pmaddwd" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xF5),
@@ -2721,53 +3278,78 @@ impl Codegen {
             "pcmpgtd" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x66),
 
             // === 字符串操作 (无操作数) ===
-            "lodsb" => self.emit(&[0xAC]),
-            "lodsw" => self.emit(&[0x66, 0xAD]),
-            "lodsl" | "lodsd" => self.emit(&[0xAD]),
-            "lodsq" => self.emit(&[0x48, 0xAD]),
-            "cmpsw" => self.emit(&[0x66, 0xA7]),
-            "cmpsl" | "cmpsd" => self.emit(&[0xA7]),
-            "cmpsq" => self.emit(&[0x48, 0xA7]),
-            "scasw" => self.emit(&[0x66, 0xAF]),
-            "scasl" | "scasd" => self.emit(&[0xAF]),
-            "scasq" => self.emit(&[0x48, 0xAF]),
+            "lodsb" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAC]));
+            },
+            "lodsw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0xAD]));
+            },
+            "lodsl" | "lodsd" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAD]));
+            },
+            "lodsq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xAD]));
+            },
+            "cmpsw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0xA7]));
+            },
+            "cmpsl" | "cmpsd" => {
+                self.emit_insn_expect(&Insn::raw(&[0xA7]));
+            },
+            "cmpsq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xA7]));
+            },
+            "scasw" => {
+                self.emit_insn_expect(&Insn::raw(&[0x66, 0xAF]));
+            },
+            "scasl" | "scasd" => {
+                self.emit_insn_expect(&Insn::raw(&[0xAF]));
+            },
+            "scasq" => {
+                self.emit_insn_expect(&Insn::raw(&[0x48, 0xAF]));
+            },
 
             // === 循环指令 (单操作数: 相对偏移) ===
             "loop" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
-                    self.emit(&[0xE2, *v as u8]);
+                    self.emit_insn(&Insn::raw(&[0xE2, *v as u8]));
                 } else {
-                    self.asm_warn("loop needs imm8 offset");
+                    self.asm_reject("loop needs imm8 offset");
                 }
             },
             "loope" | "loopz" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
-                    self.emit(&[0xE1, *v as u8]);
+                    self.emit_insn(&Insn::raw(&[0xE1, *v as u8]));
                 } else {
-                    self.asm_warn("loope needs imm8 offset");
+                    self.asm_reject("loope needs imm8 offset");
                 }
             },
             "loopne" | "loopnz" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
-                    self.emit(&[0xE0, *v as u8]);
+                    self.emit_insn(&Insn::raw(&[0xE0, *v as u8]));
                 } else {
-                    self.asm_warn("loopne needs imm8 offset");
+                    self.asm_reject("loopne needs imm8 offset");
                 }
             },
 
             // === 杂项 ===
             "bound" if ops.len() == 2 => {
-                self.asm_warn("bound is 80286 legacy");
+                self.asm_reject("bound is 80286 legacy");
             },
             "enter" if ops.len() == 2 => {
                 if let (AsmOperand::Imm(imm16), AsmOperand::Imm(imm8)) = (&ops[0], &ops[1]) {
-                    self.emit(&[0xC8, *imm16 as u8, (*imm16 >> 8) as u8, *imm8 as u8]);
+                    self.emit_insn(&Insn::raw(&[
+                        0xC8,
+                        *imm16 as u8,
+                        (*imm16 >> 8) as u8,
+                        *imm8 as u8,
+                    ]));
                 } else {
-                    self.asm_warn("enter needs imm16, imm8");
+                    self.asm_reject("enter needs imm16, imm8");
                 }
             },
             "into" => {
-                self.asm_warn("into is 80286 legacy");
+                self.asm_reject("into is 80286 legacy");
             },
 
             // === BMI1/BMI2 扩展 ===
@@ -2778,12 +3360,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF2, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF2, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("andn needs GPR operands");
+                        self.asm_reject("andn needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("andn needs reg, reg, reg");
+                    self.asm_reject("andn needs reg, reg, reg");
                 }
             },
             // bextr: VEX.NDS.128.0F38.W0 F7 /r (dst, src1, src2)
@@ -2793,12 +3375,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF7, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF7, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("bextr needs GPR operands");
+                        self.asm_reject("bextr needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("bextr needs reg, reg, reg");
+                    self.asm_reject("bextr needs reg, reg, reg");
                 }
             },
             // blsi: VEX.NDS.128.0F38.W0 F3/3 (dst, src)
@@ -2806,12 +3388,12 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(d, _ds)) = (&ops[0], &ops[1]) {
                     if *s <= 15 && *d <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *d, 0, 0);
-                        self.emit(&[0xF3, Self::modrm_reg_reg(3, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF3, Self::modrm_reg_reg(3, *s)]));
                     } else {
-                        self.asm_warn("blsi needs GPR operands");
+                        self.asm_reject("blsi needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("blsi needs reg, reg");
+                    self.asm_reject("blsi needs reg, reg");
                 }
             },
             // blsmsk: VEX.NDS.128.0F38.W0 F3/2 (dst, src)
@@ -2819,12 +3401,12 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(d, _ds)) = (&ops[0], &ops[1]) {
                     if *s <= 15 && *d <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *d, 0, 0);
-                        self.emit(&[0xF3, Self::modrm_reg_reg(2, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF3, Self::modrm_reg_reg(2, *s)]));
                     } else {
-                        self.asm_warn("blsmsk needs GPR operands");
+                        self.asm_reject("blsmsk needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("blsmsk needs reg, reg");
+                    self.asm_reject("blsmsk needs reg, reg");
                 }
             },
             // blsr: VEX.NDS.128.0F38.W0 F3/1 (dst, src)
@@ -2832,12 +3414,12 @@ impl Codegen {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(d, _ds)) = (&ops[0], &ops[1]) {
                     if *s <= 15 && *d <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *d, 0, 0);
-                        self.emit(&[0xF3, Self::modrm_reg_reg(1, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF3, Self::modrm_reg_reg(1, *s)]));
                     } else {
-                        self.asm_warn("blsr needs GPR operands");
+                        self.asm_reject("blsr needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("blsr needs reg, reg");
+                    self.asm_reject("blsr needs reg, reg");
                 }
             },
             // bzhi: VEX.NDS.128.0F38.W0 F5 /r (dst, src1, src2)
@@ -2847,12 +3429,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF5, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF5, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("bzhi needs GPR operands");
+                        self.asm_reject("bzhi needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("bzhi needs reg, reg, reg");
+                    self.asm_reject("bzhi needs reg, reg, reg");
                 }
             },
             // mulx: VEX.NDS.128.F2.0F38.W0 F6 /r (dst, src1, src2)
@@ -2862,12 +3444,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 3);
-                        self.emit(&[0xF6, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF6, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("mulx needs GPR operands");
+                        self.asm_reject("mulx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("mulx needs reg, reg, reg");
+                    self.asm_reject("mulx needs reg, reg, reg");
                 }
             },
             // pdep: VEX.NDS.128.F2.0F38.W0 F2 /r (dst, src1, src2)
@@ -2877,12 +3459,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 3);
-                        self.emit(&[0xF2, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF2, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("pdep needs GPR operands");
+                        self.asm_reject("pdep needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("pdep needs reg, reg, reg");
+                    self.asm_reject("pdep needs reg, reg, reg");
                 }
             },
             // pext: VEX.NDS.128.F3.0F38.W0 F5 /r (dst, src1, src2)
@@ -2892,12 +3474,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 2);
-                        self.emit(&[0xF5, Self::modrm_reg_reg(*d, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF5, Self::modrm_reg_reg(*d, *s)]));
                     } else {
-                        self.asm_warn("pext needs GPR operands");
+                        self.asm_reject("pext needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("pext needs reg, reg, reg");
+                    self.asm_reject("pext needs reg, reg, reg");
                 }
             },
             // rorx: VEX.128.F2.0F3A.W0 F0 /r ib (dst, src, imm8)
@@ -2907,12 +3489,16 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 {
                         self.emit_vex4_prefix(*d, *s, 3, 1, 0, 0, 3);
-                        self.emit(&[0xF0, Self::modrm_reg_reg(*d, *s), *imm as u8]);
+                        self.emit_insn(&Insn::raw(&[
+                            0xF0,
+                            Self::modrm_reg_reg(*d, *s),
+                            *imm as u8,
+                        ]));
                     } else {
-                        self.asm_warn("rorx needs GPR operands");
+                        self.asm_reject("rorx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("rorx needs imm, reg, reg");
+                    self.asm_reject("rorx needs imm, reg, reg");
                 }
             },
             // sarx/shlx/shrx: VEX.NDS.128.0F38.W0 F7/F7/F7 /r (dst, src1, src2)
@@ -2922,12 +3508,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF7, Self::modrm_reg_reg(7, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF7, Self::modrm_reg_reg(7, *s)]));
                     } else {
-                        self.asm_warn("sarx needs GPR operands");
+                        self.asm_reject("sarx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("sarx needs reg, reg, reg");
+                    self.asm_reject("sarx needs reg, reg, reg");
                 }
             },
             "shlx" if ops.len() == 3 => {
@@ -2936,12 +3522,12 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF7, Self::modrm_reg_reg(6, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF7, Self::modrm_reg_reg(6, *s)]));
                     } else {
-                        self.asm_warn("shlx needs GPR operands");
+                        self.asm_reject("shlx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("shlx needs reg, reg, reg");
+                    self.asm_reject("shlx needs reg, reg, reg");
                 }
             },
             "shrx" if ops.len() == 3 => {
@@ -2950,60 +3536,77 @@ impl Codegen {
                 {
                     if *s <= 15 && *d <= 15 && *v <= 15 {
                         self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 0);
-                        self.emit(&[0xF7, Self::modrm_reg_reg(5, *s)]);
+                        self.emit_insn(&Insn::raw(&[0xF7, Self::modrm_reg_reg(5, *s)]));
                     } else {
-                        self.asm_warn("shrx needs GPR operands");
+                        self.asm_reject("shrx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("shrx needs reg, reg, reg");
+                    self.asm_reject("shrx needs reg, reg, reg");
                 }
             },
             // adcx: 66 0F 38 F6 /r (dst, src)
             "adcx" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(d, _ds)) = (&ops[0], &ops[1]) {
                     if *s <= 15 && *d <= 15 {
-                        self.emit(&[
+                        self.emit_insn(&Insn::raw(&[
                             0x66,
                             Self::rex(false, *d, 0, *s),
                             0x0F,
                             0x38,
                             0xF6,
                             Self::modrm_reg_reg(*d, *s),
-                        ]);
+                        ]));
                     } else {
-                        self.asm_warn("adcx needs GPR operands");
+                        self.asm_reject("adcx needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("adcx needs reg, reg");
+                    self.asm_reject("adcx needs reg, reg");
                 }
             },
             // adox: F3 0F 38 F6 /r (dst, src)
             "adox" if ops.len() == 2 => {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(d, _ds)) = (&ops[0], &ops[1]) {
                     if *s <= 15 && *d <= 15 {
-                        self.emit(&[
+                        self.emit_insn(&Insn::raw(&[
                             0xF3,
                             Self::rex(false, *d, 0, *s),
                             0x0F,
                             0x38,
                             0xF6,
                             Self::modrm_reg_reg(*d, *s),
-                        ]);
+                        ]));
                     } else {
-                        self.asm_warn("adox needs GPR operands");
+                        self.asm_reject("adox needs GPR operands");
                     }
                 } else {
-                    self.asm_warn("adox needs reg, reg");
+                    self.asm_reject("adox needs reg, reg");
                 }
             },
 
-            // 未识别指令: 硬错误 (P0-5: 不再静默替换为 NOP)
+            // 未识别指令: 不在这里报错也不在这里降级。
+            // 标记拒收, 由调用方 `emit_asm_line` 拿原始行文本记为透传 (P0-5:
+            // 仍然绝不静默替换为 NOP)。
             _ => {
-                self.asm_warn(&format!(
-                    "unsupported inline asm instruction '{}' (asm line {})",
-                    mnemonic, self.current_asm_line,
-                ));
+                self.asm_line_rejected = true;
             },
+        }
+        // P9 步骤 5: 把本次发射的字节切片包装成带 mnemonic 的 Raw, 记进日志。
+        // 分支体一行未改 —— 这只是"事后观察 self.code 增量", 不改任何发射语义。
+        // - ret / retq 分支调 emit_return_tail (可能发多条字节如 c3 + 栈调整),
+        //   整段都会被包进同一个 Raw.bytes, mnemonic 仍取用户给的 "ret" —— 符合
+        //   -S 文本里一行 __asm__("ret") 渲染成 "ret" 的预期。
+        // - _ 透传分支不发字节时 __emitted 为空, 不 push, 避免污染日志。
+        // P9 步骤 6 (保守切片): 只对**无操作数**指令存 mnemonic (nop / mfence /
+        // fcos / ret 这类), 带操作数的 (mov %1,%0 / add $5,%rax 等) 存 None ——
+        // 因为 render() 只能输出基助记符, 操作数还没编码进 Insn, 硬出 "mov" 一字
+        // 行会被 GAS 拒收 (number of operands mismatch)。带操作数的指令在 -S
+        // 渲染时遇到 None mnemonic 就退回 disasm 反汇编, 不影响 -o / .o 发射。
+        let __emitted = &self.code[__step5_start as usize..];
+        if !__emitted.is_empty() {
+            // P9 方案 C: 只要发了字节, 就带用户原文 GAS 行, 让 -S 直接输出.
+            // 不再依赖 mnemonic 是否为 None (那是旧 P9 步骤 5 的保守切片).
+            let rec = Insn::raw_with_gas(__emitted, gas_line_full);
+            self.asm_insn_log.push((__step5_start, rec));
         }
     }
     fn emit_asm_line(&mut self, line: &str) {
@@ -3068,6 +3671,32 @@ impl Codegen {
             (&rest[..pos], rest[pos..].trim())
         } else {
             (rest, "")
+        };
+        // P9 方案 C: 构造内联汇编指令的完整 GAS 行, 供 -S 直接输出.
+        // 发射端最清楚用户原文长什么样, 直接携带即可, 不需要 disasm 反推.
+        // 前缀 (lock/rep/seg) 也在前面已经按字节发出, 这里拼回用户原文形态.
+        let gas_line_full = {
+            let mut s = String::new();
+            if let Some(pfx) = prefix {
+                // 0xF0=lock, 0xF3=repz/repe/rep, 0xF2=repnz
+                let name = match pfx {
+                    0xF0 => "lock ",
+                    0xF3 => "rep ",
+                    0xF2 => "repnz ",
+                    _ => "",
+                };
+                s.push_str(name);
+            }
+            // inline_seg_prefix 是内存操作数里的 %fs:/%gs: 等, 不直接拼回行首.
+            s.push_str(mnemonic);
+            if !operands_str.is_empty() {
+                // 用空格而不是 tab: dcc 其它 raw_with_gas 发射点 (instructions.rs / mem/*.rs)
+                // 统一用空格分隔助记符与操作数, 集成测试也按 "call leaf" / "mov ..., %rax"
+                // 的空格形态做 starts_with 判据. tab 会让测试 starts_with("call ") 落空.
+                s.push(' ');
+                s.push_str(operands_str);
+            }
+            s
         };
         // 前缀之后无指令: 如单独一行的 "repe" (前缀已发射, 无指令需要编码)
         if mnemonic.is_empty() {
@@ -3138,12 +3767,16 @@ impl Codegen {
             .map(|s| Self::parse_asm_operand_str(s))
             .collect();
         if let Some(pfx) = prefix {
-            self.emit(&[pfx]);
+            self.emit_insn(&Insn::raw(&[pfx]));
         }
         if let Some(seg_pfx) = inline_seg_prefix {
-            self.emit(&[seg_pfx]);
+            self.emit_insn(&Insn::raw(&[seg_pfx]));
         }
-        self.emit_asm_instr(mnemonic, &ops);
+        self.emit_asm_instr(mnemonic, &ops, &gas_line_full);
+        // 本后端编不出这一行: 把**原始行文本**记为透传, 交 GAS 接手。
+        if std::mem::take(&mut self.asm_line_rejected) {
+            self.asm_reject(&line);
+        }
         // 记录逐指令调试信息 (用于 DWARF .debug_line per-instruction 条目)
         if self.debug_level > 0 && debug_src_line > 0 {
             let pc_end = self.code.len() as u64;
@@ -3502,6 +4135,15 @@ impl Codegen {
                         name.split('_').nth(3).unwrap_or("0").to_string(),
                         name.to_string(),
                     );
+                    // 非执行 pushsection: 数字 label 位置在自定义节数据内, 显式登记
+                    // 供 symtab 构建阶段编码为 STT_SECTION + offset 本地符号.
+                    let is_exec =
+                        self.extra_sections[sec_idx].flags & shared_elf::SHF_EXECINSTR != 0;
+                    if !is_exec {
+                        let sec_off = self.extra_sections[sec_idx].data.len() as u64;
+                        self.pushsection_label_offsets
+                            .insert(name.to_string(), (sec_idx, sec_off));
+                    }
                 }
                 self.emit_pushsection_data(trimmed, sec_idx, &locals, i, &numeric_label_map);
                 continue;
@@ -3571,7 +4213,7 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_unsupported_asm_operands(&mut self, context: &str) {
-        self.asm_warn(&format!("unsupported {context} operand pattern"));
+        self.asm_reject(&format!("unsupported {context} operand pattern"));
     }
     pub(crate) fn finish_empty_asm_function(&mut self, name: &str, start: u64) {
         if self.pos() != start || !self.asm_symbol_is_function(name) {

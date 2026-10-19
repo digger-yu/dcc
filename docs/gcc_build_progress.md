@@ -4703,3 +4703,108 @@ TU, `a block-scope definition (class 'U') reached statement building … (使用
 * `gentarget-def` 的首错 `invalid use of incomplete type
   '__dcc_template_hash_table_insn_hasher_n0_xcallocator_xcallocator'` 里实参重复了一次
   (`xcallocator, xcallocator`) —— 那是**实参身份**那族 (#60/#70 同族), 与本站无关, 另案。
+
+## M1: `origin/main` 合并（366 上游提交 × 99 本线提交，37 只冲突文件手工融合）
+
+本站不是一条功能，是**一次合并的取证**。全部数字取自本机（宿主 GCC/G++ 15.3.0、binutils 2.46、
+target x86_64-unknown-linux-gnu），口径与 `make test-all` 一致。
+
+### 丢护栏的两处，以及它为什么必然演成回归
+
+* `src/semantics.rs` 的 `lvalue_address` Index 臂：本线的 `value_address(resolver, arr)` 被上游
+  新加的「算子白名单 + `!matches!(base, PointerValue)`」守卫顶掉。`(gpp[0])[i]` 的内层交回
+  `PointerValue{…}`（那就是 `gp` 的地址），守卫于是抑制外层那一跳 ⇒ 偏移落在「存放指针的槽」上。
+  **同一次解析还把本线 9 条 `semantics::tests::d80_*` 单测整模块删掉了** —— 回归能演起来的前提
+  就是这 9 条不在。现已全部恢复；`d80_member_arrow_first_field_needs_load` 按新契约改名为
+  `d80_member_arrow_field_descriptor_is_already_a_value` 并翻断言（arrow/dot 两臂已在语义层把指针
+  字段包成值形态，`Expr::Member` 由此成为 `needs_load_for_value` 唯一的算子例外），理由写在该测试注释里。
+* `src/cpp/lower_ir.rs::lower_mem_lvalue_compound_assign`：E1 的内存读排在 E2 之前，违反
+  [expr.ass]/1。本线看不出来是因为 HEAD 的 `src/ssa.rs:2989` 内联器会把单次使用的临时量搬到使用点；
+  上游新的 `src/ssa/inline_temps.rs::inline_window_safe`（拒绝跨窗口内存写内联）把旧错暴露成
+  `d91_compound_assign_lvalue_once` 的 `f_chained`（g++ 210 / dcc 205）。三个臂统一先 `lower_value(rhs)`。
+
+### 两处「合并前就错，只是没人看见」
+
+* `= default` 的析构从来没有一份定义：Dtor 臂把 `body.is_decl` 原样交给 `build_function`，那里只登记
+  符号、不进 HIR 函数表，可 vtable 的 D1 槽与含需析构成员/基类的销毁调用照发。合并前 vtable 那一格是
+  0（`*ABS*`），链接得过去；本合并把它填成真的 `<class>_dtor_complete`，旧墙当场可见
+  （`type_trait_has_trivial_destructor` 链接期 undefined）。按 [dcl.fct.def.default]/1 兑现成空体，
+  成员/基类销毁交给 `lower_ir.rs::lower_dtor_epilogue` 按 `dtor_order` 补；`member_body_exists` 防
+  complete-class context 多遍登记时发两份（先漏 undefined、修完漏 `multiple definition of
+  'Defaulted_dtor_complete'`，两头都实测过）。`dtor_written` 仍按**源码形态**判档，否则第二遍把
+  `~C () = default;` 升成 UserProvided、`__has_trivial_destructor` 就答错。
+* 动态栈对齐路径用 caller-saved `%r10` 跨 `call` 存对齐前的 rsp —— 纯上游缺陷，被 align-32 向量变参
+  程序（`va_arg_align32_vector_memory`）直接 SIGSEGV 出来。改为落一帧槽再取回。
+
+### 三处本地门禁的定性（都不在任何 CI workflow 里，只有本机 `make test-all` 覆盖）
+
+* **disasm-cov**：`# UNKNOWN` 从 0 涨到 162，全部是 cpuid `0f a2`（144）+ xgetbv `0f 01 d0`（18），
+  集中在 9 只 builtin_cpu / target_clones 夹具；x87/SSE/shift/string/REX 各族残留 0。 ⇒ 上游 ifunc
+  解析器新发两形、`render_one.rs::decode_two_byte` 没跟上 = **合并引入**，按 objdump 拼写补臂后回到 0，
+  **CEILING 保持 0**（抬上限就是把门禁洗掉）。Makefile 原注释「实测 0 / 分母 278270」在任一棵树上都复现
+  不出来，已按本机实测改为 390229（-O0 190745 + -O2 199484）。
+* **disasm-cov 的条数探测器**（`SKEW_ASSERT=0`，未进断言）仍报 374 个函数 `-S`/objdump 条数不一致，
+  两类根因都在文本渲染层而不在产物字节：① `insn.rs` 的 `raw_bytes` 记录 `mnemonic:None` ⇒
+  `opcode.rs` 打成 `/* raw */`，而 `elf/output.rs` 给每条 raw 单独一行 ⇒ 一条指令数成 ≥2 行
+  （长双/复数/SSE 的 raw 发射一族）；② `insn.rs` 的 `seg_prefix` 把段前缀当独立 Insn，助记词字面是
+  `%gs:` ⇒ `-S` 里出现孤立 `%gs:` 行，GAS 直接拒（"junk … `%`"），该族的 `-S` 往返与操作数次序核对
+  全是盲的。18 条「少」的正好是 `__dcc_cpu_indicator_init`（9×2），差值 −9 就是 `# UNKNOWN` 被当注释行
+  打印、两个计数器都跳过它 ⇒ 同一处缺陷的另一个读数。
+* **golden-cross**：6 校验 3 失败，三条全在 `arm-linux-gnueabi`（mips 三条全对）。环境不是原因
+  （arm 交叉 binutils 齐全；mips 工具链根本不在本机却全绿；dcc 自己写 ELF，PATH 去掉 `/usr/bin` 哈希不变）；
+  产物漂移也不是（合并前参考二进制同样产出这三个「当前」哈希，抽 38 只 arm 夹具逐字节相同，哈希对
+  `-O0/-O1`/`-mcpu`/`-mfloat-abi`/`-marm|-mthumb`/路径都不敏感）。真正的解释是 `tests/arm_mips_golden/`
+  这 6 枚基线**本次合并才带进来**（无 git 历史、全 git=A），锁的是既不是本线也不是合并后这棵树的第三次
+  构建状态；而合并前那版脚本走的是空跑（三只夹具路径根本不存在 ⇒ 3 次 "Skipping"、Total 6/Passed 0/Failed 6），
+  这三条从未被真正断言过。**处置：不改基线、不抬判据** —— `verify` 模式的存在目的就是不许悄悄重写基线。
+
+### 仍开（有主的工作包，不挂在这一次合并上）
+
+* 纯 sema 路线缺「成员访问使用点上的隐式实例化引擎」：同族两条 —— lib 的
+  `cpp::sema::tests::member_access_on_reference_param_drives_instantiation`（合并前即红，见上文
+  22:56 块）与夹具 `d199_member_access_use_point_via_alias_ref`（g++ `via_ref=7` / dcc `2`，静默错值比
+  硬错危险，对象带着错答案出厂）。
+* `-S` 文本渲染层的两条（raw 占位行、孤立段前缀行）—— 补完才谈得上把条数探测器接进断言。
+* arm golden 基线的重建：要么按上游那次的构建状态重钉，要么承认本线 arm 后端的现产物并显式重生成基线
+  （两者都必须是一次**署名**的动作，不能由 `verify` 自己顺手改写）。
+* 本机跑不了的三档：`kernel-full-build`（无 `/root/linux-7.1`）、`torture`（tarball 在
+  `/root/gcc-15.3.0.tar.gz`）、`gcc-dg`（本机有 `/root/gcc-15.3.0/gcc/testsuite/gcc.dg`，`DG_DIR` 支持
+  平铺布局）—— 目前只由各自 workflow 覆盖。
+
+### M1 附：一次「合并有没有把本线的测试吃掉」的全量点名
+
+判据不是文件级 diff（本线 9 条 `d80_*` 就是死在文件级看不出来的那种），而是**测试函数名的集合差**：
+
+```
+git grep -h -A3 '^\s*#\[test\]' HEAD       -- '*.rs' | grep -oE 'fn [A-Za-z0-9_]+' | sort -u   # 3413 个名字
+git grep -h -A3 '^\s*#\[test\]'           -- '*.rs' | grep -oE 'fn [A-Za-z0-9_]+' | sort -u   # 4144 个名字
+comm -23 两者                                                                            # 44 个名字消失
+```
+
+44 个消失名字分四类（逐名查过宿主文件的三方存在性：HEAD / MERGE_HEAD / 工作树）：
+
+* **随宿主文件一起被上游删掉，且被测代码本身也退役了** —— `src/codegen/data/{test,byte_emitter,
+  instruction_loader,encoding_selector,mod}.rs`、`src/codegen/asm_event.rs`、`src/codegen/shared/asm.rs`、
+  `template-backend/registers/template.rs`、`scripts/codegen-gen/src/{parser,validator}.rs`（TOML 指令规格
+  那套数据驱动机器整个被上游换成类型化 Insn/NoArgOp；对它 16 条 `test_*` 没有可迁的新入口）。
+* **改名搬家，coverage 没丢** —— `mini_asm.rs` 的 6 条 `test_encode_asm_lines_*` / `test_parse_instruction`
+  现在在 `src/codegen/shared/asm_source.rs`；`fap_marks_hot_and_noreturn` 在 `src/ssa/passes.rs`；
+  `seg_qualifier_compiles_and_runs` → `seg_qualifier_parses_all_positions_and_emits_segment_prefixes`
+  （c_lang.rs，且断言变强）；`va_arg_xfail_vla_agg_via_va_arg_still_diverges_from_gcc` 同文件改名仍在；
+  regalloc 三条由 `src/ssa/regalloc.rs` 的 `parameter_is_not_bound` / `spill_homes_are_delivered_to_the_ast`
+  / `nothing_bindable_yields_empty_plan` 等 8 条新名接管。
+* **本线亲手恢复的那组** —— `src/semantics.rs` 的 9 条 `d80_*`（本次解析整模块删掉，已按新契约逐条
+  落回并跑绿；`d80_member_arrow_first_field_needs_load` 因 arrow/dot 臂改在语义层包值而翻断言）。
+* **真丢了，且本合并没补回来（= 下面这条工作包）** —— 9 条：
+  `d88_fold_cond_prefix_keeps_prefix_order_and_condition_value`、
+  `d88_fold_cond_prefix_without_prefix_is_the_condition_verbatim`、
+  `d126_store_pointee_ty_keeps_aggregate_drops_array_and_void`、
+  `rebuild_unary_inst_keeps_float_result_type`、`unary_neg_on_floats_keeps_operand_type`、
+  `unary_logical_not_and_bitnot_on_floats_stay_int`、
+  `underscore_named_user_local_keeps_store_at_definition_point`、
+  `alias_classify_identity_and_disjoint`、`strict_vmlinux_regress_requires_debug_tools`。
+  前八条的宿主是 `src/ssa.rs` / `src/ssa_passes.rs` / `src/codegen/disasm.rs`（本线的大文件，上游拆成
+  `src/ssa/*.rs` 后整体删除），**被测功能在新模块里都还在**（`store_pointee_ty` 见
+  `src/ssa/build.rs`、`src/ssa/expr_rebuild.rs`），丢的只是单元级读数；`strict_vmlinux_regress_requires_debug_tools`
+  的宿主 `tests/integration/c_kernel.rs` 两边都在，但这条防「内核回归在无 tools 时假绿」的守卫确实没了。
+  重挂这 9 条要按新模块 API 逐条重写，不在 M1 内做（否则合并提交会拖着一次 SSA 测试重建）。

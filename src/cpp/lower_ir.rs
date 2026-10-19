@@ -2579,7 +2579,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     /// 静态存储对象上的自增/自减: `AddrOf → Load → Bin → Store`。
     ///
     /// 与 `lower_incdec_local` 的 volatile 分支同构, 但必须走全局符号:
-    /// 静态存储的旧值不在本函数的 SSA 里 (也不应在 —— 它要能跳调用/跳函数
+    /// 静态存储的旧值不在本函数的 SSA 里 (也不应在 —— 它要能跨调用/跨函数
     /// 保持), 旧实现只查 `self.locals` 于是直接 `local variable not found`.
     fn lower_incdec_static_storage(
         &mut self,
@@ -3915,7 +3915,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     span: dummy_span(),
                 };
                 self.push_inst(inst);
-                Ok(Operand::Void)
+                Ok(Operand::Int(0))
             },
             HirExprKind::FieldAccess { object, field } => {
                 self.lower_field_store(*object, *field, rhs)
@@ -4154,10 +4154,17 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ///
     /// 这里把地址材料只求一次, Load→Bin→Store 共用它。
     ///
-    /// **定序保持不动**: 仍是先读 E1 的值、再降 E2 (与旧分解同序)。C++17
-    /// [expr.ass]/1 要求 E2 先于 E1, 但实测 g++ 自己也不一致: 标量左侧
-    /// `gsc += gsink()` 按 E2 先 (95), 元素左侧 `glob[0] += gsink()` 按 E1 先 (6)。
-    /// 翻转定序会把今天与 g++ 一致的元素形状改坏, 因此这一条留给 §0.3 D93。
+    /// **定序按 [expr.ass]/1: E2 先于 E1。** 三个臂都是「先降右侧, 再取左侧的地址
+    /// 材料与旧值」。这不是可选的优化, 而是标准明文 (§[expr.ass]/1: “The right
+    /// operand is sequenced before the left operand”), g++ 三个层次 (-O0/-O2、
+    /// C++17/C++20)、标量与元素左侧一致按此执行 (实测 `glob[0] += gsink()` 且
+    /// `gsink` 把 `glob[0]` 写成 90、返回 5 → g++ 95, 即旧值在 E2 之后才读)。
+    /// 本站曾按「元素左侧 g++ 也先读 E1」的旧读数把这条定序留在 E1 先 (§0.3 D93),
+    /// 那个读数不成立; 留在 E1 先在**链式**复合赋值上是可见错值 ——
+    /// `buf[i++] += buf[j++] += 5` 内层把 `buf[0]` 写成 105, 外层若先读到 100
+    /// 就得 205, g++ 与本夹具要求 210。
+    /// 地址材料 (`arr`/`idx`/字段基址) 跟着 E2 走: 它们同样是 E1 的一部分,
+    /// 按标准整体在 E2 之后; 只求一次的性质 (本形的正题) 不受影响。
     ///
     /// 返回值就是被写进去的值 ([expr.ass]/1)。旧分解在这里返回 `lower_assign` 的
     /// `Operand::Void`, 于是 `int v = (buf[0] += 5);` 拿到 0 (实测 gcc 105 vs dcc 0,
@@ -4174,6 +4181,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         })?;
         match mem {
             MemLvalue::Index { array, index } => {
+                // C++17 [expr.ass]/1: **E2 先于 E1 定序** —— 先降右侧, 再取左侧的
+                // 地址材料与旧值 (见函数注释)。
+                let rhs = self.lower_value(rhs_id)?;
                 // 基数与下标只求一次: 读 (`IndexLoad`) 与写 (`IndexStore`) 共用。
                 // 元素类型 = `a[i]` 这个左值自身的类型 (与 `lower_assign` 的 `Index`
                 // 臂同一真源), 它决定后端的元素步长与存宽。
@@ -4191,7 +4201,6 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     },
                     span: dummy_span(),
                 });
-                let rhs = self.lower_value(rhs_id)?;
                 let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(result.clone()),
@@ -4216,6 +4225,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 Ok(Operand::Var(result))
             },
             MemLvalue::Deref { ptr } => {
+                // C++17 [expr.ass]/1: E2 先于 E1 定序 (见函数注释)。
+                let rhs = self.lower_value(rhs_id)?;
                 // D79: 基数可以是「引用到指针」, 取值口径与读路径同一真源; 只求一次。
                 let addr = self.deref_base_pointer_value(ptr)?;
                 let ptr_expr = self.get_expr(ptr)?;
@@ -4230,7 +4241,6 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     },
                     span: dummy_span(),
                 });
-                let rhs = self.lower_value(rhs_id)?;
                 let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(result.clone()),
@@ -4260,6 +4270,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 那个 IndexLoad (SSA 单使用点被折叠回 `objs[1].v`) 才侥幸生效。
                 // 取 `&o.f` = 对象基址 + 字段偏移 (与 `lower_address_of` 同一真源),
                 // 读写都走标量 Load/Store, 基数天然只求一次。
+                // C++17 [expr.ass]/1: E2 先于 E1 定序 (见函数注释)。
+                let rhs = self.lower_value(rhs_id)?;
                 let ptr_ty = Type::Ptr(Box::new(QualType::new(val_ty.clone())));
                 let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
                 let is_volatile = self.obj_base_is_volatile(object);
@@ -4273,7 +4285,6 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     },
                     span: dummy_span(),
                 });
-                let rhs = self.lower_value(rhs_id)?;
                 let result = self.fresh_syn("mem_cmpd_result", val_ty.clone());
                 self.push_inst(Inst {
                     dest: Some(result.clone()),
@@ -5143,7 +5154,18 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(Operand::Void)
     }
 
-    /// 降级成员访问的基对象: 返回 `(obj operand, 结构体类型, obj 是否为箭头基址)`.
+    /// 箭头成员访问的 `obj_ty` 携带的是**基址操作数自身的类型**（指向该类的指针），
+    /// 不是它指向的类类型 —— 与 C 侧 `src/ssa/build.rs` 交回的 `Ptr(元素类型)` 同一
+    /// 约定（见 `src/ssa/ir.rs` 里 `obj_ty` 的定义与「保留 obj 的指针类型」那条
+    /// `is_arrow` 说明）。SSA→AST 重建会把 `obj_ty` 写回基址 `Ident`/`Deref` 的类型，
+    /// 语义层 (`src/semantics.rs` 的箭头臂) 正是凭「基址类型是指针」判定这里要
+    /// **load 出指针值**；标成类类型就退化成「取存放指针的那个槽的地址」，
+    /// `p->v[i]` 的读写全部落在指针变量自己的帧位上（实测读到栈地址的字节）。
+    fn arrow_member_obj_ty(pointee: Type) -> Type {
+        Type::Ptr(Box::new(QualType::new(pointee)))
+    }
+
+    /// 降级成员访问的基对象: 返回 `(obj operand, 基址操作数的类型, obj 是否为箭头基址)`.
     ///
     /// 关键: C++ 的 `p->m` 在 sema 里被合成为 `Member(UnaryOp{Deref, p}, m)`,
     /// 于是对象表达式的类型已经是 pointee class 而不是指针, 仅靠
@@ -5185,7 +5207,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             if matches!(pointee.as_ref(), CxxType::Class(_)) {
                 let pointee_ty = self.lowerer.lower_type(pointee)?;
                 let ptr = self.deref_base_pointer_value(inner_id)?;
-                return Ok((ptr, pointee_ty, true));
+                return Ok((ptr, Self::arrow_member_obj_ty(pointee_ty), true));
             }
         }
         // 解引用的不是 class 指针 (例如引用类型的隐式解引用): 保持原行为
@@ -5194,8 +5216,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     }
 
     /// 成员访问的对象若是 class 指针 (如 this), MemberLoad 的 obj
-    /// 保留指针地址, 但 obj_ty 必须是指向的类类型; 对象为类值时原样返回.
-    /// 返回 `(obj operand, 结构体类型, obj 是否为箭头基址)`.
+    /// 保留指针地址, obj_ty 也带上这个指针类型; 对象为类值时原样返回.
+    /// 返回 `(obj operand, 基址操作数的类型, obj 是否为箭头基址)`.
     fn deref_object_for_member(
         &mut self,
         object_id: HirExprId,
@@ -5205,7 +5227,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         match &obj_expr.ty {
             CxxType::Pointer { to: inner, .. } if matches!(inner.as_ref(), CxxType::Class(_)) => {
                 let pointee_ty = self.lowerer.lower_type(inner)?;
-                Ok((object, pointee_ty, true))
+                Ok((object, Self::arrow_member_obj_ty(pointee_ty), true))
             },
             // 具名引用变量 (`P& r = ...; r.x`): 引用在 ABI 层的表示就是所指对象的
             // 地址, 所以成员访问必须走 `r->x` 形态。归到下面的 `_` 分支会把
@@ -5216,7 +5238,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 if matches!(inner.as_ref(), CxxType::Class(_)) =>
             {
                 let pointee_ty = self.lowerer.lower_type(inner)?;
-                Ok((object, pointee_ty, true))
+                Ok((object, Self::arrow_member_obj_ty(pointee_ty), true))
             },
             _ => {
                 let obj_ty = self.lowerer.lower_type(&obj_expr.ty)?;
@@ -7170,7 +7192,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 链就是 [end_catch 清理, 外层 handler]。
             self.eh_call_runtime(CxxRuntimeSymbol::Rethrow, vec![]);
             self.set_term(Terminator::Unreachable);
-            return Ok(Operand::Void);
+            return Ok(Operand::Int(0));
         };
 
         // 1. 异常缓冲区 (堆上, 由 `__cxa_end_catch`/`__cxa_free_exception` 释放)
@@ -7761,6 +7783,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         };
         let span = dummy_span();
         Ok(Some(crate::ast::VarDecl {
+            home: None,
             ty: arr_ty.clone(),
             name: crate::ast::Ident {
                 name: name.to_string(),
@@ -9796,7 +9819,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 };
                 let is_volatile = fn_sym.ty.is_volatile();
                 drop(fn_sym);
-                let obj_ty = self.lowerer.lower_type(&CxxType::Class(owner_class))?;
+                let obj_ty = Self::arrow_member_obj_ty(
+                    self.lowerer.lower_type(&CxxType::Class(owner_class))?,
+                );
                 let field_ty = self.lowerer.lower_type(&member_ty)?;
                 let inst = Inst {
                     dest: None,

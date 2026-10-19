@@ -7,6 +7,8 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
+use crate::codegen::x86_64::opcode::X86_64Opcode;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -17,108 +19,225 @@ use crate::semantics::{self, *};
 use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+/// 序言后 `%r13` 与 DWARF **CFA** 的关系：CFI 定的是 `CFA = rsp + 本值`，而 `push r13`
+/// 后 `r13` 就是当时的 rsp，所以 **r13 = CFA - 本值**（无 frame_pointer 16，有则 24）。
+///
+/// 为什么抽成一个函数：CFI 与 DWARF 的 `DW_OP_fbreg` 算的是同一个数。两处各写一份
+/// `if frame_pointer {24} else {16}` 的话，改序言就只修一侧 —— 那调试器拿到的偏移会
+/// 整体上跳 8 字节，而从产物上看不出来（与 §7.15 那族「同一事实多套判据」同形状）。
+pub(crate) fn cfa_frame_offset(frame_pointer: bool) -> u64 {
+    if frame_pointer {
+        24
+    } else {
+        16
+    }
+}
+
 impl Codegen {
+    /// P9 方案 C: 通用「遍历字节区间 → 按 pc 输出 GAS 行」辅助函数.
+    ///
+    /// 与老路径 `disassemble_range` 的差别:
+    /// - 按 pc 顺序逐条调用 `disassemble_one_at` (解码单条指令);
+    /// - 在每条指令**之前**插入该 pc 处的 labels / directives (与老 disassemble_range
+    ///   的循环语义完全一致);
+    /// - 失败/越界走 `.byte` 兜底 (与老路径一致, 避免静默跳过).
+    ///
+    /// `bytes` / `base_offset` 与 `disassemble_range` 同语义: `bytes` 是本段的**切片**,
+    /// `base_offset` 是它在 self.code 里的起点 (labels/calls/data 表的键用的是
+    /// 全 self.code 的绝对偏移). 所以函数内部计算 `off = base_offset + pos as u64`.
+    ///
+    /// 拆分出这个 helper 的原因: output.rs / ifunc.rs / 未来 v2 渲染器都需要同一
+    /// 段逻辑. 集中在一处修改, 别处只传切片.
+    pub(crate) fn render_byte_range(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        base_offset: u64,
+        labels: &BTreeMap<u64, Vec<&str>>,
+        directives: &BTreeMap<u64, Vec<&str>>,
+        calls: &HashMap<u64, String>,
+        data: &HashMap<u64, String>,
+    ) -> String {
+        use crate::codegen::x86_64::render_one::disassemble_one_at;
+        let mut out = String::new();
+        let mut pos = start;
+        while pos < end && pos < bytes.len() {
+            let off = base_offset + pos as u64;
+            if let Some(names) = labels.get(&off) {
+                for n in names {
+                    out.push_str(n);
+                    out.push_str(":\n");
+                }
+            }
+            if let Some(lines) = directives.get(&off) {
+                for line in lines {
+                    out.push('\t');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            match disassemble_one_at(bytes, pos, base_offset, calls, data, labels) {
+                Some((len, text)) if len > 0 => {
+                    out.push('\t');
+                    out.push_str(&text);
+                    out.push('\n');
+                    pos += len;
+                },
+                _ => {
+                    // `.byte` 兜底 —— 与老 disassemble_range 同语义.
+                    let mut byte_strs: Vec<String> = Vec::new();
+                    let mut p = pos;
+                    let end_pos = (pos + 1).min(bytes.len());
+                    while p < end_pos {
+                        byte_strs.push(format!("0x{:02x}", bytes[p]));
+                        p += 1;
+                    }
+                    out.push('\t');
+                    out.push_str(".byte ");
+                    out.push_str(&byte_strs.join(", "));
+                    out.push('\n');
+                    pos += 1;
+                },
+            }
+        }
+        out
+    }
+
     pub fn build_asm_output(&self, prog: &Program) -> String {
-        use crate::codegen::asm_event::{AsmEvent, AsmFormatter};
-        use crate::codegen::disasm;
+        use crate::codegen::x86_64::render_one as tables;
 
         let mut out = String::new();
         out.push_str(&format!("\t.file \"{}\"\n", self.source_name));
 
-        // --- Phase 9: Event-based formatter as default path ---
-        if self.emit_asm_text && !self.asm_events.is_empty() {
-            // Use structured event log (primary path)
-            let labels = disasm::label_map(self.labels.iter().map(|(n, o)| (o, n.as_str())));
-            let directives =
-                disasm::directive_map(self.asm_directives_at.iter().map(|(o, l)| (o, l.as_str())));
-            let calls_map = self.disasm_calls.clone();
-            let data_map = self.disasm_data.clone();
-
-            // Build symbol addresses for label references
-            let mut symbol_addrs = std::collections::HashMap::new();
-            for (name, addr) in &self.labels {
-                symbol_addrs.insert(name.clone(), *addr);
-            }
-
-            let mut formatter = AsmFormatter::new().with_symbol_addr(".text".to_string(), 0);
-            for (name, addr) in &self.labels {
-                formatter = formatter.with_symbol_addr(name.clone(), *addr);
-            }
-
-            // Filter events for text section and format
-            let text_events: Vec<&AsmEvent> = self
-                .asm_events
-                .iter()
-                .filter(|e| {
-                    matches!(
-                        e,
-                        AsmEvent::Inst(_) | AsmEvent::Label { .. } | AsmEvent::Directive { .. }
-                    )
-                })
-                .collect();
-
-            if !text_events.is_empty() {
-                out.push_str("\t.text\n");
-                out.push_str(&formatter.format_events(&text_events));
-            }
-
-            // Output rodata as raw bytes (simplified)
-            if !self.rodata.is_empty() {
-                out.push_str("\t.section .rodata\n");
-                for chunk in self.rodata.chunks(8) {
-                    let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{:02x}", b)).collect();
-                    out.push_str(&format!("\t.byte {}\n", bytes.join(", ")));
-                }
-            }
-
-            // Fallback: emit function-level output using old disassembler if needed
-            // For complete implementation, we'd migrate all functions to event logging
-            // Here we keep existing behavior as transitional baseline
-            let mut funcs = Vec::new();
-            Self::collect_all_funcs(prog, &mut funcs);
-            funcs.sort_by_key(|name| self.labels.get(name).copied().unwrap_or(u64::MAX));
-
-            for name in &funcs {
-                if let Some(layout) = self.func_asm_layout.get(name) {
-                    let is_static = prog
-                        .decls
-                        .iter()
-                        .any(|d| matches!(d, Decl::Func(f) if f.name.name == *name && f.is_static));
-                    if !is_static {
-                        out.push_str(&format!("\t.globl {name}\n"));
-                        out.push_str(&format!("\t.type {}, @function\n", name));
-                        if self.emit_cfi {
-                            out.push_str("\t.cfi_startproc\n");
-                        }
-                        out.push_str(&disasm::disassemble_range(
-                            &layout.bytes,
-                            0,
-                            layout.bytes.len(),
-                            layout.text_start,
-                            &labels,
-                            &directives,
-                            &calls_map,
-                            &data_map,
-                        ));
-                        if self.emit_cfi {
-                            out.push_str("\t.cfi_endproc\n");
-                        }
-                        out.push_str(&format!("\t.size {}, .-{}\n", name, name));
-                    }
-                }
-            }
-            return out;
-        }
-
-        // --- Legacy disassembly-only path (fallback/transition) ---
-        // Keep existing implementation for non-event mode
+        // --- Disassembly-only rendering path (legacy fallback for -S) ---
         use std::collections::BTreeMap;
-        let labels = disasm::label_map(self.labels.iter().map(|(n, o)| (o, n.as_str())));
+        let labels = tables::label_map(self.labels.iter().map(|(n, o)| (o, n.as_str())));
         let directives =
-            disasm::directive_map(self.asm_directives_at.iter().map(|(o, l)| (o, l.as_str())));
+            tables::directive_map(self.asm_directives_at.iter().map(|(o, l)| (o, l.as_str())));
+
+        // P9 方案 C 真闭环: gas_text_map 不再来自预反推. 直接由 insn_records 携带.
+        // 主循环用 gas_text_by_pc = 来自 insn_records 的 gas_text, 长度也从 record 推.
+        let mut gas_text_map: std::collections::HashMap<u64, String> =
+            std::collections::HashMap::new();
+        let mut gas_len_map: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for (pc, insn) in &self.insn_records {
+            if let Some(g) = &insn.gas_text {
+                // 长度: 类型化变体的字节由 op.encode() 现场算 (insn.bytes 为空);
+                // Raw 变体的字节也由 encode() 返回 (Raw::bytes 存 op 内).
+                let len = insn.encode_bytes().map(|b| b.len()).unwrap_or(0);
+                gas_text_map.insert(*pc, g.clone());
+                gas_len_map.insert(*pc, len.max(1));
+            }
+        }
+        // P11: 内联汇编块 (asm_insn_log) 独立于 insn_records.
+        // emit_asm_instr 在发射时用 raw_with_gas 存了用户原文, 但**没有**
+        // emit_insn, 所以没有进 insn_records. 必须在此单独补进 gas_text_map,
+        // 否则 -S 渲染这些位置时走到 disasm 反推 (输出 "/* raw */" 或不对应原文).
+        //
+        // 更微妙的是: emit_asm_mov 内部对一条 mov 用了多次 emit_insn (opcode / modrm /
+        // disp 各一次), 每次都单独 push 一条 (pc, Insn::raw) 到 insn_records.
+        // 所以 asm_insn_log 里那条 (pc_start, rec) 覆盖了 insn_records 里连续 N 条
+        // 单字节记录的**范围**. 我们把 asm_insn_log 反推成 [pc_start, pc_end) 区间,
+        // 区间内的 insn_records 全部用用户原文覆盖.
+        if std::env::var_os("DCC_DEBUG_GAS_FILL").is_some() {
+            eprintln!("[GAS-FILL] asm_insn_log entries: {}", self.asm_insn_log.len());
+        }
+        // 先收集 P11 覆盖的所有 [pc_start, pc_end) 区间, 后续 P10 要跳过这些 pc,
+        // 否则 P10 会把 insn_records 里 opcode 切片的 "/* raw */" 重新覆写掉正确的 gas_text.
+        let mut p11_ranges: Vec<(u64, u64)> = Vec::new();
+        for i in 0..self.asm_insn_log.len() {
+            let (pc, insn) = &self.asm_insn_log[i];
+            let Some(g) = &insn.gas_text else { continue };
+            if std::env::var_os("DCC_DEBUG_GAS_FILL").is_some() {
+                eprintln!("[GAS-FILL] log[{i}] pc={pc} gas={g:?}");
+            }
+            // 计算本条 asm 指令覆盖的字节区间 [pc, pc_end).
+            // bytes 即 Raw::bytes, 是本次 emit_asm_instr 发射的整段.
+            let Some(self_bytes) = insn.encode_bytes() else {
+                continue;
+            };
+            let pc_end = pc + self_bytes.len() as u64;
+            // 区间起点直接登记.
+            gas_text_map.insert(*pc, g.clone());
+            gas_len_map.insert(*pc, self_bytes.len());
+            // 区间内的其它 pc (opcode/modrm/disp 被 emit_insn 切成的单字节 record)
+            // 全部标记为 "已被父指令覆盖", 避免渲染主循环对它们单独 disasm 出
+            //  "/* raw */". 具体做法: 在 [pc+1, pc_end) 每个 pc 写一条 "" 文本,
+            // 渲染主循环遇到 "" 时跳过 (见主循环代码).
+            for p in (*pc + 1)..pc_end {
+                gas_text_map.entry(p).or_insert_with(|| String::new());
+                gas_len_map.entry(p).or_insert(1);
+            }
+            p11_ranges.push((*pc, pc_end));
+        }
+        let in_p11_range = |pc: u64| p11_ranges.iter().any(|(s, e)| pc >= *s && pc < *e);
+        // P10 闭环: 对所有「insn_records 里存在但没有 gas_text」的记录, 在渲染前
+        // 一次性补 gas_text. 两级 fallback:
+        //   1) 类型化变体 (Lea/AluRm/MovExt/...) → 直接调 op.render() 现场生成
+        //      (G6 已证明 render 无损).
+        //   2) Raw 变体 (发射点未带 mnemonic) → 走 disassemble_one_at 反推字节.
+        //
+        // 目的: 让渲染主循环 100% 走 gas_text_by_pc 命中路径, 逐步下线 disasm.
+        for (pc, insn) in &self.insn_records {
+            if insn.gas_text.is_some() {
+                continue;
+            }
+            // P11 已用 asm_insn_log 覆盖了 [pc_start, pc_end) 区间. insn_records 里
+            // 那些被切成 opcode/modrm/disp 的单字节 Raw 记录不应该再被 P10 处理,
+            // 否则 "/* raw */" 会把用户原文覆写掉.
+            if in_p11_range(*pc) {
+                continue;
+            }
+            let bytes = match insn.encode_bytes() {
+                Some(b) => b,
+                None => continue,
+            };
+            // 第一级: op.render() (类型化变体).
+            let render_text = insn.op.render();
+            if !render_text.is_empty() && render_text != "?" {
+                gas_text_map.insert(*pc, render_text.clone());
+                gas_len_map.insert(*pc, bytes.len().max(1));
+                continue;
+            }
+            // 第二级: disassemble_one_at 反推 (Raw 兜底).
+            if *pc as usize + bytes.len() > self.code.len() {
+                continue;
+            }
+            // 注意: 这里 base_offset 必须用本函数的 text_start, 否则 disasm_calls /
+            // labels 用绝对地址, 而 disassemble_one_at 内部 `off = base + pos` 算出
+            // 的 off 与 disasm_calls 里存的键对不上 (差了函数 text_start 个字节).
+            // 在 build_asm_output 里没有统一 base; insn_records 的 pc 就是绝对地址,
+            // 所以这里传 base=0, pos=*pc as usize. 这样 off = *pc, 与 disasm_calls
+            // 里存的键 (at + 1, 也是绝对地址) 匹配.
+            match tables::disassemble_one_at(
+                &self.code,
+                *pc as usize,
+                0,
+                &self.disasm_calls,
+                &self.disasm_data,
+                &labels,
+            ) {
+                Some((len, text)) if len == bytes.len() => {
+                    gas_text_map.insert(*pc, text);
+                    gas_len_map.insert(*pc, bytes.len());
+                },
+                _ => {},
+            }
+        }
 
         let mut funcs = Vec::new();
         Self::collect_all_funcs(prog, &mut funcs);
+        // 嵌套函数的真源名字是 prescan 分配的唯一名 (如 `inner_parent.0`),
+        // 而 collect_all_funcs 只返回原始名 `inner` —— labels / func_asm_layout
+        // 都以唯一名为键, 不并入唯一名会导致嵌套函数体被静默跳过 (ELF 路径用
+        // nested_funcs.keys() 枚举, 不踩这个坑). 与 elf/symbols.rs:106 对齐.
+        for nested_name in self.nested_funcs.keys() {
+            if !funcs.iter().any(|n| n == nested_name) {
+                funcs.push(nested_name.clone());
+            }
+        }
         funcs.sort_by_key(|name| self.labels.get(name).copied().unwrap_or(u64::MAX));
 
         let mut sections: Vec<String> = vec![".text".to_string()];
@@ -158,7 +277,7 @@ impl Codegen {
                     .min()
                     .unwrap_or(self.code.len() as u64);
                 if first_text > 0 {
-                    out.push_str(&disasm::disassemble_range(
+                    out.push_str(&Self::render_byte_range(
                         &self.code,
                         0,
                         first_text as usize,
@@ -199,16 +318,169 @@ impl Codegen {
                 if self.emit_cfi {
                     out.push_str("\t.cfi_startproc\n");
                 }
-                out.push_str(&disasm::disassemble_range(
-                    &layout.bytes,
-                    0,
-                    layout.bytes.len(),
-                    layout.text_start,
-                    &labels,
-                    &directives,
-                    &self.disasm_calls,
-                    &self.disasm_data,
-                ));
+                // 透传区域: 这些行 dcc 编不出来, 因此**没有字节**、只有文本。
+                // 它们必须按记录时的 pc 插回渲染流 —— 否则 `-c` 降级成 `-S` 后
+                // 会静默丢掉整条内联汇编 (正是本方案要消灭的缺陷)。
+                let mut regions: Vec<(usize, &Vec<String>)> = self
+                    .asm_passthrough_regions
+                    .iter()
+                    .filter_map(|(pc, lines)| {
+                        let off = (*pc).checked_sub(layout.text_start)? as usize;
+                        (off <= layout.bytes.len()).then_some((off, lines))
+                    })
+                    .collect();
+                regions.sort_by_key(|(off, _)| *off);
+
+                // P9 方案 C 真闭环: 主循环改为「先按 insn_records 走」.
+                //
+                // 思路: insn_records 是发射时记录的 (pc, Insn) 完整清单, 每条 Insn
+                // 带 gas_text 与原始字节 (Raw::bytes). 渲染时:
+                //   1. 按 pc 顺序遍历本函数区间内的 insn_records;
+                //   2. 对每条记录, 若有 gas_text, 直接输出 (字节长度由 Raw::bytes 给,
+                //      与发射时一致; patch_callee_saves 只会在「未使用寄存器」时把 mov→nop,
+                //      那条 mov 的 gas_text 我们在 helper 里没填 (fallback), 会走 disasm
+                //      路径; 若填了 gas_text 而它恰好被 patch 成 nop, 我们需要
+                //      检查 code[p] 首字节是否 0x90 且整条被 nop 填充, 若是则改写为 nop).
+                //   3. 若没有 gas_text, 走 disassemble_one_at 拿 (len, text) —— 与老行为
+                //      完全一致.
+                //   4. insn_records 之间的 gap (对齐 nop/padding) 也走 disasm.
+                //
+                // G10 字节快照不受影响: 我们只改 -S 文本生成, 不改 self.code.
+                let base = layout.text_start;
+                let end_abs = base + layout.bytes.len() as u64;
+                // 先收集本函数区间内的 (pc, insn) 并按 pc 排序 (理论上已经有序, 但防御).
+                let mut recs: Vec<(u64, &Insn)> = self
+                    .insn_records
+                    .iter()
+                    .filter(|(pc, _)| *pc >= base && *pc < end_abs)
+                    .map(|(pc, insn)| (*pc, insn))
+                    .collect();
+                recs.sort_by_key(|(pc, _)| *pc);
+
+                // P9 方案 C 真闭环: gas_text_by_pc 来自 pre-built gas_text_map
+                // (渲染前一次性反推好). 关键: gas_text_map 的 key 是**整条指令的
+                // 起始 pc** (扫描 code 时逐指令前进得到), 不是单字节 record 的 pc.
+                // 所以 gas_text_by_pc 要**直接**从 gas_text_map 复制本函数区间内的条目,
+                // 不能按 insn_records 过滤 —— 否则只有 record 起点命中, 中段字节全部 fallback.
+                let func_start_abs = base;
+                let func_end_abs = base + layout.bytes.len() as u64;
+                let mut gas_text_by_pc: std::collections::HashMap<u64, &str> =
+                    std::collections::HashMap::new();
+                for (pc, g) in &gas_text_map {
+                    if *pc >= func_start_abs && *pc < func_end_abs {
+                        gas_text_by_pc.insert(*pc, g.as_str());
+                    }
+                }
+                // 合并 record 自带的 gas_text (若有).
+                for (pc, insn) in &recs {
+                    if let Some(g) = &insn.gas_text {
+                        gas_text_by_pc.entry(*pc).or_insert(g.as_str());
+                    }
+                }
+                use crate::codegen::x86_64::render_one::disassemble_one_at;
+                let disasm_one = |pos: usize, out: &mut String| -> usize {
+                    match disassemble_one_at(
+                        &layout.bytes,
+                        pos,
+                        base,
+                        &self.disasm_calls,
+                        &self.disasm_data,
+                        &labels,
+                    ) {
+                        Some((len, text)) if len > 0 => {
+                            out.push('\t');
+                            out.push_str(&text);
+                            out.push('\n');
+                            len
+                        },
+                        _ => {
+                            // .byte 兜底.
+                            let mut byte_strs: Vec<String> = Vec::new();
+                            for p in pos..(pos + 1).min(layout.bytes.len()) {
+                                byte_strs.push(format!("0x{:02x}", layout.bytes[p]));
+                            }
+                            out.push('\t');
+                            out.push_str(".byte ");
+                            out.push_str(&byte_strs.join(", "));
+                            out.push('\n');
+                            1
+                        },
+                    }
+                };
+
+                let dis = |from: usize, to: usize, out: &mut String| {
+                    let mut pos = from;
+                    while pos < to && pos < layout.bytes.len() {
+                        let off_abs = base + pos as u64;
+                        // 1) labels/directives 前置.
+                        if let Some(names) = labels.get(&off_abs) {
+                            for n in names {
+                                out.push_str(n);
+                                out.push_str(":\n");
+                            }
+                        }
+                        if let Some(lines) = directives.get(&off_abs) {
+                            for line in lines {
+                                out.push('\t');
+                                out.push_str(line);
+                                out.push('\n');
+                            }
+                        }
+                        // 2) 主路径: gas_text_by_pc 命中. 若被 patch_callee_saves 改成全 nop,
+                        //    则不能用 gas_text (语义已变). patch_callee_saves 把 3 字节 mov
+                        //    改成 4 个 0x90. 此时该指令的 gas_text 是原 mov 的文本, 不能用.
+                        //    判定: 若 gas_text 对应的 disasm 长度 (gas_len_map) 与 code 中
+                        //    实际的 nop 序列长度不一致, 说明被 patch 过. 简单做法: 直接用
+                        //    gas_text, 因为 disasm_one 已经把 nop 解码为 "nop", 我们这里
+                        //    也用 gas_text 对应的 "mov %rsp,%r13" 会失真. 所以跳过:
+                        //    首字节 0x90 且 gas_text 不是 "nop" 开头 → 跳过.
+                        let first_byte_is_nop = layout.bytes[pos] == 0x90;
+                        let gas_is_nop = gas_text_by_pc
+                            .get(&off_abs)
+                            .map(|g| g.starts_with("nop"))
+                            .unwrap_or(false);
+                        if let Some(g) = gas_text_by_pc.get(&off_abs) {
+                            // 若首字节是 nop 但 gas_text 不是 nop (说明被 patch 过), 跳过.
+                            // 若首字节是 nop 且 gas_text 也是 nop, 用 gas_text (虽然 disasm
+                            // 已经给出了正确文本, 但我们这里直接用 gas_text 也一样).
+                            let skip = first_byte_is_nop && !gas_is_nop;
+                            // P11: 空 gas_text 是 asm_insn_log 区间内的占位符
+                            // (opcode/modrm/disp 被切成的中间字节), 不输出用户原文,
+                            // 落到 fallback disasm_one 由反推结果接管 (通常就是 "nop" /
+                            // 续接字节), 长度由 disasm 自行解码.
+                            let empty = g.is_empty();
+                            if !skip && !empty {
+                                let len = gas_len_map.get(&off_abs).copied().unwrap_or(1).max(1);
+                                out.push('\t');
+                                out.push_str(g);
+                                out.push('\n');
+                                pos += len;
+                                continue;
+                            }
+                            // skip / empty: 落到下面的 disasm_one 路径, 由反推负责输出和 pos 前进.
+                        }
+                        // 3) fallback: 无 gas_text 或被 patch 成 nop, 走 disasm_one 输出.
+                        let mut fb_out = String::new();
+                        let len = disasm_one(pos, &mut fb_out);
+                        out.push_str(&fb_out);
+                        pos += len;
+                    }
+                };
+
+                let mut cursor = 0usize;
+                for (off, lines) in &regions {
+                    if *off > cursor {
+                        dis(cursor, *off, &mut out);
+                        cursor = *off;
+                    }
+                    for l in lines.iter() {
+                        out.push_str(&format!("\t{l}\n"));
+                    }
+                    // passthrough 不占字节, cursor 不动。
+                }
+                if cursor < layout.bytes.len() {
+                    dis(cursor, layout.bytes.len(), &mut out);
+                }
                 if self.emit_cfi {
                     out.push_str("\t.cfi_endproc\n");
                 }
@@ -235,19 +507,51 @@ impl Codegen {
             }
         }
 
-        // __attribute__((target_clones(...))): emit .set for variant aliases
+        // __attribute__((target_clones(...))): IFUNC 基名 = 它自己的 resolver
+        //
+        // 旧行为：给每个变体发一条 `.set <variant>, <base>`（因为它们本来就是基名的
+        // 别名）。新行为下变体各自有真实函数体（由上面的 `funcs` 循环渲染），基名反而
+        // **没有体** —— 它的值是 `ifunc::emit_resolver_body` 合成的 `<base>.resolver`。
+        // 与 `.o` 侧 `elf/rel_symbols.rs` 的 `ifunc_defs` 那一段同一个口径。
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
-                if !f.target_clones.is_empty() {
-                    for variant in &f.target_clones {
-                        let variant_name = format!("{}.{}", f.name.name, variant);
-                        out.push_str(&format!(
-                            "\t.globl {}\n\t.set {}, {}\n",
-                            variant_name, variant_name, f.name.name
-                        ));
-                    }
+                if f.target_clones.is_empty() || f.body.is_some() {
+                    continue;
                 }
+                let base = self.resolve_asm_label(&f.name.name).to_string();
+                let resolver = ifunc::resolver_sym(&base);
+                if !self.labels.contains_key(&resolver) {
+                    continue; // 合成没跑（报错提前终止），不发指向不存在符号的 .set
+                }
+                if !f.is_static {
+                    out.push_str(&format!("\t.globl {base}\n"));
+                } else if f.is_weak {
+                    out.push_str(&format!("\t.weak {base}\n"));
+                }
+                out.push_str(&format!("\t.set {base}, {resolver}\n"));
+                out.push_str(&format!("\t.type {base}, @gnu_indirect_function\n"));
             }
+        }
+
+        // `__attribute__((ifunc("r")))`：同形，值指向声明里那个 resolver。
+        for decl in &prog.decls {
+            let Decl::Func(f) = decl else { continue };
+            let Some(resolver) = f.ifunc_resolver.clone() else {
+                continue;
+            };
+            if f.body.is_some() || !f.target_clones.is_empty() {
+                continue; // 有体形状由上面的函数体循环负责；target_clones 已有自家用法
+            }
+            let base = self.resolve_asm_label(&f.name.name).to_string();
+            let r = self.resolve_asm_label(&resolver).to_string();
+            if !self.labels.contains_key(&r) {
+                continue; // 不指不存在符号（rel_symbols 那边已逐条报诊）
+            }
+            if !f.is_static {
+                out.push_str(&format!("\t.globl {base}\n"));
+            }
+            out.push_str(&format!("\t.set {base}, {r}\n"));
+            out.push_str(&format!("\t.type {base}, @gnu_indirect_function\n"));
         }
 
         // .rodata section: floating-point literals and string constants
@@ -258,6 +562,32 @@ impl Codegen {
                 let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{:02x}", b)).collect();
                 out.push_str(&format!("\t.byte {}\n", bytes.join(", ")));
             }
+        }
+
+        // 合成体（`__dcc_cpu_indicator_init` / `<f>.resolver`）：与上面事件路径同一个
+        // 口径。它们不在 `prog.decls` 里，`collect_all_funcs` 看不到；不渲染的话
+        // `-S` 出来的 `.set compute, compute.resolver` 会指向一个汇编器里不存在
+        // 的符号（实测：`as /tmp/tc.s` rc=0 但 `compute.resolver` 变成 UND）。
+        out.push_str(&self.render_ifunc_synth_asm());
+
+        // P9 方案 C 临时统计: DCC_GAS_STATS=1 时打印发射点 top 50 与全局 hit rate.
+        if std::env::var_os("DCC_GAS_STATS").is_some() {
+            let mut v: Vec<(&String, &usize)> = self.emit_insn_stats.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1));
+            eprintln!("=== EMIT-TOP {} entries ===", v.len());
+            for (k, n) in v.iter().take(50) {
+                eprintln!("  {n:5}  {k}");
+            }
+            let total: usize = self.emit_insn_gas_hits.values().sum();
+            let with_gas = self.emit_insn_gas_hits.get(&true).copied().unwrap_or(0);
+            eprintln!(
+                "=== EMIT-TOTAL total={total} has_gas={with_gas} ({:.1}%) ===",
+                if total > 0 {
+                    with_gas as f64 / total as f64 * 100.0
+                } else {
+                    0.0
+                }
+            );
         }
 
         out
@@ -279,7 +609,8 @@ impl Codegen {
         }
         let mut ops = Vec::new();
         // CFA = rsp + 16 (无 frame_pointer) / rsp + 24 (有 frame_pointer)
-        let cfa_off: u32 = if self.target.frame_pointer { 24 } else { 16 };
+        let cfa_off: u32 =
+            crate::codegen::x86_64::elf::output::cfa_frame_offset(self.target.frame_pointer) as u32;
         // DW_CFA_def_cfa (0x0c) uleb128(rsp=7) uleb128(offset)
         ops.push(0x0c);
         enc_uleb128(&mut ops, 7);
@@ -301,15 +632,21 @@ impl Codegen {
         // 获取当前函数地址 (lea rdi, [rip+0])
         // 实际地址需要回补到函数起始位置
         let lea_pos = self.pos();
-        self.emit(&[0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00]); // lea rdi, [rip+disp32]
-                                                                // LEA 是直接 RIP-relative 寻址, 用 PC32 重定位
+        self.emit_insn(&Insn::raw_bytes(&[0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00])); // lea rdi, [rip+disp32]
+                                                                                       // LEA 是直接 RIP-relative 寻址, 用 PC32 重定位
         self.pending_func_addr_rels
             .push((lea_pos + 3, self.current_func_name.clone(), true));
 
         // 获取调用者地址: 返回地址在 [r13+8]
         // (call 压入返回地址 → push r13 后 r13 指向 saved r13 →
         //  返回地址就在 r13+8, 无论中间 sub rsp 多少都不变)
-        self.emit(&[0x49, 0x8B, 0x75, 0x08]); // mov rsi, [r13+8]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            6,
+            13,
+            8,
+        )); // mov rsi, [r13+8]
 
         // call __cyg_profile_func_enter
         self.call_label("__cyg_profile_func_enter");
@@ -317,13 +654,19 @@ impl Codegen {
     pub(crate) fn emit_instrument_func_exit(&mut self) {
         // 获取当前函数地址 (lea rdi, [rip+0])
         let lea_pos = self.pos();
-        self.emit(&[0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00]); // lea rdi, [rip+disp32]
-                                                                // LEA 是直接 RIP-relative 寻址, 用 PC32 重定位
+        self.emit_insn(&Insn::raw_bytes(&[0x48, 0x8D, 0x3D, 0x00, 0x00, 0x00, 0x00])); // lea rdi, [rip+disp32]
+                                                                                       // LEA 是直接 RIP-relative 寻址, 用 PC32 重定位
         self.pending_func_addr_rels
             .push((lea_pos + 3, self.current_func_name.clone(), true));
 
         // 获取调用者地址: 返回地址在 [r13+8]
-        self.emit(&[0x49, 0x8B, 0x75, 0x08]); // mov rsi, [r13+8]
+        self.emit_insn(&Insn::mov_rm_mem(
+            true,
+            crate::codegen::shared::asm_operand::Width::B64,
+            6,
+            13,
+            8,
+        )); // mov rsi, [r13+8]
 
         // call __cyg_profile_func_exit
         self.call_label("__cyg_profile_func_exit");
@@ -346,6 +689,16 @@ impl Codegen {
             let label = rest.trim();
             if !label.is_empty() && !Self::is_asm_directive(label) {
                 self.label(label);
+                // 非执行 pushsection: label 位置不在 self.code 而在自定义节数据内.
+                // 显式记录 (sec_idx, sec 内偏移) 供 symtab 构建阶段把 label 编码为
+                // STT_SECTION + offset 本地符号. 可执行 pushsection 已经由
+                // pushsection_code_ranges 反查, 无需额外登记.
+                let is_exec = self.extra_sections[sec_idx].flags & shared_elf::SHF_EXECINSTR != 0;
+                if !is_exec {
+                    let sec_off = self.extra_sections[sec_idx].data.len() as u64;
+                    self.pushsection_label_offsets
+                        .insert(label.to_string(), (sec_idx, sec_off));
+                }
             }
             return;
         }
@@ -717,9 +1070,12 @@ impl Codegen {
         ops.push(DW_CFA_DEF_CFA);
         enc_uleb(&mut ops, 13);
         enc_uleb(&mut ops, cfa_off);
-        // r13 自身存在 [r13+0] = CFA-16 -> 因子 16/8 = 2 (data_align = -8)
+        // r13 自身存在 [r13+0]：默认档 CFA = r13+16，所以下界是 CFA-16 → 因子 2；
+        // frame-pointer 档序言多推了一层 rbp，CFA = r13+24，同一个槽就是 CFA-24
+        // → 因子 3。写死 2 会让 r13 与 rbp 两条 DW_CFA_offset 指向同一个地址，
+        // 展开穿过 FP 帧时 r13 被恢复成 rbp 的值（实测产物里两条都是 at cfa-16）。
         ops.push(DW_CFA_OFFSET | 13);
-        enc_uleb(&mut ops, 2);
+        enc_uleb(&mut ops, if cfi.frame_pointer { 3 } else { 2 });
         if cfi.frame_pointer {
             // rbp 存在 [r13+8] = CFA-16 -> 因子 2
             ops.push(DW_CFA_OFFSET | 6);
@@ -857,6 +1213,21 @@ impl Codegen {
         }
         let mut names = Vec::new();
         Self::collect_all_funcs(prog, &mut names);
+        // 嵌套函数的真源名字是 prescan 分配的唯一名; 见上面 build_asm_output
+        // 里同样的补丁说明. 不并入唯一名, labels.get(name) 用原始名查不到,
+        // 嵌套函数就永远进不了 func_asm_layout.
+        for nested_name in self.nested_funcs.keys() {
+            if !names.iter().any(|n| n == nested_name) {
+                names.push(nested_name.clone());
+            }
+        }
+        // 合成体也要进 `func_asm_layout`：它们不在 `prog.decls` 里，但 `-S` 需要它们
+        // 的字节（命名口径与 `elf/rel_symbols.rs` 完全同一：两边都读 `ifunc_synth`）。
+        for sf in &self.ifunc_synth {
+            if !names.iter().any(|n| n == &sf.name) {
+                names.push(sf.name.clone());
+            }
+        }
         for name in names {
             let start = match self.labels.get(&name) {
                 Some(s) => *s,

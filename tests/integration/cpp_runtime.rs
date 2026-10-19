@@ -1573,9 +1573,8 @@ fn hir_dump_exposes_functions_and_stmts() {
 // Stage 3b 验收: `--cxx-native=auto|off|on` 的 **CLI 落地契约**
 //
 // 原 `tests/driver_cxx_native_cli_contract.rs` 独立 target 并入本主题文件。
-// Step 2 (债务 D1) 删除了借宿主 cc 编译 legacy C 文本的路径, native 成为唯一
-// C++ 后端, 所以这里的契约变成:
-// - `off` 请求的后端已删除 → E0505 硬失败, verbose 里能看到决策与原因;
+// 本文件就是这三条硬要求的机器判据，它们只能在真实命令行上验证:
+// - `off` 强制 legacy, 且 verbose 里能看到决策与原因;
 // - `on` **不得静默 fallback** (native 覆盖率要能被直接量化);
 // - `auto` 同样只有 native: 接不住就报 E0500, 绝不回落 (能力矩阵的缺口只作为
 //   verbose 诊断输出, 不再用来提前判死一个 TU)。

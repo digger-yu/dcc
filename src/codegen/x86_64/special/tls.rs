@@ -12,6 +12,7 @@
 // 抽象，TLS 模型由 tls_model 字符串 + 重定位类型直接决定，且函数体全是
 // unimplemented!()）按"以生产代码为准"作废删除。
 
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 
 impl Codegen {
@@ -19,13 +20,13 @@ impl Codegen {
     pub fn emit_tls_fs_setup(&mut self) {
         // lea rsi, [rip+disp32]  → TLS 模板地址
         let lea_pos = self.pos() + 3;
-        self.emit(&[0x48, 0x8D, 0x35, 0, 0, 0, 0]);
+        self.emit_insn(&Insn::lea_rip(6));
         self.pending_tls_rels
             .push((lea_pos, "__dcc_tls_base".to_string()));
         // mov rdi, 0x1002 (ARCH_SET_FS)
-        self.emit(&[0x48, 0xC7, 0xC7, 0x02, 0x00, 0x01, 0x00]);
+        self.emit_insn(&Insn::mov_reg_imm32_b64(7, 0x1002));
         // mov rax, 158; syscall
-        self.emit(&[0x48, 0xC7, 0xC0, 0x9E, 0x00, 0x00, 0x00]);
-        self.emit(&[0x0F, 0x05]);
+        self.emit_insn(&Insn::mov_reg_imm32_b64(0, 158));
+        self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Syscall));
     }
 }

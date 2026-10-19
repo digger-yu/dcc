@@ -7,6 +7,7 @@ use crate::codegen::shared::elf as shared_elf;
 use crate::codegen::shared::elf::*;
 use crate::codegen::shared::*;
 use crate::codegen::x86_64::asm::*;
+use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use crate::codegen::x86_64::*;
 use crate::const_eval::{self, ConstValue};
@@ -42,11 +43,11 @@ impl Codegen {
     fn emit_vla_elem_size(&mut self, ty: &Type) {
         match ty {
             Type::Array(inner, ArraySize::Var(n_expr)) => {
-                self.gen_expr(n_expr, 0); // rax = 本维元素个数
+                self.gen_expr(n_expr, Self::EVAL_BASE); // rax = 本维元素个数
                 let isz = inner.size() as i32;
                 if isz != 1 {
-                    self.emit(&[0x48, 0x69, 0xC0]); // imul rax, rax, imm32
-                    self.emit(&isz.to_le_bytes());
+                    // imul rax, rax, imm32: 48 69 C0 id
+                    self.emit_insn(&Insn::imul_rm_reg_imm32_b64(0, isz));
                 }
             },
             Type::Array(inner, ArraySize::Const(n)) if Self::type_has_vla(&inner.base) => {
@@ -59,15 +60,15 @@ impl Codegen {
             },
             _ => {
                 let sz = ty.size().max(1) as i32;
-                self.emit(&[0x48, 0xC7, 0xC0]); // mov rax, imm32 (sign-ext)
-                self.emit(&sz.to_le_bytes());
+                // mov rax, imm32 (sign-ext): 48 C7 C0 id
+                self.emit_insn(&Insn::mov_reg_imm32_b64(0, sz));
             },
         }
     }
     pub(crate) fn emit_vla_restore(&mut self) {
-        if self.cur_func_has_vla && self.frame_size > 0 {
+        if self.cur_func_has_vla && self.frame_layout.frame_size > 0 {
             // lea rsp, [r13 + (-frame_size)]
-            self.emit_lea_r13(4, -self.frame_size);
+            self.emit_lea_r13(4, self.frame_layout.frame_base());
         }
     }
     pub(crate) fn find_vla_stride_slot_from_desc(
@@ -107,7 +108,7 @@ impl Codegen {
             if let Some(slot) = self.vm_size_slot(&v.ty) {
                 self.emit_mov_mem_r13(0, slot);
             } else {
-                self.gen_sizeof_runtime(&v.ty, 0);
+                self.gen_sizeof_runtime(&v.ty, Self::EVAL_BASE);
             }
             self.emit_store_rax_r13(off + 16);
             self.mov_imm(0, 0i128);
@@ -116,9 +117,58 @@ impl Codegen {
             self.emit_mov_mem_r13(0, off + 16);
             // 对齐 16 字节后 sub rsp 分配数据区, 基址存入 [off]
             // (与 VLA 数组同一约定, gen_lvalue_addr/load_stack 统一读)
-            self.emit(&[0x48, 0x83, 0xc0, 0x0f]); // add rax, 15
-            self.emit(&[0x48, 0x83, 0xe0, 0xf0]); // and rax, -16
-            self.emit(&[0x48, 0x29, 0xC4]); // sub rsp, rax
+            // add rax, 15: 走 AluRm encode() 分支 A2 (imm8 短形式) 产出 48 83 C0 0F
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::Add,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Imm(15),
+                },
+                &[],
+            ));
+            // and rax, -16: 走 AluRm encode() 分支 A2 (imm8 短形式) 产出 48 83 E0 F0
+            self.emit_insn(&Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::And,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Imm(-16),
+                },
+                &[],
+            ));
+            // P11: 收敛到 AluRm{Sub, B64, rsp, rax}.
+            {
+                let insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Sub,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            4,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                );
+                if !self.emit_insn(&insn) {
+                    self.emit_insn(&Insn::alu_rm_reg_reg(
+                        crate::codegen::x86_64::opcode::AluOp::Sub,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        4,
+                        0,
+                    )); // sub rsp, rax
+                }
+            }
             self.store_stack(4, off);
             return;
         }
@@ -142,20 +192,71 @@ impl Codegen {
         self.emit_store_rax_r13(off + 8);
         // rax = 元素个数
         match var_e {
-            Some(se) => self.gen_expr(se, 0),
+            Some(se) => self.gen_expr(se, Self::EVAL_BASE),
             None => self.mov_imm(0, const_n as i128),
         }
         // rax *= stride: mov rcx, [r13+off+8]; imul rax, rcx
         self.emit_mov_mem_r13(1, off + 8);
-        self.emit(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
-                                              // mov [r13 + off + 16], rax: 声明时总大小 (未对齐), sizeof 取用
+        self.emit_insn(&Insn::imul_rm_reg(
+            crate::codegen::shared::asm_operand::Width::B64,
+            0,
+            1, // rax, rcx
+        ));
+        // mov [r13 + off + 16], rax: 声明时总大小 (未对齐), sizeof 取用
         self.emit_store_rax_r13(off + 16);
         // 对齐到 16 字节: (rax + 15) & ~15
-        self.emit(&[0x48, 0x83, 0xc0, 0x0f]); // add rax, 15
-        self.emit(&[0x48, 0x83, 0xe0, 0xf0]); // and rax, -16
-                                              // 保存当前 rsp (VLA 基址)
-                                              // sub rsp, rax: 48 29 C4
-        self.emit(&[0x48, 0x29, 0xC4]);
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                op: crate::codegen::x86_64::opcode::AluOp::Add,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    0,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Imm(15),
+            },
+            &[],
+        )); // add rax, 15
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                op: crate::codegen::x86_64::opcode::AluOp::And,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                    0,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ),
+                src: crate::codegen::x86_64::opcode::Operand::Imm(-16),
+            },
+            &[],
+        )); // and rax, -16
+            // 保存当前 rsp (VLA 基址)
+            // sub rsp, rax: 48 29 C4
+            // P11: 收敛到 AluRm{Sub, B64, rsp, rax}.
+        {
+            let insn = Insn::new(
+                crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                    op: crate::codegen::x86_64::opcode::AluOp::Sub,
+                    width: crate::codegen::shared::asm_operand::Width::B64,
+                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                        4,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                    src: crate::codegen::x86_64::opcode::Operand::Reg(
+                        0,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                    ),
+                },
+                &[],
+            );
+            if !self.emit_insn(&insn) {
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::Sub,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    4,
+                    0,
+                ));
+            }
+        }
         self.store_stack(4, off);
         // 对齐 rsp 到 16 字节 (已经是 16 对齐的, 因为 rax 是 16 对齐的)
     }
@@ -179,10 +280,6 @@ impl Codegen {
         }
         // 累计器避开 dst (dst 持基址, 最后 add dst, acc 不能自加)
         let acc: u8 = if dst == 10 { 9 } else { 10 };
-        // add acc, r11: opcode 01 /r, r/m=acc(B), reg=r11(R)
-        // REX.W|R|B: 源 r11 需 REX.R, 累计器 r9/r10 需 REX.B
-        let rex_ar = 0x4C | if acc >= 8 { 0x01 } else { 0 };
-        let add_acc_r11 = [rex_ar, 0x01, 0xC0 | (3 << 3) | (acc & 7)];
         // 阶段 1: 按声明顺序求值 [fv, tf) 内各 VLA 字段 sizeof 到栈槽
         let mut slots: Vec<i64> = Vec::new();
         for f in fields.iter().take(tf_idx).skip(fv_idx) {
@@ -202,7 +299,13 @@ impl Codegen {
         if tf_idx != fv_idx {
             let s0 = *slot_iter.next().unwrap();
             self.load_stack(11, s0);
-            self.emit(&add_acc_r11);
+            // add acc, r11: AluRm reg,reg (r/m=acc, reg=r11) 走 encode 分支 B
+            self.emit_insn(&Insn::alu_rm_reg_reg(
+                crate::codegen::x86_64::opcode::AluOp::Add,
+                crate::codegen::shared::asm_operand::Width::B64,
+                acc,
+                11,
+            ));
         }
         for f in fields
             .iter()
@@ -212,22 +315,22 @@ impl Codegen {
             let fa = f.field_align.unwrap_or(f.ty.align()).max(1);
             if fa > 1 {
                 let m = (fa - 1) as i128;
-                // add/and r/m64=acc, imm32: acc>=8 需 REX.B(0x01)
-                let rex = 0x48 | if acc >= 8 { 0x01 } else { 0 };
-                self.emit(&[rex, 0x81, 0xC0 | (acc & 7)]);
-                // imm32: 只能发 4 字节 (i128 to_le_bytes 是 16 字节)
-                self.emit(&(m as u32).to_le_bytes());
-                self.emit(&[rex, 0x81, 0xE0 | (acc & 7)]);
-                self.emit(&(!m as u64 as u32).to_le_bytes());
+                // add acc, imm32 / and acc, ~imm32: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, acc, m as i64));
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, acc, (!m as u64) as i64));
             }
             if f.ty.has_vla() {
                 let s = *slot_iter.next().unwrap();
                 self.load_stack(11, s);
-                self.emit(&add_acc_r11);
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::Add,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    acc,
+                    11,
+                ));
             } else {
-                let rex = 0x48 | if acc >= 8 { 0x01 } else { 0 };
-                self.emit(&[rex, 0x81, 0xC0 | (acc & 7)]);
-                self.emit(&(f.ty.size() as u32).to_le_bytes());
+                let sz = f.ty.size() as i64;
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, acc, sz));
             }
         }
         // 目标字段偏移 = align_up(acc, tf 对齐)
@@ -237,16 +340,16 @@ impl Codegen {
             .max(1);
         if tfa > 1 {
             let m = (tfa - 1) as i128;
-            // add/and r/m64=acc, imm32: acc>=8 需 REX.B(0x01)
-            let rex = 0x48 | if acc >= 8 { 0x01 } else { 0 };
-            self.emit(&[rex, 0x81, 0xC0 | (acc & 7)]);
-            self.emit(&(m as u32).to_le_bytes());
-            self.emit(&[rex, 0x81, 0xE0 | (acc & 7)]);
-            self.emit(&(!m as u64 as u32).to_le_bytes());
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, acc, m as i64));
+            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, acc, (!m as u64) as i64));
         }
-        // dst += acc: opcode 01 /r, r/m=dst(B), reg=acc(R)
-        let rex = 0x48 | if acc >= 8 { 0x04 } else { 0 } | if dst >= 8 { 0x01 } else { 0 };
-        self.emit(&[rex, 0x01, 0xC0 | ((acc & 7) << 3) | (dst & 7)]);
+        // dst += acc: AluRm reg,reg (r/m=dst, reg=acc) 走 encode 分支 B
+        self.emit_insn(&Insn::alu_rm_reg_reg(
+            crate::codegen::x86_64::opcode::AluOp::Add,
+            crate::codegen::shared::asm_operand::Width::B64,
+            dst,
+            acc,
+        ));
         true
     }
     pub(crate) fn gen_vm_struct_bind(&mut self, sd: &StructDef, is_union: bool) {
@@ -266,22 +369,18 @@ impl Codegen {
         self.gen_vm_type_bind(&vm_ty);
     }
     pub(crate) fn gen_vm_type_bind(&mut self, ty: &Type) {
-        let (key, has_vla_field) = match ty {
-            Type::Struct(tag, fields, _, false) => {
-                (format!("struct:{}", tag), fields.iter().any(|f| f.ty.has_vla()))
-            },
-            Type::Union(tag, fields, _, false) => {
-                (format!("union:{}", tag), fields.iter().any(|f| f.ty.has_vla()))
-            },
-            _ => return,
+        // 键拼法与「要不要占一槽」的判据都住在 `func_setup`（规划期那份静态扫描读的是
+        // 同一对函数）：两处各自 `format!` / 各自扫字段，扫描就会少计一槽（`E1133`）。
+        let Some(key) = Self::vm_size_key(ty) else {
+            return;
         };
-        if !has_vla_field {
+        if !Self::vm_record_needs_size_slot(ty) {
             self.vm_struct_size_slots.remove(&key);
             return;
         }
         let slot_name = format!("__vmsize_{}", key);
         let slot = self.register_var(&slot_name, &Type::Long);
-        self.gen_sizeof_runtime(ty, 0); // rax = 总大小 (运行时)
+        self.gen_sizeof_runtime(ty, Self::EVAL_BASE); // rax = 总大小 (运行时)
         self.emit_store_rax_r13(slot);
         self.vm_struct_size_slots.insert(key, slot);
     }

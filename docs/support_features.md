@@ -9,11 +9,11 @@
 | 特性 | 证据 |
 |------|------|
 | typed IR + 严格语义 | `cargo test` integration（static_assert / unknown typedef / int128）+ `tests/errors.rs` snapshot（E1003–E1008 等）；IR lowering 保留类型定义 (StructDef/UnionDef/EnumDef/Typedef)；`Module::type_info()` 提供结构化类型信息查询（struct/union 字段布局、enum 变体、typedef 别名），优化 pass 和 LTO 可直接查询而无需回溯 AST；`Type::Named` 预扫描解析 + W1013 降级；`ArraySize::Var` 尝试常量求值；StmtExpr 保留所有 block items |
-| SysV va_list（GP） | `examples/test_p4_va_list.c` |
-| SysV va_list SSE | `examples/test_p4_va_list.c`（GP + float/double） |
-| asm goto + computed goto | `examples/test_asm_goto.c` |
-| 自定义 ELF section / WEAK / HIDDEN | `examples/test_p2_elf_attrs.c` + readelf 断言 |
-| __int128 / register asm / 全局符号 | `examples/test_p1_features.c` |
+| SysV va_list（GP） | `tests/fixtures/smoke/va_list.c` |
+| SysV va_list SSE | `tests/fixtures/smoke/va_list.c`（GP + float/double） |
+| asm goto + computed goto | （示例已随 examples/ 清理移除；前端能力保留） |
+| 自定义 ELF section / WEAK / HIDDEN | `tests/fixtures/smoke/elf_attrs.c` + readelf 断言 |
+| __int128 / register asm / 全局符号 | `tests/fixtures/c/int128_log.c` |
 | 预处理 forced-include 注释安全 | `tests/fixtures/c/comment.h` |
 | mod/devicetable 生成 TU | `devicetable-offsets.c` 直接 `-S` 输出 50+ `SIZE_*` 行 |
 | DWARF + BTF（完整类型信息） | `-g` 生成 `.debug_*` + `.BTF`（含编译单元中所有类型的完整 BTF 信息，支持 pahole -J 直接解析）；BTF 输出保留 const/volatile/restrict 限定符（BTF_KIND_CONST/VOLATILE/RESTRICT），struct/union 字段限定符正确传播，满足 BPF CO-RE 需求 |
@@ -22,13 +22,13 @@
 | QEMU bzImage boot 门禁 | `scripts/qemu_boot_matrix.sh` 在 bzImage 存在时默认硬门禁，缺 QEMU 或缺 boot log 关键字符串均失败；`kernel_full_check.sh` strict 模式导出 `REQUIRE_QEMU_BOOT=1`；`strict_qemu_boot_*` 集成测试固化契约；2026-08-27 实际验证：`qemu-system-x86_64` 加载 dcc 编译的 Linux 7.1 bzImage，串口启动日志正常（需启用 `CONFIG_SERIAL_8250_CONSOLE`） |
 | Linux vmlinux 完整 ELF 内核映像 | dcc 编译 Linux 7.1 全树生成 16MB vmlinux (ET_EXEC x86-64)；零 objtool 错误；`__ex_table` 异常表、`.fixup` 修复代码、嵌套 `.pushsection`/`.popsection` 完整支持；vdso64.so.dbg 正确生成 |
 | Linux kernel object corpus | 固化真实 Linux `.o` 样本：`tests/fixtures/corpus/io_delay.o`、`fair.o`、`clz_ctz.o`；`kernel_object_corpus_*` 测试校验 ELF64/ET_REL/ORC 节和代表性函数符号 |
-| CI/examples 路径防回归 | `.github/workflows/kernel-bench.yml` 与 `scripts/bench_phase_e.sh` 使用当前 `examples/*/*` 路径；`scripts/check_fixtures.sh` 扫描 workflows/scripts 中的 examples 引用并要求文件存在 |
+| CI/fixtures 路径防回归 | `.github/workflows/kernel-bench.yml` 与 `scripts/bench_phase_e.sh` 使用当前 `tests/fixtures/smoke/*` 路径；`scripts/check_fixtures.sh` 扫描 workflows/scripts 中的 tests/fixtures 引用并要求文件存在 |
 
 ## 优化器
 
 | 特性 | 说明 |
 |------|------|
-| 线性扫描寄存器分配 (P12) | `-O3` 启用; 计算每个 SSA 值的活跃区间 `[def_pos, last_use_pos]`, 按起点排序后扫描分配 14 个通用寄存器 (x86-64), 考虑 asm 寄存器压力动态缩减可用池; 寄存器耗尽时溢出 active 中终点最远的区间; 结果以 `__dcc_regalloc_done` hint 编码 `(total<<16)|(alloc<<8)|spill` 写入 entry BB, codegen 据此优化物理寄存器分配; 支持 phi 节点/terminator 使用位置追踪 |
+| 线性扫描寄存器分配 (P12) | `-O3` 启用；SSA 层按活跃区间把局部变量绑定到物理寄存器家（callee-saved `POOL` 4 个：rbx/r12/r14/r15 + caller-saved 延伸池 r8/r9 默认开启），家经 `VarDecl::home` / `LocMap` 进入产物；候选号在 caller 边界走 persist/restore 窗口保护，寄存器耗尽时把活区间溢出到 `Location::Spill` 栈槽并在 def/use 点物化；asm clobber、嵌套函数、EH 已接入守护；DWARF 对有寄存器家的局部发 `DW_OP_regN`。设计文档见 `docs/p12-physreg-spill-design.md` |
 | UBSAN IR 层插桩 (P12b) | `-O3` 启用; 在优化后的 SSA IR 上扫描可能 UB 的指令 (除法/取余/移位/有符号加减乘/取反), 插入 `__dcc_ubsan_*` guard; 与 AST 层 sanitizer 互补: AST 层在 SSA 构造前插桩, 优化可能消除检查; IR 层在优化后插桩, 能捕获优化新建的操作; 编译期已知安全的操作 (如除以非零常量) 跳过插桩; guard 作为 pass hint 在 SSA→AST 重建时自动过滤 |
 
 ## Sanitizer 插桩
@@ -86,7 +86,7 @@ CLI 矩阵：`-fprofile-generate[=dir]` / `-fprofile-use=file` / `-fauto-profile
 | `_Generic` 指针精确匹配 | `tests/fixtures/c/generic_ptr.c`；按 pointee 匹配 |
 | C89 Digraphs | `<:`→`[` `:>`→`]` `<%`→`{` `%>`→`}` `%:`→`#` `%:%:`→`##`；词法分析器 (`tokens.rs`) 与预处理器 (`preproc.rs`) 双层识别；指令行 `%:define` 等价 `#define`；宏体 `%:%:` 等价 `##` token paste；字符串/字符字面量内不转换。测试: `tests/fixtures/c/c89_digraphs.c` + `c89_digraphs_compile_and_run` + `c89_digraphs_preprocess` |
 | C89 Trigraphs | `??=`→`#` `??(`→`[` `??/`→`\` `??)`→`]` `??'`→`^` `??<`→`{` `??!`→`|` `??>`→`}` `??-`→`~`；需 `-trigraphs` 启用；翻译阶段 1 (行续接前) 转换；字符串/字符字面量内不转换。测试: `tests/fixtures/c/c89_trigraphs.c` + `c89_trigraphs_compile_and_run` + `c89_trigraphs_preprocess` + `c89_trigraphs_not_in_strings` + `c89_trigraphs_disabled_by_default` |
-| C99 restrict 语义 | 解析 `restrict`/`__restrict__`/`__restrict` 限定符；`Param` 结构存储参数限定符；SSA `Function::param_quals` 记录参数限定符；别名分析 (`ssa_passes.rs::alias_analysis`) 将 restrict 参数放入独立 alias set，不与其他指针合并，保证不别名语义。测试: `tests/fixtures/c/c99_restrict.c` + `c99_restrict_compile_and_run` |
+| C99 restrict 语义 | 解析 `restrict`/`__restrict__`/`__restrict` 限定符；`Param` 结构存储参数限定符；SSA `Function::param_quals` 记录参数限定符；别名分析 (`src/ssa/passes.rs::alias_analysis`) 将 restrict 参数放入独立 alias set，不与其他指针合并，保证不别名语义。测试: `tests/fixtures/c/c99_restrict.c` + `c99_restrict_compile_and_run` |
 | C11 _Atomic 非基本类型 | `_Atomic struct S` / `_Atomic union U` 等非基本类型的 _Atomic 限定符支持；解析器正确解析并标记限定符，codegen 生成正确代码。测试: `tests/fixtures/c/c11_atomic_struct.c` + `c11_atomic_struct_compile_and_run` |
 | C11 _Noreturn 语义 | `_Noreturn` 函数限定符解析并标记函数为不返回；`FuncDecl::is_noreturn` 标志影响控制流分析；优化器利用该信息进行死代码消除。测试: `tests/fixtures/c/c11_noreturn.c` + `c11_noreturn_compile_and_run` |
 | 宏 `#` / `##` 字符串化 | `preproc` 单测 `stringify_collapses_*`；条件 token 拼接；`#` 操作符只转义 `"` 不转义 `\` (与 GCC 一致，内核 `__stringify(\reg)` 正确展开) |
@@ -257,8 +257,9 @@ CLI 矩阵：`-fprofile-generate[=dir]` / `-fprofile-use=file` / `-fauto-profile
 |------|------|
 | 向量/SIMD | 全局 SIMD 向量复制 + 浮点 SIMD 标量逐元素 + 非 Ident 向量 rvalue + 同尺寸 vector/scalar、vector/vector、complex/vector cast；IR validator 对 binop/unop/cast 使用显式白名单，并用 E1007/E1008 测试拒绝不同尺寸或未枚举转换 |
 | 复数 | `_Complex` 算术完整支持 + 字面量 + `__real__` / `__imag__` 关键字；IR validator 对 binop/unop/cast 使用显式白名单，并固化 complex/vector 同尺寸边界与 complex→signed integer 枚举转换 |
-| `_Imaginary` 类型 | C99 `_Imaginary` 类型支持：`_Imaginary` / `_Imaginary float` / `_Imaginary double` / `_Imaginary long double`；字面量构造 (`3.0if`)；算术运算 (+/-/*/%)；与 `_Complex` 混合运算；x86_64 codegen 完整实现；IR validator 白名单覆盖 |
+| `_Imaginary` 类型 | C99 `_Imaginary` 类型支持：`_Imaginary` / `_Imaginary float` / `_Imaginary double` / `_Imaginary long double`；字面量构造 (`3.0if`)；算术运算 (+/-/*/%)；与 `_Complex` 混合运算；x86_64 codegen 完整实现；IR validator 白名单覆盖。`_Imaginary long double` 走 x87 st(0) 通道（与 `long double` 同通道），SSA→AST 重建与 parser.rs 二元类型推导一致：imag±imag→imag、imag*imag/imag→real、real±imag→complex、real*imag/real/imag→imag；`emit_operand_to_st0` 与 `float_in_st0` 单一真源识别 `Type::Imaginary(inner)` 并委托 `inner.base`，避免把 st(0) 已算好的结果用 `fild qword [rsp]` 覆盖 |
 | float 取模 | 软件 fmod = l - trunc(l/r) * r，零 libc 依赖；float validator 支持 `%` 并拒绝未枚举运算/转换 |
+| 帧偏移守门人与值通道统一 | x86_64 帧分配由 `SretRule` 枚举 + `reconcile_frame_demand` 扫描单一真源：位域 RMW 不再手写帧偏移、trampoline band 按深链向量深度动态预留（`vec_need = max_vec_chain_depth × slot 字节`，替代原固定 512）、Decl 初始化 save/restore 与 sret watermark 配对；双通道（GP/x87 st(0)）经 `emit_operand_to_st0` 单一交界入口，`float_in_st0` 单一谓词识别标量浮点与 `Type::Imaginary(inner)`；REX 卫生门禁 (`scripts/check_rex_hygiene.sh`) 对 678 个「夹具×档位」组合零违规 |
 | int128 `&&` / `||` | `or rdx, dst` 合并高 64 位后再 test |
 | 全局数组 RIP+SIB | `emit_load_global_indexed`：`[rip+disp32+idx*scale]` 单指令加载 |
 | 浮点字面量 rodata | `v.to_le_bytes()` 直接写入 `.rodata`，IEEE 754 精确 |
@@ -337,7 +338,7 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 | dcc++ 端到端编译 | `dcc -x c++ foo.cpp` / `dcc foo.cpp`（按扩展名自动识别） |
 | dcc++ 局部类变量 + 方法调用改写 | `Counter c;` → `struct Counter c; _ZN7CounterC1Ev(&c);` |
 | dcc++ 隐式 this 注入 | 类方法体内未限定成员 `n_` 自动改写为 `this->n_` |
-| dcc++ 多类 + 隐式 this | `examples/m9_cpp_multi.cpp` |
+| dcc++ 多类 + 隐式 this | `tests/integration/cpp_lang.rs` |
 | dcc++ 复合操作符 / C 关键字 | `->` / `->*` / `--` / `-=` / `++` / `+=` 等 23 个复合操作符 |
 | dcc++ 完整 SFINAE | `src/cpp/m10.rs::SfinaeCtx` + `try_substitute` |
 | dcc++ partial specialization | `template <T> class Foo<T*> {}` 偏特化匹配；多形参 pattern |
@@ -481,7 +482,7 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 | `-r` 自研路径 | `OutputKind::Relocatable` + `write_elf_relocatable`；完全替代 host `ld -r` + `objcopy`，包括 LTO 模式；`inject_lto_section_from_bundle()` 从输入提取 `.dcc.lto` 节、运行跨 TU 优化、将合并位码直接嵌入输出节，无需外部工具 |
 | `-r` + `-T` 链接器脚本组合 | `link_relocatable_with_script()` 支持 `-r -T script.lds` 组合，内核模块构建流程需要此组合；内置 relocatable 路径传递 linker_script 到 LinkConfig，由布局引擎的 `build_with_linker脚本()` 处理 |
 | `--whole-archive` / `--no-whole-archive` | 强制从静态库提取所有成员（而非仅解析未定义符号的成员）；支持独立参数和 `-Wl,` 前缀形式；`ar_archive.rs` 解析 Unix ar 格式归档，提取所有 .o 成员到临时文件后加入 InputBundle；内核静态链接场景需要此功能 |
-| DSO 缓存与 -lxxx 解析 | `DsoCache` 按 (path, mtime, size) 三元组去重缓存 .so 解析结果；`resolve_library()` 支持 -L 搜索路径、sysroot 前缀和标准系统路径；`parse_dso_file()` 提取动态符号表；`resolve_and_load()` 结合搜索+缓存+解析；链接时自动将 DSO 动态符号加入允许未定义列表 |
+| DSO 缓存与 -lxxx 解析 | `DsoCache` 按 (path, mtime, size) 三元组去重缓存 .so 解析结果；`resolve_library()` 支持 -L 搜索路径、sysroot 前缀和标准系统路径；`parse_dso_file()` 提取动态符号表；`resolve_and_load()` 结合搜索+缓存+解析；链接时自动将 DSO 动态符号加入允许未定义列表。**「允许未定义」有前提**：只有产物真会交给动态加载器（带 `PT_INTERP`）或是 `-r` 可重定位输出时才放行；内置链接器的静态 ET_EXEC 里被真重定位引用的 libc/libgcc 入口一律 `error[E0302]` 并归因到「这是内置链接器、没有 PT_INTERP，去掉 `-fbuiltin-linker` 可得动态产物」。旧写法把 `printf`/`memcpy`/`sqrt` 这一族解成地址 0，链「成功」等于交付一个进不了 `main` 的产物（实测 rc=139）。判据：`target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed`。|
 | 共享库 PLT (lazy/CET/BIND_NOW) | `plt_got.rs` .plt (lazy) / .plt.sec (CET/IBT) / .plt.got (BIND_NOW) 生成；`-z ibt` 启用 endbr64 安全 PLT + `.gnu.property` CET 标记；`-z now` 启用 GOT-resolved PLT 无 lazy stub |
 | 自定义 dynamic linker 路径 | `PT_INTERP` 程序头 + `.interp` 节；生成的 PIE/动态 ELF 依赖 host `ld.so`，dcc 自身可用 musl 静态链接 |
 | vDSO 集成 | `--vdso=<path>` 或自动检测系统 vDSO ELF（搜索 /sys/devices/system/cpu/vdso、/proc/self/maps、sysroot 路径），解析并嵌入 `.text.vdso` + `.note.GNU-vdso` 元信息节 + FUNC 符号表；`detect_system_vdso()` 支持多架构 (x86_64/aarch64)；无 vDSO 环境静默跳过不影响链接 |
@@ -526,12 +527,12 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 |------|------|
 | `-O0` always_inline | `tests/fixtures/c/always_inline.c` |
 | `-O1` 常量折叠 + 内联 | — |
-| `-O2` GVN/CSE/LICM/分支折叠 | `ssa_gvn.rs` + `loop_opt.rs` |
+| `-O2` GVN/CSE/LICM/分支折叠 | `ast_gvn.rs` + `loop_opt.rs` |
 | `-O3` 循环展开 + 向量元素循环向量化 | 小 trip≤4；VNNI dot-product 模式检测 (int16 `sum += a[i]*b[i]`), AVX2=16 lanes / AVX-512=32 lanes |
 | `-march=<name>` / `-mtune=<name>` / `-mcpu=<name>` | 微架构精确调优: x86-64-v2/v3/v4、native、sandybridge/haswell/skylake/icelake-server/sapphirerapids/granite-rapids；ARM cortex-a53/a72/a76/neoverse-n1/v1；`-march=native` 使用 CPUID 检测结果；`-mcpu=` ARM 等价 -march + -mtune |
 | `-Ofast` / `-ffast-math` / `-ffp-contract=` | `-Ofast` 等价 `-O3 -ffast-math`；`-ffast-math` 允许浮点重结合/倒数/非IEEE快速路径, 隐含 `-fno-strict-aliasing -fno-strict-overflow`；`-ffp-contract=fast\|on\|off\|default` 控制 FP 收缩 (FMA) 策略 |
 | 向量化指示 | `#pragma simd` / `#pragma vector always` / `#pragma unroll[N]` 向量化指示由预处理收集到 `openmp_pragmas`; Fortran 风格 `!DIR$ IVDEP` / `!DIR$ VECTOR ALWAYS` / `!DIR$ UNROLL(N)` 等价支持; driver 据此设置循环 `vectorize_hint` (Always/Never/Ivdep/Unroll) |
-| SSA pass 全家族 (16 pass) | P1 跨函数 DCE (call graph reachability, 删除不可达 static) / P2 强度削减 (Mul→Shl, 无符号 Div→Shr) / P3 归纳变量优化 (回边检测) / P4 别名分析 (Steensgaard union-find, 支持 strict-aliasing 类型区分) / P5 指令调度 (BB 内 list scheduling) / P6 PGO (profdata hot/cold) / P7 自动并行 (`#pragma omp simd` 标注插入) / P8 循环分块 (tile_size=4, 外层+内层+尾部循环) / P9 循环交换 (block_order swap) / P10 TCO (尾递归→Jump) / P11 函数属性传播 (cold/hot/noreturn) / P12 寄存器分配 (SSA 值计数) / P13 别名集合 (identity/disjoint/overlap) / P14 投机执行 (纯计算外提) / P15 SCCP (lattice + worklist) / P16 软件流水 (prologue/kernel/epilogue 标注) |
+| SSA pass 全家族 (16 pass) | P1 跨函数 DCE (call graph reachability, 删除不可达 static) / P2 强度削减 (Mul→Shl, 无符号 Div→Shr) / P3 归纳变量优化 (回边检测) / P4 别名分析 (Steensgaard union-find, 支持 strict-aliasing 类型区分) / P5 指令调度 (BB 内 list scheduling) / P6 PGO (profdata hot/cold) / P7 自动并行 (`#pragma omp simd` 标注插入) / P8 循环分块 (tile_size=4, 外层+内层+尾部循环) / P9 循环交换 (block_order swap) / P10 TCO (尾递归→Jump) / P11 函数属性传播 (cold/hot/noreturn) / P12 寄存器分配 (SSA 物理寄存器家 + spill 物化, 见上一行) / P13 别名集合 (identity/disjoint/overlap) / P14 投机执行 (纯计算外提) / P15 SCCP (lattice + worklist) / P16 软件流水 (prologue/kernel/epilogue 标注) |
 | const/volatile/restrict 限定符优化利用 | `qualifier_aware_optimization()` pass 在 `-O2` 及以上启用：**const** 收集全局 `const` 变量为只读集合，检测对 const 全局变量的存储操作；**volatile** 访问 volatile 全局变量的函数跳过 SSA 优化以保护 load/store 顺序不被重排；**restrict** 函数参数 restrict 限定符信息可供未来别名分析改进使用（当前 P4 别名分析为类型不敏感，保守处理） |
 
 ## 调试信息
@@ -570,7 +571,7 @@ Musl sysroot：`--sysroot=<path>` + `TargetTriple::musl_loader_path()`。
 |------|------|
 | asm 周围指令重排别名分析 | 指令调度将任何 `__dcc_asm_*` 符号引用视为调度屏障; memory clobber 产生 Store 到 `__dcc_asm_memory_barrier` 被 Store 分支捕获; 防御性检查扩展到 Bin/Un/Load/Cast 操作数 |
 | DCE 不消除无副作用无输出 asm | 所有 inline asm 视为潜在副作用，DCE 不消除 (GCC 兼容) |
-| 寄存器分配器 asm 统一规划 | `register_allocation` 统计 asm 标记寄存器压力 (`asm_reg_pressure` 计入 `__dcc_asm_*` Store 数); 总压力 = SSA 值数 + asm 压力; codegen 侧 `parse_clobber_registers` 排除 clobbered 寄存器 |
+| 寄存器分配器 asm 统一规划 | P12 物理寄存器家已落地（见上）：asm clobber 经 `parse_clobber_registers` 从候选池排除，early-clobber 在 Phase 6.1 已重构为 per-asm 纯值对象；旧 stub 时期的 asm 压力统计与 entry-BB hint 指令已删除（历史注释见 `src/ssa/rebuild.rs`）。 |
 
 ## 内联 asm 调试信息
 

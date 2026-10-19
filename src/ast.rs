@@ -65,8 +65,17 @@ pub struct VarDecl {
     pub visibility: Option<String>,
     pub is_unused: bool,
     pub register_name: Option<String>, // register asm("rN")
-    pub cleanup_fn: Option<String>,    // __attribute__((cleanup(fn)))
-    pub is_thread_local: bool,         // _Thread_local / __thread
+    /// P12 Phase 4：这个声明的**家**，由 IR 侧的位置表折叠而来（`ssa::regalloc::apply_bindings`
+    /// 是唯一写入点）。后端读到它就**照办**，不再自己分配。
+    ///
+    /// 与上面 `register_name` 的分工不是「两套真源」：`register_name` 是用户写的
+    /// **文本名**（与 `section`/`alignment` 同类的声明属性，目标中立），而 `home` 是
+    /// **分配结果**（已按通道解释好的号）。两者在 `Codegen` 的入口由同一个解析器
+    /// 汇成一张家表（优先级：用户指定 > 自动分配，与今天的 `apply_bindings` 一致）。
+    /// 因为 `Location` 是 `Copy`，本字段不打破 `VarDecl: Clone`。
+    pub home: Option<crate::location::Location>,
+    pub cleanup_fn: Option<String>, // __attribute__((cleanup(fn)))
+    pub is_thread_local: bool,      // _Thread_local / __thread
     /// __attribute__((no_sanitize("address"|"undefined"|"thread"|"kernel-address")))
     pub no_sanitize: Vec<String>,
     /// __attribute__((alias("target"))): 变量符号别名
@@ -321,6 +330,11 @@ pub enum Stmt {
     Switch {
         expr: Expr,
         cases: Vec<Case>,
+        /// 出现在第一个 `case`/`default` 之前的普通声明/语句（含 goto 标签）。
+        /// C 允许 `switch (x) { foo: case 1: ... }`，这些前驱语句必须被真实发射
+        /// （标签才能被 `goto foo;` 解析到）。以前 parse_cases 把它们按 token 吞掉，
+        /// 导致标签从未发射 ⇒ E1102。
+        prelude: Vec<BlockItem>,
         span: Span,
     },
     AsmGoto {
@@ -689,6 +703,11 @@ pub enum Expr {
         ap: Box<Expr>,
         ty: Type,
         span: Span,
+    },
+    /// __builtin_va_arg_pack(): 将当前函数所有变参原样转发给被调方
+    VaArgPack {
+        span: Span,
+        ty: Type,
     },
     /// __builtin_offsetof(type, member)
     Offsetof {
@@ -1474,7 +1493,7 @@ impl Type {
     /// C11 6.3.1.8「通常算术转换」的整数部分: 两个操作数的公共类型。
     ///
     /// 全项目**单一真源** —— C 前端 (`parser.rs`)、SSA→AST 重建
-    /// (`ssa.rs::infer_binop_type`) 与 codegen 共用本函数, 避免任一
+    /// (`ssa::expr_rebuild::infer_binop_type`) 与 codegen 共用本函数, 避免任一
     /// 路径自己拍一个「结果都是 int」的近似口径 —— 那会把 `long * int`
     /// 降格成 32 位运算, 后续 `long` 赋值变成 sext(i32), 高 32 位静默丢失。
     ///
@@ -1657,6 +1676,49 @@ impl Type {
 pub fn int_t() -> Type {
     Type::Int
 }
+
+/// Compact one-line summary of a Type for debug prints (avoids noisy {:?} dumps).
+pub fn type_kind_summary(ty: &Type) -> String {
+    match ty {
+        Type::Void => "void".into(),
+        Type::Bool => "bool".into(),
+        Type::Char => "char".into(),
+        Type::SChar => "schar".into(),
+        Type::UChar => "uchar".into(),
+        Type::Char8 => "char8".into(),
+        Type::Char16 => "char16".into(),
+        Type::Char32 => "char32".into(),
+        Type::Short => "short".into(),
+        Type::UShort => "ushort".into(),
+        Type::Int => "int".into(),
+        Type::UInt => "uint".into(),
+        Type::Long => "long".into(),
+        Type::ULong => "ulong".into(),
+        Type::LongLong => "longlong".into(),
+        Type::ULongLong => "ulonglong".into(),
+        Type::Int128 => "int128".into(),
+        Type::UInt128 => "uint128".into(),
+        Type::Float => "float".into(),
+        Type::Double => "double".into(),
+        Type::LongDouble => "longdouble".into(),
+        Type::Fract => "fract".into(),
+        Type::Accum => "accum".into(),
+        Type::Complex(inner) => format!("complex({})", type_kind_summary(&inner.base)),
+        Type::Imaginary(inner) => format!("imag({})", type_kind_summary(&inner.base)),
+        Type::Ptr(inner) => format!("*({})", type_kind_summary(&inner.base)),
+        Type::Array(inner, n) => format!("[{:?}]({})", n, type_kind_summary(&inner.base)),
+        Type::Vector(inner, n) => format!("vec{}({})", n, type_kind_summary(&inner.base)),
+        Type::Func(ret, params) => {
+            let params: Vec<String> = params.iter().map(|p| type_kind_summary(&p.base)).collect();
+            format!("Func({})({})", type_kind_summary(&ret.base), params.join(","))
+        },
+        Type::Struct(name, _, _, _) => format!("struct {}", name),
+        Type::Union(name, _, _, _) => format!("union {}", name),
+        Type::Enum(name, _, _) => format!("enum {}", name),
+        Type::Named(name) => format!("named {}", name),
+        Type::Atomic(inner) => format!("atomic({})", type_kind_summary(&inner.base)),
+    }
+}
 pub fn long_t() -> Type {
     Type::Long
 }
@@ -1785,6 +1847,7 @@ impl Expr {
             | Expr::CompoundLit { ty, .. } => ty.clone(),
             Expr::AsmExpr { ty, .. } => ty.clone(),
             Expr::VaArg { ty, .. } => ty.clone(),
+            Expr::VaArgPack { ty, .. } => ty.clone(),
             Expr::Cast { ty, .. } => ty.clone(),
             Expr::InitList { ty, .. } => ty.clone(),
             Expr::SizeofTy { .. }
