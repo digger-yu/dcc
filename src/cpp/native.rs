@@ -30,7 +30,10 @@ use crate::cpp::sema::{
     params_end_with_ellipsis, Access, ClassId, CxxLinkage, CxxSymbol, CxxSymbolKind, CxxType, Sema,
     SymbolId,
 };
-use crate::cpp::template::{instantiated_class_name, TemplateRegistry};
+use crate::cpp::template::{
+    instantiated_class_name, is_instance_class_name, nested_instance_name, substitute_body,
+    substitute_decl, TemplateRegistry,
+};
 use crate::diagnostics::Span;
 use crate::ssa;
 
@@ -564,6 +567,15 @@ fn instantiate_templates_from_decls(
         // (字段 'm' of __dcc_template_top_int …)`, 实测 `top<int> t;` 在 `main` 体里)。
         // 与 D288 在下面清 `in_class_ctx` 同一手法, 同一个理由。
         item.point.from_body = false;
+        // D308: 类实例的成员体里那个依赖型块作用域类, 必须在**两条收集器看见这个体
+        // 之前**就按本实例的实参重造并改名 (见该函数注释: 改名之后 `vec<U′, …>` 那次
+        // 请求才不再被 D264 的「块作用域类型不属于本 TU」判据挡掉, 而它又必须先在
+        // 包围类这一遍里完成布局)。
+        if let CppDecl::Class(cc) = &mut item.decl {
+            if is_instance_class_name(&cc.name) {
+                recreate_instance_block_scope_classes(cc);
+            }
+        }
         r.pending.clear();
         r.after.clear();
         // 本项自身的实例化点: 项内**任何**使用点 (调用点推导 / 嵌套实例) 都
@@ -5010,6 +5022,114 @@ fn bind_dependent_qualifier(ty: &MangleType, params: &[String], args: &[MangleTy
                 .collect(),
         },
         other => other.clone(),
+    }
+}
+
+/// D308 [local.classes] + [temp.local]/1: 一枚**类实例**的成员体里那个「布局依赖模板
+/// 形参」的块作用域类定义, 在这里按本实例的实参重造成包围类自己的嵌套实体。
+///
+/// 前半 D264 已经摆好: parser 看见 `struct alignas (T) U { char data[sizeof (T)]; };`
+/// 的布局依赖形参, 就**没有**把它拉平到 TU 作用域 (见 `src/cpp/parser.rs` 的 D264 分叉
+/// —— 拉平之后 `T` 根本不在它的作用域里), 而是留在本体里当 `CppStmt::Decl`。代入实参
+/// 之后走到这里的都是实例, 它的布局已经**有值** (`sizeof (int)`), 缺的只是「谁把它
+/// 变成一个登记过的实体」。此前无人做, 于是 sema 在语句构建处报硬错
+/// (`a block-scope definition (class 'U') reached statement building`, 实测 13 只
+/// generator TU 的榜首, 真源 `gcc/vec.h:1387`)。
+///
+/// 为什么**必须**改名 (红线所在): 同一个 `U` 在 `vec<int, …>` 与 `vec<char *, …>` 里是
+/// 两个不同的类型, 布局不同。按源短名登记成一个 TU 实体, 两枚实例就共用它, 而模板实参
+/// 身份 (`TemplateRegistry::key_for` → `type_key`) 也随之塌成同一枚特化 = 静默错布局。
+/// 名字因此走唯一真源 [`nested_instance_name`]: 与 D115 给实例嵌套类起名同一编码器,
+/// 前缀就是所属实例名 ⇒ 天然按实例区分、天然唯一。
+///
+/// 为什么落点是**包围类的嵌套成员** (而不是「等体被构建时再说」): 重造出的实体必须在
+/// 「需要它完整性的那个人」之前就已经构建。`vec<U′, A, vl_embed>` 的
+/// `alignas (T) … m_vecpfx` (`gcc/vec.h:655`) 在**它的类构建**那一遍就要问
+/// `alignof (U′)`, 而类构建在第 2 遍、成员体在第 3 遍 (D303 的 drain) —— 让 U′ 随体一起
+/// 构建就永远晚一步。挂进包围类则随包围类一起在第 2 遍构建; 第 3 遍里那次
+/// `vec<U′, …>` 请求由 D307 落在包围类**之后**, 两边同序, 不需要第三条规则。
+///
+/// 被取走的语句换成 [`CppDecl::Empty`] —— 与 D261 的「定义已前置, 该语句本身不产出
+/// 代码」同一个出口, 不是把这条定义丢掉。
+fn recreate_instance_block_scope_classes(c: &mut ClassDecl) {
+    let mut nested: Vec<CppDecl> = Vec::new();
+    for m in c.members.iter_mut() {
+        let body = match m {
+            // 与重写走查器 (`TplResolver::decl`) 同一组带体的臂 —— 少一臂就是又一处
+            // 「收集侧有、重写侧没有」(D287 的教训)。
+            CppDecl::MemberFn { body, .. }
+            | CppDecl::OperatorFn { body, .. }
+            | CppDecl::Ctor { body, .. }
+            | CppDecl::Dtor { body, .. } => body,
+            _ => continue,
+        };
+        let mut defs = Vec::new();
+        take_block_class_defs(&mut body.stmts, &mut defs);
+        for def in defs {
+            let CppDecl::Class(inner) = &def else { continue };
+            let short = inner.name.clone();
+            let flat = nested_instance_name(&c.name, &short);
+            // 定义本体: 改名 + 体内对短名的自引用一起换 (M51 注入名同一 posture)。
+            nested.push(substitute_decl(&def, &[], &[], Some(&flat)));
+            // 使用者: 这条体里剩余对短名的**类型**引用换成平名。
+            let rewritten = substitute_body(body, &[short], &[MangleType::Class(flat)]);
+            *body = rewritten;
+        }
+    }
+    if !nested.is_empty() {
+        // 前置: 定义必须先于本类里用到它的那些成员 (D43 同一条登记顺序要求)。
+        c.members.splice(0..0, nested);
+    }
+}
+
+/// 递归收出一条语句序列里的块作用域**类定义**, 并把该语句就地换成
+/// [`CppStmt::Decl(CppDecl::Empty)`] 占位。走查范围与 [`TplResolver::stmt`] 的臂严格
+/// 对齐 —— 漏一层就等于让那一层里的定义继续撞 sema 的硬错。
+///
+/// 块作用域 `enum` 不在这一站: 它有自己那条墙 (台账 #59), 本站不顺手猜一套定义。
+fn take_block_class_defs(stmts: &mut [CppStmt], out: &mut Vec<CppDecl>) {
+    for s in stmts.iter_mut() {
+        match s {
+            CppStmt::Decl(CppDecl::Class(_)) => {
+                if let CppStmt::Decl(d) = std::mem::replace(s, CppStmt::Decl(CppDecl::Empty)) {
+                    out.push(d);
+                }
+            },
+            CppStmt::Block(b) => take_block_class_defs(&mut b.stmts, out),
+            CppStmt::If { then, els, .. } | CppStmt::IfConstexpr { then, els, .. } => {
+                take_block_class_defs(&mut then.stmts, out);
+                if let Some(e) = els {
+                    take_block_class_defs(&mut e.stmts, out);
+                }
+            },
+            CppStmt::While { body, .. } | CppStmt::DoWhile { body, .. } => {
+                take_block_class_defs(&mut body.stmts, out);
+            },
+            CppStmt::For { init, body, .. } => {
+                if let Some(i) = init {
+                    take_block_class_defs(std::slice::from_mut(&mut **i), out);
+                }
+                take_block_class_defs(&mut body.stmts, out);
+            },
+            CppStmt::RangeFor { body, .. } => take_block_class_defs(&mut body.stmts, out),
+            CppStmt::Switch { arms, .. } => {
+                for (_, b) in arms.iter_mut() {
+                    take_block_class_defs(&mut b.stmts, out);
+                }
+            },
+            CppStmt::Try { body, catches } => {
+                take_block_class_defs(&mut body.stmts, out);
+                for c in catches.iter_mut() {
+                    take_block_class_defs(&mut c.body.stmts, out);
+                }
+            },
+            CppStmt::ThisMember(_, inner)
+            | CppStmt::ExternDecl(inner)
+            | CppStmt::Labeled { stmt: inner, .. } => {
+                take_block_class_defs(std::slice::from_mut(&mut **inner), out);
+            },
+            _ => {},
+        }
     }
 }
 
@@ -12838,6 +12958,39 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
         assert!(
             payload < caller,
             "函数实例的体就地构建 ⇒ 它用到的类必须在它**之前**, 终序: {labels:?}"
+        );
+    }
+
+    /// D308 [local.classes] + [temp.local]/1: 一枚**类实例**的成员体里那个「布局依赖
+    /// 形参」的块作用域类, 按本实例的实参重造成包围类自己的嵌套实体 —— 而且每一枚
+    /// 实例各有其一。
+    ///
+    /// 断的是**实体名**而不是「编得过」: 把 `U` 登记成一枚 TU 级 `struct:U` 也让编译
+    /// 通过, 但那是让 `holderT<char>` 与 `holderT<big>` 共用同一份布局 = 静默错值
+    /// (本站红线)。反护栏同时钉住那个短名不许出现。
+    /// 修复前的形状: sema 在语句构建处硬错
+    /// `a block-scope definition (class 'U') reached statement building (使用点: probe)`
+    /// —— 实测 13 只 generator TU 的榜首 (`gcc/vec.h:1387`)。
+    #[test]
+    fn d308_block_class_of_an_instance_is_recreated_per_instantiation() {
+        const SRC: &str = "struct big { char b[7]; };\n\
+             template<typename T> struct holderT { static int probe(); };\n\
+             template<typename T> int holderT<T>::probe() { struct U { char data[sizeof (T)]; }; U u; u.data[0] = 1; return (int)sizeof (U) + u.data[0]; }\n\
+             int drive() { return holderT<char>::probe() + holderT<big>::probe(); }\n";
+        let labels = d288_emitted_top_level_labels_of_src(SRC)
+            .expect("D308: 实例成员体里的依赖型块作用域类必须被重造并发射");
+        for want in [
+            "struct:__dcc_template_holderT_char_U",
+            "struct:__dcc_template_holderT_big_U",
+        ] {
+            assert!(
+                labels.iter().any(|l| l == want),
+                "每枚实例要有**自己的**局部类实体 (名字来自 `nested_instance_name`), 缺 {want}, 终序: {labels:?}"
+            );
+        }
+        assert!(
+            !labels.iter().any(|l| l == "struct:U"),
+            "局部类不许按源短名塌成一枚 TU 级实体 (两枚实例共用一份布局 = 静默错值), 终序: {labels:?}"
         );
     }
 }

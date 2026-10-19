@@ -4914,7 +4914,24 @@ fn substitute_type_ex(
                     }
                 }
             }
-            MangleType::ArrayDyn(Box::new(elem), sz.clone())
+            // D309 [dcl.array]/5 + [temp.dep.constexpr]: `Deferred` 边界的**表达式**里
+            // 同样可能写着模板形参 —— `gcc/vec.h:1387` 的 `char data[sizeof (T)];`
+            // 就是这一形。旧规则「Deferred 没有形参名可代入」只对**判别式**成立
+            // (不许把显式边界折成 `NonType` 定长, 那条上面已保住), 不对表达式内部的
+            // 类型代入成立: 折不动是 parser 单趟扫描的限制, 而代入实参正是让 sema
+            // 唯一的折叠入口 `fold_int_const` 有值可折的唯一出路 —— 否则每个实例都
+            // 带着 `sizeof (T)` 去排版, 报 `array bound 'sizeof (T)' is not an integer
+            // constant expression` (实测 13 只 generator TU 榜首的下一环)。
+            // `text` 保持**源码原文**: 该字段的定义就是「parser 从 `[` 与 `]` 之间精确
+            // 切出的原文」, 诊断与类型键引用它; 求值一律走 `expr`。
+            let bound = match sz {
+                ArrayBound::Deferred(b) => ArrayBound::Deferred(std::rc::Rc::new(DeferredArrayBound {
+                    text: b.text.clone(),
+                    expr: substitute_expr(&b.expr, params, args),
+                })),
+                other => other.clone(),
+            };
+            MangleType::ArrayDyn(Box::new(elem), bound)
         },
         MangleType::Template { name, args: tas } => MangleType::Template {
             name: name.clone(),
@@ -6329,6 +6346,47 @@ mod tests {
                 ArrayBound::Dep("N".into())
             )),
             "arrdyn_N_int"
+        );
+    }
+
+    /// D309 [dcl.array]/5 + [temp.dep.constexpr]: 上面那条护栏管的是**判别式** (写了
+    /// `N` 的显式边界不许被当成依赖边界折成定长), 这一条管的是**表达式内部**:
+    /// `Deferred` 边界里同样可能写着模板形参 —— `gcc/vec.h:1387` 的块作用域类
+    /// `struct U { char data[sizeof (T)]; };`。不把 `T` 代进去, 每一个实例都带着
+    /// `sizeof (T)` 去排版, sema 唯一的折叠入口没有值可折, 只能如实硬错
+    /// (`array bound 'sizeof (T)' is not an integer constant expression`, 实测 13 只
+    /// generator TU 榜首的下一环)。
+    ///
+    /// 两条断言各钉一面: 代入**必须发生**在 `expr` 上; 而 `text` 必须仍是**源码原文**
+    /// (该字段的定义就是「parser 从 `[` 与 `]` 之间精确切出的原文」, 诊断与类型键都
+    /// 引用它), 并且判别式仍是 `Deferred` —— 不许顺手折成定长 `Array`。
+    #[test]
+    fn d309_deferred_array_bound_substitutes_inside_its_expression() {
+        let params = vec!["T".to_string()];
+        let args = vec![MangleType::Int];
+        let ty = MangleType::ArrayDyn(
+            Box::new(MangleType::Char),
+            ArrayBound::Deferred(std::rc::Rc::new(DeferredArrayBound {
+                text: "sizeof (T)".to_string(),
+                expr: crate::cpp::parser::CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(
+                    MangleType::Class("T".to_string()),
+                )),
+            })),
+        );
+        let out = substitute_type(&ty, &params, &args);
+        let MangleType::ArrayDyn(_, ArrayBound::Deferred(b)) = &out else {
+            panic!("显式边界的判别式必须保持 Deferred (不许折成定长), 实得: {out:?}");
+        };
+        assert_eq!(b.text, "sizeof (T)", "text 必须保持源码原文");
+        assert!(
+            matches!(
+                &b.expr,
+                crate::cpp::parser::CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(
+                    MangleType::Int
+                ))
+            ),
+            "`sizeof (T)` 的形参必须代进边界表达式, 实得: {:?}",
+            b.expr
         );
     }
 
