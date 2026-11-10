@@ -272,6 +272,16 @@ impl Codegen {
             || Self::value_is_whole_copy(ty)
             || (matches!(Self::skip_noop_casts(rhs), Expr::CompoundLit { .. })
                 && Self::is_aggregate_shape(ty))
+            // 上游 §5.15 的**交付轴**与上面三条存储/形态轴正交：StmtExpr / 链式
+            // 赋值 / 物化过的聚合三元在 rax 里交的是缓冲地址，与对象大小无关。
+            // 缺这一轴，8 字节聚合（内核 `guard(mutex)` 的 `class_mutex_t`）会被
+            // `mov_to_stack` 把地址写进变量。两条轴只在这里并一次：站点仍只问
+            // 本函数；`assign_needs_whole_copy` 的非冲突区调用点保持原样，且它
+            // 经 `rvalue_is_buffer_addr` 的递归只收内层 `r`，不会绕回本函数。
+            // Vector 仍按本地约定留给自己那条物化+整体拷贝路径：上游
+            // `is_aggregate_shape` 含 Vector，不挡一下会把小尺寸 SIMD 改向
+            // `rep movsb` 按地址读源（见 `agg_store_is_whole_copy` 的注释）。
+            || (!matches!(ty, Type::Vector(_, _)) && Self::assign_needs_whole_copy(ty, rhs))
     }
 
     /// **D135 单一真源**: 聚合按值返回 (ret_sz > 8 且未走 Memory 类 sret / SSE-128
@@ -321,11 +331,57 @@ impl Codegen {
         matches!(Self::skip_noop_casts(e), Expr::CompoundLit { .. } | Expr::InitList { .. })
     }
 
+    /// 这条聚合赋值是否走「先把目标地址物化到一个 sret 帧槽、再整块 `rep movsb`」那一形
+    /// （发射侧在 `dispatch.rs` 的 `AggDst::Indirect` 分支，每次多占一个 8 字节地址槽）。
+    ///
+    /// 为什么要把这条判据从发射侧抽出来：规划期的 sret 预算扫描 (`emit/func_setup.rs` 的
+    /// `sret_bytes_expr`) 必须与发射侧用**同一个谓词**，否则两边口径不一致就是 E1128。
+    /// 实测 `block/blk-mq.o` 的 `blk_mq_extract_queue_requests`：`*queue_rqs = matched_rqs;`
+    /// 就是这一形（目标地址运行时可得、不是 `Ident`），发射侧要 8B（步长 16）而规划算出
+    /// `sret_need=0` ⇒ 第一个槽就压穿 spill 带顶。发射侧还多一个 `gen_lvalue_addr` 能否成功的
+    /// 条件，那个在扫描期不可知（它会发指令），所以本谓词只描述形状；形状成立时**保守地当成要
+    /// 槽**（宁可多留 16B 也不能少留 —— 多留只花帧字节，少留是硬错）。
+    pub(crate) fn assign_needs_addr_slot(lv: &Expr, ty: &Type, rhs: &Expr) -> bool {
+        !matches!(lv, Expr::Ident { .. }) && Self::assign_needs_whole_copy(ty, rhs)
+    }
+
+    /// 这条聚合赋值是否必须走「整块拷贝」通道（而不是把 rax 低 8 字节标量 store 进目标）。
+    ///
+    /// 两条轴只要有一条成立就必须整块搬:
+    ///  * **类型轴** [`Self::value_is_whole_copy`] —— 对象装不进一个寄存器（尺寸 > 8 或运行时尺寸）；
+    ///  * **交付轴** [`Self::rvalue_is_buffer_addr`] —— 右值本身在 rax 里交付的是**缓冲地址**
+    ///    (复合字面量 / 语句表达式 / 已被整块拷贝的链式赋值 / 物化过的聚合三元)，
+    ///    与对象大小无关。
+    ///
+    /// 交付轴是报告 §5.15 的那条错误：旧写法在**每个站点**各自把「小尺寸 + CompoundLit」
+    /// 硬写一遍（`dispatch.rs` 的 `is_aggregate`、本文件的 `assign_needs_addr_slot`、
+    /// `abi/call.rs` 的两处实参分类），于是 `g = ({ struct s t; …; t; })`（语句表达式，
+    /// 2 B 结构）三条都不命中，rax 里的**地址**被当 8 字节数据写进 `g`。现在两条轴各自
+    /// 只有一个真源，站点只问本函数。
+    pub(crate) fn assign_needs_whole_copy(ty: &Type, rhs: &Expr) -> bool {
+        Self::is_aggregate_shape(ty)
+            && (Self::value_is_whole_copy(ty) || Self::rvalue_is_buffer_addr(rhs))
+    }
+
     /// 聚合 **rvalue 的交付形态**: `true` = 求值后 rax 里是**缓冲地址**
     /// (内存交付), `false` = rax(:rdx) 就是**数据** (寄存器交付)。
     ///
-    /// 与上述三条轴同源: 返回轴 `needs_memory_return`、`va_arg` 交付轴
-    /// `va_arg_result_in_memory`、赋值/语句表达式的「目标地址即值」约定。
+    /// 判据按**发射端的实际交付**逐形给答案, 而不是先按大小一刀切 ——
+    /// 只有 `Call`/`VaArg`/`Cond` 三形的交付位置真正由尺寸决定 (SysV 分类 /
+    /// `gen_expr_cond` 的物化门), 其余三形的发射端**恒**交付缓冲地址:
+    ///
+    /// | 形态 | 发射端 | 交付 |
+    /// |---|---|---|
+    /// | `CompoundLit` | `gen_expr_compound_lit` 尾部 `lea -off(%r13), dst` | 恒地址 |
+    /// | `StmtExpr` | `gen_stmt_expr_value` 先整块拷进 sret 槽再 `lea` | 恒地址 |
+    /// | `Assign` | 赋值路由 [`Self::assign_needs_whole_copy`] 一旦成立, dst = 目标地址 | 与路由同判据 |
+    /// | `Call` / `VaArg` | 按 SysV 类 / `va_arg` 缓冲交付 | 由尺寸决定 |
+    /// | `Cond` | [`Self::cond_materializes_aggregate`] | 由尺寸决定 |
+    ///
+    /// 旧写法把 `value_is_whole_copy`（尺寸轴）放在最前面当总门, 于是**小聚合**的
+    /// 上述前/后三形一律被报成「寄存器交付」: `g = ({ struct s t; …; t; })` 把
+    /// 物化槽地址当 8 字节数据写进 `g`（报告 §5.15）。
+    ///
     /// 调用侧按值存实参、下标/成员基址、返值转发等所有「拿 rvalue 当源」
     /// 的地方都只准问本函数, 不得各自重写形态队集 —— 否则会出现
     /// 「把缓冲地址当数据存槽」同型错误 (被调方读出指针字节)。
@@ -334,19 +390,27 @@ impl Codegen {
         let ty = e.ty();
         // D340 —— `_Complex` / `_Imaginary` rvalue 的交付与**尺寸**无关: 求值后 rax
         // 一直是「那对分量的地址」(结果带 / 物化缓冲), 实部另在 xmm0/st(0)。
-        // 上面那道 `value_is_whole_copy` 只看 >8 的聚合, 于是 8 字节的 `_Complex int`
+        // `value_is_whole_copy` 只看 >8 的聚合, 于是 8 字节的 `_Complex int`
         // 被报成寄存器交付: 调用端把缓冲地址当 8 字节**数据**存槽, 被调方读出一个栈
         // 地址 (实测 `show_i(f())` 的 `f` 返回 `_Complex int` 交 0x7ffc…, 而 gcc 交
         // 6/7); 同一条约定在 `_Complex double` (16B) 上因为尺寸碰巧 >8 才是对的。
         // lvalue 形态 (Ident/Member/Index/Deref) 仍归各自的取址分支, 不走这里。
         let complex_by_addr = matches!(&ty, Type::Complex(_) | Type::Imaginary(_));
-        if !complex_by_addr && !Self::value_is_whole_copy(&ty) {
+        // 门取两侧的**并**：上游 `is_aggregate_shape` 不能漏（2 字节 struct 的
+        // StmtExpr 也走交付轴，§5.15），本地复数轴同样不能漏；只按本地的
+        // `value_is_whole_copy` 会把小尺寸聚合整批挡在门外。
+        if !complex_by_addr && !Self::is_aggregate_shape(&ty) {
             return false;
         }
         match e {
             Expr::Call { .. } => Self::needs_memory_return(&ty) || complex_by_addr,
             Expr::VaArg { .. } => Self::va_arg_result_in_memory(&ty) || complex_by_addr,
-            Expr::Assign { .. } | Expr::StmtExpr { .. } | Expr::CompoundLit { .. } => true,
+            // 发射端无条件把对象放进缓冲并交付其地址, 与大小无关。
+            Expr::CompoundLit { .. } => true,
+            // 上游：StmtExpr 只在聚合对象上按地址交付。
+            Expr::StmtExpr { .. } => matches!(&ty, Type::Struct(..) | Type::Union(..)),
+            // 上游：链式赋值的交付位置就是内层赋值走的那条路由。
+            Expr::Assign { r, .. } => Self::assign_needs_whole_copy(&ty, r),
             // 跨类型的 Cast 会另建物化缓冲 (`skip_noop_casts` 已把同类型的 no-op 壳剥掉),
             // 复数那一形由 `gen_expr_cast` 交分量带的地址 (上面的同源约定)。
             Expr::Cast { .. } => complex_by_addr,
@@ -355,14 +419,22 @@ impl Codegen {
             // 报告成寄存器交付会让消费端把 rax 当数据存槽 —— sqlite3 lemon
             // parser 的 `tok = (a.n==0 ? a : b);` 因此只写对 `Token.z`,
             // `Token.n` 留残值, CREATE TRIGGER 算出 7.9MB 的拷贝长度。
-            Expr::Cond { ty: cty, .. } => {
-                matches!(cty, Type::Struct(..) | Type::Union(..)) || complex_by_addr
+            Expr::Cond { .. } => {
+                Self::cond_materializes_aggregate(&ty) || complex_by_addr
             },
-
             // 具名变量 / 成员 / 下标 / 解引用等 lvalue 形态由各自的源分支
             // (取地址后按块装载) 处理, 不走 rvalue 通道。
             _ => false,
         }
+    }
+
+    /// 聚合三元是否走「两支各整块拷进帧内临时槽、交付槽地址」那一形。
+    ///
+    /// 这条判据有两个读者, 必须是同一个答案: `gen_expr_cond` 用它**选发射路径**,
+    /// [`Self::rvalue_is_buffer_addr`] 用它**报告交付形态**。两边一旦分叉,
+    /// 消费端与发射端对同一个 rax 的解释就不同 (地址 vs 数据)。
+    pub(crate) fn cond_materializes_aggregate(ty: &Type) -> bool {
+        matches!(ty, Type::Struct(..) | Type::Union(..)) && Self::value_is_whole_copy(ty)
     }
 
     /// 形态分类视图: 剥掉**同类型** (no-op) 的 `Cast` 包装。
@@ -548,22 +620,23 @@ impl Codegen {
                 // 而 gcc 得 8.5)。落到下方分量物化路径 (只求值一次)。
             } else if let Some(name) = callee_fn_sym {
                 // 本臂按符号名直调: `callee_fn_sym` 已把「Ident 但是函数指针变量」
-                // 排除在外 (见上方单一真源), 故这里只能是链接期符号。
+                // 排除在外 (见上方单一真源), 故这里只能是链接期符号。`name` 是
+                // `&String`, 与 `emit_sysv_call(direct: Option<&str>)` 同一口径
+                // （上游那侧直接绑 `Expr::Ident { name, .. }` 拿到的是 `&Ident`，
+                // 不能原样传进下面的 `Some(name)`）。
                 if name.starts_with("__builtin_") && !Self::is_fortify_builtin(name) {
-                    // 复数 builtin (conj 系列) 放行到下方 _Complex rvalue
-                    // 分量路径: gen_expr 内部走 gen_builtin 成功物化
-                    // (xmm0=实部, 虚部在临时槽), 再逐分量写入目标。
-                    // 其余未在 gen_builtin 注册的 builtin 仍走 fallback。
-                    let is_complex_builtin = matches!(
-                        name.as_str(),
-                        "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl"
-                    );
-                    if !is_complex_builtin {
-                        self.gen_unknown_builtin_fallback(name, call_ty, 0, Some(dst_off));
-                        return;
-                    }
-                    // complex builtin: 跳过下方 SysV 调用段 (gen_builtin
-                    // 已在 gen_expr 内完成物化), 落到 _Complex 分量路径
+                    // 编译器内建不能当外部符号 `call`：一律跳过下方 SysV 调用段，
+                    // 落到函数尾部的通用物化路径 —— 那条路径用 `gen_expr` 求 RHS，
+                    // 会走 `gen_builtin` 的内建实现（向量 rvalue 交付在
+                    // `vector_temp_base(0, size)`，复数在 result_off + xmm0）。
+                    //
+                    // 旧写法在这里硬列了 conj 三个名字作为唯一例外，其余 `__builtin_*`
+                    // 一律当「未实现」直接 `gen_unknown_builtin_fallback` 报错。那份名单
+                    // 与 `gen_builtin` 的 `match name` 是同一个事实的两处副本，内建加进了
+                    // `gen_builtin` 而这里没同步就会把已实现的内建误判成不支持：实测
+                    // `c = __builtin_shuffle(x, y, m)`（返回 16 字节向量 ⇒ 走聚合赋值）报
+                    // E0018，而同一内建在标量交付路径上工作正常。真正未实现的内建仍会在
+                    // `gen_expr` → `emit_call` 里得到 E0018，不损失任何诊断。
                 } else if Self::needs_memory_return(call_ty) {
                     // sret 返回: 分配隐藏指针槽, 调用后从槽拷贝到目标变量
                     let sret_off = self.alloc_sret_slot(call_ty.size());
@@ -1125,7 +1198,7 @@ impl Codegen {
                             let qwords = sz / 8;
                             let remainder = sz % 8;
                             if qwords > 0 {
-                                self.emit_insn(&Insn::mov_reg_imm32_b64(1, qwords as i32))
+                                self.emit_insn(&Insn::mov_reg_imm_compact(1, qwords as i32))
                                     .expect("typed-opcode: mov_reg_imm32_b64"); // mov rcx, imm32
                                 self.emit_insn(&Insn::noarg(
                                     crate::codegen::x86_64::opcode::NoArgOp::RepMovsq,
@@ -1133,7 +1206,7 @@ impl Codegen {
                             }
                             if remainder > 0 {
                                 let _ =
-                                    self.emit_insn(&Insn::mov_reg_imm32_b64(1, remainder as i32));
+                                    self.emit_insn(&Insn::mov_reg_imm_compact(1, remainder as i32));
                                 self.emit_insn(&Insn::noarg(
                                     crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
                                 )); // rep movsb
@@ -1166,7 +1239,7 @@ impl Codegen {
                             let qwords = sz / 8;
                             let remainder = sz % 8;
                             if qwords > 0 {
-                                self.emit_insn(&Insn::mov_reg_imm32_b64(1, qwords as i32))
+                                self.emit_insn(&Insn::mov_reg_imm_compact(1, qwords as i32))
                                     .expect("typed-opcode: mov_reg_imm32_b64"); // mov rcx, imm32
                                 self.emit_insn(&Insn::noarg(
                                     crate::codegen::x86_64::opcode::NoArgOp::RepMovsq,
@@ -1174,7 +1247,7 @@ impl Codegen {
                             }
                             if remainder > 0 {
                                 let _ =
-                                    self.emit_insn(&Insn::mov_reg_imm32_b64(1, remainder as i32));
+                                    self.emit_insn(&Insn::mov_reg_imm_compact(1, remainder as i32));
                                 self.emit_insn(&Insn::noarg(
                                     crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
                                 )); // rep movsb
@@ -1259,18 +1332,65 @@ impl Codegen {
         let qwords = sz / 8;
         let remainder = sz % 8;
         if qwords > 0 {
-            self.emit_insn(&Insn::mov_reg_imm32_b64(1, qwords as i32))
+            self.emit_insn(&Insn::mov_reg_imm_compact(1, qwords as i32))
                 .expect("typed-opcode: mov_reg_imm32_b64"); // mov rcx, imm32 (qwords)
             self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsq));
             // rep movsq
         }
         if remainder > 0 {
-            self.emit_insn(&Insn::mov_reg_imm32_b64(1, remainder as i32))
+            self.emit_insn(&Insn::mov_reg_imm_compact(1, remainder as i32))
                 .expect("typed-opcode: mov_reg_imm32_b64"); // mov rcx, imm32 (remainder)
             self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
             // rep movsb
         }
     }
+    /// 函数局部 `static` 的运行时初始化：把初始化式的**值**送进它的全局槽。
+    ///
+    /// 为什么需要这一个入口：同一个知识以前在三个发射点各拷了一份
+    /// (`emit/stmt.rs` 的 `gen_block_item`、`emit/functions.rs` 的函数顶层
+    /// 遍历、`emit/expr/dispatch.rs` 的语句表达式块), 三份都只给 `Type::Array`
+    /// 打了「逐元素写」的补丁, 其余聚合一律 `gen_expr(EVAL_BASE)` + 一次标量
+    /// `emit_global_store` —— 而聚合 rvalue 的交付物是**物化缓冲地址** (与
+    /// [`Self::rvalue_is_buffer_addr`] 同一条约定), 于是存进去的是地址而不是值。
+    /// 实测形状 (报告 §5.14, boot 卡死的真因):
+    ///
+    /// ```c
+    /// static DEFINE_SPINLOCK(early_pfn_lock);   // = (spinlock_t){ .raw_lock = … }
+    /// ```
+    /// → `mov %eax, lock(%rip)` 把 `-0x188(%r13)` 的低 32 位写进 4 字节锁字,
+    /// 后续 `queued_spin_lock_slowpath` 对锁做 `cmpxchg` 就是 #PF。
+    ///
+    /// 现在聚合目标只走 [`Self::gen_aggregate_assign_to`] 的
+    /// `AggDst::Global` 那一臂 (整块 `rep movs`), 标量保持直存。
+    pub(crate) fn gen_static_local_init(&mut self, v: &VarDecl) {
+        let Some(init) = &v.init else {
+            return;
+        };
+        if Self::is_aggregate_shape(&v.ty) {
+            // 裸花括号列表 `{…}` 没有 `Expr` 形态的物化入口 (`gen_expr` 对
+            // 非向量/非标量的 InitList 直接发 ud2), 而它与 `(T){…}` 本来就是
+            // 同一个对象表示 (判据单点在 `Codegen::static_brace_list`), 所以先
+            // 归一成复合字面量, 此后「表达式值 → 聚合目标」只剩一处实现。
+            let lit;
+            let src = match init {
+                Expr::InitList { inits, span, .. } => {
+                    lit = Expr::CompoundLit {
+                        ty: v.ty.clone(),
+                        inits: inits.clone(),
+                        span: span.clone(),
+                    };
+                    &lit
+                },
+                other => other,
+            };
+            self.gen_aggregate_assign_to(&AggDst::Global(v.name.name.clone()), &v.ty, src);
+            return;
+        }
+        // 标量: `gen_expr` 后 rax 就是数据。
+        self.gen_expr(init, Self::EVAL_BASE);
+        self.emit_global_store(0, &v.name.name);
+    }
+
     pub(crate) fn gen_init_list(&mut self, var_name: &str, ty: &Type, inits: &[InitItem]) {
         let var_off = self.var_offset(var_name);
 
@@ -1285,10 +1405,12 @@ impl Codegen {
         } else if let Some(InitItem::Expr(e)) = inits.first() {
             // 标量类型的单元素初始化 (C23 大括号初始化: double x = {1})
             self.gen_expr(e, Self::EVAL_BASE);
-            if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+            if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
                 self.emit_scalar_to_xmm0_if_needed(e, ty);
                 if matches!(ty, Type::Float) {
                     self.store_xmm32_stack(0, var_off);
+                } else if matches!(ty, Type::Float128) {
+                    self.store_xmm128_stack(0, var_off);
                 } else {
                     self.store_xmm64_stack(0, var_off);
                 }
@@ -1297,6 +1419,57 @@ impl Codegen {
             }
         }
     }
+    /// 把初始化式交付的 128 位标量（低半 rax、高半 rdx）存进 `[r13+off]` 的 16 字节目标。
+    ///
+    /// 这是 `__int128`/`unsigned __int128` 成员/元素初始化的**唯一** store 口径。
+    /// 为什么要单列一个入口：`emit_store` 对 size 不在 {1,2,4,8} 的值**不发任何指令**
+    /// （整块静默丢失，不是截断）。数组/向量分支各自拷过一份同样的补齐逻辑，
+    /// struct/union 字段分支却漏了 —— 现场（§5.22）：内核
+    /// ```c
+    /// union __u128_halves o = { .full = *(_oldp) }, n = { .full = (_new) };
+    /// ```
+    /// 初始化式的 16 字节 store 被静默丢掉，`o`/`n` 只剩前面的零初始化，
+    /// `cmpxchg16b` 的比较值/新值恒为 0:0，slub 的 `__slab_update_freelist`
+    /// 永远失败并原地重试。
+    /// 源不是 128 位时高半需按源有无符号扩展补齐，否则残留垃圾
+    /// (q8: `__int128 a[2]={3,5}` 读 a[0] 得垃圾; pr69909 的 `U f={3,5}` 同根)。
+    pub(crate) fn store_i128_from_rax_rdx(&mut self, value: &Expr, off: i64) {
+        if !matches!(value.ty(), Type::Int128 | Type::UInt128) {
+            let src_unsigned = matches!(
+                value.ty(),
+                Type::Bool
+                    | Type::UChar
+                    | Type::UShort
+                    | Type::UInt
+                    | Type::ULong
+                    | Type::ULongLong
+            );
+            if src_unsigned {
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                )); // xor rdx, rdx (零扩展)
+            } else {
+                self.emit_insn(&Insn::sign_extend_rax_to_rdx(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                )); // cqo (符号扩展)
+            }
+        }
+        self.emit_store(0, off, 8);
+        self.emit_store(2, off + 8, 8);
+    }
+
     pub(crate) fn gen_init_list_at(&mut self, base: i64, ty: &Type, inits: &[InitItem]) {
         match ty {
             Type::Array(elem_ty, _) => {
@@ -1308,10 +1481,10 @@ impl Codegen {
                     &elem_ty.base,
                     Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
                 ) {
-                    // 检查是否需要 brace elision: 首个值是标量 (非 InitList)
-                    let needs_elision = inits.iter().any(|item| {
-                        matches!(item, InitItem::Expr(e) if !matches!(e, Expr::InitList { .. }))
-                    });
+                    // 检查是否需要 brace elision: 首个值是标量 (非 `{}` / `(T){}`)
+                    let needs_elision = inits
+                        .iter()
+                        .any(|item| matches!(item, InitItem::Expr(e) if !Self::is_braced_init(e)));
                     if needs_elision {
                         effective_inits = Self::group_for_brace_elision(&elem_ty.base, inits);
                     } else {
@@ -1347,7 +1520,7 @@ impl Codegen {
                             self.gen_expr(value, Self::EVAL_BASE);
                             if matches!(
                                 &elem_ty.base,
-                                Type::Float | Type::Double | Type::LongDouble
+                                Type::Float | Type::Double | Type::LongDouble | Type::Float128
                             ) {
                                 self.emit_scalar_to_xmm0_if_needed(value, &elem_ty.base);
                             }
@@ -1356,6 +1529,8 @@ impl Codegen {
                                 self.store_xmm32_stack(0, off);
                             } else if matches!(&elem_ty.base, Type::Double | Type::LongDouble) {
                                 self.store_xmm64_stack(0, off);
+                            } else if matches!(&elem_ty.base, Type::Float128) {
+                                self.store_xmm128_stack(0, off);
                             } else {
                                 self.emit_store(0, off, elem_size);
                             }
@@ -1381,10 +1556,13 @@ impl Codegen {
                             }
                         },
                     };
-                    if let Expr::InitList { inits: nested, .. } = value {
-                        // 嵌套数组初始化 (如 int m[2][2] = {{1,2},{3,4}}):
-                        // 递归展开子数组 (任意深度), 跳过 gen_expr 对 InitList
-                        // 的简化处理; 子数组不足的尾部零填充由递归内完成
+                    if let Expr::InitList { inits: nested, .. }
+                    | Expr::CompoundLit { inits: nested, .. } = value
+                    {
+                        // 嵌套数组初始化 (如 int m[2][2] = {{1,2},{3,4}}), 或
+                        // 元素是整个聚合值的复合字面量 `(T){...}`: 递归展开
+                        // (任意深度), 跳过 gen_expr 对聚合表达式的简化处理;
+                        // 不足的尾部零填充由递归内完成
                         self.gen_init_list_at(base + (i * elem_size) as i64, &elem_ty.base, nested);
                         covered = covered.max(i + 1);
                         continue;
@@ -1440,9 +1618,30 @@ impl Codegen {
                             continue;
                         }
                     }
+                    // 聚合元素被聚合 rvalue 初始化（标识符 / 语句表达式 / 复合字面量 /
+                    // 链式赋值 / 聚合三元）：整块拷贝。尺寸轴在这里不够用 —— 8 字节
+                    // 结构体的语句表达式在 rax 里交付的是**缓冲地址**，下面
+                    // `gen_expr + emit_store` 会把地址当值存进元素（报告 §5.35）。
+                    if Self::is_aggregate_shape(&value.ty())
+                        && Self::assign_needs_whole_copy(&elem_ty.base, value)
+                    {
+                        self.gen_aggregate_assign_to(
+                            &AggDst::Local {
+                                off: base + (i * elem_size) as i64,
+                                vla: None,
+                            },
+                            &elem_ty.base,
+                            value,
+                        );
+                        covered = covered.max(i + 1);
+                        continue;
+                    }
                     self.gen_expr(value, Self::EVAL_BASE);
                     // 浮点数组元素: int 常量需要转换到 xmm0 (double a[] = {1, 2})
-                    if matches!(&elem_ty.base, Type::Float | Type::Double | Type::LongDouble) {
+                    if matches!(
+                        &elem_ty.base,
+                        Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                    ) {
                         self.emit_scalar_to_xmm0_if_needed(value, &elem_ty.base);
                     }
                     let off = base + (i * elem_size) as i64;
@@ -1450,6 +1649,11 @@ impl Codegen {
                         self.store_xmm32_stack(0, off);
                     } else if matches!(&elem_ty.base, Type::Double | Type::LongDouble) {
                         self.store_xmm64_stack(0, off);
+                    } else if matches!(&elem_ty.base, Type::Float128) {
+                        self.store_xmm128_stack(0, off);
+                    } else if matches!(&elem_ty.base, Type::Int128 | Type::UInt128) {
+                        // __int128 元素 (16B)：值模型与成员初始化同一条口径
+                        self.store_i128_from_rax_rdx(value, off);
                     } else {
                         self.emit_store(0, off, elem_size);
                     }
@@ -1478,6 +1682,9 @@ impl Codegen {
                         self.store_xmm32_stack(0, off);
                     } else if matches!(elem_ty.base, Type::Double) {
                         self.store_xmm64_stack(0, off);
+                    } else if matches!(elem_ty.base, Type::Int128 | Type::UInt128) {
+                        // __int128 向量元素 (16B)：同数组/成员分支同一条口径
+                        self.store_i128_from_rax_rdx(value, off);
                     } else {
                         self.emit_store(0, off, elem_size);
                     }
@@ -1529,7 +1736,7 @@ impl Codegen {
                                         | Type::Struct(_, _, _, _)
                                         | Type::Union(_, _, _, _)
                                 );
-                                let is_plain_value = !matches!(e, Expr::InitList { .. });
+                                let is_plain_value = !Self::is_braced_init(e);
                                 // 字符串 ↔ char 数组字段一对一 (C11 6.7.9p14):
                                 // 不能走 brace elision 的连续收集 —
                                 // struct { char a[8]; char b[8]; } = {"x","y"}
@@ -1564,7 +1771,7 @@ impl Codegen {
                                     let mut j = init_idx;
                                     while j < inits.len() {
                                         if let InitItem::Expr(expr) = &inits[j] {
-                                            if !matches!(expr, Expr::InitList { .. }) {
+                                            if !Self::is_braced_init(expr) {
                                                 collected.push(inits[j].clone());
                                                 j += 1;
                                             } else {
@@ -1607,18 +1814,14 @@ impl Codegen {
                                     continue;
                                 },
                             };
-                            // 查找位域信息 (处理直接字段和 designator 路径)
-                            let (bf_w, bf_o) =
-                                if let InitItem::Designated { designator: d, .. } = item {
-                                    match d {
-                                        Designator::Field(fname) => find_field(fields, &fname.name)
-                                            .map(|(f, _)| (f.bit_width, f.bit_offset))
-                                            .unwrap_or((None, 0)),
-                                        _ => (None, 0),
-                                    }
-                                } else {
-                                    (None, 0)
-                                };
+                            // 位域信息：沿链式设计符下潜到**最终字段**（与全局静态
+                            // 初始化路径同一真源 `designator_bitfield`）。旧写法只认
+                            // 单层 `.field`，`.bits.p = 1` 于是被当成普通标量写到字段
+                            // 起始字节上、丢掉单元内移位（报告 §5.25 的 IDT 门 p=0）。
+                            let (bf_w, bf_o) = match designator_bitfield(ty, designator) {
+                                Some((o, w)) => (Some(w), o),
+                                None => (None, 0),
+                            };
                             (resolved.0, resolved.1, Some(resolved.2), value, bf_w, bf_o)
                         },
                     };
@@ -1645,6 +1848,15 @@ impl Codegen {
                                 self.emit_store(0, store_off + j as i64, 1);
                             }
                         }
+                        // **必须前移**：`continue` 跳过的是循环底部的 `init_idx += 1`。
+                        // 漏了这句，同一个初始化项会被无限重放 —— 每圈重发一遍字符串
+                        // 的逐字节 store，`(u64, Insn)` 缓冲一路翻倍到 4.8 GiB。
+                        // 实测 `fs/proc/kcore.c` 的
+                        // `struct elf_prpsinfo prpsinfo = { .pr_fname = "vmlinux" }`
+                        // 就是这样被 OOM 杀掉的（rc=137）。位置初始化（`InitItem::Expr`
+                        // 走上面的 `is_char_array` 臂）一直有前移，只有 `.field = "..."`
+                        // 这条指定初始化器路径漏了。
+                        init_idx += 1;
                         continue;
                     }
                     if let Some(bw) = bit_w {
@@ -1690,17 +1902,32 @@ impl Codegen {
                             self.mov_imm(0, 0); // rax = 0
                             self.emit_store(0, store_off, container_size);
                         }
-                        // 生成初始化值 → rax
+                        // 三个重写槽走位域 RMW 带（每层 3 槽），不再写死 -40/-24/-32。
+                        // 那三个格是帧头的 callee-saved 保存区（cs 槽 j @ -(16+8j)）：
+                        // 以前 cs=4 恒存，本路径写进去等于毁掉被调者寄存器——只是
+                        // 大多数测试函数没用到池号、保存/恢复被 nop 掉了才没炸。
+                        // §5.42 把帧头收紧到 `16+8*cs+8*temps` 后，cs=0 的函数
+                        // 帧头只有 32B，这三个格直接落进变量区：实测
+                        // `struct tmp a = {0x123, 0xFFF000FFF000F}` 里值槽 -0x28
+                        // 与下面的结构体 b 同格、地址槽 -0x18/容器槽 -0x20 与 a 同格，
+                        // 两个结构体的初始化互相覆盖（gcc.c-torture 的 bf64-1 一族）。
+                        let depth = self.bf_rmw_depth as i64;
+                        let addr_off = self.bf_rmw_slot(depth, 0);
+                        let val_off = self.bf_rmw_slot(depth, 1);
+                        let new_off = self.bf_rmw_slot(depth, 2);
+                        // 生成初始化值 → rax（内部位域 RMW 用更深一层）
+                        self.bf_rmw_depth += 1;
                         self.gen_expr(value, Self::EVAL_BASE);
-                        // 保存值到栈临时槽: [r13-40]
+                        self.bf_rmw_depth -= 1;
+                        // 保存值到帧内新值槽
                         self.emit_insn(&Insn::mov_rm_mem(
                             false,
                             crate::codegen::shared::asm_operand::Width::B64,
                             0,
                             13,
-                            -40,
-                        )); // mov [r13-40], rax
-                            // 用 mov rax, r13 + add rax, imm32 计算地址, 保存到 [r13-24]
+                            new_off,
+                        )); // mov [r13+new_off], rax
+                            // 用 mov rax, r13 + add rax, imm32 计算地址, 保存到地址槽
                         self.emit_insn(&Insn::mov_rm_reg(
                             crate::codegen::shared::asm_operand::Width::B64,
                             0,
@@ -1720,8 +1947,8 @@ impl Codegen {
                             crate::codegen::shared::asm_operand::Width::B64,
                             0,
                             13,
-                            -24,
-                        )); // mov [r13-24], rax
+                            addr_off,
+                        )); // mov [r13+addr_off], rax
                             // 加载容器值 → rax
                         match container_size {
                             4 => {
@@ -1794,22 +2021,22 @@ impl Codegen {
                             },
                             _ => {},
                         }
-                        // 保存容器值 → [r13-32]
+                        // 保存容器值 → 容器槽
                         self.emit_insn(&Insn::mov_rm_mem(
                             false,
                             crate::codegen::shared::asm_operand::Width::B64,
                             0,
                             13,
-                            -32,
-                        )); // mov [r13-32], rax
+                            val_off,
+                        )); // mov [r13+val_off], rax
                             // 加载保存的新值 → rax
                         self.emit_insn(&Insn::mov_rm_mem(
                             true,
                             crate::codegen::shared::asm_operand::Width::B64,
                             0,
                             13,
-                            -40,
-                        )); // mov rax, [r13-40]
+                            new_off,
+                        )); // mov rax, [r13+new_off]
                             // 掩码新值: and eax, (1<<bw)-1
                         if bw < 64 {
                             let mask: u64 = (1u64 << bw) - 1;
@@ -1853,8 +2080,8 @@ impl Codegen {
                             crate::codegen::shared::asm_operand::Width::B64,
                             1,
                             13,
-                            -32,
-                        )); // mov rcx, [r13-32]
+                            val_off,
+                        )); // mov rcx, [r13+val_off]
                             // 清除目标位: and rcx, inv_mask
                         let mask: u64 = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
                         let inv_mask = !(mask << effective_bit_o);
@@ -1897,22 +2124,22 @@ impl Codegen {
                                 ));
                             }
                         }
-                        // 保存更新后的容器值回 [r13-32]
+                        // 保存更新后的容器值回容器槽
                         self.emit_insn(&Insn::mov_rm_mem(
                             false,
                             crate::codegen::shared::asm_operand::Width::B64,
                             1,
                             13,
-                            -32,
-                        )); // mov [r13-32], rcx
+                            val_off,
+                        )); // mov [r13+val_off], rcx
                             // 加载地址 → rdx
                         self.emit_insn(&Insn::mov_rm_mem(
                             true,
                             crate::codegen::shared::asm_operand::Width::B64,
                             2,
                             13,
-                            -24,
-                        )); // mov rdx, [r13-24]
+                            addr_off,
+                        )); // mov rdx, [r13+addr_off]
                             // 存储容器 (如果是最后一个位域且 reverse_sso, 需要先字节序反转)
                             // 检查是否还有后续位域在同一容器
                         let has_more_bitfields_in_container = {
@@ -1945,8 +2172,8 @@ impl Codegen {
                                         crate::codegen::shared::asm_operand::Width::B64,
                                         1,
                                         13,
-                                        -32,
-                                    )); // mov rcx, [r13-32]
+                                        val_off,
+                                    )); // mov rcx, [r13+val_off]
                                     self.emit_insn(&Insn::rol_reg_imm8_b16(1, 8)); // rol cx, 8
                                     self.emit_insn(&Insn::mov_rm_mem(
                                         false,
@@ -1962,8 +2189,8 @@ impl Codegen {
                                         crate::codegen::shared::asm_operand::Width::B64,
                                         1,
                                         13,
-                                        -32,
-                                    )); // mov rcx, [r13-32]
+                                        val_off,
+                                    )); // mov rcx, [r13+val_off]
                                     self.emit_insn(&Insn::bswap_reg(
                                         crate::codegen::shared::asm_operand::Width::B32,
                                         1,
@@ -1994,8 +2221,8 @@ impl Codegen {
                                         crate::codegen::shared::asm_operand::Width::B64,
                                         1,
                                         13,
-                                        -32,
-                                    )); // mov rcx, [r13-32]
+                                        val_off,
+                                    )); // mov rcx, [r13+val_off]
                                     self.emit_insn(&Insn::bswap_reg(
                                         crate::codegen::shared::asm_operand::Width::B64,
                                         1,
@@ -2213,15 +2440,60 @@ impl Codegen {
                                 continue;
                             }
                         }
+                        // 向量字段 (pr94482: `union U z = { .j = <vector> }`):
+                        // Struct/Union 字段已由上方 val_is_agg 块处理并 continue,
+                        // 旧路径落到 emit_store, 而它对 >8 字节尺寸不发任何指令
+                        // —— 整个 store 静默丢失, 字段保留栈残值, pr94482 因此
+                        // abort。改走聚合赋值的单一实现, 源侧物化契约
+                        // (Ident/Call/CompoundLit) 由 gen_aggregate_assign_to 统一承担。
+                        //
+                        // 门槛只看类型不看尺寸：向量无论多宽都是同一套值模型（字节在
+                        // 向量临时槽），落到下面 `gen_expr + emit_store` 存的是
+                        // `gen_vector_load` 逐元素装载后留在 rax 的**最后一个元素**：
+                        // 实测 `union { V(uint8_t,8) v; uint64_t x; } b = { .v = s }` 读
+                        // `b.x` 得 8 而非 0x0807060504030201（`struct SV a = { .v = s }`
+                        // 同样只写对首字节）。那条 `sz > 8` 是 pr94482 当时只遇到宽向量
+                        // 面留的口子，不是语义判据。
+                        if matches!(&field_ty_opt, Some(Type::Vector(_, _)))
+                            || matches!(
+                                &field_ty_opt,
+                                Some(ft) if Self::assign_needs_whole_copy(ft, value)
+                            )
+                        {
+                            let addr_slot = self.alloc_sret_slot(8);
+                            self.emit_lea_r13(0, store_off);
+                            self.store_stack(0, addr_slot); // [addr_slot] = &field
+                            let fty = field_ty_opt.clone().unwrap();
+                            self.gen_aggregate_assign_to(
+                                &AggDst::Indirect { addr_slot },
+                                &fty,
+                                value,
+                            );
+                            init_idx += 1;
+                            continue;
+                        }
                         self.gen_expr(value, Self::EVAL_BASE);
                         if let Some(ft) = &field_ty_opt {
-                            if matches!(ft, Type::Float | Type::Double | Type::LongDouble) {
+                            if matches!(
+                                ft,
+                                Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                            ) {
                                 self.emit_scalar_to_xmm0_if_needed(value, ft);
                                 if matches!(ft, Type::Float) {
                                     self.store_xmm32_stack(0, store_off);
+                                } else if matches!(ft, Type::Float128) {
+                                    self.store_xmm128_stack(0, store_off);
                                 } else {
                                     self.store_xmm64_stack(0, store_off);
                                 }
+                                init_idx += 1;
+                                continue;
+                            }
+                            // __int128 成员 (16B)：与数组/向量元素同一条 store 口径。
+                            // 漏了这一臂时 `emit_store(_, _, 16)` 静默丢掉整块 store，
+                            // 成员只剩前面的零初始化（§5.22 的内核现场）。
+                            if matches!(ft, Type::Int128 | Type::UInt128) {
+                                self.store_i128_from_rax_rdx(value, store_off);
                                 init_idx += 1;
                                 continue;
                             }
@@ -2258,10 +2530,13 @@ impl Codegen {
                 // InitList); 保险: 按标量单元素取首值写内存
                 if let Some(InitItem::Expr(e)) = inits.first() {
                     self.gen_expr(e, Self::EVAL_BASE);
-                    if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+                    if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
+                    {
                         self.emit_scalar_to_xmm0_if_needed(e, ty);
                         if matches!(ty, Type::Float) {
                             self.store_xmm32_stack(0, base);
+                        } else if matches!(ty, Type::Float128) {
+                            self.store_xmm128_stack(0, base);
                         } else {
                             self.store_xmm64_stack(0, base);
                         }
@@ -2426,9 +2701,31 @@ impl Codegen {
             _ => self.mov_imm(dst, ty.size() as i128),
         }
     }
-    fn group_for_brace_elision(elem_ty: &Type, inits: &[InitItem]) -> Vec<InitItem> {
+    /// `{...}` 或 `(T){...}`：**自带花括号**的初始化值（判据单一真源）。
+    ///
+    /// 数组元素本身是复合字面量时，它已经是**整个元素**的初始化器，不能再被
+    /// brace elision 当成扁平标量分组。旧判据只认 `Expr::InitList`，于是内核
+    /// `static_calls_table` 的 `(struct lsm_static_call){…}` 元素被按「字段数」
+    /// 拆散并与相邻元素合并：`capable[0].trampoline` 槽拿到 `capable[1].key`、
+    /// `capable[0].hl` 拿到 `capable[1].trampoline`（非 NULL ⇒ `security_add_hooks`
+    /// 跳过该槽），`capable[1].key` 拿到 static_key 地址 ⇒ boot 在
+    /// `__static_call_update` 里 `mod->static_call_sites` double fault（§5.34）。
+    pub(crate) fn is_braced_init(e: &Expr) -> bool {
+        matches!(e, Expr::InitList { .. } | Expr::CompoundLit { .. })
+    }
+
+    pub(crate) fn group_for_brace_elision(elem_ty: &Type, inits: &[InitItem]) -> Vec<InitItem> {
+        // 每组吞多少标量 = 填满一个**元素**所需的标量数。
+        // 元素本身是数组时要下钻到叶容量: `struct S b[][1]` 的元素类型是
+        // `struct S[1]`, 容量是结构体的字段数 4 —— 旧写法对 Array 只取外层
+        // 维度 (1), 于是一个标量就被当成一整行 (pr80622)。
+        // 但结构体/联合元素不能下钻: `struct S { char w[8]; }` 作为元素时,
+        // 一个字符串字面量或聚合初始化项就已填满整个 `w` 字段 (即一个元素),
+        // 必须按**字段数** (此处 1) 分组, 不能按叶标量数 (8) —— 否则
+        // `struct S p[4] = {"a","b","c","d"}` 会被错误切分 (gcc.c-torture
+        // execute/20070919-1.c 运行时 memcmp 失配触发 abort)。
         let sub_count = match elem_ty {
-            Type::Array(_, ArraySize::Const(n)) => *n,
+            Type::Array(_, _) => crate::ast::init_scalar_capacity(elem_ty),
             Type::Struct(_, fields, _, false) => {
                 // 注意: 首元素是结构体名 (String), 第二个才是字段列表;
                 // 匿名位域不可初始化, 不计入字段数
@@ -2446,11 +2743,16 @@ impl Codegen {
         let mut result = Vec::new();
         let mut idx = 0;
         while idx < inits.len() {
-            if let InitItem::Expr(Expr::InitList { .. }) = &inits[idx] {
-                // 已有花括号, 保持原样
-                result.push(inits[idx].clone());
-                idx += 1;
-            } else {
+            if let InitItem::Expr(e) = &inits[idx] {
+                if Self::is_braced_init(e) {
+                    // 已有花括号（含 `(T){...}` 复合字面量）, 保持原样: 它是一个
+                    // 完整的元素初始化器, 不能再拆
+                    result.push(inits[idx].clone());
+                    idx += 1;
+                    continue;
+                }
+            }
+            {
                 // 收集 sub_count 个标量值到一个 InitList
                 let mut group = Vec::new();
                 for _ in 0..sub_count {
@@ -2509,6 +2811,38 @@ impl Codegen {
         }
     }
 }
+/// 沿（可链式的）设计符解析到**最终字段**的位域信息 `(bit_offset, bit_width)`。
+///
+/// `resolve_designator` 只返回最终子对象的字节偏移/大小/类型；位域还需要最终
+/// 字段自己的 `bit_offset` 才能把值打包进存储单元。全局静态初始化
+/// （`elf/init_list.rs`）与运行时初始化（`gen_init_list`）原来都只对单层
+/// `Designator::Field` 取这一对，链式设计符（`.bits.p = 1`）于是落进普通标量
+/// 写：值被放在字段起始字节、单元内移位丢失。内核 `arch/x86/kernel/idt.c` 的
+/// `def_idts[]` 正是这个形状 —— IDT 门的 p 位为 0，第一个 `ud2` 就
+/// #GP(0x0032) → #DF → triple fault（报告 §5.25）。
+pub(crate) fn designator_bitfield(ty: &Type, d: &Designator) -> Option<(u32, u32)> {
+    match d {
+        Designator::Field(name) => {
+            let fields = match ty {
+                Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) => fs.as_ref(),
+                _ => return None,
+            };
+            let (f, extra) = find_field(fields, &name.name)?;
+            f.bit_width.map(|bw| (f.bit_offset + (extra as u32) * 8, bw))
+        },
+        Designator::Chain(items) => {
+            let (last, parents) = items.split_last()?;
+            let mut cur = ty.clone();
+            for sub in parents {
+                let (_, _, next) = resolve_designator(&cur, sub)?;
+                cur = next;
+            }
+            designator_bitfield(&cur, last)
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_designator(ty: &Type, d: &Designator) -> Option<(usize, usize, Type)> {
     match d {
         Designator::Field(name) => {
@@ -2525,8 +2859,14 @@ pub(crate) fn resolve_designator(ty: &Type, d: &Designator) -> Option<(usize, us
                 Type::Array(e, _) => e.base.clone(),
                 _ => return None,
             };
-            let idx = match idx_expr {
-                Expr::Int { v, .. } if *v >= 0 => *v as usize,
+            // 下标必须是编译期整数常量。此前只认 `Expr::Int` 字面量，于是
+            // `['l'] = {...}` / `[FOO_ENUM] = {...}` 这类字符常量或枚举常量
+            // 设计符被当成「解析失败」跳过，目标槽位保持 0。实测内核
+            // lib/vsprintf.c 的 `lookup_state['s']` 整张表全零，第一个
+            // printk 就在 format_decode 里报 unsupported format 并级联崩溃。
+            // const_eval 已覆盖 Char / 常量表达式 / 枚举常量，统一走它。
+            let idx = match const_eval::eval(idx_expr) {
+                Ok(v) if v >= 0 => v as usize,
                 _ => return None,
             };
             let elem_size = elem_ty.size();

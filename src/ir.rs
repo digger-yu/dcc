@@ -21,6 +21,13 @@ pub enum ValueType {
     Float {
         bits: u16,
     },
+    /// IEEE binary128 (`__float128` / `_Float128`)：113 位尾数 + 15 位指数。
+    ///
+    /// 为什么不复用 `Float { bits: 128 }`：x86-64 上 `long double` 是 x87
+    /// 扩展精度（80 位有效数，16 字节槽里只有前 10 字节有效），而 binary128 是
+    /// 严格的 IEEE 128 位格式、走 xmm0 16 字节通道。两者位型与调用约定都不同，
+    /// 塌缩成同一个 `bits: 128` 会让后端无法区分值通道，故单独成变体。
+    Float128,
     Pointer(Box<ValueType>),
     Array(Box<ValueType>, Option<usize>),
     Aggregate {
@@ -440,6 +447,7 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
         ast::Type::Float => ValueType::Float { bits: 32 },
         ast::Type::Double => ValueType::Float { bits: 64 },
         ast::Type::LongDouble => ValueType::Float { bits: 128 },
+        ast::Type::Float128 => ValueType::Float128,
         ast::Type::Fract => ValueType::Integer {
             bits: 32,
             signed: true,
@@ -906,7 +914,7 @@ const COMPLEX_BINOPS: &[BinOp] = &[
 const COMPLEX_UNOPS: &[UnOp] = &[UnOp::Neg, UnOp::Plus, UnOp::BitNot, UnOp::Not];
 
 fn is_float_ty(ty: &ValueType) -> bool {
-    matches!(ty, ValueType::Float { .. })
+    matches!(ty, ValueType::Float { .. } | ValueType::Float128)
 }
 
 fn is_vector_ty(ty: &ValueType) -> bool {
@@ -938,18 +946,22 @@ fn is_supported_float_cast(from: &ValueType, to: &ValueType) -> bool {
         return true;
     }
     // 浮点到复数的隐式转换
-    if matches!(from, ValueType::Float { .. }) && is_complex_ty(to) {
+    if is_float_ty(from) && is_complex_ty(to) {
         return true;
     }
     // 复数到浮点的转换 (取实部)
-    if is_complex_ty(from) && matches!(to, ValueType::Float { .. }) {
+    if is_complex_ty(from) && is_float_ty(to) {
         return true;
     }
+    // binary128 与 float/double/整数之间的转换全部由 libgcc TFmode 承担，
+    // 与 float/double 的那一族同权（`is_float_ty` 已含 `Float128`）。
     matches!(
         (from, to),
-        (ValueType::Float { .. }, ValueType::Float { .. })
-            | (ValueType::Float { .. }, ValueType::Integer { .. })
-            | (ValueType::Integer { .. }, ValueType::Float { .. })
+        (
+            ValueType::Float { .. } | ValueType::Float128,
+            ValueType::Float { .. } | ValueType::Float128
+        ) | (ValueType::Float { .. } | ValueType::Float128, ValueType::Integer { .. })
+            | (ValueType::Integer { .. }, ValueType::Float { .. } | ValueType::Float128)
     )
 }
 
@@ -957,6 +969,7 @@ pub fn value_type_size(ty: &ValueType) -> usize {
     match ty {
         ValueType::Void => 0,
         ValueType::Integer { bits, .. } | ValueType::Float { bits } => (*bits as usize) / 8,
+        ValueType::Float128 => 16,
         ValueType::Pointer(_) | ValueType::Function { .. } => 8,
         ValueType::Array(inner, Some(n)) | ValueType::Vector(inner, n) => {
             value_type_size(inner) * *n
@@ -1444,6 +1457,7 @@ impl ValueType {
             Self::Void => 0,
             Self::Integer { bits, .. } => (*bits as usize).div_ceil(8),
             Self::Float { bits } => (*bits as usize).div_ceil(8),
+            Self::Float128 => 16,
             Self::Pointer(_pointee) => {
                 // On all supported targets, pointers are 8 bytes (64-bit)
                 std::mem::size_of::<usize>()
@@ -1465,6 +1479,7 @@ impl ValueType {
                 let bytes = (*bits as usize).div_ceil(8);
                 bytes.min(8)
             },
+            Self::Float128 => 16,
             Self::Pointer(_) => 8,
             Self::Array(elem, _) => elem.align(),
             Self::Aggregate { .. } => 1,
@@ -1665,6 +1680,7 @@ impl Lowering {
             Type::Float => ValueType::Float { bits: 32 },
             Type::Double => ValueType::Float { bits: 64 },
             Type::LongDouble => ValueType::Float { bits: 128 },
+            Type::Float128 => ValueType::Float128,
             Type::Ptr(inner) => ValueType::Pointer(Box::new(self.lower_type(&inner.base, span))),
             Type::Array(inner, size) => ValueType::Array(
                 Box::new(self.lower_type(&inner.base, span)),
@@ -2141,8 +2157,17 @@ fn lower_inits(cx: &mut Lowering, inits: &[InitItem]) -> Vec<TypedExpr> {
 fn is_addr_target_ok(e: &Expr, names: &D742Names) -> bool {
     match e {
         Expr::Ident { .. } | Expr::String { .. } => true,
-        Expr::Index { arr, idx, .. } => is_addr_target_ok(arr, names) && const_eval::eval(idx).is_ok(),
+        Expr::Index { arr, idx, .. } => {
+            is_addr_target_ok(arr, names) && const_eval::eval(idx).is_ok()
+        },
         Expr::Member { expr, .. } => is_addr_of_member_ok(expr, names),
+        // 上游：C11 6.5.3.2p3 `&*E` ≡ `E`。内核 `sysrq_key_table[]` 的元素是
+        // `&(*(const struct sysrq_key_op *)((void *)0))`（配置关闭时的占位），
+        // 合法性与 `E` 自身一致。const_eval 已能折叠时走不到这里，
+        // 保留此臂让 `&*<地址常量链>` 与 `<地址常量链>` 同判定。
+        // D742 名册必须随递归传下去：`is_static_initializer` 的三档判据在本仓
+        // 是按名册查的，丢掉它就会把 `int g; int *p = &g;` 与未声明名混为一格。
+        Expr::Deref { e, .. } => is_static_initializer(e, names),
         Expr::CompoundLit { inits, .. } => inits.iter().all(|item| match item {
             InitItem::Expr(e) => is_static_initializer(e, names),
             InitItem::Designated { value, .. } => is_static_initializer(value, names),
@@ -2604,6 +2629,11 @@ fn is_static_initializer(expr: &Expr, names: &D742Names) -> bool {
     if const_eval::eval(expr).is_ok() {
         return true;
     }
+    // 浮点常量表达式 (如 __builtin_nan("") / __builtin_inf()) 折叠为
+    // ConstValue::Float, 也是合法的静态初始化器。
+    if matches!(const_eval::eval_full(expr, false), Ok(const_eval::ConstValue::Float(_))) {
+        return true;
+    }
     // 地址常量 (ConstValue::Addr): 指针算术/成员偏移折叠成功即为
     // 链接期可重定位常量 (C11 6.6p9), 如 &((arr + 1)->field)
     if matches!(const_eval::eval_full(expr, false), Ok(const_eval::ConstValue::Addr { .. })) {
@@ -2614,16 +2644,21 @@ fn is_static_initializer(expr: &Expr, names: &D742Names) -> bool {
         | Expr::Float { .. }
         | Expr::Char { .. }
         | Expr::String { .. }
-        | Expr::LabelAddr { .. } => true,
+        | Expr::LabelAddr { .. }
+        // 上游：复数常量字面量 (`1.0 + 2.0i` / `__builtin_complex` 的脱糖产物):
+        // 两个分量都是编译期 FloatConst, `gen_global_init_list` 会按目标
+        // 内型走 `complex_init_bytes` 逐分量编码 (gcc-dg torture/floatn-complex.h)。
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. } => true,
         // 🔴 `D742`：这一臂原本是「凡是名字都放行」，把**取值**与**地址**并成了一格 ——
         // 实测 `int g; int h = g;` gcc 响亮拒、本站收（坏 `.o`）。现在按名册分三档：可取值的（枚举常量、
         // `const` 常量对象）、退化即地址的（函数名、数组名）放行；声明过而两档都不沾的拒；名册里没有的
-        // 名字本枚闭嘴（那一格归 🔴 `D828` 未声明名）。
+        // 名字本枚闭嘴（那一格归 🔴 `D828` 未声明名）。上游的 `Ident => true` 不能并回来。
         Expr::Ident { name, .. } => {
             names.value.contains(&name.name)
                 || names.addr.contains(&name.name)
                 || !names.declared.contains(&name.name)
-        }
+        },
         Expr::SizeofTy { .. }
         | Expr::SizeofExpr { .. }
         | Expr::AlignofTy { .. }
@@ -2711,6 +2746,13 @@ fn is_addr_of_member_ok(e: &Expr, names: &D742Names) -> bool {
                 Expr::Member { expr, .. } => is_addr_of_member_ok(expr, names),
                 // 嵌套索引
                 Expr::Index { .. } => is_static_initializer(arr, names),
+                // 上游：复合字面量数组 `(&((struct X[]){...})[0].field)`。
+                // C11 6.5.2.5p5：文件作用域的复合字面量对象有静态存储期，
+                // 取它的地址是链接期可重定位常量。内核 `I915_PMU_FORMAT_ATTR()`
+                // 展开成 `(&((struct i915_str_attribute[]){ { .attr = __ATTR(...),
+                // .str = ... } })[0].attr.attr)`，以前 `_ => false` 把整张表判成 E1006。
+                // 名册同样要随递归传下去，与 D742 的三档判据保持一致。
+                Expr::CompoundLit { .. } => is_static_initializer(arr, names),
                 _ => false,
             };
             base_ok && const_eval::eval(idx).is_ok()

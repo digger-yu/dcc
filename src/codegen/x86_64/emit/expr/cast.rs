@@ -77,6 +77,30 @@ impl Codegen {
 
     /// gen_expr 中 Expr::Cast arm 的搬迁体, 逐字复制, 未改逻辑。
     pub fn gen_expr_cast(&mut self, ty: &Type, e: &Expr, dst: u8) {
+        // 转型到 `void`：值被丢弃，只需为副作用求值。
+        //
+        // 以前没有这条分支，`((void)0)`（`lua_assert` 在 NDEBUG 下的展开、
+        // `cast_void(x)` 里那个常量尾巴）会一路走到通用路径，发一条 `mov rax, 0`
+        // 然后丢掉 —— lvm.c 的 `luaV_execute` 里这种死 `mov` 有 1300+ 条，
+        // 每条 VM 指令的取指路径上都挂着三条。
+        //
+        // 内层是常量时整条不发（常量求值没有副作用）；其余照旧求值，
+        // 因为 `(void)f()` 必须真的调用 f。**不用** `expr_has_side_effects`
+        // 做这个判断：它把 `StmtExpr` 与内置函数当无副作用，而那两类里
+        // 完全可能有 call。
+        //
+        // 以前这里换过 `semantics::discarded_value_needs_code`（结构性黑名单），**已退回**：
+        // 发射器只拿得到表达式，拿不到**声明**（`VarDecl::quals`），而「这条读是不是
+        // volatile」只能由声明定。实测后果：`(void)(vglob_token)` 这种丢弃值的 volatile 读
+        // 被误删（新用例在 -O0 红：对 `vglob_token` 的引用从 1 条变成 0 条）。所以这条规则
+        // 住在 AST 层（声明完备的那一层）：`opt.rs` 的 `prune_dead_stores` 另走
+        // `discarded_statement_is_dead`，详见报告 §3.30。
+        if matches!(*ty, Type::Void) {
+            if !matches!(e, Expr::Int { .. } | Expr::Char { .. } | Expr::Float { .. }) {
+                self.gen_expr(e, dst);
+            }
+            return;
+        }
         // (v4si){...} 复合字面量：parser 降级为 Cast + InitList
         if let (Type::Vector(elem_ty, n), Expr::InitList { inits, .. }) = (ty, e) {
             self.gen_vector_init_rvalue(inits, &elem_ty.base, *n, 0);
@@ -318,6 +342,29 @@ impl Codegen {
             }
             return;
         }
+        // ── binary128 转换（单一真源）───────────────────────────────────────
+        // `__float128` 的值通道是 xmm0 的 16 字节，与任何其它浮点类型都不共
+        // 通道：x87 只有 80 位、SSE 只有 64 位，都装不下 113 位尾数。因此只要
+        // 源或目标之一是 Float128，整条转换就在这里一次完成 —— 由
+        // `emit_to_float128` 归一到 xmm0、再由 `emit_from_float128` 落到目标
+        // 通道，中间不经过任何中间格式（避免双重舍入）。
+        //
+        // 必须排在 `gen_same_size_bitcast` **之前**：Float128 与 LongDouble
+        // 同为 16 字节，否则会被当成同宽位重铸直接memcpy，把 x87 80-bit 的
+        // 位型当成 binary128 读出（静默垃圾）。
+        if matches!(src_ty, Type::Float128) || matches!(ty, Type::Float128) {
+            self.gen_expr(e, dst);
+            self.emit_to_float128(&src_ty);
+            self.emit_from_float128(ty);
+            // 整数结果落在 rax；若调用方要的是别的 GP 寄存器，搬过去。
+            // 浮点结果恒在 xmm0 / st(0)，与 `dst` 无关。
+            if dst != 0
+                && !matches!(ty, Type::Float128 | Type::Float | Type::Double | Type::LongDouble)
+            {
+                self.mov(dst, 0);
+            }
+            return;
+        }
         if self.gen_same_size_bitcast(e, ty, dst) {
             return;
         }
@@ -360,8 +407,12 @@ impl Codegen {
                 },
                 // ld → 整型：先落 f64 到 xmm0，再走下面按 xmm0 取值的既有分支。
                 // （80→64→int 存在罕见双舍入边界差，见迁移文档“仍未解决”清单）
+                // 例外：64 位 (有/无符号) 直接走 x87 精确整数转换，必须保持
+                // st(0) 不动——经 f64 会丢掉 >= 2^52 的精度。
                 _ => {
-                    self.emit_x87_to_xmm0();
+                    if !matches!(ty, Type::ULong | Type::ULongLong | Type::Long | Type::LongLong) {
+                        self.emit_x87_to_xmm0();
+                    }
                 },
             }
         }
@@ -370,6 +421,14 @@ impl Codegen {
         }
         // 类型转换
         match (&src_ty, ty) {
+            // __int128 → 浮点（显式转换）：128 位无法单条 cvtsi2sd，拆分高低
+            // 64 位会双重舍入，交 libgcc soft-fp helper 保证全舍入模式正确。
+            (
+                src @ (Type::Int128 | Type::UInt128),
+                Type::Float | Type::Double | Type::LongDouble,
+            ) => {
+                self.emit_int128_to_float(src, ty);
+            },
             (src, Type::Int128 | Type::UInt128) if !matches!(src, Type::Int128 | Type::UInt128) => {
                 if dst != 0 {
                     self.mov(0, dst);
@@ -457,7 +516,6 @@ impl Codegen {
                 // mov dst32, dst32 (零扩展 32→64) 或 mov dst64, dst64
                 let sz = ty.size();
                 if sz <= 4 {
-                    // P11: mov dst32, dst32 via MovRm B32 typed (self-MODRM, REX.R+B=0x05 when dst>=8).
                     self.emit_insn(&Insn::mov_rm_reg(
                         crate::codegen::shared::asm_operand::Width::B32,
                         dst,
@@ -534,6 +592,15 @@ impl Codegen {
                         dst,
                     ));
                 }
+                // long double 的值通道是 st(0), 不是 xmm0。cvtsi2sd 只把 (double)int
+                // 放进 xmm0; 若不搬到 st(0), 消费端 emit_store_scalar_float_at 见
+                // src_ty==LongDouble 会以为值已在 st(0) 而跳过搬运, 随后 fstp tbyte
+                // 从**空** x87 栈弹寄存器 → indefinite QNaN (局部 `ld = (ld)int`
+                // 静默变 NaN, 实测 fp-int-convert 的 (signed char)0→_Float64x=-nan)。
+                // 补一步 xmm0→st(0) (double 精度, 与 dcc 的 long double 运算精度一致)。
+                if matches!(ty, Type::LongDouble) {
+                    self.emit_xmm0_to_st0(&Type::Double);
+                }
             },
             // float/double → int
             // 浮点值按约定在 xmm0, 转换结果必须写入 dst 寄存器,
@@ -592,9 +659,15 @@ impl Codegen {
                 Type::LongDouble,
                 Type::Int | Type::Long | Type::LongLong | Type::Char | Type::Short,
             ) => {
-                // long double 内部为 double, 值已在 xmm0
-                // cvttsd2si dst, xmm0
                 let wide = matches!(ty, Type::Long | Type::LongLong);
+                // 64 位有符号走精确 x87 整数转换：值仍在 st(0)（上面已跳过
+                // emit_x87_to_xmm0），经 f64 会丢掉 >= 2^52 的精度。
+                if wide {
+                    self.emit_x87_long_double_to_int64(dst);
+                    return;
+                }
+                // long double → 窄整型：值已由上面落成 f64 到 xmm0
+                // cvttsd2si dst, xmm0
                 // cvt 的 REX 只在真的扩了字段时才发：`0x40 | 0 | 0` 是什么也不扩的裸前缀，
                 // 多占一字节并被 objdump 标成 `rex cvttsd2si`（多余位的唯一读数）。
                 let rex = (if wide { 0x08 } else { 0 }) | (if dst >= 8 { 0x04 } else { 0 });
@@ -686,7 +759,16 @@ impl Codegen {
             // 夹成 INT_MAX), 负源值钳 0。
             (
                 src @ (Type::Float | Type::Double | Type::LongDouble),
-                Type::Bool | Type::UChar | Type::UShort | Type::UInt,
+                Type::Bool,
+            ) => {
+                // 浮点 → _Bool 是 `(value != 0)`（NaN 算真），不是「先截断成整数」：
+                // `(_Bool)0.5` 必须为真（gcc 为真，§5.30 夹具 `boolwide.c`）。
+                // 值已在 xmm0（LongDouble 在 `src_is_ld` 段已落 f64，不做二次弹出）。
+                self.emit_xmm0_to_bool(dst, src);
+            },
+            (
+                src @ (Type::Float | Type::Double | Type::LongDouble),
+                Type::UChar | Type::UShort | Type::UInt,
             ) => {
                 // long double 内部为 double, 值已在 xmm0
                 self.emit_float_to_unsigned(dst, src, ty);
@@ -706,7 +788,13 @@ impl Codegen {
                 // 目标为无符号小类型: 截断到目标宽度 (零扩展语义)
                 // 目标为有符号小类型: 截断后符号扩展
                 match dst_ty {
-                    Type::Bool | Type::UChar => {
+                    Type::Bool => {
+                        // `_Bool` 不是「无符号 1 字节整数」：C11 6.3.1.2p1 要求
+                        // `(value != 0)` 归一化，而 `and $0xFF` 把 0x200 抹成 0
+                        // (§5.30: `(_Bool)0x200` 实测得 0，gcc 得 1)。
+                        self.emit_normalize_bool(dst);
+                    },
+                    Type::UChar => {
                         // P11: and dst64, 0xFF via AluRm B64 imm32 typed (REX.W=0x48|B).
                         self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
                             0x4, /* /4=and */

@@ -1,18 +1,18 @@
 u128_eq:
 push %r13
 mov %rsp,%r13
-sub $0x300,%rsp
+sub $0x70,%rsp
 <nop padding>
 mov %rdi,-0x48(%r13)
 mov %rsi,-0x40(%r13)
 mov %rdx,-0x58(%r13)
 mov %rcx,-0x50(%r13)
-mov -0x48(%r13),%rax
-mov -0x40(%r13),%rdx
+mov %rdi,%rax
+mov %rsi,%rdx
 push %rax
 push %rdx
 mov -0x58(%r13),%rax
-mov -0x50(%r13),%rdx
+mov %rcx,%rdx
 push %rax
 push %rdx
 pop %r11
@@ -26,7 +26,7 @@ cmp %r9,%rcx
 jne <u128_eq>
 cmp %r11,%r8
 jne <u128_eq>
-mov $0x1,%rax
+mov $0x1,%eax
 xor %rdx,%rdx
 pop %r15
 pop %r14

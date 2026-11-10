@@ -242,7 +242,15 @@ pub enum InstKind {
         outputs: Vec<Expr>,
         output_names: Vec<Option<String>>,
         output_constraints: Vec<String>,
-        output_vars: Vec<SsaVar>,
+        /// 与 `outputs` **逐位对齐**的输出写侧变量：只有操作数本身是 `Expr::Ident`
+        /// （写侧能在 IR 里建成一次 def）时才是 `Some`，其余形态（`"+m"(*v)`、
+        /// `"=r"(a[i])`、不可见的 `"=@ccz"(c)` …）是 `None` 占位。
+        ///
+        /// 为什么必须是 `Option` 而不是只 push 有 def 的项：重建侧按 `idx` 把版本名
+        /// 代回 `outputs[idx]`，压缩过的列表会让第 i 个 def 落到第 j 个操作数上
+        /// （§5.11：`"+m"(*v)` 被换成 `"=@ccz"` 的 `c`，`lock cmpxchgl` 于是拿条件码
+        /// 变量的帧槽当目标，写错地址 + 读回垃圾条件码，且全程无诊断）。
+        output_vars: Vec<Option<SsaVar>>,
         inputs: Vec<Operand>,
         input_names: Vec<Option<String>>,
         input_constraints: Vec<String>,
@@ -308,6 +316,14 @@ pub enum Terminator {
         targets: Vec<String>,
         default: String,
     },
+    /// `goto *expr` (computed goto): 间接跳转，但目标集合是**已知**的 ——
+    /// `targets` 就是函数里全部 label BB。为什么不写成 `Unreachable` + 手工
+    /// 塞 `succs`：后继集合是活性/支配/支配边界的输入，`term_succs` 只认终结符，
+    /// 手塞的缓存会在下一次 `refresh_cfg` 被抹掉，而「没有后继」会让每个 label
+    /// 的入值被当成「来自入口」—— 分析结论会静默偏保守或偏乐观。
+    /// 与 `SwitchTable` 的区别：没有 idx 操作数、没有值域，目标不可静态挑选，
+    /// 所以任何 pass 都不能把它折成单边。
+    Dispatch { targets: Vec<String> },
     /// 不可达
     Unreachable,
 }
@@ -459,6 +475,57 @@ pub struct Function {
     /// 各自的 AST 局部）。由 `regalloc::assign` 算一次；重建与交付都读它，
     /// 所以「哪个版本叫什么」只有一份答案。今天总是空（⇒ 产物不变）。
     pub local_splits: crate::ssa::location::Splits,
+    /// 整型字面量在**原始 AST** 里的类型：值 -> 类型（歧义则记 `None`）。
+    ///
+    /// 为什么需要这张表：`Operand::Int(i128)` 是**无类型**的，而重建回 AST 时必须给
+    /// `Expr::Int` 造一个类型。「按值的量级猜类型」把 `0xffffffffUL`（`unsigned long`）
+    /// 猜成 `long long` ⇒ 字面量的**无符号性**就在这一步丢失，串上公共类型判定后无符号
+    /// 比较拿到有符号条件码（实测 `if (u > 0xffffffffUL)` 在 -O2 得 0，应 1）。后缀是只有
+    /// 前端知道的事实，因此在 lowering 时就把它记下来，重建优先读它。
+    ///
+    /// 为什么用「值」而不是「变量」做键：常量在本 IR 里就是以值存在的，同一个值在同一
+    /// 函数内被写成不同类型时无法分辨归属 ⇒ 标成 `None`（歧义）回落到量级阶梯，即
+    /// 今天的行为 —— 命中不了时不会比今天更坏。
+    ///
+    /// **但「按值」本身就盖不住最常见的一类歧义**：`1` 既是 `int` 也是 `unsigned`，
+    /// 于是 `int x=-1; unsigned y=1; x>y` 被 SCCP 折成两个 `Operand::Int` 后，重建只能
+    /// 把 `1` 认成 `int` ⇒ 公共类型 `int` ⇒ 有符号条件码。那类形状由下面
+    /// [`Function::bin_operand_tys`]（按指令槽位记账）兜住，本表退为「无指令归属的常量」
+    /// 的第二档。
+    pub const_int_tys: HashMap<i128, Option<Type>>,
+    /// **整型** Binop 两个操作数在原始 AST 里的类型：`dest` 名 -> `(l.ty(), r.ty())`。
+    ///
+    /// 为什么需要按键到**指令**而不是按值：`Operand::Int` 无类型，而 SCCP/拷贝传播会把
+    /// **带类型的** `Operand::Var`（`y.1: UInt`）换成**无类型的** `Operand::Int(1)`，
+    /// `Expr::Cast{u64, 字面量}` 也会在下降时被折叠成裸 `Operand::Int` —— 字面量的
+    /// 无符号性与**宽度**就在这一步被销毁。被销毁的事实只有构建器知道，所以在
+    /// `Expr::Binop` 下降时按本指令的 `dest` 名记一笔；重建回 AST 时用它给「裸
+    /// `Expr::Int` 操作数」补类型，于是运算的符号性与宽度重新由**真类型**推出，
+    /// 而不是从量级猜。
+    ///
+    /// 两族实测受害者（同一件事的两个面）：
+    ///  * 符号性：`int x=-1; unsigned y=1; return x>y;` 在 -O2 得 0（应 1）。
+    ///  * **宽度**：`q = (r * (u64)0x28f5c29) >> 32;`（内核 `lib/vsprintf.c`
+    ///    的 `put_dec_full8`）里那份 `(u64)` 被折叠后，乘法只剩 32 位口径，
+    ///    发射序成了 `imul; mov %eax,%eax; shr $32` —— 先截低位再右移 32 恒得 0，
+    ///    拼出来的十进制数下标越界，PVH 启动在 `put_dec_full8+0x8a` 以 #DF 收场。
+    ///
+    /// 只在两个操作数的 AST 类型**都是整数**时记账（指针算术的 `1` 不该被刷成指针型），
+    /// 且只在操作数重建为**裸整常量**时生效 —— 其余形状原本就带着类型，不该被改写。
+    pub bin_operand_tys: HashMap<String, (Type, Type)>,
+    /// 调用实参在**原始 AST** 里的类型：`dest` 名 -> 各实参类型（只在阶梯会猜错时记）。
+    ///
+    /// 与 [`Function::bin_operand_tys`] 同源同因：`Operand::Int` 不带类型，重建回 AST
+    /// 只能按量级阶梯猜。按**实参类型**决定语义的内建（`__builtin_clzll` 的宽度、
+    /// `__builtin_clzg` 的宽窄 …）问的正是 `args[i].ty()`，猜错就换个口径算：
+    /// 内核 `mm/sparse.c` 的 `roundup_pow_of_two(4)` → `fls64(3)` →
+    /// `64 - __builtin_clzll(3ULL)` 在 -O2 拿到 1<<34（应 4），usemap 申请 1 TB 失败，
+    /// 随后 `sparse_init_subsection_map` 在 `ms->usage == NULL` 上取 `->map` —— PVH 启动
+    /// 在 `__bitmap_set+0x183` 以 #GP 收场（§5.18）。
+    ///
+    /// 只记**阶梯会猜错**的那些槽位（裸 `Expr::Int` 且其 AST 类型 ≠ `int_const_ty(值)`）：
+    /// 其余情况重建得到的就是真类型，多存一份只会让这张表在改名/克隆后变成噪音。
+    pub call_arg_tys: HashMap<String, Vec<Type>>,
 }
 
 impl Function {
@@ -485,6 +552,9 @@ impl Function {
             goto_labels: Vec::new(),
             value_loc: crate::ssa::location::LocMap::empty(),
             local_splits: crate::ssa::location::Splits::default(),
+            const_int_tys: HashMap::new(),
+            bin_operand_tys: HashMap::new(),
+            call_arg_tys: HashMap::new(),
         };
         s.add_block("entry".to_string());
         s
@@ -547,7 +617,51 @@ impl Function {
             // 把位置表一起带走」的声明，而不是 derive 的默认行为。
             value_loc: self.value_loc.fork(),
             local_splits: self.local_splits.clone(),
+            const_int_tys: self.const_int_tys.clone(),
+            bin_operand_tys: self.bin_operand_tys.clone(),
+            call_arg_tys: self.call_arg_tys.clone(),
         }
+    }
+
+    /// 记一笔整型 Binop 两个操作数在 AST 里的原始类型（仅 SSA 构建器调用；记账条件见字段注释）。
+    pub fn note_bin_operand_tys(&mut self, dest: String, l: &Type, r: &Type) {
+        self.bin_operand_tys.insert(dest, (l.clone(), r.clone()));
+    }
+
+    /// 取回该指令两个操作数在 AST 里的类型；没记过（操作数非整数、或指令由 pass 克隆而出
+    /// 的新 `dest`）则 `None` ⇒ 重建保持今天的「读字面量表 / 量级阶梯」行为。
+    pub fn bin_operand_ty(&self, dest: &str) -> Option<(Type, Type)> {
+        self.bin_operand_tys.get(dest).cloned()
+    }
+
+    /// 记一笔调用实参在 AST 里的类型（仅 SSA 构建器调用；记账条件见字段注释）。
+    pub fn note_call_arg_tys(&mut self, dest: String, tys: &[Type]) {
+        self.call_arg_tys.insert(dest, tys.to_vec());
+    }
+
+    /// 取回该调用各实参在 AST 里的类型；没记过则 `None` ⇒ 重建保持阶梯行为。
+    pub fn call_arg_ty(&self, dest: &str) -> Option<&[Type]> {
+        self.call_arg_tys.get(dest).map(|v| v.as_slice())
+    }
+
+    /// 记录一个整型字面量的**原始**类型；同值异型 ⇒ 标为歧义（`None`），不据此推类型。
+    pub fn note_const_int_ty(&mut self, v: i128, ty: &Type) {
+        use std::collections::hash_map::Entry;
+        match self.const_int_tys.entry(v) {
+            Entry::Vacant(e) => {
+                e.insert(Some(ty.clone()));
+            },
+            Entry::Occupied(mut e) => {
+                if e.get().as_ref() != Some(ty) {
+                    e.insert(None);
+                }
+            },
+        }
+    }
+
+    /// 该整型常量是否有**无歧义**的原始字面量类型。
+    pub fn const_int_ty(&self, v: i128) -> Option<Type> {
+        self.const_int_tys.get(&v).cloned().flatten()
     }
 
     pub fn add_block(&mut self, name: String) -> String {
@@ -671,7 +785,7 @@ pub(crate) fn rename_term_uses(t: &mut Terminator, map: &HashMap<String, SsaVar>
         Terminator::Ret { val: None } => {},
         Terminator::Branch { cond, .. } => rename_operand(cond, map),
         Terminator::SwitchTable { idx, .. } => rename_operand(idx, map),
-        Terminator::Jump(..) | Terminator::Unreachable => {},
+        Terminator::Jump(..) | Terminator::Unreachable | Terminator::Dispatch { .. } => {},
     }
 }
 
@@ -895,7 +1009,10 @@ pub(crate) fn term_operand_ssa_vars(t: &Terminator) -> Vec<SsaVar> {
     };
     match t {
         Terminator::Ret { val: Some(o) } => take(o),
-        Terminator::Ret { val: None } | Terminator::Jump(_) | Terminator::Unreachable => {},
+        Terminator::Ret { val: None }
+        | Terminator::Jump(_)
+        | Terminator::Unreachable
+        | Terminator::Dispatch { .. } => {},
         Terminator::Branch { cond, .. } => take(cond),
         Terminator::SwitchTable { idx, .. } => take(idx),
     }
@@ -955,9 +1072,7 @@ pub(super) fn inst_clobbers_memory(kind: &InstKind) -> bool {
         // 写后的值而非 SSA 定义点的值 —— 必须算 clobber。漏掉普通 Store 曾让重建把
         // `p = *q; *q = v; use(p)` 里的 `p` 内联成使用点重载 `*q`, 拿到 `v` (Lua
         // `luaD_anchorobj` 的 `L->top.p++` 即此形状, -O2 启动期 "table index is nil")。
-        InstKind::Store { .. }
-        | InstKind::IndexStore { .. }
-        | InstKind::MemberStore { .. } => true,
+        InstKind::Store { .. } | InstKind::IndexStore { .. } | InstKind::MemberStore { .. } => true,
         // volatile 读会与相邻的 volatile 访问定序, 同样算 clobber。
         InstKind::Load { is_volatile, .. }
         | InstKind::IndexLoad { is_volatile, .. }

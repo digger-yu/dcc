@@ -165,6 +165,9 @@ fn apply_emit_options(cg: &mut Codegen, input: &CompileInput<'_>) {
     cg.source_name = opts.source_name.clone();
     cg.line_map = opts.line_map.to_vec();
     cg.debug_level = opts.debug_level;
+    // 优化档同样下行：区内家与 A2 的护栏读的是 `Codegen::opt_level`，而 -O0 与 -O2
+    // 对同一个形状给出不同的保守决定就是「四档结果必须一致」这条口径的违反。
+    cg.opt_level = opts.opt_level;
     cg.emit_cfi = opts.debug_level > 0 || input.target.frame_pointer;
     cg.bounds_check = opts.bounds_check;
     cg.trapv = opts.trapv;
@@ -356,6 +359,17 @@ fn fill_dwarf_local_vars(
     }
     let cfa = cfa_frame_offset(target.frame_pointer) as i64;
     let arch = crate::debug::ArchKind::X86_64;
+    // 类型按「名字 + 字节数」缓存并共享：`ast_type_to_dwarf` 会把 `struct T` 的成员表
+    // 整棵展开（大结构体上百 KB），而这里每个局部变量都调一次。`sqlite3.c -g -O0` 实测
+    // 光这一步就吃掉 4.2GB（650MB → 5191MB）。
+    //
+    // 产物不受影响：局部变量的类型 DIE 一律经 `ensure_type_die`，那里本来就按名字全局
+    // 去重（先来先得），同名类型的第二棵树从来不会发射；这里只是把那棵永远不会被读到的
+    // 树省掉。键用「浅转换」取名字，与正式转换同一份代码、不展开成员，所以 O(1) 且
+    // 不会和 `ast_type_to_dwarf` 的名字漂移；再并上 byte_size 把同名的匿名声明的碰撞面
+    // 收窄（块作用域同名 tag 之类）。
+    let mut ty_cache: std::collections::HashMap<String, std::sync::Arc<crate::debug::DwarfType>> =
+        std::collections::HashMap::new();
     for f in cu.functions.iter_mut() {
         let Some((_, list)) = facts.iter().find(|(n, _)| *n == f.name) else {
             continue;
@@ -369,10 +383,45 @@ fn fill_dwarf_local_vars(
                 },
                 _ => continue,
             };
+            let shallow = crate::codegen::ast_type_to_dwarf_shallow(&v.ty);
+            let key = format!("{}\u{0}{}", shallow.name, shallow.byte_size);
+            let ty = match ty_cache.get(&key) {
+                Some(t) => t.clone(),
+                None => {
+                    let t = std::sync::Arc::new(crate::codegen::ast_type_to_dwarf(&v.ty));
+                    ty_cache.insert(key, t.clone());
+                    t
+                },
+            };
             f.local_vars.push(crate::debug::DwarfLocalVar {
                 name: v.name.clone(),
-                ty: crate::codegen::ast_type_to_dwarf(&v.ty),
+                ty,
                 location: loc,
+                // 分段位置（loclist）：同一个号只在一段 PC 里成立时，剩下的区间要回
+                // 到栈槽上。没分段位置时这一张表为空 ⇒ DWARF 侧照旧发单 exprloc。
+                ranges: v
+                    .ranges
+                    .iter()
+                    .filter_map(|r| {
+                        let l = match r.loc {
+                            crate::location::Location::Stack(off) => {
+                                crate::debug::DwarfParamLocation::fbreg(off - cfa)
+                            },
+                            crate::location::Location::Reg(rr) => {
+                                match arch.dwarf_reg_of_gp_hw(rr.n) {
+                                    Some(dr) => crate::debug::DwarfParamLocation::reg(dr),
+                                    None => return None,
+                                }
+                            },
+                            _ => return None,
+                        };
+                        Some(crate::debug::DwarfLocRange {
+                            begin_pc: r.begin_pc,
+                            end_pc: r.end_pc,
+                            loc: l,
+                        })
+                    })
+                    .collect(),
                 decl_line: v.decl_line,
             });
         }
@@ -451,6 +500,7 @@ fn build_debug_sections(
             .then_with(|| a.discriminator.cmp(&b.discriminator))
     });
 
+    debug::dbg_mem("aux:before_cu");
     let mut cu = build_dwarf_cu(module, &opts.source_name, &func_pcs, combined_line_entries);
     // Phase 6.2：把发射器采集的「局部 → 帧内位置」表填进 DWARF。以前这一步根本不存在
     // （`local_vars` 恒空），于是 `-g` 下变量一个 DIE 都没有，而 `src/ssa/regalloc.rs` 也
@@ -458,13 +508,15 @@ fn build_debug_sections(
     // 翻译成 DWARF 的说法：`%r13+off` → `DW_OP_fbreg(off - cfa)`，寄存器 → `DW_OP_regN`，
     // 溢出槽 → 它在帧里的实际偏移（与读/写路同一个 `spill_off`，不另算一份）。
     fill_dwarf_local_vars(&mut cu, &cg.debug_var_facts, target);
+    debug::dbg_mem("aux:after_cu+locals");
     let debug_opts = debug::DebugOptions {
         level: opts.debug_level,
         dwarf_version: opts.dwarf_version,
         source_name: opts.source_name.clone(),
         ..Default::default()
     };
-    let dbg = debug::build_dwarf_full(&cu, &debug_opts);
+    let dbg = debug::build_dwarf_full(cu, &debug_opts);
+    debug::dbg_mem("aux:after_full");
     cg.extra_sections.extend(debug::dwarf_elf_sections(&dbg));
 
     // .rela.debug_* —— 为 debug 节里的函数地址生成绝对重定位
@@ -473,6 +525,15 @@ fn build_debug_sections(
         (&dbg.debug_line_relocs, ".debug_line", 10_u32),
         (&dbg.debug_aranges_relocs, ".debug_aranges", 9_u32),
     ];
+    // 目标节索引与 ElfRela 的构造走同一个口子：loclist 那一组只是多一个加数，
+    // 不允许另写一份解析（否则两处对「.debug_loc 在第几个额外节」的答案会飘）。
+    let sec_index_of = |name: &str| -> u32 {
+        cg.extra_sections
+            .iter()
+            .position(|s| s.name == name)
+            .map(|i| 7 + i as u32)
+            .unwrap_or(8)
+    };
     for (src, sec_name, fallback_idx) in relocs.iter() {
         if src.is_empty() {
             continue;
@@ -503,6 +564,31 @@ fn build_debug_sections(
             relocations: debug_relocs,
             target_sec_index,
         });
+    }
+    // `.debug_loc`（方案 §4.4 的 loclist）：每一对 begin/end 都是函数**中间**的 pc，
+    // 所以必须带加数（S(f) + 函数内偏移）。与上面同一套符号解析与节索引口径。
+    if !dbg.loc_relocs.is_empty() {
+        let target_sec_index = sec_index_of(".debug_loc");
+        let loc_relocs: Vec<ElfRela> = dbg
+            .loc_relocs
+            .iter()
+            .filter_map(|(off, sym_name, addend)| {
+                let sym_idx = cg.sym_index.get(sym_name).copied()?;
+                Some(ElfRela {
+                    offset: *off,
+                    sym_index: sym_idx,
+                    rel_type: debug_abs_reloc_type(target.arch),
+                    addend: *addend,
+                })
+            })
+            .collect();
+        if !loc_relocs.is_empty() {
+            cg.extra_rela_sections.push(elf::ExtraRelaSection {
+                name: ".rela.debug_loc".to_string(),
+                relocations: loc_relocs,
+                target_sec_index,
+            });
+        }
     }
 
     // BTF 已在 build_dwarf_full 中生成，使用 dbg.btf

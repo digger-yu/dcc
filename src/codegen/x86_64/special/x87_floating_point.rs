@@ -16,9 +16,11 @@
 
 use crate::ast::*;
 use crate::codegen::shared::asm_operand::Width;
+use crate::codegen::x86_64::codegen::JumpKind;
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::opcode::{MemOperand, Operand, SimdWidth, X86_64Opcode, X87Op};
 use crate::codegen::x86_64::Codegen;
+use crate::float80;
 
 impl Codegen {
     // ════════════════════════════════════════════════════════════════════════════
@@ -41,7 +43,14 @@ impl Codegen {
             // P4: 虚数内型沿用其标量通道。IL D 已在 gen_imaginary_binop_ld
             // 与 gen_unary 中把 rvalue 放到 st(0), 不应被当成 int 经 fild 重写。
             Type::Imaginary(inner) => self.float_in_st0(&inner.base),
-            _ => !self.target.sse,
+            // `-mno-sse` 只把 float/double 改道 x87；整数/指针/聚合/向量仍走
+            // GP 寄存器。旧写法用 `_ => !self.target.sse` 兜底，`-mno-sse` 下把
+            // **任何**类型都判成「结果在 st(0)」：`gen_call_result_move` 因此
+            // 跳过 `mov dst, %rax`，`arr[f()]` 这类把返回值要求到 %rcx 的调用点
+            // 拿到的是调用前的垃圾（实测 PVH 启动在
+            // `per_cpu_ptr(&cpu_stopper, task_cpu(task))` 处以 CR2=垃圾 收场）。
+            Type::Float | Type::Double => !self.target.sse,
+            _ => false,
         }
     }
 
@@ -49,7 +58,7 @@ impl Codegen {
     /// 单一判据：帧访问出口用它决定“要不要把 rax 里的整数值搬回 dst”。
     pub fn is_scalar_float_channel_ty(&self, ty: &Type) -> bool {
         match ty {
-            Type::Float | Type::Double | Type::LongDouble => true,
+            Type::Float | Type::Double | Type::LongDouble | Type::Float128 => true,
             // P4 V4: imaginary 内型按内型判。
             Type::Imaginary(inner) => self.is_scalar_float_channel_ty(&inner.base),
             _ => false,
@@ -74,12 +83,15 @@ impl Codegen {
             (0xDB, 7, false) => 10,    // fstp m80fp
             (0xDB, 0, false) => 4,    // fild m32int (DB /0)
             (0xDF, 5, true) => 8,     // fild m64int (DF /5 + REX.W)
+            (0xDB, 7, false) => 4,    // fistp m32int (DB /7)
+            (0xDF, 7, true) => 8,     // fistp m64int (DF /7 + REX.W)
             _ => unreachable!("emit_x87_mem_at: unknown opcode/reg_field/rexw tuple (op={opcode:#x}, reg={reg_field}, rexw={rexw})"),
         };
         let op = match (opcode, reg_field) {
             (0xD9, 0) | (0xDD, 0) | (0xDB, 5) => X87Op::FldMem { width },
             (0xD9, 3) | (0xDD, 3) | (0xDB, 7) => X87Op::FstpMem { width },
             (0xDB, 0) | (0xDF, 5) => X87Op::FildMem { width },
+            (0xDB, 7) | (0xDF, 7) => X87Op::FistpMem { width },
             _ => unreachable!(),
         };
         let mem = MemOperand {
@@ -322,6 +334,12 @@ impl Codegen {
         if self.float_in_st0(ty) {
             return; // 已在 st(0)
         }
+        // __int128 → long double：x87 只有 64 位整数的 `fild`，无法直接装载
+        // 128 位；走 libgcc soft-fp helper，结果按 ABI 交付在 st(0)。
+        if matches!(ty, Type::Int128 | Type::UInt128) {
+            self.emit_int128_to_float(ty, &Type::LongDouble);
+            return;
+        }
         match ty {
             Type::Float | Type::Double => self.emit_xmm0_to_st0(ty),
             _ => self.emit_int_to_st0(ty, src),
@@ -335,6 +353,13 @@ impl Codegen {
     pub fn emit_load_scalar_float_at(&mut self, ty: &Type, base: u8) {
         if self.float_in_st0(ty) {
             self.emit_x87_fld_at(base, 0, ty); // fld tbyte / qword / dword [base]
+            return;
+        }
+        // binary128: 16 字节都是有效载荷, movss/movsd 只读 4/8 字节会**静默丢高半**
+        // (指数/尾数高位)。间接 lvalue(成员/数组元素)读取须整槽 movups 回 xmm0,
+        // 与直接变量路径 `load_xmm128_stack` 同构。
+        if matches!(ty, Type::Float128) {
+            self.emit_insn(&Insn::simd_mov_mem_base(false, SimdWidth::PS, 0, base, 0)); // movups xmm0, [base]
             return;
         }
         let pfx: u8 = if matches!(ty, Type::Float) { 0xF3 } else { 0xF2 };
@@ -378,6 +403,17 @@ impl Codegen {
         if self.float_in_st0(dst_ty) {
             self.emit_operand_to_st0(src_ty, 0); // 整数 / f32 / f64 → st(0)（精确拓宽）
             self.emit_x87_fstp_at(base, 0, dst_ty);
+            return;
+        }
+        // binary128 目标: 完整 16 字节落 [base]。值通道是 xmm0 的整 16 字节, 若源是
+        // 别的通道(整数在 rax / f32/f64 在 xmm0 低半 / long double 在 st0)须先归一到
+        // xmm0 的 binary128, 再 movups 整体存。漏这条时 f128 成员/元素会被当 __int128
+        // 从 rax:rdx 存(rax/rdx 是垃圾), 或只 movsd 存低 8 字节丢高半。
+        if matches!(dst_ty, Type::Float128) {
+            if !matches!(src_ty, Type::Float128) {
+                self.emit_to_float128(src_ty);
+            }
+            self.emit_insn(&Insn::simd_mov_mem_base(true, SimdWidth::PS, 0, base, 0)); // movups [base], xmm0
             return;
         }
         // 目标在 xmm 通道：源若落在 st(0)（long double 表达式，或 -mno-sse 目标），
@@ -511,17 +547,314 @@ impl Codegen {
         self.emit_x87_setcc_flags(op);
     }
 
-    /// 把浮点比较指令留下的 CF/ZF/PF 翻译成 rax = 0/1。
+    /// `__builtin_iseqsigl(l, r)`: x87 信令相等 (ordered equality)。
     ///
-    /// **这是全树唯一一份「无序比较的标志翻译」**: `fucomip` (x87 / `-mno-sse`) 与
-    /// `ucomiss`/`ucomisd` (SSE) 在无序时把 CF=ZF=PF=1 的布局**完全相同**, 因此 SSE 的
-    /// [`crate::codegen::x86_64::emit::expr::float::Codegen::gen_float_cmp`] 也直接调本函数,
-    /// 不再各写一份。名字里的 `x87` 是历史遗留, 语义上它们共用同一张真源。
+    /// 与 [`Self::gen_float_cmp_x87`] 的操作数装载序列完全相同, 唯一区别是
+    /// 用 **`fcomip` (DF F1, 信令)** 而非 `fucomip` (DF E9, 非信令): 任一
+    /// 操作数为 NaN (含 quiet NaN) 时 fcomip 置 x87 状态字 IE,
+    /// `fetestexcept(FE_INVALID)` 因此非零 —— 与 SSE 侧的 `comisd` 口径一致
+    /// (见 `builtins.rs` 的 `__builtin_iseqsig*` 臂)。
+    /// 结果 = ZF=1 ∧ PF=0 (有序且相等); NaN 时 ZF=PF=1 → 被 setnp 掩掉 → 0。
+    pub fn gen_iseqsig_x87(&mut self, l: &Expr, r: &Expr) {
+        // 固定 16 字节: 够装 tbyte, 且保证嵌套求值里 call 时 rsp 仍 16 字节对齐。
+        let save_bytes: u8 = 16;
+        self.gen_expr(l, Self::EVAL_BASE); // st(0) = l
+        self.emit_operand_to_st0(&l.ty(), 0);
+        self.emit_insn(&Insn::sub_rsp_imm(save_bytes as i64)); // sub rsp, 16
+        self.emit_x87_fstp_at(4, 0, &Type::LongDouble); // fstp tbyte [rsp]
+        self.expr_depth += 1;
+        self.gen_expr(r, Self::EVAL_BASE); // st(0) = r
+        self.emit_operand_to_st0(&r.ty(), 0);
+        self.expr_depth -= 1;
+        self.emit_x87_fld_at(4, 0, &Type::LongDouble); // fld tbyte [rsp] → st(0)=l
+        self.emit_insn(&Insn::add_rsp_imm(save_bytes as i64)); // add rsp, 16
+                                                               // 现在 st(0) = l, st(1) = r
+        self.emit_insn(&Insn::x87_fixed(0xDF, 0xF1)); // fcomip st(0), st(1) — 信令
+        self.emit_x87_fstp_st0(); // 弹掉残留的右操作数 (不改 EFLAGS)
+        self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Eq, 0)); // sete al (ZF=1)
+        self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Np, 3)); // setnp bl (PF=0 ⇒ 非 NaN)
+        self.emit_insn(&Insn::alu_rm_reg_reg(
+            crate::codegen::x86_64::opcode::AluOp::And,
+            crate::codegen::shared::asm_operand::Width::B8,
+            0,
+            3,
+        )); // and al, bl
+        self.emit_insn(&Insn::mov_ext(
+            false,
+            crate::codegen::shared::asm_operand::Width::B8,
+            crate::codegen::shared::asm_operand::Width::B32,
+            0,
+            0,
+        )); // movzx eax, al
+    }
+
+    /// long double 谓词内建 (isnan/isinf/isfinite/isnormal): 把实参的 **80-bit
+    /// 位型**取到 rax (低 64: 整数位+小数) 与 rdx (低 16: bit15 符号 + 15 位指数)。
+    ///
+    /// long double 的值在 st(0)/内存而非 xmm, SSE 侧那套「读 xmm 位型」的判据
+    /// 在这里全部失效 (旧代码对 long double 实参仍走 movq rax,xmm0, 读到的是
+    /// 未定义寄存器内容, 于是 isnan(ld)/isinf(ld)/isnormal(ld) 全错,
+    /// gcc-dg torture/float128-tg.c 等因此 abort)。必须先落栈再按 80-bit
+    /// 扩展精度判 (与 x86 psABI 的 80-bit 格式一致)。
+    #[allow(dead_code)]
+    pub fn gen_ld_arg_bits(&mut self, e: &Expr) {
+        use crate::codegen::shared::asm_operand::Width as W;
+        self.gen_expr(e, Self::EVAL_BASE); // st(0) = x
+        self.emit_operand_to_st0(&e.ty(), 0);
+        // 固定 16 字节: 够装 tbyte, 且嵌套求值里 call 时 rsp 仍 16 字节对齐。
+        self.emit_insn(&Insn::sub_rsp_imm(16)); // sub rsp, 16
+        self.emit_x87_fstp_at(4, 0, &Type::LongDouble); // fstp tbyte [rsp]
+                                                        // mov rax, [rsp] —— MovRm 的 dst=Reg / src=Mem 形态才是**载入**
+                                                        // (mov_rm_mem 助手是 reg→mem 的存储, 用错会把 rax 写进槽里)。
+        self.emit_insn(&Insn::new(
+            crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: W::B64,
+                dst: crate::codegen::x86_64::opcode::Operand::Reg(0, W::B64),
+                src: crate::codegen::x86_64::opcode::Operand::Mem(
+                    crate::codegen::x86_64::opcode::MemOperand {
+                        disp: 0,
+                        base: Some(4),
+                        index: None,
+                        seg: None,
+                    },
+                ),
+            },
+            &[],
+        )); // mov rax, [rsp]
+        self.emit_insn(&Insn::mov_ext_mem(false, W::B16, W::B32, 2, 4, 8)); // movzx edx, word [rsp+8]
+        self.emit_insn(&Insn::add_rsp_imm(16)); // add rsp, 16
+    }
+
+    /// 由 [`Self::gen_ld_arg_bits`] 取到的 80-bit 位型 (rax/rdx) 合成谓词结果。
+    /// `kind`: 0 = isnan, 1 = isinf (返回 ±1), 2 = isfinite, 3 = isnormal。
+    ///
+    /// 80-bit 扩展精度布局: 位 63 = 整数位 (inf/NaN 时置位), 位 0..62 = 小数;
+    /// 指数 15 位 (全 1 ⇒ inf/NaN), 符号 1 位 (bit 15)。
+    ///   isnan    = exp==0x7FFF ∧ 小数非全 0
+    ///   isinf    = exp==0x7FFF ∧ 小数全 0      (按符号返回 ±1)
+    ///   isfinite = exp != 0x7FFF
+    ///   isnormal = exp ∈ [1, 0x7FFE]
+    pub fn gen_ld_bit_predicate(&mut self, kind: u8) {
+        use crate::codegen::shared::asm_operand::Width as W;
+        use crate::codegen::x86_64::opcode::CondCode as CC;
+        // r8 = 指数字段 (gen_ld_arg_bits 的 movzx 已保证高位为 0)。
+        self.emit_insn(&Insn::mov_rm_reg(W::B64, 8, 2)); // mov r8, rdx
+        self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 8, 0x7FFF)); // and r8, 0x7FFF
+        match kind {
+            2 => {
+                // isfinite: exp != 0x7FFF
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(7, 8, 0x7FFF)); // cmp r8, 0x7FFF
+                self.emit_insn(&Insn::setcc_reg(CC::Ne, 0)); // setne al
+            },
+            3 => {
+                // isnormal: (exp-1) <= 0x7FFD ⇔ exp ∈ [1, 0x7FFE]
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(5, 8, 1)); // sub r8, 1
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(7, 8, 0x7FFD)); // cmp r8, 0x7FFD
+                self.emit_insn(&Insn::setcc_reg(CC::Be, 0)); // setbe al
+            },
+            // isnan (0) / isinf (1): 都要求 exp == 0x7FFF, 再用小数区分。
+            _ => {
+                // 先取小数判定值再动标志: `sete al` 只写 al, rax 高 56 位是残值,
+                // 若在它之后 `mov r9, rax` 会把残值当有效位一起搬走 (实测
+                // isinf(+Inf) 因此恒 0)。
+                self.emit_insn(&Insn::mov_rm_reg(W::B64, 9, 0)); // mov r9, rax
+                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b100, 9, 1)); // shl r9, 1
+                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(7, 8, 0x7FFF)); // cmp r8, 0x7FFF
+                self.emit_insn(&Insn::setcc_reg(CC::Eq, 0)); // sete al (指数全 1)
+                                                             // 小数非全 0 ⇔ (rax << 1) != 0 (左移一位丢掉整数位)
+                self.emit_insn(&Insn::test_rm_reg(W::B64, 9, 9)); // test r9, r9
+                if kind == 0 {
+                    self.emit_insn(&Insn::setcc_reg(CC::Ne, 3)); // setne bl (有小数 ⇒ NaN)
+                } else {
+                    self.emit_insn(&Insn::setcc_reg(CC::Eq, 3)); // sete  bl (无小数 ⇒ Inf)
+                }
+                self.emit_insn(&Insn::alu_rm_reg_reg(
+                    crate::codegen::x86_64::opcode::AluOp::And,
+                    W::B8,
+                    0,
+                    3,
+                )); // and al, bl
+                if kind == 1 {
+                    // isinf 返回 ±1: result = isinf * (1 - 2*sign)。
+                    // !isinf 时 eax 已是 0, 条件取负对 0 无影响, 故可直接按符号选。
+                    self.emit_insn(&Insn::mov_ext(false, W::B8, W::B32, 0, 0)); // movzx eax, al
+                    self.emit_insn(&Insn::mov_rm_reg(W::B64, 9, 0)); // mov r9, rax
+                    self.emit_insn(&Insn::unary_rm_reg(
+                        crate::codegen::x86_64::opcode::UnaryOp::Neg,
+                        W::B64,
+                        9,
+                    )); // neg r9        (r9 = -isinf)
+                    self.emit_insn(&Insn::mov_rm_reg(W::B64, 10, 2)); // mov r10, rdx
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 10, 0x8000)); // and r10, 0x8000
+                    self.emit_insn(&Insn::test_rm_reg(W::B64, 10, 10)); // test r10, r10
+                    self.emit_insn(&Insn::cmovcc_reg_reg_b64(0x45, 0, 9)); // cmovne rax, r9
+                }
+            },
+        }
+    }
+
+    /// 把 `fucomip` 留下的 CF/ZF/PF 翻译成 rax = 0/1（x87 与 SSE 无序比较共用这一份标志翻译真源）。
     ///
     /// x87 比较**没有 SF**，因此 `setl/setg` 一类有符号 cc 不可用；而 unordered
     /// 时 ZF=PF=CF=1，所以 `<`/`<=`/`==`/`!=` 必须额外用 PF 排除 unordered，
     /// 否则 NaN 会判成“小于/小于等于/相等”（旧的裸 `setb/setbe/sete` 就是错的）。
     /// `>`/`>=` 用 `seta`/`setae`：unordered 有 CF=1，天然为假。
+    /// `long double` (x87 st(0)) → 无符号 64 位 `dst`，**精确**不丢精度。
+    ///
+    /// 全程在 x87 内完成：先把 FPU 置为截断舍入 (`fldcw`)，用 `fistp` 截断到内存；
+    /// 对 [2^63, 2^64) 区间按 2^63 拆分 (该区间 `fistp` 给出带符号负结果，需补偿)。
+    /// 不经 f64 通道，因此 `0xFFFFFFFFFFFFFFFF` 这类 80-bit 可精确表示、但 f64 舍入
+    /// 会丢精度的值也能正确转换 (对比 `emit_float_to_ulong` 的 xmm0 路径)。
+    ///
+    /// 前置：st(0) = 待转换的 long double；后置：st(0) 已弹空，结果在 `dst` 寄存器。
+    pub fn emit_x87_long_double_to_uint64(&mut self, dst: u8) {
+        // 每个调用点必须生成唯一的标签：本函数在同一函数体内可能被多次调用，
+        // 若用固定名字，重复标签会让 jmp 跳到别的调用点，导致后续语句被跳过。
+        let l_hi = self.fresh_label();
+        let l_lo = self.fresh_label();
+        let l_done = self.fresh_label();
+        // scratch:
+        //   [rsp]    = 保存的原 FPU 控制字 (2B)
+        //   [rsp+8]  = fistp 结果 (8B)
+        //   [rsp+16] = 截断模式控制字 0x0F3F (2B)
+        //   [rsp+24] = long double x 的 tbyte 暂存 (10B)
+        self.emit_insn(&Insn::sub_rsp_imm(48));
+        // 先把 x 落盘，避免 fild/fistp 的栈式操作丢失它。
+        self.emit_x87_fstp_at(4, 24, &Type::LongDouble); // fstp tbyte [rsp+24]; st0 弹空
+                                                         // 写截断 CW 0x0F3F 到 [rsp+16]
+        self.mov_imm(0, 0x0F3F);
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: Width::B16,
+                dst: Operand::Mem(MemOperand {
+                    disp: 16,
+                    base: Some(4),
+                    index: None,
+                    seg: None,
+                }),
+                src: Operand::Reg(0, Width::B16),
+            },
+            &[],
+        )); // mov [rsp+16], ax
+            // 保存原 CW，并切到截断模式
+        self.emit_insn(&Insn::fcw_mem(true, 4, 0)); // fnstcw [rsp]
+        self.emit_insn(&Insn::fcw_mem(false, 4, 16)); // fldcw [rsp+16]
+                                                      // 第一次 fistp：x 截断到 [rsp+8]，并据符号位区分区间。
+        self.emit_x87_fld_at(4, 24, &Type::LongDouble); // fld tbyte [rsp+24]  → st0=x
+        self.emit_x87_mem_at(0xDF, 7, 4, 8, true); // fistp qword [rsp+8]       → st0 弹空
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: Width::B64,
+                dst: Operand::Reg(dst, Width::B64),
+                src: Operand::Mem(MemOperand {
+                    disp: 8,
+                    base: Some(4),
+                    index: None,
+                    seg: None,
+                }),
+            },
+            &[],
+        )); // mov dst, [rsp+8]
+        self.emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst)); // test dst, dst
+                                                                  // 非非负 (SF=1，即 x >= 2^63) 时落入 .hi 做 2^63 补偿；
+                                                                  // 否则直接落到 .lo（dst 已是正确结果）。
+        self.jmp_rel32(&l_lo, JumpKind::Jns);
+        // .hi: x >= 2^63
+        self.label(&l_hi);
+        self.emit_x87_fld_at(4, 24, &Type::LongDouble); // fld tbyte [rsp+24] → st0=x
+        self.emit_x87_float_imm(
+            FloatConst::LongDouble(crate::float80::from_i128(1i128 << 63)),
+            &Type::LongDouble,
+        ); // fld tbyte [rip] → st0=2^63, st1=x
+        self.emit_insn(&Insn::x87_fixed(0xDE, 0xE9)); // fsubp st(1),st(0) → st0 = x-2^63
+        self.emit_x87_mem_at(0xDF, 7, 4, 8, true); // fistp qword [rsp+8] → st0 弹空
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: Width::B64,
+                dst: Operand::Reg(dst, Width::B64),
+                src: Operand::Mem(MemOperand {
+                    disp: 8,
+                    base: Some(4),
+                    index: None,
+                    seg: None,
+                }),
+            },
+            &[],
+        )); // mov dst, [rsp+8]
+            // 补偿 2^63：置 bit 63。
+        let bts_modrm = 0xE8 | (dst & 7);
+        let mut bts = vec![0x48u8]; // REX.W
+        if dst >= 8 {
+            bts[0] |= 0x01; // REX.B
+        }
+        bts.extend_from_slice(&[0x0F, 0xBA, bts_modrm, 0x3F]); // bts dst, 63
+        self.emit_insn(&Insn::raw_bytes(&bts));
+        self.jmp_rel32(&l_done, JumpKind::Jmp);
+        // .lo: x < 2^63，dst 已是正确结果，无需补偿。
+        self.label(&l_lo);
+        // .done
+        self.label(&l_done);
+        self.emit_insn(&Insn::fcw_mem(false, 4, 0)); // fldcw [rsp]  (恢复原 CW)
+        self.emit_insn(&Insn::add_rsp_imm(48));
+    }
+
+    /// `long double` (x87 st(0)) → 有符号 64 位 `dst`，**精确**不丢精度。
+    ///
+    /// 与无符号版同源：`long double → int64` 若经 f64 通道 (`emit_x87_to_xmm0`
+    /// + `cvttsd2si`) 会把 >= 2^52 的值舍入掉，例如 2^63-2 被舍入成 2^63 后
+    /// 被饱和成 2^63-1、-(2^63-1) 直接变成 -2^63。这里直接在 x87 内用
+    /// `fistp` (置截断舍入) 转换，保持全 80-bit 精度。
+    ///
+    /// 前置：st(0) = 待转换的 long double；后置：st(0) 已弹空，结果在 `dst`。
+    pub fn emit_x87_long_double_to_int64(&mut self, dst: u8) {
+        // scratch:
+        //   [rsp]    = 保存的原 FPU 控制字 (2B)
+        //   [rsp+8]  = fistp 结果 (8B)
+        //   [rsp+16] = 截断模式控制字 0x0F3F (2B)
+        //   [rsp+24] = long double x 的 tbyte 暂存 (10B)
+        self.emit_insn(&Insn::sub_rsp_imm(48));
+        self.emit_x87_fstp_at(4, 24, &Type::LongDouble); // fstp tbyte [rsp+24]; st0 弹空
+        self.mov_imm(0, 0x0F3F);
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: Width::B16,
+                dst: Operand::Mem(MemOperand {
+                    disp: 16,
+                    base: Some(4),
+                    index: None,
+                    seg: None,
+                }),
+                src: Operand::Reg(0, Width::B16),
+            },
+            &[],
+        )); // mov [rsp+16], ax
+        self.emit_insn(&Insn::fcw_mem(true, 4, 0)); // fnstcw [rsp]
+        self.emit_insn(&Insn::fcw_mem(false, 4, 16)); // fldcw [rsp+16]
+        self.emit_x87_fld_at(4, 24, &Type::LongDouble); // fld tbyte [rsp+24] → st0=x
+        self.emit_x87_mem_at(0xDF, 7, 4, 8, true); // fistp qword [rsp+8]      → st0 弹空
+        self.emit_insn(&Insn::fcw_mem(false, 4, 0)); // fldcw [rsp] (恢复原 CW)
+        self.emit_insn(&Insn::new(
+            X86_64Opcode::MovRm {
+                rip_relative: false,
+                width: Width::B64,
+                dst: Operand::Reg(dst, Width::B64),
+                src: Operand::Mem(MemOperand {
+                    disp: 8,
+                    base: Some(4),
+                    index: None,
+                    seg: None,
+                }),
+            },
+            &[],
+        )); // mov dst, [rsp+8]
+        self.emit_insn(&Insn::add_rsp_imm(48));
+    }
+
     pub fn emit_x87_setcc_flags(&mut self, op: BinOp) {
         match op {
             BinOp::Gt => {
@@ -719,6 +1052,9 @@ impl Codegen {
                     f.to_le_bytes().to_vec()
                 }
             },
+            // binary128 不会走 x87 通道（值通道是 xmm0），到达这里只能是被当作
+            // 80-bit 解释的错误用法；退回 80-bit 零，避免编译崩溃。
+            crate::ast::FloatConst::Float128(_) => vec![0; if is_ld { 10 } else { 8 }],
         };
         let key = format!(
             "x87f_{}",
@@ -745,11 +1081,14 @@ impl Codegen {
         } else {
             (0xDDu8, 0x05u8)
         };
-        let at = self.pos();
-        self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
         // x87 fld [rip+disp32] 是 6 字节指令 (disp32 @ byte 2),
-        // 不同于 SSE movsd/movss 的 8 字节 (disp32 @ byte 4).
-        self.x87_float_refs.push((at, off as u64));
+        // 不同于 SSE movsd/movss 的 8 字节 (disp32 @ byte 4)。
+        //
+        // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家 S4），
+        // 发射前拿的 `pos()` 会被推前，补丁就落到上一条中间。
+        if let Some(at) = self.emit_insn_head(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0])) {
+            self.x87_float_refs.push((at, off as u64));
+        }
     }
 
     /// x87 浮點二元運算: st(0) = st(0) op st(1), 然後彈出 st(0)

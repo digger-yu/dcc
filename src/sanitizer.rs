@@ -64,6 +64,16 @@ pub struct SanitizerFlags {
     pub cov_trace_switch: bool,
     /// `-fsanitize-coverage=8bit-counters` counter init callbacks.
     pub cov_8bit_counters: bool,
+    /// `-fsanitize-coverage=trace-pc-guard`：每边一个 `unsigned int` guard 计数器。
+    ///
+    /// 与 `kcov`（`trace-pc`：每块一次 `__sanitizer_cov_trace_pc()`）必须是两回事：
+    /// gcc/clang 在 `trace-pc` 下**不发** guard 数组，而 dcc 的 guard 数组是往函数体里
+    /// 插一条 `static unsigned int __dcc_cov_guards_N[16]` 声明 —— 静态局部声明会让
+    /// `body_is_splicable` 判「体不可整体搬移」，于是所有 `__always_inline` 助手都不再
+    /// 展开。实测 allmodconfig 里 13/39 个 TU 因此编不过：`arch_static_branch()` 留在
+    /// 外联副本里，`"i"(key)` 拿不到常量 ⇒ `impossible constraint in 'asm'`。内核
+    /// `CONFIG_KCOV` 用的正是 `-fsanitize-coverage=trace-pc`。
+    pub cov_trace_pc_guard: bool,
     /// `-fsanitize-coverage=pc-table` PC table init callbacks.
     pub cov_pc_table: bool,
     /// `-fsanitize=fuzzer` (san-coverage + compare + switch)
@@ -84,7 +94,32 @@ pub struct SanitizerFlags {
     pub cfi_unrelated_cast: bool,
     /// `-fsanitize=cfi-mfcall` (member function call type check)
     pub cfi_mfcall: bool,
+    /// GCC/Clang 认得、但 dcc **当前没有对应插桩**的 `-fsanitize=<check>` 子项。
+    ///
+    /// 为什么要单独记：这些名字是标准拼写，拒绝它们就等于让内核构建直接断掉
+    /// ——`scripts/Makefile.ubsan` 按 `CONFIG_UBSAN_BOOL`/`CONFIG_UBSAN_ENUM`/
+    /// `CONFIG_UBSAN_ARRAY_BOUNDS` 无条件递过来 `-fsanitize=bool` 等（这几项不像
+    /// `UBSAN_BOUNDS_STRICT` 那样有 `cc-option` 探测可退），报「不认识的 sanitizer」
+    /// 会把每个 TU 砸在命令行上。但它们也不能默默假装支持：那个位就是
+    /// 「收下了、没插桩」的账，`cli.rs` 把 `accepted_only_note()` 当警告发出去。
+    ///
+    /// 不能把它们映射到 `ubsan`：dcc 的 UBSan 只有一个开关（一开就是全家），
+    /// 而配置只要 bool/enum 这两类检查 —— 多插的 `type_mismatch`/`alignment` 检查会
+    /// 改掉内核运行期行为（而 `CONFIG_UBSAN_ALIGNMENT=n` 时 gcc 根本不发它们）。
+    pub ubsan_accepted_only: u32,
 }
+
+// `ubsan_accepted_only` 的位定义（一个检查一位）。
+// bounds 一族不在表里：它们直接保持「不支持」报错，让 Kconfig 的 `cc-option` 探测
+// 把 `CONFIG_UBSAN_BOUNDS` 关掉（见 `apply_sanitize_name` 的 ②）。
+pub const UBSAN_ONLY_BOOL: u32 = 1 << 0;
+pub const UBSAN_ONLY_ENUM: u32 = 1 << 1;
+
+/// 位 → 可读的检查名（按固定顺序，给警告用）。
+const UBSAN_ONLY_NAMES: &[(u32, &str)] = &[
+    (UBSAN_ONLY_BOOL, "bool"),
+    (UBSAN_ONLY_ENUM, "enum"),
+];
 
 impl SanitizerFlags {
     /// 从 `-fsanitize=*` / `-fsanitize-coverage` 等 CLI 字符串解析。
@@ -118,7 +153,12 @@ impl SanitizerFlags {
 
     fn apply_coverage_name(name: &str, f: &mut Self) -> Result<(), CliError> {
         match name {
-            "trace-pc" | "trace-pc-guard" | "coverage" => f.kcov = true,
+            "trace-pc" => f.kcov = true,
+            "trace-pc-guard" => {
+                f.kcov = true;
+                f.cov_trace_pc_guard = true;
+            },
+            "coverage" => f.kcov = true,
             "trace-cmp" => {
                 f.kcov = true;
                 f.cov_trace_cmp = true;
@@ -181,7 +221,32 @@ impl SanitizerFlags {
                 f.cov_trace_cmp = true;
                 f.cov_trace_switch = true;
             },
-            "coverage" | "trace-pc" | "trace-pc-guard" => f.kcov = true,
+            "coverage" | "trace-pc" => f.kcov = true,
+            "trace-pc-guard" => {
+                f.kcov = true;
+                f.cov_trace_pc_guard = true;
+            },
+            // GCC/Clang 的 UBSan 子项分三类处理：
+            // ① `bool`/`enum` 只记位 + 警告：内核 `lib/Kconfig.ubsan` 里这两项**没有**
+            //   `cc-option` 探测可退（`config UBSAN_BOOL default y`），报不支持就是每个 TU
+            //   碎在命令行上；但也不能直接映射到 `ubsan` —— dcc 的 UBSan 只有一个开关，一开
+            //   就是 type_mismatch/alignment 全家，那是配置没要的运行期行为改变。
+            // ② bounds 一族故意继续报错：`CC_HAS_UBSAN_ARRAY_BOUNDS`/
+            //   `CC_HAS_UBSAN_BOUNDS_STRICT` 就是 `def_bool $(cc-option,...)`，拒绝让探测
+            //   回答「不支持」，Kconfig 自己会把 `UBSAN_BOUNDS` 关掉（它的 `depends on` 就
+            //   是那两个 CC_HAS_*），旗标根本不会到达真编译 —— 这正是 Kconfig 设计好的退路，
+            //   比「假装支持但什么都不做」诚实。
+            // ③ dcc 现有插桩能对应上的那几类 → `ubsan`。
+            "bool" => f.ubsan_accepted_only |= UBSAN_ONLY_BOOL,
+            "enum" => f.ubsan_accepted_only |= UBSAN_ONLY_ENUM,
+            "shift" | "integer-divide-by-zero" | "division-by-zero" | "unreachable"
+            | "return" | "return-type" | "null" | "null-check" | "alignment"
+            | "misaligned-access" | "object-size" | "signed-integer-overflow"
+            | "unsigned-integer-overflow" | "float-cast-overflow" | "vla-bound"
+            | "pointer-overflow" | "builtin" | "vptr" | "function"
+            | "undefined" => {
+                f.ubsan = true;
+            },
             _ => return Err(CliError::new(&format!("unsupported sanitizer: {}", name))),
         }
         Ok(())
@@ -202,6 +267,21 @@ impl SanitizerFlags {
             || self.msan
             || self.dfsan
             || self.any_cfi()
+    }
+
+    /// 「收下了但没插桩」的 UBSan 子项 → 一行可读名单；没这类项时返回 `None`。
+    ///
+    /// `cli.rs` 把它当警告发：不能只到运行期才发现「配置要的边界检查其实没做」。
+    pub fn accepted_only_note(&self) -> Option<String> {
+        if self.ubsan_accepted_only == 0 {
+            return None;
+        }
+        let names: Vec<&str> = UBSAN_ONLY_NAMES
+            .iter()
+            .filter(|(bit, _)| self.ubsan_accepted_only & bit != 0)
+            .map(|(_, name)| *name)
+            .collect();
+        Some(names.join(", "))
     }
 
     /// TU 级 init 是否需要在首个函数前插入。
@@ -231,8 +311,15 @@ impl SanitizerFlags {
     }
 
     /// 边覆盖 guard 计数器 (trace-pc-guard)。
+    ///
+    /// `kcov` 单独不再进来：理由见 `cov_trace_pc_guard` 字段注释（guard 数组的静态
+    /// 局部声明会把 `__always_inline` 的体内联全灭）。`fuzzer`/`8bit-counters`/`pc-table`
+    /// 确实需要每边计数器，保持原样。
     pub fn needs_edge_coverage(&self) -> bool {
-        self.kcov || self.cov_8bit_counters || self.cov_pc_table || self.fuzzer
+        self.cov_trace_pc_guard
+            || self.cov_8bit_counters
+            || self.cov_pc_table
+            || self.fuzzer
     }
 
     /// KCSAN 内存访问 watchpoint。
@@ -401,15 +488,22 @@ fn collect_func_calls(func: &FuncDecl, callees: &mut HashSet<String>) {
 
 fn collect_calls_in_block(block: &Block, callees: &mut HashSet<String>) {
     for item in &block.items {
-        match item {
-            BlockItem::Stmt(s) => collect_calls_in_stmt(s, callees),
-            BlockItem::Decl(Decl::Func(f)) => {
-                if let Some(body) = &f.body {
-                    collect_calls_in_block(body, callees);
-                }
-            },
-            _ => {},
-        }
+        collect_calls_in_item(item, callees);
+    }
+}
+
+/// 单个 `BlockItem` 的调用收集。存在的理由与 `ssa::structure::item_has_unstructured_flow`
+/// 同一条：`Stmt::Switch.prelude` 是 `Vec<BlockItem>` 而不是 `Block`，没有这个入口就得为
+/// prelude 造一个临时 `Block`，而那样一来「prelude 与普通块同进同退」这条判据没有着力点。
+fn collect_calls_in_item(item: &BlockItem, callees: &mut HashSet<String>) {
+    match item {
+        BlockItem::Stmt(s) => collect_calls_in_stmt(s, callees),
+        BlockItem::Decl(Decl::Func(f)) => {
+            if let Some(body) = &f.body {
+                collect_calls_in_block(body, callees);
+            }
+        },
+        _ => {},
     }
 }
 
@@ -450,8 +544,18 @@ fn collect_calls_in_stmt(stmt: &Stmt, callees: &mut HashSet<String>) {
             collect_calls_in_stmt(body, callees);
         },
         Stmt::Block { b, .. } => collect_calls_in_block(b, callees),
-        Stmt::Switch { expr, cases, .. } => {
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
             collect_calls_in_expr(expr, callees);
+            // prelude（第一个 `case` 之前的语句与声明）里同样可能有调用：只看 cases 会
+            // 把「只在 prelude 里出现的被调函数」漏出调用图。
+            for it in prelude {
+                collect_calls_in_item(it, callees);
+            }
             for c in cases {
                 collect_calls_in_block(&c.body, callees);
             }
@@ -546,6 +650,8 @@ fn instrument_func(func: &mut FuncDecl, flags: SanitizerFlags, ctx: &mut Instrum
             ubsan: func_flags.ubsan,
             kcsan: func_flags.kcsan,
             kcov: false,
+            cov_trace_pc_guard: false,
+            ubsan_accepted_only: 0,
             cov_trace_cmp: false,
             cov_trace_switch: false,
             cov_8bit_counters: func_flags.cov_8bit_counters,
@@ -799,7 +905,12 @@ fn instrument_stmt(
         Stmt::Block { b, .. } => {
             instrument_block(&mut b.items, flags, ctx, guard_var, guard_base);
         },
-        Stmt::Switch { expr, cases, .. } => {
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
             // switch dispatch trace:fuzzer 模式下,把 expr 与 cases[].val
             // 收集后 emit `__sanitizer_cov_trace_switch`.
             if flags.needs_switch_trace() {
@@ -815,6 +926,10 @@ fn instrument_stmt(
                 }
             }
             instrument_expr(expr, flags, ctx, guard_var, guard_base);
+            // prelude 是「第一个 case 之前那些会真的执行」的语句：漏掉它等于那一段
+            // 代码永久不出现在插桩覆盖面里（实测同一个 walker 族在调用图上已经
+            // 因为漏 prelude 删过只被 prelude 调用的 static 函数）。
+            instrument_block(prelude, flags, ctx, guard_var, guard_base);
             for case in cases.iter_mut() {
                 if let Some(gv) = guard_var {
                     let g = ctx.next_guard();
@@ -931,10 +1046,13 @@ fn instrument_expr(
             } else {
                 None
             };
-            // 标量赋值:不再 walk l (l 通常是 Ident / Index / Member)
-            if !matches!(l.as_ref(), Expr::Ident { .. }) {
-                instrument_expr(l, flags, ctx, guard_var, guard_base);
-            }
+            // 标量赋值的目标：本层访存是**写**（由上面的 target_kind 那一条 store 检查负责），
+            // 不能再给顶层套一层 load 检查；只下探地址计算里嵌的读。
+            // 旧写法直接 `instrument_expr(l)`，于是 `q->head = t` 的 LHS 被套成
+            // `Comma{__asan_load4(&q->head), q->head}`，而 store 检查的入参是
+            // `AddrOf{那个 Comma}` —— `AddrOf` 认不出这个形状，整条地址计算被吞掉，
+            // `__asan_store4` 收到的是上一条指令留在 %rax 里的残值（实测值错但不报）。
+            instrument_store_target(l, flags, ctx, guard_var, guard_base);
             ExprKind::Assign(target_kind)
         },
         Expr::Deref { e, ty, .. } => {
@@ -1523,7 +1641,7 @@ fn int_range(ty: &Type) -> (i128, i128) {
 
 /// 判断类型是否为 float/double/long double。
 fn is_float_ty(ty: &Type) -> bool {
-    matches!(ty, Type::Float | Type::Double | Type::LongDouble)
+    matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
 }
 
 /// 判断 cast 是否为 float→int (UBSAN float-cast 触发条件)。
@@ -1675,6 +1793,37 @@ fn chain_mem_checks(checks: Vec<Expr>, inner: Expr, span: &Span, ty: Type) -> Ex
         };
     }
     acc
+}
+
+/// 赋值/自增目标的插桩：**顶层那一层的访存是写**（已有 store 检查负责），不得再
+/// 包一层 load 检查；但地址计算里嵌的读（`q->p[i] = x` 里对 `q->p` 的读、下标表达式
+/// 里的访存）必须照常插桩。
+///
+/// 点成员（`s.f` / `a[i].f`）的基座是 lvalue 而不是读，故同样下探；类型转换不改变
+/// 「是不是读」这个事实，跟着穿透。其余形状（`Ident` 等）本就没有顶层访存，直接走
+/// 通用路径。
+fn instrument_store_target(
+    l: &mut Expr,
+    flags: SanitizerFlags,
+    ctx: &mut InstrumentCtx,
+    guard_var: Option<&str>,
+    guard_base: u32,
+) {
+    match l {
+        // `*p = v`：读 `p` 本身不是访存（p 是个变量值），但 `p` 的表达式里可能有。
+        Expr::Deref { e, .. } => instrument_expr(e, flags, ctx, guard_var, guard_base),
+        Expr::Index { arr, idx, .. } => {
+            instrument_expr(arr, flags, ctx, guard_var, guard_base);
+            instrument_expr(idx, flags, ctx, guard_var, guard_base);
+        },
+        // `->`：基座是指针变量的**值**，不是访存；`.`：基座是 lvalue，也不是访存。
+        // 两者同处理，所以这里不拆开 `is_arrow`（它在本臂里用不到）。
+        Expr::Member { expr, .. } => {
+            instrument_expr(expr, flags, ctx, guard_var, guard_base);
+        },
+        Expr::Cast { e, .. } => instrument_store_target(e, flags, ctx, guard_var, guard_base),
+        other => instrument_expr(other, flags, ctx, guard_var, guard_base),
+    }
 }
 
 /// 根据当前启用的 sanitizer 生成内存访问检查调用列表 (按序执行)。
@@ -2534,8 +2683,12 @@ fn wrap_with_cfi_check(callee: &Expr, type_hash: u64, span: &Span) -> Expr {
 /// 根据函数类型计算 CFI type hash (FNV-1a 64-bit)。
 /// 用于运行时比较 callee 签名是否匹配。
 fn cfi_type_hash(ty: &Type) -> u64 {
-    // 简化: 使用类型的字符串表示的 FNV-1a hash
-    let s = format!("{:?}", ty);
+    // 串用 `Type::identity_tag`（确定且有界）, 不用派生 `Debug`：`Debug` 按树展开
+    // 聚合类型的字段, 内核那种共享 DAG 类型（`struct page` 等）会按层翻倍到 GB 级
+    // 分配失败。身份串给不出（过大/成环）时退化到尺寸+对齐, 仍是确定的。
+    let s = ty
+        .identity_tag()
+        .unwrap_or_else(|| format!("#sz{}#al{}", ty.size(), ty.align()));
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         hash ^= *b as u64;
@@ -3026,8 +3179,17 @@ mod tests {
                     collect_call_names_stmt(e, out);
                 }
             },
-            Stmt::Switch { expr, cases, .. } => {
+            Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
                 collect_call_names_expr(expr, out);
+                // 同族的「漏扫一棵子树」：prelude 里的调用也是本函数的调用面。
+                for it in prelude {
+                    collect_call_names(it, out);
+                }
                 for case in cases {
                     for it in &case.body.items {
                         collect_call_names(it, out);
@@ -3220,6 +3382,7 @@ mod tests {
                     name: None,
                     span: Span::point("t.c", 1, 1),
                     vla_dim: None,
+                    home: None,
                 }],
                 body: None,
                 span: Span::point("t.c", 1, 1),
@@ -4810,6 +4973,9 @@ mod tests {
             &mut prog,
             SanitizerFlags {
                 kcov: true,
+                // guard 计数器只在 `-fsanitize-coverage=trace-pc-guard` 下发（见
+                // `cov_trace_pc_guard` 字段注释）；本用例验的正是那条路径。
+                cov_trace_pc_guard: true,
                 ..Default::default()
             },
             Arch::X86_64,
@@ -4828,6 +4994,52 @@ mod tests {
             "KCOV should inject trace_pc at function entry, got: {:?}",
             names
         );
+    }
+
+    #[test]
+    fn kcov_trace_pc_does_not_inject_guards() {
+        // `-fsanitize-coverage=trace-pc`（内核 CONFIG_KCOV 用的就是它）只发每块 PC 回调，
+        // 不发 guard 计数器：guard 数组是函数体里的 `static` 声明，会把所有
+        // `__always_inline` 助手的体内联判成「不可整体搬移」（allmodconfig 的 jump-label
+        // 阻塞根因）。本用例把「trace-pc 不带 guard」钉住。
+        let mut prog = Program {
+            decls: vec![Decl::Func(empty_func("f"))],
+            fenv_access: false,
+            fp_contract: false,
+            cx_limited_range: false,
+        };
+        let Decl::Func(f) = &mut prog.decls[0] else { panic!() };
+        f.body = Some(Block {
+            items: vec![BlockItem::Stmt(Stmt::If {
+                cond: Expr::Int { v: 1, span: Span::point("t.c", 1, 1), ty: Type::Int },
+                then_: Box::new(Stmt::Return { val: None, span: Span::point("t.c", 2, 1) }),
+                else_: Some(Box::new(Stmt::Return { val: None, span: Span::point("t.c", 3, 1) })),
+                span: Span::point("t.c", 1, 1),
+            })],
+            span: Span::point("t.c", 1, 1),
+        });
+        instrument_program(
+            &mut prog,
+            SanitizerFlags { kcov: true, ..Default::default() },
+            Arch::X86_64,
+        );
+        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        let names = call_names_in_block(f.body.as_ref().unwrap());
+        assert!(
+            names.iter().any(|n| n == "__sanitizer_cov_trace_pc"),
+            "trace-pc 应在函数入口发 PC 回调，got: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("__sanitizer_cov_trace_pc_guard")),
+            "trace-pc 不该发 guard 回调（那是 trace-pc-guard 的活），got: {names:?}"
+        );
+        // 体内也不能留 `static` 数组声明：那正是内联被否决的那一条。
+        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        for it in &f.body.as_ref().unwrap().items {
+            if let BlockItem::Decl(Decl::Var(v)) = it {
+                assert!(!v.is_static, "trace-pc 不该往函数体里塞静态声明：{}", v.name.name);
+            }
+        }
     }
 
     // ── Effective flags / no_sanitize ─────────────────────────────────
@@ -5641,6 +5853,9 @@ mod tests {
             &mut prog,
             SanitizerFlags {
                 kcov: true,
+                // guard 数组只在 trace-pc-guard 下存在（见 `cov_trace_pc_guard` 字段注释）；
+                // 本用例验的就是「内联体复用调用者的 guard 数组」那一条路。
+                cov_trace_pc_guard: true,
                 ..Default::default()
             },
             Arch::X86_64,

@@ -58,10 +58,38 @@ pub(super) fn resolve_operand(
 
 /// 整数常量的 AST 类型: 与 C++ 字面量类型推导共用 [`crate::cpp::const_text::int_literal_rank_bits`]
 /// 这一份真源 (秩 32 → `Int`, 秩 64 → 64 位整型)。
+///
+/// 这是**只能猜时的兜底** (无后缀十进制常量的量级规则): 字面量真实类型存
+/// 在 [`crate::ssa::ir::Function::const_int_tys`] 里, 优先走 [`int_const_ty_for`]。
+/// 此处额外修掉一处「谎报类型」: 旧写法对所有 ≥2^32 的值一律写 `long long`,
+/// 而 ≥2^63 的值 **根本装不下** `long long` —— 节点携带一个表示不了自己值的有符号
+/// 类型, 下游就把它当负数参与有符号比较。超出 64 位有符号范围时给能装下它的类型。
 pub(super) fn int_const_ty(v: i128) -> Type {
     match crate::cpp::const_text::int_literal_rank_bits(v) {
         32 => Type::Int,
-        _ => Type::LongLong,
+        _ if v >= i64::MIN as i128 && v <= i64::MAX as i128 => Type::LongLong,
+        _ if v > i64::MAX as i128 && v <= u64::MAX as i128 => Type::ULongLong,
+        _ => Type::Int128,
+    }
+}
+
+/// SSA 整数常量的重建类型唯一入口: 先读前端写下的**字面量类型**, 命中不了
+/// (常量由求值产生、或同值异型有歧义) 才回落到 [`int_const_ty`] 的量级阶梯。
+///
+/// 为何不能只靠阶梯: `0xffffffffUL` 与 `4294967295LL` 是同一个值, 阶梯只能给出一个
+/// 答案, 而无符号性恰恰是两者唯一有语义差别的部分 (丢它 ⇒ 无符号比较编成有符号条件码)。
+pub(super) fn int_const_ty_for(func: &Function, v: i128) -> Type {
+    func.const_int_ty(v).unwrap_or_else(|| int_const_ty(v))
+}
+
+/// 把重建出的**裸整常量**操作数的类型换成前端记下的原始类型。
+///
+/// 只对 `Expr::Int` 生效：其它形状（`Ident` / `Cast` / 嵌套 `Binop`）本身就带着
+/// 类型，它们不是被 `Operand::Int` 抹掉的那一类，不应被重写。也不改值 ——
+/// 这里修的是「这个常量在 C 里是什么类型」，而不是「它等于多少」。
+fn restore_int_operand_ty(e: &mut Expr, ty: &Type) {
+    if let Expr::Int { ty: got, .. } = e {
+        *got = ty.clone();
     }
 }
 
@@ -111,7 +139,11 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
                 other => other.clone(),
             }
         };
-        let is_int_like = |t: &Type| t.is_int();
+        // C11 6.2.5p17：枚举类型属于**整数类型**，与 `int` 一样可作指针算术的下标。
+        // `Type::is_int()` 只列标准整型变体，枚举单独一支，所以这里不能只问它：
+        // 否则 `arr + enum` 会掉到本函数末尾的 `Type::Int` 兜底，SSA→AST 重建把
+        // 结果标成 32 位（§5.20：内核 `cpuhp_hp_states + state` 的地址被截断）。
+        let is_int_like = |t: &Type| t.is_int() || matches!(t, Type::Enum(..));
         if is_ptr(&lt) && is_int_like(&rt) {
             return decay(&lt);
         }
@@ -290,6 +322,29 @@ fn store_pointee_ty(addr: &Expr) -> Type {
     }
 }
 
+/// `*(&sym)` 的摘除（P13 阶段2 尾项，与 `inline_temps::addr_temp_folds_at_sole_memop`
+/// 配对）：地址临时值被就地内联后，`Store`/`Load` 的地址操作数正好重建为
+/// `Expr::AddrOf { e: Ident{sym} }`。这种形状下「按地址访问」与「直接访问 `sym`」
+/// 逐位等价 —— `&sym` 就是 `sym` 自己的存储位置，中间没有任何指针值参与运算，也没有
+/// 第二次访问。
+///
+/// 三道门：volatile 不折（那条通路要靠 `*(&v)` 保住访问次数）；类型不一致不折（宽度与
+/// 符号性是 store/load 指令的真源，类型双关时两者本就不是同一个对象）；形状不完全是
+/// `AddrOf{Ident}` 不折。其它一切父级（指针值算术、再套一层取址、下标基址）拿不到这次
+/// 内联，`is_addr_producer` 的原有禁令在那些方向上仍然生效。
+fn fold_direct_named_access(addr: &Expr, want_ty: &Type, volatile: bool) -> Option<Expr> {
+    if volatile {
+        return None;
+    }
+    let Expr::AddrOf { e, .. } = addr else {
+        return None;
+    };
+    match **e {
+        Expr::Ident { ty: ref idty, .. } if *idty == *want_ty => Some((**e).clone()),
+        _ => None,
+    }
+}
+
 /// `InstKind::AddrOf` 重建 `&base` 的指针类型。
 ///
 /// 旧实现恒写 `Ptr(void)`, 丢掉了「`base` 到底是什么类型」这一件信息:
@@ -344,17 +399,19 @@ fn unary_result_ty(dest_ty: Option<&Type>, op: &UnOp, inner_ty: &Type) -> Type {
 }
 
 /// 将 SSA 指令转换为 AST 表达式, 同时应用内联替换。
-/// `inst_span` 是原始 SSA 指令的 span, 用于保留源码位置信息。
-/// `dest_ty` 是该指令 `dest` 变器的 SSA 类型 —— 它是 `AddrOf` 重建 `&base` 与
-/// `Un` 重建一元结果（`-d` 必须仍是 double）这两个分支的类型**唯一真源**。
+/// `inst_dest` 是该指令的 `dest` 变器：它的**类型**是 `AddrOf` 重建 `&base` 与
+/// `Un` 重建一元结果（`-d` 必须仍是 double）这两个分支的类型**唯一真源**；它的
+/// **名字**则是 [`crate::ssa::ir::Function::bin_operand_tys`] 的索引 —— 操作数被
+/// 常量传播或 cast 折叠抹成无类型 `Operand::Int` 后，只有按指令还能找回它们在 AST 里的类型。
 pub(super) fn inst_to_expr_resolved(
     kind: &InstKind,
     subst: &HashMap<String, Option<Expr>>,
     inst_span: &Span,
     func: &Function,
-    dest_ty: Option<&Type>,
+    inst_dest: Option<&SsaVar>,
 ) -> Expr {
     let sp = inst_span.clone();
+    let dest_ty: Option<&Type> = inst_dest.map(|d| &d.ty);
     let fake_env: HashMap<String, SsaVar> = HashMap::new();
     match kind {
         InstKind::VaArg { ap, ty } => Expr::VaArg {
@@ -363,8 +420,44 @@ pub(super) fn inst_to_expr_resolved(
             span: sp.clone(),
         },
         InstKind::Bin { op, l, r } => {
-            let l_expr = resolve_operand(l, &fake_env, subst, func);
-            let r_expr = resolve_operand(r, &fake_env, subst, func);
+            let mut l_expr = resolve_operand(l, &fake_env, subst, func);
+            let mut r_expr = resolve_operand(r, &fake_env, subst, func);
+            // 把被 SCCP/拷贝传播、以及被 `Expr::Cast{整型, 常量}` 折叠抹掉的操作数类型
+            // 补回去。两个面都需要：符号性（比较的条件码）与**宽度**（算术的发射口径，
+            // 实测内核 `put_dec_full8` 少了宽度就把 `(r*(u64)magic) >> 32` 编成
+            // `imul; mov %eax,%eax; shr $32` 恒得 0）。判据与记账条件见
+            // [`crate::ssa::ir::Function::bin_operand_tys`]；两边都只在操作数重建为
+            // 裸 `Expr::Int` 时改动 `ty`，带类型的 Var / 临时量一律不碰。
+            let mut ty_from_inst_slot = false;
+            if let Some(d) = inst_dest {
+                if let Some((lt, rt)) = func.bin_operand_ty(&d.name()) {
+                    restore_int_operand_ty(&mut l_expr, &lt);
+                    restore_int_operand_ty(&mut r_expr, &rt);
+                    ty_from_inst_slot = true;
+                }
+            }
+            // 移位的结果类型在 C 里就是「左操作数整数提升后的类型」（右操作数只是计数）。
+            // 左操作数若是字面量，这份事实在 SSA 里已经没了：`Operand::Int` 只记值不记类型，
+            // `(Bitmask)1` 降到 IR 就是裸 `Int(1)`（上面比较操作要另开一张按 `dest` 名索引的
+            // 表，正是因为这类信息会被 SCCP 抹掉；移位只有左侧会中招）。于是
+            // `infer_binop_type` 只能推出 `Int`，codegen 按 32 位记账再符号扩展。实测 -O2 下
+            // `((unsigned long long)1) << i`：i=31 得 0xffffffff80000000（该是 0x80000000）、
+            // i>=32 得 0（该是 0x100000000 起）。
+            // 目的变量上的类型是前端在还看得见 AST 类型时当场记下的（`fresh("bin", ty)`），
+            // 而对移位来说移位结果类型 == 左操作数类型，所以直接拿它补回左操作数，不新增表。
+            // 真实受害者：`sqlite3WhereGetMask()` 的 `return MASKBIT(i);` —— 第 33 号游标的
+            // maskSelf 记成 0，查询规划器把同一个游标开两遍、最后一个游标从未打开，字节码在
+            // OP_Column 读 [NULL+0x50] 段错误（docs §7 的 H）。
+            // 本位只作为「指令槽上没有记账」时的退路（pass 克隆出的新 dest）：槽上那份是
+            // AST 当场留下的操作数类型，而 dest 型可能比它窄（`unsigned q = (u64)… >> 32;`
+            // 的 dest 是 UInt），拿 dest 型反过来刷左操作数就是把乘法压回 32 位。
+            if !ty_from_inst_slot && matches!(op, BinOp::Shl | BinOp::Shr) {
+                if let Some(ty) = dest_ty {
+                    if ty.is_int() {
+                        restore_int_operand_ty(&mut l_expr, ty);
+                    }
+                }
+            }
             let binop_ty = infer_binop_type(op, &l_expr, &r_expr);
             Expr::Binop {
                 op: *op,
@@ -401,22 +494,39 @@ pub(super) fn inst_to_expr_resolved(
             span: sp.clone(),
             ty: addr_of_ty(dest_ty),
         },
-        InstKind::Load { e, ty, .. } => Expr::Deref {
-            e: Box::new(resolve_operand(e, &fake_env, subst, func)),
-            span: sp.clone(),
-            ty: ty.clone(),
-        },
-        InstKind::Store { e, src, .. } => {
+        InstKind::Load { e, ty, is_volatile } => {
             let addr = resolve_operand(e, &fake_env, subst, func);
+            match fold_direct_named_access(&addr, ty, *is_volatile) {
+                Some(v) => v,
+                None => Expr::Deref {
+                    e: Box::new(addr),
+                    span: sp.clone(),
+                    ty: ty.clone(),
+                },
+            }
+        },
+        InstKind::Store {
+            e,
+            src,
+            is_volatile,
+        } => {
+            let addr = resolve_operand(e, &fake_env, subst, func);
+            let val = resolve_operand(src, &fake_env, subst, func);
             let dty = store_pointee_ty(&addr);
-            Expr::Assign {
-                op: BinOp::Add,
-                l: Box::new(Expr::Deref {
+            // 折叠后的 `l` 自带类型（与 `store_pointee_ty` 同源：两者都取自本条
+            // 指令 `dest` 声明的 `Ptr(对象类型)`），宽度不会倒退。
+            let lhs = match fold_direct_named_access(&addr, &dty, *is_volatile) {
+                Some(v) => Box::new(v),
+                None => Box::new(Expr::Deref {
                     e: Box::new(addr),
                     span: sp.clone(),
                     ty: dty,
                 }),
-                r: Box::new(resolve_operand(src, &fake_env, subst, func)),
+            };
+            Expr::Assign {
+                op: BinOp::Add,
+                l: lhs,
+                r: Box::new(val),
                 span: sp.clone(),
                 ty: Type::Void,
             }
@@ -456,14 +566,27 @@ pub(super) fn inst_to_expr_resolved(
             callee,
             args,
             ret_ty,
-        } => Expr::Call {
-            callee: Box::new(resolve_operand(callee, &fake_env, subst, func)),
-            args: args
+        } => {
+            let mut call_args: Vec<Expr> = args
                 .iter()
                 .map(|a| resolve_operand(a, &fake_env, subst, func))
-                .collect(),
-            span: sp.clone(),
-            ty: ret_ty.clone(),
+                .collect();
+            // 实参被常量传播/折叠抹成裸 `Expr::Int` 时，把它在 AST 里的类型补回去
+            // （判据与记账条件见 [`crate::ssa::ir::Function::call_arg_tys`]）。
+            // 只碰裸整常量：带类型的 Var / 嵌套表达式一律不动。
+            if let Some(d) = inst_dest {
+                if let Some(tys) = func.call_arg_ty(&d.name()) {
+                    for (a, t) in call_args.iter_mut().zip(tys.iter()) {
+                        restore_int_operand_ty(a, t);
+                    }
+                }
+            }
+            Expr::Call {
+                callee: Box::new(resolve_operand(callee, &fake_env, subst, func)),
+                args: call_args,
+                span: sp.clone(),
+                ty: ret_ty.clone(),
+            }
         },
         // C++ 零成本 EH: 受保护调用的**正常路径**与普通调用完全同形 (落地垫由
         // unwinder 按地址区间进入, 不是表达式的一部分)。`rebuild_bb` 会先把这条
@@ -604,17 +727,16 @@ pub(super) fn inst_to_expr_resolved(
                 .iter()
                 .enumerate()
                 .map(|(idx, output)| {
-                    output_vars
-                        .get(idx)
-                        .map(|v| Expr::Ident {
-                            name: crate::ast::Ident {
-                                name: v.base.clone(),
-                                span: v.span.clone(),
-                            },
-                            span: v.span.clone(),
-                            ty: v.ty.clone(),
-                        })
-                        .unwrap_or_else(|| output.clone())
+                    // `output_vars` 与 `outputs` 逐位对齐（见 `InstKind::InlineAsm::output_vars`）；
+                    // 没 def 的位置一律保持原表达式，不要把相邻输出的名字搬过来。
+                    // 名字走 `local_splits.ast_name`，与 `resolve_operand` 同一事实：
+                    // 版本分裂过的局部要代回它自己在 AST 里的名字。
+                    match output_vars.get(idx).and_then(|v| v.as_ref()) {
+                        Some(v) if matches!(output, Expr::Ident { .. }) => {
+                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
+                        },
+                        _ => output.clone(),
+                    }
                 })
                 .collect();
             Expr::AsmExpr {
@@ -625,7 +747,28 @@ pub(super) fn inst_to_expr_resolved(
                 inputs: inputs
                     .iter()
                     .take(input_names.len())
-                    .map(|o| resolve_operand(o, &fake_env, subst, func))
+                    .enumerate()
+                    .map(|(idx, o)| {
+                        let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                        let expr = resolve_operand(o, &fake_env, subst, func);
+                        // `"m"` / `"+m"` 操作数在 IR 里存的是**地址**（与 `ssa/build.rs` 的
+                        // 降级同一份判据）：发射侧需要的是一个左值，把地址直接当成值会
+                        // 变成「拿指针值当地址」（内核实测 triple fault）。这里还原成
+                        // `*addr`：`asm_memory_operand_str` 对 `Deref` 走的就是求地址那条路。
+                        if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                            raw,
+                            raw.contains('+'),
+                        ) {
+                            if let Type::Ptr(q) = expr.ty() {
+                                return Expr::Deref {
+                                    e: Box::new(expr),
+                                    span: sp.clone(),
+                                    ty: q.base.clone(),
+                                };
+                            }
+                        }
+                        expr
+                    })
                     .collect(),
                 input_names: input_names.clone(),
                 input_constraints: input_constraints.clone(),
@@ -811,10 +954,9 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
             // ① 立即数按 32 位物化, `10306098990L / 100L` 的高位被截成 1716164398;
             // ② `infer_binop_type` 从操作数类型推常见算术转换, 整个运算也跟着降格
             //    成 32 位记账 (与下面 `infer_binop_type` 的根因说明同一轴)。
-            // 类型取「能表示该值的最小秩」(= C++ [lex.icon] 无符号后缀十进制字面量
-            // 的量级规则): 32 位可表示时仍是 `Int`, 现有代码路径零变化; 只有原本就
-            // 被截断的宽常量才升秩。
-            ty: int_const_ty(*v),
+            // 类型先读 [`crate::ssa::ir::Function::const_int_tys`] (前端写下的字面量
+            // 类型, 含后缀带来的无符号性), 读不到才按「能表示该值的最小秩」估。
+            ty: int_const_ty_for(func, *v),
         },
         Operand::Float(c, ty) => Expr::Float {
             c: *c,
@@ -1104,10 +1246,24 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             clobbers,
             volatile,
             ty,
+            output_vars,
             ..
         } => Expr::AsmExpr {
             asm_str: asm_str.clone(),
-            outputs: outputs.clone(),
+            // 与 `inst_to_expr_resolved` 同一代回规则（逐位对齐 + 只在 Ident 位上代），
+            // 两处不一致会让「走哪条重建路径」决定 asm 输出绑到哪个对象上。
+            outputs: outputs
+                .iter()
+                .enumerate()
+                .map(|(idx, output)| {
+                    match output_vars.get(idx).and_then(|v| v.as_ref()) {
+                        Some(v) if matches!(output, Expr::Ident { .. }) => {
+                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
+                        },
+                        _ => output.clone(),
+                    }
+                })
+                .collect(),
             output_names: output_names.clone(),
             output_constraints: output_constraints.clone(),
             inputs: inputs

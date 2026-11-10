@@ -180,7 +180,32 @@ impl super::super::super::Codegen {
                         self.mov(dst, 1);
                     } // dst = rcx
                 } else {
-                    // 前缀：返回新值 (已在 rax)
+                    // 前缀：返回新值 (已在 rax)。窄整数 (char/short) 必须把表达式值
+                    // 按声明宽度归约回操作数类型, 否则 `while(++c)` (c 为 unsigned
+                    // char) 在 255->256 时拿到 256 而非 0, 循环永不退出 (pr98117)。
+                    // 内存写回已截断 (只写 al/ax), 这里只修正返回的 rvalue。
+                    if inner_ty.size() < 4 {
+                        let signed = Self::is_signed_int(&inner_ty);
+                        match (inner_ty.size(), signed) {
+                            (1, false) => {
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 0, 0xFF));
+                            },
+                            (2, false) => {
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 0, 0xFFFF));
+                            },
+                            (1, true) => {
+                                // shl rax,56; sar rax,56 — 符号扩展低字节
+                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(4, 0, 56));
+                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(7, 0, 56));
+                            },
+                            (2, true) => {
+                                // shl rax,48; sar rax,48 — 符号扩展低字
+                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(4, 0, 48));
+                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(7, 0, 48));
+                            },
+                            _ => {},
+                        }
+                    }
                     if dst != 0 {
                         self.mov(dst, 0);
                     }
@@ -209,7 +234,30 @@ impl super::super::super::Codegen {
                 // 寄存器的变量在这里会只改内存：实测 `for (register long i asm("rbx") = 0;
                 // i < n; i++)` 无限循环（-O0/-O1）—— 循环条件读 %rbx 而 `i++` 写 -96(%r13)，
                 // 同一个变量两个家（违反设计 §3 的 H4）。走 `mov_from_stack`/`mov_to_stack`
-                // 是为了不再长出第三条读家的路，也顺带复用同一个宽度口径（§7.16）。
+                //   是为了不再长出第三条读家的路，也顺带复用同一个宽度口径（§7.16）。
+                //
+                // 8 字节标量/指针的「读-改-写」直接落在家里：旧形状是
+                // `mov dst,home; push dst; add dst,step; mov home,dst; pop dst` 五条，
+                // 而 push/pop 唯一的作用是保住 dst 里的旧值 —— dst 从读出来到写回
+                // 中间根本没被改过，在家上做一次 add 就够了（两条）。这是 `*pc++`
+                // 的取指路径，每条 VM 指令都走一遍。
+                //
+                // 只认 8 字节：4 字节及以下的值在家里的规范形态要求写回时按声明宽度
+                // 截断（`mov_to_stack` 的那一步），直接 add 会让家里的高位溢出。
+                if inner_ty.size() == 8 {
+                    let hr = match self.home_for(&name.name) {
+                        crate::location::Location::Reg(r) => r.n,
+                        _ => unreachable!("分支已限定家是 GP 寄存器"),
+                    };
+                    if is_pre {
+                        self.emit_inc_dec_reg(hr, is_inc, step as i32);
+                        self.mov_from_stack(dst, &name.name);
+                    } else {
+                        self.mov_from_stack(dst, &name.name);
+                        self.emit_inc_dec_reg(hr, is_inc, step as i32);
+                    }
+                    return;
+                }
                 self.mov_from_stack(dst, &name.name);
                 if !is_pre {
                     self.push(dst); // 后缀：保存旧值
@@ -229,8 +277,15 @@ impl super::super::super::Codegen {
                 // 本行不是行为变更；区别只在于 `Spill` 家现在能被正确翻译（Phase 5.1.c）。
                 let off = self.stack_home_off(&name.name);
                 let ty_sz = inner_ty.size().max(1);
-                // 按类型大小加载 (零扩展小类型到 64 位)
-                self.load_stack_sized(dst, off, ty_sz);
+                // 读数必须走单一读入口 `mov_from_stack`（按**声明类型**取宽度与符号性）。
+                // 旧写法是 `load_stack_sized(dst, off, ty_sz)` —— 那是「按宽度零扩展」，
+                // 对 4 字节有符号 int 会把 -1 读成 0x00000000FFFFFFFF，而紧接着的
+                // `emit_inc_dec_reg` 是 64 位 `add`，于是 `++` 得到 0x100000000：
+                // 内核 `int block = -1; while (fixed_range_blocks[++block].ranges)`
+                // 用该值算表元素地址，`0xffffffff87c479c8 + 0x800000000` 回绕成
+                // 0x787c479cc，boot 在 `set_fixed_ranges+0x20c` 取 `movslq (%rax)` 时 #PF
+                // （§5.31）。这是 §5.30 之后的下一个停点。
+                self.mov_from_stack(dst, &name.name);
                 if !is_pre {
                     self.push(dst);
                 } // 后缀：保存旧值
@@ -366,7 +421,7 @@ impl super::super::super::Codegen {
                                     bw,
                                     f.bit_offset,
                                     f.offset + extra,
-                                    f.ty.size(),
+                                    f.bitfield_unit_size(),
                                     Self::is_signed_int(&f.ty),
                                 )
                             })
@@ -514,9 +569,9 @@ impl super::super::super::Codegen {
         // 几何与 dispatch.rs 位域写 RMW 统一为 3 槽/层 (24B 对齐 32B),
         // slot 0=容器地址, slot 1=旧值, slot 2=新值.
         let depth = self.bf_rmw_depth as i64;
-        let addr_slot = self.frame_layout.bf_rmw_slot(depth, 0);
-        let old_slot = self.frame_layout.bf_rmw_slot(depth, 1);
-        let new_slot = self.frame_layout.bf_rmw_slot(depth, 2);
+        let addr_slot = self.bf_rmw_slot(depth, 0);
+        let old_slot = self.bf_rmw_slot(depth, 1);
+        let new_slot = self.bf_rmw_slot(depth, 2);
         self.bf_rmw_depth += 1;
 
         // 1. Get container address, save to frame slot
@@ -992,7 +1047,9 @@ impl super::super::super::Codegen {
     }
 
     /// 增量/减量单个寄存器 (ADD/SUB reg, immediate)
-    fn emit_inc_dec_reg(&mut self, dst: u8, is_inc: bool, step: i32) {
+    /// `pub(crate)`：`lvalue.rs` 的「自增与解引用合成」那条快路径（`DCC_POSTINC_FOLD`）要
+    /// 发的是**同一个** `add/sub 家号, 步进`，不能两边各写一份字节。语义未变。
+    pub(crate) fn emit_inc_dec_reg(&mut self, dst: u8, is_inc: bool, step: i32) {
         let op_ext = if is_inc { 0u8 } else { 5u8 };
         use crate::codegen::x86_64::emit::gas::{dec_imm as gas_dec_imm, REG64 as GAS_REG64};
         let mnem = if is_inc { "add" } else { "sub" };
@@ -1120,10 +1177,10 @@ impl super::super::super::Codegen {
         self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 0, 4, 16)); // rax = [rsp+16]
                                                                        // 8. 按类型存
         self.emit_store_scalar_float_at(eff_ty, eff_ty, 0); // 把 xmm0/st(0) 写到 [rax]
-        // x87 路径的 store 是 `fstp` (弹栈): 前缀表达式的值约定在 st(0),
-        // 弹空之后调用方 (如实参暂存 `fstpt (%rsp)`) 会从空 x87 栈弹出
-        // indefinite NaN —— `g (++v5)` 传 -nan (va-arg-pack-1 case 1)。
-        // 从刚写回的槽重新 fld, 让新值留在 st(0)。
+                                                            // x87 路径的 store 是 `fstp` (弹栈): 前缀表达式的值约定在 st(0),
+                                                            // 弹空之后调用方 (如实参暂存 `fstpt (%rsp)`) 会从空 x87 栈弹出
+                                                            // indefinite NaN —— `g (++v5)` 传 -nan (va-arg-pack-1 case 1)。
+                                                            // 从刚写回的槽重新 fld, 让新值留在 st(0)。
         if is_pre && self.float_in_st0(eff_ty) {
             self.emit_x87_fld_at(0, 0, eff_ty); // fld tbyte [rax]
         }

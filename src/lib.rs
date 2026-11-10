@@ -5,8 +5,11 @@
 
 #![allow(dead_code, unreachable_patterns, dropping_references)]
 
+pub mod bigalloc;
 pub mod ast;
 pub mod ast_asm;
+pub mod ast_cmp_fold;
+pub mod ast_dispatch;
 pub mod ast_gvn;
 #[cfg(test)]
 mod ast_tests;
@@ -96,11 +99,19 @@ pub mod cpp;
 pub mod cpuid;
 pub mod debug;
 pub mod diagnostics;
+// 进程环境不变式的闸门 (只看得到测试, 不进产物)
 pub mod driver;
+#[cfg(test)]
+mod env_hygiene_tests;
+pub mod fast_hash;
 pub mod fixdep;
+pub mod float128;
 pub mod float80;
 pub mod format_check;
+/// 帧事实与寄存器家的控制流护栏（方案 §4.7 要求的唯一判据点）。
+pub mod frame_guard;
 pub mod incremental;
+pub mod ipa_modref;
 pub mod ipa_sra;
 pub mod ir;
 pub mod link;
@@ -115,6 +126,8 @@ pub mod opt;
 pub mod output_format;
 pub mod parse_profile;
 pub mod parser;
+// `DCC_PASS_STATS=1` 下的优化 pass 体检（只读诊断，不进产物）。
+pub mod pass_probe;
 pub mod pratt;
 pub mod preproc;
 pub mod profile;

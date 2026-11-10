@@ -42,7 +42,9 @@ impl Codegen {
                 }
                 self.emit_insn(&Insn::raw(&[
                     Self::rex(w, *d, index.unwrap_or(0), *base),
-                    0x03 + op * 8,
+                    // 8 位是 `op r8, r/m8`：add=0x02、cmp=0x3A…；
+                    // 32/64 位才是 0x03+op*8。发 0x03 会把读到的字节当成 dword。
+                    (if bits == 8 { 0x02 } else { 0x03 }) + op * 8,
                 ]));
                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
             }
@@ -64,7 +66,8 @@ impl Codegen {
                 }
                 self.emit_insn(&Insn::raw(&[
                     Self::rex(w, *s, index.unwrap_or(0), *base),
-                    0x01 + op * 8,
+                    // 8 位是 `op r/m8, r8`：add=0x00、cmp=0x38…
+                    (if bits == 8 { 0x00 } else { 0x01 }) + op * 8,
                 ]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             }
@@ -162,7 +165,11 @@ impl Codegen {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
                 self.emit_insn(&Insn::raw(&[Self::rex(w, *d, index.unwrap_or(0), *base)]));
-                self.emit_insn(&Insn::raw(&[0x03 + op * 8]));
+                self.emit_insn(&Insn::raw(&[if bits == 8 {
+                    0x02 + op * 8
+                } else {
+                    0x03 + op * 8
+                }]));
                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
             },
             (
@@ -178,7 +185,11 @@ impl Codegen {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
                 self.emit_insn(&Insn::raw(&[Self::rex(w, *s, index.unwrap_or(0), *base)]));
-                self.emit_insn(&Insn::raw(&[0x01 + op * 8]));
+                self.emit_insn(&Insn::raw(&[if bits == 8 {
+                    0x00 + op * 8
+                } else {
+                    0x01 + op * 8
+                }]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             },
             (
@@ -194,7 +205,9 @@ impl Codegen {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
                 self.emit_insn(&Insn::raw(&[Self::rex(w, 0, index.unwrap_or(0), *base)]));
-                if *v >= -128 && *v <= 127 && op == 7 {
+                // `cmp mem, imm8` 的 0x83 /7 只适用于 16/32/64 位（imm8 符号扩展）；
+                // 8 位必须走下面的 `0x80 /digit ib`，否则会把 dword 当比较宽度。
+                if bits != 8 && *v >= -128 && *v <= 127 && op == 7 {
                     self.emit_insn(&Insn::raw(&[0x83]));
                     self.emit_asm_modrm_mem_only(7, *disp, *base, *index, *scale);
                     self.emit_insn(&Insn::raw(&[*v as u8]));
@@ -232,18 +245,32 @@ impl Codegen {
                     if bits == 16 {
                         self.emit_insn(&Insn::raw(&[0x66]));
                     }
-                    self.emit_insn(&Insn::raw(&[Self::rex(w, 0, 0, 0)]));
-                    if *v >= -128 && *v <= 127 {
-                        self.emit_insn(&Insn::raw(&[0x83]));
+                    if bits == 8 {
+                        // 8 位宽度的 opcode 只有 `80 /digit ib`：0x81/0x83 是 16/32/64 位，
+                        // 对 `addb $3, g(%rip)` 发 0x83 会把一个字节的加变成 DWORD 写
+                        // （实测写掉邻接的 3 个字节，只是静态变量之间的 padding 掩盖了）。
+                        self.emit_insn(&Insn::raw(&[0x80]));
                         self.emit_asm_modrm_mem_only(op, 0, ASM_BASE_RIP, None, 1);
+                        let pos = self.pos() - 4;
                         self.emit_insn(&Insn::raw(&[*v as u8]));
+                        self.push_rip_data_rel(pos, sym.clone(), 1);
                     } else {
-                        self.emit_insn(&Insn::raw(&[0x81]));
+                        self.emit_insn(&Insn::raw(&[Self::rex(w, 0, 0, 0)]));
+                        let (opcode, imm_size): (u8, u8) = if *v >= -128 && *v <= 127 {
+                            (0x83, 1)
+                        } else {
+                            (0x81, 4)
+                        };
+                        self.emit_insn(&Insn::raw(&[opcode]));
                         self.emit_asm_modrm_mem_only(op, 0, ASM_BASE_RIP, None, 1);
-                        self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                        let pos = self.pos() - 4;
+                        if imm_size == 1 {
+                            self.emit_insn(&Insn::raw(&[*v as u8]));
+                        } else {
+                            self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                        }
+                        self.push_rip_data_rel(pos, sym.clone(), imm_size);
                     }
-                    let pos = self.pos() - 4 - if *v >= -128 && *v <= 127 { 1 } else { 4 };
-                    self.pending_data_rels.push((pos, sym.clone()));
                 } else {
                     self.asm_reject("unsupported ALU operand pattern");
                 }
@@ -543,6 +570,10 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_asm_cmpxchg16b(&mut self, op: &AsmOperand) {
+        // `0F C7 /1` 的 16 字节形式**必须带 REX.W**：不带 W 就是 cmpxchg8b
+        // （只比较/交换 8 字节 EDX:EAX，高 8 字节不动）。旧实现 `rex(false, …)`
+        // 发的是 `f0 40 0f c7 08`，SLUB 的 freelist+counters 双字更新实际只换了
+        // 低 64 位（§5.20）。GAS: `lock cmpxchg16b (%rax)` → `f0 48 0f c7 08`。
         match op {
             AsmOperand::Mem {
                 disp,
@@ -551,7 +582,7 @@ impl Codegen {
                 scale,
             } => {
                 self.emit_insn(&Insn::raw(&[
-                    Self::rex(false, 0, index.unwrap_or(0), *base),
+                    Self::rex(true, 0, index.unwrap_or(0), *base),
                     0x0F,
                     0xC7,
                 ]));
@@ -567,7 +598,7 @@ impl Codegen {
                 let (_code, pfx) = Self::seg_meta(*seg);
                 self.emit_insn(&Insn::raw(&[
                     pfx,
-                    Self::rex(false, 0, index.unwrap_or(0), *base),
+                    Self::rex(true, 0, index.unwrap_or(0), *base),
                     0x0F,
                     0xC7,
                 ]));
@@ -738,12 +769,12 @@ impl Codegen {
                     if *v >= -128 && *v <= 127 {
                         self.emit_insn(&Insn::raw(&[rex, 0x6B, modrm, 0, 0, 0, 0, *v as u8]));
                         let pos = self.pos() - 5;
-                        self.pending_data_rels.push((pos, sym.clone()));
+                        self.push_rip_data_rel(pos, sym.clone(), 1);
                     } else {
                         self.emit_insn(&Insn::raw(&[rex, 0x69, modrm, 0, 0, 0, 0]));
                         let pos = self.pos() - 4;
-                        self.pending_data_rels.push((pos, sym.clone()));
                         self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                        self.push_rip_data_rel(pos, sym.clone(), 4);
                     }
                 },
                 _ => {
@@ -1003,6 +1034,27 @@ impl Codegen {
                 self.emit_insn(&Insn::raw(&[Self::rex(w, 0, index.unwrap_or(0), *base), 0xD3]));
                 self.emit_asm_modrm_mem_only(op, *disp, *base, *index, *scale);
             },
+            (
+                AsmOperand::Imm(count),
+                AsmOperand::SymDisp(sym, _),
+            ) if (0..=255).contains(count) => {
+                // `sarq $5, sym(%rip)`：移位指令对内存目标只有 `C1 /id ib` 这一族（imm8），
+                // 编码与上面 `(Imm, SymDisp)` 那条 ALU 形状同一家。以前这里没有分支，
+                // 直接 `asm_reject("unsupported shift operand pattern")`（E0311）——
+                // 但长期以来没人看见：数据 pushsection 里的指令整体被丢弃（见
+                // `elf/output.rs::encode_insn_into_data_pushsection`），而
+                // `arch/x86/kernel/callthunks.c:70` 的 `INCREMENT_CALL_DEPTH` 正是
+                // `sarq $5, PER_CPU_VAR(__x86_call_depth)` 这一形。不丢弃之后必须把它能编出来，
+                // 否则就从「静默缺代码」变成「静默错代码」（更坏）。
+                if bits == 16 {
+                    self.emit_insn(&Insn::raw(&[0x66]));
+                }
+                self.emit_insn(&Insn::raw(&[Self::rex(w, 0, 0, 0), 0xC1]));
+                self.emit_asm_modrm_mem_only(op, 0, ASM_BASE_RIP, None, 1);
+                let pos = self.pos() - 4;
+                self.emit_insn(&Insn::raw(&[*count as u8]));
+                self.push_rip_data_rel(pos, sym.clone(), 1);
+            },
             _ => {
                 self.asm_reject("unsupported shift operand pattern");
             },
@@ -1086,6 +1138,18 @@ impl Codegen {
     }
     pub(crate) fn emit_asm_test(&mut self, src: &AsmOperand, dst: &AsmOperand, bits: u8) {
         let w = bits == 64;
+        // `sym`（无偏移）与 `sym+N` 是同一个内存操作数，只是偏移不同：先归一成
+        // `SymDisp(_, 0)`，下面的符号臂就不必每个都写两遍。
+        let norm = |op: &AsmOperand| -> AsmOperand {
+            match op {
+                AsmOperand::Sym(sym) => AsmOperand::SymDisp(sym.clone(), 0),
+                other => other.clone(),
+            }
+        };
+        let src = norm(src);
+        let dst = norm(dst);
+        let src = &src;
+        let dst = &dst;
         // 段前缀 mem: 段前缀 + 普通 mem test
         if let AsmOperand::SegMem {
             seg,
@@ -1101,7 +1165,10 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[Self::rex(w, *d, index.unwrap_or(0), *base), 0x85]));
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(w, *d, index.unwrap_or(0), *base),
+                    if bits == 8 { 0x84 } else { 0x85 },
+                ]));
                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
             }
             return;
@@ -1120,7 +1187,10 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[Self::rex(w, *s, index.unwrap_or(0), *base), 0x85]));
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(w, *s, index.unwrap_or(0), *base),
+                    if bits == 8 { 0x84 } else { 0x85 },
+                ]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             }
             return;
@@ -1130,8 +1200,11 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_rex_if_used(w, *s, 0, *d, false);
-                self.emit_insn(&Insn::raw(&[0x85, Self::modrm_reg_reg(*s, *d)]));
+                self.emit_rex_if_used(w, *s, 0, *d, bits == 8);
+                self.emit_insn(&Insn::raw(&[
+                    if bits == 8 { 0x84 } else { 0x85 },
+                    Self::modrm_reg_reg(*s, *d),
+                ]));
             },
             (AsmOperand::Imm(v), AsmOperand::Reg(d, _)) => {
                 if bits == 16 {
@@ -1201,7 +1274,10 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[Self::rex(w, *s, index.unwrap_or(0), *base), 0x85]));
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(w, *s, index.unwrap_or(0), *base),
+                    if bits == 8 { 0x84 } else { 0x85 },
+                ]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             },
             (
@@ -1216,7 +1292,10 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[Self::rex(w, *d, index.unwrap_or(0), *base), 0x85]));
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(w, *d, index.unwrap_or(0), *base),
+                    if bits == 8 { 0x84 } else { 0x85 },
+                ]));
                 self.emit_asm_modrm_mem_only(*d, *disp, *base, *index, *scale);
             },
             (
@@ -1231,7 +1310,15 @@ impl Codegen {
                 if bits == 16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[Self::rex(w, 0, index.unwrap_or(0), *base), 0xF7]));
+                // 8 位 (testb) 必须发 F6 /0 ib：F7 是 TEST r/m32, imm32，
+                // 按 32 位读立即数会把后面 3 字节指令当 imm 吞掉，整段错位。
+                // 内核 `constant_test_bit_acquire` 的 `asm("testb %2,%1" : "=@ccnz" :
+                // "m" (byte), "i" (mask))` 就落在这个臂，错位后 objtool 报
+                // `unannotated intra-function call`。
+                self.emit_insn(&Insn::raw(&[
+                    Self::rex(w, 0, index.unwrap_or(0), *base),
+                    if bits == 8 { 0xF6 } else { 0xF7 },
+                ]));
                 self.emit_asm_modrm_mem_only(0, *disp, *base, *index, *scale);
                 if bits == 8 {
                     self.emit_insn(&Insn::raw(&[*v as u8]));
@@ -1241,6 +1328,69 @@ impl Codegen {
                     self.asm_reject(&format!("32/64-bit test mem immediate out of range ({})", v));
                     self.emit_insn(&Insn::raw(&[0x90]));
                 }
+            },
+            // `testb $imm, sym(%rip)` / `testl $imm, sym+8(%rip)`：内核
+            // `_static_cpu_has` 的 `testb %[bitnum], %a[cap_byte]` 就是这个形。
+            // `%a[...]` 把「只能接立即数」的地址常量渲染成裸符号（不带 `$`），
+            // 于是操作数对是 `(Imm, Sym|SymDisp)` 而不是 `(Imm, Mem)`；不接它就是
+            // `unsupported test operand pattern`。接了才与 GAS 一致：
+            // F6/F7 /0 + RIP 相对 ModRM + `R_X86_64_PC32`（`-mcmodel=kernel` 下数据符号
+            // 超出 32 位绝对地址，只能 PC 相对）。
+            (AsmOperand::Imm(v), AsmOperand::SymDisp(sym, disp)) => {
+                if bits == 16 {
+                    self.emit_insn(&Insn::raw(&[0x66]));
+                }
+                // 立即数形式没有寄存器操作数，ModRM 的 reg 域是 `/0` 扩展：GAS 在这里
+                // 不发 REX（`testb $4, foo(%rip)` = `F6 05 rel32 04`），所以上下两个
+                // `0` 也不能因为「8 位上下文」而强垫一个 `0x40`。
+                self.emit_rex_if_used(w, 0, 0, 0, false);
+                self.emit_insn(&Insn::raw(&[if bits == 8 { 0xF6 } else { 0xF7 }]));
+                self.emit_asm_modrm_mem_only(0, *disp, ASM_BASE_RIP, None, 1);
+                // disp32 就压在刚写的 ModRM 后面：重定位位置要在立即数之前算。
+                let pos = self.pos() - 4;
+                // addend 必须按「disp32 后面还有没有字节」算：PC32 的 A = off - 4 - imm_size。
+                // testb/testl 的立即数紧跟在 disp32 后面，CPU 从 P+4+imm_size 处取 RIP：
+                // 沿用 `-4` 会让有效地址整体偏 imm_size（实测 `_static_cpu_has` 的
+                // `testb $1, boot_cpu_data+114` 得到 `boot_cpu_data+0x73`，GCC 是 `+0x72` ——
+                // 读的是相邻的另一个 capability bit，运行期 CPU 特性判定就错了）。
+                let imm_size: i64 = if bits == 8 { 1 } else { 4 };
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: pos,
+                    symbol: sym.clone(),
+                    rel_type: R_X86_64_PC32,
+                    addend: -4 - imm_size,
+                });
+                if bits == 8 {
+                    self.emit_insn(&Insn::raw(&[*v as u8]));
+                } else if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
+                    self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                } else {
+                    self.asm_reject(&format!(
+                        "32/64-bit test symbol immediate out of range ({})",
+                        v
+                    ));
+                    self.emit_insn(&Insn::raw(&[0x90]));
+                }
+            },
+            // `test %reg, sym(%rip)` 与它的 AT&T 逆序写法（`test` 两侧可交换）。
+            (AsmOperand::Reg(s, _), AsmOperand::SymDisp(sym, disp))
+            | (AsmOperand::SymDisp(sym, disp), AsmOperand::Reg(s, _)) => {
+                if bits == 16 {
+                    self.emit_insn(&Insn::raw(&[0x66]));
+                }
+                // 8 位只有在 reg 是 4..7（%spl/%bpl/%sil/%dil）时才必须要 REX：没它
+                // 那四个编码会被读成 %ah/%ch/%dh/%bh。%al..%dl 与 GAS 一样不发前缀。
+                let need_byte_rex = bits == 8 && (4..8).contains(&(*s & 15));
+                self.emit_rex_if_used(w, *s, 0, 0, need_byte_rex);
+                self.emit_insn(&Insn::raw(&[if bits == 8 { 0x84 } else { 0x85 }]));
+                self.emit_asm_modrm_mem_only(*s, *disp, ASM_BASE_RIP, None, 1);
+                let pos = self.pos() - 4;
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: pos,
+                    symbol: sym.clone(),
+                    rel_type: R_X86_64_PC32,
+                    addend: -4,
+                });
             },
             _ => {
                 self.asm_reject("unsupported test operand pattern");

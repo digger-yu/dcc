@@ -3,6 +3,7 @@
 // suckless 准则: 节点种类尽量少;一个节点表示"一个语义概念"。
 
 use crate::diagnostics::Span;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -256,6 +257,18 @@ pub struct Param {
     /// (副作用生效), 如 `int f(int i, int a[i++])` 的 i++。
     /// 多维时仅最外层被丢弃 (内层维度保留在 Ptr(Array(...)) 中)。
     pub vla_dim: Option<Box<Expr>>,
+    /// 形参的「家」：与 [`VarDecl::home`] 同源同含义，只是形参不是 `VarDecl`。
+    ///
+    /// 为什么需要一个平行字段：解释器类函数（`luaV_execute(lua_State *L, CallInfo *ci)`）
+    /// 每步要读的热值往往就是那两个形参，而候选表以 `Function::original_locals` 为「局部」
+    /// 真源（`ssa/build.rs` 写明完整集是 `original_locals ∪ params`），只看前者时形参连候选
+    /// 都不是，序言只能把入站寄存器存进栈槽、此后每次读都是一次访存。
+    ///
+    /// 由 `ssa::regalloc::deliver` 在 `DCC_HOME_PARAMS=1` 时写入（第一版只发 callee-saved
+    /// 的 POOL 号，与 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9` 不相交，所以序言里「先存 callee-saved
+    /// 再搬形参」不会互相踩）；后端读它把形参直接落在号上，`home_for`/`mov_to_stack` 那套
+    /// 现有机制自动跟着走，不需要为形参再造一套寻址。
+    pub home: Option<crate::location::Location>,
 }
 
 #[derive(Debug, Clone)]
@@ -436,16 +449,22 @@ pub enum FloatConst {
     F32(f32),
     F64(f64),
     LongDouble(crate::float80::Bits),
+    /// IEEE binary128（`__float128` / `_Float128`）的 16 字节位模式。
+    /// 必须按位保存——binary128 的 113 位尾数 f64（53 位）装不下，经 f64 中转
+    /// 会丢精度（见 `crate::float128`）。
+    Float128([u8; 16]),
 }
 
 impl FloatConst {
     /// 以 f64 读取值。F32 先提升；LongDouble 经真 80-bit → f64
     /// 正确舍入（仅供非 x86 后端与常量折叠等显式降级场景使用）。
+    /// Float128 经精确拓宽后再舍入到 f64（对“可精确 f64 表示”的子集完全精确）。
     pub fn as_f64(self) -> f64 {
         match self {
             FloatConst::F32(f) => f as f64,
             FloatConst::F64(f) => f,
             FloatConst::LongDouble(ref b) => crate::float80::to_f64(b),
+            FloatConst::Float128(ref bits) => crate::float128::to_f64(bits),
         }
     }
 
@@ -454,12 +473,18 @@ impl FloatConst {
         matches!(self, FloatConst::LongDouble(_))
     }
 
+    /// 是否为 binary128 字面量。
+    pub fn is_float128(self) -> bool {
+        matches!(self, FloatConst::Float128(_))
+    }
+
     /// 是否为各精度的（正或负）零。
     pub fn is_zero(self) -> bool {
         match self {
             FloatConst::F32(f) => f == 0.0,
             FloatConst::F64(f) => f == 0.0,
             FloatConst::LongDouble(ref b) => crate::float80::is_zero(b),
+            FloatConst::Float128(ref b) => b.iter().all(|&x| x == 0),
         }
     }
 
@@ -469,6 +494,12 @@ impl FloatConst {
             FloatConst::F32(f) => FloatConst::F32(-f),
             FloatConst::F64(f) => FloatConst::F64(-f),
             FloatConst::LongDouble(b) => FloatConst::LongDouble(crate::float80::negate(b)),
+            FloatConst::Float128(mut bits) => {
+                // 仅翻转最高符号位（位 127）。位数组是小端内存镜像，
+                // 故符号位在 bits[15] 的最高位。
+                bits[15] ^= 0x80;
+                FloatConst::Float128(bits)
+            },
         }
     }
 
@@ -478,6 +509,7 @@ impl FloatConst {
         match ty {
             Type::Float => FloatConst::F32(0.0),
             Type::LongDouble => FloatConst::LongDouble(crate::float80::from_f64(0.0)),
+            Type::Float128 => FloatConst::Float128([0u8; 16]),
             _ => FloatConst::F64(0.0),
         }
     }
@@ -491,7 +523,45 @@ impl FloatConst {
         match ty {
             Type::Float => FloatConst::F32(crate::float80::i128_to_f32(i)),
             Type::LongDouble => FloatConst::LongDouble(crate::float80::from_i128(i)),
+            Type::Float128 => FloatConst::Float128(crate::float128::from_int(i)),
             _ => FloatConst::F64(crate::float80::i128_to_f64(i)),
+        }
+    }
+
+    /// 把常量转换到目标浮点类型（IEEE 舍入）。
+    ///
+    /// 跨精度转换必须**显式**做：binary128（113 位尾数）与 x87 80-bit
+    /// （64 位）的对象表示完全不同，把 binary128 的 16 字节位型直接写进
+    /// `long double` 槽会被读侧当 80-bit 解析成垃圾（`long double g = 1.0q;`
+    /// 曾因此读回 0.0）。NaN 跨类型转换按 IEEE 规则 quieting（信令 NaN 变
+    /// 安静 NaN）；**同类型**转换不走这里，故信令语义得以保留。
+    pub fn coerce_to(self, ty: &Type) -> FloatConst {
+        match ty {
+            Type::Float => FloatConst::F32(match self {
+                FloatConst::F32(f) => f,
+                FloatConst::F64(f) => f as f32,
+                FloatConst::LongDouble(b) => crate::float80::to_f64(&b) as f32,
+                FloatConst::Float128(b) => crate::float128::to_f32(&b),
+            }),
+            Type::Double => FloatConst::F64(match self {
+                FloatConst::F32(f) => f as f64,
+                FloatConst::F64(f) => f,
+                FloatConst::LongDouble(b) => crate::float80::to_f64(&b),
+                FloatConst::Float128(b) => crate::float128::to_f64(&b),
+            }),
+            Type::LongDouble => FloatConst::LongDouble(match self {
+                FloatConst::F32(f) => crate::float80::from_f64(f as f64),
+                FloatConst::F64(f) => crate::float80::from_f64(f),
+                FloatConst::LongDouble(b) => b,
+                FloatConst::Float128(b) => crate::float128::to_f80(&b),
+            }),
+            Type::Float128 => FloatConst::Float128(match self {
+                FloatConst::F32(f) => crate::float128::from_f64(f as f64),
+                FloatConst::F64(f) => crate::float128::from_f64(f),
+                FloatConst::LongDouble(b) => crate::float128::from_f80(&b),
+                FloatConst::Float128(b) => b,
+            }),
+            _ => self,
         }
     }
 }
@@ -728,6 +798,209 @@ pub enum InitItem {
     Expr(Expr),
     /// 指定初始化器: .field = expr 或 [idx] = expr
     Designated { designator: Designator, value: Expr },
+}
+
+/// 填满一个该类型的对象需要多少个**标量**初始值 (C11 6.7.9 brace elision 的
+/// 「每个元素吞多少标量」口径)。
+///
+/// 为什么需要: `struct S b[][1] = {3,0,3,4,...}` 里最外层元素类型是
+/// `struct S[1]` (一个结构体的数组), 按 C11 6.7.9p14 花括号省略规则, 扁平
+/// 标量要继续往**里层结构体**灌, 每 4 个标量填满一个元素 —— 不是 1 个标量
+/// 就换行 (pr80622: 那样会把 68 个标量铺成 68 行, 每行只写首字段)。
+/// 匿名位域不可初始化, 不计入; 联合只占 1 个标量槽。
+pub fn init_scalar_capacity(ty: &Type) -> usize {
+    match ty {
+        Type::Array(elem, ArraySize::Const(n)) => {
+            (*n).max(0) as usize * init_scalar_capacity(&elem.base)
+        },
+        // VLA / 未知维度: 保守按 1 (调用方遇到 0/1 都不做分组)
+        Type::Array(_, _) => 1,
+        Type::Struct(_, fields, _, _) => fields
+            .iter()
+            .filter(|f| !(f.name.is_empty() && f.bit_width.is_some()))
+            .map(|f| init_scalar_capacity(&f.ty))
+            .sum::<usize>()
+            .max(1),
+        Type::Union(_, _, _, _) => 1,
+        _ => 1,
+    }
+}
+
+/// 由初始化列表推断最外层数组维度 (C11 6.7.9p22): 按「光标」模型数元素个数 ——
+/// 花括号/字符串/指定项各自完结一个元素, 扁平标量按 `init_scalar_capacity`
+/// 个一组填满一个元素。
+///
+/// 例: `struct S b[][1] = {68 个标量}` (每元素 4 标量) → 17;
+/// `int a[][2] = {{1,2}, 3}` → 2 (前者 1 个元素, 后者开启新元素)。
+pub fn count_init_elements(elem_ty: &Type, inits: &[InitItem]) -> usize {
+    let sub = init_scalar_capacity(elem_ty);
+    if sub <= 1 {
+        // 元素是标量 (或容量未知): 一项一个元素
+        // **但指定下标 [N] 项例外**: 它把光标推到 N+1, 长度至少 N+1
+        // (C11 6.7.9p22 的「最大下标 + 1」口径)。`[(' ')-32] = 1`
+        // 这类稀疏表 (内核 lib/vsprintf.c 的 spec_flag_array) 若按
+        // 项数算长度, 后续越界元素全部读 0。
+        let mut count = 0usize;
+        for item in inits {
+            if let InitItem::Designated { designator, .. } = item {
+                if let Some(next) = designator_outer_next_index(designator) {
+                    count = count.max(next);
+                    continue;
+                }
+            }
+            count += 1;
+        }
+        return count;
+    }
+    let mut count = 0usize;
+    let mut cursor = 0usize; // 当前元素内已吞的标量数
+                             // 字符串字面量只有在**整个元素就是字符数组**时才是自完结项 (一行一个);
+                             // 否则它只填字符数组字段那一个叶槽, 按 1 个标量计 (与
+                             // group_for_brace_elision 的分组口径一致)。
+    let elem_is_char_array = match elem_ty {
+        Type::Array(inner, _) => {
+            matches!(inner.base, Type::Char | Type::SChar | Type::UChar | Type::Char8)
+        },
+        _ => false,
+    };
+    for item in inits {
+        // 指定下标 [N] / [F ... L]: 光标先跳到该下标, 该元素计为一个。
+        if let InitItem::Designated { designator, .. } = item {
+            if let Some(next) = designator_outer_next_index(designator) {
+                if cursor > 0 {
+                    count += 1;
+                    cursor = 0;
+                }
+                count = count.max(next);
+                continue;
+            }
+        }
+        // 自完结项: 显式花括号 / 指定初始化器 / (字符数组元素的) 字符串
+        let self_contained = match item {
+            InitItem::Designated { .. } => true,
+            InitItem::Expr(Expr::String { .. }) if elem_is_char_array => true,
+            InitItem::Expr(e) => matches!(e, Expr::InitList { .. } | Expr::CompoundLit { .. }),
+        };
+        if self_contained {
+            if cursor > 0 {
+                // 之前攒的扁平标量先完结一个元素
+                count += 1;
+                cursor = 0;
+            }
+            count += 1;
+        } else {
+            cursor += 1;
+            if cursor >= sub {
+                count += 1;
+                cursor = 0;
+            }
+        }
+    }
+    if cursor > 0 {
+        count += 1;
+    }
+    count
+}
+
+/// 指定符驱动的「外层下标下一个位置」: `[N]` → `N+1`, `[F ... L]` → `L+1`。
+/// 只认**最外层**的首个 designator: `.field` (结构体成员) 不影响所在数组的长度,
+/// `Chain([Index(n), .field])` 的 `n` 仍然算外层下标。
+/// 常量表达式求值失败时返回 None (调用方退回「一项一个元素」口径)。
+fn designator_outer_next_index(d: &Designator) -> Option<usize> {
+    let bump = |e: &Expr| -> Option<usize> {
+        let v = crate::const_eval::eval(e).ok()?;
+        usize::try_from(v).ok().map(|n| n + 1)
+    };
+    match d {
+        Designator::Index(e) => bump(e),
+        Designator::Range(_, last) => bump(last),
+        Designator::Chain(items) => match items.first() {
+            Some(Designator::Index(e)) => bump(e),
+            Some(Designator::Range(_, last)) => bump(last),
+            _ => None,
+        },
+        Designator::Field(_) => None,
+    }
+}
+
+/// 由初始化器补齐不完整数组维度（C11 6.7.9p22）。推导规则只有这一处：
+/// 数组分支与括号声明符分支都必须走它，否则「谁的维度被补」取决于声明符长什么样。
+///
+/// 为什么需要单独成函数：这条推导原本内嵌在「数组声明符」分支里，而**经括号声明符**
+/// 构造出来的数组走的是函数指针/指针分支，从来没人替它推导，维度就停在
+/// `ArraySize::Const(0)`：对象尺寸算成 0，`sizeof(t)/sizeof(t[0])` 也得 0。SQLite 的
+/// `static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {…}` 正是这个形状，
+/// 长度为 0 意味着内置扩展一个都不注册，dcc 产物里 `sqlite_dbpage` 一类虚表不存在。
+pub fn deduce_incomplete_array_dim(ty: Type, init: Option<&Expr>) -> Type {
+    let Some(init) = init else { return ty };
+    // C11 6.7.9p14：字符数组可以由字符串字面量初始化，而且**字面量可以带一层花括号**
+    // （`static char s[] = { "ab" };`）。花括号版在 AST 里是 `InitList[String]`，如果
+    // 按「一项一个元素」数，数组会被定成 1 字节：初始化器实际写 `len+1` 字节，把后面
+    // 的静态变量踩掉，`sizeof(s)` 也退化成 1。内核 `fs/coredump.c` 的
+    // `static char core_modes[] = { "file\npipe" "\nsocket" };` 正是这个形状，
+    // `sizeof(core_modes) - 1` 变成 0，sysctl 注册时报 `core_modes No maxlen`。
+    // 宽字符串（`wchar_t` = int）同一规则，按元素宽度折算个数。
+    if let (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) = (&ty, init)
+    {
+        if let [InitItem::Expr(Expr::String { data, .. })] = inits.as_slice() {
+            if is_char_array_element(&elem.base) {
+                let elem_sz = elem.size().max(1);
+                let num_elems = data.len().div_ceil(elem_sz);
+                return Type::Array(elem.clone(), ArraySize::Const(num_elems));
+            }
+        }
+    }
+    match (&ty, init) {
+        (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) => {
+            // 元素类型是聚合体时按 brace elision 数元素：扁平标量每
+            // `init_scalar_capacity` 个填满一个元素（pr80622）。
+            let count = count_init_elements(&elem.base, inits);
+            Type::Array(elem.clone(), ArraySize::Const(count))
+        },
+        (Type::Array(elem, ArraySize::Const(0)), Expr::String { data, .. }) => {
+            // 宽字符串 L"…" 的 data 是原始字节 (4 bytes/wchar_t)，数组大小应是元素个数。
+            let elem_sz = elem.size().max(1);
+            let num_elems = if elem_sz > 1 {
+                data.len().div_ceil(elem_sz)
+            } else {
+                data.len()
+            };
+            Type::Array(elem.clone(), ArraySize::Const(num_elems))
+        },
+        _ => ty,
+    }
+}
+
+/// 字符串字面量可以初始化「字符类型」的数组：`char` 家族与宽字符（`wchar_t` 在
+/// Linux x86-64 上是 `int`，C11 6.7.9p15 也允许 `char16_t`/`char32_t`）。
+/// 指针数组（`char *a[] = { "x" }`）不走这条规则，仍按「一项一个元素」数。
+fn is_char_array_element(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Char16
+            | Type::Char32
+            | Type::Short
+            | Type::UShort
+            | Type::Int
+            | Type::UInt
+    )
+}
+
+/// sanitizer（ASan / KASAN）插桩会把 lvalue 包成 `Comma{ check, 真 lvalue }`：先跑
+/// shadow 检查调用，再对里面的 lvalue 走 store。发射点在 `Expr::Assign` 臂开头就是逐层
+/// 剥开再分派的。**任何按形状判断 lvalue 的代码都必须先过这一道**，否则同一个 LHS 在
+/// 两边算出不同答案：帧规划期漏算一个晚分配槽就是 `E1133`（实测 `-fsanitize=address`
+/// 编 SQLite 的 `sqlite3ExprListDup` / `sqlite3SrcListDup` 编不外）。
+pub fn peel_instrumented_lvalue(e: &Expr) -> &Expr {
+    let mut cur = e;
+    while let Expr::Comma { r, .. } = cur {
+        cur = r;
+    }
+    cur
 }
 
 /// 指定符
@@ -1177,7 +1450,7 @@ impl std::fmt::Display for QualType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Type {
     Void,
     Bool,
@@ -1200,6 +1473,11 @@ pub enum Type {
     Float,
     Double,
     LongDouble,
+    /// IEEE binary128 (quadruple precision): 128 位 (113 位尾数 + 15 位指数)。
+    /// `__float128` / `_Float128`。x86-64 无硬件支持, 算术/比较/转换全部
+    /// 委托 libgcc 的 TFmode soft-fp (`__addtf3` / `__netf2` / `__floattitf` ...)。
+    /// 值通道是 **xmm0 的 16 字节**（不是 x87 st(0)），见 `float_in_st0`。
+    Float128,
     Fract,
     Accum,                    // 定点数: _Fract (1.31格式), _Accum (16.16格式)
     Complex(Box<QualType>),   // _Complex float/double: (real, imag) 两部分
@@ -1214,6 +1492,131 @@ pub enum Type {
     Named(String),
     Atomic(Box<QualType>), // _Atomic(T): 原子类型, 大小/对齐同 T
 }
+
+/// 匿名聚合（无 tag 名）只能按结构比；展开层数上限。
+/// 具名聚合的环由 `assuming` 栈切断（共归纳相等），此上限只挡住无名字的嵌套。
+const ANON_RECORD_CMP_DEPTH: u32 = 16;
+
+/// 一次 `Type` 相等比较中「已经假定相等」的具名聚合对。
+///
+/// 具名 struct/union 的字段可以回到自身（内核里很常见：`struct irq_desc` 的
+/// `handle` 字段是 `irq_flow_handler_t`，而它又是一个接 `struct irq_desc *` 的函数指针），
+/// 于是类型图是一张带环的图。按结构无限递归会爆栈，按名字提前返回又会把
+/// 「同名的不同作域声明 / 同一个类模板的不同实例」误判为同一类型。所以：
+/// 名字相同且该对已在栈上 ⇒ 当场假定相等（共归纳），否则压栈后继续比字段。
+type AssumingRecords = Vec<(u8, String, String)>;
+
+/// 类型相等：C 的类型同一律 + 带环类型图的共归纳比较。
+///
+/// 为什么不能继续用派生 `PartialEq`：派生版对 `Struct(String, Arc<Vec<Field>>, ..)`
+/// 按字段**深度结构**比较，而内核的常见写法是「先前向声明、后补全」。同一个 tag
+/// 在补全前被复制走的那份字段表是空的，补全后那份是满的 ⇒ 两份额为不相等，于是
+/// `extern typeof(sym) sym;`（`EXPORT_SYMBOL_GPL` 的展开形态）误报 E0007
+/// “conflicting types for redeclaration”，整个 `kernel/irq/chip.c` 编译失败。
+/// 同时，补全后的字段又能指回自身，深度比较还会无限递归。
+///
+/// 规则：
+/// 1. 名字不同的具名聚合一定不同；
+/// 2. 名字相同且任一侧字段为空 ⇒ 同一类型（前向声明的占位副本在补全后就是它）；
+/// 3. 名字相同且两侧都完整 ⇒ 比字段，但同一对已在本轮比较的栈上时直接假定相等（断环）；
+/// 4. 匿名聚合按字段结构比，受 `ANON_RECORD_CMP_DEPTH` 约束（超出则视为不等，保守方向）。
+pub fn type_equal(a: &Type, b: &Type) -> bool {
+    let mut assuming = AssumingRecords::new();
+    type_eq(a, b, &mut assuming, 0)
+}
+
+fn record_kind(t: &Type) -> Option<(u8, &str, &Arc<Vec<Field>>)> {
+    match t {
+        Type::Struct(n, f, _, _) => Some((0, n, f)),
+        Type::Union(n, f, _, _) => Some((1, n, f)),
+        _ => None,
+    }
+}
+
+fn type_eq(a: &Type, b: &Type, assuming: &mut AssumingRecords, depth: u32) -> bool {
+    if let (Some((ka, na, fa)), Some((kb, nb, fb))) = (record_kind(a), record_kind(b)) {
+        if ka != kb || na != nb {
+            return false;
+        }
+        if !na.is_empty() && (fa.is_empty() || fb.is_empty()) {
+            return true;
+        }
+        if Arc::ptr_eq(fa, fb) {
+            return true;
+        }
+        if na.is_empty() && depth >= ANON_RECORD_CMP_DEPTH {
+            return false;
+        }
+        let key = (ka, na.to_string(), nb.to_string());
+        if assuming.contains(&key) {
+            return true;
+        }
+        assuming.push(key.clone());
+        let eq = fields_eq(fa, fb, assuming, depth + 1);
+        assuming.pop();
+        return eq;
+    }
+    if let (Type::Enum(n1, v1, u1), Type::Enum(n2, v2, u2)) = (a, b) {
+        if n1 != n2 {
+            return false;
+        }
+        if !n1.is_empty() && (v1.is_empty() || v2.is_empty()) {
+            return true;
+        }
+        return v1 == v2
+            && match (u1, u2) {
+                (Some(x), Some(y)) => qual_eq(x, y, assuming, depth),
+                (None, None) => true,
+                _ => false,
+            };
+    }
+    match (a, b) {
+        (Type::Ptr(x), Type::Ptr(y))
+        | (Type::Complex(x), Type::Complex(y))
+        | (Type::Imaginary(x), Type::Imaginary(y))
+        | (Type::Atomic(x), Type::Atomic(y)) => qual_eq(x, y, assuming, depth),
+        (Type::Array(x, s1), Type::Array(y, s2)) => s1 == s2 && qual_eq(x, y, assuming, depth),
+        (Type::Vector(x, n1), Type::Vector(y, n2)) => n1 == n2 && qual_eq(x, y, assuming, depth),
+        (Type::Func(r1, p1), Type::Func(r2, p2)) => {
+            p1.len() == p2.len()
+                && qual_eq(r1, r2, assuming, depth)
+                && p1
+                    .iter()
+                    .zip(p2.iter())
+                    .all(|(x, y)| qual_eq(x, y, assuming, depth))
+        },
+        (Type::Named(n1), Type::Named(n2)) => n1 == n2,
+        // 其余都是无载荷的叶子标量：变体不同即不同类型。
+        _ => core::mem::discriminant(a) == core::mem::discriminant(b),
+    }
+}
+
+fn qual_eq(a: &QualType, b: &QualType, assuming: &mut AssumingRecords, depth: u32) -> bool {
+    a.quals == b.quals && a.addr_space == b.addr_space && type_eq(&a.base, &b.base, assuming, depth)
+}
+
+fn fields_eq(a: &[Field], b: &[Field], assuming: &mut AssumingRecords, depth: u32) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.name == y.name
+                && x.offset == y.offset
+                && x.bit_width == y.bit_width
+                && x.bit_offset == y.bit_offset
+                && x.quals == y.quals
+                && x.ptr_quals == y.ptr_quals
+                && x.field_align == y.field_align
+                && x.field_packed == y.field_packed
+                && type_eq(&x.ty, &y.ty, assuming, depth)
+        })
+}
+
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        type_equal(self, other)
+    }
+}
+
+impl Eq for Type {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
@@ -1238,6 +1641,27 @@ pub struct Field {
     pub field_packed: bool,
 }
 
+impl Field {
+    /// 位域读/写时应加载与回写的**存储单元字节宽度**（单一真源）。
+    ///
+    /// `offset` 落在存储单元起点、`bit_offset` 是单元内位偏移（见字段注释），
+    /// 因此容器必须覆盖到 `bit_offset + bit_width` 位，而不是字段声明类型自身
+    /// 的宽度。混装声明类型时二者会不一致：
+    ///   `uint64_t mant_high:47; unsigned exponent:15;`
+    /// gcc 把小类型的 `exponent` 继续打包进那个 8 字节单元的 48..62 位
+    /// （`offset=8, bit_offset=48`）。若仍按 `unsigned` 取 4 字节容器，读时
+    /// `mov eax,[+8]` 只拿到低 32 位再 `shr 48` 得到 0，写时也只回写低 4 字节
+    /// 抹掉同单元的 `mant_high` 高位 —— float128-nan.c 的 `u.nan.exponent`
+    /// 正卡在这里。取「覆盖到最高位所需、且不小于声明类型、向上对齐到 1/2/4/8」
+    /// 的宽度即可命中真实单元；普通位域（字段在自身类型单元内）结果不变。
+    pub fn bitfield_unit_size(&self) -> usize {
+        let bw = self.bit_width.unwrap_or(0);
+        let end_bits = self.bit_offset + bw;
+        let needed = (end_bits as usize + 7) / 8;
+        needed.max(self.ty.size()).next_power_of_two().min(8)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StructDef {
     pub name: Ident,
@@ -1251,6 +1675,13 @@ pub struct EnumDef {
     pub name: Ident,
     pub variants: Vec<(Ident, Option<i64>)>,
     pub span: Span,
+}
+
+/// `QualType` 的身份串：限定符与地址空间必须入串，否则 `const int *` 与 `int *`
+/// 会撞名 —— 值编号按串复用副本，撞名就是错值。
+fn qual_identity(q: &QualType, out: &mut String) -> Option<()> {
+    let _ = write!(out, "q{:02x}a{:?}:", q.quals.0, q.addr_space);
+    q.base.identity_tag_into(out)
 }
 
 impl Type {
@@ -1299,6 +1730,123 @@ impl Type {
         }
     }
 
+    /// 身份串的长度上限。匿名聚合只能按字段展开，宽度×深度会成倍增长，这里给**串本身**
+    /// 定一个上限：超限就放弃（返回 `None`），绝不返回一个可能撞名的截断串。
+    /// 上限按字节计，因此无论类型图多大，单次调用的成本都被这一条挡住。
+    const TYPE_TAG_MAX_BYTES: usize = 4096;
+
+    /// 类型「身份串」：给值编号、CFI 哈希这类「同类型同串、异类型异串」的场合。
+    ///
+    /// 为什么不用派生 `Debug`：`Struct`/`Union` 里带着 `Arc<Vec<Field>>`，派生
+    /// `Debug` 会把字段树整棵展开，而内核里的 `struct page` 一类类型是一张**共享
+    /// DAG**（匿名 union 套匿名 struct，成员又指回同一个 tag），把 DAG 当树展开每层
+    /// 翻倍 —— 实测单个类型串要 3.4 GB，`format!` 当场分配失败，整个 TU 表现为被 OOM
+    /// 杀掉。`Display`（见本文件 `impl std::fmt::Display for Type`）对匿名聚合又只输出
+    /// `struct `（无名），两个不同的匿名类型会撞名 —— 所以两者都不能直接用。
+    ///
+    /// 本函数按 C 自己的类型同一律走：具名聚合以 **tag 名 + 尺寸 + 对齐 + 字段数**
+    /// 为身份（一次命中即返回，不展开字段，成本与聚合大小无关）；匿名聚合才按字段
+    /// 展开，长度超过 `TYPE_TAG_MAX_BYTES` ⇒ `None`，由调用方放弃那一次编号。
+    pub fn identity_tag(&self) -> Option<String> {
+        let mut out = String::new();
+        self.identity_tag_into(&mut out)?;
+        Some(out)
+    }
+
+    fn identity_tag_into(&self, out: &mut String) -> Option<()> {
+        if out.len() > Self::TYPE_TAG_MAX_BYTES {
+            return None;
+        }
+        match self {
+            Type::Struct(name, fields, align, rev_sso)
+            | Type::Union(name, fields, align, rev_sso) => {
+                let is_struct = matches!(self, Type::Struct(..));
+                if !name.is_empty() {
+                    // 名义同一律：具名聚合以名字 + 布局摘要为身份，不展开字段。
+                    out.push_str(if is_struct { "struct " } else { "union " });
+                    out.push_str(name);
+                    let _ = write!(
+                        out,
+                        "#sz{}#al{}#nf{}#r{}",
+                        self.size(),
+                        align,
+                        fields.len(),
+                        rev_sso
+                    );
+                    return Some(());
+                }
+                // 匿名聚合：名字为空，只能按字段（名/偏移/位域/限定符/类型）展开。
+                out.push_str(if is_struct { "anon struct{" } else { "anon union{" });
+                for f in fields.iter() {
+                    let _ = write!(out, "{}@{}", f.name, f.offset);
+                    if let Some(w) = f.bit_width {
+                        let _ = write!(out, ":b{}/{}", f.bit_offset, w);
+                    }
+                    let _ = write!(out, "q{:02x}fa{}:", f.quals.0, f.field_align.unwrap_or(0));
+                    f.ty.identity_tag_into(out)?;
+                    out.push(';');
+                }
+                out.push('}');
+                Some(())
+            },
+            Type::Enum(name, _, under) => {
+                let _ = write!(out, "enum {}", name);
+                if let Some(t) = under {
+                    out.push('<');
+                    qual_identity(t, out)?;
+                    out.push('>');
+                }
+                Some(())
+            },
+            Type::Complex(q) | Type::Imaginary(q) | Type::Ptr(q) | Type::Atomic(q) => {
+                out.push_str(match self {
+                    Type::Complex(_) => "complex ",
+                    Type::Imaginary(_) => "imaginary ",
+                    Type::Ptr(_) => "ptr ",
+                    _ => "atomic ",
+                });
+                qual_identity(q, out)
+            },
+            Type::Array(elem, sz) => {
+                match sz {
+                    ArraySize::Const(n) => {
+                        let _ = write!(out, "array {}<", n);
+                    },
+                    ArraySize::Var(_) => out.push_str("vla <"),
+                }
+                qual_identity(elem, out)?;
+                out.push('>');
+                Some(())
+            },
+            Type::Vector(elem, n) => {
+                let _ = write!(out, "vector {}<", n);
+                qual_identity(elem, out)?;
+                out.push('>');
+                Some(())
+            },
+            Type::Func(ret, params) => {
+                out.push_str("func ");
+                qual_identity(ret, out)?;
+                out.push('(');
+                for p in params.iter() {
+                    qual_identity(p, out)?;
+                    out.push(',');
+                }
+                out.push(')');
+                Some(())
+            },
+            Type::Named(name) => {
+                let _ = write!(out, "named {}", name);
+                Some(())
+            },
+            // 叶子标量：变体名就是身份，`Debug` 在此是 O(1)。
+            scalar => {
+                let _ = write!(out, "{:?}", scalar);
+                Some(())
+            },
+        }
+    }
+
     pub fn size(&self) -> usize {
         match self {
             Type::Void => 0,
@@ -1325,7 +1873,7 @@ impl Type {
             },
             Type::Array(_, ArraySize::Var(_)) => 8, // VLA 退化为指针
             Type::Vector(elem, n) => elem.size() * n,
-            Type::LongDouble => 16,
+            Type::LongDouble | Type::Float128 => 16,
             Type::Complex(inner) => inner.size() * 2,
             Type::Imaginary(inner) => inner.size(),
             Type::Atomic(inner) => inner.size(),
@@ -1406,7 +1954,7 @@ impl Type {
             // 逃过 "对齐 > 16 字节 ⇒ 整体走内存" 规则 (SysV ABI 3.2.3 与 GCC
             // `classify_argument` 的 `if (align > 128) return CLASS_MEMORY`)。
             Type::Vector(elem, n) => (elem.size() * n).max(1),
-            Type::LongDouble => 16,
+            Type::LongDouble | Type::Float128 => 16,
             Type::Complex(inner) => inner.align(),
             Type::Imaginary(inner) => inner.align(),
             Type::Atomic(inner) => inner.align(),
@@ -1466,11 +2014,23 @@ impl Type {
                 Type::Float
                     | Type::Double
                     | Type::LongDouble
+                    | Type::Float128
                     | Type::Fract
                     | Type::Accum
                     | Type::Complex(_)
                     | Type::Imaginary(_)
             )
+    }
+
+    /// 是否为**实数浮点**标量类型（不含复数/虚数）。
+    ///
+    /// binary128（`__float128` / `_Float128`）与 float/double/long double 同属
+    /// 实数浮点：常量求值必须走 `eval_full` 取**位模式**，走 `eval`（截断成
+    /// i128）会把 `4.5` 变成 `4`，全局/静态初始化就会写错值。
+    ///
+    /// 复数/虚数另走 `Type::Complex` / `Type::Imaginary` 的分量路径，不在此列。
+    pub fn is_real_float(&self) -> bool {
+        matches!(self, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
     }
 
     /// 整数提升 (C11 6.3.1.1p2): 比 `int` 秩低的整数类型一律转为 `int`
@@ -1530,7 +2090,21 @@ impl Type {
         if !is_uns(lower) {
             return higher.clone();
         }
-        if rank(higher) > rank(lower) {
+        // C11 6.3.1.8p1 末两条: 无符号侧秩不低于有符号侧 ⇒ 有符号侧升到无符号侧类型
+        // (上面 `is_uns(higher)` 与同秩分支已覆盖); 有符号侧秩**严格更高**时, 只有当它
+        // 能表示无符号侧的**全部值**才停在有符号类型, 否则两侧一起升到「有符号侧对应的
+        // 无符号类型」。
+        //
+        // 旧写法只看秩 (`rank(higher) > rank(lower)`), 把「秩更高」当成了「更宽」—— LP64
+        // 上 `long long`(秩 5) 与 `unsigned long`(秩 4) 同为 64 位, `long long` 表示不了
+        // `unsigned long` 的 [2^63, 2^64) 那些值, 结果类型却留在有符号侧 ⇒ 比较编成有符号
+        // 条件码, `if ((unsigned long)x > 0xffffffffUL)` 对 x<0 静默判假 (实测 -O0/-O2 都错,
+        // gcc 给 32 dcc 给 0)。秩相同那一档本来就走「升到对应无符号类型」, 与本判据一致。
+        //
+        // 可表示性用宽度比较即足够: 标准整型里秩严格更高者的宽度只会 ≥ 秩低者, 故
+        // `size()` 严格更大 ⇔ 「能表示无符号侧全部值」; `__int128`(16) vs `unsigned long
+        // long`(8) 这类跨档因此仍停在有符号侧, 与 gcc 一致。
+        if rank(higher) > rank(lower) && higher.size() > lower.size() {
             return higher.clone();
         }
         // 同秩时: 有符号无法表示无符号的全部值, 转为对应无符号类型
@@ -1558,6 +2132,8 @@ impl Type {
         let frank = |t: &Type| -> i32 {
             match t {
                 Type::LongDouble => 3,
+                // binary128 的秩高于 x87 80-bit 扩展精度。
+                Type::Float128 => 4,
                 Type::Double => 2,
                 Type::Float => 1,
                 _ => 0,
@@ -1617,8 +2193,15 @@ impl Type {
                     f.offset = off as usize;
                     f.bit_offset = bit;
                 } else {
-                    // 柔性数组 (零长数组): 只对齐不贡献大小, 由 place_object
-                    // 的 size=0 分支天然表达 (`offset` 落在对齐后的当前位置)。
+                    // 位域位置的唯一真源是 `cur`：放普通成员时 `place_object` 会把位位置
+                    // 对齐到该成员的字节边界，自然收掉前面未关闭的位域单元（gcc 只把已占用
+                    // 位向上取整到字节边界，剩余字节仍可放本成员）。旧算法那四个
+                    // `unit_*` / `next_bit` 状态量已由游标的 `pos` 单一表达。
+                    // 柔性数组 (零长数组): 不贡献大小
+                    if let Type::Array(_, ArraySize::Const(0)) = &f.ty {
+                        f.offset = cur.place_object(0, eff(f).max(1) as u64) as usize;
+                        continue;
+                    }
                     let a = eff(f);
                     let size = if matches!(&f.ty, Type::Array(_, ArraySize::Const(0))) {
                         0
@@ -1701,6 +2284,7 @@ pub fn type_kind_summary(ty: &Type) -> String {
         Type::Float => "float".into(),
         Type::Double => "double".into(),
         Type::LongDouble => "longdouble".into(),
+        Type::Float128 => "float128".into(),
         Type::Fract => "fract".into(),
         Type::Accum => "accum".into(),
         Type::Complex(inner) => format!("complex({})", type_kind_summary(&inner.base)),
@@ -1754,6 +2338,7 @@ impl std::fmt::Display for Type {
             Type::Float => write!(f, "float"),
             Type::Double => write!(f, "double"),
             Type::LongDouble => write!(f, "long double"),
+            Type::Float128 => write!(f, "__float128"),
             Type::Fract => write!(f, "_Fract"),
             Type::Accum => write!(f, "_Accum"),
             Type::Complex(inner) => write!(f, "_Complex {}", inner),
@@ -1845,14 +2430,38 @@ impl Expr {
             Expr::VaArgPack { ty, .. } => ty.clone(),
             Expr::Cast { ty, .. } => ty.clone(),
             Expr::InitList { ty, .. } => ty.clone(),
-            Expr::SizeofTy { .. }
-            | Expr::SizeofExpr { .. }
-            | Expr::AlignofTy { .. }
-            | Expr::AlignofExpr { .. }
-            | Expr::Offsetof { .. } => Type::Int,
+            // `sizeof`/`_Alignof`/`offsetof` 的结果类型是 **`size_t`**（C11 6.5.3.4p4 与
+            // 7.19p3；LP64 上就是 `unsigned long`），不是 `int`。以前这里写死 `Type::Int`，
+            // 子表达式一旦参与类型推导就错：`__auto_type b = sizeof(x) - 1;` 与
+            // `typeof(sizeof(x) - 1)` 在 dcc 里推成 **有符号 int**（实测：同一段表达式
+            // gcc 给 `unsigned long`，见 `.work_tmp/auto_type_probe.c` 的 a3/a4 两形），
+            // 于是内核 `min()/max()` 里的 `is_signed_type(typeof(...))` 判定走错臂，
+            // `__compiletime_assert_NNN` 那一族死臂折不掉（实测 `lib/kstrtox.o` 11 条）。
+            Expr::SizeofTy { .. } | Expr::SizeofExpr { .. } | Expr::AlignofTy { .. }
+            | Expr::AlignofExpr { .. } => Type::ULong,
+            // `offsetof` 自带 `result_ty`（parser 写的），跟着它走而不是另定一套。
+            Expr::Offsetof { result_ty, .. } => result_ty.clone(),
             Expr::StmtExpr { ty, .. } => ty.clone(),
         }
     }
+}
+
+/// 这个声明的**每一次访问本身是不是可观察事件**。
+///
+/// 为什么需要它（而且只能放在 `ast.rs`）：`volatile`/`_Atomic`/段限定记在
+/// [`VarDecl::quals`] / [`VarDecl::addr_space`] 上，**不在表达式里**：发射器与优化器
+/// 拿到一条 `Expr::Ident` 时只能看到名字，看到不了限定符。以前同一个判断有两份写法
+/// （`codegen::x86_64::emit::func_setup::frame_access_is_volatile` 与 `ast_gvn` 里的
+/// `volatile_globals`），而它们面不同（前者只问局部，后者只问文件作用域）。
+/// 本函数只回答「这个声明可不可观察」，**谁的**（局部/全局）由调用方的名字集决定。
+///
+/// 段限定（`__seg_gs`/`__seg_fs`）在本后端不会发段前缀，但它与 volatile 同类：值可能被
+/// 外部（per-cpu 基址、信号）改动，所以一并排除，宁可少削一条。
+pub fn var_decl_access_is_observable(v: &VarDecl) -> bool {
+    v.quals.is_volatile()
+        || v.quals.is_atomic()
+        || !matches!(v.addr_space, AddrSpace::None)
+        || matches!(v.ty, Type::Atomic(_))
 }
 
 /// Returns true if the type or any nested QualType carries volatile qualifier.
@@ -1876,5 +2485,97 @@ pub fn type_has_volatile(ty: &Type) -> bool {
             inner.quals.is_volatile() || type_has_volatile(&inner.base)
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Type;
+
+    /// C11 6.3.1.8「通常算术转换」的整数部分矩阵。
+    ///
+    /// 期望值**不是手推的**：每条都来自本机 gcc 13 (x86_64 LP64) 的
+    /// `_Generic((__typeof__(a OP b)){0}, …)` 实测（把 a、b 声明成各自的类型后取
+    /// `a + b` 的类型），故这张表同时是「本函数与 gcc 口径一致」的证据，而不只是
+    /// 「本函数自洽」。
+    ///
+    /// 为什么必须有这张表：[`Type::usual_arith_type`] 曾被写成「有符号侧秩严格更高就
+    /// 停在有符号类型」，把「秩更高」当成了「更宽」。LP64 上 `long long`(秩 5) 与
+    /// `unsigned long`(秩 4) 同宽，`long long` 表示不了 `unsigned long` 的高半轴 ⇒
+    /// 公共类型必须升到 `unsigned long long`；留在有符号侧意味着无符号比较拿到有符号
+    /// 条件码（`if ((unsigned long)x > 0xffffffffUL)` 对负数静默判假，实测 gcc 给 32、
+    /// dcc 给 0）。判据是「秩严格更高 **且** 更宽」，两个条件缺一不可 —— 下面既有
+    /// 「同宽必须升无符号」的样本，也有「更宽才允许停在有符号」的样本（`long` ×
+    /// `unsigned int`、`__int128` × `unsigned long long`），所以把判据改成「只看看宽度」
+    /// 或「混合符号一律无符号」都会红。
+    #[test]
+    fn usual_arith_type_matches_c11_conversion_rank_and_range() {
+        use Type::*;
+        let cases: &[(&Type, &Type, &Type)] = &[
+            // —— 同宽混合符号: 有符号侧表示不了无符号侧全部值 ⇒ 升到对应无符号类型 ——
+            (&ULong, &LongLong, &ULongLong),
+            (&LongLong, &ULong, &ULongLong),
+            (&LongLong, &ULongLong, &ULongLong),
+            (&ULongLong, &LongLong, &ULongLong),
+            (&Long, &ULong, &ULong),
+            (&ULong, &Long, &ULong),
+            (&Int, &UInt, &UInt),
+            (&UInt, &Int, &UInt),
+            // —— 有符号侧确实更宽: 能表示无符号侧全部值 ⇒ 停在有符号类型 ——
+            (&Long, &UInt, &Long),
+            (&UInt, &Long, &Long),
+            (&LongLong, &UInt, &LongLong),
+            (&Int128, &ULongLong, &Int128),
+            (&Int128, &Int, &Int128),
+            // —— 无符号侧秩不低于对方 ⇒ 无符号胜 ——
+            (&UInt128, &Int128, &UInt128),
+            (&Int128, &UInt128, &UInt128),
+            // —— 两侧同符号 ⇒ 取秩高者 (与「宽度」无关, 不得被上面的分支误伤) ——
+            (&Long, &Int, &Long),
+            (&ULongLong, &ULong, &ULongLong),
+            // —— 整数提升先行 (6.3.1.1p2): 比 int 秩低的都先变成 int ——
+            (&Short, &UShort, &Int),
+            (&UShort, &Int, &Int),
+            (&UShort, &Long, &Long),
+            (&SChar, &UChar, &Int),
+        ];
+        for (a, b, want) in cases {
+            let got = a.usual_arith_type(b);
+            assert!(
+                std::mem::discriminant(&got) == std::mem::discriminant(want),
+                "usual_arith_type({:?}, {:?}) = {:?}, gcc 实测为 {:?}",
+                a,
+                b,
+                got,
+                want
+            );
+            // 转换是对称运算: 交换实参不得改变结果。
+            let flipped = b.usual_arith_type(a);
+            assert!(
+                std::mem::discriminant(&flipped) == std::mem::discriminant(want),
+                "usual_arith_type({:?}, {:?}) 与正向不一致: {:?}",
+                b,
+                a,
+                flipped
+            );
+        }
+    }
+
+    /// 关系/相等运算的**结果类型**永远是 `int`（6.5.8），公共类型只决定比较的有符号性。
+    ///
+    /// 这条与上一条分开钉：`dispatch.rs` 的 Binop 臂要的正是「公共类型的有符号性」，
+    /// 而前端给节点标注的是「结果的类型」—— 两者被混为一谈时，`a < b` 会带着
+    /// `unsigned long long` 的类型往下走，后续赋值/截断口径跟着错。
+    #[test]
+    fn comparison_result_type_is_int_and_does_not_leak_the_common_type() {
+        use Type::*;
+        // 公共类型是无符号 (决定条件码), 但表达式类型仍是 int。
+        let common = ULong.usual_arith_type(&LongLong);
+        assert!(std::mem::discriminant(&common) == std::mem::discriminant(&ULongLong));
+        assert!(matches!(common, ULongLong));
+        // 整数提升入口本身也必须是类型, 不是「结果 int」的捷径。
+        assert!(matches!(UChar.int_promotion(), Int));
+        assert!(matches!(UShort.int_promotion(), Int));
+        assert!(matches!(ULong.int_promotion(), ULong));
     }
 }

@@ -36,17 +36,15 @@ impl Codegen {
             // `yymsp[-10].minor.yy0 = (…n==0 ? yymsp[-7].minor.yy0 : yymsp[-6].minor.yy0);`
             // 于是把 `Token.n` 留成垃圾, sqlite3 的 CREATE TRIGGER 按 7.9MB
             // 调 sqlite3DbStrNDup (段错误或假 OOM)。
-            if matches!(ty, Type::Struct(..) | Type::Union(..)) && Self::value_is_whole_copy(&ty) {
+            if Self::cond_materializes_aggregate(&ty) {
                 let slot = self.alloc_sret_slot(ty.size());
                 let agg = AggDst::Local {
                     off: slot,
                     vla: None,
                 };
-                self.gen_expr(cond, Self::EVAL_BASE);
-                self.emit_truth_flags(&cond.ty());
                 let le = self.fresh_label();
                 let lend = self.fresh_label();
-                self.jmp_rel32(&le, JumpKind::Je);
+                self.gen_cond_jump_to(cond, &le, false);
                 self.gen_aggregate_assign_to(&agg, &ty, then_);
                 self.jmp_rel32(&lend, JumpKind::Jmp);
                 self.label(&le);
@@ -55,11 +53,9 @@ impl Codegen {
                 self.emit_lea_r13(dst, slot);
                 return;
             }
-            self.gen_expr(cond, Self::EVAL_BASE);
-            self.emit_truth_flags(&cond.ty());
             let le = self.fresh_label();
             let lend = self.fresh_label();
-            self.jmp_rel32(&le, JumpKind::Je);
+            self.gen_cond_jump_to(cond, &le, false);
             self.gen_expr(then_, dst);
             self.jmp_rel32(&lend, JumpKind::Jmp);
             self.label(&le);

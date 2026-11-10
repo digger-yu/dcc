@@ -1,521 +1,216 @@
-# DCC 手工编译 Linux 内核指南
+# DCC 编译 Linux 内核（x86_64）操作手册
 
-> 目标版本：**Linux 7.1 / x86_64**。本地验收目录：`./`。
+范围：用 dcc 编 Linux 7.1 / x86_64 的 `localmodconfig` 内核并起进 QEMU。
+验收标准是**内核编译与链接全程不许出现 gcc**，产物用 PVH 直接引导到用户空间 `init`。
+缺陷清单、实测数据与验证结论都在 [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)，本手册只写怎么做。
 
-## 当前进度（2026-08-27）
+## 1. 前置
 
-| 阶段 | 状态 |
-|------|------|
-| DCC release 构建 + `cargo test`（integration + errors snapshot） | ✅ 本地通过 |
-| `scripts/test_kernel_features.sh` | ✅ 7/7 |
-| `scripts/prepare0_check.sh` | ✅ devicetable / bounds / file2alias 窄目标 |
-| `scripts/pahole_regress.sh` / `objtool_regress.sh` | ✅ BTF struct + eh_frame FDE |
-| Kbuild `devicetable-offsets.c`（直接 dcc -S） | ✅ 50+ SIZE_* 行 |
-| Kbuild `kernel/bounds.c`（直接 dcc -S） | ✅ |
-| `arch/x86/kernel/asm-offsets.c` 预处理 + 解析 + 代码生成 | ✅ 2026-07-17：867→0 解析；0 语义；`.s` 已生成 |
-| modpost `file2alias.c` 单 TU | ✅ |
-| LTO 链接 `-r` 多 `.o` + dead symbol gc | ✅ `ld -r --gc-sections` + `.llvm.lto` |
-| `scripts/modpost_link.sh` | ✅ Rust fixdep + dcc 三 TU（modpost/file2alias/sumversion） |
-| 全树 `make CC=dcc` / vmlinux / bzImage / QEMU | ✅ **vmlinux + QEMU boot 验证通过**（16MB ELF，串口启动日志正常） |
-| **initramfs 启动到 init** | ✅ **已验证**（内核成功执行 "Run /init as init process"） |
+| 项 | 值 |
+|---|---|
+| 内核源码 | 纯净发布树，本手册示例用 `/root/linux-pvh-src`（不带 git 元数据、不打本地补丁） |
+| 依赖 | `build-essential make bc flex bison libssl-dev libelf-dev`；引导验证需 `qemu-system-x86_64` |
+| dcc | 本仓库 `cargo build --release -j2` → `target/release/dcc` |
+| 并行度 | 一律 `-j2` / `--test-threads=2`（内存小的机器上更高会 OOM） |
+| 磁盘 | 全量构建 + include 缓存可达数十 GB，见 §7 |
 
-### 本地一键验证
+gcc 在这里只有一个身份：**对照基线**（`--partial` 的逐字节对拍、产物差异判定）。它不是构建工具，
+构建里一旦被起起来，验收装置的 gcc 陷阱会以退出码 99 当场失败。
 
-```bash
-# 在 dcc 仓库根目录执行
-bash scripts/test_kernel_features.sh
-bash scripts/prepare0_check.sh
-bash scripts/pahole_regress.sh
-bash scripts/objtool_regress.sh
-```
+## 2. 四阶段验收装置
 
-默认在 `./` 仓库内依次运行：
-
-1. `cargo build --release` + `cargo test --release`
-2. `scripts/test_kernel_features.sh`（含 `-S` 自定义节 / lock cmpxchg）
-3. 内核单 TU：`devicetable-offsets.s`、`bounds.s`
-4. `prepare0_check.sh`、`pahole_regress.sh`、`objtool_regress.sh`
-5. `kernel_full_check.sh`（modpost / prepare0 / QEMU / vmlinux）
-
-### 阶段 B 质量门禁（步骤 7–10）
+一切从 `scripts/kernel_pvh_verify.sh` 走，四个阶段可单独跑：
 
 ```bash
-# 本地（脚本须 LF；Windows scp 后执行 perl -pi -e 's/\x0d//g' scripts/*.sh）
-bash scripts/vmlinux_regress.sh               # 无 vmlinux 时 SKIP
-bash scripts/qemu_boot_matrix.sh              # 无 bzImage 时 SKIP；有 bzImage 时硬门禁
-BUILD_BZIMAGE=1 BUILD_VMLINUX=1 bash scripts/kernel_build_smoke.sh  # 全树 smoke
-STRICT_FULL_BUILD=1 bash scripts/kernel_full_check.sh  # strict: 禁止核心门禁 SKIP
+export KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc DCC_BIN=/root/dcc/target/release/dcc
+
+bash scripts/kernel_pvh_verify.sh --config   # 落配置（O= 外建，源码树不动）
+bash scripts/kernel_pvh_verify.sh --build    # 全树 make vmlinux，PATH 上摆 gcc 陷阱
+bash scripts/kernel_pvh_verify.sh --partial  # realmode 六个 .S 与 gcc -m16 逐字节对拍
+bash scripts/kernel_pvh_verify.sh --boot     # QEMU -kernel vmlinux，验到 Run /init
 ```
 
-`STRICT_FULL_BUILD=1` 会强制启用 `BUILD_VMLINUX=1` 与 `BUILD_BZIMAGE=1`，
-并要求 `modpost` 三个 TU 全部由 dcc 编译、`vmlinux` / `bzImage` 产物存在，
-且 `pahole` / `objtool` 必须安装并通过检查；上述核心门禁出现缺失产物、
-缺失工具、非零退出或复用旧 modpost 的情况都会返回失败，不再按 SKIP 处理。
+环境变量：`JOBS`（默认 2）、`KCONFIG`（默认 `localmodconfig`，压力项可传 `allmodconfig`、
+快速通道 `x86_64_defconfig`）、`BUILD_TARGET`（默认 `vmlinux`；要模块就传 `all`）、
+`QEMU_TIMEOUT`（默认 45 秒）。`--all` 依次跑四步。
 
-| 脚本 | 用途 |
-|------|------|
-| `build_fixdep_dcc.sh` | 安装 Rust `fixdep`（不依赖 gcc 编译 C fixdep） |
-| `dcc-host-wrapper.sh` | HOSTCC 包装：dcc -c + gcc 链接；fixdep 走 Rust |
-| `gen_elfconfig_h.sh` | 从 empty.o 生成 elfconfig.h |
-| `prepare0_full.sh` | prepare0 全链路（等价窄目标 + modpost） |
-| `pahole_regress.sh` / `objtool_regress.sh` | 单 TU BTF / eh_frame 回归 |
-| `qemu_boot_matrix.sh` | QEMU 加载 bzImage；无镜像默认 SKIP，镜像存在后要求 QEMU 与 boot log 关键字符串通过 |
-| `vmlinux_regress.sh` | pahole -J / objtool check vmlinux |
-| `kernel_full_check.sh` | 编排 modpost + QEMU + vmlinux；strict 模式禁止核心门禁 SKIP，默认模式已有产物仍会执行对应门禁 |
+配置里必须成立的四条：`CONFIG_PVH=y`、`CONFIG_ACPI_SLEEP` / `CONFIG_IA32_EMULATION` /
+`CONFIG_COMPAT` 全关。关掉这三项正是为了让 16/32 位 C 语料（`arch/x86/boot/**`、
+`realmode/rm/**`、vdso32）不进这条链 —— dcc 没有 16 位 C 后端（见 §8）。配置用
+`$(KERNEL_TREE)/scripts/config` 改，不用 `sed`：`ACPI_SLEEP` 没有 prompt，`sed` 写进去会被
+`olddefconfig` 按 `default y` 拉回来。
 
-### LTO 与 dead symbol 剔除
+`--build` 自带两条可证伪的判据，输出直接印在终端：
+
+```
+gcc traps:  0        # PATH 陷阱目录里 gcc/cc/g++/c++/clang/ld.bfd 被起过几次
+delegates:  0        # 包装器日志里的 GCC-DELEGATE 行数
+```
+
+最终链接仍由宿主 `ld` 完成 —— dcc 产出可重定位目标文件并直接驱动链接器，它不是链接器，
+这与 gcc 构建里 `gcc → as → ld` 的分工等价。
+
+## 3. 手工等效命令
+
+验收装置里这两条命令是全部实质，需要绕过脚本时照抄：
 
 ```bash
-# 编译：-flto 默认开启 -ffunction-sections（.text.<func> 节）
-dcc -flto -c -o a.o a.c
-dcc -flto -c -o b.o b.c
+# 配置：与构建用同一个 CC，否则 kbuild 会按 $(CC) --version 重写 .config（见 §5.5）
+make -C "$KERNEL_TREE" O="$BUILD" CC=/root/dcc/scripts/dcc-kernel-cc.sh \
+     HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld defconfig
+make -C "$KERNEL_TREE" O="$BUILD" CC=… HOSTCC=… localmodconfig < <(yes "")
+"$KERNEL_TREE/scripts/config" --file "$BUILD/.config" \
+    -e PVH -d SUSPEND -d HIBERNATION -d ACPI_SLEEP -d IA32_EMULATION -d COMPAT
+make -C "$KERNEL_TREE" O="$BUILD" CC=… HOSTCC=… olddefconfig
 
-# 链接：合并 .llvm.lto 摘要，ld --gc-sections 剔除无引用节
-dcc -r -flto -o merged.o a.o b.o
+# 构建
+make -C "$KERNEL_TREE" O="$BUILD" -j2 \
+     CC=/root/dcc/scripts/dcc-kernel-cc.sh \
+     HOSTCC=/root/dcc/scripts/dcc-host-wrapper.sh HOSTLD=ld vmlinux
 ```
 
-**Windows 注意**：`*.sh` 必须为 LF 行尾。若在 Windows 编辑后 `pipefail: invalid option`，
-在本地执行 `git ls-files --eol scripts/*.sh` 确认工作区为 `w/lf`，再重新保存。
-Linux 环境下 LF 是默认, 不需要此步骤.
+`CC`/`HOSTCC` 的值会被按 shell 词法拆分，所以带参数的包装器可以直接写。宿主工具（`scripts/`、
+`tools/`）也走 dcc：`dcc-host-wrapper.sh` 是 `dcc -c` + 直接驱动 `ld`；`fixdep` 另有 Rust 版
+退路（`scripts/build_fixdep_dcc.sh`）。
 
-**prepare0 豁免**：`make prepare0 CC=dcc` 会触发 Kbuild 重建宿主工具（kconfig/conf 等），
-dcc 宿主 C 尚未覆盖。请用 `scripts/prepare0_full.sh` 验收等价窄目标 + Rust fixdep + modpost。
+## 4. 单个翻译单元重放
 
-**全树 smoke**：`make CC=dcc HOSTCC=gcc bzImage` 为当前推荐混合模式（内核 TU 用 dcc，
-kconfig/fixdep 等宿主工具用 gcc 或 Rust fixdep）。步骤 7/10 需先产出 vmlinux/bzImage。
-
-**QEMU 启动验证**：`scripts/qemu_boot_matrix.sh` 使用 `qemu-system-x86_64` 加载
-bzImage 并检测启动日志。内核必须启用串口控制台支持：
+全树日志只能告诉你哪个对象红了。要只看一个 TU，用构建树里现成的 `.cmd` 指纹重放：
 
 ```bash
-# 内核配置必须启用以下选项（defconfig 默认未启用）
-CONFIG_SERIAL_8250=y
-CONFIG_SERIAL_8250_CONSOLE=y
-CONFIG_SERIAL_CORE=y
-CONFIG_SERIAL_CORE_CONSOLE=y
+bash scripts/repro_kbuild_tu.sh /root/pvh-lmc arch/x86/kernel/apic/apic.o /tmp/apic.o
 ```
 
-可通过 `scripts/config` 启用：
+它读 `$BUILD/<dir>/.<obj>.cmd` 里的 `savedcmd`，截掉 objtool 段，改写 `-o` 后在 `$BUILD` 目录下执行。
+要把源文件换成自己写的复现件（借同一整套内核 include 路径与宏）：
 
 ```bash
-cd /path/to/linux-7.1
-scripts/config --enable CONFIG_SERIAL_8250
-scripts/config --enable CONFIG_SERIAL_8250_CONSOLE
-make olddefconfig
+bash scripts/dcc_kernel_tu.sh /root/pvh-lmc/t.c /tmp/t.o /root/pvh-lmc
 ```
 
-启动命令：
+拿预处理产物缩小现场：把 `savedcmd` 里的 `-c -o …` 换成 `-E -o /tmp/x.i`，得到完整宏展开的单一文件。
+注意 dcc 与 kbuild 一样按 `srctree` 解析源路径，替换源文件时要把**整段绝对路径**换掉，
+留下 `/root/linux-pvh-src/` 前缀会得到 `cannot read /root/linux-pvh-src//tmp/x.c`。
+
+## 5. 改完 dcc 之后怎么接着跑
+
+### 5.1 标准三步（顺序不可颠倒）
 
 ```bash
-qemu-system-x86_64 \
-    -kernel arch/x86/boot/bzImage \
-    -m 512M -no-reboot -display none -nographic \
-    -append "console=ttyS0 panic=-1"
+cd /root/dcc && cargo build --release -j2                     # 1) 只重编二进制
+bash scripts/kernel_purge_stale_objects.sh "$KERNEL_TREE" /root/dcc/target/release/dcc   # 2) 作废旧产物
+make -C "$KERNEL_TREE" O="$BUILD" -j2 CC=… HOSTCC=… vmlinux    # 3) 同一棵树续跑
 ```
 
-预期输出包含 `Linux version 7.1.0` 等启动日志。
-无 initramfs 时最终会因无法挂载根文件系统而 panic，这是预期行为，
-`qemu_boot_matrix.sh` 会将此情况视为 boot smoke 通过。
+kbuild 的 `if_changed` 只比命令行字符串，句子里写的是包装器路径 —— 编译器换版它不认，
+旧 `.o` 会原样留在 `vmlinux` 里。所以**先 purge 再 make**；只做第 3 步会得到一棵说不清版本、
+也不可复现的混版树。purge 不是 `make clean`：`include/generated`、宿主工具、`.config` 都保留。
 
-**initramfs 启动验证**：`scripts/build_initramfs.sh` 构建最小 initramfs（busybox + /init 脚本），
-内核成功启动后会尝试执行 init 进程：
+### 5.2 只影响一部分对象时按签名定向作废
+
+| 模式 | 判据 | 用于 |
+|---|---|---|
+| 默认 | `.o` 的 mtime 早于基准二进制，或带 gcc 的 `.comment` | 编译器一换就全量 |
+| `--gcc-fallback-only` | 只看 `.comment=GCC` | 改动不改产物字节 |
+| `--deps <子串>` | `.o.cmd` 的依赖表里出现该头文件 | 头文件里的宏 / inline 被改对 |
+| `--src <子串>` | `.o.cmd` 里出现该源文件 | 单个 TU |
+| `--insn <ERE>` | 现有 `.o` 的反汇编命中该正则 | 编码层缺陷（产物里有可识别的坏形状） |
+
+`--list` 与任一模式合用先看命中集。两条前提：改动在**未命中集**上不产生字节差异；
+签名能从产物里完整判定。命中集接近全树时别硬做定向，直接回默认模式。
+
+宿主工具与有意交给 gcc 的 16 位产物（`arch/x86/boot/*.o`、`realmode/rm/*`、`rmpiggy.o`）
+不参与判据、不许删；`arch/x86/boot/startup/`、`boot/compressed/`、`realmode/init.o` 是普通
+64 位 TU，照常参与。
+
+### 5.3 全树构建期间要用只读二进制快照
+
+全树 make 与手工实验共用 `target/release/dcc` 时，实验每重编一次二进制，树里就多一版对象。
+给这一轮树固定一个快照路径：
 
 ```bash
-# 构建 initramfs
-bash scripts/build_initramfs.sh
-
-# 启动带 initrd 的内核
-qemu-system-x86_64 \
-    -kernel arch/x86/boot/bzImage \
-    -initrd initramfs/initramfs.cpio.gz \
-    -m 512M -no-reboot -display none -serial stdio \
-    -append "console=ttyS0 earlyprintk=serial,ttyS0,115200"
+mkdir -p /root/dcc-tree-snap            # 路径自定，重点是这一轮树只认它
+install -m 0755 target/release/dcc /root/dcc-tree-snap/dcc
+bash scripts/kernel_purge_stale_objects.sh "$KERNEL_TREE" /root/dcc-tree-snap/dcc
+# 之后实验随便重编 target/release/dcc；要把改动入树时重装快照再 purge
 ```
 
-预期输出包含：
-```
-Run /init as init process
-=== DCC kernel: init reached successfully ===
-=== Boot to init complete ===
-```
-
-内核配置必须额外启用：
-```bash
-CONFIG_BLK_DEV_INITRD=y
-CONFIG_RD_GZIP=y
-CONFIG_DEVTMPFS=y
-CONFIG_DEVTMPFS_MOUNT=y
-```
-
-**混合编译模式**：`scripts/dcc-kernel-cc.sh` 包装脚本实现 C 文件用 dcc、汇编文件用 gcc：
+杀后台构建要杀真正的 make 进程组，不是包装 bash：
 
 ```bash
-make CC=/path/to/dcc-kernel-cc.sh bzImage
+ps -eo pid,pgid,comm,args | awk '$3=="make" && $NF ~ /^CC=\/root\/dcc/ {print $2; exit}'
 ```
 
-这解决了复杂 GAS 宏（如 `ALT_INSTR`、`FILL_RETURN_BUFFER`）在 dcc 预处理后的兼容性问题。
+`args` 字段本身以命令名开头，所以 `CC=…` 落在 `$NF` 而不是 `$5`。日志里 `kill` 造成的
+`*** … 已终止` 不是编译失败，只有 `错误 1` / `error[Exxxx]` 才是。
 
-### asm-offsets 验收（prepare0 步骤 4–5）
+### 5.4 测试链必须单例
 
-Linux 7.1 x86_64 在 `prepare0` 中会编译 `arch/x86/kernel/asm-offsets.c` 生成
-`asm-offsets.s`（供后续提取结构体偏移常量）。
+`cargo test` 会重写 `target/release/dcc`，两条链并行时第二条会排在 cargo 的构建锁后面，
+拿到的是「lib 是上一版源码、用例是这一版」的混版判据。开链前确认没有别的 cargo：
 
 ```bash
-# 本地 (内核树 ~/linux-7.1, dcc ~/dcc/target/release/dcc)
-# 手动：读取 .asm-offsets.s.cmd 中的 gcc 命令，将 gcc 替换为 dcc 后执行
-cd ~/linux-7.1
-dcc -Wp,-MMD,... -S -o arch/x86/kernel/asm-offsets.s arch/x86/kernel/asm-offsets.c
+pgrep -af 'bin/cargo' | head        # arg0 是全路径，^cargo 匹配不到
 ```
 
-**2026-07-17 进展**：
+### 5.5 一个 `O=` 目录只认一个 CC
 
-| 指标 | 修复前 | 修复后 |
-|------|--------|--------|
-| 解析错误（E0xxx） | ~867 | **0** |
-| 语义错误（E1xxx） | 6 | **0** |
-| `asm-offsets.s` | 未生成 | **已生成**（~5 MB） |
+在同一个 `O=` 目录上用别的 CC 跑任何 `make`（哪怕只是 `prepare0` 重编宿主工具），
+syncconfig 都会按新 CC 重写 `CONFIG_CC_VERSION_TEXT` 及其派生旗标，下一轮全树从
+`include/generated` 起全部过期。要 gcc 版做对照就另开一次性目录或拷到 `/tmp` 手工编。
+判本轮是不是增量只看日志开头：出现 `SYNC include/config/auto.conf.cmd` 就是从 prepare 重来。
 
-**2026-07-16** 主要修复：语句表达式后缀调用、typeof(struct)、section 相邻字符串、
-asm goto 试探解析、位域逗号分隔、结构体空字段、__auto_type、typedef 函数括号、
-`__builtin_offsetof` 常量求值、object-like→function-like 宏链、多维数组字段、
-for-init 枚举声明、属性后指针函数声明、GNU `?:` 省略中间操作数等。
-
-**2026-07-17** 补充：include 缓存零参 function-like 宏（V6）、三元指针类型、
-内联 asm GNU 局部数字标签（`6:`/`6f`/`6b`）、**`-O2` 保留 `goto` 目标 C 标签**、
-**同行标签拆分**（`1:jmp` / `found: ret`）、**mini-asm 位测试/shld/shrd/bsf/popcnt/bswap/movnt**、
-**GAS 伪指令**（`.pushsection`/`.balign`/`.long`/`.quad`）、**lock/rep 前缀**。
-
-**modpost 宿主 C（2026-07-17）**：
-
-| 修复项 | 说明 |
-|--------|------|
-| `NOFAIL` / `#` 字符串化 | 多行实参折叠为单行字面量，消除 `modpost.c:5560` Invalid token |
-| `struct __attribute__((__may_alias__))` | 解析器完整支持 `may_alias` 类型属性：struct/union/enum 名前、体后、typedef 均可；存储于 `ParsedAttrs.may_alias`，禁用 TBAA，内核 `__bitwise` 类型 (`__le32`/`__be32`) 依赖此属性进行安全类型双关 |
-| 兼容 typedef 重定义 | glibc/linux 头重复 `dev_t`/`uint64_t` 等 → `register_typedef` |
-| 局部遮蔽 libc 名 | `index`/`basename` 等不再 E0007 |
-| `typeof(_Generic(...))` | READ_ONCE 类宏；声明初始化 `sizeof(*v)` |
-| asm `#` 行内注释 | `jump_label.h` `jmp %l[l_yes] # objtool NOPs this` |
-
-**Windows 同步注意**：scp 后须 `perl -pi -e 's/\x0d//g'` 去 CR；勿用 `sed 's/\r//g'`。
-
-**内核头文件**：`devicetable-offsets.c` 依赖 `include/generated/autoconf.h`。
-若内核树仅有 `.config` 而无该头文件，同步脚本会自动执行
-`make olddefconfig`（如需）与 `make include/generated/autoconf.h`（使用系统 gcc）。
-
-## 1. 环境要求
-
-### 1.1 硬件/系统
-
-| 项目 | 最低要求 |
-|------|---------|
-| 架构 | x86_64 |
-| 操作系统 | Linux (推荐 Ubuntu 22.04+ / Debian 12+) |
-| 内存 | ≥ 2 GB |
-| 磁盘 | ≥ 10 GB 可用空间 |
-
-### 1.2 软件依赖
+## 6. 产物检查
 
 ```bash
-# 基础构建工具
-sudo apt update
-sudo apt install -y build-essential gcc make bc flex bison libssl-dev libelf-dev
-
-# Rust 工具链 (用于编译 DCC)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
-
-# Linux 内核源码 (7.1 版本)
-cd /usr/src
-sudo wget https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.1.tar.xz
-sudo tar xf linux-7.1.tar.xz
-sudo ln -s linux-7.1 linux   # 方便引用
+bash scripts/kernel_scan_jump_table.sh "$BUILD/vmlinux"     # 期望 ok=N bad_nop=0
+bash scripts/kernel_frame_hist.sh "$BUILD"                  # 序言帧分布（对照 gcc 树）
+bash scripts/kernel_cc_asm_repro.sh                         # @cc 不可见输出绑定检查
+readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 ```
 
-### 1.3 验证环境
+objtool 是链接路径的一部分，每个对象都过；它的 `error` 会直接让 `--build` 失败，
+不需要单独跑。反汇编某个符号：
 
 ```bash
-gcc --version        # 确认 GCC 可用 (用于对比)
-make --version       # 确认 make 可用
-rustc --version      # 确认 Rust 可用
+nm "$BUILD/vmlinux" | awk '$3=="apic_set_fixmap"{print $1}'
+objdump -d --start-address=0x<地址> --stop-address=0x<地址+宽> -Mintel "$BUILD/vmlinux"
 ```
 
-## 2. 编译 DCC
-
-### 2.1 获取源码
+## 7. 磁盘
 
 ```bash
-cd ~
-git clone <dcc-repo-url> dcc
-cd dcc
+bash scripts/cleanup_disk.sh --dry          # 先看占用，不删
+bash scripts/cleanup_disk.sh                # 安全档（1–6，不动 target/）
+bash scripts/cleanup_disk.sh --only 1       # 只清 ~/.dcc 缓存（可达数十 GB）
+bash scripts/cleanup_disk.sh --cache-prune-minutes 90   # 构建中途腾磁盘：只清 90 分钟没写过的条目
 ```
 
-### 2.2 构建
+构建进行中**不要**跑默认档：第 6 项会整棵清空 `.work_tmp/`，那里放着调试现场；
+也不要整删缓存（正在命中的条目会全部重算），按 mtime 切掉旧条目只造成 miss，
+不影响正确性。`df -h /` 每轮复跑。
 
-```bash
-cargo build --release
-```
+## 8. 已知限制
 
-构建产物位于 `target/release/dcc`。
+* **16 位 C 没有后端**：`-m16` 的 C 输入（`arch/x86/boot/**`、`realmode/rm/wakemain.c`、
+  `video-mode.c`）报 `E0319` 并留 `DCC-GAP reason=m16/m32-no-c-backend` 标记，
+  且**不会**回退 gcc（`--partial` 断言这一点）。因此验收走 PVH，需要 `bzImage` 时得先补这个后端。
+* **`-m32` 同理**，`COMPAT` / `vdso32` 不在验收配置里。
+* **模块侧不在这条链上**：`make vmlinux` 不跑 `modpost`，也不链 `.ko`。
+* 编译器侧的能力矩阵见 [support_features.md](support_features.md)。
 
-### 2.3 安装到 PATH (可选)
+## 9. 诊断开关
 
-```bash
-sudo cp target/release/dcc /usr/local/bin/dcc
-dcc --version   # 验证
-```
+只打印，不参与任何判据，也不改变产物：
 
-## 3. 内核配置
+`DCC_OPT_SKIP=<pass>`（跳过单个优化 pass，反向验证杠杆）、`DCC_FOLD_TRACE=1`、
+`DCC_DUMP_LEFTOVER=1`、`DCC_DCE_TRACE=<fn>`、`DCC_EMIT_TRACE=1`、`DCC_TRACE_SKIP=1`（`.skip` 测距）、
+`DCC_DEBUG_PACK=1`（include 缓存的 pack 状态）。
 
-### 3.1 使用默认配置
+`DCC_SKIP_AI_BODY=1` 只能用于排障：它把「该展开却展不开」的形状从编译错误变成链接错误，不能当修复用。
 
-```bash
-cd /usr/src/linux
-make defconfig
-```
+## 10. 相关文档
 
-### 3.2 调整配置 (推荐)
-
-为了减少编译复杂度，建议关闭一些 DCC 尚未完全支持的特性：
-
-```bash
-# 使用 menuconfig 或直接编辑 .config
-make menuconfig
-```
-
-建议关闭的选项：
-- `CONFIG_LTO` (Link Time Optimization) — 需要特殊编译器支持
-- `CONFIG_RETPOLINE` — 涉及复杂汇编
-- `CONFIG_KASAN` — 内存调试，涉及内部编译器钩子
-
-### 3.3 最小配置 (用于测试)
-
-如果只想测试 DCC 能否编译单个内核文件，可以跳过完整配置，直接编译单个 `.c` 文件。
-
-## 4. 单文件编译测试
-
-### 4.1 预处理测试
-
-验证 DCC 预处理器能否正确处理内核文件：
-
-```bash
-cd /usr/src/linux
-
-# 预处理 init/main.c
-dcc -E \
-    -include include/linux/compiler-version.h \
-    -include include/linux/kconfig.h \
-    -nostdinc \
-    -I include \
-    -I arch/x86/include \
-    init/main.c > /tmp/main_preprocessed.c 2>/dev/null
-
-# 查看输出行数 (与 GCC 对比)
-wc -l /tmp/main_preprocessed.c
-gcc -E -include include/linux/compiler-version.h \
-    -include include/linux/kconfig.h \
-    -nostdinc -I include -I arch/x86/include \
-    init/main.c 2>/dev/null | wc -l
-```
-
-DCC 的预处理输出应为 GCC 的 1.5-2.0 倍大小。
-
-### 4.2 语法检查
-
-使用 `-fsyntax-only` 模式测试解析器（不生成代码）：
-
-```bash
-# 预处理 + 解析
-dcc -E \
-    -include include/linux/compiler-version.h \
-    -include include/linux/kconfig.h \
-    -nostdinc -I include -I arch/x86/include \
-    init/main.c 2>/dev/null | \
-    dcc -fsyntax-only -
-
-# 如果无输出则表示解析成功
-echo "Exit code: $?"
-```
-
-### 4.3 完整编译 (生成 ELF)
-
-```bash
-# 预处理 + 解析 + 代码生成
-dcc -E \
-    -include include/linux/compiler-version.h \
-    -include include/linux/kconfig.h \
-    -nostdinc -I include -I arch/x86/include \
-    init/main.c 2>/dev/null | \
-    dcc -c -o /tmp/main.o -
-
-# 检查输出文件
-file /tmp/main.o
-```
-
-### 4.4 批量测试多个内核文件
-
-```bash
-#!/bin/bash
-# test_kernel_files.sh - 测试 DCC 对多个内核文件的编译
-
-DCC=/path/to/dcc
-KERN=/usr/src/linux
-cd $KERN
-
-INCLUDE_FLAGS="-nostdinc -I include -I arch/x86/include"
-FORCE_INCLUDES="-include include/linux/compiler-version.h -include include/linux/kconfig.h"
-
-FILES="init/main.c kernel/panic.c kernel/sys_ni.c kernel/sched/core.c"
-
-for f in $FILES; do
-    echo -n "Testing $f ... "
-    $DCC -E $FORCE_INCLUDES $INCLUDE_FLAGS "$f" 2>/dev/null | \
-        $DCC -fsyntax-only - 2>/tmp/dcc_err
-    
-    if [ $? -eq 0 ]; then
-        echo "PASS"
-    else
-        ERR_COUNT=$(grep -c 'error:' /tmp/dcc_err)
-        echo "FAIL ($ERR_COUNT errors)"
-        head -5 /tmp/dcc_err
-    fi
-done
-```
-
-## 5. 使用 make 集成编译
-
-### 5.1 基本用法
-
-```bash
-cd /usr/src/linux
-
-# 使用 DCC 作为 C 编译器
-make CC=dcc -j$(nproc)
-
-# 或者使用绝对路径
-make CC=/usr/local/bin/dcc -j$(nproc)
-```
-
-### 5.2 带详细日志
-
-```bash
-make CC=dcc V=1 -j1 2>&1 | tee /tmp/dcc_build.log
-```
-
-### 5.3 只编译特定目标
-
-```bash
-# 只编译 init/main.o
-make CC=dcc init/main.o
-
-# 只编译内核核心
-make CC=dcc kernel/
-```
-
-### 5.4 已知限制
-
-DCC 已成功编译完整 Linux 7.1 内核并生成 vmlinux，且 QEMU 启动验证通过，但仍有以下注意事项：
-
-| 问题 | 原因 | 状态 |
-|------|------|------|
-| 解析器错误 | 复杂宏展开后的 GNU 构造 | asm-offsets **解析已通过**（2026-07-16） |
-| 语义/类型检查 | percpu、thread_info 等内联宏展开类型不完整 | asm-offsets **已通过**（2026-07-17） |
-| codegen 不完整 | 部分 x86_64 指令尚未实现 | 持续改进中 |
-| vmlinux 生成 | 完整内核链接 | ✅ **已完成**（2026-08-25，16MB ELF，零 objtool 错误） |
-| QEMU 启动 | bzImage 串口启动日志 | ✅ **已验证**（2026-08-27，需启用 CONFIG_SERIAL_8250_CONSOLE） |
-| **initramfs 启动到 init** | 内核执行 "Run /init as init process" | ✅ **已验证**（2026-08-27，busybox init 脚本成功执行） |
-| DEFINE() .ascii 输出 | -S 模式下发射 `.ascii "->..."` 行 | ✅ **已完成**（2026-08-28，与 GCC 输出一致） |
-| .S 文件预处理 | 续接行处理与 GCC 行为一致 | ✅ **已验证**（entry_64.S 预处理后可通过 GAS 汇编） |
-| const_eval offsetof | 复杂内核结构体偏移量求值 | ⚠️ 部分结构体返回 0，需用 gcc 编译 asm-offsets.c |
-| .S 文件全链路编译 | dcc 预处理 + gcc fallback | ✅ **已完成**（2026-08-28，dcc-kernel-cc.sh 用 dcc 编译 .S，失败自动回退 gcc；51 个 .S 文件全部处理，QEMU 启动验证通过） |
-| 字符字面量跨行扫描 | 注释中 `'` 吞掉后续行宏展开 | ✅ **已修复**（2026-08-28，三处扫描循环增加 `\n` 终止条件） |
-
-## 6. 调试技巧
-
-### 6.1 查看预处理输出
-
-```bash
-dcc -E input.c > /tmp/preprocessed.c
-head -100 /tmp/preprocessed.c
-```
-
-### 6.2 查看 AST
-
-```bash
-dcc -dump-ast input.c
-```
-
-### 6.3 详细模式
-
-```bash
-dcc -v input.c -o output.o
-```
-
-### 6.4 使用 GDB 调试 DCC
-
-```bash
-# 在本地 Linux 上编译 debug 版本
-cargo build  # debug 模式
-
-# 启动 GDB
-gdb ./target/debug/dcc
-
-# 设置断点
-(gdb) break parser.rs:100
-(gdb) run input.c -fsyntax-only
-
-# 单步调试
-(gdb) next
-(gdb) print self.cur
-```
-
-### 6.5 对比 GCC 预处理输出
-
-```bash
-# DCC 预处理
-dcc -E input.c > /tmp/dcc_out.c 2>/dev/null
-
-# GCC 预处理
-gcc -E input.c > /tmp/gcc_out.c 2>/dev/null
-
-# 对比
-diff /tmp/dcc_out.c /tmp/gcc_out.c | head -50
-```
-
-## 7. 常见问题
-
-### Q: 报错 "unknown C compiler"
-
-A: 内核构建系统会检测 CC 编译器。确保 DCC 能正确响应版本查询：
-```bash
-dcc --version
-# 应输出: dcc 0.1.0
-```
-
-### Q: 预处理输出过大
-
-A: 检查是否有头文件被重复包含。DCC 的 include guard 机制通过文件路径 canonicalize 实现，确保所有路径可正确解析。
-
-### Q: `#error` 误触发
-
-A: 通常是因为宏定义体中包含注释（如 `HZ CONFIG_HZ /* comment */`），导致 `#if` 表达式求值失败。DCC 已内置 `strip_comments()` 处理此情况。如果仍遇到，请报告。
-
-### Q: 解析器报 "expected type" 错误
-
-A: 可能是遇到了 DCC 尚未支持的内核构造。使用 `-dump-ast` 查看已解析的部分，
-定位错误位置。`asm-offsets.c` 已于 2026-07-17 全链路通过。
-
-## 8. 性能对比
-
-在典型开发机器上的参考数据：
-
-| 文件 | GCC 预处理行数 | DCC 预处理行数 | DCC 解析时间 |
-|------|-------------|-------------|------------|
-| init/main.c | ~95K | ~161K (1.7x) | < 0.5s |
-| kernel/panic.c | ~57K | ~108K (1.9x) | < 0.3s |
-| kernel/sys_ni.c | ~5K | ~18K (3.6x) | < 0.1s |
-
-## 9. 参考资料
-
-- DCC 源码: `src/preproc.rs` (预处理器), `src/parser.rs` (解析器)
-- Linux 内核构建系统: `Documentation/kbuild/` 
-- GCC 兼容性: `docs/roadmap.md`
+* [dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md) — 实测结果、缺陷账目、复现链
+* [support_features.md](support_features.md) — 能力与缺口矩阵
+* `scripts/kernel_pvh_verify.sh` 头部注释 — 为什么走 PVH、四阶段各自做什么

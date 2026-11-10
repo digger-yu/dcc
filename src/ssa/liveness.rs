@@ -14,7 +14,7 @@
 // 不是它们本身。
 
 use crate::ssa::cfg::{ordered_block_names, term_succs_pub};
-use crate::ssa::ir::{collect_uses_kind, Function, Operand, Terminator};
+use crate::ssa::ir::{collect_uses_kind, Function, InstKind, Operand, Terminator};
 use std::collections::{BTreeSet, HashMap};
 
 /// 块内的一个程序点：一条指令（或 phi 段、terminator）。
@@ -88,7 +88,10 @@ fn term_point(t: &Terminator) -> Point {
                 uses.insert(v);
             }
         },
-        Terminator::Ret { val: None } | Terminator::Jump(_) | Terminator::Unreachable => {},
+        Terminator::Ret { val: None }
+        | Terminator::Jump(_)
+        | Terminator::Unreachable
+        | Terminator::Dispatch { .. } => {},
     }
     Point { uses, def: None }
 }
@@ -116,6 +119,45 @@ pub fn compute(func: &Function) -> Interference {
     let mut gens: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     let mut kills: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
 
+    // 「基名 → 该基名的全部 SSA 名」。只为下面 `PreservedDecl` 的读者展开服务。
+    //
+    // 为什么需要：`InstKind::PreservedDecl` 的初始化式在重建时原样回填进
+    // `Decl::Var`（`rebuild.rs` 的 `items.push(BlockItem::Decl(Decl::Var(var.clone())))`），
+    // 发射期是按**基名**查家取值的 —— 这条路径上根本没有 SSA use 边。
+    // 实测形状（报告 §5.38）：内核 `call_netdevice_notifiers` 的
+    // `struct netdev_notifier_info info = { .dev = dev, .extack = extack };`
+    // 两个内联形参在 IR 里只有定义、没有读者 ⇒ `Interference` 判它们互不干涉 ⇒
+    // 同一个号槽发出 %r12 两次，`.dev` 读到被 `.extack`（NULL）覆盖后的值，
+    // boot 在 `dev_net(NULL)` 处 #PF。
+    //
+    // 展开成「全部版本」是保守方向（多算冲突只会少共用、不会撞家）；跨版本也
+    // 必须两两干涉 —— 发射期读的是那个基名的家，哪个版本的家在发射时被复用
+    // 都会读到别人的值。
+    let versions_by_base: HashMap<String, Vec<String>> = {
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        let mut note = |name: String, base: String| {
+            m.entry(base).or_default().push(name);
+        };
+        for p in &func.params {
+            note(p.name(), p.base.clone());
+        }
+        for bb in func.blocks.values() {
+            for phi in &bb.phis {
+                note(phi.dest.name(), phi.dest.base.clone());
+            }
+            for inst in &bb.insts {
+                if let Some(d) = &inst.dest {
+                    note(d.name(), d.base.clone());
+                }
+            }
+        }
+        for v in m.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        m
+    };
+
     for (bi, bname) in order.iter().enumerate() {
         let Some(bb) = func.blocks.get(bname) else {
             continue;
@@ -137,6 +179,19 @@ pub fn compute(func: &Function) -> Interference {
             for u in collect_uses_kind(&inst.kind) {
                 uses.insert(u);
             }
+            // 保留声明的初始化式是**基名**读者（理由见上面 `versions_by_base`）。
+            // 不补这一条，这类读取在活性里不存在，两个只被它读到的值就能共号。
+            if let InstKind::PreservedDecl { var } = &inst.kind {
+                if let Some(init) = &var.init {
+                    let mut ids: Vec<String> = Vec::new();
+                    crate::ssa::passes::collect_expr_uses(init, &mut ids);
+                    for id in ids {
+                        if let Some(vs) = versions_by_base.get(&id) {
+                            uses.extend(vs.iter().cloned());
+                        }
+                    }
+                }
+            }
             let def = inst.dest.as_ref().map(|d| d.name());
             for u in uses.iter() {
                 gens[bi].insert(u.clone());
@@ -155,6 +210,51 @@ pub fn compute(func: &Function) -> Interference {
         let k = kills[bi].clone();
         for x in k {
             gens[bi].remove(&x);
+        }
+    }
+
+    // 活入名 = 被读过、却在本函数里没有任何定义点的名字。这个 IR 里它的唯一来源是
+    // 形参（`func.params` 的版本：SSA 构建不给入参发定义，定义就是调用约定本身）。
+    //
+    // 为什么必须由这里补：冲突集是在**定义点**上登记的（下面的逆序遍历只对 `pt.def`
+    // 记冲突），没有定义点的名字因此与谁都「不干涉」⇒ `ranges_disjoint` 对两个形参恒为
+    // 真 ⇒ 它们能共用同一个号槽。实测形状：`int f(int a,…,int h)` 七个形参全部被绑到
+    // %rbx，序言只剩一条 `mov rbx,r9`，-O2 返回错值而 -O0 对。
+    //
+    // 补法：给每个活入名在 entry 块最前面插一个合成定义点 —— 形参的值从入口起就活着，
+    // 于是它与「入口之后仍然活着的任何名字」（含其他形参）两两干涉。同时把它从
+    // `gens[entry]` 挪进 `kills[entry]`：反向不动点不再把它当成要往前驱传的名字，它的
+    // 活性起点就是入口。保守方向与全模块一致（多算冲突只少共用）。
+    {
+        let mut defs: BTreeSet<&str> = BTreeSet::new();
+        let mut uses: BTreeSet<&str> = BTreeSet::new();
+        for pts in &points {
+            for p in pts {
+                if let Some(d) = &p.def {
+                    defs.insert(d.as_str());
+                }
+                for u in &p.uses {
+                    uses.insert(u.as_str());
+                }
+            }
+        }
+        let live_ins: Vec<String> = uses
+            .iter()
+            .filter(|u| !defs.contains(*u))
+            .map(|u| (*u).to_string())
+            .collect();
+        if let Some(&ebi) = idx.get(func.entry.as_str()) {
+            for li in &live_ins {
+                kills[ebi].insert(li.clone());
+                gens[ebi].remove(li);
+                points[ebi].insert(
+                    0,
+                    Point {
+                        uses: BTreeSet::new(),
+                        def: Some(li.clone()),
+                    },
+                );
+            }
         }
     }
 

@@ -76,7 +76,10 @@ impl Codegen {
             if let Decl::Func(f) = decl {
                 let resolved_name = self.resolve_asm_label(&f.name.name).to_string();
                 if f.body.is_none() {
-                    // 外部函数声明: 仅当本 TU 真正引用它时注册为 undefined 符号。
+                    // 外部函数声明: 仅当本 TU 真正引用它时注册为 undefined 符号,
+                    // 避免把纯声明堆成幽灵 UND 条目 (与 link/resolve.rs 的引用过滤同一口径)。
+                    // 符号类型必须是 `STT_NOTYPE`，与 ET_REL 那份（`rel_symbols.rs` 的同一条规则）
+                    // 口径一致：GAS 对未定义引用从不标函数类型。
                     if !self.sym_index.contains_key(&resolved_name)
                         && (exec_referenced.contains(&f.name.name)
                             || exec_referenced.contains(&resolved_name))
@@ -87,7 +90,7 @@ impl Codegen {
                             value: 0,
                             size: 0,
                             bind: STB_GLOBAL,
-                            ty: STT_FUNC,
+                            ty: STT_NOTYPE,
                             visibility: STV_DEFAULT,
                         });
                     }
@@ -107,6 +110,8 @@ impl Codegen {
                         value: off,
                         size: sz,
                         bind: if f.is_static {
+                            // `static inline` 是内部链接（与 ET_REL 那份同口径）：先判 `static`，
+                            // 再把 GNU89 的裸 `inline` / `__attribute__((weak))` 归 WEAK。
                             STB_LOCAL
                         } else if f.is_weak || f.is_inline {
                             // GNU89 inline 语义: 非 static inline 函数发射为 weak 符号,

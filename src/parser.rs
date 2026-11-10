@@ -527,6 +527,10 @@ impl ScopeChain {
         self.ids.push(self.next_id);
         self.next_id += 1;
     }
+    /// 当前作用域深度（全局层 = 1）。给 `var_quals` 的遮蔽判据用。
+    fn depth(&self) -> usize {
+        self.scopes.len()
+    }
     fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             self.scopes.pop();
@@ -866,6 +870,14 @@ pub struct Parser<'a> {
     specifier_run_sp: Option<Span>,
     decl_quals: QualifierFlags,                // 声明符中捕获的限定符 (如 * const 中的 const)
     spec_addr_space: AddrSpace,                // 当前声明说明符中捕获的地址空间
+
+    /// 当前声明符累积到的「在指针链里撞到的属性」。
+    ///
+    /// `skip_ptr_qualifiers` 早期直接 `skip_attributes()` 丢弃它们，于是
+    /// `int *__weak f(void)` 里的 weak 永远到不了 FuncDecl：符号发成 GLOBAL
+    /// 而不是 WEAK（gcc 是 WEAK）。内核用大量这种写法的弱桩，与架构侧的强定义
+    /// 同名，`ld -r vmlinux.o` 因此报 multiple definition。声明符入口清零、出口合并。
+    declarator_attrs: ParsedAttrs,
     opts: ParseOptions,
     shadow_counter: i32,         // 嵌套块遮蔽重命名计数器
     parse_depth: u32,            // 递归深度计数器 (防止栈溢出)
@@ -893,6 +905,11 @@ pub struct Parser<'a> {
     /// 🔴 `D867`：初值列里是否出现了柔性数组成员这一项（`d879_walk` 顺手标，
     /// 由 `d879_check_decl` 按对象存储期决定是否发 `U8`）。
     d867_fam: Option<Span>,
+
+    /// 体内 **块作用域 extern 声明**上提成文件作用域的那批声明（按名字去重）。
+    /// 详见 `hoist_block_extern`。
+    hoisted_externs: Vec<Decl>,
+    hoisted_extern_names: std::collections::HashSet<String>,
     pub token_count: u64, // 已消费的 token 数量 (供 profile 使用)
 }
 
@@ -953,6 +970,7 @@ impl<'a> Parser<'a> {
             var_alignments: HashMap::new(),
             typedef_alignments: HashMap::new(),
             func_decl_attrs: HashMap::new(),
+            declarator_attrs: ParsedAttrs::default(),
             nodiscard_fns: HashSet::new(),
             in_function: false,
             d828_func_reported: HashSet::new(),
@@ -1031,6 +1049,9 @@ impl<'a> Parser<'a> {
             d885_element_asked: Vec::new(),
             d879_asked: Vec::new(),
             d867_fam: None,
+
+            hoisted_externs: Vec::new(),
+            hoisted_extern_names: std::collections::HashSet::new(),
             token_count: 2, // cur + peek are pre-fetched
         };
         // 🔴 `D958`：这一族名字**不是**编译器内置的类型名 —— 宿主十档现量逐枚 `rc=1` 不落产物
@@ -1471,6 +1492,11 @@ impl<'a> Parser<'a> {
     /// typeof 括号内是类型形式还是表达式形式
     fn typeof_operand_is_type_form(&self) -> bool {
         if self.cur.kind == TokKind::Ident {
+            // __builtin_* 是内建函数 (表达式), 永远按表达式形式解析 typeof,
+            // 否则会被误判为类型形式而尝试把 `(__builtin_x())` 当类型解析失败.
+            if self.cur.text.starts_with("__builtin_") {
+                return false;
+            }
             match self.cur.text.as_str() {
                 "_Generic"
                 | "nullptr"
@@ -1610,13 +1636,14 @@ impl<'a> Parser<'a> {
                     self.advance();
                     if self.cur.kind == TokKind::LParen {
                         self.advance(); // (
-                                        // 解析对齐值
-                        if self.cur.kind == TokKind::Number {
-                            let value = self.int_lit_here();
-                            if value > 0 {
-                                aligned = Some(value as usize);
+                                        // 解析对齐值：与声明级 `aligned` 同一个坑，
+                                        // 这里也只能吃字面量。字段级 `__aligned(PAGE_SIZE)`
+                                        // 同样要按常量表达式求值。
+                        let mut adepth = 0i32;
+                        if let Some(v) = self.parse_aligned_expr(&mut adepth) {
+                            if v > 0 {
+                                aligned = Some(v);
                             }
-                            self.advance();
                         }
                         // 跳过到匹配的 )
                         let mut inner_depth = 1i32;
@@ -1676,8 +1703,10 @@ impl<'a> Parser<'a> {
                     TokKind::Shl => l << r,
                     _ => l >> r,
                 },
-                (Some(l), None) => l,
-                (None, _) => 0,
+                // 任一侧求不出常量 ⇒ 整个表达式无法求值。旧写法把
+                // `1 << <unknown>` 折成 1（见 §5.23 的 `1 << PWQ_SHIFT`），
+                // 对齐被静默降级成自然对齐，比「放弃提升对齐」更危险。
+                _ => return None,
             };
             return self.parse_aligned_rest(depth, acc);
         }
@@ -1687,20 +1716,20 @@ impl<'a> Parser<'a> {
     fn parse_aligned_rest(&mut self, depth: &mut i32, acc: usize) -> Option<usize> {
         if self.cur.kind == TokKind::Plus {
             self.advance();
-            let rhs = self.parse_aligned_term(depth);
-            return self.parse_aligned_rest(depth, acc + rhs.unwrap_or(0));
+            let rhs = self.parse_aligned_term(depth)?;
+            return self.parse_aligned_rest(depth, acc + rhs);
         } else if self.cur.kind == TokKind::Minus {
             self.advance();
-            let rhs = self.parse_aligned_term(depth);
-            return self.parse_aligned_rest(depth, acc - rhs.unwrap_or(0));
+            let rhs = self.parse_aligned_term(depth)?;
+            return self.parse_aligned_rest(depth, acc - rhs);
         } else if self.cur.kind == TokKind::Shl {
             self.advance();
-            let rhs = self.parse_aligned_term(depth);
-            return self.parse_aligned_rest(depth, acc << rhs.unwrap_or(0));
+            let rhs = self.parse_aligned_term(depth)?;
+            return self.parse_aligned_rest(depth, acc << rhs);
         } else if self.cur.kind == TokKind::Shr {
             self.advance();
-            let rhs = self.parse_aligned_term(depth);
-            return self.parse_aligned_rest(depth, acc >> rhs.unwrap_or(0));
+            let rhs = self.parse_aligned_term(depth)?;
+            return self.parse_aligned_rest(depth, acc >> rhs);
         }
         Some(acc)
     }
@@ -1711,12 +1740,18 @@ impl<'a> Parser<'a> {
             let op = self.cur.kind;
             self.advance();
             let rhs = self.parse_aligned_atom(depth);
-            if let (Some(l), Some(r)) = (result, rhs) {
-                result = Some(if op == TokKind::Star {
-                    l * r
-                } else {
-                    l.checked_div(r).unwrap_or(l)
-                });
+            match (result, rhs) {
+                (Some(l), Some(r)) => {
+                    result = Some(if op == TokKind::Star {
+                        l * r
+                    } else if r != 0 {
+                        l / r
+                    } else {
+                        l
+                    });
+                },
+                // `a op <unknown>` 不可求值: 整体作废, 不能退回 `a`。
+                _ => result = None,
             }
         }
         result
@@ -1758,6 +1793,20 @@ impl<'a> Parser<'a> {
                 return Some(al);
             }
             return Some(8); // fallback
+        }
+        // 枚举常量（内核 `__aligned(1 << PWQ_SHIFT)`）。
+        // 标识符在预处理后原样留下，而枚举体解析时已把值登记进
+        // `enum_consts`；旧实现在这里落到「Unknown token」返回 None，
+        // 再被 `(Some(l), None) => l` 折成 `1`，于是
+        // `struct pool_workqueue { … } __aligned(1 << WORK_STRUCT_PWQ_SHIFT)`
+        // 只剩自然对齐 4 ⇒ KMEM_CACHE 传 `.align = 8` ⇒ `init_pwq`
+        // 的 BUG_ON 触发（报告 §5.23）。
+        if self.cur.kind == TokKind::Ident {
+            if let Some((v, _)) = self.enum_consts.get(&self.cur.text) {
+                let v = *v;
+                self.advance();
+                return Some(v.max(1) as usize);
+            }
         }
         // Numeric literal
         if self.cur.kind == TokKind::Number {
@@ -1997,6 +2046,35 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// 该表达式是不是 **空指针常量**（C11 6.2.5p18）：值为 0 的整型常量表达式，以及
+    /// 由它转成的指针类型。判据直接取自常量求值，不在这里再推一套常量折叠；
+    /// 地址常量（`ConstValue::Addr`）不算「值为 0」。只给 `?:` 的 6.5.15p6 取型规则用。
+    fn is_null_pointer_const(e: &Expr) -> bool {
+        if !matches!(
+            e.ty(),
+            Type::Ptr(_)
+                | Type::Array(_, _)
+                | Type::Int
+                | Type::UInt
+                | Type::Long
+                | Type::ULong
+                | Type::LongLong
+                | Type::ULongLong
+                | Type::Short
+                | Type::UShort
+                | Type::Char
+                | Type::SChar
+                | Type::UChar
+                | Type::Bool
+        ) {
+            return false;
+        }
+        matches!(
+            crate::const_eval::eval_full(e, false),
+            Ok(crate::const_eval::ConstValue::Int(0))
+        )
+    }
+
     /// 去除字符串字面量两端的引号
     fn strip_quotes(s: &str) -> String {
         let s = s.trim();
@@ -2056,27 +2134,30 @@ impl<'a> Parser<'a> {
                     "aligned" => {
                         self.advance();
                         if self.cur.kind == TokKind::LParen {
+                            self.advance();
+                            // 走 `parse_aligned_expr`，别只认「第一个 Number」：内核的
+                            // `__aligned(PAGE_SIZE)` / `__aligned(SMP_CACHE_BYTES)`
+                            // 预处理后是 `((1UL) << 12)` 这样的常量表达式，旧的「取
+                            // depth==1 上第一个数字字面量」写法会把对齐读成 1（或直接
+                            // 读不到，退回自然对齐）。实测 `struct debug_store` 的
+                            // `} __aligned(PAGE_SIZE);` 被算成 384 字节而不是 4096，
+                            // 于是 `BUILD_BUG_ON(sizeof(struct debug_store) % PAGE_SIZE)`
+                            // 被折成「断言失败」，整块留下对 `__compiletime_assert_*`
+                            // 的调用 ⇒ 链接期 undefined reference。
                             let mut depth = 0i32;
-                            loop {
-                                if self.cur.kind == TokKind::LParen {
-                                    depth += 1;
-                                } else if self.cur.kind == TokKind::RParen {
-                                    depth -= 1;
-                                    self.advance();
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                    continue;
-                                } else if depth == 1 && self.cur.kind == TokKind::Number {
-                                    let value = self.int_lit_here();
-                                    if value > 0 {
-                                        attrs.alignment = Some(value as usize);
-                                    }
+                            if let Some(v) = self.parse_aligned_expr(&mut depth) {
+                                if v > 0 {
+                                    attrs.alignment = Some(v);
                                 }
+                            }
+                            // 兜底跳过表达式里没被消费的残余（如残缺的 `sizeof(x)`）
+                            while self.cur.kind != TokKind::RParen
+                                && self.cur.kind != TokKind::Eof
+                            {
                                 self.advance();
-                                if self.cur.kind == TokKind::Eof {
-                                    break;
-                                }
+                            }
+                            if self.cur.kind == TokKind::RParen {
+                                self.advance();
                             }
                         } else {
                             attrs.alignment = Some(16); // __attribute__((aligned)) 无参数默认16
@@ -2188,17 +2269,11 @@ impl<'a> Parser<'a> {
                             if self.cur.kind == TokKind::Comma {
                                 self.advance();
                             }
-                            if self.cur.kind == TokKind::Number {
-                                attrs.format_string_idx = self.int_lit_here().try_into().ok();
-                                self.advance();
-                            }
+                            attrs.format_string_idx = self.attr_uint_arg();
                             if self.cur.kind == TokKind::Comma {
                                 self.advance();
                             }
-                            if self.cur.kind == TokKind::Number {
-                                attrs.format_first_arg = self.int_lit_here().try_into().ok();
-                                self.advance();
-                            }
+                            attrs.format_first_arg = self.attr_uint_arg();
                             while self.cur.kind != TokKind::RParen && self.cur.kind != TokKind::Eof
                             {
                                 self.advance();
@@ -3018,6 +3093,83 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// 扩展浮点 (_FloatN/_FloatNx) 内建的 fN/fNx 宽度后缀 → (stem, 降级基础浮点类型).
+    /// 仅识别宽度后缀 (f16/f32/f32x/f64/f64x/f128/f128x), 不含传统 f/l 后缀
+    /// (后者已由 `call_result_type` 的显式分支覆盖). 用于程序化解析 `__builtin_*`
+    /// 的返回类型与 libm 转发名, 避免为每个 fN 变体逐一枚举.
+    fn float_builtin_suffix(name: &str) -> Option<(String, Type)> {
+        let n = name.strip_prefix("__builtin_")?;
+        // 'q' 后缀 = binary128（GCC 的 __builtin_nanq / __builtin_nansq /
+        // __builtin_infq / __builtin_huge_valq，与 f128 变体同义）。
+        // 只认 NaN/Inf 家族：其余 'q' 结尾的名字（如 __builtin_sqrtq）
+        // 不是 GCC 内建，不能被当成 binary128 内建。
+        if let Some(stem) = n.strip_suffix('q') {
+            if matches!(stem, "nan" | "nans" | "inf" | "huge_val") {
+                return Some((stem.to_string(), Type::Float128));
+            }
+            return None;
+        }
+        // 顺序敏感: 长后缀 (f32x/f64x/f128x) 必须先于其短前缀 (f32/f64/f128).
+        let pairs: &[(&str, Type)] = &[
+            ("f16", Type::Float),
+            // _Float32x 在 x86-64 上是 binary64, 与 parse_type_mode 的
+            // `_Float32x → Type::Double` 退化映射保持一致 (旧值 LongDouble
+            // 会让 _Float32x 内建的返回类型/转发宽度全部错一档)。
+            ("f32x", Type::Double),
+            // f128/f128x = binary128 → 与 parse_type_mode 的
+            // `_Float128/_Float128x/__float128 → Type::Float128` 保持一致。
+            // 旧值 LongDouble 会让 `__builtin_nanf128` 只产出 8 字节 double
+            // 位型 (高半是垃圾), 且 libm 转发落到 long double 通道。
+            ("f128x", Type::Float128),
+            ("f32", Type::Float),
+            ("f64x", Type::LongDouble),
+            ("f128", Type::Float128),
+            ("f64", Type::Double),
+        ];
+        for (s, t) in pairs {
+            if let Some(stem) = n.strip_suffix(s) {
+                return Some((stem.to_string(), t.clone()));
+            }
+        }
+        None
+    }
+
+    /// 分类谓词: 返回 int (无论精度后缀).
+    fn is_float_predicate_stem(stem: &str) -> bool {
+        matches!(
+            stem,
+            "isnan"
+                | "isnormal"
+                | "isinf"
+                | "isinf_sign"
+                | "isfinite"
+                | "isunordered"
+                | "fpclassify"
+                | "isgreater"
+                | "isgreaterequal"
+                | "isless"
+                | "islessequal"
+                | "islessgreater"
+                | "iseqsig"
+                | "signbit"
+                | "issignaling"
+                | "issubnormal"
+                | "iscanonical"
+                | "iszero"
+        )
+    }
+
+    /// 整数返回的数学内建 → 正确的整数类型 (结果在 rax, 非浮点寄存器).
+    /// ilogb→int, lrint/lround→long, llrint/llround→long long.
+    fn int_math_result_type(stem: &str) -> Option<Type> {
+        match stem {
+            "ilogb" => Some(Type::Int),
+            "lrint" | "lround" => Some(Type::Long),
+            "llrint" | "llround" => Some(Type::LongLong),
+            _ => None,
+        }
+    }
+
     fn type_of_member(&self, base: &Expr, field: &Ident, is_arrow: bool) -> Type {
         let aggregate = if is_arrow {
             match base.ty() {
@@ -3247,13 +3399,15 @@ impl<'a> Parser<'a> {
             };
             names.push(name);
             // GCC 约束字符串，实际表达式位于随后的括号中。
-            let constraint = if self.cur.kind == TokKind::StringLit {
-                let c = Self::decode_string_literal(&self.cur.text);
+            // 相邻字符串字面量按 C 语义拼接：内核 `__pcpu_reg_8(mod, x)` 展开成
+            // `"=" "r" (pfo_val__)`，只取第一个字面量会把 `"r"` 当成函数名、
+            // 把输出左值解析成 `Call{callee:"r"}` —— 非 Ident 左值让写回静默丢弃，
+            // `this_cpu_read()` 于是读到从未写过的栈槽（内核早期启动实测）。
+            let mut constraint = String::new();
+            while self.cur.kind == TokKind::StringLit {
+                constraint.push_str(&Self::decode_string_literal(&self.cur.text));
                 self.advance();
-                c
-            } else {
-                String::new()
-            };
+            }
             constraints.push(constraint);
             let expr = if self.cur.kind == TokKind::LParen {
                 self.advance();
@@ -3705,6 +3859,33 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// 把体内「块作用域的 extern 声明」复制一份到文件作用域，按名字去重。
+    ///
+    /// 为什么要上提（C11 6.2.2p4 + 6.7p2-3：`{ extern int x; … }` 指明外层全局对象，
+    /// 链接是 external，本块不创建对象）：这条声明留在体内时，SSA 侧已经按「不是局部」
+    /// 处理它（`ssa::build::lower_block` / `ssa::lower::collect_local_decls` 都跳过 extern），
+    /// 重建函数体时就把这条声明丢了；codegen 随后再看时既不知道全局表里有这个名字，
+    /// 只能在「体内被引用的未知名字」兜底臂上把它当成局部分一个栈槽 ——
+    /// `{ extern int gt; p = &gt; }` 于是交出栈地址。SQLite 测试套的 `Sqlitetest2_Init`
+    /// 正好用这种声明把六个 io-error 变量 `Tcl_LinkVar` 给 Tcl，链错后 io-error 故障注入
+    /// 整体失效（单跑 altermalloc2 的 ioerr 循环只剩 1 个用例，gcc 是 20；在 quick.test
+    /// 里同一个循环反而失控到 100 万+ 用例）。
+    ///
+    /// 上提到文件作用域后，codegen 的全局采集本来就会把 `extern` 纯声明登成
+    /// SHN_UNDEF 条目，于是“这个名字属于全局”在**任何一档、任何一条入口**上都成立；
+    /// 体内那条声明继续留着（名称解析与调试信息需要它），它不占存储也不占帧内槽。
+    fn hoist_block_extern(&mut self, d: &Decl) {
+        let Decl::Var(v) = d else { return };
+        if !(v.is_extern && v.init.is_none() && self.in_function) {
+            return;
+        }
+        if self.hoisted_extern_names.contains(&v.name.name) {
+            return;
+        }
+        self.hoisted_extern_names.insert(v.name.name.clone());
+        self.hoisted_externs.push(Decl::Var(v.clone()));
+    }
+
     pub fn program(&mut self) -> (Program, Vec<Diagnostic>) {
         let mut decls = vec![];
         while self.cur.kind != TokKind::Eof {
@@ -3770,6 +3951,9 @@ impl<'a> Parser<'a> {
                 sp,
             ));
         }
+
+        // 体内块作用域 extern 声明的上提结果补到文件作用域（先于任何后续 pass）
+        decls.extend(std::mem::take(&mut self.hoisted_externs));
         // C23 [[fallthrough]] 诊断: 在 switch case 末尾缺失标注时给出提示.
         self.check_implicit_fallthrough(&decls);
         (
@@ -3822,6 +4006,30 @@ impl<'a> Parser<'a> {
         matches!(e, Expr::Int { v: 0, .. })
     }
 
+    /// 登记变量限定符。`var_quals` 按本地 D899/D987 的标量口径记账
+    /// （`d899_effective_quals` / `d987_is_read_only` 都直接 `.get(name).copied()`），
+    /// 遮蔽那一面由 `locals` 的作用域查名负责，不在这里再叠一层深度表。
+    fn register_var_qual(&mut self, name: &str, q: QualifierFlags) {
+        self.var_quals.insert(name.to_string(), q);
+    }
+
+    /// 查当前作用域里**看得到**的那一份限定符。
+    fn var_qual_of(&self, name: &str) -> Option<QualifierFlags> {
+        self.var_quals.get(name).copied()
+    }
+
+    /// 是否为「按定义不返回」的内建调用（`__builtin_unreachable()` / `__builtin_trap()`）。
+    /// 只抽成小函数是为了上面那条注释能贴在 `stmt_terminates` 里读得通，
+    /// 而不是把五层嵌套的 `matches!` 塞进匹配臂。
+    fn is_noreturn_builtin_call(e: &Expr) -> bool {
+        if let Expr::Call { callee, .. } = e {
+            if let Expr::Ident { name, .. } = &**callee {
+                return name.name == "__builtin_unreachable" || name.name == "__builtin_trap";
+            }
+        }
+        false
+    }
+
     /// 判断 switch case 体最后一条语句是否会终止控制流 (break/return/continue/goto).
     /// 用于 GCC `-Wimplicit-fallthrough` 等价诊断.
     fn stmt_terminates(s: &Stmt) -> bool {
@@ -3832,6 +4040,11 @@ impl<'a> Parser<'a> {
             | Stmt::Goto { .. }
             | Stmt::GotoIndirect { .. } => true,
             Stmt::Fallthrough { .. } => true, // fallthrough 视为一种终止（有意贯穿）
+            // `__builtin_unreachable()` / `__builtin_trap()` 按定义不返回：内核的
+            // `BUG()` 在 x86 上展开成 `emit_trap_instr(); __builtin_unreachable();`
+            // （`arch/x86/include/asm/bug.h`），末尾就是这一条。不认它就把
+            // `arch/x86/kernel/kprobes/core.c:948` 那种以 `BUG();` 收尾的 case 判成
+            // 隐式贯穿（gcc 不报）。
             // if/while 等复合语句, 全部路径终止才视为终止.
             Stmt::If { then_, else_, .. } => {
                 Self::stmt_terminates(then_)
@@ -3842,8 +4055,16 @@ impl<'a> Parser<'a> {
             },
             Stmt::Label { stmt, .. } => Self::stmt_terminates(stmt),
             Stmt::Switch { .. } => true, // switch 内的 break 已在内部处理
-            Stmt::While { .. } | Stmt::For { .. } | Stmt::Do { .. } | Stmt::AsmGoto { .. } => false,
-            Stmt::Expr { .. } => false,
+            Stmt::While { .. } | Stmt::For { .. } | Stmt::AsmGoto { .. } => false,
+            // `do { … } while (0)` 是内核宏的标准包装形状（`BUG()` 就是它，体内末尾
+            // 是 `__builtin_unreachable();`）。条件恒假 ⇒ 循环体恰好执行一次且不回头，
+            // 终止性等价于体内最后一条语句；不认它就报 `arch/x86/kernel/kprobes/core.c:948`
+            // 这种以 `BUG();` 收尾的 case（gcc 不报）。而 `while (0)`/`for (;;)` 不进这一臂：
+            // 条件恒假的 while 是零次执行，控制流照常往下走，不是终止。
+            Stmt::Do { body, cond, .. } => {
+                matches!(crate::const_eval::eval(cond), Ok(0)) && Self::stmt_terminates(body)
+            },
+            Stmt::Expr { e, .. } => Self::is_noreturn_builtin_call(e),
             // C++ 零成本 EH: 受保护调用正常返回后落到下一条语句, 落地垫序言
             // 本身也不是终止语句, 两者都不影响 fallthrough 判定.
             Stmt::Invoke { .. } | Stmt::EhLandingPad { .. } => false,
@@ -3917,6 +4138,13 @@ impl<'a> Parser<'a> {
                         Some(Stmt::Fallthrough { .. }) => {},
                         // 最后一条有效语句终止控制流：不会贯穿
                         Some(s) if Self::stmt_terminates(s) => {},
+                        // 根本没有有效语句，而且连声明也没有：这一支只是又一组 `case` 标签
+                        // （`case A: case B:` 那种共享体的写法），没有语句被跨过。gcc 实测
+                        // 对这种写法不报（ft3.c 的 `e_case`），而 `case 1: int y = 2;` 这种
+                        // **只有一句声明**的仍要报（同实测的 `decl_bare`），所以不能一律跳过。
+                        // `items.is_empty()` 盖不住前者：展开后本支体里还剩一条空语句占位，
+                        // `last_effective_stmt` 只能返回 None（实测 `arch/x86/kernel/cpu/bugs.c:2945`）。
+                        None if !c.body.items.iter().any(|it| matches!(it, BlockItem::Decl(_))) => {},
                         // 其他情况：未标注的隐式贯穿
                         _ => {
                             // 如果 body 中有 fallthrough 但不在最后，额外发 misplaced 警告
@@ -4151,7 +4379,13 @@ impl<'a> Parser<'a> {
             }
             ty = self.parse_ptr_suffix(ty);
             // typedef ret_type (name)(params) — 无 * 的函数 typedef
-            if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
+            // `(` 后是 `__attribute__` / `__seg_*` 时不是名字，是函数指针声明符里
+            // 写在 `*` 前的属性，必须交给下面的 (`(*name)`) 分支
+            // （efistub.h:216 的 `typedef void (__efiapi *efi_event_notify_t)(...)`）。
+            if self.cur.kind == TokKind::LParen
+                && self.peek.kind == TokKind::Ident
+                && !self.paren_decl_attr_ahead()
+            {
                 self.advance(); // (
                 let name = self.parse_typedef_name()?;
                 if !self.expect(TokKind::RParen, "')'") {
@@ -4204,9 +4438,28 @@ impl<'a> Parser<'a> {
             }
             // 函数指针 typedef: typedef ret_type (*name)(params)
             // 嵌套函数指针 typedef: typedef ret_type (*(*name)(params1))(params2)
+            // 属性/段限定符写在 `*` 前: typedef ret_type (__attribute__((ms_abi)) *name)(params);
+            // `__efiapi` 正是这样展开的（efistub.h:216/751）—— 只看 `(` 后是不是 `*`
+            // 会把 `__attribute__` 当成 typedef 名字，随后 expect(')') 报 E0001。
             // 吃掉外层的 ( 与 * (此时 cur 从 ( / * 变为 name 或 内层 ( / * )
-            if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
+            let mut attr_before_star = false;
+            if self.paren_decl_attr_ahead() {
+                let sv = self.save_parse_state();
                 self.advance(); // 外层 (
+                self.skip_attributes();
+                self.skip_ptr_qualifiers();
+                if self.cur.kind == TokKind::Star {
+                    attr_before_star = true;
+                } else {
+                    self.restore_parse_state(&sv);
+                }
+            }
+            if attr_before_star
+                || (self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star)
+            {
+                if !attr_before_star {
+                    self.advance(); // 外层 (
+                }
                 self.advance(); // 外层 *
                                 // 跳过 const/volatile/restrict
                 while matches!(
@@ -5081,6 +5334,10 @@ self.fold_array_dim(e)
             self.skip_deduced_decl_end();
             return Some(vec![]);
         }
+
+        // 本声明符的属性暂存从零开始：上一层声明符（多声明符列表里的前一个名字）
+        // 累积的属性不得传染给下一个。
+        self.declarator_attrs = ParsedAttrs::default();
         // 函数指针声明/定义: type (*name)(params)
         // 第一性原理: (* 表示这不是普通变量名, 而是函数指针声明
         if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
@@ -5156,9 +5413,31 @@ self.fold_array_dim(e)
             let merged = Self::merge_attrs(leading_attrs, mid_attrs);
             return self.parse_func_ptr_inner(ty, merged, storage);
         }
+        // 函数指针: void *(__attribute__((...)) *name)(params)
+        // 上面的属性分支（约 4185 行）在 parse_ptr_suffix **之前**检查, 基类型
+        // 本身就是指针时那里 cur 还是 `*`, 检查落空; 吃掉基类型 `*` 后 `(` 才
+        // 露出来。站点: `efi_char16_t *(__efiapi *convert_...)(...)`
+        // （efistub.h:184/187/202/204, `__efiapi` = `__attribute__((ms_abi))`）。
+        if self.paren_decl_attr_ahead() {
+            let sv = self.save_parse_state();
+            self.advance(); // (
+            let inner_attrs = self.parse_attributes();
+            self.skip_ptr_qualifiers();
+            if self.cur.kind == TokKind::Star {
+                self.advance(); // *
+                let merged =
+                    Self::merge_attrs(Self::merge_attrs(leading_attrs, mid_attrs), inner_attrs);
+                return self.parse_func_ptr_inner(ty, merged, storage);
+            }
+            // 括号内没有 `*`: 只是给名字加属性, 交回下面的声明符路径。
+            self.restore_parse_state(&sv);
+        }
         // 解析变量/函数名前的 __attribute__: 如 int __attribute__((unused)) x;
-        let mut pre_attrs =
-            Self::merge_attrs(Self::merge_attrs(leading_attrs, mid_attrs), self.parse_attributes());
+        // 并把指针链里撞到的属性（`int *__weak f(void)`）一并合进来。
+        let mut pre_attrs = Self::merge_attrs(
+            Self::merge_attrs(Self::merge_attrs(leading_attrs, mid_attrs), self.parse_attributes()),
+            std::mem::take(&mut self.declarator_attrs),
+        );
         self.skip_asm_label();
         // __asm__ 后的 __attribute__: 如 var __asm__("name") __attribute__((visibility("hidden")))
         pre_attrs = Self::merge_attrs(pre_attrs, self.parse_attributes());
@@ -5194,6 +5473,17 @@ self.fold_array_dim(e)
                     self.parse_ident()?
                 },
             }
+        } else if self.paren_decl_attr_ahead() {
+            // 括号里先属性后名字: `void *(__attribute__((unused)) p)`。基类型
+            // 不带 `*` 的形式已在上面被属性分支吃掉外层 `(`, 这里接住带 `*` 的那一种。
+            self.advance(); // (
+            self.skip_attributes();
+            self.skip_ptr_qualifiers();
+            let id = self.parse_ident()?;
+            if !self.expect(TokKind::RParen, "')'") {
+                return None;
+            }
+            id
         } else if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
             self.advance(); // (
             let id = self.parse_ident()?;
@@ -5476,6 +5766,11 @@ self.fold_array_dim(e)
                 // 从声明继承关键属性（如果定义时没有显式设置）
                 if !attrs.no_instrument && prev_attrs.no_instrument {
                     attrs.no_instrument = true;
+                }
+                // `int w(void) __weak;` + 不带属性的定义：gcc 把该符号当弱定义发，
+                // 不继承就会发成 GLOBAL，与别的 TU 里的强定义撞成 multiple definition。
+                if !attrs.is_weak && prev_attrs.is_weak {
+                    attrs.is_weak = true;
                 }
                 // 可以继承其他关键属性...
             }
@@ -5996,6 +6291,12 @@ self.fold_array_dim(e)
                     }
                 }
             }
+
+            // 从初始化器补齐不完整维度：`data[] = {1,2,3}` → `data[3]`，
+            // `char s[] = "str"` → 带 NUL 的长度。规则本体在
+            // `ast::deduce_incomplete_array_dim`（单一真源，brace elision 按
+            // `init_scalar_capacity` 分组，pr80622），括号声明符那两条分支共用它。
+            arr_ty = crate::ast::deduce_incomplete_array_dim(arr_ty, init.as_ref());
             self.locals
                 .insert(name_for_decl.name.clone(), arr_ty.clone());
             if !self.in_function {
@@ -6272,6 +6573,14 @@ let d719_void_asm2 = self.skip_asm_label().is_some() || pre_attrs.register_name.
                     asm_label: attrs.asm_label.clone(),
                 })])
             } else if self.cur.kind == TokKind::Semi {
+                // 函数类型的无初值声明符（`typedef int ft(int); ft f1;`）按 C 是
+                // **函数声明**（隐式 extern），不是 tentative definition：既不分配
+                // 存储，也不该发成有定义的符号。写在这里而不是每个后端站点各判一次：
+                // `is_extern` 就是「声明而非定义」的单一表达（codegen 的存储收集与
+                // SHN_UNDEF 引用登记都读它）。实测内核 `include/linux/fs_parser.h` 的
+                // `fs_param_type fs_param_is_bool, …;` 被当成定义时，每个包含该头的 TU
+                // 都在 .bss 里发一份 GLOBAL，`ld -r vmlinux.o` 报 multiple definition。
+                let func_decl_extern = matches!(ty, Type::Func(..));
                 self.locals.insert(name_for_decl.name.clone(), ty.clone());
                 let var_q = self.d899_with_typeof(self.d899_written_quals(&ty));
                 self.var_quals.insert(name_for_decl.name.clone(), var_q);
@@ -6285,7 +6594,7 @@ let d719_void_asm2 = self.skip_asm_label().is_some() || pre_attrs.register_name.
                     name: name_for_decl,
                     init: None,
                     span: sp,
-                    is_extern: storage.is_extern,
+                    is_extern: storage.is_extern || func_decl_extern,
                     is_static: storage.is_static,
                     section: attrs.section,
                     alignment: attrs.alignment,
@@ -6307,6 +6616,8 @@ let d719_void_asm2 = self.skip_asm_label().is_some() || pre_attrs.register_name.
                     asm_label: attrs.asm_label.clone(),
                 })])
             } else if self.cur.kind == TokKind::Comma {
+                // 同上：多声明符列表（`ft f1, f2;`）里每一个无初值的函数类型名字都是声明。
+                let func_decl_extern = matches!(ty, Type::Func(..));
                 self.locals.insert(name_for_decl.name.clone(), ty.clone());
                 let var_q = self.d899_with_typeof(self.d899_written_quals(&ty));
                 self.var_quals.insert(name_for_decl.name.clone(), var_q);
@@ -6319,7 +6630,7 @@ let d719_void_asm2 = self.skip_asm_label().is_some() || pre_attrs.register_name.
                     name: name_for_decl,
                     init: None,
                     span: sp,
-                    is_extern: storage.is_extern,
+                    is_extern: storage.is_extern || func_decl_extern,
                     is_static: storage.is_static,
                     section: attrs.section,
                     alignment: attrs.alignment,
@@ -7475,6 +7786,14 @@ self.fold_array_dim(e)
             } else {
                 None
             };
+            // 经括号声明符构造的数组（`static int (*ext[])(sqlite3*) = {…}`）同样要按
+            // 初始化器补维度。5957 那次登记用的是推导前（Const(0)）的类型，这里推导完
+            // 再登记一次，让符号表与 VarDecl 持同一个类型 —— 否则存储尺寸与 sizeof 分叉。
+            ptr_ty = crate::ast::deduce_incomplete_array_dim(ptr_ty, init.as_ref());
+            self.locals.insert(name.name.clone(), ptr_ty.clone());
+            if !self.in_function {
+                self.globals.insert(name.name.clone(), ptr_ty.clone());
+            }
             // 多声明符支持: int (*b)(), (*c)();
             // 只在不是多声明符（下一个 token 不是逗号）时才消费分号
             if self.cur.kind != TokKind::Comma && !self.expect(TokKind::Semi, "';'") {
@@ -7509,11 +7828,11 @@ self.fold_array_dim(e)
                 asm_label: attrs.asm_label.clone(),
             })]);
         }
-        // 不是函数指针, 只是带括号的指针变量 (罕见)
+        // 不是函数指针, 只是带括号的声明符 (罕见)
         // 处理 `(*name)[N]` 形式: 指向数组的指针
         attrs.merge(self.parse_attributes());
         self.skip_asm_label();
-        let ptr_ty = if !outer_array_sizes.is_empty() {
+        let mut ptr_ty = if !outer_array_sizes.is_empty() {
             // 先构造内层数组类型: Array(ty, N1, N2, ...)
             let mut inner_ty = ty;
                         // 🔴 `D869` 判据（括号里内层数组那一圈）：只读**逐圈**旗，折叠不动。
@@ -7527,12 +7846,24 @@ self.fold_array_dim(e)
         } else {
             Type::Ptr(Box::new(ty.into()))
         };
+        // 括号**内**的维度（`int (*ap[])[2]` 里那个 `[]`）说的是“ap 本身是数组”，必须套
+        // 在 Ptr 外面。旧实现把它丢了，ap 被当成一个指针：`sizeof(ap)/sizeof(ap[0])` 得 1
+        // 而不是 2，从第 2 个元素起读到的是相邻内存。
+        for sz in array_sizes.into_iter().rev() {
+            ptr_ty = Type::Array(Box::new(ptr_ty.into()), sz);
+        }
         let init = if self.cur.kind == TokKind::Assign {
             self.advance();
             Some(self.parse_expr_bp(2)?)
         } else {
             None
         };
+        // 与函数指针分支同理：按初始化器补不完整维度，并把这个类型同步登记到符号表。
+        ptr_ty = crate::ast::deduce_incomplete_array_dim(ptr_ty, init.as_ref());
+        self.locals.insert(name.name.clone(), ptr_ty.clone());
+        if !self.in_function {
+            self.globals.insert(name.name.clone(), ptr_ty.clone());
+        }
         if !self.expect(TokKind::Semi, "';'") {
             return None;
         }
@@ -11709,7 +12040,8 @@ self.fold_array_dim(e)
             | Type::Void
             | Type::Ptr(_)
             | Type::Array(_, _)
-            | Type::Func(..) => return None,
+            | Type::Func(..)
+            | Type::Float128 => return None,
         };
         Some(name)
     }
@@ -12556,6 +12888,9 @@ self.fold_array_dim(e)
 
     fn parse_type_mode(&mut self, specifiers_only: bool) -> Option<Type> {
         let mut is_unsigned = false;
+        // 源里有没有显式写 `signed` —— 只用来把 plain `char` 与 `signed char` 分开
+        // （见 [`Self::resolve_base`] 的理由）。
+        let mut is_signed = false;
         let mut is_long = 0u8;
         let mut is_short = false;
         let mut base: Option<Type> = None;
@@ -12860,6 +13195,23 @@ self.fold_array_dim(e)
                     self.advance();
                     if self.cur.kind == TokKind::LParen {
                         self.advance();
+                        // typeof 的操作数是**表达式/类型**上下文，里面可以嵌块级声明
+                        // （内核 `max()` 的 `__compiletime_assert` 就是 `extern void f(void);`）。
+                        // 那类内层声明会把 `decl_storage`/`decl_attrs`/`spec_quals` 置脏，
+                        // 而外层 `typeof(...) name;` 随后读的正是这几个字段 ⇒ 变量被误判成
+                        // extern 纯声明（`hoist_block_extern` 把名字提到文件作用域当全局引用，
+                        // 遍历器也按“不占帧槽”跳过它，发射期再懒注册就撞 E1133）。
+                        // 所以操作数前后必须快照/回写声明状态，与 `parse_declaration` 的
+                        // 入口复位同一个口径。
+                        let saved_storage = self.decl_storage;
+                        let saved_attrs = self.decl_attrs.clone();
+                        let saved_spec_quals = self.spec_quals;
+                        let saved_decl_quals = self.decl_quals;
+                        let saved_addr_space = self.spec_addr_space;
+                        let saved_auto_type = self.decl_auto_type;
+                        // 两侧分支都各自 `return`（本地 D899/D942 路径），没有需要接住的值：
+                        // 上游那套 `let operand = if …` 的取值结构留在这里只会造一枚
+                        // 永不写出的变量，还让 `}` 后面缺一个分号。直接当语句用。
                         if self.typeof_operand_is_type_form() {
                             self.allow_named_type = true;
                             let ty = self.parse_type()?;
@@ -13378,6 +13730,12 @@ self.fold_array_dim(e)
                 } else {
                     // 优先级: __attribute__((packed)) > 当前 #pragma pack(n) > 自然对齐
                     let max_align = self.pack_at_line(struct_line);
+                    if std::env::var_os("DCC_DEBUG_PACK").is_some() {
+                        eprintln!(
+                            "[pack] struct {} line {} -> {:?}",
+                            nm, struct_line, max_align
+                        );
+                    }
                     Type::layout_struct_with_pack(&mut fields, is_u, max_align);
                 }
                 // __attribute__((aligned(n))) only raises the struct's
@@ -13814,6 +14172,34 @@ self.fold_array_dim(e)
                     is_imaginary = true;
                     self.advance();
                 },
+                // ISO/IEC TS 18661 / C23 扩展浮点类型 (`_FloatN` / `_FloatNx`)。
+                // 第一个 loop 只覆盖 `_FloatN` 出现在**最前**的写法 (`_Float32x x`);
+                // 当源码写成 `_Complex _Float32x` (`_Complex` 在前) 时, 第一个 loop
+                // 已 break, 这里必须再认一遍 —— 否则基类型停在 None 且 `_Float32x`
+                // 未被消费, declarator 解析会把它当成变量名而报
+                // `expected ';', '=', '(', got Ident` (gcc-dg torture/float32x-complex.c)。
+                // 退化映射与第一个 loop 逐字一致 (x86-64: f16/f32→float,
+                // f32x/f64→double, f64x/f128/f128x→long double)。
+                // 不 break: 之后可能还有 `_Complex`/指针/declarator。
+                TokKind::Ident
+                    if matches!(
+                        self.cur.text.as_str(),
+                        "_Float16"
+                            | "_Float32"
+                            | "_Float32x"
+                            | "_Float64"
+                            | "_Float64x"
+                            | "_Float128"
+                            | "_Float128x"
+                    ) =>
+                {
+                    base = Some(match self.cur.text.as_str() {
+                        "_Float16" | "_Float32" => Type::Float,
+                        "_Float32x" | "_Float64" => Type::Double,
+                        _ => Type::LongDouble,
+                    });
+                    self.advance();
+                },
                 TokKind::KwInt => {
                     base = Some(Type::Int);
                     self.advance();
@@ -14183,6 +14569,7 @@ self.fold_array_dim(e)
             (Some(Type::Double), _, 0, _) => Type::Double,
             (Some(Type::Double), _, _, _) => Type::LongDouble,
             (Some(Type::LongDouble), ..) => Type::LongDouble, // _Decimal128 直接映射
+            (Some(Type::Float128), ..) => Type::Float128,
             (Some(Type::Fract), ..) => Type::Fract,
             (Some(Type::Accum), ..) => Type::Accum,
             (Some(Type::Char), false, ..) => Type::Char,
@@ -14208,6 +14595,20 @@ self.fold_array_dim(e)
             text,
             "__seg_fs" | "__seg_gs" | "__seg_cs" | "__seg_ds" | "__seg_es" | "__seg_ss"
         )
+    }
+
+    /// `(` 后紧跟 `__attribute__` 或段限定符 `__seg_*`: 括号化的函数指针
+    /// 声明符把属性写在 `*` **前面**（`(__attribute__((ms_abi)) *fp)`）。
+    ///
+    /// 各条声明符路径都必须在「基类型的 `*` 已吃完」的位置判它: 基类型本身
+    /// 带指针时（`efi_char16_t *(__efiapi *cb)(...)`）若检查发生在
+    /// `parse_ptr_suffix` 之前, cur 还停在基类型的 `*` 上, 永远看不到这个 `(`,
+    /// 于是 `__attribute__` 被当成声明符名字（efistub.h:184/216 共 35 条
+    /// E0001/E0003）。
+    fn paren_decl_attr_ahead(&self) -> bool {
+        self.cur.kind == TokKind::LParen
+            && self.peek.kind == TokKind::Ident
+            && (self.peek.text == "__attribute__" || Self::seg_qualifier_text(&self.peek.text))
     }
 
     /// 当前 token 是 `__seg_*` 时：记录到 `spec_addr_space` 并消费它，返回是否消费。
@@ -14255,7 +14656,9 @@ self.fold_array_dim(e)
                 continue;
             }
             if self.cur.text == "__attribute__" {
-                self.skip_attributes();
+                // 属性不能丢：它属于本声明符（见 `declarator_attrs` 的理由说明）。
+                let seen = self.parse_attributes();
+                self.declarator_attrs = Self::merge_attrs(self.declarator_attrs.clone(), seen);
             } else {
                 // Capture const/volatile/atomic/restrict qualifiers
                 // that appear after * in the declarator
@@ -14370,6 +14773,7 @@ self.fold_array_dim(e)
         ty
     }
 
+
     /// 类似 parse_ptr_suffix, 但在创建指针时将限定符应用到内部类型.
     /// 用于处理 `T const *p` 中 const 属于 pointed-to 类型的情况.
     ///
@@ -14392,13 +14796,21 @@ self.fold_array_dim(e)
             // 这个 gcc 认可的位置上的段限定符全部被静默丢掉 —— 实测只有 decl-specifier
             // 位置（`__seg_gs T *f(void)`）能活到 codegen。
             let addr_space = if first { self.spec_addr_space } else { AddrSpace::None };
+            // 本轮是不是第一条 `*`：必须在下面把 `first` 清掉**之前**抓住，
+            // 否则限定符那条判据会读到一个已经被推进的 false。
+            let first_star = first;
             if first {
                 self.spec_addr_space = AddrSpace::None;
                 first = false;
             }
             let inner = QualType {
                 base: ty.clone(),
-                quals: inner_quals,
+                // 内部限定符只属于**第一条** `*` 的算子对象。逐层都加就把
+                // `const char **` 做成了 `const char *const *`（第二层指向的那个指针自
+                // 身也被 const）—— 实测 `typeof(&o.s)` 与写出的 `const char **` 判不兼容，
+                // 而 objtool 的 `check_vtype(v, const char **)` 止不住这一错，直接
+                // 把四处 `OPT_STRING` 算成 `error[E0012]: negative bit-field width`。
+                quals: if first_star { inner_quals } else { QualifierFlags::NONE },
                 addr_space,
             };
             ty = Type::Ptr(Box::new(inner));
@@ -14670,8 +15082,26 @@ self.fold_array_dim(e)
         } else {
             let mut ty = self.parse_ptr_suffix(spec);
             // `void *(*name)(params)`：指针后再跟函数指针声明符
-            if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
+            // 属性/段限定符写在 `*` 前: `void *(__attribute__((...)) *name)(params)`
+            // （efistub.h:202/204 的 `efi_char16_t *(__efiapi *...)(...)`）
+            let mut attr_before_star = false;
+            if self.paren_decl_attr_ahead() {
+                let sv = self.save_parse_state();
                 self.advance(); // (
+                self.skip_attributes();
+                self.skip_ptr_qualifiers();
+                if self.cur.kind == TokKind::Star {
+                    attr_before_star = true;
+                } else {
+                    self.restore_parse_state(&sv);
+                }
+            }
+            if attr_before_star
+                || (self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star)
+            {
+                if !attr_before_star {
+                    self.advance(); // (
+                }
                 self.advance(); // *
                                 // 跳过可能的 const/volatile/restrict 限定符与段寄存器限定符
                                 // (__seg_fs/__seg_gs 等): 与 parse_ptr_suffix / parse_func_ptr_inner
@@ -14735,23 +15165,29 @@ self.fold_array_dim(e)
             // 匿名 struct/union 字段后直接接另一个字段的场景：
             //   union { struct {...} ATTRS; struct {...} ATTRS NAME; }  NAME_or_next_field;
             // 如果 spec 是 struct/union 且当前 ident 看起来是类型说明符 (typedef
-            // 或关键字), 则它其实是下一个字段的类型, 匿名 struct/union 名字为空。
+            // 或关键字), 则它其实是下一个字段的类型，匿名 struct/union 名字为空。
             // 这样可避免下个字段的类型名被当作当前匿名 struct/union 的字段名
             // (内核 struct_group(..., MEMBERS...) 展开丢失尾 `;` 后常出
             // 现这种状态)。
             // 深层嵌套 (3+ 层) 场景: 匿名 struct/union 内嵌匿名 struct/union,
             // 后续字段可能以 __attribute__ 开头 (GCC/内核宏常见模式).
             // __attribute__ 是 Ident 但不是字段名, 必须排除.
+            // 匿名 struct/union 之后紧跟的标识符若是类型说明符，那是下一个字段的类型，
+            // 不是本匿名聚合的字段名（内核 `struct_group` 展开后常见）。
+            let anon_aggregate = match &ty {
+                Type::Struct(tag, _, _, _) | Type::Union(tag, _, _, _) => tag.is_empty(),
+                _ => false,
+            };
             let mut decl_name_sp: Option<Span> = None;
             let nm = if self.cur.kind == TokKind::Ident
                 && !self.d806_c23_reserved_name()
                 && self.cur.text != "__attribute__"
-                && !(matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
-                    && (Self::is_type_specifier_ident(
+                && !(anon_aggregate
+                    && Self::is_type_specifier_ident(
                         &self.cur.text,
                         &self.typedefs,
                         self.opts.is_c23,
-                    ) || self.cur.text == "__attribute__"))
+                    ))
             {
                 let n = self.cur.text.clone();
                 decl_name_sp = Some(self.cur.span.clone());
@@ -15012,6 +15448,10 @@ self.fold_array_dim(e)
                 self.field_name_span = None;
                 let decl_sp = self.cur.span.clone();
                 let (mut ty, nm) = self.parse_field_declarator(spec.clone());
+                // 字段名后的 vector_size 属性 (如 `double s __attribute__((vector_size(N)))`):
+                // 必须在此包装成 Vector 类型, 否则会被随后的 skip_attributes_extract_aligned
+                // 当作无关注释丢弃, 使联合/结构体成员退化为标量 (pr67609)。
+                ty = self.try_parse_vector_attr(ty);
                 // 字段级属性: 提取 aligned 值
                 let (field_aligned, field_packed) = self.skip_attributes_extract_aligned();
                 // C23 alignas(N) 在 parse_decl_specifiers 中已解析并
@@ -15762,6 +16202,7 @@ self.fold_array_dim(e)
                     span: Span::point("", 0, 0),
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
+                    home: None,
                 });
             }
             // 🔴 `D845`：这一臂若不在「可能带体」的函数 declarator 头上，就只能是指针 declarator、
@@ -15822,6 +16263,9 @@ self.fold_array_dim(e)
             // 也处理: ret (__attribute__((...)) *name)(params)
             let mut is_nested_fptr = false;
             let mut is_paren_param_decl = false;
+            // 函数指针数组参数 `(*name [sizes])` 收集到的名字维度,
+            // 在指针链构造完成后应用 (见下方 is_nested_fptr 分支尾部)。
+            let mut name_arr_dims: Vec<ArraySize> = Vec::new();
             if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
                 is_nested_fptr = true;
             } else if self.cur.kind == TokKind::LParen
@@ -15886,6 +16330,36 @@ self.fold_array_dim(e)
                     None
                 };
                 self.skip_attributes();
+                // 函数指针数组参数: `void (*p1 []) (int, int)` — 数组后缀
+                // **先**作用于名字 (p1 是"函数指针的数组"), 之后外层
+                // `(params)` 才作用于被指向类型 (C 声明符从内向外结合)。
+                // 此前这里只认 `(`/`)`, 遇到 `[` 直接 E0001 拒解析 (pr90553)。
+                // 「是不是数组」由 `name_arr_dims` 是否为空表达（包裹数组后缀的那一步就按它判），
+                // 不另设冗余标志位：旧写法那个 `name_is_array` 只写不读，已删。
+                if self.cur.kind == TokKind::LBracket {
+                    // 先按原名收集维度; 真正的类型包裹推迟到指针链构造
+                    // 完成后进行 (数组后缀不属于被指向类型)。
+                    let mut dims = Vec::new();
+                    while self.cur.kind == TokKind::LBracket {
+                        self.advance();
+                        let sz = if self.cur.kind != TokKind::RBracket {
+                            let e = self.parse_expr()?;
+                            if let Ok(v) = crate::const_eval::eval(&e) {
+                                ArraySize::Const(v.max(0) as usize)
+                            } else {
+                                match &e {
+                                    Expr::Int { v, .. } => ArraySize::Const(*v as usize),
+                                    _ => ArraySize::Var(Box::new(e)),
+                                }
+                            }
+                        } else {
+                            ArraySize::Const(0)
+                        };
+                        self.expect(TokKind::RBracket, "']'");
+                        dims.push(sz);
+                    }
+                    name_arr_dims = dims;
+                }
                 // 括号包名字后可能有函数参数列表 (在关闭外层 ) 之前)
                 // 如 (* const (funcp)(time_t)) 中的 (time_t)
                 if self.cur.kind == TokKind::LParen && nm.is_some() {
@@ -15950,6 +16424,19 @@ self.fold_array_dim(e)
                     }
                     ty = wrapped;
                 }
+                // 应用名字上的数组维度 (函数指针数组参数):
+                // `void (*p1 [])(int, int)` → Array(Ptr(Func(void,int,int)), 0)。
+                // 参数按 C11 6.7.6.3p7 调整: 数组退化为指针, 即
+                // Ptr(Ptr(Func(...))) —— 与 `void (**p1)(int, int)` 等价。
+                if !name_arr_dims.is_empty() {
+                    for sz in name_arr_dims.into_iter().rev() {
+                        ty = Type::Array(Box::new(ty.into()), sz);
+                    }
+                    ty = match ty {
+                        Type::Array(e, _) => Type::Ptr(e),
+                        o => o,
+                    };
+                }
                 // 函数指针参数后的属性: 如 `int (*cb)(params) ATTRIBUTE_UNUSED`
                 self.skip_attributes();
                 ps.push(Param {
@@ -15958,6 +16445,7 @@ self.fold_array_dim(e)
                     span: param_span,
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
+                    home: None,
                 });
                 if self.cur.kind == TokKind::Comma {
                     self.advance();
@@ -16005,6 +16493,59 @@ self.fold_array_dim(e)
                     span: param_span,
                     vla_dim: None,
                     quals: QualifierFlags::NONE,
+                    home: None,
+                });
+                if self.cur.kind == TokKind::Comma {
+                    self.advance();
+                    if self.cur.kind == TokKind::Ellipsis {
+                        self.advance();
+                        self.last_variadic = true;
+                        break;
+                    }
+                    continue;
+                }
+                if self.cur.kind == TokKind::Ellipsis {
+                    self.advance();
+                    self.last_variadic = true;
+                }
+                break;
+            }
+            // 内核宏 DECL_BUCKET_PARAMS 等使用 `size_t (name)` 在类型与参数名之间
+            // 加括号, 避免被预处理时替换为多 token 表达式. dcc 在 parse_type 之前
+            // 已经吞掉外层 __attribute__ 等, 但参数声明处的括号需要单独处理.
+            // 另一种情形: GNU 允许 `int (name)` 作为 `int name` 的语法变体
+            // (`(name)` 是 GNU/C11 允许的 declarator 形式).
+            if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
+                self.advance(); // (
+                let id = Ident {
+                    name: self.cur.text.clone(),
+                    span: self.cur.span.clone(),
+                };
+                self.advance(); // ident
+                if self.cur.kind == TokKind::RParen {
+                    self.advance();
+                }
+                // `void (cb)(struct inode *)`: 括号参数名后跟参数列表
+                // 等价于函数指针 `void (*cb)(struct inode *)`
+                if self.cur.kind == TokKind::LParen {
+                    self.advance(); // (
+                    let inner_params = self.parse_params()?;
+                    if !self.expect(TokKind::RParen, "')'") {
+                        return None;
+                    }
+                    let func_ty = Type::Func(
+                        Box::new(ty.into()),
+                        inner_params.iter().map(|p| p.ty.clone().into()).collect(),
+                    );
+                    ty = Type::Ptr(Box::new(func_ty.into()));
+                }
+                ps.push(Param {
+                    ty,
+                    name: Some(id),
+                    span: param_span,
+                    vla_dim: None,
+                    quals: QualifierFlags::NONE,
+                    home: None,
                 });
                 if self.cur.kind == TokKind::Comma {
                     self.advance();
@@ -16033,6 +16574,7 @@ self.fold_array_dim(e)
                         span: param_span,
                         vla_dim: None,
                         quals: QualifierFlags::NONE,
+                        home: None,
                     });
                     if self.cur.kind == TokKind::Comma {
                         self.advance();
@@ -16224,6 +16766,13 @@ self.fold_array_dim(e)
                 Type::Array(e, _) => Type::Ptr(e),
                 o => o,
             };
+            // 与局部变量同一口径（见 4925 行那段）：指针型的 `spec_quals` 属于**所指
+            // 对象**而不是指针本身，只取 `*` 之后的 `decl_quals`。数组参数已在上面
+            // 退化成 `Ptr`，所以 `volatile int a[]` 在这里正确地得到 NONE（volatile
+            // 属于元素，不属于退化后的指针）。
+            // `Param.quals` 由本地 `d999_*` 真源给出。上游那份
+            // `param_spec_quals | param_decl_quals` 快照算出来后没有读者，且它依赖的两枚
+            // 快照必须在递归 parse_type() 之前取（见 D999 注），放到这里是错的。
             ps.push(Param {
                 ty,
                 name: nm,
@@ -16232,6 +16781,7 @@ self.fold_array_dim(e)
                 span: param_span.clone(),
                 quals: if d999_was_array { d999_param_decl_only } else { d999_param_quals },
                 vla_dim: outermost_vla_dim.take(),
+                home: None,
             });
             if self.cur.kind == TokKind::Comma {
                 self.advance();
@@ -16324,6 +16874,7 @@ self.fold_array_dim(e)
                                 if let Some((old, new)) = new_mapping {
                                     shadow_map.push((old, new));
                                 }
+                                self.hoist_block_extern(&d);
                                 items.push(BlockItem::Decl(d));
                             }
                         },
@@ -16356,6 +16907,7 @@ self.fold_array_dim(e)
                             if let Some((old, new)) = new_mapping {
                                 shadow_map.push((old, new));
                             }
+                            self.hoist_block_extern(&d);
                             items.push(BlockItem::Decl(d));
                         }
                     },
@@ -16708,6 +17260,43 @@ self.fold_array_dim(e)
             },
             Designator::Field(_) => {},
         }
+    }
+
+    /// 属性里的数值实参：可以是字面量，也可以是**常量表达式**。必须是常量表达式：
+    /// `include/acpi/acoutput.h` 的 `ACPI_PRINTF_LIKE(c)` 展开成
+    /// `__attribute__((format(printf, 6, (6) + 1)))`，旧写法只认裸数字，于是第三个参数
+    /// 读到 `6` 就停（`+ 1` 被后面的扫尾循环丢掉）⇒「第一个变参」的下标退化成格式串自己，
+    /// 每一条转换说明符都比错一格：实测 `drivers/acpi/acpica/dswstate.o` 19 条 W0003
+    /// （`%X` 拿到 `const char *`），而同一行里 `%p`/`%s` 因为类型巧合没报错。
+    /// 全树这类误报共 ~350 条（ACPI 自带的 `acpi_debug_print`/`acpi_error`/`acpi_os_printf` 等）。
+    fn attr_uint_arg(&mut self) -> Option<u32> {
+        // 收集本槽的 token 文本直到 `,` 或 `)`（深度 0），拼成表达式后折叠。
+        // 不用 `parse_expr_bp`：它在属性上下文里只吃到了第一个操作数（实测
+        // `format(printf, 6, 6+1)` 折成 6 而非 7，而括号版 `(6)+1` 倒是能读），
+        // 而拼文本再折叠对两种写法都给同一个答案（复用内联汇编位移那套判据，
+        // 不另建第二个算术子集）。
+        let mut text = String::new();
+        let mut depth = 0usize;
+        while !matches!(self.cur.kind, TokKind::Eof) {
+            match self.cur.kind {
+                TokKind::Comma | TokKind::RParen if depth == 0 => break,
+                TokKind::LParen => {
+                    depth += 1;
+                    text.push('(');
+                },
+                TokKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    text.push(')');
+                },
+                _ => text.push_str(&self.cur.text),
+            }
+            self.advance();
+        }
+        if text.trim().is_empty() {
+            return None;
+        }
+        let v = crate::codegen::x86_64::Codegen::eval_pure_numeric_arith(&text)?;
+        u32::try_from(v).ok()
     }
 
     fn is_type_start(&self) -> bool {
@@ -17587,6 +18176,7 @@ self.fold_array_dim(e)
                         match self.parse_decl() {
                             Some(ds) => {
                                 for d in ds {
+                                    self.hoist_block_extern(&d);
                                     items.push(BlockItem::Decl(d));
                                 }
                             },
@@ -17640,14 +18230,22 @@ self.fold_array_dim(e)
                     // 如果只是 __attribute__((fallthrough)); 则作为语句处理
                     if self.is_attribute_stmt() {
                         // 探测是否是 fallthrough 属性, 用于 C23 诊断.
+                        //
+                        // 名字必须按 GCC 的「保留标识符」写法归一化：内核的伪关键字
+                        // `fallthrough;` 经 `include/linux/compiler_attributes.h:214` 展开成
+                        // `__attribute__((__fallthrough__))`（**双侧下划线**），而
+                        // `__has_attribute(__fallthrough__)` 在 dcc 下为真，所以内核只发这一种
+                        // 形态。原先只比裸名 `fallthrough` ⇒ 全部不认，实测 localmodconfig 全树
+                        // 44 185 条 W0501（主体是 `include/linux/signal.h` 的 `_SIG_SET_OP` 与
+                        // `include/linux/mm.h` 的位图宏，每个含它的 TU 刷一遍）。
                         let is_fallthrough_attr = self
                             .lex
                             .gnu_attr_name_at(
                                 self.cur.span.line as usize,
                                 self.cur.span.col as usize,
                             )
-                            .as_deref()
-                            == Some("fallthrough");
+                            .map(|n| n.trim_matches('_') == "fallthrough")
+                            .unwrap_or(false);
                         let attr_span = self.cur.span.clone();
                         if let Some(_s) = self.parse_stmt() {
                             if is_fallthrough_attr {
@@ -17669,6 +18267,7 @@ self.fold_array_dim(e)
                                     let m = self.active_duff_map();
                                     Self::apply_shadow_map_decl(&mut d, &m);
                                 }
+                                self.hoist_block_extern(&d);
                                 items.push(BlockItem::Decl(d));
                             }
                         },
@@ -17965,7 +18564,21 @@ self.fold_array_dim(e)
                     || Self::d1003_void_val(&else_).is_some();
                 let then_ty = then_.ty();
                 let else_ty = else_.ty();
-                let cond_ty = if matches!(then_ty, Type::Ptr(_)) {
+                // C11 6.5.15p6：一侧是指针、另一侧是**空指针常量**时，结果类型取那个
+                // 指针的类型。这一步必须做：内核的 `__is_constexpr(x)` 就是
+                //     sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+                // （`include/linux/compiler.h:322`）—— `x` 是常量时 `(long)(x)*0l` 是值为 0
+                // 的整型常量表达式，`(void *)` 它就成了空指针常量，类型应取 `(int *)`，
+                // `sizeof(*(…))` 才等于 `sizeof(int)`。不实现这一条时类型落在 `void *`，
+                // `sizeof(void)` 按 GNU 规则是 1 ⇒ `__is_constexpr` **永远为 0**：
+                // 连带后果是内核那一族 `__builtin_choose_expr(__is_constexpr(…))` 全部选
+                // 错边（实测 localmodconfig 全树 2 769 条 `W0010: !__is_constexpr(…) is true`，
+                // 以及 `__BF_FIELD_CHECK`/`const_true` 的静态检查整片失效）。
+                let cond_ty = if Self::is_null_pointer_const(&then_) && matches!(else_ty, Type::Ptr(_)) {
+                    else_ty
+                } else if Self::is_null_pointer_const(&else_) && matches!(then_ty, Type::Ptr(_)) {
+                    then_ty
+                } else if matches!(then_ty, Type::Ptr(_)) {
                     then_ty
                 } else if matches!(else_ty, Type::Ptr(_)) {
                     else_ty
@@ -17986,13 +18599,53 @@ self.fold_array_dim(e)
                     // 折回整数，于是 `switch (v ? 1 : 2.5)` 一类**整问不响**）。
                     then_ty.common_real_type(&else_ty)
                 };
-                lhs = if let Expr::Int { v, .. } = &cond {
-                    // Constant-fold ternary: 0 ? a : b → b, non-0 ? a : b → a
-                    if *v == 0 {
-                        else_
-                    } else {
-                        then_
+                // 【死臂里定义了标号就不能折】`1 ? 1 : ({ a : 1; })` 折掉的是 else 臂，
+                // 而 `a` 的定义就在那个语句表达式里，外面的 `&&a` 仍指向它 ⇒ 发射期
+                // `E1103: references internal label '.Ll_f_a' which has no entry in this
+                // TU's symtab`（gcc-torture 的 `compile/pr17913.c`）。折叠就发生在**解析期**，
+                // 比所有 —O 档的优化器都早（`-O0` 也同样中招），所以拦网必须在这里；
+                // 此内联尚未发生，「有标号」就是源标签，不必再辨内联器自造。
+                let dropped_has_label = match &cond {
+                    Expr::Int { v, .. } => {
+                        // 条件非 0 取 then，被丢的是 else；条件为 0 反之。
+                        let dropped = if *v == 0 { &then_ } else { &else_ };
+                        !crate::ast_dispatch::label_defs_of_expr(dropped).is_empty()
+                    },
+                    _ => false,
+                };
+                lhs = if dropped_has_label {
+                    Expr::Cond {
+                        cond: Box::new(cond),
+                        then_: Box::new(then_),
+                        else_: Box::new(else_),
+                        span: self.cur.span.clone(),
+                        ty: cond_ty,
                     }
+                } else if let Expr::Int { v, .. } = &cond {
+                    // Constant-fold ternary: 0 ? a : b → b, non-0 ? a : b → a
+                    let mut picked = if *v == 0 { else_ } else { then_ };
+                    // 但折叠不能把上面算出的**条件类型**丢掉：gcc 是先按 6.5.15p6 定类型、
+                    // 再取被选中的那支的值。内核 `__is_constexpr(x)` 的三元的条件就是字面量
+                    // `8`，只留臂类型时折出来是 `(void *)`，`sizeof(void)` 按 GNU 规则是 1 ⇒
+                    // `sizeof(int) == 1` 永远为假 ⇒ `__is_constexpr` 恒 0（实测 5 个常量位全 0，
+                    // gcc 给 1）。只对「指针 ⇄ 空指针常量」这一组补类型标注：值仍是 0，
+                    // 不涉表示形式转换；整型/浮点的混型折叠不动（那需要真正的值转换）。
+                    if let Type::Ptr(_) = &cond_ty {
+                        let picked_ty = picked.ty();
+                        let arm_is_void_ptr =
+                            matches!(&picked_ty, Type::Ptr(p) if matches!(p.base, Type::Void));
+                        if picked_ty != cond_ty
+                            && (arm_is_void_ptr || Self::is_null_pointer_const(&picked))
+                        {
+                            let cast_span = self.cur.span.clone();
+                            picked = Expr::Cast {
+                                e: Box::new(picked),
+                                span: cast_span,
+                                ty: cond_ty.clone(),
+                            };
+                        }
+                    }
+                    picked
                 } else {
                     Expr::Cond {
                         cond: Box::new(cond),
@@ -18087,8 +18740,14 @@ self.fold_array_dim(e)
                     let is_ib = matches!(&rt, Type::Imaginary(_));
                     let is_va = matches!(&lt, Type::Vector(_, _));
                     let is_vb = matches!(&rt, Type::Vector(_, _));
-                    let is_fa = matches!(&lt, Type::Float | Type::Double | Type::LongDouble);
-                    let is_fb = matches!(&rt, Type::Float | Type::Double | Type::LongDouble);
+                    let is_fa = matches!(
+                        &lt,
+                        Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                    );
+                    let is_fb = matches!(
+                        &rt,
+                        Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                    );
                     if is_va || is_vb {
                         if is_va {
                             lt
@@ -19278,6 +19937,13 @@ self.fold_array_dim(e)
                 }
                 let ty = if let Type::Ptr(inner) = &e.ty() {
                     inner.base.clone()
+                } else if let Type::Array(elem, _) = &e.ty() {
+                    // 数组在 `*e` 里先退化再解引用（C11 6.5.3.2p2 + 6.3.2.1p3）：`*arr`
+                    // 就是首元素。旧写法只认 `Ptr`，其余一律退到 `int_t()` —— 于是
+                    // `sizeof(*t)`（`t` 是函数指针数组）算成 4 而不是 8。gcc-torture 的
+                    // `bcp-1.c` 用 `N(arr) = sizeof(arr)/sizeof(*arr)` 数元素，维度一旦
+                    // 按初始化器推对，循环就多跑一倍 → 调到数组外 → `abort()`。
+                    elem.base.clone()
                 } else {
                     int_t()
                 };
@@ -19744,6 +20410,18 @@ self.fold_array_dim(e)
                 self.locals.push_scope();
                 let b = self.parse_block();
                 self.d744_in_refused_braced_group = d744_outer;
+
+                // 语句表达式自成一个**块作用域** (gcc: "the declarations are scoped
+                // to the block")。不 push 的话块内声明落进外层作用域,
+                // `rename_shadow_var` 的 `exists_in_outer_scopes` 看不到「外层已有
+                // 同名对象」⇒ 不重命名, 两个不同对象共用一个名字。后端 var_map 按名
+                // 唯一, 内层类型会顶掉外层: 实测 kernel/fork.c 的 `this_cpu_xchg`
+                // 展开里, 外层 `TYPEOF_UNQUAL(...) pscr2_ret__` (指针) 被内层
+                // `bool pscr2_ret__` 顶成 1 字节 ⇒ 存取都走 `_Bool` 归一化, 指针值
+                // 退化成 0/1 (`alloc_thread_stack_node` 拿 1 当 vm_area 解引用)。
+                self.locals.push_scope();
+                let b = self.parse_block();
+                self.locals.pop_scope();
                 if !self.expect(TokKind::RBrace, "'}'") {
                     self.locals.pop_scope();
                     return None;
@@ -20025,11 +20703,7 @@ self.fold_array_dim(e)
                         self.diags.push(diag);
                     }
                 }
-                Some(Expr::Cast {
-                    ty,
-                    e: Box::new(e),
-                    span: sp,
-                })
+                Some(self.desugar_cast_to_union(ty, e, sp))
             },
             // 函数指针强制转换: 当 is_cast() 未检测到时, 尝试解析 (type (*...))expr
             TokKind::LParen
@@ -20328,11 +21002,23 @@ self.fold_array_dim(e)
                             if !self.expect(TokKind::RParen, "')'") {
                                 return None;
                             }
-                            e = Expr::Int {
-                                v: const_eval::is_constant(&arg) as i128,
-                                span: sp.clone(),
-                                ty: int_t(),
-                            };
+                            if const_eval::is_constant(&arg) {
+                                e = Expr::Int {
+                                    v: 1,
+                                    span: sp.clone(),
+                                    ty: int_t(),
+                                };
+                            } else {
+                                // 不急切折 0: 保留调用, 交给 IPA modref (若实参被证明
+                                // 不会改写则折 1) / SCCP / 后端兜底 (折 0)。与
+                                // __builtin_expect 的"parser 不折"政策一致。
+                                e = Expr::Call {
+                                    callee: Box::new(callee_expr.clone()),
+                                    args: vec![arg],
+                                    span: sp.clone(),
+                                    ty: int_t(),
+                                };
+                            }
                             continue;
                         }
                         // __builtin_object_size(ptr, type): 编译期对象大小
@@ -20459,7 +21145,7 @@ self.fold_array_dim(e)
                                 Type::Union(_, _, _, _) => 13,
                                 Type::Array(_, _) => 14,
                                 Type::Func(_, _) => 7,
-                                Type::Float | Type::Double | Type::LongDouble => 8,
+                                Type::Float | Type::Double | Type::LongDouble | Type::Float128 => 8,
                                 Type::Complex(_) | Type::Imaginary(_) => 9,
                                 Type::Vector(_, _) => -1,
                                 Type::Atomic(_) | Type::Named(_) => 4,
@@ -20636,12 +21322,13 @@ self.fold_array_dim(e)
                     if let Expr::Ident { name, .. } = &callee_expr {
                         if name.name.starts_with("__builtin_")
                             && !matches!(callee_expr.ty(), Type::Func(_, _) | Type::Ptr(_))
-                            && !matches!(
+                            && !(matches!(
                                 name.name.as_str(),
                                 "__builtin_fma"
                                     | "__builtin_fmaf"
                                     | "__builtin_fmal"
                                     | "__builtin_shufflevector"
+                                    | "__builtin_shuffle"
                                     | "__builtin_convertvector"
                                     | "__builtin_ceilf"
                                     | "__builtin_floorf"
@@ -20652,6 +21339,9 @@ self.fold_array_dim(e)
                                     | "__builtin_powl"
                                     | "__builtin_pow"
                                     | "__builtin_powf"
+                                    | "__builtin_powi"
+                                    | "__builtin_powif"
+                                    | "__builtin_powil"
                                     | "__builtin_cpow"
                                     | "__builtin_cpowf"
                                     | "__builtin_cpowl"
@@ -20737,6 +21427,7 @@ self.fold_array_dim(e)
                                     | "__builtin_strcpy"
                                     | "__builtin_stpcpy"
                                     | "__builtin_abort"
+                                    | "__builtin_exit"
                                     | "__builtin_va_start"
                                     | "__builtin_va_copy"
                                     | "__builtin_expect"
@@ -20764,6 +21455,15 @@ self.fold_array_dim(e)
                                     | "__builtin_isnan"
                                     | "__builtin_isnanf"
                                     | "__builtin_isnanl"
+                                    | "__builtin_isgreater"
+                                    | "__builtin_isgreaterequal"
+                                    | "__builtin_isless"
+                                    | "__builtin_islessequal"
+                                    | "__builtin_islessgreater"
+                                    | "__builtin_isunordered"
+                                    | "__builtin_isnormal"
+                                    | "__builtin_isnormalf"
+                                    | "__builtin_isnormall"
                                     | "__builtin_finite"
                                     | "__builtin_finitef"
                                     | "__builtin_finitel"
@@ -20771,12 +21471,17 @@ self.fold_array_dim(e)
                                     | "__builtin_isfinitef"
                                     | "__builtin_isfinitel"
                                     | "__builtin_fpclassify"
+                                    | "__builtin_signbit"
+                                    | "__builtin_signbitf"
+                                    | "__builtin_signbitl"
                                     | "__builtin_inf"
                                     | "__builtin_inff"
                                     | "__builtin_infl"
                                     | "__builtin_nan"
                                     | "__builtin_nanf"
                                     | "__builtin_nanl"
+                                    | "__builtin_nanq"
+                                    | "__builtin_nansq"
                                     // x86 CPU 检测三件套：真实现在
                                     // `codegen::x86_64::ifunc`（resolver 体复用同一条
                                     // `__dcc_cpu_indicator_init`），返回值都是 int 语义，
@@ -20785,7 +21490,33 @@ self.fold_array_dim(e)
                                     | "__builtin_cpu_supports"
                                     | "__builtin_cpu_is"
                                     | "__builtin_cpu_init"
+                                    // 内核语料里剩下的全部未知内建（实测 localmodconfig 全树
+                                    // 共 39 235 条 W1015，就是下面这两个名字）：它们与上面
+                                    // 三件同理，**没有声明可写**，而实现本来就在后端按名字
+                                    // 拦截（`codegen::x86_64::special::builtins` 的
+                                    // `__builtin_unreachable | __builtin_trap` 臂），
+                                    // 并且永远只作语句使用、值从不参与计算，所以下面那句
+                                    // 「assuming int」不会改变任何一个产物字节 —— 本条改动
+                                    // 是纯诊断，不是类型决定。
+                                    // `isdigit`/`strcmp` 是宏展开后的整数谓词（返回 int），
+                                    // `extract_return_addr`/`alloca_uninitialized` 返回指针，
+                                    // 与各自的无 `__builtin_` 前同事同一口径。
+                                    | "__builtin_unreachable"
+                                    | "__builtin_prefetch"
+                                    | "__builtin_trap"
+                                    | "__builtin_isdigit"
+                                    | "__builtin_strcmp"
+                                    | "__builtin_extract_return_addr"
+                                    | "__builtin_alloca_uninitialized"
                             )
+                                // 把「带后缀的 float 内建」判据从 or-pattern 里拆出来：
+                                // Rust 的 guard 作用于**整个** or-pattern 臂，`_ if g` 会
+                                // 把上面所有字面量也纳入 guard 管辖——g 为假时整条匹配
+                                // 失败，于是名单里的每个内建都误报 W1015（曾实测
+                                // `__builtin_memcpy` 报「返回类型未知」）。拆成独立 `||`
+                                // 后，字面量名单只看自身命中，后缀判据只兜住 `q/f/l` 等
+                                // 变体，名单内建不再误报。
+                                || Self::float_builtin_suffix(name.name.as_str()).is_some())
                         {
                             self.warn_here(
                                 "W1015",
@@ -20968,12 +21699,38 @@ self.fold_array_dim(e)
                     match long_count {
                         2.. => Type::ULongLong,
                         1 => Type::ULong,
-                        _ => Type::UInt,
+                        // 后缀只决定起点, 大小仍要参与: `0xffffffffffffffffu` 的类型是
+                        // `unsigned long`, 不是 `unsigned int`。按后缀直接定成 UInt 会把它
+                        // 截断成 0xffffffff —— `#define trim64(x) ((x) & 0xffffffffffffffffu)`
+                        // 于是只剩低 32 位, lmathlib 的 xoshiro 高位被清零。
+                        _ => {
+                            if v <= 0xFFFF_FFFF {
+                                Type::UInt
+                            } else if v <= u64::MAX as i128 {
+                                Type::ULong
+                            } else {
+                                Type::ULongLong
+                            }
+                        },
                     }
                 } else if long_count > 0 {
+                    // 无 u 后缀: 十进制只在有符号类型里挑(l/long long), 十六/八进制
+                    // 超出 i64 时按 C11 6.4.4.1 落到对应的无符号类型。
                     match long_count {
-                        2.. => Type::LongLong,
-                        _ => Type::Long,
+                        2.. => {
+                            if is_hex_or_oct && v > i64::MAX as i128 {
+                                Type::ULongLong
+                            } else {
+                                Type::LongLong
+                            }
+                        },
+                        _ => {
+                            if is_hex_or_oct && v > i64::MAX as i128 {
+                                Type::ULong
+                            } else {
+                                Type::Long
+                            }
+                        },
                     }
                 } else {
                     // 无后缀: 按值大小选择第一个能容纳的类型
@@ -21548,6 +22305,7 @@ self.fold_array_dim(e)
             | Type::Float
             | Type::Double
             | Type::LongDouble
+            | Type::Float128
             | Type::Fract
             | Type::Accum
             | Type::Enum(_, _, _)
@@ -21806,9 +22564,9 @@ self.fold_array_dim(e)
             | Expr::PreDec { e, .. } => {
                 Self::collect_upvars_expr(e, local_vars, parent_locals, out);
             },
-            // sizeof/alignof/offsetof 的四条：`e.ty()` 对它们返回 Int，所以
-            // 操作数类型必须单独走（`sizeof(vla_typedef)` 与 `offsetof(vla_t, ..)`
-            // 都要求运行时维度）。
+            // sizeof/alignof/offsetof 的四条：它们的子信息藏在**操作数类型**里而不是子表达式里
+            // （`Expr::ty()` 只能给出结果类型 `size_t`），所以必须单独走一遍：
+            // `sizeof(vla_typedef)` 与 `offsetof(vla_t, ..)` 都要求运行时维度。
             Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => {
                 Self::collect_upvars_expr(e, local_vars, parent_locals, out);
             },
@@ -21856,6 +22614,118 @@ self.fold_array_dim(e)
     }
 
     /// _Generic 类型兼容性检查 (C11 6.2.7): 指针按 pointee 匹配，void* 与任意对象指针兼容
+
+    /// 宿主头文件中常见的整型 typedef 重定义（如 dev_t / uint64_t）
+    fn is_integer_typedef(ty: &Type) -> bool {
+        match ty {
+            Type::Atomic(inner) => Self::is_integer_typedef(&inner.base),
+            Type::Bool
+            | Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Short
+            | Type::UShort
+            | Type::Int
+            | Type::UInt
+            | Type::Long
+            | Type::ULong
+            | Type::LongLong
+            | Type::ULongLong
+            | Type::Int128
+            | Type::UInt128
+            | Type::Enum(_, _, _)
+            | Type::Named(_) => true,
+            _ => false,
+        }
+    }
+
+    /// glibc/linux 头文件对同一名字的重复 typedef（如 timer_t void* vs int）
+    /// 也允许不同作用域内元素类型相同的数组 typedef 重定义（如 pr41935）
+    fn typedef_redef_allowed(old: &Type, new: &Type) -> bool {
+        if matches!(old, Type::Named(_)) || matches!(new, Type::Named(_)) {
+            return true;
+        }
+        if matches!(old, Type::Ptr(_)) || matches!(new, Type::Ptr(_)) {
+            return true;
+        }
+        // 允许元素类型相同的数组 typedef 重定义（如 int T[n] vs int T[5]）
+        // C11 6.7.3p4: 同一作用域内的重复 typedef 需要兼容类型，
+        // 但不同作用域允许重名。此处简化处理：只要元素类型相同即允许。
+        if let (Type::Array(old_elem, _), Type::Array(new_elem, _)) = (old, new) {
+            if Self::types_compatible(&old_elem.base, &new_elem.base) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// GCC 扩展「cast to union type」：`(union {…})x` 把 `x` 装进与它同类型的那个
+    /// 成员（C 6.5.4 Casting to a union type / GCC 文档：取第一个同类型成员）。
+    ///
+    /// 以前这里直接产出 `Expr::Cast { Union, x }`，codegen 没有「目标为聚合的 cast」
+    /// 这条发射路径，语义层把它拒成 `E1007: unsupported cast involving vector type`
+    /// —— 实测 `(union { V(uint8_t,16) src; uint64_t dst[2]; }a).dst[0]` 直接编译失败，
+    /// 而这是 `torture/builtin-shufflevector-pr123156.c` 的 bitcast 写法。
+    /// 现在脱糖成**已经在跑**的复合字面量通道：`(union {…}){ .src = x }`，后缀
+    /// `.dst` 由调用方的 postfix 继续挂上，不新增任何发射路径。
+    ///
+    /// 成员匹配用严格相等而不是 `types_compatible`：那条判据是给 `_Generic` 用的，
+    /// 它把 `int`/`unsigned` 视为兼容，用于选成员会把 `(union {int i; unsigned u;}uval)`
+    /// 错归到 `i`。无同类型成员时保留 Cast 形态：GCC 报「cast to union type from type
+    /// not present in union」，这里不静默挑一个成员。
+    fn desugar_cast_to_union(&self, ty: Type, e: Expr, sp: Span) -> Expr {
+        let resolved = self.resolve_type_latest(&ty);
+        let fields = match &resolved {
+            Type::Union(_, fields, _, _) => fields.clone(),
+            _ => {
+                return Expr::Cast {
+                    ty,
+                    e: Box::new(e),
+                    span: sp,
+                };
+            },
+        };
+        let src_ty = e.ty();
+        let Some(member) = fields.iter().find(|f| f.ty == src_ty) else {
+            return Expr::Cast {
+                ty,
+                e: Box::new(e),
+                span: sp,
+            };
+        };
+        Expr::CompoundLit {
+            ty: resolved,
+            inits: vec![InitItem::Designated {
+                designator: Designator::Field(Ident {
+                    name: member.name.clone(),
+                    span: sp.clone(),
+                }),
+                value: e,
+            }],
+            span: sp,
+        }
+    }
+
+    /// C11 的类型兼容判定（6.2.7 + 6.7.3）：`_Generic` 选臂、重复声明合并、
+    /// `__builtin_types_compatible_p` 三处共用同一个判据。
+    ///
+    /// 以前这里有三条与 gcc 实测相反的宽松规则，每一条都不是「少一个优化」而是
+    /// **错值**（判据表：`.work_tmp/tcp_probe.c` / `tcp_probe2.c`，gcc -O2 与 dcc 逐函数对立即数）：
+    ///   * `void *` 与「任意对象指针」算兼容 —— 实测 `__builtin_types_compatible_p(void*, struct page*)`
+    ///     gcc=0、旧 dcc=1；`char*` vs `void*`、`void*` vs `int*` 同型错。内核拿它做
+    ///     `container_of`/`kunmap`/`min-max` 的类型检查，判成「兼容」就会**走错臂**：
+    ///     实测 `mm/shmem.o` 的 `__compiletime_assert_408/410` 两条陷阱引用就是这么留下的
+    ///     （站点条件 `if (!(!(__builtin_types_compatible_p(typeof(kaddr), typeof(struct page *))))`，
+    ///     正确答案 0 ⇒ `if (0)` ⇒ 死臂）；
+    ///   * 同宽度的**有符号/无符号**整型算兼容（`Int|UInt`、`Short|UShort`、`Long|ULong`、
+    ///     `LongLong|ULongLong` 各归一组）—— 实测 `int` vs `unsigned` gcc=0、旧 dcc=1；
+    ///     `char`/`signed char`/`unsigned char` 在 C 里是**三个不同类型**（gcc 三者互不兼容），
+    ///     旧实现把它们并成一组；
+    ///   * 数组只比元素基类型、不比元素的限定符 —— 实测 `int[4]` vs `const int[4]` gcc=0、
+    ///     旧 dcc=1。
+    ///
+    /// 保持不动的两条（实测与 gcc 一致，别再改）：pointee 的限定符**要紧**
+    /// （`const int*` vs `int*` 两边都是 0）；`unsigned long` vs `unsigned long int` 两边都是 1。
     fn types_compatible(a: &Type, b: &Type) -> bool {
         let a = match a {
             Type::Atomic(inner) => &inner.base,
@@ -21866,6 +22736,8 @@ self.fold_array_dim(e)
             other => other,
         };
         match (a, b) {
+            // 整型一律**同变体才算兼容**：符号性是类型的一部分，`int` 与 `unsigned`
+            // 不兼容；`char`、`signed char`、`unsigned char` 也是三个不同类型。
             (Type::Bool, Type::Bool) => true,
             (Type::Char, Type::Char) | (Type::SChar, Type::SChar) | (Type::UChar, Type::UChar) => {
                 true
@@ -21878,10 +22750,8 @@ self.fold_array_dim(e)
             (Type::Double, Type::Double) => true,
             (Type::LongDouble, Type::LongDouble) => true,
             (Type::Ptr(pa), Type::Ptr(pb)) => {
-                if matches!(&pa.base, Type::Void) || matches!(&pb.base, Type::Void) {
-                    return true;
-                }
-                // Pointee qualifiers matter (not top-level)
+                // 没有「`void *` 与任意对象指针兼容」这种捷径：C11 6.2.7 里 `void *` 只与
+                // `void *` 兼容（上面实测 gcc=0）。pointee 的限定符要紧（非顶层）。
                 if pa.quals != pb.quals {
                     return false;
                 }
@@ -21901,6 +22771,11 @@ self.fold_array_dim(e)
                 }
             },
             (Type::Array(ea, sa), Type::Array(eb, sb)) => {
+                // 元素的限定符也算（实测 `int[4]` vs `const int[4]` gcc=0）：限定符在数组
+                // 这里不是「顶层」，它管的是元素类型。
+                if ea.quals != eb.quals {
+                    return false;
+                }
                 if !Self::types_compatible(&ea.base, &eb.base) {
                     return false;
                 }
@@ -21940,17 +22815,18 @@ pub fn strip_float_suffix<'a>(s: &'a str) -> Option<(&'a str, Type)> {
         ("f16", 0),
         ("f32", 0),
         ("f64", 1),
-        ("f128", 2),
+        ("f128", 3),
         ("f32x", 1),
         ("f64x", 2),
-        ("f128x", 2),
+        ("f128x", 3),
     ];
     for (suf, code) in SUFS {
         if n >= suf.len() && s[n - suf.len()..].eq_ignore_ascii_case(suf) {
             let ty = match code {
                 0 => Type::Float,
                 1 => Type::Double,
-                _ => Type::LongDouble,
+                2 => Type::LongDouble,
+                _ => Type::Float128,
             };
             return Some((&s[..n - suf.len()], ty));
         }
@@ -21960,6 +22836,10 @@ pub fn strip_float_suffix<'a>(s: &'a str) -> Option<(&'a str, Type)> {
     }
     if s.ends_with('l') || s.ends_with('L') {
         return Some((&s[..n - 1], Type::LongDouble));
+    }
+    // GCC 扩展 binary128 字面量后缀 q/Q (如 `1.0q`、`0x1.0p112q`)。
+    if s.ends_with('q') || s.ends_with('Q') {
+        return Some((&s[..n - 1], Type::Float128));
     }
     None
 }
@@ -22094,11 +22974,17 @@ mod tests {
             ("1.5f16", Type::Float),
             ("1.5f32", Type::Float),
             ("1.5f64", Type::Double),
-            ("1.5f128", Type::LongDouble),
+            // `_Float128` / `_Float128x` 是 binary128（113 位尾数），不是 x87
+            // 80-bit 扩展精度 ⇒ 后缀必须与关键字 `_Float128` 的类型一致
+            // （parser.rs 的类型映射同样是 Type::Float128）。
+            ("1.5f128", Type::Float128),
             ("1.5f32x", Type::Double),
             ("1.5f64x", Type::LongDouble),
-            ("1.5f128x", Type::LongDouble),
+            ("1.5f128x", Type::Float128),
             ("1.5L", Type::LongDouble),
+            // GCC 扩展 binary128 字面量后缀 q/Q
+            ("1.5q", Type::Float128),
+            ("1.5Q", Type::Float128),
         ];
         for (input, want) in cases {
             let (rest, ty) = strip_float_suffix(input).expect(input);
@@ -22110,7 +22996,6 @@ mod tests {
         // 无后缀返回 None (调用方据此回落为 double)
         assert!(strip_float_suffix("1.5").is_none());
     }
-
 
     #[test]
     fn wide_str_escape() {
@@ -45563,4 +46448,34 @@ fn d1034_roster_seats_and_retired_proxies() {
     assert!(seat_lines.iter().all(|l| !l.contains("Diagnostic") && !l.contains("diags.push")),
         "本户只改判据，不发句子 ⇒ {seat_lines:?}");
 }
+
+    /// 形参的 `quals` 必须真的被填上。
+    ///
+    /// 为什么单独钉这一条：六个 `Param { ... }` 构造点曾经全部硬写
+    /// `quals: QualifierFlags::NONE`，于是四个消费者（`opt.rs::func_refs_volatile`、
+    /// `ast_gvn.rs` 的 volatile 门、`loop_opt.rs`、`ssa/build.rs` 的 `param_quals`）
+    /// 读的是一个**恒空**字段 —— 判据存在但永不成立，比没有判据更难发现。
+    /// 口径与局部变量一致：属于指针本身的才算（`*` 之后的 `decl_quals`），
+    /// 属于所指对象的走 `Type::Ptr(QualType{quals})` 那条道。
+    #[test]
+    fn param_quals_records_the_pointer_distinction() {
+        let src = "void f(volatile int n, volatile int *p, int *volatile q, volatile int a[]) {}\n";
+        let (prog, diags) = super::parse(src.as_bytes(), "t.c");
+        assert!(diags.is_empty(), "不该有诊断: {:?}", diags);
+        let fd = prog
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                crate::ast::Decl::Func(f) => Some(f),
+                _ => None,
+            })
+            .expect("函数声明");
+        let got: Vec<bool> = fd.params.iter().map(|p| p.quals.is_volatile()).collect();
+        assert_eq!(
+            got,
+            vec![true, false, true, false],
+            "n=对象 volatile ⇒ 算；*p=所指 volatile ⇒ 不算；*volatile q=指针 volatile ⇒ 算；\
+             a[] 退化成指针 ⇒ 不算"
+        );
+    }
 }

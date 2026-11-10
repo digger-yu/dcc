@@ -47,6 +47,15 @@ impl Codegen {
                 continue; // 已被外层 call 序列存下，值在槽里、不需要再存
             }
             self.store_stack(reg, off);
+            // 从这一条存出起到 `restore_ext_homes` 的装载为止，真值在槽里而不是在号里。
+            // 不记下这段区间，`-g` 下的 `DW_AT_location` 就会在每次调用期间说一个被 callee
+            // 破坏的寄存器（方案 §4.4 要 loclist 的那个理由）。
+            self.debug_loc_windows.push((
+                name.clone(),
+                self.pos(),
+                0,
+                crate::location::Location::Stack(off),
+            ));
             self.home_overrides
                 .insert(name, crate::location::Location::Stack(off));
             opened += 1;
@@ -75,6 +84,17 @@ impl Codegen {
                 continue;
             }
             self.load_stack(reg, off);
+            // 把上面那条窗口的终点合在本条装载之后：装载执行完，号里又是真值。
+            // `store_stack` 那侧只能拿 0 占位（那时还不知道终点），这里按变量名合上。
+            let window_end = self.pos();
+            if let Some(w) = self
+                .debug_loc_windows
+                .iter_mut()
+                .rev()
+                .find(|(n, _, e, _)| *n == name && *e == 0)
+            {
+                w.2 = window_end;
+            }
             self.home_overrides.remove(&name);
             done += 1;
         }
@@ -347,7 +367,20 @@ impl Codegen {
         // frame_bytes 补上同样的偏移, sub 后 rsp 恢复 16 对齐。
         let misalign = self.stack_shift.rem_euclid(16) as usize;
         let frame_bytes = ((raw_bytes + frame_align - 1) & !(frame_align - 1)) + misalign;
-        // r10 只作对齐前 rsp 的瞬时搬运, r11 存放对齐 mask。
+        // 本次调用的出参区在参数求值期间是**活着的**: 那段时间 rsp 已经下推了
+        // frame_bytes, 若不对内层调用交代, 内层会按陈旧的 stack_shift 再补偿
+        // 一次 (oserror-1.4.1: 外层 unixLogError 的实参里又调 sqlite3CantopenError,
+        // 内层 sub 多补 8 → call 处 rsp ≡ 8 → libtcl 的 movaps 崩)。
+        // 静态路径的 sub/add 由 `emit_insn` 记账, 这里只需记住恢复点;
+        // 动态对齐路径 (`and rsp, mask` + `mov rsp, r10`) rsp 的临时值无法
+        // 静态表示, 一律在结尾按恢复点写回。
+        let shift_before = self.stack_shift;
+        // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
+        // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
+        // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
+        // r10 保存对齐前 rsp, r11 存放对齐 mask.
+        // `dynamic_align` 已在本函数 355 行定义（`raw_bytes` 也读它），这里不再
+        // 重复声明；下面 `if dynamic_align` 与结尾 1354 用的是同一枚。
         if dynamic_align {
             self.emit_insn(&Insn::mov_rm_reg(
                 crate::codegen::shared::asm_operand::Width::B64,
@@ -390,7 +423,7 @@ impl Codegen {
             None
         };
 
-        let mut staged: Vec<(ArgLoc, usize, bool)> = Vec::new();
+        let mut staged: Vec<(ArgLoc, usize, bool, bool)> = Vec::new();
         let mut stack_staged: Vec<(usize, usize, usize)> = Vec::new();
         for (arg_idx, (arg, arg_locs)) in args.iter().zip(locs.iter()).enumerate() {
             // __builtin_va_arg_pack: 第一阶段已分配好 GP/XMM/Stack 槽位。
@@ -416,7 +449,7 @@ impl Codegen {
                             let src_off = self.variadic_reg_save_offset + src_idx as i64 * 8;
                             self.load_stack(0, src_off); // rax = saved gp
                             self.store_rsp_qword(0, stage);
-                            staged.push((loc, stage, false));
+                            staged.push((loc, stage, false, false));
                             stage += 8;
                             src_idx += 1;
                         },
@@ -442,11 +475,10 @@ impl Codegen {
                         break;
                     }
                     loc_iter.next();
-                    let src_off =
-                        self.variadic_reg_save_offset + 48 + src_fp_idx as i64 * 16;
+                    let src_off = self.variadic_reg_save_offset + 48 + src_fp_idx as i64 * 16;
                     self.load_xmm128_stack(0, src_off);
                     self.emit_xmm_store_rsp(0xF2, 0, stage);
-                    staged.push((loc, stage, false));
+                    staged.push((loc, stage, false, false));
                     stage += 8;
                     src_fp_idx += 1;
                 }
@@ -615,7 +647,7 @@ impl Codegen {
                         },
                         _ => {
                             self.store_rsp_qword(1, stage);
-                            staged.push((*loc, stage, false));
+                            staged.push((*loc, stage, false, false));
                             stage += 8;
                         },
                     }
@@ -788,7 +820,7 @@ impl Codegen {
                             },
                             _ => {
                                 self.emit_xmm_store_rsp(pfx, 0, stage);
-                                staged.push((*loc, stage, false));
+                                staged.push((*loc, stage, false, false));
                                 stage += 8;
                             },
                         }
@@ -855,7 +887,7 @@ impl Codegen {
                             _ => {
                                 // 暂存到 staging area 以便后续传参
                                 self.store_rsp_qword(11, stage);
-                                staged.push((*loc, stage, false));
+                                staged.push((*loc, stage, false, false));
                                 stage += 8;
                             },
                         }
@@ -887,21 +919,22 @@ impl Codegen {
                     // struct in rax:rdx): gen_expr leaves value in
                     // rax (and rdx for >8 bytes).
                     self.gen_expr(arg, Self::EVAL_BASE);
-                    // __int128 参数: 若 RHS 非 __int128, rdx 未设置, 需扩展
+                    // __int128 参数: 若 RHS 非 __int128, rdx 未设置, 需扩展.
+                    // 扩展方向只取决于**源类型**有无符号: 有符号源必须符号扩展
+                    // (否则 -1/0x8000... 这类负值截成高 64 位 0, pr78546-1),
+                    // 无符号源才零扩展。与目标 UInt128/Int128 无关。
                     if matches!(effective_ty, Type::Int128 | Type::UInt128)
                         && !matches!(arg.ty(), Type::Int128 | Type::UInt128)
                     {
-                        if matches!(effective_ty, Type::UInt128)
-                            || matches!(
-                                arg.ty(),
-                                Type::Bool
-                                    | Type::UChar
-                                    | Type::UShort
-                                    | Type::UInt
-                                    | Type::ULong
-                                    | Type::ULongLong
-                            )
-                        {
+                        if matches!(
+                            arg.ty(),
+                            Type::Bool
+                                | Type::UChar
+                                | Type::UShort
+                                | Type::UInt
+                                | Type::ULong
+                                | Type::ULongLong
+                        ) {
                             // P11: xor rdx, rdx via typed opcode.
                             {
                                 let insn = Insn::new(
@@ -960,7 +993,7 @@ impl Codegen {
                             ArgLoc::Stack(off) => self.store_rsp_qword(store_reg, off),
                             _ => {
                                 self.store_rsp_qword(store_reg, stage);
-                                staged.push((*loc, stage, false));
+                                staged.push((*loc, stage, false, false));
                                 stage += 8;
                             },
                         }
@@ -993,6 +1026,25 @@ impl Codegen {
                     self.emit_x87_fstp_st0();
                 }
                 continue;
+            } else if matches!(effective_ty, Type::Float128) {
+                // binary128 实参：占**一个** xmm 的 16 字节（`[Sse, SseUp]`）。
+                // 走栈时按 16 字节对齐并整块搬运，不走逐 8 字节的 movsd。
+                self.gen_expr(arg, Self::EVAL_BASE);
+                let arg_ty = arg.ty();
+                if !matches!(arg_ty, Type::Float128) {
+                    self.emit_to_float128(&arg_ty);
+                }
+                match arg_locs[0] {
+                    ArgLoc::Stack(off) => {
+                        // 16 字节整块写到 outgoing 栈区
+                        self.emit_xmm_store_rsp(0x00, 0, off);
+                    },
+                    loc => {
+                        self.emit_xmm_store_rsp(0x00, 0, stage);
+                        staged.push((loc, stage, false, true));
+                        stage += 16;
+                    },
+                }
             } else if matches!(effective_ty, Type::Float | Type::Double) {
                 self.gen_expr(arg, Self::EVAL_BASE);
                 // 隐式整数→浮点转换: 实参是整数但形参是浮点类型
@@ -1052,7 +1104,7 @@ impl Codegen {
                     ArgLoc::Stack(off) => self.emit_xmm_store_rsp(pfx, 0, off),
                     loc => {
                         self.emit_xmm_store_rsp(pfx, 0, stage);
-                        staged.push((loc, stage, is_float));
+                        staged.push((loc, stage, is_float, false));
                         stage += 8;
                     },
                 }
@@ -1060,17 +1112,16 @@ impl Codegen {
                 // SysV：16 字节整数占两个 GP 槽（低 rax / 高 rdx）
                 self.gen_expr(arg, Self::EVAL_BASE);
                 if !matches!(arg.ty(), Type::Int128 | Type::UInt128) {
-                    if matches!(effective_ty, Type::UInt128)
-                        || matches!(
-                            arg.ty(),
-                            Type::Bool
-                                | Type::UChar
-                                | Type::UShort
-                                | Type::UInt
-                                | Type::ULong
-                                | Type::ULongLong
-                        )
-                    {
+                    // 扩展方向只取决于源类型有无符号 (见上: 有符号源符号扩展).
+                    if matches!(
+                        arg.ty(),
+                        Type::Bool
+                            | Type::UChar
+                            | Type::UShort
+                            | Type::UInt
+                            | Type::ULong
+                            | Type::ULongLong
+                    ) {
                         // P11: xor rdx, rdx via typed opcode.
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1116,7 +1167,7 @@ impl Codegen {
                         ArgLoc::Stack(off) => self.store_rsp_qword(reg, off),
                         loc => {
                             self.store_rsp_qword(reg, stage);
-                            staged.push((loc, stage, false));
+                            staged.push((loc, stage, false, false));
                             stage += 8;
                         },
                     }
@@ -1139,7 +1190,9 @@ impl Codegen {
                 }
                 // D332 [conv.bool]: 形参是 bool 时交付的必须是 0/1, 不是「低字节里
                 // 的任意值」。判据与声明/返回/赋值共用 `convert_implicit_value_in_reg`
-                // (内部再问 `emit_truth_flags_in` 那一份)。
+                // (内部再问 `emit_truth_flags_in` 那一份)。上游的 `emit_normalize_bool`
+                // 只按当前 GP 寄存器归一，接不住浮点/复数实参（值不在 GP 里）；
+                // 这里传的 `sc_arg_ty` 已是 `complex_to_scalar_take_real` 之后的内型。
                 if matches!(&effective_ty, Type::Bool) {
                     self.convert_implicit_value_in_reg(0, &effective_ty, &sc_arg_ty);
                 }
@@ -1151,7 +1204,7 @@ impl Codegen {
                     ArgLoc::Stack(off) => self.store_rsp_qword(0, off),
                     loc => {
                         self.store_rsp_qword(0, stage);
-                        staged.push((loc, stage, false));
+                        staged.push((loc, stage, false, false));
                         stage += 8;
                     },
                 }
@@ -1173,20 +1226,27 @@ impl Codegen {
         // 用 while 循环以便在合并时跳过下一个 entry (手动递增 i)
         let mut i = 0;
         while i < staged.len() {
-            let (loc, slot, is_float) = staged[i];
+            let (loc, slot, is_float, wide128) = staged[i];
             match loc {
                 ArgLoc::Gp(reg) => {
                     self.load_rsp_qword(reg, slot);
                     i += 1;
                 },
                 ArgLoc::Xmm(reg) => {
+                    // binary128: 整个 16 字节都在同一个 xmm 里, 不能用
+                    // movss/movsd 搬运 (会清零/丢弃高半)。一次 movups 读回。
+                    if wide128 {
+                        self.emit_xmm_load_rsp(0x00, reg, slot);
+                        i += 1;
+                        continue;
+                    }
                     // 检查下一个 staged 是否也是同一个 xmm 寄存器 (SseUp 延续,
                     // 如 16 字节 vector 参数). 如果是, 合并为一条 movups 加载
                     // 避免 movsd 清零高 8 字节导致数据丢失 (pr105613).
                     // 注意: _Complex double 有两个独立 SSE (xmm0, xmm1),
                     // 不会误合并因为寄存器编号不同.
                     if i + 1 < staged.len() {
-                        let (next_loc, next_slot, _) = staged[i + 1];
+                        let (next_loc, next_slot, _, _) = staged[i + 1];
                         match next_loc {
                             ArgLoc::Xmm(nr) if nr == reg && next_slot == slot + 8 => {
                                 // 合并: movups xmm_reg, [rsp+slot]
@@ -1224,8 +1284,22 @@ impl Codegen {
             }
         }
         // SysV uses AL to communicate the number of vector registers to a
-        // variadic callee. Setting it for all calls is benign.
-        self.emit_insn(&Insn::raw_with_gas(&[0xB0, fp as u8], &format!("mov ${}, %al", fp as u8)));
+        // variadic callee. Setting it for all calls is benign —— but not free:
+        // `luaV_execute` 里有 250 条 `mov $0, %al`，每一条两字节，全部在分派热路径上。
+        //
+        // 能省的条件必须是「被调方**确实不是**变参」：`variadic_funcs` 里有明确 `false`
+        // 条目（看过原型且非变参）才省；查不到（外部符号、间接调用、K&R 无原型）
+        // 一律照旧发 —— 那侧的 callee 可能真的在读 `%al`，少发一条就是静默错值。
+        let callee_known_not_variadic = direct
+            .and_then(|name| self.variadic_funcs.get(name))
+            .copied()
+            == Some(false);
+        if fp != 0 || !callee_known_not_variadic {
+            self.emit_insn(&Insn::raw_with_gas(
+                &[0xB0, fp as u8],
+                &format!("mov ${}, %al", fp as u8),
+            ));
+        }
         if let Some(name) = direct {
             // 解析嵌套函数引用 (沿作用域链上溯: 支持从后代嵌套函数
             // 内直接调用兄弟/祖先定义的嵌套函数)
@@ -1249,7 +1323,11 @@ impl Codegen {
         } else {
             self.load_rsp_qword(11, callee_scratch.unwrap());
             if self.target.indirect_branch_thunk_extern {
-                self.call_label("__x86_indirect_call_thunk_r11");
+                // 内核的蹦床符号是 `__x86_indirect_thunk_<reg>`（`arch/x86/lib/retpoline.S`
+                // 的 `THUNK reg`，按 `asm/GEN-for-each-reg.h` 排进
+                // `__x86_indirect_thunk_array`）。带 `_call_` 的那一族只在
+                // `CONFIG_MITIGATION_CALL_DEPTH_TRACKING=y` 时才存在，不能拿它当默认形。
+                self.call_label("__x86_indirect_thunk_r11");
             } else {
                 // call *%r11 (typed): FF /2 reg=r11 (reg=2, /2)
                 self.emit_insn(&Insn::new(
@@ -1276,6 +1354,9 @@ impl Codegen {
         } else {
             self.emit_add_rsp(frame_bytes as i64);
         }
+        // 出参区已整体退掉: 无论走哪条路径, 都回到下推之前那个偏移。
+        // (静态路径的 add 已让计数回零, 此处写回是幂等的; 动态路径必须靠它。)
+        self.stack_shift = shift_before;
     }
 
     /// 「缓冲地址已在 rcx」的聚合按值实参装载: 逐 8 字节块从 `[rcx + chunk*8]`
@@ -1284,7 +1365,7 @@ impl Codegen {
     fn stage_agg_chunks_from_mem(
         &mut self,
         arg_locs: &[ArgLoc],
-        staged: &mut Vec<(ArgLoc, usize, bool)>,
+        staged: &mut Vec<(ArgLoc, usize, bool, bool)>,
         stage: &mut usize,
     ) {
         for (chunk, loc) in arg_locs.iter().enumerate() {
@@ -1301,7 +1382,7 @@ impl Codegen {
                 ArgLoc::Stack(off) => self.store_rsp_qword(0, off),
                 _ => {
                     self.store_rsp_qword(0, *stage);
-                    staged.push((*loc, *stage, false));
+                    staged.push((*loc, *stage, false, false));
                     *stage += 8;
                 },
             }
@@ -1322,6 +1403,7 @@ mod tests {
             vendor: "unknown".into(),
             os: crate::cli::Os::Linux,
             abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
         }))
     }
 
@@ -1359,6 +1441,11 @@ mod tests {
         assert_eq!(c.persist_ext_homes(), 0, "外层已存下时不得再存一遍");
         assert_eq!(c.code.len(), at, "重复 persist 不该发指令");
 
+        // 真实用法里 persist 与 restore 之间必有一条 `call`，而 `emit` 的裸字节出口
+        // 会重置窥孔窗口；本用例只测通道，先显式重置，否则发射层窥孔规则 3
+        // （写槽后立刻读同一槽 ⇒ 读可省，且值确在同一个号里）会把取回那条删掉。
+        c.peep_last = None;
+        c.block_state.reset();
         c.restore_ext_homes(1);
         assert_eq!(
             c.home_for("v"),

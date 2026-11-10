@@ -457,7 +457,7 @@ fn push_inst_stmt(inst: &Inst, bb_name: &str, cx: &mut RebuildCtx<'_>, out: &mut
         if let Some(Some(_)) = subst.get(&ssa_name) {
             return;
         }
-        let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(&d.ty));
+        let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
         let assign = Expr::Assign {
             op: crate::ast::BinOp::Add,
             l: Box::new(Expr::Ident {
@@ -602,7 +602,11 @@ fn rebuild_eh_blocks(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<Blo
             // 落地垫区内的 `Unreachable` = 正常永远走不到 (如 `_Unwind_Resume`
             // 后的填充); 不发任何跳转, 自然落入下一段。
             // `SwitchTable` 不出现在落地垫区 (分派只按 selector 比较)。
-            Terminator::Unreachable | Terminator::SwitchTable { .. } => {},
+            // `Dispatch` 同样不会到重建：含 computed goto 的函数在
+            // `opt::run_ssa_passes` 里走 analysis-only 路径（只取分配决策，体不重建）。
+            Terminator::Unreachable
+            | Terminator::SwitchTable { .. }
+            | Terminator::Dispatch { .. } => {},
         }
         out.push(BlockItem::Stmt(Stmt::Label {
             name: crate::ast::Ident {
@@ -1149,6 +1153,13 @@ fn rebuild_bb(
             }
         },
         Terminator::Unreachable => {},
+        // 构造上到不了这里：`Dispatch` 只由 `goto *expr` 产生，而含 computed goto 的
+        // 函数在 `opt::run_ssa_passes` 里走 analysis-only 路径（只取分配决策，体不重建）。
+        // 不发语句而不是 `unreachable!()`：万一闸门以后被放开，产物会明显地落空（顺着
+        // 下一条语句继续），而 debug 构建里的断言会立即指出真因。
+        Terminator::Dispatch { .. } => {
+            debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
+        },
         Terminator::SwitchTable {
             idx,
             values,
@@ -1730,6 +1741,11 @@ fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockIte
                 emit_phi_copies(func, subst, cx.env, &name, t, &mut items);
                 items.push(BlockItem::Stmt(mk_goto(t)));
             },
+            // `Dispatch` 只由 `goto *expr` 产生；含 computed goto 的函数在
+            // analysis-only 闸门处就绕过了 SSA→AST 重建，这里到不了。
+            Terminator::Dispatch { .. } => {
+                debug_assert!(false, "Dispatch 不应进入 SSA→AST 重建（analysis-only 闸门失效）");
+            },
             Terminator::Branch { cond, t, f } => {
                 let cond_e = resolve_operand(cond, cx.env, subst, func);
                 let mut then_items = Vec::new();
@@ -1981,6 +1997,7 @@ fn can_reach_block(start: &str, target: &str, func: &Function) -> bool {
             Terminator::SwitchTable {
                 targets, default, ..
             } => targets.iter().any(|s| push(s)) || push(default),
+            Terminator::Dispatch { targets } => targets.iter().any(|s| push(s)),
             Terminator::Ret { .. } | Terminator::Unreachable => false,
         };
         if hit {
@@ -2170,6 +2187,13 @@ fn side_only_exits(
                     }
                 }
             },
+            Terminator::Dispatch { targets } => {
+                for s in targets {
+                    if seen.insert(s.clone()) {
+                        stack.push(s.clone());
+                    }
+                }
+            },
             Terminator::Ret { .. } | Terminator::Unreachable => {},
         }
     }
@@ -2195,7 +2219,7 @@ fn emit_rebuild_inst(
         if let Some(Some(_)) = subst.get(&ssa_name) {
             return;
         }
-        let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(&d.ty));
+        let rhs = inst_to_expr_resolved(&inst.kind, subst, &inst.span, func, Some(d));
         let assign = Expr::Assign {
             op: crate::ast::BinOp::Add,
             l: Box::new(Expr::Ident {

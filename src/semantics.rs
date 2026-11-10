@@ -40,6 +40,12 @@ pub struct StorageInfo {
     pub stack_offset: Option<i64>,
     /// 是否为 TLS (线程局部存储) 对象。
     pub is_tls: bool,
+    /// 该名字当下的家（后端分配器或用户 `register asm` 登记）。`None` 表示后端
+    /// 没有为它登记家，按栈槽处理。语义层不解释 `Location` 的内容，只用它回答
+    /// 一个事实：**值还在不在 `stack_offset` 那张帧槽里**。非栈家（物理寄存器 /
+    /// spill 槽）必须让描述符记住「按名字经家的单一读入口取值」，不能在偏移上
+    /// 直接 load —— 否则同一个变量出现了两个家（写寄存器、读栈槽）。
+    pub home: Option<crate::location::Location>,
 }
 
 /// 存储类别。
@@ -119,6 +125,12 @@ pub enum AddressBase {
     /// `StackFrame { offset: 0 }` 占位描述符, 后端把它当成真帧基址物化,
     /// 于是静默读到栈底垃圾。
     ComputedAddr { expr: Box<Expr> },
+    /// 局部标量/指针的名字有**非栈家**（物理寄存器或 spill 槽）：值不在
+    /// `stack_offset` 那张槽里，后端必须按名字走 `home_for` 的单一读入口。
+    /// 旧实现无条件给 `StackSlotLoad`，于是绑了寄存器的指针（如 Lua 的
+    /// `base`/`pc`）在下标/箭头基址处仍读栈槽，读到从未写入的垃圾 —— 这正是
+    /// 指针绑定在 364 语料上炸出十个 SEGV 的根因（见 v2 验证报告 §6.5）。
+    HomeLoad { name: String },
     /// 语义层无法给出基址 (既不是 lvalue 也不是指针 rvalue)。后端遇到它
     /// 必须整体退回自己的旧路径, 不允许用占位地址静默发指令。
     Unknown,
@@ -272,13 +284,42 @@ pub fn compute_lvalue_address<R: ObjectResolver>(
     lvalue_address(resolver, expr)
 }
 
+/// 下标基座是否是「描述符已经落在指针**值**上」还是「落在指针槽地址上」。
+///
+/// 需要补一次 LOAD 的只有 `Index` / `Deref`：
+/// - `X[i]` 的描述符恒是第 i 个元素的**地址**（哪怕基座自己已经是
+///   PointerValue —— 那层下标是在「已 load 出的指针值」上叠加的）；
+/// - `*p` 的描述符是 ExprAddr，即对象地址本身。
+///
+/// 不在此列（描述符就是值，再补 LOAD 会多数一次解引用）：
+/// - `Member`（arrow 与 dot 两臂都对指针字段包了 PointerValue，见下方
+///   `lvalue_address`）—— dot 臂以前不包、只靠本函数的补偿，现在两侧
+///   同时生效就会多 load 一次（SQLite `sqlite3Autoext.aExt[nExt] = xInit`
+///   被发成 `**(…)` 写空指针，启动即段错误）；
+/// - `Ident` 指针：StackSlotLoad/GlobalSymbolLoad/HomeLoad 求值即加载；
+/// - Call / String 等 rvalue 指针：ComputedAddr，其值即地址。
+///
+/// `Cast` 透明穿透 —— `((char*)foo[0])[0]` 的基座就是 `Cast(Index)`，而
+/// Cast arm 原样返回内层描述符（槽地址）。Cast 递归时要求内层操作数
+/// 也是指针类型：`((char(*)[4])a[0])[0]` 这种「槽里存的是数组对象」的形状
+/// 穿后不是指针，其值即地址，再补 LOAD 会把数组内容当指针解引用。
+fn is_memory_ptr_lvalue_base(e: &Expr) -> bool {
+    match e {
+        Expr::Index { .. } | Expr::Deref { .. } => true,
+        Expr::Cast { e, .. } => {
+            matches!(e.ty(), Type::Ptr(_)) && is_memory_ptr_lvalue_base(e.as_ref())
+        },
+        _ => false,
+    }
+}
+
 /// `compute_lvalue_address` 的递归实现: 只携带真正参与地址计算的参数。
 fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescriptor {
     match expr {
         Expr::Ident { name, ty, .. } => {
             let id = resolver.resolve_identity(&name.name);
             let storage = resolver.resolve_storage(&id, &name.name);
-            address_from_storage(storage, ty)
+            address_from_storage(storage, ty, &name.name)
         },
 
         Expr::Index {
@@ -287,19 +328,61 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
             ty: elem_ty,
             ..
         } => {
-            // [expr.sub]/1 把 `E1[E2]` 定义为 `*((E1)+(E2))`: 下标要的是 E1 的
-            // **值** (prvalue 指针), 而 `lvalue_address` 给的是「E1 这个 lvalue 的
-            // 地址」—— 两者只在基数自己就是值时重合。旧实现拿**语法类别白名单**
-            // 猜这件事, 并且拿「描述符基臂是不是 `PointerValue`」当已经补过加载的
-            // 标记 —— 后者在 `Index` 套 `Index` 这一族上必然误判: `gpp[0]` 的结果
-            // 描述符确实带 `PointerValue` 臂, 但那一句说的是「元素 `gpp[0]` 所在的
-            // 地址」(已叠过内层下标), 外层再下标仍要加载一次。守卫于是把这次必需
-            // 的加载吞掉, `gpp[0][i]` (写法上就是 §0.3 D80 的 `deref_add_index`,
-            // C++ native 还会把基数重建为 `Index{Deref{AddrOf{gp}}}`) 把「存放指针
-            // 的那个地址」直接当指针值做偏移 —— 读是静默错值, 写是越界写。
-            // 统一走 `value_address` (与 `Expr::Deref` 同一真源), 判据见
-            // [`needs_load_for_value`]。
-            let base_addr = value_address(resolver, arr);
+            // Index 臂按上游成套装法：`is_memory_ptr_lvalue_base` 既服务本臂，也服务
+            // 下面 `Expr::Member` arrow 臂（非冲突区）的 `needs_ptr_load`，两处必须同
+            // 口径；否则 Member 臂会多/少一次解引用。本仓的 `value_address` /
+            // `needs_load_for_value` 仍服务于 `Expr::Deref` 臂，那条真源不在这里丢。
+            // 数组/向量对象下标: 基址就是对象地址。
+            // 指针下标分两种:
+            // - arr 是 Ident Ptr (如 p[0], ep->rx_ring[i]): lvalue_address 已
+            //   StackSlotLoad 出指针值本身, 直接加下标即可, 无需补 LOAD。
+            // - arr 是 Member (arrow 或 dot, 如 s.p[i] / row->cells[i]): 两个
+            //   member arm 都对指针字段包了 PointerValue, 描述符就是指针值,
+            //   同样无需补 LOAD。
+            // - arr 是 Index (嵌套下标, 如 argv[n][0], 其中 argv: char**): 内层
+            //   Index 返回的是「&argv[n]」(指针槽地址), 不是 argv[n] 这个 char*
+            //   值; 需 LOAD 一次 8 字节才能拿到内层字符串地址.
+            let base_addr = lvalue_address(resolver, arr);
+            // 是否需要补一次 LOAD 才能拿到指针值? 判据单一入口见
+            // [`is_memory_ptr_lvalue_base`]。
+            // 适用场景:
+            //   - arr 是 Index (嵌套下标, 如 argv[n][0]) —— 内层 Index
+            //     给出「&argv[n]」(指针槽地址), 需再 load 8 字节取 char*.
+            //   - arr 是 Deref (如 (*f())[i], 其中 f(): T**) —— lvalue_address
+            //     给出的是「&(*f())」(即 f() 返回的 T* 指针所在槽的地址),
+            //     需再 load 8 字节取出真正的 T* 才能做下标算术.
+            //     glibc isspace 宏展开为 (*__ctype_b_loc())[c], 正属此形状.
+            //   - arr 是 Cast (如 ((char*)foo[0])[0]) —— Cast arm 透明穿透到
+            //     内层, 描述符仍是「指针槽地址」; 漏判时下标基址被当成槽地址
+            //     本身, 少一次解引用 (921019-1.c 段错误/abort 的根因).
+            // 不适用:
+            //   - arr 是 Ident Ptr (p[i]) —— StackSlotLoad 已 load 出指针值
+            //   - arr 是 Member Ptr (s.p[i] / row->cells[i]) —— member 臂已包
+            //     PointerValue, 在这里再补一次就是多一次解引用
+            //   - arr 是 String / Call / 其他 rvalue 指针 —— 其值本身就是地址,
+            //     套上 PointerValue 会多 load 一次 (把字符串首 8 字节当指针,
+            //     导致 L"..."[i] 解引用垃圾地址 segfault).
+            //
+            // 这里**不能**再加「基址已是 PointerValue 就跳过」的守卫: PointerValue
+            // 只有配合 Constant 偏移时才表示「已 load 出的指针值」; 一旦本描述符
+            // 还带运行时下标 (`p->pp[i]` / `s.pp[i]`), 它表示的是**第 i 个指针槽的
+            // 地址**, 下一层 [j] 必须先 load 那个槽。旧守卫把这层区分吞掉, 于是
+            // `volatile u32 **ap; ap[i][j]` 被物化成 `*(u32*)(ap + i*8 + j*4)` ——
+            // 少一次解引用, 读到的是指针数组自己的字节 (SQLite walFramePgno 返回
+            // 指针高低半当页号, walfault-10 九例「wrong # of entries in index」根因)。
+            let needs_pointer_load =
+                matches!(arr.ty(), Type::Ptr(_)) && is_memory_ptr_lvalue_base(arr.as_ref());
+            let base_addr = if needs_pointer_load {
+                AddressDescriptor {
+                    base: AddressBase::PointerValue {
+                        sub: Box::new(base_addr),
+                    },
+                    offset: ByteOffset::Constant(0),
+                    element_info: element_info_from_type(elem_ty),
+                }
+            } else {
+                base_addr
+            };
             let idx_offset = compute_index_offset(idx, elem_ty);
             combine_address(base_addr, idx_offset, elem_ty)
         },
@@ -335,13 +418,26 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
                 // 数组衰减后的指针值)。再包一层 PointerValue 会把对象首 8 字节
                 // 错当指针解引用 —— 20010409-1 的 `d->a[d->b]` (d: `B d[1]`)
                 // 因此多 load 一次, 拿到 `a` (NULL) 而非 `&a`, 段错误。
+                // 指针下标的描述符 (`t[i]`, t: T**) 物化出来是**第 i 个指针槽的
+                // 地址**而不是指针值 —— 与 StackFrame / GlobalSymbolAddr / ExprAddr
+                // 同属「槽地址」一类, 必须再 load 一次。旧判据只看描述符基址种类,
+                // 而 `t[i]` 的基址在此已是 StackSlotLoad / PointerValue (值已加载),
+                // 下标偏移叠在值上后恰好又是槽地址, 于是被误判为「已是值」:
+                // `t[i]->sym[j]` 被发成 `t + i*8 + off(sym) + j` (少一次解引用),
+                // 而 `t[i]->len` (字段偏移 0) 恰好掩盖了它 —— 内核 scripts/kallsyms
+                // 的 insert_real_symbols_in_table 因此在 O2 内联后读栈垃圾, 生成的
+                // kallsyms_token_table 含控制字符, 汇编期 unterminated string。
+                // 判据复用 Index 臂的单一入口 [`is_memory_ptr_lvalue_base`]:
+                // Member (指针字段) 的描述符已是**值**, 不能进这一支, 否则
+                // `a->b->c` 会被多数一次解引用。
                 let needs_ptr_load = matches!(base_expr_ty(base), Type::Ptr(_))
-                    && matches!(
-                        ptr_addr.base,
-                        AddressBase::StackFrame { .. }
-                            | AddressBase::GlobalSymbolAddr { .. }
-                            | AddressBase::ExprAddr { .. }
-                    );
+                    && (is_memory_ptr_lvalue_base(base.as_ref())
+                        || matches!(
+                            ptr_addr.base,
+                            AddressBase::StackFrame { .. }
+                                | AddressBase::GlobalSymbolAddr { .. }
+                                | AddressBase::ExprAddr { .. }
+                        ));
                 let ptr_addr = if needs_ptr_load {
                     let element_info = ptr_addr.element_info.clone();
                     AddressDescriptor {
@@ -503,10 +599,16 @@ pub fn compute_index_offset(idx: &Expr, elem_ty: &Type) -> ByteOffset {
 
     let stride = element_stride(elem_ty);
 
-    // 尝试编译期求值索引
-    if let Ok(val) = crate::const_eval::eval(idx) {
-        let byte_off = (val as i64).wrapping_mul(stride as i64);
-        return ByteOffset::Constant(byte_off);
+    // 尝试编译期求值索引：**只收结构上无副作用的形态**（与优化器
+    // `const_eval_through_comma` 同一道闸）。`const_eval` 对赋值表达式走宽松
+    // 口径（返回右值、把 store 留给运行期），而这里的结果会把整个下标表达式
+    // **替换成常量**：`g[(s.n = 4) + 1]` 的赋值因此永远不执行（dcc -O0/-O1
+    // 实测整条 store 消失，gcc 不变；报告 §5.47 的第二个缺陷）。
+    if !discarded_value_needs_code(idx) || dropping_value_is_safe(idx) {
+        if let Ok(val) = crate::const_eval::eval(idx) {
+            let byte_off = (val as i64).wrapping_mul(stride as i64);
+            return ByteOffset::Constant(byte_off);
+        }
     }
 
     ByteOffset::Runtime {
@@ -523,58 +625,74 @@ pub fn compute_index_offset(idx: &Expr, elem_ty: &Type) -> ByteOffset {
 // ============================================================================
 
 /// 根据存储信息确定基址 (Layer 1 -> Layer 2 的桥梁)。
-fn address_from_storage(storage: StorageInfo, ty: &Type) -> AddressDescriptor {
-    let base = match (&storage.class, ty) {
-        // VLA / VM 聚合: 帧里的那个槽是**元数据槽**，它的内容才是动态数据区
-        // 基址（`gen_vla_alloc` 发 `mov %rsp,[off]`）。它与下面「槽位即对象
-        // 地址」的普通栈上聚合形状相反：这里走 StackFrame 会 `lea` 出描述符本身，
-        // 于是 a[i] 的读写全部落回固定帧区，先踩掉自己的 stride/size 槽。
-        // 后端侧同类判断见 mem/access.rs::emit_ident_base_addr 与 lvalue.rs：
-        // 判据取两份的并 —— `obj_type` 是解析器给出的身份，`ty.has_vla()` 直接
-        // 描述类型（它能兼顾 `int a[2][n]` 这种外层常量、内层运行时的形状，
-        // `storage_type_from_ast` 对它们只报 Array）。
-        (StorageClass::Stack, _)
-            if matches!(storage.obj_type, StorageType::Vla { .. }) || ty.has_vla() =>
-        {
-            AddressBase::StackSlotLoad {
+fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressDescriptor {
+    // 非栈家优先：描述符只记录「按名字取」，坐标的翻译留给后端 `home_for`。
+    // 聚合/数组/向量不在分配器的可绑类型里（`ssa::regalloc::bindable_ty`），
+    // 它们即便出现非栈家也仍是内存对象，按原分类走。
+    let non_stack_home = storage
+        .home
+        .is_some_and(|l| !matches!(l, crate::location::Location::Stack(_)));
+    let home_is_object_address = matches!(
+        ty,
+        Type::Array(_, _) | Type::Vector(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
+    );
+    let base = if non_stack_home && !home_is_object_address {
+        AddressBase::HomeLoad {
+            name: name.to_string(),
+        }
+    } else {
+        match (&storage.class, ty) {
+            // VLA / VM 聚合: 帧里的那个槽是**元数据槽**，它的内容才是动态数据区
+            // 基址（`gen_vla_alloc` 发 `mov %rsp,[off]`）。它与下面「槽位即对象
+            // 地址」的普通栈上聚合形状相反：这里走 StackFrame 会 `lea` 出描述符本身，
+            // 于是 a[i] 的读写全部落回固定帧区，先踩掉自己的 stride/size 槽。
+            // 后端侧同类判断见 mem/access.rs::emit_ident_base_addr 与 lvalue.rs：
+            // 判据取两份的并 —— `obj_type` 是解析器给出的身份，`ty.has_vla()` 直接
+            // 描述类型（它能兼顾 `int a[2][n]` 这种外层常量、内层运行时的形状，
+            // `storage_type_from_ast` 对它们只报 Array）。
+            (StorageClass::Stack, _)
+                if matches!(storage.obj_type, StorageType::Vla { .. }) || ty.has_vla() =>
+            {
+                AddressBase::StackSlotLoad {
+                    offset: storage.stack_offset.unwrap_or(0),
+                }
+            },
+            // 栈上数组/向量/结构体/联合体: 槽位即对象地址, 取地址 (LEA FP+offset)。
+            // 聚合是 lvalue, 标识符的值约定为其栈槽地址 (见 x86_64 gen_lvalue_addr
+            // 的 Ident 分支)。若误走 StackSlotLoad 会把槽内数据当指针解引用
+            // (如 s.v[0] 对含向量字段的结构体参数访问时段错误)。
+            (StorageClass::Stack, Type::Array(_, _))
+            | (StorageClass::Stack, Type::Vector(_, _))
+            | (StorageClass::Stack, Type::Struct(_, _, _, _))
+            | (StorageClass::Stack, Type::Union(_, _, _, _)) => AddressBase::StackFrame {
                 offset: storage.stack_offset.unwrap_or(0),
-            }
-        },
-        // 栈上数组/向量/结构体/联合体: 槽位即对象地址, 取地址 (LEA FP+offset)。
-        // 聚合是 lvalue, 标识符的值约定为其栈槽地址 (见 x86_64 gen_lvalue_addr
-        // 的 Ident 分支)。若误走 StackSlotLoad 会把槽内数据当指针解引用
-        // (如 s.v[0] 对含向量字段的结构体参数访问时段错误)。
-        (StorageClass::Stack, Type::Array(_, _))
-        | (StorageClass::Stack, Type::Vector(_, _))
-        | (StorageClass::Stack, Type::Struct(_, _, _, _))
-        | (StorageClass::Stack, Type::Union(_, _, _, _)) => AddressBase::StackFrame {
-            offset: storage.stack_offset.unwrap_or(0),
-        },
-        // 栈上标量/指针: 需要加载值 (LOAD [FP+offset])
-        (StorageClass::Stack, _) => AddressBase::StackSlotLoad {
-            offset: storage.stack_offset.unwrap_or(0),
-        },
-        // 全局数组/聚合: 取符号地址 (RIP-relative LEA)
-        (StorageClass::GlobalData, Type::Array(_, _))
-        | (StorageClass::GlobalData, Type::Vector(_, _))
-        | (StorageClass::GlobalData, Type::Struct(_, _, _, _))
-        | (StorageClass::GlobalData, Type::Union(_, _, _, _))
-        | (StorageClass::GlobalTLS, Type::Array(_, _))
-        | (StorageClass::GlobalTLS, Type::Vector(_, _))
-        | (StorageClass::GlobalTLS, Type::Struct(_, _, _, _))
-        | (StorageClass::GlobalTLS, Type::Union(_, _, _, _)) => AddressBase::GlobalSymbolAddr {
-            symbol_key: storage.symbol_key.unwrap_or_default(),
-        },
-        // 全局标量/指针: 加载符号值
-        (StorageClass::GlobalData, _) | (StorageClass::GlobalTLS, _) => {
-            AddressBase::GlobalSymbolLoad {
+            },
+            // 栈上标量/指针: 需要加载值 (LOAD [FP+offset])
+            (StorageClass::Stack, _) => AddressBase::StackSlotLoad {
+                offset: storage.stack_offset.unwrap_or(0),
+            },
+            // 全局数组/聚合: 取符号地址 (RIP-relative LEA)
+            (StorageClass::GlobalData, Type::Array(_, _))
+            | (StorageClass::GlobalData, Type::Vector(_, _))
+            | (StorageClass::GlobalData, Type::Struct(_, _, _, _))
+            | (StorageClass::GlobalData, Type::Union(_, _, _, _))
+            | (StorageClass::GlobalTLS, Type::Array(_, _))
+            | (StorageClass::GlobalTLS, Type::Vector(_, _))
+            | (StorageClass::GlobalTLS, Type::Struct(_, _, _, _))
+            | (StorageClass::GlobalTLS, Type::Union(_, _, _, _)) => AddressBase::GlobalSymbolAddr {
                 symbol_key: storage.symbol_key.unwrap_or_default(),
-            }
-        },
-        // Upvar: 从父帧加载
-        (StorageClass::Upvar, _) => AddressBase::UpvarLoad {
-            offset: storage.stack_offset.unwrap_or(0),
-        },
+            },
+            // 全局标量/指针: 加载符号值
+            (StorageClass::GlobalData, _) | (StorageClass::GlobalTLS, _) => {
+                AddressBase::GlobalSymbolLoad {
+                    symbol_key: storage.symbol_key.unwrap_or_default(),
+                }
+            },
+            // Upvar: 从父帧加载
+            (StorageClass::Upvar, _) => AddressBase::UpvarLoad {
+                offset: storage.stack_offset.unwrap_or(0),
+            },
+        }
     };
 
     AddressDescriptor {
@@ -907,9 +1025,14 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
 /// 判据只写一份，两侧都从这里取。
 pub fn expr_has_side_effects(e: &Expr) -> bool {
     match e {
-        Expr::Unary { op, e: inner, .. } => {
-            matches!(op, ast::UnOp::Neg) // PreDecr/PostDecr/PreIncr/PostIncr 是独立变体
-                || expr_has_side_effects(inner)
+        Expr::Unary { op, e: inner, ty, .. } => {
+            // 整数/指针取负不写内存、不调用、不触发异常，重复求值无害；只有浮点
+            // （可能带 sNaN 的 fenv 异常）才保持「有副作用」。这一条以前对所有类型
+            // 都判真，代价是内核 `BUILD_BUG_ON_ZERO(e)` 的 `-!!(e)` 让**整条实参**
+            // 被当成有副作用，`__always_inline` 因此拒展开（实测 `field_multiplier`
+            // 留在 `__bad_mask` 引用上，见 kernel 构建 §5.0q）。
+            (matches!(op, ast::UnOp::Neg) && matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128 | Type::Complex(_) | Type::Imaginary(_)))
+                || expr_has_side_effects(inner) // PreDecr/PostDecr/PreIncr/PostIncr 是独立变体
         },
         Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
             expr_has_side_effects(l) || expr_has_side_effects(r)
@@ -932,6 +1055,154 @@ pub fn expr_has_side_effects(e: &Expr) -> bool {
                 || expr_has_side_effects(then_)
                 || expr_has_side_effects(else_)
         },
+        _ => false,
+    }
+}
+
+/// 「值被丢弃」的语境下，这条表达式是否还有必须发出来的代码。
+///
+/// 为什么不能拿 [`expr_has_side_effects`] 顶替：那个谓词回答的是「重复求值是否有害」，
+/// 默认臂 `_ => false` 是**白名单式的不敏感** —— `StmtExpr`、`AsmExpr`、`VaArg` 都落到
+/// 默认臂被判成「无副作用」，而那三类里完全可能藏着 call。用它当「整条不发」的依据，
+/// 就是静默删代码。本谓词方向相反：**只有结构上确定碰不到世界的形状才返回 false**，
+/// 认不认识的一律 true（宁可多发，不可少发）。
+///
+/// 这条判据要解决的现场（内核全树未定义引用之一）：
+/// `include/linux/compiler-context-analysis.h:242` 的 `token_context_lock(RCU, ...)`
+/// 在关掉上下文分析时展开成 `extern const struct __ctx_lock_RCU *RCU;` —— 注释原话是
+/// 「not backed by a real data structure (linker error if accidentally referenced)」，
+/// 它**只当类型令牌用、永远没有定义**。而 `include/linux/rcupdate.h:456` 的
+/// `lockdep_assert_in_rcu_read_lock()` 展开成 `do { (void)(RCU); } while (0)`：
+/// gcc 对丢弃值的纯读一个字节都不发，dcc 以前发 `mov RCU(%rip),%rax`，于是产物里凭空
+/// 多一条 `R_X86_64_PC32 RCU` 重定位 + `UND RCU`，最终链接报
+/// `undefined reference to 'RCU'`（实测 `io_uring/tw.o`）。
+pub fn discarded_value_needs_code(e: &Expr) -> bool {
+    // volatile 限定类型的读本身就是可观察效果（C11 6.7.3p6），必须留着。
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return true;
+    }
+    match e {
+        // 字面量：连求值都不算。
+        Expr::Int { .. }
+        | Expr::Char { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. } => false,
+        // 对象/函数的地址与值：纯读，丢弃后不留痕迹。`RCU` 就是这一支。
+        Expr::Ident { .. } | Expr::LabelAddr { .. } => false,
+        // `sizeof(T)`/`_Alignof(T)`/`offsetof` 无下标形：不求值。
+        Expr::SizeofTy { .. } | Expr::AlignofTy { .. } => false,
+        // `sizeof(expr)`/`_Alignof(expr)`：C 里操作数**不被求值**，只有它的类型是 VLA 时
+        // 才真的去算维度（C11 6.7.6.3p9，副作用计入）。旧规则里这两形直接归「可删」，
+        // 这里保持同样的覆盖面，但多一道 `has_vla()` 的拦网（拿不准就留）。
+        Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => e.ty().has_vla(),
+        Expr::Offsetof { indices, .. } => {
+            indices.iter().any(|i| discarded_value_needs_code(i))
+        },
+        Expr::Cast { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Unary { e, .. }
+        | Expr::Deref { e, .. } => discarded_value_needs_code(e),
+        Expr::Member { expr, .. } => discarded_value_needs_code(expr),
+        Expr::Index { arr, idx, .. } => {
+            discarded_value_needs_code(arr) || discarded_value_needs_code(idx)
+        },
+        Expr::Binop { op, l, r, .. } => {
+            // 整数除/模会 #DE 陷入，算不出来「不发」改变了运行期可见的行为 ⇒ 留着。
+            matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
+                || discarded_value_needs_code(l)
+                || discarded_value_needs_code(r)
+        },
+
+        Expr::Comma { l, r, .. } => discarded_value_needs_code(l) || discarded_value_needs_code(r),
+        // 赋值/自增自减/调用/汇编/语句表达式/可变参数读取/复合字面量：一律留。
+        // `VaArg` 每次求值都推进游标；`AsmExpr` 就算不 volatile 也不允许编译器删；
+        // `StmtExpr`/`CompoundLit`/`InitList` 里面能塞任何语句，拆开看不划算。
+        //
+        // 这一格曾试过两条放宽（本轮删掉，别再拿实测当理由）：「`&&`/`||`/`?:` 左侧能折成
+        // 常量时只问会被求值的那一侧」与「`StmtExpr` 的 `eval` 算得出整数就不留码」。
+        // 逐条单独摘除后重跑靶件与 18 个真对象：两者**都不承重** —— 因为条件已折成常量时，
+        // 留在树里的那句 `(void)cond` 会被后续的 `fold_expr` 再拆一层，`0 && 调用` 自己就
+        // 塌成 `0`；这一族的真承重格在 `const_eval::interp_block_item`（内联实体化的纯读
+        // 拷贝把整块 `({...})` 钉成非常量）。判据不是「听起来更对」，是拆了会红的用例。
+        _ => true,
+    }
+}
+
+/// 「整条不求值也安全」—— 拿到常量结果后要**顶替**原表达式的地方用的闸门
+/// （`emit/stmt.rs` 的 `If` 常量条件折叠）。
+///
+/// 为什么不能用 [`discarded_value_needs_code`] 直接顶：那个谓词问的是「丢弃值还需不需要
+/// 发码」，对 `Call` 一律保守地答「需要」（它认不认识都当有副作用）—— 而这里必须
+/// 放行**编译期折叠型内建调用**（`__builtin_strcmp("<", "<")`），否则
+/// `if (__builtin_strcmp(rel, "<") < 0)` 这类死臂再也折不掉（实测
+/// `vruntime_cmp` 夹具在 -O0 留下 `undefined reference to trap_vruntime_cmp`）。
+///
+/// 另一边必须拦住的现场：`const_eval::eval_full` 对 `Expr::Assign` 走「返回右值」的
+/// 宽松口径（见 const_eval.rs 那条分支），值语境里那不是常量 —— `if ((v = 7) != 0)`
+/// 会被算成常量真，store 与比较一起消失（实测 `v` 停在初值 -1，gcc 为 7）。
+///
+/// 所以本函数是「同构重写、只在 Call/StmtExpr 两支上分歧」：
+///   * `Call`：只放行「名字是 `__builtin_constant_p`」或「`const_eval` 能算出常量」的直接
+///     调用（能算出常量 ⇒ 它就是折叠表里的纯内建），且实参各自也要过同一道闸；
+///   * `StmtExpr`：一律不放行（体里能塞任何语句，拆开看不划算）。
+pub fn dropping_value_is_safe(e: &Expr) -> bool {
+    // volatile 限定类型的读本身就是可观察效果（C11 6.7.3p6）。
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return false;
+    }
+    match e {
+        Expr::Int { .. }
+        | Expr::Char { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Ident { .. }
+        | Expr::LabelAddr { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. } => true,
+        // `sizeof(expr)` 的操作数不被求值，只有 VLA 维度会真的去算。
+        Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => !e.ty().has_vla(),
+        Expr::Offsetof { indices, .. } => indices.iter().all(|i| dropping_value_is_safe(i)),
+        Expr::Cast { e, .. }
+        | Expr::Real { e, .. }
+        | Expr::Imag { e, .. }
+        | Expr::AddrOf { e, .. }
+        | Expr::Unary { e, .. }
+        | Expr::Deref { e, .. }
+        | Expr::Member { expr: e, .. } => dropping_value_is_safe(e),
+        Expr::Index { arr, idx, .. } => {
+            dropping_value_is_safe(arr) && dropping_value_is_safe(idx)
+        },
+        // 整数除/模会 #DE 陷入：求值本身就是可观察行为。
+        Expr::Binop { op, l, r, .. } => {
+            !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
+                && dropping_value_is_safe(l)
+                && dropping_value_is_safe(r)
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            dropping_value_is_safe(cond)
+                && dropping_value_is_safe(then_)
+                && dropping_value_is_safe(else_)
+        },
+        Expr::Comma { l, r, .. } => dropping_value_is_safe(l) && dropping_value_is_safe(r),
+        Expr::Call { callee, args, .. } => {
+            let Expr::Ident { name, .. } = &**callee else {
+                return false;
+            };
+            // `__builtin_constant_p` 的参数按定义**不求值**，恒放行。
+            if name.name == "__builtin_constant_p" {
+                return true;
+            }
+            crate::const_eval::eval(e).is_ok() && args.iter().all(dropping_value_is_safe)
+        },
+        // 赋值/自增自减/汇编/语句表达式/可变参数读取/复合字面量：一律不放行。
         _ => false,
     }
 }
@@ -4161,6 +4432,7 @@ mod tests {
                 symbol_key: Some(name.into()),
                 stack_offset: None,
                 is_tls: false,
+                home: None,
             }
         }
         fn is_local_name(&self, _name: &str) -> bool {

@@ -12612,6 +12612,7 @@ fn build_func_decl(
             span: dummy_span(),
             quals: ast::QualifierFlags::NONE,
             vla_dim: None,
+            home: None,
         });
     }
 
@@ -13055,6 +13056,8 @@ fn static_bool_truth(
                 crate::ast::FloatConst::F64(f) => f != 0.0,
                 // 80 位自己判零: 超出 double 范围的非零值 (`1e-400L`) 不该被降级成 0。
                 crate::ast::FloatConst::LongDouble(x) => !crate::float80::is_zero(&x),
+                // `_Float128` 是 16 字节位模式：全零才是 +0/-0。
+                crate::ast::FloatConst::Float128(x) => x.iter().any(|&b| b != 0),
             };
             Some(nonzero as i128)
         },
@@ -13245,6 +13248,11 @@ fn cpp_static_initializer(
                 ast::FloatConst::F64(v) => ast::FloatConst::F64(-v),
                 ast::FloatConst::LongDouble(b) => {
                     ast::FloatConst::LongDouble(crate::float80::negate(b))
+                },
+                ast::FloatConst::Float128(mut bits) => {
+                    // 小端内存镜像：符号位在 bits[15] 的最高位。
+                    bits[15] ^= 0x80;
+                    ast::FloatConst::Float128(bits)
                 },
             };
             Some(ast::Expr::Float {
@@ -13649,6 +13657,7 @@ fn build_extern_func_decl(name: &str, symbols: &[CxxSymbol]) -> ast::Decl {
             span: dummy_span(),
             quals: ast::QualifierFlags::NONE,
             vla_dim: None,
+            home: None,
         })
         .collect();
     let func_decl = ast::FuncDecl {
