@@ -1,4 +1,4 @@
-error[E1010]: member access requires a struct or union
-  --> <file>:3:11
+error[E1140]: request for member ‘a’ in something not a structure or union
+  --> <file>:3:12
    3 |    (void)x.a;
-     |           ^
+     |            ^

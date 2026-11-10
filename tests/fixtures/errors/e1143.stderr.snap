@@ -1,0 +1,4 @@
+error[E1143]: requested alignment is not an integer constant
+  --> <file>:1:1
+   1 |int k = 2; _Alignas(k) int v;
+     | ^

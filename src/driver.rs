@@ -537,16 +537,11 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     }
 
     // 解析
+    // 🔴 `D805`：这道闸从前把 `Gnu99`/`Gnu11`（以及后面的 GNU 档）也算进来 ⇒ 「GNU 档一律放过」，
+    // 实测 gcc 15.3.0 只在 **C89/GNU89** 那一档放过隐式函数声明且一句不交，`gnu99`/`gnu11`/`gnu17`/`gnu23`/裸档
+    // 全部 `error: implicit declaration of function …`、`rc=1` 不落产物（`.work_tmp/st_d805/{ruler.py,g89.log}` 八组读数）。
     let allow_implicit_function_decl = cfg.permissive
-        || matches!(
-            cfg.std,
-            crate::cli::StdMode::C89
-                | crate::cli::StdMode::Gnu89
-                | crate::cli::StdMode::Gnu99
-                | crate::cli::StdMode::Gnu11
-                | crate::cli::StdMode::Gnu17
-                | crate::cli::StdMode::Gnu23
-        );
+        || matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89);
     // GNU 模式允许隐式 int 返回类型 (C89 遗留特性, GCC 始终保留)
     let allow_implicit_int = cfg.permissive
         || matches!(
@@ -568,6 +563,8 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             warn_int_truncation: cfg.warn_int_truncation,
             warn_int_conversion: cfg.warn_int_conversion,
             is_c23: matches!(cfg.std, crate::cli::StdMode::C23 | crate::cli::StdMode::Gnu23),
+            // 🔴 `D864`：C99 才有的写法（`for` 的 init 声明）只在 `-std` 上分岔，`permissive` 不参与。
+            c89_mode: matches!(cfg.std, crate::cli::StdMode::C89 | crate::cli::StdMode::Gnu89),
             allow_implicit_function_decl,
             allow_implicit_int,
             warn_implicit_decl: cfg.warn_implicit_decl,
@@ -585,6 +582,10 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
                     | crate::cli::Arch::RiscV64
                     | crate::cli::Arch::Mips64
             ),
+            // 🔴 `D980`：说明符的目标支持表要问目标本身。
+            arch: cfg.target.arch,
+            // 🔴 `D919`：函数返回那一格的顶层 qual 按 `-std` 折，档位线在 C99 与 C11 之间。
+            ret_qual_fold: cfg.std.ret_qual_fold(),
         },
     );
     parse_profile.parse_time_ns = parse_start.elapsed().as_nanos() as u64;
@@ -601,11 +602,11 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // 但无错误时需立即输出, 否则 warning-only 场景会丢失
     let has_errors = diags.iter().any(|d| matches!(d.sev, Severity::Error));
     if !has_errors {
-        for d in &diags {
-            if matches!(d.sev, Severity::Warning) {
-                d.print_with(&dcfg);
-            }
-        }
+        // 🔴 `D863` 第二枚补丁：这一臂先前**只印 Warning** ⇒ 跟在 warning 后面的伴句（`note:`）整批丢失，
+        // 「主句发了才发伴句」那一格在软档只兑现了一半（实测宿主 `gnu89` 档 `R1`/`R5`/`R16`/`R24` 都是
+        // warning + `note: declared here` 两句）。改交同一枚 `print_all`：此处已无 Error ⇒ 印的就是
+        // warning + note，并连带 🟢 `D758` 的去重与 50 枚警告上限，不留第二份印法。
+        crate::diagnostics::print_all(&diags, &dcfg);
     }
     if has_errors {
         return Err(diags);
@@ -1910,10 +1911,8 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
         return Ok(());
     }
 
-    // -fsyntax-only: 只跑 parser, 不生成代码
-    if cfg.syntax_only {
-        return Ok(());
-    }
+    // -fsyntax-only 不再停在 parser 之后：D322 的实测失效面正是「只跑 parser」
+    // 使所有语义诊断都变成恒绿。保留完整 lowering，只在产物发射前短路。
 
     // Feature detection verbose output (用于诊断)
     let features = crate::cpp::native::detect_features(&decls);
@@ -2015,6 +2014,13 @@ fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagn
 
     if cfg.verbose {
         eprintln!("dcc: using C++ native backend path");
+    }
+
+    // D322: native lowering 已完成 parser + sema + IR 分析。`-fsyntax-only`
+    // 在此后只跳过目标文件/汇编/BMF 产出；不得在产物已写出后再返回。
+    if cfg.syntax_only {
+        log_cpp_path_summary(cfg, stats);
+        return Ok(());
     }
 
     let emitted = {
@@ -2301,6 +2307,23 @@ fn io_diag(what: &str, detail: &str) -> Vec<Diagnostic> {
     )]
 }
 
+/// C++ native 后端的 IR 校验口径。
+///
+/// native 后端「直接走 C 主流水线」，因此连 C 的表达式类型规则也一并跑到它头上 —— 除了
+/// 下标那条：它为链接期地址初值**合成** `&base[N]` 形态的 `Expr::Index`，而那个 base 的
+/// `ty` 记的是**元素类型**（`cpp::native::static_addr_from_base`），按 C11 6.5.2.1/1
+/// 会被读成「标量做下标」。实测：C++ 里 `int garr[4]; int *qmid = garr + 2;` 单独一枚
+/// 全局初值就发 `E1003`，而源里没有任何下标表达式。判据的定义与理由见
+/// `ir::ValidateOptions::c_subscript_typing`；那份地址材料的类型口径理顺之后，
+/// 这里应当改回 `default()`。
+const CPP_NATIVE_VALIDATE_OPTS: ir::ValidateOptions = ir::ValidateOptions {
+    c_subscript_typing: false,
+    // 🔴 `D851` 的同一位口径：C++ native 给外部符号与合成调用建的 callee 不是 `Function` 类型
+    // （libc、`__cxa_guard_*`、协程/生成器那一族），按 C 规则会全被问成「非可调用对象」。
+    // 判据的定义与理由见 `ir::ValidateOptions::c_call_typing`。
+    c_call_typing: false,
+};
+
 /// C++ 原生后端: 把 ast::Program 直接走 C 主流水线 (ir::lower → 优化 →
 /// codegen::emit → 写输出). 完整复用 run() 中的 target 构造、优化、
 /// codegen、输出写入、bootstrap compare、增量编译更新等逻辑, 使 C++ 与 C 的
@@ -2324,7 +2347,7 @@ fn emit_native_program(
     for w in &ir_warnings {
         w.print_with(&dcfg);
     }
-    ir::validate(&module).map_err(|d| {
+    ir::validate_with(&module, CPP_NATIVE_VALIDATE_OPTS).map_err(|d| {
         let mut d = d;
         remap_diags(&mut d, &line_map);
         d
@@ -2369,7 +2392,7 @@ fn emit_native_program(
             remap_diags(&mut d, &line_map);
             d
         })?;
-        ir::validate(&module).map_err(|d| {
+        ir::validate_with(&module, CPP_NATIVE_VALIDATE_OPTS).map_err(|d| {
             let mut d = d;
             remap_diags(&mut d, &line_map);
             d

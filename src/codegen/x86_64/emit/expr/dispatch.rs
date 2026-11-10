@@ -184,35 +184,19 @@ impl Codegen {
                     let l_false = self.fresh_label();
                     let l_end = self.fresh_label();
                     self.gen_expr_decay(l, dst);
-                    // P1-4: int128 操作数的高 64 位在 rdx, 与 dst(low) 或合并后
-                    // 再 test, 否则高 1 低 0 的 __int128 会被误判为 0.
+                    // D332: 真值判定归 `emit_truth_flags_in` —— 这里过去自己抄了一份
+                    // 「int128 看两半 + test dst,dst」, 而标量浮点被这份判据当成 GP
+                    // 寄存器里的值 (浮点的交付约定是 xmm0 / st(0)), 于是 `vd && x`
+                    // 恒真、`!vd` 恒假。与 if/while/?: 共用同一张表之后, 这里只剩
+                    // 「取标志」。GAS_REG64 仍被下面的结果生成 (movzbq) 用着。
                     use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                     use crate::codegen::x86_64::emit::gas::REG8 as GAS_REG8;
-                    if matches!(l.ty(), Type::Int128 | Type::UInt128) {
-                        // or dst64, rdx (REX.W 09 /r, r/m=dst reg field=rdx(2))
-                        let or_gas = format!("or %rdx, {}", GAS_REG64[(dst & 15) as usize]);
-                        self.emit_insn(
-                            &Insn::alu_rm_reg_reg(AluOp::Or, Width::B64, dst, 2).with_gas(or_gas),
-                        );
-                    }
-                    // test dst64, dst64 (REX.W 85 /r, reflexive ModRM)
-                    let test_gas = format!("test {0}, {0}", GAS_REG64[(dst & 15) as usize]);
-                    self.emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst).with_gas(test_gas));
+                    self.emit_truth_flags_in(&l.ty(), dst);
                     match op {
                         BinOp::AndAnd => {
                             self.jmp_rel32(&l_false, JumpKind::Je);
                             self.gen_expr_decay(r, dst);
-                            if matches!(r.ty(), Type::Int128 | Type::UInt128) {
-                                let or_gas = format!("or %rdx, {}", GAS_REG64[(dst & 15) as usize]);
-                                self.emit_insn(
-                                    &Insn::alu_rm_reg_reg(AluOp::Or, Width::B64, dst, 2)
-                                        .with_gas(or_gas),
-                                );
-                            }
-                            let test_gas = format!("test {0}, {0}", GAS_REG64[(dst & 15) as usize]);
-                            self.emit_insn(
-                                &Insn::test_rm_reg(Width::B64, dst, dst).with_gas(test_gas),
-                            );
+                            self.emit_truth_flags_in(&r.ty(), dst);
                             // setne dst_low: 结果写入 dst 的低 8 位, 而非固定 al.
                             // `0F 95 /r` 的目的在 **r/m** ⇒ dst>=8 需要 REX.B.
                             let setne_gas = format!("setne {}", GAS_REG8[(dst & 15) as usize]);
@@ -235,17 +219,7 @@ impl Codegen {
                         BinOp::OrOr => {
                             self.jmp_rel32(&l_false, JumpKind::Jne);
                             self.gen_expr_decay(r, dst);
-                            if matches!(r.ty(), Type::Int128 | Type::UInt128) {
-                                let or_gas = format!("or %rdx, {}", GAS_REG64[(dst & 15) as usize]);
-                                self.emit_insn(
-                                    &Insn::alu_rm_reg_reg(AluOp::Or, Width::B64, dst, 2)
-                                        .with_gas(or_gas),
-                                );
-                            }
-                            let test_gas = format!("test {0}, {0}", GAS_REG64[(dst & 15) as usize]);
-                            self.emit_insn(
-                                &Insn::test_rm_reg(Width::B64, dst, dst).with_gas(test_gas),
-                            );
+                            self.emit_truth_flags_in(&r.ty(), dst);
                             let setne_gas = format!("setne {}", GAS_REG8[(dst & 15) as usize]);
                             self.emit_insn(&Insn::setcc_reg(CondCode::Ne, dst).with_gas(setne_gas));
                             let movzb_gas = format!(
@@ -448,43 +422,54 @@ impl Codegen {
                 // 取号器 `RegBank::pick_rhs_stage` 读的就是占用事实；无人握着时仍返首位 `1`，
                 // 所以今天的产物逐字节不变（三档哈希是裁判）。`dst == 1` 那条 push/pop 特殊路
                 // 原样保留（那是已有形状，不顺手改）。
-                let stage = if dst == 1 {
+                //
+                // D319：候选表全被握着时，这里原来只有 `alloc_temp()` 一条兜底，而它从
+                // callee-saved 池发出去的号**从不归还**（下面只 `free_callee_saved(callee_reg)`）
+                // —— 每漏一次池就少一格，池爬到 `00001111` 之后连 `alloc_temp` 也返 `None`，
+                // 于是这条路只剩一条硬错误：`-O2` 编 libiberty `md5.c`/`sha1.c` 全死在
+                // `E1135`（实测同一函数 732 次取号，池从 `00000011` 单调爬到 `00001111` 再没下来）。
+                //
+                // 真正的退路不需要任何**新的**号，因为此刻左操作数已经停好车了：
+                //   * 停在 callee-saved 寄存器里 → `dst` 那份就是死副本，直接拿它当右操作数
+                //     （`dead-dst`）；
+                //   * 停在帧槽里（池被嵌套的左操作数占满，这才是真压力），或 `dst` 正好是
+                //     除法族**钉死**的那两个号之一（`rax` = 被除数、`rdx` = idiv 的符号扩展
+                //     高半）→ 右操作数先落 `dst`，再用 `push/pop` 借 `%rcx` 把两个操作数
+                //     分开装（`borrow-rcx`）。窗口里没有 `call`（`binop` 不发调用），所以
+                //     无论 `%rcx` 当时握着什么都完整还原。
+                // 后一条排除不是理论问题：`dst == 0` 时 `mov_imm(stage, elem_size)` 会把
+                // 已经站在 rax 里的字节差当成除数覆盖掉，`idiv` 于是算 `x / x` —— 实测
+                // `&arr[i+9] - &arr[i+1]` 从 8 变成 1（本站夹具的第一版就是这么抓到的）。
+                // 两条退路都落在「取号器返 None」这一支，发射期从此不再向池发号 ——
+                // 「谁发的号谁还」这条责任整个消失了，而不是靠记得写 `free` 维持。
+                let mut rhs_in_rcx = false;
+                let mut stage = if dst == 1 {
                     1
                 } else {
-                    let rhs_names = crate::codegen::x86_64::abi::regbank::rhs_stage_candidates();
-                    match self
-                        .reg_bank
-                        .pick_rhs_stage(dst)
-                        .or_else(|| self.reg_bank.alloc_temp())
-                    {
+                    match self.reg_bank.pick_rhs_stage(dst) {
                         Some(n) => n,
                         None => {
-                            // 候选表与临时号池全满：不得退到一个正握着家的号上。
-                            // 诊断里点名「谁握着这些号」：不写就只能靠猜，而本仓已经因为
-                            // 猜错过两次（§11.45/§11.46）。
-                            let holders: Vec<String> = rhs_names
-                                .iter()
-                                .map(|&c| {
-                                    format!(
-                                        "{c}(alloc={},pinned={})",
-                                        self.reg_bank.is_allocated(c),
-                                        self.reg_bank.is_pinned(c)
-                                    )
-                                })
-                                .collect();
-                            self.report_internal_bug(
-                                "E1135",
-                                format!(
-                                    "右操作数暂存取不到空闲号（dst={dst}）：候选表与临时号池全被握着；占用情况 {}",
-                                    holders.join(" ")
-                                ),
-                                "扩 RHS 候选集，或让有硬用途的号不进候选表；不得静默拿有主的号",
-                            );
-                            1
+                            rhs_in_rcx = callee_reg.is_none() || dst == 0 || dst == 2;
+                            if std::env::var_os("DCC_STAGE_PROBE").is_some() {
+                                eprintln!(
+                                    "STAGE-FALLBACK dst={} callee_reg={:?} -> {}",
+                                    dst,
+                                    callee_reg,
+                                    if rhs_in_rcx { "borrow-rcx" } else { "dead-dst" }
+                                );
+                            }
+                            dst
                         },
                     }
                 };
                 self.gen_expr_decay(r, stage);
+                if rhs_in_rcx {
+                    // 右操作数在 dst、左操作数在帧槽: 借 rcx 分开放, 之后每一条分支都
+                    // 按「右操作数在 rcx」发射, 与既有寄存器路同形 (移位计数本来就要求 cl)。
+                    self.push(1);
+                    self.mov(1, dst);
+                    stage = 1;
+                }
                 self.expr_depth -= 1;
                 // 对整数操作数乘以指针所指类型大小 (跳过 char* 和 ptr-ptr)
                 if scale > 1 {
@@ -547,6 +532,11 @@ impl Codegen {
                     if dst != 0 {
                         self.mov(dst, 0); // dst = 商
                     }
+                }
+                // 归还借来的 %rcx：窗口里只有取数、缩放、算术与 idiv，没有 call。
+                // 后面的截断/位域掩码块只碰 dst（及其自反扩展），不再需要右操作数。
+                if rhs_in_rcx {
+                    self.pop(1);
                 }
                 // C 语义: 32 位整数运算结果需截断回 32 位 (溢出 wrap),
                 // 否则 64 位寄存器高位垃圾会泄漏给后续移位/除法等运算.
@@ -826,9 +816,23 @@ impl Codegen {
                         self.gen_expr_decay(r, dst); // 数组衰减: int *p = arr
                                                      // Implicit float→int conversion when RHS is
                                                      // float but LHS is integer (e.g. `a = 0.0;`).
-                        let r_ty = r.ty();
+                        // D336: 复数右值交进标量左值 = 取**实部**，唯一出处
+                        // `complex_to_scalar_take_real`；此后下面每一条臂看到的源类型
+                        // 就是那个内型。站上之前这四条臂没有一条认得复数（既不是
+                        // 「浮点」也不是「整数」），于是 `g = vc;` 直接把复数物化序列
+                        // **最后**一条指令留在 xmm0 上的虚部存进目标（实测 2.5，gcc 给
+                        // 实部 3.7），整数目标存的则是配对地址。
+                        let r_ty = self.complex_to_scalar_take_real(dst, &r.ty(), l_ty);
+                        // D336：`bool` 左值不走 [conv.fpint] 截断。`is_integer_type` 把
+                        // `bool` 算作整型，于是这一臂会先把 0.4 截成 0，再由真值判据
+                        // 读那个 0 —— 实测 `bool b; b = 0.4;` dcc 0 / gcc 1（float /
+                        // double / long double / 局部变量四种源同错，`-O0` 与 `-O2` 同）。
+                        // 声明形 `bool b = 0.4;` 是对的，因为它直接进
+                        // `convert_implicit_value_in_reg`：拿**源类型**问「与同类型的零
+                        // 相等吗」。跳过截断，把赋值形并回那一形（见下面 reduce 的 Bool 支）。
                         if matches!(&r_ty, Type::Float | Type::Double | Type::LongDouble)
                             && Self::is_integer_type(l_ty)
+                            && !matches!(l_ty, Type::Bool)
                         {
                             self.emit_implicit_float_to_int(dst, &r_ty, l_ty);
                         }
@@ -852,6 +856,16 @@ impl Codegen {
                         {
                             self.emit_scalar_to_xmm0_if_needed(r, l_ty);
                         }
+                        // D338：目标是 x87 通道（`long double`）而上一步把值留在了
+                        // SSE/GP 里 —— 双通道交界必须换轨。这一形此前没有那条臂，
+                        // `l = dd;` / `l = vc;`（局部变量赋值）都从 `st(0)` 取到栈上
+                        // 残留（实测 `-nan`，gcc 给 3.5 / 实部）。声明初始化那一形由
+                        // `emit_scalar_to_xmm0_if_needed_ty` 里的同一条臂负责，全局
+                        // 变量那一形由 `emit_global_float_store` 负责 —— 三份判据同一条
+                        // 交界，都走 `emit_operand_to_st0` 这唯一入口。
+                        if self.float_in_st0(l_ty) && !self.float_in_st0(&r_ty) {
+                            self.emit_operand_to_st0(&r_ty, dst);
+                        }
                         // 赋值表达式的值是左值转换后的值 (C11 6.5.16p3),
                         // 而非右值原值: `ul = us = -1` 中内层 us=-1 的结果须
                         // 先截断到 unsigned short (65535) 再传播给外层, 否则
@@ -861,8 +875,10 @@ impl Codegen {
                         // 解引用 / 成员 / 单次求值复合赋值四条内存左值路径共用同一
                         // 判据，那些路径原先连归约都没有：`long v = (ui[0] =
                         // 0x100000005ULL)` 实测 gcc 5 / dcc 4294967301）。
-                        let r_ty = r.ty();
-                        self.reduce_assign_value_to_lvalue(dst, l_ty);
+                        // 第三参数是**源**类型：`bool` 左值的真值判据必须问源躺在哪条
+                        // 通道（GP / xmm0 / st(0) / 复数内存对），按左值类型再判一次读
+                        // 的是残值 —— 实测 `g_bool = vc;`（`vc = 0.0+0.0i`）dcc 1 / gcc 0。
+                        self.reduce_assign_value_to_lvalue(dst, l_ty, &r_ty);
                         if matches!(l_ty, Type::Int128 | Type::UInt128) {
                             // RHS 非 __int128 时, rdx 未设置, 需零扩展/符号扩展
                             let r_ty_for_128 = r.ty();
@@ -2660,14 +2676,14 @@ impl Codegen {
                         }
                     },
                     UnOp::Not => {
-                        // 逻辑非: !x = (x == 0) ? 1 : 0
-                        // test dst, dst (reflexive B64)
+                        // 逻辑非: !x = 「x 与同类型的零相等」。判据同样只有一份
+                        // (`emit_truth_flags_in`, D332) —— 过去这里是裸
+                        // `test dst,dst`, 对浮点读的是xmm0/st(0) 之外的残值
+                        // (实测 `!vd` 恒 0、`!d` 恒 1)。
+                        self.emit_truth_flags_in(&e.ty(), dst);
                         let test_reg =
                             crate::codegen::x86_64::abi::regnames::att_name_of_num(dst, 64)
                                 .unwrap_or_else(|| "%rax".to_string());
-                        let test_gas = format!("test {}, {}", test_reg, test_reg);
-                        let _ = self
-                            .emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst).with_gas(test_gas));
                         // sete al: 零 → 1, 非零 → 0 (0F 94 C0)
                         self.emit_insn(&Insn::setcc_reg(
                             crate::codegen::x86_64::opcode::CondCode::Eq,
@@ -3030,17 +3046,10 @@ impl Codegen {
                                     self.gen_float_store(&v.name.name, &v.ty);
                                 } else {
                                     self.gen_expr(init, Self::EVAL_BASE);
-                                    // Implicit float→int conversion when
-                                    // initializer is float but variable is
-                                    // integer (e.g. `int a = 0.0;`).
+                                    // D332: 同一判据的第三份拷贝 (见 functions.rs 那处),
+                                    // 同样换成声明初始化专用出口 (浮点→整型 + `bool` 真值归一)。
                                     let init_ty = init.ty();
-                                    if matches!(
-                                        &init_ty,
-                                        Type::Float | Type::Double | Type::LongDouble
-                                    ) && Self::is_integer_type(&v.ty)
-                                    {
-                                        self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
-                                    }
+                                    self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             }

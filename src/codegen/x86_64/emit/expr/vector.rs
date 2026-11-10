@@ -532,7 +532,8 @@ impl Codegen {
                     ));
                     let signed = matches!(
                         elem_ty,
-                        Type::SChar
+                        Type::Char
+                            | Type::SChar
                             | Type::Short
                             | Type::Int
                             | Type::Long
@@ -785,7 +786,7 @@ impl Codegen {
                     ));
                     let signed = matches!(
                         elem_ty,
-                        Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
+                        Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
                     );
                     match op {
                         BinOp::Shl => {
@@ -806,7 +807,8 @@ impl Codegen {
                     // 0 (假), 元素类型同操作数 (真值 -1 按元素宽度截断)
                     let signed = matches!(
                         elem_ty,
-                        Type::SChar
+                        Type::Char
+                            | Type::SChar
                             | Type::Short
                             | Type::Int
                             | Type::Long

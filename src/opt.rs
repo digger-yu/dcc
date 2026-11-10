@@ -1415,14 +1415,31 @@ fn cross_function_dce(module: &mut Module) {
     prog.decls = all;
 }
 
+/// 静态初始化器里出现的函数名 = 一次**真实引用**, 必须当跨函数 DCE 的根。
+///
+/// WHY 需要 `addr_of` 这一维: `D366` 的现场是 C++ 端为 `.init_array` 造的
+/// `AddrOf { e: Ident { ty: Ptr(Void) }, ty: Ptr(Void) }` (`native.rs` 里
+/// `init_fn_ty` 就是 `void (*)()` 擦过形的指针类型)。旧判据只认
+/// `Ident { ty: Type::Func(..) }`, 于是这枚地址**不进根集合**, `-O2` 的
+/// `cross_function_dce` 把合成初始化函数按「没人调用的 internal static」删掉,
+/// `.init_array` 里那条重定位照旧发出去 ⇒ 链接期
+/// `undefined reference to '__dcc_global_init_g_p'` (`-O0` 无此 pass, 所以绿)。
+/// 判据改成「**在 `AddrOf` 之下的 Ident 就是引用**」而不是「Ident 的类型长得像函数」——
+/// 取一个名字的地址, 语义上不可能是别的东西; 反过来裸 `Ident` (`int a = b;`)
+/// 仍然只按函数类型认, 免得把变量名塞进根集合。
 fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
+    collect_global_func_roots_at(expr, out, false);
+}
+
+fn collect_global_func_roots_at(expr: &Expr, out: &mut Vec<String>, addr_of: bool) {
+    use crate::ast::Type::Func;
     match expr {
         Expr::Ident { name, ty, .. } => {
-            if matches!(ty, crate::ast::Type::Func(_, _)) {
+            if addr_of || matches!(ty, Func(_, _)) {
                 out.push(name.name.clone());
             }
         },
-        Expr::AddrOf { e, .. } => collect_global_func_roots(e, out),
+        Expr::AddrOf { e, .. } => collect_global_func_roots_at(e, out, true),
         Expr::Cast { e, .. }
         | Expr::Unary { e, .. }
         | Expr::SizeofExpr { e, .. }
@@ -1434,29 +1451,29 @@ fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
         | Expr::PreDec { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
-        | Expr::VaArg { ap: e, .. } => collect_global_func_roots(e, out),
+        | Expr::VaArg { ap: e, .. } => collect_global_func_roots_at(e, out, addr_of),
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            collect_global_func_roots(l, out);
-            collect_global_func_roots(r, out);
+            collect_global_func_roots_at(l, out, addr_of);
+            collect_global_func_roots_at(r, out, addr_of);
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            collect_global_func_roots(cond, out);
-            collect_global_func_roots(then_, out);
-            collect_global_func_roots(else_, out);
+            collect_global_func_roots_at(cond, out, addr_of);
+            collect_global_func_roots_at(then_, out, addr_of);
+            collect_global_func_roots_at(else_, out, addr_of);
         },
         Expr::Index { arr, idx, .. } => {
-            collect_global_func_roots(arr, out);
-            collect_global_func_roots(idx, out);
+            collect_global_func_roots_at(arr, out, addr_of);
+            collect_global_func_roots_at(idx, out, addr_of);
         },
-        Expr::Member { expr, .. } => collect_global_func_roots(expr, out),
+        Expr::Member { expr, .. } => collect_global_func_roots_at(expr, out, addr_of),
         Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
             for init in inits {
                 match init {
-                    crate::ast::InitItem::Expr(e) => collect_global_func_roots(e, out),
+                    crate::ast::InitItem::Expr(e) => collect_global_func_roots_at(e, out, addr_of),
                     crate::ast::InitItem::Designated { value, .. } => {
-                        collect_global_func_roots(value, out)
+                        collect_global_func_roots_at(value, out, addr_of)
                     },
                 }
             }
@@ -1465,7 +1482,7 @@ fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
             outputs, inputs, ..
         } => {
             for e in outputs.iter().chain(inputs.iter()) {
-                collect_global_func_roots(e, out);
+                collect_global_func_roots_at(e, out, addr_of);
             }
         },
         _ => {},
@@ -4409,4 +4426,60 @@ mod tests {
             "O2 hot caller should inline non-static callee (profile-relaxed)"
         );
     }
+    #[test]
+    fn dce_roots_follow_addresses_in_static_initializers() {
+        // D366: `.init_array` 的那一枚 entry 是 `AddrOf { e: Ident { ty: Ptr(Void) } }`
+        // (C++ 端把初始化函数的类型擦成 `void (*)()` 再取地址)。旧判据只认
+        // `Ident { ty: Func(..) }`, 于是这条真实引用不进根集合, -O2 的跨函数 DCE 把
+        // 被引用的合成函数删掉, `.init_array` 留下悬空重定位 ⇒ 链接期
+        // `undefined reference to '__dcc_global_init_g_p'` (-O0 没有这条 pass 所以绿)。
+        let ptr_void = || Type::Ptr(Box::new(crate::ast::QualType::new(Type::Void)));
+        let ident = |name: &str, ty: Type| Expr::Ident {
+            name: Ident {
+                name: name.into(),
+                span: Span::point("t.cpp", 1, 1),
+            },
+            span: Span::point("t.cpp", 1, 1),
+            ty,
+        };
+        // 承重形: 地址之下、类型被擦成 `void (*)()` —— 必须算引用
+        let erased = Expr::AddrOf {
+            e: Box::new(ident("__dcc_global_init_g_p", ptr_void())),
+            span: Span::point("t.cpp", 1, 1),
+            ty: ptr_void(),
+        };
+        let mut roots = Vec::new();
+        collect_global_func_roots(&erased, &mut roots);
+        assert_eq!(
+            roots,
+            vec!["__dcc_global_init_g_p".to_string()],
+            "静态初始化器里 `&Ident` 必须当跨函数 DCE 的根 (D366 的现场形状)"
+        );
+        // 反向件: 裸 `Ident` 的 ty 是 `int` 时**不**进根集合, 否则把变量名当函数根
+        let mut bare = Vec::new();
+        collect_global_func_roots(&ident("some_int_global", Type::Int), &mut bare);
+        assert!(
+            bare.is_empty(),
+            "非 AddrOf 之下、类型不是函数的 Ident 不该当函数根, 实得 {bare:?}"
+        );
+        // 数组初值列表里的地址 (init_array 就是 `Array[1] = { &fn }`) 也要穿透
+        let mut in_list = Vec::new();
+        collect_global_func_roots(
+            &Expr::InitList {
+                inits: vec![crate::ast::InitItem::Expr(erased)],
+                span: Span::point("t.cpp", 1, 1),
+                ty: Type::Array(
+                    Box::new(crate::ast::QualType::new(ptr_void())),
+                    crate::ast::ArraySize::Const(1),
+                ),
+            },
+            &mut in_list,
+        );
+        assert_eq!(
+            in_list,
+            vec!["__dcc_global_init_g_p".to_string()],
+            "`InitList` 里的 `&fn` 同样必须算引用"
+        );
+    }
+
 }

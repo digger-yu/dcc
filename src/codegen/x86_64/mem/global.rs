@@ -6,6 +6,7 @@ use crate::ast::*;
 use crate::codegen::x86_64::{const_eval, Codegen, GlobalVar};
 
 use std::collections::HashMap;
+use crate::codegen::x86_64::SlotSec;
 
 /// Evaluate an lvalue expression to (base_global_name, byte_offset).
 /// Handles Ident, Index (with constant indices), Member, and Deref chains.
@@ -75,13 +76,11 @@ pub fn eval_global_lvalue_offset(
     }
 }
 
-/// Materialize a compound literal into rodata as an anonymous static object.
+/// Materialize a compound literal into writable data as an anonymous static object.
 /// Returns (anonymous_name, absolute_virtual_address) or None if not a CompoundLit.
-pub fn materialize_compound_literal(
-    cg: &mut Codegen,
-    e: &Expr,
-    use_rodata: bool,
-) -> Option<(String, u64)> {
+/// `D738`：复合字面量是**可写的静态对象**（C 的规则，gcc 实测发在 `.data`）；
+/// 这一格不许有只读臂 —— `.rodata`/`.tdata` 映像运行期都写不进去（`SIGSEGV`）。
+pub fn materialize_compound_literal(cg: &mut Codegen, e: &Expr) -> Option<(String, u64)> {
     let (ty, inits) = match e {
         Expr::CompoundLit { ty, inits, .. } => (ty.clone(), inits.clone()),
         Expr::InitList { inits, ty, .. } => (ty.clone(), inits.clone()),
@@ -94,36 +93,18 @@ pub fn materialize_compound_literal(
     let anon_name = format!(".L.compound.{}", cg.next_label);
     cg.next_label += 1;
 
-    // Allocate rodata space and align
-    let section = if use_rodata {
-        while !cg.rodata.len().is_multiple_of(align) {
-            cg.rodata.push(0);
-        }
-        let base = cg.rodata.len() as u64;
-
-        // Recursively generate initialization data
-        let init_data = cg
-            .gen_global_init_list(&ty, &inits, Some((base, None)), use_rodata)
-            .unwrap_or_else(|| vec![0u8; sz]);
-        cg.rodata.extend_from_slice(&init_data);
-        while !cg.rodata.len().is_multiple_of(align) {
-            cg.rodata.push(0);
-        }
-        (base, 1u16)
-    } else {
-        while !cg.tdata_section.len().is_multiple_of(align) {
-            cg.tdata_section.push(0);
-        }
-        let base = cg.tdata_section.len() as u64;
-        let init_data = cg
-            .gen_global_init_list(&ty, &inits, Some((base, None)), use_rodata)
-            .unwrap_or_else(|| vec![0u8; sz]);
-        cg.tdata_section.extend_from_slice(&init_data);
-        while !cg.tdata_section.len().is_multiple_of(align) {
-            cg.tdata_section.push(0);
-        }
-        (base, 5u16)
-    };
+    while !cg.data_section.len().is_multiple_of(align) {
+        cg.data_section.push(0);
+    }
+    let base = cg.data_section.len() as u64;
+    let init_data = cg
+        .gen_global_init_list(&ty, &inits, Some((base, SlotSec::Data)), false)
+        .unwrap_or_else(|| vec![0u8; sz]);
+    cg.data_section.extend_from_slice(&init_data);
+    while !cg.data_section.len().is_multiple_of(align) {
+        cg.data_section.push(0);
+    }
+    let section = (base, 3u16); // .data
 
     let vaddr = cg.entry + section.0;
 
@@ -137,7 +118,7 @@ pub fn materialize_compound_literal(
             init: None,
             section: section.1,
             is_tls: false,
-            in_data_section: false,
+            in_data_section: true,
         },
     );
 
@@ -254,6 +235,16 @@ pub fn complex_init_parts(e: &Expr, inner: &Type) -> Option<(FloatConst, FloatCo
         },
         Expr::Float { c, .. } => Some((*c, zero())),
         Expr::Int { v, .. } => Some((FloatConst::from_int(inner, *v), zero())),
+        // D344 —— scalar → `_Complex` 的显式转换在**静态数据**这一侧走同一条规则:
+        // 实部 = 该值换到目标内型, 虚部 = 0。站上之前这条只认字面量形 (Float/Int),
+        // Cast 形返回 None, 于是 `global_init_bytes` 落到末尾「把 fold 出的值按整数值
+        // 切 sz 字节」那一条 —— `_Complex long double` 的对象是 32 字节而 fold 结果是
+        // 16 字节, 切片当场 panic (`range end index 32 out of range for slice of length 16`)。
+        // 只剥到复数/虚数目标: 标量→标量的壳与本函数的目标内型无关, 交给下面递归。
+        Expr::Cast { ty, e: sub, .. } => match ty {
+            Type::Complex(i) | Type::Imaginary(i) => complex_init_parts(sub, &i.base),
+            _ => complex_init_parts(sub, inner),
+        },
         Expr::Unary { op, e, .. } => {
             if matches!(op, UnOp::Neg) {
                 let (re, im) = complex_init_parts(e, inner)?;
@@ -304,6 +295,8 @@ pub fn complex_init_parts_i(e: &Expr) -> Option<(i128, i128)> {
         },
         Expr::ComplexIntLit { real, imag, .. } => Some((*real, *imag)),
         Expr::Int { v, .. } => Some((*v, 0)),
+        // D344 —— 与浮点那侧同一条: `(_Complex int) x` 的实部 = x, 虚部 = 0。
+        Expr::Cast { e: sub, .. } => complex_init_parts_i(sub),
         Expr::Float { c, .. } => Some((c.as_f64() as i128, 0)),
         Expr::Imag { e: inner, .. } => Some((0, const_eval::eval(inner).ok()?)),
         Expr::Unary { op, e, .. } => {
@@ -396,7 +389,11 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
     } else {
         const_eval::eval(init)
             .ok()
-            .map(|value| value.to_le_bytes()[..sz].to_vec())
+            // fold 出的字节数不足以覆盖对象 ⇒ 这不是「能静态表达的初始化」,
+            // 交回 None 由调用方按动态初始化处理。写回 `[..sz]` 的切片在对象比
+            // fold 结果宽时当场 panic (编译器对 gcc 收的源崩溃本身就是红线),
+            // 而补零又是「把标量的对象表示当复数对」的另一条错路 —— 都不接。
+            .and_then(|value| value.to_le_bytes().get(..sz).map(|b| b.to_vec()))
     }
 }
 

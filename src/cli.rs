@@ -334,7 +334,33 @@ pub enum StdMode {
     GnuCpp23,
 }
 
+/// 🔴 `D919`：一枚函数**返回类型**上写下的顶层限定符，按 `-std` 折不折。真源是
+/// `gcc/c/c-decl.cc` 的 `grokdeclarator`（C11 DR#423 之后才折）：
+/// `if (flag_isoc23) quals_used = 0; else if (flag_isoc11) quals_used &= TYPE_QUAL_ATOMIC;`
+/// ⇒ 三档：**全留**（C99 及以前）／**只留 `_Atomic`**（C11／C17）／**全折**（C23）。
+/// 本站实测的落点在 `.work_tmp/st_d919/yy_pre_*.jsonl`（二十形 × 七档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetQualFold {
+    /// C99 及以前：写下的顶层 qual 留在返回类型上 ⇒ 两枚名子的 qual 不成对就是 `conflicting types`。
+    Keep,
+    /// C11／C17：只有 `_Atomic` 留下。
+    KeepAtomic,
+    /// C23：全折 ⇒ 本问一字不问。
+    #[default]
+    Fold,
+}
+
 impl StdMode {
+    /// 🔴 `D919` 档位旗的唯一分配处（一枚旗一处分配；C++ 一族不走本问 ⇒ 一律 `Fold`）。
+    pub fn ret_qual_fold(self) -> RetQualFold {
+        match self {
+            StdMode::C23 | StdMode::Gnu23 => RetQualFold::Fold,
+            StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17 => RetQualFold::KeepAtomic,
+            StdMode::C89 | StdMode::Gnu89 | StdMode::C99 | StdMode::Gnu99 => RetQualFold::Keep,
+            _ => RetQualFold::Fold,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             StdMode::C89 => "c89",
@@ -409,7 +435,22 @@ pub enum Arch {
     Arm,
 }
 
+impl Default for Arch {
+    fn default() -> Self {
+        Arch::host()
+    }
+}
+
 impl Arch {
+    /// 本机目标。`TargetTriple::host()` 与 `ParseOptions::default()` 共用这一枚真源：
+    /// 🔴 `D980` 之后说明符那一族要按目标问「这枚拼写在不在位」，缺省值因此必须是本机而非硬编码。
+    pub fn host() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return Arch::AArch64;
+        #[allow(unreachable_code)]
+        Arch::X86_64
+    }
+
     /// 全量枚举: 用于任何需要"遍历所有已知架构"的场景 (能力表、清单一致性测试、
     /// `--print-supported-targets`)。**新增架构时必须同步本表**，否则
     /// `codegen::registry::registry_backend_list_is_consistent` 会报错。
@@ -473,21 +514,21 @@ impl TargetTriple {
         // 跨编译由 --target=xxx-... 显式指定
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         return Self {
-            arch: Arch::X86_64,
+            arch: Arch::host(),
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
         };
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         return Self {
-            arch: Arch::AArch64,
+            arch: Arch::host(),
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
         };
         #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
         return Self {
-            arch: Arch::X86_64,
+            arch: Arch::host(),
             vendor: "pc".into(),
             os: Os::Windows,
             abi: Abi::Msvc,
@@ -497,7 +538,7 @@ impl TargetTriple {
         {
             let _ = Abi::Gnu; // 抑制 Abi unused 警告
             Self {
-                arch: Arch::X86_64,
+                arch: Arch::host(),
                 vendor: "unknown".into(),
                 os: Os::Linux,
                 abi: Abi::Gnu,
@@ -1338,7 +1379,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut output_explicit = false;
     let mut opt: u8 = 0;
     let mut size_opt = false;
-    let mut std = StdMode::Gnu11; // 默认 gnu11, 与 Linux 7.1 内核一致 (Documentation/process/programming-language.rst)
+    // `D813`：默认档跟着 gcc 15 走 —— gcc 15.3.0 裸档即 `-std=gnu23`（实测 `__STDC_VERSION__` 交 `202311L`），
+    // 本站从前裸档是 gnu11 ⇒ C23 的拼法（`thread_local`／两参 `static_assert`／推导位 `auto`）在默认档被拒 = 过拒真程序。
+    // 内核那一路不受影响：它自己带 `-std=gnu11`（explicit 那一支照旧走 `StdMode::Gnu11`）。
+    let mut std = StdMode::Gnu23;
     let mut target = TargetTriple::host();
     let mut freestanding = false;
     let mut permissive = false;
@@ -2511,6 +2555,22 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-shared"
             | "-pie"
             | "-no-pie"
+            // D318: GCC 自己的构建系统到处在传这四枚**运行库选择/链接**标志
+            // (`gcc/Makefile.in`、`config/t-*.in`、libiberty/libstdc++ 的 testsuite)。
+            // 它们原先谁都不在已接受清单里, 于是走到本函数末尾的
+            // `Err(unknown flag)` **硬失败** —— 而 autoconf 的 `GCC_NO_EXECUTABLES`
+            // 正是拿一次链接探测来决定「这台机器的编译器能不能产出可执行文件」,
+            // 一次硬失败就把整个配置判成不能产可执行, 后续任何链接探测直接
+            // `configure: error: Link tests are not allowed after GCC_NO_EXECUTABLES`
+            // (实测 libiberty 就死在这一步, 与 C++ 前端毫无关系)。
+            // 按本项目对 `-static` / `-shared` / `-nostdlib` 已有的姿态接受并忽略:
+            // dcc 不构建 libstdc++/libgcc, 这两位的取舍对它没有可执行语义;
+            // `-rdynamic` 要的是 `--export-dynamic`, dcc 的链接器不产动态导出表,
+            // 忽略它同样不影响产出可执行文件 (真要插件导出, 那是另一条独立能力面)。
+            | "-static-libgcc"
+            | "-static-libstdc++"
+            | "-shared-libgcc"
+            | "-rdynamic"
             | "-pthread" => {}
             // ftrace instrumentation flags
             "-pg" => ftrace_mode = FtraceMode::MCount,
@@ -3439,7 +3499,7 @@ fn print_help() {
     println!("    -o <file>           output file (default a.out)");
     println!("    -j<N>               multi-file parallel compilation jobs (default: auto)");
     println!("    --target <triple>   target triple (e.g. aarch64-linux-gnu)");
-    println!("    -std=c99|gnu11|...  C standard (default gnu11)");
+    println!("    -std=c99|gnu11|...  C standard (default gnu23, 与宿主 gcc 15 同档)");
     println!("    -ffreestanding      freestanding (no libc)");
     println!("    -dump-ast           print AST and exit");
     // C++ 原生后端开关（行为由 tests/integration/cpp_runtime.rs 的 cpp_cxx_native_*
@@ -3469,6 +3529,40 @@ impl CliError {
 mod tests {
     use super::{parse, InputLang};
     use std::path::PathBuf;
+
+    /// `D813`：默认档那一枚旗。尺 = 宿主 gcc 15.3.0 裸档（`-Q--version` 之外实测 `__STDC_VERSION__` 交
+    /// `202311L` ⇒ 其默认是 `-std=gnu23`）；`.work_tmp/st_d813/ruler.py` 十八形 × 两侧同尺。
+    /// 显式那一支不许被带歪：`-std=gnu11` 仍落 `Gnu11`、`-std=gnu2x` 仍折成 `Gnu23` 别名。
+    #[test]
+    fn d813_default_std_follows_the_host_gcc_generation() {
+        let argv = |a: &[&str]| -> Vec<String> { a.iter().map(|x| x.to_string()).collect() };
+        let cfg = parse(&argv(&["-c", "t.c"])).expect("裸档要能解析");
+        assert_eq!(
+            cfg.std.as_str(),
+            "gnu23",
+            "D813: 裸档必须是 gnu23（gcc 15 的默认档）—— 从前是 gnu11 ⇒ C23 拼法在默认档被拒"
+        );
+        for (flag, want) in [
+            ("-std=gnu11", "gnu11"),
+            ("-std=c17", "c17"),
+            ("-std=gnu2x", "gnu23"),
+            ("-std=c23", "c23"),
+            ("-std=gnu23", "gnu23"),
+        ] {
+            let cfg = parse(&argv(&[flag, "-c", "t.c"])).expect("显式档要能解析");
+            assert_eq!(cfg.std.as_str(), want, "D813: 显式 {flag} 那一支不许被带歪");
+        }
+        // `--help` 自陈的那一档要与实际一致（从前写 gnu11 而实测也是 gnu11 ⇒ 两处一起换）
+        let help = include_str!("cli.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert_eq!(
+            help.matches("C standard (default gnu23").count(),
+            1,
+            "D813: --help 那一行只许一处、且要说默认档"
+        );
+    }
 
     #[test]
     fn x_language_aliases_are_supported() {

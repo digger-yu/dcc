@@ -42,7 +42,7 @@ impl Codegen {
         raw.extend(self.pending_code_rels.iter().map(|r| &r.symbol));
         raw.extend(self.pending_data_rels.iter().map(|(_, n)| n));
         raw.extend(self.pending_sib_data_rels.iter().map(|(_, n)| n));
-        raw.extend(self.pending_tls_rels.iter().map(|(_, n)| n));
+        raw.extend(self.pending_tls_rels.iter().map(|(_, n, _)| n));
         raw.extend(self.pending_data64_rels.iter().map(|(_, n, _, _, _)| n));
         raw.extend(self.pending_rodata_rels.iter().map(|(_, n, _, _)| n));
         raw.extend(self.pending_debug_info_relocs.iter().map(|(_, n)| n));

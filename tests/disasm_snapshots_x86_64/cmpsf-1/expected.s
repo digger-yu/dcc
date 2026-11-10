@@ -14,6 +14,8 @@ movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
 sete %al
+setnp %ah
+and %ah,%al
 movzbq %al,%rax
 test %eax,%eax
 je <feq>
@@ -45,7 +47,10 @@ movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
-setne %al
+sete %al
+setnp %ah
+and %ah,%al
+xor $0x1,%al
 movzbq %al,%rax
 test %eax,%eax
 je <fne>
@@ -78,6 +83,8 @@ movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
 setb %al
+setnp %ah
+and %ah,%al
 movzbq %al,%rax
 test %eax,%eax
 je <flt>
@@ -174,6 +181,8 @@ movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
 setbe %al
+setnp %ah
+and %ah,%al
 movzbq %al,%rax
 test %eax,%eax
 je <fle>

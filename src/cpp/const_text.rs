@@ -768,6 +768,119 @@ pub fn utf16_code_units(cp: u32) -> Vec<u16> {
     }
 }
 
+/// D65/D66 [lex.string]/1: 字符串字面量的**执行编码** —— 前缀选出的就是数组的
+/// **元素类型**, 所以它必须是一个类型层的值, 而不是「解码时顺手判一下前缀字符」。
+///
+/// 登记的原缺陷正是这一层缺失: 前缀在词法里属于字面量文本的一部分, 类型层只剩
+/// `char[N]`, 于是 `char16_t s[] = u"ab"` 被静默编成 3 字节对象 (g++ 是 6)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StrEncoding {
+    /// `""` —— 元素 `char`, 一个字节一个码元。
+    Narrow,
+    /// `L""` —— 元素 `wchar_t` (x86-64 SysV 与 `int` 同宽, 但类型身份不同)。
+    Wide,
+    /// `u""` —— 元素 `char16_t`, 恒 UTF-16 (补充平面**展开为代理对**, 故码元数
+    /// 可以大于码点数 —— 边界推导必须按码元数算)。
+    Char16,
+    /// `U""` —— 元素 `char32_t`, 恒 UTF-32。
+    Char32,
+}
+
+impl StrEncoding {
+    /// 一个码元的字节宽度。与 `abi_layout` 的 `wchar_t`/`char16_t`/`char32_t`
+    /// 尺寸表同一组常量; 这里是**字面量侧**的那一份, 由单位测钉住两者一致。
+    pub fn unit_bytes(self) -> usize {
+        match self {
+            StrEncoding::Narrow => 1,
+            StrEncoding::Wide | StrEncoding::Char32 => 4,
+            StrEncoding::Char16 => 2,
+        }
+    }
+
+    /// 后端 (`crate::ast`) 里的**元素类型**: `char16_t` / `char32_t` 有独立节点,
+    /// `wchar_t` 在 x86-64 SysV 与 `int` 同形 (后端没有独立 wchar_t)。这与
+    /// `IrLowerer::lower_type` 的降级同口径 —— 字节镜像、数组整块拷贝、rodata 发射
+    /// 三处共用这一份, 不在每个消费点各抄一张表 (抄第二张就是漂移的开始)。
+    pub fn ast_elem_ty(self) -> crate::ast::Type {
+        match self {
+            StrEncoding::Narrow => crate::ast::Type::Char,
+            StrEncoding::Wide => crate::ast::Type::Int,
+            StrEncoding::Char16 => crate::ast::Type::Char16,
+            StrEncoding::Char32 => crate::ast::Type::Char32,
+        }
+    }
+
+    /// 该编码对应的**字符类型拼写** —— 诊断文案与「两张元素映射表是否一致」的
+    /// 单测都读这一份, 不在每个报错点各抄一遍类型名。
+    pub fn char_spelling(self) -> &'static str {
+        match self {
+            StrEncoding::Narrow => "char",
+            StrEncoding::Wide => "wchar_t",
+            StrEncoding::Char16 => "char16_t",
+            StrEncoding::Char32 => "char32_t",
+        }
+    }
+
+    /// 本编码下**一段正文**的码元序列 (不含结尾零)。正文是词法层交回的**已规范化**
+    /// 形态 —— [lex.raw] 的原文在那一层就写成转义形态 (见 `CppLexer::lex_raw_string`),
+    /// 所以这里只有一种解码器, 不存在「这段要不要解转义」的第二判据。
+    pub fn units_of(self, text: &str) -> Vec<u32> {
+        match self {
+            // 窄字面量逐字节 ([lex.string]/1: 执行字符集的字节串), 与既有
+            // `decode_string_escapes` 的账完全一致 —— 不重排, 不补 UCN 宽度。
+            StrEncoding::Narrow => {
+                decode_string_escapes(text).into_iter().map(u32::from).collect()
+            }
+            StrEncoding::Wide | StrEncoding::Char32 => decode_char_units(text),
+            StrEncoding::Char16 => {
+                let mut v = Vec::new();
+                for cp in decode_char_units(text) {
+                    v.extend(utf16_code_units(cp).into_iter().map(u32::from));
+                }
+                v
+            }
+        }
+    }
+}
+
+/// 一条字符串字面量的完整词法负载: 执行编码 ([lex.string]/1 的前缀) + 拼接后的各段
+/// 正文。管线里所有「字面量的内容 / 长度」都从这一份算, 不在消费点各解一次文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrLexeme {
+    pub enc: StrEncoding,
+    pub parts: Vec<String>,
+}
+
+impl StrLexeme {
+    pub fn new(enc: StrEncoding, parts: Vec<String>) -> Self {
+        Self { enc, parts }
+    }
+
+    /// 码元值序列, 含 [lex.string]/14 要求的结尾零码元。**逐段**解码再拼接 ——
+    /// 先把正文并成一条文本再解码会把 `"\1" "2"` 读成一枚八进制 `\12`
+    /// ([lex.string]/16 拼接的是解码后的**内容**)。
+    pub fn units(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for p in &self.parts {
+            out.extend(self.enc.units_of(p));
+        }
+        out.push(0);
+        out
+    }
+
+    /// 落盘字节镜像 (小端, 每单元 [`StrEncoding::unit_bytes`] 字节)。数组初值整块拷贝、
+    /// `.rodata` 发射、`const char16_t *p = u"ab"` 的指针目标共用这一份。
+    pub fn image(&self) -> Vec<u8> {
+        let w = self.enc.unit_bytes();
+        let mut out = Vec::new();
+        for u in self.units() {
+            let b = u.to_le_bytes();
+            out.extend_from_slice(&b[..w]);
+        }
+        out
+    }
+}
+
 /// 文本形式整数常量表达式求值。
 ///
 /// `env` 提供可引用的具名常量 (如已登记的前序枚举常量)。

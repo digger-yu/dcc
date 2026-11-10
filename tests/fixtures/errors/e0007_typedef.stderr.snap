@@ -1,0 +1,8 @@
+error[E0007]: conflicting types for ‘T’; have ‘float’
+  --> <file>:2:15
+   2 |typedef float T;
+     |               ^
+note[E1167]: previous declaration of ‘T’ with type ‘T’ {aka ‘int’}
+  --> <file>:1:13
+   1 |typedef int T;
+     |             ^

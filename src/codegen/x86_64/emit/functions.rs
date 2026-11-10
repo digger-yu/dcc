@@ -1137,53 +1137,33 @@ impl Codegen {
                             if let Expr::InitList { inits, .. } = init {
                                 self.gen_init_list(&v.name.name, &v.ty, inits);
                             } else if let Expr::String { data: str_data, .. } = init {
-                                // 字符数组用字符串字面量初始化: char s[N] = "str";
-                                // 复制字符串内容到数组，剩余元素零填充
-                                // 注意: 指针初始化 (char *p = "str") 不走此路径
-                                if matches!(&v.ty, Type::Array(_, _)) {
-                                    let arr_size = v.ty.size();
-                                    let off = self.var_offset(&v.name.name);
-                                    let copy_len = str_data.len().min(arr_size);
-                                    // 复制字符串字节到栈上数组
-                                    for (i, &byte) in str_data[..copy_len].iter().enumerate() {
-                                        self.mov_imm(0, byte as i128);
-                                        self.emit_store(0, off + i as i64, 1);
-                                    }
-                                    // 零填充剩余元素
-                                    for i in copy_len..arr_size {
-                                        self.mov_imm(0, 0i128);
-                                        self.emit_store(0, off + i as i64, 1);
-                                    }
-                                } else {
-                                    // 指针初始化: 生成字符串地址
+                                // 字符数组逐字节落镜像并补零 ([dcl.init.string], 与嵌套块
+                                // 共用一份实现); 指针初始化 (`char *p = "str"`) 走普通求值。
+                                if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data)
+                                {
                                     self.gen_expr(init, Self::EVAL_BASE);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             } else {
+                                // **D150 / D157**: 函数体顶层声明初始化端不再自写第二份
+                                // 「是否整块拷贝」判据。旧写法是 `size() > 8` 阈值 +
+                                // 裸 `CompoundLit` 条款, 两者都不剥 no-op `Cast` (D150),
+                                // 且漏掉尺寸 ∈ {3,5,6,7} 的聚合 —— 顶层
+                                // `struct P3 x = h.p;` (packed 3 字节成员左值源) 落到
+                                // 标量 store 阶梯发 8 字节 movq, 读出栈残值
+                                // (实测 dcc `41 51 64` / gcc `4 5 6`, D157)。
+                                // 与内层块 `gen_block_item` 一样只问 D136 立的单一真源
+                                // `agg_assign_is_whole_copy` (它自己剥壳、自己看 CL 形态、
+                                // 自己按存储宽度轴收 {3,5,6,7})。`Type::Vector` 仍在该
+                                // 真源队集之外, 保持原有 SIMD 路径单独拦截。
                                 let is_vec_init = matches!(&v.ty, Type::Vector(_, _));
-                                let is_agg = matches!(
-                                    &v.ty,
-                                    Type::Struct(_, _, _, _)
-                                        | Type::Union(_, _, _, _)
-                                        | Type::Array(_, ArraySize::Const(_))
-                                        | Type::Atomic(_)
-                                ) && v.ty.size() > 8;
-                                // CompoundLit returns an address in rax, not a value.
-                                // For struct/union types (any size), we must copy the
-                                // struct bytes from the compound-literal temp to the
-                                // variable, not store the pointer itself.
-                                let needs_compound_copy = matches!(init, Expr::CompoundLit { .. })
-                                    && matches!(
-                                        &v.ty,
-                                        Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
-                                    );
-                                if is_vec_init || is_agg || needs_compound_copy {
+                                if is_vec_init || Self::agg_assign_is_whole_copy(&v.ty, init) {
                                     // struct/array/vector 初始化: 整体拷贝
                                     let dst_ty = v.ty.clone();
                                     let dst_name = v.name.name.clone();
                                     self.gen_aggregate_assign(&dst_name, &dst_ty, init);
-                                } else if let Type::Complex(inner) = &v.ty {
-                                    self.gen_complex_init(&v.name.name, &inner.base, init);
+                                } else if matches!(&v.ty, Type::Complex(_)) {
+                                    self.gen_complex_decl_init(&v.name.name, &v.ty, init);
                                 } else if let Type::Imaginary(ref inner) = &v.ty {
                                     // _Imaginary 变量初始化: 存储单个浮点值 (虚部)
                                     self.gen_imaginary_init(&v.name.name, &inner.base, init);
@@ -1239,15 +1219,15 @@ impl Codegen {
                                     self.store_stack(2, off + 8); // high → [r13+off+8]
                                 } else {
                                     self.gen_expr(init, Self::EVAL_BASE);
-                                    // Implicit float→int conversion
+                                    // D332: 这条路径过去只补了「浮点→整型」这一半,
+                                    // 没有 `bool` 那一半 —— 于是函数体**顶层**的
+                                    // `bool a = 5;` 直接把 5 当数据存进 1 字节对象
+                                    // (内层块的声明走 stmt.rs, 已修; 这是同一判据的第二份拷贝,
+                                    // 见台账 D150)。走声明初始化专用出口：目的槽紧接着就按
+                                    // 对象宽度存, 不需要赋值那侧的宽度归约（理由与实测见
+                                    // `convert_implicit_init_value_in_reg`）。
                                     let init_ty = init.ty();
-                                    if matches!(
-                                        &init_ty,
-                                        Type::Float | Type::Double | Type::LongDouble
-                                    ) && Self::is_integer_type(&v.ty)
-                                    {
-                                        self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
-                                    }
+                                    self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
                                     self.mov_to_stack(0, &v.name.name);
                                 }
                             }

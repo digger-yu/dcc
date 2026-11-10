@@ -33,6 +33,15 @@ fn main_inner() -> ExitCode {
         format: cfg.diag_format,
         show_template_tree: cfg.diag_show_template_tree,
     };
+    // D321: 登记「正在编哪一枚输入文件」。分配失败的处理装在 `diagnostics` 的
+    // `#[global_allocator]` 里 (进程级, 不需要显式 install), 但**现场**要在这里就开始
+    // 记: 失控可能发生在第一条声明上, 那时如果还没有任何登记, 现场就又只剩一句
+    // `memory allocation of N bytes failed` (D321 的原证据正是这样)。
+    let input_desc = match cfg.inputs.first() {
+        Some(p) => p.display().to_string(),
+        None => "<no input file>".to_string(),
+    };
+    dcc::diagnostics::note_current_work(&format!("compiling `{input_desc}`"));
     match dcc::driver::run(cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(es) => {

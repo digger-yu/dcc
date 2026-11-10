@@ -14,6 +14,23 @@ use crate::ssa::inline_temps::is_synthetic_temp_base;
 use crate::ssa::ir::{Function, Terminator};
 use crate::ssa::rebuild::{is_loop_exit_pure_return, is_pass_hint_inst};
 
+thread_local! {
+    /// 发射器同源信号：本次重建里 `loop_exit_plan` 出现过 `expressible=false`。
+    /// 放在判据的家而不是某个调用点，是为了让 `rebuild_cycle` /
+    /// `loop_exit_owner` / `has_multi_exit_cycle` 三个调用点都记同一笔账 ——
+    /// 历史上「判据说可以 / 发射器另作安排」的错位被 gcc 差分证伪过两次。
+    /// `rebuild_block` 开头清零、重建结束后读取，命中就把整函数改走 CFG 直译。
+    static NEEDS_FLAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn clear_needs_flat() {
+    NEEDS_FLAT.with(|c| c.set(false));
+}
+
+pub(super) fn needs_flat() -> bool {
+    NEEDS_FLAT.with(|c| c.get())
+}
+
 /// 循环出口边的**所有权分类** —— 判据 (`has_multi_exit_cycle`) 与重建发射器
 /// (`rebuild_bb` 的 3 个点 + `rebuild_cycle` 头块分支的 2 个点) 的**唯一真源**。
 ///
@@ -493,6 +510,9 @@ pub(super) fn loop_exit_plan(
         }
     }
 
+    if !expressible {
+        NEEDS_FLAT.with(|c| c.set(true));
+    }
     LoopExitPlan {
         cont,
         expressible,

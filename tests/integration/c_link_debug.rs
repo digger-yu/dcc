@@ -730,8 +730,10 @@ fn m3_8_visibility() {
 }
 
 /// M3.9: Thread Local Storage (__thread, _Thread_local).
-/// Uses dcc's own linker (ET_EXEC) since dcc TLS codegen
-/// emits R_X86_64_PC32 instead of R_X86_64_TPOFF32.
+/// `D795` 起本站在 relocatable（`.o`）那一侧交的是 local-exec（`%fs` + `R_X86_64_TPOFF32`），
+/// 与 gcc 同形；旧注释那句「本站发的是 `R_X86_64_PC32`，所以只能走 dcc 自联」已不成立。
+/// 夹具里那句「`.tdata` 与 `.tbss` 混用有重定位问题，所以全部 TLS 都带初值」也过期：
+/// 混用形由 🟢 `D795` 的 `S5`/值本夹具逐形量过（`.work_tmp/st_d795/b/c2.sh`）。
 #[test]
 #[cfg(unix)]
 fn m3_9_tls() {

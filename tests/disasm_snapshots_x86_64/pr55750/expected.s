@@ -147,7 +147,7 @@ setne %al
 movzbq %al,%rax
 mov %rax,%rbx
 mov %rbx,%rax
-test %rax,%rax
+test %eax,%eax
 jne <main>
 lea 0x0(%rip),%rax
 mov (%rax),%eax
@@ -163,12 +163,12 @@ setne %al
 movzbq %al,%rax
 mov %rax,%rbx
 mov %rbx,%rax
-test %rax,%rax
+test %eax,%eax
 setne %al
 movzbq %al,%rax
 jmp <main>
 mov $0x1,%rax
-test %rax,%rax
+test %eax,%eax
 jne <main>
 lea 0x0(%rip),%rax
 add $0x4,%rax
@@ -184,12 +184,12 @@ setne %al
 movzbq %al,%rax
 mov %rax,%rbx
 mov %rbx,%rax
-test %rax,%rax
+test %eax,%eax
 setne %al
 movzbq %al,%rax
 jmp <main>
 mov $0x1,%rax
-test %rax,%rax
+test %eax,%eax
 jne <main>
 lea 0x0(%rip),%rax
 add $0x4,%rax
@@ -206,7 +206,7 @@ setne %al
 movzbq %al,%rax
 mov %rax,%rbx
 mov %rbx,%rax
-test %rax,%rax
+test %eax,%eax
 setne %al
 movzbq %al,%rax
 jmp <main>

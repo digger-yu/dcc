@@ -1,16 +1,16 @@
-// C23: nullptr_t 内置类型 + nullptr 关键字
+// C23: nullptr_t 由 <stddef.h> 带进来（🟢 D965）+ nullptr 关键字（🟢 D957）
 #include <stdio.h>
+#include <stddef.h>
 
 int main(void) {
     // nullptr_t 类型对象
     nullptr_t np = nullptr;
     if (np != 0) return 1;
 
-    // nullptr_t 与指针类型互相转换
+    // nullptr_t 可隐式转成指针（宿主 15.3.0 现量：反向 `nullptr_t x = p;` 是
+    // `incompatible types when initializing type ‘nullptr_t’` ⇒ 本夹具不许那么写）
     int *p = np;
     if (p != 0) return 2;
-    nullptr_t back = p;
-    if (back != 0) return 3;
 
     // nullptr_t 大小 = void*
     if (sizeof(nullptr_t) != sizeof(void *)) return 4;
@@ -31,7 +31,7 @@ int main(void) {
     int *q = nullptr;
     if (q != nullptr) return 9;
 
-    printf("OK np=%d p=%d back=%d sizeof=%zu\n",
-           (int)(np != 0), (int)(p != 0), (int)(back != 0), sizeof(nullptr_t));
+    printf("OK np=%d p=%d sizeof=%zu\n",
+           (int)(np != 0), (int)(p != 0), sizeof(nullptr_t));
     return 0;
 }

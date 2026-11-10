@@ -333,7 +333,7 @@ impl Codegen {
             .map(|g| g.is_tls)
             .unwrap_or(false);
         if is_tls && !self.relocatable {
-            self.pending_tls_rels.push((disp_pos, resolved));
+            self.pending_tls_rels.push((disp_pos, resolved, 0));
         } else {
             self.pending_data_rels.push((disp_pos, resolved));
         }
@@ -361,6 +361,10 @@ impl Codegen {
             // fld m32/m64/m80 [rip+disp32]：disp32 位于字节 2（指令长 6）。
             // 段限定全局走同一个口：前缀在 opcode 之前，pos 在其后取。
             let resolved = self.resolve_global_key(name).to_string();
+            if self.relocatable && self.tls_global(&resolved) {
+                self.emit_tls_x87(opcode, modrm, &resolved, 0);
+                return;
+            }
             self.emit_global_seg(&resolved);
             let disp_pos = self.pos() + 2;
             self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
@@ -395,6 +399,10 @@ impl Codegen {
         }
         ins.extend_from_slice(&[0x0F, 0x10, modrm, 0, 0, 0, 0]);
         let resolved = self.resolve_global_key(name).to_string();
+        if self.relocatable && self.tls_global(&resolved) {
+            self.emit_tls_simd_mov(false, is_float, xmm, &resolved, 0);
+            return;
+        }
         self.emit_global_seg(&resolved);
         let disp_pos = self.pos() + ins.len() as u64 - 4;
         self.emit_insn(&Insn::raw_bytes(&ins));
@@ -486,6 +494,10 @@ impl Codegen {
                 _ => (0xDDu8, 0x1Du8),
             };
             let resolved = self.resolve_global_key(name).to_string();
+            if self.relocatable && self.tls_global(&resolved) {
+                self.emit_tls_x87(opcode, modrm, &resolved, 0);
+                return;
+            }
             self.emit_global_seg(&resolved);
             let disp_pos = self.pos() + 2;
             self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
@@ -501,11 +513,15 @@ impl Codegen {
         let tls_exec = is_tls && !self.relocatable;
         let is_float = matches!(effective_ty, Type::Float);
         let width = if is_float { SimdWidth::SS } else { SimdWidth::SD };
+        if self.relocatable && is_tls {
+            self.emit_tls_simd_mov(true, is_float, 0, &resolved, 0);
+            return;
+        }
         self.emit_global_seg(&resolved);
         let pos = self.pos() + 4;
         self.emit_insn(&Insn::simd_mov_rip(true, width, 0));
         if tls_exec {
-            self.pending_tls_rels.push((pos, resolved.clone()));
+            self.pending_tls_rels.push((pos, resolved.clone(), 0));
         } else {
             self.pending_data_rels.push((pos, resolved.clone()));
         }
@@ -529,6 +545,10 @@ impl Codegen {
             ins.push(0x40 | rex);
         }
         ins.extend_from_slice(&[0x0F, 0x11, modrm, 0, 0, 0, 0]);
+        if self.relocatable && self.tls_global(&resolved) {
+            self.emit_tls_simd_mov(true, is_float, xmm, &resolved, 0);
+            return;
+        }
         self.emit_global_seg(&resolved);
         let disp_pos = self.pos() + ins.len() as u64 - 4;
         self.emit_insn(&Insn::raw_bytes(&ins));
@@ -554,6 +574,18 @@ impl Codegen {
                 _ => (0xDDu8, 0x05u8),
             };
             let resolved = self.resolve_global_key(name).to_string();
+            if self.relocatable && self.tls_global(&resolved) {
+                self.emit_tls_x87(opcode, modrm, &resolved, 0);
+                self.emit_x87_fstp_at(4, 0, effective_ty); // fstp tbyte [rsp]
+                let sw = if matches!(effective_ty, Type::Float) {
+                    crate::codegen::x86_64::opcode::SimdWidth::SS
+                } else {
+                    crate::codegen::x86_64::opcode::SimdWidth::SD
+                };
+                self.emit_insn(&Insn::simd_mov_mem_base(false, sw, xmm, 4, 0));
+                self.emit_insn(&Insn::add_rsp_imm(16));
+                return;
+            }
             self.emit_global_seg(&resolved);
             let dp1 = self.pos() + 2;
             self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0]));
@@ -609,6 +641,11 @@ impl Codegen {
             _ => (0xDDu8, 0x1Du8),
         };
         let resolved = self.resolve_global_key(name).to_string();
+        if self.relocatable && self.tls_global(&resolved) {
+            self.emit_tls_x87(opcode, modrm, &resolved, 0);
+            self.emit_insn(&Insn::add_rsp_imm(16));
+            return;
+        }
         self.emit_global_seg(&resolved);
         let dp = self.pos() + 2;
         self.emit_insn(&Insn::raw_bytes(&[opcode, modrm, 0, 0, 0, 0])); // fstp [rip+x]
@@ -808,6 +845,11 @@ impl Codegen {
         // 参考 emit_global_addr (instructions.rs:1380) 的做法: 必须在此显式挂 gas_text,
         // 否则 P10 后处理会用 op.render() 兜底, 而 render() 在 rip_relative=true && disp=0
         // 时只输出 "leaq 0, %r11", 丢失用户原文里的 `idx(%rip)` 符号引用.
+        // `D795`：TLS 数组的下标访问也先过 local-exec 取址（`movq %fs:0` + `addq $x@tpoff`），
+        // 后面 `(%r11, idx, scale)` 那一族照常 —— 只有取址这一笔换形。
+        if self.relocatable && self.tls_global(global) {
+            self.emit_tls_addr(11, global);
+        } else {
         let lea_pos = self.pos();
         let mut lea_insn = Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
@@ -829,6 +871,7 @@ impl Codegen {
         self.emit_insn(&lea_insn);
         self.pending_data_rels
             .push((lea_pos + 3, global.to_string()));
+        }
         let is_float = matches!(elem_ty, Type::Float);
         let is_double = matches!(elem_ty, Type::Double | Type::LongDouble);
         if matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble)

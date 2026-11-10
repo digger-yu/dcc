@@ -6,7 +6,7 @@ sub $0x300,%rsp
 mov %rdi,-0x48(%r13)
 mov %rsi,-0x50(%r13)
 movslq -0x48(%r13),%rax
-test %rax,%rax
+test %eax,%eax
 jne <bar>
 mov -0x50(%r13),%rax
 movsd (%rax),%xmm0
@@ -17,9 +17,12 @@ movapd %xmm0,%xmm1
 movsd (%rsp),%xmm0
 add $0x8,%rsp
 ucomisd %xmm1,%xmm0
-setne %al
+sete %al
+setnp %ah
+and %ah,%al
+xor $0x1,%al
 movzbq %al,%rax
-test %rax,%rax
+test %eax,%eax
 setne %al
 movzbq %al,%rax
 jmp <bar>
@@ -35,6 +38,7 @@ jmp <bar>
 mov %r13,%rsp
 pop %r13
 ret
+<nop padding>
 main:
 push %r13
 mov %rsp,%r13

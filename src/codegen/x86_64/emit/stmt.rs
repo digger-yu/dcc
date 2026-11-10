@@ -117,7 +117,17 @@ impl Codegen {
                         // _Complex float (8B) 同样走 SSE 寄存器返回
                         // (xmm0=实部, xmm1=虚部), 不适用 >8B 门槛;
                         // 否则落入 gen_expr 整数路径, xmm0/xmm1 为垃圾
-                        let is_agg_ret = if matches!(&ret_ty, Type::Complex(_)) {
+                        let is_agg_ret = if matches!(&ret_ty, Type::Complex(_))
+                            // D336: 「按复数对交付」是**声明**返回类型要复数对时的
+                            // 事, 不是表达式类型的事。这条判据原先只看表达式, 于是
+                            // `bool f(void){ return vc; }` / `int f(void){ return vc; }`
+                            // 都走进 xmm0/xmm1 复数交付分支, 标量返回寄存器里躺的是
+                            // 复数配对地址（实测 4207752 / 4207616, gcc 给真值 0/1 与
+                            // 实部截断值 1）。与上面「复数返回的交付按声明类型决定」
+                            // 同源：声明要复数对的两形（有/无 sret）已各自在前面截走,
+                            // 走到这里还带复数表达式的, 只有「标量目标 + 复数源」这一形。
+                            && matches!(self.current_func_ret_ty, Type::Complex(_))
+                        {
                             true
                         } else {
                             matches!(
@@ -566,8 +576,18 @@ impl Codegen {
                             // `return int_expr` in a function returning
                             // float/double. The integer result is in rax;
                             // convert to xmm0.
-                            let expr_ty = e.ty();
                             let func_ret_ty = self.current_func_ret_ty.clone();
+                            // D336：标量返回类型 + 复数表达式 ⇒ 先按唯一出处取**实部**，
+                            // `expr_ty` 此后就是那个内型，下面每一步（整型↔浮点、
+                            // 精度转换、宽度截断）都按它判分。`bool` 目标被那一轴
+                            // 自己排除在外（它按两个分量判真值，见下面
+                            // `convert_implicit_value_in_reg` 用的 `e.ty()`）。
+                            let expr_ty = self
+                                .complex_to_scalar_take_real(
+                                    Self::EVAL_BASE,
+                                    &e.ty(),
+                                    &func_ret_ty,
+                                );
                             if matches!(&func_ret_ty, Type::Float | Type::Double | Type::LongDouble)
                                 && Self::is_integer_type(&expr_ty)
                             {
@@ -612,10 +632,29 @@ impl Codegen {
                             // `long double` 当作「已在 xmm0」—— 而它的值通道是 x87
                             // st(0), 于是 `int f(void){ return ld; }` 读到陈旧 xmm0
                             // 得 0 (与隐式截断同一根因)。
+                            // D332: `bool` 返回型**不能**先走「浮点→整型」再归一 ——
+                            // 那等于用 cvttsd2si 的 UB 结果当真值 (实测 `return 0.0L`
+                            // 从 x87 栈上取走后被我后面的真值判据读成残留)。
+                            // [conv.bool]/1 要的是「与该类型自己的零不相等」, 一步到位。
                             if matches!(&expr_ty, Type::Float | Type::Double | Type::LongDouble)
                                 && func_ret_ty.is_int()
+                                && !matches!(func_ret_ty, Type::Bool)
                             {
                                 self.emit_implicit_float_to_int(0, &expr_ty, &func_ret_ty);
+                            }
+                            // D332 [conv.bool]: `bool f(void){ return d; }` 过去只走
+                            // 上面那条「浮点→整型」, 于是 3.5 → 3 直接当成 bool 交付
+                            // (实测 `return vd` 得 3, gcc 得 1; `_Complex` 源更糟,
+                            // 交的是内存对地址的低位 —— 实测 4207752)。真值归一与
+                            // 实参/返回共用同一个出口 `convert_implicit_value_in_reg`,
+                            // 它内部再问唯一那份判据 `emit_truth_flags_in`。
+                            if matches!(&func_ret_ty, Type::Bool) {
+                                let expr_ty_for_bool = e.ty();
+                                self.convert_implicit_value_in_reg(
+                                    0,
+                                    &func_ret_ty,
+                                    &expr_ty_for_bool,
+                                );
                             }
                             // Truncate return value to the function's
                             // declared return type width. For types smaller
@@ -1306,6 +1345,32 @@ impl Codegen {
         }
     }
 
+    /// [dcl.init.string]: 字符数组以字符串字面量初始化 —— 逐字节落镜像, 其余元素补零。
+    ///
+    /// 真源只此一份: 函数体顶层 (`compile_func`) 与嵌套块 (`gen_block_item`) 共用。
+    /// 嵌套块以前没有这一支, `Expr::String` 落到聚合整块拷贝, 把 .rodata 的**地址**
+    /// 当数据拷进数组 (实测 `if (...) return 1;` 之后的 `char s[] = "ab"` 读回
+    /// `8 32 64`, g++ 是 `97 98 0`)。
+    ///
+    /// 返回 `false` = 目标不是数组: 指针初始化 (`char *p = "str"`) 走普通求值。
+    pub(crate) fn gen_char_array_string_init(&mut self, name: &str, ty: &Type, data: &[u8]) -> bool {
+        if !matches!(ty, Type::Array(_, _)) {
+            return false;
+        }
+        let arr_size = ty.size();
+        let off = self.var_offset(name);
+        let copy_len = data.len().min(arr_size);
+        for (i, &byte) in data[..copy_len].iter().enumerate() {
+            self.mov_imm(0, byte as i128);
+            self.emit_store(0, off + i as i64, 1);
+        }
+        for i in copy_len..arr_size {
+            self.mov_imm(0, 0i128);
+            self.emit_store(0, off + i as i64, 1);
+        }
+        true
+    }
+
     /// 块作用域的 cleanup 登记边界：进来时记水位。
     ///
     /// 为什么要成对地抽出来：`__attribute__((cleanup))` 的**登记**在 `gen_block_item` 里，
@@ -1402,7 +1467,14 @@ impl Codegen {
                 if Self::type_has_vla(&v.ty) {
                     self.gen_vla_alloc(v);
                 } else if let Some(init) = &v.init {
-                    if let Expr::InitList { inits, .. } = init {
+                    if let Expr::String { data: str_data, .. } = init {
+                        // 与函数体顶层同一条 [dcl.init.string] 真源: 分支后的声明落在
+                        // 嵌套块里, 以前这里落到聚合整块拷贝 (拷的是指针, 不是字节)。
+                        if !self.gen_char_array_string_init(&v.name.name, &v.ty, str_data) {
+                            self.gen_expr(init, Self::EVAL_BASE);
+                            self.mov_to_stack(0, &v.name.name);
+                        }
+                    } else if let Expr::InitList { inits, .. } = init {
                         self.gen_init_list(&v.name.name, &v.ty, inits);
                     } else {
                         // D154: 「这次声明初始化必须整块拷贝吗」一律问 D136 立好的单一真源。
@@ -1421,8 +1493,8 @@ impl Codegen {
                             let dst_ty = v.ty.clone();
                             let dst_name = v.name.name.clone();
                             self.gen_aggregate_assign(&dst_name, &dst_ty, init);
-                        } else if let Type::Complex(inner) = &v.ty {
-                            self.gen_complex_init(&v.name.name, &inner.base, init);
+                        } else if matches!(&v.ty, Type::Complex(_)) {
+                            self.gen_complex_decl_init(&v.name.name, &v.ty, init);
                         } else if let Type::Imaginary(ref inner) = &v.ty {
                             self.gen_imaginary_init(&v.name.name, &inner.base, init);
                         } else if matches!(&v.ty, Type::Float | Type::Double | Type::LongDouble) {
@@ -1433,13 +1505,11 @@ impl Codegen {
                             self.gen_float_store(&v.name.name, &v.ty);
                         } else {
                             self.gen_expr(init, Self::EVAL_BASE);
-                            // Implicit float→int conversion
+                            // D332: 「浮点→整型」与 `bool` 真值归一不再在这里各写一份;
+                            // 声明初始化走自己的出口 (目的槽紧接着按对象宽度存, 所以
+                            // 不需要赋值那侧的宽度归约 —— 见 `convert_implicit_init_value_in_reg`)。
                             let init_ty = init.ty();
-                            if matches!(&init_ty, Type::Float | Type::Double | Type::LongDouble)
-                                && Self::is_integer_type(&v.ty)
-                            {
-                                self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
-                            }
+                            self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
                             // D7: `__int128` 是 16 字节对象，且 dcc 的值模型把它
                             // 按 rdx:rax 双寄存器交付。`mov_to_stack` 对任何
                             // sz >= 8 都只写一个 8 字节 store，于是高半从未落槽：

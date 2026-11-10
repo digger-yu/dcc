@@ -1,5 +1,4 @@
-warning[W0001]: type defaults to 'int' in declaration without a type specifier
+error[E1152]: type defaults to ‘int’ in declaration of ‘x’ [-Wimplicit-int]
   --> <file>:1:8
    1 |static x;
      |        ^
-  hint: add an explicit type such as 'int'

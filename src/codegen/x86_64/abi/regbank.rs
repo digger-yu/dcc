@@ -71,9 +71,11 @@ impl RegBank {
     /// 给一次二元运算选右操作数的暂存号：跳过 `dst`（左右同开会直接把操作数吃掉）与
     /// 任何已被握着的号（家：`allocated`；用户/自动钉住：`pinned`）。
     ///
-    /// 返 `None` 意思是候选表全被握着 —— 调用方不得因此拿一个握着的号，而是去拿
-    /// 一个真正空闲的临时号（`alloc_temp`，它会同时把 `used_by_self` 置上，序言保存自动跟上）。
-    /// 分配器已保证这种情况不会发生（`stage_free_after`），所以调用方碰到它应当硬错误。
+    /// 返 `None` 意思是候选表全被握着 —— 调用方**不得**拿一个握着的号，也**不得**向
+    /// `alloc_temp` 要一个池号（那条兜底发出去的号没人还，池爬到 `00001111` 后连它也返
+    /// `None`，最后变成硬错误 `E1135`：`-O2` 的 libiberty `md5.c`/`sha1.c`，D319）。
+    /// 现在的调用方走的是不需要新号的退路：左操作数此刻已经停车，所以 `dst` 那份是死副本，
+    /// 可直接当右操作数寄存器用；连停车的池号都发不出来时，再用 `push/pop` 借 `%rcx`。
     pub fn pick_rhs_stage(&self, dst: u8) -> Option<u8> {
         let cands = rhs_stage_candidates();
         let got = cands
@@ -788,7 +790,7 @@ mod rhs_stage_tests {
         assert_eq!(
             c.pick_rhs_stage(rhs_stage_candidates()[0]),
             None,
-            "只剩 dst 自己时必须报 None，由调用方去拿真正的临时号"
+            "只剩 dst 自己时必须报 None，由调用方走「不需要新号」的退路（dst 死副本 / 借 rcx）"
         );
     }
 

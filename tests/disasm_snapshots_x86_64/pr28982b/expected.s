@@ -66342,7 +66342,7 @@ lea -0x40230(%r13),%rsi
 lea 0x0(%rsp),%rdi
 mov $0x40000,%rcx
 cld
-rep movsb %ds:(%rsi),%es:(%rdi)
+rep movsb (%rsi),(%rdi)
 mov $0x0,%al
 call <foo>
 add $0xc0010,%rsp
@@ -66550,7 +66550,10 @@ movapd %xmm0,%xmm1
 movss (%rsp),%xmm0
 add $0x8,%rsp
 ucomiss %xmm1,%xmm0
-setne %al
+sete %al
+setnp %ah
+and %ah,%al
+xor $0x1,%al
 movzbq %al,%rax
 test %eax,%eax
 je <main>

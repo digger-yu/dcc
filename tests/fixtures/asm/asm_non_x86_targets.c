@@ -7,8 +7,10 @@ __asm__(".globl __test_global_asm_marker\n");
 
 int test_inline_asm_expr(int x) {
     int result;
-    /* Inline asm expression - result is 0 on non-x86_64 */
-    result = __asm__("nop" : "=r"(x) : "0"(x));
+    /* Statement-position asm with output operand: expression-position asm is a
+       syntax error in GCC ("expected expression before '__asm__'") */
+    __asm__("nop" : "=r"(result) : "0"(x));
+    (void)result;
     return x + 1;
 }
 

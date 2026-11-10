@@ -18,6 +18,17 @@ use crate::ssa::ir::{Function, Inst, InstKind, Operand, Phi, SsaVar, Terminator}
 use crate::ssa::lower::{collect_local_decls, insert_label_phis, insert_loop_phis, lower_lvalue};
 use crate::ssa::structure::is_structured;
 
+/// D65/D66: 字符串字面量的**元素类型** —— 从它自己的 AST 类型取出, 交给
+/// [`Operand::Str`] (那条操作数带着元素类型, 重建出的 `Array(elem, n)` 才有正确的
+/// 下标步长)。`Expr::String` 的 `ty` 在两条链上分别是 `char[N]` (C 前端) 与
+/// `T*` (C++ native, 已按 [array-to-pointer] 退化); 都不认时按 `char`, 与改前一致。
+fn string_elem_ty(ty: &Type) -> Type {
+    match ty {
+        Type::Array(q, _) | Type::Ptr(q) => q.base.clone(),
+        _ => Type::Char,
+    }
+}
+
 pub(super) struct Builder {
     pub(super) func: Function,
     /// 当前 BB 名称
@@ -742,7 +753,7 @@ impl Builder {
                 }
                 Operand::Float(*c, ty.clone())
             },
-            Expr::String { data, .. } => Operand::Str(data.clone()),
+            Expr::String { data, ty, .. } => Operand::Str(data.clone(), string_elem_ty(ty)),
             Expr::Char { v, .. } => Operand::Int(*v),
             Expr::Ident { name, span, ty } => {
                 // 必须用内存表示的本函数局部 (被取址的标量): 一律从内存读, 不看

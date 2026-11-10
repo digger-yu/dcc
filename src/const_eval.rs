@@ -95,14 +95,39 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 label,
             })
         },
+        // `D743`：值位上一枚**类型仍然是数组**的下标表达式，C 的 decay 就是「取它自己的地址」。
+        // 实测 gcc 收 12 形（`int arr[2][2]; int *p = arr[1];`、`int *p = arr[1] + 1;`、
+        // `struct S { int a[2][2]; }; struct S s; int *p = s.a[1];`、`int *p = *arr + 1;`），
+        // 本站旧形全交 `E1006` ⇒ 过拒把真程序判死。
+        // 地址本体**不另算**：直接借下面 `&arr[i]` 那一路（同一枚 `pointee_byte_scale` 缩放）。
+        // 边界看清：`int a[4]; int v = a[0];` 里 `a[0]` 的**类型是 int** ⇒ 不进这一臂，
+        // 仍是「取一枚对象的值」⇒ 照旧不算常量表达式（那一格是 🔴 `D742`）。
+        e @ Expr::Index { .. } if matches!(e.ty(), Type::Array(..)) => eval_full(
+            &Expr::AddrOf {
+                e: Box::new(e.clone()),
+                ty: Type::Ptr(Box::new(crate::ast::QualType::new(e.ty()))),
+                span: crate::diagnostics::Span::point("", 0, 0),
+            },
+            fenv_access,
+        ),
         Expr::AddrOf { e, .. } => match e.as_ref() {
             Expr::Ident { name, .. } => Ok(ConstValue::Addr {
                 name: name.name.clone(),
                 offset: 0,
             }),
             Expr::Index { arr, idx, .. } => {
-                let arr_name = match arr.as_ref() {
-                    Expr::Ident { name, .. } => name.name.clone(),
+                // `D743`：基址**递归**求（旧形只认裸 `Ident` ⇒ `&s.a[1]`、`&m[i][j]` 这一族折不出来）。
+                // 对旧形等价：裸 `Ident` 的基址偏移本来就是 0。
+                let base = eval_full(
+                    &Expr::AddrOf {
+                        e: arr.clone(),
+                        ty: Type::Ptr(Box::new(crate::ast::QualType::new(arr.ty()))),
+                        span: crate::diagnostics::Span::point("", 0, 0),
+                    },
+                    fenv_access,
+                )?;
+                let (arr_name, base_off) = match base {
+                    ConstValue::Addr { name, offset } => (name, offset),
                     _ => return Err(ConstEvalError::NotConstant),
                 };
                 let off = eval(idx)?; // 索引必须是编译期整数
@@ -111,7 +136,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 let scale = pointee_byte_scale(&arr.ty()).ok_or(ConstEvalError::NotConstant)?;
                 Ok(ConstValue::Addr {
                     name: arr_name,
-                    offset: off * scale,
+                    offset: base_off + off * scale,
                 })
             },
             // &global_struct.member: 地址常量表达式 (C 标准 6.6.9)
@@ -534,155 +559,78 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
     }
 }
 
-/// 编译期内建函数求值 (如 __builtin_clzll/__builtin_ctzll/__builtin_popcountll)。
-/// 仅当参数是常量整数时返回 Some; 否则返回 None 让外层走 NotConstant。
-fn eval_intrinsic(name: &str, args: &[Expr]) -> Result<Option<i128>, ConstEvalError> {
-    let argc = args.len();
-    let take1 = |args: &[Expr]| -> Result<i128, ConstEvalError> { eval(&args[0]) };
-    match name {
-        "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" if argc == 1 => {
-            let v = take1(args)?;
-            if v == 0 {
-                return Ok(Some(0));
-            } // GCC 约定: 输入 0 时结果未定义, 取 0
-            let bits = match name {
-                "__builtin_clz" => 32,
-                "__builtin_clzl" => {
-                    if cfg!(target_pointer_width = "64") {
-                        64
-                    } else {
-                        32
-                    }
-                },
-                _ => 64,
-            };
-            // 截断到对应类型宽度, 避免超宽零扩展影响前导零计数
-            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-            let truncated = (v as u128) & mask;
-            let lz = if truncated == 0 {
-                bits as u32
-            } else {
-                128 - truncated.leading_zeros()
-            };
-            Ok(Some(bits as i128 - lz as i128))
-        },
-        "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" if argc == 1 => {
-            let v = take1(args)?;
-            if v == 0 {
-                return Ok(Some(0));
-            } // GCC 约定: 输入 0 时结果未定义, 取 0
-            Ok(Some((v as u64).trailing_zeros() as i128))
-        },
-        "__builtin_ffs" | "__builtin_ffsl" | "__builtin_ffsll" if argc == 1 => {
-            let v = take1(args)?;
-            if v == 0 {
-                return Ok(Some(0));
+/// `D3`: 折叠运算本体，唯一一份。`bits` 来自那张唯一的内置符号表
+/// ([`crate::cpp::builtin_symbols::const_fold`]) —— 名字、元数、宽度都不在这里。
+fn apply_fold(fold: crate::cpp::builtin_symbols::BuiltinFold, bits: u32, v: i128) -> i128 {
+    use crate::cpp::builtin_symbols::BuiltinFold;
+    let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+    let truncated = (v as u128) & mask;
+    match fold {
+        BuiltinFold::Clz => {
+            if v == 0 || truncated == 0 {
+                // GCC 约定: 输入 0 时结果未定义, 取 0
+                return 0;
             }
-            // 截断到对应类型宽度, 避免超宽零扩展影响
-            let bits = match name {
-                "__builtin_ffs" => 32,
-                "__builtin_ffsl" => {
-                    if cfg!(target_pointer_width = "64") {
-                        64
-                    } else {
-                        32
-                    }
-                },
-                _ => 64,
-            };
-            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-            let truncated = (v as u128) & mask;
+            bits as i128 - (128 - truncated.leading_zeros()) as i128
+        },
+        BuiltinFold::Ctz => {
+            if v == 0 {
+                return 0;
+            }
+            (v as u64).trailing_zeros() as i128
+        },
+        BuiltinFold::Ffs => {
             if truncated == 0 {
-                return Ok(Some(0));
+                0
+            } else {
+                truncated.trailing_zeros() as i128 + 1
             }
-            Ok(Some(truncated.trailing_zeros() as i128 + 1))
         },
-        "__builtin_bswap16" if argc == 1 => {
-            let v = take1(args)?;
-            Ok(Some((v as u16).swap_bytes() as i128))
+        BuiltinFold::Bswap => match bits {
+            16 => (v as u16).swap_bytes() as i128,
+            32 => (v as u32).swap_bytes() as i128,
+            _ => (v as u64).swap_bytes() as i128,
         },
-        "__builtin_bswap32" if argc == 1 => {
-            let v = take1(args)?;
-            Ok(Some((v as u32).swap_bytes() as i128))
-        },
-        "__builtin_bswap64" if argc == 1 => {
-            let v = take1(args)?;
-            Ok(Some((v as u64).swap_bytes() as i128))
-        },
-        // __builtin_clrsb/clrsbl/clrsbll: 计算符号位冗余位数
-        "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" if argc == 1 => {
-            let bits = match name {
-                "__builtin_clrsb" => 32,
-                "__builtin_clrsbl" => {
-                    if cfg!(target_pointer_width = "64") {
-                        64
-                    } else {
-                        32
-                    }
-                },
-                _ => 64,
-            };
-            let v = take1(args)?;
-            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-            let truncated = (v as u128) & mask;
-            // 符号位
+        BuiltinFold::Clrsb => {
             let sign_bit = (truncated >> (bits - 1)) & 1;
-            // 计算与符号位不同的最高位
             let xored = truncated ^ (if sign_bit == 0 { 0 } else { mask });
             if xored == 0 {
-                // 所有位都与符号位相同
-                Ok(Some((bits - 1) as i128))
+                (bits - 1) as i128
             } else {
                 let lz = 128 - xored.leading_zeros();
-                Ok(Some((bits as u32 - lz) as i128 - 1))
+                (bits as u32 - lz) as i128 - 1
             }
         },
-        // __builtin_parity/parityl/parityll
-        "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" if argc == 1 => {
-            let bits = match name {
-                "__builtin_parity" => 32,
-                "__builtin_parityl" => {
-                    if cfg!(target_pointer_width = "64") {
-                        64
-                    } else {
-                        32
-                    }
-                },
-                _ => 64,
-            };
-            let v = take1(args)?;
-            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-            let truncated = (v as u128) & mask;
-            Ok(Some((truncated.count_ones() as i128) & 1))
-        },
-        // __builtin_popcount/popcountl/popcountll
-        "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" if argc == 1 => {
-            let bits = match name {
-                "__builtin_popcount" => 32,
-                "__builtin_popcountl" => {
-                    if cfg!(target_pointer_width = "64") {
-                        64
-                    } else {
-                        32
-                    }
-                },
-                _ => 64,
-            };
-            let v = take1(args)?;
-            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-            let truncated = (v as u128) & mask;
-            Ok(Some(truncated.count_ones() as i128))
-        },
-        _ => {
-            // Unknown __builtin_* functions are not silently ignored;
-            // return a distinct error so callers can differentiate from
-            // non-builtin calls that are simply not constant.
-            if name.starts_with("__builtin_") {
-                return Err(ConstEvalError::NotConstant);
-            }
-            Ok(None)
-        },
+        BuiltinFold::Parity => (truncated.count_ones() as i128) & 1,
+        BuiltinFold::Popcount => truncated.count_ones() as i128,
+        BuiltinFold::Abs => v.wrapping_abs(),
     }
+}
+
+/// `D3`: C 前端在**实参是一枚整数字面量**时想当场折掉折叠内建 —— 问的是同一座表，
+/// 运算走 [`apply_fold`]。旧写法在 parser 里按名字列了三段（bswap / popcount / abs），
+/// 其中 `__builtin_bswap16` 因为把 16 位的量交给 `u64::swap_bytes` 而交出
+/// `0x3412_0000_0000_0000`（g++ `13330`）—— 这正是「第二套知识各算各的宽度」的形状。
+pub fn fold_int_intrinsic(name: &str, v: i128) -> Option<i128> {
+    let (fold, bits) = crate::cpp::builtin_symbols::const_fold(name)?;
+    Some(apply_fold(fold, bits, v))
+}
+
+/// 编译期内建函数求值 (`__builtin_clzll` / `__builtin_popcount` / …)。
+/// 仅当参数是常量整数时返回 Some; 否则交回 None 让外层走 NotConstant。
+fn eval_intrinsic(name: &str, args: &[Expr]) -> Result<Option<i128>, ConstEvalError> {
+    // 表里没登记这一位 ⇒ 不是可折叠内建，交回 None 由外层决定。旧写法在这里还有一条
+    // 「按 `__builtin_` 前缀响亮地不当常量」的分支，而唯一的调用点 (`eval_full` 的
+    // `Expr::Call`) 把 `None` 与 `Err(NotConstant)` 折叠成同一件事 ⇒ 那一支从来不是行为
+    // 差异，只是第二份「什么算内建名字」的知识，随本条一并删掉。
+    let Some((fold, bits)) = crate::cpp::builtin_symbols::const_fold(name) else {
+        return Ok(None);
+    };
+    if args.len() != 1 {
+        return Ok(None);
+    }
+    let v = eval(&args[0])?;
+    Ok(Some(apply_fold(fold, bits, v)))
 }
 
 /// 语句表达式 `({ ... })` 编译期求值.
@@ -1013,13 +961,39 @@ fn cmp_binop_values<F: Fn(i128, i128) -> i128>(
     f: F,
 ) -> Result<ConstValue, ConstEvalError> {
     if let (&ConstValue::Int(a), &ConstValue::Int(b)) = (&lv, &rv) {
-        let unsigned_cmp =
-            matches!(&l.ty(), Type::UInt | Type::ULong | Type::ULongLong | Type::UInt128)
-                || matches!(&r.ty(), Type::UInt | Type::ULong | Type::ULongLong | Type::UInt128);
-        let a = normalize_int_value(a, &l.ty());
-        let b = normalize_int_value(b, &r.ty());
-        let res = if unsigned_cmp {
-            f(a as u128 as i128, b as u128 as i128)
+        // 🔴 `D972`：两侧都是整数常量时，比较必须在**常见算术转换**之后的那一枚类型里做
+        // (C11 6.3.1.8)。下面这条新臂替掉的旧写法有两枚各自独立的缺陷（少一枚都照不出全部
+        // 现量）：① 判据写作「任一操作数无符号 ⇒ 按无符号比」，于是 `long` 对 `unsigned int`
+        // 也被拉去按无符号比 —— LP64 上 `long` 装得下全部 `unsigned int`，真判据是那枚
+        // **带符号**的 `long`；② 所谓「按无符号比」写作 `v as u128 as i128`，那是**位模式
+        // 恒等**（`-1i128 as u128 as i128 == -1`），闭包拿到的仍是带符号值 ⇒ 整条无符号臂
+        // 空转，混符号比较一律按带符号出结果（现量：`(1ULL > -1LL)` 本站 1／gcc 0）。
+        // 先按公共类型规范化一次：无符号侧由此零扩展、带符号侧符号扩展，两枚缺陷同时消。
+        let (lt, rt) = (l.ty(), r.ty());
+        let common = if int_type_bits(&lt).is_some() && int_type_bits(&rt).is_some() {
+            lt.usual_arith_type(&rt)
+        } else {
+            // 非整数那一族的两侧（指针位模式以 `ConstValue::Int` 承载）仍走下面的旧口径
+            // ⇒ 本站不动它们（🟢 `D960`/`D963` 的现量都在整数这一侧）。
+            let unsigned_cmp =
+                matches!(&lt, Type::UInt | Type::ULong | Type::ULongLong | Type::UInt128)
+                    || matches!(&rt, Type::UInt | Type::ULong | Type::ULongLong | Type::UInt128);
+            let a = normalize_int_value(a, &lt);
+            let b = normalize_int_value(b, &rt);
+            return Ok(ConstValue::Int(if unsigned_cmp {
+                f(a as u128 as i128, b as u128 as i128)
+            } else {
+                f(a, b)
+            }));
+        };
+        let a = normalize_int_value(a, &common);
+        let b = normalize_int_value(b, &common);
+        let res = if is_unsigned_int_ty(&common) {
+            // `f` 只能是 i128 上的纯比较（`<` `<=` `>` `>=` `==` `!=`）⇒ 先把公共类型的值映成
+            // 一枚**单调**的 i128 键再交给它：公共类型 ≤64 位时无符号侧已零扩展成非负，翻最高
+            // 位不改判据；`__uint128_t` 的值域跨过 i128 的分界，不翻就倒序（现量 `ZT23`）。
+            let key = |v: i128| ((v as u128) ^ (1u128 << 127)) as i128;
+            f(key(a), key(b))
         } else {
             f(a, b)
         };
@@ -1832,5 +1806,82 @@ mod tests {
             ty: Type::Void,
         };
         assert_eq!(eval_full(&se, false), Ok(ConstValue::Int(0)));
+    }
+
+    /// 折叠一枚比较时，两侧的值必须先落到**常见算术转换**的那一枚类型里。
+    ///
+    /// 🔴 `D972` 正面本（期望值 = 宿主 gcc 现量，尺面 `forms_zt_all.tsv` 26 形 × `-std=gnu23` × 两档，
+    /// 机读 `.work_tmp/st_d972/value_pre_all.json` ⇒ `value_post_all.json`；生成器 `gen_d972.py`）。
+    /// 修前十枚不齐：ZT1 gcc=0 本站修前=1 / ZT12 gcc=0 本站修前=1 / ZT2 gcc=1 本站修前=0 / ZT23 gcc=1 本站修前=0 / ZT24 gcc=1 本站修前=0 / ZT25 gcc=0 本站修前=1 / ZT26 gcc=0 本站修前=1 / ZT3 gcc=1 本站修前=0 / ZT4 gcc=1 本站修前=0 / ZT7 gcc=0 本站修前=1。
+    /// 旧臂两枚缺陷各照一角：判据「任一操作数无符号」在 `ZT15`/`ZT16` 那一族把**该按带符号**的
+    /// `long long` 拉去按无符号；`v as u128 as i128` 是位模式恒等 ⇒ 无符号臂空转，混符号那七枚
+    /// 全部按带符号出结果。`__uint128_t` 三枚（`ZT23`/`ZT24`/`ZT25`）要的是**单调键**那一臂。
+    #[test]
+    fn d972_a_folded_comparison_is_evaluated_in_the_common_arithmetic_type() {
+        let cases: Vec<(&str, BinOp, i128, Type, i128, Type, i128)> = vec![
+            ("ZT1", BinOp::Gt, 1, Type::ULongLong, -1, Type::Long, 0), // 混符号：`unsigned long long` 对 `long` ⇒ 公共类型是无符号那枚
+            ("ZT2", BinOp::EqEq, 4294967295, Type::UInt, -1, Type::Int, 1), // `unsigned` 对 `-1` ⇒ `-1` 折成 4294967295
+            ("ZT3", BinOp::Gt, -1, Type::Int, 1, Type::UInt, 1), // `int -1` 对 `unsigned 1` ⇒ 无符号侧赢
+            ("ZT4", BinOp::Lt, 0, Type::ULong, -1, Type::Long, 1), // `unsigned long` 对 `long -1` ⇒ 零扩展
+            ("ZT5", BinOp::Ge, 5, Type::ULong, 5, Type::Long, 1), // 同值反面锚
+            ("ZT6", BinOp::Ne, 0, Type::ULongLong, -1, Type::ULongLong, 1), // 两侧同无符号（旧臂的 `as u128 as i128` 在此空转）
+            ("ZT7", BinOp::Gt, 3, Type::UInt, -4, Type::SChar, 0), // 窄带符号侧：提升后仍落公共类型 `unsigned int`
+            ("ZT8", BinOp::Gt, 200, Type::UChar, -1, Type::SChar, 1), // 反面锚：两侧都提升成 `int` ⇒ 该按带符号比
+            ("ZT9", BinOp::Gt, 200, Type::Short, -1, Type::SChar, 1), // 反面锚：同上（`short`/`signed char` 都进 `int`）
+            ("ZT10", BinOp::Gt, 2, Type::UInt, 3, Type::UInt, 0), // 反面锚：两侧同号
+            ("ZT11", BinOp::Gt, -2, Type::Int, 3, Type::Int, 0), // 反面锚：两侧同号
+            ("ZT12", BinOp::Lt, -1, Type::Long, 0, Type::ULong, 0), // `long -1` 对 `unsigned long 0` ⇒ 公共类型无符号
+            ("ZT13", BinOp::Le, 7, Type::ULong, 8, Type::Long, 1), // 公共类型 `unsigned long`（同秩取无符号）
+            ("ZT15", BinOp::Lt, 1, Type::UInt, -1, Type::LongLong, 0), // **旧判据那一面**：`long long` 秩高且装得下 ⇒ 按带符号
+            ("ZT16", BinOp::Lt, -1, Type::LongLong, 1, Type::UInt, 1), // 与 `ZT15` 同一枚比较的左右互换 ⇒ 公共类型仍是 `long long`（带符号）
+            ("ZT17", BinOp::Gt, 4294967295, Type::UInt, 1000, Type::UInt, 1), // `0u - 1u` 折出的无符号回绕值
+            ("ZT18", BinOp::Gt, 18446744073709551615, Type::ULong, 1000, Type::ULong, 1), // `0UL - 1UL` 折出的 64 位回绕值
+            ("ZT19", BinOp::Gt, -1, Type::ULong, 1000, Type::ULong, 1), // `char -1` 经 `(unsigned long)` 后零扩展
+            ("ZT20", BinOp::EqEq, 3, Type::Int, 3, Type::UInt, 1), // 同值混符号反面锚
+            ("ZT23", BinOp::Gt, (1i128 << 127), Type::UInt128, 1, Type::UInt128, 1), // `__uint128_t` 跨 i128 分界 ⇒ 须单调键
+            ("ZT24", BinOp::Gt, -1, Type::UInt128, 5, Type::Int, 1), // 无符号 128 位对带符号小值
+            ("ZT25", BinOp::Gt, 3, Type::Int, -1, Type::UInt128, 0), // 同一枚的左右互换
+            ("ZT26", BinOp::Lt, -1, Type::Int128, 1, Type::UInt128, 0), // 有符号 128 位对无符号 128 位 ⇒ 公共类型无符号
+        ];
+        for (tag, op, a, lt, b, rt, want) in cases {
+            let lit = |v: i128, t: Type| Expr::Int {
+                v,
+                span: Span::point("t.c", 1, 1),
+                ty: t,
+            };
+            let e = Expr::Binop {
+                op,
+                l: Box::new(lit(a, lt)),
+                r: Box::new(lit(b, rt)),
+                span: Span::point("t.c", 1, 1),
+                ty: Type::Int,
+            };
+            assert_eq!(
+                eval(&e),
+                Ok(want),
+                "{}: 折叠比较没按常见算术转换取值（期望 = 宿主 gcc 现量）",
+                tag
+            );
+        }
+    }
+
+    /// 反面：比较的两侧**不是**整数类型（指针位模式那一族）时，本枚新臂不许碰旧口径。
+    /// 尺面 `ZT21`（`int arr[2]; int *p = arr; p > (int *)0;`，宿主与本站逐档同读 = 0，
+    /// 机读同上 JSON）⇒ 新臂的类型守卫（两侧都要 `int_type_bits` 有值）必须留在。
+    #[test]
+    fn d972_the_non_integer_operand_pair_keeps_the_previous_folding_path() {
+        let p = |v: i128| Expr::Int {
+            v,
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(crate::ast::QualType::new(Type::Int))),
+        };
+        let e = Expr::Binop {
+            op: BinOp::Gt,
+            l: Box::new(p(16)),
+            r: Box::new(p(0)),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Int,
+        };
+        assert_eq!(eval(&e), Ok(1), "指针两侧的位模式比较不该被整数那一臂改写");
     }
 }

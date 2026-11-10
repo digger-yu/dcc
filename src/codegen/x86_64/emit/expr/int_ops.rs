@@ -414,7 +414,10 @@ impl Codegen {
         //    旧写法只在 `lv_sz == 4 && 有符号 int` 时发一枚 `mov eax, eax`，
         //    1/2 字节左值完全不归约（`u8 *q; long v = (*q += 300)` 实测 gcc 44 /
         //    dcc 300），且 4 字节无符号左值漏掉零扩展。
-        self.reduce_assign_value_to_lvalue(0, &lv_ty);
+        //    `rty` 是「结果此刻躺在哪」：本路径的 `binop` 只有整型臂（无 SSE/x87），
+        //    结果就是一个 64 位寄存器里的整数，所以 `bool` 左值按 64 位判非零
+        //    （`b += 3L` 的 `0x1_0000_0000` 按 32 位判会答「假」）。
+        self.reduce_assign_value_to_lvalue(0, &lv_ty, &Type::Long);
         // 8. 恢复地址并存储
         self.pop(1); // pop rcx (address)
         match lv_sz {
@@ -586,9 +589,28 @@ impl Codegen {
     ///   `unsigned int ui[8]; long v = (ui[0] = 0x100000005ULL);`  gcc 5 / dcc 4294967301
     /// 与 `gen_int_narrow_cast` 的 `Type::Int` 分支不同，这里不能「什么都不做」：
     /// 那一支假定后续按 4 字节重新读取，而本函数的结果会原样交给更宽的使用点。
-    pub(crate) fn reduce_assign_value_to_lvalue(&mut self, reg: u8, lty: &Type) {
+    ///
+    /// `rty` 是**结果值此刻的类型**（宽度决定整型判据的 `test` 尺寸，种类决定
+    /// `bool` 目标问哪条通道：GP / `xmm0` / `st(0)` / 复数内存对），不是左值类型。
+    pub(crate) fn reduce_assign_value_to_lvalue(&mut self, reg: u8, lty: &Type, rty: &Type) {
         if !Self::is_integer_type(lty) && !matches!(lty, Type::Enum(..)) {
             // 浮点 / 复数 / 聚合 / 指针左值各有自己的值模型（值通道不同），不在此列
+            return;
+        }
+        // D332 [conv.bool]：`bool` 不是「1 字节的整数」，它是**真值** 0/1。
+        // 按宽度截断对它不成立 —— `bool a = 5;` 存 5、`bool a = 3.5;` 存 3
+        // （两条都 rc=0、无警告），而 [conv.bool]/1 要 1。判据与语句/分支条件
+        // 共用 `emit_truth_flags_in`（「与同类型的零不相等」），这里只把它的结果
+        // 变成落槽用的 0/1。宽度取 64 位：`0x1_0000_0000` 的低字节是 0，按 8 位
+        // 判会答「假」，而 C 说它非零 ⇒ 真。
+        //
+        // D336 补的那一步：判据必须问**源类型**。只按左值类型再判一次，读的是
+        // 源通道里的残值 —— 复数源的寄存器里躺的是配对地址，实测
+        // `g_bool = vc;`（`vc = 0.0+0.0i`）得 **1** 而 gcc 得 0；`float`/`double`
+        // 源更糟，值根本不在 GP 里。交付到 `bool` 目标的唯一出口是
+        // `convert_implicit_value_in_reg`，这里把 `bool` 那一支整个交给它。
+        if matches!(lty, Type::Bool) {
+            self.convert_implicit_value_in_reg(reg, lty, rty);
             return;
         }
         let signed = match lty {
@@ -611,16 +633,86 @@ impl Codegen {
         self.emit_insn_expect(&insn);
     }
 
+    /// D332：「一个值此刻在寄存器里，要按**目标类型**交付」的唯一出口。
+    ///
+    /// `bool` 目标不是「截断到 1 字节」，而是真值归一：判据仍然只有一份
+    /// （`emit_truth_flags_in`，即「与同类型的零不相等」），所以源的通道
+    /// （GP / `xmm0` / x87 `st(0)` / 复数内存对 / `rax:rdx`）由那个函数自己去认，
+    /// 这里只负责把标志变成落槽用的 0/1。其余目标类型沿用
+    /// [`convert_assign_rhs_in_reg`](Self::convert_assign_rhs_in_reg) 的
+    /// 「浮点→整型 + 按左值宽度归约」。
+    pub(crate) fn convert_implicit_value_in_reg(&mut self, reg: u8, tgt: &Type, src: &Type) {
+        if !matches!(tgt, Type::Bool) {
+            self.convert_assign_rhs_in_reg(reg, tgt, src);
+            return;
+        }
+        if matches!(src, Type::Bool) {
+            return; // 已经是 bool, 恒等
+        }
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::emit::gas::{REG64 as GAS_REG64, REG8 as GAS_REG8};
+        self.emit_truth_flags_in(src, reg);
+        if self.is_scalar_float_channel_ty(src) && reg != 0 {
+            // 浮点臂把 0/1 交付在求值基址上 (那是它唯一的落点); `mov` 不碰标志,
+            // 下面的 setne 仍然读得到刚才那次 test 的 ZF。
+            self.mov(reg, 0);
+        }
+        let n64 = &GAS_REG64[(reg & 15) as usize];
+        let n8 = &GAS_REG8[(reg & 15) as usize];
+        self.emit_insn_expect(
+            &Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Ne, reg)
+                .with_gas(format!("setne {n8}")),
+        );
+        self.emit_insn_expect(
+            &Insn::mov_ext(false, Width::B8, Width::B64, reg, reg)
+                .with_gas(format!("movzbq {n8}, {n64}")),
+        );
+    }
+
+    /// D332：声明初始化「右值 → 新建对象」这一步的唯一出口。
+    ///
+    /// 与 [`convert_implicit_value_in_reg`](Self::convert_implicit_value_in_reg) 的
+    /// 差别只在**宽度归约**那一步：赋值的目的可能是寄存器、结果紧接着还要被当值复用，
+    /// 所以必须先规范化；声明初始化下一步就是 `mov_to_stack`，而那条存本身已按对象宽度
+    /// 截断（1/2/4 → `emit_store`，寄存器家 → `mov_reg_truncate` 的 movzbl/movzwl/movl），
+    /// 于是归约在这里要么冗余、要么无效（窄存本来就把高位丢掉）。实测把赋值版接上去的
+    /// 代价：每个 `int` 局部初始化前多一条 `movslq %eax,%rax`（反汇编快照
+    /// `va_arg_simple`、`nested_func` 两枚因此变红）。保留的仍是那两类真正的隐式转换：
+    /// [conv.fpint]（浮点→整型）与 [conv.bool]（真值归一）。
+    pub(crate) fn convert_implicit_init_value_in_reg(&mut self, reg: u8, tgt: &Type, src: &Type) {
+        if matches!(tgt, Type::Bool) {
+            self.convert_implicit_value_in_reg(reg, tgt, src);
+            return;
+        }
+        // D336: 复数初值交进标量对象 = 先取实部, 此后源就是它的内型。
+        let src = self.complex_to_scalar_take_real(reg, src, tgt);
+        if matches!(src, Type::Float | Type::Double | Type::LongDouble)
+            && Self::is_integer_type(tgt)
+        {
+            self.emit_implicit_float_to_int(reg, &src, tgt);
+        }
+    }
+
     /// 赋值右值进内存左值之前的完整归约：先把浮点右值按左值内型截断，再按左值宽度
     /// 归约结果。内存左值路径原先两者都缺，于是 `u8 a[1]; a[0] = 300.5;` 把 double
     /// 位模式的低字节当整数写进内存（实测 dcc 读出 0x18，gcc 读出 44）。
     pub(crate) fn convert_assign_rhs_in_reg(&mut self, reg: u8, lty: &Type, rty: &Type) {
-        if matches!(rty, Type::Float | Type::Double | Type::LongDouble)
+        // D336：源是复数而左值是标量时，先按 GCC 扩展取**实部**，之后每一步看到的
+        // 源类型就是那个内型 —— 复数→标量这条轴只有一份出处
+        // (`complex_to_scalar_take_real`)，本站不在这里再写第二条。
+        let src = self.complex_to_scalar_take_real(reg, rty, lty);
+        // `bool` 左值**不能**先截断再判：`is_integer_type` 把 `bool` 算作整型，于是
+        // 下面那条 [conv.fpint] 臂会先把 0.4 截成 0，真值判据读到的是这个 0。
+        // 实测（`-O0`/`-O2` 同）：`bool b; b = 0.4;` dcc 0 / gcc 1，而声明形
+        // `bool b = 0.4;` 是对的 —— 它走 `convert_implicit_value_in_reg`，那条路
+        // 直接拿**源类型**问「与同类型的零相等吗」。跳过这条臂即把两形并成一形。
+        if matches!(src, Type::Float | Type::Double | Type::LongDouble)
             && (Self::is_integer_type(lty) || matches!(lty, Type::Enum(..)))
+            && !matches!(lty, Type::Bool)
         {
-            self.emit_implicit_float_to_int(reg, rty, lty);
+            self.emit_implicit_float_to_int(reg, &src, lty);
         }
-        self.reduce_assign_value_to_lvalue(reg, lty);
+        self.reduce_assign_value_to_lvalue(reg, lty, &src);
     }
 
     pub(crate) fn gen_int_promote(&mut self, dst: u8, ty: &Type) {

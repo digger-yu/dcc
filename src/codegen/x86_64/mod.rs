@@ -60,7 +60,7 @@ mod special;
 pub use self::codegen::{
     AbiClass, AggDst, ArgLoc, Codegen, CustomSecRel, DebugVarLoc, DeferredPushsectionFixup,
     FuncAsmLayout, FuncEmitChunk, GlobalVar, JumpKind, ParallelEmitCtx, ParallelGlobalSnap,
-    PendingCodeRel, PendingJump, SymbolFacts, VaListAddress,
+    PendingCodeRel, PendingJump, SlotSec, SymbolFacts, TDATA_SEC_IDX, VaListAddress,
 };
 
 // ============================================================================

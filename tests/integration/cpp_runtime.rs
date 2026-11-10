@@ -1937,3 +1937,1890 @@ fn cpp_cxx_native_auto_falls_back_for_unsupported() {
         "宿主 cc 编译诊断必须随 D1 一起消失:\n{stderr}"
     );
 }
+
+#[test]
+/// D366：`-O2/-O3` 不许把 `.init_array` 引用的**合成全局初始化函数**当死代码删掉。
+///
+/// 现场：一枚最普通的命名作用域类对象
+/// ```cpp
+/// struct payload { int x; payload():x(3){} };
+/// payload g_p;                       // -O0 绿；-O2 链接期
+///                                    //   undefined reference to `__dcc_global_init_g_p'
+/// ```
+/// `.init_array` 里那条 entry 是 `AddrOf { e: Ident { ty: void(*)() } }`，而跨函数 DCE
+/// 的根判据旧版只认 `Ident { ty: Type::Func(..) }` ⇒ 引用看不见 ⇒ 函数被删 ⇒ 引用还在、
+/// 定义没了（坏 `.o`，红线）。判据改成「`AddrOf` 之下的 `Ident` 就是一次真实引用」。
+///
+/// 断言的是**运行值**（构造真的跑了），不是「链接没报错」——后者在值来自零初始化存储时
+/// 会侥幸绿。同形再钉一枚**类的静态数据成员**（`D362` 那一族的存储期实体），因为它走
+/// 同一个合成 init 函数入口。
+fn cpp_global_dynamic_init_survives_o2_dce() {
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let dir = std::env::temp_dir().join(format!("dcc-d366-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let src = "\
+struct payload {
+  int x;
+  payload() : x(3) {}
+};
+payload g_p;                                    // 命名作用域类对象
+class holder { public: static payload q; };
+payload holder::q;                              // 类的静态数据成员（同一条合成 init 入口）
+int main() {
+  // 两个对象的 ctor 都跑过 ⇒ 两个 x 都是 3；任何一个没跑就是 0。
+  return (g_p.x == 3 && holder::q.x == 3) ? 0 : 1;
+}
+";
+    let p = dir.join("ginit.cpp");
+    fs::write(&p, src).expect("写夹具");
+    for opt in ["-O1", "-O2", "-O3"] {
+        let o = dir.join(format!("ginit{opt}.o"));
+        let exe = dir.join(format!("ginit{opt}.bin"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", opt, "-c", "-o"])
+            .arg(&o)
+            .arg(&p)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{opt} 编译: {}", String::from_utf8_lossy(&c.stderr));
+        let link = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("host g++ link");
+        let link_err = String::from_utf8_lossy(&link.stderr).to_string();
+        assert!(
+            link.status.success(),
+            "{opt} 必须链得过（`.init_array` 引用的初始化函数不许被 DCE 删掉）：{link_err}"
+        );
+        let run = Command::new(&exe).output().expect("run");
+        assert_eq!(
+            run.status.code().unwrap_or(-1),
+            0,
+            "{opt}: 两个动态初值都必须真的跑过（值 3 而不是 0）"
+        );
+        let _ = fs::remove_file(&o);
+        let _ = fs::remove_file(&exe);
+    }
+    // 参照：同一份源 g++ 也判 0（不是本端独有的巧合）。
+    if Command::new("g++").arg("--version").output().is_ok() {
+        let gx = dir.join("ginit_gxx.bin");
+        let g = Command::new("g++")
+            .args(["-std=c++14", "-O2"])
+            .arg(&p)
+            .arg("-o")
+            .arg(&gx)
+            .output()
+            .expect("g++");
+        assert!(g.status.success(), "g++ 参照编译: {}", String::from_utf8_lossy(&g.stderr));
+        let r = Command::new(&gx).output().expect("run g++");
+        assert_eq!(r.status.code().unwrap_or(-1), 0, "g++ -O2 参照");
+        let _ = fs::remove_file(&gx);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// D190：`extern` 的对象声明**不是定义**，命名作用域的定义是**外部链接的强符号**。
+///
+/// 判据分三层，缺一层就会退化成「编得过、链得过、跑起来错」：
+/// 1. **符号形状**（`nm`）：声明侧 TU 必须是 `U g_shared`（未定义外部引用），
+///    定义侧 TU 必须是 `D g_shared`（强定义）。修前声明侧发的是本 TU 的 `b g_shared`
+///    —— 一份零初始化的本地 `.bss`，于是链接照样成功、两个 TU 各读各的。
+/// 2. **跨 TU 的值**：`main` 写、`gdef` 改、`guse` 读，三处必须看到同一个对象。
+///    这条是 `nm` 判据替代不了的：把声明发成**本地定义**也能链上（旧行为），值却错。
+/// 3. **`stderr`**：glibc 的三个标准流对象全是 `extern FILE *` 声明，修前dcc 侧
+///    `fprintf(stderr, ...)` 拿到 NULL 当场 rc=139（编译与链接都 rc=0）。
+#[test]
+fn cpp_extern_object_declaration_is_a_reference_not_a_definition() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let hdr = "extern int g_shared;\nextern const int g_ro;\nint bump(int by);\nint read_shared();\n";
+    // TU1: 定义侧 —— 只有它拥有 g_shared 的存储。
+    let tu_def = format!(
+        "#include <cstdio>\n{hdr}int g_shared = 0;\nconst int g_ro = 41;\n\
+         int bump(int by) {{ g_shared += by; return g_shared; }}\n"
+    );
+    // TU2: 声明侧 + 读取。
+    let tu_use = format!(
+        "#include <cstdio>\n{hdr}int read_shared() {{ return g_shared; }}\n\
+         int read_ro() {{ return g_ro; }}\n\
+         int probe() {{ return read_ro(); }}\n"
+    );
+    // TU3: main，既写又读, 还经 stderr 打一行（标准流是 `extern FILE *` 声明）。
+    let tu_main = format!(
+        "#include <cstdio>\n{hdr}int read_ro();\n\
+         int main() {{ g_shared = 7; printf(\"A %d\\n\", read_shared());\n\
+         printf(\"B %d\\n\", bump(2)); printf(\"C %d\\n\", read_shared());\n\
+         printf(\"D %d\\n\", read_ro()); fprintf(stderr, \"E stderr-ok\\n\");\n\
+         fflush(stderr); return 0; }}\n"
+    );
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let mut objs = Vec::new();
+    let mut srcs = Vec::new();
+    for (tag, src) in [("def", tu_def), ("use", tu_use), ("main", tu_main)] {
+        let p = dir.join(format!("dcc-d190-{tag}-{pid}.cpp"));
+        let o = dir.join(format!("dcc-d190-{tag}-{pid}.o"));
+        fs::write(&p, &src).unwrap();
+        let c = Command::new(dcc)
+            .args(["-c", "-std=gnu++14", "-O0", "-o"])
+            .arg(&o)
+            .arg(&p)
+            .output()
+            .expect("dcc");
+        srcs.push(p.clone());
+        objs.push(o.clone());
+        assert!(c.status.success(), "d190 {tag} compile: {}", String::from_utf8_lossy(&c.stderr));
+        let _ = fs::remove_file(&p);
+    }
+
+    // 1) 符号形状：声明侧引用必须是 `U`，定义侧必须是强 `D`。
+    let nm = |o: &std::path::Path| -> String {
+        let out = Command::new("nm").arg(o).output().expect("nm");
+        assert!(out.status.success(), "nm 失败");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let use_sym = nm(&objs[1]);
+    assert!(
+        use_sym.lines().any(|l| l.trim_end().ends_with("U g_shared")),
+        "D190: 声明侧 TU 必须把 `extern int g_shared;` 落成未定义外部引用 `U g_shared`，\
+         实际:\n{use_sym}"
+    );
+    for bad in ["b g_shared", "B g_shared", "d g_shared"] {
+        assert!(
+            !use_sym.lines().any(|l| l.trim().ends_with(bad)),
+            "D190: 声明侧不许为 `g_shared` 分配本 TU 存储（旧行为是 `{bad}`）:\n{use_sym}"
+        );
+    }
+    let def_sym = nm(&objs[0]);
+    assert!(
+        def_sym.lines().any(|l| l.split_whitespace().last() == Some("g_shared")
+            && l.split_whitespace().nth(1) == Some("D")),
+        "D190: 定义侧必须发外部链接的强定义 `D g_shared`，实际:\n{def_sym}"
+    );
+
+    // 2)+3) 链接后跑值：跨 TU 的同一个对象 + stderr 走得通。
+    let exe = dir.join(format!("dcc-d190-{pid}"));
+    let link = Command::new("g++")
+        .arg("-no-pie")
+        .args(&objs)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("link");
+    assert!(link.status.success(), "d190 link: {}", String::from_utf8_lossy(&link.stderr));
+    for o in &objs {
+        let _ = fs::remove_file(o);
+    }
+    let run = Command::new(&exe).output().expect("run d190 binary");
+    let _ = fs::remove_file(&exe);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "D190: 三 TU 程序退出码 {:?}（rc=139 = `stderr` 是 NULL；rc=None = 被信号杀）",
+        run.status.code()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "A 7\nB 9\nC 9\nD 41\n",
+        "D190: 跨 TU 全局的值必须与 g++ 逐行相同（g++ 实测 A 7 / B 9 / C 9 / D 41）"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr),
+        "E stderr-ok\n",
+        "D190: `fprintf(stderr, ...)` 必须写到真正的外部 `stderr` 对象上 —— \
+         修前那一形是 rc=139"
+    );
+    let _ = srcs;
+}
+
+/// `D534` 的**静默错值**那一半：重载决议只读类型，而标量那一格的 cv 不在类型里，于是
+/// `ov (vl)` 会选中 `ov (int&)` —— 程序照编照跑，只是**跑错了分支**（`§0` 红线：不许拿
+/// 一份静默错的 `.o` 换一声响）。这里逐形与 g++ 编出来的同一程序比退出码。
+#[test]
+fn cpp_cv_qualified_argument_selects_the_cv_overload() {
+    let dir = std::env::temp_dir().join(format!("dcc-d534-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "volatile int vl = 6;\nint gi = 1;\nconst int ci = 8;\n",
+        "struct W { int m; volatile int vm; };\nW w = {5, 6};\n",
+        "volatile int varr [2] = {1, 2};\n",
+        "int seen = 0;\n",
+        "void ov (int& x) { x = x + 1; seen = seen * 10 + 1; }\n",
+        "void ov (volatile int& x) { x = x + 10; seen = seen * 10 + 2; }\n",
+        "void ov (const int& x) { seen = seen * 10 + 3; }\n",
+        "void ov (const volatile int& x) { seen = seen * 10 + 4; }\n",
+    );
+    // (名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, i32); 3] = [
+        // L I K —— 三枚各走自己那一支。修前两枚 volatile 的走成 `int&`（矩阵 `e31`/`e35`
+        // 量出的是 `I` 与 `D 7`，即只加 1 不加 10），`ov (ci)` 则整调用被拒（`e33` 假拒）。
+        ("mix", "ov (vl); ov (gi); ov (ci); return seen;", 213),
+        // L L I —— volatile 数组元素与 volatile 成员
+        ("vol-elt", "ov (varr [1]); ov (w.vm); ov (gi); return seen;", 221),
+        // V L I —— const volatile 引用接住 volatile 源 (seen = 421, 退出码按 mod 256 是 165,
+        // 两侧实测同一枚 165)
+        ("cv-arg", "ov (const_cast<const volatile int&>(vl)); ov (vl); ov (gi); return seen;", 165),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译 {name} 失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// `D535` 站的运行期件: 别名拼法写出的 cv 实参要选到与 g++ 同一支重载。
+// 修前这些形是**静默走错支**（`/tmp/d535` 矩阵 `f11`/`f12`: g++ 打印 `L`/`K` 并加 10,
+// dcc 选中 `int&` 那一支打印 `I` 并加 1）—— 值面看不出错, 只有退出码分得开。
+// 每一支的候选唯一合式（`D534` 的可行性筛已经站得住）, 所以这一枚件钉的是「别名那一格
+// 的 cv 读得到」, 不是 `D539` 记的「两支都合式时谁更special」。
+#[test]
+fn cpp_alias_cv_argument_selects_the_cv_overload() {
+    let dir = std::env::temp_dir().join(format!("dcc-d535-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "typedef volatile int vi;\n",
+        "typedef const int cit;\n",
+        "typedef volatile int arr_t [2];\n",
+        "typedef cit citx;\n",
+        "using vu = volatile int;\n",
+        "vi v = 3;\ncit c = 4;\nint gi = 5;\narr_t a = {7, 8};\nvu u = 9;\ncitx cx = 6;\n",
+        "struct W { cit cm; vi vm; };\nW w = {11, 12};\n",
+        "int seen = 0;\n",
+        "void ov (int& x) { x = x + 1; seen = seen * 10 + 1; }\n",
+        "void ov (volatile int& x) { x = x + 10; seen = seen * 10 + 2; }\n",
+        "void ov (const int& x) { seen = seen * 10 + 3; }\n",
+        "void ov (const volatile int& x) { seen = seen * 10 + 4; }\n",
+    );
+    // (名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, i32); 4] = [
+        // L K I —— 别名 const 走 `const int&`、别名 volatile 走 `volatile int&`、普通 int 走 `int&`
+        ("alias-mix", "ov (v); ov (c); ov (gi); return seen;", 231),
+        // 数组体别名 (`typedef volatile int arr_t [2]`) 的元素: L 且加 10 → seen 2 + a[1] 18
+        ("array-alias-element", "ov (a [1]); return seen + a [1];", 20),
+        // `using vu = volatile int` 与链式别名 `typedef cit citx` 各一枚: L K
+        ("using-and-chained", "ov (u); ov (cx); return seen;", 23),
+        // 类内字段写成别名 (`struct W { cit cm; vi vm; }`): K L
+        ("field-alias-types", "ov (w.cm); ov (w.vm); return seen;", 32),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// `D538` 站的运行期件: 数组交进指针那一次退化带着「数组那一格」的 cv 时，
+// **重载选定**与**被调方的写**都要与 g++ 同码。修前退化不带 cv ⇒ 三支候选全合式、
+// 按声明序走 `int*` 那一支（静默走错支 + 被调方写进 const/volatile 那一片）。
+// 退出码全部由 g++ 实测（`/tmp/d538r`），本站不许把期望值写成推理值。
+#[test]
+fn cpp_array_decay_selects_the_cv_overload_and_writes_back() {
+    let dir = std::env::temp_dir().join(format!("dcc-d538-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "int a [2] = {1, 2};\n",
+        "const int ca [2] = {3, 4};\n",
+        "volatile int va [2] = {5, 6};\n",
+        "typedef const int cit;\n",
+        "typedef volatile int arr_t [2];\n",
+        "cit cc [2] = {7, 8};\n",
+        "arr_t ga = {9, 10};\n",
+        "void ov (int* p) { seen = seen * 10 + 1; if (p) *p = *p + 100; }\n",
+        "void ov (const int* p) { seen = seen * 10 + 2; }\n",
+        "void ov (volatile int* p) { seen = seen * 10 + 3; if (p) *p = *p + 1000; }\n",
+    );
+    // (名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, i32); 7] = [
+        ("decay-select-plain-const-vol", "ov (a); ov (ca); ov (va); return seen;", 123),
+        ("decay-write-through-plain", "ov (a); return seen + a [0];", 102),
+        ("decay-write-through-volatile", "ov (va); return seen + va [0];", 240),
+        ("decay-alias-const-array", "ov (cc); return seen;", 2),
+        ("decay-alias-volatile-array-body", "ov (ga); return seen + ga [0];", 244),
+        ("decay-arithmetic-arg", "ov (a + 1); return seen + a [1];", 103),
+        ("decay-addr-of-element", "ov (&ca [0]); return seen;", 2),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的分支必须与 g++ 同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D538` 第四张面（`?:` 公共类型在退化之后算）的运行期牙齿：条件式选中的那一支要交
+/// **数组自己的地址**，写进去要看得见、`const` 那一支不许被拷成值。
+/// 退出码全部先用 g++ 逐形量过 (`/tmp/d543rt`)。
+#[test]
+fn cpp_conditional_after_array_decay_delivers_the_same_pointer() {
+    let dir = std::env::temp_dir().join(format!("dcc-d543-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int a [2] = {1, 2};\n",
+        "int b [2] = {3, 4};\n",
+        "const int ca [2] = {5, 6};\n",
+        "const int cb [2] = {7, 8};\n",
+        "int n = 2;\n",
+        "struct WI { int* valp; int val [2]; int which;\n",
+        "  const int* get_val () const { return which ? valp : val; } };\n",
+    );
+    // (名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, i32); 8] = [
+        ("tern-write-through-common", "int* p = n ? a : b; p [0] = 9; return a [0] + b [0];", 12),
+        ("tern-read-after-decay", "const int* q = n ? a : ca; a [1] = 8; return q [1];", 8),
+        ("tern-pick-second-branch", "n = 0; int* r = n ? a : b; r [0] = 7; return a [0] + b [0];", 8),
+        ("tern-null-arm", "const int* q = n ? 0 : ca; return q ? q [1] : 99;", 99),
+        (
+            "tern-const-method-picks-pointer",
+            "WI w; w.valp = & a [0]; w.val [0] = 11; w.val [1] = 13; w.which = 1;\n\
+             const int* p = w.get_val (); return *p + w.which;",
+            2,
+        ),
+        (
+            "tern-const-method-picks-array",
+            "WI w; w.valp = & a [0]; w.val [0] = 11; w.val [1] = 13; w.which = 0;\n\
+             const int* p = w.get_val (); return *p;",
+            11,
+        ),
+        ("tern-two-const-arrays", "const int* q = n ? ca : cb; return q [1];", 6),
+        ("tern-subscript-result", "return (n ? a : b) [1];", 2),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D539`: 「类指针交进基类指针」那一轴的**档位**必须与 g++ 选同一枚重载。
+///
+/// 夹具与 `/tmp/d539g` (由 `/tmp/mk539g.py` 生成) 逐字同步，`want` 全部取 g++ 实测退出码。
+/// 三面各钉一档：
+///  * **裸上转型 vs 上转型再加 cv** (`g05` / `g07` / `g18`) —— 修前两枚同落 `Inexact`，
+///    声明序决定调哪一枚，`g05` 交 `2` 而 g++ 交 `1`（两支函数体不同值 = 静默错值），
+///    `g18` 更是把 `const C*` 静默剥成 `B*` 之后**收下**；
+///  * **可行性先于排序** (`g10` / `g14` / `g15` / `g17`) —— 修前「根本接不住」的候选
+///    (`m_two (M*)` 对 `const M*`、`f14 (int*)`、`f15 (void*)`、`f17 (X*)`) 与合法那一支
+///    同档，按声明序抢走之后 `coerce_to` 把整个合法调用换成假拒；`f15` 那形还量出
+///    `void*` 与基类指针的相对档位（g++ 选 `B*`）；
+///  * **同一个问句在三条决议臂上共用同一张表** (`g11` 转换构造 / `g12` 成员 / `g04` 声明序
+///    反过来也必须同值) 加**虚基那一臂** (`g09_vbase`) 与**多继承第二基类** (`g09_multi`)。
+#[test]
+fn cpp_class_pointer_upcast_tiers_pick_the_same_overload_as_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d539-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head_q = concat!(
+        "#include <cstdio>\n",
+        "int seen = 0;\n",
+        "struct B { int z; void fb () { seen = seen * 10 + 7; } };\n",
+        "struct A { int a; void fa () { seen = seen * 10 + 8; } };\n",
+        "struct D2 : B { int w; };\n",
+        "struct M : A, B { int m; };\n",
+        "int gi = 1;\n",
+        "void only_b (B*) { seen = seen * 10 + 1; }\n",
+        "void only_cb (const B*) { seen = seen * 10 + 2; }\n",
+        "void h_order_b_first (B*) { seen = seen * 10 + 1; }\n",
+        "void h_order_b_first (const B*) { seen = seen * 10 + 2; }\n",
+        "void h_order_c_first (const B*) { seen = seen * 10 + 2; }\n",
+        "void h_order_c_first (B*) { seen = seen * 10 + 1; }\n",
+        "void h_three (const B*) { seen = seen * 10 + 2; }\n",
+        "void h_three (B*) { seen = seen * 10 + 1; }\n",
+        "void h_three (int*) { seen = seen * 10 + 3; }\n",
+        "void by_ref (B*&) { seen = seen * 10 + 1; }\n",
+        "void by_ref (const B*&) { seen = seen * 10 + 2; }\n",
+        "void m_two (M*) { seen = seen * 10 + 1; }\n",
+        "void m_two (const B*) { seen = seen * 10 + 2; }\n",
+        "void m_two (B*) { seen = seen * 10 + 3; }\n",
+    );
+    let head_e = concat!(
+        "#include <cstdio>\n",
+        "int seen = 0;\n",
+        "struct A { int a; };\n",
+        "struct B : A { int z; };\n",
+        "struct C : B { int w; };\n",
+        "struct V { int v; };\n",
+        "struct B1 : virtual V { int b1; };\n",
+        "struct D1 : B1 { int d1; };\n",
+        "struct X { int x; };\n",
+        "struct W { W (B*) { seen = seen * 10 + 1; } W (const B*) { seen = seen * 10 + 2; } };\n",
+        "struct S { void m (A*) { seen = seen * 10 + 1; } void m (const A*) { seen = seen * 10 + 2; } };\n",
+        "void f14 (int*) { seen = seen * 10 + 1; }\n",
+        "void f14 (B*) { seen = seen * 10 + 2; }\n",
+        "void f15 (void*) { seen = seen * 10 + 1; }\n",
+        "void f15 (B*) { seen = seen * 10 + 2; }\n",
+        "void f17 (X*) { seen = seen * 10 + 1; }\n",
+        "void f17 (B*) { seen = seen * 10 + 2; }\n",
+        "void f18 (B*) { seen = seen * 10 + 1; }\n",
+        "void f18 (const B*) { seen = seen * 10 + 2; }\n",
+        "void f09 (V*) { seen = seen * 10 + 1; }\n",
+    );
+    // (用哪一份头, 名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, &str, i32); 18] = [
+        ("q", "g01_only_b_upcast", "D2 d; D2* p = &d; only_b (p);", 1),
+        ("q", "g03_const_upcast", "D2 d; const D2* cp = &d; only_cb (cp);", 2),
+        ("q", "g04_order_b_first", "D2 d; D2* p = &d; h_order_b_first (p);", 1),
+        ("q", "g05_order_c_first", "D2 d; D2* p = &d; h_order_c_first (p);", 1),
+        ("q", "g06_const_src", "D2 d; const D2* cp = &d; h_order_c_first (cp);", 2),
+        ("q", "g07_three_way", "D2 d; D2* p = &d; h_three (p);", 1),
+        ("q", "g09_multi_second_base", "M mm; M* mp = &mm; m_two (mp);", 1),
+        ("q", "g10_multi_const_src", "M mm; const M* mp = &mm; m_two (mp);", 2),
+        ("q", "g11_ref_identity", "D2 d; B* bp = &d; by_ref (bp);", 1),
+        ("q", "g12_ref_const_src", "D2 d; const B* cbp = &d; by_ref (cbp);", 2),
+        (
+            "q",
+            "g14_member_through_base",
+            "D2 d; B* bp = &d; bp->fb ();",
+            7,
+        ),
+        (
+            "e",
+            "g14_unrelated_ptr_not_viable",
+            "C c; C* p = &c; f14 (p);",
+            2,
+        ),
+        ("e", "g15_void_ptr_vs_base", "C c; C* p = &c; f15 (p);", 2),
+        ("e", "g17_unrelated_class", "C c; C* p = &c; f17 (p);", 2),
+        (
+            "e",
+            "g18_only_const_viable",
+            "C c; const C* cp = &c; f18 (cp);",
+            2,
+        ),
+        ("e", "g09_vbase_upcast", "D1 d; f09 (&d);", 1),
+        ("e", "g11_ctor_axis", "C c; C* p = &c; W w (p);", 1),
+        (
+            "e",
+            "g12_method_tier",
+            "S s; C c; C* p = &c; s.m (p);",
+            1,
+        ),
+    ];
+    for (which, name, body, want) in forms {
+        let head = if which == "q" { head_q } else { head_e };
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D544` 的值面: 「引用形参绑同一枚类型、但多带一层 cv」排在 identity 之后 —— 四条臂
+/// 各自选中哪一枚重载/构造，值必须与 g++ 逐枚同。读数全部来自
+/// `/tmp/d544d`（22 形）与 `/tmp/d544e`（15 形）的 g++ 实测退出码，其中
+/// 只有「两侧同值」的行才进本件；`d07`/`d16`/`d17`/`d18` 与 `e03`/`e04`/`e09`/`e15`
+/// 那几行量的是别的门（`D549`/`D550`/`D551`/`D552`/`D548` 与 `D532`），不写进本件。
+///
+///  * **料源五格** (`d01`–`d08`): 符号 / 别名 / const 对象的字段 / const 数组的下标 /
+///   解引用 —— 每一格都要供出 cv，否则择优只能按声明序抢。
+///  * **volatile 不是 const 的促升** (`d09`/`d10`): 只认同份那一枚是 identity。
+///  * **成员函数 `this`** (`d11`/`d12`)。
+///  * **拷贝构造对拷贝构造** (`d13`–`d16` 的同一形状 + `e11`/`e12`/`e13`): 两枚同为
+///   `CtorKind::Copy`，`TA (const TA&)` 声明在前时修前也赢非 const 实参（实测 100，g++ 200）。
+#[test]
+fn cpp_ref_binding_cv_tier_picks_the_same_overload_as_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d544-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head_d = concat!(
+        "#include <cstdio>\n",
+        "int seen = 0;\n",
+        "int gi = 1;\n",
+        "const int ci = 2;\n",
+        "volatile int vi = 3;\n",
+        "typedef const int cit;\n",
+        "typedef volatile int vit;\n",
+        "cit cix = 5;\n",
+        "vit vix = 6;\n",
+        "int arr[3] = {1, 2, 3};\n",
+        "const int carr[3] = {4, 5, 6};\n",
+        "int *pi = arr;\n",
+        "const int *cpi = arr;\n",
+        "struct H { int f; };\n",
+        "const H ch = {9};\n",
+        "struct C { void g () { seen = 1; } void g () const { seen = 2; } };\n",
+        "void fr (int& x) { seen = 1 + x; }\n",
+        "void fr (const int& x) { seen = 2 + x; }\n",
+        "void fv (volatile int& x) { seen = 3; }\n",
+        "void fv (const int& x) { seen = 2; }\n",
+        "void av (volatile int& x) { seen = 3 + (int) x; }\n",
+        "void av (const int& x) { seen = 2 + x; }\n",
+        "void rr (int&& x) { seen = 4 + x; }\n",
+        "void rr (const int& x) { seen = 2 + x; }\n",
+        "void only_c (const int& x) { seen = 2 + x; }\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} TA (const TA&) { seen = 100; } TA (TA&) { seen = 200; } };\n",
+        "struct TB { int m; TB (): m (0) {} TB (int x): m (x) {} TB (TA&) { seen = 200; } TB (const TA&) { seen = 100; } };\n",
+    );
+    let head_e = concat!(
+        "#include <cstdio>\n",
+        "int seen = 0;\n",
+        "int gi = 1;\n",
+        "int arr[3] = {1, 2, 3};\n",
+        "int *pi = arr;\n",
+        "void fr (int& x) { seen = 1 + x; }\n",
+        "void fr (const int& x) { seen = 2 + x; }\n",
+        "void on (int& x) { seen = 1 + x; }\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} TA (const TA&) { seen = 100; } TA (TA&) { seen = 200; } };\n",
+        "struct TB { int m; TB (): m (0) {} TB (int x): m (x) {} TB (TA&) { seen = 200; } TB (const TA&) { seen = 100; } };\n",
+        "void fc (TA&) { seen = 200; }\n",
+        "void fc (const TA&) { seen = 100; }\n",
+    );
+    // (哪一份头, 名字, main 体, g++ 实测退出码)
+    let forms: [(&str, &str, &str, i32); 24] = [
+        ("d", "d01_exact_int_lvalue", "fr (gi);", 2),
+        ("d", "d02_const_src", "fr (ci);", 4),
+        ("d", "d03_alias_const", "fr (cix);", 7),
+        ("d", "d04_field_of_const_obj", "fr (ch.f);", 11),
+        ("d", "d05_array_elem_nonconst", "fr (arr[1]);", 3),
+        ("d", "d06_array_elem_const", "fr (carr[0]);", 6),
+        ("d", "d08_deref_const_ptr", "fr (*cpi);", 3),
+        ("d", "d09_vol_src_prefers_vol_ref", "fv (vi);", 3),
+        ("d", "d10_alias_vol_decl_order", "av (vix);", 9),
+        ("d", "d11_member_this_nonconst", "C c; c.g ();", 1),
+        ("d", "d12_member_this_const", "const C cc; cc.g ();", 2),
+        ("d", "d13_ctor_const_first_lvalue", "TA a (1); TA b (a);", 200),
+        ("d", "d14_ctor_const_first_const_src", "const TA a (1); TA b (a);", 100),
+        ("d", "d15_ctor_ref_first_lvalue", "TA a (1); TB b (a);", 200),
+        ("d", "d19_rvalue_ref_exact", "rr (gi);", 3),
+        ("d", "d20_rvalue_ref_prvalue", "rr (7);", 11),
+        ("d", "d21_only_const_lref_lvalue", "only_c (gi);", 3),
+        ("d", "d22_only_const_lref_prvalue", "only_c (7);", 9),
+        (
+            "e",
+            "e01_only_nonconst_ref_global_deref",
+            "on (*pi);",
+            2,
+        ),
+        ("e", "e05_subscript_of_global_ptr", "fr (pi[0]);", 2),
+        ("e", "e07_plain_lvalue_control", "fr (gi);", 2),
+        ("e", "e11_freefn_pair_const_src", "const TA a (1); fc (a);", 100),
+        ("e", "e12_freefn_pair_lvalue_src", "TA a (1); fc (a);", 200),
+        (
+            "e",
+            "e13_xvalue_ctor_const_first",
+            "TA a (1); TA b (static_cast<TA&&>(a));",
+            100,
+        ),
+    ];
+    for (which, name, body, want) in forms {
+        let head = if which == "d" { head_d } else { head_e };
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D549` 的值面: 构造实参交进**引用形参**时，「剥 cv 接不住」那一枚必须在**排序之前**被筛掉。
+/// 读数取自 `/tmp/d549`（14 形，`/tmp/mk549.py`）里 g++ 与 dcc **同值**的十三形，`n05` 那形走
+/// `tests/integration/cpp_lang.rs` 的拒绝面。退出码只保留低 8 位 ⇒ `211` / `155` 这类数是
+/// `seen = 411` 之类的真实值取模后的读数，逐名以 g++ 实跑为准。
+#[test]
+fn cpp_ctor_argument_reference_cv_feasibility_picks_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d549-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "#include <cstdio>\n",
+        "int seen = 0;\n",
+        "struct A { int a; A (): a (0) {} };\n",
+        "struct B : A { int z; B (): z (0) {} };\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} TA (const TA&) { seen = 100; } TA (TA&) { seen = 200; } };\n",
+        "struct TB { int m; TB (): m (0) {} TB (TA&) { seen = 211; } TB (const TA&) { seen = 122; } };\n",
+        "struct TC { int m; TC (): m (0) {} TC (TA&) { seen = 211; } };\n",
+        "struct TD { int m; TD (): m (0) {} TD (const TA&) { seen = 122; } TD (TA&) { seen = 211; } };\n",
+        "struct TV { int m; TV (): m (0) {} TV (volatile TA&) { seen = 311; } TV (const TA&) { seen = 122; } TV (TA&) { seen = 211; } };\n",
+        "struct TE { int m; TE (): m (0) {} TE (A&) { seen = 411; } TE (const A&) { seen = 142; } };\n",
+        "struct TF { int m; TF (): m (0) {} TF (const TA&, int k = 7) { seen = 122 + k; } TF (TA&) { seen = 211; } };\n",
+        "void fc (TA&) { seen = 911; }\n",
+        "void fc (const TA&) { seen = 922; }\n",
+    );
+    let forms: [(&str, &str, i32); 13] = [
+        ("n01_ctor_pair_const_src", "const TA a (1); TB b (a);", 122),
+        ("n02_ctor_pair_lvalue_src", "TA a (1); TB b (a);", 211),
+        (
+            "n03_ctor_decl_order_const_first",
+            "const TA a (1); TD d (a);",
+            122,
+        ),
+        (
+            "n04_ctor_decl_order_const_first_lvalue",
+            "TA a (1); TD d (a);",
+            211,
+        ),
+        (
+            "n06_ctor_only_const_lvalue_src",
+            "TA a (1); TD d2 (a); TA a2 (2); TC c2 (a2);",
+            211,
+        ),
+        ("n07_vol_src_three_candidates", "volatile TA va (1); TV v (va);", 55),
+        ("n08_nonconst_src_prefers_nonconst", "TA a (1); TV v (a);", 211),
+        ("n09_base_ref_param_const_src", "const B bb; TE e (bb);", 142),
+        ("n10_base_ref_param_lvalue_src", "B bb; TE e (bb);", 155),
+        ("n11_tail_default_const_src", "const TA a (1); TF f (a);", 129),
+        ("n12_tail_default_lvalue_src", "TA a (1); TF f (a);", 211),
+        ("n13_copy_ctor_self_const_src", "const TA a (1); TA b (a);", 100),
+        ("n14_free_fn_control", "const TA a (1); fc (a);", 154),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D554` 的值面: 「可行性先于排序」那**一座**筛在成员 / 静态成员 / 纯 ADL / 限定名 ADL
+/// 四条决议臂上的读数。形与值全部取自 `/tmp/d554l`（22 形，`/tmp/d554l/gen.py`）里 g++ 与 dcc
+/// **同值**的十五形；修前（变异构建 `/tmp/dcc_d554_pre` = `D549` 落点）这十五形里 **9 形是
+/// `FALSE-REJ`**（另 `/tmp/d549m` 七形里 4 形同病，本站合计翻回 13 形），拒句都是选定**之后**才由
+/// 绑定那一问发出：`binding reference of type 'TA &' to 'const TA' discards qualifiers`。
+/// `a20`/`a21`（prvalue 实参）两侧不同值 ⇒ 那是 `D553` 那一问，不挂本门；
+/// `a06`/`a22`（静态成员经对象拼写调用）修前修后同拒 ⇒ 另记 `D555`。
+#[test]
+fn cpp_cv_feasibility_sieve_picks_like_gcc_on_every_road() {
+    let dir = std::env::temp_dir().join(format!("dcc-d554-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} TA (const TA&) { seen = 100; } TA (TA&) { seen = 200; } };\n",
+        "struct S { void m (TA& x) { seen = 211; } void m (const TA& x) { seen = 122; } };\n",
+        "struct SB { static void sm (TA& x) { seen = 211; } static void sm (const TA& x) { seen = 122; } };\n",
+        "struct U { void m (int& x) { seen = 211; } void m (const int& x) { seen = 122; } void m (long x) { seen = 133; } };\n",
+        "struct UV { static void sm (int& x) { seen = 211; } static void sm (const int& x) { seen = 122; } };\n",
+        "namespace adlns { struct Wrapper { int v; }; void fm (Wrapper&, TA& x) { seen = 211; } void fm (Wrapper&, const TA& x) { seen = 122; } void fs (Wrapper&, int& x) { seen = 211; } void fs (Wrapper&, const int& x) { seen = 122; } }\n",
+        "using adlns::Wrapper;\n",
+        "namespace ns { struct SC { static void sm (TA& x) { seen = 211; } static void sm (const TA& x) { seen = 122; } }; }\n",
+        "namespace ff { void g (TA& x) { seen = 211; } void g (const TA& x) { seen = 122; } }\n",
+        "template <class T> struct Box { static void sm (TA& x) { seen = 211; } static void sm (const TA& x) { seen = 122; } };\n",
+    );
+    let forms: [(&str, &str, i32); 15] = [
+        // 成员那一臂 (`s.m (a)`)
+        ("a01_member_pair_const_lvalue", "S s; const TA a (1); s.m (a);", 122),
+        (
+            "a02_member_pair_nonconst_lvalue",
+            "S s; TA a (1); s.m (a);",
+            211,
+        ),
+        ("a15_member_scalar_pair_const", "U u; const int ci = 3; u.m (ci);", 122),
+        // 静态成员那一臂 (`SB::sm (a)` 普通限定名 + 命名空间里的类 + 模板实例)
+        (
+            "a04_static_pair_const_lvalue",
+            "const TA a (1); SB::sm (a);",
+            122,
+        ),
+        (
+            "a05_static_pair_nonconst_lvalue",
+            "TA a (1); SB::sm (a);",
+            211,
+        ),
+        (
+            "a03_static_pair_rvalue_const_src",
+            "SB::sm (const_cast<const TA&>(*(new TA (1))));",
+            122,
+        ),
+        (
+            "a07_ns_class_static_const_src",
+            "const TA a (1); ns::SC::sm (a);",
+            122,
+        ),
+        (
+            "a10_tpl_static_pair_const_src",
+            "const TA a (1); Box<int>::sm (a);",
+            122,
+        ),
+        (
+            "a14_static_scalar_pair_const",
+            "const int ci = 3; UV::sm (ci);",
+            122,
+        ),
+        // ADL 两臂 (纯 ADL + 限定名那一路)
+        (
+            "a08_adl_pair_const_lvalue",
+            "Wrapper w; const TA a (1); fm (w, a);",
+            122,
+        ),
+        ("a09_adl_pair_nonconst_lvalue", "Wrapper w; TA a (1); fm (w, a);", 211),
+        (
+            "a16_adl_scalar_pair_const",
+            "Wrapper w; const int ci = 3; fs (w, ci);",
+            122,
+        ),
+        // 非 cv 那一轴的读数不许被筛动 (对照形)
+        ("a17_member_other_axis_int_src", "U u; int i = 5; u.m (i);", 211),
+        ("a18_member_other_axis_long_src", "U u; long l = 5; u.m (l);", 133),
+        (
+            "a19_ns_free_qualified_const_src",
+            "const TA a (1); ff::g (a);",
+            122,
+        ),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen % 1000; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D555` 的值面: 静态成员函数**没有 `this`** —— 经对象拼写调用（`o.sm (a)` / `p->sm (a)` /
+/// `mk ().sm (a)` / 模板实例 `b.sm (a)` / `const` 对象 `co.sm (a)`）时，那一格对象只**求值**，
+/// 择优仍走与限定名**同一座**选定。形与值全部取自 `/tmp/d555`（12 形，`gen.py` + `head.inc` /
+/// `head2.inc`）里 g++ 与 dcc **同值**的十二形；修前（变异构建 `/tmp/dcc_d555_pre` = `D554` 落点）
+/// 其中 **7 形硬拒**（对象被当成第一枚实参去绑 `sm (TA&)` 的形参位）。
+/// `v10` / `v11` 钉的是**副作用那一格**：`side` 单独记账，g++ 交 `216` / `127` ——
+/// 少那 `5` 就是「对象整条被丢掉」的静默错值。
+#[test]
+fn cpp_static_member_via_object_has_no_this_but_keeps_the_side_effect() {
+    let dir = std::env::temp_dir().join(format!("dcc-d555-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "int side = 0;\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} };\n",
+        "struct SB { static void sm (TA& x) { seen = 211; } static void sm (const TA& x) { seen = 122; } };\n",
+        "struct OnlyS { static void sm (TA& x) { seen = 211; } };\n",
+        "struct SD { static int v; static void g (TA& x) { seen = 211; } };\n",
+        "int SD::v = 7;\n",
+        "template <class T> struct Box { static void sm (TA& x) { seen = 211; } static void sm (const TA& x) { seen = 122; } };\n",
+        "SB mk () { side += 5; SB o; return o; }\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("v01_object_spelling_const_src", "SB o; const TA a (1); o.sm (a);", 122),
+        ("v02_object_spelling_lvalue_src", "SB o; TA a (1); o.sm (a);", 211),
+        (
+            "v03_pointer_spelling_const_src",
+            "SB o; SB* p = &o; const TA a (1); p->sm (a);",
+            122,
+        ),
+        ("v04_single_candidate_object", "OnlyS o; TA a (1); o.sm (a);", 211),
+        (
+            "v05_const_object_spelling",
+            "const SB co; TA a (1); co.sm (a);",
+            211,
+        ),
+        (
+            "v06_tpl_object_spelling",
+            "Box<int> b; const TA a (1); b.sm (a);",
+            122,
+        ),
+        ("v07_static_data_via_object", "SD o; return (seen = o.v + 5);", 12),
+        ("v08_qualified_control", "const TA a (1); SB::sm (a);", 122),
+        (
+            "v09_instance_control",
+            "SB o; TA a (1); o.sm (a); SB::sm (a);",
+            211,
+        ),
+        ("v10_side_effect_object_expr", "TA a (1); mk ().sm (a);", 216),
+        ("v11_side_effect_const_src", "const TA a (1); mk ().sm (a);", 127),
+        ("v12_paren_object_expr", "SB o; TA a (1); (o).sm (a);", 211),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return (seen + side) % 1000; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D553` 的值面件：非 const 左值引用**接不到**右值之后，成对候选要改选 `const` 那一支，
+/// 而合法绑定一律不许被换成假拒。四十七形的 `want` 全部取自 g++ 实跑的退出码
+/// （取证矩阵 `/tmp/d553` 二十五形 + 控制矩阵 `/tmp/d553b` 八形，g++ 真值先单独记录再对跑；
+/// 全部值 < 256，因为进程退出码只留低 8 位）。
+///
+/// 修前实测两形**选错支**（`p08` g++ `12` / dcc `21`、`p09` g++ `13` / dcc `23`）：
+/// 排序只看「类型相等」那一档，而 `TA&` 接 prvalue 在 [dcl.init.ref]/5 上根本不成立。
+/// `p20`/`s01`–`s07` 那一族钉的是 [expr.ass]/1 —— 赋值与复合赋值的结果是**左操作数的左值**；
+/// 本站把这一格登记进 `hir_expr_is_lvalue` 那张唯一的表，否则这些形会反过来变成假拒。
+#[test]
+fn cpp_rvalue_ref_binding_feasibility_picks_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d553-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "struct TA { int m; TA (): m (0) {} TA (int x): m (x) {} TA (const TA&) { seen = 10; } TA (TA&) { seen = 20; } };\n",
+        "void gs (TA& x) { seen = 21; }\n",
+        "void gc (const TA& x) { seen = 12; }\n",
+        "void gi (int& x) { seen = 31; }\n",
+        "void gic (const int& x) { seen = 32; }\n",
+        "struct TB { TB (TA& x) { seen = 21; } TB (const TA& x) { seen = 12; } };\n",
+        "struct MC { void m (TA& x) { seen = 23; } void m (const TA& x) { seen = 13; } };\n",
+        "TA& refl () { static TA t; return t; }\n",
+        "TA valf () { return TA (3); }\n",
+        "template <class T> void htpl (T& x) { seen = 51; }\n",
+        "template <class T> void htc (const T& x) { seen = 52; }\n",
+        "struct B { int b; B (): b (0) {} };\n",
+        "struct D : B { int d; D (): d (0) {} };\n",
+        "void gb (B& x) { seen = 61; }\n",
+        "int garr[3] = {1, 2, 3};\n",
+        "struct H { TA t; int k; H (): t (9), k (4) {} };\n",
+        "int gv = 5;\n",
+        "int* gp = &gv;\n",
+        "int** gpp = &gp;\n",
+        "int& pick (bool b, int& x, int& y) { return b ? x : y; }\n",
+        "struct Self { int m; Self (): m (0) {} void via_this () { gi (this->m); } };\n",
+        "struct TC2 { TC2 (const TA& x) { seen = 12; } TC2 (TA& x) { seen = 21; } };\n",
+        "struct WS2 { WS2 (const int& x) { seen = 32; } };\n",
+        "struct HH { TA t; HH (TA& x) : t (x) { seen += 100; } HH (const TA& x) : t (x) { seen += 200; } };\n",
+    );
+    let forms: [(&str, &str, i32); 47] = [
+        ("p08_ctor_pair_prvalue_picks", "TB b (TA (1));", 12),
+        ("p09_member_pair_prvalue_picks", "MC o; o.m (TA (1));", 13),
+        ("p10_const_ref_prvalue_ok", "gc (TA (1));", 12),
+        ("p11_lvalue_arg_ok", "TA a (1); gs (a);", 21),
+        ("p12_refreturning_call_ok", "gs (refl ());", 21),
+        ("p13_scalar_lvalue_ok", "int i = 3; gi (i);", 31),
+        ("p14_subscript_lvalue_ok", "gi (garr[1]);", 31),
+        ("p15_tpl_deduce_lvalue_ok", "TA a (1); htpl (a);", 51),
+        ("p17_tpl_const_ref_prvalue_ok", "htc (TA (1));", 52),
+        ("p19_base_ref_derived_lvalue_ok", "D d; gb (d);", 61),
+        ("p20_assign_result_lvalue_ok", "TA a (1), b (2); gs (a = b);", 21),
+        ("p21_field_lvalue_ok", "H hh; gs (hh.t);", 21),
+        ("p22_valued_call_constref_ok", "gc (valf ());", 12),
+        ("p23_ctor_lvalue_ok", "TA a (1); TB b (a);", 21),
+        ("p24_member_lvalue_ok", "MC o; TA a (1); o.m (a);", 23),
+        ("p25_class_pair_copy_ctl_ok", "TA a (1); gc (a); TB b (a);", 21),
+        ("s01_assign_result_ctor_arg", "TA a (1), b (2); TB x (a = b);", 21),
+        ("s02_assign_result_member", "MC o; TA a (1), b (2); o.m (a = b);", 23),
+        ("s03_compound_assign_pair", "int i = 1, j = 2; gi (i += j);", 31),
+        ("s04_compound_assign_constref", "int i = 1, j = 2; gic (i += j);", 32),
+        ("s05_member_assign_result", "H hh; gs (hh.t = TA (2));", 21),
+        ("s06_plain_assign_pair", "int k = 0, j = 5; gi (k = j);", 31),
+        ("s07_subscript_assign_pair", "int arr[3] = {0, 0, 0}; gi (arr[1] = 7);", 31),
+        ("s08_lvalue_copy_ctl", "TA a (1); gc (a);", 12),
+        ("u01_deref_of_global_ptr", "gi (*gp);", 31),
+        ("u02_double_deref", "gi (**gpp);", 31),
+        ("u03_prefix_inc_result", "int i = 1; gi (++i);", 31),
+        ("u04_prefix_dec_result", "int i = 1; gi (--i);", 31),
+        ("u05_subscript_of_ptr", "gi (gp [0]);", 31),
+        ("u06_field_lvalue", "H hh; gi (hh.k);", 31),
+        ("u07_this_member_via_arrow", "Self s; s.via_this ();", 31),
+        ("u08_conditional_lvalue", "int a = 1, b = 2; gi (pick (true, a, b));", 31),
+        ("u09_comma_tail_lvalue", "H hh; gi ((hh.k = 3, hh.k));", 31),
+        ("u10_deref_then_assign", "int loc = 6; int* lp = &loc; gi (*lp = 7);", 31),
+        ("u11_field_of_local_class", "TA a (1); gi (a.m);", 31),
+        ("u12_member_class_lvalue_ref", "H hh3; gs (hh3.t);", 21),
+        ("s09_ctor_pair_decl_order_rev", "TC2 c (TA (1));", 12),
+        ("s10_ctor_pair_lvalue_decl_rev", "TA a (1); TC2 d (a);", 21),
+        ("s11_copy_from_const_ref", "const TA ca (1); TA e (ca);", 10),
+        ("s12_field_pair_decl_order", "TA a (1), b (2); MC o; o.m (a = b); gi (a.m);", 31),
+        // `D553` 第二组使用点: **候选选定**那一头读的必须与绑定那一问同一份值类别。
+        // 修前 `x01`/`x02`/`x03` 走 `select_converting_ctor` 交出 `21`（选了 `TB (TA&)`），
+        // `x07` 走 `copy_ctor_candidate` 交出 `20`，而 `x05`/`x06` 那两形钉的是
+        // 「选定之后不许被本站自己的新拒绝换成假拒」（实测第一版就在这里把 `TA b (TA (1))`
+        // 从 DIFF 换成了硬拒）。
+        ("x01_copyinit_convctor_pair", "TB t = TA (1); (void) t;", 12),
+        ("x02_listinit_convctor_pair", "TB t = { TA (1) }; (void) t;", 12),
+        ("x03_new_convctor_pair", "TB* q = new TB (TA (1)); (void) q;", 12),
+        ("x04_scalar_convctor_constref", "WS2 w = 5; (void) w;", 32),
+        ("x05_meminit_pair_prvalue", "HH h (TA (1)); (void) h;", 210),
+        ("x06_meminit_pair_lvalue", "TA a (1); HH h (a); (void) h;", 120),
+        ("x07_copyinit_eq_same_class", "TA b = TA (1); (void) b;", 0),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D434` 的值面件：prvalue 初始化一个对象时，**结果对象就是那枚 prvalue 自己要构造的对象**
+/// ([dcl.init]/17.6 + [class.copy.ctor]/17) —— 一次拷贝/移动都不发。计数编码
+/// `ctors + copies*4 + moves*16 + dtors*64`（全部 < 256，退出码只留低 8 位），
+/// `want` 逐名取自 g++ 实测（取证矩阵 `/tmp/d434` 十四形，修前 **11 DIFF / 3 SAME** ⇒
+/// 修后 12 形同值，剩下两形各有自己的门：`f05` 按值形参（另需 `D558` 的形参析构），
+/// `f08` 是 `mk()` 那种**函数返回的 prvalue**（NRVO，另一条轴）。
+///
+/// `f12`/`f13` 是**反向件**：左值源该发的拷贝构造必须照发、`const P&` 绑 prvalue
+/// 必须照物化 —— 省略不许被写成「凡类实参都不构造」。
+#[test]
+fn cpp_prvalue_initializes_the_object_itself() {
+    let dir = std::env::temp_dir().join(format!("dcc-d434-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int ctors = 0, copies = 0, moves = 0, dtors = 0;\n",
+        "struct P { int v; P (): v (0) { ++ctors; } P (int x): v (x) { ++ctors; }",
+        " P (const P& o): v (o.v) { ++copies; } P (P&& o): v (o.v) { ++moves; }",
+        " ~P () { ++dtors; } int get () const { return v; } };\n",
+        "struct M { int v; M (): v (0) { ++ctors; } M (int x): v (x) { ++ctors; }",
+        " M (const M& o): v (o.v) { ++copies; } M (M&& o): v (o.v) { ++moves; } ~M () { ++dtors; } };\n",
+        "struct H { P m; H (int x): m (P (x)) { ++ctors; } int g () const { return m.get (); } ~H () { ++dtors; } };\n",
+        "P mk () { return P (1); }\n",
+        "int code () { return ctors + copies * 4 + moves * 16 + dtors * 64; }\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("f01_direct_paren_prvalue", "P p (P (1)); (void) p; return code ();", 1),
+        ("f02_copyinit_eq_prvalue", "P p = P (1); (void) p; return code ();", 1),
+        ("f03_nested_prvalue", "P p (P (P (1))); (void) p; return code ();", 1),
+        ("f04_meminit_prvalue", "H h (4); (void) h; return code ();", 2),
+        ("f06_new_prvalue", "P* q = new P (P (1)); delete q; return code ();", 65),
+        ("f07_aggr_list_prvalue", "P arr [2] = { P (1), P (2) }; (void) arr; return code ();", 2),
+        ("f09_brace_init_prvalue", "P p {P (1)}; (void) p; return code ();", 1),
+        ("f10_static_local_prvalue", "static P s (P (1)); (void) s; return code ();", 1),
+        ("f11_move_from_prvalue", "M m (M (1)); (void) m; return code ();", 1),
+        ("f14_ternary_prvalue", "P p (1 ? P (1) : P (2)); (void) p; return code ();", 1),
+        ("f12_lvalue_copy_control", "P a (1); P b (a); (void) b; return code ();", 5),
+        ("f13_ref_bind_control", "const P& r = P (1); (void) r; return code ();", 1),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}\nint main () {{ {body} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D558` 的值面件：**类类型的按值形参是被调函数作用域里的自动存储期对象**
+/// ([expr.call]/8 + [basic.stc.auto.destruct])，于是它与局部量共用同一张析构表，
+/// 并且**构造最早 ⇒ 销毁最晚**（形参排在局部量之后销毁）。计数编码
+/// `ctors + copies*4 + moves*16 + dtors*64 + seq`，其中 `~A` 记 `seq = seq*3 + 1`、
+/// `~B` 记 `seq = seq*3 + 2` —— `seq` 这一格是**析构次序**的读数，3 事件内 < 64 不与
+/// `dtors*64` 撞位（4 事件以上会撞，故两形参那一形留在取证矩阵 `/tmp/d558b/p05`，
+/// 它的两侧同值读数 `140` 记在台账）。`want` 逐名取自 g++ 实测。
+///
+/// 修前实测九形**少跑析构**（`/tmp/d558b` 十六形 `9 DIFF`，每形差值恰为 `64` 或 `128`）：
+/// 自由函数 `p01` g++ `71`/dcc `7`、成员函数 `p03` 同判、构造函数形参 `p04` 同判、
+/// `return` 早退那一形 `p11` g++ `78`/dcc `14`、模板实例体内 `p13` g++ `71`/dcc `7`。
+/// `q08`–`q11` 是**反向件**：引用、const 引用、指针形参销毁的都不是所指对象，平凡可析构
+/// 的类根本不发析构 —— 把 seed 写宽一格（例如连 `A&` 一起收）就把这四形换成 `65` 以上。
+#[test]
+fn cpp_by_value_class_parameters_are_destroyed_like_locals() {
+    let dir = std::env::temp_dir().join(format!("dcc-d558-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int ctors = 0, copies = 0, moves = 0, dtors = 0, seq = 0;\n",
+        "struct A { int v; A (): v (0) { ++ctors; } A (int x): v (x) { ++ctors; }",
+        " A (const A& o): v (o.v) { ++copies; } A (A&& o): v (o.v) { ++moves; }",
+        " ~A () { ++dtors; seq = seq * 3 + 1; } };\n",
+        "struct B { int v; B (): v (0) { ++ctors; } B (const B& o): v (o.v) { ++copies; }",
+        " B (B&& o): v (o.v) { ++moves; } ~B () { ++dtors; seq = seq * 3 + 2; } };\n",
+        "struct T { int m; T (): m (0) { ++ctors; } };\n",
+        "struct Box { A p; Box (A x): p (x) { ++ctors; } };\n",
+        "struct M { void mf (A a) { a.v += 0; } };\n",
+        "void f1 (A a) { a.v += 0; }\n",
+        "void f3 (A& a) { a.v += 0; }\n",
+        "void f4 (const A& a) { (void) a; }\n",
+        "void f5 (A* a) { (void) a; }\n",
+        "void f7 (A a) { (void) a; }\n",
+        "int f6 (A a) { (void) a; return 7; }\n",
+        "void g2 (B a) { A l; (void) a; (void) l; }\n",
+        "template <class U> void ht (U a) { a.v += 0; }\n",
+        "int code () { return ctors + copies * 4 + moves * 16 + dtors * 64 + seq; }\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("q01_free_byval_lvalue", "A x (1); f1 (x);", 70),
+        ("q03_member_byval", "M m; A x (1); m.mf (x);", 70),
+        ("q04_ctor_param_byval", "Box b (A (1));", 71),
+        ("q06_param_and_local_order", "B b; g2 (b);", 139),
+        ("q07_return_path_param", "A x (2); int r = f6 (x); (void) r;", 70),
+        ("q12_template_byval", "A x (1); ht (x);", 70),
+        ("q13_unused_param", "A x (1); f7 (x);", 70),
+        ("q08_ref_param_control", "A x (3); f3 (x);", 1),
+        ("q09_constref_control", "A x (3); f4 (x);", 1),
+        ("q10_ptr_control", "A x (3); f5 (&x);", 1),
+        ("q11_trivial_control", "T t; (void) t;", 1),
+        ("q14_local_only_control", "A x (1); B y; (void) y;", 2),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}\nint main () {{ {body} return code (); }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D552` 的值面件: `this` 那一格的 cv 可行性问**不许动接受面** —— 十八形全部取自 g++ 实跑
+/// 的退出码，逐名与 dcc 的产物交叉（同一份源码、两侧同值才算）。
+///
+/// 这一族是本站的**换红哨兵**：成对候选的择优（`t02`/`t09`/`t09b`/`t30`）、模板实例上的
+/// `const` 对象（`t05`/`t06`）、`mutable` 两形（`t08` 的 `mutable` 数据成员 + `t26` 的
+/// `mutable` 字段在 `const` 成员函数体里调非 const 成员 —— 后者钉住「穿过成员那一格必须
+/// 交回」）、返回 `const`/非 `const` 引用的调用（`t14`）、`const_cast`（`t27`）、
+/// 静态成员经 `const` 对象（`t18`，`D555` 的那一格）、类内裸调两形（`t24`/`t25`，
+/// 钉住使用点②不许把合法裸调换成本站的硬拒）、以及成员/下标链上的两形（`t28`/`t29`）。
+#[test]
+fn cpp_this_cv_qualification_accepts_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d552-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "struct C { void g () { seen = 21; } };\n",
+        "struct P { void g () { seen = 21; } void g () const { seen = 12; } };\n",
+        "struct V { void g () { seen = 21; } };\n",
+        "struct M { mutable int k; int n; M (): n (0) {} void g () const { seen = 12; k = 3; } };\n",
+        "struct Base { void bg () { seen = 31; } };\n",
+        "struct Der : Base { void dg () { seen = 32; } };\n",
+        "template <class T> struct Box { void g () { seen = 41; } void g () const { seen = 42; } };\n",
+        "C& nref () { static C c; return c; }\n",
+        "struct H { C m; H (): m () {} };\n",
+        "struct CR { const C* p; C operator* () const { seen = 52; return C (); } };\n",
+        "struct S { static void sm () { seen = 11; } };\n",
+        "struct L { void a () const { seen = 12; } void b () const { a (); } };\n",
+        "struct NN { void a () { seen = 21; } void b () { a (); } };\n",
+        "struct MT { mutable C mc; void b () const { mc.g (); } };\n",
+    );
+    let forms: [(&str, &str, i32); 18] = [
+        ("t02_pair_const_obj", "const P pp; pp.g ();", 12),
+        ("t05_tpl_const_obj", "const Box<int> b; b.g ();", 42),
+        ("t06_tpl_nonconst_obj", "Box<int> b; b.g ();", 41),
+        ("t08_mutable_in_const", "const M mm; mm.g ();", 12),
+        ("t09_nonconst_obj_const_method", "P pp; pp.g ();", 21),
+        ("t09b_pair_decl_order", "P pp; pp.g (); const P cp; cp.g ();", 12),
+        ("t14_refreturning_nonconst", "nref ().g ();", 21),
+        ("t17_copy_from_const", "const C cc; C c2 = cc; (void) c2;", 0),
+        ("t18_static_via_const_obj", "const S ss; ss.sm ();", 11),
+        ("t19_const_obj_pair_via_ptr", "const P pp; const P* q = &pp; q->g ();", 12),
+        ("t20_operator_call_const", "CR cr; C x = *cr; (void) x;", 52),
+        ("t24_bare_call_const_pair", "L ll; ll.b ();", 12),
+        ("t25_bare_call_nonconst", "NN nn; nn.b ();", 21),
+        ("t26_mutable_field_bare", "const MT mtt; mtt.b ();", 21),
+        ("t27_const_cast_object", "const C cc; const_cast<C&> (cc).g ();", 21),
+        ("t28_nonconst_der_base_method", "Der dd; dd.bg ();", 31),
+        ("t29_nonconst_field_method", "H hh; hh.m.g ();", 21),
+        ("t30_ptr_spelling_pair", "const P pp; const P* q = &pp; q->g (); seen += 0;", 12),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(
+            c.status.success(),
+            "{name}: 该收的形被本站换成假拒 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("链接 dcc 产物");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D551` 的值面件: 块作用域别名补上体顶层 cv 之后，**接受面一枚都不许动**。
+/// 十二形的 `want` 全部取自 g++ 实跑的退出码，并与 dcc 的产物交叉：
+/// `bl`/`bil` 两形钉「有 `*` 层时那一身 cv 属于**所指**，不属于别名自身」
+/// （误并把 cv 算到别名头上就会把 `gp (p)` / `*p = 3` 打成假拒或错值），
+/// `pair_*` 两形钉择优，`multi_*` 钉多 declarator 那条 `layers.is_empty()` 判据。
+#[test]
+fn cpp_block_scope_alias_still_accepts_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d551-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "typedef const int cit;\n",
+        "typedef const int* cip;\n",
+        "cit cix = 5;\n",
+        "const int ci = 7;\n",
+        "int gi = 8;\n",
+        "void g1 (int& x) { seen = 21; }\n",
+        "void gc1 (const int& x) { seen = 12; }\n",
+        "void gp (int* x) { seen = 31; }\n",
+        "void gcp (const int* x) { seen = 32; }\n",
+        "struct P { int n; P (): n (0) {} void g () { seen = 41; } void g () const { seen = 42; } };\n",
+        "typedef const P cP;\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("a01_block_alias_constref", "typedef const int lit; lit x = 1; gc1 (x);", 12),
+        ("a02_block_alias_plain", "typedef int iit; iit w = 1; g1 (w);", 21),
+        ("a03_file_alias_constref", "gc1 (cix);", 12),
+        ("a04_ptr_alias_file", "cip q = &ci; gcp (q);", 32),
+        ("a05_block_ptr_alias", "typedef const int *bl; bl q = &ci; gcp (q);", 32),
+        ("a06_block_ptr_mutable", "typedef int *bil; bil p = &gi; gp (p); *p = 3;", 31),
+        ("a07_multi_declarator", "typedef const int cax, cbx; cax p = 1; gc1 (p); g1 (gi);", 21),
+        ("a08_pair_const_obj", "const P pp; pp.g ();", 42),
+        ("a09_pair_nonconst_obj", "P pp; pp.g ();", 41),
+        ("a10_alias_const_class", "cP pp; pp.g ();", 42),
+        ("a11_block_alias_of_alias", "typedef cit cit2; cit2 y = 1; gc1 (y);", 12),
+        ("a12_using_alias", "using lit2 = const int; lit2 z = 1; gc1 (z);", 12),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(
+            c.status.success(),
+            "{name}: 该收的形被本站换成假拒 {}",
+            String::from_utf8_lossy(&c.stderr)
+        );
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("链接 dcc 产物");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D560` ① 的值面件：**丢弃结果值 ≠ 丢弃求值** ([expr]/1)。十二形的 `want` 全部取自
+/// g++ 实跑的退出码（取证矩阵 `/tmp/d558b`、`/tmp/d560`、`/tmp/d560b`）。
+///
+/// 修前实测这一族**一次也不跑**：`/tmp/d560` 的 `t02 g () + 0;`、`t03 g () == 7;`、
+/// `t05 (void) g2 ();`、`t13 - g ();` 四形 g++ `3` / dcc `1`，而同一枚调用写成裸语句
+/// `g ();`（`t01`）两侧同值 —— 差的那一格不是优化档位，也不是语义判据，而是
+/// SSA→AST 重建的**内联计划**问「本条指令可消除吗」时问不到展开链里那条 Call
+/// （判据与反向件在 `src/ssa/inline_temps.rs` 的
+/// `an_unused_temp_whose_expanded_chain_holds_a_call_is_not_inlined`）。
+/// `c06` 是**反向件**：结果被用上的那一支早就对，内联判据收紧不许把它换成错值或假拒；
+/// `c10` 钉「副作用来自构造 + 析构」那一形（丢弃的比较里躺着 `W` 的一进一出），
+/// 这一形同时是 `D558`/`D434` 那条析构链的下游哨兵。
+#[test]
+fn discarded_expression_statement_still_evaluates_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d560-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int v = 0;\n",
+        "int g () { v += 2; return 7; }\n",
+        "int g2 () { v += 20; return 7; }\n",
+        "struct W { int* p; W (int* q): p (q) { *p += 5; } ~W () { *p += 7; } };\n",
+        "int usew () { W w (&v); return 1; }\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("c01_bin_discarded", "g () + 0; v += 1;", 3),
+        ("c02_cmp_discarded", "g () == 7; v += 1;", 3),
+        ("c03_voidcast_discarded", "(void) g2 (); v += 1;", 21),
+        ("c04_neg_discarded", "- g2 (); v += 1;", 21),
+        ("c05_two_calls_discarded", "g () + g2 (); v += 1;", 23),
+        ("c06_used_value_control", "v = g (); v += 1;", 8),
+        ("c07_loop_body_call", "for (int i = 0; i < 2; i++) { g () + 0; } v += 1;", 5),
+        ("c08_comma_discarded", "g () , g2 (); v += 1;", 23),
+        ("c09_ternary_discarded", "1 ? g () : g2 (); v += 1;", 3),
+        ("c10_dtor_side_effect_discarded", "usew () == 1; v += 1;", 13),
+        ("c11_call_in_cond_only", "if (g () == 7) { v += 1; } v += 1;", 4),
+        ("c12_nested_bin_discarded", "(g () + 1) * 2; v += 1;", 3),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}\nint main () {{ {body} return v; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, want, "{name}: g++ 自己的读数就是期望值（否则夹具写歪了）");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D563` 的值面件: 复合赋值是 C++17 [expr.ass]/1 明写的「E2 先于 E1」
+/// （`gcc -std=c++14` 实测同答案）。右侧对同一个标量的写必须发生在左侧旧值
+/// 读取之前 —— 修前 `v += g ()` 先读 `v`，再调用把 `v` 改掉，最后用旧值写回，
+/// 那次写被静默覆盖。
+///
+/// `c04`/`c05` 是别名形：右侧函数经 `int&` 改写左侧局部量，只有真的先求右侧
+/// 才拿得到 12 / 21；`c06`/`c07` 是**反向件**：字段与下标本来就走「RHS 先」的
+/// 内存左值路径，次序判据不许把它们的地址求值挪走；`c11` 是无别名对照。
+#[test]
+fn compound_assignment_evaluates_rhs_before_lhs_value_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d563-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int v = 0;\n",
+        "int g () { v += 2; return 7; }\n",
+        "int h () { v += 2; return 3; }\n",
+        "int gs (int& x) { x += 2; return 7; }\n",
+        "struct S { int n; };\n",
+    );
+    let forms: [(&str, &str, i32); 12] = [
+        ("c01_global_plus", "v += g ();", 9),
+        ("c02_global_minus", "v = 5; v -= g ();", 0),
+        ("c03_global_result_used", "int r = (v += g ()); return r + v;", 18),
+        ("c04_local_ref_plus", "int w = 3; w += gs (w); return w + v;", 12),
+        ("c05_local_ref_mul", "int x = 1; x *= gs (x); return x + v;", 21),
+        ("c06_field_control", "S s = { 5 }; s.n += g (); return s.n + v;", 14),
+        (
+            "c07_index_control",
+            "int a[2] = { 1, 2 }; int i = 0; a[i++] += g (); return a[0] + v + i;",
+            11,
+        ),
+        ("c08_volatile_local", "volatile int w = 1; w += g (); return w + v;", 10),
+        ("c09_shift_assign", "int x = 1; x <<= h (); return x + v;", 10),
+        ("c10_and_assign", "int x = 7; x &= h (); return x + v;", 5),
+        ("c11_local_no_alias", "int w = 3; w += g (); return w + v;", 12),
+        ("c12_global_div", "v = 20; v /= g ();", 3),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        let tail = if body.contains("return") {
+            body.to_string()
+        } else {
+            format!("{body} return v;")
+        };
+        fs::write(&sp, format!("{head}int main () {{ {tail} }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, want, "{name}: g++ 自己是期望值（否则夹具写歪了）");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D322`：`-fsyntax-only` 不能只跑 parser，也不能把完整分析后“照常写产物”
+/// 伪装成语法检查。有效 TU 返回 0 且不产文件；语义错误必须返回非零，
+/// 并与 g++ 同侧。两枚源码刻意都不依赖本站未闭合的语法特性：错误是函数体内
+/// 未声明标识符，正常侧只是 class + ctor 的既有可编译形状。
+#[test]
+fn cpp_fsyntax_only_checks_semantics_without_emitting_objects() {
+    let dir = std::env::temp_dir().join(format!("dcc-d322-syntax-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+
+    let cases = [
+        (
+            "ok",
+            "\
+struct S { int n; S (): n (1) {} };
+int main () { S s; return s.n; }
+",
+            true,
+        ),
+        (
+            "semantic_error",
+            "\
+struct S { int n; S (): n (missing) {} };
+int main () { S s; return s.n; }
+",
+            false,
+        ),
+    ];
+
+    for (name, src, should_pass) in cases {
+        let sp = dir.join(format!("{name}.cpp"));
+        let out = dir.join(format!("{name}.o"));
+        fs::write(&sp, src).expect("写夹具");
+        let r = Command::new(dcc)
+            .args(["-std=c++14", "-fsyntax-only", "-o"])
+            .arg(&out)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        let stderr = String::from_utf8_lossy(&r.stderr);
+        if should_pass {
+            assert!(r.status.success(), "{name}: 合式 TU 的 -fsyntax-only 被换成假拒 {stderr}");
+        } else {
+            assert!(!r.status.success(), "{name}: 语义错误必须被 -fsyntax-only 抓到");
+            assert!(stderr.contains("missing"), "{name}: 诊断要点名失败位点: {stderr}");
+        }
+        assert!(
+            fs::metadata(&out).is_err(),
+            "{name}: -fsyntax-only 不许产出目标文件"
+        );
+
+        if harness::tool_exists("g++") {
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-fsyntax-only"])
+                .arg(&sp)
+                .output()
+                .expect("g++");
+            assert_eq!(
+                g.status.success(),
+                should_pass,
+                "{name}: g++ 真值侧与夹具预期不一致"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `D583` + `D580` 的**选谁**一面: 二元运算符 (`=` 首当其冲) 的候选排序以前只看类型,
+/// 于是同型的 `operator= (const T&)` 与 `operator= (T&&)` 按「谁先声明谁赢」——
+/// 实测 `/tmp/d580/xc1.cpp` 的 `m = (Mem&&) o.m;` 交 `1001 1` (走拷贝) 而 g++ 交 `8 0`
+/// (走移动); `/tmp/d580/xc2.cpp` 的 `c = D (3, 4);` (右值是临时量) 交 `1003` 而 g++ 交 `10`。
+///
+/// 判据只罚不拒: 只声明了 `T&&` 而实参是左值时**不新增拒绝** (`D137`/`D139` 的硬拒轴),
+/// 所以下面十一形两侧交出同一个退出码, 且 dcc 与 g++ 同码。
+#[test]
+#[cfg(unix)]
+fn cpp_binary_operator_overload_selects_on_value_category_like_gcc() {
+    let dir = std::env::temp_dir().join(format!("dcc-d583-rt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let dcc = env!("CARGO_BIN_EXE_dcc");
+    let head = concat!(
+        "int seen = 0;\n",
+        "struct Mem { int v; Mem (int x = 0): v (x) {} ",
+        "Mem& operator= (const Mem& o) { seen = 10 + o.v; return *this; } ",
+        "Mem& operator= (Mem&& o) { seen = 70 + o.v; o.v = 0; return *this; } };\n",
+        // 声明序**反过来**的两枚: 先移动后拷贝 —— 排序不许读声明序
+        "struct Rev { int v; Rev (int x = 0): v (x) {} ",
+        "Rev& operator= (Rev&& o) { seen = 200 + o.v; o.v = 0; return *this; } ",
+        "Rev& operator= (const Rev& o) { seen = 100 + o.v; return *this; } };\n",
+        "struct WM { Mem m; int s; WM (int x, int y): m (x), s (y) {} WM& operator= (const WM&) = default; };\n",
+        "struct MV { Mem m; int s; MV (int x, int y): m (x), s (y) {} MV& operator= (MV&&) = default; };\n",
+        "struct Hand { Mem m; Hand (int x): m (x) {} Hand& operator= (Hand&& o) { m = (Mem&&) o.m; return *this; } };\n",
+        "struct RM { Rev m; RM (int x): m (x) {} RM& operator= (RM&&) = default; };\n",
+        "struct Wrap { int w; Wrap (int x): w (x) {} Wrap& operator= (const Wrap& o) { seen = 9 + o.w; return *this; } };\n",
+        // `= default` 写在**非 const 左值引用**形参上也是可 default 的一形 (g++ 实测
+        // `/tmp/d580/lref.cpp` 两侧同值 `1001 2`, 且发 `W _ZN1AaSERS_`)。
+        "struct Lr { Mem m; Lr (int x): m (x) {} Lr& operator= (Lr&) = default; };\n",
+    );
+    let forms: [(&str, &str, i32); 11] = [
+        // 拷贝那一格: 左值源
+        ("v01_lvalue_picks_copy", "Mem a (1), b (2); b = a; return seen;", 11),
+        // 移动那一格: 显式 xvalue
+        ("v02_xvalue_picks_move", "Mem a (1), b (2); b = (Mem&&) a; return seen;", 71),
+        // 声明序反过来也不许影响取舍
+        ("v03_declaration_order_ignored", "Rev a (1), b (2); b = (Rev&&) a; return seen;", 201),
+        ("v04_declaration_order_ignored_lvalue", "Rev a (1), b (2); b = a; return seen;", 101),
+        // `= default` 的赋值体内部那一格也走同一条排序
+        ("v05_defaulted_copy_member", "WM a (1, 2), b (7, 8); b = a; return seen + b.s;", 13),
+        ("v06_defaulted_move_member", "MV a (1, 2), b (7, 8); b = (MV&&) a; return seen + b.s;", 73),
+        ("v07_handwritten_xvalue_member", "Hand a (1), b (2); b = (Hand&&) a; return seen;", 71),
+        ("v08_defaulted_move_member_rev_order", "RM a (1), b (7); b = (RM&&) a; return seen;", 201),
+        // 只声明了拷贝那一枚时, 右值实参照旧绑 `const Wrap&` (罚分不许变成新拒)
+        ("v09_only_copy_rvalue_still_works", "Wrap w (1); w = Wrap (4); return seen;", 13),
+        ("v10_only_copy_lvalue", "Wrap a (1), c (3); a = c; return seen;", 12),
+        // `= default` 写在非 const 左值引用形参上：同样是「编译器提供实体」那一形
+        ("v11_defaulted_on_nonconst_lref_param", "Lr a (1), b (2); b = a; return seen;", 11),
+    ];
+    for (name, body, want) in forms {
+        let sp = dir.join(format!("{name}.cpp"));
+        fs::write(&sp, format!("{head}int main () {{ {body} return seen; }}\n")).expect("写夹具");
+        let o = dir.join(format!("{name}.o"));
+        let c = Command::new(dcc)
+            .args(["-std=c++14", "-c", "-o"])
+            .arg(&o)
+            .arg(&sp)
+            .output()
+            .expect("dcc");
+        assert!(c.status.success(), "{name}: dcc 编译失败 {}", String::from_utf8_lossy(&c.stderr));
+        let exe = dir.join(format!("{name}.dcc"));
+        let l = Command::new("g++")
+            .arg("-no-pie")
+            .arg(&o)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("link dcc");
+        assert!(l.status.success(), "{name}: 链接 dcc 产物 {}", String::from_utf8_lossy(&l.stderr));
+        let rc = Command::new(&exe).status().expect("跑").code().unwrap_or(-1);
+        assert_eq!(rc, want, "{name}: dcc 跑的值必须与 g++ 实测同（期望 {want}）");
+        if harness::tool_exists("g++") {
+            let gexe = dir.join(format!("{name}.gxx"));
+            let g = Command::new("g++")
+                .args(["-std=c++14", "-no-pie", "-O0"])
+                .arg(&sp)
+                .arg("-o")
+                .arg(&gexe)
+                .output()
+                .expect("g++");
+            assert!(g.status.success(), "{name}: g++ 编译 {}", String::from_utf8_lossy(&g.stderr));
+            let grc = Command::new(&gexe).status().expect("跑 g++").code().unwrap_or(-1);
+            assert_eq!(grc, rc, "{name}: dcc 与 g++ 跑同一份源码要得同一个退出码");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

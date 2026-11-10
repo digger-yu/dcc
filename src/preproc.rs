@@ -20,6 +20,200 @@ struct LogicalLine {
     phys_end: u32,
 }
 
+/// C++ raw 字符串的预处理护栏。
+///
+/// 预处理按逻辑行工作, 但 raw 字符串**正文**不是代码: 里面的 `//`、`#`、
+/// 行尾 `\` 都是内容 ([lex.raw]/1)。阶段 2 的续行拼接、阶段 3 的注释删除、
+/// 指令识别与宏展开都必须跨过整段 raw 字面量。这个状态机只负责认出跨度,
+/// 其余字符照旧交给原有逻辑; `in_comment` 与主循环的跨行块注释状态同源,
+/// 保证注释里的 `R"` 不会被误认成 raw 起点。
+#[derive(Default)]
+struct RawTrack {
+    delim: Option<String>,
+    in_comment: bool,
+    /// C 模式没有 raw 字符串 (`R"(x)"` 是标识符 R + 普通字符串)。
+    cpp: bool,
+}
+
+impl RawTrack {
+    fn new(cpp: bool) -> Self {
+        Self {
+            delim: None,
+            in_comment: false,
+            cpp,
+        }
+    }
+
+    /// 在 `i` 处识别 raw 字符串开头 (含 `u8R"` / `uR"` / `UR"` / `LR"` 前缀)。
+    /// 返回 (d-char-seq, `(` 之后的位置)。前缀/`R` 前面不能是标识符续接字符,
+    /// 否则 `fooR"(x)"` 里的 `R` 只是标识符的一部分。
+    fn raw_open(text: &str, i: usize, cpp: bool) -> Option<(String, usize)> {
+        if !cpp {
+            return None;
+        }
+        let b = text.as_bytes();
+        let is_ident = |p: usize| {
+            p < b.len() && (b[p].is_ascii_alphanumeric() || b[p] == b'_')
+        };
+        let rpos = if b.get(i) == Some(&b'R') && b.get(i + 1) == Some(&b'"') {
+            if i > 0 && is_ident(i - 1) {
+                return None;
+            }
+            i
+        } else if i > 0
+            && matches!(b[i - 1], b'u' | b'U' | b'L')
+            && b.get(i) == Some(&b'R')
+            && b.get(i + 1) == Some(&b'"')
+        {
+            if i >= 2 && is_ident(i - 2) {
+                return None;
+            }
+            i
+        } else if i > 1
+            && b[i - 2] == b'u'
+            && b[i - 1] == b'8'
+            && b.get(i) == Some(&b'R')
+            && b.get(i + 1) == Some(&b'"')
+        {
+            if i >= 3 && is_ident(i - 3) {
+                return None;
+            }
+            i
+        } else {
+            return None;
+        };
+        // [lex.raw]/2: d-char-seq 至多 16 字节, 且不含空白/`(`/`)`/`\`/`"`。
+        let mut j = rpos + 2;
+        let ds = j;
+        while j < b.len() && b[j] != b'(' {
+            let c = b[j];
+            if c == b'"'
+                || c.is_ascii_whitespace()
+                || c == b')'
+                || c == b'\\'
+                || c > 127
+                || j - ds >= 16
+            {
+                return None;
+            }
+            j += 1;
+        }
+        if j >= b.len() {
+            return None;
+        }
+        Some((text[ds..j].to_string(), j + 1))
+    }
+
+    /// 一行内 raw 字面量的收尾形态: `)` + d-char-seq + `"`。
+    fn raw_close(delim: &str) -> String {
+        format!("){}\"", delim)
+    }
+
+    /// 逐行扫描; `out` 为 Some 时同时产出阶段 3 文本 (去注释, raw 正文原样)。
+    /// 返回 (行首是否在 raw 内, 行尾是否在 raw 内)。
+    fn walk_line(&mut self, text: &str, mut out: Option<&mut String>) -> (bool, bool) {
+        let starts_in_raw = self.delim.is_some();
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(d) = self.delim.clone() {
+                let close = Self::raw_close(&d);
+                match text[i..].find(&close) {
+                    Some(k) => {
+                        let end = i + k + close.len();
+                        if let Some(o) = out.as_deref_mut() {
+                            o.push_str(&text[i..end]);
+                        }
+                        i = end;
+                        self.delim = None;
+                    },
+                    None => {
+                        if let Some(o) = out.as_deref_mut() {
+                            o.push_str(&text[i..]);
+                        }
+                        return (starts_in_raw, true);
+                    },
+                }
+                continue;
+            }
+            if self.in_comment {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    i += 2;
+                    self.in_comment = false;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let c = b[i];
+            if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(' ');
+                }
+                break;
+            }
+            if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                if let Some(o) = out.as_deref_mut() {
+                    o.push(' ');
+                }
+                i += 2;
+                self.in_comment = true;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let j = Self::skip_quoted(text, i, c);
+                if let Some(o) = out.as_deref_mut() {
+                    o.push_str(&text[i..j]);
+                }
+                i = j;
+                continue;
+            }
+            if let Some((dl, after)) = Self::raw_open(text, i, self.cpp) {
+                self.delim = Some(dl);
+                if let Some(o) = out.as_deref_mut() {
+                    o.push_str(&text[i..after]);
+                }
+                i = after;
+                continue;
+            }
+            let step = utf8_char_len(b[i]);
+            if let Some(o) = out.as_deref_mut() {
+                o.push_str(&text[i..i + step]);
+            }
+            i += step;
+        }
+        (starts_in_raw, self.delim.is_some())
+    }
+
+    /// 跳过普通 (非 raw) 字面量; 反斜杠转义连同下一个字节一起跳过。
+    fn skip_quoted(text: &str, start: usize, quote: u8) -> usize {
+        let b = text.as_bytes();
+        let mut j = start + 1;
+        while j < b.len() && b[j] != quote {
+            if b[j] == b'\\' && j + 1 < b.len() {
+                j += 1;
+            }
+            j += 1;
+        }
+        if j < b.len() {
+            j += 1;
+        }
+        j
+    }
+}
+
+/// UTF-8 首字节 → 字符字节数; 非特殊字节逐字符拷贝时用来落在字符边界上。
+fn utf8_char_len(b: u8) -> usize {
+    match b {
+        0..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
+
 /// __LINE__ 行号映射: 把展开文本内的换行计数映射回物理行号。
 /// Block: 顶层块模式 — 行 i (0-based) 对应 phys_lines[i] (flush 时
 /// 传入的物理行号表, 续接行按逻辑行首行计);
@@ -127,6 +321,8 @@ pub struct Preprocessor {
     /// 汇编模式: 若主文件为 .S/.s, 预处理时保留续接行的换行符,
     /// 使 GAS .macro 体内的语句边界不被合并到单行.
     asm_mode: bool,
+    /// C++ 模式 (决定是否识别 raw 字符串; C 里 `R"(x)"` 不是 raw).
+    cpp_mode: bool,
     /// 供头文件缓存的传递依赖校验 (include 图缓存): 缓存条目记录其
     /// 依赖闭包, 命中前逐个重读比对, 任一依赖变更即失效重处理。
     dep_hashes: Vec<(String, u64)>,
@@ -668,6 +864,7 @@ pub fn preprocess(
         macro_expand_count: 0,
         poisoned_ids: HashSet::new(),
         asm_mode: file.ends_with(".S") || file.ends_with(".s"),
+        cpp_mode: std_mode.is_cpp(),
         line_remapping: Vec::new(),
         trigraphs,
         // 从 Target 获取类型大小/对齐信息
@@ -806,47 +1003,12 @@ pub fn preprocess(
     if let Some(v) = std_mode.cplusplus_value() {
         pp.define_builtin("__cplusplus", v);
     }
-    // C11 <stdnoreturn.h>: noreturn → _Noreturn (仅 C11/C17/C23, C++ 不需要)
-    // C23 中 noreturn 仍是宏 (非关键字), 映射到 _Noreturn 关键字
-    if matches!(
-        std_mode,
-        StdMode::C11
-            | StdMode::Gnu11
-            | StdMode::C17
-            | StdMode::Gnu17
-            | StdMode::C23
-            | StdMode::Gnu23
-    ) {
-        pp.macros.insert(
-            "noreturn".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Noreturn".to_string(),
-                variadic: false,
-            },
-        );
-    }
-    // C11 <stdalign.h>: alignas/alignof 宏 (仅 C11/C17)
-    // C23 中 alignas/alignof 是关键字, 不需要宏定义;
-    // <stdalign.h> 在 C23 中也不应定义它们
-    if matches!(std_mode, StdMode::C11 | StdMode::Gnu11 | StdMode::C17 | StdMode::Gnu17) {
-        pp.macros.insert(
-            "alignas".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Alignas".to_string(),
-                variadic: false,
-            },
-        );
-        pp.macros.insert(
-            "alignof".to_string(),
-            MacroDef {
-                params: None,
-                body: "_Alignof".to_string(),
-                variadic: false,
-            },
-        );
-    }
+    // 🔴 `D801`：`<stdnoreturn.h>` / `<stdalign.h>` 的**内容不是模式默认** —— gcc 只有
+    // 源文件显式 `#include` 那两枚头时才定义 `noreturn` / `alignas` / `alignof`。
+    // 修前这里按 StdMode 把三枚宏无条件塞进内建表（C11/C17 两枚、C23 又加 `noreturn`）
+    // ⇒ 非 C23 档把普通标识符吃成宏（假收非法程序 / 反向过拒合法声明），
+    // C23 档还与关键字打架。按宿主四档实测整段撤掉（`.work_tmp/st_d801/b_pre_*.jsonl`）；
+    // 需要这两枚头的程序由源码自己 `#include`，本站不替它定义。
     // C23 字节序宏 (C23 7.1.1): 仅 C23 模式定义; 根据 target 字节序设置
     if matches!(std_mode, StdMode::C23 | StdMode::Gnu23) {
         pp.define_builtin("__STDC_ENDIAN_LITTLE__", "1234");
@@ -2291,13 +2453,16 @@ impl Preprocessor {
         // 行续接: 合并以 \ 结尾的行, 同时记录每个逻辑行的物理行号范围
         // (SourceLoc 追踪: 诊断/__LINE__/输出行号一律以物理行为准)
         // 汇编模式下保留换行符, 使 GAS .macro 体内语句边界不被合并到单行.
-        let logical = Self::logical_lines(text, self.asm_mode);
+        let logical = Self::logical_lines(text, self.asm_mode, self.cpp_mode);
 
         let mut active_source = String::new();
         // 与 active_source 中每行对应的物理行号范围 (逻辑行跨度)
         let mut active_spans: Vec<(u32, u32)> = Vec::new();
         // 跨指令延迟展开的缓冲动作 (本文件的 include 递归各自独立)
         let mut pending: Vec<BufferedDefine> = Vec::new();
+        // raw 字符串跨度护栏: 跨逻辑行保持状态, 供阶段 3 去注释与指令识别使用
+        // (raw 正文里的 `//` / `#` 都不是注释/指令)。
+        let mut raw_track = RawTrack::new(self.cpp_mode);
         for ll in &logical {
             self.cur_line = ll.phys_start;
             // 记录原始源行文本 (未去注释), 供诊断 source_line 附着
@@ -2305,7 +2470,12 @@ impl Preprocessor {
 
             // C translation phase 3 removes comments before preprocessing
             // directives are recognized and before macro expansion.
-            let phase3 = self.strip_comments_line(&ll.text);
+            let (phase3, starts_in_raw) = {
+                let mut s = String::with_capacity(ll.text.len());
+                let (in_raw, _) = raw_track.walk_line(&ll.text, Some(&mut s));
+                self.in_comment = raw_track.in_comment;
+                (s, in_raw)
+            };
             let trimmed = phase3.trim();
 
             // C89 digraph %: is equivalent to # for directive lines
@@ -2318,7 +2488,7 @@ impl Preprocessor {
                 trimmed
             };
 
-            if let Some(directive) = trimmed.strip_prefix('#') {
+            if let Some(directive) = trimmed.strip_prefix('#').filter(|_| !starts_in_raw) {
                 let unclosed = !active_source.is_empty() && self.has_unclosed_paren(&active_source);
                 if !active_source.is_empty() && !unclosed {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
@@ -2372,8 +2542,11 @@ impl Preprocessor {
                 active_source.push('\n');
                 active_spans.push((ll.phys_start, ll.phys_end));
                 // 检测 _Pragma 操作符: 如果当前行包含 _Pragma, 立即刷新
-                // 以确保 _Pragma 效果能影响后续行
-                if trimmed.starts_with("_Pragma") && !self.has_unclosed_paren(&active_source) {
+                // 以确保 _Pragma 效果能影响后续行。raw 正文里的同名词不是操作符。
+                if !starts_in_raw
+                    && trimmed.starts_with("_Pragma")
+                    && !self.has_unclosed_paren(&active_source)
+                {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
                 }
             } else {
@@ -2665,93 +2838,6 @@ impl Preprocessor {
         }
     }
 
-    /// 去除单行中的 C 风格注释 (跨行注释由 in_comment 状态跟踪)
-    fn strip_comments_line(&mut self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let mut i = 0;
-        while i < len {
-            // This check must precede quote handling: quotes have no lexical
-            // meaning while a block comment is active.
-            if self.in_comment {
-                if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
-                    i += 2;
-                    self.in_comment = false;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            // 字符串字面量
-            if chars[i] == '"' {
-                out.push('"');
-                i += 1;
-                while i < len && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < len {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                if i < len {
-                    out.push('"');
-                    i += 1;
-                }
-                continue;
-            }
-            // 字符字面量
-            if chars[i] == '\'' {
-                out.push('\'');
-                i += 1;
-                while i < len && chars[i] != '\'' && chars[i] != '\n' {
-                    if chars[i] == '\\' && i + 1 < len {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                if i < len && chars[i] == '\'' {
-                    out.push('\'');
-                    i += 1;
-                }
-                continue;
-            }
-            // /* ... */ 注释 (支持跨行)
-            if i + 1 < len && chars[i] == '/' && chars[i + 1] == '*' {
-                out.push(' ');
-                i += 2;
-                self.in_comment = true;
-                while i + 1 < len {
-                    if chars[i] == '*' && chars[i + 1] == '/' {
-                        i += 2;
-                        self.in_comment = false;
-                        break;
-                    }
-                    i += 1;
-                }
-                if self.in_comment {
-                    // 跨行: 当前行剩余部分全部忽略
-                    break;
-                }
-                continue;
-            }
-            // // ... 注释
-            if i + 1 < len && chars[i] == '/' && chars[i + 1] == '/' {
-                out.push(' ');
-                while i < len && chars[i] != '\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        out
-    }
-
     /// 去除单行文本中的注释 (静态版本, 用于指令/表达式处理)
     fn strip_comments(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
@@ -2817,22 +2903,29 @@ impl Preprocessor {
         out
     }
 
-    /// 将物理行合并为逻辑行 (行尾 \ 与下一行拼接, \ 替换为空格),
-    /// 同时记录每个逻辑行覆盖的物理行号范围。
-    fn logical_lines(text: &str, _asm_mode: bool) -> Vec<LogicalLine> {
+    /// 将物理行合并为逻辑行, 同时记录每个逻辑行覆盖的物理行号范围。
+    ///
+    /// [lex.phases]/2: 每个 `\` + 换行**整对删除**, 不是替换成空格 ——
+    /// 替换会改变 token 序列 (`foo\`+`bar` 应是标识符 `foobar`; 字符串
+    /// `"a\`+`b"` 应是 `"ab"`, gcc `sizeof` = 3)。raw 字符串正文不受
+    /// 阶段 2 影响, 行尾 `\` 是内容, 因此 raw 内的物理行不做拼接。
+    fn logical_lines(text: &str, asm_mode: bool, cpp: bool) -> Vec<LogicalLine> {
+        let _ = asm_mode;
         let mut out = Vec::new();
         let mut phys = 1u32;
         let mut continued: Option<(String, u32)> = None; // (累积文本, 起始物理行)
+        let mut raw = RawTrack::new(cpp);
         for line in text.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
-            if let Some(prefix) = line.strip_suffix('\\') {
+            let (_raw_start, raw_end) = raw.walk_line(line, None);
+            let splice = line
+                .strip_suffix('\\')
+                .filter(|_| !raw_end);
+            if let Some(prefix) = splice {
                 match &mut continued {
-                    Some((acc, _)) => {
-                        acc.push_str(prefix);
-                        acc.push(' ');
-                    },
+                    Some((acc, _)) => acc.push_str(prefix),
                     None => {
-                        continued = Some((format!("{} ", prefix), phys));
+                        continued = Some((prefix.to_string(), phys));
                     },
                 }
             } else if let Some((mut acc, start)) = continued.take() {
@@ -3051,6 +3144,14 @@ impl Preprocessor {
                     .push(self.err_at("E0202", "#endif without #if".to_string(), line_no));
             }
         } else if let Some(rest) = directive.strip_prefix("pragma") {
+            // [cpp.cond]/6: 条件为假的分支里只有条件指令有效, pragma 一律跳过。
+            // 此前 #pragma 全家不查 is_active(), 于是 system.h 里
+            // `#if !defined(FLEX_SCANNER) ... #pragma GCC poison malloc realloc`
+            // 在 FLEX_SCANNER 已定义时仍把 malloc 毒掉 —— gengtype-lex 的
+            // `yyalloc` 因此报 E0210 (探针读数 pass → fail)。
+            if !self.is_active() {
+                return;
+            }
             let pragma_text = rest.trim();
             if pragma_text == "once" {
                 // 记录当前文件为 pragma once
@@ -4659,6 +4760,19 @@ impl Preprocessor {
         let mut nl: u32 = 0;
 
         while i < len {
+            // raw 字符串整段原样拷贝: 正文里的宏名不是展开对象, `"` 也不结束
+            // 字面量 ([lex.raw] 的收尾是 `)` + d-char-seq + `"`)。
+            if let Some((dl, body)) = RawTrack::raw_open(text, i, self.cpp_mode) {
+                let close = RawTrack::raw_close(&dl);
+                let end = match text[body..].find(&close) {
+                    Some(k) => body + k + close.len(),
+                    None => len,
+                };
+                nl += text[i..end].matches('\n').count() as u32;
+                out.push_str(&text[i..end]);
+                i = end;
+                continue;
+            }
             // 跳过字符串字面量
             if bytes[i] == b'"' {
                 out.push('"');
@@ -9488,9 +9602,11 @@ n\
     /// 续接行合并时记录覆盖的物理行范围 (phys_start/phys_end)
     #[test]
     fn logical_lines_track_physical_spans() {
-        let lines = super::Preprocessor::logical_lines("a\\\nb\nc\n", false);
+        let lines = super::Preprocessor::logical_lines("a\\\nb\nc\n", false, false);
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].text, "a b");
+        // 阶段 2 是**删除**反斜杠+换行, 不是替换成空格:
+        // `a\`+`b` 必须是一个 token `ab` (gcc 同)。
+        assert_eq!(lines[0].text, "ab");
         assert_eq!(lines[0].phys_start, 1);
         assert_eq!(lines[0].phys_end, 2);
         assert_eq!(lines[1].text, "c");
@@ -11633,10 +11749,47 @@ int ok = 1;\n";
         );
     }
 
+    /// #pragma GCC poison: 假分支里的 pragma 不生效 ([cpp.cond]/6)。
+    /// gengtype-lex 的 system.h 形: FLEX_SCANNER 已定义 ⇒ poison 指令在
+    /// `#if !defined(FLEX_SCANNER)` 的假分支里, 后续 `malloc` 必须仍可用。
+    #[test]
+    fn gcc_poison_in_inactive_branch_is_skipped() {
+        let out = preprocess(
+            b"#define FLEX_SCANNER\n\
+             #if !defined(FLEX_SCANNER) && !defined(YYBISON)\n\
+             #pragma GCC poison malloc realloc\n\
+             #endif\n\
+             int x = malloc(4);\n",
+            "poison-inactive.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            0,     // opt_level
+        );
+        let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
+        assert_eq!(
+            e0210_count, 0,
+            "pragma in inactive branch must be skipped, got {}: {:?}",
+            e0210_count, out.diags
+        );
+    }
+
     /// #pragma GCC poison: pragma 前使用不报错
     #[test]
-    fn gcc_poison_before_use_ok() {
-        let out = preprocess(
+    fn gcc_poison_before_use_ok() {        let out = preprocess(
             b"int x = printf(\"ok\");\n\
              #pragma GCC poison printf\n",
             "poison-order.c",

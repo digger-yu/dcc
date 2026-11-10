@@ -229,7 +229,38 @@ impl Codegen {
             self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, dst, mask as i64));
         }
     }
+    /// 语句 / 分支条件的真值标志：**ZF=1 表示条件为假**，调用方随后 `je`/`jne` 直接消费。
+    /// 值按本后端各自的交付约定读（整数在 GP、复数是 `rax` 指的内存对、标量浮点在
+    /// `xmm0` 或 x87 `st(0)`）。
     pub(crate) fn emit_truth_flags(&mut self, ty: &Type) {
+        self.emit_truth_flags_in(ty, Self::EVAL_BASE);
+    }
+
+    /// D332：全后端**唯一**一份 `[conv.bool]` 判据 —— **「与同类型的零不相等」**
+    /// （[conv.bool]/1：`0`/`±0.0`/空指针 → 假，其余 → 真，NaN → 真）。
+    ///
+    /// 为什么必须在这里补浮点臂：本函数过去对非复数类型**一律**落到
+    /// `test %rax,%rax`（按宽度），而标量浮点的值从来不在 GP 寄存器里 ——
+    /// 约定是 `xmm0`（SSE 通路）或 `st(0)`（x87 / long double）。于是
+    /// `if (v)` 比的是上一条指令留在 rax 里的**残值**，与 `v` 毫无关系。
+    /// 实测（`-O0` 与 `-O2` 同样）：
+    /// ```text
+    /// volatile double vd = 0.0;  if (vd) printf("T");   →  T   (gcc: 无输出)
+    /// double loc = arg;          if (loc) return 1;     →  1   (gcc: 0)
+    /// 产物:  movsd -72(%r13), %xmm0 ; testq %rax, %rax ; je .L0
+    /// ```
+    /// `vd ? 11 : 12` / `vd && x` / `!vd` 走的也是这同一条判据（`?:` 直接调本函数，
+    /// `&&`/`||`/`!` 过去各自内联了一份 `test`，本站把它们并回来）。
+    ///
+    /// 「无序」这一维**不在此处重写**：`ucomis{s,d}` 与 `fucomip` 在无序时
+    /// CF=ZF=PF=1 的布局相同，所以浮点臂复用全树唯一那份标志翻译
+    /// [`emit_x87_setcc_flags`](crate::codegen::x86_64::special::x87_floating_point::Codegen::emit_x87_setcc_flags)
+    /// 并以 `BinOp::Ne` 求「不等于（无序算不等于）」，最后 `test %eax,%eax` 把它变成
+    /// 调用方要的 ZF —— NaN 因此为真，`±0.0` 为假。
+    ///
+    /// `reg` 只对整数通路有意义（调用方把值放在哪个号）；复数 / 标量浮点 / `__int128`
+    /// 的交付位置是**约定**（`rax` 指址、`xmm0`/`st(0)`、`rax:rdx`），与本参数无关。
+    pub(crate) fn emit_truth_flags_in(&mut self, ty: &Type, reg: u8) {
         if let Type::Complex(inner) = ty {
             let isz = inner.base.size();
             let total = isz * 2;
@@ -508,21 +539,95 @@ impl Codegen {
             }
             return;
         }
-        // 根据条件类型宽度选择 test 指令: 64 位类型必须用
-        // test %rax,%rax (48 85 C0), 否则高 32 位非零值会被
-        // test %eax,%eax (85 C0) 误判为零.
-        if ty.size() > 4 {
+        // ── 标量浮点 (含 x87 通路与 imaginary): 值在 xmm0 / st(0), 不在 GP 里 ──
+        // 与同类型的 +0.0 比, 无序算「不等于」(NaN → 真), 结果 0/1 落 rax,
+        // 再用 test 把它变成调用方约定的 ZF。
+        if self.is_scalar_float_channel_ty(ty) {
+            if self.float_in_st0(ty) {
+                // x87: st(0) = 值。压入 +0.0 后 fucomip 比的是 (0.0, 值) —— Ne 对称,
+                // 方向翻转不影响结果。fucomip 只弹左端, 右端要 fstp st(0) 收掉,
+                // 否则每次比较漏一层 x87 栈 (8 次后溢出成静默错值)。
+                self.emit_x87_fldz(); // fldz: D9 EE → st(0) = +0.0
+                self.emit_insn(&Insn::x87_fixed(0xDF, 0xE9)); // fucomip st(0), st(1)
+                self.emit_x87_fstp_st0(); // 不碰 EFLAGS, 可放在 setcc 之前
+            } else {
+                // SSE: xmm0 = 左操作数 (约定), xmm1 自反清零得 +0.0。
+                let single = matches!(ty, Type::Float)
+                    || matches!(ty, Type::Imaginary(inner) if matches!(inner.base, Type::Float));
+                let (width, xor_mnem, ucomi_mnem) = if single {
+                    (
+                        crate::codegen::x86_64::opcode::SimdWidth::SS,
+                        "xorps",
+                        "ucomiss",
+                    )
+                } else {
+                    (
+                        crate::codegen::x86_64::opcode::SimdWidth::SD,
+                        "xorpd",
+                        "ucomisd",
+                    )
+                };
+                let xor_op = if single {
+                    crate::codegen::x86_64::opcode::SimdArithOp::Xorps
+                } else {
+                    crate::codegen::x86_64::opcode::SimdArithOp::Xorpd
+                };
+                self.emit_insn(
+                    &Insn::simd_arith_reg(xor_op, width, 1, 1)
+                        .with_gas(format!("{xor_mnem} %xmm1, %xmm1")),
+                );
+                self.emit_insn(
+                    &Insn::simd_arith_reg(
+                        crate::codegen::x86_64::opcode::SimdArithOp::Ucomi,
+                        width,
+                        0,
+                        1,
+                    )
+                    .with_gas(format!("{ucomi_mnem} %xmm1, %xmm0")),
+                );
+            }
+            // 唯一一份「不等于（无序算不等于）」标志翻译: rax = 0/1。
+            self.emit_x87_setcc_flags(BinOp::Ne);
+            self.emit_insn(&Insn::test_rm_reg(
+                crate::codegen::shared::asm_operand::Width::B32,
+                0,
+                0,
+            )); // test eax, eax → ZF=1  ⇔  条件为假
+            return;
+        }
+        // ── __int128: 值在 rax:rdx, 只看 rax 会把「高 1 低 0」判成假 ──
+        // 这条判据原来抄在 && / || 臂里, 现在归到唯一真源。
+        if matches!(ty, Type::Int128 | Type::UInt128) {
+            self.emit_insn(&Insn::alu_rm_reg_reg(
+                crate::codegen::x86_64::opcode::AluOp::Or,
+                crate::codegen::shared::asm_operand::Width::B64,
+                0,
+                2,
+            )); // or rax, rdx
             self.emit_insn(&Insn::test_rm_reg(
                 crate::codegen::shared::asm_operand::Width::B64,
                 0,
                 0,
             )); // test rax, rax
+            return;
+        }
+        // 根据条件类型宽度选择 test 指令: 64 位类型必须用
+        // test %rax,%rax (48 85 C0), 否则高 32 位非零值会被
+        // test %eax,%eax (85 C0) 误判为零.
+        let name = crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 64)
+            .unwrap_or_else(|| "%rax".to_string());
+        if ty.size() > 4 {
+            self.emit_insn(
+                &Insn::test_rm_reg(crate::codegen::shared::asm_operand::Width::B64, reg, reg)
+                    .with_gas(format!("test {name}, {name}")),
+            ); // test reg, reg
         } else {
-            self.emit_insn(&Insn::test_rm_reg(
-                crate::codegen::shared::asm_operand::Width::B32,
-                0,
-                0,
-            )); // test eax, eax
+            let name32 = crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 32)
+                .unwrap_or_else(|| "%eax".to_string());
+            self.emit_insn(
+                &Insn::test_rm_reg(crate::codegen::shared::asm_operand::Width::B32, reg, reg)
+                    .with_gas(format!("test {name32}, {name32}")),
+            ); // test reg32, reg32
         }
     }
     pub(crate) fn emit_ulong_to_float(&mut self, dst: u8, is_double: bool) {
@@ -918,37 +1023,14 @@ impl Codegen {
             &Insn::simd_arith_reg(crate::codegen::x86_64::opcode::SimdArithOp::Ucomi, width, 0, 1)
                 .with_gas(format!("{ucomi_mnem} %xmm1, %xmm0")),
         );
-        // 设置条件码.
-        // ucomiss/ucomisd 后: CF/ZF/PF 按 IEEE 无序比较设置. 与
-        // signed ordered compare 后 jb/jbe/ja/jae/je/jne 一一对应:
-        //   Lt => CF=1        => setb (jb)
-        //   Le => CF=1 or ZF=1 => setbe (jbe)
-        //   Gt => CF=0 and ZF=0 => seta (ja)
-        //   Ge => CF=0        => setae (jae)
-        //   EqEq => ZF=1      => sete (je)
-        //   Ne  => ZF=0       => setne (jne)
-        let cc = match op {
-            BinOp::Lt => (crate::codegen::x86_64::opcode::CondCode::B, "setb"),
-            BinOp::Le => (crate::codegen::x86_64::opcode::CondCode::Be, "setbe"),
-            BinOp::Gt => (crate::codegen::x86_64::opcode::CondCode::A, "seta"),
-            BinOp::Ge => (crate::codegen::x86_64::opcode::CondCode::Ae, "setae"),
-            BinOp::EqEq => (crate::codegen::x86_64::opcode::CondCode::Eq, "sete"),
-            BinOp::Ne => (crate::codegen::x86_64::opcode::CondCode::Ne, "setne"),
-            _ => (crate::codegen::x86_64::opcode::CondCode::Eq, "sete"),
-        };
-        // setcc al
-        self.emit_insn(&Insn::setcc_reg(cc.0, 0).with_gas(format!("{al} %al", al = cc.1)));
-        // movzbq rax, al: movzx r64, r/m8 (from B8 to B64, REX.W=1).
-        self.emit_insn(
-            &Insn::mov_ext(
-                false,
-                crate::codegen::shared::asm_operand::Width::B8,
-                crate::codegen::shared::asm_operand::Width::B64,
-                0,
-                0,
-            )
-            .with_gas("movzbq %al, %rax".into()),
-        );
+        // 条件码 → `rax` = 0/1；**无序这一维不能在这里写第二份**，所以直接调与 x87
+        // 通路共用的 [`Codegen::emit_x87_setcc_flags`](crate::codegen::x86_64::special::x87_floating_point::Codegen::emit_x87_setcc_flags)。
+        // 这里原本是一段自成一体的 `setcc` + `movzbq`，注释声称「与 jb/jbe/ja/jae/je/jne
+        // 一一对应」—— 那句话恰好漏掉了 NaN：`ucomisd` 在无序时把 CF/ZF/PF **全置 1**，
+        // 于是裸 `sete` 把 `NaN == 0.0` 答成 1、裸 `setne` 把 `NaN != 0.0` 答成 0、裸
+        // `setb` 把 `NaN < 0.0` 答成 1（实测）。[conv.bool]/1 要的 `(bool)NaN == 1` 也就
+        // 永远取不到 —— 本站的浮点真值判定正是要靠这条 `Ne`。
+        self.emit_x87_setcc_flags(op);
     }
     pub(crate) fn gen_float_imm_load(&mut self, c: FloatConst, ty: &Type) {
         // x87 通路（long double 恒真 / -mno-sse）：真 80-bit 常量落 .rodata,

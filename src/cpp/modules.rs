@@ -1496,6 +1496,8 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                             CppDecl::Ctor {
                                 class: class.to_string(),
                                 params,
+                                // BMF 表项不带默认实参 (与形参表同样只有类型)。
+                                param_defaults: Vec::new(),
                                 inits: Vec::new(),
                                 body: decl_body(),
                                 is_virtual: false,
@@ -1506,6 +1508,11 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 // 定义在实现单元里。缺这一位的后果是 imported inline
                                 // 函数被当强符号 —— 与 modules 一起登记, 不在本路径处理。
                                 is_inline: false,
+                                // D438: BMF 表项不携带「成员模板特化」这一身份位。
+                                is_ctor_template: false,
+                                // D579: 同 D302 的析构那一条 —— 按声明重建的接口实体不是
+                                // `= default`。
+                                is_defaulted: false,
                             },
                         ),
                         "dtor" => (
@@ -1518,6 +1525,9 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_inline: false,
                                 // D302: 这里是按声明重建的接口实体, 不是 `= default`。
                                 is_defaulted: false,
+                                // D578 [class.virtual]/10: `= 0` 这一位。
+
+                                is_pure_virtual: false,
                             },
                         ),
                         _ => (
@@ -1527,6 +1537,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 ret: info.ret.clone(),
                                 name: meth.to_string(),
                                 params,
+                                param_defaults: Vec::new(),
                                 body: decl_body(),
                                 is_virtual: info.is_virtual,
                                 is_override: false,
@@ -1537,6 +1548,9 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                                 is_friend: false,
                                 is_static: false,
                                 is_inline: false,
+                                // D578 [class.virtual]/10: `= 0` 这一位。
+
+                                is_pure_virtual: false,
                             },
                         ),
                     };
@@ -1559,12 +1573,15 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         ret: info.ret,
                         name: e.name.clone(),
                         params,
+                        param_defaults: Vec::new(),
                         body: decl_body(),
                         is_noexcept: false,
                         trailing_ret_type: None,
                         // 同上面成员函数臂: BMF 不记录链接性说明符。
                         is_static: false,
                         is_inline: false,
+                        is_const: false,
+                        is_volatile: false,
                     });
                 }
             },
@@ -1580,6 +1597,7 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_static: false,
                         is_volatile: false,
                         is_const: false,
+                        is_extern: false,
                     });
                 }
             },

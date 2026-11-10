@@ -22,7 +22,8 @@
 //!    进 C++ 管线。四个分区因此在数据上可区分, 不再靠「写在哪个文件里」隐含。
 #![allow(dead_code)]
 
-use crate::cpp::sema::CxxType;
+use crate::cpp::mangle::CvBits;
+use crate::cpp::sema::{CxxType, IntKind};
 
 /// 内置符号的**类别**。方案 §2.2: 拆分判据不是「类型 vs 函数」, 但 `kind` 仍是
 /// 结构校验的锚点 —— `Type` 条目只允许 `TypeAlias`/`AbiStruct` 签名,
@@ -66,7 +67,10 @@ pub const X86_64_ONLY: &[Arch] = &[Arch::X86_64];
 /// 内置签名里用到的类型 —— 原 `builtins::BuiltinTy`, Step 6 起住在这里,
 /// 因为它同时服务于 C++ 原型渲染与 C 前端的返回类型记账。
 ///
-/// `const` 限定不参与 dcc 的类型区分, 因此不建模 (渲染时统一丢 qualifier)。
+/// 所指 `const` 必须建模: `D87` 起 `Pointer { to_cv }` 是类型身份的一部分, `D488`
+/// 的指针互转判据按 `to_cv` 定夺「只许加 cv、不许剥 cv」。原型里把 `const char *`
+/// 写成 `char *` 会把标准库里的合法调用（`strlen (const char *)` / `strdup (const
+/// char *)`）问成剥 cv 而**假拒** —— `deferred_member_lookup` 一列语料实测照出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinTy {
     Void,
@@ -88,12 +92,20 @@ pub enum BuiltinTy {
     LongDouble,
     /// `void *`
     VoidPtr,
-    /// `char *` (含 `const char *`)
+    /// `const void *`
+    ConstVoidPtr,
+    /// `char *`
     CharPtr,
-    /// `signed char *` (含 `const signed char *`)
+    /// `const char *`
+    ConstCharPtr,
+    /// `signed char *`
     SCharPtr,
-    /// `wchar_t *` (含 const)
+    /// `const signed char *`
+    ConstSCharPtr,
+    /// `wchar_t *`
     WCharPtr,
+    /// `const wchar_t *`
+    ConstWCharPtr,
     /// GCC 内建 `va_list` (单元素数组 typedef, 形状来自 ABI 契约模块)
     VaList,
 }
@@ -106,56 +118,36 @@ impl BuiltinTy {
         match self {
             Void => CxxType::Void,
             Bool => CxxType::Bool,
-            Char | SChar => CxxType::Integer {
-                bits: 8,
-                signed: true,
-            },
-            UChar => CxxType::Integer {
-                bits: 8,
-                signed: false,
-            },
-            Short => CxxType::Integer {
-                bits: 16,
-                signed: true,
-            },
-            UShort => CxxType::Integer {
-                bits: 16,
-                signed: false,
-            },
-            Int => CxxType::Integer {
-                bits: 32,
-                signed: true,
-            },
-            UInt => CxxType::Integer {
-                bits: 32,
-                signed: false,
-            },
-            // SysV/LP64: long 与 long long 都是 64 位, 与 CxxType 的 bits 记账一致
-            Long | LongLong => CxxType::Integer {
-                bits: 64,
-                signed: true,
-            },
-            ULong | ULongLong => CxxType::Integer {
-                bits: 64,
-                signed: false,
-            },
+            // D64: 类型身份按源拼写落位 —— LP64 下 long 与 long long 表示相同,
+            // 但仍是两个不同类型; 折成同一个值会让重载对撞名。
+            Char => CxxType::integer(IntKind::Char),
+            SChar => CxxType::integer(IntKind::SChar),
+            UChar => CxxType::integer(IntKind::UChar),
+            Short => CxxType::integer(IntKind::Short),
+            UShort => CxxType::integer(IntKind::UShort),
+            Int => CxxType::integer(IntKind::Int),
+            UInt => CxxType::integer(IntKind::UInt),
+            Long => CxxType::integer(IntKind::Long),
+            LongLong => CxxType::integer(IntKind::LongLong),
+            ULong => CxxType::integer(IntKind::ULong),
+            ULongLong => CxxType::integer(IntKind::ULongLong),
             Float => CxxType::Float { bits: 32 },
             Double => CxxType::Float { bits: 64 },
             LongDouble => CxxType::Float { bits: 80 },
             VoidPtr => CxxType::ptr(Box::new(CxxType::Void)),
-            CharPtr => CxxType::ptr(Box::new(CxxType::Integer {
-                bits: 8,
-                signed: true,
-            })),
-            SCharPtr => CxxType::ptr(Box::new(CxxType::Integer {
-                bits: 8,
-                signed: true,
-            })),
-            // C++ 侧 wchar_t 是 32 位有符号整型
-            WCharPtr => CxxType::ptr(Box::new(CxxType::Integer {
-                bits: 32,
-                signed: true,
-            })),
+            // `const T *` 用 `ptr_cv` 落 `to_cv`：这是 `D488` 那一条判据唯一读的位。
+            ConstVoidPtr => CxxType::ptr_cv(CvBits::CONST, Box::new(CxxType::Void)),
+            CharPtr => CxxType::ptr(Box::new(CxxType::integer(IntKind::Char))),
+            ConstCharPtr => {
+                CxxType::ptr_cv(CvBits::CONST, Box::new(CxxType::integer(IntKind::Char)))
+            },
+            SCharPtr => CxxType::ptr(Box::new(CxxType::integer(IntKind::SChar))),
+            ConstSCharPtr => {
+                CxxType::ptr_cv(CvBits::CONST, Box::new(CxxType::integer(IntKind::SChar)))
+            },
+            // C++ 侧 wchar_t 有自己的类型身份 ([basic.fundamental]/3)
+            WCharPtr => CxxType::ptr(Box::new(CxxType::Wchar)),
+            ConstWCharPtr => CxxType::ptr_cv(CvBits::CONST, Box::new(CxxType::Wchar)),
             // va_list 作形参时数组退化成语义等价的指针; 它只出现在 Eager 分区
             // (走 C++ 解析器), 不走本函数, 这里给出退化后的等价表示。
             VaList => CxxType::ptr(Box::new(CxxType::Void)),
@@ -183,11 +175,11 @@ impl BuiltinTy {
             Float => T::Float,
             Double => T::Double,
             LongDouble => T::LongDouble,
-            VoidPtr => T::Ptr(Box::new(T::Void.into())),
-            CharPtr => T::Ptr(Box::new(T::Char.into())),
-            SCharPtr => T::Ptr(Box::new(T::SChar.into())),
+            VoidPtr | ConstVoidPtr => T::Ptr(Box::new(T::Void.into())),
+            CharPtr | ConstCharPtr => T::Ptr(Box::new(T::Char.into())),
+            SCharPtr | ConstSCharPtr => T::Ptr(Box::new(T::SChar.into())),
             // C 侧 wchar_t 是 int (见 src/parser.rs 的 wchar_t 处理)
-            WCharPtr => T::Ptr(Box::new(T::Int.into())),
+            WCharPtr | ConstWCharPtr => T::Ptr(Box::new(T::Int.into())),
             VaList => return None,
         };
         Some(t)
@@ -213,9 +205,13 @@ impl BuiltinTy {
             Double => "double",
             LongDouble => "long double",
             VoidPtr => "void *",
+            ConstVoidPtr => "const void *",
             CharPtr => "char *",
+            ConstCharPtr => "const char *",
             SCharPtr => "signed char *",
+            ConstSCharPtr => "const signed char *",
             WCharPtr => "wchar_t *",
+            ConstWCharPtr => "const wchar_t *",
             VaList => crate::cpp::va_list_abi_contract::VA_LIST_TYPE_NAME,
         }
     }
@@ -260,6 +256,33 @@ pub struct BuiltinSymbol {
     /// (走被调表达式自身的类型)。与 `signature` 的返回类型不一致时必须在
     /// [`C_RESULT_DIVERGENCES`] 里登记理由。
     pub c_result: Option<BuiltinTy>,
+    /// `D3`: 该名字在**编译期**可折叠成常量时，折叠的是哪一种运算。
+    /// `None` = 不可折叠。宽度不在这里 —— 由 [`BuiltinTy::const_fold_bits`] 从
+    /// `signature` 的第一个参数读出，所以「名字 + 元数 + 宽度」全在本表一处。
+    pub fold: Option<BuiltinFold>,
+}
+
+/// `D3`: 编译期可折叠的内置运算，唯一承载处是 [`BuiltinSymbol::fold`]。
+/// C 侧常量求值 (`src/const_eval.rs::eval_intrinsic`) 按这一枚种类做算术，
+/// 不再自己列名字表 —— 第三套「哪些 `__builtin_` 能折、参数多宽」的知识就此并入本表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuiltinFold {
+    /// 前导零个数 (`__builtin_clz` / `clzl` / `clzll`)
+    Clz,
+    /// 尾随零个数 (`__builtin_ctz` / `ctzl` / `ctzll`)
+    Ctz,
+    /// 最低置位位的 1-based 下标 (`__builtin_ffs` / `ffsl` / `ffsll`)
+    Ffs,
+    /// 字节序翻转 (`__builtin_bswap16` / `bswap32` / `bswap64`)
+    Bswap,
+    /// 符号重复位数 (`__builtin_clrsb` / `clrsbl` / `clrsbll`)
+    Clrsb,
+    /// 置位奇偶 (`__builtin_parity` / `parityl` / `parityll`)
+    Parity,
+    /// 置位个数 (`__builtin_popcount` / `popcountl` / `popcountll`)
+    Popcount,
+    /// 绝对值 (`__builtin_abs` / `labs` / `llabs`)
+    Abs,
 }
 
 /// 结构化函数签名的一次取值 (供 `builtins.rs` 的兼容视图使用)。
@@ -296,6 +319,22 @@ const fn ef(
         targets: ALL_ARCHS,
         abi_contract: false,
         c_result,
+        fold: None,
+    }
+}
+
+/// Eager 分区里**编译期可折叠**的那一批 (`D3`)：签名与折叠种类同处登记，
+/// 宽度仍只来自 `params[0]`。
+const fn eff(
+    name: &'static str,
+    ret: BuiltinTy,
+    params: &'static [BuiltinTy],
+    c_result: Option<BuiltinTy>,
+    fold: BuiltinFold,
+) -> BuiltinSymbol {
+    BuiltinSymbol {
+        fold: Some(fold),
+        ..ef(name, ret, params, false, c_result)
     }
 }
 
@@ -319,6 +358,7 @@ const fn va_ef(
         targets,
         abi_contract: true,
         c_result,
+        fold: None,
     }
 }
 
@@ -341,6 +381,7 @@ const fn ps(
         targets,
         abi_contract: true,
         c_result: None,
+        fold: None,
     }
 }
 
@@ -357,6 +398,7 @@ const fn od(name: &'static str, ret: BuiltinTy, params: &'static [BuiltinTy]) ->
         targets: ALL_ARCHS,
         abi_contract: false,
         c_result: None,
+        fold: None,
     }
 }
 
@@ -369,6 +411,7 @@ const fn cr(name: &'static str, ret: BuiltinTy) -> BuiltinSymbol {
         targets: ALL_ARCHS,
         abi_contract: false,
         c_result: Some(ret),
+        fold: None,
     }
 }
 
@@ -381,6 +424,7 @@ const fn ty(name: &'static str, target: &'static str, array_len: Option<usize>) 
         targets: ALL_ARCHS,
         abi_contract: false,
         c_result: None,
+        fold: None,
     }
 }
 
@@ -393,6 +437,7 @@ const fn abi_ty(name: &'static str, targets: &'static [Arch]) -> BuiltinSymbol {
         targets,
         abi_contract: true,
         c_result: None,
+        fold: None,
     }
 }
 
@@ -442,9 +487,9 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     va_ef("__builtin_va_copy", Void, &[VaList, VaList], false, None, X86_64_ONLY),
     ps("__builtin_va_arg", Void, &[VaList], true, X86_64_ONLY),
     // ===== GCC 语言级内建函数 (Eager) =====
-    ef("__builtin_bswap16", UShort, &[UShort], false, Some(UInt)),
-    ef("__builtin_bswap32", UInt, &[UInt], false, Some(UInt)),
-    ef("__builtin_bswap64", ULong, &[ULong], false, Some(ULong)),
+    eff("__builtin_bswap16", UShort, &[UShort], Some(UInt), BuiltinFold::Bswap),
+    eff("__builtin_bswap32", UInt, &[UInt], Some(UInt), BuiltinFold::Bswap),
+    eff("__builtin_bswap64", ULong, &[ULong], Some(ULong), BuiltinFold::Bswap),
     ef("__builtin_bitreverse8", UChar, &[UChar], false, None),
     ef("__builtin_bitreverse16", UShort, &[UShort], false, None),
     ef("__builtin_bitreverse32", UInt, &[UInt], false, None),
@@ -457,24 +502,24 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_rotateright16", UShort, &[UShort, UShort], false, None),
     ef("__builtin_rotateright32", UInt, &[UInt, UInt], false, None),
     ef("__builtin_rotateright64", ULong, &[ULong, ULong], false, None),
-    ef("__builtin_clz", Int, &[UInt], false, Some(Int)),
-    ef("__builtin_clzl", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_clzll", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_ctz", Int, &[UInt], false, Some(Int)),
-    ef("__builtin_ctzl", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_ctzll", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_ffs", Int, &[Int], false, Some(Int)),
-    ef("__builtin_ffsl", Int, &[Long], false, Some(Int)),
-    ef("__builtin_ffsll", Int, &[LongLong], false, Some(Int)),
-    ef("__builtin_popcount", Int, &[UInt], false, Some(Int)),
-    ef("__builtin_popcountl", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_popcountll", Int, &[ULongLong], false, Some(Int)),
-    ef("__builtin_parity", Int, &[UInt], false, Some(Int)),
-    ef("__builtin_parityl", Int, &[ULong], false, Some(Int)),
-    ef("__builtin_parityll", Int, &[ULongLong], false, Some(Int)),
-    ef("__builtin_clrsb", Int, &[Int], false, Some(Int)),
-    ef("__builtin_clrsbl", Int, &[Long], false, Some(Int)),
-    ef("__builtin_clrsbll", Int, &[LongLong], false, Some(Int)),
+    eff("__builtin_clz", Int, &[UInt], Some(Int), BuiltinFold::Clz),
+    eff("__builtin_clzl", Int, &[ULong], Some(Int), BuiltinFold::Clz),
+    eff("__builtin_clzll", Int, &[ULong], Some(Int), BuiltinFold::Clz),
+    eff("__builtin_ctz", Int, &[UInt], Some(Int), BuiltinFold::Ctz),
+    eff("__builtin_ctzl", Int, &[ULong], Some(Int), BuiltinFold::Ctz),
+    eff("__builtin_ctzll", Int, &[ULong], Some(Int), BuiltinFold::Ctz),
+    eff("__builtin_ffs", Int, &[Int], Some(Int), BuiltinFold::Ffs),
+    eff("__builtin_ffsl", Int, &[Long], Some(Int), BuiltinFold::Ffs),
+    eff("__builtin_ffsll", Int, &[LongLong], Some(Int), BuiltinFold::Ffs),
+    eff("__builtin_popcount", Int, &[UInt], Some(Int), BuiltinFold::Popcount),
+    eff("__builtin_popcountl", Int, &[ULong], Some(Int), BuiltinFold::Popcount),
+    eff("__builtin_popcountll", Int, &[ULongLong], Some(Int), BuiltinFold::Popcount),
+    eff("__builtin_parity", Int, &[UInt], Some(Int), BuiltinFold::Parity),
+    eff("__builtin_parityl", Int, &[ULong], Some(Int), BuiltinFold::Parity),
+    eff("__builtin_parityll", Int, &[ULongLong], Some(Int), BuiltinFold::Parity),
+    eff("__builtin_clrsb", Int, &[Int], Some(Int), BuiltinFold::Clrsb),
+    eff("__builtin_clrsbl", Int, &[Long], Some(Int), BuiltinFold::Clrsb),
+    eff("__builtin_clrsbll", Int, &[LongLong], Some(Int), BuiltinFold::Clrsb),
     ef("__builtin_bcmp", Int, &[VoidPtr, VoidPtr, ULong], false, None),
     ef("__builtin_bcopy", Void, &[VoidPtr, VoidPtr, ULong], false, None),
     ef("__builtin_bzero", Void, &[VoidPtr, ULong], false, None),
@@ -573,9 +618,9 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_add_overflow", Bool, &[], true, Some(Int)),
     ef("__builtin_sub_overflow", Bool, &[], true, Some(Int)),
     ef("__builtin_mul_overflow", Bool, &[], true, Some(Int)),
-    ef("__builtin_abs", Int, &[Int], false, Some(Int)),
-    ef("__builtin_labs", Long, &[Long], false, Some(Int)),
-    ef("__builtin_llabs", LongLong, &[LongLong], false, Some(Int)),
+    eff("__builtin_abs", Int, &[Int], Some(Int), BuiltinFold::Abs),
+    eff("__builtin_labs", Long, &[Long], Some(Int), BuiltinFold::Abs),
+    eff("__builtin_llabs", LongLong, &[LongLong], Some(Int), BuiltinFold::Abs),
     // ===== C 前端表达式返回类型记账 (CAccounting: 不进 C++ 管线) =====
     cr("__builtin___clear_cache", Void),
     cr("__builtin___snprintf_chk", Int),
@@ -632,39 +677,43 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     cr("__builtin_va_arg_pack", Int),
     cr("__builtin_vsnprintf", Int),
     // ===== 内置 libc 函数 (OnDemand: 名字查找失败时才登记) =====
-    od("memcpy", VoidPtr, &[VoidPtr, VoidPtr, ULong]),
-    od("memmove", VoidPtr, &[VoidPtr, VoidPtr, ULong]),
+    // 形参 `const` 逐位照 libc 原型写：`D488` 的指针判据读 `to_cv`，把
+    // `strlen (const char *)` 写成 `char *` 会把合法调用问成剥 cv（假拒）。
+    od("memcpy", VoidPtr, &[VoidPtr, ConstVoidPtr, ULong]),
+    od("memmove", VoidPtr, &[VoidPtr, ConstVoidPtr, ULong]),
     od("memset", VoidPtr, &[VoidPtr, Int, ULong]),
     od("bzero", Void, &[VoidPtr, ULong]),
-    od("bcopy", Void, &[VoidPtr, VoidPtr, ULong]),
-    od("memcmp", Int, &[VoidPtr, VoidPtr, ULong]),
-    od("memchr", VoidPtr, &[VoidPtr, Int, ULong]),
-    od("memrchr", VoidPtr, &[VoidPtr, Int, ULong]),
-    od("rawmemchr", VoidPtr, &[VoidPtr, Int]),
-    od("wmemcpy", WCharPtr, &[WCharPtr, WCharPtr, ULong]),
-    od("wmemmove", WCharPtr, &[WCharPtr, WCharPtr, ULong]),
+    od("bcopy", Void, &[ConstVoidPtr, VoidPtr, ULong]),
+    od("memcmp", Int, &[ConstVoidPtr, ConstVoidPtr, ULong]),
+    od("memchr", VoidPtr, &[ConstVoidPtr, Int, ULong]),
+    od("memrchr", VoidPtr, &[ConstVoidPtr, Int, ULong]),
+    od("rawmemchr", VoidPtr, &[ConstVoidPtr, Int]),
+    od("wmemcpy", WCharPtr, &[WCharPtr, ConstWCharPtr, ULong]),
+    od("wmemmove", WCharPtr, &[WCharPtr, ConstWCharPtr, ULong]),
     od("wmemset", WCharPtr, &[WCharPtr, Int, ULong]),
-    od("wmemcmp", Int, &[WCharPtr, WCharPtr, ULong]),
-    od("strlen", ULong, &[CharPtr]),
-    od("strnlen", ULong, &[CharPtr, ULong]),
-    od("strcpy", CharPtr, &[CharPtr, CharPtr]),
-    od("strncpy", CharPtr, &[CharPtr, CharPtr, ULong]),
-    od("stpcpy", CharPtr, &[CharPtr, CharPtr]),
-    od("stpncpy", CharPtr, &[CharPtr, CharPtr, ULong]),
-    od("strcat", CharPtr, &[CharPtr, CharPtr]),
-    od("strncat", CharPtr, &[CharPtr, CharPtr, ULong]),
-    od("strcmp", Int, &[CharPtr, CharPtr]),
-    od("strncmp", Int, &[CharPtr, CharPtr, ULong]),
-    od("strcoll", Int, &[CharPtr, CharPtr]),
-    od("strchr", CharPtr, &[CharPtr, Int]),
-    od("strrchr", CharPtr, &[CharPtr, Int]),
-    od("strchrnul", CharPtr, &[CharPtr, Int]),
-    od("strstr", CharPtr, &[CharPtr, CharPtr]),
-    od("strpbrk", CharPtr, &[CharPtr, CharPtr]),
-    od("strdup", CharPtr, &[CharPtr]),
-    od("strndup", CharPtr, &[CharPtr, ULong]),
-    od("index", CharPtr, &[CharPtr, Int]),
-    od("rindex", CharPtr, &[CharPtr, Int]),
+    od("wmemcmp", Int, &[ConstWCharPtr, ConstWCharPtr, ULong]),
+    od("strlen", ULong, &[ConstCharPtr]),
+    od("strnlen", ULong, &[ConstCharPtr, ULong]),
+    od("strcpy", CharPtr, &[CharPtr, ConstCharPtr]),
+    od("strncpy", CharPtr, &[CharPtr, ConstCharPtr, ULong]),
+    od("stpcpy", CharPtr, &[CharPtr, ConstCharPtr]),
+    od("stpncpy", CharPtr, &[CharPtr, ConstCharPtr, ULong]),
+    od("strcat", CharPtr, &[CharPtr, ConstCharPtr]),
+    od("strncat", CharPtr, &[CharPtr, ConstCharPtr, ULong]),
+    od("strcmp", Int, &[ConstCharPtr, ConstCharPtr]),
+    od("strncmp", Int, &[ConstCharPtr, ConstCharPtr, ULong]),
+    od("strcoll", Int, &[ConstCharPtr, ConstCharPtr]),
+    // 这几个在 C++ 里是重载对（`char *` / `const char *`）；单声明取 `const char *`
+    // 入口后，两种实参都交得进去，返回值交进 `char *` 时也仍是既有的口径。
+    od("strchr", CharPtr, &[ConstCharPtr, Int]),
+    od("strrchr", CharPtr, &[ConstCharPtr, Int]),
+    od("strchrnul", CharPtr, &[ConstCharPtr, Int]),
+    od("strstr", CharPtr, &[ConstCharPtr, ConstCharPtr]),
+    od("strpbrk", CharPtr, &[ConstCharPtr, ConstCharPtr]),
+    od("strdup", CharPtr, &[ConstCharPtr]),
+    od("strndup", CharPtr, &[ConstCharPtr, ULong]),
+    od("index", CharPtr, &[ConstCharPtr, Int]),
+    od("rindex", CharPtr, &[ConstCharPtr, Int]),
     od("malloc", VoidPtr, &[ULong]),
     // `alloca` 本身也是 libc 符号 (glibc 提供 `alloca`)：on-demand 登记以便
     // 源码直接调用 `alloca(n)` 时能解析 (与 `__builtin_alloca` 后端拦截正交的普通声明路径)。
@@ -718,6 +767,38 @@ pub const C_RESULT_DIVERGENCES: &[(&str, &str)] = &[
 pub fn lookup(name: &str) -> Option<&'static BuiltinSymbol> {
     // 表 <200 条且线性扫, 只在名字查找失败的路径上被调用, 不建索引。
     BUILTIN_SYMBOLS.iter().find(|s| s.name == name)
+}
+
+/// `D3`: 折叠时按哪个宽度做截断。`Long`/`ULong` 是 LP64/ILP32 那一问 —— 规则只有这一处，
+/// C 侧常量求值不再自己按名字判宽度。
+impl BuiltinTy {
+    /// 该类型在编译期折叠里占的位数；非整数（含指针/浮点/`Void`）交回 `None`。
+    pub const fn const_fold_bits(self) -> Option<u32> {
+        let long_bits = if cfg!(target_pointer_width = "64") { 64 } else { 32 };
+        match self {
+            BuiltinTy::Bool | BuiltinTy::Char | BuiltinTy::SChar | BuiltinTy::UChar => Some(8),
+            BuiltinTy::Short | BuiltinTy::UShort => Some(16),
+            BuiltinTy::Int | BuiltinTy::UInt => Some(32),
+            BuiltinTy::Long | BuiltinTy::ULong => Some(long_bits),
+            BuiltinTy::LongLong | BuiltinTy::ULongLong => Some(64),
+            _ => None,
+        }
+    }
+}
+
+/// `D3`: 「这一枚内置函数在编译期能折成哪种运算、按几位折」那一问的**唯一**出口。
+/// 名字、元数、宽度全部来自本表：条目把 `fold` 记上、第一个参数的类型给出宽度。
+pub fn const_fold(name: &str) -> Option<(BuiltinFold, u32)> {
+    let entry = lookup(name)?;
+    let fold = entry.fold?;
+    let BuiltinSignature::Func { params, variadic, .. } = entry.signature else {
+        return None;
+    };
+    if variadic || params.len() != 1 {
+        return None;
+    }
+    let bits = params[0].const_fold_bits()?;
+    Some((fold, bits))
 }
 
 /// 按名字查 **OnDemand** 分区的内置 libc 函数签名。
@@ -982,6 +1063,97 @@ fn is_plain_identifier(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// `D3` 的形状件 + 判据件: 编译期折叠的**名字 / 元数 / 宽度**只在本表一处。
+    ///  * 每一条登记了 `fold` 的条目都必须经 `const_fold` 问得到，且宽度就是第一个参数的宽度
+    ///    （「条目写了 fold 但签名不是单参数整数」会当场红 —— 那正是静默按 32 位折 64 位的形状）。
+    ///  * 折叠的种类恰好七种、条目恰好二十一枚（增删折叠内建必须同时改判据，不许只改一处）。
+    ///  * C 侧求值端**一个字面量名字都不许出现**，且只经一座 `const_fold` 问 —— 这就是 D2/D4
+    ///    立的「物理删除名单 + 派生 + 穷尽断言」三步里的第一步。
+    #[test]
+    fn d3_const_fold_knowledge_lives_only_in_the_table() {
+        let mut folded = 0usize;
+        let mut kinds = std::collections::BTreeSet::new();
+        for entry in BUILTIN_SYMBOLS {
+            let Some(fold) = entry.fold else { continue };
+            folded += 1;
+            kinds.insert(fold);
+            let (asked, bits) = const_fold(entry.name)
+                .unwrap_or_else(|| panic!("D3: 条目 {} 登记了 fold 却问不到", entry.name));
+            assert_eq!(asked, fold, "D3: {} 的折叠种类必须与条目一致", entry.name);
+            let BuiltinSignature::Func { params, variadic, .. } = entry.signature else {
+                panic!("D3: {} 登记了 fold 却不是函数签名", entry.name);
+            };
+            assert!(!variadic && params.len() == 1, "D3: {} 的元数必须是 1 且非变参", entry.name);
+            assert_eq!(
+                Some(bits),
+                params[0].const_fold_bits(),
+                "D3: {} 的宽度只能来自第一个参数，不许另算",
+                entry.name
+            );
+        }
+        assert_eq!(folded, 24, "D3: 可折叠条目应恰好 24 枚, 实得 {}", folded);
+        assert_eq!(kinds.len(), 8, "D3: 折叠种类应恰好 8 种, 实得 {}", kinds.len());
+        // 元数不符时不得凭空折叠（`const_fold` 交回 None ⇒ 求值端原样不当常量）。
+        assert!(const_fold("__builtin_va_start").is_none(), "D3: 变参/非折叠条目不许有折叠种类");
+        assert!(const_fold("__builtin_strlen").is_none(), "D3: 表里没有的名字不许折叠");
+
+        let cfe = include_str!("../const_eval.rs");
+        let code = cfe.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(cfe);
+        assert_eq!(
+            code.matches(concat!("\"", "__builtin_")).count(),
+            0,
+            "D3: C 侧求值端不许再列内置函数名字面量（那是第三套知识本体）"
+        );
+        // 两座入口（编译期常量求值 / 前端见到字面量实参）共问同一座表，运算本体只有一份。
+        assert_eq!(
+            code.matches(concat!("const_fold(", "name)")).count(),
+            2,
+            "D3: 折叠那一问在 C 侧只许两座入口，且都问表"
+        );
+        assert_eq!(
+            code.matches(concat!("fn apply_", "fold(")).count(),
+            1,
+            "D3: 折叠算术只许一份实现"
+        );
+        // C **前端**同样不再按名字列算术: 旧这里有 abs / bswap / popcount 三段字面量名单，
+        // 其中 `__builtin_bswap16` 把 16 位的量交给 `u64::swap_bytes` ⇒ 实测交出
+        // `0x3412_0000_0000_0000` 而 g++ 是 `13330`（静默错值）。
+        let parser = include_str!("../parser.rs");
+        let pcode = parser
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(parser);
+        // 前端不许留任何折叠**算术** —— 宽度算错就是静默错值，实测 `__builtin_bswap16 (0x1234)`
+        // 交出 `0x3412_0000_0000_0000` 而 g++ 是 `13330`。
+        for arith in [
+            "swap_bytes()",
+            "count_ones()",
+            "wrapping_abs()",
+            "trailing_zeros()",
+            "leading_zeros()",
+        ] {
+            assert_eq!(
+                pcode.matches(arith).count(),
+                0,
+                "D3: C 前端不许自己算折叠（`{arith}` 那一枚是宽度错值的来源）"
+            );
+        }
+        assert_eq!(
+            pcode.matches(concat!("fold_int_intr", "insic(")).count(),
+            1,
+            "D3: 字面量实参那一档只许经一座入口折"
+        );
+        // `D629`: 折出来的字面量的**类型**也取自同一张表（两处：`call_result_type` 与折叠那一格），
+        // 硬写 `int_t()` 会把 64 位的折叠结果降成 32 位再参与比较。
+        assert_eq!(
+            pcode.matches(concat!("c_call_result_", "type(")).count(),
+            2,
+            "D629: 折叠结果的类型只许问那张表，且使用点是两处"
+        );
+
+    }
 
     #[test]
     fn table_is_structurally_valid() {

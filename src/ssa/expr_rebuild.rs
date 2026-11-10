@@ -796,6 +796,13 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
                 ssa_ident_expr(&func.local_splits.ast_name(v), v)
             }
         },
+        // 🔴 `D963`：代入时带进来的类型原样交回 ⇒ `infer_binop_type` 从操作数类型推出的
+        // 常见算术转换才与 C 一致（无符号侧不许被量级猜成带符号）。
+        Operand::IntTy(v, ty) => Expr::Int {
+            v: *v,
+            span: Span::point("ssa", 0, 0),
+            ty: ty.clone(),
+        },
         Operand::Int(v) => Expr::Int {
             v: *v,
             span: Span::point("ssa", 0, 0),
@@ -814,12 +821,15 @@ fn operand_to_expr(o: &Operand, env: &HashMap<String, SsaVar>, func: &Function) 
             span: Span::point("ssa", 0, 0),
             ty: ty.clone(),
         },
-        Operand::Str(d) => Expr::String {
+        Operand::Str(d, elem) => Expr::String {
             data: d.clone(),
             span: Span::point("ssa", 0, 0),
+            // D65/D66: 元素类型跟着字面量的执行编码走, 长度是**元素数**而不是字节数
+            // —— `u"ab"` 是 3 个 `char16_t` (6 字节), 按 `Array(Char, 6)` 建形会让
+            // `u"ab"[1]` 取到第 2 个字节 (0) 而 g++ 给第 2 个码元 (98)。
             ty: Type::Array(
-                Box::new(QualType::new(Type::Char)),
-                crate::ast::ArraySize::Const(d.len()),
+                Box::new(QualType::new(elem.clone())),
+                crate::ast::ArraySize::Const(d.len() / elem.size().max(1)),
             ),
         },
         Operand::SymAddr(n, ty) => Expr::Ident {
@@ -892,6 +902,7 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
                     Operand::SymAddr(_, t) => t.clone(),
                     Operand::FnAddr(_, t) => t.clone(),
                     Operand::Int(_) => Type::Int,
+                    Operand::IntTy(_, t) => t.clone(),
                     _ => Type::Int,
                 },
             ),
