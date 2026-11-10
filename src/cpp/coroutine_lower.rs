@@ -193,6 +193,7 @@ fn free_fn_decl(ret: MangleType, name: &str, params: Vec<(String, MangleType)>) 
         ret,
         name: name.to_string(),
         params,
+        param_defaults: Vec::new(),
         body: CppBody {
             stmts: Vec::new(),
             is_decl: true,
@@ -201,6 +202,8 @@ fn free_fn_decl(ret: MangleType, name: &str, params: Vec<(String, MangleType)>) 
         trailing_ret_type: None,
         is_static: true,
         is_inline: false,
+        is_const: false,
+        is_volatile: false,
     }
 }
 fn span() -> Span {
@@ -211,25 +214,13 @@ fn void_ptr(e: CppExpr) -> CppExpr {
 }
 
 /// 标量 (可用一条 mov 整体存取) 类型判定 —— 决定能否被提升进协程帧 / 作 awaiter 数据成员.
+///
+/// D329: 这张表**不再住在本文件**。同一个问题 (「这条类型是不是标量」) 的第二个
+/// 消费者是 parser 的类内 brace 初值折叠 (D329: `int x{1};` 只对象标量成员才可以
+/// 折成 `= 1`), 两处各抄一份 `matches!` 必然漂移, 而漂移给出的是两个不同的判定。
+/// 真源现在是 [`MangleType::is_scalar`], 本函数只是本地短别名, 调用点逐字不变。
 fn is_scalar_ty(t: &MangleType) -> bool {
-    matches!(
-        t,
-        MangleType::Bool
-            | MangleType::Char
-            | MangleType::Schar
-            | MangleType::Uchar
-            | MangleType::Short
-            | MangleType::Ushort
-            | MangleType::Int
-            | MangleType::Uint
-            | MangleType::Long
-            | MangleType::Ulong
-            | MangleType::LongLong
-            | MangleType::UlongLong
-            | MangleType::Float
-            | MangleType::Double
-            | MangleType::Pointer { .. }
-    )
+    t.is_scalar()
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +373,12 @@ impl<'a> Rewriter<'a> {
                 SizeofArg::Type(t) => self.ty(t),
                 SizeofArg::Expr(x) => self.ex(x),
                 // pack 长度由 template 层单态化替掉, 此处无需改写
+                SizeofArg::Pack(_) => {},
+            },
+            // D358: 与 `sizeof` 同一条改写遍历。
+            CppExpr::Alignof(arg) => match arg {
+                SizeofArg::Type(t) => self.ty(t),
+                SizeofArg::Expr(x) => self.ex(x),
                 SizeofArg::Pack(_) => {},
             },
             CppExpr::TypeidType(t) => self.ty(t),
@@ -804,7 +801,7 @@ fn collect_stmt_env(s: &CppStmt, env: &mut HashMap<String, MangleType>) {
             }
         },
         CppStmt::Labeled { stmt, .. } | CppStmt::ThisMember(_, stmt) => collect_stmt_env(stmt, env),
-        CppStmt::Decl(CppDecl::Typedef { target, name }) => {
+        CppStmt::Decl(CppDecl::Typedef { target, name, .. }) => {
             env.insert(name.clone(), target.clone());
         },
         _ => {},
@@ -856,7 +853,7 @@ fn index_classes_scoped(decls: &[CppDecl], ns: &str, out: &mut HashMap<String, C
 fn index_typedefs(decls: &[CppDecl], out: &mut HashMap<String, MangleType>) {
     for d in decls {
         match d {
-            CppDecl::Typedef { target, name } => {
+            CppDecl::Typedef { target, name, .. } => {
                 out.insert(name.clone(), target.clone());
             },
             CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
@@ -871,7 +868,7 @@ fn index_typedefs(decls: &[CppDecl], out: &mut HashMap<String, MangleType>) {
 /// 类内的 `typedef X promise_type;` → Some(X)
 fn class_promise_target(cd: &ClassDecl) -> Option<String> {
     for m in &cd.members {
-        if let CppDecl::Typedef { target, name } = m {
+        if let CppDecl::Typedef { target, name, .. } = m {
             if name == "promise_type" {
                 if let MangleType::Class(c) = target {
                     return Some(c.clone());
@@ -1894,12 +1891,15 @@ impl Machine {
             ret: MangleType::Void,
             name: self.step_name.clone(),
             params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
+            param_defaults: Vec::new(),
             body: body_of(st),
             is_noexcept: false,
             trailing_ret_type: None,
             // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
             is_static: true,
             is_inline: false,
+            is_const: false,
+            is_volatile: false,
         }
     }
 
@@ -1909,6 +1909,7 @@ impl Machine {
             ret: MangleType::Int,
             name: format!("{}{}", DONE_PREFIX, self.promise),
             params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
+            param_defaults: Vec::new(),
             body: body_of(vec![
                 decl_local(MangleType::ptr(Box::new(pty.clone())), FP),
                 stmt(assign(
@@ -1922,6 +1923,8 @@ impl Machine {
             // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
             is_static: true,
             is_inline: false,
+            is_const: false,
+            is_volatile: false,
         }
     }
 
@@ -1931,6 +1934,7 @@ impl Machine {
             ret: MangleType::Void,
             name: format!("{}{}", DESTROY_PREFIX, self.promise),
             params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
+            param_defaults: Vec::new(),
             body: body_of(vec![
                 decl_local(MangleType::ptr(Box::new(pty.clone())), FP),
                 stmt(assign(
@@ -1944,6 +1948,8 @@ impl Machine {
             // 合成 TU 私有助手 => 内部链接 (见 [`free_fn_decl`] 的完整理由)。
             is_static: true,
             is_inline: false,
+            is_const: false,
+            is_volatile: false,
             trailing_ret_type: None,
         }
     }
@@ -2514,19 +2520,29 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
         // D-LINKAGE: ramp **就是**用户写的那台协程函数 (只是体重写成分配帧 +
         // 启动 step), 所以它的链接性必须跟着用户的声明走: `static` 协程函数是
         // 内部链接, `inline` 的是模糊链接。原声明在上一行还没被覆盖, 先取两位。
-        let (ramp_static, ramp_inline) = match &out[idx] {
-            CppDecl::FreeFn { is_static, is_inline, .. } => (*is_static, *is_inline),
-            _ => (false, false),
+        let (ramp_static, ramp_inline, ramp_const, ramp_volatile) = match &out[idx] {
+            CppDecl::FreeFn {
+                is_static,
+                is_inline,
+                is_const,
+                is_volatile,
+                ..
+            } => (*is_static, *is_inline, *is_const, *is_volatile),
+            _ => (false, false, false, false),
         };
         out[idx] = CppDecl::FreeFn {
             ret,
             name: fname.clone(),
             params,
+            param_defaults: Vec::new(),
             body: ramp,
             is_noexcept: false,
             trailing_ret_type: None,
             is_static: ramp_static,
             is_inline: ramp_inline,
+            // D426: 跳板就是用户写的协程函数, 尾缀 cv 跟着声明走。
+            is_const: ramp_const,
+            is_volatile: ramp_volatile,
         };
         let pp_void = || vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))];
         protos.push(free_fn_decl(MangleType::Void, &step_name, pp_void()));
@@ -2593,12 +2609,15 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
             ret: MangleType::Void,
             name: format!("{}{}", STEP_PREFIX, p),
             params: vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))],
+            param_defaults: Vec::new(),
             body: body_of(st),
             is_noexcept: false,
             trailing_ret_type: None,
             // 路由跳板同样是本 TU 私有的合成实体 => 内部链接。
             is_static: true,
             is_inline: false,
+            is_const: false,
+            is_volatile: false,
         });
     }
 

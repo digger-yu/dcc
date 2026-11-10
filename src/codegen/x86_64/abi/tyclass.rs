@@ -456,7 +456,7 @@ impl Codegen {
     pub(crate) fn is_signed_int(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
+            Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
         )
     }
     pub(crate) fn is_sseup_128_aggregate(ty: &Type) -> bool {

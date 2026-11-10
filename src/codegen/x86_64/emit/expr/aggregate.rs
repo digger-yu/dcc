@@ -332,19 +332,32 @@ impl Codegen {
     pub(crate) fn rvalue_is_buffer_addr(e: &Expr) -> bool {
         let e = Self::skip_noop_casts(e);
         let ty = e.ty();
-        if !Self::value_is_whole_copy(&ty) {
+        // D340 —— `_Complex` / `_Imaginary` rvalue 的交付与**尺寸**无关: 求值后 rax
+        // 一直是「那对分量的地址」(结果带 / 物化缓冲), 实部另在 xmm0/st(0)。
+        // 上面那道 `value_is_whole_copy` 只看 >8 的聚合, 于是 8 字节的 `_Complex int`
+        // 被报成寄存器交付: 调用端把缓冲地址当 8 字节**数据**存槽, 被调方读出一个栈
+        // 地址 (实测 `show_i(f())` 的 `f` 返回 `_Complex int` 交 0x7ffc…, 而 gcc 交
+        // 6/7); 同一条约定在 `_Complex double` (16B) 上因为尺寸碰巧 >8 才是对的。
+        // lvalue 形态 (Ident/Member/Index/Deref) 仍归各自的取址分支, 不走这里。
+        let complex_by_addr = matches!(&ty, Type::Complex(_) | Type::Imaginary(_));
+        if !complex_by_addr && !Self::value_is_whole_copy(&ty) {
             return false;
         }
         match e {
-            Expr::Call { .. } => Self::needs_memory_return(&ty),
-            Expr::VaArg { .. } => Self::va_arg_result_in_memory(&ty),
+            Expr::Call { .. } => Self::needs_memory_return(&ty) || complex_by_addr,
+            Expr::VaArg { .. } => Self::va_arg_result_in_memory(&ty) || complex_by_addr,
             Expr::Assign { .. } | Expr::StmtExpr { .. } | Expr::CompoundLit { .. } => true,
+            // 跨类型的 Cast 会另建物化缓冲 (`skip_noop_casts` 已把同类型的 no-op 壳剥掉),
+            // 复数那一形由 `gen_expr_cast` 交分量带的地址 (上面的同源约定)。
+            Expr::Cast { .. } => complex_by_addr,
             // 聚合三元 `c ? s1 : s2`: 值是选中那一整个对象, `gen_expr_cond`
             // 把两支都物化进一个帧内临时槽后交付其地址 (与上面同一条约定)。
             // 报告成寄存器交付会让消费端把 rax 当数据存槽 —— sqlite3 lemon
             // parser 的 `tok = (a.n==0 ? a : b);` 因此只写对 `Token.z`,
             // `Token.n` 留残值, CREATE TRIGGER 算出 7.9MB 的拷贝长度。
-            Expr::Cond { ty, .. } => matches!(ty, Type::Struct(..) | Type::Union(..)),
+            Expr::Cond { ty: cty, .. } => {
+                matches!(cty, Type::Struct(..) | Type::Union(..)) || complex_by_addr
+            },
 
             // 具名变量 / 成员 / 下标 / 解引用等 lvalue 形态由各自的源分支
             // (取地址后按块装载) 处理, 不走 rvalue 通道。
@@ -449,7 +462,42 @@ impl Codegen {
         slot
     }
 
+    /// D340 —— 声明初始化的复数目的只有这一个入口: 需要**内型转换**的源交分量臂
+    /// (`gen_aggregate_assign_to`, 与 `=` 同一份实现), 其余沿用 `gen_complex_init`
+    /// 的字面量 / LD 物化臂。站上之前这一形整个由 `gen_complex_init` 自己判, 于是同一个
+    /// 源在两形里结果不同 —— `w_f = s_i;` 对而 `_Complex float w_f = s_i;` 交 0/0, 这与
+    /// D94/D95/D342 是同一味: 一条规则被抄成数份, 改一份＝没改。
+    /// `_Imaginary` 源不在这里接管 (它只有单个分量, 仍归 `gen_complex_init` 的补零臂)。
+    pub(crate) fn gen_complex_decl_init(&mut self, name: &str, dst_ty: &Type, init: &Expr) {
+        let inner = match dst_ty {
+            Type::Complex(c) => c.base.clone(),
+            _ => return,
+        };
+        if matches!(init.ty(), Type::Complex(_))
+            && Self::complex_src_needs_convert(dst_ty, init.ty())
+        {
+            let dst = AggDst::Local {
+                off: self.var_offset(name),
+                vla: None,
+            };
+            self.gen_aggregate_assign_to(&dst, dst_ty, init);
+            return;
+        }
+        self.gen_complex_init(name, &inner, init);
+    }
+
     pub(crate) fn gen_aggregate_assign_to(&mut self, dst: &AggDst, dst_ty: &Type, r: &Expr) {
+        // **D148**: 逗号表达式的值就是右操作数的值, 左半只求副作用。此前整枚
+        // `Comma` 落进 `got_src` 的 `_ => false`, 被通用 rax:rdx 物化路径按 16
+        // 字节截断 —— 尺寸 ∈ (8,16] 的聚合只有前 8 字节是真数据, 高半是从未
+        // 装载的 rdx 残值 (实测 `x = (0, g);` 得 `1 2 562555912`, gcc `1 2 3`)。
+        // 剥掉逗号壳后, 交付形态由那一枚真实源决定 (`Ident` 直接取全局/帧地址、
+        // `Cond` 取已物化的临时槽地址), 一条 `rep movsb` 覆盖全部字节。求值次数
+        // 与 `gen_expr_comma` 同轴: 左半一次、右半一次, 不重跑。
+        if let Expr::Comma { l, r: tail, .. } = Self::skip_noop_casts(r) {
+            self.gen_expr(l, Self::EVAL_BASE);
+            return self.gen_aggregate_assign_to(dst, dst_ty, tail);
+        }
         // 分类与求值都按剥掉 no-op `Cast` 后的形态进行 (单一轴, 见
         // [`Self::skip_noop_casts`]): no-op 转换对两者都完全透明。
         let r: &Expr = Self::skip_noop_casts(r);
@@ -715,33 +763,43 @@ impl Codegen {
                     let src_float = src_inner.as_ref().is_some_and(|b| {
                         matches!(b, Type::Float | Type::Double | Type::LongDouble)
                     });
-                    // ── 整数内型 `_Complex` 源 → float/double 内型目标 ────────
-                    // C6.3.1.8p4 的复数算术转换是**逐分量**的, 整数分量必须各自
-                    // 转成目标浮点。下面两条通用臂都假定「分量已在 xmm0」
-                    // (`emit_scalar_to_xmm0_if_needed` 把任何 `Complex(_)` 都归入
-                    // “浮点表达式”直接返回, `gen_complex_imag_into_xmm0` 又按浮点
-                    // 位模式读内存对), 对整数内型源整体失效: `zf = zi` 实部恒 0,
-                    // `(_Complex float) zs` 的显式转换 (cast.rs 已把异内型
-                    // `_Complex→_Complex` 全部委托到这里) 同样失效。分量标量转换
-                    // 一律走 `emit_scalar_to_xmm0_if_needed_ty` (整数→浮点的单一
-                    // 真源, 含无符号 64 位的 `emit_ulong_to_float` 臂), 本站点只
-                    // 负责“逐分量”这件事本身; LongDouble 目标不在这里拓
-                    // (需 x87 侧 `fild` 窄宽度支持, 与现有 LD 臂同一缺口)。
-                    let int_cx_src = match (&inner.base, r.ty()) {
-                        (Type::Float | Type::Double, Type::Complex(ref c))
-                            if Self::is_integer_type(&c.base) =>
-                        {
+                    // ── 内型不同的 `_Complex` 源 → 复数目标: 逐分量 (D340) ──
+                    // C6.3.1.8p4 的复数算术转换是**逐分量**的: 元素类型参与值表示,
+                    // 所以 4×4 内型 (float/double/long double/整型) 的每一格都是
+                    // 「按源 stride 读一个分量 → 换成目标内型 → 按目标 stride 写」。
+                    // 这条臂站上之前只有「整数内型源 → float/double 目标」一格
+                    // (`int_cx_src`), 其余各格落到下面按「分量已在 xmm0」猜的浮点臂与
+                    // 「cvttsd2si 恒按 SD」的整数臂里, 实测症状是实部丢 (`-0.00000`)、
+                    // 虚部来自邻槽 (`1.5 -0`)、整对为 0, 或把 float 位模式当整数读
+                    // (`_Complex int x = cf;` 交 1069547520)。
+                    // 两个轴各有唯一出处, 本站不重写:
+                    //  · **源那对分量的地址** = D336 已立的 complex rvalue 约定 —— lvalue
+                    //    交对象自己的地址, 其余交 `gen_expr` 物化后的带地址, 两者都在求值
+                    //    基址上。旧写法无条件按 `complex_result_off` 猜槽, 对「源是个变量」
+                    //    这一形读的就是邻槽 (`_Complex double dl = cl;`)。
+                    //  · **分量的换轨** = 标量那两条出口, 按**目标**通道二选一:
+                    //    目标在浮点通道 → `emit_scalar_to_xmm0_if_needed_ty` (整数→浮点
+                    //    含无符号 64 位; x87↔SSE 两个方向都在它里面);
+                    //    目标在 GP 通道 → `convert_assign_rhs_in_reg` ([conv.fpint] 截断
+                    //    与宽度归约的同一份, 与 `=` 的标量臂共享)。
+                    // `_Imaginary` 源不接 (它只有单个分量、实部恒 0, 仍归下面补零的臂)。
+                    let cx_src_inner = match r.ty() {
+                        Type::Complex(ref c) if complex_needs_component_convert => {
                             Some(c.base.clone())
                         },
                         _ => None,
                     };
-                    if let Some(si) = int_cx_src {
-                        // 源的 (实部, 虚部) 对由 gen_expr 按 complex rvalue 统一
-                        // 约定物化在复数结果带, stride = 源内型宽度。
-                        let band_off = self.complex_result_off();
-                        self.gen_expr(r, Self::EVAL_BASE);
+                    if let Some(si) = cx_src_inner {
+                        // 只求值一次。源对基址存进 rsi: `emit_load_mem_typed_disp` 的
+                        // 基址约定恒为 rax, 而它的整数臂会用 rax 覆盖它, 故每轮
+                        // `mov rax, rsi` 重取。
+                        if !self.gen_lvalue_addr(r, Self::EVAL_BASE) {
+                            self.gen_expr(r, Self::EVAL_BASE);
+                        }
+                        self.mov(6, 0); // rsi = 源对基址
                         let src_isz = si.size() as i64;
                         let d_isz = inner.base.size() as i64;
+                        let dst_int = Self::is_integer_type(&inner.base);
                         // 目标地址: staged (全局/运行时地址) 走寄存器间接, 局部
                         // 走 r13 相对帧槽。两臂之间没有 call, 故 rcx 无需入栈
                         // 保护 (`store_complex_at_rcx` 的 push/pop 约定只在跨
@@ -750,24 +808,61 @@ impl Codegen {
                             self.emit_agg_dst_addr(dst, 1); // rcx = 目标地址
                         }
                         for part in 0..2i64 {
-                            // 每轮重取物化区基址: load 覆盖 rax。
-                            self.emit_lea_r13(0, band_off);
+                            self.mov(0, 6); // rax = 源对基址
                             self.emit_load_mem_typed_disp(si.size(), &si, part * src_isz);
-                            self.emit_scalar_to_xmm0_if_needed_ty(&si, &inner.base);
+                            if dst_int {
+                                // 整数内型目标: 标量赋值用的同一条出口
+                                // ([conv.fpint] 截断 + 宽度归约都在里面)。
+                                self.convert_assign_rhs_in_reg(0, &inner.base, &si);
+                            } else {
+                                self.emit_scalar_to_xmm0_if_needed_ty(&si, &inner.base);
+                            }
                             if staged_dst {
-                                // movss/movsd [rcx + disp8], xmm0
-                                let swidth = if matches!(inner.base, Type::Float) {
-                                    crate::codegen::x86_64::opcode::SimdWidth::SS
+                                if dst_int {
+                                    let w = match d_isz {
+                                        1 => crate::codegen::shared::asm_operand::Width::B8,
+                                        2 => crate::codegen::shared::asm_operand::Width::B16,
+                                        4 => crate::codegen::shared::asm_operand::Width::B32,
+                                        _ => crate::codegen::shared::asm_operand::Width::B64,
+                                    };
+                                    self.emit_insn(&Insn::new(
+                                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                            rip_relative: false,
+                                            width: w,
+                                            dst: crate::codegen::x86_64::opcode::Operand::Mem(
+                                                crate::codegen::x86_64::opcode::MemOperand {
+                                                    disp: (part * d_isz) as i32,
+                                                    base: Some(1),
+                                                    index: None,
+                                                    seg: None,
+                                                },
+                                            ),
+                                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                                0, w,
+                                            ),
+                                        },
+                                        &[],
+                                    ));
+                                } else if matches!(inner.base, Type::LongDouble) {
+                                    // fstp tbyte [rcx + disp8]
+                                    self.emit_x87_fstp_at(1, (part * d_isz) as i32, &inner.base);
                                 } else {
-                                    crate::codegen::x86_64::opcode::SimdWidth::SD
-                                };
-                                self.emit_insn(&Insn::simd_mov_mem_base(
-                                    true,
-                                    swidth,
-                                    0,
-                                    1,
-                                    (part * d_isz) as i32,
-                                ));
+                                    // movss/movsd [rcx + disp8], xmm0
+                                    let swidth = if matches!(inner.base, Type::Float) {
+                                        crate::codegen::x86_64::opcode::SimdWidth::SS
+                                    } else {
+                                        crate::codegen::x86_64::opcode::SimdWidth::SD
+                                    };
+                                    self.emit_insn(&Insn::simd_mov_mem_base(
+                                        true,
+                                        swidth,
+                                        0,
+                                        1,
+                                        (part * d_isz) as i32,
+                                    ));
+                                }
+                            } else if dst_int {
+                                self.emit_store(0, dst_off + part * d_isz, d_isz as usize);
                             } else {
                                 self.gen_float_store_at(dst_off + part * d_isz, &inner.base);
                             }

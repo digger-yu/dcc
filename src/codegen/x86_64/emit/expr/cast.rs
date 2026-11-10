@@ -4,11 +4,77 @@
 // 本文件由 mod.rs 逐字搬迁而来 (batch 4f): arm body 原样剪切进 `impl Codegen`
 // 新方法 `gen_expr_cast`, 语义 diff 为 0。旧影子 `gen_cast_expr` 自由函数一并作废。
 
-use crate::ast::{Expr, Type};
+use crate::ast::{BinOp, Expr, FloatConst, Type};
 use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::{AggDst, Codegen};
 
 impl Codegen {
+    /// [conv.bool]/1 的**运行期唯一实现**：把任意标量折成 0/1。
+    ///
+    /// 这里不写第四条「判零」序列 —— 把转换**表示成一次与同类型零的 `Ne`**，于是
+    /// 整型、指针、SSE 浮点、x87 `long double` 全部复用既有的比较通路（C++ 降级层的
+    /// `IrLowerer::normalize_truth` 说的是同一条规则，两侧都不另立宽度表）。
+    /// 形状不认识（`_Complex` / `Vector` / 聚合）返回 `false`，由调用方维持原路径 ——
+    /// 绝不猜。
+    fn gen_bool_convert(&mut self, e: &Expr, dst: u8) -> bool {
+        let span = Self::expr_span(e).clone();
+        let src = e.ty();
+        let zero = match &src {
+            Type::Bool
+            | Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Char16
+            | Type::Char32
+            | Type::Short
+            | Type::UShort
+            | Type::Int
+            | Type::UInt
+            | Type::Long
+            | Type::ULong
+            | Type::LongLong
+            | Type::ULongLong
+            | Type::Int128
+            | Type::UInt128
+            | Type::Enum(..) => Expr::Int {
+                v: 0,
+                span: span.clone(),
+                ty: src.clone(),
+            },
+            Type::Ptr(to) => Expr::Int {
+                v: 0,
+                span: span.clone(),
+                ty: Type::Ptr(to.clone()),
+            },
+            Type::Float => Expr::Float {
+                c: FloatConst::F32(0.0),
+                span: span.clone(),
+                ty: Type::Float,
+            },
+            Type::Double => Expr::Float {
+                c: FloatConst::F64(0.0),
+                span: span.clone(),
+                ty: Type::Double,
+            },
+            Type::LongDouble => Expr::Float {
+                c: FloatConst::LongDouble(crate::float80::from_f64(0.0)),
+                span: span.clone(),
+                ty: Type::LongDouble,
+            },
+            _ => return false,
+        };
+        let cmp = Expr::Binop {
+            op: BinOp::Ne,
+            l: Box::new(e.clone()),
+            r: Box::new(zero),
+            span: span.clone(),
+            ty: Type::Int,
+        };
+        self.gen_expr(&cmp, dst);
+        true
+    }
+
     /// gen_expr 中 Expr::Cast arm 的搬迁体, 逐字复制, 未改逻辑。
     pub fn gen_expr_cast(&mut self, ty: &Type, e: &Expr, dst: u8) {
         // (v4si){...} 复合字面量：parser 降级为 Cast + InitList
@@ -21,6 +87,13 @@ impl Codegen {
             return;
         }
         let src_ty = e.ty();
+        // [conv.bool]/1：到 `bool` 的转换**只有一条实现** —— 与「该类型的零」做不等比较。
+        // 过去这条由下面两个通用臂代管：整型/指针走窄化 (`and dst,0xFF`)，浮点走
+        // `emit_float_to_unsigned`（截断再 `and 0xFF`），于是 `(bool)3.5` 得 3、
+        // `(bool)5` 得 5、`(bool)p` 得地址低字节 —— C 与 C++ 同一实测。
+        if matches!(ty, Type::Bool) && self.gen_bool_convert(e, dst) {
+            return;
+        }
         // 标量整数→向量 (同尺寸): 直接用 movq 将 GP 寄存器值移入 XMM
         // 然后存到临时槽, 供后续 aggregate assign 使用
         if let Type::Vector(_, _) = ty {
@@ -168,26 +241,82 @@ impl Codegen {
         // 共用), 本站点不重复实现任何宽度/精度判据; 交付沿用 complex rvalue
         // 统一约定 (`finish_complex_assign_value`: 实部 @ `complex_result_off`、
         // 虚部 @ +inner、rax = 该带地址、f/d 再按目标内型重载实部到 xmm0)。
-        if let Type::Complex(ref dst_c) = ty {
-            let src_inner = match src_ty {
-                Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c.base.clone()),
-                _ => None,
+        //
+        // D344 —— 判据只有 `complex_src_needs_convert` 一份 (标量源也返回 true)。
+        // 本站之前这里就地重写了一张「源内型 ≠ 目标内型」的表, 于是**标量 →
+        // `_Complex` 的显式转换** (`(__complex__ double)5`, GNU 的实部取该值、
+        // 虚部取 0) 整个从这条门漏掉: 同宽的落 `gen_same_size_bitcast` 位重铸,
+        // 不同宽的落末尾空操作, 实测 `_Complex double a = (__complex__ double)5;`
+        // 交 `0.00000 0.00000` (隐式同形 `= 5` 一直是对的 —— 它走的是赋值那侧的
+        // 同一个判据), 而 `int x = (__complex__ int)3;` 因为带着一个从未物化的
+        // 复数对继续走取实部那条轴, 当场 `rc=139`。
+        //
+        // 但「同宽的聚合/向量源」不在这条轴上: `(float _Complex) v2si_var` 是
+        // **位模式**交付 (两个 4 字节元素就是复数那两个分量, gcc 实测给 3.0/4.0),
+        // 不是值转换 —— 交 `gen_same_size_bitcast`。判据按源的类别划, 不按尺寸猜。
+        let src_is_value = !matches!(
+            src_ty,
+            Type::Vector(_, _)
+                | Type::Array(_, _)
+                | Type::Struct(..)
+                | Type::Union(..)
+                | Type::Func(_, _)
+        );
+        if src_is_value && Self::complex_src_needs_convert(ty, src_ty.clone()) {
+            let slot = self.alloc_sret_slot(ty.size().max(16));
+            let cdst = AggDst::Local {
+                off: slot,
+                vla: None,
             };
-            if let Some(si) = src_inner {
-                if si != dst_c.base {
-                    let slot = self.alloc_sret_slot(ty.size().max(16));
-                    let cdst = AggDst::Local {
-                        off: slot,
-                        vla: None,
-                    };
-                    self.gen_aggregate_assign_to(&cdst, ty, e);
-                    self.finish_complex_assign_value(&cdst, ty);
-                    if dst != 0 {
-                        self.mov(dst, 0);
-                    }
-                    return;
-                }
+            self.gen_aggregate_assign_to(&cdst, ty, e);
+            self.finish_complex_assign_value(&cdst, ty);
+            if dst != 0 {
+                self.mov(dst, 0);
             }
+            return;
+        }
+        // D336：`_Complex` → 标量的**显式**转换与隐式交付同一条轴、同一个出处
+        // （`complex_to_scalar_take_real`：按 GCC 扩展取实部，此后源就是那个内型）。
+        // 站上之前这条只有一支 `(Complex, Int|Long|Char|Short)`，它按表达式**形状**
+        // 猜实部躺在哪：`Expr::Ident` 用 `var_offset(name)`（全局复数变量在帧里没有
+        // 槽，读到的是别的变量的字节）、`Expr::Binop` 假设「实部已在 xmm0」、其余
+        // 读 `complex_result_off`；而 `(unsigned)z` / `(double)z` / `(long double)z`
+        // 干脆在 IR 校验层就发 `E1008 unsupported cast involving complex type`
+        // （gcc 四形全收：实测 `(int)vc=3`、`(double)vc=3.7`、`(long double)vc=3.7`）。
+        if matches!(&src_ty, Type::Complex(_))
+            && (ty.is_int() || matches!(ty, Type::Float | Type::Double | Type::LongDouble))
+        {
+            // 求值一次：lvalue 直接取地址，其余按 complex rvalue 约定物化到带里 ——
+            // 两种都把「那对内存分量的地址」交付在求值基址上（与
+            // `emit_truth_flags_in` 的复数臂、`finish_complex_assign_value` 同一条约定）。
+            if !self.gen_lvalue_addr(e, Self::EVAL_BASE) {
+                self.gen_expr(e, Self::EVAL_BASE);
+            }
+            // `bool` 目标是另一条规则：[conv.bool] 用**两个分量**一起判（实测
+            // `vc = 0.0+2.5i` 时 gcc `(int)vc=0` 而 `(bool)vc=1`），且上面
+            // `gen_bool_convert` 对复数源返回 false（它只会造「与零做 Ne」的整型/
+            // 浮点零值），所以这一形必须在这里接进那份唯一判据。
+            if matches!(ty, Type::Bool) {
+                self.convert_implicit_value_in_reg(0, ty, &src_ty);
+                if dst != 0 {
+                    self.mov(dst, 0);
+                }
+                return;
+            }
+            let eff = self.complex_to_scalar_take_real(Self::EVAL_BASE, &src_ty, ty);
+            if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+                // 内型 → 目标浮点精度（含 x87↔SSE 换轨），单一真源。
+                self.emit_scalar_to_xmm0_if_needed_ty(&eff, ty);
+                return;
+            }
+            if matches!(eff, Type::Float | Type::Double | Type::LongDouble) {
+                self.emit_implicit_float_to_int(0, &eff, ty);
+            }
+            self.reduce_assign_value_to_lvalue(0, ty, &eff);
+            if dst != 0 {
+                self.mov(dst, 0);
+            }
+            return;
         }
         if self.gen_same_size_bitcast(e, ty, dst) {
             return;
@@ -487,43 +616,6 @@ impl Codegen {
                     ));
                 }
                 self.emit_float_to_int_saturate(dst, &Type::LongDouble, wide);
-            },
-            (Type::Complex(inner), Type::Int | Type::Long | Type::Char | Type::Short) => {
-                let is_f32 = matches!(&inner.base, Type::Float);
-                match e {
-                    Expr::Binop { .. } => {
-                        // gen_complex_binop 已将实部留在 xmm0
-                    },
-                    Expr::Ident { name, .. } => {
-                        let off = self.var_offset(&name.name);
-                        let pfx = if is_f32 { 0xF3u8 } else { 0xF2u8 };
-                        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], off);
-                    },
-                    _ => {
-                        let result_off = self.complex_result_off();
-                        let pfx = if is_f32 { 0xF3u8 } else { 0xF2u8 };
-                        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x10], result_off);
-                    },
-                }
-                if is_f32 {
-                    // P11: cvttss2si eax, xmm0 — dst/gpr 固定 0, encoder 字节与手写等价.
-                    self.emit_insn(&Insn::cvt2sd_reg_b32(
-                        false,
-                        crate::codegen::x86_64::opcode::SimdWidth::SS,
-                        0,
-                        0,
-                    ));
-                } else {
-                    self.emit_insn(&Insn::cvt2sd_reg_b32(
-                        false,
-                        crate::codegen::x86_64::opcode::SimdWidth::SD,
-                        0,
-                        0,
-                    ));
-                }
-                if dst != 0 {
-                    self.mov(dst, 0);
-                }
             },
             // float ↔ double
             (Type::Float, Type::Double | Type::LongDouble) => {

@@ -138,10 +138,28 @@ pub fn rebuild_block(func: &Function) -> Block {
     REBUILD_STEPS.with(|c| c.set(0));
     CYCLE_OVER_BUDGET.with(|c| c.set(false));
     LAZY_GUARD_LANDED.with(|c| c.set(false));
+    crate::ssa::loop_exit::clear_needs_flat();
     let mut items: Vec<BlockItem> = Vec::new();
     let entry = func.entry.clone();
     let mut visited: HashSet<String> = HashSet::new();
     let mut env: HashMap<String, SsaVar> = HashMap::new();
+
+    // D321: `loop_exit_plan(...).expressible=false` 的函数按契约必须**退出 SSA 往返**
+    // (见 loop_exit.rs 的 correct-by-bail)。C/opt 通道有 `orig_body` 可退；C++ native
+    // 只有 `ssa::Function`, 没有 AST 原形，于是结构化重建只能硬发 —— 循环体内每个
+    // `Branch` 的两臂都把下游路径各展开一遍，形成 2^N 份 AST (makeucnid.cc 的
+    // `.text` 2 472 949 B vs g++ 4 142 B)。这里改走 CFG 直译: 每块恰好一次，控制流
+    // 用 Label + Goto 表达，步数与块数线性，且不依赖原形。有 EH 落地垫的函数暂不
+    // 启用 (垫区的发射顺序另有一套真源，见 `rebuild_eh_blocks`)。
+    let flat = func.eh_unwind_blocks.is_empty() && crate::ssa::has_multi_exit_cycle(func);
+    if std::env::var("DCC_LOOPDBG").is_ok() {
+        eprintln!(
+            "[loopdbg] rebuild fn={} flat={flat} blocks={} eh={}",
+            func.name,
+            func.blocks.len(),
+            func.eh_unwind_blocks.len()
+        );
+    }
 
     // 0. 内联计划 (必须先于局部声明, 见 `plan_inlined_temps` 注释)
     let InlinePlan {
@@ -219,7 +237,9 @@ pub fn rebuild_block(func: &Function) -> Block {
     // 需要声明否则 codegen 会按隐式 int 处理导致类型错误
     // 注意: 这里遵循 `all_def_order`(首次定义序) 而非 HashMap 随机序。
     for name in all_def_order.iter() {
-        if phi_dest_names.contains(name) {
+        // 平面化模式里 phi dest 是**真局部变量** (前驱在边上给它赋值)，必须声明；
+        // 结构化模式里它只被映射进 env、没有任何写入，声明了反而会读到未初始化槽。
+        if phi_dest_names.contains(name) && !flat {
             continue;
         }
         // 合成临时值默认**不**声明 —— 它们通常已被内联成表达式。
@@ -325,11 +345,61 @@ pub fn rebuild_block(func: &Function) -> Block {
         visited: &mut visited,
         env: &mut env,
     };
-    rebuild_bb(&entry, &mut cx, &mut items, None, None);
-    // C++ 零成本异常: 落地垫区不属于正常 CFG (只由 unwinder 按地址区间进入),
-    // 上面的结构化重建从 entry 出发走不到它们。在函数体末尾以
-    // `Label + 平铺语句 + Goto` 的形式补发射。
-    rebuild_eh_blocks(func, &mut cx, &mut items);
+    let decl_end = items.len();
+    if flat {
+        // 平面化已经发射了**所有**块 (含回入点标签)，不需要 EH 尾巴补发。
+        rebuild_flat(func, &mut cx, &mut items);
+    } else {
+        rebuild_bb(&entry, &mut cx, &mut items, None, None);
+        // C++ 零成本异常: 落地垫区不属于正常 CFG (只由 unwinder 按地址区间进入),
+        // 上面的结构化重建从 entry 出发走不到它们。在函数体末尾以
+        // `Label + 平铺语句 + Goto` 的形式补发射。
+        rebuild_eh_blocks(func, &mut cx, &mut items);
+        // D321: 超预算时 `account_rebuild_step` 已让重建逐层立即返回，交出的是
+        // **半截 AST**。C/opt 通道按契约丢弃并恢复 `orig_body`；native 没有原形，
+        // 于是把半截结果直接拿去发射 —— 实测 makeucnid.cc 的 `write_table`
+        // `steps=20014 / over_budget=true`，循环不退出，产物跑值 90s 超时零输出。
+        // 这里补上同一条退路：丢掉半截结果，用 CFG 直译重发一次。
+        // 故意**不**重置 `CYCLE_OVER_BUDGET`：`run_ssa_passes` 仍会按原契约
+        // bail 回 AST 原形，C 通道行为逐字不变；只有没有原形的 native 用平面化体。
+        // 第二类是发射器同源的 `expressible=false`：预扫描 `has_multi_exit_cycle`
+        // 会漏判某些旋转/共享出口形状（makeucnid.cc 的 `read_ucnid` 实测
+        // `steps=467`、未超预算、却仍出现 1 次 `expressible=false`，结构化结果
+        // 把 `flags` 表填错）。两者都意味着「结构化重建不可信」，同一条退路。
+        if std::env::var("DCC_LOOPDBG").is_ok() {
+            eprintln!(
+                "[loopdbg] flat-gate fn={} over_budget={} needs_flat={} eh={}",
+                func.name,
+                rebuild_over_budget(),
+                crate::ssa::loop_exit::needs_flat(),
+                func.eh_unwind_blocks.len()
+            );
+        }
+        // 第三类是「按路径展开」：同一个循环头被重建 >1 次，说明循环体内的
+        // 分支把下游复制了多份。`CYCLE_EXPANSION_PEAK` 就是这份账本，语义风险
+        // 与体积爆炸同源（read_ucnid 62 次 / read_derived 65 次 /
+        // write_context_switch 157 次）。结构化结果在这些函数上会把 phi/短路
+        // 选错版本（实测 `flags` 表缺 C11 项），一律改走 CFG 直译。
+        if (rebuild_over_budget()
+            || crate::ssa::loop_exit::needs_flat()
+            || rebuild_expansion_peak() > 1)
+            && func.eh_unwind_blocks.is_empty()
+        {
+            items.truncate(decl_end);
+            cx.visited.clear();
+            cx.env.clear();
+            rebuild_flat(func, &mut cx, &mut items);
+        }
+    }
+    if std::env::var("DCC_LOOPDBG").is_ok() {
+        eprintln!(
+            "[loopdbg] done fn={} steps={} over_budget={} items={}",
+            func.name,
+            rebuild_steps(),
+            rebuild_over_budget(),
+            items.len()
+        );
+    }
     Block {
         items,
         span: func.span.clone(),
@@ -754,9 +824,29 @@ fn rebuild_bb(
         None => return,
     };
     // In loop-internal mode, reaching the loop header means continue.
-    if let Some((lh, _)) = loop_ctx {
+    if let Some((lh, body_set)) = loop_ctx {
         if bb_name == lh {
             out.push(BlockItem::Stmt(Stmt::Continue {
+                span: func.span.clone(),
+            }));
+            return;
+        }
+        // D321: 该块是当前循环头 `lh` 的**祖先** (支配 `lh`) 且不在本循环体内 ⇒
+        // 控制流已跳出本循环、回到外层循环体 (无出口 `for(;;)` + 内层循环时,
+        // 出口边会被 `loop_exit_plan` 折叠回外层循环体入口)。旧代码继续递归展开
+        // 这个祖先块, 于是重新进入外层循环体、再次抵达本循环头 ⇒ 续体环 /
+        // 指数路径展开, 产出 GB 级 AST 并 OOM (E1137)。正确语义是跳出本循环
+        // (`Break`) 把控制交还外层循环; 正常 break 续体是 `lh` 的后代 (被 `lh`
+        // 支配), 不在 `doms[lh]` 里, 不受影响。
+        if !body_set.contains(bb_name)
+            && doms.get(lh).map(|d| d.contains(bb_name)).unwrap_or(false)
+        {
+            if std::env::var("DCC_LOOPDBG").is_ok() {
+                eprintln!(
+                    "[loopdbg] ancestor block -> break: {bb_name} inner_lh={lh}"
+                );
+            }
+            out.push(BlockItem::Stmt(Stmt::Break {
                 span: func.span.clone(),
             }));
             return;
@@ -1524,7 +1614,246 @@ fn rebuild_cycle(
         );
     }
     if let Some(exit) = exit_succ {
-        rebuild_bb(&exit, cx, out, outer_ctx, stop_at);
+        // D321: 续体不能是「当前循环头的支配者」(上游/祖先块)。
+        //
+        // 无出口无限循环 `for(;;)` + 数据相关 `if` + 内层循环时, 内层循环的出口
+        // (`while_end` → `for_inc` → `for_cond` → `for_body`) 会被 `loop_exit_plan`
+        // 折叠成**外层循环体入口** `for_body`, 并被判为 `expressible` 续体。旧代码
+        // 在这里无条件 `rebuild_bb(for_body, outer_ctx)` 重新展开整个外层循环体,
+        // 于是再次抵达内层循环头 ⇒ `rebuild_cycle(内层)` 自递归、按路径指数展开,
+        // 产出 GB 级 AST 并 OOM (E1137)。`while(1)` / `for(;1;)` 有出口边, 不触发。
+        //
+        // 语义: 内层循环结束后本就应回到外层循环下一次迭代, 结构化 AST 里表现为
+        // 「内层 while 结束、由外层 While 回去」, 这个续体不该在本层发射。判据用
+        // 支配关系区分: 支配当前 header 的是上游块 (回边形状, 跳过); 正常的循环后
+        // 直线续体 (如 `for(){while(){} s+=i;}` 的 `s+=i`) 被 header 支配, 不在
+        // `doms[header]` 里, 照常发射。
+        let is_ancestor_cont = doms
+            .get(header)
+            .map(|d| d.contains(&exit))
+            .unwrap_or(false);
+        if is_ancestor_cont && outer_ctx.is_some() {
+            if std::env::var("DCC_LOOPDBG").is_ok() {
+                eprintln!(
+                    "[loopdbg] skip ancestor continuation: header={header} cont={exit} outer_loop={:?}",
+                    outer_ctx.map(|(h, _)| h)
+                );
+            }
+        } else {
+            rebuild_bb(&exit, cx, out, outer_ctx, stop_at);
+        }
+    }
+}
+
+/// CFG 直译: `expressible=false` 的函数在 native 侧的 correct-by-bail 出口。
+///
+/// 只在 [`crate::ssa::has_multi_exit_cycle`] 判为不可表达、且函数没有 EH 落地垫时启用。
+/// 结构化重建在这种 CFG 上「按路径」展开: 循环体内每个 `Branch` 的两臂都把下游
+/// 各自复制一遍, 于是同一批块被展开 2^N 份 (makeucnid.cc 的 `read_ucnid` 因此
+/// `.text` 2 472 949 B, 而 g++ 只有 4 142 B, 更早的版本直接 E1137 OOM)。
+///
+/// 这里每个基本块**恰好发射一次**, 控制流用 `Label` + `Goto` 直译, 步数与块数线性,
+/// 语义就是 CFG 本身, 不需要恢复结构化形状。phi 由前驱在**边上**赋值 (SSA 并行
+/// 拷贝语义), 所以 `env` 不再承担「按路径选版本」的职责: 同 base 的所有 SSA 版本
+/// 都落到同一个局部变量, 与 `emit_rebuild_inst` 写左端时用的是同一份名字。
+fn rebuild_flat(func: &Function, cx: &mut RebuildCtx<'_>, out: &mut Vec<BlockItem>) {
+    let subst = cx.subst;
+    let span = func.span.clone();
+    // entry 必须是第一枚被发射的块: 正常执行流从函数体第一条语句落下。
+    let mut names = ordered_block_names(func);
+    if let Some(pos) = names.iter().position(|n| n == &func.entry) {
+        let e = names.remove(pos);
+        names.insert(0, e);
+    }
+    // SSA lower 把「函数体自然结束」记成孤立 `return` 块 (preds=[]), 并把尾部
+    // 块的 terminator 标成 `Unreachable`。结构化重建靠 AST 的自然落入处理它；
+    // 平面化的物理顺序是 block_order, 不是落入顺序, 所以必须显式跳到该块 ——
+    // 否则会落进下一个物理块 (makeucnid.cc 的 `for_end.3` 打印 `};` 后落回
+    // 循环体, `i` 越过 0x110000 一直跑到越界 SIGSEGV)。
+    // 优先「孤立的函数尾 return 块」(`preds=[]`，lower 为函数体自然结束生成的
+    // 占位)，其次按 block_order 取第一枚 Ret 块；按名字排序保证确定性，不依赖
+    // HashMap 的迭代顺序。
+    let mut ret_names: Vec<&String> = func
+        .blocks
+        .iter()
+        .filter(|(_, b)| b.preds.is_empty() && matches!(b.term, Terminator::Ret { .. }))
+        .map(|(n, _)| n)
+        .collect();
+    ret_names.sort();
+    let ret_block = ret_names.first().map(|n| (*n).clone()).or_else(|| {
+        names
+            .iter()
+            .find(|n| {
+                func.blocks
+                    .get(*n)
+                    .is_some_and(|b| matches!(b.term, Terminator::Ret { .. }))
+            })
+            .cloned()
+    });
+    let mk_goto = |n: &str| Stmt::Goto {
+        target: crate::ast::Ident {
+            name: n.to_string(),
+            span: span.clone(),
+        },
+        span: span.clone(),
+    };
+    let mk_block = |items: Vec<BlockItem>| Stmt::Block {
+        b: Block {
+            items,
+            span: span.clone(),
+        },
+        span: span.clone(),
+    };
+    for name in names {
+        let Some(bb) = func.blocks.get(&name) else {
+            continue;
+        };
+        let bb = bb.clone();
+        let mut items: Vec<BlockItem> = Vec::new();
+        for inst in &bb.insts {
+            if is_pass_hint_inst(&inst.kind) {
+                continue;
+            }
+            push_inst_stmt(inst, &name, cx, &mut items);
+        }
+        match &bb.term {
+            Terminator::Ret { val } => {
+                let e = val
+                    .as_ref()
+                    .map(|o| resolve_operand(o, cx.env, subst, func));
+                items.push(BlockItem::Stmt(Stmt::Return {
+                    val: e,
+                    span: span.clone(),
+                }));
+            },
+            Terminator::Jump(t) => {
+                emit_phi_copies(func, subst, cx.env, &name, t, &mut items);
+                items.push(BlockItem::Stmt(mk_goto(t)));
+            },
+            Terminator::Branch { cond, t, f } => {
+                let cond_e = resolve_operand(cond, cx.env, subst, func);
+                let mut then_items = Vec::new();
+                emit_phi_copies(func, subst, cx.env, &name, t, &mut then_items);
+                then_items.push(BlockItem::Stmt(mk_goto(t)));
+                let mut else_items = Vec::new();
+                emit_phi_copies(func, subst, cx.env, &name, f, &mut else_items);
+                else_items.push(BlockItem::Stmt(mk_goto(f)));
+                items.push(BlockItem::Stmt(Stmt::If {
+                    cond: cond_e,
+                    then_: Box::new(mk_block(then_items)),
+                    else_: Some(Box::new(mk_block(else_items))),
+                    span: span.clone(),
+                }));
+            },
+            Terminator::SwitchTable {
+                idx,
+                values,
+                targets,
+                default,
+            } => {
+                let idx_e = resolve_operand(idx, cx.env, subst, func);
+                let mut cases: Vec<Case> = Vec::new();
+                for (v, t) in values.iter().zip(targets.iter()) {
+                    let mut ci = Vec::new();
+                    emit_phi_copies(func, subst, cx.env, &name, t, &mut ci);
+                    ci.push(BlockItem::Stmt(mk_goto(t)));
+                    cases.push(Case {
+                        val: Some(Expr::Int {
+                            v: *v,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        range_end: None,
+                        body: Block {
+                            items: ci,
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                let mut di = Vec::new();
+                emit_phi_copies(func, subst, cx.env, &name, default, &mut di);
+                di.push(BlockItem::Stmt(mk_goto(default)));
+                cases.push(Case {
+                    val: None,
+                    range_end: None,
+                    body: Block {
+                        items: di,
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                });
+                items.push(BlockItem::Stmt(Stmt::Switch {
+                    expr: idx_e,
+                    cases,
+                    prelude: vec![],
+                    span: span.clone(),
+                }));
+            },
+            Terminator::Unreachable => {
+                if let Some(r) = ret_block.as_deref() {
+                    if r != name {
+                        items.push(BlockItem::Stmt(mk_goto(r)));
+                    }
+                } else {
+                    items.push(BlockItem::Stmt(Stmt::Return {
+                        val: None,
+                        span: span.clone(),
+                    }));
+                }
+            },
+        }
+        out.push(BlockItem::Stmt(Stmt::Label {
+            name: crate::ast::Ident {
+                name: name.clone(),
+                span: span.clone(),
+            },
+            stmt: Box::new(mk_block(items)),
+            span: span.clone(),
+        }));
+    }
+}
+
+/// 在 `from -> to` 这条边上发射 `to` 的 phi 副本赋值。
+///
+/// phi 是**并行**拷贝: 所有右端都读跳转前的值, 左端是 phi dest 自己的局部变量,
+/// 因此按 incoming 顺序逐条发不会串味 (循环回边读的是本迭代已写好的值)。
+fn emit_phi_copies(
+    func: &Function,
+    subst: &HashMap<String, Option<Expr>>,
+    env: &HashMap<String, SsaVar>,
+    from: &str,
+    to: &str,
+    out: &mut Vec<BlockItem>,
+) {
+    let Some(bb) = func.blocks.get(to) else {
+        return;
+    };
+    for phi in &bb.phis {
+        let dst_name = func.local_splits.ast_name(&phi.dest);
+        for (src, pred) in &phi.incoming {
+            if pred != from {
+                continue;
+            }
+            let rhs = resolve_operand(&Operand::Var(src.clone()), env, subst, func);
+            out.push(BlockItem::Stmt(Stmt::Expr {
+                e: Expr::Assign {
+                    op: crate::ast::BinOp::Add,
+                    l: Box::new(Expr::Ident {
+                        name: crate::ast::Ident {
+                            name: dst_name.clone(),
+                            span: phi.dest.span.clone(),
+                        },
+                        span: phi.dest.span.clone(),
+                        ty: phi.dest.ty.clone(),
+                    }),
+                    r: Box::new(rhs),
+                    span: phi.dest.span.clone(),
+                    ty: phi.dest.ty.clone(),
+                },
+                span: phi.dest.span.clone(),
+            }));
+        }
     }
 }
 

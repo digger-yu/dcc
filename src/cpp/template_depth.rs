@@ -15,6 +15,21 @@ pub fn depth_error_msg(depth: u32) -> String {
     format!("template nesting depth {} exceeds limit {}", depth, MAX_TEMPLATE_DEPTH)
 }
 
+/// 实例化深度超限错误消息 (后端单态化那一路)。
+///
+/// D321 的立场: 「书写态嵌套深度」与「实例化产生的实参嵌套深度」是**同一条资源事实**
+/// 的两面, 因此共用 [`MAX_TEMPLATE_DEPTH`] 这一个数, 不另发明第二个常数 —— 两处阈值
+/// 各自漂移时, 真正决定内存消耗的总是**较松**的那一处, 而那一处失效就是 OOM。
+///
+/// 消息必须指名**失控构造** (那枚实例名): D321 的实测现场是进程被 OOM killer 杀掉、
+/// stderr 一行都没有, 只有「哪一类构造在自增殖」这个信息本身能让人复现与定位。
+pub fn instantiation_depth_error_msg(depth: u32, construct: &str) -> String {
+    format!(
+        "template instantiation depth {} exceeds limit {}; runaway instantiation: {}",
+        depth, MAX_TEMPLATE_DEPTH, construct
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,8 @@
-error[E0007]: conflicting types for redeclaration of 'x'
+error[E0007]: conflicting types for ‘x’; have ‘float’
   --> <file>:2:7
    2 |float x;
      |       ^
-  hint: use the same type as the previous declaration
+note[E1167]: previous declaration of ‘x’ with type ‘int’
+  --> <file>:1:5
+   1 |int x;
+     |     ^

@@ -14,7 +14,10 @@ typedef _Float64 float64_t;
 typedef _Float128 float128_t;
 typedef _Float32x float32x_t;
 typedef _Float64x float64x_t;
-typedef _Float128x float128x_t;
+/* 🔴 `D979`：`_Float128x` 在可量的三枚宿主（x86-64 / aarch64 / riscv64 的 gcc 15.3.0）上都是
+ * `error: ‘_Float128x’ is not supported on this target` ⇒ 这枚 typedef 按宿主的表**不提供**
+ * （glibc/gcc 的 `<stdfloat.h>` 在 x86-64 也没有 `float128x_t`）。目标敏感那一面另登 🔴 `D980`。
+ */
 
 typedef unsigned short bfloat16_t;
 

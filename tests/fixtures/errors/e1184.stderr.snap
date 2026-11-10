@@ -1,0 +1,4 @@
+error[E1184]: two or more data types in declaration specifiers
+  --> <file>:1:5
+   1 |int __auto_type x = 1;
+     |     ^^^^^^^^^^^

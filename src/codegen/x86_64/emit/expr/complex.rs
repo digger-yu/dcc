@@ -907,7 +907,16 @@ impl Codegen {
         // complex 源：lvalue 直读内存对；rvalue gen_expr 一次后读 result_off。
         // src_isz 是源分量宽度（f=4/d=8/LD=16），用于 rvalue 区的 imag 偏移。
         let src_isz = src_inner.size() as i64;
-        let is_lvalue = self.gen_lvalue_addr(e, Self::EVAL_BASE);
+        // D340 —— `Expr::Cast` 不是对象: `gen_lvalue_addr` 对它是成功的 (它会转成
+        // 内层的取址), 但复数 Cast 的交付是「物化到复数结果带, rax = 带地址」, 按
+        // **目标内型** stride 排布。把 Cast 当对象直读就等于从源变量的地址按 LD
+        // stride 读一对 double —— 实测 `show_l(((_Complex long double) cd))` 交
+        // `-nan 0`。判据与分量转换臂同一条: 对象形态取址, 其余一律求值后读带。
+        // 但**同类型**的 no-op 壳不改变交付形态 (`gen_expr_cast` 对它转发内层),
+        // 所以按形态分类的唯一出口 `skip_noop_casts` 剥壳后再问 —— 直接排除所有
+        // Cast 会让 `(_Complex long double) cl` 这一形读到上一格的带残留。
+        let is_lvalue = !matches!(Self::skip_noop_casts(e), Expr::Cast { .. })
+            && self.gen_lvalue_addr(e, Self::EVAL_BASE);
         if !is_lvalue {
             self.gen_expr(e, Self::EVAL_BASE);
         }
@@ -2341,6 +2350,53 @@ impl Codegen {
         self.emit_lea_r13(0, result_off);
         true
     }
+
+    /// D336：`_Complex` 的 rvalue 交进**标量**目标 = 取实部（GCC 扩展），全后端唯一出处。
+    ///
+    /// 前置与 `emit_truth_flags_in` 的 `Complex` 臂、以及上面那条注释同一条约定：
+    /// 求值基址 `%rax` 指着那对内存分量（`[%rax]` = 实部，`[%rax+inner_sz]` = 虚部）。
+    /// 本函数把实部搬进**它自己内型的那条值通道**（整型 → `rax`、`float`/`double` →
+    /// `xmm0`、`long double` → `st(0)`），调用方此后按 `inner` 而不是
+    /// `Complex(inner)` 继续走既有的标量交付转换 —— 不再新增第二条转换轴。
+    ///
+    /// 这条转换在站上之前整棵树没有出处，于是各交付点各按自己的猜测取值：`double d
+    /// = vc;` 复用了复数物化序列**最后**一条指令留在 `xmm0` 上的虚部（实测 2.5，gcc
+    /// 给实部 3.7）；`int a = vc;` 更糟，把配对地址当整数交出去（实测 -510194568）。
+    /// `bool` 目标**不许**走这里：[conv.bool] 要两个分量一起判，见上面那条约定的
+    /// 另一个消费者。
+    pub(crate) fn emit_complex_real_to_own_channel(&mut self, base: u8, inner: &Type) {
+        if matches!(inner, Type::LongDouble) {
+            self.emit_x87_fld_at(base, 0, inner); // fldl/flds/fldt (base) → st(0)
+        } else if self.is_scalar_float_channel_ty(inner) {
+            self.emit_load_scalar_float_at(inner, base); // movs{s,d} (base),%xmm0
+        } else {
+            // 整数内型：按类型的取数入口固定在 `%rax`（`emit_load_mem_typed`），
+            // 地址不是 rax 时先搬一次 —— 宁可多发一条 mov，也不能静默读错地址。
+            if base != 0 {
+                self.mov(0, base);
+            }
+            self.emit_load_mem_typed(inner.size(), inner);
+        }
+    }
+
+    /// D336：交付位点共用的前置一步。源是复数而目标**不是**复数/虚数/`bool` 时取实部，
+    /// 返回「此后该按哪个类型继续交付」（复数 → 它的内型；其余原样交回）。
+    ///
+    /// `bool` 被排除在这一轴之外是刻意的：[conv.bool] 用两个分量一起判真值，
+    /// 走 `emit_truth_flags_in` 的 `Complex` 臂，与「取实部」是两条不同的规则
+    /// （实测 `vc = 0.0+2.5i` 时 gcc `int` 得 0、`bool` 得 1 —— 同一份源, 两种判据）。
+    pub(crate) fn complex_to_scalar_take_real(&mut self, base: u8, src: &Type, tgt: &Type) -> Type {
+        match src {
+            Type::Complex(inner)
+                if !matches!(tgt, Type::Complex(_) | Type::Imaginary(_) | Type::Bool) =>
+            {
+                self.emit_complex_real_to_own_channel(base, &inner.base);
+                inner.base.clone()
+            },
+            s => s.clone(),
+        }
+    }
+
     pub(crate) fn gen_complex_part(&mut self, e: &Expr, is_real: bool, ty: &Type, dst: u8) {
         // _Imaginary 类型: __real__ 返回 0, __imag__ 返回值本身
         if let Type::Imaginary(ref inner) = e.ty() {
@@ -2642,14 +2698,14 @@ impl Codegen {
             // SysV: _Complex long double 经 x87 返回, st0=real、st1=imag。
             self.gen_complex_x87_return(e);
         } else {
-            // 整数内型 `_Complex`: 8B 在 rax, 16B 在 rax:rdx (复数 rvalue 统一
-            // 物化在复数结果带, rax=地址约定不可信)。
-            self.gen_expr(e, Self::EVAL_BASE);
-            let result_off = self.complex_result_off();
-            self.load_stack(0, result_off);
-            if cx_ty.size() > 8 {
-                self.load_stack(2, result_off + inner.size() as i64);
-            }
+            // 整数内型 `_Complex`: 8B 在 rax, 16B 在 rax:rdx。那对分量**从哪读**只有
+            // 一条约定 (lvalue 交对象自己的地址, 其余交物化后的带地址) —— 旧写法无条件
+            // 读 `complex_result_off`, 而 lvalue 源从未往带里写过任何东西, 于是带的
+            // 残留 (一个栈地址) 被当值返回: 实测 `_Complex int f(void){ return g_i; }`
+            // 交 1526471208/32764 (= 0x7ffc…) 而 gcc 交 6/7。整体交单一真源
+            // (`materialize_value_slot` + 按槽装载), 与上面两条臂同一个形状。
+            let slot = self.materialize_value_slot(cx_ty, e);
+            self.emit_complex_return_from_slot(&inner, slot);
         }
     }
     /// 从“已是目标内型对象表示”的内存对装载返回寄存器 (仅由

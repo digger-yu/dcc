@@ -65,6 +65,8 @@ fn c_keyword_kind(s: &str) -> Option<TokKind> {
         "bool" => TokKind::KwBool,
         "__int128" | "__int128_t" => TokKind::KwInt128,
         "__uint128_t" => TokKind::KwUInt128,
+        "char16_t" => TokKind::KwChar16,
+        "char32_t" => TokKind::KwChar32,
         _ => return None,
     })
 }
@@ -259,12 +261,6 @@ pub enum CppTok {
     Kw(CppKw, Span),
     /// `::` 作用域解析
     ColonColon(Span),
-    /// G1: Raw string literal R"delim(...)delim"
-    RawStringLit {
-        span: Span,
-        text: String,
-        delimiter: Option<String>,
-    },
 }
 
 impl CppTok {
@@ -272,7 +268,6 @@ impl CppTok {
         match self {
             Self::C(t) => t.span.clone(),
             Self::Kw(_, s) | Self::ColonColon(s) => s.clone(),
-            Self::RawStringLit { span: s, .. } => s.clone(),
         }
     }
 
@@ -373,7 +368,31 @@ impl<'a> CppLexer<'a> {
     }
 
     /// G1: Lex raw string literal R"delim(...)delim"
-    fn lex_raw_string(&mut self) -> Option<CppTok> {
+    ///
+    /// `is_u8` 只有 `u8R"…"` 为真：拼接口径里 `u8` 是独立前缀，不能与裸字面量
+    /// 混成同一枚 token kind。
+    fn lex_raw_string(
+        &mut self,
+        prefix: crate::cpp::const_text::StrEncoding,
+        is_u8: bool,
+    ) -> Option<CppTok> {
+        let save = (self.pos, self.col, self.line);
+        let out = self.lex_raw_string_inner(prefix, is_u8);
+        if out.is_none() {
+            // 认不出 raw 形时**整体退回原词法位置**, 让 `R` 按普通标识符重扫。
+            // 半途消费会把 `R"delim…` 的后半当成新 token 的开头, 症状是随机错位解析。
+            self.pos = save.0;
+            self.col = save.1;
+            self.line = save.2;
+        }
+        out
+    }
+
+    fn lex_raw_string_inner(
+        &mut self,
+        prefix: crate::cpp::const_text::StrEncoding,
+        is_u8: bool,
+    ) -> Option<CppTok> {
         // Check if we have '"' after R
         if self.pos + 1 >= self.src.len() || self.src[self.pos + 1] != b'"' {
             return None; // Not a raw string
@@ -383,125 +402,99 @@ impl<'a> CppLexer<'a> {
         self.pos += 2;
         self.col += 2;
 
-        // Read optional delimiter (<=16 chars)
+        // [lex.raw]/1: `R" d-char-seq_opt ( r-char-seq_opt ) d-char-seq_opt "`。
+        // d-char-seq 是**开引号与 `(` 之间**那一串 (可以为空), 不是「引号包着的
+        // 名字」—— 早前这里把 `R"delim"` 当带定界符的形状, 于是真写法
+        // `R"del(a")d"del)"` 被当无定界符、内容在第一个 `)"` 处提前结束,
+        // 剩下的源码全落进字符串外 (实测整条语句降级 OpaqueStmt)。
         let delim_start = self.pos;
-        while self.pos < self.src.len() {
+        while self.pos < self.src.len() && self.src[self.pos] != b'(' {
             let c = self.src[self.pos];
-            // Delimiter ends at '(' for custom delimiter or '"' for no delimiter
-            if c == b'('
-                || c == b'"'
-                || c.is_ascii_whitespace()
-                || c == b'/'
-                || c == b'\\'
-                || c > 127
-            {
-                break;
+            // d-char-seq 只许是「源字符集中除空白、`(`、`)`、`\` 之外」的字符,
+            // 且至多 16 字节 ([lex.raw]/2 的 implementation-limit 同 GCC)。
+            if c == b'"' || c.is_ascii_whitespace() || c == b')' || c == b'\\' || c > 127 {
+                return None;
             }
             if self.pos - delim_start >= 16 {
-                break; // Max 16 chars for delimiter
+                return None;
             }
             self.pos += 1;
             self.col += 1;
         }
-
-        // Check what kind of raw string this is
-        let has_delim = self.pos > delim_start && self.src[self.pos] == b'"';
-        let delimiter = if has_delim {
-            // Custom delimiter: R"delim"(...)
+        let delimiter = if self.pos > delim_start {
             Some(
                 std::str::from_utf8(&self.src[delim_start..self.pos])
                     .unwrap_or("")
                     .to_string(),
             )
         } else {
-            // No delimiter: R"(...) -- will use current position as opening paren
             None
         };
 
-        // Expect '(' before content (either after closing '"' for delimited, or current position for no-delim)
-        if self.pos >= self.src.len() {
-            return None;
-        }
-
-        if has_delim {
-            // After delimiter, expect '"' then '('
-            if self.src[self.pos] != b'"' {
-                return None;
-            }
-            self.pos += 1;
-            self.col += 1;
-        }
-
-        // Now expect '(' before content
-        if self.src[self.pos] != b'(' {
+        // 定界符读完必须紧跟 `(`, 它才是 r-char-seq 的起点。
+        if self.pos >= self.src.len() || self.src[self.pos] != b'(' {
             return None;
         }
         self.pos += 1;
         self.col += 1;
 
-        // Now scan until we find ') + optional delimiter + '"'
+        // 找收尾序列 `)` + 定界符 + `"`。**每轮都必须前进** —— 早前定界符
+        // 不匹配时用 `continue` 跳过了 `self.pos += 1`, `R"del(a")d")del"`
+        // 这类内部出现 `)"` 的原文直接原地自旋 (实测 99.8% CPU)。
         let content_start = self.pos;
-        loop {
-            if self.pos >= self.src.len() {
-                // Unterminated raw string
-                return None;
+        let close = delimiter.as_deref().unwrap_or("");
+        let mut k = content_start;
+        while k < self.src.len() {
+            // 只有 `)` + close + `"` 三者齐全才算收尾; 用切片比较一次性判定,
+            // 免得逐字节匹配一半失败后再回退。
+            let after = k + 1 + close.len();
+            if self.src[k] == b')'
+                && self.src[k + 1..].starts_with(close.as_bytes())
+                && after < self.src.len()
+                && self.src[after] == b'"'
+            {
+                let full_len = (after + 1 - content_start) as u32;
+                let span = Span {
+                    file: self.file.clone(),
+                    line: self.line,
+                    col: self.col.saturating_sub(full_len),
+                    len: full_len,
+                };
+                // D65/D66 [lex.raw]: 原文在**词法层**就规范化成转义形态的正文
+                // (每枚 `\` 写成 `\\`), 于是下游只见「字符串字面量」这一种表示。
+                // 为什么不保留一个 raw 专用 token: 实测它需要改动语句判据、声明符
+                // 判据、属性、宏串化、`sizeof` 一长串形状认得它, 漏一处就整条语句
+                // 降级 OpaqueStmt (静默丢代码)。规范化后的正文与原文逐字节相同
+                // (`\\` 在四套解码器里都还原成一枚 `\`), 所以这不是近似而是同构。
+                let body = std::str::from_utf8(&self.src[content_start..k])
+                    .unwrap_or("")
+                    .replace('\\', "\\\\");
+
+                self.pos = after + 1;
+                self.col += full_len + 1;
+                let kind = match prefix {
+                    crate::cpp::const_text::StrEncoding::Narrow if is_u8 => TokKind::U8StringLit,
+                    crate::cpp::const_text::StrEncoding::Narrow => TokKind::StringLit,
+                    crate::cpp::const_text::StrEncoding::Wide => TokKind::WideStringLit,
+                    crate::cpp::const_text::StrEncoding::Char16 => TokKind::Char16StringLit,
+                    crate::cpp::const_text::StrEncoding::Char32 => TokKind::Char32StringLit,
+                };
+                return Some(CppTok::C(Tok {
+                    kind,
+                    span,
+                    text: format!("\"{}\"", body),
+                }));
             }
-
-            // Check for closing sequence: ')' + optional delimiter + '"'
-            if self.src[self.pos] == b')' {
-                let mut check_pos = self.pos + 1;
-
-                // If there's a delimiter, it must match
-                if let Some(ref delim) = delimiter {
-                    if check_pos + delim.len() > self.src.len() {
-                        continue; // Keep looking
-                    } else {
-                        let mut matches_delim = true;
-                        for delim_byte in delim.bytes() {
-                            if self.src[check_pos] != delim_byte {
-                                matches_delim = false;
-                                break;
-                            }
-                            check_pos += 1;
-                        }
-                        if !matches_delim {
-                            continue; // Keep looking
-                        }
-                    }
-                }
-
-                // Check for closing '"'
-                if check_pos < self.src.len() && self.src[check_pos] == b'"' {
-                    // End of raw string!
-                    let full_len = (check_pos + 1 - content_start) as u32;
-                    let span = Span {
-                        file: self.file.clone(),
-                        line: self.line,
-                        col: self.col.saturating_sub(full_len),
-                        len: full_len,
-                    };
-                    let text = std::str::from_utf8(&self.src[content_start..self.pos])
-                        .unwrap_or("")
-                        .to_string();
-
-                    self.pos = check_pos + 1;
-                    self.col += full_len + 1;
-                    return Some(CppTok::RawStringLit {
-                        span,
-                        text,
-                        delimiter,
-                    });
-                }
-            }
-
-            self.pos += 1;
-            if self.src[self.pos - 1] == b'\n' {
+            if self.src[k] == b'\n' {
                 self.line += 1;
                 self.col = 1;
             } else {
                 self.col += 1;
             }
+            k += 1;
         }
+        // Unterminated raw string: 外层 rollback wrapper 会退回原位置按标识符重扫。
+        None
     }
 
     /// 读一个 C++ token
@@ -511,12 +504,10 @@ impl<'a> CppLexer<'a> {
             return None;
         }
         let b = self.src[self.pos];
-        // G1: Raw string literal check (only if followed by ")
-        if (b == b'r' || b == b'R')
-            && self.pos + 1 < self.src.len()
-            && self.src[self.pos + 1] == b'"'
-        {
-            return self.lex_raw_string();
+        // G1: Raw string literal check (only if followed by ")。D65/D66: 同另一处,
+        // 只认大写 `R` —— `r"x"` 不是 C++ 的字面量。
+        if b == b'R' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'"' {
+            return self.lex_raw_string(crate::cpp::const_text::StrEncoding::Narrow, false);
         }
         if b == b':' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b':' {
             self.pos += 2;
@@ -745,6 +736,96 @@ impl<'a> CppLexer<'a> {
                 text: "...".to_string(),
             }));
         }
+        // D65: C++ 的宽 / Unicode 字面量前缀属于字面量本身。必须在标识符分支之前
+        // 检查，否则 `L'A'` / `u"A"` / `U'A'` / `u8'A'` 会被切成 Ident 加普通字面量。
+        if matches!(b, b'L' | b'u' | b'U') {
+            let mut j = self.pos + 1;
+            // `u8` 后面可以是引号, 也可以是 raw 前缀 `R` (`u8R"…"` 是合法的一条
+            // 字面量)。漏掉 `R` 这一支会把 `u8` 切成标识符、字面量另起一枚 token,
+            // 于是 `const char s[] = u8R"(ab)"` 的声明符形状整个认错 (实测 dcc 给出
+            // `sizeof s` = 8, 即指针而不是 `char[3]`)。
+            let is_u8 = b == b'u'
+                && j < self.src.len()
+                && self.src[j] == b'8'
+                && j + 1 < self.src.len()
+                && matches!(self.src[j + 1], b'"' | b'\'' | b'R');
+            if is_u8 {
+                j += 1;
+            }
+            // D65/D66 [lex.string]/1 + [lex.raw]: 前缀与 raw 是正交的两维
+            // (`uR"(…)"` / `LR"…"` / `UR"…"` / `u8R"…"`)。必须在“前缀 + 引号”那一支
+            // **之前**分流: 否则 `R` 被当成前缀后的第一个标识符字符, 整条字面量拆成
+            // `u` + `R"…"` 两个 token。
+            if j < self.src.len()
+                && self.src[j] == b'R'
+                && j + 1 < self.src.len()
+                && self.src[j + 1] == b'"'
+            {
+                // 词法位置移到 `R`, 让 raw 扫描器从它自己唯一的入口继续。
+                let prefix_len = (j - self.pos) as u32;
+                self.pos += prefix_len as usize;
+                self.col += prefix_len;
+                return self.lex_raw_string(
+                    match (b, is_u8) {
+                        (b'L', _) => crate::cpp::const_text::StrEncoding::Wide,
+                        (b'U', _) => crate::cpp::const_text::StrEncoding::Char32,
+                        (b'u', true) => crate::cpp::const_text::StrEncoding::Narrow,
+                        (b'u', false) => crate::cpp::const_text::StrEncoding::Char16,
+                        _ => unreachable!(),
+                    },
+                    is_u8,
+                );
+            }
+            if j < self.src.len() && matches!(self.src[j], b'"' | b'\'') {
+                let q = self.src[j];
+                let literal_start = j;
+                let mut k = j + 1;
+                let mut terminated = false;
+                while k < self.src.len() {
+                    if self.src[k] == b'\\' && k + 1 < self.src.len() {
+                        k += 2;
+                        continue;
+                    }
+                    if self.src[k] == q {
+                        k += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if self.src[k] == b'\n' {
+                        break;
+                    }
+                    k += 1;
+                }
+                if terminated {
+                    let prefix_len = (literal_start - self.pos) as u32;
+                    self.pos += prefix_len as usize;
+                    self.col += prefix_len;
+                    let start = self.pos;
+                    self.pos = k;
+                    self.col += (k - literal_start) as u32;
+                    let token_len = (self.pos - start) as u32;
+                    let text = std::str::from_utf8(&self.src[start..self.pos])
+                        .unwrap_or("")
+                        .to_string();
+                    let kind = match (b, q) {
+                        (b'L', b'"') => TokKind::WideStringLit,
+                        (b'L', _) => TokKind::WideCharLit,
+                        (b'u', b'"') if is_u8 => TokKind::U8StringLit,
+                        (b'u', _) if is_u8 => TokKind::CharLit,
+                        (b'u', b'"') => TokKind::Char16StringLit,
+                        (b'u', _) => TokKind::Char16Lit,
+                        (b'U', b'"') => TokKind::Char32StringLit,
+                        (b'U', _) => TokKind::Char32Lit,
+                        _ => unreachable!(),
+                    };
+                    return Some(CppTok::C(Tok {
+                        kind,
+                        span: self.mk_span(token_len),
+                        text,
+                    }));
+                }
+            }
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = self.pos;
             while self.pos < self.src.len()
@@ -811,10 +892,13 @@ impl<'a> CppLexer<'a> {
             return Some(CppTok::C(tok));
         }
         // G1: Raw string literal R"delim(...)delim"
-        if b == b'R' || b == b'r' {
+        // D65/D66: 只有**大写** `R` 是 raw 前缀。`r"x"` 在 C++ 里是标识符 `r` 后面跟
+        // 一个字面量 (实测 g++: `error: 'r' was not declared in this scope`), 而小写
+        // 也认会把非法源码静默编成合法字面量。
+        if b == b'R' {
             // 检查是否有双引号紧跟着
             if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'"' {
-                return self.lex_raw_string();
+                return self.lex_raw_string(crate::cpp::const_text::StrEncoding::Narrow, false);
             }
         }
         if b == b'"' || b == b'\'' {
@@ -1081,31 +1165,76 @@ mod tests {
     }
     #[test]
     fn cpp_lex_raw_string() {
-        // G1: Raw string with no delimiter R"(content)"
+        // G1: Raw string with no delimiter R"(content)" —— D65/D66 起词法层
+        // 规范化为普通 StringLit, 于是下游解析器无需认识第三种字符串形状。
         let mut lx = CppLexer::new(b"R\"(hello world)\"", "t.cpp");
-        if let Some(CppTok::RawStringLit {
-            text, delimiter, ..
-        }) = lx.next_tok()
-        {
-            assert_eq!(text, "hello world");
-            assert_eq!(delimiter, None);
-        } else {
-            panic!("expected RawStringLit, got {:?}", lx.next_tok());
+        match lx.next_tok() {
+            Some(CppTok::C(Tok {
+                kind: TokKind::StringLit,
+                text,
+                ..
+            })) => assert_eq!(text, "\"hello world\""),
+            other => panic!("expected StringLit, got {:?}", other),
         }
     }
     #[test]
     fn cpp_lex_raw_string_delim() {
-        // G1: Raw string with custom delimiter
-        let mut lx = CppLexer::new(b"R\"mydelim\"(hello world)mydelim\"", "t.cpp");
-        if let Some(CppTok::RawStringLit {
-            text, delimiter, ..
-        }) = lx.next_tok()
-        {
-            assert_eq!(text, "hello world");
-            assert_eq!(delimiter.as_deref(), Some("mydelim"));
-        } else {
-            panic!("expected RawStringLit, got {:?}", lx.next_tok());
+        // G1: Raw string with custom delimiter, 且内容里出现落单 `)"` ——
+        // 收尾必须匹配 `)` + 定界符 + `"`, 不能见到 `)"` 就截断。
+        let mut lx = CppLexer::new(b"R\"xy(a)\" )xy\"", "t.cpp");
+        match lx.next_tok() {
+            Some(CppTok::C(Tok {
+                kind: TokKind::StringLit,
+                text,
+                ..
+            })) => assert_eq!(text, "\"a)\" \""),
+            other => panic!("expected StringLit, got {:?}", other),
         }
+    }
+    #[test]
+    fn cpp_lex_raw_string_backslash_is_literal() {
+        // [lex.raw]: r-char-seq 里 `\` 不参与转义, 规范化时写成 `\\`,
+        // 下游解码回来仍是**一枚**反斜杠 (而不是把 `\n` 变成换行)。
+        let mut lx = CppLexer::new(b"R\"(a\\nb)\"", "t.cpp");
+        match lx.next_tok() {
+            Some(CppTok::C(Tok {
+                kind: TokKind::StringLit,
+                text,
+                ..
+            })) => assert_eq!(text, "\"a\\\\nb\""),
+            other => panic!("expected StringLit, got {:?}", other),
+        }
+        let units = crate::cpp::const_text::StrLexeme::new(
+            crate::cpp::const_text::StrEncoding::Narrow,
+            vec!["a\\\\nb".to_string()],
+        )
+        .units();
+        assert_eq!(units, vec![b'a' as u32, b'\\' as u32, b'n' as u32, b'b' as u32, 0]);
+    }
+    #[test]
+    fn cpp_lex_u8_string_prefix_is_its_own_token_kind() {
+        // [lex.string]/13: C++17 的 `u8` 是独立前缀 (执行编码仍是 char, 但拼接
+        // 时不能与 L/u/U 混)。词法层若把 `u8"a"` 折成普通 StringLit, 解析器就
+        // 再也分不出 `"a" u8"b"` (合法) 与 `L"a" u8"b"` (非法)。
+        let src = b"u8\"a\" u8R\"(b)\" u\"c\" U\"d\" L\"e\" \"f\"";
+        let mut lx = CppLexer::new(src, "t.cpp");
+        let mut kinds = Vec::new();
+        while let Some(tok) = lx.next_tok() {
+            if let CppTok::C(Tok { kind, .. }) = tok {
+                kinds.push(kind);
+            }
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                TokKind::U8StringLit,
+                TokKind::U8StringLit,
+                TokKind::Char16StringLit,
+                TokKind::Char32StringLit,
+                TokKind::WideStringLit,
+                TokKind::StringLit,
+            ]
+        );
     }
     #[test]
     fn cpp_lex_number_with_separators() {

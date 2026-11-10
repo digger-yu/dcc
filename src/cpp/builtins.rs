@@ -54,7 +54,7 @@ pub fn on_demand_funcs() -> &'static [BuiltinFunc] {
 /// 变参的 `...` 必须作为形参表末尾的 [`CxxType::Ellipsis`] 进去: 类型层没有
 /// 这一项, 下游 (调用点的默认促升 / 外部原型的发射) 就只能猜, 而猜错过 D67。
 pub fn cxx_signature(b: &BuiltinFunc) -> crate::cpp::sema::CxxType {
-    use crate::cpp::sema::CxxType;
+    use crate::cpp::sema::{CxxType, IntKind};
     let mut params: Vec<CxxType> = b.params.iter().map(|p| p.to_cxx()).collect();
     if b.variadic {
         params.push(CxxType::Ellipsis);
@@ -72,6 +72,7 @@ pub fn cxx_signature(b: &BuiltinFunc) -> crate::cpp::sema::CxxType {
 mod tests {
     use super::*;
     use crate::cpp::builtin_symbols::BUILTIN_SYMBOLS;
+    use crate::cpp::sema::IntKind;
     use BuiltinTy::*;
 
     #[test]
@@ -86,20 +87,22 @@ mod tests {
 
     #[test]
     fn memory_builtins_are_registered_with_libc_signatures() {
+        // 形参的 const 是原型的一部分（`D488` 的指针判据读 `to_cv`）：源缓冲
+        // `const void *` / 源串 `const char *`，目的缓冲才是非 const。
         let memcpy = lookup("memcpy").expect("memcpy builtin");
         assert_eq!(memcpy.ret, VoidPtr);
-        assert_eq!(memcpy.params, &[VoidPtr, VoidPtr, ULong]);
+        assert_eq!(memcpy.params, &[VoidPtr, ConstVoidPtr, ULong]);
 
         let memset = lookup("memset").expect("memset builtin");
         assert_eq!(memset.ret, VoidPtr);
         assert_eq!(memset.params, &[VoidPtr, Int, ULong]);
 
         let memmove = lookup("memmove").expect("memmove builtin");
-        assert_eq!(memmove.params, &[VoidPtr, VoidPtr, ULong]);
+        assert_eq!(memmove.params, &[VoidPtr, ConstVoidPtr, ULong]);
 
         let strlen = lookup("strlen").expect("strlen builtin");
         assert_eq!(strlen.ret, ULong);
-        assert_eq!(strlen.params, &[CharPtr]);
+        assert_eq!(strlen.params, &[ConstCharPtr]);
     }
 
     #[test]
@@ -119,19 +122,24 @@ mod tests {
                     *ret,
                     crate::cpp::sema::CxxType::Integer {
                         bits: 32,
-                        signed: true
+                        signed: true,
+                                            kind: IntKind::canonical(32, true),
                     }
                 );
                 assert_eq!(params.len(), 3);
                 assert_eq!(
                     params[0],
-                    crate::cpp::sema::CxxType::ptr(Box::new(crate::cpp::sema::CxxType::Void))
+                    crate::cpp::sema::CxxType::ptr_cv(
+                        crate::cpp::mangle::CvBits::CONST,
+                        Box::new(crate::cpp::sema::CxxType::Void)
+                    )
                 );
                 assert_eq!(
                     params[2],
                     crate::cpp::sema::CxxType::Integer {
                         bits: 64,
-                        signed: false
+                        signed: false,
+                                            kind: IntKind::canonical(64, false),
                     }
                 );
             },
@@ -176,7 +184,7 @@ mod tests {
     /// 所以「签名里写了 variadic」必须等价于「类型表里有 Ellipsis」。
     #[test]
     fn variadic_builtin_signature_reaches_the_type_layer() {
-        use crate::cpp::sema::{fixed_param_count, params_end_with_ellipsis, CxxType};
+        use crate::cpp::sema::{fixed_param_count, params_end_with_ellipsis, CxxType, IntKind};
         let mk = |variadic: bool| BuiltinFunc {
             name: "t",
             ret: BuiltinTy::Int,

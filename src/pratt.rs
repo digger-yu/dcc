@@ -167,6 +167,7 @@ impl PrattParser {
             TokKind::Number => Ok(self.nud_int(tok)),
             TokKind::FloatLit => Ok(self.nud_float(tok)),
             TokKind::StringLit
+            | TokKind::U8StringLit
             | TokKind::WideStringLit
             | TokKind::Char16StringLit
             | TokKind::Char32StringLit => Ok(self.nud_string(tok)),

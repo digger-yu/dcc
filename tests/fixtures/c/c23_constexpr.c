@@ -1,32 +1,14 @@
 // tests/fixtures/c/c23_constexpr.c
-// C23 constexpr 函数: 解析为声明说明符, 等价 inline + always_inline,
-// 无强制编译期求值.
+// C23 `constexpr` 对象声明（🔴 `D958` 站按宿主重钉：从前这枚夹具写的是 `constexpr` **函数**，
+// 宿主 `gcc -std=gnu23` 逐枚拒 `‘constexpr’ requires an initialized data declaration`（实测
+// `.work_tmp/st_d958/json_ac3_gnu23.jsonl` 的 `AC30` 原型 / `AC31` 定义）⇒ 那三枚集成测试钉的是
+// 假收非法程序。判据不变（`constexpr` 的语义约束由本户答），夹具换成宿主收的合法形。
 
-/* ---- constexpr 函数声明 ---- */
-constexpr int square(int x) {
-    return x * x;
-}
-
-constexpr int add(int a, int b) {
-    return a + b;
-}
-
-/* ---- constexpr 与返回类型组合 ---- */
-constexpr long long mul(long long a, long long b) {
-    return a * b;
-}
-
-/* ---- constexpr 前置声明 ---- */
-constexpr void do_nothing(void);
-
-constexpr void do_nothing(void) {
-    (void)0;
-}
+constexpr int square_v = 25;
+constexpr int add_v = 7;
+constexpr long long mul_v = 20000LL;
+constexpr int nothing_v = 0;
 
 int main(void) {
-    int s = square(5);
-    int sum = add(3, 4);
-    long long product = mul(100LL, 200LL);
-    do_nothing();
-    return (s == 25 && sum == 7 && product == 20000LL) ? 0 : 1;
+    return (square_v == 25 && add_v == 7 && mul_v == 20000LL && nothing_v == 0) ? 0 : 1;
 }

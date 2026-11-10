@@ -1,4 +1,4 @@
-error[E1009]: unknown aggregate member 'b'
-  --> <file>:7:13
+error[E1160]: ‘struct S’ has no member named ‘b’
+  --> <file>:7:12
    7 |    (void)s.b;
-     |             ^
+     |            ^

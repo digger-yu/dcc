@@ -23,6 +23,25 @@ fn attr_propagation_compiles_and_runs() {
     let _ = fs::remove_file(exe);
 }
 
+/// `D3` 内置符号表合一: 折叠内建的**名字 / 元数 / 宽度**只来自那张唯一的表。
+/// 夹具两档入口都问（前端见单枚字面量实参、常量表达式求值），逐格期望值取自 host gcc。
+#[test]
+fn builtin_fold_table_widths_run_returns_zero() {
+    let source = include_str!("../fixtures/c/d3_builtin_fold_table_widths.c");
+    let (output, exe) = run_compile_and_run("d3-builtin-fold-table-widths", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        run_exe(&exe),
+        0,
+        "折叠宽度与种类逐格须与 gcc 同 (非 0 = 失败那行的行号)"
+    );
+    let _ = fs::remove_file(exe);
+}
+
 /// __builtin_object_size 编译期折叠
 #[test]
 fn object_size_builtin_run_returns_zero() {
@@ -958,6 +977,11 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
 /// 所以在任何机器上都成立；「三档链只认第一/最后一档」这类错在本机会给 sse4_2 或
 /// default，立刻红。
 ///
+/// **四档都跑**（`D330`）：合成 resolver 体的 ABI 状态泄漏只在「寄存器分配让家表非空」
+/// 的优化档上出现 —— `-O0` 侥幸为空，`-O2`/`-O3` 的产物在重定位阶段就 SIGSEGV
+/// （resolver 里发了 `mov %r8,-0xc8(%r13)`，而 resolver 没有 prologue、也就没有帧基）。
+/// 只跑 `-O0` 的判据对这一类「优化器改变行为」是盲的，而门禁定义恰恰是「三档必须一致」。
+///
 /// 不做 gcc 逐字对照（两处有意差异，理由写在夹具头）：
 ///   1) gcc 13 把 `&ifunc` 绑到 PLT 桩 —— 实测 `gcc -O0 -no-pie` 打 `delta=-4606`，
 ///      即 `p = marker(0x40227e) - 4606 = 0x401080`，落在 `.plt.sec` [0x401060,0x401090)，
@@ -968,95 +992,99 @@ fn attr_target_clones_resolver_bits_come_from_cpu_isa_table() {
 #[cfg(unix)]
 fn target_clones_runtime_resolves_to_non_default_variant() {
     let src = include_str!("../fixtures/c/attr_target_clones_selected.c");
-    let (ok, stderr, exe) = harness::dcc_link_exe("tc-selected", src, &["-O0"]);
-    assert!(ok, "夹具应能经宿主 cc 链上；stderr:\n{stderr}");
-    // 观察选型之前先确认产物是动态的：静态产物里根本没有动态链接器去跑 resolver。
-    harness::assert_dynamically_linked(&exe, "tc-selected", &stderr);
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (ok, stderr, exe) = harness::dcc_link_exe(&format!("tc-selected-{opt}"), src, &[opt]);
+        assert!(ok, "夹具应能经宿主 cc 链上；stderr:\n{stderr}");
+        // 观察选型之前先确认产物是动态的：静态产物里根本没有动态链接器去跑 resolver。
+        harness::assert_dynamically_linked(&exe, "tc-selected", &stderr);
 
-    let syms = elf64_syms(&fs::read(&exe).unwrap_or_default());
-    let value_of = |n: &str| -> i64 {
-        syms.iter()
-            .find(|s| s.name == n)
-            .unwrap_or_else(|| panic!("exe 符号表里没有 {n}"))
-            .value as i64
-    };
-    let marker = value_of("marker");
-    let sse4_2 = value_of("compute.sse4_2") - marker;
-    let default = value_of("compute.default") - marker;
-    assert_ne!(sse4_2, default, "两个变体必须真的在两个不同地址上，否则本判据无从分辨");
+        let syms = elf64_syms(&fs::read(&exe).unwrap_or_default());
+        let value_of = |n: &str| -> i64 {
+            syms.iter()
+                .find(|s| s.name == n)
+                .unwrap_or_else(|| panic!("exe 符号表里没有 {n}"))
+                .value as i64
+        };
+        let marker = value_of("marker");
+        let sse4_2 = value_of("compute.sse4_2") - marker;
+        let default = value_of("compute.default") - marker;
+        assert_ne!(sse4_2, default, "两个变体必须真的在两个不同地址上，否则本判据无从分辨");
 
-    let (rc, stdout, run_stderr) = run_exe_bounded(&exe);
-    let _ = fs::remove_file(&exe);
-    assert_eq!(rc, 0, "运行失败；stderr:\n{}", String::from_utf8_lossy(&run_stderr));
-    let text = String::from_utf8_lossy(&stdout).to_string();
-    let field = |key: &str| -> Option<i64> {
-        text.split_whitespace()
-            .find_map(|w| w.strip_prefix(&format!("{key}=")))
-            .and_then(|v| v.parse::<i64>().ok())
-    };
-    let (delta, has, call) = (
-        field("delta"),
-        field("has_sse42"),
-        field("call"),
-    );
-    let (delta, has, call) = (
-        delta.unwrap_or_else(|| panic!("输出里没有 delta=：{text}")),
-        has.unwrap_or_else(|| panic!("输出里没有 has_sse42=：{text}")),
-        call.unwrap_or_else(|| panic!("输出里没有 call=：{text}")),
-    );
-    assert_eq!(call, 21, "compute(10) 必须经 IFUNC 解析后返回 21（选中的实现真被调用）");
-    let (expect, other, which) = if has != 0 {
-        (sse4_2, default, "compute.sse4_2")
-    } else {
-        (default, sse4_2, "compute.default")
-    };
-    assert_eq!(
-        delta, expect,
-        "本机 `__builtin_cpu_supports(\"sse4.2\")` 报 {has}，解析后的地址就应该落在 \
-         {which}（差值 {expect}），实际 {delta}；输出：{text}"
-    );
-    assert_ne!(
-        delta, other,
-        "解析结果同时等于**另一个**变体 = resolver 的选型与 CPUID 读数无关（假 resolver）"
-    );
+        let (rc, stdout, run_stderr) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "运行失败；stderr:\n{}", String::from_utf8_lossy(&run_stderr));
+        let text = String::from_utf8_lossy(&stdout).to_string();
+        let field = |key: &str| -> Option<i64> {
+            text.split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{key}=")))
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        let (delta, has, call) = (
+            field("delta"),
+            field("has_sse42"),
+            field("call"),
+        );
+        let (delta, has, call) = (
+            delta.unwrap_or_else(|| panic!("输出里没有 delta=：{text}")),
+            has.unwrap_or_else(|| panic!("输出里没有 has_sse42=：{text}")),
+            call.unwrap_or_else(|| panic!("输出里没有 call=：{text}")),
+        );
+        assert_eq!(call, 21, "compute(10) 必须经 IFUNC 解析后返回 21（选中的实现真被调用）");
+        let (expect, other, which) = if has != 0 {
+            (sse4_2, default, "compute.sse4_2")
+        } else {
+            (default, sse4_2, "compute.default")
+        };
+        assert_eq!(
+            delta, expect,
+            "本机 `__builtin_cpu_supports(\"sse4.2\")` 报 {has}，解析后的地址就应该落在 \
+             {which}（差值 {expect}），实际 {delta}；输出：{text}"
+        );
+        assert_ne!(
+            delta, other,
+            "解析结果同时等于**另一个**变体 = resolver 的选型与 CPUID 读数无关（假 resolver）"
+        );
 
-    // 第二支：三变体链 `avx,sse4.2,default` —— 「真选中了 avx 变体」也必须可观察。
-    let avx = value_of("dispatch3.avx") - marker;
-    let d3_sse42 = value_of("dispatch3.sse4_2") - marker;
-    let d3_default = value_of("dispatch3.default") - marker;
-    // 三个变体必须落在三个不同地址上，否则本判据无从分辨选型结果。
-    assert!(
-        avx != d3_sse42 && avx != d3_default && d3_sse42 != d3_default,
-        "dispatch3 的三个变体地址必须两两不同，实得 avx={avx} sse4_2={d3_sse42} default={d3_default}"
-    );
-    let delta3 = field("delta3").unwrap_or_else(|| panic!("输出里没有 delta3=：{text}"));
-    let has_avx = field("has_avx").unwrap_or_else(|| panic!("输出里没有 has_avx=：{text}"));
-    let call3 = field("call3").unwrap_or_else(|| panic!("输出里没有 call3=：{text}"));
-    assert_eq!(call3, 17, "dispatch3(10) 必须经 IFUNC 解析后返回 17（选中的实现真被调用）");
-    let (which3, expect3) = if has_avx != 0 {
-        ("dispatch3.avx", avx)
-    } else if has != 0 {
-        ("dispatch3.sse4_2", d3_sse42)
-    } else {
-        ("dispatch3.default", d3_default)
-    };
-    assert_eq!(
-        delta3, expect3,
-        "本机 avx={has_avx} sse4.2={has}，解析后的地址就应该落在 {which3}（差值 {expect3}），\
-         实际 {delta3}；三档链的优先级或 XCR0 门控有一处不对；输出：{text}"
-    );
-    for (name, value) in [
-        ("dispatch3.avx", avx),
-        ("dispatch3.sse4_2", d3_sse42),
-        ("dispatch3.default", d3_default),
-    ] {
-        if name != which3 {
-            assert_ne!(
-                delta3, value,
-                "解析结果等于 {name}，但 builtin 读数要求 {which3}（选型与 CPUID 读数脱钩）"
-            );
+        // 第二支：三变体链 `avx,sse4.2,default` —— 「真选中了 avx 变体」也必须可观察。
+        let avx = value_of("dispatch3.avx") - marker;
+        let d3_sse42 = value_of("dispatch3.sse4_2") - marker;
+        let d3_default = value_of("dispatch3.default") - marker;
+        // 三个变体必须落在三个不同地址上，否则本判据无从分辨选型结果。
+        assert!(
+            avx != d3_sse42 && avx != d3_default && d3_sse42 != d3_default,
+            "dispatch3 的三个变体地址必须两两不同，实得 avx={avx} sse4_2={d3_sse42} default={d3_default}"
+        );
+        let delta3 = field("delta3").unwrap_or_else(|| panic!("输出里没有 delta3=：{text}"));
+        let has_avx = field("has_avx").unwrap_or_else(|| panic!("输出里没有 has_avx=：{text}"));
+        let call3 = field("call3").unwrap_or_else(|| panic!("输出里没有 call3=：{text}"));
+        assert_eq!(call3, 17, "dispatch3(10) 必须经 IFUNC 解析后返回 17（选中的实现真被调用）");
+        let (which3, expect3) = if has_avx != 0 {
+            ("dispatch3.avx", avx)
+        } else if has != 0 {
+            ("dispatch3.sse4_2", d3_sse42)
+        } else {
+            ("dispatch3.default", d3_default)
+        };
+        assert_eq!(
+            delta3, expect3,
+            "本机 avx={has_avx} sse4.2={has}，解析后的地址就应该落在 {which3}（差值 {expect3}），\
+             实际 {delta3}；三档链的优先级或 XCR0 门控有一处不对；输出：{text}"
+        );
+        for (name, value) in [
+            ("dispatch3.avx", avx),
+            ("dispatch3.sse4_2", d3_sse42),
+            ("dispatch3.default", d3_default),
+        ] {
+            if name != which3 {
+                assert_ne!(
+                    delta3, value,
+                    "解析结果等于 {name}，但 builtin 读数要求 {which3}（选型与 CPUID 读数脱钩）"
+                );
+            }
         }
+        // D330: 每一档都必须给出同一个「选中了哪个变体」的答案。
     }
+
 }
 
 /// 「CPUID 真被跑过、真选中的不是 default」的**行为级**可证伪判据。
@@ -1999,8 +2027,8 @@ fn m3_2_attributes() {
 
 #[test]
 fn builtin_typedefs_size_ptrdiff() {
-    // 编译器内置 typedef: size_t/ptrdiff_t/intptr_t/uintptr_t
-    // 无需系统头文件, 编译器直接提供
+    // size_t/ptrdiff_t/intptr_t/uintptr_t —— 🟢 `D965`：这几张名**不是**编译器内置的类型，
+    // 夹具靠 `<stddef.h>`/`<stdint.h>` 带进来（宿主 15.3.0 现量：不带头文件时 gcc 与本站都 `rc=1`）
     let src = include_str!("../fixtures/c/builtin_typedefs.c");
     let (out, exe) = run_compile_and_run("builtin-typedefs", src);
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));

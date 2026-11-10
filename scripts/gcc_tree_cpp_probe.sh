@@ -18,12 +18,15 @@
 #   scripts/gcc_tree_cpp_probe.sh --component=generator --filter=genmodes
 #   scripts/gcc_tree_cpp_probe.sh --component=gcc-cpp --top=20
 #   scripts/gcc_tree_cpp_probe.sh --component=libcpp --compiler=g++
+#   scripts/gcc_tree_cpp_probe.sh --component=generator --timeout=120
 #
 # 环境变量:
 #   GCC_SRC   GCC 源码根 (默认 /root/gcc-15.3.0)
 #   DCC_BIN   dcc 二进制 (默认 <repo>/target/release/dcc)
 #   JOBS      并行度 (默认 nproc)
 #   WORK_DIR  日志目录 (默认 <repo>/.work_tmp/gcc-cpp-probe)
+#   TU_TIMEOUT / --timeout=  单枚 TU 的时间上界秒 (默认 240); 超时记 `error[TIMEOUT]`
+#             并单独计数 —— 不收敛的 TU 会把整份排行卡没, 所以这一格必须有上界
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,15 +42,22 @@ FILTER=""
 TOP=15
 COMPILER="dcc"
 LIST_ONLY=0
+# 单枚 TU 的时间上界 (秒)。这一枚必须存在, 因为「不收敛」与「报了一条错」是两类缺陷:
+# 前者会把整个探测卡死在一件源文件上, 剩下的 TU 一个读数都拿不到 (实测 generator 的
+# `generic-match-head.cc` 在一轮里吃了 26 分钟 CPU 仍未结束, 整份排行因此是空的)。
+# 超时按 `error[TIMEOUT]` 落进同一份日志, 于是它自动成为首错排行里独立的一格, 不需要
+# 在统计端再加一条特例判据。
+TU_TIMEOUT="${TU_TIMEOUT:-240}"
 
 for arg in "$@"; do
     case "$arg" in
         --component=*) COMPONENT="${arg#*=}" ;;
         --filter=*)    FILTER="${arg#*=}" ;;
         --top=*)       TOP="${arg#*=}" ;;
+        --timeout=*)   TU_TIMEOUT="${arg#*=}" ;;
         --compiler=*)  COMPILER="${arg#*=}" ;;
         --list)        LIST_ONLY=1 ;;
-        -h|--help)     sed -n '1,29p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '1,34p' "$0"; exit 0 ;;
         *) echo "未知参数: $arg" >&2; exit 2 ;;
     esac
 done
@@ -152,7 +162,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 FLAGS=()
 while IFS= read -r -d '' a; do FLAGS+=("$a"); done < <(component_flags)
 printf '%s\n' "${FLAGS[@]}" > "$OUT/flags.txt"
-: > "$OUT/pass.txt"; : > "$OUT/fail.txt"
+: > "$OUT/pass.txt"; : > "$OUT/fail.txt"; : > "$OUT/timeout.txt"; : > "$OUT/linkgap.txt"
 
 run_one() {
     local src="$1" obj log rc
@@ -160,9 +170,30 @@ run_one() {
     log="$OUT/$obj.log"
     local flags=()
     mapfile -d '' -t flags < "$OUT/flags.nul"
-    "$BIN" -c "${flags[@]}" -o "$OUT/$obj.o" "$src" > "$log" 2>&1
+    timeout -k 5 "$TU_TIMEOUT" "$BIN" -c "${flags[@]}" -o "$OUT/$obj.o" "$src" > "$log" 2>&1
     rc=$?
+    if (( rc == 124 || rc == 137 )); then
+        # 137 = 被 SIGKILL (timeout -k 到点后的兜底), 同一类: 没时间上界就永远拿不到读数
+        echo "$obj" >> "$OUT/timeout.txt"
+        echo "error[TIMEOUT]: 编译未在 ${TU_TIMEOUT}s 内结束 (不收敛, 非诊断)" >> "$log"
+    fi
     if (( rc == 0 )) && [[ -s "$OUT/$obj.o" ]]; then
+        # 链接完备性 (D454 教的): `-c` rc==0 不等于产物可用。dcc 自己铸的名字
+        # (`__dcc_template_*` / `__dcc_tplfn_*`) 只可能由**本 TU 的后端链**发射 —— 这类名字
+        # 没有「别的 TU 会供给」一说 (按 GCC 的 vague-linkage 模型, 引用它的 TU 各自发一份),
+        # 所以未定义 = 发射侧漏了一格, 拿到真实链接器前一直静默。
+        # 用户书写的名字**不在筛选里**: `md_reader_dtor_complete` 之类是外部链接, 定义在另一个
+        # TU (read-md.cc) 是完全正确的 C++。首版宽筛 (`__dcc_|_dtor_|_ctor_`) 实测在 3 枚
+        # 通过 TU 上报 10 条, 其中 4 条正是这种「本该由别的 TU 供给」的 —— 会把读数淹掉。
+        # pass/fail 的分类**不变** (既有读数仍可比), 这一族单独记 linkgap.txt 并在总结行报数。
+        if command -v nm >/dev/null 2>&1; then
+            # `nm -u` 每行是「  U <名>」, 先把类型列剥掉再按前缀锚定, 否则筛选与列宽耦合。
+            gaps=$(nm -u "$OUT/$obj.o" 2>/dev/null | sed -E 's/^[[:space:]]*U[[:space:]]+//' | grep -E '^__dcc_(template|tplfn)_' | sort -u)
+            if [[ -n "$gaps" ]]; then
+                { echo "error[LINKGAP]: 产物引用了未发射的自生成符号:"; echo "$gaps"; } >> "$log"
+                echo "$obj" >> "$OUT/linkgap.txt"
+            fi
+        fi
         echo "$obj" >> "$OUT/pass.txt"
     else
         echo "$obj" >> "$OUT/fail.txt"
@@ -175,7 +206,7 @@ export -f run_one
 # (`-DPKGVERSION="(GCC) "`) 只能写成 `\ ` 转义, 而词法分割不认反斜杠 ——
 # 于是一个实参裂成两半, 尾巴 `\` 被 dcc 当成输入文件, 全部 generator TU 一起
 # 报 `mixed input types`。改成 NUL 分隔的旁路文件, 一个实参一字节不差。
-export BIN OUT
+export BIN OUT TU_TIMEOUT
 printf '%s\0' "${FLAGS[@]}" > "$OUT/flags.nul"
 
 printf '%s\n' "${SOURCES[@]}" | xargs -P "$JOBS" -I{} \
@@ -183,10 +214,21 @@ printf '%s\n' "${SOURCES[@]}" | xargs -P "$JOBS" -I{} \
 
 pass_count=$(wc -l < "$OUT/pass.txt")
 fail_count=$(wc -l < "$OUT/fail.txt")
+timeout_count=$(wc -l < "$OUT/timeout.txt")
+linkgap_count=$(wc -l < "$OUT/linkgap.txt")
 
 echo "== gcc_tree_cpp_probe: component=$COMPONENT compiler=$BIN =="
-echo "总数: $total  通过: $pass_count  失败: $fail_count"
+echo "总数: $total  通过: $pass_count  失败: $fail_count  其中不收敛(>${TU_TIMEOUT}s 超时): $timeout_count"
+echo "链接完备性: $linkgap_count 枚通过的 TU 产物引用了未发射的实例符号 (__dcc_template_*/__dcc_tplfn_*, 与 pass/fail 独立计数)"
 echo "日志: $OUT"
+
+if (( linkgap_count > 0 )); then
+    echo "--- 链接缺口逐枚 (首条未定义符号) ---"
+    while IFS= read -r f; do
+        first=$(grep -m1 -A1 'LINKGAP' "$OUT/$f.log" 2>/dev/null | tail -1)
+        echo "$f: ${first:-<见日志>}"
+    done < <(sort -u "$OUT/linkgap.txt")
+fi
 
 if (( fail_count > 0 )); then
     echo "--- 失败文件 ---"

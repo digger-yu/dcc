@@ -191,6 +191,18 @@ pub enum HirExprKind {
         /// 让发射层自己猜（按类名拼符号）会把两个重载合并成同一个链接名。
         ctor: Option<SymbolId>,
     },
+    /// `D434`/`D559` [dcl.init]/17.6 + [class.copy.elision]: 初始化子是**同一个类按值
+    /// 返回**的那一枚对象（函数调用的结果，含具名返回值 NRVO）⇒ 结果对象就是被初始化
+    /// 的那个对象：一条拷贝/移动构造都不发，被省掉的那一枚也不发析构。
+    ///
+    /// `place` 与 `Construct` 同一口径（目标对象的地址），`src` 是那一次调用本身。
+    /// 这一格**不是**「少发一条构造调用」而是「目标存储由那次调用自己填满」，因此它
+    /// 与 `Assign` 不同族 —— 赋值要跑拷贝赋值运算符，初始化什么都不跑。
+    CopyElidedInit {
+        class: ClassId,
+        place: HirExprId,
+        src: HirExprId,
+    },
     /// 析构调用
     Destroy {
         class: ClassId,
@@ -201,7 +213,13 @@ pub enum HirExprKind {
     IntLiteral(i128),
     /// 字符串字面量（已完成相邻字面量拼接、已去引号，**转义序列未解码**，
     /// 由 lowering 层按 C++ [lex.string] 解码后落 rodata）。
-    StringLiteral(String),
+    ///
+    /// D65/D66: `enc` 是 [lex.string]/1 的执行编码 (前缀), 它决定数组的**元素类型**
+    /// 与落盘的**码元宽度**; `parts` 保留**逐段**正文而不是拼接后的一条文本 ——
+    /// 转义必须按段解码 (`"\1" "2"` 是两枚单元 1 与 '2', 拼成文本再解就成一枚八进制
+    /// `\12`)。旧的 `(String)` 形状把前缀丢了, 于是 `char16_t s[] = u"ab"` 按 1 字节
+    /// 元素落盘 (实测编出 3 字节对象, g++ 是 6)。
+    StringLiteral(crate::cpp::const_text::StrLexeme),
     /// 浮点字面量（字符串保留精度）
     FloatLiteral(String),
     /// 布尔字面量
@@ -269,6 +287,13 @@ pub enum HirExprKind {
         is_array: bool,
         /// 点类型是类时 sema 选定的重载构造函数 (None = 隐式默认构造)
         ctor: Option<SymbolId>,
+        /// `D625`: 初始化子是**同一个类按值返回**的那一枚对象 ⇒ 分配出来的存储由那次调用
+        /// 自己填满，`ctor` 那一支整条不发（与 [`Self::CopyElidedInit`] 同一判据、同一份交付）。
+        elided_src: Option<HirExprId>,
+        /// `D400` [expr.new]/4 + [dcl.init.list]: 数组 `new T[n]{e1, e2, ...}` 的逐元素
+        /// 列表初始化子。指向一枚 `InitList` 节点；`None` = 无 braced-init（逐元素
+        /// 走默认/值初始化，仍由数组构造循环负责，见 `lower_new`）。
+        init: Option<HirExprId>,
     },
     /// delete 表达式
     Delete {
@@ -376,20 +401,40 @@ pub enum HirStmtKind {
         cond: HirExprId,
         then_body: HirStmtId,
         else_body: Option<HirStmtId>,
+        /// `D647`: 条件那一枚全表达式的末要跑的销毁语句 —— 求值之后、分支之前。
+        cond_exit: Vec<HirStmtId>,
     },
     /// while 循环
-    While { cond: HirExprId, body: HirStmtId },
+    While {
+        cond: HirExprId,
+        body: HirStmtId,
+        /// `D649`: 同 `If::cond_exit`，而它**必须**在循环自身里面：块末帧每轮只发一条，
+        /// 条件里的临时量却是每轮构造一次。
+        cond_exit: Vec<HirStmtId>,
+    },
     /// do-while 循环
-    DoWhile { body: HirStmtId, cond: HirExprId },
+    DoWhile {
+        body: HirStmtId,
+        cond: HirExprId,
+        cond_exit: Vec<HirStmtId>,
+    },
     /// for 循环
     For {
         init: Option<HirStmtId>,
         cond: Option<HirExprId>,
         inc: Option<HirExprId>,
         body: HirStmtId,
+        cond_exit: Vec<HirStmtId>,
+        /// `for` 的 step 是另一枚独立的全表达式，销毁点在自己那一轮末。
+        inc_exit: Vec<HirStmtId>,
     },
     /// switch
-    Switch { cond: HirExprId, body: HirStmtId },
+    Switch {
+        cond: HirExprId,
+        body: HirStmtId,
+        /// `D647`: 同 `If::cond_exit` —— 分发之前那一格。
+        cond_exit: Vec<HirStmtId>,
+    },
     /// case 标签
     Case { value: i128, body: HirStmtId },
     /// default 标签
@@ -417,8 +462,14 @@ pub enum HirStmtKind {
         symbol: SymbolId,
         /// guard 变量符号（i64 类型，用于 __cxa_guard_*）
         guard_symbol: SymbolId,
-        /// 初始化表达式
+        /// 初始化表达式：只在对象**不需要构造**时使用（标量拷贝那一轴，
+        /// 含 [conv.bool] 归一）。需要构造的对象一律走 `body`。
         init: Option<HirExprId>,
+        /// guard 之下要依次执行的语句序列 (D402/D403)：需要构造的对象 —— 单个类对象是
+        /// 一条 `Construct`，「元素需要构造的数组」是逐元素的那几条 —— 再加上
+        /// 每个对象 / 每个元素各一枚 `__cxa_atexit` 析构登记 ([basic.life]/5)。
+        /// 空 = 这条声明不需要运行期构造。
+        body: Vec<HirStmtId>,
     },
     /// try/catch
     Try {

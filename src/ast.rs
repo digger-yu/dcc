@@ -1812,11 +1812,6 @@ pub fn is_zero_sized_array(ty: &Type) -> bool {
     matches!(ty, Type::Array(_, ArraySize::Const(0)))
 }
 
-/// 统计字段列表中具名字段数 (非匿名). 用于验证 FAM 约束.
-pub fn count_named_fields(fields: &[Field]) -> usize {
-    fields.iter().filter(|f| !f.name.is_empty()).count()
-}
-
 impl Expr {
     pub fn ty(&self) -> Type {
         match self {

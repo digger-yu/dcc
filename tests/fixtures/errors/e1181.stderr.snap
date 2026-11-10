@@ -1,0 +1,8 @@
+error[E1181]: redeclaration of enumerator ‘A’
+  --> <file>:1:13
+   1 |enum E { A, A };
+     |             ^
+note[E1167]: previous definition of ‘A’ with type ‘int’
+  --> <file>:1:10
+   1 |enum E { A, A };
+     |          ^

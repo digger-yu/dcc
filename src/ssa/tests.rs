@@ -1568,3 +1568,94 @@ fn infer_binop_type_keeps_complex_results() {
         "复数相等运算结果必须是 int"
     );
 }
+
+/// D321: `expressible=false` 的函数在 C/opt 通道可以退回 AST 原形，C++ native 通道
+/// 只有 `ssa::Function`，因此 `rebuild_block` 必须**自己**给出有界的出口 —— 每个基本块
+/// 恰好一枚 Label 的 CFG 直译，而不是按路径把同一批块展开 2^N 份（makeucnid.cc 的
+/// `read_table` 曾 12.8 KB / `read_derivedcore` 198 KB，g++ 分别 816 B / 685 B）。
+#[test]
+fn flat_fallback_emits_each_block_exactly_once() {
+    // 形状取自 `has_multi_exit_cycle` 站实测「两种发法都错、必须整函数退出 SSA」的夹具。
+    let src = "int a(int n){int i=0,s=0;do{s+=i;i++;if(i==3)break;}while(i<n);return s+i;}\n";
+    let func = try_build(src, "a").expect("应能建 IR");
+    assert!(has_multi_exit_cycle(&func), "夹具必须命中不可表达判据");
+    assert!(
+        func.eh_unwind_blocks.is_empty(),
+        "夹具不得带 EH 落地垫（垫区另走 rebuild_eh_blocks）"
+    );
+    let body = crate::ssa::rebuild_block(&func);
+    let labels: Vec<String> = body
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            BlockItem::Stmt(Stmt::Label { name, .. }) => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels.len(),
+        func.blocks.len(),
+        "平面化必须逐块发射一次，实得 {} 枚 Label / {} 个块",
+        labels.len(),
+        func.blocks.len()
+    );
+    let uniq: HashSet<&str> = labels.iter().map(|s| s.as_str()).collect();
+    assert_eq!(uniq.len(), labels.len(), "同一块不得被发射两次");
+    for b in func.blocks.keys() {
+        assert!(uniq.contains(b.as_str()), "块 {b} 没有 Label");
+    }
+
+    // 反例：可表达的函数仍走结构化重建，不得被平面化吞掉（退步会让整族 C 循环
+    // 失去原有 while/for 形态，而所有测试都不会因此变红）。
+    let plain = try_build(
+        "int a(int n){int s=0;for(int i=0;i<n;i++)s+=i;return s;}\n",
+        "a",
+    )
+    .expect("应能建 IR");
+    assert!(!has_multi_exit_cycle(&plain), "对照夹具不得被判不可表达");
+    let structured = crate::ssa::rebuild_block(&plain);
+    assert!(
+        !structured
+            .items
+            .iter()
+            .any(|i| matches!(i, BlockItem::Stmt(Stmt::Label { .. }))),
+        "可表达函数不得走平面化"
+    );
+}
+
+/// D321 第二层：`Unreachable` 是 SSA lower 对「函数体自然结束」的记录，结构化
+/// 重建靠 AST 自然落入；平面化的物理顺序却是 `block_order`，不显式终止就会落进
+/// **下一个物理块**。实测 makeucnid.cc 的 `for_end.3` 打印 `};` 后落回循环体，
+/// `i` 越过 0x110000 一路读到数组越界 SIGSEGV。每枚 Label 都必须以控制转移收尾。
+#[test]
+fn flat_fallback_terminates_every_label_block() {
+    let src = "int a(int n){int i=0,s=0;do{s+=i;i++;if(i==3)break;}while(i<n);return s+i;}\n";
+    let func = try_build(src, "a").expect("应能建 IR");
+    assert!(has_multi_exit_cycle(&func), "夹具必须命中不可表达判据");
+    let body = crate::ssa::rebuild_block(&func);
+    let mut labels = 0;
+    for item in &body.items {
+        let BlockItem::Stmt(Stmt::Label { name, stmt, .. }) = item else {
+            continue;
+        };
+        labels += 1;
+        let Stmt::Block { b, .. } = stmt.as_ref() else {
+            panic!("Label {} 的体应是 Block", name.name);
+        };
+        let terminates = matches!(
+            b.items.last(),
+            Some(BlockItem::Stmt(
+                Stmt::Goto { .. }
+                    | Stmt::Return { .. }
+                    | Stmt::If { .. }
+                    | Stmt::Switch { .. }
+            ))
+        );
+        assert!(
+            terminates,
+            "Label {} 的末条语句必须是控制转移，否则会物理落入下一段",
+            name.name
+        );
+    }
+    assert_eq!(labels, func.blocks.len(), "所有块都要被检查到");
+}

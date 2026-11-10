@@ -27,6 +27,6 @@ struct nested_ptrs {
 
 int main(void) {
     struct qualified_fields qf;
-    qf.ci = 42;
+    qf.vi = 42;
     return qf.ci;
 }

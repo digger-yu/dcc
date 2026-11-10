@@ -47,9 +47,21 @@ impl SsaVar {
 pub enum Operand {
     Var(SsaVar),
     Int(i128),
+    /// 🔴 `D963`：常量传播把一枚**带类型的**变量替成常量时，那一枚变量的 SSA 类型必须一起带走。
+    /// 从前这里只有无类型的 `Int(i128)` ⇒ 重建端只能按「能表示该值的最小秩」猜（`int_const_ty`），
+    /// 猜出来**永远是带符号** ⇒ `unsigned long u = (unsigned long)(char)-1; u > 1000UL` 在 `-O2`
+    /// 被当带符号比（`2^64-1` 物化成 `-1`）⇒ 静默错值（宿主 1／本站 0，`-O0` 两侧都对）。
+    /// 无类型那一臂原样留着：字面量、`sizeof`/`_Alignof` 那些位置本来就是按量级定的
+    /// （🟢 `D960` 的宽度格 ⇒ 一字不动）。
+    IntTy(i128, Type),
     Float(crate::ast::FloatConst, Type),
-    /// 字符串字面量 (在 rodata 中以 FNV-1a label 表示)
-    Str(Vec<u8>),
+    /// 字符串字面量 (在 rodata 中以 FNV-1a label 表示)。
+    ///
+    /// D65/D66: `elem` 是字面量的**元素类型** ([lex.string]/1 的前缀决定它)。
+    /// 早前这里只有一份字节数组, SSA→AST 重建便一律按 `char[data.len()]` 补类型 ——
+    /// `u"ab"` 因此被当成 6 个 `char`, `u"ab"[1]` 读出第 2 个**字节** (0) 而 g++ 是
+    /// 第 2 个 `char16_t` (98)。字节内容本来就是按编码宽度落盘的, 缺的只是这一位类型。
+    Str(Vec<u8>, Type),
     /// 全局符号地址 (用符号名占位)
     SymAddr(String, Type),
     /// 函数地址

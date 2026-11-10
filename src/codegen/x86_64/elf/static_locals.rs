@@ -4,6 +4,7 @@
 use crate::ast::{Expr, Type};
 use crate::codegen::x86_64::mem::global::global_init_bytes;
 use crate::codegen::x86_64::{Codegen, GlobalVar};
+use crate::codegen::x86_64::SlotSec;
 
 impl Codegen {
     pub fn pre_register_static_locals(&mut self) {
@@ -59,10 +60,84 @@ impl Codegen {
         })
     }
 
+    /// `D824`：块作用域的 `static _Thread_local` 走**文件作用域 TLS 那一圈同一批规则**：
+    /// 带初值的进 `.tdata`（字节叫 🟢 `D822` 那座 ⇒ 条目落 `.rela.tdata`）、不带初值的进 `.tbss`；
+    /// 符号种类由 `elf/rel_symbols.rs` 按 `is_tls` 选 `STT_TLS`，寻址由 🟢 `D795` 那一圈按
+    /// `is_tls` 走 local-exec ⇒ 每线程一枚。折不出初值（含 `&&label`）时槽先在 `.tdata` 补零、
+    /// 交回 `true` 由函数体在运行时写 —— 那一条写走的也是同一枚 TLS 寻址。
+    fn register_static_tls(&mut self, info: &crate::static_locals::StaticLocalInfo) -> bool {
+        let sz = info.size;
+        let align = info.alignment;
+        let initialized = info.init.is_some();
+        let label_only = info
+            .init
+            .as_ref()
+            .map_or(false, |e| Self::init_contains_label_addr(e));
+        if initialized {
+            self.tdata_align = self.tdata_align.max(align as u64);
+        } else {
+            self.tbss_align = self.tbss_align.max(align as u64);
+        }
+        let offset = if initialized {
+            let off = (self.tdata_section.len() + align - 1) & !(align - 1);
+            while self.tdata_section.len() < off {
+                self.tdata_section.push(0);
+            }
+            self.tdata_section.len() as u64
+        } else {
+            let off = self.tbss_size.div_ceil(align as u64) * align as u64;
+            self.tbss_size = off + sz as u64;
+            off
+        };
+        let mut needs_runtime = false;
+        if initialized {
+            let bytes = if label_only {
+                None
+            } else {
+                info.init
+                    .as_ref()
+                    .and_then(|init| self.d822_tdata_slot_bytes(&info.ty, init, sz))
+            };
+            match bytes {
+                Some(data) => {
+                    let len = data.len();
+                    self.tdata_section.extend_from_slice(&data);
+                    for _ in len..sz {
+                        self.tdata_section.push(0);
+                    }
+                },
+                None => {
+                    for _ in 0..sz {
+                        self.tdata_section.push(0);
+                    }
+                    needs_runtime = true;
+                },
+            }
+        }
+        self.globals_raw.insert(
+            info.mangled_name.clone(),
+            GlobalVar {
+                offset,
+                size: sz,
+                ty: info.ty.clone(),
+                init: None,
+                section: if initialized { 5 } else { 6 },
+                is_tls: true,
+                in_data_section: false,
+            },
+        );
+        needs_runtime
+    }
+
     fn register_static_global(&mut self, info: &crate::static_locals::StaticLocalInfo) -> bool {
         let sz = info.size;
         let align = info.alignment;
         let initialized = info.init.is_some();
+        // `D824`：这一枚带 `_Thread_local` 说明符 ⇒ 整条改走 TLS 那一圈（下面那一批 `.data`/`.bss`
+        // 写位一臂都不许走到，否则符号种类与节归属会自相矛盾）
+        if info.is_thread_local {
+            return self.register_static_tls(info);
+        }
         // 含 `&&label` 的初始化式不能走编译期静态初始化: label 地址在函数体发射前
         // 未知; 强制走运行时初始化路径, 由函数体发射 label 后再写回 static 槽。
         let has_label_ref = info
@@ -123,7 +198,7 @@ impl Codegen {
                             let str_off = *self.string_pool.get(&data).unwrap();
                             let ref_off = self.data_section.len() as u64;
                             self.data_section.resize(ref_off as usize + sz, 0);
-                            self.pending_data_rodata_rels.push((ref_off, str_off, None));
+                            self.pending_data_rodata_rels.push((ref_off, str_off, SlotSec::Data));
                         } else if matches!(&info.ty, Type::Array(_, _)) {
                             let copy_len = data.len().min(sz);
                             self.data_section.extend_from_slice(&data[..copy_len]);
@@ -141,7 +216,7 @@ impl Codegen {
                     Expr::InitList { inits, .. } => {
                         let base = self.data_section.len() as u64;
                         if let Some(init_data) =
-                            self.gen_global_init_list(&info.ty, inits, Some((base, None)), false)
+                            self.gen_global_init_list(&info.ty, inits, Some((base, SlotSec::Data)), false)
                         {
                             self.data_section.extend_from_slice(&init_data);
                             for _ in init_data.len()..sz {
@@ -217,5 +292,88 @@ impl Codegen {
         }
         // 返回是否需要运行时初始化
         initialized && !has_init
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `D824` 的形状账：TLS 那一圈一座、分岔一处、字节仍叫 🟢 `D822` 那座。
+    #[test]
+    fn d824_tls_placement_has_one_seat_and_one_branch() {
+        let code_only: String = include_str!("static_locals.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            code_only.matches("fn register_static_tls(").count(),
+            1,
+            "D824: TLS 那一圈只许一座"
+        );
+        assert_eq!(
+            code_only.matches("if info.is_thread_local {").count(),
+            1,
+            "D824: 分岔只许一处（`.data` 那一圈不许再问一次）"
+        );
+        let seat = &code_only[code_only.find("fn register_static_tls(").unwrap()..];
+        let seat = &seat[..seat.find("\n    fn register_static_global(").unwrap_or(seat.len())];
+        assert_eq!(
+            seat.matches("d822_tdata_slot_bytes").count(),
+            1,
+            "D824: 字节仍叫 🟢 `D822` 那座，且只叫一处"
+        );
+        for banned in [
+            "global_init_bytes",
+            "gen_global_init_list",
+            "emit_string_ptr_slot",
+            "eval_const_expr",
+        ] {
+            assert!(
+                !seat.contains(banned),
+                "D824: 座里不许出现 {banned} —— 那是 🟢 `D822` 那座的活，抄第二份就会飘"
+            );
+        }
+        assert_eq!(
+            seat.matches("section: if initialized { 5 } else { 6 }").count(),
+            1,
+            "D824: 节归属（`.tdata`=5 / `.tbss`=6）只在这一格写死一次"
+        );
+        assert_eq!(seat.matches("is_tls: true").count(), 1, "D824: `is_tls` 只这一格为真");
+        assert_eq!(
+            code_only.matches("self.tdata_section.extend_from_slice").count(),
+            1,
+            "D824: 往 `.tdata` 铺字节只一处（`.data` 那一圈不许再铺一次 TLS 字节）"
+        );
+    }
+
+    /// 事实产地在分析 pass：`StaticLocalInfo` 里只一格，写入点只一处。
+    #[test]
+    fn d824_fact_is_recorded_once_in_the_analysis_pass() {
+        let pass: String = include_str!("../../../static_locals.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(pass.matches("pub is_thread_local: bool").count(), 1, "D824: 账里只一格");
+        assert_eq!(
+            pass.matches("is_thread_local: v.is_thread_local").count(),
+            1,
+            "D824: 事实只许一处产地"
+        );
+        // IR 那一圈不许再把这一格写死成 `false`
+        let ir = include_str!("../../../ir.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !ir.contains("is_tls: false,\n            is_static_local: true"),
+            "D824: static local 的 `is_tls` 要读物，不许写死"
+        );
     }
 }

@@ -862,7 +862,7 @@ fn as_var(o: &Operand) -> Option<SsaVar> {
 }
 
 fn as_int(o: &Operand) -> Option<i64> {
-    if let Operand::Int(i) = o {
+    if let Operand::Int(i) | Operand::IntTy(i, _) = o {
         Some(*i as i64)
     } else {
         None

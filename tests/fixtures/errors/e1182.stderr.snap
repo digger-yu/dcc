@@ -1,0 +1,12 @@
+error[E1182]: conflicting redeclaration of enumerator ‘A’
+  --> <file>:1:28
+   1 |enum E { A = 1 }; enum E { A = 2 };
+     |                            ^
+note[E1167]: previous definition of ‘A’ with type ‘enum E’
+  --> <file>:1:10
+   1 |enum E { A = 1 }; enum E { A = 2 };
+     |          ^
+error[E1180]: conflicting redefinition of enum ‘enum E’
+  --> <file>:1:28
+   1 |enum E { A = 1 }; enum E { A = 2 };
+     |                            ^

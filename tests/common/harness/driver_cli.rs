@@ -44,8 +44,14 @@ struct P { int x; int get() const { return x; } };
 int main() { P p; p.x = 3; return p.get(); }
 "#;
 
-/// native 的 lowering 会拒绝的写法 (闭包)。
-/// `on` 与 `auto` 都必须报 E0500 —— Step 2 之后没有 legacy 可回落。
+/// native 至今**点名拒绝**的写法：命名作用域的 lambda（`D561` 站留下的那面墙，诊断里
+/// 就带着 `(D561 wall)`）。`on` 与 `auto` 都必须报 E0500 —— Step 2 之后没有 legacy 可回落。
+///
+/// 这一枚样本必须始终停在「尚未支持」那一侧：`D561` 落地闭包之后，原先用的
+/// `auto f = [](int x){…}; f(1);` 已经真能被 native 接住，于是这两枚门换成
+/// 「静默接住了不该支持的 TU」而红。谁补上命名作用域 lambda，就要把这一格换成
+/// **仍然**未被支持的形（换之前先 `dcc --cxx-native=on` 量一遍，别凭印象挑）。
 pub(crate) const NATIVE_REJECTED: &str = r#"
-int main() { auto f = [](int x) { return x; }; return f(1); }
+auto g = [](int x) { return x; };
+int main() { return g(1); }
 "#;

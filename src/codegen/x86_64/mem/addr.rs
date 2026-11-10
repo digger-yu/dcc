@@ -88,7 +88,22 @@ impl Codegen {
                 if *is_arrow {
                     self.gen_expr(expr, dst);
                 } else if !self.gen_lvalue_addr(expr, dst) {
-                    return false;
+                    // **D142**: 基址不是 lvalue —— 典型是「对函数按值返回的聚合取
+                    // 成员」`mkw().m` (xvalue)。过去直接 `return false`, 调用方
+                    // 落到通用回退, 把 `gen_expr` 交回的 rax 当对象本体/地址,
+                    // 返回端于是读出栈地址字节 (实测 gcc `1 2 3` / dcc
+                    // `1405610968 32766 3`、`1 2 3 4` / `162210264 32767 3 4`)。
+                    // 按临时量语义先把**基址对象**按值物化到帧内槽
+                    // (`materialize_value_slot` 复用聚合赋值单一真源, 已含 Call
+                    // 的 SysV 返值装载), 再把槽地址当基址; 字段偏移由下方同一段
+                    // 加法施加。只对聚合基址补这条路: 标量 rvalue 不该在这里
+                    // 变成可取址对象, 保持原样返回 false。
+                    let base_ty = Self::skip_noop_casts(expr).ty();
+                    if !Self::is_aggregate_shape(&base_ty) {
+                        return false;
+                    }
+                    let slot = self.materialize_value_slot(&base_ty, expr);
+                    self.emit_lea_r13(dst, slot);
                 }
                 // 注意: `->` 时 expr.ty() 是指针类型, 须解引用后再查字段偏移
                 let expr_ty = expr.ty();

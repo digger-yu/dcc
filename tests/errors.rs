@@ -36,8 +36,8 @@ struct ErrorCase {
 
 const CASES: &[ErrorCase] = &[
     ErrorCase {
-        name: "e0001_alignof",
-        code: "E0001",
+        name: "e0006_alignof_operand",
+        code: "E0006",
         mode: Mode::SyntaxOnly,
         custom_output: None,
         extra_args: &[],
@@ -68,8 +68,56 @@ const CASES: &[ErrorCase] = &[
         fixture_ext: "c",
     },
     ErrorCase {
-        name: "e0005",
-        code: "E0005",
+        name: "e1179",
+        code: "E1179",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &["-std=gnu89"],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1180",
+        code: "E1180",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1181",
+        code: "E1181",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1182",
+        code: "E1182",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1183",
+        code: "E1183",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1184",
+        code: "E1184",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1185",
+        code: "E1185",
         mode: Mode::SyntaxOnly,
         custom_output: None,
         extra_args: &[],
@@ -92,8 +140,26 @@ const CASES: &[ErrorCase] = &[
         fixture_ext: "c",
     },
     ErrorCase {
-        name: "e0008",
-        code: "E0008",
+        // 🔴 `D896`：typedef 重名而类型冲突那一面从前交 `duplicate typedef`（`E0005`），
+        // 现在与对象那一面同一句、同一枚码 ⇒ 户头跟着换。
+        name: "e0007_typedef",
+        code: "E0007",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e0045_storage_size",
+        code: "E0045",
+        mode: Mode::SyntaxOnly,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e0046_init_incomplete",
+        code: "E0046",
         mode: Mode::SyntaxOnly,
         custom_output: None,
         extra_args: &[],
@@ -108,8 +174,8 @@ const CASES: &[ErrorCase] = &[
         fixture_ext: "c",
     },
     ErrorCase {
-        name: "e0010",
-        code: "E0010",
+        name: "e1148",
+        code: "E1148",
         mode: Mode::SyntaxOnly,
         custom_output: None,
         extra_args: &[],
@@ -307,6 +373,66 @@ const CASES: &[ErrorCase] = &[
         extra_args: &[],
         fixture_ext: "c",
     },
+    // `D755`：成员位的同一枚问（同一座、同一句、落点是**成员名**那一枚 token）。
+    // 实测 gcc `1:16 variably modified ‘a’ at file scope`、`rc=1` 不落产物 ⇒ 快照钉住形状。
+    ErrorCase {
+        name: "e1141_member",
+        code: "E1141",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    // `D758`：同一枚位置、同一句的两枚维度各一问 ⇒ gcc 交**两句**、源码与 caret 段只贴**一份**
+    // （修前本站的输出期去重把两句合成一句）。码仍是 `E1141`（🟢 `D746` 那一座），本格只问形状。
+    ErrorCase {
+        name: "e1141_two_dims",
+        code: "E1141",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1143",
+        code: "E1143",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1142",
+        code: "E1142",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1141",
+        code: "E1141",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1140",
+        code: "E1140",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
+    ErrorCase {
+        name: "e1139",
+        code: "E1139",
+        mode: Mode::CompileObject,
+        custom_output: None,
+        extra_args: &[],
+        fixture_ext: "c",
+    },
     ErrorCase {
         name: "e1007",
         code: "E1007",
@@ -325,7 +451,10 @@ const CASES: &[ErrorCase] = &[
     },
     ErrorCase {
         name: "e1009",
-        code: "E1009",
+        // 🔴 `D865` 站：这一形 gcc 从来就是**拒**的（`‘struct S’ has no member named ‘b’`，
+        // 落点在 `.` 那一枚运算符，实测 7:12 与 `rc=1` 不落产物）⇒ 旧名单里「降级成警告、
+        // 编译继续」那一格按实测撤掉：读一枚不存在的字段静默按偏移 0 算，是假收非法程序。
+        code: "E1160",
         mode: Mode::CompileObject,
         custom_output: None,
         extra_args: &[],
@@ -333,7 +462,10 @@ const CASES: &[ErrorCase] = &[
     },
     ErrorCase {
         name: "e1010",
-        code: "E1010",
+        // `D744`/`D745` 站：这一形 gcc 从来就是**拒**的（`request for member ‘a’ in something not a
+        // structure or union`，实测同一枚 3:12）⇒ 旧名单里「降级成警告」那一格按实测撤掉，
+        // 换成本站那句带快照的正式判据。
+        code: "E1140",
         mode: Mode::CompileObject,
         custom_output: None,
         extra_args: &[],
@@ -589,13 +721,16 @@ fn diagnostic_error_snapshots() {
         let source = dir.join(format!("{}.{}", case.name, case.fixture_ext));
         assert!(source.exists(), "缺少 fixture {}", source.display());
 
-        // e1004/e1009/e1010 已降级为警告 (W1004/W1009/W1010), 以支持
+        // e1004 已降级为警告 (W1004), 以支持
         // 内核构建中隐式函数声明导致的类型错误. 这些情况下编译器
         // 不再中止, 而是输出警告继续编译.
         // e0300 已降级为警告 (W0300), 以支持内核 -mno-sse 模式下的浮点代码
         // 使用 x87 FPU 编译. 编译器输出警告继续编译.
-        // e0010 已降级为警告 (W0010), 以支持内核大量 static_assert + sizeof
-        // 比较在 dcc struct layout 尚未完全精确时继续构建.
+        // e1009 不再走降级臂：聚合体**完整**而成员不在名册上时 gcc 硬拒且不落产物
+        // （实测 `7:12 error: ‘struct S’ has no member named ‘b’`、`rc=1`、无 `.o`），
+        // 本站照办（🔴 `D865`）⇒ 这一枚回到普通的 error 路径。
+        // e1148（旧 e0010/W0010）不再走降级臂：`_Static_assert` 的条件折成 0 时
+        // gcc 硬拒且不落产物，本站照办（🟢 `D788`）⇒ 这一枚回到普通的 error 路径。
         // e0015: W0015 已完全静默, GCC 扩展的 flexible array member
         // 作为唯一成员的结构体被静默接受 (内核广泛使用).
         // e0015 现在应无警告地通过编译.
@@ -614,7 +749,7 @@ fn diagnostic_error_snapshots() {
             );
             continue;
         }
-        if matches!(case.name, "e1001" | "e1004" | "e1009" | "e1010" | "e0300" | "e0010") {
+        if matches!(case.name, "e1001" | "e1004" | "e0300") {
             let arg_strings = dcc_args_for(case);
             let args: Vec<&str> = arg_strings.iter().map(String::as_str).collect();
             let (stderr, status) = run_dcc(&args, &source);
@@ -677,14 +812,22 @@ fn e0100_cannot_read_file() {
 }
 
 #[test]
-fn w0001_implicit_int_warning_snapshot() {
+fn w0001_implicit_int_error_snapshot() {
+    // `D721`：gcc 15.3.0 把 implicit-int 一族在**所有方言的默认里**当 error（实测 `-std=gnu17` 与
+    // `-std=gnu23` 两轮读数逐行相同 ⇒ `.work_tmp/st_d721b/ruler.py`），句子点名、带 `[-Wimplicit-int]`。
+    // 从前本站只交一枚不点名的 warning 且 `rc=0` ⇒ 假收非法程序。
     let source = fixtures_dir().join("w0001.c");
     let (stderr, status) = run_dcc(&["-std=gnu23", "-fsyntax-only"], &source);
     let plain = stderr_text(&stderr);
-    assert!(status == 0, "W0001 隐式 int 仅警告，应编译成功，stderr:\n{plain}");
-    assert!(plain.contains("warning[W0001]:"), "stderr:\n{plain}");
+    assert!(status != 0, "D721: 隐式 int 现在是 error，应拒绝，stderr:\n{plain}");
+    assert!(plain.contains("error[E1152]:"), "stderr:\n{plain}");
     let normalized = normalize_stderr(&stderr, &source);
     assert_snapshot("w0001", &normalized);
+    // 反面：`-fpermissive` 那一臂实测把同一句降回 warning 且 `rc=0`（gcc 同档同行为）
+    let (pstderr, pstatus) = run_dcc(&["-std=gnu23", "-fpermissive", "-fsyntax-only"], &source);
+    let pplain = stderr_text(&pstderr);
+    assert!(pstatus == 0, "-fpermissive 那一臂要能过，stderr:\n{pplain}");
+    assert!(pplain.contains("warning[W0001]:"), "stderr:\n{pplain}");
 }
 
 #[test]

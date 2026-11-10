@@ -1,6 +1,7 @@
 // tests/fixtures/c/builtin_typedefs.c
-// 编译器内置 typedef: size_t/ptrdiff_t/intptr_t/uintptr_t.
-// 无需 #include <stddef.h>, 编译器直接提供这些类型.
+// size_t/ptrdiff_t/intptr_t/uintptr_t: 这些名字**不是**编译器内置的类型（🟢 D965）—— 由 <stddef.h> 带进来。
+#include <stddef.h>
+#include <stdint.h>
 
 size_t get_size(void) {
     return sizeof(int);

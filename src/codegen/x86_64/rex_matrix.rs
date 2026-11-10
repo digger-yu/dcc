@@ -844,3 +844,158 @@ fn global_load_store_matrix() {
         }
     }
 }
+
+/// `D795`：TLS（local-exec）那一族的位序 + 落点穷举。
+///
+/// 本站修的红线**跑值照不出来**：旧形 `mov sym(%rip)` + `R_X86_64_PC32` 对着 TLS 符号
+/// 解到 `.tbss` 节址，那块与 `.dynamic` 重叠，写进去当时不炸、值也「对」，炸的是后面
+/// 的跳转（实测 `segfault at 6 ip 6`）。所以这里的判据只有三件：
+/// ① 指令是 `%fs` 相对（首字节 0x64，且 gcc 同形）；
+/// ② 重定位落在**这一形真正带偏移的那一字段**（读/写 = disp32，取址第二笔 = imm32），
+///    落点错一格就把后一条指令的字节当成 TLS 偏移；
+/// ③ 对象内的位移走重定位的 addend，不走字段占位值（占位值会被链接器整格覆写）。
+/// 寄存器字段沿用本文件的规矩：错一格就由 `check` 的「意图名缺席」判红。
+#[test]
+fn tls_local_exec_matrix() {
+    let tls_var = |sz: usize, ty: Type| GlobalVar {
+        offset: 0,
+        size: sz,
+        ty,
+        init: None,
+        section: 6,
+        is_tls: true,
+        in_data_section: false,
+    };
+    let lines_of = |code: &[u8]| -> Vec<String> {
+        decode(code).lines().map(|l| l.trim().to_string()).collect()
+    };
+
+    // 取址那一族：两笔 = `movq %fs:0, %reg` + `addq $<sym@tpoff>, %reg`。
+    for r in 0..16u8 {
+        let mut c = cg();
+        c.relocatable = true;
+        c.globals_raw.insert("t".to_string(), tls_var(8, Type::Long));
+        c.emit_tls_addr(r, "t");
+        let ls = lines_of(&c.code);
+        assert!(ls.len() >= 2, "r{r}: 取址该是两笔，实际 {ls:?}（字节 {:?}）", c.code);
+        assert!(
+            ls[0].contains("%fs:") && ls[0].contains(name(r, 64)),
+            "r{r}: 第一笔应是 `mov %fs:0x0,{}`，实际 `{}`",
+            name(r, 64),
+            ls[0]
+        );
+        assert!(
+            ls[1].contains(name(r, 64)),
+            "r{r}: 第二笔（imm 加）应把偏移并进 `{}`，实际 `{}`（字段被搬错）",
+            name(r, 64),
+            ls[1]
+        );
+        // imm32 落点：第一笔 9 字节（64|REX|8B|modrm|25|disp32），第二笔 REX|81|modrm|imm32
+        assert_eq!(c.pending_tls_rels.len(), 1, "r{r}: 取址该登记一枚重定位");
+        assert_eq!(c.pending_tls_rels[0].0, 12, "r{r}: 重定位没落在 imm32 字段上");
+        assert_eq!(c.pending_tls_rels[0].1, "t");
+        assert_eq!(c.pending_tls_rels[0].2, 0);
+    }
+
+    // 直读那一族：宽度/符号与 RIP 形同表，操作数换形。
+    let loads = [
+        (1usize, Type::Char, 32usize),
+        (1, Type::SChar, 32),
+        (2, Type::UShort, 32),
+        (2, Type::Short, 32),
+        (4, Type::UInt, 32),
+        (4, Type::Int, 64),
+        (8, Type::ULong, 64),
+    ];
+    for (sz, ty, bits) in loads {
+        for r in 0..16u8 {
+            let mut c = cg();
+            c.relocatable = true;
+            c.globals_raw.insert("t".to_string(), tls_var(sz, ty.clone()));
+            c.emit_tls_load(r, "t", sz, matches!(ty, Type::Char | Type::Short | Type::Int), 0);
+            assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直读没发 `%fs` 前缀");
+            let line = &lines_of(&c.code)[0];
+            assert!(
+                line.contains("%fs:") && line.contains(name(r, bits)),
+                "sz={sz} r{r}: 直读期望读回 {}，实际 `{}`（字节 {:?}）",
+                name(r, bits),
+                line,
+                c.code
+            );
+            assert_eq!(c.pending_tls_rels.len(), 1, "sz={sz} r{r}: 少登记重定位");
+            assert_eq!(
+                c.pending_tls_rels[0].0,
+                c.code.len() as u64 - 4,
+                "sz={sz} r{r}: 重定位没落在 disp32 字段上"
+            );
+        }
+    }
+
+    // 直写那一族：值寄存器在 ModRM.reg ⇒ REX.R；偏移走 addend 而非占位 disp。
+    for (sz, ty) in [
+        (1usize, Type::UChar),
+        (2, Type::UShort),
+        (4, Type::UInt),
+        (8, Type::ULong),
+    ] {
+        for r in 0..16u8 {
+            let mut c = cg();
+            c.relocatable = true;
+            c.globals_raw.insert("t".to_string(), tls_var(sz, ty.clone()));
+            c.emit_tls_store(r, "t", sz, 16);
+            assert_eq!(c.code[0], 0x64, "sz={sz} r{r}: 直写没发 `%fs` 前缀");
+            let line = &lines_of(&c.code)[0];
+            assert!(
+                line.contains(name(r, sz * 8)),
+                "sz={sz} r{r}: 直写期望值寄存器 {}，实际 `{}`",
+                name(r, sz * 8),
+                line
+            );
+            // 16 字节的偏移：disp32 占位写 16（链接器会整格覆写），addend 必须也是 16。
+            assert_eq!(c.code[c.code.len() - 4..], [16, 0, 0, 0], "sz={sz} r{r}: 占位 disp 未填");
+            assert_eq!(c.pending_tls_rels[0].2, 16, "sz={sz} r{r}: 偏移没进 addend");
+            assert_eq!(c.pending_tls_rels[0].0, c.code.len() as u64 - 4);
+        }
+    }
+
+    // 浮点那一族：SIMD 与 x87 两条通道都要换形，且落点同样是 disp32。
+    for (ss, is_store) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut c = cg();
+        c.relocatable = true;
+        c.globals_raw.insert("td".to_string(), tls_var(if ss { 4 } else { 8 }, Type::Double.clone()));
+        c.emit_tls_simd_mov(is_store, ss, 3, "td", 0);
+        assert_eq!(c.code[0], 0x64, "simd {ss}/{is_store}: 没发 `%fs` 前缀");
+        assert_eq!(
+            c.code[1],
+            if ss { 0xF3 } else { 0xF2 },
+            "simd {ss}/{is_store}: mandatory prefix 丢了"
+        );
+        assert_eq!(c.pending_tls_rels[0].0, c.code.len() as u64 - 4);
+        assert_eq!(c.pending_tls_rels[0].1, "td");
+    }
+    for (op, ext) in [(0xD9u8, 0u8), (0xDD, 0), (0xDB, 5), (0xD9, 3), (0xDD, 3), (0xDB, 7)] {
+        let mut c = cg();
+        c.relocatable = true;
+        c.globals_raw.insert("tl".to_string(), tls_var(16, Type::LongDouble));
+        // 传进来的是 RIP 形那一格的 ModRM：/号一致，r/m 从 101 换成 100+SIB。
+        let modrm_rip = 0x05 | ((ext & 7) << 3);
+        c.emit_tls_x87(op, modrm_rip, "tl", 0);
+        assert_eq!(c.code[0], 0x64, "x87 {op:02X}/{ext}: 没发 `%fs` 前缀");
+        assert_eq!(c.code[1], op, "x87 {op:02X}/{ext}: 操作码被换了");
+        assert_eq!(
+            c.code[2],
+            0x04 | ((ext & 7) << 3),
+            "x87 {op:02X}/{ext}: /号没搬过去（ModRM 应保 /号、把 r/m 换成 SIB）"
+        );
+        assert_eq!(c.code[3], 0x25, "x87 {op:02X}/{ext}: SIB 丢了");
+        assert_eq!(c.pending_tls_rels[0].0, c.code.len() as u64 - 4);
+    }
+
+    // 非 relocatable（自联）那一侧**不许**走这三形：那是 `resolve()` 补模板偏移的另一本账。
+    let mut c = cg();
+    c.relocatable = false;
+    c.globals_raw.insert("t".to_string(), tls_var(8, Type::Long));
+    c.emit_global_addr(0, "t");
+    assert_eq!(c.pending_tls_rels.len(), 0, "自联那一侧不该登记 local-exec 重定位");
+    assert_eq!(c.pending_data_rels.len(), 1, "自联那一侧仍走 RIP 相对那一本账");
+}

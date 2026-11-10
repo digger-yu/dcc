@@ -370,6 +370,8 @@ fn build_ssa_type_map(func: &Function) -> HashMap<String, Type> {
 fn operand_is_unsigned(o: &Operand, ty_map: &HashMap<String, Type>) -> bool {
     match o {
         Operand::Int(v) => *v >= 0,
+        // 🔴 `D963`：带类型那一形不必再猜——它自己就带着「这一枚当年是什么类型」。
+        Operand::IntTy(_, ty) => is_unsigned_ty(ty),
         Operand::Var(v) => ty_map.get(&v.name()).is_some_and(is_unsigned_ty),
         _ => false,
     }
@@ -389,8 +391,8 @@ fn is_unsigned_ty(ty: &Type) -> bool {
 }
 
 fn const_pow2(o: &Operand) -> Option<u32> {
-    if let Operand::Int(v) = o {
-        if *v > 0 && (*v & (*v - 1)) == 0 {
+    if let Some(v) = int_operand_val(o) {
+        if v > 0 && (v & (v - 1)) == 0 {
             return Some(v.trailing_zeros());
         }
     }
@@ -447,7 +449,7 @@ fn find_induction_vars(func: &Function) -> HashSet<String> {
                             if let InstKind::Bin {
                                 op: BinOp::Add | BinOp::Sub,
                                 l: Operand::Var(lv),
-                                r: Operand::Int(_),
+                                r: Operand::Int(_) | Operand::IntTy(..),
                             } = &inst.kind
                             {
                                 if let Some(d) = &inst.dest {
@@ -1124,12 +1126,12 @@ fn gen_ubsan_guard(kind: &InstKind, dest: &SsaVar, span: &Span) -> Option<Inst> 
 
 /// 检查 Operand 是否为编译期已知的非零常量。
 fn is_const_nonzero(op: &Operand) -> bool {
-    matches!(op, Operand::Int(v) if *v != 0)
+    int_operand_val(op).map_or(false, |v| v != 0)
 }
 
 /// 检查移位操作数是否为编译期已知的有效移位量 (0 <= shift < 64)。
 fn is_const_valid_shift(op: &Operand) -> bool {
-    matches!(op, Operand::Int(v) if *v >= 0 && *v < 64)
+    int_operand_val(op).map_or(false, |v| v >= 0 && v < 64)
 }
 
 /// FNV-1a hash 用于将 check kind 名称映射到唯一整数 ID。
@@ -1287,7 +1289,7 @@ fn may_trap(kind: &InstKind) -> bool {
             op: BinOp::Div | BinOp::Mod,
             r,
             ..
-        } => !matches!(r, Operand::Int(v) if *v != 0),
+        } => !int_operand_val(r).map_or(false, |v| v != 0),
         _ => false,
     }
 }
@@ -1344,23 +1346,12 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
                                 // the correct positive value rather than a
                                 // sign-extended i128 negative.
                                 if let Some(d) = &inst.dest {
-                                    let bits = type_bits(&d.ty);
-                                    if let Some(bits) = bits {
-                                        if bits < 128 {
-                                            let mask = if bits == 64 {
-                                                u64::MAX as i128
-                                            } else {
-                                                (1i128 << bits) - 1
-                                            };
-                                            let a = a & mask;
-                                            let b = b & mask;
-                                            eval_binop(*op, a, b)
-                                        } else {
-                                            eval_binop(*op, a, b)
-                                        }
-                                    } else {
-                                        eval_binop(*op, a, b)
-                                    }
+                                    // 折叠前按**目标类型**规范化操作数：有符号必须符号扩展
+                                    // （`-1 / 2` 不许看成 `0xFFFFFFFF / 2`），无符号才零扩展。
+                                    // `mask_to_type` 是本管线里那一枚唯一的规范化分配。
+                                    let a = mask_to_type(a, &d.ty);
+                                    let b = mask_to_type(b, &d.ty);
+                                    eval_binop(*op, a, b)
                                 } else {
                                     eval_binop(*op, a, b)
                                 }
@@ -1432,7 +1423,7 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
         } = &b.term
         {
             let idx_val = match idx {
-                Operand::Int(v) => Some(*v),
+                Operand::Int(v) | Operand::IntTy(v, _) => Some(*v),
                 Operand::Var(sv) => consts.get(&sv.name()).copied(),
                 _ => None,
             };
@@ -1535,7 +1526,7 @@ fn non_propagatable_names(func: &Function) -> HashSet<String> {
 
 fn operand_int(o: &Operand, consts: &HashMap<String, i128>) -> Option<i128> {
     match o {
-        Operand::Int(v) => Some(*v),
+        Operand::Int(v) | Operand::IntTy(v, _) => Some(*v),
         Operand::Var(v) => consts.get(&v.name()).copied(),
         _ => None,
     }
@@ -1605,13 +1596,23 @@ fn replace_op_in_term(t: &mut Terminator, consts: &HashMap<String, i128>) {
 /// ABI 类却从 MEMORY 换成了 INTEGER：caller 不再预留 16 字节的溢出区，callee 侧的
 /// `va_arg(long double)` 全部读错位置（实测四个 va_arg 夹具同时红，退出码就是首个
 /// 读错位置的序号）。只在整数类之间做替换，类型类因此保持不变。
+/// 🔴 `D963`：整数常量操作数两形（无类型／带类型）的**唯一**一枚读者。
+/// 判据不在此：这里只回答「这枚操作数是常量吗、值多少」；类型由带着类型的那一臂自己交出去。
+fn int_operand_val(o: &Operand) -> Option<i128> {
+    match o {
+        Operand::Int(v) | Operand::IntTy(v, _) => Some(*v),
+        _ => None,
+    }
+}
+
 fn replace_op(o: &mut Operand, consts: &HashMap<String, i128>) {
     if let Operand::Var(v) = o {
         if type_bits(&v.ty).is_none() {
             return;
         }
         if let Some(c) = consts.get(&v.name()) {
-            *o = Operand::Int(*c);
+            // 🔴 `D963`：替的是**这一枚变量**，类型就得跟着走（`v.ty` 是它自己的 SSA 类型）。
+            *o = Operand::IntTy(*c, v.ty.clone());
         }
     }
 }
@@ -2374,9 +2375,9 @@ fn rpo_order(func: &Function) -> Vec<String> {
 fn operand_identity(o: &Operand) -> String {
     match o {
         Operand::Var(v) => v.name(),
-        Operand::Int(i) => format!("#i{i}"),
+        Operand::Int(i) | Operand::IntTy(i, _) => format!("#i{i}"),
         Operand::Float(f, ty) => format!("#f{:?}{}", f, type_tag_of(ty)),
-        Operand::Str(s) => format!("#s{}", s.len()),
+        Operand::Str(s, elem) => format!("#s{}:{}", s.len(), type_tag_of(elem)),
         Operand::SymAddr(n, _) => format!("#sym{n}"),
         Operand::FnAddr(n, _) => format!("#fn{n}"),
         Operand::Void => "#void".to_string(),
@@ -2551,6 +2552,20 @@ enum ValKey {
     Index(String, String, String),
 }
 
+/// 一个**值身份** = 表达式形状 + 结果的表示。
+///
+/// 为什么结果类型是键的一部分而不是指令的一部分：这份 IR 里「拷贝并转换」不产生
+/// `Cast` 结点，转换记在 **dest 的类型**上 —— `short s = x;` 与 `int c = x;` 发射成
+/// 同一条 `Add(Var x, 0)`，只有结果类型 `Short` / `Int` 不同。只按形状归一就会把后者
+/// 的右式改写成前者的值，于是 70000 经 `short` 走一趟回来变成 4464（`Load`/`Cast`
+/// 那几支自带类型，正是同一件事在别处的表达；`Bin`/`Un`/`Select` 此前漏了这一轴）。
+/// AST 层的同一条教训写在 `ast_gvn::gvn_key_string` 的注释里。
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ValueNumber {
+    shape: ValKey,
+    res: String,
+}
+
 /// 全局值编号 (GVN)：在 SSA IR 上把「形状完全相同的计算」归一到同一个值。
 ///
 /// 与 AST 层的 `ast_gvn` 不同, 这里能安全地跳块复用, 因为 SSA 名**不可变**:
@@ -2580,7 +2595,7 @@ pub fn gvn(func: &mut Function) -> bool {
         }
         let order = rpo_order(func);
         let preds = preds_from_terminators(func);
-        let mut out_table: HashMap<String, HashMap<ValKey, String>> = HashMap::new();
+        let mut out_table: HashMap<String, HashMap<ValueNumber, String>> = HashMap::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
         let mut dead: HashMap<String, HashSet<String>> = HashMap::new(); // bb -> 冗余指令 dest 名
         let mut phi_dead: HashMap<String, HashSet<String>> = HashMap::new();
@@ -2591,7 +2606,7 @@ pub fn gvn(func: &mut Function) -> bool {
 
         for bb_name in &order {
             // 1. in = 各前驱 out 的交集 (交集要求「同形状且同一值名」); 无前驱 ⇒ 空表。
-            let mut cur: HashMap<ValKey, String> = HashMap::new();
+            let mut cur: HashMap<ValueNumber, String> = HashMap::new();
             let my_preds: Vec<String> = preds.get(bb_name).cloned().unwrap_or_default();
             if let Some((first_pred, rest)) = my_preds.split_first() {
                 if let Some(t) = out_table.get(first_pred) {
@@ -2608,7 +2623,7 @@ pub fn gvn(func: &mut Function) -> bool {
 
             // 2. 本块内的表与逐指令编号。`local` 只在本块内复用, 并且遇任何
             //    写/调用/汇编即作废 (内存读与浮点运算共用这条保守规则)。
-            let mut local: HashMap<ValKey, String> = HashMap::new();
+            let mut local: HashMap<ValueNumber, String> = HashMap::new();
             let Some(bbm) = func.blocks.get_mut(bb_name) else {
                 continue;
             };
@@ -2623,16 +2638,25 @@ pub fn gvn(func: &mut Function) -> bool {
                 if dest.name().starts_with("__dcc_") {
                     continue;
                 }
-                let Some(key) = val_key(&bbm.insts[idx].kind, &defs) else {
+                let Some(shape) = val_key(&bbm.insts[idx].kind, &defs) else {
                     // 不纯/不可编号: 它本身是一次写或调用 ⇒ 本块内可用表作废
                     if inst_is_side_effecting(&bbm.insts[idx].kind) {
                         local.clear();
                     }
                     continue;
                 };
+                let key = ValueNumber {
+                    shape,
+                    res: type_tag_of(&dest.ty),
+                };
                 // 三类可用性不同, 必须区分:
                 //   * 内存读 (Load/Member/Index): 本 IR 没有 memory SSA, store 不进任何
                 //     名字链 ⇒ 只能在本块内、且中途无写时复用;
+                //   * **读静态对象**的纯运算 (操作数里有 `SymAddr`): 这份 IR 把「取一枚
+                //     全局的值」编码成 `Add(SymAddr(g), 0)`, 形状上是整型加法、实质是一次
+                //     内存读 ⇒ 与上一类同权。当成纯运算跳块复用就等于把 store 吃掉 (实测
+                //     `int g0 = g_int; g_int = 1234; int again = g_int;` 在 -O2 得
+                //     `again = 70000`);
                 //   * 浮点相关运算: 舍入模式可被 `fesetround` 在运行期改掉, 跳块或跨调用
                 //     复用会把旧模式下的结果发给新模式 (实测 `fenv_round.c`: DOWNWARD 与
                 //     UPWARD 下的两次 `1.0/3.0` 被归一, `down != up` 判定失效); FENV_ACCESS
@@ -2643,7 +2667,11 @@ pub fn gvn(func: &mut Function) -> bool {
                     continue;
                 }
                 let local_only = fp_sensitive
-                    || matches!(&key, ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..));
+                    || key_reads_static_data(&bbm.insts[idx].kind)
+                    || matches!(
+                        &key.shape,
+                        ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..)
+                    );
                 let table = if local_only { &mut local } else { &mut cur };
                 let hit = table.get(&key).cloned();
                 match hit {
@@ -2727,11 +2755,14 @@ pub fn gvn(func: &mut Function) -> bool {
                         continue;
                     }
                 }
-                let shape: Vec<(String, String)> = phi
+                // 同块 phi 归一的键同样带上结果表示：本 IR 的转换记在 dest 类型上，
+                // 入边名字相同而 dest 表示不同的两个 phi 不是同一个值（与 `ValueNumber` 同一条规则）。
+                let mut shape: Vec<(String, String)> = phi
                     .incoming
                     .iter()
                     .map(|(v, p)| (v.name(), p.clone()))
                     .collect();
+                shape.push((type_tag_of(&phi.dest.ty), String::new()));
                 if let Some(prev) = seen_phi.get(&shape) {
                     if register_rename(&mut renames, &var_table, &phi.dest, prev) {
                         phi_dead
@@ -2819,6 +2850,26 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
         }
     }
     m
+}
+
+/// 这条被编号的运算是不是「读一枚静态对象」披着的纯形状。
+///
+/// 本 IR 把取全局的值编码成 `Add(SymAddr(g), 0)` 一类的纯运算, 而不是 `Load` ——
+/// 于是 `val_key` 把它归进「SSA 名不可变, 可跳块复用」那一类。可它每次求值都要
+/// **访问内存**, 与 `Load` 同权: 跳块复用会跨过中间对同一对象的写 (静默错值)。
+/// 拿「地址」的形态 (`SymAddr` 作指针值本身) 一并算进来, 方向是保守的: 少一次归一,
+/// 不是错值。
+fn key_reads_static_data(k: &InstKind) -> bool {
+    let hit = |o: &Operand| matches!(o, Operand::SymAddr(..));
+    match k {
+        InstKind::Bin { l, r, .. } => hit(l) || hit(r),
+        InstKind::Un { e, .. } => hit(e),
+        InstKind::Cast { e, .. } => hit(e),
+        InstKind::Select {
+            cond, then_, else_, ..
+        } => hit(cond) || hit(then_) || hit(else_),
+        _ => false,
+    }
 }
 
 /// 纯运算的表达式形状; `None` = 不参与值编号 (有副作用、读内存但带 volatile、
@@ -3232,7 +3283,7 @@ pub fn jump_threading(func: &mut Function) -> bool {
             };
             let taken = match &bb.term {
                 Terminator::Branch {
-                    cond: Operand::Int(v),
+                    cond: Operand::Int(v) | Operand::IntTy(v, _),
                     t,
                     f,
                 } => Some(if *v != 0 { t.clone() } else { f.clone() }),
@@ -4348,9 +4399,65 @@ mod tests {
         assert_eq!(before, after, "中间隔着一次写 ⇒ 两个读不得归一");
     }
 
+    /// D346：本 IR 把「取一枚全局的值」编码成 `Add(SymAddr(g), 0)` —— 形状是纯整型运算,
+    /// 实质是一次内存读。当成纯运算编号就会跨过对同一对象的写: 实测 -O2 下
+    /// `int g0 = g_int; g_int = 1234; int again = g_int;` 得 `again = 70000`（gcc 1234）。
     #[test]
-    fn gvn_respects_fenv_access_for_float_expressions() {
-        let mk = || {
+    fn gvn_does_not_reuse_static_object_read_across_a_store() {
+        let span = span();
+        let mut f = Function::new("g".into(), Type::Int, span.clone());
+        let g0 = sv("g0", 1, Type::Int);
+        let again = sv("again", 1, Type::Int);
+        let naddr = sv("_tnaddr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let read = |dest: SsaVar| Inst {
+            dest: Some(dest),
+            kind: InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::SymAddr("g_int".into(), Type::Int),
+                r: Operand::Int(0),
+            },
+            span: span.clone(),
+        };
+        let bb = f.blocks.get_mut("entry").unwrap();
+        bb.insts = vec![
+            read(g0),
+            Inst {
+                dest: Some(naddr.clone()),
+                kind: InstKind::AddrOf {
+                    base: "g_int".into(),
+                },
+                span: span.clone(),
+            },
+            Inst {
+                dest: None,
+                kind: InstKind::Store {
+                    e: Operand::Var(naddr),
+                    src: Operand::Int(1234),
+                    is_volatile: false,
+                },
+                span: span.clone(),
+            },
+            read(again.clone()),
+        ];
+        bb.term = Terminator::Ret {
+            val: Some(Operand::Var(again)),
+        };
+        gvn(&mut f);
+        let last = &f.blocks.get("entry").unwrap().insts[3].kind;
+        match last {
+            InstKind::Bin { l, r, .. } => {
+                assert!(
+                    matches!(l, Operand::SymAddr(n, _) if n == "g_int"),
+                    "写之后的第二次读被归一成了上一次的拷贝: {last:?}"
+                );
+                assert!(matches!(r, Operand::Int(0)));
+            },
+            other => panic!("第二次读整条被改写: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gvn_respects_fenv_access_for_float_expressions() {        let mk = || {
             let span = span();
             let mut f = Function::new("g".into(), Type::Double, span.clone());
             let x = sv("x", 0, Type::Double);
@@ -5039,7 +5146,8 @@ mod tests {
                 );
                 let it = int_arg.expect("应有对 h 的调用");
                 assert!(
-                    matches!(&it, Operand::Int(10)),
+                    // 🔴 `D963`：常量传播照旧，只是替出来的那一枚现在带类型（值仍是 10 ⇒ 判据不弱）。
+                    matches!(&it, Operand::Int(10) | Operand::IntTy(10, Type::Int)),
                     "整数常量传播必须仍然工作（否则本判据只是在关掉 SCCP）：{it:?}"
                 );
                 return;
@@ -5047,4 +5155,210 @@ mod tests {
         }
         panic!("找不到函数 f");
     }
+
+    /// 🔴 `D960` 正面本：SCCP 折叠**前**对操作数的规范化必须按目标类型 —— 有符号⇒符号扩展、
+    /// 无符号⇒零扩展。从前那一圈只会 `& mask`（零扩展）⇒ 负数有符号常量变成其无符号表示，
+    /// `/ % >>` 全按无符号算（实测 `int c=-1; c/2` 折成 `2147483647`、`c%2` 折成 `1`、
+    /// `c>>2` 折成 `1073741822` = 静默错值，只在 `-O2` 那一档现）。四臂一枚都不许空：
+    /// 有符号除、有符号余、有符号右移各归位，**外加**无符号那一臂仍按零扩展算（不许把尺子反过来）。
+    #[test]
+    fn d960_sccp_folds_operands_by_the_target_type_signedness() {
+        fn fold(op: BinOp, l: i128, r: i128, ty: Type) -> Option<i128> {
+            let mut f = Function::new("m".into(), ty.clone(), span());
+            let t1 = SsaVar {
+                base: "_t1".into(),
+                version: 0,
+                ty: ty.clone(),
+                span: span(),
+            };
+            {
+                let bb = f.blocks.get_mut("entry").expect("entry 应在");
+                bb.insts.push(Inst {
+                    dest: Some(t1.clone()),
+                    kind: InstKind::Bin {
+                        op,
+                        l: Operand::Int(l),
+                        r: Operand::Int(r),
+                    },
+                    span: span(),
+                });
+                bb.term = crate::ssa::Terminator::Ret {
+                    val: Some(Operand::Var(t1)),
+                };
+            }
+            super::sparse_conditional_constant_propagation(&mut f);
+            match &f.blocks.get("entry").unwrap().term {
+                crate::ssa::Terminator::Ret {
+                    val: Some(Operand::Int(v)),
+                } => Some(*v),
+                // 🔴 `D963`：代入如今带着变量自己的类型 ⇒ 折叠结果仍是同一枚**值**，只是形状换成 `IntTy`。
+                crate::ssa::Terminator::Ret {
+                    val: Some(Operand::IntTy(v, _)),
+                } => Some(*v),
+                other => panic!("折叠后 Ret 应是常量枚：{other:?}"),
+            }
+        }
+        // 有符号那一面（C99 6.5.5：`/` 向零取整、`%` 随被除数符号、`>>` 算术右移）
+        assert_eq!(fold(BinOp::Div, -1, 2, Type::Int), Some(0), "`-1 / 2` 必须是 0");
+        assert_eq!(fold(BinOp::Div, -7, 2, Type::Int), Some(-3), "`-7 / 2` 必须是 -3");
+        assert_eq!(fold(BinOp::Mod, -7, 2, Type::Int), Some(-1), "`-7 % 2` 必须是 -1");
+        assert_eq!(fold(BinOp::Shr, -8, 2, Type::Int), Some(-2), "`-8 >> 2` 必须是 -2");
+        assert_eq!(
+            fold(BinOp::Div, -1, 2, Type::SChar),
+            Some(0),
+            "`signed char` 也得按带符号算（🟢 `D904` 之后 `Type::Char` 是另一枚）"
+        );
+        assert_eq!(
+            fold(BinOp::Div, -1, 2, Type::Char),
+            Some(0),
+            "纯 `char` 在 x86-64 是带符号的 ⇒ 不许折成 `127`"
+        );
+        // 无符号那一臂不许被反过来：按位宽零扩展后运算
+        assert_eq!(
+            fold(BinOp::Div, -1, 2, Type::UInt),
+            Some(2147483647),
+            "`unsigned` 的 `0xFFFFFFFF / 2` 仍是 2147483647"
+        );
+        assert_eq!(
+            fold(BinOp::Mod, -1, 2, Type::UChar),
+            Some(1),
+            "`unsigned char` 的 `0xFF % 2` 仍是 1"
+        );
+    }
+
+    /// 🔴 `D960` 形状本：折叠那一圈里「按位宽零扩展」那两枚手写 `& mask` 不许留下（别处也不许有第二份），
+    /// 规范化必须走 `mask_to_type` 那一枚唯一分配：操作数两枚 + 入表值一枚。
+    #[test]
+    fn d960_the_fold_normalizes_operands_through_one_helper_only() {
+        let code = include_str!("passes.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let code_only: String = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (needle, want) in [
+            ("let a = a & mask;", 0),
+            ("let b = b & mask;", 0),
+            ("let a = mask_to_type(a, &d.ty);", 1),
+            ("let b = mask_to_type(b, &d.ty);", 1),
+            ("let cv = mask_to_type(cv, &d.ty);", 1),
+        ] {
+            assert_eq!(
+                code_only.matches(needle).count(),
+                want,
+                "形状变了：{needle:?} 期望 {want} 处"
+            );
+        }
+    }
+
+
+    /// 🔴 `D963` 正面本：常量传播替掉一枚变量时**必须带走那一枚变量的 SSA 类型**。
+    /// 现量（`DCC_SSA_IR_DUMP=1`，`-std=gnu23 -O2`）：`unsigned long u = (unsigned long)(char)-1; u > 1000UL`
+    /// ⇒ `_tbin_3 = Bin { op: Gt, l: IntTy(18446744073709551615, ULong), r: Int(1000) }`。
+    /// 修前那一枚 `l` 是无类型的 `Int(18446744073709551615)` ⇒ 重建端只能按量级猜类型（永远带符号）⇒
+    /// `infer_binop_type` 推成带符号 ⇒ 后端出 `setg`（值物化成 `-1`）⇒ `-O2` 静默错值（宿主 1／本站 0，
+    /// 尺面 `forms_zb.tsv` 的 `ZB1`）。字面量那一臂（`r`）**不归本枚** ⇒ 逐枚钉它仍是无类型那形。
+    #[test]
+    fn d963_the_substituted_constant_keeps_the_type_of_the_variable_it_came_from() {
+        let f = d963_sccp("int main(void){ unsigned long u = (unsigned long)(char)-1; return u > 1000UL ? 1 : 0; }");
+        let mut hit = None;
+        for b in f.blocks.values() {
+            for i in &b.insts {
+                if let InstKind::Bin { op: BinOp::Gt, l, r } = &i.kind {
+                    hit = Some((l.clone(), r.clone()));
+                }
+            }
+        }
+        let (l, r) = hit.expect("应留下那一枚 Gt");
+        assert!(
+            matches!(&l, Operand::IntTy(v, Type::ULong) if *v == 18446744073709551615i128),
+            "被替掉的 `u` 必须带着它自己的 `unsigned long`：{l:?}"
+        );
+        assert!(matches!(&r, Operand::Int(1000)), "`1000UL` 那一枚仍走无类型那臂（量级规则 = 🟢 `D960`）：{r:?}");
+    }
+
+    /// 🔴 `D963` 反面本：新那一形**只碰整数类**——指针与 `long double` 那一圈一枚都不许被换成整数常量
+    /// （`replace_op` 的 `type_bits(...) == None` 那一枚早退不动 ⇒ 现量：`void *p; p == 0` 的 `l` 仍是
+    /// `Var{ty: Ptr(..)}`；`(long double)50` 的实参仍是 `Var{ty: LongDouble}`）。
+    #[test]
+    fn d963_the_substitution_does_not_widen_past_integer_types() {
+        let f = d963_sccp("int f(void){ void *p; return p == 0 ? 1 : 0; }");
+        let mut eq = None;
+        for b in f.blocks.values() {
+            for i in &b.insts {
+                if let InstKind::Bin { op: BinOp::EqEq, l, .. } = &i.kind {
+                    eq = Some(l.clone());
+                }
+            }
+        }
+        let l = eq.expect("应留下那一枚 EqEq");
+        assert!(
+            matches!(&l, Operand::Var(v) if matches!(&v.ty, Type::Ptr(_))),
+            "指针那一枚不许被代入换成整数常量：{l:?}"
+        );
+        let g = d963_sccp("int g(long double); int h(int); int f(void){ long double d = (long double)50; int n = 7 + 3; return g(d) + h(n); }");
+        let mut ld = None;
+        for b in g.blocks.values() {
+            for i in &b.insts {
+                if let InstKind::Call { callee, args, .. } = &i.kind {
+                    if let Operand::SymAddr(n, _) = callee {
+                        if n == "g" {
+                            ld = args.first().cloned();
+                        }
+                    }
+                }
+            }
+        }
+        let ld = ld.expect("应有对 g 的调用");
+        assert!(
+            matches!(&ld, Operand::Var(v) if matches!(v.ty, Type::LongDouble)) || matches!(&ld, Operand::Float(..)),
+            "`long double` 实参不得被换成整数常量：{ld:?}"
+        );
+    }
+
+    /// 🔴 `D963` 形状本：带类型那一形**只有一座生产位**（`replace_op`），读者全走同一枚 `int_operand_val`，
+    /// 汇印文本两形逐字节同（`#i{值}` ⇒ 别站钉着的 IR 印本一枚都不许被本站动到），量级规则仍只一座。
+    #[test]
+    fn d963_the_typed_constant_has_one_producer_and_the_readers_are_enumerated() {
+        let code_only: String = include_str!("passes.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(code_only.matches("*o = Operand::IntTy(*c, v.ty.clone());").count(), 1,
+                   "生产位只许 `replace_op` 那一处");
+        assert_eq!(code_only.matches("fn int_operand_val(").count(), 1, "整数常量两形的读者只许一座");
+        assert_eq!(code_only.matches("Operand::IntTy(").count(), 8,
+                   "带类型那形的出现次数变了 ⇒ 逐枚点名重核（不留没量到的读者）");
+        // 分裂拼接：这一枚针自己就带着被寻的那串字面，写成一句会自我命中（🟢 `D966` 那轮的课）
+        let dump_needle = ["Operand::Int(i) | Operand::IntTy(i, _) => format!(", "\"#i{i}", "\")"].concat();
+        assert!(code_only.contains(dump_needle.as_str()),
+                "IR 汇印必须两形同文本（别站的印本靠这一枚）");
+        let ir = include_str!("ir.rs");
+        assert_eq!(ir.matches("IntTy(i128, Type),").count(), 1, "变体声明只许一处（`src/ssa/ir.rs`）");
+    }
+
+    /// 🔴 `D963` 的尺架：解析 + 降级 + SSA + SCCP，交回那张 SSA 图（上面三本共用）。
+    fn d963_sccp(src: &str) -> Function {
+        let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+        let (m, _w) = crate::ir::lower(prog).unwrap();
+        for decl in m.source().decls.iter() {
+            if let Decl::Func(fh) = decl {
+                if fh.body.is_none() {
+                    continue; // 只挑**有体**的那一枚（原型声明也在 decls 里）
+                }
+                let mut ssa = crate::ssa::build_from_func(fh).expect("应能 SSA 化");
+                sparse_conditional_constant_propagation(&mut ssa);
+                return ssa;
+            }
+        }
+        panic!("找不到函数");
+    }
+
 }
