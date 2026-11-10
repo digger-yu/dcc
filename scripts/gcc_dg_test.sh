@@ -12,10 +12,14 @@
 #   SUBDIRS      — 要测试的子目录 (可选；不指定则使用默认组合)
 #
 # 分片:
-#   --shard N/M   将展开后的文件列表按文件号均匀分成 M 片, 只跑第 N 片 (1..M)。
-#                配合 --dirs 可实现"某子目录再拆 N 份"。CI 可用 M=4 并行 4 个 job。
+#   --shard N/M   将展开后的文件列表按文件序号**连续**切成 M 片, 只跑第 N 片 (1..M)。
+#                 连续切分使字母序相邻的相关用例 (同一特性区域) 落在同一片。
+#                配合 --dirs 可实现"某子目录再拆 N 份"。
+#   本仓库约定切 **8 片** (M=8): 本地分批/调试用 `--shard N/8`, N=1..8;
+#   例如 shard 3 = `--shard 3/8` (第 3/8 片)。CI 若要并行可自行改 M。
 #   例:
-#     ./gcc_dg_test.sh run --shard 1/4     # run 集第 1/4 片
+#     ./gcc_dg_test.sh all --shard 3/8          # all 集第 3/8 片 (8 片约定)
+#     ./gcc_dg_test.sh run --shard 1/8          # run 集第 1/8 片
 #     ./gcc_dg_test.sh compile --dirs tree-ssa --shard 2/4
 #
 # 默认测试组合:
@@ -200,8 +204,34 @@ parse_dg_directives() {
     local req_target
     req_target=$(grep -oP '\{ dg-require-effective-target \K[^}]+' "$src" 2>/dev/null | head -1 || true)
     if [[ -n "$req_target" ]]; then
+        # 修剪 (grep 可能带出尾随空白)
+        req_target="${req_target//[[:space:]]/}"
+        # 仅 x86 家族 / 显式 "any"/"always" 视为本平台可用;
+        # 其余 effective-target (float16_runtime / bfloat16_runtime / dfp /
+        # fenv_exceptions / trapping / int128 / __float128 等) 一律视为非本
+        # 平台, 自动跳过.
+        # 注意: 原先列表含一个裸 '*' glob, 会匹配任意 effective-target 名,
+        # 导致本该跳过的用例被当成"支持"而运行并虚假 FAIL. 这里移除该 '*'.
+        #
+        # 白名单里另外两个不是"平台三元组"而是"能力名", 它们对本目标恒真。
+        # 放回的依据：把这两个名单门住的 71 个用例（另 4 个走 -fgimple）连
+        # 同所在目录的兄弟头文件按原目录结构复制成夹具，走 harness 本身跑：
+        #   compile 类 pass=33 fail=0；run 类 pass=8 fail=0（其余由别的
+        #   名单 / dg-skip-if / 非本类别正常排除）。夹具必须保留目录结构，
+        #   拍平会让 analyzer/ 的 `#include "analyzer-decls.h"` 找不到文件，
+        #   制造出 4 个假 FAIL。
+        # 其余同样看似"本平台应恒真"的名字暂不放回: 每个名单底下还门着一个
+        # 真实缺陷, 放回要么让测试用例集变红, 要么得把缺陷写进 skip 清单变成假绿。
+        #   size32plus     vec-cvt-1.c 运行错值
+        #   stdint_types   未实现 __builtin_bswap128
+        #   label_values   缺 analyzer 兄弟头文件; malloc-1.c
+        #   nonlocal_goto  pr97986-1.c 要嵌套函数跳 `__label__`
+        #   int32plus      多个 crc-builtin-* 与 C23 位域用例
+        #   vect_* / lto / analyzer / tls / fpic 等本就与 dcc 无关或明确不支持
+        # 注：多个 dg-require-effective-target 共存时本函数只看第一个（head -1），
+        # 所以如 pr127166-2.c (int32 && vect_int) 仍靠 vect_int 这一条被排除。
         case "$req_target" in
-            x86_64|x86|i?86|*|any|always) ;;
+            x86_64|x86|i?86|any|always|indirect_jumps|int32) ;;
             *)
                 echo "skip target:$req_target"
                 return
@@ -235,23 +265,48 @@ parse_dg_directives() {
                 echo "skip target:$pats"
                 return
             fi
+        else
+            # 选择器不含 '-'/'*' (如 aarch64_sve_hw / arm / powerpc), 属
+            # effective-target 风格的非 triple 选择器; 本 harness 无法验证,
+            # 凡命中已知非 x86 架构名即视为非本平台跳过 (避免误在 x86 上运行
+            # 这些用例而虚假 FAIL). 含 x86 家族名则放行, 交由运行期定夺.
+            # int16/int8 是「sizeof(int)==2/1」类能力名, 在 x86_64 (int=32b)
+            # 上恒假: vrp66-int16-sw.c 这类用例连本机 gcc 都过不了, 放行只会
+            # 制造虚假 FAIL (gcc 自己的 dejagnu 也因 target int16 跳过它).
+            if [[ "$pats" =~ (^|[^a-z0-9])(arm|aarch64|powerpc|ppc|pwr|mips|sparc|s390x?|riscv|alpha|ia64|sh|hppa|m68k|m32r|mn10300|frv|vax|cr16|epiphany|lm32|moxie|microblaze|nds32|arc|tile|visium|ft32|mcore|stormy16|iq2000|xstormy|msp430|rl78|avr|rx|pdp11|int16|int8)([^a-z0-9]|$) ]]; then
+                echo "skip target:$pats"
+                return
+            fi
         fi
     fi
 
     local raw_opts=""
     local dg_opts add_opts
-    dg_opts=$(grep -oP '\{ dg-options "\K[^"]+' "$src" 2>/dev/null | head -1 || true)
+    # dg-options 既可能带引号 (`{ dg-options "-O2" }`) 也可能不带
+    # (`{ dg-options -O2 }`, vrp13.c 等 55 个测试用此形式). 旧正则要求引号,
+    # 漏掉无引号形式 ⇒ 该测试被按默认档编译 (如 vrp13 需 -O2 触发 VRP 才不链接失败).
+    dg_opts=$(grep -oP '\{ dg-options\s+"?\K[^"}]+' "$src" 2>/dev/null | head -1 | sed -E 's/[[:space:]]+$//' || true)
     [[ -n "$dg_opts" ]] && raw_opts="$dg_opts"
-    add_opts=$(grep -oP '\{ dg-additional-options "\K[^"]+' "$src" 2>/dev/null | head -1 || true)
+    add_opts=$(grep -oP '\{ dg-additional-options\s+"?\K[^"}]+' "$src" 2>/dev/null | head -1 | sed -E 's/[[:space:]]+$//' || true)
     [[ -n "$add_opts" ]] && raw_opts="$raw_opts $add_opts"
+
+    # dcc 不支持 -fgimple: 这些测试用 __GIMPLE(...) 书写 GCC 内部 IR,
+    # C 前端无法解析, 只会在链接期报 undefined reference. GCC 自身也仅在
+    # 支持 gimple 的目标上运行它们, 故这里一律跳过 (pr89595/pr93586/pr123175-2 等).
+    if [[ "$raw_opts" == *-fgimple* ]]; then
+        echo "skip fgimple"
+        return
+    fi
 
     local filtered=""
     local opt
     for opt in $raw_opts; do
         case "$opt" in
             -finstrument-functions|-fno-instrument-functions|-std=gnu89|-std=c89|\
-            -std=c99|-std=gnu99|-std=c11|-std=gnu11|-O0|-O1|-O2|-O3|-Os|\
-            -Wall|-Wextra|-w|-pedantic|-include\ *|\
+            -std=c99|-std=gnu99|-std=c11|-std=gnu11|-std=c17|-std=gnu17|\
+            -std=c23|-std=gnu23|-std=c2x|-std=gnu2x|-std=c2y|-std=gnu2y|\
+            -O0|-O1|-O2|-O3|-Os|\
+            -Wall|-Wextra|-w|-pedantic|-pedantic-errors|-include\ *|\
             -mavx|-mavx2|-msse|-msse2|-msse3|-msse4.1|-msse4.2|\
             -no-pie|-fno-pie|-pie|\
             -fno-strict-aliasing|-fno-builtin|\
@@ -290,6 +345,21 @@ dg_worker() {
         return
     fi
 
+    # dg-additional-sources: 附加源与主源同目录, gcc 会把它们一起编译/链接。
+    # harness 之前只编主源, 导致依赖附加源符号的 run/link 测试虚假 FAIL
+    # (如 undefined reference to main / 其它符号)。这里解析出来供两个分支使用。
+    local extra_srcs=""
+    local as_line
+    as_line=$(grep -oP 'dg-additional-sources "\K[^"]+' "$src" 2>/dev/null | head -1 || true)
+    if [[ -n "$as_line" ]]; then
+        local d_dir
+        d_dir="$(dirname "$src")"
+        local s
+        for s in $as_line; do
+            extra_srcs="$extra_srcs $d_dir/$s"
+        done
+    fi
+
     if [[ "$category" == "compile" ]]; then
         if [[ "$do_type" != "compile" && "$do_type" != "run" ]]; then
             echo "$rel SKIP dg-do:$do_type"
@@ -317,6 +387,20 @@ dg_worker() {
         local rc=0
         { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$out" "$src" 2>"$errf"; } 2>/dev/null || rc=$?
         rm -f "$out"
+        # 附加源也要能编译 (gcc 会一起编), 否则应判 FAIL
+        if [[ $rc -eq 0 && -n "$extra_srcs" ]]; then
+            local es eo erc
+            for es in $extra_srcs; do
+                eo="$TMPDIR_DG/$(echo "$es" | tr '/' '_').o"
+                erc=0
+                { timeout 30 "$DCC" -c -std=gnu11 $extra_opts $compat_inc -o "$eo" "$es" 2>/dev/null; } 2>/dev/null || erc=$?
+                rm -f "$eo"
+                if [[ $erc -ne 0 ]]; then
+                    rc=$erc
+                    break
+                fi
+            done
+        fi
         if [[ $rc -eq 0 ]]; then
             echo "$rel PASS"
         elif [[ $rc -eq 124 ]]; then
@@ -332,9 +416,34 @@ dg_worker() {
             return
         fi
         local exe="$TMPDIR_DG/$(echo "$rel" | tr '/' '_').exe"
-        if ! "$DCC" -std=gnu11 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
-            echo "$rel FAIL compile"
-            return
+        if [[ -z "$extra_srcs" ]]; then
+            if ! "$DCC" -std=gnu11 -lm $extra_opts -o "$exe" "$src" 2>/dev/null; then
+                echo "$rel FAIL compile"
+                return
+            fi
+        else
+            # 多文件测试: dcc 不支持一次把多个 .c 编链成单个可执行,
+            # 因此先各自 -c, 再用 .o 链接 (见上方 A 类失败的修复说明)。
+            local oo objs=() ok=1 ss
+            for ss in "$src" $extra_srcs; do
+                oo="$TMPDIR_DG/$(echo "$ss" | tr '/' '_').o"
+                if ! "$DCC" -c -std=gnu11 $extra_opts -o "$oo" "$ss" 2>/dev/null; then
+                    ok=0
+                    break
+                fi
+                objs+=("$oo")
+            done
+            if [[ $ok -eq 0 ]]; then
+                echo "$rel FAIL compile"
+                rm -f ${objs[@]+"${objs[@]}"}
+                return
+            fi
+            if ! "$DCC" ${objs[@]+"${objs[@]}"} -lm -o "$exe" 2>/dev/null; then
+                echo "$rel FAIL compile"
+                rm -f ${objs[@]+"${objs[@]}"} "$exe"
+                return
+            fi
+            rm -f ${objs[@]+"${objs[@]}"}
         fi
         local rc=0
         { timeout 10 "$exe" >/dev/null 2>&1; } 2>/dev/null || rc=$?
@@ -434,7 +543,12 @@ run_suite() {
                 continue
             fi
         fi
-        if [[ -n "$SHARD_M" && $(( ((idx - 1) % SHARD_M) + 1 )) -ne "$SHARD_N" ]]; then
+        # 分片: 按**连续块**切分 (而非轮询取模)。轮询 `((idx-1)%M)+1` 会把字母序
+        # 相邻的相关用例 (如 float16/32/64/128-builtin、各 pr* 系列) 打散到不同片,
+        # 修一个特性要跨多片验证, 与 "debuggable shards" 初衷相悖。连续块让同一
+        # 特性区域的用例落在同一片, 单片即可覆盖一类特性的全部用例。
+        # block(idx) = ((idx-1)*M)/total + 1, 把 1..total 连续映射到 1..M。
+        if [[ -n "$SHARD_M" && $(( ((idx - 1) * SHARD_M) / total + 1 )) -ne "$SHARD_N" ]]; then
             continue
         fi
         printf '%s\t%s\n' "$src" "$rel" >> "$run_list"

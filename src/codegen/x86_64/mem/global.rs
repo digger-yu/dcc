@@ -333,6 +333,17 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
     if is_float {
         match const_eval::eval_full(init, false).ok()? {
             const_eval::ConstValue::Float(f) => {
+                // binary128 目标: 16 字节 IEEE quad 位型（113 位尾数）。
+                // 必须与 long double 分开 —— `float_data_bytes` 的 size>=16
+                // 分支给出的是**真 80-bit x87** 编码, 那是 long double 的
+                // 对象表示, 与 binary128 的字节布局完全不同。
+                if matches!(ty, Type::Float128) {
+                    return Some(crate::codegen::x86_64::Codegen::float128_data_bytes(f, sz));
+                }
+                // 目标不是 binary128: 常量先转换到目标精度 —— binary128 的
+                // 16 字节位型写进 long double 槽（x87 80-bit）会被读成垃圾
+                // （`long double g = 1.0q;` 曾因此读回 0.0）。
+                let f = f.coerce_to(ty);
                 // 字节编码交给单一真源 `Codegen::float_data_bytes`。
                 // 旧写法在这里内联发“f64 位型 + 高 8 零”（注释还写着
                 // xmm0-double convention），而读侧在对象表示迁移后已统一
@@ -358,6 +369,14 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
                 // sz == 16 → long double (80-bit x87), 必须走 from_int 而非
                 // F64+zero-pad, 否则读侧 fld tbyte 会把 f64 位型当 80-bit
                 // 解析成 garbage long double (960215-1 / align-2 失败的根因).
+                if matches!(ty, Type::Float128) {
+                    // binary128 目标: 与 long double 同为 16 字节, 但对象表示
+                    // 不同, 只能靠**类型**区分（size 无法区分）。
+                    return Some(crate::codegen::x86_64::Codegen::float128_data_bytes(
+                        FloatConst::from_int(&Type::Float128, v),
+                        sz,
+                    ));
+                }
                 if sz == 32 {
                     // _Complex long double 实部源为整型：精确 RNE 转换 +
                     // LongDouble 精度零虚部。
@@ -387,13 +406,17 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
             _ => None,
         }
     } else {
-        const_eval::eval(init)
-            .ok()
+        const_eval::eval(init).ok().and_then(|value| {
+            // `_Bool` 静态初始化同样要归一化（C11 6.3.1.2p1）：直接取低字节
+            // 会把 `static _Bool g = 512;` 在 .data 里折成 0（§5.30，objdump 实测为 0）。
+            if matches!(ty, Type::Bool) {
+                return Some(vec![(value != 0) as u8]);
+            }
             // fold 出的字节数不足以覆盖对象 ⇒ 这不是「能静态表达的初始化」,
-            // 交回 None 由调用方按动态初始化处理。写回 `[..sz]` 的切片在对象比
-            // fold 结果宽时当场 panic (编译器对 gcc 收的源崩溃本身就是红线),
-            // 而补零又是「把标量的对象表示当复数对」的另一条错路 —— 都不接。
-            .and_then(|value| value.to_le_bytes().get(..sz).map(|b| b.to_vec()))
+            // 交回 None 由调用方按动态初始化处理；`[..sz]` 切片在对象比 fold
+            // 结果宽时会当场 panic，补零又是另一条错路 —— 都不接。
+            value.to_le_bytes().get(..sz).map(|b| b.to_vec())
+        })
     }
 }
 

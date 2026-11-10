@@ -952,6 +952,147 @@ fn int128_mul_div_mod_run_returns_zero() {
     assert_eq!(rc, 0, "int128_mul_div_mod should return 0, got {rc}");
 }
 
+/// §5.22：`__int128` 聚合成员的初始化式必须真的落盘（store 曾整块静默丢失）
+///
+/// `emit_store` 对 size 不在 {1,2,4,8} 的值不发任何指令，struct/union 字段分支
+/// 曾漏掉 `__int128` 那一臂 —— 成员只剩前面的零初始化。现场是内核
+/// `arch/x86/include/asm/cmpxchg_64.h` 的
+/// `union __u128_halves o = { .full = *(_oldp) }, n = { .full = (_new) };`：
+/// `mm/slub.c` 的 `__slab_update_freelist` 里 `o`/`n` 全是 0，`lock cmpxchg16b`
+/// 永远失败，boot 卡在失败返回路径的 `mfence` 上原地重试。
+///
+/// 四档逐挡与 gcc 对拍（错在 AST/SSA 共用的初始化发射上，每档都错）。
+#[test]
+fn int128_member_initializer_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "int128-member-init",
+        include_str!("../fixtures/c/int128_member_init.c"),
+        "`__int128` 成员/元素初始化式整块丢失或高半补齐错（失败码：1=union 指定初始化器、\
+         2=struct 成员、3=位置初始化器、4=常量、5=零扩展、6=符号扩展、7=数组、\
+         8=内核 try_cmpxchg 循环不收敛）",
+    );
+}
+
+/// §5.33: 数组成员表达式（`static_calls_table.capable`，类型
+/// `struct lsm_static_call[2]`）作指针字段的静态初始化式时，必须按 C11
+/// 6.3.2.1p3 退化成「符号 + 字段偏移」的地址常量：缺这一臂则既不发
+/// 重定位（指针恒 NULL），兜底又按数组长度填零，把元素 stride 撑大。
+/// 内核现场：`capability_hooks[]` 的 stride 从 24 变 64，
+/// `security_add_hooks` 读到 `hl->scalls == NULL`，boot 空指针崩。
+#[test]
+fn global_member_array_address_initializer_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "global-member-array-addr-init",
+        include_str!("../fixtures/c/global_member_array_addr_init.c"),
+        "数组成员地址作静态初始化式未折成符号重定位、或元素 stride 被成员数组长度撑大\
+         （失败码：1=首个 .scalls、2=第二个 .scalls 偏移、3=hook 指针、\
+         4=stride、5=数组总大小、6=extern 全局成员偏移、7=&member[i] 回归）",
+    );
+}
+
+/// §5.34: 数组元素是复合字面量 `(T){…}` 时，它已经是整个元素的初始化器，
+/// 不能再被 brace elision 当成扁平标量分组（内核 `static_calls_table` 形状）。
+#[test]
+fn compound_literal_array_element_init_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "compound-lit-array-elem-init",
+        include_str!("../fixtures/c/compound_literal_array_element_init.c"),
+        "复合字面量元素被 brace elision 拆分合并，元素 stride/字段位移错位\
+         （失败码：1/2=静态 capable[0/1]、3/4=静态 settime[0/1]、5=stride/sizeof、\
+         6/7=局部数组 arr[0/1]、8=扁平标量分组回归、9=二维 char 行回归）",
+    );
+}
+
+/// §5.35: 结构体成员 / 数组元素被 **8 字节聚合语句表达式**初始化时，交付轴
+/// （`rvalue_is_buffer_addr`）成立 —— rax 里是物化槽地址，不是值。成员初始化
+/// 路径旧的「size > 8 或 CompoundLit」两条都不命中，把槽地址当成成员值存下。
+/// 内核现场：`mm/mempolicy.c` 的 `preferred_node_policy[nid].v.nodes =
+/// nodemask_of_node(nid)`，`first_node()` 从栈地址里取出位号 3，
+/// `node_data[3]` 为 NULL，`prepare_alloc_pages` 在 0x1508 上 #PF → #DF。
+#[test]
+fn stmt_expr_aggregate_member_init_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "stmt-expr-agg-member-init",
+        include_str!("../fixtures/c/stmt_expr_aggregate_member_init.c"),
+        "8 字节聚合语句表达式的交付地址被当成员值存储\
+         （失败码：1/2=静态数组元素 .v.nodes、4=直接成员赋值、8=局部数组元素、\
+         16=花括号成员回归、32=寄存器交付 Call 回归、64=>8B 语句表达式回归、\
+         128=Ident 拷贝回归、256=标量成员回归）",
+    );
+}
+
+/// §5.36: `for` 初始化子句里的声明带 `__attribute__((cleanup))` 时，
+/// 析构的作用域是**整个 for 语句**（跨迭代存活），不是 parser 合成的那个块。
+/// 内核 `__scoped_guard` 就是这条形状：一旦析构提前，锁在循环体之前就被放掉，
+/// `try_to_wake_up` 的 p->pi_lock 在 IRQ 打开时被丢弃 ⇒ sched_tick 自旋 rq 锁活锁。
+#[test]
+fn scoped_guard_cleanup_scope_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "scoped-guard-cleanup-scope",
+        include_str!("../fixtures/c/scoped_guard_cleanup_scope.c"),
+        "for-init 声明的 cleanup 被就地收尾，guard 体跑在锁外\
+         （失败码：1=体内未持有、2=嵌套、4=break、8=continue、16=return、\
+         32=出语句仍持锁、64=内层 for 误析构、128=重复构造）",
+    );
+}
+
+/// §5.23: `__attribute__((aligned(<常量表达式>)))` 的 mini-parser 必须
+/// 按常量求值到底：枚举常量是操作数，`1 << WORK_STRUCT_PWQ_SHIFT` 不能
+/// 被折成 `1`（那会把 256 对齐静默降成自然对齐）。内核现场：
+/// `struct pool_workqueue {...} __aligned(1 << WORK_STRUCT_PWQ_SHIFT)`
+/// → KMEM_CACHE 的 `.align` 从 256 变 8 → `init_pwq` 的 BUG_ON。
+///
+/// 四档逐档与 gcc 对拍（对齐在 AST 阶段就定了，每档都错）。
+#[test]
+fn aligned_enum_expr_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "aligned-enum-expr",
+        include_str!("../fixtures/c/aligned_enum_expr.c"),
+        "`aligned(表达式)` 里的枚举常量未被求值、或未知操作数被静默折损\
+         （失败码：1=__alignof__ 枚举左移、2=sizeof 取整、3=指定初始化器、\
+         4=静态对象实际地址对齐、5=__aligned(枚举常量)、6=枚举加法、\
+         7=1<<8 字面量、8=乘法、9=文件作用域折叠、10=init_pwq 形状）",
+    );
+}
+
+/// §5.24: 8 字节聚合变量的初始化必须按「交付轴」判整块拷贝。
+/// 内核 `guard(mutex)` 的 `class_mutex_t`（`struct { struct mutex *lock; }`，
+/// 8 字节）由 `__always_inline` 构造器返回；内联后初始化式是 StmtExpr，
+/// rax 里交付的是物化槽地址。旧判据「size > 8 或 CompoundLit」把它当标量，
+/// 变量槽被写成栈地址，destructor 对栈解锁 ⇒ 真实 mutex 永不解锁 ⇒
+/// 第二次加锁自旋自死锁（boot 停在 `RCU Tasks: Setting shift to 0 …`）。
+///
+/// 四档逐档与 gcc 对拍；三个声明站点（函数顶层/块/语句表达式）全覆盖。
+#[test]
+fn agg_init_guard_mutex_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "agg-init-guard-mutex",
+        include_str!("../fixtures/c/agg_init_guard_mutex.c"),
+        "8 字节聚合初始化把物化槽地址当值存进变量（失败码：1=cleanup 变量槽不是\
+         lock 指针、2=真实 mutex 未解锁、3=计数器错、4=函数顶层 8B struct、\
+         5=顶层 4B struct、6=块内声明、7=语句表达式块内声明、\
+         8-11=Ident 拷贝/Deref 目标等回归护栏）",
+    );
+}
+
+/// §5.25: 链式设计符指向位域（`.bits.p = 1`）必须按 `bit_offset` 打包。
+/// 全局静态初始化（`elf/init_list.rs`）与运行时初始化（`gen_init_list`）原来
+/// 都只对单层 `.field` 取位域信息，链式设计符落进普通标量写：值被放在字段
+/// 起始字节、丢掉单元内移位。内核 `arch/x86/kernel/idt.c` 的 `def_idts[]`
+/// 正是这个形状 —— IDT 门的 `p` 位为 0，第一个 `ud2`（`WARN_ON_ONCE`）
+/// 直接 #GP(0x0032) → #DF → triple fault（boot 停在 `NR_IRQS: 4352…`）。
+#[test]
+fn designator_chain_bitfield_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "designator-chain-bitfield",
+        include_str!("../fixtures/c/designator_chain_bitfield.c"),
+        "链式设计符指向位域时未按 bit_offset 打包\
+         （失败码：1-4=全局 packed 位域链 .p/.type/.ist、5=运行时局部、\
+         6=静态局部、7=非 packed 容器 bit8/bit15、8=普通嵌套字段回归、\
+         9=经 union 成员、10=数组元素后链式位域）",
+    );
+}
+
 /// M13.1: float/double 取模软件实装 (divss/divsd + trunc)
 #[test]
 fn float_mod_run_returns_zero() {
@@ -1168,17 +1309,23 @@ fn fstrict_aliasing_is_reported_as_inert_but_fno_is_silent() {
     let path = std::env::temp_dir().join(format!("dcc-strict-alias-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let run = |flag: &str| {
-        // 用 `-S -o /dev/null` 而不是 `-fsyntax-only`：后者不走 `cli_warnings` 的输出通道
+        // 用 `-S -o <临时文件>` 而不是 `-fsyntax-only`：后者不走 `cli_warnings` 的输出通道
         //（实测同一条警告在 `-c`/`-S` 下会打印、`-fsyntax-only` 不打印），拿它测警告会是假绿。
-        let mut args = vec!["-S", "-o", "/dev/null"];
+        // 输出路径也不能是 `/dev/null`：编译器写产物是先 unlink 再新建，那会把设备节点
+        // 按 umask 重建（参 harness::discard_out）。
+        let asm_out = discard_out("strict-alias");
+        let mut extra: Vec<&str> = Vec::new();
         if !flag.is_empty() {
-            args.push(flag);
+            extra.push(flag);
         }
         let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args(&args)
+            .args(["-S", "-o"])
+            .arg(&asm_out)
+            .args(&extra)
             .arg(&path)
             .output()
             .expect("run dcc");
+        let _ = fs::remove_file(&asm_out);
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
 
@@ -1278,6 +1425,21 @@ fn struct_abi_extended() {
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0);
+    let _ = fs::remove_file(&exe);
+}
+
+/// 小尺寸 struct (<= 8B) 在块内用复合字面量初始化:
+/// 复合字面量的值通道是**缓冲地址**, 必须整块拷贝进变量槽 —— 不能把
+/// `size > 8` 当成聚合拷贝的唯一判据 (内核 `pgprot_t`/APIC fixmap 踩过:
+/// 地址被当 pte 值, 启动 #PF -> #GP -> #DF). 覆盖块内声明与语句表达式两条路径.
+#[test]
+#[cfg(unix)]
+fn struct_small_compound_init_in_block() {
+    let src = include_str!("../fixtures/c/struct_small_compound_init.c");
+    let (out, exe) = run_compile_and_run("struct-small-compound-init", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "small struct compound-literal init stored an address");
     let _ = fs::remove_file(&exe);
 }
 
@@ -1917,6 +2079,72 @@ fn m2_2_struct_layout() {
     assert_eq!(code, 0, "struct layout checks failed (exit={code})");
 }
 
+/// `t[i]->flex[j]`: 指针数组元素上的箭头 + 柔性数组成员下标。
+///
+/// 描述符里 `t[i]` 的基址是 StackSlotLoad (指针值已加载) 再叠 `i*8`, 物化
+/// 结果是**第 i 个指针槽的地址**; 箭头臂旧判据只认 StackFrame /
+/// GlobalSymbolAddr / ExprAddr, 把它误当成「指针值」, 于是漏掉一次解引用,
+/// 发成 `t + i*8 + off(sym) + j`。字段偏移为 0 时 (`->len`) 恰好被掩盖,
+/// 只有柔性数组/非首字段才暴露 —— 内核 scripts/kallsyms 的
+/// insert_real_symbols_in_table 因此在 O2 内联后读栈垃圾, 生成的 token 表
+/// 含控制字符, 汇编期报 unterminated string。
+///
+/// 同时钉住 `p->next->v` 与 `t[i]->field` (字段偏移 0): 前者描述符已是
+/// 指针值, 修这条时若把 Member 也算进「槽地址」就会多一次解引用。
+#[test]
+#[cfg(unix)]
+fn arrow_on_pointer_array_element_loads_slot() {
+    let src = "struct se {\n\
+               unsigned long long addr;\n\
+               unsigned int len;\n\
+               unsigned int start_pos;\n\
+               unsigned int percpu_absolute;\n\
+               unsigned char sym[] __attribute__((aligned(8)));\n\
+               };\n\
+               struct node { struct node *next; int v; };\n\
+               static unsigned char seen[256];\n\
+               static void fill(struct se **t, unsigned int n)\n\
+               {\n\
+                   unsigned int i, j;\n\
+                   for (i = 0; i < n; i++)\n\
+                       for (j = 0; j < t[i]->len; j++)\n\
+                           seen[t[i]->sym[j]] = 1;\n\
+               }\n\
+               static int tail(struct node *p) { return p->next->v; }\n\
+               int main(void)\n\
+               {\n\
+                   unsigned char raw[64];\n\
+                   struct se *s = (struct se *)raw;\n\
+                   struct se *tab[2];\n\
+                   struct node n1, n2;\n\
+                   unsigned int k;\n\
+                   for (k = 0; k < sizeof(raw); k++) raw[k] = 0;\n\
+                   s->len = 3;\n\
+                   s->sym[0] = 'A'; s->sym[1] = 'B'; s->sym[2] = 'C';\n\
+                   tab[0] = s; tab[1] = s;\n\
+                   fill(tab, 2);\n\
+                   if (!seen['A'] || !seen['B'] || !seen['C']) return 1;\n\
+                   if (seen['D']) return 2;\n\
+                   for (k = 0; k < 256; k++)\n\
+                       if (k != 'A' && k != 'B' && k != 'C' && seen[k]) return 3;\n\
+                   n2.next = 0; n2.v = 42; n1.next = &n2; n1.v = 7;\n\
+                   if (tail(&n1) != 42) return 4;\n\
+                   if (tab[1]->len != 3) return 5;\n\
+                   return 0;\n\
+               }\n";
+    for flag in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("flex-ptr-slot-deref", src, &[flag]);
+        assert!(
+            out.status.success(),
+            "{flag}: 应能编译: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{flag}: 指针数组元素箭头解引用错 (exit={rc})");
+    }
+}
+
 /// 前向声明的 struct 在使用点回填完整定义 (运行期)。
 /// struct 成员 / 早于定义的指针数组里的 `Late *` 是冻结副本, 占位不回填
 /// 就让元素大小为 0, `p[i]` 全塌到 `p[0]` (SQLite 触发器 NEW./OLD.)。
@@ -1961,6 +2189,31 @@ fn bitfield_rmw_header() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(code, 0, "bitfield_rmw_header checks failed (exit={code})");
+}
+
+/// §5.42 回归：位域初始化列表的 3 个重写槽（地址/容器/新值）必须落在位域 RMW
+/// 带里，不能写死在帧头的 callee-saved 保存区 -24/-32/-40。帧头收紧成
+/// `16 + 8*cs + 8*temps` 后 `cs=0` 的函数帧头只剩 32B，那三个格会落进变量区，
+/// 同一函数里多个位域结构体的初始化互相覆盖（gcc.c-torture bf64-1 一族）。
+#[test]
+#[cfg(unix)]
+fn bitfield_init_list_uses_rmw_band() {
+    let src = include_str!("../fixtures/c/bitfield_init_list_slots.c");
+    for level in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("bitfield-init-list", src, &[level]);
+        assert!(
+            out.status.success(),
+            "{level}: bitfield_init_list_slots 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(
+            rc, 0,
+            "{level}: 位域初始化列表重写槽踩到了变量区/保存区（rc={rc}）{}",
+            String::from_utf8_lossy(&stdout)
+        );
+    }
 }
 
 /// F1b: mixed bitfield write + inc/dec RMW nesting must not overlap
@@ -2253,6 +2506,113 @@ fn multi_dim_array_compiles_and_runs() {
 }
 
 // =================== 嵌套块重声明 ===================
+
+/// 花括号包一层字符串字面量的字符数组（C11 6.7.9p14）：`static char a[] = { "hello" };`
+/// 维度必须是 6 而不是「一项一个元素」的 1。旧实现让初始化器写 6 字节进 1 字节对象
+/// （踩掉后面的静态变量），`sizeof(a) - 1` 退化成 0 —— 内核真实形态：
+/// `fs/coredump.c` 的 `core_modes[]` 被 sysctl 报 `No maxlen`，整张表注册失败。
+#[test]
+fn braced_string_literal_array_dim() {
+    let source = include_str!("../fixtures/c/braced_string_array.c");
+    harness::assert_all_levels_match_gcc(
+        "braced-string-array-dim",
+        source,
+        "`char a[] = { \"…\" }` 的维度/内容与 gcc 不一致",
+    );
+    let (output, exe) = run_compile_and_run("braced-string-array", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "braced string array should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+/// §5.46: 指针目标的数组型复合字面量是**地址**（C11 6.3.2.1p3 退化），
+/// 不是数组内容。内核形状：`#define CMDS(cmds...) (const u8 []){ cmds, 0 }`
+/// 让 `ata_eh_cmd_timeout_table[].commands` 指向匿名命令字节表。旧行为把
+/// `{0xec, 0xa1}` 这两字节当指针值 0xa1ec 写进 `.data` 且**不发重定位**，
+/// kbuild23 首次 `ata_lookup_timeout_table()` 解引用即 #PF（CR2=0xa1ec）。
+#[test]
+fn ptr_decay_of_array_compound_literal_emits_relocation() {
+    let source = include_str!("../fixtures/c/ptr_decay_compound_array.c");
+    harness::assert_all_levels_match_gcc(
+        "ptr-decay-compound-array",
+        source,
+        "指针目标的数组型复合字面量被当成内容铺进指针槽\
+         （失败码：1/2/3/4=查表命中、5=顶层指针、6/7=指针数组元素）",
+    );
+    // 目标文件级证据：`.data` 里的指针槽必须有指向 `.L.compound.*` 的重定位。
+    // 只跑通不够 —— 值碰巧小于 0x1000 时“内容当指针”也能跑过，但按道理
+    // 数组内容根本不占地址空间，链接器不会给它重定位。
+    let dir = env::temp_dir();
+    let src = dir.join(format!("dcc-ptr-decay-{}.c", temp_tag()));
+    let obj = dir.join(format!("dcc-ptr-decay-{}.o", temp_tag()));
+    fs::write(&src, source).expect("write C fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=gnu23", "-O2", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc -c");
+    assert!(
+        out.status.success(),
+        "dcc -c stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rel = Command::new("objdump")
+        .args(["-r", "-j", ".data"])
+        .arg(&obj)
+        .output()
+        .expect("objdump -r");
+    let text = String::from_utf8_lossy(&rel.stdout);
+    assert!(
+        text.matches(".L.compound.").count() >= 4,
+        ".data 应至少有 4 条指向 .L.compound.* 的重定位（tab[0]/tab[1]/head/rows[0]/rows[1]），实际:\n{text}"
+    );
+    let (output, exe) = run_compile_and_run("ptr-decay-compound-array", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "ptr-decay compound array should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+    let _ = fs::remove_file(obj);
+    let _ = fs::remove_file(src);
+}
+
+/// §5.47: 赋值表达式作数组下标时，下标必须是**赋值结果**（C11 6.5.16p3），
+/// 不是左值地址；同时下标里赋值的副作用不能被常量折叠吞掉。
+///
+/// kbuild23 的真实现场：`clienttab[client->number = c] = client;`
+/// （sound/core/seq/seq_clientmgr.c）被生成成 `imul $8,%rcx,%rcx`，
+/// 其中 rcx 是 `&client->number` 而不是 c，首次执行即 GPF。
+/// 第二个缺陷：`g[(s.n = 4) + 1]` 的赋值被 `compute_index_offset` 按常量
+/// 折叠后整条 store 消失（-O0/-O1）。
+#[test]
+fn assign_expression_as_index_delivers_value_and_keeps_side_effect() {
+    let source = include_str!("../fixtures/c/assign_as_index_value.c");
+    harness::assert_all_levels_match_gcc(
+        "assign-as-index-value",
+        source,
+        "赋值作下标时用左值地址缩放 / 下标副作用被常量折叠丢弃\
+         （失败码：1-3=->、4-5=.、6-7=下标左值、8-9=解引用、10-11=归约、\
+         12-13=指针数组内核原形、14-15=嵌套表达式、16=移位计数）",
+    );
+    let (output, exe) = run_compile_and_run("assign-as-index-value", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "assign-as-index-value should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+}
 
 /// 嵌套块重声明: 内层块可遮蔽外层变量 (不同类型不报 E0007)
 #[test]
@@ -2917,6 +3277,467 @@ int main(void) {
     );
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "static_local_addr should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+/// 同名 static 分处两个块作用域: 每处引用必须解析到**自己那一份**。
+///
+/// 红法(旧编译器 rc=2): `static_local_map` 是全函数预扫描的「同名取最后一份」
+/// 表, 位置无关 ⇒ 两处引用都落到后声明的那张表, 前一张成了无人引用的死数据。
+/// 实测形态是 sqlite 的 `tclsqlite.c`(`trace3.test`): `DbObjCmd` 里 trace_v2 的
+/// `TTYPE_strs` 被解析成 transaction 那张, `bad trace type "bad"` 的候选表全错,
+/// 后续 `Tcl_GetIndexFromObj` 越界, 整套 fixture abort。
+#[test]
+fn static_local_same_name_in_sibling_blocks() {
+    let source = r#"
+int streq(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+const char *pick(int w, int i) {
+    switch (w) {
+    case 0: {
+        static const char *TTYPE[] = { "statement", "profile", "row", "close", 0 };
+        return TTYPE[i];
+    }
+    default: {
+        static const char *TTYPE[] = { "deferred", "exclusive", "immediate", 0 };
+        return TTYPE[i];
+    }
+    }
+}
+int counter(int w) {
+    static int n = 100;
+    switch (w) {
+    case 0: { static int n = 1;  return ++n; }
+    case 1: { static int n = 10; return ++n; }
+    }
+    return n;
+}
+int main(void) {
+    if (!streq(pick(0, 1), "profile"))   return 1;
+    if (!streq(pick(1, 1), "exclusive")) return 2;
+    if (!streq(pick(0, 0), "statement")) return 3;
+    if (!streq(pick(1, 2), "immediate")) return 4;
+    if (counter(0) != 2)   return 5;
+    if (counter(1) != 11)  return 6;
+    if (counter(0) != 3)   return 7;
+    if (counter(1) != 12)  return 8;
+    if (counter(2) != 100) return 9;
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("static-local-same-name", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "static_local_same_name should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+/// 字符数组用字符串字面量初始化: 每一处**声明点**都必须复制字符**内容**。
+///
+/// 红法(旧编译器 rc=2): 块内声明走 `gen_aggregate_assign`, 那条路把 `Expr::String`
+/// 求值成一个地址(.rodata 里的指针值)再按聚合体搬运 ⇒ 数组里装的是**指针的字节**。
+/// 实测形态是 sqlite 的 `zipfile.c`(`zipfile.test`): `zipfileGetMode` 里
+/// `char zTemplate[11]` 拿到 `'@'`(0x40) 而不是 `'-'`, 使 `-rw-r--r--` 解析失败。
+#[test]
+fn char_array_string_init_in_nested_blocks() {
+    let source = r#"
+int slen(const char *s) {
+    int n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+int main(void) {
+    char top[11] = "-rwxrwxrwx"; /* 函数顶层 */
+    if (top[0] != '-' || top[1] != 'r' || slen(top) != 10) return 1;
+    {
+        char blk[11] = "-rwxrwxrwx"; /* 嵌套块 */
+        if (blk[1] != 'r' || slen(blk) != 10) return 2;
+    }
+    if (1) {
+        char cond[5] = "abcd"; /* if 体 */
+        if (cond[3] != 'd' || cond[4] != '\0') return 3;
+    }
+    for (int i = 0; i < 1; i++) {
+        char loop[6] = "hello"; /* for 体 */
+        if (loop[1] != 'e' || slen(loop) != 5) return 4;
+    }
+    {
+        char exact[3] = "xyz"; /* 恰好放满, 不带 NUL */
+        if (exact[0] != 'x' || exact[2] != 'z') return 5;
+    }
+    {
+        char small[4] = "ab"; /* 小于 8 字节 */
+        if (small[1] != 'b' || small[2] != 0 || small[3] != 0) return 6;
+    }
+    {
+        const char *p = "ptr"; /* 指针初始化不受影响 */
+        if (p[1] != 't' || p[3] != '\0') return 7;
+    }
+    {
+        int v = ({ char se[4] = "sec"; se[2]; }); /* 语句表达式内 */
+        if (v != 'c') return 8;
+    }
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("char-array-string-init", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "char_array_string_init should return 0, got {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+/// 移位结果的宽度：`((unsigned long long)1) << i` 必须按 64 位记账。
+///
+/// SSA 的 `Operand::Int` 只记值不记类型，常量折叠把 `(Bitmask)1` 存成裸 `Int(1)` 之后，
+/// 重建只按操作数量级推类型 ⇒ 结果被记成 `int` ⇒ codegen 发 32 位移位再符号扩展。
+/// 实测旧实现在 `-O2`/`-O3` 下 i=31 得 0xffffffff80000000（该是 0x80000000）、
+/// i>=32 得 0（该是 0x100000000 起），而 `-O0`/`-O1`/gcc 全对。
+///
+/// 真实受害者是上游 `sqlite3WhereGetMask()` 的 `return MASKBIT(i);`：游标号 >=33 时
+/// maskSelf 记成 0，查询规划器因此把同一个游标开两遍、最后一个游标从未打开，生成的
+/// 字节码在 OP_Column 读 [NULL+0x50] 段错误。所以这里把「循环里按位置返回 1<<i」
+/// 与「移位结果再参与运算」两种形状都钉住，四个档位都跑。
+#[test]
+fn shift_of_cast_literal_keeps_64bit_width() {
+    let source = r#"
+typedef unsigned long long u64;
+static int ix[40];
+
+/* 与 sqlite3WhereGetMask() 同形状：循环里按位置返回 ((u64)1) << i */
+static u64 get_mask(int iCursor) {
+    int i;
+    for( i = 1; i < 40; i++ ) {
+        if( ix[i] == iCursor ) return ((u64)1) << i;
+    }
+    return 0;
+}
+
+/* 移位结果再参与运算（旧缺陷里同一族的第二个受害者） */
+static u64 two_or(int n) { return (((u64)1) << n) | (((u64)1) << (n + 1)); }
+
+int main(void) {
+    int i;
+    for( i = 0; i < 40; i++ ) ix[i] = i;
+    for( i = 24; i < 40; i++ ) {
+        u64 want = ((u64)1) << i;
+        if( get_mask(i) != want ) return 1 + i;
+        if( (((u64)1) << i) != want ) return 100 + i;
+        if( two_or(i) != (want | (want << 1)) ) return 200 + i;
+    }
+    return 0;
+}
+"#;
+    for lvl in 0..=3u8 {
+        let flag = format!("-O{lvl}");
+        let (output, exe) =
+            run_compile_and_run_flags("shift-cast-literal-width", source, &[flag.as_str()]);
+        assert!(
+            output.status.success(),
+            "-O{lvl} compile stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "-O{lvl}: 移位结果必须保持左操作数的宽度, got {rc}");
+        let _ = fs::remove_file(exe);
+    }
+}
+
+/// LICM 不得把「下标是循环体内每轮重算的局部量」的成员读外提出循环。
+///
+/// `stable_object_read` 只回答「根对象稳不稳定」，沿 `Index`/`Member` 往下走时不看
+/// 下标。旧实现里 `aQ[iMid].iFirst` 这种「数组元素再取成员」在 `Expr::Member` 分支
+/// 只查到「aQ 是文件级 const」就放行，于是 `int cMid = aQ[iMid].iFirst;` 被搬到
+/// 循环之前 —— 那里 `iMid` 还没被赋过值，读的是未初始化栈槽。上游受害者是
+/// `shell.c` 的 `sqlite3_qrf_wcwidth()`（151 项宽字符表的二分查找）：`-O2` 下拿野
+/// 下标算地址，`qrf01-1.10` 的 `db format` 直接段错误。这里用同形状的小表逐值对比
+/// 线性参照实现，四个档位都跑。
+#[test]
+fn licm_does_not_hoist_over_loop_variant_subscript() {
+    let source = r#"
+static const struct {
+    unsigned char w;
+    int iFirst;
+} aQ[] = {
+    {1, 0x0300}, {2, 0x034c}, {1, 0x0400}, {2, 0x1100},
+    {1, 0x2000}, {2, 0x2e80}, {1, 0x303f}, {2, 0xff00},
+};
+
+/* 二分查这张表：循环体里每轮重算 iMid，再读 aQ[iMid].iFirst */
+static int wcw(int c){
+    int iFirst, iLast;
+    if( c<0x300 ) return 1;
+    iFirst = 0;
+    iLast = (int)(sizeof(aQ)/sizeof(aQ[0])) - 1;
+    while( iFirst<iLast-1 ){
+        int iMid = (iFirst+iLast)/2;
+        int cMid = aQ[iMid].iFirst;
+        if( cMid<c ){
+            iFirst = iMid;
+        }else if( cMid>c ){
+            iLast = iMid - 1;
+        }else{
+            return aQ[iMid].w;
+        }
+    }
+    if( aQ[iLast].iFirst>c ) return aQ[iFirst].w;
+    return aQ[iLast].w;
+}
+
+int main(void){
+    int c;
+    long sum = 0;
+    int nbad = 0;
+    for( c = 0x2ff; c < 0x10000; c++ ){
+        int got = wcw(c);
+        int want = 1, k;
+        for( k = 0; k < (int)(sizeof(aQ)/sizeof(aQ[0])); k++ ){
+            if( aQ[k].iFirst<=c ) want = aQ[k].w; else break;
+        }
+        sum += got;
+        if( got != want ) nbad++;
+    }
+    if( nbad ) return 1;
+    if( sum != 69492 ) return 2;   /* 与 gcc -O0/-O2 实测同值 */
+    return 0;
+}
+"#;
+    for lvl in 0..=3u8 {
+        let flag = format!("-O{lvl}");
+        let (output, exe) = run_compile_and_run_flags(
+            "licm-loop-variant-subscript",
+            source,
+            &[flag.as_str()],
+        );
+        assert!(
+            output.status.success(),
+            "-O{lvl} compile stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "-O{lvl}: 循环变下标的成员读不得被外提, got {rc}");
+        let _ = fs::remove_file(exe);
+    }
+}
+
+/// 同一个函数里被内联出**两张跳表**时，每张必须用自己的基址派发。
+///
+/// 旧缺陷：`function_inline` 复制函数体时保留 callee 的 `Span`，而 switch 跳表的合成
+/// 标识符（`__swt_n*`）用的是该 switch 的 span ⇒ 同一个函数里出现「不同名、同位置」
+/// 的两份 static 声明；`bind_static_local` 只按 `(line,col)` 定位声明，于是第二张表被
+/// 绑到第一张的 mangled 名上 ⇒ 第二个 switch 拿表 0 的表项跳表 1 的臂体 —— 实测一个
+/// `while(1)` 永不退出（SQLite `sqlite3VdbeDelete` 里倒着走 `Op` 数组的那个循环，
+/// `-O2`/`-O3` 的 `walfault.test` 因此跑不完）。这里给循环加上限，错了就是值错而不是挂死。
+#[test]
+fn two_inlined_jump_tables_use_own_base() {
+    let source = r#"
+typedef struct Op { signed char t; void *p; } Op;
+typedef struct Sub { struct Sub *next; Op *aOp; int nOp; } Sub;
+typedef struct Vdbe { Sub *sub; Op *top; int nTop; } Vdbe;
+
+static int hits, freed;
+
+/* 体内 10 路 switch ⇒ dcc 会降成跳表（每张表一份） */
+static void freeOne(int t, void *p) {
+    switch (t) {
+        case -16: hits += 101; break;
+        case -15: hits += 102; break;
+        case -14: hits += 103; break;
+        case -13: hits += 104; break;
+        case -12: hits += 105; break;
+        case -11: hits += 106; break;
+        case -10: hits += 107; break;
+        case -9:  hits += 108; break;
+        case -8:  hits += 109; break;
+        case -7:  hits += 110; break;
+        default:  hits += 1 + (p != 0); break;
+    }
+}
+
+static void freeArr(void *db, Op *aOp, int nOp) {
+    int guard = 64;
+    if (aOp) {
+        Op *pOp = &aOp[nOp - 1];
+        while (1) {
+            if (pOp->t <= -7 || pOp->t >= 0) freeOne(pOp->t, pOp->p);
+            if (pOp == aOp) break;
+            if (--guard < 0) break;   /* 错派发到另一张表时会跑飞，这里封顶成「值错」 */
+            pOp--;
+        }
+        freed += 1000;
+    }
+    (void)db;
+}
+
+static void clearObj(void *db, Vdbe *p) {
+    Sub *pSub;
+    Sub *pNext;
+    for (pSub = p->sub; pSub; pSub = pNext) {
+        pNext = pSub->next;
+        freeArr(db, pSub->aOp, pSub->nOp);
+    }
+    freeArr(db, p->top, p->nTop);
+}
+
+static void delObj(Vdbe *p) {
+    void *db = p->top;
+    clearObj(db, p);
+    freed += 5;
+}
+
+int main(void) {
+    static Op arr[3] = { { -16, 0 }, { 5, 0 }, { 2, (void *)1 } };
+    static Sub sub1 = { 0, arr, 3 };
+    static Sub sub0 = { &sub1, 0, 0 };
+    static Vdbe obj = { &sub0, arr, 2 };
+    delObj(&obj);
+    /* sub1 倒着走：arr[2] t=2 → default +1+1=2；arr[1] t=5 → default +1+0=1；
+       arr[0] t=-16 → 101 ⇒ hits=104, freed=1000
+       再跑 top=arr,nTop=2：arr[1] t=5 → +1；arr[0] t=-16 → 101 ⇒ hits=206, freed=2000
+       delObj 末尾 +5 ⇒ freed=2005 */
+    if (hits != 206) return 1;
+    if (freed != 2005) return 2;
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("two-inlined-jumptables", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "两张被内联的跳表必须各自用自己的基址派发, got {rc}");
+    let _ = fs::remove_file(exe);
+}
+
+/// 指针数组的二级/三级下标：`ap[i][j]` 必须先 load 出 `ap[i]` 这个指针，
+/// 再按 j 解引用。
+///
+/// 旧实现里，当基座是**指针字段**（`p->pp[i][j]` / `s.pp[i][j]`）时，外层
+/// 那一层解引用被「基址已是 PointerValue 就跳过」的守卫吞掉，发射成
+/// `*(u32*)(pp + i*8 + j*4)` —— 读到的是指针数组自己的字节（堆指针的
+/// 高低半）。SQLite `walFramePgno` 的 `apWiData[iHash][idx]` 正属此形状。
+#[test]
+fn nested_subscript_over_pointer_field() {
+    let source = r#"
+typedef unsigned int u32;
+
+struct holder {
+    u32 *rows[4];
+    u32 **pp;
+    u32 ***ppp;
+    u32 plain[4][6];
+    volatile u32 **vap;
+};
+
+static u32 store[4][6];
+static u32 deep[2][3][4];
+
+static u32 get_arrow(struct holder *h, int i, u32 j) { return h->pp[i][j]; }
+static u32 get_arrow_const(struct holder *h, u32 j) { return h->pp[1][j]; }
+static u32 get_arrow_inner_const(struct holder *h, int i) { return h->pp[i][2]; }
+static u32 get_dot(struct holder *h, int i, u32 j) { return h->rows[i][j]; }
+static u32 get_three(struct holder *h, int i, int j, u32 k) { return h->ppp[i][j][k]; }
+static u32 get_plain(struct holder *h, int i, u32 j) { return h->plain[i][j]; }
+/* volatile 指针的指针: SQLite walFramePgno 的原样形状 */
+static u32 get_volatile(struct holder *h, int i, u32 j) { return h->vap[i][j]; }
+static void set_arrow(struct holder *h, int i, u32 j, u32 v) { h->pp[i][j] = v; }
+static u32 get_argv(char *const *argv, int n) { return (u32)argv[n][0]; }
+
+/* sqlite3_auto_extension 的形状: 全局 struct 的点成员是「函数指针数组的指针」。
+ * member 臂已经把指针字段包进 PointerValue, Index 臂不得再补一次 LOAD。 */
+struct autoext {
+    u32 nExt;
+    void (**aExt)(void);
+};
+static struct autoext gAutoext;
+static void (*gBuf[4])(void);
+static int gHits;
+static void bump(void) { gHits += 3; }
+static void reg_ext(void (*fn)(void)) {
+    gAutoext.aExt[gAutoext.nExt] = fn;
+    gAutoext.nExt++;
+}
+static void fire_ext(void) {
+    for (u32 i = 0; i < gAutoext.nExt; i++) gAutoext.aExt[i]();
+}
+
+int main(void) {
+    struct holder h;
+    static u32 *rowptrs[4];
+    static u32 *midptrs[2][3];
+    static u32 **topptrs[2];
+    static volatile u32 *vrowptrs[4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 6; j++) store[i][j] = (u32)(100 * (i + 1) + j);
+    for (int i = 0; i < 4; i++) { rowptrs[i] = store[i]; vrowptrs[i] = store[i]; }
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 3; j++) midptrs[i][j] = &deep[i][j][0];
+    for (int i = 0; i < 2; i++) topptrs[i] = midptrs[i];
+    h.pp = (u32 **)rowptrs;
+    h.vap = (volatile u32 **)vrowptrs;
+    h.ppp = (u32 ***)topptrs;
+    for (int i = 0; i < 4; i++) h.rows[i] = store[i];
+
+    for (int i = 0; i < 4; i++)
+        for (u32 j = 0; j < 6; j++) {
+            if (get_arrow(&h, i, j) != (u32)(100 * (i + 1) + j)) return 1;
+            if (get_dot(&h, i, j) != (u32)(100 * (i + 1) + j)) return 2;
+            if (get_volatile(&h, i, j) != (u32)(100 * (i + 1) + j)) return 3;
+        }
+    for (u32 j = 0; j < 6; j++)
+        if (get_arrow_const(&h, j) != 200 + j) return 4;
+    if (get_arrow_inner_const(&h, 3) != 402) return 5;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 3; j++)
+            for (u32 k = 0; k < 4; k++) {
+                deep[i][j][k] = (u32)(1000 * (i + 1) + 100 * j + k);
+                if (get_three(&h, i, j, k) != deep[i][j][k]) return 6;
+            }
+    for (int i = 0; i < 4; i++)
+        for (u32 j = 0; j < 6; j++) {
+            h.plain[i][j] = (u32)(7 * i + j); /* 纯二维数组: 不得多一次 load */
+            if (get_plain(&h, i, j) != (u32)(7 * i + j)) return 7;
+        }
+    set_arrow(&h, 2, 3, 98765);
+    if (store[2][3] != 98765) return 8;
+    {
+        static char words[3][4] = {{'a', 'b', 'c', 0}, {'d', 'e', 'f', 0}, {'g', 'h', 'i', 0}};
+        char *av[3];
+        for (int i = 0; i < 3; i++) av[i] = words[i];
+        for (int i = 0; i < 3; i++)
+            if (get_argv(av, i) != (u32)('a' + 3 * i)) return 9;
+    }
+    /* 点成员函数指针数组: 存 / 读 / 调用都只能解引用一次 */
+    gAutoext.aExt = gBuf;
+    gAutoext.nExt = 0;
+    reg_ext(bump);
+    reg_ext(bump);
+    if (gAutoext.nExt != 2 || gBuf[0] != bump || gBuf[1] != bump) return 10;
+    fire_ext();
+    if (gHits != 6) return 11;
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("nested-subscript-ptr-field", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "nested pointer subscript should return 0, got {rc}");
     let _ = fs::remove_file(exe);
 }
 
@@ -15216,4 +16037,294 @@ fn d872_incomplete_pointee_deref_subscript() {
         assert_eq!(dn, *nd, "D872 残面 {tag} {std}: 句数动了");
         for f in [&csrc, &dobj] { let _ = std::fs::remove_file(f); }
     }
+}
+
+/// 死分支里的 label 只能经 goto 进入：常量条件的落空路径不得顺进死分支。
+///
+/// 回归 gcc.dg pr110176.c：`if (0) { L: ... }` 曾被整段内联发射，落空路径直接
+/// 执行标签体（`g` 被置 1），外层循环因此死转。修复判据两条：死分支仍要发射
+/// （外部 goto 可能命中），但必须用一条 jmp 越过；同时 `if (0) … else …` 的
+/// 活路径是 else，不能被死 then 顶替。
+#[test]
+#[cfg(unix)]
+fn const_branch_labels_are_goto_only() {
+    let src = r#"
+int g;
+int probe(void) {
+    if (0) { L: g = 1; }
+    if (0) { M: g = 2; } else { g = 3; }
+    return g;
+}
+int jump(int c) {
+    if (c) goto T;
+    if (1) { g = 4; } else { T: g = 5; }
+    return g;
+}
+int main(void) {
+    if (probe() != 3) return 1;
+    if (jump(1) != 5) return 2;
+    if (jump(0) != 4) return 3;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("const-branch-labels", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "const-branch label fallthrough (rc={rc})");
+}
+
+/// 比较恒等式必须在**默认档位**折掉，否则 provably-false 分支里的
+/// `link_error()` 会留在产物中，链接期报 undefined reference。
+///
+/// 回归 gcc.dg pr27302 / pr27302-2（`(a < b) != (b > a)`、`(a - 1 < b) != (a <= b)`
+/// 等 16 条关系恒等式）。
+#[test]
+#[cfg(unix)]
+fn comparison_identities_fold_away_dead_link_error() {
+    let src = r#"
+extern void link_error(void);
+int test(int a, int b) {
+    if ((a < b) != (b > a)) link_error();
+    if ((a - 1 < b) != (a <= b)) link_error();
+    if ((a - 2 < b) != (a - 1 <= b)) link_error();
+    if ((a + -1 < b) != (a <= b)) link_error();
+    if ((a + 1 > b) != (a >= b)) link_error();
+    if ((a + 2 > b) != (a + 1 >= b)) link_error();
+    if ((a + 1 <= b) != (a < b)) link_error();
+    if ((a - 1 >= b) != (a > b)) link_error();
+    return 0;
+}
+int main(void) { return test(1, 2); }
+"#;
+    let (out, exe) = run_compile_and_run("cmp-identity-link", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "比较恒等式未折掉, link_error 残留导致链接失败: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "cmp identity runtime (rc={rc})");
+}
+
+/// C23 `<stdckdint.h>`：这是**编译器**提供的头（宿主 gcc < 14 没有），
+/// dcc 内置一份并包到 `__builtin_{add,sub,mul}_overflow` 上。
+#[test]
+#[cfg(unix)]
+fn builtin_stdckdint_header_works() {
+    let src = r#"
+#include <stdckdint.h>
+int main(void) {
+    int r;
+    if (ckd_add(&r, 1, 2) || r != 3) return 1;
+    if (ckd_add(&r, 0x7fffffff, 1) == 0) return 2;
+    if (ckd_sub(&r, -5, -3) || r != -2) return 3;
+    if (ckd_mul(&r, 1000, 1000) || r != 1000000) return 4;
+    if (ckd_mul(&r, 0x7fffffff, 2) == 0) return 5;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("stdckdint", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdckdint compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "stdckdint semantics (rc={rc})");
+}
+
+/// 整数字面量按「后缀定起点、大小定落点」定型（C11 6.4.4.1）：
+/// `0xffffffffffffffffu` 是 8 字节而不是 4 字节，`trim64(x) & x` 不能丢高位。
+/// 修复前它被定成 `unsigned int`，`x >> 57` 因此得 0，`rotl` 结果错。
+#[test]
+#[cfg(unix)]
+fn int_const_width_suffix() {
+    let source = include_str!("../fixtures/c/int_const_width_suffix.c");
+    let rc = run_gcc_cross_check_opt("int-const-width-suffix", source, &["-O2"]);
+    assert_eq!(rc, 0, "0xffffffffffffffffu 应为 64 位，got rc={rc}");
+}
+
+/// 不完整数组的维度由初始化器决定，且对**经括号声明符构造的数组**也必须推导。
+///
+/// 缺陷形状：推导只写在「数组声明符」分支里，`static int (*ext[])(void) = {fa, fb, fc}`
+/// 走的是函数指针声明符分支，维度停在 `Const(0)` —— 对象尺寸算成 0，
+/// `sizeof(ext)/sizeof(ext[0])` 也得 0。SQLite 的
+/// `static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {…}` 正是这一形，
+/// 长度为 0 意味着内置扩展一个都不注册，产物里 `sqlite_dbpage` 一类虚表不存在。
+#[test]
+#[cfg(unix)]
+fn array_dim_from_init() {
+    let source = include_str!("../fixtures/c/array_dim_from_init.c");
+    let rc = run_gcc_cross_check_opt("array-dim-from-init", source, &["-O2"]);
+    assert_eq!(rc, 0, "函数指针数组的维度应由初始化器推出（ext_n=3 acc=7 local_n=2），got rc={rc}");
+}
+
+/// 块作用域的 `extern` 声明必须指向**外层全局对象**，不得另建一个对象。
+///
+/// 缺陷形状：规划期把「既不在本帧规划表、也不在本 TU 文件作用域全局表」的名字一律
+/// `register_var` 分一个帧内槽，于是 `{ extern int shared; p = &shared; }` 交出的是
+/// 栈槽地址。SQLite 测试套的 `Sqlitetest2_Init` 正好用这种声明把六个 io-error 变量
+/// `Tcl_LinkVar` 给 Tcl：链到不代表那个全局的地址后，io-error 故障注入整体失效。
+#[test]
+#[cfg(unix)]
+fn block_extern_refers_to_outer_global() {
+    let source = include_str!("../fixtures/c/block_extern_ref.c");
+    let rc = run_gcc_cross_check_opt("block-extern-ref", source, &["-O2"]);
+    assert_eq!(rc, 0, "块内 extern 声明应绑定外层全局（same=1 arr_same=1 val=114），got rc={rc}");
+}
+
+/// 一元 `*` 作用在数组上必须给出**元素类型**（C11 6.5.3.2p2 + 6.3.2.1p3）。
+///
+/// 旧实现只对 `Type::Ptr` 算这条类型，其余一律退到 `int`：`sizeof(*arr)` 对函数指针数组
+/// 得 4而不是 8，对字符数组也得 4。gcc-torture 的 `bcp-1.c` 用
+/// `N(arr) = sizeof(arr)/sizeof(*arr)` 数元素，比例一错就调到数组外 → `abort()`。
+#[test]
+#[cfg(unix)]
+fn deref_of_array_yields_element_type() {
+    let source = include_str!("../fixtures/c/deref_array_elem_ty.c");
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let rc = run_gcc_cross_check_opt(&format!("deref-array-elem-{}", opt), source, &[opt]);
+        assert_eq!(rc, 0, "{opt} 下 `sizeof(*数组)` 仍按 int 算或遍历越界，got rc={rc}");
+    }
+}
+
+/// `__builtin_constant_p("字面量")` 必须是 1（字面量是链接期地址常量），而可写局部
+/// 数组与 `&全局` 仍必须是 0。旧写法复用「能不能算出一个 i128」那条判据（它还喂内联
+/// 汇编的立即数约束与 `_Static_assert`），字符串过不去 ⇒ `good1` 错。
+#[test]
+#[cfg(unix)]
+fn constant_p_accepts_string_literals() {
+    let source = include_str!("../fixtures/c/constant_p_string.c");
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let rc = run_gcc_cross_check_opt(&format!("constant-p-string-{}", opt), source, &[opt]);
+        assert_eq!(rc, 0, "{opt} 下 __builtin_constant_p 的判定与 gcc 不一致，got rc={rc}");
+    }
+}
+
+/// §5.28: `op $imm, sym(%rip)` 的 PC32 加数必须减去 disp32 之后的立即数字节数。
+///
+/// 旧实现一律 `addend = off - 4`，而 CPU 取 RIP 的位置在**指令尾**：`addl $9, g(%rip)`
+/// 偏 1 字节写到 `g+1`（读回 0x900 而不是 9），`addl $0x1234, …` 偏 4 字节。
+/// 同一个臂还把 `addb` 编成 0x83（DWORD 写）。夹具用静态变量/数组元素把两种尾长
+/// （imm8/imm32）、移位、字节宽度与 `imul $imm, sym, reg` 全钉住。
+#[test]
+#[cfg(unix)]
+fn asm_mem_imm_symbol_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "asm-mem-imm-symbol",
+        include_str!("../fixtures/c/asm_mem_imm_symbol.c"),
+        "RIP-relative 符号操作数的立即数形状与 gcc 不一致（失败码：1=add imm8 写偏、\
+         2=add imm32、3=sub、4=addq、5=shl、6=sar、7=addb 符号、8=addb 数组元素\
+         哨兵被 DWORD 写破坏、9=imul imm,sym,reg）",
+    );
+}
+
+/// §5.27: 内联汇编 `"m"` / `"+m"` 操作数在 IR 里存地址、重建回左值。
+///
+/// SSA 往返曾把 `*(volatile u32 *)addr` 物化成临时值，发射侧把 `Ident(_tN)`
+/// 当成对象本身 ⇒ 内核 `writel` 写进帧槽而不是 MMIO（IOAPIC 版本 0 / nr_irqs 33 /
+/// `irq_startup` WARN → double fault）。夹具覆盖指针解引用、volatile 指针参数、
+/// 结构体成员、数组元素与 `"+m"` 读改写；旧二进制 -O2 首项即红。
+#[test]
+#[cfg(unix)]
+fn asm_m_operand_delivers_address() {
+    harness::assert_all_levels_match_gcc(
+        "asm-m-operand-addr",
+        include_str!("../fixtures/c/asm_m_operand_addr.c"),
+        "`\"m\"` 操作数没有落到对象上（失败码：1/2=指针解引用写丢、3=读回错、\
+         4=volatile 指针参数、5=结构体成员、6=数组元素、7=\"+m\" 读改写、\
+         8=两次写互相覆盖）",
+    );
+}
+
+/// §5.30: 任何标量转 `_Bool` 的结果是 `(value != 0)`（C11 6.3.1.2p1），
+/// 不是「按宽度截断到 8 位」。`_Bool` 只占 1 字节，`movzbq %al` 看着像
+/// 同一个转换，实际把 0x200（低字节 0）判成假。
+///
+/// 内核现场：`irqd_is_activated()` 的本地副本编成 `and $0x200,%rax; movzbq`
+/// ⇒ `irq_startup()` 的 `WARN_ON_ONCE(!irqd_is_activated(d))` 每次触发 ⇒
+/// timer 退回 8259A/ExtINT ⇒ `kernel BUG at kernel/irq/matrix.c:196`。
+///
+/// 覆盖 codegen 的 10 个交付轴（局部/全局/成员/数组/解引用赋值、声明
+/// 初始化、形参、返回值、显式 cast、浮点源、复合赋值、赋值表达式值）
+/// 与中端常量折叠（cast/静态初始化/赋值表达式值）：初始 -O0=17、
+/// -O1..3=8，逐挡修完后四档须与 gcc 同为 0。
+#[test]
+fn bool_conversion_nonzero_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "bool-conversion-nonzero",
+        include_str!("../fixtures/c/bool_conversion_nonzero.c"),
+        "标量转 `_Bool` 未按 `(v != 0)` 归一化（失败码：1=局部赋值、2=全局、\
+         3=结构成员、4=数组元素、5=指针解引用、6=声明初始化、7=形参、\
+         8=返回值常量、9=返回值位与、10=显式 cast、11=(_Bool)0.5、\
+         12=复合赋值、13=irqd_is_activated 形状、14=赋值表达式的值、\
+         15=uchar/ushort 源、16=位运算结果、17=数组初始化式、\
+         18=三目/逻辑回归、19=形参→返回值中转、20=静态初始化折叠）",
+    );
+}
+
+
+/// §5.31：`++`/`--` 在栈槽路径上按宽度零扩展读数，随后却是 64 位加法 ——
+/// `int block = -1; ++block` 得到 0x1_0000_0000 而不是 0。
+///
+/// 内核现场：`arch/x86/kernel/cpu/mtrr/generic.c::set_fixed_ranges()` 的
+/// `while (fixed_range_blocks[++block].ranges)`。表地址 0xffffffff87c479c8
+/// 加上 8*0x1_0000_0000 后回绕成 0x787c479cc，boot 在
+/// `set_fixed_ranges+0x20c` 执行 `movslq (%rax)` 时 #PF（cr2 = 该地址）。
+///
+/// 同一个函数内层循环对同一变量用的是 `movslq`（正确），所以缺陷形式是
+/// 「同一条读通道两个口径」，修法是让递增的栈槽分支走单一读入口
+/// `mov_from_stack`（按声明类型发 movsxd/movzx/mov）。
+///
+/// 覆盖：内核循环形状、数组下标前缀/后缀、负起点 for、形参、结构成员、
+/// 无符号与窄类型回归、8 字节回归、指针自减、前缀表达式的值、字节偏移。
+/// 旧二进制在本夹具上 `-O0` 即段错误（rc=139）。
+#[test]
+fn signed_neg_inc_stack_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "signed-neg-inc-stack",
+        include_str!("../fixtures/c/signed_neg_inc_stack.c"),
+        "有符号 int 的 ++/-- 未按声明类型符号扩展（失败码：1=set_fixed_ranges \
+         形状、2=a[++i]、3=i++ 取值、4=-5 递增、5=负起点 for、6=--i 后下标、\
+         7=形参、8=结构成员、9=unsigned 回归、10=short 回归、11=signed char 回归、\
+         12=long 回归、13=i-- 取值、14=指针自减、15=while(++i)、16=++i 参与乘加、\
+         17=字节偏移下标、18=--idx 表下标）",
+    );
+}
+
+/// GNU 范围设计符 `[first ... last] = value` 的**静态**初始化。
+///
+/// `init_list.rs` 的数组分支给范围设计符单独写了一份内联编码，只认标量：
+/// 聚合值被 `eval_const_expr` 当成不支持的表达式写成全 0，链式形式
+/// `[f ... l].field` 更是直接交给 `resolve_designator`（那里 Range 固定返回
+/// None）而被整项静默丢弃。内核 `ucounts_hashtable` 的
+/// `[0 ... 1023] = HLIST_NULLS_HEAD_INIT(0)` 正是这个形状 —— NULLS 哨兵（1）
+/// 退化成 NULL 后空链表不再“空”，`hlist_nulls_for_each_entry_rcu` 把 NULL
+/// 当节点读 `iter->uid`（+0x18），boot 在 devtmpfs 处 #PF。
+#[test]
+fn array_range_designator_init_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "array-range-designator-init",
+        include_str!("../fixtures/c/array_range_designator_init.c"),
+        "GNU 范围设计符的静态初始化丢值（失败码：1=顶层 range+聚合花括号、\
+         2=链式 [f ... l].field、4=标量 range 回归、8=部分 range、\
+         16=range+位域、32=range+char 数组元素、64=range+指针元素、\
+         128=range+复合字面量、256=与普通项混合/回退、\
+         512=内核 hlist_nulls 空表语义）",
+    );
+}
+
+/// §5.38：`PreservedDecl` 的初始化式按**基名**读家，而 `collect_uses_kind` 对它
+/// 返回空集 —— 这次读取在逐点活性里不存在。于是同一条聚合初始化里读到的两个
+/// 内联形参被判成互不干涉、绑到同一个物理号，后者把前者覆盖掉。内核形状是
+/// `struct netdev_notifier_info info = { .dev = dev, .extack = extack };`，
+/// boot 在 `dev_net(NULL)` 读 +0x108 处 #PF。
+///
+/// 旧产物实测：-O0/-O1 rc=0，-O2/-O3 rc=31（五个形态全红）。
+#[test]
+fn preserved_decl_init_readers_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "preserved-decl-init-readers",
+        include_str!("../fixtures/c/preserved_decl_init_readers.c"),
+        "PreservedDecl 初始化式的基名读者未计入活性（失败码：1=内核原形、\
+         2=三字段、4=嵌套聚合成员、8=循环体、16=复合字面量）",
+    );
 }

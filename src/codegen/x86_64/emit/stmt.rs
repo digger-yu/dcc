@@ -10,7 +10,247 @@ use crate::codegen::x86_64::{AbiClass, AggDst, Codegen, JumpKind};
 
 use crate::const_eval;
 
+// ---------------------------------------------------------------------------
+// 布局扰动旋钮（P13 阶段6 批0c；它们**不是**优化开关）
+// ---------------------------------------------------------------------------
+//
+// 为什么需要它们：本仓已经有一次「删 135 条 to-next `jmp`，静态变小、实测慢 3.8%」的
+// 负结果，而本机 PMU 全部不可用（`perf_event_paranoid=4`，`cycles`/`instructions`/
+// `branch-misses` 均 `<not supported>`，也没有 valgrind）。「只减取指体量」那一类改动
+// （冷路径外置、tail merging）因此在本机没有直接判据。唯一的出路是先量出本机
+// `d(runtime)/d(footprint)` 的斜率：用一组「语义逐字节相同、只有布局不同」的产物做
+// 滴定，再用斜率去折算某个改动的体量收益值多少 ms。这两个旋钮就是滴定用的砝码。
+//
+// 只用单字节 `nop`（`0x90`）：多字节 `nopw`/`cs` 形态会把
+// `scripts/check_asm_text_parity.sh`（它只跳精确 `nop`）直接打成 PARITY-FAIL，
+// 也会让主代理量 `E` 的 nop 过滤漏网。两个旋钮默认 0 ⇒ 一条指令都不发，
+// 产物与本改动之前逐字相同（`scripts/aa_layout.sh` 会断言这一点）。
+
+// std::sync::OnceLock 各自只读一次 env：布局规则在发射途中变化会让同一 TU 的
+// 两段按不同规则发射，那种产物没人能复现（与 `blockopt::level()` 同一条纪律）。
+fn fn_shift() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_FN_SHIFT"))
+}
+
+fn handler_pad() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_HANDLER_PAD"))
+}
+
+// 滴定砝码三：只加「一定会被执行」的 taken 分支，用来量 `d(runtime)/d(taken)`。
+//
+// 为什么必须单独有一个：`DCC_HANDLER_PAD` 加的是 nop 且放在标签**之前**，在
+// 计算转移的函数里（Lua 的每个 `L_OP_*` 都是跳表目标）永远不会被执行，它只能量
+// 体量敏感度；而本机没有 PMU，「每条 taken 分支值多少 ms」拿不到直接读数。
+// 没有这根砝码，方案 §7 第一条假绿（外置冷块只动字节不动分支）就无法识破。
+// 形状：在标签之后发 `jmp <fresh>; <fresh>:`，任何进入该标签的路径（fall-through
+// 或跳表）都会执行一次 taken 跳转，然后原样继续——不改任何寄存器、内存、标志。
+fn taken_pad() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_TAKEN_PAD"))
+}
+
+// 滴定砝码四：只加「会被执行但不分支」的指令（nop）。
+//
+// 为什么还要这一根：`DCC_TAKEN_PAD` 同时动了「每步执行条数」与「每步 taken 分支」两个轴，
+// 单靠它分不开两个斜率；`DCC_HANDLER_PAD` 只动体量（nop 在标签前，从不执行）。三根正交
+// 砝码联立才能解出 a·ΔKB + b·Δ(条/步) + c·Δ(taken/步) 的三个系数（`scripts/meta_gate.sh`）。
+fn exec_pad() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_EXEC_PAD"))
+}
+
+// 滴定砝码五：每步多 k 次**内存读改写**，用来单独给「内存操作」定价。
+//
+// 为什么不能共用 `DCC_EXEC_PAD`：那根砝码发的是 nop，在乱序核上几乎不花钱，它量出的是
+// 「每步一条廉价指令」的价格；而本仓真正要做的事（临时值零帧落脚）省的是
+// `mov [slot],r` + `mov r,[slot]` 这种带存储转发依赖的内存操作，两者差一个量级。没有
+// 这根砝码就只能拿条数斜率去推断，而条数斜率已经被两次实测（R_RAW、冷格外置）证伪。
+//
+// 发的形态是 `add QWORD PTR [r13-8], 0`（5 字节）：写回的值与读出的逐位相同，所以它对
+// 任何存在那个格子里的东西（整数/指针/浮点位模式）都是恒等变换，不会改变程序结果。
+// 选 -8 是因为帧基址以下的第一个槽必定在已分配帧内（`sub rsp, frame_size` 之后 r13 是帧基）。
+fn memop_pad() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_MEMOP_PAD"))
+}
+
+// 滴定砝码六：每步多 k 次**纯载入**（不写存、不改标志）。
+//
+// 为什么还要单独一根：`DCC_MEMOP_PAD` 发的是读改写（它写脏一个格子并造出存转发的依赖），
+// 而 P1 那一类改动消掉的是「无人等待的载入」（L1 命中，可并行）。两者差几倍：实测
+// RMW 每步一次值 30–75 ms，但拿 RMW 价格去给消载入定价，会把 P1 高估一个量级（已经
+// 因此判错过一次：按 RMW 价预期 45–110 ms，实测量只有 2 ms，还在噪声里）。没有这根
+// 砝码，「消一次载入值多少」就是一个没量过就拿来用的假设。
+//
+// 安全性：发到 `%rax`（求值累加器）。臂**入口**处 rax 是死的（现产物里每条臂尾都有一条
+// 恒死的 `mov rax,0` 就是同一事实），而 rax 不可能握着变量家（家只来自 POOL 与延伸池），
+// 也不参与跳表下标（那个走 rcx）⇒ 写了也没人读。位移选 -8：帧基址以下第一个槽必在已分配帧内。
+fn load_pad() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_LOAD_PAD"))
+}
+
+// 冷格外置开关（方案 §3 的 P2）。默认 0 ⇒ 一条都不外置，产物与改动前逐字节相同。
+// 用布尔而不是数量旋钮：这一项要判的是「搬走热区里的冷体到底值多少 ms」，旋钮开度
+// 会同时改变候选数量与布局，分不开。
+fn cold_outline() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_COLD_OUTLINE") != 0)
+}
+
+/// 冷尾合并的钳。抽成一个无状态函数不是为了复用，是为了能让用例钉住它真正的行为：
+/// 「体相同且汇合目标相同 ⇒ 合并」与「体相同但汇合目标不同 ⇒ 不合并」。
+///
+/// 后者在 `DCC_COLD_OUTLINE` 现在的 scheme 下是**构造上恒成立**的：每条外置臂的 `join`
+/// 就是它自己那个 `if` 后面的 `fresh_label()`（见 `Stmt::If` 臂的 `lend`），所以不同站点
+/// 的两条臂永远有不同的汇合标签。实测：`luaV_execute` 的 80 条臂体抽掉汇合 jmp 后只有
+/// **1 种**，而（体, 汇合目标）有 **80 类** ⇒ 合并对数为 0，不是量尺写错，是这个 scheme
+/// 下机会集为空。要拿到方案 §8.4 的「站点 80→≤10」只能走「尾合并（多一跳动态跳转）」
+/// 那条路，而 §6 已按实测（删 to-next jmp 慢 3.8%）把它列为明确不做。
+pub(crate) fn cold_arm_key(bytes: &[u8], rels: &[(u32, String)]) -> (Vec<u8>, Vec<(u32, String)>) {
+    (bytes.to_vec(), rels.to_vec())
+}
+
+/// 冷尾指纹合并旋钮（`DCC_COLD_MERGE`）。默认关：合并只在「字节 + 块内跳转目标」全等
+/// 时才动刀，它本身是安的，但它是**布局敏感**的一档（删一个体会移动后面所有块的
+/// 地址），而本仓量到过「静态变好、墙钟变差」两次（删 135 条 to-next jmp 慢 3.8%、
+/// `R_RAW` 11397 比 11366 慢）。默认值只由 `ab_pair.sh` 的同轮配对决定。
+pub(crate) fn cold_merge_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_COLD_MERGE") != 0)
+}
+
+fn read_layout_knob(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// 「纯常量表达式语句不发字节」是否启用（`DCC_DEAD_CONST_STMT`，默认关）。
+fn dead_const_stmt_ok() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| read_layout_knob("DCC_DEAD_CONST_STMT") != 0)
+}
+
 impl Codegen {
+    /// 这条表达式语句是不是「算完也没人看、算的过程也不碰世界」的常量？
+    ///
+    /// 白名单只放结构上不可能有副作用的形状，而不是「问 `expr_has_side_effects`」：
+    /// 那个谓词的默认臂是 `_ => false`（`StmtExpr`/内置函数因此被判为无副作用，而
+    /// 它们完全可能有 call），拿它当「不发字节」的判据就是一条静默错值的邀请。
+    ///
+    /// 故意不进名单的三条：
+    ///   * `SizeofTy`/`SizeofExpr`/`Alignof*` —— `sizeof(VLA)` 会真的**求值**维度表达式
+    ///     （C11 6.7.6.3p9，副作用计入），而表达式形态的维度在这里看不出来；
+    ///   * `Ident` —— 读 volatile 全局本身就是可观察的，而本函数只拿到表达式拿不到家表；
+    ///   * `Cond`/`Binop` —— 整数溢出是 UB，「不发」虽然合法但已超出本旋钮的射程
+    ///     （那属于常量折叠的活，不该在发射器里重做一遗）。
+    fn expr_is_dead_constant(e: &Expr) -> bool {
+        match e {
+            Expr::Int { .. } | Expr::Char { .. } | Expr::Float { .. } | Expr::String { .. } => true,
+            // 转换不能引入副作用（操作数已在上面递归筛过）。
+            Expr::Cast { e, .. } => Self::expr_is_dead_constant(e),
+            _ => false,
+        }
+    }
+    /// `goto *表[下标]` 且那张表的基址已常驻 `%rbp` ⇒ 只发一条
+    /// `jmp *(%rbp,%rcx,stride)`（阶段 6 批 4）。
+    ///
+    /// 返 `false` = 不合形状，调用方走原来的三步链。每一条拒接都必须是「退回原路」而不是
+    /// 「换个形态发出」：这一跳的落点错了就是跳进别的函数（实测同款症状是 SIGSEGV）。
+    ///
+    /// 与 [`crate::codegen::x86_64::emit::expr::Codegen::gen_expr_index_rvalue`] 的 SIB 快车道
+    /// 用**同一份**语义层描述符与同一个暂存号（`%rcx`），所以两条路算出的地址逐位相同；
+    /// 下标也只求值一次（`Expr::Index` 的下标可以有副作用，如 `disptab[*(pc++)]`）。
+    fn emit_hoisted_jumptable_jump(&mut self, expr: &Expr) -> bool {
+        let Some(sym) = self.disptab_base_reg_sym.clone() else {
+            return false;
+        };
+        let Some(site) = crate::ast_dispatch::indirect_table_site(expr) else {
+            return false;
+        };
+        // 报障用（`DCC_DUMP_JT=1`，只读一次 env）：两个常驻基址判定只在这一条路上发生，
+        // 把两边的名字都打出来才能看出「站点自己的表」与「常驻表」是否真的同一张
+        // （本轮就是靠这两行定到「不同名、同位置 ⇒ 绑错 mangled」这条链的）。
+        let resolved_site = self
+            .static_local_map
+            .resolve(&self.current_func_name, site.table);
+        if Self::dump_jt_enabled() {
+            eprintln!(
+                "JT| fn={} site_table={} resolved={:?} hoisted={:?}",
+                self.current_func_name, site.table, resolved_site, sym
+            );
+        }
+        // 站点读的那张表必须就是被常驻的那一张（源码名 → mangled 同一入口）。
+        if resolved_site != Some(sym.as_str()) {
+            return false;
+        }
+        // 段限定前缀只由原路那侧处理（`emit_load_global_indexed`），这里不抢。
+        // 静态局部不可能带 `__seg_*`，但判据不能靠「不可能」。
+        if self.global_seg_prefix(&sym).is_some() {
+            return false;
+        }
+        // 蹦床模式下也要让路：`jmp *sym(,%rcx,8)` 是**内存**间接跳转，内核的 retpoline
+        // 只覆盖寄存器形（gcc 的 `-mindirect-branch-register` 就是为它存在的），
+        // 所以这里不能把「读表项」并进跳转 —— 原路会先把目标读进寄存器再走蹦床。
+        if self.target.indirect_branch_thunk_extern {
+            return false;
+        }
+        use crate::semantics::{
+            compute_lvalue_address, determine_action, AddressBase, AddressContext, ByteOffset,
+            MaterializeAction,
+        };
+        let ctx = AddressContext {
+            is_nested: self.current_func_is_nested,
+        };
+        let desc = compute_lvalue_address(self, expr, &ctx);
+        if !matches!(determine_action(site.elem, true), MaterializeAction::LoadScalar) {
+            return false;
+        }
+        // 基址是这张表的符号、偏移是**单个**运行时下标项且无补数：与 SIB 快车道逐字同判据。
+        let (stride, idx) = match (desc.base, desc.offset) {
+            (
+                AddressBase::GlobalSymbolAddr { symbol_key },
+                ByteOffset::Runtime {
+                    mut terms,
+                    addend: 0,
+                },
+            ) => {
+                if symbol_key != sym || terms.len() != 1 {
+                    return false;
+                }
+                let term = terms.pop().expect("terms.len()==1 已在上面判过");
+                if !matches!(term.stride, 1 | 2 | 4 | 8) {
+                    return false;
+                }
+                (term.stride as u8, term.index)
+            },
+            _ => return false,
+        };
+        // 下标求值与原路逐字相同：同一个表达式（由描述符递出来，不是自己再拆一遍 AST）、
+        // 同一个暂存号 `%rcx`。原路紧接着把项读进 rax 再 `jmp *rax`，而这一条把「读」
+        // 并进了跳转：rax 不再承载目标地址，也没有任何后续指令读它。
+        let idx_reg: u8 = 1;
+        self.gen_expr(&idx, idx_reg);
+        // 不挂 gas：文本由 `opcode.rs` 里 `JmpRmMem` 的 render 分支给（与字节同源）。
+        if !self.emit_insn(&Insn::jmp_rm_mem_sib(5, idx_reg, stride)) {
+            // 到这里意味着编码器拒了这个形态（号与乘数都已在上面筛过，理论上不可达）。
+            // 兜底只有一条规矩：**必须仍然发出一条跳转**。只报错不跳会把这条分派落到
+            // 下一条指令上，那比错值更难查。原路那两条本来就编得出（mov 那侧带 disp8）。
+            self.emit_load_global_indexed(0, idx_reg, &sym, stride, site.elem);
+            // 兜底那条形同样是「先把目标读进 %rax 再跳」，寄存器形可以走蹦床。
+            if let Some(thunk) = self.indirect_thunk_sym(0) {
+                self.jmp_external(&thunk);
+            } else {
+                self.emit_insn(&Insn::jmp_rm_reg(0)); // jmp *%rax
+            }
+        }
+        true
+    }
+
     /// 记录「本条语句的起始 PC ↔ 源码行」，供 `.debug_line` 用（Phase 6.2 收尾）。
     ///
     /// 为什么以前没有：x86_64 后端只在内联 asm 的发射路径里记过行号（`asm/emit.rs` 那两张
@@ -52,6 +292,23 @@ impl Codegen {
             }
         }
         self.stmt_line_entries.push((pc, line));
+    }
+
+    /// 发一条**互斥分支 / 循环体**语句，并在结束时回收它新增的 sret/物化槽。
+    ///
+    /// 为什么需要它：`gen_block_items` 已经对同层兄弟做了 mark/restore，而 `if` 的两个臂、
+    /// 循环体这些**互斥**子语句以前提前不走这条路：于是 `if (c) a = g(); else *x = g();`
+    /// 会把两臂的槽**叠加**，而规划期 `sret_bytes_stmt` 对 `If` 取的是 `max(then, else)`（两臂
+    /// 不同时存活本来就是事实），两边口径不一致 ⇒ 发射期 `E1128`（实测
+    /// `gcc.c-torture/execute/pr51877.c` 的 `foo`：预算 64B、实际 112B）。旧行为靠帧底那堆
+    /// 无条件预留吸掉了这笔账，§5.12 把预留改成按需后现形。
+    ///
+    /// 不变式与 `gen_block_items` 同一条：sret/物化槽只在一条语句（这里是整个臂）内存活，
+    /// 出臂即死；条件、选择子等外层槽在 `mark` 之前就已分配，不会被这里的回收推平。
+    fn gen_stmt_scoped(&mut self, s: &Stmt) {
+        let mark = self.save_sret_watermark();
+        self.gen_stmt(s);
+        self.restore_sret_watermark(mark);
     }
 
     pub fn gen_stmt(&mut self, s: &Stmt) {
@@ -348,13 +605,26 @@ impl Codegen {
                                             // 数据用（实测 `return va_arg(ap, struct Pair64)`
                                             // 的 `p.a` = 临时槽地址、`p.b` = 残留 rdx）。
                                             // D135 f9 返工: 「rax 里是数据还是缓冲区地址」
-                                            // 只准问单一真源 `rvalue_is_buffer_addr` (覆盖
-                                            // Call / VaArg / Assign / StmtExpr / CompoundLit),
-                                            // 不得在返回端另立一份只认 VaArg 的形态队集 ——
-                                            // 实测漏掉的 `return *d = s;` 与 `return ({y;})`
-                                            // 都把缓冲区地址当数据交付 (静默错值)。
-                                            let rax_is_agg_addr = Self::rvalue_is_buffer_addr(e);
-                                            self.gen_expr(e, 0);
+                                            // 只准问单一真源 `rvalue_is_buffer_addr`（覆盖
+                                            // Call / VaArg / Assign / StmtExpr / CompoundLit /
+                                            // Cond / Cast，并含 D340 的复数轴），不得在返回端
+                                            // 另立一份只认 VaArg 的形态队集 —— 实测漏掉的
+                                            // `return *d = s;` 与 `return ({y;})` 都把缓冲区
+                                            // 地址当数据交付。
+                                            //
+                                            // 上游补的这一半也要留：`gen_expr` 对 lvalue
+                                            //（Index/Member/Deref）交的是**对象地址**，而
+                                            // `rvalue_is_buffer_addr` 按「源分支各自取址」的
+                                            // 约定把它们挡在门外；返回端没有那些分支，必须
+                                            // 在此显式算 true 再从 [rax] 读回值（pr82388：
+                                            // `return h[29];` 曾把地址字节当返回值交出去）。
+                                            let rax_is_agg_addr = matches!(
+                                                e,
+                                                Expr::Index { .. }
+                                                    | Expr::Member { .. }
+                                                    | Expr::Deref { .. }
+                                            ) || Self::rvalue_is_buffer_addr(e);
+                                            self.gen_expr(e, Self::EVAL_BASE);
                                             if rax_is_agg_addr {
                                                 // 先取高 8 再取低 8: 后一条会覆写 rax
                                                 self.emit_insn(&Insn::mov_rm_mem(
@@ -457,22 +727,19 @@ impl Codegen {
                                 }
                             }
                             // Small struct (<=8B) returned as value in rax.
-                            // CompoundLit/InitList gen_expr returns an ADDRESS
-                            // in rax; we must load the VALUE from that address.
+                            // CompoundLit/InitList gen_expr returns an ADDRESS in rax;
+                            // we must load the VALUE from that address.
                             //
-                            // D152: 这条形态判断**必须问单一真源**
-                            // `agg_retval_src_is_init_form` (其内部先 `skip_noop_casts`
-                            // 再认 CompoundLit/InitList), 不得在此留一份**不剥壳**的
-                            // `matches!(e, ...)`: `return (struct S)(struct S){…}` 的复
-                            // 合字面量外裹一层同型 no-op `Cast`, 旧判据因此判假、省掉
-                            // 「从 rax 地址回读值」这一步, rax 停在 `lea 槽,%rax` 上 ——
-                            // 实测把复合字面量临时槽的**栈地址当返回值**交出 (rc=0、
-                            // 0 警告, 尺寸 ∈ {1,2,4,8} 时逐次可变)。同文件的 >8 侧在
-                            // D135 f9 返工就统一到剥壳口径 (先算一次 `ecl` 再问该真源),
-                            // 本行是同一轴上最后一处未归一的重复判据。
+                            // D152: 剥壳判据只准问 `agg_retval_src_is_init_form`（内部先
+                            // `skip_noop_casts` 再认 CompoundLit/InitList），不得留一份
+                            // 不剥壳的 `matches!(e, ...)`：`return (struct S)(struct S){…}`
+                            // 会省掉「从 rax 地址回读值」这一步，把临时槽栈地址当返回值。
+                            // 上游 §5.15 的交付轴同样要并：`return ({…; t;})`（2 B 结构）
+                            // 在 rax 里也是地址，只列 CompoundLit|InitList 会漏掉它。
                             if matches!(&ret_ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
                                 && ret_sz <= 8
-                                && Self::agg_retval_src_is_init_form(e)
+                                && (Self::agg_retval_src_is_init_form(e)
+                                    || Self::rvalue_is_buffer_addr(e))
                             {
                                 match ret_sz {
                                     1 => {
@@ -661,7 +928,12 @@ impl Codegen {
                             // than int, the BinOp result may have extra bits
                             // in the register that must be cleared.
                             let ret_bits = func_ret_ty.size() * 8;
-                            if func_ret_ty.is_int() && ret_bits < 64 {
+                            if matches!(&func_ret_ty, Type::Bool) {
+                                // `_Bool` 返回值不是「无符号 8 位整数」：C11 6.3.1.2p1
+                                // 要求归一化为 `(value != 0)`。按宽度截断会把
+                                // `return 512;` 变成 return 0（§5.30，夹具 `gfun()`）。
+                                self.emit_normalize_bool(0);
+                            } else if func_ret_ty.is_int() && ret_bits < 64 {
                                 let is_signed = Self::is_signed_int(&func_ret_ty);
                                 match ret_bits {
                                     8 if is_signed => {
@@ -807,8 +1079,21 @@ impl Codegen {
                 self.emit_func_epilogue();
             },
             Stmt::Expr { e, .. } => {
-                if !self.gen_unknown_builtin_stmt(e) {
+                // 纯常量表达式语句一个字节都不发。存在于这里的理由不是「省字节」而是
+                // 这类语句本来就没有可观察效果：`lua_assert(c)` 在非调试构建下展开成
+                // `((void)0)`（llimits.h:111），而 Lua 主循环每条臂都带它一份 ⇒ 实测
+                // `luaV_execute` 里有 79 条 `mov rax,0x0`（每条 7B，共 553B）排在「刚算完
+                // 地址就跳走」的位置上，而 %rax 在下一次求值前没有任何读者。SQLite 的同型
+                // 宏更多。按方案 §5 的纪律先走旋钮（默认关），墙钟判过再谈默认位。
+                if dead_const_stmt_ok() && Self::expr_is_dead_constant(e) {
+                    // 什么都不发。不开旋钮时走下面原路，逐字节与今天相同。
+                } else if !self.gen_unknown_builtin_stmt(e) {
+                    // 表达式语句的值没人要（P13 阶段1 的 Discarded 语境）：带上这个上下文
+                    // 去求值，赋值臂末尾的宽度归约就能省掉。`gen_expr` 入口会把它消费掉，
+                    // 所以只有本节点看得到，嵌套子表达式一律当「值要用」。
+                    self.value_is_dead = true;
                     self.gen_expr(e, Self::EVAL_BASE);
+                    self.value_is_dead = false;
                 }
             },
             Stmt::If {
@@ -819,48 +1104,114 @@ impl Codegen {
                 // 条件为真时不应生成对 __compiletime_assert_N 的调用
                 //
                 // 注意: 不能简单跳过死分支, 因为其中可能包含 goto 目标标签.
-                // 如果死分支含有标签, 必须正常生成该分支代码.
-                if let Ok(cv) = const_eval::eval(cond) {
+                // 如果死分支含有标签, 必须正常生成该分支代码. 但死分支只允许
+                // 经 goto 进入: 必须用一条 jmp 越过整段, 否则落空路径会顺进来
+                // (实测 `if (0) { L: g = 1; }` 把 g 置 1; pr110176.c 因此死循环).
+                let emit_dead_branch = |this: &mut Self, s: &Stmt| {
+                    let skip = this.fresh_label();
+                    this.jmp_rel32(&skip, JumpKind::Jmp);
+                    this.gen_stmt_scoped(s);
+                    this.label(&skip);
+                };
+                // 常量折叠必须**先过可丢性闸门**：`const_eval` 对 `Expr::Assign` 走「返回
+                // 右值」的宽松口径，若直接拿结果顶替条件，`if ((v = 7) != 0)` 会被算成常量真，
+                // store 与比较一起消失（实测 `v` 停在初值，gcc 为 7）。判据唯一出处：
+                // `semantics::dropping_value_is_safe`。
+                let folded_cond = if crate::semantics::dropping_value_is_safe(cond) {
+                    const_eval::eval(cond).ok()
+                } else {
+                    None
+                };
+                if let Some(cv) = folded_cond {
                     let has_labels_in_then = Self::stmt_contains_label(then_);
                     let has_labels_in_else = else_
                         .as_ref()
                         .map_or(false, |s| Self::stmt_contains_label(s));
                     if cv != 0 {
                         // condition is true
-                        self.gen_stmt(then_);
+                        self.gen_stmt_scoped(then_);
                         // else 分支里可能含被 then 分支 goto 跳转的标签（如 20030503-1.c:
                         // `if (1) goto foo; else { foo: ... }`），必须也发射 else 分支。
                         if has_labels_in_else {
                             if let Some(el) = else_ {
-                                self.gen_stmt(el);
+                                emit_dead_branch(self, el);
                             }
                         }
-                    } else if has_labels_in_then {
-                        // condition is false but then-body has labels that
-                        // external gotos may target — must generate it
-                        self.gen_stmt(then_);
-                    } else if let Some(el) = else_ {
-                        // condition is false, no labels in then-body
-                        self.gen_stmt(el);
+                    } else {
+                        // condition is false: else 是活路径, then 是死分支
+                        // (只作 goto 目标存在, 不得顶替 else)。
+                        if has_labels_in_then {
+                            if else_.is_some() {
+                                // 死 then 后紧跟活 else: 落空路径跳到 else, 但经
+                                // goto 进入死 then 后必须**越过 else** (jmp end),
+                                // 否则会顺落进 else (pr17078-1.c: goto 进
+                                // `if(0){L:i=0;}else i=1;` 曾顺落得 i=1 → abort)。
+                                let to_else = self.fresh_label();
+                                let end = self.fresh_label();
+                                self.jmp_rel32(&to_else, JumpKind::Jmp);
+                                self.gen_stmt_scoped(then_);
+                                self.jmp_rel32(&end, JumpKind::Jmp);
+                                self.label(&to_else);
+                                if let Some(el) = else_ {
+                                    self.gen_stmt_scoped(el);
+                                }
+                                self.label(&end);
+                            } else {
+                                // 无 else: 死分支只需被一条 jmp 越过, 顺落即跳过。
+                                emit_dead_branch(self, then_);
+                            }
+                        } else if let Some(el) = else_ {
+                            self.gen_stmt_scoped(el);
+                        }
                     }
-                    // else: condition is false, no labels, no else → skip
                 } else {
-                    self.gen_expr(cond, Self::EVAL_BASE);
-                    self.emit_truth_flags(&cond.ty());
                     let le = self.fresh_label();
                     let lend = self.fresh_label();
-                    self.jmp_rel32(&le, JumpKind::Je);
-                    self.gen_stmt(then_);
-                    // Skip dead jmp when then-body ends with return
-                    let then_ends_ret = Self::stmt_ends_with_return(then_);
-                    if !then_ends_ret {
-                        self.jmp_rel32(&lend, JumpKind::Jmp);
+                    // 条件进分支语境：`&&`/`||`/`!`/`!= 0` 在 [gen_cond_jump_to] 里
+                    // 按短路拆成直生 jcc，不再把每个比较材料化成 0/1 再 test。
+                    //
+                    // 冷侧下沉（`DCC_COLD_OUTLINE=1`，默认关）：条件最外层写着「这条边
+                    // unlikely」且无 else、体 又不含 cleanup/VLA/asm/受保护调用时，把 then 体
+                    // 搬到函数尾，热路径改成 fall-through。两条收益分开算：
+                    //   * 热区字节下降（本机标定斜率 a≈11 ms/KB，且冷体本来就在两条热臂之间）；
+                    //   * 原本「跳过冷体的那条 taken jcc」变成不跳的 fall-through。
+                    // 极性反转后只在条件为真时去冷块，冷块末尾跳回 `lend`，与原地发射逐路径等价。
+                    let outline_cold = cold_outline()
+                        && else_.is_none()
+                        && Self::cond_marked_cold(cond)
+                        && !Self::cold_outline_blocked(then_);
+                    if outline_cold {
+                        self.gen_cond_jump_to(cond, &le, true);
+                        // `lend` 就在原地：热路 fall-through 到它，冷块从函数尾跳回它。
+                        self.label(&lend);
+                        self.cold_arms
+                            .push(crate::codegen::x86_64::codegen::ColdArm {
+                                entry: le,
+                                body: (**then_).clone(),
+                                join: Some(lend),
+                                loop_continue: self.loop_continue.clone(),
+                                loop_break: self.loop_break.clone(),
+                                break_targets: self.break_targets.clone(),
+                            });
+                    } else {
+                        self.gen_cond_jump_to(cond, &le, false);
+                        self.gen_stmt_scoped(then_);
+                        // Skip dead jmp when then-body ends with return
+                        let then_ends_ret = Self::stmt_ends_with_return(then_);
+                        // **不要**在这里追加「无 else 就不发这条 jmp」的 to-next 抑制：
+                        // 实测 luaV_execute 里能删掉 135 条（静态 −675 字节），但 fib(32) 反而
+                        // 慢 3.8%（同机交替 best-of-9：min 310.9→322.6ms）—— 那 5 字节×135 的
+                        // 位置移动把热循环体推离了原有对齐，布局代价远大于省下一条恒定 Taken 跳。
+                        // 数据与结论见 .trae/documents/x86_64-p13-hot-path-emission-optimization-plan.md §2。
+                        if !then_ends_ret {
+                            self.jmp_rel32(&lend, JumpKind::Jmp);
+                        }
+                        self.label(&le);
+                        if let Some(el) = else_ {
+                            self.gen_stmt_scoped(el);
+                        }
+                        self.label(&lend);
                     }
-                    self.label(&le);
-                    if let Some(el) = else_ {
-                        self.gen_stmt(el);
-                    }
-                    self.label(&lend);
                 }
             },
             Stmt::While { cond, body, .. } => {
@@ -872,10 +1223,8 @@ impl Codegen {
                 self.break_targets.push((le.clone(), false));
                 self.maybe_align_loop();
                 self.label(&ls);
-                self.gen_expr(cond, Self::EVAL_BASE);
-                self.emit_truth_flags(&cond.ty());
-                self.jmp_rel32(&le, JumpKind::Je);
-                self.gen_stmt(body);
+                self.gen_cond_jump_to(cond, &le, false);
+                self.gen_stmt_scoped(body);
                 self.jmp_rel32(&ls, JumpKind::Jmp);
                 self.label(&le);
                 self.loop_continue = sc;
@@ -889,8 +1238,21 @@ impl Codegen {
                 body,
                 ..
             } => {
+                // for-init 的声明语句被 parser 合成一个 `Stmt::Block`，但按 C 语义它的
+                // 作用域是**整个 for 语句**（跨迭代存活），不是那个合成块。旧写法直接
+                // `gen_stmt_scoped(init)` ⇒ 块臂就地 begin/end 配对，带 cleanup 属性的
+                // 变量（内核 `__scoped_guard` 的锁对象就是它）构造/析构背靠背发生在
+                // 循环体之前，体整段跑在锁外（报告 §5.36）。这里把收尾挪到循环出口。
+                let cleanup_base = self.begin_cleanup_scope();
                 if let Some(i) = init {
-                    self.gen_stmt(i);
+                    if let Stmt::Block { b, .. } = &**i {
+                        // 只发声明本身，**不**关作用域：cleanup 留到 `le` 处统一发。
+                        let mark = self.save_sret_watermark();
+                        self.gen_block_items(&b.items);
+                        self.restore_sret_watermark(mark);
+                    } else {
+                        self.gen_stmt_scoped(i);
+                    }
                 }
                 let ls = self.fresh_label();
                 let le = self.fresh_label();
@@ -902,17 +1264,22 @@ impl Codegen {
                 self.maybe_align_loop();
                 self.label(&ls);
                 if let Some(c) = cond {
-                    self.gen_expr(c, Self::EVAL_BASE);
-                    self.emit_truth_flags(&c.ty());
-                    self.jmp_rel32(&le, JumpKind::Je);
+                    self.gen_cond_jump_to(c, &le, false);
                 }
-                self.gen_stmt(body);
+                self.gen_stmt_scoped(body);
                 self.label(&lst);
                 if let Some(s) = step {
+                    // for 的 step 也是表达式语句：值同样没人读。
+                    self.value_is_dead = true;
                     self.gen_expr(s, Self::EVAL_BASE);
+                    self.value_is_dead = false;
                 }
                 self.jmp_rel32(&ls, JumpKind::Jmp);
                 self.label(&le);
+                // 循环出口（条件假 / break）就是 for 语句作用域结束处：
+                // 在这里发 for-init 声明的 cleanup，`return` 走各 return 站点的
+                // emit_cleanup_range（登记此刻还在栈上）。
+                self.end_cleanup_scope(cleanup_base);
                 self.loop_continue = sc;
                 self.loop_break = sb;
                 self.break_targets.pop();
@@ -930,11 +1297,9 @@ impl Codegen {
                 self.break_targets.push((le.clone(), false));
                 self.maybe_align_loop();
                 self.label(&ls);
-                self.gen_stmt(body);
+                self.gen_stmt_scoped(body);
                 self.label(&lc);
-                self.gen_expr(cond, Self::EVAL_BASE);
-                self.emit_truth_flags(&cond.ty());
-                self.jmp_rel32(&ls, JumpKind::Jne);
+                self.gen_cond_jump_to(cond, &ls, true);
                 self.label(&le);
                 self.loop_continue = sc;
                 self.loop_break = sb;
@@ -983,6 +1348,16 @@ impl Codegen {
                         13,
                         10,
                     ));
+                    // 还得把 %rsp 拉回父帧底：父函数的尾声是 `add $帧长,%rsp;
+                    // pop %r13; ret`（objtool/ORC 要的形态），而此刻 %rsp 还停在
+                    // 子函数帧里。少了这一句，`add` 加完就跑到帧外，`pop` 拿到
+                    // 垃圾、`ret` 跳到垃圾（实测 gcc.c-torture 的 920428-2 /
+                    // 920501-7 / pr24135 / pr51447 全部段错误）。
+                    // 父函数若走的是 `mov %r13,%rsp` 或对齐帧尾，那两条路径自己
+                    // 会重建 %rsp，这里的 lea 不碍事。
+                    if let Some(frame) = self.nonlocal_parent_frame {
+                        self.emit_insn(&Insn::lea_reg_base_disp(4, 13, -(frame as i32)));
+                    }
                 }
                 // non-local goto: label 定义在父函数里, 必须用父函数名作为命名空间,
                 // 否则 c_label_to_asm 生成 `.Ll_<child>_<label>` 而父函数发射
@@ -994,7 +1369,38 @@ impl Codegen {
             },
             Stmt::Label { name, stmt, .. } => {
                 let lbl = self.c_label_to_asm(&name.name);
+                // 滴定砝码二在计算转移函数上的对应位：插在标签**之前**，任何从跳表
+                // 进来的路径都跳过它们 ⇒ 只长体量、不动态执行（与 `aa_layout.sh` 2b)
+                // 的可达断言一致）。默认 0 ⇒ 一条不发，产物与本改动前逐字相同。
+                for _ in 0..handler_pad() {
+                    self.nop();
+                }
                 self.label(&lbl);
+                // 滴定砝码六：纯载入（只写 rax，不写存不改标志）。
+                for _ in 0..load_pad() {
+                    self.emit_insn(&crate::codegen::x86_64::insn::Insn::raw(&[
+                        0x49, 0x8B, 0x45, 0xF8,
+                    ]));
+                }
+                // 滴定砝码五：恒等内存读改写（只改内存不改任何寄存器/标志的语义值）。
+                // REX 必须是 0x49 = W|B：rm=5 + mod=01 在无 REX.B 时解成 `[rbp-8]`（跳表基址，
+                // 会越界），有 REX.B 才是 `[r13-8]`。本行写错过一次，靠 objdump 回查才拦下。
+                for _ in 0..memop_pad() {
+                    self.emit_insn(&crate::codegen::x86_64::insn::Insn::raw(&[
+                        0x49, 0x83, 0x45, 0xF8, 0x00,
+                    ]));
+                }
+                // 滴定砝码四：标签后、taken 砝码前，发 k 条会执行但不分支的 nop。
+                for _ in 0..exec_pad() {
+                    self.nop();
+                }
+                // 滴定砝码三：插在标签**之后**，所以无论 fall-through 还是跳表进入都会
+                // 执行这一次 taken 分支。默认 0 ⇒ 不发。
+                for _ in 0..taken_pad() {
+                    let p = self.fresh_label();
+                    self.jmp_rel32(&p, JumpKind::Jmp);
+                    self.label(&p);
+                }
                 self.gen_stmt(stmt);
             },
             // C++ 零成本异常: 受保护调用。LSDA call-site 区间就是被包装调用语句
@@ -1226,6 +1632,12 @@ impl Codegen {
                 } else {
                     self.jmp_rel32(&l_break, JumpKind::Jmp);
                 }
+                // 滴定砝码一：全体子句体位移 n 字节。位置在分派链末尾那条**无条件 jmp**
+                // 之后 ⇒ 这段 nop 只能被跳过、不会被落入（唯一例外是有 prelude 的
+                // switch，见 `fn_shift` 头注释，测量脚本会把那种 TU 排除）。
+                for _ in 0..fn_shift() {
+                    self.nop();
+                }
                 // 发射前驱段: `switch(x){ foo: case 1: ... }` 中 foo: 等出现在
                 // 第一个 case 之前的普通语句/标签。按 C 语义它们物理排在第一个
                 // case 体之前 (fall-through 到第一个 case), 同时也能被 goto 直接命中。
@@ -1240,6 +1652,13 @@ impl Codegen {
                 // default 自身向下落入后继子句的边 (sqlite OP_MakeRecord
                 // 的 default-first switch 即因此只写入 8 字节中的 2 字节)。
                 for (case, l_case) in &clause_bodies {
+                    // 滴定砝码二：每个子句标签前插 k 字节。上一个子句以无条件跳转或
+                    // return 收尾时这段 nop 不执行；**fall-through 进来的子句会真的执行
+                    // 它们**，所以这是「footprint + 少量 nop」的混合扰动，斜率口径以
+                    // `DCC_FN_SHIFT` 为准，本旋钮用来区分「对齐」与「体量」两种效应。
+                    for _ in 0..handler_pad() {
+                        self.nop();
+                    }
                     match l_case {
                         Some(l) => self.label(l),
                         None => self.label(&l_default),
@@ -1248,12 +1667,23 @@ impl Codegen {
                     self.gen_block_items(&case.body.items);
                 }
                 // break 出口: switch 值保存在帧内槽, 无需弹栈
+                // `l_end` 紧贴 `l_break`，这条 jmp 看起来是 to-next 冗余，但和上面 If 那一支
+                // 同属已实测**删了会变慢**的一类（布局/对齐代价），保留原形状。
                 self.label(&l_break);
                 self.jmp_rel32(&l_end, JumpKind::Jmp);
                 self.label(&l_end);
                 self.break_targets.pop();
             },
             Stmt::GotoIndirect { expr, .. } => {
+                // 区的出口之三（方案 §3 S4）：`goto *表[…]` 的落点不在本区的线性序里，
+                // 区内推迟的存出必须先发。分派尾部在解释器热路径上每步都走，
+                // 少插这一句就是「上一个区的值被下一个 opcode 读到」。
+                self.region_flush();
+                // 批 4：表基址常驻 `%rbp` 时，整条分派塌成一条 `jmp *(%rbp,%rcx,8)`。
+                // 不合形状则原样往下走（原路自己也会因为基址已常驻而少一条 lea）。
+                if self.emit_hoisted_jumptable_jump(expr) {
+                    return;
+                }
                 // goto *expr: 计算目标地址并跳转
                 self.gen_expr(expr, Self::EVAL_BASE); // rax = 目标地址
                                                       // 步骤 3: 走类型化 Jmp{target: Reg(0=rax), pending_rel: false} → FF /4 rax.
@@ -1268,7 +1698,10 @@ impl Codegen {
                     },
                     &[],
                 );
-                if !self.emit_insn(&insn) {
+                // `goto *ptr` 也是 C 层面的间接分支，同一条蹦床判据。
+                if let Some(thunk) = self.indirect_thunk_sym(0) {
+                    self.jmp_external(&thunk);
+                } else if !self.emit_insn(&insn) {
                     self.emit_insn(&Insn::jmp_rm_reg(0)); // jmp rax
                 }
             },
@@ -1336,12 +1769,91 @@ impl Codegen {
     }
 
     pub fn gen_block_items(&mut self, items: &[BlockItem]) {
+        // static local 的可见性也是块作用域的: 声明处绑定、出块还原。
+        // 不还原就是「内层同名 static 胜出后一直霸着外层引用」(与 var_map 同构)。
+        self.push_static_scope();
         for it in items {
             // 每个 block-item 从当前水位开始, 结束时回收其新增槽位
             // (与 max_sret_bytes 静态扫描的 item 边界一一对应)。
             let mark = self.save_sret_watermark();
             self.gen_block_item(it);
             self.restore_sret_watermark(mark);
+        }
+        self.pop_static_scope();
+    }
+
+    /// 把记下的冷块发到当前位置。调用点必须是**函数尾声之后、`func_end` 之前**：
+    /// 尾声以 `ret` 收尾 ⇒ 控制流不可能顺落到冷块区；而 `func_end` 之后的字节会被
+    /// `func_sizes` 切片（`codegen.rs` 的 `.text` 分段与 st_size）裁掉，所以晚一步就丢代码。
+    ///
+    /// 逆序弹出是可以的：每条冷臂自带入口/汇合标签，彼此之间没有顺序关系。
+    pub(crate) fn flush_cold_arms(&mut self) {
+        // 冷尾指纹合并（方案 §3 S6 的第二半）：两条外置块只有在包**它自己的汇合跳转**
+        // 都逐字相同时才能共用一个副本。判据必须是「字节 + 本块内发出的跳转目标名」
+        // 两件事一起：只看字节会把「跳到不同汇合点、但码列凑巧相同」的两块合并，
+        // 那直接是错控制流。
+        //
+        // 合并的落点不是重写发射：`jmp_rel32` 的目标名在 `pending` 里，直到函数结束
+        // 才解成偏移。所以丢掉一个重复体时，只需把它的入口标签定到规范体的偏移上，
+        // 早就发出的那些跳转会自动指过去。
+        let merge = crate::codegen::x86_64::emit::stmt::cold_merge_on();
+        let mut seen: std::collections::HashMap<(Vec<u8>, Vec<(u32, String)>), u64> =
+            std::collections::HashMap::new();
+        while let Some(arm) = self.cold_arms.pop() {
+            let start = self.pos() as usize;
+            let pend_start = self.pending.len();
+            // 恢复发射现场：体里的 break/continue 必须解到「它在 AST 里的那个循环/switch」，
+            // 而不是函数尾当时留下的栈。
+            let sc = std::mem::replace(&mut self.loop_continue, arm.loop_continue.clone());
+            let sb = std::mem::replace(&mut self.loop_break, arm.loop_break.clone());
+            let bt = std::mem::replace(&mut self.break_targets, arm.break_targets.clone());
+            self.label(&arm.entry);
+            // 每条冷臂都是独立的：它的 sret/物化槽不能叠到下一条臂上（与 `sret_bytes_stmt` 对 Switch 取
+            // max(各臂) + 选择子槽 的口径一致）。
+            self.gen_stmt_scoped(&arm.body);
+            if let Some(j) = &arm.join {
+                if !Self::stmt_ends_with_return(&arm.body) {
+                    self.jmp_rel32(j, JumpKind::Jmp);
+                }
+            }
+            self.break_targets = bt;
+            self.loop_continue = sc;
+            self.loop_break = sb;
+            if !merge {
+                continue;
+            }
+            let end = self.pos() as usize;
+            if end <= start {
+                continue;
+            }
+            // 本块内发出的跳转（包含块尾那个汇合 `jmp`）逐条入钳：偏移按**块内**算，
+            // 否则两个内容相同但位置不同的块永远对不上。
+            let mut rels: Vec<(u32, String)> = self.pending[pend_start..]
+                .iter()
+                .map(|p| ((p.at as usize - start) as u32, p.target.clone()))
+                .collect();
+            rels.sort();
+            let key = cold_arm_key(&self.code[start..end], &rels);
+            if let Some(&canon) = seen.get(&key) {
+                // 重复：回退刚发的字节、本块的 pending 项与块内标签，把入口标签
+                // 定到规范体上。回退范围严格从 `start` 起，所以上方已发代码的偏移
+                // 一个都不会漂。
+                self.code.truncate(start);
+                self.pending.truncate(pend_start);
+                let drop: Vec<String> = self
+                    .labels
+                    .iter()
+                    .filter(|(_, &v)| v >= start as u64 && v != canon)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in drop {
+                    self.labels.remove(&k);
+                }
+                self.labels.insert(arm.entry.clone(), canon);
+                self.cold_merged += 1;
+                continue;
+            }
+            seen.insert(key, start as u64);
         }
     }
 
@@ -1382,15 +1894,49 @@ impl Codegen {
         self.cleanup_vars.len()
     }
 
-    /// 出块：按 LIFO 发出本作用域内登记的 cleanup 调用。
+    /// 出块：按 LIFO 发出本作用域内登记的 cleanup 调用，并消费掉登记。
     pub fn end_cleanup_scope(&mut self, base: usize) {
-        while self.cleanup_vars.len() > base {
-            if let Some((var_name, fn_name)) = self.cleanup_vars.pop() {
-                // 发射: lea rdi, [r13 + offset]; call fn_name
-                let off = self.var_offset(&var_name);
-                self.emit_lea_r13(7, off); // rdi = &var
-                self.call_label(&fn_name);
-            }
+        self.emit_cleanup_range(base);
+        self.cleanup_vars.truncate(base);
+    }
+
+    /// 按 LIFO 发出 `[base, len)` 区间的 cleanup，但**不**消费登记。
+    ///
+    /// 为什么要两个入口：登记栈是全局单份，而一个函数有**多条**退出路径 —— 每个 `return`
+    /// 站点都内联一份尾声。消费式的 `end_cleanup_scope` 只在第一条被发射的路径上发得出
+    /// 来，后面的路径拿到的是空栈（实测 `int o __attribute__((cleanup(c1))) = 1;
+    /// if (flag) return 5; return 6;`：`return 5` 那条跑了，`return 6` 那条不跑，而
+    /// gcc 两条都跑）。块出口仍是「离开一次」的语义，所以它继续用消费式。
+    pub fn emit_cleanup_range(&mut self, base: usize) {
+        let mut i = self.cleanup_vars.len();
+        while i > base {
+            i -= 1;
+            let (var_name, fn_name) = self.cleanup_vars[i].clone();
+            // 发射: lea rdi, [r13 + offset]; call fn_name
+            let off = self.var_offset(&var_name);
+            self.emit_lea_r13(7, off); // rdi = &var
+            self.call_label(&fn_name);
+        }
+    }
+
+    /// `char arr[N] = "literal"`：把字面量的**内容**逐字节写进数组，余下零填充。
+    ///
+    /// 不能走 `gen_aggregate_assign`：那条路把 `Expr::String` 求值成一个地址
+    /// （.rodata 里的指针值），再按聚合体整体搬运，于是数组里装的是**指针的字节**
+    /// 而不是字符串——`zipfileGetMode` 就是这么把 `-rw-r--r--` 读成 `@` 的。
+    pub(crate) fn gen_char_array_str_init(&mut self, name: &str, ty: &Type, data: &[u8]) {
+        let arr_size = ty.size();
+        let off = self.var_offset(name);
+        let copy_len = data.len().min(arr_size);
+        // 复制字符串字节到栈上数组
+        for (i, &byte) in data[..copy_len].iter().enumerate() {
+            self.mov_imm(0, byte as i128);
+            self.emit_store(0, off + i as i64, 1);
+        }
+        // 零填充剩余元素
+        for i in copy_len..arr_size {
+            self.mov_imm(0, 0i128);
+            self.emit_store(0, off + i as i64, 1);
         }
     }
 
@@ -1401,6 +1947,9 @@ impl Codegen {
         match it {
             BlockItem::Stmt(s) => self.gen_stmt(s),
             BlockItem::Decl(Decl::Var(v)) => {
+                // 先把名字绑到**这一份** static 上 (若有), 再走下面的早返。
+                // 绑在早返之后就是死代码: 纯静态初始化的 static 只走这一个点。
+                self.bind_static_local(v);
                 // extern 声明不分配栈槽, 仅作为全局符号引用标记
                 if v.is_extern && v.init.is_none() {
                     return;
@@ -1437,33 +1986,12 @@ impl Codegen {
                         .static_local_map
                         .needs_runtime_init(&self.current_func_name, &v.name.name)
                 {
-                    if let Some(init) = &v.init {
-                        // 数组型 static local (如 `static const void *l[] = {&&a, &&b};`):
-                        // InitList 中的每个元素都要逐元素写入对应偏移,
-                        // 不能用 gen_expr(EVAL_BASE) + 单次 store (只写第一个元素).
-                        if let Expr::InitList { inits, .. } = init {
-                            if let Type::Array(elem_ty, _) = &v.ty {
-                                let elem_size = elem_ty.size();
-                                let mut off: i32 = 0;
-                                for item in inits.iter() {
-                                    if let InitItem::Expr(e) = item {
-                                        self.gen_expr(e, Self::EVAL_BASE);
-                                        self.emit_global_store_offset(0, &v.name.name, off);
-                                        off += elem_size as i32;
-                                    }
-                                }
-                            } else {
-                                self.gen_expr(init, Self::EVAL_BASE);
-                                self.emit_global_store(0, &v.name.name);
-                            }
-                        } else {
-                            self.gen_expr(init, Self::EVAL_BASE);
-                            self.emit_global_store(0, &v.name.name);
-                        }
-                    }
+                    self.gen_static_local_init(v);
                     return;
                 }
-                self.register_var(&v.name.name, &v.ty);
+                if !self.decl_skips_frame_slot(v) {
+                    self.register_var(&v.name.name, &v.ty);
+                }
                 if Self::type_has_vla(&v.ty) {
                     self.gen_vla_alloc(v);
                 } else if let Some(init) = &v.init {
@@ -1477,16 +2005,12 @@ impl Codegen {
                     } else if let Expr::InitList { inits, .. } = init {
                         self.gen_init_list(&v.name.name, &v.ty, inits);
                     } else {
-                        // D154: 「这次声明初始化必须整块拷贝吗」一律问 D136 立好的单一真源。
-                        // 本站点历史上自写 `v.ty.size() > 8` 阈值, 且**完全没有**复合字面量
-                        // 条款 (函数体顶层那条路径有 `needs_compound_copy`, 只是不剥壳),
-                        // 于是内层块里 `struct S v = (struct S){...}` 且 `sizeof(S) <= 8`
-                        // 落回下面的标量 store 阶梯 —— 而复合字面量是按**地址**交付的,
-                        // 结果把临时槽的栈地址字节当数据存进变量 (rc=0、0 警告的静默错值,
-                        // 裸形与裹壳形都坏)。真源自己 `skip_noop_casts` 后看形态, 故本行
-                        // 同时消掉了尺寸阈值分叉与「裹不裹壳」口径分叉。
-                        // `Type::Vector` 仍在本轴之外单独拦截 (真源的队集刻意不含它,
-                        // 见 `agg_store_is_whole_copy` 的注释), 保持原有 SIMD 路径不变。
+                        // D154: 「这次声明初始化必须整块拷贝吗」一律问 D136 立好的
+                        // 单一真源 `agg_assign_is_whole_copy`；它已把上游 §5.15 的
+                        // 交付轴并进来，尺寸阈值分叉（3/5/6/7 字节越界写）、裹壳形态
+                        // 分叉、以及 StmtExpr 交地址这三类缺陷都由这一问覆盖。
+                        // 与 `functions.rs` 顶层声明同一口径，站点不再重写判据。
+                        // `Type::Vector` 仍在真源队集之外单独拦截，保持 SIMD 路径不变。
                         if matches!(&v.ty, Type::Vector(_, _))
                             || Self::agg_assign_is_whole_copy(&v.ty, init)
                         {
@@ -1497,11 +2021,24 @@ impl Codegen {
                             self.gen_complex_decl_init(&v.name.name, &v.ty, init);
                         } else if let Type::Imaginary(ref inner) = &v.ty {
                             self.gen_imaginary_init(&v.name.name, &inner.base, init);
-                        } else if matches!(&v.ty, Type::Float | Type::Double | Type::LongDouble) {
+                        } else if matches!(
+                            &v.ty,
+                            Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                        ) {
                             // 浮点: xmm0 结果必须用 movsd/movss 存回栈, 不能用整数 mov rax
                             self.gen_expr(init, Self::EVAL_BASE);
-                            // int 常量初始化浮点变量: 先转换到 xmm0 (double x = 1;)
-                            self.emit_scalar_to_xmm0_if_needed(init, &v.ty);
+                            if matches!(&v.ty, Type::Float128) {
+                                // binary128: 值通道是 xmm0 的 **16 字节**。
+                                // 整数 RHS 要先归一到 binary128 (libgcc TFmode 例程),
+                                // 浮点 RHS 则由 emit_to_float128 拓宽; 归一后必须
+                                // 整块 16 字节存回槽 (gen_float_store 走 movups)。
+                                // 走下面的整数分支会退化成 `movq %xmm0` 只存低 8 字节
+                                // ⇒ 高半是栈上垃圾, 值直接损坏。
+                                self.emit_to_float128(&init.ty());
+                            } else {
+                                // int 常量初始化浮点变量: 先转换到 xmm0 (double x = 1;)
+                                self.emit_scalar_to_xmm0_if_needed(init, &v.ty);
+                            }
                             self.gen_float_store(&v.name.name, &v.ty);
                         } else {
                             self.gen_expr(init, Self::EVAL_BASE);
@@ -1509,6 +2046,9 @@ impl Codegen {
                             // 声明初始化走自己的出口 (目的槽紧接着按对象宽度存, 所以
                             // 不需要赋值那侧的宽度归约 —— 见 `convert_implicit_init_value_in_reg`)。
                             let init_ty = init.ty();
+                            // D332：`bool` 真值归一与浮点→整型都收在这一座里。
+                            // 上游那一臂只在 init 为浮点时触发，漏掉整型的
+                            // `bool a = 5;`（把 5 直接存进 1 字节对象）。
                             self.convert_implicit_init_value_in_reg(0, &v.ty, &init_ty);
                             // D7: `__int128` 是 16 字节对象，且 dcc 的值模型把它
                             // 按 rdx:rax 双寄存器交付。`mov_to_stack` 对任何
@@ -1572,4 +2112,36 @@ fn stmt_src_line(s: &Stmt) -> u32 {
         | Stmt::Fallthrough { span } => span,
     };
     span.line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cold_arm_key;
+
+    /// 冷尾合并的钳必须是「体 + 汇合目标」一起判，而且两半各自都能决定结果。
+    ///
+    /// 为什么在单位层钉它：真实语料上这一臂合并对数为 0（`luaV_execute` 80 条臂体只有
+    /// 1 种、但汇合目标 80 个各不相同，且 scheme 让每条臂的汇合点是它自己那个
+    /// `fresh_label()` ⇒ 机会集构造上为空）。于是「机制坏了吗」这个问题只能靠
+    /// 一个手造的同汇合场景回答 —— 拿真函数当判据永远碰不到这一臂，就成了不可证伪的话。
+    #[test]
+    fn cold_arm_key_merges_same_body_same_join_only() {
+        let body_a = vec![0xe8u8, 0, 0, 0, 0, 0xe9, 1, 2, 3, 4];
+        let body_b = vec![0xe8u8, 0, 0, 0, 0, 0xe9, 9, 9, 9, 9];
+        let join1 = vec![(6u32, ".Lh1".to_string())];
+        let join2 = vec![(6u32, ".Lh2".to_string())];
+
+        // 同体同汇合点 ⇒ 同一个钳（可合并）。
+        assert_eq!(cold_arm_key(&body_a, &join1), cold_arm_key(&body_a, &join1));
+        // 同体不同汇合点 ⇒ 不同钳（合并了就是错控制流）。
+        assert_ne!(cold_arm_key(&body_a, &join1), cold_arm_key(&body_a, &join2));
+        // 同汇合点不同体 ⇒ 也不同钳。
+        assert_ne!(cold_arm_key(&body_a, &join1), cold_arm_key(&body_b, &join1));
+        // 钳只算块内偏移：把整条跳转的绝对位置差留在 `at` 里会让两个内容相同、位置
+        // 不同的块永远对不上（所以上层传进来的是 `p.at - start`）。
+        assert_eq!(
+            cold_arm_key(&body_a, &[(0u32, ".Lx".to_string())]),
+            cold_arm_key(&body_a, &[(0u32, ".Lx".to_string())])
+        );
+    }
 }

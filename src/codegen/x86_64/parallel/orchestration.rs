@@ -28,6 +28,7 @@ impl Codegen {
             function_sections: self.function_sections,
             emit_asm_text: self.emit_asm_text,
             debug_level: self.debug_level,
+            opt_level: self.opt_level,
             emit_cfi: self.emit_cfi,
             source_name: self.source_name.clone(),
             line_map: self.line_map.clone(),
@@ -112,6 +113,10 @@ impl Codegen {
         cg.function_sections = ctx.function_sections;
         cg.emit_asm_text = ctx.emit_asm_text;
         cg.debug_level = ctx.debug_level;
+        // 优化档必须跟着快照下行：区内家（S4）与 A2 的护栏读 `opt_level`，worker 里丢了它
+        // 就等于「同一个源文件在并行/不并行两条路上产出不同字节」—— 与 global_seg /
+        // complete_struct_types 那几条同一个理由，也与「四档结果一致」同一条口径。
+        cg.opt_level = ctx.opt_level;
         cg.emit_cfi = ctx.emit_cfi;
         cg.source_name = ctx.source_name;
         cg.line_map = ctx.line_map;
@@ -206,12 +211,15 @@ impl Codegen {
             pending_code_rels: cg.pending_code_rels,
             pending_func_addr_rels: cg.pending_func_addr_rels,
             pending_data_rels: cg.pending_data_rels,
+            pending_data_rel_tails: cg.pending_data_rel_tails.into_iter().collect(),
             pending_sib_data_rels: cg.pending_sib_data_rels,
             pending_data_rels_with_off: cg.pending_data_rels_with_off,
             pending_tls_rels: cg.pending_tls_rels,
             label_addr_refs: cg.label_addr_refs,
             pending_custom_sec_rels: cg.pending_custom_sec_rels,
             pushsection_code_ranges: cg.pushsection_code_ranges,
+            pushsection_label_offsets: cg.pushsection_label_offsets,
+            pending_asm_internal_symdisp_rels: cg.pending_asm_internal_symdisp_rels,
             extra_sections: cg.extra_sections,
             custom_sec_indices: cg.custom_sec_indices,
             // C++ 零成本异常: CFI 事实与受保护调用点必须随 chunk 带回主 Codegen,
@@ -231,6 +239,8 @@ impl Codegen {
             asm_line_entries: std::mem::take(&mut cg.asm_line_entries),
             asm_insn_debug_entries: std::mem::take(&mut cg.asm_insn_debug_entries),
             asm_insn_log: std::mem::take(&mut cg.asm_insn_log),
+            asm_passthrough: std::mem::take(&mut cg.asm_passthrough),
+            asm_passthrough_regions: std::mem::take(&mut cg.asm_passthrough_regions),
             insn_records: std::mem::take(&mut cg.insn_records),
             emit_insn_stats: std::mem::take(&mut cg.emit_insn_stats),
             emit_insn_gas_hits: std::mem::take(&mut cg.emit_insn_gas_hits),
@@ -316,6 +326,12 @@ impl Codegen {
         }
         for (pc, rec) in chunk.asm_insn_log {
             self.asm_insn_log.push((base + pc, rec));
+        }
+        // 透传记录必须回程：「这一行我编不出来」是 TU 级事实，决定了 E0311 仍然
+        // GAS 降级。留在 worker 里就是静默丢指令。
+        self.asm_passthrough.extend(chunk.asm_passthrough);
+        for (pc, lines) in chunk.asm_passthrough_regions {
+            self.asm_passthrough_regions.push((base + pc, lines));
         }
         for (pc, rec) in chunk.insn_records {
             self.insn_records.push((base + pc, rec));
@@ -417,6 +433,9 @@ impl Codegen {
         for (pos, sym) in chunk.pending_data_rels {
             self.pending_data_rels.push((base + pos, sym));
         }
+        for (pos, tail) in chunk.pending_data_rel_tails {
+            self.pending_data_rel_tails.insert(base + pos, tail);
+        }
         for (pos, sym, elem_off) in chunk.pending_data_rels_with_off {
             self.pending_data_rels_with_off
                 .push((base + pos, sym, elem_off));
@@ -427,18 +446,35 @@ impl Codegen {
         for (pos, lbl) in chunk.label_addr_refs {
             self.label_addr_refs.push((base + pos, lbl));
         }
+        for (pos, lbl) in chunk.pending_asm_internal_symdisp_rels {
+            self.pending_asm_internal_symdisp_rels.push((base + pos, lbl));
+        }
         let mut sec_map = HashMap::new();
         // old_chunk_idx → (global_sec_idx, data_offset_delta)
         let mut sec_data_delta: Vec<(usize, u64)> = Vec::new();
         for extra in chunk.extra_sections {
             let old_idx = sec_map.len();
-            let sec_idx = self.ensure_custom_section(
+            // 自定义节的 flags 必须原样带上行：旧的三参入口只重建 ALLOC/WRITE/EXEC，
+            // SHF_MERGE / SHF_STRINGS 在这里被丢干。于是 `.altinstructions`
+            //（`.pushsection .altinstructions, "aM", @progbits, 14`）到了主 Codegen 就
+            // 不是 merge 节，按非 merge 规则取对齐 ⇒ `ld -r vmlinux.o` 把每个对象的
+            // 贡献垫到 16 字节边界，总长不再是 14 的整倍数，objtool 报
+            // 「.altinstructions size not a multiple of 14」（下面那句注释要的正是这个不变量）。
+            let sec_idx = self.ensure_custom_section_with_flags(
                 &extra.name,
                 extra.flags & elf::SHF_EXECINSTR != 0,
                 extra.flags & elf::SHF_WRITE != 0,
+                extra.flags & elf::SHF_MERGE != 0,
+                extra.flags & elf::SHF_STRINGS != 0,
+                0,
             );
-            self.extra_sections[sec_idx].align =
-                self.extra_sections[sec_idx].align.max(extra.align);
+            // 对齐只「抬」非 merge 节：merge 节的条目按 entsize 紧排，任何额外对齐
+            // 都会把总长推离 entsize 的整倍数（与 emit_asm_directive 里
+            // `.align`/`.balign`/`.p2align` 的处理同一口径）。
+            if self.extra_sections[sec_idx].flags & elf::SHF_MERGE == 0 {
+                self.extra_sections[sec_idx].align =
+                    self.extra_sections[sec_idx].align.max(extra.align);
+            }
             // Append chunk section data directly (no alignment padding)
             // SHF_MERGE sections require exact entry size multiples.
             let delta = self.extra_sections[sec_idx].data.len() as u64;
@@ -469,6 +505,19 @@ impl Codegen {
                     .unwrap_or(0);
                 self.pushsection_code_ranges
                     .push((base + start, size, sec_idx, sec_off + delta));
+            }
+        }
+        // pushsection 标号的节内坐标同理必须重映射：chunk 里那段自定义节数据是
+        // 追加到主 Codegen 同名节尾部的，不加上 `delta` 就指到别的条目上。
+        for (name, (old_sec_idx, sec_off)) in chunk.pushsection_label_offsets {
+            if let Some(&sec_idx) = sec_map.get(&old_sec_idx) {
+                let delta = sec_data_delta
+                    .iter()
+                    .find(|(old, _)| *old == old_sec_idx)
+                    .map(|(_, d)| *d)
+                    .unwrap_or(0);
+                self.pushsection_label_offsets
+                    .insert(name, (sec_idx, sec_off + delta));
             }
         }
         for (pos, name) in chunk.disasm_calls {
@@ -792,6 +841,7 @@ mod tests {
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
         }))
     }
 
@@ -811,12 +861,15 @@ mod tests {
             pending_code_rels: vec![],
             pending_func_addr_rels: vec![],
             pending_data_rels: vec![],
+            pending_data_rel_tails: vec![],
             pending_sib_data_rels: vec![],
             pending_data_rels_with_off: vec![],
             pending_tls_rels: vec![],
             label_addr_refs: vec![],
             pending_custom_sec_rels: vec![],
             pushsection_code_ranges: vec![],
+            pushsection_label_offsets: HashMap::new(),
+            pending_asm_internal_symdisp_rels: vec![],
             extra_sections: vec![],
             custom_sec_indices: HashMap::new(),
             func_cfi: None,
@@ -827,6 +880,8 @@ mod tests {
             asm_line_entries: vec![],
             asm_insn_debug_entries: vec![],
             asm_insn_log: vec![],
+            asm_passthrough: vec![],
+            asm_passthrough_regions: vec![],
             insn_records: vec![],
             emit_insn_stats: std::collections::HashMap::new(),
             emit_insn_gas_hits: std::collections::HashMap::new(),

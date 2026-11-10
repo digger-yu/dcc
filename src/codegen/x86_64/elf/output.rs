@@ -676,6 +676,31 @@ impl Codegen {
         // are emitted during ELF finalization.
         self.mcount_loc_entries.push(call_pc);
     }
+    /// 把一条指令编进**非可执行** pushsection。
+    ///
+    /// 完全复用可执行 pushsection 那套机制，而不另写一套坐标算式：
+    /// `open_exec_pushsection` → 照常 `emit_asm_line`（写进 `self.code`，.text 坐标）
+    /// → `close_exec_pushsection` 把这段整块按节对齐追到目标节尾部、在 `.text` 里留下洞
+    /// 并登记 `pushsection_code_ranges`。于是重定位搬迁、标号坐标、对齐都与
+    /// `.altinstr_replacement` 走同一条路（`close` 对 size==0 的区间本来就会早退，
+    /// 所以「这一行其实没产生字节」也不会留出一个空洞）。
+    ///
+    /// 逐条 open/close 是故意的：中间出现的标号行走上面的数据分支，它按
+    /// `data.len()` 登记坐标；而 `close` 已经把刚才那段字节追进去了，两边自然对得上。
+    fn encode_insn_into_data_pushsection(
+        &mut self,
+        trimmed: &str,
+        sec_idx: usize,
+        locals: &AsmLocalLabels,
+        line_idx: usize,
+    ) {
+        let subbed = locals.substitute(trimmed, line_idx);
+        self.current_asm_line = line_idx + 1;
+        self.open_exec_pushsection(sec_idx);
+        self.emit_asm_line(&subbed);
+        self.close_exec_pushsection();
+    }
+
     pub(crate) fn emit_pushsection_data(
         &mut self,
         trimmed: &str,
@@ -687,7 +712,13 @@ impl Codegen {
         // 标签定义 (N: 或 name:)
         if let Some(rest) = trimmed.strip_suffix(':') {
             let label = rest.trim();
-            if !label.is_empty() && !Self::is_asm_directive(label) {
+            // 数字局部标签（`912:`）不在这里按原文登记：调用方已经用
+            // `locals.name_at(i)` 给出唯一内部名（`.Lasm_local_<scope>_912_<n>`），
+            // 而 `.long 912b - .` 这类引用也只查 `locals` / `numeric_label_map`，
+            // 从不查裸数字键。多出来的 `labels["912"]` 是一份无引用的别名，
+            // 并且会在函数级并行合并时与另一个函数的同名数字标签撞车（E1101）。
+            let is_numeric_local = !label.is_empty() && label.chars().all(|c| c.is_ascii_digit());
+            if !label.is_empty() && !Self::is_asm_directive(label) && !is_numeric_local {
                 self.label(label);
                 // 非执行 pushsection: label 位置不在 self.code 而在自定义节数据内.
                 // 显式记录 (sec_idx, sec 内偏移) 供 symtab 构建阶段把 label 编码为
@@ -703,17 +734,47 @@ impl Codegen {
             return;
         }
         if !trimmed.starts_with('.') {
+            // **数据节里出现一条真指令**：GAS 把它的字节发进那个节，而这里以前直接 `return`
+            // —— 静默丢弃。代价不是「少几个字节」而是**整段代码不存在**：实测四族都是
+            // 「运行时 memcpy 模板」用的代码，标号还在、链接与 objtool 都不报错，但模板是空壳：
+            //   * `arch/x86/kernel/callthunks.c:67-73` `skl_call_thunk_template:` + INCREMENT_CALL_DEPTH
+            //   * `arch/x86/kernel/kprobes/opt.c:105` `optprobe_template_entry:` + 一整套 pushq/mov
+            //   * `arch/x86/kernel/uprobes.c:321,883` `uretprobe_trampoline_entry` / `uprobe_trampoline_entry`
+            //   * `arch/x86/kernel/alternative.c:1371,1400,1442` FINEIBT 的 preamble / caller 模板
+            // 丢掉字节后 `end - start` 算成 0（实测 `skl_call_thunk_tail` 与 `_template` 在旧产物
+            // 里都是偏移 0，`.rodata` 副本节 0 字节），于是 `SKL_TMPL_SIZE`/`TPARG_SIZE` 一类全错。
+            self.encode_insn_into_data_pushsection(trimmed, sec_idx, locals, line_idx);
             return;
         }
         let parts: Vec<&str> = trimmed.splitn(2, char::is_whitespace).collect();
         let directive = parts[0];
         let args_str = if parts.len() > 1 { parts[1].trim() } else { "" };
+        // 「两个标号之间到底多少字节」这类差值必须按标号的**真身所在节**结算：
+        // `.byte 773b-771b` 两个端点都在 `.text`（扣掉可执行 pushsection 留在 `.text` 的
+        // 洞），`.byte 775f-774f` 两个端点都在 `.altinstr_replacement`（用搬迁后的节内
+        // 偏移）。`asm_label_coords` 一次把两种坐标折成同一张表。
+        // 这里**不再**预先构造「全量标号坐标表」：唯一需要它的分支（`a - b` 两个标号
+        // 求差）已经改成一律延后结算，见 `parse_asm_data_expr` 里的注释。旧写法
+        // `let labels_adj = self.asm_label_coords();` 是**逐行**执行的，4 万节的
+        // `.vmlinux.export.o` 因此卡 20 分钟。
         match directive {
+            // 数据 pushsection 里的 `.globl` / `.global`：名字必须进 `global_asm_exports`，
+            // 否则 ELF 建表侧根本不知道要给下面那条标号发一条**定义**符号。实测
+            // `arch/x86/kernel/callthunks.c:65-74`（`asm(".pushsection .rodata\n.global
+            // skl_call_thunk_template\nskl_call_thunk_template: …")`）以前只剩一条永远无定义的
+            // `UND skl_call_thunk_template`，链接期就是 `undefined reference`（全树 4 处，
+            // 同形状 `int3_selftest_asm` 3 处）。以前这一支根本进不到下面（本函数开头只处理
+            // 以 `:` 结尾的标号，其余指令交给下面的 `match`，而 `.global` 不在任何臂里 ⇒
+            // 被吞）。`asm/directive_emit.rs` 里同名的那条只覆盖**不切节**的那条路，两边都得有。
+            ".globl" | ".global" => {
+                if let Some(sym) = args_str.split_whitespace().next() {
+                    self.global_asm_exports.insert(Self::asm_symbol_name(sym));
+                }
+            },
             ".byte" => {
                 for expr in Self::split_asm_args(args_str) {
                     let (val, sym, deferred) = Self::parse_asm_data_expr(
                         expr.trim(),
-                        &self.labels,
                         locals,
                         line_idx,
                         numeric_label_map,
@@ -745,7 +806,6 @@ impl Codegen {
                 for expr in Self::split_asm_args(args_str) {
                     let (val, sym, deferred) = Self::parse_asm_data_expr(
                         expr.trim(),
-                        &self.labels,
                         locals,
                         line_idx,
                         numeric_label_map,
@@ -779,7 +839,6 @@ impl Codegen {
                 for expr in Self::split_asm_args(args_str) {
                     let (val, sym, deferred) = Self::parse_asm_data_expr(
                         expr.trim(),
-                        &self.labels,
                         locals,
                         line_idx,
                         numeric_label_map,
@@ -811,20 +870,45 @@ impl Codegen {
             },
             ".quad" | ".8byte" => {
                 for expr in Self::split_asm_args(args_str) {
-                    let (val, sym, _deferred) = Self::parse_asm_data_expr(
+                    let (val, sym, deferred) = Self::parse_asm_data_expr(
                         expr.trim(),
-                        &self.labels,
                         locals,
                         line_idx,
                         numeric_label_map,
                     );
+                    if let Some((left_label, right_label)) = deferred {
+                        // `.quad a - b`：两个标号都在本 TU 内时求差是**绝对值**，不产生
+                        // 重定位。旧写法把 deferred 丢掉，于是这类条目静默写成 0（GAS
+                        // 会算出差值），现在还它一个 8 字节延迟结算。
+                        let data_offset = self.extra_sections[sec_idx].data.len();
+                        self.deferred_pushsection_fixups
+                            .push(DeferredPushsectionFixup {
+                                sec_idx,
+                                data_offset,
+                                left_label,
+                                right_label,
+                                byte_size: 8,
+                            });
+                    }
                     if let Some((sym_name, _rel_type, addend)) = sym {
                         let off = self.extra_sections[sec_idx].data.len() as u64;
+                        // 字段宽 8 字节时不能沿用 `parse_asm_data_expr` 回的形状：它只看
+                        // 表达式、不看宽度，`X - .` 和 `X + N` 都回 PC32。GAS 的口径是：
+                        // 带当前地址项的 `.quad X - .` 发 **R_X86_64_PC64**，纯 `X + N` 才是
+                        // 绝对的 R_X86_64_64。实测内核 `JUMP_TABLE_ENTRY` 的
+                        // `.quad key - .` 被发成 R_X86_64_64，`jump_entry.key` 里存的就不再是
+                        // 「key 相对本条表项」的偏移，运行期 jump_label 会把 static_key 指针
+                        // 算到别处去（切换静态键时砸错地址）。
+                        let rel_type = if Self::asm_expr_has_current_addr(expr.trim()) {
+                            shared_elf::R_X86_64_PC64
+                        } else {
+                            shared_elf::R_X86_64_64
+                        };
                         self.pending_custom_sec_rels.push(CustomSecRel {
                             sec_idx,
                             offset: off,
                             symbol: sym_name,
-                            rel_type: shared_elf::R_X86_64_64,
+                            rel_type,
                             addend,
                         });
                     }
@@ -933,14 +1017,35 @@ impl Codegen {
             || name.contains(".merge")
             || name.starts_with(".gnu.debuglto");
         let is_strings = name.contains(".rodata.str") || name.contains(".str");
-        self.ensure_custom_section_with_flags(
+        let idx = self.ensure_custom_section_with_flags(
             name,
             is_exec,
             is_writable,
             is_merge,
             is_strings,
             if is_strings { 1 } else { 0 },
-        )
+        );
+        // 本入口只给 **C 侧** `__attribute__((section))` 与 `.init_array` 那一族用：它们的
+        // 内容是编译器自己写的定长记录（8 字节函数指针数组），gcc 靠内容里的 `.align 8`
+        // 抬对齐，dcc 没有那条伪指令，所以在这里保住「至少 8」——内核遍历
+        // `__init_array_start..__init_array_end` 按 8 步进，对齐降到 1 会读坏。
+        //
+        // **但这条「至少 8」只能给那几族表**，不能无条件给所有自定义节：节对齐是对
+        // 内容对齐的声明，调用方随后会用变量自己的 `align` 抬（`codegen.rs` 的
+        // `align.max(align as u64)`）。无条件抬到 8 会把 `.data..percpu..hot..<小变量>`
+        // 的 `sh_addralign` 从 1/2/4 改成 8，而内核链接脚本是
+        // `*(SORT_BY_ALIGNMENT(.data..percpu..hot.*))`：排序按对齐降序，对齐一旦全部
+        // 拉平，就退回按名字排，`__per_cpu_hot_end - __per_cpu_hot_start` 从 59 变 72，
+        // `ASSERT(... <= 64, "percpu cache hot data too large")` 直接失败（实测 7.1 内核
+        // `ld .tmp_vmlinux1` 卡在这一条）。gcc 给 `int` 的 percpu 变量就是 align 4。
+        let ptr_table = matches!(
+            name,
+            ".init_array" | ".fini_array" | ".preinit_array" | ".ctors" | ".dtors"
+        );
+        if !is_merge && ptr_table && self.extra_sections[idx].align < 8 {
+            self.extra_sections[idx].align = 8;
+        }
+        idx
     }
     pub(crate) fn ensure_custom_section_with_flags(
         &mut self,
@@ -949,7 +1054,9 @@ impl Codegen {
         is_writable: bool,
         is_merge: bool,
         is_strings: bool,
-        entsize: u64,
+        // sh_entsize 本身还没写进 `ElfSection`（内核 objtool 只按 `sh_size % 条目长`
+        // 校验），故此处不参入对齐计算；保留入参是为了后续把它送到 sh_entsize。
+        _entsize: u64,
     ) -> usize {
         if let Some(&idx) = self.custom_sec_indices.get(name) {
             return idx;
@@ -968,19 +1075,21 @@ impl Codegen {
         if is_strings {
             flags |= shared_elf::SHF_STRINGS;
         }
-        // SHF_MERGE sections with SHF_STRINGS have entsize=1 (char)
-        // SHF_MERGE sections without SHF_STRINGS have entsize=entry_size
-        // ELF requires sh_addralign to be 0 or a power of 2, so round up
-        // entsize (e.g. EXTABLE_SIZE=12) to the next power of 2.
-        let align = if is_exec {
-            16
-        } else if is_merge && is_strings {
-            1
-        } else if is_merge && entsize > 0 {
-            entsize.next_power_of_two()
-        } else {
-            8
-        };
+        // 自定义节的默认对齐必须是 1：GAS 对 `.section/.pushsection <name>,"a..."`
+        // 不抬对齐，节里真的需要对齐时由内容自己的 `.align`/`.balign`/`.p2align`
+        // 声明（上面 `emit_asm_directive` 的三条分支就是干这个的）。旧规则先给
+        // 8（merge 节还按 entsize 取 2 的幂，14 → 16），于是 `__ex_table`（条目 12 字
+        // 节，条目数为奇数时总长不是 8 的整倍数）在 `ld -r vmlinux.o` 拼接时每个对象
+        // 都被垫一次 ⇒ 总长脱离 12 的整倍数，objtool 报「__ex_table size not a
+        // multiple of 12」；同一规则在 `.altinstructions` 上报的是「not a multiple of 14」。
+        //
+        // 可执行节也一律 1（旧规则给 16）：GAS 只对 `.text` 这种它认识的节名给默认对齐，
+        // `.altinstr_replacement`/`.fixup`/`.altinstr_aux` 都是 1（拿参考树
+        // `kernel/signal.o`、`mm/slub.o`、`arch/x86/kernel/alternative.o` 量过）。
+        // `.noinstr.text`/`.init.text`/`.entry.text` 在 gcc 产物里是 16，但那 16 来自
+        // 函数自己的 `.p2align`（`CONFIG_FUNCTION_ALIGNMENT`），由 `codegen.rs` 里
+        // 「按 `f.alignment` 抬自定义节对齐」那两条分支带上来，不是节名的属性。
+        let align = 1;
         self.extra_sections.push(ElfSection {
             name: name.to_string(),
             data: Vec::new(),
@@ -1080,6 +1189,12 @@ impl Codegen {
             // rbp 存在 [r13+8] = CFA-16 -> 因子 2
             ops.push(DW_CFA_OFFSET | 6);
             enc_uleb(&mut ops, 2);
+        } else if cfi.rbp_saved {
+            // 阶段 6 批 4：本函数把跳表基址常驻 `%rbp`，调用者的值存在帧顶那一格
+            // `%r13-8`——默认档 CFA = r13+16，所以是 CFA-24 → 因子 3。两个方向不可能同时为真
+            // （`decide_disptab_base_reg` 在 frame_pointer 档整体不进），这里仍按优先级写。
+            ops.push(DW_CFA_OFFSET | 6);
+            enc_uleb(&mut ops, (cfa_off + 8) / 8);
         }
         // 被调用者保存寄存器: 序言把 rbx/r12/r14/r15 存到 [r13-16/-24/-32/-40],
         // 相对 CFA 即 -(cfa_off + 该偏移)。异常展开必须能恢复它们, 否则调用者
@@ -1171,8 +1286,11 @@ impl Codegen {
     pub(crate) fn resolve_deferred_pushsection_fixups(&mut self) {
         let fixups = std::mem::take(&mut self.deferred_pushsection_fixups);
         for fixup in fixups {
-            let lv = self.labels.get(&fixup.left_label).copied();
-            let rv = self.labels.get(&fixup.right_label).copied();
+            // 同一套按标号真身所在节结算的规则：发射时算不出的前向引用到这里才结算，
+            // 坐标必须与 `emit_pushsection_data` 里那份标号表同一口径，否则同一类条目长
+            // 会一个扣洞一个不扣。
+            let lv = self.asm_label_coord(&fixup.left_label);
+            let rv = self.asm_label_coord(&fixup.right_label);
             if let (Some(lv), Some(rv)) = (lv, rv) {
                 let diff = (lv as i64) - (rv as i64);
                 let data = &mut self.extra_sections[fixup.sec_idx].data;
@@ -1187,6 +1305,10 @@ impl Codegen {
                     4 => {
                         let bytes = (diff as u32).to_le_bytes();
                         data[fixup.data_offset..fixup.data_offset + 4].copy_from_slice(&bytes);
+                    },
+                    8 => {
+                        let bytes = (diff as u64).to_le_bytes();
+                        data[fixup.data_offset..fixup.data_offset + 8].copy_from_slice(&bytes);
                     },
                     _ => {},
                 }

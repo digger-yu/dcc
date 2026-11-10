@@ -175,7 +175,10 @@ fn read_config(case_dir: &Path) -> String {
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("flags") {
-            if let Some(eq) = rest.strip_prefix('=').map(|s| s.trim()) {
+            // `flags = "..."` 的 `=` 前允许有空格（本目录所有 config.toml 都这么写）；
+            // 不 trim 就永远匹配不上 `=`，会静默回落到缺省旗标 —— 新增用例的
+            // `-fstack-protector-strong` 之类旗标就全被吞掉了。
+            if let Some(eq) = rest.trim_start().strip_prefix('=').map(|s| s.trim()) {
                 let unquoted = eq.trim_matches('"').trim_matches('\'');
                 return unquoted.to_string();
             }
@@ -193,7 +196,10 @@ fn run_case(name: &str) -> Result<(), String> {
     if !src.exists() {
         return Err(format!("{name}: missing input.c"));
     }
-    if !expected.exists() {
+    // 重录模式（`DCC_UPDATE_DISASM_SNAPSHOTS`）就是「快照生成器」本身：新增用例在
+    // 第一次生成时还没有 expected.s，这条存在性检查不能挡在生成器前面。
+    let updating = std::env::var_os("DCC_UPDATE_DISASM_SNAPSHOTS").is_some();
+    if !updating && !expected.exists() {
         return Err(format!("{name}: missing expected.s (run snapshot generator)"));
     }
 
@@ -226,7 +232,7 @@ fn run_case(name: &str) -> Result<(), String> {
     }
 
     let got = normalize_objdump(&String::from_utf8_lossy(&dump.stdout));
-    if std::env::var_os("DCC_UPDATE_DISASM_SNAPSHOTS").is_some() {
+    if updating {
         // 冻结新快照: 与 `scripts/update_error_snapshots.sh` (DCC_UPDATE_SNAPSHOTS)
         // 同一政策 —— 先人工 review `git diff` 里这段反汇编确实是对目标机语义,
         // 再提交。快照是「独立 oracle」, 从误编译输出冻结下来就再也抓不到它。
@@ -345,6 +351,25 @@ const CASES: &[&str] = &[
     "pr28982a",
     "pr28982b",
     "pr70460",
+    // --- P13 阶段3: 条件直生分支的形状锁 ---
+    // 白名单内一条 cmp/test + 一条 jcc；白名单外（浮点/位域/值语境）必须仍是
+    // setcc + movzbq + test 材料化。本用例是那条放行判据的唯一产物级证据。
+    "direct_cond_branch",
+    // --- 控制/调试寄存器 mov 的 ModRM 口径锁 (0F 20/21/22/23) ---
+    // reg 字段 = CRn/DRn, r/m 字段 = GPR。写反时 `mov %cr4,%rax` 变成
+    // `mov %cr0,%rsp`, 执行层只在寄存器被硬件约束时才暴露 (内核 PVH 启动即
+    // triple fault), 因此必须由反汇编文本层独立盯住。
+    "ctrl_regs",
+    // --- 栈保护插桩的两条口径锁 ---
+    // stackprot_strong: `-fstack-protector-strong` 的逐函数判据 (GCC 语义)。
+    // 只有数组局部 / 取过局部地址的函数有 canary, 纯标量函数一条都没有 ——
+    // 内核 native_write_cr4() 属于后者, 无条件插桩会在 GS 基址尚未建立的
+    // 早期启动窗口里读线性地址 0x28 (#PF -> #DF, PVH triple fault)。
+    "stackprot_strong",
+    // stackprot_guard_gs: 内核 x86_64 的真实旗标组合, canary 寻址必须是
+    // `mov %gs:sym(%rip)` / `xor %gs:sym(%rip),%r11` (链接期解析到 .data 的
+    // __stack_chk_guard), 不能退化成绝对偏移 `%gs:0x28`。
+    "stackprot_guard_gs",
 ];
 
 #[test]

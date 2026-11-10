@@ -74,6 +74,10 @@ pub const SHF_EXECINSTR: u32 = 4;
 pub const SHF_WRITE: u32 = 1;
 pub const SHF_TLS: u32 = 0x400;
 pub const SHF_COMPRESSED: u32 = 0x800;
+/// SHF_EXCLUDE (0x80000000, GNU 扩展): 链接器丢弃该节，不计入孤儿处理。
+/// 用于「表项必须占位（固定节号）但内容为空」的 `.tdata`/`.tbss`：
+/// 只去 ALLOC 时 ld `--orphan-handling=error` 仍报 unplaced orphan section。
+pub const SHF_EXCLUDE: u32 = 0x8000_0000;
 pub const SHF_INFO_LINK: u32 = 0x40;
 /// SHF_GROUP: section is a member of a COMDAT group
 pub const SHF_GROUP: u32 = 0x200;
@@ -898,6 +902,10 @@ fn build_elf_rel_generic(
         .iter()
         .map(|g| sec_name_off(&mut shstr, &format!(".group.{}", g.signature)))
         .collect();
+    // `.note.GNU-stack`：与 x86_64 写者 `build_elf_rel_x86_64` 同一条规则（GAS 对每个 C
+    // 文件都补，缺节会被 `ld` 判成「implied executable stack」并刷警告）。本表的节号是
+    // 现算的，但仍一律**追加**在最后一条，与 x86_64 侧的坐标口径保持一致。
+    let note_stack_name = sec_name_off(&mut shstr, ".note.GNU-stack");
 
     // ===== .symtab: 三条 gABI 硬约束 (本轮一次性补齐) =====
     // (A) 条目尺寸: Elf64_Sym 恒为 24 字节, 与端序无关。
@@ -1044,7 +1052,8 @@ fn build_elf_rel_generic(
         + 1
         + if rela_rodata.is_empty() { 0 } else { 1 }
         + extra_sections.len()
-        + comdat_groups.len();
+        + comdat_groups.len()
+        + 1; // .note.GNU-stack
 
     let symtab_idx = if rodata.is_empty() { 2u32 } else { 3 };
     let strtab_idx = symtab_idx + 1;
@@ -1251,6 +1260,21 @@ fn build_elf_rel_generic(
             is_be,
         );
     }
+    // [.note.GNU-stack] —— 零内容/零标志，字段与 GAS 逐字同形（见 x86_64 写者那条注释）。
+    write_section_header(
+        &mut out,
+        note_stack_name,
+        SHT_PROGBITS,
+        0,
+        0,
+        (shstrtab_off + shstr.len()) as u64,
+        0,
+        0,
+        0,
+        1,
+        0,
+        is_be,
+    );
     out
 }
 
@@ -1314,6 +1338,7 @@ pub fn build_elf_rel_x86_64(
     // [9+N+G+M] .symtab
     // [10+N+G+M] .strtab
     // [11+N+G+M] .shstrtab
+    // [12+N+G+M] .note.GNU-stack  (末位，见下)
     let n_extra = extra_sections.len() as u16;
     let n_comdat = comdat_groups.len() as u16;
     let n_extra_rela = extra_rela_sections.len() as u16;
@@ -1324,7 +1349,11 @@ pub fn build_elf_rel_x86_64(
     let sh_symtab: u16 = 8 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
     let sh_strtab: u16 = 9 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
     let sh_shstrtab: u16 = 10 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
-    let shnum: u16 = 11 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
+    // `.note.GNU-stack` 只能**追加**在固定表末尾：`.text`=1 … `.tbss`=6、自定义节从 7 起，
+    // `codegen/x86_64/elf/resolve.rs` 里成片的 `7 + sec_idx` 依赖这个坐标，插在中间会把
+    // 后面所有节号整体后移（与 `.tdata` 空节那次的处置同理）。
+    let _sh_note_stack: u16 = 11 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
+    let shnum: u16 = 12 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
 
     // 构建 .shstrtab (节名字符串表)
     let shstrtab = build_shstrtab_with_tls(extra_sections, extra_rela_sections, comdat_groups);
@@ -1634,11 +1663,36 @@ pub fn build_elf_rel_x86_64(
     );
 
     // [5] .tdata
+    //
+    // **没有 TLS 内容时不得带 SHF_ALLOC**（`tdata.is_empty()` / `tbss_size == 0`）。
+    // GAS 在这种情况下根本不建这个节（实测 gcc 的 `init/version-timestamp.o` 里没有
+    // `.tdata`/`.tbss`），而本写入器的节号是**固定表**（`.text`=1 … `.tdata`=5 `.tbss`=6，
+    // 自定义节从 7 起，`resolve.rs` 里成片的 `7 + sec_idx` / 「`.rodata` 节号=2」都依赖
+    // 它），所以不能靠「少写一条节表项」对齐 GAS —— 那会把后面所有节号整体前移。
+    // 保留表项、去掉分配标志是等价做法：非 ALLOC 的节不进入 ld 的段分配，也就不会被
+    // 当孤儿节塞进 LOAD 段。实测 `full17` 少了这一步，最终链接先死在
+    // `ld: .tmp_vmlinux1: section '.tdata' can't be allocated in segment 1 LOAD: .data …
+    // .modinfo .tdata .tbss`，前面还带着 6 条 orphan 警告（来源 `vmlinux.o` /
+    // `.vmlinux.export.o` / `init/version-timestamp.o`）—— 即**未定义引用清零也过不了
+    // 这一道**：内核的 TLS 输出节归 `PT_TLS`，被孤儿处理排到 LOAD 段末尾直接报错。
+    //
+    // 11-04 补：只去 ALLOC 还不够。ld 2.42 的 `--orphan-handling=error`（本配置
+    // `CONFIG_LD_ORPHAN_WARN_LEVEL=error`）仍会把名为 `.tdata`/`.tbss` 的非 ALLOC
+    // 输入节当孤儿报错（实现在 bfd 的 `lang_place_orphans`，只跳过 SEC_EXCLUDE 与
+    // debug 节；实测 `init/main.o` 的 `.tdata`/`.tbss` 报 unplaced orphan section）。
+    // 所以空节带 `SHF_EXCLUDE`（0x80000000，GNU 扩展，ld 直接丢弃）：节类型与节名
+    // 保持原样（`gnu_stack_note_section_matches_gas` / `tls_model_attr…` 按名断言
+    // 节号 6 与 `.tdata` 是 PROGBITS），只把「进入链接」这件事关掉。
+    let tdata_empty = tdata.is_empty();
     write_section_header(
         &mut out,
         26,
         SHT_PROGBITS,
-        SHF_ALLOC | SHF_WRITE | SHF_TLS,
+        if tdata_empty {
+            SHF_EXCLUDE
+        } else {
+            SHF_ALLOC | SHF_WRITE | SHF_TLS
+        },
         0,
         tdata_off,
         tdata.len() as u64,
@@ -1650,11 +1704,16 @@ pub fn build_elf_rel_x86_64(
     );
 
     // [6] .tbss
+    let tbss_empty = tbss_size == 0;
     write_section_header(
         &mut out,
         33,
         SHT_NOBITS,
-        SHF_ALLOC | SHF_WRITE | SHF_TLS,
+        if tbss_empty {
+            SHF_EXCLUDE
+        } else {
+            SHF_ALLOC | SHF_WRITE | SHF_TLS
+        },
         0,
         tbss_off,
         tbss_size,
@@ -1665,9 +1724,43 @@ pub fn build_elf_rel_x86_64(
         false,
     );
 
+    // 节名在 `.shstrtab` 里的偏移：**前缀和一次算完**。
+    //
+    // 以前每个节都现场累加「前面所有节名的长度」（下面 `shstrtab_name_offset` 是 O(i)），
+    // 对普通 TU 无所谓，但 `.vmlinux.export.o` 是 1.4 万个导出符号 × 3 个
+    // `.section "___ksymtab+…"/"___kcrctab+…"/"___kflagstab+…"` ⇒ **4.2 万个自定义节**：
+    // 求和变成 O(n²)，实测这个 TU 单文件烧 17 分钟 100% CPU 还没吐出 .o（gcc 同文件
+    // 约 1 分钟）。改成前缀和是 O(n)。顺序必须与 `build_shstrtab_with_tls` 逐字一致：
+    // base(39) + extra_sections + comdat_groups + extra_rela_sections。
+    let mut off = 39u32;
+    let extra_name_offsets: Vec<u32> = extra_sections
+        .iter()
+        .map(|s| {
+            let at = off;
+            off += s.name.len() as u32 + 1;
+            at
+        })
+        .collect();
+    let comdat_name_offsets: Vec<u32> = comdat_groups
+        .iter()
+        .map(|g| {
+            let at = off;
+            off += format!(".group.{}", g.signature).len() as u32 + 1;
+            at
+        })
+        .collect();
+    let rela_name_offsets: Vec<u32> = extra_rela_sections
+        .iter()
+        .map(|s| {
+            let at = off;
+            off += s.name.len() as u32 + 1;
+            at
+        })
+        .collect();
+
     // [7..7+N] 自定义节
     for (i, sec) in extra_sections.iter().enumerate() {
-        let name_off = shstrtab_name_offset(extra_sections, i);
+        let name_off = extra_name_offsets[i];
         // Add SHF_GROUP flag if this section belongs to a COMDAT group
         let flags = if sec.group_name.is_some() {
             sec.flags | SHF_GROUP
@@ -1694,7 +1787,7 @@ pub fn build_elf_rel_x86_64(
     for (i, group) in comdat_groups.iter().enumerate() {
         // Section name: .group.<signature>
         let _group_name = format!(".group.{}", group.signature);
-        let name_off = shstrtab_comdat_name_offset(extra_sections, comdat_groups, i);
+        let name_off = comdat_name_offsets[i];
         // sh_info: index of the signature symbol in .symtab
         // For simplicity, we use 0 (no signature symbol)
         // A proper implementation would find the symbol index for group.signature
@@ -1716,7 +1809,7 @@ pub fn build_elf_rel_x86_64(
 
     // [7+N+G..7+N+G+M] 额外 .rela 节
     for (i, ers) in extra_rela_sections.iter().enumerate() {
-        let name_off = shstrtab_extra_rela_name_offset(extra_sections, extra_rela_sections, i);
+        let name_off = rela_name_offsets[i];
         write_section_header(
             &mut out,
             name_off,
@@ -1734,17 +1827,16 @@ pub fn build_elf_rel_x86_64(
     }
 
     // [.rela.text]
-    let extra_names_len: u32 = extra_sections.iter().map(|s| s.name.len() as u32 + 1).sum();
-    let extra_rela_names_len: u32 = extra_rela_sections
-        .iter()
-        .map(|s| s.name.len() as u32 + 1)
-        .sum();
-    let base_off: u32 = 39 + extra_names_len + extra_rela_names_len;
+    // `off` 此刻正好是「base + extra + comdat + rela」的全部长度（上面三段前缀和累加的
+    // 结果），直接当固定节名的起点。旧写法自己重算了一遍且**漏了 comdat**，只要有
+    // COMDAT group，`.rela.text` 之后的名字就会指向字符串表中间。
+    let base_off: u32 = off;
     let rela_text_name_off = base_off;
     let rela_data_name_off = rela_text_name_off + ".rela.text".len() as u32 + 1;
     let symtab_name_off = rela_data_name_off + ".rela.data".len() as u32 + 1;
     let strtab_name_off = symtab_name_off + ".symtab".len() as u32 + 1;
     let shstrtab_name_off_val = strtab_name_off + ".strtab".len() as u32 + 1;
+    let note_stack_name_off = shstrtab_name_off_val + ".shstrtab".len() as u32 + 1;
     write_section_header(
         &mut out,
         rela_text_name_off,
@@ -1826,6 +1918,31 @@ pub fn build_elf_rel_x86_64(
         false,
     );
 
+    // [.note.GNU-stack] —— 零内容、零标志的 SHT_PROGBITS，与 GAS 对每个 C 文件补的那条
+    // 逐字段同形（实测 gcc 的 `init/version-timestamp.o`：
+    // `.note.GNU-stack PROGBITS … 000000 00 (无 flags) 0 0 1`）。
+    //
+    // 为什么必须发：GAS 只在该节**存在且 sh_flags 为 0** 时才认定栈不可执行；缺节的对象
+    // 会让 `ld` 报 `warning: missing .note.GNU-stack section implies executable stack`，
+    // 内核 `ld -r` 阶段因此刷一整片告警，而 `driver.rs` 那侧只好硬塞 `-Wl,-z,noexecstack`
+    // 绕行。补上之后警告消失、绕行也不必了，产物同时与 gcc 同形。
+    write_section_header(
+        &mut out,
+        note_stack_name_off,
+        SHT_PROGBITS,
+        0,
+        0,
+        // 零长度节没有内容，偏移直接取 .shstrtab 之后（GAS 也这么放，见上面实测：
+        // sh_offset 0x373 落在 .comment 尾部，本身不对齐）。
+        shstrtab_off + shstrtab.len() as u64,
+        0,
+        0,
+        0,
+        1,
+        0,
+        false,
+    );
+
     out
 }
 
@@ -1866,6 +1983,7 @@ fn build_shstrtab_with_tls(
         ".symtab",
         ".strtab",
         ".shstrtab",
+        ".note.GNU-stack",
     ] {
         s.extend_from_slice(name.as_bytes());
         s.push(0);
@@ -1880,50 +1998,6 @@ fn build_shstrtab(
     comdat_groups: &[ComdatGroup],
 ) -> Vec<u8> {
     build_shstrtab_with_tls(extra_sections, extra_rela_sections, comdat_groups)
-}
-
-/// 计算自定义节名在 .shstrtab 中的偏移
-fn shstrtab_name_offset(extra_sections: &[ElfSection], idx: usize) -> u32 {
-    // \0(1) + .text\0(6) + .rodata\0(8) + .data\0(6) + .bss\0(5) + .tdata\0(7) + .tbss\0(6) = 39
-    let mut off = 39u32;
-    for sec in &extra_sections[..idx] {
-        off += sec.name.len() as u32 + 1;
-    }
-    off
-}
-
-/// 计算 COMDAT group 节名在 .shstrtab 中的偏移
-fn shstrtab_comdat_name_offset(
-    extra_sections: &[ElfSection],
-    comdat_groups: &[ComdatGroup],
-    comdat_idx: usize,
-) -> u32 {
-    let mut off = 39u32;
-    for sec in extra_sections {
-        off += sec.name.len() as u32 + 1;
-    }
-    // Add COMDAT group names before this index
-    for group in &comdat_groups[..comdat_idx] {
-        let group_name = format!(".group.{}", group.signature);
-        off += group_name.len() as u32 + 1;
-    }
-    off
-}
-
-/// 计算额外 .rela 节名在 .shstrtab 中的偏移
-fn shstrtab_extra_rela_name_offset(
-    extra_sections: &[ElfSection],
-    extra_rela_sections: &[ExtraRelaSection],
-    idx: usize,
-) -> u32 {
-    let mut off = 39u32;
-    for sec in extra_sections {
-        off += sec.name.len() as u32 + 1;
-    }
-    for sec in &extra_rela_sections[..idx] {
-        off += sec.name.len() as u32 + 1;
-    }
-    off
 }
 
 /// 构建 .strtab (符号名字符串表)
@@ -2402,6 +2476,8 @@ fn build_elf32_rel_generic(
         .iter()
         .map(|s| sec_name_off(&mut shstr, &s.name))
         .collect();
+    // `.note.GNU-stack`：与上面两个 ET_REL 写者同一条规则（一律追加在节表末尾）。
+    let note_stack_name = sec_name_off(&mut shstr, ".note.GNU-stack");
 
     // ===== .symtab: ELF32 与 ELF64 的 gABI 两条硬约束 =====
     // (C) 排布: 所有 STB_LOCAL 必须整体排在首个 GLOBAL/WEAK 之前, 且节头
@@ -2514,7 +2590,8 @@ fn build_elf32_rel_generic(
         + 3
         + 1
         + if rel_rodata.is_empty() { 0 } else { 1 }
-        + extra_sections.len();
+        + extra_sections.len()
+        + 1; // .note.GNU-stack
 
     let symtab_idx = if rodata.is_empty() { 2u32 } else { 3 };
     let strtab_idx = symtab_idx + 1;
@@ -2690,6 +2767,21 @@ fn build_elf32_rel_generic(
             is_be,
         );
     }
+    // [.note.GNU-stack] —— 零内容/零标志，字段与 GAS 同形。
+    write_section_header32(
+        &mut out,
+        note_stack_name,
+        SHT_PROGBITS,
+        0,
+        0,
+        (shstrtab_off + shstr.len()) as u32,
+        0,
+        0,
+        0,
+        1,
+        0,
+        is_be,
+    );
     out
 }
 

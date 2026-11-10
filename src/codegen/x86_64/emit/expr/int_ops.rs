@@ -104,6 +104,25 @@ impl Codegen {
         self.label(&l_done);
     }
     pub(crate) fn emit_implicit_float_to_int(&mut self, dst: u8, float_ty: &Type, int_ty: &Type) {
+        // binary128 → 整数: 值通道是 xmm0 的 16 字节, 没有 cvttss2si 这类硬件指令
+        // 可用, 整条转换交给 libgcc 的 `__fixtf*` / `__fixunstf*`。`emit_from_float128`
+        // 已按有符号/无符号、32/64/128 位正确路由 (含 rdx 处理), 这里统一委托,
+        // 不必再区分 signed/unsigned 两条分支。`dst` 的 rax→dst 收尾由
+        // `emit_from_float128` 内部完成。
+        if matches!(float_ty, Type::Float128) {
+            self.emit_from_float128(int_ty);
+            return;
+        }
+        // `_Bool` 目标：C11 6.3.1.2p1 是 `(value != 0)`，不是「截断到 8 位」。
+        // 0.5 属于必须为真的情形，任何「先转整数再归一化」的实现都会把它判假
+        // （夹具 `boolwide.c` 第 7 项）。判据与发射在 `emit_xmm0_to_bool` 一处。
+        if matches!(int_ty, Type::Bool) {
+            if self.float_in_st0(float_ty) {
+                self.emit_x87_to_xmm0();
+            }
+            self.emit_xmm0_to_bool(dst, float_ty);
+            return;
+        }
         // 无符号目标: 不能沿用「有符号截断转换 + INT_MAX 饱和」—— 见
         // `emit_float_to_unsigned` 的根因说明。值通道与有符号路径同一条
         // (long double 从 x87 st(0) 落 f64 到 xmm0), 因此先跳一次再分流。
@@ -111,7 +130,11 @@ impl Codegen {
             int_ty,
             Type::Bool | Type::UChar | Type::UShort | Type::UInt | Type::ULong | Type::ULongLong
         ) {
-            if matches!(float_ty, Type::LongDouble) {
+            if matches!(float_ty, Type::LongDouble)
+                && !matches!(int_ty, Type::ULong | Type::ULongLong)
+            {
+                // 无符号 64 位走 emit_x87_long_double_to_uint64，需保持 st(0) 不变；
+                // 其余无符号型值可先落到 f64 (xmm0) 再走 xmm 通道。
                 self.emit_x87_to_xmm0();
             }
             self.emit_float_to_unsigned(dst, float_ty, int_ty);
@@ -174,6 +197,12 @@ impl Codegen {
                 // `gen_expr_cast` 的 st(0) 分流倒是正确。
                 // 现在与显式转换共用同一个 Layer0 原语: 先把 st(0) 硬件舍入
                 // 落成 f64 到 xmm0, 再走按 xmm0 取值的 cvttsd2si。
+                // 例外：64 位有符号同样受 80→64 舍入影响 (2^63-2 会被舍入成
+                // 2^63 再饱和成 2^63-1)，改走精确的 x87 整数转换。
+                if wide {
+                    self.emit_x87_long_double_to_int64(dst);
+                    return;
+                }
                 self.emit_x87_to_xmm0();
                 let dst_name = crate::codegen::x86_64::abi::regnames::att_name_of_num(
                     dst,
@@ -216,6 +245,13 @@ impl Codegen {
     /// 一致地钳到 0。
     pub(crate) fn emit_float_to_unsigned(&mut self, dst: u8, float_ty: &Type, int_ty: &Type) {
         let is_single = matches!(float_ty, Type::Float);
+        // long double 交付在 x87 st(0)：经 f64 通道 (emit_float_to_ulong) 会因
+        // 80→64 舍入丢失 >= 2^52 的精度 (例如 0xFFFFFFFFFFFFFFFF 四舍五入成 2^64)，
+        // 故无符号 64 位走精确的 x87 整数转换 (st(0) 信道).
+        if matches!(float_ty, Type::LongDouble) && matches!(int_ty, Type::ULong | Type::ULongLong) {
+            self.emit_x87_long_double_to_uint64(dst);
+            return;
+        }
         if matches!(int_ty, Type::ULong | Type::ULongLong) {
             self.emit_float_to_ulong(dst, !is_single);
             return;
@@ -497,10 +533,47 @@ impl Codegen {
             self.mov(dst, 0);
         }
     }
+    /// `值 → _Bool` 的唯一真源：C11 6.3.1.2p1 —— 任何标量转换为 `_Bool` 的结果是
+    /// `(value != 0)`，**不是按宽度截断**。`_Bool` 只占 1 字节，于是「截断到 8 位」
+    /// （`movzbq %al`）看着像同一个转换，实际是另一个运算：`0x200` 的低字节是 0，
+    /// 截断把它变成「假」。
+    ///
+    /// 内核里的实际后果（§5.30）：`irq_data.state` 的 `IRQD_ACTIVATED` 是 bit 9
+    /// （0x200），`chip.c::irqd_is_activated()` 的本地副本被编成
+    /// `and $0x200, %rax; movzbq %al, %rax`，恒返回 false ⇒ `irq_startup()` 的
+    /// `WARN_ON_ONCE(!irqd_is_activated(d))` 每次启动中断都触发 ⇒ timer 退回
+    /// 8259A/ExtINT ⇒ `kernel BUG at kernel/irq/matrix.c:196`。
+    ///
+    /// 所有「值 → _Bool」的站点只调这一个函数：
+    ///   * `gen_int_narrow_cast`（显式 cast 与内部窄化）
+    ///   * `reduce_assign_value_to_lvalue`（赋值左值路径的值归约）
+    ///   * `emit_truncate_to_unsigned`（浮点→无符号窄化）
+    ///   * `mov_to_stack`（具名变量的所有 store，含声明初始化）
+    ///   * `stmt.rs` 返回值宽度截断块（`return` 到 `_Bool` 返回类型）
+    ///   * `abi/call.rs` 标量实参（形参为 `_Bool` 的赋值语义）
+    pub(crate) fn emit_normalize_bool(&mut self, dst: u8) {
+        use crate::codegen::shared::asm_operand::Width;
+        // test dst64, dst64
+        self.emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst));
+        // setne dst8：`0F 95 /r` 的目的在 r/m ⇒ dst>=8 需要 REX.B（编码层处理）。
+        // 不用 `setne %al` 再搬：`dst` 可以是任意号（归约轴允许 dst=%rax/%rcx/…）。
+        self.emit_insn(&Insn::setcc_reg(
+            crate::codegen::x86_64::opcode::CondCode::Ne,
+            dst,
+        ));
+        // movzbq dst8, dst64：0/1 落到整个 64 位寄存器，后续按任意宽度读都对。
+        self.emit_insn(&Insn::mov_ext(false, Width::B8, Width::B64, dst, dst));
+    }
     pub(crate) fn gen_int_narrow_cast(&mut self, dst: u8, target_ty: &Type) {
+        // `_Bool` 不是「无符号 1 字节整数」：宽度截断会把 0x200 变成 0，必须先归一化。
+        // 旧写法把 Bool 并进下面 `UChar` 分支（`movzbq %al`），这正是 §5.30 的根因。
+        if matches!(target_ty, Type::Bool) {
+            self.emit_normalize_bool(dst);
+            return;
+        }
         let is_signed = Self::is_signed_int(target_ty) || matches!(target_ty, Type::Char);
         match target_ty {
-            Type::Bool | Type::Char | Type::SChar | Type::UChar => {
+            Type::Char | Type::SChar | Type::UChar => {
                 if is_signed {
                     // movsbq dst_low8, dst: 截断到 8 位并符号扩展
                     self.emit_insn(&Insn::mov_ext(
@@ -607,7 +680,8 @@ impl Codegen {
         // D336 补的那一步：判据必须问**源类型**。只按左值类型再判一次，读的是
         // 源通道里的残值 —— 复数源的寄存器里躺的是配对地址，实测
         // `g_bool = vc;`（`vc = 0.0+0.0i`）得 **1** 而 gcc 得 0；`float`/`double`
-        // 源更糟，值根本不在 GP 里。交付到 `bool` 目标的唯一出口是
+        // 源更糟，值根本不在 GP 里。上游的 `emit_normalize_bool` 只按当前 GP
+        // 寄存器归一，接不住这两种源；交付到 `bool` 目标的唯一出口是
         // `convert_implicit_value_in_reg`，这里把 `bool` 那一支整个交给它。
         if matches!(lty, Type::Bool) {
             self.convert_implicit_value_in_reg(reg, lty, rty);
@@ -615,17 +689,47 @@ impl Codegen {
         }
         let signed = match lty {
             Type::Enum(_, _, Some(u)) => Self::is_signed_int(&u.base),
-            Type::Bool | Type::UChar | Type::UShort | Type::UInt => false,
+            Type::UChar | Type::UShort | Type::UInt => false,
             _ => true,
         };
         use crate::codegen::shared::asm_operand::Width;
+        // 三条自反扩展都得挂 gas（理由同下面 `mov %e<reg>,%e<reg>` 那一段）：
+        // luaV_execute 里 `movsxd r9,r9d` 有 403 条、`movsxd rax,r15d` 84 条，全部来
+        // 自本函数，而窥孔的幂等移动判据只认带文本的指令。
+        use crate::codegen::x86_64::emit::gas::{
+            REG16 as GAS_REG16, REG32 as GAS_REG32, REG64 as GAS_REG64, REG8 as GAS_REG8,
+        };
+        let r8 = GAS_REG8[(reg & 15) as usize];
+        let r16 = GAS_REG16[(reg & 15) as usize];
+        let r32 = GAS_REG32[(reg & 15) as usize];
+        let r64 = GAS_REG64[(reg & 15) as usize];
         let insn = match (lty.size(), signed) {
-            (1, s) => Insn::mov_ext(s, Width::B8, Width::B64, reg, reg),
-            (2, s) => Insn::mov_ext(s, Width::B16, Width::B64, reg, reg),
-            (4, true) => Insn::mov_ext(true, Width::B32, Width::B64, reg, reg),
+            (1, s) => {
+                let m = if s { "movsbq" } else { "movzbq" };
+                Insn::mov_ext(s, Width::B8, Width::B64, reg, reg)
+                    .with_gas(format!("{m} {r8}, {r64}"))
+            },
+            (2, s) => {
+                let m = if s { "movswq" } else { "movzwq" };
+                Insn::mov_ext(s, Width::B16, Width::B64, reg, reg)
+                    .with_gas(format!("{m} {r16}, {r64}"))
+            },
+            (4, true) => Insn::mov_ext(true, Width::B32, Width::B64, reg, reg)
+                .with_gas(format!("movsxd {r32}, {r64}")),
             (4, false) => {
                 // mov reg32, reg32: 32 位自拷贝即零扩展到高 32 位
-                self.emit_insn_expect(&Insn::mov_rm_reg(Width::B32, reg, reg));
+                //
+                // gas 文本不能省：发射层窥孔的「幂等移动」判据是以 gas 文本为凭的
+                // （`instructions.rs::is_idempotent_move`），这里不挂文本，相邻同字节的
+                // 自反 `mov %eax,%eax` 就永远看不见（上一轮 luaV_execute 里那 2 条尾巴
+                // 就是这么漏下的）。文本与字节同源于 `cast.rs` 的同形窄化写法。
+                use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
+                let gas = format!(
+                    "mov {}, {}",
+                    GAS_REG32[(reg & 15) as usize],
+                    GAS_REG32[(reg & 15) as usize]
+                );
+                self.emit_insn_expect(&Insn::mov_rm_reg(Width::B32, reg, reg).with_gas(gas));
                 return;
             },
             _ => return,
@@ -693,6 +797,29 @@ impl Codegen {
         }
     }
 
+    /// 标量内存左值（Index / Deref / Member / 通用回退）在 store 之后把赋值表达式
+    /// 的值交付到调用方请求的 `dst`。
+    ///
+    /// C11 6.5.16p3：赋值表达式有值。store 只写内存，归约后的值留在 `rax`；而
+    /// 调用方可能点名别的号——数组下标的消费者固定用 `rcx`（`gen_expr(idx, 1)`），
+    /// 移位计数、部分函数实参也各自点名。旧写法只有 Deref 臂在 `dst==1` 时补了
+    /// 一条 `mov rcx, rax`，Member / Index 两条主力臂没有：`g[s->n = c]` 于是把
+    /// **左值地址**当索引缩放（`imul $4,%rcx,%rcx`，rcx=&s->n），kbuild23 在
+    /// `seq_create_client1` 的 `clienttab[client->number = c] = client` 首次执行
+    /// 即 GPF（报告 §5.47；dcc -O0/-O1 段错误的最小复现）。
+    ///
+    /// 只收单寄存器标量（`stage_scalar_ty` 加枚举）：浮点值通道是 xmm0/st(0)，
+    /// 复数/聚合/int128 各有自己的交付约定，调用点本来也不经过这条臂。
+    pub(crate) fn deliver_scalar_assign_value(&mut self, dst: u8, lty: &Type) {
+        if dst == Self::EVAL_BASE {
+            return;
+        }
+        if !Self::stage_scalar_ty(lty) && !matches!(lty, Type::Enum(..)) {
+            return;
+        }
+        self.mov(dst, 0);
+    }
+
     /// 赋值右值进内存左值之前的完整归约：先把浮点右值按左值内型截断，再按左值宽度
     /// 归约结果。内存左值路径原先两者都缺，于是 `u8 a[1]; a[0] = 300.5;` 把 double
     /// 位模式的低字节当整数写进内存（实测 dcc 读出 0x18，gcc 读出 44）。
@@ -701,18 +828,35 @@ impl Codegen {
         // 源类型就是那个内型 —— 复数→标量这条轴只有一份出处
         // (`complex_to_scalar_take_real`)，本站不在这里再写第二条。
         let src = self.complex_to_scalar_take_real(reg, rty, lty);
-        // `bool` 左值**不能**先截断再判：`is_integer_type` 把 `bool` 算作整型，于是
-        // 下面那条 [conv.fpint] 臂会先把 0.4 截成 0，真值判据读到的是这个 0。
-        // 实测（`-O0`/`-O2` 同）：`bool b; b = 0.4;` dcc 0 / gcc 1，而声明形
-        // `bool b = 0.4;` 是对的 —— 它走 `convert_implicit_value_in_reg`，那条路
-        // 直接拿**源类型**问「与同类型的零相等吗」。跳过这条臂即把两形并成一形。
-        if matches!(src, Type::Float | Type::Double | Type::LongDouble)
+        self.convert_assign_rhs_float_to_int(reg, lty, &src);
+        self.reduce_assign_value_to_lvalue(reg, lty, &src);
+    }
+
+    /// 只为**存进内存**而做的右值转换（阶段1：值没人要时省掉宽度归约）。
+    ///
+    /// 能省的只有按左值宽度归约那一段：store 自己就按左值字节数截断。浮点→整数那一
+    /// 段不能省：那是**值语义**的一部分（`int i = 2.7;` 存的必须是 2 而不是 2.7 的位模式
+    /// 低 4 字节），与后面有没有人读这个值无关；复数取实部同理，仍问同一座。
+    /// 两个入口共用 `convert_assign_rhs_float_to_int`，不在这里重写判据。
+    pub(crate) fn convert_assign_rhs_in_reg_for_store(&mut self, reg: u8, lty: &Type, rty: &Type) {
+        let src = self.complex_to_scalar_take_real(reg, rty, lty);
+        self.convert_assign_rhs_float_to_int(reg, lty, &src);
+    }
+
+    /// 浮点右值 → 整数左值的那一段转换（上面两个入口共用）。
+    ///
+    /// `bool` 左值**不能**先截断再判：`is_integer_type` 把 `bool` 算作整型，于是
+    /// 这条 [conv.fpint] 臂会先把 0.4 截成 0，真值判据读到的是这个 0。
+    /// 实测（`-O0`/`-O2` 同）：`bool b; b = 0.4;` dcc 0 / gcc 1，而声明形
+    /// `bool b = 0.4;` 走 `convert_implicit_value_in_reg` 直接拿源类型问真值 ——
+    /// 这里跳过该臂即把两形并成一形。
+    fn convert_assign_rhs_float_to_int(&mut self, reg: u8, lty: &Type, rty: &Type) {
+        if matches!(rty, Type::Float | Type::Double | Type::LongDouble)
             && (Self::is_integer_type(lty) || matches!(lty, Type::Enum(..)))
             && !matches!(lty, Type::Bool)
         {
-            self.emit_implicit_float_to_int(reg, &src, lty);
+            self.emit_implicit_float_to_int(reg, rty, lty);
         }
-        self.reduce_assign_value_to_lvalue(reg, lty, &src);
     }
 
     pub(crate) fn gen_int_promote(&mut self, dst: u8, ty: &Type) {

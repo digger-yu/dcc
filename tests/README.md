@@ -13,7 +13,7 @@
 
 ```text
 Tier 0  PR 必绿（本地等价：make test）——本文 §1.1
-Tier 1  Linux CI（.github/workflows：ci.yml / gcc-dg.yml / torture.yml）
+Tier 1  Linux CI（.github/workflows：ci.yml / gcc-dg.yml / torture.yml / sqlite-suite.yml）
 Tier 2  内核 / 性能（scripts/kernel_full_check.sh、QEMU 启动矩阵、kernel-bench.yml）
 Tier 3  可选深测（libiberty / GCC 源树：设 `GCC_SRC` 环境变量、STRICT_FULL_BUILD=1）
 ```
@@ -32,6 +32,13 @@ bash scripts/check_fixtures_selftest.sh               # 元门禁：证明上一
 Makefile 入口与 Tier 0 的对应关系（终态：`make test` 逐字跑完上面四条；`make test-all` = `make test`
 + `scripts/test_all.sh`，后者只做 smoke 端到端冒烟的薄编排，不复制断言逻辑）以本文 §1.1
 与 `Makefile` 里 `test:` 目标上方的注释为准。
+
+上面四条是“该跑什么”的清单，不是“提交前会自动跑什么”：本地装一个钩子可以把
+gcc.c-torture 零失败变成硬约束（`make hooks`，装的是
+[`scripts/git-hooks/pre-commit`](../scripts/git-hooks/pre-commit)）。钩子比 §1.1 更窄
+（只守 torture 一项，不代替上面四条），判据与代价以该脚本头注释为准，本节不重述。
+钩子装在 `.git/hooks/` 下，不入库，所以它是个人级便利而非 CI 保证；PR 侧的权威仍是
+Tier 1 的 `.github/workflows/torture.yml`。
 
 ### 1.2 单测过滤习惯
 

@@ -65,53 +65,66 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 产物级判据见 scripts/check_pipe_structure.sh）。
     // 二分定位仍可用：`DCC_SSA_OFF=pipe` 关掉本 pass。
     if !ssa_dbg_off("pipe") {
-        run_pipelining(func);
+        crate::pass_probe::probe_fn("ssa.pipe", || run_pipelining(func));
     }
     // 第一轮: 不依赖 GVN/SCCP 的 pass
     if !ssa_dbg_off("sr") {
-        strength_reduction(func);
+        crate::pass_probe::probe_fn("ssa.sr", || strength_reduction(func));
     }
     if !ssa_dbg_off("ivop") {
-        ivop(func);
+        crate::pass_probe::probe_fn("ssa.ivop", || ivop(func));
     }
     if !ssa_dbg_off("tco") {
-        tail_call_optimization(func);
+        crate::pass_probe::probe_fn("ssa.tco", || tail_call_optimization(func));
     }
     // P4 别名分析 / P13 别名集合 已删（Steensgaard 结果从入口到管线都被丢弃，
     // 对机器码零影响），P6 PGO / P7 自动并行化 已删（它们只往不存在的符号
     // `__dcc_hot_hint` / `__dcc_parallel_hint` 插 Store，而重建名单显式丢弃这些写）。
     // 与已删的 P11 同一类，理由与实测证据见下文「已删除的伪实现」说明。
     if !ssa_dbg_off("specex") {
-        speculative_execution(func);
+        crate::pass_probe::probe_fn("ssa.specex", || speculative_execution(func));
     }
     // P18 DSE: 用自有位置模型（Named/Via/Opaque）判「再没人读」的写。
     if !ssa_dbg_off("dse") {
-        dead_store_elim(func);
+        crate::pass_probe::probe_fn("ssa.dse", || dead_store_elim(func));
     }
     // 第二轮: GVN/SCCP 需要 SSA 值层面分析
     if !ssa_dbg_off("sccp") {
-        sparse_conditional_constant_propagation(func);
+        crate::pass_probe::probe_fn("ssa.sccp", || sparse_conditional_constant_propagation(func));
+    }
+    // P15a member_store_forward: 跨块把「全路径最后都写同一 SSA 名」的结构体标量
+    // 字段的 MemberLoad 折叠成该名 (拷贝传播), 让 `if(c) a.x=i; else a.x=i; if(a.x!=i)`
+    // 里的 a.x 变 i。必须排在 VRP 之前: 折叠出的 `i != i` 由 VRP 折恒假、jt/dbe 删除死调用。
+    if !ssa_dbg_off("msf") {
+        crate::pass_probe::probe_fn("ssa.msf", || member_store_forward(func));
+    }
+    // P15b VRP: SCCP 已把能折的常量落到位 (且 eval_binop 不折比较, 正是 vrp13.c
+    // 一类"区间可证但非常量"的条件缺的那一环)。VRP 在此把区间事实沿边传播,
+    // 只把可证恒定的 Branch cond 写成 Operand::Int; 死块/死调用由随后的
+    // P19 穿线 + P18/P20 die/dbe 收尾。只改条件操作数, 不改 CFG, 形状与 SCCP 同构。
+    if !ssa_dbg_off("vrp") {
+        crate::pass_probe::probe_fn("ssa.vrp", || value_range_propagation(func));
     }
     // P17 GVN: SCCP 已把能折的常量落到位, 值编号因此能多归一一批同形计算。
     if !ssa_dbg_off("gvn") {
-        gvn(func);
+        crate::pass_probe::probe_fn("ssa.gvn", || gvn(func));
     }
     // P19 jump threading: 常量条件在此已全露出来, 穿线后需要再扫一遍死代码。
     if !ssa_dbg_off("jt") {
-        jump_threading(func);
+        crate::pass_probe::probe_fn("ssa.jt", || jump_threading(func));
     }
     if !ssa_dbg_off("die") {
-        dead_inst_elim(func);
+        crate::pass_probe::probe_fn("ssa.die", || dead_inst_elim(func));
     }
     if !ssa_dbg_off("dbe") {
-        dead_bb_elim(func);
+        crate::pass_probe::probe_fn("ssa.dbe", || dead_bb_elim(func));
     }
     if level >= 3 {
         if !ssa_dbg_off("sched") {
-            instruction_scheduling(func);
+            crate::pass_probe::probe_fn("ssa.sched", || instruction_scheduling(func));
         }
         if !ssa_dbg_off("ubsan") {
-            ubsan_ir_instrument(func);
+            crate::pass_probe::probe_fn("ssa.ubsan", || ubsan_ir_instrument(func));
         }
         // P7 自动并行化 / P6 PGO 曾在此调用（`DCC_SSA_OFF=par|pgo` 可关），已删：
         // 它们只插入对不存在符号的 Store，且这些写在 SSA→AST 重建时被丢弃名单
@@ -258,7 +271,7 @@ pub fn dead_inst_elim(func: &mut Function) -> bool {
             } => {
                 if *volatile {
                     true
-                } else if !output_vars.is_empty() || !outputs.is_empty() {
+                } else if !outputs.is_empty() || output_vars.iter().any(|v| v.is_some()) {
                     // asm with outputs: preserved if results are used
                     if let Some(d) = &i.dest {
                         used.contains(&d.name())
@@ -737,7 +750,7 @@ fn inst_defs(inst: &Inst) -> Vec<String> {
         defs.push(d.name());
     }
     if let InstKind::InlineAsm { output_vars, .. } = &inst.kind {
-        defs.extend(output_vars.iter().map(|v| v.name()));
+        defs.extend(output_vars.iter().flatten().map(|v| v.name()));
     }
     // 用户声明 (`Decl::Var` 整体保留下来的那条指令) 也是定义：它把带初值的对象建起来。
     // 不报出来，调度器就看不见「值消费者依赖它」这条边，能把声明挖到读者之后（实测
@@ -755,7 +768,7 @@ fn inst_def_bases(inst: &Inst) -> Vec<String> {
         defs.push(d.base.clone());
     }
     if let InstKind::InlineAsm { output_vars, .. } = &inst.kind {
-        defs.extend(output_vars.iter().map(|v| v.base.clone()));
+        defs.extend(output_vars.iter().flatten().map(|v| v.base.clone()));
     }
     // 同 `inst_defs`：基名序就是本 IR 的语义序，声明必须是这个链上的一环。
     if let InstKind::PreservedDecl { var, .. } = &inst.kind {
@@ -1214,6 +1227,41 @@ pub fn speculative_execution(func: &mut Function) -> bool {
         if picked.iter().max().copied().unwrap_or(0) < picked.len() {
             continue;
         }
+        // 不把「直接产出终结符分支/开关条件的指令」上提。根因: 该比较被上提后,
+        // 其操作数的最后一次使用随之提前, 寄存器分配便提前释放该操作数 (复用给
+        // 后续指令); 而 SSA→AST 重建又会把这次比较**内联回块尾的条件处**求值,
+        // 于是读到已被复用的寄存器 → 误编译 (实测 long-mul-boundary.c 的进位
+        // `+1` 丢失: `low_result < cross_shifted` 误成 `low_result < hihi`)。
+        // 让条件指令留在原 (块尾) 位置即与非投机路径一致, 其操作数仍照常上提。
+        let mut picked = picked;
+        let cond_names: Option<Vec<String>> = match &b.term {
+            Terminator::Branch { cond, .. } => {
+                let n = operand_uses_op(cond);
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n)
+                }
+            },
+            Terminator::SwitchTable { idx, .. } => {
+                let n = operand_uses_op(idx);
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n)
+                }
+            },
+            _ => None,
+        };
+        if let Some(names) = cond_names {
+            picked.retain(|&idx| {
+                b.insts[idx]
+                    .dest
+                    .as_ref()
+                    .map(|d| !names.contains(&d.name()))
+                    .unwrap_or(true)
+            });
+        }
         let orig = std::mem::take(&mut b.insts);
         let mut next: Vec<Inst> = Vec::with_capacity(orig.len());
         for (idx, inst) in orig.iter().enumerate() {
@@ -1363,6 +1411,11 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
                         operand_int(e, &consts).and_then(|v| eval_unop(*op, v))
                     },
                     InstKind::Cast { e, .. } => operand_int(e, &consts),
+                    // 注意: 不在此折 `__builtin_constant_p`. 实参"已证明未被改写"的
+                    // 情形由 IPA modref (src/ipa_modref.rs) 在 AST 层折成 Int(1); 其余
+                    // 由后端兜底折 0。这里若按"参数在 SCCP 常量表"折 1, 会把
+                    // `int x=1; __builtin_constant_p(x)` (x 非地址取用、 SCCP 入表) 误折
+                    // 成 1, 破坏 tests/fixtures/c/constp.c 的断言 (必须返回 0).
                     _ => None,
                 };
                 if let Some(d) = &inst.dest {
@@ -1489,6 +1542,779 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     modified
 }
 
+// =====================================================================
+// P15b. VRP (Value Range Propagation)
+// =====================================================================
+
+/// 闭整数区间 `[lo, hi]`（恒有 `lo <= hi`；永不用"空区间"表达不可达）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VrpRange {
+    lo: i128,
+    hi: i128,
+}
+
+impl VrpRange {
+    fn point(v: i128) -> Self {
+        VrpRange { lo: v, hi: v }
+    }
+    fn meet(self, o: VrpRange) -> VrpRange {
+        VrpRange {
+            lo: self.lo.max(o.lo),
+            hi: self.hi.min(o.hi),
+        }
+    }
+    fn is_empty(self) -> bool {
+        self.lo > self.hi
+    }
+}
+
+/// 某整数类型的完整值域；`None` = 不跟踪（非整数 / >64 位 / 未知类型）。
+fn vrp_full_range(ty: &Type) -> Option<VrpRange> {
+    let bits = type_bits(ty)?;
+    if bits > 64 {
+        return None;
+    }
+    Some(if is_unsigned_ty(ty) {
+        VrpRange {
+            lo: 0,
+            hi: (1i128 << bits) - 1,
+        }
+    } else {
+        VrpRange {
+            lo: -(1i128 << (bits - 1)),
+            hi: (1i128 << (bits - 1)) - 1,
+        }
+    })
+}
+
+type VrpMap = HashMap<String, VrpRange>;
+
+/// 两个范围表的并（hull）：只在任一边出现的键上保留（缺省 = 全区间）。
+fn vrp_hull(a: VrpRange, b: VrpRange) -> VrpRange {
+    VrpRange {
+        lo: a.lo.min(b.lo),
+        hi: a.hi.max(b.hi),
+    }
+}
+
+/// P15b. VRP: 对每个 SSA 名维护闭整数区间，沿 CFG 做**边敏感**前向数据流，
+/// 在 Branch 的真/假出边对比较操作数做反向精化；不动点后把可证恒为 0 / 恒非 0
+/// 的 `Branch{cond}` 写成 `Operand::Int`。死块与死调用的删除交给既有的
+/// P19 jump_threading + P18/P20 die/dbe —— 本 pass **只改分支条件操作数**，
+/// 不替换任何普通操作数、不改 CFG 拓扑（与 SCCP 制造过的形状同构）。
+///
+/// 为什么在 SCCP 之后、GVN/jt 之前：SCCP 已把可证常量的操作数换成字面量，且
+/// `eval_binop` 不折比较（正是 vrp13.c 一类"区间可证但非常量"的条件缺的一环）；
+/// 折出的常量条件紧接着被 jt → die → dbe 消费，链路无需新代码。
+pub fn value_range_propagation(func: &mut Function) -> bool {
+    let defs = collect_defs(func);
+    let ty_map = build_ssa_type_map(func);
+
+    // phi dest 一律不跟踪（保守）：汇合值不在本 pass 的射程内。
+    let mut phi_dests: HashSet<String> = HashSet::new();
+    for bb in func.blocks.values() {
+        for phi in &bb.phis {
+            phi_dests.insert(phi.dest.name());
+        }
+    }
+
+    // Step 1: 只跟踪"分支条件相关"的名字子图（限界内存），且限 ≤64 位整数。
+    let mut tracked: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = Vec::new();
+    for bb in func.blocks.values() {
+        if let Terminator::Branch { cond, .. } = &bb.term {
+            for n in operand_uses_op(cond) {
+                if tracked.insert(n.clone()) {
+                    work.push(n);
+                }
+            }
+        }
+    }
+    while let Some(n) = work.pop() {
+        if let Some(kind) = defs.get(&n) {
+            for u in operand_uses(kind) {
+                if tracked.insert(u.clone()) {
+                    work.push(u);
+                }
+            }
+        }
+    }
+    tracked.retain(|n| !phi_dests.contains(n) && ty_map.get(n).and_then(vrp_full_range).is_some());
+    if tracked.is_empty() {
+        return false;
+    }
+
+    let preds = preds_from_terminators(func);
+    let order = rpo_order(func);
+
+    // edge[(pred,succ)] = pred 的 out 沿该边精化后的范围表；out_map 供折叠用。
+    let mut edge: HashMap<(String, String), VrpMap> = HashMap::new();
+    let mut out_map: HashMap<String, VrpMap> = HashMap::new();
+
+    let mut changed = true;
+    let mut iter = 0;
+    while changed && iter < 16 {
+        changed = false;
+        iter += 1;
+        for bb_name in &order {
+            let Some(bb) = func.blocks.get(bb_name) else {
+                continue;
+            };
+            // in = 各前驱出边的**并**（区间传播是 may 分析: 值可来自任一路径，
+            // 故用 hull 而非交集）。某前驱缺该名 ⇒ 该路径可取任意值 ⇒ 记全区间。
+            let ps = preds.get(bb_name).cloned().unwrap_or_default();
+            let mut cur: VrpMap = HashMap::new();
+            for p in &ps {
+                let ep = edge.get(&(p.clone(), bb_name.clone()));
+                for x in &tracked {
+                    let Some(full) = ty_map.get(x).and_then(vrp_full_range) else {
+                        continue;
+                    };
+                    let r = ep.and_then(|e| e.get(x).copied()).unwrap_or(full);
+                    let slot = cur.entry(x.clone()).or_insert(r);
+                    *slot = vrp_hull(*slot, r);
+                }
+            }
+            let out = vrp_transfer(&cur, &bb.insts, &tracked);
+            out_map.insert(bb_name.clone(), out.clone());
+            match &bb.term {
+                Terminator::Branch { cond, t, f } => {
+                    let et = vrp_refine(&out, cond, true, &tracked, &defs);
+                    let ef = vrp_refine(&out, cond, false, &tracked, &defs);
+                    vrp_set_edge(&mut edge, &mut changed, bb_name, t, et);
+                    vrp_set_edge(&mut edge, &mut changed, bb_name, f, ef);
+                },
+                Terminator::Jump(s) => {
+                    vrp_set_edge(&mut edge, &mut changed, bb_name, s, out.clone());
+                },
+                Terminator::SwitchTable { .. } => {
+                    for s in succs_of(&bb.term) {
+                        vrp_set_edge(&mut edge, &mut changed, bb_name, &s, out.clone());
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Step: 折叠可证恒定的分支条件（只写 Operand::Int，交给 jt/die/dbe 收尾）。
+    let mut folded = false;
+    for bb_name in ordered_block_names(func) {
+        let out = match out_map.get(&bb_name) {
+            Some(o) => o,
+            None => continue,
+        };
+        if let Terminator::Branch { cond, .. } = &mut func.blocks.get_mut(&bb_name).unwrap().term {
+            if let Some(v) = vrp_provable_branch_value(cond, out, &defs, &ty_map) {
+                *cond = Operand::Int(v);
+                folded = true;
+            }
+        }
+    }
+    folded
+}
+
+fn vrp_set_edge(
+    edge: &mut HashMap<(String, String), VrpMap>,
+    changed: &mut bool,
+    pred: &str,
+    succ: &str,
+    val: VrpMap,
+) {
+    let key = (pred.to_string(), succ.to_string());
+    let differs = edge.get(&key).map(|o| *o != val).unwrap_or(true);
+    if differs {
+        edge.insert(key, val);
+        *changed = true;
+    }
+}
+
+/// 块内逐指令 kill/gen：dest 一律先 kill，仅 tracked 的整数 dest 才算区间。
+fn vrp_transfer(in_: &VrpMap, insts: &[Inst], tracked: &HashSet<String>) -> VrpMap {
+    let mut m = in_.clone();
+    for inst in insts {
+        if let Some(d) = &inst.dest {
+            m.remove(&d.name());
+            if !tracked.contains(&d.name()) {
+                continue;
+            }
+            if let Some(r) = vrp_eval_inst_range(&inst.kind, &m, &d.ty) {
+                m.insert(d.name(), r);
+            }
+        }
+    }
+    m
+}
+
+fn vrp_eval_inst_range(kind: &InstKind, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
+    match kind {
+        InstKind::Bin { op, l, r } => vrp_bin_range(*op, l, r, m, dest_ty),
+        InstKind::Un { op, e } => vrp_un_range(*op, e, m, dest_ty),
+        _ => None,
+    }
+}
+
+/// 取 Bin 两个操作数的区间，带类型一致性守卫（混合符号 ⇒ 放弃；Int 字面量按对侧类型解释）。
+fn vrp_bin_operands(
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    dest_ty: &Type,
+) -> Option<(VrpRange, VrpRange)> {
+    match (l, r) {
+        (Operand::Var(lv), Operand::Var(rv)) => {
+            if is_unsigned_ty(&lv.ty) != is_unsigned_ty(&rv.ty) {
+                return None;
+            }
+            let lr = m
+                .get(&lv.name())
+                .copied()
+                .or_else(|| vrp_full_range(&lv.ty))?;
+            let rr = m
+                .get(&rv.name())
+                .copied()
+                .or_else(|| vrp_full_range(&rv.ty))?;
+            Some((lr, rr))
+        },
+        (Operand::Int(c), Operand::Var(rv)) => {
+            let rr = m
+                .get(&rv.name())
+                .copied()
+                .or_else(|| vrp_full_range(&rv.ty))?;
+            Some((VrpRange::point(mask_to_type(*c, &rv.ty)), rr))
+        },
+        (Operand::Var(lv), Operand::Int(c)) => {
+            let lr = m
+                .get(&lv.name())
+                .copied()
+                .or_else(|| vrp_full_range(&lv.ty))?;
+            Some((lr, VrpRange::point(mask_to_type(*c, &lv.ty))))
+        },
+        (Operand::Int(a), Operand::Int(b)) => {
+            // 两个字面量都没有自带类型（SCCP 的 `replace_op` 把带类型的 Var 换成
+            // 无类型的 Int 时丢了宽度），只能借 dest 的类型解释。但 dest 对**比较**
+            // 恒为 `int`，而操作数可以是有理据的 64 位：`long long a = 1LL << 40;
+            // if (a <= 0)` 在 SCCP 把 a 换成 `Int(1099511627776)` 后落到这里，
+            // 按 32 位 dest 掩码直接把操作数掩成 0 ⇒ `0 <= 0` 恒真 ⇒ -O2 折错分支
+            // （实测 `bootstrap_selftest.c` 的 longlong 组 rc=-2）。
+            // 判据：字面量装得下 dest 才按 dest 解释（有符号字面量进无符号运算的
+            // 经典形状靠它）；装不下说明它来自更宽的操作数 ⇒ 本条放弃（少折一条
+            // 比较只是少一条优化，折错一条是错值）。
+            let ma = mask_to_type(*a, dest_ty);
+            let mb = mask_to_type(*b, dest_ty);
+            if ma != *a || mb != *b {
+                return None;
+            }
+            Some((VrpRange::point(ma), VrpRange::point(mb)))
+        },
+        _ => None,
+    }
+}
+
+/// 单调比较在盒上的取值区间：四角点全真 ⇒ [1,1]，全假 ⇒ [0,0]，否则 [0,1]。
+fn vrp_cmp_range<F: Fn(i128, i128) -> bool>(pred: F, a: VrpRange, b: VrpRange) -> VrpRange {
+    let corners = [(a.lo, b.lo), (a.lo, b.hi), (a.hi, b.lo), (a.hi, b.hi)];
+    let all_true = corners.iter().all(|&(x, y)| pred(x, y));
+    let all_false = corners.iter().all(|&(x, y)| !pred(x, y));
+    if all_true {
+        VrpRange::point(1)
+    } else if all_false {
+        VrpRange::point(0)
+    } else {
+        VrpRange { lo: 0, hi: 1 }
+    }
+}
+
+fn vrp_bin_range(
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    m: &VrpMap,
+    dest_ty: &Type,
+) -> Option<VrpRange> {
+    // 同一 SSA 名的自比较（x==x / x!=x / x<=x ...）：整数恒可判定。
+    if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
+        if lv.name() == rv.name() && type_bits(&lv.ty).is_some() {
+            match op {
+                BinOp::Le | BinOp::Ge | BinOp::EqEq => return Some(VrpRange::point(1)),
+                BinOp::Lt | BinOp::Gt | BinOp::Ne => return Some(VrpRange::point(0)),
+                _ => {},
+            }
+        }
+    }
+    let (a, b) = vrp_bin_operands(l, r, m, dest_ty)?;
+    let res = match op {
+        BinOp::Add => VrpRange {
+            lo: a.lo.checked_add(b.lo)?,
+            hi: a.hi.checked_add(b.hi)?,
+        },
+        BinOp::Sub => VrpRange {
+            lo: a.lo.checked_sub(b.hi)?,
+            hi: a.hi.checked_sub(b.lo)?,
+        },
+        BinOp::Mul => {
+            let c1 = a.lo.checked_mul(b.lo)?;
+            let c2 = a.lo.checked_mul(b.hi)?;
+            let c3 = a.hi.checked_mul(b.lo)?;
+            let c4 = a.hi.checked_mul(b.hi)?;
+            VrpRange {
+                lo: c1.min(c2).min(c3).min(c4),
+                hi: c1.max(c2).max(c3).max(c4),
+            }
+        },
+        BinOp::Div => {
+            // 除数区间含 0 ⇒ 放弃（也顺带避开 INT_MIN/-1 溢出）。
+            if b.lo <= 0 && b.hi >= 0 {
+                return None;
+            }
+            let c1 = a.lo.checked_div(b.lo)?;
+            let c2 = a.lo.checked_div(b.hi)?;
+            let c3 = a.hi.checked_div(b.lo)?;
+            let c4 = a.hi.checked_div(b.hi)?;
+            VrpRange {
+                lo: c1.min(c2).min(c3).min(c4),
+                hi: c1.max(c2).max(c3).max(c4),
+            }
+        },
+        BinOp::Lt => vrp_cmp_range(|x, y| x < y, a, b),
+        BinOp::Le => vrp_cmp_range(|x, y| x <= y, a, b),
+        BinOp::Gt => vrp_cmp_range(|x, y| x > y, a, b),
+        BinOp::Ge => vrp_cmp_range(|x, y| x >= y, a, b),
+        BinOp::EqEq => {
+            if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo {
+                VrpRange::point(1)
+            } else if a.hi < b.lo || b.hi < a.lo {
+                VrpRange::point(0)
+            } else {
+                VrpRange { lo: 0, hi: 1 }
+            }
+        },
+        BinOp::Ne => {
+            if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo {
+                VrpRange::point(0)
+            } else if a.hi < b.lo || b.hi < a.lo {
+                VrpRange::point(1)
+            } else {
+                VrpRange { lo: 0, hi: 1 }
+            }
+        },
+        // Mod/Shl/Shr/And/Or/Xor/AndAnd/OrOr：不算区间（保守）。
+        _ => return None,
+    };
+    // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
+    let full = vrp_full_range(dest_ty)?;
+    if res.lo < full.lo || res.hi > full.hi {
+        return None;
+    }
+    Some(res.meet(full))
+}
+
+fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
+    let er = match e {
+        Operand::Var(v) => m
+            .get(&v.name())
+            .copied()
+            .or_else(|| vrp_full_range(&v.ty))?,
+        Operand::Int(c) => VrpRange::point(*c),
+        _ => return None,
+    };
+    let res = match op {
+        UnOp::Neg => VrpRange {
+            lo: er.hi.checked_neg()?,
+            hi: er.lo.checked_neg()?,
+        },
+        UnOp::Not => {
+            // !x = 1 iff x==0。操作数区间不含 0 ⇒ [0,0]；恰为 {0} ⇒ [1,1]；否则 [0,1]。
+            if er.lo > 0 || er.hi < 0 {
+                VrpRange::point(0)
+            } else if er.lo == 0 && er.hi == 0 {
+                VrpRange::point(1)
+            } else {
+                VrpRange { lo: 0, hi: 1 }
+            }
+        },
+        // BitNot / Plus：不算。
+        _ => return None,
+    };
+    let full = vrp_full_range(dest_ty)?;
+    if res.lo < full.lo || res.hi > full.hi {
+        return None;
+    }
+    Some(res.meet(full))
+}
+
+/// 沿一条出边精化 out：写入条件值本身 + 对比较操作数做反向窄化。
+fn vrp_refine(
+    out: &VrpMap,
+    cond: &Operand,
+    taken: bool,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+) -> VrpMap {
+    let mut m = out.clone();
+    let Operand::Var(cv) = cond else {
+        return m;
+    };
+    let cname = cv.name();
+    if tracked.contains(&cname) {
+        let cr = if taken { VrpRange::point(1) } else { VrpRange::point(0) };
+        if let Some(base) = m.get(&cname).copied().or_else(|| vrp_full_range(&cv.ty)) {
+            let nr = base.meet(cr);
+            // 空区间 = 该边不可达; 不据此下结论, 退回未精化值 (保守)。
+            if !nr.is_empty() {
+                m.insert(cname.clone(), nr);
+            }
+        }
+    }
+    if let Some(InstKind::Bin { op, l, r }) = defs.get(&cname) {
+        vrp_refine_cmp(&mut m, *op, l, r, taken, tracked);
+    }
+    m
+}
+
+fn vrp_operand_range(o: &Operand, m: &VrpMap) -> Option<VrpRange> {
+    match o {
+        Operand::Var(v) => m.get(&v.name()).copied().or_else(|| vrp_full_range(&v.ty)),
+        Operand::Int(c) => Some(VrpRange::point(*c)),
+        _ => None,
+    }
+}
+
+/// 反向精化判据表。`taken` = 该边是 cond 为真/为假。任一精化产出空区间 ⇒ 放弃该次
+/// （不宣布不可达，只损失优化）。
+fn vrp_refine_cmp(
+    m: &mut VrpMap,
+    op: BinOp,
+    l: &Operand,
+    r: &Operand,
+    taken: bool,
+    tracked: &HashSet<String>,
+) {
+    let lr = match vrp_operand_range(l, m) {
+        Some(x) => x,
+        None => return,
+    };
+    let rr = match vrp_operand_range(r, m) {
+        Some(x) => x,
+        None => return,
+    };
+    if let (Operand::Var(lv), Operand::Var(rv)) = (l, r) {
+        if is_unsigned_ty(&lv.ty) != is_unsigned_ty(&rv.ty) {
+            return;
+        }
+    }
+    let (mut a1, mut a2) = (lr.lo, lr.hi);
+    let (mut b1, mut b2) = (rr.lo, rr.hi);
+    match (op, taken) {
+        (BinOp::Lt, true) => {
+            a2 = a2.min(b2.saturating_sub(1));
+            b1 = b1.max(a1.saturating_add(1));
+        },
+        (BinOp::Lt, false) => {
+            a1 = a1.max(b1);
+            b2 = b2.min(a2);
+        },
+        (BinOp::Gt, true) => {
+            a1 = a1.max(b1.saturating_add(1));
+            b2 = b2.min(a2.saturating_sub(1));
+        },
+        (BinOp::Gt, false) => {
+            a2 = a2.min(b2);
+            b1 = b1.max(a1);
+        },
+        (BinOp::Le, true) => {
+            a2 = a2.min(b2);
+            b1 = b1.max(a1);
+        },
+        (BinOp::Le, false) => {
+            a1 = a1.max(b1.saturating_add(1));
+            b2 = b2.min(a2.saturating_sub(1));
+        },
+        (BinOp::Ge, true) => {
+            a1 = a1.max(b1);
+            b2 = b2.min(a2);
+        },
+        (BinOp::Ge, false) => {
+            a2 = a2.min(b2.saturating_sub(1));
+            b1 = b1.max(a1.saturating_add(1));
+        },
+        (BinOp::EqEq, true) | (BinOp::Ne, false) => {
+            let lo = a1.max(b1);
+            let hi = a2.min(b2);
+            a1 = lo;
+            a2 = hi;
+            b1 = lo;
+            b2 = hi;
+        },
+        // EqEq false / Ne true / 其它：无可用精化。
+        _ => return,
+    }
+    vrp_apply_narrow(m, l, a1, a2, tracked);
+    vrp_apply_narrow(m, r, b1, b2, tracked);
+}
+
+/// 把窄化后的区间写回 tracked 的 Var 操作数（空区间或越界 ⇒ 不写）。
+fn vrp_apply_narrow(m: &mut VrpMap, o: &Operand, lo: i128, hi: i128, tracked: &HashSet<String>) {
+    let Operand::Var(v) = o else {
+        return;
+    };
+    let name = v.name();
+    if !tracked.contains(&name) {
+        return;
+    }
+    let nr = VrpRange { lo, hi };
+    if nr.is_empty() {
+        return;
+    }
+    if let Some(full) = vrp_full_range(&v.ty) {
+        if nr.lo < full.lo || nr.hi > full.hi {
+            return;
+        }
+        m.insert(name, nr.meet(full));
+    }
+}
+
+/// 判定一个分支条件是否可证恒定：区间为 {0} ⇒ 0；不含 0 ⇒ 1（C: 非零即真）；否则不折。
+fn vrp_provable_branch_value(
+    cond: &Operand,
+    out: &VrpMap,
+    defs: &HashMap<String, InstKind>,
+    ty_map: &HashMap<String, Type>,
+) -> Option<i128> {
+    match cond {
+        Operand::Int(v) => Some(if *v != 0 { 1 } else { 0 }),
+        Operand::Var(v) => {
+            let name = v.name();
+            let r = out.get(&name).copied().or_else(|| {
+                defs.get(&name)
+                    .and_then(|k| vrp_eval_inst_range(k, out, ty_map.get(&name).unwrap_or(&v.ty)))
+            })?;
+            if r.lo == 0 && r.hi == 0 {
+                Some(0)
+            } else if r.lo > 0 || r.hi < 0 {
+                Some(1)
+            } else {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+// =====================================================================
+// P15a. member_store_forward: 跨块 MemberStore -> MemberLoad 拷贝传播
+// =====================================================================
+
+/// 「直接结构体字段」是否值得跟踪: 非 `->`、非位域、标量整数字段, 且所属为 Struct
+/// (Union 字段互相重叠, 不跟踪; 位域共享存储单元, 不跟踪)。
+fn msf_trackable_field(obj_ty: &Type, field: &str, is_arrow: bool) -> bool {
+    if is_arrow {
+        return false;
+    }
+    let fields = match obj_ty {
+        Type::Struct(_, fs, _, _) => fs,
+        _ => return false,
+    };
+    match crate::ast::find_field(fields, field) {
+        Some((f, _)) => f.bit_width.is_none() && type_bits(&f.ty).is_some(),
+        None => false,
+    }
+}
+
+fn msf_obj_base(o: &Operand) -> Option<String> {
+    match o {
+        Operand::Var(v) => Some(v.base.clone()),
+        _ => None,
+    }
+}
+
+/// 一条 Store 的地址操作数解析: 干净的结构体字段 ⇒ Field((基,字段), Some(src));
+/// 字段对但 src 非 Var ⇒ Field(loc, None) (记 kill); 其余 (整个对象/指针/数组/
+/// 无法解析) ⇒ Opaque (可能别名 ⇒ 调用方清空全部)。
+enum MsfStore {
+    Field((String, String), Option<SsaVar>),
+    Opaque,
+}
+
+fn msf_store_loc(e: &Operand, src: &Operand, defs: &HashMap<String, InstKind>) -> MsfStore {
+    if let Operand::Var(ev) = e {
+        if let Some(InstKind::MemberAddr {
+            obj,
+            obj_ty,
+            field,
+            is_arrow,
+            ..
+        }) = defs.get(&ev.name())
+        {
+            if msf_trackable_field(obj_ty, field, *is_arrow) {
+                let base = msf_obj_base(obj);
+                if let (Some(base), Operand::Var(s)) = (base, src) {
+                    return MsfStore::Field((base, field.clone()), Some(s.clone()));
+                }
+                if let Some(base) = msf_obj_base(obj) {
+                    return MsfStore::Field((base, field.clone()), None);
+                }
+            }
+        }
+    }
+    MsfStore::Opaque
+}
+
+/// 内存状态: (对象基名, 字段名) -> 最后一次写入该位置的 SSA 名 (全路径成立)。
+type MsfMap = HashMap<(String, String), SsaVar>;
+
+/// 单条指令对内存状态的影响 (MemberLoad 是读, 不进此函数)。
+fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKind>) {
+    match kind {
+        InstKind::MemberStore {
+            obj,
+            obj_ty,
+            field,
+            src,
+            is_arrow,
+            ..
+        } => {
+            if msf_trackable_field(obj_ty, field, *is_arrow) {
+                match (msf_obj_base(obj), src) {
+                    (Some(base), Operand::Var(s)) => {
+                        m.insert((base, field.clone()), s.clone());
+                    },
+                    (Some(base), _) => {
+                        m.remove(&(base, field.clone()));
+                    },
+                    _ => m.clear(),
+                }
+            } else {
+                m.clear();
+            }
+        },
+        InstKind::Store { e, src, .. } => match msf_store_loc(e, src, defs) {
+            MsfStore::Field(loc, Some(s)) => {
+                m.insert(loc, s);
+            },
+            MsfStore::Field(loc, None) => {
+                m.remove(&loc);
+            },
+            MsfStore::Opaque => m.clear(),
+        },
+        // 数组元素写 / 调用 (opaque) /  volatile 之外的未知写一律清空 (保守)。
+        InstKind::IndexStore { .. }
+        | InstKind::Call { .. }
+        | InstKind::Invoke { .. }
+        | InstKind::EhLandingPad { .. } => m.clear(),
+        _ => {},
+    }
+}
+
+/// P15a. member_store_forward: 跨基本块把「全路径最后都写入同一 SSA 名」的结构体
+/// 标量字段的 MemberLoad 替换成那个 SSA 名 (拷贝传播)。这样 `if (c) a.x=i; else
+/// a.x=i; if (a.x != i) link_error();` 里的 `a.x` 折叠成 `i`, `i != i` 再由 VRP
+/// 折成恒假, 死调用被 jt/dbe 删除 (修复 20041008-1.c)。
+///
+/// 保守性: 只跟踪**直接**结构体标量字段 (非 `->`/非位域/非 union); 任何调用、
+/// 指针解引用、数组/不透明写都清空全部状态 (可能别名); 汇合处取交集 (要求所有
+/// 前驱写入**同一个 SSA 名**); 转发要求 src 与 load 目标同类型; 只移除非 volatile
+/// 的 MemberLoad。宁漏勿错。
+pub fn member_store_forward(func: &mut Function) -> bool {
+    let defs = collect_defs(func);
+    let preds = preds_from_terminators(func);
+    let order = rpo_order(func);
+
+    let mut out_map: HashMap<String, MsfMap> = HashMap::new();
+    let mut in_map: HashMap<String, MsfMap> = HashMap::new();
+    let mut changed = true;
+    let mut iter = 0;
+    while changed && iter < 16 {
+        changed = false;
+        iter += 1;
+        for bb_name in &order {
+            let Some(bb) = func.blocks.get(bb_name) else {
+                continue;
+            };
+            // in = 各前驱 out 的交 (同名才留); 任一前驱无信息 ⇒ 无位置全路径成立 ⇒ 空。
+            let ps = preds.get(bb_name).cloned().unwrap_or_default();
+            let mut cur: MsfMap = HashMap::new();
+            let mut init = false;
+            for p in &ps {
+                match out_map.get(p) {
+                    Some(t) => {
+                        if !init {
+                            cur = t.clone();
+                            init = true;
+                        } else {
+                            cur.retain(|k, v| {
+                                t.get(k).map(|x| x.name() == v.name()).unwrap_or(false)
+                            });
+                        }
+                    },
+                    None => {
+                        cur.clear();
+                        init = true;
+                    },
+                }
+            }
+            in_map.insert(bb_name.clone(), cur.clone());
+            let mut m = cur;
+            for inst in &bb.insts {
+                msf_apply_inst(&inst.kind, &mut m, &defs);
+            }
+            if out_map.get(bb_name).map(|o| *o != m).unwrap_or(true) {
+                out_map.insert(bb_name.clone(), m);
+                changed = true;
+            }
+        }
+    }
+
+    // 转发: 逐块从 in 状态重放, 在每个 (非 volatile) MemberLoad 处查当前状态。
+    let mut rename: HashMap<String, SsaVar> = HashMap::new();
+    for bb_name in &order {
+        let Some(bb) = func.blocks.get(bb_name) else {
+            continue;
+        };
+        let mut m = in_map.get(bb_name).cloned().unwrap_or_default();
+        for inst in &bb.insts {
+            if let InstKind::MemberLoad {
+                obj,
+                obj_ty,
+                field,
+                is_volatile: false,
+                is_arrow,
+                ..
+            } = &inst.kind
+            {
+                if let Some(d) = &inst.dest {
+                    if msf_trackable_field(obj_ty, field, *is_arrow) {
+                        if let Some(base) = msf_obj_base(obj) {
+                            if let Some(s) = m.get(&(base, field.clone())) {
+                                if s.ty == d.ty {
+                                    rename.insert(d.name(), s.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            msf_apply_inst(&inst.kind, &mut m, &defs);
+        }
+    }
+    if rename.is_empty() {
+        return false;
+    }
+    rename_uses(func, &rename);
+    // 被转发的 MemberLoad 现已无引用, 移除以免留死读。
+    for bb in func.blocks.values_mut() {
+        bb.insts.retain(|inst| {
+            if let InstKind::MemberLoad { .. } = &inst.kind {
+                if let Some(d) = &inst.dest {
+                    return !rename.contains_key(&d.name());
+                }
+            }
+            true
+        });
+    }
+    true
+}
+
 /// 不允许进常量表的名字集合 (根因见 `sparse_conditional_constant_propagation` 内的注释)。
 fn non_propagatable_names(func: &Function) -> HashSet<String> {
     let mut locked: HashSet<String> = HashSet::new();
@@ -1508,6 +2334,16 @@ fn non_propagatable_names(func: &Function) -> HashSet<String> {
         for inst in &bb.insts {
             if let Some(d) = &inst.dest {
                 versions.entry(d.base.clone()).or_default().insert(d.name());
+            }
+            // `InlineAsm` 的 `output_vars` 同样是这个基名的一次**写**。asm 的写回是后端按
+            // `outputs[idx]` 做的，IR 里没有任何指令会去读它前面那个版本，于是「dest 只
+            // 见过一个版本」的假象让 SCCP 把上一个版本折成常量、再把它的生产者当死代码
+            // 删掉（实测 `int v = 5; asm volatile("addl $1,%0" : "+m"(v)); return v;` 在
+            // -O2 连 `v = 5` 都不再发射，返回未初始化槽位的垃圾；`"+r"` 同构）。
+            if let InstKind::InlineAsm { output_vars, .. } = &inst.kind {
+                for v in output_vars.iter().flatten() {
+                    versions.entry(v.base.clone()).or_default().insert(v.name());
+                }
             }
         }
     }
@@ -1725,47 +2561,105 @@ pub fn cross_function_dce_with_roots(
     extra_roots: &[String],
 ) -> bool {
     let func_names: HashSet<String> = funcs.iter().map(|f| f.name.name.clone()).collect();
-    let mut callees: HashMap<String, Vec<String>> = HashMap::new();
-    let mut address_taken: HashSet<String> = HashSet::new();
+    // 每个函数的引用分开存（谁调了谁 / 谁的地址被取），而不是汇成一张全局表。
+    //
+    // **同名条目必须合并边表，不能 `insert` 覆盖**：一个 TU 里同一个名字可以合法地有两条
+    // `FuncDecl` —— 内核 `include/linux/bpf.h:3873` 有 `bool btf_id_set_contains(…);`（非
+    // static 声明，`body = None`、`is_extern` ⇒ 根），`include/linux/btf.h:514` 又有
+    // `static inline bool btf_id_set_contains(…)`（定义，体里把 `btf_id_cmp_func` 的**地址**
+    // 交给 `bsearch`）。gcc 接受这个方向（只有「static 接在非 static 之后」才报错）。
+    // 旧写法按名字 `insert`，后写的那条把前一条的边表整份盖掉 ⇒ 根名字下面挂着的是**空边表**，
+    // `btf_id_cmp_func` 被当不可达删掉，而它的定义体照样发射、`lea` 重定位照发 ——
+    // 链接期就是全树 231 处 `undefined reference to 'btf_id_cmp_func'`。合并成并集后，
+    // 「从可达集合出发的闭包」这条不变式才真正成立（不会再出现可达函数引用已删名字）。
+    let mut callee_edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut addr_edges: HashMap<String, HashSet<String>> = HashMap::new();
     for f in funcs.iter() {
         let (calls, addrs) = collect_func_refs(f, &func_names);
-        callees.insert(f.name.name.clone(), calls);
-        address_taken.extend(addrs);
+        callee_edges.entry(f.name.name.clone()).or_default().extend(calls);
+        addr_edges.entry(f.name.name.clone()).or_default().extend(addrs);
+    }
+
+    // 排障用：`DCC_DCE_TRACE=<函数名>` 打出「谁把这个 static 函数钉成了根」。
+    // 症状是「明明全内联了却还发射了函数体」，能直接区分「有残留调用点」与
+    // 「只是地址被取走」，否则只能靠猜。
+    if let Some(who) = std::env::var_os("DCC_DCE_TRACE") {
+        let who = who.to_string_lossy().into_owned();
+        for (caller, cs) in &callee_edges {
+            if cs.iter().any(|c| *c == who) {
+                eprintln!("DCE-REF| {caller} -> {who}");
+            }
+        }
+        for (caller, addrs) in &addr_edges {
+            if addrs.contains(&who) {
+                eprintln!("DCE-ADDR| {caller} 取了 {who} 的地址");
+            }
+        }
+        for f in funcs.iter() {
+            if is_dce_root(f, keep_extern) {
+                eprintln!("DCE-ROOT| {}", f.name.name);
+            }
+        }
+    }
+
+    // **迭代到不动点**：根集与可达边都只能来自「已经判定可达」的调用者。
+    //
+    // 旧做法只跑一轮，而且把两样东西当全局集合用：
+    //   * `address_taken`：只要**任意**函数（包括接下来要被删的死函数）里出现过同名
+    //     `Expr::Ident` 就被当作「地址被取」，然下方又把它当根 ⇒ 一个死函数里的名字
+    //     把其实没人用的助手永久钉活（连「只有自己调用自己」的递归簇也整体存活）；
+    //   * `callees` 的边不区分调用者是否可达，删完一轮不重算。
+    // 两者合起来的结果就是「拼接完全了但外联副本还在」：那些副本里的
+    // `switch (形参)` 永远折不动，带着「编译期尺寸检查」陷阱函数进入产物，
+    // 最终链接报 `undefined reference to '__cmpxchg_wrong_size'`。
+    // 现在改成：每一轮只用上轮可达集的边重算根与闭包，集不等就继续。
+    // 「有 static 定义」的名字集合：给下面的根判定用（见 `is_dce_root_hard` 的注释）。
+    let static_defs: HashSet<&str> = funcs
+        .iter()
+        .filter(|f| f.is_static && f.body.is_some())
+        .map(|f| f.name.name.as_str())
+        .collect();
+    let mut roots: HashSet<String> = HashSet::new();
+    for f in funcs.iter() {
+        if !is_dce_root(f, keep_extern) {
+            continue;
+        }
+        // 裸声明（`body.is_none()`）不给同名 static 定义续命：C 里这两种 decl 可以共存，
+        // 名字的链接归属归定义那一侧，发不发射只看有没有人真用它。
+        if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str())
+        {
+            continue;
+        }
+        roots.insert(f.name.name.clone());
+    }
+    for root in extra_roots {
+        if func_names.contains(root) {
+            roots.insert(root.clone());
+        }
     }
 
     let mut reachable: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = Vec::new();
-    for f in funcs.iter() {
-        if (keep_extern && !f.is_static)
-            || f.name.name == "main"
-            || f.is_extern
-            || f.is_used_attr
-            || f.is_retain
-            || f.is_constructor
-            || f.is_destructor
-            || address_taken.contains(&f.name.name)
-        {
-            stack.push(f.name.name.clone());
-        }
-    }
-
-    for root in extra_roots {
-        if func_names.contains(root) {
-            stack.push(root.clone());
-        }
-    }
-
-    while let Some(name) = stack.pop() {
-        if !reachable.insert(name.clone()) {
-            continue;
-        }
-        if let Some(cs) = callees.get(&name) {
-            for c in cs {
-                if !reachable.contains(c) {
-                    stack.push(c.clone());
+    loop {
+        let mut live: HashSet<String> = roots.clone();
+        let mut stack: Vec<String> = roots.iter().cloned().collect();
+        while let Some(name) = stack.pop() {
+            let mut edges: Vec<String> = Vec::new();
+            if let Some(cs) = callee_edges.get(&name) {
+                edges.extend(cs.iter().cloned());
+            }
+            if let Some(as_) = addr_edges.get(&name) {
+                edges.extend(as_.iter().cloned());
+            }
+            for c in edges {
+                if live.insert(c.clone()) {
+                    stack.push(c);
                 }
             }
         }
+        if live == reachable {
+            break;
+        }
+        reachable = live;
     }
 
     let before = funcs.len();
@@ -1773,12 +2667,64 @@ pub fn cross_function_dce_with_roots(
         if !f.is_static {
             return true;
         }
-        if f.is_used_attr || f.is_retain || f.is_constructor || f.is_destructor {
+        if is_dce_root(f, keep_extern) || reachable.contains(&f.name.name) {
             return true;
         }
-        reachable.contains(&f.name.name)
+        false
     });
     funcs.len() != before
+}
+
+/// 「无论如何都得留着」的硬根。除了传统的非 static/main/extern/`__used`/`retain`/ctor/dtor，
+/// 还必须包含下面这些「C 层没人调用是常态」的形状——误删它们的代价远比少删一点大：
+///   * `section.is_some()`：`.init.text`/`.noinstr.text`/`.entry.text`/`.cpuidle.text`/`.head.text`
+///     一类的函数是被链接器脚本按**节**收的（initcall 表、IDT entry、`__noinstr` 隔离区），
+///     函数名在 C 层根本不会有人调用；
+///   * `alias_name.is_some()`：`__attribute__((alias/copy))` 的**持有者**自己。旧版只把 alias
+///     的目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
+///     弱桩不可见；
+///   * `ifunc_resolver.is_some()` / `!target_clones.is_empty()`：这两个字段本身就代表
+///     「产物里有对外可见的实体」（IFUNC 基名、CPUID 变体族）；
+///   * `is_naked`：体是纯 asm，符号常被 asm 文本/异常表指；
+///   * `is_nested`：嵌套函数由父函数的发射流程带出，不能按顶层名字算可达。
+pub fn is_dce_root(f: &FuncDecl, keep_extern: bool) -> bool {
+    (keep_extern && !f.is_static) || f.is_extern || is_dce_root_hard(f)
+}
+
+/// [`is_dce_root`] 里与「外部链接/声明」无关的那一半：这些形状即使无人调用也必须留。
+///
+/// 拆出来是因为 `extern` 那一半**不能无条件算根**：头文件里
+/// `void kvm_arch_vcpu_blocking(struct kvm_vcpu *);` 是裸声明，
+/// `arch/x86/include/asm/kvm_host.h` 又给了同名 `static inline` 定义。声明本身
+/// 从没被调用，gcc 就不发射任何体；dcc 若把声明当根，可达集里就有这个名字，
+/// 同名的 static inline 副本随之发射，副本里的
+/// `static_call_cond(kvm_x86_vcpu_blocking)` 于是把
+/// `__SCK__/__SCT__kvm_x86_vcpu_blocking` 拖进链接（`CONFIG_KVM=n` 时全树无定义）。
+/// 实测 `arch/x86/events/intel/core.o`：只因 `#include <linux/kvm_host.h>`，多出 4 条。
+pub fn is_dce_root_hard(f: &FuncDecl) -> bool {
+    f.name.name == "main"
+        || f.is_used_attr
+        || f.is_retain
+        || f.is_constructor
+        || f.is_destructor
+        // 【section 只护「非 inline」】显式 section 当根，是为了那些**表驱动的引用**：
+        // `__initcall(fn)` 展开成一个 `.initcall6.init` 段里的变量初始化器（那条由
+        // `collect_global_func_roots` 从 Var 初值收回），链接脚本里按名字找的入口也靠它。
+        //
+        // 但 `static inline` + section **不是**这张表的一员：内核里 `__init` 就是
+        // `__section(".init.text")`，于是头文件里每一个 `static inline __init` 助手都
+        // 被无条件当根——即使它的调用点全在被 `#ifdef` 关掉的代码里。后果比「多一份体」
+        // 严重：副本照样发射，副本里对外部符号的引用（`xbc_node_get_child` 这类只在
+        // `CONFIG_BOOT_CONFIG=y` 才存在的函数）就成了链接期 undefined reference。
+        // 实测 `init/main.o`：`CONFIG_BOOT_CONFIG` 未开，却因 `include/linux/bootconfig.h`
+        // 里那一串 `static inline __init xbc_*` 发了 5 条引用；gcc 侧 0 条（未引用即不发射）。
+        // `always_inline` 同判：它的「必须展开」是调用点的语义，不引用就没有调用点。
+        || (f.section.is_some() && !f.is_inline && !f.is_always_inline)
+        || f.alias_name.is_some()
+        || f.ifunc_resolver.is_some()
+        || !f.target_clones.is_empty()
+        || f.is_naked
+        || f.is_nested
 }
 
 pub fn collect_func_refs(
@@ -1801,8 +2747,23 @@ fn walk_block_refs(
     calls: &mut Vec<String>,
     address_taken: &mut HashSet<String>,
 ) {
+    walk_items_refs(&b.items, func_names, calls, address_taken)
+}
+
+/// 一个「项列表」层面的引用采集。拆出来是因为 `Stmt::Switch` 除了 `cases` 还有一份
+/// `prelude`（`switch (x) { a = f(); case 1: … }` 里第一个 case 之前的那些语句），而调用图
+/// 以前只看 `expr` + `cases` ⇒ **只被 prelude 调用的 `static` 函数会被 M16 跨函数 DCE 当作
+/// 不可达删掉，而 `call` 照样发射**（实测 `-O2` 链接报 `undefined reference to 'addone'`，
+/// `-O0/-O1` 正常）。同一个不穷尽在 `structure.rs`（发射）与 `ast_dispatch.rs`（事实收集）里
+/// 都已经走 `prelude`，只有这里没走。
+fn walk_items_refs(
+    items: &[crate::ast::BlockItem],
+    func_names: &HashSet<String>,
+    calls: &mut Vec<String>,
+    address_taken: &mut HashSet<String>,
+) {
     use crate::ast::{BlockItem, Decl};
-    for item in &b.items {
+    for item in items {
         match item {
             BlockItem::Stmt(s) => walk_stmt_refs(s, func_names, calls, address_taken),
             BlockItem::Decl(Decl::Func(f)) => {
@@ -1814,6 +2775,23 @@ fn walk_block_refs(
                 if let Some(init) = &v.init {
                     walk_expr_refs(init, func_names, calls, address_taken);
                 }
+                // **VLA 的尺寸表达式**也是调用点，而且只在 codegen 里发码：内核
+                // `include/linux/overflow.h:479` 的 `__DEFINE_FLEX()` 就是
+                // `u8 bytes[struct_size_t(type, member, count)]`（= `size_add(sizeof,
+                // size_mul(count, sizeof))`）。那里 `count` 是常量，但尺寸表达式里的 `Call`
+                // 不进常量求值（bound 在 sema 阶段就算，早于内联/常量折叠）⇒ 类型被当成
+                // VLA、codegen 真的发出 `call size_mul`；而这份 walker 以前只看 `v.init`，
+                // 看不到 bound 里的调用 ⇒ `size_mul`/`size_add` 被 M16 跨函数 DCE 当不可达
+                // 删掉，链接报 `undefined reference to 'size_mul'`（实测 `fs/notify/fdinfo.o`；
+                // 五秒夹具：`unsigned char buf[mul_sz(3,4)];`）。
+                // VLA bound 的调用收集必须下探结构体字段（`__DEFINE_FLEX` 的匿名 union
+                // 场景），而内核类型图是 DAG 不是树：`struct list_head` 这类枢纽被成千上万个
+                // 结构体引用，`Ptr` 层又无条件下探 ⇒ 同一个 `Arc<Vec<Field>>` 会被按**路径数**
+                // 重复展开，规模是指数级。实测 `net/ipv4/tcp_input.o` 因此 25 分钟不出产物，
+                // perf/gdb 一直停在 `walk_type_refs` 的 Struct 分支上。一次展开内按字段表
+                // 地址去重：同一份字段表里的 VLA bound 只会被收一遍，收集本身是幂等的。
+                let mut ty_seen: HashSet<usize> = HashSet::new();
+                walk_type_refs(&v.ty, func_names, calls, address_taken, &mut ty_seen);
                 // `__attribute__((cleanup(f)))` 是一个**调用**，只是不写成 `Expr::Call`。
                 // 不记进调用图，DCE 就会把只被 cleanup 用的 static 函数删掉：实测
                 // `-O2` 链接报 `undefined reference to 'hit_cleanup'`，而 `-O0/-O1` 正常。
@@ -1821,8 +2799,63 @@ fn walk_block_refs(
                     calls.push(cf.clone());
                 }
             },
-            _ => {},
+            BlockItem::Decl(
+                Decl::StructDef(_)
+                | Decl::UnionDef(_)
+                | Decl::EnumDef(_)
+                | Decl::Typedef { .. }
+                | Decl::GlobalAsm { .. },
+            ) => {},
         }
+    }
+}
+
+/// 类型里携带运行时表达式的唯一位置是 `Array(_, ArraySize::Var(e))`（VLA 尺寸）。
+/// 只下探那一条：`Struct`/`Union` 的字段表已经拍成 `Arc<Vec<Field>>`，字段里的 bound
+/// 在布局时就已经被用掉，codegen 不会再求值它；而 `Ptr`/`Complex`/`Atomic` 是包裹层，
+/// 必须递归到底才能找到 VLA。
+fn walk_type_refs(
+    ty: &crate::ast::Type,
+    func_names: &HashSet<String>,
+    calls: &mut Vec<String>,
+    address_taken: &mut HashSet<String>,
+    seen: &mut HashSet<usize>,
+) {
+    use crate::ast::{ArraySize, Type};
+    match ty {
+        Type::Array(inner, ArraySize::Var(e)) => {
+            walk_expr_refs(e, func_names, calls, address_taken);
+            walk_type_refs(&inner.base, func_names, calls, address_taken, seen);
+        },
+        Type::Array(inner, ArraySize::Const(_)) => {
+            walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
+        },
+        Type::Ptr(inner)
+        | Type::Complex(inner)
+        | Type::Imaginary(inner)
+        | Type::Atomic(inner) => {
+            walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
+        },
+        // **结构/联合的字段类型也要下探**：内核 `__DEFINE_FLEX()` 展开的是
+        // `union { u8 bytes[struct_size_t(...)]; type obj; } name_u;`，那个带 VLA bound 的
+        // 数组坐的是**匿名联合的字段**，不在 `VarDecl.ty` 的直线上。只走包裹层就漏掉它
+        // （实测 `fs/notify/fdinfo.o` 的 `size_mul`/`size_add` 仍然被删）。
+        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+            // 同一份字段表只展开一次（见调用点处 `ty_seen` 的理由）。
+            if !seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
+                return;
+            }
+            for f in fields.iter() {
+                walk_type_refs(&f.ty, func_names, calls, address_taken, seen);
+            }
+        },
+        Type::Func(ret, params) => {
+            walk_type_refs(&ret.base, func_names, calls, address_taken, seen);
+            for p in params {
+                walk_type_refs(&p.base, func_names, calls, address_taken, seen);
+            }
+        },
+        _ => {},
     }
 }
 
@@ -1868,8 +2901,15 @@ fn walk_stmt_refs(
             walk_stmt_refs(body, func_names, calls, address_taken);
         },
         Stmt::Block { b, .. } => walk_block_refs(b, func_names, calls, address_taken),
-        Stmt::Switch { expr, cases, .. } => {
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
             walk_expr_refs(expr, func_names, calls, address_taken);
+            // prelude 里可能有全仓唯一的某个 callee 的调用点，漏了它 DCE 就会删掉被调者。
+            walk_items_refs(prelude, func_names, calls, address_taken);
             for c in cases {
                 walk_block_refs(&c.body, func_names, calls, address_taken);
             }
@@ -2102,7 +3142,11 @@ fn collect_uses(k: &InstKind, out: &mut Vec<String>) {
     }
 }
 
-fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
+/// 收集表达式里**按名字**读到的对象（基名，不是 SSA 名）。
+///
+/// 可见性放到 `ssa` 模块级：`liveness` 要用它回答「这条 `PreservedDecl` 的
+/// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边（报告 §5.38）。
+pub(super) fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
     match e {
         Expr::Ident { name, .. } => out.push(name.name.clone()),
         Expr::Unary { e, .. }
@@ -2318,6 +3362,7 @@ fn succs_of(term: &Terminator) -> Vec<String> {
             }
             s
         },
+        Terminator::Dispatch { targets } => targets.clone(),
         Terminator::Ret { .. } | Terminator::Unreachable => vec![],
     }
 }
@@ -2375,9 +3420,16 @@ fn rpo_order(func: &Function) -> Vec<String> {
 fn operand_identity(o: &Operand) -> String {
     match o {
         Operand::Var(v) => v.name(),
+        // 本地 IR 形状：`IntTy` 带字面量类型、`Str` 带元素类型，都不能退化成上游
+        // 的一元组。当前 `type_tag_of` 返回 `Option<String>`，用 `unwrap_or_default`
+        // 把「理论上不到」的分支收敛成「不参与值编号」，不引入 panic。
         Operand::Int(i) | Operand::IntTy(i, _) => format!("#i{i}"),
-        Operand::Float(f, ty) => format!("#f{:?}{}", f, type_tag_of(ty)),
-        Operand::Str(s, elem) => format!("#s{}:{}", s.len(), type_tag_of(elem)),
+        Operand::Float(f, ty) => {
+            format!("#f{:?}{}", f, type_tag_of(ty).unwrap_or_default())
+        },
+        Operand::Str(s, elem) => {
+            format!("#s{}:{}", s.len(), type_tag_of(elem).unwrap_or_default())
+        },
         Operand::SymAddr(n, _) => format!("#sym{n}"),
         Operand::FnAddr(n, _) => format!("#fn{n}"),
         Operand::Void => "#void".to_string(),
@@ -2387,8 +3439,12 @@ fn operand_identity(o: &Operand) -> String {
 }
 
 /// 类型标签: 参与值号时必须能区分不同类型 (`Cast` 的目标准类型与 `Bin` 的宽度)。
-fn type_tag_of(ty: &Type) -> String {
-    format!("{:?}", ty)
+///
+/// 走 `Type::identity_tag`（确定且有界）而不是派生 `Debug`：`Debug` 按树展开聚合类型
+/// 的字段, 内核里的共享 DAG 类型（`struct page` 等）会按层翻倍, 实测单次申请 3.4 GB
+/// 直接分配失败。`None` = 本次不参与值编号, 由调用方的 `Option` 链自然吞掉。
+fn type_tag_of(ty: &Type) -> Option<String> {
+    ty.identity_tag()
 }
 
 /// 把一处引用从一个 SSA 名改写到另一个 SSA 名 (递归作用于指令、phi 与终结符)。
@@ -2492,7 +3548,7 @@ fn rename_in_term(t: &mut Terminator, map: &HashMap<String, SsaVar>) {
         Terminator::Ret { val: None } => {},
         Terminator::Branch { cond, .. } => rename_op(cond, map),
         Terminator::SwitchTable { idx, .. } => rename_op(idx, map),
-        Terminator::Jump(..) | Terminator::Unreachable => {},
+        Terminator::Jump(..) | Terminator::Unreachable | Terminator::Dispatch { .. } => {},
     }
 }
 
@@ -2645,9 +3701,14 @@ pub fn gvn(func: &mut Function) -> bool {
                     }
                     continue;
                 };
+                // `shape` 马上被 move 进 `ValueNumber`，内存读那一问要在 move 之前算。
+                let is_memory_read = matches!(
+                    &shape,
+                    ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..)
+                );
                 let key = ValueNumber {
                     shape,
-                    res: type_tag_of(&dest.ty),
+                    res: type_tag_of(&dest.ty).unwrap_or_default(),
                 };
                 // 三类可用性不同, 必须区分:
                 //   * 内存读 (Load/Member/Index): 本 IR 没有 memory SSA, store 不进任何
@@ -2667,11 +3728,12 @@ pub fn gvn(func: &mut Function) -> bool {
                     continue;
                 }
                 let local_only = fp_sensitive
-                    || key_reads_static_data(&bbm.insts[idx].kind)
-                    || matches!(
-                        &key.shape,
-                        ValKey::Load(_) | ValKey::Member(..) | ValKey::Index(..)
-                    );
+                    // 上游判据更精确：`SymAddr` 带 Array/Func 类型时作右值只退化/取址拿
+                    // 常量地址，不读内存；本地 `key_reads_static_data` 把所有 SymAddr
+                    // 一律算读，只是少归一、不是错值。`val_key` 返回的 `shape`
+                    // 才是 `ValKey`（`key` 是 `ValueNumber`），这里按 `&shape` 匹配。
+                    || inst_reads_symbol_value(&bbm.insts[idx].kind)
+                    || is_memory_read;
                 let table = if local_only { &mut local } else { &mut cur };
                 let hit = table.get(&key).cloned();
                 match hit {
@@ -2762,7 +3824,7 @@ pub fn gvn(func: &mut Function) -> bool {
                     .iter()
                     .map(|(v, p)| (v.name(), p.clone()))
                     .collect();
-                shape.push((type_tag_of(&phi.dest.ty), String::new()));
+                shape.push((type_tag_of(&phi.dest.ty).unwrap_or_default(), String::new()));
                 if let Some(prev) = seen_phi.get(&shape) {
                     if register_rename(&mut renames, &var_table, &phi.dest, prev) {
                         phi_dead
@@ -2852,26 +3914,6 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
     m
 }
 
-/// 这条被编号的运算是不是「读一枚静态对象」披着的纯形状。
-///
-/// 本 IR 把取全局的值编码成 `Add(SymAddr(g), 0)` 一类的纯运算, 而不是 `Load` ——
-/// 于是 `val_key` 把它归进「SSA 名不可变, 可跳块复用」那一类。可它每次求值都要
-/// **访问内存**, 与 `Load` 同权: 跳块复用会跨过中间对同一对象的写 (静默错值)。
-/// 拿「地址」的形态 (`SymAddr` 作指针值本身) 一并算进来, 方向是保守的: 少一次归一,
-/// 不是错值。
-fn key_reads_static_data(k: &InstKind) -> bool {
-    let hit = |o: &Operand| matches!(o, Operand::SymAddr(..));
-    match k {
-        InstKind::Bin { l, r, .. } => hit(l) || hit(r),
-        InstKind::Un { e, .. } => hit(e),
-        InstKind::Cast { e, .. } => hit(e),
-        InstKind::Select {
-            cond, then_, else_, ..
-        } => hit(cond) || hit(then_) || hit(else_),
-        _ => false,
-    }
-}
-
 /// 纯运算的表达式形状; `None` = 不参与值编号 (有副作用、读内存但带 volatile、
 /// 戒指数等无法保证重复执行语义一致的形态)。
 fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>) -> Option<ValKey> {
@@ -2882,7 +3924,7 @@ fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>) -> Option<ValKey> {
             Some(ValKey::Bin(format!("{op:?}"), operand_identity(l), operand_identity(r)))
         },
         InstKind::Un { op, e } => Some(ValKey::Un(format!("{op:?}"), operand_identity(e))),
-        InstKind::Cast { ty, e } => Some(ValKey::Cast(type_tag_of(ty), operand_identity(e))),
+        InstKind::Cast { ty, e } => Some(ValKey::Cast(type_tag_of(ty)?, operand_identity(e))),
         InstKind::Select {
             cond, then_, else_, ..
         } => Some(ValKey::Select(
@@ -2891,15 +3933,52 @@ fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>) -> Option<ValKey> {
             operand_identity(else_),
         )),
         InstKind::Load { e, ty, is_volatile } if !is_volatile => {
-            Some(ValKey::Load(format!("{}:{}", operand_identity(e), type_tag_of(ty))))
+            Some(ValKey::Load(format!("{}:{}", operand_identity(e), type_tag_of(ty)?)))
         },
         InstKind::MemberLoad { obj, field, ty, .. } => {
-            Some(ValKey::Member(operand_identity(obj), field.clone(), type_tag_of(ty)))
+            Some(ValKey::Member(operand_identity(obj), field.clone(), type_tag_of(ty)?))
         },
         InstKind::IndexLoad { arr, idx, ty, .. } => {
-            Some(ValKey::Index(operand_identity(arr), operand_identity(idx), type_tag_of(ty)))
+            Some(ValKey::Index(operand_identity(arr), operand_identity(idx), type_tag_of(ty)?))
         },
         _ => None,
+    }
+}
+
+/// 这条**可编号**的指令操作数里，有没有「读文件作用域对象的值」。
+///
+/// SSA 构建把「文件作用域对象作右值」降成 `Operand::SymAddr(名, 对象类型)`
+/// （`ssa/build.rs` 的「全局变量 -> SymAddr 占位」），重建时再变回 `Expr::Ident`，
+/// 由后端发一次**内存读**。可 IR 里它长得和一个纯值一模一样 —— 这一层只看见
+/// `Bin{Add, SymAddr(g), Int(0)}`，于是值编号把它归入可跳块复用的纯运算，
+/// 跨过中间的写与调用：
+///
+/// ```c
+/// g_dst = 1234;
+/// a = g_dst;        /* Bin{Add, #sym g_dst, #i0} */
+/// g_dst = 0;        /* Store, 不进任何名字链 */
+/// f();              /* Call */
+/// b = g_dst;        /* 同一个键 ⇒ 被归一成 a 的值 */
+/// ```
+/// 实测 `-O2`/`-O3` 下 `b` 被归一到 `a`（打出 `b=1234`，gcc 是 `b=0`）；
+/// `DCC_SSA_OFF=gvn` 能避开。所以带符号读的键必须与 `Load`/`Member`/`Index`
+/// 同等对待：只在块内、且中途无写/调用/汇编时复用。
+///
+/// 数组与函数类型例外：那个类型作右值时退化/取址拿的是**常量地址**，不读内存。
+fn inst_reads_symbol_value(k: &InstKind) -> bool {
+    fn hit(o: &Operand) -> bool {
+        matches!(o, Operand::SymAddr(_, ty) if !matches!(ty, Type::Array(..) | Type::Func(..)))
+    }
+    match k {
+        InstKind::Bin { l, r, .. } => hit(l) || hit(r),
+        InstKind::Un { e, .. } | InstKind::Cast { e, .. } => hit(e),
+        InstKind::Select {
+            cond,
+            then_,
+            else_,
+            ..
+        } => hit(cond) || hit(then_) || hit(else_),
+        _ => false,
     }
 }
 
@@ -2974,7 +4053,7 @@ fn is_fp_flavored(k: &InstKind, dest_ty: &Type) -> bool {
 
 fn is_float_ty(ty: &Type) -> bool {
     match ty {
-        Type::Float | Type::Double | Type::LongDouble => true,
+        Type::Float | Type::Double | Type::LongDouble | Type::Float128 => true,
         Type::Complex(inner) | Type::Imaginary(inner) => is_float_ty(&inner.base),
         Type::Vector(inner, _) => is_float_ty(&inner.base),
         _ => false,
@@ -4150,7 +5229,7 @@ mod tests {
                     }],
                     output_names: vec![None],
                     output_constraints: vec!["=r".into()],
-                    output_vars: vec![output.clone()],
+                    output_vars: vec![Some(output.clone())],
                     inputs: vec![Operand::Var(input.clone())],
                     input_names: vec![None],
                     input_constraints: vec!["r".into()],
@@ -4397,6 +5476,81 @@ mod tests {
         gvn(&mut f);
         let after = f.blocks.get("entry").unwrap().insts.len();
         assert_eq!(before, after, "中间隔着一次写 ⇒ 两个读不得归一");
+    }
+
+    /// 文件作用域对象作右值在 IR 里是 `SymAddr(名, 对象类型)`（不是 `Load`），
+    /// 但重建后仍然是一次**内存读**。它不得被当成跳块可复用的纯值：
+    /// `a = g; g = 0; f(); b = g;` 两条读的键相同，跨过中间的写与调用归一就是错值
+    /// （实测 -O2/-O3 打出 `b == a`，gcc 是 `b == 0`）。
+    #[test]
+    fn gvn_does_not_reuse_global_read_across_a_store_and_a_call() {
+        let span = span();
+        let mut f = Function::new("g".into(), Type::Int, span.clone());
+        let a = sv("_a", 0, Type::Int);
+        let b = sv("_b", 0, Type::Int);
+        let read = || {
+            InstKind::Bin {
+                op: BinOp::Add,
+                l: Operand::SymAddr("g".into(), Type::Int),
+                r: Operand::Int(0),
+            }
+        };
+        let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
+        let bb = f.blocks.get_mut("entry").unwrap();
+        bb.insts = vec![
+            Inst {
+                dest: Some(a.clone()),
+                kind: read(),
+                span: span.clone(),
+            },
+            Inst {
+                dest: Some(addr.clone()),
+                kind: InstKind::AddrOf { base: "g".into() },
+                span: span.clone(),
+            },
+            Inst {
+                dest: None,
+                kind: InstKind::Store {
+                    e: Operand::Var(addr),
+                    src: Operand::Int(0),
+                    is_volatile: false,
+                },
+                span: span.clone(),
+            },
+            Inst {
+                dest: Some(sv("_t", 0, Type::Int)),
+                kind: InstKind::Call {
+                    callee: Operand::SymAddr(
+                        "f".into(),
+                        Type::Func(
+                            Box::new(QualType::new(Type::Void)),
+                            Vec::new(),
+                        ),
+                    ),
+                    args: Vec::new(),
+                    ret_ty: Type::Int,
+                },
+                span: span.clone(),
+            },
+            Inst {
+                dest: Some(b.clone()),
+                kind: read(),
+                span: span.clone(),
+            },
+        ];
+        bb.term = Terminator::Ret {
+            val: Some(Operand::Var(b.clone())),
+        };
+        gvn(&mut f);
+        let insts = &f.blocks.get("entry").unwrap().insts;
+        let def = insts.iter().find(|i| i.dest.as_ref().map(|d| d.name()) == Some(b.name()));
+        match &def.expect("第二条读不见了").kind {
+            InstKind::Bin { l, .. } => assert!(
+                matches!(l, Operand::SymAddr(n, _) if n == "g"),
+                "跨过写与调用把第二次读归一到第一次了（应重新从 g 读）"
+            ),
+            other => panic!("第二次读被改写成 {other:?}"),
+        }
     }
 
     /// D346：本 IR 把「取一枚全局的值」编码成 `Add(SymAddr(g), 0)` —— 形状是纯整型运算,

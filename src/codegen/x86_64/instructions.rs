@@ -24,6 +24,13 @@ use crate::codegen::x86_64::SlotSec;
 /// 它是后端不变量破坏，不是用户代码错误；详见 `check_frame_budget`。
 const DIAG_FRAME_BUDGET: &str = "E1128";
 
+/// 单个 volatile / 段限定局部最多枚举多少个 8 字节槽（P13 阶段6）。
+///
+/// 上限只与**枚举成本**有关：路径上被跟踪的槽事实本来就只有 16 个，大对象的访问又都是
+/// `[r13+base+index]` 形态（带 index 一律不算帧槽）。超过上限就整体关闭本函数的槽事实，
+/// 宁可少削几条，也不把编译时间变成槽数的线性函数。
+pub(crate) const VOLATILE_SLOT_CAP: i64 = 128;
+
 // REX prefix encoding helpers
 #[inline]
 fn rex_w() -> u8 {
@@ -81,6 +88,365 @@ fn encode_rex_full(w: bool, r: u8, x: u8, b: u8) -> Option<u8> {
     }
 }
 
+/// 发射层窥孔看到的「上一条已发指令」。
+///
+/// 只保留**相邻两条即可证明等价**所需的分类与字节，不做活性分析：
+/// 窥孔的结论不得依赖「之后还会不会读这个号」这类未来事实。
+/// 「上一条」一旦跨过标签定义 / 裸字节发射 / 函数边界就必须失效（否则
+/// 被删的那条可能正是某个跳转的落点）。
+pub(crate) struct PeepLast {
+    kind: PeepKind,
+    bytes: Vec<u8>,
+    /// 这条指令在 `code` 里的起始偏移。只给「回删死指令」用：
+    /// `peep_last` 永远是最后一条已发指令，它之后没有别的字节，
+    /// 而 `label()` / `emit()`（裸字节）都会把它清空 —— 所以被删的
+    /// 那条不可能是任何跳转的落点。
+    pc: u64,
+    /// 这条指令是「幂等搬运」（mov/movzx/movsx/lea，不读标志、无副作用）。
+    /// 两条完全相同的幂等搬运连着发，第二条可以直接不发。
+    idempotent: bool,
+    /// 重复一条**自己**也恒等：目的号不出现在源操作数的寻址里。
+    ///
+    /// `idempotent` 不够用，因为它只说「指令本身不改标志」，而「重复两条后状态不变」
+    /// 还要求第一次没改掉第二次读的东西。反例（实测 llex.c 一共 5 处，直接导致
+    /// `print("hello")` 报 `malformed number`）：`mov (%rax), %rax` —— 第一次已经把
+    /// `%rax` 换成了指针对应的内容，第二次读的是**新地址**，少读一级。
+    repeat_safe: bool,
+    /// 这条指令在编码时**登记了符号补丁**（.text 里的待修正位置）。
+    ///
+    /// 这是「字节相同」之外必须额外问的一道：RIP 相对搬运的 disp32 在字节里就是
+    /// `00 00 00 00` 占位，真实偏移靠补丁填 —— 于是 `mov %eax,d(%rip)` 与
+    /// `mov %eax,b(%rip)` 字节全同，却写进两个不同的对象。
+    /// 而 `encode_bytes()` 在编码当时就把补丁按 disp32 位置记进台账，窥孔却是在编码
+    /// **之后**才决定「这条不发」：指令没了、台账还在，链接器会在那个位置写 4 字节，
+    /// 覆盖的是**下一条指令的 ModRM 字节**（实测链式全局赋值 `d = b = 1;` 间歇 SEGV，
+    /// 且 exe 字节确定、跑不跑得起取决于运行环境继承的寄存器值）。
+    carries_reloc: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PeepKind {
+    /// `mov %src, %dst`（64 位，寄存器到寄存器）
+    MovRr { dst: u8, src: u8 },
+    /// `mov %src32, %dst32`（32 位形态；写目的同时零扩展高 32 位）
+    MovRr32 { dst: u8, src: u8 },
+    /// `movzx/movsx %src, %dst`（64 位目的，寄存器到寄存器）
+    MovExtRr { dst: u8, src: u8 },
+    /// `mov %src, disp(%r13)`（64 位，写帧槽）
+    StoreSlot { off: i64, src: u8 },
+    /// `mov disp(%r13), %dst`（64 位，读帧槽）
+    LoadSlot { off: i64, dst: u8 },
+    /// `mov $imm, %dst`（`mov_imm` 的两条形态：C7 /0 与 B8+r movabs）
+    MovImm { dst: u8 },
+    /// 32 位 mov 的**内存源**形态（`mov dst32, [mem]`）：目的被整字写入，
+    /// 高 32 位自动零扩展。
+    LoadR32 { dst: u8 },
+    /// **符号扩展**到 64 位的内存读（`movsxd r64, DWORD PTR [mem]`）：目的整字被写，
+    /// 但高 32 位是符号位而不是零。它不能归到 `LoadR32`：那条自反搬运去重规
+    /// 则的前提是「上一条已经把高 32 位清掉了」，把符号扩展装载当成它就会把紧随
+    /// 其后的零扩展当冗余删掉（实测：`(unsigned)gv` 参与 64 位运算时四个优化档位
+    /// 都与 gcc 不一致，而同一表达式落在 `%rax` 时是对的）。
+    LoadS32 { dst: u8 },
+    /// 其它一切（不参与窥孔）
+    Other,
+}
+
+impl PeepKind {
+    fn is_mov(self) -> bool {
+        !matches!(self, PeepKind::Other)
+    }
+}
+
+impl Codegen {
+    /// 是不是「幂等搬运」：重复一次不改变任何状态的指令。
+    ///
+    /// 只认 mov/movzx/movsx/lea 助记符，**并且要求显式写了两个操作数（含逗号）**。
+    /// 逗号这一条不是格式洁衡：`movsb` / `movsq` / `movsd` / `movsl` 既是 SSE/整数
+    /// 搬运的名字，也是**字符串指令**的名字，而字符串指令隐式读写 rsi/rdi/rcx，
+    /// 连发两条就是搬两个单元 —— 删掉第二条就少搬一字节。实测（llex.c，字符串
+    /// 常量规整）：只看助记符前缀时 `print("hello")` 都跑不起来，报 `malformed
+    /// number near 'p\x..\x..'`，因为词法器读到的缓冲区少拷了一截。
+    /// 字符串指令的 GAS 文本没有操作数（`rep` 前缀形式首 token 是 `rep`），
+    /// 所以「含逗号」正好把两类同名指令分开。
+    fn is_idempotent_move(gas: Option<&str>) -> bool {
+        let Some(g) = gas else { return false };
+        let mut it = g.split_whitespace();
+        let mn = it.next().unwrap_or("");
+        if !(mn.starts_with("mov") || mn == "lea") {
+            return false;
+        }
+        // 操作数部分必须存在且是两个（`a, b`）。`%fs:0x28, %rax` 这类也含逗号。
+        let ops = g.split_once(' ').map(|(_, rest)| rest).unwrap_or("");
+        ops.contains(',')
+    }
+
+    /// .text 符号补丁台账的**总长度**。只用于「这条指令有没有登记补丁」的差分比较，
+    /// 不关心具体是哪一张表。
+    ///
+    /// 为什么用「台账长度变化」而不是「看 opcode 是不是 RIP 相对」：登记点分散在
+    /// 多条编码路径里（`asm/enc_mov.rs`、`asm/enc_ctrl.rs` 等），形态上认漏一种就是
+    /// 静默错值；而台账是这些路径的**汇聚点**，长度变了就是它登了记。宁保守：
+    /// 多认一张表只会少削一条。
+    ///
+    /// 维护约束：新增面对 .text 的补丁登记表必须并进这里，漏一张等于把这道防线
+    /// 关掉一半。
+    fn text_patch_ledger_len(&self) -> usize {
+        self.pending_data_rels.len()
+            + self.pending_data_rels_with_off.len()
+            + self.pending_sib_data_rels.len()
+            + self.pending_func_rels.len()
+            + self.pending_func_addr_rels.len()
+            + self.pending_code_rels.len()
+            + self.pending_tls_rels.len()
+            + self.pending_data64_rels.len()
+            + self.pending_data_textlabel_rels.len()
+            + self.pending_data_rodata_rels.len()
+            + self.pending_rodata_rels.len()
+            + self.pending_label_diff_rels.len()
+            + self.pending_custom_sec_rels.len()
+    }
+
+    /// 窥孔分级开关：`DCC_PEEP=0` 全关，`1` 只开「相邻同字节」一条，`2` 再加
+    /// 寄存器往返，`3`（默认）再加帧槽往返。分级是为了**能二分定位**：
+    /// 窥孔一旦削错，症状是目标程序在别处读垃圾，靠读汇编反推代价极高。
+    fn peep_level() -> u8 {
+        static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *LEVEL.get_or_init(|| {
+            std::env::var("DCC_PEEP")
+                .ok()
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(3)
+                .min(3)
+        })
+    }
+
+    /// 重复一条自己是否恒等：目的寄存器不得出现在源操作数的寻址里。
+    ///
+    /// 两个名字撞车：`movsb`/`movsq`/`movsd`/`movsl` 既是搬运又是字符串指令，而后者
+    /// 隐式读写 rsi/rdi/rcx，连发两条就搬两个单元（删一条 = 少搬一字节，实测 llex.c
+    /// 词法器读到少拷一截的缓冲区）。字符串指令是 `Raw` 单字节（0xA4 / 0xA5），
+    /// 下面的 `bytes.len() == 3` 已把它们排除；`is_idempotent_move` 的「含逗号」
+    /// 是同一件事的第二道保险。
+    fn peep_repeat_safe(insn: &crate::codegen::x86_64::insn::Insn) -> bool {
+        use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+        match &insn.op {
+            // reg ← mem：目的号参与寻址时不是自反（`mov (%rax), %rax`）
+            X86_64Opcode::MovRm { dst, src, .. } | X86_64Opcode::MovExt { dst, src, .. } => {
+                match (dst, src) {
+                    (O::Reg(d, _), O::Mem(m)) => {
+                        Some(*d) != m.base && m.index.map_or(true, |(i, _)| i != *d)
+                    },
+                    // mem ← reg：目的不碰寄存器；reg ← reg：自反形态
+                    (O::Mem(_), O::Reg(_, _)) | (O::Reg(_, _), O::Reg(_, _)) => true,
+                    _ => false,
+                }
+            },
+            // 只认 `Codegen::mov` 的 ModRM.mod=11（寄存器到寄存器）形态。
+            // 其余 Raw（内联 asm、字符串指令、序言裸字节）一律不认。
+            X86_64Opcode::Raw { bytes, .. } => bytes.len() == 3 && (bytes[2] & 0xC0) == 0xC0,
+            _ => false,
+        }
+    }
+
+    /// 把一条待发指令归类成窥孔用得上的形态。
+    ///
+    /// 只认**本后端两种确定形态**：`Codegen::mov` 写出的 REX.W 0x8B /r（ModRM.mod=11），
+    /// 以及 `load_stack`/`store_stack` 的 `MovRm{B64, [r13+disp]}`。其余一律 `Other` ——
+    /// 少认一种只是少削一条，认错一种就是静默错值。
+    fn classify_peep(insn: &crate::codegen::x86_64::insn::Insn) -> PeepKind {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{Operand as O, X86_64Opcode};
+        if let X86_64Opcode::MovRm {
+            width: Width::B64,
+            dst,
+            src,
+            rip_relative: false,
+        } = &insn.op
+        {
+            match (dst, src) {
+                (O::Reg(d, _), O::Mem(m))
+                    if m.base == Some(13) && m.index.is_none() && m.seg.is_none() =>
+                {
+                    return PeepKind::LoadSlot {
+                        off: m.disp as i64,
+                        dst: *d,
+                    };
+                },
+                (O::Mem(m), O::Reg(s, _))
+                    if m.base == Some(13) && m.index.is_none() && m.seg.is_none() =>
+                {
+                    return PeepKind::StoreSlot {
+                        off: m.disp as i64,
+                        src: *s,
+                    };
+                },
+                _ => {},
+            }
+        }
+        if let X86_64Opcode::Raw { bytes, .. } = &insn.op {
+            // `Codegen::mov(dst, src)` 的唯一形态：REX.W 0x8B /r，ModRM.mod=11。
+            // REX.R 给 dst、REX.B 给 src（两个 >=8 时必须各自独立取位）。
+            if bytes.len() == 3
+                && bytes[1] == 0x8B
+                && (bytes[0] & 0xF8) == 0x48
+                && (bytes[2] & 0xC0) == 0xC0
+            {
+                let src = ((bytes[0] & 1) << 3) | (bytes[2] & 7);
+                let dst = (((bytes[0] >> 2) & 1) << 3) | ((bytes[2] >> 3) & 7);
+                return PeepKind::MovRr { dst, src };
+            }
+            // `mov_imm` 的两条形态（`instructions.rs::mov_imm`）：
+            //   i32 内: REX.W C7 /0 id → [rex, 0xC7, 0xC0|reg, imm32]（7 字节）
+            //   超出:   REX.W B8+r id   → [rex, 0xB8+reg, imm64]（10 字节）
+            if bytes.len() == 7
+                && (bytes[0] & 0xF8) == 0x48
+                && bytes[1] == 0xC7
+                && (bytes[2] & 0xF8) == 0xC0
+            {
+                let dst = ((bytes[0] & 1) << 3) | (bytes[2] & 7);
+                return PeepKind::MovImm { dst };
+            }
+            if bytes.len() == 10 && (bytes[0] & 0xF8) == 0x48 && (0xB8..=0xBF).contains(&bytes[1]) {
+                let dst = ((bytes[0] & 1) << 3) | (bytes[1] - 0xB8);
+                return PeepKind::MovImm { dst };
+            }
+            // `mov_imm` 自 S3c 体量交换起的**第三条**短形：`mov r32, imm32`（B8+r id，5 字节）
+            // 与它的 REX.B 形 `41 B8+r id`（6 字节）。32 位写自动零扩展高 32 位 ⇒ 目的整字
+            // 被写，满足死写回删对 `MovImm` 的唯一要求（「完整写了 dst」）。不补这一臂
+            // 就是方案 §10 点名的那个坑：回删对这一形变瞎，体量省下来的又长回去。
+            if bytes.len() == 5 && (0xB8..=0xBF).contains(&bytes[0]) {
+                return PeepKind::MovImm {
+                    dst: bytes[0] - 0xB8,
+                };
+            }
+            if bytes.len() == 6 && bytes[0] == 0x41 && (0xB8..=0xBF).contains(&bytes[1]) {
+                return PeepKind::MovImm {
+                    dst: 8 + (bytes[1] - 0xB8),
+                };
+            }
+            // 32 位 reg←reg：0x89 /r（r/m ← reg）与 0x8B /r（reg ← r/m），
+            // 无 REX.W。两者的 REX.R/REX.B 各自对应 ModRM.reg / ModRM.r/m。
+            // 只认 ModRM.mod=11；带 0x66/0x0F 前缀的形态（16 位 / 双字节）落空。
+            let (opc, rex, mi): (u8, u8, usize) = match bytes.len() {
+                2 => (bytes[0], 0, 1),
+                3 if (bytes[0] & 0xF0) == 0x40 && (bytes[0] & 0x08) == 0 => (bytes[1], bytes[0], 2),
+                _ => (0, 0, 0),
+            };
+            if (opc == 0x8B || opc == 0x89) && mi != 0 {
+                let reg = ((rex & 4) << 1) | ((bytes[mi] >> 3) & 7);
+                let rm = ((rex & 1) << 3) | (bytes[mi] & 7);
+                if (bytes[mi] & 0xC0) == 0xC0 {
+                    let (dst, src) = if opc == 0x8B { (reg, rm) } else { (rm, reg) };
+                    return PeepKind::MovRr32 { dst, src };
+                }
+                if opc == 0x8B {
+                    // `mov reg32, [mem]`：目的被整字写入，高 32 位自动零扩展。
+                    return PeepKind::LoadR32 { dst: reg };
+                }
+            }
+        }
+        // 32 位寄存器目的：写目的时高 32 位自动清零。
+        //    MovRm B32 + Reg 源 → 自反/reg-reg 搬运
+        //    MovRm B32 + Mem 源 → 加载
+        //    MovExt 到 B32     → movzx/movsx 到 32 位目的
+        if let X86_64Opcode::MovRm {
+            width: Width::B32,
+            dst: O::Reg(d, _),
+            src,
+            ..
+        } = &insn.op
+        {
+            return match src {
+                O::Reg(s, _) => PeepKind::MovRr32 { dst: *d, src: *s },
+                _ => PeepKind::LoadR32 { dst: *d },
+            };
+        }
+        // 扩展搬运（movzx/movsx）：「整条写」只对 **32 位或 64 位目的**成立
+        // （32 位写自动零扩展高 32 位）。**`to: B8/B16` 只写低 8/16 位**，
+        // 高位保留旧值 —— 把它当完整覆盖会删掉一条仍然可见的上一条写
+        // （实测：Lua 用 debug 构建后 `print`/`io` 全成 nil）。所以必须看 `to`。
+        //
+        // 源为内存时是内存读（可能是 volatile），只能当「本条覆盖」，不能当
+        // 「上一条可删」—— 分类里用 `LoadR32` 与 `MovRr32` 把两者分开。
+        if let X86_64Opcode::MovExt {
+            to,
+            sign,
+            dst: O::Reg(d, _),
+            src,
+            ..
+        } = &insn.op
+        {
+            return match (to, src) {
+                (Width::B32, O::Reg(s, _)) => PeepKind::MovRr32 { dst: *d, src: *s },
+                // 目的只写 32 位 ⇒ 高 32 位自动为零，与符号性无关。
+                (Width::B32, _) => PeepKind::LoadR32 { dst: *d },
+                (Width::B64, O::Reg(s, _)) => PeepKind::MovExtRr { dst: *d, src: *s },
+                // 64 位目的 + 内存源：零扩展与符号扩展必须分开（见 `LoadS32`）。
+                (Width::B64, _) if *sign => PeepKind::LoadS32 { dst: *d },
+                (Width::B64, _) => PeepKind::LoadR32 { dst: *d },
+                _ => PeepKind::Other,
+            };
+        }
+        PeepKind::Other
+    }
+
+    /// 当前指令是否被上一条完全控制（可以整条不发）。
+    fn peep_is_redundant(
+        last: &PeepLast,
+        cur: PeepKind,
+        cur_bytes: &[u8],
+        cur_idem: bool,
+        cur_repeat_safe: bool,
+        cur_carries_reloc: bool,
+        level: u8,
+    ) -> bool {
+        // 带符号补丁的指令一律不参与窥孔：它的字节里有一个**待修正的占位**，
+        // 「字节相同」推不出「语义相同」（`mov %eax,d(%rip)` 与 `mov %eax,b(%rip)`
+        // 字节全同）。而补丁已在编码时进台账，删掉指令无法撤回那条记录，
+        // 链接期就会把 4 字节写进下一条指令 —— 见 `PeepLast::carries_reloc`。
+        if last.carries_reloc || cur_carries_reloc {
+            return false;
+        }
+        // 相邻两条字节完全相同的幂等搬运：mov 不读标志、不产生副作用，第二条不改变
+        // 任何状态（包括 `eval_holding` —— 它描述的那个号里的值一模一样）。
+        // `repeat_safe` 是必须的：`mov (%rax), %rax` 也「幂等」，但第一次就换了 %rax。
+        if level >= 1
+            && last.bytes == cur_bytes
+            && last.idempotent
+            && cur_idem
+            && last.repeat_safe
+            && cur_repeat_safe
+        {
+            return true;
+        }
+        if level < 2 {
+            return false;
+        }
+        match (last.kind, cur) {
+            // `mov x→y` 后 `mov y→x`：第二条把 x 写回它本来的值（恒等），
+            // 第一条写入 y 的效果必须保留 —— 所以删的是第二条，不是第一条。
+            (PeepKind::MovRr { dst: y, src: x }, PeepKind::MovRr { dst: x2, src: y2 })
+                if x2 == x && y2 == y =>
+            {
+                true
+            },
+            // 写槽后立刻读同一槽：load 的结果就是刚写进去的那个号。
+            (PeepKind::StoreSlot { off: o1, src: s }, PeepKind::LoadSlot { off: o2, dst: d })
+                if level >= 3 && o1 == o2 && s == d =>
+            {
+                true
+            },
+            // 读槽后立刻写回同一槽：槽里仍是读出来的那个值，写回是恒等。
+            (PeepKind::LoadSlot { off: o1, dst: d }, PeepKind::StoreSlot { off: o2, src: s })
+                if level >= 3 && o1 == o2 && d == s =>
+            {
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
 impl Codegen {
     // ========================================================================
     // Core byte emission
@@ -94,13 +460,170 @@ impl Codegen {
     /// P9 Stage E: 私有到 crate —— 外部模块 (mem/abi 子模块) 仍可访问,
     /// 但不再跨 crate 暴露 (dcc 目前是单 crate, 语义等价于 `pub`).
     pub(crate) fn emit(&mut self, b: &[u8]) {
+        self.emit_bytes(b);
+        // 裸字节（序言/epilogue/内联 asm/nop 填充）不是「上一条逻辑指令」，也不是
+        // 块内优化的可跟踪形态：跨过它的相邻关系与等价事实一概不再成立。
+        self.block_state
+            .reset_at(crate::codegen::x86_64::blockopt::stat::site("reset_bare_emit"));
+    }
+
+    /// 字节追写的**唯一**落点（`emit` 与 `emit_insn` 共用）。
+    ///
+    /// 与 `emit` 的差别只有一个：它不清块内状态 —— 类型化指令的块内事实由
+    /// `emit_insn` 在发射后用 `blockopt::BlockState::observe` 主动更新。
+    fn emit_bytes(&mut self, b: &[u8]) {
         self.code.extend_from_slice(b);
         self.eval_holding = None;
+        // 裸字节（序言/epilogue/内联 asm/nop 填充）不是「上一条逻辑指令」，
+        // 跨过它的相邻关系不再成立。
+        self.peep_last = None;
+        // flags 同理：又发一条指令，刚比较出来的条件码就不再成立（例外只有一种：
+        // 写入方在 emit **之后**才把条件码交出来，那就是本次要交给分支的那条 cmp）。
+        self.last_cmp = None;
+    }
+
+    /// 记下一条已发指令对块内事实的影响。
+    ///
+    /// `volatile_slots_overflow` 为真时整条事实链都不建：本函数的 volatile 屏障没有
+    /// 枚举完整，任何槽事实都可能跨过一条可观察访问。
+    fn observe_block(&mut self, insn: &crate::codegen::x86_64::insn::Insn) {
+        if self.volatile_slots_overflow {
+            return;
+        }
+        // A1 的输入：护栏说「callee 写不到本帧的槽」时，槽事实才能活过一次调用。
+        // 护栏本身在 `crate::frame_guard`（四个清槽条件的唯一真源），这里只把它转成
+        // 本模块需要的最小结论。
+        let cp = crate::codegen::x86_64::blockopt::CallPolicy {
+            slots_survive: self.frame_guard.slots_may_survive_call(),
+            must_clear: &self.escaped_frames,
+        };
+        // 位图必须和 `emit_insn` 那侧取的是同一个：两条臂（处置 / 记账）按不同位图
+        // 走就是「削了一条又拿旧写集记账」，产物与仪表会同时对不上。
+        let bo_rules = crate::codegen::x86_64::blockopt::rules();
+        self.block_state
+            .observe_at_call(insn, &self.volatile_frames, cp, bo_rules);
+    }
+
+    /// 发射一条指令并返回它**实际**的起始 pc；整条被削掉（没发字节）时返回 `None`。
+    ///
+    /// 为什么需要它而不是发射前拿 `self.pos()`：发射入口可能在本条字节之前插入存出
+    /// （区内家 S4 的区尾回写），于是发射前算出的绝对位置会被整条推前，拿它去登记
+    /// 补丁就落到上一条指令中间（实测是 percpu/seg 两个夹具的 SIGILL）。
+    /// 本后端所有「RIP 相对 disp32 事后修补」的登记点都必须走这里，否则“能插入”这个
+    /// 前提会让那些位置全都变假。
+    pub(crate) fn emit_insn_head(
+        &mut self,
+        insn: &crate::codegen::x86_64::insn::Insn,
+    ) -> Option<u64> {
+        let before = self.code.len();
+        let handled = self.emit_insn(insn);
+        if !handled || self.code.len() == before {
+            // 整条未落地：调用方必须按「没发字节」处理，不能拿一个不存在的 pc 去登记补丁。
+            return None;
+        }
+        Some(self.pos() - (self.code.len() - before) as u64)
     }
 
     /// 指令记录统一发射入口 (x86_64 变长, 字节原样直写).
     #[track_caller]
     pub(crate) fn emit_insn(&mut self, insn: &crate::codegen::x86_64::insn::Insn) -> bool {
+        // P13 阶段6：块内优化的处置（不发 / 换形态 / 照原样）。
+        // `volatile_slots_overflow`（见 `note_volatile_var_slots`）为真时本函数的槽事实
+        // 不可靠，整体退回窥孔：事实建不起来，转发与去重就都无从谈起。
+        // 这里取的是**规则位图**而不是旧的单调档位（批0c）：位图默认由
+        // `DCC_BLOCKOPT` 的档位推得，所以上面这条归零与旧行为逐字一致。
+        // 冗余 `cld` 的唯一否决点（放在块内优化**之前**：它跟块内事实无关，也不该被
+        // 别的规则改判）。理由与实测基线见 `Codegen::asm_sets_direction` 的字段注释：
+        // 本单元没有能把 DF 弄脏的 asm 时，gcc 就不发这条 `cld`，我们也不发。
+        if let crate::codegen::x86_64::opcode::X86_64Opcode::NoArg {
+            op: crate::codegen::x86_64::opcode::NoArgOp::Cld,
+        } = insn.op
+        {
+            if !self.asm_sets_direction {
+                if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                    eprintln!("[cld] 省略：本单元没有 std 类内联汇编");
+                }
+                return true;
+            }
+        }
+        let bo_rules = if self.volatile_slots_overflow {
+            0
+        } else {
+            crate::codegen::x86_64::blockopt::rules()
+        };
+        let verdict = if bo_rules != 0 {
+            self.block_state
+                .decide(insn, &self.volatile_frames, bo_rules)
+        } else {
+            crate::codegen::x86_64::blockopt::Verdict::Keep
+        };
+        let rewritten: Option<crate::codegen::x86_64::insn::Insn> = match verdict {
+            crate::codegen::x86_64::blockopt::Verdict::Drop => {
+                crate::codegen::x86_64::blockopt::stat::hit(
+                    crate::codegen::x86_64::blockopt::stat::site("veto_drop"),
+                    0,
+                    0,
+                );
+                // 五条 Drop 判据说的都是同一件事：本条**不改变任何被跟踪的值**
+                // （恒等扩展 / 自反搬运 / 已经相等的搬运 / 槽里就是这个号 / 槽里已经是这个值）。
+                // 所以这里故意**不**调用 `observe`：`observe` 会把目的号的事实清掉，
+                // 而事实恰好仍然成立；清掉只会让紧随其后的同形状指令重新变成看不到。
+                if std::env::var_os("DCC_BLOCKOPT_TRACE").is_some() {
+                    eprintln!(
+                        "[blockopt] drop @{:x}: {}",
+                        self.code.len(),
+                        insn.gas_text.as_deref().unwrap_or("<no gas>")
+                    );
+                }
+                return true;
+            },
+            crate::codegen::x86_64::blockopt::Verdict::Replace(n) => {
+                crate::codegen::x86_64::blockopt::stat::hit(
+                    crate::codegen::x86_64::blockopt::stat::site("veto_replace"),
+                    0,
+                    0,
+                );
+                Some(*n)
+            },
+            crate::codegen::x86_64::blockopt::Verdict::Keep => None,
+        };
+        let insn = rewritten.as_ref().unwrap_or(insn);
+        // 区内家（S4）的见证点。放在块内优化之后、窥孔与 `emit_bytes` 之前，因为
+        // 这一层能否决发射（推迟存出 = 整条不发），也能改形态（帧读 → 寄存器读）；
+        // 而它自己发的字节靠 `in_witness` 防重入。
+        //
+        // 两层重写（块内优化 + 家）共用一个 holder：`insn` 在下文要活得比一个 match
+        // 分支更久，在分支里新建 Box 再取引用会直接borrow-check 不过。
+        let mut region_insn: Option<crate::codegen::x86_64::insn::Insn> = None;
+        let mut insn: &crate::codegen::x86_64::insn::Insn = insn;
+        match self.region_witness(insn) {
+            crate::codegen::x86_64::region::RegionVerdict::Keep => {},
+            crate::codegen::x86_64::region::RegionVerdict::Drop(slot) => {
+                crate::codegen::x86_64::blockopt::stat::hit(
+                    crate::codegen::x86_64::blockopt::stat::site("region_drop"),
+                    0,
+                    0,
+                );
+                // 目的号本身就是家 ⇒ 这次读只是把值抄给自己，不发任何字节。
+                //
+                // 本版**不**需要 `invalidate_slot`：那一招是为「存出被推迟、内存落后于家」
+                // 那版准备的（事实层会拿着那条旧事实绕过家层读到陈值）。本层从不推迟存出，
+                // 内存一直是权威，所以丢掉这条读不动任何事实。
+                let _ = slot;
+                if std::env::var_os("DCC_REGION_TRACE").is_some() {
+                    eprintln!("[region] drop self-load @{:x}", self.code.len());
+                }
+                return true;
+            },
+            crate::codegen::x86_64::region::RegionVerdict::Replace(n) => {
+                crate::codegen::x86_64::blockopt::stat::hit(
+                    crate::codegen::x86_64::blockopt::stat::site("region_replace"),
+                    0,
+                    0,
+                );
+                insn = region_insn.insert(n);
+            },
+        }
         // 临时统计: DCC_GAS_STATS=1 时按 caller 统计发射频率 + gas_text 覆盖率.
         if std::env::var_os("DCC_GAS_STATS").is_some() {
             let loc = std::panic::Location::caller();
@@ -123,13 +646,148 @@ impl Codegen {
                 .and_modify(|c| *c += 1)
                 .or_insert(1);
         }
+        // 补丁台账的**编码前长度**：`encode_bytes()` 会把符号补丁当场记进台账，
+        // 所以「本条是否携带补丁」只能由编码前后的长度差看出来。这个事实一旦成立，
+        // 本条与上一条都不许被削（见 `PeepLast::carries_reloc`）。
+        let ledger_before = self.text_patch_ledger_len();
         match insn.encode_bytes() {
             Some(bytes) => {
+                let carries_reloc = {
+                    // 两道判据，缺一条都会漏：
+                    //   1. 台账长度差：抓 `encode_bytes()` **内部**登记的补丁；
+                    //   2. 文本里的 `%rip`：RIP 相对的符号补丁是由**调用点在 `emit_insn`
+                    //      返回之后**自行登记的（典型：`mem/access.rs` 的
+                    //      `lea r11, sym(%rip)` 紧接 `pending_data_rels.push`），
+                    //      单靠下面那个差分根本看不到它。本后端每条 RIP 相对发射点
+                    //      都显式挂了 gas_text（不挂就会在 -S 里丢符号引用），所以
+                    //      文本里的 `%rip` 在本仓里是可靠的占位标志。
+                    //
+                    // 这里绝不得提前 `return`：本函数的 `true` 含义是「编码器覆盖
+                    // 了该形态」，而调用方把它当作「指令已落地」去登记补丁。
+                    self.text_patch_ledger_len() > ledger_before
+                        || match insn.gas_text.as_deref() {
+                            Some(g) => g.contains("%rip"),
+                            None => insn.op.render().contains("%rip"),
+                        }
+                };
+                // 发射层窥孔：只看「和上一条已发指令」的相邻关系。三条规则都保持
+                // 「每个寄存器与帧槽的最终值」不变（包括 `eval_holding` 指向的号），
+                // 所以不回避求值落点 —— 回避会把绝大多数机会让掉。
+                let kind = Self::classify_peep(insn);
+                let idem = Self::is_idempotent_move(insn.gas_text.as_deref());
+                let repeat_safe = Self::peep_repeat_safe(insn);
+                let level = Self::peep_level();
+                // 死写回删：上一条**整条写**了某个号 d，而这一条又**整条重写** d（且不读它），
+                // 那条写就在任何路径上都到不了读点。
+                //
+                // 这不是「相邻两条」的窥孔延伸——lvm.c 里 812 条 `mov $0` 是它的主要归宿
+                // （`lua_assert` / 宏展开的 0 常量），它跨越了「中间那些不碰这个号的指令」，
+                // 属于指令流级的 DCE；`mov A,B; mov A,C`（A 被覆盖）是同一形状的寄存器版。
+                //
+                // 上一条为什么可以不止 `MovImm`：判据只用到「它完整写了 d」这一个事实。
+                // `MovRr`/`MovExtRr` 是完整 64 位写；`MovRr32`/`LoadR32` 写低 32 位时
+                // 自动零扩展高 32 位，也是完整写；`MovImm` 同理。
+                //
+                // 上一条**不允许**是任意内存读（`LoadR32` 的 `[mem]` 源）：那可能是
+                // volatile/MMIO 读，删掉一次读就是改变可观测行为。帧槽读（`LoadSlot`，
+                // base 固定为 r13）没有这个问题。
+                //
+                // 回删安全前提（三条都不依赖未来信息）：
+                //   1. `peep_last` 永远是最后一条已发指令，它之后没有别的字节；
+                //   2. `label()` / `emit()`（裸字节）/ 函数边界都清空 `peep_last`，
+                //      所以被删的那条不可能是任何跳转的落点；
+                //   3. `eval_holding` 随之作废（否则后续求值会拿被删掉的那个值）。
+                let overwritten: Option<u8> = match self.peep_last.as_ref().map(|l| l.kind) {
+                    Some(PeepKind::MovImm { dst })
+                    | Some(PeepKind::MovRr { dst, .. })
+                    | Some(PeepKind::MovRr32 { dst, .. })
+                    | Some(PeepKind::MovExtRr { dst, .. })
+                    | Some(PeepKind::LoadSlot { dst, .. }) => Some(dst),
+                    _ => None,
+                };
+                let dead_pc: Option<u64> = match (
+                    overwritten,
+                    self.peep_last.as_ref().map(|l| l.pc),
+                    self.peep_last.as_ref().map_or(false, |l| l.carries_reloc),
+                ) {
+                    // 上一条带符号补丁 ⇒ 绝不回删：truncate 只能退字节，退不了已
+                    // 记进台账的那条补丁位置，链接期那个位置会被当成 disp32 写出去。
+                    (_, _, true) => None,
+                    (Some(d), Some(pc), false) => match kind {
+                        PeepKind::MovRr { dst, src }
+                        | PeepKind::MovExtRr { dst, src }
+                        | PeepKind::MovRr32 { dst, src }
+                            if dst == d && src != d =>
+                        {
+                            Some(pc)
+                        },
+                        PeepKind::LoadSlot { dst, .. } | PeepKind::MovImm { dst } if dst == d => {
+                            Some(pc)
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(pc) = dead_pc {
+                    self.code.truncate(pc as usize);
+                    self.insn_records.pop();
+                    self.eval_holding = None;
+                    self.peep_last = None;
+                    if std::env::var_os("DCC_PEEP_TRACE").is_some() {
+                        eprintln!("[peep] drop dead mov-imm @{pc:x}");
+                    }
+                }
+                // 32 位自反搬运（`mov a32, a32`）是「结果零扩展回 64 位」的收尾。
+                // 若上一条已经是 32 位写同一号（32 位写自动零扩展），这条是纯冗余：
+                // `mov eax, DWORD PTR [rax]`（vmfetch 的 `i = *(pc++)`）每条
+                // dispatch 都走一遍这个形状，而它已经零扩展了。
+                if let PeepKind::MovRr32 { dst: a, src } = kind {
+                    if a == src {
+                        if let Some(PeepKind::LoadR32 { dst }) =
+                            self.peep_last.as_ref().map(|l| l.kind)
+                        {
+                            if dst == a {
+                                self.observe_block(insn);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if level > 0 {
+                    if let Some(last) = self.peep_last.take() {
+                        if Self::peep_is_redundant(
+                            &last,
+                            kind,
+                            &bytes,
+                            idem,
+                            repeat_safe,
+                            carries_reloc,
+                            level,
+                        ) {
+                            // 当前指令整条不发；上一条仍是「最后一条已发指令」。
+                            if std::env::var_os("DCC_PEEP_TRACE").is_some() {
+                                eprintln!(
+                                    "[peep] drop @{:x}: {}",
+                                    self.code.len(),
+                                    insn.gas_text.as_deref().unwrap_or("<no gas>")
+                                );
+                            }
+                            self.peep_last = Some(last);
+                            self.observe_block(insn);
+                            return true;
+                        }
+                    }
+                }
                 // P9 方案 C: 在发射前记下 pc, 发射后把 (pc, insn) 追加进 insn_records.
                 // 这张表是 -S 渲染器 (build_asm_output_v2) 的唯一真源, 不再走 disasm.
                 // 不改变发射字节 —— 只是多写一份 (pc, insn) 到 Vec, 对 .text 段零影响.
                 let pc = self.code.len() as u64;
-                self.emit(&bytes);
+                // 这里不得在本条字节之前插任何东西：段前缀（`Insn::seg_prefix` 那一族）是
+                // 单独一条 1 字节指令，在它与其那条访问之间插字节，前缀就会去修饰插入的那条，
+                // 而真正的访问失去段重叠。区内家（S4）因此做成零插入（见 `region.rs` 头部）。
+                self.emit_bytes(&bytes);
+                // 块内事实：本条（可能是替换后的形态）对寄存器与帧槽的影响。
+                self.observe_block(insn);
                 // push/pop 配对追踪 (见 `stack_shift` 字段注释): 只认类型化
                 // Stack 指令 —— 那是本后端全部函数内 push/pop 的发射形态
                 // (`Codegen::push/pop` 与各原始站点都构造它)。裸 `cg.emit`
@@ -146,6 +804,17 @@ impl Codegen {
                     } => self.stack_shift -= 8,
                     _ => {},
                 }
+                // 出参区 / 临时区的 `sub rsp, imm` 与 `add rsp, imm` 属于同一本账:
+                // `stack_shift` 记的是「相对 16 对齐基线的偏移」, 不只是 push/pop。
+                // 漏记这一族会让**嵌套调用**重复补偿: 外层调用已 `sub frame_bytes`
+                // 把 rsp 送回对齐, 内层调用却还按陈旧的 shift=8 再补 8, call 处
+                // rsp 就差 8 字节。testfixture 的 oserror-1.4.1 崩溃正是它:
+                // `unixLogError(SQLITE_CANTOPEN_BKPT, ...)` 的实参求值里又调了
+                // sqlite3CantopenError, libtcl 的 movaps 落地即 #GP。
+                // 构造子 (`Insn::sub_rsp_imm`/`add_rsp_imm`) 走裸字节, 按编码识别。
+                if let Some(delta) = Self::rsp_imm_delta(&bytes) {
+                    self.stack_shift += delta;
+                }
                 // P9 fallback 清零: gas_text 为 None 时, 现场用 op.render() 兜底填充.
                 // 这样 -S 渲染器 100% 走 record 直出, 不再需要 disasm_one 反推.
                 // 只补 /* raw */ 这种占位文本: 真正带 mnemonic 的 Raw (nop 等) 会出真实助记符.
@@ -156,10 +825,22 @@ impl Codegen {
                         rec.gas_text = Some(r);
                     }
                 }
+                self.note_rsp_ledger(&rec.op, rec.gas_text.as_deref());
                 self.insn_records.push((pc, rec));
+                self.peep_last = Some(PeepLast {
+                    kind,
+                    bytes,
+                    pc,
+                    idempotent: idem,
+                    repeat_safe,
+                    carries_reloc,
+                });
                 true
             },
-            None => false,
+            None => {
+                self.peep_last = None;
+                false
+            },
         }
     }
 
@@ -207,8 +888,100 @@ impl Codegen {
         name.starts_with(".L")
     }
 
+    /// 本函数的用户标签在 AST 里被多少条跳转指着；不是本函数发射空间里的名字时返
+    /// `None`（= 不参与 A2 的任何放宽）。
+    ///
+    /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_<标签>`
+    /// （`c_label_to_asm`），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
+    /// 谓词在这里**不能用**（用了会把每一个用户标签都当成看不见 CFG 的内部标签，
+    /// 实测就是 A2 两个读数一直为零的原因）。反过来，`fresh_label()` 造的 `.L<数字>`
+    /// 才是真正的后端自造名：它们的 CFG 在 AST 里不存在 ⇒ `None` ⇒ 必须整体清。
+    fn a2_required_edges(&self, asm_name: &str) -> Option<u32> {
+        let mine = format!(".Ll_{}_", self.current_func_name);
+        let tail = asm_name.strip_prefix(&mine)?;
+        Some(self.a2_incoming.get(tail).copied().unwrap_or(0))
+    }
+
+    /// 一条跳转边的出口快照：把当前块内事实并进目标标签的「已知前驱交集」。
+    ///
+    /// 只收**前向**边（目标还没定义）：反向边到达时目标早就定过了，那份状态没有读者。
+    /// 后端自造名（`.L*`）与「本函数有间接跳转」两种形状都不参与放宽，理由与 `label()`
+    /// 里那三条完全一样（那边是消费点，这里是生产点，两处必须同一个口径）。
+    fn a2_contribute(&mut self, target: &str) {
+        use crate::codegen::x86_64::blockopt as bo;
+        if bo::rules() & bo::R_LABELJOIN == 0
+            || self.a2_no_inherit
+            || self.a2_required_edges(target).is_none()
+            || self.labels.contains_key(target)
+        {
+            return;
+        }
+        let st = self.block_state;
+        *self.a2_seen.entry(target.to_string()).or_insert(0) += 1;
+        match self.a2_snap.get_mut(target) {
+            Some(prev) => prev.intersect_with(&st, false),
+            None => {
+                self.a2_snap.insert(target.to_string(), st);
+            },
+        }
+    }
+
     pub fn label(&mut self, name: &str) {
+        // 标号是控制流的汇合点：账没清零就从别处跳进来的话，这里看到的 0 并不代表
+        // 真实 rsp 落在帧线（线性累加只沿发射顺序成立）。所以「账非 0 时定义标号」
+        // 直接放弃记账，宁可用旧式尾声也不猜。
+        if matches!(self.rsp_below_frame_line, Some(d) if d != 0) {
+            if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                eprintln!("[epi-drop] 标号处账非 0: {name}");
+            }
+            self.rsp_below_frame_line = None;
+        }
+        // 区的边界（方案 §3 S4 四个插入点里的「区划分」）：先 flush 再登记标号，
+        // 那几条存出才属于上一个区。必须在 `labels.insert` 之前，否则存出会被算进新区。
+        self.region_at_label(name);
         self.labels.insert(name.to_string(), self.pos());
+        // 标签是控制流的汇合点：它之前的「上一条指令」可能从别处跳进来，
+        // 也可能就是某个前向跳转的落点，不能再当作窥孔的左邻。
+        self.peep_last = None;
+        // A2（`R_LABELJOIN`）的判据：「L 有几条入边」在本函数**发射之前**就能定完
+        // （`frame_guard::jump_edges`），所以「L 的前驱集是否已经看全」不是事后推而是先验
+        // 结论。已看全的标签上，事实按取交保留；完全没人跳的标签上，事实照旧全留。
+        //
+        // 三条不得放宽的形状，缺一即错值：
+        //   * 不是本函数的用户标签（`fresh_label()` 造的 `.L<数字>`）：循环/分支标签的
+        //     CFG 在 AST 里看不见，入边数根本无从算起；
+        //   * 本函数有任何间接跳转（`goto *p` / `asm goto`）或内联 asm：目标集运行时才
+        //     知道，而 `%l0` 与 asm 文本里的 `jmp` 都是本层数不到的边；
+        //   * 名字出现在任一跳转的目标位置上而那条边还没发出（回边、死代码里的边）——
+        //     这一条由 `req != seen` 自动挡住（`&&label` 取址与 EH 落地垫也算入边）。
+        use crate::codegen::x86_64::blockopt as bo;
+        // 两类可以保留事实的形状，分开判：
+        //   * 没有任何跳转指着它（`req == 0`）⇒ 唯一前驱就是落空，照旧全留；
+        //   * 有跳转指着它，而**每一条都已经在手上**（`req == seen`）⇒ 前驱集看全了，
+        //     把已知前驱的交集并进当前状态（只留每条边上都成立的事实）。
+        // 其余（`seen < req`：有回边、或有边还没发出；`seen > req`：发射器拆了条）一律
+        // 整体清 —— 循环头就是这一类，也是反面用例钉住的那一条。
+        // `None` = 不是本函数的用户标签（后端自造的 `.L<数字>`、别的命名空间）⇒ 也清。
+        let req = self.a2_required_edges(name);
+        let seen = self.a2_seen.get(name).copied().unwrap_or(0);
+        let join = matches!(req, Some(r) if r != 0 && r == seen);
+        let inherit = bo::rules() & bo::R_LABELJOIN != 0
+            && !self.a2_no_inherit
+            && (matches!(req, Some(0)) || join);
+        if inherit {
+            bo::stat::hit(bo::stat::site("a2_inherit"), 0, 0);
+            if join {
+                // 多前驱取交：`a2_snap` 已经是各前驱的交集，再与落空边交一次。
+                if let Some(snap) = self.a2_snap.get(name).copied() {
+                    self.block_state.intersect_with(&snap, true);
+                }
+            }
+        } else {
+            // 块内等价事实同理：从别处跳进这个标签时，号与帧槽的取值是另一条边上的。
+            self.block_state.reset();
+            // 「刚比较出来」也不能跨标签存活：从别处跳进这个标签时 flags 是另一条边上的。
+            self.last_cmp = None;
+        }
     }
 
     /// 一个函数 (含其嵌套函数) 发射结束时的 pending 闭合性断言。
@@ -258,6 +1031,18 @@ impl Codegen {
     // ========================================================================
 
     pub fn jmp_rel32(&mut self, target: &str, kind: JumpKind) {
+        // 区的出口（方案 §3 S4）：**任何**跳转都结束本区，条件跳转也算。
+        //
+        // 为什么不能只算 `Jmp`：`jcc` 的落空边确实还在同一个区里，但**已取边**不是。
+        // 只在 `Jmp` 上 flush 会让一条件分支带走一个未写回的家：实测
+        // `vrp_wide_literal_cmp.c` 在 -O1 下错在这里 —— `a` 的存出被推迟进 %rbx，
+        // `jg .L0` 取边进了 `.L1` 的 `mov -72(%r13),%rax`，而那个内存位置从未被写过。
+        // 代价是每个分支前多若干次存出；区域家天然只在长直线上有意义，
+        // 这也是它默认不开的一部分原因（零插入版的默认关读数见报告 §6.16.1，
+        // 定位与推导见方案 §12.6）。
+        self.region_flush();
+        // A2 取交那一臂的边出口：把「本条跳转带走的事实」按目标标签累积成交集。
+        self.a2_contribute(target);
         let at = self.pos();
         let (bytes, mnem): (Vec<u8>, &str) = if kind == JumpKind::Jmp {
             (vec![0xE9, 0, 0, 0, 0], "jmp")
@@ -270,14 +1055,16 @@ impl Codegen {
                 JumpKind::Jg => 0x8F,
                 JumpKind::Jge => 0x8D,
                 JumpKind::Jb => 0x82,
+                JumpKind::Jae => 0x83,
                 JumpKind::Ja => 0x87,
+                JumpKind::Jbe => 0x86,
                 JumpKind::Jns => 0x89,
                 JumpKind::Jo => 0x80,
                 _ => unreachable!(),
             };
             // 与 render_one.rs 内助记符表逐条对齐:
             //   0x84=je 0x85=jne 0x8C=jl 0x8E=jle 0x8F=jg 0x8D=jge
-            //   0x82=jb 0x87=ja  0x89=jns 0x80=jo
+            //   0x82=jb 0x83=jae 0x87=ja 0x86=jbe 0x89=jns 0x80=jo
             let mnem = match kind {
                 JumpKind::Je => "je",
                 JumpKind::Jne => "jne",
@@ -286,7 +1073,9 @@ impl Codegen {
                 JumpKind::Jg => "jg",
                 JumpKind::Jge => "jge",
                 JumpKind::Jb => "jb",
+                JumpKind::Jae => "jae",
                 JumpKind::Ja => "ja",
+                JumpKind::Jbe => "jbe",
                 JumpKind::Jns => "jns",
                 JumpKind::Jo => "jo",
                 _ => unreachable!(),
@@ -303,6 +1092,33 @@ impl Codegen {
             next_ip: if kind == JumpKind::Jmp { at + 5 } else { at + 6 },
             is_push_imm: false,
         });
+    }
+
+    /// 条件码 → `jcc` 的跳转类别。放在 `jmp_rel32` 的码字节表旁边：
+    /// 两张表一起漂才能被发现（条件直生分支只从本函数拿 `JumpKind`）。
+    ///
+    /// 返回 `None` 的意思是「本后端还没有这个条件的 jcc 形态」（S/P/NO 等今天用不到），
+    /// 调用方必须把它当成「不能直生」而不是默默退到另一个条件。
+    pub(crate) fn jump_kind_for_cc(
+        cc: crate::codegen::x86_64::opcode::CondCode,
+    ) -> Option<JumpKind> {
+        use crate::codegen::x86_64::opcode::CondCode;
+        let k = match cc {
+            CondCode::Eq => JumpKind::Je,
+            CondCode::Ne => JumpKind::Jne,
+            CondCode::Lt => JumpKind::Jl,
+            CondCode::Le => JumpKind::Jle,
+            CondCode::Gt => JumpKind::Jg,
+            CondCode::Ge => JumpKind::Jge,
+            CondCode::B => JumpKind::Jb,
+            CondCode::Ae => JumpKind::Jae,
+            CondCode::A => JumpKind::Ja,
+            CondCode::Be => JumpKind::Jbe,
+            CondCode::Ns => JumpKind::Jns,
+            CondCode::O => JumpKind::Jo,
+            CondCode::S | CondCode::No | CondCode::P | CondCode::Np => return None,
+        };
+        Some(k)
     }
 
     // ========================================================================
@@ -426,26 +1242,26 @@ impl Codegen {
         self.emit_insn(&Insn::new(op, &[]).with_gas(gas));
     }
 
+    /// 非负 imm32 走 5 字节 `mov r32,imm32` 短形（`DCC_IMM32_SHORT_MOV`，**默认开**）。
+    ///
+    /// 判据本体不在这里 —— 它在 `Insn::mov_reg_imm_compact`，与手写构造子批共用同一个
+    /// 形状选择（两个发射点各自写一份就会漂移，本仓的「解码器与构造子形状不一致」两次
+    /// 教训都是这个形状）。钉的是默认档；`cargo test` 时不要带 `DCC_IMM32_SHORT_MOV=0`。
     pub fn mov_imm(&mut self, reg: u8, v: i128) {
-        let reg_name = GAS_REG64[(reg & 15) as usize];
         if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
-            // 使用 MOV r/m64, imm32 (REX.W + 0xC7 /0) 符号扩展 32 位立即数到 64 位
-            // 避免 MOV r32, imm32 的零扩展导致负数比较错误
-            let rex = 0x48 + if reg >= 8 { 0x01 } else { 0 };
-            let mut bytes: Vec<u8> = Vec::with_capacity(8);
-            bytes.extend_from_slice(&[rex, 0xC7, 0xC0 + (reg & 7)]);
-            bytes.extend_from_slice(&(v as i32).to_le_bytes());
-            // AT&T: `mov $<imm>, %reg` (与 render_one.rs 输出对拍).
-            let gas = format!("mov {}, {}", gas_dec_imm(v as i64), reg_name);
-            self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
-        } else {
-            let mut bytes: Vec<u8> = Vec::with_capacity(10);
-            bytes.push(0x48 + if reg >= 8 { 0x01 } else { 0 });
-            bytes.push(0xb8 + (reg & 7));
-            bytes.extend_from_slice(&(v as i64).to_le_bytes());
-            let gas = format!("mov {}, {}", gas_dec_imm(v as i64), reg_name);
-            self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
+            // i32 范围内交给同一个判据点：非负 ⇒ 5/6 字节 `B8+r id`；负 ⇒ 7 字节
+            // `REX.W C7 /0 id`（符号扩展）。两条旧分支现在共享一个形状选择。
+            self.emit_insn(&Insn::mov_reg_imm_compact(reg, v as i32));
+            return;
         }
+        // 超出 i32：只能 movabs（REX.W B8+r imm64，10 字节）。
+        let reg_name = GAS_REG64[(reg & 15) as usize];
+        let mut bytes: Vec<u8> = Vec::with_capacity(10);
+        bytes.push(0x48 + if reg >= 8 { 0x01 } else { 0 });
+        bytes.push(0xb8 + (reg & 7));
+        bytes.extend_from_slice(&(v as i64).to_le_bytes());
+        let gas = format!("mov {}, {}", gas_dec_imm(v as i64), reg_name);
+        self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
     }
 
     /// 把常量字节偏移累加到 `dst`：能放进 disp32 时用 `add $imm32, %reg`
@@ -813,6 +1629,13 @@ impl Codegen {
     }
 
     pub fn load_stack_sized(&mut self, reg: u8, off: i64, size: usize) {
+        if size == 16 {
+            // __int128 元素: 低 64 位 → reg (rax), 高 64 位 → reg+2 (rdx).
+            // 所有 16 字节调用方均传 reg=0 (__int128 约定 rax:rdx).
+            self.load_stack_sized(reg, off, 8);
+            self.load_stack_sized(reg.wrapping_add(2), off + 8, 8);
+            return;
+        }
         if Self::fits_disp32(off) {
             // P11 O6: 收敛到 MovExt / MovRm typed opcode. 与原手写逐字节对齐:
             //   size=1: MovExt{ rip_relative: false,sign=false, from=B8, to=B32, reg, [r13+off]}  (0F B6)
@@ -1134,10 +1957,62 @@ impl Codegen {
         self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
     }
 
+    /// 目标导向的标量载入：地址在 `base` 号里、结果落 `dst`、`disp` 是常量偏移。
+    ///
+    /// 与 [`Self::emit_load_mem_typed`] 的分工（方案 §3 P1 的第一条管道）：后者是「地址恒在
+    /// `%rax`、结果恒在 `%rax`」的老约定，保留给没改写的调用点；本函数只服务能直接给出
+    /// base/dst 的调用点。两类形状不合并是为了不把 14 个调用点一次摊成语义面。
+    ///
+    /// 返回 `false` = 这个类型/宽度本函数不支持（浮点走 xmm/st(0) 通道、`__int128` 走
+    /// rdx:rax 成对，都不接受任意 dst），调用方必须退回原路径——宁可少优化，不能错值。
+    pub fn emit_load_mem_typed_at(&mut self, size: usize, ty: &Type, base: u8, dst: u8) -> bool {
+        use crate::codegen::shared::asm_operand::Width;
+        if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
+            return false;
+        }
+        match size {
+            8 => {
+                self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, dst, base, 0));
+            },
+            4 => {
+                if Self::is_signed_int(ty) {
+                    self.emit_insn(&Insn::mov_ext_mem(true, Width::B32, Width::B64, dst, base, 0));
+                } else {
+                    // 32 位写自动零扩展高 32 位：与 `size<8 && !signed` 的老路径同一形状。
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, dst, base, 0));
+                }
+            },
+            2 => {
+                self.emit_insn(&Insn::mov_ext_mem(
+                    Self::is_signed_int(ty),
+                    Width::B16,
+                    Width::B64,
+                    dst,
+                    base,
+                    0,
+                ));
+            },
+            1 => {
+                self.emit_insn(&Insn::mov_ext_mem(
+                    Self::is_signed_int(ty),
+                    Width::B8,
+                    Width::B64,
+                    dst,
+                    base,
+                    0,
+                ));
+            },
+            _ => return false,
+        }
+        true
+    }
+
     pub fn emit_load_mem_typed(&mut self, size: usize, ty: &Type) {
-        if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+        if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             // 单一真源：long double 必须 `fld tbyte [rax]`，
             // 不能再 `movsd` 读低 8 字节（真 80-bit 落槽后低 8 字节只是尾数）。
+            // binary128 必须 `movups` 读整 16 字节，落到 GP 寄存器（emit_load_mem）
+            // 只会把地址/低半当值 —— 数组元素/解引用读 f128 因此拿到栈地址。
             self.emit_load_scalar_float_at(ty, 0);
             return;
         }
@@ -1205,6 +2080,282 @@ impl Codegen {
     // RSP manipulation
     // ========================================================================
 
+    /// `sub rsp, imm` / `add rsp, imm` 对 rsp 的**有符号下推量**（正 = rsp 变小）。
+    ///
+    /// 这一族在本后端全部走裸字节构造子（`Insn::sub_rsp_imm`/`add_rsp_imm`
+    /// 及其 `_gas` 变体、`emit_sub_rsp`/`emit_add_rsp`），没有类型化 opcode 可
+    /// match，所以按最终编码识别 —— `48 83 EC ib` / `48 81 EC id`（sub）与
+    /// `48 83 C4 ib` / `48 81 C4 id`（add），这四种字节序列只可能是对 rsp 的
+    /// 立即数加减，不存在误判。`emit_insn` 用它把出参区一并记进 `stack_shift`。
+    /// 把「rsp 比帧线低多少」这本账往前推一步。判据只有一条：**能不能证明这条指令
+    /// 对 rsp 的影响**；证明不了就弃账（本函数此后一律走旧式尾声），绝不猜。
+    ///
+    /// 三层，从强到弱：
+    /// 1. **类型化 opcode**（`Stack{Push|Pop}` 与 `AluRm{Add|Sub, B64, dst=%rsp, src=Imm}`）
+    ///    —— 这是本后端自己发帧指令的唯一出口，与 `stack_shift` 用的是同一个判据。
+    /// 2. **gas 文本**（缺了已由 `op.render()` 兜底）—— AT&T 里「写 rsp」必然把 `%rsp`
+    ///    露在最后一个逗号之后，只把它当基址用（`mov %rax, -8(%rsp)`）的不算写。
+    /// 3. **既没类型化也没文本**（`/* raw */` 那批手写序列：金丝雀的 `mov %gs:0x28,%rax`、
+    ///    段前缀、`mfence`……）—— 默认中性。这一条不是猜：本端所有会写 rsp 的发射都走
+    ///    第 1 层那两个构造子，唯一的例外是**内联汇编**，而它在
+    ///    [`Codegen::mark_asm_stack_effects`] 里被就地弃账。
+    fn note_rsp_ledger(&mut self, op: &crate::codegen::x86_64::opcode::X86_64Opcode, text: Option<&str>) {
+        use crate::codegen::x86_64::opcode::{AluOp, StackOp, X86_64Opcode};
+        let Some(cur) = self.rsp_below_frame_line else {
+            return;
+        };
+        // 1) 类型化：本端发帧指令的两个出口。
+        let typed: Option<Option<i64>> = match op {
+            // 只认「64 位、目的是寄存器」这一形：那正是全后端 push/pop 的唯一构造
+            // （`Insn::stack_op_reg` 与各原始站点都这么造）。别处一旦出现 `pushl`/
+            // `push m`/`pop %rsp` 之类，这里编不进 → 落进「证不了」，宁可退回旧式尾声。
+            X86_64Opcode::Stack {
+                op: StackOp::Push,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: OpcodeOperand::Reg(_, crate::codegen::shared::asm_operand::Width::B64),
+            } => Some(Some(8)),
+            X86_64Opcode::Stack {
+                op: StackOp::Pop,
+                width: crate::codegen::shared::asm_operand::Width::B64,
+                dst: OpcodeOperand::Reg(_, crate::codegen::shared::asm_operand::Width::B64),
+            } => Some(Some(-8)),
+            X86_64Opcode::AluRm { op, width, dst, src } => {
+                use crate::codegen::shared::asm_operand::Width;
+                let dst_is_rsp = matches!(dst, OpcodeOperand::Reg(4, _));
+                if !dst_is_rsp || !matches!(width, Width::B64) {
+                    None
+                } else if let OpcodeOperand::Imm(n) = src {
+                    match op {
+                        AluOp::Sub => Some(Some(*n)),  // 下移 N
+                        AluOp::Add => Some(Some(-*n)), // 上移 N
+                        // `and $-16, %rsp` 这类：改得动 rsp 但幅度不由我们解释
+                        _ => Some(None),
+                    }
+                } else {
+                    // `sub %r11, %rsp`（超大帧那条形）——幅度不可静态知，弃账。
+                    Some(None)
+                }
+            },
+            _ => None,
+        };
+        if let Some(delta) = typed {
+            self.apply_rsp_ledger(delta, text);
+            return;
+        }
+        // 3) 无文本 ⇒ 中性（理由见函数头）。
+        let Some(text) = text else {
+            return;
+        };
+        // 2) 文本层。
+        let t = text.trim();
+        let mnem = t.split([' ', '\t']).next().unwrap_or("");
+        let lower = mnem.to_ascii_lowercase();
+        // AT&T 的目的目在最后一个逗号之后；单目指令的唯一目就是目的。
+        let dest = match t.rfind(',') {
+            Some(p) => t[p + 1..].trim(),
+            None => t[mnem.len()..].trim(),
+        };
+        let rsp_dest = dest == "%rsp" || dest == "%esp";
+        let delta: Option<i64> = if matches!(lower.as_str(), "push" | "pushq" | "pushfq") {
+            Some(8)
+        } else if matches!(lower.as_str(), "pop" | "popq" | "popfq") {
+            // `pop %rsp` 是栈换轨（swizzle），不是「上移 8」——交给下一句的 rsp_dest 弃账。
+            if rsp_dest {
+                None
+            } else {
+                Some(-8)
+            }
+        } else if rsp_dest {
+            // 只有「`sub $N, %rsp` = 下移 N」与「`add $N, %rsp` = 上移 N」能定量；
+            // `mov %r13, %rsp`、`lea ...(%..), %rsp` 这些一律弃账。
+            // AT&T 的顺序是 `<mnem> <src>, <dst>`：立即数在助记符之后、**第一个**逗号之前。
+            let imm = |s: &str| -> Option<i64> {
+                let s = s[mnem.len()..].split(',').next()?.trim();
+                let s = s.strip_prefix('$')?;
+                let neg = s.starts_with('-');
+                let s = s.trim_start_matches('-');
+                let v = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(h) => i64::from_str_radix(h, 16).ok()?,
+                    None => s.parse::<i64>().ok()?,
+                };
+                Some(if neg { -v } else { v })
+            };
+            match lower.as_str() {
+                "sub" => imm(t).map(|v| v.abs()),
+                "add" => imm(t).map(|v| -v.abs()),
+                _ => None,
+            }
+        } else if matches!(
+            lower.as_str(),
+            "leave" | "enter" | "int" | "iret" | "iretq" | "sysret" | "sysexit"
+        ) {
+            None
+        } else {
+            // 不写 rsp：`call`/`ret` 由被调侧配平，`jmp` 不动栈，内存访问只是把 rsp 当基址。
+            // 跳转另有一道守卫：账非 0 时发跳转（或定义标号）就弃账 —— 线性累加只沿发射
+            // 顺序成立，跨越窗口的控制流正是它唯一看不见的那一形。
+            if lower.starts_with('j') && cur != 0 {
+                if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                    eprintln!("[epi-drop] 跳转时账非 0: {:?}", text);
+                }
+                self.rsp_below_frame_line = None;
+                return;
+            }
+            Some(0)
+        };
+        self.apply_rsp_ledger(delta, Some(text));
+    }
+
+    /// 账的落地一步：`None`（证不了）就永久弃账，`Some(负数)`（弹得比压的多）同样弃账 ——
+    /// 那意味着有一处 `pop` 落在没有对应 `push` 的路径上，本端不该出现，出现就不猜。
+    fn apply_rsp_ledger(&mut self, delta: Option<i64>, text: Option<&str>) {
+        let Some(cur) = self.rsp_below_frame_line else {
+            return;
+        };
+        match delta {
+            Some(d) if cur + d >= 0 => self.rsp_below_frame_line = Some(cur + d),
+            Some(d) => {
+                if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                    eprintln!("[epi-drop] 账将为负: cur={cur} delta={d} text={text:?}");
+                }
+                self.rsp_below_frame_line = None;
+            },
+            None => {
+                if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                    eprintln!("[epi-drop] 无法归类: {text:?}");
+                }
+                self.rsp_below_frame_line = None;
+            },
+        }
+    }
+
+    /// 内联汇编：只要模板里出现「能动 rsp 的字样」就整函数弃账。
+    ///
+    /// 为什么在语句级而不是指令级弃账：汇编文本在我们这里是**原样转发**给 GAS 形状的
+    /// 发射器，`push %rax` 与 `add $8, %rsp` 都可能出现在任意一行，逐行解码等于再养一个
+    /// 解码器。判据宁紧不松：`pushfq; popfq` 这一族成对写法也会弃账（内核大量用它，
+    /// 代价只是那些函数继续走 `mov %r13,%rsp` 的旧式尾声），而漏判一次就是栈错位。
+    pub fn mark_asm_stack_effects(&mut self, lines: &[String]) {
+        if self.rsp_below_frame_line.is_none() {
+            return;
+        }
+        for line in lines {
+            let low = line.trim().to_ascii_lowercase();
+            // `.text`/`.pushsection`/`.align` 这一行是**汇编指令**还是**伪指令**：伪指令
+            // 不动栈，但它自己的名字里就带 `push`（`.pushsection`），按词匹配会全线误弃。
+            let directive = low.starts_with('.');
+            // `%rsp` 出现在**内存操作数的基址位**上（`(%rsp)`、`-8(%rsp)`、`4096(%rsp)`）
+            // 不构成「写 rsp」：那一形改的是栈上的内存，rsp 自己一动没动。内核的
+            // `ALTERNATIVE` 里 `lock addl $0, -1(%rsp)`（THP 毒化页那条）就是这个形状，
+            // 按子串一刀切会把整棵树里大量函数打进旧式尾声。
+            // 判据只看紧邻的前一字符：AT&T 的基址永远是 `(` 之后那一个 token。
+            if Self::mentions_rsp_not_as_base(&low) {
+                if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                    eprintln!("[epi-drop] 内联汇编提到栈指针: {line}");
+                }
+                self.rsp_below_frame_line = None;
+                return;
+            }
+            if directive {
+                continue;
+            }
+            // 按词切（`%`/`(`/空格/`,`/`;` 都是分隔符），避免 `popsection`、`printer`
+            // 这类子串把账打掉；`push*`/`pop*` 用前缀是必须的（`pushfq`/`popl`）。
+            for w in low
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+            {
+                let hit = matches!(
+                    w,
+                    "leave"
+                        | "enter"
+                        | "int"
+                        | "iret"
+                        | "iretq"
+                        | "sysret"
+                        | "sysexit"
+                        | "push"
+                        | "pop"
+                ) || w.starts_with("push")
+                    || w.starts_with("pop");
+                if hit {
+                    if std::env::var_os("DCC_EPI_TRACE").is_some() {
+                        eprintln!("[epi-drop] 内联汇编可能动栈: {line}");
+                    }
+                    self.rsp_below_frame_line = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `-mretpoline-external-thunk`（或 gcc 的 `-mindirect-branch=thunk-extern`）在位时，
+    /// 一条间接分支必须发成 `call/jmp __x86_indirect_thunk_<reg>`；关时返回 `None`，
+    /// 调用方发回原来的 `call *%reg`。
+    ///
+    /// 为什么非不可省：内核的 `patch_retpoline()`（`arch/x86/kernel/alternative.c:886`）是
+    /// **从调用位移解出目标蹦床**再还原成 `call *%reg` 的，而 objtool 的 `arch_is_retpoline`
+    /// （`tools/objtool/arch/x86/decode.c:912`）按符号名前缀 `__x86_indirect_` 认这些站点、
+    /// 据此造 `.retpoline_sites`。发裸间接调用就等于「收下了旗标却没做缓解」。
+    pub fn indirect_thunk_sym(&self, reg: u8) -> Option<String> {
+        if !self.target.indirect_branch_thunk_extern {
+            return None;
+        }
+        // 号→名唯一入口，与诊断/渲染同源；`rsp` 没有蹦床（内核 `BUG_ON(reg == 4)`）。
+        let name = crate::codegen::x86_64::abi::regnames::gp_name_of_num(reg)?;
+        Some(format!("__x86_indirect_thunk_{name}"))
+    }
+
+    /// 帧分配完成后把「rsp 比帧线低多少」的账归零（= 现在就在帧线上）。
+    ///
+    /// 过对齐帧与 frame-pointer 模式**不记账**：前者的帧线不是 `r13 - frame_size`
+    /// （序言把 %r13 也下调过，尾声要从锚点槽读回），后者在 `mov %rsp,%r13` 之后又多推了
+    /// 8 字节，那 8 不在 `frame_size` 里。这两种形状各自保留原有恢复式。
+    pub fn arm_rsp_ledger(&mut self) {
+        self.rsp_below_frame_line = if self.cur_func_do_align || self.target.frame_pointer {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    /// `%rsp`/`%esp` 有没有被当成**寄存器**用（而不是只当内存操作数的基址）。
+    ///
+    /// 只扫一遍字节：命中 `rsp`/`esp` 时看它前面紧邻的字符 —— AT&T 里基址一定紧跟在
+    /// `(` 之后（`(%rsp)` / `-1(%rsp)` / `4096(%rsp)`），其余任何前导（空格、`,`）都表示
+    /// 它自己就是一个操作数，可能被写。
+    fn mentions_rsp_not_as_base(lowered: &str) -> bool {
+        let b = lowered.as_bytes();
+        let mut from = 0_usize;
+        loop {
+            // 找 `%rsp` / `%esp`（AT&T 里寄存器名带 `%`，`(%rsp)` 的基址那一形是
+            // `(` 紧跟 `%rsp` —— 少看那个 `%` 会把每个基址都当成寄存器使用）。
+            let r = lowered[from..].find("%rsp");
+            let e = lowered[from..].find("%esp");
+            let off = match (r, e) {
+                (Some(a), Some(c)) => a.min(c),
+                (Some(a), None) => a,
+                (None, Some(c)) => c,
+                (None, None) => return false,
+            };
+            let at = from + off;
+            if !(at > 0 && b[at - 1] == b'(') {
+                return true;
+            }
+            from = at + 4;
+        }
+    }
+
+    fn rsp_imm_delta(bytes: &[u8]) -> Option<i64> {
+        match *bytes {
+            [0x48, 0x83, 0xEC, imm] => Some(-((imm as i8) as i64)),
+            [0x48, 0x81, 0xEC, a, b, c, d] => Some(-(i32::from_le_bytes([a, b, c, d]) as i64)),
+            [0x48, 0x83, 0xC4, imm] => Some((imm as i8) as i64),
+            [0x48, 0x81, 0xC4, a, b, c, d] => Some(i32::from_le_bytes([a, b, c, d]) as i64),
+            _ => None,
+        }
+    }
+
     pub fn emit_sub_rsp(&mut self, bytes: i64) {
         if bytes <= 0 {
             return;
@@ -1238,6 +2389,63 @@ impl Codegen {
                 &[],
             ));
         }
+    }
+
+    /// 过对齐帧 (pr16660) 第一步: 在 `sub rsp, frame_size` **之前**把 %r13
+    /// (帧基) 动态对齐到 `cur_func_over_align` (2 的幂, >16), 同时把 %rsp 也
+    /// 对齐到同一基线。此时 %r13 仍等于帧顶 (push r13 后的 rsp)。序列:
+    ///   mov %rax, %r13          ; rax = 帧顶 (对齐前, 留给第二步写锚点)
+    ///   and $(−align), %r13     ; r13 = round_down(帧顶, align)
+    ///   mov %rsp, %r13          ; rsp = 对齐基线 (随后 sub frame_size 得到帧底)
+    /// 调用方保证紧随其后的 `sub rsp, frame_size` 使用这个已对齐的 r13。
+    pub fn emit_over_align_base(&mut self) {
+        if !self.cur_func_do_align || self.cur_func_over_align <= 16 {
+            return;
+        }
+        let over_align = self.cur_func_over_align;
+        // mov %rax, %r13  (dst=rax(0), src=r13(13))
+        self.emit_insn(
+            &Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 0, 13)
+                .with_gas("mov %r13, %rax".to_string()),
+        );
+        // and $(−align), %r13 : REX.WB 81 /4 imm32 (rm=r13 → REX.B)
+        let mask = (-(over_align as i32)) as u32;
+        let mut insn = Insn::raw_bytes(&[
+            0x49,
+            0x81,
+            0xE5,
+            (mask & 0xff) as u8,
+            ((mask >> 8) & 0xff) as u8,
+            ((mask >> 16) & 0xff) as u8,
+            ((mask >> 24) & 0xff) as u8,
+        ]);
+        insn.gas_text = Some(format!("and ${}, %r13", -(over_align as i64)));
+        self.emit_insn(&insn);
+        // mov %rsp, %r13  (dst=rsp(4), src=r13(13)) — rsp 取对齐后的 r13
+        self.emit_insn(
+            &Insn::mov_rm_reg(crate::codegen::shared::asm_operand::Width::B64, 4, 13)
+                .with_gas("mov %r13, %rsp".to_string()),
+        );
+    }
+
+    /// 过对齐帧 (pr16660) 第二步: 在 `sub rsp, frame_size` **之后**把「对齐前的
+    /// 帧顶」(rax, 由 `emit_over_align_base` 保存) 写进锚点槽, 供尾声恢复 rsp。
+    pub fn emit_over_align_anchor(&mut self) {
+        if !self.cur_func_do_align || self.cur_func_over_align <= 16 {
+            return;
+        }
+        let anchor_off = self.cur_func_anchor_off;
+        // mov %rax, anchor_off(%r13)  (src=rax(0), base=r13(13))
+        self.emit_insn(
+            &Insn::mov_rm_mem(
+                false,
+                crate::codegen::shared::asm_operand::Width::B64,
+                0,
+                13,
+                anchor_off as i32,
+            )
+            .with_gas(format!("mov %rax, {}(%r13)", anchor_off)),
+        );
     }
 
     pub fn emit_add_rsp(&mut self, bytes: i64) {
@@ -1332,6 +2540,23 @@ impl Codegen {
     // ========================================================================
 
     pub fn call_label(&mut self, l: &str) {
+        self.call_label_with(l, true);
+    }
+
+    /// 调用一个**确定不返回**的被调方（金丝雀失败的 `__stack_chk_fail` 一族）。
+    ///
+    /// 这类调用点不需要 caller-saved 家的保存窗口，两条理由缺一不可：
+    ///   * 被调方 noreturn ⇒ 这条 call 之后本路径再无「继续执行并回头读家里的值」的一面；
+    ///   * 成功路径是条件跳转**跳过**这条 call（落在 call 之后），寄存器内容在成功路径上
+    ///     从未被这次调用触碰。
+    ///
+    /// 反过来，给这种调用点套窗口是有害的：epilogue 里那条跳过用的 `je` 位移按 call 的
+    /// 5 字节硬编码，窗口的存/取会多发指令，把跳过目标算歪。
+    pub fn call_label_noreturn(&mut self, l: &str) {
+        self.call_label_with(l, false);
+    }
+
+    fn call_label_with(&mut self, l: &str, guard_ext_homes: bool) {
         // 前置三的覆盖缺口检查：call 序列的存/取窗口开在 `abi/call.rs::emit_sysv_call` 两端，
         // 而 `call_label` 是本后端** primitive**，在 `abi/call.rs` 之外还有二十多个调用点
         // （内置函数降级成 `memcmp`/`memchr`/`libc_name`、`__fentry__`/`mcount`、
@@ -1344,7 +2569,16 @@ impl Codegen {
         //
         // 本检查把那个**静默错值**变成可见、可归因的失败（同一函数里已有窗口开着时不会误报）。
         // 延伸池默认关着 ⇒ `ext_home_saves` 为空 ⇒ 不进这条分支，今天的产物一字不变。
-        if !self.ext_home_saves.is_empty() && self.home_overrides.is_empty() {
+        // noreturn 调用点由 `call_label_noreturn` 走 `guard_ext_homes = false`（理由见彼处）。
+        // `asm_call_window > 0`：这一层 call 发自内联 asm 的体内，而那些号的家已由
+        // `asm/emit.rs` 的 push/pop 守护区间（或本条 asm 自己的操作数写回路）保住，
+        // 不属于「静默被毁」（实测内核 `call write_ibpb`、`call rep_stos_alternative`：
+        // 它们的 `ASM_CALL_CONSTRAINT` 里没有寄存器号，只靠 clobber 名单永远盖不住这一族）。
+        if guard_ext_homes
+            && self.asm_call_window == 0
+            && !self.ext_home_saves.is_empty()
+            && self.home_overrides.is_empty()
+        {
             self.report_internal_bug(
                 "E1136",
                 format!(
@@ -1399,6 +2633,35 @@ impl Codegen {
         self.is_global_object(name)
     }
 
+    /// 登记一个「本 TU 只有声明、定义在别处」的外部对象：不分配存储，条目记成
+    /// `SHN_UNDEF`，引用走全局符号，由链接器解析。
+    ///
+    /// 两类声明共用这一份口径：文件作用域的 `extern int x;`，以及**块作用域**的
+    /// `extern int x;`（C11 6.2.2p4/6.7p2-3：块内 extern 声明指明外层全局对象，
+    /// 链接是 external，本块并不创建对象）。
+    ///
+    /// 已有定义（非 UNDEF 条目）时不覆盖：`int x = 1; extern int x;` 是合法重声明，
+    /// 纯声明不得把已分配好的存储降级成未定义引用。
+    pub fn register_extern_object(&mut self, name: &str, ty: &Type) {
+        if let Some(g) = self.globals_raw.get(name) {
+            if g.section != crate::codegen::shared::elf::SHN_UNDEF {
+                return;
+            }
+        }
+        self.globals_raw.insert(
+            name.to_string(),
+            crate::codegen::x86_64::GlobalVar {
+                offset: 0,
+                size: ty.size().max(1),
+                ty: ty.clone(),
+                init: None,
+                section: crate::codegen::shared::elf::SHN_UNDEF,
+                is_tls: false,
+                in_data_section: false,
+            },
+        );
+    }
+
     /// 查「这个全局符号属于哪个段」→ x86 legacy 段前缀字节（`%fs`=0x64 / `%gs`=0x65）。
     ///
     /// 前置：`resolved` 必须是已过 `resolve_global_key` 的符号键 —— 函数体里的
@@ -1439,7 +2702,9 @@ impl Codegen {
         // 落在**访问**那一笔上，单一真源是 `abi::tyclass::lvalue_seg_prefix`（它现在既认
         // pointee 的段，也认符号本体的段）；本函数只负责把裸地址算出来，与 gcc 同形
         // （gcc: `leaq arr(%rip),%rax` + `movl %gs:(%rax,%rdi,4),%eax`）。
-        let disp32_pos = self.pos() + 3;
+        // disp32 的位量必须在**发射之后**取：发射入口可能在本条字节之前插入存出
+        // （区内家 S4 的回写），在发射前算出的绝对位置会被整条推前，补丁就落到
+        // 上一条指令中间。所有 RIP 发射点统一走「先发射、再按 `pos()-4` 定位」。
         // `D795`：TLS 对象**不许**拿 `%rip` 当地址。宿主 gcc 同形交的是 local-exec 两笔
         // （`movq %fs:0,%rax` + `addq $tarr@tpoff,%rax`，重定位 `R_X86_64_TPOFF32`）；
         // 本站从前发的是 `lea tarr(%rip)` + `R_X86_64_PC32`，而 PC32 对着 TLS 符号会被
@@ -1470,7 +2735,7 @@ impl Codegen {
         );
         insn.gas_text = Some(gas);
         self.emit_insn(&insn);
-        self.pending_data_rels.push((disp32_pos, resolved));
+        self.pending_data_rels.push((self.pos() - 4, resolved));
     }
 
     pub fn emit_global_load(&mut self, reg: u8, name: &str) {
@@ -1524,10 +2789,8 @@ impl Codegen {
             },
             _ => Insn::mov_rm_rip(true, width_b64, reg, 0),
         };
-        // 计算 disp32 字段在指令流中的偏移 = 当前 pos + (指令总长 - 4).
-        // encoder 输出的字节数组决定总长. 我们直接复用 encoder 得到长度.
-        let insn_len = insn.op.encode().map(|b| b.len()).unwrap_or(0);
-        let disp32_pos = self.pos() + insn_len as u64 - 4;
+        // disp32 总在 RIP 相对形态的最后 4 字节 ⇒ 发射后的 `pos()-4` 就是它。
+        // （不在发射前拿 `pos()+insn_len-4`：理由见 `emit_global_addr_lea` 那条注释。）
         // 附加 gas 文本 (与旧手写对齐, 用于调试输出).
         let mut insn = insn;
         let dst_name = match sz {
@@ -1540,6 +2803,7 @@ impl Codegen {
         };
         insn.gas_text = Some(format!("mov {}(%rip), {}", name, dst_name));
         self.emit_insn(&insn);
+        let disp32_pos = self.pos() - 4;
         if tls_exec {
             self.pending_tls_rels.push((disp32_pos, resolved, 0));
         } else {
@@ -1556,6 +2820,30 @@ impl Codegen {
     /// 逐元素运行时初始化 (如 `static const void *l[] = {&&a, &&b};`).
     pub fn emit_global_store_offset(&mut self, reg: u8, name: &str, elem_off: i32) {
         let resolved = self.resolve_global_key(name).to_string();
+        // fail-closed: 一个标量 store 写不完一个「装不进寄存器」的对象。本函数
+        // 只按 `globals_raw` 里的尺寸发一条 `mov [rip+disp], reg`，sz>8 或运行时
+        // 尺寸（VM struct/VLA）时**剩下那部分从未被写** —— 静默误编译。
+        // 正确入口是整块搬运：`Codegen::gen_aggregate_assign_to(&AggDst::Global(..), ..)`。
+        //
+        // 判据为什么只问「装不装得进」而不问「形状是不是聚合」：实测后者是错的。
+        // `gcc.c-torture/execute/20040707-1.c` 的 `static struct s s1; s1 = s;`
+        // （`struct s { char c1, c2; }`，SysV 把 2 字节的值整个装在 gp 寄存器里）
+        // 是一条**语义正确**的标量存，按形状禁区会把合法代码报成内部错误 ——
+        // 与 E0321 初版那次的教训同一型：判据本身错了，闸门只会把噪声放大。
+        // 「把物化缓冲**地址**当值写进 4 字节锁字」那一族（报告 §5.14）由发射侧
+        // 构造性排除：`Codegen::gen_static_local_init` 对所有聚合形状都只走整块
+        // 拷贝，不再经过这里。
+        // `elem_off != 0` 那支是「写聚合的一个元素」，天然不在禁区。
+        if elem_off == 0 {
+            if let Some(g) = self.globals_raw.get(&resolved) {
+                assert!(
+                    !Self::value_is_whole_copy(&g.ty),
+                    "emit_global_store: `{name}` ({} B, 装不进一个寄存器) 被当成标量存入；\
+                     必须整块拷贝（AggDst::Global）",
+                    g.size
+                );
+            }
+        }
         // 同 load：段前缀只改指令字节，`is_tls` 只改重定位种类，两条轴不合并。
         self.emit_global_seg(&resolved);
         let (sz, is_tls, _off) = self
@@ -1580,8 +2868,7 @@ impl Codegen {
             4 => Insn::mov_rm_rip(false, Width::B32, reg, elem_off),
             _ => Insn::mov_rm_rip(false, Width::B64, reg, elem_off),
         };
-        let insn_len = ins.op.encode().map(|b| b.len()).unwrap_or(0);
-        let disp32_pos = self.pos() + insn_len as u64 - 4;
+        // disp32 在发射后取（同 `emit_global_load`：发射入口可能先插存出）。
         let mut insn = ins;
         let dst_name = match sz {
             1 | 2 => crate::codegen::x86_64::abi::regnames::att_name_of_num(reg, 8)
@@ -1593,6 +2880,7 @@ impl Codegen {
         };
         insn.gas_text = Some(format!("mov {}, {}(%rip)", dst_name, name));
         self.emit_insn(&insn);
+        let disp32_pos = self.pos() - 4;
         if tls_exec {
             self.pending_tls_rels.push((disp32_pos, resolved, elem_off));
         } else if elem_off != 0 {
@@ -1607,10 +2895,14 @@ impl Codegen {
     // Local variable registration / slot allocation
     // ========================================================================
 
-    /// 帧头字节数: 16 (保存的 r13 + 返回地址) + 32 (callee-saved) + temp_slots*8。
+    /// 帧头字节数（§5.42）: 16(canary 格 + 变量区第一槽) + 8*cs_slots(计划 popcount)
+    /// + temp_slots*8。变量区第一个槽的偏移就是 `-hdr`，cs=4 时与旧口径 48+8t 同值。
     /// 变量区与 sret/物化槽区都从帧头之下向下生长, 两条边界必须同口径。
     pub fn frame_hdr(&self) -> i64 {
-        crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(self.temp_slots as i64)
+        crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
+            self.temp_slots as i64,
+            self.callee_plan.count_ones() as i64,
+        )
     }
 
     /// **变量区**当前已占用的最低字节地址: 其它帧区只允许排在它之下。
@@ -1634,6 +2926,59 @@ impl Codegen {
     pub fn next_late_site(&mut self) -> u32 {
         self.late_site_seq = self.late_site_seq.saturating_add(1);
         self.late_site_seq
+    }
+
+    /// 名字刚被定下帧偏移：若它是 volatile / 段限定局部，把它占的每个 8 字节槽登记为
+    /// 「不可被块内等价事实穿过」（P13 阶段6）。
+    ///
+    /// 登记粒度是槽而不是对象：块内优化看到的是 `[r13+disp]` 这种字节偏移，
+    /// 它不知道那条访存落在哪个对象的第几个成员上。多登记邻槽只会少削一条，
+    /// 少登记就是静默错值。
+    pub(crate) fn note_volatile_var_slots(&mut self, name: &str, off: i64) {
+        let Some(&slots) = self.volatile_locals.get(name) else {
+            return;
+        };
+        // 一个对象就能吃掉整张表时不要枚举：`volatile char big[0x100000000UL]` 这种
+        // VLA 的 `var_alloc_slots` 是 5.4 亿，按槽插入会把编译时间拖到分钟级。
+        // 枚举不完就整体关掉本函数的槽事实（保守方向：不转发、不去重）。
+        if slots > VOLATILE_SLOT_CAP {
+            self.volatile_slots_overflow = true;
+            self.volatile_frames.clear();
+            return;
+        }
+        for i in 0..slots.max(0) {
+            self.volatile_frames
+                .insert(off.saturating_add(i.saturating_mul(8)));
+        }
+    }
+
+    /// 名字刚被定下帧偏移：若它的地址被取走过，把它占的每个 8 字节槽登记为
+    /// 「不可推迟存出 / 不可跨 call 存活」（S4 与 A1 的槽级屏障）。
+    ///
+    /// 为什么必须和 `note_volatile_var_slots` 一样挂在**登记点**而不是只在规划期扫一遗
+    /// `var_map`：晚分配的变量（复合字面量、`__vmsize_` 那一族）在规划期还不在表里，
+    /// 扫一遗永远看不到它。实测就是这条漏：`taken_underscore()` 的 `_acc` 被这么漏掉，
+    /// 它的存出被推迟进家，而 `*p` 的写看不见地盖在陈槽上（-O1 返回错值）。
+    pub(crate) fn note_escaped_var_slots(&mut self, name: &str, off: i64) {
+        if !self.frame_guard.escaped_names.contains(name) {
+            return;
+        }
+        // 不知道具体类型时按一个槽登记是**不够**的：这里拿 `var_map` 刚存进去的类型算槽数。
+        let slots = self
+            .var_map
+            .get(name)
+            .map(|(_, ty)| Self::var_alloc_slots(ty))
+            .unwrap_or(1);
+        if slots > crate::codegen::x86_64::instructions::VOLATILE_SLOT_CAP {
+            // 枚举不完一个巨大逃逸对象 ⇒ 整个函数的家必须关掉（保守方向）。
+            // 走 `region_disable` 而不是重开状态：已有家必须先回写，不然那一次存出就丢了。
+            self.region_disable();
+            return;
+        }
+        for i in 0..slots.max(1) {
+            self.escaped_frames
+                .insert(off.saturating_add(i.saturating_mul(8)));
+        }
     }
 
     pub fn register_var(&mut self, name: &str, ty: &Type) -> i64 {
@@ -1673,6 +3018,7 @@ impl Codegen {
             let off = layout.late_band_top - self.late_var_cursor - slots.saturating_mul(8);
             self.late_var_cursor = self.late_var_cursor.saturating_add(slots.saturating_mul(8));
             self.var_map.insert(name.to_string(), (off, ty.clone()));
+            self.note_volatile_var_slots(name, off);
             self.late_slot_used = self.late_slot_used.saturating_add(slots);
             if std::env::var_os("DCC_LATE_ALLOC").is_some() {
                 eprintln!(
@@ -1718,9 +3064,22 @@ impl Codegen {
         // 规划期路径：变量区水位。此时 sret/物化区与晚分配带都还没定坐标（帧尚未解算），
         // 新登记的变量就是普通局部，往下压变量区水位，后面由 `LayoutMap::resolve` 统一安排。
         let hdr = self.frame_hdr();
-        let used = self.var_map_total_slots.saturating_mul(8);
+        let mut used = self.var_map_total_slots.saturating_mul(8);
+        // 对齐圆整（与 `ScopedVarAlloc::alloc_one` 同一条判据）：基址是
+        // `-(used + hdr) - (slots-1)*8`，必须能被类型对齐整除。以前 16 字节对齐
+        // 靠帧头的数值巧合成立，§5.42 换成 `8+8cs+8t` 后巧合不再 —— 对齐必须显式。
+        let align = ty.align().max(8) as i64;
+        if align > 8 {
+            let target = hdr + (slots.saturating_sub(1) * 8);
+            let rem = (used + target).rem_euclid(align);
+            if rem != 0 {
+                used += align - rem;
+            }
+        }
         let off = -(used + hdr) - (slots.saturating_sub(1) * 8);
         self.var_map.insert(name.to_string(), (off, ty.clone()));
+        self.note_volatile_var_slots(name, off);
+        self.note_escaped_var_slots(name, off);
         self.var_map_total_slots = (used + slots * 8) / 8;
         // **Phase 2.2（H1 的硬边界）**：生成期的晚增长不得越过帧底。规划期这条在帧未解算
         // 时是空转（`frame_size == 0`），留着是为了「即使有人把登记推后到解算之后」也不会
@@ -1729,11 +3088,25 @@ impl Codegen {
         off
     }
 
+    /// sret/物化槽的**步长**（唯一尺子）：任意请求都向上取整到 16 字节。
+    ///
+    /// 规划期的预算扫描与发射期的分配器必须用同一个式子：只算原始字节就少留（槽重叠、
+    /// 压穿 spill 带顶 ⇒ E1128），自己另推一份就又会漂移。实测 `block/blk-mq.o`：扫描
+    /// 按「请求 8B」登记 8，而分配器按 16B 步进 ⇒ 预算永远差一倍的量。
+    pub(crate) fn sret_slot_bytes(requested: i64) -> i64 {
+        (requested + 15) & !15
+    }
+
+    #[track_caller]
     pub fn alloc_sret_slot(&mut self, size: usize) -> i64 {
         // 统一按 16 字节对齐向下步进: 任何尺寸序列都互不重叠
         // (旧 bump 以"调用次数 * 当前 padded"定址, 8B→32B→8B 会撞槽)。
-        let padded = (size as i64 + 15) & !15;
+        let padded = Self::sret_slot_bytes(size as i64);
         let cur = self.sret_watermark;
+        // 诊断日志（不影响任何产物字节）：记下「哪个发射站点、请求多少字节、当时水位」。
+        let loc = std::panic::Location::caller();
+        self.sret_site_log
+            .push((cur, size, loc.file(), loc.line()));
         self.sret_watermark = cur + padded;
         let off = self.sret_region_base - cur - padded;
         // 同一条判据的反方向：sret/物化带的最低字节也不得越过帧底。这里的 `off`
@@ -1766,14 +3139,33 @@ impl Codegen {
         if room.allows_late_allocation(low_off) {
             return;
         }
+        // 发射站点日志先拼好：放在 `format!` 的参数位置会和 `self.report_internal_bug`
+        // 的可变借用相冲（方法接收者先被借用），整条诊断会因为一个借检错误而发不出来。
+        let sites = {
+            let n = self.sret_site_log.len();
+            let take = n.min(4);
+            self.sret_site_log[n - take..]
+                .iter()
+                .map(|(w, sz, f, l)| format!("(水位前={} 请求={}B {}:{})", w, sz, f, l))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         self.report_internal_bug(
             DIAG_FRAME_BUDGET,
             format!(
                 "frame budget exhausted in `{}` while allocating '{who}': lowest byte offset \
-                 {low_off} passes the frame bottom {} (frame_size {}B)",
+                 {low_off} passes the frame bottom {} (frame_size {}B); 带坐标: \
+                 sret_region_base={} sret_need={} spill_band_top={} spill_band_bytes={} \
+                 分配前水位={}；发射站点日志（水位←请求字节←file:line，取末尾 4 条）：{}",
                 self.current_func_name,
                 room.frame_base(),
-                room.frame_size
+                room.frame_size,
+                self.sret_region_base,
+                room.sret_need,
+                room.spill_band_top,
+                room.spill_band_bytes,
+                self.sret_watermark,
+                sites,
             ),
             "帧大小在函数体之前就已发射（sub rsp），生成期只能从已预留区里取家；需要更多 \
              空间就应在 abi/layout.rs 的解算阶段加大预留，而不是让变量区压穿帧底",
@@ -1781,6 +3173,7 @@ impl Codegen {
     }
 
     /// Allocate a local variable slot (generic name).
+    #[track_caller]
     pub fn alloc_local(&mut self, sz: usize) -> i64 {
         self.alloc_sret_slot(sz)
     }
@@ -1796,7 +3189,29 @@ impl Codegen {
     /// （旧的同名常量 `Codegen::CX_FRAME_BAND` 与镜像字段 `Codegen::frame_size` 已删，
     /// 帧的坐标只剩 `LayoutMap` 一个出处。）
     pub fn complex_result_off(&self) -> i64 {
-        self.frame_layout.rvalue_off
+        // 调用方这一层的断言只为把「哪个函数」带进文本；几何判据与 `LayoutMap` 里那条
+        // 同源（带尺寸单源于 `abi::layout::cx_band_reserve`）。
+        assert!(
+            self.frame_layout.cx_band > 0 || self.frame_layout.frame_size == 0,
+            "complex/聚合 rvalue 物化槽被使用，但 `{}` 没有那条带（frame_size={}）",
+            self.current_func_name,
+            self.frame_layout.frame_size,
+        );
+        self.frame_layout.cx_rvalue_off()
+    }
+
+    /// 位域 RMW 帧槽的地址。几何判据只住 `LayoutMap::bf_rmw_slot`；本层只为报错时能
+    /// 把「哪个函数」说出来（与 [`Codegen::complex_result_off`] 同一手法）。
+    pub fn bf_rmw_slot(&self, depth: i64, slot_idx: i64) -> i32 {
+        assert!(
+            self.frame_layout.bf_rmw_reserve > 0 || self.frame_layout.frame_size == 0,
+            "位域 RMW 槽被使用，但 `{}` 没有那条带（bf_rmw_reserve=0, frame_size={}, \
+             depth={depth} slot={slot_idx}）—— 扫描漏了一种写位域/位域自增的形态，判据见 \
+             `emit/func_setup.rs::Codegen::member_names_bitfield`",
+            self.current_func_name,
+            self.frame_layout.frame_size,
+        );
+        self.frame_layout.bf_rmw_slot(depth, slot_idx)
     }
 
     /// 保存当前 sret 槽水位 (用于嵌套求值作用域)。配合
@@ -2042,6 +3457,32 @@ impl Codegen {
         }
     }
 
+    /// `__int128` / `unsigned __int128` → float / double / long double。
+    ///
+    /// x86 只有 64 位整数→浮点的转换指令，128 位无法单条完成；把高/低 64 位
+    /// 分别转换再组合会双重舍入，在 `fesetround` 设置的非默认舍入模式下得到
+    /// 的结果也不同（fp-int-convert-timode-{2,3,4} 正是测 FE_DOWNWARD /
+    /// FE_UPWARD / FE_TOWARDZERO）。因此调用 libgcc 的 soft-fp helper
+    ///（__floattisf 等），它们对全部舍入模式都做正确舍入。
+    ///
+    /// 前置：值在 rax（低 64 位）/ rdx（高 64 位）—— dcc 的 int128 值约定。
+    /// 后置：float / double 结果在 xmm0，long double 在 st(0)。
+    pub fn emit_int128_to_float(&mut self, src_ty: &Type, dst_ty: &Type) {
+        let name = match (src_ty, dst_ty) {
+            (Type::Int128, Type::Float) => "__floattisf",
+            (Type::Int128, Type::Double) => "__floattidf",
+            (Type::Int128, Type::LongDouble) => "__floattixf",
+            (Type::UInt128, Type::Float) => "__floatuntisf",
+            (Type::UInt128, Type::Double) => "__floatuntidf",
+            (Type::UInt128, Type::LongDouble) => "__floatuntixf",
+            _ => return,
+        };
+        // SysV ABI：128 位整数实参按 rdi=低 64 位、rsi=高 64 位传递。
+        self.mov(7, 0); // mov rdi, rax
+        self.mov(6, 2); // mov rsi, rdx
+        self.emit_call_extern(name);
+    }
+
     pub fn emit_scalar_to_xmm0_if_needed(&mut self, expr: &Expr, elem_ty: &Type) {
         let src = expr.ty();
         self.emit_scalar_to_xmm0_if_needed_ty(&src, elem_ty);
@@ -2090,6 +3531,14 @@ impl Codegen {
             src_ty,
             Type::Float | Type::Double | Type::LongDouble | Type::Complex(_) | Type::Imaginary(_)
         );
+        // binary128: 值通道是 xmm0 的 16 字节, 由 `emit_to_float128` 归一到它
+        // (覆盖 int/float/double/long double → binary128; 已是 binary128 的源是
+        // no-op)。与上面其它浮点分支互斥, 必须单独判, 否则会被下面的 early-return
+        // 直接跳过 —— 表现为 `static __float128 f = (long long)5;` 静默写垃圾。
+        if matches!(elem_ty, Type::Float128) {
+            self.emit_to_float128(src_ty);
+            return;
+        }
         // D338：目标在 x87 通道（`long double`）而值此刻不在那里 —— 换轨到 `st(0)`，
         // 由调用方随后的 `fstp tbyte` 落槽。这条臂站上之前不存在，于是**声明初始化**
         // 这一份拷贝把 f32/f64（或整数）留在 SSE 侧，`gen_float_store` 从 `st(0)`
@@ -2098,6 +3547,24 @@ impl Codegen {
         // 它们走 `emit_store_scalar_float_at` 与 `emit_operand_to_st0`（那条
         // 「双通道交界唯一入口」），漏的只有声明初始化这一份。
         if matches!(elem_ty, Type::LongDouble) && !self.float_in_st0(src_ty) {
+            self.emit_operand_to_st0(src_ty, 0);
+        }
+        if !matches!(elem_ty, Type::Float | Type::Double | Type::LongDouble) {
+            return;
+        }
+        // __int128 / unsigned __int128 → 浮点：走 libgcc soft-fp helper。
+        // 128 位无法用单条 cvtsi2sd，且拆分高低 64 位会双重舍入，
+        // 在非默认舍入模式下结果错误。
+        if matches!(src_ty, Type::Int128 | Type::UInt128) {
+            self.emit_int128_to_float(src_ty, elem_ty);
+            return;
+        }
+        // long double 的值通道是 st(0) 而非 xmm0。旧实现只认 xmm0 通道, 对
+        // elem_ty==LongDouble 是空操作, 于是后续 `fstp tbyte` 从**空** x87 栈弹
+        // 寄存器, 硬件写入 indefinite QNaN —— 表现为 `long double x = <double 或
+        // 整数表达式>` 静默变成 NaN/垃圾。整数源也一并在此转成 st(0)。
+        // 通道约定见 emit_operand_to_st0 的文档。
+        if matches!(elem_ty, Type::LongDouble) {
             self.emit_operand_to_st0(src_ty, 0);
             return;
         }
@@ -2322,10 +3789,96 @@ impl Codegen {
     // Resolvers and helpers
     // ========================================================================
 
+    /// 进入一个块作用域: 本块内的 static 绑定在出块时按 LIFO 还原。
+    pub fn push_static_scope(&mut self) {
+        self.static_scope_undo.push(Vec::new());
+    }
+
+    /// 离开一个块作用域: 还原本块内建立/覆盖的 static 绑定。
+    pub fn pop_static_scope(&mut self) {
+        let Some(frame) = self.static_scope_undo.pop() else {
+            return;
+        };
+        for (func, name, old) in frame.into_iter().rev() {
+            let entry = self.static_visible.entry(func).or_default();
+            match old {
+                Some(m) => {
+                    entry.insert(name, m);
+                },
+                None => {
+                    entry.remove(&name);
+                },
+            }
+        }
+    }
+
+    /// 在声明处把源码名绑到**这一次声明**的 mangled 名上。
+    ///
+    /// 定位靠**声明位置 + 源码名**（见 `StaticLocalMap::resolve_at`）：同名 static 在同一
+    /// 函数里可以有多份（分处不同块），按名字查只能猜；而不同名却同位置的多份（展开器
+    /// 复制函数体、合成跳表标识符造出来的形状）只按位置查会串到别人的 mangled 名上。
+    /// 查不到就什么也不做 —— 此时 `resolve_static_name` 逸到「本函数唯一」那条路上，
+    /// 与旧行为等价。
+    pub fn bind_static_local(&mut self, v: &crate::ast::VarDecl) {
+        if !v.is_static {
+            return;
+        }
+        let func = self.current_func_name.clone();
+        let Some(info) = self.static_local_map.resolve_at(
+            &func,
+            &v.name.name,
+            v.name.span.line,
+            v.name.span.col,
+        ) else {
+            return;
+        };
+        let mangled = info.mangled_name.clone();
+        let name = v.name.name.clone();
+        let old = self
+            .static_visible
+            .entry(func.clone())
+            .or_default()
+            .insert(name.clone(), mangled);
+        if let Some(frame) = self.static_scope_undo.last_mut() {
+            frame.push((func, name, old));
+        }
+    }
+
+    /// 源码名 → 当前作用域下可见的 mangled 名 (不是 static local 返 `None`)。
+    ///
+    /// 优先读**声明点绑定** (`static_visible`)。没绑过时只能在「本函数里
+    /// 这个名字只有一份 static」的前提下按名字解析 —— 同名多份时宁可返
+    /// `None` 也不能猜: 猜错就是拿 A 的地址当 B (trace3.test 的错就是这样
+    /// 把 trace_v2 的类型表解析成 transaction 那张)。
+    pub fn resolve_static_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if let Some(m) = self
+            .static_visible
+            .get(&self.current_func_name)
+            .and_then(|m| m.get(name))
+        {
+            return Some(m.as_str());
+        }
+        if self
+            .static_local_map
+            .count_by_name(&self.current_func_name, name)
+            != 1
+        {
+            return None;
+        }
+        self.static_local_map.resolve(&self.current_func_name, name)
+    }
+
     pub fn resolve_global_key<'a>(&'a self, name: &'a str) -> &'a str {
-        self.static_local_map
-            .resolve(&self.current_func_name, name)
-            .unwrap_or(name)
+        self.resolve_static_name(name).unwrap_or(name)
+    }
+
+    /// 报障闸门 `DCC_DUMP_JT=1`（跳表基址判定的两侧名字）。**只读一次 env**：本判定
+    /// 在每一次全局变址装载上都会被问，直接 `env::var` 就是把它变成
+    /// getenv 热路径（也会污染配对计时）。与 `blockopt::level()` / `inline_walk_enabled()`
+    /// 同一纪律。
+    pub(crate) fn dump_jt_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DCC_DUMP_JT").is_ok())
     }
 
     pub fn resolve_asm_label<'a>(&'a self, c_name: &'a str) -> &'a str {
@@ -2911,6 +4464,48 @@ impl Codegen {
                 },
                 &[],
             )), // mov (%rax), %eax (零扩展到64位)
+            16 => {
+                // __int128: 先取高 64 位到 rdx (rax 此时仍是地址), 再取低 64 位到
+                // rax (覆盖地址). 否则先覆盖 rax 再 8(%rax) 会读错位置.
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand {
+                                disp: 8,
+                                base: Some(0),
+                                index: None,
+                                seg: None,
+                            },
+                        ),
+                    },
+                    &[],
+                )); // mov 8(%rax), %rdx  (high 64)
+                self.emit_insn(&Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                        rip_relative: false,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            0,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Mem(
+                            crate::codegen::x86_64::opcode::MemOperand {
+                                disp: 0,
+                                base: Some(0),
+                                index: None,
+                                seg: None,
+                            },
+                        ),
+                    },
+                    &[],
+                )) // mov (%rax), %rax  (low 64)
+            },
             _ => self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                     rip_relative: false,
@@ -3380,7 +4975,18 @@ impl Codegen {
         let mut slot = vec![0u8; 8];
         if let Some((off, sec)) = rel {
             if self.relocatable {
-                self.pending_data_rodata_rels.push((off, str_off, sec));
+                // `SlotSec::Rodata` = 槽本身就在 `.rodata` 里（compound literal 内部），
+                // 必须走 `.rela.rodata`；当成 `extra_sections` 下标用会越界 panic。
+                if matches!(sec, SlotSec::Rodata) {
+                    self.pending_rodata_rels.push((
+                        off,
+                        ".rodata".to_string(),
+                        crate::codegen::shared::elf::R_X86_64_64,
+                        str_off as i64,
+                    ));
+                } else {
+                    self.pending_data_rodata_rels.push((off, str_off, sec));
+                }
             } else if rodata_slots {
                 slot.copy_from_slice(&str_off.to_le_bytes());
                 self.rodata_string_slots.push(off);
@@ -3551,6 +5157,7 @@ mod tests {
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
         }))
     }
 
@@ -3623,5 +5230,167 @@ mod tests {
         cg.pending.push(jump_to("asm_defined_tag"));
         cg.check_pending_labels_closed("f");
         assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", error_codes(&cg));
+    }
+
+    /// `movsx r64, DWORD PTR [mem]` 与 32 位零扩展装载必须分属两类。
+    ///
+    /// 归成一类的后果是紧随其后的 `mov dst32, dst32`（同宽变符号那次零扩展归一）
+    /// 被当自反冗余删掉 —— 「上一条已把高 32 位清零」这个前提对符号扩展装载不成
+    /// 立（实测 `100000000000UL + (unsigned)v` 四档错值）。
+    fn movsxd_from_r13_slot(sign: bool, dst: u8) -> Insn {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{MemOperand, Operand as O, X86_64Opcode as Op};
+        Insn::new(
+            Op::MovExt {
+                rip_relative: false,
+                sign,
+                from: Width::B32,
+                to: Width::B64,
+                dst: O::Reg(dst, Width::B64),
+                src: O::Mem(MemOperand {
+                    disp: -64,
+                    base: Some(13),
+                    index: None,
+                    seg: None,
+                }),
+            },
+            &[],
+        )
+    }
+
+    /// `mov dst32, [r13-64]`：目的整字被写、高 32 位自动为零的那条装载。
+    fn mov32_from_r13_slot(dst: u8) -> Insn {
+        use crate::codegen::shared::asm_operand::Width;
+        use crate::codegen::x86_64::opcode::{MemOperand, Operand as O, X86_64Opcode as Op};
+        Insn::new(
+            Op::MovRm {
+                rip_relative: false,
+                width: Width::B32,
+                dst: O::Reg(dst, Width::B32),
+                src: O::Mem(MemOperand {
+                    disp: -64,
+                    base: Some(13),
+                    index: None,
+                    seg: None,
+                }),
+            },
+            &[],
+        )
+    }
+
+    #[test]
+    fn sign_extending_load_is_not_classified_as_zero_extending() {
+        assert_eq!(
+            Codegen::classify_peep(&movsxd_from_r13_slot(true, 1)),
+            PeepKind::LoadS32 { dst: 1 },
+            "movsxd 必须单独成类"
+        );
+        assert_eq!(
+            Codegen::classify_peep(&mov32_from_r13_slot(1)),
+            PeepKind::LoadR32 { dst: 1 },
+            "32 位装载仍是零扩展装载"
+        );
+    }
+
+    /// 接上一条的发射后果: 符号扩展装载后的零扩展必须落地, 零扩展装载后的仍被削掉。
+    /// 两半一起写是因为它们互为反例 —— 只测前者会把窥孔整个关掉也算通过。
+    #[test]
+    fn zero_extend_after_load_depends_on_the_load_sign_extension() {
+        use crate::codegen::shared::asm_operand::Width;
+        // 正例: movsxd 之后不得削
+        let mut cg = x86();
+        cg.emit_insn(&movsxd_from_r13_slot(true, 1));
+        let after_load = cg.code.len();
+        assert!(after_load > 0, "movsxd 本身必须发出");
+        cg.emit_insn(&Insn::mov_rm_reg(Width::B32, 1, 1));
+        assert!(
+            cg.code.len() > after_load,
+            "movsxd 之后的 mov ecx,ecx 被当自反冗余删掉了（同宽 cast 归一丢失）"
+        );
+        // 反例: 零扩展装载之后就该削（高 32 位已为零）
+        let mut cg = x86();
+        cg.emit_insn(&mov32_from_r13_slot(1));
+        let after_load = cg.code.len();
+        assert!(after_load > 0, "mov dst32,[mem] 本身必须发出");
+        cg.emit_insn(&Insn::mov_rm_reg(Width::B32, 1, 1));
+        assert_eq!(
+            cg.code.len(),
+            after_load,
+            "零扩展装载后的自反 mov 仍应被削 —— 这条窥孔本身不能关"
+        );
+    }
+
+    // ===== S3c 体量交换：非负 imm32 走 5 字节短形 =====
+
+    /// 短形只能换**非负**立即数。三条必须同时成立：只测正例会漏掉「负数也被
+    /// 零扩展」这种真错 —— 那是改值而不是改体量。钉的是默认档（`cargo test`
+    /// 时不要带 `DCC_IMM32_SHORT_MOV=0`，带了就该看到正例变红，那正是旋钮的量尺）。
+    #[test]
+    fn imm32_short_mov_only_replaces_non_negative_immediates() {
+        // 每条形起一个新发射器：不拿 `code.clear()` 绕开偏移记账（同族用例同一写法）。
+        let one = |reg: u8, v: i128| {
+            let mut cg = x86();
+            cg.mov_imm(reg, v);
+            cg.code
+        };
+        assert_eq!(one(0, 5), vec![0xB8, 0x05, 0x00, 0x00, 0x00], "rax: 5 字节 B8 id");
+        assert_eq!(one(8, 1), vec![0x41, 0xB8, 0x01, 0x00, 0x00, 0x00], "r8: 带 REX.B 的 6 字节");
+        assert_eq!(one(0, i32::MAX as i128).len(), 5, "i32::MAX 仍是短形（非负边界）");
+        assert_eq!(
+            one(0, -1),
+            vec![0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF],
+            "负立即数必须仍走 REX.W C7 /0 符号扩展：换成 32 位形会把高 32 位写成零"
+        );
+        assert_eq!(one(0, i32::MAX as i128 + 1).len(), 10, "超出 i32 范围仍是 movabs");
+    }
+
+    /// 反瞎守卫：死写回删的形态识别必须认得新短形。不补这一臂就是方案 §10 点名的
+    /// 那个坑：体量省下来的会因回删变瞎而长回去。
+    #[test]
+    fn peep_recognizes_the_short_imm32_mov_forms() {
+        for (bytes, want) in [
+            (vec![0xB8u8, 0x05, 0x00, 0x00, 0x00], 0u8),
+            (vec![0xBBu8, 0x05, 0x00, 0x00, 0x00], 3),
+            (vec![0x41u8, 0xB8, 0x05, 0x00, 0x00, 0x00], 8),
+            (vec![0x41u8, 0xBB, 0x05, 0x00, 0x00, 0x00], 11),
+        ] {
+            assert_eq!(
+                Codegen::classify_peep(&Insn::raw(&bytes)),
+                PeepKind::MovImm { dst: want },
+                "字节形 {bytes:02x?} 应读成 MovImm{{dst:{want}}}"
+            );
+        }
+    }
+
+    /// 接上两条的发射后果：两条连续写同一个号的短形，前一条是死写，必须仍被削掉。
+    #[test]
+    fn dead_short_imm_write_before_a_full_overwrite_is_still_eliminated() {
+        let mut cg = x86();
+        cg.mov_imm(3, 5);
+        cg.mov_imm(3, 7);
+        assert_eq!(
+            cg.code.len(),
+            5,
+            "死写回删对新短形失效了（两条都留着 = 回删变瞎）: {:02x?}",
+            cg.code
+        );
+    }
+    #[test]
+    fn rsp_mentioned_as_register_is_not_a_memory_base() {
+        // 基址位（`(%rsp)` / `-4(%rsp)` / `4096(%rsp)`）⇒ 不动栈指针，不弃账。
+        for neutral in ["lock addl $0,-4(%rsp)", "movq %rax,(%rsp)", "lea 4096(%rsp), %rcx"] {
+            assert!(
+                !Codegen::mentions_rsp_not_as_base(neutral),
+                "基址位被误判成写 rsp: {neutral}"
+            );
+        }
+        // 反向对照：rsp 自己当操作数（可能被写）必须抓到。
+        for writing in ["mov %rax, %rsp", "lea %rsp, %rcx", "add %rsp, %rax", "mov %esp, %eax"] {
+            assert!(
+                Codegen::mentions_rsp_not_as_base(writing),
+                "rsp 被当成寄存器却没抓到: {writing}"
+            );
+        }
+        assert!(!Codegen::mentions_rsp_not_as_base("nop; nop"));
     }
 }

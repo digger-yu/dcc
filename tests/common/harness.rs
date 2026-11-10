@@ -24,8 +24,23 @@ pub(crate) use elf::*;
 use std::fs;
 use std::process::Command;
 
+/// 每个临时文件都必须带一个**每次调用都不同**的序号。
+///
+/// 只用 pid 不够：`tests/integration.rs` 是**一个进程里的多线程测试**，而路径里的
+/// `name` 会重复——实测两条用例都用 `"cta-block-proto"`（一条钉「死臂不留重定位」、
+/// 一条钉「与 gcc 逐档对齐」），两条并发时其中一条 `remove_file` 把另一条刚写下的
+/// 源文件删了，症状是随机一条红：
+///   `dcc 应能编译: error[E0100]: cannot read /tmp/dcc-cta-block-proto-<pid>.c: No such file`
+/// 这不是被测编译器的缺陷，是判据自己的隔离问题；它会在完全无关的改动后随机重现，
+/// 所以必须堵在取名这一层（而不是给用例改名，那只是把冲突藏起来）。
+pub(crate) fn temp_tag() -> String {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
 pub(crate) fn run_syntax_test(name: &str, source: &str) -> std::process::Output {
-    let path = std::env::temp_dir().join(format!("dcc-{name}-{}.c", std::process::id()));
+    let path = std::env::temp_dir().join(format!("dcc-{name}-{}.c", temp_tag()));
     fs::write(&path, source).expect("write C fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .arg("-fsyntax-only")
@@ -34,6 +49,21 @@ pub(crate) fn run_syntax_test(name: &str, source: &str) -> std::process::Output 
         .expect("run dcc");
     let _ = fs::remove_file(path);
     output
+}
+
+/// 只断言 stderr/退出码、不消费产物的用例所用的**占位输出路径**。
+///
+/// 为什么不能用 `/dev/null`：编译器写产物都是「先 unlink 再新建」，所以 `-o /dev/null`
+/// 会把系统的 `/dev/null` 节点替换成按调用方 umask 生成的权限（实测 755）的字符设备；
+/// 之后任何以非特权用户跑的构建/测试都写不了它，而症状完全看不出是权限问题（SQLite
+/// 套件的 `configure` 只会先报 `cannot create /dev/null`，再接一句 `No working C
+/// compiler found`，看上去像工具链坏了）。路径带 pid 与序号，同进程内并行用例也不会
+/// 互相覆盖。
+/// 产物路径归调用方负责：要么根本不该被创建（拒收类断言），要么用完 `remove_file`。
+pub(crate) fn discard_out(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("dcc-discard-{tag}-{}-{n}.o", temp_tag()))
 }
 
 pub(crate) fn run_object_test(
@@ -49,8 +79,8 @@ pub(crate) fn run_object_test_flags(
     extra_flags: &[&str],
 ) -> (std::process::Output, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let object_path = dir.join(format!("dcc-{name}-{}.o", std::process::id()));
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let object_path = dir.join(format!("dcc-{name}-{}.o", temp_tag()));
     fs::write(&source_path, source).expect("write C fixture");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
     cmd.arg("-c");
@@ -82,8 +112,8 @@ pub(crate) fn run_asm_output_test_flags(
     extra_flags: &str,
 ) -> (std::process::Output, String) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let asm_path = dir.join(format!("dcc-{name}-{}.s", std::process::id()));
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let asm_path = dir.join(format!("dcc-{name}-{}.s", temp_tag()));
     fs::write(&source_path, source).expect("write C fixture");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
     if !extra_flags.is_empty() {
@@ -101,6 +131,45 @@ pub(crate) fn run_asm_output_test_flags(
     (output, asm_text)
 }
 
+/// 给一组环境变量算一个**确定的**文件名标记。
+///
+/// 为什么必须由它管输出文件名：`run_compile_and_run_env` 返回的是**路径**，调用方常常
+/// 先编译两臂、之后才分别运行。早先路径里只编了 `envs.len()`，于是「关」臂与「开」臂
+/// （各带一个变量、长度都是 1）**写到同一个文件**：第二臂把第一臂的可执行文件覆盖掉，
+/// `assert_eq!(r_off, r_on)` 恒真，判据当场空跑（实测就是这样把一次真误编译藏成了绿）。
+/// 标记取自键值本身，重复同配置仍是覆盖（行为不变），只有真两臂才分文件。
+fn env_tag(envs: &[(&str, &str)]) -> String {
+    if envs.is_empty() {
+        return "noenv".to_string();
+    }
+    let raw = envs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    // 文件名只留 [A-Za-z0-9_]，长度封顶；超长时把完整内容压成 FNV-1a（同一套 32 位口径，
+    // 与 rodata label 用的 FNV 一致），保证不同配置不会撞到同一个名字。
+    let mut safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if safe.len() > 40 {
+        let mut h: u32 = 2166136261;
+        for b in raw.as_bytes() {
+            h = (h ^ (*b as u32)).wrapping_mul(16777619);
+        }
+        safe.truncate(24);
+        safe.push('_');
+        safe.push_str(
+            &h.to_le_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+    }
+    safe
+}
+
 /// 编译为可执行文件并返回路径（Linux 远程测试用）
 pub(crate) fn run_compile_and_run(
     name: &str,
@@ -115,14 +184,31 @@ pub(crate) fn run_compile_and_run_flags(
     source: &str,
     extra_flags: &[&str],
 ) -> (std::process::Output, std::path::PathBuf) {
+    run_compile_and_run_env(name, source, extra_flags, &[])
+}
+
+/// 同上，但可以给子进程加环境变量（布局旋钮类判据的唯一入口）。
+///
+/// 为什么需要单独一个：`DCC_COLD_OUTLINE` / `DCC_BLOCKOPT_RULES` 这类旋钮是 dcc 进程
+/// 读 env 生效的，而本套件跑在同一个 `cargo test` 进程里 —— 用 `std::env::set_var`
+/// 会污染并发跑的其他用例。旋钮一律随子进程下发，测什么就是什么。
+pub(crate) fn run_compile_and_run_env(
+    name: &str,
+    source: &str,
+    extra_flags: &[&str],
+    envs: &[(&str, &str)],
+) -> (std::process::Output, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let exe_path = dir.join(format!("dcc-{name}-{}", std::process::id()));
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let exe_path = dir.join(format!("dcc-{name}-{}-{}.exe", temp_tag(), env_tag(envs)));
     fs::write(&source_path, source).expect("write C fixture");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
     cmd.args(["-std=gnu23"]);
     for flag in extra_flags {
         cmd.arg(flag);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     cmd.args(["-o"]).arg(&exe_path).arg(&source_path);
     let output = cmd.output().expect("run dcc");
@@ -216,8 +302,8 @@ pub(crate) fn run_exe(path: &std::path::Path) -> i32 {
 /// 两边链接都用主机 cc, 因而 libc 的 `printf` 格式化行为一致。
 pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
     let dir = std::env::temp_dir();
-    let gsrc = dir.join(format!("dcc-xcheck-{name}-{}.c", std::process::id()));
-    let gexe = dir.join(format!("dcc-xcheck-{name}-{}.gcc", std::process::id()));
+    let gsrc = dir.join(format!("dcc-xcheck-{name}-{}.c", temp_tag()));
+    let gexe = dir.join(format!("dcc-xcheck-{name}-{}.gcc", temp_tag()));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
     let gbuild = Command::new("gcc")
         .args(["-O0", "-std=gnu2x", "-w", "-o"])
@@ -263,7 +349,7 @@ pub(crate) fn run_gcc_cross_check(name: &str, source: &str) -> i32 {
 /// 整个测试目标吊死而不是跑红。
 pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&str]) -> i32 {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let gsrc = dir.join(format!("dcc-xopt-{name}-{pid}.c"));
     let gexe = dir.join(format!("dcc-xopt-{name}-{pid}.gcc"));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
@@ -301,6 +387,56 @@ pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&st
     dcode
 }
 
+/// 与 [`run_gcc_cross_check_opt`] 同一套路，但参照侧的 -O 档也能指定。
+///
+/// 为什么需要它：`__always_inline` 体里带 `"i"(形参)` 这一族写法（内核
+/// `cpufeature.h` 的 `_static_cpu_has`）在 **gcc -O0 下 gcc 自己就报错**
+/// `impossible constraint in 'asm'` —— GCC 在 -O0 的展开不把常量传给 asm 操作数。
+/// 拿这种夹具跑「gcc -O0 对照」只会测到 gcc 的报错，而内核的真实档位是 -O2，
+/// 所以两侧必须同档跑。返回两边一致的退出码供调用方再断言具体值。
+pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags: &[&str], dcc_flags: &[&str]) -> i32 {
+    let dir = std::env::temp_dir();
+    let pid = temp_tag();
+    let gsrc = dir.join(format!("dcc-xboth-{name}-{pid}.c"));
+    let gexe = dir.join(format!("dcc-xboth-{name}-{pid}.gcc"));
+    fs::write(&gsrc, source).expect("write C fixture for gcc");
+    let mut gbuild = Command::new("gcc");
+    gbuild.args(gcc_flags).args(["-std=gnu2x", "-w", "-o"]).arg(&gexe).arg(&gsrc);
+    let gbuild = gbuild.output().expect("run gcc");
+    let (dbuild, dexe) = run_compile_and_run_flags(name, source, dcc_flags);
+    let _ = fs::remove_file(&gsrc);
+    assert!(
+        gbuild.status.success(),
+        "{name} [gcc {}]: gcc 应能编译: {}",
+        gcc_flags.join(" "),
+        String::from_utf8_lossy(&gbuild.stderr)
+    );
+    assert!(
+        dbuild.status.success(),
+        "{name} [{}]: dcc 应能编译: {}",
+        dcc_flags.join(" "),
+        String::from_utf8_lossy(&dbuild.stderr)
+    );
+    let (gcode, gstdout, _) = run_exe_bounded(&gexe);
+    let (dcode, dstdout, _) = run_exe_bounded(&dexe);
+    let _ = fs::remove_file(&gexe);
+    let _ = fs::remove_file(&dexe);
+    assert_eq!(
+        String::from_utf8_lossy(&gstdout),
+        String::from_utf8_lossy(&dstdout),
+        "{name}: gcc({}) 与 dcc({}) 的 stdout 不一致 (gcc_rc={gcode} dcc_rc={dcode})",
+        gcc_flags.join(" "),
+        dcc_flags.join(" ")
+    );
+    assert_eq!(
+        gcode, dcode,
+        "{name}: gcc({}) 与 dcc({}) 的退出码不一致",
+        gcc_flags.join(" "),
+        dcc_flags.join(" ")
+    );
+    dcode
+}
+
 /// 带环境变量与档位的汇编输出：给「某条 pass 是否真的改变了产物」这类断言用。
 ///
 /// 为什么必须有它：一次 pass 接进管线后，单测全绿并不能证明它到达了产物
@@ -316,7 +452,7 @@ pub(crate) fn compile_asm_text_with_env(
     envs: &[(&str, &str)],
 ) -> (String, String) {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let src = dir.join(format!("dcc-asmenv-{name}-{pid}.c"));
     let out = dir.join(format!("dcc-asmenv-{name}-{pid}.s"));
     fs::write(&src, source).expect("write C source");
@@ -355,7 +491,7 @@ pub(crate) fn compile_asm_text_with_env(
 #[cfg(unix)]
 pub(crate) fn run_gcc_two_tu_cross_check(name: &str, provider: &str, consumer: &str) -> i32 {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let psrc = dir.join(format!("dcc-2tu-{name}-{pid}-p.c"));
     let csrc = dir.join(format!("dcc-2tu-{name}-{pid}-c.c"));
     fs::write(&psrc, provider).expect("write provider");
@@ -540,8 +676,8 @@ pub(crate) fn qemu_runtime_target(
 
 fn run_qemu(name: &str, target: &str, qemu: &str, expected: i32, source: &str) -> Option<()> {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let exe_path = dir.join(format!("dcc-{name}-{}", std::process::id()));
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let exe_path = dir.join(format!("dcc-{name}-{}", temp_tag()));
     fs::write(&source_path, source).expect("write C fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["--target", target, "-o"])
@@ -614,8 +750,8 @@ pub(crate) fn run_cpp_object_test(
     source: &str,
 ) -> (std::process::Output, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-cpp-{name}-{}.cpp", std::process::id()));
-    let object_path = dir.join(format!("dcc-cpp-{name}-{}.o", std::process::id()));
+    let source_path = dir.join(format!("dcc-cpp-{name}-{}.cpp", temp_tag()));
+    let object_path = dir.join(format!("dcc-cpp-{name}-{}.o", temp_tag()));
     fs::write(&source_path, source).expect("write C++ fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-o"])
@@ -635,7 +771,7 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
         return -100;
     }
     let dir = std::env::temp_dir();
-    let exe = dir.join(format!("dcc-m51-link-{name}-{}.bin", std::process::id()));
+    let exe = dir.join(format!("dcc-m51-link-{name}-{}.bin", temp_tag()));
     let link = Command::new("g++")
         .arg("-o")
         .arg(&exe)
@@ -667,8 +803,8 @@ pub(crate) fn gxx_native_cpp_exit_code(name: &str, source: &str) -> i32 {
         return -100;
     }
     let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-gxx-native-{name}-{}.cpp", std::process::id()));
-    let exe = dir.join(format!("dcc-gxx-native-{name}-{}.bin", std::process::id()));
+    let src = dir.join(format!("dcc-gxx-native-{name}-{}.cpp", temp_tag()));
+    let exe = dir.join(format!("dcc-gxx-native-{name}-{}.bin", temp_tag()));
     fs::write(&src, source).expect("write g++ fixture");
     let compile = Command::new("g++")
         .arg("-std=c++17")
@@ -700,9 +836,9 @@ pub(crate) fn run_host_link_and_run_with(
     link_extra_args: &[&str],
 ) -> (std::process::Output, i32) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-link-{name}-{}.c", std::process::id()));
-    let object_path = dir.join(format!("dcc-link-{name}-{}.o", std::process::id()));
-    let exe_path = dir.join(format!("dcc-link-{name}-{}", std::process::id()));
+    let source_path = dir.join(format!("dcc-link-{name}-{}.c", temp_tag()));
+    let object_path = dir.join(format!("dcc-link-{name}-{}.o", temp_tag()));
+    let exe_path = dir.join(format!("dcc-link-{name}-{}", temp_tag()));
     fs::write(&source_path, source).expect("write C fixture");
     let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-o"])
@@ -791,8 +927,8 @@ pub(crate) fn run_compile_o(
     opt: &str,
 ) -> (std::process::Output, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let exe_path = dir.join(format!("dcc-{name}-{}", std::process::id()));
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let exe_path = dir.join(format!("dcc-{name}-{}", temp_tag()));
     fs::write(&source_path, source).expect("write C fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-std=gnu23", opt, "-o"])
@@ -807,6 +943,39 @@ pub(crate) fn run_compile_o(
         let _ = fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755));
     }
     (output, exe_path)
+}
+
+/// 编到**可重定位对象**并可以带 env 旋钮（布局类改动的结构判据用）。
+///
+/// 为什么用对象而不是可执行文件：旋钮只改一个函数内部的排布时，链接后的总大小很可能
+/// 一字不变（外置一条冷边是一个 jcc + 一个 jmp 换了位置），拿尺寸当判据会漏；而
+/// `.text` 的**字节序列**一定变。于是「旋钮真的动了」与「旋钮不该动的地方没动」
+/// 两类判据都能用同一条命令表达。
+pub(crate) fn run_compile_object_env(
+    name: &str,
+    source: &str,
+    opt: &str,
+    envs: &[(&str, &str)],
+) -> (std::process::Output, Vec<u8>) {
+    let dir = std::env::temp_dir();
+    let source_path = dir.join(format!("dcc-{name}-{}.c", temp_tag()));
+    let obj_path = dir.join(format!("dcc-{name}-{}-{}.o", temp_tag(), env_tag(envs)));
+    fs::write(&source_path, source).expect("write C fixture");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
+    cmd.args(["-std=gnu23", opt, "-c"]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .args(["-o"])
+        .arg(&obj_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(source_path);
+    let bytes = fs::read(&obj_path).unwrap_or_default();
+    let _ = fs::remove_file(obj_path);
+    (output, bytes)
 }
 
 // ---------- kernel object corpus ----------
@@ -859,10 +1028,10 @@ pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
 #[cfg(unix)]
 pub(crate) fn cpp_std20_exit_code_cross_check(name: &str, source: &str) {
     let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-cpp-{name}-{}.cpp", std::process::id()));
+    let src = dir.join(format!("dcc-cpp-{name}-{}.cpp", temp_tag()));
     fs::write(&src, source).expect("write fixture");
     let reference: Option<i32> = if Command::new("g++").arg("--version").output().is_ok() {
-        let exe = dir.join(format!("dcc-cpp-{name}-{}-ref.bin", std::process::id()));
+        let exe = dir.join(format!("dcc-cpp-{name}-{}-ref.bin", temp_tag()));
         let g = Command::new("g++")
             .args(["-std=c++20", "-o"])
             .arg(&exe)
@@ -919,12 +1088,12 @@ pub(crate) const VA_LIST_TYPEDEF: &str = "typedef __builtin_va_list va_list;\n";
 /// 每次进程会得到不同代码而退出码随机翻转. 只跑一遍能偶然对上 g++, 掩盖这类 bug.
 pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
     let dir = std::env::temp_dir();
-    let src_path = dir.join(format!("dcc-cpp-{name}-{}.cpp", std::process::id()));
+    let src_path = dir.join(format!("dcc-cpp-{name}-{}.cpp", temp_tag()));
     fs::write(&src_path, source).expect("write C++ coroutine fixture");
 
     let mut reference: Option<(i32, String)> = None;
     if Command::new("g++").arg("--version").output().is_ok() {
-        let ref_bin = dir.join(format!("dcc-cpp-{name}-{}-ref.bin", std::process::id()));
+        let ref_bin = dir.join(format!("dcc-cpp-{name}-{}-ref.bin", temp_tag()));
         let g = Command::new("g++")
             .args(["-std=c++20", "-o"])
             .arg(&ref_bin)
@@ -947,7 +1116,7 @@ pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
         ));
     }
 
-    let obj = dir.join(format!("dcc-cpp-{name}-{}.o", std::process::id()));
+    let obj = dir.join(format!("dcc-cpp-{name}-{}.o", temp_tag()));
     let mut dcc_run: Option<(i32, String)> = None;
     for round in 0..3 {
         let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
@@ -961,7 +1130,7 @@ pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
             "{name}: dcc -c 失败 (round {round}): {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let exe = dir.join(format!("dcc-cpp-{name}-{}.bin", std::process::id()));
+        let exe = dir.join(format!("dcc-cpp-{name}-{}.bin", temp_tag()));
         let link = Command::new("gcc")
             .arg(&obj)
             .arg("-o")
@@ -1082,8 +1251,8 @@ pub(crate) fn run_cpp_with_mode(
     mode: &str,
 ) -> Option<(std::process::Output, std::path::PathBuf)> {
     let dir = std::env::temp_dir();
-    let source_path = dir.join(format!("dcc-cppmode-{name}-{}.cpp", std::process::id()));
-    let object_path = dir.join(format!("dcc-cppmode-{name}-{}.o", std::process::id()));
+    let source_path = dir.join(format!("dcc-cppmode-{name}-{}.cpp", temp_tag()));
+    let object_path = dir.join(format!("dcc-cppmode-{name}-{}.o", temp_tag()));
     fs::write(&source_path, source).expect("write cpp fixture");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
         .arg("-c")
@@ -1174,7 +1343,7 @@ pub(crate) fn asm_fallback_compile(
     out_ext: &str,
 ) -> (String, bool, std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let stem = format!("dcc-asm-fallback-{tag}-{}", std::process::id());
+    let stem = format!("dcc-asm-fallback-{tag}-{}", temp_tag());
     let obj_path = dir.join(format!("{stem}{out_ext}"));
     let text_path = dir.join(format!("{stem}.s"));
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1335,7 +1504,7 @@ pub(crate) fn dcc_link_exe(
     flags: &[&str],
 ) -> (bool, String, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let sf = dir.join(format!("dcc-ifuncdyn-{tag}-{pid}.c"));
     let exe = dir.join(format!("dcc-ifuncdyn-{tag}-{pid}.bin"));
     fs::write(&sf, src).expect("写临时源文件");
@@ -1353,7 +1522,7 @@ pub(crate) fn dcc_link_exe(
 /// 只编成 `.o` 并把它读回来（`.o` 侧的静态判据用）。
 pub(crate) fn dcc_obj_bytes(tag: &str, src: &str, flags: &[&str]) -> Vec<u8> {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let sf = dir.join(format!("dcc-ifuncobj-{tag}-{pid}.c"));
     let obj = dir.join(format!("dcc-ifuncobj-{tag}-{pid}.o"));
     fs::write(&sf, src).expect("写临时源文件");
@@ -1413,7 +1582,7 @@ pub(crate) fn dcc_link_capture_flags(
     flags: &[&str],
 ) -> (bool, String, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let tag = std::process::id();
+    let tag = temp_tag();
     let sf = dir.join(format!("dcc-ifunc-snd-{stem}-{tag}.c"));
     let exe = dir.join(format!("dcc-ifunc-snd-{stem}-{tag}.bin"));
     std::fs::write(&sf, c_src).expect("写临时源文件");
@@ -1458,8 +1627,8 @@ pub(crate) fn asm_body(asm: &str) -> String {
 /// （自 `tests/integration/opt_ssa_gate.rs` 上移；原先依赖壳的 `use std::env`，这里写全路径。）
 pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) -> String {
     let dir = std::env::temp_dir();
-    let sp = dir.join(format!("dcc-{name}-pipe-{}.c", std::process::id()));
-    let ap = dir.join(format!("dcc-{name}-pipe-{}.s", std::process::id()));
+    let sp = dir.join(format!("dcc-{name}-pipe-{}.c", temp_tag()));
+    let ap = dir.join(format!("dcc-{name}-pipe-{}.s", temp_tag()));
     fs::write(&sp, src).expect("写夹具");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
     cmd.arg("-O2").args(["-S", "-o"]).arg(&ap).arg(&sp);
@@ -1472,6 +1641,91 @@ pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) ->
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&ap);
     text
+}
+
+// ============================================================================
+// P13 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
+//
+// 为什么用 `-S` 文本而不是 objdump：这是**同一个编码器**的记录，`check_asm_text_parity.sh`
+// 已保证它与 `.text` 字节逐条对应；另写一份反汇编解析只多一处会漂移的口径。
+// 为什么只按助记符判、不按整行文本判：寄存器家与槽偏移会随 regalloc 调整，
+// 钉整行等于把「哪条指令」这个判据绑到跑分无关的分配结果上。
+// ============================================================================
+
+/// 某档位下某个函数的发射文本（`-S` 输出里 `f:` 到 `.size f, .-f` 之间，含标签与 nop 填充）。
+pub(crate) fn dcc_fn_body_at(tag: &str, src: &str, opt: &str, func: &str) -> String {
+    let (asm, _err) = compile_asm_text_with_env(tag, src, &["-std=gnu23", opt], &[]);
+    let body = extract_function_body(&asm, func);
+    assert!(!body.is_empty(), "{opt}: 汇编文本里找不到函数 {func}:\n{asm}");
+    body
+}
+
+/// 逐条摘出助记符。标签（`.L0:`）与指示符（`.size`/`.p2align`）不是指令，略过。
+fn mnemonics(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().filter_map(|l| {
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('.') {
+            return None;
+        }
+        t.split_whitespace().next()
+    })
+}
+
+/// 助记符**恰好等于** `mn` 的条数（`mov` 不会把 `movsxd`/`movzbq` 算进来）。
+pub(crate) fn count_mnemonic(body: &str, mn: &str) -> usize {
+    mnemonics(body).filter(|m| *m == mn).count()
+}
+
+/// 助记符以 `prefix` 开头的条数（`set` 取全部 `setcc`）。
+pub(crate) fn count_mnemonic_prefix(body: &str, prefix: &str) -> usize {
+    mnemonics(body).filter(|m| m.starts_with(prefix)).count()
+}
+
+/// 条件跳转条数（`jmp` 是无条件跳转，不算）。
+pub(crate) fn count_cond_jump(body: &str) -> usize {
+    mnemonics(body)
+        .filter(|m| m.starts_with('j') && *m != "jmp")
+        .count()
+}
+
+/// 除帧指针 `%r13` 之外的押栈/出栈条数。
+///
+/// P13 阶段1/2 的「无帧往返」判据：叶子函数里凡是非 `%r13` 的 push/pop，都是
+/// 「先押栈躲 rax 复用、再 pop 回来」那条老形态（§3.1/§3.2）。callee-saved 走的是
+/// `mov %rbx, -16(%r13)` 这类帧槽，不经 push/pop。
+pub(crate) fn non_frame_push_pop(body: &str) -> usize {
+    body.lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            (t.starts_with("push ") || t.starts_with("pop ")) && !t.contains("%r13")
+        })
+        .count()
+}
+
+/// 「落点就是下一条指令」的 `jmp` 条数（中间隔着的一串标签都指向同一地址，算到下一条）。
+///
+/// 判据给 §2.2 的负结果用：那次删掉 135 条恒定跳转实测反而慢 3.8%（位置移动把热循环
+/// 体推离了原有对齐），所以这条形态目前**必须保留**；本函数是它的回归防线。
+pub(crate) fn count_jmp_to_next(body: &str) -> usize {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut n = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        let Some(target) = t.strip_prefix("jmp ") else {
+            continue;
+        };
+        let target = target.trim();
+        // 往后跳过标签，直到第一条真指令；这之前出现的标签都是同一下一条指令的别名。
+        let aliases = lines[i + 1..]
+            .iter()
+            .map(|l2| l2.trim_start())
+            .take_while(|t2| t2.starts_with('.') && t2.ends_with(':'))
+            .map(|t2| t2.trim_end_matches(':'));
+        if aliases.into_iter().any(|a| a == target) {
+            n += 1;
+        }
+    }
+    n
 }
 
 // ============================================================================
@@ -1541,7 +1795,7 @@ pub(crate) fn dwarf_gdb_build_env(
     envs: &[(&str, &str)],
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir();
-    let pid = std::process::id();
+    let pid = temp_tag();
     let sf = dir.join(format!("dcc-{tag}-{pid}.c"));
     let out = dir.join(format!("dcc-{tag}-{pid}.{}", if link { "bin" } else { "o" }));
     std::fs::write(&sf, src).expect("写临时 C 源");
@@ -1689,4 +1943,49 @@ pub(crate) fn dwarf_reg_name(loc: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 某函数体里、**助记符命中白名单**的指令行（`objdump -d`，去掉字节列）。
+///
+/// 两条发射路径（`-c` 直发对象与 `-S`→GAS）比对时用：只留判据关心的那几条，
+/// 帧布局/寄存器家/`nop` 填充的差异不淹掉真问题。
+///
+/// 也只按「助记符 + 操作数」判，不盯整行字节：寄存器家与槽偏移随 regalloc 变。
+/// 自 `tests/integration/c_asm.rs` 上移（§5.19，现 `cmpxchg16b` 一组也在用）。
+pub(crate) fn objdump_insns_of(
+    obj: &std::path::Path,
+    func: &str,
+    watched: &[&str],
+) -> Vec<String> {
+    let out = Command::new("objdump").args(["-d"]).arg(obj).output().expect("objdump -d");
+    assert!(out.status.success(), "objdump -d failed: {}", obj.display());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = text
+        .find(&format!("<{func}>:"))
+        .unwrap_or_else(|| panic!("missing {func} in {}:\n{text}", obj.display()));
+    let rest = &text[start..];
+    let end = rest.find("\n\n").unwrap_or(rest.len());
+    let mut lines = Vec::new();
+    for line in rest[..end].lines() {
+        let Some((_, after_colon)) = line.trim().split_once(':') else { continue };
+        let after_colon = after_colon.trim_start();
+        // 跳过十六进制字节列（两个十六进制字符一段，直到第一个助记符）。
+        let mut idx = 0usize;
+        for tok in after_colon.split_whitespace() {
+            let tok_start = after_colon[idx..].find(tok).map_or(idx, |p| p + idx);
+            let tok_end = tok_start + tok.len();
+            if tok.len() == 2 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+                idx = tok_end;
+                continue;
+            }
+            idx = tok_start;
+            break;
+        }
+        let inst = after_colon[idx..].trim_start();
+        let Some(mnemonic) = inst.split_whitespace().next() else { continue };
+        if watched.contains(&mnemonic) {
+            lines.push(inst.to_string());
+        }
+    }
+    lines
 }

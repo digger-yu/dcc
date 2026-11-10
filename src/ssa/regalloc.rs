@@ -24,7 +24,12 @@
 //
 // # 准入条件（每一条都对应一个实测过的失败形态）
 //
-// 1. 只处理局部 `Decl::Var`，且类型是 1/2/4/8 字节的标量整数或指针。
+// 1. 只处理局部 `Decl::Var`，且类型是 1/2/4/8 字节的**标量整数或指针**。
+//    （2026-10 订正两轮：旧稿写「整数或指针」时实现并不支持指针；随后实测指针绑定在
+//    364 语料上炸出约十个 OPT-DIFF/SEGV，根因是家通道「写进寄存器、某条读路径仍读
+//    栈槽」的不一致 —— 四处读出点漏了 `home_for`。家通道补齐后指针重新纳入，
+//    364 夹具四档对拍 0 OPT-DIFF，`luaV_execute` 的 `base`/`pc`/`cl`/`k` 也因此
+//    有了自动驻留的资格。判据以 `bindable_ty` 的实现与那里的注释为准。）
 //    浮点要换 xmm 通道（后端没有为它准备的宽度口径），聚合/数组/向量本质是内存对象，
 //    `long double` 是 10 字节对象，`_Atomic` 与位域另有语义。
 // 2. 地址被取走过 ⇒ 不绑。判据复用 `ast_gvn::addr_escaped_names`（§7.8），绝不自己
@@ -295,6 +300,16 @@ pub struct Ctx {
     pub debug_info: bool,
     /// file-scope `register asm` 变量占住的号
     pub taken_regs: HashSet<u8>,
+    /// 本函数含 goto / label / computed-goto（→ `ssa::structure::has_unstructured_flow`）。
+    /// 置位时走 analysis-only 两件事：准入判据换成 [`definitely_assigned`]，
+    /// 并**关闭号共用**（解释见 `plan_for` 里的 `shared_slots`）。
+    pub unstructured: bool,
+    /// 允许形参也当候选（`DCC_HOME_PARAMS=1`）。
+    ///
+    /// 集合里的名字就是「可以当家的形参」：判据在 `opt.rs` 算（那里看得见 AST 的 quals /
+    /// VLA / 是否变参），本模块不重新发明这些判断，以免两边不一致。
+    /// 为空 ⇒ 今天的行为（形参不是候选，序言把它们存进栈槽）。
+    pub home_params: HashSet<String>,
 }
 
 /// 算出该绑哪些变量，并把结果写进**重建后的** AST。
@@ -332,21 +347,31 @@ pub fn plan_and_split(func: &mut Function, original: &Block, ctx: &Ctx) -> Plan 
 ///
 /// 不回滚决策：一旦“后置发现→取消已算出的家”，分裂表与实际发射就会不一致（多一个
 /// 声明却没家的局部会改变帧内布局）。校验只负责把这类事说出来，让判据能往前修。
-pub fn deliver(func: &Function, plan: &mut Plan, body: &mut Block) {
+pub fn deliver(
+    func: &Function,
+    plan: &mut Plan,
+    body: &mut Block,
+    params: &mut [crate::ast::Param],
+) {
     validate_against_rebuilt(func, plan, body);
     if !plan.loc.is_empty() {
-        apply_bindings(body, plan, &func.local_splits);
+        apply_bindings(body, plan, &func.local_splits, params);
     }
     if dump_on() {
         eprint!("[regalloc] {}\n", func.name);
         // §5.3 结构化一行计数（全语料聚合的入口）：分 callee-saved 池 / caller-saved
         // 延伸池，spill = Location::Spill 数，reuse* 来自 ranges_disjoint ∀ 判据。
+        //
+        // 名字→号必须用 `auto_reg_of`（整张自动池，含延伸池），不能用
+        // `pooled_reg_of`（只认四个 callee-saved）：后者对 `%r8`/`%r9` 返回
+        // None，计数会把这些绑定算进 `callee`，于是 dump 出现
+        // `bound=5(callee=5,ext=0)` 却同时 `bind io -> %r8` 的自相矛盾读数。
         let mut callee_bound = 0usize;
         let mut ext_bound = 0usize;
         for (_n, r) in &plan.bindings {
             let is_ext = AUTO_EXT_POOL
                 .iter()
-                .any(|(_, rr)| *rr == pooled_reg_of(r).unwrap_or(255));
+                .any(|(_, rr)| *rr == auto_reg_of(r).unwrap_or(255));
             if is_ext {
                 ext_bound += 1;
             } else {
@@ -435,9 +460,11 @@ fn validate_against_rebuilt(func: &Function, plan: &Plan, rebuilt: &Block) {
 }
 
 /// 旧的单一入口（保留给测试：决策 + 交付一次做完，`body` 就是重建后的体）。
+/// 形参的家需要 AST 的 `Param` 做载体，而这个入口只有 IR `Function`：给空的形参表，
+/// 也就是从不绑形参（`home_params` 集合在测试里也不会非空）。
 pub fn assign(func: &mut Function, original: &Block, body: &mut Block, ctx: &Ctx) -> Plan {
     let mut plan = plan_and_split(func, original, ctx);
-    deliver(func, &mut plan, body);
+    deliver(func, &mut plan, body, &mut []);
     plan
 }
 
@@ -487,6 +514,8 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     let mut plan = Plan::empty();
     // D5 的守卫不再在这里早返（见 `register_homes_allowed`）：判据照跑，只是不产出 Reg 家。
     let homes_allowed = register_homes_allowed(ctx);
+    // 号共用（逐点干涉驱动的号槽复用）只在结构化通道开启，理由见 `pick` 里那段。
+    let shared_slots = !ctx.unstructured;
     let mut sc = Scan::default();
     // 决策阶段只看**重建前**的体（Phase 5.0）。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
@@ -497,8 +526,56 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 就是静默错值 —— 这条是 `tests::user_bound_local_reserves_its_register` 逼出来的。
     let mut taken = ctx.taken_regs.clone();
     taken.extend(sc.user_bound_regs.iter().copied());
-    let infos = &sc.infos;
+    // 固定约束号一样让开：见 `Scan::asm_fixed_regs` 的实测记录。
+    taken.extend(sc.asm_fixed_regs.iter().copied());
     let spans = base_spans(func);
+    // 形参入候选（`Ctx::home_params` 非空时）。需要两件配套事，缺一即错值：
+    //  1. `infos` 里得有它（否则下面的循环根本看不到这个名字）；类型取 IR 的形参表；
+    //  2. 「已赋值」判据得把它算作 entry 定义（形参没有定义点，`definitely_assigned`
+    //     不认识它，不补这一条就会全部以 not-defined-in-entry-block 被拒）。
+    // 写在 `infos` 被不可变借用之前：那边一旦借了，这里就改不动。
+    if !ctx.home_params.is_empty() {
+        let vol = volatile_touched_names(func);
+        for p in func.params.iter() {
+            if !ctx.home_params.contains(&p.base) {
+                continue;
+            }
+            // volatile 访问过的名字一律不当形参的家。为什么不能只靠 `Param::quals`：
+            // 那个字段在多条解析路径上恒为 `NONE`（实测 `void f(volatile int n)` 的
+            // quals 就是空的），拿它排 volatile 是一条空判据 —— 只能问 IR：volatile
+            // 读写在 `InstKind::Load/Store/IndexLoad/IndexStore{is_volatile}` 上带位。
+            if vol.contains(&p.base) {
+                continue;
+            }
+            sc.infos.entry(p.base.clone()).or_insert(VarInfo {
+                ty: p.ty.clone(),
+                bindable_ty: bindable_ty(&p.ty),
+                // 形参不存在 static/tls/cleanup/asm_label 这些形态（volatile 上面已经排掉）。
+                plain_local: true,
+                user_bound: false,
+            });
+        }
+    }
+    let infos = &sc.infos;
+    // 非结构化函数（goto/label/computed-goto）的「已赋值」事实。空集 = 不走这条判据。
+    //
+    // 为什么要换口径：`Span::entry_def` 要求「第一次出现是 entry 块里的定义」，
+    // 而解释器主循环的 `base/pc/cl/k` 在 `newframe:` 标签之后才赋值（那段代码支配
+    // 全部使用点）。不换口径，这四个最热的指针连候选都进不了。
+    // 只在非结构化通道启用：结构化函数继续用 entry_def，产物逐字节不变。
+    let assigned: HashSet<String> = if ctx.unstructured {
+        let mut a = crate::ssa::defassign::definitely_assigned(func);
+        // 形参在入口处就是定义（入站寄存器/栈槽），`definitely_assigned` 看不到它：
+        // 不补这一条，上面刚加进 `infos` 的形参会全部死在 not-defined-in-entry-block 上。
+        for p in func.params.iter() {
+            if ctx.home_params.contains(&p.base) {
+                a.insert(p.base.clone());
+            }
+        }
+        a
+    } else {
+        HashSet::new()
+    };
 
     // 候选者必须按**完全确定**的顺序处理：候选集来自 HashMap，排序键取
     // 「访问次数降序 → 区间起点升序 → 名字升序」，寄存器按 POOL 顺序取第一个不冲突的。
@@ -516,38 +593,66 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 实测 `seg_qualifier.c` 的 main 一度把四个临时值全绑走了：既挤掉了真正的热
         // 变量，又把「合成临时值」这条后端专门有约定（`is_synthetic_temp_base`，见
         // §7 的第 5 轮补记）的名字推进了绑定表。
-        let why: Option<&'static str> = if !func.original_locals.contains(name) {
-            Some("not-a-user-local")
-        } else if sc.has_nested_fn {
-            // Phase 5.2 嵌套函数干涉：upvar 经 r13 静态链逐层访问（emit/nested.rs
-            // load_upvar），本作用域内自动池号（rbx/r12/r14/r15/r8/r9）被整体拒绑，
-            // 等价于「外层变量全 spill」这一保守闸门。无需逐点 liveness 干涉：
-            // upvar 访问路径用的 r10/r11/r13 与自动池不相交（见 regbank 排除理由）。
-            Some("nested-function-in-scope")
-        } else if !info.bindable_ty {
-            Some("type-not-bindable")
-        } else if !info.plain_local {
-            Some("static/tls/extern/volatile/atomic/cleanup/asm-label")
-        } else if info.user_bound {
-            Some("already-register-asm")
-        } else if sc.shadowed.contains(name) {
-            Some("shadowed-with-different-type")
-        } else if escaped.contains(name) {
-            Some("address-escaped")
-        } else if sc.asm_names.contains(name) {
-            Some("inline-asm-operand")
-        } else {
-            match spans.get(name) {
-                // IR 里没有这个基名的任何读写：没有生命期可言，也就无从判断
-                // 「定义是否在 entry 块」，一律不绑。
-                None => Some("no-ir-presence"),
-                Some(sp) if !sp.entry_def => Some("not-defined-in-entry-block"),
-                Some(_) => None,
-            }
-        };
+        let why: Option<&'static str> =
+            if !func.original_locals.contains(name) && !ctx.home_params.contains(name) {
+                Some("not-a-user-local")
+            } else if sc.has_nested_fn {
+                // Phase 5.2 嵌套函数干涉：upvar 经 r13 静态链逐层访问（emit/nested.rs
+                // load_upvar），本作用域内自动池号（rbx/r12/r14/r15/r8/r9）被整体拒绑，
+                // 等价于「外层变量全 spill」这一保守闸门。无需逐点 liveness 干涉：
+                // upvar 访问路径用的 r10/r11/r13 与自动池不相交（见 regbank 排除理由）。
+                Some("nested-function-in-scope")
+            } else if !info.bindable_ty {
+                Some("type-not-bindable")
+            } else if !info.plain_local {
+                Some("static/tls/extern/volatile/atomic/cleanup/asm-label")
+            } else if info.user_bound {
+                Some("already-register-asm")
+            } else if sc.shadowed.contains(name) {
+                Some("shadowed-with-different-type")
+            } else if escaped.contains(name) {
+                Some("address-escaped")
+            } else if sc.asm_names.contains(name) {
+                Some("inline-asm-operand")
+            } else {
+                match spans.get(name) {
+                    // IR 里没有这个基名的任何读写：没有生命期可言，也就无从判断
+                    // 「定义是否在 entry 块」，一律不绑。
+                    None => Some("no-ir-presence"),
+                    Some(sp) => {
+                        let defined = if ctx.unstructured {
+                            assigned.contains(name)
+                        } else {
+                            // 结构化通道走 `entry_def`（「第一次出现就是 entry 块里的定义」），
+                            // 但形参在 IR 里**没有定义点**（它的定义就是调用约定本身），所以
+                            // 这一条永远拒掉形参。`home_params` 名单里的名字自己就是定义，
+                            // 不需要 `entry_def` 再背书。
+                            sp.entry_def || ctx.home_params.contains(name)
+                        };
+                        if !defined {
+                            Some("not-defined-in-entry-block")
+                        } else {
+                            None
+                        }
+                    },
+                }
+            };
         match why {
             Some(w) => plan.rejected.push((name.clone(), w)),
             None => {
+                // 诊断窗口：`DCC_REGALLOC_ONLY=base,pc` 只让名单里的基名参与分配。
+                // 目的不是产品行为，而是把「哪个变量进家」从分配器的一次性决定变成
+                // 可逐项测量的实验（本轮就是靠它定价 base/pc/cl/k 各自的收益与代价）。
+                // 只在 analysis-only 通道生效，默认不设 ⇒ 零行为变化。
+                if ctx.unstructured {
+                    if let Ok(list) = std::env::var("DCC_REGALLOC_ONLY") {
+                        if !list.split(',').any(|s| s.trim() == name.as_str()) {
+                            plan.rejected
+                                .push((name.clone(), "not-in-DCC_REGALLOC_ONLY"));
+                            continue;
+                        }
+                    }
+                }
                 let sp = &spans[name];
                 cands.push(Cand {
                     name: name.clone(),
@@ -600,7 +705,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 结论：自动池保持 `{r8, r9}`。若将来要再开号，判据不是「通道能不能存」
     // （能）而是「这个号在后端所有发射路径上有没有非 call 的硬写入」—— 必须逐号
     // 在四档执行对拍里验过，不靠推测。
-    let iv = crate::ssa::liveness::compute(func);
+    let iv = if shared_slots {
+        Some(crate::ssa::liveness::compute(func))
+    } else {
+        None
+    };
     // 「号槽 → 持有该号的基名列表」。同一个号可以有多个人，只要它们两两不干涉。
     let mut slot_holders: Vec<Vec<String>> = Vec::new();
     // 已分配的 spill 槽序号（per-value Spill 家）。分配顺序由候选排序（accesses 降序）
@@ -625,7 +734,18 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 暂存号）。所以这里保持原判据，而发射侧另有需要时走不需要新号的退路
         // （`emit/expr/dispatch.rs` 的 dead-dst / borrow-rcx，D319）—— 把候选表在分配侧
         // 再收紧一档（要求两个空闲候选）换来的是更少变量能当家，是净亏。
-        let pool = auto_pool();
+        //
+        // 上游这一层同样要留，且与 D319 正交：形参候选只许在 callee-saved 的 `POOL`
+        // 里取号。交付侧（`apply_bindings`）本就不把延伸池号交给形参（序言里形参从
+        // SysV 入站号搬出，家在 r8/r9 会「前一个形参已搬进 r8、后一个再从 r8 读自己
+        // 那份」）。分配器先绑上、交付时再丢，那个号就白占一个暂存候选（实测
+        // `luaV_execute` 的 `ci -> %r8` 被拒后，存/步从 10.36 涨到 11.09）。`POOL`
+        // 恰是 `auto_pool()` 的前缀，下面 `slot_holders` 的下标含义不变。
+        let pool: Vec<(&'static str, u8)> = if ctx.home_params.contains(&c.name) {
+            POOL.iter().map(|&(n, r)| (n, r)).collect()
+        } else {
+            auto_pool()
+        };
         let held_by_pool: Vec<u8> = pool
             .iter()
             .enumerate()
@@ -660,6 +780,17 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                     Some(v) if v.is_empty() => true,
                     // 号槽已有人：必须与**所有**持有者两两不干涉（∀ 判据）才能复用。
                     Some(holders) => {
+                        // analysis-only 通道（goto/label/computed-goto）关闭号共用。
+                        // 理由不是「懒得算」而是判据的**输入不可信**：共用靠逐点干涉，
+                        // 而干涉的可信度以「每个使用都被某个定义支配」为前提；
+                        // label phi 不重写使用点（`insert_label_phis` 只挂 phi 不改名），
+                        // 跨 label 的版本链在 IR 里并不闭合。关掉共用的代价是池子从
+                        // 「可复用」降成「一变量一号」，而这四个 callee-saved 号本来
+                        // 就只够给最热的四个指针——收益不在复用上。
+                        if !shared_slots {
+                            return false;
+                        }
+                        let iv = iv.as_ref().expect("shared_slots ⇒ 干涉表已算");
                         let ok = cv.iter().all(|cv_name| {
                             holders.iter().all(|h| {
                                 let hv = crate::ssa::liveness::versions_of_base(func, h);
@@ -702,10 +833,18 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             // §11.54 闭环后延伸池已默认开，仍然池满时把这个候选 spill 到 band ——
             // 这就是 5.1.e 的生产者本体。它仍进 bindings 表（带 Spill 家），
             // 让 to_loc_map / apply_bindings 能把家一路交付到 AST 声明上。
+            //
+            // analysis-only 通道不产 Spill 家：分配结果直接落到**原封不动的 AST**
+            // 声明上，而那条路径上没有人给溢出槽编号（`Spill(slot)` 的槽位是重建期的
+            // 帧布局算的）。让它们保持普通栈局部 —— 那本来就是它们今天的家。
             None => {
-                let slot = spill_slot_next;
-                spill_slot_next += 1;
-                plan.spilled.push((c.name.clone(), slot));
+                if shared_slots {
+                    let slot = spill_slot_next;
+                    spill_slot_next += 1;
+                    plan.spilled.push((c.name.clone(), slot));
+                } else {
+                    plan.rejected.push((c.name.clone(), "pool-full"));
+                }
             },
         }
     }
@@ -811,10 +950,19 @@ fn max_overlap(spans: Vec<(i32, i32)>) -> usize {
 ///   * 数组、结构体、联合体：它们本身就是内存对象；
 ///   * `_Atomic`：原子访问必须留在内存对象上。
 /// 收窄的代价是少绑几个变量，放宽的代价是静默错值 —— 这个方向上不能含糊。
-fn bindable_ty(t: &Type) -> bool {
+pub(crate) fn bindable_ty(t: &Type) -> bool {
     match t {
-        // 指针可以绑（就是一个 8 字节槽）；`Func` 类型与 `_Atomic` 不绑：前者是函数
-        // 设计算器语义的载体，后者的读写必须留在内存对象上。
+        // 指针**可以**绑（2026-10 第二轮订正）。第一轮把指针排除是对的：当时家通道存在
+        // 「写进寄存器、某条读路径仍读栈槽」的不一致，指针局部会稳定踩中（364 语料
+        // 上 ~10 个 OPT-DIFF/SEGV：c_vec_run / c_address_const / c_base_file /
+        // c_builtin_dbg / c_builtin_lowlevel / c_ld80_arith）。那四处读出点补齐后
+        // （语义层 `AddressBase::HomeLoad`、`emit_ident_base_addr` 的局部标量/指针、
+        // `&arr[i]` 的局部指针基址、`StorageInfo.home`），同一个 364 夹具集四档对拍
+        // 0 OPT-DIFF。排除指针的代价曾是解释器类程序最热的变量（Lua `luaV_execute`
+        // 的 base/pc/cl/k 全是指针）驻留不了寄存器。
+        // `Func` 类型与 `_Atomic` 同样不绑：前者是函数设计算器语义的载体，后者的
+        // 读写必须留在内存对象上。
+        Type::Ptr(_) => true,
         Type::Func(..) | Type::Atomic(_) => false,
         other => {
             let ok = matches!(
@@ -845,6 +993,15 @@ struct Scan {
     shadowed: HashSet<String>,
     /// 出现在内联汇编操作数里的根对象名
     asm_names: HashSet<String>,
+    /// 内联汇编**固定寄存器约束**钉住的 GP 号（`a/b/c/d/S/D` 与 `{eax}` 这类显式寄存器）。
+    ///
+    /// 这些号不能拿来当变量的家：后端在 asm 之后不会把被固定约束覆盖的家重新装载回来
+    /// （写回只把结果落到栈槽/绑定表，见 `writeback_asm_operand`），于是一条
+    /// `"=b"` 就把住在 %rbx 的循环变量毁掉且再也没人恢复。实测内核
+    /// `arch/x86/kernel/cpu/scattered.c`：`cpuid` 的 `"=b"` 毁掉 `cb` 的 %rbx 家，
+    /// 下一轮把 CPUID 厂商串 `0x68747541`("Auth") 当指针读，PVH 启动第一次 #PF。
+    /// 规则 3（操作数根名拒绑）覆盖不到它 —— `cb` 本身不是任何操作数。
+    asm_fixed_regs: HashSet<u8>,
     /// 函数体里有没有嵌套函数
     has_nested_fn: bool,
     /// 用户手写 `register asm` 占住的、属于本 pass 池子的号
@@ -959,10 +1116,19 @@ fn scan_stmt(s: &Stmt, sc: &mut Scan) {
         Stmt::Label { stmt: inner, .. } => scan_stmt(inner, sc),
         Stmt::GotoIndirect { expr, .. } => scan_expr(expr, sc),
         Stmt::AsmGoto {
-            outputs, inputs, ..
+            outputs,
+            output_constraints,
+            inputs,
+            input_constraints,
+            ..
         } => {
             for o in outputs.iter().chain(inputs.iter()) {
                 collect_asm_operand(o, &mut sc.asm_names);
+            }
+            for c in output_constraints.iter().chain(input_constraints.iter()) {
+                if let Some(reg) = asm_constraint_fixed_gp(c) {
+                    sc.asm_fixed_regs.insert(reg);
+                }
             }
         },
         Stmt::Invoke { call, .. } => scan_stmt(call, sc),
@@ -1044,13 +1210,83 @@ fn scan_expr(e: &Expr, sc: &mut Scan) {
         Expr::VaArg { ap, .. } => scan_expr(ap, sc),
         Expr::VaArgPack { .. } => {},
         Expr::AsmExpr {
-            outputs, inputs, ..
+            outputs,
+            output_constraints,
+            inputs,
+            input_constraints,
+            ..
         } => {
             for o in outputs.iter().chain(inputs.iter()) {
                 collect_asm_operand(o, &mut sc.asm_names);
             }
+            for c in output_constraints.iter().chain(input_constraints.iter()) {
+                if let Some(reg) = asm_constraint_fixed_gp(c) {
+                    sc.asm_fixed_regs.insert(reg);
+                }
+            }
         },
     }
+}
+
+/// 内联汇编约束里的**固定寄存器**号：GCC 约束字母 `a/b/c/d/S/D`，或 `{eax}` 这类
+/// 显式寄存器。None = 这条约束不钉死某个号。
+///
+/// 口径与后端规划器一致（`a→rax, b→rbx, c→rcx, d→rdx, S→rsi, D→rdi`；
+/// `r/R/g` 通用类与 `q/Q` 不钉号）。本函数只服务「变量的家不得落在固定约束号上」
+/// 这一个判据，不参与发号——所以这里不复制规划器的分配逻辑，只复制它的字母表。
+fn asm_constraint_fixed_gp(c: &str) -> Option<u8> {
+    if let (Some(s), Some(e)) = (c.find('{'), c.find('}')) {
+        if e > s + 1 {
+            return gp_reg_number(&c[s + 1..e]);
+        }
+    }
+    let core = c.trim_start_matches(['=', '+', '&', '%']);
+    if core.starts_with("@cc") || core.contains('{') {
+        return None;
+    }
+    let letters: Vec<char> = core.chars().filter(|ch| ch.is_ascii_alphabetic()).collect();
+    if letters.iter().any(|&ch| matches!(ch, 'r' | 'R' | 'g')) {
+        return None;
+    }
+    if letters.contains(&'a') {
+        Some(0)
+    } else if letters.contains(&'b') {
+        Some(3)
+    } else if letters.contains(&'c') {
+        Some(1)
+    } else if letters.contains(&'d') {
+        Some(2)
+    } else if letters.contains(&'S') {
+        Some(6)
+    } else if letters.contains(&'D') {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+/// 显式寄存器名（`{eax}`/`{cl}`/`{r12}`…）→ GP 号。段寄存器、`rip` 等返回 None。
+fn gp_reg_number(name: &str) -> Option<u8> {
+    let n = name.strip_prefix('%').unwrap_or(name);
+    Some(match n {
+        "rax" | "eax" | "ax" | "al" | "ah" => 0,
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => 1,
+        "rdx" | "edx" | "dx" | "dl" | "dh" => 2,
+        "rbx" | "ebx" | "bx" | "bl" | "bh" => 3,
+        "rsp" | "esp" | "sp" | "spl" => 4,
+        "rbp" | "ebp" | "bp" | "bpl" => 5,
+        "rsi" | "esi" | "si" | "sil" => 6,
+        "rdi" | "edi" | "di" | "dil" => 7,
+        _ => {
+            let rest = n.strip_prefix('r')?;
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            let v: u8 = digits.parse().ok()?;
+            if (8..=15).contains(&v) {
+                return Some(v);
+            }
+            return None;
+        },
+    })
 }
 
 /// 一个 asm 操作数表达式的根对象名（`x`、`x[i]`、`p->f`、`(*p).f` 都算 `x`/`p`）。
@@ -1080,7 +1316,12 @@ fn ident_root_name(e: &Expr) -> Option<String> {
 /// 双真源：`register_name` 是用户文本名的载体（本函数不写用户声明，只填自动分配的缺口），
 /// `home` 是分配结果；两者在 `the_ast_landing_comes_from_the_table` 里被要成一致。
 /// Phase 4.1c/d 会让后端改读 `home` 并拆掉 `register_name` 这条中间通道。
-fn apply_bindings(b: &mut Block, plan: &mut Plan, splits: &Splits) {
+fn apply_bindings(
+    b: &mut Block,
+    plan: &mut Plan,
+    splits: &Splits,
+    params: &mut [crate::ast::Param],
+) {
     // 表 → 「AST 局部名 → 家」。不可表示的家（非 GP 通道、池外号，以及分裂也没能
     // 消除的同基名冲突）走下面的拒因点名，不默默绑。
     //
@@ -1176,6 +1417,26 @@ fn apply_bindings(b: &mut Block, plan: &mut Plan, splits: &Splits) {
         }
     }
     walk(b, &map);
+    // 形参的家落在同一个 `map` 里，但它的载体不是 `VarDecl` 而是 `Param::home`。
+    //
+    // 只接 callee-saved 的 POOL 号，延伸池（r8/r9）剔掉：序言里形参是从 SysV 入站号
+    // `rdi,rsi,rdx,rcx,r8,r9` 搬出来的，若允许把某个形参的家定在 r8/r9，则「先把前一个
+    // 形参搬进 r8、后一个形参再从 r8 读」会拿着已被覆写的值。callee-saved 与入站号
+    // 不相交，所以下面 `functions.rs` 形参入库那一步无需考虑搬移顺序。
+    for p in params.iter_mut() {
+        let Some(nm) = p.name.as_ref() else { continue };
+        let Some((_rn, loc)) = map.get(nm.name.as_str()) else {
+            continue;
+        };
+        let Location::Reg(r) = loc else { continue };
+        if !POOL.iter().any(|(_, v)| *v == r.n) {
+            continue;
+        }
+        // 只写 `home`，不写 `register_name`：后者是「用户手写 register asm」的载体
+        // （`Param` 也没这个字段）。后端识别「这个号要序言保存」的真源是 `homes` 表，
+        // 而它在 `compile_func` 开头就从 `p.home` 播种（在 resync_pins 之前）。
+        p.home = Some(*loc);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1497,89 @@ fn each_occurrence(func: &Function, mut visit: impl FnMut(&SsaVar, i32, bool, bo
         }
         pos += 1;
     }
+}
+
+/// 被 volatile 读写碰到的基名集合。
+///
+/// 保守到「把那条指令所有操作数里出现的基名都算进去」：多排除一个名字只会少省一个家，
+/// 漏排除则是把可观察的访存次数偷改掉。今天只有形参当家这一条路用它；局部那一侧
+/// 已经有自己的 `plain_local` 判据，不在本改动里顺手改（那是行为变更，要单独量）。
+fn volatile_touched_names(func: &Function) -> HashSet<String> {
+    fn push_op(out: &mut HashSet<String>, op: &crate::ssa::ir::Operand) {
+        match op {
+            crate::ssa::ir::Operand::Var(v) => {
+                out.insert(v.base.clone());
+            },
+            crate::ssa::ir::Operand::Phi(vs) => {
+                for (v, _) in vs {
+                    out.insert(v.base.clone());
+                }
+            },
+            _ => {},
+        }
+    }
+    let mut out = HashSet::new();
+    for b in func.blocks.values() {
+        for ins in &b.insts {
+            match &ins.kind {
+                crate::ssa::ir::InstKind::Load { e, is_volatile, .. }
+                | crate::ssa::ir::InstKind::Store { e, is_volatile, .. } => {
+                    if *is_volatile {
+                        push_op(&mut out, e);
+                        if let crate::ssa::ir::InstKind::Store { src, .. } = &ins.kind {
+                            push_op(&mut out, src);
+                        }
+                    }
+                },
+                crate::ssa::ir::InstKind::IndexLoad {
+                    arr,
+                    idx,
+                    is_volatile,
+                    ..
+                } => {
+                    if *is_volatile {
+                        push_op(&mut out, arr);
+                        push_op(&mut out, idx);
+                    }
+                },
+                crate::ssa::ir::InstKind::IndexStore {
+                    arr,
+                    idx,
+                    src,
+                    is_volatile,
+                    ..
+                } => {
+                    if *is_volatile {
+                        push_op(&mut out, arr);
+                        push_op(&mut out, idx);
+                        push_op(&mut out, src);
+                    }
+                },
+                // 成员访问同样带 `is_volatile`（`struct { volatile int f; }` 的形参、
+                // 以及 `volatile` 聚合整体）。基名在 `obj` 上，保守连 `src` 一起排除。
+                crate::ssa::ir::InstKind::MemberLoad {
+                    obj, is_volatile, ..
+                } => {
+                    if *is_volatile {
+                        push_op(&mut out, obj);
+                    }
+                },
+                crate::ssa::ir::InstKind::MemberStore {
+                    obj,
+                    src,
+                    is_volatile,
+                    ..
+                } => {
+                    if *is_volatile {
+                        push_op(&mut out, obj);
+                        push_op(&mut out, src);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    out
 }
 
 /// 每个基名在 IR 里的 `[最早, 最晚]` 出现位置与定义/使用计数。
@@ -1363,6 +1707,8 @@ mod tests {
         Ctx {
             debug_info: false,
             taken_regs: HashSet::new(),
+            unstructured: false,
+            home_params: HashSet::new(),
         }
     }
 
@@ -1395,6 +1741,8 @@ mod tests {
         let gctx = Ctx {
             debug_info: true,
             taken_regs: HashSet::new(),
+            unstructured: false,
+            home_params: HashSet::new(),
         };
         let (_ssa, _orig, _body, plan) = run_pipeline(src, "s", 2, &gctx);
         assert!(
@@ -1543,6 +1891,9 @@ mod tests {
                 let ctx = Ctx {
                     debug_info: false,
                     taken_regs: HashSet::new(),
+                    // 上面已用 has_multi_exit_cycle 跳过非结构化的函数，这里只校结构化通道。
+                    unstructured: false,
+                    home_params: HashSet::new(),
                 };
                 let mut plan = plan_for(&ssa, f.body.as_ref().unwrap(), &ctx);
                 plan.loc = to_loc_map(&plan, &ssa);
@@ -2075,6 +2426,51 @@ mod tests {
         assert_eq!(gplan.rejected, nplan.rejected, "-g 与非 -g 的拒因表也必须逐项相等");
     }
 
+    /// 形参的家的**号码范围**：只允许 callee-saved 的 `POOL`，延伸池（r8/r9）必须拒。
+    ///
+    /// 为什么这条不是过度保守：序言里形参的值是从 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9`
+    /// 搬出来的。若把一个形参的家定在 r8，那么「先把前一个形参搬进 r8、后面的形参再从 r8
+    /// 读自己那份」会拿着已被覆写的值——而这种错只在参数个数 ≥5 的函数上出现，抖不出来。
+    /// callee-saved 与入站号集不相交，所以 `functions.rs` 的入库那一圈不依赖顺序。
+    #[test]
+    fn param_home_only_callee_saved() {
+        let src = "long s(long n, long m){long acc=0;for(long i=0;i<n;i++)acc+=n+m;return acc;}\n";
+        let (_ssa, orig, _rebuilt, mut plan) = run_pipeline(src, "s", 2, &ctx_default());
+        let mut body = orig.clone();
+        let mk = |base: &str, version: u32| crate::ssa::ir::SsaVar {
+            base: base.to_string(),
+            version,
+            ty: Type::Long,
+            span: crate::diagnostics::Span::point("t.c", 1, 1),
+        };
+        let gp = |n: u8| {
+            Location::Reg(crate::location::RegId {
+                bank: crate::location::RegBank::Gp,
+                n,
+            })
+        };
+        let mut m = LocMap::empty();
+        m.bind(&mk("n", 1), gp(3)); // rbx：POOL 内，应当交到 Param::home
+        m.bind(&mk("m", 1), gp(8)); // r8：延伸池，必须被拒
+        plan.loc = m;
+        let sp = crate::diagnostics::Span::point("t.c", 1, 1);
+        let param = |nm: &str| crate::ast::Param {
+            ty: Type::Long,
+            name: Some(crate::ast::Ident {
+                name: nm.to_string(),
+                span: sp.clone(),
+            }),
+            span: sp.clone(),
+            quals: crate::ast::QualifierFlags::NONE,
+            vla_dim: None,
+            home: None,
+        };
+        let mut params = vec![param("n"), param("m")];
+        apply_bindings(&mut body, &mut plan, &Splits::default(), params.as_mut_slice());
+        assert_eq!(params[0].home, Some(gp(3)), "POOL 内的号应当交给形参当载体");
+        assert_eq!(params[1].home, None, "r8 属于延伸池，不得当形参的家（与入站号相撞）");
+    }
+
     /// `DCC_OPT_SKIP=ssa_regalloc` 关掉的是调用点，这里验证 pass 自己也能整体退回：
     /// 不含可绑变量的函数必须一条都不报（防止把「没得绑」实现成「绑了但后端忽略」）。
     #[test]
@@ -2109,7 +2505,9 @@ mod tests {
             Location::Spill(2),
         );
         plan.loc = m;
-        apply_bindings(&mut body, &mut plan, &Splits::default());
+        // 本例只校局部：形参的家需要 AST 的 `Param` 做载体，这里没形参参与 ⇒ 空表。
+        // 「哪些号能当形参的家」由 `param_home_only_callee_saved` 那条用例把守。
+        apply_bindings(&mut body, &mut plan, &Splits::default(), &mut []);
 
         let mut found = 0;
         fn walk(b: &Block, found: &mut usize) {

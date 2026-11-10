@@ -301,6 +301,10 @@ pub(crate) enum X87Op {
     FstpMem { width: u8 },
     /// fild m32int / m64int. width: 4=m32int, 8=m64int (带 REX.W).
     FildMem { width: u8 },
+    /// fistp m32int / m64int. width: 4=m32int (DB /7), 8=m64int (DF /7 + REX.W).
+    /// 用于将 x87 st(0) 按当前舍入模式截断存入整数内存 (long double → 无符号 64 位
+    /// 精确转换时配合 fldcw 置截断模式使用).
+    FistpMem { width: u8 },
     /// P11 Bucket E: stmxcsr/ldmxcsr m32 — 0F AE /3 (store) or /2 (load).
     /// Encoding: 0F AE modrm(mod=00, reg=2|3, r/m=base) + SIB(disp8|disp32).
     MxcsrMem { store: bool },
@@ -343,6 +347,35 @@ pub(crate) enum CondCode {
     Np,
     O,
     No,
+}
+
+impl CondCode {
+    /// 条件码取反 —— 「不满足这个条件」对应的那一个。
+    ///
+    /// 分支发射点只关心一件事：比较成立时**继续往下走**，所以要跳的是反面条件。
+    /// 这张表是 `cmp_cc` 的补集那一半，条件码本身仍然只从 `cmp_cc` 来（那里是
+    /// setcc/jcc 助记符的唯一真源），这里绝不重复一份「运算 → 条件码」的映射。
+    /// 穷举匹配（不留 `_`）是故意的：新增条件码变体时必须在这里被迫表态。
+    pub(crate) fn inverse(self) -> CondCode {
+        match self {
+            CondCode::Eq => CondCode::Ne,
+            CondCode::Ne => CondCode::Eq,
+            CondCode::Lt => CondCode::Ge,
+            CondCode::Ge => CondCode::Lt,
+            CondCode::Le => CondCode::Gt,
+            CondCode::Gt => CondCode::Le,
+            CondCode::A => CondCode::Be,
+            CondCode::Be => CondCode::A,
+            CondCode::B => CondCode::Ae,
+            CondCode::Ae => CondCode::B,
+            CondCode::S => CondCode::Ns,
+            CondCode::Ns => CondCode::S,
+            CondCode::P => CondCode::Np,
+            CondCode::Np => CondCode::P,
+            CondCode::O => CondCode::No,
+            CondCode::No => CondCode::O,
+        }
+    }
 }
 
 /// 内存操作数 ({disp, base, index, seg}).
@@ -661,8 +694,14 @@ pub(crate) enum X86_64Opcode {
 
     /// P11 Bucket P11R: jmp r/m64 (FF /4). Used for indirect jumps through
     /// memory [base+disp] (reg form already covered by Jmp).
-    /// modrm_mod chosen by disp size (00/01/10); SIB emitted when base=rsp/r12.
-    JmpRmMem { base: u8, disp: i32 },
+    /// modrm_mod chosen by disp size (00/01/10); SIB emitted when base=rsp/r12
+    /// 或带了 `index`（阶段 6 批 4：跳表分派的一条 `jmp *tbl(,idx,8)`，基址常驻寄存器）。
+    /// `index` 的第二元是**真实乘数**（1/2/4/8），与 `MemOperand::index` 同口径。
+    JmpRmMem {
+        base: u8,
+        disp: i32,
+        index: Option<(u8, u8)>,
+    },
 
     /// P11 Bucket P11R: push m64 [rsp+disp8] (FF /6). Only base=rsp(4) SIB
     /// form is encoded here (used by complex.rs spill pushes).
@@ -676,6 +715,27 @@ pub(crate) enum X86_64Opcode {
         width: SimdWidth,
         xmm: u8,
     },
+}
+
+/// ModRM.mod 的选择里最容易踩空的一条 ISA 事实：**基址低 3 位是 101 时
+/// （`rbp`=5 与 `r13`=13），`mod=00` 不表示「[基址 + 0]」**。
+///
+/// * ModRM.rm=101 且无 SIB ⇒ `mod=00` 是 RIP 相对；
+/// * 带 SIB 时 SIB 的 base 字段 101 同样表示「无基址 + disp32」—— 这是最
+///   容易漏的一支：以为「有 SIB 就无所谓」，于是 `mov (%rbp,%rcx,8),%rax`
+///   被编成 `mod=00 + SIB` 且**一个位移字节都不发**，解码器接着把后面指令的
+///   字节吃掉当 disp32，整条指令流错位（实测：`-O2` 把跳转表基址常驻 `%rbp`
+///   后，SQLite 的 `goto *disptab[i]` 启动即 SIGSEGV）。
+/// * `rsp`/`r12`（低 3 位 100）只在**本条指令不发 SIB** 时才需要强制 mod=01
+///   （rm=100 + mod=00 的意思是「后面有 SIB」）。
+///
+/// 返 `true` ⇒ `disp=0` 也必须落 mod=01 + disp8=0（超出 i8 时 mod=10 + disp32，
+/// 由各调用点原有的分支给）。判据只留这一份：以前六个编码分支各写一遍，
+/// 写出 `base != 5`（漏 13）与 `base != 5 || need_sib`（漏「有 SIB 也一样」）
+/// 两种缺口。
+pub(crate) fn modrm_needs_disp(base: u8, sib_follows: bool) -> bool {
+    let f = base & 7;
+    f == 5 || (f == 4 && !sib_follows)
 }
 
 impl X86_64Opcode {
@@ -848,11 +908,11 @@ impl X86_64Opcode {
                         rex |= 0x01;
                     }
                     let need_rex = is_b64 || *dst_idx >= 8 || base >= 8;
-                    // disp 长度: base=rbp(5) mod=00 → rip-relative, 需 disp=0 时走 mod=01.
-                    // base=rsp(4) 必须 SIB (rm_field=4).
+                    // disp 长度: base=rbp(5)/r13(13) mod=00 → rip-relative, 需 disp=0 时走 mod=01.
+                    // base=rsp(4) 在本分支不产 SIB (rm=100 在 mod=00 是 SIB 标记) ⇒ 同样要 disp.
                     let disp = mem.disp;
                     let (modrm_mod, disp_bytes): (u8, &[u8]) =
-                        if disp == 0 && base != 5 && base != 4 {
+                        if disp == 0 && !modrm_needs_disp(base, false) {
                             (0, &[])
                         } else if let Ok(d) = i8::try_from(disp) {
                             (1, &[d as u8])
@@ -1449,16 +1509,15 @@ impl X86_64Opcode {
 
                 // ModRM / SIB / disp: 有 index 时必须发 SIB; 无 index 时仅 base=rsp(4)
                 // 必须发 SIB; 其余 base 走普通 ModRM.
-                // base=rbp(5) 在 mod=00 时是 rip-relative, 但当有 SIB 时 (rsp / index)
-                // mod=00 仍合法. base=rbp(5) 且无 SIB 时必须发 disp (mod=01/10).
+                // base 低 3 位是 101 (rbp/r13) 时 mod=00 不是「[基址+0]」——带 SIB
+                // 也一样（单一判据见 [`modrm_needs_disp`]）。
                 let disp = mem.disp;
                 let need_sib = index_reg.is_some() || (base & 7) == 4;
                 let modrm_mod: u8;
                 let disp_bytes: [u8; 4];
                 let disp_len: usize;
-                if disp == 0 && (base != 5 || need_sib) {
-                    // mod=00, 无 disp. base=rbp(5) 且无 SIB 时 mod=00 = rip-relative,
-                    // 必须走 disp.
+                if disp == 0 && !modrm_needs_disp(base, need_sib) {
+                    // mod=00, 无 disp.
                     modrm_mod = 0;
                     disp_len = 0;
                     disp_bytes = [0; 4];
@@ -1644,17 +1703,16 @@ impl X86_64Opcode {
                             || *dst_idx >= 8
                             || base >= 8
                             || index_reg.map_or(false, |ir| ir >= 8);
-                        // ModRM mod / disp 长度: base=rbp(5) 在 mod=00 时是 rip-relative,
-                        // 这里只接显式 disp, 因此 disp=0 且 base=5 时走 disp32 (mod=10) 以
-                        // 避免被解释成 [rip+disp32]. 但若有 SIB (index 或 rsp) 则 mod=00 合法.
+                        // ModRM mod / disp 长度: 基址低 3 位是 101 (rbp/r13) 时 mod=00 不是
+                        // 「[基址+0]」（带 SIB 也一样），必须落 disp；判据单一入口见
+                        // [`modrm_needs_disp`]。旧写法在这里额外开了一个
+                        // `disp==0 && base==5 → mod=10 disp32` 的分叉，与下面 i8 分支同义
+                        // 但多三个字节，且漏了 base=13。
                         let disp = mem.disp;
                         let need_sib = index_reg.is_some() || (base & 7) == 4;
                         let (modrm_mod, disp_len, disp_bytes): (u8, usize, [u8; 4]) =
-                            if disp == 0 && (base != 5 || need_sib) {
+                            if disp == 0 && !modrm_needs_disp(base, need_sib) {
                                 (0, 0, [0; 4])
-                            } else if disp == 0 && base == 5 {
-                                // rbp/r13 且无 SIB: 强制 disp32 (mod=10) 避免 rip-relative.
-                                (2, 4, [0; 4])
                             } else if let Ok(d) = i8::try_from(disp) {
                                 (1, 1, [d as u8, 0, 0, 0])
                             } else {
@@ -1863,7 +1921,8 @@ impl X86_64Opcode {
                     },
                     X87Op::FldMem { width }
                     | X87Op::FstpMem { width }
-                    | X87Op::FildMem { width } => {
+                    | X87Op::FildMem { width }
+                    | X87Op::FistpMem { width } => {
                         // mem 是 &Option<MemOperand>, 不能用 ? 运算符解引用.
                         #[allow(clippy::question_mark)]
                         let mem = match mem {
@@ -1893,6 +1952,8 @@ impl X86_64Opcode {
                             (X87Op::FstpMem { .. }, 10) => (0xDB, 7, false), // fstp m80fp
                             (X87Op::FildMem { .. }, 4) => (0xDB, 0, false), // fild m32int (DB /0)
                             (X87Op::FildMem { .. }, 8) => (0xDF, 5, true), // fild m64int (DF /5 + REX.W)
+                            (X87Op::FistpMem { .. }, 4) => (0xDB, 7, false), // fistp m32int (DB /7)
+                            (X87Op::FistpMem { .. }, 8) => (0xDF, 7, true), // fistp m64int (DF /7 + REX.W)
                             _ => return None,
                         };
                         // REX: base>=8 → REX.B; index>=8 → REX.X; rexw → REX.W.
@@ -1916,21 +1977,15 @@ impl X86_64Opcode {
                         }
                         out.push(escap);
                         // P11 Bucket H2: 按 disp 大小选 mod, 支持任意 base (含 r12).
-                        //   disp=0 且 base!=5(rbp) → mod=00; base=5 强制 disp8=0.
-                        //   i8 范围 → mod=01 + disp8.
-                        //   其余 → mod=10 + disp32.
-                        // rm=4 (rsp/r12) 必须插 SIB (SIB base=base&7=4=rsp or 4=r12).
-                        // rm=5 (rbp/r13) 在 mod=00 时是 rip-relative, 因此 disp=0 且 base=5
-                        //   时强制 mod=01 disp8=0.
-                        // P11 Bucket AE: 有 index 时必须发 SIB, modrm.rm=4 (SIB follow).
+                        //   disp=0 且基址低 3 位不是 101 → mod=00; 否则强制 disp.
+                        //   i8 范围 → mod=01 + disp8. 其余 → mod=10 + disp32.
+                        // rm=4 (rsp/r12) 必须插 SIB; rm=5 (rbp/r13) 在 mod=00 下无论
+                        //   有没有 SIB 都不是「[基址+0]」—— 单一判据见 [`modrm_needs_disp`]。
                         let rm = base & 7;
                         let need_sib = index_reg.is_some() || rm == 4;
                         let (modrm_mod, disp_bytes): (u8, Vec<u8>) =
-                            if disp == 0 && (rm != 5 || need_sib) {
+                            if disp == 0 && !modrm_needs_disp(base, need_sib) {
                                 (0u8, Vec::new())
-                            } else if disp == 0 && rm == 5 {
-                                // rbp/r13: mod=00 会被解码成 rip-relative, 故强制 mod=01 disp8=0.
-                                (1u8, vec![0u8])
                             } else if let Ok(d) = i8::try_from(disp) {
                                 (1u8, vec![d as u8])
                             } else {
@@ -1988,17 +2043,17 @@ impl X86_64Opcode {
                         }
                         out.push(escap);
                         // P11 Bucket H2: 按 disp 大小选 mod, 支持任意 base (含 r12).
+                        // rm=100 时下面会补一个 SIB(0x24)，所以只有 101 (rbp/r13) 要强制 disp。
                         let rm = base & 7;
                         let disp = mem.disp;
-                        let (modrm_mod, disp_bytes): (u8, Vec<u8>) = if disp == 0 && rm != 5 {
-                            (0u8, Vec::new())
-                        } else if disp == 0 && rm == 5 {
-                            (1u8, vec![0u8])
-                        } else if let Ok(d) = i8::try_from(disp) {
-                            (1u8, vec![d as u8])
-                        } else {
-                            (2u8, disp.to_le_bytes().to_vec())
-                        };
+                        let (modrm_mod, disp_bytes): (u8, Vec<u8>) =
+                            if disp == 0 && !modrm_needs_disp(base, rm == 4) {
+                                (0u8, Vec::new())
+                            } else if let Ok(d) = i8::try_from(disp) {
+                                (1u8, vec![d as u8])
+                            } else {
+                                (2u8, disp.to_le_bytes().to_vec())
+                            };
                         out.push((modrm_mod << 6) | (reg_field << 3) | rm);
                         if rm == 4 {
                             out.push(0x24);
@@ -2145,19 +2200,19 @@ impl X86_64Opcode {
                     }
                 };
                 let disp = mem.disp;
-                // ModRM mod / disp 长度. base=rbp(5) 在 mod=00 是 rip-relative,
-                // 但当有 SIB (rsp / index) 时 mod=00 仍合法. base=rbp(5) 且无 SIB
-                // 时必须走 mod=01 (disp8=0) 避免被解释成 rip.
+                // ModRM mod / disp 长度: 基址低 3 位是 101 (rbp/r13) 时 mod=00 不是
+                // 「[基址+0]」，带 SIB 也一样（单一判据见 [`modrm_needs_disp`]）。
                 // base=rsp(4) 必须 SIB; 当 disp=0 时 SIB(base=rsp,index=none) 配合
                 // mod=00 即编码为 `modrm=0x04|xmm<<3, sib=0x24` (G10 快照约定).
                 let need_sib = index_reg.is_some() || (base & 7) == 4;
-                let (modrm_mod, disp_bytes): (u8, &[u8]) = if disp == 0 && (base != 5 || need_sib) {
-                    (0, &[])
-                } else if let Ok(d) = i8::try_from(disp) {
-                    (1, &[d as u8])
-                } else {
-                    (2, &disp.to_le_bytes())
-                };
+                let (modrm_mod, disp_bytes): (u8, &[u8]) =
+                    if disp == 0 && !modrm_needs_disp(base, need_sib) {
+                        (0, &[])
+                    } else if let Ok(d) = i8::try_from(disp) {
+                        (1, &[d as u8])
+                    } else {
+                        (2, &disp.to_le_bytes())
+                    };
                 let rm_field = base & 7;
                 let mut out = Vec::with_capacity(16);
                 if pfx != 0 {
@@ -2543,23 +2598,46 @@ impl X86_64Opcode {
             // P11 Bucket P11R: jmp r/m64 (FF /4).
             // Used for indirect jump through memory [base+disp].
             // modrm_mod chosen by disp size; SIB emitted when base=rsp(4)/r12(12).
-            X86_64Opcode::JmpRmMem { base, disp } => {
+            X86_64Opcode::JmpRmMem { base, disp, index } => {
                 let rm_field = base & 7;
-                let need_sib = rm_field == 4;
-                // mod=00 if disp=0 and base!=rbp(5); base=rbp(5) at mod=00 is
-                // rip-relative, so force mod=01 disp8=0 to keep [rbp+disp].
-                let (modrm_mod, disp_bytes): (u8, Vec<u8>) = if *disp == 0 && rm_field != 5 {
-                    (0u8, Vec::new())
-                } else if *disp == 0 && rm_field == 5 {
-                    (1u8, vec![0u8])
-                } else if let Ok(d) = i8::try_from(*disp) {
-                    (1u8, vec![d as u8])
-                } else {
-                    (2u8, disp.to_le_bytes().to_vec())
-                };
+                // 有 index 就必须走 SIB；base=rsp(4)/r12(12) 的 rm 字段本来就是 100（SIB 标记）。
+                let need_sib = rm_field == 4 || index.is_some();
+                // SIB 的 index 字段 100 意思是「无 index」：%rsp 永远当不了变址寄存器。
+                // r12（100 + REX.X）是合法例外，所以只在「号是 rsp 且扩不到 r12」时拒。
+                if let Some((ireg, iscale)) = *index {
+                    if ireg & 7 == 4 && ireg < 8 {
+                        return None;
+                    }
+                    if !matches!(iscale, 1 | 2 | 4 | 8) {
+                        return None;
+                    }
+                }
+                // mod/disp 的判据单一入口见 [`modrm_needs_disp`]：`mod=00` 在基址低 3 位
+                // 是 101 (rbp/r13) 时不是「[基址+0]」，带 SIB 也一样，必须 mod=01 disp8=0。
+                let (modrm_mod, disp_bytes): (u8, Vec<u8>) =
+                    if *disp == 0 && !modrm_needs_disp(*base, need_sib) {
+                        (0u8, Vec::new())
+                    } else if let Ok(d) = i8::try_from(*disp) {
+                        (1u8, vec![d as u8])
+                    } else {
+                        (2u8, disp.to_le_bytes().to_vec())
+                    };
                 let mut out = Vec::with_capacity(8);
+                // REX: index>=8 要 REX.X(0x02)、base>=8 要 REX.B(0x01)，两者独立取位。
+                let mut rex = 0x40u8;
+                let mut has_rex = false;
+                if let Some((ireg, _)) = *index {
+                    if ireg >= 8 {
+                        rex |= 0x02;
+                        has_rex = true;
+                    }
+                }
                 if *base >= 8 {
-                    out.push(0x41); // REX.B
+                    rex |= 0x01;
+                    has_rex = true;
+                }
+                if has_rex {
+                    out.push(rex);
                 }
                 out.push(0xFF);
                 let modrm_rm = if need_sib { 4 } else { rm_field };
@@ -2567,7 +2645,19 @@ impl X86_64Opcode {
                 out.push((modrm_mod << 6) | (0b100 << 3) | modrm_rm);
                 if need_sib {
                     // SIB: scale=0, index=4(no index), base=rm_field.
-                    out.push(0x20 | rm_field);
+                    let (scale_log2, idx_field): (u8, u8) = match *index {
+                        Some((ireg, iscale)) => {
+                            let lg: u8 = match iscale {
+                                1 => 0,
+                                2 => 1,
+                                4 => 2,
+                                _ => 3, // 8
+                            };
+                            (lg, ireg & 7)
+                        },
+                        None => (0, 4),
+                    };
+                    out.push((scale_log2 << 6) | (idx_field << 3) | rm_field);
                 }
                 out.extend_from_slice(&disp_bytes);
                 Some(out)
@@ -3372,8 +3462,17 @@ impl X86_64Opcode {
                 }
             },
             X86_64Opcode::JmpRel32 => String::from("jmp\t<target>"),
-            X86_64Opcode::JmpRmMem { base, disp } => {
-                format!("jmp\t*{}", gas_mem_disp(*base, *disp as i64))
+            X86_64Opcode::JmpRmMem { base, disp, index } => match index {
+                Some((ireg, iscale)) => {
+                    let b = G64[(*base & 15) as usize];
+                    let i = G64[(*ireg & 15) as usize];
+                    if *disp == 0 {
+                        format!("jmp\t*({b},{i},{iscale})")
+                    } else {
+                        format!("jmp\t*{disp}({b},{i},{iscale})")
+                    }
+                },
+                None => format!("jmp\t*{}", gas_mem_disp(*base, *disp as i64)),
             },
             X86_64Opcode::PushMemDisp8 { base, disp } => {
                 format!("push\t{}", gas_mem_disp(*base, *disp as i64))
@@ -3610,7 +3709,31 @@ impl X86_64Opcode {
                     _ => "cvt",
                 };
                 let _ = gpr_64;
-                format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))
+                // reg 字段是 xmm, r/m 字段是 GPR: 打印时按各自宽度取寄存器名.
+                // 直接 fmt_operand 会把 GPR 侧按 B128 渲染成 %xmmN, 产出
+                // 不可汇编的 `cvtsi2sd %xmm0, %xmm0`.
+                let gw = if *gpr_64 {
+                    crate::codegen::shared::asm_operand::Width::B64
+                } else {
+                    crate::codegen::shared::asm_operand::Width::B32
+                };
+                match (dst, src) {
+                    (Operand::Reg(d, _), Operand::Reg(s, _)) if *to_xmm => {
+                        format!(
+                            "{m}\t{}, {}",
+                            fmt_reg(*s, gw),
+                            fmt_reg(*d, crate::codegen::shared::asm_operand::Width::B128)
+                        )
+                    },
+                    (Operand::Reg(d, _), Operand::Reg(s, _)) => {
+                        format!(
+                            "{m}\t{}, {}",
+                            fmt_reg(*s, crate::codegen::shared::asm_operand::Width::B128),
+                            fmt_reg(*d, gw)
+                        )
+                    },
+                    _ => format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst)),
+                }
             },
 
             // ---- ROUNDSS/ROUNDSD ----
@@ -3655,7 +3778,8 @@ impl X86_64Opcode {
                     },
                     X87Op::FldMem { width }
                     | X87Op::FstpMem { width }
-                    | X87Op::FildMem { width } => {
+                    | X87Op::FildMem { width }
+                    | X87Op::FistpMem { width } => {
                         let m = match width {
                             4 if matches!(op, X87Op::FldMem { .. }) => "flds",
                             8 if matches!(op, X87Op::FldMem { .. }) => "fldl",
@@ -3665,6 +3789,8 @@ impl X86_64Opcode {
                             10 if matches!(op, X87Op::FstpMem { .. }) => "fstpt",
                             4 if matches!(op, X87Op::FildMem { .. }) => "fildl",
                             8 if matches!(op, X87Op::FildMem { .. }) => "fildll",
+                            4 if matches!(op, X87Op::FistpMem { .. }) => "fistps",
+                            8 if matches!(op, X87Op::FistpMem { .. }) => "fistpl",
                             _ => "fld",
                         };
                         let mem_str = mem
@@ -3850,6 +3976,74 @@ mod tests {
 
     fn reg(r: u8, w: Width) -> Operand {
         Operand::Reg(r, w)
+    }
+
+    /// `CondCode::inverse()` 必须是对合（逆的逆回到自己）且不得把任何条件映到自身。
+    ///
+    /// 为什么单独锁：分支发射点的极性全靠它（「假则跳出」发的是逆条件）。写错一行
+    /// 不会编译失败，只会把一个常见形状编成反条件分支 —— 产物能跑、能链、结果错。
+    #[test]
+    fn condcode_inverse_is_a_fixed_point_free_involution() {
+        let all = [
+            CondCode::Eq,
+            CondCode::Ne,
+            CondCode::Lt,
+            CondCode::Ge,
+            CondCode::Gt,
+            CondCode::Le,
+            CondCode::A,
+            CondCode::Ae,
+            CondCode::B,
+            CondCode::Be,
+            CondCode::S,
+            CondCode::Ns,
+            CondCode::P,
+            CondCode::Np,
+            CondCode::O,
+            CondCode::No,
+        ];
+        for &c in &all {
+            assert_eq!(c.inverse().inverse(), c, "{c:?} 的逆的逆必须回到自己");
+            assert_ne!(c.inverse(), c, "{c:?} 的逆不得是自身");
+        }
+        // 无符号一侧的配对也得单独锁住：有符号/无符号写反是这一族错里最常见的一种
+        assert_eq!(CondCode::B.inverse(), CondCode::Ae);
+        assert_eq!(CondCode::A.inverse(), CondCode::Be);
+        assert_eq!(CondCode::Lt.inverse(), CondCode::Ge);
+        assert_eq!(CondCode::Le.inverse(), CondCode::Gt);
+    }
+
+    /// 条件直生分支的表对应：`cmp_cc` 给出的条件码 → `jump_kind_for_cc` 的跳转类别。
+    ///
+    /// 右边的期望值是按 x86 ISA 手册**手写**的一份独立表：两个实现（setcc 表与 jcc 表）
+    /// 一旦漂移（把无符号 `seta` 配成 `jl`），这条用例是唯一能在单测阶段抓住它的地方。
+    /// 同时要求「正条件与逆条件都有 jcc 形态」——这正是 Binop 臂放行判据的前提。
+    #[test]
+    fn jumpkind_inverse_table_matches_render_one_mnemonics() {
+        use crate::ast::BinOp;
+        use crate::codegen::x86_64::Codegen;
+        use crate::codegen::x86_64::JumpKind;
+        let expect = [
+            (BinOp::Lt, true, JumpKind::Jl),
+            (BinOp::Lt, false, JumpKind::Jb),
+            (BinOp::Le, true, JumpKind::Jle),
+            (BinOp::Le, false, JumpKind::Jbe),
+            (BinOp::Gt, true, JumpKind::Jg),
+            (BinOp::Gt, false, JumpKind::Ja),
+            (BinOp::Ge, true, JumpKind::Jge),
+            (BinOp::Ge, false, JumpKind::Jae),
+            (BinOp::EqEq, true, JumpKind::Je),
+            (BinOp::EqEq, false, JumpKind::Je),
+            (BinOp::Ne, true, JumpKind::Jne),
+            (BinOp::Ne, false, JumpKind::Jne),
+        ];
+        for (op, signed, want) in expect {
+            let cc = Codegen::cmp_cc(op, signed).1;
+            let got = Codegen::jump_kind_for_cc(cc);
+            assert_eq!(got, Some(want), "{op:?} signed={signed} 的直生跳转类别不对");
+            let inv = Codegen::jump_kind_for_cc(cc.inverse());
+            assert!(inv.is_some(), "{op:?} signed={signed} 的逆条件没有 jcc 形态");
+        }
     }
 
     #[test]

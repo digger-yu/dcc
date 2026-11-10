@@ -13,6 +13,20 @@
 use crate::codegen::shared::asm_operand::{InsnRec, Operand};
 use crate::codegen::x86_64::opcode::X86_64Opcode;
 
+/// 体量档旋钮（方案 §3 S3c / §11）：非负 imm32 是否可以走 5 字节零扩展短形。
+///
+/// 放在 `insn.rs` 而不是发射器里：两个发射点（`Codegen::mov_imm` 与构造子批）都要问同
+/// 一个答案，写两份就会有一份漏掉旋钮。与同族闸门同一纪律：`OnceLock` 只读一次 env，
+/// 因此中途改环境不会改变已在跑的编译器的产物（可复现性判据 5454 组合依赖这一条）。
+pub(crate) fn imm32_short_mov_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("DCC_IMM32_SHORT_MOV")
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// P12-A: explicit expect on `emit_insn() -> bool`.
 ///
 /// `emit_insn` returns `false` when `encode()` returns `None` (an uncovered
@@ -34,7 +48,11 @@ impl BoolExpect for bool {
 }
 
 #[derive(Clone, Debug)]
-pub struct Insn {
+// `pub(crate)` 而非 `pub`：本模块（`mod insn;`）自己就是私有的，`Insn` 从来不会出现在
+// crate 外可见的 API 上；但它的字段与构造子会吃 `opcode` 里那些 `pub(crate)` 枚举，
+// 声明成 `pub` 就构成「公开项的类型更私有」（private_interfaces，实测 22 条）。
+// 降到 crate 内可见既消掉警告，也不反过来把后端内部类型暴露成公共 API。
+pub(crate) struct Insn {
     pub op: X86_64Opcode,
     pub ops: [Operand; 4],
     /// 兼容字段: 迁移期内 Raw 变体的字节序.
@@ -804,13 +822,16 @@ impl Insn {
         let rm_field = base & 7;
         // SIB: base 物理号 = 4 (rsp) 时必须发 SIB; 其余 base 走普通 ModRM.
         let need_sib = rm_field == 4;
-        // mod=00/01/10 选择: base=rbp(5) 且无 SIB 时 mod=00 = rip-relative,
-        // 必须走 disp. 其余 disp=0 可走 mod=00.
+        // mod=00/01/10 的判据单一入口见
+        // [`crate::codegen::x86_64::opcode::modrm_needs_disp`]。旧写法是
+        // `disp == 0 && rm_field != 5 || need_sib`：`&&` 比 `||` 紧，所以
+        // base=rsp/r12 时**无论 disp 是否为 0** 都走 mod=00 且不发位移，
+        // 非零 disp 被整个丢掉（写到 [%rsp] 而不是 [%rsp+disp]）。
         let modrm_mod: u8;
         let disp_bytes: [u8; 4];
         let disp_len: usize;
-        if disp == 0 && rm_field != 5 || need_sib {
-            // mod=00, 无 disp. base=rbp(5) 有 SIB 时 mod=00 仍合法.
+        if disp == 0 && !crate::codegen::x86_64::opcode::modrm_needs_disp(base, need_sib) {
+            // mod=00, 无 disp.
             modrm_mod = 0;
             disp_len = 0;
             disp_bytes = [0; 4];
@@ -1022,7 +1043,30 @@ impl Insn {
     /// P11 Bucket P11R: jmp r/m64 mem form (FF /4 [base+disp]).
     /// jmp [rdi] = FF 27. modrm_mod auto-selected by disp size.
     pub fn jmp_rm_mem(base: u8, disp: i32) -> Self {
-        Insn::new(X86_64Opcode::JmpRmMem { base, disp }, &[])
+        Insn::new(
+            X86_64Opcode::JmpRmMem {
+                base,
+                disp,
+                index: None,
+            },
+            &[],
+        )
+    }
+
+    /// FF /4 `[base + index*scale]`：跳表分派的那一条 `jmp *tbl(,idx,8)`。
+    ///
+    /// 存在理由（阶段 6 批 4）：computed goto 原本发三条 `lea 表基址` + `mov (基,变,8)` +
+    /// `jmp *rax`，而基址在一个函数里是不变量。基址常驻一个寄存器后，三条塌成这一条。
+    /// `scale` 传**真实乘数**（1/2/4/8），与 `mov_rm_mem_sib` 同口径。
+    pub fn jmp_rm_mem_sib(base: u8, index: u8, scale: u8) -> Self {
+        Insn::new(
+            X86_64Opcode::JmpRmMem {
+                base,
+                disp: 0,
+                index: Some((index, scale)),
+            },
+            &[],
+        )
     }
 
     /// P11 Bucket P11R: ud2 (0F 0B).
@@ -1155,6 +1199,9 @@ impl Insn {
     /// immediate). Used for small immediates (rep counters, small ints)
     /// where the imm64 form would waste bytes. Self-absorbs REX.B for
     /// reg_idx >= 8.
+    ///
+    /// 这一条是**形状契约**：恒发 7 字节 `REX.W C7 /0 id`。「按立即数选最窄编码」在
+    /// [`Insn::mov_reg_imm_compact`]，新代码要的是那一条。
     pub fn mov_reg_imm32_b64(reg_idx: u8, imm: i32) -> Self {
         let mut rex: u8 = 0x48;
         if reg_idx >= 8 {
@@ -1172,6 +1219,38 @@ impl Insn {
         let mut insn = Self::raw_bytes(&out);
         insn.gas_text = Some(gas);
         insn
+    }
+
+    /// 体量档（方案 §3 S3c / §11）：写「dst = (i64)imm32」这件事的**最窄**编码。
+    ///
+    /// * `imm >= 0` ⇒ `B8+r id`（5 字节；r8-r15 加 REX.B = 6 字节）。32 位写自动把高 32 位
+    ///   清零，而非负 imm32 的零扩展与符号扩展**同值** —— 两者同值就是这一条规则的全部
+    ///   成立条件，所以判据只有一句 `imm >= 0`。
+    /// * `imm < 0` ⇒ 退回 [`Insn::mov_reg_imm32_b64`] 的 7 字节符号扩展形：那里换成 32 位形
+    ///   会把高 32 位写成零，是**改值**不是改体量。
+    ///
+    /// 为什么只能有一处这样的判据：发射器（`Codegen::mov_imm`）与这批手写构造子共用
+    /// 同一个条件，写两份就会有一份漏掉旋钮或与读侧对不上 —— 本仓已有两次「解码器与
+    /// 构造子形状不一致」的记录。读侧配套有两处，改动本条时必须同时在场：
+    /// `Codegen::classify_peep`（否则死写回删对新形变瞎）与 `blockopt::raw_writes` 的
+    /// `B8+r` 臂（否则 `sext32` 拿不到，紧随其后的 `movsxd dst,dst` 从可削变成必发）。
+    ///
+    /// 旋钮 `DCC_IMM32_SHORT_MOV=0` 退回一律 7 字节，只为量尺（两臂值等价由集成用例钉）。
+    pub fn mov_reg_imm_compact(reg_idx: u8, imm: i32) -> Self {
+        if imm >= 0 && imm32_short_mov_on() {
+            let mut out: Vec<u8> = Vec::with_capacity(6);
+            if reg_idx >= 8 {
+                out.push(0x41);
+            }
+            out.push(0xB8 + (reg_idx & 7));
+            out.extend_from_slice(&imm.to_le_bytes());
+            use crate::codegen::x86_64::emit::gas::REG32;
+            let gas = format!("mov ${}, {}", imm, REG32[(reg_idx & 15) as usize]);
+            let mut insn = Self::raw_bytes(&out);
+            insn.gas_text = Some(gas);
+            return insn;
+        }
+        Self::mov_reg_imm32_b64(reg_idx, imm)
     }
 
     /// P11 Bucket Z: B64 `add/and/or/sub/xor/cmp rax, imm32` accumulator-only
@@ -1955,6 +2034,19 @@ mod tests {
         assert_eq!(Insn::nop().encode_bytes(), Some(vec![0x90]));
     }
 
+    /// 32 位自反搬运（`mov dst32, dst32`，即「把值零扩展回 64 位」那一步）在
+    /// dst ≥ 8 时也必须能编码。同宽 `signed ↔ unsigned` cast 的归一发的就是它：
+    /// 编码器一返回 None 那次零扩展就静默消失（实测 `(unsigned)gv` 参与 64 位运算
+    /// 时得错值，而同一表达式落点在 `%rax` 时是对的 —— 差别只有号）。
+    #[test]
+    fn mov_rm_reg_b32_self_move_encodes_for_high_regs() {
+        use crate::codegen::shared::asm_operand::Width;
+        for r in [0u8, 1, 3, 7, 8, 9, 12, 15] {
+            let b = Insn::mov_rm_reg(Width::B32, r, r).encode_bytes();
+            assert!(b.is_some(), "mov r{r}32, r{r}32 编码返回 None（零扩展会静默丢失）");
+        }
+    }
+
     #[test]
     fn raw_bytes_empty() {
         assert_eq!(Insn::raw_bytes(&[]).encode_bytes(), Some(Vec::new()));
@@ -2415,6 +2507,113 @@ mod tests {
         assert_eq!(
             Insn::jmp_rm_mem(0, 0x1000).encode_bytes(),
             Some(vec![0xFF, 0xA0, 0x00, 0x10, 0x00, 0x00]),
+        );
+    }
+
+    /// 批 4：带变址的间接跳转。字节全部按 `as` 的实际输出对拍
+    /// （`.work_tmp` 里那份 intel 语法源 → `FF 64 CD 00` 等四条）。
+    #[test]
+    fn jmp_rm_mem_sib_matches_as() {
+        // jmp *0x0(%rbp,%rcx,8): FF 64 CD 00 —— base=rbp(5) 在 mod=00 下是 rip-relative，
+        // 所以强制 mod=01 + disp8=0，这是 4 字节而不是 3 字节。
+        assert_eq!(
+            Insn::jmp_rm_mem_sib(5, 1, 8).encode_bytes(),
+            Some(vec![0xFF, 0x64, 0xCD, 0x00]),
+        );
+        // jmp *0x0(%rbp,%r12,8): 42 FF 64 E5 00 —— index>=8 只动 REX.X。
+        assert_eq!(
+            Insn::jmp_rm_mem_sib(5, 12, 8).encode_bytes(),
+            Some(vec![0x42, 0xFF, 0x64, 0xE5, 0x00]),
+        );
+        // jmp *(%r12,%rax,8): 41 FF 24 C4 —— base=100(SIB) + REX.B，mod=00 无 disp。
+        assert_eq!(
+            Insn::jmp_rm_mem_sib(12, 0, 8).encode_bytes(),
+            Some(vec![0x41, 0xFF, 0x24, 0xC4]),
+        );
+        // scale=4 与 scale=8 只差 SIB 的高两位。
+        assert_eq!(
+            Insn::jmp_rm_mem_sib(5, 0, 4).encode_bytes(),
+            Some(vec![0xFF, 0x64, 0x85, 0x00]),
+        );
+        // %rsp 当不了变址寄存器；非 1/2/4/8 的乘数编不出来。两条都是拒（返 None），
+        // 不得退化成「换个形态发出」——那会跳向错误的地址。
+        assert_eq!(Insn::jmp_rm_mem_sib(5, 4, 8).encode_bytes(), None);
+        assert_eq!(Insn::jmp_rm_mem_sib(5, 1, 3).encode_bytes(), None);
+    }
+
+    /// `mod=00` 下「基址低 3 位 = 101」（rbp=5 与 r13=13）不是 `[基址+0]`：无 SIB 时是
+    /// RIP 相对，带 SIB 时 SIB 的 base 字段 101 是「无基址 + disp32」。两条 mov 一侧的
+    /// 构造子以前只修了前一半（`base != 5 || need_sib`），于是
+    /// `mov (%rbp,%rcx,8),%rax` 被编成 `48 8B 04 CD` 且**不发任何位移**，解码器把
+    /// 后一条指令的字节吃掉当 disp32（整条指令流错位；-O2 跳转表基址常驻 %rbp
+    /// 后 SQLite `goto *disptab[i]` 启动即 SIGSEGV 的根因）。
+    #[test]
+    fn mov_rm_mem_sib_rbp_needs_disp8() {
+        use crate::codegen::shared::asm_operand::Width::*;
+        // mov 0x0(%rbp,%rcx,8),%rax: 48 8B 44 CD 00 （mod=01 + disp8=0）
+        assert_eq!(
+            Insn::mov_rm_mem_sib(true, B64, 0, 5, 1, 8).encode_bytes(),
+            Some(vec![0x48, 0x8B, 0x44, 0xCD, 0x00]),
+        );
+        // mov %rax,0x0(%rbp,%rcx,8): 48 89 44 CD 00 （存侧同一条规则）
+        assert_eq!(
+            Insn::mov_rm_mem_sib(false, B64, 0, 5, 1, 8).encode_bytes(),
+            Some(vec![0x48, 0x89, 0x44, 0xCD, 0x00]),
+        );
+        // r13 与 rbp 同占基址字段 101：只多一个 REX.B，mod 也必须抬到 01。
+        assert_eq!(
+            Insn::mov_rm_mem_sib(true, B64, 0, 13, 1, 8).encode_bytes(),
+            Some(vec![0x49, 0x8B, 0x44, 0xCD, 0x00]),
+        );
+        // rsp/r12（基址字段 100）配 SIB 时 mod=00 就是「[基址+0]」，不得多一个字节。
+        assert_eq!(
+            Insn::mov_rm_mem_sib(true, B64, 0, 4, 1, 8).encode_bytes(),
+            Some(vec![0x48, 0x8B, 0x04, 0xCC]),
+        );
+        assert_eq!(
+            Insn::mov_rm_mem_sib(true, B64, 0, 12, 0, 8).encode_bytes(),
+            Some(vec![0x49, 0x8B, 0x04, 0xC4]),
+        );
+        // MovExt（movzx/movsx/movsxd 一族）也是同一张表：旧写法在这里额外开了
+        // `disp==0 && base==5 → mod=10 disp32` 的分叉（同义但多三字节）且漏了 r13。
+        // movsxd rax, int [0x0(%rbp,%rcx,8)]: 48 63 44 CD 00
+        assert_eq!(
+            Insn::mov_ext_mem_sib(true, B32, B64, 0, 5, 1, 8).encode_bytes(),
+            Some(vec![0x48, 0x63, 0x44, 0xCD, 0x00]),
+        );
+        // movzx rax, byte [0x0(%rbp,%rcx,8)]: 48 0F B6 44 CD 00
+        assert_eq!(
+            Insn::mov_ext_mem_sib(false, B8, B64, 0, 5, 1, 8).encode_bytes(),
+            Some(vec![0x48, 0x0F, 0xB6, 0x44, 0xCD, 0x00]),
+        );
+    }
+
+    /// `store_imm_mem` 的旧条件是 `disp == 0 && rm_field != 5 || need_sib`：`&&` 比 `||`
+    /// 紧，所 base=rsp/r12 时不论 disp 是多少都走 mod=00 且不发位移 —— 非零 disp
+    /// 被整个丢掉，写到 `[%rsp]` 而不是 `[%rsp+disp]`。
+    #[test]
+    fn store_imm_mem_keeps_nonzero_disp_with_sib() {
+        use crate::codegen::shared::asm_operand::Width::*;
+        // movq $5,0x8(%rsp): 48 C7 44 24 08 05 00 00 00
+        assert_eq!(
+            Insn::store_imm_mem(B64, 4, 8, 5).encode_bytes(),
+            Some(vec![0x48, 0xC7, 0x44, 0x24, 0x08, 0x05, 0x00, 0x00, 0x00]),
+        );
+        // movq $5,(%rsp): 48 C7 04 24 ... —— SIB 且 disp=0，mod=00 才是正确形态。
+        assert_eq!(
+            Insn::store_imm_mem(B64, 4, 0, 5).encode_bytes(),
+            Some(vec![0x48, 0xC7, 0x04, 0x24, 0x05, 0x00, 0x00, 0x00]),
+        );
+        // movq $5,0x0(%rbp): 48 C7 45 00 ...（无 SIB，基址 101 强制 mod=01）
+        assert_eq!(
+            Insn::store_imm_mem(B64, 5, 0, 5).encode_bytes(),
+            Some(vec![0x48, 0xC7, 0x45, 0x00, 0x05, 0x00, 0x00, 0x00]),
+        );
+        // movq $5,0x0(%r13): 49 C7 45 00 ... —— 旧写法看的是 `base != 5`，漏了 r13，
+        // 会编成 mod=00 rm=101 的 RIP 相对形态。
+        assert_eq!(
+            Insn::store_imm_mem(B64, 13, 0, 5).encode_bytes(),
+            Some(vec![0x49, 0xC7, 0x45, 0x00, 0x05, 0x00, 0x00, 0x00]),
         );
     }
 

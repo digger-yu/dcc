@@ -19,7 +19,6 @@ impl Codegen {
             }
         }
     }
-
     /// 注册单个 static local 到 data/bss 段.
     /// 返回 true 表示需要运行时初始化.
     /// 递归检测初始化表达式是否含 `&&label` (label address)。
@@ -138,26 +137,40 @@ impl Codegen {
         if info.is_thread_local {
             return self.register_static_tls(info);
         }
-        // 含 `&&label` 的初始化式不能走编译期静态初始化: label 地址在函数体发射前
-        // 未知; 强制走运行时初始化路径, 由函数体发射 label 后再写回 static 槽。
+        // 含 `&&label` 的初始化式：**属主函数不是嵌套函数**时走编译期静态初始化
+        // （data 节 + `pending_data_textlabel_rels`），否则旧行为（运行时初始化）。
+        //
+        // 为什么值得分这条岔路：computed-goto 解释器（Lua `luaV_execute` 的
+        // `disptab`）此前只能运行时初始化 —— 函数**每次被调用**都把整张表重填一遍
+        // （60 个 opcode = ~120 条 `lea+mov`）。fib(32) 约 7M 次调用 ≈ 8.4 亿条
+        // 指令，实测占 dcc/gcc 性能差距的约四分之一。数据节 + 链接期重定位是 GCC
+        // 的做法（`.data.rel.ro`），零运行时代价。
+        //
+        // 嵌套函数属主一律退回旧路：它的初始化式可能引用**父函数**的标签，而预注册期
+        // 没有 `local_labels` 事实，算不准命名空间（算错就是指向别的函数的跳转表）。
+        // TLS 那一圈在上一行已经整条分走，下面这一圈只处理非 TLS 的 static local。
         let has_label_ref = info
             .init
             .as_ref()
             .map_or(false, |e| Self::init_contains_label_addr(e));
-        // 检查初始化式是否可在编译时求值
-        let can_static_init = if initialized && !has_label_ref {
-            match info.init.as_ref().unwrap() {
-                Expr::String { .. } => true,
-                Expr::InitList { .. } => true, // 尝试, 可能失败
-                _ => {
-                    let is_float = matches!(info.ty, Type::Float | Type::Double | Type::LongDouble);
-                    global_init_bytes(info.init.as_ref().unwrap(), sz, is_float, &info.ty).is_some()
-                },
+        let label_owner_ok = has_label_ref
+            && !self.nested_func_parent.contains_key(&info.owner_func)
+            && !info.owner_func.is_empty();
+        let use_data = if label_owner_ok {
+            true // 由下面的初始化发射成败决定（失败则回退 BSS + 运行时初始化）
+        } else if initialized && !has_label_ref {
+            let init = info.init.as_ref().unwrap();
+            if Self::static_brace_list(init).is_some() {
+                true // 尝试, 可能失败
+            } else if matches!(init, Expr::String { .. }) {
+                true
+            } else {
+                let is_float = info.ty.is_real_float();
+                global_init_bytes(init, sz, is_float, &info.ty).is_some()
             }
         } else {
-            false // 无初始化式, 或含 &&label → 不进静态初始化
+            false // 无初始化式, 或含 &&label 但不能静态化 → 不进静态初始化
         };
-        let use_data = can_static_init && initialized;
         if use_data {
             self.data_align = self.data_align.max(align as u64);
         } else {
@@ -173,6 +186,16 @@ impl Codegen {
             self.bss_size = self.bss_size.div_ceil(align as u64) * align as u64;
             self.bss_size
         };
+        // 标签命名空间 + 静态局部跨引用解析：预注册期没有"当前函数"，
+        // 但 static local 的初始化式可能引用同函数的其它静态局部
+        // (如 `static struct B f3 = { b, ... };` 引用 `static char b[..]`)。
+        // 属主函数名必须可见：`c_label_to_asm` 在 `current_func_name` 为空时读它，
+        // `eval_const_expr` 也用它把引用的源名解析到 mangled 名
+        // `.Lsl<N>.<func>.<name>` —— 否则引用裸名会在链接期 undefined。
+        // 注意：只要当前在处理某 static local 的初始化，就设 owner，不限于含
+        // &&label 的情况 (label_owner_ok 仅为 &&label 的编译期静态化判断服务)。
+        let prev_owner = self.static_local_label_owner.take();
+        self.static_local_label_owner = Some(info.owner_func.clone());
         // 尝试写入初始值
         let has_init = if use_data {
             if let Some(init) = &info.init {
@@ -213,25 +236,62 @@ impl Codegen {
                         }
                         true
                     },
-                    Expr::InitList { inits, .. } => {
-                        let base = self.data_section.len() as u64;
-                        if let Some(init_data) =
-                            self.gen_global_init_list(&info.ty, inits, Some((base, SlotSec::Data)), false)
-                        {
-                            self.data_section.extend_from_slice(&init_data);
-                            for _ in init_data.len()..sz {
+                    // 花括号列表的三种写法 (`= {…}` / `= (T){…}` / 包裹它的聚合
+                    // 类型转换) 与文件作用域全局共用同一份字节生成; 写法判据
+                    // 单点在 [`Codegen::static_brace_list`], 本处与
+                    // `eval_global_init` 都只问它, 不各自重写形态匹配。
+                    e if Self::static_brace_list(e).is_some() => {
+                        // 指针目标 + 聚合型字面量是退化取地址（C11 6.3.2.1p3，
+                        // 判据见 `ptr_decay_literal`）：物化匿名对象 + 发重定位，
+                        // 不能把内容当嵌套列表铺进指针槽。
+                        if Self::ptr_decay_literal(&info.ty, e) {
+                            let base = self.data_section.len() as u64;
+                            let bytes = self.eval_const_expr(
+                                e,
+                                Some((base, SlotSec::Data)),
+                                sz,
+                                &info.ty,
+                                false,
+                            );
+                            self.data_section.extend_from_slice(&bytes);
+                            for _ in bytes.len()..sz {
                                 self.data_section.push(0);
                             }
                             true
                         } else {
-                            false
+                            let inits = Self::static_brace_list(e).expect("guard 已证明");
+                            let base = self.data_section.len() as u64;
+                            if let Some(init_data) = self.gen_global_init_list(
+                                &info.ty,
+                                inits,
+                                Some((base, SlotSec::Data)),
+                                false,
+                            ) {
+                                self.data_section.extend_from_slice(&init_data);
+                                for _ in init_data.len()..sz {
+                                    self.data_section.push(0);
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         }
                     },
                     _ => {
-                        let is_float =
-                            matches!(info.ty, Type::Float | Type::Double | Type::LongDouble);
+                        let is_float = info.ty.is_real_float();
                         if let Some(bytes) = global_init_bytes(init, sz, is_float, &info.ty) {
                             self.data_section.extend_from_slice(&bytes);
+                            true
+                        } else if let Expr::LabelAddr { .. } = init {
+                            // 标量 `static void *p = &&lab;`：走 eval_const_expr 的
+                            // LabelAddr 分支（登记 pending_data_textlabel_rels）。
+                            let base = self.data_section.len() as u64;
+                            let bytes =
+                                self.eval_const_expr(init, Some((base, SlotSec::Data)), sz, &info.ty, false);
+                            self.data_section.extend_from_slice(&bytes);
+                            for _ in bytes.len()..sz {
+                                self.data_section.push(0);
+                            }
                             true
                         } else {
                             false
@@ -244,6 +304,7 @@ impl Codegen {
         } else {
             false
         };
+        self.static_local_label_owner = prev_owner;
         if !has_init {
             if use_data {
                 self.data_section.resize(self.data_section.len() + sz, 0);

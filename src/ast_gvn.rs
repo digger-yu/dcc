@@ -25,6 +25,25 @@ pub fn run(module: &mut Module, level: u8) {
 }
 
 fn gvn_program(prog: &mut Program, fenv_access: bool) {
+    // 文件作用域 volatile 对象：读它们的表达式不得被 CSE/拷贝传播掉。
+    // 先按不可变借用收一遍，再进下面的可变借用循环（否则撞 borrowck）。
+    let volatile_globals: HashSet<String> = prog
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Var(v) if v.quals.is_volatile() => Some(v.name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    // 文件作用域对象的声明类型（判断赋值是否带隐式转换要用）。
+    let global_types: HashMap<String, Type> = prog
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Var(v) => Some((v.name.name.clone(), v.ty.clone())),
+            _ => None,
+        })
+        .collect();
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
             // Skip GVN for functions with static locals: coalesce_block
@@ -36,7 +55,7 @@ fn gvn_program(prog: &mut Program, fenv_access: bool) {
             }
             // 函数级名字事实先算一次再下传: 「这个名字后来有没有被改」只看当前块判不出。
             // 必须在 `&mut f.body` 之前算 —— 两者同时借同一对象会撞borrowck。
-            let scope = FnScope::of(f);
+            let scope = FnScope::of(f, &volatile_globals, global_types.clone());
             if let Some(body) = &mut f.body {
                 gvn_block(body, fenv_access, &scope);
             }
@@ -258,20 +277,39 @@ struct FnScope {
     /// `__seg_gs` 连同 `%gs:` 前缀一起消失（实测 -O2 发成普通地址读写）。
     /// 差别的不是“少一次优化”：那是发往错误内存的一次读写。
     types: HashMap<String, Type>,
+    /// 本函数可见的 **volatile 对象名**（文件作用域 + 参数 + 局部）。
+    ///
+    /// 读这些名字的表达式不得参与 GVN/CSE 与拷贝传播：volatile 语义要求每次读
+    /// 都真的访存。注意不能用 `type_has_volatile(&e.ty())` 判断 —— C 的左值转换
+    /// 会剥掉顶层限定符，`volatile long long s64;` 的读取表达式 `s64` 其 `ty()`
+    /// 就是无修饰的 `LongLong`（volatile 存在 `VarDecl.quals` 里），那个判据恒假。
+    volatile: HashSet<String>,
+    /// 文件作用域对象的声明类型。赋值目标的声明类型可能不在这函数的
+    /// `types` 里（那是参数 + 局部），但判断「赋值是否带隐式转换」需要它。
+    global_types: HashMap<String, Type>,
 }
 
 impl FnScope {
-    fn of(f: &crate::ast::FuncDecl) -> Self {
+    fn of(
+        f: &crate::ast::FuncDecl,
+        volatile_globals: &HashSet<String>,
+        global_types: HashMap<String, Type>,
+    ) -> Self {
         let mut s = FnScope {
             locals: HashSet::new(),
             escaped: HashSet::new(),
             assigned: HashSet::new(),
             types: HashMap::new(),
+            volatile: volatile_globals.clone(),
+            global_types,
         };
         for p in &f.params {
             if let Some(n) = &p.name {
                 s.locals.insert(n.name.clone());
                 s.types.insert(n.name.clone(), p.ty.clone());
+                if p.quals.is_volatile() {
+                    s.volatile.insert(n.name.clone());
+                }
             }
         }
         if let Some(body) = &f.body {
@@ -290,6 +328,9 @@ fn collect_scope(b: &Block, s: &mut FnScope) {
             BlockItem::Decl(Decl::Var(v)) => {
                 s.locals.insert(v.name.name.clone());
                 s.types.insert(v.name.name.clone(), v.ty.clone());
+                if v.quals.is_volatile() {
+                    s.volatile.insert(v.name.name.clone());
+                }
                 // 数组名在表达式里等价于 `&a[0]`, 元素可经该指针被写。
                 if matches!(v.ty, Type::Array(_, _)) || is_addr_taken(&v.name.name, b) {
                     s.escaped.insert(v.name.name.clone());
@@ -321,7 +362,29 @@ fn collect_scope_stmt(st: &Stmt, s: &mut FnScope) {
             collect_scope_stmt(body, s);
         },
         Stmt::Label { stmt, .. } => collect_scope_stmt(stmt, s),
-        Stmt::Switch { cases, .. } => {
+        Stmt::Switch { cases, prelude, .. } => {
+            // `prelude`（第一个 `case` 之前的那些语句/声明）也是本函数的事实：漏了它，
+            // GVN 会把「prelude 里被写过的名字」当成没被写过（错值那一族）。
+            //
+            // prelude 里的声明无法用「所在块」判是否被取址（它不属于任何 `Block`），
+            // 这里一律按**已逃逸**处理：多保守只会少优化，少保守会出错值。而
+            // 「switch prelude 里放一个声明」本身在 C 里就是死代码（跳表不执行它），
+            // 少那一点优化机会没有代价。
+            for item in prelude {
+                collect_assignments(item, &mut s.assigned, &mut HashMap::new());
+                match item {
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        s.locals.insert(v.name.name.clone());
+                        s.types.insert(v.name.name.clone(), v.ty.clone());
+                        if v.quals.is_volatile() {
+                            s.volatile.insert(v.name.name.clone());
+                        }
+                        s.escaped.insert(v.name.name.clone());
+                    },
+                    BlockItem::Stmt(st) => collect_scope_stmt(st, s),
+                    BlockItem::Decl(_) => {},
+                }
+            }
             for c in cases {
                 collect_scope(&c.body, s);
             }
@@ -616,21 +679,36 @@ fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
                     let opaque = is_opaque_expr(init);
                     let mut deps = HashSet::new();
                     names_in(init, &mut deps);
-                    if let Some(key) = gvn_key_string(init, fenv_access) {
-                        if let Some((prev, _)) = tr.avail.get(&key) {
-                            let prev = prev.clone();
-                            *init = ident_expr(&prev, init.ty());
-                            if holds {
-                                tr.copies.insert(name, prev);
+                    // volatile 对象的读既不能复用先前求值, 也不能登记为可用副本:
+                    // 每次读都必须真的访存。（`Expr::ty()` 已剥掉顶层限定符,
+                    // 所以只能按名字查 `scope.volatile`。）
+                    let touches_volatile = deps.iter().any(|n| scope.volatile.contains(n));
+                    // 初值赋给变量时若发生隐式转换（`float fs = s64;`、`long b = x+y;`）,
+                    // 变量里装的已不是初值表达式的值, 不能拿它代表那个表达式 ——
+                    // 否则后面 `double ds = s64;` 会被换成 `ds = fs`, 拿 float 槽
+                    // 当 long long 读, 得到垃圾。本地 `holds` 与上一条 `no_conversion`
+                    // 是同一问题的两套口径（表示标签 vs 结构相等），取交集最保守。
+                    let no_conversion = v.ty == init.ty();
+                    if !touches_volatile {
+                        if let Some(key) = gvn_key_string(init, fenv_access) {
+                            if let Some((prev, _)) = tr.avail.get(&key) {
+                                let prev = prev.clone();
+                                *init = ident_expr(&prev, init.ty());
+                                // 隐式转换后 `name` 里装的是另一个值，不能把它登记成
+                                // 被编号表达式的住址（`short s = g0;` 那一族）。
+                                if holds {
+                                    tr.copies.insert(name, prev);
+                                }
+                            } else if holds
+                                && no_conversion
+                                && !opaque
+                                && !deps.contains(&name)
+                                && !key_is_bare_constant(&key)
+                            {
+                                // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
+                                // 无法区分, 入表就等于给后面一条错误的替换。
+                                tr.avail.insert(key, (name, deps));
                             }
-                        } else if holds
-                            && !opaque
-                            && !deps.contains(&name)
-                            && !key_is_bare_constant(&key)
-                        {
-                            // `x = x + 1` 形态不得入表: 平名字下「旧 x + 1」与「新 x」
-                            // 无法区分, 入表就等于给后面一条错误的替换。
-                            tr.avail.insert(key, (name, deps));
                         }
                     }
                     if opaque {
@@ -668,19 +746,32 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                     let mut rhs_writes = HashSet::new();
                     collect_expr_writes(&**r, &mut rhs_writes);
                     let opaque = is_opaque_expr(&**r) || has_indirect(&rhs_writes);
-                    if let Some(key) = gvn_key_string(&**r, fenv_access) {
-                        if let Some((prev, _)) = tr.avail.get(&key) {
-                            let prev = prev.clone();
-                            **r = ident_expr(&prev, r.ty());
-                            if holds {
-                                tr.copies.insert(target.clone(), prev);
+                    // 同上: 读到 volatile 对象的赋值不得被 CSE/拷贝传播替换。
+                    let touches_volatile = deps.iter().any(|n| scope.volatile.contains(n));
+                    // 赋值同样可能带隐式转换（`fs = s64;`），变量的值不等于右值表达式的值。
+                    // 声明类型查不到（例如匿名/未登记的名字）时保守地不登记。
+                    let no_conversion = scope
+                        .types
+                        .get(&target)
+                        .or_else(|| scope.global_types.get(&target))
+                        .map_or(false, |t| *t == r.ty());
+                    if !touches_volatile {
+                        if let Some(key) = gvn_key_string(&**r, fenv_access) {
+                            if let Some((prev, _)) = tr.avail.get(&key) {
+                                let prev = prev.clone();
+                                **r = ident_expr(&prev, r.ty());
+                                // 隐式转换后目标变量装的不是被编号的那个值。
+                                if holds {
+                                    tr.copies.insert(target.clone(), prev);
+                                }
+                            } else if holds
+                                && no_conversion
+                                && !opaque
+                                && !deps.contains(&target)
+                                && !key_is_bare_constant(&key)
+                            {
+                                tr.avail.insert(key, (target.clone(), deps.clone()));
                             }
-                        } else if holds
-                            && !opaque
-                            && !deps.contains(&target)
-                            && !key_is_bare_constant(&key)
-                        {
-                            tr.avail.insert(key, (target.clone(), deps.clone()));
                         }
                     }
                     // 写入目标后, 任何读过它的条目立刻作废 (顺序: 先入表再杀目标旧值,
@@ -857,9 +948,15 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     // 表一起删**：`b → a → g0` 里若 `b` 只改写一层，它就落在一个声明已被删掉的 `a` 上 ——
     // 名字留在原地而声明没了，后端只能读一个从未写入的栈槽（-O2 实测
     // `int g0 = 70000; int a = g0; int b = a;` 打印 `b = 32768`）。
+    // `gvn_block` 的副本表还会把「同一个实参喂给两个形参」的第二份直接折到第一份的
+    // 临时名上，于是这里拿到 `__inl$dt -> __inl$vt -> target`；只改一层同样会留下悬空
+    // 临时名（`aux(l, t, 255, t, o)` 内联后 `o[1]` 取到垃圾，lua `luaK_patchlist`
+    // 因此把 `dtarget` 传成野指针，`fixjump` 报 "control structure too long"）。
     // 判据两侧都要走：类型比对是逐段做的，而 `s != d` 用的是同一个相等关系，
     // 所以链末端与链首的类型必然相同，不必再比一次。
-    let mut closed: HashMap<String, String> = HashMap::new();
+    // 用 `seen` 记走过的节点：自引用和更长的环都无法压平，整条放弃，
+    // 交给下面的 retain 保留它的声明。
+    let mut closed: HashMap<String, String> = HashMap::with_capacity(alias.len());
     for dst in alias.keys() {
         let mut cur = dst.clone();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1210,7 +1307,7 @@ fn copy_holds_numbered_value(dst_ty: &Type, numbered_ty: &Type) -> bool {
 
 /// 值编号的键。**必须携带结果类型**: 旧键只记运算与操作数, 于是
 /// `long b = x + y;` 与 `int a = x + y;` 得到同一个键, `b` 被替换成 `a` 后按 `int`
-/// 记账, 高于 32 位的结果直接截断。类型串由 `Debug` 输出 (对同一 `Type` 确定),
+/// 记账, 高于 32 位的结果直接截断。类型串由 `Type::identity_tag` 给出（确定、有界）,
 /// 不引入新的哈希轴。
 fn gvn_key_string(e: &Expr, fenv_access: bool) -> Option<String> {
     // Volatile expressions must not be CSE'd
@@ -1218,12 +1315,17 @@ fn gvn_key_string(e: &Expr, fenv_access: bool) -> Option<String> {
         return None;
     }
     let inner = gvn_key_inner(e, fenv_access)?;
-    Some(format!("{}#{}", inner, type_tag(&e.ty())))
+    Some(format!("{}#{}", inner, type_tag(&e.ty())?))
 }
 
 /// 类型标签: 只需「同类型同标签、不同类型不同标签」。
-fn type_tag(ty: &Type) -> String {
-    format!("{:?}", ty)
+///
+/// 这里走 `Type::identity_tag` 而不是派生 `Debug`：`Debug` 会把聚合类型的字段树整棵
+/// 展开，而内核里 `struct page` 这类类型是一张共享 DAG，展开后每层翻倍 —— 实测单个
+/// 类型串申请 3.4 GB，`format!` 当场分配失败（表现为整个 TU 被 OOM 杀掉）。
+/// 身份串给不出时（匿名聚合过大/成环）返回 `None`，本次值编号作废。
+fn type_tag(ty: &Type) -> Option<String> {
+    ty.identity_tag()
 }
 
 /// 纯常量键 (`i:<值>`) 不能作为「已算出它的变量」入表: 常量本身已经是

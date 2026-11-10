@@ -59,14 +59,15 @@ should_skip() {
     return 1
 }
 
-# 若测试通过 #include 引用了 gcc.dg/ 下的兄弟文件, 而该文件当前解析
-# 不到 (torture 子集未提供 gcc.dg/), 则自动跳过, 避免 "include not
-# found" 让门禁变红。gcc.dg 可用时返回 1 (不跳过), 测试正常参与编译。
-gcc_dg_include_missing() {
+# 测试可能 #include ../../gcc.dg/... 或 ../../gcc.target/... 这类
+# gcc.c-torture 之外的兄弟文件。文件缺失时 (套件子集/稀疏检出没带)
+# 自动跳过, 避免把「套件缺文件」算成编译器失败; 文件齐备时返回 1
+# (不跳过), 测试正常参与编译。
+sibling_include_missing() {
     local src="$1" dir resolved inc
     dir="$(dirname "$src")"
     while IFS= read -r inc; do
-        [[ "$inc" == *gcc.dg* ]] || continue
+        [[ "$inc" == ../* ]] || continue
         resolved="$dir/$inc"
         [[ -f "$resolved" ]] || return 0
     done < <(grep -oP '#\s*include\s+"\K[^"]+' "$src" 2>/dev/null)
@@ -113,7 +114,7 @@ export -f extract_dg_options
 run_compile_test() {
     local src="$1"
     local name
-    name="$(basename "$src")"
+    name="${src##*/}"
     local out="$TMPDIR_TORTURE/${name}.o"
 
     local extra_opts
@@ -139,7 +140,8 @@ export DCC TMPDIR_TORTURE
 run_execute_test() {
     local src="$1"
     local name
-    name="$(basename "$src" .c)"
+    name="${src##*/}"
+    name="${name%.c}"
     local exe="$TMPDIR_TORTURE/${name}.exe"
 
     local extra_opts
@@ -192,11 +194,19 @@ run_suite() {
     fi
 
     # 过滤跳过列表
+    # 只有极少数用例 #include 了 gcc.c-torture 之外的兄弟文件。先一次性
+    # 挑出来, 逐例过滤时不再为每个 .c 启动一次 grep。
+    local -A ext_include_tests=()
+    while IFS= read -r src; do
+        ext_include_tests["$src"]=1
+    done < <(grep -rlP '#\s*include\s+"\.\./' "$dir" --include='*.c' 2>/dev/null)
+
     local run_list="$TMPDIR_TORTURE/${category}_run.txt"
     while IFS= read -r src; do
         local name
-        name="$(basename "$src")"
-        if should_skip "$name" || gcc_dg_include_missing "$src"; then
+        name="${src##*/}"
+        if should_skip "$name" \
+            || { [[ -n "${ext_include_tests[$src]:-}" ]] && sibling_include_missing "$src"; }; then
             skip=$((skip + 1))
         else
             echo "$src" >> "$run_list"
@@ -225,7 +235,7 @@ run_suite() {
     cat "$run_list" | xargs -P "$JOBS" -I{} bash -c '
         src="$1"
         runner="$2"
-        name="$(basename "$src")"
+        name="${src##*/}"
         result=$($runner "$src")
         echo "$name $result"
     ' _ {} "$runner" > "$tmpfiles_results"

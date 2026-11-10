@@ -394,12 +394,12 @@ impl Codegen {
         let qwords = sz / 8;
         let remainder = sz % 8;
         if qwords > 0 {
-            self.emit_insn(&Insn::mov_reg_imm32_b64(1, qwords as i32));
+            self.emit_insn(&Insn::mov_reg_imm_compact(1, qwords as i32));
             self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsq));
             // rep movsq
         }
         if remainder > 0 {
-            self.emit_insn(&Insn::mov_reg_imm32_b64(1, remainder as i32));
+            self.emit_insn(&Insn::mov_reg_imm_compact(1, remainder as i32));
             self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb));
             // rep movsb
         }
@@ -454,9 +454,18 @@ impl Codegen {
         Self::is_integer_type(src) && Self::is_integer_type(dst) && dst.size() < src.size()
     }
     pub(crate) fn is_signed_int(ty: &Type) -> bool {
+        // `Type::Char`（plain `char`）在 SysV x86-64 上**值表示有符号**（与 `signed char`
+        // 同表示、但是不同类型）：类型身份分开、符号性这里必须并进来，否则
+        // `char` 参与的窄类型有符号扩展全判成无符号。
         matches!(
             ty,
-            Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong | Type::Int128
+            Type::Char
+                | Type::SChar
+                | Type::Short
+                | Type::Int
+                | Type::Long
+                | Type::LongLong
+                | Type::Int128
         )
     }
     pub(crate) fn is_sseup_128_aggregate(ty: &Type) -> bool {
@@ -467,11 +476,14 @@ impl Codegen {
     }
     pub(crate) fn mask_imm_to_type(v: i128, ty: &Type) -> i128 {
         let (bits, signed) = match ty {
-            // 有符号小类型 (< 32 位): 截断 + 符号扩展
+            // `_Bool` 不是「无符号 8 位整数」：C11 6.3.1.2p1 的结果是 `(v != 0)`。
+            // 按宽度截断会把 0x200 折成 0（§5.30：`static _Bool g = 512;` 的
+            // 静态初始化与 SSA 常量折叠都走这里）。
+            Type::Bool => return if v != 0 { 1 } else { 0 },
             Type::Char | Type::SChar => (8, true),
             Type::Short => (16, true),
             // 无符号小类型: 截断 + 零扩展
-            Type::Bool | Type::UChar => (8, false),
+            Type::UChar => (8, false),
             Type::UShort => (16, false),
             // UInt: 截断到 32 位, 零扩展到 64 位.
             // 例如 -1U (i128 = -1) → 截断到 0xFFFFFFFF → 零扩展到 0x00000000FFFFFFFF.

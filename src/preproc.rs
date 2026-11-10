@@ -3,12 +3,13 @@
 // suckless 准则: 行级处理 #include/#define/#if, 然后 token 级宏展开。
 
 use crate::cli::{Arch, Os, StdMode, TargetTriple};
+// 进程内热表（宏表、include 记录、守卫表）改走 FNV-1a：理由与边界见 `fast_hash` 模块头。
+use crate::fast_hash::{FastStrMap, FastStrSet};
 use crate::diagnostics::{Diagnostic, Span};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 /// 逻辑行: 反斜杠续接行合并后的文本 + 其覆盖的物理行号范围 (1-based)。
@@ -244,7 +245,7 @@ impl<'a> LineMap<'a> {
 }
 
 pub struct Preprocessor {
-    macros: HashMap<String, MacroDef>,
+    macros: FastStrMap<MacroDef>,
     include_paths: Vec<PathBuf>,
     /// 系统搜索路径 (-isystem, 在用户路径之后、标准路径之前)
     system_paths: Vec<PathBuf>,
@@ -253,7 +254,7 @@ pub struct Preprocessor {
     /// -idirafter 搜索路径: 在所有其他路径之后搜索的目录
     after_paths: Vec<PathBuf>,
     /// #pragma once 文件
-    pragma_once: HashSet<String>,
+    pragma_once: FastStrSet,
     diags: Vec<Diagnostic>,
     /// 条件编译栈: true = 当前分支激活, false = 跳过
     cond_stack: Vec<CondState>,
@@ -307,7 +308,7 @@ pub struct Preprocessor {
     pending_pragmas: RefCell<Vec<(String, u32)>>,
     /// 本轮 expand_macros 实际展开过的宏名 (跨嵌套调用累积),
     /// 供第二轮重扫描作为禁用集延续 paint blue 语义
-    expanded_macros: RefCell<HashSet<String>>,
+    expanded_macros: RefCell<FastStrSet>,
     /// 当前字符集/编码 (C23 #pragma locale)
     /// 支持: "UTF-8" (默认), "ASCII", "ISO-8859-1", "POSIX"
     charset: String,
@@ -326,12 +327,21 @@ pub struct Preprocessor {
     /// 供头文件缓存的传递依赖校验 (include 图缓存): 缓存条目记录其
     /// 依赖闭包, 命中前逐个重读比对, 任一依赖变更即失效重处理。
     dep_hashes: Vec<(String, u64)>,
+    /// 本轮编译内「路径 → 磁盘内容哈希」的记忆。`cache_deps_fresh` 原本对**每个**缓存
+    /// 条目的依赖闭包重读重哈希：一个内核 TU 有 ~1300 个 include，而每个条目的闭包又是
+    /// 几百个文件 ⇒ 上百万次全文件读+哈希（`perf` 在一冷读 `net/core/sock.c` 上量到
+    /// 175 s，libc 的 `memcmp`/`memmove`/`malloc` 合计占一半）。一次编译内源文件不会变，
+    /// 同一个路径只需读一次。
+    dep_fresh_memo: RefCell<FastStrMap<u64>>,
+    /// `deps` / `dep_hashes` 的「已收录」索引：去重原先是线性扫全表（同样是二次方）。
+    deps_seen: RefCell<FastStrSet>,
+    dep_hash_seen: RefCell<FastStrSet>,
     /// include-once 守卫快路径: canonical path -> (content_hash, guard 宏名)。
     /// 守卫宏已定义时整个文件可跳过处理 (等价于 #ifndef 为假)。
-    once_guard: HashMap<String, (u64, Option<String>)>,
+    once_guard: FastStrMap<(u64, Option<String>)>,
     /// 进程内 include 内容缓存: canonical path -> 已读取的 (text, hash, guard)。
     /// 同名头文件二次 include 时跳过 `fs::read`/解码/哈希, 直接复用文本。
-    include_content_cache: HashMap<String, Arc<IncludeCacheEntry>>,
+    include_content_cache: FastStrMap<Arc<IncludeCacheEntry>>,
     /// 宏展开深度上限是否已发出警告 (每 TU 仅警告一次, 避免刷屏)
     depth_limit_warned: RefCell<bool>,
     /// #pragma GCC system_header: 剩余文件视为系统头文件, 抑制警告
@@ -351,7 +361,11 @@ pub struct Preprocessor {
     macro_expand_count: u64,
     /// #pragma GCC poison: 被禁用的标识符集合.
     /// 后续预处理中遇到这些标识符时发出错误 (系统头文件中豁免).
-    poisoned_ids: HashSet<String>,
+    poisoned_ids: FastStrSet,
+    /// 身份宏观察栈：每层一个 `IdentityScope`，`include_resolved_file` 进出时 push/pop，
+    /// 弹出的子层并进父层（所父条目继承了子条目「曾在什么状态下生成」）。
+    /// 栈底是主文件自己（不落盘，只汇合）。
+    identity_scopes: RefCell<Vec<IdentityScope>>,
     /// #line 行号重映射: (触发物理行号, 重映射后的行号, 可选文件名)
     /// 在 __LINE__ 展开时查找最近的映射, 计算偏移后的行号
     line_remapping: Vec<(u32, u32, Option<String>)>,
@@ -426,8 +440,24 @@ struct BufferedDefine {
     new: Option<MacroDef>,
 }
 
+/// 头文件处理期间的 `#pragma pack` 状态快照。
+///
+/// 命中缓存时头文件文本不再被扫一遍, 其中的 `#pragma pack(...)` 也就不会被
+/// `handle_pragma_pack` 执行; 若不回放, `pack_history` 只留主文件那几条, 头文件里
+/// 用 `#pragma pack(1)` 声明的结构体会按默认对齐重新布局 (内核 acpi 的
+/// `struct acpi_table_fadt` 因此从 packed 0x114 变成 unpacked 0x148)。
+#[derive(Default, Debug, Clone)]
+struct PackCacheData {
+    /// 进入头文件时的完整 pack 栈 (校验用: 入栈状态不同则缓存不可复用)
+    entry_stack: Vec<Option<usize>>,
+    /// 处理期间新增的事件, 行号相对头文件首行输出 (0-based)
+    events: Vec<(u32, Option<usize>)>,
+    /// 退出头文件时的完整 pack 栈
+    exit_stack: Vec<Option<usize>>,
+}
+
 /// 头文件缓存内容: (guard 宏名, 宏列表, 依赖文件, (文件, hash), __COUNTER__ 消耗量,
-/// line_map 子区间 (相对 out_start, file, src_start, count))
+/// line_map 子区间 (相对 out_start, file, src_start, count), 身份宏读数, pack 状态)
 type MacroCacheData = (
     String,
     Vec<(String, MacroDef)>,
@@ -435,7 +465,33 @@ type MacroCacheData = (
     Vec<(String, u64)>,
     u32,
     Vec<(u32, String, u32, u32)>,
+    Vec<(String, u64)>,
+    PackCacheData,
 );
+
+/// 每个 TU 都不一样、但**只有少数头文件会看**的「身份宏」。
+///
+/// kbuild 给每个内核 TU 递 `-DKBUILD_MODFILE '"net/core/sock"' -DKBUILD_BASENAME '"sock"'
+/// -DKBUILD_MODNAME '"sock"' -D__KBUILD_MODNAME=sock`，而旧版的预处理缓存键把**全部**宏的
+/// 名字+参数+体都烘进键里（`hash_macro_state`）⇒ 每个内核 TU 的键都不同 ⇒ 那 ~1300 个
+/// 头文件的缓存条目全 miss、全重写（实测冷读 `net/core/skbuff.c` 的 `-E` 要 137-170 s，
+/// 而同一 TU 同一宏状态再跑只 2.96 s）——全树 ~1 万个对象因此要 8.5 天。
+///
+/// 现在的口径：这几个名字**不进键**（只参与「定没定义」的判定），但每个缓存条目会记下
+/// 「本次展开真读过哪几个身份宏、当时它们折成什么」（`IDREAD` 段），命中时逐项校；
+/// 子条目的读数并入父条目，所父条目的回放也不会拿着跳 TU 的值。从没读过身份宏的文件
+/// 的条目因此跳 TU 共享，而真读了它的（实测 `include/rdma/ib_verbs.h`、`include/kunit/test.h`、
+/// `include/linux/moduleparam.h`）依旧逐 TU 分存——不是抹掉差异，而是把差异限到真看见它的地方。
+pub const TU_IDENTITY_MACROS: &[&str] =
+    &["KBUILD_MODFILE", "KBUILD_BASENAME", "KBUILD_MODNAME", "__KBUILD_MODNAME"];
+
+/// 一个「文件展开层」内对身份宏的观察记录。用定长小表而不是 map：名单只有 4 个名字，
+/// 而同一个名字在本层里可能被读到不同值（那种记 `conflicted`，该文件就不落缓存）。
+#[derive(Default)]
+struct IdentityScope {
+    reads: Vec<(String, u64)>,
+    conflicted: bool,
+}
 
 /// 进程内 include 内容缓存条目: 同一 TU 内重复 #include 同一文件时, 跳过
 /// `fs::read`/`decode_source`/`hash_content`/`detect_include_guard`。`Arc`
@@ -815,12 +871,12 @@ pub fn preprocess(
     // 解析 Target 以获取类型大小/对齐信息
     let target_resolved = crate::target::Target::resolve(target);
     let mut pp = Preprocessor {
-        macros: HashMap::new(),
+        macros: HashMap::default(),
         include_paths: include_paths.to_vec(),
         system_paths: system_paths.to_vec(),
         quote_paths: quote_paths.to_vec(),
         after_paths: after_paths.to_vec(),
-        pragma_once: HashSet::new(),
+        pragma_once: HashSet::default(),
         diags: vec![],
         cond_stack: vec![],
         out: String::with_capacity(text.len()),
@@ -847,13 +903,16 @@ pub fn preprocess(
         macro_depth_limit,
         counter: 0,
         pending_pragmas: RefCell::new(Vec::new()),
-        expanded_macros: RefCell::new(HashSet::new()),
+        expanded_macros: RefCell::new(HashSet::default()),
         charset: "UTF-8".to_string(),
         cur_source_line: None,
         openmp_pragmas: Vec::new(),
         dep_hashes: Vec::new(),
-        once_guard: HashMap::new(),
-        include_content_cache: HashMap::new(),
+        dep_fresh_memo: RefCell::new(HashMap::default()),
+        deps_seen: RefCell::new(HashSet::default()),
+        dep_hash_seen: RefCell::new(HashSet::default()),
+        once_guard: HashMap::default(),
+        include_content_cache: HashMap::default(),
         depth_limit_warned: RefCell::new(false),
         system_header: false,
         visibility_stack: vec!["default".to_string()],
@@ -862,7 +921,8 @@ pub fn preprocess(
         include_level: 0,
         include_count: 0,
         macro_expand_count: 0,
-        poisoned_ids: HashSet::new(),
+        poisoned_ids: HashSet::default(),
+        identity_scopes: RefCell::new(Vec::new()),
         asm_mode: file.ends_with(".S") || file.ends_with(".s"),
         cpp_mode: std_mode.is_cpp(),
         line_remapping: Vec::new(),
@@ -890,18 +950,32 @@ pub fn preprocess(
     // 预定义宏
     pp.define_builtin("__DCC__", "1");
     // === 架构相关宏 (根据 target 动态定义) ===
-    let is_lp64 =
-        matches!(target.arch, Arch::X86_64 | Arch::AArch64 | Arch::RiscV64 | Arch::Mips64);
+    // `-m32`/`-m16` 把 x86 的 ABI 换成 ILP32：指针/long 都降到 4 字节，
+    // 且 `__x86_64__` 一族**必须消失**（gcc -m32 就是这样）。
+    let x86_32 = target.is_x86_32_mode();
+    let is_lp64 = !x86_32
+        && matches!(
+            target.arch,
+            Arch::X86_64 | Arch::AArch64 | Arch::RiscV64 | Arch::Mips64
+        );
     let is_big_endian = matches!(target.arch, Arch::Mips | Arch::Mips64);
     // 架构标识宏
     match target.arch {
         Arch::X86_64 => {
-            pp.define_builtin("__x86_64__", "1");
-            pp.define_builtin("__x86_64", "1");
-            pp.define_builtin("__amd64__", "1");
-            pp.define_builtin("__amd64", "1");
-            pp.define_builtin("__k8__", "1");
-            pp.define_builtin("__k8", "1");
+            if x86_32 {
+                // 键为 `#ifndef __x86_64__` 圈住的 32 位专用序列（realmode 的
+                // `verify_cpu.S` 就是这样）：这两个宏一错，整段汇编就没了。
+                pp.define_builtin("__i386__", "1");
+                pp.define_builtin("__i386", "1");
+                pp.define_builtin("__code_model_32__", "1");
+            } else {
+                pp.define_builtin("__x86_64__", "1");
+                pp.define_builtin("__x86_64", "1");
+                pp.define_builtin("__amd64__", "1");
+                pp.define_builtin("__amd64", "1");
+                pp.define_builtin("__k8__", "1");
+                pp.define_builtin("__k8", "1");
+            }
         },
         Arch::AArch64 => {
             pp.define_builtin("__aarch64__", "1");
@@ -981,8 +1055,10 @@ pub fn preprocess(
     // 数据模型宏
     if is_lp64 {
         pp.define_builtin("__LP64__", "1");
+        pp.define_builtin("_LP64", "1");
     } else {
         pp.define_builtin("__ILP32__", "1");
+        pp.define_builtin("_ILP32", "1");
     }
     pp.define_builtin("__ELF__", "1");
     pp.define_builtin("__STDC__", "1");
@@ -1324,6 +1400,16 @@ pub fn preprocess(
         pp.define_builtin("__PTRDIFF_TYPE__", "int");
     }
     pp.define_builtin("__SIZEOF_FLOAT128__", "16");
+    // 浮点 sizeof 宏 (GCC 预定义): float=4 / double=8 与数据模型无关;
+    // dcc 的 long double 是 128-bit (binary128 / Float128), 与上面的
+    // __SIZEOF_FLOAT128__ 同宽。缺 __SIZEOF_LONG_DOUBLE__ 会让依赖它的
+    // `#if __SIZEOF_LONG_DOUBLE__ == 16` 把未定义宏当 0 判假、整段被裁掉
+    // (gcc.dg torture/pr58416 即此: 赋值分支不进 ⇒ union 留 0 ⇒ 校验 abort)。
+    pp.define_builtin("__SIZEOF_FLOAT__", "4");
+    pp.define_builtin("__SIZEOF_DOUBLE__", "8");
+    // x86-32 的 long double 是 80 位（12 字节）——与 gcc -m32/-m16 一致。
+    // dcc 自己的 x86_64 ABI 是 binary128（16 字节），只在 32 位预定义口径上分叉。
+    pp.define_builtin("__SIZEOF_LONG_DOUBLE__", if x86_32 { "12" } else { "16" });
     pp.define_builtin("__WCHAR_TYPE__", if short_wchar { "short unsigned int" } else { "int" });
     pp.define_builtin("__WINT_TYPE__", "unsigned int");
     if short_wchar {
@@ -1899,6 +1985,102 @@ pub fn preprocess(
     pp.define_builtin("__LDBL_MIN__", "3.36210314311209350626e-4932L");
     pp.define_builtin("__LDBL_EPSILON__", "1.08420217248550443401e-19L");
     pp.define_builtin("__LDBL_HAS_DENORM__", "1");
+    // ===== ISO/IEC TS 18661-3 <float.h> macros for _FloatN / _FloatNx =====
+    // 宿主 GCC 的 <float.h> 在 `__STDC_WANT_IEC_60559_TYPES_EXT__` 下用
+    // `#ifdef __FLT<W>_MANT_DIG__` 门控生成 FLT<W>_* 公开宏; 一个都不预定义时
+    // 那些宏全部缺失, gcc-dg torture/float32-floath.c 等直接 `#error`
+    // "FLT32_MANT_DIG undefined"。
+    // 取值描述 **dcc 实际实现的类型**: parse_type_mode 把 _FloatN 退化成基础
+    // 浮点 (f16/f32→float, f32x/f64→double, f64x/f128/f128x→long double),
+    // 所以宏必须与退化后的位宽一致, 否则 floatn-floath.h 的运行时比较会错。
+    // 后缀 fN/fNx 字面量已由 strip_float_suffix 支持。
+    // _Float16 / _Float32: binary32 (与 float 同)
+    pp.define_builtin("__FLT16_MANT_DIG__", "24");
+    pp.define_builtin("__FLT16_DIG__", "6");
+    pp.define_builtin("__FLT16_MIN_EXP__", "(-125)");
+    pp.define_builtin("__FLT16_MIN_10_EXP__", "(-37)");
+    pp.define_builtin("__FLT16_MAX_EXP__", "128");
+    pp.define_builtin("__FLT16_MAX_10_EXP__", "38");
+    pp.define_builtin("__FLT16_MAX__", "3.40282347e+38F");
+    pp.define_builtin("__FLT16_MIN__", "1.17549435e-38F");
+    pp.define_builtin("__FLT16_EPSILON__", "1.19209290e-7F");
+    pp.define_builtin("__FLT16_DECIMAL_DIG__", "9");
+    pp.define_builtin("__FLT16_DENORM_MIN__", "1.40129846e-45F");
+    pp.define_builtin("__FLT32_MANT_DIG__", "24");
+    pp.define_builtin("__FLT32_DIG__", "6");
+    pp.define_builtin("__FLT32_MIN_EXP__", "(-125)");
+    pp.define_builtin("__FLT32_MIN_10_EXP__", "(-37)");
+    pp.define_builtin("__FLT32_MAX_EXP__", "128");
+    pp.define_builtin("__FLT32_MAX_10_EXP__", "38");
+    pp.define_builtin("__FLT32_MAX__", "3.40282347e+38F");
+    pp.define_builtin("__FLT32_MIN__", "1.17549435e-38F");
+    pp.define_builtin("__FLT32_EPSILON__", "1.19209290e-7F");
+    pp.define_builtin("__FLT32_DECIMAL_DIG__", "9");
+    pp.define_builtin("__FLT32_DENORM_MIN__", "1.40129846e-45F");
+    // _Float32x / _Float64: binary64 (与 double 同)
+    pp.define_builtin("__FLT32X_MANT_DIG__", "53");
+    pp.define_builtin("__FLT32X_DIG__", "15");
+    pp.define_builtin("__FLT32X_MIN_EXP__", "(-1021)");
+    pp.define_builtin("__FLT32X_MIN_10_EXP__", "(-307)");
+    pp.define_builtin("__FLT32X_MAX_EXP__", "1024");
+    pp.define_builtin("__FLT32X_MAX_10_EXP__", "308");
+    pp.define_builtin("__FLT32X_MAX__", "1.7976931348623157e+308");
+    pp.define_builtin("__FLT32X_MIN__", "2.2250738585072014e-308");
+    pp.define_builtin("__FLT32X_EPSILON__", "2.2204460492503131e-16");
+    pp.define_builtin("__FLT32X_DECIMAL_DIG__", "17");
+    pp.define_builtin("__FLT32X_DENORM_MIN__", "4.9406564584124654e-324");
+    pp.define_builtin("__FLT64_MANT_DIG__", "53");
+    pp.define_builtin("__FLT64_DIG__", "15");
+    pp.define_builtin("__FLT64_MIN_EXP__", "(-1021)");
+    pp.define_builtin("__FLT64_MIN_10_EXP__", "(-307)");
+    pp.define_builtin("__FLT64_MAX_EXP__", "1024");
+    pp.define_builtin("__FLT64_MAX_10_EXP__", "308");
+    pp.define_builtin("__FLT64_MAX__", "1.7976931348623157e+308");
+    pp.define_builtin("__FLT64_MIN__", "2.2250738585072014e-308");
+    pp.define_builtin("__FLT64_EPSILON__", "2.2204460492503131e-16");
+    pp.define_builtin("__FLT64_DECIMAL_DIG__", "17");
+    pp.define_builtin("__FLT64_DENORM_MIN__", "4.9406564584124654e-324");
+    // _Float64x / _Float128 / _Float128x: x87 80-bit (与 long double 同)
+    pp.define_builtin("__FLT64X_MANT_DIG__", "64");
+    pp.define_builtin("__FLT64X_DIG__", "18");
+    pp.define_builtin("__FLT64X_MIN_EXP__", "(-16381)");
+    pp.define_builtin("__FLT64X_MIN_10_EXP__", "(-4931)");
+    pp.define_builtin("__FLT64X_MAX_EXP__", "16384");
+    pp.define_builtin("__FLT64X_MAX_10_EXP__", "4932");
+    pp.define_builtin("__FLT64X_MAX__", "1.18973149535723176502e+4932L");
+    pp.define_builtin("__FLT64X_MIN__", "3.36210314311209350626e-4932L");
+    pp.define_builtin("__FLT64X_EPSILON__", "1.08420217248550443401e-19L");
+    pp.define_builtin("__FLT64X_DECIMAL_DIG__", "21");
+    pp.define_builtin("__FLT64X_DENORM_MIN__", "3.64519953188248529979e-4951L");
+    // __float128 / _Float128 = IEEE binary128 (113 位尾数, 15 位指数,
+    // 偏置 16383)。这些值**必须**是 binary128 自己的极值，不能沿用
+    // long double (binary80) 的那一套 —— 沿用会让 FLT128_TRUE_MIN 取到
+    // binary80 的次正规数，转成 binary128 后既不是 binary128 的真最小值，
+    // 也不满足 isnormal()==0 之类的判据。
+    // 一律用十六进制字面量 + F128 后缀：十进制字面量要经 f64 中转，
+    // 1e-4932 这类会直接下溢成 0。
+    pp.define_builtin("__FLT128_MANT_DIG__", "113");
+    pp.define_builtin("__FLT128_DIG__", "33");
+    pp.define_builtin("__FLT128_MIN_EXP__", "(-16381)");
+    pp.define_builtin("__FLT128_MIN_10_EXP__", "(-4931)");
+    pp.define_builtin("__FLT128_MAX_EXP__", "16384");
+    pp.define_builtin("__FLT128_MAX_10_EXP__", "4932");
+    pp.define_builtin("__FLT128_MAX__", "0x1.ffffffffffffffffffffffffffffp+16383F128");
+    pp.define_builtin("__FLT128_MIN__", "0x1p-16382F128");
+    pp.define_builtin("__FLT128_EPSILON__", "0x1p-112F128");
+    pp.define_builtin("__FLT128_DECIMAL_DIG__", "36");
+    pp.define_builtin("__FLT128_DENORM_MIN__", "0x1p-16494F128");
+    pp.define_builtin("__FLT128X_MANT_DIG__", "113");
+    pp.define_builtin("__FLT128X_DIG__", "33");
+    pp.define_builtin("__FLT128X_MIN_EXP__", "(-16381)");
+    pp.define_builtin("__FLT128X_MIN_10_EXP__", "(-4931)");
+    pp.define_builtin("__FLT128X_MAX_EXP__", "16384");
+    pp.define_builtin("__FLT128X_MAX_10_EXP__", "4932");
+    pp.define_builtin("__FLT128X_MAX__", "0x1.ffffffffffffffffffffffffffffp+16383F128");
+    pp.define_builtin("__FLT128X_MIN__", "0x1p-16382F128");
+    pp.define_builtin("__FLT128X_EPSILON__", "0x1p-112F128");
+    pp.define_builtin("__FLT128X_DECIMAL_DIG__", "36");
+    pp.define_builtin("__FLT128X_DENORM_MIN__", "0x1p-16494F128");
     pp.define_builtin("__DECIMAL_DIG__", "21");
     // ===== C99 <limits.h> completeness =====
     // CHAR_BIT already defined as __CHAR_BIT__
@@ -2175,25 +2357,50 @@ pub fn preprocess(
     }
 }
 
-/// 探测 GCC 内建头文件目录（`gcc -print-file-name=include` 及常见路径）。
-fn host_gcc_include_dirs() -> &'static [PathBuf] {
+/// 探测 GCC 内建头文件目录（`stddef.h`/`stdarg.h` 那一族所在处）。
+///
+/// **不再起 `gcc -print-file-name=include`**：那是 dcc 在编译阶段唯一会拉起
+/// gcc 进程的地方，全链「不起 gcc」的验收口径下它就是一个缺口；更实际的是，
+/// 构建里把 `gcc` 摆成陷阱时这条探针会静默失败，于是 dcc 丢掉内建头路径、
+/// 报 `include file not found: stddef.h`（假失败）。改为直接扫产物目录：
+/// `/usr/lib/gcc/<target>/<version>/include`，版本目录降序（与 gcc 驱动
+/// 默认选最新工具链同口径）。`DCC_GCC_INCLUDE_DIR` 可显式覆盖。
+pub(crate) fn host_gcc_include_dirs() -> &'static [PathBuf] {
     static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let mut dirs = Vec::new();
-        if let Ok(out) = Command::new("gcc").arg("-print-file-name=include").output() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() && p != "include" && Path::new(&p).is_dir() {
-                dirs.push(PathBuf::from(p));
+        if let Some(d) = std::env::var_os("DCC_GCC_INCLUDE_DIR") {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                dirs.push(p);
             }
         }
-        for pattern in [
-            "/usr/lib/gcc/x86_64-linux-gnu/*/include",
-            "/usr/lib/gcc/aarch64-linux-gnu/*/include",
-        ] {
-            if let Ok(entries) = glob_gcc_include_paths(pattern) {
-                for p in entries {
-                    if p.is_dir() {
-                        dirs.push(p);
+        // base/<target>/<version>/include 三层扫描。版本目录降序，保证
+        // `include` 里的 `stddef.h` 来自最新工具链（与 gcc 默认行为一致）。
+        for base in ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"] {
+            let Ok(targets) = fs::read_dir(base) else {
+                continue;
+            };
+            let mut target_dirs: Vec<PathBuf> = targets
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            target_dirs.sort();
+            for target in &target_dirs {
+                let Ok(versions) = fs::read_dir(target) else {
+                    continue;
+                };
+                let mut version_dirs: Vec<PathBuf> = versions
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                version_dirs.sort();
+                for v in version_dirs.iter().rev() {
+                    let inc = v.join("include");
+                    if inc.is_dir() {
+                        dirs.push(inc);
                     }
                 }
             }
@@ -2202,30 +2409,54 @@ fn host_gcc_include_dirs() -> &'static [PathBuf] {
     })
 }
 
-fn glob_gcc_include_paths(pattern: &str) -> Result<Vec<PathBuf>, ()> {
-    let mut out = Vec::new();
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() != 2 {
-        return Err(());
-    }
-    let parent = Path::new(parts[0].trim_end_matches('/'));
-    let suffix = parts[1].trim_start_matches('/');
-    if let Ok(entries) = fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let candidate = p.join(suffix);
-                if candidate.is_dir() {
-                    out.push(candidate);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 thread_local! {
     static EXPAND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `#if` 表达式求值用的整型值。
+///
+/// C11 6.10.1p4：条件表达式里的有符号整型一律按 `intmax_t`、无符号按
+/// `uintmax_t` 行事。本机两者都是 64 位，所以「64 位位模式 + 一个 unsigned
+/// 标志」就足以表达全部语义；`int`/`long`/`long long` 的宽度差异在这一层
+/// 不再出现，只影响字面量的**符号性**（见 `parse_number`）。
+///
+/// 为什么不能继续用 `i64`：`ULONG_MAX` 展开成 `0xffffffffffffffff`，
+/// 旧实现 `i64::from_str_radix(...).unwrap_or(0)` 解析溢出后静默变成 **0**，
+/// 于是 `#if ((ULONG_MAX >> 31) >> 31) >= 3` 判假，`lmathlib.c` 落到
+/// `Rand64 = unsigned long long` 分支；同时 `#if 0xffffffffffffffffu > 0`
+/// 也判假。x86-64 上两条分支恰好等宽，所以只有 `math.random` 的序列对不上。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PPInt {
+    /// 位模式。无符号时按 `u64` 解释，有符号时按 `i64` 补码解释。
+    v: u64,
+    /// 是否无符号。混合运算时任一侧为真则按无符号进行。
+    uns: bool,
+}
+
+impl PPInt {
+    const fn signed(v: i64) -> Self {
+        Self {
+            v: v as u64,
+            uns: false,
+        }
+    }
+
+    fn unsigned(v: u64) -> Self {
+        Self { v, uns: true }
+    }
+
+    /// 与 C 的「通常算术转换」一致：任一侧无符号就都按无符号处理。
+    fn promote(self, other: Self) -> (u64, u64, bool) {
+        (self.v, other.v, self.uns || other.uns)
+    }
+
+    fn truthy(self) -> Self {
+        Self::signed((self.v != 0) as i64)
+    }
+
+    fn to_i64(self) -> i64 {
+        self.v as i64
+    }
 }
 
 impl Preprocessor {
@@ -2259,8 +2490,10 @@ impl Preprocessor {
                 let content = decode_source(&bytes);
                 // 强制包含文件也计入 include 图: -MD 依赖 + 缓存依赖闭包
                 self.deps.push(resolved.display().to_string());
+                self.deps_seen.borrow_mut().insert(resolved.display().to_string());
                 self.dep_hashes
                     .push((resolved.display().to_string(), Self::hash_content(&content)));
+                self.dep_hash_seen.borrow_mut().insert(resolved.display().to_string());
                 self.include_count += 1;
                 let saved_file = self.file.clone();
                 let saved_dir = self.base_dir.clone();
@@ -2652,7 +2885,7 @@ impl Preprocessor {
     }
 
     /// 宏表恢复: Some(d) 重新注册, None 删除 (undo/replay 共用)
-    fn restore_macro(macros: &mut HashMap<String, MacroDef>, name: &str, def: &Option<MacroDef>) {
+    fn restore_macro(macros: &mut FastStrMap<MacroDef>, name: &str, def: &Option<MacroDef>) {
         match def {
             Some(d) => {
                 macros.insert(name.to_string(), d.clone());
@@ -2903,33 +3136,114 @@ impl Preprocessor {
         out
     }
 
-    /// 将物理行合并为逻辑行, 同时记录每个逻辑行覆盖的物理行号范围。
+    /// 扫一行，返回 (行末是否仍在块注释里, 行末的 `\` 是否是真续行符)。
     ///
-    /// [lex.phases]/2: 每个 `\` + 换行**整对删除**, 不是替换成空格 ——
-    /// 替换会改变 token 序列 (`foo\`+`bar` 应是标识符 `foobar`; 字符串
-    /// `"a\`+`b"` 应是 `"ab"`, gcc `sizeof` = 3)。raw 字符串正文不受
-    /// 阶段 2 影响, 行尾 `\` 是内容, 因此 raw 内的物理行不做拼接。
+    /// 字符串/字符字面量里的 `/*` 与 `\` 不算；`//` 行注释吃掉整行尾。
+    /// 为什么需要这个状态：见 [`Self::logical_lines`] 的理由。
+    fn scan_line_comment_state(line: &str, mut in_comment: bool) -> (bool, bool) {
+        let b: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if in_comment {
+                if c == '*' && i + 1 < b.len() && b[i + 1] == '/' {
+                    in_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                let q = c;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+                in_comment = true;
+                i += 2;
+                continue;
+            }
+            if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+                break;
+            }
+            if c == '\\' {
+                // 转义：只看下一步就是（`a\\b` 里的两个反斜杠是一对）。行尾判据
+                // 不看这里，理由见函数末尾的注释。
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        // 【引号里的行尾 `\` 也是续行符】C 的拼接（5.1.1.2p2）在**分词之前**做，
+        // 与此刻是否在字符串/字符常量里无关。上面那趟扫描遇到开引号就整段跳到收引号
+        // 或行尾，未闭合时根本走不到 `c == '\\'` 那一支 ⇒ 返回 false。实测
+        // `limits-stringlit.c` 的 `#define STR2 "0123…\<换行>0123…"`：宏体被截在
+        // 行尾，续行以游离 token 落在文件作用域（`error[E0003]: expected type, got
+        // Number`）。所以行尾判据只看**原始行**，不再看扫描结果；`//` 注释里的行尾
+        // `\` 本来就该继续注释（拼接后注释到下一行为止），一并按拼接处理。
+        (in_comment, line.ends_with('\\'))
+    }
+    
+    /// 将物理行合并为逻辑行 (行尾 `\` 与下一行**直接**拼接，两个字符一起删)，
+    /// 同时记录每个逻辑行覆盖的物理行号范围。
+    ///
+    /// 【为什么要跟踪未闭合的块注释】C 只说「行尾不是 `\` 就结束这条directive」，但
+    /// **块注释本身可以吃掉若干物理行**；gcc 就把未闭合的注释当成「逻辑行还没完」。
+    /// 内核大量依赖这个行为，典型是 `include/linux/printk.h` 的 `__printk_index_emit`：
+    /// 宏体里夹了一段跨行注释，注释的中间行**不带** `\`。按「只看行尾 `\`」的旧写法，
+    /// `#define` 会在 `/*` 那行提前结束，后半截宏体就以游离 token 落在文件作用域（症状：
+    /// `error[E0003]: expected type, got RBrace/KwWhile` 指向 `printk.h:441` 的巨列号，
+    /// 同时调用点的展开被挖空），直接卡住 `scripts/mod/devicetable-offsets.s`。
+    /// 对照：`/tmp/itcase/pp2.c` 同形下 gcc 给出完整展开，旧 dcc 泄漏宏体。
     fn logical_lines(text: &str, asm_mode: bool, cpp: bool) -> Vec<LogicalLine> {
         let _ = asm_mode;
         let mut out = Vec::new();
         let mut phys = 1u32;
         let mut continued: Option<(String, u32)> = None; // (累积文本, 起始物理行)
+        // C++ raw 字符串正文不受阶段 2 拼接影响：正文里的行尾反斜杠是内容而非续行符。
         let mut raw = RawTrack::new(cpp);
+        let mut in_comment = false;
         for line in text.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
             let (_raw_start, raw_end) = raw.walk_line(line, None);
-            let splice = line
-                .strip_suffix('\\')
-                .filter(|_| !raw_end);
-            if let Some(prefix) = splice {
+            let (still_comment, scanned_bs) = Self::scan_line_comment_state(line, in_comment);
+            in_comment = still_comment;
+            // 扫描结果给出「注释外的行尾反斜杠」，再按本地 `filter(|_| !raw_end)` 的
+            // 口径排除 raw 字符串正文里的那一些；跨行块注释的 `in_comment` 照旧生效。
+            let ends_with_bs = scanned_bs && !raw_end;
+            // 摘掉行尾 `\` 的判据只看扫描结果：`ends_with_bs` 已经是「在注释外」的行尾反斜杠
+            // （注释里先遇到 `*/` 闭合后，同一行末尾的 `\` 仍然算真续行符）。
+            // 不按「本行开头在注释里」一律保留，否则 `*/` + `\` 那一行的 `\` 会被留在输出里。
+            let body = if ends_with_bs {
+                line[..line.len() - '\\'.len_utf8()].to_string()
+            } else {
+                line.to_string()
+            };
+            let cont = ends_with_bs || in_comment;
+            if cont {
+                // 拼接时**不补空格**：C 删除的是「反斜杠 + 换行」这两个字符，不是换成
+                // 空白。补空格会把 `#define S "abc\` + `def"` 粘成 `"abc def"`（值多一个
+                // 空格），也会把唯一被折叠的宏体撑胖。行尾本来就有的空格在 `body` 里。
                 match &mut continued {
-                    Some((acc, _)) => acc.push_str(prefix),
+                    Some((acc, _)) => acc.push_str(&body),
                     None => {
-                        continued = Some((prefix.to_string(), phys));
+                        continued = Some((body, phys));
                     },
                 }
             } else if let Some((mut acc, start)) = continued.take() {
-                acc.push_str(line);
+                acc.push_str(&body);
                 out.push(LogicalLine {
                     text: acc,
                     phys_start: start,
@@ -2937,7 +3251,7 @@ impl Preprocessor {
                 });
             } else {
                 out.push(LogicalLine {
-                    text: line.to_string(),
+                    text: body,
                     phys_start: phys,
                     phys_end: phys,
                 });
@@ -2994,6 +3308,7 @@ impl Preprocessor {
             }
         } else if let Some(rest) = directive.strip_prefix("ifdef") {
             let name = rest.trim();
+            self.note_identity_read(name);
             let active = self.is_active() && self.macros.contains_key(name);
             self.cond_stack.push(CondState {
                 any_true: active,
@@ -3002,6 +3317,7 @@ impl Preprocessor {
             });
         } else if let Some(rest) = directive.strip_prefix("ifndef") {
             let name = rest.trim();
+            self.note_identity_read(name);
             let active = self.is_active() && !self.macros.contains_key(name);
             self.cond_stack.push(CondState {
                 any_true: active,
@@ -3079,6 +3395,7 @@ impl Preprocessor {
                 if any_true {
                     state.active = false;
                 } else {
+                    self.note_identity_read(name);
                     let val = parent_active && self.macros.contains_key(name);
                     let state = &mut self.cond_stack[len - 1];
                     if val {
@@ -3110,6 +3427,7 @@ impl Preprocessor {
                 if any_true {
                     state.active = false;
                 } else {
+                    self.note_identity_read(name);
                     let val = parent_active && !self.macros.contains_key(name);
                     let state = &mut self.cond_stack[len - 1];
                     if val {
@@ -3564,9 +3882,9 @@ impl Preprocessor {
             return;
         }
 
-        // dcc 内置 <stdfloat.h>: C23 扩展浮点类型 typedefs. 宿主系统不一定
-        // 提供该头 (glibc < 2.38 没有), 故由 dcc 直接注入.
-        if self.try_include_builtin_stdfloat(path) {
+        // dcc 内置 C23 标准头: <stdfloat.h> / <stdckdint.h>. 这两个头是**编译器**
+        // 提供而非 libc 的, 宿主 gcc < 14 / glibc 不一定有, 故由 dcc 直接注入.
+        if self.try_include_builtin_c23_header(path) {
             return;
         }
 
@@ -3611,28 +3929,34 @@ impl Preprocessor {
         true
     }
 
-    /// 拦截 C23 `<stdfloat.h>`, 注入 dcc 内置的扩展浮点类型 typedefs.
+    /// 拦截 dcc 内置的 C23 标准头, 注入内置实现.
     /// 命中返回 true (已处理), 未命中返回 false (继续正常搜索).
-    fn try_include_builtin_stdfloat(&mut self, path: &str) -> bool {
+    fn try_include_builtin_c23_header(&mut self, path: &str) -> bool {
+        // <stdfloat.h>: C23 扩展浮点类型 typedefs (glibc < 2.38 没有).
         const STDFLOAT_H: &str = include_str!("headers/stdfloat.h");
+        // <stdckdint.h>: C23 检查整数算术, 包 __builtin_{add,sub,mul}_overflow
+        // (宿主 gcc < 14 的 include 目录没有该头).
+        const STDCKDINT_H: &str = include_str!("headers/stdckdint.h");
         let name = Path::new(path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(path);
-        if name != "stdfloat.h" {
-            return false;
-        }
-        let key = "<builtin:stdfloat.h>".to_string();
+        let text = match name {
+            "stdfloat.h" => STDFLOAT_H,
+            "stdckdint.h" => STDCKDINT_H,
+            _ => return false,
+        };
+        let key = format!("<builtin:{}>", name);
         if self.pragma_once.contains(&key) {
             return true;
         }
         self.pragma_once.insert(key.clone());
         // 内置头也计入依赖闭包 (缓存校验用; 伪路径, cache_deps_fresh 跳过实读)
         self.dep_hashes
-            .push((key.clone(), Self::hash_content(STDFLOAT_H)));
+            .push((key.clone(), Self::hash_content(text)));
         self.include_count += 1;
         self.push_out(&format!("/* #include <{}> (dcc builtin) */\n", name));
-        self.process_text(STDFLOAT_H, &key);
+        self.process_text(text, &key);
         true
     }
 
@@ -3690,6 +4014,33 @@ impl Preprocessor {
     /// include 同一文件时跳过 `fs::read`/`decode_source`/`hash_content`/
     /// `detect_include_guard`, 文本以 `Arc<IncludeCacheEntry>` 零成本共享。
     fn include_resolved_file(&mut self, full_path: PathBuf, path: &str, line_no: u32) {
+        // 每个被包含的文件开一层身份宏记录；弹出时并进父层，所以父条目也知道自己嵌进了
+        // 哪些身份宏的值——「本条目能不能被下一个 TU 复用」的判据就在这一条上。
+        self.identity_scopes.borrow_mut().push(IdentityScope::default());
+        self.include_resolved_file_inner(full_path, path, line_no);
+        let popped = self.identity_scopes.borrow_mut().pop();
+        let mine = match popped {
+            Some(scope) => scope,
+            None => return,
+        };
+        if let Some(top) = self.identity_scopes.borrow_mut().last_mut() {
+            for (name, hash) in mine.reads {
+                match top.reads.iter_mut().find(|(n, _)| *n == name) {
+                    Some(slot) => {
+                        if slot.1 != hash {
+                            top.conflicted = true;
+                        }
+                    },
+                    None => top.reads.push((name, hash)),
+                }
+            }
+            if mine.conflicted {
+                top.conflicted = true;
+            }
+        }
+    }
+
+    fn include_resolved_file_inner(&mut self, full_path: PathBuf, path: &str, line_no: u32) {
         self.include_count += 1;
         let canonical = full_path.canonicalize().unwrap_or(full_path.clone());
         let key = canonical.to_string_lossy().to_string();
@@ -3697,6 +4048,7 @@ impl Preprocessor {
             return;
         }
         self.deps.push(full_path.to_string_lossy().into_owned());
+        self.deps_seen.borrow_mut().insert(full_path.to_string_lossy().into_owned());
 
         // 进程内 include 内容缓存: 命中时复用 (text, content_hash, guard),
         // 未命中时读取磁盘并填充缓存。Arc 包裹允许多处 include 共享同一份
@@ -3734,6 +4086,7 @@ impl Preprocessor {
         // 记录自身依赖 (含后续守卫/缓存命中路径): 父文件的依赖闭包
         // 必须包含子文件本身, 否则子文件变更时父条目无法失效
         self.dep_hashes.push((key.clone(), content_hash));
+        self.dep_hash_seen.borrow_mut().insert(key.clone());
 
         // include-once 守卫快路径: 记住 (content_hash, 守卫宏名),
         // hash 匹配才有效; 守卫宏已定义时跳过全部预处理。
@@ -3754,14 +4107,25 @@ impl Preprocessor {
         }
 
         // 全局类型注册表: 检查缓存
-        let macro_hash = self.hash_macro_state();
-        let cache_path = self.get_cache_path(&canonical, content_hash, macro_hash);
-
+        //
+        // 【只对主文件直接 include 的那一层建条目】。一个条目的内容是「该文件连同全部
+        // 嵌套 include 的展开结果」，逐层都写的话写盘量是 O(文件大小 × 嵌套深度)：实测
+        // 冷读 `net/core/skbuff.c`（输出 7.3 MB）新增 5964 个条目、缓存一次涨 **408 MB**
+        // （58 倍放大），而这些深层条目基本没人读：回放深度 1 的条目时嵌套部分已经内嵌
+        // 在里面，而 include guard 又保证同一文件一个 TU 内只展开一次。顺带省下的是
+        // `hash_macro_state()`（每次 include 都要排序+哈希全部宏）与整张宏表的 clone。
+        let owner_level = self.include_level;
         let bool_fixup = Self::needs_linux_stddef_bool_fixup(path);
         // linux/stddef.h 定义 enum { false = 0, true = 1 }；若 stdbool.h
         // 已将 false/true 宏化，预处理会把它变成非法的 0 = 0。
         let skip_cache =
             bool_fixup && (self.macros.contains_key("false") || self.macros.contains_key("true"));
+        let cache_path = if owner_level == 0 && !skip_cache {
+            let macro_hash = self.hash_macro_state();
+            self.get_cache_path(&canonical, content_hash, macro_hash)
+        } else {
+            None
+        };
 
         if let Some(ref cp) = cache_path {
             if !skip_cache {
@@ -3772,19 +4136,29 @@ impl Preprocessor {
                     cached_deps,
                     counter_delta,
                     cached_line_spans,
+                    cached_identity,
+                    cached_pack,
                 )) = self.load_from_cache(cp)
                 {
                     // 依赖新鲜度校验: 任一依赖文件变更即 miss (重处理)
-                    if Self::cache_deps_fresh(&cached_deps) {
+                    // 身份宏读数校：条目记的几条读数必须仍等于本轮定义指纹——跳 TU 复用
+                    // 能不能用就判在这里（没记任何读数的条目自然总是可复用）。
+                    // pack 栈入栈状态须一致: push/pop 的净效果依赖进入时的栈，
+                    // 不同则回放会算出与冷编译不同的对齐。
+                    if self.cache_deps_fresh(&cached_deps)
+                        && self.identity_reads_match(&cached_identity)
+                        && cached_pack.entry_stack == self.pack_stack
+                    {
                         // 缓存命中: 直接使用缓存的预处理输出和宏
                         self.push_out(&format!("/* #include \"{}\" (cached) */\n", path));
                         self.deps.push(full_path.to_string_lossy().into_owned());
+                        self.deps_seen.borrow_mut().insert(full_path.to_string_lossy().into_owned());
                         // 回填传递依赖: 父条目依赖闭包完整 + -MD 依赖更完整
                         for (dpath, dhash) in &cached_deps {
-                            if !self.dep_hashes.iter().any(|(p, _)| p == dpath) {
+                            if self.dep_hash_seen.borrow_mut().insert(dpath.clone()) {
                                 self.dep_hashes.push((dpath.clone(), *dhash));
                             }
-                            if !self.deps.iter().any(|d| d == dpath) {
+                            if self.deps_seen.borrow_mut().insert(dpath.clone()) {
                                 self.deps.push(dpath.clone());
                             }
                         }
@@ -3830,9 +4204,17 @@ impl Preprocessor {
                         for (name, def) in cached_macros {
                             self.macros.insert(name, def);
                         }
-                        // 缓存输出内嵌了创建时的 __COUNTER__ 值;
-                        // 回放消耗量, 使后续展开的计数器与冷缓存运行一致
+                        // 本条输出嵌进了哪些身份宏的值：并入本层，让父条目也继承这条依赖。
+                        self.adopt_identity_reads(&cached_identity);
+                        // 回放 __COUNTER__ 消耗量, 使后续展开的计数器与冷缓存运行一致
                         self.counter = self.counter.wrapping_add(counter_delta);
+                        // 回放 #pragma pack 事件: 头文件文本没有被重新扫描, 其中的
+                        // pack 指令只能靠这里补进 pack_history, 否则 packed 结构体
+                        // 会按默认对齐布局 (见 PackCacheData 注释)。
+                        for (rel, pack) in cached_pack.events {
+                            self.record_pack_event(cached_out_start + rel, pack);
+                        }
+                        self.pack_stack = cached_pack.exit_stack;
                         return;
                     }
                 }
@@ -3852,12 +4234,20 @@ impl Preprocessor {
         // 记录处理前的 line_map / 输出行数, 用于收集本头文件产生的子区间
         let line_map_before = self.line_map.len();
         let out_lines_before = self.out_lines;
+        // 记录处理前的 pack 栈/历史长度: 处理期间新增的 pack 事件要相对化后落缓存,
+        // 命中时才能按新的输出起点回放 (行号相对头文件首行输出)。
+        let pack_stack_before = self.pack_stack.clone();
+        let pack_hist_before = self.pack_history.len();
         // 记录当前宏表快照 (含值), 用于后续提取该头文件对宏表的
         // 变更集 (新增 + 重新定义 + #undef 删除)。仅记录新增会
         // 丢失覆盖定义 — 如 stddef.h 把内置 NULL 重新定义为内核
         // 版, 热缓存运行若不回放, 后续展开仍用内置版本, 输出与
         // 冷运行不一致。
-        let saved_macros: HashMap<String, MacroDef> = self.macros.clone();
+        let saved_macros: Option<FastStrMap<MacroDef>> = if cache_path.is_some() {
+            Some(self.macros.clone())
+        } else {
+            None
+        };
         // 记录处理前 __COUNTER__ 值, 用于计算本头文件的计数器消耗量
         let counter_before = self.counter;
         let saved_false = if bool_fixup { self.macros.remove("false") } else { None };
@@ -3885,9 +4275,12 @@ impl Preprocessor {
         // 产生诊断的头文件不落缓存, 下次运行重新处理并重新报诊断
         if let Some(ref cp) = cache_path {
             if !skip_cache && self.diags.len() == diags_before {
+                let Some(saved_macros) = saved_macros.as_ref() else {
+                    return;
+                };
                 let new_output = self.out[saved_out_len..].to_string();
                 // 变更集: 值被改变或新增的宏 (新增 + 重新定义)
-                let header_macros: HashMap<String, MacroDef> = self
+                let header_macros: FastStrMap<MacroDef> = self
                     .macros
                     .iter()
                     .filter(|(k, v)| {
@@ -3924,6 +4317,22 @@ impl Preprocessor {
                         )
                     })
                     .collect();
+                // 本层的身份宏读数； conflicted（同一名字读到过两个值）时不落缓存。
+                let Some(identity_reads) = self.take_identity_for_save() else {
+                    return;
+                };
+                // 处理期间的 pack 事件相对化到「头文件首行输出」, 命中回放时
+                // 用 cached_out_start + rel 还原; 退出栈整份保存以恢复 push/pop 深度。
+                let pack_cache = PackCacheData {
+                    entry_stack: pack_stack_before,
+                    events: self.pack_history[pack_hist_before..]
+                        .iter()
+                        .map(|(line, pack)| {
+                            (line.saturating_sub(out_lines_before + 1), *pack)
+                        })
+                        .collect(),
+                    exit_stack: self.pack_stack.clone(),
+                };
                 self.save_to_cache(
                     cp,
                     &new_output,
@@ -3932,6 +4341,8 @@ impl Preprocessor {
                     &dep_closure,
                     counter_delta,
                     &cached_line_spans,
+                    &identity_reads,
+                    &pack_cache,
                 );
             }
         }
@@ -4360,24 +4771,30 @@ impl Preprocessor {
         // 记录到 pack_history, 供 parser 按位置查询
         // out_line 是当前输出 (预处理后) 的行号, 与 parser 的 lex.line 对齐
         let current_out_line = if line_no > 0 { line_no } else { self.count_out_lines() };
-        if self.pack_history.last().map(|(_, p)| *p) != Some(new_pack) {
-            // 计算当前输出已经写入的行数
-            let prev_last = self.pack_history.last().map(|(l, _)| *l).unwrap_or(0);
-            // 记录条件:
-            // 1. 行号严格递增 → 正常记录
-            // 2. 同行号但新值为 None (pack 重置) → 覆盖前一条,
-            //    解决 #pragma pack(1) 和 #pragma pack() 之间无输出
-            //    导致重置被丢弃的问题 (如 ACPI 头文件).
-            if current_out_line > prev_last || (current_out_line == prev_last && new_pack.is_none())
-            {
-                // 同行号重置: 覆盖前一条 (pack(1) → 等效为无操作)
-                if current_out_line == prev_last {
-                    if let Some(last) = self.pack_history.last_mut() {
-                        *last = (current_out_line, new_pack);
-                    }
-                } else {
-                    self.pack_history.push((current_out_line, new_pack));
+        self.record_pack_event(current_out_line, new_pack);
+    }
+
+    /// 把一条 pack 变更记入 `pack_history`（按行号去重/覆盖规则）。
+    ///
+    /// 冷编译与缓存回放共用同一口径:
+    /// 1. 行号严格递增 → 正常记录;
+    /// 2. 同行号但新值为 None (pack 重置) → 覆盖前一条, 解决
+    ///    `#pragma pack(1)` 与 `#pragma pack()` 之间无输出导致重置被丢弃
+    ///    (如 ACPI 头文件);
+    /// 3. 值未变化 → 不记。
+    fn record_pack_event(&mut self, current_out_line: u32, new_pack: Option<usize>) {
+        if self.pack_history.last().map(|(_, p)| *p) == Some(new_pack) {
+            return;
+        }
+        let prev_last = self.pack_history.last().map(|(l, _)| *l).unwrap_or(0);
+        if current_out_line > prev_last || (current_out_line == prev_last && new_pack.is_none()) {
+            // 同行号重置: 覆盖前一条 (pack(1) → 等效为无操作)
+            if current_out_line == prev_last {
+                if let Some(last) = self.pack_history.last_mut() {
+                    *last = (current_out_line, new_pack);
                 }
+            } else {
+                self.pack_history.push((current_out_line, new_pack));
             }
         }
     }
@@ -5177,6 +5594,7 @@ impl Preprocessor {
                 }
 
                 if let Some(def) = self.macros.get(ident).cloned() {
+                    self.note_identity_read(ident);
                     if std::env::var("DCC_PP_DEBUG").is_ok() && ident == "asm_inline" {
                         let d = EXPAND_DEPTH.with(|c| c.get());
                         eprintln!("[pp-debug] EXPAND asm_inline depth={} file={} dis_len={} dis_has_gen={} text={:?}", d, self.file, disabled.len(), disabled.contains("GEN_BINARY_RMWcc"), &text[..text.len().min(100)]);
@@ -5192,25 +5610,34 @@ impl Preprocessor {
                             self.expanded_macros.borrow_mut().insert(ident.to_string());
                             self.macro_expand_count += 1;
                             let raw_args = self.parse_macro_args(bytes, &mut j);
-                            // 确定哪些参数被 # 或 ## 操作 (这些参数不预展开)
-                            let (stringify_params, paste_params) =
-                                self.find_special_params(&def.body, params);
-                            // 参数预展开: 未被 # / ## 引用的参数先展开。
+                            // 实参在宏体里的两种形态（C11 6.10.3.1/6.10.3.2）：
+                            //   * `#param` / `##` 的操作数 —— 用**原始** token，不预展开；
+                            //   * 普通位置 —— 用**已展开**的实参。
+                            // 同一参数可以同时出现在两种位置（内核 `BUILD_BUG_ON` 的
+                            // `condition` 既被 `#condition` 字符串化又要在断言里求值），
+                            // 所以两份必须并存。旧实现「只要出现过 # 就整份用原始文本」
+                            // 会把普通位置的嵌套宏交给「当前宏已涂蓝」的重扫，于是
+                            // `BUILD_BUG_ON(...)` 原样留在预处理输出里，被当成函数调用发
+                            // 出未定义引用。
+                            let normal_params = self.find_normal_params(&def.body, params);
+                            // 参数预展开：只展开「出现在普通位置」的参数（只被 # / ##
+                            // 使用的参数预展开会白耗 `__COUNTER__`，标准也不要求）。
                             // 必须继承当前 disabled（涂蓝）集，否则 F(F(1))
                             // 这类嵌套会在参数预展开时丢掉外层禁令而无限递归。
                             let mut expanded_args: Vec<String> = Vec::with_capacity(raw_args.len());
                             for (idx, arg) in raw_args.iter().enumerate() {
-                                if stringify_params.contains(&idx) || paste_params.contains(&idx) {
-                                    expanded_args.push(arg.clone());
-                                } else {
+                                if normal_params.contains(&idx) {
                                     expanded_args.push(self.expand_with_disabled(
                                         arg,
                                         disabled,
                                         LineMap::Scalar(map.line(nl)),
                                     ));
+                                } else {
+                                    expanded_args.push(arg.clone());
                                 }
                             }
-                            // 可变参数处理
+                            // 可变参数处理（原始形态与展开形态各拼一份）
+                            let mut final_raw_args = raw_args.clone();
                             let mut final_args = expanded_args.clone();
                             if def.variadic {
                                 // 最后一位是可变参数 (__VA_ARGS__ 或 GNU 命名)
@@ -5235,6 +5662,14 @@ impl Preprocessor {
                                     };
                                     normal.push(va_text);
                                     final_args = normal;
+                                    let mut raw_normal =
+                                        raw_args[..fixed.min(raw_args.len())].to_vec();
+                                    raw_normal.push(if raw_args.len() > fixed {
+                                        raw_args[fixed..].join(", ")
+                                    } else {
+                                        String::new()
+                                    });
+                                    final_raw_args = raw_normal;
                                 }
                             }
                             if final_args.len() == params.len() {
@@ -5251,6 +5686,7 @@ impl Preprocessor {
                                 let substituted = self.substitute_params(
                                     &def.body,
                                     params,
+                                    &final_raw_args,
                                     &final_args,
                                     def.variadic,
                                 );
@@ -5297,6 +5733,7 @@ impl Preprocessor {
                                     &def.body,
                                     params,
                                     &raw_args,
+                                    &raw_args,
                                     def.variadic,
                                 );
                                 let mut new_disabled = disabled.clone();
@@ -5315,8 +5752,8 @@ impl Preprocessor {
                                 // 补齐第二个参数为 "0"，对 __builtin_va_start 无影响。
                                 let mut args = raw_args.clone();
                                 args.push("0".to_string());
-                                let substituted =
-                                    self.substitute_params(&def.body, params, &args, def.variadic);
+                                let substituted = self.substitute_params(
+                                    &def.body, params, &args, &args, def.variadic);
                                 let mut new_disabled = disabled.clone();
                                 new_disabled.insert(ident.to_string());
                                 let rescanned = self.expand_with_disabled(
@@ -5349,6 +5786,7 @@ impl Preprocessor {
                                 let substituted = self.substitute_params(
                                     &def.body,
                                     params,
+                                    &empty_args,
                                     &empty_args,
                                     def.variadic,
                                 );
@@ -5458,11 +5896,25 @@ impl Preprocessor {
                             );
                             // 后续文本不带 disabled 集, 正常展开; 行号从当前
                             // 行继续 (Scalar 映射, 递归层级用不到物理表)
-                            format!(
-                                "{}{}",
-                                head,
-                                self.expand_macros_map(after_call, LineMap::Scalar(map.line(nl)))
-                            )
+                            //
+                            // **深度不进**：tail_call 是同一层的**顺序续接**，
+                            // 不是嵌套。若让 `after_call` 在下一层深度上展开，
+                            // 一个块里每遇到一个「简单标识符别名」宏就 +1；
+                            // policydb.c 尾部有上百个这种调用，深度爬过 128 后
+                            // 后续展开全部静默返回原文（见上面的 DEPTH_LIMIT 分支）。
+                            // 实测后果：`instrumentation_begin()` 的参数 `__COUNTER__`
+                            // 留在原地，`__ASM_BREF` 的 ## 把它拼成未定义符号
+                            // `__COUNTER__b`，objtool 报
+                            // `bad .discard.annotate_insn entry: 1 of type 3`。
+                            let depth_now = EXPAND_DEPTH.with(|d| {
+                                let v = d.get();
+                                d.set(v.saturating_sub(1));
+                                v
+                            });
+                            let tail =
+                                self.expand_macros_map(after_call, LineMap::Scalar(map.line(nl)));
+                            EXPAND_DEPTH.with(|d| d.set(depth_now));
+                            format!("{}{}", head, tail)
                         } else {
                             self.expand_with_disabled(
                                 &def.body,
@@ -5504,37 +5956,88 @@ impl Preprocessor {
         result
     }
 
-    /// 找出哪些参数被 # 或 ## 引用 (这些参数不做预展开)
-    fn find_special_params(&self, body: &str, params: &[String]) -> (Vec<usize>, Vec<usize>) {
-        let mut stringify = vec![];
-        let mut paste = vec![];
-        // 检查 #: # param
+    /// 找出哪些参数在**普通位置**出现过（既不是 `#param` 的操作数，也不是 `##`
+    /// 的操作数）。
+    ///
+    /// 只有这些参数需要按标准预展开：`#`/`##` 用的那一份必须是原始 token，而
+    /// 普通位置的嵌套宏必须现在就展开——等替换体重新扫描时，当前宏已经进了
+    /// 禁用集（paint blue），嵌在里面的同名宏（`__BUILD_BUG_ON_NOT_POWER_OF_2`
+    /// 里的 `BUILD_BUG_ON`）就再也不会展开。
+    ///
+    /// 旧实现用的是子串匹配（`body.contains("# param")`），既分不清
+    /// 「只被 # 用」与「两种位置都用」，也分不清 `#` 与 `##`。这里改成先切 token
+    /// 再判位置；字符串字面量整体算一个 token（里面的 `#` 不是字符串化算子）。
+    fn find_normal_params(&self, body: &str, params: &[String]) -> Vec<usize> {
+        let toks = Self::macro_body_tokens(body);
+        let mut normal = vec![];
         for (idx, param) in params.iter().enumerate() {
-            let p1 = format!("# {}", param);
-            let p2 = format!("#{}", param);
-            if body.contains(&p1) || body.contains(&p2) {
-                stringify.push(idx);
-            }
-        }
-        // 检查 ##: param ## 或 ## param
-        for (idx, param) in params.iter().enumerate() {
-            // 简单检查: 参数名两侧是否有 ##
-            let patterns = [
-                format!("{} ##", param),
-                format!("{}##", param),
-                format!("## {}", param),
-                format!("##{}", param),
-            ];
-            for pat in &patterns {
-                if body.contains(pat.as_str()) {
-                    if !paste.contains(&idx) {
-                        paste.push(idx);
-                    }
+            for (i, t) in toks.iter().enumerate() {
+                if t != param {
+                    continue;
+                }
+                let prev_hash = i > 0 && (toks[i - 1] == "#" || toks[i - 1] == "##");
+                let next_paste = i + 1 < toks.len() && toks[i + 1] == "##";
+                if !prev_hash && !next_paste {
+                    normal.push(idx);
                     break;
                 }
             }
         }
-        (stringify, paste)
+        normal
+    }
+
+    /// 把宏体切成 token（标识符/数字/字符串或字符字面量/`#`/`##`/其它单字符）。
+    /// 只需要区分「`#` 算不算算子」，不需要完整的翻译阶段 3。
+    fn macro_body_tokens(body: &str) -> Vec<String> {
+        let b = body.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let q = c;
+                let start = i;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(body[start..i].to_string());
+                continue;
+            }
+            if c == b'#' {
+                if i + 1 < b.len() && b[i + 1] == b'#' {
+                    out.push("##".to_string());
+                    i += 2;
+                } else {
+                    out.push("#".to_string());
+                    i += 1;
+                }
+                continue;
+            }
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                out.push(body[start..i].to_string());
+                continue;
+            }
+            out.push((c as char).to_string());
+            i += 1;
+        }
+        out
     }
 
     fn parse_macro_args(&self, bytes: &[u8], pos: &mut usize) -> Vec<String> {
@@ -5615,6 +6118,7 @@ impl Preprocessor {
         &self,
         body: &str,
         params: &[String],
+        raw_args: &[String],
         args: &[String],
         variadic: bool,
     ) -> String {
@@ -5648,10 +6152,11 @@ impl Preprocessor {
                 body = Self::handle_va_opt(&body, va_empty);
             }
         }
-        // 第一步: 处理 # (字符串化) — 必须在 ## 之前, 否则参数名被替换后 # 找不到模式
-        let result = self.handle_stringify(&body, params, args);
-        // 第二步: 处理 ## (令牌拼接)
-        let result = self.handle_paste(&result, params, args, variadic);
+        // 第一步: 处理 # (字符串化) — 按标准用**原始**实参 token（stringify_arg 自己
+        // 负责去掉多余空白）；必须在 ## 之前, 否则参数名被替换后 # 找不到模式
+        let result = self.handle_stringify(&body, params, raw_args);
+        // 第二步: 处理 ## (令牌拼接) — 同样用**原始**实参 token
+        let result = self.handle_paste(&result, params, raw_args, variadic);
         // 第三步: 普通参数替换（单次扫描，实参视为不透明，避免 *d 被二次替换成 **d）
         let mut result = result;
         result = Self::replace_all_params(&result, params, args);
@@ -6021,14 +6526,82 @@ impl Preprocessor {
         result
     }
 
-    /// 将参数值转为字符串字面量 (转义 " 和 \；换行/连续空白折叠为单空格，符合 C # 规则)
+    /// 将参数值转为字符串字面量 (换行/连续空白折叠为单空格，符合 C11 6.10.3.2p2)
+    ///
+    /// 只在**字符串字面量/字符常量内部**把 `"` 与 `\` 各自前置一个 `\`；
+    /// 字面量外面的反斜杠保持原样 —— 内核 `.S` 里的 GAS 参数引用（`\reg`）
+    /// 经 `__stringify` 后必须仍是单反斜杠。
+    ///
+    /// 缺陷现场：`include/drm/drm_print.h` 的 `drm_WARN_ON()` 用
+    /// `"drm_WARN_ON(" __stringify(x) ")"` 打印条件，而 `x` 展开后带着
+    /// `BUILD_BUG_ON_ZERO(...)` 的消息字符串。只给 `"` 补 `\`、不给 `\` 双写，
+    /// 会把内层已经转义好的 `\"` 变成 `\\"`；重新词法分析时那个 `"` 提前
+    /// 闭合字符串，剩下的 `is true\"` 变成游离 token（`\` 记 Invalid），于是
+    /// 紧随其后的函数定义报出一串 E0001/E0006（`intel_cdclk.c` 43 条）。
     fn stringify_arg(arg: &str) -> String {
         let collapsed: String = arg.split_whitespace().collect::<Vec<_>>().join(" ");
-        // 与 GCC 一致: # 操作符只转义 `"`, 不转义 `\`.
-        // GCC 的 # 不会对 \ 做双写, 这对内核 .S 文件中 GAS 参数引用 (如 \reg)
-        // 经 __stringify 展开后保持单反斜杠至关重要.
-        let escaped = collapsed.replace('"', "\\\"");
-        format!("\"{}\"", escaped)
+        let chars: Vec<char> = collapsed.chars().collect();
+        let mut out = String::with_capacity(collapsed.len() + 2);
+        out.push('"');
+        let mut in_str = false;
+        let mut in_chr = false;
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_str {
+                match ch {
+                    '\\' => {
+                        // 字面量里的转义对 `\X`: 反斜杠双写, 引号再前置一个反斜杠
+                        out.push_str("\\\\");
+                        if i + 1 < chars.len() {
+                            let next = chars[i + 1];
+                            if next == '"' {
+                                out.push_str("\\\"");
+                            } else {
+                                out.push(next);
+                            }
+                            i += 1;
+                        }
+                    },
+                    '"' => {
+                        out.push_str("\\\"");
+                        in_str = false;
+                    },
+                    _ => out.push(ch),
+                }
+            } else if in_chr {
+                match ch {
+                    '\\' => {
+                        out.push_str("\\\\");
+                        if i + 1 < chars.len() {
+                            out.push(chars[i + 1]);
+                            i += 1;
+                        }
+                    },
+                    // GCC 对字符常量只双写 `\`, 不转义 `'`
+                    '\'' => {
+                        out.push('\'');
+                        in_chr = false;
+                    },
+                    _ => out.push(ch),
+                }
+            } else {
+                match ch {
+                    '"' => {
+                        in_str = true;
+                        out.push_str("\\\"");
+                    },
+                    '\'' => {
+                        in_chr = true;
+                        out.push('\'');
+                    },
+                    _ => out.push(ch),
+                }
+            }
+            i += 1;
+        }
+        out.push('"');
+        out
     }
 
     /// 替换文本中的独立标识符（跳过字符串/字符常量，避免 ENTRY 类宏破坏字面量）
@@ -6126,6 +6699,7 @@ impl Preprocessor {
             if after.starts_with('(') {
                 let end = after.find(')').unwrap_or(0);
                 let name = after[1..end].trim();
+                self.note_identity_read(name);
                 let val = if self.macros.contains_key(name) { "1" } else { "0" };
                 result = format!("{}{}{}", &result[..pos], val, &after[end + 1..]);
             } else {
@@ -6133,6 +6707,7 @@ impl Preprocessor {
                     .find(|c: char| !c.is_alphanumeric() && c != '_')
                     .unwrap_or(after.len());
                 let name = &after[..name_end];
+                self.note_identity_read(name);
                 let val = if self.macros.contains_key(name) { "1" } else { "0" };
                 result = format!("{}{}{}", &result[..pos], val, &after[name_end..]);
             }
@@ -6499,13 +7074,207 @@ impl Preprocessor {
 
     fn eval_int_expr(&mut self, expr: &str) -> i64 {
         let expr = expr.trim();
+        // 【短路】先按顶层连接符切一刀，被跳过的那一侧**完全不求值**（见
+        // [`Self::eval_lazy_top`] 的头注）。切不开时下面这条路径与历史行为逐字相同。
+        if let Some(v) = self.eval_lazy_top(expr) {
+            return v;
+        }
         // 替换未知标识符为 0，可能发出 -Wundef 警告
         let expr = self.replace_unknown_idents(expr);
         // 递归下降求值
         let mut pos = 0;
         let bytes = expr.as_bytes();
 
-        Self::parse_ternary(bytes, &mut pos)
+        // 调用方只做 `!= 0` 判定，所以这里把位模式截回 i64 无影响。
+        Self::parse_ternary(bytes, &mut pos).to_i64()
+    }
+
+    /// 在**顶层**（括号深度 0、不在字符/字符串字面量里）按 C 的结合强度从最松的开始
+    /// 找 `,` → `?:` → `||` → `&&`，找到一个就把式子拆成两逐半求值，并且**短路**：
+    /// `A || B` 在 A 非零时不算 B，`A && B` 在 A 为零时不算 B，
+    /// `C ? A : B` 只算 `C` 选中那一支。
+    ///
+    /// 为什么必须短路而不是整式一次评完：`-Wundef` 只该警告「真正被读到」的未定义
+    /// 宏，而原先 `replace_unknown_idents` 先把**整行**里的未知标识符一律换成 `0`
+    /// 并逐个警告，然后才求值 —— 于是永远读不到的那一侧也刷了警告。实测
+    /// （localmodconfig 全树 2 536 条 `W0202: "__GLIBC__"`，gcc 同旗标 0 条）就来自
+    /// 这两个形状：
+    /// ```c
+    /// /* include/uapi/linux/stat.h:7 —— __KERNEL__ 已在命令行定义 */
+    /// #if defined(__KERNEL__) || !defined(__GLIBC__) || (__GLIBC__ < 2)
+    /// /* include/uapi/linux/coda.h:100 —— 前半截已为真 */
+    /// #if !defined(_UQUAD_T_) && (!defined(__GLIBC__) || __GLIBC__ < 2)
+    /// ```
+    /// 只在顶层切。`?:` 也必须切，否则内核里那一族字节序判据全线误报（实测
+    /// localmodconfig 全树 656 条，gcc 同旗标 0 条）：
+    /// ```c
+    /// /* include/uapi/sound/asound.h:561 —— cond 为假，`==` 那一支根本不该被读到 */
+    /// #if defined(__BYTE_ORDER) ? __BYTE_ORDER == __BIG_ENDIAN : defined(__BIG_ENDIAN)
+    /// ```
+    /// 切点顺序按结合强度排：`?:` 比 `||`/`&&` 松、比 `,` 紧，所以
+    /// `A || B ? C : D` 会在 `?` 处切成 `cond = A || B`（cond 内部再递归走 `||` 那
+    /// 条），而不是先在 `||` 处切错结合。GNU 的 `C ?: D`（省略中间目）不在这里处理，
+    /// 直接回落整行路径，保持历史取值不变。
+    fn eval_lazy_top(&mut self, s: &str) -> Option<i64> {
+        // 整式被一尾括号包住时先把这层括号摘掉再看能不能切：
+        // `!defined(_UQUAD_T_) && (!defined(__GLIBC__) || __GLIBC__ < 2)` 的后半截坐在括号里，
+        // 不摘就切不到那个 `||`，而 gcc 在括号内一样短路（实测本形 gcc 不警告）。
+        let mut s = s;
+        loop {
+            let t = s.trim();
+            if t.len() < 2 || !t.starts_with('(') || !t.ends_with(')') {
+                break;
+            }
+            // 必须确认开头的 `(` 的配对 `)` 就是最后一字符，否则 `(a) || (b)` 会被错剔。
+            let bytes = t.as_bytes();
+            let mut d = 0_i32;
+            let mut closed_at_end = false;
+            for (i, ch) in bytes.iter().enumerate() {
+                match ch {
+                    b'(' => d += 1,
+                    b')' => {
+                        d -= 1;
+                        if d == 0 {
+                            closed_at_end = i == bytes.len() - 1;
+                            break;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !closed_at_end {
+                break;
+            }
+            s = &t[1..t.len() - 1];
+        }
+        let b = s.as_bytes();
+        let mut depth = 0_i32;
+        let mut i = 0_usize;
+        let mut q_at: Option<usize> = None;
+        let mut comma_at: Option<usize> = None;
+        let mut or_at: Option<usize> = None;
+        let mut and_at: Option<usize> = None;
+        while i < b.len() {
+            match b[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'\'' => {
+                    i += 1;
+                    while i < b.len() && b[i] != b'\'' {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                },
+                b'"' => {
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                },
+                b'?' if depth == 0 => {
+                    if q_at.is_none() {
+                        q_at = Some(i);
+                    }
+                },
+                b',' if depth == 0 => {
+                    if comma_at.is_none() {
+                        comma_at = Some(i);
+                    }
+                },
+                b'|' if depth == 0 && i + 1 < b.len() && b[i + 1] == b'|' => {
+                    if or_at.is_none() {
+                        or_at = Some(i);
+                    }
+                    i += 1;
+                },
+                b'&' if depth == 0 && i + 1 < b.len() && b[i + 1] == b'&' => {
+                    if and_at.is_none() {
+                        and_at = Some(i);
+                    }
+                    i += 1;
+                },
+                _ => {},
+            }
+            i += 1;
+        }
+        // 优先级：逗号比 `?:` 松，`?:` 比 `||` 松，`||` 比 `&&` 松 —— 必须先在**最松**
+        // 的那个切。
+        if let Some(p) = comma_at {
+            let lv = self.eval_int_expr(&s[..p]);
+            let _ = lv;
+            return Some(self.eval_int_expr(s[p + 1..].trim()));
+        }
+        if let Some(q) = q_at {
+            // 找与这个 `?` 配对的 `:`：嵌套的 `?`/`:` 用计数抵消，括号/字面量内部的
+            // 一律不看（深度 != 0）。
+            let mut nest = 1_usize;
+            let mut d2 = 0_i32;
+            let mut j = q + 1;
+            let mut col_at: Option<usize> = None;
+            while j < b.len() {
+                match b[j] {
+                    b'(' => d2 += 1,
+                    b')' => d2 -= 1,
+                    b'\'' => {
+                        j += 1;
+                        while j < b.len() && b[j] != b'\'' {
+                            if b[j] == b'\\' {
+                                j += 1;
+                            }
+                            j += 1;
+                        }
+                    },
+                    b'"' => {
+                        j += 1;
+                        while j < b.len() && b[j] != b'"' {
+                            if b[j] == b'\\' {
+                                j += 1;
+                            }
+                            j += 1;
+                        }
+                    },
+                    b'?' if d2 == 0 => nest += 1,
+                    b':' if d2 == 0 => {
+                        nest -= 1;
+                        if nest == 0 {
+                            col_at = Some(j);
+                            break;
+                        }
+                    },
+                    _ => {},
+                }
+                j += 1;
+            }
+            let Some(c) = col_at else {
+                // `?:` 配不上对：这行本来就读不通，留给整行路径按历史行为处理。
+                return None;
+            };
+            let then_txt = s[q + 1..c].trim();
+            if then_txt.is_empty() {
+                // GNU `C ?: D`，取值等价于 `C || D`；这里不展开，回落整行路径。
+                return None;
+            }
+            let cond = self.eval_int_expr(&s[..q]);
+            return Some(if cond != 0 {
+                self.eval_int_expr(then_txt)
+            } else {
+                self.eval_int_expr(s[c + 1..].trim())
+            });
+        }
+        if let Some(p) = or_at {
+            let lv = self.eval_int_expr(&s[..p]);
+            return Some(if lv != 0 { 1 } else { self.eval_int_expr(s[p + 2..].trim()) });
+        }
+        if let Some(p) = and_at {
+            let lv = self.eval_int_expr(&s[..p]);
+            return Some(if lv == 0 { 0 } else { self.eval_int_expr(s[p + 2..].trim()) });
+        }
+        None
     }
 
     fn replace_unknown_idents(&mut self, expr: &str) -> String {
@@ -6621,7 +7390,7 @@ impl Preprocessor {
     }
 
     // 三元: cond ? then : else
-    fn parse_ternary(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_ternary(bytes: &[u8], pos: &mut usize) -> PPInt {
         let cond = Self::parse_or_expr(bytes, pos);
         Self::skip_ws(bytes, pos);
         if *pos < bytes.len() && bytes[*pos] == b'?' {
@@ -6632,41 +7401,40 @@ impl Preprocessor {
                 *pos += 1;
             }
             let else_val = Self::parse_ternary(bytes, pos);
-            if cond != 0 {
-                then_val
-            } else {
-                else_val
-            }
+            // 两个分支按通常算术转换合并类型，再取值。
+            let (t, e, uns) = then_val.promote(else_val);
+            let v = if cond.v != 0 { t } else { e };
+            PPInt { v, uns }
         } else {
             cond
         }
     }
 
-    fn parse_or_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_or_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_and_expr(bytes, pos);
         Self::skip_ws(bytes, pos);
         while *pos + 1 < bytes.len() && bytes[*pos] == b'|' && bytes[*pos + 1] == b'|' {
             *pos += 2;
             let rhs = Self::parse_and_expr(bytes, pos);
-            val = if val != 0 || rhs != 0 { 1 } else { 0 };
+            val = PPInt::signed((val.v != 0 || rhs.v != 0) as i64);
             Self::skip_ws(bytes, pos);
         }
         val
     }
 
-    fn parse_and_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_and_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_bit_or(bytes, pos);
         Self::skip_ws(bytes, pos);
         while *pos + 1 < bytes.len() && bytes[*pos] == b'&' && bytes[*pos + 1] == b'&' {
             *pos += 2;
             let rhs = Self::parse_bit_or(bytes, pos);
-            val = if val != 0 && rhs != 0 { 1 } else { 0 };
+            val = PPInt::signed((val.v != 0 && rhs.v != 0) as i64);
             Self::skip_ws(bytes, pos);
         }
         val
     }
 
-    fn parse_bit_or(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_bit_or(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_bit_xor(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
@@ -6676,7 +7444,9 @@ impl Preprocessor {
                 && (*pos + 1 >= bytes.len() || bytes[*pos + 1] != b'|')
             {
                 *pos += 1;
-                val |= Self::parse_bit_xor(bytes, pos);
+                let rhs = Self::parse_bit_xor(bytes, pos);
+                let (a, b, uns) = val.promote(rhs);
+                val = PPInt { v: a | b, uns };
             } else {
                 break;
             }
@@ -6684,13 +7454,15 @@ impl Preprocessor {
         val
     }
 
-    fn parse_bit_xor(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_bit_xor(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_bit_and(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
             if *pos < bytes.len() && bytes[*pos] == b'^' {
                 *pos += 1;
-                val ^= Self::parse_bit_and(bytes, pos);
+                let rhs = Self::parse_bit_and(bytes, pos);
+                let (a, b, uns) = val.promote(rhs);
+                val = PPInt { v: a ^ b, uns };
             } else {
                 break;
             }
@@ -6698,7 +7470,7 @@ impl Preprocessor {
         val
     }
 
-    fn parse_bit_and(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_bit_and(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_eq_expr(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
@@ -6708,7 +7480,9 @@ impl Preprocessor {
                 && (*pos + 1 >= bytes.len() || bytes[*pos + 1] != b'&')
             {
                 *pos += 1;
-                val &= Self::parse_eq_expr(bytes, pos);
+                let rhs = Self::parse_eq_expr(bytes, pos);
+                let (a, b, uns) = val.promote(rhs);
+                val = PPInt { v: a & b, uns };
             } else {
                 break;
             }
@@ -6716,17 +7490,37 @@ impl Preprocessor {
         val
     }
 
-    fn parse_eq_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    /// 相等比较：任一侧无符号则按 `u64` 比，否则按 `i64` 比。
+    fn eq_vals(a: PPInt, b: PPInt) -> PPInt {
+        let (x, y, uns) = a.promote(b);
+        let eq = if uns { x == y } else { (x as i64) == (y as i64) };
+        PPInt::signed(eq as i64)
+    }
+
+    /// 有序比较，语义同 `eq_vals`。
+    fn cmp_vals(a: PPInt, b: PPInt) -> std::cmp::Ordering {
+        let (x, y, uns) = a.promote(b);
+        if uns {
+            x.cmp(&y)
+        } else {
+            (x as i64).cmp(&(y as i64))
+        }
+    }
+
+    fn parse_eq_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_cmp_expr(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
             if *pos + 1 < bytes.len() {
                 if bytes[*pos] == b'=' && bytes[*pos + 1] == b'=' {
                     *pos += 2;
-                    val = (val == Self::parse_cmp_expr(bytes, pos)) as i64;
+                    let rhs = Self::parse_cmp_expr(bytes, pos);
+                    val = Self::eq_vals(val, rhs);
                 } else if bytes[*pos] == b'!' && bytes[*pos + 1] == b'=' {
                     *pos += 2;
-                    val = (val != Self::parse_cmp_expr(bytes, pos)) as i64;
+                    let rhs = Self::parse_cmp_expr(bytes, pos);
+                    let eq = Self::eq_vals(val, rhs);
+                    val = PPInt::signed((eq.v == 0) as i64);
                 } else {
                     break;
                 }
@@ -6737,7 +7531,7 @@ impl Preprocessor {
         val
     }
 
-    fn parse_cmp_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_cmp_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_shift_expr(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
@@ -6752,13 +7546,15 @@ impl Preprocessor {
                 if op != "none" {
                     *pos += len;
                     let rhs = Self::parse_shift_expr(bytes, pos);
-                    val = match op {
-                        "lt" => (val < rhs) as i64,
-                        "gt" => (val > rhs) as i64,
-                        "le" => (val <= rhs) as i64,
-                        "ge" => (val >= rhs) as i64,
+                    let ord = Self::cmp_vals(val, rhs);
+                    let r = match op {
+                        "lt" => ord == std::cmp::Ordering::Less,
+                        "gt" => ord == std::cmp::Ordering::Greater,
+                        "le" => ord != std::cmp::Ordering::Greater,
+                        "ge" => ord != std::cmp::Ordering::Less,
                         _ => unreachable!(),
                     };
+                    val = PPInt::signed(r as i64);
                 } else {
                     break;
                 }
@@ -6769,20 +7565,25 @@ impl Preprocessor {
         val
     }
 
-    fn parse_shift_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_shift_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_add_expr(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
-            if *pos + 1 < bytes.len() {
-                if bytes[*pos] == b'<' && bytes[*pos + 1] == b'<' {
-                    *pos += 2;
-                    val <<= Self::parse_add_expr(bytes, pos);
-                } else if bytes[*pos] == b'>' && bytes[*pos + 1] == b'>' {
-                    *pos += 2;
-                    val >>= Self::parse_add_expr(bytes, pos);
+            let is_shl = *pos + 1 < bytes.len() && bytes[*pos] == b'<' && bytes[*pos + 1] == b'<';
+            let is_shr = *pos + 1 < bytes.len() && bytes[*pos] == b'>' && bytes[*pos + 1] == b'>';
+            if is_shl || is_shr {
+                *pos += 2;
+                // 移位结果的类型只跟左操作数走；x86 的移位指令取 cl 的低 6 位，
+                // gcc 在 `#if` 里同样如此（`1 << 64` 得 1）。
+                let n = (Self::parse_add_expr(bytes, pos).v as u32) & 63;
+                let v = if is_shl {
+                    val.v.wrapping_shl(n)
+                } else if val.uns {
+                    val.v >> n
                 } else {
-                    break;
-                }
+                    ((val.v as i64) >> n) as u64
+                };
+                val = PPInt { v, uns: val.uns };
             } else {
                 break;
             }
@@ -6790,17 +7591,28 @@ impl Preprocessor {
         val
     }
 
-    fn parse_add_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_add_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_mul_expr(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
             if *pos < bytes.len() {
-                if bytes[*pos] == b'+' {
+                if bytes[*pos] == b'+' || bytes[*pos] == b'-' {
+                    let sub = bytes[*pos] == b'-';
                     *pos += 1;
-                    val += Self::parse_mul_expr(bytes, pos);
-                } else if bytes[*pos] == b'-' {
-                    *pos += 1;
-                    val -= Self::parse_mul_expr(bytes, pos);
+                    let rhs = Self::parse_mul_expr(bytes, pos);
+                    let (a, b, uns) = val.promote(rhs);
+                    let v = if uns {
+                        if sub {
+                            a.wrapping_sub(b)
+                        } else {
+                            a.wrapping_add(b)
+                        }
+                    } else if sub {
+                        (a as i64).wrapping_sub(b as i64) as u64
+                    } else {
+                        (a as i64).wrapping_add(b as i64) as u64
+                    };
+                    val = PPInt { v, uns };
                 } else {
                     break;
                 }
@@ -6811,22 +7623,29 @@ impl Preprocessor {
         val
     }
 
-    fn parse_mul_expr(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_mul_expr(bytes: &[u8], pos: &mut usize) -> PPInt {
         let mut val = Self::parse_unary(bytes, pos);
         loop {
             Self::skip_ws(bytes, pos);
             if *pos < bytes.len() {
-                if bytes[*pos] == b'*' {
+                let op = bytes[*pos];
+                if op == b'*' || op == b'/' || op == b'%' {
                     *pos += 1;
-                    val *= Self::parse_unary(bytes, pos);
-                } else if bytes[*pos] == b'/' {
-                    *pos += 1;
-                    let d = Self::parse_unary(bytes, pos);
-                    val = if d != 0 { val / d } else { 0 };
-                } else if bytes[*pos] == b'%' {
-                    *pos += 1;
-                    let d = Self::parse_unary(bytes, pos);
-                    val = if d != 0 { val % d } else { 0 };
+                    let rhs = Self::parse_unary(bytes, pos);
+                    let (a, b, uns) = val.promote(rhs);
+                    // `#if` 的整数运算按平台语义回绕（gcc 同样是 wrap）。debug 构建
+                    // 开着溢出检查，裸 `*=` 会让 lmathlib.c 这类含大常量乘法的
+                    // 头在预处理阶段直接 panic，而 release 构建静默通过 —— 同一个
+                    // 输入在两种构建下「一个报错一个不报」，判据就失去意义。
+                    let v = match (op, uns) {
+                        (b'*', true) => a.wrapping_mul(b),
+                        (b'*', false) => (a as i64).wrapping_mul(b as i64) as u64,
+                        (b'/', true) => a.checked_div(b).unwrap_or(0),
+                        (b'/', false) => (a as i64).checked_div(b as i64).unwrap_or(0) as u64,
+                        (b'%', true) => a.checked_rem(b).unwrap_or(0),
+                        _ => (a as i64).checked_rem(b as i64).unwrap_or(0) as u64,
+                    };
+                    val = PPInt { v, uns };
                 } else {
                     break;
                 }
@@ -6837,16 +7656,22 @@ impl Preprocessor {
         val
     }
 
-    fn parse_unary(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_unary(bytes: &[u8], pos: &mut usize) -> PPInt {
         Self::skip_ws(bytes, pos);
         if *pos < bytes.len() {
             if bytes[*pos] == b'!' {
                 *pos += 1;
-                return if Self::parse_unary(bytes, pos) == 0 { 1 } else { 0 };
+                let v = Self::parse_unary(bytes, pos);
+                return PPInt::signed((v.v == 0) as i64);
             }
             if bytes[*pos] == b'-' {
                 *pos += 1;
-                return -Self::parse_unary(bytes, pos);
+                let v = Self::parse_unary(bytes, pos);
+                // 一元负号保持操作数的符号性（C11 6.5.3.3）。
+                return PPInt {
+                    v: v.v.wrapping_neg(),
+                    uns: v.uns,
+                };
             }
             if bytes[*pos] == b'+' {
                 *pos += 1;
@@ -6854,7 +7679,11 @@ impl Preprocessor {
             }
             if bytes[*pos] == b'~' {
                 *pos += 1;
-                return !Self::parse_unary(bytes, pos);
+                let v = Self::parse_unary(bytes, pos);
+                return PPInt {
+                    v: !v.v,
+                    uns: v.uns,
+                };
             }
             if bytes[*pos] == b'(' {
                 *pos += 1;
@@ -6869,15 +7698,15 @@ impl Preprocessor {
         Self::parse_primary(bytes, pos)
     }
 
-    fn parse_primary(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_primary(bytes: &[u8], pos: &mut usize) -> PPInt {
         Self::skip_ws(bytes, pos);
         // 宽字符常量 L'...'
         if *pos + 1 < bytes.len() && bytes[*pos] == b'L' && bytes[*pos + 1] == b'\'' {
             *pos += 1; // skip L
-            return Self::parse_char_const(bytes, pos);
+            return PPInt::signed(Self::parse_char_const(bytes, pos));
         }
         if *pos < bytes.len() && bytes[*pos] == b'\'' {
-            return Self::parse_char_const(bytes, pos);
+            return PPInt::signed(Self::parse_char_const(bytes, pos));
         }
         Self::parse_number(bytes, pos)
     }
@@ -6912,7 +7741,7 @@ impl Preprocessor {
         val
     }
 
-    fn parse_number(bytes: &[u8], pos: &mut usize) -> i64 {
+    fn parse_number(bytes: &[u8], pos: &mut usize) -> PPInt {
         Self::skip_ws(bytes, pos);
         let start = *pos;
         if *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
@@ -6925,11 +7754,17 @@ impl Preprocessor {
             // 规则不在这里复制 —— 走 [`crate::cpp::const_text`] 真源 (多基数 / C++14
             // `'` 分隔符 / u·l 后缀)。旧实现缺 `0o` 前缀, 于是 `#if 0o17` 会折成 0
             // 而**走错条件编译分支** (静默错值, 不是干净拒绝)。
-            crate::cpp::const_text::parse_integer_literal_text(s)
-                .map(|v| v as i64)
-                .unwrap_or(0)
+            // 数值仍按上游口径装进 `PPInt`：64 位无符号位模式 + 符号性，否则
+            // `#if ((ULONG_MAX >> 31) >> 31) >= 3` 会判假。真源能解析 64 位全宽，
+            // 不再有 `u64::from_str_radix` 失败后静默变 0 那一支。
+            let v = crate::cpp::const_text::parse_integer_literal_text(s).unwrap_or(0) as u64;
+            let body = crate::tokens::strip_int_suffix(s);
+            let sfx = &s[body.len()..];
+            let has_unsigned = sfx.chars().any(|c| c == 'u' || c == 'U');
+            let uns = has_unsigned || v > i64::MAX as u64;
+            PPInt { v, uns }
         } else {
-            0
+            PPInt::signed(0)
         }
     }
 
@@ -7315,6 +8150,16 @@ impl Preprocessor {
     }
 
     fn is_known_attribute(attr: &str) -> bool {
+        // GCC 的「保留标识符」写法：`__fallthrough__` 与 `fallthrough` 是同一个属性
+        // （手册明说两侧下划线形式等价），所以 `__has_attribute(…)` 的查询名必须先
+        // 归一化再比。这一步必须在**唯一入口**上做：早先只比裸名时，内核
+        // `include/linux/compiler_attributes.h:214` 的
+        //     `#if __has_attribute(__fallthrough__)`
+        // 被 dcc 答成 0 ⇒ 内核退到 `#else` 支 `do {} while (0)  /* fallthrough */`，
+        // 而那条只能靠注释识别（dcc 不做）⇒ 实测 localmodconfig 全树刷出 44 185 条
+        // W0501（gcc 同配置只有个位数）。两条路径（展开时的 5441 行与整行替换的
+        // `replace_has_attr_like`）都走本函数，改这一处就同时罩住。
+        let attr = attr.trim().trim_matches('_');
         matches!(
             attr,
             "packed"
@@ -7485,6 +8330,12 @@ impl Preprocessor {
     // 缓存值: 预处理输出 + 宏定义
 
     fn init_cache_dir() -> Option<PathBuf> {
+        // 单测注入的临时缓存根 (见 `CacheRootGuard`): 生产构建里这段恒不存在。
+        #[cfg(test)]
+        if let Some(root) = CACHE_ROOT_OVERRIDE.with(|c| c.borrow().clone()) {
+            let cache = root.join(".dcc").join("cache");
+            return fs::create_dir_all(&cache).ok().map(|_| cache);
+        }
         // 尝试创建 ~/.dcc/cache/
         if let Ok(home) = std::env::var("HOME") {
             let cache = PathBuf::from(home).join(".dcc").join("cache");
@@ -7509,6 +8360,18 @@ impl Preprocessor {
         let mut names: Vec<&String> = self.macros.keys().collect();
         names.sort();
         // 预处理语义变更时须 bump 此版本，避免复用过期 include 缓存
+        // V15: 「身份宏」（kbuild 逐 TU 不样的 KBUILD_*）不再把**值**烘进键里，只留
+        //      「定没定义」——谁真读了它由条目自带的 IDREAD 读数逐项校（见
+        //      `TU_IDENTITY_MACROS`）。旧版每个内核 TU 都带着不同的 -DKBUILD_BASENAME，
+        //      于是每个 TU 的键都不同、~1300 个头部条目全 miss（实测冷读一个内核
+        //      TU 的 -E 要 137-170 s）。这一版改了键的含义，旧条目必然 miss（名字里含
+        //      版本号字符串，自动作废），无需手工清缓存。
+        // V14: 把「当前编译器二进制的身份」也混进来（与 compile 缓存共用
+        //      `incremental::hash_compiler_binary`）。本版改了 `logical_lines`：
+        //      未闭合的块注释不再提前结束一directive（宏体内跨行注释），而旧缓存里
+        //      存着按旧规则切出来的预处理输出 —— 真树实测：修好后重跑仍报同一个
+        //      `expected type`，因为 12 GB 旧缓存在回放。光靠版本号 bump 仍要求
+        //      “记得改常量”，进指纹才是机制。
         // V13: 将 include_level 纳入缓存键, 使同一头文件在不同嵌套
         //     深度被 include 时拥有独立的缓存条目, 避免
         //     __INCLUDE_LEVEL__ 值被固化错误。
@@ -7516,7 +8379,12 @@ impl Preprocessor {
         //     命中时先删后插回放; 旧版只回放新增宏, 丢失对已存在宏的
         //     覆盖 (如 stddef.h 重新定义内置 NULL), 导致冷/热缓存运行
         //     输出不一致。
-        let mut hash = Self::hash_content("DCC_PREPROCESSOR_CACHE_V13");
+        let mut hash = Self::hash_content("DCC_PREPROCESSOR_CACHE_V15");
+        // 编译器身份：换dcc 就必须作废（见上面 V14 的理由）
+        let mut id_hasher = std::collections::hash_map::DefaultHasher::new();
+        crate::incremental::hash_compiler_binary(&mut id_hasher);
+        hash ^= std::hash::Hasher::finish(&id_hasher);
+        hash = hash.wrapping_mul(0x100000001b3);
         // __INCLUDE_LEVEL__: 不同嵌套深度必须独立缓存
         hash ^= self.include_level as u64;
         hash = hash.wrapping_mul(0x100000001b3);
@@ -7524,6 +8392,14 @@ impl Preprocessor {
             let def = &self.macros[name];
             hash ^= Self::hash_content(name);
             hash = hash.wrapping_mul(0x100000001b3);
+            // 身份宏：只烘「定没定义」，不烘值。它们的值逐 TU 不同，而真会读到它们的
+            // 文件只有几个（读数存进条目的 IDREAD 段，命中时逐项校；一个条目能进回放
+            // 就说明它嵌进去的身份宏值和本轮一致）。
+            if TU_IDENTITY_MACROS.contains(&name.as_str()) {
+                hash ^= u64::from(def.params.is_some());
+                hash = hash.wrapping_mul(0x100000001b3);
+                continue;
+            }
             if let Some(params) = &def.params {
                 for param in params {
                     hash ^= Self::hash_content(param);
@@ -7550,17 +8426,32 @@ impl Preprocessor {
         Some(cache_dir.join(cache_name))
     }
 
-    /// 校验缓存条目的依赖闭包是否新鲜: 逐个重读依赖文件并比对内容哈希。
-    /// 任一文件变更/缺失即失效 (依赖感知失效, 修复传递依赖陈旧问题)。
-    fn cache_deps_fresh(deps: &[(String, u64)]) -> bool {
+    /// 缓存条目的依赖闭包是否新鲜：逐个比对依赖文件的内容哈希（任一文件变更/缺失即失效，
+    /// 这是依赖感知失效，修的是传递依赖陈旧问题）。
+    ///
+    /// **同一个路径本轮只读一次**：一次冷读内核 TU 要回放 ~1300 个缓存条目，每个条目又带
+    /// 几百个依赖，不记忆就是上百万次全文件 `read+hash`（`perf` 实冷读 `net/core/sock.c`
+    /// 量到 175 s，`memcmp`/`memmove`/`malloc` 合计占一半）。记忆的有效期 = 一个
+    /// `Preprocessor` 实例 = 一次编译；单次编译内源文件不会变，与旧实现「读磁盘当前内容
+    /// 比对」在本轮里等价。拿不到内容仍判不新鲜（与旧行为一致）。
+    fn cache_deps_fresh(&self, deps: &[(String, u64)]) -> bool {
+        let mut memo = self.dep_fresh_memo.borrow_mut();
         for (path, hash) in deps {
             // 内置 intrinsics 头为伪路径 (编译期内置, 内容恒定), 跳过实读
             if path.starts_with("<builtin:") {
                 continue;
             }
+            if let Some(&known) = memo.get(path.as_str()) {
+                if known != *hash {
+                    return false;
+                }
+                continue;
+            }
             match fs::read_to_string(path) {
                 Ok(content) => {
-                    if Self::hash_content(&content) != *hash {
+                    let got = Self::hash_content(&content);
+                    memo.insert(path.clone(), got);
+                    if got != *hash {
                         return false;
                     }
                 },
@@ -7670,22 +8561,107 @@ impl Preprocessor {
         a.params == b.params && a.body == b.body && a.variadic == b.variadic
     }
 
+    /// 本轮某个身份宏的定义指纹；未定义记 0（FNV-1a 对真实定义不会出 0，当哨兵用）。
+    fn identity_def_hash(&self, name: &str) -> u64 {
+        let def = match self.macros.get(name) {
+            None => return 0,
+            Some(d) => d,
+        };
+        let mut h = Self::hash_content(name);
+        if let Some(params) = &def.params {
+            for p in params {
+                h ^= Self::hash_content(p);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h ^= Self::hash_content(&def.body);
+        h ^ u64::from(def.variadic)
+    }
+
+    /// 展开/条件求值读到某个名字时调用：只有身份宏才记账。
+    fn note_identity_read(&self, name: &str) {
+        if !TU_IDENTITY_MACROS.contains(&name) {
+            return;
+        }
+        let hash = self.identity_def_hash(name);
+        let mut stack = self.identity_scopes.borrow_mut();
+        if let Some(top) = stack.last_mut() {
+            match top.reads.iter_mut().find(|(n, _)| n == name) {
+                Some(slot) => {
+                    if slot.1 != hash {
+                        // 同一个名字在本层被读到过两个值（文件自己重定义了它）：
+                        // 分不清哪个才是「外来的」，这一份就不落缓存。
+                        top.conflicted = true;
+                    }
+                },
+                None => top.reads.push((name.to_string(), hash)),
+            }
+        }
+    }
+
+    /// 命中前的校：条目记下的每一条读数都必须等于本轮的定义指纹。
+    fn identity_reads_match(&self, recorded: &[(String, u64)]) -> bool {
+        recorded
+            .iter()
+            .all(|(name, hash)| self.identity_def_hash(name) == *hash)
+    }
+
+    /// 回放一个命中条目时，把它记的读数并入本层（父层因此继承子层的依赖）。
+    fn adopt_identity_reads(&self, recorded: &[(String, u64)]) {
+        let mut stack = self.identity_scopes.borrow_mut();
+        if let Some(top) = stack.last_mut() {
+            for (name, hash) in recorded {
+                match top.reads.iter_mut().find(|(n, _)| n == name) {
+                    Some(slot) => {
+                        if slot.1 != *hash {
+                            top.conflicted = true;
+                        }
+                    },
+                    None => top.reads.push((name.clone(), *hash)),
+                }
+            }
+        }
+    }
+
+    /// 本层现在能否落一份缓存：取该写入的读数；本层 conflicted 时返 `None`（不落）。
+    fn take_identity_for_save(&self) -> Option<Vec<(String, u64)>> {
+        let stack = self.identity_scopes.borrow();
+        stack.last().filter(|s| !s.conflicted).map(|s| s.reads.clone())
+    }
+
     fn load_from_cache(&self, cache_path: &Path) -> Option<MacroCacheData> {
         let content = fs::read_to_string(cache_path).ok()?;
         let mut lines = content.lines();
-
-        // 第一行: 标记
-        if lines.next()? != "DCC_CACHE_V7" {
+    
+        // 第一行: 标记（V9：多了 PACK 段，旧条目直接当 miss）
+        if lines.next()? != "DCC_CACHE_V9" {
             return None;
         }
-
+    
         // 第二行: COUNTER_DELTA <n> — 本头文件处理期间的 __COUNTER__ 消耗量
         let line = lines.next()?;
         let counter_delta = {
             let rest = line.strip_prefix("COUNTER_DELTA\t")?;
             rest.trim().parse().unwrap_or(0)
         };
-
+    
+        // IDREAD 段: <宏名>\t<当时该宏的定义指纹（未定义记 0）>。空段是常态（绝大多数
+        // 文件从不读身份宏），那时候条目在所有 TU 里都可复用。
+        let mut identity = Vec::new();
+        if lines.next()? != "IDREAD" {
+            return None;
+        }
+        for line in lines.by_ref() {
+            if line == "END_IDREAD" {
+                break;
+            }
+            if let Some((n, h)) = line.split_once('\t') {
+                if let Ok(hash) = u64::from_str_radix(h, 16) {
+                    identity.push((n.to_string(), hash));
+                }
+            }
+        }
+    
         // DEPS 段: <path>\t<hash_hex>
         let mut deps = Vec::new();
         if lines.next()? != "DEPS" {
@@ -7744,6 +8720,32 @@ impl Preprocessor {
             }
         }
 
+        // PACK 段: 头文件处理期间的 #pragma pack 状态。
+        // ENTRY\t<栈顶 n|-> 后跟 EVENTS 段 (<rel>\t<n|-> 逐行) 与 STACK 段 (<n|-> 逐行)。
+        let mut pack = PackCacheData::default();
+        if lines.next()? != "PACK" {
+            return None;
+        }
+        let entry_line = lines.next()?;
+        pack.entry_stack = Self::parse_pack_stack(entry_line.strip_prefix("ENTRY\t")?)?;
+        if lines.next()? != "EVENTS" {
+            return None;
+        }
+        for line in lines.by_ref() {
+            if line == "END_EVENTS" {
+                break;
+            }
+            let (rel, val) = line.split_once('\t')?;
+            pack.events
+                .push((rel.trim().parse().ok()?, Self::parse_pack_value(val)?));
+        }
+        for line in lines.by_ref() {
+            if line == "END_PACK" {
+                break;
+            }
+            pack.exit_stack.push(Self::parse_pack_value(line)?);
+        }
+
         // 读取宏定义
         let mut macros = Vec::new();
         for line in lines {
@@ -7778,7 +8780,51 @@ impl Preprocessor {
             }
         }
 
-        Some((output, macros, removed, deps, counter_delta, line_spans))
+        Some((
+            output,
+            macros,
+            removed,
+            deps,
+            counter_delta,
+            line_spans,
+            identity,
+            pack,
+        ))
+    }
+
+    /// 解析缓存里的 pack 值: `-` 表示 None (默认对齐), 其余为十进制对齐。
+    fn parse_pack_value(s: &str) -> Option<Option<usize>> {
+        let s = s.trim();
+        if s == "-" {
+            Some(None)
+        } else {
+            s.parse::<usize>().ok().map(Some)
+        }
+    }
+
+    /// 解析 pack 栈: 逗号分隔的 `-`/十进制值, 空串表示空栈。
+    fn parse_pack_stack(s: &str) -> Option<Vec<Option<usize>>> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut stack = Vec::new();
+        for part in s.split(',') {
+            stack.push(Self::parse_pack_value(part)?);
+        }
+        Some(stack)
+    }
+
+    /// 序列化 pack 栈 (与 `parse_pack_stack` 对称)。
+    fn format_pack_stack(stack: &[Option<usize>]) -> String {
+        stack
+            .iter()
+            .map(|p| match p {
+                Some(n) => n.to_string(),
+                None => "-".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7786,14 +8832,22 @@ impl Preprocessor {
         &self,
         cache_path: &Path,
         output: &str,
-        macros: &HashMap<String, MacroDef>,
+        macros: &FastStrMap<MacroDef>,
         removed: &[String],
         deps: &[(String, u64)],
         counter_delta: u32,
         line_spans: &[(u32, String, u32, u32)],
+        identity: &[(String, u64)],
+        pack: &PackCacheData,
     ) {
-        let mut content = String::from("DCC_CACHE_V7\n");
+        let mut content = String::from("DCC_CACHE_V9\n");
         content.push_str(&format!("COUNTER_DELTA\t{}\n", counter_delta));
+        // 本条输出真读到过的身份宏（名字 + 当时定义指纹），命中时逐项校。
+        content.push_str("IDREAD\n");
+        for (name, hash) in identity {
+            content.push_str(&format!("{}\t{:x}\n", name, hash));
+        }
+        content.push_str("END_IDREAD\n");
         content.push_str("DEPS\n");
         for (p, h) in deps {
             content.push_str(&format!("{}\t{:x}\n", p, h));
@@ -7811,6 +8865,27 @@ impl Preprocessor {
             content.push_str(&format!("{}\t{}\t{}\t{}\n", rel, file, src_start, count));
         }
         content.push_str("END_LINESPANS\n");
+        // PACK 段: 命中时据此重建 pack_history 并恢复 pack 栈深度。
+        content.push_str("PACK\n");
+        content.push_str(&format!(
+            "ENTRY\t{}\n",
+            Self::format_pack_stack(&pack.entry_stack)
+        ));
+        content.push_str("EVENTS\n");
+        for (rel, val) in &pack.events {
+            match val {
+                Some(n) => content.push_str(&format!("{}\t{}\n", rel, n)),
+                None => content.push_str(&format!("{}\t-\n", rel)),
+            }
+        }
+        content.push_str("END_EVENTS\n");
+        for val in &pack.exit_stack {
+            match val {
+                Some(n) => content.push_str(&format!("{}\n", n)),
+                None => content.push_str("-\n"),
+            }
+        }
+        content.push_str("END_PACK\n");
 
         for (name, def) in macros {
             // 格式: NAME\tPARAMS\tVARIADIC\tBODY
@@ -7831,10 +8906,41 @@ impl Preprocessor {
     }
 }
 
+// include 缓存根的单测注入点。下面两条缓存回归用例要把缓存写到临时目录, 但**不能**
+// 用 `std::env::set_var("HOME", ..)` 去做这个隔离:
+//   1. libtest 在同一进程里多线程跑用例, `set_var` 与并发 `var` 在 glibc 层就是数据
+//      竞争 —— `setenv` 重写 environ 那一格时, 另一线程刚 `getenv` 拿到的指针可能正被
+//      覆盖。症状是"偶发一条用例红, 重跑又绿", 且线程数一改一改。
+//   2. `HOME` 设了不还: 用例结尾 `remove_dir_all` 之后, 进程里剩下所有用例的缓存根都
+//      指向一个不存在的目录, 缓存静默失效 —— 用例之间因此互相可见, 结果取决于交错顺序。
+// 与 `tests/common/harness.rs` 里"旋钮一律随子进程下发"是同一条纪律: 进程环境一个字都
+// 不改。`preprocess` 不起线程, 所以只对本线程可见的 thread-local 注入足够。
+#[cfg(test)]
+thread_local! {
+    static CACHE_ROOT_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// 守卫存活期间, 本线程 `init_cache_dir` 用指定根当缓存根; 离开作用域自动复原。
+#[cfg(test)]
+struct CacheRootGuard;
+
+#[cfg(test)]
+fn set_cache_root(root: &Path) -> CacheRootGuard {
+    CACHE_ROOT_OVERRIDE.with(|c| *c.borrow_mut() = Some(root.to_path_buf()));
+    CacheRootGuard
+}
+
+#[cfg(test)]
+impl Drop for CacheRootGuard {
+    fn drop(&mut self) {
+        CACHE_ROOT_OVERRIDE.with(|c| *c.borrow_mut() = None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::preprocess;
-    use super::{MacroDef, PchBundle, PchOptions};
+    use super::{set_cache_root, MacroDef, PchBundle, PchOptions, Preprocessor};
     use crate::cli::{Abi, Arch, Os, StdMode, TargetTriple};
     use std::path::PathBuf;
 
@@ -7845,6 +8951,7 @@ mod tests {
             vendor: "unknown".into(),
             os: Os::Linux,
             abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
         }
     }
 
@@ -8325,6 +9432,19 @@ mod tests {
         let diags = out.diags;
         assert!(diags.is_empty(), "{diags:?}");
         assert!(output.contains("\"malloc(sizeof(int) + 1)\""), "output: {output}");
+    }
+
+    /// `#` 对已转义的字面量必须双写反斜杠: `\"` → `\\\"`.
+    /// 只补引号不补反斜杠会把内层字面量提前截断再重新分词, 余下的字符
+    /// 变成游离 token (`intel_cdclk.c` 的 `drm_WARN_ON()` 嵌套
+    /// `BUILD_BUG_ON_ZERO` 消息, 43 条 E0001/E0006).
+    #[test]
+    fn stringify_escapes_backslash_inside_literals() {
+        assert_eq!(Preprocessor::stringify_arg(r#"a "b\"c" d"#), r#""a \"b\\\"c\" d""#);
+        // 字符常量只双写 `\`, `'` 不转义 (与 GCC 一致)
+        assert_eq!(Preprocessor::stringify_arg(r"'\''"), r#""'\\''""#);
+        // 字面量外面的反斜杠 (`.S` 的 GAS 参数引用) 保持单个
+        assert_eq!(Preprocessor::stringify_arg(r"\reg"), r#""\reg""#);
     }
 
     /// M19: __COUNTER__ 单调递增, 每次访问自增
@@ -9600,6 +10720,12 @@ n\
     }
 
     /// 续接行合并时记录覆盖的物理行范围 (phys_start/phys_end)
+    ///
+    /// 拼接结果必须是 `ab` 而不是 `a b`：C11 5.1.1.2p2 删除的是「反斜杠 + 换行」
+    /// 这两个字符，不是换成空白。旧实现补一个空格，`#define S "abc\` + `def"`
+    /// 因此变成 `"abc def"`（值多一个空格）；更糟的是引号里的续行根本不被识别，
+    /// 宏体截在行尾、续行作为游离 token 落到文件作用域（gcc-torture 的
+    /// `compile/limits-stringlit.c` 报 `E0003: expected type, got Number`）。
     #[test]
     fn logical_lines_track_physical_spans() {
         let lines = super::Preprocessor::logical_lines("a\\\nb\nc\n", false, false);
@@ -9616,6 +10742,43 @@ n\
         assert_eq!(lines[2].text, "");
         assert_eq!(lines[2].phys_start, 4);
         assert_eq!(lines[2].phys_end, 4);
+    }
+
+    /// 【未闭合块注释不提前结束 directive】内核 `include/linux/printk.h` 的
+    /// `__printk_index_emit` 在宏体里夹了一段跨行注释，注释中间行**不带**行尾 `\`。
+    /// gcc 把未闭合的注释当成「逻辑行还没完」，于是整段宏体属于同一个 `#define`；
+    /// 旧实现只看行尾 `\`，在 `/*` 那行就结束定义，后半截宏体以游离 token 落到文件
+    /// 作用域（症状：`error[E0003]: expected type, got RBrace` 指向 `printk.h:441` 的
+    /// 巨列号，同时调用点展开被挖空），直接卡住 `scripts/mod/devicetable-offsets.s`。
+    #[test]
+    fn unterminated_block_comment_continues_the_directive() {
+        // printk.h 的原形状：注释中间行不带行尾 `\`，其余每一行（含 `*/` 行与 `}` 行）都带，
+        // 只有最后的 `} while (0)` 不带 —— 它才是这条 directive 的结尾。
+        let lines = super::Preprocessor::logical_lines(
+            "#define M(x) \\\n\tdo { \\\n\t\tif (1) { \\\n\t\t\t/*\n\t\t\t * one\n\t\t\t * two\n\t\t\t */ \\\n\t\t\tstatic const int e = 1; \\\n\t\t} \\\n\t} while (0)\n",
+            false,
+            false,
+        );
+        // 整段 `#define` 必须是**一条**逻辑行（旧行为：在 `/*` 那行断开，后面泄露成多行）。
+        let def = lines.iter().find(|l| l.text.starts_with("#define")).expect("有 #define 逻辑行");
+        assert!(
+            def.text.contains("static const int e = 1;"),
+            "宏体必须吃进注释之后的那行，实际: {:?}",
+            def.text
+        );
+        assert!(
+            !def.text.contains('\\'),
+            "续行符必须被摘掉（泄露到输出里就是上次真树报同一错的原因），实际: {:?}",
+            def.text
+        );
+        // 注释之后的 `} while (0)` 不属于这条 directive（它在 `}` 行结束），但不能
+        // 以游离 token 的形式单独成为一行。
+        let stray: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.text.trim() == "} while (0)")
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(stray.is_empty(), "宏体尾巴泄露成了独立逻辑行: {:?}", stray);
     }
 
     /// 续接行后的 #error 必须报物理行号 (bug 2 回归)
@@ -9660,8 +10823,8 @@ n\
         let hdr = dir.join("bad.h");
         fs::write(&hdr, "#error broken header\n").unwrap();
         let src = "#include \"bad.h\"\nint x;\n";
-        // 隔离 HOME: 缓存写入临时目录, 不污染 ~/.dcc/cache
-        std::env::set_var("HOME", dir.join("home"));
+        // 隔离缓存根: 写进临时目录, 既不碰 ~/.dcc/cache, 也不动进程环境
+        let _cache_root = set_cache_root(&dir.join("home"));
         for i in 0..2 {
             let out = preprocess(
                 src.as_bytes(),
@@ -9690,6 +10853,75 @@ n\
                 out.diags
             );
         }
+        // 注入必须真的生效: 回不到任何缓存根时, 本用例只是重跑两遍源码, 上面两条
+        // 断言空过。缓存目录由 `init_cache_dir` 惰性创建, 所以只能在事后查。
+        let cache_dir = dir.join("home").join(".dcc").join("cache");
+        assert!(cache_dir.is_dir(), "缓存根注入失效: {} 不存在", cache_dir.display());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// include 缓存命中时必须回放 `#pragma pack` 历史。
+    ///
+    /// 命中缓存时头文件文本不再被扫描, 其中的 `#pragma pack(1)` 不会被
+    /// `handle_pragma_pack` 执行; 若不回放, `pack_history` 只剩主文件那几条,
+    /// 头文件里的 packed 结构体会按默认对齐布局 (内核 ACPI 的
+    /// `struct acpi_table_fadt` 因此从 0x114 变 0x148, memset 溢出清掉
+    /// `acpi_gbl_root_table_list`)。
+    #[test]
+    fn include_cache_replays_pragma_pack_history() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("dcc_cache_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hdr = dir.join("packed.h");
+        fs::write(
+            &hdr,
+            "#pragma pack(1)\nstruct P { char c; int i; };\n#pragma pack()\n",
+        )
+        .unwrap();
+        let src = "#include \"packed.h\"\nint p_size(void) { return sizeof(struct P); }\n";
+        let _cache_root = set_cache_root(&dir.join("home"));
+        let mut histories = Vec::new();
+        for i in 0..2 {
+            let out = preprocess(
+                src.as_bytes(),
+                "cache-pack.c",
+                std::slice::from_ref(&dir),
+                &[],
+                &[],
+                &[],
+                &[],
+                StdMode::Gnu11,
+                &[],
+                false,
+                &PchOptions::default(),
+                false,
+                false,
+                &crate::cli::TargetTriple::host(),
+                &[],
+                128,
+                false,
+                false, // warn_undef
+                0,     // opt_level
+            );
+            let cached = out.text.contains("(cached)");
+            assert_eq!(cached, i == 1, "run {i}: 缓存命中状态不符 (第二遍应命中)\n{}", out.text);
+            assert!(
+                out.pack_history.iter().any(|(_, p)| *p == Some(1)),
+                "run {i}: pack_history 丢了头文件里的 pack(1): {:?}",
+                out.pack_history
+            );
+            histories.push(out.pack_history.clone());
+        }
+        assert_eq!(histories[0], histories[1], "冷/热缓存的 pack_history 不一致");
+        let cache_dir = dir.join("home").join(".dcc").join("cache");
+        assert!(
+            fs::read_dir(&cache_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false),
+            "{} 里无缓存条目 —— 缓存未启用, 本用例的命中断言将空过",
+            cache_dir.display()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9709,7 +10941,7 @@ n\
         .unwrap();
         fs::write(&b, "#ifndef B_H\n#define B_H\n#define B_VAL 42\n#endif\n").unwrap();
         let src = "#include \"A.h\"\nint v = A_VAL;\n";
-        std::env::set_var("HOME", dir.join("home"));
+        let _cache_root = set_cache_root(&dir.join("home"));
         let out1 = preprocess(
             src.as_bytes(),
             "nested-dep.c",
@@ -9732,6 +10964,16 @@ n\
             0,     // opt_level
         );
         assert!(out1.text.contains("(42 + 10)"), "run 1: {}", out1.text);
+        // 缓存必须确实落了盘: 注入失效时下面那条失效断言会退化成"本就没缓存,
+        // 重跑一遍源码", 永远成立 —— 宁可红在这里, 也不让它空过。
+        let cache_dir = dir.join("home").join(".dcc").join("cache");
+        assert!(
+            fs::read_dir(&cache_dir)
+                .map(|mut rd| rd.next().is_some())
+                .unwrap_or(false),
+            "{} 里无缓存条目 —— 缓存未启用, 本用例的失效断言将空过",
+            cache_dir.display()
+        );
         // 修改嵌套头文件 B.h, 父条目 A.h 的 DEPS 校验必须使其失效
         fs::write(&b, "#ifndef B_H\n#define B_H\n#define B_VAL 52\n#endif\n").unwrap();
         let out2 = preprocess(
