@@ -4876,6 +4876,8 @@ impl Lower {
                         };
                         text.push_str(&format!("[{}]", t));
                     },
+                    // 省略/未知边界 `[]` 直接发成 `[]` (不完整数组声明, C 合法)。
+                    crate::cpp::parser::ArrayDim::Unknown => text.push_str("[]"),
                 }
             }
             // 类构造 `T x(args)` 在 C 里是「声明 + 显式调 ctor」两步: 声明处只占位,

@@ -10,8 +10,16 @@
 // returned by an lvalue-ref conversion; rvalue ref only binds an rvalue-ref conversion). Verified
 // dcc vs g++: `vrange &mut = vr;` => rc=0 (binds to the object returned by `operator vrange&()`),
 // `const vrange &mut = vr;` same.
+//
+// Later (hash-table/vec) this helper gained a second axis: a **by-value** conversion operator
+// returning the target class, whose result is a prvalue temporary that `const T &` / `T &&` may
+// bind ([dcl.init.ref]/5 + [class.temporary]/1). `hash_map::iterator::reference_pair`'s
+// `template<typename K, typename V> operator std::pair<K,V>() const` (gcc/hash-map.h:277) is that
+// shape. The original D350 guard — by-value conversions must NOT bind a non-const lvalue
+// reference — is preserved on the new axis too.
 
-/// Shape test: `coerce_to` gained a reference-binding-via-conversion-operator branch.
+/// Shape test: `coerce_to` gained a reference-binding-via-conversion-operator branch,
+/// and the helper still carries both axes with their own value-category guards.
 #[test]
 fn d350_reference_binding_via_conversion_operator_is_wired() {
     let s = include_str!("cpp/sema.rs");
@@ -26,11 +34,18 @@ fn d350_reference_binding_via_conversion_operator_is_wired() {
             && s.contains("self.convert_source_to_class_target(src, target, false, ctx)?"),
         "D350: coerce_to must try the source conversion operator before the converting-ctor fallback"
     );
-    // The helper only accepts reference-returning conversion operators.
+    // Axis (a): reference-returning conversion operator, with the original value-category guard
+    // (rvalue-ref target needs an rvalue-ref conversion; non-const lvalue-ref target an lvalue-ref
+    // conversion).
     assert!(
-        s.contains("let Some(CxxType::Class(ret_class)) = ret.pointee() else {")
+        s.contains("if let Some(CxxType::Class(ret_class)) = ret.pointee() {")
             && s.contains("if !to_cv.is_const && !matches!(ret, CxxType::LValueRef { .. })"),
-        "D350: helper must require a reference-returning conversion operator and honor value category"
+        "D350: helper must keep the reference-returning axis and honor value category"
+    );
+    // Axis (b): by-value conversion operator is a separate branch, not a widening of (a).
+    assert!(
+        s.contains("} else if let Some(ret_class) = by_value_class {"),
+        "D350+: by-value conversion operators must be a distinct, explicitly guarded axis"
     );
 }
 
@@ -52,16 +67,19 @@ fn d350_upstream_conversion_machinery_untouched() {
 }
 
 /// Residual test: a *by-value* conversion operator (`operator vrange()`) still does NOT satisfy a
-/// non-const lvalue reference (binding a non-const lvalue ref to a temporary is illegal in C++ and
-/// was never claimed by this fix); that gap (const-ref + materialized temporary) is out of scope.
+/// non-const lvalue reference (binding a non-const lvalue ref to a temporary is illegal in C++).
+/// On axis (b) this is an explicit early `continue`, not an incidental consequence of skipping all
+/// by-value returns — the helper now does accept them, but only for const lvalue / rvalue refs.
 #[test]
 fn d350_residual_by_value_conversion_to_nonconst_lvalue_ref_still_rejected() {
-    // The helper explicitly skips non-reference return types for the binding, so it cannot turn a
-    // by-value conversion into a non-const lvalue-reference binding.
     let s = include_str!("cpp/sema.rs");
     assert!(
-        s.contains("let Some(CxxType::Class(ret_class)) = ret.pointee() else {")
-            && s.contains("continue;"),
-        "D350 residual: by-value conversion operators are skipped (no non-const lvalue ref to temporary)"
+        s.contains("CxxType::LValueRef { to_cv, .. } if !to_cv.is_const => continue"),
+        "D350 residual: the by-value axis must explicitly reject non-const lvalue refs"
+    );
+    // And the reference-returning axis keeps its own non-const-lvalue-ref guard.
+    assert!(
+        s.contains("if !to_cv.is_const && !matches!(ret, CxxType::LValueRef { .. })"),
+        "D350 residual: the reference axis keeps its value-category guard"
     );
 }

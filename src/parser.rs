@@ -19063,6 +19063,11 @@ self.fold_array_dim(e)
         // `[-Wdiscarded-qualifiers]` 那一族 warning（`rc=0` 落产物）⇒ 本户一字不问；
         // 复用 🟢 `D1024` 的同一枚判据（`types_compatible` 钻进所指类型）。
         if let (Type::Ptr(rq), Type::Ptr(aq)) = (&ret, &actual) {
+            // C11 6.5.16.1/1 的 `void *` 一格：与实参分支共用同一判据
+            // (实测 `void *f (void) { return (char*)p + i; }` 曾被误报 E1207)。
+            if Self::d1024_void_ptr_assignable(rq, aq) {
+                return;
+            }
             if Self::types_compatible(&rq.base, &aq.base) {
                 return;
             }
@@ -19444,6 +19449,10 @@ self.fold_array_dim(e)
             // 只差**限定符**的那一对指针（`const int *` 喂 `int *`）宿主交的是另一族 warning
             // （实测 `A10`/`B4`/`C9`/`C10` 全 `rc=0` 落产物）⇒ 本户一字不问，那一格按实数留残面。
             if let (Type::Ptr(pq), Type::Ptr(aq)) = (&param, &actual) {
+                // C11 6.5.16.1/1 的 `void *` 一格 (与 return 分支共用同一判据)。
+                if Self::d1024_void_ptr_assignable(pq, aq) {
+                    continue;
+                }
                 if Self::types_compatible(&pq.base, &aq.base) {
                     continue;
                 }
@@ -22726,6 +22735,19 @@ self.fold_array_dim(e)
     ///
     /// 保持不动的两条（实测与 gcc 一致，别再改）：pointee 的限定符**要紧**
     /// （`const int*` vs `int*` 两边都是 0）；`unsigned long` vs `unsigned long int` 两边都是 1。
+    /// C11 6.5.16.1/1：赋值兼容里的 `void *` 一格。`types_compatible` 问的是 6.2.7
+    /// 的「兼容类型」(`void *` 只与 `void *` 兼容，见下面那段实测)，不能拿它答
+    /// 赋值兼容：实参传递与 `return` 都必须单独认这一格，否则连 dcc 自己的
+    /// `dccpp_runtime.c` (`memcpy (char *, char *, n)` / `void *f(){ return char*; }`)
+    /// 都会撞 E1205 / E1207。限定符按赋值方向收，函数指针不在此列。
+    fn d1024_void_ptr_assignable(param: &QualType, actual: &QualType) -> bool {
+        let p_void = matches!(&param.base, Type::Void);
+        let a_void = matches!(&actual.base, Type::Void);
+        let neither_fn = !matches!(&param.base, Type::Func(..))
+            && !matches!(&actual.base, Type::Func(..));
+        (p_void || a_void) && neither_fn && param.quals.contains(actual.quals)
+    }
+
     fn types_compatible(a: &Type, b: &Type) -> bool {
         let a = match a {
             Type::Atomic(inner) => &inner.base,

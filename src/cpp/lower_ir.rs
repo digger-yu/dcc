@@ -5874,7 +5874,26 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             // 右值是派生类而形参是基类引用 (`g (D {})` 绑 `const B&`) → [dcl.init.ref]/5
             // 物化的是**派生对象本体**, 引用绑它的子对象, 于是临时量按实参类型开,
             // 地址再经 `bind_referent_addr` 加偏移。按所指宽度存派生对象是静默截断。
-            let as_derived = needs_base_offset_adjustment(&arg_expr.ty, pt);
+            //
+            // D(hash-table/vec): 「两个不同类」不等于「派生→基」。`needs_base_offset_
+            // adjustment` 只比 ClassId, 会把**用户定义转换**产生的临时量
+            // (`hash_map::iterator::reference_pair` → `const std::pair<…>&`,
+            // gcc/hash-map.h:277 的按值 `operator std::pair<K,V>()`) 也判成派生,
+            // 于是按 242 开槽再拿 263 当基类要偏移, `find_base_layout` 找不到 ⇒
+            // `reference binding a class 242 object to 263, which is not a base class`。
+            // 正确判据是查**类层级真源**: 只有 `find_base_layout(from, to)` 命中时
+            // 才有子对象偏移可加; 其余一律按 `inner` 物化 (UDC 结果已在 sema 侧
+            // 转成目标类 prvalue, 或本就是同型绑定), 不做偏移。
+            let as_derived = match (
+                class_of_object_type(&arg_expr.ty),
+                class_of_object_type(pt),
+            ) {
+                (Some(from), Some(to)) if from != to => self
+                    .lowerer
+                    .find_base_layout(from, to)?
+                    .is_some(),
+                _ => false,
+            };
             let temp_ty = if as_derived { &arg_expr.ty } else { inner };
             let ir_ty = self.lowerer.lower_type(temp_ty)?;
             let value = self.lower_expr(arg_id)?;
@@ -7466,6 +7485,19 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             _ => {
                 if matches!(obj_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(object_id);
+                }
+                // D599/A1: `&Call(f, args)` 取「函数调用结果的地址」。C++ 里对按值返回的
+                // 类/标量取地址是 ill-formed, 但 GCC 借 `ALWAYS_INLINE` (如
+                // `mode_to_precision` 直接 `return mode_precision[mode];` 返回 const 数组元素
+                // 这个左值) 把它等价于「取被内联返回的那个左值的地址」。对转译器而言, 把调用
+                // 结果物化进一枚崭新栈槽再取其地址 (temporary materialization) 即得到合法 C;
+                // 被返回对象若是 const (如 `mode_precision`), 拷贝语义与源一致 (读通过指针
+                // 得到的是同值拷贝)。这把 `address of non-addressable object` 这一层
+                // (common-targhooks/gcc-main/… 共 9 个 driver TU) 解锁。
+                if let HirExprKind::Call { .. } = &obj_expr.kind {
+                    let val = self.lower_expr(object_id)?;
+                    let ir_ty = self.lowerer.lower_type(&obj_expr.ty)?;
+                    return self.materialize_ref_temp(val, &ir_ty);
                 }
                 Err(LowerIrError::Unsupported("address of non-addressable object".to_string()))
             },
@@ -11330,6 +11362,70 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(())
     }
 
+    /// 内联短路求值: 把 `&&` / `||` 条件直接降级成「真值分支到 `true_bb`、短路到
+    /// `false_bb`」的直线控制流, 而不是 [`Self::lower_logical_and`] 那种「结果变量 +
+    /// 汇聚块」的形状。
+    ///
+    /// 为什么需要它: `lower_logical_and` 会把 `a && b && c` 拆成 `and_then/and_else/
+    /// and_merge` 多块, 并把**第一个操作数** `a` 的分支放在循环头块上。重建层
+    /// (`rebuild_cycle`) 看到循环头块按 `a` 分支、两个后继都在循环体内, 就无法把
+    /// 出口边 (`end_bb`) 识别成循环出口, 于是退化成 `while (1) { if (a) … }` 且短路
+    /// 假路漏掉 `break` —— 结果把**循环后继语句**内联进短路假路、并以 `continue` 收尾,
+    /// 形成死循环 (实测 gcc.cc `set_progname` 的
+    /// `while (p != s && p[-1] != '/' && p[-1] != '\\')` 死循环 + 运行时 191 个未定义符号)。
+    ///
+    /// 本函数产出的形状与 C 前端一致: 头块直接 `je exit; …; jmp header`, 重建层能正确
+    /// 识别循环头与出口边, 因此 `if` (都走到 `then`/`else`)、`while`/`do-while`/`for`
+    /// (真值走到循环体、短路走到出口) 都能被结构化重建。
+    ///
+    /// 末级叶子前调用 `run_condition_exit` (销毁条件里的临时量), 与 `lower_while` 等
+    /// 原本「`lower_truth` 之后、`set_term` 之前」的同口径一致; 空 `cond_exit` 时跳过。
+    fn lower_cond_br(
+        &mut self,
+        cond_id: HirExprId,
+        true_bb: &str,
+        false_bb: &str,
+        cond_exit: &[HirStmtId],
+    ) -> Result<(), LowerIrError> {
+        let e = self.get_expr(cond_id)?;
+        match &e.kind {
+            HirExprKind::BinaryOp {
+                op: BinaryOp::LogicalAnd,
+                lhs: l,
+                rhs: r,
+            } => {
+                // a && b: 先求 a; 假 → 短路出口, 真 → 继续求 b。
+                let mid = self.unique_bb("and_mid");
+                self.lower_cond_br(*l, &mid, false_bb, cond_exit)?;
+                self.current_bb = mid;
+                self.lower_cond_br(*r, true_bb, false_bb, cond_exit)
+            },
+            HirExprKind::BinaryOp {
+                op: BinaryOp::LogicalOr,
+                lhs: l,
+                rhs: r,
+            } => {
+                // a || b: 先求 a; 真 → 短路出口(整体真), 假 → 继续求 b。
+                let mid = self.unique_bb("or_mid");
+                self.lower_cond_br(*l, true_bb, &mid, cond_exit)?;
+                self.current_bb = mid;
+                self.lower_cond_br(*r, true_bb, false_bb, cond_exit)
+            },
+            _ => {
+                let v = self.lower_truth(cond_id)?;
+                if !cond_exit.is_empty() {
+                    self.run_condition_exit(cond_exit)?;
+                }
+                self.set_term(Terminator::Branch {
+                    cond: v,
+                    t: true_bb.to_string(),
+                    f: false_bb.to_string(),
+                });
+                Ok(())
+            },
+        }
+    }
+
     fn lower_while(
         &mut self,
         cond_id: HirExprId,
@@ -11353,13 +11449,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // 条件块
         self.current_bb = cond_bb.clone();
-        let cond = self.lower_truth(cond_id)?;
-        self.run_condition_exit(cond_exit)?;
-        self.set_term(Terminator::Branch {
-            cond,
-            t: body_bb.clone(),
-            f: end_bb.clone(),
-        });
+        // 内联短路: 循环头块直接分支到循环体 / 出口, 让重建层正确识别循环出口边
+        // (见 [`Self::lower_cond_br`] 注释的死循环根因)。
+        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
 
         // 循环体
         self.break_stack.push(end_bb.clone());
@@ -11417,13 +11509,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // cond: true -> body, false -> end
         self.current_bb = cond_bb.clone();
-        let cond = self.lower_truth(cond_id)?;
-        self.run_condition_exit(cond_exit)?;
-        self.set_term(Terminator::Branch {
-            cond,
-            t: body_bb.clone(),
-            f: end_bb.clone(),
-        });
+        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
 
         self.current_bb = end_bb;
         Ok(())
@@ -11465,13 +11551,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // cond
         self.current_bb = cond_bb.clone();
         if let Some(cond_id) = cond {
-            let cond_val = self.lower_truth(cond_id)?;
-            self.run_condition_exit(cond_exit)?;
-            self.set_term(Terminator::Branch {
-                cond: cond_val,
-                t: body_bb.clone(),
-                f: end_bb.clone(),
-            });
+            // 内联短路 (见 [`Self::lower_cond_br`]); 无条件循环走下方 Jump。
+            self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
         } else {
             // 无条件循环
             self.set_term(Terminator::Jump(body_bb.clone()));

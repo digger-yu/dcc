@@ -507,3 +507,232 @@ dcc `U strchr_PKci` + `U strchr_Pci`，g++ `U strchr`。修法接的是 dcc **�
   - 控制流结构不完整（else 无匹配的 if，case 无匹配的 switch）
   - 系统函数重复声明类型冲突（sigaction, stat, getrlimit 等）
   - 这些是 C++ to C 降级的根本性问题，需要深度修改 AST lower 逻辑
+
+## 2026-11-10：dcc-only 构建入口与三处 gcc 相关缺口修复
+
+> 口径：**编译动作只调用 dcc**（不调用 gcc/g++/cc 编译任何源码），**链接只调用 ld**（链接器
+> 不是编译器）。产物反作弊判据：`readelf -p .comment <.o>` 不得出现 `GCC:`。
+> 一键入口：`bash scripts/build_gcc_with_dcc.sh`（`--version-only` 只跑版本阶段）。
+> 输出目录默认 `/root/gcc-15.3.0/build-dcc-only/`，报告为 `report.txt` / `tu_results.tsv`。
+
+### 本轮修好的三处 dcc 缺口
+
+| # | 症状（挡住多少 TU） | 根因 | 修法 | 回归测试 |
+|---|---------------------|------|------|----------|
+| 1 | `redefinition of 'profile_probability'`（14/20） | dcc 为内核容错**预置** `likely(x)`/`unlikely(x)` 函数宏；`gcc/profile-count.h` 把同名成员函数写成 `static profile_probability unlikely ()`，宏把它吞成 `static profile_probability ()`，C++ 前端读成第二枚无参构造函数。更糟的是 `-U` 当时「接受但忽略」，连显式解除都做不到 | `src/preproc.rs` 新增 `DCC_UNDEF_SENTINEL` 与 defines 顺序应用；`src/cli.rs` 的 `-U NAME` / `-UNAME` / `-Wp,-U` 真正入列。未显式 `-U` 时行为逐字节不变，零回归 | `cli.rs::u_option_records_macro_removal_in_order`、`preproc.rs::undef_sentinel_removes_builtin_and_user_macros` |
+| 2 | `bit-field 'm_val' width is not an integer constant expression`（14/20） | [class.static.data]/3 的类内 `static const/constexpr int n_bits = …` 作位域宽度时折不出；`profile_probability::n_bits=29` 与 `profile_count::n_bits=61` 同名不同值，登记裸名只会判歧义 | `src/cpp/parser.rs` 增加 `class_const_scope`，`parse_member_decl_with_class` 登记 `<Class>::<name>` 限定名常量，`fold_int_const_expr` 的 `Ident` 臂按**当前类作用域**回退。值只从唯一折叠真源取，折不出不登记 | `cpp/parser.rs::bitfield_width_resolves_class_static_const_by_class_scope`（29/61/enum 7 三例） |
+| 3 | `redefinition of 'pair_void'`（2/20） | `<utility>` 替身头在 GCC 的 `<cstddef>`/`<memory>` 交叉包含路径里被二次展开；`#pragma once` 只按被解析路径去重，非模板类 `pair_void` 于是重复定义 | `src/cpp/stdlib/headers/utility` 补 `DCC_STDLIB_UTILITY_H` 宏守卫（头文件自身幂等性，不依赖 pragma once 的路径键） | 由 `opts.cc`/`opts-common.cc` 从该错前进到下一堵墙验证 |
+
+三处修复都带最小复现：`-U` 用 `int unlikely () {…}`；位域用两个同名 `n_bits` 的类；
+`pair_void` 用 `opts.cc` 预处理输出里 `class pair_void` 出现 2 次确认。
+
+### 验证结果（当前二进制）
+
+**阶段 A 全绿（dcc 编译 → ld 链接 → 运行）**
+
+```
+[OK] genversion.o 由 dcc 编译（.comment 无 GCC:）
+[OK] genversion_dcc 运行成功 → build-dcc-only/version.h
+#define GCC_major_version 15
+#define version_string "15.3.0"
+#define pkgversion_string "(GCC) "
+[OK] dcc-only 版本信息: gcc (GCC) 15.3.0
+```
+
+`version.h` 是 `gcc --version` 首行版本信息的唯一真源；`version_probe` 只是读它并打印的
+**检查器**，不是 gcc driver。所有 `.o` 由 dcc 编译，链接用 `ld --unresolved-symbols=ignore-all`
+（dcc 编译 C++ 时会把替身 stdlib 的运行时声明发射成外部符号，未调用的那些由该选项留空）。
+
+**阶段 B：xgcc driver 20 个 TU，dcc 编译成功 1 / 20**（`file-find.cc`）。因此**阶段 C
+（链接 xgcc 并 `xgcc --version`）本轮未达成**，脚本退出码 2 并打印阻塞清单。
+这是诚实的现状：不能把版本检查器的输出说成「用 dcc 编译出了 gcc」。
+
+### 剩余阻塞清单（首错归并，全部来自公共头文件）
+
+一个只 `#include "config.h"/"system.h"/"coretypes.h"/"profile-count.h"` 的最小 TU 就能
+复现同一组 10 条 `DCC_PARSE_DEBUG=1` 语句级降级，说明这是**前端共性缺口**，不是 TU 特有问题：
+
+1. `OpaqueStmt(" (m_quality < ADJUSTED …")` — 16/20 TU。级联终点是
+   `profile_count::ok_for_merging` 的 `if (…)`；最小夹具单独写该函数能通过，故根因在
+   前面 9 条解析错误把 parser 状态带偏（含 `Unexpected(">", got RParen)` 的尖括号消歧误判）。
+2. `storage::operator = (x);` / `BaseCT::operator[] (i)` — `Kw(Operator)` 作限定名末段不被
+   `expect_ident` 接受（2 处；`spellcheck.cc` 直接报 `expected identifier, got 'Kw(Operator)'`）。
+3. `static_assert ((wi::int_traits<T>::precision), "…")` — 括号包裹限定名常量 `(Y::p)`
+   落 `Unsupported("expression")`；裸 `Y::p` / `Y::p == 8` / `(Y::p == 8)` 均通过。
+4. `extern void gt_ggc_mx (T &);` 等 5 处块作用域声明落 `Unsupported("expression")`。
+5. `::make_unique<T>(args)`（`gcc/make-unique.h` 的 `enable_if` + 变参模板 + 完美转发）
+   在 `gcc-urlifier.cc` / `opts-diagnostic.cc` 报「所有候选被 SFINAE 排除」。
+6. configure 的 C++14 门禁 17/18：唯一失败块 `11__test_variadic_templates`
+   （`sum<1,2>::value` 一类多实参递归 pack 展开；`sum<>`/`sum<1>`/`sum<23>` 均通过）。
+   把夹具包进 `namespace` 就复现，全局作用域通过 ⇒ 名字展平/作用域回退问题。
+
+下一步按杠杆排序：先修 2/3/4 三条公共头解析路径（一次影响十余个 TU），再处理 1 的
+尖括号消歧，然后 5 的 SFINAE/traits，最后 6 的 configure 门。
+
+### 回归与磁盘
+
+- 新增 3 个回归测试全部通过（`cargo test --release --lib` 过滤名）。
+- 全量 `cargo test --release --lib`：`3843 passed / 24 failed / 2 ignored`。24 个失败是
+  **既有基线失败**，与本次改动无关：失败集中在 `ast_asm`/`ir`/`parser`(C 前端)/`ssa`/
+  `codegen` 的「诊断与宿主 gcc 对齐」类测试，以及
+  `cpp::builtin_symbols::d3_const_fold_knowledge_lives_only_in_the_table`（静态扫描
+  `const_eval.rs` 里 `"__builtin_` 字面量期望 0、实得 20）。本次只改 `cli.rs`、
+  `preproc.rs`、`cpp/parser.rs`、`cpp/stdlib/headers/utility`，未触碰上述文件；环境宿主
+  是 Ubuntu gcc 15.2.0，与项目门禁所比对的宿主版本不同也会让这类「与宿主不齐」断言失败。
+- 磁盘：构建前后 `/` 可用 21 GB；脚本内置 `check_disk()`，低于 4 GB 时自动调用
+  `scripts/cleanup_disk.sh --cache-prune-minutes 90`（只清旧缓存，**不删 target/**，
+  否则 dcc 要整包重编）。本轮未触发清理阈值。
+
+---
+
+## 2026-11-13 本轮：编译侧补两格、链接侧打通、一次尝试后的回滚
+
+> 一键复跑：`cargo build --release -j8 && JOBS=4 bash scripts/build_gcc_with_dcc.sh`
+> 报告：`/root/gcc-15.3.0/build-dcc-only/report.txt`、`tu_results.tsv`、`log/*.log`。
+> 本章节记录**保留的改动**、**验证过又回滚的方案**和**尚未闭合的限制**。
+
+### 一、保留的源码修复（2 处，对照实验证明零回归）
+
+| # | 症状 | 根因 | 修法 |
+|---|------|------|------|
+| 1 | dcc 编不了自己的 `src/cpp/stdlib/runtime/dccpp_runtime.c`：`error[E1205/E1207] … 'char *' → 'void *'` | `types_compatible` 答的是 C11 6.2.7「兼容类型」（`void *` 只与 `void *` 兼容），却被拿去答 6.5.16.1「赋值兼容」；实参传递和 `return` 各漏一格 | `src/parser.rs` 新增 `d1024_void_ptr_assignable(param, actual)`：任一侧 pointee 为 `void`、非函数指针、且目标 cv 含源 cv 即放行。两处调用共用同一 helper，不另立第二份判据 |
+| 2 | `spellcheck.cc` 报 `undeclared tpl static access: tree_code_type` | GCC `tree-core.h` 在 `__cpp_inline_variables < 201606L` 时把 `tree_code_type[]`（380 枚枚举常量）写成 `tree_code_type_tmpl<N>::tree_code_type` 静态成员。该书写形走 `CppExpr::TplStaticAccess`，而这条臂只放行**静态成员函数**；语义等价的 Member 臂（`static_member_via_class_qualifier`）本就无条件发 `Global(sym)` —— 同一构造两种写法口径不一致 | `src/cpp/sema.rs` 的 `ClassScopeMember::Static` 分支按「Method / const 对象 / 数组」放行。**D270 红线保持**：类外定义但无实体的 `static int counter` 既不 const 也不是数组，仍如实失败（`/tmp/d270` 同形复跑确认） |
+
+修好 #1 后 `dcc -std=gnu11 -c src/cpp/stdlib/runtime/dccpp_runtime.c` 通过，产出
+`dccpp_make_shared` / `std_shared_ptr_*` 等符号 —— 这是链成 xgcc 的必要一环，且**全程由 dcc 编译**
+（文档 §2026-10-15 的 genversion 小节曾用宿主 `gcc` 编这个文件，在本任务「只用 dcc 编译」的
+口径下不允许）。
+
+> **回归对照实验**（同一份工作区，只临时反向编辑本轮 2 处改动）：
+> 有本轮改动 `3839 passed / 28 failed`；撤掉本轮改动 `3837 passed / 30 failed`。
+> 差额两枚正是 `parser::tests::d1024_argument_types_match_gcc_reading` 与
+> `d1024_arguments_gcc_accepts_are_never_asked`。**本轮净修好 2 个测试、零新增失败**；
+> 余下 28 个失败全部为上一站未提交改动带入的既有基线（集中在 C 前端诊断对齐、源码静态
+> 计数门禁与模板实例计数），与本轮改动位置不重叠。
+
+### 二、链接侧打通（`scripts/build_gcc_with_dcc.sh`）
+
+- `-z muldefs`：dcc 尚未给常量符号定链接强度（D175），20 个 TU 里同一枚 `const` 全局
+  量/枚举量各发一份强符号 ⇒ 几十处 `multiple definition`。取第一份是正确语义（值相同）。
+- `--defsym=__dso_handle=0`：正常由 gcc 的 `crtbegin.o` 提供；脚本不带 crtbegin，而 C++
+  全局对象的 `__cxa_atexit` 注册会引用它，不补这一格 `ld` 直接拒链。
+- `build_cpp_runtime()`：用 **dcc** 编译 C++ 替身运行时并加入链接。
+- `TU_TIMEOUT`（默认 900s）：`opts.cc` 单 TU 实测 **280s** 能编过，旧脚本的 240s 超时
+  把一个成功的 TU 误判成 `rc=124`。每个 TU 的耗时现在写进 `results/*.tsv`。
+- `PROBE_LINK=1`：即便阶段 B 未全绿，也用本轮成功的 .o 试链一次并把
+  `xgcc-probe --version` 的退出码如实写进报告。**探测不计入成功口径**，避免把阶段 A 的
+  版本检查器说成 gcc driver。
+- `EXTRA_FLAGS`：注入单个额外 flag 验证「让 GCC 源码改走 dcc 已支持的语言特性分支」这类假设。
+
+### 三、验证过又回滚：同名类跨命名空间消歧（重要，别重做）
+
+`opts-diagnostic.cc` 报 `no matching function for call to 'context::context(...)'`。
+定位到 `gcc::diagnostics_output_spec::context` 与 `pp_markup::context`
+（`pretty-print-markup.h:29`，其构造恰是 3 参 `(pretty_printer &, bool &, pp_token_list *)`）
+**撞裸名**：parser 把限定类型名剥成末段，符号表按裸名索引，`resolve_class_symbol` 选中了
+先登记的那一枚，构造候选表整条串味。最小复现 `/tmp/repro_ns.cpp` 稳定复现。
+
+尝试的修法：局部声明的限定类型名保留完整作用域链 + `convert_type` 在短名歧义时按
+`walk_type_path` 精确定位 + `class_owner_of` 归一末段。**功能上确实连推两层**
+（构造函数错 → `unsupported type: Auto` → 指针转换错），但 dcc 的 C++ 前端整体是
+「名字展平 / 短名索引」架构，此改动破坏 8 个回归测试：`d612` 明确守护
+「`q::H h;` 的 Class 末段口径不许漂」、`d669` 源码计数、以及
+`d288` / `d603` / `d618` / `d619` 的模板实例请求语义、`d499` / `d423` / `ambiguous` 的
+查找链。**已完整回滚**。根治需要重构名字解析体系（保留限定名并让所有消费方按作用域精确
+解析），不是单点补丁；在动手前先把这 8 个门禁的契约逐条对齐。
+
+顺带试过 `-D__cpp_inline_variables=201606L` 让 `spellcheck.cc` 走 C++17
+`constexpr inline` 全局数组分支（dcc 对全局常量数组能正确发射 `D arr` + `.rodata`）：
+全 20 TU **无一倒退**，但 `spellcheck` 只是从 `tree_code_type` 换到 `wi::to_wide` 的
+`generic_wide_int` 跨实例引用绑定错，没有净收益，故**未启用**，仅保留注入能力。
+
+### 四、最终验证（`cargo build --release -j8 && JOBS=4 bash scripts/build_gcc_with_dcc.sh`）
+
+```
+[OK] dcc-only 版本信息: gcc (GCC) 15.3.0
+[汇总] dcc 编译成功 18 / 20，失败 2
+[OK] C++ 替身运行时由 dcc 编译 → build-dcc-only/obj/dccpp_runtime.o
+[OK] 探测性链接成功 (18 / 20 个 TU) → build-dcc-only/xgcc-probe
+[探测] xgcc-probe --version 退出码=139 （0 才算可用）
+```
+
+- 阶段 A 全绿；`version.h` 由 dcc 编译的 `genversion_dcc` 生成，
+  `#define version_string "15.3.0"` / `#define pkgversion_string "(GCC) "`。
+- 18 个成功的 TU 里最慢的 `opts.cc` 253s、`gcc.cc` 221s、`options-urls.cc` 170s ——
+  都在旧 240s 超时线附近，这正是 `TU_TIMEOUT=900` 的由来。
+- 全部 `.o` 的 `.comment` 经 `readelf -p` 逐个检查无 `GCC:`（脚本 `verify_object`），
+  即**编译动作全程只用 dcc**，链接只用 `ld`。
+- 回归：`3839 passed / 28 failed / 2 ignored`；对照实验见 §一。
+
+### 五、剩余限制（诚实口径）
+
+- **阶段 C 未达成**：`xgcc --version` 还不能正确输出。探测链接能生成 ELF，但运行会崩/卡：
+  - `ld -r` 合并后有 191 枚符号在最终可执行文件里无定义（dcc 模板实例名拼接产生坏名，
+    如 `…_ctor_complete_mbbbEmem_alloc_origin`；另有 `progname` / `global_dc` 等本该由
+    未编入的 GCC TU 提供的**数据**符号）。`--unresolved-symbols=ignore-all` 把它们留空，
+    全局初始化里 `call 0x0` ⇒ SIGSEGV。
+  - 用 dcc 编译的分类 stub（按 `.o` 重定位类型分「函数 `void f(void){}` / 数据
+    `unsigned char f[1024]`」）能让全局初始化跑完并进入 `driver::main`，但
+    `driver::set_progname` 之后仍卡住（rc=124）。stub 只是诊断手段，**未写进脚本**。
+    因此脚本 `PROBE_LINK=1` 产出的 `xgcc-probe`（不含 stub）在全局初始化里就
+    `call 0x0` ⇒ `SIGSEGV`（本轮实测退出码 139）；两者是同一直系债务的不同深度，
+    不是两个独立问题。
+  - D369：模板实例类的静态数据成员仍无存储实体；TPLSTATIC 放行后读操作会引用
+    未定义符号（与既有 Member 臂同口径，不是本轮新增的静默错值类别）。
+- **两个 TU 仍被阻塞**：`opts-diagnostic.cc`（同名类跨命名空间，见上）、
+  `spellcheck.cc`（`wi::to_wide` 需要 `template<typename T> generic_wide_int(const T&)`
+  这类成员模板转换构造的跨实例引用绑定）。两者都已不是最初的报错，而是更深一层的
+  C++ 语义缺口。
+- 阶段 A 的 `gcc (GCC) 15.3.0` 是 dcc 编译 `genversion.cc` 生成的 `version.h` 的**检查器输出**，
+  不是 gcc driver；按本项目口径不能据此宣称「用 dcc 编译出了 gcc」。
+
+### 六、磁盘
+
+`79G` 总容量，构建期间 `/` 可用约 `13G`（84%）；`~/.dcc/cache` 6.3G、`target/` 14G。
+脚本 `check_disk()` 低于 4 GB 自动调 `cleanup_disk.sh --cache-prune-minutes 90`（只清旧
+缓存，不删 `target/`）。本轮清理了废弃的 `build-dcc-macro/`（14M）与 `/tmp` 下的探测
+可执行文件；未触发自动清理阈值。
+
+---
+
+## 2026-11-13 晚间续：while-loop 修复 + opts-diagnostic char** 根因
+
+### A. while-loop 死循环（已修复，已验证）
+- 根因：`lower_ir.rs` 的 `lower_while/lower_dowhile/lower_for` 对条件里的 `&&`/`||`
+  走 `lower_logical_and` 的「结果变量 + 汇聚块」形态。当循环头块按**第一个 `&&` 操作数**
+  分支、两个后继都在循环体内时，重建层 (`rebuild_cycle` 的 `branched_from_header`) 无法把
+  出口边 (`end_bb`) 识别成循环出口，于是退化成 `while(1){ if(a) … }` 且短路假路漏掉 `break`，
+  把**循环后继语句**内联进短路假路并以 `continue` 收尾 → 死循环。实测 `gcc.cc:set_progname`
+  的 `while (p != s && p[-1] != '/' && p[-1] != '\\')` 即死循环（rc=124）。
+- 修复：新增 `lower_cond_br`（内联短路），把循环条件里的 `&&`/`||` 直接降级成
+  「真值跳循环体 / 短路跳出口」的形态（与 C 前端一致、重建层能正确识别出口边），
+  用于 `lower_while/lower_dowhile/lower_for` 的条件降级；对普通（非 `&&`/`||`）条件行为等价。
+- 验证：`r_loop5.cpp` 用 g++ 交叉验证，5 组用例逐一语义匹配（`p` 停在匹配字符处）。
+
+### B. opts-diagnostic.cc char** 错误（根因已定位，未修）
+- 错误：`invalid conversion from 'unsigned long *' to 'char * *' in call argument`
+  （使用点 `~hash_table<int_hash<unsigned long,N0,N1>,N0,xcallocator>`）。
+- 源码点：`gcc/hash-table.h:739` `Allocator <value_type> ::data_free (m_entries);`
+  （`xcallocator` 本身是 `template <typename Type> struct`，`data_free(Type*)` 是成员模板）。
+- 根因（DCC_TPL_DEBUG + 临时 `tpl-reuse` 探针锁定）：dcc 把
+  `xcallocator <value_type>` 解析成类 `__dcc_template_xcallocator___dcc_template_int_hash_ulong_n0_n1_value_type`
+  —— 即**把 `int_hash<unsigned long,N0,N1>::value_type` 当成一个未解开的成员类型引用
+  （`TplMember`）**，没有折成 `unsigned long`。于是 `xcallocator<value_type>` 被实例化成一枚
+  `value_type` 被当成的（在此上下文误落为 `char*`）类型 → `data_free<char*>`（形参 `char**`），
+  自然拒绝 `m_entries`（`unsigned long*`）。
+  - 对比：最小复现 `hash_table<...>::value_type` 经一层 typedef 折得动就编得过；
+    真实 TU 里 `value_type` 是 `int_hash<...>::value_type` 的**依赖成员 typedef**，dcc 在
+    把它当模板实参喂给 `xcallocator<...>` 时没走 `fold_arg`/`resolve_type_chain` 解开。
+- 失败点链路：`fold_arg` (template.rs:6913 `TplMember` 支) → `resolve_type_chain`
+  (template.rs:4814) → `instance_class_of(name,args)?`（line 4835）或其后
+  `resolve_links`/`find_class_alias` 找不到 `value_type`。即
+  `int_hash<unsigned long,N0,N1>` 实例在此处的 `value_type` typedef 没被解开（很可能因为
+  N0/N1 是外层模板的非类型形参、`int_hash<unsigned long,n0,n1>` 实例在该点尚未物化 /
+  typedef 未登记）。
+- 最小复现：把 `value_type` 经一层 `typedef typename Desc::value_type value_type;` 折开即过；
+  直接 `xcallocator<int_hash<...>::value_type>` 且 `int_hash` 带非类型形参的语境才能触发，
+  尚未做出可独立复现的小样例。
+- 修复方向（高风险，需谨慎）：让 `fold_arg`/`instance_class_of` 在模板实参位置也能解开
+  `int_hash<...>::value_type` 这类依赖成员 typedef（按模板定义 `typedef T value_type` 把 T
+  代入成 `unsigned long`）；可能波及那 8 个 name-flattening 回归测试
+  （d612/d669/d288/d603/d618/d619/d499/d423/ambiguous），需先跑回归再定。

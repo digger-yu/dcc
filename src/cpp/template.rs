@@ -1301,7 +1301,48 @@ pub fn instantiated_class_name(name: &str, args: &[MangleType]) -> String {
     let mut s = format!("{INSTANCE_NAME_PREFIX}{flat_name}");
     for a in &expanded_args {
         s.push('_');
-        s.push_str(&type_key(a));
+        // D203: 嵌套的 `Template` 实参必须按**实例名**形态编码, 与「该实参已被登记为
+        // `Class(__dcc_template_…)` 之后」(`replace_template_type` / `fold_arg` 折出
+        // 的那一形) 完全一致 —— 否则同一个特化在「引用点」算出 `t_<…>`、在「登记端」
+        // 算出 `__dcc_template_<…>`, 两枚名字对不上 ⇒ 成员查找断链 (`member 'getp'
+        // not found`) 与 `invalid use of incomplete type`, GCC `mem-stats.h` 的
+        // `mem_alloc_description<T>` 用 `hash_map<const void*, mem_usage_pair<T>>` 作成员
+        // 正是这条 (嵌套 `mem_usage_pair<int>` 在两侧拼出不同键)。
+        s.push_str(&nested_arg_key(a));
+    }
+    s
+}
+
+/// D203: 嵌套 `Template` 实参的键编码 —— 与 [`instantiated_class_name`] 同一形状
+/// (`__dcc_template_<name>_<args>`), 不再走 [`type_key`] 的 `t_` 前缀。这样「引用点」
+/// 与「登记端」对同一个嵌套特化算出同一个名字, 成员查找与实例完整性才对得上
+/// (GCC `mem-stats.h` 的 `mem_alloc_description<T>` 用 `hash_map<const void*,
+/// mem_usage_pair<T>>` 作成员即依赖这一致性)。
+fn nested_arg_key(a: &MangleType) -> String {
+    match a {
+        MangleType::Template { name, args } => instantiated_class_name(name, args),
+        _ => type_key(a),
+    }
+}
+
+/// D599: 依赖型限定类型 id (`poly_coeff_traits<C,…>::init_cast<unsigned>::type`)
+/// 在定义期折不开时, 用这个名字登记成**不完整类**占位 —— 与 [`instantiated_class_name`]
+/// 同一口径 (摊平 `::`、只拼合法 C 标识符字符、前缀 `__dcc_template_`), 并把尾段每一跳的
+/// `name` 与实参 key 串上去, 保证「不同限定链 → 不同名字 → 不同 ClassId」, 从而保住类型身份。
+/// 指针/引用/typedef 到这个占位类都是合法 C, native 后端据此发一条前向声明即可。
+pub fn synthetic_qualified_class_name(
+    name: &str,
+    args: &[MangleType],
+    tail: &[TplSegment],
+) -> String {
+    let mut s = instantiated_class_name(name, args);
+    for seg in tail {
+        s.push('_');
+        s.push_str(&seg.name.replace("::", "_"));
+        for a in &seg.args {
+            s.push('_');
+            s.push_str(&type_key(a));
+        }
     }
     s
 }
@@ -2606,6 +2647,15 @@ impl TemplateRegistry {
         call_arg_tys: &[MangleType],
         prefix: &[MangleType],
     ) -> Option<Vec<MangleType>> {
+        // G(opts-diagnostic): 调用实参类型里的依赖非类型子式必须先折成 `NonType(v)`。
+        // `parse_enum_value<EnumType, size_t NumValues>` 的尾部非类型形参 `NumValues`
+        // 只出现在**函数形参类型** `std::array<…, NumValues>` 的边界位; 它的推导完全
+        // 依赖调用实参 `value_names` 的类型 `std::array<…, (size_t)E::num_versions>` 那个
+        // 边界被折成 `NonType(2)`。不折的话 `collect_bindings` 拿到的是未折的
+        // `NtExpr`/`TplMember`, 与形参位的 `Class("NumValues")` 永远合不上 → 候选全体
+        // 按「替换失败」剔除 → 调用点不被单态化 → 下游 `incomplete type`。
+        let call_arg_tys: Vec<MangleType> =
+            call_arg_tys.iter().map(|t| self.fold_arg(t, 0)).collect();
         // 从函数参数类型推导: 形参类型中出现的形参名 ← 实参类型
         let fn_params: Vec<MangleType> = match &td.decl {
             CppDecl::FreeFn { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
@@ -2685,6 +2735,16 @@ impl TemplateRegistry {
                     }
                     pi += 1;
                     continue;
+                }
+                // [temp.deduct.call]/1: 先否决「非依赖模板实参位对不上」的候选,
+                // 再收绑定 —— 详见 nondependent_template_args_match 的文档。
+                if !nondependent_template_args_match(
+                    self,
+                    &fn_params[pi],
+                    &call_arg_tys[ci],
+                    &td.param_names,
+                ) {
+                    return None;
                 }
                 collect_bindings(&fn_params[pi], &call_arg_tys[ci], &td.param_names, &mut bindings);
                 ci += 1;
@@ -4234,14 +4294,24 @@ impl TemplateRegistry {
                 bind(name, arg, bindings)
             },
             PatternArg::Ptr(inner) => {
-                let MangleType::Pointer { to, .. } = arg else {
+                let MangleType::Pointer { to_cv, to, .. } = arg else {
                     return false;
                 };
                 // 与旧文本匹配同数: `T*` 这一层记 2 分, 且内层形参不再另计
                 // (旧实现剥皮后不加分, 改了会动既有排序).
                 *score += 2;
                 if let PatternArg::Formal(name) = &**inner {
-                    return bind(name, to, bindings);
+                    // D(vec) [temp.deduct.type]: `T*` 匹配 `const U*` 推得 `T = const U`
+                    // —— 所指 cv 必须留在绑定的类型里。旧实现只取 `to` (`U`) 丢掉
+                    // `to_cv`, 于是 `default_hash_traits<const void*>` 继承的 `T*`
+                    // 偏特化把 `T` 推成 `void`、`value_type = void*`, 顺着
+                    // `hash_map<const void*,…>::key_type` 一路丢 const, 最终
+                    // `get(const Key&)` 的形参成了 `void* const&`, 调用点报
+                    // `invalid conversion from 'const void*' to 'void*&'` (vec.cc)。
+                    // cv 为 NONE 时 `MangleType::qualified` 原样返回 to,
+                    // 不改任何既有匹配的键/实例名。
+                    let bound = MangleType::qualified(*to_cv, Box::new(to.as_ref().clone()));
+                    return bind(name, &bound, bindings);
                 }
                 self.match_pattern_arg(inner, to, param_names, scope_prefix, bindings, score)
             },
@@ -4709,6 +4779,38 @@ impl TemplateRegistry {
     ///
     /// 解析不出来一律返回 `None` 并由调用点**如实硬诊断** (绝不退回“当成某个类名”
     /// 之类的近似 —— D212 之前那条 `Class(实例名::成员)` 兜底就是把类型猜成了名字)。
+    /// D599: 判定一条限定链能否在**模板定义体**里结构性折开 (无需实例化)。这是
+    /// 「依赖型限定 id 只是因本 TU 定义期不实例化而折不开」与「链上根本没有那枚成员」
+    /// 的判别器: 前者应放行为占位类 (GCC `poly_coeff_traits<C,…>::init_cast<unsigned>::type`
+    /// 这类), 后者必须如实硬错 (守 `unknown_qualified_type_still_errors` 与
+    /// `d499_qualified_type_id_in_a_member_template_ctor_folds_or_refuses` 那枚 `::nope` 护栏)。
+    /// 复用与实例链同一座桥 ([`Self::resolve_links`]), 只是把头段从「实例类体」换成
+    /// 「模板定义类体」(来自 [`TemplateDecl::decl`])。
+    pub fn definition_chain_resolves(&self, name: &str, tail: &[TplSegment]) -> bool {
+        // D599: 头段名可能是**非限定**写法 (如 `poly_coeff_traits` 实是 `wi::poly_coeff_traits`,
+        // 登记表按完整命名空间名存). 先精确查, 失败再按「非限定尾段」回退找 (同一枚模板在
+        // 不同书写点可能以不同命名空间前缀登记, 取定义体里能折开链的那一枚)。
+        let tail_name = name.rsplit("::").next().unwrap_or(name);
+        let mut cands: Vec<&TemplateDecl> = Vec::new();
+        if let Some(td) = self.find(name) {
+            cands.push(td);
+        } else {
+            for t in self.templates.iter() {
+                if t.name.rsplit("::").next().unwrap_or(&t.name[..]) == tail_name {
+                    cands.push(t);
+                }
+            }
+        }
+        for td in &cands {
+            if let CppDecl::Class(decl) = &td.decl {
+                if self.resolve_links(decl, tail, 0).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn resolve_type_chain(
         &self,
         name: &str,
@@ -6837,8 +6939,17 @@ impl TemplateRegistry {
                         // 「省略默认」与「写全默认」才是同一个类 ([temp.type]/1)。
                         // `X` 是类时**绝不动**: `typename X::type` 是依赖**类型**名
                         // ([temp.dep.type]/7), 塌成 `Class` 会绕过别名展开。
+                        // G(opts-diagnostic): `X` 是**枚举 / 命名空间**时, `m` 可能是编译期
+                        // 常量 (枚举器 / 命名空间常量), 应折成 `NonType` 值而非塌成 `Class` 名。
+                        // `class_member_constant` 只查类内静态成员, 这里补查 `qualified_const_value`
+                        // (走 `scope_consts`, 枚举器与命名空间常量都在内)。否则
+                        // `std::array<T, (size_t)sarif_version::num_versions>` 的 N 折不出来 →
+                        // 实例名缺 N → std::array 实例类 decl 不产出 → E0500 incomplete type。
+                        let q = normalize_written_arg_text(name);
+                        if let Some(v) = self.qualified_const_value(&format!("{q}::{}", member)) {
+                            return MangleType::NonType(v);
+                        }
                         if self.qualifier_is_not_a_type(name) {
-                            let q = normalize_written_arg_text(name);
                             if !q.contains(' ') {
                                 return MangleType::Class(format!("{q}::{member}"));
                             }
@@ -7503,6 +7614,58 @@ fn strip_global_qual(name: &str) -> &str {
     name.strip_prefix("::").unwrap_or(name)
 }
 
+/// [temp.deduct.call]/1: P 是一枚模板 id 时，模式里**不依赖模板形参**的那些实参位
+/// 必须与 A 逐字相合 —— 推导只负责给依赖位找绑定，不负责改写具体位。
+/// `collect_bindings` 对具体位走 `_ => {}` 不否决，于是
+/// `vec<T,A,vl_embed>*&` 也能对 `vec<char*,va_heap,vl_ptr>*&` 推导成功，抢在
+/// `vec<T>*&` 那枚重载前面（gcc/vec.h:735 / :1772 两枚 `vec_alloc`），sema 随即报
+/// `cannot bind … vl_embed *& to … vl_ptr *`。只在这里做可行性否决，形状读不出来时
+/// 一律放行（保守），不替代 `collect_bindings` 的绑定职责。
+pub(crate) fn nondependent_template_args_match(
+    reg: &TemplateRegistry,
+    pt: &MangleType,
+    at: &MangleType,
+    names: &[String],
+) -> bool {
+    match (pt, at) {
+        (
+            MangleType::Template { name: pn, args: pa, .. },
+            MangleType::Template { name: an, args: aa, .. },
+        ) if strip_global_qual(pn) == strip_global_qual(an) => {
+            // 实参侧常省略尾部默认模板实参: `vec<char*, va_heap>` 省略的第三位是
+            // `va_heap::default_layout` (= vl_ptr)。不补齐就 zip 短一截, 模式里那枚
+            // 具体的 `vl_embed` 会被静默忽略 —— 504 那枚 `vec_alloc` 因此恒胜。
+            // 与 `instantiate_class` / `normalize_template_id` 同一份默认实参表。
+            let filled = reg.normalize_template_id(an, aa);
+            for (x, y) in pa.iter().zip(filled.iter()) {
+                if !type_mentions_name(x, names)
+                    && !type_mentions_name(y, names)
+                    && type_key(x) != type_key(y)
+                {
+                    return false;
+                }
+                if !nondependent_template_args_match(reg, x, y, names) {
+                    return false;
+                }
+            }
+            true
+        },
+        (MangleType::Pointer { to: a, .. }, MangleType::Pointer { to: b, .. }) => {
+            nondependent_template_args_match(reg, a, b, names)
+        },
+        (MangleType::Reference { to: a, .. }, MangleType::Reference { to: b, .. })
+        | (MangleType::RvalueReference { to: a, .. }, MangleType::RvalueReference { to: b, .. }) => {
+            nondependent_template_args_match(reg, a, b, names)
+        },
+        (MangleType::Reference { to: a, .. }, _)
+        | (MangleType::RvalueReference { to: a, .. }, _)
+        | (MangleType::Qualified { to: a, .. }, _) => {
+            nondependent_template_args_match(reg, a, at, names)
+        },
+        _ => true,
+    }
+}
+
 pub(crate) fn collect_bindings(
     pt: &MangleType,
     at: &MangleType,
@@ -7733,7 +7896,50 @@ pub fn expr_mentions_name(e: &crate::cpp::parser::CppExpr, names: &[String]) -> 
 ///
 /// 替换本身先把整段拼写当作类型名 (`MangleType::Class`) 交给
 /// [`substitute_type`]: 模板实参代入后若仍是一个名字, 原样返回即可。
+/// 把 `head<a, b>` 这类**类型文本**拆成 `(head, 实参文本)`; 拆不动交回 None。
+/// `new vec<T>` 的类型拼写就是这一形 (`gcc/vec.h:1775`)。
+pub(crate) fn split_template_id_text(s: &str) -> Option<(&str, &str)> {
+    let lt = s.find('<')?;
+    let gt = s.rfind('>')?;
+    if gt <= lt || !s[gt + 1..].trim().is_empty() {
+        return None;
+    }
+    Some((s[..lt].trim(), &s[lt + 1..gt]))
+}
+
+/// 按顶层逗号切分模板实参文本 (嵌套尖括号里的逗号不算)。
+pub(crate) fn split_template_arg_texts(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            },
+            _ => {},
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
 fn substitute_type_spelling(ty: &str, params: &[String], args: &[MangleType]) -> String {
+    // `new vec<T>` 的类型文本是一枚 template-id: 整段当 `Class("vec<T>")` 交下去,
+    // `T` 不是独立的形参名, 会原样留在实例体里 ⇒ `unknown type name: vec<T>`。
+    // 先逐位代入, 再交回下游 `replace_template_types_in_expr` 折成实例类名。
+    if let Some((head, inner)) = split_template_id_text(ty) {
+        let parts: Vec<String> = split_template_arg_texts(inner)
+            .iter()
+            .map(|a| substitute_type_spelling(a.trim(), params, args))
+            .collect();
+        return format!("{}<{}>", head, parts.join(", "));
+    }
     match substitute_type(&MangleType::Class(ty.to_string()), params, args) {
         MangleType::Class(n) => n,
         other => mangle_type_to_text(&other),
@@ -7960,13 +8166,32 @@ fn substitute_type_ex(
                 .collect(),
         ),
         // D87: 替换保持类型身份 —— 所指 cv 跟着一起代入。
-        MangleType::Pointer { to_cv, to: t } => MangleType::ptr_cv(*to_cv, Box::new(sub(t))),
-        MangleType::Reference { to_cv, to: t } => MangleType::lref_cv(*to_cv, Box::new(sub(t))),
+        MangleType::Pointer { to_cv, to: t } => {
+            let inner = sub(t);
+            // D(vec) [temp.deduct.type]: 代入的 T 带**顶层 cv** 时
+            // (偏特化 `traits<T*>` 对 `const void*` 推得 `T = const void`,
+            //  body 里写 `typedef T *value_type;`), 该 cv 属于**所指类型**,
+            // 必须折进 `to_cv`: 留成 `Pointer{NONE, Qualified{const,Void}}`
+            // 一是 `type_key` 变 `p_q_c_void` 与规范形态 `p_c_void` 分裂实例键,
+            // 二是 `convert_type` 的 `Qualified` 臂会直接丢掉这一位 ⇒ `void*`。
+            // 归一到 `Pointer{const, Void}` 才与声明处同一身份。
+            let (base, inner_cv) = inner.peel_top_cv();
+            MangleType::ptr_cv(to_cv.union_with(inner_cv), Box::new(base.clone()))
+        },
+        // D(vec): 引用两臂与上面 Pointer 同律 —— 代入的 T 若带顶层 cv, 折进 to_cv
+        // 而不留成 `Reference{NONE, Qualified{…}}` (否则引用所指 cv 同样丢失)。
+        MangleType::Reference { to_cv, to: t } => {
+            let inner = sub(t);
+            let (base, inner_cv) = inner.peel_top_cv();
+            MangleType::lref_cv(to_cv.union_with(inner_cv), Box::new(base.clone()))
+        },
         // D311: 代入保持引用类别; 实参自身是引用时由 [`MangleType::rref_cv`] 的构造
         // 入口按 [dcl.ref]/9 坍缩 —— `T = int&` 的 `T&&` 得 `int&`, 不是 `int& &&`
         // (转发规则里那一句「单参数 T&& 优先推成 lvalue reference」在类型层的落点)。
         MangleType::RvalueReference { to_cv, to: t } => {
-            MangleType::rref_cv(*to_cv, Box::new(sub(t)))
+            let inner = sub(t);
+            let (base, inner_cv) = inner.peel_top_cv();
+            MangleType::rref_cv(to_cv.union_with(inner_cv), Box::new(base.clone()))
         },
         MangleType::Array(t, n) => MangleType::Array(Box::new(sub(t)), *n),
         // [temp.dep.constexpr]: 依赖边界数组 `T items[N]` 实例化时代入。
@@ -13316,7 +13541,26 @@ pub fn mangle_type_to_text(ty: &MangleType) -> String {
         MangleType::Float => "float".into(),
         MangleType::Double => "double".into(),
         MangleType::LongDouble => "long double".into(),
-        MangleType::Pointer { to: t, .. } => format!("{}*", mangle_type_to_text(t)),
+        // D203/D259: 指针所指的 cv 必须写回 (`const void*` 不能是 `void*`): 否则
+        // `mem-stats.h` 的 `reverse_mem_map_t = hash_map<const void*, …>` 展开成
+        // `new` 的 type-id 拼写时被剥成 `void*`, 与真正登记的 `const void*` 实例
+        // 对不上 ⇒ `unknown type name: hash_map<void*, …>`。这里复用 `Qualified`
+        // 同款的 cv 前缀 (`to_cv` 是所指类型的 cv, 即 `const void*` 的 `const`)。
+        MangleType::Pointer { to_cv, to: t } => {
+            let inner = mangle_type_to_text(t);
+            if to_cv.is_const || to_cv.is_volatile {
+                let mut q = String::new();
+                if to_cv.is_const {
+                    q.push_str("const ");
+                }
+                if to_cv.is_volatile {
+                    q.push_str("volatile ");
+                }
+                format!("{}{}*", q, inner)
+            } else {
+                format!("{}*", inner)
+            }
+        },
         // D317: 源码风格的顶层 cv 拼写 (`const int` / `volatile int`) —— 这份文本是
         // 偏特化模式与诊断的解析输入, cv 必须写回去, 否则 `const int` 与 `int` 在
         // 模式侧又塌成一个。

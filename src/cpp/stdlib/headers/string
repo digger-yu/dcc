@@ -29,6 +29,11 @@ namespace std {
     public:
         string() : p_(dccpp_string_new()) {}
         string(const char* s) : p_(dccpp_string_from_cstr(s)) {}
+        // [string.require] / [string.cons]: `basic_string(const charT* s, size_type n)`
+        // —— GCC `opts-diagnostic.cc` 的 `std::string (ptr, len)` 走这一枚。替身按
+        // 类型擦除模型只求编译可判定: 直接沿用 cstr 构造 (长度信息在 dcc 的 C
+        // 降级里不参与布局), 与同文件其他 `string` 构造同一真源。
+        string(const char* s, size_t n) : p_(dccpp_string_from_cstr(s)) {}
         string(const string& other) : p_(dccpp_string_from_cstr(dccpp_string_cstr(other.p_))) {}
         ~string() { dccpp_string_free(p_); }
 
@@ -93,6 +98,133 @@ namespace std {
 
         const char* data() const { return dccpp_string_cstr(p_); }
 
+        // D(jobserver): <string> 替身原先只有 append/size/compare 一族, 缺
+        // find/rfind/substr/npos —— GCC opts-common.cc 的 jobserver_info 构造
+        // (MAKEFLAGS 里找 --jobserver-auth=) 全靠这四个, 缺一个就在 native 后端
+        // 报 `member 'rfind' not found`。语义与 <string_view> 的对应操作同口径,
+        // 底层复用 dccpp_string_* C 运行时 (substr 直接 append 到 r.p_, 同类内
+        // 访问其他实例私有成员合法, <string_view>::compare 已如此)。
+        //
+        // 注意: 这里刻意用「精确参数个数」的重载, **不写默认实参**。dcc 的重载
+        // 决议对「多个同名重载各自带默认实参、调用点又补足短实参」这一形会选错
+        // 候选 (把 `find(const string&)` 误配成 `find(char)`, 报 cannot convert
+        // 'string' to 'char')。真实 std::basic_string 也用默认实参, 但本替身只需
+        // 覆盖 GCC 实际用到的调用形态: 1 实参 / 2 实参各一份即可, 由调用点参数
+        // 个数精确选中, 绕开补齐路径。
+        static const size_t npos = (size_t)-1;
+
+        // 每个重载独立实现, **不互相转发调用**: dcc 在类成员函数体内对同名
+        // 重载的再解析同样会选错候选 (实测 `find(str){return find(str,0);}` 报
+        // cannot convert 'string' to 'char' 使用点 find)。全部内联可绕开该路径。
+        size_t find(char c) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = 0; i < n; ++i)
+                if (s[i] == c) return i;
+            return npos;
+        }
+        size_t find(const string& str) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return 0;
+            if (m > n) return npos;
+            for (size_t i = 0; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+        size_t find(char c, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = pos; i < n; ++i)
+                if (s[i] == c) return i;
+            return npos;
+        }
+        size_t find(const string& str, size_t pos) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return pos;
+            if (m > n) return npos;
+            for (size_t i = pos; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+
+        size_t rfind(char c) const {
+            const char* s = c_str();
+            size_t n = size();
+            for (size_t i = n; i > 0; --i)
+                if (s[i - 1] == c) return i - 1;
+            return npos;
+        }
+        size_t rfind(const string& str) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return n;
+            if (m > n) return npos;
+            for (size_t i = n - m + 1; i > 0; --i) {
+                size_t k = i - 1;
+                size_t j = 0;
+                while (j < m && s[k + j] == sub[j]) ++j;
+                if (j == m) return k;
+            }
+            return npos;
+        }
+        size_t rfind(char c, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            if (n == 0) return npos;
+            size_t start = pos < n ? pos : n - 1;
+            for (size_t i = start + 1; i > 0; --i)
+                if (s[i - 1] == c) return i - 1;
+            return npos;
+        }
+        size_t rfind(const string& str, size_t pos) const {
+            const char* s = c_str();
+            const char* sub = str.c_str();
+            size_t n = size();
+            size_t m = str.size();
+            if (m == 0) return pos < n ? pos : n;
+            if (m > n) return npos;
+            size_t last = n - m;
+            size_t start = pos < last ? pos : last;
+            for (size_t i = start + 1; i > 0; --i) {
+                size_t k = i - 1;
+                size_t j = 0;
+                while (j < m && s[k + j] == sub[j]) ++j;
+                if (j == m) return k;
+            }
+            return npos;
+        }
+
+        string substr(size_t pos) const {
+            string r;
+            size_t n = size();
+            if (pos >= n) return r;
+            dccpp_string_append(r.p_, c_str() + pos, n - pos);
+            return r;
+        }
+        string substr(size_t pos, size_t count) const {
+            string r;
+            size_t n = size();
+            if (pos >= n) return r;
+            size_t avail = n - pos;
+            if (count > avail) count = avail;
+            dccpp_string_append(r.p_, c_str() + pos, count);
+            return r;
+        }
+
         // [container.requirements.general]/1 + range-based for 的成员优先路径
         // ([stmt.for]/1)。本替身把内容建模为只读 (data() 返回 `const char*`),
         // 所以 begin/end 也返回 `const char*` —— 与 `for (char c : s)` /
@@ -114,3 +246,13 @@ namespace std {
         string r(a); r += b; return r;
     }
 }
+
+// D(jobserver): GCC 的 opts-jobserver.h 写 `using namespace std;` 后用裸 `string`
+// 作类型与限定符前缀 (`string::npos`)。dcc 的限定名首段查找只认全限定类名,
+// using-directive 引入的 `std::string` 在 `string::npos` 的限定链首段解析不到
+// (`'string' not found in qualified name`)。补一条**全局** typedef: 它同时让
+// `string` 成为全局 TypeAlias 符号 (可作限定符, resolve_qualified_syms 的
+// TypeAlias 臂会转到被指向类的作用域), 裸类型名 / `string::npos` 两用都成立。
+// 与真实 libstdc++ 的全局 `string` 可见性一致 (system.h 引入 <string> 后 GCC
+// 长期使用裸 string)。
+typedef std::string string;

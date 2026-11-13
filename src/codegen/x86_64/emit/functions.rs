@@ -775,10 +775,27 @@ impl Codegen {
         // `compute_callee_plan` 写完（homes/局部声明的家/asm 固定约束）。
         let cs_slots = self.callee_plan.count_ones() as i64;
         // sret/物化槽最大同时存活字节水位 (与运行时分配器同口径静态扫描)
-        let sret_need: i64 = f
+        let mut sret_need: i64 = f
             .body
             .as_ref()
             .map_or(0, |b| Self::max_sret_bytes(&b.items));
+        // D(options-urls): 聚合按值返回时, 返回语句会把返回值物化到一个 sret 槽
+        // (stmt.rs:564/593 的 `materialize_value_slot`, 槽尺寸 = `ty.size().max(16)`
+        // 向上取整到 16B, 见 aggregate.rs:525), 而 `max_sret_bytes` 只遍历**表达式
+        // 子树**、看不到返回级别的物料化 ⇒ `sret_need` 偏小 ⇒ 发射期 E1128。
+        // 典型触发: options-urls 的 `cpp_substring_ranges_get_range_iK` 一句
+        // `return m_ranges[idx];` 返回 8 字节 `source_range`, 却被静态扫描算成 0,
+        // 帧没给 sret 区留高度, 第一个 16B 槽即穿帧底。与「宁可多留 16B 也不能少留」
+        // 的纪律一致, 这里在**函数级**补这一笔: 任一 size>0 的聚合按值返回的 TU 都
+        // 多留一个槽 (直接 `return 局部变量;` 走 var_offset 直载、不物料化的情况会
+        // 多预留 16B, 无害 —— 少预留才会 E1128)。
+        if matches!(
+            f.ret_ty,
+            Type::Struct(..) | Type::Union(..) | Type::Array(..)
+        ) && f.ret_ty.size() > 0
+        {
+            sret_need += Self::sret_slot_bytes(f.ret_ty.size().max(16) as i64);
+        }
         // KASAN 红区: 每个局部变量后追加 32 字节 (4 个 8 字节槽位)
         let kasan_rz_slots: i32 = if self.kasan { 4 } else { 0 };
         // Static 局部变量: 已由分析 pass 预注册到 data/bss,
