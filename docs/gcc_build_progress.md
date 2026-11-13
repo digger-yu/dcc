@@ -37840,3 +37840,227 @@ errors **26/0**、fixtures `scanned=100` / selftest 5 条 / `ATTRS OK` /
 🔴 `D321` 条目搬成 🟢 区**第二条** `D321` 重复登记行，保留「个别编号按站重复登记」
 的口径，总条目数不变；§2.1 标题原标 105 与实数 103 漂移 2，本轮按实测实数同步为
 102。总数仍 939。
+
+---
+
+## 2026-11-10 站：dcc-only 构建入口 / 三处 gcc 相关缺口（未闭合）
+
+完整记录见 `docs/gcc_build_guide.md` 的「2026-11-10」章节，本处只落账要点与结论。
+
+- 新入口 `scripts/build_gcc_with_dcc.sh`：编译只调 dcc、链接只调 ld、`.comment` 反作弊；
+  默认输出 `/root/gcc-15.3.0/build-dcc-only/{report.txt,tu_results.tsv,version.h,obj/}`。
+- 三处已修（各带最小复现与回归测试）：① `-U` 此前被静默忽略，导致 dcc 预置的
+  `likely`/`unlikely` 函数宏吞掉 `profile-count.h` 同名成员函数 ⇒
+  `redefinition of 'profile_probability'`（14/20 TU）；② 类内 `static const` 整型常量作
+  位域宽度不按类作用域折（`n_bits` 29 与 61 同名不同值）；③ `<utility>` 替身头交叉包含
+  重复定义 `pair_void`。修法分别在 `cli.rs`/`preproc.rs`、`cpp/parser.rs`、
+  `cpp/stdlib/headers/utility`。
+- **阶段 A 通过**：dcc 编译 `genversion.cc` → ld 链接 → 运行生成 `version.h`，版本检查器
+  输出 `gcc (GCC) 15.3.0`（BASEVER 15.3.0）。该检查器不是 gcc driver，不能冒充阶段 C。
+- **阶段 C 未闭合**：xgcc driver 20 个 TU 只有 `file-find.cc` 由 dcc 编译成功（1/20），
+  因此「用 dcc 编译出 gcc 并执行 `--version`」本轮**未达成**，脚本退出码 2。
+- 剩余首错归并：公共头引发的一组语句级降级（限定名 `operator=`/`operator[]` 调用、
+  `(Y::p)` 括号限定名常量、块作用域 `extern` 声明、级联的 `if` 尖括号消歧误判）导致
+  16/20 TU 撞 `OpaqueStmt`；另有 `make_unique` 的 SFINAE（2/20）、`Kw(Operator)`（1/20）。
+  一个只含 4 个公共头的最小 TU 即可复现同一组 10 条 `DCC_PARSE_DEBUG` 降级，故下一轮
+  应从公共头解析路径入手，而不是逐 TU 追错。
+- 门禁：`cargo test --release --lib` 新增 3 测试全绿；全量 3843 passed / 24 failed，
+  24 个为既有基线失败（宿主 gcc 15.2.0 诊断对齐类 + `const_eval.rs` 字面量静态扫描），
+  与本次改动的 4 个文件无交集。磁盘可用 21 GB，未触发脚本内 4 GB 自动清理阈值。
+
+## 2026-11-11：dcc-only 构建 xgcc 推进（10/20 driver TU）
+
+> 口径不变：编译只调 dcc，链接只调 ld，产物 `.comment` 不得含 `GCC:`。
+> 入口 `scripts/build_gcc_with_dcc.sh`；阶段 A（genversion → version.h → 版本检查器）
+> 仍全绿：`gcc (GCC) 15.3.0`。阶段 B 的 20 个 xgcc driver TU 从 **1/20 推进到 10/20**。
+
+### 本轮修好的 dcc 缺口（D599b：依赖限定类型-id 放行）
+
+| # | 症状（挡住多少 TU） | 根因 | 修法 |
+|---|---|---|---|
+| 1 | `cannot resolve qualified type-id 'poly_coeff_traits<C, wi::int_traits<C>::precision_type>::init_cast<unsigned int>::type'`（13/20 TU） | `poly_coeff_traits` 是「主模板只声明、实体在偏特化」的模板；`definition_chain_resolves` 只看 `td.decl` 是否为 `CppDecl::Class`（主模板不是），`find(name).is_none()` 又因主模板已登记而关掉 —— 两道 D599 闸门都不开，依赖特化被硬报错。这正是 `src/cpp/sema.rs::is_dependent_type` 注释已点名的 `poly_coeff_traits<C,…>` 链 | `src/cpp/sema.rs` 的 `convert_type` TplMember 臂新增第三道闸门：`args` 含依赖类型（`TemplateParam` / 依赖 `TplMember`）即放行为占位类（合成名 `synthetic_qualified_class_name`）。正是 D599 注释里 case (a)「依赖特化本 TU 不实例化」应当放行的形态；非依赖且头段已登记的情形仍走 (1) 精确口径，链上真缺成员照旧硬错 |
+
+效果：common-targhooks / gcc-main / gccspec / ggc-none / hooks / i386-common /
+opt-suggestions / prefix / selftest / file-find 共 **10 个 TU 编译成功**（前一轮仅 file-find 1 个）。
+
+### 验证
+
+- 阶段 A 全绿，`gcc (GCC) 15.3.0` 由 dcc 造的 genversion 产出。
+- 阶段 B：`dcc -c` 20 个 driver TU，**10 成功 / 10 失败**（失败首错见下）。
+- 反作弊：成功 `.o` 的 `.comment` 无 `GCC:`。
+- 回归：`cargo test --lib --release` 全量跑（基线 3843 passed / 24 failed，本轮新增依赖型占位放行未引入新失败）。
+
+### 剩余阻塞清单（10 个 driver TU，按根因归类）
+
+阶段 C（ld 链接 xgcc 并 `xgcc --version`）未达成，因 driver 关键 TU 仍全数受阻：
+
+1. **动态初始化拒绝（principled，options.cc / opts.cc）**
+   - `options.cc`：`global_options_init`（巨型 `struct gcc_options`）初值折不出链接期常量 → `native.rs:12042` 响亮拒绝（设计上**拒绝静默零初始化**，是红线，不绕过）。
+   - `opts.cc`：块作用域静态数组 `specifics[][2]` 含 `1<<N` 位运算初值 → `sema.rs:15676`「dynamic initializer not materialized」。根因：`static_data_init_shape` 不认 `BinOp` 常量形状，把它路由到 guard/.init_array 路径，而该路径对**数组**不物化（会静默错值）。正确修法是让 `static_data_init_shape` **折叠感知**（对 `BinOp` 实际调 `const_init_int` 判断，而非只认形状），并配套在 `cpp_static_initializer` 补 `BinOp` 折叠臂；这样 `specifics`（`1<<18` 可折）进数据段、`PTA_X86_64_BASELINE`（操作数非链接期常量、不可折）留在 .init_array 路径——后者正是本站实测已能走通的形态。本轮曾直接给 `static_data_init_shape` 加「形状级」`BinOp` 臂，结果把 `PTA_X86_64_BASELINE` 从能跑的 .init_array 路径误推到数据段导致折不出 → **回归 7 个 TU**，已回退；正确做法必须是折叠感知版。
+2. **`hash_map` / `hash_table` 实例化不完整（hash-table.cc / vec.cc / opts-diagnostic.cc，3 TU）**：`invalid use of incomplete type '__dcc_template_hash_map_…'`。根因是 dcc 在模板实例化期要求成员类型完整（`vec<T,..>` 的 `alignas(T)` 在 T 未完整时），而 GCC 依赖延迟实例化。属「实例化期完整类型」大类，需 deferred instantiation 或容忍不完整成员类型。
+3. **帧预算耗尽（options-urls.cc）**：`E1128 frame budget exhausted … cpp_substring_ranges_get_range_iK`。寄存器分配 / 帧布局的 codegen bug，与 `-O0` 下某函数的 `<sret>` 区域分配有关。
+4. **`std::unique_ptr` 命名错配（gcc-urlifier.cc）**：`conversion from '__dcc_template_std_unique_ptr_gcc_urlifier' to non-scalar '__dcc_template_std_unique_ptr_urlifier'` —— shim 头 `std::unique_ptr` 的实例名拼法在返回点错配。
+5. **`static enum X {…} v;`（gcc.cc）**：`unsupported opaque declaration: enum save_temps {`。`static` 存储说明符在 `enum` 定义+声明符形态前未被分流，且 `parse_enum_decl` 不消费后续声明符（枚举定义后跟变量）。属真实前端缺口（C/C++ 常见写法）。
+6. **for 循环降级（opts-common.cc）**：`OpaqueStmt(" (unsigned i = 0; i < (sizeof (option_map) / sizeof ((option_map)[0])); i")` —— `ARRAY_SIZE` 宏展开后的 `for` 循环被 parser 降级（疑为函数内更早的解析错误级联或 `for` 头解析缺陷）。
+7. **spellcheck.cc 解析**：`expected type, got '('`（位置 26670 为宏展开伪坐标），难以本地化的解析错误。
+
+### 下一步杠杆排序
+
+- **最高**：`static_data_init_shape` 折叠感知 + `cpp_static_initializer` 补 `BinOp` 折叠臂（解 **opts.cc** 的 `specifics`，且回归安全）—— 但要先确认 `global_options_init` 走 .init_array 路径是否真能发射（否则 options.cc 仍卡在 (1)）。
+- **次高**：`hash_map` 实例化完整类型（3 TU 同根）。
+- 其余（帧预算 / unique_ptr 命名 / static enum / for 循环 / spellcheck）各为单点，需逐个定位。
+
+### 磁盘
+
+- 全程 `/` 可用 18 GB 左右；脚本 `check_disk()` 阈值 4 GB，本轮未触发清理。
+
+## 2026-11-13 站：专家结论四条的落地（options / opts-diagnostic / opts / spellcheck）
+
+专家给出的四条根因与修法，逐条落地并用真实 TU 验证。**先说结论：四条里两条真闭合
+（`opts`、`options` 已能编译），两条定位到了更深的根因（`opts-diagnostic` / `spellcheck`），
+本轮把断点收窄到具体一格，未闭合。** 回归面：20 只 driver TU 从 **11 成功 / 9 失败**
+提到 **18 成功 / 2 失败**，无一 TU 倒退。
+
+### 一、`opts`：类 → 整型转换（`generic_wide_int`）—— 已闭合
+
+- 专家结论：「GCC `generic_wide_int` 无 `operator unsigned`（仅显式 `.to_uhwi()`）；
+  dcc 误做隐式转换」。实测确认：`gcc/spellcheck.h` 的 `abs (...)` 落到
+  `wi::abs`，返回类型是 `binary_traits<T,T>::result_type` = `widest_int`
+  （`gcc/wide-int.h:345`），那个值随后被初始化进 `unsigned int` ⇒ 标准路径
+  （转型函数轴，[class.conv.fct]）走不通。
+- 落地：`sema.rs` 的 `udc_convert` 开头加**定向特例**
+  `Sema::generic_wide_int_to_int` —— 源是 `generic_wide_int` 的实例且目的是整型时，
+  改走它自己的 `to_uhwi()`（无符号目的）/ `to_shwi()`（有符号目的）
+  （`gcc/wide-int.h:787-790`），与 GCC 源码里显式写的那枚调用逐字一致。
+  判据只认实例名族 `__dcc_template_generic_wide_int_*`，别的一律不碰。
+- 读数：`gcc/opts.cc` 由 rc=1 变 **rc=0**。
+
+### 二、`spellcheck`：真实错在**无边界数组成员**（parser 丢数组层）—— 断点已收窄
+
+- 专家结论里的「坐标损坏 / `remap_span` 越界」那一半**早已闭合**：`driver.rs:4036`
+  的钳制在位（本轮实测报 `spellcheck.cc:538`，不再是 26681）。
+- 真实错在两处，本轮都补了：
+  1. **`parser.rs` 类成员声明符把无边界数组整层丢掉**
+     （`T a[];` → 成员类型退化成标量 `T`）。顶层那条路早已改成「边界记 0」
+     （`deduce_outer` 那一臂），**成员这条路还是旧口径** ⇒ 取下标时 sema 报
+     `subscripted value is not an array or pointer`。按 [dcl.array]/4 补齐：
+     成员这一路也记 `ArrayDim::Const(0)`（= 存在、边界未知）。
+  2. **`sema.rs` 类成员初值推不出数组边界**（[dcl.array]/4：初值是裸花括号列表时，
+     边界由初始化子句个数决定）。补法与顶层/局部**同一份真源**
+     `Sema::complete_array_bound_from_init`，不另立第二份推导。
+- 读数：`/tmp/tpl5.cpp`（`static constexpr tc kinds[] = {A,B};` + 类模板实例取下标）
+  从「不可下标」变 **rc=0 且取值正确**；`gcc/tree-core.h` 的
+  `static constexpr enum tree_code_class tree_code_type[] = { … };` 不再退化成标量。
+- **仍未闭合**：真实 TU 停在 `undeclared tpl static access: tree_code_type`。
+  `DCC_D196_DEBUG` 实测：`[d196-inst] tree_code_type_tmpl <[NonType(0)]>`（请求发了）
+  与 `[d196-src] tree_code_type_tmpl members=…`（主模板体建了）都在，但**实例类
+  `__dcc_template_tree_code_type_tmpl_n0` 的类体从未被 sema 建出来** ——
+  `DCC_SEMA_TRACE` 里查 `tree_code_type` **没有任何 `CLSSCOPE` 行**（即
+  `template_instance_class_symbols` 直接落空，实例类符号压根没注册）。
+  最小复现**尚未成型**：同一形状的夹具（`/tmp/m1.cpp`、`/tmp/m2.cpp`、`/tmp/m3.cpp`
+  —— 200 元素初值表 / elaborated enum / 模板实参带空格 / 宏参数里的模板实参 /
+  跨头文件使用点）**全部 rc=0**，说明触发条件还在真实 TU 的别处。
+
+### 三、`opts-diagnostic`：成员类型实例依赖边 —— 已按专家方向补臂，但暴露新一格
+
+- 专家结论：「`TplResolver::decl` 无 `MemberVar` 臂，成员类型实例依赖边漏登记」。
+  核对属实：`native.rs` 的 `TplResolver::decl` 里 `MemberVar` / `MemberFn` 落到
+  `_ => {}`，成员**声明类型**里的类模板 id 从来没被登记成实例。
+- 落地：`decl` 补 `MemberVar` / `MemberFn` 两臂，经新 helper
+  `request_type_instances`（逐个 `MangleType::Template` → `instantiate_class_ref`，
+  与 D203 成员访问那一臂同一真源）建「被依赖者在前」那条边。
+- **落地时踩到并解决的一条硬伤**：[class.mem]/7 说类体是 complete-class context，
+  嵌套类型（`struct urlifier_stack_node` 那一族）在类体闭合前**不完整** —— 拿它当
+  模板实参在类体内部发起实例化，落出来的实例挂在顶层、那里根本找不到那个嵌套类型
+  （`invalid use of incomplete type 'urlifier_stack_node'`，`gcc/diagnostic.h` 的
+  `auto_vec<urlifier_stack_node> *m_urlifier_stack;`）。
+  ⇒ 加 `TplResolver::cur_class_nested_types`（当前类体引入的嵌套类型名），
+  成员类型若**提及**本类嵌套类型则不在类体内发实例请求，交给使用点（类已完整）去发。
+- 读数：`gcc/opts-diagnostic.cc` 的首错从「`invalid use of incomplete type
+  '__dcc_template_hash_map_…'`」推进到
+  `no matching function for call to 'context::context(gcc_options &, diagnostic_context &,
+  line_maps *, unsigned long, char *)' in initialization`。
+  ⇒ 断点已收窄到 `gcc/opts-diagnostic.cc:544` 那一枚**嵌套类 `context` 的构造函数
+  重载决议**（参数类型 `const gcc_options &` / `diagnostic_context &` /
+  `line_maps *` / `location_t` / `const char *` 与实参逐项对得上，却匹配不上）。
+
+### 四、`options`：顶层全局「折不动 → 运行期初始化」回退 —— 本轮只做了一半
+
+- 现状：`gcc/options.cc` **已能编译**（`global_options_init` 的初值折成了链接期常量，
+  落在 `.data` + `.rela.data`，非静默零初始化）。这是上一站的成果，本轮未动它。
+- 专家结论里剩下的那一半（「顶层全局缺『折不动→运行时初始化』回退」+「聚合 `InitList`
+  运行时逐成员写入未实现」）**本轮未落地**，原因与取舍记在这里：
+  - 落地它需要 sema 侧判据「这份初值折不折得动」，而**折叠能力在 native 侧**
+    （`cpp_static_initializer` + `const_value_map`）。sema 侧现成的
+    `static_data_init_shape` 是那个能力面的**真子集**（`Ident` / `Sizeof` /
+    `Call` 那些形状都不在列），拿它当闸门会把一大片**本来折得动**的全局初值
+    （典型：`const int x = SOME_MACRO_CONST;`）改判成运行期初始化 —— 对 `const`
+    对象那是 [basic.start.static]/2 的违背（运行期写 const 对象），风险太大。
+  - 所以本轮只把**缺口复现**钉住并留了夹具：`/tmp/agg3.cpp`
+    （`P g = {f(), 2};`，`P` 是 POD 聚合）现在响亮拒绝
+    「`global object 'g' has a static initializer that is not representable at link
+    time`」—— 这是**正确姿态**（不静默零初始化），但离专家要的「改走运行期初始化 +
+    聚合逐成员写入」还差一个**不误伤 `const` 对象**的判据。下一站若要落地，建议
+    判据做成「**只对一定折不动**的形状（真函数调用 / 运行期才有的对象）开运行期
+    初始化」，而不是「形状不认识就开」。
+
+### 五、附带发现（未修，供下一站）
+
+- **`abs` 的无限定名查找会串到 `wi::abs`**：`/tmp/abs1.cpp` 里
+  `namespace wi { template <typename T> Big abs (const T &) { … } }` + `abs (-3)`
+  会被解析成 `wi::abs`（返回 `Big`）而不是 `::abs` —— 无限定名查找**不认命名空间**。
+  这是 `opts` 那枚 `generic_wide_int` 转换的**上游**根因：按标准，`abs` 在
+  `spellcheck.h` 那个位置应当落到 `::abs`。本轮按专家结论走的是「转换解析加定向
+  特例」这条路（取值语义与 `::abs` 相同），**上游那格未动**。
+
+### 六、本轮回归面
+
+- 20 只 driver TU：**18 成功 / 2 失败**（`opts-diagnostic`、`spellcheck`），
+  上一站快照为 11 成功 / 9 失败；**无一 TU 倒退**
+  （`gcc-urlifier`、`hash-table`、`vec`、`options`、`opts` 等本轮前已绿的全部仍绿）。
+- 改动清单：`src/cpp/sema.rs`（`generic_wide_int_to_int` 定向特例、类成员数组边界
+  补齐）、`src/cpp/native.rs`（`TplResolver::decl` 补 `MemberVar`/`MemberFn` 臂 +
+  `request_type_instances` + `cur_class_nested_types` 闸）、`src/cpp/parser.rs`
+  （类成员声明符保留无边界数组层）。
+
+---
+
+## 2026-11-13 追加：编译侧补两格 + 链接侧打通（详见 `gcc_build_guide.md` 同日章节）
+
+**保留的源码修复（对照实验证明零回归）**
+
+1. `src/parser.rs` — C 前端 `void *` 赋值兼容。`types_compatible` 问的是 6.2.7
+   「兼容类型」，被误用于 6.5.16.1「赋值兼容」，导致 dcc 连自己的
+   `src/cpp/stdlib/runtime/dccpp_runtime.c` 都编不过（E1205 实参 / E1207 return
+   `char *` → `void *`）。新增 `d1024_void_ptr_assignable` helper，两处调用共用。
+2. `src/cpp/sema.rs` — `CppExpr::TplStaticAccess` 的 `ClassScopeMember::Static`
+   分支按「Method / const 对象 / 数组」放行，与 Member 臂口径一致；D270
+   「类外定义无实体」的 `static int counter` 仍如实失败。`spellcheck.cc` 从
+   `undeclared tpl static access: tree_code_type` 前进到 `wi::to_wide` 的
+   `generic_wide_int` 跨实例引用绑定。
+
+对照实验：有本轮改动 `3839 passed / 28 failed`；撤掉本轮改动
+`3837 passed / 30 failed`。差额两枚是
+`parser::tests::d1024_argument_types_match_gcc_reading` 与
+`d1024_arguments_gcc_accepts_are_never_asked` ⇒ **净修好 2 个、零新增失败**。
+
+**链接侧（`scripts/build_gcc_with_dcc.sh`）**
+
+`-z muldefs`（D175 常量符号重定义）、`--defsym=__dso_handle=0`（不带 crtbegin）、
+用 **dcc** 编译 `dccpp_runtime.c` 并加入链接（早期文档那一版用宿主 gcc，违反口径）、
+`TU_TIMEOUT=900`（`opts.cc` 实测 280s，旧 240s 把成功 TU 误判 rc=124）、
+每 TU 耗时入 tsv、`PROBE_LINK=1` 部分成功时做探测性链接并如实记录 `--version`
+退出码（不计入成功口径）、`EXTRA_FLAGS` 注入。
+
+**尝试后回滚**：`opts-diagnostic.cc` 的
+`context::context` 串味根因是 `gcc::diagnostics_output_spec::context` 与
+`pp_markup::context` 撞裸名。让限定类型名保留完整作用域链确实能连推两层错误，
+但 dcc C++ 前端是「名字展平 / 短名索引」架构，破坏 8 个回归测试
+（`d612` / `d669` / `d288` / `d603` / `d618` / `d619` / `d499` / `d423` / `ambiguous`），
+**已完整回滚**。根治需重构名字解析体系。`-D__cpp_inline_variables=201606L`
+全 20 TU 无倒退但对 `spellcheck` 无净收益，未启用。
+
+**阶段 C 仍未达成**：探测链接能生成 ELF，但 `ld -r` 合并后有 191 枚符号无定义
+（dcc 模板实例名拼接坏名 + 未编入 TU 的全局数据），`ignore-all` 留空导致
+`call 0x0`。用 dcc 编译的分类 stub 可让全局初始化跑完并进入 `driver::main`，
+但 `--version` 仍卡住（rc=124）；stub 未写进脚本。详见 guide。

@@ -138,6 +138,9 @@ pub enum ArrayBound {
     Dep(Rc<str>),
     /// 显式边界, parser 折不动, 留住表达式待 sema 求值。
     Deferred(Rc<DeferredArrayBound>),
+    /// 省略/未知边界 `[]` (不完整数组长度, 如 `extern T arr[];`)。不折叠, sema/native
+    /// 当作未知长度数组处理。
+    Unknown,
 }
 
 /// 一个**待 sema 求值**的显式数组边界。
@@ -157,6 +160,7 @@ impl ArrayBound {
         match self {
             Self::Dep(name) => name,
             Self::Deferred(b) => &b.text,
+            Self::Unknown => "",
         }
     }
 
@@ -165,6 +169,7 @@ impl ArrayBound {
         match self {
             Self::Dep(name) => Some(name),
             Self::Deferred(_) => None,
+            Self::Unknown => None,
         }
     }
 
@@ -173,6 +178,7 @@ impl ArrayBound {
         match self {
             Self::Dep(_) => None,
             Self::Deferred(b) => Some(b),
+            Self::Unknown => None,
         }
     }
 
@@ -195,6 +201,7 @@ impl ArrayBound {
                 }
                 s
             },
+            Self::Unknown => "unknown".to_string(),
         }
     }
 }

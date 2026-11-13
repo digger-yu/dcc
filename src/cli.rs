@@ -2089,10 +2089,20 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                         }
                         "-U" => {
                             j += 1;
-                            opts.get(j)
+                            let name = opts
+                                .get(j)
                                 .ok_or_else(|| CliError::new("missing arg after -Wp,-U"))?;
+                            defines.push((
+                                (*name).to_string(),
+                                Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                            ));
                         }
-                        option if option.starts_with("-U") && option.len() > 2 => {}
+                        option if option.starts_with("-U") && option.len() > 2 => {
+                            defines.push((
+                                option[2..].to_string(),
+                                Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                            ));
+                        }
                         "-P" | "-C" | "-nostdinc" => {}
                         option => {
                             return Err(CliError::new(&format!(
@@ -2880,8 +2890,26 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-Wcast-qual" => {}
             // -w: 抑制所有警告 (GCC 语义). dcc 默认不因警告而失败, 故接受为无操作.
             "-w" => {}
-            // GCC -U 取消宏定义 - 接受但忽略（预处理阶段已处理）
-            a if a.starts_with("-U") => {}
+            // GCC -U 取消宏定义。此前这一格「接受但忽略」，于是连内置宏都删不掉：
+            // dcc 预置的 likely/unlikely 函数宏会把 GCC 源码里的同名成员函数吞成
+            // 空名（详见 preproc.rs::DCC_UNDEF_SENTINEL 注释）。这里按命令行顺序
+            // 编码进 defines，由预处理阶段统一按序应用。
+            "-U" => {
+                i += 1;
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after -U"))?;
+                defines.push((
+                    name.clone(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                ));
+            }
+            a if a.starts_with("-U") && a.len() > 2 => {
+                defines.push((
+                    a[2..].to_string(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string()),
+                ));
+            }
             // -fcf-protection: 控制流保护。`branch`/`full` 要在函数入口发 endbr64；
             // `none`/`return` 不发（return 那档是 shadow stack，x86_64 上是别的指令）。
             "-fcf-protection" | "-fcf-protection=full" | "-fcf-protection=branch" => {
@@ -3839,7 +3867,44 @@ mod tests {
         assert_eq!(cfg.include_paths, vec![PathBuf::from("include")]);
         assert_eq!(cfg.system_paths, vec![PathBuf::from("sysroot/include")]);
         assert_eq!(cfg.force_includes, vec!["forced.h".to_string()]);
-        assert_eq!(cfg.defines, vec![("VALUE".to_string(), Some("7".to_string()))]);
+        assert_eq!(
+            cfg.defines,
+            vec![
+                ("VALUE".to_string(), Some("7".to_string())),
+                (
+                    "OLD".to_string(),
+                    Some(crate::preproc::DCC_UNDEF_SENTINEL.to_string())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn u_option_records_macro_removal_in_order() {
+        let undef = crate::preproc::DCC_UNDEF_SENTINEL.to_string();
+        let args = vec![
+            "-Ulikely".to_string(),
+            "-U".to_string(),
+            "unlikely".to_string(),
+            "-DFOO=1".to_string(),
+            "-UFOO".to_string(),
+            "input.c".to_string(),
+        ];
+        let cfg = parse(&args).expect("-U should parse");
+        assert_eq!(
+            cfg.defines,
+            vec![
+                ("likely".to_string(), Some(undef.clone())),
+                ("unlikely".to_string(), Some(undef.clone())),
+                ("FOO".to_string(), Some("1".to_string())),
+                ("FOO".to_string(), Some(undef)),
+            ]
+        );
+        assert_eq!(
+            cfg.inputs,
+            vec![PathBuf::from("input.c")],
+            "-U NAME 的 NAME 不能被当成输入文件"
+        );
     }
 
     #[test]

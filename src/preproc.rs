@@ -837,6 +837,21 @@ pub fn pua_mapped_byte(bytes: &[u8], i: usize) -> Option<u8> {
     }
 }
 
+/// `-U NAME` 在 `Config::defines` 里的编码（哨兵值）。
+///
+/// CLI 只有 `defines: Vec<(String, Option<String>)>` 一条通往预处理器的宏通道，
+/// 而 `preprocess()` 有 127 个调用点，给它加参数等于改全仓测试。用一枚不可能由
+/// `-D NAME=VALUE` 写出的值把「取消定义」编码进同一条有序列表，顺序语义也自然成立：
+/// `-D FOO -U FOO` 删掉，`-U FOO -D FOO=2` 重新定义。
+///
+/// WHY 需要 `-U`: dcc 为内核源码容错预置了 `likely(x)` / `unlikely(x)` 函数宏
+/// （见本文件 `define_builtin` 段），GCC 15.3 的 `profile-count.h` 恰恰把
+/// `likely`/`unlikely` 用作成员函数名。不解除预置宏时
+/// `static profile_probability unlikely ()` 被展开成 `static profile_probability ()`，
+/// C++ 前端把它读成第二枚无参构造函数 ⇒ `redefinition of 'profile_probability'`，
+/// 一次挡住 `xgcc` 需要的十几个 TU。用户显式 `-U` 必须能删掉**任何**宏，包括内置宏。
+pub const DCC_UNDEF_SENTINEL: &str = "\u{1}dcc-undef-macro\u{1}";
+
 #[allow(clippy::too_many_arguments)]
 pub fn preprocess(
     src: &[u8],
@@ -2216,8 +2231,13 @@ pub fn preprocess(
     pp.define_builtin("__SIGPIPE", "13");
     pp.define_builtin("__SIGALRM", "14");
     pp.define_builtin("__SIGTERM", "15");
-    // User -D definitions
+    // User -D / -U definitions (按命令行顺序)。`-U` 编码成哨兵值，见常量注释。
+    // 必须放在所有内置宏（含 likely/unlikely 这类便利宏）之后，才能取消它们。
     for (name, val) in defines {
+        if val.as_deref() == Some(DCC_UNDEF_SENTINEL) {
+            pp.macros.remove(name);
+            continue;
+        }
         let v = val.as_deref().unwrap_or("1");
         pp.define_builtin(name, v);
     }
@@ -8953,6 +8973,63 @@ mod tests {
             abi: Abi::Gnu,
             x86_bits: TargetTriple::NATIVE_BITS,
         }
+    }
+
+    /// `-U` 必须能删掉**内置**宏（dcc 预置的 likely）与用户自己 `-D` 的宏，
+    /// 且按命令行顺序生效（后写的 `-U` 覆盖先写的 `-D`）。
+    #[test]
+    fn undef_sentinel_removes_builtin_and_user_macros() {
+        let defines = vec![
+            ("KEEP".to_string(), Some("9".to_string())),
+            (
+                "likely".to_string(),
+                Some(super::DCC_UNDEF_SENTINEL.to_string()),
+            ),
+            ("DROP".to_string(), Some("1".to_string())),
+            (
+                "DROP".to_string(),
+                Some(super::DCC_UNDEF_SENTINEL.to_string()),
+            ),
+        ];
+        let src = b"#if defined(likely)\nBAD_LIKELY\n#endif\n\
+                    #if defined(DROP)\nBAD_DROP\n#endif\nint x = KEEP;\n";
+        let out = preprocess(
+            src,
+            "undef.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &defines,
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false,
+            0,
+        );
+        assert!(out.diags.is_empty(), "{:?}", out.diags);
+        assert!(
+            !out.text.contains("BAD_LIKELY"),
+            "内置宏 likely 没有被 -U 删掉: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("BAD_DROP"),
+            "-U 晚于 -D 时必须把定义删掉: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("int x = 9"),
+            "未被 -U 的宏仍要展开: {}",
+            out.text
+        );
     }
 
     #[test]

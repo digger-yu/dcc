@@ -4029,11 +4029,16 @@ fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSpan]) {
             span.line = ls.src_start + (line - ls.out_start);
             return;
         }
-        // 未严格命中 (parser EOF 行号刚好超出 / 宏展开 / 缓存回放)
-        // 仍回填文件归属, 但保留原始行号: 让下游 enrich_diags 根据
-        // 磁盘文件实际行数决定是否需要 clamp, 避免此处过度截断导致
-        // 简单文件的 EOF 诊断行号回退 (e0002 回归).
+        // 未严格命中 (parser EOF 行号刚好超出 / 宏展开 / 缓存回放):
+        // 回填文件归属, 并把越界的输出行号**钳制到本段最后一个有效源行**, 使
+        // (file, line) 始终自洽, 不再外泄预处理输出行号 (如 spellcheck.cc 仅 538
+        // 行却报 26680). 钳到 `src_start + count - 1` = 该文件段 EOF 行, 不会把
+        // EOF 诊断回退到更早的行 (避免 e0002 回归). 下游 enrich_diags 的 clamp 仍
+        // 作为第二道防线 (磁盘行数口径); 此处钳制还能兜底「磁盘文件不可得
+        // (total==0, 不 clamp)」的情形, 否则 d.span.line 会残留输出行号.
         span.file = std::sync::Arc::from(ls.file.as_str());
+        let over = line.saturating_sub(ls.out_start);
+        span.line = ls.src_start + over.min(ls.count.saturating_sub(1));
         return;
     }
     // line 小于 line_map[0].out_start: 预处理输出起始的预写入行,
