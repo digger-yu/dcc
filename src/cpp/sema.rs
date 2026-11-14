@@ -12493,6 +12493,20 @@ impl Sema {
                         CxxType::integer(IntKind::Int),
                     ));
                 }
+                // 递归模板静态成员常量（如 `s2<N-1>::value`）在 namespace 作用域经
+                // static_assert 即时求值时，依赖的实例常量可能仍是 pending（尚未被
+                // 定点迭代折出），于是首次读取报 `undeclared tpl static access`。
+                // 先驱动一次 pending 常量折叠（只填值、不动已有值，无静默错值风险），
+                // 再重试一次 —— 这样 `ns::s2<3>::value` 这类自指的编译期常量能在本路径
+                // 收敛（这是 GCC configure 的 C++14 探针 `test_variadic_templates` 挡住
+                // 的唯一一块，见 docs/gcc_build_guide.md 的 D176）。
+                self.finish_pending_static_const_folds();
+                if let Some(v) = self.tpl_instance_constant_value(name, args, member) {
+                    return Ok(self.add_expr(
+                        HirExprKind::IntLiteral(v),
+                        CxxType::integer(IntKind::Int),
+                    ));
+                }
                 // D270 [expr.prim.id.qual]/1 + [class.member.lookup]/1: `Tpl<Args>` 是
                 // **nested-name-specifier**, 末段名字只在它指的那个实例类作用域 (含基类链)
                 // 里查找。下面这条 `lookup_unqualified(member)` 问的却是「当前作用域链上的
@@ -27864,6 +27878,7 @@ impl Sema {
             | CppDecl::Import { .. }
             | CppDecl::PrivateFragment
             | CppDecl::RawExternC(..)
+            | CppDecl::StaticAssert { .. }
             | CppDecl::Empty => Ok(()),
             // 类内模板/部分特化: 跳过 (native 路径模板已展开)
             CppDecl::Template { .. } => Ok(()),

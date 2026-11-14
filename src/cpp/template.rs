@@ -5241,37 +5241,107 @@ impl TemplateRegistry {
     }
 
     /// G13: 查找全特化：精确匹配优先
-    pub fn find_full_spec(&self, name: &str, args: &[MangleType]) -> Option<&FullSpecEntry> {        let canon = self.canonical_name(name);
+    ///
+    /// 比较前两侧都归一到「声明作用域限定名 + 折叠值 + 省略默认实参补齐」:
+    ///  * 显式特化的**声明** (`template<> struct ints_for<generic_wide_int<unextended_tree>,
+    ///    VAR_PRECISION>`) 常裸名书写 (位于 `namespace wi` 内), 而类外成员定义/使用点
+    ///    (`wi::ints_for<wi::generic_wide_int<wi::unextended_tree>, wi::VAR_PRECISION>`)
+    ///    用全称 —— 同一实体两种书写, 不归一就漏匹配, 类外定义于是落到偏特化身上
+    ///    (返回类型错位 → 实测 gcc/tree.h 的 `zero` 报 E0500)。偏特化那条通道
+    ///    ([`Self::pick_partial`]) 早用 `canonical_name` 做了同样的限定名归一, 这里补上
+    ///    全特化这一侧, 两端同口径。
+    ///  * `qualify_bare` 只给**声明作用域里确实存在**的类/模板/别名/具名常量补前缀
+    ///    (基础类型与已全称的实参不动), 不会把 `int` 之类误补成 `wi::int`。
+    ///  * 归一是**单调**的: 旧快路能命中的在这里同样命中, 本函数只是严格更宽松一层。
+    pub fn find_full_spec(&self, name: &str, args: &[MangleType]) -> Option<&FullSpecEntry> {
+        let canon = self.canonical_name(name);
         let name = canon.as_str();
-        // 快路: 逐字比对 (与 D2xx 之前完全一致, 不付归一的代价)。归一是**单调**的
-        // (两侧同源的函数), 快路能命中的在兜底里同样命中, 故先跑便宜的一侧。
-        if let Some(hit) = self.full_specs.iter().find(|full| {
-            full.name == name
-                && full.specific_args.len() == args.len()
-                && full
-                    .specific_args
-                    .iter()
-                    .zip(args.iter())
-                    .all(|(s, a)| type_key(s) == type_key(a))
-        }) {
-            return Some(hit);
-        }
-        // D2xx 兜底: 两侧都过「折叠 + 省略默认实参补齐」再比一次。全特化同样可以
-        // 省略带默认的实参 (`template<> struct X<false>` 是 `X<false, true>` 的简写),
-        // 而使用点可能反过来写全 —— 只有把两侧都归一到主模板声明的完整元数,
-        // 「同一个类只有一个实体」这条身份不变量才成立。
-        let req = self.fill_default_args_for_matching(name, &self.fold_args(args));
+        // 特化声明所在的作用域: 实参里的裸名在该作用域内书写, 与全称是同一实体。
+        let scope = match canon.rsplit_once("::") {
+            Some((p, _)) => p.to_string(),
+            None => String::new(),
+        };
+        let norm = |spec_args: &[MangleType]| -> Vec<MangleType> {
+            let q: Vec<MangleType> =
+                spec_args.iter().map(|a| self.qualify_bare(&scope, a)).collect();
+            self.fill_default_args_for_matching(name, &self.fold_args(&q))
+        };
+        let req = norm(args);
         self.full_specs.iter().find(|full| {
             if full.name != name {
                 return false;
             }
-            let spec = self.fill_default_args_for_matching(name, &self.fold_args(&full.specific_args));
+            let spec = norm(&full.specific_args);
             spec.len() == req.len()
                 && spec
                     .iter()
                     .zip(req.iter())
                     .all(|(s, a)| type_key(s) == type_key(a))
         })
+    }
+
+    /// 把实参表里的**裸名**类型/常量补上声明作用域前缀 (`scope::name`), 使
+    /// 「声明里写裸名」与「使用点写全称」归一到同一形态。只有 `is_known_in_scope` 为真
+    /// (那个作用域里确实存在该类/模板/别名/具名常量) 才补, 基础类型 (`int` 等) 与已全称
+    /// 的实参一律原样保留 —— 否则会把 `int` 误补成 `wi::int`、把 `A<int>` 折成 `wi::A<int>`。
+    fn qualify_bare(&self, scope: &str, ty: &MangleType) -> MangleType {
+        if scope.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            MangleType::Template { name, args } => {
+                let qn = if name.contains("::") {
+                    name.clone()
+                } else {
+                    let q = format!("{scope}::{name}");
+                    if self.is_known_in_scope(&q) { q } else { name.clone() }
+                };
+                MangleType::Template {
+                    name: qn,
+                    args: args.iter().map(|a| self.qualify_bare(scope, a)).collect(),
+                }
+            }
+            MangleType::Class(n) => {
+                if n.contains("::") {
+                    return ty.clone();
+                }
+                let q = format!("{scope}::{n}");
+                if self.is_known_in_scope(&q) {
+                    MangleType::Class(q)
+                } else {
+                    ty.clone()
+                }
+            }
+            MangleType::Pointer { to_cv, to } => {
+                MangleType::ptr_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
+            }
+            MangleType::Reference { to_cv, to } => {
+                MangleType::lref_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
+            }
+            MangleType::RvalueReference { to_cv, to } => {
+                MangleType::rref_cv(*to_cv, Box::new(self.qualify_bare(scope, to)))
+            }
+            MangleType::Array(t, n) => {
+                MangleType::Array(Box::new(self.qualify_bare(scope, t)), *n)
+            }
+            MangleType::ArrayDyn(t, sz) => {
+                MangleType::ArrayDyn(Box::new(self.qualify_bare(scope, t)), sz.clone())
+            }
+            MangleType::Qualified { cv, to } => {
+                MangleType::qualified(*cv, Box::new(self.qualify_bare(scope, to)))
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// `scope::name` 是否指向本 TU 里一个真实存在的类模板/类/别名/具名常量。
+    /// 用于 `qualify_bare` 的「只补已知实体」护栏, 避免误改基础类型或无关裸名。
+    fn is_known_in_scope(&self, qn: &str) -> bool {
+        self.qualified_const_value(qn).is_some()
+            || self.class_decl_of_type(&MangleType::Class(qn.to_string())).is_some()
+            || self.type_aliases.contains_key(qn)
+            || self.templates.iter().any(|t| t.name == qn)
+            || self.partials.iter().any(|p| p.name == qn)
     }
 
     /// G13: Find the best matching instantiation with priority:
