@@ -923,6 +923,12 @@ struct PendingTemplateMember {
     /// 定义所在的作用域路径 (`""` = 全局, `ns`, `outer::inner`;
     /// 匿名命名空间记成 `<anon>`, 与具名作用域不互认)
     path: String,
+    /// D(嵌套类类外定义): 所属类是**类模板的嵌套类**时, 主模板实参表之后的那段
+    /// 限定路径 (如 `A<T>::B::f` 里是 `["B"]`, `A<T>::B::C::f` 里是 `["B","C"]`);
+    /// 所属类就是主模板本身 (`A<T>::f`) 时为空。`written` 此时只含**最外层**主模板名。
+    /// 非空时定义必须并进对应的嵌套类体, 否则 `filter_template_decls` 会把它当
+    /// 顶层模板剔除 ⇒ 该成员永不单态化 ⇒ 引用点留 U 符号 (xgcc SIGSEGV 根因)。
+    nested: Vec<String>,
     /// 声明本身 (恒为 `CppDecl::Template { … }`；D413 第③片: 头可以**套头** ——
     /// 成员模板的定义写两重头 `template <S> template <T> gw<S>::m`，取所属类名与
     /// 剥法都走 `out_of_class_member_owner` / `detach_out_of_class_member`)
@@ -4737,6 +4743,7 @@ impl<'a> CppParser<'a> {
                 written,
                 written_args: String::new(),
                 path: path.to_string(),
+                nested: Vec::new(),
                 decl: decls[j].clone(),
             });
             consumed.push(j);
@@ -4826,6 +4833,7 @@ impl<'a> CppParser<'a> {
                             written: qualified.clone(),
                             written_args: String::new(),
                             path: path.to_string(),
+                            nested: Vec::new(),
                             decl: other,
                         });
                         continue;
@@ -4941,6 +4949,36 @@ impl<'a> CppParser<'a> {
             }
         }
         class.members.push(member);
+    }
+
+    /// D(嵌套类类外定义): 把成员定义放进主模板类 `class` 内的嵌套类体,
+    /// `nested` 是从外到内的嵌套类短名序列 (如 `["iterator"]` / `["B","C"]`)。
+    ///
+    /// 逐段按名字找 `CppDecl::Class` (也认 `Template{Class}` 成员模板类那一层);
+    /// 任一段找不到就整条失败 (返回 false), 由调用点把定义放回顶层声明序列 ——
+    /// 不许静默丢失, 也不许退而挂到主模板类体 (会按错误的 owner 生成符号)。
+    /// 到达最后一段时复用 [`Self::place_member_in_class_body`] 的去重/替换逻辑。
+    fn place_member_in_nested_class_body(
+        class: &mut ClassDecl,
+        nested: &[String],
+        member: CppDecl,
+    ) -> bool {
+        let Some((head, rest)) = nested.split_first() else {
+            Self::place_member_in_class_body(class, member);
+            return true;
+        };
+        let target = class.members.iter_mut().find_map(|m| match m {
+            CppDecl::Class(c) if c.name == *head => Some(c),
+            CppDecl::Template { decl, .. } => match &mut **decl {
+                CppDecl::Class(c) if c.name == *head => Some(c),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        Self::place_member_in_nested_class_body(target, rest, member)
     }
 
     /// D11 (语义归属): 把**类模板的类外定义**并回它所属主模板的类体。
@@ -5083,11 +5121,19 @@ impl<'a> CppParser<'a> {
             if Self::is_explicit_spec_member_template_chain(&decls[j]) {
                 continue;
             }
-            if let Some(written) = Self::template_owner_qualifier(&class) {
+            // D(嵌套类类外定义): `A<Args>::B::f` 的 template-id 后面还挂着 `::B`,
+            // `template_owner_qualifier` 因「实参表不是结尾」返回 None —— 旧代码于是
+            // 整条漏下、留在顶层被 `filter_template_decls` 剔除。这里用带嵌套路径的
+            // 版本: `written` 记最外层主模板名, `nested` 记 `["B", …]`, 放置阶段据此
+            // 并进嵌套类体 (而非错误地挂到主模板类体)。
+            if let Some((written, nested)) =
+                Self::template_owner_qualifier_with_nested(&class)
+            {
                 out.push(PendingTemplateMember {
                     written,
                     written_args: Self::template_owner_args(&class),
                     path: path.to_string(),
+                    nested,
                     decl: decls[j].clone(),
                 });
                 consumed.push(j);
@@ -5130,22 +5176,38 @@ impl<'a> CppParser<'a> {
                 .map(|(k, _)| k)
                 .collect();
             for k in hits.into_iter().rev() {
+                // D(嵌套类类外定义): 所属类是主模板的嵌套类时 (nested 非空), 注入名要
+                // 用**最内层嵌套类的短名** —— 与类内定义在 AST 里的形态逐字相同;
+                // 实例化时 `substitute_decl` 的 Class 臂会用 `nested_rename_of` 把它
+                // 连同嵌套类一起改成实例名。用主模板名 cname 会挂错层。
+                let nested = pending[k].nested.clone();
+                let owner_name = nested.last().cloned().unwrap_or_else(|| cname.clone());
                 // D413 第③片: 剥头 + 注入名改写都在 `detach_out_of_class_member` 里,
                 // 单重头那条路径与旧代码逐字同形 (剥掉那一重头、放实体本身)。
                 // 顺序要紧: 先剥再摘 —— 剥不出来时这条定义必须**留在 pending 里**
                 // 由调用点原样放回声明序列, 不许像原先那样「摘了才失败」静默消失。
-                let Some(member) = Self::detach_out_of_class_member(pending[k].decl.clone(), &cname)
+                let Some(member) =
+                    Self::detach_out_of_class_member(pending[k].decl.clone(), &owner_name)
                 else {
                     continue;
                 };
-                pending.remove(k);
                 let CppDecl::Template { decl, .. } = &mut decls[i] else {
                     continue;
                 };
                 let CppDecl::Class(c) = &mut **decl else {
                     continue;
                 };
-                Self::place_member_in_class_body(c, member);
+                // 嵌套类路径为空 = 旧路径, 放主模板类体; 非空则沿路径下钻到嵌套类体。
+                // 找不到那一层时放回 pending (调用点原样放回顶层, 不静默丢失)。
+                let placed = if nested.is_empty() {
+                    Self::place_member_in_class_body(c, member);
+                    true
+                } else {
+                    Self::place_member_in_nested_class_body(c, &nested, member)
+                };
+                if placed {
+                    pending.remove(k);
+                }
             }
         }
         for d in decls.iter_mut() {
@@ -5368,6 +5430,53 @@ impl<'a> CppParser<'a> {
             return None;
         }
         Some(class[..lt].to_string())
+    }
+
+    /// D(嵌套类类外定义): [`Self::template_owner_qualifier`] 的扩展 —— 除最外层
+    /// 主模板名外, 还把 template-id **之后**的 `::B::C…` 嵌套类路径拆出来。
+    ///
+    /// - `A<T>`             -> Some(("A", vec![]))
+    /// - `A<T>::B`          -> Some(("A", vec!["B"]))
+    /// - `ns::K<T>::B::C`   -> Some(("ns::K", vec!["B", "C"]))
+    ///
+    /// 只认 template-id 在前、其后全为 `::段` 的形态; 实参表内的 `::`
+    /// (`V<std::string>::f`) 靠配平跳过; `>` 后若不是 `::` 开头则不是嵌套类, 返回 None。
+    /// `written` 仍是最外层主模板名, 与 `Template{Class}` / 偏特化的归属键同一口径。
+    fn template_owner_qualifier_with_nested(class: &str) -> Option<(String, Vec<String>)> {
+        let lt = class.find('<')?;
+        let mut depth = 0i32;
+        let mut end = class.len();
+        for (offset, ch) in class[lt..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = lt + offset + 1;
+                        break;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let written = class[..lt].to_string();
+        let tail = &class[end..];
+        if tail.is_empty() {
+            return Some((written, Vec::new()));
+        }
+        let rest = tail.strip_prefix("::")?;
+        let nested: Vec<String> = rest
+            .split("::")
+            .map(|seg| Self::strip_template_args_from_qualifier(seg))
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if nested.is_empty() {
+            return None;
+        }
+        Some((written, nested))
     }
 
     /// 限定名 (`vec<T, va_heap, vl_ptr>`) 里**最外层 `<>` 之间的实参表文本** (不含
@@ -32085,9 +32194,11 @@ export template <class T> struct B {};\n";
         );
     }
 
-    /// D11 形态 6: 多级限定 `template <class T> void A<T>::B::f() {}`
-    /// —— 所属类是类模板的**嵌套类**, 限定名必须整条留住 (`A<T>::B`), 既不能
-    /// 断链, 也不能被错挂到主模板 `A` 自己的类体上。
+    /// D11 形态 6 (嵌套类类外定义修复后): 多级限定 `template <class T> void
+    /// A<T>::B::f() {}` —— 所属类是类模板的**嵌套类** `B`。定义必须并回 `B` 的
+    /// 类体 (注入名 `B`), 这样 `A<X>` 实例化时随嵌套类一起被单态化; 旧行为把它
+    /// 留在顶层, 结果被 `filter_template_decls` 剔除 ⇒ 引用点留 U 符号 (xgcc
+    /// SIGSEGV)。仍然不许错挂到主模板 `A` 自己的类体上。
     #[test]
     fn d11_out_of_class_template_multi_qualified_keeps_whole_chain() {
         let decls = d11_parse(
@@ -32095,17 +32206,28 @@ export template <class T> struct B {};\n";
              template <class T> void A<T>::B::f() { }\n",
         );
         assert!(opaque_decls(&decls).is_empty(), "不得降级成 Opaque: {:?}", decls);
-        // 留在顶层 (没有错挂进 A 的类体), 且限定名是完整的两级
+        // 定义带函数体并回嵌套类 B 的类体 (注入名 "B"), 且顶层不再留 Template{MemberFn}。
+        let members = d11_class_tpl_members(&decls, "A");
+        let b = members
+            .iter()
+            .find_map(|m| match m {
+                CppDecl::Class(c) if c.name == "B" => Some(c),
+                _ => None,
+            })
+            .expect("主模板 A 类体里应有嵌套类 B");
         assert!(
-            decls
-                .iter()
-                .any(|d| matches!(d, CppDecl::Template { decl, .. }
-                if matches!(**decl, CppDecl::MemberFn { ref class, ref name, .. }
-                    if class == "A<T>::B" && name == "f"))),
-            "多级限定名必须整条保留: {:?}",
+            b.members.iter().any(|m| matches!(m, CppDecl::MemberFn { class, name, body, .. }
+                if class == "B" && name == "f" && !body.is_decl)),
+            "定义必须并回嵌套类 B 的类体 (注入名 B, 带函数体): {:?}",
+            b.members
+        );
+        assert!(
+            !decls.iter().any(|d| matches!(d, CppDecl::Template { decl, .. }
+                if matches!(**decl, CppDecl::MemberFn { ref name, .. } if name == "f"))),
+            "顶层不得再留类外定义 (会被 filter_template_decls 剔除): {:?}",
             decls
         );
-        let members = d11_class_tpl_members(&decls, "A");
+        // 仍不得挂到主模板 A 自己的类体 (与嵌套类 B 平级的位置)。
         assert!(
             !members
                 .iter()

@@ -3063,7 +3063,67 @@ impl Sema {
             None => return Vec::new(),
         };
         let (syms, _ambiguous) = self.lookup_in_class(class_id, name);
-        syms
+        if !syms.is_empty() {
+            return syms;
+        }
+        // D(嵌套类裸用外层静态成员): 摊平后的嵌套实例类 (`__dcc_template_...._iterator`)
+        // 是顶层 class, 其作用域 parent 是全局 —— C++ 里「嵌套类成员函数体可裸用外层类
+        // 静态成员」的语义 (如 hash_table<X>::iterator::slide 里的 `is_empty(x)` /
+        // `is_deleted(x)`) 在这条词法链上就丢了。实测缺口: 裸名解析报
+        // `undeclared identifier: is_empty`。注册表 `nested_entity_owner` 恰好记着
+        // 「摊平名 -> 外层实例名」, 沿它逐级上跳, 用类作用域唯一真源
+        // `static_member_of_class_scope` 查静态成员。这是所有既有兜底之后的最后一跳,
+        // 普通类行为逐字不变。只接静态成员: 非静态外层成员在无 this 对象时不得猜。
+        self.lookup_enclosing_nested_static(class_id, name)
+    }
+
+    /// 沿 `nested_entity_owner` 链向外层实例类逐级查静态成员。
+    /// 见 [`Self::lookup_unqualified`] 末尾的 D(嵌套类裸用外层静态成员)。
+    fn lookup_enclosing_nested_static(&self, class_id: ClassId, name: &str) -> Vec<SymbolId> {
+        let mut inst_name = match self.get_symbol(class_id.as_symbol()) {
+            Some(s) => s.name.clone(),
+            None => return Vec::new(),
+        };
+        // 防御性上限: 嵌套层级有限, 避免注册表意外成环时死循环。
+        for _ in 0..32 {
+            if !crate::cpp::template::is_instance_class_name(&inst_name) {
+                return Vec::new();
+            }
+            let Some(owner) = self.templates.nested_owner_of(&inst_name).map(str::to_string)
+            else {
+                return Vec::new();
+            };
+            let Some(owner_cls) = self
+                .class_symbol_named(&owner)
+                .or_else(|| self.class_symbol_named_at_global(&owner))
+            else {
+                inst_name = owner;
+                continue;
+            };
+            // 这里不能用 `static_member_of_class_scope`: 它要求候选**恰好一个**,
+            // 而外层类 (hash_table) 与其 traits 基类链上可能同时有同名 `is_empty`
+            // (本类 static + 基类 non-static 的重载)。C++ 里当前类先于基类, 命中的
+            // 是**本类那个 static**。故直接看 `lookup_in_class` 的候选, 只挑 static
+            // 且为本类所声明者 (第一个 static 即本类优先; 多个 static 视为歧义不猜)。
+            let (cands, ambiguous) = self.lookup_in_class(owner_cls.into(), name);
+            if !ambiguous {
+                let statics: Vec<SymbolId> = cands
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        self.get_symbol(*s).is_some_and(|si| {
+                            si.is_static
+                                && matches!(si.kind, CxxSymbolKind::Method)
+                        })
+                    })
+                    .collect();
+                if statics.len() == 1 {
+                    return statics;
+                }
+            }
+            inst_name = owner;
+        }
+        Vec::new()
     }
 
     /// 限定名字查找: 在指定类/命名空间作用域内查找

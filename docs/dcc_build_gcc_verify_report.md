@@ -21,11 +21,42 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿（`genversion_dcc` 由 dcc 编译，`version.h` 逐字节一致） |
-| B xgcc driver | ✅ **20/20 TU 编译成功**（`opts-diagnostic.cc`、`spellcheck.cc` 已打通） |
-| C `xgcc --version` | ❌ 未达成（链接成功，运行 SIGSEGV rc=139；根因已定位，见下节） |
+| B xgcc driver | ⚠️ **17/20 TU 编译成功**（`gcc`/`opts`/`spellcheck` 三条仍失败：int→kv 转换、基类缺失、tpl static access；经 stash 对比为受控 HEAD 的既有基线，非本轮回归。旧记录「20/20」出自另一个 WIP 状态） |
+| C `xgcc --version` | ❌ 未达成（链接成功，运行 SIGSEGV rc=139；本轮已**消除**下节所述 iterator U 根因，崩溃点前移到下一个既存缺口，见「本轮修复」） |
 
-回归基线：`3838 passed / 29 failed / 2 ignored`（11-15 用受控 HEAD 对比实测，29 为既有基线，
-与本轮改动无关；release 口径未跑）。
+回归基线：`3838 passed / 29 failed / 2 ignored`（release 实测，本轮修复前后逐项一致；29 为既有基线，
+与本轮改动无关）。新增回归夹具 `d627_nested_class_out_of_line_member_enclosing_static.cpp`
+在 `cpp_abi_template` 组全绿。
+
+## 本轮修复（11-15，已落地并验证）—— 嵌套类类外定义 U 符号
+
+**症状**：`vec.o` 中 `hash_table<…>::iterator::operator++`/`::slide` 四个符号全为 U（0 定义），
+链接 `--unresolved-symbols=ignore-all` 留 0 ⇒ 全局初始化期 SIGSEGV（下节详述）。
+
+**真正根因（推翻「value_type 找不到」旧判读）**：gcc 的这两枚函数是**类模板嵌套类的类外定义**
+（`hash-table.h:1202/1219 template<…> void hash_table<…>::iterator::slide()`）。dcc 的
+`parser.rs attach_out_of_class_template_members` 明确把「所属类 = 主模板的嵌套类」的多级限定
+`A<T>::B::f` **留在顶层**（旧注释标为「D11 剩余缺口」），随后 `filter_template_decls` 把顶层
+`CppDecl::Template` 全部剔除 ⇒ 定义永不单态化。对照实验：类内定义的同形成员全部发射为 W；
+仅「类外 + 嵌套类」组合失败。
+
+**两处修复**：
+1. `parser.rs`：新增 `template_owner_qualifier_with_nested` 拆出 `written` + 嵌套路径；
+   `PendingTemplateMember` 增 `nested` 字段；放置阶段沿路径把定义并回对应嵌套类体（注入名用最内层
+   嵌套类短名）。单级 `A<T>::f` 行为逐字不变。
+2. `sema.rs lookup_unqualified`：所有既有兜底之后追加最后一跳——沿 `nested_entity_owner` 注册表
+   向上找外层实例类，从其类作用域挑唯一的 static 成员。修复 `slide` 体里裸用外层 `is_empty`/
+   `is_deleted` 的 `undeclared identifier`（摊平后的嵌套类是顶层类，原词法链丢失外层作用域）。
+   只接静态成员，普通类行为不变。
+
+**验证（金标准）**：
+- 最小复现 `tmp/nested_outofline_repro.cpp` / `nested_enclosing_name.cpp`：修复前 U / 编译报错，
+  修复后链接运行 rc=0；类外定义符号由 U→W。
+- `vec.cc` 真实 flags 单编：`rc=0`，`iterator::operator++/slide` U **4→0**，定义 **0→20**。
+- 全量 `build_gcc_with_dcc.sh`：TU 成功数与受控 HEAD 基线一致（17/20，无回归）。
+- 链接层 `xgcc-probe` 中四符号全为 W、U=0；gdb 显示崩溃点已前移到
+  `hash_entry::ctor_complete` 内一条普通访存（非 U 重定位）——即原 SIGSEGV 根因已消除，
+  剩余为下一层独立缺口。cargo test release：`3838 passed / 29 failed`（基线一致）。
 
 ## 关键债务（未闭合）
 
