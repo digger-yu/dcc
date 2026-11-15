@@ -981,6 +981,8 @@ fn instantiate_templates_from_decls(
         ctor_demands: Vec::new(),
         ctor_param_demands: Vec::new(),
         member_demands: Vec::new(),
+        deferred_static_member_tpl: false,
+        in_deferred_pass: false,
         binop_deduce_cache: HashMap::new(),
         cur_ret_ty: None,
         init_target_tys: HashMap::new(),
@@ -1096,6 +1098,34 @@ fn instantiate_templates_from_decls(
         // 本项自身的实例化点: 项内**任何**使用点 (调用点推导 / 嵌套实例) 都
         // 属于这一层, 命名空间链由下面两个走查器在各自递归里逐段补上。
         r.point = item.point.clone();
+        // D(opts-diagnostic): 本项声明的宿主类就是这些实例化请求的**书写点属主**。
+        // 裸成员 typedef 名 (`Allocator<value_type>` 里的 `value_type`) 只在这一枚
+        // 类体里有解释, 绝不能按裸名去全表找同名别名 (D612/D268/D613)。原始模板体 /
+        // 自由函数的 owner 不是实例类名, 归一在那儿一律不动。
+        //
+        // 整棵 AST 一次归一是必须的: 请求 (`RefItem.args`) 与表达式节点
+        // (`CppExpr::TplStaticAccess.args`) 是同一份书写的两个副本, 只归一前者会让
+        // `replace_template_types_in_expr` 仍按裸名查实例, 原节点漏到 sema 报
+        // `undeclared tpl static access: data_free`。
+        let member_alias_owner: Option<String> = match &item.decl {
+            CppDecl::Class(c) => Some(c.name.clone()),
+            CppDecl::MemberFn { class, .. }
+            | CppDecl::Ctor { class, .. }
+            | CppDecl::Dtor { class, .. } => Some(class.clone()),
+            CppDecl::OperatorFn { class: Some(class), .. } => Some(class.clone()),
+            _ => None,
+        };
+        let (alias_names, alias_targets) = r
+            .reg
+            .member_typedef_bindings(member_alias_owner.as_deref());
+        if !alias_names.is_empty() {
+            item.decl = crate::cpp::template::substitute_decl(
+                &item.decl,
+                &alias_names,
+                &alias_targets,
+                None,
+            );
+        }
         // 1) 类模板引用 (内层先于外层, 见 collect_template_refs_from_type 后序);
         // 已入过表的 key 整棵子树跳过, 避免深嵌套类型被反复全量展开
         let mut sink = RefSink {
@@ -1181,10 +1211,16 @@ fn instantiate_templates_from_decls(
                 continue;
             }
             r.point = item.point;
+            // D(opts-diagnostic): 请求发出前把裸成员 typedef 实参按书写点属主折成
+            // 终态。折不动就原样交回, 既有路径逐字不变。
+            let args = r
+                .reg
+                .fold_member_typedef_args(member_alias_owner.as_deref(), &item.args)
+                .unwrap_or_else(|| item.args.clone());
             if item.links.is_empty() {
-                r.instantiate_class_ref(&item.name, &item.args);
+                r.instantiate_class_ref(&item.name, &args);
             } else {
-                r.instantiate_static_access_chain(&item.name, &item.args, &item.links);
+                r.instantiate_static_access_chain(&item.name, &args, &item.links);
             }
         }
         // D239: 基类子句所指的实例必须是**本项的依赖**, 即使它早已实例化过。
@@ -1304,6 +1340,9 @@ fn instantiate_templates_from_decls(
     if let Some(msg) = r.resource_limit.take() {
         return Err(NativeError::Internal(msg));
     }
+    // D204: 最后才补判那些「走查时基类实例还没成体」的限定成员模板调用 ——
+    // 必须排在全部需求结算之后 (候选表此刻才完整), 又必须早于 `finalize_out`。
+    r.apply_deferred_static_member_tpl();
     let out = r.finalize_out();
     Ok((r.rewritten, out))
 }
@@ -2410,6 +2449,13 @@ struct TplResolver<'a> {
     /// 产出。使用点 (`T<int> t; t.f (4)`) 走在实例类产出的**前面**，那一刻 `T<int>`
     /// 的类体还不在 `rewritten` / `out` 里，当场注入无处可放。
     member_demands: Vec<(String, String, usize, Vec<MangleType>)>,
+    /// D204: 走查期间有没有出现过「限定成员模板调用因基类实例尚未成体而答不出
+    /// 属主」的调用点。置位时 [`Self::apply_deferred_static_member_tpl`] 在全部实例
+    /// 产出之后对声明再走一遍改写 (与 D413/D426 同一条结算纪律)。
+    deferred_static_member_tpl: bool,
+    /// D204: 是否正在 [`Self::apply_deferred_static_member_tpl`] 的结算轮里。
+    /// 置位时 `fn_inst_point` 按使用点落位 (定义锚点可能晚于调用点所在实例)。
+    in_deferred_pass: bool,
     /// D374: 运算符模板的**推导结果缓存** —— `(op 编码, 左操作数类型键, 右操作数类型键)`
     /// → 候选推导结果。
     ///
@@ -3055,8 +3101,38 @@ impl<'a> TplResolver<'a> {
     /// 命名空间**外面**去, 而它的形参类型 (`wi` 的限定拼写) 只在 `N` 里解析得到。
     /// 无链时 (源类就在顶层) 才动 `top`。
     fn fn_inst_point(&self, def_anchor: usize) -> InstPoint {
+        // D204: 结算轮 (`apply_deferred_static_member_tpl`) 里新产出的函数实例只被
+        // 这一遍走查的声明调用, 落位必须**早于调用者**。`def_anchor` 是成员模板的
+        // 注册锚点 (源声明位置), 它常常晚于调用点所在实例, 拿它当 POI 会把定义排到
+        // 调用者之后 ⇒ `undeclared identifier: __dcc_tplfn_…`。按 [temp.point]/1
+        // 退回使用点: `merge_instantiated` 的 `a <= i` 会把实例插到调用者那一格之前。
+        if self.in_deferred_pass {
+            return self.point.clone();
+        }
+        // D204: 实例成员模板候选的限定名 (`__dcc_template_…::f`) 不是源声明名,
+        // `TemplateRegistry::anchor_of` 答 `usize::MAX` (「表里没有」)。直接拿它当
+        // POI 会把函数定义扔到 TU 末尾、排在调用点之后, sema 于是报
+        // `undeclared identifier: __dcc_tplfn_…`。没有可用定义锚点时按
+        // [temp.point]/1 退回使用点, 由 `merge_instantiated` 的 `a <= i` 插到调用者
+        // 之前; 绝不把 `usize::MAX` 这个哨兵当成一个真实的顶层下标。
+        if def_anchor == usize::MAX {
+            return self.point.clone();
+        }
         if !self.in_class_ctx {
-            return self.inst_point(def_anchor);
+            let p = self.inst_point(def_anchor);
+            // D(sp): 调用点本身落在一枚**已产出实例**里时 (`current_out` 有值),
+            // 被调函数定义不许排到它之后 —— 定义锚点是成员模板的源声明位置, 可能
+            // 比调用者所在实例更靠后, 于是 `undeclared identifier: __dcc_tplfn_…`
+            // (实测 spellcheck.cc 的
+            // `wi::get_binary_precision_163_…` → `int_traits<…>::get_binary_precision_749_…`)。
+            // 顶层锚点钳回调用者那一格, 由 `merge_instantiated` 的 `a <= i` 插到
+            // 调用者之前; 命名空间链不动 (那是另一条轴)。
+            if self.current_out.is_some() && p.top > self.point.top {
+                let mut p = p;
+                p.top = self.point.top;
+                return p;
+            }
+            return p;
         }
         let mut raised = self.point.clone();
         match raised.ns.first_mut() {
@@ -3690,6 +3766,26 @@ impl<'a> TplResolver<'a> {
             }
             let point = self.fn_inst_point(anchor);
             let out_idx = self.push_out(point.clone(), renamed.clone());
+            // D(sp): 记一条「调用者 → 被调函数实例」的依赖边。`finalize_out` 的
+            // `emit_order` 是**后序** (被依赖者在前), 同锚点桶内又按 `(eff, 类优先,
+            // 后序位置)` 排 —— 有这条边, 定义才可能排到调用点之前。没有它时定义按
+            // `out` 产生顺序落在调用者之后, sema 单遍登记于是报
+            // `undeclared identifier: __dcc_tplfn_…` (实测 spellcheck.cc 的
+            // `wi::get_binary_precision_163_…` 调用
+            // `int_traits<…>::get_binary_precision_749_…`)。
+            // 只在定义**确实**会落到请求点之后 (或定义锚点未知、POI 只能退回使用点,
+            // 此时同锚点桶内只能靠后序定位) 时记: 定义本来就在前的调用不添边,
+            // 免得给整张实例化图平白多出一批回边。
+            let def_after_use = anchor == usize::MAX
+                || (point.top, point.ns.first().map(|(_, l)| *l))
+                    > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
+            if def_after_use {
+                if let Some(cur) = self.current_out {
+                    if cur != out_idx && !self.deps[cur].contains(&out_idx) {
+                        self.deps[cur].push(out_idx);
+                    }
+                }
+            }
             // D451: 函数实例的实参同样可能点名别枚实例的嵌套类 (`need_finalization_p<
             // hash_map<…>::hash_entry>` 就是语料里那一站的使用点) ⇒ 包围类先发射。
             self.note_nested_entity_deps(out_idx, args);
@@ -3704,7 +3800,13 @@ impl<'a> TplResolver<'a> {
             // 的后移同一坐标)。孪生体留在原始请求点, 与定义同容器, 作用域不会分叉。
             let def_after_use = (point.top, point.ns.first().map(|(_, l)| *l))
                 > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
-            if self.in_class_ctx && def_after_use {
+            // 判据是**位置** (定义确实排在本次请求点之后), 与请求点是不是类体无关:
+            // 函数实例体里的调用点同样只需要声明 ([dcl.fct]/6 的完整性要求只在定义上)。
+            // 只认 `in_class_ctx` 时, 实例体之间互调的落位差一格就漏前置声明, sema 于是
+            // 报 `undeclared identifier: __dcc_tplfn_…` (实测 spellcheck.cc 的
+            // `wi::get_binary_precision_163_…` 调用
+            // `int_traits<…>::get_binary_precision_749_…`)。
+            if def_after_use {
                 let mut fwd = renamed.clone();
                 if let CppDecl::FreeFn { body, .. } = &mut fwd {
                     *body = CppBody {
@@ -4343,6 +4445,66 @@ impl<'a> TplResolver<'a> {
         }
     }
 
+    /// D204 [temp.inst]/1: 结算「限定成员模板调用走查时基类实例尚未成体」的那一格。
+    ///
+    /// 调用点 (`wi::int_traits<T1>::get_binary_precision (x, y)`) 上的成员模板定义在
+    /// 基类实例里, 而基类实例按工作表顺序排在派生实例之后才产出 —— 走查那一刻沿
+    /// 基类链问属主如实答 `None`, 调用点被放弃改写, 随后
+    /// `replace_template_types_in_expr` 又把它折成 `Member(Ident(实例名), m)` 漏到
+    /// sema (`identifier '…' is not a value (类别 class)`)。
+    ///
+    /// 与 D413/D426 同一条纪律: 全部实例产出之后再重判一次。这一遍只重跑既有的
+    /// 声明走查 (改写本身幂等: 已改成 C 名的调用点不再匹配任何一支), 不新增候选
+    /// 推导口径, 也不按裸名猜属主 —— 答不出的那一格仍原样交回。
+    fn apply_deferred_static_member_tpl(&mut self) {
+        if !self.deferred_static_member_tpl {
+            return;
+        }
+        self.deferred_static_member_tpl = false;
+        self.in_deferred_pass = true;
+        // 此刻基类实例已在缓存里, 按它们的类体补齐成员模板候选 (登记自带去重)。
+        self.reg.refresh_instance_member_templates();
+        let saved_point = self.point.clone();
+        let saved_out = self.current_out;
+        let saved_is_class = self.current_is_class;
+        let saved_in_body = self.in_template_body;
+        self.current_out = None;
+        self.current_is_class = false;
+        self.in_template_body = false;
+        // 结算轮的 `point` 必须逐项重置: 沿用主循环最后一项的锚点 (实例发射点,
+        // top 可能很大) 会把这一遍新产出的函数实例排到所有源声明之后, 调用点先于
+        // 定义 ⇒ `undeclared identifier: __dcc_tplfn_…`。源声明按自身下标落位,
+        // 实例项按它自己的 `InstPoint` 落位。
+        // `decl()` 需要 `&mut self`, 与对 `self.rewritten` / `self.out` 的整体可变
+        // 借用冲突; 且它自己可能 `push_out` 追加新实例。逐项 clone → 走查 → 写回,
+        // 既有项的下标与顺序都不动, 结算期间新产出的实例照常留在表里。
+        for i in 0..self.rewritten.len() {
+            self.point = InstPoint {
+                top: i,
+                ..InstPoint::default()
+            };
+            let mut d = self.rewritten[i].clone();
+            self.decl(&mut d);
+            self.rewritten[i] = d;
+        }
+        for i in 0..self.out.len() {
+            let p = self.out[i].1.clone();
+            self.point = p;
+            // 依赖边要挂到**这一枚实例自己**头上 (`ensure_fn_instance` 只在
+            // `current_out` 有值时记边), 所以这里必须逐项还原它的 out 下标;
+            // 一律填 `None` 会让这一遍新产出的定义永远排不到调用者之前。
+            self.current_out = Some(i);
+            let mut d = self.out[i].2.clone();
+            self.decl(&mut d);
+            self.out[i].2 = d;
+        }
+        self.point = saved_point;
+        self.current_out = saved_out;
+        self.current_is_class = saved_is_class;
+        self.in_template_body = saved_in_body;
+        self.in_deferred_pass = false;
+    }
+
     /// D426: 结算**成员函数模板调用**需求 —— 与 [`Self::apply_ctor_demands`] 同一条
     /// D426: 解析一次「成员模板调用」的候选与实参, 记进 `member_demands`。
     ///
@@ -4666,6 +4828,15 @@ impl<'a> TplResolver<'a> {
         let folded: Vec<MangleType> = self.reg.fold_args(arg_tys);
         let arg_tys = folded.as_slice();
         let dbg = std::env::var("DCC_TPL_DEBUG").is_ok();
+        // [over.match.best]/2: 宿主类体里已有精确匹配的非模板构造时, 这次构造归
+        // sema 的常规重载决议, 不物化构造模板 (否则会凭空生成 GCC 不会实例化的
+        // 模板体, 见 `non_template_ctor_exactly_matches` 的台账)。
+        if self.reg.non_template_ctor_exactly_matches(&host, arg_tys) {
+            if dbg {
+                eprintln!("[tpl] ctorwhy host={host} why=non_template_exact args={arg_tys:?}");
+            }
+            return;
+        }
         if self.reg.ctor_candidates_of(&host).is_empty() {
             if dbg {
                 eprintln!(
@@ -5797,7 +5968,13 @@ impl<'a> TplResolver<'a> {
             if !self.reg.has_template_named(&qname) {
                 match self.member_template_owner_via_bases(&class_name, &member) {
                     Some(owner) => qname = format!("{owner}::{member}"),
-                    None => return,
+                    None => {
+                        // D204: 基类实例常在派生实例之后才成体, 调用点走查恰好卡在
+                        // 中间那一格。记一条需求, 结算轮 (全部实例产出之后) 重判;
+                        // 此刻照旧原样交回, 绝不猜属主。
+                        self.deferred_static_member_tpl = true;
+                        return;
+                    },
                 }
             }
             let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
@@ -13997,6 +14174,26 @@ fn cpp_static_initializer(
                             && matches!(s.kind, CxxSymbolKind::TypeAlias)
                             && !matches!(s.ty, CxxType::Class(_))
                     });
+                // [dcl.init]/7: `T()` (空实参的函数式 cast) 对算术/枚举/指针类型是
+                // **值初始化**, 结果就是零。`gcc/tree.h:7009` 的
+                // `constexpr opt_code no_warning = opt_code ();` 正是这一形 ——
+                // `opt_code` 是 enum, 初值折不出来就整份 TU 报
+                // "static initializer that is not representable at link time"
+                // (实测 spellcheck.cc)。类类型的 `T()` 是默认构造, 不归这一格
+                // (下面的聚合臂与硬拒各自负责)。
+                let value_init_ty = args.is_empty()
+                    && !matches!(ty, ast::Type::Struct(..) | ast::Type::Union(..))
+                    && symbols.iter().any(|s| {
+                        s.name == *name
+                            && matches!(s.kind, CxxSymbolKind::TypeAlias | CxxSymbolKind::Enum)
+                    });
+                if value_init_ty {
+                    return Some(ast::Expr::Int {
+                        v: 0,
+                        span,
+                        ty: ty.clone(),
+                    });
+                }
                 if scalar_alias {
                     return cpp_static_initializer(&args[0], ty, symbols, layout, const_value_map, folded_globals, obj_inits);
                 }

@@ -1861,3 +1861,25 @@ void __dcc_multi_index_4(int* obj, int i, int j, int k, int l) {
     (void)obj; (void)i; (void)j; (void)k; (void)l;
 }
 
+/* =========================================================================
+ * Part 19: GCC 内部运行时函数兜底 (dcc 复现构建缺口)
+ *
+ * `errors.cc` 不在 dcc 的 20-TU 复现列表里, 于是 `gcc_unreachable` /
+ * `fancy_abort` 这两个断言失败处理器在链接期被 `--unresolved-symbols=ignore-all`
+ * 解析到地址 0; 任何走到断言失败路径的代码都会 `call 0` 段错误 (实测
+ * xgcc-probe 的 `hash_table_higher_prime_index` 断言失败分支就是一例, 反汇编为
+ * `call 0 <__dso_handle>`)。
+ *
+ * 这里用干净的 `abort()` 接回, 让失败从"跳到 0 的段错误"变成"带文件/行的明确
+ * abort", 既是兜底也是诊断手段: 若 xgcc --version 改为干净 abort, 即证实崩溃来自
+ * 断言失败路径 (说明上游传入了非法 `size`), 否则仍是 `prime_tab[index]` 越界读。
+ * 两个符号都是 C 链接 (GCC 侧 errors.cc 以 C 编译), 故此处直接以 C 名字定义即可
+ * 与调用点匹配。 */
+void gcc_unreachable(void) { abort(); }
+
+void fancy_abort(const char* file, int line, const char* function) {
+    fprintf(stderr, "GCC abort in %s:%d (%s)\n",
+            file ? file : "?", line, function ? function : "?");
+    abort();
+}
+

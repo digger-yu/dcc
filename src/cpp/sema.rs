@@ -7320,7 +7320,7 @@ impl Sema {
                         .map(|x| format!("{:?}", x.ty))
                         .unwrap_or_default();
                     eprintln!(
-                        "[referr] site={} target={} src={} srcid={:?} tgtid={:?} fnty={}",
+                        "[referr] site={} target={} src={} srcid={:?} tgtid={:?} fnty={} ctx={}",
                         self.use_site(),
                         self.ref_target_display(target),
                         self.type_display(&src_obj),
@@ -7337,7 +7337,8 @@ impl Sema {
                             },
                             _ => None,
                         },
-                        params
+                        params,
+                        ctx
                     );
                 }
                 return Err(format!(
@@ -8280,6 +8281,15 @@ impl Sema {
             if matches!(s.kind, CxxSymbolKind::Class)
                 && s.name.starts_with("__dcc_template_generic_wide_int_")
                 && s.name.contains("extended_tree"))
+    }
+
+    /// D(GCC wide-int/tree): 任一 `generic_wide_int<…>` 实例类 (ref_storage 族与
+    /// extended_tree 族)。它们的二元/移位运算在 GCC 侧全是**自由函数模板**
+    /// (`wide-int.h:3842-3860` 的 `SHIFT_OPERATOR` / `BINARY_OPERATOR` 一族), 而
+    /// 函数模板在 dcc 里不建符号 (台账 #44) ⇒ 运算符重载决议看不到候选, 也就
+    /// 不该按 conversion-function 把类操作数转成标量 (见 BinOp 臂的 D(GCC wide-int))。
+    fn is_wide_int_instance(&self, class: ClassId) -> bool {
+        self.is_wide_int_ref_instance(class) || self.is_wide_int_extended_tree_instance(class)
     }
 
     /// 同名类符号的 `[名#id 完整=yes/no …]` 清单 (仅诊断用, 见 `parse_base_specs`)。
@@ -12480,6 +12490,19 @@ impl Sema {
                 }
             },
             CppExpr::TplStaticAccess { name, args, tail, member } => {
+                // D(opts-diagnostic): 与 native 侧那条实例化请求逐字同源 —— 这里的
+                // 书写点 (`site_name()`) 就是宿主实例类, 裸成员 typedef 名只能按它
+                // 解释 (绝不按裸名去全表猜属主)。修前
+                // `Allocator<value_type>::data_free` 的 args 留成裸名, 本臂就去查一枚
+                // 从未发射过的伪实例 `__dcc_template_xcallocator_value_type`, 报
+                // `undeclared tpl static access: data_free` (或更早在 sema 里被同名
+                // 全局 typedef 劫持成 `char *`)。
+                let site = self.site_name();
+                let norm_args = self
+                    .templates
+                    .fold_member_typedef_args(Some(&site), args)
+                    .unwrap_or_else(|| args.clone());
+                let args = norm_args.as_slice();
                 // Tpl<Args>::member - 模板实例的静态成员/枚举常量
                 //
                 // 以前这里 `let _ = args;` 然后把 `member` 当普通非限定名查, 于是类型
@@ -13867,12 +13890,25 @@ impl Sema {
                         ));
                     }
                 } else if lhs_is_obj != rhs_is_obj {
-                    let (obj_id, tgt) = if lhs_is_obj {
-                        (lhs_id, rhs_ty.clone())
+                    let (obj_id, obj_ty, tgt) = if lhs_is_obj {
+                        (lhs_id, lhs_ty.clone(), rhs_ty.clone())
                     } else {
-                        (rhs_id, lhs_ty.clone())
+                        (rhs_id, rhs_ty.clone(), lhs_ty.clone())
                     };
-                    if Self::udc_target_shape_ok(&tgt) {
+                    // D(GCC wide-int): `generic_wide_int<…>` 实例类的二元/移位运算在
+                    // GCC 侧是**自由函数模板** (`wide-int.h:3860` 的
+                    // `SHIFT_OPERATOR (operator <<, lshift)` 等), 而函数模板在 dcc 里
+                    // 不建符号 (`CppDecl::Template`, 台账 #44) ⇒ 上面
+                    // `try_binary_operator_overload` 的自由函数臂看不到候选。此时绝不
+                    // 能走 conversion-function 把类操作数转成标量: `wi::to_offset (x) <<
+                    // LOG2_BITS_PER_UNIT` 的左侧会被转成 `int`, 随后
+                    // `… + wi::to_offset (…)` 的实参绑定报
+                    // `invalid initialization of reference … from expression of type
+                    // 'int'` (实测 spellcheck.cc 的 `int_bit_position`)。跳过转换, 由
+                    // 下面的内建语义按 [expr.shift] 以左操作数类型记账 (与 14067 同一判据)。
+                    let wide_int_operand = matches!(&obj_ty.remove_reference(),
+                        CxxType::Class(id) if self.is_wide_int_instance(*id));
+                    if !wide_int_operand && Self::udc_target_shape_ok(&tgt) {
                         let conv = self.udc_convert(obj_id, &tgt, false, "built-in operator operand")?;
                         if lhs_is_obj {
                             lhs_id = conv;
