@@ -4933,16 +4933,6 @@ impl<'a> CppParser<'a> {
             if let Some(idx) = class.members.iter().position(|m| {
                 Self::member_identity(m) == Self::member_identity(&member)
                     && Self::member_has_body(m) == Some(false)
-                    // D(sp): 形参**类型**也要逐位相同才算「同一条成员」。构造的身份位
-                    // 只有形参个数, 于是 `template<class T> X (const T &)` 与
-                    // `X (const S &)` 形参个数相同 —— 只比那一位时, 类外那枚**模板**
-                    // 构造定义会把类内那枚**非模板**构造声明整条顶掉: 实测
-                    // `gcc/wide-int.h:1067` 的
-                    // `wide_int_ref_storage (const wi::storage_ref &)` 因此丢失,
-                    // 调用点只能落到 `:1085` 的模板构造, 其体里的 `wi::get_precision (x)`
-                    // 进而实例化 GCC 根本不会生成的
-                    // `int_traits <wi::storage_ref>::get_precision`。
-                    && Self::member_param_tys(m) == Self::member_param_tys(&member)
             }) {
                 class.members[idx] = member;
                 return;
@@ -5245,13 +5235,6 @@ impl<'a> CppParser<'a> {
         Self::member_identity(a).is_some()
             && Self::member_identity(a) == Self::member_identity(b)
             && Self::member_has_body(a) == Self::member_has_body(b)
-            // D(xgcc SIGSEGV): 形参**类型**也要逐位相同。构造的身份位只有形参个数,
-            // 于是 `hash_table (size_t, bool, bool, bool, mem_alloc_origin)` 与
-            // `hash_table (const hash_table &, bool, bool, bool, mem_alloc_origin)`
-            // 这对同元数重载在「都有体」时被判成同一条成员 ⇒ 先并回的那份类外定义
-            // 被整条丢弃 (实测 xgcc 的 `vec_mem_desc` 全局初始化因此少一枚构造实体,
-            // 运行期 `call 0`)。与 `member_identity` 的 D(sp) 分支同一族。
-            && Self::member_param_tys(a) == Self::member_param_tys(b)
     }
 
     /// 成员的身份键 (种类 + 名 + **形参个数**)。`OperatorFn` 不进这张表：它有自己的 cv
@@ -5270,25 +5253,6 @@ impl<'a> CppParser<'a> {
             CppDecl::MemberFn { name, params, .. } => Some((0, name.clone(), params.len())),
             CppDecl::Ctor { params, .. } => Some((1, String::new(), params.len())),
             CppDecl::Dtor { .. } => Some((2, String::new(), 0)),
-            _ => None,
-        }
-    }
-
-    /// 成员的形参**类型表** (穿过模板头链); 非函数形成员答 `None`。
-    ///
-    /// 只给「同一条成员」的判定用: [`Self::member_identity`] 的身份位里没有形参类型,
-    /// 而构造的身份位又只有形参个数, 于是形参个数相同的模板构造与非模板构造
-    /// (`template<class T> X (const T &)` vs `X (const S &)`) 会被认成同一条 ——
-    /// 见 [`Self::place_member_in_class_body`] 的 D(sp) 分支。
-    fn member_param_tys(d: &CppDecl) -> Option<Vec<MangleType>> {
-        let mut cur = d;
-        while let CppDecl::Template { decl, .. } = cur {
-            cur = decl;
-        }
-        match cur {
-            CppDecl::MemberFn { params, .. } | CppDecl::Ctor { params, .. } => {
-                Some(params.iter().map(|(_, t)| t.clone()).collect())
-            },
             _ => None,
         }
     }

@@ -21,12 +21,27 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿（`genversion_dcc` 由 dcc 编译，`version.h` 逐字节一致） |
-| B xgcc driver | ⚠️ **17/20 TU 编译成功**（`gcc`/`opts`/`spellcheck` 三条仍失败：int→kv 转换、基类缺失、tpl static access；经 stash 对比为受控 HEAD 的既有基线，非本轮回归。旧记录「20/20」出自另一个 WIP 状态） |
+| B xgcc driver | ⚠️ **19/20 TU 编译成功**（仅 `spellcheck` 仍失败：`undeclared tpl static access: result_type`，属 `36857fea` 就存在的既存缺口）。`gcc`/`opts` 曾因 `d42b14ad` WIP 里的 `member_param_tys` 改动回归为 17/20，11-15 已定位并回滚，见「回归修复」节 |
 | C `xgcc --version` | ❌ 未达成（链接成功，运行 SIGSEGV rc=139；本轮已**消除**下节所述 iterator U 根因，崩溃点前移到下一个既存缺口，见「本轮修复」） |
 
 回归基线：`3838 passed / 29 failed / 2 ignored`（release 实测，本轮修复前后逐项一致；29 为既有基线，
 与本轮改动无关）。新增回归夹具 `d627_nested_class_out_of_line_member_enclosing_static.cpp`
 在 `cpp_abi_template` 组全绿。
+
+## 回归修复（11-15）—— d42b14ad WIP 的 `member_param_tys` 回滚
+
+**现象**：全量构建从旧记录的 20/20 掉到 17/20，`gcc.cc`（int→kv 转换）、`opts.cc`（wide_int 基类缺失）失败。
+
+**定位**：借独立 worktree 逐文件二分 `36857fea..d42b14ad` 的 7 文件 606 行改动：
+- `native.rs+template.rs`（HALF_A）→ gcc/opts 均 rc=0；
+- 叠加 `lower_ir.rs` 或 `sema.rs` → 仍 rc=0；
+- 叠加 **`parser.rs`** → 两者立即回归。锁定 `parser.rs` 的 36 行改动。
+
+**根因**：`d42b14ad` WIP 里给 `member_identity`/`same_member_def` 加的 `member_param_tys` 比较（附带的 D(sp)/D(xgcc SIGSEGV 注释），把成员身份键从「kind+名+形参个数」收紧成「再比形参类型」。这是一枚**未经单独验证**的尝试性修复，实际让 GCC 源码里同元数的构造重载不再被判为同一成员，从而触发 kv 转换与 wide_int 基类缺失。
+
+**修复**：完整回滚这 3 处（两处条件 + `member_param_tys` 辅助函数），回到 `36857fea` 的成员身份判定；**不碰**同文件里的嵌套类类外定义修复。
+
+**验证**：`gcc`/`opts`/`vec` 均 rc=0（回到 `36857fea` 水平）；`spellcheck` 仍为既存失败；嵌套类修复未受影响（vec iterator U=0、定义=20）；cargo test `3838 passed / 29 failed`（基线一致）。
 
 ## 本轮修复（11-15，已落地并验证）—— 嵌套类类外定义 U 符号
 
@@ -53,7 +68,9 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 - 最小复现 `tmp/nested_outofline_repro.cpp` / `nested_enclosing_name.cpp`：修复前 U / 编译报错，
   修复后链接运行 rc=0；类外定义符号由 U→W。
 - `vec.cc` 真实 flags 单编：`rc=0`，`iterator::operator++/slide` U **4→0**，定义 **0→20**。
-- 全量 `build_gcc_with_dcc.sh`：TU 成功数与受控 HEAD 基线一致（17/20，无回归）。
+- 全量 `build_gcc_with_dcc.sh`：本修复落地后 TU 成功数回到 19/20（仅 `spellcheck` 既存失败）；
+  途中发现并回滚了 `d42b14ad` WIP 的 `member_param_tys` 回归（见「回归修复」节），
+  否则会因 `gcc`/`opts` 失败停在 17/20。
 - 链接层 `xgcc-probe` 中四符号全为 W、U=0；gdb 显示崩溃点已前移到
   `hash_entry::ctor_complete` 内一条普通访存（非 U 重定位）——即原 SIGSEGV 根因已消除，
   剩余为下一层独立缺口。cargo test release：`3838 passed / 29 failed`（基线一致）。
@@ -100,8 +117,9 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 - 最小复现骨架仍在 `tmp/hash_entry_nested_ctor.cpp`（类内定义嵌套 `hash_entry` 形状），但其简化链未触发
   上述深嵌套 owner 错位，仅作结构参考；`tmp/hash_entry_owner_repro.cpp` 是向深一层嵌套（`mem_location_hash`
   作 `hash_entry` 实参）靠拢的复现尝试，但会先触发 D449 完备性报错，待 D449 收紧后可复用。
-  > 11-13「SIGSEGV 主因是缺失 TU 的未定义函数」归因**已被推翻**：现在 20/20 全编出，SIGSEGV 依旧，
-  > 说明是另一枚未定义符号。
+  > 11-13「SIGSEGV 主因是缺失 TU 的未定义函数」归因**已被推翻**：当时记录 20/20 全编出而 SIGSEGV
+  > 依旧，说明是另一枚未定义符号。该 20/20 记录本身未经受控 HEAD 复核（11-15 实测 `36857fea`
+  > 上 `spellcheck` 即失败，为 19/20；`d42b14ad` 的 WIP 又一度把 gcc/opts 打成 17/20，已回滚）。
 - **D176 末块**：namespace 下沉路径下，即时实例化的类符号建了，但 `value` 静态成员常量没注册进
   实例类自身作用域（`merge_instantiated`/`InstPoint`）。最小复现 `ns::s2<3>::value`
   （全局通过，ns 内失败）。
