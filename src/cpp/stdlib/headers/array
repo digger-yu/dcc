@@ -42,11 +42,6 @@ namespace std {
         int empty() const { return N == 0; }
 
         // Iterators (pointer-based)
-        T* begin() { return data_; }
-        const T* begin() const { return data_; }
-        T* end() { return data_ + N; }
-        const T* end() const { return data_ + N; }
-
         const T* cbegin() const { return data_; }
         const T* cend() const { return data_ + N; }
     };

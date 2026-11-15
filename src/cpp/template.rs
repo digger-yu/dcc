@@ -2137,6 +2137,101 @@ impl TemplateRegistry {
     /// D413: 对 `class_name` 的全部构造函数模板候选逐条做隐式实参推导，返回首个成功的
     /// `(候选下标, 实参表)`。SFINAE 口径与 [`Self::deduce_for_call`] 同一条：推导失败 /
     /// `requires` 不满足 / 签名里的依赖名代入后不存在 ⇒ 静默跳过，全部失败才 `None`。
+    /// [over.match.best]/2: 转换序列等同时, **非模板函数**优于函数模板的特化。
+    ///
+    /// `apply_ctor_demand` 只负责物化构造模板。宿主类体里若已有一枚非模板构造的
+    /// 形参与本次实参逐位精确相等, 这一格归 sema 的常规重载决议, 不该由本路径
+    /// 代出一枚模板特化 —— 否则会凭空实例化 GCC 根本不会生成的模板体: 实测
+    /// `gcc/wide-int.h:1067` 的 `wide_int_ref_storage (const wi::storage_ref &)`
+    /// 被当成 `:1085` 的 `template<typename T> wide_int_ref_storage (const T &x)`,
+    /// 后者体里的 `wi::get_precision (x)` 于是生成
+    /// `__dcc_tplfn_wi_get_precision_162_wi_storage_ref`, 再去问并不存在的
+    /// `int_traits<wi::storage_ref>::get_precision`。
+    ///
+    /// 只查**模板注册表里那一份主模板/偏特化声明** (`inst_cache` 对这类宿主是空的,
+    /// 与 `ctor_candidates_of` 同源), 只认逐位精确相等 (允许实参是形参剥掉顶层
+    /// 引用后的同一类型), 不按裸名全表找同名构造, 也不放宽到「可转换」——
+    /// 放宽会把合法的用户定义转换构造一起吞掉 (D612/D268/D613)。
+    pub fn non_template_ctor_exactly_matches(
+        &self,
+        class_name: &str,
+        arg_tys: &[MangleType],
+    ) -> bool {
+        // 宿主是实例名, 类体在模板注册表里按**主模板名**登记 (`t.name`)。
+        // 还原路径两条: ① `instance_identity` (实例身份账, 精确);
+        // ② `instantiated_class_name` 的拼名规则 (`__dcc_template_{flat}_…`) 反查
+        // —— 有些宿主只从构造候选链派生, 身份账里没有它。两条都只做「名字还原」,
+        // 不按裸名猜属主: 还原出来的仍是**这一枚宿主**自己的主模板。
+        let primaries: Vec<String> = match self.instance_identity.get(class_name) {
+            Some((primary, _)) => vec![primary.clone()],
+            None => self
+                .templates
+                .iter()
+                .filter_map(|t| {
+                    let mut d: &CppDecl = &t.decl;
+                    while let CppDecl::Template { decl, .. } = d {
+                        d = decl;
+                    }
+                    if !matches!(d, CppDecl::Class(_)) {
+                        return None;
+                    }
+                    let flat = format!(
+                        "{}{}",
+                        INSTANCE_NAME_PREFIX,
+                        t.name.replace("::", "_")
+                    );
+                    // 实例名 = 前缀 + `_` + 实参键; 必须正好落在分隔符上, 否则
+                    // `A_b` 会被 `A` 的前缀吞掉。
+                    class_name
+                        .strip_prefix(&flat)
+                        .and_then(|r| r.strip_prefix('_'))
+                        .map(|_| t.name.clone())
+                })
+                .collect(),
+        };
+        primaries.iter().any(|primary| {
+            let canon = self.canonical_name(primary);
+            self.templates.iter().any(|t| {
+                if t.name != canon {
+                    return false;
+                }
+                let mut d: &CppDecl = &t.decl;
+                while let CppDecl::Template { decl, .. } = d {
+                    d = decl;
+                }
+                let CppDecl::Class(c) = d else {
+                    return false;
+                };
+                c.members.iter().any(|m| {
+                    // 带 `template<…>` 头的构造是构造模板, 归上面的候选链; 这里只认
+                    // 类体里直接写死的非模板构造。
+                    let CppDecl::Ctor { params, body, .. } = m else {
+                        return false;
+                    };
+                    // D(xgcc SIGSEGV): **必须带体**。类内那条常是纯声明 (`explicit
+                    // hash_table (size_t, bool, bool, bool, mem_alloc_origin);`),
+                    // 实体在类外定义那份 (`hash-table.h:646`)。拿纯声明当「已满足」,
+                    // 这一格就被跳过、实例永不产出, 而调用点已改写出实例名 ⇒
+                    // `undefined reference` / 运行期 `call 0` (实测 xgcc 的
+                    // `vec_mem_desc` 全局初始化)。判据与 sema 侧
+                    // `find_class_member_symbol` 的符号复用同源: 有体的那一份才有实体。
+                    if body.is_decl {
+                        return false;
+                    }
+                    if params.len() != arg_tys.len() {
+                        return false;
+                    }
+                    params.iter().zip(arg_tys).all(|((_, p), a)| {
+                        if p == a {
+                            return true;
+                        }
+                        matches!(p, MangleType::Reference { to, .. } if to.as_ref() == a)
+                    })
+                })
+            })
+        })
+    }
+
     pub fn deduce_for_ctor(
         &self,
         class_name: &str,
@@ -2983,6 +3078,31 @@ impl TemplateRegistry {
                 continue;
             }
             self.register_with_prefix(class_name, params, requires, decl);
+        }
+    }
+
+    /// D204 [temp.inst]/1: 调用点走查可能早于基类实例产出 —— 派生实例的成员模板
+    /// 调用沿基类链问属主时, 基类那枚实例刚成体却还没登记它自己的成员模板,
+    /// 于是这一格如实答「找不到」, 调用点被放弃改写并漏到 sema
+    /// (`identifier '…' is not a value (类别 class)`)。
+    ///
+    /// 这里只对**缓存里已经存在**的实例类体重跑一次幂等登记
+    /// ([`Self::register_instance_member_templates`] 自带指纹去重): 不新建实例、
+    /// 不改任何落位、不按裸名猜属主。基类实例真的还没产出时答不出就是答不出,
+    /// 调用点仍按既有路径原样交回, 绝不静默绑到别的类上。
+    pub fn refresh_instance_member_templates(&mut self) {
+        let bodies: Vec<(String, crate::cpp::parser::ClassDecl)> = self
+            .inst_cache
+            .values()
+            .filter_map(|d| match d {
+                CppDecl::Class(c) if is_instance_class_name(&c.name) => {
+                    Some((c.name.clone(), c.clone()))
+                },
+                _ => None,
+            })
+            .collect();
+        for (name, c) in &bodies {
+            self.register_instance_member_templates(name, c);
         }
     }
 
@@ -4861,6 +4981,120 @@ impl TemplateRegistry {
         let class = self.class_decl_of_type(&folded)?;
         let tail = vec![TplSegment::new(member)];
         self.resolve_links(&class, &tail, 0)
+    }
+
+    /// D(opts-diagnostic): 实例类书写点里以**裸成员 typedef 名**作模板实参时,
+    /// 在实例化请求发出之前把它折成真正的目标类型。
+    ///
+    /// 属主只有一个来源 —— 走查器手上那枚声明的类名, 且必须是已经单态化的实例
+    /// 类名; 名字解析走 D443 立的唯一真源
+    /// [`Self::nested_type_name_through_registry`]。**绝不按裸名去全表猜一个同名
+    /// typedef** (D612/D268/D613): `gcc/hash-table.h` 的析构里
+    /// `Allocator<value_type>::data_free (m_entries)`, `value_type` 是
+    /// `hash_table<...>` 的成员 typedef, 留成裸名就会生成一枚从未存在过的
+    /// `__dcc_template_xcallocator_value_type`, 其形参在 sema 里再被同名全局
+    /// typedef 劫持成 `char *` (`invalid conversion from 'unsigned long *' to
+    /// 'char * *'`)。
+    ///
+    /// 只在「owner 实例类体里确有这枚成员别名, 且折出的目标不是它自己」时改写;
+    /// 其余一律原样交回, 不猜、不静默换名。
+    pub fn fold_member_typedef_args(
+        &self,
+        owner: Option<&str>,
+        args: &[MangleType],
+    ) -> Option<Vec<MangleType>> {
+        let owner = owner?;
+        if !is_instance_class_name(owner) {
+            return None;
+        }
+        let mut changed = false;
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            let MangleType::Class(n) = a else {
+                out.push(a.clone());
+                continue;
+            };
+            // 限定名 / template-id / 实例名都不是「本类成员别名的裸写」, 交给既有
+            // 解析路径; 这里只处理那一个裸名位置。
+            if n.is_empty() || n.contains("::") || n.contains('<') || is_instance_class_name(n) {
+                out.push(a.clone());
+                continue;
+            }
+            let Some(target) = self.nested_type_name_through_registry(&format!("{owner}::{n}"))
+            else {
+                out.push(a.clone());
+                continue;
+            };
+            let terminal = self.fold_nested_type_to_terminal(&target, 0);
+            // 自指别名 (`typedef X X;`): 折过去只是把一种依赖写法换成另一种。
+            if terminal == *a {
+                out.push(a.clone());
+                continue;
+            }
+            changed = true;
+            out.push(terminal);
+        }
+        changed.then_some(out)
+    }
+
+    /// 同一判据的**声明级**形状: 给出「裸成员 typedef 名 → 终态」的代入表, 供
+    /// 走查器在展开一枚实例类声明之前把整棵 AST 一次归一。
+    ///
+    /// 为什么要整棵归一: 实例化请求 (`RefItem.args`) 与表达式节点
+    /// (`CppExpr::TplStaticAccess.args`) 是同一份源码书写的两个副本, 只归一前者
+    /// 会让 `replace_template_types_in_expr` 仍按裸名去查一枚不存在的实例,
+    /// 原节点漏到 sema 报 `undeclared tpl static access`。两处必须同源。
+    pub fn member_typedef_bindings(
+        &self,
+        owner: Option<&str>,
+    ) -> (Vec<String>, Vec<MangleType>) {
+        let Some(owner) = owner else {
+            return (Vec::new(), Vec::new());
+        };
+        if !is_instance_class_name(owner) {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(class) = self.class_decl_of_type(&MangleType::Class(owner.to_string())) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut names = Vec::new();
+        let mut targets = Vec::new();
+        for m in &class.members {
+            if let CppDecl::Typedef { name, .. } = m {
+                if name.is_empty() || name.contains("::") || name.contains('<') {
+                    continue;
+                }
+                // 判据逐字复用 [`Self::fold_member_typedef_args`]: 折不动 / 自指的
+                // 名字不进表, 不另造第二套「哪些别名可折」的规则。
+                let probe = [MangleType::Class(name.clone())];
+                if let Some(out) = self.fold_member_typedef_args(Some(owner), &probe) {
+                    if out[0] != probe[0] {
+                        names.push(name.clone());
+                        targets.push(out[0].clone());
+                    }
+                }
+            }
+        }
+        (names, targets)
+    }
+
+    /// 别名目标自身可能仍是 `X<Args>::member` 形态的限定链
+    /// (`typedef typename Descriptor::value_type value_type;`), 逐跳问同一座
+    /// [`Self::resolve_type_chain`] 直到不再有链可解。深度上限只防自指链。
+    fn fold_nested_type_to_terminal(&self, ty: &MangleType, depth: u32) -> MangleType {
+        const MAX_HOPS: u32 = 8;
+        if depth >= MAX_HOPS {
+            return ty.clone();
+        }
+        let folded = self.fold_constant(ty);
+        if let MangleType::TplMember { name, args, tail } = &folded {
+            if let Some(next) = self.resolve_type_chain(name, args, tail) {
+                if next != folded {
+                    return self.fold_nested_type_to_terminal(&next, depth + 1);
+                }
+            }
+        }
+        folded
     }
 
     /// D212: 在类体 `class` 的作用域里解释链接序列 `tail` (见
@@ -7051,7 +7285,18 @@ impl TemplateRegistry {
             // (见本函数文档), 嵌套 template-id 的元数只有在这里归一, 三条下游才
             // 不会各拿一份口径 (`S<false>` 与 `S<false,true>` 必须是同一个类)。
             MangleType::Template { name, args } => MangleType::Template {
-                name: name.clone(),
+                // D(sp): 头段名先过 [`Self::canonical_name`] 的**唯一前缀**归一闸。
+                // 同一个模板在类体内书写点 (`namespace wi` 里写裸名 `extended_tree`) 与
+                // 类外/别处书写点 (`wi::extended_tree`) 是**同一个实体** ([temp.type]/1),
+                // 但 `instantiated_class_name` 把 `::` 拍平成 `_` 之后会得到两枚不同的
+                // 实例名 (`__dcc_template_extended_tree_…` vs
+                // `__dcc_template_wi_extended_tree_…`), 于是
+                // `generic_wide_int<extended_tree<N>>` 与
+                // `generic_wide_int<wi::extended_tree<N>>` 成了两个类型, 引用绑定直接
+                // `invalid initialization of reference …` (实测 spellcheck.cc)。
+                // 归一只走既有真源 (声明侧唯一非空前缀才改, 歧义/零条原样返回),
+                // 不新增第二条口径, 也不按裸名猜属主。
+                name: self.canonical_name(name),
                 args: self.fill_template_id(name, &self.fold_args_inner(args, depth), depth),
             },
             // D87: 折叠保持类型身份 —— 所指 cv 跟着一起折。
@@ -8177,6 +8422,7 @@ fn substitute_type_ex(
     in_pattern: bool,
 ) -> MangleType {
     let sub = |t: &MangleType| substitute_type_ex(t, params, args, in_pattern);
+    let _ = &sub;
     match ty {
         MangleType::Class(n) => {
             if let Some(idx) = params.iter().position(|p| p == n) {

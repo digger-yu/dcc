@@ -3423,6 +3423,23 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     return self.global_ref_slot_value(*sym_id, &sym_ty);
                 }
                 // 全局变量: 值语义 = 按符号取值
+                //
+                // D(xgcc SIGSEGV): **数组**全局的 rvalue 语义是「地址」而非「首元素值」。
+                // 数组在表达式里一律衰减为指向首元素的指针 ([conv.array]/1), 不存在
+                // 「把整个数组当标量读出来」这回事。若按标量全局取值
+                // (`mov sym(%rip),%rax`) 会读到 `prime_tab[0]` 而非 `&prime_tab`, 后续
+                // `prime_tab[index]` 的基址错成一个小整数 → 读地址 ~0x10 → NULL 解引用。
+                // 实测 xgcc 的 `hash_table<…>::hash_table(size)` 构造因此
+                // `mov (%rax),%eax` 段错误 (同模式在 free 函数 `hash_table_higher_prime_index`
+                // 里被正确衰减退化为 `lea`, 唯独模板方法实例里走了取值分支)。数组全局必须
+                // 走 `lower_sym_addr` (AddrOf → `lea`), 与 vtable/typeinfo 数组全局同口径。
+                if let CxxType::Array(inner, _) = &sym_ty {
+                    let elem_ty = self.lowerer.lower_type(inner)?;
+                    return Ok(self.lower_sym_addr(
+                        name,
+                        Type::Ptr(Box::new(QualType::new(elem_ty))),
+                    ));
+                }
                 Ok(Operand::SymAddr(name, ty))
             },
 
@@ -7498,6 +7515,46 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     let val = self.lower_expr(object_id)?;
                     let ir_ty = self.lowerer.lower_type(&obj_expr.ty)?;
                     return self.materialize_ref_temp(val, &ir_ty);
+                }
+                // D637 [expr.cond]/7: 两臂是同类型 glvalue 时, 条件表达式本身就是
+                // glvalue, 它的地址 = 被选中那一臂的地址。按 cond 分支各自取址, 结果
+                // 写进同一基名, merge 读回 —— 与 `lower_conditional` 和 `lower_assign`
+                // 的 D636 分支同一套范式, 也保证只求值被选中的那一臂。
+                //
+                // 门控用既有 `object_base_addr_seekable` (「问」比「做」保守, D87):
+                // 任一臂答不出就继续落到下面的硬错, **绝不物化一份副本** ——
+                // D529 实测物化会把写落进栈上副本, 16 形静默丢写。
+                if let HirExprKind::Conditional { cond, then_expr, else_expr } = &obj_expr.kind {
+                    let (cond, then_expr, else_expr) = (*cond, *then_expr, *else_expr);
+                    if self.object_base_addr_seekable(then_expr)?
+                        && self.object_base_addr_seekable(else_expr)?
+                    {
+                        let then_bb = self.unique_bb("condaddr_then");
+                        let else_bb = self.unique_bb("condaddr_else");
+                        let merge_bb = self.unique_bb("condaddr_merge");
+                        let cond_val = self.lower_truth(cond)?;
+                        self.set_term(Terminator::Branch {
+                            cond: cond_val,
+                            t: then_bb.clone(),
+                            f: else_bb.clone(),
+                        });
+                        let result_base = self.fresh_logical_base("condaddr");
+                        self.current_bb = then_bb;
+                        let then_addr = self.lower_object_lvalue_addr(then_expr)?;
+                        self.push_branch_result(&result_base, &void_ptr_ty, then_addr);
+                        self.set_term(Terminator::Jump(merge_bb.clone()));
+                        self.current_bb = else_bb;
+                        let else_addr = self.lower_object_lvalue_addr(else_expr)?;
+                        self.push_branch_result(&result_base, &void_ptr_ty, else_addr);
+                        self.set_term(Terminator::Jump(merge_bb.clone()));
+                        self.current_bb = merge_bb;
+                        return Ok(Operand::Var(SsaVar {
+                            base: result_base,
+                            version: 0,
+                            ty: void_ptr_ty.clone(),
+                            span: dummy_span(),
+                        }));
+                    }
                 }
                 Err(LowerIrError::Unsupported("address of non-addressable object".to_string()))
             },
