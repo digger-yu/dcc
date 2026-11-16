@@ -3444,6 +3444,22 @@ impl<'a> CppParser<'a> {
     /// 与声明处完全一致 (子解析器不携带任何语义状态).
     fn fold_enum_init_text(&self, text: &str) -> Option<i128> {
         let mut sub = CppParser::new(text.as_bytes(), "<enum-init>");
+        // D1054: 子解析器只拿到「初值文本」这一小段 ⇒ 它的 `type_names` 是空的 ⇒
+        // **cast 的目标类型名** (`uint32_t` 这类 typedef) 被当成标识符表达式 ⇒
+        // 整条初值折不出 ⇒ 枚举量值被静默丢弃 (实测 `gcc/dumpfile.h:204`
+        // `TDF_ERROR = ((uint32_t)1 << 30)` 报 "not an integer constant expression",
+        // 而 cast 到**内建**类型 `unsigned int` / `unsigned long` 正常 —— 差别就在
+        // 「目标类型名是不是已知的类型名」这一位)。
+        //
+        // 手法与 `extern "C"` 块作用域子解析器那一档**逐字同源** (见
+        // [`Self::parse_extern_c_block`] 里那段注释: 主解析器的 `type_names` 是
+        // TU 级的, 子解析器只扫得到自己那一小段 ⇒ 必须显式并过去)。
+        // 顶层 typedef 由 [`Self::register_type_name`] 直接登记进主解析器, 此刻
+        // 已在表里 ⇒ 不必再触发惰性全文扫描 (`ensure_type_names` 要 `&mut self`)。
+        for name in &self.type_names {
+            sub.type_names.insert(name.clone());
+        }
+        sub.type_names_seeded = true;
         let e = sub.parse_expr().ok()?;
         if !matches!(
             sub.peek,
@@ -5244,10 +5260,74 @@ impl<'a> CppParser<'a> {
     /// 两条成员定义是否「同 kind + 同名 + 都带函数体」—— 用于类外定义的重复登记。
     /// D413 第③片: 比对要**穿过 `Template` 头链** —— 类内声明与类外定义各带一重
     /// 成员模板头，它们是同一条成员的两半，不是两条成员。
+    ///
+    /// D(xgcc SIGSEGV, 阶段 C): **两枚类外的非模板构造定义**之间还要比形参**类型**。
+    ///
+    /// 身份键里没有形参类型，而构造的身份位又**只有形参个数** ([`Self::member_identity`])，
+    /// 于是 `hash_table (size_t, bool, bool, bool, mem_alloc_origin)` 与
+    /// `hash_table (const hash_table &, bool, bool, bool, mem_alloc_origin)` 这对
+    /// **同元数重载**被判成同一条成员 ⇒ 先并回的那枚类外定义被整条丢弃
+    /// (并回次序是**逆序**的: `place_out_of_class_template_members` 里
+    /// `hits.into_iter().rev()`，所以丢的是先写的那枚)。实测 xgcc 的
+    /// `vec_mem_desc` 全局初始化因此少一枚 `hash_table` 构造实体 ⇒ 运行期 `call 0`
+    /// (崩溃点 `rip=0`，跳进了一枚 `--unresolved-symbols=ignore-all` 留成 0 的符号)。
+    ///
+    /// **例外必须窄** (前车之鉴: commit `d42b14ad` 把形参类型比较**全局**加进成员身份键，
+    /// gcc/opts 立刻回归 17/20，已被 `505ee08e` 回滚)。本实现的例外**只**覆盖
+    /// 「**非模板**构造」这一种形状，理由逐条如下:
+    ///  * **成员模板** (外层套着 `Template{..}` 的那些，例如 `gcc/wide-int.h` 的
+    ///    `template<typename T> wide_int_ref_storage (const T &)`) 走的是
+    ///    `place_member_in_class_body` 的 D413 分支 (类外定义**顶掉**类内纯声明)，
+    ///    那条分支要的是**宽松**身份 —— `template<class T> X (const T &)` 与
+    ///    `X (const S &)` 必须认成同一条，否则 `wide_int_ref_storage` 的构造声明会被顶掉
+    ///    ⇒ `int_traits<storage_ref>::get_precision` 被误实例化 ⇒ `base class
+    ///    '__dcc_template_wide_int_ref_storage_n1_n0' not found`。
+    ///  * **普通成员函数** (`gcc/vec.h` 的 `vec::iterate (unsigned, T *)` 与
+    ///    `vec::iterate (unsigned, T **)`) 同为「同元数重载」，但把两枚都留下会让 dcc 的
+    ///    成员重载决议选错支 ⇒ `gcc/gcc.cc` 报 `conversion from 'int' to non-scalar
+    ///    type 'kv'`。这一族另有一站 (见报告「遗留缺口」)，本轮不动。
+    ///  * **非模板构造**这一族 (`hash_table` 的两枚构造) 两枚都留下时 dcc 的行为是
+    ///    正确的：两枚构造各自发出自己那枚链接名 (`ctor_complete_mbbbEmem_alloc_origin`
+    ///    与 `ctor_complete_RKC…_mbbbEmem_alloc_origin`)，调用点各取所需。
     fn same_member_def(a: &CppDecl, b: &CppDecl) -> bool {
-        Self::member_identity(a).is_some()
+        if !(Self::member_identity(a).is_some()
             && Self::member_identity(a) == Self::member_identity(b)
-            && Self::member_has_body(a) == Self::member_has_body(b)
+            && Self::member_has_body(a) == Self::member_has_body(b))
+        {
+            return false;
+        }
+        // D(xgcc SIGSEGV): 只有「两枚**非模板构造**」这一族才按形参类型区分。
+        if Self::is_plain_ctor(a) && Self::is_plain_ctor(b) {
+            return Self::member_param_tys(a) == Self::member_param_tys(b);
+        }
+        true
+    }
+
+    /// 这一位是不是「**非模板**的构造」 (没有 `Template{..}` 头链的裸 `Ctor`)。
+    ///
+    /// 成员模板的构造 (外层套 `Template{..}`) 不进这一族 —— 见
+    /// [`Self::same_member_def`] 的 D(xgcc SIGSEGV) 说明。
+    fn is_plain_ctor(d: &CppDecl) -> bool {
+        matches!(d, CppDecl::Ctor { .. })
+    }
+
+    /// 成员的形参**类型表** (穿过模板头链); 非函数形成员答 `None`。
+    ///
+    /// 只给「同一条成员」的判定用: [`Self::member_identity`] 的身份位里没有形参类型,
+    /// 而构造的身份位又只有形参个数, 于是同元数的重载 (如 `hash_table` 的
+    /// `(size_t, …)` 与 `(const hash_table &, …)`) 会被认成同一条 ——
+    /// 见 [`Self::same_member_def`]。
+    fn member_param_tys(d: &CppDecl) -> Option<Vec<MangleType>> {
+        let mut cur = d;
+        while let CppDecl::Template { decl, .. } = cur {
+            cur = decl;
+        }
+        match cur {
+            CppDecl::MemberFn { params, .. } | CppDecl::Ctor { params, .. } => {
+                Some(params.iter().map(|(_, t)| t.clone()).collect())
+            },
+            _ => None,
+        }
     }
 
     /// 成员的身份键 (种类 + 名 + **形参个数**)。`OperatorFn` 不进这张表：它有自己的 cv

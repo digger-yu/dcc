@@ -3290,6 +3290,25 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     if matches!(expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                         return Ok(self.lower_sym_addr(lname, ptr_ty));
                     }
+                    // D(xgcc SIGSEGV): **不完整数组** (`extern T a[];`) 的对象本体**仍是
+                    // 数组**, 但 `lower_type` 按 C 语义把它折成了 `Ptr` (边界未知 ⇒
+                    // `CxxType::Array(_, None)` → `Type::Ptr`, 见 [`IrLowerer::lower_type`])
+                    // ⇒ 下面那条聚合判定 (`Type::Array`) **不命中** ⇒ 落到「标量全局取值」
+                    // 那一支: `mov sym(%rip),%rax` 读到的是数组**首元素**而不是 `&arr`
+                    // ⇒ `arr[i]` 的基址错成一个小整数 ⇒ 野指针。
+                    // 实测 xgcc 的 `hash_table<…>::hash_table(size)` 构造读
+                    // `prime_tab[index]` 时 `mov (%rax),%eax` 段错误 (同一模式在
+                    // `hash_table_higher_prime_index` 那个自由函数里被正确衰减退化成
+                    // `lea`, 唯独模板方法实例里走了取值分支)。
+                    // 数组全局必须走 `lower_sym_addr` (AddrOf → `lea`), 与
+                    // `HirExprKind::Global` 臂的同名判据同一口径。
+                    if let CxxType::Array(inner, _) = &sym_ty {
+                        let elem_ty = self.lowerer.lower_type(inner)?;
+                        return Ok(self.lower_sym_addr(
+                            lname,
+                            Type::Ptr(Box::new(QualType::new(elem_ty))),
+                        ));
+                    }
                     match lowered_ty {
                         Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) => {
                             // 聚合对象本体: 名字即全局符号 (见上面规则 2)

@@ -16,9 +16,12 @@
 #   → dcc 编译版本验证器 → 运行打印 `gcc (GCC) <version>`。
 #   验证器只是**检查器**，不是 gcc driver；真目标是阶段 C 的 xgcc。
 #
-# 阶段 B（driver TU）: 用 dcc 逐个编译 xgcc 所需的 20 个 C++ TU，记录 rc 与首错。
-# 阶段 C: 仅当 20 个 TU 全部成功时用 ld 链接 xgcc 并运行 `xgcc --version`。
-#         当前 dcc C++ 前端尚有缺口，阶段 C 不会执行；报告会列出阻塞清单。
+# 阶段 B（driver TU）: 用 dcc 逐个编译 xgcc 所需的 23 个 C++ TU，记录 rc 与首错。
+#   （2026-11-16 起在原 20 个之上补 errors.cc / memory-block.cc / intl.cc 三个：
+#    `xgcc --version` 的运行期路径上分别缺 progname、obstack 的 chunkfun、
+#    gcc_init_libintl，缺一个就 call 0 段错误。）
+# 阶段 C: 仅当 23 个 TU 全部成功时用 ld 链接 xgcc 并运行 `xgcc --version`。
+#         当前 dcc C++ 前端尚有缺口，阶段 C 可能仍被阻塞；报告会列出阻塞清单。
 #
 # 退出码: 0 = xgcc 成功编译并输出版本信息；2 = 阶段 A 通过但 xgcc 仍被阻塞；
 #         1 = 阶段 A 自身失败。
@@ -69,22 +72,48 @@ verify_object() {
 }
 
 # ── ld 链接（不用 gcc 驱动） ──────────────────────────────────────────────
-# --unresolved-symbols=ignore-all: dcc 编译 C++ 时会把替身 stdlib 的运行时声明
-# 发射成外部符号（__gmp*/dccpp_* 等），实际未被调用的那些由该选项留空。
+# --warn-unresolved-symbols（**不是** --unresolved-symbols=ignore-all）:
+# ignore-all 会让 ld **根本不去静态归档里找符号** —— 实测 libiberty.a 里的
+# xmalloc / xcalloc / xrealloc / xstrdup / unlock_std_streams 一枚都没进链接产物,
+# 于是 driver_global_initializations() 第一句 unlock_std_streams() 就 call 0 段错误。
+# warn-unresolved-symbols 仍允许「留空未解析符号」, 但 ld 会正常从归档里提取成员。
+# 代价: 未解析符号会打大量 warning(当前 xgcc 约 3200 条), 但链接能成, 且能看出还缺什么。
 # -z muldefs (D175): dcc 尚未给常量符号定链接强度，多 TU 里同一枚 `const`
 #   全局变量/枚举量在每个 TU 各发一份强符号 ⇒ multiple definition。这些是值
 #   相同的编译期常量，链接器取第一份是正确语义（实测 20 个 driver TU 链接时
 #   几十处重定义，全部由此消解）。
 # --defsym=__dso_handle=0: 正常由 gcc 的 crtbegin.o 提供；这里不带 crtbegin，
 #   而 C++ 全局对象的 __cxa_atexit 注册会引用它，不补这一格 ld 直接拒链。
+# -l:libgcc_s.so.1: dcc 的 C++ 替身运行时引用 _Unwind_Resume（libgcc_s 提供）。
+#   注意不能用 -lgcc_s: 它会连带去找不存在的 libgcc.a 静态库而失败。
 LD_CRT=(/usr/lib/x86_64-linux-gnu/crt1.o /usr/lib/x86_64-linux-gnu/crti.o)
 LD_TAIL=(-dynamic-linker /lib64/ld-linux-x86-64.so.2
          -L/usr/lib/x86_64-linux-gnu -lc
          /usr/lib/x86_64-linux-gnu/crtn.o)
+# libiberty: GCC 的 driver 用到 `xcalloc` / `xmalloc` / `xrealloc` / `xstrdup` 等
+# libiberty 例程（`gcc/hash-table.h` 的 `xcallocator<Type>::data_alloc` 直接调
+# `xcalloc`）。这些符号在本 TU 集合里**没有定义**，而 `--unresolved-symbols=
+# ignore-all` 会把它们留成 0 ⇒ 运行期「call 0」段错误（实测崩溃点：
+# `__dcc_global_init_vec_mem_desc` → `hash_table<…>::ctor_complete` →
+# `alloc_entries` → `xcallocator<…>::data_alloc` → call 0）。
+# libiberty 是 GCC 构建树里已有的产物（与已链的 `-lstdc++` / `-lgmp` 同一性质：
+# 宿主库，不参与本项目「只用 dcc 编译」那条口径 —— 那条口径约束的是**编译**动作）。
+# 树里没有这一格时静默跳过（链接仍能成，只是运行期会停在 call 0）。
+LD_LIBERTY=()
+if [[ -f "$BUILD_TREE/libiberty/libiberty.a" ]]; then
+    LD_LIBERTY=(-L"$BUILD_TREE/libiberty" -liberty)
+fi
+# libgcc_s: dcc 的 C++ 替身运行时引用 _Unwind_Resume。用 -l: 直接点名 .so.1，
+# 避免 -lgcc_s 连带去找并不存在的 libgcc.a。
+LD_GCC_S=()
+if [[ -f /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 ]]; then
+    LD_GCC_S=(-l:libgcc_s.so.1)
+fi
 link_dcc_objects() {
     local out=$1; shift
     ld -o "$out" -z muldefs --defsym=__dso_handle=0 \
-        --unresolved-symbols=ignore-all "${LD_CRT[@]}" "$@" "${LD_TAIL[@]}"
+        --warn-unresolved-symbols "${LD_CRT[@]}" "$@" "${LD_LIBERTY[@]}" \
+        "${LD_GCC_S[@]}" "${LD_TAIL[@]}"
 }
 
 # dcc 自己的 C++ 替身运行时（dccpp_make_shared / std_shared_ptr_* …）。
@@ -200,6 +229,10 @@ $SRC/gcc/file-find.cc
 $SRC/gcc/spellcheck.cc
 $SRC/gcc/selftest.cc
 $SRC/gcc/opt-suggestions.cc
+$SRC/gcc/errors.cc
+$SRC/gcc/memory-block.cc
+$SRC/gcc/intl.cc
+$SRC/gcc/diagnostic-global-context.cc
 EOF
 
 log ""
@@ -212,6 +245,9 @@ printf '%s\0' "${HOST_FLAGS[@]}" "${INCS[@]}" ${EXTRA_FLAGS:+"$EXTRA_FLAGS"} > "
 # -DPREFIX=…），dcc 复现需补齐这一最小集。键为去掉 .cc 的 basename。
 declare -A EXTRA=(
     [prefix]='-DPREFIX=""'
+    # intl.cc 由 GCC Makefile 的 CFLAGS-intl.o 注入 -DLOCALEDIR=\"$(localedir)\"；
+    # 不补这一格，gcc/intl.cc 里的 LOCALEDIR 会是未声明标识符。
+    [intl]='-DLOCALEDIR="/usr/share/locale"'
     # gcc.cc 由 GCC Makefile 的 DRIVER_DEFINES 注入下列 -D；dcc 复现构建必须补齐，
     # 否则 spec_version / spec_host_machine / CONFIGURE_SPECS 等会沦为未声明标识符。
     [gcc]='-DDEFAULT_TARGET_VERSION="15.3.0" -DDEFAULT_TARGET_MACHINE="x86_64-pc-linux-gnu" -DDEFAULT_REAL_TARGET_MACHINE="x86_64-pc-linux-gnu" -DCONFIGURE_SPECS="" -DSTANDARD_STARTFILE_PREFIX="/lib/" -DSTANDARD_EXEC_PREFIX="/usr/lib/gcc/" -DSTANDARD_LIBEXEC_PREFIX="/usr/libexec/gcc/" -DSTANDARD_BINDIR_PREFIX="/usr/bin/" -DTOOLDIR_BASE_PREFIX="/usr/" -DACCEL_DIR_SUFFIX="/accel" -DTOOL_INCLUDE_DIR="/usr/include" -DNATIVE_SYSTEM_HEADER_DIR="/usr/include" -DBASEVER="15.3.0"'

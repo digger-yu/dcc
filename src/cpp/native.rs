@@ -3347,6 +3347,37 @@ impl<'a> TplResolver<'a> {
         out
     }
 
+    /// D1055: 同一枚嵌套类型的**所有拼写** —— 短名 / 限定名 / 平铺名。
+    ///
+    /// 护栏 [`Self::mentions_cur_class_nested_type`] 按名字比对, 而**模板实参**那一侧
+    /// 记的往往不是短名: 实测 `gcc/diagnostic.h:904`
+    /// `auto_vec<urlifier_stack_node> *m_urlifier_stack;` 发出的实例请求是
+    /// `auto_vec<diagnostic_context_urlifier_stack_node,n0>`
+    /// (`DCC_TPL_DEBUG=1` 实测) ⇒ 只拿**短名**比对就 **miss** ⇒ 那道「类体内部不要拿
+    /// 本类嵌套类型当模板实参」的护栏形同虚设 ⇒ 请求在类体闭合前照发 ⇒ 实例落在
+    /// 顶层、那里找不到那个嵌套类 ⇒ `invalid use of incomplete type
+    /// 'urlifier_stack_node'` (实测 `gcc/diagnostic.cc`)。
+    ///
+    /// 三种拼写都要收:
+    /// * **短名** `urlifier_stack_node` —— 类体里的成员声明按源码写的就是它;
+    /// * **限定名** `diagnostic_context::urlifier_stack_node` —— 类作用域解析给出的形状;
+    /// * **平铺名** `diagnostic_context_urlifier_stack_node` —— [`nested_instance_name`]
+    ///   那条编码 (`::` 摊平成 `_`), 也是实例名里实际出现的那一形。
+    ///
+    /// 只收**本类**的嵌套类型 (不收基类的) ⇒ 护栏的范围与「本类体引入的嵌套类型名」
+    /// 这一族保持一致。
+    fn nested_type_spellings(c: &ClassDecl, names: &HashSet<String>) -> HashSet<String> {
+        let mut out: HashSet<String> = names.clone();
+        for n in names {
+            if n.contains("::") {
+                continue;
+            }
+            out.insert(format!("{}::{}", c.name, n));
+            out.insert(crate::cpp::template::nested_instance_name(&c.name, n));
+        }
+        out
+    }
+
     /// D(emit-order): 把一个**类型**里出现的类模板 id 逐个登记为实例 (重写侧)。
     ///
     /// 为什么要有这半: 收集侧 ([`collect_template_refs_from_type`]) 走的是**源码**里的
@@ -6486,9 +6517,18 @@ impl<'a> TplResolver<'a> {
                 // D(emit-order): 记下本类体引入的**嵌套类型名** —— 成员类型里的模板 id
                 // 若拿它们当实参, 就是在类体闭合前实例化一枚「顶层找不到那个嵌套类型」
                 // 的实例 (见 [`Self::cur_class_nested_types`] 的注释)。
+                //
+                // D1055: 这张表里存的是**同一枚嵌套类型的所有拼写** (短名 / 限定名 /
+                // 平铺名), 不是只有短名 —— 护栏按名字比对, 而模板实参那一侧记的
+                // 往往**不是短名**: 实测 `gcc/diagnostic.h` 的
+                // `auto_vec<urlifier_stack_node> *m_urlifier_stack;` 发出的实例请求是
+                // `auto_vec<diagnostic_context_urlifier_stack_node,n0>`
+                // (`DCC_TPL_DEBUG` 实测) ⇒ 护栏拿**短名**比对就 **miss** ⇒ 请求在
+                // 类体内部照发 ⇒ 实例落在顶层、那里找不到那个嵌套类 ⇒
+                // `invalid use of incomplete type 'urlifier_stack_node'`。
                 let prev_nested = std::mem::replace(
                     &mut self.cur_class_nested_types,
-                    Self::nested_type_names(c),
+                    Self::nested_type_spellings(c, &Self::nested_type_names(c)),
                 );
                 for m in c.members.iter_mut() {
                     self.decl(m);
