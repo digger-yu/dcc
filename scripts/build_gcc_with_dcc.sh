@@ -233,6 +233,7 @@ $SRC/gcc/errors.cc
 $SRC/gcc/memory-block.cc
 $SRC/gcc/intl.cc
 $SRC/gcc/diagnostic-global-context.cc
+$SRC/gcc/diagnostic.cc
 EOF
 
 log ""
