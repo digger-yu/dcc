@@ -1221,6 +1221,36 @@ impl Codegen {
         }
     }
 
+    /// D1072: 一条聚合赋值 `dst = rhs` 的 RHS 是否会落到「通用回退物化」
+    /// (`aggregate.rs:1302-1312` 的 `agg_spill_reg_src` 槽)？发射侧那条路径在
+    /// RHS 既不是 memory-return Call / CompoundLit、又不能 `gen_lvalue_addr`
+    /// 时把值 spill 到帧内临时槽。规划期无法调用会发指令的 `gen_lvalue_addr`,
+    /// 所以用**形态**近似哪些 RHS 一定不需要这个槽:
+    ///  · 走缓冲地址交付的形态 (`rvalue_is_buffer_addr` 真) —— 发射侧 `mov src,rax`
+    ///    直接取 rax 里的地址, 不 spill; 且它们各自的 sret 分支已登记槽。
+    ///  · lvalue 形态 (Ident/Member/Index/Deref/Cast/Comma) —— `gen_lvalue_addr`
+    ///    直接取址, 不 spill。
+    /// 其余 (InitList / StructLit / 零初始化 / 寄存器交付的 Call 等) 保守当作要
+    /// spill —— 与项目「宁可多留帧字节也不能少留」的 honest-scanning 纪律一致,
+    /// 且 `reconcile_sret_watermark` 只要求 peak <= budget, 多留不触发回归。
+    fn agg_rhs_needs_spill_slot(dst_ty: &Type, rhs: &Expr) -> bool {
+        if !Self::assign_needs_whole_copy(dst_ty, rhs) {
+            return false;
+        }
+        if Self::rvalue_is_buffer_addr(rhs) {
+            return false;
+        }
+        !matches!(
+            rhs,
+            Expr::Ident { .. }
+                | Expr::Member { .. }
+                | Expr::Index { .. }
+                | Expr::Deref { .. }
+                | Expr::Cast { .. }
+                | Expr::Comma { .. }
+        )
+    }
+
     /// 表达式树在一次求值内“新增的 sret/物化字节”峰值。按当前代码生成,
     /// 表达式求值期间不释放任何槽, 故对各分配站点与其子树求和。
     fn sret_bytes_expr(e: &Expr) -> i64 {
@@ -1293,14 +1323,25 @@ impl Codegen {
                 // `l + r` 两个子表达式（都不是 Call）而报 `sret_need=0`，发射侧第一个槽就压穿
                 // spill 带顶 ⇒ E1128。
                 let lv = crate::ast::peel_instrumented_lvalue(l);
-                let addr_slot = if Self::assign_needs_addr_slot(lv, &lv.ty(), r) {
+                let dst_ty = lv.ty();
+                let addr_slot = if Self::assign_needs_addr_slot(lv, &dst_ty, r) {
                     // 步长用分配器那把尺（`sret_slot_bytes`），不能登记原始 8 字节：
                     // 分配器按 16B 步进，按 8 登记就是预算永远少一半。
                     Self::sret_slot_bytes(8)
                 } else {
                     0
                 };
-                addr_slot + Self::sret_bytes_expr(l) + Self::sret_bytes_expr(r)
+                // D1072: RHS 走通用回退物化时还占一个 `agg_spill_reg_src` 槽
+                // (`aggregate.rs:144`, 尺寸 `sz.max(16)`)。构造函数 `output_buffer_ctor_*`
+                // 的 mem-init `m_digit_buffer () = {128B 聚合}` 正是这一形: 旧扫描只算
+                // 上面的 8B 地址槽 (sret_need=16), 发射期再 spill 128B ⇒ E1128。
+                // 谓词与发射侧同源、尺寸与分配器同尺; 不碰变量区/带几何, 只加 sret_need。
+                let rhs_spill_slot = if Self::agg_rhs_needs_spill_slot(&dst_ty, r) {
+                    Self::sret_slot_bytes(dst_ty.size().max(16) as i64)
+                } else {
+                    0
+                };
+                addr_slot + rhs_spill_slot + Self::sret_bytes_expr(l) + Self::sret_bytes_expr(r)
             },
             Expr::StmtExpr { block, ty, .. } => {
                 // 聚合 StmtExpr 分配一个类型槽; 内部块另算
@@ -3868,6 +3909,45 @@ mod tests {
             Codegen::max_sret_bytes(&body_of(scalar_src, "f")),
             0,
             "标量经指针赋值不得当聚合地址槽计费"
+        );
+    }
+
+    /// D1072: 聚合赋值的 RHS 若走「通用回退物化」(`agg_spill_reg_src`), 规划期
+    /// 必须为那枚 spill 槽留预算。GCC `output_buffer_ctor_*` 的 mem-init 把 128B
+    /// 聚合整体写进成员，旧扫描只算了 8B 地址槽 (sret_need=16) ⇒ 发射期 E1128。
+    /// 本用例钉住这条账：大聚合经运行时地址整块赋值必须计入 RHS spill 槽；
+    /// 标量 / lvalue-RHS 的对照不得凭空多留。
+    #[test]
+    fn aggregate_assign_rhs_spill_slot_is_budgeted() {
+        // 大聚合 (>16B) 经指针整块赋值：RHS 是可取址的复合字面量以外的形态时,
+        // 发射侧会走通用回退 `agg_spill_reg_src`, 规划期必须登记一枚 spill 槽。
+        // 用函数返回聚合作 RHS 触发整块拷贝这条路。
+        let big_src = "struct Big { long a, b, c, d; }; \
+                       struct Big make(void); \
+                       void f(struct Big *p){ *p = make(); }";
+        let big_budget = Codegen::max_sret_bytes(&body_of(big_src, "f"));
+        assert!(
+            big_budget >= Codegen::sret_slot_bytes(32),
+            "大聚合 RHS 经运行时地址赋值必须计入地址槽 + RHS spill 槽 \
+             (D1072: 旧扫描漏 spill 槽 ⇒ output_buffer_ctor 的 E1128), 实测 {big_budget}"
+        );
+
+        // 反向对照 1：目标为具名局部 (Ident) 且 RHS 为同形局部 lvalue —— 既不走
+        // 地址槽也不 spill，一格都不许多留。
+        let local_src = "struct Big { long a, b, c, d; }; \
+                         void f(struct Big *p, struct Big s){ struct Big d; d = s; }";
+        assert_eq!(
+            Codegen::max_sret_bytes(&body_of(local_src, "f")),
+            0,
+            "Ident 目标 + lvalue RHS 的聚合赋值不占 sret 槽，不得多留"
+        );
+
+        // 反向对照 2：标量经指针写入不算聚合 spill。
+        let scalar_src = "long f(long *p, long v){ *p = v; return *p; }";
+        assert_eq!(
+            Codegen::max_sret_bytes(&body_of(scalar_src, "f")),
+            0,
+            "标量赋值不得计入聚合 spill 槽"
         );
     }
 }
