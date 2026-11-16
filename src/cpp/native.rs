@@ -9336,10 +9336,15 @@ fn collect_template_refs_from_decl(
             }
         },
         CppDecl::MemberFn {
-            ret, params, body, ..
+            ret, params, body, name, ..
         } => {
             // D199: 与自由函数同口径 (类内声明的返回/按值形参不要求完整,
             // 类外定义要求) —— 见 `fn_needs`。
+            // D(opts-diagnostic): 与 FreeFn 一样登记返回类型, 供调用点
+            // (`f().m`, `auto x = f(); x.release()`) 按 Complete 索要。纯虚函数
+            // `make_per_format_buffer()` 的 `unique_ptr<diagnostic_per_format_buffer>`
+            // 返回类型此前没进表, 调用点的 `.release()` 无从发起完整性请求。
+            out.declare_fn_ret(name, ret);
             collect_fn_signature_and_body(ret, params, body, done, out);
         },
         // D199: 运算符函数此前**没有臂** (落进 `_ => {}`, 连函数体都不收集),
@@ -9827,6 +9832,23 @@ fn collect_template_refs_from_expr(
             collect_template_refs_from_expr(f, done, out);
             for a in args {
                 collect_template_refs_from_expr(a, done, out);
+            }
+            // D360 延伸: 调用点按被调返回类型索要完整性 (类 prvalue / 其成员访问
+            // 要求完整)。纯虚成员函数 `make_per_format_buffer()` 的返回类型在本 TU
+            // 只有声明, 定义全在别的 TU, 因此字段签名那条路 (Deferred) 不会发请求;
+            // 这里在调用点按 Complete 补上一条。`Need::Complete` 的分派本身保证
+            // Pointer/Reference 返回类型仍降为 Deferred, 不破 D195。
+            let callee_name = match &**f {
+                CppExpr::Ident(n)
+                | CppExpr::Member(_, n)
+                | CppExpr::PtrMember(_, n)
+                | CppExpr::QualifiedAccess(_, n) => Some(n.clone()),
+                _ => None,
+            };
+            if let Some(n) = callee_name {
+                if let Some(ret) = out.lookup_fn_ret(&n) {
+                    collect_template_refs_from_type(&ret, done, out, Need::Complete);
+                }
             }
         },
         // D249: **子表达式承载位**必须全部下钻。收集端的契约是「凡要求完整性的使用点
