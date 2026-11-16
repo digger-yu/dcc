@@ -26441,7 +26441,16 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                 // 符号表短名口径, 与身份编码器无关, 本站实测无缺陷)。
                 self.parse_template_id_tail(template_id_name(&parts), false)?
             } else {
-                MangleType::Class(last)
+                // D(opts-diagnostic): 与 parse_mangle_type_depth 同口径 —— 全局限定的
+                // **裸名** (`::size_t` → parts=["", "size_t"]) 必须保留 `::`, 否则
+                // 在类作用域里被同名成员 typedef 遮蔽 (array2 实例里 ::size_t 被当成
+                // 类内 size<canvas>, 令局部 `::size_t idx` 从 get_idx 的 unsigned long
+                // 转换失败)。多段限定链 (`::a::b`) 的属主还原由 lower 处理, 不动。
+                if parts.first().map(|s| s.is_empty()).unwrap_or(false) && parts.len() == 2 {
+                    MangleType::Class(format!("::{}", last))
+                } else {
+                    MangleType::Class(last)
+                }
             };
             // D383: 与 `parse_mangle_type` 同一条 pending 模型 —— cv 先记下,
             // 由下一个 `*`/`&` 取走成为**所指类型**的 cv; 循环结束时没人取走的
