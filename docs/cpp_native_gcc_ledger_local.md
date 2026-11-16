@@ -3,7 +3,7 @@
 - 目标：让 dcc 编译 GCC 15.3.0（`/root/gcc-15.3.0`）。本文件只回答一件事：**哪条支持、哪条不支持**。
 - 复现、定性、实测、修法与逐站读数在 `docs/gcc_build_progress.md`（同一套 `D###` 编号）；精简前的完整台账备份在 `.work_tmp/cpp_native_gcc_ledger_local.full.md.bak`。
 - 图例：🟢 支持 ／ 🔴 🟡 ⚪ 不支持（颜色即严重程度）。
-- 总数：**963**（按条目行计，含各批收口条）—— 🟢 652 ／ 🔴 21 ／ 🟡 3 ／ ⚪ 287。
+- 总数：**967**（按条目行计，含各批收口条）—— 🟢 655 ／ 🔴 21 ／ 🟡 3 ／ ⚪ 288。
 
 ## 一、支持（🟢 554 条）
 
@@ -562,6 +562,10 @@
 - [x] 🟢 **C** `typeid(非类)`／协程不再被降级成 `OpaqueStmt`，`detect_features` 看得见。
 - [x] 🟢 **M0/#14** 类对象作被调对象的 `operator()`（lambda 家族第一站，挡着 3 枚探针块）
 
+- [x] 🟢 **D1050** 类模板「类外成员定义」按 (owner, 成员名, **形参元数**) 建索引 ⇒ 同名同元数的重载**互相顶掉**（后定义覆盖先定义，先定义那枚的函数体被丢弃 ⇒ 符号被引用但永不发射）—— **2026-11-16 收口**：`gcc/hash-table.h` 的 `hash_table` 有两个**类外**定义的构造函数、元数都是 5（`:646` 的 `(size_t,bool,bool,bool,mem_alloc_origin)` 与 `:680` 的 `(const hash_table&,bool,bool,bool,mem_alloc_origin)`）⇒ 先定义那枚被顶掉；调用点来自 `gcc/hash-map.h:138` `hash_map` 类内 ctor 的 mem-initializer `m_table (n, ggc, …)` ⇒ U ⇒ `rip=0` ⇒ 阶段 C SIGSEGV。修法在 `src/cpp/parser.rs` 的 `same_member_def`：**只对非模板构造函数**追加形参类型比较（`member_param_tys`）。**作用域必须窄**：普通成员函数（`vec::iterate (unsigned,T*)` vs `(unsigned,T**)`）与成员模板（D413 分支）各有各的缺口，不在本轮范围。最小复现：类模板两个**类外**重载 ctor 同元数 ⇒ 先定义那枚是 U；类内 ctor / 元数不同 / 非模板类 ⇒ 全绿。验证：真实 `gcc/vec.cc` 单编 `nm -u` 的 `hash_table_.*ctor_complete` 3→0；全量 24/24 TU + 链接成功。
+- [x] 🟢 **D1051** C++ native 路径把「**界未知**的外层数组」当成**指针变量**（取符号里的值，而不是取符号的地址）—— **2026-11-16 收口**：`gcc/hash-table.h:299` 的 `extern struct prime_ent const prime_tab[];`（界未知）在 `hash_table` 构造函数体里 `prime_tab[size_prime_index].prime` 处发成 `mov prime_tab(%rip),%rax`（取数组首 8 字节的值）⇒ `rax = 首元素值 + index*16` ⇒ 段错误；正确形态是 `lea prime_tab(%rip),%rax`。C 路径本来就对（发 `lea`），只有 C++ 路径错。边界实测：**界已知**的 `extern T a[4]`、文件作用域**已定义**的数组，C++ 路径本来就对；只有界未知这一族错。修法在 `src/cpp/lower_ir.rs` 的 C++ 全局符号 lowering：符号本身是数组时一律走取址（`lower_sym_addr`），不走标量取值分支。
+- [x] 🟢 **D1052** 类模板实例的**隐式析构**实体未发射（合成时机与询问时机错配）—— **2026-11-16 收口**：引用点 `gcc/ggc.h:174-177` 的 `finalize<T>`（`static_cast<T*>(p)->~T()`），因 `need_finalization_p<T>()` = `!__has_trivial_destructor(T)` 而被实例化；`hash_map<…>` 没有用户声明的析构，其隐式析构在包围实例（`mem_alloc_description<vec_usage>`）成员处理收尾时被合成，那一问递归到成员 `hash_table<hash_entry>` 实例 —— 它的析构体是**类外定义**（`gcc/hash-table.h:728`），此刻尚未构建（合成实例类成员体按 D74 延到 TU 末尾 drain）⇒ 答「不需要析构」⇒ 隐式析构不合成 ⇒ 退出期 rip=0。修法在 `src/cpp/sema.rs` 的 `class_needs_destruction_rec`：对**合成实例类**（类名以 `__dcc_template_` 起）+ 用户声明了析构的情形，直接答「需要析构」，不再拿「体在不在 `hir.functions` 里」当判据。验证：`hash_map<…>::dtor_complete` 三枚 U 消失。
+
 ## 二、不支持（405 条，按颜色区分）
 
 ### 2.1 🔴 红线（优先修） · 102 条
@@ -715,6 +719,8 @@
 - [ ] ⚪ **D123** 单态化替换表里「只该在类型位置生效」的绑定，被表达式 Ident 位置无差别消费：substitute_expr …
 - [ ] ⚪ **D124** 从引用表达式做拷贝初始化时发射成调用 P_ctor_complete，而该拷贝构造从未被合成/登记 → …
 - [ ] ⚪ **D127** 数组引用变量声明 int (&r)[3] = arr; 在声明路径上就没登记名字 → undeclared …
+- [ ] ⚪ **D1053** dcc 编 `gcc/diagnostic.cc` **无限递归爆栈**（`fatal runtime error: stack overflow, aborting`）—— **2026-11-16 新登记**：阶段 C 的最后一道门。实测：是无限递归不是栈不够（`ulimit -s 65536` 无效，`RUST_MIN_STACK=64M/256M/1G` 三档全部照样爆）；发生在 TU 解析**结束之后**（最后一条诊断是 `diagnostic.cc:2424` 即文件最后一行）⇒ 在末尾的 drain / 成员体构建阶段；`diagnostic.cc` 自身无 template、无顶层 class/struct ⇒ 递归源在头部类 `diagnostic_context`（`gcc/diagnostic.h`）的成员体构建或 drain 的合成逻辑。同目录其它文件都不爆栈（`diagnostic-show-locus.cc` 编得出；`attribs.cc` 报另一枚缺口 `unknown class type: simplified_diagnostic…`；`diagnostic-format-sarif.cc` 报别的错）。影响：`diagnostic.cc` 提供 `global_dc` 与 `diagnostic_context::initialize`，缺它 `driver_global_initializations()` 必崩 ⇒ `xgcc --version` rc=139。
+
 - [ ] ⚪ **D128** 返回引用的函数里 return c ? a : b;（两分支是标量引用变量）→ address of …
 - [ ] ⚪ **D133** 顶层整型 typedef（如 typedef unsigned int hashval_t;）不前向登记 → …
 - [ ] ⚪ **D175** native 后端不做链接强度：static/static inline 头文件函数一律发成强外部 …

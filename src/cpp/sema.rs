@@ -1699,6 +1699,24 @@ pub struct Sema {
     /// 「无需构造/析构」而静默漏发调用 (与 `out_of_class_ctor_defs`/`out_of_class_dtor_defs`
     /// 同一动机: 把「实体存在」与「体是否已构建」解耦, 判定不再依赖声明/构建顺序)。
     deferred_member_syms: HashSet<SymbolId>,
+    /// D(xgcc diagnostic.cc 爆栈): [`Self::convert_type`] 的**在途**类型键栈。
+    ///
+    /// 类型转换会递归 (限定名 → 模板实参 → 成员别名 → …), 而**自指的别名**会让
+    /// 同一枚类型在同一趟里被反复转换 ⇒ 无限递归 ⇒ 爆栈 (Rust 的栈溢出处理
+    /// 直接 abort 整个编译器进程, 整份 TU 的诊断全丢)。实测形状:
+    /// `gcc/text-art/types.h:140` 的 `template <typename ElementType, typename SizeType,
+    /// typename CoordType> class array2 { typedef CoordType coord_t; … }` 与
+    /// `gcc/text-art/canvas.h:42` 的 `typedef coord<class canvas> coord_t;` ——
+    /// `canvas` 的成员 `array2<cell_t, size_t, coord_t> m_cells;` 让实例
+    /// `array2<cell_t, ulong, coord_t>` 的第三个**模板实参**停在**未解析的名字**
+    /// `coord_t` 上 (它该在**定义点作用域** `canvas` 里解析成
+    /// `coord<class canvas>`), 于是实例里的 `typedef CoordType coord_t;`
+    /// 折回 `coord_t` 自己 ⇒ `convert_type("coord_t")` → 注册表 `S::coord_t`
+    /// → 同一个 `coord_t` → 再转 → 无限。
+    ///
+    /// 这张表只做**防环**: 同一枚键在途 ⇒ 如实报错 (「这枚类型解不开, 再折还是它」),
+    /// 不猜、不静默换名。上限那一档兜住「键每轮都换、但链无限长」的形态。
+    convert_type_stack: Vec<String>,
     /// D74: pass-3 构建成员时的延迟模式开关。为 true 时 `build_class_member` 的
     /// 函数样成员各臂只登记符号、把带体的成员收进 `deferred_instance_members`,
     /// 不就地构建体。仅对合成实例类 (名以 `__dcc_template_` 起) 的 pass 3 置位。
@@ -2430,6 +2448,8 @@ impl Sema {
             cache_miss_count: 0,
             deferred_instance_members: Vec::new(),
             deferred_member_syms: HashSet::new(),
+            convert_type_stack: Vec::new(),
+
             defer_pending_bodies: false,
             draining_deferred_bodies: false,
             deferred_field_completeness: Vec::new(),
@@ -10916,7 +10936,34 @@ impl Sema {
         out
     }
 
+    /// 类型转换的**防环闸** ([`Self::convert_type_stack`] 的说明写在那张表的注释里)。
+    ///
+    /// 只做两件事: 同一枚类型键**在途** ⇒ 如实报错 (再折还是它); 在途层数过深 ⇒
+    /// 同样报错。两者都把「无限递归 ⇒ 爆栈 ⇒ 整个编译器进程 abort」换成一条
+    /// **可诊断**的错误 —— 整份 TU 的其它诊断因此还能出来。
     fn convert_type(&mut self, mt: &MangleType) -> Result<CxxType, String> {
+        /// 在途层数上限: 合法程序的类型嵌套深度远小于此 (限定名链本身限 8 跳,
+        /// [temp.arg] 的实参表再套几层), 这一档只兜「键每轮都换、链却无限长」的形态。
+        const MAX_CONVERT_DEPTH: usize = 256;
+        let key = crate::cpp::template::type_key(mt);
+        if self.convert_type_stack.iter().any(|k| k == &key) {
+            return Err(self.with_site(format!(
+                "recursive type conversion: '{key}' refers to itself (site '{}')",
+                self.site_name()
+            )));
+        }
+        if self.convert_type_stack.len() >= MAX_CONVERT_DEPTH {
+            return Err(self.with_site(format!(
+                "type conversion nested too deeply (limit {MAX_CONVERT_DEPTH}): '{key}'"
+            )));
+        }
+        self.convert_type_stack.push(key);
+        let r = self.convert_type_inner(mt);
+        self.convert_type_stack.pop();
+        r
+    }
+
+    fn convert_type_inner(&mut self, mt: &MangleType) -> Result<CxxType, String> {
         match mt {
             MangleType::Void => Ok(CxxType::Void),
             MangleType::Ellipsis => Ok(CxxType::Ellipsis),
@@ -23128,6 +23175,17 @@ impl Sema {
         self.class_needs_destruction_rec(class_id, &mut Vec::new())
     }
 
+    /// 这个类是不是 **native 单态化出来的合成实例类** (顶层合成类, 名以
+    /// `__dcc_template_` 起) —— 见 D74 的「pass-3 延迟模式只对合成实例类置位」。
+    ///
+    /// 这一族的成员体 (函数/析构) 延到 TU 末尾的 drain 才构建, 所以
+    /// 「体在不在 `hir.functions` 里」是**时机**问题而不是**事实**问题;
+    /// 拿它当判据的判据 (见 [`Self::class_needs_destruction_rec`]) 必须对这一族
+    /// 改用与时机无关的那一问。
+    fn is_synthetic_instance_class(&self, class_id: ClassId) -> bool {
+        self.class_simple_name(class_id).starts_with("__dcc_template_")
+    }
+
     /// D74: 「该 ctor/dtor/method 符号是否已有可调实体」——与体构建时机解耦。
     /// 体可能因合成模板实例惰性成员体 (见 `deferred_instance_members`) 尚未进
     /// `hir.functions`, 但已登记在 `deferred_member_syms` 表示稍后 drain 会补上。
@@ -23219,12 +23277,41 @@ impl Sema {
             if self.member_body_exists(dt) {
                 return true;
             }
+            // D74/D303: **合成实例类** (native 单态化出的顶层合成类, 名以
+            // `__dcc_template_` 起) 的成员体在 pass-3 被**延后**构建 (D74), 到 TU
+            // 末尾的 drain 才补上 ⇒ 「析构体在不在 `hir.functions` 里」取决于
+            // **问的时机**。这一族不能拿时机当判据: [temp.inst]/8 + D303 的
+            // 「析构一律构建」保证它们**一定**会被构建
+            // ([`Self::instance_member_body_required`] 对 `CppDecl::Dtor` 无条件
+            // true), 所以「用户声明了析构」就等于「需要析构」。
+            //
+            // 不这样判的实测后果 (D(xgcc SIGSEGV)): `hash_map<…>` 没有用户析构,
+            // 它的隐式析构在**包围实例** (`mem_alloc_description<vec_usage>`) 的
+            // 成员处理收尾时被合成 (见 [`Self::synthesize_implicit_dtor`]), 那一问
+            // 递归到成员 `hash_table<hash_entry>` 实例 —— 它的析构体**类外定义**
+            // (`gcc/hash-table.h:728`) 此刻还没构建 ⇒ 答「不需要析构」⇒
+            // `hash_map<…>` 的隐式析构**不合成**; 而稍后 `finalize<hash_map<…>>`
+            // (`gcc/ggc.h:174` 的 `p->~T()`) 实例化时同一问答「需要」⇒ 伪析构
+            // 调用照发 ⇒ 调用侧引用一枚从未发射的 `<hash_map<…>>_dtor_complete`
+            // ⇒ 退出期 rip=0。
+            if self.is_synthetic_instance_class(class_id)
+                && matches!(info.dtor_written, WrittenDtor::UserProvided)
+            {
+                return true;
+            }
         }
         // 同上: 析构体写在类外 (`Foo::~Foo(){}`) 且尚未构建到时也算有实体。
         if self
             .out_of_class_dtor_defs
             .contains(&self.class_simple_name(class_id))
         {
+            if std::env::var_os("DCC_DTOR_TRACE").is_some() {
+                eprintln!(
+                    "[dtor-trace] rec class={} out-of-class dtor def (simple_name={})",
+                    self.class_link_name(class_id),
+                    self.class_simple_name(class_id)
+                );
+            }
             return true;
         }
         for base in &info.bases {
