@@ -12616,7 +12616,12 @@ impl Sema {
                 // `CxxSymbol::is_static` 的注释: 错位一个 `this` 就是实参错位 → 静默错值)。
                 // 访问检查也与 `Member` 臂同一口径 ([class.access.base]/1)。
                 let tsc = if tail.is_empty() {
-                    self.template_instance_class_symbols(name, args)
+                    // 补齐默认模板实参后再查实例类符号: 例如 wi::binary_traits<T1,T2>
+                    // 的 P1/P2 是带默认值的非类型枚举参数, 使用点只写 2 个实参,
+                    // 而实例类以补齐后的 4 参数名登记 (__dcc_template_wi_binary_traits_..._n0_n0)。
+                    // 不补齐时 classes= 空, result_type 等静态 typedef 全部报 undeclared。
+                    let norm = self.templates.normalize_template_id(name, args);
+                    self.template_instance_class_symbols(name, &norm)
                 } else {
                     // D616: 链尾类成体由 native 侧链式实例化发出, 这里按同一个解析器
                     // (注册表唯一链) 求类名, 再走同一座类符号桥。

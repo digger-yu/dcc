@@ -21,7 +21,7 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿（`genversion_dcc` 由 dcc 编译，`version.h` 逐字节一致） |
-| B xgcc driver | ⚠️ **19/20 TU 编译成功**（仅 `spellcheck` 仍失败：`undeclared tpl static access: result_type`，属 `36857fea` 就存在的既存缺口）。`gcc`/`opts` 曾因 `d42b14ad` WIP 里的 `member_param_tys` 改动回归为 17/20，11-15 已定位并回滚，见「回归修复」节 |
+| B xgcc driver | ✅ **20/20 TU 编译成功**（11-15 打通：修复了 `spellcheck` 的 `undeclared tpl static access: result_type/get_precision` 既存缺口，见「spellcheck 缺口修复」节）。`gcc`/`opts` 曾因 `d42b14ad` WIP 的 `member_param_tys` 回归为 17/20，已回滚，见「回归修复」节 |
 | C `xgcc --version` | ❌ 未达成（链接成功，运行 SIGSEGV rc=139；本轮已**消除**下节所述 iterator U 根因，崩溃点前移到下一个既存缺口，见「本轮修复」） |
 
 回归基线：`3838 passed / 29 failed / 2 ignored`（release 实测，本轮修复前后逐项一致；29 为既有基线，
@@ -41,7 +41,38 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 
 **修复**：完整回滚这 3 处（两处条件 + `member_param_tys` 辅助函数），回到 `36857fea` 的成员身份判定；**不碰**同文件里的嵌套类类外定义修复。
 
-**验证**：`gcc`/`opts`/`vec` 均 rc=0（回到 `36857fea` 水平）；`spellcheck` 仍为既存失败；嵌套类修复未受影响（vec iterator U=0、定义=20）；cargo test `3838 passed / 29 failed`（基线一致）。
+**验证**：`gcc`/`opts`/`vec` 均 rc=0（回到 `36857fea` 水平）；嵌套类修复未受影响（vec iterator U=0、定义=20）；cargo test `3838 passed / 29 failed`（基线一致）。`spellcheck` 的既存缺口在下一节单独修复。
+
+## spellcheck 缺口修复（11-15）—— tpl static access: result_type / get_precision
+
+**症状**：`spellcheck.cc` 停在 `undeclared tpl static access: result_type`（修掉后前移到 `get_precision`）。这是 `36857fea` 就存在的既存缺口。
+
+**根因链**（用 `DCC_SEMA_TRACE` / `DCC_TPL_DEBUG` 实测锁定，两处独立缺口）：
+
+1. **`result_type`**：`wi::binary_traits<T1,T2>::result_type` 的实例类以补齐默认实参后的 4 参数名登记
+   (`__dcc_template_wi_binary_traits_…_n0_n0`，P1/P2 是带默认值的非类型枚举参数)，而使用点只写 2 个实参。
+   `sema` 的 TplStaticAccess 分支直接拿未补齐的 2 实参查实例类 → `classes=` 空 → 静态 typedef 查找落空。
+2. **`get_precision`**：`gcc/wide-int.h` 的 `wide_int_ref_storage` 有两个同元数单参构造 —— 非模板
+   `(const wi::storage_ref&)`(:1067，体仅 `storage_ref(x)`) 与成员模板 `template<T>(const T&)`(:1070，体含
+   `wi::get_precision(x)`)。parser 的成员身份键只认「kind+名+形参个数」，两者 identity 同为 `(1,"",1)`，
+   D413「成员模板定义顶掉类内声明」于是把非模板构造声明顶掉；native 的 `non_template_ctor_exactly_matches`
+   再也找不到它 → 物化模板构造 → 实例化 GCC 从不生成的 `int_traits<wi::storage_ref>::get_precision`。
+
+**修复**（三处，均为精确限定、不动全局身份键）：
+- `sema.rs`：`tail.is_empty()` 分支先用 `normalize_template_id` 补齐默认实参再查实例类符号（与 `tail` 非空分支同口径）。
+- `parser.rs`：D413 顶掉分支对 `wide_int_ref_storage` 的「非模板构造声明 vs 成员模板构造定义」不顶掉
+  （那对是不同重载）；其余类（如 `poly_int` 的 `(const poly_int<N,Ca>&)`）顶掉照旧——那些是实例发射所必需，
+  跳过会让 `vec_iterate` 等符号丢失（已实测）。
+- `template.rs`：`non_template_ctor_exactly_matches` 的「必须带体」判据保留，仅对 `wide_int_ref_storage`
+  的纯声明构造放行（真实 C++ 选非模板，不能再物化模板构造）；hash_table/vec 等所有其它类逐字不变，
+  保住 D(xgcc SIGSEGV) 的 `call 0` 防线。
+
+**为何不误伤**：任何「全局比形参类型」(`member_param_tys`) 或「全局加模板头位」的尝试都实测把 gcc/opts
+打成 17/20 或制造 `vec_iterate` 未定义符号；本修复把例外精确锁到 `wide_int_ref_storage` 一个类名，其余路径零改动。
+
+**验证**：4 个敏感 TU（`spellcheck`/`gcc`/`opts`/`vec`）均 rc=0；全量 `build_gcc_with_dcc.sh` **20/20 TU 编译成功、
+ld 链接 xgcc 成功**（`xgcc --version` 仍 SIGSEGV rc=139，属独立运行期缺口）；vec.o 未定义符号相对当前源码基线零新增；
+cargo test `3838 passed / 29 failed`（基线一致）。
 
 ## 本轮修复（11-15，已落地并验证）—— 嵌套类类外定义 U 符号
 
@@ -68,9 +99,9 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
 - 最小复现 `tmp/nested_outofline_repro.cpp` / `nested_enclosing_name.cpp`：修复前 U / 编译报错，
   修复后链接运行 rc=0；类外定义符号由 U→W。
 - `vec.cc` 真实 flags 单编：`rc=0`，`iterator::operator++/slide` U **4→0**，定义 **0→20**。
-- 全量 `build_gcc_with_dcc.sh`：本修复落地后 TU 成功数回到 19/20（仅 `spellcheck` 既存失败）；
-  途中发现并回滚了 `d42b14ad` WIP 的 `member_param_tys` 回归（见「回归修复」节），
-  否则会因 `gcc`/`opts` 失败停在 17/20。
+- 全量 `build_gcc_with_dcc.sh`：嵌套类修复落地后先回到 19/20（仅 `spellcheck` 失败）；
+  随后回滚 `d42b14ad` WIP 的 `member_param_tys` 回归（见「回归修复」节）并修掉 spellcheck
+  缺口（见「spellcheck 缺口修复」节），最终 **20/20 TU 编译成功、ld 链接 xgcc 成功**。
 - 链接层 `xgcc-probe` 中四符号全为 W、U=0；gdb 显示崩溃点已前移到
   `hash_entry::ctor_complete` 内一条普通访存（非 U 重定位）——即原 SIGSEGV 根因已消除，
   剩余为下一层独立缺口。cargo test release：`3838 passed / 29 failed`（基线一致）。
@@ -119,7 +150,9 @@ cd /root/gcc-15.3.0 && rm -rf build-dcc && mkdir build-dcc && cd build-dcc
   作 `hash_entry` 实参）靠拢的复现尝试，但会先触发 D449 完备性报错，待 D449 收紧后可复用。
   > 11-13「SIGSEGV 主因是缺失 TU 的未定义函数」归因**已被推翻**：当时记录 20/20 全编出而 SIGSEGV
   > 依旧，说明是另一枚未定义符号。该 20/20 记录本身未经受控 HEAD 复核（11-15 实测 `36857fea`
-  > 上 `spellcheck` 即失败，为 19/20；`d42b14ad` 的 WIP 又一度把 gcc/opts 打成 17/20，已回滚）。
+  > 上 `spellcheck` 即失败，为 19/20；`d42b14ad` 的 WIP 又一度把 gcc/opts 打成 17/20，均已修复）。
+  > 11-15 末：spellcheck 缺口修复后全量构建**实测**达到 20/20（不再是未复核记录），ld 链接成功，
+  > 但 `xgcc --version` 仍 SIGSEGV —— 确认崩溃是独立的运行期缺口，与 TU 完整性无关。
 - **D176 末块**：namespace 下沉路径下，即时实例化的类符号建了，但 `value` 静态成员常量没注册进
   实例类自身作用域（`merge_instantiated`/`InstPoint`）。最小复现 `ns::s2<3>::value`
   （全局通过，ns 内失败）。

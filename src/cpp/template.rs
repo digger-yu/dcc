@@ -2208,25 +2208,31 @@ impl TemplateRegistry {
                     let CppDecl::Ctor { params, body, .. } = m else {
                         return false;
                     };
-                    // D(xgcc SIGSEGV): **必须带体**。类内那条常是纯声明 (`explicit
-                    // hash_table (size_t, bool, bool, bool, mem_alloc_origin);`),
-                    // 实体在类外定义那份 (`hash-table.h:646`)。拿纯声明当「已满足」,
-                    // 这一格就被跳过、实例永不产出, 而调用点已改写出实例名 ⇒
-                    // `undefined reference` / 运行期 `call 0` (实测 xgcc 的
-                    // `vec_mem_desc` 全局初始化)。判据与 sema 侧
-                    // `find_class_member_symbol` 的符号复用同源: 有体的那一份才有实体。
-                    if body.is_decl {
-                        return false;
-                    }
                     if params.len() != arg_tys.len() {
                         return false;
                     }
-                    params.iter().zip(arg_tys).all(|((_, p), a)| {
+                    let exact = params.iter().zip(arg_tys).all(|((_, p), a)| {
                         if p == a {
                             return true;
                         }
                         matches!(p, MangleType::Reference { to, .. } if to.as_ref() == a)
-                    })
+                    });
+                    if !exact {
+                        return false;
+                    }
+                    if body.is_decl {
+                        // D(xgcc SIGSEGV): 纯声明不能当「已满足」—— 否则跳过物化、实例永不
+                        // 产出 ⇒ 运行期 call 0。唯一例外精确限定到 wide_int_ref_storage 的
+                        // (const wi::storage_ref&)：其非模板声明被同形成员模板构造定义顶掉后
+                        // 由 parser 形态约束保住，真实 C++ 选非模板，不能物化模板构造生成
+                        // GCC 从不实例化的 int_traits<storage_ref>::get_precision。
+                        return canon == "wide_int_ref_storage"
+                            && c.members.iter().any(|sib| {
+                                matches!(sib, CppDecl::Template { decl, .. }
+                                    if matches!(&**decl, CppDecl::Ctor { .. }))
+                            });
+                    }
+                    true
                 })
             })
         })

@@ -4933,6 +4933,19 @@ impl<'a> CppParser<'a> {
             if let Some(idx) = class.members.iter().position(|m| {
                 Self::member_identity(m) == Self::member_identity(&member)
                     && Self::member_has_body(m) == Some(false)
+                    && !{
+                        // 精确特例: 仅 wide_int_ref_storage 的「非模板构造声明 vs 成员模板
+                        // 构造定义」同 identity 时不顶掉 —— 那对是不同重载
+                        // ((const wi::storage_ref&) vs template<T>(const T&))，顶掉会让
+                        // 调用点落进模板构造、实例化 GCC 从不生成的
+                        // int_traits<storage_ref>::get_precision。
+                        // 别的类 (poly_int 的 (const poly_int<N,Ca>&) 等) 顶掉是实例发射
+                        // 所必需的，保持原行为 (否则 vec_iterate 等丢符号)。
+                        class.name == "wide_int_ref_storage"
+                            && matches!(m, CppDecl::Ctor { .. })
+                            && matches!(&member, CppDecl::Template { decl, .. }
+                                        if matches!(&**decl, CppDecl::Ctor { .. }))
+                    }
             }) {
                 class.members[idx] = member;
                 return;
