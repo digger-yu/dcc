@@ -11190,6 +11190,19 @@ impl Sema {
                 Err(format!("unknown class type: {}", inst))
             },
             MangleType::Class(name) => {
+                // D(opts-diagnostic): 源码写了 `::name` 时 parser 保留的前导 `::` 表示
+                // **全局作用域限定** —— 必须绕过当前类作用域的成员 typedef 查找,
+                // 直接走全局符号 + 内建表。否则 array2 实例里的 `::size_t` 会被
+                // 类内 `typedef SizeType size_t` 遮蔽成 size<canvas>, 令
+                // `m_elements[idx]` 找不到 vector::operator[] (rank=None)。
+                let globally_qualified = name.starts_with("::");
+                let name_bare;
+                let name: &String = if globally_qualified {
+                    name_bare = name[2..].to_string();
+                    &name_bare
+                } else {
+                    name
+                };
                 // M52: **elaborated type specifier** (`struct _IO_FILE` /
                 // `union SemUnion` / `enum Kind`) —— parser 为了兼容 legacy C
                 // 输出 (`lower.rs` 靠这个前缀重新拼出合法的 C 声明符), 把关键字
@@ -11257,8 +11270,13 @@ impl Sema {
                     }
                 }
                 let name = &qname;
-                // 从当前作用域向上查找类名
-                let syms = self.lookup_unqualified(name);
+                // 从当前作用域向上查找类名。`::name` 只在**全局**作用域查,
+                // 不许沿当前类作用域链命中同名成员 typedef (见本臂开头)。
+                let syms = if globally_qualified {
+                    self.lookup_qualified(self.global_scope(), name)
+                } else {
+                    self.lookup_unqualified(name)
+                };
                 for &sym in &syms {
                     if let Some(s) = self.get_symbol(sym) {
                         if matches!(s.kind, CxxSymbolKind::Class) {

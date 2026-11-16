@@ -16747,7 +16747,11 @@ impl<'a> CppParser<'a> {
         // (`friend int f(::T *x);` 的形参类型)。旧口径在这里直接
         // `Err(Unexpected("type", ::))`，即「比 gcc 更窄」；先吃一枚 `::` 只可能让原本就失败的
         // 输入有机会成功，不会改动任何已通过的读数。
-        if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+        // D(opts-diagnostic): 记下这枚 `::` —— 裸名 (`::size_t`) 必须保留全局限定,
+        // 否则在类作用域里会被同名成员 typedef 遮蔽 (实测 array2 模板实例里 `::size_t`
+        // 被解析成 canvas 的类内 size<canvas> ⇒ `vector[size<canvas>]` 无 operator[] 可行)。
+        let global_scoped = matches!(&self.peek, Some(CppTok::ColonColon(_)));
+        if global_scoped {
             self.bump();
         }
         // 接受普通 ident (含 'auto') 和 C 类型关键字 (int, void, char, ...)
@@ -16886,6 +16890,13 @@ impl<'a> CppParser<'a> {
             } else {
                 break;
             }
+        }
+        // D(opts-diagnostic): 只对「全局限定的**裸名**」保留 `::` 前缀 — 它必须绕过
+        // 类作用域的成员 typedef 查找 (见 sema convert_type 的 Class 臂)。限定链
+        // (`::std::vector` 已进入上面的 while 拼成 `std::vector`) 不动, 免破坏既有
+        // 模板路径; 那些名字本身带 `::`, 不会与类内裸别名混淆。
+        if global_scoped && !full_name.contains("::") {
+            full_name = format!("::{full_name}");
         }
         // enum/struct/union 后跟类型名标识符时, 消费标识符作为类型名的一部分
         // 例如 `enum location_resolution_kind` → "enum location_resolution_kind"
