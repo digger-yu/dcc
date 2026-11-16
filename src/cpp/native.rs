@@ -6318,6 +6318,14 @@ impl<'a> TplResolver<'a> {
         if !self.reg.only_fn_templates_named(name) {
             return;
         }
+        // D(opts-diagnostic): 限定名 (类成员) 的重载集里, 非模板成员函数不在
+        // `self.templates` / `plain_fns` 两张表里, 只在 sema 的类符号表里。
+        // 这里若因"注册表里只见模板"就记硬错, 会误杀有非模板重载的成员调用
+        // (实测 `pp_token_list::push_back` 有非模板 `push_back(unique_ptr<pp_token>)`,
+        // 未登记 ⇒ 模板候选全排除被误判成无匹配函数)。成员调用交回 sema 决议。
+        if name.contains("::") {
+            return;
+        }
         let keys: Vec<String> = args.iter().map(crate::cpp::template::type_key).collect();
         self.no_match = Some(format!(
             "no matching function for call to '{name}({})': all template candidates \
