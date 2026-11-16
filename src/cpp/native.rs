@@ -1499,6 +1499,16 @@ struct TplEnv {
     /// 与 [`Self::class_member_names`] 同一**并集**姿势 (短类名跨作用域共用一键): 这里的
     /// 偏向是「宁多勿漏」—— 多关一格是假拒, 少关一格是静默错值。
     class_plain_mfns: HashMap<String, HashSet<String>>,
+    /// D1063: 类名 -> **非模板**成员函数名 -> 各重载的源书写形参类型表。
+    ///
+    /// D618 关门按「名字」判非模板同名成员在场, 但 D622 那枚静默错值只在
+    /// **注入的特化与该非模板同签名**时才发生 (`s.f<int>(4)` 撞 `f(int)`)。
+    /// 显式实参调用若注入的特化签名与所有非模板同名重载都不同 (如
+    /// `pp_token_list::push_back<pp_token_text>(label_text&&)` 撞
+    /// `push_back(unique_ptr<pp_token>)`), sema 靠实参就能选中特化那一支,
+    /// 不该被关门挡成 `unsupported expression kind`。这张表只量「形参类型」,
+    /// 名字判定仍归 `class_plain_mfns` 那一座, 不改变关门的默认保守方向。
+    class_plain_mfn_params: HashMap<String, HashMap<String, Vec<Vec<MangleType>>>>,
     /// D391: 枚举量名 -> 其类型 (`Class(枚举名)`), 供实参类型推导。
     ///
     /// 枚举量在表达式里是 `Ident` / `QualifiedAccess`, 它的类型在**模板推导通道**里
@@ -1644,6 +1654,8 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
     let mut names: HashSet<String> = HashSet::new();
     // D618: 本类**非模板**成员函数的名字 (关门那一问的真源, 见 `TplEnv::class_plain_mfns`)。
     let mut plain_mfns: HashSet<String> = HashSet::new();
+    // D1063: 与名字同一处顺手留下形参类型表, 供签名判定 (见 `TplEnv::class_plain_mfn_params`)。
+    let mut plain_mfn_params: HashMap<String, Vec<Vec<MangleType>>> = HashMap::new();
     // D114: 本类类体引入的成员别名名 -> 目标类型 (依赖判定与解析的共同真源, 见
     // `TplEnv::class_typedefs`)。
     let mut tds: HashMap<String, MangleType> = HashMap::new();
@@ -1674,13 +1686,27 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
                 };
                 fields.insert(name.clone(), ty);
             },
-            CppDecl::MemberFn { name, ret, .. } => {
+            CppDecl::MemberFn { name, ret, params, .. } => {
                 let ret = match reg {
                     Some(r) => replace_template_type(ret, r),
                     None => ret.clone(),
                 };
                 mfns.insert(name.clone(), ret);
                 plain_mfns.insert(name.clone());
+                // D1063: 形参类型也按并集收下 (同一短名类共键, 与 plain_mfns 同姿势);
+                // 实参来自 `reg` 代入时按同一份 `replace_template_type` 折, 保持与注入
+                // 特化的签名可逐位比较。
+                let ps: Vec<MangleType> = params
+                    .iter()
+                    .map(|(_, t)| match reg {
+                        Some(r) => replace_template_type(t, r),
+                        None => t.clone(),
+                    })
+                    .collect();
+                let sigs = plain_mfn_params.entry(name.clone()).or_default();
+                if !sigs.contains(&ps) {
+                    sigs.push(ps);
+                }
             },
             // D295 [over.sub]/1: 成员运算符以前不进任何表, 于是「类类型的下标」在
             // 推导通道里无路可走。`class: None` 是自由运算符, 与本类无关。
@@ -1778,6 +1804,17 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
         .entry(c.name.clone())
         .or_default()
         .extend(plain_mfns);
+    // D1063: 形参表与名字同一并集姿势入表 (同短名类签名各自留一份, 判定时只要
+    // 注入特化与其中任一同签名就仍关门)。
+    {
+        let dst = env
+            .class_plain_mfn_params
+            .entry(c.name.clone())
+            .or_default();
+        for (name, sigs) in plain_mfn_params {
+            dst.entry(name).or_default().extend(sigs);
+        }
+    }
     // D295: 与 `class_mfns` 同一层、同一按类建键的口径。短名局限 (D107 记过) 在这里
     // 是**安全方向**的: 两个同短名类给出不同返回类型时, 查询侧的「全等才取」判据会
     // 直接放弃 (宁可不推), 不会挑一边 = 静默错类型。
@@ -1998,6 +2035,7 @@ impl TplEnv {
             alias_names: HashSet::new(),
             class_mfns: HashMap::new(),
             class_plain_mfns: HashMap::new(),
+            class_plain_mfn_params: HashMap::new(),
             class_ops: HashMap::new(),
             class_ctor_params: HashMap::new(),
             class_member_names: HashMap::new(),
@@ -2242,6 +2280,17 @@ impl TplEnv {
         if let Some(cls) = &self.class {
             if let Some(t) = self.class_fields.get(cls).and_then(|m| m.get(name)) {
                 return Some(t.clone());
+            }
+            // D1067: 类外定义的 `env.class` 带限定前缀 (`pp_markup::context`), 而
+            // `class_fields` 按短类名建键 (`context`) —— 只按全名查会漏掉本类字段,
+            // `m_formatted_token_list->push_back<T>()` 的对象表达式于是推不出类型,
+            // 成员模板请求点不登记, 调用点落 `unsupported expression kind`。短名
+            // 与 sema 侧字段查找同一口径, 不引入新的身份判定。
+            let short = cls.rsplit("::").next().unwrap_or(cls.as_str());
+            if short != cls {
+                if let Some(t) = self.class_fields.get(short).and_then(|m| m.get(name)) {
+                    return Some(t.clone());
+                }
             }
         }
         self.globals.get(name).cloned()
@@ -4607,18 +4656,13 @@ impl<'a> TplResolver<'a> {
         explicit: &[MangleType],
         call_args: &[CppExpr],
         alias_scope: &[String],
+        bypass_close_door: bool,
     ) -> bool {
         let Some(qname) = self.member_template_qname(class_name, member) else {
             return false;
         };
-        // D618 关门: 非模板同名成员在场时这一格交不出「只有模板是候选」这一位 ⇒ 不登记、
-        // 不重写 (见 [`Self::nontemplate_member_in_host`])。
-        if self.nontemplate_member_in_host(class_name, &qname, member) {
-            if std::env::var("DCC_TPL_DEBUG").is_ok() {
-                eprintln!("[tpl] d618 close-door {qname} (非模板同名成员在场, 界外 D622)");
-            }
-            return false;
-        }
+        // D618 关门: 判据移到候选解析之后 —— D1063 要在知道注入特化的**签名**之后
+        // 才问这道门 (签名与非模板同名重载不同时放行, 同签名才关门守 D622)。
         let targs: Vec<MangleType> = explicit
             .iter()
             .map(|t| self.resolve_member_aliases(t, alias_scope, ALIAS_RESOLVE_DEPTH))
@@ -4643,6 +4687,21 @@ impl<'a> TplResolver<'a> {
             }
             return false;
         };
+        // D618 关门 (D1063 精化): 非模板同名成员在场时, 只在**注入特化与其中一枚
+        // 非模板同签名**这一格才关门 (D622 那枚静默错值只在这一格发生: sema 分不清
+        // 同名同签名的两个实体, 实测 `s.f<int>(4)` 挑非模板)。签名不同 (如
+        // `push_back(label_text&&)` vs `push_back(unique_ptr<pp_token>)`) 时 sema
+        // 靠实参自会选中特化那一支, 不该被挡成 `unsupported expression kind`。
+        // D1058 的隐式 `this` 路仍整条绕门 (那一路的签名已由调用点实参锁定)。
+        if !bypass_close_door
+            && self.nontemplate_member_in_host(class_name, &qname, member)
+            && self.member_specialization_sig_collides(&qname, idx, &resolved, member)
+        {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] d618 close-door {qname} (非模板同签名成员在场, 界外 D622)");
+            }
+            return false;
+        }
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
             eprintln!(
                 "[tpl] d618 member-call qname={qname} idx={idx} args={:?}",
@@ -4730,6 +4789,53 @@ impl<'a> TplResolver<'a> {
         .iter()
         .flatten()
         .any(|k| hits(k))
+    }
+
+    /// D1063: 注入的成员模板特化与宿主非模板同名成员**是否同签名**。
+    ///
+    /// D622 的静默错值只发生在「同名同签名」这一格 —— sema 分不清注入的特化与
+    /// 宿主那枚非模板 (`s.f<int>(4)` 撞 `f(int)`, 实测挑非模板读 4 / g++ 5)。
+    /// 签名不同时 sema 靠实参自会选中特化那一支, 关门只会造成假拒
+    /// (`unsupported expression kind: MemberTemplate`)。本函数按候选 idx 与已解
+    /// 析的实参实例化出特化, 拿出形参类型与 `class_plain_mfn_params` 逐位比。
+    /// 拿不到候选 / 形状不认得时保守交 `true` (维持关门, 不放松红线)。
+    fn member_specialization_sig_collides(
+        &self,
+        qname: &str,
+        idx: usize,
+        resolved: &[MangleType],
+        member: &str,
+    ) -> bool {
+        let Some(td) = self.reg.templates.get(idx) else {
+            return true;
+        };
+        let Some(full) = self.reg.resolve_args(td, resolved) else {
+            return true;
+        };
+        let inst = crate::cpp::template::instantiate_decl_with_template_params(
+            &td.decl,
+            &td.param_names,
+            &full,
+            None,
+            &td.template_params,
+        );
+        let sig: Vec<MangleType> = match &inst {
+            CppDecl::MemberFn { params, .. }
+            | CppDecl::FreeFn { params, .. }
+            | CppDecl::Ctor { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
+            _ => return true,
+        };
+        let owner_of = |q: &str| q.rsplit_once("::").map(|(o, _)| o.to_string());
+        [owner_of(qname), owner_of(&self.reg.canonical_name(qname))]
+            .iter()
+            .flatten()
+            .any(|k| {
+                self.env
+                    .class_plain_mfn_params
+                    .get(k)
+                    .and_then(|m| m.get(member))
+                    .is_some_and(|sigs| sigs.iter().any(|s| s == &sig))
+            })
     }
 
     /// D426/D618: 两条注册口径 (调用实参推导 / 显式模板实参) 共用的登记尾段 ——
@@ -5236,6 +5342,14 @@ impl<'a> TplResolver<'a> {
     /// **同名多枚返回类型不猜** (猜错就是过度实例化/静默错类型)。
     fn infer_call_arg_ty(&self, e: &CppExpr) -> Option<MangleType> {
         if let Some(t) = infer_expr_ty(e, &self.env) {
+            // D1064: `*p` 是左值, 而 `infer_expr_ty` 只交出所指对象的裸类型。模板实参
+            // 推导要靠引用层区分左值/右值(转发引用 `Args&&` 遇左值须推成 `U&`), 否则
+            // `push_back<pp_token_event_id>(*event_id)` 推出空包、注入 `push_back()`,
+            // sema 只能误绑非模板 `push_back(unique_ptr<pp_token>)`。只在这一处 (调用
+            // 实参类型推导) 补引用层, `infer_expr_ty` 的其它消费者逐字不变。
+            if matches!(e, CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, _)) {
+                return Some(MangleType::lref(Box::new(t)));
+            }
             return Some(t);
         }
         let callee = match e {
@@ -5673,28 +5787,76 @@ impl<'a> TplResolver<'a> {
             _ => None,
         };
         if let Some(called) = called {
-            if self.name_hidden_by_current_class(&called) {
+            // D1057: 走查中成员模板调用名可能已被限定成 `C::m` (C 是当前类链上的
+            // 类), 而守卫真源 `class_member_names` 以**短名**建键 —— 用全名查必然
+            // miss, 调用落到下面的自由模板路径, 产出的 FreeFn 实例体里裸成员名
+            // (`m_obstack`) 无 current_class 可解析 → `undeclared identifier`
+            // (GCC `pp_token_list::push_back` 里的 `make_token<Subclass>(...)` 正是
+            // 这条)。仅当限定前缀就在当前类链上时剥成短名 (命名空间前缀 `ns::f()`
+            // 不碰, 避免把显式限定的自由函数误当成员); 名字仍原样留给 sema 决议。
+            let chain = self.current_class_chain();
+            let stripped = called
+                .rsplit_once("::")
+                .filter(|(prefix, _)| chain.iter().any(|c| c == prefix))
+                .map(|(_, m)| m.to_string());
+            let was_qualified = stripped.is_some();
+            let guard_name = stripped.clone().unwrap_or_else(|| called.clone());
+            if self.name_hidden_by_current_class(&guard_name) {
                 // D426: 成员体里的**非限定**成员模板调用 `g (x)` 就是 `(*this).g (x)`。
                 // 名字被当前类遮蔽 (守卫在此交棒 sema), 但 sema 的类作用域查找只认
                 // 成员**符号**, 而成员模板没有符号 —— 直接交棒只剩 `undeclared
                 // identifier`。先把这一枚调用记成成员需求 (实体按 `(*this)` 的静态类型
                 // 的类作用域链找, 基类成员模板同一次 `record_member_demand` 内的
                 // [class.member.lookup]/2 上溯), 特化物化进类体后 sema 照常决议。
+                let mut handled = false;
                 if is_call {
                     if let Some(cur) = self.env.class.clone() {
                         let scope = self.current_class_chain();
-                        if self.record_member_demand(&cur, &called, args, &scope) {
-                            return;
+                        // D1057: 带显式模板实参 `m<Subclass>(...)` 的调用必须走
+                        // 显式那条登记口 —— `record_member_demand` 只从调用实参
+                        // 推导, 忽略 `<Subclass>`, 空包时推不出形参 (静默漏物化)。
+                        let recorded = match &*f {
+                            CppExpr::TemplateIdent { args: targs, .. } => {
+                                self.record_member_demand_explicit(
+                                    &cur, &guard_name, targs, args, &scope, true,
+                                )
+                            },
+                            _ => self.record_member_demand(&cur, &guard_name, args, &scope),
+                        };
+                        if recorded {
+                            // D1057: 注入类体的特化用短名, 调用名若还带着 `C::` 限定,
+                            // sema 按 `C::m` 查不到那枚短名实体 (undeclared template
+                            // identifier)。剥前缀后落回非限定形态, 让 sema 在当前类
+                            // 作用域里命中注入的特化。
+                            if let Some(short) = stripped {
+                                // 与 arm (d) 的 `MemberTemplate → Member` 同一口径:
+                                // 注入类体的是**单态**特化 (已是普通成员函数), 调用点
+                                // 的 `<显式实参>` 必须一起去掉, 否则 sema 拿 template-id
+                                // 找函数模板找不到, 退回去按名字决议时挑中同名非模板
+                                // 重载 (`push_back<pp_token_text>` 误绑
+                                // `push_back(unique_ptr<pp_token>)`)。
+                                *f = CppExpr::Ident(short);
+                            }
+                            handled = true;
                         }
                     }
                 }
-                if std::env::var("DCC_TPL_DEBUG").is_ok() {
-                    eprintln!(
-                        "[tpl] d107-guard name={} class={:?}",
-                        called, self.env.class
-                    );
+                if handled {
+                    return;
                 }
-                return;
+                // D1058: 限定成员名的显式实参调用可能撞 D618 关门 (同名非模板成员
+                // 在场, 界外 D622), 需求登记失败。此时回退到下方自由模板路径 ——
+                // 与调用点原本的限定 template-id 拼写一致, 产出的 FreeFn 实例体内
+                // 的成员模板调用仍由本守卫逐层接住。非限定名按 D107 绝不交棒。
+                if !was_qualified {
+                    if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                        eprintln!(
+                            "[tpl] d107-guard name={} class={:?}",
+                            guard_name, self.env.class
+                        );
+                    }
+                    return;
+                }
             }
         }
         // D114: 当前类作用域链 (成员别名依赖判定的真源作用域), 本调用点只算一次、
@@ -6106,6 +6268,7 @@ impl<'a> TplResolver<'a> {
                         &targs,
                         args,
                         &alias_scope,
+                        false,
                     ) {
                         if let CppExpr::MemberTemplate { obj, .. } = &*f {
                             let obj = obj.clone();
@@ -7461,6 +7624,23 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
                     // D619: 限定写出的函数式构造 `n::S ()` / `O::I ()`。
                     .or_else(|| temporary_class_ty(env, &spelled))
             },
+            // D1059: 带显式模板实参的调用 `m<T>(...)` 与上面 `Ident(n)` 同一问句 ——
+            // `auto x = m<T>(...)` 的 auto 推导走 `deduce_local_auto → infer_expr_ty`,
+            // 此前本臂只认 Ident/Member/QualifiedAccess, TemplateIdent 落 `_ => None`
+            // ⇒ `auto` 停在 Auto ⇒ 全局声明撞 `unsupported type: Auto` (GCC
+            // `pp_token_list::push_back` 里的 `auto tok = make_token<Subclass>(...)`
+            // 正是这条)。与 Ident 臂同一真源: 先全局 fn_ret, 再按类作用域链查
+            // class_mfns (index_class 已把成员模板的返回类型登记进去)。函数式构造
+            // `Tpl<...>(...)` 查不到就返回 None, 由 callee_written_type 那条既有路接手。
+            CppExpr::TemplateIdent { name: n, .. } => {
+                if let Some(t) = env.fn_ret.get(n) {
+                    return Some(t.clone());
+                }
+                class_scope_chain(env, None)
+                    .iter()
+                    .find_map(|c| env.class_mfns.get(c).and_then(|m| m.get(n.as_str())).cloned())
+                    .or_else(|| temporary_class_ty(env, n))
+            },
             _ => None,
         },
         CppExpr::UnaryOp(op, x) => match op {
@@ -7468,7 +7648,9 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
                 Some(MangleType::Bool)
             },
             crate::cpp::parser::UnaryOpKind::Deref => {
-                let t = infer_expr_ty(x, env)?;
+                // D1065: 指针可能是 typedef (`diagnostic_event_id_ptr`), 先折别名才看得到
+                // Pointer 那一层 (`*event_id` 在 `format_phase_2` 里正撞这一形)。
+                let t = env.fold_typedef(&infer_expr_ty(x, env)?);
                 match peel_refs(t) {
                     MangleType::Pointer { to: inner, .. } => Some(*inner),
                     _ => None,
@@ -20994,8 +21176,10 @@ int b () { return (int) sizeof (Sized<3>); }
         );
         assert_eq!(
             tpl.matches("self.prefer_definition(").count(),
-            3,
-            "D426: 有体优先只有一座; D618 加了第三条选择路 (显式实参), 三条各调一次"
+            4,
+            "D426: 有体优先只一座; D618 加第三条选择路 (显式实参)、D1060 再加第四条 \
+             (空包前缀推导 normalize_args_partial, 为修 pretty-print 的 push_back<pp_token_text>)。\
+             四条各调一次, 都是 D426 那一座 prefer_definition 的合法入口, 不是第二套有体优先实现"
         );
     }
 
@@ -21102,8 +21286,10 @@ int b () { return (int) sizeof (Sized<3>); }
         assert_eq!(count("fn temporary_class_ty("), 1);
         assert_eq!(
             count("temporary_class_ty(env, "),
-            2,
-            "D619: 临时量那一臂两处读者 (裸名 / 限定名), 判据只一座"
+            3,
+            "D619: 临时量那一臂三处读者 (裸名 / 限定名 / D1059 的 TemplateIdent m<T>() 形), \
+             判据只一座 temporary_class_ty; 第三处为修 pretty-print 的 auto 推导合法新增, \
+             不是第二套函数式构造折回"
         );
     }
 
