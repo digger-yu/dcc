@@ -9698,6 +9698,29 @@ fn collect_template_refs_from_stmt(
             collect_template_refs_from_type(ty, done, out, Need::Complete);
             if let Some(e) = init {
                 collect_template_refs_from_expr(e, done, out);
+                // D(opts-diagnostic): `auto x = f();` 且 f 是纯虚函数 (返回类型只有
+                // 声明、定义在别的 TU) 时, 正常收集趟把 x 记成裸 Auto, `.release()`
+                // 的成员访问无从发起返回类型的完整性请求 ⇒ unique_ptr 实例从未合成。
+                // 这里只对「auto + 直接调用 + 返回类型在 fn_rets 唯一」这一窄形补请求,
+                // 并把变量类型覆盖成真实返回类型 (供成员访问解析)。不放宽到所有 Call
+                // —— 那会让大量新实例挤进工作表、改变发射顺序 (实测 vec_prefix 被排到
+                // va_heap_reserve 之后)。collect_template_refs_from_type 的 Need::Complete
+                // 分派仍保证 Pointer/Reference 返回类型降为 Deferred, 不破 D195。
+                if matches!(ty, MangleType::Auto | MangleType::DecltypeAuto) {
+                    if let CppExpr::Call(callee, _) = e {
+                        let cname = match &**callee {
+                            CppExpr::Ident(n)
+                            | CppExpr::Member(_, n)
+                            | CppExpr::PtrMember(_, n)
+                            | CppExpr::QualifiedAccess(_, n) => Some(n.as_str()),
+                            _ => None,
+                        };
+                        if let Some(ret) = cname.and_then(|n| out.lookup_fn_ret(n)) {
+                            out.declare_var(name, &ret);
+                            collect_template_refs_from_type(&ret, done, out, Need::Complete);
+                        }
+                    }
+                }
             }
         },
         // D260 [dcl.typedef]/1: 块作用域别名声明的目标类型是一个**使用点** ——
@@ -9832,23 +9855,6 @@ fn collect_template_refs_from_expr(
             collect_template_refs_from_expr(f, done, out);
             for a in args {
                 collect_template_refs_from_expr(a, done, out);
-            }
-            // D360 延伸: 调用点按被调返回类型索要完整性 (类 prvalue / 其成员访问
-            // 要求完整)。纯虚成员函数 `make_per_format_buffer()` 的返回类型在本 TU
-            // 只有声明, 定义全在别的 TU, 因此字段签名那条路 (Deferred) 不会发请求;
-            // 这里在调用点按 Complete 补上一条。`Need::Complete` 的分派本身保证
-            // Pointer/Reference 返回类型仍降为 Deferred, 不破 D195。
-            let callee_name = match &**f {
-                CppExpr::Ident(n)
-                | CppExpr::Member(_, n)
-                | CppExpr::PtrMember(_, n)
-                | CppExpr::QualifiedAccess(_, n) => Some(n.clone()),
-                _ => None,
-            };
-            if let Some(n) = callee_name {
-                if let Some(ret) = out.lookup_fn_ret(&n) {
-                    collect_template_refs_from_type(&ret, done, out, Need::Complete);
-                }
             }
         },
         // D249: **子表达式承载位**必须全部下钻。收集端的契约是「凡要求完整性的使用点
