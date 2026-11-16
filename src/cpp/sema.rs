@@ -26800,6 +26800,19 @@ impl Sema {
                 }
                 Self::collect_type_names_shallow_first(ty, &mut td_needed);
             }
+            // D(opts-diagnostic): 成员函数的**返回/形参类型**里裸写的成员 typedef
+            // 也要抬起。否则 `canvas::get_size()` 的 `size_t get_size()` 在第 2/3 遍
+            // 解析返回类型时, 类内 `size_t` 还没登记, 落到内建 fallback
+            // (`unsigned long`), 与表达式的 `size<canvas>` 不符 ⇒
+            // `cannot convert 'size<canvas>' to 'unsigned long' in return`。
+            // 特别是 D613 补全把字段类型里的裸别名换成实例名后, 字段那条来源不再
+            // 提供这些名字, 更依赖这里。
+            if let CppDecl::MemberFn { ret, params, .. } = member {
+                Self::collect_type_names_shallow_first(ret, &mut td_needed);
+                for (_, pty) in params {
+                    Self::collect_type_names_shallow_first(pty, &mut td_needed);
+                }
+            }
         }
         // D600: 别名链的**上一环**也要进候选集 —— `typedef N t1; typedef t1 t2; t2 f;`
         // 的字段类型只写出 `t2`, 于是 `t1` 从不被抬起, 折 `t2` 时查无 `t1` 而整条登记
