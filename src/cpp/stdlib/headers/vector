@@ -26,6 +26,18 @@ namespace std {
     template <class T>
     class vector {
     public:
+        // [vector.overview] 容器需求里的成员 typedef。GCC 代码用
+        // `std::vector<T>::const_iterator` / `iterator` 作局部遍历变量类型,
+        // 缺了它们 ⇒ `unknown class type: ...vector<...>::const_iterator`
+        // (实测 text-art/styled-string 与 option_enabled_p 路径)。
+        // 迭代器就是元素指针 (连续容器), 与 begin()/end() 的返回同形。
+        typedef T value_type;
+        typedef size_t size_type;
+        typedef T* iterator;
+        typedef const T* const_iterator;
+        typedef T& reference;
+        typedef const T& const_reference;
+
         vector() : p_(dccpp_vector_new(sizeof(T), 0)) {}
         ~vector() { dccpp_vector_free(p_); }
 
@@ -50,6 +62,14 @@ namespace std {
 
         T* at(size_t i) { return (T*)dccpp_vector_at(p_, i); }
         const T* at(size_t i) const { return (const T*)dccpp_vector_at((dccpp_vector*)p_, i); }
+
+        // [vector.data]/[vector.elem]: `v[i]` 与 `v.at(i)` 同形 (返回元素引用,
+        // 不做边界检查)。缺了它, `m_styles[id]` 会退化成内建下标, 把整个 vector
+        // 对象当标量操作数 ⇒ `cannot convert 'std::vector<T>' to 'unsigned char'
+        // in built-in operator operand` (实测 GCC text-art/types.h 的
+        // `style_manager::get_style`: `return m_styles[id];`)。
+        T& operator[](size_t i) { return *(T*)dccpp_vector_at(p_, i); }
+        const T& operator[](size_t i) const { return *(const T*)dccpp_vector_at((dccpp_vector*)p_, i); }
 
         size_t size() const  { return dccpp_vector_size(p_); }
         size_t capacity() const { return dccpp_vector_cap(p_); }

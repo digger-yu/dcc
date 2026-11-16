@@ -25715,13 +25715,27 @@ impl Sema {
                 let (class_id, _class_scope, adopted_scope) = match class_id {
                     Some(existing_id) => {
                         let predeclared = self.predeclared_instance_scopes.remove(&existing_id);
-                        // 第一遍已注册，现在 push scope 并更新基类
-                        let class_scope = match predeclared {
-                            Some(sc) => {
+                        // D1053: 惰性拉前重试同一条 Class decl 时, 上一次失败的那轮已经
+                        // push 过一枚带 owner_symbol 的类作用域; 再 push 一枚会让
+                        // `class_scope()` (按 owner 取第一个命中) 永远指向旧的那枚,
+                        // 后一轮登记的成员函数/字段全落进查不到的新作用域 —— 实测
+                        // diagnostic_context 重建多轮后 `dump` 从已解析变 undeclared。
+                        // 已有类作用域就整枚接管 (与 predeclared 同法), 不重复 push。
+                        let reused = if predeclared.is_none() {
+                            self.class_scope(existing_id)
+                        } else {
+                            None
+                        };
+                        let class_scope = match (predeclared, reused) {
+                            (Some(sc), _) => {
                                 self.current_scope = sc;
                                 sc
                             },
-                            None => {
+                            (None, Some(sc)) => {
+                                self.current_scope = sc;
+                                sc
+                            },
+                            (None, None) => {
                                 let class_scope = self.push_scope(ScopeKind::Class);
                                 if let Some(s) = self.scopes.get_mut(class_scope.0) {
                                     s.owner_symbol = Some(existing_id.as_symbol());
@@ -25741,7 +25755,7 @@ impl Sema {
                             // D449: 派生类已有实体 (复用第一遍的 id), 待办按它记环路。
                             self.note_deferred_base(existing_id, &class_decl.name, b);
                         }
-                        (existing_id, class_scope, predeclared.is_some())
+                        (existing_id, class_scope, predeclared.is_some() || reused.is_some())
                     },
                     None => {
                         // 未注册过，完整注册
@@ -29330,6 +29344,24 @@ impl Sema {
         }
     }
 
+    /// 从 `unknown class type: X (使用点: …)` 里取出 X。
+    /// 只服务于惰性递归链里的 typedef 拉前: 命中面由 `typedef_decl_index` 限定,
+    /// 主循环 (depth == 0) 不使用, 因而不掩盖用户源码的真错误。
+    fn unknown_class_type_name_from_err(e: &str) -> Option<String> {
+        let marker = "unknown class type: ";
+        let start = e.find(marker)? + marker.len();
+        let rest = &e[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
     /// 处理第 `decl_idx` 条声明; 若因某类型 `X` 不完整而失败, 先把「定义 `X` 的那条类
     /// 定义」递归拉前处理成功, 再重试本条。
     ///
@@ -29350,6 +29382,7 @@ impl Sema {
         nested_to_class: &std::collections::HashMap<&'a str, usize>,
         class_decl_index: &std::collections::HashMap<&'a str, usize>,
         enum_variant_index: &std::collections::HashMap<&'a str, usize>,
+        typedef_decl_index: &std::collections::HashMap<&'a str, usize>,
         processed: &mut std::collections::HashSet<usize>,
         depth: usize,
         is_replay: bool,
@@ -29449,6 +29482,21 @@ impl Sema {
                     .get(n.as_str())
                     .copied()
                     .filter(|&idx| !processed.contains(&idx))
+            })
+            .or_else(|| {
+                // 只在递归补全链里启用: 主循环里的 `unknown class type: X` 是用户
+                // 源码的真错误, 不靠拉前掩盖。命中面再收窄为“本 TU 确实有一条
+                // 未处理、且名为 X 的 typedef decl”(函数指针 typedef 被 D99 护栏
+                // 排除在 register_aliases_deep 之外, 只能靠第二遍 build_decl 登记)。
+                if depth == 0 {
+                    return None;
+                }
+                let n = Self::unknown_class_type_name_from_err(&e)?;
+                typedef_decl_index
+                    .get(n.as_str())
+                    .copied()
+                    .or_else(|| nested_to_class.get(n.as_str()).copied())
+                    .filter(|&idx| !processed.contains(&idx))
             });
         let Some(idx) = target else {
             if dbg {
@@ -29478,6 +29526,7 @@ impl Sema {
             nested_to_class,
             class_decl_index,
             enum_variant_index,
+            typedef_decl_index,
             processed,
             depth + 1,
             false,
@@ -29496,6 +29545,7 @@ impl Sema {
             nested_to_class,
             class_decl_index,
             enum_variant_index,
+            typedef_decl_index,
             processed,
             depth + 1,
             true,
@@ -29522,6 +29572,23 @@ impl Sema {
         // 「别名指向靠后登记的类别名」(第一遍经类登记遍就绪 tag、第二遍完成别名)。
         self.register_aliases_deep(decls);
         self.register_aliases_deep(decls);
+
+        // D1053: `register_aliases_deep` 的 D99 护栏刻意排除函数指针 typedef
+        // (`typedef void (*fn)(...)` / `Pointer{Function}`), 它们原本要到第二遍走到
+        // 该 decl 才登记。但按模板锚点合成的实例函数 (如 `vec_default_construct<T>`)
+        // 可能排在它们之前, 惰性拉前定义类时就要反复重建同一个类。这里只把**函数
+        // 指针 typedef** 按完整 build_decl 预先登记 (不碰 D99 的标量/模板白名单):
+        // 使 `diagnostic_context::m_text_callbacks` 这类以函数指针 typedef 声明字段的
+        // 类一次成型。build_decl(Typedef) 命中已有别名时只更新 ty、不重复 push。
+        for d in decls {
+            if let CppDecl::Typedef { target, .. } = d {
+                let is_fn_ptr = matches!(target, MangleType::Pointer { to, .. }
+                    if matches!(to.as_ref(), MangleType::Function { .. }));
+                if is_fn_ptr {
+                    let _ = self.build_decl(d);
+                }
+            }
+        }
 
         // D492: 合成实例类的**成员声明**提前到第二遍之前登记 —— 使用点可能排在
         // 实例的落位下标之前 (落位由依赖拓扑定), 而 `conversion_functions_of`
@@ -29552,11 +29619,18 @@ impl Sema {
         //   - `class_decl_index`: 顶层类定义名 -> 该定义的位置;
         //   - `enum_variant_index`: 枚举常量名 -> 定义它的那条 decl 的位置 (顶层 Enum,
         //     或含类内 Enum 的类定义 —— 拉前整个类即可一并登记其 nested enum 常量)。
+        //   - `typedef_decl_index`: 顶层/命名空间 typedef 名 -> 定义它的那条 decl 的位置。
+        //     函数指针 typedef 被 D99 护栏排除在 register_aliases_deep 之外, 只能靠
+        //     第二遍 build_decl 登记; 惰性递归链里遇到 `unknown class type: X` 时据此拉前。
         let mut nested_to_class: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut class_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut enum_variant_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut typedef_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (i, d) in decls.iter().enumerate() {
             match d {
+                CppDecl::Typedef { name, .. } => {
+                    typedef_decl_index.entry(name.as_str()).or_insert(i);
+                }
                 CppDecl::Class(c) => {
                     class_decl_index.entry(c.name.as_str()).or_insert(i);
                     for m in &c.members {
@@ -29583,8 +29657,14 @@ impl Sema {
                 // 即连带完成其成员类, 与顶层类拉前同构 (命名空间由 processed 守卫防重复构建)。
                 CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
                     for m in body {
-                        if let CppDecl::Class(mc) = m {
-                            class_decl_index.entry(mc.name.as_str()).or_insert(i);
+                        match m {
+                            CppDecl::Class(mc) => {
+                                class_decl_index.entry(mc.name.as_str()).or_insert(i);
+                            }
+                            CppDecl::Typedef { name, .. } => {
+                                typedef_decl_index.entry(name.as_str()).or_insert(i);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -29625,6 +29705,7 @@ impl Sema {
                 &nested_to_class,
                 &class_decl_index,
                 &enum_variant_index,
+                &typedef_decl_index,
                 &mut processed,
                 0,
                 false,
