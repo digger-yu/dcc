@@ -14986,10 +14986,32 @@ fn resolve_global_fn<'a>(symbols: &'a [CxxSymbol], name: &str) -> Option<&'a Cxx
         .iter()
         .filter(|s| matches!(s.kind, CxxSymbolKind::Function) && s.name == name);
     let first = cands.next()?;
-    if cands.any(|s| symbol_link_name(symbols, s) != symbol_link_name(symbols, first)) {
-        return None;
+    let rest: Vec<_> = cands.collect();
+    // D1069/L21: 旧判据「链接名不同就歧义」把 glibc 的 `free`/`std_free`
+    // 误判成重载 —— `<stdlib.h>` 在 C++ 下同时登记 `::free` 与 `std::free`
+    // 两个符号, 类型完全相同 (都是 `void(void*)`), 是**同一个 C 函数**的两个
+    // 链接名, 不是重载。真歧义只能是「类型不同」的重载集。这里只在所有候选
+    // 类型完全一致时才把它们视作别名: 优先取链接名 == 源名的那个 (取 ::free
+    // 而非 std::free, 与 C 侧符号一致), 其余情况逐字沿用旧判据。
+    if rest.iter().any(|s| s.ty != first.ty) {
+        // 真重载: 只有链接名全同才不歧义(旧口径)。
+        if rest
+            .iter()
+            .any(|s| symbol_link_name(symbols, s) != symbol_link_name(symbols, first))
+        {
+            return None;
+        }
+        return Some(first);
     }
-    Some(first)
+    // 到这里所有候选类型相同 —— 别名集。优先链接名恰为 `name` 的源名符号。
+    let mut best = first;
+    for s in std::iter::once(first).chain(rest.iter().copied()) {
+        if symbol_link_name(symbols, s) == name {
+            best = s;
+            break;
+        }
+    }
+    Some(best)
 }
 
 /// 聚合类型（`ty` 是数组/结构体/联合体）的第 `i` 个位置元素类型。

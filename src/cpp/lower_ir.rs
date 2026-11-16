@@ -2356,6 +2356,31 @@ fn whole_assign_result_is_object_addr(lhs_kind: &HirExprKind, lhs_ty: &CxxType) 
         )
 }
 
+/// D1069/L20: 「一次返回**聚合引用**的调用」作赋值左端
+/// (`get_mode() = mode_value`, GCC `pretty-print.cc` 的 `pp_wrapping_mode (...) =
+/// old_wrapping_mode`)。`ref_lvalue_designated_addr` 对**标量**引用给 `Some`(走
+/// `lower_ref_lvalue_store`)，但对聚合所指按 D125 故意给 `None`(非 Local 形态的写臂
+/// 未坐实)；而 `whole_assign_result_is_object_addr` 只认 `Class` 非引用 + 四种内存
+/// 形态, 不含 `Call`。于是这一形从两道判据之间漏下去, 落到 `assignment to lvalue
+/// kind: "Call"` 硬错。
+///
+/// 这枚谓词只认「Call + 引用到聚合类」这一种精确形态, 交回所指类 id; 写臂复用
+/// `lower_aggregate_ref_whole_store` —— D125/D386/D580 已坐实的「引用整体赋值按所指
+/// 宽度整体 Store」, 地址由 `lower_expr` 对返回引用的调用给出(所指对象地址, :1907)。
+/// 标量引用、按值返回的调用、非引用左端一律不认, 保持各自既有路径逐字不变。
+fn aggregate_ref_call_assign_referent(
+    lhs_kind: &HirExprKind,
+    lhs_ty: &CxxType,
+) -> Option<ClassId> {
+    if !matches!(lhs_kind, HirExprKind::Call { .. }) {
+        return None;
+    }
+    match aggregate_ref_referent(lhs_ty)? {
+        CxxType::Class(cid) => Some(cid),
+        _ => None,
+    }
+}
+
 /// `D524` + `D525` 的**形状表**: 哪些节点形状的「结果」可以是**那一格本身**。
 ///
 /// `D524` [expr.pre.incdec]/1: 前缀自增/自减的结果是操作数那枚对象 (一枚 lvalue);
@@ -4952,6 +4977,19 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 差别只在地址来自调用结果而不是引用变量的栈槽。
         if let Some(referent) = ref_lvalue_designated_addr(&lhs_expr) {
             return self.lower_ref_lvalue_store(lhs_id, &referent, rhs);
+        }
+
+        // D1069/L20: 返回**聚合**引用的调用作左端 (`get_mode() = v`)。标量引用已被上面
+        // 那支接走; 这里只接「Call + 引用到聚合类」这一精确形态, 写臂复用 D125/D386/D580
+        // 已坐实的引用整体赋值(按所指宽度整体 Store), 地址由 `lower_expr` 对该调用给出。
+        if let Some(cid) = aggregate_ref_call_assign_referent(&lhs_expr.kind, &lhs_expr.ty) {
+            // 地址走 `lower_object_lvalue_addr` 而不是在 `lower_assign` 里直接
+            // `lower_expr(lhs_id)`: 前者对「引用到聚合类的 Call」的兜底臂已经坐实
+            // 返回所指对象地址 (:7531), 且不在本函数体内重降左侧 —— 守住 D508 的
+            // 「store 臂结果就是写进去那一枚、不靠二次求值冒充」形状不变量。
+            let addr = self.lower_object_lvalue_addr(lhs_id)?;
+            let is_volatile = lhs_expr.ty.is_volatile();
+            return self.lower_aggregate_ref_whole_store(cid, addr, rhs, is_volatile);
         }
 
         // D511 [expr.ass]/1: 左侧是一枚类别名**对象** (字段 / 元素 / 解引用) 时, 赋值的结果
