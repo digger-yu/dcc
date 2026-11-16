@@ -9529,8 +9529,8 @@ impl<'a> CppParser<'a> {
     /// 用于判别一条成员声明是不是嵌套聚合体定义 —— 否则 `alignas` 挡在 tag 关键字与 tag 名
     /// 之间会让 `defines` 前瞻失败, 整条降级 Opaque (实测 `gcc/vec.h` 让 `gcc`/`opts` 等 TU
     /// 在嵌套 `struct alignas (T) U {...}` 处卡死)。
-    fn aggr_definition_follows(&self) -> bool {
-        let mut k = 1;
+    /// 跳过聚合头里的 `alignas(...)` 序列, 返回 tag 所在的 token 下标。
+    fn skip_aggr_head_alignas(&self, mut k: usize) -> usize {
         while matches!(self.peek_token_at(k), Some(CppTok::Kw(CppKw::Alignas, _))) {
             k += 1; // `alignas`
             if matches!(
@@ -9549,6 +9549,11 @@ impl<'a> CppParser<'a> {
                 k += 1; // `)`
             }
         }
+        k
+    }
+
+    fn aggr_definition_follows(&self) -> bool {
+        let k = self.skip_aggr_head_alignas(1);
         match self.peek_token_at(k) {
             Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
             Some(CppTok::C(Tok { kind: TokKind::Ident, .. })) => matches!(
@@ -9557,6 +9562,42 @@ impl<'a> CppParser<'a> {
             ),
             _ => false,
         }
+    }
+
+    /// `class Tag : base-list { ... };` —— [class.name]/1 的 `:` 引入基类表,
+    /// 不是位域冒号。类体内这一形此前被 `parse_member_var` 当匿名位域吞掉
+    /// (实测 GCC `diagnostic-metadata.h` 的 `class precanned_rule : public rule`
+    /// ⇒ `invalid use of incomplete type 'precanned_rule' (字段 '__bf_pad_N')`)。
+    /// 只读前瞻到基类表后那枚配平的 `{`: 认出才整条交回 `parse_class_decl`,
+    /// 合法位域 (`int :3;`)、`class C m : 3;`、指针/变量声明的 token 流都不命中。
+    fn class_base_clause_definition_follows(&self) -> bool {
+        let mut k = self.skip_aggr_head_alignas(1);
+        // 匿名 class 不可能带基类; tag 必须是标识符。
+        if !matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::Ident, .. }))
+        ) {
+            return false;
+        }
+        k += 1;
+        if !matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::Colon, .. }))
+        ) {
+            return false;
+        }
+        k += 1;
+        // 扫描基类表直到 `{` (定义) 或 `;` (纯声明) 或有界上界 (防御)。
+        let stop = k + 128;
+        while k < stop {
+            match self.peek_token_at(k) {
+                Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => return true,
+                Some(CppTok::C(Tok { kind: TokKind::Semi, .. })) => return false,
+                None => return false,
+                _ => k += 1,
+            }
+        }
+        false
     }
 
     fn parse_aggr_decl(&mut self, is_union: bool) -> Result<CppDecl, CppParseError> {
@@ -10209,7 +10250,8 @@ impl<'a> CppParser<'a> {
                 }))
             )
         {
-            let defines = self.aggr_definition_follows();
+            let defines = self.aggr_definition_follows()
+                || (at_class_kw && self.class_base_clause_definition_follows());
             if defines {
                 // `class Tag { ... };` 嵌套定义走 parse_class_decl (默认私有访问);
                 // `struct/union Tag { ... };` 走 parse_aggr_decl。
