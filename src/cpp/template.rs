@@ -3307,8 +3307,13 @@ impl TemplateRegistry {
                 if type_mentions_name(target, &[name.clone()]) {
                     continue;
                 }
+                // D(opts-diagnostic): target 是复合类型 (函数指针) 时, 内层可能裸引用
+                // 本类另一成员 typedef (`typedef void (*delete_value_fn)(value_type)`)。
+                // 若原样交出, `delete_value` 成员被 substitute_decl 换成 `void(*)(Class("value_type"))`,
+                // 裸 value_type 落到 sema 扁平全局表被同名 `const char*` 劫持。
+                // 沿本类 typedef 链折到底 (只认本类成员名 + 环预算), 复合目标各子节点递归。
                 names.push(name.clone());
-                targets.push(target.clone());
+                targets.push(self.follow_class_alias_chain(&c, target.clone()));
             }
         }
         (names, targets)
@@ -5264,18 +5269,82 @@ impl TemplateRegistry {
     /// 只要目标仍是本类某个成员 typedef 的名字, 就继续沿类体折 (自带环预算)。
     fn follow_class_alias_chain(&self, class: &ClassDecl, target: MangleType) -> MangleType {
         const MAX_ALIAS_HOPS: usize = 16;
-        let mut cur = target;
-        for _ in 0..MAX_ALIAS_HOPS {
-            let MangleType::Class(n) = &cur else { break };
-            let Some(next) = class.members.iter().find_map(|m| match m {
-                CppDecl::Typedef { name: tn, target, .. } if tn == n => Some(target.clone()),
-                _ => None,
-            }) else {
-                break;
-            };
-            cur = next;
+        self.follow_class_alias_chain_depth(class, target, 0, MAX_ALIAS_HOPS)
+    }
+
+    /// [`Self::follow_class_alias_chain`] 的递归体: 裸 `Class` 目标沿类体别名链折,
+    /// 复合目标 (指针 / 引用 / 数组 / 函数 / 限定 / 模板实参) 下钻各子节点。
+    ///
+    /// D(opts-diagnostic): 旧实现只折裸 `Class`, 复合目标里的成员 typedef 裸名残留,
+    /// 落到扁平全局符号表被同名 typedef 劫持。实测 GCC `typed_splay_tree` 的
+    /// `typedef void (*delete_value_fn)(value_type)` 里 `value_type` 没折到
+    /// `edited_file*`, 反被全局 `const char*` 别名劫持 ⇒
+    /// `invalid conversion from 'edited_file*' to 'char*' in call argument`。
+    /// 折叠只用 `class.members` 里确有的 typedef 名 (与裸链同一判据), 不查全局表,
+    /// 深度预算兜自指别名。
+    fn follow_class_alias_chain_depth(
+        &self,
+        class: &ClassDecl,
+        target: MangleType,
+        depth: usize,
+        max: usize,
+    ) -> MangleType {
+        if depth >= max {
+            return target;
         }
-        cur
+        match target {
+            MangleType::Class(n) => {
+                let Some(next) = class.members.iter().find_map(|m| match m {
+                    CppDecl::Typedef { name: tn, target, .. } if tn == &n => Some(target.clone()),
+                    _ => None,
+                }) else {
+                    return MangleType::Class(n);
+                };
+                self.follow_class_alias_chain_depth(class, next, depth + 1, max)
+            },
+            MangleType::Pointer { to_cv, to } => MangleType::Pointer {
+                to_cv,
+                to: Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+            },
+            MangleType::Reference { to_cv, to } => MangleType::Reference {
+                to_cv,
+                to: Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+            },
+            MangleType::RvalueReference { to_cv, to } => MangleType::RvalueReference {
+                to_cv,
+                to: Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+            },
+            MangleType::Qualified { cv, to } => MangleType::Qualified {
+                cv,
+                to: Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+            },
+            MangleType::Complex(to) => MangleType::Complex(Box::new(
+                self.follow_class_alias_chain_depth(class, *to, depth + 1, max),
+            )),
+            MangleType::Array(to, n) => MangleType::Array(
+                Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+                n,
+            ),
+            MangleType::ArrayDyn(to, b) => MangleType::ArrayDyn(
+                Box::new(self.follow_class_alias_chain_depth(class, *to, depth + 1, max)),
+                b,
+            ),
+            MangleType::Function { ret, params } => MangleType::Function {
+                ret: Box::new(self.follow_class_alias_chain_depth(class, *ret, depth + 1, max)),
+                params: params
+                    .into_iter()
+                    .map(|p| self.follow_class_alias_chain_depth(class, p, depth + 1, max))
+                    .collect(),
+            },
+            MangleType::Template { name, args } => MangleType::Template {
+                name,
+                args: args
+                    .into_iter()
+                    .map(|a| self.follow_class_alias_chain_depth(class, a, depth + 1, max))
+                    .collect(),
+            },
+            other => other,
+        }
     }
 
     /// D212: 类体里名为 `name` 的**嵌套类** (`args` 空) 或**成员类模板** (`args` 非空,
