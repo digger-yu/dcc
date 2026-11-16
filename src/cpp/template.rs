@@ -7355,6 +7355,15 @@ impl TemplateRegistry {
                 } else {
                     n.as_str()
                 };
+                // D(opts-diagnostic): elaborated-type-specifier 的 tag 关键字 (`class `
+                // / `struct ` / `enum ` / `union `) 只是语法修饰, 不进类型身份。
+                // parser 把 `coord<class canvas>` 的实参原样存成 `Class("class canvas")`,
+                // 不剥的话实例名被铸成 `__dcc_template_text_art_size_class canvas`
+                // (含 C 标识符非法的空格), `get_size` 按值返回它 ⇒
+                // `cannot convert '...size_class canvas' to 'unsigned long'`。
+                // 复用 sema 的唯一真源 elaborated_tag_name, 只剥这四种前缀,
+                // 不泛化去空白 (D208 那层仍管空白归一)。
+                let n: &str = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
                 // D235 [difflib]/1 + [temp.arg.type]: 限定名指向**成员 typedef** 时,
                 // 它指的就是那个目标类型 —— `va_heap::default_layout` 与 `vl_ptr`
                 // 是同一个类型, 不是两个。别名不参与身份判定的后果不是报错而是

@@ -11846,6 +11846,41 @@ fn q_name(name: &mut String, writer: Option<&str>, reg: &TemplateRegistry, in_wr
     }
 }
 
+/// D(opts-diagnostic) 补: 类体内书写的**成员 typedef 裸名**补成书写点限定名。
+///
+/// `canvas` 类体里 `array2<cell_t, size_t, coord_t> m_cells` 的 `cell_t` 是
+/// `canvas::cell_t` (`typedef styled_unichar cell_t`) 的裸写。收集前不补限定名,
+/// 裸 cell_t 会一路进 `array2<cell_t,…>` / `std::vector<cell_t>` 的 key, 铸出
+/// 根本不存在的 `__dcc_template_std_vector_cell_t` (`unknown class type: cell_t`)。
+///
+/// 只在 `writer.path::name` **精确命中** `member_typedefs` 时改写 —— 属主来自书写点
+/// 词法路径 (D613 的 `QScope.path` 单一真源), 不是按裸名全表猜 (D612/D613 红线);
+/// 已带 `::`/`<`/空格的拼写、形参名 (依赖名)、自指别名一律原样。改写后的限定名由
+/// `fold_arg` 既有的 `member_typedefs` 折叠真源折到最终目标, 与源码直接写展开名的
+/// 实例铸出同一 key, 不新造第四张表。
+fn qualify_member_typedef_leaf(name: &mut String, writer: &QScope, reg: &TemplateRegistry) {
+    let Some(path) = writer.path.as_deref() else { return; };
+    if name.is_empty()
+        || name.contains("::")
+        || name.contains('<')
+        || name.contains(' ')
+        || reg.formal_param_names.contains(name.as_str())
+    {
+        return;
+    }
+    let qualified = if path.is_empty() {
+        name.clone()
+    } else {
+        format!("{path}::{name}")
+    };
+    let Some(target) = reg.member_typedefs.get(qualified.as_str()) else { return; };
+    // 自指 / 无信息改写不做 (`typedef X X;` 折过去只是换一种依赖写法)。
+    if matches!(target, MangleType::Class(t) if t == name) {
+        return;
+    }
+    *name = qualified;
+}
+
 /// 一枚**非类型实参**按书写点补全相对限定符, 然后继续下钻它内层的 template-id。
 fn q_arg(ty: &mut MangleType, writer: &QScope, reg: &TemplateRegistry) {
     let folded = match (&*ty, &writer.path) {
@@ -11857,6 +11892,12 @@ fn q_arg(ty: &mut MangleType, writer: &QScope, reg: &TemplateRegistry) {
         // 那一段 (拼写补全盖不住「模板属主与书写点不是同一层」那一形)。
         *ty = MangleType::NonType(v);
         return;
+    }
+    // 模板实参位上的**成员 typedef 裸名** (如 `array2<cell_t,…>`): 只在此精确作用域
+    // 命中时补成限定名。不放进 q_type 全局 —— 那里会把实例体内部的裸名也改写,
+    // 改变 vec<urlifier_stack_node> 那类实例的 key, 断掉第 1 层已修好的 typedef 拉前链。
+    if let MangleType::Class(n) = ty {
+        qualify_member_typedef_leaf(n, writer, reg);
     }
     q_type(ty, writer, reg);
 }
