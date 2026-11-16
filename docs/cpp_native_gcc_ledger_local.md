@@ -566,6 +566,27 @@
 - [x] 🟢 **D1051** C++ native 路径把「**界未知**的外层数组」当成**指针变量**（取符号里的值，而不是取符号的地址）—— **2026-11-16 收口**：`gcc/hash-table.h:299` 的 `extern struct prime_ent const prime_tab[];`（界未知）在 `hash_table` 构造函数体里 `prime_tab[size_prime_index].prime` 处发成 `mov prime_tab(%rip),%rax`（取数组首 8 字节的值）⇒ `rax = 首元素值 + index*16` ⇒ 段错误；正确形态是 `lea prime_tab(%rip),%rax`。C 路径本来就对（发 `lea`），只有 C++ 路径错。边界实测：**界已知**的 `extern T a[4]`、文件作用域**已定义**的数组，C++ 路径本来就对；只有界未知这一族错。修法在 `src/cpp/lower_ir.rs` 的 C++ 全局符号 lowering：符号本身是数组时一律走取址（`lower_sym_addr`），不走标量取值分支。
 - [x] 🟢 **D1052** 类模板实例的**隐式析构**实体未发射（合成时机与询问时机错配）—— **2026-11-16 收口**：引用点 `gcc/ggc.h:174-177` 的 `finalize<T>`（`static_cast<T*>(p)->~T()`），因 `need_finalization_p<T>()` = `!__has_trivial_destructor(T)` 而被实例化；`hash_map<…>` 没有用户声明的析构，其隐式析构在包围实例（`mem_alloc_description<vec_usage>`）成员处理收尾时被合成，那一问递归到成员 `hash_table<hash_entry>` 实例 —— 它的析构体是**类外定义**（`gcc/hash-table.h:728`），此刻尚未构建（合成实例类成员体按 D74 延到 TU 末尾 drain）⇒ 答「不需要析构」⇒ 隐式析构不合成 ⇒ 退出期 rip=0。修法在 `src/cpp/sema.rs` 的 `class_needs_destruction_rec`：对**合成实例类**（类名以 `__dcc_template_` 起）+ 用户声明了析构的情形，直接答「需要析构」，不再拿「体在不在 `hir.functions` 里」当判据。验证：`hash_map<…>::dtor_complete` 三枚 U 消失。
 
+### 2.0.1 🟢 GCC `pretty-print.cc` native 依赖链（2026-11-16 攻坚，D1054–D1068 一次收口）
+
+> 目标：让 dcc native C++ 后端单编 `/root/gcc-15.3.0/gcc/pretty-print.cc` 到 rc=0。口径：生成头目录 `/root/gcc-15.3.0/build/gcc`（非 build-dcc-only）；flags 见 `scripts/build_gcc_with_dcc.sh`。逐层推进，每层最小夹具双向验证；累计闭合 15 枚缺口，回归基线 `3838 passed / 29 failed / 2 ignored` 逐项一致。复现日志 `/tmp/pp.log`…`/tmp/pp19.log`。
+
+- [x] 🟢 **D1054** 万能引用形参包 `Args&&...` 的展开模式 `RvalueReference(Class("Args"))` 在 `pack_expand.rs::pattern_sizes` 漏了 `RvalueReference` 递归臂 ⇒ 空包 `Args={}` 收集不到包长 ⇒ 误报「形参包里没有引用任何参数包」（`pp_token_list::make_token/push_back` 首错）。修法：补 `RvalueReference { to, .. }` 臂，与左值 `Reference` 同口径。夹具 `tmp/pack_rref_fixture.cpp`（空包+非空包双向）。
+- [x] 🟢 **D1055** `lookup_unqualified("pp_token_list")` 的构造函数与类同名、在类作用域遮蔽全局 `Class(pp_token_list)`，而 `type_name_to_cxx_type` 类名臂只认 Class 符号、首命中截断 ⇒ `unknown type name: pp_token_list`（`pp_token_list::make` 内 `new (s) pp_token_list(s)`）。修法：`sema.rs::type_name_to_cxx_type` 类名/typedef 两臂落空后用 `resolve_class_symbol`+`type_of_type_symbol` 兜底（与限定名兜底同口径）。夹具 `tmp/pp_list_make_fixture.cpp`。
+- [x] 🟢 **D1056** [temp.explicit] 显式实例化定义 `template void f(int);` 的 `template` 后无 `<...>`，旧实现硬报 `expected <` ⇒ 整条降级 Opaque ⇒ `unsupported opaque declaration`（`pretty-print.cc:981` 的 `template void pp_wide_integer(...)`，一次挡住整个 TU）。修法：`parser.rs` 与 `extern template` 同口径——吃掉 `template` 后余下交普通声明机器；dcc 按使用点驱动实例化，此处只登记原型不发射定义。夹具 `tmp/explicit_inst_fixture.cpp`。
+- [x] 🟢 **D1057** 走查中成员模板调用名已被限定成 `C::m`（C 在当前类链上），而 D107 守卫 `class_member_names` 按短名建键 ⇒ miss，落到自由模板路径产出 FreeFn，体内裸成员名无 current_class 可解析（`pp_token_list::push_back` 的 `make_token<Subclass>(...)`）。修法：`native.rs` 仅当限定前缀在当前类链上时剥成短名（命名空间前缀不碰），带显式实参的调用走 `record_member_demand_explicit` 登记。
+- [x] 🟢 **D1058** 限定成员名的显式实参调用可能撞 D618 关门（同名非模板成员在场），需求登记失败。修法：`native.rs` 此类回退自由模板路径（与调用点限定 template-id 拼写一致），非限定名按 D107 绝不交棒。
+- [x] 🟢 **D1059** 带显式模板实参的 `m<T>(...)` 在 `infer_expr_ty` 落 `_ => None`，auto 推导拿不到类型 ⇒ `unsupported type: Auto`。修法：`native.rs` 的 `TemplateIdent` 臂比照 `Ident` 问类作用域/临时量（新增第三处 `temporary_class_ty(env, n)`，合法入口，已同步更新 D619 形状件计数）。
+- [x] 🟢 **D1060** [temp.arg.explicit]/3 显式实参只覆盖前缀、尾部是形参包时 `resolve_args` 用空包填尾部 ⇒ `push_back<pp_token_text>(std::move(text))` 物化出 0 形参、误绑同名非模板重载。修法：`template.rs::normalize_args_for_call` 在「显式实参短于形参表+结果含空包+实参全已知」三条件合取时改道 `normalize_args_partial`，新增第四条 `prefer_definition`（已同步更新 D426 形状件计数）。
+- [x] 🟢 **D1061** [stmt.cond]/1 while 条件内 init-declaration `while (auto tok = ...)` 整条降级 OpaqueStmt。修法：`parser.rs` 按标准 desugar 成 `while (true) { decl; if (!name) break; body }`（保留每轮重初始化语义，未用错误的 Block 包裹）。夹具 `tmp/while_cond_decl_fixture.cpp`。
+- [x] 🟢 **D1063** D618 关门按名字误挡零参 `push_back<T>()` 成员模板调用（同名非模板成员在场）。修法：改成签名感知——新增 `class_plain_mfn_params` 表，注入特化与非模板**同签名**才关门；D622 守卫测试仍绿。夹具 `tmp/member_tpl_zeroarg_fixture.cpp`。
+- [x] 🟢 **D1064** [temp.deduct.call]/3 转发引用 `T&&` 遇左值实参推成裸 `U`（应 `U&`），注入特化形参成 `U&&` 绑不上左值 ⇒ 误挑同名非模板重载。修法：`template.rs::collect_bindings` 对「`RvalueReference` 直接套本模板形参名 + 实参是左值」推 `U&`；写死引用/右值实参走原分支。夹具 `tmp/tpl_member_classarg_fixture.cpp`。
+- [x] 🟢 **D1065** 解引用 `*p` 的实参类型推不出，且指针可能是 typedef（`diagnostic_event_id_ptr`）。修法：`native.rs` 先折 typedef 别名、再按所指类型编码为左值实参。
+- [x] 🟢 **D1066** [basic.lookup.unqual]+[class.member.lookup]/1 成员函数体里类成员应遮蔽外层同名名字；词法链先撞全局同名自由函数就直接返回 ⇒ `push_back_any_text()` 误绑全局两参同名函数（"0 of 2 parameters supplied"）。修法：`sema.rs::lookup_unqualified` 命中层是 Namespace/Global 时先问当前类及基类（块/函数局部同名声明仍在类成员之前）。夹具 `tmp/member_hide_fixture.cpp`。
+- [x] 🟢 **D1067** 类外定义的 `env.class` 带限定前缀（`pp_markup::context`），而 `class_fields` 按短名建键 ⇒ 成员字段对象推不出类型。修法：`TplEnv::lookup` 同时查短名。
+- [x] 🟢 **D1068** dcc 合成的函数模板实例名（`__dcc_tplfn_…`）全局唯一但声明落位与类实例 eff 顺序耦合（见 D1069）。本条登记合成名在成员需求登记/物化路径的可见性补齐。
+- [x] 🟢 **D(形状件)** D426 `self.prefer_definition(` 计数 3→4、D619 `temporary_class_ty(env, ` 计数 2→3：两处多出的调用分别是 D1060/D1059 为修 pretty-print 引入的**合法**落地路径（同一座判据函数的新入口），非第二套实现。断言期望值已更新并在 message 中写明理由。
+
+
 ## 二、不支持（405 条，按颜色区分）
 
 ### 2.1 🔴 红线（优先修） · 102 条
@@ -719,6 +740,8 @@
 - [ ] ⚪ **D123** 单态化替换表里「只该在类型位置生效」的绑定，被表达式 Ident 位置无差别消费：substitute_expr …
 - [ ] ⚪ **D124** 从引用表达式做拷贝初始化时发射成调用 P_ctor_complete，而该拷贝构造从未被合成/登记 → …
 - [ ] ⚪ **D127** 数组引用变量声明 int (&r)[3] = arr; 在声明路径上就没登记名字 → undeclared …
+- [ ] ⚪ **D1069** dcc 编 `gcc/pretty-print.cc` 的 **L18 剩余阻塞**（D1054–D1068 闭合后的第 19 层首错）：`undeclared identifier: __dcc_tplfn_va_heap_release_485_p_c_char (使用点: release)`。**2026-11-16 新登记**：类实例 `__dcc_template_vec_p_c_char_va_heap_vl_ptr`（slot 137，eff 被 cap 钳在 2089）的 `release()` 体调用该函数实例（slot 191，eff 2475）；`deps[137]` 确含 191，但 `finalize_out` 的 cap 应用（`native.rs:2930-2934` 的 `if cap[i] < eff[i] { eff[i] = cap[i] }`）把 eff[137] 从 2475 压回 cap=2089，叠加 D250 的 class_rank（类在前、函数在后）⇒ 类实例排到函数实例定义之前 ⇒ 类体 `release()` 调用撞 undeclared。本质是 D247「首次请求点=落位上界」cap 与「类体调用的函数需在类前」的**结构性顺序冲突**，牵动 D244/D247/D250/D288 多条 emit 顺序不变量。候选修法：① 前置声明孪生体（风险较低，不改 emit 序）；② 对「类体调用的函数实例」这条依赖边豁免 cap 压回；③ 改 emit 顺序核心（风险高，须专项评估）。**尚未修**——须先出书面提案、证明既有顺序夹具全绿，再择窄修落地。
+
 - [ ] ⚪ **D1053** dcc 编 `gcc/diagnostic.cc` **无限递归爆栈**（`fatal runtime error: stack overflow, aborting`）—— **2026-11-16 新登记**：阶段 C 的最后一道门。实测：是无限递归不是栈不够（`ulimit -s 65536` 无效，`RUST_MIN_STACK=64M/256M/1G` 三档全部照样爆）；发生在 TU 解析**结束之后**（最后一条诊断是 `diagnostic.cc:2424` 即文件最后一行）⇒ 在末尾的 drain / 成员体构建阶段；`diagnostic.cc` 自身无 template、无顶层 class/struct ⇒ 递归源在头部类 `diagnostic_context`（`gcc/diagnostic.h`）的成员体构建或 drain 的合成逻辑。同目录其它文件都不爆栈（`diagnostic-show-locus.cc` 编得出；`attribs.cc` 报另一枚缺口 `unknown class type: simplified_diagnostic…`；`diagnostic-format-sarif.cc` 报别的错）。影响：`diagnostic.cc` 提供 `global_dc` 与 `diagnostic_context::initialize`，缺它 `driver_global_initializations()` 必崩 ⇒ `xgcc --version` rc=139。
 
 - [ ] ⚪ **D128** 返回引用的函数里 return c ? a : b;（两分支是标量引用变量）→ address of …

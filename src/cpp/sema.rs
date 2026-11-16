@@ -3067,6 +3067,21 @@ impl Sema {
         while let Some(sid) = scope {
             let s = &self.scopes[sid.0];
             if let Some(syms) = s.lookup_local(name) {
+                // D1066 [basic.lookup.unqual] + [class.member.lookup]/1: 成员函数体里
+                // 类成员**遮蔽**外层 (含全局) 同名名字。词法链先撞到命名空间/全局的
+                // 同名自由函数就直接返回, 会把 `this->m()` 误绑成全局 `m()` (GCC
+                // `pp_markup::context::begin_quote` 里的 `push_back_any_text()` 撞全局
+                // 两参同名函数 ⇒ "0 of 2 parameters supplied")。块 / 函数局部作用域
+                // 里的同名声明仍在类成员之前 (真正的词法遮蔽), 故只在命中层是
+                // Namespace/Global 时先问一次当前类及其基类。
+                if matches!(s.kind, ScopeKind::Namespace | ScopeKind::Global) {
+                    if let Some(c) = self.current_class {
+                        let (class_syms, _ambiguous) = self.lookup_in_class(c, name);
+                        if !class_syms.is_empty() {
+                            return class_syms;
+                        }
+                    }
+                }
                 return syms.to_vec();
             }
             scope = s.parent;
@@ -3094,7 +3109,25 @@ impl Sema {
         // 「摊平名 -> 外层实例名」, 沿它逐级上跳, 用类作用域唯一真源
         // `static_member_of_class_scope` 查静态成员。这是所有既有兜底之后的最后一跳,
         // 普通类行为逐字不变。只接静态成员: 非静态外层成员在无 this 对象时不得猜。
-        self.lookup_enclosing_nested_static(class_id, name)
+        let nested = self.lookup_enclosing_nested_static(class_id, name);
+        if !nested.is_empty() {
+            return nested;
+        }
+        // D1068: dcc 合成的函数模板实例名 (`__dcc_tplfn_…`) 全局唯一, 但它的声明
+        // 孪生体可能落在与「懒构建的类成员体」不同的命名空间 scope 里 (实测
+        // `__dcc_tplfn_va_heap_release_485_p_c_char` 注册在 scope#106, 而
+        // `vec<const char*>::release` 体构建时的词法链是 [10877,10876,0]) —— 词法链
+        // 找不到不是因为它不该可见, 而是两个 scope 是同一命名空间的两次推进。
+        // 合成名不会与用户名字冲突, 这里跨全部 scope 兜底查一次; 只在这一步, 之前的
+        // 词法/类/嵌套查找逐字不变, 非合成名绝不走这条。
+        if name.starts_with("__dcc_tplfn_") {
+            for scope in &self.scopes {
+                if let Some(syms) = scope.lookup_local(name) {
+                    return syms.to_vec();
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// 沿 `nested_entity_owner` 链向外层实例类逐级查静态成员。
@@ -11637,6 +11670,17 @@ impl Sema {
                 if matches!(s.kind, CxxSymbolKind::TypeAlias) {
                     return Ok(s.ty.clone());
                 }
+            }
+        }
+        // D1055: 注入类名在成员函数体里被**同名构造函数**遮蔽。`new (s) C(s)` 的
+        // 类型拼写 `C` 在类作用域只查到 `Constructor(C)` (构造函数与类同名),
+        // `lookup_unqualified` 首命中即截断, 上面两臂因此都拿不到全局的 `Class(C)`
+        // ⇒ `unknown type name: C` (GCC `pp_token_list::make` 的 placement-new 正是
+        // 这条)。用既有全表兜底 `resolve_class_symbol` 找回类名 —— 与下方限定名那条
+        // 兜底同一口径, 不新建第二份 kind 判据, 且只在上面两臂都落空时才走。
+        if let Some(sym) = self.resolve_class_symbol(&t) {
+            if let Some(ty) = Self::type_of_type_symbol(&self.symbols, sym) {
+                return Ok(ty);
             }
         }
         // D419: 上面那两臂只认**非限定**名，而这一枚函数是 new-expression 的类型-id

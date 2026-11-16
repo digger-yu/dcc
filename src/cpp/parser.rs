@@ -7049,7 +7049,16 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         ) {
-            return Err(CppParseError::Unexpected("<", format!("{:?}", self.peek), self.span()));
+            // D1056 [temp.explicit]: 显式实例化定义 `template void f(int);` 的
+            // `template` 后**没有** `<...>` 形参表 —— 紧跟的是 decl-specifier
+            // (返回类型)。旧实现在这里硬报 `expected <` → 整条降级 Opaque →
+            // sema `unsupported opaque declaration` (GCC pretty-print.cc:981
+            // 的 `template void pp_wide_integer(...)` 正是这条, 一次挡住整个 TU)。
+            // 与 `extern template` (`parse_extern_template_decl`) 同一口径: 吃掉
+            // `template` 后把余下声明交普通声明机器。dcc 的实例化是按使用点驱动的,
+            // 这里产出的只是原型 (无体, 不发射定义), 真正的实例由调用点按需生成,
+            // 所以显式实例化在本前端等价于「登记这条声明」, 不会重定义。
+            return Ok(vec![self.parse_decl()?]);
         }
 
         let _saved_lex = self.lex.clone();
@@ -20427,12 +20436,19 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected("(", format!("{:?}", self.peek), self.span()));
         }
         self.bump();
-        // D38 注释: while 条件内 init-declaration 未支持 —— desugar 到
-        // `Block{decl; While}` 会让所声明变量只初始化一次, 而 [stmt.whole]/1
-        // 要求每次迭代重新初始化, 该 desugar 语义错误 (如 `while (int z = n)
-        // { n = 0; }` 会因 z 不随 n 更新而无限循环)。当前 L0 (libcpp top-1)
-        // 只需 `if` 条件声明, 故 while 仍走普通表达式条件, 不冒险落地。
-        let cond = self.parse_expr()?;
+        // D1061 [stmt.cond]/1: while 条件内 init-declaration (`while (T name = init)`)。
+        // if 那条路 (parse_if_stmt) 折成 `Block{decl; if}`，但 while 每轮都要重新求值
+        // 条件，那样会把 init 提到循环外只做一次 ([stmt.whole]/1)，语义错 (D38 注释的
+        // `while (int z = n) { n = 0; }` 会无限循环)。按标准 desugar 成
+        // `while (true) { decl; if (!name) break; body }`: 声明落进循环体，每轮重新
+        // 初始化、重新判真。GCC `pp_token_list::push_back_list` 的
+        // `while (auto tok = list.pop_front())` 正是这一形 (第 13 层首错 OpaqueStmt)。
+        // 非声明条件逐字走原路径，行为不变。
+        let cond_decl = self.try_parse_condition_decl()?;
+        let cond = match &cond_decl {
+            Some(_) => CppExpr::Cast(MangleType::Bool, Box::new(CppExpr::IntLit(1))),
+            None => self.parse_expr()?,
+        };
         if !matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -20444,9 +20460,30 @@ impl<'a> CppParser<'a> {
         }
         self.bump();
         let body = self.parse_body_or_stmt()?;
-        Ok(CppStmt::While {
-            cond,
-            body: Box::new(body),
+        Ok(match cond_decl {
+            Some((decl, name)) => {
+                let break_when_false = CppStmt::If {
+                    cond: CppExpr::UnaryOp(UnaryOpKind::LNot, Box::new(name)),
+                    then: Box::new(CppBody {
+                        stmts: vec![CppStmt::Break],
+                        is_decl: false,
+                    }),
+                    els: None,
+                };
+                let mut stmts = vec![decl, break_when_false];
+                stmts.extend(body.stmts);
+                CppStmt::While {
+                    cond,
+                    body: Box::new(CppBody {
+                        stmts,
+                        is_decl: false,
+                    }),
+                }
+            }
+            None => CppStmt::While {
+                cond,
+                body: Box::new(body),
+            },
         })
     }
 

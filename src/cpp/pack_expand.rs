@@ -81,6 +81,12 @@ impl PackCtx {
             },
             MangleType::Pointer { to: t, .. }
             | MangleType::Reference { to: t, .. }
+            // D1054: 万能引用形参包 `Args&&... args` 的展开模式是
+            // `RvalueReference(Class("Args"))`。漏掉这一臂会让 `pattern_sizes`
+            // 收集不到 `Args` 的包长 (即便 sizes 里已经有 `Args: 0`), 从而在
+            // `type_pattern_len` 误报「形参包里没有引用任何参数包」。与左值
+            // `Reference` 同口径递归即可 (pp_token_list::make_token/push_back)。
+            | MangleType::RvalueReference { to: t, .. }
             | MangleType::Array(t, _)
             | MangleType::ArrayDyn(t, _) => self.pattern_sizes(t, out),
             MangleType::Template { args: ta, .. } | MangleType::VariadicPack(ta) => {

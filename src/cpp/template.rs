@@ -3459,7 +3459,29 @@ impl TemplateRegistry {
         arg_tys: &[Option<MangleType>],
     ) -> Option<(usize, Vec<MangleType>)> {
         let found = match self.normalize_args_for_call(name, explicit, arg_tys) {
-            Some(f) => f,
+            Some(f) => {
+                // D1060 [temp.arg.explicit]/3: 显式实参只覆盖**前缀**、尾部是形参包、
+                // 且调用实参类型都推得出时, `resolve_args` 用**空包**填尾部 (它不从
+                // 调用实参推包), 于是实例形参变成 0 个 —— `push_back<pp_token_text>
+                // (std::move(text))` 物化出 `push_back()` 空形参, 调用点只能误绑同名
+                // 非模板重载 (`conversion from label_text to unique_ptr`)。这一形优先
+                // 走前缀推导 `normalize_args_partial`, 让 [temp.deduct.call] 把包从
+                // 调用实参推出来。只在「显式实参短于形参表 + 结果确含空包 + 实参全已知」
+                // 三条件合取时改道, 其余调用逐字不变。
+                let has_empty_pack = f
+                    .1
+                    .iter()
+                    .any(|a| matches!(a, MangleType::VariadicPack(v) if v.is_empty()));
+                let known: Option<Vec<MangleType>> = arg_tys.iter().map(|t| t.clone()).collect();
+                if has_empty_pack && !arg_tys.is_empty() {
+                    if let Some(known) = known {
+                        if let Some(p) = self.normalize_args_partial(name, explicit, &known) {
+                            return Some(self.prefer_definition(name, p));
+                        }
+                    }
+                }
+                f
+            },
             None => {
                 // 前缀形要求每一位调用实参的类型都推得出 —— 推不出就退成「按给定实参问」
                 // 那一形的失败, 不许在信息不全时猜尾部 (`D222` 同一口径)。
@@ -8130,6 +8152,22 @@ pub(crate) fn collect_bindings(
             for (x, y) in pa.iter().zip(aa.iter()) {
                 collect_bindings(x, y, names, out);
             }
+        },
+        // D1064 [temp.deduct.call]/3: 转发引用 `T&&`(T 是本函数模板形参) 遇**左值**实参
+        // `U&` 时, T 必须推成 `U&` —— 这样 `T&&` 经引用折叠后仍是 `U&`, 才接得住左值。
+        // 旧版落进下面「剥一层再推」那支把 T 推成裸 `U`, 注入的特化形参遂成 `U&&`,
+        // 绑不上左值实参, sema 只能误挑同名非模板重载 (`pp_token_list::push_back<pp_token_event_id>
+        // (*event_id)` 撞 `push_back(unique_ptr<pp_token>)` ⇒ 假拒)。只认「RvalueReference
+        // 直接套着本模板形参名」这一转发引用形态; 写死的引用 / 实参本就是右值 (`U&&`) 都
+        // 走原分支, 逐字不变。
+        (MangleType::RvalueReference { to: a, .. }, MangleType::Reference { .. })
+            if matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
+        {
+            let n = match a.as_ref() {
+                MangleType::Class(n) => n.clone(),
+                _ => unreachable!(),
+            };
+            out.push((n, at.clone()));
         },
         // 引用形参: 按 [temp.deduct.call]/1 先剥掉参考再推 (`const T&` ← `int` 值实参)
         (MangleType::Reference { to: a, .. }, MangleType::Reference { to: b, .. })
