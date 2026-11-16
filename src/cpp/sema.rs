@@ -12000,6 +12000,19 @@ impl Sema {
                     None
                 }
             }
+            // D(opts-diagnostic): 标量实参 → 有**转换构造函数**的类形参是
+            // user-defined conversion 序列, 运算符重载候选须判为可行。
+            // `option == 0` (diagnostic_option_id 有 `diagnostic_option_id(int)`)
+            // 此前在这条路上无格可走 ⇒ 找不到成员 operator==, 退回内建 ==
+            // ⇒ `cannot convert 'diagnostic_option_id' to 'int' in built-in
+            // operator operand` (实测 update_effective_level_from_pragmas)。
+            // 复用普通调用那条唯一真源 select_converting_ctor 把关; UDC 序列
+            // 排在所有标准转换之后 (rank 3), 不抢同型的精确匹配。
+            (scalar @ (CxxType::Integer { .. } | CxxType::Bool | CxxType::Float { .. } | CxxType::Enum(_)),
+             CxxType::Class(to_id)) => {
+                self.select_converting_ctor(*to_id, scalar, false, false, false)
+                    .map(|_| 3)
+            }
             _ => None,
         }
     }
