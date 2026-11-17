@@ -41,13 +41,21 @@ thread_local! {
     static ASM_LINK_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     // glibc 的声明里 `__asm` 先被通用声明符后缀真源 (parse_declarator_suffix) 消费,
     // 随后 parse_free_fn 才拿到函数名 —— 用一枚挂起槽把标签交到登记点。
-    static PENDING_ASM_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PENDING_ASM_LABEL: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
 }
 
 /// 解析期登记 `__asm("label")`; 同名重复声明 (头文件被多次 include) 幂等。
 pub fn register_asm_link_name(name: &str, label: String) {
+    // 只收「标签 == 源名」的 C 重载别名 (glibc 的 strchr/strstr/memchr 都写
+    // `__asm("同名")`)。这类声明的多个 C++ 重载必须落回同一个 C 符号。
+    // 异名重定向 (`strtol` → `__isoc23_strtol`) 不登记: 它作用于**调用**,
+    // 若按源名覆盖函数定义, 会让 dcc `<cstdlib>` 的 std::strtol 包装自递归;
+    // 同时「同名」判据天然挡住挂起槽跨声明串扰 (memrchr 标签落不到 strstr)。
+    if label != name {
+        return;
+    }
     ASM_LINK_NAMES.with(|m| {
-        m.borrow_mut().entry(name.to_string()).or_insert(label);
+        m.borrow_mut().insert(name.to_string(), label);
     });
 }
 
@@ -4006,7 +4014,7 @@ impl<'a> CppParser<'a> {
                     }
                 }
                 if is_asm && !collected.is_empty() {
-                    PENDING_ASM_LABEL.with(|p| *p.borrow_mut() = Some(collected.clone()));
+                    PENDING_ASM_LABEL.with(|p| *p.borrow_mut() = Some((self.lex.pos, collected.clone())));
                     label = Some(collected);
                 }
             }
@@ -18391,8 +18399,9 @@ impl<'a> CppParser<'a> {
         // M30.2: GNU 尾缀 `__attribute__ ((__nothrow__ ...))` /
         // `__asm__ ("" "__isoc23_scanf")` (glibc 头大量使用).
         // D181: 后者是链接名, 登记到全局表供链接名唯一源读取。
-        let _ = self.skip_gnu_suffixes();
-        if let Some(label) = PENDING_ASM_LABEL.with(|p| p.borrow_mut().take()) {
+        let direct_label = self.skip_gnu_suffixes();
+        let pending = PENDING_ASM_LABEL.with(|p| p.borrow_mut().take().map(|(_, l)| l));
+        if let Some(label) = direct_label.or(pending) {
             register_asm_link_name(&name, label);
         }
         // M26.1: 自由函数 noexcept 修饰 (noexcept / noexcept(expr))

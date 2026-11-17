@@ -600,6 +600,10 @@ impl Codegen {
             .body
             .as_ref()
             .is_some_and(|b| Self::block_contains_vla(&b.items));
+        self.cur_func_has_alloca = f
+            .body
+            .as_ref()
+            .is_some_and(|b| Self::block_contains_alloca(&b.items));
         // 跳表基址要不要常驻 %rbp（阶段 6 批 4）：与上面同一批「发射开始之前定完」的
         // 函数级事实。必须在序言之前定，因为序言要插那对存/取，而站点与尾声都读它。
         self.disptab_base_reg_sym = self.decide_disptab_base_reg(f);

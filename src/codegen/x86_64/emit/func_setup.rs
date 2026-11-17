@@ -3558,10 +3558,17 @@ impl Codegen {
         // 三条形状落回旧式：过对齐帧（序言把 %r13 也下调过，帧线不是 `r13 - frame_size`，
         // 得从锚点槽读回）、frame-pointer 模式（序言在 `mov %rsp,%r13` 之后多推了 8 字节，
         // 那 8 不在 `frame_size` 里）、naked（没有本序言的那条 `sub`）。
+        // alloca/VLA 函数的所有尾声都必须走帧基恢复: 线性发射顺序里, 早于那条
+        // 动态 sub rsp 的 Return 尾声在生成时账还是 Some(0), 若选 add $帧长,%rsp,
+        // 运行期 rsp 已经被 alloca 下推, 这一条就少退一截 → pop %r13 / ret 读垃圾。
+        // 两枚函数级标记各自只管一件事：VLA 声明走 `emit_vla_restore`（跳转前丢弃
+        // 动态栈），alloca 只影响尾声形状（生存期是整个函数，不能在中途丢弃）。
         let rsp_at_frame_line = matches!(ledger, Some(0))
             && !self.cur_func_do_align
             && !self.target.frame_pointer
-            && !self.cur_func_is_naked;
+            && !self.cur_func_is_naked
+            && !self.cur_func_has_vla
+            && !self.cur_func_has_alloca;
         if std::env::var_os("DCC_EPI_TRACE").is_some() {
             eprintln!(
                 "[epi] {} frame={} ledger={:?} do_align={} fp={} naked={}",
