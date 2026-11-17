@@ -332,6 +332,11 @@ pub struct Codegen {
     // 当前函数体含 VLA 声明：goto/break/continue 跳转前需恢复动态栈基，
     // 否则循环内重复进入 VLA 作用域会累积泄漏直至栈耗尽 (vla-dealloc-1)
     pub cur_func_has_vla: bool,
+    /// 当前函数体含 `alloca` / `__builtin_alloca` 调用：运行期会下推 rsp，
+    /// 因此所有尾声都必须从帧基恢复（不能用 `add $帧长,%rsp`）。
+    /// 与 `cur_func_has_vla` 分开：alloca 的生存期是**整个函数**，goto/break/
+    /// continue 之前不得像 VLA 那样丢弃它，所以 `emit_vla_restore` 只认 VLA。
+    pub cur_func_has_alloca: bool,
     /// 阶段 6 批 4：本函数把**哪张**跳表的基址常驻 `%rbp`（None = 不常驻）。
     ///
     /// 存在理由：computed goto 解释器的分派尾部今天是三条 `lea 表基址,%r11` +
@@ -1254,6 +1259,7 @@ impl Codegen {
             vla_total_size: 0,
             vm_struct_size_slots: HashMap::new(),
             cur_func_has_vla: false,
+            cur_func_has_alloca: false,
             disptab_base_reg_sym: None,
             cur_func_is_naked: false,
             bf_rmw_depth: 0,

@@ -1042,3 +1042,35 @@ xgcc driver 从「25/25 TU、链接后 `xgcc --version` rc=139」推进到
 `prefix.cc::translate_name` 的第二次 `free(old_name)` 触发 glibc `double free or
 corruption (out)`（rc=134）。已排除 `concat`/`alloca`/链接名因素，怀疑是 dcc 在该函数
 循环里的栈槽/CFG 交给 SSA 重建后写坏了相邻堆块头，需单独一轮定位。
+
+### 2026-11-17 续：该阻塞的精确定位（三段根因，均已修）
+
+1. **尾声形状与动态栈冲突（真根因）**：dcc 同一函数里会发两种尾声 ——
+   `add $帧长,%rsp` 与 `mov %r13,%rsp`。尾声是按发射顺序线性生成的，`translate_name`
+   里早于 `alloca` 的 Return 尾声在生成时栈账还是 `Some(0)`，选中了 `add`；运行期 rsp
+   已被 alloca 下推，这一条少退一截，`pop %r13`/`ret` 从错误位置取值 ⇒ 堆元数据被写坏、
+   glibc 报 double free。最小复现 `repro.cc` 用 `malloc` 替掉 `alloca` 即完全正常。
+   修复：`emit/vla.rs` 新增 `block_contains_alloca` 的**函数级单次扫描**；
+   `functions.rs` 把它记入独立的 `cur_func_has_alloca`；`func_setup.rs` 的
+   `rsp_at_frame_line` 判据同时排除 VLA 与 alloca，使这类函数所有尾声统一走帧基恢复。
+   注意 `cur_func_has_vla` 不能复用：它还控制 goto/break/continue 前的
+   `emit_vla_restore`，alloca 的生存期是**整个函数**，复用会在跳转前提前丢弃 buffer。
+   另注：alloca 扫描必须与 VLA 扫描分开，后者被每个 Block 语句反复调用，合并会把
+   `opts.cc` 的编译从 ~110s 拖到 >900s。
+
+2. **D181 注册表跨声明串扰**：挂起槽把上一条 `memrchr` 声明的 `"memrchr"` 标签
+   交给了下一条 `strstr`，`do_option_spec` 的 `strstr` 因此链到 memrchr，构造出残缺
+   spec 串。修复：`register_asm_link_name` 只收**标签 == 源名**的 C 重载别名
+   （glibc 的 strchr/strstr/memchr 都是 `__asm("同名")`）；异名重定向
+   （`strtol → __isoc23_strtol`）本就不能按源名覆盖函数定义（否则 std::strtol
+   包装自递归），同名判据同时天然挡住串扰。
+
+3. 回归：`cargo test --release` 3839 passed / 29 failed，与基线逐枚一致。
+
+**仍未解决（根因已精确到指令）**：修完上述两项后 `xgcc --version` 由 rc=134 变为
+rc=139，崩溃点前移到 `gcc.cc::do_spec_1` 的 `while ((c = *p++))` 循环。反汇编显示
+NUL 判据 `test %eax,%eax; je 0x6a8614` 的退出目标处只有一条
+`jmp 0x5bf850` —— 而 `0x5bf850` 正是循环体入口。于是命中 NUL 后控制流不是离开
+while，而是重新进入循环体，p 一路递增到 0x7ffffffff000 后越界段错误。spec 串本身
+由 `do_option_spec` 的 alloca buffer 提供，gdb 确认传入时完整且 NUL 正常。
+这是 SSA→AST 重建/循环 CFG 的又一处独立缺口（退出边被接成了回边），需下一轮修真源。
