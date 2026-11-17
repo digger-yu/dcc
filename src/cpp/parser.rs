@@ -6349,6 +6349,7 @@ impl<'a> CppParser<'a> {
                     name,
                     quals,
                     CvBits::NONE,
+                    None,
                 )?);
             } else {
                 // 匿名枚举或无声明符: 清掉可能残留的前导说明符, 不泄到下一跳。
@@ -9825,6 +9826,7 @@ impl<'a> CppParser<'a> {
                     inst_name,
                     GlobalVarQuals::default(),
                     CvBits::NONE,
+                    None,
                 )?);
                 return Ok(out);
             }
@@ -15966,7 +15968,13 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             let qualified = format!("{}::{}", class, name);
-            return self.finish_global_var(ret, qualified, GlobalVarQuals::default(), ret_top_cv);
+            return self.finish_global_var(
+                ret,
+                qualified,
+                GlobalVarQuals::default(),
+                ret_top_cv,
+                None,
+            );
         }
         // 普通成员函数
         let params = self.parse_param_list()?;
@@ -18595,6 +18603,10 @@ impl<'a> CppParser<'a> {
                     is_extern: pend.is_extern,
                 },
                 ret_top_cv,
+                // D1103: 源上写的是限定名 ⇒ 构造被调名保留属主 (局部那一侧同一规则,
+                // 见 [`Self::ctor_callee_expr`])。裸名写法时这一格是 `None`,
+                // 行为逐字不变。
+                qualified_class_prefix.clone(),
             );
         }
         let params = self.parse_param_list()?;
@@ -18806,6 +18818,7 @@ impl<'a> CppParser<'a> {
                     name,
                     quals,
                     CvBits::NONE,
+                    None,
                 )?);
                 return Ok(out);
             } else if matches!(
@@ -18841,6 +18854,7 @@ impl<'a> CppParser<'a> {
                     name,
                     quals,
                     CvBits::NONE,
+                    None,
                 )?);
                 return Ok(out);
             }
@@ -18892,7 +18906,7 @@ impl<'a> CppParser<'a> {
         let name = self.expect_ident()?;
         // M54: 全局变量名后的 `[...]` 不再“跳过”, 而是把维度套进类型
         // (`int g[10]` => `Array(Int, 10)`), 否则目标文件里只有元素大小的存储。
-        self.finish_global_var(ty, name, quals, first_top_cv)
+        self.finish_global_var(ty, name, quals, first_top_cv, None)
     }
 
     /// 解析**全局/文件作用域的函数指针变量声明** `ret (*name)(params)` (可带
@@ -19124,12 +19138,18 @@ impl<'a> CppParser<'a> {
     /// `int *a, b;` 里 `b` 的类型是 `int`。因此先把第一个 declarator 名前的
     /// `*`/`&` (已被类型解析器折进 `ty`) 剥回来, 与逗号之后的 declarator 同等
     /// 对待, 每个声明符自己的层级叠加到共享基础类型上。
+    /// `qual_path`: 本条声明**书写形态**的限定名 (`parts.join("::")`, 如
+    /// `text_art::canvas::size_t`) —— D1103 平行通道在**命名作用域**这一侧的对应物
+    /// (局部那一侧见 [`Self::parse_local_var_decl_impl`])。它只承载「源上写的是限定名」
+    /// 这件事实, 供构造被调名 (`ctor_callee_expr`) 保留属主; `ty` 的**拼写**仍是末段
+    /// 裸名 (D612 的末段口径一字不动)。
     fn finish_global_var(
         &mut self,
         ty: MangleType,
         name: String,
         quals: GlobalVarQuals,
         first_top_cv: CvBits,
+        qual_path: Option<String>,
     ) -> Result<Vec<CppDecl>, CppParseError> {
         let (base_ty, first_layers) = Self::split_declarator_layers(ty);
         let mut spec = DeclSpec {
@@ -19138,7 +19158,7 @@ impl<'a> CppParser<'a> {
             is_volatile: quals.is_volatile,
             is_const: quals.is_const,
         
-            qual_path: None,};
+            qual_path,};
         // D383: 后缀拼写的基础类型 cv 归并进共享的 decl-specifier (`int const ga, gb;`
         // 里 `gb` 同样是 `const int`)。
         Self::merge_base_cv_into_spec(&mut spec, &first_layers, first_top_cv);
@@ -19235,7 +19255,7 @@ impl<'a> CppParser<'a> {
                     }
                 }
                 self.expect_c_tok(TokKind::RParen, ")")?;
-                declarator.init = direct_init_from_paren_args(&spec.ty, args);
+                declarator.init = direct_init_from_paren_args(&spec.ty, args, spec.qual_path.as_deref());
             }
             if matches!(
                 &self.peek,
@@ -28008,10 +28028,12 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             }
             self.bump();
             // M26.4: 类类型直接初始化 `Widget w(7)` 包成 ctor 调用
-            // Call(Ident("Widget"), [7]), 让 lower 走 ctor 路径而非普通赋值.
+            // Call(ctor_callee, [7]), 让 lower 走 ctor 路径而非普通赋值.
             // D431: 判据抽成交叉作用域共用的 `direct_init_from_paren_args`
             // (命名作用域那条路径以前没有这一形, 于是 `DD e(1);` 整条降级 Opaque)。
-            direct_init_from_paren_args(&ty, args)
+            // D1103: 被调名用**书写形态** (`spec.qual_path`), 属主不许在这一格丢掉 ——
+            // 与表达式那一条 (`Q::T (args)` ⇒ `QualifiedAccess`) 逐字同形。
+            direct_init_from_paren_args(&ty, args, spec.qual_path.as_deref())
         } else if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -28162,14 +28184,38 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
 /// 的标量**窄** (不含 `LongDouble` / `__int128` / `wchar_t` / 复数), 复用它会把这些形
 /// 静默留在旧的错路上; 而 `Complex` 本站也不收 —— 复数的交付自己是一族轴 (`D94`/`D340`)。
 /// `T name ( args )` 这一形的**直接初始化形状**判据 ([dcl.init]/3 + [expr.type.conv]/2):
-///   * 具名类 ⇒ `Call(Ident(T), args)` —— 交回构造函数候选那条轴 (M26.4);
+///   * 具名类 ⇒ `Call(ctor_callee, args)` —— 交回构造函数候选那条轴 (M26.4);
 ///   * 标量/指针且单实参 ⇒ `Cast(ty, e)` —— 让「直接 vs 拷贝」这一位活到 sema (D371);
 ///   * 其余 (引用 / 数组 / 函数 / auto / decltype) 一律不动 —— 把它们误归约成一次取值,
 ///     就是把「绑定」读成「拷贝」(D371 注释里那条理由逐字适用)。
 ///
 /// 局部 (`parse_init_declarator`) 与命名作用域 (`parse_global_var_decl`) 两条声明路径
 /// 共用这一份判据: 同一形在两个作用域必须产出逐字一致的 AST, 否则语义会随书写位置漂移。
-fn direct_init_from_paren_args(ty: &MangleType, args: Vec<CppExpr>) -> Option<CppExpr> {
+///
+/// D1103: `written` 是本条声明**书写形态**的限定名 (`parts.join("::")`, 如
+/// `canvas::size_t`) —— 构造调用的被调名由它决定, **不**由末段裸名决定。
+///
+/// 为什么这一格必须带属主 ([dcl.init]/17: `Q::T x (args)` 与 `Q::T (args)` 是**同一个**
+/// 直接初始化, 两者必须产出**逐字一致**的 AST):
+///   * 表达式那一条 (`Q::T (args)`) 的 AST 是 `QualifiedAccess(path, name)`
+///     (见 [`Self::finish_qualified_name_as_expr`]) ⇒ sema 走
+///     `resolve_nested_type_name` 那一座**唯一真源**;
+///   * 声明这一条原先发 `Call(Ident(末段), args)` ⇒ sema 按**裸名**查 ⇒ 命中
+///     **全局同名符号** (`canvas::size_t` 的末段 `size_t` 命中全局 `size_t`
+///     = `unsigned long`) ⇒ 一枚**类**类型的直接初始化被当成**标量**函数式转换
+///     ⇒ `functional cast 'size_t' expects 0 or 1 argument`
+///     (GCC `gcc/text-art/widget.cc` / `table.cc` 的首错)。
+///
+/// 那条路是**静默错值**: 类型身份 (类 vs 标量) 整个换了一枚, 而报错只在「实参多于
+/// 一枚」时才露出来 —— 一枚实参时它静默地把一个类对象当整数造出来。
+///
+/// D612 的末段口径约束的是**类型拼写** (`MangleType::Class`), 不是**名字**: 这里交出的
+/// 是**被调名**, 它要进名字查找, 查找按 [basic.lookup.qual]/1 走的就是**限定链**。
+fn direct_init_from_paren_args(
+    ty: &MangleType,
+    args: Vec<CppExpr>,
+    written: Option<&str>,
+) -> Option<CppExpr> {
     match &ty {
         MangleType::Class(cls) if !args.is_empty() => {
             // M52: parser 对 elaborated type specifier (`struct X`) 把关键字与 tag 一起
@@ -28180,7 +28226,7 @@ fn direct_init_from_paren_args(ty: &MangleType, args: Vec<CppExpr>) -> Option<Cp
             // 落进「找不到 ctor ⇒ 按默认构造处理」)。
             let ctor_name = crate::cpp::sema::elaborated_tag_name(cls).unwrap_or(cls.as_str());
             Some(CppExpr::Call(
-                Box::new(CppExpr::Ident(ctor_name.to_string())),
+                Box::new(ctor_callee_expr(ctor_name, written)),
                 args,
             ))
         },
@@ -28207,6 +28253,36 @@ fn direct_init_from_paren_args(ty: &MangleType, args: Vec<CppExpr>) -> Option<Cp
         _ if args.len() == 1 => Some(args.into_iter().next().unwrap()),
         _ => None,
     }
+}
+
+/// D1103: 直接初始化的**构造被调名** —— 书写形态是限定名时**保留属主**。
+///
+/// `written` 是本条声明书写的那串限定名 (`parts.join("::")`, 如 `canvas::size_t`);
+/// `ctor_name` 是类型真正 denotate 的名字 (末段裸名, 已剥掉 elaborated tag 关键字)。
+///
+/// 输出的形状与**表达式**那一条 (`Q::T (args)` ⇒ `QualifiedAccess(path, name)`,
+/// 见 [`Self::finish_qualified_name_as_expr`]) **逐字一致** —— [dcl.init]/17 说这两个
+/// 写法是同一个直接初始化, 所以它们必须落在同一条语义路径上 (sema 的
+/// `resolve_nested_type_name` 那一座唯一真源)。
+///
+/// 守卫:
+///   * 末段必须**就是** `ctor_name` —— 否则两者说的不是同一个类型, 宁可退回裸名
+///     (原口径) 也不许把两个名字拼成一枚 (那是**静默错值**);
+///   * 纯全局限定 (`::size_t`) 不走这一格 —— 它的属主信息已经**在类型拼写里**
+///     (`Class("::size_t")`), 平行通道不重复承载。
+fn ctor_callee_expr(ctor_name: &str, written: Option<&str>) -> CppExpr {
+    if let Some(w) = written {
+        let mut segs: Vec<&str> = w.split("::").collect();
+        if let Some(last) = segs.pop() {
+            if last == ctor_name && !segs.is_empty() && segs.iter().all(|s| !s.is_empty()) {
+                return CppExpr::QualifiedAccess(
+                    segs.iter().map(|s| s.to_string()).collect(),
+                    last.to_string(),
+                );
+            }
+        }
+    }
+    CppExpr::Ident(ctor_name.to_string())
 }
 
 fn direct_init_is_cast_target(ty: &MangleType) -> bool {
@@ -28256,6 +28332,7 @@ mod direct_init_shape_tests {
         let e = direct_init_from_paren_args(
             &MangleType::Class("DD".to_string()),
             vec![lit(1), lit(2)],
+            None,
         )
         .expect("类类型 + 实参 ⇒ 直接初始化");
         match e {
@@ -28283,6 +28360,7 @@ mod direct_init_shape_tests {
             let e = direct_init_from_paren_args(
                 &MangleType::Class(raw.to_string()),
                 vec![lit(7)],
+                None,
             )
             .unwrap_or_else(|| panic!("{raw} x(7); 必须是直接初始化"));
             match e {
@@ -28298,7 +28376,7 @@ mod direct_init_shape_tests {
     /// 标量 `T x(e)` 与 `T(e)` 是同一个转换 ([dcl.litt]/1 的直接初始化)。
     #[test]
     fn scalar_type_becomes_cast() {
-        let e = direct_init_from_paren_args(&MangleType::Int, vec![lit(9)]).unwrap();
+        let e = direct_init_from_paren_args(&MangleType::Int, vec![lit(9)], None).unwrap();
         match e {
             CppExpr::Cast(MangleType::Int, ref inner) => {
                 assert!(
@@ -28315,11 +28393,12 @@ mod direct_init_shape_tests {
     #[test]
     fn empty_paren_list_is_not_direct_init() {
         assert!(
-            direct_init_from_paren_args(&MangleType::Class("C".to_string()), Vec::new()).is_none(),
+            direct_init_from_paren_args(&MangleType::Class("C".to_string()), Vec::new(), None)
+                .is_none(),
             "`C c();` 不许被当成对象定义"
         );
         assert!(
-            direct_init_from_paren_args(&MangleType::Int, vec![lit(1), lit(2)]).is_none(),
+            direct_init_from_paren_args(&MangleType::Int, vec![lit(1), lit(2)], None).is_none(),
             "标量多实参没有这种写法, 不许猜语义"
         );
     }
@@ -28334,7 +28413,7 @@ mod direct_init_shape_tests {
             name: "PT".to_string(),
             args: vec![MangleType::Ulong],
         };
-        let e = direct_init_from_paren_args(&ty, vec![lit(1), lit(2)])
+        let e = direct_init_from_paren_args(&ty, vec![lit(1), lit(2)], None)
             .expect("`PT<ulong> a(x, y)` 是直接初始化, 不许丢实参表");
         match e {
             CppExpr::Call(callee, args) => {
@@ -28350,7 +28429,7 @@ mod direct_init_shape_tests {
             other => panic!("模板特化 + 实参必须包成 ctor 调用, 得到 {other:?}"),
         }
         // 一枚实参那一支也必须进同一条形状, 不许再走「原样透传」。
-        let one = direct_init_from_paren_args(&ty, vec![lit(7)]).unwrap();
+        let one = direct_init_from_paren_args(&ty, vec![lit(7)], None).unwrap();
         assert!(
             matches!(one, CppExpr::Call(ref c, _) if matches!(**c, CppExpr::TemplateIdent { .. })),
             "单实参的同一条问句要有同一个形状, 得到 {one:?}"
