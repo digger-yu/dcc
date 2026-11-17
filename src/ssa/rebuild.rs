@@ -739,6 +739,29 @@ struct RebuildCtx<'a> {
     env: &'a mut HashMap<String, SsaVar>,
 }
 
+/// 重建后的 case 体是否已经自己终止 (return/break/continue/goto)。
+///
+/// `Terminator::Jump(switch_end)` 在 `rebuild_bb` 里只是**递归内联**后继块的语句,
+/// 不产出任何 `Stmt::Break`; switch_end 为空 (void 函数、switch 后无语句) 时整条
+/// case 就落空, 重建出的 `Stmt::Switch` 各臂静默贯穿 —— 实测 GCC
+/// `diagnostic_context::set_text_art_charset` 的每个 case 都落进 default 的
+/// `gcc_unreachable()`。这里按重建产物的最后一条语句判终止, 未终止就补一条
+/// `break`, 与源码里显式 break 的语义一致; 已经 return/break/goto 的臂不受影响。
+fn switch_case_needs_break(items: &[BlockItem]) -> bool {
+    let Some(BlockItem::Stmt(stmt)) = items.last() else {
+        return true;
+    };
+    match stmt {
+        Stmt::Return { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Goto { .. }
+        | Stmt::GotoIndirect { .. } => false,
+        Stmt::Block { b, .. } => switch_case_needs_break(&b.items),
+        _ => true,
+    }
+}
+
 fn rebuild_bb(
     bb_name: &str,
     cx: &mut RebuildCtx<'_>,
@@ -1216,6 +1239,11 @@ fn rebuild_bb(
                         None,
                     );
                 }
+                if switch_case_needs_break(&target_items) {
+                    target_items.push(BlockItem::Stmt(Stmt::Break {
+                        span: func.span.clone(),
+                    }));
+                }
                 cases.push(Case {
                     val: Some(Expr::Int {
                         v: *v,
@@ -1253,6 +1281,11 @@ fn rebuild_bb(
                     loop_ctx,
                     None,
                 );
+            }
+            if switch_case_needs_break(&def_items) {
+                def_items.push(BlockItem::Stmt(Stmt::Break {
+                    span: func.span.clone(),
+                }));
             }
             cases.push(Case {
                 val: None,

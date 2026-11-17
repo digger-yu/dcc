@@ -647,6 +647,17 @@ pub fn symbol_link_name_with_plan(
         }
         return ln.clone();
     }
+    // D181: `__asm("name")` 是全局 C 库声明的显式链接名, 优先级高于重载后缀。
+    // 放在 namespace linkage_name 分支**之后**: dcc `<cstdlib>` 替身里的
+    // `std::strtol` 内联包装有 `linkage_name=std_strtol`, 若在这里被一起改成
+    // `__isoc23_strtol`, 包装体 `return ::strtol(...)` 就变成自己调自己 ——
+    // genversion 实测栈溢出。glibc 的 `__asm` 重定向只作用于全局声明
+    // (`linkage_name=None`), 因此这一步天然只命中该命中的那一族。
+    if sym.kind == CxxSymbolKind::Function {
+        if let Some(label) = crate::cpp::parser::asm_link_name(&sym.name) {
+            return label;
+        }
+    }
     let base = sym.name.clone();
     let owner = sym.owner.and_then(|o| class_symbol_link_name(symbols, o));
     // 重载后缀: 同名的多个重载必须得到不同链接名 (见 `overload_signature`)。
@@ -3622,7 +3633,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 args,
                 variant,
                 ctor,
-            } => self.lower_construct(*class, *place, args, *variant, *ctor),
+            } => {
+                let place = self.lower_expr(*place)?;
+                self.lower_construct(*class, place, args, *variant, *ctor)
+            },
 
             HirExprKind::CopyElidedInit { class, place, src } => {
                 self.lower_copy_elided_init(*class, *place, *src)
@@ -8515,16 +8529,18 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     }
 
     /// 构造函数调用 lowering（placement new 风格）。
+    ///
+    /// `place` 是**已经求好值的**目标地址, 不在本函数里重降 HIR 表达式: placement new
+    /// 的地址表达式可能是带副作用的 (`new (XCNEW (T)) T()` 里的分配调用), 重降一次就
+    /// 求值两次 —— 返回指针与 this 指针指向两块不同存储, 对象停在未初始化的那块上。
     fn lower_construct(
         &mut self,
         class: ClassId,
-        place_id: HirExprId,
+        place: Operand,
         args: &[HirExprId],
         variant: CtorVariant,
         ctor: Option<SymbolId>,
     ) -> Result<Operand, LowerIrError> {
-        let place = self.lower_expr(place_id)?;
-
         // D199 [dcl.init]/8 + [dcl.init.aggr] + [expr.type.conv]: **平凡类的就地初始化**。
         //
         // `ctor = None` 且类里连一个构造**符号**都没有 (`class_has_ctor_symbol`,
@@ -9536,12 +9552,16 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // `D625`: placement 那一格的目标存储就是给定的那枚地址 ⇒ 与局部/成员/
                     // 分配那一形共用同一座交付，一条拷贝/移动都不发。
                     self.store_elided_result_into(*class_id, ptr_val.clone(), src)?;
-                } else if !args.is_empty()
-                    || self.has_ctor_definition(*class_id, CtorVariant::Complete) {
-                    // 构造函数需要 this 指针，placement ptr 就是 this
+                } else if self.ctor_call_required(
+                    *class_id,
+                    ctor,
+                    CtorVariant::Complete,
+                    args,
+                )? {
+                    // 构造函数需要 this 指针, 就是上面**只求值一次**的 placement ptr。
                     self.lower_construct(
                         *class_id,
-                        place_args[0],
+                        ptr_val.clone(),
                         args,
                         CtorVariant::Complete,
                         ctor,
@@ -9628,8 +9648,10 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         //
         // 早期只在 `!args.is_empty()` 时构造: `new D` / `new D()` 连 vptr 都不写,
         // 对象处于未构造状态 —— 之后 `delete (Base*)d` 读 vptr 即段错误。
-        // 现在只要该类确有已登记的 `<class>_ctor_complete` 定义就调用; 没有定义
-        // (纯聚合 `new P`) 保持只分配, 不凭空引入 undefined symbol。
+        // 判据统一走 [`Self::ctor_call_required`]: sema 选定的构造符号是权威 ——
+        // 用户声明的构造可以只有原型、实体在另一个 TU (如 gcc 的
+        // `pretty_printer::pretty_printer(int)` 定义在 pretty-print.cc), 不能因为
+        // 本 TU 看不到函数体就静默跳过; 纯聚合 (sema 无构造符号) 仍只分配/就地补零。
         if !is_array {
             if let CxxType::Class(class_id) = ty {
                 let has_ctor_definition =
@@ -9637,7 +9659,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // `D625`: 折成省略形之后 `args` 是空的、也没有默认构造实体，那一格**必须**
                 // 照走 —— 否则分配出来的存储一个字节都不写（实测会把「分配 + 一次调用」换成
                 // 「分配 + 什么都不做」）。
-                if elided_src.is_some() || !args.is_empty() || has_ctor_definition {
+                if elided_src.is_some()
+                    || self.ctor_call_required(*class_id, ctor, CtorVariant::Complete, args)?
+                {
                     // 构造函数需要 this 指针
                     // 先把 raw_ptr 转成目标类型指针
                     let target_ptr_ty =
@@ -9905,6 +9929,30 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // 指针表达式**只求值一次**: 析构与释放共用同一个值。
         let ptr_val = self.lower_value(ptr)?;
 
+        // C++ [expr.delete]/2: `delete` 空指针是无操作。虚析构那条路会先
+        // `Load [p]` 取 vptr、再读 `vtable-0x10` 的 offset_to_top (D640),
+        // 空指针在这两步就段错误 —— operator delete 自身虽 null-safe 也救不了。
+        // 在唯一发射座一次性分叉, delete / delete[]、直接/虚析构四种组合全覆盖。
+        let nonnull_bb = self.unique_bb("delete_nonnull");
+        let end_bb = self.unique_bb("delete_end");
+        let nonnull = self.fresh_syn("delete_nonnull", Type::Int);
+        self.push_inst(Inst {
+            dest: Some(nonnull.clone()),
+            kind: InstKind::Bin {
+                op: BinOp::Ne,
+                l: ptr_val.clone(),
+                r: zero_scalar_operand(&Type::Ptr(Box::new(QualType::new(Type::Void))))
+                    .unwrap_or(Operand::Int(0)),
+            },
+            span: dummy_span(),
+        });
+        self.set_term(Terminator::Branch {
+            cond: Operand::Var(nonnull),
+            t: nonnull_bb.clone(),
+            f: end_bb.clone(),
+        });
+        self.current_bb = nonnull_bb;
+
         // C++ [expr.delete]/3: 先跑析构, 再调 operator delete。
         // `D640`: 要释放的那一格由析构发射端给出 —— 多态点型的 `this` 是**子对象**
         // 地址, `operator delete` 需要的是分配起点 (见 `emit_delete_dtor`)。
@@ -9923,6 +9971,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         self.emit_delete_free(free_target, is_array)?;
 
+        self.set_term(Terminator::Jump(end_bb.clone()));
+        self.current_bb = end_bb;
         Ok(Operand::Void)
     }
 
@@ -10756,11 +10806,32 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         Ok(true)
     }
 
+    /// `new` / placement new 是否必须发构造调用。
+    ///
+    /// 权威是 sema 选定的构造符号 `ctor`: 用户声明的构造可以只有原型、实体在另一个 TU
+    /// (GCC 的 `pretty_printer::pretty_printer(int)` 定义在 pretty-print.cc), 本 TU 看不到
+    /// 函数体不等于「不需要调用」——对象会停在 memset 出来的零值上 (vptr / 成员全未初始化),
+    /// 链接器才负责解析实体。`ctor=None` 时退到 `has_ctor_definition`: 那一族是 sema 合成的
+    /// 隐式构造, 只有实体就在本 TU 时才发调用; 纯聚合两边都没有 ⇒ 走
+    /// `try_trivial_place_init` 就地补零, 不凭空造 undefined symbol。
+    fn ctor_call_required(
+        &self,
+        class: ClassId,
+        ctor: Option<SymbolId>,
+        variant: CtorVariant,
+        args: &[HirExprId],
+    ) -> Result<bool, LowerIrError> {
+        if ctor.is_some() || !args.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.has_ctor_definition(class, variant))
+    }
+
     /// 该类是否有**已登记的构造器定义** (`<class>_ctor_{complete,base}`)。
     ///
-    /// `new` / placement new 发不发构造调用以此为准: sema 只为「需要初始化的类」
-    /// 合成隐式默认构造 (`synthesize_implicit_default_ctor`), 对纯聚合体没有定义
-    /// 就不发调用, 免得凭空引入 undefined symbol。
+    /// 只在 [`Self::ctor_call_required`] 的 `ctor=None` 兜底分支使用: sema 只为
+    /// 「需要初始化的类」合成隐式默认构造 (`synthesize_implicit_default_ctor`), 对纯聚合体
+    /// 没有定义就不发调用, 免得凭空引入 undefined symbol。
     fn has_ctor_definition(&self, class: ClassId, variant: CtorVariant) -> bool {
         let Ok(sym) = self.lowerer.get_symbol(class.as_symbol()) else {
             return false;

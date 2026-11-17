@@ -56,16 +56,20 @@ fn d418_class_and_array_new_arms_are_untouched() {
     let s = include_str!("cpp/lower_ir.rs");
     let code = s.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
     assert!(
-        code.contains("if elided_src.is_some() || !args.is_empty() || has_ctor_definition"),
-        "the class ctor-definition gate must stay"
+        code.contains("if elided_src.is_some()")
+            && code.contains(
+                "self.ctor_call_required(*class_id, ctor, CtorVariant::Complete, args)?"
+            ),
+        "the class ctor gate must stay, now via the shared ctor_call_required"
     );
     assert!(
         code.contains("// array new: size = sizeof(T) * count") && code.contains("if !is_array {"),
         "array new keeps its own size path; the new arm is scalar-only"
     );
     assert!(
-        code.contains("self.has_ctor_definition(*class_id, CtorVariant::Complete)"),
-        "no undefined <class>_ctor_complete symbol may be introduced"
+        code.contains("fn ctor_call_required(")
+            && code.contains("self.has_ctor_definition(class, variant)"),
+        "no undefined <class>_ctor_complete symbol may be introduced without sema's ctor"
     );
 }
 
