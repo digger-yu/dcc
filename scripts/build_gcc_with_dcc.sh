@@ -16,11 +16,13 @@
 #   → dcc 编译版本验证器 → 运行打印 `gcc (GCC) <version>`。
 #   验证器只是**检查器**，不是 gcc driver；真目标是阶段 C 的 xgcc。
 #
-# 阶段 B（driver TU）: 用 dcc 逐个编译 xgcc 所需的 23 个 C++ TU，记录 rc 与首错。
-#   （2026-11-16 起在原 20 个之上补 errors.cc / memory-block.cc / intl.cc 三个：
+# 阶段 B（driver TU）: 用 dcc 逐个编译 xgcc 所需的 27 个 C++ TU，记录 rc 与首错。
+#   （2026-11-16 起在原 20 个之上补 errors.cc / memory-block.cc / intl.cc /
+#    diagnostic.cc / diagnostic-global-context.cc / pretty-print.cc / input.cc：
 #    `xgcc --version` 的运行期路径上分别缺 progname、obstack 的 chunkfun、
-#    gcc_init_libintl，缺一个就 call 0 段错误。）
-# 阶段 C: 仅当 23 个 TU 全部成功时用 ld 链接 xgcc 并运行 `xgcc --version`。
+#    gcc_init_libintl、global_dc / diagnostic_context::initialize、
+#    pretty_printer 与 file_cache 的类外构造实体，缺一个就段错误。）
+# 阶段 C: 仅当 27 个 TU 全部成功时用 ld 链接 xgcc 并运行 `xgcc --version`。
 #         当前 dcc C++ 前端尚有缺口，阶段 C 可能仍被阻塞；报告会列出阻塞清单。
 #
 # 退出码: 0 = xgcc 成功编译并输出版本信息；2 = 阶段 A 通过但 xgcc 仍被阻塞；
@@ -82,8 +84,9 @@ verify_object() {
 #   全局变量/枚举量在每个 TU 各发一份强符号 ⇒ multiple definition。这些是值
 #   相同的编译期常量，链接器取第一份是正确语义（实测 20 个 driver TU 链接时
 #   几十处重定义，全部由此消解）。
-# --defsym=__dso_handle=0: 正常由 gcc 的 crtbegin.o 提供；这里不带 crtbegin，
-#   而 C++ 全局对象的 __cxa_atexit 注册会引用它，不补这一格 ld 直接拒链。
+# __dso_handle 由 dccpp_runtime.c 以真实数据符号提供 (替代 crtbegin.o)：不能用
+#   --defsym=__dso_handle=0 —— 那会把 libc atexit() 的 GOT 项钉到地址 0,
+#   `atexit (delete_temp_files)` 一调用就段错误。
 # -l:libgcc_s.so.1: dcc 的 C++ 替身运行时引用 _Unwind_Resume（libgcc_s 提供）。
 #   注意不能用 -lgcc_s: 它会连带去找不存在的 libgcc.a 静态库而失败。
 LD_CRT=(/usr/lib/x86_64-linux-gnu/crt1.o /usr/lib/x86_64-linux-gnu/crti.o)
@@ -111,7 +114,7 @@ if [[ -f /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 ]]; then
 fi
 link_dcc_objects() {
     local out=$1; shift
-    ld -o "$out" -z muldefs --defsym=__dso_handle=0 \
+    ld -o "$out" -z muldefs \
         --warn-unresolved-symbols "${LD_CRT[@]}" "$@" "${LD_LIBERTY[@]}" \
         "${LD_GCC_S[@]}" "${LD_TAIL[@]}"
 }
@@ -208,6 +211,8 @@ INCS=(-I"$BUILD_TREE/gcc/probe-gen-include" -I"$BUILD_TREE/gcc" -I"$SRC/gcc"
       -I"$BUILD_TREE/libdecnumber" -I"$SRC/libbacktrace")
 [[ -d "$BUILD_TREE/gcc/probe-gen-include" ]] || INCS=("${INCS[@]:1}")
 
+# diagnostic.cc 的 make_unique 需要 pretty_printer 的类外构造实体 (pretty-print.cc);
+# initialize 里的 new file_cache() 需要 file_cache 的类外构造实体 (input.cc)。
 mapfile -t SRCS <<EOF
 $SRC/gcc/gcc.cc
 $SRC/gcc/gcc-main.cc
@@ -234,6 +239,8 @@ $SRC/gcc/memory-block.cc
 $SRC/gcc/intl.cc
 $SRC/gcc/diagnostic-global-context.cc
 $SRC/gcc/diagnostic.cc
+$SRC/gcc/pretty-print.cc
+$SRC/gcc/input.cc
 EOF
 
 log ""

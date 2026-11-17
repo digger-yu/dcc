@@ -25,8 +25,36 @@ use crate::cpp::mangle::{ArrayBound, CvBits, MangleType, NestedName, Operator, T
 use crate::cpp::template_depth::MAX_TEMPLATE_DEPTH;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::tokens::{Tok, TokKind};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// D181: `__asm("name")` 声明级链接名注册表。
+///
+/// glibc 用 `__asm("strchr")` / `__asm("memcpy")` 把 C++ 重载绑回同一个 C 符号;
+/// 过去解析期把尾缀整个吞掉, 调用落到 `strchr_Pci` 这类重载名, 链接留空 (0)。
+/// 注册表按**源名**索引 (同一函数的原型/定义/多个重载都登记同一个标签), 由
+/// `lower_ir::symbol_link_name_with_plan` 在重载后缀之前读取。
+/// 线程局部: 每次编译在同一线程完成, 且避免测试进程里并行用例互相污染。
+thread_local! {
+    static ASM_LINK_NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    // glibc 的声明里 `__asm` 先被通用声明符后缀真源 (parse_declarator_suffix) 消费,
+    // 随后 parse_free_fn 才拿到函数名 —— 用一枚挂起槽把标签交到登记点。
+    static PENDING_ASM_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// 解析期登记 `__asm("label")`; 同名重复声明 (头文件被多次 include) 幂等。
+pub fn register_asm_link_name(name: &str, label: String) {
+    ASM_LINK_NAMES.with(|m| {
+        m.borrow_mut().entry(name.to_string()).or_insert(label);
+    });
+}
+
+/// 链接名唯一源查询: 该源名是否被 `__asm` 显式指定了链接名。
+pub fn asm_link_name(name: &str) -> Option<String> {
+    ASM_LINK_NAMES.with(|m| m.borrow().get(name).cloned())
+}
 
 /// 解析错误
 #[derive(Debug, Clone)]
@@ -3907,19 +3935,26 @@ impl<'a> CppParser<'a> {
     }
 
     /// M30.2: 跳过 GNU 声明尾缀 `__attribute__ (( ... ))` / `__asm__ (
-    /// ... )` (可连续多组; glibc 头的 noexcept/leaf/mode/asm 重命名等,
-    /// 尾缀不参与语义, 仅需从 token 流移除).
-    fn skip_gnu_suffixes(&mut self) {
+    /// ... )` (可连续多组; glibc 头的 noexcept/leaf/mode/asm 重命名等).
+    ///
+    /// D181: `__asm("name")` 不是无语义尾缀, 它指定链接名。返回其中字符串,
+    /// 由 `parse_free_fn` 登记进 `ASM_LINK_NAMES`。
+    fn skip_gnu_suffixes(&mut self) -> Option<String> {
+        let mut label: Option<String> = None;
         loop {
-            let is_gnu = match &self.peek {
+            let (is_gnu, is_asm) = match &self.peek {
                 Some(CppTok::C(Tok {
                     kind: TokKind::Ident,
                     text,
                     ..
-                })) => {
-                    text == "__attribute__" || text == "__asm__" || text == "__asm" || text == "asm"
-                },
-                _ => false,
+                })) => (
+                    text == "__attribute__"
+                        || text == "__asm__"
+                        || text == "__asm"
+                        || text == "asm",
+                    text == "__asm__" || text == "__asm" || text == "asm",
+                ),
+                _ => (false, false),
             };
             if !is_gnu {
                 break;
@@ -3933,6 +3968,7 @@ impl<'a> CppParser<'a> {
                 }))
             ) {
                 let mut depth = 0i32;
+                let mut collected = String::new();
                 while let Some(t) = self.peek.clone() {
                     match t {
                         CppTok::C(Tok {
@@ -3952,13 +3988,30 @@ impl<'a> CppParser<'a> {
                                 break;
                             }
                         },
+                        CppTok::C(Tok {
+                            kind: TokKind::StringLit,
+                            text,
+                            ..
+                        }) if is_asm && depth == 1 => {
+                            let inner = text
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .unwrap_or(&text);
+                            collected.push_str(inner);
+                            self.bump();
+                        },
                         _ => {
                             self.bump();
                         },
                     }
                 }
+                if is_asm && !collected.is_empty() {
+                    PENDING_ASM_LABEL.with(|p| *p.borrow_mut() = Some(collected.clone()));
+                    label = Some(collected);
+                }
             }
         }
+        label
     }
 
     /// 解析 C++17 `[[attr1, attr2, ...]]` 属性语句（以 `;` 结尾）.
@@ -18337,7 +18390,11 @@ impl<'a> CppParser<'a> {
         };
         // M30.2: GNU 尾缀 `__attribute__ ((__nothrow__ ...))` /
         // `__asm__ ("" "__isoc23_scanf")` (glibc 头大量使用).
-        self.skip_gnu_suffixes();
+        // D181: 后者是链接名, 登记到全局表供链接名唯一源读取。
+        let _ = self.skip_gnu_suffixes();
+        if let Some(label) = PENDING_ASM_LABEL.with(|p| p.borrow_mut().take()) {
+            register_asm_link_name(&name, label);
+        }
         // M26.1: 自由函数 noexcept 修饰 (noexcept / noexcept(expr))
         let spec = self.skip_specifiers();
         // D-LINKAGE: [dcl.fct.spec]/4 + [dcl.constexpr]/1 —— `constexpr` /

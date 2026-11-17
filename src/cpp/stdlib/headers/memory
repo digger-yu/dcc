@@ -130,11 +130,14 @@ namespace std {
     };
 
     // ===== make_unique<T>(args...) (C++14) =====
-    // 形参包按值接收 (dcc 对 `Args&&...` 展开支持有限, 按值包即可满足 GCC 此类调用);
-    // 实例布局与 `unique_ptr<T>` 一致, 此处不实际分配 (类型擦除简化模型), 仅返回句柄。
+    // `unique_ptr<T>` 仍是类型擦除句柄 (两个 void*), 但**必须真的构造 T**:
+    // 旧版只 `return unique_ptr<T>()` 交回空句柄, 调用方 `.release()` 拿到 nullptr,
+    // 之后对对象成员的一切读写都落在 0 地址 (GCC 诊断初始化期的 pretty_printer 即此形)。
+    // 形参包按值接收 (dcc 的转发引用包推导已由 D1060 的共用改道补齐), 实参在
+    // `new T(a...)` 里原样交给 T 的构造重载; 构造实体可以在另一个 TU。
     template <typename T, typename... A>
     unique_ptr<T> make_unique(A... a) {
-        return unique_ptr<T>();
+        return unique_ptr<T>(new T(a...));
     }
 
     // ===== make_shared<T> (C++11) =====
@@ -197,13 +200,11 @@ namespace std {
 
 // GCC 自带的 `make-unique.h` 在**全局命名空间**定义了一份 `make_unique`
 // (C++11 兼容版, `enable_if<!is_array<T>::value, unique_ptr<T>>` + `new T(...)` +
-// 可变参完美转发 `std::forward<Args>(args)...`)。dcc 对函数体内的参数包展开
-// (`std::forward<Args>(args)...`) 尚未支持, 会硬报错。这里在全局命名空间也提供一份
-// 简化版 `make_unique`: 签名兼容 (`T` 作显式模板实参, 其余按值包接收), 返回
-// `std::unique_ptr<T>`; 对 `make_unique<T>(lvalue)` 这类调用, 因它不触发参数包展开,
-// 且 GCC 那版 `Args&&...` 对左值实参的转发引用推导在 dcc 下会落空, 故本版成为唯一
-// 可行候选被选中, 不会去实例化 GCC 版的问题函数体。
+// 可变参完美转发 `std::forward<Args>(args)...`)。dcc 的 `is_array` 替身按本项目约定
+// 让其 SFINAE 排除, 因此这里在全局命名空间提供签名兼容的那一版 (`T` 作显式模板实参,
+// 其余按值包接收)。与 std 版共用同一座语义: **必须构造 T**, 不能只交回空句柄 ——
+// GCC driver 的 `::make_unique<pretty_printer>().release()` 就靠它拿到已完成构造的对象。
 template <typename T, typename... A>
 std::unique_ptr<T> make_unique(A... a) {
-    return std::unique_ptr<T>();
+    return std::unique_ptr<T>(new T(a...));
 }

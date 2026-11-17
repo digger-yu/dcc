@@ -29,6 +29,12 @@
 extern void* _Znwm(size_t);
 extern void  _ZdlPv(void*);
 
+/* Itanium ABI: __cxa_atexit 的 DSO 句柄。正常由 crtbegin.o 提供。
+ * 必须是**有地址的数据符号**: 链接期用 `--defsym=__dso_handle=0` 顶替会让 libc
+ * 的 atexit() 把 GOT 项解析成地址 0, 一调用就段错误 (实测 xgcc --version 卡在
+ * atexit(delete_temp_files))。这里给一枚真实的全局对象即可。 */
+void* __dso_handle = 0;
+
 /* =========================================================================
  * 公共类型: ostream / istream (在 <iostream> 头之前定义)
  * ========================================================================= */

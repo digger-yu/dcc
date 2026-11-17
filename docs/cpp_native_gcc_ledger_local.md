@@ -1016,3 +1016,29 @@
 - [ ] ⚪ **Step 7** 真 Itanium mangling（D5）—— 前置是 linkage 建模
 - [ ] ⚪ **Step 9** 冲 L1：gcc 主机生成器（构建期头已补齐，能力仍缺）
 - [ ] ⚪ **Step 12** 物理删除 legacy C 文本降级子系统（唯一前置：`src/cpp/lower.rs` 解禁）
+
+## 2026-11-16 xgcc driver 全局债务清理（phase-c-11-16）
+
+本轮以 `scripts/build_gcc_with_dcc.sh` 为可复现入口，把 dcc-only 编译 GCC 15.3.0
+xgcc driver 从「25/25 TU、链接后 `xgcc --version` rc=139」推进到
+**27/27 TU 全部编译成功、ld 链接成功**。修复一律落在单一真源，不按类/按函数打夹具：
+
+| 债务 | 全局修复点 | 效果 |
+| --- | --- | --- |
+| 类外构造被静默跳过 | `cpp/lower_ir.rs::ctor_call_required` — sema 选定的构造符号是权威，声明在本 TU、实体在别 TU 也必须发调用 | `pretty_printer` / `file_cache` 不再停在 memset 零值上 |
+| placement new 地址重复求值 | `lower_construct` 接已求值 `Operand`，placement 分支复用 `ptr_val` | `new (XCNEW(T)) T()` 只分配一次，返回指针与 this 同址 |
+| `delete nullptr` 段错误 | `lower_delete` 唯一发射座加空指针无操作分叉（覆盖 delete/delete[] × 虚/非虚） | `diagnostic_context::set_text_art_charset` 不再在 `m_theme==nullptr` 崩 |
+| SSA→AST switch 重建贯穿 | `ssa/rebuild.rs::switch_case_needs_break` — case 体落到 switch_end（空块）时补 `Stmt::Break` | `set_text_art_charset` 的四个 case 不再全落进 default 的 `gcc_unreachable()` |
+| 显式类型实参 + 尾部包推导 | `cpp/template.rs::normalize_args_for_call` 并入 D1060 前缀推导改道，成员/自由函数共用一座 | `::make_unique<T>(x)` 不再丢实参 |
+| `make_unique` 替身返回空句柄 | `stdlib/headers/memory` 改为 `unique_ptr<T>(new T(a...))` | 对象真正构造，`.release()` 不再交回 nullptr |
+| `__dso_handle` 被 defsym 成 0 | `stdlib/runtime/dccpp_runtime.c` 提供真实数据符号，链接脚本删 `--defsym` | libc `atexit()` 不再从地址 0 取 GOT |
+| **D181** `__asm("name")` 被吞 | `cpp/parser.rs` 的 GNU 尾缀真源捕获标签、线程局部注册表；`lower_ir::symbol_link_name_with_plan` 在 namespace 分支后读取 | `strchr` / `strrchr` / `strstr` 的重载落回 C 符号，不再留 `*_Pci` 未解析 |
+| 驱动 TU 集不全 | 构建脚本补 `pretty-print.cc`（构造实体）与 `input.cc`（`file_cache` 构造实体） | 27/27 TU |
+
+回归：`cargo test --release` 3839 passed / 29 failed，与改动前基线逐枚相同（唯一新增的形状守卫
+`d418_class_and_array_new_arms_are_untouched` 已按新判据更新）。
+
+**剩余阻塞（新发现，非本轮债务清单内）**：`xgcc --version` 在
+`prefix.cc::translate_name` 的第二次 `free(old_name)` 触发 glibc `double free or
+corruption (out)`（rc=134）。已排除 `concat`/`alloca`/链接名因素，怀疑是 dcc 在该函数
+循环里的栈槽/CFG 交给 SSA 重建后写坏了相邻堆块头，需单独一轮定位。
