@@ -115,7 +115,10 @@ extern "C" int shim_odr_use_a() {
     std::expected_int_int e(1);
     std::expected_int_int f = std::make_unexpected(2);
     (void)e; (void)f;
-    std::sort(buf, 0, 0, 0);
+    // D1081: <algorithm> 替身按**标准形态**给 (两参 / 带比较子两参), 不再是
+    // 「固定四参」的旧写法 ⇒ 夹具这一句必须跟着标准形态写, 否则 g++ 报
+    // `no matching function for call to 'sort(char [32], int, int, int)'`。
+    std::sort(buf, buf + ::strlen(buf));
     std::puts(buf);
     return 0;
 }
@@ -131,9 +134,14 @@ if [ $rc_a -eq 0 ] && [ $rc_b -eq 0 ]; then
     # 不链它的话只剩 "undefined reference to dccpp_*" 这一类**与 ODR 无关**的噪声.
     nice -n 19 gcc -std=gnu11 -O0 -c -o dccpp_runtime.o \
         "$REPO/src/cpp/stdlib/runtime/dccpp_runtime.c" 2>runtime.err || rc_l=2
+    # `--allow-multiple-definition`: runtime 自带一枚 `__dso_handle` (它要给 dcc 链的
+    # xgcc 用 —— 见 runtime 里的注释: crtbegin.o 那枚在 `--defsym=__dso_handle=0`
+    # 顶替下会让 libc 的 atexit() 把 GOT 项解析成地址 0, 一调用就段错误)。
+    # 与 g++ 的 crtbegin.o 撞车是**预期**的, 不是替身头的 ODR 问题; 本步要判的是
+    # 「两只 TU 相链有没有 multiple definition / undefined reference」。
     [ -f dccpp_runtime.o ] &&
         nice -n 19 "$GXX" -no-pie -o odr_link odr_a.o odr_b.o dccpp_runtime.o \
-            -lpthread -lm 2>odr_link.err || rc_l=1
+            -Wl,--allow-multiple-definition -lpthread -lm 2>odr_link.err || rc_l=1
 fi
 
 echo "[2] 全头集单 TU 编译: odr_a=$([ $rc_a -eq 0 ] && echo OK || echo FAIL) odr_b=$([ $rc_b -eq 0 ] && echo OK || echo FAIL)"

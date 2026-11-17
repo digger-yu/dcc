@@ -4430,7 +4430,13 @@ fn permissive_implicit_function_decl_warns_and_continues() {
 #[test]
 fn permissive_unknown_typedef_warns() {
     let src = "unknown_t x = 0;\nint main(void) { return (int)x; }\n";
-    let path = std::env::temp_dir().join(format!("dcc-perm-{}.c", std::process::id()));
+    // D1097: 文件名带**用例名** —— 同一测试二进制内所有用例的 `std::process::id()`
+    // 相同, 原来两处 (`permissive_unknown_typedef_warns` 与
+    // `permissive_does_not_downgrade_an_unknown_type`) 都写
+    // `dcc-perm-{pid}.c` ⇒ 并行时**互相删对方刚写的文件** ⇒ 偶发
+    // `cannot read /tmp/dcc-perm-….c: No such file or directory` (实测在一次全量
+    // 跑里出现, 与被测代码无关)。
+    let path = std::env::temp_dir().join(format!("dcc-perm-unknown-typedef-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-fpermissive", "-fsyntax-only"])
@@ -5513,7 +5519,9 @@ fn d698_enumerator_list_accepts_only_what_gcc_allows() {
 #[test]
 fn permissive_does_not_downgrade_an_unknown_type() {
     let src = "unknown_t x = 0;\nint main(void) { return (int)x; }\n";
-    let path = std::env::temp_dir().join(format!("dcc-perm-{}.c", std::process::id()));
+    // D1097: 文件名带**用例名** —— 见上面 `permissive_unknown_typedef_warns` 的说明
+    // (同一测试二进制内 `std::process::id()` 相同 ⇒ 同名文件并行时互相删除)。
+    let path = std::env::temp_dir().join(format!("dcc-perm-unknown-type-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-fpermissive", "-fsyntax-only"])

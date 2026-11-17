@@ -501,6 +501,92 @@ impl CppCtorInit {
     }
 }
 
+/// `extern "C" { … }` / `extern "C++" { … }` 链接规范块 ([dcl.link]/2)。
+///
+/// D1073: 这条结构承载**链接规范里写的语言名** —— 它是「这个实体带不带 C 语言
+/// 链接」 ([dcl.link]/6) 的**唯一真源**。
+///
+/// 为什么必须有这一位 (而不是从原文里反解):
+/// * C 语言链接的函数**永不**带重载后缀 ([dcl.link]/6 + [over.link]: C 链接与
+///   C++ 链接的同名函数是两个不同的重载, 但 C 那一个的链接名就是**源名**,
+///   不做 Itanium mangling)。g++ 实测: `extern "C" { void foo(int*); }` 与
+///   `void foo(int&);` 并存时, 产物里是 `foo` (C 那枚) 与 `_Z3fooRi` (C++ 那枚)。
+/// * dcc 过去把**两枚都**加了签名后缀 (`foo_Pi` / `foo_Ri`), 于是 C 那枚再也
+///   链接不上 libc / libgmp 的真符号 —— 真实后果: `gcc/real.cc` 等 TU 里
+///   `__gmpz_init` 变成 `__gmpz_init_PC__mpz_struct`, 链接期 3000+ 条未解析符号。
+/// * 语言名只能从**链接规范**读: 同一个名字既可能在 `extern "C"` 块里 (C 链接),
+///   也可能在块外有 C++ 链接的重载 (gmp.h 的 `__gmpz_init` 就是这一对), 所以
+///   「按名字记一张表」也不够 —— 必须落到**声明**这一级。
+#[derive(Debug, Clone)]
+pub struct ExternCBlock {
+    /// 整段原文。块形态是 `extern "C" { … }`; 单声明形态是 `extern "C" int f();`。
+    ///
+    /// `lower` 后端要把它原样 re-emit (M18.0: 块内的 C 声明必须保留, 否则
+    /// `dccpp_*` 运行时符号会丢), 所以这一份**不能**被语言名挤掉。
+    pub text: String,
+    /// 链接规范里依次出现的语言名 (`"C"` / `"C++"` / `"ISO"` …)。
+    ///
+    /// [dcl.link]/2: 一条链接规范可以带多个语言名; 同时给 C 与 C++ 时
+    /// **以 C++ 为准** (C++ 链接是「粘」的)。
+    pub langs: Vec<String>,
+    /// 块形态 (`extern "C" { … }`) 为 true; 单声明形态 (`extern "C" int f();`) 为 false。
+    ///
+    /// 这一位只服务 `lower` 后端: 块形态靠原文里的 `{` / `}` 切出块体再发射,
+    /// 单声明形态没有块体, 得**逐条**发射内层声明 —— 两者不能共用一条路,
+    /// 否则单声明形态会在 legacy 路径上凭空消失 (而 `gcc/ggc-none.cc` 的
+    /// `extern "C" void *ggc_alloc (...)` 正是这一形)。
+    pub is_block: bool,
+}
+
+impl ExternCBlock {
+    /// 这块是不是 **C 语言链接** ([dcl.link]/2 + [dcl.link]/6)。
+    ///
+    /// 判据: 语言名里出现 `"C"` 且**没有** `"C++"` —— 后者按 [dcl.link]/2 胜出。
+    pub fn is_c_linkage(&self) -> bool {
+        self.langs.iter().any(|l| l == "C") && !self.langs.iter().any(|l| l == "C++")
+    }
+}
+
+/// 声明的**变体名** (给诊断用)。
+///
+/// D1074: 过去 sema 的兜底报错打的是 `std::mem::discriminant(decl)` —— 也就是
+/// 变体在枚举里的**序号** (`unsupported top-level declaration: Discriminant(9)`)。
+/// 序号对读报错的人毫无意义: 看的人得先数枚举才能知道是哪个变体, 而枚举还会
+/// 随新增变体整体位移。这里给出**名字**, 报错直接可读。
+pub fn cpp_decl_kind_name(decl: &CppDecl) -> &'static str {
+    match decl {
+        CppDecl::FreeFn { .. } => "FreeFn",
+        CppDecl::StaticAssert { .. } => "StaticAssert",
+        CppDecl::MemberFn { .. } => "MemberFn",
+        CppDecl::Ctor { .. } => "Ctor",
+        CppDecl::Dtor { .. } => "Dtor",
+        CppDecl::MemberVar { .. } => "MemberVar",
+        CppDecl::AnonAggr { .. } => "AnonAggr",
+        CppDecl::Class(_) => "Class",
+        CppDecl::Namespace { .. } => "Namespace",
+        CppDecl::Using { .. } => "Using",
+        CppDecl::UsingEnum { .. } => "UsingEnum",
+        CppDecl::OperatorFn { .. } => "OperatorFn",
+        CppDecl::Template { .. } => "Template",
+        CppDecl::PartialSpec { .. } => "PartialSpec",
+        CppDecl::FullSpec { .. } => "FullSpec",
+        CppDecl::InheritingCtor { .. } => "InheritingCtor",
+        CppDecl::Concept { .. } => "Concept",
+        CppDecl::Module { .. } => "Module",
+        CppDecl::Import { .. } => "Import",
+        CppDecl::PrivateFragment => "PrivateFragment",
+        CppDecl::ExportBlock(_) => "ExportBlock",
+        CppDecl::RawExternC(_, _) => "RawExternC",
+        CppDecl::GlobalVar { .. } => "GlobalVar",
+        CppDecl::Typedef { .. } => "Typedef",
+        CppDecl::InlineNamespace { .. } => "InlineNamespace",
+        CppDecl::ExternTemplate { .. } => "ExternTemplate",
+        CppDecl::Empty => "Empty",
+        CppDecl::Enum { .. } => "Enum",
+        CppDecl::Opaque(_) => "Opaque",
+    }
+}
+
 /// 解析后的顶层 / 类内声明
 #[derive(Debug, Clone)]
 pub enum CppDecl {
@@ -879,14 +965,21 @@ pub enum CppDecl {
     /// M11: extern "C" { ... } 块 (M18: 透传原文到 lower 输出).
     ///
     /// D70: 块体在**主解析器**里解析一次, 结果一并携带:
-    /// * `0` = 原文 (`lower` 后端整体 re-emit 为 extern "C" 块, 保留 C 链接语义);
+    /// * `0` = [`ExternCBlock`] (原文 + 链接规范里的语言名; `lower` 后端整体
+    ///   re-emit 为 extern "C" 块, 保留 C 链接语义);
     /// * `1` = 块体解析出的声明 (native/sema 直接消费, 不再另起子解析器重解析).
     ///
     /// 关键: 块体解析时把其中的编译期常量表 (`int_consts` / `global_obj_tys` /
     /// `constexpr_fns`) 回灌进主解析器, 使 `extern "C"` 头 (GCC 的 internal.h 整份
     /// 包在 `extern "C"` 里) 内的枚举量 / constexpr 对后续常量折叠可见 —— 否则
     /// `int a[spec_nodes::M_HWM]` 这类维度在解析期折不动, 整条声明降级 Opaque.
-    RawExternC(String, Vec<CppDecl>),
+    ///
+    /// D1073: 字段 0 不再是一句裸 `String`, 而是 [`ExternCBlock`] —— 它带着
+    /// **链接规范里写的语言名** (`"C"` / `"C++"`)。那是 C 语言链接 ([dcl.link]/6)
+    /// 的唯一真源: 块内直接声明的实体带 C 链接 ⇒ 它的链接名**不带**重载后缀
+    /// (见 `lower_ir::symbol_link_name_with_plan`)。裸 `String` 装不下这一位,
+    /// 只能从原文里反解 —— 那会让「哪块是 C 链接」变成第二份真源。
+    RawExternC(ExternCBlock, Vec<CppDecl>),
     /// M30: 顶层全局变量声明 (`int g = 5;` / `Tpl<Args>::member g;`).
     /// 之前 Ident 起始的变量声明误入 parse_free_fn (要求 `(`), 失败后
     /// 整个文件降级 strip-keywords 模式; 现在显式解析并输出 C 全局变量.
@@ -990,6 +1083,12 @@ pub struct CppBody {
 pub struct DeclSpec {
     /// decl-specifier 的类型部分, **不含**任何 declarator 层级.
     pub ty: MangleType,
+    /// D1102: 本条声明的**书写限定链** (`parts.join("::")`, 如
+    /// `text_art::canvas::size_t`)。与 `ty` **平行** —— `ty` 仍是末段裸名
+    /// (D612 的末段口径一字不动), 这一格只承载「源上写的是限定名」这件事实,
+    /// 供 sema / native 按 (qual, member) 两段式解析。
+    /// `None` = 源上写的是裸名 (非限定查找语义)。
+    pub qual_path: Option<String>,
     /// `static` 存储期 (`static int a = 1, b = 2;`).
     pub is_static: bool,
     /// `volatile` 限定 (与 [`CppStmt::LocalVar::is_volatile`] 同一语义).
@@ -1212,6 +1311,8 @@ impl InitDeclarator {
                 init: self.init.clone(),
                 is_volatile: self.top_cv.is_volatile,
                 is_const: self.top_cv.is_const,
+                // D1102: 属主走这一格 (DeclSpec::qual_path 的副本), 不进 `ty` 的拼写。
+                qual_path: spec.qual_path.clone(),
             }
         } else {
             CppStmt::LocalVar {
@@ -1220,6 +1321,8 @@ impl InitDeclarator {
                 init: self.init.clone(),
                 is_volatile: self.top_cv.is_volatile,
                 is_const: self.top_cv.is_const,
+                // D1102: 属主走这一格 (DeclSpec::qual_path 的副本), 不进 `ty` 的拼写。
+                qual_path: spec.qual_path.clone(),
             }
         }
     }
@@ -1285,6 +1388,9 @@ pub enum CppStmt {
         is_volatile: bool,
         /// `const` 限定 (重载决议用)
         is_const: bool,
+        /// D1102: 本条声明的**书写限定链** (`DeclSpec::qual_path` 的副本) ——
+        /// 属主走这一格, **不进** `ty` 的拼写 (D612 的末段口径一个字都不许动)。
+        qual_path: Option<String>,
     },
     /// M10+: 静态局部变量 `static T name = init;`
     /// 触发 `__cxa_guard_*` 调用 (C++ ABI 线程安全单次初始化)
@@ -1295,6 +1401,8 @@ pub enum CppStmt {
         is_volatile: bool,
         /// `const` 限定 (重载决议用)
         is_const: bool,
+        /// D1102: 同 [`CppStmt::LocalVar::qual_path`]。
+        qual_path: Option<String>,
     },
     /// D216: **块作用域 `extern` 声明** —— `int f() { extern T arr[N]; return arr[0]; }`
     ///
@@ -3744,7 +3852,14 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         );
-        if builtin_type_start || self.at(CppKw::Decltype) || self.at(CppKw::Typename) {
+        // D1086 [GCC Ext: typeof]: `typeid(__typeof(x))` 的括号里是 type-id，
+        // 不是对名为 `__typeof` 的函数的调用；沿用同一座判据，避免与 cast / 类型
+        // 叶子两处口径分家。
+        if builtin_type_start
+            || self.at(CppKw::Decltype)
+            || self.at(CppKw::Typename)
+            || self.typeof_specifier_at(0)
+        {
             return true;
         }
         let name = match &self.peek {
@@ -11263,12 +11378,24 @@ impl<'a> CppParser<'a> {
         self.bump(); // consume 'extern'
                      // [link.spec]/2: 一个 linkage-specification 可以带多个链接字符串
                      // (`extern "C" "ISO"`), 逐个吃掉。
+        //
+        // D1073: 顺手把**语言名**记下来 —— 它是「块内实体带不带 C 语言链接」
+        // ([dcl.link]/6) 的唯一真源。丢了它, sema 就无法把 `extern "C"` 里的
+        // 声明与「同名但 C++ 链接的重载」区分开, 两者会被一起加签名后缀
+        // (实测 `__gmpz_init` → `__gmpz_init_PC__mpz_struct`, 链不上 libgmp)。
+        let mut langs: Vec<String> = Vec::new();
         loop {
             if let Some(CppTok::C(Tok {
                 kind: TokKind::StringLit,
+                text,
                 ..
             })) = &self.peek
             {
+                // 字面量文本带引号 (`"C"`), 去掉首尾引号才是语言名本身。
+                let lit = text.trim();
+                let lit = lit.strip_prefix('"').unwrap_or(lit);
+                let lit = lit.strip_suffix('"').unwrap_or(lit);
+                langs.push(lit.to_string());
                 self.bump();
             } else {
                 break;
@@ -11288,7 +11415,22 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             // 单声明形态: `extern "C" int f();` / `extern "C" void g() { ... }`
-            return self.parse_decl_list_carrying_spec();
+            //
+            // D1073: 也**包成一条 `RawExternC`** —— 这样「这条声明带 C 语言链接」
+            // 与块形态走同一条路 (sema 一处判据), 不必在单声明形态上另开一套。
+            // `is_block = false` 让 `lower` 后端知道这里**没有块体**: 它得逐条
+            // 发射内层声明, 而不是从原文里切 `{` … `}` (单声明形态的原文里
+            // 可能带函数体的 `{`, 切了就是碎片)。
+            let decls = self.parse_decl_list_carrying_spec()?;
+            let text = self.linkage_spec_text(full_start);
+            return Ok(vec![CppDecl::RawExternC(
+                ExternCBlock {
+                    text,
+                    langs,
+                    is_block: false,
+                },
+                decls,
+            )]);
         }
         // 跳过 `extern "C" {` 部分。此刻 `self.peek` 就是 `{`, 而 lexer 已把
         // `{` 扫掉 —— 故 `self.lex.pos` 恰指向 `{` **之后**的字节, 即块体起点。
@@ -11395,7 +11537,31 @@ impl<'a> CppParser<'a> {
                 Err(_) => vec![],
             }
         };
-        Ok(vec![CppDecl::RawExternC(full_text, decls)])
+        Ok(vec![CppDecl::RawExternC(
+            ExternCBlock {
+                text: full_text,
+                langs,
+                is_block: true,
+            },
+            decls,
+        )])
+    }
+
+    /// D1073: 取链接规范这一段 (`extern "C" …`) 的原文, 从 `extern` 关键字起
+    /// 到**当前** token 之前。
+    ///
+    /// 单声明形态 (`extern "C" int f();`) 没有块体边界可用, 但 `lower` 后端
+    /// 仍要拿到原文 (M18.0 的「块内 C 声明必须保留」那条口径对单声明形态
+    /// 同样成立)。这里按「`self.lex.pos` 是当前 peek token 的字节末尾」这一
+    /// 既有约定取到当前声明的末尾 —— 与 `parse_linkage_spec` 里块体起点
+    /// 的取法同源。
+    fn linkage_spec_text(&self, full_start: usize) -> String {
+        let end = self.lex.pos;
+        if full_start <= end && end <= self.lex.src.len() {
+            String::from_utf8_lossy(&self.lex.src[full_start..end]).to_string()
+        } else {
+            String::new()
+        }
     }
 
     /// D70: 把 `extern "C"` 块体子解析器攒下的编译期常量表并回主解析器。
@@ -11494,7 +11660,8 @@ impl<'a> CppParser<'a> {
                     is_static: false,
                     is_volatile: false,
                     is_const: false,
-                };
+                
+                    qual_path: None,};
                 let mut typeof_decls: Vec<CppDecl> = Vec::new();
                 loop {
                     // typedef 名不带对象语义, 尾部顶层 cv (`typedef int *const P;`
@@ -11971,7 +12138,8 @@ impl<'a> CppParser<'a> {
             is_static: false,
             is_volatile: body_cv.is_volatile,
             is_const: body_cv.is_const,
-        };
+        
+            qual_path: None,};
         let mut declarators: Vec<InitDeclarator> = Vec::new();
         let mut pending_layers = first_layers;
         loop {
@@ -12356,7 +12524,8 @@ impl<'a> CppParser<'a> {
             is_static: false,
             is_volatile: false,
             is_const: false,
-        };
+        
+            qual_path: None,};
         let mut out = vec![aggr];
         if std::env::var("DCC_TDEF_DEBUG").is_ok() {
             let p = match &self.peek {
@@ -14633,7 +14802,8 @@ impl<'a> CppParser<'a> {
             is_static: false,
             is_volatile,
             is_const,
-        };
+        
+            qual_path: None,};
         // D383: 后缀拼写 (`int const p;`) 的 cv 停在类型解析的尾部、或已被最内层
         // `*`/`&` 取走 —— 两者都是共享的**基础类型** cv, 归并进 decl-specifier,
         // 逗号之后的成员声明子 (`int const a, b;`) 才分得到同一位。
@@ -16579,6 +16749,30 @@ impl<'a> CppParser<'a> {
         ))
     }
 
+    /// D1086 [GCC Ext: typeof]: GNU 的 `__typeof` / `__typeof__` / `typeof` 三种拼写
+    /// 都是**类型说明符**，其后必须紧跟 `( expression )`。三种拼写 + 「紧跟 `(`」
+    /// 这一整问只在这里答一次，cast 消歧 / `typeid` 消歧 / 类型叶子三处共用，
+    /// 不各写一份字面量表（那是本站反复漂移的老毛病）。
+    /// `n` 自当前 `peek` 起算：`0` = peek 自己，`1` = `(` 之后的那一枚
+    /// （cast 检测时 peek 停在 `(` 上，故用 `1`）。
+    fn typeof_specifier_at(&self, n: usize) -> bool {
+        let word = matches!(
+            self.peek_token_at(n),
+            Some(CppTok::C(Tok {
+                kind: TokKind::Ident,
+                text,
+                ..
+            })) if matches!(text.as_str(), "__typeof" | "__typeof__" | "typeof")
+        );
+        word && matches!(
+            self.peek_token_at(n + 1),
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        )
+    }
+
     fn parse_mangle_type(&mut self) -> Result<MangleType, CppParseError> {
         self.parse_mangle_type_depth(0, false)
     }
@@ -16710,6 +16904,23 @@ impl<'a> CppParser<'a> {
         // 要等 [`Self::finish_type_layers`] 把层建起来才知道。名字写的说明符 ⇒ `None`
         // （那一半要到 sema 才有答案，语法层不许猜 —— g++ 实测同样不收）。
         let non_pointer_spec = self.non_pointer_type_specifier_at(0);
+        // D1086 [GCC Ext: typeof] / [dcl.type.decltype]: 把 GNU `__typeof(expr)`
+        // **在类型叶子起手处归一成 `CppKw::Decltype`**，其后那座 `decltype` 解析器
+        // 便成为唯一真源：操作数原文 → `DeferredDecltype`、cv → `lead_cv`、
+        // `*` / `&` 层 → `finish_type_layers`，一处都不复制。
+        // 实测复现点：`/usr/include/x86_64-linux-gnu/bits/iscanonical.h:25` 的
+        //   `#define __iscanonical(x) ((void) (__typeof (x)) (x), 1)`
+        // 经 `__MATH_TG` 展开进 `json.cc` / `json-parsing.cc`，旧行为把 `__typeof`
+        // 当普通 Ident 读成调用，native 报 `undeclared identifier: __typeof`。
+        // 只换掉 `peek` 这一枚 token、不动 lexer 位置：下一枚从 lexer 取出的正是
+        // 紧跟其后的 `(`，`decltype` 臂原样消费它。
+        // 刻意降阶：GNU typeof 对**非实体左值**不补引用，而 decltype 的值类别规则会
+        // 补 `T&`；忠实语义需要 sema/native 在 `DeferredDecltype` 上加一枚 typeof
+        // 标记（parser 侧不能越界）。当前实测形态里操作数都是实体或未加括号的
+        // 调用，降阶与 gcc 同型；缺口的诚实说明见交付报告。
+        if self.typeof_specifier_at(0) {
+            self.peek = Some(CppTok::Kw(CppKw::Decltype, self.span()));
+        }
         // M17.0: `decltype(expr)` 是类型, 需要整体解析
         // 形式: decltype ( expr )
         // 注: C++ lexer 把 decltype 映射为 CppTok::Kw(CppKw::Decltype),
@@ -18199,6 +18410,25 @@ impl<'a> CppParser<'a> {
                 // (D292) 同一口径 —— template-id 的名字带书写的那段作用域链。
                 self.parse_template_id_tail(template_id_name(&parts), false)?
             } else {
+                // D1091 (2026-11-17 更正): **这一格仍是末段裸名**, 与
+                // `parse_local_var_decl_impl` 同一口径 (D612 立的末段口径不许跟着漂)。
+                //
+                // 原注释写着「保留**整段**限定链, 不取末段裸名」—— **与代码不符**
+                // (代码是 `MangleType::Class(last)`), 已按代码改成事实描述, 免得
+                // 后人照着注释去改而踩坏 D612 的形状件。
+                //
+                // 根因: 剥前缀**不可逆** —— `canvas::size_t` (类成员 typedef) 与全局
+                // `size_t` 是两个不同的实体, 剥成同一个裸名之后 sema 无从分辨。
+                // 代价 (D1091 已知缺口): **局部变量声明**里写 `canvas::size_t` 会被
+                // 剥成 `size_t` ⇒ sema 按非限定查找落到**全局** `size_t` (`unsigned long`)
+                // ⇒ GCC `gcc/text-art/widget.cc` / `table.cc` 报
+                // `cannot convert '__dcc_template_text_art_size_text_art_canvas' to
+                // 'unsigned long'`。
+                //
+                // 修法**不在拼写上**: 末段口径是 D612 刻意立的 (形状件钉死
+                // `q::H h;` ⇒ `Class("H")`), 要补的是**属主**这一路信息 ⇒ 走
+                // 「旁挂限定链的平行通道」, 不改 `MangleType` 的拼写。
+                // (本轮 D1098 / D1099 / D1100 / D1101 都没动这一格。)
                 MangleType::Class(last)
             };
             // M55/D212: template-id 之后的 `:: member [<args>] (:: member [<args>])*`
@@ -18907,7 +19137,8 @@ impl<'a> CppParser<'a> {
             is_static: quals.is_static,
             is_volatile: quals.is_volatile,
             is_const: quals.is_const,
-        };
+        
+            qual_path: None,};
         // D383: 后缀拼写的基础类型 cv 归并进共享的 decl-specifier (`int const ga, gb;`
         // 里 `gb` 同样是 `const int`)。
         Self::merge_base_cv_into_spec(&mut spec, &first_layers, first_top_cv);
@@ -23251,8 +23482,16 @@ impl<'a> CppParser<'a> {
                 })) => Some(text.to_string()),
                 _ => None,
             };
+            // D1086 [GCC Ext: typeof]: 上面那条「裸 Ident 非已知类型名即值」的
+            // 消歧不能把 `__typeof (expr)` 这种**类型说明符**赶去表达式路径 ——
+            // 实测 `(__typeof (x)) (x)`（iscanonical.h 的宏展开）旧判据令
+            // `starts_with_value_ident = true`，cast 检测整个被跳过，`__typeof`
+            // 落到 primary 当调用名的位置，native 报 undeclared identifier。
+            // 判据仍问同一座 `typeof_specifier_at`（n=1: peek 停在 `(` 上），
+            // 不新增第二份 GNU 拼写表。
+            let typeof_type_start = self.typeof_specifier_at(1);
             let starts_with_value_ident = match &value_ident_name {
-                Some(n) => !self.is_known_type_name(n),
+                Some(n) => !self.is_known_type_name(n) && !typeof_type_start,
                 None => false,
             };
             let mut did_cast_detection = false;
@@ -26495,6 +26734,10 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         }
         // M30.4: 结构化绑定 `auto [a, b] = expr;`
         // 检查：类型后紧跟 `[` 而不是标识符
+        //
+        // D1102: 本条声明的**书写限定链** (`canvas::size_t` 那一类) —— 属主走这一格
+        // 平行通道, **不进** `ty` 的拼写 (D612 的末段口径一个字都不许动)。
+        let mut qual_path: Option<String> = None;
         let ty = if self.at_local_inline_aggr_def() {
             // D43: 内联定义 + 尾随实例 (`enum {NOT_FLOAT = 0, …} float_flag;`,
             // libcpp `expr.cc:570`; `union { vc v; … } u;`, `lex.cc:482`)。
@@ -26549,9 +26792,187 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                 // 在类作用域里被同名成员 typedef 遮蔽 (array2 实例里 ::size_t 被当成
                 // 类内 size<canvas>, 令局部 `::size_t idx` 从 get_idx 的 unsigned long
                 // 转换失败)。多段限定链 (`::a::b`) 的属主还原由 lower 处理, 不动。
+                //
+                // D1091 [basic.lookup.qual]/1 + [dcl.typedef]/1 —— **已知缺口**:
+                // 其余限定链 (`canvas::size_t`) 在这里被取成末段裸名, 属主信息**不可逆**
+                // 地丢了。类型真源 `parse_mangle_type_depth` 的 `full_name` (D292)
+                // 是保留整段的, 两处口径不一致。
+                //
+                // 后果 (实测): `canvas::size_t` (类成员 typedef, GCC
+                // `gcc/text-art/canvas.h:41` 的 `typedef size<class canvas> size_t;`)
+                // 与**全局** `size_t` (= `unsigned long`) 在 sema 眼里成了同一个名字 ——
+                // sema 的别名回退按名字取第一枚, 全局那枚赢 ⇒ 报
+                //   `cannot convert '__dcc_template_text_art_size_text_art_canvas'
+                //    to 'unsigned long' in initialization (使用点: to_canvas)`
+                // (TU `canvas` / `widget` / `style` / `table` / `json` / `json-parsing`)。
+                //
+                // **为什么这里先不动**: 试过把本处改成 `parts.join("::")` (与 D292 同
+                // 口径), 结果是 —— `canvas::size_t` 确实开始走**限定链**那条唯一真源
+                // (`resolve_nested_type_name` ⇒ 命中类成员 typedef), 但**引出下一格**:
+                // 此时 `std::max (req, s)` 的实参类型从 `unsigned long` 变成实例
+                // `size<canvas>`, 而 native 的模板实参推导**处理不了「实参本身是模板
+                // 实例」** ⇒ `std::max` 单态化失败 ⇒ 报
+                //   `'max' not found in qualified name (完整路径 std::)`
+                // (TU `widget` 由 `cannot convert …` 变成这一条, 整体没有前进)。
+                //
+                // ⇒ 两格必须**一起**修: (a) 本处保留整段限定链 (本条), (b) native 的
+                // 模板实参归一化能处理「实参类型是模板实例」这一形态。缺 (b) 时改 (a)
+                // 只是把缺陷从一处挪到另一处, 所以本处暂留现状, 等 (b) 落地再一并改。
+                //
+                // D1091 实验记录 (2026-11-17): 试过改成 `MangleType::Class(parts.join("::"))`
+                // (保留整段限定链) —— **不行**: D612 的不变式明确要求「`q::H h;` 的 Class
+                // 末段口径不许跟着漂」(见本文件 `d612_qualified_alias_spelling_still_expands_
+                // through_one_key_authority`), 改成整链会让 `d612` 两个形状件与
+                // `ambiguous_nested_enum_name_is_not_silently_picked` 三个不变式同时翻红,
+                // 且 `cpp_abi_template_group` 整组红。
+                //
+                // ⇒ 结论: **修法不在「拼写」上** —— 末段口径是 D612 刻意立的, 不许动;
+                //   缺的是**解析语境**: `canvas::size_t` 的属主 (类成员 typedef) 必须能被
+                //   认出来, 而不是靠把限定链塞进 Class 名 (那会与 D612 的末段口径打架)。
+                //   全局声明路已有这一格侧信道 (`qualified_class_prefix`, 见本文件
+                //   `parse_decl` 的限定名分支) ⇒ 块作用域这一路缺同一格。
+                //
+                // D1091 归因修正 (2026-11-17, 实测): 上面那段「(a) 保留整段限定链 +
+                // (b) native 能处理『实参本身是模板实例』⇒ 两格一起修」的结论, **两半都错**:
+                //
+                //   * (a) 被 D612 的不变式**否决** (见上面的实验记录) ⇒ **不可行**;
+                //   * (b) 是**误归因**: `gcc/text-art/widget.cc` 的
+                //     `vbox_widget::calc_req_size ()` 里 `std::max (result.w, child_req_size.w)`
+                //     的实参是 **`int`** (`.w` 是成员), 不是模板实例 ⇒ `std::max` 本该是
+                //     普通实例化。它没被单态化的真因是 **`size<canvas>` 这枚特化没有被隐式
+                //     实例化** ⇒ `result.w` 的表达式类型未知 ⇒ 推导失败 ⇒ 模板名原样留给
+                //     sema ⇒ 才报 `'max' not found in qualified name`。
+                //
+                // ⇒ D1091 实际是**四个缺口**, 修法分别在四处, 且**都不在「拼写」上**:
+                //
+                //   α. **别名目标未归一**: 类成员 typedef 的目标在 native 别名表里是
+                //      `Template { name: "size", args: [Class("class canvas")] }`
+                //      (短模板名 + `class ` 关键字前缀), 而注册表真身是
+                //      `text_art::size<text_art::canvas>` ⇒ 同一枚特化被叫成两个实例名
+                //      (`__dcc_template_size_text_art_canvas` vs
+                //      `__dcc_template_text_art_size_text_art_canvas`) ⇒ 一个说「不完整」、
+                //      一个说「有实例」。`instantiate_class` 内部**有** `canonical_name`
+                //      归一 (`src/cpp/template.rs`), 别名表这一格**没有**。
+                //      证据: `src/cpp/native.rs` 的 `merge_class_typedef` / `index_class_typedefs_only`
+                //      存的是未归一的原始目标。
+                //   β. **隐式实例化缺口** ([temp.inst]/2): 要求完整类型处 (成员访问 / 对象
+                //      定义 / 按值传参) 没触发类模板特化的实例化。最小复现 (17 行):
+                //      `text_art::canvas::my_size_t s1 {1,2}; return s1.w;`
+                //      ⇒ `invalid use of incomplete type '__dcc_template_size_text_art_canvas'`。
+                //      同一对象若经 `std::max(s1,s2)` 的**模板实参**, 推导反而把实例逼出来
+                //      ⇒ 通过 —— 这正是「加了 std::max 就过、不加就挂」的机制。
+                //   γ. **两条类型解析路径给出不同答案**: 同一个 `text_art::canvas::size_t`
+                //      声明, native 的别名折叠给出模板实例 `size<canvas>`, sema 的表达式
+                //      定型给出全局 `unsigned long` ⇒ 引用绑定检查报
+                //      `invalid initialization of reference of type 'const …size<canvas>&'
+                //      from expression of type 'unsigned long'` (两半类型不一致)。
+                //   δ. **类外成员定义的形参表不在类作用域** ([basic.scope.class]/2):
+                //      `canvas::canvas (size_t size, …)` 的 `size_t` 是**非限定**写法,
+                //      按标准它在**类作用域**内 ⇒ 应解析到 `canvas::size_t`; 当前解析到
+                //      全局 `size_t` ⇒ 报 `member access on non-class type: 对象是
+                //      unsigned long, 要求成员 'w' (使用点: canvas)` (TU `canvas`)。
+                //
+                // α/γ/δ 各自的修法都要**新立判据**而不是改拼写 ⇒ 本处维持末段口径现状。
+                //
+                // D1091 状态更新 (2026-11-17 晚, 本轮已落地四格):
+                //
+                //   δ. **已修** ⇒ D1098 (`src/cpp/sema.rs`): 类外成员定义的**形参表**在
+                //      **类作用域**里解析 ([basic.scope.class]/2)。落点:
+                //      `out_of_line_param_types_in_class` (折形参期间装 `current_class`,
+                //      折完成功与失败两条路都还原), 接进 `build_out_of_line_ctor` 与
+                //      `build_out_of_line_member_fn`。复现 `/tmp/d1091_q2.cpp` 由红转绿。
+                //   β. **已修** ⇒ D1099 (`src/cpp/native.rs`): 收集期 (`collect_template_refs_from_type`
+                //      的 `Class(n)` 臂) 新增「**限定写的成员别名**」穿透支 —— 只认带
+                //      `::` 的名字、只查 `TemplateRegistry::member_typedefs` 的精确键、
+                //      深度复用既有 `alias_depth`。根因: 收集期只看得见**裸名键**的
+                //      别名表 ⇒ 那枚特化**一次实例化请求都不发** (DCC_TPL_DEBUG 里连
+                //      `push_ref` 都没有) ⇒ sema 侧它只是枚从不完整的前向类。
+                //      ⇒ α 与 β 的**共同**成因 (别名目标 / 限定写法在收集期断链) 一并解决。
+                //   γ. **部分修** ⇒ D1100 (`src/cpp/sema.rs`): 限定名**首段**的查找按
+                //      [basic.lookup.qual]/1 **只考虑作用域持有者** (namespace/class/enum),
+                //      命中层里的变量/函数**跳过该层继续向外** ⇒ 一枚**同名形参**不再把
+                //      类名整个遮住 (GCC `gcc/text-art/ruler.cc` 的 `theme::cell_kind`)。
+                //      D1101 (同一文件): 限定名首段在**嵌套类**里还要能落到**外层类**上
+                //      ([class.nest]/1) —— 只落在这一格, 不碰成员访问链。
+                //   **仍未解** ⇒ 「局部变量声明里的 `canvas::size_t` 被剥成末段 `size_t`」
+                //      (本注释所在的那一格): sema 按非限定查找落到**全局** `size_t`
+                //      (`unsigned long`) ⇒ GCC `gcc/text-art/widget.cc` / `table.cc` 报
+                //      `cannot convert '__dcc_template_text_art_size_text_art_canvas' to
+                //      'unsigned long'`。
+                //      ⇒ 这一格**仍然不能改拼写** (D612 的形状件钉死末段口径), 必须走
+                //      「旁挂限定链的平行通道」: 属主信息要到达 sema, 但 `MangleType`
+                //      的**拼写**不许变。
+                //
+                // D1102 (2026-11-17 晚, **平行通道已落地**): 「旁挂限定链的平行通道」
+                // 已按上面的结论落地 —— 属主走 `DeclSpec::qual_path` 这一格, `ty` 的
+                // **拼写一个字都没改**。
+                //
+                // 落点:
+                //   * `DeclSpec::qual_path` (本文件) —— 本条声明的**书写限定链**
+                //     (`parts.join("::")`); `CppStmt::LocalVar` / `StaticLocal` 各带
+                //     一格副本 (`InitDeclarator::to_stmt` 复制)。
+                //   * `mangle::qualify_base_class_name` (`src/cpp/mangle.rs`) ——
+                //     **消费端**: 把类型树里的**基类名**换成限定形态, 指针 / 引用 /
+                //     数组 / cv 层逐层透传 (那些是**声明符**层级, 不携带名字)。
+                //   * `sema::nested_name_is_member_typedef` (`src/cpp/sema.rs`) 与
+                //     `TplEnv::member_alias_target` (`src/cpp/native.rs`) ——
+                //     **两个「只对类成员 typedef 生效」的判据** (见下)。
+                //
+                // **判据 (关键)**: 平行通道**只对「类成员 typedef」这一族生效**。
+                // 理由: D1091 的缺口**只在这一族** —— 它的目标是**类型**, 属主一丢
+                // 就落到**全局同名 typedef** (`size_t` ⇒ `unsigned long`)。
+                // 其余形态 (普通类 / 嵌套枚举 / 嵌套类) 的末段口径有既有不变式钉着:
+                //   * D619「基类名写成裸末段时, 属主上溯按唯一链还原 (`O::IB::g`)」;
+                //   * D31「同名嵌套枚举不许静默挑中」;
+                //   * D612「`q::H h;` 的 Class 末段口径不许跟着漂」。
+                // ⇒ **先按「不限形态」实现时, 这三条同时翻红** (实测 D619 与
+                //   `cpp_abi_template_group` 立刻红) ⇒ 收紧到「只对类成员 typedef」
+                //   之后回到 97/97 零新增。**这三条不变式就是本判据的来源。**
+                //
+                // 复现 (14 行最小件, `/tmp/d1091/pc1.cpp`):
+                //   namespace text_art {
+                //     template <class T> struct size { size (int w_, int h_) : w (w_), h (h_) {} int w; int h; };
+                //     class canvas { public: typedef size<class canvas> size_t; };
+                //   }
+                //   using namespace text_art;
+                //   struct w { canvas::size_t req;
+                //     void f () { const canvas::size_t r = req; (void) r; } };
+                // 修前: `cannot convert '__dcc_template_text_art_size_text_art_canvas' to
+                //       'unsigned long' in initialization`; 修后: rc=0。
+                // 证据: 那个 `unsigned long` 来自 **sema 的内建别名表**
+                //       (`sema.rs` 的 `"size_t" | "unsigned long" => ULong`), 不是用户的
+                //       全局 typedef —— 删掉全局 `typedef unsigned long size_t;` 仍报同一条。
+                //
+                // **仍未解 (本轮实测)**: 末段截断还伤到**函数式构造**那一族 ——
+                // `canvas::size_t (0, 0)` 被当成**裸名** `size_t` 的函数式转换
+                // ⇒ 报 `functional cast 'size_t' expects 0 or 1 argument`
+                // (GCC `gcc/text-art/widget.cc` / `table.cc` 的首错)。这一族要的是
+                // **parser 自己**分清「声明 / 函数式转换」并按 (qual, member) 解析,
+                // 属主信息在 parser 内部就够 —— 与本通道 (属主到 sema/native) 是两件事。
+                //
+                // D1091 回归修复 (2026-11-17): 恢复 (opts-diagnostic) 那一格 —— 全局限定的
+                // **裸名** (`::size_t` ⇒ parts=["", "size_t"]) 必须保留 `::`, 否则在**类作用域**
+                // 里被同名成员 typedef 遮蔽。
+                //
+                // 根因: D1091 的 (a) 实验 (把本处改成 `parts.join("::")`) 回退时**只改了主体、
+                // 没恢复这一格** ⇒ 全局限定的裸名掉回末段裸名口径。
+                // 复现: TU `gcc/text-art/canvas.cc` 里 `::size_t` 的用法拿到类内
+                //   `size<canvas>` (`typedef size<class canvas> size_t;`) ⇒ 类型不符;
+                //   另有 `array2` 实例 (`::size_t idx` 从 `get_idx` 的 `unsigned long`
+                //   转换失败)。
+                // 判据: 只有**两段**且首段为空 (纯全局限定) 才补 `::`; 多段限定链
+                //   (`::a::b`) 的属主还原由 lower 处理, 不动 (同 (opts-diagnostic) 原判据)。
+                // 证据: `git --no-pager diff src/cpp/parser.rs` 显示 HEAD 原有此格、工作区已删。
                 if parts.first().map(|s| s.is_empty()).unwrap_or(false) && parts.len() == 2 {
+                    // 全局限定: `::size_t` 的拼写**已经**带着属主 ⇒ 平行通道不需要它。
                     MangleType::Class(format!("::{}", last))
                 } else {
+                    // D1102: 属主走**平行通道** (`qual_path`), 不进 `ty` 的拼写 ——
+                    // D612 的末段口径 (形状件钉死 `q::H h;` ⇒ `Class("H")`) 一字不动。
+                    // 判据: 只有**真限定名**才记 (纯全局限定那一支上面已单独处理);
+                    // 拼法只有这一座 (`parts.join("::")`) —— 与 `parse_free_fn` 的
+                    // `qualified_class_prefix` 同一口径, 不另立第二份。
+                    qual_path = Some(parts.join("::"));
                     MangleType::Class(last)
                 }
             };
@@ -26721,7 +27142,8 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                             init,
                             is_volatile,
                             is_const,
-                        }
+                        
+                qual_path: None,}
                     } else {
                         CppStmt::LocalVar {
                             ty: fptr_ty,
@@ -26729,7 +27151,8 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                             init,
                             is_volatile,
                             is_const,
-                        }
+                        
+             qual_path: None,}
                     });
                 }
             }
@@ -26746,6 +27169,8 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             is_static,
             is_volatile,
             is_const,
+        
+            qual_path,
         };
         // D383: 后缀拼写 (`int const a = 1, b = 2;`) 的 cv 停在类型解析的尾部、
         // 或已被最内层 `*`/`&` 取走 (`int const *p, q;` 的 `q` 是 `const int`)。
@@ -31283,7 +31708,8 @@ mod tests {
             is_static: false,
             is_volatile: false,
             is_const: false,
-        };
+        
+            qual_path: None,};
         let dcl = |layers: &[DeclaratorLayer]| {
             InitDeclarator {
                 layers: layers.to_vec(),

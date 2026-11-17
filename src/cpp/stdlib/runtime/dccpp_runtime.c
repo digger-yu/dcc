@@ -32,8 +32,18 @@ extern void  _ZdlPv(void*);
 /* Itanium ABI: __cxa_atexit 的 DSO 句柄。正常由 crtbegin.o 提供。
  * 必须是**有地址的数据符号**: 链接期用 `--defsym=__dso_handle=0` 顶替会让 libc
  * 的 atexit() 把 GOT 项解析成地址 0, 一调用就段错误 (实测 xgcc --version 卡在
- * atexit(delete_temp_files))。这里给一枚真实的全局对象即可。 */
-void* __dso_handle = 0;
+ * atexit(delete_temp_files))。这里给一枚真实的全局对象即可。
+ *
+ * D1088: 这一枚必须是**弱符号** (weak)。两处链接场景对它的要求相反:
+ *   * dcc 自己链 xgcc: 走 `ld ... crt1.o crti.o ... crtn.o`, **不带** crtbegin.o
+ *     ⇒ 这一枚是唯一的定义 ⇒ 必须是**真符号** (且有地址, 见上)。
+ *   * 宿主 g++ 链 dcc 产物 (替身头交叉对照夹具 `tests/cpp_abi_gcc_cross_check.rs`
+ *     的链接行): g++ 的 crtbegin.o **自带**一枚强定义 ⇒ 两枚强定义撞车 ⇒
+ *     `multiple definition of '__dso_handle'` ⇒ 整组 EH 夹具链接期假红
+ *     (实测 `cpp_abi_eh_group` 六枚夹具全红, 与前端无关)。
+ * 弱符号同时满足两边: 有强定义时让给强的那枚 (crtbegin.o), 没有时用本枚。
+ * dcc 的 C 前端支持 `__attribute__((weak))` (实测产出 `nm` 为 `V` 弱符号)。 */
+__attribute__((weak)) void* __dso_handle = 0;
 
 /* =========================================================================
  * 公共类型: ostream / istream (在 <iostream> 头之前定义)
@@ -133,6 +143,16 @@ int dccpp_string_eq_cstr(const struct dccpp_string* a, const char* b) {
 
 char dccpp_string_at(const struct dccpp_string* s, size_t i) { return s->data[i]; }
 
+/* D1080 [string.capacity]/1 + [string.modifiers]: `pop_back()` 去掉末字符 (空串上
+ * 是 UB, 这里按「空则不动」处理, 与 vector 族的同款约定一致 —— 见
+ * dccpp_vector_pop_back)。GCC `gcc/text-art/styled-string.cc:120-122` 的
+ * `m_osc_string.back () == '\033'` + `m_osc_string.pop_back ();` 走这一条。 */
+void dccpp_string_pop_back(struct dccpp_string* s) {
+    if (!s || s->size == 0) return;
+    s->size -= 1;
+    s->data[s->size] = '\0';
+}
+
 void dccpp_string_clear(struct dccpp_string* s) {
     s->size = 0;
     if (s->data != s->buf) s->data[0] = '\0';
@@ -229,7 +249,7 @@ void dccpp_vector_pop_back(struct dccpp_vector* v) {
     if (v->dtor) v->dtor((char*)v->data + v->size * v->elem_size);
 }
 
-void* dccpp_vector_at(struct dccpp_vector* v, size_t i) {
+void* dccpp_vector_at(const struct dccpp_vector* v, size_t i) {
     return (char*)v->data + i * v->elem_size;
 }
 

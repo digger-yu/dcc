@@ -5,6 +5,10 @@
 // D183-1 (自包含): 本头的 extern "C" 块与 std::map::size() 都用 `size_t`.
 
 #include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_map;

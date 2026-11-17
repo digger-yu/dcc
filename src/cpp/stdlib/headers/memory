@@ -6,6 +6,10 @@
 // 也用 size_t -> 必须自己拉进 <cstddef>.
 
 #include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_unique_ptr;
@@ -47,6 +51,23 @@ namespace std {
         // 同一套内部表示; 少这一枚会让 GCC `opts-diagnostic.cc` 的
         // `return nullptr;` 报 `conversion from 'std::nullptr_t' to non-scalar type`。
         unique_ptr(void* p) : p_(p), dtor_(0) {}
+
+        // D1083 [unique.ptr.single.ctor]/2: `explicit unique_ptr(pointer p) noexcept`
+        // —— 必须能从 `T*` **裸指针**构造。实测复现: GCC `gcc/json.h:116` 的成员模板
+        //   `template<typename JsonType> void set(const char*, std::unique_ptr<JsonType>)`
+        // 在 `gcc/diagnostic-format-json.cc:400` 接 `std::move(children_array)` 时,
+        // dcc 把 `make_unique` 交回的句柄读回内层 `array*`, 因替身层只有
+        // `unique_ptr(void*)` 而报
+        //   `conversion from 'array *' to non-scalar type
+        //    '__dcc_template_std_unique_ptr_json_array' in call argument (使用点: set)`;
+        // `gcc/diagnostic-format-sarif.cc:913` 的 `set("properties", bag)` (`bag` 是
+        // `sarif_property_bag*`) 同因走这一枚 ⇒ 报 `no matching function for call to
+        // 'set(p_char, p_sarif_property_bag)': all template candidates were excluded`。
+        // 单一真源: 裸指针 -> unique_ptr 的转换**只在本头这一处**定义, 不要求每个
+        // 调用点手写 `unique_ptr<T>((void*)p)`; 与 `void*` 版同表示 (两枚 void*),
+        // 只是把 `T*` 按值收下再擦除, 不影响既有 `make_unique` / move 语义。
+        unique_ptr(T* p) : p_((void*)p), dtor_(0) {}
+
         unique_ptr(void* p, void* dtor) : p_(p), dtor_(dtor) {}
         // 派生 -> 基 的转移/拷贝构造 (布局一致, 仅位拷贝)
         template <typename U> unique_ptr(unique_ptr<U>&& o) : p_(o.p_), dtor_(o.dtor_) {}

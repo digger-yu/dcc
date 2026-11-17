@@ -211,8 +211,40 @@ INCS=(-I"$BUILD_TREE/gcc/probe-gen-include" -I"$BUILD_TREE/gcc" -I"$SRC/gcc"
       -I"$BUILD_TREE/libdecnumber" -I"$SRC/libbacktrace")
 [[ -d "$BUILD_TREE/gcc/probe-gen-include" ]] || INCS=("${INCS[@]:1}")
 
-# diagnostic.cc 的 make_unique 需要 pretty_printer 的类外构造实体 (pretty-print.cc);
-# initialize 里的 new file_cache() 需要 file_cache 的类外构造实体 (input.cc)。
+# ── 阶段 B: xgcc driver TU（全部用 dcc 编译） ─────────────────────────────
+#
+# TU 集合的**权威来源**是 GCC 自己的 `gcc/Makefile.in`, 不是手工挑的:
+#   * `OBJS-libcommon`      (Makefile.in:1852) —— 宿主公用对象 → libcommon.a
+#   * `OBJS-libcommon-target`(Makefile.in:1882) —— driver + 目标相关 → libcommon-target.a
+#   * `GCC_OBJS`            (Makefile.in:1307) —— gcc.o gcc-main.o ggc-none.o
+#                                                    gcc-urlifier.o options-urls.o
+#   * `c/gccspec.o`         (Makefile.in:2297) —— xgcc 链接行里的那一枚
+# `xgcc` 的链接行 (Makefile.in:2297) 就是
+#   `$(GCC_OBJS) c/gccspec.o libcommon-target.a $(LIBDEPS)`
+# 而 `libcommon.a` 来自 `$(OBJS-libcommon)`。历史上这里是一份手挑的 27 条清单,
+# 于是「driver 少一个 TU」这类缺口只能靠运行期崩溃倒推 (`colorize_init` 落在
+# `diagnostic-color.cc`, 不在清单里 ⇒ 链接期留 0 ⇒ 运行期 call 0)。
+# 改成按 Makefile 的清单列, 缺哪一枚就是**清单级**的确定事实, 不再靠猜。
+#
+# 归属对照 (清单 → Makefile 行):
+#   GCC_OBJS            : gcc.cc gcc-main.cc ggc-none.cc gcc-urlifier.cc options-urls.cc
+#   xgcc 链接行         : c/gccspec.cc
+#   OBJS-libcommon      : diagnostic-spec.cc diagnostic.cc diagnostic-color.cc
+#                         diagnostic-format-json.cc diagnostic-format-sarif.cc
+#                         diagnostic-format-text.cc diagnostic-global-context.cc
+#                         diagnostic-macro-unwinding.cc diagnostic-path.cc
+#                         diagnostic-show-locus.cc edit-context.cc pretty-print.cc
+#                         intl.cc json.cc json-parsing.cc sbitmap.cc vec.cc input.cc
+#                         hash-table.cc memory-block.cc selftest.cc
+#                         selftest-diagnostic.cc sort.cc selftest-diagnostic-path.cc
+#                         selftest-json.cc selftest-logical-location.cc
+#                         text-art/{box-drawing,canvas,ruler,selftests,style,
+#                         styled-string,table,theme,tree-widget,widget}.cc
+#   OBJS-libcommon-target: prefix.cc opts.cc opts-common.cc opts-diagnostic.cc
+#                         options.cc hooks.cc common/common-targhooks.cc
+#                         common/config/i386/i386-common.cc file-find.cc
+#                         spellcheck.cc opt-suggestions.cc
+#   另加                : errors.cc (GCC 的通用错误类; `progname` 等 driver 期符号)
 mapfile -t SRCS <<EOF
 $SRC/gcc/gcc.cc
 $SRC/gcc/gcc-main.cc
@@ -220,27 +252,54 @@ $SRC/gcc/ggc-none.cc
 $SRC/gcc/gcc-urlifier.cc
 $BUILD_TREE/gcc/options-urls.cc
 $SRC/gcc/c/gccspec.cc
+$SRC/gcc/diagnostic-spec.cc
+$SRC/gcc/diagnostic.cc
+$SRC/gcc/diagnostic-color.cc
+$SRC/gcc/diagnostic-format-json.cc
+$SRC/gcc/diagnostic-format-sarif.cc
+$SRC/gcc/diagnostic-format-text.cc
+$SRC/gcc/diagnostic-global-context.cc
+$SRC/gcc/diagnostic-macro-unwinding.cc
+$SRC/gcc/diagnostic-path.cc
+$SRC/gcc/diagnostic-show-locus.cc
+$SRC/gcc/edit-context.cc
+$SRC/gcc/pretty-print.cc
+$SRC/gcc/intl.cc
+$SRC/gcc/json.cc
+$SRC/gcc/json-parsing.cc
+$SRC/gcc/sbitmap.cc
+$SRC/gcc/vec.cc
+$SRC/gcc/input.cc
+$SRC/gcc/hash-table.cc
+$SRC/gcc/memory-block.cc
+$SRC/gcc/selftest.cc
+$SRC/gcc/selftest-diagnostic.cc
+$SRC/gcc/sort.cc
+$SRC/gcc/selftest-diagnostic-path.cc
+$SRC/gcc/selftest-json.cc
+$SRC/gcc/selftest-logical-location.cc
+$SRC/gcc/text-art/box-drawing.cc
+$SRC/gcc/text-art/canvas.cc
+$SRC/gcc/text-art/ruler.cc
+$SRC/gcc/text-art/selftests.cc
+$SRC/gcc/text-art/style.cc
+$SRC/gcc/text-art/styled-string.cc
+$SRC/gcc/text-art/table.cc
+$SRC/gcc/text-art/theme.cc
+$SRC/gcc/text-art/tree-widget.cc
+$SRC/gcc/text-art/widget.cc
 $SRC/gcc/prefix.cc
 $SRC/gcc/opts.cc
 $SRC/gcc/opts-common.cc
 $SRC/gcc/opts-diagnostic.cc
 $BUILD_TREE/gcc/options.cc
-$SRC/gcc/vec.cc
 $SRC/gcc/hooks.cc
 $SRC/gcc/common/common-targhooks.cc
 $SRC/gcc/common/config/i386/i386-common.cc
-$SRC/gcc/hash-table.cc
 $SRC/gcc/file-find.cc
 $SRC/gcc/spellcheck.cc
-$SRC/gcc/selftest.cc
 $SRC/gcc/opt-suggestions.cc
 $SRC/gcc/errors.cc
-$SRC/gcc/memory-block.cc
-$SRC/gcc/intl.cc
-$SRC/gcc/diagnostic-global-context.cc
-$SRC/gcc/diagnostic.cc
-$SRC/gcc/pretty-print.cc
-$SRC/gcc/input.cc
 EOF
 
 log ""
@@ -313,9 +372,9 @@ log "[汇总] dcc 编译成功 $OK / ${#SRCS[@]}，失败 $FAIL"
 check_disk
 
 # ── 阶段 C: 链接 xgcc 并查看版本 ──────────────────────────────────────────
-# PROBE_LINK=0 可关掉「部分 TU 成功时的探测性链接」。探测链接**不计入成功口径**，
-# 只把「已编出的 .o 能链成什么、--version 走到哪一步」如实写进报告，避免把
-# 阶段 A 的版本检查器误当成 gcc driver 来宣称成功。
+# 链接**始终**用「本轮编成功的那些 .o」—— 少一枚 TU 就少一批符号, 链接日志里的
+# 未解析符号清单与 `--version` 的崩溃点合起来就是「还缺什么」的精确读数。
+# 成功口径不变: 全部 TU 编出 **且** `xgcc --version` 退出码为 0 才算达成。
 PROBE_LINK="${PROBE_LINK:-1}"
 RT_OBJ=""
 if (( FAIL == 0 )) || (( PROBE_LINK == 1 )); then
@@ -329,19 +388,42 @@ link_xgcc() {
     link_dcc_objects "$out" "$@" "${rt[@]}" -lstdc++ -lgmp
 }
 
-if (( FAIL == 0 )); then
+# 本轮编成功的 .o (按 TU 清单顺序, 便于与链接日志对照)
+LINK_OBJS=()
+MISSING=()
+while IFS=$'\t' read -r name rc elapsed first; do
+    [[ -z "$name" ]] && continue
+    if [[ "$rc" == "rc=0" && -f "$OUT/obj/$name.o" ]]; then
+        LINK_OBJS+=("$OUT/obj/$name.o")
+    else
+        MISSING+=("$name")
+    fi
+done < "$OUT/tu_results.tsv"
+
+if (( ${#LINK_OBJS[@]} > 0 )); then
     log ""
-    log "=== 阶段 C: ld 链接 xgcc ==="
-    OBJS=()
-    for src in "${SRCS[@]}"; do OBJS+=("$OUT/obj/$(basename "$src" .cc).o"); done
-    if link_xgcc "$OUT/xgcc" "${OBJS[@]}" > "$OUT/log/xgcc-link.log" 2>&1; then
+    if (( ${#MISSING[@]} == 0 )); then
+        log "=== 阶段 C: ld 链接 xgcc (${#LINK_OBJS[@]} 个 TU 全齐) ==="
+    else
+        log "=== 阶段 C: ld 链接 xgcc (${#LINK_OBJS[@]}/${#SRCS[@]} 个 TU 已编出; 缺 ${#MISSING[@]} 枚: ${MISSING[*]}) ==="
+    fi
+    if link_xgcc "$OUT/xgcc" "${LINK_OBJS[@]}" > "$OUT/log/xgcc-link.log" 2>&1; then
         log "[OK] xgcc 链接成功"
+        # 未解析符号数: 「还缺什么」的量化读数 (链接器逐条报, 这里只记个数与样本)
+        nundef=$(grep -c "undefined reference to" "$OUT/log/xgcc-link.log" 2>/dev/null || echo 0)
+        log "[链接] 未解析符号 $nundef 条"
+        grep "undefined reference to" "$OUT/log/xgcc-link.log" 2>/dev/null \
+            | sed 's/.*undefined reference to //' | sort -u | head -20 | tee -a "$REPORT"
         "$OUT/xgcc" --version > "$OUT/log/xgcc-version.log" 2>&1
         xrc=$?
         tee -a "$REPORT" < "$OUT/log/xgcc-version.log"
         if (( xrc == 0 )); then
-            log "[DONE] 完整 dcc-only gcc 构建达成"
-            exit 0
+            if (( ${#MISSING[@]} == 0 )); then
+                log "[DONE] 完整 dcc-only gcc 构建达成"
+                exit 0
+            fi
+            log "[PARTIAL] xgcc --version 已正常输出, 但仍有 ${#MISSING[@]} 个 TU 未编出: ${MISSING[*]}"
+            exit 2
         fi
         log "[FAIL] xgcc --version 退出码=$xrc（链接产物已生成，运行仍被 dcc 缺口阻塞）"
         exit 2
@@ -349,27 +431,6 @@ if (( FAIL == 0 )); then
         log "[FAIL] xgcc 链接失败，见 $OUT/log/xgcc-link.log"
         tail -5 "$OUT/log/xgcc-link.log" | tee -a "$REPORT"
         exit 2
-    fi
-fi
-
-if (( PROBE_LINK == 1 )); then
-    log ""
-    log "=== 阶段 C' (探测，非成功口径): 用本轮已成功的 $OK 个 .o 试链 ==="
-    PROBE_OBJS=()
-    while IFS=$'\t' read -r name rc elapsed first; do
-        [[ "$rc" == "rc=0" && -f "$OUT/obj/$name.o" ]] && PROBE_OBJS+=("$OUT/obj/$name.o")
-    done < "$OUT/tu_results.tsv"
-    if (( ${#PROBE_OBJS[@]} > 0 )); then
-        if link_xgcc "$OUT/xgcc-probe" "${PROBE_OBJS[@]}" \
-                > "$OUT/log/xgcc-probe-link.log" 2>&1; then
-            log "[OK] 探测性链接成功 ($OK / ${#SRCS[@]} 个 TU) → $OUT/xgcc-probe"
-            timeout 10 "$OUT/xgcc-probe" --version > "$OUT/log/xgcc-probe-version.log" 2>&1
-            log "[探测] xgcc-probe --version 退出码=$? （0 才算可用；非 0 属已知限制）"
-            head -5 "$OUT/log/xgcc-probe-version.log" | tee -a "$REPORT"
-        else
-            log "[探测] 探测性链接失败，见 $OUT/log/xgcc-probe-link.log"
-            tail -5 "$OUT/log/xgcc-probe-link.log" | tee -a "$REPORT"
-        fi
     fi
 fi
 

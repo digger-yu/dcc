@@ -5,11 +5,15 @@
 // D183-1 (自包含): 本头的 extern "C" 块与 vector<T> 的各成员都用 `size_t`.
 
 #include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_vector;
 
-    dccpp_vector* dccpp_vector_new(size_t elem_size, void* dtor);
+    dccpp_vector* dccpp_vector_new(size_t elem_size, void (*dtor)(void*));
     void          dccpp_vector_free(dccpp_vector* v);
     size_t        dccpp_vector_size(const dccpp_vector* v);
     size_t        dccpp_vector_cap(const dccpp_vector* v);
@@ -17,7 +21,7 @@ extern "C" {
     void          dccpp_vector_reserve(dccpp_vector* v, size_t n);
     void          dccpp_vector_push_back_copy(dccpp_vector* v, const void* elem);
     void          dccpp_vector_pop_back(dccpp_vector* v);
-    void*         dccpp_vector_at(dccpp_vector* v, size_t i);
+    void*         dccpp_vector_at(const dccpp_vector* v, size_t i);
     void          dccpp_vector_clear(dccpp_vector* v);
     void          dccpp_vector_resize(dccpp_vector* v, size_t n);
 }
@@ -40,6 +44,35 @@ namespace std {
 
         vector() : p_(dccpp_vector_new(sizeof(T), 0)) {}
         ~vector() { dccpp_vector_free(p_); }
+
+        // D1090 [vector.ctor]/2 + /3: `vector(size_type n, const T& value)` ——
+        // **n 份 value**。缺这枚构造, `std::vector<int> v (n, 0)` 这类最常见的写法
+        // 会报 `no matching function for call to
+        // '__dcc_template_std_vector_int::__dcc_template_std_vector_int(unsigned int,
+        // int)'`。
+        //
+        // 实测复现: GCC `gcc/text-art/table.cc:53` 的
+        //   `table_dimension_sizes::table_dimension_sizes (unsigned num)
+        //      : m_requirements (num, 0)`
+        // (TU `table`; `table.h:68` 的成员是 `std::vector<int> m_requirements`)。
+        //
+        // 语义 ([vector.ctor]/2): 结果含 n 个**等于 value 的**元素。替身层的
+        // `T` 可能是类类型, 所以这里逐个**拷贝构造** (不是 memcpy) —— 元素若有
+        // 非平凡构造/析构, 位拷贝会漏掉构造与析构两次调用。
+        vector(size_type n, const T& value) : p_(dccpp_vector_new(sizeof(T), 0)) {
+            for (size_type i = 0; i < n; ++i) {
+                dccpp_vector_push_back_copy(p_, &value);
+            }
+        }
+
+        // D1090 [vector.ctor]/1: `vector(size_type n)` —— n 个**值初始化**的元素。
+        // 与上面那枚的唯一区别是初值: 值初始化 ⇒ `T()`。
+        vector(size_type n) : p_(dccpp_vector_new(sizeof(T), 0)) {
+            for (size_type i = 0; i < n; ++i) {
+                T v;
+                dccpp_vector_push_back_copy(p_, &v);
+            }
+        }
 
         vector(const vector& other) : p_(0) {
             size_t n = dccpp_vector_size(other.p_);
@@ -74,6 +107,18 @@ namespace std {
         size_t size() const  { return dccpp_vector_size(p_); }
         size_t capacity() const { return dccpp_vector_cap(p_); }
         int    empty() const { return dccpp_vector_empty(p_); }
+
+        // D1080 [vector.access]/1: `front()` / `back()` 取首/末元素的**引用**。
+        //
+        // 必须给引用而不是值: GCC `gcc/text-art/styled-string.cc:143` 的
+        // `m_out.back ().set_emoji_variant ();` 要**改**末元素 —— 给值的话
+        // 改的是临时量, 行为静默不对 (g++ 那一处是真的改末元素)。
+        T& front() { return *(T*)dccpp_vector_at(p_, 0); }
+        const T& front() const { return *(const T*)dccpp_vector_at((dccpp_vector*)p_, 0); }
+        T& back() { return *(T*)dccpp_vector_at(p_, dccpp_vector_size(p_) - 1); }
+        const T& back() const {
+            return *(const T*)dccpp_vector_at((dccpp_vector*)p_, dccpp_vector_size(p_) - 1);
+        }
 
         void reserve(size_t n) { dccpp_vector_reserve(p_, n); }
         void clear()           { dccpp_vector_clear(p_); }
