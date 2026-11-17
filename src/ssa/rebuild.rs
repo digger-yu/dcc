@@ -149,9 +149,16 @@ pub fn rebuild_block(func: &Function) -> Block {
     // 只有 `ssa::Function`, 没有 AST 原形，于是结构化重建只能硬发 —— 循环体内每个
     // `Branch` 的两臂都把下游路径各展开一遍，形成 2^N 份 AST (makeucnid.cc 的
     // `.text` 2 472 949 B vs g++ 4 142 B)。这里改走 CFG 直译: 每块恰好一次，控制流
-    // 用 Label + Goto 表达，步数与块数线性，且不依赖原形。有 EH 落地垫的函数暂不
-    // 启用 (垫区的发射顺序另有一套真源，见 `rebuild_eh_blocks`)。
-    let flat = func.eh_unwind_blocks.is_empty() && crate::ssa::has_multi_exit_cycle(func);
+    // 用 Label + Goto 表达，步数与块数线性，且不依赖原形。
+    //
+    // EH 落地垫不再是禁用平面化的理由：`rebuild_flat` 给**每一个**块都发 `Stmt::Label`
+    // (含垫块、EH 回入块与用户 goto 标签)，`push_inst_stmt` 统一翻译 `EhLandingPad` /
+    // `Invoke`，而 LSDA call-site 以标号寻址、发射后按 PC 排序 (见 eh_tables.rs) —— 垫块
+    // 在 .text 中的物理顺序不参与语义。旧代码用 `eh_unwind_blocks.is_empty()` 挡住这道
+    // 退路，导致带 try/局部析构的函数有 inexpressible 循环时硬发半截结构化 AST：实测
+    // gcc.cc::do_spec_1 (2 个垫块, while_cond.6 出口被判成 `expressible=false`) 把
+    // `while ((c = *p++))` 的 NUL 退出边接回循环体, p 越界 SIGSEGV (xgcc --version rc=139)。
+    let flat = crate::ssa::has_multi_exit_cycle(func);
     if std::env::var("DCC_LOOPDBG").is_ok() {
         eprintln!(
             "[loopdbg] rebuild fn={} flat={flat} blocks={} eh={}",
@@ -380,10 +387,15 @@ pub fn rebuild_block(func: &Function) -> Block {
         // 与体积爆炸同源（read_ucnid 62 次 / read_derived 65 次 /
         // write_context_switch 157 次）。结构化结果在这些函数上会把 phi/短路
         // 选错版本（实测 `flags` 表缺 C11 项），一律改走 CFG 直译。
-        if (rebuild_over_budget()
+        // 这道兜底同样不再排除带 EH 落地垫的函数（理由见文件开头 `flat` 那一段）：
+        // 对 inexpressible 循环硬发半截结构化 AST 是 xgcc do_spec_1 NUL 退出边接回
+        // 循环体的直接成因。`rebuild_flat` 的逐块 Label+Goto 与 `push_inst_stmt` 的
+        // EhLandingPad/Invoke 翻译对垫块同样成立，且这里 `truncate(decl_end)` 会把
+        // 上面 `rebuild_eh_blocks` 已补发的垫块一并撤掉，由平面化重新逐块发一次，
+        // 不会重复定义标号。
+        if rebuild_over_budget()
             || crate::ssa::loop_exit::needs_flat()
-            || rebuild_expansion_peak() > 1)
-            && func.eh_unwind_blocks.is_empty()
+            || rebuild_expansion_peak() > 1
         {
             items.truncate(decl_end);
             cx.visited.clear();
