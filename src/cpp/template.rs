@@ -9143,7 +9143,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             init,
             is_volatile,
             is_const,
-        } => {
+        
+            qual_path: _,} => {
             // M53: 局部变量**遮蔽**同名模板形参时整条不再替换 (`int N = 1;` 的
             // 初始化式按 C++ 作用域规则已经指向新变量)。
             if params.iter().any(|p| p == name) {
@@ -9153,7 +9154,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                     init: init.clone(),
                     is_volatile: *is_volatile,
                     is_const: *is_const,
-                };
+                
+                qual_path: None,};
             }
             CppStmt::LocalVar {
                 ty: substitute_type(ty, params, args),
@@ -9161,7 +9163,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                 init: init.as_ref().map(|x| substitute_expr(x, params, args)),
                 is_volatile: *is_volatile,
                 is_const: *is_const,
-            }
+            
+                qual_path: None,}
         },
         CppStmt::StaticLocal {
             ty,
@@ -9169,13 +9172,15 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             init,
             is_volatile,
             is_const,
-        } => CppStmt::StaticLocal {
+        
+            qual_path: _,} => CppStmt::StaticLocal {
             ty: substitute_type(ty, params, args),
             name: name.clone(),
             init: init.as_ref().map(|x| substitute_expr(x, params, args)),
             is_volatile: *is_volatile,
             is_const: *is_const,
-        },
+        
+                qual_path: None,},
         CppStmt::LocalVarList { spec, declarators } => {
             // 共享的 decl-specifier 替换一次; 每个 declarator 只替换自己的初始化式
             // (`*` / `&` / `[N]` 层级不携带模板名, 原样保留)。
@@ -9187,7 +9192,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                     is_static: spec.is_static,
                     is_volatile: spec.is_volatile,
                     is_const: spec.is_const,
-                },
+                
+                    qual_path: None,},
                 declarators: declarators
                     .iter()
                     .map(|d| InitDeclarator {

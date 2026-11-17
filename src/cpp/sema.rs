@@ -1287,6 +1287,24 @@ pub struct CxxSymbol {
     /// 这一位**不**表示「没有实体」: 类外给纯虚函数写了定义的, 实体照发
     /// (g++ 实测 `/tmp/d578b/b.o` 里 `T _ZN1B1fEv` 存在), 槽里仍是陷阱。
     pub is_pure_virtual: bool,
+    /// D1073 [dcl.link]/6: 这枚函数带 **C 语言链接** (声明在 `extern "C"` 块里,
+    /// 或带 `extern "C"` 说明符)。
+    ///
+    /// 唯一作用: **链接名不带重载后缀**。C 链接的函数名就是它的源名, 不做
+    /// 任何 mangling —— 这不是 dcc 的偷懒, 而是 C++ 的规定: `extern "C"` 的
+    /// 名字必须与 C 库里的那个符号逐字相同, 否则链不上。
+    ///
+    /// 为什么必须落在**符号**上而不是「按名字记一张表」: 同一个名字可以既有
+    /// C 链接的那一枚、又有 C++ 链接的重载 —— `gmp.h` 的 `__gmpz_init` 就是
+    /// 这一对 (`gcc/system.h` 的 `auto_mpz` 里有 `friend void __gmpz_init
+    /// (auto_mpz&) = delete;`)。按名字记表会把两枚一起当成 C 链接, 于是
+    /// C++ 那枚也丢了后缀、与 C 那枚撞名; 而只给 C++ 那枚加后缀才是对的
+    /// (g++ 实测: `foo` 与 `_Z3fooRi`)。
+    ///
+    /// 另一条必须分清的: **显式 `__asm("name")` 链接名优先于这一位**
+    /// (D181)。glibc 的 `__asm("strchr")` 是「C 链接 + 显式链接名」两件事叠加,
+    /// 显式那件更具体。
+    pub has_c_linkage: bool,
 }
 
 // === 作用域 ===
@@ -1321,6 +1339,20 @@ pub struct Scope {
     /// namespace 符号 (避免与第二遍重复登记同一命名空间), 但作用域链仍必须
     /// 携带名字, 否则该遍登记的类无法推出限定名。见 `qualified_class_name`。
     pub ns_name: Option<String>,
+    /// D1074 [namespace.udir]/2: 本作用域里的 **using-directive** (`using
+    /// namespace N;`) 所指名的那些命名空间的作用域。
+    ///
+    /// 「被指名的命名空间里的名字, **as if they were members of the
+    /// containing namespace**」—— 所以查找时它们与本作用域**自有**的名字是
+    /// **同一轮**候选: 本作用域没有命中就接着问它们, 而不是跳过本作用域去
+    /// 外层找。
+    ///
+    /// 为什么必须落在**作用域**上而不是全局一张表: using-directive 只在它
+    /// 出现的那一层 (及其内层) 生效, 且同名指令可以出现在不同作用域。GCC
+    /// `gcc/text-art/*.cc` 整族都靠 `using namespace text_art;` 才能写出
+    /// `canvas::canvas (…)` 这种类外定义 —— dcc 过去直接不支持 using-directive,
+    /// 于是这一族 11 个 TU 全停在 `unknown class 'canvas'`。
+    pub using_directives: Vec<ScopeId>,
 }
 
 impl Scope {
@@ -1332,6 +1364,7 @@ impl Scope {
             owner_symbol: None,
             symbols: HashMap::new(),
             ns_name: None,
+            using_directives: Vec::new(),
         }
     }
 
@@ -1475,6 +1508,17 @@ pub struct Sema {
     /// 唯一编号把「靠作用域区分」这个隐式依赖彻底拿掉; 前缀仍用 `__for_` 词干,
     /// 让调试器里读得出这是标准给 `__range`/`__begin`/`__end` 起的那三个名字。
     range_for_counter: usize,
+    /// D1073: 当前正在 **C 语言链接上下文**里的嵌套层数。
+    ///
+    /// `extern "C" { … }` 块内**直接声明**的实体带 C 语言链接
+    /// ([dcl.link]/6); 这一位在进入块时加一、退出时减一, 块内登记的函数
+    /// 符号据此打上 [`CxxSymbol::has_c_linkage`]。
+    ///
+    /// 为什么用「深度」而不是一位布尔: 链接规范可以嵌套 (`extern "C" { extern
+    /// "C++" { … } }`), 内层的 `extern "C++"` 要能把外层的 C 链接**盖掉**
+    /// ([dcl.link]/2: 同时给 C 与 C++ 时以 C++ 为准)。深度计数天然支持
+    /// 「进入时判断、出栈时恢复」这一对操作。
+    c_linkage_depth: usize,
     /// 当前函数内由 `T(args...)` 匿名临时量登记的栈上槽位符号
     /// (在 build_function 结束时统一发射为函数体最前面的 Decl 语句)
     func_temps: Vec<SymbolId>,
@@ -2406,6 +2450,7 @@ impl Sema {
             current_fn_is_const: false,
             static_local_counter: 0,
             range_for_counter: 0,
+            c_linkage_depth: 0,
             func_temps: Vec::new(),
             fn_param_defaults: HashMap::new(),
             temp_counter: 0,
@@ -2920,6 +2965,22 @@ impl Sema {
         }
     }
 
+    /// D1073 [dcl.link]/6: 若当前处于 **C 语言链接上下文**里 (`extern "C"` 块内),
+    /// 给这枚函数符号打上 [`CxxSymbol::has_c_linkage`]。
+    ///
+    /// 唯一作用在链接名那一侧: C 链接的函数名就是源名, **不带**重载后缀。
+    /// 这一位必须打在**符号**上 —— 同一个名字可以既有 C 链接的那一枚、又有
+    /// C++ 链接的重载 (`gmp.h` 的 `__gmpz_init` 与 `gcc/system.h` 里
+    /// `friend void __gmpz_init (auto_mpz&) = delete;` 就是这一对)。
+    fn mark_c_linkage_if_in_c_context(&mut self, sym: SymbolId) {
+        if self.c_linkage_depth == 0 {
+            return;
+        }
+        if let Some(s) = self.get_symbol_mut(sym) {
+            s.has_c_linkage = true;
+        }
+    }
+
     /// 创建新符号并加入当前作用域
     pub fn add_symbol(
         &mut self,
@@ -2985,6 +3046,7 @@ impl Sema {
             is_ctor_template: false,
             is_scoped: false,
             is_pure_virtual: false,
+            has_c_linkage: false,
         };
         self.symbols.push(sym);
         self.scopes[scope.0].add_symbol(name, id);
@@ -3061,11 +3123,79 @@ impl Sema {
 
     // --- name lookup ---
 
+    /// D1074 [namespace.udir]/2: 沿 **using-directive** 链找名字。
+    ///
+    /// `using namespace N;` 让 N 里的名字「as if they were members of the
+    /// containing namespace」。两个细节必须在这里落:
+    /// * **递归**: 被指名的命名空间**自己**的 using-directive 同样生效
+    ///   (`using namespace A;` 且 A 里有 `using namespace B;` ⇒ B 的名字也可见)。
+    /// * **环**: 指令可以互相指向 (`A` 指 `B`、`B` 指 `A`), 必须有终止条件。
+    ///
+    /// 命中结果按「先本作用域自有、后 using-directive」的次序拼接; 同一个命名空间
+    /// 被多条指令指到时只算一次 (`seen`), 否则同一个实体会被数成多个候选。
+    fn lookup_via_using_directives(&self, scope: ScopeId, name: &str) -> Vec<SymbolId> {
+        let mut out: Vec<SymbolId> = Vec::new();
+        let mut seen: Vec<ScopeId> = Vec::new();
+        self.collect_via_using_directives(scope, name, &mut out, &mut seen, 0);
+        out
+    }
+
+    fn collect_via_using_directives(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        out: &mut Vec<SymbolId>,
+        seen: &mut Vec<ScopeId>,
+        depth: usize,
+    ) {
+        // 环保护: using-directive 互相指向时靠 `seen` 收敛, `depth` 是第二道闸
+        // (同一命名空间经不同路径重复到达时 `seen` 已拦, 这里只防病态深度)。
+        if depth > 64 {
+            return;
+        }
+        let dirs = &self.scopes[scope.0].using_directives;
+        for &ns in dirs {
+            if seen.contains(&ns) {
+                continue;
+            }
+            seen.push(ns);
+            if let Some(syms) = self.scopes[ns.0].lookup_local(name) {
+                for &s in syms {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+            self.collect_via_using_directives(ns, name, out, seen, depth + 1);
+        }
+    }
+
     /// 非限定名字查找: 从当前作用域向上查找
     pub fn lookup_unqualified(&self, name: &str) -> Vec<SymbolId> {
+        self.lookup_unqualified_impl(name, true)
+    }
+
+    /// D1096: [`Self::lookup_unqualified`] 的**内部实现** —— `allow_nested_static`
+    /// 决定要不要走「外层嵌套类静态成员」那一跳 ([`Self::lookup_enclosing_nested_static`])。
+    ///
+    /// **为什么要有这一格**: 那一跳**只返回静态成员 (Method)** —— 它的判据是
+    /// `si.is_static && matches!(si.kind, CxxSymbolKind::Method)`
+    /// (见 [`Self::lookup_enclosing_nested_static`]) ⇒ 对「找一枚**类**符号」的调用者
+    /// ( [`Self::class_symbol_named`] ) **必然是空**, 纯无用。
+    ///
+    /// 而它同时是**无限递归**的来源: `class_symbol_named (owner)` →
+    /// `lookup_unqualified (owner)` → 「外层嵌套类静态成员」那一跳 → 又一次
+    /// `class_symbol_named (同一个 owner)` ⇒ 逐层下探的 `for _ in 0..32` 上限在
+    /// **每一层重新计数**, 根本兜不住。
+    ///
+    /// 实测 (D1091 (a) 落地后暴露): GCC `gcc/json.cc` 编译时
+    /// `class_symbol_named` 对同一个名字
+    /// `__dcc_template_hash_map_…_iterator` 递归 **559171** 次 ⇒ 栈溢出 (SIGSEGV)。
+    /// 关掉那一跳 (只对 `class_symbol_named` 关) ⇒ 递归消失, 且因它对「找类」
+    /// 本就只返回空集 ⇒ **既有语义一字未变**。
+    fn lookup_unqualified_impl(&self, name: &str, allow_nested_static: bool) -> Vec<SymbolId> {
         let mut scope = Some(self.current_scope);
-        while let Some(sid) = scope {
-            let s = &self.scopes[sid.0];
+        while let Some(sid) = scope {            let s = &self.scopes[sid.0];
             if let Some(syms) = s.lookup_local(name) {
                 // D1066 [basic.lookup.unqual] + [class.member.lookup]/1: 成员函数体里
                 // 类成员**遮蔽**外层 (含全局) 同名名字。词法链先撞到命名空间/全局的
@@ -3083,6 +3213,19 @@ impl Sema {
                     }
                 }
                 return syms.to_vec();
+            }
+            // D1074 [namespace.udir]/2: 本作用域的 using-directive 引入的名字
+            // 「as if they were members of the containing namespace」—— 与本作用域
+            // **自有**的名字是同一轮候选。所以本作用域自有名字没命中时, 接着问
+            // 它们, 而不是径直去外层作用域找。
+            //
+            // 这一格对**限定名**的首段同样生效 ([basic.lookup.qual]/1 的首段查找
+            // 走的就是非限定查找规则): `using namespace text_art;` 之后
+            // `canvas::canvas (…)` 的 `canvas` 正是靠这一格找到的 —— GCC
+            // `gcc/text-art/*.cc` 整族都这么写。
+            let via_using = self.lookup_via_using_directives(sid, name);
+            if !via_using.is_empty() {
+                return via_using;
             }
             scope = s.parent;
         }
@@ -3109,9 +3252,15 @@ impl Sema {
         // 「摊平名 -> 外层实例名」, 沿它逐级上跳, 用类作用域唯一真源
         // `static_member_of_class_scope` 查静态成员。这是所有既有兜底之后的最后一跳,
         // 普通类行为逐字不变。只接静态成员: 非静态外层成员在无 this 对象时不得猜。
-        let nested = self.lookup_enclosing_nested_static(class_id, name);
-        if !nested.is_empty() {
-            return nested;
+        // D1096: 「外层嵌套类静态成员」那一跳只对**成员名查找**有意义 (它只返回
+        // 静态 Method); 找**类**符号的调用者 (class_symbol_named) 走它必然落空,
+        // 而它会经 `class_symbol_named` 绕回本函数 ⇒ 无限递归。判据见
+        // [`Self::lookup_unqualified_impl`]。
+        if allow_nested_static {
+            let nested = self.lookup_enclosing_nested_static(class_id, name);
+            if !nested.is_empty() {
+                return nested;
+            }
         }
         // D1068: dcc 合成的函数模板实例名 (`__dcc_tplfn_…`) 全局唯一, 但它的声明
         // 孪生体可能落在与「懒构建的类成员体」不同的命名空间 scope 里 (实测
@@ -3193,6 +3342,118 @@ impl Sema {
         )
     }
 
+    /// D1100 [basic.lookup.qual]/1: 限定名**首段**的查找**只考虑 namespace / type /
+    /// template 名**, 命中层里那些**不是**作用域持有者的名字 (变量 / 函数 / 枚举量)
+    /// **不参与**这一轮查找, 查找**继续向外**。
+    ///
+    /// 根因: 旧实现是「先做一次普通非限定查找, 再把结果按作用域持有者过滤」
+    /// ⇒ 一枚**同名形参**会把类名**整个遮住** ⇒ `theme::cell_kind` 报
+    /// `'theme' not found in qualified name`。
+    ///
+    /// 复现 (GCC `gcc/text-art/ruler.cc`, `x_ruler::paint_to_canvas`):
+    /// ```cpp
+    /// void x_ruler::paint_to_canvas (canvas &canvas, const theme &theme)
+    /// {
+    ///   enum theme::cell_kind inner_left_kind;   // ← 这里的 `theme` 是**形参**
+    ///   …
+    /// }
+    /// ```
+    /// `theme` (类 `text_art::theme`) 与形参 `theme` 同名 ⇒ 旧查找在**函数作用域**
+    /// 就命中了形参, 过滤后为空 ⇒ 再回落到全局作用域也找不到 (类在 `text_art` 里,
+    /// 靠 `using namespace text_art;` 可见) ⇒ 硬错。
+    /// `DCC_SEMA_TRACE` 打出 `QUALFAIL path=[theme::cell_kind] name=X_RULER_MIDDLE
+    /// idx=0 in=paint_to_canvas` —— 正是这一格。
+    ///
+    /// 判据:
+    /// * 只在**限定名首段**这一格生效; 后续段 (`lookup_qualified`) 逐字不动。
+    /// * 「作用域持有者」沿用既有的 [`Self::is_scope_owning_name`]
+    ///   (namespace / class / enum), 不另立一套 —— 免得两套口径抢同一份事实。
+    /// * 查找**顺序与遮蔽规则**照抄 [`Self::lookup_unqualified_impl`]
+    ///   (逐层向外; 命中层是 namespace / global 时先问一次当前类及其基类;
+    ///   本层 via using-directive 引入的名字与本层自有名字同一轮候选),
+    ///   只是每一层**只看**作用域持有者 —— 于是「内层有同名变量」不再**终止**查找,
+    ///   而是**跳过**该层继续向外 (这正是标准要的: 变量不参与这一轮查找)。
+    /// 证据: [basic.lookup.qual]/1「the name before `::` … considers only
+    ///   namespace, type, and template names」⇒ 被跳过的名字不**终止**查找。
+    fn lookup_qualifier_first(&self, name: &str) -> Vec<SymbolId> {
+        let keep = |syms: Vec<SymbolId>| -> Vec<SymbolId> {
+            syms.into_iter()
+                .filter(|&s| self.is_scope_owning_name(s))
+                .collect()
+        };
+        let mut scope = Some(self.current_scope);
+        while let Some(sid) = scope {
+            let s = &self.scopes[sid.0];
+            let local: Vec<SymbolId> = s
+                .lookup_local(name)
+                .map(|v| v.to_vec())
+                .map(keep)
+                .unwrap_or_default();
+            if !local.is_empty() {
+                // D1066 [class.member.lookup]/1: 命中层是 namespace / global 时,
+                // 当前类及其基类里的同名成员**遮蔽**外层名字 —— 这里只认作用域持有者。
+                if matches!(s.kind, ScopeKind::Namespace | ScopeKind::Global) {
+                    if let Some(c) = self.current_class {
+                        let (class_syms, _ambiguous) = self.lookup_in_class(c, name);
+                        let owned = keep(class_syms);
+                        if !owned.is_empty() {
+                            return owned;
+                        }
+                    }
+                }
+                return local;
+            }
+            // D1074 [namespace.udir]/2: 本作用域的 using-directive 引入的名字与本作用域
+            // 自有的名字是**同一轮**候选 ⇒ 本层自有名字没命中时接着问它们。
+            let via_using = keep(self.lookup_via_using_directives(sid, name));
+            if !via_using.is_empty() {
+                return via_using;
+            }
+            scope = s.parent;
+        }
+        // 词法链走完 ⇒ 兜底问当前类及其全部基类 (与 `lookup_unqualified_impl` 同姿态)。
+        if let Some(c) = self.current_class {
+            let (class_syms, _ambiguous) = self.lookup_in_class(c, name);
+            let owned = keep(class_syms);
+            if !owned.is_empty() {
+                return owned;
+            }
+            // D1101 [class.nest]/1 + [class.member.lookup]/1: **嵌套类**的作用域链含
+            // **外层类**的作用域 ⇒ 限定名的首段 (`theme::cell_kind` / `label_kind::X`)
+            // 在**嵌套类**里也要能落到外层类上。
+            //
+            // 根因: GCC `gcc/text-art/ruler.cc:272` `x_ruler::label::label (…)` 是
+            // **嵌套类** `x_ruler::label` 的构造器, 体里写
+            // `label_kind::TEXT_WITH_BORDER` ⇒ `label_kind` 是**外层类** `x_ruler` 的
+            // 嵌套枚举 ⇒ `QUALFAIL path=[label_kind] name=TEXT_WITH_BORDER idx=0 in=label`。
+            //
+            // 判据: 这一格**只**落在**限定名首段**上 —— 查到的是「一段**作用域持有者**」
+            // (namespace / class / enum), **不是**一个要拿去做成员访问的成员 ⇒
+            // 不经过 `adjust_pointer_to_member_base` 的「成员须属于本类层次」那一格
+            // ⇒ 与 D1101 前一轮把这一格放进 `lookup_in_class` 的做法**不同**
+            // (那一轮会让 `is_empty` 这类外层静态成员被当成内层成员, 触发
+            //  `member does not belong to this class hierarchy` ⇒ 已回退)。
+            // 走法: 沿 scope 链向外, 只在**仍是 `ScopeKind::Class`** 的层上查
+            // (非嵌套类的那一层父作用域是命名空间 / 全局 ⇒ 逐字不变)。
+            let class_scope = match self.class_scope(c) {
+                Some(s) => s,
+                None => return Vec::new(),
+            };
+            let mut outer = self.scopes[class_scope.0].parent;
+            while let Some(sid) = outer {
+                if !matches!(self.scopes[sid.0].kind, ScopeKind::Class) {
+                    break;
+                }
+                let found = keep(self.lookup_qualified(sid, name));
+                if !found.is_empty() {
+                    return found;
+                }
+                outer = self.scopes[sid.0].parent;
+            }
+        }
+        Vec::new()
+    }
+
     /// 解析限定名**单个路径段**的候选符号。
     ///
     /// 首段 (`first == true`) 按 [basic.lookup.qual] 从当前作用域向外做普通
@@ -3202,11 +3463,9 @@ impl Sema {
         if !first {
             return self.lookup_qualified(scope, part);
         }
-        let outward: Vec<SymbolId> = self
-            .lookup_unqualified(part)
-            .into_iter()
-            .filter(|&s| self.is_scope_owning_name(s))
-            .collect();
+        // D1100: 首段按 [basic.lookup.qual]/1 **只考虑作用域持有者**, 命中层里的
+        // 变量 / 函数**跳过**该层继续向外 (而不是「先查后滤」把类名整个遮掉)。
+        let outward: Vec<SymbolId> = self.lookup_qualifier_first(part);
         if outward.is_empty() {
             let direct = self.lookup_qualified(scope, part);
             if !direct.is_empty() {
@@ -3323,7 +3582,7 @@ impl Sema {
     /// 成员初值里的 `traits<T>::s` 三处都问同一个问题, 不该各写一份查法。
     fn class_symbol_named(&self, name: &str) -> Option<SymbolId> {
         let direct = self
-            .lookup_unqualified(name)
+            .lookup_unqualified_impl(name, false)
             .into_iter()
             .find(|&s| matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::Class)));
         if direct.is_some() {
@@ -5108,6 +5367,49 @@ impl Sema {
     /// 模板实例化产生的嵌套 typedef (`iterator_traits<int*>::value_type`),
     /// 也支持嵌套类 (`Outer::Inner`)。`qual` 允许含 `::`, 此时额外用最后一段
     /// 回查 (parser 常把限定类名降为短名)。
+    /// D1102: `qual::member` 是不是**类成员 typedef**。
+    ///
+    /// 判据: 属主类的作用域里有一枚 `TypeAlias` 符号叫 `member`。
+    /// 头段取**短名** (与 `member_alias_status` 的 `head_short` 逐字同一),
+    /// 候选类按 `resolve_nested_type_name` 同一姿态取 (先同名 Class 符号,
+    /// 再 `lookup_unqualified` 兜底)。
+    ///
+    /// 为什么要有这一格: D1091 的缺口**只在「类成员 typedef」这一族** ——
+    /// 它的目标是**类型**, 属主一丢就落到**全局同名 typedef**。
+    /// 其余形态 (普通类 / 嵌套枚举 / 嵌套类) 的末段口径有既有不变式钉着:
+    /// D619「裸末段的属主上溯」与 D31「同名嵌套枚举不许静默挑中」
+    /// ⇒ 平行通道对它们**一律不生效**, 行为逐字不变。
+    fn nested_name_is_member_typedef(&self, qual: &str, member: &str) -> bool {
+        let tail = qual.rsplit("::").next().unwrap_or(qual);
+        let mut owners: Vec<SymbolId> = self
+            .symbols
+            .iter()
+            .filter(|s| s.name == qual && matches!(s.kind, CxxSymbolKind::Class))
+            .map(|s| s.id)
+            .collect();
+        if owners.is_empty() && tail != qual {
+            owners = self
+                .lookup_unqualified(tail)
+                .into_iter()
+                .filter(|&id| {
+                    matches!(self.get_symbol(id).map(|s| s.kind), Some(CxxSymbolKind::Class))
+                })
+                .collect();
+        }
+        for owner in owners {
+            let Some(scope) = self.class_scope(ClassId::from(owner)) else {
+                continue;
+            };
+            let syms = self.lookup_qualified(scope, member);
+            if syms.iter().any(|&s| {
+                matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::TypeAlias))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn resolve_nested_type_name(&self, qual: &str, member: &str) -> Option<CxxType> {
         let tail = qual.rsplit("::").next().unwrap_or(qual);
         let mut candidates = vec![qual];
@@ -6401,6 +6703,29 @@ impl Sema {
         {
             if then_to == else_to {
                 return CxxType::ptr_cv(then_cv.union_with(*else_cv), then_to.clone());
+            }
+            // D1093 [expr.cond]/4: 一支是**指向 `void` 的指针**、另一支是**指向对象
+            // 类型的指针**时, 复合指针类型是 `void *` —— 不是「取 then」。
+            //
+            // 实测复现: GCC `gcc/sort.cc:267` 的
+            //   `void *buf = bufsz <= sizeof scratch ? scratch : xmalloc (bufsz);`
+            // (`scratch` 是 `long long[32]`, 退化成 `long long *`; `xmalloc` 返回
+            // `void *`)。从前一律「取 then」⇒ 公共类型被读成 `long long *` ⇒ else 那一支
+            // 的 `void *` 往 `long long *` 转不上去 ⇒ 报
+            //   `invalid conversion from 'void *' to 'long long *' in conditional
+            //    expression (使用点: gcc_qsort)`
+            // (TU `sort` 的首错)。
+            //
+            // 所指 cv 取两支的并集, 所指类型统一为 `void`
+            // ([expr.type]/4: `T1 *` 与 `T2 *` (T1≠T2) 的复合指针类型是 `cv void *`,
+            // cv 取两支所指 cv 的并集)。
+            let then_is_void = matches!(then_to.as_ref(), CxxType::Void);
+            let else_is_void = matches!(else_to.as_ref(), CxxType::Void);
+            if then_is_void != else_is_void {
+                return CxxType::ptr_cv(
+                    then_cv.union_with(*else_cv),
+                    Box::new(CxxType::Void),
+                );
             }
         }
         // 两支是**不同的 unscoped 枚举**时同样不能「取 then」: [expr.cond]/2 走的是
@@ -10747,7 +11072,8 @@ impl Sema {
                 init: Some(range_expr.clone()),
                 is_volatile: false,
                 is_const: false,
-            })?;
+            
+                qual_path: None,})?;
             let mut head = vec![range_decl];
             let range_ty = self
                 .lookup_unqualified(&range_name)
@@ -10816,7 +11142,8 @@ impl Sema {
                     init: Some(init),
                     is_volatile: false,
                     is_const: false,
-                })?);
+                
+                    qual_path: None,})?);
             }
 
             // 4) `range-declaration = *__begin;` 作为体内第一条语句 —— 循环变量的
@@ -10832,7 +11159,8 @@ impl Sema {
                 )),
                 is_volatile: loop_vol,
                 is_const: loop_const,
-            });
+            
+                qual_path: None,});
             stmts.extend(body.stmts.iter().cloned());
             let inner = CppBody {
                 stmts,
@@ -15501,7 +15829,29 @@ impl Sema {
                 init,
                 is_volatile,
                 is_const,
+                qual_path,
             } => {
+                // D1102: 源上写的是**限定名** (`canvas::size_t`) ⇒ 属主走这一格平行通道:
+                // 把类型树里的**基类名**换成限定形态, 让下面的类型解析走**限定链**那条
+                // 唯一真源 (`resolve_nested_type_name` ⇒ 命中类成员 typedef)。
+                // 根因: 末段口径 (D612) 让 AST 里只剩裸名 `size_t` ⇒ 非限定查找落到
+                // **全局** `size_t` (`unsigned long`) ⇒ 报
+                // `cannot convert '__dcc_template_text_art_size_text_art_canvas' to
+                // 'unsigned long'` (GCC `gcc/text-art/widget.cc` / `table.cc`)。
+                // 判据: `ty` 的**拼写**一个字节都没改 (D612 的形状件逐字通过);
+                // 只有**解析**时用的那份类型带上了属主。
+                let ty_qualified = match qual_path.as_deref() {
+                    Some(q) if q.contains("::") => {
+                        let pos = q.rfind("::").unwrap_or(0);
+                        if self.nested_name_is_member_typedef(&q[..pos], &q[pos + 2..]) {
+                            crate::cpp::mangle::qualify_base_class_name(ty, Some(q))
+                        } else {
+                            ty.clone()
+                        }
+                    }
+                    _ => ty.clone(),
+                };
+                let ty = &ty_qualified;
                 // 计算变量类型 + (可选的) 已预先 build 的 init expr
                 // Auto/DecltypeAuto: 优先检测 ctor call 模式, 否则从 init 推导
                 let mut materialized_decl: Option<HirStmtId> = None;
@@ -21322,6 +21672,56 @@ impl Sema {
         Ok(out)
     }
 
+    /// D1098 [basic.scope.class]/2: **类外成员定义的形参表也在类作用域里查找**。
+    ///
+    /// 根因: 类外成员定义 (`canvas::canvas (size_t s) : … { }`) 的形参类型是
+    /// **非限定**写法, 按 [basic.scope.class]/2 它们与类内那条声明落在**同一个**
+    /// 类作用域里 ⇒ `size_t` 必须解析到**类成员 typedef** `canvas::size_t`。
+    /// 旧实现却在 `self.current_class` 还没装上本类时就折形参类型
+    /// (`build_out_of_line_ctor` / `build_out_of_line_member_fn` 两处), 于是
+    /// `size_t` 落到**全局** `size_t` (= `unsigned long`) ⇒ 同一实体在类内声明与
+    /// 类外定义上得到**两个不同的形参类型** ⇒ 符号匹配不上 / 调用点重载决议失败。
+    ///
+    /// 复现 (14 行, `/tmp/d1091_q2.cpp`):
+    /// ```cpp
+    /// template <class T> struct size { size(int w_,int h_):w(w_),h(h_){} int w; int h; };
+    /// class canvas { public:
+    ///   typedef size<class canvas> size_t;
+    ///   canvas (size_t s);
+    ///   size_t get () const { return m_s; }
+    /// private: size_t m_s; };
+    /// canvas::canvas (size_t s) : m_s (s) {}
+    /// ```
+    /// g++ 通过; 旧 dcc 报
+    /// `no matching function for call to
+    ///  '__dcc_template_text_art_size_text_art_canvas::…(unsigned long)'
+    ///  while initializing member 'm_s' (使用点: canvas)` —— 即**类内声明**取到的是
+    /// `size<class canvas>`, **类外定义**取到的是 `unsigned long`, 两半对不上。
+    ///
+    /// 判据: 只在**折形参类型**这一小段里把 `current_class` 指到本类, 折完立刻还原。
+    /// * 为什么限于形参表: [basic.scope.class]/2 约束的是「类作用域里用的名字」;
+    ///   形参表是本类声明的**一部分** ([class.member]/1), 而**返回类型**在类外定义里
+    ///   写在限定名**之前** (`T S::f ()` 的 `T` 属于外层作用域, 不是类作用域) ⇒
+    ///   返回类型不在这格管辖内, 不动它 (g++ 实测: `T S::f ()` 的 `T` 走外层作用域)。
+    /// * 为什么必须还原: `current_class` 还决定**体内**非限定查找的起点
+    ///   (见 `lookup_unqualified`), 不还原会把形参折的语境漏给后面的步骤。
+    /// 证据: `out_of_line_param_types` → `convert_param_ty` → `convert_type` 的
+    ///   `MangleType::Class(name)` 臂 → `lookup_unqualified(name)`, 而
+    ///   `lookup_unqualified_impl` 正是靠 `self.current_class` 决定要不要问
+    ///   `lookup_in_class` (成员 typedef 在那里) —— 装上本类即命中 `canvas::size_t`。
+    fn out_of_line_param_types_in_class(
+        &mut self,
+        class_id: ClassId,
+        params: &[(String, crate::cpp::mangle::MangleType)],
+    ) -> Result<Vec<(String, CxxType)>, String> {
+        let saved_class = self.current_class;
+        self.current_class = Some(class_id);
+        let r = self.out_of_line_param_types(params);
+        // 成功与失败两条路都还原 (`?` 早退不能把脏语境留给调用方)。
+        self.current_class = saved_class;
+        r
+    }
+
 
     /// D273: 类外定义的限定前缀 `Tpl<实参>::m` 若指向**已实例化**的特化, 且 `m` 在该实例
     /// 类体里是**成员模板**, 给出那枚实例类; 任一环不成立一律 `None` (由调用方如实硬错),
@@ -21441,7 +21841,10 @@ impl Sema {
         // [dcl.spec.auto] 从函数体反推返回类型。注: `CppDecl::MemberFn` 没有
         // trailing 返回类型位 (D171 只给了 FreeFn), 故这里只看 `ret`。
         let deduce = Self::deduced_ret_mode(ret);
-        let param_tys = self.out_of_line_param_types(params)?;
+        // D1098 [basic.scope.class]/2: 形参表在**类作用域**里解析 (类成员 typedef
+        // 优先于全局同名 typedef)。判据/复现/证据见
+        // [`Self::out_of_line_param_types_in_class`]。
+        let param_tys = self.out_of_line_param_types_in_class(class_id, params)?;
         // D310: [dcl.fct]/6 —— 形参先折, 尾置返回类型里的 `decltype(参数)` 才看得见名字。
         let ret_ty = if deduce.is_some() {
             CxxType::Void
@@ -22243,7 +22646,10 @@ impl Sema {
         let class_id = self
             .resolve_class_path(class)
             .ok_or_else(|| format!("out-of-line constructor: unknown class '{}'", class))?;
-        let param_tys = self.out_of_line_param_types(params)?;
+        // D1098 [basic.scope.class]/2: 形参表在**类作用域**里解析 (类成员 typedef
+        // 优先于全局同名 typedef)。判据/复现/证据见
+        // [`Self::out_of_line_param_types_in_class`]。
+        let param_tys = self.out_of_line_param_types_in_class(class_id, params)?;
         let owner = class_id.as_symbol();
         let ctor_name = self
             .get_symbol(owner)
@@ -24420,6 +24826,7 @@ impl Sema {
                 init: Some(deref_this()),
                 is_volatile: false,
                 is_const: false,
+                qual_path: None,
             });
             let source = if move_from_src {
                 rvalue_of(
@@ -24438,6 +24845,7 @@ impl Sema {
                     init: Some(CppExpr::Ident(src.to_string())),
                     is_volatile: false,
                     is_const: true,
+                    qual_path: None,
                 });
                 CppExpr::Ident(from)
             };
@@ -25757,6 +26165,12 @@ impl Sema {
                 // D176-C: 标记必须紧贴调用放下 —— build_function 入口即 `take()` 消费。
                 self.deduce_ret = deduce;
                 let fn_sym = self.build_function(name, ret_ty, &param_tys, body, props)?;
+                // D1073: 在 `extern "C"` 上下文里登记的函数带 C 语言链接
+                // ([dcl.link]/6) ⇒ 它的链接名**不带**重载后缀 (见
+                // `lower_ir::symbol_link_name_with_plan`)。这一位打在**符号**上,
+                // 因为同名但 C++ 链接的重载必须与它区分开 (gmp.h 的
+                // `__gmpz_init` 与 `gcc/system.h` 的友元 `__gmpz_init(auto_mpz&)`)。
+                self.mark_c_linkage_if_in_c_context(fn_sym);
                 self.record_fn_param_defaults(fn_sym, param_defaults);
                 self.hir.top_level.push(HirTopLevelDecl::Function(fn_sym));
                 Ok(())
@@ -26413,15 +26827,31 @@ impl Sema {
                 }
                 Ok(())
             },
-            CppDecl::RawExternC(_text, decls) => {
+            CppDecl::RawExternC(blk, decls) => {
                 // D70: `extern "C" { ... }` 块体已在主解析器里解析一次 (见
                 // `CppParser::parse_linkage_spec`), 块内声明随本条 `RawExternC`
                 // 一并携带, 其编译期常量也已回灌进主解析器. native 路径直接
                 // 逐条消费携带的声明即可, 不再另起子解析器重解析 (单一真源).
-                for d in decls {
-                    self.build_decl(d)?;
+                //
+                // D1073: 块内**直接声明**的实体带链接规范里写的语言链接
+                // ([dcl.link]/6)。这里把「当前正在 C 链接上下文里」记成一位,
+                // 块内登记的函数符号据此打上 `has_c_linkage` —— 那一位的唯一
+                // 作用是「链接名**不带**重载后缀」([dcl.link]/6 + [over.link]):
+                // C 链接的函数名就是源名, 不做 mangling。
+                let c_linkage = blk.is_c_linkage();
+                if c_linkage {
+                    self.c_linkage_depth += 1;
                 }
-                Ok(())
+                let r = (|| {
+                    for d in decls {
+                        self.build_decl(d)?;
+                    }
+                    Ok(())
+                })();
+                if c_linkage {
+                    self.c_linkage_depth -= 1;
+                }
+                r
             },
             CppDecl::Template { params, decl, .. } => {
                 // 模板声明通常已在 native.rs 被过滤, 此处递归处理内部声明。
@@ -26483,11 +26913,44 @@ impl Sema {
             | CppDecl::Module { .. }
             | CppDecl::Import { .. }
             | CppDecl::PrivateFragment
-            | CppDecl::Using { .. }
             | CppDecl::UsingEnum { .. }
             | CppDecl::InheritingCtor { .. }
             | CppDecl::Empty => {
                 // no-op: 模块/概念/继承构造/using 声明等在 native 路径不产生实体
+                Ok(())
+            },
+            CppDecl::Using {
+                is_namespace: true,
+                path,
+            } => {
+                // D1074 [namespace.udir]/2: `using namespace N;` 不产生实体, 但它
+                // **改变名字查找**: N 里的名字「as if they were members of the
+                // containing namespace」。因此这一条要落在**作用域**上 (见
+                // [`Scope::using_directives`]), 之后的非限定查找与限定名首段查找
+                // 都要能看到它们。
+                //
+                // 找不到被指名的命名空间时**不报错**: 命名空间可能由后面的声明
+                // 引入 (同名命名空间可以多次打开), 报硬错会把一份合法程序判死。
+                // dcc 过去对 using-directive 直接 `Err` (「not supported」), 于是
+                // GCC `gcc/text-art/*.cc` 整族 (11 个 TU) 全部停在
+                // `unknown class 'canvas'` —— 那一族靠 `using namespace text_art;`
+                // 才能写出 `canvas::canvas (…)` 这种类外定义。
+                let ns_path = path.join("::");
+                if let Some(ns_scope) = self.find_namespace_scope(&ns_path) {
+                    let cur = self.current_scope.0;
+                    if !self.scopes[cur].using_directives.contains(&ns_scope) {
+                        self.scopes[cur].using_directives.push(ns_scope);
+                    }
+                }
+                Ok(())
+            },
+            CppDecl::Using {
+                is_namespace: false,
+                ..
+            } => {
+                // using-declaration (`using Base::member;` / `using std::cout;`) 在
+                // **命名空间作用域**上不产生实体: 它只是把被指名的名字引入本作用域。
+                // dcc 过去把它与 using-directive 一起归进 no-op 那一组。
                 Ok(())
             },
             CppDecl::Opaque(text) => {
@@ -26600,8 +27063,8 @@ impl Sema {
                 Err("top-level member variable declaration not supported".into())
             },
             _ => Err(format!(
-                "unsupported top-level declaration: {:?}",
-                std::mem::discriminant(decl)
+                "unsupported top-level declaration: {}",
+                crate::cpp::parser::cpp_decl_kind_name(decl)
             )),
         }
     }
@@ -32273,6 +32736,23 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn tmp_canvas_probe() {
+        let src = "typedef unsigned long size_t;\n\
+                   namespace text_art {\n\
+                     template <typename T> class size { public: int w; };\n\
+                     class canvas {\n\
+                      public:\n\
+                       typedef size<canvas> size_t;\n\
+                       int f() { size_t s; return s.w; }\n\
+                     };\n\
+                   }\n";
+        match hir_of_src(src) {
+            Ok(()) => eprintln!("TMP_PROBE: OK"),
+            Err(e) => eprintln!("TMP_PROBE: ERR {e}"),
+        }
+    }
+
     /// D412 形状件: 「拿不出可用的默认构造」这一问只有**一份门** ([`Sema::require_ctor_entity`]),
     /// 消费点是**五圈** —— 成员 / 直基类 / 虚基类 / `new T()` / `new T[N]`。
     ///
@@ -35519,7 +35999,8 @@ struct E { A a; C c; Node n; };
                         init: Some(CppExpr::IntLit(0)),
                         is_volatile: false,
                         is_const: false,
-                    },
+                    
+         qual_path: None,},
                     CppStmt::For {
                         init: Some(Box::new(CppStmt::Expr(CppExpr::BinOp(
                             BinOpKind::Assign,
@@ -41958,9 +42439,24 @@ impl InstantiationContext {
 /// **使用点** —— 于是 dcc 必须自己认识这些类型名, 否则报 unknown class type。
 ///
 /// 宽度取自 x86_64 glibc `<bits/floatn-common.h>` 的格式等价关系: `_Float32`=float,
-/// `_Float64`/`_Float32x`=double, `_Float64x`=long double。`_Float128`/`_Float128x`
-/// 在 x86_64 是软件 128 位类型, 而后端无 128 位浮点运算支持, 按 long double 建模
-/// (与 GCC 在缺少 `__float128` 时一致, 只能保证尺寸/布局不报错)。
+/// `_Float64`/`_Float32x`=double, `_Float64x`=long double。
+///
+/// D1089 [basic.fundamental]/7 + [dcl.overload]: `_Float128`/`_Float128x`/`__float128`
+/// 在 x86_64 是**软件 128 位**类型 (IEEE binary128), 与 x87 的 `long double`
+/// (80 位扩展精度) 是**两个不同的类型** —— glibc 的 `<bits/floatn-common.h>` 用
+/// `__HAVE_DISTINCT_FLOAT128` 1 明确它们不等价。
+///
+/// 修前把这一档也按 `long double`(bits=80) 建模 ⇒ **类型身份与 `long double` 相同**
+/// ⇒ 两者不能重载。实测复现: glibc `<bits/iscanonical.h>` 在 C++ 模式下给出四个
+/// `inline int iscanonical (…)` 重载 (float / double / long double / _Float128);
+/// dcc 把 `long double` 与 `_Float128` 两枚认成同一枚, `find_fn_redeclaration`
+/// 判成**同一实体**, 于是报
+///   `redefinition of 'iscanonical'` (TU `json` 与 `json-parsing` 的首错)。
+///
+/// 修法: 这一档取 **bits=128**, 与 `long double`(bits=80) 身份分开; 后端仍没有
+/// 128 位浮点运算, `lower_type` 把 bits=128 落到 `Type::LongDouble` (x87) ——
+/// 布局上两者在 x86_64 SysV **都是 16 字节 / 16 对齐** ([basic.fundamental]/3.3
+/// 的实现定义部分), 所以按 long double 运算不越界、不串布局。
 pub fn extended_float_bits(name: &str) -> Option<u16> {
     Some(match name {
         "_Float16" => 16,
@@ -41968,10 +42464,11 @@ pub fn extended_float_bits(name: &str) -> Option<u16> {
         "_Float64" | "_Float32x" => 64,
         "_Float64x" => 80,
         // `__float128` (glibc `<bits/floatn.h>` 用它与 `_Complex float` 组出
-        // `__cfloat128`) 与 `_Float128` 同一档: 后端没有 128 位浮点运算, 按
-        // long double 建模只能保证尺寸/布局 (16 字节) 与名字不报错。
-        "__float128" => 80,
-        "_Float128" | "_Float128x" => 80,
+        // `__cfloat128`) 与 `_Float128` 同一档: 后端没有 128 位浮点运算, 只能
+        // 保证尺寸/布局 (16 字节) 与名字不报错 —— 但**类型身份必须与 `long double`
+        // 分开** (见本函数上头的 D1089 说明)。
+        "__float128" => 128,
+        "_Float128" | "_Float128x" => 128,
         "_Decimal32" | "_Decimal64" | "_Decimal128" => return None, // 十进制浮点不支持
         _ => return None,
     })
@@ -42092,7 +42589,11 @@ fn top_decl_trace_label(d: &crate::cpp::parser::CppDecl) -> String {
         D::InlineNamespace { name, body } => {
             format!("InlineNamespace({:?})[{} decls]", name, body.len())
         },
-        D::RawExternC(l, inner) => format!("ExternC({})[{} decls]", l, inner.len()),
+        D::RawExternC(l, inner) => format!(
+            "ExternC({})[{} decls]",
+            l.langs.join("+"),
+            inner.len()
+        ),
         D::ExportBlock(inner) => format!("Export[{} decls]", inner.len()),
         D::FullSpec { .. } => "FullSpec".to_string(),
         D::PartialSpec { .. } => "PartialSpec".to_string(),

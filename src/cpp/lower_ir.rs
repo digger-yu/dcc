@@ -639,7 +639,12 @@ pub fn symbol_link_name_with_plan(
         // 命名空间内自由函数的 `linkage_name` (sema `compute_linkage_name`) 只到
         // 「命名空间 + 名字」一级, 不含参数类型 —— 同名异签重载因此会拿到完全
         // 相同的符号名, 必须在这里补上签名后缀 (见下方 Function 分支说明)。
-        if sym.kind == CxxSymbolKind::Function {
+        //
+        // D1073: C 语言链接的函数**永不**带后缀 ([dcl.link]/6): 它的链接名
+        // 必须与 C 库里的符号逐字相同。C 链接的函数在全局作用域, `linkage_name`
+        // 通常是 `None` —— 这一臂只为「显式 linkage_name + C 链接」两者同时
+        // 成立时兜底。
+        if sym.kind == CxxSymbolKind::Function && !sym.has_c_linkage {
             let sig = func_symbol_signature(symbols, sym);
             if !sig.is_empty() && free_function_has_rival(symbols, sym, &sig) {
                 return format!("{ln}{sig}");
@@ -692,8 +697,19 @@ pub fn symbol_link_name_with_plan(
         // 不做 Itanium mangling)。但同名异签重载必须区分: 否则两份定义生成
         // 同名符号 (`multiple definition`), 且 ELF 层的 `labels`/`func_cfi`/`eh_funcs`
         // 全按名字索引 → 后一份覆盖前一份, 前一份代码永远不可达。
+        //
+        // D1073 [dcl.link]/6: **C 语言链接的函数不带后缀** —— 它的链接名就是
+        // 源名, 与 C 库里的符号逐字相同。这是 C++ 的硬要求, 不是风格选择:
+        // `extern "C" { void foo(int*); }` 与 `void foo(int&);` 并存时, g++ 给出
+        // `foo` (C 那枚) 与 `_Z3fooRi` (C++ 那枚); dcc 过去给**两枚**都加了
+        // 后缀 (`foo_Pi` / `foo_Ri`), 于是 C 那枚再也链接不上 libc 的真符号。
+        // 真实后果: `gmp.h` 的 `__gmpz_init` 被改成
+        // `__gmpz_init_PC__mpz_struct`, gcc driver 的每个 TU 都多一条未解析
+        // 符号 (实测 27 个 TU × 3000+ 条)。
         CxxSymbolKind::Function => {
-            if !sig.is_empty() && free_function_has_rival(symbols, sym, &sig) {
+            if sym.has_c_linkage {
+                base
+            } else if !sig.is_empty() && free_function_has_rival(symbols, sym, &sig) {
                 format!("{base}{sig}")
             } else {
                 base
@@ -1313,6 +1329,14 @@ impl<'a> IrLowerer<'a> {
                 // `strtold`, 以及 GCC 源码自身的 `LONG_DOUBLE_TYPE_SIZE`) 都会在
                 // 这里报 unsupported 并退回 legacy 文本降级。
                 80 => Ok(Type::LongDouble),
+                // D1089 [basic.fundamental]/7: `_Float128`/`__float128` 是与 x87
+                // `long double` **不同**的类型 (IEEE binary128 vs 80 位扩展精度),
+                // 身份必须分开 —— 否则两者不能重载 (glibc `<bits/iscanonical.h>`
+                // 的 `iscanonical(long double)` 与 `iscanonical(_Float128)` 会撞成
+                // 一枚 ⇒ `redefinition of 'iscanonical'`)。后端没有 128 位浮点运算,
+                // 落到 x87 long double 上算: x86_64 SysV 上两者**都是 16 字节 /
+                // 16 对齐** ⇒ 布局一致, 运算不越界。
+                128 => Ok(Type::LongDouble),
                 _ => Err(LowerIrError::Unsupported(format!("float with {} bits", bits))),
             },
             CxxType::Pointer { to: inner, .. } => {
@@ -2816,6 +2840,13 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             self.set_term(Terminator::Jump(ret_bb));
         }
 
+        // D1087: 其余「有入边却没有出边」的正常规块也要接回 return 块 ——
+        // 否则它们的 `Unreachable` 终结符在重建阶段不发任何跳转, 正常路径会
+        // **顺着发射顺序落进平铺在末尾的落地垫区**, 于是正常路径跑一遍 EH 清理后
+        // 跳进 `_Unwind_Resume` (而根本没有异常在飞) ⇒ 段错误。
+        // 判据与 [`Self::unreachable_blocks`] 同源 (见该函数的 D1087 说明)。
+        self.patch_dangling_normal_blocks();
+
         // 构建 return 块
         self.build_return_block();
 
@@ -2923,6 +2954,54 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             }
         }
         result
+    }
+
+    /// D1087 [stmt.return]/2 + [except.ctor]/3: **正常路径**不许落进落地垫区 ——
+    /// 给「终结符还停在 `Unreachable` 的正常规块」补上出口 (`Jump(return_bb)`)。
+    ///
+    /// ## 洞在哪
+    ///
+    /// 语句列表降级是**平铺**的: 每条语句降进 `current_bb`, 直到某条语句把终结符
+    /// 定下来为止 (`lower_body` 的循环 / `lower_compound`)。于是**最后一条语句**降完
+    /// 之后, `current_bb` 的终结符仍是 `unique_bb` 给的默认 `Unreachable`。
+    /// `finish()` 原来**只**给 `entry` 补 `Jump(return)`; 其余带 `Unreachable` 的
+    /// 正常规块没人管 —— 这就是 CFG 上的「有入边、没有出边」的洞。
+    ///
+    /// ## 为什么这会炸 (实测 GCC `gcc/diagnostic-color.cc`)
+    ///
+    /// `diagnostic_color_dict::diagnostic_color_dict` 的体是
+    /// `m_entries.reserve(n); for (…) m_entries.push_back (entry (…));` ——
+    /// 循环体里有一枚**需要析构的作用域临时量** (`entry` 含 `label_text m_val`),
+    /// 于是这个构造函数**有 EH 清理链**, 也就有落地垫区。
+    ///
+    /// 落地垫区是**平铺在函数体末尾**发射的 (`rebuild_eh_blocks`), 而重建阶段遇到
+    /// `Unreachable` 终结符**不发任何跳转** (「落地垫区内的 `Unreachable` = 正常永远
+    /// 走不到」, 见 `src/ssa/rebuild.rs`)。两者一撞: 循环的正常出口 `for_end` 是个
+    /// **空块 + `Unreachable`**, 发射顺序上它后面紧跟着落地垫 ⇒ **正常路径落进落地垫**,
+    /// 跑一遍清理后跳进 `_Unwind_Resume` —— 而此时**根本没有异常在飞** ⇒ unwinder
+    /// 拿到垃圾异常对象 (`%r12` = 0x25) ⇒ 段错误。
+    ///
+    /// 取证: `xgcc --version` 崩在 `_Unwind_Resume+282` (`cmpq $0x0,0x10(%r12)`),
+    /// 栈上一帧是 `diagnostic_color_dict_ctor_complete_PKCcolor_defaultm`;
+    /// `gdb` 的 `catch throw` **一次都没命中** ⇒ 证明没有异常被抛出 ⇒ 走的是正常路径。
+    /// 最小复现 (`/tmp/eh1.cc`): 一个构造函数里循环体带临时量 ⇒ 产物里出现
+    /// `_Unwind_Resume` 引用 ⇒ dcc 链不进去 (`unresolved symbol '_Unwind_Resume'`)。
+    ///
+    /// ## 判据 (单一真源)
+    ///
+    /// 与 [`Self::unreachable_blocks`] **同一条口径**: 终结符是 `Unreachable`
+    /// 且不属于 `eh_owned_blocks` (落地垫区的 `Unreachable` 是有意终态) 且不是
+    /// `pending_label_blocks` (前向 `goto` 的占位标签块, 等 `lower_label` 接管)。
+    /// 两处口径必须同源 —— 一处按「洞」放行、一处按「洞」修补, 差一个集合就会
+    /// 出现「修补把落地垫改成正常跳转」或「洞没被补上」两种相反的错。
+    fn patch_dangling_normal_blocks(&mut self) {
+        let dangling = self.unreachable_blocks();
+        let ret_bb = self.return_bb.clone();
+        for name in dangling {
+            if let Some(bb) = self.ssa.blocks.get_mut(&name) {
+                bb.term = Terminator::Jump(ret_bb.clone());
+            }
+        }
     }
 
     /// 语句序列降级里「当前块已被终结」之后的续接判定 (三处语句列表共用:
@@ -14984,6 +15063,7 @@ mod tests {
             is_ctor_template: false,
             is_scoped: false,
             is_pure_virtual: false,
+            has_c_linkage: false,
         });
         symbols.push(CxxSymbol {
             linkage: crate::cpp::sema::CxxLinkage::External,
@@ -15011,6 +15091,7 @@ mod tests {
             is_ctor_template: false,
             is_scoped: false,
             is_pure_virtual: false,
+            has_c_linkage: false,
         });
 
         let mut lowerer = IrLowerer::new(&hir, &symbols);
@@ -15305,6 +15386,7 @@ mod tests {
             is_ctor_template: false,
             is_scoped: false,
             is_pure_virtual: false,
+            has_c_linkage: false,
         };
         let fn_symbol = CxxSymbol {
             linkage: crate::cpp::sema::CxxLinkage::External,
@@ -15332,6 +15414,7 @@ mod tests {
             is_ctor_template: false,
             is_scoped: false,
             is_pure_virtual: false,
+            has_c_linkage: false,
         };
 
         // Use take_symbols() from sema

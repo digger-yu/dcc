@@ -16217,14 +16217,37 @@ self.fold_array_dim(e)
             self.d896_params_unspecified = true;
             return Some(ps);
         }
+        // D1095: 形参名表**增量**同步。
+        //
+        // 修前每一轮循环都把**已解析的全部形参**重建成一张新表
+        // (`ps.iter().filter_map(...).collect()`): n 枚形参 ⇒ n 次整表重建 ⇒
+        // Θ(n²) 次 `String` 克隆。实测 10 万形参的函数 (`int f(int a0, …, int a99999)`)
+        // 编译 **30 分钟以上仍未结束** —— `tests/perf_regression.rs` 的
+        // `perf_function_param_scaling` 因此长期红 (墙钟上限 60s, 缩放比上限 40)。
+        // 对照组 `perf_extern_decl_scaling` (10 万个 `extern int gN;`) 绿 —— 那是
+        // 10 万次**独立**声明, 每次 O(1), 不走本函数 ⇒ 退化只在这条路上。
+        //
+        // 改法: 只把**新写下**的那几枚并进去 (`ps` 在本函数内只增不减 —— 五处
+        // `ps.push`, 无 pop/remove/truncate, 见本函数内 `ps.` 的全部变更点)。
+        // 于是「增量补齐」与「整表重建」**同义**: 两者在每一轮循环开始时给出的
+        // 都是「先头已写过的那些形参名」这一张表。
+        //
+        // 同义性还依赖一件既有事实: 本函数入口处这张表是**空的** —— 唯一的调用者
+        // `parse_params` 先 `std::mem::take` 再调本函数 (嵌套的形参表——函数指针那一
+        // 臂——自己一本), 所以「整表重建」在修前也从不携带外层的名字进来。
+        let mut d828_synced = 0usize;
         loop {
             // 🔴 `D828`：本枚形参的 declarator（含它的 VLA 边界）要看得见**先头已写过**的那些形参名
             // （实测 `int f(int n, int a[n]) { return a[0]; }` 与 `int f(int n, int a[n]);` gcc 都收）。
-            // 每轮从 `ps` 同步一次 ⇒ 五臂的 `ps.push` 不必各自记账，也不许泄漏到形参表之外（外层在 `parse_params` 保存/恢复）。
-            self.d828_proto_params = ps
-                .iter()
-                .filter_map(|p| p.name.as_ref().map(|n| n.name.clone()))
-                .collect();
+            // 每轮同步一次 ⇒ 五臂的 `ps.push` 不必各自记账，也不许泄漏到形参表之外（外层在 `parse_params` 保存/恢复）。
+            if d828_synced < ps.len() {
+                for p in &ps[d828_synced..] {
+                    if let Some(n) = &p.name {
+                        self.d828_proto_params.insert(n.name.clone());
+                    }
+                }
+                d828_synced = ps.len();
+            }
             // D680 读者①：形参位的说明符集合只含 `register`（C99 6.7.1/2）。
             // 报文要点名那一枚形参、答完还要把那一枚消费掉 ⇒ 全部收在
             // [`Parser::eat_rejected_param_storage_class`] 一处，这里只负责「在每一枚形参的

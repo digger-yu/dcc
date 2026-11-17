@@ -6,6 +6,10 @@
 // `size_t`.
 
 #include "cstddef"
+// D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
+// 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
+// 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
+#include "bits/stl_algobase.h"
 
 extern "C" {
     struct dccpp_string;
@@ -20,6 +24,7 @@ extern "C" {
     int           dccpp_string_eq(const dccpp_string* a, const dccpp_string* b);
     int           dccpp_string_eq_cstr(const dccpp_string* a, const char* b);
     char          dccpp_string_at(const dccpp_string* s, size_t i);
+    void          dccpp_string_pop_back(dccpp_string* s);
     void          dccpp_string_clear(dccpp_string* s);
     size_t        dccpp_string_strlen(const char* s);
 }
@@ -91,7 +96,20 @@ namespace std {
         size_t size()      const { return dccpp_string_size(p_); }
         int    empty()     const { return dccpp_string_size(p_) == 0; }
 
+        // D1080 [string.access]/1: `front()` / `back()` 取首/末字符。
+        //
+        // 真实 libstdc++ 给的是**引用** (`char&`), 替身按内容只读建模
+        // (`data()` 返回 `const char*`), 所以这里给**值** —— GCC 的用法
+        // (`m_osc_string.back () == '\033'`, 见 gcc/text-art/styled-string.cc:120)
+        // 只读不改, 值与引用同形。
+        char  front() const { return dccpp_string_at(p_, 0); }
+        char  back()  const { return dccpp_string_at(p_, dccpp_string_size(p_) - 1); }
+
         void push_back(char c) { dccpp_string_push_back(p_, c); }
+        // D1080 [string.modifiers]: `pop_back()` 去掉末字符 (空串上是 UB, 替身按
+        // 「空则不动」处理)。GCC `gcc/text-art/styled-string.cc:122` 的
+        // `m_osc_string.pop_back ();` 走这一条。
+        void pop_back() { dccpp_string_pop_back(p_); }
         void append(const char* s) { *this += s; }
         void append(const string& other) { *this += other; }
         void clear() { dccpp_string_clear(p_); }

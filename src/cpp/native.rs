@@ -898,11 +898,13 @@ fn collect_returns_from_stmt(s: &CppStmt, out: &mut Vec<CppExpr>) {
 fn prefold_decltype_arguments(
     decls: &[CppDecl],
     aliases: &std::rc::Rc<HashMap<String, MangleType>>,
+    member_aliases: &std::rc::Rc<HashMap<String, MangleType>>,
     formal_names: &[String],
 ) {
     let mut sink = RefSink {
         point: InstPoint::default(),
         aliases: aliases.clone(),
+        member_aliases: member_aliases.clone(),
         alias_depth: 0,
         // 最外层 = 全局层 (顶层变量按源码次序落进这里, 见 declare_global_for_decltype)
         vars: vec![HashMap::new()],
@@ -966,11 +968,16 @@ fn instantiate_templates_from_decls(
     let mut alias_map = HashMap::new();
     collect_scope_typedefs(decls, &mut alias_map);
     let aliases = std::rc::Rc::new(alias_map);
+    // D1099: 成员别名表 (键 = `Owner::member`) 取注册表的唯一真源
+    // (`TemplateRegistry::member_typedefs`, D235 立的)。它必须与 `aliases` 同一趟
+    // 建好 —— 预折趟的实参折叠也要看得见成员别名 (限定写的 `canvas::range_t`
+    // 在 `decltype(...)` 实参位上折不出目标, 就成了一枚「从未定义的名字」)。
+    let member_aliases = std::rc::Rc::new(reg.member_typedefs.clone());
     // D317: 折叠实参必须先于身份判定, 所以这一步排在循环外、`TplResolver` 建起来
     // 之前 —— 见 [`prefold_decltype_arguments`] 的 WHY。形参名表用来拒绝依赖名。
     {
         let formal_names: Vec<String> = dep_params.iter().cloned().collect();
-        prefold_decltype_arguments(decls, &aliases, &formal_names);
+        prefold_decltype_arguments(decls, &aliases, &member_aliases, &formal_names);
     }
     let mut r = TplResolver {
         reg,
@@ -1008,6 +1015,7 @@ fn instantiate_templates_from_decls(
         after: Vec::new(),
         body_derived: false,
         aliases,
+        member_aliases,
         // D360: 返回类型表**跨工作表项且跨轮次**共享: 返回类型写在 `usage` 那一枚声明项
         // 上, 使用点却在 `probe` 的体里 (另一枚项), 而实例成员体更晚 —— 后续轮次才抽干。
         // 变异实测: 换成「每项一份」后连 `f1` 这种最普通的形都回红, 所以承重的是跨项
@@ -1131,6 +1139,7 @@ fn instantiate_templates_from_decls(
         let mut sink = RefSink {
             point: item.point.clone(),
             aliases: r.aliases.clone(),
+            member_aliases: r.member_aliases.clone(),
             alias_depth: 0,
             vars: vec![HashMap::new()],
             local_ty_scopes: vec![Vec::new()],
@@ -1603,6 +1612,47 @@ struct TplEnv {
     alias_names: HashSet<String>,
     /// 块作作用域栈
     scopes: Vec<HashMap<String, MangleType>>,
+    /// D1077 [dcl.type.cv]/1: 作用域栈里每个名字**对象自身**是否 `const`。
+    ///
+    /// 与 [`Self::scopes`] 同步 push/pop (层数恒等), 只记「这个对象是不是 const」这一位。
+    ///
+    /// 为什么单开一张表而不是把 cv 塞进 [`MangleType`]: 类型层的 cv 是**类型身份**
+    /// ([temp.arg.type]/4), 而这里描述的是**某一个对象**的 cv —— 塞进类型会让
+    /// `type_key` 变成 `q_c_int` 之类的形状, 连带改写推导阶段的比较键, 把
+    /// 「问对象的 cv」变成「改写类型的身份」。两张表各答一问, 互不污染。
+    scope_const: Vec<HashMap<String, bool>>,
+    /// D1077 [dcl.type.cv]/1 + [class.mem]: 类名 -> 数据成员名 -> 该成员对象自身
+    /// 是否 `const` (`None` = 同短名的两个类在这一位上冲突, 判不出)。
+    ///
+    /// 「并集姿势」在 cv 这一位上**不适用**: `class_fields` 那种「宁多勿漏」的并集会把
+    /// 一个类的 const 成员摊到同短名的另一个类身上 (静默选错重载的方向)。所以这一张
+    /// 表在同名冲突时置 `None` (判不出 ⇒ 保守弃答), 与 [`Self::class_typedefs`] 的
+    /// 冲突处置同一口径。
+    class_field_const: HashMap<String, HashMap<String, Option<bool>>>,
+    /// D1079 [temp.type]/1: **实例键 → 实例类名**。
+    ///
+    /// 实例类名由**登记端**决定 (注册表把实参表折成规范形态后铸名, 见 D204 的
+    /// `canonical_type_arg_name`: 裸类名实参归一到它唯一的命名空间限定名),
+    /// 而**查找端**手里的实参表往往还是**书写形态** (裸名 `style` vs 限定名
+    /// `text_art::style`) —— 同一个类型因此铸出两枚实例名, 成员查找整条链断在
+    /// 「类表里没有这一枚」。
+    ///
+    /// 这张表把登记端的决定**记下来**给查找端用: 键用书写形态的实例键
+    /// (`std::vector<style>`), 值是登记端铸出的实例类名
+    /// (`__dcc_template_std_vector_text_art_style`)。查找端先按书写形态算一遍
+    /// (命中就用), 没命中再查这张表 (命中就用登记端那一枚)。
+    ///
+    /// 实测 GCC `gcc/text-art/style.cc:289`:
+    /// `std::find (m_styles.begin (), m_styles.end (), s)` ——
+    /// `m_styles` 是 `std::vector<text_art::style>`, 成员查找算出
+    /// `__dcc_template_std_vector_style` (裸名), 而登记端铸的是
+    /// `__dcc_template_std_vector_text_art_style` ⇒ `begin()` 查不到 ⇒ 下标推不出
+    /// 元素类型 ⇒ `std::find` 的实参推导失败 ⇒ `'find' not found in qualified name`。
+    inst_owner: HashMap<String, String>,
+    /// D1077 [class.mem]/5 + [expr.ref]: 当前成员函数是不是 `const` 成员函数 ——
+    /// 也就是 `*this` 的 cv。数据成员按名访问时, 对象的 cv = 「该成员自己的 cv」
+    /// 与「`*this` 的 cv」的并 ([class.mem]/6: const 成员函数里 `*this` 是 const 左值)。
+    cur_fn_is_const: bool,
     /// 当前成员函数所属类 (None = 自由函数 / 全局上下文)
     class: Option<String>,
 }
@@ -1659,6 +1709,8 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
     // D114: 本类类体引入的成员别名名 -> 目标类型 (依赖判定与解析的共同真源, 见
     // `TplEnv::class_typedefs`)。
     let mut tds: HashMap<String, MangleType> = HashMap::new();
+    // D1077: 本类数据成员对象自身的 cv (见 `TplEnv::class_field_const`)。
+    let mut field_consts: HashMap<String, Option<bool>> = HashMap::new();
     // D469: 本类各枚构造的形参类型表 (见 `TplEnv::class_ctor_params`)。
     let mut ctors: Vec<Vec<MangleType>> = Vec::new();
     let push_ctor = |params: &[(String, MangleType)], ctors: &mut Vec<Vec<MangleType>>| {
@@ -1679,12 +1731,30 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
             // GCC `mem-stats.h` 的 `mem_alloc_description<T>` 用 `hash_map` 作成员正是这条。
             // 模板类 (reg=None) 形参仍依赖、不可归一, 原样留着, 由真正实例化时的那次
             // `index_class(Some(reg))` 折。
-            CppDecl::MemberVar { name, ty, .. } => {
+            CppDecl::MemberVar {
+                name,
+                ty,
+                is_const,
+                ..
+            } => {
                 let ty = match reg {
                     Some(r) => replace_template_type(ty, r),
                     None => ty.clone(),
                 };
                 fields.insert(name.clone(), ty);
+                // D1077 [dcl.type.cv]/1: 数据成员对象自身的 cv —— 成员按名访问时
+                // 「这个对象是不是 const」要问它 (成员运算符的 const/非 const 两版
+                // 靠这一位筛, 见 [`object_is_const`])。
+                //
+                // 冲突处置: 同短名的两个类在这一位上不一致 ⇒ 置 `None` (判不出),
+                // **不**取「任一为 const 即 const」那种并集 —— 那是把一个类的 const
+                // 摊到另一个类身上 (静默选错重载的方向)。
+                let slot = field_consts.entry(name.clone()).or_insert_with(|| Some(false));
+                match slot {
+                    Some(prev) if *prev != *is_const => *slot = None,
+                    Some(_) => {}
+                    None => {}
+                }
             },
             CppDecl::MemberFn { name, ret, params, .. } => {
                 let ret = match reg {
@@ -1798,6 +1868,22 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
     }
     env.class_fields.insert(c.name.clone(), fields);
     env.class_mfns.insert(c.name.clone(), mfns);
+    // D1077: 成员对象的 cv 与 `class_fields` 同层同键, 但**冲突即判不出** (不并集):
+    // 同短名的两个类在这一位上不一致时置 `None`, 由查询侧保守弃答。
+    {
+        let dst = env.class_field_const.entry(c.name.clone()).or_default();
+        for (name, cst) in field_consts {
+            match dst.get(&name) {
+                Some(prev) if *prev != cst => {
+                    dst.insert(name, None);
+                },
+                Some(_) => {},
+                None => {
+                    dst.insert(name, cst);
+                },
+            }
+        }
+    }
     // D618: 非模板成员函数名按**并集**入表 (同短名类共用一键; 见 `TplEnv::class_plain_mfns`
     // 的「宁多勿漏」偏向)。
     env.class_plain_mfns
@@ -2001,7 +2087,7 @@ fn member_intro_name(m: &CppDecl) -> Option<String> {
 }
 
 /// M53: 从表达式类型取出“所属类名” (实例化后的 C 链接名).
-fn class_owner_of(t: &MangleType) -> Option<String> {
+fn class_owner_of(t: &MangleType, env: &TplEnv) -> Option<String> {
     match t {
         // D224: 声明子写成 elaborated-type-specifier (`union nested` / `struct S`) 时,
         // `parse_mangle_type` 把 tag 前缀**原样带进** `Class` 的键 (那是 B4 有意的:
@@ -2017,7 +2103,18 @@ fn class_owner_of(t: &MangleType) -> Option<String> {
         MangleType::Class(n) => {
             Some(crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n.as_str()).to_string())
         },
-        MangleType::Template { name, args } => Some(instantiated_class_name(name, args)),
+        MangleType::Template { name, args } => {
+            let owner = instantiated_class_name(name, args);
+            // D1079 [temp.type]/1: 实例类名是**登记端**按规范实参表铸出来的, 而这里
+            // 手上的实参表还是**书写形态** —— 同一个类型的两种书写铸出两枚实例名。
+            // 先按书写形态算的那一枚若在类表里, 就用它; 不在则问登记端记下的那一枚
+            // (`TplEnv::inst_owner`)。
+            if env.class_mfns.contains_key(&owner) || env.class_fields.contains_key(&owner) {
+                return Some(owner);
+            }
+            let raw_key = TemplateRegistry::key_for(name, args);
+            env.inst_owner.get(&raw_key).cloned().or(Some(owner))
+        },
         _ => None,
     }
 }
@@ -2045,6 +2142,10 @@ impl TplEnv {
             namespaces: HashSet::new(),
             ns_types: HashSet::new(),
             scopes: Vec::new(),
+            scope_const: Vec::new(),
+            class_field_const: HashMap::new(),
+            inst_owner: HashMap::new(),
+            cur_fn_is_const: false,
             class: None,
         };
         for d in decls {
@@ -2222,6 +2323,31 @@ impl TplEnv {
     /// 只在「这个名字在类表里没有键」时折叠: 合法程序里同一个名字不可能既是类名又是
     /// 别名, 而登记顺序可能让它看起来两者皆是 —— 类那一侧是更安全的键 (折错就是拿
     /// 别的类的成员去配, 那是静默错值那一类)。
+    /// D1102: `qual::member` 的**类成员 typedef** 目标。
+    ///
+    /// 判据与 D1099 的收集支 (`collect_template_refs_from_type` 的 `Class` 臂)
+    /// **逐字同一把尺**: 头段取**短名**、末段取成员名, 查**同一张**
+    /// [`TplEnv::class_typedefs`] (成员别名表) ⇒ 不开第二套口径。
+    ///
+    /// `None` = 不是成员别名 (普通类名 / 嵌套枚举 / 嵌套类) 或同名冲突 ⇒ **不折**
+    /// (保守: D619 那条「裸末段的属主上溯」与 D31 那条「同名嵌套枚举不许静默挑中」
+    /// 都靠这一格**不命中**来维持)。
+    fn member_alias_target(&self, qual_path: &str) -> Option<MangleType> {
+        let (qual, member) = qual_path.rsplit_once("::")?;
+        let short = qual.rsplit("::").next().unwrap_or(qual);
+        let target = self.class_typedefs.get(short)?.get(member)?;
+        target.clone()
+    }
+
+    /// D1102: 折叠**限定形**的类成员别名 (`canvas::size_t`)。
+    ///
+    /// 根因: 末段口径 (D612) 让 AST 里只剩裸名 `size_t` ⇒ 裸名折叠只会命中
+    /// **全局** `size_t` (`unsigned long`) ⇒ GCC `gcc/text-art/widget.cc` /
+    /// `table.cc` 报 `cannot convert '__dcc_template_text_art_size_text_art_canvas'
+    /// to 'unsigned long'`。
+    ///
+    /// 判据: 只有**带 `::`** 的名字走这一支, 且只认**类成员 typedef**
+    /// (`member_alias_target` ⇒ 同一张 `class_typedefs`); 裸名那一支**逐字不动**。
     fn fold_typedef(&self, t: &MangleType) -> MangleType {
         let mut cur = t.clone();
         for _ in 0..ALIAS_RESOLVE_DEPTH {
@@ -2233,6 +2359,13 @@ impl TplEnv {
             };
             if self.class_fields.contains_key(&n) || self.class_mfns.contains_key(&n) {
                 return cur;
+            }
+            // D1102: 限定形的**类成员 typedef** 先折 (它是**更具体**的一档)。
+            if n.contains("::") {
+                if let Some(target) = self.member_alias_target(&n) {
+                    cur = target;
+                    continue;
+                }
             }
             match self.typedefs.get(&n) {
                 Some(target) => cur = target.clone(),
@@ -2261,14 +2394,72 @@ impl TplEnv {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        // D1077: cv 表与类型表**同步** push (层数恒等), 否则「按名问对象的 cv」
+        // 会跨作用域层串味 (内层的 const 局部被外层同名名字看到)。
+        self.scope_const.push(HashMap::new());
     }    fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.scope_const.pop();
     }
 
     fn declare(&mut self, name: String, ty: MangleType) {
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name, ty);
         }
+    }
+
+    /// D1077: 登记一个名字**对象自身**是否 `const` (与 [`Self::declare`] 同一作用域层)。
+    ///
+    /// 与类型表分开登记的理由见 [`Self::scope_const`] 的注释: 这一位描述的是
+    /// 「这一个对象」, 不是类型身份。
+    fn declare_const(&mut self, name: &str, is_const: bool) {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(top) = self.scope_const.last_mut() {
+            top.insert(name.to_string(), is_const);
+        }
+    }
+
+    /// D1077: 名字在**当前作用域链**里可见的对象自身是否 `const`。
+    ///
+    /// 沿作用域栈由内向外找 (与 [`Self::lookup`] 的类型查找同一顺序): 先命中的名字
+    /// 遮蔽外层同名名字 ([basic.scope.hiding]/2), 所以 cv 也取同一枚。
+    fn lookup_scope_const(&self, name: &str) -> Option<bool> {
+        for sc in self.scope_const.iter().rev() {
+            if let Some(c) = sc.get(name) {
+                return Some(*c);
+            }
+        }
+        None
+    }
+
+    /// D1077: 数据成员按名访问时, 这个**对象**是不是 `const`。
+    ///
+    /// 判据 ([class.mem]/6 + [expr.ref]/1):
+    /// * 成员自己声明成 `const` ⇒ 该对象恒为 const (与 `*this` 无关);
+    /// * 否则对象的 cv 就是 `*this` 的 cv ⇒ 当前成员函数是 `const` 成员函数时为 const。
+    ///
+    /// 冲突 (同短名的两个类在这一位上不一致) 与「本类没有这个成员」一律判不出 ⇒
+    /// `None`, 由调用侧保守弃答 (宁可推不出, 不猜 —— 与 D284/D295 同一口径)。
+    fn member_object_const(&self, name: &str) -> Option<bool> {
+        let cls = self.class.as_ref()?;
+        let table = self.class_field_const.get(cls)?;
+        let member_const = table.get(name).copied().flatten()?;
+        Some(member_const || self.cur_fn_is_const)
+    }
+
+    /// D1077: 这个名字指着的**对象**是不是 `const` (局部 / 形参 / 数据成员)。
+    ///
+    /// 三条来源各问一次, 都问不到就 `None` (判不出 ⇒ 保守弃答):
+    /// * 数据成员 ⇒ [`Self::member_object_const`] (成员自己的 cv 与 `*this` 的 cv 之并);
+    /// * 作用域内的局部 / 形参 ⇒ [`Self::lookup_scope_const`];
+    /// * 全局 / 命名空间变量 ⇒ 判不出 (`TplEnv` 的 `globals` 只存类型, 不存声明的 cv)。
+    fn object_const(&self, name: &str) -> Option<bool> {
+        if self.class.is_some() && self.member_object_const(name).is_some() {
+            return self.member_object_const(name);
+        }
+        self.lookup_scope_const(name)
     }
 
     fn lookup(&self, name: &str) -> Option<MangleType> {
@@ -2653,6 +2844,13 @@ struct TplResolver<'a> {
     /// D195: 作用域级别名表 (`T` -> 目标类型), 供引用走查器穿透别名。共享一份,
     /// 每个队列项的 `RefSink` 只 `clone` 一个 `Rc`。
     aliases: std::rc::Rc<HashMap<String, MangleType>>,
+    /// D1099 [dcl.typedef]/1 + [basic.lookup.qual]/1: **成员别名**表 (键 =
+    /// `Owner::member` 的限定形态), 供引用走查器穿透「限定写的成员别名」。
+    ///
+    /// 真源是 [`TemplateRegistry::member_typedefs`] (D235 立的成员别名唯一真源,
+    /// 键 = 限定形态 + 短形态两份)。共享一份, 每个队列项的 `RefSink` 只 `clone`
+    /// 一个 `Rc` —— 与上面的 `aliases` 同一姿态。
+    member_aliases: std::rc::Rc<HashMap<String, MangleType>>,
     /// D360: 见 [`RefSink::fn_rets`]。表挂在 resolver 上而不是 sink 上, 因为每个
     /// 队列项都新建一枚 sink, 而「函数声明先于使用点被走过」正是这张表的前提。
     fn_rets: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<MangleType>>>>,
@@ -3475,6 +3673,12 @@ impl<'a> TplResolver<'a> {
     }
 
     fn instantiate_class_ref(&mut self, name: &str, args: &[MangleType]) {
+        // D1079 [temp.type]/1: 留一份**书写形态**的 (名字, 实参表) —— 查找端手上
+        // 的就是这一份, 而实例类名是按**规范形态**铸出来的 (裸类名实参归一到它
+        // 唯一的命名空间限定名, 见 D204)。两者对不上时, 查找端就得靠这张登记
+        // 找到登记端那一枚。登记在下面铸出实例名之后落账。
+        let raw_name = name.to_string();
+        let raw_args = args.to_vec();
         // 名字先归一: `vector<int>` 与 `std::vector<int>` 是同一个类型, 必须得到
         // 同一个实例名与同一个去重 key (否则同一个类体会被发两次)。
         let canon = self.reg.canonical_name(name);
@@ -3609,6 +3813,19 @@ impl<'a> TplResolver<'a> {
                 inst
             };
             let mut inst = inst;
+            // D1079 [temp.type]/1: 把「书写形态的实例键 → 登记端铸出的实例类名」记下来,
+            // 查找端 (`class_owner_of`) 拿书写形态算出的那一枚查不到时, 按这张表改用
+            // 登记端那一枚 —— 同一个类型只留一份实体 ([temp.type]/1: 同一个特化)。
+            //
+            // 键用**书写形态**: 查找端手里的实参表正是这一份 (裸类名 `style`),
+            // 而实例类名是按**规范形态**铸的 (裸类名归一到唯一的命名空间限定名
+            // `text_art::style`, 见 D204 的 `canonical_type_arg_name`)。
+            if let CppDecl::Class(cc) = &inst {
+                self.env.inst_owner.insert(
+                    TemplateRegistry::key_for(&raw_name, &raw_args),
+                    cc.name.clone(),
+                );
+            }
             // 把实例化类的字段类型登记进环境: 后续成员访问实参要推类型
             if let CppDecl::Class(c) = &inst {
                 index_class(&mut self.env, c, Some(&self.reg));
@@ -3802,11 +4019,42 @@ impl<'a> TplResolver<'a> {
             // 裸名); 类作用域前缀 (`va_heap::reserve`) 同样是合法的第一站。
             let c_name = tplfn_c_name(name, idx, args);
             // D440: 函数实例体的依赖上界 = 源模板形参名 (见 `ctx_dep_params`)。
-            let dep: HashSet<String> = self.reg.templates[idx]
-                .param_names
-                .iter()
-                .cloned()
-                .collect();
+            //
+            // D1094: 这个上界要**扣掉已被代入闭合**的形参 —— 尤其是**同名代入**。
+            //
+            // 实测复现 (GCC `gcc/sort.cc`): 第 50 行 `struct sort_ctx { … }` 与第 197 行
+            // `template<typename sort_ctx> static void mergesort (char *in, sort_ctx *c,
+            // size_t n, char *out, char *tmp)` 的**形参名逐字同名**。`gcc_qsort` (普通
+            // 函数) 里 `sort_ctx c = {…}; mergesort (base, &c, n, base, (char *)buf);`
+            // 推出的实例是 `mergesort<sort_ctx>` —— 这里的 `sort_ctx` 指**那个 struct**。
+            //
+            // 代入之后, 该实例体里所有 `sort_ctx` 字面量都指那个 struct (不再是形参),
+            // 于是体里的 `netsort (in, c)` 推出的实参类型 `sort_ctx` 是**具体类型**,
+            // 应当照旧单态化出 `netsort<sort_ctx>`。
+            //
+            // 修前这一格用的是**源模板形参名的全集** ⇒ `sort_ctx` 落在依赖上界里 ⇒
+            // 那次调用被判成"实参还是形参" ⇒ **不**单态化 ⇒ 名字原样留给 sema ⇒
+            // `undeclared identifier: netsort (使用点: __dcc_tplfn_mergesort_64_sort_ctx)`
+            // (TU `sort` 的首错)。
+            //
+            // 判据 (单一真源): 形参 `p` 被实参**同名代入** (实参的类型键逐字 == `p`)
+            // ⇒ 该形参在实例体里**已闭合** —— 它的每次出现都指那个具体类型 ⇒ 不得再
+            // 算成依赖形参。代入到**别的**名字 (`sort_ctx` ← `struct sort_r_ctx`) 时
+            // 形参名在实例体里已经不出现, 留着它只是无害的上界 (故不改)。
+            let dep: HashSet<String> = {
+                let pnames = &self.reg.templates[idx].param_names;
+                let mut out = HashSet::with_capacity(pnames.len());
+                for (i, p) in pnames.iter().enumerate() {
+                    let closed = args
+                        .get(i)
+                        .map(|a| crate::cpp::template::type_key(a) == *p)
+                        .unwrap_or(false);
+                    if !closed {
+                        out.insert(p.clone());
+                    }
+                }
+                out
+            };
             self.fn_inst_dep.insert(c_name.clone(), dep);
             if let Some(pos) = name.rfind("::") {
                 let owner = name[..pos].to_string();
@@ -5167,6 +5415,17 @@ impl<'a> TplResolver<'a> {
             }
         };
         match decl {
+            // D1094: 这里**没有** `CppDecl::Template` 臂, 且**不需要**。
+            //
+            // D1092 曾在这里补过一臂 (「模板声明自己的形参名就是这一项的依赖形参」),
+            // 那个诊断是**错的**: 源模板**声明**的体根本不参与单态化 (模板声明项收集到
+            // 0 条引用), 所以「走查模板声明时推出占位实例」这件事在本仓库从未发生。
+            //
+            // 而且那一臂**不可达**: 本函数只有一个调用点 (工作表循环里), 那里
+            // `r.in_template_body` 刚被设成 `matches!(decl, CppDecl::Template { .. })`
+            // —— `decl` 是 `Template` 时上面那条 `if self.in_template_body` 已经提前
+            // 返回了 (那一臂给的正是「该项自己的形参名」)。真源见
+            // [`Self::ctx_dep_params`]。
             CppDecl::Class(c) => add_class(&c.name),
             CppDecl::FreeFn { name, .. } | CppDecl::MemberFn { name, .. } => {
                 if let Some(p) = self.fn_inst_dep.get(name) {
@@ -6316,7 +6575,28 @@ impl<'a> TplResolver<'a> {
                 {
                     return;
                 } else {
-                    n.clone()
+                    // D1078: **命名空间**限定的调用 —— 使用点已经指明了是哪个命名空间,
+                    // 所以候选的身份就是**限定名** (`std::max`), 不是短名 (`max`)。
+                    //
+                    // 旧行为一律取短名, 于是候选集靠 `canonical_name` 反查短名: 短名在
+                    // **多个**命名空间里都有同名模板时, 那座反查按 D268 的「跨命名空间
+                    // 歧义不猜」返回短名本身 ⇒ 候选集为空 ⇒ 调用点不被单态化 ⇒ 模板名
+                    // 原样留给 sema 的限定名查找 (那里只认 Function/Variable 符号) ⇒
+                    // `'max' not found in qualified name (完整路径 std::)`
+                    // (实测 GCC `gcc/text-art/table.h:65`:
+                    // `m_requirements[idx] = std::max (m_requirements[idx], amount);` ——
+                    // 本 TU 里 `std::max` (替身头 `<bits/stl_algobase.h>`) 与
+                    // `gcc/innt.h` 的 `wi::max` 并存, 短名因此有两条前缀)。
+                    //
+                    // 修法: 限定名**本身**就是使用点给出的身份 ([basic.lookup.qual]/1:
+                    // `std::max` 指着 std 里那一枚), 注册表里确实有 `std::max` 时直接
+                    // 用它; 注册表只按**短名**登记 (老路径) 时才退回短名 —— 两条形态
+                    // 各自走既有真源 (`canonical_name` 的归一), 不新增第三套身份判定。
+                    if self.reg.has_template_named(&qname) {
+                        qname
+                    } else {
+                        n.clone()
+                    }
                 }
             },
             _ => return,
@@ -6456,6 +6736,23 @@ impl<'a> TplResolver<'a> {
         }
         let canon = self.reg.canonical_name(&name);
         let name = canon.as_str();
+        // D1094: 这里**不再**需要任何"占位推导"守卫。
+        //
+        // D1092 曾在这里加过一格「推导出的实参全是本模板自己的形参名 ⇒ 不物化实例」的
+        // 守卫, 那个诊断是**错的**, 已按 D1094 撤掉:
+        //
+        //   * 误判面: GCC `gcc/sort.cc:264-268` 的 `gcc_qsort` (普通函数) 里
+        //     `sort_ctx c = {…}; mergesort (base, &c, n, base, (char *)buf);` 推出的
+        //     `sort_ctx` 是**那个 struct** (`gcc/sort.cc:50`), 不是形参 —— 守卫按
+        //     「同名即形参」把它当成占位 ⇒ **合法的实例化请求被跳过** ⇒
+        //     `undeclared identifier: mergesort (使用点: gcc_qsort)`。
+        //
+        //   * 原诊断也不成立: 源模板**声明**的体根本不参与单态化 —— 模板声明项收集到
+        //     0 条引用 (`DCC_TPL_DEBUG` 的 `refs item#src template netsort n=0`),
+        //     所以「体内递归调用推出占位实例」这件事在本仓库**从未发生**。
+        //     真正出错的是**实例体**: `mergesort<sort_ctx>` 的体里 `netsort (in, c)`
+        //     推出的 `sort_ctx` 被依赖上界误判成"还是形参" ⇒ 不单态化 ——
+        //     那一格已在 `fn_inst_dep` 的**代入闭合**判据上修掉 (见该处 D1094)。
         self.ensure_fn_instance(name, idx, &resolved);
         *f = CppExpr::Ident(folded_fn_inst_c_name(&self.reg, name, idx, &resolved));
     }
@@ -6524,10 +6821,15 @@ impl<'a> TplResolver<'a> {
                 params,
                 ret,
                 body,
+                is_const,
                 ..
             } => {
                 let cls = class.clone();
                 let prev = self.env.class.replace(cls.clone());
+                // D1077 [class.mem]/6: `*this` 的 cv = 当前成员函数是不是 const
+                // 成员函数。数据成员按名访问时对象的 cv 要用它 (见
+                // `TplEnv::member_object_const`)。
+                let prev_fn_const = std::mem::replace(&mut self.env.cur_fn_is_const, *is_const);
                 // D440: 成员函数体 (含函数模板实例体) 的依赖上界 = 所属实例类的
                 // 模板形参名 + 项级语境 (函数模板自己那一份)。
                 let prev_dep = std::mem::take(&mut self.ctx_dep_params);
@@ -6544,6 +6846,7 @@ impl<'a> TplResolver<'a> {
                 self.env.pop_scope();
                 self.ctx_dep_params = prev_dep;
                 self.cur_ret_ty = prev_ret;
+                self.env.cur_fn_is_const = prev_fn_const;
                 self.env.class = prev;
             },
             // D287: 运算符函数此前**没有重写臂** (落进 `_ => {}`), 于是体里的模板
@@ -6900,14 +7203,42 @@ impl<'a> TplResolver<'a> {
             CppStmt::Block(b) => self.body(b),
             CppStmt::ThisMember(_, inner) => self.stmt(inner),
             CppStmt::Labeled { stmt, .. } => self.stmt(stmt),
-            CppStmt::LocalVar { ty, name, init, .. }
-            | CppStmt::StaticLocal { ty, name, init, .. } => {
+            CppStmt::LocalVar {
+                ty,
+                name,
+                init,
+                is_const,
+                qual_path,
+                ..
+            }
+            | CppStmt::StaticLocal {
+                ty,
+                name,
+                init,
+                is_const,
+                qual_path,
+                ..
+            } => {
+                // D1102: 属主走**平行通道** —— 源上写的是 `canvas::size_t` 这一类
+                // **限定写的类成员 typedef**, 而 AST 里的拼写是末段裸名 (D612) ⇒
+                // 裸名折叠只会命中**全局** `size_t` (`unsigned long`)。
+                // 这里把**基类名**换成限定形态, 让别名折叠按 (属主, 成员) 两段式走
+                // 类成员 typedef 那张表 (`class_typedefs`)。
+                let ty_qualified = match qual_path.as_deref() {
+                    Some(q) if q.contains("::") && self.env.member_alias_target(q).is_some() =>
+                        crate::cpp::mangle::qualify_base_class_name(ty, Some(q)),
+                    _ => ty.clone(),
+                };
+                let ty = &ty_qualified;
                 if let Some(e) = init {
                     self.expr(e);
                     self.ensure_ctor_for_init(ty, std::slice::from_ref(e));
                 }
                 let (n, t) = (name.clone(), self.deduce_local_auto(ty, init.as_ref()));
-                self.env.declare(n, t);
+                self.env.declare(n.clone(), t);
+                // D1077 [dcl.type.cv]/1: 局部对象自身的 cv (成员运算符的 const /
+                // 非 const 两版靠这一位筛)。
+                self.env.declare_const(&n, *is_const);
             },
             CppStmt::LocalVarList { spec, declarators } => {
                 // 一条声明里的每个 declarator 都必须各自登记名字与类型, 不能只认
@@ -6928,7 +7259,11 @@ impl<'a> TplResolver<'a> {
                     })
                     .collect();
                 for (n, t) in declared {
-                    self.env.declare(n, t);
+                    self.env.declare(n.clone(), t);
+                    // D1077: 声明头里的 `const` 落在 decl-specifier 上
+                    // ([dcl.decl]/3: 声明子的 cv 与说明符的 cv 分属两层), 局部对象
+                    // 自身的 cv 就是这一位。
+                    self.env.declare_const(&n, spec.is_const);
                 }
             },
             CppStmt::Try { body, catches } => {
@@ -7612,7 +7947,7 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
             CppExpr::Member(obj, m) | CppExpr::PtrMember(obj, m) => {
                 let bt = infer_expr_ty(obj, env)?;
                 // D285: 同 `field_of` —— 对象的拼写可能是 typedef 名。
-                let owner = class_owner_of(&member_object_ty(env.fold_typedef(&bt)))?;
+                let owner = class_owner_of(&member_object_ty(env.fold_typedef(&bt)), env)?;
                 trace_owner_miss(env, &owner, m);
                 env.class_mfns.get(&owner)?.get(m.as_str()).cloned()
             },
@@ -7849,11 +8184,25 @@ fn object_is_const(env: &TplEnv, obj: &CppExpr) -> Option<bool> {
             }
         },
         // 引用变量就是被引用对象 ([dcl.ref]/1): `const T &r; r.m` 的 `m` 是 const。
+        //
+        // D1077: **普通对象**的名字 (局部 / 形参 / 数据成员) 也要能答: 它的 cv 就是
+        // 声明上的 cv ([dcl.type.cv]/1), 而判据在 [`TplEnv::object_const`]。
+        //
+        // 缺这一格的后果不是「答不出」而是「整条链断掉」: `std::vector<T>` 的
+        // `operator[]` 有 const / 非 const 两版 ([over.match.oper]/3.2), 返回类型
+        // 不同 (`T&` vs `const T&`); 对象的 cv 判不出时 [`member_operator_ret`]
+        // 按「候选全等才答」弃答 ⇒ 类类型的下标推不出元素类型 ⇒ 模板实参推导
+        // 静默跳过 ⇒ 调用点原样留给 sema ⇒ `'max' not found in qualified name`
+        // (实测 GCC `gcc/text-art/table.h:65`:
+        // `m_requirements[idx] = std::max (m_requirements[idx], amount);` ——
+        // `m_requirements` 是 `std::vector<int>` 数据成员, `std::max` 来自
+        // `<bits/stl_algobase.h>` 的两参模板)。
         CppExpr::Ident(n) => match env.lookup(n)? {
             t @ (MangleType::Reference { .. } | MangleType::RvalueReference { .. }) => {
                 referent_is_const(&t)
             },
-            _ => None,
+            // 普通对象: cv 问 [`TplEnv::object_const`] (局部 / 形参 / 数据成员)。
+            _ => env.object_const(n),
         },
         _ => None,
     }
@@ -7901,7 +8250,7 @@ fn member_operator_ret(
     env: &TplEnv,
     obj_const: Option<bool>,
 ) -> Option<MangleType> {
-    let owner = class_owner_of(bt)?;
+    let owner = class_owner_of(bt, env)?;
     // 第 1 步: 定候选集。(类, op, arity, 返回类型) 里带上 cv 位, 好让「非 const 版优先、
     // 没有再退 const 版」这条偏序一次算完, 而不是逐类各自决定。
     //
@@ -8009,7 +8358,7 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
         },
         other => other,
     };
-    let owner = match class_owner_of(bt) {
+    let owner = match class_owner_of(bt, env) {
         Some(o) => o,
         // D292: 对象类型**不是类/特化** (Opaque / Auto / 未折的别名…) 时也必须有记录,
         // 否则「哪一层断的」在日志里彻底隐形。
@@ -8102,6 +8451,13 @@ struct RefSink {
     /// 完整。D195 把别名行的实例化推迟之后, 若不顺着别名再走一遍, 被推迟的
     /// 实例化就永远等不到它真正的完整性使用点 (`wide_int` 全是这么用的)。
     aliases: std::rc::Rc<std::collections::HashMap<String, MangleType>>,
+    /// D1099 [dcl.typedef]/1 + [basic.lookup.qual]/1: **成员别名**表 (键 =
+    /// `Owner::member` 的限定形态), 供引用走查器穿透「限定写的成员别名」。
+    ///
+    /// 真源是 [`TemplateRegistry::member_typedefs`] (D235 立的成员别名唯一真源;
+    /// 键 = 完整限定形态 + 短形态两份, 与 `plain_classes` 同规)。共享一份, 每个
+    /// 队列项的 `RefSink` 只 `clone` 一个 `Rc` —— 与上面的 `aliases` 同一姿态。
+    member_aliases: std::rc::Rc<std::collections::HashMap<String, MangleType>>,
     /// D195: 别名链展开深度, 防自指别名 (`typedef A B;` 且 B 的目标又含 A) 递归。
     alias_depth: usize,
     /// 是否在命名空间**链**上 (一旦穿过类体 / `extern "C"` 块 / `export` 块,
@@ -9464,15 +9820,30 @@ fn collect_template_refs_from_decl(
             // 类体里都可见, 包括声明之前)。预折这一趟压上这一层, 于是成员函数体里的
             // 非限定 `decltype(m)` 认得 `m`, 而别的类里同名的 `m` 绝不串味 —— 不压层就
             // 会把成员安到全局层, 两个类各有一个同名不同类型的成员时静默折错。
-            if out.resolve_decltype_only {
-                out.push_var_scope(Vec::new());
+            out.push_var_scope(Vec::new());
+            // D1085 [class.member.lookup]/1 + [temp.inst]/2: 类内 typedef 在本类**整段**
+            // 类体 (含稍后声明与嵌套类) 里都可见。引用收集器的别名穿透此前只认全局
+            // 别名表与块作用域别名表, 类成员 typedef 落进这两张表的缝里 —— 实测
+            // `text_art/table.h:82` 的 `typedef rect<class table> rect_t;` 被
+            // `table.h:120` 的 `cell_placement::m_rect` (类型写成 `rect_t`) 引用时,
+            // `collect_template_refs_from_type` 把 `Class("rect_t")` 当普通类名叶子,
+            // `rect<table>` 的实例化请求从未发出 ⇒ sema 只见到一枚前向类, 合成隐式
+            // 拷贝构造撞 `class scope not found for ctor init`, 报
+            // `no matching function for call to '__dcc_template_rect_text_art_table::
+            // __dcc_template_rect_text_art_table(__dcc_template_rect_text_art_table)'
+            // while initializing member 'm_rect'` (table/widget/tree-widget 三 TU 榜首)。
+            // 把成员 typedef 登记进这一层别名作用域 (与块别名同一张表/同一份穿透真源),
+            // `m_rect` 于是按目标 `rect<table>` 发一次**完整**实例化请求 —— 别名只是
+            // 另一个名字, 谁在类体内用了它, 完整性要求就穿透到谁 ([temp.inst]/2)。
+            for m in &c.members {
+                if let CppDecl::Typedef { name, target, .. } = m {
+                    out.declare_local_alias(name, target);
+                }
             }
             for m in &c.members {
                 collect_template_refs_from_decl(m, done, out);
             }
-            if out.resolve_decltype_only {
-                out.pop_var_scope();
-            }
+            out.pop_var_scope();
             out.resume_ns_chain(saved);
         },
         CppDecl::MemberVar { ty, name, init, .. } => {
@@ -9805,6 +10176,40 @@ fn collect_template_refs_from_type(
         // 表再走一层, 否则被推迟的实例化永远等不到触发它的点 (`gcc/wide-int.h`
         // 的 `wide_int` 全是这个形状)。深度上限只防自指别名。
         MangleType::Class(n) => {
+            // D1099 [dcl.typedef]/1 + [temp.inst]/2: **限定写的成员别名**也要穿透。
+            //
+            // 根因: D195 的别名穿透只查两张表 —— `aliases` (TU / 命名空间级, **裸名**键)
+            // 与 `lookup_local_alias` (块作用域, 裸名键)。**类成员 typedef** 走的是
+            // 第三张表 (`TemplateRegistry::member_typedefs`, 键 = `Owner::member`),
+            // 收集期根本看不见 ⇒ 使用点写 `canvas::range_t` (成员别名) 时穿透断链 ⇒
+            // 那枚特化**一次实例化请求都不发** ⇒ sema 侧它只是枚从不完整的前向类 ⇒
+            // `invalid use of incomplete type '__dcc_template_range_text_art_canvas'`
+            // (TU `theme` / `ruler` / `table` / `widget` / `canvas` 一族)。
+            //
+            // 复现 (14 行, `/tmp/d1091/gapT.cpp`):
+            //   namespace text_art {
+            //   template <class T> struct range { … };
+            //   class canvas { public: typedef range<class canvas> range_t; }; }
+            //   using namespace text_art;
+            //   void f (canvas::range_t r) { (void) r.get_min (); }
+            // g++ 通过; 旧 dcc 报上面那条 incomplete。同一份源码把 `canvas::range_t`
+            // 改成**裸名** `range_t` 放进类作用域就通过 ⇒ 差别只在「限定写 + 成员别名」。
+            //
+            // 判据: **只认带 `::` 的名字** (限定形态), 且只查 `member_typedefs` 的
+            // **精确键** —— 该表已同时登记完整限定形态 (`text_art::canvas::range_t`)
+            // 与短形态 (`canvas::range_t`), 与 `plain_classes` 同规 (短名先登记者赢)。
+            // 裸名一律不走这一支 (裸名的成员别名归 [`TplEnv::class_typedefs`] 与
+            // `member_alias_status` 那条既有链管), 免得两套口径抢同一份事实。
+            // 深度上限复用既有的 `alias_depth` (自指别名兜底), 不另立一套。
+            if n.contains("::") {
+                if let Some(target) = out.member_aliases.get(n.as_str()).cloned() {
+                    if out.alias_depth < 8 {
+                        out.alias_depth += 1;
+                        collect_template_refs_from_type(&target, done, out, need);
+                        out.alias_depth -= 1;
+                    }
+                }
+            }
             let target = out.aliases.get(n.as_str()).cloned();
             if let Some(target) = target {
                 if out.alias_depth < 8 {
@@ -9873,6 +10278,7 @@ fn collect_template_refs_from_stmt(
             init,
             is_const,
             is_volatile,
+            qual_path,
         }
         | CppStmt::StaticLocal {
             ty,
@@ -9880,7 +10286,23 @@ fn collect_template_refs_from_stmt(
             init,
             is_const,
             is_volatile,
+            qual_path,
         } => {
+            // D1102: 源上写的是**限定写的类成员 typedef** (`canvas::size_t`) ⇒ 那一枚
+            // 特化必须被**隐式实例化** ([temp.inst]/2)。D1099 的收集支只认**类型树里**
+            // 的限定形态, 而 AST 里的拼写是末段裸名 (D612) ⇒ 属主靠 `qual_path`
+            // 这一格补上 (真源 = 注册表的成员别名表, 与 D1099 那一支**同一张**)。
+            if let Some(q) = qual_path {
+                if q.contains("::") {
+                    if let Some(target) = out.member_aliases.get(q).cloned() {
+                        if out.alias_depth < 8 {
+                            out.alias_depth += 1;
+                            collect_template_refs_from_type(&target, done, out, Need::Complete);
+                            out.alias_depth -= 1;
+                        }
+                    }
+                }
+            }
             // D317: 预折趟要的是**对象真实的类型**: `auto ac = c;` 的类型是初值推导
             // 出来的 int, 声明头的 `const` 是对象顶层 cv —— 两者都必须在登记名字之前
             // 落位, 否则 `decltype(ac)` 读到的是 `auto` (一律拒绝) 或丢了 cv。
@@ -10608,8 +11030,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
         },
         // D168: extern "C"/"C++" 块体同样需要替换 (字段 0 原文交 lower 再发射,
         // 不变; 只对字段 1 已解析块体递归, 与 D167 filter 同形)。
-        CppDecl::RawExternC(text, inner) => {
-            CppDecl::RawExternC(text.clone(), replace_template_types_in_decls(inner, reg))
+        CppDecl::RawExternC(blk, inner) => {
+            CppDecl::RawExternC(blk.clone(), replace_template_types_in_decls(inner, reg))
         },
         // D203: 成员/自由运算符的形参、返回、体都要归一模板实参 (与 MemberFn/FreeFn 同口径)。
         // 否则 `hash_map` 实例的 `operator=(const hash_map&)` / `operator==` 把 `const hash_map&`
@@ -11115,8 +11537,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
                 .collect(),
         },
         // D168: extern "C"/"C++" 块体同样绑定依赖名 (与 Namespace 同路)。
-        CppDecl::RawExternC(text, inner) => CppDecl::RawExternC(
-            text.clone(),
+        CppDecl::RawExternC(blk, inner) => CppDecl::RawExternC(
+            blk.clone(),
             inner
                 .iter()
                 .map(|d| bind_dependent_names(d, params, args))
@@ -11157,8 +11579,25 @@ fn replace_template_type(ty: &MangleType, reg: &TemplateRegistry) -> MangleType 
             // 未实例化，递归替换参数后保留
             let new_args: Vec<MangleType> =
                 args.iter().map(|a| replace_template_type(a, reg)).collect();
+            // D1102: 保留的这一份 `Template`, **模板名**也要按注册表口径归一。
+            //
+            // 根因: `normalize_template_id` (template.rs:3881) = `fill_default_args_for_matching
+            // (name, fold_args(args))` ⇒ **只归一实参**, 模板名**按书写形态**留着。
+            // 而这一份保留下来的 `Template` 之后会被 `class_owner_of` 的 L3 裸公式
+            // (`instantiated_class_name(书写名, 实参)`) 拼成实例名 ⇒ 同一枚特化出现
+            // **两个身份**: 登记端 `__dcc_template_text_art_size_text_art_canvas`
+            // (名字经 `canonical_name`) vs 查找端 `__dcc_template_size_text_art_canvas`
+            // (书写形态 `size`) ⇒ 静默查空 (D170 红线: 同一实体两个身份)。
+            //
+            // 复现: GCC `gcc/text-art/widget.cc` / `table.cc` —— `canvas::size_t` 的
+            // 目标 `Template { name: "size", args: [Class("class canvas")] }` 经这一格
+            // 保留后, 查找端算出的是**无 `text_art::` 前缀**的那一枚。
+            //
+            // 判据: 归一只动**名字**, 实参已由 `normalize_template_id` 折过 ⇒ 不重复折;
+            // `canonical_name` 的既有纪律是「唯一才归一, 歧义一律不答」(D268/D612 第二半)
+            // ⇒ 跨命名空间同名时**原样返回** ⇒ 那一类行为逐字不变。
             MangleType::Template {
-                name: name.clone(),
+                name: reg.canonical_name(name),
                 args: new_args,
             }
         },
@@ -11279,6 +11718,7 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
             init,
             is_volatile,
             is_const,
+            qual_path,
         } => CppStmt::LocalVar {
             ty: replace_template_type(ty, reg),
             name: name.clone(),
@@ -11287,6 +11727,7 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
                 .map(|e| replace_template_types_in_expr(e, reg)),
             is_volatile: *is_volatile,
             is_const: *is_const,
+            qual_path: qual_path.clone(),
         },
         CppStmt::StaticLocal {
             ty,
@@ -11294,6 +11735,7 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
             init,
             is_volatile,
             is_const,
+            qual_path,
         } => CppStmt::StaticLocal {
             ty: replace_template_type(ty, reg),
             name: name.clone(),
@@ -11302,6 +11744,7 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
                 .map(|e| replace_template_types_in_expr(e, reg)),
             is_volatile: *is_volatile,
             is_const: *is_const,
+            qual_path: qual_path.clone(),
         },
         CppStmt::LocalVarList { spec, declarators } => {
             // 只替换共享的 decl-specifier 类型部分; 每个 declarator 的 `*`/`&`/`[N]`
@@ -11312,7 +11755,8 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
                     is_static: spec.is_static,
                     is_volatile: spec.is_volatile,
                     is_const: spec.is_const,
-                },
+                
+                    qual_path: None,},
                 declarators: declarators
                     .iter()
                     .map(|d| InitDeclarator {
@@ -11708,8 +12152,8 @@ fn filter_template_decls(decls: &[CppDecl]) -> Vec<CppDecl> {
             // D167: extern "C" / "C++" 块体同路递归过滤模板 (保留字段 0 的原文供
             // `lower` 再发射), 否则 `extern "C++" { namespace std { template<...> … } }`
             // 里的未实例化类模板会漏过滤、在 sema 撞 `unknown class type: <形参名>`。
-            CppDecl::RawExternC(text, inner) => {
-                CppDecl::RawExternC(text.clone(), filter_template_decls(inner))
+            CppDecl::RawExternC(blk, inner) => {
+                CppDecl::RawExternC(blk.clone(), filter_template_decls(inner))
             },
             other => other.clone(),
         })
@@ -22681,6 +23125,150 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             let got = src.matches(needle).count();
             assert_eq!(got, want, "D413③: {what} 应恰好 {want} 处, 实得 {got}");
         }
+    }
+
+    /// D1078 [basic.lookup.qual]/1: **命名空间**限定的函数模板调用, 候选的身份就是
+    /// **限定名** (`ns1::pick`), 不是短名 (`pick`)。
+    ///
+    /// 修前这一路一律取短名, 再靠 `canonical_name` 反查短名: 短名在**多个**命名空间
+    /// 都有同名模板时 (本夹具: `ns1::pick` 与 `ns2::pick`), 那座反查按 D268 的
+    /// 「跨命名空间同名不猜」返回短名本身 ⇒ 候选集空 ⇒ 调用点不被单态化 ⇒ 模板名原样
+    /// 留给 sema 的限定名查找 (那里只认 Function/Variable 符号) ⇒
+    /// `'pick' not found in qualified name`。
+    ///
+    /// 实测 GCC `gcc/text-art/table.h:65` 的 `std::max` 就是这一形 (本 TU 里
+    /// `std::max` 与 `gcc/innt.h` 的 `wi::max` 并存)。
+    #[test]
+    fn d1078_namespace_qualified_template_call_uses_the_qualified_name() {
+        let src = "namespace ns1 { template <typename T> int pick (T a) { return 1; } }\n\
+                   namespace ns2 { template <typename T> int pick (T a) { return 2; } }\n\
+                   int use_it () { return ns1::pick (3); }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("限定名已经指明了命名空间 ⇒ 不该被短名的跨命名空间歧义挡掉");
+        assert!(
+            names.iter().any(|n| n.contains("ns1_pick")),
+            "`ns1::pick` 必须按**限定名**单态化, 实得: {names:?}"
+        );
+    }
+
+    /// D1078 反向件: 限定名指**另一枚**同名模板时, 必须选那一枚 —— 短名反查在歧义下
+    /// 弃答是对的, 但那枚「限定名给出的身份」不能被顺带换成别处的同名模板。
+    #[test]
+    fn d1078_qualified_name_picks_that_namespace_s_template() {
+        let src = "namespace ns1 { template <typename T> int pick (T a) { return 1; } }\n\
+                   namespace ns2 { template <typename T> int pick (T a) { return 2; } }\n\
+                   int use_it () { return ns2::pick (3); }\n";
+        let names = native_fn_names_of_src(src).expect("`ns2::pick` 同样该按限定名单态化");
+        assert!(
+            names.iter().any(|n| n.contains("ns2_pick")),
+            "`ns2::pick` 必须按**限定名**单态化, 实得: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("ns1_pick")),
+            "本 TU 只调用了 `ns2::pick` ⇒ 不该凭空多出 `ns1::pick` 的实例, 实得: {names:?}"
+        );
+    }
+
+    /// D1077 [dcl.type.cv]/1 + [expr.ref]/1: **普通对象**的名字 (局部 / 形参 / 数据
+    /// 成员) 的 cv 判得出来 —— 它的 cv 就是声明上的 cv。
+    ///
+    /// 缺这一格的后果不是「答不出」而是**整条链断掉**: `std::vector<T>` 的
+    /// `operator[]` 有 const / 非 const 两版 ([over.match.oper]/3.2), 返回类型不同
+    /// (`T&` vs `const T&`); 对象的 cv 判不出时 [`member_operator_ret`] 按
+    /// 「候选全等才答」弃答 ⇒ 类类型的下标推不出元素类型 ⇒ 模板实参推导静默跳过 ⇒
+    /// 调用点原样留给 sema ⇒ `'max' not found in qualified name`。
+    ///
+    /// 实测 GCC `gcc/text-art/table.h:65`:
+    /// `m_requirements[idx] = std::max (m_requirements[idx], amount);` ——
+    /// `m_requirements` 是 `std::vector<int>` 数据成员。
+    #[test]
+    fn d1077_object_cv_is_visible_so_subscript_element_type_is_inferable() {
+        let src = "namespace std {\n\
+                     template <typename T> const T &max (const T &a, const T &b) { return a < b ? b : a; }\n\
+                     }\n\
+                     template <typename T> struct vec {\n\
+                       T *data;\n\
+                       T &operator [] (int i) { return data[i]; }\n\
+                       const T &operator [] (int i) const { return data[i]; }\n\
+                     };\n\
+                     struct holder {\n\
+                       vec<int> v;\n\
+                       int pick (int x) { return std::max (v[0], x); }\n\
+                     };\n\
+                     int main () { holder h; return h.pick (1); }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("数据成员上的 cv 判得出 ⇒ 下标元素类型推得出 ⇒ `std::max` 该被单态化");
+        assert!(
+            names.iter().any(|n| n.contains("max")),
+            "`std::max` 必须被单态化, 实得: {names:?}"
+        );
+    }
+
+    /// D1077 反向件: **const** 数据成员的下标必须落到 const 版 `operator[]` ——
+    /// 判据是「对象的 cv」而不是「随便挑一个版」。
+    ///
+    /// 元素类型因此是 `const int` 而非 `int`; 这正是「cv 答不出就弃答」的原因 ——
+    /// 猜一边就是静默错类型 ([temp.deduct.call]/1: `T&` 形参遇到 `const int` 左值
+    /// 推得 `T = const int`, 与 `int` 不是同一枚特化)。
+    #[test]
+    fn d1077_const_data_member_subscript_uses_the_const_overload() {
+        let src = "template <typename T> struct vec {\n\
+                       T *data;\n\
+                       T &operator [] (int i) { return data[i]; }\n\
+                       const T &operator [] (int i) const { return data[i]; }\n\
+                     };\n\
+                     struct holder {\n\
+                       const vec<int> v;\n\
+                       int pick () { return v[0]; }\n\
+                     };\n\
+                     int main () { holder h; return h.pick (); }\n";
+        native_hir_of_src(src).expect("const 成员的下标该走 const 版 `operator[]`, 不该报错");
+    }
+
+    /// D1079 [temp.type]/1: 同一个类型的两种书写 (裸名 `S` / 限定名 `ns::S`) 必须落到
+    /// **同一枚**实例类上 —— 成员查找那一侧按书写形态算实例名, 登记那一侧按规范形态
+    /// (裸名归一到唯一的命名空间限定名, D204) 铸, 两边对不上时整条成员链断掉。
+    ///
+    /// 修法: 登记端把「书写形态的实例键 → 铸出的实例类名」记在
+    /// [`TplEnv::inst_owner`] 上, 查找端算出的那一枚查不到时按这张表改用登记端那一枚。
+    ///
+    /// 这一支是**不回归**的护栏: 裸名 `S` 写在 `namespace ns` 内、限定名 `ns::S` 写在
+    /// 外头, 两者必须指向同一枚实例 (`__dcc_template_box_ns_S`), 且那枚实例的成员体
+    /// 照样构建、照样可查。真正把「两种书写」区分开的回归断言在下一条形状件里 ——
+    /// 判据 (桥只有一座) 用形状钉, 不用行为钉。
+    #[test]
+    fn d1079_instance_name_is_shared_by_both_spellings_of_the_type() {
+        let src = "namespace ns {\n\
+                     struct S { int v; };\n\
+                   }\n\
+                   template <typename T> struct box { T v; T get () { return v; } };\n\
+                   namespace ns {\n\
+                     struct holder { box<S> b; int get () { return b.get ().v; } };\n\
+                   }\n\
+                   int use_it (ns::S s) { ns::holder h; h.b.v = s; return h.get (); }\n";
+        let names = native_fn_names_of_src(src)
+            .expect("限定名与裸名指向同一个类型 ⇒ 成员查找不该断链");
+        assert!(
+            names.iter().any(|n| n.contains("box")),
+            "`box<ns::S>` 必须被单态化并可查成员, 实得: {names:?}"
+        );
+    }
+
+    /// D1079 形状件: 查找端与登记端之间只许有**一座**桥 (`TplEnv::inst_owner`) ——
+    /// 两边各写一份拼装规则, 迟早漂移成两枚实例名。
+    #[test]
+    fn d1079_instance_owner_bridge_has_one_site() {
+        let src = include_str!("native.rs");
+        assert_eq!(
+            src.matches(concat!("inst_owner", ".insert(")).count(),
+            1,
+            "D1079: 「书写形态实例键 → 实例类名」的落账只许一处 (登记端)"
+        );
+        assert_eq!(
+            src.matches(concat!("env.inst_owner", ".get(")).count(),
+            1,
+            "D1079: 那张表的读取只许一处 (查找端)"
+        );
     }
 
 }

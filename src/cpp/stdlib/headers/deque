@@ -1,0 +1,113 @@
+#pragma once
+// <deque> - dcc++ C++ 标准库
+// std::deque<T> — 双端队列。替身层用 dccpp_vector 连续数组实现
+// ([deque.overview] 语义一致, push_front/pop_front 为 O(n) 而非 O(1))。
+//
+// D1086 [deque.overview] / [deque.modifiers]: GCC `gcc/system.h` 的 C++ 头集里
+// 没有 <deque>, 本批 54 个 driver TU 也不直接用它; 但真实 libstdc++ 有这个头,
+// 替身层缺它会让 `std::deque` 用法报 `include file not found: deque`。
+// 与 <list> 同构 (数组 + 全量搬移), 复用同一套 dccpp_vector 运行时。
+//
+// 单一真源: 双端队列的增删语义只在本头定义, 不要求调用点手写搬移逻辑。
+//
+// D183-1 (自包含): 自己拉进 <cstddef>。
+
+#include "cstddef"
+#include "bits/stl_algobase.h"
+
+extern "C" {
+    struct dccpp_vector;
+    dccpp_vector* dccpp_vector_new(size_t elem_size, void (*dtor)(void*));
+    void          dccpp_vector_free(dccpp_vector* v);
+    size_t        dccpp_vector_size(const dccpp_vector* v);
+    int           dccpp_vector_empty(const dccpp_vector* v);
+    void          dccpp_vector_push_back_copy(dccpp_vector* v, const void* elem);
+    void          dccpp_vector_pop_back(dccpp_vector* v);
+    void*         dccpp_vector_at(const dccpp_vector* v, size_t i);
+    void          dccpp_vector_clear(dccpp_vector* v);
+}
+
+namespace std {
+
+    template <class T, class Alloc = int>
+    class deque {
+    public:
+        typedef T value_type;
+        typedef size_t size_type;
+        typedef T* iterator;
+        typedef const T* const_iterator;
+        typedef T& reference;
+        typedef const T& const_reference;
+
+        deque() : p_(dccpp_vector_new(sizeof(T), 0)) {}
+        ~deque() { dccpp_vector_free(p_); }
+
+        deque(const deque& other) : p_(0) {
+            size_t n = dccpp_vector_size(other.p_);
+            p_ = dccpp_vector_new(sizeof(T), 0);
+            for (size_t i = 0; i < n; ++i) {
+                dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+            }
+        }
+
+        deque& operator=(const deque& other) {
+            if (this != &other) {
+                dccpp_vector_clear(p_);
+                size_t n = dccpp_vector_size(other.p_);
+                for (size_t i = 0; i < n; ++i) {
+                    dccpp_vector_push_back_copy(p_, dccpp_vector_at((dccpp_vector*)other.p_, i));
+                }
+            }
+            return *this;
+        }
+
+        size_t size() const { return dccpp_vector_size(p_); }
+        int    empty() const { return dccpp_vector_empty(p_); }
+        void   clear() { dccpp_vector_clear(p_); }
+
+        void push_back(const T& v) { dccpp_vector_push_back_copy(p_, (const void*)&v); }
+
+        void push_front(const T& v) {
+            size_t n = dccpp_vector_size(p_);
+            dccpp_vector_push_back_copy(p_, (const void*)&v);
+            for (size_t i = n; i > 0; --i) {
+                *(T*)dccpp_vector_at(p_, i) = *(T*)dccpp_vector_at(p_, i - 1);
+            }
+            *(T*)dccpp_vector_at(p_, 0) = v;
+        }
+
+        void pop_back() { dccpp_vector_pop_back(p_); }
+
+        void pop_front() {
+            size_t n = dccpp_vector_size(p_);
+            if (n == 0) {
+                return;
+            }
+            for (size_t i = 0; i + 1 < n; ++i) {
+                *(T*)dccpp_vector_at(p_, i) = *(T*)dccpp_vector_at(p_, i + 1);
+            }
+            dccpp_vector_pop_back(p_);
+        }
+
+        T& front() { return *(T*)dccpp_vector_at(p_, 0); }
+        const T& front() const { return *(const T*)dccpp_vector_at((const dccpp_vector*)p_, 0); }
+        T& back() { return *(T*)dccpp_vector_at(p_, size() - 1); }
+        const T& back() const {
+            return *(const T*)dccpp_vector_at((const dccpp_vector*)p_, size() - 1);
+        }
+
+        T& operator[](size_t i) { return *(T*)dccpp_vector_at(p_, i); }
+        const T& operator[](size_t i) const {
+            return *(const T*)dccpp_vector_at((const dccpp_vector*)p_, i);
+        }
+
+        T* begin() { return (T*)dccpp_vector_at(p_, 0); }
+        T* end()   { return (T*)dccpp_vector_at(p_, size()); }
+        const T* begin() const { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, 0); }
+        const T* end() const   { return (const T*)dccpp_vector_at((const dccpp_vector*)p_, size()); }
+
+    private:
+        dccpp_vector* p_;
+    };
+
+} // namespace std

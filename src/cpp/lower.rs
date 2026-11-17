@@ -4061,7 +4061,7 @@ impl Lower {
                     self.lower_decl(x);
                 }
             },
-            CppDecl::RawExternC(text, _decls) => {
+            CppDecl::RawExternC(blk, decls) => {
                 /* M18.0: 透传 extern "C" { ... } 块原文.
                  * 内部 C 函数声明 (如 dccpp_dur_from_nanos) 必须保留,
                  * 否则 lower 后的 C 代码会找不到 dccpp_* 运行时符号.
@@ -4069,6 +4069,11 @@ impl Lower {
                  * 注意: dcc C 编译器不识别 `extern "C"` 语法, 所以只
                  * 输出块体内的 C 声明本身 (去掉 `extern "C" {` 和 `}`).
                  *
+                 * D1073: **单声明形态** (`extern "C" int f();`) 没有块体 ——
+                 * 原文里切不出 `{` … `}` (切了就是碎片: 函数体的 `{` 会被
+                 * 当成块体起点)。这一形态改为**逐条**发射内层声明, 否则这条
+                 * 声明在 legacy 路径上凭空消失 (真实后果: `gcc/ggc-none.cc`
+                 * 的 `extern "C" void *ggc_alloc (...)` 整条不见)。
                  * dcc C 同时也不接受 `dccpp_path*` 这种裸结构体名,
                  * 这里对每个出现的 `dccpp_<ident>` (作为类型) 注入
                  * `typedef struct dccpp_<ident> dccpp_<ident>;` 别名,
@@ -4090,10 +4095,10 @@ impl Lower {
                  * 也能被 dcc C 接受. */
                 self.out.push_str("typedef long long int64_t;\n");
                 self.out.push_str("typedef unsigned long long uint64_t;\n");
-                if let Some(open) = text.find('{') {
-                    if let Some(close) = text.rfind('}') {
+                if let Some(open) = blk.text.find('{') {
+                    if let Some(close) = blk.text.rfind('}') {
                         if open < close {
-                            let body = &text[open + 1..close];
+                            let body = &blk.text[open + 1..close];
                             // 收集所有 type 位置的 `dccpp_<ident>`, 注入 typedef
                             let bytes = body.as_bytes();
                             let mut i = 0;
@@ -4156,6 +4161,13 @@ impl Lower {
                             #[cfg(not(feature = "legacy-strip-debug"))]
                             self.out.push_str(body);
                         }
+                    }
+                }
+                // D1073: 单声明形态 (`extern "C" int f();`) 没有块体可切 ——
+                // 逐条发射内层声明, 否则这条声明在 legacy 路径上凭空消失。
+                if !blk.is_block {
+                    for x in decls {
+                        self.lower_decl(x);
                     }
                 }
                 self.out.push('\n');
@@ -4835,7 +4847,8 @@ impl Lower {
             is_static: spec.is_static,
             is_volatile: spec.is_volatile,
             is_const: spec.is_const,
-        };
+        
+            qual_path: None,};
         // 逐个 declarator: 记录类型 + 生成声明符文本 + 收集 ctor 调用
         let mut decl_text: Vec<String> = Vec::with_capacity(declarators.len());
         // (变量名, ctor 实参)
@@ -5071,7 +5084,8 @@ impl Lower {
                 init,
                 is_volatile: _,
                 is_const: _,
-            } => {
+            
+                qual_path: _,} => {
                 // M17.0: auto / decltype(auto) 真类型推导
                 let resolved_ty = if ty.is_unresolved() {
                     if let Some(e) = init {
@@ -5236,7 +5250,8 @@ impl Lower {
                 init,
                 is_volatile: _,
                 is_const: _,
-            } => {
+            
+                qual_path: _,} => {
                 // M10+: 静态局部变量 - 触发 __cxa_guard_* 线程安全单次初始化
                 // Itanium C++ ABI: 静态局部变量存放在 .rodata/.data, 初始化由 guard 保护
                 self.local_var_types.insert(name.clone(), ty.clone());
