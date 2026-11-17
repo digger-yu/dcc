@@ -178,6 +178,49 @@ fn branch_join_finds_join_when_both_arms_are_branches() {
     );
 }
 
+/// **早退臂是 `Jump` 到共享 return 块 + 正常路径以 `Unreachable` 结尾**
+/// (`gcc.cc::end_going_arg` 的 `if(full_script_path==NULL){error(); return;}`)。
+/// 与 `branch_join_finds_asymmetric_join_when_one_arm_can_return` 不同: 那里 early-return
+/// 臂是**内联**的 `Ret` 块, 这里则先 `Jump` 到共享 `return` 块 (`Ret{None}`); 而且函数的
+/// 正常出口是 `Unreachable` (void 函数无末尾 `return;`), `compute_ipdoms` 只把 `Ret` 连
+/// 虚拟出口 ⇒ 正常半张反向图断开, ipdom 错把 early-return 臂当真实后支配者。
+///
+/// CFG:
+/// ```text
+/// head --Branch(t=early, f=fall)
+/// early --Jump("return")       (preds=1)
+/// return --Ret                 (preds=1, 共享返回块)
+/// fall  --Jump("tail")
+/// outer --Jump("tail")         (tail 的第二个前驱, 令 preds>1)
+/// tail  --Unreachable          (void 正常落通; 内有 store_arg/清零等后续语句)
+/// ```
+/// 正确汇聚点必须是 tail; 若判成 early, If 之后的 `store_arg` 会在 `c==0` 时被跳过。
+#[test]
+fn branch_join_finds_join_when_early_arm_jumps_to_shared_return() {
+    let span = Span::point("t.c", 1, 1);
+    let mut f = Function::new("f".into(), Type::Void, span);
+    for b in ["head", "early", "return", "fall", "outer", "tail"] {
+        f.add_block(b.to_string());
+    }
+    let c = Operand::Int(1);
+    f.blocks.get_mut("head").unwrap().term = Terminator::Branch {
+        cond: c.clone(),
+        t: "early".into(),
+        f: "fall".into(),
+    };
+    f.blocks.get_mut("early").unwrap().term = Terminator::Jump("return".into());
+    f.blocks.get_mut("return").unwrap().term = Terminator::Ret { val: None };
+    f.blocks.get_mut("fall").unwrap().term = Terminator::Jump("tail".into());
+    f.blocks.get_mut("outer").unwrap().term = Terminator::Jump("tail".into());
+    f.blocks.get_mut("tail").unwrap().term = Terminator::Unreachable;
+
+    assert_eq!(
+        branch_join("head", "early", "fall", &f).as_deref(),
+        Some("tail"),
+        "早退臂经 Jump 到共享 return 时, 公共续体仍是 tail, 不能落回 ipdom 判成 early"
+    );
+}
+
 /// 判据的**反向**约束: 两条臂真的分岔 (各自汇聚到不同的多入边块, 且互不可达) 时不得
 /// 给出真实汇聚块 —— 拿它当 `stop_at` 会把一条臂的续体搬到 If 之后, 语义照样错。
 /// 此时 `branch_join` 只允许回落到虚拟 EXIT 占位名 (调用方按「不是真实块」过滤成 `None`)。

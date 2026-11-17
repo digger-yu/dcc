@@ -1110,3 +1110,33 @@ gdb 显示 `end_going_arg` 带 `arg_going=1` 进入却未走到 `store_arg`；�
 `if_then.18` 被接成 `Ret`，提前返回。已用修复前二进制比对：`end_going_arg` 的
 反汇编逐字节相同，故此债务与本轮平面化改动无关，是 SSA→AST 结构化重建的又一处
 独立缺口（嵌套 `if` 的 early `return` 被接成汇合点）。需下一轮按真源修。
+
+### 2026-11-17 续三：end_going_arg 缺口已修（branch_join 快路径漏用 side_only_exits）
+
+专家 agent 并行分析 + 逐块 SSA dump + `DCC_LOOPDBG` 定位到真源（注意：早先跨函数
+`awk` 抓到的 `label___gmp_done` / `Ret(Int(0))` 是误取，本函数 CFG 实为干净）：
+
+- `if_then.15: Branch(t=if_then.18, f=if_end.19)` 是 `if(full_script_path==NULL)`。
+  t 臂 `if_then.18: Jump("return")`（early return 经共享 return 块），f 臂沿
+  `if_end.19→if_end.20→if_end.17`（真汇合点, preds=2, 内有 `store_arg(string,...)` /
+  `arg_going=0`）。函数的正常出口是 `if_end.2: Unreachable`（void 无末尾 return）。
+- `branch_join` 快路径的非对称判据只认「另一臂在 CFG 上可达 cand」。t 臂只会出函数,
+  `can_reach_block` 为假 ⇒ 落 `compute_ipdoms`。后者只把 `Ret` 连虚拟出口、`Unreachable`
+  不连 ⇒ 正常半张反向图断开, ipdom 错把 t 臂 `if_then.18` 当真实后支配者返回。
+  `join=if_then.18` 于是让 If 之后的公共续体变成 early return, `store_arg` 全被跳过。
+  修复前 loopdbg: `branch bb=if_then.15 ... join=Some("if_then.18")`。
+- `arm_join` 早有 `side_only_exits`（「另一臂只会出函数」即为合法死侧），但快路径没用。
+  修复：`src/ssa/rebuild.rs::branch_join` 的非对称循环补 `other_join.is_none() &&
+  side_only_exits(other)` 判据；新增回归夹具 `branch_join_finds_join_when_early_arm_
+  jumps_to_shared_return`（void 函数 + Jump 到共享 return + Unreachable 正常出口）。
+  修复后 loopdbg: `branch bb=if_then.15 ... join=Some("if_end.17")`。
+
+**验证状态**：`gcc.o` 重编 → 重链 → `xgcc --version` 的 `greater_than_spec_func`
+argc=0 abort **消失**（store_arg 已执行）；但前进到新的 SIGSEGV（rc=139）：
+`do_self_spec` 处理 `%{!mtune=*:%{!mcpu=*:%{!march=*:-mtune=generic}}}` 时 `argbuf`
+里是一个空串参数（应为 `-mtune=generic`），`fatal_error` 的 noreturn 尾跳到 0x0。
+该嵌套条件 spec 债务是 do_spec_1/handle_braces 平面化路径的又一处语义缺口，
+被前几层崩溃层层掩盖，需下一轮单独定位（此次比对确认：前一版 rc=1 二进制在同一
+spec 上拿到的是另一份垃圾「Value can't be converted to integer」，即 spec 参数
+传递此前已坏，只是这次换了个症状）。
+`cargo test --release` 3840 passed / 29 failed / 2 ignored（+1 为新增夹具），无新增失败。

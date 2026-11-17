@@ -2084,11 +2084,24 @@ pub(super) fn branch_join(from: &str, t: &str, f: &str, func: &Function) -> Opti
     // 判据: 任一臂给出候选块 j, 只要另一臂在 CFG 上**可达** j (可达路径可包含嵌套
     // 分支, `Ret`/`Unreachable` 自然终止), j 就是合法公共汇聚块。
     for cand in jt.iter().chain(jf.iter()) {
-        let other_reaches = if cand == jt.as_ref().unwrap_or(&String::new()) {
-            can_reach_block(f, cand, func)
+        let (other, other_join) = if cand == jt.as_ref().unwrap_or(&String::new()) {
+            (f, &jf)
         } else {
-            can_reach_block(t, cand, func)
+            (t, &jt)
         };
+        // 另一臂给出候选有两种等价形态:
+        //   1. 在 CFG 上可达 cand (非返回路径继续到 tail);
+        //   2. walk_to_join 给出 None 是因为这条臂**只会出函数** (直接 `Jump` 到共享的
+        //      `return` 块, 或 `Ret`/`Unreachable`), 沿途不落进任何其它多入边块 ——
+        //      此时 cand 仍是 If 之后的公共续体。
+        // 情形 2 此前漏判, 落到 compute_ipdoms: 而 `end_going_arg` 这类 void 函数的
+        // 正常路径以 `Unreachable` 结尾 (不是 `Ret`), compute_ipdoms 只把 `Ret` 连虚拟
+        // 出口, 正常半张反向图断开 ⇒ ipdom 错把 early-return 臂 (`Jump return`) 当真实
+        // 后支配者返回, 汇聚点于是成了那条 return, 后续 `store_arg(string,...)` /
+        // `arg_going=0` 全被跳过 (xgcc `greater_than_spec_func` argc=0 即此)。
+        // `side_only_exits` 与 arm_join 的死侧判据同源, 这里补齐快路径的同款判据。
+        let other_reaches = can_reach_block(other, cand, func)
+            || (other_join.is_none() && side_only_exits(other, func, &preds, cand));
         // 候选还须能从给出它的那条臂自身可达 (walk_to_join 已保证), 且不能是分支块自己。
         if other_reaches && cand != from {
             return Some(cand.clone());
