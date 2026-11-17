@@ -1074,3 +1074,39 @@ NUL 判据 `test %eax,%eax; je 0x6a8614` 的退出目标处只有一条
 while，而是重新进入循环体，p 一路递增到 0x7ffffffff000 后越界段错误。spec 串本身
 由 `do_option_spec` 的 alloca buffer 提供，gdb 确认传入时完整且 NUL 正常。
 这是 SSA→AST 重建/循环 CFG 的又一处独立缺口（退出边被接成了回边），需下一轮修真源。
+
+### 2026-11-17 续二：do_spec_1 退出边根因已修（D321 correct-by-bail 的 EH 例外是错的）
+
+专家 agent 并行 + `DCC_LOOPDBG` 实测把上一条从「现象」钉到「真源」：
+
+- `do_spec_1` 主循环 `while_cond.6` 的 `loop_exit_plan` 判 **expressible=false**
+  （reason「两个以上必须共享的出口块」，shared=[`while_cond.165`, `if_end.567`]，
+  `cont=None`），并按 D321 契约置位 `needs_flat=true`；`flat-gate` 同时显示
+  `over_budget=true`（steps=20060）。即结构化重建已被判**不可信**，正确退路是
+  `rebuild_flat`（CFG 直译）。
+- 但 `rebuild.rs` 的两道平面化门（开头 `flat = ...` 与重建后的兜底）都额外带了
+  `func.eh_unwind_blocks.is_empty()`。`do_spec_1` 恰有 2 个 EH 落地垫
+  （`eh_lp.12` / `eh_resume.13`），于是退路被静默堵死：一个已被判不可表达的 CFG
+  被硬发成半截结构化 AST（items=442），NUL 退出边于是接回循环体。
+- 这个「带 EH 垫就不平面化」的例外站不住：`rebuild_flat` 给**每个**块都发
+  `Stmt::Label`（含垫块、EH 回入块、goto 标签），`push_inst_stmt` 统一翻译
+  `EhLandingPad`/`Invoke`，LSDA call-site 以标号寻址、发射后按 PC 排序
+  （`eh_tables.rs`）——垫块在 .text 的物理顺序不参与语义。兜底里的
+  `truncate(decl_end)` 会把上面 `rebuild_eh_blocks` 已补发的垫块一并撤掉，
+  由平面化重新逐块发一次，不会重复标号。
+- 修复：`src/ssa/rebuild.rs` 两处门控都去掉 `eh_unwind_blocks.is_empty()`。
+  重编后 `DCC_LOOPDBG` 确认 `do_spec_1` 走 `flat=true`、发射 1006 块，
+  NUL 判据不再指向循环体入口。
+
+**验证状态**：`gcc.o` 重编 → 重链 xgcc → `xgcc --version` 由 **rc=139 SIGSEGV**
+前进到 **rc=1**（`internal error: abort in greater_than_spec_func`），即 do_spec_1
+的字符串循环已能正常走到 NUL 退出，阻塞它本身的 CFG 缺口闭合。
+`cargo test --release` 3839 passed / 29 failed / 2 ignored，与基线逐枚一致。
+
+**新暴露的下一处债务（非本轮债务清单，pre-existing、被上一起崩溃掩盖）**：
+`eval_spec_function` 里 `%{ftree-parallelize-loops=*:%*} 1` 的参数串经 `do_spec_2`
+后 `argbuf` 为空（argc=0），触发 `greater_than_spec_func` 的 `gcc_assert(argc>=2)`。
+gdb 显示 `end_going_arg` 带 `arg_going=1` 进入却未走到 `store_arg`；其重建 CFG 中
+`if_then.18` 被接成 `Ret`，提前返回。已用修复前二进制比对：`end_going_arg` 的
+反汇编逐字节相同，故此债务与本轮平面化改动无关，是 SSA→AST 结构化重建的又一处
+独立缺口（嵌套 `if` 的 early `return` 被接成汇合点）。需下一轮按真源修。
