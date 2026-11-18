@@ -5397,6 +5397,24 @@ impl Sema {
             .filter(|s| s.name == qual && matches!(s.kind, CxxSymbolKind::Class))
             .map(|s| s.id)
             .collect();
+        // D1111: 限定符本身可能就是一枚**成员 typedef** (`json::object` 的
+        // `typedef hash_map<...> map_t;`), 写 `map_t::iterator` 时它指向目标类。
+        // 旧版只把「Qual 是 Class 符号」视为属主, 于是 `nested_name_is_member_typedef`
+        // 恒 false ⇒ `build_stmt` 不给 `ty` 套限定链 ⇒ `iterator` 裸名落到
+        // `unknown class type` (`json.cc:111` 的 object 析构体)。
+        // 与 `resolve_nested_type_name` 的 D443 同一把钥匙: 别名目标是 Class 时,
+        // 到那个类的作用域里查 member。不改变非别名限定符的既有判据。
+        if owners.is_empty() {
+            owners = self
+                .symbols
+                .iter()
+                .filter(|s| s.name == qual && matches!(s.kind, CxxSymbolKind::TypeAlias))
+                .filter_map(|s| match s.ty {
+                    CxxType::Class(id) => Some(id.as_symbol()),
+                    _ => None,
+                })
+                .collect();
+        }
         if owners.is_empty() && tail != qual {
             owners = self
                 .lookup_unqualified(tail)
@@ -5415,6 +5433,22 @@ impl Sema {
                 matches!(self.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::TypeAlias))
             }) {
                 return true;
+            }
+            // 别名目标若是**实例类**, 其嵌套类型 (`hash_map<…>::iterator`) 按 D301
+            // 改名后只存在于模板注册表, 不在类作用域的符号表里。用与
+            // `resolve_nested_type_name` 的 D443 分支同一把钥匙问一次注册表 ——
+            // 这样 `build_stmt` 才会把 `map_t::iterator` 的限定链接到 `ty` 上,
+            // 后面 convert_type 才能在注册表里命中那枚嵌套实例类。
+            if let Some(owner_name) = self
+                .get_symbol(ClassId::from(owner).as_symbol())
+                .map(|s| s.name.clone())
+            {
+                if crate::cpp::template::is_instance_class_name(&owner_name)
+                    && self.templates.nested_type_name_through_registry(
+                        &format!("{owner_name}::{member}")).is_some()
+                {
+                    return true;
+                }
             }
         }
         false
