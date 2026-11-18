@@ -26718,16 +26718,20 @@ impl Sema {
                 let sym_name = format!("operator{}", op.identity_suffix());
                 if let Some(class_name) = class {
                     // 类外成员运算符定义: 查找类, 以 Method 注册
-                    let class_syms = self.lookup_unqualified(class_name);
-                    let class_id = class_syms
-                        .iter()
-                        .find_map(|&s| {
-                            let sym = self.get_symbol(s)?;
-                            if matches!(sym.kind, CxxSymbolKind::Class) {
-                                Some(ClassId::from(s))
-                            } else {
-                                None
-                            }
+                    // D1108: 限定前缀 `x_ruler::label` 这类带 `::` 的名字,
+                    // `lookup_unqualified` 只认裸名, 必须与其他类外成员路径
+                    // (ctor / member fn) 同口径先用 `resolve_class_path`。
+                    let class_id = self
+                        .resolve_class_path(class_name)
+                        .or_else(|| {
+                            self.lookup_unqualified(class_name).iter().find_map(|&s| {
+                                let sym = self.get_symbol(s)?;
+                                if matches!(sym.kind, CxxSymbolKind::Class) {
+                                    Some(ClassId::from(s))
+                                } else {
+                                    None
+                                }
+                            })
                         })
                         .ok_or_else(|| format!("operator class '{}' not found", class_name))?;
                     let owner = class_id.as_symbol();
