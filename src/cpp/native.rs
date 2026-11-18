@@ -12436,6 +12436,22 @@ pub(crate) fn mangle_type_from_text(s: &str) -> MangleType {
         let pointee = mangle_type_from_text(inner.trim());
         return MangleType::ptr_cv(cv, Box::new(pointee));
     }
+    // D1110: 非类型模板实参的文本形态。sema 从 `hash_set<location_t, false,
+    // int_hash<location_t, ((location_t)0), ((location_t)1)>>` 这种**声明拼写**
+    // 反查已登记实例时, 这里的实参必须与 native 实例化时的 MangleType 同形 ——
+    // 后者是 `NonType(0)/NonType(1)`, 而旧版把 `false` 与带括号的整型常量强转
+    // 当 `Class("...")` ⇒ 键里的 `n0/n1` 对不上 ⇒ `unknown type name`
+    // (diagnostic-format-text 的 `includes_seen_p`)。只认这两种无歧义写法,
+    // 其余文本一字不动 —— 名字解析不能靠猜常量。
+    if body == "false" {
+        return MangleType::qualified(cv, Box::new(MangleType::NonType(0)));
+    }
+    if body == "true" {
+        return MangleType::qualified(cv, Box::new(MangleType::NonType(1)));
+    }
+    if let Some(v) = parse_parenthesized_int_cast(body) {
+        return MangleType::qualified(cv, Box::new(MangleType::NonType(v)));
+    }
     let base = match body {
         "void" => MangleType::Void,
         "bool" => MangleType::Bool,
@@ -12456,6 +12472,29 @@ pub(crate) fn mangle_type_from_text(s: &str) -> MangleType {
         _ => MangleType::Class(body.to_string()),
     };
     MangleType::qualified(cv, Box::new(base))
+}
+
+/// 认 `((location_t)0)` / `(int)1` 这类「整数常量外面的类型强转 + 括号」文本,
+/// 返回那个整数。只接受纯空白/圆括号包裹、单层 C 风格强转、十进制非负整数 ——
+/// 任何更复杂的表达式都返回 None, 交给调用方按类名原样处理 (不猜常量)。
+fn parse_parenthesized_int_cast(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let inner = t.trim_start_matches('(').trim_end_matches(')').trim();
+    if inner == t || inner.is_empty() {
+        return None;
+    }
+    if let Some(pos) = inner.find(')') {
+        let (cast, value) = inner.split_at(pos + 1);
+        let ty = cast.trim_start_matches('(').trim_end_matches(')').trim();
+        if ty.is_empty() || ty.contains(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')) {
+            return None;
+        }
+        let rest = value.trim();
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return rest.parse::<i64>().ok();
+        }
+    }
+    None
 }
 
 /// 剥掉类型拼写开头的 `const` / `volatile`, 返回剩余文本与剥下的 cv。
