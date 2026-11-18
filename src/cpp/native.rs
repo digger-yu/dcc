@@ -7484,8 +7484,38 @@ impl<'a> TplResolver<'a> {
                 ..
             } => {
                 self.env.push_scope();
-                self.stmt(decl);
+                // D1113: parser 的 range-for 循环变量 init 恒为 None (脱糖交给
+                // sema), 所以 `self.stmt(decl)` 里的 `deduce_local_auto` 推不出
+                // `auto&& e` ⇒ env 里它停在 `RvalueReference(Auto)` ⇒ 体内
+                // `std::move(e)` 实参推导失败 (`table.cc` / `diagnostic-format-json.cc`)。
+                // 这里在声明后补一次: 从 range_expr 的 `begin()` 返回类型取元素型,
+                // 覆盖循环变量的类型。只对仍含 Auto 的变量动手, 显式类型照旧。
                 self.expr(range_expr);
+                let elem = infer_expr_ty(range_expr, &self.env)
+                    .and_then(|rt| {
+                        let owner = class_owner_of(&member_object_ty(self.env.fold_typedef(&rt)), &self.env)?;
+                        self.env.class_mfns.get(&owner)?.get("begin").cloned()
+                    })
+                    .map(|bt| match bt {
+                        MangleType::Pointer { to, .. } | MangleType::Reference { to, .. }
+                        | MangleType::RvalueReference { to, .. } => *to,
+                        other => other,
+                    });
+                let loop_name = match &**decl {
+                    CppStmt::LocalVar { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                self.stmt(decl);
+                if let (Some(name), Some(elem)) = (loop_name, elem) {
+                    if let Some(cur) = self.env.lookup(&name) {
+                        if matches!(cur, MangleType::Auto
+                            | MangleType::RvalueReference { .. }
+                            | MangleType::Reference { .. })
+                        {
+                            self.env.declare(name, elem);
+                        }
+                    }
+                }
                 self.body(body);
                 self.env.pop_scope();
             },
@@ -7609,6 +7639,12 @@ impl<'a> TplResolver<'a> {
                     None => ty.clone(),
                 }
             },
+            // D1111: range-for 的 `auto&& result = *__begin` —— 引用形 auto
+            // 过去一律不猜 ⇒ `std::move (result)` 被推成 `std::move<auto>`,
+            // 形参停在 Auto ⇒ sema 报 `unsupported type: Auto` (实测
+            // diagnostic-format-json.cc:314 的 move_to/flush)。
+            // 转发引用按 [dcl.type.auto.deduct]/3: 左值绑 `T&`, 右值绑 `T&&`;
+            // 坍缩交给 MangleType::lref_cv/rref_cv 唯一真源。
             _ => ty.clone(),
         }
     }
