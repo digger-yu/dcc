@@ -22,27 +22,30 @@
 namespace std {
 
     namespace __dcc_algo_detail {
-        // 默认比较器 (`<`)。单独成一枚是为了让 `sort(first,last)` 与
-        // `sort(first,last,comp)` 共用同一份实现, 也免得在两处各写一遍
-        // 「怎么把 lambda 变成一个可调用对象」。
-        //
-        // D1082: 形参**按元素类型模板化** (`operator()` 自己是模板), 不写死
-        // `T`。原因: 替身层的迭代器就是**元素指针** (`<vector>`:
-        // `typedef T* iterator`), 指针没有 `value_type` 成员 —— 旧写法
-        // `less_op<typename It::value_type>()` 于是编不过 (g++ 报
-        // `'char*' is not a class, struct, or union type`; 替身头的 ODR 检查
-        // scripts/shim_header_odr_check.sh 抓到这一条)。让 `operator()` 自己
-        // 推元素类型, 迭代器是什么形态都不影响。
-        template <typename T>
+        // 替身层的迭代器是**元素指针** (`<vector>`: `typedef T* iterator`),
+        // 没有 `value_type` 成员。用偏特化把元素类型从指针里剥出来。
+        template <typename T> struct elem { typedef T type; };
+        template <typename T> struct elem<T*> { typedef T type; };
+
+        // 默认比较器 (`<`), 与 libstdc++ 的 `std::less<T>` 同形: `operator()`
+        // 是**非模板**成员, 形参是元素类型。D1082 曾把 `operator()` 写成成员模板
+        // (`template<class A,class B> operator()`), 但 dcc 的函数对象调用路径只
+        // 在类作用域里找普通 `operator()` —— 成员模板在 sema 不建符号, 于是
+        // `sort(first,last)` 的默认比较器报 `no matching function for call to
+        // object of type ...` (实测 text-art/ruler.cc 首错)。改成非模板后,
+        // 元素类型由上面的 `elem<It>` 剥出, 调用形状与真实 `std::less` 一致。
+        template <typename It>
         struct less_op {
-            template <typename A, typename B>
-            bool operator()(const A& a, const B& b) const { return a < b; }
+            typedef typename elem<It>::type value_type;
+            bool operator()(const value_type& a, const value_type& b) const {
+                return a < b;
+            }
         };
 
         template <typename It, typename Compare>
         inline void insertion_sort(It first, It last, Compare comp) {
             for (It i = first + 1; i != last; ++i) {
-                auto key = *i;
+                typename elem<It>::type key = *i;
                 It j = i;
                 while (j != first && comp(key, *(j - 1))) {
                     *j = *(j - 1);
