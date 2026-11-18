@@ -6691,8 +6691,30 @@ impl Sema {
         // ⇒ 本站把元素 cv 接进退化之后当场**假拒** (门六实测 24 枚 generator TU 变红)。
         let then_ty = self.decayed_operand_ty(then_id);
         let else_ty = self.decayed_operand_ty(else_id);
-        if self.is_null_pointer_const(then_id) && matches!(else_ty, CxxType::Pointer { .. }) {
-            return else_ty;
+        // [expr.cond]/2: 空指针常量 + 指针(或其引用) ⇒ 公共类型取指针那一支,
+        // 引用需要剥掉 (decayed_operand_ty 对顶层引用不动, 这里补一层)。
+        let as_ptr = |t: &CxxType| -> Option<CxxType> {
+            match t {
+                CxxType::Pointer { .. } => Some(t.clone()),
+                CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. }
+                    if matches!(**to, CxxType::Pointer { .. }) => Some((**to).clone()),
+                _ => None,
+            }
+        };
+        if self.is_null_pointer_const(then_id) {
+            if let Some(p) = as_ptr(&else_ty) {
+                return p;
+            }
+        }
+        // D1115: 镜像 —— `p ? ipa_ref* : nullptr` 的公共类型也应是那枚指针。
+        // 只查了 then 侧的空指针常量时, else 侧的 `nullptr` 让公共类型停在
+        // `std::nullptr_t` ⇒ then 侧的指针被要求转成 nullptr_t, 报
+        // `cannot convert 'ipa_ref *' to 'std::nullptr_t' in conditional
+        // expression` (gcc/ipa-ref.h:102 的 `last_alias()` 内联体)。
+        if self.is_null_pointer_const(else_id) {
+            if let Some(p) = as_ptr(&then_ty) {
+                return p;
+            }
         }
         // D488 落地后暴露: [expr.cond]/5 两支都是指针且所指相同时, 公共类型是
         // **复合指针类型** —— 所指 cv 取并集。从前一律「取 then」, 于是
