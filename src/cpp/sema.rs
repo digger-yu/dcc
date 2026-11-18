@@ -20596,7 +20596,11 @@ impl Sema {
     /// `T&&` 时，返回表达式若是左值即非法 ([dcl.init.ref]/5)，但 `static_cast<T&&>(x)` /
     /// `std::move(x)` 这类 xvalue 仍合法——它们本就不在下列枚举里。用源表达式而非 HIR：dcc 把类
     /// 纯右值物化成 `Local`，否则 `return T{};` 会被误判成左值。
-    fn cpp_expr_is_glvalue(e: &CppExpr) -> bool {
+    /// D1103: 「这枚表达式是不是左值」这一问的**唯一**真源。
+    ///
+    /// 转发引用推导 ([temp.deduct.call]/3) 与右值引用绑定 ([dcl.init.ref]/5) 问的是
+    /// **同一问**, 所以只有这一份名单 (D170: 一份真源)。native 侧的模板实参推导也用它。
+    pub(crate) fn cpp_expr_is_glvalue(e: &CppExpr) -> bool {
         matches!(
             e,
             CppExpr::Ident(_)
