@@ -7482,10 +7482,34 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // primary base (偏移 0): 地址就是同一个字节位置, 只需按目标类型记账。
                     Some(_) => {},
                     None => {
-                        return Err(LowerIrError::Unsupported(format!(
-                            "reference binding a class {} object to {}, which is not a base                          class of it",
-                            from.0, to.0
-                        )))
+                        // D1113: `static_cast<Derived&>(base)` 是合法下转型
+                        // ([expr.static.cast]/11)。sema 把它建成 from=Base,to=Derived
+                        // 的 BaseCast, 而布局表只存了 Derived→Base 的正向偏移。反向
+                        // 查到同一段偏移后取负 —— 从 base 子对象指针退回完整对象。
+                        // 非主基/虚基仍保守拒绝 (负偏移只在 primary base 恒为 0 时
+                        // 精确; 多重继承的非零负偏移需对象起始地址, 不在这里猜)。
+                        let downcast = self.lowerer.find_base_layout(to, from)?;
+                        if let Some(layout) = downcast {
+                            if layout.is_primary && layout.offset == 0 {
+                                // 主基: 地址同一字节, 无需调整
+                            } else if layout.offset != 0 {
+                                adjusted = self.compute_member_ptr(
+                                    adjusted,
+                                    layout.offset.wrapping_neg(),
+                                    &target_ll,
+                                )?;
+                            } else {
+                                return Err(LowerIrError::Unsupported(format!(
+                                    "reference binding a class {} object to {}, which is not a base                          class of it",
+                                    from.0, to.0
+                                )));
+                            }
+                        } else {
+                            return Err(LowerIrError::Unsupported(format!(
+                                "reference binding a class {} object to {}, which is not a base                          class of it",
+                                from.0, to.0
+                            )));
+                        }
                     },
                 }
             }
