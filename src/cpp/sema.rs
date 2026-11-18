@@ -11475,11 +11475,22 @@ impl Sema {
                     // 仅对 **`sizeof`/`alignof` 的类型操作数** 折不出的情况放行, 边界按未知
                     // (`Array(_, None)`) 处理 —— 与上面「无折叠边界」那一支同口径; 其它折不出
                     // 值的边界仍如实报错, 不撒谎。
-                    None if matches!(
-                        &deferred.expr,
-                        CppExpr::Sizeof(SizeofArg::Type(_))
-                            | CppExpr::Alignof(SizeofArg::Type(_))
-                    ) =>
+                    None if {
+                        fn sizeof_type_operand(e: &CppExpr) -> bool {
+                            match e {
+                                CppExpr::Sizeof(SizeofArg::Type(_))
+                                | CppExpr::Alignof(SizeofArg::Type(_)) => true,
+                                // D1112: `sizeof (T) * N` (gcc/vec.h:1699 的
+                                // `m_data[sizeof (T) * N]`) —— 同一族依赖型常量,
+                                // 折不出值时同样按未知边界放行, 不硬错。
+                                CppExpr::BinOp(_, l, r) => {
+                                    sizeof_type_operand(l) || sizeof_type_operand(r)
+                                },
+                                _ => false,
+                            }
+                        }
+                        sizeof_type_operand(&deferred.expr)
+                    } =>
                     {
                         Ok(CxxType::Array(Box::new(inner), None))
                     }
