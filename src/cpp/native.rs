@@ -6344,9 +6344,22 @@ impl<'a> TplResolver<'a> {
             // D1105/D613: 命名空间补全后的名字要**写回节点** —— 收集器/折叠/sema
             // 三侧必须读到同一份文本, 否则又分成「相对名一枚、绝对名一枚」。
             if self.name_is_class_template(&name) {
+                // D1106: 表达式位置的**函数式临时量构造** `T<Args>(a…)` 也是一次构造
+                // 使用点 —— 它要触发与声明初始化同一座构造需求登记, 否则那枚
+                // `vector(InputIt,InputIt)` 构造模板永远不物化, sema 只剩计数构造
+                // `vector(size_type, const T&)` ⇒ `cannot convert 'unsigned int*' to
+                // 'unsigned long'` (实测 GCC text-art/styled-string.cc 的
+                // `m_url = std::vector<cppchar_t>(begin, end)`)。
+                // 与 `ctor_request_of` 的 `Call` 支问的是同一句 (`callee_written_type`)。
+                let target = MangleType::Template {
+                    name: name.clone(),
+                    args: targs.clone(),
+                };
+                // 写回补全后的名字 (D613 三侧同文本), 再登记需求。
                 if let CppExpr::TemplateIdent { name: n, .. } = &mut *f {
                     *n = name;
                 }
+                self.ensure_ctor_for_init(&target, args);
                 return;
             }
             // G(opts-diagnostic): 继承来的**成员模板**调用。调用点写的是派生类短名前缀
@@ -22691,11 +22704,13 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
     /// 委托那一格走的仍是 mem-init 已有的那一个 `ensure_ctor_for_init` 位点。这两件事在
     /// 本件里分得很开：表 +1 而圈 +0，写宽了（给委托另写一圈）当场红。
     #[test]
-    fn d413b_ctor_request_has_one_judge_and_four_rings() {
+    fn d413b_ctor_request_has_one_judge_and_five_rings() {
         let src = include_str!("native.rs");
         for (what, needle, want) in [
             ("判据的身体", concat!("fn ensure_ctor_for_", "init("), 1),
-            ("问句的圈数", concat!("self.ensure_ctor_for_", "init("), 5),
+            // D1106: 第五处 = **表达式位置的函数式临时量构造** `T<Args>(a…)`
+            // (赋值右侧 / 实参位置), 与声明初始化共用同一座构造需求登记。
+            ("问句的圈数", concat!("self.ensure_ctor_for_", "init("), 6),
             (
                 // D477: 第三个来路 —— 委托那一格 `(本类, 本类)`，表 +1 而**圈 +0**
                 "那张表的落点 (字段 + 建表 + 成员插 + 委托插 + 一处读 + 基类两种拼写各一次)",
