@@ -29961,6 +29961,22 @@ impl Sema {
         }
     }
 
+    /// D1108: 从 `'X' not found in qualified name (使用点: …)` 里取出 X。
+    /// 惰性补全链里, 类内嵌套 enum (如 `text_art::color::kind`) 的定义 decl 尚未
+    /// 展开时会报此错; 三个旧提取器都不认, 导致拉前链在此中断。命中面仍由后续
+    /// 索引表限定 (只有确实是本 TU 某 enum/typedef 名才拉前), 且只在递归链启用。
+    fn qualified_name_missing_from_err(e: &str) -> Option<String> {
+        let marker = "' not found in qualified name";
+        let pos = e.find(marker)?;
+        let start = e[..pos].rfind('\'')? + 1;
+        let name = &e[start..pos];
+        if name.is_empty() || name.contains(' ') {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
     /// 从 `unknown class type: X (使用点: …)` 里取出 X。
     /// 只服务于惰性递归链里的 typedef 拉前: 命中面由 `typedef_decl_index` 限定,
     /// 主循环 (depth == 0) 不使用, 因而不掩盖用户源码的真错误。
@@ -30108,12 +30124,14 @@ impl Sema {
                 if depth == 0 {
                     return None;
                 }
-                let n = Self::unknown_class_type_name_from_err(&e)?;
+                let n = Self::unknown_class_type_name_from_err(&e)
+                    .or_else(|| Self::qualified_name_missing_from_err(&e))?;
                 typedef_decl_index
                     .get(n.as_str())
                     .copied()
+                    .or_else(|| enum_variant_index.get(n.as_str()).copied())
                     .or_else(|| nested_to_class.get(n.as_str()).copied())
-                    .filter(|&idx| !processed.contains(&idx))
+                    .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
             });
         let Some(idx) = target else {
             if dbg {
@@ -30243,67 +30261,64 @@ impl Sema {
         let mut class_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut enum_variant_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut typedef_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for (i, d) in decls.iter().enumerate() {
+        // D1108: 一套递归索引器覆盖所有嵌套形态 (命名空间 / 类 / 导出块 / extern "C")。
+        // 旧代码把「顶层类 / 类成员 / 命名空间体」各写一遍, 每加一种声明形态就要补三处,
+        // 且类内 enum 的类型名一直没登记 —— 实测 `color::kind` 让拉前链在第 6 层断开。
+        // 统一到一个函数: `top` 永远是定义该 decl 的**顶层下标** (拉前以整条顶层 decl
+        // 为单位), `in_class` 决定是否同时进 nested_to_class。用 or_insert 保留首次
+        // 登记, 与旧口径完全一致。
+        fn index_lazy_decl<'a>(
+            d: &'a CppDecl,
+            top: usize,
+            in_class: bool,
+            nested: &mut std::collections::HashMap<&'a str, usize>,
+            classes: &mut std::collections::HashMap<&'a str, usize>,
+            variants: &mut std::collections::HashMap<&'a str, usize>,
+            typedefs: &mut std::collections::HashMap<&'a str, usize>,
+        ) {
             match d {
-                CppDecl::Typedef { name, .. } => {
-                    typedef_decl_index.entry(name.as_str()).or_insert(i);
-                }
                 CppDecl::Class(c) => {
-                    class_decl_index.entry(c.name.as_str()).or_insert(i);
+                    classes.entry(c.name.as_str()).or_insert(top);
                     for m in &c.members {
-                        let nm = match m {
-                            CppDecl::Class(mc) => Some(mc.name.as_str()),
-                            CppDecl::Typedef { name, .. } => Some(name.as_str()),
-                            _ => None,
-                        };
-                        if let Some(nm) = nm {
-                            nested_to_class.entry(nm).or_insert(i);
-                        }
-                        // 类内 Enum: 拉前整条类定义即可登记其常量
-                        if let CppDecl::Enum { variants, .. } = m {
-                            for (v, _) in variants {
-                                enum_variant_index.entry(v.as_str()).or_insert(i);
-                            }
-                        }
+                        index_lazy_decl(m, top, true, nested, classes, variants, typedefs);
                     }
                 }
-                // G(spellcheck): 命名空间内成员类 (如 wide-int.h 的 `wi::unextended_tree`)
-                // 也纳入 `class_decl_index`, 指向其所在命名空间 decl 的位置 —— 否则惰性拉前
-                // 机制遇到「合成实例早于命名空间内类定义」时, 缺失类型名只查顶层类 / 类内嵌套
-                // 类两张表而拉不到它, 报 E0500 `base class ... is incomplete`。拉前构建该命名空间
-                // 即连带完成其成员类, 与顶层类拉前同构 (命名空间由 processed 守卫防重复构建)。
-                CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
+                CppDecl::Typedef { name, .. } => {
+                    typedefs.entry(name.as_str()).or_insert(top);
+                    if in_class {
+                        nested.entry(name.as_str()).or_insert(top);
+                    }
+                }
+                CppDecl::Enum { name, variants: vs, .. } => {
+                    // enum 类型名是拉前链的合法目标: 缺失 `'kind' not found in qualified
+                    // name` 时据此找到定义它的顶层 decl。
+                    typedefs.entry(name.as_str()).or_insert(top);
+                    if in_class {
+                        nested.entry(name.as_str()).or_insert(top);
+                    }
+                    for (v, _) in vs {
+                        variants.entry(v.as_str()).or_insert(top);
+                    }
+                }
+                CppDecl::Namespace { body, .. }
+                | CppDecl::InlineNamespace { body, .. }
+                | CppDecl::ExportBlock(body)
+                | CppDecl::RawExternC(_, body) => {
                     for m in body {
-                        match m {
-                            CppDecl::Class(mc) => {
-                                class_decl_index.entry(mc.name.as_str()).or_insert(i);
-                            }
-                            CppDecl::Typedef { name, .. } => {
-                                typedef_decl_index.entry(name.as_str()).or_insert(i);
-                            }
-                            // D1107: 命名空间内的 enum 类型名也要能驱动惰性拉前。
-                            // 实测 diagnostic-show-locus 的 `column_unit`(匿名 ns 内的
-                            // enum) 在「拉前 layout_range 所在的匿名 ns」时只因这一格
-                            // 缺失而失败 ⇒ 最终报 `invalid use of incomplete type
-                            // 'layout_range'`。登记到 typedef 表 (递归补全链的
-                            // `unknown class type: X` 查的就是它), 指向 ns 本身。
-                            CppDecl::Enum { name, variants, .. } => {
-                                typedef_decl_index.entry(name.as_str()).or_insert(i);
-                                for (v, _) in variants {
-                                    enum_variant_index.entry(v.as_str()).or_insert(i);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                CppDecl::Enum { variants, .. } => {
-                    for (v, _) in variants {
-                        enum_variant_index.entry(v.as_str()).or_insert(i);
+                        index_lazy_decl(m, top, false, nested, classes, variants, typedefs);
                     }
                 }
                 _ => {}
             }
+        }
+        for (i, d) in decls.iter().enumerate() {
+            index_lazy_decl(
+                d, i, false,
+                &mut nested_to_class,
+                &mut class_decl_index,
+                &mut enum_variant_index,
+                &mut typedef_decl_index,
+            );
         }
         // 只有 dcc 自己合成的产物 (`__dcc_template*` 实例类 / `__dcc_tplfn_*` 模板函数)
         // 才允许「顶层类定义拉前」: 这类 decl 的乱序是 dcc 解析期插入造成的, 不是用户源码
