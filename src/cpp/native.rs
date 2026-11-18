@@ -6932,6 +6932,7 @@ impl<'a> TplResolver<'a> {
                 None => {
                     if std::env::var_os("DCC_TPL_DEBUG").is_some() {
                         eprintln!("[tpl] {name}: 实参类型推导失败 arg#{i} {a:?} got={tys:?}");
+
                     }
                     return;
                 },
@@ -8738,6 +8739,22 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
                     return None;
                 },
                 Some(_) => {},
+            }
+        }
+    }
+    // D1105: `class_fields` 按 `ClassDecl.name` (短名) 建键, 而 range-for 元素类型
+    // 从 typedef 折出的类键可能带完整限定前缀 (`text_art::table::cell_placement`)。
+    // 与 `TplEnv::lookup` 的 D1067 同一口径: 仅在限定键没命中时退回短名, 不引入
+    // 新的身份判定, 也不改 D268「同短名不同命名空间仍是两个实体」的全局规则。
+    if found.is_none() {
+        for c in &chain {
+            let short = c.rsplit("::").next().unwrap_or(c.as_str());
+            if short == c {
+                continue;
+            }
+            if let Some(f) = env.class_fields.get(short).and_then(|m| m.get(field)) {
+                found = Some(f.clone());
+                break;
             }
         }
     }
