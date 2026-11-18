@@ -8904,6 +8904,28 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
                                         .collect(),
                                 );
                             },
+                            // 类模板实例绑定 (`typedef coord<canvas> coord_t` 经
+                            // `member_typedef_bindings` 折出的 `Template`)也是**类**:
+                            // `coord_t (x, y)` 是临时量构造, 不是标量 functional cast。
+                            // 必须把实参**整个**带走 —— 落进下面标量那一格会发
+                            // `Cast(coord<canvas>, x)`、把 `y` 丢掉, sema 只剩一枚
+                            // int 实参去问 `coord` 的构造, 选中拷贝构造后报
+                            // `invalid initialization of reference of type 'const
+                            // coord<canvas>&' from expression of type 'int'`
+                            // (实测 GCC text-art/canvas.cc 的首错)。写成 TemplateIdent
+                            // 交回同一座类模板构造出口 (与直接写 `coord<canvas>(x,y)`
+                            // 同一形态), 保住全部实参。
+                            MangleType::Template { name: tn, args: ta } => {
+                                return CppExpr::Call(
+                                    Box::new(CppExpr::TemplateIdent {
+                                        name: tn.clone(),
+                                        args: ta.clone(),
+                                    }),
+                                    as_.iter()
+                                        .map(|x| substitute_expr(x, params, args))
+                                        .collect(),
+                                );
+                            },
                             // 非类类型的函数式类型转换: `T()` 值初始化为 0;
                             // `T(x)` 是 functional cast, 必须保留实参值 (Cast 到 T),
                             // 不能把实参丢弃成 0。
@@ -10226,6 +10248,33 @@ mod tests {
             substitute_expr(&e0, &["T".to_string()], &[MangleType::Int]),
             CppExpr::IntLit(0)
         ));
+    }
+
+    #[test]
+    fn substitute_class_template_alias_keeps_every_ctor_arg() {
+        // `typedef coord<canvas> coord_t; set(coord_t(x, y), e)` 实例化时, coord_t
+        // 被折成 Template 绑定。这是**临时量构造**, 两枚实参一个都不能丢 —— 旧实现
+        // 落进标量那格发 Cast(Template, x)、把 y 吞掉, sema 拿单枚 int 去选 coord 的
+        // 拷贝构造, 报 `invalid initialization of reference ... from 'int'`(canvas TU)。
+        let e = CppExpr::Call(
+            Box::new(CppExpr::Ident("coord_t".to_string())),
+            vec![CppExpr::Ident("x".to_string()), CppExpr::Ident("y".to_string())],
+        );
+        let tpl = MangleType::Template {
+            name: "coord".to_string(),
+            args: vec![MangleType::Class("canvas".to_string())],
+        };
+        match substitute_expr(&e, &["coord_t".to_string()], &[tpl]) {
+            CppExpr::Call(callee, args) => {
+                assert!(
+                    matches!(callee.as_ref(), CppExpr::TemplateIdent { name, .. } if name == "coord"),
+                    "类模板别名构造应走 TemplateIdent, 实际 {:?}",
+                    callee
+                );
+                assert_eq!(args.len(), 2, "两枚构造实参必须原样保留");
+            },
+            other => panic!("expected TemplateIdent call with 2 args, got {:?}", other),
+        }
     }
 
     #[test]
