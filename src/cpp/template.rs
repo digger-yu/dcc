@@ -2455,6 +2455,28 @@ impl TemplateRegistry {
         self.templates.iter().any(|t| t.name == canon)
     }
 
+    /// D1105 [basic.lookup.qual]/1: 命名空间作用域内写的**相对限定名**, 首段要按
+    /// 包围命名空间链由内向外解析成绝对链 —— 查不到就原样保留 (D615 反面: 不许
+    /// 编出不存在的绝对名)。
+    ///
+    /// 这是这条规则的**唯一真源** (D170): 表达式位置 (`fn_call_site`) 与类型位置
+    /// (`instantiate_class_ref`) 都调它, 否则同一条相对写法在两处解析出两个身份。
+    /// 裸名与绝对限定名都不在这里抢 (前者归 D374, 后者已是绝对)。
+    pub fn qualify_relative_name(&self, name: &str, ns: Option<&str>) -> Option<String> {
+        if !name.contains("::") || name.starts_with("::") {
+            return None;
+        }
+        let mut scope = ns;
+        while let Some(s) = scope {
+            let q = format!("{s}::{name}");
+            if self.has_template_named(&q) {
+                return Some(q);
+            }
+            scope = s.rfind("::").map(|i| &s[..i]);
+        }
+        None
+    }
+
     /// D460: 「这一枚成员模板是不是已经在表里」—— 按**指纹**问，不按裸名问。
     ///
     /// 指纹走 [`Self::decl_from`] 那条纯路径，与 [`Self::register_with_prefix`] 真正

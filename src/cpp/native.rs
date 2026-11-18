@@ -3679,9 +3679,32 @@ impl<'a> TplResolver<'a> {
         // 找到登记端那一枚。登记在下面铸出实例名之后落账。
         let raw_name = name.to_string();
         let raw_args = args.to_vec();
+        // D1105 [basic.lookup.qual]/1: 相对限定 template-id 先在包围命名空间链上
+        // 解析成绝对链。类型位置与表达式位置共用 `TemplateRegistry` 那一份真源
+        // (D170) —— 否则 `detail::less_op<It>` 写在局部变量类型上得到
+        // `__dcc_template_detail_less_op_...`、写在临时量构造上得到
+        // `std::detail::...` 那枚, 两枚身份 (实测 GCC `gcc/text-art/ruler.cc`)。
+        // 类型位置的命名空间语境来自**引用点** (`InstPoint::ns`, 由外向内的链),
+        // 不是 `fn_lookup_ns` —— 后者只在走查函数体时置位, 收集器排队处理时不带它。
+        let ns_chain = self
+            .point
+            .ns
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let ns = if ns_chain.is_empty() {
+            None
+        } else {
+            Some(ns_chain.as_str())
+        };
+        let qualified = self
+            .reg
+            .qualify_relative_name(name, ns)
+            .unwrap_or_else(|| name.to_string());
         // 名字先归一: `vector<int>` 与 `std::vector<int>` 是同一个类型, 必须得到
         // 同一个实例名与同一个去重 key (否则同一个类体会被发两次)。
-        let canon = self.reg.canonical_name(name);
+        let canon = self.reg.canonical_name(&qualified);
         let name = canon.as_str();
         // [temp.arg.nontype]: 实参表里的依赖常量子式 (`is_pointer<T*>::value`) 必须先
         // 折成 `NonType`, 否则它既匹配不到 `enable_if<true, T>` 这类偏特化, 又把整棵
@@ -5607,6 +5630,35 @@ impl<'a> TplResolver<'a> {
     /// `machine_mode` (int) 转, 报 `cannot convert … in call argument`。
     /// 返回类型表用 D360 的 `fn_rets`; 与 `RefSink::lookup_fn_ret` 同一口径:
     /// **同名多枚返回类型不猜** (猜错就是过度实例化/静默错类型)。
+    /// D1106 [expr.type.conv]/2: `T<Args>(...)` 当 `T` 是**类模板**时, 这不是函数调用
+    /// 而是**临时量构造**。sema 的 `Call` 臂已有唯一真源
+    /// (`template_instance_class_symbols` → `build_class_temporary`), native 的
+    /// `fn_call_site` 只接**函数模板** —— 这一格必须交棒, 不许抢成「带显式模板实参的
+    /// 函数调用」(那会报 `显式实参表无候选`, 而实例类根本没出生)。
+    fn name_is_class_template(&self, name: &str) -> bool {
+        let canon = self.reg.canonical_name(name);
+        self.reg.templates.iter().any(|t| {
+            t.name == canon
+                && matches!(t.decl, crate::cpp::parser::CppDecl::Class(_))
+        })
+    }
+
+    /// D1105 [basic.lookup.qual]/1: **命名空间作用域内写的相对限定名**必须先在包围
+    /// 命名空间链上由内向外解析成绝对链 —— 查不到就原样保留 (不改写成不存在的名字)。
+    ///
+    /// D374 的那一座 (`fn_lookup_ns` 逐级外扩) 只覆盖**裸名** `foo` 与
+    /// `CppExpr::Ident`; 限定名 `A::B` / 模板-id `A::B<...>` 写在同一处时漏掉 ⇒
+    /// 同一条相对写法在「普通名」与「模板-id」两处解析出**两个身份**
+    /// (实测 GCC `gcc/text-art/ruler.cc`: `insertion_sort` 拿到 `std::` 前缀,
+    /// `__dcc_algo_detail::less_op` 没拿到, 后者根本不出生 ⇒
+    /// `unknown class type: __dcc_template___dcc_algo_detail_less_op_...`)。
+    ///
+    /// 判据必须是「注册表里**确实存在**这条声明」(D615 反面: 不许编出不存在的绝对名)。
+    fn qualify_relative_template_name(&self, name: &str) -> Option<String> {
+        self.reg
+            .qualify_relative_name(name, self.fn_lookup_ns.as_deref())
+    }
+
     /// D1103: 实参的**值类别** ([expr.category]) 是 [temp.deduct.call]/3 推导的一部分。
     ///
     /// 转发引用 `T&&` (T 是本函数模板形参) 遇**左值**实参须推成 `U&`、遇右值须推成
@@ -6236,6 +6288,21 @@ impl<'a> TplResolver<'a> {
         // (a) 显式模板实参 `foo<int>(x)`
         if let CppExpr::TemplateIdent { name, args: targs } = &*f {
             let (mut name, targs) = (name.clone(), targs.clone());
+            // D1105: 相对限定 template-id 先按包围命名空间链解析成绝对链。
+            if self.reg.call_candidates_named(&name).is_empty() {
+                if let Some(q) = self.qualify_relative_template_name(&name) {
+                    name = q;
+                }
+            }
+            // D1106: 类模板 + `()` = 临时量构造, 交棒 sema 的唯一真源。
+            // D1105/D613: 命名空间补全后的名字要**写回节点** —— 收集器/折叠/sema
+            // 三侧必须读到同一份文本, 否则又分成「相对名一枚、绝对名一枚」。
+            if self.name_is_class_template(&name) {
+                if let CppExpr::TemplateIdent { name: n, .. } = &mut *f {
+                    *n = name;
+                }
+                return;
+            }
             // G(opts-diagnostic): 继承来的**成员模板**调用。调用点写的是派生类短名前缀
             // (`sarif_scheme_handler::parse_enum_value` —— 成员体内非限定调用经类作用域
             // 解析后的形态), 而模板登记在**基类**的全限定名下
