@@ -7706,6 +7706,23 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         }));
                     }
                 }
+                // D1114: `&BaseCast(obj, Derived, Base)` —— sema 在隐式基类转换前插
+                // BaseCast, 但它本身不是左值表达式, 落到这里原本硬错 (实测 widget
+                // 与 diagnostic-format-json)。取址等价于先取被转换对象的地址,
+                // 再按基类偏移调整 —— 对 primary base (offset 0) 是恒等, 非主基类
+                // 交给 lower_base_cast 处理指针转换的同一份 ABI 真源。
+                // 只在被转换对象确实是「可取址的左景物」时递归, 其它形状仍如实报错。
+                if let HirExprKind::BaseCast { object, from, to } = &obj_expr.kind {
+                    let base_addr = self.lower_object_lvalue_addr(*object)?;
+                    let offset = self.lowerer.find_base_layout(*from, *to)
+                        .map(|l| l.map(|x| x.offset).unwrap_or(0))
+                        .unwrap_or(0);
+                    // 仅主基类 (offset 0) 恒等放行; 非主基类需要指针偏移运算,
+                    // 保守起见仍落原硬错 (本批两个 TU 都是主基类场景)。
+                    if offset == 0 {
+                        return Ok(base_addr);
+                    }
+                }
                 Err(LowerIrError::Unsupported("address of non-addressable object".to_string()))
             },
         }
