@@ -2,7 +2,7 @@
 
 > 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
 > 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-18 · HEAD `fca67daf` · 工作树另有 `native.rs` 的 D1106 未提交改动。
+> 更新 2026-11-18 · HEAD `cd663abd` · 工作树干净。
 
 ## 验证
 
@@ -17,7 +17,7 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿 |
-| B xgcc driver（54 TU） | ⚠️ **42 通过 / 12 失败 / 11 错误族** |
+| B xgcc driver（54 TU） | ⚠️ **44 通过 / 10 失败 / 9 错误族**（本轮从 42/12 推进） |
 | C `xgcc --version` | ❌ 未达成 |
 
 54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
@@ -27,46 +27,50 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 
 ## 最新进展（11-18）
 
-### 已修：D1106 推导通道的 cv 重载覆盖
+逐个攻坚，每修一个跑全量 54 TU 门禁、无回归即提交。共 9 个提交，
+**从 42/12 推进到 44/10、错误族 11→9**。
 
-`TplEnv::class_mfns` 是「类名 → 方法名 → 返回类型」单值表，表达不了 cv 重载；
-替身头 vector 的 `T* begin()` 被后写的 `const T* begin() const` 覆盖，使推导通道把
-`std::sort(v.begin(), v.end())` 的 `It` 推成 `const T*`，写 `*j` 报 read-only。
+### 已彻底修复的 TU（2）
 
-修复：`index_class` 登记 `MemberFn` 时让**非 const 版胜出**。sema 的真实重载决议另走
-`refine_method_overload`，不受影响。ruler / style 首错已推进到下一层，42 个 TU 无回归。
-夹具 `d1106_non_const_member_wins_in_deduction_table` 在撤销修复时如实失败。
+- **ruler**：类外 `operator<` 的属主查找只用 `lookup_unqualified`，认不了
+  `x_ruler::label` 这种限定名。补 `resolve_class_path` 优先（与 ctor / 成员 fn 同口径）。
+- **widget**：`&BaseCast(obj, Derived, Base)` 落到取址兜底硬错。主基类（offset 0）
+  恒等放行，非主基类仍保守报错。
+
+### 已推进首错但未闭合的 TU（5）
+
+- **json-parsing**：建了匿名 namespace scope 却没挂隐式 using-directive，导致外层写的
+  `lexer::lexer` 查不到匿名 ns 内的类。补 [namespace.unnamed]/1 后首错推进到 OpaqueStmt。
+- **diagnostic-format-json**：`unique_ptr` 缺隐式 `T*` 转换（json.h 模板 `set` 体内
+  转发到非模板 `set(value*)`）；补 `operator T*()` 后推进，range-for `auto&&` 元素
+  类型推导又推进一层，现停在引用绑定错误。
+- **diagnostic-spec**：Deferred 数组边界只放行裸 `sizeof(T)`，补上乘除组合；
+  三元公共类型只处理 then 侧空指针，补上 else 侧与引用到指针的一支。现停在
+  `symtab_node* → machine_mode`。
+- 命名空间内 enum 未纳入惰性拉前索引（diagnostic-show-locus 的 `column_unit`），
+  补索引后 `layout_range` 拉前链从 2 层推进到 6 层，现卡在 `text_art::color::kind`。
 
 ### 未修：B2 实例落位 cap
 
-`vec<layout_range>` 的 `top=2771`（已在类定义之后），却被无关消费者 `diagnostic_info`
-的 `cap=2493` 沿依赖边压回，实例体只见前向声明。cap 源头是伪实例
-`__dcc_template_std_is_trivially_copyable_T`（身份实参是未代入的形参 `T`）。
+`vec<layout_range>` 的 `top=2771` 却被 `diagnostic_info` 的 `cap=2493` 沿依赖边压回。
+E0 实测（`DCC_LAZY_DEBUG`）显示锚点问题之外还有一条独立链：拉前匿名 namespace 时
+因 `layout_range` 体内 `text_art::ascii_theme` → `styled_unichar` → `color::kind`
+的类内嵌套枚举解析失败而中断。已确认的死路：
 
-已确认的四条死路：
+1. 实参定义位置作锚点下界 → 42→4 回归（破坏命名空间下沉与 `class_deps` 让位）。
+2. 坐标系错位：anchor/cap 用 `filter_template_decls` 后的下标，非 `rewritten` raw。
+3. 落位 +1 的三种范围非此即彼：目标 TU 仍错，或 42→4 / 42→41。
 
-1. **实参定义位置作锚点下界**——一律 42→4 回归。锚点是 `merge_instantiated` 的落位坐标，
-   改动会同时破坏命名空间下沉闸门 `is_named_namespace_at` 与 `class_deps` 让位规则。
-2. **坐标系错位**：anchor/cap 用 `filter_template_decls` **之后**的下标，不是
-   `self.rewritten` 的 raw 下标（大 TU 差几百）。用 `live` 计数折算、并递归下钻
-   `CppDecl::Namespace`（`layout_range` 在匿名 namespace 内）后，能精确摘掉伪 cap 边、
-   把 anchor 恢复到 2771 且零回归——但仍卡在下一步。
-3. **落位 +1**：`merge_instantiated` 把锚点 `a` 插在顶层下标 `a` 那条声明**之前**
-   （`a <= i`），而匿名 namespace 正在 2771。三种 +1 范围（全体 / 仅解 cap 边 /
-   按自然落位）非此即彼：目标 TU 仍报 incomplete，或 42→4 / 42→41。
-4. **结论**：调锚点是死路。真解要改 `merge_instantiated` 插入语义，或引入实例前向声明
-   孪生体（声明留 cap 点、定义放到实参之后）。
-
-> 修复时不要在 `finalize_out` 外建常驻的 class 位置表：D468 曾刻意删除过 `class_tops`，
-> 只能局部计算且必须用过滤后坐标。
+> 不要建常驻的 class 位置表：D468 曾刻意删除 `class_tops`。
 
 ### 未修：std 限定名查找
 
-`std::move`（table）与 `std::distance`（style）的函数模板未进命名空间 scope，
-`lookup_qualified(std_scope, name)` 落空。table 另有前置缺口：range-for 的
-`auto&& placement` 在推导通道无类型，使 `std::move(placement.m_content)` 实参推导失败。
+`std::move`（table）/`std::distance`（style）的函数模板未进命名空间 scope。table 的
+前置缺口（range-for `auto&&` 变量无类型）已部分修复：`begin()` 返回类型现在会覆盖
+仍为 Auto 的循环变量，但 `other.m_placements` 的 begin() 仍推不出，`placement.m_content`
+实参推导依然失败。
 
-## 剩余 12 TU 首错
+## 剩余 10 TU 首错
 
 | TU | 首错 |
 |----|------|
@@ -74,14 +78,12 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | diagnostic-path | `invalid use of incomplete type 'per_source_line_info'` |
 | style | `'distance' not found in qualified name`（std::） |
 | table | `'move' not found in qualified name`（std::） |
-| ruler | `operator class 'x_ruler::label' not found` |
-| widget | `address of non-addressable object` |
-| diagnostic-format-json | `cannot convert 'unique_ptr<json::object>' to 'value *'` |
+| diagnostic-format-json | `reference binding ... not a base class` |
 | diagnostic-format-sarif | `conversion from 'array *' to 'unique_ptr<json::object>'` |
 | diagnostic-format-text | `unknown type name: hash_set<location_t, …>` |
 | json | `unknown class type: iterator`（`~object`） |
-| json-parsing | `out-of-line constructor: unknown class 'lexer'` |
-| diagnostic-spec | `array bound 'sizeof (T) * N' is not an integer constant expression` |
+| json-parsing | `unsupported statement kind: OpaqueStmt` |
+| diagnostic-spec | `cannot convert 'symtab_node *' to 'machine_mode'` |
 
 ## 未闭合债务
 
@@ -94,8 +96,8 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | D369 | 模板实例类静态数据成员无存储实体 |
 | D1106-B2 | 实例落位 cap（见上） |
 | D1106-std | std 函数模板限定查找（见上） |
-| D1106-lower | `lower_ir.rs:7709` 取址兜底缺 cast 臂；D599 物化只认裸 `Call` |
-| D1106-deferred | `sizeof(T)` 未按实参代入（diagnostic-spec，与落位无关） |
+| D1106-lower | 非主基类 `BaseCast` 取址仍需指针偏移 |
+| D1106-json | `unique_ptr`/裸指针重载决议、成员 typedef `map_t::iterator`、OpaqueStmt |
 
 `gcc/diagnostic.cc` 编译爆栈仍未闭合；它提供 `global_dc` 与
 `diagnostic_context::initialize`，是阶段 C 必须补进的 TU。
