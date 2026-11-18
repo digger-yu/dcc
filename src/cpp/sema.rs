@@ -12038,11 +12038,31 @@ impl Sema {
         // 拼写算出的键与真正登记的 3 实参 `__dcc_template_…` 不是同一个符号。这里把
         // 拼写的实参递归折成结构化 `MangleType`, 再交给 `instance_class_name` 走同一条
         // 「补齐默认 + 实例缓存查表」通道, 命中才返回那个已登记实例类。
-        if let Some((head, inner)) = crate::cpp::template::split_template_id_text(&t) {
+        // D1112b: `T<args>::member` —— 整段 typedef 目标文本里的尾随嵌套名。
+        // `split_template_id_text` 只接受 `>` 后为空, 所以先把尾部 `::member` 摘下来,
+        // 让 template-id 部分走既有解析。命中实例类后再问它的嵌套类型; 两段有任一
+        // 不认识就原样落回下面的常规路径。`int_hash<unsigned long, 0, 1>::value_type`
+        // 就是这一形 (diagnostic-format-text 的 add)。
+        let (tid_text, trailing_member) = match t.rfind('>') {
+            Some(gt) if t[gt + 1..].trim_start().starts_with("::") => {
+                let rest = t[gt + 1..].trim();
+                (&t[..=gt], Some(&rest[2..]))
+            },
+            _ => (t.as_str(), None),
+        };
+        if let Some((head, inner)) = crate::cpp::template::split_template_id_text(tid_text) {
             let targs: Vec<_> = crate::cpp::template::split_template_arg_texts(inner)
                 .iter()
                 .map(|a| crate::cpp::native::mangle_type_from_text(a.trim()))
                 .collect();
+            if let (Some(member), Some(cls)) =
+                (trailing_member, self.templates.instance_class_name(head, &targs))
+            {
+                let text = format!("{cls}::{member}");
+                if let Some(target) = self.templates.nested_type_name_through_registry(&text) {
+                    return self.convert_type(&target);
+                }
+            }
             if let Some(cls) = self.templates.instance_class_name(head, &targs) {
                 let syms = self.lookup_unqualified(&cls);
                 for &sym in &syms {
