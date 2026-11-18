@@ -2955,11 +2955,15 @@ impl TemplateRegistry {
     /// `arg_tys` 里 `None` = 这个位置的实参类型推不出来 (既有代码同样推不出来就保守
     /// 不动), 该位置**不参与否决**; 判据只在「两侧都是类族/指向类族的指针引用而类型不同」
     /// 这种确定不可行的形状上否决, 其余一律放行, 免得把合法调用踢光。
+    /// `arg_tys`: 实参的**类型** (供 [over.match.viable] 那一圈逐位比对)。
+    /// `deduce_arg_tys`: 实参的**类型 + 值类别** (供 [temp.deduct.call] 那一圈推导) ——
+    /// D1103: 转发引用遇左值实参须推成 `U&`, 值类别不进可行性那一圈。
     pub fn normalize_args_for_call(
         &self,
         name: &str,
         args: &[MangleType],
         arg_tys: &[Option<MangleType>],
+        deduce_arg_tys: &[Option<MangleType>],
     ) -> Option<(usize, Vec<MangleType>)> {
         self.call_candidates_named(name).into_iter().find_map(|(i, td)| {
             let r = self.resolve_args(td, args)?;
@@ -2977,7 +2981,8 @@ impl TemplateRegistry {
             let has_empty_pack = r
                 .iter()
                 .any(|a| matches!(a, MangleType::VariadicPack(v) if v.is_empty()));
-            let all_known: Option<Vec<MangleType>> = arg_tys.iter().map(|t| t.clone()).collect();
+            let all_known: Option<Vec<MangleType>> =
+                deduce_arg_tys.iter().map(|t| t.clone()).collect();
             if has_empty_pack && !arg_tys.is_empty() {
                 if let Some(known) = all_known {
                     if let Some(p) = self.normalize_args_partial(name, args, &known) {
@@ -3473,8 +3478,9 @@ impl TemplateRegistry {
         name: &str,
         explicit: &[MangleType],
         arg_tys: &[Option<MangleType>],
+        deduce_arg_tys: &[Option<MangleType>],
     ) -> Option<(usize, Vec<MangleType>)> {
-        let found = match self.normalize_args_for_call(name, explicit, arg_tys) {
+        let found = match self.normalize_args_for_call(name, explicit, arg_tys, deduce_arg_tys) {
             // D1060 的「显式前缀 + 尾部空包」改道已并入 [`Self::normalize_args_for_call`],
             // 成员与自由函数共用同一座; 这里不再写第二份。
             Some(f) => f,

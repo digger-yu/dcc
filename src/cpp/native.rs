@@ -4922,14 +4922,22 @@ impl<'a> TplResolver<'a> {
         // 同名重载 `f (T)` / `f (T *)` 在模板层面都可解析 (`f<int>`), 只有形参表能分开。
         // 推不出某位实参类型时不参与否决 (与自由模板那条路同一保守口径)。
         let mut arg_tys: Vec<Option<MangleType>> = Vec::with_capacity(call_args.len());
+        // D1103: 可行性用**类型**, 推导用**类型 + 值类别** —— 两问不同。
+        let mut deduce_arg_tys: Vec<Option<MangleType>> = Vec::with_capacity(call_args.len());
         for a in call_args.iter() {
             arg_tys.push(self.infer_call_arg_ty(a).map(|t| {
                 self.resolve_member_aliases(&t, alias_scope, ALIAS_RESOLVE_DEPTH)
             }));
+            deduce_arg_tys.push(self.infer_call_arg_ty_deduce(a).map(|t| {
+                self.resolve_member_aliases(&t, alias_scope, ALIAS_RESOLVE_DEPTH)
+            }));
         }
-        let Some((idx, resolved)) =
-            self.reg.normalize_args_for_member_call(&qname, &targs, &arg_tys)
-        else {
+        let Some((idx, resolved)) = self.reg.normalize_args_for_member_call(
+            &qname,
+            &targs,
+            &arg_tys,
+            &deduce_arg_tys,
+        ) else {
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!("[tpl] d618 explicit-fail qname={qname} args={targs:?}");
             }
@@ -5599,6 +5607,29 @@ impl<'a> TplResolver<'a> {
     /// `machine_mode` (int) 转, 报 `cannot convert … in call argument`。
     /// 返回类型表用 D360 的 `fn_rets`; 与 `RefSink::lookup_fn_ret` 同一口径:
     /// **同名多枚返回类型不猜** (猜错就是过度实例化/静默错类型)。
+    /// D1103: 实参的**值类别** ([expr.category]) 是 [temp.deduct.call]/3 推导的一部分。
+    ///
+    /// 转发引用 `T&&` (T 是本函数模板形参) 遇**左值**实参须推成 `U&`、遇右值须推成
+    /// `U`。而值类别**不是类型的属性** —— 一枚 `unsigned char` 形参作为实参时, 它的类型
+    /// 是 `unsigned char` (值), 但它**是左值**。少了这一位, 转发引用就把左值当右值收
+    /// (`cannot bind rvalue reference of type 'unsigned char &&' to lvalue of type
+    /// 'unsigned char'`), 把抽象类按值复制 (`cannot declare parameter 'a_1' to be of
+    /// abstract type 'theme'` — GCC `gcc/text-art/tree-widget.cc` /
+    /// `gcc/diagnostic-format-json.cc` 的首错)。
+    ///
+    /// 判据用**同一座**左值真源 [`Sema::cpp_expr_is_glvalue`] (D170: 一份真源);
+    /// 枚举量另算 —— 枚举量是 prvalue ([expr.primary]/3)。
+    fn cpp_arg_is_glvalue(&self, e: &CppExpr) -> bool {
+        match e {
+            CppExpr::Ident(n) => !self.env.enum_consts.contains_key(n.as_str()),
+            CppExpr::QualifiedAccess(path, n) => {
+                let q = format!("{}::{}", path.join("::"), n);
+                !self.env.enum_consts.contains_key(&q)
+            }
+            _ => crate::cpp::sema::Sema::cpp_expr_is_glvalue(e),
+        }
+    }
+
     fn infer_call_arg_ty(&self, e: &CppExpr) -> Option<MangleType> {
         if let Some(t) = infer_expr_ty(e, &self.env) {
             // D1064: `*p` 是左值, 而 `infer_expr_ty` 只交出所指对象的裸类型。模板实参
@@ -5629,6 +5660,87 @@ impl<'a> TplResolver<'a> {
             }
         };
         from_fn_table
+    }
+
+    /// D1103: 实参的**类型 + 值类别** —— 供**模板实参推导**那一圈用。
+    ///
+    /// [temp.deduct.call]/3: 转发引用 `T&&` (T 是本函数模板形参) 遇**左值**实参须推成
+    /// `U&`、遇右值须推成 `U`。而值类别**不是类型的属性** —— 一枚 `unsigned char` 形参
+    /// 作为实参时, 它的类型是 `unsigned char` (值), 但它**是左值**。少了这一位,
+    /// 转发引用就把左值当右值收 (`cannot bind rvalue reference of type 'unsigned char &&'
+    /// to lvalue of type 'unsigned char'`), 把抽象类按值复制 (`cannot declare parameter
+    /// 'a_1' to be of abstract type 'theme'` — GCC `gcc/text-art/tree-widget.cc` /
+    /// `gcc/diagnostic-format-json.cc` 的首错)。
+    ///
+    /// 与 [`Self::infer_call_arg_ty`] 的差别**只在值类别这一位**: 「形参可行性」那一圈
+    /// ([over.match.viable]) 比的是**类型**, 值类别不参与 ⇒ 那一圈仍用旧口径逐字不变。
+    ///
+    /// 编码沿用既有约定: `MangleType::Reference` 在推导这一圈就是「左值」的意思 (见
+    /// [`crate::cpp::template::collect_bindings`] 的 D1064 那一支)。**已经带着引用层的
+    /// 类型原样保留** —— 那一层的 `to_cv` 是**所指对象的 cv** (`const theme&` ⇒ 所指是
+    /// const), 剥掉它就把 const 弄丢了 (实测 `binding reference of type 'theme &' to
+    /// 'const theme' discards qualifiers`)。
+    fn infer_call_arg_ty_deduce(&self, e: &CppExpr) -> Option<MangleType> {
+        let t = self.infer_call_arg_ty(e)?;
+        Some(match &t {
+            // 已经带着引用层的类型原样保留 —— 那一层的 `to_cv` 是**所指对象的 cv**。
+            // 唯一例外: `infer_call_arg_ty` 只按 AST 形状补了引用层 (`*p`), 没补
+            // 所指对象的 cv; 推导端**知道**对象是不是 const (D1077 的 `*this`) ⇒ 补上。
+            MangleType::Reference { to_cv, to }
+                if !to_cv.is_const && self.expr_object_const(e) == Some(true) =>
+            {
+                MangleType::Reference {
+                    to_cv: crate::cpp::mangle::CvBits::CONST,
+                    to: to.clone(),
+                }
+            }
+            MangleType::Reference { .. } | MangleType::RvalueReference { .. } => t,
+            other => {
+                if self.cpp_arg_is_glvalue(e) {
+                    // D1103: 所指对象的 cv 也要带上 ([expr.ref]/1 + [class.this]/2) ——
+                    // `*this` 在 const 成员函数里是 `const X` 左值。少了它, 转发引用把
+                    // const 弄丢、推成 `X&`, 于是 const 实参绑不上 (实测
+                    // `binding reference of type 'pretty_printer &' to 'const
+                    // pretty_printer' discards qualifiers` — GCC `gcc/pretty-print.cc`
+                    // 的 `::make_unique<pretty_printer> (*this)`)。
+                    match self.expr_object_const(e) {
+                        Some(true) if !Self::mangle_top_is_const(other) => {
+                            MangleType::lref_cv(
+                                crate::cpp::mangle::CvBits::CONST,
+                                Box::new(other.clone()),
+                            )
+                        }
+                        _ => MangleType::lref(Box::new(other.clone())),
+                    }
+                } else {
+                    other.clone()
+                }
+            }
+        })
+    }
+
+    /// D1103: 这枚类型的**顶层 const** 在不在 ([dcl.type.cv])。
+    fn mangle_top_is_const(ty: &MangleType) -> bool {
+        matches!(ty, MangleType::Qualified { cv, .. } if cv.is_const)
+    }
+
+    /// D1103: 这枚表达式**指着的对象**是不是 `const` ([expr.ref]/1 + [class.this]/2)。
+    ///
+    /// 三条来源, 都问不到就 `None` (判不出 ⇒ 不加 const):
+    /// * 具名对象 (局部 / 形参 / 数据成员) ⇒ [`TplEnv::object_const`] (D1077 那一座:
+    ///   数据成员的 cv = 成员自己的 cv ∪ `*this` 的 cv)。
+    /// * `this` / `*this` ⇒ 当前成员函数是不是 const 成员函数 (D1077 同一来源)。
+    /// * 别的表达式 (函数调用结果 / 下标 / 算术结果 …) ⇒ 判不出。
+    fn expr_object_const(&self, e: &CppExpr) -> Option<bool> {
+        match e {
+            CppExpr::Ident(n) => self.env.object_const(n),
+            CppExpr::This => Some(self.env.cur_fn_is_const),
+            CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, inner) => match &**inner {
+                CppExpr::This => Some(self.env.cur_fn_is_const),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn resolve_member_aliases(
@@ -6187,6 +6299,9 @@ impl<'a> TplResolver<'a> {
             // 实参类型推不出来就退化成 `None`, 该位置不参与否决 —— 与下面
             // 前缀重推分支同样的保守口径。
             let mut known_arg_tys: Vec<Option<MangleType>> = Vec::with_capacity(args.len());
+            // D1103: 推导那一圈要**值类别** ([temp.deduct.call]/3), 可行性那一圈
+            // ([over.match.viable]) 只比**类型** —— 两问不同, 各拿各的那一份。
+            let mut deduce_arg_tys: Vec<Option<MangleType>> = Vec::with_capacity(args.len());
             if is_call {
                 for a in args.iter() {
                     known_arg_tys.push(match self.infer_call_arg_ty(a) {
@@ -6197,11 +6312,23 @@ impl<'a> TplResolver<'a> {
                         )),
                         None => None,
                     });
+                    deduce_arg_tys.push(match self.infer_call_arg_ty_deduce(a) {
+                        Some(t) => Some(self.resolve_member_aliases(
+                            &t,
+                            &alias_scope,
+                            ALIAS_RESOLVE_DEPTH,
+                        )),
+                        None => None,
+                    });
                 }
             }
             let mut resolved = if is_call {
-                self.reg
-                    .normalize_args_for_call(&name, &targs, &known_arg_tys)
+                self.reg.normalize_args_for_call(
+                    &name,
+                    &targs,
+                    &known_arg_tys,
+                    &deduce_arg_tys,
+                )
             } else {
                 self.reg.normalize_args(&name, &targs)
             };
@@ -6433,7 +6560,7 @@ impl<'a> TplResolver<'a> {
             for a in args.iter() {
                 // D223: 与上面两支同法 —— 别名必须先折成具体类型再去推, 否则
                 // `typedef B * bptr` 的实参以裸别名身份永不与 `U *` 合一。
-                match self.infer_call_arg_ty(a) {
+                match self.infer_call_arg_ty_deduce(a) {
                     Some(t) => arg_tys.push(self.resolve_member_aliases(
                         &t,
                         &alias_scope,
@@ -6651,7 +6778,7 @@ impl<'a> TplResolver<'a> {
         }
         let mut tys: Vec<MangleType> = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
-            match self.infer_call_arg_ty(a) {
+            match self.infer_call_arg_ty_deduce(a) {
                 Some(t) => tys.push(t),
                 // 推不出某个实参类型: 不做隐式实例化 (保守, 也不能据此报无匹配)
                 None => {
