@@ -5548,6 +5548,52 @@ impl<'a> TplResolver<'a> {
     /// 换算与 D107/D114 的 `class_scope_chain` 走同一座桥 (`reg.instance_class_name`)。
     ///
     ///  breadth-first: 派生类遮蔽基类 ([class.member.lookup]/1), 近的先答。
+    /// D1106: 「当前类 → 基类链」这一问的**唯一真源** (BFS + visited 闸)。
+    ///
+    /// 成员模板属主 ([`Self::member_template_owner_via_bases`])、非模板成员存在性
+    /// (D1106 `note_no_match` 那一格) 走的是**同一条链** —— 两份抄本必然漂移
+    /// (派生类里非限定调用 `set (...)`, 普通成员在基类, 模板在更基类)。
+    fn class_and_bases(&self, class_name: &str) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(class_name.to_string());
+        while let Some(c) = queue.pop_front() {
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            out.push(c.clone());
+            if let Some(bases) = self.env.class_bases.get(&c) {
+                for (bname, bargs) in bases {
+                    match bargs {
+                        Some(args) => {
+                            if let Some(inst) = self.reg.instance_class_name(bname, args) {
+                                queue.push_back(inst);
+                            }
+                        },
+                        None => queue.push_back(bname.clone()),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 当前类或任一基类里有没有这枚**非模板**成员函数 ([class.member.lookup])。
+    /// 判定不挑一个 —— 沿链任一命中即为真 (判据是「sema 看得见候选」, 不是「选哪枚」)。
+    fn plain_member_in_hierarchy(&self, class_name: &str, member: &str) -> bool {
+        // `class_plain_mfns` 的键是**短类名** (D618 并集口径), 基类链里可能带命名空间
+        // 前缀 (`json::object`) —— 两处必须按同一短名口径问, 不能逐字比。
+        fn short(n: &str) -> &str { n.rsplit_once("::").map(|(_, s)| s).unwrap_or(n) }
+        self.class_and_bases(class_name).iter().any(|c| {
+            self.env
+                .class_plain_mfns
+                .get(short(c))
+                .map(|s| s.contains(member))
+                .unwrap_or(false)
+        })
+    }
+
     fn member_template_owner_via_bases(&self, class_name: &str, member: &str) -> Option<String> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut queue = std::collections::VecDeque::new();
@@ -6979,6 +7025,20 @@ impl<'a> TplResolver<'a> {
         // 未登记 ⇒ 模板候选全排除被误判成无匹配函数)。成员调用交回 sema 决议。
         if name.contains("::") {
             return;
+        }
+        // D1106 [over.match.funcs]/1: 非限定成员调用 `set (...)` 的候选集同时含
+        // **普通成员函数**与成员模板。注册表只收模板, `plain_fns` 只收自由普通函数 ——
+        // 普通成员函数住在 sema 的类符号表里 (常在**基类**: `sarif_object::set` 的
+        // 普通重载在 `json::object`)。模板候选全灭时这里若记硬错, 那枚合法的非模板
+        // 重载根本没有机会参与决议 (实测 `gcc/diagnostic-format-sarif.cc:913`
+        // `set ("properties", bag)` ⇒ 模板 `set(const char*, unique_ptr<JsonType>)`
+        // 不可行、普通 `set(const char*, value*)` 可行, 却报「全部候选被剔除」)。
+        // 交回判据用**同一条**基类链真源 (与成员模板属主共用 `class_and_bases`) ——
+        // 不另写一份 BFS, 也不在这里替 sema 挑一枚。
+        if let Some(cls) = self.env.class.as_deref() {
+            if self.plain_member_in_hierarchy(cls, name) {
+                return;
+            }
         }
         let keys: Vec<String> = args.iter().map(crate::cpp::template::type_key).collect();
         self.no_match = Some(format!(
