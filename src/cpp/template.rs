@@ -5222,9 +5222,77 @@ impl TemplateRegistry {
             return Some(target);
         }
         for base in &class.bases {
-            let Some(bc) = self.base_class_decl(base) else { continue };
+            let base_name = match &base.template_args {
+                Some(args) if !args.is_empty() => {
+                    instantiated_class_name(&base.name, args)
+                },
+                _ => base.name.clone(),
+            };
+            let Some(bc) = self.base_class_decl(base) else {
+                // D442b: 基类是**普通类**时它的类体不在注册表 (无 `ClassDecl`),
+                // `base_class_decl` 必然落空 —— 但普通类的成员 typedef 记在
+                // `member_typedefs`、基类链记在 `plain_classes`。不补这一格,
+                // `default_hash_traits<nofree_string_hash>::value_type` 的链在
+                // `nofree_string_hash` 处断掉, 恰好吃不到 `string_hash::value_type`
+                // (GCC diagnostic-format-sarif.cc 的首错)。
+                if let Some(target) =
+                    self.find_plain_class_alias(&base_name, member, seen, depth + 1)
+                {
+                    return Some(target);
+                }
+                continue;
+            };
             if let Some(target) = self.find_class_alias(&bc, member, member_args, seen, depth + 1) {
                 return Some(target);
+            }
+            if let Some(target) =
+                self.find_plain_class_alias(&base_name, member, seen, depth + 1)
+            {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    /// [`Self::find_class_alias`] 的普通类兜底: 普通类没有 `ClassDecl`, typedef 目标
+    /// 与基类分别记在 `member_typedefs` / `plain_classes` 两张表里。只认这两张表
+    /// 确有的事实, 查不到就如实返回 `None`, 不猜同名成员。
+    fn find_plain_class_alias(
+        &self,
+        class_name: &str,
+        member: &str,
+        seen: &mut Vec<String>,
+        depth: u32,
+    ) -> Option<MangleType> {
+        const MAX_BASE_DEPTH: u32 = 16;
+        if depth >= MAX_BASE_DEPTH || seen.iter().any(|s| s == class_name) {
+            return None;
+        }
+        seen.push(class_name.to_string());
+        let short = short_name(class_name);
+        for key in [
+            format!("{}::{}", class_name, member),
+            format!("{}::{}", short, member),
+        ] {
+            if let Some(target) = self.member_typedefs.get(&key) {
+                return Some(target.clone());
+            }
+        }
+        let info = self
+            .plain_classes
+            .get(class_name)
+            .or_else(|| self.plain_classes.get(short))?;
+        for (nb, ab) in &info.bases {
+            if ab.is_empty() {
+                if let Some(t) = self.find_plain_class_alias(nb, member, seen, depth + 1) {
+                    return Some(t);
+                }
+            } else if let Some(bc) =
+                self.class_decl_of_type(&MangleType::Template { name: nb.clone(), args: ab.clone() })
+            {
+                if let Some(t) = self.find_class_alias(&bc, member, &[], seen, depth + 1) {
+                    return Some(t);
+                }
             }
         }
         None
@@ -10248,6 +10316,27 @@ mod tests {
             substitute_expr(&e0, &["T".to_string()], &[MangleType::Int]),
             CppExpr::IntLit(0)
         ));
+    }
+
+    #[test]
+    fn d442b_plain_class_base_chain_alias_resolves() {
+        // `default_hash_traits<nofree_string_hash>::value_type` 形: 实例头段的基类
+        // 是**普通类**, 它的 typedef 在 `member_typedefs`、它的基类在 `plain_classes`,
+        // 两处都不是 `ClassDecl`。基类走查只认 `ClassDecl` 时链在第一跳就断,
+        // sarif TU 报 `cannot resolve qualified type-id ...::value_type`。
+        let mut reg = d208_reg(
+            "struct base_with_vt { typedef int value_type; };\n\
+             struct derived_plain : base_with_vt {};\n\
+             template<typename T> struct holder : T {};\n",
+        );
+        let arg = MangleType::Class("derived_plain".to_string());
+        reg.instantiate_class("holder", &[arg.clone()])
+            .expect("holder<derived_plain> 必须产得出实例");
+        assert_eq!(
+            reg.resolve_type_chain("holder", &[arg], &[TplSegment::new("value_type")]),
+            Some(MangleType::Int),
+            "普通类基类链上的继承 typedef 必须能被限定链解析"
+        );
     }
 
     #[test]
