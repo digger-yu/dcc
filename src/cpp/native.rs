@@ -12449,6 +12449,13 @@ pub(crate) fn mangle_type_from_text(s: &str) -> MangleType {
     if body == "true" {
         return MangleType::qualified(cv, Box::new(MangleType::NonType(1)));
     }
+    // 裸十进制整数 (实例名缓存里是 `n0`/`n1` 形态)。与上面两种同属
+    // [temp.arg.nontype] 的无歧义写法, 不猜负数/后缀/十六进制等更复杂形态。
+    if !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(v) = body.parse::<i64>() {
+            return MangleType::qualified(cv, Box::new(MangleType::NonType(v)));
+        }
+    }
     if let Some(v) = parse_parenthesized_int_cast(body) {
         return MangleType::qualified(cv, Box::new(MangleType::NonType(v)));
     }

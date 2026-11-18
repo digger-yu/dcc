@@ -5040,7 +5040,19 @@ impl TemplateRegistry {
         if head.is_empty() || member.is_empty() {
             return None;
         }
-        let folded = self.fold_arg(&MangleType::Class(head.to_string()), 0);
+        // D1112: 头段可能是**带实参的 template-id 文本** (`int_hash<unsigned
+        // long, 0, 1>::value_type`), 直接当 `Class("int_hash<...>")` 折叠既不
+        // 识别成模板也不认识其中的非类型实参 ⇒ 嵌套成员查不到, 整段名字落到
+        // `unknown type name` (diagnostic-format-text 的 add)。先用与 sema
+        // 文本解析同一只函数把 template-id 折成 MangleType::Template (它的实参
+        // 含布尔/整型常量强转时也被正确识别), 再交回既有折叠链。非 template-id
+        // 的普通类名原样交回, 既有口径逐字不变。
+        let head_ty = if head.contains('<') {
+            crate::cpp::native::mangle_type_from_text(head)
+        } else {
+            MangleType::Class(head.to_string())
+        };
+        let folded = self.fold_arg(&head_ty, 0);
         // 只认「头段折出来就是一个类实体」的形态 (类名 / template-id); 链式限定头
         // (`A::B::m` 里 A 又是别名) 由调用方那 8 跳循环逐段走进来, 不在这里另开一套。
         if let Some(class) = self.class_decl_of_type(&folded) {
