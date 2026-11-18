@@ -1756,12 +1756,23 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
                     None => {}
                 }
             },
-            CppDecl::MemberFn { name, ret, params, .. } => {
+            CppDecl::MemberFn { name, ret, params, is_const, .. } => {
                 let ret = match reg {
                     Some(r) => replace_template_type(ret, r),
                     None => ret.clone(),
                 };
-                mfns.insert(name.clone(), ret);
+                // D1106: 推导通道的 `class_mfns` 按成员函数名单值记账, 表达不了 cv
+                // 重载。替身头里成对的 `T* begin()` / `const T* begin() const` 是
+                // 「非 const 在前、const 在后」, 旧实现让后写的 const 版覆盖掉非
+                // const 版 ⇒ `std::sort(v.begin(), v.end())` 的 `It` 被推成
+                // `const T*`, 想把 `*j` 当左值写时报 `assignment of read-only
+                // location` (ruler/style 实测)。这里让**非 const 版胜出**: 推导
+                // 通道本就不问对象 cv, 非 const 对象才是绝大多数调用点的形状;
+                // 真正的 cv 重载仍由 sema 的 `refine_method_overload` 按
+                // `expr_is_const_object` 逐调用点选, 不受这张单值表影响。
+                if !*is_const || !mfns.contains_key(name.as_str()) {
+                    mfns.insert(name.clone(), ret);
+                }
                 plain_mfns.insert(name.clone());
                 // D1063: 形参类型也按并集收下 (同一短名类共键, 与 plain_mfns 同姿势);
                 // 实参来自 `reg` 代入时按同一份 `replace_template_type` 折, 保持与注入
@@ -23567,6 +23578,24 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             1,
             "D1079: 那张表的读取只许一处 (查找端)"
         );
+    }
+
+    /// D1106: `class_mfns` 按成员函数名单值收返回类型, 成对的
+    /// `T* begin()` / `const T* begin() const` 挤在同一格时必须让非 const 版
+    /// 胜出 —— 否则推导通道把 `bump(b.begin())` 的 `It` 推成 `const int*`,
+    /// `*first = 1` 报 `assignment of read-only location` (ruler/style 首错)。
+    /// sema 自己的 cv 决议另走 `refine_method_overload`, 不读这张表。
+    #[test]
+    fn d1106_non_const_member_wins_in_deduction_table() {
+        let src = r#"
+template <typename T> struct box {
+  T *begin() { return 0; }
+  const T *begin() const { return 0; }
+};
+template <typename It> void bump(It first) { *first = 1; }
+int use_it(box<int> &b) { bump(b.begin()); return *b.begin(); }
+"#;
+        native_hir_of_src(src).expect("非 const 对象的 begin() 必须推出可写的 It");
     }
 
 }
