@@ -30219,6 +30219,18 @@ impl Sema {
                             CppDecl::Typedef { name, .. } => {
                                 typedef_decl_index.entry(name.as_str()).or_insert(i);
                             }
+                            // D1107: 命名空间内的 enum 类型名也要能驱动惰性拉前。
+                            // 实测 diagnostic-show-locus 的 `column_unit`(匿名 ns 内的
+                            // enum) 在「拉前 layout_range 所在的匿名 ns」时只因这一格
+                            // 缺失而失败 ⇒ 最终报 `invalid use of incomplete type
+                            // 'layout_range'`。登记到 typedef 表 (递归补全链的
+                            // `unknown class type: X` 查的就是它), 指向 ns 本身。
+                            CppDecl::Enum { name, variants, .. } => {
+                                typedef_decl_index.entry(name.as_str()).or_insert(i);
+                                for (v, _) in variants {
+                                    enum_variant_index.entry(v.as_str()).or_insert(i);
+                                }
+                            }
                             _ => {}
                         }
                     }
