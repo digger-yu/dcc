@@ -5035,9 +5035,19 @@ impl TemplateRegistry {
         let folded = self.fold_arg(&MangleType::Class(head.to_string()), 0);
         // 只认「头段折出来就是一个类实体」的形态 (类名 / template-id); 链式限定头
         // (`A::B::m` 里 A 又是别名) 由调用方那 8 跳循环逐段走进来, 不在这里另开一套。
-        let class = self.class_decl_of_type(&folded)?;
-        let tail = vec![TplSegment::new(member)];
-        self.resolve_links(&class, &tail, 0)
+        if let Some(class) = self.class_decl_of_type(&folded) {
+            let tail = vec![TplSegment::new(member)];
+            return self.resolve_links(&class, &tail, 0);
+        }
+        // D442c: 头段是**普通类**时没有 `ClassDecl`, 上面必然落空 —— 它的 typedef
+        // 目标在 `member_typedefs`、基类链在 `plain_classes`。不补这一格,
+        // `cgraph_edge_hasher::value_type` (继承 `ggc_ptr_hash<T>` ->
+        // `pointer_hash<T>::value_type`) 在 sema 侧报 `unknown class type`
+        // (GCC diagnostic-spec.cc 首错)。复用与实例链同一座普通类走查, 不另立规则。
+        if let MangleType::Class(n) = &folded {
+            return self.find_plain_class_alias(n, member, &mut Vec::new(), 0);
+        }
+        None
     }
 
     /// D(opts-diagnostic): 实例类书写点里以**裸成员 typedef 名**作模板实参时,
@@ -10336,6 +10346,12 @@ mod tests {
             reg.resolve_type_chain("holder", &[arg], &[TplSegment::new("value_type")]),
             Some(MangleType::Int),
             "普通类基类链上的继承 typedef 必须能被限定链解析"
+        );
+        // 头段本身就是普通类 (cgraph_edge_hasher::value_type 形) 也从同一个真源走。
+        assert_eq!(
+            reg.nested_type_name_through_registry("derived_plain::value_type"),
+            Some(MangleType::Int),
+            "普通类头段的限定链必须能解析继承 typedef"
         );
     }
 
