@@ -93,6 +93,13 @@ namespace std {
         T* operator->() const { return (T*)p_; }
         T& operator*() const { return *(T*)p_; }
         T* get() const { return (T*)p_; }
+        // D1110: 隐式 unique_ptr<T> -> T* 转换。GCC json.h 的模板版
+        // `value::set(const char*, unique_ptr<JsonType>)` 体内再调非模板
+        // `set(const char*, value*)`，替身头的模板体不做 `release()` ⇒
+        // 实参仍是 unique_ptr 句柄，报 `cannot convert ... to 'value *'`。
+        // 隐式转换函数让 UDC 链补齐句柄 -> T* -> 基类 value*；与 `get()`
+        // 同表示，不改 make_unique / move 语义。
+        operator T*() const { return (T*)p_; }
         T* release() {
             void* p = p_;
             p_ = 0;
