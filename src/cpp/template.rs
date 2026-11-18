@@ -3101,6 +3101,14 @@ impl TemplateRegistry {
                 // ⇒ 实例体里的裸写 `Box<4>` 只能落到注册表按 TU 唯一性归一那条路
                 // (实测无关类也有 `Box` 时静默绑到那一枚, 读 4000)。
                 CppDecl::Class(c) => c.name.clone(),
+                // 成员**运算符模板** (典型: 函数对象 `template<class A,class B>
+                // bool operator()(A const&,B const&)`)。修前这支 `_ => continue`
+                // 直接丢掉, 于是 `std::sort(first,last)` 的默认比较器
+                // `__dcc_algo_detail::less_op<It>` 实例里 `operator()` 永不登记,
+                // sema 按 "operatorcl" 查类作用域落空, 报 `no matching function
+                // for call to object of type ...` (实测 ruler.cc 首错)。键与
+                // sema 的 `sym_name` / parser 的 `member_access_key` 同一公式。
+                CppDecl::OperatorFn { op, .. } => format!("operator{}", op.identity_suffix()),
                 _ => continue,
             };
             // 同一枚实例可能被多次请求 (`instantiate_class` 走缓存返回同一份 AST)。

@@ -6357,7 +6357,18 @@ impl<'a> TplResolver<'a> {
                 };
                 // 写回补全后的名字 (D613 三侧同文本), 再登记需求。
                 if let CppExpr::TemplateIdent { name: n, .. } = &mut *f {
-                    *n = name;
+                    *n = name.clone();
+                }
+                // 零实参的 `T<A…>()` 是**默认构造**: `ctor_request_of` 对空实参表
+                // 返回空 (那是「声明无初始化式」的口径), `register_ctor_request`
+                // 那条 `instantiate_class_ref` 便永远走不到 —— 实例类不出生, sema
+                // 只剩一条裸的 `Class("ns::T")`, 报 `unknown class type: ns::T`
+                // (实测 GCC `std::sort(first,last)` 里的
+                // `__dcc_algo_detail::less_op<It>()` -> ruler.cc 首错)。
+                // 构造需求仍交给下面那一圈登记 (拷贝轴等由它统一判), 这一句只补
+                // 「这枚类模板特化在本 TU 被用到了」这一件事实。
+                if args.is_empty() {
+                    self.instantiate_class_ref(&name, &targs);
                 }
                 self.ensure_ctor_for_init(&target, args);
                 return;
@@ -8234,14 +8245,32 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
             // 正是这条)。与 Ident 臂同一真源: 先全局 fn_ret, 再按类作用域链查
             // class_mfns (index_class 已把成员模板的返回类型登记进去)。函数式构造
             // `Tpl<...>(...)` 查不到就返回 None, 由 callee_written_type 那条既有路接手。
-            CppExpr::TemplateIdent { name: n, .. } => {
+            CppExpr::TemplateIdent { name: n, args: targs } => {
                 if let Some(t) = env.fn_ret.get(n) {
                     return Some(t.clone());
                 }
                 class_scope_chain(env, None)
                     .iter()
                     .find_map(|c| env.class_mfns.get(c).and_then(|m| m.get(n.as_str())).cloned())
-                    .or_else(|| temporary_class_ty(env, n))
+                    .or_else(|| {
+                        // `Tpl<A…>()` 是**类模板特化的临时量构造**, 它的类型要带实参表
+                        // (`Template{name,args}`)。旧写法一律交 `temporary_class_ty` 的
+                        // 裸 `Class(name)`, 把 `<A…>` 吞掉 —— 模板实参推导据此把
+                        // `insertion_sort` 的 `Compare` 推成裸 `Class("ns::less_op")`,
+                        // 实例函数形参落到 sema 报 `unknown class type: ns::less_op`
+                        // (实测 GCC ruler.cc 的 `std::sort(first,last)` 首错)。
+                        // 只有确认名字是类、且**带了显式实参**时才补这一层; 零实参
+                        // 和非类名字沿用旧口径, 绝不猜。
+                        let class_ty = temporary_class_ty(env, n);
+                        if !targs.is_empty() && class_ty.is_some() {
+                            Some(MangleType::Template {
+                                name: n.clone(),
+                                args: targs.clone(),
+                            })
+                        } else {
+                            class_ty
+                        }
+                    })
             },
             _ => None,
         },
