@@ -2635,7 +2635,17 @@ impl Sema {
             }
             return (ns_scope, false);
         }
-        (self.push_namespace_scope(None), false)
+        // [namespace.unnamed]/1: 匿名 namespace 等价于在该处写了一条
+        // `using namespace <unique>;` —— 它的成员从声明点起在外层作用域可见。
+        // dcc 过去建了 ns scope 却没挂这条隐式 using-directive, 于是外层写的
+        // 类外成员定义 (`json-parsing.cc` 的 `lexer::lexer`) 等非限定查找不到
+        // 匿名 ns 内的类。这里把新 scope 记到**父作用域**的 using_directives。
+        let parent = self.current_scope.0;
+        let ns_scope = self.push_namespace_scope(None);
+        if !self.scopes[parent].using_directives.contains(&ns_scope) {
+            self.scopes[parent].using_directives.push(ns_scope);
+        }
+        (ns_scope, false)
     }
 
     /// 弹出作用域（返回父作用域）
@@ -22647,8 +22657,23 @@ impl Sema {
         is_inline: bool,
         is_defaulted: bool,
     ) -> Result<(), String> {
+        // D1109: 匿名 namespace 里的类 (json-parsing.cc 的 `lexer`) 在类外构造
+        // 处写裸名 —— `resolve_class_path` 从 global 逐段走, 进不了已关闭的匿名
+        // ns; `lookup_unqualified` 才走 using-directives ([namespace.udir]/2)。
+        // 先试限定路径 (带 `::` 的书写照旧), 再回退非限定查找, 与 D1108 的
+        // operator 臂同口径。
         let class_id = self
             .resolve_class_path(class)
+            .or_else(|| {
+                self.lookup_unqualified(class).iter().find_map(|&s| {
+                    let sym = self.get_symbol(s)?;
+                    if matches!(sym.kind, CxxSymbolKind::Class) {
+                        Some(ClassId::from(s))
+                    } else {
+                        None
+                    }
+                })
+            })
             .ok_or_else(|| format!("out-of-line constructor: unknown class '{}'", class))?;
         // D1098 [basic.scope.class]/2: 形参表在**类作用域**里解析 (类成员 typedef
         // 优先于全局同名 typedef)。判据/复现/证据见
