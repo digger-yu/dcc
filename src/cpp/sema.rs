@@ -2635,15 +2635,33 @@ impl Sema {
             }
             return (ns_scope, false);
         }
-        // [namespace.unnamed]/1: 匿名 namespace 等价于在该处写了一条
-        // `using namespace <unique>;` —— 它的成员从声明点起在外层作用域可见。
-        // dcc 过去建了 ns scope 却没挂这条隐式 using-directive, 于是外层写的
-        // 类外成员定义 (`json-parsing.cc` 的 `lexer::lexer`) 等非限定查找不到
-        // 匿名 ns 内的类。这里把新 scope 记到**父作用域**的 using_directives。
-        let parent = self.current_scope.0;
+        // [namespace.unnamed]/1: 同一作用域里所有的匿名 namespace 都是**同一个**
+        // 实体 (等价于在父作用域写了一条 `using namespace <unique>;`)。过去这里
+        // 每次都 push 一个新 scope, 于是第二次进入时 `register_enums_deep` /
+        // `register_enum` 会把它里面的类型重新登记一遍 —— 同名两枚 Enum 符号
+        // 的 ClassId 不等, 构造函数实参报 `cannot convert 'token_id' to
+        // 'token_id'` (GCC `json-parsing.cc` 的 `result<enum token_id, ...>`)。
+        // 按父作用域的隐式 using-directive 找回已建的那枚匿名 ns scope 并复用,
+        // 与具名 namespace 的「重开」同口径 (调用方不 pop_scope)。
+        let parent = self.current_scope;
+        if let Some(existing) = self.scopes[parent.0]
+            .using_directives
+            .iter()
+            .copied()
+            .find(|&s| {
+                self.scopes.get(s.0).is_some_and(|sc| {
+                    sc.kind == ScopeKind::Namespace
+                        && sc.ns_name.is_none()
+                        && sc.parent == Some(parent)
+                })
+            })
+        {
+            self.current_scope = existing;
+            return (existing, true);
+        }
         let ns_scope = self.push_namespace_scope(None);
-        if !self.scopes[parent].using_directives.contains(&ns_scope) {
-            self.scopes[parent].using_directives.push(ns_scope);
+        if !self.scopes[parent.0].using_directives.contains(&ns_scope) {
+            self.scopes[parent.0].using_directives.push(ns_scope);
         }
         (ns_scope, false)
     }

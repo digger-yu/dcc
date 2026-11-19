@@ -1841,6 +1841,31 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
             // (`outer(const T&)`，代入后形参是另一枚类) 都只留下形参类型这一件事 ——
             // 需求通道拿它往下问一层 (见 `TplResolver::demand_ctors_of_param_classes`)。
             CppDecl::Ctor { params, .. } => push_ctor(params, &mut ctors),
+            // 具名匿名聚合成员 (`union { char *string; ... } u;`): sema 把它折成
+            // 合成类 + 该类对象 (见 `build_class_member` 的 AnonAggr 臂), 推导通道
+            // 此前整条跳过这一形态 —— `field_of(token, "u")` 直接落空, 于是
+            // `tok->u.string` 推不出类型, `make_unique<string>(tok->u.string)` 的
+            // 形参推导失败并误报 `string::string()` 无匹配。这里登记其成员, 再把
+            // `u` 作为该类的对象字段挂到宿主类上。合成类名带宿主短名: sema 的
+            // `__dcc_anon_aggr_{name}` 在「多个类都有名为 `u` 的匿名 union」时
+            // 互相覆盖 (实测 `token::u` 被 `wide_int_storage::u` 及其模板实例
+            // 连写三遍 ⇒ `string` 成员丢失), 属主限定后各归各位。
+            CppDecl::AnonAggr {
+                name, members, ..
+            } => {
+                let synthetic = crate::cpp::parser::ClassDecl {
+                    name: format!("__dcc_anon_aggr_{}_{}", c.name, name),
+                    align: Vec::new(),
+                    is_struct: true,
+                    is_union: false,
+                    bases: Vec::new(),
+                    members: members.clone(),
+                    member_access: Vec::new(),
+                };
+                index_class(env, &synthetic, reg);
+                fields.insert(name.clone(), MangleType::Class(synthetic.name.clone()));
+                field_consts.entry(name.clone()).or_insert(Some(false));
+            },
             _ => {},
         }
         // 类体引入的任何可被非限定引用拦截的名字 (含数据成员 / 嵌套类名 /
@@ -2087,6 +2112,9 @@ fn mentions_dep_param(dep_params: &HashSet<String>, t: &MangleType) -> bool {
 fn member_intro_name(m: &CppDecl) -> Option<String> {
     match m {
         CppDecl::MemberVar { name, .. } | CppDecl::MemberFn { name, .. } => Some(name.clone()),
+        // 具名匿名聚合成员向宿主类作用域引入的就是它的实例名 (`u`), 略过会让
+        // 宿主类体内非限定访问 `u.string` 跨过 D107 守卫被自由模板劫持。
+        CppDecl::AnonAggr { name, .. } => Some(name.clone()),
         CppDecl::Class(c) => Some(c.name.clone()),
         CppDecl::Template { decl, .. } => match &**decl {
             CppDecl::MemberFn { name, .. } | CppDecl::FreeFn { name, .. } => Some(name.clone()),
@@ -2207,6 +2235,29 @@ impl TplEnv {
                 // 落在顶层 —— 带命名空间的书写键是那条改写唯一的真源。
                 if !ns.is_empty() {
                     self.globals.insert(format!("{}::{}", ns, name), ty.clone());
+                }
+            },
+            // 顶层具名匿名聚合 (`union { ... } u;`) 与类内同形: sema 折成合成类 +
+            // 全局对象, 推导通道必须同样登记两级, 否则 `u.member` 进模板实参时
+            // 对象表达式就推不出类型。合成类名带命名空间前缀, 与类内那张表的
+            // 属主限定同因 (同名匿名聚合互相覆盖)。
+            CppDecl::AnonAggr {
+                name, members, ..
+            } => {
+                let synthetic = crate::cpp::parser::ClassDecl {
+                    name: format!("__dcc_anon_aggr_top_{}_{}", ns, name),
+                    align: Vec::new(),
+                    is_struct: true,
+                    is_union: false,
+                    bases: Vec::new(),
+                    members: members.clone(),
+                    member_access: Vec::new(),
+                };
+                index_class(self, &synthetic, None);
+                let ty = MangleType::Class(synthetic.name);
+                self.globals.insert(name.clone(), ty.clone());
+                if !ns.is_empty() {
+                    self.globals.insert(format!("{}::{}", ns, name), ty);
                 }
             },
             CppDecl::FreeFn {
@@ -5839,16 +5890,21 @@ impl<'a> TplResolver<'a> {
     /// * 具名对象 (局部 / 形参 / 数据成员) ⇒ [`TplEnv::object_const`] (D1077 那一座:
     ///   数据成员的 cv = 成员自己的 cv ∪ `*this` 的 cv)。
     /// * `this` / `*this` ⇒ 当前成员函数是不是 const 成员函数 (D1077 同一来源)。
-    /// * 别的表达式 (函数调用结果 / 下标 / 算术结果 …) ⇒ 判不出。
+    /// * 成员链 / 下标 / 解引用 ⇒ 与成员运算符选路共用 [`object_is_const`]; 它是
+    ///   唯一会沿 `p->m.n` 一路上溯到「所指对象 cv」的那一座。此前这里只认裸
+    ///   `Ident` / `This`, 于是 `make_unique<string>(tok->u.string)` (`tok` 是
+    ///   `const token *`) 被推成 `char *&` —— sema 看到的是 `char * const` 左值,
+    ///   绑不上非 const 引用, 报 `binding reference ... discards qualifiers`。
+    /// * 别的表达式 (函数调用结果 / 算术结果 …) ⇒ 判不出。
     fn expr_object_const(&self, e: &CppExpr) -> Option<bool> {
         match e {
             CppExpr::Ident(n) => self.env.object_const(n),
             CppExpr::This => Some(self.env.cur_fn_is_const),
             CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, inner) => match &**inner {
                 CppExpr::This => Some(self.env.cur_fn_is_const),
-                _ => None,
+                _ => object_is_const(&self.env, e),
             },
-            _ => None,
+            other => object_is_const(&self.env, other),
         }
     }
 
