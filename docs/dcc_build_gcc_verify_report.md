@@ -47,7 +47,17 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 实参 `symtab_node::get(decl)` 的返回类型在 native 推导里落空 —— `native.rs`
 的 `Call + QualifiedAccess` 臂只按短名查 `env.fn_ret`，没按限定属主查静态成员
 函数返回类型；实参记为 `None` 后候选可行性判据放行错误重载。
-方向：按限定属主查静态成员函数返回类型，仅取唯一结果，歧义仍给 `None`。
+
+已验证第 1 层：`QualifiedAccess` 臂补查 `class_mfns[属主][名]` 后，重载误选消失，
+首错前推到下一层（下面）。该改动**不能单独提交**（TU 仍不成），已回退。
+第 2 层根因：`dyn_cast` 选对指针版后，其体 `is_a_helper<cgraph_node*>::test (p)`
+查不到符号。trace 确认三点：① 实例类 `__dcc_template_is_a_helper_p_cgraph_node`
+的类作用域 `cands=[]`（`test` 是成员模板，sema 不为 `CppDecl::Template` 建符号，
+台账 #44）；② `test` 的实体来自 `cgraph.h:2154` 的双层 `template<> template<>`
+类外全特化定义，D269 已识别并 push_ref 但**未兑现进实例类作用域**；
+③ sema 的 `build_out_of_line_member_fn` 从未收到这条定义（dbg-ool 无命中）。
+属 D269 惰性兑现 + 成员模板符号化深层缺口，与 path 同级高风险，需专门攻坚而非
+低风险路线夹带。
 
 ### diagnostic-format-sarif — set 成员模板候选误选
 
