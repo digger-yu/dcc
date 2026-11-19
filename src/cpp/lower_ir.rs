@@ -2416,6 +2416,31 @@ fn aggregate_ref_call_assign_referent(
     }
 }
 
+/// D1070-b: 「**引用到聚合类的成员字段**」作赋值左端
+/// (`get_context ().m_source_printing = ...`, GCC `diagnostic-format-text.cc:463`
+/// 的 `diagnostic_text_output_format::m_source_printing`, 声明于同目录 .h:142)。
+/// `ref_lvalue_designated_addr` 对聚合所指按 D125 故意给 `None`,
+/// `aggregate_ref_call_assign_referent` 只认 `Call`, 而
+/// `whole_assign_result_is_object_addr` 只认非引用 `Class` —— 这一形从三道判据
+/// 之间漏下去, 落到 `FieldAccess` 臂的 `member_store_with_obj` (D116 f9) 响亮拒。
+///
+/// 与 D1070 的 Call 形态同源: 只认「FieldAccess + 引用到聚合类」这一精确形态,
+/// 交回所指类 id 与基对象/字段 id (地址由 [`FuncLowerer::field_lvalue_addr`] 按
+/// 引用字段的真源给出 —— 槽里存的那枚被引用对象地址)。标量引用、按值字段
+/// 一律不认, 保持各自既有路径逐字不变。
+fn aggregate_ref_field_assign_referent(
+    lhs_kind: &HirExprKind,
+    lhs_ty: &CxxType,
+) -> Option<(ClassId, HirExprId, SymbolId)> {
+    let HirExprKind::FieldAccess { object, field } = lhs_kind else {
+        return None;
+    };
+    match aggregate_ref_referent(lhs_ty)? {
+        CxxType::Class(cid) => Some((cid, *object, *field)),
+        _ => None,
+    }
+}
+
 /// `D524` + `D525` 的**形状表**: 哪些节点形状的「结果」可以是**那一格本身**。
 ///
 /// `D524` [expr.pre.incdec]/1: 前缀自增/自减的结果是操作数那枚对象 (一枚 lvalue);
@@ -5085,6 +5110,24 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return self.lower_aggregate_ref_whole_store(cid, addr, rhs, is_volatile);
         }
 
+        // D1070-b: 聚合引用**成员字段**作左端 (`diagnostic-format-text.cc` 的
+        // `get_context ().m_source_printing = ...`)。与上面的 Call 形态同一写臂,
+        // 但地址**不能**走 `lower_object_lvalue_addr` —— 它对 FieldAccess 硬编码
+        // `Ptr(void)`, 会让 `store_pointee_ty` 回退成 8 字节, 对大于 8 字节的
+        // `diagnostic_source_printing_options` 只搬第一字。直接问 `field_lvalue_addr`
+        // 要带所指类型的地址: 引用字段的左值地址就是槽里那枚被引用对象地址
+        // ([unary.op]/4 + [dcl.ref]/5), 指型取 `Ptr(所指类)` 保住全宽拷贝。
+        if let Some((cid, object, field)) =
+            aggregate_ref_field_assign_referent(&lhs_expr.kind, &lhs_expr.ty)
+        {
+            let ptr_ty = Type::Ptr(Box::new(QualType::new(
+                self.lowerer.lower_type(&CxxType::Class(cid))?,
+            )));
+            let addr = self.field_lvalue_addr(object, field, &ptr_ty)?;
+            let is_volatile = lhs_expr.ty.is_volatile();
+            return self.lower_aggregate_ref_whole_store(cid, addr, rhs, is_volatile);
+        }
+
         // D511 [expr.ass]/1: 左侧是一枚类别名**对象** (字段 / 元素 / 解引用) 时, 赋值的结果
         // 就是左侧那枚 lvalue, 而它装不进 `Operand` —— 交回它的地址, 且存也走这同一枚地址。
         // 必须排在 `ref_lvalue_designated_addr` 之后: 引用左侧走「写穿所指」那条轴 (D116 f9)。
@@ -6849,10 +6892,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let field_name = field_sym.name.clone();
         // D116 f9 (复审 M1): **引用数据成员**不得按 MemberStore 写这个槽。
         // 标量所指已由 `lower_assign` 的 [`ref_lvalue_designated_addr`] 支写成「写穿
-        // 所指对象」, 落到这里的只剩**聚合**所指 (`S& sr`) 的整体赋值: MemberStore 会
-        // 把整个对象按值塞进存放地址的那个槽 —— 既不写穿所指对象, 又把别名本身踩坏,
-        // 是「编过而静默错值」。聚合整体赋值要逐字段拷贝, 尚未实现 (§0.3 D125),
-        // 所以这里必须响亮拒绝, 而不是让 f9 的接线把崩溃换成错值。
+        // 所指对象」, 聚合所指 (`S& sr`) 的整体赋值也已由 D1070 (Call 形态) 与
+        // D1070-b (FieldAccess 形态) 接走 `lower_aggregate_ref_whole_store`。
+        // MemberStore 会把整个对象按值塞进存放地址的那个槽 —— 既不写穿所指对象,
+        // 又把别名本身踩坏, 是「编过而静默错值」。能落到这里的形状必须响亮拒绝,
+        // 而不是让 f9 的接线把崩溃换成错值。
         if matches!(field_sym.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
             return Err(LowerIrError::Unsupported(
                 "whole-object assignment through a reference data member (aggregate assignment by fields is not implemented)"
