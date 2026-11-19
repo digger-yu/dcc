@@ -18,6 +18,12 @@
 
 #include "cstddef"
 #include "bits/stl_algobase.h"
+// D1109: 真实 libstdc++ 的 <algorithm> 经 <bits/stl_algobase.h> 传递提供
+// std::distance / std::advance (定义在 <bits/stl_iterator_base_funcs.h>,
+// 本替身层收在 <iterator>)。GCC 源码 (text-art/style.cc) 在只 include
+// <vector>/<algorithm> 后直接用 std::distance, 缺这一行时 distance 模板
+// 根本没登记 ⇒ 调用点留到 sema 的限定查找报 'distance' not found。
+#include "iterator"
 
 namespace std {
 
