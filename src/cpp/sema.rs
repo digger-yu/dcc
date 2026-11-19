@@ -5352,6 +5352,17 @@ impl Sema {
                 s.ty = underlying_ty.clone();
                 s.is_scoped = scoped;
             }
+            // D1108-B: lazy_replay 的全局复用分支拿到的枚符号可能登记在**上一次**
+            // 重放留下的旧作用域里, 而当前类作用域是新建的 (ClassId 不同)。若不再
+            // 把它挂进当前作用域的局部表, `kind::NAMED` 这类限定名首段就会在重放后
+            // 查不到 —— 拉前链在 `'kind' not found in qualified name` 处断掉。
+            // 新建分支 (None) 的 add_symbol 已登记过, 这里的判重保证不重复挂。
+            let needs_bind = self.scopes[self.current_scope.0]
+                .lookup_local(name)
+                .map_or(true, |ids| !ids.contains(&sym));
+            if needs_bind {
+                self.scopes[self.current_scope.0].add_symbol(name.to_string(), sym);
+            }
             Some(sym)
         };
         let const_ty = match enum_sym {
@@ -23607,7 +23618,16 @@ impl Sema {
                 if self.field_nsdm.contains_key(&f) {
                     return false;
                 }
-                matches!(self.get_symbol(f).map(|s| s.ty.clone()), Some(CxxType::Class(c)) if unavailable(c))
+                // [class.default.ctor]/2: 没有默认成员初始化式的**引用成员**使隐式默认
+                // 构造定义为 deleted —— 引用只能绑定, 无从「默认初始化」。修前这里只问
+                // 类类型子对象, 于是类外 ctor 定义 (如 `colorizer::colorizer`) 尚未登记时,
+                // 含 `const rich_location &m_richloc` 的类被误合成默认构造, 体内去默认
+                // 构造 `rich_location` 而报 `no matching function ...` 硬错。
+                match self.get_symbol(f).map(|s| s.ty.clone()) {
+                    Some(CxxType::LValueRef { .. }) | Some(CxxType::RValueRef { .. }) => true,
+                    Some(CxxType::Class(c)) => unavailable(c),
+                    _ => false,
+                }
             })
     }
 
@@ -25544,6 +25564,26 @@ impl Sema {
                 fields_in_order.push((s.name.clone(), *sid));
             }
         }
+        // D1108-D: 惰性重放同一条类 decl 会在**同一个类作用域**里留下多轮同名残留字段
+        // 符号 (实测 `colorizer` 有 4 套)。mem-init 里的 `plan.fields` 只决议到其中一枚
+        // (最早那枚), 其余同名残留若再被当成「无显式初始化器的成员」处理, 引用成员会被
+        // 误要求默认构造 (`rich_location` 无默认构造 ⇒ 硬错)。按字段名去重: 有被决议的
+        // 符号就只留它, 否则留第一枚, 顺序仍按最初的 SymbolId 升序。
+        let chosen: HashMap<&str, SymbolId> = plan
+            .fields
+            .keys()
+            .filter_map(|&sym| self.get_symbol(sym).map(|s| (s.name.as_str(), sym)))
+            .collect();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        fields_in_order.retain(|(name, sym)| {
+            if chosen.get(name.as_str()) == Some(sym) {
+                seen_names.insert(name.clone())
+            } else if !chosen.contains_key(name.as_str()) {
+                seen_names.insert(name.clone())
+            } else {
+                false
+            }
+        });
 
         for (field_name, field_sym) in &fields_in_order {
             // D411: 这一圈的「这条成员的初始化器」只经一次查询取回 (显式 mem-init 优先,
@@ -30070,6 +30110,7 @@ impl Sema {
         class_decl_index: &std::collections::HashMap<&'a str, usize>,
         enum_variant_index: &std::collections::HashMap<&'a str, usize>,
         typedef_decl_index: &std::collections::HashMap<&'a str, usize>,
+        fn_decl_index: &std::collections::HashMap<&'a str, usize>,
         processed: &mut std::collections::HashSet<usize>,
         depth: usize,
         is_replay: bool,
@@ -30168,7 +30209,8 @@ impl Sema {
                 enum_variant_index
                     .get(n.as_str())
                     .copied()
-                    .filter(|&idx| !processed.contains(&idx))
+                    .or_else(|| fn_decl_index.get(n.as_str()).copied())
+                    .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
             })
             .or_else(|| {
                 // 只在递归补全链里启用: 主循环里的 `unknown class type: X` 是用户
@@ -30216,6 +30258,7 @@ impl Sema {
             class_decl_index,
             enum_variant_index,
             typedef_decl_index,
+            fn_decl_index,
             processed,
             depth + 1,
             false,
@@ -30235,6 +30278,7 @@ impl Sema {
             class_decl_index,
             enum_variant_index,
             typedef_decl_index,
+            fn_decl_index,
             processed,
             depth + 1,
             true,
@@ -30315,6 +30359,10 @@ impl Sema {
         let mut class_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut enum_variant_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut typedef_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        // D1108-C: 函数名 -> 定义它的顶层 decl。`undeclared identifier: f` 在递归补全链里
+        // 既可能是尚未登记的枚举常量, 也可能是排在实例之后、主循环尚未走到的自由函数
+        // (实测 `cpp_wcwidth` 声明在 cpplib.h, 下标 2968 > 实例使用点 2777)。
+        let mut fn_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         // D1108: 一套递归索引器覆盖所有嵌套形态 (命名空间 / 类 / 导出块 / extern "C")。
         // 旧代码把「顶层类 / 类成员 / 命名空间体」各写一遍, 每加一种声明形态就要补三处,
         // 且类内 enum 的类型名一直没登记 —— 实测 `color::kind` 让拉前链在第 6 层断开。
@@ -30329,13 +30377,17 @@ impl Sema {
             classes: &mut std::collections::HashMap<&'a str, usize>,
             variants: &mut std::collections::HashMap<&'a str, usize>,
             typedefs: &mut std::collections::HashMap<&'a str, usize>,
+            fns: &mut std::collections::HashMap<&'a str, usize>,
         ) {
             match d {
                 CppDecl::Class(c) => {
                     classes.entry(c.name.as_str()).or_insert(top);
                     for m in &c.members {
-                        index_lazy_decl(m, top, true, nested, classes, variants, typedefs);
+                        index_lazy_decl(m, top, true, nested, classes, variants, typedefs, fns);
                     }
+                }
+                CppDecl::FreeFn { name, .. } => {
+                    fns.entry(name.as_str()).or_insert(top);
                 }
                 CppDecl::Typedef { name, .. } => {
                     typedefs.entry(name.as_str()).or_insert(top);
@@ -30359,7 +30411,7 @@ impl Sema {
                 | CppDecl::ExportBlock(body)
                 | CppDecl::RawExternC(_, body) => {
                     for m in body {
-                        index_lazy_decl(m, top, false, nested, classes, variants, typedefs);
+                        index_lazy_decl(m, top, false, nested, classes, variants, typedefs, fns);
                     }
                 }
                 _ => {}
@@ -30372,6 +30424,7 @@ impl Sema {
                 &mut class_decl_index,
                 &mut enum_variant_index,
                 &mut typedef_decl_index,
+                &mut fn_decl_index,
             );
         }
         // 只有 dcc 自己合成的产物 (`__dcc_template*` 实例类 / `__dcc_tplfn_*` 模板函数)
@@ -30404,6 +30457,7 @@ impl Sema {
                 &class_decl_index,
                 &enum_variant_index,
                 &typedef_decl_index,
+                &fn_decl_index,
                 &mut processed,
                 0,
                 false,
