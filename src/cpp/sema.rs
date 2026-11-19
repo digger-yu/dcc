@@ -24834,11 +24834,19 @@ impl Sema {
                 braces: false,
             });
         }
+        // D1108-G: 惰性重放会在类作用域里留下多轮同名残留字段符号。逐值拷贝的初始化
+        // 列表必须每个字段只发一条, 否则 `plan.fields` 会因重名报
+        // `multiple initializations given` (实测 `char_display_policy::m_print_cb`)。
+        // 按名字去重, class_field_symbols 已按 SymbolId 升序, 保留最早那枚。
+        let mut seen_fields: HashSet<String> = HashSet::new();
         for f in self.class_field_symbols(class_id) {
             let (name, ty, is_const) = match self.get_symbol(f) {
                 Some(s) if !s.name.is_empty() => (s.name.clone(), s.ty.clone(), s.is_const),
                 _ => continue,
             };
+            if !seen_fields.insert(name.clone()) {
+                continue;
+            }
             inits.push(crate::cpp::parser::CppCtorInit {
                 name: name.clone(),
                 template_args: None,
@@ -30110,7 +30118,7 @@ impl Sema {
         class_decl_index: &std::collections::HashMap<&'a str, usize>,
         enum_variant_index: &std::collections::HashMap<&'a str, usize>,
         typedef_decl_index: &std::collections::HashMap<&'a str, usize>,
-        fn_decl_index: &std::collections::HashMap<&'a str, usize>,
+        fn_decl_index: &std::collections::HashMap<&'a str, Vec<usize>>,
         processed: &mut std::collections::HashSet<usize>,
         depth: usize,
         is_replay: bool,
@@ -30209,7 +30217,11 @@ impl Sema {
                 enum_variant_index
                     .get(n.as_str())
                     .copied()
-                    .or_else(|| fn_decl_index.get(n.as_str()).copied())
+                    .or_else(|| {
+                        fn_decl_index
+                            .get(n.as_str())
+                            .and_then(|v| v.iter().copied().find(|&i| i != decl_idx))
+                    })
                     .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
             })
             .or_else(|| {
@@ -30242,6 +30254,19 @@ impl Sema {
             }
             return Err(e);
         };
+        // D1108-F: `undeclared identifier: f` 命中函数索引时, f 的**全部重载 decl**
+        // 都要进重载集。只拉首枚会让调用点按残缺重载集决议 (实测 `colorize_start`
+        // 3 参数原型被拉前、2 参数 inline 版本留在后面 ⇒ "too few arguments")。
+        // 为此除主 target 外, 把同名尚未处理的函数 decl 一并在拉前阶段构建。
+        let fn_siblings: Vec<usize> = Self::undeclared_name_from_err(&e)
+            .and_then(|n| fn_decl_index.get(n.as_str()))
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .filter(|&i| i != idx && i != decl_idx && !processed.contains(&i))
+                    .collect()
+            })
+            .unwrap_or_default();
         if dbg {
             eprintln!(
                 "[lazy] d{depth} pull #{idx} {}",
@@ -30268,6 +30293,18 @@ impl Sema {
         }
         if pull.is_err() {
             return Err(e);
+        }
+        // 同名函数重载一并拉前, 补全重载集 (见上面 D1108-F)。某个兄弟失败不否决
+        // 主链 —— 主 target 已成功登记, 残缺重载集的错误会在重放本条时如实报出。
+        for &sib in &fn_siblings {
+            if processed.contains(&sib) {
+                continue;
+            }
+            let _ = self.build_decl_lazy(
+                sib, true, decls, nested_to_class, class_decl_index,
+                enum_variant_index, typedef_decl_index, fn_decl_index,
+                processed, depth + 1, false,
+            );
         }
         // 再重试本条 (同样走递归, 允许一条 decl 依次依赖多个未展开类型)。
         self.build_decl_lazy(
@@ -30362,7 +30399,7 @@ impl Sema {
         // D1108-C: 函数名 -> 定义它的顶层 decl。`undeclared identifier: f` 在递归补全链里
         // 既可能是尚未登记的枚举常量, 也可能是排在实例之后、主循环尚未走到的自由函数
         // (实测 `cpp_wcwidth` 声明在 cpplib.h, 下标 2968 > 实例使用点 2777)。
-        let mut fn_decl_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut fn_decl_index: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
         // D1108: 一套递归索引器覆盖所有嵌套形态 (命名空间 / 类 / 导出块 / extern "C")。
         // 旧代码把「顶层类 / 类成员 / 命名空间体」各写一遍, 每加一种声明形态就要补三处,
         // 且类内 enum 的类型名一直没登记 —— 实测 `color::kind` 让拉前链在第 6 层断开。
@@ -30377,7 +30414,7 @@ impl Sema {
             classes: &mut std::collections::HashMap<&'a str, usize>,
             variants: &mut std::collections::HashMap<&'a str, usize>,
             typedefs: &mut std::collections::HashMap<&'a str, usize>,
-            fns: &mut std::collections::HashMap<&'a str, usize>,
+            fns: &mut std::collections::HashMap<&'a str, Vec<usize>>,
         ) {
             match d {
                 CppDecl::Class(c) => {
@@ -30386,8 +30423,10 @@ impl Sema {
                         index_lazy_decl(m, top, true, nested, classes, variants, typedefs, fns);
                     }
                 }
-                CppDecl::FreeFn { name, .. } => {
-                    fns.entry(name.as_str()).or_insert(top);
+                CppDecl::FreeFn { name, .. } | CppDecl::GlobalVar { name, .. } => {
+                    // 自由函数与具名全局量 (常作常量用) 都是 `undeclared identifier`
+                    // 的合法拉前目标: 它们可能排在合成实例之后、主循环尚未走到。
+                    fns.entry(name.as_str()).or_insert_with(Vec::new).push(top);
                 }
                 CppDecl::Typedef { name, .. } => {
                     typedefs.entry(name.as_str()).or_insert(top);
