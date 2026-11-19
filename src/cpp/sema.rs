@@ -30097,6 +30097,21 @@ impl Sema {
         }
     }
 
+    /// D1150: 从 `undeclared tpl static access: MEMBER` 里取出 MEMBER。
+    /// 裸 MemberFn (类模板特化的类外成员定义) 排在 inst 合成函数之后时, inst
+    /// 函数体里的 `Tpl<Args>::member` 查不到成员会报此错。Lazy 机制据此拉前
+    /// 尚未处理的同名 MemberFn decl, 让成员先登记到目标类作用域。
+    fn tpl_static_access_member_from_err(e: &str) -> Option<String> {
+        let marker = "undeclared tpl static access: ";
+        let start = e.find(marker)? + marker.len();
+        let rest = &e[start..];
+        let end = rest
+            .find(|c: char| c == '(' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() { None } else { Some(name.to_string()) }
+    }
+
     /// 从 `unknown class type: X (使用点: …)` 里取出 X。
     /// 只服务于惰性递归链里的 typedef 拉前: 命中面由 `typedef_decl_index` 限定,
     /// 主循环 (depth == 0) 不使用, 因而不掩盖用户源码的真错误。
@@ -30257,6 +30272,18 @@ impl Sema {
                     .copied()
                     .or_else(|| enum_variant_index.get(n.as_str()).copied())
                     .or_else(|| nested_to_class.get(n.as_str()).copied())
+                    .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
+            })
+            // D1150: 裸 MemberFn (类模板特化的类外成员定义) 排在 inst 合成函数之后时,
+            // inst 函数体里的 `Tpl<Args>::member` 查不到成员会报 `undeclared tpl static
+            // access: MEMBER`。本条拉前对应 MemberFn decl, 让成员先登记到目标类作用域。
+            // 与上一条不同: depth==0 (主循环) 也启用, 因为这不是用户源码的真错误,
+            // 而是 dcc 自身 inst 排序造成的。
+            .or_else(|| {
+                let n = Self::tpl_static_access_member_from_err(&e)?;
+                fn_decl_index
+                    .get(n.as_str())
+                    .and_then(|v| v.iter().copied().find(|&i| i != decl_idx))
                     .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
             });
         let Some(idx) = target else {
@@ -30444,6 +30471,13 @@ impl Sema {
                 CppDecl::FreeFn { name, .. } | CppDecl::GlobalVar { name, .. } => {
                     // 自由函数与具名全局量 (常作常量用) 都是 `undeclared identifier`
                     // 的合法拉前目标: 它们可能排在合成实例之后、主循环尚未走到。
+                    fns.entry(name.as_str()).or_insert_with(Vec::new).push(top);
+                }
+                // D1150: 裸 MemberFn (类模板特化的类外成员定义, class 含 `<`) 也进
+                // fn_decl_index —— `undeclared tpl static access: MEMBER` lazy 链据此
+                // 拉前尚未处理的 MemberFn decl, 让成员先登记到目标类作用域。
+                // 只索引顶层的 (in_class=false), 类内成员由拉前类定义一并处理。
+                CppDecl::MemberFn { name, class, .. } if !in_class && class.contains('<') => {
                     fns.entry(name.as_str()).or_insert_with(Vec::new).push(top);
                 }
                 CppDecl::Typedef { name, .. } => {
