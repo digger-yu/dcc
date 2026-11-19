@@ -21241,6 +21241,35 @@ impl<'a> CppParser<'a> {
                     }
                 }
             }
+            // D1114: 叠标签 `err: default:` —— 一个普通标识符标签紧跟 switch 的
+            // `default:` / `case:` 标签 (GCC json-parsing.cc:649 的 lexer 错误分支)。
+            // 通用 `parse_stmt` 会把 `err:` 解析成 `Labeled(inner=parse_stmt())`,
+            // 内层在 `default` 关键字上落到 `Unsupported("expression")`, 整条语句
+            // 降级成 OpaqueStmt。这里只吃掉**空标签本身**(挂成空语句给当前 arm),
+            // 让循环下一轮按 case/default 前缀正常处理 —— 不改 parse_stmt 的
+            // 通用标签语义, 也不碰不叠 case/default 的普通标签。
+            if matches!(
+                (&self.peek, self.peek_token_at(1), self.peek_token_at(2)),
+                (
+                    Some(CppTok::C(Tok { kind: TokKind::Ident, .. })),
+                    Some(CppTok::C(Tok { kind: TokKind::Colon, .. })),
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::KwDefault | TokKind::KwCase,
+                        ..
+                    }))
+                )
+            ) {
+                let label = self.expect_ident()?;
+                self.bump(); // ':'
+                cur_stmts.push(CppStmt::Labeled {
+                    label,
+                    stmt: Box::new(CppStmt::Block(CppBody {
+                        stmts: Vec::new(),
+                        is_decl: false,
+                    })),
+                });
+                continue;
+            }
             // Regular statement inside an arm
             cur_stmts.push(self.parse_stmt()?);
         }
