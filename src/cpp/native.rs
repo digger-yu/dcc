@@ -8338,6 +8338,14 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
                 env.fn_ret
                     .get(n.as_str())
                     .cloned()
+                    // FIX: `symtab_node::get(decl)` —— 类静态成员限定调用的返回类型。
+                    // class_mfns 按短类名建键, QualifiedAccess 的 path 里最后一段是类名
+                    // (前面可能是命名空间), 所以从后往前找第一个能命中 class_mfns 的段。
+                    .or_else(|| {
+                        path.iter().rev().find_map(|cls| {
+                            env.class_mfns.get(cls)?.get(n.as_str()).cloned()
+                        })
+                    })
                     // D619: 限定写出的函数式构造 `n::S ()` / `O::I ()`。
                     .or_else(|| temporary_class_ty(env, &spelled))
             },
@@ -12391,16 +12399,20 @@ fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExp
                 .collect(),
         },
         CppExpr::TplStaticAccess { name, args, tail, member } => {
-            // 模板静态成员访问：替换为实例化类的成员访问
+            // D269: 原样保留 TplStaticAccess —— sema 的 build_expr 已经有
+            // 完整处理臂 (见 sema.rs L13128), 它能通过 TemplateRegistry
+            // 找实例类符号, 再沿基类链取静态成员 (常量 / 函数)。native 预折成
+            // `Member(Ident(实例名), member)` 反而绕过了那条路径, 因为 sema 的
+            // Member 处理查 `class_symbol_named(实例名)` 时在符号表里找不到 ——
+            // 实例类只在 TemplateRegistry 里注册, 不在 sema 符号表里。
+            // 实测影响: is_a_helper<cgraph_node *>::test(p) 报
+            // `identifier '__dcc_template_...' is not a value (类别 class)`。
+            //
+            // 链式形 (tail 非空) 仍按 resolve_type_chain 折链尾类 —— 那是类型侧
+            // 同一座桥, 解不出就如实保留 (sema 发既有硬错)。
             if tail.is_empty() {
-                if let Some(class_name) = reg.instance_class_name(name, args) {
-                    return CppExpr::Member(Box::new(CppExpr::Ident(class_name)), member.clone());
-                }
                 return e.clone();
             }
-            // D616: 链式形 —— 链尾类由 `instantiate_static_access_chain` 按类型侧同一
-            // 命名公式成体, 这里只把解析结果换回成员访问; 解不出就如实保留原节点
-            // (sema 那边发它既有的硬错), 不猜一个类名。
             let folded = reg.normalize_template_id(name, args);
             match reg.resolve_type_chain(name, &folded, tail) {
                 Some(MangleType::Class(cn)) => {
