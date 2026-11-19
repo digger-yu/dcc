@@ -26686,7 +26686,24 @@ impl Sema {
                             | CxxType::Enum(_)
                     ) {
                         if let Some(e) = init.as_ref() {
-                            if let Some(v) = self.fold_int_const(e, &HashMap::new()) {
+                            // D196: 通常路径 fold_int_const 先用预折器把限定常量替成
+                            // IntLit, 再交给 eval_cpp_const 做算术。但 enum 值初始化
+                            // `EnumType()` (C++11 [dcl.init]/6: 零初始化) 不在求值器的
+                            // 指令集里 —— 它是语法糖, 不是函数调用。
+                            // 这里 var_ty 已知是 Enum, 初值又是空构造形态,
+                            // 直接折成 0, 让 case label / 枚举初值都能读到这项常量。
+                            let fold = self.fold_int_const(e, &HashMap::new());
+                            let v = fold.or_else(|| {
+                                if let CxxType::Enum(_) = &var_ty {
+                                    if let CppExpr::Call(_, args) = e {
+                                        if args.is_empty() {
+                                            return Some(0i128);
+                                        }
+                                    }
+                                }
+                                None
+                            });
+                            if let Some(v) = v {
                                 self.static_const_values.insert(sym, v);
                             }
                         }
