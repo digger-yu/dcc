@@ -2641,12 +2641,20 @@ fn ctor_params_of(inst: &CppDecl) -> Vec<(String, MangleType)> {
 /// 而重复的类内定义会撞 sema 的 `redefinition of`。形参**名**不参与比较 (特化的
 /// 形参名可能被块作用域改名重用, 类型才是那个实体)。
 fn inject_member_fn_into_class(d: &mut CppDecl, class_name: &str, inst: &CppDecl) -> bool {
-    let CppDecl::MemberFn { name, params, .. } = inst else {
+    let CppDecl::MemberFn { name, params, body, .. } = inst else {
         return false;
     };
     match d {
         CppDecl::Class(c) => {
             if c.name == class_name {
+                // D1172: 不把有体的成员函数特化实例插回宿主类。native 层已经在顶层
+                // decls 里生成了 `__dcc_tplfn_*` 形式的特化, 插回宿主类会导致
+                // build_class_members 提前失败 (因为特化依赖的类型可能排在宿主类
+                // 之后), 进而 Namespace 循环被 `?` 终止, 后续类永远得不到注册
+                // (json::object 的 set<array> 特化就是这种情况)。
+                if !body.is_decl {
+                    return true; // 跳过, 但返回 true (幂等——假装插回去了)
+                }
                 let same = |m: &CppDecl| match m {
                     CppDecl::MemberFn {
                         name: n,
