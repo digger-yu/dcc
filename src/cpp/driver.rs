@@ -87,6 +87,7 @@ pub fn compile_cpp(
         128,                                    /* macro_depth_limit */
         false,                                  /* trigraphs */
         false,                                  /* warn_undef */
+        false,                                  /* undef_builtins */
         0,                                      /* opt_level */
     );
     if !pp_out.diags.is_empty() {

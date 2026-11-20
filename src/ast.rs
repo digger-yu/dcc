@@ -1450,7 +1450,7 @@ impl std::fmt::Display for QualType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Type {
     Void,
     Bool,
@@ -1617,6 +1617,68 @@ impl PartialEq for Type {
 }
 
 impl Eq for Type {}
+
+/// `Type` 的 `Debug` **必须有界**：聚合只打摘要，绝不展开字段表。
+///
+/// 内核里的具名聚合是一张**共享 DAG**：`struct ivtv` / `struct page` 一类类型的字段
+/// 表里又含有指向别的聚合的指针，而那些聚合的字段表被许多上层类型共享。派生 `Debug`
+/// 把它当树逐层展开，宽度按层数相乘 —— 实测 `ivtv-mailbox.c` 里
+/// `itv->api_cache[i].last_jiffies = 0` 的 `IndexAddr` 一次
+/// `format!("{:?}", kind)` 就申请 10 GiB（单进程被 OOM killer 杀掉）。P16 的
+/// `apply_into`（区域同形比较）以及 `DCC_PIPE_DUMP` / `DCC_SSA_IR_DUMP` 的转储都
+/// 踩在这上面（`type_equal` 与 `identity_tag` 早已各自绕开，理由见它们的注释）。
+///
+/// 所以聚合只输出「tag 名 + 字段数 + 对齐 + reverse-SSO 位」，不展开字段；其余变体
+/// 保持派生格式（它们是有限的构造子，嵌套深度由源码决定）。需要完整结构做身份判定
+/// 时用 `identity_tag()`（自带 4096 字节上限），不要改回派生 `Debug`。
+impl std::fmt::Debug for Type {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use Type::*;
+        match self {
+            Void => f.write_str("Void"),
+            Bool => f.write_str("Bool"),
+            Char => f.write_str("Char"),
+            SChar => f.write_str("SChar"),
+            UChar => f.write_str("UChar"),
+            Char8 => f.write_str("Char8"),
+            Char16 => f.write_str("Char16"),
+            Char32 => f.write_str("Char32"),
+            Short => f.write_str("Short"),
+            UShort => f.write_str("UShort"),
+            Int => f.write_str("Int"),
+            UInt => f.write_str("UInt"),
+            Long => f.write_str("Long"),
+            ULong => f.write_str("ULong"),
+            LongLong => f.write_str("LongLong"),
+            ULongLong => f.write_str("ULongLong"),
+            Int128 => f.write_str("Int128"),
+            UInt128 => f.write_str("UInt128"),
+            Float => f.write_str("Float"),
+            Double => f.write_str("Double"),
+            LongDouble => f.write_str("LongDouble"),
+            Float128 => f.write_str("Float128"),
+            Fract => f.write_str("Fract"),
+            Accum => f.write_str("Accum"),
+            Complex(inner) => f.debug_tuple("Complex").field(inner).finish(),
+            Imaginary(inner) => f.debug_tuple("Imaginary").field(inner).finish(),
+            Ptr(inner) => f.debug_tuple("Ptr").field(inner).finish(),
+            Array(inner, size) => f.debug_tuple("Array").field(inner).field(size).finish(),
+            Vector(inner, n) => f.debug_tuple("Vector").field(inner).field(n).finish(),
+            Struct(name, fields, align, rev_sso) => {
+                write!(f, "Struct({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            },
+            Union(name, fields, align, rev_sso) => {
+                write!(f, "Union({name:?}, <{} fields>, {align}, {rev_sso})", fields.len())
+            },
+            Enum(name, values, under) => {
+                write!(f, "Enum({name:?}, <{} values>, {under:?})", values.len())
+            },
+            Func(ret, params) => f.debug_tuple("Func").field(ret).field(params).finish(),
+            Named(name) => f.debug_tuple("Named").field(name).finish(),
+            Atomic(inner) => f.debug_tuple("Atomic").field(inner).finish(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
@@ -2732,5 +2794,49 @@ mod tests {
         assert!(matches!(UChar.int_promotion(), Int));
         assert!(matches!(UShort.int_promotion(), Int));
         assert!(matches!(ULong.int_promotion(), ULong));
+    }
+
+    /// `Type` 的 `Debug` 必须对**共享 DAG** 有界（与 `ivtv-mailbox.c` 的 OOM 同形）。
+    ///
+    /// 6 层「每层 2 个同型字段」⇒ 派生 `Debug` 要展开 2^6 个叶节点；再叠加内核那种
+    /// 几十上百字段的聚合就是 GB 级字符串。这里直接量输出长度：本判据只关心
+    /// 「是否展开字段表」，所以修复后必须远小于按叶节点数算出来的量级。
+    #[test]
+    fn type_debug_is_bounded_on_shared_aggregate_dag() {
+        use super::{Field, QualifierFlags};
+        use std::sync::Arc;
+
+        // 每层两个同型字段（同一份 Arc 被两个成员共享，正是内核字段表的形态）。
+        let mut ty = Type::Int;
+        for level in 0..6 {
+            let field = |name: &str| Field {
+                name: name.to_string(),
+                ty: ty.clone(),
+                offset: 0,
+                bit_width: None,
+                bit_offset: 0,
+                quals: QualifierFlags::NONE,
+                ptr_quals: Vec::new(),
+                field_align: None,
+                field_packed: false,
+            };
+            ty = Type::Struct(
+                format!("L{level}"),
+                Arc::new(vec![field("a"), field("b")]),
+                8,
+                false,
+            );
+        }
+        let text = format!("{ty:?}");
+        assert!(
+            text.len() < 1024,
+            "Type 的 Debug 展开了聚合字段表（{} 字节）—— 共享 DAG 会被逐层展开成指数级字符串；\
+             P16 的 apply_into / DCC_PIPE_DUMP 正是被它打爆的。实际: {text}",
+            text.len()
+        );
+        assert!(
+            text.contains("<2 fields>"),
+            "聚合应以 `<N fields>` 摘要输出（字段表不展开）：{text}"
+        );
     }
 }

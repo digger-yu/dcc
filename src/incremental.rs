@@ -347,6 +347,11 @@ mod tests {
             host_link_args: vec![],
             relocatable: true,
             link_mode: false,
+            // `-static` / `-gmlt` / `-mrecord-mcount` 三个旗标加入 `Config` 后夹具没跟上，
+            // `cargo test` 连库都编不过（本处只补字段，不改用例语义）。
+            link_static: false,
+            debug_line_tables_only: false,
+            record_mcount: false,
             emit_asm: false,
             asm_fallback: crate::cli::AsmFallback::default(),
             // 本轮补：指纹新增的 `cf_protection` 必须在夹具里有个确定值（只补字段，不改用例语义）。
@@ -421,6 +426,7 @@ mod tests {
             warn_int_truncation: false,
             warn_implicit_decl: true,
             warn_undef: false,
+            undef_builtins: false,
             warn_implicit_fallthrough: true,
             diag_color: crate::diagnostics::ColorPolicy::Auto,
             diag_format: crate::diagnostics::FormatStyle::Github,

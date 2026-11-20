@@ -76,6 +76,16 @@ pub struct Target {
     pub cf_protection: bool,
     /// ftrace instrumentation mode
     pub ftrace_mode: crate::cli::FtraceMode,
+    /// `-mrecord-mcount`：把每个 `__fentry__` 调用点的地址记进 `__mcount_loc`。
+    ///
+    /// 与 `ftrace_mode` **正交**：gcc 里 `-mrecord-mcount` 只决定「记不记录」，
+    /// 它自己**不插桩**（要不要发 `call __fentry__` 由 `-pg`/`-mfentry` 决定）。
+    /// 以前把三者塞进同一个枚举、后写的旗标覆盖前面的，而内核的命令行顺序是
+    /// `-pg -mrecord-mcount -mfentry` —— 两个后果都实测到了：普通 TU 只剩 FEntry
+    /// 模式（`__mcount_loc` 不发，ftrace 无站点），而 vdso 把 `-pg -mfentry` 过滤
+    /// 掉、只留 `-mrecord-mcount`，反而变成了「插桩但不记录」（ld 报
+    /// `undefined reference to __fentry__`，vdso 没有内核符号）。
+    pub record_mcount: bool,
     /// -finstrument-functions
     pub instrument_functions: bool,
     /// Stack protector guard register
@@ -233,6 +243,7 @@ impl Target {
             patchable_function_entry: None,
             cf_protection: false,
             ftrace_mode: crate::cli::FtraceMode::None,
+            record_mcount: false,
             instrument_functions: false,
             stack_protector_guard_reg: StackGuardReg::Fs,
             stack_protector_guard_symbol: None,

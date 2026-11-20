@@ -22,6 +22,12 @@
 | `target_clones` 各变体的**机器码目前相同** | dcc 没有 per-function 的 ISA codegen：`FuncDecl` 带 `target_clones` 元信息，但 ISA 上下文不传到指令选择层，所以 `compute.sse4_2` 与 `compute.default` 逐字节一样（已按 `st_size` 全量比过四组）。“选中了哪个变体”因此只能由地址差与手写 `ifunc` 观察。不属于上一行那条链接缺陷（它修的是链接方式），是独立一项。|
 | 地址空间的**诊断** | gcc 对 `int * __seg_gs p`（限定符在 `*` 之后）、自动变量带段、`__seg_gs` 指针与普通指针互相赋值均报错；dcc 全盘接受（比 gcc 宽松）。不会错值，但也不是契约对齐。|
 
+## C 前端 / 优化器限制
+
+| 限制 | 说明 |
+|------|------|
+| `const typeof(<含内建类型查询的表达式>)` 的 `const` 丢失 | `parse_type()` 的 `typeof(...)` 分支在操作数前后快照/回写 `decl_storage`/`decl_attrs`/`spec_quals`/`decl_quals`/`spec_addr_space`/`decl_auto_type`，但操作数本身走到 `__builtin_types_compatible_p(...)` 这条分支时（`parser.rs` 里直接 `parse_type()` 两次后 `continue`）**不保存/恢复** `spec_quals`，于是外层 `typeof(...)` 恢复出来的 spec 限定符与进入时不同。实测 `include/kunit/test.h` 的 `_KUNIT_BASE_BINARY_ASSERTION`：`const typeof(left) __left = (left)` 与 `const typeof(right) __right = (right)` 是同一行宏展开的两个兄弟，dump 出来 `__left` 的 `quals=const`、`__right` 的 `quals=0`。影响：依赖 `quals.is_const()` 的常量传播收不到后者（`if (__left == __right)` 折不掉，KCOV `trace-cmp` 跟着插桩）。当前由 `opt.rs::block_cand_of` 的「块内无写点」判据绕过（非 const 候选 + `collect_cprop_disqualifiers(hazards_only=false)` 写集剪枝），不阻塞内核构建。修 parser 需先把 `parse_type()` 的限定符状态改成显式入参/返回值，牵连面大，暂不动。 |
+
 
 ## 链接器 / 对象文件限制
 

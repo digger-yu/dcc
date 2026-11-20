@@ -890,13 +890,14 @@ impl Codegen {
     /// 本函数的用户标签在 AST 里被多少条跳转指着；不是本函数发射空间里的名字时返
     /// `None`（= 不参与 A2 的任何放宽）。
     ///
-    /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_<标签>`
-    /// （`c_label_to_asm`），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
+    /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_.<标签>`
+    /// （`c_label_to_asm`，分隔符 `_.` 保证 `func+label` 拼接唯一，见那里的
+    /// libata-pmp 撞名案例），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
     /// 谓词在这里**不能用**（用了会把每一个用户标签都当成看不见 CFG 的内部标签，
     /// 实测就是 A2 两个读数一直为零的原因）。反过来，`fresh_label()` 造的 `.L<数字>`
     /// 才是真正的后端自造名：它们的 CFG 在 AST 里不存在 ⇒ `None` ⇒ 必须整体清。
     fn a2_required_edges(&self, asm_name: &str) -> Option<u32> {
-        let mine = format!(".Ll_{}_", self.current_func_name);
+        let mine = format!(".Ll_{}_.", self.current_func_name);
         let tail = asm_name.strip_prefix(&mine)?;
         Some(self.a2_incoming.get(tail).copied().unwrap_or(0))
     }
@@ -2500,7 +2501,10 @@ impl Codegen {
         if self.target.frame_pointer {
             below_frame_line += 8;
         }
-        self.emit_insn(&Insn::raw_with_gas(&[0x49, 0x8b, 0xe5], "mov %r13, %rsp"));
+        // 0x89 方向编码（`4c 89 ec`），不是 0x8B 的 `49 8b e5`：objtool 的 x86
+        // 解码器对 0x8B 不认 `mov reg,reg` 这一形，看不到这条 rsp 恢复就会把 CFA
+        // 停在帧分配状态（详见 `emit_func_epilogue` 同位置注释）。
+        self.emit_insn(&Insn::raw_with_gas(&[0x4c, 0x89, 0xec], "mov %r13, %rsp"));
         self.emit_sub_rsp(below_frame_line);
         // rsp 已在帧线上: 后续调用点不再需要补偿任何「中途下推」。
         self.stack_shift = 0;
@@ -4555,15 +4559,33 @@ impl Codegen {
         pp: u8,
         mask: u8,
     ) {
+        // X' 固定 1（无 index 扩展）。带 SIB.index ≥ 8 的内存操作数必须走
+        // emit_evex_prefix_x，否则 r8-r15 作 index 会被静默当成 r0-r7。
+        self.emit_evex_prefix_x(r, 0, b, map, w, v, l, pp, mask);
+    }
+    /// EVEX 前缀，带 X 扩展（SIB.index ≥ 8 时必需）。
+    pub(crate) fn emit_evex_prefix_x(
+        &mut self,
+        r: u8,
+        x: u8,
+        b: u8,
+        map: u8,
+        w: u8,
+        v: u8,
+        l: u8,
+        pp: u8,
+        mask: u8,
+    ) {
         let r_inv = if r >= 8 { 0u8 } else { 1u8 };
         let r2 = if r >= 16 { 0u8 } else { 1u8 };
+        let x_inv = if x >= 8 { 0u8 } else { 1u8 };
         let b_inv = if b >= 8 { 0u8 } else { 1u8 };
         let v_inv = (!v) & 0x0F;
         // V' 位 (P2 bit3) = ~v[4]: 高位移位, 缺失会导致 src1 解码到 zmm16-31
         let v4 = if v >= 16 { 0u8 } else { 1u8 };
         self.emit_insn(&Insn::raw_bytes(&[
             0x62,
-            (r_inv << 7) | (1u8 << 6) | (b_inv << 5) | (r2 << 4) | (map & 0x0F),
+            (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (r2 << 4) | (map & 0x0F),
             (w << 7) | (v_inv << 3) | (1u8 << 2) | (pp & 0x03),
             (l << 5) | (v4 << 3) | (mask & 0x07),
         ]));
@@ -5200,12 +5222,30 @@ impl Codegen {
         self.emit_insn(&Insn::raw_bytes(&[0xC5, (r_inv << 7) | (v_inv << 3) | (l << 2) | pp]));
     }
     pub(crate) fn emit_vex4_prefix(&mut self, r: u8, b: u8, map: u8, w: u8, v: u8, l: u8, pp: u8) {
+        // X' 固定 1（无 index 扩展），等价于 X = 0。
+        self.emit_vex4_prefix_x(r, 0, b, map, w, v, l, pp);
+    }
+    /// 4 字节 VEX 前缀，带 X 扩展（SIB.index ≥ 8 时必需）。
+    /// `emit_vex4_prefix` 把 X' 位写死为 1，只能编 index 0-7 的内存操作数；
+    /// SIMD 3-op 的 `%[idx]` 可能落在 r8-r15，写死会让它静默变成无 index。
+    pub(crate) fn emit_vex4_prefix_x(
+        &mut self,
+        r: u8,
+        x: u8,
+        b: u8,
+        map: u8,
+        w: u8,
+        v: u8,
+        l: u8,
+        pp: u8,
+    ) {
         let r_inv = if r >= 8 { 0u8 } else { 1u8 };
+        let x_inv = if x >= 8 { 0u8 } else { 1u8 };
         let b_inv = if b >= 8 { 0u8 } else { 1u8 };
         let v_inv = (!v) & 0x0F;
         self.emit_insn(&Insn::raw_bytes(&[
             0xC4,
-            (r_inv << 7) | (1u8 << 6) | (b_inv << 5) | (map & 0x1F),
+            (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (map & 0x1F),
             (w << 7) | (v_inv << 3) | (l << 2) | (pp & 0x03),
         ]));
     }

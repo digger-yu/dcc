@@ -138,3 +138,22 @@ fn licm_never_empties_a_while_body() {
         let _ = fs::remove_file(&exe);
     }
 }
+
+/// AST-GVN 循环头作废（`src/ast_gvn.rs`）。
+///
+/// 夹具形状与 `lib/raid6/mktables` 的死循环同源：`gfmul(a, a)` 内联后两个形参
+/// 从同一实参拷贝而来，`copies[b] = a` 一旦被搬进 `while (b)` 就成了 `while (a)`；
+/// 体内 `a`/`b` 各自改写，`b` 归零后条件读非零的 `a` ⇒ 永不退出。
+///
+/// 判据用 `run_exe`（有超时上限）：卡死会直接失败，而不仅仅是错值。
+#[test]
+fn gvn_loop_header_copy_stays_out_of_loop_condition() {
+    let src = include_str!("../fixtures/opt/gvn_loop_header_copy.c");
+    for flag in ["-O0", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("gvn-loop-header", src, &[flag]);
+        assert!(out.status.success(), "{flag}: 编译应成功");
+        let code = run_exe(&exe);
+        assert_eq!(code, 0, "{flag}: GF 自校验应通过（非 0 表示错值，超时表示死循环）");
+        let _ = fs::remove_file(&exe);
+    }
+}

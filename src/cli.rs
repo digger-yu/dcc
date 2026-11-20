@@ -6,6 +6,7 @@
 
 use crate::link::BuildIdStyle;
 use crate::sanitizer::SanitizerFlags;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,10 @@ pub struct Config {
     pub std: StdMode,
     pub target: TargetTriple,
     pub freestanding: bool,
+    /// `-static`：静态链接。宿主 `ld` 直驱路径下不写 PT_INTERP、用 `libc.a`
+    /// 而不是 `libc.so`；host cc 退路原样透传。内置链接器的 `Executable`
+    /// 本来就是静态 ET_EXEC，本旗标在那里无额外语义。
+    pub link_static: bool,
     pub include_paths: Vec<PathBuf>,
     pub system_paths: Vec<PathBuf>,
     /// -iquote 搜索路径: 仅用于 "..." 引号包含
@@ -135,6 +140,10 @@ pub struct Config {
     /// 构建，所以这个缺口一直没露出来，但它在 IBT 硬件上是 `#CP`。
     pub cf_protection: bool,
     pub debug_level: u8,   // 0=off (g0), 1=g1, 2=g2, 3=g3
+    /// `-gmlt` / `-gline-tables-only`：只发行号表，不发类型/变量 DIE。
+    /// 与 `debug_level` 正交：等级决定「发不发、发多少行号与 CFI」，
+    /// 本位决定「要不要展开类型图」。
+    pub debug_line_tables_only: bool,
     pub dwarf_version: u8, // DWARF version: 4 or 5 (default 4)
     pub lto_enabled: bool,
     pub function_sections: bool, // -ffunction-sections（-flto 时默认开启）
@@ -218,6 +227,9 @@ pub struct Config {
     pub warn_implicit_fallthrough: bool,
     /// -Wundef: #if 中未定义标识符警告
     pub warn_undef: bool,
+    /// -undef: 不预定义系统/编译器特有关宏（`__GNUC__`/`__x86_64__` 等），
+    /// C 标准要求的 `__STDC*` 保留，与 gcc `-undef` 同口径。
+    pub undef_builtins: bool,
     /// PGO / GCOV / AutoFDO / LBR / MemProf / Offloading 统一配置
     pub profile: crate::profile::ProfileConfig,
     /// IPA-SRA 配置: -fipa-sra
@@ -238,8 +250,10 @@ pub struct Config {
     pub vdso: Option<PathBuf>,
     /// -T <script>: 链接器脚本路径
     pub linker_script: Option<PathBuf>,
-    /// ftrace 插桩模式 (-pg/-mfentry/-mrecord-mcount)
+    /// ftrace 插桩模式 (-pg/-mfentry)
     pub ftrace_mode: FtraceMode,
+    /// `-mrecord-mcount`：独立于插桩模式的「记 `__mcount_loc`」开关
+    pub record_mcount: bool,
     /// -finstrument-functions: 函数入口/出口插桩
     pub instrument_functions: bool,
     /// 栈保护 guard 寄存器 (-mstack-protector-guard-reg=)
@@ -1489,6 +1503,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut std = StdMode::Gnu11; // 默认 gnu11, 与 Linux 7.1 内核一致 (Documentation/process/programming-language.rst)
     let mut target = TargetTriple::host();
     let mut freestanding = false;
+    let mut link_static = false;
     let mut permissive = false;
     let mut cxx_native_mode = crate::cpp::feature_matrix::CxxNativeMode::default();
     let mut include_paths: Vec<PathBuf> = vec![];
@@ -1529,6 +1544,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut patchable_function_entry = None;
     let mut cf_protection = false;
     let mut debug_level: u8 = 0;
+    let mut debug_line_tables_only = false;
     let mut dwarf_version: u8 = 4;
     let mut lto_enabled = false;
     let mut function_sections = false;
@@ -1580,6 +1596,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut warn_implicit_decl = true;
     let mut warn_implicit_fallthrough = true;
     let mut warn_undef = false; // -Wundef 默认关闭
+    let mut undef_builtins = false; // -undef 默认关闭
     let mut warn_ignored_option = true; // -Wno-ignored-option 可关闭
     let mut profile = crate::profile::ProfileConfig::default();
     let mut ipa_sra = crate::ipa_sra::IpaSraConfig::default();
@@ -1592,6 +1609,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut vdso: Option<PathBuf> = None;
     let mut linker_script: Option<PathBuf> = None;
     let mut ftrace_mode = FtraceMode::None;
+    let mut record_mcount = false;
     let mut instrument_functions = false;
     let mut stack_protector_guard_reg = StackGuardReg::Fs;
     let mut stack_protector_guard_symbol: Option<String> = None;
@@ -2099,6 +2117,17 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-g1" => debug_level = 1,
             "-g2" => debug_level = 2,
             "-g3" => debug_level = 3,
+            // `-gmlt` (clang): 只发最小行号表。
+            //
+            // **不能**等同 `-g`：内核 `scripts/Makefile.autofdo` 在
+            // `CONFIG_AUTOFDO_CLANG` 下递这条，语义是「line-tables-only」。按全量
+            // DWARF 接的话，kernel TU 里几千个结构体全部递归展开成类型 DIE，
+            // `init/main.c` 实测峰值 15.5 GB（被 OOM 杀），而它只是被 `-gmlt` 一句话
+            // 引进来的。同时保留 `debug_level = 2`：行号表与 CFI 都要照发。
+            "-gmlt" | "-gline-tables-only" => {
+                debug_level = 2;
+                debug_line_tables_only = true;
+            }
             // `-ggdbN`：gcc 的语义是「调试级别 N，另加 gdb 扩展」，级别是有效信息，
             // 扩展部分对本后端无意义。内核宿主工具那套（tools/build 与 objtool 的
             // HOSTCFLAGS）写的是 `-ggdb3`，以前只列了 `-g`/`-g0..3`/`-gdwarf-[45]`，
@@ -2143,6 +2172,42 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 };
             }
             a if a.starts_with("-fsanitize") => {}
+            // clang 后端的私有开关：`-mllvm <arg>` / `--mllvm=<arg>`。
+            //
+            // 本编译器没有 LLVM 后端，但把这两形当未知旗标硬错会让调用方**无法**表达
+            // “这个参数对你无意义” —— 内核 `scripts/Makefile.kasan` 的 `cc-param`
+            // （`cc-option` 包着 `-mllvm -$(1)`）就在 `CONFIG_CC_IS_CLANG` 下走这条，
+            // 探针拿到的回答决定了后面整条 KASAN 参数链的形态。分开写的形必须吃掉
+            // 下一个 argv，否则那个值会掉进 inputs、被当源文件。
+            "-mllvm" => {
+                i += 1;
+            }
+            a if a.starts_with("--mllvm=") => {}
+            // gcc 的调优旋钮 `--param name=value`（两参数形）/ `--param=name=value`（单参数形）。
+            //
+            // dcc 没有与之对应的实现，但这族参数**不能**当未知旗标硬错：内核有两处
+            // `cc-option` 探针靠它取答案——`Makefile` 的
+            // `--param=allow-store-data-races=0`，以及 `scripts/Makefile.kcsan` 的
+            // `cc-param = --param $(1)`。硬错等于让探针替 dcc 回答「不支持」，参数被
+            // 静默丢掉且无从察觉；两参数形更糟：`name=value` 会掉进 inputs 被当源文件。
+            // 收下并忽略（值的语义是优化强度，不影响代码正确性）。
+            "--param" => {
+                i += 1;
+            }
+            a if a.starts_with("--param=") => {}
+            // clang cc1 风格的 KASAN 参数（不带 `-f`/`-mllvm` 前缀）。
+            //
+            // `scripts/Makefile.kasan` 的 `cc-param` 在 `CONFIG_CC_IS_CLANG` 下递过来
+            // 的就是这一族裸旗标（`-asan-stack=0`、`-asan-globals=1`、
+            // `-asan-instrumentation-with-call-threshold=10000` …）。dcc 预定义
+            // `__clang__`，内核据此走 clang 分支，所以这一族**必然**出现；以前它们
+            // 落到 `unknown flag` 硬错，任何一个开 KASAN 的 TU 都编不动。
+            //
+            // 只登记对本后端有实际含义的两条，其余（`-asan-stack`/`-asan-globals`/
+            // `-asan-instrument-allocas`）在 dcc 里没有对应实现，收下即可。
+            "-fasan-shadow-offset=0xdffffc0000000000" => {}
+            a if a.starts_with("-fasan-shadow-offset=") => {}
+            a if a.starts_with("-asan-") => {}
             "-ftrapv" => trapv = true,
             "-fno-trapv" => trapv = false,
             "-fbounds-check" => bounds_check = true,
@@ -2163,6 +2228,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             // -Wundef: #if 中未定义标识符警告
             "-Wundef" => warn_undef = true,
             "-Wno-undef" => warn_undef = false,
+            // -undef: 关掉全部预定义宏（标准 __STDC* 除外）。内核 dtc 的
+            // `dtc_cpp_flags` 固定带它，用来避免 dts 预处理看见编译器的
+            // 系统宏。
+            "-undef" => undef_builtins = true,
             // -Wignored-option: 控制未知 -f*/-m* 选项的警告
             "-Wno-ignored-option" => warn_ignored_option = false,
             // ====== PGO / GCOV / AutoFDO / LBR / MemProf ======
@@ -2458,6 +2527,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=gnu2x" => std = StdMode::Gnu23, // gnu2x = gnu23 别名
             "-std=gnu2y" => std = StdMode::Gnu23, // 同上, c2y 家族按 C23 处理
             // C++ 标准模式
+            // `-std=c++98`（内核 `usr/include/Makefile` 的 UAPI 头 C++ 兼容性
+            // 自检）没有更老的 C++ 模式可用，按 C++11 解析：C++98 语料在
+            // C++11 下仍然成立，反过来不成立，但对头文件自检而言是安全的超集。
+            "-std=c++98" | "-std=c++03" => std = StdMode::Cpp11,
             "-std=c++11" | "-std=c++0x" => std = StdMode::Cpp11,
             "-std=c++14" | "-std=c++1y" => std = StdMode::Cpp14,
             "-std=c++17" | "-std=c++1z" => std = StdMode::Cpp17,
@@ -2705,11 +2778,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-nostdinc"
             | "-nostdlib"
             | "-nodefaultlibs"
-            | "-static"
-            | "-shared"
-            | "-pie"
-            | "-no-pie"
-            | "-pthread" => {}
+            // `-static` 不是「已知但无效果」：`host_ld` 直驱要据此去掉
+            // `-dynamic-linker` 并让 `-lc` 落向 `libc.a`（否则产出的就是
+            // 动态可执行文件，`file` 一看就破）。
+            => {}
+            "-static" => link_static = true,
+            "-shared" | "-pie" | "-no-pie" | "-pthread" => {}
             // `-save-temps[=obj|cwd]`：gcc 驱动的“保留中间文件”开关。dcc 的中间
             // 产物由驱动按需在临时目录生成, 不落构建目录, 没有对应语义; 但 gcc.dg
             // 的 inline-mem-* 系列在 dg-options 里普遍携带它 (为配合 dg-final 的
@@ -2717,10 +2791,16 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             // 未知旗标报错——以前直接 unknown flag, inline-mem-cpy/cmp/cpy-cmp 三个
             // 用例在编译阶段就被拒, 根本没机会跑它们真正的运行期主体。
             "-save-temps" | "-save-temps=obj" | "-save-temps=cwd" => {}
+            // `--ld-path=<ld>` (clang)：指定链接器。dcc 自己驱动的就是宿主 `ld`
+            // （可用 `DCC_LD` 换），内核 `Makefile` 给 userprogs 的
+            // `KBUILD_USERLDFLAGS += --ld-path=$(LD)` 在本构建里恒为 `ld`，
+            // 按已知但无效果接受；换掉 dcc 链接器要写 `DCC_LD`。
+            a if a.starts_with("--ld-path=") => {}
             // ftrace instrumentation flags
             "-pg" => ftrace_mode = FtraceMode::MCount,
             "-mfentry" => ftrace_mode = FtraceMode::FEntry,
-            "-mrecord-mcount" => ftrace_mode = FtraceMode::RecordMCount,
+            // 只开记录，不改插桩模式：见 `TargetOptions::record_mcount` 的注释。
+            "-mrecord-mcount" => record_mcount = true,
             "-finstrument-functions" => instrument_functions = true,
             "-fno-instrument-functions" => instrument_functions = false,
             // Stack protector guard register
@@ -3138,10 +3218,19 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 std::process::exit(0);
             }
             "--version" => {
-                println!("dcc {}", env!("CARGO_PKG_VERSION"));
-                println!("Digger C compiler. A suckless C compiler.");
-                println!("Target: {}", target.as_str());
-                println!("Default std: {}", std.as_str());
+                // 逐行写并**忽略写失败**：kbuild 的 `CC_VERSION_TEXT` 是
+                // `$(CC) --version | head -n 1`，head 读完第一行就把管道关掉，
+                // 后面几行的写入必然 EPIPE。`println!` 遇写错误会 panic，而 release
+                // 是 `panic = "abort"`，于是每次 make 解析 Makefile 都能看到一条
+                // `Aborted (core dumped)`（且 `CC_VERSION_TEXT` 被记成空串）。
+                // gcc 在这种情况下是被 SIGPIPE 杀掉的，行为等价，但这里更干净：
+                // 写不出去就算了，版本该说的第一行已经说出去了。
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "dcc {}", env!("CARGO_PKG_VERSION"));
+                let _ = writeln!(out, "Digger C compiler. A suckless C compiler.");
+                let _ = writeln!(out, "Target: {}", target.as_str());
+                let _ = writeln!(out, "Default std: {}", std.as_str());
+                let _ = out.flush();
                 std::process::exit(0);
             }
             "--help" | "-h" => {
@@ -3349,6 +3438,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             std,
             target,
             freestanding,
+            link_static,
             include_paths,
             system_paths,
             quote_paths,
@@ -3388,6 +3478,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             patchable_function_entry,
             cf_protection,
             debug_level,
+            debug_line_tables_only,
             dwarf_version,
             lto_enabled,
             function_sections,
@@ -3433,6 +3524,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_implicit_decl,
             warn_implicit_fallthrough,
             warn_undef,
+            undef_builtins,
             diag_color,
             diag_format,
             diag_show_template_tree,
@@ -3441,6 +3533,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             vdso: vdso.clone(),
             linker_script: linker_script.clone(),
             ftrace_mode,
+            record_mcount,
             instrument_functions,
             stack_protector_guard_reg,
             stack_protector_guard_symbol,
@@ -3489,6 +3582,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             std,
             target,
             freestanding,
+            link_static,
             include_paths,
             system_paths,
             quote_paths,
@@ -3528,6 +3622,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             patchable_function_entry,
             cf_protection,
             debug_level,
+            debug_line_tables_only,
             dwarf_version,
             lto_enabled,
             function_sections,
@@ -3573,6 +3668,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_implicit_decl,
             warn_implicit_fallthrough,
             warn_undef,
+            undef_builtins,
             diag_color,
             diag_format,
             diag_show_template_tree,
@@ -3581,6 +3677,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             vdso,
             linker_script,
             ftrace_mode,
+            record_mcount,
             instrument_functions,
             stack_protector_guard_reg,
             stack_protector_guard_symbol,

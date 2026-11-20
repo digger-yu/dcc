@@ -11,6 +11,11 @@ DCC_REPO="${DCC_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # 默认值必须能从**脚本位置**推出来：以前这里是裸 `dcc`，依赖 PATH 里有它。内核
 # 子 make（`tools/objtool/`）会重建环境，PATH 里没有 `target/release` 时就是
 # `exec: dcc: 未找到`（实测：objtool/libsubcmd 整目录 127 失败）。
+# 内核构建优先用冻结副本（cargo 重写 target/release/dcc 会与长构建竞争，
+# 见 dcc-kernel-cc.sh 的同名注释）；没有冻结副本时退回 cargo 产物。
+if [ -z "${DCC_BIN:-}" ] && [ -x "$DCC_REPO/bin/dcc-kernel" ]; then
+    DCC_BIN="$DCC_REPO/bin/dcc-kernel"
+fi
 DCC_BIN="${DCC_BIN:-$DCC_REPO/target/release/dcc}"
 DCC_HOST_WRAPPER_DEPFILE=""
 DCC_HOST_WRAPPER_GEN_DEP=false

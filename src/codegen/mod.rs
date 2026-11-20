@@ -1105,6 +1105,7 @@ fn build_dwarf_cu(
     source_name: &str,
     func_pcs: &[(&str, u64, u64)],
     line_entries: Vec<debug::LineEntry>,
+    line_tables_only: bool,
 ) -> debug::CompileUnit {
     // Build AST lookup: function name → param names
     let ast_param_names: std::collections::HashMap<&str, Vec<Option<String>>> = module
@@ -1168,8 +1169,14 @@ fn build_dwarf_cu(
 
     debug::dbg_mem("cu:before_types");
     // 从 AST 声明中收集类型信息（struct/union/enum/typedef）
+    //
+    // `-gmlt` 到此为止：类型 DIE **一个都不发**。这一步不是微优化 ——
+    // `DwarfType` 的嵌套成员类型是**值语义**的，把 kernel TU（几千个结构体全从
+    // 头文件里带进来）递归展开成成员表是个随嵌套深度起来的爆炸：实测
+    // `init/main.c` 在这一个循环里从 2 GB 爬到 15.5 GB 被 OOM 杀，而
+    // `-gmlt` 的语义（line-tables-only）本来就不含类型。
     let mut types: Vec<debug::DwarfType> = Vec::new();
-    for decl in &module.source().decls {
+    for decl in module.source().decls.iter().filter(|_| !line_tables_only) {
         match decl {
             crate::ast::Decl::StructDef(sd) => {
                 let members: Vec<debug::DwarfMember> = sd

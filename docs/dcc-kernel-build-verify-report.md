@@ -9,6 +9,12 @@ object in `/root/pvh-lmc3` was produced by the current compiler identity — the
 4 612 `.cmd` files finds no gcc command line (§2). §5.59, a runtime `offsetof` defect that the
 kernel itself exposed, is fixed and the affected objects were rebuilt.
 
+**`allmodconfig` is a separate and still-open track.** Everything above — and §1–§7 — is the
+`localmodconfig` baseline. The stress configuration (`make allmodconfig`, ~26 000 compile units)
+has no green build yet: round 15 is running, the deepest round reached 18 099 objects and entered
+linking before stopping on two translation units. Round history, blockers and the incremental-only
+rule that governs this track are in **§8**.
+
 ## 1. Sources and environment
 
 | Item | Value |
@@ -1068,6 +1074,382 @@ declaration now carries an empty asm operand reference on the same source line (
 line-breakpoint case pins lines 2/4/5). Without it the binding is demoted — correctly — and
 the `set $rbx` reverse control would read a stack copy.
 
+### 5.62 A macro call split across an expansion boundary was never rescanned
+
+GNU-style dispatch macros put the callee in one macro's replacement list and the argument list
+in the text that follows it (`PUSH_MTHD(NV906F, ...)` → `PUSH(...)(, ##A)`). When the trailing
+identifier of an object-like replacement is itself a function-like macro and the following `(`
+lives outside the replacement list, the old rescan only re-expanded the replacement's own text:
+the call never formed, and the leftover `(` surfaced as `E0006 expected expression, got Comma`.
+
+Fix: `Preproc::absorb_trailing_macro_call` (`src/preproc.rs`) harvests the trailing identifier
+from the already-emitted output, checks it is a function-like macro not in the current disable
+set, advances the input cursor past the balanced argument list, and expands
+`name(args)` in place with the outer disable set — so self-referential dispatch chains settle.
+The rescan loop iterates until the text stops changing (8 rounds, paint-blue set recomputed per
+round); nouveau's `PUSH_MTHD→PUSH_NV→PUSH_NV_4→PUSH_NVSQ→PUSH→PUSH_4D→…→PUSH_1` chain needs
+more than four. Anchor: `drivers/gpu/drm/nouveau/nvif/chan906f.c` (and the tegra/nouveau
+`core507d.c` / `base507c.c` / `ovly827e.c` family). Regression case
+`cross_boundary_macro_chain_needs_iterative_rescan`.
+
+### 5.63 `, ## __VA_ARGS__` with non-empty arguments was pasted into one token
+
+GNU comma elision (`X, ## __VA_ARGS__`) deletes the comma when the variadic part is empty. When
+it is **not** empty the semantics are simply “comma + the argument tokens, unexpanded”, and the
+variadic argument may itself be *several* comma-separated arguments. dcc's `handle_paste`
+treated every `##` uniformly: it joined the left (empty) token with the right side and wrapped
+the result in the `\x01…\x02` protection markers that keep later parameter substitution away
+from pasted text. Wrapping collapsed a multi-argument `A` into one protected blob, so the call
+site counted one argument: `DRF_TD_ requires 11 arguments, but only 3 given` in
+`drivers/gpu/drm/nouveau/include/nvhw/drf.h`, taking down `core507d.c`, `base507c.c`,
+`ovly827e.c` and the tegra DRM files with `E0006`.
+
+Fix: when the left operand is a bare comma, insert the right side verbatim between the
+protection markers instead of pasting — the argument text still must not be rewritten by the
+macro body's own parameter substitution (mediatek `mtk_hdmi_common.c`: `dev_err(hdmi->dev,
+"...", __func__, daifmt->fmt)` through `_dev_err(dev, fmt, ...)` turned `daifmt->fmt` into
+`daifmt->"%s: ..."`, `E0004 expected identifier, got StringLit`). A non-comma `##` keeps the
+original paste-into-one-token behaviour. Regression coverage lives in the preproc unit tests
+(`va_opt_*`, paste/marker family).
+
+### 5.64 A `static … __attribute__((alias("x")))` allocated storage and leaked a GLOBAL symbol
+
+`__attribute__((alias("target")))` is a *symbol* alias, not an object. The kernel's
+`MODULE_DEVICE_TABLE` expands to `static typeof(name) sym __attribute__((used, alias("name")));`
+for every table; dcc walked the `used` path and manufactured a `.bss.<sym>` entity next to the
+alias, and for `static` aliases it also emitted the symbol as GLOBAL. msm then failed to link:
+`dsi.o` and `adreno_device.o` each contributed `__mod_device_table__…`, i.e. multiple
+definition.
+
+Fix in `Codegen::compile` (`src/codegen/x86_64/codegen.rs`): a variable with `alias_name`
+allocates no storage and gets no `.bss` entity; a `static` alias stays LOCAL (no GLOBAL
+emission), while `extern int alias_var __attribute__((alias("real_var")))` is still registered
+as an external reference (`register_extern_object`) so body references resolve to the global
+symbol rather than decaying into an implicit local. Regression cases:
+`static_alias_does_not_emit_duplicate_definition` / `extern_alias_is_registered_as_external`
+in `tests/integration/c_kernel.rs` (plus the link gate in `scripts/check_shared_object.sh`).
+
+### 5.65 The compound-literal dedup key serialised a recursive type graph (OOM, rc=137)
+
+`materialize_compound_literal_rel` keyed its one-materialisation-per-node cache with
+`format!("{:?}", e)`. `Expr`/`Type`/`Field` all derive `Debug`, and a kernel type graph is a
+recursive pointer graph: in `drivers/gpu/drm/etnaviv/etnaviv_perfmon.c`
+`etnaviv_pm_signal.sample`'s parameters point back at `etnaviv_pm_domain`, which holds a
+`signal` pointer. Debug expansion walks fields recursively, so the printed key grows
+**exponentially** in the number of signals: at six signals the single key allocation was
+2,952,790,016 bytes (0xB0000000) and dcc was OOM-killed (rc=137, anon-rss 7.7 GB); five
+signals still fit.
+
+Fix: the cache key is the AST node's address plus the object size
+(`(e as *const Expr as usize, sz)`), and the match borrows `ty`/`inits` from the node instead
+of cloning them — the AST is immutable for the duration of one TU, so node identity is exactly
+the “same compound literal twice” condition the cache exists for. Regression case
+`compound_literal_key_does_not_expand_recursive_struct_graph` builds a 4-way × 12-level
+recursive struct graph (4^12 Debug nodes) and checks the emitted `.L.compound` size and the
+`.rela.data` pointer relocation, then runs the result.
+
+### 5.66 A declarator wrapped in redundant parentheses was rejected (`((*f)(params))`)
+
+`drivers/net/ethernet/mellanox/mlx5/core/steering/sws/dr_ste.h:112` defines
+
+```c
+#define DR_STE_CTX_BUILDER(fname) \
+	((*build_##fname##_init)(struct mlx5dr_ste_build *sb, \
+				 struct mlx5dr_match_param *mask))
+```
+
+and `struct mlx5dr_ste_ctx` declares `void DR_STE_CTX_BUILDER(eth_l2_src_dst);`, i.e.
+`void ((*build_eth_l2_src_dst_init)(struct … *, struct … *));` — a perfectly legal C11 6.7.6
+declarator with a redundant outer `( declarator )`. The struct-member declarator parser only
+recognised `( *` (peek is `*`), so `( (` matched nothing: the parsed name was empty, the outer
+bracket was left for the next member, and `parse_fields` re-entered `parse_decl_specifiers` at
+the `(` and reported `E0003 expected type, got LParen` — five TUs (`dr_ste`, `dr_ste_v0`…`v3`).
+The same shape in a typedef (`typedef void ((*fn_t)(int));`) reported `E0004`.
+
+Fix: `parse_field_declarator` now recognises `( (` and recurses into the inner declarator,
+consuming the outer `)` only when the inner parse produced a name and closed cleanly
+(otherwise the state is restored and the old branches run, keeping
+`(*(*f)(void))(void)`-style outer suffixes intact); the typedef path got the matching
+`((*name)(params))` branch with the same `save/restore` guard for other `((` shapes. Types stay
+correct: the produced field type is `Ptr(Func(ret, params))`, not an extra pointer level.
+Regression case `paren_wrapped_function_pointer_declarator` exercises struct fields, a typedef,
+double-pointer and triple-parenthesis forms, uses incomplete struct tags in the parameter list
+(the real site does too), and calls through the field and the typedef at runtime.
+
+### 5.67 A same-named header was resolved once per translation unit, not once per including directory
+
+`find_include()` memoised the result of every quoted include under
+`(name, is_system)` only. A quoted include is resolved against the **including file's
+directory** first, and the kernel reuses short names heavily (`conf.h`, `io.h`,
+`debug.h`, `internal.h`…). The first resolution of a name therefore leaked into every
+later `#include` of the same name, whatever directory it was written in.
+
+The site that exposed it: `drivers/net/wireless/ti/wl12xx/main.c`. `wlcore/wlcore_i.h`
+(level 2) does `#include "conf.h"` → `wlcore/conf.h`, and seeds the memo. Then
+`wl12xx/wl12xx.h:11` and `main.c:29` both do `#include "conf.h"` and get
+`wlcore/conf.h` back; its guard `__CONF_H__` is already defined, so the whole file is
+skipped and `enum wl12xx_sg_params` / `struct wl12xx_conf_rf` never reach the parser.
+`wl12xx_conf`'s `[WL12XX_CONF_SG_…]` designators then degrade to plain identifiers and
+IR building reports `error[E1006]: global initializer for 'wl12xx_conf' is not a
+supported constant expression`; `wl18xx/main.c` fails the same way.
+
+Why it looked like a race, and why it looked like a cache problem: the symptom was
+**cold cache ⇒ always fails, warm cache ⇒ passes**. A cache hit replays a header's
+stored expansion without descending into its nested includes, so the memo gets seeded
+in a different order and the wrong path is never asked for. Two `-j8` builds of the same
+file therefore differed only because of the cache state left behind by the previous one
+(`DCC_INCLUDE_TRACE=1` prints `[inc] lvl=<n> written=<name> -> <resolved path>` and made
+the wrong resolution visible in one run).
+
+Fix: the memo key is `(base_dir, name, is_system)` — `base_dir` is the directory of the
+file the directive was found in, which is exactly what `find_include_uncached()` step 1
+tests. Regression case `same_name_header_resolves_per_including_dir` builds two
+directories that each hold a `conf.h`, seeds the memo from the first one and asserts the
+second header's body (and its enum) still shows up in the output.
+
+### 5.68 `collect_free_idents_type` re-expanded a shared type DAG exponentially
+
+Symptom: a single translation unit never produced its object, for hours. The process
+burned 100% user time with `voluntary_ctxt_switches` frozen at 1 and `VmRSS` flat, no
+`-E`/diagnostic output, and only the `.o.d` dependency file existed. Two such TUs were
+caught in one `-j8` run: `net/sctp/sm_statefuns.c` (3 h 11 min) and
+`net/bridge/br_multicast.c` (46 min, `utime` 45 min).
+
+GDB on the stuck process showed the main thread parked in `Thread::park` inside
+`Codegen::emit_functions_parallel` (that is expected — `DCC_CODEGEN_THREADS=1` still
+spawns one worker), while the worker's whole stack was
+`Codegen::collect_free_idents_type`, called from `plan_late_slot_budget`:
+
+```
+#0  0x...8d6dde in Codegen::collect_free_idents_type ()
+#1  0x...8d6d8b in Codegen::collect_free_idents_type ()   <- same return address
+...
+#34 0x...8d44eb in Codegen::plan_late_slot_budget ()
+```
+
+The recursion depth was **bounded** (~64 frames) and RSS did not grow, so it was not an
+infinite loop nor a stack overflow: it was an exponential walk of a shared type graph.
+`plan_late_slot_budget` calls `collect_free_idents_type` for every parameter type, and
+that helper re-expanded the entire sub-graph on every `Ptr` hop. C type graphs are DAGs,
+not trees: in the kernel `struct sock` (113 fields), `sk_buff` (28) and
+`sctp_transport` (56) point at each other, so the cost is the number of *paths* through
+the graph, not the number of fields.
+
+`DCC_TYPE_CYCLE_TRACE=1` (added with the fix) listed the records involved:
+`list_head`, `sctp_addr`, `sock`, `sk_buff`, `sctp_transport`, `timer_list`, …
+
+Fix: two gates keyed on `Arc::as_ptr(fields)`. `stack` detects a **true self-reference**
+(the record is still on the current recursion path, e.g.
+`struct list_head { struct list_head *next; }`); `done` de-duplicates records that were
+already fully walked (the result is path-independent because the field table is shared
+through one `Arc`). `late_need_type` already had the equivalent `ty_seen`; this sibling
+path did not.
+
+Measured after the fix: `net/sctp/sm_statefuns.o` 46 s (cold include cache),
+`net/bridge/br_multicast.o` 48 s cold / 36 s warm. Regression case
+`collect_free_idents_type_dedupes_shared_type_dag` builds a 20-level binary shared graph
+(2^20 paths to the leaf) and asserts the leaf is collected exactly once; with the `done`
+gate disabled it reports 1048576 instead of 1.
+
+Two consequences for the build system, now written down in `kernel_build_guide.md` §5.6:
+the include cache is keyed on the compiler binary by default, which invalidates all of
+`~/.dcc/cache` on every `cargo build` (≈46 s cold vs 0.8 s warm per kernel TU), so
+iterative rebuild scripts may set `DCC_INCLUDE_CACHE_NO_BINHASH=1` +
+`DCC_INCLUDE_CACHE_SALT=…` and rely on the `DCC_PREPROCESSOR_CACHE_V15` semantic version
+string instead — at the cost of having to bump that string whenever preprocessing
+semantics change. The 16-hour acceptance build (`run15.sh`) deliberately **keeps** the
+binary identity in the key: re-reading every header is the cheaper mistake there, replaying
+an entry produced by an older preprocessor is not. The second consequence is unchanged:
+cache entries are written with a pid-unique temporary name, so two concurrent compilers
+finishing the same header can no longer interleave into one file.
+
+### 5.69 Constant propagation re-walked every nested block three times: 3^depth
+
+`net/bridge/br_multicast.c` again, but a different pass. With KASAN off, `dcc` sat on the
+file for over 500 s with RSS at 887 MB and never emitted an object. `DCC_CPROP_TRACE=1`
+produced 8532 function lines (slowest: `br_multicast_toin`, 14.6 s) and **42,913,491**
+`[cprop-block]` lines — a 2.5 GB log — while the same file normally visits ~20k blocks.
+
+Root cause: `subst_cprop_block` re-collected the block's candidate table and re-walked the
+**whole block** up to three times:
+
+```rust
+for _ in 0..3 {
+    let here = block_const_local_cands(items);
+    subst_cprop_items(items, cands, &here, visible, clean);   // recurses into every nested block
+    if !changed { break; }
+}
+```
+
+`changed` comes from `subst_cprop_in_expr`, which returns `expr_mentions_any(e, visible)` —
+true whenever any visible candidate is merely *read* somewhere in the subtree. So nearly
+every block ran all three rounds, and every round recurses into all nested blocks: `3^depth`
+block visits. The same pass in the KASAN configuration visited 352,903 blocks in 384 ms —
+the post-instrumentation block shape differs, so “one config hangs, the other passes” was
+not noise.
+
+Fix: separate “grow the table” from “substitute”. `settle_block_cands` folds only the
+**block's own top-level declarations** until the table stops growing (it can only grow, and
+`next.len() <= here.len()` is the fixed point: substitution only replaces expressions with
+literals, hence one more pass over the same table is idempotent); then a single full-depth
+substitution runs with the settled table. `net/bridge/br_multicast.o` now compiles in 30.8 s
+with 30,431 block visits. `DCC_CPROP_COUNT=1` prints the totals
+(`[cprop-count] fns/blocks/items/dt`) so a recurrence is visible without a 2.5 GB log.
+
+### 5.70 An object-like alias followed by `(` swallowed the rest of the block when a string contained `(`
+
+`scripts/dtc/dtc-parser.tab.c` (bison output; `dtc-parser.tab.h` defines `YYDEBUG 1`) failed
+to link with `undefined reference to YYFPRINTF` from `yydestruct` and `yyparse`, while
+`dcc -E` showed:
+
+```c
+#define YYFPRINTF fprintf
+  YYFPRINTF (yyo, "%s %s (", …);     /* expanded */
+  YYLOCATION_PRINT (yyo, yylocationp);
+  YYFPRINTF (yyo, ": ");             /* left bare */
+```
+
+The object-like `tail_call` optimisation rescans `body + call_args` as one unit when a
+simple-identifier alias is followed by `(`. To cut out the argument list it scanned bytes
+with a bare paren counter that ignored string and character literals: the `(` inside
+`"a ("` raised the depth to 2 and the closing `)` only brought it back to 1, so the scan
+walked past the call and swallowed every following line into `call_args`. Swallowed text is
+not macro-expanded, which is why `YYFPRINTF` survived to the linker.
+
+Fix: the scan is now the same state machine as `parse_macro_args` — string and character
+literals are skipped (backslash escapes included), and a `'` preceded by an identifier
+character is treated as a C++ digit separator (`1'000`) instead of a literal start.
+Regression case `preproc::tests::object_like_alias_survives_paren_inside_string_literal`
+expands two alias calls where the first argument list contains `"a ("`; before the fix the
+second call stayed unexpanded. The dtc TU's preprocessed output now contains zero
+`YYFPRINTF` tokens (24 `fprintf` calls) and `scripts/dtc/dtc` links.
+
+### 5.71 Environment: `/dev/null` was a regular file, so every Kconfig probe read garbage
+
+Not a compiler defect, but it invalidated a whole configuration and is worth recording.
+In this container `/dev/null` had degenerated into a 0-byte **regular file** (`stat`
+reported `regular empty file`). Kconfig probes compile `-x c /dev/null`, and `try-run`
+writes `-E` / `ld -r` output to `/dev/null`; with a regular file, the next probe read back
+the previous probe's ELF header. `cc-option` then failed across the board and Kconfig
+silently dropped 67 options — `CONFIG_KASAN`, `CONFIG_STACKPROTECTOR_STRONG`,
+`CONFIG_RANDSTRUCT_FULL`, `CONFIG_CC_MS_EXTENSIONS` among them — while the build itself
+completed normally. Occasional `Bus error`s had the same root cause.
+
+Fix: `mknod /dev/null c 1 3 && chmod 666 /dev/null`, then
+`make olddefconfig syncconfig` (verified: a 4 MB `dd` leaves the size at 0, and `KASAN`
+returns to `auto.conf`). `run15.sh` now asserts that `/dev/null` is a character device and
+that the surviving options are still in `auto.conf` before it starts, and fails with
+`rc=3` otherwise (`kernel_build_guide.md` §5.10/§5.11).
+
+### 5.72 Macro arguments were rebuilt byte-by-byte, so any non-ASCII argument became mojibake
+
+`drivers/platform/wmi/tests/string_kunit.c` failed with three `E1006` diagnostics
+(`global initializer … is not a supported constant expression`) on the
+`special_wmi_string` / `multi_point_wmi_string` / `oversized_test_wmi_string` tables.
+These are static initialisers of a flexible-array-member struct filled through
+`cpu_to_le16(u'Ä')`-style calls.
+
+Two independent bugs sat behind it:
+
+1. `parse_macro_args` accumulated each argument as a `String` by pushing
+   `bytes[pos] as char`. A byte ≥ 0x80 therefore turned into a Unicode scalar and was
+   re-encoded on the way back out: the 5-byte `u'Ä'` became the 7-byte `u'Ã„'`. `dcc -E`
+   showed it directly, and the token span length (7 instead of 5) came from the same
+   mangled text.
+2. The `tail_call` parenthesis scanner (§5.70) recognised a character literal only when
+   the preceding byte was **not** an identifier character — which is exactly what a
+   `u`/`U`/`L` prefix is. So for `u'Ä'` the *closing* quote (preceded by the UTF-8
+   continuation byte 0x84, not an identifier character) was taken as a new literal
+   start; the skip then ran to the next `'`, swallowing `), cpu_to_le16(u` and pulling
+   the **next** `cpu_to_le16(...)` into `call_args`. Swallowed text is expanded with the
+   enclosing alias painted blue, so the second call stayed unexpanded, `is_static_initializer`
+   saw a `Call` node and reported `E1006`.
+
+Fix: arguments are now accumulated as `Vec<u8>` and decoded once with
+`String::from_utf8_lossy(..).trim()` at the argument boundary, and the paren scanner
+treats `'` as a literal start when it follows a `L`/`u`/`U` prefix (prefix itself not
+preceded by an identifier character). Verified through the kbuild command line for that
+TU: the object now builds, and `.data` holds `0c 00 c4 00 d6 00 dc 00 df 00 ac 20 00 00`
+for `special_wmi_string`, i.e. the correct UTF-16LE code points.
+
+Scope note: the same mangling silently corrupted non-ASCII *string* literals passed as
+macro arguments in earlier rounds (tables compiled without diagnostics, only the emitted
+bytes were wrong). Objects built before this fix are therefore not byte-identical to what
+the fixed dcc produces; the symptom is confined to literal contents, not to control flow,
+and the affected set is small (non-ASCII text inside a macro invocation).
+
+### 5.73 A `__cleanup__` callback did not count as a use, so its `static inline` body was dropped
+
+With the module set finally reaching `modpost` (round 16), `arch/x86/kvm/kvm.ko` failed with
+
+```
+ERROR: modpost: "class_mutex_destructor" [arch/x86/kvm/kvm.ko] undefined!
+ERROR: modpost: "__class_rwsem_write_cleanup_ctx" [arch/x86/kvm/kvm.ko] undefined!
+ERROR: modpost: "__invalid_size_argument_for_IOC" [arch/x86/kvm/kvm.ko] undefined!
+```
+
+(`nm -u arch/x86/kvm/svm/sev.o` shows the same `U class_mutex_destructor`,
+`U __class_srcu_fast_notrace_cleanup_ctx`, …). These names come from
+`include/linux/cleanup.h`: `DEFINE_GUARD()`/`DEFINE_LOCK_GUARD_*()`/`ACQUIRE()` generate
+`static inline void class_<name>_destructor(...)` and
+`static __always_inline void __class_<name>_cleanup_ctx(...)`, and the only reference to
+them is the `__attribute__((__cleanup__(fn)))` on the guard variable — the compiler emits a
+`call fn` when the scope ends.
+
+Neither DCE pass treated that attribute as a use:
+
+* `drop_unused_static_inline_defs` (always on, including `-O0`) collects references from
+  expressions only (`walk_block_ref`), and a cleanup name is an *attribute of a declaration*.
+* `cross_function_dce` (`-O2/-O3`) has the same blind spot in `ssa::passes::walk_items_refs`.
+
+So the definition was dropped while codegen still emitted the call, and the object kept a
+`GLOBAL UND` reference to a `static` symbol. Minimal repro (fails before the fix, works now):
+
+```c
+static inline void dtor(int **p) { (void)p; }
+int probe(void) { int *x __attribute__((__cleanup__(dtor))) = 0; (void)x; return 0; }
+```
+
+Fix: both passes now also collect `v.cleanup_fn` from local declarations
+(`opt.rs::collect_cleanup_fn_names`, called from `drop_unused_static_inline_defs` and
+`cross_variable_dce`; `ssa/passes.rs::walk_items_refs` pushes the name into `calls`). The
+callback is then emitted as a `LOCAL` definition (`t dtor`) exactly like GCC does.
+
+Blast radius and recovery: 3 459 objects in the incremental tree carried such an undefined
+`class_*_destructor` / `__class_*_cleanup_ctx` reference (found by
+`nm -u | grep -E 'U (__class_.*_cleanup_ctx|class_.*_(destructor|constructor))$'`); those
+objects were deleted and rebuilt with the fixed dcc rather than purging the whole tree.
+
+### 5.74 An `alias` picked the file-scope prototype's `UND` symbol as its target
+
+`modpost` also rejected two MTD modules:
+
+```
+ERROR: modpost: "cfi_cmdset_0006" [drivers/mtd/chips/cfi_cmdset_0002.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0701" [drivers/mtd/chips/cfi_cmdset_0002.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0003" [drivers/mtd/chips/cfi_cmdset_0001.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0200" [drivers/mtd/chips/cfi_cmdset_0001.ko] was exported without definition
+```
+
+The sources declare an alias *after* a plain prototype of the target exists:
+
+```c
+struct mtd_info *cfi_cmdset_0002(struct map_info *, int);      /* line 94: prototype */
+...
+struct mtd_info *cfi_cmdset_0002(...) { ... }                  /* line 600: definition */
+struct mtd_info *cfi_cmdset_0006(...) __attribute__((alias("cfi_cmdset_0002")));
+```
+
+The alias-symbol builder looked the target up with `global_syms.iter().find(|s| s.name == target)`,
+i.e. the **first** entry with that name — which is the `SHN_UNDEF` entry emitted for the file-scope
+prototype. The alias therefore inherited `section=0, value=0, size=0` and `readelf` showed
+`FUNC GLOBAL UND cfi_cmdset_0006` instead of an alias to `.text+0x5c20`.
+
+Fix (`elf/rel_symbols.rs`, both the function and the variable alias path): prefer a target whose
+`section != SHN_UNDEF`, falling back to any entry only when no defined one exists. Verified with
+`readelf -sW`: `cfi_cmdset_0002/0006/0701` and `cfi_cmdset_0001/0003/0200` now all sit at the same
+`.text` address with the same size.
+
 ## 6. Reproduce
 
 ```bash
@@ -1184,3 +1566,254 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
   0 skipped plus 9 target-`na` cases, which is also the pre-commit test-case baseline).
   §5.59, §5.60 and §5.61 pass at `-O0/-O1/-O2/-O3`. One exception is unchanged:
   `cpp_abi_eh_group` predates this cycle and is not on the kernel path (§4.5).
+
+### 5.75 An object-like macro alias painted a nested same-name call blue
+
+`fs/netfs/fscache_main.c:41` is
+
+```c
+#define __hash_32 __hash_32_generic
+return __hash_32(y ^ __hash_32(x));
+```
+
+and `arch/x86/kvm/vmx/nested.c:3061` nests `CC(...)` inside `CC(...)` through the
+`#define CC KVM_NESTED_VMENTER_CONSISTENCY_CHECK` alias. The preprocessor's
+`tail_call` optimisation (object-like macro whose replacement is a bare identifier,
+followed by `(`) rescanned `replacement + call-args` with the **outer macro itself
+already in the disabled set**. C only paints the replacement-list tokens, not the
+call arguments that came from the input stream, so the inner occurrence must still
+expand. Leaving it unexpanded produced a literal `U __hash_32` in
+`fs/netfs/fscache_main.o` and `U CC` in `arch/x86/kvm/vmx/nested.o`.
+
+Fix (`src/preproc.rs`, tail-call branch): rescan with the old disabled set when the
+replacement body differs from the macro name; keep the augmented set only for the
+`#define F F` self-alias case. Minimal repro:
+
+```c
+#define G(x) ((x) + 1)
+#define F G
+int f(int a) { return F(F(a)); }   /* inner F must expand too */
+```
+
+### 5.76 UBSAN shift instrumentation turned `1 << 14` into a run-time temporary
+
+`include/asm-generic/ioctl.h`'s `_IOC_TYPECHECK(t)` is a conditional expression
+that must stay a compile-time constant:
+
+```c
+((sizeof(t) == sizeof(t[1]) && sizeof(t) < (1 << _IOC_SIZEBITS)) ? sizeof(t)
+                                                               : __invalid_size_argument_for_IOC)
+```
+
+Wrapping the shift in `__ubsan_handle_shift_out_of_bounds` (with a temp for the
+shift count) demoted the whole expression to run time, so the false arm survived
+and left a reference to the deliberately-undefined
+`__invalid_size_argument_for_IOC` (202 objects: `arch/x86/kvm/{cpuid,x86,kvm}.o`,
+`fs/ext4/ioctl.o`, `fs/xfs/*`, `sound/pci/asihpi/*`, …). Constant shifts have no
+run-time fault to check; `src/sanitizer.rs::try_wrap_ubsan` now returns the
+original expression when both operands are `const_eval`-constant.
+
+### 5.77 KCOV's temp-based statement expression kept both arms of `if (constant)`
+
+`udelay()` in `include/asm-generic/delay.h` is
+
+```c
+if (__builtin_constant_p(usec)) {
+        if (usec >= DELAY_CONST_MAX) __bad_udelay(); else __const_udelay(...);
+} else __udelay(usec);
+```
+
+With `-fsanitize-coverage=trace-cmp`, dcc wrapped the comparison in
+`({ __dcc_cmp_a = usec; …; __dcc_cmp_a >= 20000; })`. After inlining, the value is
+constant but the statement expression is opaque to the AST dead-branch passes, so
+the `__bad_udelay()` arm stayed in the object. 2 657 objects carried
+`U __bad_udelay`; the same mechanism produced `__bad_ndelay` (100) and
+`__bad_mask`/`__field_overflow` (274 + 205).
+
+Fix (`src/sanitizer.rs::wrap_with_compare_trace`): when both operands are cheap and
+side-effect free (`is_cheap_repeatable`: literals, identifiers, member chains,
+casts/unary), emit `(trace_cmp(a, b), a OP b)` instead of the temp statement
+expression. The existing comma splitter in `fold_branches_block` turns that into a
+plain condition, which constant propagation can then fold. Non-trivial operands
+keep the temp form (no duplicate side effects, no exponential nesting).
+
+### 5.78 DCE treated a local variable with a function's name as an address-taken function
+
+`kernel/bpf/btf.c` has parameters named `field_mask`, while
+`include/linux/bitfield.h` defines `static __always_inline u64 field_mask(u64)`.
+`ssa::passes::walk_expr_refs` recorded every `Expr::Ident` whose name matched a
+function, regardless of the identifier's type, so those parameter reads kept the
+inline function reachable; its out-of-line copy then emitted
+`__bad_mask()` (274 objects). The same call-graph walk also recorded indirect
+calls through a function-pointer parameter as calls to a same-named global.
+
+Fix: an identifier counts as a function reference only when its type is
+`Func`/`Ptr(Func)`; a direct call is recorded only when the callee is not a
+function pointer. This is what removes the out-of-line copy of `field_mask` and
+lets DCE drop it.
+
+### 5.79 A non-static `inline` definition did not provide its external definition
+
+`fs/freevxfs/vxfs_subr.c` defines `inline void vxfs_put_page(...)` and declares it
+with a normal prototype in `vxfs_extern.h`; `fs/smb/server/{misc,smb_common}.c`
+and `fs/ntfs/inode.c` use the same shape. C says an `inline` definition also
+provides the external definition when the translation unit contains a non-inline
+declaration of the name, and GCC emits it (a weak/`W` symbol is enough for the
+kernel). dcc's `drop_unused_static_inline_defs` treated every non-static `inline`
+as inline-only and dropped it, so the module kept `U vxfs_put_page`,
+`U ksmbd_UnixTimeToNT`, `U ntfs_new_extent_inode`, ….
+
+Fix (`src/opt.rs`): `is_droppable_inline_def` distinguishes the two cases; a plain
+`inline` whose name has a non-inline declaration is emitted, while
+`extern __always_inline` (`__FORTIFY_INLINE`) remains inline-only.
+
+### 5.80 `__cleanup__` on a variable declared inside a statement expression
+
+`include/linux/file.h`'s `FD_PREPARE()` expands through `CLASS_INIT()`, which
+declares the guarded variable **inside a statement expression**:
+
+```c
+return ({ class_fd_prepare_t fdf __cleanup(class_fd_prepare_destructor) = …; … });
+```
+
+The destructor call happens at the end of that statement expression, but
+`collect_cleanup_fn_names()` only walked statements and block-level declarations,
+not expressions. `class_fd_prepare_destructor` was therefore deleted and
+`fs/autofs/dev-ioctl.o` retained a `U class_fd_prepare_destructor` (also reported
+by modpost). Fix: `collect_cleanup_fn_names()` now also walks the block with
+`walk_block_ref` and recurses into every `StmtExpr`.
+
+### 5.81 A static function's forward declaration left a spurious GLOBAL UND entry
+
+`fs/jfs/jfs_logmgr.c` declares `static bio_end_io_t lbmIODone;` (a function type
+typedef) before defining it and storing its address in `bio->bi_end_io`. The
+declaration produced a `GLOBAL UND lbmIODone` symbol-table entry in addition to
+the real `LOCAL FUNC lbmIODone`. All relocations bound to the local definition, so
+the object ran correctly, but modpost reads the symbol table and reported
+`"lbmIODone" [fs/jfs/jfs.ko] undefined!`.
+
+Fix (`src/codegen/x86_64/elf/rel_symbols.rs`): apply the same "a definition wins
+over an UND entry" filter to `local_syms` (the UND entry was pushed there because
+the declaration is static, while its bind was computed as GLOBAL).
+
+### 5.82 Kernel GCOV called a runtime that kbuild never compiles
+
+`CONFIG_GCOV_KERNEL` adds `-fprofile-arcs -ftest-coverage` to 1 096 TUs. dcc's
+GCOV design inserts `__dcc_gcov_counter_inc(idx)` calls and expects the build
+system to compile the generated `<stem>.gcovrt.c`; kbuild does not, so 1 089
+objects (all of `kernel/trace`, `io_uring`, AMD GPU, RDS, …) carried an undefined
+reference. Kernel GCOV also has its own GCC-compatible ABI, which dcc's `.gcno`
+format does not implement.
+
+Fix (`src/profile/gcov.rs`, `src/driver.rs`): when `-D__KERNEL__` is present, the
+instrumenter emits a TU-local `static unsigned long __dcc_gcov_counters[N]` and
+`__dcc_gcov_counters[idx]++` instead of the external runtime call. Linking no
+longer depends on `.gcovrt.c`; dcc's `.gcda` collection remains a user-space
+feature, and kernel GCOV data is not populated (documented limitation).
+
+### 5.83 A 16-byte comparison emitted a KCOV callback that does not exist
+
+`__int128` comparisons (exfat) took the `_ => "__sanitizer_cov_trace_cmp"` arm of
+the size dispatch. The kernel only provides `__sanitizer_cov_trace_cmp1/2/4/8`, so
+`fs/exfat/exfat.ko` failed with `"__sanitizer_cov_trace_cmp" undefined!`. Fix:
+skip trace-cmp instrumentation when the operand size is not 1/2/4/8.
+
+### 5.84 A named-address-space (`__seg_gs`) asm operand was silently dropped
+
+With `CONFIG_CC_HAS_NAMED_AS=y`, `arch/x86/include/asm/percpu.h` stops putting
+`%%gs:` into the template and instead qualifies the operand's pointee:
+`asm("xaddl %[tmp], %[var]" : …, [var] "+m" (*(typeof(x) __seg_gs *)&x))`.
+`asm_memory_operand_str()` ignored the `addr_space` qualifier, so the `"+m"`
+operand was rendered as the plain `x(%rip)` symbol form. `xadd` has no
+`(Reg, SymDisp)` arm, so `kernel/taskstats.c:80` (`this_cpu_inc_return`) failed
+with `E0311 unsupported xadd operand pattern`, and the whole `kernel/` subtree
+stopped. The failure is reproducible from a 6-line file; it is **not** the only
+casualty: every percpu `mov`/`add`/`inc`/`xadd` would have been emitted without
+the segment prefix, i.e. silently addressing the wrong memory.
+
+Fix (`src/codegen/x86_64/asm/constraint.rs`): memory operands now take their
+segment from the same single entry the normal load/store path uses
+(`lvalue_seg_prefix`, with `ptr_seg_prefix` as a second axis), and:
+
+* a segment-qualified operand is **never** emitted in the static `sym+off(%rip)`
+  form — `SegMem` can only hold `disp(%reg)`, so a symbol displacement would be
+  parsed as zero; the address is materialised in the scratch register instead
+  (`%gs:(%reg)`), which is semantically identical;
+* symbol-property segments (`__seg_gs int gv;`) go through `emit_global_addr`
+  before the prefixed access.
+
+Verified on `kernel/taskstats.c` with `-DCONFIG_CC_HAS_NAMED_AS=1` (compiles;
+`xadd` encodes as `65 40 0f c1 03`), and the same TU without named address
+spaces is **byte-identical** to the previous compiler. `cargo test --release
+--lib`: 2 626 passed / 0 failed.
+
+## 8. `allmodconfig` track — in progress
+
+**Status (2026-11-17 03:57, round 19 running).** The `localmodconfig` line is green (§1–§7); the
+`allmodconfig` stress line is **not** green yet, but the compile phase is over: round 15 compiled
+25 652 `CC` / 2 559 `LD [M]` / 26 201 objects in 12 h 45 min and stopped in `drivers/platform`;
+round 16 finished the remaining units (29 274 objects) and reached **`modpost`** for the first
+time. What modpost found were three genuine dcc defects, all now fixed:
+
+* §5.72 — non-ASCII macro arguments were mangled by the preprocessor (`string_kunit.c`, `E1006`).
+* §5.73 — a `__cleanup__` callback was not counted as a use, so guard destructors
+  (`class_*_destructor`, `__class_*_cleanup_ctx`) stayed `UND` and kvm.ko failed.
+* §5.74 — an `alias` inherited the `SHN_UNDEF` file-scope prototype as its target, so
+  `cfi_cmdset_0006/0701/0003/0200` were "exported without definition".
+
+Both blockers of round 12 (`br_multicast.c`, `ti-tsc2046.c`) compile from a single-TU replay, so
+§5.68/§5.69 and the later parser work did fix them.
+
+| Item | Value |
+|---|---|
+| Config | `make allmodconfig`, then `CONFIG_KASAN` off on purpose — 10 564 `=m`, 4 932 `=y` (`.config.with_kasan` kept for reference) |
+| Stress flags kept | `RANDSTRUCT_FULL`, `KCOV`, `UBSAN`, `STACKPROTECTOR_STRONG`, `TRIM_UNUSED_KSYMS`, `-DDEBUG`, `-gmlt`, `-fpatchable-function-entry=64,64` |
+| Units to build | ~26 000 (guide §9); 29 274 objects on disk at the modpost stage |
+| Build dir / driver | `O=/root/build-7.1-all`, `-j6`, `DCC_CODEGEN_THREADS=1`, gcc traps armed by `run16b.sh` |
+| Disk | `~/.dcc` cache grows ~5 GB/10 min; prune with `scripts/cleanup_disk.sh --cache-prune-minutes 30` when `avail` drops below ~160 G. Never `make clean` mid-track |
+
+| Round | Date | Objects | Where it stopped |
+|---|---|---|---|
+| 6 | 11-13 20:19 | 392 | `dcc failed (rc=137)`, i.e. OOM-killed, on `drivers/leds/flash/leds-lm3601x.c` and `drivers/phy/broadcom/phy-brcm-usb.c` |
+| 9 | 11-15 01:43 | 16 752 | parser error storm: 28 285 `E0003`, 7 367 `E0001`, 3 442 `E0004`, 2 046 `E0006` |
+| 10 | 11-15 07:05 | 8 202 | killed (`Terminated`) on `drivers/net/ethernet/cavium/thunder/thunder_xcv.o` |
+| 12 | 11-15 18:13 | 18 099 | `net/bridge/br_multicast.o` (rc=143) + `drivers/iio/adc/ti-tsc2046.o` (`E0003`) |
+| 14 | 11-15 22:23 | 10 | same two TUs, this time `Bus error (core dumped)` |
+| 15 | 11-16 01:00 | 26 201 | `drivers/platform/wmi/tests/string_kunit.c`: 3 × `E1006` (§5.72) |
+| 16 | 11-16 13:00 | 29 274 | `modpost`: `cfi_cmdset_*` (§5.74) then `class_*_destructor` in kvm.ko (§5.73) |
+| 18 | 11-17 03:19 | 2 618 | stopped by hand: `.config` rewritten mid-run at 03:15:19 (`CONFIG_CC_HAS_NAMED_AS=y`) → `kernel/taskstats.c:80` `E0311` (§5.84) |
+| 19 | 11-17 03:57 | — | running: config frozen (`chattr +i` + sha256), `make -k -j8`, failures collected in `run19.fails` |
+
+Round 9 → round 16 is the useful signal: the same corpus went from 28 285 `E0003` and “stops inside
+`net/core`” to **zero** parser diagnostics, every module compiled, and `modpost` reached. The two
+round-12 blockers were re-run from their kbuild command lines after the fixes and both produce
+objects. The three defects round 16 exposed are all post-parse (preprocessor text, DCE root set,
+alias symbol target), which is the expected shape at this depth.
+
+Rule for this track (guide §0): until `allmodconfig` builds **and** boots to user space, every
+round is incremental. A clean full round is run exactly once, *after* the line is green, as the
+final confirmation.
+
+**The configuration must be frozen for the duration of a round.** Round 18 died from a config
+rewrite, not from a codegen defect: `.config` was rewritten at 03:15:19, turning
+`CONFIG_CC_HAS_NAMED_AS` on, which changed the percpu asm shape for every later TU and produced
+§5.84. The rewrite was triggered by a `make -n vmlinux` probe — GNU make still executes recipe
+lines that contain `$(MAKE)` under `-n`, and kbuild's `syncconfig` is exactly such a recursive
+make, so the dry run regenerated the configuration from probes that never ran.
+
+Rules that follow from it:
+
+* Generate `include/config/auto.conf` **once**, before the round, in a clean environment; then
+  `chattr +i .config include/config/auto.conf include/generated/autoconf.h` and record their
+  sha256 sums.
+* The round script verifies those sums before and after the build and aborts with
+  `CONFIG-DRIFT` on mismatch (`run19.sh`, exit 4). No `syncconfig` / `oldconfig` / `defconfig`
+  may run inside a round.
+* Never run `make -n` (or any other query that walks the kbuild graph) against a live build
+  directory. Use `make -k` to harvest failures instead: it finishes the whole tree, and the
+  `dcc failed (rc=1) for …` lines are the complete work list for the next compiler fix — one
+  pass, not ten-per-round.
+* A compiler fix that only adds capability must not invalidate the tree. Check it by
+  byte-comparing an unaffected TU against the previous binary (done for §5.84), and only bump a
+  compiler-version stamp when a consistent same-generation artefact set is actually required.
+

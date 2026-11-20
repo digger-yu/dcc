@@ -41,6 +41,10 @@ pub struct LinkRequest<'a> {
     pub shared: bool,
     /// `-Wl,-soname,<name>`：写进 DT_SONAME。只在 `shared` 下有语义。
     pub soname: Option<&'a str>,
+    /// `-static`：静态链接。不写 PT_INTERP、不找动态解释器，`-lc` 落向
+    /// `libc.a`。此时 crt1/crti/crtbegin 仍要（glibc 的静态路径也需要
+    /// `__libc_csu_init` 一类启动代码），只是解不出共享库而是解出归档成员。
+    pub static_link: bool,
 }
 
 pub enum Outcome {
@@ -317,15 +321,21 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     if req.objects.is_empty() {
         return Ok(Outcome::Unavailable("no objects".into()));
     }
-    if let Some(a) = req.host_link_args.iter().find(|a| a.as_str() == "-Wl,-static" || a.as_str() == "-static") {
-        return Ok(Outcome::Unavailable(format!("{a}（静态链接未建模）")));
-    }
+    // `-static` 已建模（见 `LinkRequest::static_link`）：不写 PT_INTERP、
+    // `-lc` 落向 `libc.a`。以前这里把 `-Wl,-static`/`-static` 一律判成
+    // 「未建模」退回 host cc，于是用户看到的 `-static` 产物仍是动态可执行的
+    // ——`file` 一看就破（实测 `/tmp/init_test`）。
+    let static_link = req.static_link
+        || req
+            .host_link_args
+            .iter()
+            .any(|a| a.as_str() == "-Wl,-static" || a.as_str() == "-static");
     let tc = match probe(req) {
         Ok(tc) => tc,
         Err(why) => return Ok(Outcome::Unavailable(why)),
     };
-    // `.so` 没有 PT_INTERP，也不需要解释器：只有可执行文件路径才要求它。
-    let interp = if req.shared {
+    // `.so` 没有 PT_INTERP，也不需要解释器；静态可执行同理。
+    let interp = if req.shared || static_link {
         None
     } else {
         match tc.interp.clone() {
@@ -353,7 +363,13 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     } else {
         cmd.arg("-no-pie");
         cmd.arg("-z").arg("norelro");
-        cmd.arg("-dynamic-linker").arg(interp.as_deref().unwrap_or_default());
+        if static_link {
+            // `ld -static`：不生成 PT_INTERP/DT_NEEDED，`-lc` 解归档成员
+            // （`libc.a`）而不是共享库。
+            cmd.arg("-static");
+        } else {
+            cmd.arg("-dynamic-linker").arg(interp.as_deref().unwrap_or_default());
+        }
     }
     if let Some(sr) = &tc.ld_sysroot {
         cmd.arg(format!("--sysroot={}", sr.display()));
@@ -414,10 +430,27 @@ pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     }
     // cc 驱动把 `-lgcc` 放在 libc **两侧**：前一次解用户对象里的引用，后一次解
     // libc 内部对 libgcc 的反向引用（如 `__gcc_personality_v0`）。照抄这个顺序。
+    //
+    // 静态链接还必须带 `-lgcc_eh`：`libc.a` 的 `*.cold` 分区里成片引用
+    // `_Unwind_Resume` / `__gcc_personality_v0`，那两只不在 `libgcc.a` 而在
+    // `libgcc_eh.a`（实测缺它时 ld 报一屏 `undefined reference to _Unwind_Resume`）。
+    // 两者与 `-lc` 互为反向引用，包进 `--start-group/--end-group` 才能一遍收敛。
     if tc.libgcc_dir.is_some() {
         cmd.arg("-lgcc");
+        if static_link {
+            cmd.arg("-lgcc_eh");
+        }
+    }
+    if static_link {
+        cmd.arg("--start-group");
     }
     cmd.arg("-lc");
+    if static_link {
+        if tc.libgcc_dir.is_some() {
+            cmd.arg("-lgcc").arg("-lgcc_eh");
+        }
+        cmd.arg("--end-group");
+    }
     if req.shared {
         // .so 末尾同 gcc：crtendS + crtn（不需要第二份 -lgcc）。
         if let Some(e) = &tc.crtend_s {

@@ -728,15 +728,24 @@ impl Codegen {
             self.compile_naked_func(f, prog, func_start);
             return;
         }
-        // ftrace: -mfentry/-mrecord-mcount insert call __fentry__ before prologue
-        if matches!(
-            self.target.ftrace_mode,
-            crate::cli::FtraceMode::FEntry | crate::cli::FtraceMode::RecordMCount
-        ) {
+        // ftrace: `-pg` 在序言后插 `call mcount`，`-mfentry` 改成序言前插
+        // `call __fentry__`（内核两种都是后者）；`-mrecord-mcount` 只负责把该调用点
+        // 记进 `__mcount_loc`，**自己不开插桩**（否则 vdso 把 `-pg -mfentry` 过滤掉、
+        // 只留 `-mrecord-mcount` 时会引用不存在的 `__fentry__`）。
+        let ftrace_callee = match self.target.ftrace_mode {
+            crate::cli::FtraceMode::MCount => Some("mcount"),
+            crate::cli::FtraceMode::FEntry | crate::cli::FtraceMode::RecordMCount => {
+                Some("__fentry__")
+            },
+            crate::cli::FtraceMode::None => None,
+        };
+        if let Some(callee) = ftrace_callee {
             let call_pos = self.pos();
-            self.call_label("__fentry__");
+            self.call_label(callee);
             // -mrecord-mcount: record call site address in __mcount_loc section
-            if matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount) {
+            if self.target.record_mcount
+                || matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount)
+            {
                 self.emit_mcount_loc_entry(call_pos, &f.name.name);
             }
         }
@@ -1321,6 +1330,8 @@ impl Codegen {
             // 帧已分配 ⇒ 此刻 rsp 正落在帧线上，从这里开始记「体内比帧线低多少」的账
             // （尾声据此决定发 `add $帧长,%rsp` 还是退回 `mov %r13,%rsp`）。
             self.arm_rsp_ledger();
+            // KSTACK_ERASE 的 `__sanitizer_cov_stack_depth()` 调用在**两分支汇合点**
+            // （形参全部落位之后）统一发射，见函数体发射之前的那一处。
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
                 && self.frame_layout.frame_size > 0
@@ -1676,6 +1687,8 @@ impl Codegen {
             // 帧已分配 ⇒ 此刻 rsp 正落在帧线上，从这里开始记「体内比帧线低多少」的账
             // （尾声据此决定发 `add $帧长,%rsp` 还是退回 `mov %r13,%rsp`）。
             self.arm_rsp_ledger();
+            // KSTACK_ERASE 的 `__sanitizer_cov_stack_depth()` 调用在**两分支汇合点**
+            // （形参全部落位之后）统一发射，见函数体发射之前的那一处。
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
                 && self.frame_layout.frame_size > 0
@@ -1709,6 +1722,19 @@ impl Codegen {
             // （判据本体见 `special/sanitizer.rs::emit_kasan_stack_poison_redzones`）。
             if self.kasan && self.frame_layout.frame_size > 0 {
                 self.emit_kasan_stack_poison_redzones();
+            }
+        }
+        // KSTACK_ERASE (`-fsanitize-coverage=stack-depth`): 帧已分配、rsp 正落在
+        // 帧线上，此刻调 `__sanitizer_cov_stack_depth()` 记最低栈线。**必须晚于
+        // 形参落位**：该函数在核心里带 `__no_caller_saved_registers`，gcc 据此保证
+        // 不改写任何调用者保存寄存器；dcc 尚未实现该属性，被调方（kstack_erase.c
+        // 由 dcc 编）仍按普通 ABI 使用 r8 等 —— 早调会把尚未落栈的第 5 个及以后的
+        // 形参清成垃圾（实测 `bsearch` 的 cmp 指针变 0，`call *%r11` 撞 NULL）。
+        // objtool 认得这个符号（check.c 的 KSTACK_ERASE 项）。阈值与 clang 同口径：
+        // 只看帧大小。
+        if let Some(min) = self.stack_depth_min {
+            if self.frame_layout.frame_size >= min as i64 {
+                self.call_label("__sanitizer_cov_stack_depth");
             }
         }
         // P13 阶段6：帧规划到此结束 —— 「哪些局部的帧槽读写每一次都是可观察事件」

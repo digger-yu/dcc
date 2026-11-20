@@ -696,6 +696,38 @@ fn ident_root_name(e: &Expr) -> Option<String> {
     }
 }
 
+/// 报障用：`DCC_GVN_LOOPTRACE=1` 时把「旧实现会静默改错」的那类循环头打到 stderr。
+///
+/// 判据：循环条件**读到**的名字 `t` 在外表里有一条拷贝 `t = s`（或一条可用表达式
+/// `t = E`，`E` 的依赖集），而 `t` 或 `s`（各自的依赖）在本轮循环体/step 里被写。
+/// 那正是 `lib/raid6/mktables` 死循环的形态：`copies[b] = a` 被搬进 `while (b)`。
+/// 只写 stderr，不参与任何判据、不进产物字节。
+fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<String>, tr: &ValTrack) {
+    if body_writes.is_empty() || std::env::var_os("DCC_GVN_LOOPTRACE").is_none() {
+        return;
+    }
+    let mut cond_names = HashSet::new();
+    names_in(cond, &mut cond_names);
+    let mut hits: Vec<String> = Vec::new();
+    for (t, s) in &tr.copies {
+        if cond_names.contains(t) && (body_writes.contains(t) || body_writes.contains(s)) {
+            hits.push(format!("copy {t}={s}"));
+        }
+    }
+    for (key, (t, deps)) in &tr.avail {
+        if cond_names.contains(t)
+            && deps
+                .iter()
+                .any(|d| body_writes.contains(d) || body_writes.contains(t))
+        {
+            hits.push(format!("avail {t}:{key}"));
+        }
+    }
+    if !hits.is_empty() {
+        eprintln!("GVN-LOOPTRACE {}", hits.join(" | "));
+    }
+}
+
 fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
     let mut tr = ValTrack::default();
     for item in &mut block.items {
@@ -840,6 +872,21 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             tr.kill_all();
         },
         Stmt::While { cond, body, .. } => {
+            // 循环条件**每轮都会重求值**，而回边上跑过的正是循环体：体里写过的名字，
+            // 它「等于另一个名字」这个事实到第二轮就不成立了。所以必须先按体里的写
+            // 把表作废，再改写 cond —— 顺序反了就是静默错值。
+            //
+            // 现场（`lib/raid6/mktables` 空转 15 小时）：`gfpow()` 里 `gfmul(a, a)`
+            // 内联后两个形参从同一个实参拷贝而来 ⇒ `copies[b] = a`；旧实现把它带进
+            // `while (b)` 改写成 `while (a)`，而体里 `a` 与 `b` 各自被改写，第二轮起
+            // 两者不再相等 ⇒ `b` 归零后条件仍读非零的 `a`，死循环。
+            let body_writes = stmt_written_names(body);
+            trace_loop_guard(cond, &body_writes, tr);
+            if has_indirect(&body_writes) {
+                tr.kill_all();
+            } else {
+                tr.kill_names(&body_writes);
+            }
             propagate_copies_expr(cond, &mut tr.copies);
             let mut cw = HashSet::new();
             written_root(cond, &mut cw);
@@ -868,6 +915,20 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             if let Some(i) = init {
                 gvn_stmt(i, tr, fenv_access, scope);
             }
+            // 与 `Stmt::While` 同理：cond 与 step 每轮重求值，体和 step 里的写
+            // 先作废，之后才允许把拷贝传播进这两个位置。
+            let mut body_writes = stmt_written_names(body);
+            if let Some(st) = step {
+                collect_expr_writes(st, &mut body_writes);
+            }
+            if let Some(c) = cond {
+                trace_loop_guard(c, &body_writes, tr);
+            }
+            if has_indirect(&body_writes) {
+                tr.kill_all();
+            } else {
+                tr.kill_names(&body_writes);
+            }
             if let Some(c) = cond {
                 propagate_copies_expr(c, &mut tr.copies);
             }
@@ -879,8 +940,24 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             gvn_stmt(body, &mut sub, fenv_access, scope);
             tr.kill_all();
         },
-        _ => {},
+        // 没有专门建模的语句形态（switch / goto / 标签 / asm goto / C++ invoke …）
+        // 既可能改写任何名字，也可能改变控制流。以前这里是 `{}`（表原样留着），
+        // 于是 switch 之前的「可用表达式/拷贝」被搬到 switch 之后继续用 —— 和
+        // 上面那个死循环同一族静默错值。这里一律整表作废：只是少做一些 CSE，
+        // 不会改变语义。
+        _ => tr.kill_all(),
     }
+}
+
+/// 一条语句里被改写的**根对象名**集合（`""` = 名字表达不出来的写）。
+///
+/// 给循环头的作废判据用：`While`/`For` 的条件是每轮重求值的，体里写过的名字
+/// 在第二轮上已经不等于循环开始时的那个值。
+fn stmt_written_names(s: &Stmt) -> HashSet<String> {
+    let mut w = HashSet::new();
+    let mut decl_counts = HashMap::new();
+    collect_assignments_stmt(s, &mut w, &mut decl_counts);
+    w
 }
 
 /// 合并「仅拷贝另一局部变量」且后来没被改过的冗余 decl（虚拟寄存器 coalesce）。

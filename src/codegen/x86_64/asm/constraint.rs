@@ -205,12 +205,31 @@ impl Codegen {
         dst: u8,
         allow_static_rip: bool,
     ) -> Option<String> {
+        // 命名地址空间（`CONFIG_CC_HAS_NAMED_AS`）下，percpu 模板里**没有** `%%gs:`，
+        // 段前缀只剩操作数类型上的 `__seg_gs`/`__seg_fs`。丢掉它就是静默访错内存；
+        // 补前缀必须和普通 load/store 走同一入口（`lvalue_seg_prefix`），否则
+        // `p[i]`/`q->a`/cast 这些「基址带段」的形状会各漏一层。
+        //
+        // 前缀一旦存在就**不能**走静态 `sym(%rip)` 形态：`SegMem` 只能表示
+        // `disp(%reg)`，放不下符号位移；`%gs:sym(%rip)` 会被 mini-asm 解析成
+        // 段+零位移，正是 §5.84 里 `xadd` 报 `unsupported xadd operand pattern` 的来源。
+        // 改为把地址 lea 进暂存寄存器，发 `%gs:(%reg)`，语义等价。
+        let seg = self
+            .lvalue_seg_prefix(expr)
+            // 表达式本身要是还留着指针形态（`"m"` 操作数也可能是 `*p` 的地址值），
+            // 再看一眼它的 pointee 段标注。
+            .or_else(|| Self::ptr_seg_prefix(&expr.ty()))
+            .map(|b| if b == 0x65 { "%gs:" } else { "%fs:" });
         if let Expr::Ident { name, .. } = expr {
             // 局部优先: 与全局同名的参数/局部变量必须走栈槽而非 rip
             if self.is_global_not_local(&name.name) {
                 // static local 的符号键是函数限定唯一名 (.LslN.func.x),
                 // 必须经 resolve_global_key 解析后才能命中 sym_index
                 let key = self.resolve_global_key(&name.name).to_string();
+                if let Some(seg) = seg {
+                    self.emit_global_addr(dst, &name.name);
+                    return Some(format!("{seg}(%{})", Self::gp_reg_name(dst)?));
+                }
                 return Some(format!("{key}(%rip)"));
             }
             let off = self.var_offset(&name.name);
@@ -219,7 +238,7 @@ impl Codegen {
         // 全局对象的常量字段链：直接发 `sym+off(%rip)`，与 GCC 同形。
         // 寄存器形式（`(%rbx)`）语义等价，但 `call *(%rbx)` 会让内核 alternatives
         // 的 ALT_FLAG_DIRECT_CALL 站点对不上字节形状（§5.32）。
-        if allow_static_rip {
+        if allow_static_rip && seg.is_none() {
             if let Some((sym, off)) = self.asm_static_sym_addr(expr) {
                 return Some(if off != 0 {
                     format!("{sym}{off:+}(%rip)")
@@ -237,7 +256,7 @@ impl Codegen {
         // `lower_lvalue_addr`）：先看**地址**是否静态可求值（`&全局对象`、其常量
         // 字段链、数组名/函数名衰减）。能定就直接发 `sym+off(%rip)`，与 GCC 同形；
         // 定不了再退回「地址进 scratch 寄存器」的旧路径（语义等价，只是字节形状不同）。
-        if allow_static_rip {
+        if allow_static_rip && seg.is_none() {
             if let Expr::Deref { e, .. } = expr {
                 if let Some((sym, off)) = self.asm_static_ptr_value(e) {
                     return Some(if off != 0 {
@@ -251,7 +270,7 @@ impl Codegen {
         // 指针解引用/转型: 解引用地址就是指针值本身, 走右值求值.
         if let Expr::Deref { e, .. } | Expr::Cast { e, .. } = expr {
             self.gen_expr(e, dst);
-            return Some(format!("(%{reg})"));
+            return Some(format!("{}(%{reg})", seg.unwrap_or("")));
         }
         // 成员/下标: 必须走 lvalue 取址路径. `gen_expr` 的约定是**取值**,
         // 旧实现把字段值当成 `(%reg)` 里的地址去解引用: 内核
@@ -262,7 +281,7 @@ impl Codegen {
             if !self.gen_lvalue_addr(expr, dst) {
                 return None;
             }
-            return Some(format!("(%{reg})"));
+            return Some(format!("{}(%{reg})", seg.unwrap_or("")));
         }
         None
     }
@@ -611,34 +630,59 @@ impl Codegen {
         }
         // 前置过滤：允许「纯数 + 运算符」，不允许符号引用。
         // 字母只能属于一个数字字面量：`0x`/`0X` 后的十六进制数字、`0b`/`0B` 后的二进制
-        // 数字。旧实现只放行「紧跟在 0 后面的 x/X/b/B」，于是 `0xfa1e0ff3` 里的 `f`/`a`/`e`
-        // 被当成符号引用 ⇒ 整条表达式折不出来（内核 `asm/ibt.h` 的
-        // `mov $~0xfa1e0ff3, %[endbr]` 就是这一形状，当时整条 mov 被当成不可编码）。
+        // 数字，以及 C 的整型后缀（`U`/`L`/`UL`/`ULL`…）。旧实现只放行「紧跟在 0 后面的
+        // x/X/b/B」，于是 `0xfa1e0ff3` 里的 `f`/`a`/`e` 被当成符号引用 ⇒ 整条表达式折不出来
+        // （内核 `asm/ibt.h` 的 `mov $~0xfa1e0ff3, %[endbr]` 就是这一形状，当时整条 mov
+        // 被当成不可编码）。
+        //
+        // 后缀这一条来自 `__stringify(_Q_LOCKED_VAL)`：`_Q_LOCKED_VAL` 是
+        // `(1U << _Q_LOCKED_OFFSET)`，被 stringify 后内联汇编里就是字面文本
+        // `mov $(1U << 0),%eax`（`arch/x86/include/asm/qspinlock_paravirt.h` 的
+        // `PV_UNLOCK_ASM`）。不收 `U` 就整串落到「符号」分支，产物里出现名为
+        // `(1U << 0)` 的未定义符号。
         // 带标识符的式子（`foo+1`）仍必须拒，否则错值会静默进产物。
         {
             let bytes = s.as_bytes();
             let mut i = 0usize;
             while i < bytes.len() {
                 let c = bytes[i];
-                if c.is_ascii_digit() || c.is_ascii_whitespace() || b"()-+*/%&|^~!<>".contains(&c) {
-                    i += 1;
+                if c.is_ascii_digit() {
+                    // 整个整数字面量（含 0x/0b 前缀与 C 后缀）一次跳过
+                    let mut j = i;
+                    if c == b'0' && j + 1 < bytes.len() && matches!(bytes[j + 1], b'x' | b'X') {
+                        let radix = 16u32;
+                        j += 2;
+                        let start = j;
+                        while j < bytes.len() && (bytes[j] as char).to_digit(radix).is_some() {
+                            j += 1;
+                        }
+                        if j == start {
+                            return None;
+                        }
+                    } else if c == b'0'
+                        && j + 1 < bytes.len()
+                        && matches!(bytes[j + 1], b'b' | b'B')
+                    {
+                        let radix = 2u32;
+                        j += 2;
+                        let start = j;
+                        while j < bytes.len() && (bytes[j] as char).to_digit(radix).is_some() {
+                            j += 1;
+                        }
+                        if j == start {
+                            return None;
+                        }
+                    } else {
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                    }
+                    let after = Self::skip_int_suffix(bytes, j);
+                    i = after;
                     continue;
                 }
-                // `0x` / `0X` / `0b` / `0B`：把整个字面量跳过去
-                if (c == b'x' || c == b'X' || c == b'b' || c == b'B')
-                    && i > 0
-                    && bytes[i - 1] == b'0'
-                {
-                    let radix = if c == b'b' || c == b'B' { 2u32 } else { 16u32 };
-                    let mut j = i + 1;
-                    while j < bytes.len() && (bytes[j] as char).to_digit(radix).is_some() {
-                        j += 1;
-                    }
-                    if j == i + 1 {
-                        // `0x` 后面一个有效数字都没有 ⇒ 不是数字字面量
-                        return None;
-                    }
-                    i = j;
+                if c.is_ascii_whitespace() || b"()-+*/%&|^~!<>".contains(&c) {
+                    i += 1;
                     continue;
                 }
                 return None;
@@ -658,6 +702,29 @@ impl Codegen {
     /// 「__ex_table size not a multiple of 12」。
     fn parse_arith_expr(b: &[u8], pos: &mut usize) -> Option<i64> {
         Self::parse_bitor(b, pos)
+    }
+
+    /// 跳过整数字面量末尾的 C 整型后缀（`U`/`L`/`UL`/`LU`/`ULL`…）。
+    ///
+    /// 只接受「至多一个 `U`、至多两个 `L`」；再多就停在原地，剩下的字符由
+    /// [`Self::eval_pure_numeric_arith`] 的前置过滤按非法字符拒掉（不会静默折错值）。
+    fn skip_int_suffix(b: &[u8], mut pos: usize) -> usize {
+        let mut seen_u = false;
+        let mut l_count = 0u8;
+        while pos < b.len() {
+            match b[pos] {
+                b'u' | b'U' if !seen_u => {
+                    seen_u = true;
+                    pos += 1;
+                },
+                b'l' | b'L' if l_count < 2 => {
+                    l_count += 1;
+                    pos += 1;
+                },
+                _ => break,
+            }
+        }
+        pos
     }
 
     fn parse_bitor(b: &[u8], pos: &mut usize) -> Option<i64> {
@@ -854,8 +921,11 @@ impl Codegen {
                     if start == *pos {
                         return None;
                     }
-                    return i64::from_str_radix(std::str::from_utf8(&b[start..*pos]).ok()?, 16)
-                        .ok();
+                    let v =
+                        i64::from_str_radix(std::str::from_utf8(&b[start..*pos]).ok()?, 16).ok()?;
+                    // C 整型后缀（`0x1U`/`0x1UL`…）：值不变，只把后缀吃掉
+                    *pos = Self::skip_int_suffix(b, *pos);
+                    return Some(v);
                 }
                 if c == b'0' && *pos + 1 < b.len() && matches!(b[*pos + 1], b'b' | b'B') {
                     *pos += 2;
@@ -866,16 +936,23 @@ impl Codegen {
                     if start == *pos {
                         return None;
                     }
-                    return i64::from_str_radix(std::str::from_utf8(&b[start..*pos]).ok()?, 2).ok();
+                    let v =
+                        i64::from_str_radix(std::str::from_utf8(&b[start..*pos]).ok()?, 2).ok()?;
+                    *pos = Self::skip_int_suffix(b, *pos);
+                    return Some(v);
                 }
                 let start = *pos;
                 while *pos < b.len() && b[*pos].is_ascii_digit() {
                     *pos += 1;
                 }
-                std::str::from_utf8(&b[start..*pos])
+                let v = std::str::from_utf8(&b[start..*pos])
                     .ok()?
                     .parse::<i64>()
-                    .ok()
+                    .ok()?;
+                // `1U` / `1UL` / `1ULL`：内核 `_Q_LOCKED_VAL` 经 `__stringify` 后就是
+                // `(1U << 0)` 这一形（见 [`Self::eval_pure_numeric_arith`] 的注释）。
+                *pos = Self::skip_int_suffix(b, *pos);
+                Some(v)
             },
             _ => None,
         }
@@ -893,97 +970,11 @@ impl Codegen {
         Self::parse_asm_number(s.trim().trim_end_matches(','))
     }
     fn parse_asm_mem(s: &str) -> AsmOperand {
-        // `(sym)(%rip)`：GAS 允许把符号包在括号里。内核 `__WARN_bug_entry()` 的
-        // `lea (2f)(%rip), %reg` 正是这种形状（`2:` 定义在 `__bug_table` 段）。
-        // 旧解析把首个 `(...)` 当寄存器间接，inner 变成 `sym)(%rip`，
-        // `parse_asm_reg` 失败后回落到默认 `%rbp`，符号被整个丢掉 —— 实测
-        // WARN 传给 `__WARN_trap` 的 bug_entry 指针恒为 0，report_bug_entry()
-        // 解引用空指针二次 #PF。与 operand.rs 中的同名解析器保持同一口径。
-        if let Some(stripped) = s.strip_prefix('(') {
-            if let Some(close) = stripped.find(')') {
-                let head = stripped[..close].trim();
-                let tail = stripped[close + 1..].trim();
-                let symbol_like = head
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '.' || c == '_' || c == '$');
-                if symbol_like
-                    && !head.starts_with('%')
-                    && Self::parse_asm_reg(head).is_none()
-                    && tail.starts_with('(')
-                    && tail.ends_with(')')
-                {
-                    let base = tail[1..tail.len() - 1].trim();
-                    if base == "%rip" || base == "rip" {
-                        return AsmOperand::SymDisp(head.to_string(), 0);
-                    }
-                }
-            }
-        }
-
-        // 格式: [disp](%base[,%idx[,scale]])
-        let paren_pos = s.find('(').unwrap_or(s.len());
-        let disp_str = s[..paren_pos].trim();
-        let rest = &s[paren_pos..];
-        // 检测 disp 是否为符号 (而不是立即数): symbol(%rip) / sym(%base)
-        let mut disp: i32 = 0;
-        if !disp_str.is_empty() {
-            // 与 `operand.rs::parse_asm_mem` 共用一份位移判据（含 `0*8`/`(4+1)*8` 这类四则式）：
-            // 这两份解析器逐字相同，以前各写一套就出现过「同一个字面量一边是立即数、
-            // 一边是符号」（见 `eval_pure_numeric_arith` 上方那条注释）。
-            if let Some(v) = super::operand::fold_asm_disp_number(disp_str) {
-                disp = v;
-            } else {
-                // 符号名: 转 SymDisp 携带符号名 (RIP-relative 默认)
-                return AsmOperand::SymDisp(disp_str.to_string(), 0);
-            }
-        }
-        // 提取括号内的内容
-        let inner = if rest.starts_with('(') && rest.ends_with(')') {
-            &rest[1..rest.len() - 1]
-        } else {
-            return AsmOperand::None;
-        };
-        let parts: Vec<&str> = inner.split(',').collect();
-        let base_str = parts.first().map(|s| s.trim()).unwrap_or("");
-        if base_str == "%rip" || base_str == "rip" {
-            // 检查是否有 index/scale: disp(%rip,%idx,scale)
-            let mut idx: Option<u8> = None;
-            let mut scale: u8 = 1;
-            if parts.len() > 1 {
-                let idx_str = parts[1].trim();
-                if !idx_str.is_empty() {
-                    idx = Self::parse_asm_reg(idx_str).map(|(r, _)| r);
-                }
-            }
-            if parts.len() > 2 {
-                scale = parts[2].trim().parse::<u8>().unwrap_or(1);
-            }
-            return AsmOperand::Mem {
-                disp,
-                base: ASM_BASE_RIP,
-                index: idx,
-                scale,
-            };
-        }
-        let (base, _bsz) = Self::parse_asm_reg(base_str).unwrap_or((5, 64)); // 默认 rbp
-        let mut idx: Option<u8> = None;
-        let mut scale: u8 = 1;
-        if parts.len() > 1 {
-            let idx_str = parts[1].trim();
-            if !idx_str.is_empty() {
-                idx = Self::parse_asm_reg(idx_str).map(|(r, _)| r);
-            }
-        }
-        if parts.len() > 2 {
-            scale = parts[2].trim().parse::<u8>().unwrap_or(1);
-        }
-        AsmOperand::Mem {
-            disp,
-            base,
-            index: idx,
-            scale,
-        }
+        // 只有一份实现: `operand.rs::parse_asm_mem`。这里曾经逐字复制了一份，
+        // 两份就漂移了 —— 位移切分修在 operand.rs，发射路径却走这一份，
+        // `lib/raid/xor/x86/xor-sse.c` 的 `16*(0 + 1)(%[p1])` 继续报
+        // `unsupported sse arith operand pattern`。委托后不再重复维护。
+        super::operand::parse_asm_mem(s)
     }
     pub(crate) fn parse_asm_named_label(line: &str) -> Option<&str> {
         let line = AsmLocalLabels::strip_asm_comment(line).trim();
@@ -1030,8 +1021,17 @@ impl Codegen {
                 if let Ok(v) = i64::from_str_radix(hex, 16) {
                     return AsmOperand::Imm(v);
                 }
+                // 0xFFFF_FFFF_FFFF_FFFF 这类满宽常量：按 64 位补码折回 i64。
+                if let Ok(v) = u64::from_str_radix(hex, 16) {
+                    return AsmOperand::Imm(v as i64);
+                }
             } else if let Ok(v) = rest.parse::<i64>() {
                 return AsmOperand::Imm(v);
+            } else if let Ok(v) = rest.parse::<u64>() {
+                // 超 i64 的十进制字面量：内核 `lib/crypto/x86/curve25519.h` 的
+                // 常数时间 cswap 写 `add $18446744073709551615, %0`（即 -1），
+                // GAS 按宽度截成补码；不收 u64 就退成 Sym → 整条 ALU 编不出来。
+                return AsmOperand::Imm(v as i64);
             }
             // 常量表达式形式的立即数：内核 `arch/x86/include/asm/ibt.h` 的
             // `mov $~0xfa1e0ff3, %[endbr]`（先把取反折成常量再取补）就是这一形状。
@@ -1171,7 +1171,9 @@ impl Codegen {
         s.to_string()
     }
     fn parse_asm_reg(name: &str) -> Option<(u8, u8)> {
-        let n = name.strip_prefix('%').unwrap_or(name);
+        // GAS 的寄存器名不区分大小写（内核源里出现过 `%Zmm14`），折成小写再查表。
+        let n_lower = name.strip_prefix('%').unwrap_or(name).to_ascii_lowercase();
+        let n = n_lower.as_str();
         match n {
             "rax" => Some((0, 64)),
             "eax" => Some((0, 32)),
@@ -1440,8 +1442,9 @@ impl Codegen {
         }
     }
     pub(crate) fn parse_asm_seg(name: &str) -> Option<(u8, u8)> {
-        let n = name.strip_prefix('%').unwrap_or(name);
-        match n {
+        // GAS 的段名不区分大小写
+        let n = name.strip_prefix('%').unwrap_or(name).to_ascii_lowercase();
+        match n.as_str() {
             "es" => Some((0, 0x26)),
             "cs" => Some((1, 0x2E)),
             "ss" => Some((2, 0x36)),

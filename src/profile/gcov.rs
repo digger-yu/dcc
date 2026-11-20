@@ -22,7 +22,10 @@
 //   * 读取器: read_notes() / read_data() 解析 .gcno/.gcda
 //   * 行级覆盖率报告: GcovReport 生成文本格式覆盖率
 
-use crate::ast::{BlockItem, Decl, Expr, Program, Stmt, Type};
+use crate::ast::{
+    AddrSpace, ArraySize, BlockItem, Decl, Expr, Ident, Program, QualifierFlags, Stmt, Type,
+    VarDecl,
+};
 use crate::diagnostics::Span;
 use std::collections::HashMap;
 use std::fs;
@@ -34,6 +37,12 @@ pub struct GcovConfig {
     pub emit_notes: bool,
     pub emit_data: bool,
     pub counter_bits: u32, // 32 / 64
+    /// 内核构建（`-D__KERNEL__`）：不调用外部 `__dcc_gcov_counter_inc`
+    /// 运行时（kbuild 不会编译 `<stem>.gcovrt.c`，内核也不认 dcc 的
+    /// `.gcda` 布局），改为在每个 TU 里直接自增一个 TU 私有的静态
+    /// counter 数组。链接期不再有未定义引用；覆盖率数据由内核自己的
+    /// gcov 子系统负责，dcc 的私有格式不参与。
+    pub standalone: bool,
 }
 
 impl Default for GcovConfig {
@@ -42,6 +51,7 @@ impl Default for GcovConfig {
             emit_notes: false,
             emit_data: false,
             counter_bits: 32,
+            standalone: false,
         }
     }
 }
@@ -278,6 +288,16 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
     // counter idx 全局递增: 运行时按函数顺序 (sum of blocks before) 把
     // counter 数组写入 .gcda, 与这里的全局 idx 一一对应。
     let mut idx: u32 = 0;
+    // standalone 模式要在函数体里直接引用 `__dcc_gcov_counters[idx]`，
+    // 数组声明得先知道总块数；这时还没有插入任何 counter，提前数一遍。
+    let total_counters: usize = prog
+        .decls
+        .iter()
+        .map(|d| match d {
+            Decl::Func(f) => f.body.as_ref().map(|b| b.items.len() + 1).unwrap_or(0),
+            _ => 0,
+        })
+        .sum();
     for d in &mut prog.decls {
         let f = match d {
             Decl::Func(f) => f,
@@ -319,15 +339,98 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
         };
         // 插入 counter 自增调用: entry counter 在 body 顶部, 每条语句
         // 的 counter 插在其正前方。
-        insert_counter_call(&mut f.body, 0, idx, &span);
+        if cfg.standalone {
+            insert_counter_bump(&mut f.body, 0, idx, total_counters, &span);
+        } else {
+            insert_counter_call(&mut f.body, 0, idx, &span);
+        }
         idx += 1;
         for i in 0..n_items {
-            insert_counter_call(&mut f.body, i + 1, idx, &span);
+            if cfg.standalone {
+                insert_counter_bump(&mut f.body, i + 1, idx, total_counters, &span);
+            } else {
+                insert_counter_call(&mut f.body, i + 1, idx, &span);
+            }
             idx += 1;
         }
         unit.push_function(func);
     }
+    if cfg.standalone && total_counters > 0 {
+        // 声明必须排在函数前面（C 要求先声明后使用），加在 TU 顶部。
+        prog.decls
+            .insert(0, counter_array_decl(total_counters, Span::point(source_name, 1, 1)));
+    }
     unit
+}
+
+/// 内核 standalone 模式下 TU 私有的 counter 数组名。
+const STANDALONE_COUNTERS: &str = "__dcc_gcov_counters";
+
+fn counter_array_decl(total: usize, span: Span) -> Decl {
+    Decl::Var(VarDecl {
+        ty: Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(total)),
+        name: Ident {
+            name: STANDALONE_COUNTERS.to_string(),
+            span: span.clone(),
+        },
+        init: None,
+        span: span.clone(),
+        is_extern: false,
+        is_static: true,
+        section: None,
+        alignment: None,
+        is_weak: false,
+        visibility: None,
+        is_unused: false,
+        register_name: None,
+        home: None,
+        cleanup_fn: None,
+        is_thread_local: false,
+        no_sanitize: vec![],
+        alias_name: None,
+        copy_fn: None,
+        is_retain: false,
+        is_used_attr: false,
+        quals: QualifierFlags::NONE,
+        addr_space: AddrSpace::None,
+        tls_model: None,
+        asm_label: None,
+    })
+}
+
+/// standalone: 把 `__dcc_gcov_counter_inc(idx)` 换成 `__dcc_gcov_counters[idx]++`。
+fn insert_counter_bump(body: &mut Option<crate::ast::Block>, pos: usize, idx: u32, total: usize, span: &Span) {
+    let Some(b) = body else { return };
+    let arr = Expr::Ident {
+        name: Ident {
+            name: STANDALONE_COUNTERS.to_string(),
+            span: span.clone(),
+        },
+        span: span.clone(),
+        ty: Type::Array(Box::new(Type::ULong.into()), ArraySize::Const(total)),
+    };
+    let index = Expr::Index {
+        arr: Box::new(arr),
+        idx: Box::new(Expr::Int {
+            v: idx as i128,
+            span: span.clone(),
+            ty: Type::Int,
+        }),
+        span: span.clone(),
+        ty: Type::ULong,
+    };
+    let inc = Expr::PostInc {
+        e: Box::new(index),
+        span: span.clone(),
+        ty: Type::ULong,
+    };
+    b.items.insert(
+        pos,
+        BlockItem::Stmt(Stmt::Expr {
+            e: inc,
+            span: span.clone(),
+        }),
+    );
 }
 
 /// 收集一个 BlockItem 覆盖的源行号 (语句起始行 + 嵌套语句)。
@@ -1469,6 +1572,7 @@ mod tests {
             emit_notes: true,
             emit_data: true,
             counter_bits: 64,
+            ..Default::default()
         };
         let unit = instrument_program(&mut prog, "t.c", &cfg);
         // 2 条顶层语句 + entry = 3 块
@@ -1591,6 +1695,7 @@ mod tests {
             emit_notes: true,
             emit_data: true,
             counter_bits: 64,
+            ..Default::default()
         };
         let unit = instrument_program(&mut prog, "t.c", &cfg);
         assert_eq!(unit.functions.len(), 2);

@@ -116,6 +116,24 @@ pub struct Preprocessor {
     /// 本轮 expand_macros 实际展开过的宏名 (跨嵌套调用累积),
     /// 供第二轮重扫描作为禁用集延续 paint blue 语义
     expanded_macros: RefCell<FastStrSet>,
+    /// paint-blue 占位符表。C11 6.10.3.4 要求被涂蓝的宏名 token「此后不可再被替换」，
+    /// 即使它被代换进外层宏的替换体、在另一个禁用集里重扫也不得再展开。
+    /// `disabled` 是一个按扫描层级传递的集合，外层重扫会丢掉内层的涂蓝信息：
+    /// 内核 `drivers/scsi/esp_scsi.c` 的
+    ///   `#define esp_read8(REG) esp->ops->esp_read8(esp, REG)`
+    /// 在 `ESP_FAMILY(esp_read8(ESP_UID))` 里先作为实参展开（涂蓝），代换进
+    /// ESP_FAMILY 替换体后重扫时禁用集换成了 {ESP_FAMILY}，成员名
+    /// `esp_read8` 被当成新调用、收到 2 个实参 ⇒ 误报 E0211。
+    /// 因此涂蓝时不在文本里写原名，而写 `\x03<idx>\x03` 占位符（含控制字符，
+    /// 任何标识符扫描都不会把它读成标识符；
+    /// 不能用 \x01/\x02 —— 那是 `handle_paste` 的保护标记，`substitute_params`
+    /// 结尾会把它们从全文剔掉）。最外层展开结束时再按本表还原。
+    painted_tokens: Vec<String>,
+    /// expand_macros_map 的嵌套层数。只有最外层（=1）结束时才还原 paint-blue
+    /// 占位符：tail_call / _Pragma 会在展开过程中再调一次 expand_macros_map，
+    /// 它们返回的文本还要被外层继续拼接、拼接产物再被扫描，占位符必须保留到
+    /// 最外层统一还原（用 EXPAND_DEPTH 判层不可靠：tail_call 故意把深度减 1）。
+    map_expand_nesting: RefCell<u32>,
     /// 当前字符集/编码 (C23 #pragma locale)
     /// 支持: "UTF-8" (默认), "ASCII", "ISO-8859-1", "POSIX"
     charset: String,
@@ -187,8 +205,12 @@ pub struct Preprocessor {
     target_long_align: u8,
     target_llong_align: u8,
     target_double_align: u8,
-    /// include 路径解析缓存: (include_name, is_system) -> 解析结果
-    include_cache: RefCell<HashMap<(String, bool), Option<PathBuf>>>,
+    /// include 路径解析缓存: (包含者目录, include_name, is_system) -> 解析结果。
+    ///
+    /// **包含者目录必须在键里**：引号形式按包含者所在目录优先解析，而内核里同名头
+    /// 大量重名（`wlcore/conf.h` 与 `wl12xx/conf.h`、各驱动自己的 `io.h`/`debug.h`…）。
+    /// 只按名字缓存时，第一个解析结果会被后续所有同名 include 复用（见 `find_include`）。
+    include_cache: RefCell<HashMap<(PathBuf, String, bool), Option<PathBuf>>>,
     /// 宏展开复用缓冲区, 避免嵌套展开反复分配
     expand_buf: String,
     target_long_double_align: u8,
@@ -662,6 +684,7 @@ pub fn preprocess(
     macro_depth_limit: usize,
     trigraphs: bool,
     warn_undef: bool,
+    undef_builtins: bool,
     opt_level: u8,
 ) -> PreprocessOutput {
     // 源码允许字符串/字符字面量包含任意字节 (C 执行字符集语义),
@@ -709,6 +732,8 @@ pub fn preprocess(
         counter: 0,
         pending_pragmas: RefCell::new(Vec::new()),
         expanded_macros: RefCell::new(HashSet::default()),
+        painted_tokens: Vec::new(),
+        map_expand_nesting: RefCell::new(0),
         charset: "UTF-8".to_string(),
         cur_source_line: None,
         openmp_pragmas: Vec::new(),
@@ -2048,6 +2073,15 @@ pub fn preprocess(
     pp.define_builtin("__SIGALRM", "14");
     pp.define_builtin("__SIGTERM", "15");
     // User -D definitions
+    //
+    // `-undef` 在这里生效：预定义段已经全部写完，用户 -D 还没进来。gcc 的语义是
+    // 「不预定义系统/编译器特有的宏，C 标准要求的保留」——实测 `gcc -undef -dM`
+    // 只剩 `__STDC__`/`__STDC_*` 这一族，这里就按同一判据裁。内核 dtc 的
+    // `dtc_cpp_flags` 靠它把 `__GNUC__`、`__x86_64__` 一类挡在 .dts 外面。
+    if undef_builtins {
+        pp.macros
+            .retain(|name, _| name == "__STDC__" || name.starts_with("__STDC_"));
+    }
     for (name, val) in defines {
         let v = val.as_deref().unwrap_or("1");
         pp.define_builtin(name, v);
@@ -2522,6 +2556,14 @@ impl Preprocessor {
         let mut active_source = String::new();
         // 与 active_source 中每行对应的物理行号范围 (逻辑行跨度)
         let mut active_spans: Vec<(u32, u32)> = Vec::new();
+        // 自上次真正 flush 以来累积文本的**未配对圆括号深度**。
+        // 不能靠对 active_source 现算: 指令行会把 active_source take 进
+        // BufferedDefine(稍后按历史宏表回放), 现算看到的是空串, 于是紧随其后的
+        // #define/#undef 被当成「括号已闭合」立即执行 —— 回放旧段时前一条
+        // #undef 的 new=None 又把新定义抹掉。内核 lib/raid/xor/x86/xor-sse.c 的
+        // `asm volatile(` 中间夹 `#undef BLOCK` / `#define BLOCK` 就死在这条路径上
+        // (BLOCK(0) 不展开 → E0001 expected ';', got Ident)。
+        let mut open_depth: i32 = 0;
         // 跨指令延迟展开的缓冲动作 (本文件的 include 递归各自独立)
         let mut pending: Vec<BufferedDefine> = Vec::new();
         for ll in &logical {
@@ -2545,9 +2587,10 @@ impl Preprocessor {
             };
 
             if let Some(directive) = trimmed.strip_prefix('#') {
-                let unclosed = !active_source.is_empty() && self.has_unclosed_paren(&active_source);
+                let unclosed = open_depth > 0;
                 if !active_source.is_empty() && !unclosed {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
+                    open_depth = 0;
                 }
                 let out_len_before = self.out.len();
                 // ISO C 允许指令出现在未闭合的函数调用实参中间 (GCC 测试
@@ -2557,26 +2600,41 @@ impl Preprocessor {
                 // (include/if/pragma...) 先重放已有段以维持源顺序。
                 let mut record: Option<BufferedDefine> = None;
                 if unclosed && self.is_active() {
+                    // 函数式宏调用实参里夹 #define/#undef 时**不能切段**：
+                    // 切开的段各自展开，实参被拦腰截断，宏调用只看到前半截
+                    // 实参，后半截和收尾的 ')' 原样漏到输出里。C11 6.10.3.1
+                    // 规定这种指令在扫描实参时立即执行，实参在收尾 ')' 处
+                    // 才展开，用的就是执行过指令后的宏表 —— 与「不切段、
+                    // 整段按最终宏表展开」一致。
+                    // 内核实例：nouveau 的 nvif/ioctl.h 在
+                    // struct_group_tagged(...) 实参里插 #define，切段后
+                    // 展开出空成员列表 + 多余的 ')'（E0003）。
+                    let in_macro_args =
+                        Self::ends_inside_func_macro_invocation(&active_source, &self.macros);
                     let after_hash = directive.trim_start();
                     if let Some(rest) = after_hash.strip_prefix("define") {
                         if let Some(name) = Self::directive_macro_name(rest) {
-                            record = Some(BufferedDefine {
-                                text: std::mem::take(&mut active_source),
-                                spans: std::mem::take(&mut active_spans),
-                                name,
-                                prev: None,
-                                new: None,
-                            });
+                            if !in_macro_args {
+                                record = Some(BufferedDefine {
+                                    text: std::mem::take(&mut active_source),
+                                    spans: std::mem::take(&mut active_spans),
+                                    name,
+                                    prev: None,
+                                    new: None,
+                                });
+                            }
                         }
                     } else if let Some(rest) = after_hash.strip_prefix("undef") {
                         if let Some(name) = Self::directive_macro_name(rest) {
-                            record = Some(BufferedDefine {
-                                text: std::mem::take(&mut active_source),
-                                spans: std::mem::take(&mut active_spans),
-                                name,
-                                prev: None,
-                                new: None,
-                            });
+                            if !in_macro_args {
+                                record = Some(BufferedDefine {
+                                    text: std::mem::take(&mut active_source),
+                                    spans: std::mem::take(&mut active_spans),
+                                    name,
+                                    prev: None,
+                                    new: None,
+                                });
+                            }
                         }
                     } else if !pending.is_empty() {
                         self.replay_pending(&mut pending);
@@ -2597,10 +2655,12 @@ impl Preprocessor {
                 active_source.push_str(&phase3);
                 active_source.push('\n');
                 active_spans.push((ll.phys_start, ll.phys_end));
+                open_depth += Self::paren_depth(&phase3);
                 // 检测 _Pragma 操作符: 如果当前行包含 _Pragma, 立即刷新
                 // 以确保 _Pragma 效果能影响后续行
-                if trimmed.starts_with("_Pragma") && !self.has_unclosed_paren(&active_source) {
+                if trimmed.starts_with("_Pragma") && open_depth <= 0 {
                     self.flush_active_source(&mut active_source, &mut active_spans, &mut pending);
+                    open_depth = 0;
                 }
             } else {
                 self.preserve_lines(ll.phys_start, ll.phys_end);
@@ -2820,7 +2880,10 @@ impl Preprocessor {
     /// 检查文本中是否存在未闭合的 ( (忽略字符串/字符字面量内的括号)。
     /// 用于判断宏调用是否跨越 #ifdef/#endif 边界: 如 struct_group(headers, ...)
     /// 的实参中包含 #ifdef 块时, process_file 不能在 #ifdef 处截断宏调用。
-    fn has_unclosed_paren(&self, s: &str) -> bool {
+    /// 文本里未配对 `(` 的净深度（字符串/字符字面量里的括号不计）。
+    /// 跨行判断「是否仍在括号内」必须用调用方维护的累计值（见 process_text
+    /// 的 open_depth）: 缓冲段可能已被 take 走，对残余文本现算会漏掉前文。
+    fn paren_depth(s: &str) -> i32 {
         let mut depth = 0i32;
         let mut in_string = false;
         let mut in_char = false;
@@ -2854,7 +2917,84 @@ impl Preprocessor {
                 _ => {},
             }
         }
-        depth > 0
+        depth
+    }
+
+    /// 扫描文本末尾时点还处于未闭合状态的 '(' 中，是否有位于函数式宏名之后的。
+    /// 用于判断 #define/#undef 是否落在宏调用实参内部（此时不能切段，见主循环注释）。
+    fn ends_inside_func_macro_invocation(
+        text: &str,
+        macros: &FastStrMap<MacroDef>,
+    ) -> bool {
+        let b = text.as_bytes();
+        // 每个未闭合 '(' 前面紧邻的标识符（不是标识符则为 None）
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let mut last_ident: Option<String> = None;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            match c {
+                b'"' | b'\'' => {
+                    let quote = c;
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == quote {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    last_ident = None;
+                },
+                b'(' => {
+                    stack.push(last_ident.take());
+                    i += 1;
+                },
+                b')' => {
+                    stack.pop();
+                    last_ident = None;
+                    i += 1;
+                },
+                b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    last_ident = None;
+                },
+                c if c.is_ascii_alphabetic() || c == b'_' => {
+                    let s = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    last_ident = Some(text[s..i].to_string());
+                },
+                c if c.is_ascii_digit() => {
+                    while i < b.len()
+                        && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    last_ident = None;
+                },
+                c if c.is_ascii_whitespace() => {
+                    // 标识符与 '(' 之间允许空白
+                    i += 1;
+                },
+                _ => {
+                    last_ident = None;
+                    i += 1;
+                },
+            }
+        }
+        stack.iter().flatten().any(|name| {
+            macros
+                .get(name)
+                .map(|d| d.params.is_some())
+                .unwrap_or(false)
+        })
     }
 
     /// 获取当前字符集设置 (C23 #pragma locale)
@@ -3936,6 +4076,12 @@ impl Preprocessor {
         self.include_count += 1;
         let canonical = full_path.canonicalize().unwrap_or(full_path.clone());
         let key = canonical.to_string_lossy().to_string();
+        // 排障：include 名字 -> 真实路径的解析结果。内核里同名头文件（`conf.h`/`io.h`/
+        // `debug.h` …）在不同目录下大量重名，一旦解析错位，症状只是“某个头文件的内容
+        // 静默消失”，靠输出 diff 反推极贵。
+        if std::env::var_os("DCC_INCLUDE_TRACE").is_some() {
+            eprintln!("[inc] lvl={} written={} -> {}", self.include_level, path, key);
+        }
         if self.pragma_once.contains(&key) {
             return;
         }
@@ -4343,7 +4489,18 @@ impl Preprocessor {
 
     fn find_include(&self, name: &str, is_system: bool) -> Option<PathBuf> {
         let name = name.trim();
-        let key = (name.to_string(), is_system);
+        // 键必须含 `base_dir`：引号包含按**包含者所在目录**解析（`find_include_uncached`
+        // 第 1 步就是 `base_dir.join(name)`），而 base_dir 随下降进头文件而变。漏掉
+        // base_dir 时，第一个解析结果会被后续所有同名 include 复用 ——
+        // 实测 `wl12xx/main.c`：`wlcore/wlcore_i.h` 先 `#include "conf.h"`（解析成
+        // `wlcore/conf.h`，种下键 `("conf.h", false)`），随后 `wl12xx/wl12xx.h` 与
+        // main.c 自己的 `#include "conf.h"` 全部命中该键 ⇒ 拿到 **wlcore** 的 conf.h，
+        // 其守卫 `__CONF_H__` 早已定义 ⇒ 整文件跳过。于是 `wl12xx/conf.h` 里的
+        // `enum wl12xx_sg_params` / `struct wl12xx_conf_rf` 全不见了，`wl12xx_conf` 的
+        // `[WL12XX_CONF_SG_…]` designator 退化成 `Expr::Ident`，报
+        // `error[E1006]: global initializer … not a supported constant expression`。
+        // 冷缓存必现、热缓存不现：命中缓存时不下降进嵌套头，种子顺序变了。
+        let key = (self.base_dir.clone(), name.to_string(), is_system);
         if let Some(cached) = self.include_cache.borrow().get(&key) {
             return cached.clone();
         }
@@ -5015,32 +5172,58 @@ impl Preprocessor {
         }
         self.expanded_macros.borrow_mut().clear();
         let disabled = HashSet::new();
+        // 只有最外层展开才还原 paint-blue 占位符（见 map_expand_nesting 注释）。
+        let nesting = {
+            let mut d = self.map_expand_nesting.borrow_mut();
+            *d += 1;
+            *d
+        };
         let mut result = self.expand_with_disabled(line, &disabled, map);
-        // 第二轮重扫描: 处理跨边界宏调用 (如 cleanup.h 的
-        // DEFINE_LOCK_GUARD_1_COND 模式). 禁用集 = 第一轮实际展开过的
-        // 宏名, 延续 paint blue 语义, 防止自引用宏被重复展开.
-        let expanded = std::mem::take(&mut *self.expanded_macros.borrow_mut());
+        let mut expanded = std::mem::take(&mut *self.expanded_macros.borrow_mut());
+        // 迭代重扫描到不动点: 一轮展开可能留下跨边界宏调用 —— 函数式宏的
+        // 替换体以宏名结尾、实参表在替换体之外 (cleanup.h 的
+        // DEFINE_LOCK_GUARD_1_COND: CONCATENATE(F_, COUNT_ARGS(X))(X)),
+        // 要重扫才能把「宏名 + 后面的 (…)」接成新调用; 而重扫展开出的
+        // 新替换体又可能再留下跨边界调用, 两轮不够。nouveau 的 PUSH_MTHD
+        // 链 PUSH→PUSH_→PUSH_NV_4→PUSH_4D 实测残留 `PUSH_4D(,MTHD, …)`
+        // (E0006 expected expression, got Comma)。
+        // 迭代到文本不再变化为止 (上限 8 轮防病态输入); 一轮没展开任何
+        // 宏时后续轮不可能再变化, 提前收手避免无谓的全行重扫。
         if result != line {
-            // 第二轮禁用集只保留"展开结果仍含自身标识符"的自引用宏
-            // (如 glibc `#define sa_handler __sigaction_handler.sa_handler`)。
-            // 纯转发宏 (如内核 `#define asm_inline asm __inline`、
-            // `#define __always_inline inline __attribute__((__always_inline__))`)
-            // 的展开结果不含自身 token, 重新展开是安全的; 若把它们整体禁掉,
-            // 链式宏调用在第二轮的重扫描 (如 GEN_BINARY_RMWcc_5(..) 展开出的
-            // __GEN_RMWcc body 里的 asm_inline) 会被 paint blue 误伤而残留,
-            // 导致预处理输出含未展开宏名而编译失败。
-            let mut self_ref = HashSet::new();
-            for name in &expanded {
-                if let Some(def) = self.macros.get(name) {
-                    if Self::body_contains_ident(&def.body, name) {
-                        self_ref.insert(name.clone());
+            for _ in 0..8 {
+                // 每轮禁用集重算, 只保留"展开结果仍含自身标识符"的自引用宏
+                // (如 glibc `#define sa_handler __sigaction_handler.sa_handler`)。
+                // 纯转发宏 (如内核 `#define asm_inline asm __inline`、
+                // `#define __always_inline inline __attribute__((__always_inline__))`)
+                // 的展开结果不含自身 token, 重新展开是安全的; 若把它们整体禁掉,
+                // 链式宏调用在重扫描 (如 GEN_BINARY_RMWcc_5(..) 展开出的
+                // __GEN_RMWcc body 里的 asm_inline) 会被 paint blue 误伤而残留,
+                // 导致预处理输出含未展开宏名而编译失败。
+                let mut self_ref = HashSet::new();
+                for name in &expanded {
+                    if let Some(def) = self.macros.get(name) {
+                        if Self::body_contains_ident(&def.body, name) {
+                            self_ref.insert(name.clone());
+                        }
                     }
                 }
+                self.expanded_macros.borrow_mut().clear();
+                let next = self.expand_with_disabled(&result, &self_ref, map);
+                let newly = std::mem::take(&mut *self.expanded_macros.borrow_mut());
+                let changed = next != result;
+                let expanded_something = !newly.is_empty();
+                result = next;
+                expanded.extend(newly);
+                if !changed || !expanded_something {
+                    break;
+                }
             }
-            let result2 = self.expand_with_disabled(&result, &self_ref, map);
-            result = result2;
         }
-        // 丢弃第二轮的新记录, 只把第一轮展开的宏合并回外层记录
+        if nesting == 1 && !self.painted_tokens.is_empty() {
+            result = Self::restore_painted_tokens(result, &mut self.painted_tokens);
+        }
+        *self.map_expand_nesting.borrow_mut() -= 1;
+        // 丢弃重扫描循环外的残留记录, 把所有轮次展开过的宏合并回外层记录
         self.expanded_macros.borrow_mut().clear();
         let saved_len = saved.len();
         let mut merged = saved;
@@ -5056,6 +5239,20 @@ impl Preprocessor {
             );
         }
         result
+    }
+
+    /// 把 paint-blue 占位符 `\x03<idx>\x03` 换回原标识符（最外层展开结束时调用）。
+    /// 占位符以控制字符包裹、内容只有数字，任何一轮重扫都不会把它读成标识符；
+    /// 还原后文本不再被扫描，因此不会重新触发宏展开。
+    fn restore_painted_tokens(mut text: String, painted: &mut Vec<String>) -> String {
+        for (idx, name) in painted.iter().enumerate() {
+            let ph = format!("\u{3}{}\u{3}", idx);
+            if text.contains(&ph) {
+                text = text.replace(&ph, name);
+            }
+        }
+        painted.clear();
+        text
     }
 
     /// body 中是否出现 name 作为完整标识符 (前后都不是标识符字符)。
@@ -5132,6 +5329,81 @@ impl Preprocessor {
         let result = self.expand_with_disabled_inner(text, disabled, map);
         EXPAND_DEPTH.with(|d| d.set(depth));
         result
+    }
+
+    /// 宏替换列表与剩余输入之间的**边界重扫**（C11 6.10.3.4）。
+    ///
+    /// 函数式宏的替换列表末尾可能是另一个函数式宏名，而它的实参表还在
+    /// **输入流**里。nouveau 的
+    ///   `#define DRF_TD(A...) DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)(X, ##A)`
+    /// 展开出 `DRF_TD_N` 后，输入流剩下 `(X, ##A)`（`##A` 已换成原始
+    /// token）。标准要求把两者接成一次**新的宏调用**再扫——实参在收集
+    /// 阶段不预展开。旧实现把剩余输入逐个 token 接着展开，于是
+    /// `NV_DISP_CORE_NOTIFIER_1` 先被替换成 `0x00000000`，再与
+    /// `_COMPLETION_0` 粘成 `0x00000000_COMPLETION_0`（E0006），
+    /// 连带 dispnv50（core507d/base507c/ovly827e）与 tegra 全组失败。
+    ///
+    /// 触发条件：out 末尾（跳过尾部空白）是函数式宏名，且输入流从 *i 起
+    /// 跳过空白后是 `(`；该宏不在禁用集里才吸收。返回吸收的参数表里
+    /// 包含的换行数，让调用方维护 `__LINE__` 的行号计数。
+    fn absorb_trailing_macro_call(
+        &mut self,
+        out: &mut String,
+        bytes: &[u8],
+        i: &mut usize,
+        disabled: &HashSet<String>,
+        nl: u32,
+    ) -> u32 {
+        let mut end = out.len();
+        while end > 0 && out.as_bytes()[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 {
+            let c = out.as_bytes()[start - 1];
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start == end {
+            return 0;
+        }
+        let name = &out[start..end];
+        let is_fn_macro = self
+            .macros
+            .get(name)
+            .map(|d| d.params.is_some())
+            .unwrap_or(false);
+        if !is_fn_macro || disabled.contains(name) {
+            return 0;
+        }
+        let len = bytes.len();
+        let mut j = *i;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= len || bytes[j] != b'(' {
+            return 0;
+        }
+        let name = name.to_string();
+        let paren = j;
+        j += 1;
+        // 只为把 j 推进到匹配的 ')' 之后；参数原文直接取自 bytes[paren..j]，
+        // 保留空白/注释去掉后的原始 token 形状（字符化与 ## 需要原拼写）。
+        let _ = self.parse_macro_args(bytes, &mut j);
+        let mut call_text = String::with_capacity(name.len() + (j - paren));
+        call_text.push_str(&name);
+        call_text.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[paren..j]) });
+        // 用外层 disabled 展开：自引用（替换体末尾又是本宏）交给
+        // expand_with_disabled 内部的 new_disabled 涂蓝，只展开一次。
+        let expanded = self.expand_with_disabled(&call_text, disabled, LineMap::Scalar(nl));
+        out.truncate(start);
+        out.push_str(&expanded);
+        let consumed_nl = bytes[*i..j].iter().filter(|&&b| b == b'\n').count() as u32;
+        *i = j;
+        consumed_nl
     }
 
     fn expand_with_disabled_inner(
@@ -5549,7 +5821,13 @@ impl Preprocessor {
                         let d = EXPAND_DEPTH.with(|c| c.get());
                         eprintln!("[pp-debug] PAINT_BLUE asm_inline depth={} file={} dis={:?} text_hdr={:?}", d, self.file, disabled, &text[..text.len().min(60)]);
                     }
-                    out.push_str(ident);
+                    // 写占位符而不是原名：涂蓝是 token 级的，跨外层重扫也必须
+                    // 生效（见 painted_tokens 字段注释）。
+                    let idx = self.painted_tokens.len();
+                    self.painted_tokens.push(ident.to_string());
+                    out.push('\u{3}');
+                    out.push_str(&idx.to_string());
+                    out.push('\u{3}');
                     continue;
                 }
 
@@ -5789,12 +6067,39 @@ impl Preprocessor {
                                 out.push_str(ident);
                             }
                             i = j;
+                            // 替换列表末尾的宏名 + 输入流中的实参表要按一次
+                            // 新调用重扫（见 absorb_trailing_macro_call）。
+                            let absorbed = self.absorb_trailing_macro_call(
+                                &mut out,
+                                bytes,
+                                &mut i,
+                                disabled,
+                                map.line(nl),
+                            );
+                            nl += absorbed;
                         } else {
                             out.push_str(ident);
                         }
                     } else {
                         self.expanded_macros.borrow_mut().insert(ident.to_string());
                         self.macro_expand_count += 1;
+                        // 对象式宏的替换体也要执行 `##`（C11 6.10.3.3 对两类宏都适用；
+                        // `##` 的操作数**不做**宏展开）。内核实例
+                        // （drivers/usb/gadget/function/f_uac1.c）：
+                        //   #define uac_format_type_i_discrete_descriptor \
+                        //       uac_format_type_i_discrete_descriptor_##UAC_MAX_RATES
+                        // 旧实现把 `##` 原样留在替换体里（E0004 expected identifier,
+                        // got Hash）。handle_paste 给拼接结果加 \x01..\x02 保护标记，
+                        // 这里没有后续参数替换，直接清掉。
+                        let pasted_body;
+                        let body: &str = if def.body.contains("##") {
+                            pasted_body = self
+                                .handle_paste(&def.body, &[], &[], false)
+                                .replace(['\x01', '\x02'], "");
+                            &pasted_body
+                        } else {
+                            &def.body
+                        };
                         // object-like 别名后接 (args) 时须与替换体一起重扫描，
                         // 例如 #define DIV_ROUND_UP __KERNEL_DIV_ROUND_UP
                         // 但是只有当替换体本身是函数式宏名时才需要 tail_call
@@ -5808,14 +6113,12 @@ impl Preprocessor {
                         // 第二个 static bool 会保留为 bool, 报 unknown type.
                         // 判定依据: def.body 为简单 identifier 标识时
                         // 才走 tail_call 优化.
-                        let body_is_simple_ident = def
-                            .body
+                        let body_is_simple_ident = body
                             .chars()
                             .next()
                             .map(|c| c.is_ascii_alphabetic() || c == '_')
                             .unwrap_or(false)
-                            && def
-                                .body
+                            && body
                                 .chars()
                                 .all(|c| c.is_ascii_alphanumeric() || c == '_');
                         let mut new_disabled = disabled.clone();
@@ -5830,14 +6133,68 @@ impl Preprocessor {
                             // 名标识符一起带进 disabled 集.
                             let mut k = j;
                             // 进入 ( 后逐字符计深度, 跳过本组 () 的全部内容.
+                            //
+                            // 必须跳过字符串/字符字面量里的括号：`#define F fprintf`
+                            // 后跟 `("a (")` 时按字节数括号永远回不到 0（串里的 `(`
+                            // 让 depth+1，行尾的 `)` 只回到 1），扫描于是越过本次调用
+                            // 把后续源码一并吞进 `call_args`，那些行里的同名宏不再展开
+                            // ⇒ 预处理输出残留裸 `F`。scripts/dtc 实测：
+                            // `#define YYFPRINTF fprintf` + `("%s %s (", …)` 吞掉
+                            // 下一行 `YYFPRINTF (yyo, ": ")`，链接期
+                            // `undefined reference to YYFPRINTF`。
+                            // 状态机与 [`Self::parse_macro_args`] 同口径；`'` 前紧邻
+                            // 标识符字符时按 C++ 数字分隔符（`1'000`）处理，不当字面量起点。
                             if k < len && bytes[k] == b'(' {
                                 let mut depth = 1i32;
+                                let mut prev = 0u8;
                                 k += 1;
                                 while k < len && depth > 0 {
-                                    if bytes[k] == b'(' {
+                                    let c = bytes[k];
+                                    // 字符字面量与数字分隔符同用一个 `'`：只有当前一个
+                                    // 有效字符不是标识符字符/`.` 时才是字面量起点。
+                                    // 例外：`L`/`u`/`U` 前缀之后紧跟的 `'` 一定是字符
+                                    // 字面量（`u'Ä'`）。前缀本身是标识符字符，必须单独
+                                    // 认出来，否则多字节字符的**收尾**引号（前一个字节是
+                                    // UTF-8 续字节，非标识符字符）会被当成新起点，一路吞
+                                    // 到下一个引号，把后面的宏调用一起并进 call_args 并
+                                    // 涂蓝（`drivers/platform/wmi/tests/string_kunit.c`
+                                    // 的 `cpu_to_le16(u'Ä'), cpu_to_le16(u'E')` 就因此把
+                                    // 第二个调用留在输出里 → E1006）。
+                                    let wide_prefix = (prev == b'u' || prev == b'U' || prev == b'L')
+                                        && !(k >= 2
+                                            && (bytes[k - 2].is_ascii_alphanumeric()
+                                                || bytes[k - 2] == b'_'
+                                                || bytes[k - 2] == b'.'));
+                                    let is_quote = c == b'"'
+                                        || (c == b'\''
+                                            && (wide_prefix
+                                                || !(prev.is_ascii_alphanumeric()
+                                                    || prev == b'_'
+                                                    || prev == b'.')));
+                                    if is_quote {
+                                        let quote = c;
+                                        k += 1;
+                                        while k < len {
+                                            let d = bytes[k];
+                                            if d == b'\\' {
+                                                k = (k + 2).min(len);
+                                                continue;
+                                            }
+                                            k += 1;
+                                            if d == quote {
+                                                break;
+                                            }
+                                        }
+                                        prev = quote;
+                                        continue;
+                                    }
+                                    if c == b'(' {
                                         depth += 1;
-                                    } else if bytes[k] == b')' {
+                                    } else if c == b')' {
                                         depth -= 1;
+                                    }
+                                    if !c.is_ascii_whitespace() {
+                                        prev = c;
                                     }
                                     k += 1;
                                 }
@@ -5849,9 +6206,29 @@ impl Preprocessor {
                             {
                                 eprintln!("[pp-debug] TAILCALL_AFTER ident={} depth={} disabled={:?} after_hdr={:?}", ident, EXPAND_DEPTH.with(|c| c.get()), disabled, &after_call[..after_call.len().min(70)]);
                             }
+                            // 对象式别名 A 的替换体若是另一个宏名 B，A(B 前面
+                            // 的禁令) 只应作用于 A 的替换体本身：`A(...)` 括号里
+                            // 的实参是**输入流**的一部分，其中的 A 仍可展开
+                            // （C11 6.10.3.4 的重扫只对替换体涂蓝）。
+                            // 旧实现把 {body}{call_args} 整段放进 new_disabled
+                            // （含 A）重扫，于是
+                            //   #define __hash_32 __hash_32_generic
+                            //   __hash_32(y ^ __hash_32(x))
+                            // 的内层调用被涂蓝 ⇒ 输出残留裸 `__hash_32`
+                            // ⇒ `fs/netfs/fscache_main.o` 链接期未定义引用；
+                            // 同形的 `#define CC KVM_NESTED_VMENTER_...` 嵌套
+                            // `CC(… CC(…) …)` 则把内层留成函数调用 `CC`
+                            // （`arch/x86/kvm/vmx/nested.o`）。
+                            // 只有 `#define F F` 这种替换体等于自身的情况必须
+                            // 继续带 A 的禁令，否则会自递归。
+                            let combine_disabled = if body == ident {
+                                &new_disabled
+                            } else {
+                                disabled
+                            };
                             let head = self.expand_with_disabled(
-                                &format!("{}{}", def.body, call_args),
-                                &new_disabled,
+                                &format!("{}{}", body, call_args),
+                                combine_disabled,
                                 LineMap::Scalar(map.line(nl)),
                             );
                             // 后续文本不带 disabled 集, 正常展开; 行号从当前
@@ -5877,7 +6254,7 @@ impl Preprocessor {
                             format!("{}{}", head, tail)
                         } else {
                             self.expand_with_disabled(
-                                &def.body,
+                                body,
                                 &new_disabled,
                                 LineMap::Scalar(map.line(nl)),
                             )
@@ -6001,8 +6378,18 @@ impl Preprocessor {
     }
 
     fn parse_macro_args(&self, bytes: &[u8], pos: &mut usize) -> Vec<String> {
+        // 实参按**字节**累积, 收尾时才做 UTF-8 解码。以前这里 `bytes[pos] as char`
+        // 逐字节升格成 char 再拼进 String, 非 ASCII 字节会被重新编码成两个字节:
+        // `cpu_to_le16(u'Ä')` 的实参 `u'Ä'`(5 字节) 变成 `u'Ã„'`(7 字节), 宏展开
+        // 后 token 的 span.len 也跟着变成 7, 后续实参的解析据此越界, 整串
+        // `cpu_to_le16(...)` 退化成未展开的 Call, 最终报
+        // `error[E1006] global initializer ... not a supported constant expression`
+        // (drivers/platform/wmi/tests/string_kunit.c)。
+        fn arg_text(cur: &[u8]) -> String {
+            String::from_utf8_lossy(cur).trim().to_string()
+        }
         let mut args = vec![];
-        let mut current = String::new();
+        let mut current: Vec<u8> = Vec::new();
         let mut depth = 1;
         let mut closed = false;
         let mut in_string = false;
@@ -6011,7 +6398,7 @@ impl Preprocessor {
         while *pos < bytes.len() && depth > 0 {
             let c = bytes[*pos];
             if in_string {
-                current.push(c as char);
+                current.push(c);
                 if escape {
                     escape = false;
                 } else if c == b'\\' {
@@ -6023,7 +6410,7 @@ impl Preprocessor {
                 continue;
             }
             if in_char {
-                current.push(c as char);
+                current.push(c);
                 if escape {
                     escape = false;
                 } else if c == b'\\' {
@@ -6037,39 +6424,39 @@ impl Preprocessor {
             match c {
                 b'"' => {
                     in_string = true;
-                    current.push(c as char);
+                    current.push(c);
                 },
                 b'\'' => {
                     in_char = true;
-                    current.push(c as char);
+                    current.push(c);
                 },
                 b'(' => {
                     depth += 1;
-                    current.push(c as char);
+                    current.push(c);
                 },
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
                         closed = true;
                         // FOO() → 零个实参；FOO(a,) → 最后空实参仍保留
-                        let trimmed = current.trim().to_string();
+                        let trimmed = arg_text(&current);
                         if !trimmed.is_empty() || !args.is_empty() {
                             args.push(trimmed);
                         }
                     } else {
-                        current.push(c as char);
+                        current.push(c);
                     }
                 },
                 b',' if depth == 1 => {
-                    args.push(current.trim().to_string());
-                    current = String::new();
+                    args.push(arg_text(&current));
+                    current.clear();
                 },
-                _ => current.push(c as char),
+                _ => current.push(c),
             }
             *pos += 1;
         }
-        if !closed && !current.trim().is_empty() {
-            args.push(current.trim().to_string());
+        if !closed && !current.is_empty() {
+            args.push(arg_text(&current));
         }
         args
     }
@@ -6112,16 +6499,42 @@ impl Preprocessor {
                 body = Self::handle_va_opt(&body, va_empty);
             }
         }
+        // `#` / `##` 用的是**原始**实参；若实参里带着涂蓝占位符（\x03<idx>\x03），
+        // 必须先换回原拼写再交给这两步：C11 6.10.3.4 只禁止蓝 token 本身被替换，
+        // 而 `L ## 蓝token` 拼出的**新 token** 仍可展开；字符串化也要的是原拼写。
+        // 站点: 内核 minmax.h 的 `min(x,y)` 把（已被涂蓝的）`min` 传给
+        // `__cmp(op,...)` 去 `__cmp_op_##op`，不先还原就拼成 `__cmp_op_\x030\x03`，
+        // 最外层还原后得到 `__cmp_op_min` 却已错过展开时机。
+        let raw_resolved: Vec<String> = if self.painted_tokens.is_empty() {
+            raw_args.to_vec()
+        } else {
+            raw_args.iter().map(|a| self.resolve_painted_arg(a)).collect()
+        };
         // 第一步: 处理 # (字符串化) — 按标准用**原始**实参 token（stringify_arg 自己
         // 负责去掉多余空白）；必须在 ## 之前, 否则参数名被替换后 # 找不到模式
-        let result = self.handle_stringify(&body, params, raw_args);
+        let result = self.handle_stringify(&body, params, &raw_resolved);
         // 第二步: 处理 ## (令牌拼接) — 同样用**原始**实参 token
-        let result = self.handle_paste(&result, params, raw_args, variadic);
+        let result = self.handle_paste(&result, params, &raw_resolved, variadic);
         // 第三步: 普通参数替换（单次扫描，实参视为不透明，避免 *d 被二次替换成 **d）
         let mut result = result;
         result = Self::replace_all_params(&result, params, args);
         // 清除 handle_paste 的保护标记 (\x01..\x02), 避免泄漏到输出
         result.replace(['\x01', '\x02'], "")
+    }
+
+    /// 把一段文本里的 paint-blue 占位符换回原拼写（供 `#` / `##` 使用）。
+    fn resolve_painted_arg(&self, text: &str) -> String {
+        if !text.contains('\u{3}') {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        for (idx, name) in self.painted_tokens.iter().enumerate() {
+            let ph = format!("\u{3}{}\u{3}", idx);
+            if out.contains(&ph) {
+                out = out.replace(&ph, name);
+            }
+        }
+        out
     }
 
     /// 处理 `__VA_OPT__(content)`: 若 `va_empty` 为真则整段移除,
@@ -6365,7 +6778,7 @@ impl Preprocessor {
         }
         let variadic_param = if variadic { params.last() } else { None };
         let mut result = body.to_string();
-        while let Some(pos) = result.find("##") {
+        while let Some(pos) = Self::find_paste_op(&result) {
             let before = result[..pos].trim_end();
             let after = result[pos + 2..].trim_start();
             // 取 before 最后一个 token
@@ -6424,9 +6837,41 @@ impl Preprocessor {
                         // - identifier##__VA_ARGS__: left_sub + right_sub 无空格
                         // 拼接产物用 \x01..\x02 保护, 防止后续普通参数替换把
                         // 实参内同名标识符 (如 entry->func 中的 func) 二次替换
-                        let pasted = format!("\x01{}{}\x02", left_sub, right_sub);
-                        result =
-                            format!("{}{}{}", &before[..left_start], pasted, &after[right_end..]);
+                        //
+                        // **左侧是逗号 (GNU comma elision) 时绝不能粘贴也不要套保护标记**：
+                        // `,##A` 非空时的语义就是「逗号 + A 原样展开」，而 A 的实参
+                        // 可以是**多个逗号分隔的参数**。套上 \x01..\x02 会把它们包成
+                        // 单个 token，调用点的实参切分只数得到 1 个 —— 实测
+                        // `drivers/gpu/drm/nouveau/include/nvhw/drf.h` 的
+                        // `DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)` 因此报
+                        // "DRF_TD_ requires 11 arguments, but only 3 given"，
+                        // 连带 core507d.c / base507c.c / ovly827e.c / tegra 全部 E0006。
+                        let left_is_comma = left.is_empty()
+                            && before.chars().last().map_or(false, |c| c == ',');
+                        if left_is_comma {
+                            // 逗号后原样插入 A，但仍要用保护标记围住——这段是
+                            // **实参内容**，不能参与后续 replace_all_params：
+                            // 宏体里的同名形参会把实参里的独立标识符也替换掉。
+                            // 实测 mediatek `mtk_hdmi_common.c` 的
+                            //   dev_err(hdmi->dev, "...", __func__, daifmt->fmt)
+                            // 经 `_dev_err(dev, fmt, ...)` 展开后，`daifmt->fmt`
+                            // 的 fmt 被替换成格式串 → `daifmt->"%s: ..."`
+                            // （E0004 expected identifier, got StringLit）。
+                            result = format!(
+                                "{}\x01{}\x02{}",
+                                &before[..left_start],
+                                right_sub,
+                                &after[right_end..]
+                            );
+                        } else {
+                            let pasted = format!("\x01{}{}\x02", left_sub, right_sub);
+                            result = format!(
+                                "{}{}{}",
+                                &before[..left_start],
+                                pasted,
+                                &after[right_end..]
+                            );
+                        }
                         continue;
                     }
                 }
@@ -6437,53 +6882,126 @@ impl Preprocessor {
         result
     }
 
-    /// # 字符串化: # param → "param_value"
-    fn handle_stringify(&self, body: &str, params: &[String], args: &[String]) -> String {
-        let mut result = body.to_string();
-        // 按参数名长度降序排列, 避免短参数名 (如 class) 误匹配长参数名
-        // (如 class_shift) 的前缀. 但即便如此仍需词边界检查, 因为替换后
-        // 文本会变化, 降序仅降低冲突概率而非完全消除.
-        let mut indexed_params: Vec<(usize, &String)> = params.iter().enumerate().collect();
-        indexed_params.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
-        for (i, param) in &indexed_params {
-            let i = *i;
-            if i >= args.len() {
+    /// 找第一个**不在字符串/字符字面量内**的 `##`。
+    ///
+    /// 宏体是按文本处理的（`handle_paste` 不依赖 token 化），所以格式串里的
+    /// `##`（如 `dev_dbg(dev, "## %s\n", ...)` 经 `dev_dbg` 的 `##__VA_ARGS__`
+    /// 宏）会被误当成拼接运算符，把整个字面量拆碎
+    /// （`sound/soc/codecs/tlv320aic31xx.c` 的 E0001 就是这么来的）。
+    fn find_paste_op(s: &str) -> Option<usize> {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        let mut quote: u8 = 0;
+        while i < b.len() {
+            let c = b[i];
+            if quote != 0 {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+                i += 1;
                 continue;
             }
-            // 查找 # param (注意不是 ##)
-            let pattern = format!("# {}", param);
-            let pattern2 = format!("#{}", param);
-            // 从起始位扫描, 避免 ## 后 的 #被误判为 ## 而跳过
-            // (find 返回首个匹配, 若该匹配是 ## 的第二#, 必须推进扫描指针)
-            let mut search_from;
-            for pat in &[&pattern, &pattern2] {
-                search_from = 0usize;
-                while let Some(rel) = result[search_from..].find(pat.as_str()) {
-                    let pos = search_from + rel;
-                    // 确保不是 ##: 如果前一字符也是 #, 则这是 ##, 跳过此匹配
-                    if pos > 0 && result.as_bytes()[pos - 1] == b'#' {
-                        search_from = pos + 1;
-                        continue;
-                    }
-                    // 词边界检查: 参数名后不能紧跟标识符字符 (字母/数字/_),
-                    // 否则 #class 会误匹配 #class_shift 中的前缀
-                    let end = pos + pat.len();
-                    if end < result.len() {
-                        let next_byte = result.as_bytes()[end];
-                        if next_byte.is_ascii_alphanumeric() || next_byte == b'_' {
-                            search_from = pos + 1;
-                            continue;
-                        }
-                    }
-                    let stringified = Self::stringify_arg(&args[i]);
-                    result = format!("{}{}{}", &result[..pos], stringified, &result[end..]);
-                    // 替换后 search_from 前进 (基于原 body 长度, 这里 result 变短,
-                    // 新位置以原本的 pos 作为起点继续)
-                    search_from = pos + stringified.len();
-                }
+            match c {
+                b'"' | b'\'' => {
+                    quote = c;
+                    i += 1;
+                },
+                b'#' if i + 1 < b.len() && b[i + 1] == b'#' => return Some(i),
+                _ => i += 1,
             }
         }
-        result
+        None
+    }
+
+    /// # 字符串化: # param → "param_value"
+    ///
+    /// 只在**代码位置**的 `#` 上生效。C11 6.10.3.2 规定 `#` 运算符只出现在替换
+    /// 列表的顶层 token 位置，字符串/字符字面量里的 `#` 就是普通字符。旧实现按
+    /// 纯文本搜 `# param`，连字面量里的也改：实测
+    /// `drivers/iio/adc/ti-tsc2046.c:171`（上游笔误，本意是普通字面量）
+    /// `.datasheet_name = "#name"` 被改成 `""TEMP0""`，整条 8 通道初始化列表
+    /// 在列 285 处碎成 E0001/E0003/E0004 三十余条。
+    ///
+    /// 从左到右单趟扫描：字面量整段原样拷贝（含 `\\` 转义）、`##` 原样保留、
+    /// 其余位置遇到 `#` 才尝试匹配参数名（跳过空白，要求词边界，最长匹配优先）。
+    fn handle_stringify(&self, body: &str, params: &[String], args: &[String]) -> String {
+        let bytes = body.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(body.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            // 1) 字符串/字符字面量: 整段原样拷贝, 内部一律不解释 `#`
+            if c == b'"' || c == b'\'' {
+                let quote = c;
+                out.push(c);
+                i += 1;
+                while i < bytes.len() {
+                    let d = bytes[i];
+                    out.push(d);
+                    i += 1;
+                    if d == b'\\' {
+                        if i < bytes.len() {
+                            out.push(bytes[i]);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if d == quote {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // 2) `##` 粘贴运算符: 不在这里处理
+            if c == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+                out.extend_from_slice(b"##");
+                i += 2;
+                continue;
+            }
+            // 3) 代码位置的 `#`: 跳过空白后匹配参数名
+            if c == b'#' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                let mut best: Option<(usize, usize)> = None; // (参数下标, 匹配结束位置)
+                for (idx, param) in params.iter().enumerate() {
+                    if idx >= args.len() {
+                        continue;
+                    }
+                    let pb = param.as_bytes();
+                    if j + pb.len() > bytes.len() || &bytes[j..j + pb.len()] != pb {
+                        continue;
+                    }
+                    let end = j + pb.len();
+                    // 词边界: 参数名后不能紧跟标识符字符 (`#class` 不得吞掉 `#class_shift`)
+                    if end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        continue;
+                    }
+                    // 降序长度优先, 与旧行为的“长参数名优先”一致
+                    if best.map_or(true, |(_, bend)| end > bend) {
+                        best = Some((idx, end));
+                    }
+                }
+                if let Some((idx, end)) = best {
+                    out.extend_from_slice(Self::stringify_arg(&args[idx]).as_bytes());
+                    i = end;
+                    continue;
+                }
+                out.push(b'#');
+                i += 1;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 
     /// 将参数值转为字符串字面量 (换行/连续空白折叠为单空格，符合 C11 6.10.3.2p2)
@@ -8707,8 +9225,21 @@ impl Preprocessor {
         //     输出不一致。
         let mut hash = Self::hash_content("DCC_PREPROCESSOR_CACHE_V15");
         // 编译器身份：换dcc 就必须作废（见上面 V14 的理由）
+        //
+        // 但「换 dcc 就整批作废」在迭代开发期代价极大：一个内核 TU 冷读 ~46 s、
+        // 命中 0.8 s，而改一行 codegen 也要重编 dcc —— 于是**每次**重编都要求全树
+        // 重预处理（~1 万个对象 ⇒ 十几小时纯重复劳动）。留一个显式逃生口：
+        // `DCC_INCLUDE_CACHE_NO_BINHASH=1` 时不混二进制指纹，改混
+        // `DCC_INCLUDE_CACHE_SALT`（缺省空）——身份就只剩上面的语义版本串。
+        // 代价：改了 `preproc.rs` 的**预处理语义**后必须手工 bump 那个版本串，
+        // 否则旧条目会被回放。codegen/后端改动不影响本缓存（条目里存的只是预处理
+        // 文本、宏表、依赖与 pack 状态），所以「只改后端」时这个取舍是安全的。
         let mut id_hasher = std::collections::hash_map::DefaultHasher::new();
-        crate::incremental::hash_compiler_binary(&mut id_hasher);
+        if std::env::var_os("DCC_INCLUDE_CACHE_NO_BINHASH").is_none() {
+            crate::incremental::hash_compiler_binary(&mut id_hasher);
+        } else if let Some(salt) = std::env::var_os("DCC_INCLUDE_CACHE_SALT") {
+            std::hash::Hasher::write(&mut id_hasher, salt.to_string_lossy().as_bytes());
+        }
         hash ^= std::hash::Hasher::finish(&id_hasher);
         hash = hash.wrapping_mul(0x100000001b3);
         // __INCLUDE_LEVEL__: 不同嵌套深度必须独立缓存
@@ -9224,8 +9755,17 @@ impl Preprocessor {
                 .push_str(&format!("{}\t{}\t{}\t{}\n", name, params_str, variadic_str, def.body));
         }
 
-        // 原子写入: 先写临时文件再重命名,防止并行编译时缓存文件损坏
-        let tmp_path = cache_path.with_extension("tmp");
+        // 原子写入: 先写**本进程独占**的临时文件再重命名,防止并行编译时缓存文件损坏。
+        //
+        // tmp 名必须按 pid 唯一化：`-j8` 下多个 dcc 会同时收尾**同一个**头文件的缓存条目
+        // （cache key 只看 include 路径），共用一个 `xxx.tmp` 时两边 `fs::write` 会在同一个
+        // inode 上交错写 —— rename 之后留下的是两份内容混在一起的条目。后果不是「难看」而是
+        // **语义错**：段标记（`END_DEPS`/`END_OUTPUT`）可能成对出现在错位的位置上，
+        // `load_from_cache` 解析「成功」却拿到半份宏表，于是某个头文件里的 enum 整个消失。
+        // 内核里表现为 `error[E1006]: global initializer … not a supported constant expression`
+        // （实测 `drivers/net/wireless/ti/wl12xx/main.c` 的 `wl12xx_conf`，单跑必过、`-j8` 下偶发）
+        // 以及 `Bus error (core dumped)`。
+        let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
         if fs::write(&tmp_path, &content).is_ok() {
             let _ = fs::rename(&tmp_path, cache_path);
         }
@@ -9307,6 +9847,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_file(hdr);
@@ -9342,6 +9883,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9352,6 +9894,43 @@ mod tests {
         assert!(!output.contains("Don't"));
         assert!(!output.contains("quoted text"));
         assert!(!output.contains("COMMENT_WORD"));
+    }
+
+    #[test]
+    fn object_like_alias_survives_paren_inside_string_literal() {
+        // `#define F fprintf` 后跟含 `(` 的字符串字面量：tail_call 的括号扫描
+        // 若把串里的 `(` 计入深度，扫描就永远不闭合，会把后一行源码吞进实参，
+        // 后续 `F` 不再展开。现场见 `scripts/dtc/dtc-parser.tab.c` 的
+        // `#define YYFPRINTF fprintf` —— 链接期 `undefined reference to YYFPRINTF`。
+        let out = preprocess(
+            b"#define F fprintf\nvoid g(void) {\n    F(1, \"a (\");\n    F(1, \": \");\n}\n",
+            "alias-paren-string.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            false, // undef_builtins
+            0,     // opt_level
+        );
+        assert!(out.diags.is_empty(), "{:?}", out.diags);
+        assert_eq!(
+            out.text.matches("fprintf").count(),
+            2,
+            "both alias uses must expand, got: {}",
+            out.text
+        );
     }
 
     #[test]
@@ -9380,6 +9959,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9416,6 +9996,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9447,6 +10028,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9477,6 +10059,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let diags = out.diags;
@@ -9512,6 +10095,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9541,6 +10125,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9573,6 +10158,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9606,6 +10192,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9653,6 +10240,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9684,6 +10272,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9717,6 +10306,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9752,6 +10342,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9771,6 +10362,50 @@ mod tests {
         assert_eq!(Preprocessor::stringify_arg(r"'\''"), r#""'\\''""#);
         // 字面量外面的反斜杠 (`.S` 的 GAS 参数引用) 保持单个
         assert_eq!(Preprocessor::stringify_arg(r"\reg"), r#""\reg""#);
+    }
+
+    /// 字面量里的 `#` 不是字符串化运算符。
+    ///
+    /// 回归 `handle_stringify` 的纯文本扫描：`drivers/iio/adc/ti-tsc2046.c` 的
+    /// `.datasheet_name = "#name"`（上游笔误）曾被改成 `""TEMP0""`，整条初始化
+    /// 列表碎掉。C11 6.10.3.2 里 `#` 只在代码位置生效。
+    #[test]
+    fn stringify_ignores_hash_inside_string_literal() {
+        let out = preprocess(
+            b"#define V(i, name) { .cnt = i, .nm = \"#name\" }\n\
+              #define S(name) #name\n\
+              struct s a[] = { V(1, ABC) };\n\
+              const char *p = S(XYZ);\n",
+            "stringify-literal.c",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            false, // undef_builtins
+            0,     // opt_level
+        );
+        let output = out.text;
+        assert!(out.diags.is_empty(), "{:?}", out.diags);
+        // 字面量原样保留, 参数没有被代进去
+        assert!(
+            output.contains(r##".nm = "#name""##),
+            "字面量里的 # 被当成字符串化; output: {output}"
+        );
+        assert!(!output.contains("\"\"ABC\"\""), "output: {output}");
+        // 代码位置的 `#name` 仍然字符串化
+        assert!(output.contains(r#"const char *p = "XYZ";"#), "output: {output}");
     }
 
     /// M19: __COUNTER__ 单调递增, 每次访问自增
@@ -9798,6 +10433,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9835,6 +10471,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9872,6 +10509,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9906,6 +10544,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9942,6 +10581,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -9977,6 +10617,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -10012,6 +10653,7 @@ mod tests {
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -10051,6 +10693,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -10081,6 +10724,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0, // opt_level
         );
         let output = out.text;
@@ -10114,6 +10758,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -10147,6 +10792,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_off.diags.is_empty(), "OFF must be silent: {:?}", out_off.diags);
@@ -10170,6 +10816,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_on.diags.is_empty(), "ON must be silent: {:?}", out_on.diags);
@@ -10193,6 +10840,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_def.diags.is_empty(), "DEFAULT must be silent: {:?}", out_def.diags);
@@ -10216,6 +10864,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_lower.diags.is_empty(), "lowercase on must be silent: {:?}", out_lower.diags);
@@ -10248,6 +10897,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 至少一个 W0001 警告
@@ -10291,6 +10941,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(on.diags.is_empty(), "STDC pragmas must be silent: {:?}", on.diags);
@@ -10318,6 +10969,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(default.diags.is_empty(), "STDC pragmas must be silent: {:?}", default.diags);
@@ -10369,6 +11021,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 运行 2: -D_FORTIFY_SOURCE=0
@@ -10391,6 +11044,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -10425,6 +11079,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert_eq!(out.charset, "UTF-8");
@@ -10449,6 +11104,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert_eq!(out.charset, "ASCII");
@@ -10473,6 +11129,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert_eq!(out.charset, "UTF-8");
@@ -10614,6 +11271,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_create.diags.is_empty(), "create: {:?}", out_create.diags);
@@ -10647,6 +11305,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out_with_pch.diags.is_empty(), "include: {:?}", out_with_pch.diags);
@@ -10682,6 +11341,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 两条路径都应展开 FROM_COMMON=42 / SQUARE(3)=((3)*(3))
@@ -10742,6 +11402,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(pch_path.exists());
@@ -10771,6 +11432,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 应有 warning (W0400) 但不致命
@@ -10808,6 +11470,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -10856,6 +11519,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -10903,6 +11567,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -10951,6 +11616,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -10994,6 +11660,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(!pch_path.exists(), "no PCH file should be created without -fpch-create");
@@ -11031,6 +11698,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let err = out
@@ -11126,6 +11794,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let err = out
@@ -11168,6 +11837,7 @@ n\
                 128,
                 false,
                 false, // warn_undef
+                false, // undef_builtins
                 0,     // opt_level
             );
             assert!(
@@ -11225,6 +11895,7 @@ n\
                 128,
                 false,
                 false, // warn_undef
+                false, // undef_builtins
                 0,     // opt_level
             );
             let cached = out.text.contains("(cached)");
@@ -11284,6 +11955,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out1.text.contains("(42 + 10)"), "run 1: {}", out1.text);
@@ -11318,6 +11990,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out2.text.contains("(52 + 10)"), "run 2 after B.h change: {}", out2.text);
@@ -11355,6 +12028,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11393,6 +12067,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11428,6 +12103,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11466,6 +12142,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11504,6 +12181,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -11546,6 +12224,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11583,6 +12262,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11618,6 +12298,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11652,6 +12333,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11689,6 +12371,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11728,6 +12411,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11770,6 +12454,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11811,6 +12496,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11856,6 +12542,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11891,6 +12578,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -11935,6 +12623,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -11970,6 +12659,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12004,6 +12694,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12045,6 +12736,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -12080,6 +12772,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12114,6 +12807,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12148,6 +12842,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12185,6 +12880,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -12194,6 +12890,88 @@ n\
         // 第二次 include 被 #pragma once 拦截: 头文件只处理一次 (include 注释唯一)
         assert_eq!(output.matches("/* #include \"once.h\" */").count(), 1, "output: {output}");
         assert!(output.contains("int x = 7;"), "output: {output}");
+    }
+
+    /// 同名头文件在不同目录下必须按**包含者目录**分别解析。
+    ///
+    /// 回归 `find_include` 的解析缓存键：早期键只有 `(name, is_system)`，于是
+    /// 先被解析过的目录把后续同名 include 全部带偏（内核 `wlcore/conf.h` vs
+    /// `wl12xx/conf.h` ⇒ `wl12xx_conf` 的 enum designator 全丢，报 E1006）。
+    #[test]
+    fn same_name_header_resolves_per_including_dir() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("dcc_incdir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // 目录布局：两层各自有 `conf.h`，外层头先被包含（先种下解析缓存种子）
+        fs::create_dir_all(dir.join("wlcore")).unwrap();
+        fs::create_dir_all(dir.join("wl12xx")).unwrap();
+        // 内容带 pid，保证每次跑都是冷缓存（热缓存命中不会下降进嵌套头，
+        // 种子顺序变了就测不出这个 bug）
+        let tag = format!("/* {} */\n", std::process::id());
+        fs::write(
+            dir.join("wlcore/conf.h"),
+            format!("{tag}#ifndef __CONF_H__\n#define __CONF_H__\n#define CORE_ONLY 1\n#endif\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wlcore/wlcore_i.h"),
+            format!("{tag}#ifndef __CORE_I_H__\n#define __CORE_I_H__\n#include \"conf.h\"\nint core_marker = CORE_ONLY;\n#endif\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wl12xx/conf.h"),
+            format!(
+                "{tag}#ifndef __WL12XX_CONF_H__\n#define __WL12XX_CONF_H__\n\
+                 enum wl12xx_sg_params {{ WL12XX_CONF_SG_A = 0, WL12XX_CONF_SG_B }};\n#endif\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wl12xx/wl12xx.h"),
+            format!("{tag}#ifndef __WL12XX_H__\n#define __WL12XX_H__\n#include \"conf.h\"\n#endif\n"),
+        )
+        .unwrap();
+        // 先 include wlcore 的头（种下 "conf.h" -> wlcore/conf.h），再 include wl12xx
+        let src = "#include \"wlcore/wlcore_i.h\"\n#include \"wl12xx/wl12xx.h\"\nint a = WL12XX_CONF_SG_B;\n";
+        let main = dir.join("main.c");
+        let out = preprocess(
+            src.as_bytes(),
+            main.to_str().unwrap(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            StdMode::Gnu11,
+            &[],
+            false,
+            &PchOptions::default(),
+            false,
+            false,
+            &x86_target(),
+            &[],
+            128,
+            false,
+            false, // warn_undef
+            false, // undef_builtins
+            0,     // opt_level
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let output = out.text;
+        let diags = out.diags;
+        assert!(diags.is_empty(), "{diags:?}");
+        // 两层的 conf.h 内容都必须出现，且 enum 常量可用
+        assert!(
+            output.contains("enum wl12xx_sg_params"),
+            "wl12xx/conf.h 被同名解析带偏 -> 内容缺失; output: {output}"
+        );
+        assert!(output.contains("int core_marker = 1;"), "output: {output}");
+        // `int a = WL12XX_CONF_SG_B;` 的常量替换是 parser 的事, 预处理只保证 enum 本体在
+        assert_eq!(
+            output.matches("enum wl12xx_sg_params").count(),
+            1,
+            "enum 本体重复或丢失; output: {output}"
+        );
     }
 
     /// #warning: 活动分支下发 W0200 诊断
@@ -12218,6 +12996,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -12255,6 +13034,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);
@@ -12282,6 +13062,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -12330,6 +13111,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -12374,6 +13156,7 @@ n\
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let has_w0201 = out.diags.iter().any(|d| d.code == "W0201");
@@ -12523,6 +13306,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 不应有任何 #error 触发的诊断
@@ -12568,6 +13352,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let diags = &out.diags;
@@ -12604,6 +13389,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 只有第一个 #warning 应该产生 W0200,
@@ -12661,6 +13447,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_file(hdr);
@@ -12717,6 +13504,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_file(&hdr);
@@ -12766,6 +13554,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_file(&hdr);
@@ -12804,6 +13593,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let w0200_count = out.diags.iter().filter(|d| d.code == "W0200").count();
@@ -12859,6 +13649,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_file(&inner_hdr);
@@ -12914,6 +13705,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 检查 visibility_history 记录了变化
@@ -12971,6 +13763,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -13018,6 +13811,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -13078,6 +13872,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -13137,6 +13932,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let _ = fs::remove_dir_all(&dir);
@@ -13188,6 +13984,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13235,6 +14032,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
@@ -13270,6 +14068,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
@@ -13304,6 +14103,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
@@ -13337,6 +14137,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
@@ -13372,6 +14173,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let w0200_count = out.diags.iter().filter(|d| d.code == "W0200").count();
@@ -13409,6 +14211,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let w0200_count = out.diags.iter().filter(|d| d.code == "W0200").count();
@@ -13443,6 +14246,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // 应该被升级为错误 (Severity::Error)
@@ -13481,6 +14285,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let w0200_count = out.diags.iter().filter(|d| d.code == "W0200").count();
@@ -13514,6 +14319,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
@@ -13547,6 +14353,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out.fenv_access, "fenv_access should be ON via _Pragma");
@@ -13580,6 +14387,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -13613,6 +14421,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -13645,6 +14454,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -13677,6 +14487,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(
@@ -13708,6 +14519,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);
@@ -13737,6 +14549,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);
@@ -13787,6 +14600,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13824,6 +14638,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13867,6 +14682,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13906,6 +14722,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13946,6 +14763,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -13978,6 +14796,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -14016,6 +14835,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -14048,6 +14868,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let output = out.text;
@@ -14079,6 +14900,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         // Should not produce any diagnostics
@@ -14108,6 +14930,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);

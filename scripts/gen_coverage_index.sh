@@ -39,7 +39,7 @@
 #               compile_legacy_asm_object, run_cpp_with_mode, path_decision_in,
 #               assert_bytes_present, assert_disasm_present, extract_function_body,
 #               object_symbol_size, readelf_relocations, elf64_sections,
-#               elf64_section_data, elf64_syms, elf64_func_symbols,
+#               elf64_shdrs, elf64_section_data, elf64_syms, elf64_func_symbols,
 #               elf64_undefined_symbols, elf64_dynamic_needed, elf64_read_cstr,
 #               assert_kernel_corpus_object, dcc_compile_module,
 #               parse_offload_section, compile_to_object, compile_timed,
@@ -266,6 +266,7 @@ extract_function_body compile
 object_symbol_size compile
 readelf_relocations compile
 elf64_sections compile
+elf64_shdrs compile
 elf64_section_data compile
 elf64_syms compile
 elf64_func_symbols compile

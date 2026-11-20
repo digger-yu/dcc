@@ -249,6 +249,14 @@ impl Codegen {
             new_rodata,
             rodata_base,
             pool_add,
+            // ftrace: `-mrecord-mcount` 的调用点是 worker 坐标（chunk 代码内偏移），
+            // 必须回程并在合并时按 `base` 平移，否则并行路径（`-O2` 起默认）
+            // 生成的 `__mcount_loc` 永远是空表。
+            mcount_loc_entries: std::mem::take(&mut cg.mcount_loc_entries),
+            // 内联 asm 的 `.globl` / `.type @function` 也是「函数级事实只存在于
+            // worker」那一族：不回程则 objtool 查不到 static_call 键。
+            global_asm_exports: std::mem::take(&mut cg.global_asm_exports),
+            asm_func_symbols: std::mem::take(&mut cg.asm_func_symbols),
             label_base,
             label_span,
             label_used,
@@ -265,6 +273,16 @@ impl Codegen {
             self.code.push(0x90);
         }
         let base = self.pos();
+        // ftrace: worker 里 `emit_mcount_loc_entry` 记的是 chunk 相对 pc，
+        // 按本函数最终落位基址平移后再进 `__mcount_loc`（与 `stmt_line_entries`
+        // 同一换算）。合并序 = slot 序 = 源码序，表因此保持地址升序。
+        for &pc in &chunk.mcount_loc_entries {
+            self.mcount_loc_entries.push(base + pc);
+        }
+        // 内联 asm 声明的 global 符号：合并进主 Codegen 的同一张表，ELF 建表侧
+        // 才能给未定义的键发 GLOBAL UND（见 `rel_symbols` 的同名分支）。
+        self.global_asm_exports.extend(chunk.global_asm_exports.iter().cloned());
+        self.asm_func_symbols.extend(chunk.asm_func_symbols.iter().cloned());
         // N10: `.rodata` 的按内容键重放必须提到这里 —— 它需要借用整个 chunk，
         // 而下面几个 `for x in chunk.field` 会部分移动它（`merge_chunk_rodata`
         // 只改 `self.rodata` / `self.string_pool`，与其余合并项无顺序依赖）。
@@ -817,12 +835,23 @@ impl Codegen {
     }
 
     /// 并行 worker 数量：逻辑核心数与函数数取较小值，至少 1。
+    ///
+    /// `DCC_CODEGEN_THREADS` 可再压一层上限。整树并行构建（make -jN）时外层已经
+    /// 把核心占满，每个 dcc 再各开 8 个 worker 只会叠加工作集：实测 allmodconfig
+    /// -j8 时 8 个进程 × 每进程 ~2GB 直接吃光 15GB（dmesg 里 dcc 被 OOM 杀，
+    /// 构建变成「杀了重编」的死循环）。设 `DCC_CODEGEN_THREADS=2` 把并行度交给
+    /// make，总线程数 = N×2，内存峰值可预测。
     pub(in crate::codegen::x86_64) fn parallel_worker_count(n_funcs: usize) -> usize {
         if n_funcs <= 1 {
             return 1;
         }
+        let cap = std::env::var("DCC_CODEGEN_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(usize::MAX);
         std::thread::available_parallelism()
-            .map(|p| p.get().min(n_funcs))
+            .map(|p| p.get().min(n_funcs).min(cap))
             .unwrap_or(4)
             .max(1)
     }
@@ -890,6 +919,9 @@ mod tests {
             new_rodata: vec![],
             rodata_base: 0,
             pool_add: vec![],
+            mcount_loc_entries: vec![],
+            global_asm_exports: std::collections::HashSet::new(),
+            asm_func_symbols: std::collections::HashSet::new(),
             label_base: 0,
             label_span: u32::MAX,
             label_used: 0,

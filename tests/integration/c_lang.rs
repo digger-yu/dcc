@@ -129,6 +129,93 @@ int main(void) { return classify('5'); }\n";
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// GNU case range 的 `...` 紧贴操作数时（`case 5...7:`、宏展开成 `1...3`），
+/// 数字扫描不能把 `5...` 吞成浮点 `5.`。内核 `sound/soc/codecs/max98388.c`
+/// 就是 `case MAX98388_R2004_INT_STATE1... MAX98388_R2005_INT_STATE2:` 这种写法。
+#[test]
+#[cfg(unix)]
+fn gnu_case_range_adjacent_ellipsis_compiles_and_runs() {
+    let src = r#"
+#define LO 1
+#define HI 3
+static int f(int x)
+{
+	switch (x) {
+	case LO...HI: return 1;
+	case 5...7: return 2;
+	case 0x10...0x12: return 3;
+	default: return 0;
+	}
+}
+int main(void)
+{
+	if (f(2) != 1) return 1;
+	if (f(4) != 0) return 2;
+	if (f(6) != 2) return 3;
+	if (f(0x11) != 3) return 4;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("case-range-adjacent", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "case range adjacent compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "case range adjacent run failed (rc={rc})");
+}
+
+/// `__builtin_memmove` 必须按 memmove 语义处理重叠区间（内核 FORTIFY 的
+/// `memmove()` 宏最终就落到这个 builtin）。dcc 曾把它与 memcpy 共用正向
+/// `rep movsb`：dst > src 重叠时源头部被反复写入目标，`mm/memblock.c` 的
+/// `memmove(rgn + 1, rgn, …)` 因此把同一个 region 复制成多份并触发
+/// `BUG_ON(this->base + this->size > next->base)`，卡死 PVH 启动。
+#[test]
+fn builtin_memmove_handles_overlap() {
+    let source = include_str!("../fixtures/c/memmove_overlap.c");
+    let (out, exe) = run_compile_and_run("builtin-memmove-overlap", source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "memmove-overlap compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "overlapping __builtin_memmove produced wrong bytes (rc={rc})");
+}
+
+/// 宏体里的 `##` 只应作为拼接运算符出现在**字面量之外**。`handle_paste` 是按
+/// 文本处理的（不依赖 token 化），若在字符串里搜 `##`，就会把内核
+/// `dev_dbg(dev, "## %s: ...\n", ...)` 这类格式串撕碎
+/// （`sound/soc/codecs/tlv320aic31xx.c` 的 E0001）。
+#[test]
+#[cfg(unix)]
+fn paste_operator_ignores_double_hash_inside_string_literal() {
+    let src = r###"
+#define __dynamic_dev_dbg(dev, fmt, ...) my_dbg(dev, fmt, ##__VA_ARGS__)
+#define dynamic_dev_dbg(dev, fmt, ...) \
+	__dynamic_dev_dbg(dev, fmt, ##__VA_ARGS__)
+#define dev_dbg(dev, fmt, ...) dynamic_dev_dbg(dev, fmt, ##__VA_ARGS__)
+static const char *seen;
+static int my_dbg(const char *dev, const char *fmt, ...)
+{
+	seen = fmt;
+	return 0;
+}
+int main(void)
+{
+	int v = 0x5a;
+	dev_dbg("dev", "## %s: fmt = 0x%x\n", __func__, v);
+	/* 格式串必须完整保留：以 "## " 开头、以 "\n" 结尾 */
+	if (seen[0] != '#' || seen[1] != '#' || seen[2] != ' ') return 1;
+	if (seen[3] != '%' || seen[4] != 's') return 2;
+	return 0;
+}
+"###;
+    let (out, exe) = run_compile_and_run("paste-in-string", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "paste-in-string compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "## inside string literal was treated as paste op (rc={rc})");
+}
+
 /// Switch/case range comparison correctness:
 /// Bug 1: gen_expr clobbers rcx (switch value register) when evaluating
 ///         case expressions containing shifts or other rcx-using ops.
@@ -144,6 +231,65 @@ fn switch_range_comparison_correctness() {
     let rc = run_exe(&exe);
     let _ = fs::remove_file(&exe);
     assert_eq!(rc, 0, "switch range correctness test failed (rc={rc})");
+}
+
+/// `fs/ntfs3/super.c` 的写法：case 标签落在 if 的 then 块里，`} else` 在
+/// case 体之后（GCC 允许，属于外层 switch）。真路径顺着 then 块落进 case 体；
+/// 假路径只走 else 并跳过 body；switch 直接跳到该 case 也只走 body。
+#[test]
+#[cfg(unix)]
+fn case_label_inside_if_then_block_with_else() {
+    let src = r#"
+static int f(int c, int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (c) {
+			__attribute__((__fallthrough__));
+		case 2:
+			r |= 4;
+		} else
+			r ^= 0x40;
+		break;
+	case 3:
+		r |= 8;
+		break;
+	}
+	return r;
+}
+static int g(int c, int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (c) {
+			__attribute__((__fallthrough__));
+		case 2:
+			r |= 4;
+		}
+		break;
+	}
+	return r;
+}
+int main(void)
+{
+	/* 无 else 的变体同理：假路径必须跳过落在 then 块里的 case 体。 */
+	if (f(1, 1) != 4 || f(0, 1) != 0x40 || f(1, 2) != 4 || f(0, 2) != 4)
+		return 1;
+	if (f(0, 3) != 8 || f(0, 9) != 0)
+		return 2;
+	if (g(1, 1) != 4 || g(0, 1) != 0 || g(0, 2) != 4)
+		return 3;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("case-label-in-if-then", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "case-in-if compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "case-in-if semantics failed (rc={rc})");
 }
 
 #[test]
@@ -300,6 +446,36 @@ fn generic_pointer_precise_match_compiles() {
     let (output, obj) = run_object_test("generic-pointer", source);
     let _ = fs::remove_file(obj);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// `_Generic` 的控制表达式是**文件作用域 const 数组**时，退化后的指针必须
+/// 带元素上的 const（C11 6.3.2.1p3）。dcc 把数组声明的 const 记在
+/// `VarDecl.quals`/`var_quals` 上，元素 TypeNode 本身不带；不把限定符并回
+/// 元素类型就无法匹配 `const T *`。真现场：内核 `pack_fields()`
+///（drivers/net/ethernet/intel/ice/ice_common.c）对
+/// `static const struct packed_field_u8 xxx_fields[]` 做
+/// `_Generic((fields), const struct packed_field_u8 *: pack_fields_u8, ...)`，
+/// 报 `no matching generic selection`。
+#[test]
+#[cfg(unix)]
+fn generic_const_array_control_decays_with_element_quals() {
+    let (output, exe) = run_compile_and_run(
+        "generic-const-array-decay",
+        "struct f { int a; };\n\
+         static const struct f ctbl[] = { { 1 } };\n\
+         static struct f tbl[] = { { 2 } };\n\
+         static int g(const struct f *p) { return p[0].a - 1; }\n\
+         static int h(struct f *p) { return p[0].a + 5; }\n\
+         int main(void) {\n\
+             int a = _Generic(ctbl, const struct f *: g, struct f *: h)(ctbl);\n\
+             int b = _Generic(tbl, const struct f *: g, struct f *: h)(tbl);\n\
+             return (a == 0 && b == 7) ? 0 : 1;\n\
+         }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "const 数组退化后的元素限定符丢了");
 }
 
 /// static_call 语句表达式 + 尾随调用: ({ ... ;; expr })()
@@ -4086,6 +4262,147 @@ fn enum_decl_with_parenthesized_declarator_matches_gcc() {
     assert_eq!(rc, 1, "enum 具名循环变量应在第一次迭代命中 MOD_INIT_TEXT");
 }
 
+/// 括号化函数声明符 `R (f(params))` 与 `R (f)(params)` 等价，且参数表写在内层
+/// 括号里时后面还要补一个 `)`。内核 `drivers/scsi/qla2xxx/qla_tmpl.c` 的
+/// `typeof(...->call)(qla27xx_find_entry(uint type)) { ... }` 就是这个形状：
+/// 不认这层括号时声明符被截断，报 E0003 “expected type, got RBrace”。
+#[test]
+#[cfg(unix)]
+fn paren_decl_with_params_inside_parens_compiles_and_runs() {
+    let (output, exe) = run_compile_and_run(
+        "paren-decl-params-inside",
+        "struct entry { int (*call)(unsigned type); };\n\
+         static struct entry tbl;\n\
+         typeof(tbl.call) (find(unsigned type)) { return (int)type + 1; }\n\
+         int (plain(int a)) { return a - 1; }\n\
+         int main(void) { return (find(41) == 42 && plain(1) == 0) ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "括号化函数声明符的形参/返回路径不对");
+}
+
+/// 函数原型/定义里的**形参名**不得污染文件作用域的同名符号。
+///
+/// 站点：AMD `dcn30_fpu.c` 的
+///   `extern struct _vcs_dpi_ip_params_st dcn3_0_ip;`
+///   `void patch_dcn30_soc_bounding_box(struct dc *, struct _vcs_dpi_soc_bounding_box_st *dcn3_0_ip);`
+///   `struct _vcs_dpi_ip_params_st dcn3_0_ip = { ... };`
+/// 旧实现把原型形参 `dcn3_0_ip` 插进 locals 并在离开函数时只按 key 保留，后续
+/// 全局定义在 check_var_redecl 里先查到 locals 的参数类型（不同 struct 标签）
+/// 而误报 E0007，初始化器 `{ .field = ... }` 也随之被当成语句块解析。
+#[test]
+#[cfg(unix)]
+fn prototype_param_name_does_not_shadow_global_definition() {
+    let (output, exe) = run_compile_and_run(
+        "proto-param-shadow-global",
+        "struct a { int x; };\n\
+         struct b { int y; };\n\
+         struct d;\n\
+         extern struct a v;\n\
+         void proto(struct d *dc, struct b *v);\n\
+         int use(struct b *v) { return v->y; }\n\
+         struct a v = { .x = 1 };\n\
+         int main(void) { struct b bb = { 2 }; return (v.x == 1 && use(&bb) == 2) ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "原型形参名污染了全局定义，或初始化器被误解析");
+}
+
+/// `R (*f(params))[N]`：返回「指向数组的指针」的函数定义。
+///
+/// 站点：`drivers/gpu/drm/vc4/vc4_hdmi.c` 的
+///   `static const u16 (*vc5_hdmi_find_yuv_csc_coeffs(struct vc4_hdmi *, u32, bool))[4]`
+/// 旧实现不识别参数表后的 `[N]`，报 E0001 并把函数体当成文件作用域代码
+/// （switch 的 case 标签全部报 “expected type, got KwCase”）。
+#[test]
+#[cfg(unix)]
+fn func_returning_pointer_to_array_definition() {
+    let (output, exe) = run_compile_and_run(
+        "func-ret-array-ptr",
+        "static const unsigned short tbl[2][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};\n\
+         static const unsigned short (*pick(int limited))[4]\n\
+         {\n\
+             switch (limited) {\n\
+             case 1:\n\
+                 return &tbl[1];\n\
+             default:\n\
+                 return &tbl[0];\n\
+             }\n\
+         }\n\
+         int main(void) { return (*pick(1))[0] == 5 ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "返回数组指针的函数的符号/调用不对");
+}
+
+/// `__attribute__((aligned(EXPR)))` 里的完整常量表达式求值：比较运算 +
+/// `__builtin_constant_p()` / `__builtin_clzll()` / `__ilog2_*()`。
+///
+/// 站点：`drivers/net/wireless/intel/iwlwifi/mvm/mvm.h:715`
+///   `} __aligned(roundup_pow_of_two(sizeof(struct sk_buff_head)))`
+/// 旧 `parse_aligned_expr` 只认 `+ - << >>`，遇到 `==`/`<` 就提前返回，
+/// 外层 `(` 未消费，属性尾部多出 `)` → 整头一片 E0003/E0004。
+#[test]
+#[cfg(unix)]
+fn aligned_attribute_with_comparison_and_roundup_macro() {
+    let (output, exe) = run_compile_and_run(
+        "aligned-cmp-roundup",
+        "struct big { char _pad[64]; };\n\
+         static inline int __ilog2_u32(unsigned int n) { return 0; }\n\
+         static inline int __ilog2_u64(unsigned long n) { return 0; }\n\
+         unsigned long __roundup_pow_of_two(unsigned long n);\n\
+         struct e1 { struct big b; } __attribute__((__aligned__((1 == 2 ? 8 : 16))));\n\
+         struct e2 { struct big b; } __attribute__((__aligned__(\
+             __builtin_constant_p(sizeof(struct big))\
+                 ? (1UL << (__builtin_constant_p(sizeof(struct big) - 1)\
+                     ? ((sizeof(struct big) - 1) < 2\
+                         ? 0\n\
+                         : 63 - __builtin_clzll(sizeof(struct big) - 1))\n\
+                     : __ilog2_u64(sizeof(struct big) - 1)) + 1)\
+                 : __roundup_pow_of_two(sizeof(struct big)))));\n\
+         _Static_assert(_Alignof(struct e1) == 16, \"e1 align\");\n\
+         _Static_assert(_Alignof(struct e2) == 64, \"e2 align\");\n\
+         int main(void) { return 0; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "aligned() 常量表达式求值不对");
+}
+
+/// GNU old-style-declaration：存储类可以出现在**typedef 名之后**。
+/// 内核 `libeth/xdp.h` 的 LIBETH_XDP_DEFINE_START 用
+/// `__diag_ignore(GCC, 8, "-Wold-style-declaration")` 豁免这个写法，宏展开为
+/// `u32 static f(...)`；曾经 typedef 分支在消费名字后立即返回，声明符解析
+/// 在 `static` 上报 E0004（idpf/xsk.c）。`bool static` 因为 bool 在基类型
+/// 关键字路径里被先消费而幸存，而 `u32 static` 后紧跟另一条声明时必炸。
+#[test]
+#[cfg(unix)]
+fn storage_class_after_typedef_return_type() {
+    let (output, exe) = run_compile_and_run(
+        "olds-style-static-after-typedef",
+        "typedef _Bool bool;\n\
+         typedef unsigned int u32;\n\
+         struct b { int x; };\n\
+         bool static f1(struct b *w) { return w->x; };\n\
+         u32 static f2(struct b *w) { return 1; }\n\
+         u32 extern f3(struct b *w);\n\
+         u32 f3(struct b *w) { return 2; }\n\
+         int main(void) { struct b w = {1};\n\
+             return (int)(f1(&w) + f2(&w) + f3(&w)) - 4; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "typedef 名后的 storage class 语义不对");
+}
+
 /// 字段级 `aligned(N)` 必须真的改变偏移（不只是“能解析”）：夹具里
 /// `_Static_assert` 钉住 8 个结构的大小，`test_field_aligned` 再在运行期检查
 /// `&b.b % 4 == 0` 与 `&la.y % 16 == 0`。
@@ -5847,4 +6164,18 @@ int main(void) {
         let _ = fs::remove_file(&exe);
         assert_eq!(rc, 0, "{opt}: nested upvar of VM struct broken (fails={rc})");
     }
+}
+
+/// 字符串字面量下标按**元素**跨度折常量：`L"a" "b"[1]` 是第二个 wchar_t
+/// （L'b'），不是首个 wchar_t 的第 2 个字节 0。按字节折叠会让比较恒为真，
+/// gcc-torture execute/20010325-1.c 因此运行时 abort。
+#[test]
+#[cfg(unix)]
+fn wide_string_concat_subscript_folds_per_element() {
+    let source = include_str!("../fixtures/c/wide_str_concat_subscript.c");
+    let (out, exe) = run_compile_and_run("wide-str-concat-subscript", source);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "wide string subscript folded per byte (fails={rc})");
 }

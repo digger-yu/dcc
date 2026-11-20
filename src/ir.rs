@@ -600,6 +600,11 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
             Decl::Var(v) => {
                 if let Some(init) = &v.init {
                     if !is_static_initializer(init) {
+                        // 排障：E1006 的 span 只指变量名，而内核的
+                        // `static struct … x = { … }` 动辄几百项，靠肉眼二分太贵。
+                        if std::env::var_os("DCC_STATIC_INIT_TRACE").is_some() {
+                            trace_static_init(init, &v.name.name, 0);
+                        }
                         cx.diagnostics.push(Diagnostic::err(
                             "E1006",
                             format!("global initializer for '{}' is not a supported constant expression", v.name.name),
@@ -1920,6 +1925,48 @@ fn is_static_initializer(expr: &Expr) -> bool {
             })
         },
         _ => false,
+    }
+}
+
+/// 排障用：把聚合初始化器里**不满足 `is_static_initializer` 的项**打印出来
+/// （`DCC_STATIC_INIT_TRACE=1`）。E1006 的 span 只指变量名，而内核的
+/// `static struct … x = { … }` 动辄几百项，靠肉眼二分太贵。
+fn trace_static_init(e: &Expr, path: &str, depth: usize) {
+    if depth > 6 || is_static_initializer(e) {
+        return;
+    }
+    let brief = |x: &Expr| {
+        let s = format!("{x:?}");
+        if s.chars().count() > 160 {
+            s.chars().take(160).collect::<String>() + "…"
+        } else {
+            s
+        }
+    };
+    match e {
+        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+            for (i, item) in inits.iter().enumerate() {
+                match item {
+                    InitItem::Expr(x) => {
+                        if !is_static_initializer(x) {
+                            eprintln!("[static-init] {} [{}] = {}", path, i, brief(x));
+                            trace_static_init(x, &format!("{} [{}]", path, i), depth + 1);
+                        }
+                    },
+                    InitItem::Designated { designator, value } => {
+                        if !is_static_initializer(value) {
+                            eprintln!("[static-init] {} {:?} = {}", path, designator, brief(value));
+                            trace_static_init(
+                                value,
+                                &format!("{} {:?}", path, designator),
+                                depth + 1,
+                            );
+                        }
+                    },
+                }
+            }
+        },
+        _ => eprintln!("[static-init] {} = {}", path, brief(e)),
     }
 }
 

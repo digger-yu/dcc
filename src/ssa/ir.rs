@@ -43,7 +43,7 @@ impl SsaVar {
 }
 
 /// SSA 指令的右侧操作数: SSA 变量 / 常量 / 表达式结果
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     Var(SsaVar),
     Int(i128),

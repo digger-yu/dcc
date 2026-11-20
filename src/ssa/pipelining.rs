@@ -3347,6 +3347,102 @@ pub fn apply_plan(
     Ok(())
 }
 
+/// 计划里的指令与当前 IR 是否同形（`apply_into` 的「区域未变」判据）。
+///
+/// **不能用 `format!("{:?}", kind)` 比较**：`InstKind` 的派生 `Debug` 会把
+/// 内嵌的 `Type` 整棵打出来，而 `Type::Struct` 的派生 `Debug` 又把字段表逐层
+/// 展开。内核里 `struct ivtv` 这种几百个字段、且字段类型互相指向的大结构体，
+/// 一次格式化就是指数级膨胀：`ivtv-mailbox.c` 里 `itv->api_cache[i].lj = 0`
+/// 的 `IndexAddr` 一打印就吃到 >13 GB（单进程被 OOM 杀掉）。这里按变体逐字段
+/// 比较，`Type` 用 `PartialEq`（`type_equal`，同名聚合先走 `Arc::ptr_eq`，
+/// 克隆出来的同一条指令是 O(1)），既不分配大字符串也不改判据语义。
+///
+/// 计划只可能包含 `inst_is_materializable` 认可的形态；其余形态（`Invoke`/
+/// `EhLandingPad`/`PreservedDecl`/`InlineAsm`）落到 `_` 一律按「不匹配」拒收
+/// —— 拿旧计划改新 IR 比拒收危险。
+fn inst_kind_same(a: &InstKind, b: &InstKind) -> bool {
+    use InstKind::*;
+    match (a, b) {
+        (Bin { op: oa, l: la, r: ra }, Bin { op: ob, l: lb, r: rb }) => {
+            oa == ob && la == lb && ra == rb
+        },
+        (Un { op: oa, e: ea }, Un { op: ob, e: eb }) => oa == ob && ea == eb,
+        (Cast { ty: ta, e: ea }, Cast { ty: tb, e: eb }) => ta == tb && ea == eb,
+        (AddrOf { base: ba }, AddrOf { base: bb }) => ba == bb,
+        (
+            Load { e: ea, ty: ta, is_volatile: va },
+            Load { e: eb, ty: tb, is_volatile: vb },
+        ) => ea == eb && ta == tb && va == vb,
+        (
+            Store { e: ea, src: sa, is_volatile: va },
+            Store { e: eb, src: sb, is_volatile: vb },
+        ) => ea == eb && sa == sb && va == vb,
+        (
+            IndexLoad { arr: aa, idx: ia, ty: ta, is_volatile: va },
+            IndexLoad { arr: ab, idx: ib, ty: tb, is_volatile: vb },
+        ) => aa == ab && ia == ib && ta == tb && va == vb,
+        (
+            IndexStore { arr: aa, idx: ia, src: sa, ty: ta, is_volatile: va },
+            IndexStore { arr: ab, idx: ib, src: sb, ty: tb, is_volatile: vb },
+        ) => aa == ab && ia == ib && sa == sb && ta == tb && va == vb,
+        (
+            Call { callee: ca, args: ga, ret_ty: ta },
+            Call { callee: cb, args: gb, ret_ty: tb },
+        ) => ca == cb && ga == gb && ta == tb,
+        (
+            MemberAddr { obj: oa, obj_ty: ta, field: fa, ty: ya, is_arrow: aa },
+            MemberAddr { obj: ob, obj_ty: tb, field: fb, ty: yb, is_arrow: ab },
+        ) => oa == ob && ta == tb && fa == fb && ya == yb && aa == ab,
+        (
+            IndexAddr { arr: aa, idx: ia, ty: ta },
+            IndexAddr { arr: ab, idx: ib, ty: tb },
+        ) => aa == ab && ia == ib && ta == tb,
+        (
+            MemberLoad {
+                obj: oa,
+                obj_ty: ta,
+                field: fa,
+                ty: ya,
+                is_volatile: va,
+                is_arrow: ra,
+            },
+            MemberLoad {
+                obj: ob,
+                obj_ty: tb,
+                field: fb,
+                ty: yb,
+                is_volatile: vb,
+                is_arrow: rb,
+            },
+        ) => oa == ob && ta == tb && fa == fb && ya == yb && va == vb && ra == rb,
+        (
+            MemberStore {
+                obj: oa,
+                obj_ty: ta,
+                field: fa,
+                src: sa,
+                ty: ya,
+                is_volatile: va,
+                is_arrow: ra,
+            },
+            MemberStore {
+                obj: ob,
+                obj_ty: tb,
+                field: fb,
+                src: sb,
+                ty: yb,
+                is_volatile: vb,
+                is_arrow: rb,
+            },
+        ) => oa == ob && ta == tb && fa == fb && sa == sb && ya == yb && va == vb && ra == rb,
+        (
+            Select { cond: ca, then_: ta, else_: ea },
+            Select { cond: cb, then_: tb, else_: eb },
+        ) => ca == cb && ta == tb && ea == eb,
+        _ => false,
+    }
+}
+
 fn apply_into(
     func: &mut Function,
     lp: &PipelinedLoop,
@@ -3369,8 +3465,7 @@ fn apply_into(
         expect.remove(p);
     }
     // 只比 kind（不比 span）：同一条指令换了位置仍是同样的语义。
-    let same_kind =
-        |a: &Inst, b: &Inst| -> bool { format!("{:?}", a.kind) == format!("{:?}", b.kind) };
+    let same_kind = |a: &Inst, b: &Inst| -> bool { inst_kind_same(&a.kind, &b.kind) };
     if expect.len() != n
         || !expect
             .iter()

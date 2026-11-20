@@ -115,10 +115,14 @@ pub struct Codegen {
     /// 新造的 `Codegen` 从空表开始，与串行路径得到同一结果（快照反而会引入
     /// 「跳函数残留」这条不一致）。
     pub local_addr_seg: HashMap<String, u8>,
-    // CompoundLit 去重缓存：同类型同内容的 CompoundLit 只物化一次
-    // key = format!("{:?}", Expr) (类型 +inits 序列化),
-    // value = (anon_name, rodata_offset)
-    pub compound_lit_cache: HashMap<String, (String, u64)>,
+    // CompoundLit 去重缓存：同一 AST 节点只物化一次
+    // key = (节点地址, 对象字节数), value = (anon_name, rodata_offset)
+    //
+    // 键**不能**用 `format!("{:?}", Expr)` 序列化内容：内核结构体经指针互相
+    // 引用，`Type` 的派生 Debug 会展开字段形成爆炸（etnaviv_perfmon.c 的 6 项
+    // 复合字面量单个键就要 >2.75GB，被 OOM killer 杀）。节点地址在一次 TU
+    // 编译内唯一且稳定，去重语义（同节点重复到访）完全满足。
+    pub compound_lit_cache: HashMap<(usize, usize), (String, u64)>,
     /// 本函数帧布局的**解算结果**（P12 Phase 2）。
     ///
     /// 搬迁前这里同时有 `frame_size` / `vec_temp_off` 两个裸字段，与各消费者现场
@@ -689,6 +693,9 @@ pub struct Codegen {
     pub trapv: bool,
     /// KASAN: 栈/全局变量红区插桩
     pub kasan: bool,
+    /// KSTACK_ERASE (`-fsanitize-coverage=stack-depth`): 帧大小达到阈值的函数在
+    /// 序言后调 `__sanitizer_cov_stack_depth()`；`None` = 本 TU 不插桩。
+    pub stack_depth_min: Option<u32>,
     /// #pragma STDC FENV_ACCESS: 浮点环境访问模式.
     /// true 时浮点操作不得被重排或消除 (volatile 语义).
     pub fenv_access: bool,
@@ -1137,6 +1144,24 @@ pub struct FuncEmitChunk {
     /// 并把引用里那些按偏移的读数从 chunk 局部坐标映射到最终坐标（N10，§11.33）。
     /// 必须按偏移升序：`HashMap` 的迭代序随运行变化，直接遍历它会让产物依赖哈希随机度。
     pub pool_add: Vec<(Vec<u8>, u64)>,
+    /// `-mrecord-mcount`: 本 chunk 内的 `__fentry__` 调用点 (chunk 相对 pc)。
+    ///
+    /// **必须随 chunk 合并**: `-O2` 起默认走并行发射, worker 里的
+    /// `emit_mcount_loc_entry` 把位置记在自己的 `mcount_loc_entries` 上;
+    /// 不回程就是「插了桩、`__mcount_loc` 却是空的」—— ftrace 一个站点也没有
+    /// (`recordmcount`/`static_call` 都靠这张表), 而链接期不会报错，故障直到
+    /// 运行时才显形。合并时按 `base` 平移，与 `stmt_line_entries` 同一换算。
+    pub mcount_loc_entries: Vec<u64>,
+    /// 本 chunk 内联 asm 里 `.globl`/`.global` 点名的符号（同 `Codegen` 同名字段）。
+    ///
+    /// **必须随 chunk 回程**：内核 `arch/x86/include/asm/xen/hypercall.h:97`
+    /// 的 `__ADDRESSABLE_xen_hypercall` 把 `.global __SCK__xen_hypercall` 写在
+    /// **函数内联 asm** 里，而 `-O2` 起默认走并行发射 —— worker 的这张表不回程
+    /// 就等于那条 `.global` 被静默吃掉，objtool 的 static_call 校验查不到键
+    /// （`can't find static_call_key symbol`，实测 arch/x86/xen/time.o）。
+    pub global_asm_exports: std::collections::HashSet<String>,
+    /// 本 chunk 内联 asm 里 `.type name,@function` 声明过的符号（同上，必须回程）。
+    pub asm_func_symbols: std::collections::HashSet<String>,
     /// 本 chunk 的 `.L` 标号区间基址 / 容量 / 实际用量。
     ///
     /// `label_used > label_span` 意味着本函数越进了下一个 slot 的命名空间,
@@ -1380,6 +1405,7 @@ impl Codegen {
             bounds_check: false,
             trapv: false,
             kasan: false,
+            stack_depth_min: None,
             fenv_access: false,
             fp_contract: false,
             cx_limited_range: false,
@@ -2113,6 +2139,22 @@ impl Codegen {
         let effective = Self::effective_global_defs(prog);
         for (decl_idx, decl) in prog.decls.iter().enumerate() {
             if let Decl::Var(v) = decl {
+                // __attribute__((alias("target"))) 只是**符号别名**，不分配存储
+                // （GCC 语义）。内核 MODULE_DEVICE_TABLE 展开为
+                //   static typeof(name) sym __attribute__((used, alias("name")));
+                // 照 used 分支走会给它造一个 `.bss.<sym>` 实体，同一 TU 里
+                // 既有实体又有别名；若 static 的别名符号再被发成 GLOBAL，
+                // 跨 TU 就是 multiple definition（msm.o 链接失败：
+                // dsi.o 与 adreno_device.o 各一份 __mod_device_table__...）。
+                // 但 `extern int alias_var __attribute__((alias("real_var")))`
+                // 这类外部别名声明仍需登记成外部引用：函数体里对 alias_var 的
+                // 访问要按全局符号走，否则会退化成隐式局部（读到栈上旧值）。
+                if v.alias_name.is_some() {
+                    if v.is_extern && v.init.is_none() {
+                        self.register_extern_object(&v.name.name, &v.ty);
+                    }
+                    continue;
+                }
                 // Phase 3.2: 判据读 `v.home`（IR 位置表已解析出来的家），不再独立判
                 // `register_name.is_some()` —— 同一事实只有一处。用户文本名仍由
                 // `resolve_asm_reg` 这一份解析器翻译；没拿到家（非法名/保留号）就继续往下
@@ -2915,8 +2957,10 @@ impl Codegen {
         self.collect_static_local_segments(prog);
         // 生成函数代码 (无 _start)
         self.emit_functions(prog);
+        crate::debug::dbg_rss("cg-emit-functions");
         // 修补 data_section 里的 label 地址差值 (同 compile_exec 路径)
         self.patch_label_diff_rels();
+        crate::debug::dbg_rss("cg-patch-label-diff");
 
         // 填充反汇编符号表 (全局变量 RIP-relative 引用)
         for (p, name) in &self.pending_data_rels {
@@ -3149,7 +3193,7 @@ impl Codegen {
         // （resolver 里的 `.L` 前向跳转要和其他函数一起回填，未定义即 E1102）与
         // `collect_rel_symbols`（resolver / IFUNC / `__dcc_cpu_model` 要进 symtab）。
         self.emit_ifunc_synthesis(prog);
-
+        crate::debug::dbg_rss("cg-ifunc");
         // 所有标签已发射完成后, 先修补本地跳转, 并把最终仍未解析
         // 的 asm 符号跳转转换为 pending code relocation。符号表收集
         // 依赖 pending_code_rels 中的外部符号, 所以必须先于 Phase 2。
@@ -3164,9 +3208,11 @@ impl Codegen {
         // pushsection 标签符号、section 符号与 implicit UND。迁移期间曾被
         // 降级为复用 exec 路径的 collect_exec_symbols (仅剩死代码变量循环)。
         self.collect_rel_symbols(prog, &custom_func_offsets);
+        crate::debug::dbg_rss("cg-collect-symbols");
         // Phase 3 (自 monolith 恢复): 符号表定稿后发射 ET_REL 重定位、
         // init/fini_array 节与自定义节重定位搬迁。
         self.emit_rel_relocations(prog, &custom_func_ranges);
+        crate::debug::dbg_rss("cg-rel-relocations");
         // C++ 零成本异常: 类型表重定位按符号名查索引, 因此必须在符号表定稿后。
         self.emit_eh_relocations();
     }

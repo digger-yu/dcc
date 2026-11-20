@@ -207,27 +207,27 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 
 | 指标 | 实测值 |
 |------|--------|
-| 主题子文件（`tests/integration/*.rs`） | 24 |
-| 主题子文件里的 `#[test]` | 1384 |
+| 主题子文件（`tests/integration/*.rs`） | 25 |
+| 主题子文件里的 `#[test]` | 1465 |
 | 顶层 target（`tests/*.rs`，含壳） | 8 |
 | 顶层 target 里的 `#[test]`（不含主题） | 102 |
-| 索引数据行合计 | 1486 |
+| 索引数据行合计 | 1567 |
 
 ### 判据分布
 
 | 判据 | 用例数 |
 |------|--------|
-| compile | 867 |
-| cross-check | 265 |
+| compile | 894 |
+| cross-check | 271 |
 | report-only | 6 |
-| run | 339 |
+| run | 387 |
 | sanitize | 9 |
 
 ### Tier 分布（§9 权威表；T1/T2 是 CI job 划分，不是用例属性）
 
 | Tier | 用例数 |
 |------|--------|
-| T0 | 1476 |
+| T0 | 1557 |
 | T3 | 10 |
 
 ### C++ ABI 夹具族（磁盘真值 + 代码真值，与人工小节逐条对账）
@@ -253,26 +253,27 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 
 | 文件（相对 tests/） | 索引行数 | 一致 |
 |---------------------|----------|------|
-| integration/c_lang.rs | 195 | yes |
-| integration/c_asm.rs | 174 | yes |
-| integration/c_kernel.rs | 95 | yes |
-| integration/c_attr_builtin.rs | 119 | yes |
-| integration/c_pp_c23.rs | 114 | yes |
+| integration/c_lang.rs | 233 | yes |
+| integration/c_asm.rs | 180 | yes |
+| integration/c_kernel.rs | 108 | yes |
+| integration/c_attr_builtin.rs | 121 | yes |
+| integration/c_pp_c23.rs | 122 | yes |
 | integration/c_pp_cache.rs | 1 | yes |
-| integration/c_abi_vararg.rs | 40 | yes |
-| integration/c_link_debug.rs | 85 | yes |
+| integration/c_abi_vararg.rs | 41 | yes |
+| integration/c_link_debug.rs | 86 | yes |
 | integration/c_cross.rs | 87 | yes |
 | integration/c_sanitizer.rs | 61 | yes |
 | integration/cpp_lang.rs | 84 | yes |
 | integration/cpp_stdlib.rs | 8 | yes |
-| integration/cpp_runtime.rs | 47 | yes |
-| integration/opt.rs | 96 | yes |
-| integration/opt_licm.rs | 7 | yes |
+| integration/cpp_runtime.rs | 48 | yes |
+| integration/opt.rs | 103 | yes |
+| integration/opt_licm.rs | 8 | yes |
 | integration/opt_ssa_gate.rs | 88 | yes |
 | integration/p16_rotation.rs | 9 | yes |
+| integration/p16_dump.rs | 2 | yes |
 | integration/codegen_cold_layout.rs | 11 | yes |
 | integration/codegen_param_home.rs | 5 | yes |
-| integration/codegen_frame_facts.rs | 14 | yes |
+| integration/codegen_frame_facts.rs | 15 | yes |
 | integration/xfail.rs | 6 | yes |
 | integration/glue_misc.rs | 25 | yes |
 | integration/parallel_rodata.rs | 9 | yes |
@@ -306,7 +307,10 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `struct_function_pointer_field_parses` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `extern_comma_array_declarators_parse` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `gnu_case_range_switch_compiles` | (inline) | compile | T0 |
+| `tests/integration/c_lang.rs` | `gnu_case_range_adjacent_ellipsis_compiles_and_runs` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `paste_operator_ignores_double_hash_inside_string_literal` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `switch_range_comparison_correctness` | \`fixtures/c/switch_range_correctness.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `case_label_inside_if_then_block_with_else` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `indirect_call_assignment_preserves_lvalue_address` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `function_typedef_parses` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `restrict_parameter_parses` | (inline) | compile | T0 |
@@ -315,7 +319,9 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `stdbool_before_linux_stddef_enum_parses` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `generic_with_ternary_controlling_expr_compiles` | \`fixtures/c/generic_tern.c\` | compile | T0 |
 | `tests/integration/c_lang.rs` | `generic_pointer_precise_match_compiles` | \`fixtures/c/generic_ptr.c\` | compile | T0 |
+| `tests/integration/c_lang.rs` | `generic_const_array_control_decays_with_element_quals` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `stmt_expr_trailing_call_compiles` | \`fixtures/c/stmt_call.c\` | compile | T0 |
+| `tests/integration/c_lang.rs` | `vm_struct_bitfield_layout_runs` | \`fixtures/c/vm_struct_bitfield.c\` | run | T0 |
 | `tests/integration/c_lang.rs` | `bitfield_comma_separated_compiles` | \`fixtures/c/bitfield.c\` | compile | T0 |
 | `tests/integration/c_lang.rs` | `struct_empty_field_compiles` | \`fixtures/c/struct_empty.c\` | compile | T0 |
 | `tests/integration/c_lang.rs` | `multidim_array_field_compiles` | \`fixtures/c/multidim.c\` | compile | T0 |
@@ -346,8 +352,16 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `designator_chain_bitfield_matches_gcc` | \`fixtures/c/designator_chain_bitfield.c\` | cross-check | T0 |
 | `tests/integration/c_lang.rs` | `big_struct_designator_zero_matches_gcc` | \`fixtures/c/big_struct_designator_zero.c\` | cross-check | T0 |
 | `tests/integration/c_lang.rs` | `float_mod_run_returns_zero` | \`fixtures/c/float_mod.c\` | run | T0 |
+| `tests/integration/c_lang.rs` | `builtin_isinf_sign_all_widths_matches_gcc` | \`fixtures/c/builtin_isinf_sign.c\` | run | T0 |
 | `tests/integration/c_lang.rs` | `int128_logical_run_returns_zero` | \`fixtures/c/int128_log.c\` | run | T0 |
 | `tests/integration/c_lang.rs` | `global_indexed_run_returns_zero` | \`fixtures/c/global_idx.c\` | run | T0 |
+| `tests/integration/c_lang.rs` | `global_local_shadow_uses_local_slot` | \`fixtures/c/global_local_shadow_agg.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `int128_vector_scalar_broadcast_runs` | \`fixtures/c/int128_vector_broadcast.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `overflow_p_wide_operand_runs` | \`fixtures/c/overflow_p_wide.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `small_struct_va_arg_and_empty_return_run` | \`fixtures/c/small_struct_va_arg.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `bswap128_builtin_runs` | \`fixtures/c/bswap128.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `enum_max_last_member_compiles` | (inline) | compile | T0 |
+| `tests/integration/c_lang.rs` | `enum_implicit_after_max_diagnoses_overflow` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `ms_extensions_compile_and_run` | \`fixtures/c/ms_ext.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `chained_designator_init` | (inline) | compile | T0 |
 | `tests/integration/c_lang.rs` | `trapv_negation_overflow` | (inline) | sanitize | T0 · cfg(unix) |
@@ -456,6 +470,11 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `tag_compat_redecl_compiles` | \`fixtures/c/tag_compat_redecl.c\` | compile | T0 |
 | `tests/integration/c_lang.rs` | `two_double_params_use_separate_xmm_regs` | \`fixtures/c/double_args.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `enum_decl_with_parenthesized_declarator_matches_gcc` | \`fixtures/c/enum.c\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `paren_decl_with_params_inside_parens_compiles_and_runs` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `prototype_param_name_does_not_shadow_global_definition` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `func_returning_pointer_to_array_definition` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `aligned_attribute_with_comparison_and_roundup_macro` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `storage_class_after_typedef_return_type` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `field_level_aligned_attrs_take_effect_at_runtime` | \`fixtures/c/field_aligned_attr.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `long_double_size_and_x87_arithmetic_match_gcc` | \`fixtures/c/long_double_precision.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_lang.rs` | `simd_vector_ops_on_128bit_match_gcc` | \`fixtures/c/simd_vector_xmm.c\` | cross-check | T0 · cfg(unix) |
@@ -493,6 +512,26 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_lang.rs` | `preserved_decl_init_readers_matches_gcc` | \`fixtures/c/preserved_decl_init_readers.c\` | cross-check | T0 |
 | `tests/integration/c_lang.rs` | `empty_struct_typedef_layout_matches_gcc` | \`fixtures/c/empty_struct_typedef_layout.c\` | cross-check | T0 |
 | `tests/integration/c_lang.rs` | `const_switch_fold_nested_break_stays_in_switch` | \`fixtures/c/switch_fold_nested_break.c\` | cross-check | T0 |
+| `tests/integration/c_lang.rs` | `packed_3byte_bitfield_struct_assign_keeps_neighbor_global` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `builtin_malloc_result_is_pointer_sized` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `vector_call_result_subscript_materializes_temp_slot` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `builtin_float_nan_predicates_compare_at_float_width` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `fenv_float_double_ordered_compare_is_signaling` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `fenv_long_double_compare_and_nanl_init` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `vector_init_float_to_int_elements_truncate` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `asm_plus_output_implicit_input_operand` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `global_float_vector_shuffle_stores_values` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `inline_after_return_type_parses` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `complex_ld_literal_keeps_x87_stack_balanced` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `scalar_to_complex_cast_converts_components` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `long_double_to_sse_conversion_in_assign_and_init` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `initlist_addr_of_marks_object_memory_only` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `gvn_keeps_bitfield_reads_distinct` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `gvn_skips_array_typed_index_results` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `pipelining_rejects_loops_with_calls` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `nested_loop_exit_not_shared_across_outer_header` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `thread_local_is_per_thread_and_aggregates_initialized` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_lang.rs` | `nested_function_reads_outer_vla_struct` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_asm.rs` | `s_output_disassembles_function_body` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `s_output_disassembles_return_thunk_symbol` | (inline) | compile | T0 |
 | `tests/integration/c_asm.rs` | `s_output_emits_custom_section_functions` | (inline) | compile | T0 |
@@ -667,6 +706,12 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_asm.rs` | `asm_mem_operand_call_uses_rip_relative_form` | \`fixtures/c/asm_direct_paravirt_call.c\` | compile | T0 |
 | `tests/integration/c_asm.rs` | `asm_ir_constraint_out_of_i_range_uses_register` | (inline) | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_asm.rs` | `asm_immediate_only_out_of_range_is_hard_error` | (inline) | compile | T0 |
+| `tests/integration/c_asm.rs` | `unused_static_inline_asm_imm_body_not_emitted` | \`fixtures/c/static_inline_unused_asm_imm.c\` | cross-check | T0 |
+| `tests/integration/c_asm.rs` | `asm_imm_offsetof_constant_survives_ssa` | \`fixtures/c/asm_imm_offsetof_const.c\` | cross-check | T0 |
+| `tests/integration/c_asm.rs` | `legacy_ssse3_asm_uses_non_vex_encoding` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_asm.rs` | `avx2_three_op_shift_and_broadcast_encode_correctly` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_asm.rs` | `avx512_evex_zmm_and_mask_register_encode_correctly` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_asm.rs` | `asm_immediate_c_integer_suffix_folds_to_number` | \`fixtures/c/asm_imm_c_suffix.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `arch_x86_wrapper_preserves_supported_kernel_flags` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `libdecnumber_combined_tu_compiles` | \`fixtures/gcc_tools/libdecnumber_combined.c\` | compile | T3 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `gcc_cc1plus_bootstrap_gate` | (inline) | compile | T3 · cfg(unix) |
@@ -728,6 +773,10 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_kernel.rs` | `port_io_immediate_operand_keeps_immediate_text` | (inline) | compile | T0 |
 | `tests/integration/c_kernel.rs` | `builtin_constant_p_ternary_condition_is_decided_at_compile_time` | (inline) | compile | T0 |
 | `tests/integration/c_kernel.rs` | `builtin_constant_p_param_across_decl_init_inline_is_one` | (inline) | compile | T0 |
+| `tests/integration/c_kernel.rs` | `builtin_constant_p_ignores_switch_case_inlined_writes` | \`fixtures/c/builtin_constp_switch_case_write.c\` | compile | T0 |
+| `tests/integration/c_kernel.rs` | `builtin_constant_p_switch_case_value_guards` | \`fixtures/c/builtin_constp_switch_case_value.c\` | run | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `field_mask_guard_folds_for_multi_value_constant_mask` | \`fixtures/c/builtin_field_mask_multi_value.c\` | compile | T0 |
+| `tests/integration/c_kernel.rs` | `field_mask_multi_value_guard_run_matches_gcc` | \`fixtures/c/builtin_field_mask_multi_value_run.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `cross_section_jump_out_of_exec_pushsection_carries_reloc` | (inline) | compile | T0 |
 | `tests/integration/c_kernel.rs` | `extable_parenthesized_numeric_labels_resolve` | (inline) | compile | T0 |
 | `tests/integration/c_kernel.rs` | `sizeof_result_type_is_size_t_matches_gcc` | \`fixtures/c/sizeof_result_type_is_size_t.c\` | run | T0 · cfg(unix) |
@@ -747,6 +796,8 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_kernel.rs` | `asm_label_in_data_section_emitted_to_symtab` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `switch_jumptable_gated_by_pic` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `bitfield_const_encode_folds_traps_away` | \`fixtures/c/bitfield_const_encode_traps.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `bitfield_u8_encode_folds_under_kcov` | \`fixtures/c/bitfield_u8_encode_bits_kcov.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `static_inline_false_dead_branch_drops_symbol_under_kcov` | \`fixtures/c/dead_branch_static_inline_false_ref.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `once_key_asm_immediate_targets_mangled_static` | \`fixtures/c/once_key_asm_immediate_symbol.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `fallthrough_gnu_attr_double_underscore_is_recognized` | \`fixtures/c/fallthrough_gnu_attr_double_underscore.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `fallthrough_inside_macro_body_is_recognized` | \`fixtures/c/fallthrough_inside_macro_body.c\` | compile | T0 · cfg(unix) |
@@ -762,6 +813,13 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_kernel.rs` | `designated_array_index_const_shift_initializer_kept` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `static_local_designated_sparse_array_dim_is_max_index_plus_one` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_kernel.rs` | `custom_section_pointer_from_array_name_emits_reloc` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `compound_literal_key_does_not_expand_recursive_struct_graph` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `paren_wrapped_function_pointer_declarator` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `static_alias_does_not_emit_duplicate_definition` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `extern_alias_is_registered_as_external` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `is_enabled_false_guarded_tail_behind_negated_helper_is_dropped` | \`fixtures/c/is_enabled_false_negated_helper.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `kernel_runtime_const_pushsection_reloc_shape` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/c_kernel.rs` | `kernel_empty_tu_has_no_empty_rela_sections` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `attr_ptr_func_decl_compiles` | \`fixtures/c/attr_ptr.c\` | compile | T0 |
 | `tests/integration/c_attr_builtin.rs` | `attr_propagation_compiles_and_runs` | \`fixtures/c/attr_propagation.c\` | run | T0 |
 | `tests/integration/c_attr_builtin.rs` | `object_size_builtin_run_returns_zero` | \`fixtures/c/objsize2.c\` | run | T0 |
@@ -769,6 +827,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_attr_builtin.rs` | `builtin_apply_return_run_returns_zero` | \`fixtures/c/apply_ret.c\` | run | T0 |
 | `tests/integration/c_attr_builtin.rs` | `builtin_prefetch_compiles` | \`fixtures/c/prefetch.c\` | compile | T0 |
 | `tests/integration/c_attr_builtin.rs` | `builtin_constant_p_full_run_returns_zero` | \`fixtures/c/constp.c\` | run | T0 |
+| `tests/integration/c_attr_builtin.rs` | `builtin_constant_p_source_local_under_kcov` | \`fixtures/c/constp.c\` \`fixtures/c/kcov_runtime_stub.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `types_compatible_p_table_matches_gcc` | \`fixtures/c/types_compatible_table.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `types_compatible_p_known_gaps` | \`fixtures/c/types_compatible_table.c\` | report-only | T3 · cfg(unix) ignored |
 | `tests/integration/c_attr_builtin.rs` | `builtin_clear_cache_compiles` | \`fixtures/c/builtin_clear_cache.c\` | run | T0 |
@@ -834,6 +893,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_alias_target_missing_compiles` | \`fixtures/c/attr_alias_invalid.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_alias_var_runtime` | \`fixtures/c/attr_alias_var.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_alias_var_symbol_exists` | \`fixtures/c/attr_alias_var.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/c_attr_builtin.rs` | `attr_alias_static_module_device_table_is_local` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_alias_weak_runtime` | \`fixtures/c/attr_alias_weak.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_retain_symbol_exists` | \`fixtures/c/attr_retain.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `m27_attr_used_symbol_exists` | \`fixtures/c/attr_used.c\` | compile | T0 · cfg(unix) |
@@ -881,6 +941,8 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_attr_builtin.rs` | `builtin_misc_expand_fully_without_dangling_refs` | \`fixtures/c/builtin_misc.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `builtin_string_lowers_to_libc_entries_not_builtin_names` | \`fixtures/c/builtin_string.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_attr_builtin.rs` | `sync_atomic_builtins_full_surface_match_gcc` | \`fixtures/c/sync_atomic.c\` | cross-check | T0 · cfg(unix) |
+| `tests/integration/c_pp_c23.rs` | `static_assert_accepts_const_local_with_constant_initialiser` | (inline) | compile | T0 |
+| `tests/integration/c_pp_c23.rs` | `static_assert_rejects_runtime_variable` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `failed_static_assert_is_a_hard_error` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `typeof_cast_in_statement_expression_parses` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `hosted_stdio_header_parses` | (inline) | compile | T0 |
@@ -898,6 +960,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_pp_c23.rs` | `dM_flag_emits_all_macros` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `include_macro_expansion` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `stringify_after_paste` | (inline) | compile | T0 |
+| `tests/integration/c_pp_c23.rs` | `paint_blue_survives_argument_substitution_and_paste` | (inline) | compile | T0 |
 | `tests/integration/c_pp_c23.rs` | `pragma_family_compile_and_run` | \`fixtures/c/pragma_fam.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_pp_c23.rs` | `pragma_operator_compile_and_run` | \`fixtures/c/pragma_op.c\` | run | T0 · cfg(unix) |
 | `tests/integration/c_pp_c23.rs` | `gcc_system_header_compile_and_run` | \`fixtures/c/system_header.c\` | run | T0 · cfg(unix) |
@@ -995,6 +1058,11 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_pp_c23.rs` | `c23_extended_float_types_and_suffixes` | (inline) | run | T0 |
 | `tests/integration/c_pp_c23.rs` | `pp_if_uintmax_arithmetic` | \`fixtures/c/pp_if_uintmax.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_pp_c23.rs` | `c23_stdfloat_h_typedefs_compile_and_run` | (inline) | run | T0 |
+| `tests/integration/c_pp_c23.rs` | `define_directive_inside_macro_arguments` | (inline) | run | T0 |
+| `tests/integration/c_pp_c23.rs` | `cross_boundary_macro_chain_needs_iterative_rescan` | (inline) | compile | T0 |
+| `tests/integration/c_pp_c23.rs` | `object_like_macro_paste_in_replacement` | (inline) | run | T0 |
+| `tests/integration/c_pp_c23.rs` | `variadic_comma_elision_keeps_args_separate` | (inline) | run | T0 |
+| `tests/integration/c_pp_c23.rs` | `va_args_inserted_text_not_parameter_substituted` | (inline) | run | T0 |
 | `tests/integration/c_pp_cache.rs` | `preproc_include_cache_shares_only_files_that_ignore_identity_macros` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_abi_vararg.rs` | `va_arg_x86_64_gp_path` | (inline) | run | T0 |
 | `tests/integration/c_abi_vararg.rs` | `va_arg_x86_64_overflow_path` | (inline) | run | T0 |
@@ -1036,6 +1104,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_abi_vararg.rs` | `va_arg_mix_ild_param_cross_tu_gcc_interop` | \`fixtures/c/va_arg_mix/ild_param_callee.c\` \`fixtures/c/va_arg_mix/ild_param_caller.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_abi_vararg.rs` | `va_arg_vla_agg_via_va_arg_matches_gcc_at_all_levels` | \`fixtures/c/va_arg/vla_agg_via_va_arg.c\` | cross-check | T0 · cfg(unix) |
 | `tests/integration/c_abi_vararg.rs` | `va_arg_prologue_omits_xmm_under_mno_sse` | (inline) | compile | T0 |
+| `tests/integration/c_abi_vararg.rs` | `complex_ld_struct_by_value_and_va_arg` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `debug_sections_emitted_with_g_flag` | (inline) | compile | T0 |
 | `tests/integration/c_link_debug.rs` | `sanitizer_metadata_section_emitted` | (inline) | compile | T0 |
 | `tests/integration/c_link_debug.rs` | `eh_frame_with_frame_pointer` | (inline) | compile | T0 |
@@ -1120,6 +1189,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/c_link_debug.rs` | `gnu_stack_note_section_matches_gas` | \`fixtures/c/shf_merge_strings.c\` | compile | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `shared_library_is_loadable_and_exports_symbols` | (inline) | run | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `shared_library_leaves_undefined_symbols_for_runtime_binding` | (inline) | run | T0 · cfg(unix) |
+| `tests/integration/c_link_debug.rs` | `whole_archive_applies_to_explicit_archive_paths` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_link_debug.rs` | `builtin_linker_rejects_shared_output` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/c_cross.rs` | `int128_mul_div_mod_reach_machine_codegen` | (inline) | compile | T0 |
 | `tests/integration/c_cross.rs` | `aarch64_hello_cross_compile` | (inline) | compile | T0 |
@@ -1408,6 +1478,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/cpp_runtime.rs` | `cpp_cxx_native_on_forces_native` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_runtime.rs` | `cpp_cxx_native_auto_uses_native_for_plain_class` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/cpp_runtime.rs` | `cpp_cxx_native_auto_falls_back_for_unsupported` | (inline) | compile | T0 · cfg(unix) |
+| `tests/integration/cpp_runtime.rs` | `cpp_eh_landing_pad_restores_stack_pointer` | (inline) | cross-check | T0 · cfg(unix) |
 | `tests/integration/opt.rs` | `flto_summary_includes_function_size` | (inline) | compile | T0 |
 | `tests/integration/opt.rs` | `o1_constant_folding_emits_immediate` | (inline) | compile | T0 |
 | `tests/integration/opt.rs` | `imm32_short_mov_knob_arms_encode_differently_and_agree_in_value` | (inline) | run | T0 |
@@ -1504,6 +1575,13 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/opt.rs` | `inline_param_uses_declared_param_type` | (inline) | run | T0 |
 | `tests/integration/opt.rs` | `statement_expression_has_its_own_scope` | (inline) | run | T0 |
 | `tests/integration/opt.rs` | `inline_result_uses_declared_return_type` | (inline) | run | T0 |
+| `tests/integration/opt.rs` | `dce_unused_section_static_is_dropped` | \`fixtures/opt/dce_unused_section_static.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/opt.rs` | `dce_used_section_static_is_kept` | \`fixtures/opt/dce_used_section_static.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/opt.rs` | `dce_referenced_section_static_is_kept` | \`fixtures/opt/dce_referenced_section_static.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/opt.rs` | `dce_unused_section_function_is_dropped` | \`fixtures/opt/dce_section_function.c\` | compile | T0 · cfg(unix) |
+| `tests/integration/opt.rs` | `always_inline_external_def_is_emitted` | \`fixtures/c/always_inline_external_def.c\` | compile | T0 |
+| `tests/integration/opt.rs` | `always_inline_external_def_call_runs` | \`fixtures/c/always_inline_external_def.c\` | run | T0 · cfg(unix) |
+| `tests/integration/opt.rs` | `always_inline_static_unused_and_extern_gnu_inline_are_dropped` | \`fixtures/c/always_inline_drop_rules.c\` | compile | T0 |
 | `tests/integration/opt_licm.rs` | `licm_while_carried_matches_gcc_at_all_levels` | \`fixtures/opt/licm_while_carried.c\` | cross-check | T0 |
 | `tests/integration/opt_licm.rs` | `licm_do_while_carried_matches_gcc_at_all_levels` | \`fixtures/opt/licm_do_while_carried.c\` | cross-check | T0 |
 | `tests/integration/opt_licm.rs` | `licm_hoist_order_matches_gcc_at_all_levels` | \`fixtures/opt/licm_hoist_order.c\` | cross-check | T0 |
@@ -1511,6 +1589,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/opt_licm.rs` | `licm_call_global_matches_gcc_at_all_levels` | \`fixtures/opt/licm_call_global.c\` | cross-check | T0 |
 | `tests/integration/opt_licm.rs` | `licm_volatile_read_matches_gcc_at_all_levels` | \`fixtures/opt/licm_volatile_read.c\` | cross-check | T0 |
 | `tests/integration/opt_licm.rs` | `licm_never_empties_a_while_body` | \`fixtures/opt/licm_while_carried.c\` | run | T0 |
+| `tests/integration/opt_licm.rs` | `gvn_loop_header_copy_stays_out_of_loop_condition` | \`fixtures/opt/gvn_loop_header_copy.c\` | run | T0 |
 | `tests/integration/opt_ssa_gate.rs` | `ssa_gate_switch_loop_matches_gcc_at_all_levels` | \`fixtures/opt/ssa_gate_switch_loop.c\` | cross-check | T0 |
 | `tests/integration/opt_ssa_gate.rs` | `ssa_order_multi_assign_matches_gcc_at_all_levels` | \`fixtures/opt/ssa_order_multi_assign.c\` | cross-check | T0 |
 | `tests/integration/opt_ssa_gate.rs` | `ssa_loop_shapes_match_gcc_at_all_levels` | \`fixtures/opt/ssa_loop_shapes.c\` | cross-check | T0 |
@@ -1608,6 +1687,8 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/p16_rotation.rs` | `p16_gate_fixture_acceptance_count_grows_by_the_rotated_loop` | \`fixtures/opt/ssa_pipe_chain.c\` | compile | T0 |
 | `tests/integration/p16_rotation.rs` | `p16_rotation_every_slot_is_written_before_its_first_read` | \`fixtures/opt/ssa_pipe_rotation.c\` | compile | T0 |
 | `tests/integration/p16_rotation.rs` | `p16_rotation_runtime_values_are_the_gcc_ones` | \`fixtures/opt/ssa_pipe_rotation.c\` | cross-check | T0 |
+| `tests/integration/p16_dump.rs` | `p16_dump_bounds_shared_aggregate_types` | \`fixtures/opt/ssa_pipe_agg_dag.c\` | compile | T0 |
+| `tests/integration/p16_dump.rs` | `p16_aggregate_dag_fixture_matches_gcc` | \`fixtures/opt/ssa_pipe_agg_dag.c\` | cross-check | T0 |
 | `tests/integration/codegen_cold_layout.rs` | `cold_outline_break_inside_guard_still_breaks_this_loop` | (inline) | run | T0 |
 | `tests/integration/codegen_cold_layout.rs` | `cold_outline_fallthrough_reaches_later_statements` | (inline) | run | T0 |
 | `tests/integration/codegen_cold_layout.rs` | `cold_outline_goto_into_body_label_resolves_after_move` | (inline) | run | T0 |
@@ -1638,6 +1719,7 @@ sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认�
 | `tests/integration/codegen_frame_facts.rs` | `nested_call_sites_are_16_byte_aligned` | (inline) | compile | T0 |
 | `tests/integration/codegen_frame_facts.rs` | `block_scopes_reuse_frame_slots` | \`fixtures/c/scoped_frame_reuse.c\` | cross-check | T0 |
 | `tests/integration/codegen_frame_facts.rs` | `over_align_anchor_written_after_zero_init` | (inline) | compile | T0 |
+| `tests/integration/codegen_frame_facts.rs` | `switch_case_expression_depth_fits_temp_slots` | (inline) | cross-check | T0 |
 | `tests/integration/xfail.rs` | `objtool_xfail_cant_decode_instruction` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/xfail.rs` | `objtool_xfail_cant_find_starting_instruction` | (inline) | compile | T0 · cfg(unix) |
 | `tests/integration/xfail.rs` | `objtool_xfail_cant_find_jump_dest` | (inline) | compile | T0 · cfg(unix) |

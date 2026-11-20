@@ -166,6 +166,8 @@ pub(crate) enum StackOp {
 pub(crate) enum NoArgOp {
     /// cld: FC (清除方向标志).
     Cld,
+    /// std: FD (设置方向标志, 供反向 rep movsb 用).
+    Std,
     /// mfence: 0F AE F0 (Store-Load 屏障).
     Mfence,
     /// rep movsb: F3 A4 (ES:[rdi] → R:[rsi], rcx 字节计数).
@@ -2771,6 +2773,7 @@ impl X86_64Opcode {
             X86_64Opcode::NoArg { op } => {
                 let bytes: &[u8] = match op {
                     NoArgOp::Cld => &[0xFC],
+                    NoArgOp::Std => &[0xFD],
                     NoArgOp::Mfence => &[0x0F, 0xAE, 0xF0],
                     NoArgOp::RepMovsb => &[0xF3, 0xA4],
                     NoArgOp::RepStosb => &[0xF3, 0xAA],
@@ -3865,6 +3868,7 @@ impl X86_64Opcode {
             X86_64Opcode::NoArg { op } => {
                 let s: &str = match op {
                     NoArgOp::Cld => "cld",
+                    NoArgOp::Std => "std",
                     NoArgOp::Mfence => "mfence",
                     NoArgOp::RepMovsb => "rep movsb",
                     NoArgOp::RepStosb => "rep stosb",

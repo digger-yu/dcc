@@ -5991,3 +5991,215 @@ fn asm_imm_offsetof_constant_survives_ssa() {
          4=`/sizeof(void*)` 形态、5=嵌套成员、6=cast+移位）",
     );
 }
+
+/// 传统 SSE 双操作（pshufb / aesenc / sha* / pabs* / pmovzx*）必须发非 VEX 编码。
+///
+/// 缺陷现场：这些助记符统一走 `emit_asm_vex_2op`，产物是
+/// `c4 e2 79 00 e3`（VEX.128 vvvv=1111 的 vpshufb）。结果虽然等价，但指令
+/// 变成 AVX 指令 —— 内核在 SSSE3/AES-NI 运行时探测后才调用它们，在只有
+/// SSSE3 没有 AVX 的 CPU 上（Core 2 / Westmere）会直接 #UD。
+#[test]
+#[cfg(unix)]
+fn legacy_ssse3_asm_uses_non_vex_encoding() {
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("dcc-ssse3-{}.c", std::process::id()));
+    let obj = dir.join(format!("dcc-ssse3-{}.o", std::process::id()));
+    fs::write(
+        &src,
+        "void probe_pshufb(void)\n\
+         {\n\
+         \t__asm__ volatile(\"pshufb %xmm3, %xmm4\");\n\
+         \t__asm__ volatile(\"pshufb %xmm11, %xmm12\");\n\
+         \t__asm__ volatile(\"aesenc %xmm1, %xmm2\");\n\
+         \t__asm__ volatile(\"pabsd %xmm0, %xmm1\");\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-fno-PIE", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(dump.status.success(), "objdump -d failed");
+    let text = String::from_utf8_lossy(&dump.stdout).to_string();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&obj);
+    assert!(
+        text.contains("66 0f 38 00 e3"),
+        "pshufb 必须是 66 0F 38 00 /r 而非 VEX: {text}"
+    );
+    assert!(
+        text.contains("66 45 0f 38 00 e3"),
+        "pshufb 的 REX.RB（%xmm11→%xmm12）字节不对: {text}"
+    );
+    assert!(
+        !text.contains("vpshufb") && !text.contains("vaesenc") && !text.contains("vpabsd"),
+        "传统 SSE 助记符不能编成 VEX 指令（非 AVX CPU 上 #UD）: {text}"
+    );
+}
+
+/// AVX2 三操作 / 移位立即数 / 广播的不同形状。
+///
+/// - `vpshufb %ymm9,%ymm4,%ymm14` : VEX.NDS.256.66.0F38.W0 00 /r (rm=9, vvvv=4, reg=14)
+/// - `vpsraw $4,%ymm1,%ymm3`      : VEX.256.66.0F 71 /4 ib（目的在 vvvv、源在 r/m）
+/// - `vpbroadcastb mem,%ymm7`     : VEX.256.66.0F38.W0 78 /r
+#[test]
+#[cfg(unix)]
+fn avx2_three_op_shift_and_broadcast_encode_correctly() {
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("dcc-avx2-{}.c", std::process::id()));
+    let obj = dir.join(format!("dcc-avx2-{}.o", std::process::id()));
+    fs::write(
+        &src,
+        "void probe_avx2(const signed char *p)\n\
+         {\n\
+         \t__asm__ volatile(\"vpshufb %ymm9, %ymm4, %ymm14\");\n\
+         \t__asm__ volatile(\"vpshufb %ymm1, %ymm4, %ymm4\");\n\
+         \t__asm__ volatile(\"vpsraw $4, %ymm1, %ymm3\");\n\
+         \t__asm__ volatile(\"vpsraw $4, %ymm9, %ymm12\");\n\
+         \t__asm__ volatile(\"vpsllq $2, %ymm1, %ymm9\");\n\
+         \t__asm__ volatile(\"vpbroadcastb %0, %%ymm7\" : : \"m\"(*p));\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-fno-PIE", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(dump.status.success(), "objdump -d failed");
+    let text = String::from_utf8_lossy(&dump.stdout).to_string();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&obj);
+    assert!(text.contains("c4 42 5d 00 f1"), "vpshufb ymm9→ymm14 字节不对: {text}");
+    assert!(text.contains("c4 e2 5d 00 e1"), "vpshufb ymm1→ymm4 字节不对: {text}");
+    assert!(text.contains("c5 e5 71 e1 04"), "vpsraw 目的/源方向错: {text}");
+    assert!(text.contains("c4 c1 1d 71 e1 04"), "vpsraw 高寄存器字节不对: {text}");
+    assert!(text.contains("c5 b5 73 f1 02"), "vpsllq 立即数字节不对: {text}");
+    assert!(text.contains("vpbroadcastb"), "vpbroadcastb 没编出来: {text}");
+}
+
+/// AVX-512 (EVEX) 的 zmm 编码、掩码寄存器与大小写寄存器名。
+///
+/// 三个回归点：
+/// 1. zmm 操作数必须走 EVEX（`62 ...`），VEX 编不了 zmm；
+/// 2. `%%k1` 是字面掩码寄存器，不能被当成 GCC 的 `%k`（操作数 16 位名）修饰符吃掉；
+/// 3. GAS 的寄存器名不区分大小写，内核 `lib/raid6/avx512.c` 真的写了 `%%Zmm14`。
+#[test]
+#[cfg(unix)]
+fn avx512_evex_zmm_and_mask_register_encode_correctly() {
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("dcc-evex-{}.c", std::process::id()));
+    let obj = dir.join(format!("dcc-evex-{}.o", std::process::id()));
+    fs::write(
+        &src,
+        "void probe_evex(const signed char *p, signed char *q)\n\
+         {\n\
+         \t__asm__ volatile(\"vpcmpgtb %%zmm4, %%zmm1, %%k1\");\n\
+         \t__asm__ volatile(\"vpmovm2b %%k1, %%zmm5\");\n\
+         \t__asm__ volatile(\"vpandq %%zmm0, %%zmm5, %%zmm5\");\n\
+         \t__asm__ volatile(\"vpsraw $4, %%zmm1, %%zmm3\");\n\
+         \t__asm__ volatile(\"vpshufb %%zmm9, %%zmm4, %%zmm14\");\n\
+         \t__asm__ volatile(\"vmovapd %%zmm0, %%zmm13\");\n\
+         \t__asm__ volatile(\"vpaddb %%Zmm14, %%zmm14, %%zmm14\");\n\
+         \t__asm__ volatile(\"vmovdqa64 %0, %%zmm1\" : : \"m\"(*p));\n\
+         \t__asm__ volatile(\"vmovntdq %%zmm2, %0\" : \"=m\"(*q));\n\
+         \t__asm__ volatile(\"vpbroadcastb %0, %%zmm7\" : : \"m\"(*p));\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-fno-PIE", "-c", "-o"])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump = Command::new("objdump").args(["-d"]).arg(&obj).output().expect("objdump");
+    assert!(dump.status.success(), "objdump -d failed");
+    let text = String::from_utf8_lossy(&dump.stdout).to_string();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&obj);
+    // 逐条对照 GAS 真值。
+    assert!(text.contains("62 f1 75 48 64 cc"), "vpcmpgtb→%k1 字节不对: {text}");
+    assert!(text.contains("62 f2 7e 48 28 e9"), "vpmovm2b %k1 字节不对: {text}");
+    assert!(text.contains("62 f1 d5 48 db e8"), "vpandq 字节不对: {text}");
+    assert!(text.contains("62 f1 65 48 71 e1 04"), "vpsraw zmm 字节不对: {text}");
+    assert!(text.contains("62 52 5d 48 00 f1"), "vpshufb zmm 字节不对: {text}");
+    assert!(text.contains("62 71 fd 48 28 e8"), "vmovapd zmm 字节不对: {text}");
+    assert!(
+        text.contains("62 51 0d 48 fc f6"),
+        "大写 %Zmm14 没按 zmm14 解析: {text}"
+    );
+    assert!(text.contains("62 f1 fd 48 6f"), "vmovdqa64 载入字节不对: {text}");
+    assert!(text.contains("62 f1 7d 48 e7"), "vmovntdq 存出字节不对: {text}");
+    assert!(text.contains("62 f2 7d 48 78 3b"), "vpbroadcastb zmm 字节不对: {text}");
+}
+
+/// asm 立即数里的 C 整型后缀必须折成数值，不能把整个表达式当符号名。
+///
+/// 现场：`arch/x86/include/asm/qspinlock_paravirt.h` 的 `PV_UNLOCK_ASM`
+///     "mov $" __stringify(_Q_LOCKED_VAL) ",%eax\n\t"
+/// 而 `include/asm-generic/qspinlock_types.h` 里
+///     #define _Q_LOCKED_VAL (1U << _Q_LOCKED_OFFSET)
+/// （`_Q_LOCKED_OFFSET` = 0）。stringify 之后内联汇编里是字面文本
+/// `mov $(1U << 0),%eax`；GAS 折成 `mov $1,%eax`。dcc 的立即数求值器只认
+/// 「数字 + 运算符」，`U` 一出现就整串落到 `Sym("(1U << 0)")` 分支，产物里出现
+/// `U (1U << 0)`，最终链接报 `undefined reference to '(1U << 0)'`
+/// （实测 `kernel/locking/qspinlock.o` 的 `.spinlock.text+0xc4`）。
+///
+/// 判据：
+///   * 三条后缀形态都折成 `$0x1/0x2/0x3`（与 GAS 实测一致）；
+///   * 未定义符号里不得出现 `1U` / `<<` 这样的表达式文本；
+///   * 反向对照 `$sym` 仍必须是一条 PC32 重定位（不能借本条把符号地址折成数值）。
+#[test]
+#[cfg(unix)]
+fn asm_immediate_c_integer_suffix_folds_to_number() {
+    let src = include_str!("../fixtures/c/asm_imm_c_suffix.c");
+    let (out, obj) = run_object_test_flags("asm-imm-suffix", src, &["-O2"]);
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+    let bytes = fs::read(&obj).expect("read .o");
+    let und: Vec<String> = elf64_syms_by_type(&bytes)
+        .iter()
+        .filter(|s| s.shndx == 0)
+        .map(|s| s.name.clone())
+        .collect();
+    assert!(
+        !und.iter().any(|n| n.contains("1U") || n.contains("<<")),
+        "C 后缀/移位表达式被当成了符号名，未定义符号: {und:?}"
+    );
+    for (func, imm) in [
+        ("asm_imm_u_suffix_shift", "$0x1,%eax"),
+        ("asm_imm_ul_suffix_hex", "$0x2,%eax"),
+        ("asm_imm_ull_suffix_dec", "$0x3,%eax"),
+    ] {
+        let movs = harness::objdump_insns_of(&obj, func, &["mov"]);
+        assert!(
+            movs.iter().any(|m| m.replace(' ', "").contains(imm)),
+            "{func}: 立即数没有折成 {imm}（仍是符号/RIP 相对？）实际: {movs:?}"
+        );
+    }
+    assert!(
+        und.iter().any(|n| n == "asm_sym_imm_target"),
+        "反向对照失败：`$asm_sym_imm_target` 的符号地址立即数被折掉了，未定义符号: {und:?}"
+    );
+    let _ = fs::remove_file(&obj);
+}

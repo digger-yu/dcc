@@ -1249,7 +1249,8 @@ impl Codegen {
                 self.mov_imm(dst, 0);
                 true
             },
-            // __builtin_object_size(ptr, type): 编译期对象大小，未知时 (size_t)-1
+            // __builtin_object_size(ptr, type): 编译期对象大小。未知按 type 取
+            // (size_t)-1（mode 0/1）或 0（mode 2/3）—— 极性由 const_eval 统一。
             "__builtin_object_size" => {
                 let type_arg = args
                     .get(1)
@@ -1257,13 +1258,15 @@ impl Codegen {
                     .unwrap_or(0);
                 let size = args
                     .first()
-                    .and_then(|p| const_eval::object_size(p, type_arg))
-                    .unwrap_or(-1);
+                    .map_or_else(|| const_eval::object_size_unknown(type_arg), |p| {
+                        const_eval::object_size_value(p, type_arg)
+                    });
                 self.mov_imm(dst, size);
                 true
             },
-            // __builtin_memcpy/__builtin_memmove: 内联 rep movsb (freestanding 无 libc)
-            "__builtin_memcpy" | "__builtin_memmove" => {
+            // __builtin_memcpy: 内联 rep movsb (freestanding 无 libc)。
+            // memcpy 语义要求源/目标不重叠，正向 rep movsb 即可。
+            "__builtin_memcpy" => {
                 if args.len() < 3 {
                     self.mov_imm(dst, 0);
                     return true;
@@ -1272,7 +1275,7 @@ impl Codegen {
                 self.gen_expr(&args[1], 6); // rsi = src
                 self.gen_expr(&args[0], 7); // rdi = dst
                 self.gen_expr(&args[2], 1); // rcx = n
-                                            // 保存 rdi 作为返回值 (memcpy/memmove 返回 dst)
+                                            // 保存 rdi 作为返回值 (memcpy 返回 dst)
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
                         op: crate::codegen::x86_64::opcode::StackOp::Push,
@@ -1294,6 +1297,82 @@ impl Codegen {
                             0,
                             crate::codegen::shared::asm_operand::Width::B64,
                         ),
+                    },
+                    &[],
+                )); // pop rax (返回值 = dst)
+                if dst != 0 {
+                    self.mov(dst, 0);
+                }
+                true
+            },
+            // __builtin_memmove: **必须**支持重叠（内核 FORTIFY 的 `memmove()`
+            // 宏最终就落到这里）。以前和 memcpy 共用一条正向 `rep movsb`，
+            // 当 dst > src 且区间重叠时会把源头部重复写满目标 —— 实测
+            // `mm/memblock.c` 的 `memmove(rgn + 1, rgn, …)` 把同一个 region
+            // 复制成 4 份、触发 `BUG_ON(this->base + this->size > next->base)`
+            // 卡死启动。这里按 glibc 语义分方向：
+            //   n == 0                          -> 直接返回
+            //   dst <= src                      -> 正向 rep movsb
+            //   dst >= src + n（无重叠）        -> 正向 rep movsb
+            //   否则（dst > src 且重叠）        -> std + 从尾部反向 rep movsb + cld
+            "__builtin_memmove" => {
+                use crate::codegen::shared::asm_operand::Width;
+                use crate::codegen::x86_64::opcode::{
+                    AluOp, NoArgOp, Operand, X86_64Opcode,
+                };
+                if args.len() < 3 {
+                    self.mov_imm(dst, 0);
+                    return true;
+                }
+                // 参数: dst(rdi=7), src(rsi=6), n(rcx=1)
+                self.gen_expr(&args[1], 6); // rsi = src
+                self.gen_expr(&args[0], 7); // rdi = dst
+                self.gen_expr(&args[2], 1); // rcx = n
+                // 保存 rdi 作为返回值 (memmove 返回 dst)
+                self.emit_insn(&Insn::new(
+                    X86_64Opcode::Stack {
+                        op: crate::codegen::x86_64::opcode::StackOp::Push,
+                        width: Width::B64,
+                        dst: Operand::Reg(7, Width::B64),
+                    },
+                    &[],
+                )); // push rdi
+                let l_fwd = self.fresh_label();
+                let l_done = self.fresh_label();
+                // if (n == 0) goto done
+                self.emit_insn(&Insn::test_rm_reg(Width::B64, 1, 1)); // test rcx, rcx
+                self.jmp_rel32(&l_done, JumpKind::Je);
+                // if (dst <= src) goto forward
+                self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Cmp, Width::B64, 7, 6)); // cmp rdi, rsi
+                self.jmp_rel32(&l_fwd, JumpKind::Jbe);
+                // r8 = src + n；if (dst >= r8) goto forward（无重叠）
+                self.mov(8, 6); // r8 = rsi
+                self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, 8, 1)); // add r8, rcx
+                self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Cmp, Width::B64, 7, 8)); // cmp rdi, r8
+                self.jmp_rel32(&l_fwd, JumpKind::Jae);
+                // 重叠且 dst > src：rsi/rdi 指向各自最后一个字节，反向拷。
+                // （Lea 的 SIB 形态当前只支持 disp=0，这里用 add/sub 两步算
+                //   reg + rcx - 1，避免发不出的 LEA 被静默丢掉。）
+                for reg in [6u8, 7u8] {
+                    self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, reg, 1)); // add reg, rcx
+                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(5, reg, 1)); // sub reg, 1
+                }
+                self.emit_insn(&Insn::noarg(NoArgOp::Std)); // std
+                self.emit_insn(&Insn::noarg(NoArgOp::RepMovsb)); // rep movsb (反向)
+                // `emit_insn` 默认会省掉「冗余 cld」（本单元没有能弄脏 DF 的 asm 时），
+                // 但这里刚刚自己 `std` 过，这条 cld 是 ABI 必需的，不能省。
+                self.asm_sets_direction = true;
+                self.emit_insn(&Insn::noarg(NoArgOp::Cld)); // cld（恢复 DF=0）
+                self.jmp_rel32(&l_done, JumpKind::Jmp);
+                self.label(&l_fwd);
+                // 正向路径：函数入口 ABI 保证 DF=0，无需 cld。
+                self.emit_insn(&Insn::noarg(NoArgOp::RepMovsb));
+                self.label(&l_done);
+                self.emit_insn(&Insn::new(
+                    X86_64Opcode::Stack {
+                        op: crate::codegen::x86_64::opcode::StackOp::Pop,
+                        width: Width::B64,
+                        dst: Operand::Reg(0, Width::B64),
                     },
                     &[],
                 )); // pop rax (返回值 = dst)
@@ -6788,7 +6867,8 @@ impl Codegen {
                 true
             },
             // __builtin_dynamic_object_size: dynamic variant of object_size.
-            // At compile time, falls back to the same compile-time analysis.
+            // parser 已在解析期折叠成常量；这里保留同一条求值路径作兜底
+            // （未知时 mode 0/1 → (size_t)-1，mode 2/3 → 0）。
             "__builtin_dynamic_object_size" => {
                 let type_arg = args
                     .get(1)
@@ -6796,8 +6876,9 @@ impl Codegen {
                     .unwrap_or(0);
                 let size = args
                     .first()
-                    .and_then(|p| const_eval::object_size(p, type_arg))
-                    .unwrap_or(-1);
+                    .map_or_else(|| const_eval::object_size_unknown(type_arg), |p| {
+                        const_eval::object_size_value(p, type_arg)
+                    });
                 self.mov_imm(dst, size);
                 true
             },

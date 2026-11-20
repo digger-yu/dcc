@@ -22,6 +22,13 @@ pub struct EmitOptions<'a> {
 
     // Debug and diagnostics
     pub debug_level: u8,
+    /// `-gmlt` / `-gline-tables-only`：只发 `.debug_line`，**不发**类型/变量/子程序 DIE。
+    ///
+    /// 为什么必须区分开：内核在 `CONFIG_AUTOFDO_CLANG` 下递 `-gmlt`，它的意思就是
+    /// 「行号表而已」。dcc 以前按 `-g`（全量 DWARF）接，于是 kernel TU（几千个结构体
+    /// 全从头文件里带进来）在 `build_dwarf_cu` 里递归展开类型 DIE，`init/main.c` 实测
+    /// 峰值 15.5 GB 被 OOM 杀 —— 而这整片内存对 `-gmlt` 的语义来说本就不该存在。
+    pub debug_line_tables_only: bool,
     /// `-O0..-O3` 的档位。发射侧需要它的理由不是「要不要优化」，而是几条
     /// **只在有优化时才成立**的形状护栏：区内家（S4）与 A2 标签汇合在 -O0 下
     /// 必须整体关——那一档连累活分析都不跑，「这个槽在本区内会不会再被写」根本没有

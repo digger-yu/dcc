@@ -205,12 +205,19 @@ mod backend {
             };
             let dbg_opts = crate::debug::DebugOptions {
                 level: opts.debug_level,
+                line_tables_only: opts.debug_line_tables_only,
                 dwarf_version: opts.dwarf_version,
                 source_name: opts.source_name.clone(),
                 arch: crate::debug::ArchKind::Mips64,
                 ..crate::debug::DebugOptions::default()
             };
-            let cu = crate::codegen::build_dwarf_cu(module, &opts.source_name, &func_pcs, vec![]);
+            let cu = crate::codegen::build_dwarf_cu(
+            module,
+            &opts.source_name,
+            &func_pcs,
+            vec![],
+            opts.debug_line_tables_only,
+        );
             let dbg = crate::debug::build_dwarf_full(cu, &dbg_opts);
             let extra_secs = crate::debug::dwarf_elf_sections(&dbg);
             // 不再在这里手工 push `.debug_info`：它与 `extra_secs`（来自
@@ -240,7 +247,7 @@ mod backend {
 
         if opts.sanitizers.any() {
             cg.push_extra_section(elf::ElfSection {
-                name: ".dcc.san_info".to_string(),
+                name: ".discard.dcc.san_info".to_string(),
                 data: crate::sanitizer::sanitizer_metadata(opts.sanitizers),
                 ty: elf::SHT_PROGBITS,
                 flags: 0,

@@ -817,8 +817,12 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_hexdigit() {
                         self.bump();
-                    } else if c == b'.' && !is_float {
-                        // hex float: 0x1.5p3
+                    } else if c == b'.'
+                        && !is_float
+                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
+                    {
+                        // hex float: 0x1.5p3；紧跟 `...` 时留着给 Ellipsis
+                        // (GNU case range: `case 0x10...0x20:`)
                         is_float = true;
                         self.bump();
                     } else {
@@ -868,7 +872,12 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_digit() {
                         self.bump();
-                    } else if c == b'.' && !is_float {
+                    } else if c == b'.'
+                        && !is_float
+                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
+                    {
+                        // `1...3` 里的 `.` 属于 GNU case range 的 `...`，
+                        // 不能当小数点吞掉（否则变 FloatLit `1.`）。
                         is_float = true;
                         self.bump();
                     } else {

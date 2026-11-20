@@ -340,8 +340,19 @@ impl Codegen {
         }
 
         // -mrecord-mcount: generate __mcount_loc section
-        if matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount)
-            && !self.mcount_loc_entries.is_empty()
+        //
+        // 判据只看开关，不再看 ftrace_mode：`-mrecord-mcount` 在 CLI 侧已经
+        // 与插桩模式解耦（内核的命令行是 `-pg -mrecord-mcount -mfentry`，
+        // 单枚举会被最后一个旗标覆盖）。
+        //
+        // **entries 为空也要发节**：本旗标的契约是「生成 __mcount_loc 表」，
+        // 表里有没有站点取决于是否同时开了插桩（-pg/-mfentry）。vdso 这类
+        // TU 会过滤掉插桩旗标而保留本旗标（见 emit/functions.rs 里 ftrace
+        // 分支的注释），此时空表是正常产物；旧实现在这里连带把整节漏掉，
+        // 单独 `-mrecord-mcount` 编译的 .o 完全查不到 __mcount_loc
+        // （tests/integration/c_kernel.rs::ftrace_modes_compile）。
+        if self.target.record_mcount
+            || matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount)
         {
             let mut mcount_data = Vec::with_capacity(self.mcount_loc_entries.len() * 8);
             for &call_pc in &self.mcount_loc_entries {
@@ -360,21 +371,23 @@ impl Codegen {
             // Create relocations: each entry is R_X86_64_64 relative to .text section
             // .text section symbol will be at sym_index 1 (after null symbol)
             // We use symbol name ".text" which will be resolved later
-            let mut mcount_relas = Vec::new();
-            for (i, &call_pc) in self.mcount_loc_entries.iter().enumerate() {
-                mcount_relas.push(ElfRela {
-                    offset: (i * 8) as u64,
-                    sym_index: 0, // .text section sym, patched below
-                    rel_type: R_X86_64_64,
-                    addend: call_pc as i64,
+            if !self.mcount_loc_entries.is_empty() {
+                let mut mcount_relas = Vec::new();
+                for (i, &call_pc) in self.mcount_loc_entries.iter().enumerate() {
+                    mcount_relas.push(ElfRela {
+                        offset: (i * 8) as u64,
+                        sym_index: 0, // .text section sym, patched below
+                        rel_type: R_X86_64_64,
+                        addend: call_pc as i64,
+                    });
+                }
+                // Store for later processing; target_sec_index = 7 + sec_idx
+                self.extra_rela_sections.push(ExtraRelaSection {
+                    name: ".rela__mcount_loc".to_string(),
+                    relocations: mcount_relas,
+                    target_sec_index: 7 + sec_idx as u32,
                 });
             }
-            // Store for later processing; target_sec_index = 7 + sec_idx
-            self.extra_rela_sections.push(ExtraRelaSection {
-                name: ".rela__mcount_loc".to_string(),
-                relocations: mcount_relas,
-                target_sec_index: 7 + sec_idx as u32,
-            });
         }
 
         // 函数定义符号 (包括嵌套函数)
@@ -448,6 +461,27 @@ impl Codegen {
                     local_syms.push(sym);
                 }
                 continue;
+            }
+            // `.globl name` 点名、但本 TU 既无标号也无 pushsection 定义：GAS 会为它
+            // 发一条 **GLOBAL UND**（`asm(".globl foo")` 单独一条也留下 `U foo`）。
+            //
+            // 内核 `arch/x86/include/asm/xen/hypercall.h:97` 的
+            // `__ADDRESSABLE_xen_hypercall` 就是这一形：
+            //     .global __SCK__xen_hypercall; call __SCT__xen_hypercall
+            // —— static_call 的**键**由定义该 static_call 的 TU 提供，本 TU 只需
+            // 把名字宣告成 global。不发光 UND 的话 objtool 的 static_call 校验
+            // 查不到键，直接 `can't find static_call_key symbol`（实测
+            // `arch/x86/xen/time.o` 以 255 失败，挡在 vmlinux 链接前）。
+            if self.global_asm_exports.contains(&name) {
+                global_syms.push(ElfSym {
+                    name,
+                    section: SHN_UNDEF,
+                    value: 0,
+                    size: 0,
+                    bind: STB_GLOBAL,
+                    ty: STT_NOTYPE,
+                    visibility: STV_DEFAULT,
+                });
             }
         }
         for decl in &prog.decls {
@@ -579,11 +613,23 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Func(f) = decl {
                 if let Some(ref alias_target) = f.alias_name {
-                    // 找到目标函数的符号，创建别名指向同一位置
-                    if let Some(target_sym) = global_syms
-                        .iter()
-                        .find(|s| s.name == *alias_target)
-                        .or_else(|| local_syms.iter().find(|s| s.name == *alias_target))
+                    // 找到目标函数的符号，创建别名指向同一位置。
+                    //
+                    // **必须优先挑有定义的条目**：同一 TU 里 `struct mtd_info
+                    // *cfi_cmdset_0002(struct map_info *, int);` 这样的文件作用域原型会先
+                    // 登一条 `SHN_UNDEF` 条目，而定义在后面才 push。旧写法 `find` 只按名字
+                    // 取第一个，于是别名继承的 section/value/size 全是 0 —— 产物里
+                    // `cfi_cmdset_0006`/`cfi_cmdset_0701` 变成未定义符号，modpost 直接报
+                    // `"cfi_cmdset_0006" [drivers/mtd/chips/cfi_cmdset_0002.ko] was exported
+                    // without definition`（allmodconfig round 16）。
+                    let pick = |syms: &[ElfSym]| -> Option<ElfSym> {
+                        syms.iter()
+                            .find(|s| s.name == *alias_target && s.section != SHN_UNDEF)
+                            .or_else(|| syms.iter().find(|s| s.name == *alias_target))
+                            .cloned()
+                    };
+                    if let Some(target_sym) =
+                        pick(&global_syms).or_else(|| pick(&local_syms))
                     {
                         let alias_sym = ElfSym {
                             name: f.name.name.clone(),
@@ -756,23 +802,43 @@ impl Codegen {
         for decl in &prog.decls {
             if let Decl::Var(v) = decl {
                 if let Some(ref alias_target) = v.alias_name {
-                    if let Some(target_sym) = global_syms
-                        .iter()
-                        .find(|s| s.name == *alias_target)
-                        .or_else(|| local_syms.iter().find(|s| s.name == *alias_target))
+                    // 同上面函数别名：优先取有定义的条目，避免继承到文件作用域原型留下的
+                    // `SHN_UNDEF` 条目（section/value/size 全 0）。
+                    let pick = |syms: &[ElfSym]| -> Option<ElfSym> {
+                        syms.iter()
+                            .find(|s| s.name == *alias_target && s.section != SHN_UNDEF)
+                            .or_else(|| syms.iter().find(|s| s.name == *alias_target))
+                            .cloned()
+                    };
+                    if let Some(target_sym) =
+                        pick(&global_syms).or_else(|| pick(&local_syms))
                     {
                         let alias_sym = ElfSym {
                             name: v.name.name.clone(),
                             section: target_sym.section,
                             value: target_sym.value,
                             size: target_sym.size,
-                            // 同上：变量别名也得分到声明的弱绑定（`__weak`
-                            // `struct foo bar __attribute__((alias("baz")))`）。
-                            bind: if v.is_weak { STB_WEAK } else { STB_GLOBAL },
+                            // 绑定继承声明自己：`__weak` → WEAK；`static` → LOCAL
+                            // （内核 MODULE_DEVICE_TABLE 的
+                            //   `static typeof(name) sym __attribute__((used, alias(...)))`
+                            // 在每个 TU 都有一份，发成 GLOBAL 会让 ld 报
+                            // multiple definition —— msm.o 的 dsi.o 与
+                            // adreno_device.o 就卡在这里）；其余 → GLOBAL。
+                            bind: if v.is_weak {
+                                STB_WEAK
+                            } else if v.is_static {
+                                STB_LOCAL
+                            } else {
+                                STB_GLOBAL
+                            },
                             ty: STT_OBJECT,
                             visibility: STV_DEFAULT,
                         };
-                        global_syms.push(alias_sym);
+                        if v.is_static {
+                            local_syms.push(alias_sym);
+                        } else {
+                            global_syms.push(alias_sym);
+                        }
                     }
                 }
             }
@@ -1173,6 +1239,53 @@ impl Codegen {
                 s.section != SHN_UNDEF
                     || s.bind == STB_WEAK
                     || referenced.contains(&s.name)
+                    // **`.globl`/`.global` 显式点名的名字例外**：上面那条「只留被重定位
+                    // 引到的 UND」描述的是**隐式**未定义引用（GAS 对 `extern x;` 根本不发
+                    // UND），而显式 `.globl foo` 是用户直接要求「这个名字进符号表」——
+                    // GAS 无论有没有重定位都留一条 `U foo`。
+                    //
+                    // 命中过的形状：`arch/x86/include/asm/xen/hypercall.h:97` 的
+                    // `__ADDRESSABLE_xen_hypercall` 只写 `.global __SCK__xen_hypercall`，
+                    // 没有任何 `.quad` 引用它（.static_call_sites 由 objtool 后生成），
+                    // 过滤掉后 objtool 报
+                    // `static_call: can't find static_call_key symbol`（实测 time.o）。
+                    || self.global_asm_exports.contains(&s.name)
+            });
+        }
+        // `static` 函数的前向声明（`static bio_end_io_t lbmIODone;`）会被
+        // 登记成一条 GLOBAL UND，而本 TU 后面又有 LOCAL 定义。上面的 retain
+        // 只过滤 global_syms，这类条目却落在 local_syms 里（进哪个列表看
+        // VarDecl.is_static，bind 却按 extern 声明算成 GLOBAL）。产物于是同时
+        // 有 `GLOBAL UND lbmIODone` 与 `LOCAL FUNC lbmIODone`：重定位都绑到
+        // 后者、运行没问题，但 modpost 只读符号表，报
+        // `"lbmIODone" [fs/jfs/jfs.ko] undefined!`。定义存在时删掉 UND。
+        {
+            let defined: std::collections::HashSet<String> = local_syms
+                .iter()
+                .chain(global_syms.iter())
+                .filter(|s| s.section != SHN_UNDEF)
+                .map(|s| s.name.clone())
+                .collect();
+            local_syms.retain(|s| {
+                s.section != SHN_UNDEF || s.bind == STB_WEAK || !defined.contains(&s.name)
+            });
+        }
+        // `static` 函数的前向声明（`static bio_end_io_t lbmIODone;`）会被
+        // 登记成一条 GLOBAL UND，而本 TU 后面又有 LOCAL 定义。上面的 retain
+        // 只过滤 global_syms，这类条目却落在 local_syms 里（进哪个列表看
+        // VarDecl.is_static，bind 却按 extern 声明算成 GLOBAL）。产物于是同时
+        // 有 `GLOBAL UND lbmIODone` 与 `LOCAL FUNC lbmIODone`：重定位都绑到
+        // 后者、运行没问题，但 modpost 只读符号表，报
+        // `"lbmIODone" [fs/jfs/jfs.ko] undefined!`。定义存在时删掉 UND。
+        {
+            let defined: std::collections::HashSet<String> = local_syms
+                .iter()
+                .chain(global_syms.iter())
+                .filter(|s| s.section != SHN_UNDEF)
+                .map(|s| s.name.clone())
+                .collect();
+            local_syms.retain(|s| {
+                s.section != SHN_UNDEF || s.bind == STB_WEAK || !defined.contains(&s.name)
             });
         }
         self.symbols.clear();

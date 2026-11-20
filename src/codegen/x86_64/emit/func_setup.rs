@@ -1973,6 +1973,23 @@ impl Codegen {
         }
     }
 
+    /// 剥开 sanitizer 插桩给左值加的包装（`Comma(check, lvalue)`）。
+    ///
+    /// KASAN 把 `s.bf++` 的 `s.bf` 改写成 `(kasan_check(&s.bf), s.bf)`；发射侧在
+    /// `increment.rs::gen_inc_dec` 与 `dispatch.rs` 的赋值分支都有同样的剥壳，扫描侧
+    /// 不剥就会把「位域自增」判成 0 层——`fs/lockd/clntlock.c` 的
+    /// `if (!host->h_reclaiming++)` 正是这样把 `bf_rmw_reserve` 算成 0，到发射期
+    /// `bf_rmw_slot` 直接断言。
+    fn bf_rmw_strip_sanitizer_wrappers(mut e: &Expr) -> &Expr {
+        use crate::ast::Expr as E;
+        loop {
+            match e {
+                E::Comma { r, .. } => e = r.as_ref(),
+                _ => return e,
+            }
+        }
+    }
+
     /// 本表达式是不是一个「会被物化到帧底带上的 ≤16B 聚合 rvalue」。
     ///
     /// 为什么不按「所有 struct/union 类型的表达式」算：那会把 `s.a = 1` 这类纯 lvalue
@@ -2081,11 +2098,15 @@ impl Codegen {
         // （`parser.rs` 的「类型稍后由上下文确定」），真类型在声明上——
         // 那份判据在 `bf_rmw_depth_item` 的 `Decl::Var` 臂。
         let is_site = match e {
-            E::Assign { l, .. } => Self::member_names_bitfield(l),
+            E::Assign { l, .. } => {
+                Self::member_names_bitfield(Self::bf_rmw_strip_sanitizer_wrappers(l))
+            },
             E::PreInc { e: x, .. }
             | E::PostInc { e: x, .. }
             | E::PreDec { e: x, .. }
-            | E::PostDec { e: x, .. } => Self::member_names_bitfield(x),
+            | E::PostDec { e: x, .. } => {
+                Self::member_names_bitfield(Self::bf_rmw_strip_sanitizer_wrappers(x))
+            },
             E::CompoundLit { ty, .. } => Self::type_contains_bitfield(ty),
             _ => false,
         };
@@ -2815,28 +2836,67 @@ impl Codegen {
 
     /// 类型树里携带的 VLA 维度表达式中的自由标识符。与 `late_need_type`
     /// 同骨架, 但收集 Ident 元组而非 LateNeed 计数 (pr99324)。
+    ///
+    /// **共享子图必须只展开一次**：C 的类型图不是树。内核里 `struct sock`(113
+    /// 字段) / `sk_buff`(28) / `sctp_transport`(56) 互相指针引用，同一叶子被成千上万条
+    /// 路径共享。修复前这里每次遇到指针都重新展开整张子图，复杂度是**路径数**（指数级）
+    /// 而不是字段数 —— 实测 `net/sctp/sm_statefuns.c` 纯用户态飞行 3 小时后仍未
+    /// 结束（utime 只涨、voluntary_ctxt 不涨、无任何输出），`net/bridge/br_multicast.c`
+    /// 同理；它的栈深是有界的（~64 层）且 RSS 不涨，因为不是死循环而是指数展开。
+    /// 同一个返回地址反复出现在栈上（每轮都重新展开同一个子图）是它的指纹。
+    ///
+    /// 两道闸：`stack` 判**真自引用**（`struct list_head { struct list_head *next; }`，
+    /// 命中时该记录仍在当前递归路径上），`done` 去重**已完整扫过的记录**
+    /// （字段表按记录共享 `Arc`，扫一遍的结果与路径无关）。`late_need_type` 早就有
+    /// 同义的同 `ty_seen`，这条同级路径漏了。
     fn collect_free_idents_type(ty: &Type, out: &mut Vec<(String, Type)>) {
+        let mut done: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = Vec::new();
+        Self::collect_free_idents_type_seen(ty, out, &mut done, &mut stack);
+    }
+
+    fn collect_free_idents_type_seen(
+        ty: &Type,
+        out: &mut Vec<(String, Type)>,
+        done: &mut HashSet<usize>,
+        stack: &mut Vec<usize>,
+    ) {
         match ty {
             Type::Ptr(q)
             | Type::Complex(q)
             | Type::Imaginary(q)
             | Type::Vector(q, _)
-            | Type::Atomic(q) => Self::collect_free_idents_type(&q.base, out),
+            | Type::Atomic(q) => Self::collect_free_idents_type_seen(&q.base, out, done, stack),
             Type::Array(elem, ArraySize::Var(se)) => {
                 Self::collect_free_idents_expr(se, out);
-                Self::collect_free_idents_type(&elem.base, out);
+                Self::collect_free_idents_type_seen(&elem.base, out, done, stack);
             },
-            Type::Array(elem, _) => Self::collect_free_idents_type(&elem.base, out),
+            Type::Array(elem, _) => Self::collect_free_idents_type_seen(&elem.base, out, done, stack),
             Type::Func(ret, params) => {
-                Self::collect_free_idents_type(&ret.base, out);
+                Self::collect_free_idents_type_seen(&ret.base, out, done, stack);
                 for p in params {
-                    Self::collect_free_idents_type(&p.base, out);
+                    Self::collect_free_idents_type_seen(&p.base, out, done, stack);
                 }
             },
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
-                for f in fields.iter() {
-                    Self::collect_free_idents_type(&f.ty, out);
+            Type::Struct(name, fields, _, _) | Type::Union(name, fields, _, _) => {
+                let key = std::sync::Arc::as_ptr(fields) as usize;
+                if stack.contains(&key) {
+                    // `DCC_TYPE_CYCLE_TRACE=1` 时把回指自己的记录名打出来：这是诊断
+                    // 「哪张类型图带了环」的唯一手段，平时不产生任何输出。
+                    static CYCLE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *CYCLE_TRACE.get_or_init(|| std::env::var_os("DCC_TYPE_CYCLE_TRACE").is_some()) {
+                        eprintln!("[type-cycle] {name} fields={}", fields.len());
+                    }
+                    return;
                 }
+                if !done.insert(key) {
+                    return;
+                }
+                stack.push(key);
+                for f in fields.iter() {
+                    Self::collect_free_idents_type_seen(&f.ty, out, done, stack);
+                }
+                stack.pop();
             },
             _ => {},
         }
@@ -3885,10 +3945,17 @@ impl Codegen {
             insn.gas_text = Some(format!("mov {}(%r13), %rsp", anchor_off));
             self.emit_insn(&insn);
         } else {
-            // P11: 这一条必须保留 0x49 0x8b 0xe5 形式（mov r/m64,r64 中 rsp 是 r/m，需
-            // REX.B=1 扩展 r13/r/m）。走 `mov_rm_reg` 的 0x89 形式会发出不同的 REX 字节，
-            // 而依赖这份字节形的快照会当场对不上。
-            self.emit_insn(&Insn::raw_with_gas(&[0x49, 0x8b, 0xe5], "mov %r13, %rsp"));
+            // 编码取 0x89 方向（`4c 89 ec`：REX.WR + ModRM.reg=r13、ModRM.r/m=rsp），
+            // 而不是等价的 0x8B 方向（`49 8b e5`）。两个方向语义完全相同，差别只在
+            // objtool 的 x86 解码器（`tools/objtool/arch/x86/decode.c`）：0x8B 只为
+            // `mov disp(%rbp|%rsp), reg` 发 stack op，`mov reg,reg` 这一形整条漏掉，
+            // 于是这条恢复在 objtool 眼里不存在 —— CFA 停在「帧已分配」状态，每个走
+            // 旧式尾声的函数都在 ret 处报 `return with modified stack frame`，而
+            // `--orc` 正好拿这份错状态生成 `.orc_unwind` ⇒ 栈回溯错。0x89 的
+            // `mov reg,reg` 解码器有处理（dest=ModRM.r/m、src=ModRM.reg），check.c
+            // 的 `mov %reg, %rsp` 分支据此用序言 `mov %rsp,%r13` 记下的 vals[r13]
+            // 复位 CFA/stack_size。实测：内核旗标产物三处替换后 objtool rc=0。
+            self.emit_insn(&Insn::raw_with_gas(&[0x4c, 0x89, 0xec], "mov %r13, %rsp"));
         }
         // 上面的三种形状里，只有 add 那一条是「按字节退回」；旧式那两条都是「从帧基读回」，
         // 两者对 `stack_shift` 这本账是同一个终点（帧基 + 弹回 r13 的那一格），所以下面
@@ -4067,6 +4134,27 @@ mod tests {
         assert_eq!(none, 0, "没有任何 Spill 家时带必须是 0");
     }
 
+    /// 位域自增是 RMW 站点：扫描必须给 1 层，否则发射期 `bf_rmw_slot` 断言。
+    /// 带 sanitizer 插桩时操作数会被包成 `PostInc{ e: Comma(check, lvalue) }`
+    /// （`fs/lockd/clntlock.c` 的 `!host->h_reclaiming++`），剥壳见
+    /// `bf_rmw_strip_sanitizer_wrappers`；该形态由内核实编覆盖。
+    #[test]
+    fn bitfield_inc_counts_as_rmw_site() {
+        let n = Codegen::late_need(&body_of(
+            "struct S{ unsigned bf:1; unsigned x; };\n\
+             int f(struct S *p){ return !p->bf++; }",
+            "f",
+        ));
+        assert_eq!(n.bf_rmw_depth, 1, "位域自增必须占一层 RMW 带");
+        // 反向对照：普通标量成员自增不占位域带。
+        let n = Codegen::late_need(&body_of(
+            "struct S{ unsigned bf:1; unsigned x; };\n\
+             int f(struct S *p){ return !p->x++; }",
+            "f",
+        ));
+        assert_eq!(n.bf_rmw_depth, 0, "非位域成员自增不得计费");
+    }
+
     /// §11.23 步 2：晚分配预算的四族各自都能被静态数出来，而且与发射期实际发生的
     /// `register_var` 同口径（同一份语料的名字级对账住在
     /// `.work_tmp/p12_base/late_family_census.sh`：那里逐笔验证「实际晚分配的名字集合」
@@ -4199,5 +4287,98 @@ mod tests {
             0,
             "标量经指针赋值不得当聚合地址槽计费"
         );
+    }
+
+    fn test_ptr_to(base: Type) -> Type {
+        Type::Ptr(Box::new(QualType {
+            base,
+            quals: QualifierFlags::empty(),
+            addr_space: AddrSpace::None,
+        }))
+    }
+
+    fn test_field(name: &str, ty: Type) -> Field {
+        Field {
+            name: name.to_string(),
+            ty,
+            offset: 0,
+            bit_width: None,
+            bit_offset: 0,
+            quals: QualifierFlags::empty(),
+            ptr_quals: Vec::new(),
+            field_align: None,
+            field_packed: false,
+        }
+    }
+
+    fn test_span() -> crate::diagnostics::Span {
+        crate::diagnostics::Span::point("t.c", 1, 1)
+    }
+
+    /// 共享类型 DAG 必须只展开一次。
+    ///
+    /// 内核的类型图不是树：`struct sock`(113 字段)/`sk_buff`(28)/`sctp_transport`(56)
+    /// 互相指针引用，同一叶子被成千上万条路径共享。修复前
+    /// `collect_free_idents_type` 每次遇到指针都重新展开整张子图，代价是**路径数**
+    /// （指数级）——`net/sctp/sm_statefuns.c` 因此飞行 3 小时仍未结束，而栈深有界
+    /// （~64 层）、RSS 不涨，不是死循环。
+    #[test]
+    fn collect_free_idents_type_dedupes_shared_type_dag() {
+        // 叶子：字段是 `char arr[n]`（VLA），维度里的 `n` 就是被收集的 Ident，便于计数。
+        let n_expr = Expr::Ident {
+            name: Ident {
+                name: "n".to_string(),
+                span: test_span(),
+            },
+            span: test_span(),
+            ty: Type::Int,
+        };
+        let leaf_arr = Type::Array(
+            Box::new(QualType {
+                base: Type::Int,
+                quals: QualifierFlags::empty(),
+                addr_space: AddrSpace::None,
+            }),
+            ArraySize::Var(Box::new(n_expr)),
+        );
+        let mut cur = Type::Struct(
+            "leaf".to_string(),
+            std::sync::Arc::new(vec![test_field("arr", leaf_arr)]),
+            8,
+            false,
+        );
+        // 20 层二叉共享：到叶子的路径数是 2^20。
+        for i in 0..20 {
+            cur = Type::Struct(
+                format!("a{i}"),
+                std::sync::Arc::new(vec![
+                    test_field("p", test_ptr_to(cur.clone())),
+                    test_field("q", test_ptr_to(cur.clone())),
+                ]),
+                8,
+                false,
+            );
+        }
+        let mut out: Vec<(String, Type)> = Vec::new();
+        Codegen::collect_free_idents_type(&cur, &mut out);
+        assert_eq!(
+            out.len(),
+            1,
+            "共享叶子只能被收集一次（不去重时是 2^20 条路径）"
+        );
+    }
+
+    /// 真自引用记录（`struct list_head { struct list_head *next; }`）必须被切断：
+    /// 记录仍在当前递归路径上时直接返回。这里预先把字段表压进 `stack`，模拟
+    /// 「正展开自己又遇到自己」的那一瞬。
+    #[test]
+    fn collect_free_idents_type_stops_at_self_referential_record() {
+        let fields = std::sync::Arc::new(vec![test_field("next", Type::Int)]);
+        let ty = Type::Struct("list_head".to_string(), fields.clone(), 8, false);
+        let mut done: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = vec![std::sync::Arc::as_ptr(&fields) as usize];
+        let mut out: Vec<(String, Type)> = Vec::new();
+        Codegen::collect_free_idents_type_seen(&ty, &mut out, &mut done, &mut stack);
+        assert!(out.is_empty(), "栈上命中时必须直接返回，不得再展开字段");
     }
 }

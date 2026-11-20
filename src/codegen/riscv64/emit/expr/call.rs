@@ -99,9 +99,20 @@ impl Riscv64Codegen {
             self.li_a0(value);
             return;
         }
-        // __builtin_object_size(ptr, type): 未知时返回 (size_t)-1
+        // __builtin_object_size(ptr, type): parser 已折叠成常量；IR 兜底按
+        // `type & 2` 给出未知值 —— mode 0/1 → (size_t)-1，mode 2/3 → 0。
+        // 极性必须与 x86_64 / aarch64 / const_eval 一致。
         if callee == "__builtin_object_size" || callee == "__builtin_dynamic_object_size" {
-            self.li_a0(-1);
+            let mode = args
+                .get(1)
+                .and_then(|a| a.literal.as_ref())
+                .and_then(|l| match l {
+                    ExprLiteral::Int(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let unknown = crate::const_eval::object_size_unknown(mode);
+            self.li_reg(10, unknown as i32);
             return;
         }
         // __builtin_mul_loop: 非标准, 返回 0
