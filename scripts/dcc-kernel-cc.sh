@@ -2,14 +2,62 @@
 # dcc 内核编译包装: 对基础设施文件用 gcc, 其余用 dcc
 # 顺便过滤掉传给 gcc 的 clang 专属 -f 标志 (否则 gcc 会失败)
 set -euo pipefail
-DCC_BIN="${DCC_BIN:-/root/dcc/target/release/dcc}"
+DCC_BIN="${DCC_BIN:-}"
+# 内核全量构建动辄几十小时，期间 dcc 本身还要改缺陷。cargo 会重写
+# `target/release/dcc`，与正在跑的构建存在竞争（实测：重建窗口里 make 拉起的
+# TU 报出位置错乱的解析错误）。所以内核构建默认用冻结副本 `bin/dcc-kernel`：
+# 重新编译后先跑测试，用 `cp + mv` 原子替换冻结副本才让构建看见新版本。
+if [ -z "$DCC_BIN" ]; then
+    if [ -x /root/dcc/bin/dcc-kernel ]; then
+        DCC_BIN=/root/dcc/bin/dcc-kernel
+    else
+        DCC_BIN=/root/dcc/target/release/dcc
+    fi
+fi
 # kbuild 会在别的 cwd 里调本包装器（kconfig 的 `scripts/cc-version.sh $(CC)`），
 # 带 `/` 的相对 DCC_BIN 在那里不存在，症状是「unknown C compiler」而非法错。
 case "$DCC_BIN" in
     */*) DCC_BIN=$(readlink -f "$DCC_BIN") ;;
 esac
 
-# 过滤 clang-only 标志 (gcc 和 dcc 都不认识)
+# `-mllvm` / `--mllvm=` 是 LLVM 后端的私有开关（内核 `scripts/Makefile.autofdo` 在
+# `CONFIG_AUTOFDO_CLANG` 下无条件递过来），dcc 不是 LLVM，这组开关只影响调试信息
+# 的 discrimin ——— 成对丢掉，不要把它当未知旗标砸在命令行上。
+_keep=()
+_skip_next=false
+for _a in "$@"; do
+    if $_skip_next; then _skip_next=false; continue; fi
+    case "$_a" in
+        -mllvm) _skip_next=true ;;
+        --mllvm=*) ;;
+        *) _keep+=("$_a") ;;
+    esac
+done
+set -- "${_keep[@]}"
+
+# 过滤 dcc 真正不认的旗标。
+#
+# 这张名单曾经长得多（`-fstack-clash-protection`、`-mfentry`、
+# `-fpatchable-function-entry=*`、`-mstack-protector-guard-reg=*` …），当时是为「委托 gcc」
+# 清路。gcc 出口已经拆掉，名单却没跟着收，于是**变成了纯粹的静默降级源**：逐个旗标实测
+# （`dcc -c -O2 <flag>` 看 stderr 是否有 `unknown -f option ignored`）后，只有三条 dcc
+# 至今不认，其余早已实现，而被吞掉的代价不小：
+#
+#   * `-mstack-protector-guard-reg=gs -mstack-protector-guard-symbol=__ref_stack_chk_guard`
+#     被吞 ⇒ dcc 退回 `%fs:0x28` 形态。内核里 `%fs` 基址是 0（不是 glibc 的 TLS 指针），
+#     任何带金丝雀的函数首次读 guard 就取到地址 0x28 ⇒ 开 `-fstack-protector-strong`
+#     的内核连 `start_kernel` 都进不去。这是**致命**的一条。
+#   * `-fpatchable-function-entry=16,16` 被吞 ⇒ `CONFIG_FTRACE` 的函数入口 NOP 区不存在，
+#     ftrace/`-mfentry` 全树失效（`__fentry__` 站点数为 0）。
+#   * `-ftrivial-auto-var-init=zero` 被吞 ⇒ `CONFIG_INIT_STACK_ALL_ZERO` 名存实亡。
+#
+# 留在名单里的五条各自都有「实现了才敢放行」的门槛，暂缺；缺的是缓解/加固/调试信息，
+# 不是正确性：
+#   `-mharden-sls=all` / `-fharden-sls=all`（间接分支后补 int3）、
+#   `-fzero-call-used-regs=used-gpr`（返回前清零用过的通用寄存器）、
+#   `-frandomize-layout-seed-file=<f>`（CONFIG_RANDSTRUCT 的结构体布局随机化；
+#     丢掉只会让布局确定，不影响任何跨 TU 一致性）、
+#   `-fdebug-info-for-profiling`（采样分析的判别位；与 -gmlt 的行表无关）。
 filter_clang_flags() {
     local -n _out=$1
     shift
@@ -19,27 +67,11 @@ filter_clang_flags() {
         # 把它吐掉会让探测报「支持」而真编译时被丢弃 ⇒ 所有函数都不对齐，`vmlinux` 的
         # 函数边界与 gcc 产物完全不同（而 `CONFIG_FUNCTION_ALIGNMENT=16` 本该是 16）。
         case "$a" in
-            -fms-anonymous-structs|\
-            -fzero-init-padding-bits=*|\
-            -fdiagnostics-show-context=*|\
-            -fdiagnostics-show-inlining-chain|\
-            -fstack-clash-protection|\
-            -fpatchable-function-entry=*|\
             -fharden-sls=*|\
-            -ftrivial-auto-var-init=*|\
             -fzero-call-used-regs=*|\
-            -fconserve-stack|\
-            -fstrict-flex-arrays=*|\
-            -fno-builtin-wcslen|\
-            -falign-loops=*|\
-            -falign-jumps=*|\
-            -mrecord-mcount|\
-            -mfentry|\
-            -mstack-protector-guard-reg=*|\
-            -mstack-protector-guard-symbol=*|\
             -mharden-sls=*|\
-            -mstack-alignment=*|\
-            -mretpoline-external-thunk)
+            -frandomize-layout-seed-file=*|\
+            -fdebug-info-for-profiling)
                 ;;
             *)
                 _out+=("$a")
@@ -265,6 +297,13 @@ fi
 #
 # 过滤 -Werror=implicit-function-declaration: dcc 不识别部分内核函数声明,
 # 降级为 warning 以避免编译失败
+#
+# 同时**必须**走一遍 `filter_clang_flags`：本路径是内核 C TU 的主通道，而名单里
+# 那四条旗标 dcc 至今不认（实测 `unknown -[fm] option ignored`，每个 TU 各报
+# 一条）。以前主路径漏了这一歩，而链接/探针路径都做了 —— 结果是名单只在
+# 「不走主路径」时生效，主路径上全是噪声（allmodconfig 首轮实测：
+# `-fzero-call-used-regs`/`-frandomize-layout-seed-file`/`-fdebug-info-for-profiling`
+# 三条各 40+ 次、`-mharden-sls` 49 次）。
 out=()
 for a in "$@"; do
     case "$a" in
@@ -272,6 +311,9 @@ for a in "$@"; do
         *) out+=("$a") ;;
     esac
 done
+filtered=()
+filter_clang_flags filtered "${out[@]}"
+out=("${filtered[@]}")
 
 # 确定输出文件路径
 out_file=""

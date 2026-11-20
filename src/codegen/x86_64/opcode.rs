@@ -166,6 +166,8 @@ pub(crate) enum StackOp {
 pub(crate) enum NoArgOp {
     /// cld: FC (清除方向标志).
     Cld,
+    /// std: FD (设置方向标志, 供反向 rep movsb 用).
+    Std,
     /// mfence: 0F AE F0 (Store-Load 屏障).
     Mfence,
     /// rep movsb: F3 A4 (ES:[rdi] → R:[rsi], rcx 字节计数).
@@ -881,21 +883,40 @@ impl X86_64Opcode {
                         None => return None,
                     };
                     let is_b64 = matches!(width, Width::B64);
-                    let is_b32 = matches!(width, Width::B32);
-                    if !is_b64 && !is_b32 {
+                    let is_b16 = matches!(width, Width::B16);
+                    let is_b8 = matches!(width, Width::B8);
+                    if !is_b64 && !matches!(width, Width::B32) && !is_b16 && !is_b8 {
                         return None;
                     }
-                    // opcode: reg <- r/m 形态 (03/0B/23/2B/33/3B).
-                    let opcode: u8 = match op {
-                        AluOp::Add => 0x03,
-                        AluOp::Or => 0x0B,
-                        AluOp::Adc => 0x13,
-                        AluOp::Sbb => 0x1B,
-                        AluOp::And => 0x23,
-                        AluOp::Sub => 0x2B,
-                        AluOp::Xor => 0x33,
-                        AluOp::Cmp => 0x3B,
-                        AluOp::Test => unreachable!(),
+                    // opcode: reg <- r/m 形态 (B8: 02/0A/12/1A/22/2A/32/3A,
+                    // 其余宽度: 03/0B/13/1B/23/2B/33/3B).
+                    // B16/B8 曾被直接拒绝 → 调用点落回旧兜底, `add ax,[rsp+4]`
+                    // 被错编成 `mov ax,[rsp]`（_Complex short 的 `y + 1` 实部
+                    // 恒原值, struct-by-value-11..13 abort）。
+                    let opcode: u8 = if is_b8 {
+                        match op {
+                            AluOp::Add => 0x02,
+                            AluOp::Or => 0x0A,
+                            AluOp::Adc => 0x12,
+                            AluOp::Sbb => 0x1A,
+                            AluOp::And => 0x22,
+                            AluOp::Sub => 0x2A,
+                            AluOp::Xor => 0x32,
+                            AluOp::Cmp => 0x3A,
+                            AluOp::Test => unreachable!(),
+                        }
+                    } else {
+                        match op {
+                            AluOp::Add => 0x03,
+                            AluOp::Or => 0x0B,
+                            AluOp::Adc => 0x13,
+                            AluOp::Sbb => 0x1B,
+                            AluOp::And => 0x23,
+                            AluOp::Sub => 0x2B,
+                            AluOp::Xor => 0x33,
+                            AluOp::Cmp => 0x3B,
+                            AluOp::Test => unreachable!(),
+                        }
                     };
                     let mut rex: u8 = 0x40;
                     if is_b64 {
@@ -907,7 +928,9 @@ impl X86_64Opcode {
                     if base >= 8 {
                         rex |= 0x01;
                     }
-                    let need_rex = is_b64 || *dst_idx >= 8 || base >= 8;
+                    let need_high_byte = is_b8 && (*dst_idx >= 4 || base >= 4);
+                    let need_rex =
+                        is_b64 || *dst_idx >= 8 || base >= 8 || need_high_byte;
                     // disp 长度: base=rbp(5)/r13(13) mod=00 → rip-relative, 需 disp=0 时走 mod=01.
                     // base=rsp(4) 在本分支不产 SIB (rm=100 在 mod=00 是 SIB 标记) ⇒ 同样要 disp.
                     let disp = mem.disp;
@@ -922,6 +945,9 @@ impl X86_64Opcode {
                     let rm_field = base & 7;
                     let modrm = (modrm_mod << 6) | ((*dst_idx & 7) << 3) | rm_field;
                     let mut out = Vec::with_capacity(12);
+                    if is_b16 {
+                        out.push(0x66);
+                    }
                     if need_rex {
                         out.push(rex);
                     }
@@ -2377,32 +2403,32 @@ impl X86_64Opcode {
                 imm8,
             } => {
                 // P11 Bucket G2: psllq/psrlq/psrad xmm, imm8.
-                //   psllq xmm0, imm8: 66 0F F3 C0 ib
-                //   psrlq xmm0, imm8: 66 0F D3 C0 ib
-                //   psrad xmm0, imm8: 66 0F E2 C0 ib
+                // 立即数形式走**移位组**编码（/ext 在 ModRM.reg 字段），不是
+                // 寄存器形式的 0F F3/D3/E2 —— 后者不带 imm8，会把 imm8 字节
+                // 留给下一条指令当 REX 前缀（实测 `psrlq $64` 被解码成
+                // 4 字节的 `psrlq %xmm0,%xmm0`，高位 64 位从未被移下来）：
+                //   psllq xmm, imm8: 66 0F 73 /6 ib
+                //   psrlq xmm, imm8: 66 0F 73 /2 ib
+                //   psrad xmm, imm8: 66 0F 72 /4 ib
                 let Operand::Reg(dst_xmm, _) = dst else {
                     return None;
                 };
                 // op=PShiftImm8, width selects: Q=psllq, D=psrlq, W=psrad.
-                let opc2: u8 = match (op, width) {
-                    (SimdArithOp::PShiftImm8, SimdWidth::Q) => 0xF3, // psllq
-                    (SimdArithOp::PShiftImm8, SimdWidth::D) => 0xD3, // psrlq
-                    (SimdArithOp::PShiftImm8, SimdWidth::W) => 0xE2, // psrad
+                let (opc2, ext): (u8, u8) = match (op, width) {
+                    (SimdArithOp::PShiftImm8, SimdWidth::Q) => (0x73, 6), // psllq
+                    (SimdArithOp::PShiftImm8, SimdWidth::D) => (0x73, 2), // psrlq
+                    (SimdArithOp::PShiftImm8, SimdWidth::W) => (0x72, 4), // psrad
                     _ => return None,
                 };
                 let need_rex = *dst_xmm >= 8;
-                let mut out = Vec::with_capacity(7);
+                let mut out = Vec::with_capacity(6);
                 out.push(0x66);
                 if need_rex {
-                    let mut rex: u8 = 0x40;
-                    if *dst_xmm >= 8 {
-                        rex |= 0x04;
-                    }
-                    out.push(rex);
+                    out.push(0x41); // REX.B (rm 字段 = xmm)
                 }
                 out.push(0x0F);
                 out.push(opc2);
-                out.push(0xC0 | ((*dst_xmm & 7) << 3) | (*dst_xmm & 7));
+                out.push(0xC0 | ((ext & 7) << 3) | (*dst_xmm & 7));
                 out.push(*imm8);
                 Some(out)
             },
@@ -2452,9 +2478,14 @@ impl X86_64Opcode {
                 // P11 Bucket B: cvtsi2sd/cvtsi2ss (r64->xmm) / cvttsd2si/cvttss2si (xmm->r64).
                 //   cvtsi2sd r64,xmm:  F2 REX.W 0F 2A /r  modrm: reg=xmm, r/m=r64
                 //   cvtsi2ss r64,xmm:  F3 REX.W 0F 2A /r
-                //   cvttsd2si r64,xmm: F2 REX.W 0F 2C /r  modrm: reg=xmm, r/m=r64
+                //   cvttsd2si r64,xmm: F2 REX.W 0F 2C /r  modrm: reg=r64, r/m=xmm
                 //   cvttss2si r64,xmm: F3 REX.W 0F 2C /r
-                // Intel: modrm.reg = SSE operand, modrm.r/m = GPR.
+                // **两个方向不一致**: 0F 2A 的 reg 字段是 SSE 目的操作数 (r/m 是 GPR 源),
+                // 0F 2C 的 reg 字段是 GPR 目的操作数 (r/m 是 XMM 源)。旧实现两向都按
+                // 「reg=xmm」编，于是 `cvttss2si r8, xmm0` 被写成 `F3 49 0F 2C C0`
+                // (REX.W|B)，objdump 读作 `cvttss2si %xmm8,%rax` —— 目标 r8 永远不写，
+                // 紧跟的饱和序列读到垃圾 (实测 vec-cvt-1 的 `(unsigned char)f[i]`
+                // 与 1 比较不相等)。
                 let (Operand::Reg(dst_idx, _), Operand::Reg(src_idx, _)) = (dst, src) else {
                     return None;
                 };
@@ -2463,28 +2494,27 @@ impl X86_64Opcode {
                     SimdWidth::SS => 0xF3,
                     _ => return None,
                 };
-                // In both directions reg field (reg_xmm) goes in ModRM.reg slot,
-                // r64 in r/m slot. Determine which operand is xmm vs r64 by to_xmm flag.
-                let (xmm_idx, gpr_idx) = if *to_xmm {
+                let opc2: u8 = if *to_xmm { 0x2A } else { 0x2C };
+                // modrm.reg / r/m 里的实际操作数依方向而定。
+                let (reg_idx, rm_idx) = if *to_xmm {
                     // dst=xmm, src=r64. modrm.reg=xmm(dst), r/m=gpr(src).
                     (*dst_idx, *src_idx)
                 } else {
-                    // dst=r64, src=xmm. modrm.reg=xmm(src), r/m=gpr(dst).
-                    (*src_idx, *dst_idx)
+                    // dst=r64, src=xmm. modrm.reg=gpr(dst), r/m=xmm(src).
+                    (*dst_idx, *src_idx)
                 };
-                let opc2: u8 = if *to_xmm { 0x2A } else { 0x2C };
                 let mut rex: u8 = if *gpr_64 { 0x48 } else { 0x40 };
-                if xmm_idx >= 8 {
+                if reg_idx >= 8 {
                     rex |= 0x04;
                 }
-                if gpr_idx >= 8 {
+                if rm_idx >= 8 {
                     rex |= 0x01;
                 }
-                let modrm: u8 = 0xC0 | ((xmm_idx & 7) << 3) | (gpr_idx & 7);
+                let modrm: u8 = 0xC0 | ((reg_idx & 7) << 3) | (rm_idx & 7);
                 let mut out = Vec::with_capacity(6);
                 out.push(pfx);
                 // P11: 只在真有字段扩位时才发 REX 字节 (B32 路径若两 idx 均<8 则裸 REX 是多余的).
-                let needs_rex = *gpr_64 || xmm_idx >= 8 || gpr_idx >= 8;
+                let needs_rex = *gpr_64 || reg_idx >= 8 || rm_idx >= 8;
                 if needs_rex {
                     out.push(rex);
                 }
@@ -2743,6 +2773,7 @@ impl X86_64Opcode {
             X86_64Opcode::NoArg { op } => {
                 let bytes: &[u8] = match op {
                     NoArgOp::Cld => &[0xFC],
+                    NoArgOp::Std => &[0xFD],
                     NoArgOp::Mfence => &[0x0F, 0xAE, 0xF0],
                     NoArgOp::RepMovsb => &[0xF3, 0xA4],
                     NoArgOp::RepStosb => &[0xF3, 0xAA],
@@ -3613,7 +3644,8 @@ impl X86_64Opcode {
                 // 精确按 (op, width) 出助记符 (psllq / pslld 在 P11 Bucket G2 注释里).
                 let m = match (op, width) {
                     (SimdArithOp::PShiftImm8, SimdWidth::Q) => "psllq",
-                    (SimdArithOp::PShiftImm8, SimdWidth::D) => "pslld",
+                    (SimdArithOp::PShiftImm8, SimdWidth::D) => "psrlq",
+                    (SimdArithOp::PShiftImm8, SimdWidth::W) => "psrad",
                     _ => "ps",
                 };
                 format!("{m}\t${imm8}, {}", fmt_operand(dst))
@@ -3766,7 +3798,8 @@ impl X86_64Opcode {
                             (0xD9, 0xE2) => "fcos",
                             (0xD9, 0xE3) => "fsin",
                             (0xD9, 0xF8) => "fnop",
-                            (0xDD, 0xD9) => "fstp %st(0)",
+                            (0xDD, 0xD8) => "fstp %st(0)",
+                            (0xDD, 0xD9) => "fstp %st(1)",
                             (0xDE, 0xC1) => "faddp",
                             (0xDE, 0xE9) => "fsubrp",
                             (0xDE, 0xC9) => "fmulp",
@@ -3835,6 +3868,7 @@ impl X86_64Opcode {
             X86_64Opcode::NoArg { op } => {
                 let s: &str = match op {
                     NoArgOp::Cld => "cld",
+                    NoArgOp::Std => "std",
                     NoArgOp::Mfence => "mfence",
                     NoArgOp::RepMovsb => "rep movsb",
                     NoArgOp::RepStosb => "rep stosb",
@@ -5619,13 +5653,28 @@ mod tests {
 
     #[test]
     fn cvttss2si_r8d_xmm0_b32_highreg() {
-        // cvttss2si r8d, xmm0: F3 41 0F 2C C0 (REX.B for r/m=r8)
+        // cvttss2si r8d, xmm0: F3 44 0F 2C C0.
+        // 0F 2C 的 ModRM.reg 是 GPR 目的操作数 ⇒ 扩展比特是 REX.R（0x44）；
+        // 旧期望写的是 REX.B（0x41），那实际编出 `cvttss2si %xmm8,%eax`。
         let o = X86_64Opcode::Cvt2Sd {
             to_xmm: false,
             width: SimdWidth::SS,
             gpr_64: false,
             dst: reg(8, Width::B32),
             src: xmm(0),
+        };
+        assert_eq!(o.encode(), Some(vec![0xF3, 0x44, 0x0F, 0x2C, 0xC0]));
+    }
+
+    #[test]
+    fn cvttss2si_eax_xmm8_b32_highsrc() {
+        // cvttss2si eax, xmm8: F3 41 0F 2C C0（r/m 侧扩展 ⇒ REX.B）
+        let o = X86_64Opcode::Cvt2Sd {
+            to_xmm: false,
+            width: SimdWidth::SS,
+            gpr_64: false,
+            dst: reg(0, Width::B32),
+            src: xmm(8),
         };
         assert_eq!(o.encode(), Some(vec![0xF3, 0x41, 0x0F, 0x2C, 0xC0]));
     }
@@ -6046,7 +6095,8 @@ mod tests {
             dst: xmm(0),
             imm8: 1,
         };
-        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0xF3, 0xC0, 0x01]));
+        // psllq xmm0, 1: 66 0F 73 /6 ib → ModRM.reg=110
+        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x73, 0xF0, 0x01]));
     }
 
     #[test]
@@ -6057,7 +6107,8 @@ mod tests {
             dst: xmm(0),
             imm8: 2,
         };
-        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0xD3, 0xC0, 0x02]));
+        // psrlq xmm0, 2: 66 0F 73 /2 ib → ModRM.reg=010
+        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x73, 0xD0, 0x02]));
     }
 
     #[test]
@@ -6068,7 +6119,8 @@ mod tests {
             dst: xmm(0),
             imm8: 3,
         };
-        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0xE2, 0xC0, 0x03]));
+        // psrad xmm0, 3: 66 0F 72 /4 ib → ModRM.reg=100
+        assert_eq!(o.encode(), Some(vec![0x66, 0x0F, 0x72, 0xE0, 0x03]));
     }
 
     // ---- P11 Bucket K: movd/movq GPR↔XMM reg-reg ----

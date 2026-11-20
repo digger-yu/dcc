@@ -137,6 +137,10 @@ impl ArchKind {
 pub struct DebugOptions {
     /// -g 等级：0=off, 1=g1, 2=g2 (DWARF), 3=g3 (含宏)
     pub level: u8,
+    /// `-gmlt` / `-gline-tables-only`：只发 `.debug_line` 与子程序骨架，
+    /// 不发类型/变量 DIE（也不为其按需发 DIE）。与 `level` 正交：
+    /// 等级决定行表密度，本位决定要不要展开类型图。
+    pub line_tables_only: bool,
     /// DWARF 版本：4 或 5（默认 4）
     pub dwarf_version: u8,
     /// -gsplit-dwarf: 拆出 .debug_*.dwo
@@ -175,6 +179,7 @@ impl Default for DebugOptions {
     fn default() -> Self {
         Self {
             level: 0,
+            line_tables_only: false,
             dwarf_version: 4,
             split_dwarf: false,
             pubnames: false,
@@ -1388,6 +1393,49 @@ pub(crate) fn dbg_mem(tag: &str) {
     eprintln!("DBGMEM {tag}: {} MB", kb / 1024);
 }
 
+/// 阶段级打点：`DCC_DBG_MEM=1` 时打印「阶段名 + 自入口开始的墙钟 + RSS」。
+///
+/// 只解决一个具体问题：内核 TU 的峰值内存/耗时到底落在预处理、解析、插桩、
+/// 优化还是发码——只看总峰值分不出责任段。不参与任何判据、不进产物字节。
+pub(crate) fn dbg_phase(tag: &str, t0: std::time::Instant) {
+    if std::env::var_os("DCC_DBG_MEM").is_none() {
+        return;
+    }
+    let kb = crate::debug::dbg_rss_kb();
+    eprintln!(
+        "DBGPHASE {tag}: t={:.3}s rss={} MB",
+        t0.elapsed().as_secs_f64(),
+        kb / 1024
+    );
+}
+
+/// 当前进程常驻集（kB）。读不到就报 0，不让诊断改变行为。
+pub(crate) fn dbg_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|p| p.parse::<u64>().ok())
+        })
+        .map(|pages| pages * 4)
+        .unwrap_or(0)
+}
+
+/// 代码生成内部的粗粒度打点（`DCC_DBG_MEM=1` 或 `DCC_FN_RSS=1` 时打到 stderr）。
+///
+/// 存在理由：`driver.rs` 的 `DBGPHASE codegen` 只有进入/离开两个点，而
+/// `compile_rel` 在 `emit_functions` 之后还有一整串后处理（自定义节搬迁、
+/// ifunc 合成、重定位回填）。单靠两个点分不清是哪一段把 RSS 拉上去的。
+pub(crate) fn dbg_rss(tag: &str) {
+    if std::env::var_os("DCC_DBG_MEM").is_none()
+        && std::env::var_os("DCC_FN_RSS").is_none()
+    {
+        return;
+    }
+    eprintln!("DBGRSS {tag}: rss={} MB", crate::debug::dbg_rss_kb() / 1024);
+}
+
 /// 完整 DWARF v4/v5 + 辅助节生成（主入口）
 pub fn build_dwarf_full(cu: CompileUnit, opts: &DebugOptions) -> DebugSections {
     // 四个消费者（info / line / aranges / frame）一律只读归一化后的这一份，见 `normalize_cu`。
@@ -1473,12 +1521,20 @@ pub fn build_dwarf_full(cu: CompileUnit, opts: &DebugOptions) -> DebugSections {
     }
 
     // 10) BTF - 生成完整类型信息
-    sec.btf = build_btf_full(cu);
-    dbg_mem("full:btf");
+    //
+    // `-gmlt` 的语义是「只要行号表，不要类型信息」。BTF 是**另一种类型图**
+    // （`build_btf_full` 同样从 module 的 decl 全量重建一遍），所以一并不发。
+    // 实测 `init/main.c`：`full:btf` 阶段 2513MB → 8140MB，是当前单 TU 峰值的
+    // 主因；而且本内核是 `CONFIG_DEBUG_INFO_NONE=y`，BTF 没有任何消费者
+    // （`CONFIG_DEBUG_INFO_BTF` 依赖 `DEBUG_INFO`）。完整的 `-g` 构建照旧发。
+    if !opts.line_tables_only {
+        sec.btf = build_btf_full(cu);
+        dbg_mem("full:btf");
 
-    // 11) .BTF.ext - func_info + line_info (BPF verifier 需要)
-    sec.btf_ext = build_btf_ext(cu);
-    dbg_mem("full:btf_ext");
+        // 11) .BTF.ext - func_info + line_info (BPF verifier 需要)
+        sec.btf_ext = build_btf_ext(cu);
+        dbg_mem("full:btf_ext");
+    }
 
     sec
 }
@@ -1712,9 +1768,23 @@ fn build_abbrev_and_info(
     // stmt_list: 占位, .debug_line 偏移 = 0（GDB 接受 0 表示无行号程序）
     info.extend_from_slice(&0u32.to_le_bytes());
 
+    // `-gmlt` / `-gline-tables-only`：只要行号表 + 子程序骨架，**不发任何类型/变量 DIE**。
+    //
+    // 为什么不能靠「`cu.types` 已经少了」了事：子程序 DIE 的 `DW_AT_type`（返回类型）
+    // 与每个形参/局部/词法块变量的类型是**按需**发 DIE 的（`ensure_type_die`，键是
+    // 类型名）。内联把整条 `pr_debug()`/`static_branch()` 链搬进来之后，局部变量里
+    // 躺着成千上万个内联临时量，而匿名聚合类型的名字是空串 —— 每次查不到就重发一整棵
+    // 类型 DIE，于是发出去的量是 O(局部数 × 类型尺寸)。实测 `init/main.c`：
+    // `full:info` 阶段 1635MB → 7263MB（全 TU 峰值也从这里来，8 核上是 5 个 TU
+    // 同时 OOM 的主因）。gcc 在 `-gmlt` 下一个类型 DIE 都不发，对照着改。
+    let line_only = opts.line_tables_only;
     // Pre-collect all types from functions/globals to avoid inline
     // type DIE writes during function attribute encoding.
-    let all_types = collect_all_cu_types(cu);
+    let all_types = if line_only {
+        Vec::new()
+    } else {
+        collect_all_cu_types(cu)
+    };
     // type DIEs（顶级类型 — written before function/global DIEs）
     for t in &all_types {
         let off = info.len() as u32;
@@ -1727,19 +1797,21 @@ fn build_abbrev_and_info(
         let has_params = !f.params.is_empty();
         let has_local_vars = !f.local_vars.is_empty();
         let has_lexical_blocks = !f.lexical_blocks.is_empty();
-        let has_children = has_params || has_local_vars || has_lexical_blocks;
+        // `-gmlt` 不发子程序子 DIE（形参/局部/词法块），所以 children 位置零。
+        let has_children =
+            !line_only && (has_params || has_local_vars || has_lexical_blocks);
         let has_linkage = f.linkage_name.is_some();
         let has_decl_line = f.decl_line > 0;
         // Build attribute list conditionally:
         // - DW_AT_linkage_name only when C++ mangled name exists
         // - DW_AT_decl_file + DW_AT_decl_line always (source location)
-        let mut sub_attrs: Vec<(u16, u16)> = vec![
-            (DW_AT_name, DW_FORM_strp),
-            (DW_AT_type, DW_FORM_ref4),
-            (DW_AT_external, DW_FORM_flag_present),
-            (DW_AT_low_pc, DW_FORM_addr),
-            (DW_AT_high_pc, DW_FORM_data8), // constant offset, not address
-        ];
+        let mut sub_attrs: Vec<(u16, u16)> = vec![(DW_AT_name, DW_FORM_strp)];
+        if !line_only {
+            sub_attrs.push((DW_AT_type, DW_FORM_ref4));
+        }
+        sub_attrs.push((DW_AT_external, DW_FORM_flag_present));
+        sub_attrs.push((DW_AT_low_pc, DW_FORM_addr));
+        sub_attrs.push((DW_AT_high_pc, DW_FORM_data8)); // constant offset, not address
         if has_linkage {
             sub_attrs.insert(1, (DW_AT_linkage_name, DW_FORM_strp));
         }
@@ -1752,7 +1824,10 @@ fn build_abbrev_and_info(
         // 所以这不是可选装饰而是 fbreg 能用的前提。选 `DW_OP_call_frame_cfa` 而不是
         // `DW_OP_reg6`：本后端的 `DW_OP_fbreg` 偏移是按 **CFA** 算的（见
         // `cfa_frame_offset`），与有没有 frame pointer 无关。
-        sub_attrs.push((DW_AT_frame_base, DW_FORM_exprloc));
+        // `-gmlt` 下没有 `DW_AT_frame_base`（也没有任何位置描述），所以不发。
+        if !line_only {
+            sub_attrs.push((DW_AT_frame_base, DW_FORM_exprloc));
+        }
         let code = abb.get_or_create(
             DW_TAG_subprogram,
             if has_children { DW_CHILDREN_yes } else { DW_CHILDREN_no },
@@ -1760,27 +1835,41 @@ fn build_abbrev_and_info(
         );
         // 返回类型的 DIE 必须先发完（见 `write_type_die` 里同一理由的注释）；下面形参与
         // 局部变量的类型同理，全部在写本 DIE 的字节之前算好偏移。
-        let ret_off = ensure_type_die(&mut info, abb, strs, &mut type_offsets, &f.return_type);
-        let param_type_offs: Vec<u32> = f
-            .params
-            .iter()
-            .map(|(_, pty)| ensure_type_die(&mut info, abb, strs, &mut type_offsets, pty))
-            .collect();
-        let local_var_type_offs: Vec<u32> = f
-            .local_vars
-            .iter()
-            .map(|v| ensure_type_die(&mut info, abb, strs, &mut type_offsets, &v.ty))
-            .collect();
-        let block_var_type_offs: Vec<Vec<u32>> = f
-            .lexical_blocks
-            .iter()
-            .map(|b| {
-                b.variables
-                    .iter()
-                    .map(|v| ensure_type_die(&mut info, abb, strs, &mut type_offsets, &v.ty))
-                    .collect()
-            })
-            .collect();
+        // `-gmlt` 下一个类型 DIE 都不发（见上面 `line_only` 的注释），偏移量也就不必算。
+        let ret_off = if line_only {
+            0
+        } else {
+            ensure_type_die(&mut info, abb, strs, &mut type_offsets, &f.return_type)
+        };
+        let param_type_offs: Vec<u32> = if line_only {
+            Vec::new()
+        } else {
+            f.params
+                .iter()
+                .map(|(_, pty)| ensure_type_die(&mut info, abb, strs, &mut type_offsets, pty))
+                .collect()
+        };
+        let local_var_type_offs: Vec<u32> = if line_only {
+            Vec::new()
+        } else {
+            f.local_vars
+                .iter()
+                .map(|v| ensure_type_die(&mut info, abb, strs, &mut type_offsets, &v.ty))
+                .collect()
+        };
+        let block_var_type_offs: Vec<Vec<u32>> = if line_only {
+            Vec::new()
+        } else {
+            f.lexical_blocks
+                .iter()
+                .map(|b| {
+                    b.variables
+                        .iter()
+                        .map(|v| ensure_type_die(&mut info, abb, strs, &mut type_offsets, &v.ty))
+                        .collect()
+                })
+                .collect()
+        };
         write_uleb128(&mut info, code as u64);
 
         // name
@@ -1790,7 +1879,9 @@ fn build_abbrev_and_info(
             write_attr_strp(&mut info, strs.intern(ln));
         }
         // type (return type)
-        info.extend_from_slice(&ret_off.to_le_bytes());
+        if !line_only {
+            info.extend_from_slice(&ret_off.to_le_bytes());
+        }
         // DW_FORM_flag_present: zero-length form, no bytes written
         // low_pc (relocated to function address) / high_pc (size, no reloc)
         let func_low_pc_off = info.len() as u64;
@@ -1803,67 +1894,34 @@ fn build_abbrev_and_info(
             info.extend_from_slice(&(f.decl_line).to_le_bytes());
         }
         // frame_base 表达式：单个 `DW_OP_call_frame_cfa`（exprloc = ULEB 长度 + 字节）
-        write_uleb128(&mut info, 1);
-        info.push(DW_OP_call_frame_cfa);
-
-        // formal parameters (with DW_AT_location for GDB variable inspection)
-        for (idx, (pname, _pty)) in f.params.iter().enumerate() {
-            let has_location = f.param_locations.len() > idx;
-            let mut param_attrs: Vec<(u16, u16)> =
-                vec![(DW_AT_name, DW_FORM_strp), (DW_AT_type, DW_FORM_ref4)];
-            if has_location {
-                param_attrs.push((DW_AT_location, DW_FORM_exprloc));
-            }
-            let pcode = abb.get_or_create(DW_TAG_formal_parameter, DW_CHILDREN_no, &param_attrs);
-            write_uleb128(&mut info, pcode as u64);
-            write_attr_strp(&mut info, strs.intern(pname));
-            let pty_off = param_type_offs[idx];
-            info.extend_from_slice(&pty_off.to_le_bytes());
-            if has_location {
-                write_location_expr(&mut info, &f.param_locations[idx]);
-            }
+        if !line_only {
+            write_uleb128(&mut info, 1);
+            info.push(DW_OP_call_frame_cfa);
         }
 
-        // local variables in function scope (DW_TAG_variable)
-        for (var, ty_off) in f.local_vars.iter().zip(&local_var_type_offs) {
-            let mut sk = LocSink {
-                bytes: &mut loc,
-                relocs: &mut loc_relocs,
-                fn_name: &f.name,
-                fn_base: f.low_pc,
-                addr_size: opts.arch.address_size(),
-            };
-            // DWARF5 不带 loclist（见 `LocSink` 的注释）：那时传 `None`，变量退回单 exprloc。
-            emit_local_var_die(
-                &mut info,
-                abb,
-                strs,
-                cu,
-                var,
-                *ty_off,
-                if dwarf_ver >= 5 { None } else { Some(&mut sk) },
-            );
-        }
+        // `-gmlt` 下形参/局部/词法块整段都不发（属性表里也已经没有对应的 form）。
+        if !line_only {
+            // formal parameters (with DW_AT_location for GDB variable inspection)
+            for (idx, (pname, _pty)) in f.params.iter().enumerate() {
+                let has_location = f.param_locations.len() > idx;
+                let mut param_attrs: Vec<(u16, u16)> =
+                    vec![(DW_AT_name, DW_FORM_strp), (DW_AT_type, DW_FORM_ref4)];
+                if has_location {
+                    param_attrs.push((DW_AT_location, DW_FORM_exprloc));
+                }
+                let pcode =
+                    abb.get_or_create(DW_TAG_formal_parameter, DW_CHILDREN_no, &param_attrs);
+                write_uleb128(&mut info, pcode as u64);
+                write_attr_strp(&mut info, strs.intern(pname));
+                let pty_off = param_type_offs[idx];
+                info.extend_from_slice(&pty_off.to_le_bytes());
+                if has_location {
+                    write_location_expr(&mut info, &f.param_locations[idx]);
+                }
+            }
 
-        // lexical blocks (DW_TAG_lexical_block) with nested variables
-        for (bi, block) in f.lexical_blocks.iter().enumerate() {
-            let block_has_vars = !block.variables.is_empty();
-            let block_attrs: Vec<(u16, u16)> =
-                vec![(DW_AT_low_pc, DW_FORM_addr), (DW_AT_high_pc, DW_FORM_addr)];
-            let bcode = abb.get_or_create(
-                DW_TAG_lexical_block,
-                if block_has_vars {
-                    DW_CHILDREN_yes
-                } else {
-                    DW_CHILDREN_no
-                },
-                &block_attrs,
-            );
-            write_uleb128(&mut info, bcode as u64);
-            info.extend_from_slice(&block.low_pc.to_le_bytes());
-            info.extend_from_slice(&(block.high_pc - block.low_pc).to_le_bytes());
-            // 类型 DIE 已在 subprogram 之前全部发完（否则它们会变成这个 block 的子 DIE）
-            for (var, ty_off) in block.variables.iter().zip(&block_var_type_offs[bi]) {
+            // local variables in function scope (DW_TAG_variable)
+            for (var, ty_off) in f.local_vars.iter().zip(&local_var_type_offs) {
                 let mut sk = LocSink {
                     bytes: &mut loc,
                     relocs: &mut loc_relocs,
@@ -1871,6 +1929,7 @@ fn build_abbrev_and_info(
                     fn_base: f.low_pc,
                     addr_size: opts.arch.address_size(),
                 };
+                // DWARF5 不带 loclist（见 `LocSink` 的注释）：那时传 `None`，变量退回单 exprloc。
                 emit_local_var_die(
                     &mut info,
                     abb,
@@ -1881,8 +1940,46 @@ fn build_abbrev_and_info(
                     if dwarf_ver >= 5 { None } else { Some(&mut sk) },
                 );
             }
-            if block_has_vars {
-                info.push(0); // terminate lexical_block children
+
+            // lexical blocks (DW_TAG_lexical_block) with nested variables
+            for (bi, block) in f.lexical_blocks.iter().enumerate() {
+                let block_has_vars = !block.variables.is_empty();
+                let block_attrs: Vec<(u16, u16)> =
+                    vec![(DW_AT_low_pc, DW_FORM_addr), (DW_AT_high_pc, DW_FORM_addr)];
+                let bcode = abb.get_or_create(
+                    DW_TAG_lexical_block,
+                    if block_has_vars {
+                        DW_CHILDREN_yes
+                    } else {
+                        DW_CHILDREN_no
+                    },
+                    &block_attrs,
+                );
+                write_uleb128(&mut info, bcode as u64);
+                info.extend_from_slice(&block.low_pc.to_le_bytes());
+                info.extend_from_slice(&(block.high_pc - block.low_pc).to_le_bytes());
+                // 类型 DIE 已在 subprogram 之前全部发完（否则它们会变成这个 block 的子 DIE）
+                for (var, ty_off) in block.variables.iter().zip(&block_var_type_offs[bi]) {
+                    let mut sk = LocSink {
+                        bytes: &mut loc,
+                        relocs: &mut loc_relocs,
+                        fn_name: &f.name,
+                        fn_base: f.low_pc,
+                        addr_size: opts.arch.address_size(),
+                    };
+                    emit_local_var_die(
+                        &mut info,
+                        abb,
+                        strs,
+                        cu,
+                        var,
+                        *ty_off,
+                        if dwarf_ver >= 5 { None } else { Some(&mut sk) },
+                    );
+                }
+                if block_has_vars {
+                    info.push(0); // terminate lexical_block children
+                }
             }
         }
 
@@ -1892,25 +1989,27 @@ fn build_abbrev_and_info(
         }
     }
 
-    // globals DIEs
-    for g in &cu.globals {
-        let var_attrs: Vec<(u16, u16)> = vec![
-            (DW_AT_name, DW_FORM_strp),
-            (DW_AT_linkage_name, DW_FORM_strp),
-            (DW_AT_type, DW_FORM_ref4),
-            (DW_AT_external, DW_FORM_flag_present),
-        ];
-        let code = abb.get_or_create(DW_TAG_variable, DW_CHILDREN_no, &var_attrs);
-        // 类型 DIE 先发完：本全局 DIE 自己已经在属性字节里插过内层类型了，同一个 CU 深度
-        // 上多一个兄弟 DIE 合法，插在属性字节中间则不合法。
-        let ty_off = ensure_type_die(&mut info, abb, strs, &mut type_offsets, &g.ty);
-        write_uleb128(&mut info, code as u64);
-        write_attr_strp(&mut info, strs.intern(&g.name));
-        if let Some(ln) = &g.linkage_name {
-            write_attr_strp(&mut info, strs.intern(ln));
+    // globals DIEs（`-gmlt` 不发）
+    if !line_only {
+        for g in &cu.globals {
+            let var_attrs: Vec<(u16, u16)> = vec![
+                (DW_AT_name, DW_FORM_strp),
+                (DW_AT_linkage_name, DW_FORM_strp),
+                (DW_AT_type, DW_FORM_ref4),
+                (DW_AT_external, DW_FORM_flag_present),
+            ];
+            let code = abb.get_or_create(DW_TAG_variable, DW_CHILDREN_no, &var_attrs);
+            // 类型 DIE 先发完：本全局 DIE 自己已经在属性字节里插过内层类型了，同一个 CU 深度
+            // 上多一个兄弟 DIE 合法，插在属性字节中间则不合法。
+            let ty_off = ensure_type_die(&mut info, abb, strs, &mut type_offsets, &g.ty);
+            write_uleb128(&mut info, code as u64);
+            write_attr_strp(&mut info, strs.intern(&g.name));
+            if let Some(ln) = &g.linkage_name {
+                write_attr_strp(&mut info, strs.intern(ln));
+            }
+            info.extend_from_slice(&ty_off.to_le_bytes());
+            // DW_FORM_flag_present: zero-length form, no bytes written
         }
-        info.extend_from_slice(&ty_off.to_le_bytes());
-        // DW_FORM_flag_present: zero-length form, no bytes written
     }
 
     // CU DIE 终止

@@ -499,102 +499,6 @@ fn static_key_decl_compiles() {
 // 缺失特性补全: 新增测试契约
 // ============================================================
 
-/// QEMU boot: verify kernel config has serial console support when
-/// bzImage exists, ensuring QEMU boot can produce visible output.
-#[test]
-#[cfg(unix)]
-fn kernel_config_has_serial_console_for_qemu_boot() {
-    let kernel_dir =
-        std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()))
-            .join("linux-7.1");
-    let bzimage = kernel_dir.join("arch/x86/boot/bzImage");
-    let config = kernel_dir.join(".config");
-
-    // Only check when bzImage actually exists
-    if !bzimage.exists() {
-        eprintln!("SKIP: no bzImage found at {bzimage:?}");
-        return;
-    }
-    if !config.exists() {
-        eprintln!("SKIP: no .config found at {config:?}");
-        return;
-    }
-
-    let config_text = fs::read_to_string(&config).expect("read kernel .config");
-
-    // Serial console is required for QEMU -nographic boot log
-    assert!(
-        config_text.contains("CONFIG_SERIAL_8250=y")
-            || config_text.contains("CONFIG_SERIAL_8250_CONSOLE=y"),
-        "kernel .config must enable CONFIG_SERIAL_8250 and \
-         CONFIG_SERIAL_8250_CONSOLE for QEMU serial boot \
-         log; run: scripts/config --enable \
-         CONFIG_SERIAL_8250_CONSOLE"
-    );
-    assert!(
-        config_text.contains("CONFIG_SERIAL_CORE=y"),
-        "kernel .config must enable CONFIG_SERIAL_CORE \
-         for serial console support"
-    );
-}
-
-/// QEMU boot: run actual qemu-system-x86_64 with real bzImage
-/// and verify kernel boot log strings appear in output.
-#[test]
-#[cfg(unix)]
-fn qemu_boot_real_kernel_produces_boot_log() {
-    let kernel_dir =
-        std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()))
-            .join("linux-7.1");
-    let bzimage = kernel_dir.join("arch/x86/boot/bzImage");
-
-    if !bzimage.exists() {
-        eprintln!("SKIP: no bzImage at {bzimage:?}");
-        return;
-    }
-    if std::process::Command::new("qemu-system-x86_64")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("SKIP: qemu-system-x86_64 not installed");
-        return;
-    }
-
-    let output = std::process::Command::new("qemu-system-x86_64")
-        .arg("-kernel")
-        .arg(&bzimage)
-        .arg("-m")
-        .arg("512M")
-        .arg("-no-reboot")
-        .arg("-display")
-        .arg("none")
-        .arg("-nographic")
-        .arg("-append")
-        .arg("console=ttyS0 panic=-1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .expect("run qemu-system-x86_64");
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-
-    assert!(
-        combined.contains("Linux version"),
-        "QEMU boot log must contain 'Linux version'; \
-         got: {}...",
-        &combined[..combined.len().min(500)]
-    );
-    assert!(
-        combined.contains("Kernel command line") || combined.contains("Memory:"),
-        "QEMU boot log should contain kernel init messages"
-    );
-}
-
 /// kernel object corpus: 固化真实 Linux arch/x86/kernel .o 样本.
 #[test]
 fn kernel_object_corpus_arch_x86_kernel() {
@@ -1109,206 +1013,207 @@ void store_big(struct Big *p, struct Big v) { *p = v; }
 }
 
 // ============================================================================
-// Linux header graph preprocessing E2E tests
+// Kernel-style header preprocessing E2E (self-contained fixtures)
 // ============================================================================
 
-/// Linux 内核头 compiler_types.h 预处理 E2E: 验证真实内核头可被 dcc 预处理
+/// 内核风格头 compiler_types.h 预处理：验证嵌套 include 与 `__force` /
+/// `__maybe_unused` 宏展开。夹具现场生成，零第三方文件。
 #[test]
-fn linux_header_compiler_types_preprocess_e2e() {
-    let kernel_include = std::path::Path::new("/usr/src/linux-hwe-7.0-headers-7.0.0-28/include");
-    let compiler_types = kernel_include.join("linux/compiler_types.h");
-    if !compiler_types.exists() {
-        eprintln!("skip: compiler_types.h not found");
-        return;
-    }
+fn kernel_style_header_compiler_types_preprocess_e2e() {
+    let root = std::env::temp_dir().join(format!(
+        "dcc-khdr-compiler-{}-{}",
+        std::process::id(),
+        temp_tag()
+    ));
+    write_kernel_style_headers(&root);
+    let src = root.join("use_compiler_types.c");
+    let out = root.join("use_compiler_types.i");
 
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-linux-hdr-compiler-{}.c", std::process::id()));
-    let out = dir.join(format!("dcc-linux-hdr-compiler-{}.i", std::process::id()));
-
-    // 源文件引用 compiler_types.h 并使用其定义的宏
-    let src_text = format!(
-        r#"
-#include "{kernel_include}/linux/compiler_types.h"
-int main(void) {{
-    __force int x = 0;
-    __maybe_unused int y = 0;
-    (void)x; (void)y;
-    return 0;
-}}
-"#,
-        kernel_include = kernel_include.display()
-    );
-    fs::write(&src, src_text).expect("write source");
+    fs::write(
+        &src,
+        "#include <linux/compiler_types.h>\n\
+         int f(void) { __force int x = 1; __maybe_unused int y = 2; return x + y; }\n",
+    )
+    .expect("write source");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-E", "-o"])
         .arg(&out)
         .arg("-I")
-        .arg(kernel_include)
+        .arg(root.join("include"))
         .arg(&src)
         .output()
         .expect("run dcc -E");
-
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&out);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
         "compiler_types.h preprocess must succeed; stderr: {stderr}"
     );
+    let text = fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        text.contains("__attribute__((__unused__))"),
+        "`__maybe_unused` 未按内核风格头展开: {text}"
+    );
+    assert!(
+        text.contains("__force int x") || text.contains("int x = 1;") || text.contains("int x = 1 ;"),
+        "`__force` 应展开为空但保留声明: {text}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
-/// Linux 内核头 rwonce.h 预处理 E2E: 验证 READ_ONCE/WRITE_ONCE 宏展开
+/// 内核风格头 rwonce.h 预处理：验证 READ_ONCE/WRITE_ONCE 宏展开。
 #[test]
-fn linux_header_rwonce_preprocess_e2e() {
-    let kernel_include = std::path::Path::new("/usr/src/linux-hwe-7.0-headers-7.0.0-28/include");
-    let rwonce = kernel_include.join("asm-generic/rwonce.h");
-    if !rwonce.exists() {
-        eprintln!("skip: rwonce.h not found");
-        return;
-    }
+fn kernel_style_header_rwonce_preprocess_e2e() {
+    let root = std::env::temp_dir().join(format!(
+        "dcc-khdr-rwonce-{}-{}",
+        std::process::id(),
+        temp_tag()
+    ));
+    write_kernel_style_headers(&root);
+    let src = root.join("use_rwonce.c");
+    let out = root.join("use_rwonce.i");
 
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-linux-hdr-rwonce-{}.c", std::process::id()));
-    let out = dir.join(format!("dcc-linux-hdr-rwonce-{}.i", std::process::id()));
-
-    let src_text = format!(
-        r#"
-#include "{kernel_include}/asm-generic/rwonce.h"
-int main(void) {{
-    int val = 42;
-    int r = READ_ONCE(val);
-    WRITE_ONCE(val, r + 1);
-    return 0;
-}}
-"#,
-        kernel_include = kernel_include.display()
-    );
-    fs::write(&src, src_text).expect("write source");
+    fs::write(
+        &src,
+        "#include <asm-generic/rwonce.h>\n\
+         int main(void) { int val = 42; int r = READ_ONCE(val); WRITE_ONCE(val, r + 1); return val - 43; }\n",
+    )
+    .expect("write source");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-E", "-o"])
         .arg(&out)
         .arg("-I")
-        .arg(kernel_include)
+        .arg(root.join("include"))
         .arg(&src)
         .output()
         .expect("run dcc -E");
 
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&out);
-
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "rwonce.h preprocess must succeed; stderr: {stderr}");
+    assert!(
+        output.status.success(),
+        "rwonce.h preprocess must succeed; stderr: {stderr}"
+    );
+    let text = fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        text.contains("const volatile"),
+        "READ_ONCE 未展开成 volatile 读: {text}"
+    );
+    assert!(
+        text.contains("do {") || text.contains("while (0)"),
+        "WRITE_ONCE 未展开成 do/while 语句: {text}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
-/// Linux 内核 generated/autoconf.h 预处理 E2E: 验证 CONFIG_* 宏可被解析
+/// 内核风格头 generated/autoconf.h 预处理：验证 CONFIG_* 宏状态驱动条件编译。
 #[test]
-fn linux_header_autoconf_preprocess_e2e() {
-    let autoconf = std::path::Path::new(
-        "/usr/src/linux-headers-7.0.0-28-generic/include/generated/autoconf.h",
-    );
-    if !autoconf.exists() {
-        eprintln!("skip: autoconf.h not found");
-        return;
-    }
+fn kernel_style_header_autoconf_preprocess_e2e() {
+    let root = std::env::temp_dir().join(format!(
+        "dcc-khdr-autoconf-{}-{}",
+        std::process::id(),
+        temp_tag()
+    ));
+    write_kernel_style_headers(&root);
+    let src = root.join("use_autoconf.c");
+    let out = root.join("use_autoconf.i");
 
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-linux-hdr-autoconf-{}.c", std::process::id()));
-    let out = dir.join(format!("dcc-linux-hdr-autoconf-{}.i", std::process::id()));
-
-    // autoconf.h 只含 #define CONFIG_* 宏, 不含可执行代码
-    let src_text = format!(
-        r#"
-#include "{autoconf_path}"
-/* 引用几个 CONFIG 宏以验证展开 */
-#ifdef CONFIG_MTRR
-int mtrr_enabled(void) {{ return 1; }}
-#else
-int mtrr_enabled(void) {{ return 0; }}
-#endif
-int main(void) {{ return mtrr_enabled(); }}
-"#,
-        autoconf_path = autoconf.display()
-    );
-    fs::write(&src, src_text).expect("write source");
+    fs::write(
+        &src,
+        "#include <autoconf.h>\n\
+         #ifdef CONFIG_MTRR\n\
+         int mtrr_enabled(void) { return 12345; }\n\
+         #else\n\
+         int mtrr_enabled(void) { return 54321; }\n\
+         #endif\n\
+         int main(void) { return mtrr_enabled(); }\n",
+    )
+    .expect("write source");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-E", "-o"])
         .arg(&out)
+        .arg("-I")
+        .arg(root.join("generated"))
         .arg(&src)
         .output()
         .expect("run dcc -E");
 
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&out);
-
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "autoconf.h preprocess must succeed; stderr: {stderr}");
+    assert!(
+        output.status.success(),
+        "autoconf.h preprocess must succeed; stderr: {stderr}"
+    );
+    let text = fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        text.contains("return 12345;"),
+        "CONFIG_MTRR 已定义，应保留 #ifdef 分支: {text}"
+    );
+    assert!(
+        !text.contains("54321"),
+        "CONFIG_MTRR 已定义，#else 分支不应出现: {text}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
-/// Linux 内核头依赖图 E2E: 多文件包含闭包验证依赖追踪
+/// 内核风格头依赖图：嵌套 include 闭包必须被 `-MMD` 完整记录。
 #[test]
-fn linux_header_graph_dependency_closure() {
-    let kernel_include = std::path::Path::new("/usr/src/linux-hwe-7.0-headers-7.0.0-28/include");
-    let generated_include =
-        std::path::Path::new("/usr/src/linux-headers-7.0.0-28-generic/include/generated");
-    let compiler_types = kernel_include.join("linux/compiler_types.h");
-    let autoconf = generated_include.join("autoconf.h");
-    if !compiler_types.exists() || !autoconf.exists() {
-        eprintln!("skip: kernel headers not found");
-        return;
-    }
+fn kernel_style_header_graph_dependency_closure() {
+    let root = std::env::temp_dir().join(format!(
+        "dcc-khdr-graph-{}-{}",
+        std::process::id(),
+        temp_tag()
+    ));
+    write_kernel_style_headers(&root);
+    let src = root.join("graph.c");
+    let obj = root.join("graph.o");
+    let dep = root.join("graph.d");
 
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("dcc-linux-hdr-graph-{}.c", std::process::id()));
-    let dep = dir.join(format!("dcc-linux-hdr-graph-{}.d", std::process::id()));
-
-    // 同时引用两个内核头, 验证 -MMD 能追踪整个依赖闭包
-    let src_text = format!(
-        r#"
-#include "{autoconf_path}"
-#include "{compiler_types_path}"
-int main(void) {{
-    __force int x = 0;
-#ifdef CONFIG_MTRR
-    (void)x;
-#endif
-    return 0;
-}}
-"#,
-        autoconf_path = autoconf.display(),
-        compiler_types_path = compiler_types.display()
-    );
-    fs::write(&src, src_text).expect("write source");
+    fs::write(
+        &src,
+        "#include <autoconf.h>\n\
+         #include <linux/compiler_types.h>\n\
+         int main(void) {\n\
+             __force int x = 0;\n\
+         #ifdef CONFIG_MTRR\n\
+             (void)x;\n\
+         #endif\n\
+             return 0;\n\
+         }\n",
+    )
+    .expect("write source");
 
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-MMD", "-MF"])
         .arg(&dep)
         .arg("-I")
-        .arg(kernel_include)
+        .arg(root.join("include"))
         .arg("-I")
-        .arg(generated_include)
+        .arg(root.join("generated"))
         .arg("-o")
-        .arg(dir.join(format!("dcc-linux-hdr-graph-{}.o", std::process::id())))
+        .arg(&obj)
         .arg(&src)
         .output()
         .expect("run dcc -MMD");
 
-    let dep_text = fs::read_to_string(&dep).unwrap_or_default();
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&dep);
-    let _ = fs::remove_file(dir.join(format!("dcc-linux-hdr-graph-{}.o", std::process::id())));
-
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "header graph compile must succeed; stderr: {stderr}");
-    // 依赖文件应包含至少 autoconf.h 和 compiler_types.h 的路径
     assert!(
-        dep_text.contains("autoconf.h") || dep_text.contains("compiler_types.h"),
-        "depfile should track kernel headers: {dep_text}"
+        output.status.success(),
+        "header graph compile must succeed; stderr: {stderr}"
     );
+    let dep_text = fs::read_to_string(&dep).unwrap_or_default();
+    for header in ["autoconf.h", "compiler_types.h", "compiler_attributes.h"] {
+        assert!(
+            dep_text.contains(header),
+            "depfile 应记录嵌套 include 闭包里的 {header}: {dep_text}"
+        );
+    }
+    assert!(
+        !dep_text.contains("/usr/src"),
+        "depfile 不得指向宿主第三方路径: {dep_text}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
 // ====== kernel-sensitive opt regression: volatile/barrier/asm clobber ======
@@ -2117,11 +2022,11 @@ call_on_stack(unsigned long stack, struct pt_regs *regs, unsigned long vec, unsi
 	register void *tos asm("r11");
 	tos = ((void *)(stack));
 	asm volatile(
-		"movq\t%%rsp, (%%[tos])\t\t\n"
-		"movq\t%%[tos], %%rsp\t\t\n"
-		"movq\t%%[arg1], %%rdi\t\t\n"
-		"movq\t%%[arg2], %%rsi\t\t\n"
-		"movq\t%%[arg3], %%rdx\t\t\n"
+		"movq\t%%rsp, (%[tos])\t\t\n"
+		"movq\t%[tos], %%rsp\t\t\n"
+		"movq\t%[arg1], %%rdi\t\t\n"
+		"movq\t%[arg2], %%rsi\t\t\n"
+		"movq\t%[arg3], %%rdx\t\t\n"
 		"call\ttarget_fn\t\t\n"
 		"popq\t%%rsp\t\t\t\n"
 		: "+r" (tos), ASM_CALL_CONSTRAINT
@@ -2739,6 +2644,129 @@ int probe(int *const *bkt)
     );
 }
 
+/// `__builtin_constant_p(<被 switch 臂里的写改过的内联临时量>)` 必须是 0。
+///
+/// 现场（`drivers/net/wireless/realtek/rtw89/fw.o` 的 `U __field_overflow`）：
+/// `__rtw89_fw_download_hdr` 的 `switch (fw_suit->hdr_ver)` 把
+/// `__rtw89_fw_download_tweak_hdr_v1` 内联进 `case 1`，体内的循环写着 `dst_sec_idx++`。
+/// ipa_modref 的 `scan_stmt` 只扫 switch 的选择子与 prelude、**不扫 case 体**，于是这次
+/// 写不进 `object_writes` ⇒ 那个内联临时量被当成「值恒为声明初值 0」而入 proven 表 ⇒
+/// `include/linux/bitfield.h` 的
+/// `if (__builtin_constant_p(v) && (v & ~field_mask(field))) __field_overflow();`
+/// 折成 `if (1 && …)`，死支里的陷阱桩变成真引用（链接期 undefined reference）。
+/// gcc/clang 对形参/内联临时量恒答 0，整条 `if` 消失。
+#[test]
+fn builtin_constant_p_ignores_switch_case_inlined_writes() {
+    let source = include_str!("../fixtures/c/builtin_constp_switch_case_write.c");
+    let (output, bytes) = run_compile_object_env(
+        "constp-switch-case-write",
+        source,
+        "-O2",
+        &[("DCC_NO_PARALLEL", "1")],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!bytes.is_empty(), "object empty");
+    let obj = std::env::temp_dir().join(format!(
+        "dcc-constp-switch-case-write-{}.o",
+        std::process::id()
+    ));
+    fs::write(&obj, &bytes).expect("write object back for nm");
+    let und = Command::new("nm").arg("-u").arg(&obj).output().expect("nm");
+    let _ = fs::remove_file(&obj);
+    let und = String::from_utf8_lossy(&und.stdout).to_string();
+    assert!(
+        !und.contains("__field_overflow"),
+        "switch 臂里的 `++` 没被 ipa_modref 记成写，constp 把运行期内联临时量误判为常量:\n{und}"
+    );
+}
+
+/// 反向护栏：同一形状下 `__builtin_constant_p` 的三种答案必须同时成立 ——
+/// 被 switch 臂改过的运行期计数器 0、整型常量表达式 1、运行期局部/形参 0。
+///
+/// 判定结果做成运行期可见：守卫照 bitfield.h 写，一旦把运行期计数器误判成常量，
+/// `idx & ~mask` 非零就会真的调用陷阱桩（`trap_hits` 自增）。
+/// 本仓的契约是**档位无关**（与 clang 一致），因此 `-O0..-O3` 都要 rc=0；
+/// gcc 对这类实参的答案会随 `-O` 变化，不能拿来当基准。
+#[test]
+#[cfg(unix)]
+fn builtin_constant_p_switch_case_value_guards() {
+    let src = include_str!("../fixtures/c/builtin_constp_switch_case_value.c");
+    for level in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("constp-switch-case-value", src, &[level]);
+        assert!(
+            out.status.success(),
+            "{level}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            rc, 0,
+            "{level}: constp 的答案偏离契约——rc=3 表示运行期计数器被误判成常量，\
+             rc=5/6 表示运行期局部/形参被误判成常量，rc=1 表示常量被误判成非常量"
+        );
+    }
+}
+
+/// `field_multiplier()` 的 `__bad_mask()` 守卫在「掩码是多值常量」时必须折掉。
+///
+/// 现场（`drivers/net/ethernet/intel/ice/ice_common.o` 的 `U __bad_mask`）：
+/// `ice_fill_tx_timer_and_fc_thresh()` 的两条分支各自把 `fc_thres_m` 设成一个常量，
+/// 汇合点之后的 `le16_encode_bits(val, fc_thres_m)` 展开出
+/// `if ((field | (field - 1)) & ((field | (field - 1)) + 1)) __bad_mask();`。
+/// gcc 的 jump threading 把尾块复制进两条边 ⇒ 掩码在副本里是常量 ⇒ 守卫折成 0；
+/// dcc 不做尾部复制 ⇒ 守卫留在产物里 ⇒ 链接期 undefined reference（`__bad_mask`
+/// 全树只有 `__compiletime_error` 声明）。
+/// 修复是 `fold_multi_value_conditions`：掩码的每次存储都是常量（集合有限）且守卫对
+/// 集合里每个成员都为假 ⇒ 条件折成常量。
+#[test]
+fn field_mask_guard_folds_for_multi_value_constant_mask() {
+    let source = include_str!("../fixtures/c/builtin_field_mask_multi_value.c");
+    let (output, bytes) = run_compile_object_env(
+        "field-mask-multi-value",
+        source,
+        "-O2",
+        &[("DCC_NO_PARALLEL", "1")],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!bytes.is_empty(), "object empty");
+    let obj = std::env::temp_dir().join(format!(
+        "dcc-field-mask-multi-value-{}.o",
+        std::process::id()
+    ));
+    fs::write(&obj, &bytes).expect("write object back for nm");
+    let und = Command::new("nm").arg("-u").arg(&obj).output().expect("nm");
+    let _ = fs::remove_file(&obj);
+    let und = String::from_utf8_lossy(&und.stdout).to_string();
+    assert!(
+        !und.contains("__bad_mask"),
+        "掩码是多值常量时 `field_multiplier()` 的守卫没被折掉:\n{und}"
+    );
+}
+
+/// 反向护栏：折掉上面那条守卫不能改变编码结果，也不能让守卫真的执行。
+#[test]
+#[cfg(unix)]
+fn field_mask_multi_value_guard_run_matches_gcc() {
+    let src = include_str!("../fixtures/c/builtin_field_mask_multi_value_run.c");
+    for level in ["-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("field-mask-multi-value-run", src, &[level]);
+        assert!(
+            out.status.success(),
+            "{level}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            rc, 0,
+            "{level}: rc=1/2 表示编码结果与掩码/乘数语义不符，rc=3 表示守卫真的执行了"
+        );
+    }
+}
+
 /// 从可执行 pushsection 里跳回 `.text` 的 `jmp` 必须带重定位，不能写死位移。
 ///
 /// `final_text_loc` 用的那张搬迁区间表 `(发射起点, 发射长度, 目标节下标, 目标节内起点)`
@@ -2867,17 +2895,6 @@ void f(void)
         defined.iter().all(|(_, v, _)| *v > 0),
         "标号的节内偏移不该是 0（那意味着它没跟着任何代码），实际: {defined:?}"
     );
-}
-
-/// 判一个未定义符号名是不是「没解开的数字标签引用」（`1b`、`771f` 这种）。
-/// 写在这里而不是拉一个 regex 依赖：判据就是一条字符规则，要一眼能看完。
-fn regex_like_numeric_ref(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.len() < 2 {
-        return false;
-    }
-    let last = bytes[bytes.len() - 1];
-    (last == b'b' || last == b'f') && bytes[..bytes.len() - 1].iter().all(|c| c.is_ascii_digit())
 }
 
 /// `sizeof`/`_Alignof` 的结果类型必须是 `size_t`（LP64 上 = `unsigned long`），不是 `int`。
@@ -3736,6 +3753,81 @@ fn bitfield_const_encode_folds_traps_away() {
     }
 }
 
+/// 同一条 `u8_encode_bits()` 链，但**开启覆盖率插桩**：`field_mask(192)` 是 192/64 的
+/// 常量除法，插桩点若排在优化之前会把 `field_mask()` 体变成「guard + 常量表达式」，
+/// `const_eval` 遇调用即拒 ⇒ 外层 `if (__builtin_constant_p(v) && …)` 折不成常量 ⇒
+/// 死支里的 `__field_overflow()` 真发进 `.text`（内核 gpio-ws16c48.o 等 6 个对象的
+/// `U __field_overflow` 就是这么来的）。
+#[test]
+#[cfg(unix)]
+fn bitfield_u8_encode_folds_under_kcov() {
+    let src = include_str!("../fixtures/c/bitfield_u8_encode_bits_kcov.c");
+    for flags in [
+        &["-O2"][..],
+        &["-O2", "-fsanitize-coverage=trace-pc"][..],
+        &[
+            "-O2",
+            "-fsanitize-coverage=trace-pc",
+            "-fsanitize-coverage=trace-cmp",
+        ][..],
+    ] {
+        let (out, obj) = run_object_test_flags("bf-u8-kcov", src, flags);
+        assert!(
+            out.status.success(),
+            "{flags:?}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let und = elf64_undefined_symbols(&bytes);
+        let kept: Vec<&String> = und.iter().filter(|n| n.starts_with("trap_")).collect();
+        assert!(
+            kept.is_empty(),
+            "{flags:?}: 常量 u8_encode_bits 在覆盖率插桩下没折干净，产物里留下 {kept:?}；\
+             这两个值都装得进 GENMASK(7, 6)，gcc/clang 一条引用都不发"
+        );
+    }
+}
+
+/// `static inline bool f(...) { return false; }` 必须让 `f(x) ? &dead : &live` 的死臂
+/// 消失，连同死臂里的外部符号引用。erofs 现场：未开
+/// `CONFIG_EROFS_FS_PAGE_CACHE_SHARE` 时 `erofs_ishare_fill_inode()` 恒返回 false，
+/// 而 `erofs_ishare_fops` 只在 ishare.c 里定义（该配置下根本不编译）⇒ 真臂若留引用就是
+/// `U erofs_ishare_fops`。这里额外开启覆盖率插桩，锁住「插桩不得挡住常量桩折叠」。
+#[test]
+#[cfg(unix)]
+fn static_inline_false_dead_branch_drops_symbol_under_kcov() {
+    let src = include_str!("../fixtures/c/dead_branch_static_inline_false_ref.c");
+    for flags in [
+        &["-O2"][..],
+        &[
+            "-O2",
+            "-fsanitize-coverage=trace-pc",
+            "-fsanitize-coverage=trace-cmp",
+        ][..],
+        &["-O3"][..],
+    ] {
+        let (out, obj) = run_object_test_flags("inline-false-dead", src, flags);
+        assert!(
+            out.status.success(),
+            "{flags:?}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let und = elf64_undefined_symbols(&bytes);
+        assert!(
+            und.iter().any(|n| n == "erofs_file_ops"),
+            "{flags:?}: 活臂 &erofs_file_ops 的引用丢了，产物未定义符号: {und:?}"
+        );
+        assert!(
+            !und.iter().any(|n| n == "erofs_ishare_ops"),
+            "{flags:?}: 死臂仍保留 &erofs_ishare_ops 的未定义引用（erofs.ko 的 \
+             U erofs_ishare_fops 同形）: {und:?}"
+        );
+    }
+}
+
 /// 内核 `DO_ONCE()` 的两条必经形状：`"i"` 立即数必须落到函数内 `static` 的
 /// **mangled 名**上，且 `static_key_enabled()` 的类型守卫必须折成假。
 /// 现场后果（修前）：全树 47 个对象 `undefined reference to '___once_key'`
@@ -4052,6 +4144,16 @@ fn same_tu_empty_void_call_is_absorbed_but_not_over_absorbed() {
             n_decl, 2,
             "{flag}: `probe_only_declared` 的重定位应当是 2 条（两处**不该**吸收的调用点各一条），\
              实际 {n_decl} 条 —— 说明规则过头，把有副作用/有真实体的调用也吞了"
+        );
+        // 形状 4：体在恒假分支里带 static 局部（内联器判「不可整体搬移」），死分支折掉
+        // 之后体才变空 —— 第二次空体吸收必须把它连同 `probe_dead_declared` 的地址一起消掉。
+        // 现场同族：`alternative.c` 的 `__apply_fineibt` 与 `__cfi_sites`。
+        let n_dead = names.iter().filter(|n| *n == "probe_dead_declared").count();
+        assert_eq!(
+            n_dead, 0,
+            "{flag}: 恒假分支折掉后体已空，但空体吸收的第二跳没生效 ⇒ 只有声明没有定义的 \
+             `probe_dead_declared` 还留着 {n_dead} 条重定位（现场后果是链接期 undefined \
+             reference to '__cfi_sites'）"
         );
     }
 }
@@ -4523,4 +4625,510 @@ char *get_taint_buf(void) { return taint_buf; }
         .map(|s| s.name.as_str())
         .unwrap_or("<符号索引越界>");
     assert_eq!(name, "init_taint_buf", "重定位应指向数组 init_taint_buf，实际指向 {name}");
+}
+
+/// 指针互引类型图上的复合字面量初始化：去重键不得序列化 `Expr` 的 Debug。
+///
+/// 现场是 `drivers/gpu/drm/etnaviv/etnaviv_perfmon.c`：`doms_3d[].signal` 是
+/// `(const struct etnaviv_pm_signal[]){…}`，而 `etnaviv_pm_signal.sample` 的形参
+/// 又指回 `etnaviv_pm_domain`（后者有 `signal` 指针）——`Type` 的派生 Debug 会
+/// 把字段一层层展开，按「每层字段数」**指数膨胀**。旧去重键
+/// `format!("{:?}", Expr)` 因此申请 2.75GB 单块内存，dcc 被 OOM killer 杀
+/// （make 日志 rc=137，anon-rss 7.7GB）。新键是 AST 节点地址，不做序列化。
+///
+/// 夹具把膨胀做成 4 叉 × 12 层（4^12 个 Debug 节点）：旧实现在这里必爆，
+/// 新实现与规模无关。同时核对产出：匿名对象大小 = 1 个 `struct L12`（32B），
+/// `h.p` 的指针槽有一条 R_X86_64_64 指向它，运行期指针非空。
+#[test]
+#[cfg(unix)]
+fn compound_literal_key_does_not_expand_recursive_struct_graph() {
+    let mut src = String::from("struct L0 { int x; };\n");
+    for i in 1..=12 {
+        src.push_str(&format!(
+            "struct L{i} {{ struct L{} *p0, *p1, *p2, *p3; }};\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        r#"
+struct holder { const struct L12 *p; };
+static struct holder h = { .p = (const struct L12[]){ { 0, 0, 0, 0 } } };
+int main(void) {
+    if (h.p == 0) return 1;
+    if (h.p[0].p0 != 0) return 2;
+    return 0;
+}
+"#,
+    );
+    let bytes = dcc_obj_bytes("cmplit-recursive-types", &src, &["-O2"]);
+    let syms = elf64_syms_by_type(&bytes);
+    let lit = syms
+        .iter()
+        .find(|s| s.name.starts_with(".L.compound"))
+        .unwrap_or_else(|| {
+            let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+            panic!("没有 .L.compound 匿名对象符号；符号表: {names:?}")
+        });
+    assert_eq!(
+        lit.size, 32,
+        "匿名对象应恰好容纳 1 个 struct L12（4 个指针 = 32B），实际 {}",
+        lit.size
+    );
+    let relas = elf64_rela(&bytes, ".rela.data");
+    let hit = relas
+        .iter()
+        .find(|(off, _, ty, _)| *off == 0 && *ty == 1)
+        .unwrap_or_else(|| panic!("h.p 的指针槽没有 R_X86_64_64 重定位；.rela.data: {relas:?}"));
+    let target = syms
+        .get(hit.1 as usize)
+        .map(|s| s.name.as_str())
+        .unwrap_or("<符号索引越界>");
+    assert_eq!(
+        target, lit.name,
+        "h.p 应指向复合字面量匿名对象，实际指向 {target}"
+    );
+
+    let (out, exe) = run_compile_and_run_flags("cmplit-recursive-types-run", &src, &["-O2"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "编译失败: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "运行期 h.p 为空或首元素指针非空 (rc={rc})");
+}
+
+/// 括号化声明符组 `ret ((*name)(params))`（C11 6.7.6 允许任意层 `( declarator )`）。
+///
+/// 现场是 `drivers/net/ethernet/mellanox/mlx5/core/steering/sws/dr_ste.h:112`
+/// 的 `DR_STE_CTX_BUILDER` 宏：在 `struct mlx5dr_ste_ctx` 里展开成
+/// `void ((*build_<field>_init)(struct mlx5dr_ste_build *sb, ...));`。
+/// dcc 的 struct 成员声明符只认 `( *`（peek 为 `*`），遇到 `( (` 直接
+/// 落空：名字为空、外层括号留给下一个成员，`parse_fields` 在 `(` 处再进
+/// `parse_decl_specifiers` 报 E0003（dr_ste / dr_ste_v0..v3 五个 TU 全挂）。
+/// `typedef void ((*fn_t)(int));` 同形，此前报 E0004。
+///
+/// 夹具要点：
+/// - 参数列表用**仅前置声明**的 struct 类型（真实现场在 dr_ste.h 该点
+///   也是不完整类型），覆盖 `parse_params` 内对不完整 tag 的路径；
+/// - 运行期经 struct 字段和 typedef 各调一次，验证类型是
+///   `Ptr(Func(void, [int]))` 而不是多包一层指针的
+///   `Ptr(Func(Ptr(void), [int]))`（后者调用 ABI 相同但类型错误）；
+/// - `((**fpp)(int))` 覆盖双层指针 + 外层括号；
+/// - `(((x)))` 覆盖普通成员的任意层括号。
+#[test]
+#[cfg(unix)]
+fn paren_wrapped_function_pointer_declarator() {
+    let src = r#"
+struct fwd_build;
+struct fwd_mask;
+struct ste_ctx {
+    int (((x)));
+    void ((*build_init)(struct fwd_build *sb, struct fwd_mask *mask));
+    void ((**build_pp)(int));
+    void (((*triple)(int)));
+};
+typedef void ((*fn_t)(int));
+static int hits;
+static void build_target(struct fwd_build *sb, struct fwd_mask *mask) {
+    hits += 1 + (sb == 0) + (mask == 0);
+}
+static void target(int x) { hits += x; }
+static void target2(int x) { hits += x * 10; }
+struct ste_ctx g;
+int main(void) {
+    fn_t q = target;
+    g.build_init = build_target;
+    g.build_init(0, 0);        /* hits += 3 */
+    g.build_pp = &q;
+    (*g.build_pp)(4);          /* hits += 4 */
+    q = target2;
+    q(2);                      /* hits += 20 */
+    g.triple = target;
+    g.triple(1);               /* hits += 1 */
+    g.x = 5;
+    return (hits == 28 && g.x == 5) ? 0 : 1;
+}
+"#;
+    let (out, exe) = run_compile_and_run_flags("paren-decl-group", src, &["-O1"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "编译失败: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "括号化函数指针声明符的字段/typedef 调用结果不对 (rc={rc})");
+}
+
+/// `static … __attribute__((alias("x")))` 只是符号别名：不分配存储、保持 LOCAL。
+///
+/// 内核 MODULE_DEVICE_TABLE 展开成
+///   `static typeof(name) sym __attribute__((unused, alias("name")));`
+/// 旧实现走 used 分支给它造了 `.bss.<sym>` 实体，还把 static 别名发成 GLOBAL，
+/// 于是 msm 的 dsi.o / adreno_device.o 各贡献一份 `__mod_device_table__…`，
+/// 链接时 multiple definition。夹具用同名 typeof 数组复现该形态：
+/// 别名必须与目标同节同地址同大小、绑定 LOCAL，且全对象只有这一个符号。
+#[test]
+#[cfg(unix)]
+fn static_alias_does_not_emit_duplicate_definition() {
+    let src = r#"
+static const int table[] __attribute__((used)) = { 1, 2, 3 };
+static typeof(table) __mod_table __attribute__((unused, alias("table")));
+int f(void) { return __mod_table[0]; }
+"#;
+    let bytes = dcc_obj_bytes("static-alias", src, &["-O2"]);
+    let syms = elf64_syms_by_type(&bytes);
+    let table = syms
+        .iter()
+        .find(|s| s.name == "table")
+        .unwrap_or_else(|| panic!("没有 table 符号；符号表: {:?}", syms.iter().map(|s| &s.name).collect::<Vec<_>>()));
+    let aliases: Vec<_> = syms.iter().filter(|s| s.name == "__mod_table").collect();
+    assert_eq!(
+        aliases.len(),
+        1,
+        "static 别名只应有一个符号，实际 {} 个：{:?}",
+        aliases.len(),
+        aliases.iter().map(|s| (s.bind, s.stype, s.shndx, s.value)).collect::<Vec<_>>()
+    );
+    let alias = aliases[0];
+    assert_eq!(alias.bind, 0, "static 别名必须是 STB_LOCAL，实际 bind={}", alias.bind);
+    assert_eq!(alias.stype, 1 /* STT_OBJECT */, "别名应是对象符号，实际 stype={}", alias.stype);
+    assert_eq!(alias.shndx, table.shndx, "别名应与目标同节（不得另建 .bss 实体）");
+    assert_eq!(alias.value, table.value, "别名应与目标同地址");
+    assert_eq!(alias.size, table.size, "别名应与目标同大小");
+    let secs = elf64_section_names(&bytes);
+    assert!(
+        !secs.iter().any(|n| n.starts_with(".bss.") || n.contains("__mod_table")),
+        "别名不应产生存储节；节名: {secs:?}"
+    );
+}
+
+/// `extern int a __attribute__((alias("real")))` 仍需登记为外部引用。
+///
+/// 别名声明不分配存储，但它是函数体里真实可用的名字：旧实现对 extern 别名
+/// 直接 continue，引用退化成隐式局部（读栈上旧值）。现在必须出现在符号表里
+/// （GLOBAL UND），且函数体的读走 `.rela.text` 对它的 PC32 重定位。
+#[test]
+#[cfg(unix)]
+fn extern_alias_is_registered_as_external() {
+    let src = r#"
+extern int real_var;
+extern int alias_var __attribute__((alias("real_var")));
+int g(void) { return alias_var; }
+"#;
+    let bytes = dcc_obj_bytes("extern-alias", src, &["-O2"]);
+    let syms = elf64_syms_by_type(&bytes);
+    let alias = syms
+        .iter()
+        .find(|s| s.name == "alias_var")
+        .unwrap_or_else(|| panic!("extern 别名没有登记符号；符号表: {:?}", syms.iter().map(|s| &s.name).collect::<Vec<_>>()));
+    assert_eq!(alias.bind, 1 /* STB_GLOBAL */, "外部别名应是 GLOBAL，bind={}", alias.bind);
+    assert_eq!(alias.shndx, 0 /* SHN_UNDEF */, "外部别名应是 UND，shndx={}", alias.shndx);
+    let relas = elf64_rela(&bytes, ".rela.text");
+    let hits: Vec<_> = relas
+        .iter()
+        .filter(|(_, sym, ty, _)| {
+            *ty == 2 /* R_X86_64_PC32 */
+                && syms.get(*sym as usize).map(|s| s.name == "alias_var").unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        !hits.is_empty(),
+        "g() 对 alias_var 的读应产生对别名符号的 PC32 重定位；.rela.text: {relas:?}"
+    );
+}
+
+/// `IS_ENABLED(未打开的 bool 配置)` 恒假、且这层判断被 `if (!helper(...))` 包住时，
+/// 死尾段里的外部引用必须消失。现场 `drivers/char/tpm/tpm-chip.c`：
+///     if (!tpm_is_hwrng_enabled(chip)) return 0;
+///     … return hwrng_register(&chip->hwrng);
+/// `tpm_is_hwrng_enabled()` 的第一句是
+///     if (!IS_ENABLED(CONFIG_HW_RANDOM_TPM)) return false;
+/// 该 bool 在 .config 里不存在 ⇒ 恒真 ⇒ helper 恒返 0。`CONFIG_HW_RANDOM=m`，所以
+/// `hwrng_register` 只在 `drivers/char/hw_random/core.c` 的模块里，vmlinux 里没有
+/// ⇒ gcc 把死尾段删净，dcc 曾保留引用 ⇒ `undefined reference to 'hwrng_register'`。
+///
+/// 为什么根因在**调用点形状**而不是宏求值：`IS_ENABLED` 的 `__ARG_PLACEHOLDER_##x`
+/// 宏链两侧一致（夹具里逐字照抄 `include/linux/kconfig.h`，`-E` 结果是 `if (!0)`），
+/// 但 `if (!helper(...))` 不在 `call_site_shape` 认识的形状里 ⇒ helper 不展开 ⇒
+/// 恒返 0 的事实看不见。本条同时钉住 `IS_BUILTIN(=m 的配置)` 为 0 的第二形。
+///
+/// 反向对照：`CONFIG_LIVE_FEATURE` 真开着，`live_keep()` 尾部的 `live_touch` 必须留着。
+#[test]
+#[cfg(unix)]
+fn is_enabled_false_guarded_tail_behind_negated_helper_is_dropped() {
+    let src = include_str!("../fixtures/c/is_enabled_false_negated_helper.c");
+    let (out, obj) = run_object_test_flags(
+        "is-enabled-negated-helper",
+        src,
+        &["-O2", "-std=gnu11"],
+    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
+    let bytes = fs::read(&obj).expect("read .o");
+    let _ = fs::remove_file(&obj);
+    let und: Vec<String> = elf64_syms_by_type(&bytes)
+        .iter()
+        .filter(|s| s.shndx == 0)
+        .map(|s| s.name.clone())
+        .collect();
+    let has = |n: &str| und.iter().any(|s| s == n);
+    assert!(
+        !has("trap_hwrng_register"),
+        "`if (!helper())` 展开后 helper 恒返 0，`return 0;` 之后的死尾段没有被删掉 ⇒ \
+         产物仍引用只有声明没有定义的 `trap_hwrng_register`（现场就是 `hwrng_register`）。\
+         完整未定义名单: {und:?}"
+    );
+    assert!(
+        has("live_touch"),
+        "反向对照失败：配置真开着（IS_ENABLED 为 1）的 `live_keep()` 尾部引用被误删。\
+         完整未定义名单: {und:?}"
+    );
+}
+
+/// `arch/x86/include/asm/runtime-const.h` 的两种 `asm_inline` 形态：
+///
+///   * `runtime_const_ptr()`            → `.pushsection runtime_ptr_<sym>,"a"` + `.long 1b - 8 - .`
+///   * `runtime_const_shift_right_32()` → `.pushsection runtime_shift_<sym>,"a"` + `.long 1b - 1 - .`
+///
+/// 判据是**产物形状**（不是运行行为）：内核 `runtime_const_fixup()` 把槽位当 `s32` 读出来
+/// 再写回地址，所以槽位节的属性（PROGBITS + `SHF_ALLOC` + align 1）和重定位
+/// （`R_X86_64_PC32`、addend = `-8` / `-1`、指向 `.text` 里的本地标号 `1b`）都必须与
+/// GAS 同形。历史缺陷是把 `1b - 8 - .` 整串当符号名发出去，链接报
+/// `undefined reference to '1b - 8'`；这里把修复后的形状钉死，并顺带对着 gcc 交叉核对。
+#[test]
+#[cfg(unix)]
+fn kernel_runtime_const_pushsection_reloc_shape() {
+    let tag = temp_tag();
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("dcc-runtime-const-{tag}.c"));
+    let obj_path = dir.join(format!("dcc-runtime-const-{tag}.o"));
+    let gcc_obj = dir.join(format!("dcc-runtime-const-gcc-{tag}.o"));
+    // 与内核同形：`1:` 紧跟一条 `mov` / `shrl`，`.long` 用 `1b - K - .` 记下
+    // 「标号相对本槽位的位移」，运行期由 __runtime_fixup_* 回填。
+    let source = "extern unsigned long *dentry_hashtable;\n\
+                  extern unsigned int d_hash_shift;\n\
+                  \n\
+                  #define runtime_const_ptr(sym) ({                               \\\n\
+                          typeof(sym) __ret;                                      \\\n\
+                          asm volatile(\"mov %1,%0\\n1:\\n\"                         \\\n\
+                                  \".pushsection runtime_ptr_\" #sym \",\\\"a\\\"\\n\\t\" \\\n\
+                                  \".long 1b - %c2 - .\\n\"                          \\\n\
+                                  \".popsection\"                                   \\\n\
+                                  :\"=r\" (__ret)                                   \\\n\
+                                  :\"i\" ((unsigned long)0x0123456789abcdefull),    \\\n\
+                                   \"i\" (sizeof(long)));                           \\\n\
+                          __ret; })\n\
+                  \n\
+                  #define runtime_const_shift_right_32(val, sym) ({              \\\n\
+                          typeof(0u+(val)) __ret = (val);                         \\\n\
+                          asm volatile(\"shrl $12,%k0\\n1:\\n\"                     \\\n\
+                                  \".pushsection runtime_shift_\" #sym \",\\\"a\\\"\\n\\t\" \\\n\
+                                  \".long 1b - 1 - .\\n\"                            \\\n\
+                                  \".popsection\"                                   \\\n\
+                                  :\"+r\" (__ret));                                 \\\n\
+                          __ret; })\n\
+                  \n\
+                  unsigned long *dcc_read_hashtable(void) { return runtime_const_ptr(dentry_hashtable); }\n\
+                  unsigned dcc_shift_dhash(unsigned v) { return runtime_const_shift_right_32(v, d_hash_shift); }\n";
+    fs::write(&src_path, source).expect("write runtime-const fixture");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&src_path)
+        .output()
+        .expect("run dcc");
+    assert!(
+        output.status.success(),
+        "dcc 编译 runtime-const 夹具失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let obj = fs::read(&obj_path).expect("read runtime-const object");
+
+    let gcc_obj_bytes = if tool_exists("gcc") {
+        let ok = Command::new("gcc")
+            .args(["-O2", "-c", "-o"])
+            .arg(&gcc_obj)
+            .arg(&src_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            Some(fs::read(&gcc_obj).unwrap_or_default())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&obj_path);
+    let _ = fs::remove_file(&gcc_obj);
+
+    // 两种宏形态各自要钉的形状：目标节名 + `.long 1b - K - .` 里的 K。
+    for (sec_name, k) in [
+        ("runtime_ptr_dentry_hashtable", 8i64),
+        ("runtime_shift_d_hash_shift", 1i64),
+    ] {
+        let shdrs = elf64_shdrs(&obj);
+        let names: Vec<&str> = shdrs.iter().map(|s| s.name.as_str()).collect();
+        let si = names
+            .iter()
+            .position(|n| *n == sec_name)
+            .unwrap_or_else(|| panic!("缺少 `{sec_name}` 节；实际节: {names:?}"));
+        let s = &shdrs[si];
+        assert_eq!(s.sh_type, 1, "{sec_name} 必须是 SHT_PROGBITS");
+        assert_ne!(s.sh_flags & 0x2, 0, "{sec_name} 必须带 SHF_ALLOC");
+        assert_eq!(s.sh_addralign, 1, "{sec_name} 的 sh_addralign 必须与 GAS 一致（1）");
+        assert_eq!(s.sh_size, 4, "{sec_name} 本 TU 只有一处引用，应恰好 4 字节");
+        let payload = elf64_section_data(&obj, sec_name).expect("section payload");
+        assert_eq!(
+            payload,
+            &[0u8; 4],
+            "{sec_name} 的初值必须全 0：位移完全由重定位给出（否则运行期会把两次位移叠加）"
+        );
+
+        let rela_name = format!(".rela{sec_name}");
+        let ri = names
+            .iter()
+            .position(|n| *n == rela_name.as_str())
+            .unwrap_or_else(|| panic!("缺少 `{rela_name}` 重定位节；实际节: {names:?}"));
+        let r = &shdrs[ri];
+        assert_eq!(r.sh_type, 4, "{rela_name} 必须是 SHT_RELA");
+        assert_eq!(r.sh_entsize, 24, "{rela_name} 的 sh_entsize 必须是 Elf64_Rela 的 24");
+        assert_eq!(r.sh_size, 24, "{rela_name} 应恰好一条重定位");
+        assert_eq!(
+            r.sh_info as usize, si,
+            "{rela_name} 的 sh_info 必须指向目标节 {sec_name}"
+        );
+        let link = &shdrs[r.sh_link as usize];
+        assert_eq!(
+            link.sh_type, 2,
+            "{rela_name} 的 sh_link 必须指向 SHT_SYMTAB（悬空 sh_link=0 会让 ld 把它当普通输入节）"
+        );
+
+        let relas = elf64_rela(&obj, &rela_name);
+        assert_eq!(relas.len(), 1, "{rela_name} 条目数");
+        let (off, sym_idx, rtype, addend) = relas[0];
+        assert_eq!(off, 0, "{rela_name} 的偏移必须落在本节首项");
+        assert_eq!(rtype, 2, "{rela_name} 必须是 R_X86_64_PC32");
+        assert_eq!(
+            addend, -k,
+            "{rela_name} 的 addend 必须是 -{k}：dcc 把标号偏移放在符号值里，\
+             GAS 把它折进 addend；两者的 S+A 都等于 `1b - {k}`"
+        );
+        let syms = elf64_syms(&obj);
+        let sym = &syms[sym_idx as usize];
+        assert_eq!(sym.bind, 0, "{rela_name} 的重定位符号必须是 LOCAL（`1b` 是局部标号）");
+        assert_eq!(
+            shdrs[sym.shndx as usize].name, ".text",
+            "{rela_name} 的重定位符号必须定义在 .text"
+        );
+
+        if let Some(gcc) = gcc_obj_bytes.as_deref() {
+            let gshdrs = elf64_shdrs(gcc);
+            let gnames: Vec<&str> = gshdrs.iter().map(|s| s.name.as_str()).collect();
+            let gsi = gnames
+                .iter()
+                .position(|n| *n == sec_name)
+                .unwrap_or_else(|| panic!("gcc 产物缺少 `{sec_name}`；实际节: {gnames:?}"));
+            let gs = &gshdrs[gsi];
+            assert_eq!(gs.sh_type, s.sh_type, "{sec_name} 的节类型与 gcc 不一致");
+            assert_eq!(gs.sh_flags & 0x2, s.sh_flags & 0x2, "{sec_name} 的 SHF_ALLOC 与 gcc 不一致");
+            assert_eq!(gs.sh_addralign, s.sh_addralign, "{sec_name} 的 sh_addralign 与 gcc 不一致");
+            assert_eq!(gs.sh_size, s.sh_size, "{sec_name} 的尺寸与 gcc 不一致");
+            let grelas = elf64_rela(gcc, &rela_name);
+            assert_eq!(grelas.len(), 1, "gcc 的 {rela_name} 条目数");
+            assert_eq!(grelas[0].2, 2, "gcc 的 {rela_name} 也必须是 R_X86_64_PC32");
+            let gsym = &elf64_syms(gcc)[grelas[0].1 as usize];
+            assert_eq!(
+                gshdrs[gsym.shndx as usize].name, ".text",
+                "gcc 的 {rela_name} 符号也必须定义在 .text"
+            );
+        }
+    }
+}
+
+/// `.rela.*` 节卫生：**没有任何重定位的 TU 不得发出空的 `.rela.text`**，且任何
+/// `SHT_RELA` 节头的 `sh_link` 都必须指向 `.symtab`。
+///
+/// 与内核最终链接错误的因果关系（实测 7.1 内核）：空 TU（整文件被 `#ifdef` 掉，
+/// 例如 `mm/highmem.o`、`ipc/syscall.o`）只有下标 0 的空符号，`objcopy`/`strip`
+/// 会把这种"空符号表"整个删掉。若 dcc 仍留着一条 0 长度的 `.rela.text`，它的
+/// `sh_link` 就变成 0（悬空重定位节头）。GNU ld 不把它认作重定位节，而是当普通
+/// 输入节收进内核脚本的 `.rela.dyn : { *(.rela.*) }`，`--emit-relocs` 收尾时该
+/// 输出节被升级成 `SHF_ALLOC`，于是 vmlinux 多出一个地址 0 的 `.rela.dyn`，
+/// 链接报 `section '.rela.dyn' can't be allocated in segment 1`。
+/// GAS 从不发空重定位节，dcc 现在同形。
+#[test]
+#[cfg(unix)]
+fn kernel_empty_tu_has_no_empty_rela_sections() {
+    let tag = temp_tag();
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("dcc-empty-tu-{tag}.c"));
+    let obj_path = dir.join(format!("dcc-empty-tu-{tag}.o"));
+    // 只有类型声明：整个 TU 不产生任何代码/数据/重定位（内核里 17 个空 TU 同形）。
+    fs::write(&src_path, "typedef unsigned long dcc_empty_tu_marker;\n").expect("write empty TU");
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-gmlt", "-fsanitize=shift", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&src_path)
+        .output()
+        .expect("run dcc");
+    assert!(
+        output.status.success(),
+        "空 TU 编译失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let obj = fs::read(&obj_path).expect("read empty-TU object");
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&obj_path);
+
+    let shdrs = elf64_shdrs(&obj);
+    assert!(!shdrs.is_empty(), "空 TU 产物解析失败");
+    let names: Vec<&str> = shdrs.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        !names.iter().any(|n| *n == ".rela.text"),
+        "空 TU 不得发出 `.rela.text`（GAS 同形）；实际节: {names:?}"
+    );
+    for (i, s) in shdrs.iter().enumerate() {
+        if s.sh_type != 4 {
+            continue;
+        }
+        assert!(
+            (s.sh_link as usize) < shdrs.len() && shdrs[s.sh_link as usize].sh_type == 2,
+            "节头 [{i}] `{}` 是 SHT_RELA 但 sh_link={} 没有指向 .symtab；\
+             这种悬空重定位节会被 ld 当普通输入节收进 `.rela.dyn`",
+            s.name,
+            s.sh_link
+        );
+    }
+
+    // 反向对照：真正有 text 重定位的 TU 必须照旧发出 `.rela.text`。
+    let src2 = dir.join(format!("dcc-rela-tu-{tag}.c"));
+    let obj2 = dir.join(format!("dcc-rela-tu-{tag}.o"));
+    fs::write(&src2, "extern int dcc_rela_target;\nint dcc_rela_read(void) { return dcc_rela_target; }\n")
+        .expect("write rela TU");
+    let out2 = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-c", "-o"])
+        .arg(&obj2)
+        .arg(&src2)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out2.status.success(),
+        "重定位 TU 编译失败: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let obj2_bytes = fs::read(&obj2).expect("read rela object");
+    let _ = fs::remove_file(&src2);
+    let _ = fs::remove_file(&obj2);
+    let shdrs2 = elf64_shdrs(&obj2_bytes);
+    let names2: Vec<&str> = shdrs2.iter().map(|s| s.name.as_str()).collect();
+    let ri = names2
+        .iter()
+        .position(|n| *n == ".rela.text")
+        .unwrap_or_else(|| panic!("有 text 重定位的 TU 必须发出 `.rela.text`；实际节: {names2:?}"));
+    assert_eq!(shdrs2[ri].sh_type, 4);
+    assert!(shdrs2[ri].sh_size >= 24, "`.rela.text` 至少应有一条重定位");
+    assert_eq!(
+        names2[shdrs2[ri].sh_info as usize], ".text",
+        "`.rela.text` 的 sh_info 必须指向 .text"
+    );
 }

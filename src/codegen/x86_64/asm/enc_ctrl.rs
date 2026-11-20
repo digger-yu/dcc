@@ -280,6 +280,29 @@ impl Codegen {
             },
         }
     }
+    /// `loop 1b` / `loope 1b` / `loopne 1b`：只有 rel8 形式（E0/E1/E2），
+    /// GAS 也一样。数字标签 `1b` 经 `NumericLabels::substitute` 已经是唯一
+    /// 符号名，且 `1:` 就在前面几行（回跳），发射时能从 `self.labels` 取到
+    /// 目标偏移就地回填。`loop` 还隐含用 `%rcx` 计数，不能改写成
+    /// `dec`+`jnz`（会破坏 rcx 的值），所以必须真编码。
+    /// 内核现场: drivers/firmware/google/gsmi.c:223
+    ///   asm volatile ("outb %%al, %%dx\n" "1:      loop 1b\n" ...);
+    /// 前向引用（`loop 1f`）无法就地回填，如真实缺口。
+    pub(crate) fn emit_asm_loop8(&mut self, label: &str, opcode: u8, mnem: &str) {
+        let Some(&dst) = self.labels.get(label) else {
+            self.asm_reject(&format!(
+                "{mnem} needs a backward label defined before use (rel8 only)"
+            ));
+            return;
+        };
+        let at = self.pos();
+        let rel = dst as i64 - (at as i64 + 2);
+        if !(-128..=127).contains(&rel) {
+            self.asm_reject(&format!("{mnem} target out of rel8 range"));
+            return;
+        }
+        self.emit_insn(&Insn::raw(&[opcode, rel as u8]));
+    }
     pub(crate) fn emit_asm_out(&mut self, val: &AsmOperand, port: &AsmOperand, bits: u8) {
         match port {
             AsmOperand::Imm(p) if *p >= 0 && *p <= 0xFFFF => {

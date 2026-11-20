@@ -328,12 +328,19 @@ pub fn dead_bb_elim(func: &mut Function) -> bool {
 /// `i * 2^N`  -> `i << N` ; `i / 2^N` -> `i >> N` (仅无符号)。
 /// Mul→Shl 对有符号/无符号均安全; Div→Shr 仅对无符号类型执行,
 /// 因为有符号除法向零取整而算术右移向负无穷取整, 语义不同。
+/// 仅对**整数**目标成立: `double x; x *= 2;` 的 Bin{Mul, x, 2} 同样命中
+/// `const_pow2`, 换成 Shl 后 codegen 对浮点 Shl 报 E1003
+/// (graphite/pr46185.c 的 `u[1336 * i] *= 2` 实测 -O2 编译失败)。
 pub fn strength_reduction(func: &mut Function) -> bool {
     // 构建 SSA 变量类型映射, 用于判断 Div 左侧操作数是否无符号
     let ty_map = build_ssa_type_map(func);
     let mut changed = false;
     for b in func.blocks.values_mut() {
         for inst in &mut b.insts {
+            let int_dest = inst.dest.as_ref().is_some_and(|d| d.ty.is_int());
+            if !int_dest {
+                continue;
+            }
             if let InstKind::Bin { op, l, r } = &mut inst.kind {
                 if let Some(n) = const_pow2(r) {
                     let new_op = match op {
@@ -2677,9 +2684,6 @@ pub fn cross_function_dce_with_roots(
 
 /// 「无论如何都得留着」的硬根。除了传统的非 static/main/extern/`__used`/`retain`/ctor/dtor，
 /// 还必须包含下面这些「C 层没人调用是常态」的形状——误删它们的代价远比少删一点大：
-///   * `section.is_some()`：`.init.text`/`.noinstr.text`/`.entry.text`/`.cpuidle.text`/`.head.text`
-///     一类的函数是被链接器脚本按**节**收的（initcall 表、IDT entry、`__noinstr` 隔离区），
-///     函数名在 C 层根本不会有人调用；
 ///   * `alias_name.is_some()`：`__attribute__((alias/copy))` 的**持有者**自己。旧版只把 alias
 ///     的目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
 ///     弱桩不可见；
@@ -2687,6 +2691,15 @@ pub fn cross_function_dce_with_roots(
 ///     「产物里有对外可见的实体」（IFUNC 基名、CPUID 变体族）；
 ///   * `is_naked`：体是纯 asm，符号常被 asm 文本/异常表指；
 ///   * `is_nested`：嵌套函数由父函数的发射流程带出，不能按顶层名字算可达。
+///
+/// **`section` 不是硬根**（与 gcc/clang 对齐）：未引用的 `static` 函数即使写了
+/// `__section(".init.text")`（内核 `__init`）也照样不发射。所谓「表驱动的引用」并不靠
+/// 函数上的 section，而是靠**表变量**：`__initcall(fn)` 的表项带 `__used`（`opt.rs` 的
+/// `is_used_attr` 留表），`cross_function_dce` 再从保留下来的表变量初始化器里把 `fn` 收成
+/// 根。把 section 当根会过度保留：`8250_ingenic.c` 的六个 `OF_EARLYCON_DECLARE` 表项在
+/// 模块下是 `__maybe_unused`（未引用 ⇒ 已删），但它们的 `static __init` setup 函数因
+/// section 仍被当根，函数体里的 `initial_boot_params`/`fdt_path_offset`/`fdt_getprop`
+/// 一起进入 `.init.text`，链接期成为未定义引用。
 pub fn is_dce_root(f: &FuncDecl, keep_extern: bool) -> bool {
     (keep_extern && !f.is_static) || f.is_extern || is_dce_root_hard(f)
 }
@@ -2707,19 +2720,6 @@ pub fn is_dce_root_hard(f: &FuncDecl) -> bool {
         || f.is_retain
         || f.is_constructor
         || f.is_destructor
-        // 【section 只护「非 inline」】显式 section 当根，是为了那些**表驱动的引用**：
-        // `__initcall(fn)` 展开成一个 `.initcall6.init` 段里的变量初始化器（那条由
-        // `collect_global_func_roots` 从 Var 初值收回），链接脚本里按名字找的入口也靠它。
-        //
-        // 但 `static inline` + section **不是**这张表的一员：内核里 `__init` 就是
-        // `__section(".init.text")`，于是头文件里每一个 `static inline __init` 助手都
-        // 被无条件当根——即使它的调用点全在被 `#ifdef` 关掉的代码里。后果比「多一份体」
-        // 严重：副本照样发射，副本里对外部符号的引用（`xbc_node_get_child` 这类只在
-        // `CONFIG_BOOT_CONFIG=y` 才存在的函数）就成了链接期 undefined reference。
-        // 实测 `init/main.o`：`CONFIG_BOOT_CONFIG` 未开，却因 `include/linux/bootconfig.h`
-        // 里那一串 `static inline __init xbc_*` 发了 5 条引用；gcc 侧 0 条（未引用即不发射）。
-        // `always_inline` 同判：它的「必须展开」是调用点的语义，不引用就没有调用点。
-        || (f.section.is_some() && !f.is_inline && !f.is_always_inline)
         || f.alias_name.is_some()
         || f.ifunc_resolver.is_some()
         || !f.target_clones.is_empty()
@@ -2774,6 +2774,14 @@ fn walk_items_refs(
             BlockItem::Decl(Decl::Var(v)) => {
                 if let Some(init) = &v.init {
                     walk_expr_refs(init, func_names, calls, address_taken);
+                }
+                // `__attribute__((__cleanup__(fn)))`：作用域结束时 codegen 发一条 `call fn`，
+                // 但这条引用既不在 init 里也不在任何语句里。漏了它，只被 cleanup 用到的
+                // `static` 函数会被跨函数 DCE 判成不可达删掉，产物里只剩未定义引用
+                // （实测 `arch/x86/kvm/svm/sev.o` 的 `class_mutex_destructor`，modpost 报
+                // `"class_mutex_destructor" [arch/x86/kvm/kvm.ko] undefined!`）。
+                if let Some(cf) = &v.cleanup_fn {
+                    calls.push(cf.clone());
                 }
                 // **VLA 的尺寸表达式**也是调用点，而且只在 codegen 里发码：内核
                 // `include/linux/overflow.h:479` 的 `__DEFINE_FLEX()` 就是
@@ -2984,16 +2992,33 @@ fn walk_expr_refs(
     calls: &mut Vec<String>,
     address_taken: &mut HashSet<String>,
 ) {
-    use crate::ast::Expr;
+    use crate::ast::{Expr, Type};
+    fn is_func_pointer(ty: &Type) -> bool {
+        matches!(ty, Type::Ptr(inner) if matches!(inner.base, Type::Func(..)))
+    }
+    fn is_func_like(ty: &Type) -> bool {
+        matches!(ty, Type::Func(..)) || is_func_pointer(ty)
+    }
     match e {
-        Expr::Ident { name, .. } => {
-            if func_names.contains(&name.name) {
+        Expr::Ident { name, ty, .. } => {
+            // 只有函数类型（或函数指针类型，取地址后的衰减形态）的标识符才是
+            // 对全局函数的引用。内核里局部变量与头文件里的 static inline 函数
+            // 重名很常见（`kernel/bpf/btf.c` 的形参 `u32 field_mask` 与
+            // `include/linux/bitfield.h` 的 `static __always_inline u64
+            // field_mask(u64)`），按名字匹配会把「参数读」误记成「取了函数
+            // 地址」，于是没有调用点的 inline 副本被 DCE 判为可达、照样发射，
+            // 副本里的 `__bad_mask()` 成了链接期未定义引用。
+            if func_names.contains(&name.name) && is_func_like(ty) {
                 address_taken.insert(name.name.clone());
             }
         },
         Expr::Call { callee, args, .. } => {
-            if let Expr::Ident { name, .. } = callee.as_ref() {
-                calls.push(name.name.clone());
+            if let Expr::Ident { name, ty, .. } = callee.as_ref() {
+                // 函数指示符的类型是 Func；同名函数指针变量是 Ptr(Func)，
+                // 它指向谁编译期不可知，不能记成对全局函数的调用。
+                if !is_func_pointer(ty) {
+                    calls.push(name.name.clone());
+                }
             } else {
                 walk_expr_refs(callee, func_names, calls, address_taken);
             }
@@ -3694,7 +3719,7 @@ pub fn gvn(func: &mut Function) -> bool {
                 if dest.name().starts_with("__dcc_") {
                     continue;
                 }
-                let Some(shape) = val_key(&bbm.insts[idx].kind, &defs) else {
+                let Some(shape) = val_key(&bbm.insts[idx].kind, &defs, &dest.ty) else {
                     // 不纯/不可编号: 它本身是一次写或调用 ⇒ 本块内可用表作废
                     if inst_is_side_effecting(&bbm.insts[idx].kind) {
                         local.clear();
@@ -3916,7 +3941,22 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
 
 /// 纯运算的表达式形状; `None` = 不参与值编号 (有副作用、读内存但带 volatile、
 /// 戒指数等无法保证重复执行语义一致的形态)。
-fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>) -> Option<ValKey> {
+///
+/// 结果是**数组类型**的指令一律不编号: 那种值在 IR 里是「子对象的别名」(地址, 见
+/// `ssa_ident_expr` 的说明: 本 IR 里数组值有两种存储语义, 不能按类型一刀切衰减),
+/// 把它归一到另一个名字上, 会让重建侧把原本只作基址内联的临时值**物化成变量**
+/// (多出第二个使用者 ⇒ 不再内联), 而它的声明类型仍是数组 ⇒ 之后的 `[i]` 按
+/// 「数组对象在自己的槽里」取址, 读到的却是槽里存的地址。实测 torture
+/// `pr38048-2.c` (`det += a[j][0] + a[j][1]`): -O2 把 `a[j][0]` 读成指针本身的
+/// 低 4 字节, `inv_J` 由 15 变 3。
+fn val_key(
+    k: &InstKind,
+    _defs: &HashMap<String, InstKind>,
+    dest_ty: &Type,
+) -> Option<ValKey> {
+    if matches!(dest_ty, Type::Array(..)) {
+        return None;
+    }
     match k {
         InstKind::Bin { op, l, r } => {
             // 除/模可能陷阱: 多执行一次会新增可观察行为, 仅当已命中同样形状时
@@ -3935,7 +3975,25 @@ fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>) -> Option<ValKey> {
         InstKind::Load { e, ty, is_volatile } if !is_volatile => {
             Some(ValKey::Load(format!("{}:{}", operand_identity(e), type_tag_of(ty)?)))
         },
-        InstKind::MemberLoad { obj, field, ty, .. } => {
+        InstKind::MemberLoad {
+            obj,
+            obj_ty,
+            field,
+            ty,
+            ..
+        } => {
+            // 位域读不能编号: 结果的「位域性」是 codegen 做宽度截断的唯一依据
+            // (整数算术/移位的尾部要按字段宽度掩码)。把它归一到另一个名字上就等于
+            // 先物化成一个普通临时值, 下游再看不到字段宽度。实测 torture
+            // `pr34971.c` (`(x.b<<8) + (x.b>>32)`, b 是 40 位位域): -O2 把两次读
+            // 归一后移位跳过 40 位掩码, `0x10000000100 + 1` 直接与 `0x101` 比较而 abort。
+            if let Type::Struct(_, fields, _, _) = obj_ty {
+                if crate::ast::find_field(fields, field)
+                    .is_some_and(|(f, _)| f.bit_width.is_some())
+                {
+                    return None;
+                }
+            }
             Some(ValKey::Member(operand_identity(obj), field.clone(), type_tag_of(ty)?))
         },
         InstKind::IndexLoad { arr, idx, ty, .. } => {
@@ -4228,15 +4286,33 @@ fn is_dead_store(
 /// 正的逃逸是取出的地址被「非直接访存地址」的位置消费: 当参数递给出参、存进内存、
 /// 作为返回值、参与指针算术、进 asm、或经 phi 流通到任意路径。
 fn escaping_bases(func: &Function) -> HashSet<String> {
+    // 本函数自己的具名对象（局部 + 形参）。用于识别「地址被存进一个具名对象」。
+    let locals = local_object_names(func);
     let mut addr_of_dest: HashMap<String, String> = HashMap::new();
+    let mut escape = HashSet::new();
     for bb in func.blocks.values() {
         for inst in &bb.insts {
             if let (Some(d), InstKind::AddrOf { base }) = (&inst.dest, &inst.kind) {
                 addr_of_dest.insert(d.name(), base.clone());
+                // 【地址被存进具名对象】`p = &b` 在 IR 里是 `p.3 = AddrOf{b}`，
+                // 而 `p` 本身是具名对象（重建按基名塌缩，运行期谁都能从 `p` 读到
+                // 这个地址）。把 `b` 算作逃逸。
+                //
+                // 不这样判时，分支里三个 `p.N = AddrOf{…}` 只要在本块内没有使用者
+                // （join 处没有 phi，`*p = …` 读的是基名）就看不见 —— 于是 `b` 不算
+                // 逃逸，DSE 把 `b = 3` 当死写删掉。实测 torture `20041019-1.c`：
+                //     if (i<5) p=&a; else if (i>8) p=&b; else p=&c;
+                //     *p = 10;  b = 3;  return *p + 2;      /* i=10 时应得 5 */
+                // -O2 下 `b = 3` 被删，`*p + 2` 得 12。
+                //
+                // 取帧内地址后立即当落点用的形状（`arr[i]` 的 `_taddr = AddrOf{arr}`）
+                // dest 是临时名、不在 locals 里，不会被这条规则误伤。
+                if locals.contains(&d.base) {
+                    escape.insert(base.clone());
+                }
             }
         }
     }
-    let mut escape = HashSet::new();
     // 一个名字被“可逃位置”引用 ⇒ 其基址逃逸。
     let mut mark = |name: &str, escape: &mut HashSet<String>| {
         if let Some(base) = addr_of_dest.get(name) {

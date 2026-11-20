@@ -47,19 +47,25 @@ impl Codegen {
     /// `.L` 标签) 而是 `Codegen::labels` 这张全局表被后写的函数覆盖:
     /// 先发的跳转与后建的表各自指向不同函数的同名标签, 实测零成本异常的 LSDA
     /// call-site landing pad 指到另一个函数的落地垫上。
+    /// 为什么分隔符是 `_.`：`func + "_" + label` 不是单射 ——
+    /// `sata_pmp_eh_recover` 的 `pmp_fail` 与 `sata_pmp_eh_recover_pmp` 的 `fail`
+    /// 都拼出 `.Ll_sata_pmp_eh_recover_pmp_fail`（drivers/ata/libata-pmp.c:340/1067，
+    /// 实测 E1101 并行合并时撞名）。`_.` 不会出现在 C 标识符里，且 SSA 标签
+    /// （`eh_lp.2` / `for_cond.3`）也不含这个二元组，所以前缀取到第一个 `_.`
+    /// 就能唯一切出函数名。
     pub(crate) fn c_label_to_asm(&self, name: &str) -> String {
         if self.current_func_name.is_empty() {
             // 预注册期（`pre_register_static_locals`）没有"当前函数"，但 static local
             // 的初始化式可能含 `&&label`（computed-goto 跳转表）。此时命名空间由
             // `static_local_label_owner`（该 static local 的属主函数）给出 —— 缺了它，
-            // 算出的 `.Ll_<label>` 与函数体发射时的 `.Ll_<func>_<label>` 不是同一个
+            // 算出的 `.Ll_<label>` 与函数体发射时的 `.Ll_<func>_.<label>` 不是同一个
             // 符号（旧代码正是因此把跳转表降级成运行时初始化）。
             match &self.static_local_label_owner {
-                Some(owner) => format!(".Ll_{}_{}", owner, name),
+                Some(owner) => format!(".Ll_{}_.{}", owner, name),
                 None => format!(".Ll_{}", name),
             }
         } else {
-            format!(".Ll_{}_{}", self.current_func_name, name)
+            format!(".Ll_{}_.{}", self.current_func_name, name)
         }
     }
     /// Resolve a user-facing C label name to its asm symbol, taking nested
@@ -78,7 +84,7 @@ impl Codegen {
         let is_nonlocal = self.current_func_is_nested && !self.local_labels.contains(name);
         if is_nonlocal {
             if let Some(parent) = self.nested_func_parent.get(&self.current_func_name) {
-                return format!(".Ll_{}_{}", parent, name);
+                return format!(".Ll_{}_.{}", parent, name);
             }
         }
         self.c_label_to_asm(name)
@@ -112,7 +118,13 @@ impl Codegen {
         input_names: &[Option<String>],
         op_map: &HashMap<String, String>,
     ) -> String {
-        let mut resolved = line.to_string();
+        // `%%` 是字面百分号：`%%k1` 就是掩码寄存器 `%k1`，不是 GCC 的「操作数 1 的
+        // 16 位名字」修饰符 `%k1`。必须先把 `%%` 护成占位符再跑修饰符替换 ——
+        // 否则 `%%k1` 里的 `%k1` 会被当成修饰符吃掉，操作数列表里凭空多出一个
+        // `None`（实测 lib/raid6/avx512.c 的 `vpcmpgtb %%zmm4,%%zmm1,%%k1`
+        // 解析成 [zmm4, zmm1, None]）。
+        const ESC_PCT: char = '\u{1}';
+        let mut resolved = line.replace("%%", "\u{1}");
         for (idx, op) in outputs.iter().chain(inputs.iter()).enumerate() {
             let key = format!("%{}", idx);
             if let Some(val) = op_map.get(&key) {
@@ -159,6 +171,32 @@ impl Codegen {
                 resolved = resolved.replace(&key, &val);
             }
         }
+        // GCC 的 `+` 输出在模板编号里还有一个隐式输入半（编号在全部显式操作数
+        // 之后，与输出共用寄存器），别名由 `build_asm_operand_map` 写进 op_map。
+        // 它不是一次独立求值，所以上面的显式循环看不到它，这里补一轮替换。
+        {
+            let explicit = outputs.len() + inputs.len();
+            let mut synth: Vec<(usize, &String)> = op_map
+                .iter()
+                .filter_map(|(k, v)| {
+                    let n = k.strip_prefix('%')?.parse::<usize>().ok()?;
+                    (n >= explicit).then_some((n, v))
+                })
+                .collect();
+            synth.sort_by_key(|(n, _)| *n);
+            for (n, val) in synth {
+                for m in ['b', 'w', 'h', 'k', 'q'] {
+                    let mkey = format!("%{}{}", m, n);
+                    if resolved.contains(&mkey) {
+                        if let Some(sub) = Self::asm_reg_modifier_subst(val, m) {
+                            resolved = resolved.replace(&mkey, &sub);
+                        }
+                    }
+                }
+                let key = format!("%{}", n);
+                resolved = resolved.replace(&key, &Self::asm_format_subst_safe(val));
+            }
+        }
         for (i, name) in output_names.iter().chain(input_names.iter()).enumerate() {
             if let Some(n) = name {
                 let key = format!("%[{n}]");
@@ -203,6 +241,7 @@ impl Codegen {
         }
         // %= : GCC 唯一数字标签替换 (每条 asm 语句一个唯一数字)
         resolved = Self::substitute_asm_unique_number(&resolved, self.next_label as u64);
+        let resolved = resolved.replace(ESC_PCT, "%");
         Self::unescape_asm_template(&resolved)
     }
     /// 按逗号切 GAS 的参数串，**跳过引号与括号/方括号内部**。

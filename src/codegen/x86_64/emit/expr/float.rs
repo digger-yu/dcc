@@ -80,8 +80,37 @@ impl Codegen {
         }
     }
     pub(crate) fn emit_float_precision_convert(&mut self, src_ty: &Type, dst_ty: &Type) {
-        // LongDouble is internally stored/computed as double in xmm0,
-        // so treat LongDouble same as Double for conversion purposes.
+        // 值所在的寄存器通道由 `float_in_st0` 唯一决定（a6 迁移后的不变量）：
+        // `long double` 恒在 x87 `st(0)`，SSE 目标下 float/double 在 xmm0。
+        // 旧注释「LongDouble is internally stored/computed as double in xmm0」与那条
+        // 约定相反：80-bit 值放不进 xmm0-f64，`gen_float_store` 也是用 `fstp tbyte`
+        // 才落得下 10 字节。照旧写法把 LongDouble 当成 Double，`double d = <ld 表达式>`
+        // 就一条转换指令都不发，直接按 double 从 xmm0 存 —— 实测 `d = g(x)`（g 返
+        // long double）在 -O0 就把返回值读成垃圾。
+        let src_st0 = self.float_in_st0(src_ty);
+        let dst_st0 = self.float_in_st0(dst_ty);
+        if src_st0 != dst_st0 {
+            // 跨寄存器组: st(0) → xmm0 / xmm0 → st(0)。
+            if src_st0 {
+                // `fstp` 的宽度就是那次 80→64/32 的硬件舍入（C 的赋值转换语义）。
+                if matches!(dst_ty, Type::Float) {
+                    self.emit_x87_to_xmm0_f32();
+                } else {
+                    self.emit_x87_to_xmm0();
+                }
+            } else {
+                // f32/f64 是 80-bit 的真子集，拓宽无损。
+                let from = if matches!(src_ty, Type::Float) {
+                    Type::Float
+                } else {
+                    Type::Double
+                };
+                self.emit_xmm0_to_st0(&from);
+            }
+            return;
+        }
+        // 同一通道内的精度差异（SSE 下 float↔double；x87 通道下两者都在 st(0)，
+        // 精度差异由下游的 fstp 宽度自然完成，无需指令）。
         let src_is_single = matches!(src_ty, Type::Float);
         let dst_is_single = matches!(dst_ty, Type::Float);
         if src_is_single == dst_is_single {
@@ -1057,16 +1086,28 @@ impl Codegen {
     fn gen_float_cmp(&mut self, op: BinOp, ty: &Type) {
         let is_float = matches!(ty, Type::Float);
         // xmm0 = 左操作数, xmm1 = 右操作数
-        // ucomiss/ucomisd xmm1, xmm0 (比较 左 vs 右).
-        // P11 Bucket AC: 收敛到 simd_arith_reg{Ucomi}.
+        // P11 Bucket AC: 收敛到 simd_arith_reg{Ucomi/Comi}.
         let width = if is_float {
             crate::codegen::x86_64::opcode::SimdWidth::SS
         } else {
             crate::codegen::x86_64::opcode::SimdWidth::SD
         };
-        let ucomi_mnem = if is_float { "ucomiss" } else { "ucomisd" };
+        // 有序比较 (`<`/`<=`/`>`/`>=`) 用**信令**比较 comiss/comisd：C 标准把
+        // 这四个运算符定义为信令比较，任一操作数为 NaN（含 quiet NaN）时要置
+        // FE_INVALID。ucomis* 只对 sNaN 置位，实测 `nan > 1.0` 之后
+        // fetestexcept(FE_INVALID) 为 0，gcc 为 1（inf-compare-1..4、pr91323、
+        // pr92690、pr93133、pr52451 都按 gcc 口径断言）。
+        // `==`/`!=` 是安静比较，gcc 用 ucomis*，成本不变。两者的 CF/ZF/PF 结果
+        // 完全相同，下面的 PF 修正逻辑不需要区分。
+        let ordered = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let (cmp_op, cmp_mnem) = if ordered {
+            (crate::codegen::x86_64::opcode::SimdArithOp::Comi, "comiss")
+        } else {
+            (crate::codegen::x86_64::opcode::SimdArithOp::Ucomi, "ucomiss")
+        };
+        let ucomi_mnem = if is_float { cmp_mnem } else if ordered { "comisd" } else { "ucomisd" };
         self.emit_insn(
-            &Insn::simd_arith_reg(crate::codegen::x86_64::opcode::SimdArithOp::Ucomi, width, 0, 1)
+            &Insn::simd_arith_reg(cmp_op, width, 0, 1)
                 .with_gas(format!("{ucomi_mnem} %xmm1, %xmm0")),
         );
         // 条件码 → `rax` = 0/1；**无序这一维不能在这里写第二份**，所以直接调与 x87
@@ -1246,6 +1287,20 @@ impl Codegen {
         } else {
             self.store_xmm64_stack(0, off);
         }
+    }
+    /// [`Self::gen_float_store_at`] 的反向动作: 从帧槽 `off` 把值装回值通道
+    /// (SSE 内型 → xmm0, `long double` → x87 st(0), `_Float128` → 整 16 字节).
+    pub(crate) fn gen_float_load_at(&mut self, off: i64, ty: &Type) {
+        if matches!(ty, Type::Float128) {
+            self.load_xmm128_stack(0, off);
+            return;
+        }
+        if matches!(ty, Type::LongDouble) {
+            self.emit_x87_fld_at(13, off as i32, ty);
+            return;
+        }
+        let is_float = matches!(ty, Type::Float);
+        self.load_stack_xmm(0, off, if is_float { 4 } else { 8 }, is_float);
     }
     pub(crate) fn load_bits_from_slot(&mut self, ty: &Type, src_off: i64, dst: u8) {
         match ty {

@@ -314,6 +314,23 @@ impl FnScope {
         }
         if let Some(body) = &f.body {
             collect_scope(body, &mut s);
+            // 【形参的地址逃逸】`collect_scope` 只在 `Decl` 那一支问 `is_addr_taken`，
+            // 形参不在那里 —— 于是「`&p` 交给被调者写」的形参从未进 `escaped`。
+            // 实测 torture `980701-1.c`：
+            //     unsigned char *saveptr = ptr;
+            //     if (ns_name_skip(&ptr, eom) == -1) return -1;
+            //     return (ptr - saveptr);            /* 该是负数，不是 0 */
+            // `coalesce_block` 把 `saveptr` 合并成 `ptr` 的活别名（判据里「没被取址」
+            // 那一项对形参恒真），`ptr - saveptr` 于是编成 `ptr - ptr = 0`，函数返回 0，
+            // 调用方误判成「没跳」。形参与 `Decl` 同一条判据：本函数体内出现过 `&p`
+            // 就按已逃逸处理（宁可少一次 coalesce，不能把被调者写回的值丢掉）。
+            for p in &f.params {
+                if let Some(n) = &p.name {
+                    if is_addr_taken(&n.name, body) {
+                        s.escaped.insert(n.name.clone());
+                    }
+                }
+            }
         }
         s
     }
@@ -415,6 +432,23 @@ fn is_addr_taken(name: &str, b: &Block) -> bool {
 pub fn addr_escaped_names(b: &Block) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     walk_addr_of(b, &mut |root: &str| {
+        out.insert(root.to_string());
+    });
+    out
+}
+
+/// 单个表达式里的取址根名集合 —— 给「表达式不经语句遍历」的消费者用。
+///
+/// 目前唯一的消费者是 SSA 构建：`InstKind::PreservedDecl` 冻结的声明初始化式
+/// （`InitList`/复合字面量）**从不 lower**，因此它的 `&x` 不会出现在探针 IR 的
+/// `AddrOf` 指令里。实测 torture `pr115033.c`：`int resultIsStatic = 1;`
+/// `func t = {&resultIsStatic};` 之后经 `ff(&t.F)` 间接写它，而 SSA 因为漏掉
+/// `&resultIsStatic` 的逸出，把初值 1 常量化、把条件折叠成恒真直接 `ud2`。
+///
+/// 仍然复用 [`walk_expr_addr_of`] 这一份穷举遍历，不另写一套判据。
+pub(crate) fn expr_addr_escaped_names(e: &Expr) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    walk_expr_addr_of(e, &mut |root: &str| {
         out.insert(root.to_string());
     });
     out
@@ -662,6 +696,38 @@ fn ident_root_name(e: &Expr) -> Option<String> {
     }
 }
 
+/// 报障用：`DCC_GVN_LOOPTRACE=1` 时把「旧实现会静默改错」的那类循环头打到 stderr。
+///
+/// 判据：循环条件**读到**的名字 `t` 在外表里有一条拷贝 `t = s`（或一条可用表达式
+/// `t = E`，`E` 的依赖集），而 `t` 或 `s`（各自的依赖）在本轮循环体/step 里被写。
+/// 那正是 `lib/raid6/mktables` 死循环的形态：`copies[b] = a` 被搬进 `while (b)`。
+/// 只写 stderr，不参与任何判据、不进产物字节。
+fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<String>, tr: &ValTrack) {
+    if body_writes.is_empty() || std::env::var_os("DCC_GVN_LOOPTRACE").is_none() {
+        return;
+    }
+    let mut cond_names = HashSet::new();
+    names_in(cond, &mut cond_names);
+    let mut hits: Vec<String> = Vec::new();
+    for (t, s) in &tr.copies {
+        if cond_names.contains(t) && (body_writes.contains(t) || body_writes.contains(s)) {
+            hits.push(format!("copy {t}={s}"));
+        }
+    }
+    for (key, (t, deps)) in &tr.avail {
+        if cond_names.contains(t)
+            && deps
+                .iter()
+                .any(|d| body_writes.contains(d) || body_writes.contains(t))
+        {
+            hits.push(format!("avail {t}:{key}"));
+        }
+    }
+    if !hits.is_empty() {
+        eprintln!("GVN-LOOPTRACE {}", hits.join(" | "));
+    }
+}
+
 fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
     let mut tr = ValTrack::default();
     for item in &mut block.items {
@@ -822,6 +888,21 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             tr.kill_all();
         },
         Stmt::While { cond, body, .. } => {
+            // 循环条件**每轮都会重求值**，而回边上跑过的正是循环体：体里写过的名字，
+            // 它「等于另一个名字」这个事实到第二轮就不成立了。所以必须先按体里的写
+            // 把表作废，再改写 cond —— 顺序反了就是静默错值。
+            //
+            // 现场（`lib/raid6/mktables` 空转 15 小时）：`gfpow()` 里 `gfmul(a, a)`
+            // 内联后两个形参从同一个实参拷贝而来 ⇒ `copies[b] = a`；旧实现把它带进
+            // `while (b)` 改写成 `while (a)`，而体里 `a` 与 `b` 各自被改写，第二轮起
+            // 两者不再相等 ⇒ `b` 归零后条件仍读非零的 `a`，死循环。
+            let body_writes = stmt_written_names(body);
+            trace_loop_guard(cond, &body_writes, tr);
+            if has_indirect(&body_writes) {
+                tr.kill_all();
+            } else {
+                tr.kill_names(&body_writes);
+            }
             propagate_copies_expr(cond, &mut tr.copies);
             let mut cw = HashSet::new();
             written_root(cond, &mut cw);
@@ -850,6 +931,20 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             if let Some(i) = init {
                 gvn_stmt(i, tr, fenv_access, scope);
             }
+            // 与 `Stmt::While` 同理：cond 与 step 每轮重求值，体和 step 里的写
+            // 先作废，之后才允许把拷贝传播进这两个位置。
+            let mut body_writes = stmt_written_names(body);
+            if let Some(st) = step {
+                collect_expr_writes(st, &mut body_writes);
+            }
+            if let Some(c) = cond {
+                trace_loop_guard(c, &body_writes, tr);
+            }
+            if has_indirect(&body_writes) {
+                tr.kill_all();
+            } else {
+                tr.kill_names(&body_writes);
+            }
             if let Some(c) = cond {
                 propagate_copies_expr(c, &mut tr.copies);
             }
@@ -861,8 +956,24 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             gvn_stmt(body, &mut sub, fenv_access, scope);
             tr.kill_all();
         },
-        _ => {},
+        // 没有专门建模的语句形态（switch / goto / 标签 / asm goto / C++ invoke …）
+        // 既可能改写任何名字，也可能改变控制流。以前这里是 `{}`（表原样留着），
+        // 于是 switch 之前的「可用表达式/拷贝」被搬到 switch 之后继续用 —— 和
+        // 上面那个死循环同一族静默错值。这里一律整表作废：只是少做一些 CSE，
+        // 不会改变语义。
+        _ => tr.kill_all(),
     }
+}
+
+/// 一条语句里被改写的**根对象名**集合（`""` = 名字表达不出来的写）。
+///
+/// 给循环头的作废判据用：`While`/`For` 的条件是每轮重求值的，体里写过的名字
+/// 在第二轮上已经不等于循环开始时的那个值。
+fn stmt_written_names(s: &Stmt) -> HashSet<String> {
+    let mut w = HashSet::new();
+    let mut decl_counts = HashMap::new();
+    collect_assignments_stmt(s, &mut w, &mut decl_counts);
+    w
 }
 
 /// 合并「仅拷贝另一局部变量」且后来没被改过的冗余 decl（虚拟寄存器 coalesce）。

@@ -219,7 +219,18 @@ fn collect_from_block(
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
                 if v.is_static {
-                    let mangled = format!(".Lsl{}.{}.{}", *counter, func_name, v.name.name);
+                    // 命名形：`.Lsl<N>_<func>_<name>`（全下划线，点号一律换成
+                    // `_`）。旧形是 `.Lsl<N>.<func>.<name>`，后果不是可读性而是
+                    // **objtool 误判**：elf.c:577 把任何名字含 `.cold` 的符号当成
+                    // 冷子函数，再用 `.cold` 前缀找父函数；`coldboot_seq` 里的
+                    // `static ... _entry` 于是变成 `.Lsl0.coldboot_seq._entry`，
+                    // objtool 去找 `.Lsl0` 这个函数，报
+                    //   `.Lsl0.coldboot_seq._entry(): can't find parent function`
+                    // （drivers/staging/greybus/arche-apb-ctrl.c，实测 --orc 阶段失败）。
+                    // `<N>` 全 TU 递增，唯一性不依赖分隔符。
+                    let clean = |s: &str| s.replace('.', "_");
+                    let mangled =
+                        format!(".Lsl{}_{}_{}", *counter, clean(func_name), clean(&v.name.name));
                     let order = *counter;
                     *counter += 1;
                     let sz = v.ty.size().max(1);

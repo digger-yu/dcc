@@ -1201,13 +1201,23 @@ impl Builder {
                 };
                 // 实参的 AST 类型只能在这里记（`Operand::Int` 不带类型）：裸字面量重建回
                 // AST 时只能按量级阶梯猜，而按实参类型定语义的内建（`__builtin_clzll` 的
-                // 宽度等）问的正是它。只记阶梯会猜错的槽位（判据见
-                // `Function::call_arg_tys`）。
+                // 宽度等）问的正是它。只记类型会被重建改写的槽位（判据见
+                // `Function::call_arg_tys`）：
+                //   * 裸 `Expr::Int` 且阶梯猜出的类型 ≠ AST 真类型；
+                //   * 整型 `Expr::Cast` —— SCCP 的 `inst_constant` 把 `Cast` 直接折成
+                //     无类型的 `Operand::Int`，窄化 cast 的目标类型（`(unsigned char)0`）
+                //     就只剩阶梯给的 `int`。`__builtin_*_overflow_p` 的第三个参数正是
+                //     按类型定语义：实测 -O2 把 uchar 目标当 int，300 被判成放得下。
                 if let Some(ref d) = dest {
                     let arg_tys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
                     let guessed_wrong = args.iter().zip(arg_tys.iter()).any(|(a, t)| {
-                        matches!(a, Expr::Int { v, .. }
-                            if crate::ssa::expr_rebuild::int_const_ty(*v) != *t)
+                        match a {
+                            Expr::Int { v, .. } => {
+                                crate::ssa::expr_rebuild::int_const_ty(*v) != *t
+                            },
+                            Expr::Cast { ty, .. } => ty.is_int(),
+                            _ => false,
+                        }
                     });
                     if guessed_wrong {
                         self.func.note_call_arg_tys(d.name(), &arg_tys);
@@ -1383,18 +1393,18 @@ impl Builder {
             },
             Expr::AddrOf { e, span, ty } => {
                 if let Expr::Ident { name, .. } = e.as_ref() {
-                    // `&ident` 的 dest 类型必须带出**函数指针**的指真类型。旧实现恒
-                    // `Ptr(void)` (上面的 `ty: _` 把 AddrOf 节点自己的类型丢了), 把
-                    // `&func` 的类型抹掉: 重建端 `inst_to_expr_resolved` 的内层 Ident
-                    // 因此拿到 `Void` 而非 `Func`, 而 `collect_free_idents` 只对
-                    // `Type::Func` 跳过注册 —— 函数名被 `register_var` 收进 `var_map`
-                    // 当普通局部, codegen 于是把 `&func` 发成 `lea 局部槽(%r13)`, 即
-                    // 一个从未赋值的槽的**地址**, 而不是函数符号地址。实测形状: Lua
-                    // liolib 的 `p->closef = &io_noclose` 把栈地址存进函数指针字段,
-                    // GC 终结器 `aux_close` 的 `(*cf)(L)` 跳栈段错误。AddrOf 节点自己的
-                    // ty 就是 `Ptr(pointee)`, 函数情形原样带出; 其余维持既有行为。
+                    // `&ident` 的 dest 类型必须带出**指真类型**。旧实现恒 `Ptr(void)`
+                    // (只给函数指针开了口子), 把「`base` 到底是什么类型」这一件信息抹掉。
+                    // 除了函数名作右值那种情形, 还有一个更常见的后果：**指针算术丢缩放**。
+                    // 实测 `unsigned long x; return &x + 1;` 在 -O2 下：`_taddr_1` 的类型是
+                    // `Ptr(void)`，`_tbin_2 = Add` 的左操作数 `l.ty()` 于是不是 Ptr(ULong)，
+                    // codegen 的 `ptr ± n 步进 sizeof(*ptr)` 只看见 `Ptr(void)`（步长 1）——
+                    // 返回 `&x + 1` 字节而不是 `&x + 8`（torture `920922-1.c` 即此形，
+                    // `f(&x) != &x + 0x81`）。重建端本来就以 dest 类型为唯一真源
+                    // （[`expr_rebuild::addr_of_ty`]/[`addr_of_pointee_ty`]），所以这里
+                    // 原样带出 `AddrOf` 节点自己的 `Ptr(pointee)` 就是对的。
                     let addr_ty = match ty {
-                        Type::Ptr(inner) if matches!(inner.base, Type::Func(_, _)) => ty.clone(),
+                        Type::Ptr(_) => ty.clone(),
                         _ => Type::Ptr(Box::new(QualType::new(Type::Void))),
                     };
                     let dest = target.unwrap_or_else(|| self.fresh("addr", addr_ty, span));
@@ -1688,15 +1698,41 @@ impl Builder {
                 }
                 result
             },
-            Expr::SizeofTy { ty, .. } => Operand::Int(ty.size() as i128),
+            Expr::SizeofTy { ty, .. } => {
+                // VLA 的 `sizeof` 是**运行期**值（C11 6.5.3.4p2）：维度表达式里的局部变量
+                // 在 IR 里已经是 SSA 值，这里折常量只能拿到 `Type::size()` 的静态口径。
+                // 实测 torture `20040411-1.c` / `20040423-1.c`：
+                //     typedef int c[i+2];   return sizeof (c) * 3;   /* i=20 ⇒ 264 */
+                // -O2（唯一跑 SSA 的档）折成 `8 * 3`，-O0/-O1 正确。整函数退回 AST
+                // 通道，由 codegen 按维度表达式发射（与 `offsetof` 运行期下标同一条退路）。
+                if ty.has_vla() {
+                    self.unsupported("sizeof of VLA type");
+                    return Operand::Int(0);
+                }
+                Operand::Int(ty.size() as i128)
+            },
             Expr::SizeofExpr { e, .. } => match e.as_ref() {
                 // 字符串字面量: C 中为 char[N] 数组 (含 NUL), 返回实际字节数
                 Expr::String { data, .. } => Operand::Int(data.len() as i128),
-                _ => Operand::Int(e.ty().size() as i128),
+                _ => {
+                    if e.ty().has_vla() {
+                        self.unsupported("sizeof of VLA-typed expression");
+                        return Operand::Int(0);
+                    }
+                    Operand::Int(e.ty().size() as i128)
+                },
             },
             Expr::AlignofTy { ty, .. } => Operand::Int(ty.align() as i128),
             Expr::AlignofExpr { e, .. } => Operand::Int(e.ty().align() as i128),
             Expr::Offsetof { ty, member, .. } => {
+                // 运行期下标不是常量：`eval_offsetof` 只能算出常量前缀（读不出的
+                // 下标 `unwrap_or(0)`），旧路径会把它静默当成 0 —— 内核
+                // `TNODE_SIZE(n)` 在 -O2 的 SSA 函数里就会变 0。整个函数退回 AST
+                // 通道，由 codegen 的 `offsetof_plan` 按「基偏移 + 下标 × stride」
+                // 发射（报告 §5.59）。
+                if member.contains('?') {
+                    self.unsupported("offsetof with runtime subscript");
+                }
                 Operand::Int(crate::const_eval::eval_offsetof(ty, member) as i128)
             },
             Expr::AsmExpr {
@@ -1718,8 +1754,16 @@ impl Builder {
                 // `arch/x86/boot/startup/gdt_idt.c` 报 `impossible constraint ... (expression:
                 // _taddr_1)`）。而 SSA 里没有「保存表达式」的槽，所以这种函数整退 AST
                 // 通道（那里操作数还是 `&g` 这样的表达式，常量求值器能直接吃）。
-                // 纯整型字面量不必逃：值化后仍然是同一个 Immediate（如内核无处不在的
-                // `ALTERNATIVE("", insn, X) ` 里的 `"i"(预算常量)`）。
+                //
+                // 能折成**整数**的操作数不必逃，但也**不能交给 `lower_expr` 值化**：
+                // 像 `(unsigned long)&((struct S *)0)->m / sizeof(void *)`（GCC 常见的
+                // offsetof 写法）整体是整型常量，可里面的成员地址被值化成 `_tsubaddr_2`
+                // 后又被 `>> 3` 卷进去，重建出的表达式只剩临时量，`"i"` 当场折不出来
+                // （实测 analyzer/torture/asm-x86-linux-cpuid-paravirt-2.c 在 -O2 报
+                // impossible constraint，-O0 走 AST 通道则正常）。因此这里把求值器的
+                // 结果记下来，降级时直接交 `Operand::Int(v)` —— 立即数契约要的本来就是
+                // 那个数值，表达式形态只是算出它的手段。
+                let mut imm_values: Vec<Option<i128>> = vec![None; inputs.len()];
                 for (idx, e) in inputs.iter().enumerate() {
                     let imm_only = input_constraints.get(idx).is_some_and(|c| {
                         crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c)
@@ -1727,14 +1771,16 @@ impl Builder {
                     if !imm_only {
                         continue;
                     }
-                    if !matches!(
-                        crate::const_eval::eval_full(e, false),
-                        Ok(crate::const_eval::ConstValue::Int(_))
-                    ) {
-                        self.unsupported(
-                            "asm 的「只能接立即数」操作数不是整型常量（SSA 值化会丢掉表达式形态）",
-                        );
-                        return Operand::Int(0);
+                    match crate::const_eval::eval_full(e, false) {
+                        Ok(crate::const_eval::ConstValue::Int(v)) => imm_values[idx] = Some(v),
+                        _ => {
+                            // 符号地址（`&g`、函数名）折不出数值，只能保留表达式形态退
+                            // AST 通道 —— 那里 `&g` 还是表达式，后端能发重定位。
+                            self.unsupported(
+                                "asm 的「只能接立即数」操作数不是整型常量（SSA 值化会丢掉表达式形态）",
+                            );
+                            return Operand::Int(0);
+                        },
                     }
                 }
                 // `"m"` / `"+m"` 操作数降级成**地址**，不是值。
@@ -1753,6 +1799,12 @@ impl Builder {
                 // 地址”就没人说得清 —— 这类「静默错值」的代价比一次 lea 高得多。
                 let mut input_ops: Vec<Operand> = Vec::with_capacity(inputs.len() + outputs.len());
                 for (idx, e) in inputs.iter().enumerate() {
+                    if let Some(v) = imm_values[idx] {
+                        // 立即数约束：交求值器算出的数值，别让常量树里的 lvalue 子表达式
+                        // 经 SSA 值化后变成临时量（原因见上面的 `imm_values` 注释）。
+                        input_ops.push(Operand::Int(v));
+                        continue;
+                    }
                     let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
                     if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                         raw,
@@ -2379,7 +2431,7 @@ pub fn build_from_func_analysis(f: &FuncDecl) -> Option<Function> {
 
 fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     let probe = build_ssa(f, HashSet::new(), analysis_only)?;
-    let addr_taken: HashSet<String> = probe
+    let mut addr_taken: HashSet<String> = probe
         .blocks
         .values()
         .flat_map(|bb| bb.insts.iter())
@@ -2388,6 +2440,17 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
             _ => None,
         })
         .collect();
+    // `PreservedDecl` 冻结的声明初始化式从不 lower，它的 `&x` 不在探针 `AddrOf`
+    // 里 —— 只读上面那一份，被它取址的局部就会被当成「没被取过址」而 SSA 化。
+    // 实测 torture `pr115033.c` (`int r = 1; func t = {&r};` 经指针参数间接写 `r`):
+    // 初值被当常量传播，`if (r)` 折叠成恒真直接 `ud2`。复合字面量同理。
+    for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
+        if let InstKind::PreservedDecl { var } = &inst.kind {
+            if let Some(init) = &var.init {
+                addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
+            }
+        }
+    }
     if addr_taken.is_empty() {
         return Some(probe);
     }

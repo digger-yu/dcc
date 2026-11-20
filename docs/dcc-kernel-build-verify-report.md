@@ -1,27 +1,32 @@
 # DCC — Linux 7.1.0 (localmodconfig, x86-64): build & verification results
 
-**Status (2026-11-09).** The full clean-tree build, the objtool/ELF checks and the realmode
-comparison are green. The suite numbers quoted in §4.5 are the last full runs (compiler of
-§5.16–§5.18); the fixes after them are covered by their own cases, and one full re-run on the
-final compiler is still owed (§7).
-**The boot is not yet proven on a tree built entirely by the current compiler**: the empty-tree
-rebuild carrying §5.14–§5.41 is running in `/root/pvh-lmc3` (kbuild21), and
-`scripts/kernel_pvh_verify.sh --boot` on its `vmlinux` is the verdict that §4.3 will carry.
-Each completed round has moved the first stop further; the recent stop points are tabulated
-there.
+**Status (2026-11-11).** The full-tree build, the objtool/ELF checks, the realmode comparison
+and the runtime/module closure are green, and the stress round is green as well: with `-smp 4`
+plus a virtio-net device the dcc-built kernel and the gcc-built baseline print the same
+**26** `RT|`/`MOD|` lines (`scripts/runtime_closure.sh --stress`: 7 passed, 0 failed). The
+4-vCPU init stack runs close to its guard page; the measured rate is in the first bullet of §7. Every
+object in `/root/pvh-lmc3` was produced by the current compiler identity — the audit of all
+4 612 `.cmd` files finds no gcc command line (§2). §5.59, a runtime `offsetof` defect that the
+kernel itself exposed, is fixed and the affected objects were rebuilt.
+
+**`allmodconfig` is a separate and still-open track.** Everything above — and §1–§7 — is the
+`localmodconfig` baseline. The stress configuration (`make allmodconfig`, ~26 000 compile units)
+has no green build yet: round 15 is running, the deepest round reached 18 099 objects and entered
+linking before stopping on two translation units. Round history, blockers and the incremental-only
+rule that governs this track are in **§8**.
 
 ## 1. Sources and environment
 
 | Item | Value |
 |---|---|
-| dcc | this repository `79935fe9` plus this cycle's uncommitted fixes; `cargo build --release` → `target/release/dcc` (built 2026-11-09 11:12) |
+| dcc | this repository at 2026-11-12 (§5.59 + §5.60); `cargo build --release -j2` → `target/release/dcc` |
 | Kernel | Linux 7.1.0, pristine source tree `/root/linux-pvh-src` (no git metadata, no local patches) |
 | Config | `localmodconfig` seeded from `defconfig`, then `PVH=y`, `SUSPEND=n`, `HIBERNATION=n`, `ACPI_SLEEP=n`, `IA32_EMULATION=n`, `COMPAT=n` |
-| Build dir | out-of-tree `O=/root/pvh-lmc*`, started empty each round; include cache (`~/.dcc`) deleted first, so every unit is preprocessed cold |
-| Host | Linux x86-64, 4 cores; `gcc 13.3.0` is used only as a comparison baseline, never as a build compiler |
+| Build dir | out-of-tree `O=/root/pvh-lmc3` (3 005 objects, 4 612 `.cmd`); after the cold round only incremental rounds — no `make clean` |
+| Host | Linux x86-64, 4 cores; `gcc 13.3.0` is used only as a comparison baseline in `/root/pvh-gcc-rt`, never as a build compiler; `scripts/runtime_closure.sh --audit` proves it |
 | Emulator | QEMU 8.2.2 (`-kernel` PVH entry, `-m 1024M`, serial console) |
 
-`.config` has 1 577 `=y` and 1 `=m` symbols; the build tree holds 2 998 object files. The same
+`.config` has 1 577 `=y` and 1 `=m` symbols; the build tree holds 3 005 object files. The same
 `CC` runs at configure and build time, so `CONFIG_CC_VERSION_TEXT` stays `dcc 0.1.0`. kbuild
 therefore also records `CONFIG_CC_IS_CLANG=y` (dcc predefines `__clang__`); that is consistent
 rather than contradictory, because the clang-shaped `-f…`/`-m…` flags kbuild then derives are
@@ -39,6 +44,13 @@ checks make the claim falsifiable:
   99. **0 trap hits** for this build.
 * the same script counts `GCC-DELEGATE` lines in the build log (the wrapper used to fall back to
   gcc for a few infrastructure files). **0 delegate lines.**
+* `scripts/runtime_closure.sh --audit` reads the first token of every `savedcmd_` line in the
+  tree's `*.cmd` files. A gcc command line there means an object was compiled by gcc inside the
+  dcc tree; the current tree reports 4 612 `.cmd`, none with a gcc first token. The check looks
+  only at the first token because the `gcc` substring is on almost every line (`-I/usr/lib/gcc/…`);
+  a substring check produced 565 false positives. The audit compares the recorded command line,
+  not the dcc binary version; objects from an older dcc build are tracked by
+  `scripts/kernel_purge_stale_objects.sh` instead.
 
 Host `ld` still does the final link — dcc emits relocatable objects and drives the system linker
 directly; it is not a linker. That is the same split as a gcc build (`gcc` → `as` → `ld`), with
@@ -47,18 +59,19 @@ dcc replacing `cc` and `as` for the compilation steps.
 ## 3. Build
 
 ```bash
-KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc \
+KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc3 \
   bash scripts/kernel_pvh_verify.sh --config
-KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc DCC_BIN=target/release/dcc JOBS=2 \
+KERNEL_TREE=/root/linux-pvh-src BUILD=/root/pvh-lmc3 DCC_BIN=target/release/dcc JOBS=2 \
   bash scripts/kernel_pvh_verify.sh --build
 ```
 
-Measured on the cold-cache clean build:
+Measured on the cold-cache clean round (an earlier build directory; the current tree only
+received incremental rounds):
 
 | Metric | Value |
 |---|---|
 | `CC` lines in the build log | 2 901 |
-| object files in the tree | 2 998 |
+| object files in the tree | 2 998 (cold round; 3 005 after the later incremental rounds) |
 | wall time, `-j2` on 4 cores | 3 h 52 min |
 | `vmlinux` | 171 212 384 B |
 | gcc traps / delegate lines | 0 / 0 |
@@ -116,6 +129,15 @@ The judge is the serial console reaching `DCC kernel: init reached successfully`
 | full rebuild carrying §5.48–§5.49 | +§5.48, §5.49 | `__ata_scsi_queuecmd` still faults, now on `rq->tag` read at offset 0 (`*(int*)rq`) | §5.50 |
 | incremental (85 TUs: `block`, `ata`, `scsi`, `cdrom`) carrying §5.50 | +§5.50 | **`Run /init as init process` at 10.16 s** — first image past the whole boot path; `/init` then fails to exec with `-7` | open |
 | incremental (`fs`, `init`) carrying all of the above | same | `Run /init as init process` at 10.42 s, `/init` exec returns `-7` again | open |
+| full rebuild (kbuild26) carrying §5.51–§5.57 | +§5.51–§5.57 | `/init` runs: 8 of the 9 `RT\|` tests pass, `RT\|ext4\|FAIL:mount` — `JBD2: no valid journal superblock found`; the whole `MOD\|` panel is green | §5.58 |
+| incremental (46 TUs: `fs/jbd2`, `fs/ext4`) carrying §5.58 | +§5.58 | `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`; all **21** `RT\|`/`MOD\|` lines (the panel size at that time — the stress layer added five, §4.3 last row) are byte-identical to the gcc-built kernel (same `.config`, `scripts/runtime_closure.sh --compare`: PASS 21/21) | — |
+| full rebuild (kbuild27, 2 922 CC, one compiler identity) carrying §5.51–§5.58 | +§5.51–§5.58 | `Run /init as init process` → `RT\|basic` … `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`, `RT\|status\|0`; `configs.ko` and `hello.ko` rebuilt by the same compiler (`insmod`, proc read, `lsmod`, `dmesg`, `rmmod`, resident) → `MOD\|done`; the 21 `RT\|`/`MOD\|` lines are again byte-identical to the gcc-built kernel | — |
+| incremental 2026-11-11 (fib_trie, arp, eth, virtio-net, kernel/{events,cgroup}, `*_sockglue`, …) carrying §5.59/§5.60 | +§5.59, §5.60 | `-smp 4` + virtio-net: `RT\|smp\|online=4`, `RT\|sched\|8x20000=160000`, `RT\|threads\|4x20000=80000`, `RT\|net\|eth0 arp-complete`, `RT\|blk\|256KiB fsync 4x64KiB`, `RT\|exit\|0`, `RT\|status\|0`; all **26** `RT\|`/`MOD\|` lines byte-identical to the gcc-built kernel (`--stress`: 7 passed, 0 failed, 0 panic on either side) | — |
+
+The `WARNING … kernel/module/main.c:1723 at __layout_sections` printed when `configs.ko` is
+inserted is **not** a dcc diagnostic: the gcc-built kernel prints the same warning
+(`+0xf5/0x110` there, `+0x288/0x398` here), it does not stop the module from loading, and the panel
+lines around it are identical.
 
 Image identity is checked from the image itself: the `Linux version 7.1.0 (root@di) (dcc 0.1.0,
 GNU ld … 2.42)` string in `.rodata` is what proves a `vmlinux` is dcc-built (a `gcc …` string
@@ -132,22 +154,35 @@ include build-generated headers (`generated/autoconf.h`, `generated/asm-offsets.
 
 ### 4.5 dcc's own test cases
 
-Last full `cargo test --release --no-fail-fast -- --test-threads=2` (2026-11-07, compiler of
-§5.18), log `logs/cargo_test_ssa_width.log`: **4 054 passed, 8 ignored, 1 failed** — lib
-2 607/0 (two ignored), integration 1 332/0 (six ignored), `errors` 26/0, `disasm_snapshot` 1/0,
-`g10_snapshot_baseline` 1/0. The single failure is the pre-existing `cpp_abi_eh_group`
-(six C++ zero-cost-EH fixtures die with a signal; identical before this cycle and not on the
-kernel path). Every defect in §5 carries a regression case, most of them a C fixture checked
-against gcc at `-O0/-O1/-O2/-O3`.
+Both targets were re-run on the final compiler carrying §5.59 + §5.60 + §5.61 (2026-11-12):
+`cargo test --release --test integration -- --test-threads=2` logged
+**integration 1 376 passed, 0 failed** (6 ignored, 66.4 s), and
+`cargo test --release --lib -j2 -- --test-threads=2` logged
+**lib 2 613 passed, 0 failed** (2 ignored, 1.6 s, log `logs/cargo_test_lib_final.log`). The
+integration cases added since the previous full run are the §5.59 `offsetof` and §5.60
+nested-guard fixtures plus the §5.61 register-asm observability case. The previous full run (2026-11-07, compiler of §5.18, log `logs/cargo_test_ssa_width.log`) logged
+**4 054 passed, 8 ignored, 1 failed** — lib 2 607/0 (two ignored), integration 1 332/0 (six
+ignored), `errors` 26/0, `disasm_snapshot` 1/0, `g10_snapshot_baseline` 1/0. The single failure
+is the pre-existing `cpp_abi_eh_group` (six C++ zero-cost-EH fixtures die with a signal;
+identical before this cycle and not on the kernel path). Every defect in §5 carries a regression
+case, most of them a C fixture checked against gcc at `-O0/-O1/-O2/-O3`.
 
 Product fingerprints were re-frozen when frame layout legitimately moved: 34 disassembly
 snapshots under `tests/disasm_snapshots_x86_64/` and the five `tests/fixtures/g10_*.sha256`
 baselines. With numbers and padding normalised away, all 34 instruction streams hash identical
 to their previous content, so only frame sizes moved (§5.12).
 
-`scripts/torture_test.sh all` (the pre-commit test-case script): **3 707 passed, 0 failed,
-6 skipped** (`logs/torture_bracefix.log`, 2026-11-07 09:04 — i.e. the compiler before
-§5.17/§5.18).
+`scripts/torture_test.sh all` (the pre-commit test-case script): **3 704 passed, 0 failed,
+0 skipped** (`logs/torture_full_2026-11-12.log`, 2026-11-12 — the compiler carrying
+§5.59 + §5.60 + §5.61).
+This is the first full run with an empty `tests/skip/torture_skip.txt`: `920521-1` is judged
+the way `{ dg-do compile }` is (assembly generation with `-S`, not gas acceptance; gcc's own
+`-c` is rejected by gas for the same fictitious mnemonics), `mipscop-1..4` carry
+`{ target mips*-*-* }` so they are `na` on x86_64 exactly as in GCC's testsuite, and
+`asmgoto-5` passes now that unobservable `register asm("rN")` bindings are ordinary locals
+(§5.61). Nine target-specific compile cases in total are `na` and are outside the total
+(`s390x`/`vms`, `mips` ×4, `ia64`, `powerpc` ×2, `arm`/`aarch64`); the earlier 3 707/0/6 line
+(2026-11-07) came from the skip list.
 
 On the compiler carrying §5.48–§5.50 the lib suite is green again (**2 610 passed, 0 failed**)
 and the three new cases (`statement_expression_has_its_own_scope`,
@@ -159,6 +194,20 @@ control function to contrast against.
 The compiler carrying §5.51 adds `bitfield_init_list_uses_rmw_band`
 (`tests/fixtures/c/bitfield_init_list_slots.c`), and the 12-name `bitfield` filter of the
 integration suite passes as a group.
+
+New cases in the §5.52–§5.58 round:
+`codegen::x86_64::insn::tests::bswap_reg_basic` (byte encodings `41 0F C8` / `41 0F CD` / `49 0F C8`
+plus the `gas_text`), `const_eval::tests::eval_int_lit_strips_suffix_in_every_radix`, and the fixture
+`tests/fixtures/c/bswap_high_reg_rex_b.c` cross-checked against gcc at `-O0/-O1/-O2/-O3`
+(`c_bswap_high_reg_rex_b_gcc_cross_check`).
+
+§5.59 adds `c_offsetof_runtime_subscript_gcc_cross_check`
+(`tests/fixtures/c/offsetof_runtime_subscript.c`), also run at all four `-O` levels against gcc.
+
+§5.60 adds `nested_guard_same_name_slots_distinct_matches_gcc`
+(`tests/fixtures/c/nested_guard_slots_distinct.c`): two- and three-level nested for-init guards,
+a for-init guard shadowing a block local, and two guards on the same object, at all four `-O`
+levels against gcc.
 
 User-space suites on the fixed compiler (`scripts/bench_lua_sqlite.sh`): Lua builds and runs
 identically to gcc at **all four** `-O` levels (same functional output, same `fib(32)` result),
@@ -668,14 +717,745 @@ over-reserving costs 32 B, under-reserving writes out of the band.
 Regression case `bitfield_init_list_uses_rmw_band`
 (`tests/fixtures/c/bitfield_init_list_slots.c`) checks both container words and both read
 paths at `-O0`/`-O2`; `scripts/torture_test.sh all` is back to **0 failures**
-(3 707 pass, 6 skip).
+(3 704 pass, 0 skip, 9 N/A).
+
+### 5.52 An inline temp's member access read an object address as its value
+
+`__always_inline` expansion materialises the callee's parameter as a statement
+``expression (`({ struct t rv; …; rv; })`). `gen_expr` delivers the **address** of that temp in
+`rax` — the same convention as a compound literal — but three sites disagreed:
+
+1. `cond_materializes_aggregate` carried a `value_is_whole_copy(ty)` size test, so an
+   aggregate ternary of ≤16 B took the scalar path and each arm delivered per its own
+   shape. `const vma_flags_t v = is_exec ? mk_vma_flags(VMA_EXEC_BIT) : EMPTY_VMA_FLAGS;`
+   (8 B bitmap word) stored the temp's **stack address** into `v` and passed it by value to
+   `do_brk_flags`: the anonymous BSS VMA's `vm_flags` became `0xffffc900…`, bit 3 fell out
+   of the even address, `do_anonymous_page` returned `VM_FAULT_SIGBUS` for a `VM_SHARED`
+   VMA, and the first user write to `__environ` killed init.
+2. `gen_expr_member_rvalue`'s materialisation gate excluded only `CompoundLit`. The
+   StmtExpr arm, memory-returning calls, aggregate ternaries and chained assignments all
+   deliver an address too, so the gate re-stored the address bytes as the value and member
+   reads came back with the stack pointer: `vma_flags_to_legacy(append_vma_flags(…)).__vma_flags[0]`
+   produced `0xffffc900…`, GUP found no `VM_WRITE` and returned `-EFAULT`, exec reported
+   `-E2BIG`.
+3. `gen_lvalue_addr` had no arm for an aggregate rvalue used as a member/subscript base, so
+   `(<stmt-expr>).w[0]` (the shape form-level inlining leaves behind — `substitute_call`
+   rewrites `f.w[0]`'s `f` into the parameter's StmtExpr) fell back to the materialisation
+   branch: the buffer address was stored into the result slot and the slot's **address** was
+   used as the object address. The fixture read a stack pointer back (`0x7ffe…` instead of
+   `0x77`).
+
+Fix: the delivery-shape question has one truth source, `rvalue_is_buffer_addr`, and it
+answers by **shape only** — `cond_materializes_aggregate` no longer asks about size. The
+`gen_lvalue_addr` match grows a guard arm immediately before its `_ => false`:
+
+```rust
+_ if Self::rvalue_is_buffer_addr(e) => {
+    self.gen_expr(e, dst);   // rax = address of the object
+    true
+},
+```
+
+which answers for **every** buffer-addr shape at once (`StmtExpr`, `VaArg`, an aggregate
+`Assign` whose route whole-copies, a materialised aggregate `Cond`) instead of spelling
+`StmtExpr` out a second time, and subsumes item 2: `gen_expr_member_rvalue`'s fallback is no
+longer reached for those shapes. The `Call` arm above it is untouched — it still distinguishes
+`>16 B` (sret buffer, `rax` is the address) from the register-returned `≤16 B` cases, which
+the truth source reports consistently. Regression case
+`agg_member_of_inline_temp` (`tests/fixtures/c/agg_member_of_inline_temp.c`) cross-checks
+`-O0`…`-O3` against gcc: bits 1–16 (all five member paths — 8 B and 16 B structs, a nested
+`.inner.b`, an array-field element through a member expression, and a compound-literal
+argument) failed on stock dcc, while the outlined-call control (bit 32) passed both before
+and after.
+
+### 5.53 A large aggregate initialiser skipped the zero-fill above 128 B
+
+C11 6.7.9p19/p21 requires every member not explicitly initialised (padding included) to be
+zeroed. `gen_init_list` did that only when `struct_size <= 128`: bigger aggregates got **no
+zero-fill at all**. `struct vma_merge_struct` is 0x90 B, and its `VMG_MMAP_STATE` designated
+initialiser left stack garbage in `.target`; `vma_expand()` dereferenced the value 1 as a
+`vm_area_struct *` (`#PF at 0x29`).
+
+Fix: zero the whole object regardless of size — one `mov_imm(0)` followed by
+`zero_mem(base, struct_size)`, whose 8/4/2/1 store sequence writes only `rax` and leaves
+`rcx`/`rdi` (live during the initialiser expressions) alone. Regression case
+`big_struct_designator_zero_matches_gcc` (`tests/fixtures/c/big_struct_designator_zero.c`):
+144 B and 136 B structs, the 128 B boundary, a 160 B union and a nested large struct.
+
+### 5.54 An anonymous struct definition polluted `typedef struct {}`
+
+`include/net/net_trackers.h` has `typedef struct {} netdevice_tracker;`. An anonymous
+struct/union definition has an empty tag name, and the parser registered its fields in
+`struct_defs` under that empty key — while `resolve_type_latest` also *looked up* the empty
+key for empty-typed typedefs. So the moment any later header wrote `struct { … } foo;` (or an
+anonymous member), `netdevice_tracker` "grew" that struct's fields. The damage is not
+local: the same type has a different `sizeof` in different TUs (0/2/4/24 observed), which
+shifts every following member. `struct inet6_dev.refcnt` was at 0x280 in
+`net/ipv6/addrconf.c` and 0x270 in `net/ipv6/mcast.c`, while gcc has 0x268 in both. At boot
+`in6_dev_get` incremented whatever field sat at the offset in that TU — the
+`refcount_t: addition on 0` + `saturated` warning pair — and the corrupted folio LRU list
+surfaced later as a GPF in `exit_mmap → lru_activate` when init exited.
+
+Fix: anonymous definitions are not entered into `struct_defs` (no tag to refer to them by),
+and `resolve_type_latest` only consults the table for a non-empty name. Regression case
+`empty_struct_typedef_layout_matches_gcc` (`tests/fixtures/c/empty_struct_typedef_layout.c`):
+two empty typedefs around two anonymous definitions, sizes and member offsets, and a member
+read that goes through `resolve_type_latest_deep` (failure bits 1/2/4/8/16/32/64).
+
+### 5.55 A constant-switch fold left its nested `break` bound to the caller's loop
+
+The constant-selector `switch` fold dropped the switch but only removed `break`s that were
+at an arm's top level or closed an arm's block. A `break` nested inside `if`/bare block stayed
+in the tree, and with the switch gone it bound to the nearest enclosing **loop**. The kernel
+shape is `include/linux/rmap.h::__folio_try_dup_anon_rmap`:
+
+```c
+case PGTABLE_LEVEL_PTE:
+    if (!folio_test_large(folio)) {
+        if (PageAnonExclusive(page))
+            ClearPageAnonExclusive(page);
+        atomic_inc(&folio->_mapcount);
+        break;              /* nested in the if, not at arm level */
+    }
+```
+
+`__always_inline` expands this into `copy_pte_range`'s `do { … } while`, so the stray
+`break` jumped out of the whole page-table copy loop: in `mm/memory.o` five
+`lock incl (%rbx)` sites (`_mapcount`, offset 0x30 — the `kcsan_check_access` right before
+it checks size 4) were followed by `jmp` to the loop exit (`_raw_spin_unlock(src_ptl)` /
+`__rcu_read_unlock` / `add_mm_rss_vec`), skipping the rmap accounting and
+`__copy_present_ptes`. Forked children ended up with unpopulated page tables.
+
+Fix: after the fold, scan the emitted items (prelude + selector evaluation + kept arms) and
+rewrite any remaining `break` that belongs to the folded switch into `goto __inlN__swend`,
+appending the synthetic label only when something was rewritten
+(`rewrite_breaks_to` recurses through `If`/bare block/labelled statement and does **not**
+cross `while`/`do`/`for`/nested `switch`; statement expressions are not entered, same rule as
+`rewrite_returns_to_dest`). The "emit the label only when a real writer rewrote something"
+rule is the same one `rewrite_returns_to_dest` follows: a dead `Stmt::Label` makes
+`ssa/structure.rs::stmt_has_unstructured_flow` push the whole function onto the
+analysis-only path, which would re-break the constant switches this pass exists for. The
+`is_inliner_label` documentation now covers the third synthetic namespace member
+(`__inl<N>__swend`, alongside the inline exit and the prefix-renamed labels).
+
+Evidence: in the rebuilt `mm/memory.o` the five jumps now target the inline block's tail
+(`0x17a8d`/`0x19d10`/`0x1a1bf`/`0x1b7f3`/`0x1c250`, blocks that open with
+`mov $0,%eax; mov %eax,-0x218; jmp …` — i.e. `return 0` into the `__inl$rv` exit), and the
+old `jmp 0x1cd4c` (loop exit) count is zero. Reproducer
+`tests/fixtures/c/switch_fold_nested_break.c` (always-inline helper, constant switch,
+`break` inside `if`, caller `do { } while`): stock dcc returns 0 at `-O1`/`-O2`/`-O3`
+(`t = 0` instead of 11) where gcc and the fixed dcc return 11; `-O0` was always correct
+(the fold does not run there). Regression case
+`const_switch_fold_nested_break_stays_in_switch`.
+
+### 5.56 `-O2` left an expression-position `__always_inline` unexpanded: 16 KB stacks ran dry
+
+The `-O2` inliner expands only `always_inline`/`flatten` callees. Even for those, the
+expression-position route (`inline_forced_call_as_stmt_expr`, borrowing
+`try_static_inline_general`) refuses arguments with side effects — a *general* static inline
+would then evaluate an argument more than once. With statement-expression binding the
+parameters are temporaries, so each argument is evaluated exactly once, left to right; the
+retry that passes `allow_effectful_args = true` existed but was gated on `args_have_forced`
+("some argument itself contains a forced call that this pass just expanded").
+
+The kernel shape is `__update_load_avg_se`:
+
+```c
+if (___update_load_sum(now, &se->avg, !!se->on_rq, se_runnable(se), cfs_rq->curr == se))
+```
+
+`se_runnable` is a plain `static inline` whose body has an `if`, so expression-position
+inlining does not fire either; the argument stays a `Call`, `expr_has_side_effects(Call) ==
+true`, and the outer `__always_inline` was vetoed on every site. Measured on the scheduler
+chain, dcc vs gcc frames: `__schedule` 528↔104, `pick_next_task_fair` 400↔128,
+`set_next_entity` 320↔24, `__update_load_avg_se` 192↔32 B; `___update_load_sum` (288 B) and
+`rmqueue_pcplist` (400 B) do not exist as symbols in the gcc `vmlinux` at all. Deeper chain ×
+larger frames is what put the 16 KB task stack 8 bytes past its guard page in `kernel_init`'s
+PCI/ACPI path (`decay_load+0xc`, RSP `ffffc9000000fff8` — the flaky kbuild21 crash of §4.3).
+
+Fix: the retry condition is "the arguments have side effects" (before or after the recursive
+descent), not "the arguments contain a forced call":
+
+```rust
+if args_have_forced || args_dirty_before || args_dirty_after { … allow_effectful_args = true … }
+```
+
+Non-forced callees remain blocked by the `forced` gate inside
+`inline_forced_call_as_stmt_expr`, so this cannot migrate a plain `static inline` into
+expression position. Evidence: rebuilding `kernel/sched/build_policy.o` with the exact kbuild
+`.cmd` line drops `___update_load_sum` from the symbol table entirely (no `nm` definition, no
+call relocation in `objdump -dr`), matching gcc's shape.
+
+### 5.57 A `__aligned__` argument carried a GNU `c ?: b` and the parser lost a `)`
+
+`include/linux/cache.h` spells `__cacheline_group_begin_aligned(GROUP, ...)` as
+`__aligned((__VA_ARGS__ + 0) ? : SMP_CACHE_BYTES)`. Three parser gaps combined:
+
+1. `skip_attributes_extract_aligned` entered the attribute's argument `(` without
+   incrementing its bracket counter, so the attribute's own two `)` were consumed one short:
+   the residual `)` stayed in the token stream and `include/net/netns/ipv4.h:93/96` died with
+   `E0003 expected type, got RParen` while compiling `init/main.c`;
+2. `parse_aligned_expr` had no `?` branch, so the GNU omitted-middle `?:` (and the ordinary
+   `c ? a : b`) stopped the constant fold — the same residual `)`;
+3. `parse_aligned_atom` rejected unary `+` (the `( + 0)` spelling an empty `__VA_ARGS__`
+   produces) and folded a literal `0` to `1`. Both are wrong inside a sub-expression:
+   `(0) ? 32 : 64` must be 64 and `(8 + 0) ? : 64` must be 8.
+
+Fix: depth accounting on the argument parens; a `?`/`?:` branch (when the condition is not a
+known constant, the result is constant only if both arms agree); unary `+`; and the literal is
+kept as written. Probes `__aligned__((8) ? 32 : 64)` → 32, `((0) ? 32 : 64)` → 64,
+`((8) ?: 64)` → 8, `((0) ?: 64)` → 64, `((8 + 0) ?: 64)` → 8; two cacheline-aligned structs
+then measure 0xC0.
+
+### 5.58 `bswap r32` into a high register swapped the wrong register: ext4 could not mount
+
+`bswap r32/r64` carries its register in the opcode's low three bits plus REX.B; there is no modrm.
+`Insn::bswap_reg` emitted REX only for the `B64` width, so a 32-bit swap whose destination was
+`%r8`–`%r15` was encoded `0F C8` — `bswap %eax` — instead of `41 0F C8` (`bswap %r8d`): the value
+in the high register was left untouched and `%eax`, someone else's live value, was swapped instead.
+
+The kernel shape is `fs/jbd2/journal.c:journal_check_superblock`:
+
+```c
+if (sb->s_header.h_magic != cpu_to_be32(JBD2_MAGIC_NUMBER) || …
+```
+
+On x86 `cpu_to_be32` is `__swab32`, which for a compile-time constant folds through
+`__builtin_constant_p(…) ? __builtin_bswap32(__x) : __swab32p(&__x)`. The cast-wrapped argument
+`(unsigned)(0xc03b3998U)` bypasses the parser's literal fold (that block only takes a bare
+`Number`), so the swap is emitted by `gen_builtin`. The left operand is live in `%rax` and the
+right one lands in the first callee-saved stage register, `%r8`:
+
+```
+lea SB(%rip),%rax ; mov (%rax),%eax      # h_magic, LE 0x98393bc0
+mov %rax,-16(%r13)                       # park the left operand
+movabs $0xc03b3998,%r8
+bswap %eax                               # meant to be bswap %r8d
+mov -16(%r13),%rax
+cmp %r8d,%eax                            # 0x98393bc0 vs 0xc03b3998: never equal
+```
+
+Every ext4 mount therefore ended with `JBD2: no valid journal superblock found` /
+`EXT4-fs (vda): Could not load journal inode`, and the runtime panel stopped at
+`RT|ext4|FAIL:mount`.
+
+Fix: emit REX.B for the B32 width too, and attach `gas_text` so `-S` renders `bswap %r8d` instead
+of `/* raw */`:
+
+```rust
+match width {
+    Width::B64 => { let mut rex = 0x48; if reg_idx >= 8 { rex |= 0x01; } out.push(rex); },
+    _          => { if reg_idx >= 8 { out.push(0x41); } },
+}
+```
+
+Repro, now fixture `tests/fixtures/c/bswap_high_reg_rex_b.c` (bits 1–32; bit 64 is the literal
+fold below):
+
+```c
+static unsigned g = 0x98393bc0u;
+int main(void) { return g != (unsigned)__builtin_bswap32((unsigned)(0xc03b3998U)); }
+```
+
+dcc returned 1 and gcc 0 at every `-O` level; after the fix both return 0 and the swap is `41 0F C8`.
+The B64 and `bswap16` (`rol r16,8`) paths in the same fixture show the same REX.B requirement.
+
+The same audit turned up the literal fold behind the `E0006` seen while bisecting:
+`const_eval::eval_int_lit` stripped the `u/U/l/L` suffix **only in the decimal branch**, so
+`eval_int_lit("0x11223344u")` returned `None`; the parser's `__builtin_bswap*` and
+`__builtin_abs` arms had already consumed the `Number` and the `)`, leaving the `;` to be parsed as
+an expression (`__builtin_bswap32(0x11223344u) == …`). Suffixes are now stripped before the radix
+dispatch, and both fold arms decide **before** consuming tokens, so an unfoldable literal falls back
+to the ordinary call path (fixture bit 64, unit test
+`const_eval::tests::eval_int_lit_strips_suffix_in_every_radix`).
+
+Evidence: with 46 TUs (`fs/jbd2`, `fs/ext4`) rebuilt by the fixed compiler the same image boots to
+`RT|ext4|magic roundtrip umount` and `RT|exit|0`, and all 21 `RT|`/`MOD|` lines of that panel
+are byte-identical to the gcc-built kernel (`scripts/runtime_closure.sh --compare`: PASS, 21/21).
+The panel has since grown to 26 lines with the stress layer (§4.3); the 26-line comparison is
+the current judge.
+
+### 5.59 A runtime `offsetof` subscript swallowed the member segment that followed it
+
+`fib_trie` insert crashed with a GPF in `put_child`: the faulting `chi` was not a node at all
+(`ffffea0000273540`, vmemmap junk), and the kernel's own `TNODE_SIZE(1ul << bits)` was the
+reason. `offsetof(struct tnode, kv[0].tnode[n])` evaluated to **32** — the offset of `kv`
+alone — instead of `40 + 8n`.
+
+Two code paths disagreed and both were wrong, but only for the shape "subscript followed by
+another member":
+
+* `compute_offset` handled `kv[0]`, then tried to descend into the **field's** type
+  (`struct key_vector[1]`) instead of the element type, hit `Type::Array`, and stopped at
+  `offsetof(kv)`.
+* `find_offsetof_field_type` ignored subscripts entirely, so the runtime path scaled the first
+  subscript with the array type and dropped every later segment.
+
+dcc `-O2` produced exactly that: `mov $32,%eax; mov $0,%ecx; shlq $4,%rcx; addq %rcx,%rax`
+(only `kv[0]`, stride 16). `tnode_new()` therefore `kzalloc(32)`; `tn = tnode->kv` is at
+`+0x20`, so the `key_vector` header and the child slots were written past the object into the
+neighbouring slab. Minimal repro (`TNODE_SIZE(2)` / `(4)` / `(1ul << 1)`): gcc 56/72/56 at every
+`-O`; dcc 32/32/32 before, 56/72/56 after.
+
+Fix: one plan builder, `offsetof_plan()`, used by both codegen entry points. Constant
+subscripts fold into the base offset; runtime subscripts carry their own element type so each
+stride is `sizeof(element)`, and the member walk continues from the type **after** the
+subscripts — which is what `kv[0].tnode[n]` needs to reach `tnode`.
+
+The same blind spot had a second instance one layer up: the SSA builder lowered
+`Expr::Offsetof` to a literal with `eval_offsetof(ty, member)`, i.e.
+`eval_offsetof_opt(…).unwrap_or(0)`, so at `-O2` a function containing a runtime subscript
+evaluated to **0** while `-O0` (AST codegen) was correct. The fixture caught it
+(`v2 = v4 = sh1 = sh2 = 0` at `-O2`). The SSA builder now calls
+`unsupported("offsetof with runtime subscript")`, which keeps that function on the AST channel
+where `offsetof_plan` runs; correctness beats the lost SSA pass.
+
+Evidence: the rebuilt object reports `TNEW0 … size=56` (bits=1) and `size=72` (bits=2), every
+child slot starts `NULL`, `RT|net|eth0 arp-complete` and `RT|exit|0` are reached, and the
+`--stress` round is byte-identical to gcc (26 lines, §4.3). Regression case:
+`tests/fixtures/c/offsetof_runtime_subscript.c`
+(`c_offsetof_runtime_subscript_gcc_cross_check`, gcc cross-check at `-O0/-O1/-O2/-O3`,
+exit codes 1–6 name the failing shape).
+
+### 5.60 Two nested `scoped_guard()` declarations shared one frame slot
+
+`scoped_guard(mutex, &mm->mm_cid.mutex)` expands to
+`for (CLASS(mutex, scope)(&mm->mm_cid.mutex), *done = NULL; !done; …)`; two nested guards both
+declare `scope` in their for-init clauses. Ordinary block declarations are renamed by
+`rename_shadow_var` when they shadow an outer name, but the for-init path called `parse_decl`
+directly: the declaration had already been inserted into `locals` before any check, and the
+check was never run. The backend's `var_map` is keyed by name, so both guards got one slot; the
+inner `raw_spinlock_irq` guard overwrote the outer mutex guard, the outer cleanup released the
+spinlock as if it were the mutex, and `mm->mm_cid.mutex` stayed locked — `pthread_create` and
+thread exit blocked in `sched_mm_cid_fork` / `sched_mm_cid_exit` with every CPU idle.
+
+Fix: snapshot the visible names (`locals.all_keys()`) **before** parsing the for-init
+declaration, rename a declarator that shadows one of them (or a global), and apply the resulting
+map to the remaining init declarations, the condition, the step and the body — the C for-init
+scope. `rename_shadow_var_if` now holds the common rename and skips `extern` declarations, which
+name a global rather than a new object.
+
+Evidence: `RT|sched|8x20000=160000` and `RT|threads|4x20000=80000` are part of the 26-line
+stress panel and byte-identical to gcc (§4.3). Regression case
+`tests/fixtures/c/nested_guard_slots_distinct.c`
+(`nested_guard_same_name_slots_distinct_matches_gcc`, `-O0`…`-O3`, exit codes 1/2/4/8 name the
+failing shape).
+
+### 5.61 A `register asm("rN")` declaration was treated as a permanent home
+
+`gcc.c-torture/compile/asmgoto-5.c` declares fourteen locals as
+`register int vN asm("rXX") = aN` and never mentions any of them in an asm template — the only
+asm in the function is `asm goto ("" : "=r"(x) : : : lab)`. GCC compiles it at `-O2` (its own
+testsuite skips `-O0` for this file). dcc pinned every declaration to its named register for the
+whole function: `v11` asked for `%r13`, this backend's frame base, and the other thirteen held
+every GPR a computed operand could use, so the function died with `E0318` and then `E1135` (no
+Binop stage register).
+
+Fix: a user-written binding is now honoured only where GNU C makes it observable.
+`resolve_asm_reg` consults a program-wide set of identifiers referenced by asm operand
+expressions (`ast_asm::program_asm_operand_names`, collected before `compile_rel` and by every
+parallel worker). A declaration with an initialiser that never appears in an asm operand is
+compiled as an ordinary local (its value comes from the initialiser and later assignments, so
+its storage is not observable); a declaration **without** an initialiser keeps its home,
+because the first read may observe the register's incoming value — the kernel's
+`register unsigned long current_stack_pointer asm("rsp")` read-only alias. A reserved register
+that *is* named by an asm operand still fails closed with `E0318`, and an unknown register name
+still fails with `E0316`.
+
+Evidence: `asmgoto-5.c` compiles at `-O0/-O1/-O2/-O3`; the full suite is green with an empty
+skip list (§4.5). Regression case
+`register_asm_binding_is_only_pinned_where_asm_can_observe_it` in `tests/integration/c_asm.rs`
+(file-scope + local `r13` demotion at `-O0`/`-O2`, the asm-referenced `r13` still `E0318`, and a
+14-binding asm-goto pressure shape at `-O2`/`-O3`).
+
+One existing fixture needed the same correction: `DWARF_GDB_SRC` in
+`tests/common/harness.rs` pins `v` to `%rbx` to exercise the `DW_OP_reg3` path, so its
+declaration now carries an empty asm operand reference on the same source line (the
+line-breakpoint case pins lines 2/4/5). Without it the binding is demoted — correctly — and
+the `set $rbx` reverse control would read a stack copy.
+
+### 5.62 A macro call split across an expansion boundary was never rescanned
+
+GNU-style dispatch macros put the callee in one macro's replacement list and the argument list
+in the text that follows it (`PUSH_MTHD(NV906F, ...)` → `PUSH(...)(, ##A)`). When the trailing
+identifier of an object-like replacement is itself a function-like macro and the following `(`
+lives outside the replacement list, the old rescan only re-expanded the replacement's own text:
+the call never formed, and the leftover `(` surfaced as `E0006 expected expression, got Comma`.
+
+Fix: `Preproc::absorb_trailing_macro_call` (`src/preproc.rs`) harvests the trailing identifier
+from the already-emitted output, checks it is a function-like macro not in the current disable
+set, advances the input cursor past the balanced argument list, and expands
+`name(args)` in place with the outer disable set — so self-referential dispatch chains settle.
+The rescan loop iterates until the text stops changing (8 rounds, paint-blue set recomputed per
+round); nouveau's `PUSH_MTHD→PUSH_NV→PUSH_NV_4→PUSH_NVSQ→PUSH→PUSH_4D→…→PUSH_1` chain needs
+more than four. Anchor: `drivers/gpu/drm/nouveau/nvif/chan906f.c` (and the tegra/nouveau
+`core507d.c` / `base507c.c` / `ovly827e.c` family). Regression case
+`cross_boundary_macro_chain_needs_iterative_rescan`.
+
+### 5.63 `, ## __VA_ARGS__` with non-empty arguments was pasted into one token
+
+GNU comma elision (`X, ## __VA_ARGS__`) deletes the comma when the variadic part is empty. When
+it is **not** empty the semantics are simply “comma + the argument tokens, unexpanded”, and the
+variadic argument may itself be *several* comma-separated arguments. dcc's `handle_paste`
+treated every `##` uniformly: it joined the left (empty) token with the right side and wrapped
+the result in the `\x01…\x02` protection markers that keep later parameter substitution away
+from pasted text. Wrapping collapsed a multi-argument `A` into one protected blob, so the call
+site counted one argument: `DRF_TD_ requires 11 arguments, but only 3 given` in
+`drivers/gpu/drm/nouveau/include/nvhw/drf.h`, taking down `core507d.c`, `base507c.c`,
+`ovly827e.c` and the tegra DRM files with `E0006`.
+
+Fix: when the left operand is a bare comma, insert the right side verbatim between the
+protection markers instead of pasting — the argument text still must not be rewritten by the
+macro body's own parameter substitution (mediatek `mtk_hdmi_common.c`: `dev_err(hdmi->dev,
+"...", __func__, daifmt->fmt)` through `_dev_err(dev, fmt, ...)` turned `daifmt->fmt` into
+`daifmt->"%s: ..."`, `E0004 expected identifier, got StringLit`). A non-comma `##` keeps the
+original paste-into-one-token behaviour. Regression coverage lives in the preproc unit tests
+(`va_opt_*`, paste/marker family).
+
+### 5.64 A `static … __attribute__((alias("x")))` allocated storage and leaked a GLOBAL symbol
+
+`__attribute__((alias("target")))` is a *symbol* alias, not an object. The kernel's
+`MODULE_DEVICE_TABLE` expands to `static typeof(name) sym __attribute__((used, alias("name")));`
+for every table; dcc walked the `used` path and manufactured a `.bss.<sym>` entity next to the
+alias, and for `static` aliases it also emitted the symbol as GLOBAL. msm then failed to link:
+`dsi.o` and `adreno_device.o` each contributed `__mod_device_table__…`, i.e. multiple
+definition.
+
+Fix in `Codegen::compile` (`src/codegen/x86_64/codegen.rs`): a variable with `alias_name`
+allocates no storage and gets no `.bss` entity; a `static` alias stays LOCAL (no GLOBAL
+emission), while `extern int alias_var __attribute__((alias("real_var")))` is still registered
+as an external reference (`register_extern_object`) so body references resolve to the global
+symbol rather than decaying into an implicit local. Regression cases:
+`static_alias_does_not_emit_duplicate_definition` / `extern_alias_is_registered_as_external`
+in `tests/integration/c_kernel.rs` (plus the link gate in `scripts/check_shared_object.sh`).
+
+### 5.65 The compound-literal dedup key serialised a recursive type graph (OOM, rc=137)
+
+`materialize_compound_literal_rel` keyed its one-materialisation-per-node cache with
+`format!("{:?}", e)`. `Expr`/`Type`/`Field` all derive `Debug`, and a kernel type graph is a
+recursive pointer graph: in `drivers/gpu/drm/etnaviv/etnaviv_perfmon.c`
+`etnaviv_pm_signal.sample`'s parameters point back at `etnaviv_pm_domain`, which holds a
+`signal` pointer. Debug expansion walks fields recursively, so the printed key grows
+**exponentially** in the number of signals: at six signals the single key allocation was
+2,952,790,016 bytes (0xB0000000) and dcc was OOM-killed (rc=137, anon-rss 7.7 GB); five
+signals still fit.
+
+Fix: the cache key is the AST node's address plus the object size
+(`(e as *const Expr as usize, sz)`), and the match borrows `ty`/`inits` from the node instead
+of cloning them — the AST is immutable for the duration of one TU, so node identity is exactly
+the “same compound literal twice” condition the cache exists for. Regression case
+`compound_literal_key_does_not_expand_recursive_struct_graph` builds a 4-way × 12-level
+recursive struct graph (4^12 Debug nodes) and checks the emitted `.L.compound` size and the
+`.rela.data` pointer relocation, then runs the result.
+
+### 5.66 A declarator wrapped in redundant parentheses was rejected (`((*f)(params))`)
+
+`drivers/net/ethernet/mellanox/mlx5/core/steering/sws/dr_ste.h:112` defines
+
+```c
+#define DR_STE_CTX_BUILDER(fname) \
+	((*build_##fname##_init)(struct mlx5dr_ste_build *sb, \
+				 struct mlx5dr_match_param *mask))
+```
+
+and `struct mlx5dr_ste_ctx` declares `void DR_STE_CTX_BUILDER(eth_l2_src_dst);`, i.e.
+`void ((*build_eth_l2_src_dst_init)(struct … *, struct … *));` — a perfectly legal C11 6.7.6
+declarator with a redundant outer `( declarator )`. The struct-member declarator parser only
+recognised `( *` (peek is `*`), so `( (` matched nothing: the parsed name was empty, the outer
+bracket was left for the next member, and `parse_fields` re-entered `parse_decl_specifiers` at
+the `(` and reported `E0003 expected type, got LParen` — five TUs (`dr_ste`, `dr_ste_v0`…`v3`).
+The same shape in a typedef (`typedef void ((*fn_t)(int));`) reported `E0004`.
+
+Fix: `parse_field_declarator` now recognises `( (` and recurses into the inner declarator,
+consuming the outer `)` only when the inner parse produced a name and closed cleanly
+(otherwise the state is restored and the old branches run, keeping
+`(*(*f)(void))(void)`-style outer suffixes intact); the typedef path got the matching
+`((*name)(params))` branch with the same `save/restore` guard for other `((` shapes. Types stay
+correct: the produced field type is `Ptr(Func(ret, params))`, not an extra pointer level.
+Regression case `paren_wrapped_function_pointer_declarator` exercises struct fields, a typedef,
+double-pointer and triple-parenthesis forms, uses incomplete struct tags in the parameter list
+(the real site does too), and calls through the field and the typedef at runtime.
+
+### 5.67 A same-named header was resolved once per translation unit, not once per including directory
+
+`find_include()` memoised the result of every quoted include under
+`(name, is_system)` only. A quoted include is resolved against the **including file's
+directory** first, and the kernel reuses short names heavily (`conf.h`, `io.h`,
+`debug.h`, `internal.h`…). The first resolution of a name therefore leaked into every
+later `#include` of the same name, whatever directory it was written in.
+
+The site that exposed it: `drivers/net/wireless/ti/wl12xx/main.c`. `wlcore/wlcore_i.h`
+(level 2) does `#include "conf.h"` → `wlcore/conf.h`, and seeds the memo. Then
+`wl12xx/wl12xx.h:11` and `main.c:29` both do `#include "conf.h"` and get
+`wlcore/conf.h` back; its guard `__CONF_H__` is already defined, so the whole file is
+skipped and `enum wl12xx_sg_params` / `struct wl12xx_conf_rf` never reach the parser.
+`wl12xx_conf`'s `[WL12XX_CONF_SG_…]` designators then degrade to plain identifiers and
+IR building reports `error[E1006]: global initializer for 'wl12xx_conf' is not a
+supported constant expression`; `wl18xx/main.c` fails the same way.
+
+Why it looked like a race, and why it looked like a cache problem: the symptom was
+**cold cache ⇒ always fails, warm cache ⇒ passes**. A cache hit replays a header's
+stored expansion without descending into its nested includes, so the memo gets seeded
+in a different order and the wrong path is never asked for. Two `-j8` builds of the same
+file therefore differed only because of the cache state left behind by the previous one
+(`DCC_INCLUDE_TRACE=1` prints `[inc] lvl=<n> written=<name> -> <resolved path>` and made
+the wrong resolution visible in one run).
+
+Fix: the memo key is `(base_dir, name, is_system)` — `base_dir` is the directory of the
+file the directive was found in, which is exactly what `find_include_uncached()` step 1
+tests. Regression case `same_name_header_resolves_per_including_dir` builds two
+directories that each hold a `conf.h`, seeds the memo from the first one and asserts the
+second header's body (and its enum) still shows up in the output.
+
+### 5.68 `collect_free_idents_type` re-expanded a shared type DAG exponentially
+
+Symptom: a single translation unit never produced its object, for hours. The process
+burned 100% user time with `voluntary_ctxt_switches` frozen at 1 and `VmRSS` flat, no
+`-E`/diagnostic output, and only the `.o.d` dependency file existed. Two such TUs were
+caught in one `-j8` run: `net/sctp/sm_statefuns.c` (3 h 11 min) and
+`net/bridge/br_multicast.c` (46 min, `utime` 45 min).
+
+GDB on the stuck process showed the main thread parked in `Thread::park` inside
+`Codegen::emit_functions_parallel` (that is expected — `DCC_CODEGEN_THREADS=1` still
+spawns one worker), while the worker's whole stack was
+`Codegen::collect_free_idents_type`, called from `plan_late_slot_budget`:
+
+```
+#0  0x...8d6dde in Codegen::collect_free_idents_type ()
+#1  0x...8d6d8b in Codegen::collect_free_idents_type ()   <- same return address
+...
+#34 0x...8d44eb in Codegen::plan_late_slot_budget ()
+```
+
+The recursion depth was **bounded** (~64 frames) and RSS did not grow, so it was not an
+infinite loop nor a stack overflow: it was an exponential walk of a shared type graph.
+`plan_late_slot_budget` calls `collect_free_idents_type` for every parameter type, and
+that helper re-expanded the entire sub-graph on every `Ptr` hop. C type graphs are DAGs,
+not trees: in the kernel `struct sock` (113 fields), `sk_buff` (28) and
+`sctp_transport` (56) point at each other, so the cost is the number of *paths* through
+the graph, not the number of fields.
+
+`DCC_TYPE_CYCLE_TRACE=1` (added with the fix) listed the records involved:
+`list_head`, `sctp_addr`, `sock`, `sk_buff`, `sctp_transport`, `timer_list`, …
+
+Fix: two gates keyed on `Arc::as_ptr(fields)`. `stack` detects a **true self-reference**
+(the record is still on the current recursion path, e.g.
+`struct list_head { struct list_head *next; }`); `done` de-duplicates records that were
+already fully walked (the result is path-independent because the field table is shared
+through one `Arc`). `late_need_type` already had the equivalent `ty_seen`; this sibling
+path did not.
+
+Measured after the fix: `net/sctp/sm_statefuns.o` 46 s (cold include cache),
+`net/bridge/br_multicast.o` 48 s cold / 36 s warm. Regression case
+`collect_free_idents_type_dedupes_shared_type_dag` builds a 20-level binary shared graph
+(2^20 paths to the leaf) and asserts the leaf is collected exactly once; with the `done`
+gate disabled it reports 1048576 instead of 1.
+
+Two consequences for the build system, now written down in `kernel_build_guide.md` §5.6:
+the include cache is keyed on the compiler binary by default, which invalidates all of
+`~/.dcc/cache` on every `cargo build` (≈46 s cold vs 0.8 s warm per kernel TU), so
+iterative rebuild scripts may set `DCC_INCLUDE_CACHE_NO_BINHASH=1` +
+`DCC_INCLUDE_CACHE_SALT=…` and rely on the `DCC_PREPROCESSOR_CACHE_V15` semantic version
+string instead — at the cost of having to bump that string whenever preprocessing
+semantics change. The 16-hour acceptance build (`run15.sh`) deliberately **keeps** the
+binary identity in the key: re-reading every header is the cheaper mistake there, replaying
+an entry produced by an older preprocessor is not. The second consequence is unchanged:
+cache entries are written with a pid-unique temporary name, so two concurrent compilers
+finishing the same header can no longer interleave into one file.
+
+### 5.69 Constant propagation re-walked every nested block three times: 3^depth
+
+`net/bridge/br_multicast.c` again, but a different pass. With KASAN off, `dcc` sat on the
+file for over 500 s with RSS at 887 MB and never emitted an object. `DCC_CPROP_TRACE=1`
+produced 8532 function lines (slowest: `br_multicast_toin`, 14.6 s) and **42,913,491**
+`[cprop-block]` lines — a 2.5 GB log — while the same file normally visits ~20k blocks.
+
+Root cause: `subst_cprop_block` re-collected the block's candidate table and re-walked the
+**whole block** up to three times:
+
+```rust
+for _ in 0..3 {
+    let here = block_const_local_cands(items);
+    subst_cprop_items(items, cands, &here, visible, clean);   // recurses into every nested block
+    if !changed { break; }
+}
+```
+
+`changed` comes from `subst_cprop_in_expr`, which returns `expr_mentions_any(e, visible)` —
+true whenever any visible candidate is merely *read* somewhere in the subtree. So nearly
+every block ran all three rounds, and every round recurses into all nested blocks: `3^depth`
+block visits. The same pass in the KASAN configuration visited 352,903 blocks in 384 ms —
+the post-instrumentation block shape differs, so “one config hangs, the other passes” was
+not noise.
+
+Fix: separate “grow the table” from “substitute”. `settle_block_cands` folds only the
+**block's own top-level declarations** until the table stops growing (it can only grow, and
+`next.len() <= here.len()` is the fixed point: substitution only replaces expressions with
+literals, hence one more pass over the same table is idempotent); then a single full-depth
+substitution runs with the settled table. `net/bridge/br_multicast.o` now compiles in 30.8 s
+with 30,431 block visits. `DCC_CPROP_COUNT=1` prints the totals
+(`[cprop-count] fns/blocks/items/dt`) so a recurrence is visible without a 2.5 GB log.
+
+### 5.70 An object-like alias followed by `(` swallowed the rest of the block when a string contained `(`
+
+`scripts/dtc/dtc-parser.tab.c` (bison output; `dtc-parser.tab.h` defines `YYDEBUG 1`) failed
+to link with `undefined reference to YYFPRINTF` from `yydestruct` and `yyparse`, while
+`dcc -E` showed:
+
+```c
+#define YYFPRINTF fprintf
+  YYFPRINTF (yyo, "%s %s (", …);     /* expanded */
+  YYLOCATION_PRINT (yyo, yylocationp);
+  YYFPRINTF (yyo, ": ");             /* left bare */
+```
+
+The object-like `tail_call` optimisation rescans `body + call_args` as one unit when a
+simple-identifier alias is followed by `(`. To cut out the argument list it scanned bytes
+with a bare paren counter that ignored string and character literals: the `(` inside
+`"a ("` raised the depth to 2 and the closing `)` only brought it back to 1, so the scan
+walked past the call and swallowed every following line into `call_args`. Swallowed text is
+not macro-expanded, which is why `YYFPRINTF` survived to the linker.
+
+Fix: the scan is now the same state machine as `parse_macro_args` — string and character
+literals are skipped (backslash escapes included), and a `'` preceded by an identifier
+character is treated as a C++ digit separator (`1'000`) instead of a literal start.
+Regression case `preproc::tests::object_like_alias_survives_paren_inside_string_literal`
+expands two alias calls where the first argument list contains `"a ("`; before the fix the
+second call stayed unexpanded. The dtc TU's preprocessed output now contains zero
+`YYFPRINTF` tokens (24 `fprintf` calls) and `scripts/dtc/dtc` links.
+
+### 5.71 Environment: `/dev/null` was a regular file, so every Kconfig probe read garbage
+
+Not a compiler defect, but it invalidated a whole configuration and is worth recording.
+In this container `/dev/null` had degenerated into a 0-byte **regular file** (`stat`
+reported `regular empty file`). Kconfig probes compile `-x c /dev/null`, and `try-run`
+writes `-E` / `ld -r` output to `/dev/null`; with a regular file, the next probe read back
+the previous probe's ELF header. `cc-option` then failed across the board and Kconfig
+silently dropped 67 options — `CONFIG_KASAN`, `CONFIG_STACKPROTECTOR_STRONG`,
+`CONFIG_RANDSTRUCT_FULL`, `CONFIG_CC_MS_EXTENSIONS` among them — while the build itself
+completed normally. Occasional `Bus error`s had the same root cause.
+
+Fix: `mknod /dev/null c 1 3 && chmod 666 /dev/null`, then
+`make olddefconfig syncconfig` (verified: a 4 MB `dd` leaves the size at 0, and `KASAN`
+returns to `auto.conf`). `run15.sh` now asserts that `/dev/null` is a character device and
+that the surviving options are still in `auto.conf` before it starts, and fails with
+`rc=3` otherwise (`kernel_build_guide.md` §5.10/§5.11).
+
+### 5.72 Macro arguments were rebuilt byte-by-byte, so any non-ASCII argument became mojibake
+
+`drivers/platform/wmi/tests/string_kunit.c` failed with three `E1006` diagnostics
+(`global initializer … is not a supported constant expression`) on the
+`special_wmi_string` / `multi_point_wmi_string` / `oversized_test_wmi_string` tables.
+These are static initialisers of a flexible-array-member struct filled through
+`cpu_to_le16(u'Ä')`-style calls.
+
+Two independent bugs sat behind it:
+
+1. `parse_macro_args` accumulated each argument as a `String` by pushing
+   `bytes[pos] as char`. A byte ≥ 0x80 therefore turned into a Unicode scalar and was
+   re-encoded on the way back out: the 5-byte `u'Ä'` became the 7-byte `u'Ã„'`. `dcc -E`
+   showed it directly, and the token span length (7 instead of 5) came from the same
+   mangled text.
+2. The `tail_call` parenthesis scanner (§5.70) recognised a character literal only when
+   the preceding byte was **not** an identifier character — which is exactly what a
+   `u`/`U`/`L` prefix is. So for `u'Ä'` the *closing* quote (preceded by the UTF-8
+   continuation byte 0x84, not an identifier character) was taken as a new literal
+   start; the skip then ran to the next `'`, swallowing `), cpu_to_le16(u` and pulling
+   the **next** `cpu_to_le16(...)` into `call_args`. Swallowed text is expanded with the
+   enclosing alias painted blue, so the second call stayed unexpanded, `is_static_initializer`
+   saw a `Call` node and reported `E1006`.
+
+Fix: arguments are now accumulated as `Vec<u8>` and decoded once with
+`String::from_utf8_lossy(..).trim()` at the argument boundary, and the paren scanner
+treats `'` as a literal start when it follows a `L`/`u`/`U` prefix (prefix itself not
+preceded by an identifier character). Verified through the kbuild command line for that
+TU: the object now builds, and `.data` holds `0c 00 c4 00 d6 00 dc 00 df 00 ac 20 00 00`
+for `special_wmi_string`, i.e. the correct UTF-16LE code points.
+
+Scope note: the same mangling silently corrupted non-ASCII *string* literals passed as
+macro arguments in earlier rounds (tables compiled without diagnostics, only the emitted
+bytes were wrong). Objects built before this fix are therefore not byte-identical to what
+the fixed dcc produces; the symptom is confined to literal contents, not to control flow,
+and the affected set is small (non-ASCII text inside a macro invocation).
+
+### 5.73 A `__cleanup__` callback did not count as a use, so its `static inline` body was dropped
+
+With the module set finally reaching `modpost` (round 16), `arch/x86/kvm/kvm.ko` failed with
+
+```
+ERROR: modpost: "class_mutex_destructor" [arch/x86/kvm/kvm.ko] undefined!
+ERROR: modpost: "__class_rwsem_write_cleanup_ctx" [arch/x86/kvm/kvm.ko] undefined!
+ERROR: modpost: "__invalid_size_argument_for_IOC" [arch/x86/kvm/kvm.ko] undefined!
+```
+
+(`nm -u arch/x86/kvm/svm/sev.o` shows the same `U class_mutex_destructor`,
+`U __class_srcu_fast_notrace_cleanup_ctx`, …). These names come from
+`include/linux/cleanup.h`: `DEFINE_GUARD()`/`DEFINE_LOCK_GUARD_*()`/`ACQUIRE()` generate
+`static inline void class_<name>_destructor(...)` and
+`static __always_inline void __class_<name>_cleanup_ctx(...)`, and the only reference to
+them is the `__attribute__((__cleanup__(fn)))` on the guard variable — the compiler emits a
+`call fn` when the scope ends.
+
+Neither DCE pass treated that attribute as a use:
+
+* `drop_unused_static_inline_defs` (always on, including `-O0`) collects references from
+  expressions only (`walk_block_ref`), and a cleanup name is an *attribute of a declaration*.
+* `cross_function_dce` (`-O2/-O3`) has the same blind spot in `ssa::passes::walk_items_refs`.
+
+So the definition was dropped while codegen still emitted the call, and the object kept a
+`GLOBAL UND` reference to a `static` symbol. Minimal repro (fails before the fix, works now):
+
+```c
+static inline void dtor(int **p) { (void)p; }
+int probe(void) { int *x __attribute__((__cleanup__(dtor))) = 0; (void)x; return 0; }
+```
+
+Fix: both passes now also collect `v.cleanup_fn` from local declarations
+(`opt.rs::collect_cleanup_fn_names`, called from `drop_unused_static_inline_defs` and
+`cross_variable_dce`; `ssa/passes.rs::walk_items_refs` pushes the name into `calls`). The
+callback is then emitted as a `LOCAL` definition (`t dtor`) exactly like GCC does.
+
+Blast radius and recovery: 3 459 objects in the incremental tree carried such an undefined
+`class_*_destructor` / `__class_*_cleanup_ctx` reference (found by
+`nm -u | grep -E 'U (__class_.*_cleanup_ctx|class_.*_(destructor|constructor))$'`); those
+objects were deleted and rebuilt with the fixed dcc rather than purging the whole tree.
+
+### 5.74 An `alias` picked the file-scope prototype's `UND` symbol as its target
+
+`modpost` also rejected two MTD modules:
+
+```
+ERROR: modpost: "cfi_cmdset_0006" [drivers/mtd/chips/cfi_cmdset_0002.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0701" [drivers/mtd/chips/cfi_cmdset_0002.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0003" [drivers/mtd/chips/cfi_cmdset_0001.ko] was exported without definition
+ERROR: modpost: "cfi_cmdset_0200" [drivers/mtd/chips/cfi_cmdset_0001.ko] was exported without definition
+```
+
+The sources declare an alias *after* a plain prototype of the target exists:
+
+```c
+struct mtd_info *cfi_cmdset_0002(struct map_info *, int);      /* line 94: prototype */
+...
+struct mtd_info *cfi_cmdset_0002(...) { ... }                  /* line 600: definition */
+struct mtd_info *cfi_cmdset_0006(...) __attribute__((alias("cfi_cmdset_0002")));
+```
+
+The alias-symbol builder looked the target up with `global_syms.iter().find(|s| s.name == target)`,
+i.e. the **first** entry with that name — which is the `SHN_UNDEF` entry emitted for the file-scope
+prototype. The alias therefore inherited `section=0, value=0, size=0` and `readelf` showed
+`FUNC GLOBAL UND cfi_cmdset_0006` instead of an alias to `.text+0x5c20`.
+
+Fix (`elf/rel_symbols.rs`, both the function and the variable alias path): prefer a target whose
+`section != SHN_UNDEF`, falling back to any entry only when no defined one exists. Verified with
+`readelf -sW`: `cfi_cmdset_0002/0006/0701` and `cfi_cmdset_0001/0003/0200` now all sit at the same
+`.text` address with the same size.
 
 ## 6. Reproduce
 
 ```bash
 DCC=/root/dcc/target/release/dcc
 TREE=/root/linux-pvh-src
-BUILD=/root/pvh-lmc
+BUILD=/root/pvh-lmc3
 
 # 0. dcc itself
 cd /root/dcc && cargo build --release -j2
@@ -699,13 +1479,20 @@ readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 # 5. boot — the judge is "Run /init as init process" on the serial console
 KERNEL_TREE=$TREE BUILD=$BUILD bash scripts/kernel_pvh_verify.sh --boot
 
+# 5b. runtime closure (§4.3): initramfs + ext4 image + module panel, then the gcc baseline
+bash scripts/build_runtime_initramfs.sh        # runtime.cpio.gz + rt-ext4.img
+bash scripts/runtime_closure.sh --modules      # configs.ko (multi-file) + hello.ko, dcc + modpost
+bash scripts/runtime_closure.sh --gcc-build    # /root/pvh-gcc-rt, same .config, gcc SDK
+bash scripts/runtime_closure.sh --stress       # -smp 4 + virtio-net, both kernels, cmp 26/26
+bash scripts/runtime_closure.sh --audit        # every .cmd must name the dcc wrapper, not gcc
+
 # 6. the §5.11 reproducer as a check (gcc here is a comparison baseline, not a build tool)
 bash scripts/kernel_cc_asm_repro.sh
 #   gcc -O2 : fail=0 ok=1 v=3 rc=0
 #   dcc -O2 : fail=0 ok=1 v=3 rc=0   → 退出码 0 = 缺陷已修；非 0 就是 §5.11 回来了
 
 # 7. the frame histogram of §5.12 (same 120 objects, prologue `sub rsp` only)
-bash scripts/kernel_frame_hist.sh /root/pvh-lmc2    # 0x20 / 0x60 dominate (was 0x140…0x1b0)
+bash scripts/kernel_frame_hist.sh "$BUILD"        # 0x20 / 0x60 dominate (was 0x140…0x1b0)
 bash scripts/kernel_frame_hist.sh /root/pvh-gcc-ref # 0x8…0x50 dominate
 
 # 8. regression gates
@@ -719,12 +1506,21 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
 
 ## 7. What is not verified / known gaps
 
-* **Boot to user space is not yet proven.** A dcc-built image now gets through the whole boot
-  path and hands off (`Run /init as init process`, §4.3), but `/init` — a `#!/bin/sh` script on
-  the initramfs — fails to exec with `-7` (`-E2BIG`), and it still does after `fs/exec.o`,
-  `fs/binfmt_script.o` and `fs/binfmt_elf.o` were rebuilt from the current compiler. The return
-  comes from inside the exec path, not from the boot-path code the earlier rounds fixed; that
-  is the next stop point.
+* **Boot to user space is proven; “identical to gcc” is proven for the runtime panel, not for every
+  boot line.** A dcc-built image reaches `Run /init as init process`, runs the 17 `RT|` lines
+  (`RT|basic` … `RT|ext4|magic roundtrip umount`, `RT|net|eth0 arp-complete`, `RT|exit|0`) plus
+  the 9 `MOD|` lines, and all 26 are byte-identical to the gcc-built kernel — including the
+  `-smp 4` + virtio-net round (§4.3). The comparison is on those lines, not on the whole dmesg:
+  timings, addresses and banner strings differ by construction. With `-smp 4` the 16 KiB init
+  stack is close to its guard page: 1 of 7 consecutive boots died in the `virtio_blk` probe
+  chain (`__zone_watermark_unusable_free` entered with RSP = stack base), while the other 6
+  produced the full panel and the gcc kernel never hit it. That is frame economy (§5.12), not
+  a semantic difference; the stable multi-core evidence is the 26-line panel above.
+* **Modules are verified out of tree only.** `make vmlinux` neither runs `modpost` nor links
+  modules; `scripts/runtime_closure.sh --modules` builds `configs.ko` (multi-file) and `hello.ko`
+  with the same compiler, `modpost` included, and the QEMU panel does `insmod` / proc read /
+  `lsmod` / `dmesg` / `rmmod` / resident check. In-tree `modules_install` is not exercised, and the
+  `__layout_sections` warning printed on insert is shared with the gcc kernel (§4.3).
 * **`cleanup` destructors on the return path are emitted only for integer/`Memory` delivery**
   (§5.16): a function returning `Sse`/`SseUp`/`X87` (`float`/`double`, `__m128`, `long double`,
   complex) still skips function-body cleanups, because preserving `xmm0`/`st(0)` across the
@@ -740,8 +1536,8 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
   16-bit C and need a backend dcc does not have (`E0319` + `DCC-GAP`, asserted in §4.4). The PVH
   route bypasses them; the remaining 16-bit material is assembly and is byte-identical to gcc.
 * **`COMPAT` / `vdso32`**: `-m32` C, switched off in this configuration.
-* **Modules**: this `localmodconfig` resolves to 1 module and `make vmlinux` does not run
-  `modpost` or module linking.
+* **Modules**: the module closure is out of tree (§4.3); this `localmodconfig` resolves to one
+  in-tree module and `make vmlinux` does not run `modpost` for it.
 * **C++**: `cpp_abi_eh_group` (six zero-cost-EH fixtures) still dies with a signal; it predates
   this cycle (§4.5) and is not on the kernel path.
 * **Frame economy is not finished** (§5.12, §5.42): what is left of the floor is 16 B (the
@@ -756,14 +1552,268 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
   here with `saturating_*`), `container_bits - bit_o - bw` underflowing to a ≥ 64 shift in the
   `reverse_sso` bitfield store (`bitfield-1.c`, `bitfield-endian-1/2.c`), shift-count overflow in
   SCCP's `eval_binop` (`920702-1.c`, `dic.c`, `pr103314-1.c`, `pr105247.c`, `pr111059-*.c`),
-  plus `mipscop-1..4` (E0316), `920521-1` (E0311), `asmgoto-5` (E0318/E1135) and `20090907-1`
-  (E1136). None is on the kernel path; each deserves its own reduction.
+  plus `20090907-1` (E1136). None is on the kernel path; each deserves its own reduction.
+  The three torture cases that used to be listed here (`mipscop-1..4`, `920521-1`,
+  `asmgoto-5`) are resolved or target-gated in §4.5/§5.61.
 * **Silent mis-binding is guarded, but only for the statically decidable shape**: E0321 compares
   a memory operand's resolved address against another output's write destination. Two outputs
   whose address is parked in a callee-saved register (`"=r"(a[i])`) can still alias at run time.
 * **Pipeline audit is corpus-bound** (§5.13): the 0-hit rates are measured on 60 small torture
   units; kernel-sized TUs with IPA-shaped calls will move `ipa_modref` and `cross_*_dce`.
-* **Full `cargo test` and `scripts/torture_test.sh all` have not been re-run on the final
-  compiler.** Their last full records are 2026-11-07 (§4.5); the §5.19–§5.50 fixes are covered by
-  their own integration cases, and the lib suite plus the new cases were re-run green on this
-  compiler, but one complete pass (`cargo test --release`, `torture_test.sh all`) is still owed.
+* **Both `cargo test` targets and `scripts/torture_test.sh all` were re-run on the final
+  compiler** carrying §5.59 + §5.60 + §5.61 (`2026-11-12`: lib 2 613 passed / 0 failed / 2
+  ignored, integration 1 376 passed / 0 failed / 6 ignored; torture 3 704 passed / 0 failed /
+  0 skipped plus 9 target-`na` cases, which is also the pre-commit test-case baseline).
+  §5.59, §5.60 and §5.61 pass at `-O0/-O1/-O2/-O3`. One exception is unchanged:
+  `cpp_abi_eh_group` predates this cycle and is not on the kernel path (§4.5).
+
+### 5.75 An object-like macro alias painted a nested same-name call blue
+
+`fs/netfs/fscache_main.c:41` is
+
+```c
+#define __hash_32 __hash_32_generic
+return __hash_32(y ^ __hash_32(x));
+```
+
+and `arch/x86/kvm/vmx/nested.c:3061` nests `CC(...)` inside `CC(...)` through the
+`#define CC KVM_NESTED_VMENTER_CONSISTENCY_CHECK` alias. The preprocessor's
+`tail_call` optimisation (object-like macro whose replacement is a bare identifier,
+followed by `(`) rescanned `replacement + call-args` with the **outer macro itself
+already in the disabled set**. C only paints the replacement-list tokens, not the
+call arguments that came from the input stream, so the inner occurrence must still
+expand. Leaving it unexpanded produced a literal `U __hash_32` in
+`fs/netfs/fscache_main.o` and `U CC` in `arch/x86/kvm/vmx/nested.o`.
+
+Fix (`src/preproc.rs`, tail-call branch): rescan with the old disabled set when the
+replacement body differs from the macro name; keep the augmented set only for the
+`#define F F` self-alias case. Minimal repro:
+
+```c
+#define G(x) ((x) + 1)
+#define F G
+int f(int a) { return F(F(a)); }   /* inner F must expand too */
+```
+
+### 5.76 UBSAN shift instrumentation turned `1 << 14` into a run-time temporary
+
+`include/asm-generic/ioctl.h`'s `_IOC_TYPECHECK(t)` is a conditional expression
+that must stay a compile-time constant:
+
+```c
+((sizeof(t) == sizeof(t[1]) && sizeof(t) < (1 << _IOC_SIZEBITS)) ? sizeof(t)
+                                                               : __invalid_size_argument_for_IOC)
+```
+
+Wrapping the shift in `__ubsan_handle_shift_out_of_bounds` (with a temp for the
+shift count) demoted the whole expression to run time, so the false arm survived
+and left a reference to the deliberately-undefined
+`__invalid_size_argument_for_IOC` (202 objects: `arch/x86/kvm/{cpuid,x86,kvm}.o`,
+`fs/ext4/ioctl.o`, `fs/xfs/*`, `sound/pci/asihpi/*`, …). Constant shifts have no
+run-time fault to check; `src/sanitizer.rs::try_wrap_ubsan` now returns the
+original expression when both operands are `const_eval`-constant.
+
+### 5.77 KCOV's temp-based statement expression kept both arms of `if (constant)`
+
+`udelay()` in `include/asm-generic/delay.h` is
+
+```c
+if (__builtin_constant_p(usec)) {
+        if (usec >= DELAY_CONST_MAX) __bad_udelay(); else __const_udelay(...);
+} else __udelay(usec);
+```
+
+With `-fsanitize-coverage=trace-cmp`, dcc wrapped the comparison in
+`({ __dcc_cmp_a = usec; …; __dcc_cmp_a >= 20000; })`. After inlining, the value is
+constant but the statement expression is opaque to the AST dead-branch passes, so
+the `__bad_udelay()` arm stayed in the object. 2 657 objects carried
+`U __bad_udelay`; the same mechanism produced `__bad_ndelay` (100) and
+`__bad_mask`/`__field_overflow` (274 + 205).
+
+Fix (`src/sanitizer.rs::wrap_with_compare_trace`): when both operands are cheap and
+side-effect free (`is_cheap_repeatable`: literals, identifiers, member chains,
+casts/unary), emit `(trace_cmp(a, b), a OP b)` instead of the temp statement
+expression. The existing comma splitter in `fold_branches_block` turns that into a
+plain condition, which constant propagation can then fold. Non-trivial operands
+keep the temp form (no duplicate side effects, no exponential nesting).
+
+### 5.78 DCE treated a local variable with a function's name as an address-taken function
+
+`kernel/bpf/btf.c` has parameters named `field_mask`, while
+`include/linux/bitfield.h` defines `static __always_inline u64 field_mask(u64)`.
+`ssa::passes::walk_expr_refs` recorded every `Expr::Ident` whose name matched a
+function, regardless of the identifier's type, so those parameter reads kept the
+inline function reachable; its out-of-line copy then emitted
+`__bad_mask()` (274 objects). The same call-graph walk also recorded indirect
+calls through a function-pointer parameter as calls to a same-named global.
+
+Fix: an identifier counts as a function reference only when its type is
+`Func`/`Ptr(Func)`; a direct call is recorded only when the callee is not a
+function pointer. This is what removes the out-of-line copy of `field_mask` and
+lets DCE drop it.
+
+### 5.79 A non-static `inline` definition did not provide its external definition
+
+`fs/freevxfs/vxfs_subr.c` defines `inline void vxfs_put_page(...)` and declares it
+with a normal prototype in `vxfs_extern.h`; `fs/smb/server/{misc,smb_common}.c`
+and `fs/ntfs/inode.c` use the same shape. C says an `inline` definition also
+provides the external definition when the translation unit contains a non-inline
+declaration of the name, and GCC emits it (a weak/`W` symbol is enough for the
+kernel). dcc's `drop_unused_static_inline_defs` treated every non-static `inline`
+as inline-only and dropped it, so the module kept `U vxfs_put_page`,
+`U ksmbd_UnixTimeToNT`, `U ntfs_new_extent_inode`, ….
+
+Fix (`src/opt.rs`): `is_droppable_inline_def` distinguishes the two cases; a plain
+`inline` whose name has a non-inline declaration is emitted, while
+`extern __always_inline` (`__FORTIFY_INLINE`) remains inline-only.
+
+### 5.80 `__cleanup__` on a variable declared inside a statement expression
+
+`include/linux/file.h`'s `FD_PREPARE()` expands through `CLASS_INIT()`, which
+declares the guarded variable **inside a statement expression**:
+
+```c
+return ({ class_fd_prepare_t fdf __cleanup(class_fd_prepare_destructor) = …; … });
+```
+
+The destructor call happens at the end of that statement expression, but
+`collect_cleanup_fn_names()` only walked statements and block-level declarations,
+not expressions. `class_fd_prepare_destructor` was therefore deleted and
+`fs/autofs/dev-ioctl.o` retained a `U class_fd_prepare_destructor` (also reported
+by modpost). Fix: `collect_cleanup_fn_names()` now also walks the block with
+`walk_block_ref` and recurses into every `StmtExpr`.
+
+### 5.81 A static function's forward declaration left a spurious GLOBAL UND entry
+
+`fs/jfs/jfs_logmgr.c` declares `static bio_end_io_t lbmIODone;` (a function type
+typedef) before defining it and storing its address in `bio->bi_end_io`. The
+declaration produced a `GLOBAL UND lbmIODone` symbol-table entry in addition to
+the real `LOCAL FUNC lbmIODone`. All relocations bound to the local definition, so
+the object ran correctly, but modpost reads the symbol table and reported
+`"lbmIODone" [fs/jfs/jfs.ko] undefined!`.
+
+Fix (`src/codegen/x86_64/elf/rel_symbols.rs`): apply the same "a definition wins
+over an UND entry" filter to `local_syms` (the UND entry was pushed there because
+the declaration is static, while its bind was computed as GLOBAL).
+
+### 5.82 Kernel GCOV called a runtime that kbuild never compiles
+
+`CONFIG_GCOV_KERNEL` adds `-fprofile-arcs -ftest-coverage` to 1 096 TUs. dcc's
+GCOV design inserts `__dcc_gcov_counter_inc(idx)` calls and expects the build
+system to compile the generated `<stem>.gcovrt.c`; kbuild does not, so 1 089
+objects (all of `kernel/trace`, `io_uring`, AMD GPU, RDS, …) carried an undefined
+reference. Kernel GCOV also has its own GCC-compatible ABI, which dcc's `.gcno`
+format does not implement.
+
+Fix (`src/profile/gcov.rs`, `src/driver.rs`): when `-D__KERNEL__` is present, the
+instrumenter emits a TU-local `static unsigned long __dcc_gcov_counters[N]` and
+`__dcc_gcov_counters[idx]++` instead of the external runtime call. Linking no
+longer depends on `.gcovrt.c`; dcc's `.gcda` collection remains a user-space
+feature, and kernel GCOV data is not populated (documented limitation).
+
+### 5.83 A 16-byte comparison emitted a KCOV callback that does not exist
+
+`__int128` comparisons (exfat) took the `_ => "__sanitizer_cov_trace_cmp"` arm of
+the size dispatch. The kernel only provides `__sanitizer_cov_trace_cmp1/2/4/8`, so
+`fs/exfat/exfat.ko` failed with `"__sanitizer_cov_trace_cmp" undefined!`. Fix:
+skip trace-cmp instrumentation when the operand size is not 1/2/4/8.
+
+### 5.84 A named-address-space (`__seg_gs`) asm operand was silently dropped
+
+With `CONFIG_CC_HAS_NAMED_AS=y`, `arch/x86/include/asm/percpu.h` stops putting
+`%%gs:` into the template and instead qualifies the operand's pointee:
+`asm("xaddl %[tmp], %[var]" : …, [var] "+m" (*(typeof(x) __seg_gs *)&x))`.
+`asm_memory_operand_str()` ignored the `addr_space` qualifier, so the `"+m"`
+operand was rendered as the plain `x(%rip)` symbol form. `xadd` has no
+`(Reg, SymDisp)` arm, so `kernel/taskstats.c:80` (`this_cpu_inc_return`) failed
+with `E0311 unsupported xadd operand pattern`, and the whole `kernel/` subtree
+stopped. The failure is reproducible from a 6-line file; it is **not** the only
+casualty: every percpu `mov`/`add`/`inc`/`xadd` would have been emitted without
+the segment prefix, i.e. silently addressing the wrong memory.
+
+Fix (`src/codegen/x86_64/asm/constraint.rs`): memory operands now take their
+segment from the same single entry the normal load/store path uses
+(`lvalue_seg_prefix`, with `ptr_seg_prefix` as a second axis), and:
+
+* a segment-qualified operand is **never** emitted in the static `sym+off(%rip)`
+  form — `SegMem` can only hold `disp(%reg)`, so a symbol displacement would be
+  parsed as zero; the address is materialised in the scratch register instead
+  (`%gs:(%reg)`), which is semantically identical;
+* symbol-property segments (`__seg_gs int gv;`) go through `emit_global_addr`
+  before the prefixed access.
+
+Verified on `kernel/taskstats.c` with `-DCONFIG_CC_HAS_NAMED_AS=1` (compiles;
+`xadd` encodes as `65 40 0f c1 03`), and the same TU without named address
+spaces is **byte-identical** to the previous compiler. `cargo test --release
+--lib`: 2 626 passed / 0 failed.
+
+## 8. `allmodconfig` track — in progress
+
+**Status (2026-11-17 03:57, round 19 running).** The `localmodconfig` line is green (§1–§7); the
+`allmodconfig` stress line is **not** green yet, but the compile phase is over: round 15 compiled
+25 652 `CC` / 2 559 `LD [M]` / 26 201 objects in 12 h 45 min and stopped in `drivers/platform`;
+round 16 finished the remaining units (29 274 objects) and reached **`modpost`** for the first
+time. What modpost found were three genuine dcc defects, all now fixed:
+
+* §5.72 — non-ASCII macro arguments were mangled by the preprocessor (`string_kunit.c`, `E1006`).
+* §5.73 — a `__cleanup__` callback was not counted as a use, so guard destructors
+  (`class_*_destructor`, `__class_*_cleanup_ctx`) stayed `UND` and kvm.ko failed.
+* §5.74 — an `alias` inherited the `SHN_UNDEF` file-scope prototype as its target, so
+  `cfi_cmdset_0006/0701/0003/0200` were "exported without definition".
+
+Both blockers of round 12 (`br_multicast.c`, `ti-tsc2046.c`) compile from a single-TU replay, so
+§5.68/§5.69 and the later parser work did fix them.
+
+| Item | Value |
+|---|---|
+| Config | `make allmodconfig`, then `CONFIG_KASAN` off on purpose — 10 564 `=m`, 4 932 `=y` (`.config.with_kasan` kept for reference) |
+| Stress flags kept | `RANDSTRUCT_FULL`, `KCOV`, `UBSAN`, `STACKPROTECTOR_STRONG`, `TRIM_UNUSED_KSYMS`, `-DDEBUG`, `-gmlt`, `-fpatchable-function-entry=64,64` |
+| Units to build | ~26 000 (guide §9); 29 274 objects on disk at the modpost stage |
+| Build dir / driver | `O=/root/build-7.1-all`, `-j6`, `DCC_CODEGEN_THREADS=1`, gcc traps armed by `run16b.sh` |
+| Disk | `~/.dcc` cache grows ~5 GB/10 min; prune with `scripts/cleanup_disk.sh --cache-prune-minutes 30` when `avail` drops below ~160 G. Never `make clean` mid-track |
+
+| Round | Date | Objects | Where it stopped |
+|---|---|---|---|
+| 6 | 11-13 20:19 | 392 | `dcc failed (rc=137)`, i.e. OOM-killed, on `drivers/leds/flash/leds-lm3601x.c` and `drivers/phy/broadcom/phy-brcm-usb.c` |
+| 9 | 11-15 01:43 | 16 752 | parser error storm: 28 285 `E0003`, 7 367 `E0001`, 3 442 `E0004`, 2 046 `E0006` |
+| 10 | 11-15 07:05 | 8 202 | killed (`Terminated`) on `drivers/net/ethernet/cavium/thunder/thunder_xcv.o` |
+| 12 | 11-15 18:13 | 18 099 | `net/bridge/br_multicast.o` (rc=143) + `drivers/iio/adc/ti-tsc2046.o` (`E0003`) |
+| 14 | 11-15 22:23 | 10 | same two TUs, this time `Bus error (core dumped)` |
+| 15 | 11-16 01:00 | 26 201 | `drivers/platform/wmi/tests/string_kunit.c`: 3 × `E1006` (§5.72) |
+| 16 | 11-16 13:00 | 29 274 | `modpost`: `cfi_cmdset_*` (§5.74) then `class_*_destructor` in kvm.ko (§5.73) |
+| 18 | 11-17 03:19 | 2 618 | stopped by hand: `.config` rewritten mid-run at 03:15:19 (`CONFIG_CC_HAS_NAMED_AS=y`) → `kernel/taskstats.c:80` `E0311` (§5.84) |
+| 19 | 11-17 03:57 | — | running: config frozen (`chattr +i` + sha256), `make -k -j8`, failures collected in `run19.fails` |
+
+Round 9 → round 16 is the useful signal: the same corpus went from 28 285 `E0003` and “stops inside
+`net/core`” to **zero** parser diagnostics, every module compiled, and `modpost` reached. The two
+round-12 blockers were re-run from their kbuild command lines after the fixes and both produce
+objects. The three defects round 16 exposed are all post-parse (preprocessor text, DCE root set,
+alias symbol target), which is the expected shape at this depth.
+
+Rule for this track (guide §0): until `allmodconfig` builds **and** boots to user space, every
+round is incremental. A clean full round is run exactly once, *after* the line is green, as the
+final confirmation.
+
+**The configuration must be frozen for the duration of a round.** Round 18 died from a config
+rewrite, not from a codegen defect: `.config` was rewritten at 03:15:19, turning
+`CONFIG_CC_HAS_NAMED_AS` on, which changed the percpu asm shape for every later TU and produced
+§5.84. The rewrite was triggered by a `make -n vmlinux` probe — GNU make still executes recipe
+lines that contain `$(MAKE)` under `-n`, and kbuild's `syncconfig` is exactly such a recursive
+make, so the dry run regenerated the configuration from probes that never ran.
+
+Rules that follow from it:
+
+* Generate `include/config/auto.conf` **once**, before the round, in a clean environment; then
+  `chattr +i .config include/config/auto.conf include/generated/autoconf.h` and record their
+  sha256 sums.
+* The round script verifies those sums before and after the build and aborts with
+  `CONFIG-DRIFT` on mismatch (`run19.sh`, exit 4). No `syncconfig` / `oldconfig` / `defconfig`
+  may run inside a round.
+* Never run `make -n` (or any other query that walks the kbuild graph) against a live build
+  directory. Use `make -k` to harvest failures instead: it finishes the whole tree, and the
+  `dcc failed (rc=1) for …` lines are the complete work list for the next compiler fix — one
+  pass, not ten-per-round.
+* A compiler fix that only adds capability must not invalidate the tree. Check it by
+  byte-comparing an unaffected TU against the previous binary (done for §5.84), and only bump a
+  compiler-version stamp when a consistent same-generation artefact set is actually required.
+

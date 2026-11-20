@@ -329,14 +329,20 @@ impl Codegen {
         // Float 运算: RHS (Complex double 表达式) 物化 result_off 按 Double
         // 位模式, spill 按运算 inner_sz=4 rep movsb 只拷 8B → r 槽实/虚部
         // 错位 (complex-6: r1 != 1.0-2.0i 误判不等)。
+        // Float128 必须是候选: 它是 binary128 浮点, 参与常用算术转换。漏掉它时
+        // `_Float128 + _Complex _Float128` 只剩 RHS 的 inner=(Float128), 于是
+        // is_float_inner=false 落入**整数**加减分支, 把 128 位浮点位模式当整数
+        // 相加 —— float128-complex 实测 re=-5e-308 (真值 3)。
         let cand = |t: &Type| -> Option<Type> {
             match t {
                 Type::Complex(c) | Type::Imaginary(c) => Some(c.base.clone()),
-                Type::Float | Type::Double | Type::LongDouble => Some(t.clone()),
+                Type::Float | Type::Double | Type::LongDouble | Type::Float128 => Some(t.clone()),
                 _ => None,
             }
         };
-        let is_fp_cand = |t: &Type| matches!(t, Type::Float | Type::Double | Type::LongDouble);
+        let is_fp_cand = |t: &Type| {
+            matches!(t, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
+        };
         let inner_ty = match (cand(&l.ty()), cand(&r.ty())) {
             (Some(a), Some(b)) => {
                 // C99 6.3.1.8: 浮点类别优先于整数 (整数操作数提升到浮点
@@ -358,6 +364,19 @@ impl Codegen {
             (None, Some(b)) => b,
             (None, None) => return,
         };
+        let inner_ty = match inner_ty {
+            // C 整型提升 (6.3.1.1p2 / 6.3.1.8p1): 窄于 int 的整数内型
+            // 参与算术时提升为 int。AST 侧已按提升后的类型标注表达式
+            // (`_Complex char + int` → `_Complex int`), 而本函数从操作数
+            // 重建 inner 时只拿得到 Char/Short —— 产出端按窄内型只写
+            // 2/4 字节 result_off, 消费端 (gen_complex_init/Cast) 按
+            // AST 的 int 布局在 result_off+4 读 imag → 垃圾
+            // (compat 11/12 号 `t = g + 1` 虚部 255、比较整槽含地址位,
+            // Scc2/Scs2 全 F; `y + 1` 实参比较同错)。提升唯一真源放这里。
+            Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 | Type::Char16
+            | Type::Short | Type::UShort => Type::Int,
+            other => other,
+        };
         let inner_sz = inner_ty.size() as i64;
         let is_float = matches!(inner_ty, Type::Float);
         let is_float_inner = matches!(inner_ty, Type::Float | Type::Double | Type::LongDouble);
@@ -370,6 +389,13 @@ impl Codegen {
             self.gen_complex_ld_binop(op, l, r, dst, result_off);
             return;
         }
+        if matches!(inner_ty, Type::Float128) {
+            // `_Complex _Float128` 的分量是 binary128, 无硬件指令, 委托 libgcc
+            // soft-fp; 下方 SSE 路径的 movss/movsd 与整数路径都不适用。
+            // 详见 gen_complex_f128_binop。
+            self.gen_complex_f128_binop(op, l, r, dst, result_off);
+            return;
+        }
         self.emit_insn(&Insn::sub_rsp_imm(save_sz as i64));
         self.spill_complex_operand(l, 0, inner_sz, is_float, is_float_inner, &inner_ty);
         self.spill_complex_operand(r, total_sz, inner_sz, is_float, is_float_inner, &inner_ty);
@@ -380,162 +406,30 @@ impl Codegen {
         };
         match op {
             BinOp::Add | BinOp::Sub if !is_float_inner => {
-                // 整数 complex: 实/虚部按内型宽度用整数运算.
+                // 整数 complex: 实/虚部按**内型宽度**用整数运算.
                 // 栈布局: [rsp+0]=l.real, [rsp+inner]=l.imag,
                 //         [rsp+total]=r.real, [rsp+total+inner]=r.imag
+                //
+                // 宽度必须是 inner 宽度: 分量槽只隔 inner_sz 字节, 64 位
+                // 读写会把实部进位带进 imag 槽、踩掉相邻分量, 并溢出
+                // `sub rsp` 工作区覆盖调用方 push 的目标地址
+                // (`_Complex short` 的 `p->b = y + 1` 即此, SIGSEGV)。
+                // 旧实现只特化 inner_sz==4, inner<4 走 64 位读写。
                 let r_imag_slot = total_sz + inner_sz;
-                if inner_sz == 4 {
-                    // 32 位分量运算, 避免 64 位加法把实部进位带进虚部
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B32,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Mem(
-                                crate::codegen::x86_64::opcode::MemOperand {
-                                    disp: 0,
-                                    base: Some(4),
-                                    index: None,
-                                    seg: None,
-                                },
-                            ),
-                        },
-                        &[],
-                    )); // mov eax, [rsp+0]
-                    self.emit_insn(&Insn::alu_rm_mem(
-                        if matches!(op, BinOp::Add) {
-                            crate::codegen::x86_64::opcode::AluOp::Add
-                        } else {
-                            crate::codegen::x86_64::opcode::AluOp::Sub
-                        },
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        0,
-                        4,
-                        total_sz as i32,
-                    ));
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B32,
-                            dst: crate::codegen::x86_64::opcode::Operand::Mem(
-                                crate::codegen::x86_64::opcode::MemOperand {
-                                    disp: 0,
-                                    base: Some(4),
-                                    index: None,
-                                    seg: None,
-                                },
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B32,
-                            ),
-                        },
-                        &[],
-                    )); // mov [rsp+0], eax
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        0,
-                        4,
-                        inner_sz as i32,
-                    )); // mov eax, [rsp+inner]
-                    self.emit_insn(&Insn::alu_rm_mem(
-                        if matches!(op, BinOp::Add) {
-                            crate::codegen::x86_64::opcode::AluOp::Add
-                        } else {
-                            crate::codegen::x86_64::opcode::AluOp::Sub
-                        },
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        0,
-                        4,
-                        r_imag_slot as i32,
-                    ));
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        0,
-                        4,
-                        inner_sz as i32,
-                    )); // mov [rsp+inner], eax
+                let w = Self::int_complex_component_width(inner_sz);
+                let alu = if matches!(op, BinOp::Add) {
+                    crate::codegen::x86_64::opcode::AluOp::Add
                 } else {
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Mem(
-                                crate::codegen::x86_64::opcode::MemOperand {
-                                    disp: 0,
-                                    base: Some(4),
-                                    index: None,
-                                    seg: None,
-                                },
-                            ),
-                        },
-                        &[],
-                    ));
-                    self.emit_insn(&Insn::alu_rm_mem(
-                        if matches!(op, BinOp::Add) {
-                            crate::codegen::x86_64::opcode::AluOp::Add
-                        } else {
-                            crate::codegen::x86_64::opcode::AluOp::Sub
-                        },
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        0,
-                        4,
-                        total_sz as i32,
-                    ));
-                    self.emit_insn(&Insn::new(
-                        crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
-                            rip_relative: false,
-                            width: crate::codegen::shared::asm_operand::Width::B64,
-                            dst: crate::codegen::x86_64::opcode::Operand::Mem(
-                                crate::codegen::x86_64::opcode::MemOperand {
-                                    disp: 0,
-                                    base: Some(4),
-                                    index: None,
-                                    seg: None,
-                                },
-                            ),
-                            src: crate::codegen::x86_64::opcode::Operand::Reg(
-                                0,
-                                crate::codegen::shared::asm_operand::Width::B64,
-                            ),
-                        },
-                        &[],
-                    ));
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        true,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        0,
-                        4,
-                        inner_sz as i32,
-                    ));
-                    self.emit_insn(&Insn::alu_rm_mem(
-                        if matches!(op, BinOp::Add) {
-                            crate::codegen::x86_64::opcode::AluOp::Add
-                        } else {
-                            crate::codegen::x86_64::opcode::AluOp::Sub
-                        },
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        0,
-                        4,
-                        r_imag_slot as i32,
-                    ));
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B64,
-                        0,
-                        4,
-                        inner_sz as i32,
-                    ));
-                }
+                    crate::codegen::x86_64::opcode::AluOp::Sub
+                };
+                // real: [rsp+0] ± [rsp+total] → [rsp+0]
+                self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, 0));
+                self.emit_insn(&Insn::alu_rm_mem(alu, w, 0, 4, total_sz as i32));
+                self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 4, 0));
+                // imag: [rsp+inner] ± [rsp+total+inner] → [rsp+inner]
+                self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, inner_sz as i32));
+                self.emit_insn(&Insn::alu_rm_mem(alu, w, 0, 4, r_imag_slot as i32));
+                self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 4, inner_sz as i32));
             },
             BinOp::Add | BinOp::Sub => {
                 let ld_width = if load_prefix == 0xF3 {
@@ -907,30 +801,39 @@ impl Codegen {
         // complex 源：lvalue 直读内存对；rvalue gen_expr 一次后读 result_off。
         // src_isz 是源分量宽度（f=4/d=8/LD=16），用于 rvalue 区的 imag 偏移。
         let src_isz = src_inner.size() as i64;
-        // D340 —— `Expr::Cast` 不是对象: `gen_lvalue_addr` 对它是成功的 (它会转成
-        // 内层的取址), 但复数 Cast 的交付是「物化到复数结果带, rax = 带地址」, 按
-        // **目标内型** stride 排布。把 Cast 当对象直读就等于从源变量的地址按 LD
-        // stride 读一对 double —— 实测 `show_l(((_Complex long double) cd))` 交
-        // `-nan 0`。判据与分量转换臂同一条: 对象形态取址, 其余一律求值后读带。
-        // 但**同类型**的 no-op 壳不改变交付形态 (`gen_expr_cast` 对它转发内层),
-        // 所以按形态分类的唯一出口 `skip_noop_casts` 剥壳后再问 —— 直接排除所有
-        // Cast 会让 `(_Complex long double) cl` 这一形读到上一格的带残留。
-        let is_lvalue = !matches!(Self::skip_noop_casts(e), Expr::Cast { .. })
-            && self.gen_lvalue_addr(e, Self::EVAL_BASE);
+        // lvalue 捷径只对「复数对象本体」成立 (变量/成员/下标/解引用直读内存对)。
+        // `Expr::Cast` **不可**走这条轴: `gen_lvalue_addr` 对 Cast 是穿透到内层
+        // (`Cast => gen_lvalue_addr(inner)`), 于是 `(CL)i` 会拿 4 字节 int 变量的
+        // 地址当 32 字节复数对读 (实测实部 0、虚部 -nan); 复数→复数的 Cast 也会
+        // 绕过逐分量转换。这类源一律走 rvalue 路径 (gen_expr 按 complex rvalue
+        // 约定把转换结果物化到 result_off)。
+        let is_cx_object = matches!(
+            e,
+            Expr::Ident { .. } | Expr::Index { .. } | Expr::Member { .. } | Expr::Deref { .. }
+        );
+        let is_lvalue = is_cx_object && self.gen_lvalue_addr(e, Self::EVAL_BASE);
         if !is_lvalue {
             self.gen_expr(e, Self::EVAL_BASE);
         }
         // 基址：lvalue 在 rax；rvalue 在 r13+result_off。逐分量 fld（按源内型）
-        // 后 fstp tbyte 到 dst。两次加载之间不能依赖 rax：fld 不破坏 rax。
+        // 后 fstp tbyte 到 dst。
+        //
+        // **先把两个分量都读进 x87 寄存器，再写 dst**：dst 是 sret 区向下
+        // 分配的临时槽，而 rvalue 源的 result_off 是帧底那条带——两者可以
+        // 重叠（实测 `_Complex long double c = mk(a, b);`：result_off=-152，
+        // dst=-136 恰好就是源虚部槽）。旧顺序「读实部→写 dst→读虚部」把
+        // 虚部源先踩成实部，于是 `__imag__ c` 读到实部（builtin-complex-1
+        // 的 comparecl abort）。x87 栈有 8 项，压两枚再弹两枚没有代价。
         let (base_reg, real_base) = if is_lvalue {
             (0u8, 0i64)
         } else {
             (13u8, self.complex_result_off())
         };
         self.emit_x87_fld_at(base_reg, real_base as i32, &src_inner);
-        self.emit_x87_fstp_at(13, dst as i32, &Type::LongDouble);
         self.emit_x87_fld_at(base_reg, (real_base + src_isz) as i32, &src_inner);
+        // st0=imag 先落 dst+16（弹掉后实部升到 st0），再落实部。
         self.emit_x87_fstp_at(13, dst as i32 + 16, &Type::LongDouble);
+        self.emit_x87_fstp_at(13, dst as i32, &Type::LongDouble);
         dst
     }
 
@@ -1061,6 +964,174 @@ impl Codegen {
         self.label(&end_label);
     }
 
+    /// 把一个分量从 `[base+disp]` 读进 xmm0 并拓宽到 binary128。
+    ///
+    /// 源内型按实际宽度读（不能一律 movups：`_Complex double + _Complex _Float128`
+    /// 的左操作数分量只有 8 字节）；整数内型走 rax 基址的通用加载后再 \
+    /// `__floattitf/__floatditf` 拓宽。
+    fn load_f128_component(&mut self, base: u8, disp: i32, src_inner: &Type) {
+        match src_inner {
+            Type::Float128 => {
+                self.emit_insn(&Insn::simd_mov_mem_base(false, SimdWidth::PS, 0, base, disp));
+            },
+            Type::Double => {
+                self.emit_insn(&Insn::simd_mov_mem_base(false, SimdWidth::SD, 0, base, disp));
+                self.emit_to_float128(&Type::Double);
+            },
+            Type::Float => {
+                self.emit_insn(&Insn::simd_mov_mem_base(false, SimdWidth::SS, 0, base, disp));
+                self.emit_to_float128(&Type::Float);
+            },
+            Type::LongDouble => {
+                self.emit_x87_fld_at(base, disp, &Type::LongDouble);
+                self.emit_to_float128(&Type::LongDouble);
+            },
+            ty => {
+                // 整数内型: 通用加载只认 rax 基址, 先把地址挪过去
+                use crate::codegen::shared::asm_operand::Width;
+                self.emit_insn(&Insn::mov_rm_reg(Width::B64, 0, base));
+                self.emit_load_mem_typed_disp(ty.size(), ty, disp as i64);
+                self.emit_to_float128(ty);
+            },
+        }
+    }
+
+    /// 把 complex/imaginary/标量操作数物化成帧内一对 binary128
+    /// (real@dst, imag@dst+16), 返回 dst。与 `gen_complex_ld_materialize`
+    /// 同构 —— 两者都只求值一次源表达式, 区别只在值通道 (xmm0 16 字节 vs st0)。
+    fn gen_complex_f128_materialize(&mut self, e: &Expr) -> i64 {
+        let dst = self.alloc_local(32);
+        let (is_cx, src_inner) = match e.ty() {
+            Type::Complex(c) | Type::Imaginary(c) => (true, c.base.clone()),
+            t => (false, t),
+        };
+        // 标量源: real=值, imag=+0
+        if !is_cx {
+            self.gen_expr(e, Self::EVAL_BASE);
+            self.emit_to_float128(&e.ty());
+            self.store_xmm128_stack(0, dst);
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 0));
+            self.store_xmm128_stack(0, dst + 16);
+            return dst;
+        }
+        // imaginary 源: real=+0, imag=值
+        if matches!(e.ty(), Type::Imaginary(_)) {
+            self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 0));
+            self.store_xmm128_stack(0, dst);
+            self.gen_expr(e, Self::EVAL_BASE);
+            self.emit_to_float128(&src_inner);
+            self.store_xmm128_stack(0, dst + 16);
+            return dst;
+        }
+        // complex 源: lvalue 直读内存对; rvalue 的物化基址是帧内
+        // result_off（dcc 的 complex rvalue 约定, 与 LD 路径同源）。
+        let src_isz = src_inner.size() as i64;
+        let is_lvalue = self.gen_lvalue_addr(e, Self::EVAL_BASE);
+        let save = self.alloc_local(8);
+        if is_lvalue {
+            self.emit_store(0, save, 8); // [save] = &obj
+        } else {
+            self.gen_expr(e, Self::EVAL_BASE);
+            self.emit_lea_r13(0, self.complex_result_off());
+            self.emit_store(0, save, 8);
+        }
+        // 分量按**逆序**搬：dst 是 sret 区向下分配的临时槽，与 rvalue 源的
+        // result_off（帧底带）可以部分重叠（实测 `_Complex _Float128 c =
+        // mk(...)` 的 dst 恰好压在源虚部槽上）。先搬 part1 到 dst+16，再读
+        // part0 写 dst；因为 dst > result_off，这一步序不会踩到尚未读的源。
+        for part in (0..2i64).rev() {
+            // 每分量重取基址: 拓宽调用的 callee 不保证保留 rax
+            self.load_stack(0, save);
+            self.load_f128_component(0, (part * src_isz) as i32, &src_inner);
+            self.store_xmm128_stack(0, dst + part * 16);
+        }
+        dst
+    }
+
+    /// `_Complex _Float128` 的二元算术 / 相等比较。
+    ///
+    /// 分量是 binary128, x86-64 无硬件指令, 全部委托 libgcc soft-fp
+    /// (真值由 `gcc -O0 -S` 实测, 与 gcc 对同类表达式的调用序列一致):
+    /// - Add/Sub: `__addtf3`/`__subtf3` 逐分量 (xmm0,xmm1 入 -> xmm0 出);
+    /// - Mul/Div: `__multc3`/`__divtc3`。注意 `_Complex __float128` 是 32 字节
+    ///   MEMORY 类, 返回走 **sret**(rdi), 4 个分量在 xmm0..xmm3;
+    /// - EqEq/Ne: `__eqtf2` 逐分量 (0 = 相等)。
+    ///
+    /// 结果按 dcc complex rvalue 约定物化到帧 `result_off` (两段 16 字节),
+    /// 并把 rax 置为 result_off; 比较结果是整数, 只写 dst。
+    fn gen_complex_f128_binop(&mut self, op: BinOp, l: &Expr, r: &Expr, dst: u8, result_off: i64) {
+        if matches!(op, BinOp::EqEq | BinOp::Ne) {
+            let false_label = self.fresh_label();
+            let end_label = self.fresh_label();
+            let ls = self.gen_complex_f128_materialize(l);
+            let rs = self.gen_complex_f128_materialize(r);
+            for is_real in [true, false] {
+                let off = if is_real { 0 } else { 16 };
+                self.load_xmm128_stack(0, ls + off);
+                self.load_xmm128_stack(1, rs + off);
+                self.emit_call_extern("__eqtf2");
+                self.emit_insn(&Insn::raw_with_gas(&[0x85, 0xC0], "testl %eax, %eax"));
+                self.jmp_rel32(&false_label, JumpKind::Jne);
+            }
+            self.mov_imm(dst, if matches!(op, BinOp::EqEq) { 1 } else { 0 });
+            self.jmp_rel32(&end_label, JumpKind::Jmp);
+            self.label(&false_label);
+            self.mov_imm(dst, if matches!(op, BinOp::EqEq) { 0 } else { 1 });
+            self.label(&end_label);
+            return;
+        }
+        let ls = self.gen_complex_f128_materialize(l);
+        let rs = self.gen_complex_f128_materialize(r);
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let helper = if matches!(op, BinOp::Add) {
+                    "__addtf3"
+                } else {
+                    "__subtf3"
+                };
+                for part in 0..2i64 {
+                    self.load_xmm128_stack(0, ls + part * 16);
+                    self.load_xmm128_stack(1, rs + part * 16);
+                    self.emit_call_extern(helper);
+                    // 实部先寄存到 ls 的同一个槽（已消费）再统一搬运
+                    self.store_xmm128_stack(0, result_off + part * 16);
+                }
+                // 注意: 上面的 store 直接写 result_off, 实部/虚部各自的 16 字节
+                // 不重叠, 不需要中间暂存。
+            },
+            BinOp::Mul | BinOp::Div => {
+                let helper = if matches!(op, BinOp::Mul) {
+                    "__multc3"
+                } else {
+                    "__divtc3"
+                };
+                self.load_xmm128_stack(0, ls);
+                self.load_xmm128_stack(1, ls + 16);
+                self.load_xmm128_stack(2, rs);
+                self.load_xmm128_stack(3, rs + 16);
+                // libgcc 的 __multc3/__divtc3 用 `movaps` 写 sret 结果
+                // (要求 16B 对齐), 而 dcc 的 result_off 是 8 对齐
+                // (-frame_size + 8) —— 直接当 sret 会段错。在栈上开一个
+                // 16B 对齐的 32 字节暂存区: 函数体内 rsp 恒 16 对齐
+                // (序言 push r13 + sub 16 的倍数), rsp 自身即可用。
+                self.emit_insn(&Insn::sub_rsp_imm(32));
+                self.emit_insn(&Insn::mov_rm_reg(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    7,
+                    4,
+                )); // mov rdi, rsp
+                self.emit_call_extern(helper);
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::PS, 0, 0));
+                self.store_xmm128_stack(0, result_off);
+                self.emit_insn(&Insn::simd_mov_mem(false, SimdWidth::PS, 0, 16));
+                self.store_xmm128_stack(0, result_off + 16);
+                self.emit_insn(&Insn::add_rsp_imm(32));
+            },
+            _ => return,
+        }
+        self.emit_lea_r13(0, result_off); // rax = 结果区地址
+    }
+
     pub(crate) fn gen_complex_imag_into_xmm0(&mut self, r: &Expr, inner: &Type) {
         let r_inner = match r.ty() {
             Type::Complex(ref c) | Type::Imaginary(ref c) => Some(c.base.clone()),
@@ -1089,7 +1160,10 @@ impl Codegen {
         // 虚数字面量 (4.0i / 3j): 实部+虚部都来自字面量, 通用路径
         // (gen_expr 后只存实部并清零虚部) 无法表达, 直接分存两分量
         if let Expr::ComplexLit { real, imag, .. } = init {
-            if matches!(inner, Type::Float | Type::Double | Type::LongDouble) {
+            if matches!(
+                inner,
+                Type::Float | Type::Double | Type::LongDouble | Type::Float128
+            ) {
                 self.gen_float_imm_load(*real, inner);
                 self.gen_float_store_at(off, inner);
                 self.gen_float_imm_load(*imag, inner);
@@ -1131,6 +1205,17 @@ impl Codegen {
             self.emit_x87_fstp_at(13, (off + inner_sz) as i32, &Type::LongDouble);
             return;
         }
+        // `_Complex _Float128` 初始化: 与 LD 同构 —— 先物化成帧内两对
+        // binary128 (覆盖 binop/Call rvalue/lvalue/标量/虚数源),
+        // 再逐分量 movups 到目标 real@off、imag@off+inner_sz。
+        if matches!(inner, Type::Float128) {
+            let src = self.gen_complex_f128_materialize(init);
+            self.load_xmm128_stack(0, src);
+            self.store_xmm128_stack(0, off);
+            self.load_xmm128_stack(0, src + 16);
+            self.store_xmm128_stack(0, off + inner_sz);
+            return;
+        }
         self.gen_expr(init, Self::EVAL_BASE);
         let init_is_complex = matches!(init.ty(), Type::Complex(_));
         // 源内型宽度: init 可能窄于目标 (_Complex int 字面量表达式 →
@@ -1147,7 +1232,10 @@ impl Codegen {
         // 旧实现信任 gen_expr 后实部在 xmm0 — 对 binop/字面量成立
         // (尾部重载), 对 sret Call 返回 (Memory 类, xmm0 未定义)
         // 不成立: rr = cl2(x) 实部被垃圾污染 (B 打印 0.0)。
-        if matches!(inner, Type::Float | Type::Double | Type::LongDouble) {
+        if matches!(
+            inner,
+            Type::Float | Type::Double | Type::LongDouble | Type::Float128
+        ) {
             let result_off = self.complex_result_off();
             if init_is_complex {
                 // 读取宽度按源内型: 产出端 (binop 等) 按运算 inner 写
@@ -1252,7 +1340,10 @@ impl Codegen {
         // 标量初始化保持清零
         let imag_base = off + inner_sz;
         let imag_bytes = inner_sz as usize;
-        if matches!(inner, Type::Float | Type::Double | Type::LongDouble) {
+        if matches!(
+            inner,
+            Type::Float | Type::Double | Type::LongDouble | Type::Float128
+        ) {
             if init_is_complex {
                 self.gen_complex_imag_into_xmm0(init, inner);
             } else {
@@ -2135,30 +2226,92 @@ impl Codegen {
                 },
                 &[],
             )); // mov [rsp+0], rdi
+            // 虚部在 rax (add rax, r8 之后), 旧写法这里也写 rdi ——
+            // `_Complex long` 乘法虚部恒等于实部
+            // (cc5: lm = 2999999992,2999999992 应为 ...,4000000006)。
             self.emit_insn(&Insn::mov_rm_mem(
                 false,
                 crate::codegen::shared::asm_operand::Width::B64,
-                7,
+                0,
                 4,
                 inner_sz as i32,
             ));
         } else {
             use crate::codegen::shared::asm_operand::Width;
-            let (from_w, sign) = match inner_sz {
-                2 => (Width::B16, Self::is_signed_int(inner_ty)),
-                _ => (Width::B8, Self::is_signed_int(inner_ty)),
-            };
-            self.emit_insn(&Insn::mov_ext_mem(sign, from_w, Width::B32, 0, 4, 0));
-            self.emit_insn(&Insn::mov_ext_mem(sign, from_w, Width::B32, 1, 4, total_sz as i32));
-            self.emit_insn(&Insn::mov_ext_mem(sign, from_w, Width::B32, 2, 4, inner_sz as i32));
-            self.emit_insn(&Insn::mov_ext_mem(
-                sign,
-                from_w,
-                Width::B32,
-                6,
-                4,
-                (total_sz + inner_sz) as i32,
-            ));
+            // 分量按**实际内型宽度**载入 32 位寄存器再扩展: 槽偏移是
+            // inner_sz, 读宽度必须一致。旧实现只区分 2 → B16, 其余
+            // (含整型提升后的 inner_sz=4) 一律 B8 —— `_Complex int`
+            // (以及 char/short 提升来的) 乘法只读低 1 字节, 虚部
+            // 算出垃圾 (cc4: v=6,6 应为 6,0)。
+            let sign = Self::is_signed_int(inner_ty);
+            match inner_sz {
+                4 => {
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 0, 4, 0));
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 1, 4, total_sz as i32));
+                    self.emit_insn(&Insn::mov_rm_mem(true, Width::B32, 2, 4, inner_sz as i32));
+                    self.emit_insn(&Insn::mov_rm_mem(
+                        true,
+                        Width::B32,
+                        6,
+                        4,
+                        (total_sz + inner_sz) as i32,
+                    ));
+                },
+                2 => {
+                    self.emit_insn(&Insn::mov_ext_mem(sign, Width::B16, Width::B32, 0, 4, 0));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B16,
+                        Width::B32,
+                        1,
+                        4,
+                        total_sz as i32,
+                    ));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B16,
+                        Width::B32,
+                        2,
+                        4,
+                        inner_sz as i32,
+                    ));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B16,
+                        Width::B32,
+                        6,
+                        4,
+                        (total_sz + inner_sz) as i32,
+                    ));
+                },
+                _ => {
+                    self.emit_insn(&Insn::mov_ext_mem(sign, Width::B8, Width::B32, 0, 4, 0));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B8,
+                        Width::B32,
+                        1,
+                        4,
+                        total_sz as i32,
+                    ));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B8,
+                        Width::B32,
+                        2,
+                        4,
+                        inner_sz as i32,
+                    ));
+                    self.emit_insn(&Insn::mov_ext_mem(
+                        sign,
+                        Width::B8,
+                        Width::B32,
+                        6,
+                        4,
+                        (total_sz + inner_sz) as i32,
+                    ));
+                },
+            }
             self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                     rip_relative: false,
@@ -2241,57 +2394,12 @@ impl Codegen {
                 0,
                 8,
             )); // add eax, r8d (imag)
-                // 存回 (截断到分量宽度)
-            match inner_sz {
-                4 => {
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        7,
-                        4,
-                        0,
-                    )); // mov [rsp+0], edi
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B32,
-                        7,
-                        4,
-                        inner_sz as i32,
-                    ));
-                },
-                2 => {
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B16,
-                        7,
-                        4,
-                        0,
-                    ));
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B16,
-                        7,
-                        4,
-                        inner_sz as i32,
-                    ));
-                },
-                _ => {
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B8,
-                        7,
-                        4,
-                        0,
-                    ));
-                    self.emit_insn(&Insn::mov_rm_mem(
-                        false,
-                        crate::codegen::shared::asm_operand::Width::B8,
-                        7,
-                        4,
-                        inner_sz as i32,
-                    ));
-                },
-            }
+                // 存回 (截断到分量宽度): real 在 edi, imag 在 eax。
+            // 旧实现三个宽度分支的第二个 store 都写 edi —— 虚部
+            // 恒等于实部 (cc4: `_Complex char * 3` 输出 6,6 而非 6,0)。
+            let w = Self::int_complex_component_width(inner_sz);
+            self.emit_insn(&Insn::mov_rm_mem(false, w, 7, 4, 0));
+            self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 4, inner_sz as i32));
         }
     }
     pub(crate) fn gen_complex_lvalue_rvalue(&mut self, e: &Expr) -> bool {
@@ -2402,7 +2510,10 @@ impl Codegen {
         if let Type::Imaginary(ref inner) = e.ty() {
             if is_real {
                 // __real__ imaginary → 0
-                if matches!(&inner.base, Type::Float | Type::Double | Type::LongDouble) {
+                if matches!(
+                    &inner.base,
+                    Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                ) {
                     if matches!(&inner.base, Type::Float) {
                         self.emit_insn(&Insn::simd_arith_reg(
                             SimdArithOp::Xorps,
@@ -2435,7 +2546,10 @@ impl Codegen {
             // 标量: __real__ = 自身, __imag__ = 0
             if is_real {
                 self.gen_expr(e, dst);
-            } else if matches!(ty, Type::Float | Type::Double | Type::LongDouble) {
+            } else if matches!(
+                ty,
+                Type::Float | Type::Double | Type::LongDouble | Type::Float128
+            ) {
                 self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 0));
             // xorps xmm0, xmm0
             } else {
@@ -2444,7 +2558,10 @@ impl Codegen {
             return;
         }
         let inner_sz = inner.size() as i64;
-        let is_float = matches!(inner, Type::Float | Type::Double | Type::LongDouble);
+        let is_float = matches!(
+            inner,
+            Type::Float | Type::Double | Type::LongDouble | Type::Float128
+        );
         // 分量在变量/字段内存中的偏移: 统一连续布局, 虚部槽 = off+inner_sz
         // (旧 LongDouble 向后 -8-inner_sz 与整体拷贝窗口 [off, off+size) 错位)
         let part_off = if is_real { 0 } else { inner_sz };
@@ -2456,6 +2573,15 @@ impl Codegen {
                 // 或 16 的 16 字节槽偏移）；发 movsd 只读 8 字节当
                 // f64 位型，st0/xmm 读侧取回即 -nan。
                 self.emit_x87_fld_at(0, part_off as i32, &inner);
+            } else if matches!(inner, Type::Float128) {
+                // binary128 分量：与结果区/变量存储同布局，16 字节整块读。
+                self.emit_insn(&Insn::simd_mov_mem_base(
+                    false,
+                    SimdWidth::PS,
+                    0,
+                    0,
+                    part_off as i32,
+                ));
             } else if is_float {
                 let pfx = if matches!(inner, Type::Float) { 0xF3u8 } else { 0xF2u8 };
                 let ld_w = if pfx == 0xF3u8 { SimdWidth::SS } else { SimdWidth::SD };
@@ -2550,6 +2676,9 @@ impl Codegen {
                 // fld tbyte 把该分量留在 st(0)（x87 标量通道）。
                 let read_off = if is_real { result_off } else { result_off + inner_sz };
                 self.emit_x87_fld_at(13, read_off as i32, &inner);
+            } else if matches!(inner, Type::Float128) {
+                let read_off = if is_real { result_off } else { result_off + inner_sz };
+                self.load_xmm128_stack(0, read_off);
             } else {
                 let pfx = if matches!(inner, Type::Float) { 0xF3u8 } else { 0xF2u8 };
                 let read_off = if is_real { result_off } else { result_off + inner_sz };
@@ -2571,7 +2700,9 @@ impl Codegen {
         // 浮点分量在 xmm0, 整数分量在 rax; LongDouble 分量在 st(0) 且其
         // f80↔f64 折算需要 x87 侧独立支持, 两侧任一为 LongDouble 时不折算
         // (`creall` 的返回类型就是 long double, 本就无需折算)。
-        if !matches!(inner, Type::LongDouble) && !matches!(ty, Type::LongDouble) {
+        if !matches!(inner, Type::LongDouble | Type::Float128)
+            && !matches!(ty, Type::LongDouble | Type::Float128)
+        {
             let src_float = matches!(inner, Type::Float | Type::Double);
             let dst_float = matches!(ty, Type::Float | Type::Double);
             match (src_float, dst_float) {
@@ -3186,6 +3317,31 @@ impl Codegen {
             self.store_stack(0, off);
         }
     }
+    /// 整数内型 complex 的分量内存宽度。
+    ///
+    /// 整数 complex binop 的 rsp 工作区里分量槽**只隔 inner_sz 字节**
+    /// ([0]=l.real, [inner]=l.imag, [total]=r.real, [total+inner]=r.imag),
+    /// 任何宽于 inner 的 store 都会踩掉相邻分量；工作区末尾的溢出还会
+    /// 越过 `sub rsp` 给自己的空间，覆盖调用方 `push` 保存的目标地址
+    /// (compat/struct-by-value-11..13 的 `p->b = y + 1`，`_Complex short`
+    /// 的 8B store 把压栈的 &p->b 写成 0/半截，收尾 `pop rcx` 拿它当
+    /// 写目标 → `rep movsb` 落 NULL，SIGSEGV)。分量搬运一律走本函数。
+    fn int_complex_component_width(inner_sz: i64) -> crate::codegen::shared::asm_operand::Width {
+        use crate::codegen::shared::asm_operand::Width;
+        match inner_sz {
+            1 => Width::B8,
+            2 => Width::B16,
+            4 => Width::B32,
+            _ => Width::B64,
+        }
+    }
+
+    /// 按整数分量宽度把 `reg` 存进 [rsp+off] 槽 (off 必须是分量槽起点)。
+    fn store_rsp_component(&mut self, reg: u8, off: i64, inner_sz: i64) {
+        let w = Self::int_complex_component_width(inner_sz);
+        self.emit_insn(&Insn::mov_rm_mem(false, w, reg, 4, off as i32));
+    }
+
     fn spill_complex_operand(
         &mut self,
         e: &Expr,
@@ -3243,11 +3399,24 @@ impl Codegen {
                     // 实部被污染)。
                     if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(0, &name.name);
+                        self.emit_load_mem_typed(v_isz as usize, &v_inner);
                     } else {
-                        let off = self.var_offset(&name.name);
-                        self.emit_lea_r13(0, off);
+                        // 经「家」的**单一读入口**取值：变量可能被 P12 分配器放到
+                        // 寄存器里（`home`），那个 `r13+off` 栈槽从声明起就没人写过——
+                        // 直接 lea 会读到栈上残留。实测 torture `pr104604`：
+                        //     unsigned char v = g;  return v + _Complex unsigned t;
+                        // `v` 被分到 `%ebx`，复数的整数提升分支却从 r13 槽读，
+                        // 读到前一场的 10，于是 `foo(7)` 返回 10（gcc 是 0）。
+                        match self.home_for(&name.name) {
+                            crate::location::Location::Stack(_) => {
+                                let off = self.var_offset(&name.name);
+                                self.emit_lea_r13(0, off);
+                                self.emit_load_mem_typed(v_isz as usize, &v_inner);
+                            },
+                            // `Reg` / `Spill`：按声明类型宽度经家读取（含零/符号扩展）。
+                            _ => self.mov_from_stack(0, &name.name),
+                        }
                     }
-                    self.emit_load_mem_typed(v_isz as usize, &v_inner);
                     if is_float_inner {
                         let width = if is_float { SimdWidth::SS } else { SimdWidth::SD };
                         self.emit_insn(&Insn::cvt2sd_reg(true, width, 0, 0));
@@ -3265,9 +3434,12 @@ impl Codegen {
                             (rsp_slot + inner_sz) as i32,
                         ));
                     } else {
-                        self.store_rsp_qword(0, rsp_slot as usize);
+                        // 按运算 inner 宽度存分量：窄于 8B 的 store 不能写成
+                        // qword，否则踩掉 imag 槽并溢出工作区（见
+                        // `int_complex_component_width`）。
+                        self.store_rsp_component(0, rsp_slot, inner_sz);
                         self.mov_imm(0, 0);
-                        self.store_rsp_qword(0, (rsp_slot + inner_sz) as usize);
+                        self.store_rsp_component(0, rsp_slot + inner_sz, inner_sz);
                     }
                 } else if !v_is_float && is_float_inner {
                     // 整数 inner 复数变量参与浮点运算 (C99 常用算术转换,
@@ -3313,17 +3485,17 @@ impl Codegen {
                     if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(0, &name.name);
                         self.emit_load_mem_typed(v_isz as usize, &v_inner);
-                        self.store_rsp_qword(0, rsp_slot as usize);
+                        self.store_rsp_component(0, rsp_slot, inner_sz);
                         self.emit_global_addr(0, &name.name);
                     } else {
                         let off = self.var_offset(&name.name);
                         self.emit_lea_r13(0, off);
                         self.emit_load_mem_typed(v_isz as usize, &v_inner);
-                        self.store_rsp_qword(0, rsp_slot as usize);
+                        self.store_rsp_component(0, rsp_slot, inner_sz);
                         self.emit_lea_r13(0, off);
                     }
                     self.emit_load_mem_typed_disp(v_isz as usize, &v_inner, v_isz);
-                    self.store_rsp_qword(0, (rsp_slot + inner_sz) as usize);
+                    self.store_rsp_component(0, rsp_slot + inner_sz, inner_sz);
                 } else if self.is_global_not_local(&name.name) {
                     // 全局 complex 变量: 通过 RIP-relative 寻址加载
                     self.emit_global_addr(0, &name.name); // rax = &global
@@ -3475,7 +3647,7 @@ impl Codegen {
                         for part in 0..2 {
                             self.emit_lea_r13(0, result_off);
                             self.emit_load_mem_typed_disp(e_isz as usize, &e_inner, part * e_isz);
-                            self.store_rsp_qword(0, (rsp_slot + part * inner_sz) as usize);
+                            self.store_rsp_component(0, rsp_slot + part * inner_sz, inner_sz);
                         }
                     }
                 } else if is_float_inner {
@@ -3534,9 +3706,9 @@ impl Codegen {
                             _ => {},
                         }
                     }
-                    self.store_rsp_qword(0, rsp_slot as usize);
+                    self.store_rsp_component(0, rsp_slot, inner_sz);
                     self.mov_imm(0, 0);
-                    self.store_rsp_qword(0, (rsp_slot + inner_sz) as usize);
+                    self.store_rsp_component(0, rsp_slot + inner_sz, inner_sz);
                 }
             },
         }
@@ -3600,11 +3772,27 @@ impl Codegen {
         // movss/movsd [rcx+disp8], xmm0
     }
     fn store_complex_pair_from_rsp(&mut self, result_off: i64, inner_sz: i64, is_float: bool) {
-        let pfx = if is_float { 0xF3u8 } else { 0xF2u8 };
-        let w = if is_float { SimdWidth::SS } else { SimdWidth::SD };
-        self.emit_insn(&Insn::simd_mov_mem(false, w, 0, 0));
-        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off);
-        self.emit_insn(&Insn::simd_mov_mem(false, w, 0, inner_sz as i32));
-        self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off + inner_sz);
+        if is_float || inner_sz == 8 {
+            let pfx = if is_float { 0xF3u8 } else { 0xF2u8 };
+            let w = if is_float { SimdWidth::SS } else { SimdWidth::SD };
+            self.emit_insn(&Insn::simd_mov_mem(false, w, 0, 0));
+            self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off);
+            self.emit_insn(&Insn::simd_mov_mem(false, w, 0, inner_sz as i32));
+            self.emit_xmm0_r13_disp(&[pfx, 0x41, 0x0F, 0x11], result_off + inner_sz);
+            return;
+        }
+        // 整数窄内型 (`_Complex short/int`): movsd 会读进工作区外的
+        // push 槽、写越 result_off+2*inner, 按分量宽度搬运。
+        let w = Self::int_complex_component_width(inner_sz);
+        self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, 0));
+        self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 13, result_off as i32));
+        self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, inner_sz as i32));
+        self.emit_insn(&Insn::mov_rm_mem(
+            false,
+            w,
+            0,
+            13,
+            (result_off + inner_sz) as i32,
+        ));
     }
 }

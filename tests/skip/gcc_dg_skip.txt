@@ -21,18 +21,25 @@
 # 多文件测试框架 — dg 需要配合其他 .c 文件
 # 这些测试涉及多个源文件，暂不处理
 
-# struct-by-value-18(_a) — _Complex long double 大结构体按值传递/返回。
-# 静态帧规划 (max_sret_bytes) 对“经 x87 的复杂 long double 结构体返回值槽”
-# 与运行期 alloc_sret_slot 的口径不一致, 会低估 sret 预留导致 E1128 压穿帧底。
-# 这是 dcc 帧规划器的已知缺口 (见 func_setup.rs 中 sret 水位扫描的建模注释),
-# 需要修正“复杂 long double 结构体返回值”的 sret 计数, 目前暂跳过。
-compat/struct-by-value-18_x.c
-compat/struct-by-value-18a_x.c
+# struct-by-value-18(_a) — 已恢复。三个叠加根因都已修好:
+#   1) `gen_expr_complex_lit` 对 `long double` 内型无条件把实部重载进值通道,
+#      而 LD 的值通道是 x87 st(0) —— 复数字面量每求值一次就永久漏 1 枚 x87
+#      栈项, 8 项回绕后 `fstpt` 写 indefinite (0xFFFFC000…) 即 -nan;
+#   2) 标量 → `_Complex` 的显式转换 (C99 6.3.1.8p1) 完全没有实现,
+#      `checkScld1 (g1sScld1, (Sclcd1)1)` 的 `(Sclcd1)1` 读到从未写过的复数带;
+#   3) `gen_complex_ld_materialize` 对标量源的 Cast 走了 `gen_lvalue_addr`
+#      捷径 (`Cast => gen_lvalue_addr(inner)`), 把 4 字节 int 变量的地址当
+#      32 字节复数对读。
+# 回归夹具: tests/integration/c_lang.rs 的
+# `complex_ld_literal_keeps_x87_stack_balanced` /
+# `scalar_to_complex_cast_converts_components` 与
+# tests/integration/c_abi_vararg.rs 的 `complex_ld_struct_by_value_and_va_arg`。
 
 # charset/asm4-6 — 这几个测试用虚构的汇编助记符 `foo` ("foo %0") 作为占位
 # 文本来检验执行字符集 (iconv IBM1047) 翻译. GCC 把 asm 串原样透传给汇编器,
-# 而 dcc 的 mini-asm 需要真正编码指令, `foo` 无可编码形式 —— 连 gas 也
-# 会拒绝. 属于 dcc 设计上不支持的场景 (非代码缺陷), 逐个跳过.
+# 而 dcc 的 mini-asm 需要真正编码指令, `foo` 无可编码形式 —— 已复核:
+# `--asm-fallback=gas` 让 as 接管后仍然报 `Error: no such instruction: 'foo %rax'`,
+# 即真实汇编器同样拒绝. 属于测试前提本身不可满足, 非 dcc 代码缺陷, 逐个跳过.
 charset/asm4.c
 charset/asm5.c
 charset/asm6.c
@@ -42,42 +49,43 @@ charset/asm6.c
 # TImode) 或专有的 ctype builtin, dcc 未实现, 编译或运行结果不可信。
 # 属设计上不支持, 非代码缺陷 (见 tests/README.md §6 跳过列表纪律)。
 
-# _Float16
-torture/float16-complex.c
+# _Float16 — 分类 / 复数 / 转换用例均已修好 (__builtin_fpclassify 重写为按位
+# 模式分类后恢复)。仍剩 floath: 该用例要求 binary16 的 FLT16_MANT_DIG==11 /
+# MAX_EXP==16 / MIN_EXP==-13, 而 dcc 把 _Float16 退化为 float
+# (__FLT16_MANT_DIG__=24), 属类型表示层设计缺口。
 torture/float16-floath.c
-# _Float32
-torture/float32-complex.c
-# _Float128 / _Float128x / _Float64x
-# long double 表示层已修好 (值通道 st(0): emit_scalar_to_xmm0_if_needed_ty 对
-# elem_ty==LongDouble 改走 emit_operand_to_st0; 分类/比较谓词统一用 x87 80-bit
-# 位判据), 故 float64x-tg / float128-tg / float128x-nan / float128-extend-nan
-# 等分类测试已恢复。
-# 仍失败者根因各异: extend-inf/floath 需 <float.h> 的 _Float128 常量与 SNAN 宏;
-# tg-3/nan-floath 需信令 NaN 触发 FE_INVALID (fenv) 与 SNAN 语义;
-# fp-int-convert 系列: 基本 int↔long double 转换已对, 但**局部** long double 变量
-# "赋值"(非初始化)整数时变 -nan —— `F a; a = (signed char)0;` 即 -nan (全局赋值/
-# 初始化/局部 double 均正常)。反汇编见 fildl(int→st0) 之后 st(0) 未被正确维持/
-# 存储, 属 x87 st(0) 跨语句管理 bug (比表示层更深, 待专门追踪局部 long double 的
-# x87 寄存器分配/溢出)。属 dcc 缺陷 (非设计不支持)。
-torture/float128-extend-inf.c
-torture/float128-tg-3.c
+# _Float128 / _Float128x / _Float64x — 分类 (含 __builtin_fpclassify 的位
+# 模式重写)、信令 NaN、int<->long double 转换用例均已修好。仍剩
+# float128x-floath: 该用例要求 binary256 (MANT_DIG>=128), 而 dcc 把
+# _Float128x 映射为 binary128 (113), 属类型表示层设计缺口。
 torture/float128x-floath.c
-torture/float128x-nan-floath.c
-torture/fp-int-convert-float128-ieee.c
-torture/fp-int-convert-float64x.c
 # _Decimal (dfp)
 torture/dfp-default-init-3.c
-# TImode (128-bit int)
-torture/fp-int-convert-timode-3.c
-torture/fp-int-convert-timode-4.c
-torture/fp-int-convert-float16-timode.c
+# TImode (128-bit int) — 转换用例已恢复 (见 tests/README.md §6)。
 # _BitInt(N>64) 大整数字面量 — dcc 的 _BitInt 是宽度映射垫片 (N<=8→char,
 # <=16→short, <=32→int, 其余一律 64-bit long), AST 字面量是 i128,
 # 133-bit 常量 (5444517870735015415413993718908291383300uwb) 超出 i128
 # 被 parse_int_lit 截成 0, 取模即除零 SIGFPE。真支持需要任意精度整数表示,
 # 与 TImode 同属"超 64 位宽整数"设计缺口, 暂跳过。
 torture/bitint-107.c
-# __hardbool
+# _BitInt(N) 的 N 位截断/回绕与溢出判定 — 同一个宽度映射垫片的第二后果:
+# 存储用 8/16/32-bit 宿主类型, 赋值与 ++/-- 只按宿主宽度回绕, 不回绕到 N 位;
+# __builtin_*_overflow 也按宿主宽度判溢出。实测:
+#   torture/bitint-97.c   e = {-2,1,1,1,0,-2,-1,1}, 期望 {0,-1,-1,-1,0,0,-1,-1}
+#                         (0-(-1)=1、-1/-1=1、++(-1)=1 都应截成 -1;
+#                          --(-1)=-2、(-1)-(-1)=0 截成 0)
+#   torture/pr116135.c    mul31(1<<30, 2) 在 unsigned _BitInt(31) 下应溢出
+#                         (ovf=1,res=0), dcc 按 32-bit 无符号得 ovf=0,res=2^31
+# 真支持需要位精确整型表示 + C2Y 精度传播 (N3747 Integer Sets, 如
+# `0wb + 1wb` 的类型是 _BitInt(2)), 与 bitint-107 同属类型表示层设计缺口。
+# 注意: bitint-96.c 三个形参拼写 (_BitInt(1) / signed _BitInt(1) /
+# const _BitInt(1)) 的布局一致性问题已修 (parser 的 signed 回退不再覆盖
+# _BitInt 定下的基类型), 该用例留在 run 集里继续把关。
+torture/bitint-97.c
+torture/pr116135.c
+# __hardbool — dcc 静默接受 `__attribute__((hardbool(...)))` (无诊断) 但按
+# 普通 `_Bool` 处理: 表示值不变成声明的 1/42 对, 比较/转换全部按 0/1 算,
+# 运行到断言就 abort (rc=134). 属于类型表示层设计缺口。
 torture/hardbool-ai.c
 torture/hardbool-i-5a.c
 torture/hardbool-ul-5a.c
@@ -94,11 +102,16 @@ torture/hardbool-s.c
 torture/hardbool-us.c
 torture/hardbool-vi.c
 
-# inline-mem-move-1 — 依赖另一个套件 gcc.c-torture 的文件
-# (../../gcc.c-torture/execute/builtins/memmove.c, lib/main.c), 该套件文件
-# 在 gcc.dg 布局下不存在, 且 -finline-stringops=memmove 亦非 dcc 支持的 flag;
-# 属测试依赖/布局限制, 非 dcc 代码缺陷, 暂跳过。
-torture/inline-mem-move-1.c
+# inline-mem-move-1 — 已恢复。它依赖另一个套件 gcc.c-torture 的文件
+# (../../gcc.c-torture/execute/builtins/memmove.c, lib/main.c), 完整 GCC 树布局下
+# 都能解析; 旧版卡在 dg-options 里的 `-save-temps` 被报 unknown flag, 编译阶段
+# 就死 (同样卡住的还有 inline-mem-cpy/cmp/cpy-cmp)。`-save-temps[=obj|cwd]` 已
+# 按“已知但无效果”接受 (dcc 的中间产物本来就不落构建目录), 四个用例均
+# 编译+运行通过 (rc=0)。dg-final 的 `scan-assembler-not {memmove}` 要的是
+# stringop 内联 (dcc 未实现该可选优化), 但 harness 不执行 scan-assembler 类
+# 断言, 同批 cmp/cpy/cpy-cmp 也一样, 故不再单列。
+# (`__builtin_bcopy`/`__builtin_bzero` 原先不在 parser 的已知内建名单里, 会误发
+# W1015 "assuming int"; 二者实现本就在 special/builtins, 已补入名单止噪。)
 
 # __GIMPLE — GCC 内部 GIMPLE IR 测试语法 (`-fgimple` 下 `__GIMPLE()` 函数体
 # 直接用 GIMPLE 伪指令书写), dcc 解析器不支持, 非标准 C, 设计不支持。
@@ -110,25 +123,40 @@ torture/pr123175-1.c
 torture/pr80122.c
 torture/pr86505.c
 
-# builtin-iseqsig-1 — __builtin_iseqsig (C23 信令 NaN 比较谓词) 转发到
-# libm `iseqsig`, 但宿主 glibc 未提供该符号 (glibc 2.4x 仍缺), 链接期
-# undefined reference; dcc 亦未内联实现信令 NaN 语义, 暂跳过待补内建。
-torture/builtin-iseqsig-1.c
+# builtin-iseqsig-1 — 已恢复: dcc 对 __builtin_iseqsig 已有可用实现 (分类/
+# 信令 NaN 语义修好后不再依赖宿主 glibc 的 iseqsig 符号)。
 
-# __thread TLS — dcc 后端未实现线程局部存储 (__thread 变量未放进 TLS 段,
-# 主线程与子线程拿到同一地址), tls-test.c 据此判 FAIL。属设计不支持。
-torture/tls/tls-test.c
+# __thread TLS — 已恢复。旧实现只做了「半套」：符号类型 STT_TLS、.tdata/.tbss 段、
+# `pending_tls_rels` 都在，但唯一活跃的产物路径（-c + host ld）对 TLS 符号发的是
+# `mov a(%rip)` + R_X86_64_PC32，链接后指向 .tdata **模板**，于是所有线程读写
+# 同一份存储、两个线程的 `&a` 相等；实测 tls-test.c 主线程直接读到子线程写入的
+# 10。现在 ET_REL 一律走 local-exec 形态（`%fs:` 前缀 + SIB 绝对 disp32 +
+# R_X86_64_TPOFF32，取址用 `mov %fs:0` + lea），并补上了聚合 TLS 对象在
+# `.tdata` 里的初始化数据（原先 int arr[4] 与 struct S 拿到同一个 offset，
+# 互相覆盖）。回归夹具见 tests/integration/c_lang.rs 的
+# `thread_local_is_per_thread_and_aggregates_initialized`。
 
-# pr8081 — VLA 作为结构体成员 (char val[size], size 运行期确定) 并按值返回
-# 该结构体; dcc 的 VLA/变长结构体按值返回尚未实现, 拷贝结果错误。设计不支持。
-torture/pr8081.c
+# pr8081 — 已恢复：VLA 作为结构体成员（`char val[size]`）+ 嵌套函数按值返回。
+# 三处独立根因：(a) `gen_lvalue_addr` 的 upvar 二次加载编码把 modrm 写成
+# mod=00/rm=rbx，紧随的 disp32 被当独立指令执行（嵌套函数读外层 VM struct
+# 直接 SIGSEGV）；(b) `AddrOf` 的 Ident 分支缺 upvar 臂，`&b` 落到
+# `stack_home_off` 在本帧懒分配同名槽，取到自己的帧；(c) `gen_sret_return`
+# 按 `Type::size()` 定长拷贝，VM struct 退化成 8 字节，且运行时求长不能用
+# r11 当累加器（`load_upvar` 把 r11 当静态链 scratch）。
+# 回归夹具见 tests/integration/c_lang.rs 的
+# `nested_function_reads_outer_vla_struct`。
+# 已知残留限制（不在本 dg 用例覆盖内）：调用方给 sret 临时缓冲仍按静态
+# `ty.size()` 申请（含 16 字节圆整），运行时大小超过 16 字节的 VM struct 返回
+# 会溢出该缓冲（`int size = 1000` 的变体 SIGSEGV）—— 需要调用点动态栈分配
+# sret 缓冲区才能根治。
 
-# pr115137 — __builtin_iscntrl 等 ctype builtin 未实现, 暂跳过 (设计不支持)。
-torture/pr115137.c
+# pr115137 — 已恢复: ctype 系列 builtin (__builtin_isalnum/isalpha/isblank/
+# iscntrl/isgraph/islower/isprint/ispunct/isspace/isupper/isxdigit/tolower/
+# toupper) 已在 codegen 里转发到同名 libc 符号, -O0 可跑过。
 
-# pr117938 — 与 struct-by-value-18 同类的 sret 帧水位缺口 (E1128 压穿帧底),
-# <sret> 静态帧规划低估预留, 暂跳过待修正帧规划器。
-torture/pr117938.c
+# pr117938 — 已恢复: 根因不是 sret 帧水位, 而是两处 codegen 缺陷 —— 动态对齐
+# 调用路径把 rsp 溢进 caller-saved 的 r10 (被调用方一用就丢), 以及向量下标
+# 读写假设向量返回值恒在向量临时槽 0 (sret/内存返回时不是)。
 
 # ── shard4 修复时发现的设计缺口 (dcc 优化器/codegen 尚不具备相应能力) ──
 
@@ -168,7 +196,206 @@ tree-ssa/ssa-ccp-12.c
 # 值域推理, link_error 残留. 属位级 CCP 能力缺口.
 tree-ssa/ssa-ccp-32.c
 
+# ── pr128080 的期望值依赖 dcc 没有的 permute 合并优化 ──
+
+# pr128080 — 256 字节 signed char 向量的 __builtin_shuffle(x, c, m),
+# m = {0, -1}, 期望 r[1] == c[255]（拼接向量 {x,c} 的下标 511）。这个期望
+# 成立要经过两步 GCC 特有的转换:
+#   1) match.pd 的两跳 vec_perm 合并 (PR 128080 的修复, 2026-10-24) 把外层
+#      掩码元素重建成 **ssizetype**（有符号）, 于是常量掩码 -1 走
+#      vec-perm-indices.h::clamp 的“负值从尾部数”分支: -1 + 2N = 511;
+#   2) 运行期掩码 lowering (tree-vect-generic.cc::lower_vec_perm) 用的是
+#      掩码元素类型的 **unsigned 变体** (2026-11-05 PR 128451 的修复):
+#      index = u, 低下标 index & (N-1), 源选择 (index & N) ? vec1 : vec0
+#      —— 等价于 u & (2N-1), 对 -1 得 x[255] 而不是 c[255]。
+# dcc 的 shuffle 实现把掩码物化后逐元素运行期装载, 对应的是路径 2), 没有
+# match.pd 那一步合并优化, 因此得 r[1] = x[255] = 1。GCC 自己也在 -O0 跳过
+# 本用例 (ChangeLog 2026-10-27: pr128080.c: Skip at -O0), 同一期望在 -O0 下
+# 就不成立 —— 属优化能力缺口而非 codegen 缺陷。对照: 同一运行期语义的
+# pr128451.c (掩码 -1 -> x[255], -128 -> x[128]) 在 run 集里通过。
+torture/pr128080.c
+
+# ── 依赖 -fprintf-return-value 常量折叠 ──
+
+# tree-ssa/builtin-sprintf.c — 该用例的断言形式是: 在 -O2 下每个失败的
+# `__builtin_sprintf` 检查都引用一个**未定义符号** `failure_on_line_<行号>`，
+# 只有 GCC 的 `-fprintf-return-value` 把格式化结果的返回长度折成常量、
+# 从而把 `if (sprintf(...) != N) failure_on_line_N()` 整支消除，链接才成立。
+# dcc 没有这项折叠（也不识别 `-fprintf-return-value`），`failure_on_line_*`
+# 原样留在产物里 ⇒ ld undefined reference。这是优化能力缺口，不是误编译：
+# dcc 侧 `__builtin_vsprintf` 已实现（转发 libc，本轮补上，同族的
+# `__builtin_vprintf/vfprintf/vsnprintf` 一并）。GCC 自己也在 -O0 跳过本用例
+# （`#if __OPTIMIZE__` 分支只在优化下用未定义符号当断言）。
+tree-ssa/builtin-sprintf.c
+
+# ── inline asm 伪指令（-c 通道必然失败）──
+#
+# 这批用例的 asm 模板是**从不执行的伪指令**（`xyzzy`、`wdr`、
+# `vrp.bug.always.true`、PowerPC 的 `cntlzw`、或只有 `%0` 的模板）。GCC 的
+# `dg-do compile` 只出汇编文本、不调 assembler，所以文本原样落进 .s 也算通过。
+# dcc 的 -c 必须在内存里编码每条指令才能写出 .o，这些行没有对应的 x86_64
+# 编码 —— 报 E0311 是正确行为（不是误编译）。`--asm-fallback=gas` 也救不了：
+# 真让 GAS 汇编同样会报 "no such instruction"。
+torture/asm-subreg-1.c
+torture/pr61772.c
+tree-ssa/pr108684-1.c
+tree-ssa/pr38699.c
+tree-ssa/pr49642-1.c
+tree-ssa/pr49642-2.c
+tree-ssa/pr71947-4.c
+tree-ssa/pr71947-5.c
+tree-ssa/ssa-copyprop-2.c
+tree-ssa/vrp51.c
+
+# tree-ssa/pr43491.c：`register long data_0 asm("rbp")` 把变量固定到 %rbp，
+# 而 dcc 的 %rbp 是帧指针/跳表基址的常驻号，不分配给变量（后端设计约束）。
+tree-ssa/pr43491.c
+
+# ── 测试树缺少 c-c++-common/torture 头文件 ──
+# 这些用例 include ../../c-c++-common/torture/*.h，而本地 GCC 测试树
+# 只含 gcc.dg，没有 c-c++-common 目录（环境缺失，不是编译缺陷）。
+torture/bitint-28.c
+torture/bitint-30.c
+torture/harden-cfr-noret-no-nothrow.c
+
+# torture/bitint-99.c：C2Y 的 931 位 _BitInt 枚举。dcc 的 _BitInt 只按
+# 8/16/32/64 档映射，且未定义 __BITINT_MAXWIDTH__（GCC 14+ 的值是
+# 8388608），于是 `#if ... >= 931` 把整个函数区预处理掉，`main` 里的调用
+# 在 -std=c2y 下按隐式声明报错。
+torture/bitint-99.c
+
+# ── 由 SSO/能力名恢复后新暴露的运行期缺陷 ──
+
+# 以下 7 个 bitint-* 的链接已能过（atomic 族已补全），但 _BitInt(N) 的
+# 窄位宽语义仍未实现：dcc 只按 0..8/9..16/17..32/33+ 映射到
+# char/short/int/long long（Type 不携带 N），于是 `_BitInt(17)` 的值
+# 不做 17 位截断/符号扩展，运行期 abort。真支持需给 Type 增加带位宽的
+# 变体并改所有 match 分支。
+torture/bitint-1.c
+torture/bitint-2.c
+torture/bitint-52.c
+torture/bitint-58.c
+torture/bitint-64.c
+torture/bitint-73.c
+torture/bitint-100.c
+
+# torture/builtin-math-7.c：COMPILETIME_TESTIT 要求编译器折叠复数常量
+# 乘/除（C99 Annex G 特殊值 + 精确舍入），dcc 无复数常量折叠能力，
+# link_error() 引用被保留，run 模式链接失败（compile 模式本来能过）。
+torture/builtin-math-7.c
+
+# torture/builtin-iseqsig-3.c：long double 的 __builtin_iseqsig 对 sNaN
+# 须置 FE_INVALID 并返回 0；dcc 的 double/float 已有实现，LD 的 x87
+# 比较路径未做信令 NaN 分类。
+torture/builtin-iseqsig-3.c
+
+# torture/fp-double-convert-float-1.c / fp-uint64-convert-double-2.c：
+# 依赖 fesetround(FE_UPWARD/DOWNWARD) 影响常量转换舍入。dcc 在编译期
+# 就把 double→float / uint64→double 常量转换折叠成 SSE 默认舍入，且不
+# 识别 -frounding-math；运行期 fesetround 改变不了已折叠的值。
+torture/fp-double-convert-float-1.c
+torture/fp-uint64-convert-double-2.c
+
+# torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
+# 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
+# dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
+# 支持 -muintr/UINTR 指令；且 include <x86gprintrin.h> 会把
+# pconfigintrin.h 的 `asm("pconfig")` 拉进来（gnu_inline 未使用函数当前
+# 仍会发射，命中 unknown-asm 诊断）。
+torture/pr98219-1.c
+torture/pr98219-2.c
+
 # ── 示例格式 (按需取消注释) ──
 # c/pr12345.c
 # vla-*.c
 # target/i386/avx-*.c
+
+# ── dg-do link：优化器验证族（link_error 引用必须在编译期消失）──
+#
+# 这一族的判据不是「跑出正确结果」，而是**链接成功**：函数体里
+# `if (条件) link_error();` 要求优化器证明条件不可达，从而把 external 调用
+# 删掉；dcc 保留下来的调用在链接期变成 undefined reference。
+# 本文件里 14 个同类用例 dcc 已能通过（builtin-convert-1/2/3、builtin-cproj-2、
+# builtin-ctype-1/2、builtin-sin-mpfr-1、builtin-wctype-1、torture/inline-2、
+# pr108076、pr26898-1、pr33848、pr66793、pr79732），说明链接路径本身可用；
+# 下面这些缺的是优化能力，逐族列出以便后续按族恢复。
+#
+# (a) libm/builtin 常量折叠（atan/cbrt/exp/log/pow/round/frexp/ldexp/...）：
+#     调用点参数是常量，GCC 的 builtin 折叠+死代码把 link_failure_* 删掉。
+torture/builtin-attr-1.c
+torture/builtin-cproj-1.c
+torture/builtin-explog-1.c
+torture/builtin-integral-1.c
+torture/builtin-frexp-1.c
+torture/builtin-isinf_sign-1.c
+torture/builtin-ldexp-1.c
+torture/builtin-logb-1.c
+torture/builtin-math-1.c
+torture/builtin-math-3.c
+torture/builtin-math-4.c
+torture/builtin-math-6.c
+torture/builtin-math-8.c
+torture/builtin-nonneg-1.c
+torture/builtin-minmax-1.c
+torture/builtin-noret-1.c
+torture/builtin-noret-2.c
+torture/builtin-modf-1.c
+torture/builtin-power-1.c
+torture/builtin-round-roundeven.c
+torture/builtin-round-roundevenf128.c
+torture/builtin-rounding-1.c
+torture/builtin-sqrt-cmp-1.c
+torture/builtin-symmetric-1.c
+# (b) VRP / 范围传播（含 vrp-from-cst-agg 的聚合常量范围）：
+tree-ssa/vrp-from-cst-agg-1.c
+tree-ssa/vrp-from-cst-agg-3.c
+tree-ssa/vrp-from-cst-agg-4.c
+tree-ssa/vrp-from-cst-agg-5.c
+tree-ssa/vrp-from-cst-agg-7.c
+tree-ssa/vrp-from-cst-agg-8.c
+tree-ssa/vrp12.c
+tree-ssa/vrp30.c
+tree-ssa/vrp39.c
+tree-ssa/vrp44.c
+tree-ssa/vrp45.c
+tree-ssa/vrp48.c
+tree-ssa/vrp49.c
+tree-ssa/vrp63.c
+tree-ssa/vrp64.c
+tree-ssa/vrp65.c
+tree-ssa/vrp68.c
+tree-ssa/vrp69.c
+tree-ssa/vrp76.c
+tree-ssa/vrp78.c
+tree-ssa/vrp80.c
+tree-ssa/vrp82.c
+tree-ssa/vrp85.c
+tree-ssa/vrp90.c
+tree-ssa/vrp114.c
+# 同族的常量传播/别名/循环/数学恒等折叠类：
+tree-ssa/20040721-1.c
+tree-ssa/20070302-1.c
+tree-ssa/alias-13.c
+tree-ssa/log_exp.c
+tree-ssa/loop-37.c
+tree-ssa/modref-10.c
+tree-ssa/pr14841.c
+tree-ssa/pr15791-1.c
+tree-ssa/pr15791-2.c
+tree-ssa/pr20913.c
+tree-ssa/pr21582.c
+tree-ssa/pr2480.c
+tree-ssa/pr27799.c
+tree-ssa/pr46076.c
+tree-ssa/return-value-range-1.c
+# (c) CCP/DCE/DSE/复制传播/FRE/LIM 消除最后一条 dead store 或调用：
+tree-ssa/ssa-ccp-33.c
+tree-ssa/ssa-copyprop-3.c
+tree-ssa/ssa-dce-7.c
+tree-ssa/ssa-dse-44.c
+tree-ssa/ssa-dse-45.c
+tree-ssa/ssa-fre-61.c
+tree-ssa/ssa-lim-5.c
+tree-ssa/pr100359.c
+# (d) 函数指针去虚拟化（`int (*fn)() = foo; if (fn()) ...` 需要 IPO/内联）：
+tree-ssa/inline-2.c

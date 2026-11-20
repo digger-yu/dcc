@@ -1470,6 +1470,38 @@ impl Codegen {
             self.emit_insn(&Insn::raw(&[opcode]));
         }
     }
+    /// VMX 指针类指令（0F C7 组）: VMPTRLD/VMPTRST (0F C7 /6,/7)、VMCLEAR (66 0F C7 /6)。
+    /// 旧实现把它们当成 0F 01 组发 (/3=LIDT、/4=SMSW、/7=INVLPG)，VMCS 操作
+    /// 全落到毫不相干的系统指令上。
+    pub(crate) fn emit_asm_vmxptr_mem(&mut self, op: &AsmOperand, pfx: u8, ext: u8) {
+        match op {
+            AsmOperand::Mem {
+                disp,
+                base,
+                index,
+                scale,
+            } => {
+                if pfx != 0 {
+                    self.emit_insn(&Insn::raw(&[pfx]));
+                }
+                let r = Self::rex(false, 0, index.unwrap_or(0), *base);
+                if r != 0x40 {
+                    self.emit_insn(&Insn::raw(&[r]));
+                }
+                self.emit_insn(&Insn::raw(&[0x0F, 0xC7]));
+                self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
+            },
+            AsmOperand::SymDisp(sym, _) => {
+                if pfx != 0 {
+                    self.emit_insn(&Insn::raw(&[pfx]));
+                }
+                self.emit_insn(&Insn::raw(&[0x0F, 0xC7, 0x05 | ((ext & 7) << 3), 0, 0, 0, 0]));
+                let pos = self.pos() - 4;
+                self.push_asm_symdisp_rel(pos, sym);
+            },
+            _ => self.asm_reject("vmptrld/vmptrst/vmclear need memory operand"),
+        }
+    }
     pub(crate) fn emit_asm_sys_mem(&mut self, op: &AsmOperand, grp: u8, ext: u8) {
         if let AsmOperand::Mem {
             disp,

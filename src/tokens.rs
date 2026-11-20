@@ -821,8 +821,12 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_hexdigit() {
                         self.bump();
-                    } else if c == b'.' && !is_float {
-                        // hex float: 0x1.5p3
+                    } else if c == b'.'
+                        && !is_float
+                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
+                    {
+                        // hex float: 0x1.5p3；紧跟 `...` 时留着给 Ellipsis
+                        // (GNU case range: `case 0x10...0x20:`)
                         is_float = true;
                         self.bump();
                     } else {
@@ -872,7 +876,12 @@ impl<'a> Lexer<'a> {
                     }
                     if c.is_ascii_digit() {
                         self.bump();
-                    } else if c == b'.' && !is_float {
+                    } else if c == b'.'
+                        && !is_float
+                        && !(self.peek_at(1) == Some(b'.') && self.peek_at(2) == Some(b'.'))
+                    {
+                        // `1...3` 里的 `.` 属于 GNU case range 的 `...`，
+                        // 不能当小数点吞掉（否则变 FloatLit `1.`）。
                         is_float = true;
                         self.bump();
                     } else {
@@ -957,6 +966,13 @@ impl<'a> Lexer<'a> {
                 {
                     self.bump();
                     self.bump();
+                    // C23 6.4.4.1 允许 bit-precise-int-suffix 后接
+                    // unsigned-suffix: `1wbu` / `1WBU` 是合法常量。
+                    // 漏这一口时 token 停在 `1wb`，后面的 `u` 变成独立
+                    // 标识符 (`expected '}', got Ident` —— torture/bitint-1.c)。
+                    if matches!(self.peek(), Some(b'u') | Some(b'U')) {
+                        self.bump();
+                    }
                 }
                 if matches!(self.peek(), Some(b'i' | b'I' | b'j' | b'J')) {
                     self.bump();
@@ -1326,6 +1342,11 @@ pub fn strip_int_suffix(s: &str) -> &str {
     loop {
         let n = t.len();
         if n >= 3 && t[n - 3..].eq_ignore_ascii_case("uwb") {
+            t = &t[..n - 3];
+            continue;
+        }
+        // `wb` + `u`（C23 允许两种先后顺序：`1uwb` 与 `1wbu`）。
+        if n >= 3 && t[n - 3..].eq_ignore_ascii_case("wbu") {
             t = &t[..n - 3];
             continue;
         }

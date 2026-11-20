@@ -651,11 +651,27 @@ impl Codegen {
             },
         }
     }
-    pub(crate) fn emit_asm_imul2(&mut self, src: &AsmOperand, dst: &AsmOperand) {
+    /// 双操作数 `imul r, r/m`：`0F AF /r`。宽度由 `bits` 给定（16 位要 66 前缀，
+    /// 只有 64 位才带 REX.W）。以前这里写死 REX.W —— `imulw %dx, %ax` 会被编成
+    /// 64 位乘法，既错宽度又砸了高 32 位（`arch/x86/kvm/emulate.c` 的 `EM_ASM_2W(imul)`）。
+    pub(crate) fn emit_asm_imul2(&mut self, src: &AsmOperand, dst: &AsmOperand, bits: u8) {
+        let w = bits == 64;
+        if bits == 8 {
+            // 8 位没有双操作数形式（那是不带 reg 的 `F6 /5`），宁错不静默：
+            // 宁可报 E0311 也不要发一条宽度错的指令。
+            self.asm_reject("imul r/m8, r8 has no 0F AF form");
+            return;
+        }
+        let prefix = |cg: &mut Self| {
+            if bits == 16 {
+                cg.emit_insn(&Insn::raw(&[0x66]));
+            }
+        };
         match (src, dst) {
             (AsmOperand::Reg(s, _), AsmOperand::Reg(d, _)) => {
+                prefix(self);
                 self.emit_insn(&Insn::raw(&[
-                    Self::rex(true, *d, 0, *s),
+                    Self::rex(w, *d, 0, *s),
                     0x0F,
                     0xAF,
                     Self::modrm_reg_reg(*d, *s),
@@ -670,8 +686,9 @@ impl Codegen {
                 },
                 AsmOperand::Reg(d, _),
             ) => {
+                prefix(self);
                 self.emit_insn(&Insn::raw(&[
-                    Self::rex(true, *d, index.unwrap_or(0), *base),
+                    Self::rex(w, *d, index.unwrap_or(0), *base),
                     0x0F,
                     0xAF,
                 ]));
@@ -686,8 +703,9 @@ impl Codegen {
                     scale,
                 },
             ) => {
+                prefix(self);
                 self.emit_insn(&Insn::raw(&[
-                    Self::rex(true, *s, index.unwrap_or(0), *base),
+                    Self::rex(w, *s, index.unwrap_or(0), *base),
                     0x0F,
                     0xAF,
                 ]));
@@ -695,7 +713,8 @@ impl Codegen {
             },
             (AsmOperand::SymDisp(sym, _), AsmOperand::Reg(d, _)) => {
                 // imul src=*(sym(%rip)), dst=%reg: 0F AF /r
-                let rex = Self::rex(true, *d, 0, 0);
+                prefix(self);
+                let rex = Self::rex(w, *d, 0, 0);
                 let modrm = 0x05 | ((d & 7) << 3);
                 self.emit_insn(&Insn::raw(&[rex, 0x0F, 0xAF, modrm, 0, 0, 0, 0]));
                 let pos = self.pos() - 4;
@@ -1416,6 +1435,13 @@ impl Codegen {
         };
         match op {
             AsmOperand::Reg(r, _) => {
+                // 16 位寄存器操作数（`notw %ax` / `negw %ax` / `mulw %cx`）要 66 前缀：
+                // 缺它发出去的是 32 位形式，改的是 %eax 而不是 %ax。Mem 分支一直有这一句，
+                // Reg 分支漏了 —— `arch/x86/kvm/emulate.c` 的 `EM_ASM_1(not/neg)` 与
+                // `EM_ASM_1SRC2(mul/div)` 都按宽度展开，一撞就到。
+                if bits == 16 {
+                    self.emit_insn(&Insn::raw(&[0x66]));
+                }
                 self.emit_rex_if_used(w, 0, 0, *r, bits == 8);
                 self.emit_insn(&Insn::raw(&[opcode, Self::modrm_reg_reg(ext, *r)]));
             },

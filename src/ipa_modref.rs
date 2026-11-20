@@ -516,10 +516,31 @@ fn scan_stmt(s: &Stmt, params: &HashMap<String, usize>, facts: &mut BodyFacts) {
             scan_stmt(body, params, facts);
         },
         Stmt::Block { b, .. } => scan_block(b, params, facts),
-        Stmt::Switch { expr, prelude, .. } => {
+        // `switch` 的**每个 case 体**都要扫：漏掉它们，臂里的写就不进
+        // `object_writes`，`proven_const_locals` 会把一个被 `++`/赋值改过的局部
+        // 当成「值恒为声明的初值」，于是 `__builtin_constant_p(<那个局部>)` 被折成 1。
+        //
+        // 现场（`drivers/net/wireless/realtek/rtw89/fw.o` 的 `U __field_overflow`）：
+        // `__rtw89_fw_download_hdr` 的 `switch (fw_suit->hdr_ver)` 把
+        // `__rtw89_fw_download_tweak_hdr_v1` 内联进 `case 1`，而那个体的循环里写着
+        // `dst_sec_idx++`；旧写法只扫选择子与 prelude，于是
+        // `__inl22282_ldst_sec_idx_3` 的 `writes` 记为 0 ⇒ 它和读它的
+        // `__inl22292_$val` 一起进 proven 表 ⇒
+        // `if (__builtin_constant_p(v) && (v & ~field_mask(field)))` 变成
+        // `if (1 && …)`，死支里的 `__field_overflow()` 真发进 `.text`，
+        // 链接期 undefined reference。gcc/clang 对形参/内联临时量恒答 0。
+        Stmt::Switch {
+            expr,
+            prelude,
+            cases,
+            ..
+        } => {
             scan_expr(expr, Ctx::Value, params, facts);
             for it in prelude {
                 scan_item(it, params, facts);
+            }
+            for c in cases {
+                scan_block(&c.body, params, facts);
             }
         },
         Stmt::Label { stmt, .. } => scan_stmt(stmt, params, facts),

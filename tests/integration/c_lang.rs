@@ -129,6 +129,93 @@ int main(void) { return classify('5'); }\n";
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// GNU case range 的 `...` 紧贴操作数时（`case 5...7:`、宏展开成 `1...3`），
+/// 数字扫描不能把 `5...` 吞成浮点 `5.`。内核 `sound/soc/codecs/max98388.c`
+/// 就是 `case MAX98388_R2004_INT_STATE1... MAX98388_R2005_INT_STATE2:` 这种写法。
+#[test]
+#[cfg(unix)]
+fn gnu_case_range_adjacent_ellipsis_compiles_and_runs() {
+    let src = r#"
+#define LO 1
+#define HI 3
+static int f(int x)
+{
+	switch (x) {
+	case LO...HI: return 1;
+	case 5...7: return 2;
+	case 0x10...0x12: return 3;
+	default: return 0;
+	}
+}
+int main(void)
+{
+	if (f(2) != 1) return 1;
+	if (f(4) != 0) return 2;
+	if (f(6) != 2) return 3;
+	if (f(0x11) != 3) return 4;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("case-range-adjacent", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "case range adjacent compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "case range adjacent run failed (rc={rc})");
+}
+
+/// `__builtin_memmove` 必须按 memmove 语义处理重叠区间（内核 FORTIFY 的
+/// `memmove()` 宏最终就落到这个 builtin）。dcc 曾把它与 memcpy 共用正向
+/// `rep movsb`：dst > src 重叠时源头部被反复写入目标，`mm/memblock.c` 的
+/// `memmove(rgn + 1, rgn, …)` 因此把同一个 region 复制成多份并触发
+/// `BUG_ON(this->base + this->size > next->base)`，卡死 PVH 启动。
+#[test]
+fn builtin_memmove_handles_overlap() {
+    let source = include_str!("../fixtures/c/memmove_overlap.c");
+    let (out, exe) = run_compile_and_run("builtin-memmove-overlap", source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "memmove-overlap compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "overlapping __builtin_memmove produced wrong bytes (rc={rc})");
+}
+
+/// 宏体里的 `##` 只应作为拼接运算符出现在**字面量之外**。`handle_paste` 是按
+/// 文本处理的（不依赖 token 化），若在字符串里搜 `##`，就会把内核
+/// `dev_dbg(dev, "## %s: ...\n", ...)` 这类格式串撕碎
+/// （`sound/soc/codecs/tlv320aic31xx.c` 的 E0001）。
+#[test]
+#[cfg(unix)]
+fn paste_operator_ignores_double_hash_inside_string_literal() {
+    let src = r###"
+#define __dynamic_dev_dbg(dev, fmt, ...) my_dbg(dev, fmt, ##__VA_ARGS__)
+#define dynamic_dev_dbg(dev, fmt, ...) \
+	__dynamic_dev_dbg(dev, fmt, ##__VA_ARGS__)
+#define dev_dbg(dev, fmt, ...) dynamic_dev_dbg(dev, fmt, ##__VA_ARGS__)
+static const char *seen;
+static int my_dbg(const char *dev, const char *fmt, ...)
+{
+	seen = fmt;
+	return 0;
+}
+int main(void)
+{
+	int v = 0x5a;
+	dev_dbg("dev", "## %s: fmt = 0x%x\n", __func__, v);
+	/* 格式串必须完整保留：以 "## " 开头、以 "\n" 结尾 */
+	if (seen[0] != '#' || seen[1] != '#' || seen[2] != ' ') return 1;
+	if (seen[3] != '%' || seen[4] != 's') return 2;
+	return 0;
+}
+"###;
+    let (out, exe) = run_compile_and_run("paste-in-string", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "paste-in-string compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "## inside string literal was treated as paste op (rc={rc})");
+}
+
 /// Switch/case range comparison correctness:
 /// Bug 1: gen_expr clobbers rcx (switch value register) when evaluating
 ///         case expressions containing shifts or other rcx-using ops.
@@ -144,6 +231,65 @@ fn switch_range_comparison_correctness() {
     let rc = run_exe(&exe);
     let _ = fs::remove_file(&exe);
     assert_eq!(rc, 0, "switch range correctness test failed (rc={rc})");
+}
+
+/// `fs/ntfs3/super.c` 的写法：case 标签落在 if 的 then 块里，`} else` 在
+/// case 体之后（GCC 允许，属于外层 switch）。真路径顺着 then 块落进 case 体；
+/// 假路径只走 else 并跳过 body；switch 直接跳到该 case 也只走 body。
+#[test]
+#[cfg(unix)]
+fn case_label_inside_if_then_block_with_else() {
+    let src = r#"
+static int f(int c, int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (c) {
+			__attribute__((__fallthrough__));
+		case 2:
+			r |= 4;
+		} else
+			r ^= 0x40;
+		break;
+	case 3:
+		r |= 8;
+		break;
+	}
+	return r;
+}
+static int g(int c, int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (c) {
+			__attribute__((__fallthrough__));
+		case 2:
+			r |= 4;
+		}
+		break;
+	}
+	return r;
+}
+int main(void)
+{
+	/* 无 else 的变体同理：假路径必须跳过落在 then 块里的 case 体。 */
+	if (f(1, 1) != 4 || f(0, 1) != 0x40 || f(1, 2) != 4 || f(0, 2) != 4)
+		return 1;
+	if (f(0, 3) != 8 || f(0, 9) != 0)
+		return 2;
+	if (g(1, 1) != 4 || g(0, 1) != 0 || g(0, 2) != 4)
+		return 3;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("case-label-in-if-then", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "case-in-if compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "case-in-if semantics failed (rc={rc})");
 }
 
 #[test]
@@ -397,6 +543,36 @@ fn generic_pointer_precise_match_compiles() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// `_Generic` 的控制表达式是**文件作用域 const 数组**时，退化后的指针必须
+/// 带元素上的 const（C11 6.3.2.1p3）。dcc 把数组声明的 const 记在
+/// `VarDecl.quals`/`var_quals` 上，元素 TypeNode 本身不带；不把限定符并回
+/// 元素类型就无法匹配 `const T *`。真现场：内核 `pack_fields()`
+///（drivers/net/ethernet/intel/ice/ice_common.c）对
+/// `static const struct packed_field_u8 xxx_fields[]` 做
+/// `_Generic((fields), const struct packed_field_u8 *: pack_fields_u8, ...)`，
+/// 报 `no matching generic selection`。
+#[test]
+#[cfg(unix)]
+fn generic_const_array_control_decays_with_element_quals() {
+    let (output, exe) = run_compile_and_run(
+        "generic-const-array-decay",
+        "struct f { int a; };\n\
+         static const struct f ctbl[] = { { 1 } };\n\
+         static struct f tbl[] = { { 2 } };\n\
+         static int g(const struct f *p) { return p[0].a - 1; }\n\
+         static int h(struct f *p) { return p[0].a + 5; }\n\
+         int main(void) {\n\
+             int a = _Generic(ctbl, const struct f *: g, struct f *: h)(ctbl);\n\
+             int b = _Generic(tbl, const struct f *: g, struct f *: h)(tbl);\n\
+             return (a == 0 && b == 7) ? 0 : 1;\n\
+         }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "const 数组退化后的元素限定符丢了");
+}
+
 /// static_call 语句表达式 + 尾随调用: ({ ... ;; expr })()
 #[test]
 fn stmt_expr_trailing_call_compiles() {
@@ -408,6 +584,30 @@ fn stmt_expr_trailing_call_compiles() {
     // 硬错且不落产物 ⇒ 这一形不是合法 GNU 写法，旧「编得过」那一读不许复活。
     assert!(!output.status.success(), "stmt-expr 尾调用宿主硬问: {}", String::from_utf8_lossy(&output.stderr));
     assert!(!exists, "硬错之后不许留产物");
+}
+
+/// VM struct 的尺寸/成员偏移/数组 stride（含连续位域与二维数组）。
+///
+/// 三档优化都跑：-O0/-O1 走 AST 通道，-O2 额外覆盖内联把「含 VLA 字段的
+/// struct 数组」当定长搬进 caller 的路径（`opt::type_has_vla_dim` 只看最外层
+/// 维度时，sizeof 被 SSA 折成 4）。参考 gcc.dg 的 `loop-interchange-15`。
+#[test]
+fn vm_struct_bitfield_layout_runs() {
+    let source = include_str!("../fixtures/c/vm_struct_bitfield.c");
+    for flags in [&["-O0"][..], &["-O1"][..], &["-O2"][..]] {
+        let (output, exe) = run_compile_and_run_flags("vm-struct-bitfield", source, flags);
+        assert!(
+            output.status.success(),
+            "compile {flags:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let code = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            code, 0,
+            "{flags:?}: VM struct layout check failed (exit code = first failing probe)"
+        );
+    }
 }
 
 /// 逗号分隔位域: u16 a:8, b:4, c:1（desc_struct 模式）
@@ -1036,6 +1236,20 @@ fn scoped_guard_cleanup_scope_matches_gcc() {
     );
 }
 
+/// §5.60: 嵌套 `scoped_guard()` 的两个守卫都叫 `scope`，但块内声明有
+/// rename_shadow_var、for-init 声明没有 ⇒ 共用一个帧槽。内核现场：
+/// `sched_mm_cid_exit/fork` 的 `mm_cid.mutex` 永不释放，
+/// `pthread_create`/线程退出全部阻塞（4 核 idle，永久挂死）。
+#[test]
+fn nested_guard_same_name_slots_distinct_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "nested-guard-slots-distinct",
+        include_str!("../fixtures/c/nested_guard_slots_distinct.c"),
+        "嵌套 for-init 同名 cleanup 守卫共用一帧槽，外层析构释放了内层对象\
+         （失败码：1=两层嵌套、2=三层嵌套、4=遮蔽块内同名变量、8=同一对象计数）",
+    );
+}
+
 /// §5.23: `__attribute__((aligned(<常量表达式>)))` 的 mini-parser 必须
 /// 按常量求值到底：枚举常量是操作数，`1 << WORK_STRUCT_PWQ_SHIFT` 不能
 /// 被折成 `1`（那会把 256 对齐静默降成自然对齐）。内核现场：
@@ -1093,6 +1307,20 @@ fn designator_chain_bitfield_matches_gcc() {
     );
 }
 
+/// §5.53: 局部结构体/联合体初始化器必须**整块清零**，与尺寸无关。
+/// 旧写法只在 `struct_size <= 128` 时逐字节清，内核 `struct vma_merge_struct`
+/// （0x90B）的 `VMG_MMAP_STATE` 因此把栈残值留在 `.target`，`vma_expand()`
+/// 把 1 当 `vm_area_struct *` 解引用（#PF at 0x29）。
+#[test]
+fn big_struct_designator_zero_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "big-struct-designator-zero",
+        include_str!("../fixtures/c/big_struct_designator_zero.c"),
+        "初始化器未列出的成员必须置零（失败码：1=144B 结构、2=136B 结构、\
+         3=128B 边界、4=160B union、5=嵌套大结构）",
+    );
+}
+
 /// M13.1: float/double 取模软件实装 (divss/divsd + trunc)
 #[test]
 fn float_mod_run_returns_zero() {
@@ -1103,6 +1331,22 @@ fn float_mod_run_returns_zero() {
     {
         let rc = run_exe(&_exe);
         assert_eq!(rc, 0, "float_mod should return 0, got {rc}");
+    }
+}
+
+/// 回归: `__builtin_isinf` 对 ±Inf 恒 1, `isinf_sign` 返回 ±1 (float/double/
+/// long double/_Float16/_Float32x/_Float64x/_Float128 全宽度)。
+/// 夹具逐个检查并打印失败码，覆盖 abs 掩码、movmskps 符号位、f64x 常量通道
+/// 与普通 isinf 的归一化四类缺陷。
+#[test]
+fn builtin_isinf_sign_all_widths_matches_gcc() {
+    let source = include_str!("../fixtures/c/builtin_isinf_sign.c");
+    let (output, _exe) = run_compile_and_run("builtin-isinf-sign", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    #[cfg(unix)]
+    {
+        let rc = run_exe(&_exe);
+        assert_eq!(rc, 0, "builtin_isinf_sign 语义错 (失败码见 stdout), got {rc}");
     }
 }
 
@@ -1130,6 +1374,137 @@ fn global_indexed_run_returns_zero() {
         let rc = run_exe(&_exe);
         assert_eq!(rc, 0, "global_indexed should return 0, got {rc}");
     }
+}
+
+/// 参数/局部遮蔽同名全局: 聚合赋值、向量元素、__int128 读写都
+/// 必须选局部槽而不是全局符号。
+/// GCC torture ipa/20040703-wpa.c 的 `cpp_num num` 参数与全局 num 同名,
+/// -O2 下 `orig = num` 曾被绑到全局符号 (res.low 错值 abort)。
+#[test]
+#[cfg(unix)]
+fn global_local_shadow_uses_local_slot() {
+    let source = include_str!("../fixtures/c/global_local_shadow_agg.c");
+    for flags in [&[][..], &["-O1"][..], &["-O2"][..]] {
+        let (out, exe) = run_compile_and_run_flags("global-local-shadow", source, flags);
+        assert!(
+            out.status.success(),
+            "global_local_shadow {flags:?} compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "global_local_shadow {flags:?} should return 0, got {rc}");
+    }
+}
+
+/// 64 字节 __int128 元素向量与标量混合运算: 标量广播必须逐 lane 复用
+/// 同一槽, 全局 128 位向量元素读写必须搬完整 16 字节 (pr116037 / pr119318)。
+#[test]
+#[cfg(unix)]
+fn int128_vector_scalar_broadcast_runs() {
+    let source = include_str!("../fixtures/c/int128_vector_broadcast.c");
+    for flags in [&[][..], &["-O1"][..], &["-O2"][..]] {
+        let (out, exe) = run_compile_and_run_flags("int128-vector-broadcast", source, flags);
+        assert!(
+            out.status.success(),
+            "int128_vector_broadcast {flags:?} compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "int128_vector_broadcast {flags:?} should return 0, got {rc}");
+    }
+}
+
+/// __builtin_add/sub_overflow_p: 目标类型窄于 128 位操作数时, 必须按
+/// 操作数完整宽度运算再判截断 (pr117476-2: ~g 全 1 放不进 unsigned long)。
+#[test]
+#[cfg(unix)]
+fn overflow_p_wide_operand_runs() {
+    let source = include_str!("../fixtures/c/overflow_p_wide.c");
+    for flags in [&[][..], &["-O2"][..]] {
+        let (out, exe) = run_compile_and_run_flags("overflow-p-wide", source, flags);
+        assert!(
+            out.status.success(),
+            "overflow_p_wide {flags:?} compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "overflow_p_wide {flags:?} should return 0, got {rc}");
+    }
+}
+
+/// 3/5 字节结构体变参交付 + 空结构体返回（GCC torture 931004-12 /
+/// strct-stdarg-1 / compile/920928-5）。
+///
+/// 标量 store 的编码宽度集只有 {1,2,4,8}，3/5 字节聚合因此归入整块拷贝；
+/// `va_arg_result_in_memory` 必须与 `value_is_whole_copy` 同源，否则赋值
+/// 路由会按类型轴走通用物化，把 8 字节寄存器值存进目标下方 8 字节的临时
+/// 区，覆盖紧邻的循环变量（实测 i 变成 0x1E140A，循环只跑一趟）。空聚合
+/// （size 0）反过来不得进整块拷贝，否则函数指针参数返回时去要物化缓冲地址
+/// 而 panic。
+#[test]
+#[cfg(unix)]
+fn small_struct_va_arg_and_empty_return_run() {
+    let source = include_str!("../fixtures/c/small_struct_va_arg.c");
+    for flags in [&[][..], &["-O1"][..], &["-O2"][..]] {
+        let (out, exe) = run_compile_and_run_flags("small-struct-va-arg", source, flags);
+        assert!(
+            out.status.success(),
+            "small_struct_va_arg {flags:?} compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(
+            rc, 0,
+            "small_struct_va_arg {flags:?} should return 0, got {rc} \
+             (1/2/3=3-byte va_arg, 4/5=5-byte va_arg, 6=empty struct return)"
+        );
+    }
+}
+
+/// __builtin_bswap128 (GCC 14): 运行期与 parser 常量折叠两条路径。
+#[test]
+#[cfg(unix)]
+fn bswap128_builtin_runs() {
+    let source = include_str!("../fixtures/c/bswap128.c");
+    for flags in [&[][..], &["-O2"][..]] {
+        let (out, exe) = run_compile_and_run_flags("bswap128", source, flags);
+        assert!(
+            out.status.success(),
+            "bswap128 {flags:?} compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        assert_eq!(rc, 0, "bswap128 {flags:?} should return 0, got {rc}");
+    }
+}
+
+/// 枚举最后一个成员取 LONG_LONG_MAX 是合法用例 (GCC torture
+/// tree-ssa/builtin-sprintf-warn-19.c: `llmax = __LONG_LONG_MAX__`):
+/// 隐式递增游标 i64::MAX + 1 曾在解析期溢出 panic。
+#[test]
+fn enum_max_last_member_compiles() {
+    let output = run_syntax_test(
+        "enum-max-last",
+        "typedef enum { i0, imax = __INT_MAX__ } Int;\n\
+         typedef enum { ll0, llmax = __LONG_LONG_MAX__ } LLong;\n\
+         int main(void) { return (int) (llmax == __LONG_LONG_MAX__) - 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// LONG_LONG_MAX 之后还有隐式成员: 与 GCC 同口径诊断溢出 (不得 panic)。
+#[test]
+fn enum_implicit_after_max_diagnoses_overflow() {
+    let output = run_syntax_test(
+        "enum-overflow",
+        "enum { ya = __LONG_LONG_MAX__, yb };\nint main(void) { return 0; }\n",
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("overflow in enumeration values"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // =================== C 前端补洞: 新增特性 ===================
@@ -2245,24 +2620,6 @@ fn bitfield_rmw_deep_nest() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(code, 0, "bitfield_rmw_deep_nest checks failed (exit={code})");
-}
-
-/// F4/F5/F6 smoke-compile (object-only; no link, since fixtures reference
-/// extern pick() or rely on x87 _Imaginary lowering without a driver main).
-fn compile_only(name: &str, src: &str) -> std::process::Output {
-    let dir = std::env::temp_dir();
-    let src_path = dir.join(format!("dcc-{name}-{}.c", std::process::id()));
-    let obj_path = dir.join(format!("dcc-{name}-{}.o", std::process::id()));
-    std::fs::write(&src_path, src).expect("write fixture");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
-        .args(["-std=gnu23", "-O2", "-c", "-o"])
-        .arg(&obj_path)
-        .arg(&src_path)
-        .output()
-        .expect("run dcc");
-    let _ = std::fs::remove_file(&src_path);
-    let _ = std::fs::remove_file(&obj_path);
-    out
 }
 
 /// F4: escaping nested function + deep vector chain must not have the
@@ -4003,6 +4360,147 @@ fn enum_decl_with_parenthesized_declarator_matches_gcc() {
     let src = include_str!("../fixtures/c/enum.c");
     let rc = run_gcc_cross_check("enum-paren-decl", src);
     assert_eq!(rc, 1, "enum 具名循环变量应在第一次迭代命中 MOD_INIT_TEXT");
+}
+
+/// 括号化函数声明符 `R (f(params))` 与 `R (f)(params)` 等价，且参数表写在内层
+/// 括号里时后面还要补一个 `)`。内核 `drivers/scsi/qla2xxx/qla_tmpl.c` 的
+/// `typeof(...->call)(qla27xx_find_entry(uint type)) { ... }` 就是这个形状：
+/// 不认这层括号时声明符被截断，报 E0003 “expected type, got RBrace”。
+#[test]
+#[cfg(unix)]
+fn paren_decl_with_params_inside_parens_compiles_and_runs() {
+    let (output, exe) = run_compile_and_run(
+        "paren-decl-params-inside",
+        "struct entry { int (*call)(unsigned type); };\n\
+         static struct entry tbl;\n\
+         typeof(tbl.call) (find(unsigned type)) { return (int)type + 1; }\n\
+         int (plain(int a)) { return a - 1; }\n\
+         int main(void) { return (find(41) == 42 && plain(1) == 0) ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "括号化函数声明符的形参/返回路径不对");
+}
+
+/// 函数原型/定义里的**形参名**不得污染文件作用域的同名符号。
+///
+/// 站点：AMD `dcn30_fpu.c` 的
+///   `extern struct _vcs_dpi_ip_params_st dcn3_0_ip;`
+///   `void patch_dcn30_soc_bounding_box(struct dc *, struct _vcs_dpi_soc_bounding_box_st *dcn3_0_ip);`
+///   `struct _vcs_dpi_ip_params_st dcn3_0_ip = { ... };`
+/// 旧实现把原型形参 `dcn3_0_ip` 插进 locals 并在离开函数时只按 key 保留，后续
+/// 全局定义在 check_var_redecl 里先查到 locals 的参数类型（不同 struct 标签）
+/// 而误报 E0007，初始化器 `{ .field = ... }` 也随之被当成语句块解析。
+#[test]
+#[cfg(unix)]
+fn prototype_param_name_does_not_shadow_global_definition() {
+    let (output, exe) = run_compile_and_run(
+        "proto-param-shadow-global",
+        "struct a { int x; };\n\
+         struct b { int y; };\n\
+         struct d;\n\
+         extern struct a v;\n\
+         void proto(struct d *dc, struct b *v);\n\
+         int use(struct b *v) { return v->y; }\n\
+         struct a v = { .x = 1 };\n\
+         int main(void) { struct b bb = { 2 }; return (v.x == 1 && use(&bb) == 2) ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "原型形参名污染了全局定义，或初始化器被误解析");
+}
+
+/// `R (*f(params))[N]`：返回「指向数组的指针」的函数定义。
+///
+/// 站点：`drivers/gpu/drm/vc4/vc4_hdmi.c` 的
+///   `static const u16 (*vc5_hdmi_find_yuv_csc_coeffs(struct vc4_hdmi *, u32, bool))[4]`
+/// 旧实现不识别参数表后的 `[N]`，报 E0001 并把函数体当成文件作用域代码
+/// （switch 的 case 标签全部报 “expected type, got KwCase”）。
+#[test]
+#[cfg(unix)]
+fn func_returning_pointer_to_array_definition() {
+    let (output, exe) = run_compile_and_run(
+        "func-ret-array-ptr",
+        "static const unsigned short tbl[2][4] = {{1, 2, 3, 4}, {5, 6, 7, 8}};\n\
+         static const unsigned short (*pick(int limited))[4]\n\
+         {\n\
+             switch (limited) {\n\
+             case 1:\n\
+                 return &tbl[1];\n\
+             default:\n\
+                 return &tbl[0];\n\
+             }\n\
+         }\n\
+         int main(void) { return (*pick(1))[0] == 5 ? 0 : 1; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "返回数组指针的函数的符号/调用不对");
+}
+
+/// `__attribute__((aligned(EXPR)))` 里的完整常量表达式求值：比较运算 +
+/// `__builtin_constant_p()` / `__builtin_clzll()` / `__ilog2_*()`。
+///
+/// 站点：`drivers/net/wireless/intel/iwlwifi/mvm/mvm.h:715`
+///   `} __aligned(roundup_pow_of_two(sizeof(struct sk_buff_head)))`
+/// 旧 `parse_aligned_expr` 只认 `+ - << >>`，遇到 `==`/`<` 就提前返回，
+/// 外层 `(` 未消费，属性尾部多出 `)` → 整头一片 E0003/E0004。
+#[test]
+#[cfg(unix)]
+fn aligned_attribute_with_comparison_and_roundup_macro() {
+    let (output, exe) = run_compile_and_run(
+        "aligned-cmp-roundup",
+        "struct big { char _pad[64]; };\n\
+         static inline int __ilog2_u32(unsigned int n) { return 0; }\n\
+         static inline int __ilog2_u64(unsigned long n) { return 0; }\n\
+         unsigned long __roundup_pow_of_two(unsigned long n);\n\
+         struct e1 { struct big b; } __attribute__((__aligned__((1 == 2 ? 8 : 16))));\n\
+         struct e2 { struct big b; } __attribute__((__aligned__(\
+             __builtin_constant_p(sizeof(struct big))\
+                 ? (1UL << (__builtin_constant_p(sizeof(struct big) - 1)\
+                     ? ((sizeof(struct big) - 1) < 2\
+                         ? 0\n\
+                         : 63 - __builtin_clzll(sizeof(struct big) - 1))\n\
+                     : __ilog2_u64(sizeof(struct big) - 1)) + 1)\
+                 : __roundup_pow_of_two(sizeof(struct big)))));\n\
+         _Static_assert(_Alignof(struct e1) == 16, \"e1 align\");\n\
+         _Static_assert(_Alignof(struct e2) == 64, \"e2 align\");\n\
+         int main(void) { return 0; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "aligned() 常量表达式求值不对");
+}
+
+/// GNU old-style-declaration：存储类可以出现在**typedef 名之后**。
+/// 内核 `libeth/xdp.h` 的 LIBETH_XDP_DEFINE_START 用
+/// `__diag_ignore(GCC, 8, "-Wold-style-declaration")` 豁免这个写法，宏展开为
+/// `u32 static f(...)`；曾经 typedef 分支在消费名字后立即返回，声明符解析
+/// 在 `static` 上报 E0004（idpf/xsk.c）。`bool static` 因为 bool 在基类型
+/// 关键字路径里被先消费而幸存，而 `u32 static` 后紧跟另一条声明时必炸。
+#[test]
+#[cfg(unix)]
+fn storage_class_after_typedef_return_type() {
+    let (output, exe) = run_compile_and_run(
+        "olds-style-static-after-typedef",
+        "typedef _Bool bool;\n\
+         typedef unsigned int u32;\n\
+         struct b { int x; };\n\
+         bool static f1(struct b *w) { return w->x; };\n\
+         u32 static f2(struct b *w) { return 1; }\n\
+         u32 extern f3(struct b *w);\n\
+         u32 f3(struct b *w) { return 2; }\n\
+         int main(void) { struct b w = {1};\n\
+             return (int)(f1(&w) + f2(&w) + f3(&w)) - 4; }\n",
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(exe);
+    assert_eq!(rc, 0, "typedef 名后的 storage class 语义不对");
 }
 
 /// 字段级 `aligned(N)` 必须真的改变偏移（不只是“能解析”）：夹具里
@@ -16335,4 +16833,775 @@ fn preserved_decl_init_readers_matches_gcc() {
         "PreservedDecl 初始化式的基名读者未计入活性（失败码：1=内核原形、\
          2=三字段、4=嵌套聚合成员、8=循环体、16=复合字面量）",
     );
+}
+
+/// §5.54：空 struct typedef（内核 `typedef struct {} netdevice_tracker;`）与
+/// 匿名结构体定义共用 `struct_defs` 的空名键。定义匿名 `struct { ... }` 时把字段
+/// 以空串为键登记，`resolve_type_latest` 又对空名回查 —— 于是 typedef 出来的空
+/// 类型会“长出”**后来**那个匿名结构体的字段。
+///
+/// 后果不是单文件的小错，而是**跨 TU 的布局分裂**：同一个 `struct inet6_dev`
+/// 在 net/ipv6/addrconf.c 里 refcnt 在 0x280、在 net/ipv6/mcast.c 里在 0x270
+/// （gcc 两边都是 0x268）。inet6_init 里 in6_dev_get 自增到别的字段上，
+/// `refcount_t: addition on 0` + `saturated` 两连警告，随后 folio LRU 链表被
+/// 踩烂，init 退出路径 `exit_mmap → lru_activate` GPF。
+#[test]
+fn empty_struct_typedef_layout_matches_gcc() {
+    harness::assert_all_levels_match_gcc(
+        "empty-struct-typedef-layout",
+        include_str!("../fixtures/c/empty_struct_typedef_layout.c"),
+        "空 struct typedef 被匿名结构体定义污染（失败码：1/2=sizeof 非 0、\
+         4/8=成员结构体布局、16/32=第二个空 typedef、64=成员访问偏移）",
+    );
+}
+
+/// §5.55：常量 switch 折叠只摘掉「臂顶层」与「块尾」的 `break`，**嵌在 if/裸块里**
+/// 的 break 会留在树里。switch 删掉后它绑到最近的外层循环上 —— 内核形状是
+/// `include/linux/rmap.h` 的 `__folio_try_dup_anon_rmap`：`case PGTABLE_LEVEL_PTE`
+/// 里 `if (!folio_test_large(folio)) { …; atomic_inc(&folio->_mapcount); break; }`。
+/// 该函数被 `__always_inline` 展开进 `copy_pte_range` 的 `do { … } while` 后，
+/// 5 处 `lock incl`（_mapcount）后面直接 jmp 到循环出口，跳过 rmap 记账与
+/// `__copy_present_ptes`，fork 出来的子进程页表没建立。
+///
+/// 旧产物实测：-O0 正确（该档不折 switch），-O1/-O2/-O3 返回 1（t=0 而非 11）。
+#[test]
+fn const_switch_fold_nested_break_stays_in_switch() {
+    harness::assert_all_levels_match_gcc(
+        "switch-fold-nested-break",
+        include_str!("../fixtures/c/switch_fold_nested_break.c"),
+        "常量 switch 折叠后 if 内嵌 break 绑到外层循环（失败码：1=do-while 提前退出、\
+         2=未命中 if 的臂值错）",
+    );
+}
+
+/// pr89111：packed 位域结构体可以只有 3 字节（`int b:24`）。整块赋值曾被
+/// `value_is_whole_copy` 的 `size > 8` 判据排除，退到标量 store，而标量发射侧
+/// 只有 1/2/4/8 宽度，3 字节落到 `_ => B64` —— 多写的 5 字节把紧邻的全局
+/// 循环计数器清零，`while (e++ < 3)` 变成死循环。
+/// 修复：判据改为「尺寸在 {1,2,4,8} 内才是标量可承载的聚合」。
+#[test]
+#[cfg(unix)]
+fn packed_3byte_bitfield_struct_assign_keeps_neighbor_global() {
+    let src = r#"
+struct __attribute__((packed)) A { int b:24; };
+struct A c[243], f;
+int e;
+int main(void) {
+    struct A h = {0};
+    while (e++ < 3) {
+        f = c[46] = h;
+    }
+    return e == 4 ? 0 : 1;
+}
+"#;
+    let (out, exe) = run_compile_and_run("packed-3byte-struct-assign", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "packed 3-byte struct assign compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "adjacent global clobbered by 8-byte store (rc={rc})");
+}
+
+/// pr52402：`__builtin_malloc` 的返回类型曾缺在 `call_result_type` 里，落到
+/// `assuming int` —— `sizeof(__builtin_malloc(8))` 得 4，赋给 `char *` 的返回值
+/// 按 32 位搬运。分配器一族必须返回 `void *`。
+#[test]
+#[cfg(unix)]
+fn builtin_malloc_result_is_pointer_sized() {
+    let src = r#"
+#include <stddef.h>
+int main(void) {
+    char *p = __builtin_malloc(16);
+    if (!p) return 1;
+    if (sizeof(__builtin_malloc(8)) != sizeof(void *)) return 2;
+    if (sizeof(p) != sizeof(void *)) return 3;
+    p[0] = 1;
+    p[15] = 2;
+    __builtin_free(p);
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("builtin-malloc-pointer", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "builtin malloc compile failed: {stderr}");
+    assert!(
+        !stderr.contains("return type of '__builtin_malloc' is not known"),
+        "W1015 noise for a known builtin: {stderr}"
+    );
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "builtin malloc treated as int (rc={rc})");
+}
+
+/// pr52402 的第二层：向量右值取下标。`foo()` 的返回值按 dcc 约定只写进向量
+/// 临时槽 0，`rax` 不是它的地址；lvalue 回退路径直接 `gen_expr` 后拿 `rax`
+/// 当基址，`foo()[0]` 于是按调用残值解引用并段错误。
+/// 修复：vector 右值先物化到槽 0，再把槽地址交给下标运算。
+#[test]
+#[cfg(unix)]
+fn vector_call_result_subscript_materializes_temp_slot() {
+    let src = r#"
+typedef int v4si __attribute__((vector_size(16)));
+static v4si __attribute__((noinline)) foo(void) {
+    v4si v = {1, 2, 3, 4};
+    return v;
+}
+int main(void) {
+    v4si w = foo();
+    if (w[0] != 1 || w[3] != 4) return 1;
+    if (foo()[0] != 1 || foo()[3] != 4) return 2;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("vector-rvalue-subscript", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "vector rvalue subscript compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "vector rvalue subscript used stale rax (rc={rc})");
+}
+
+/// pr91323 / pr52451：`__builtin_isless(isgreater/...)` 对 **float** 实参曾恒
+/// 用 `movsd/ucomisd` 按 double 比较 —— float 只有低 32 位有效，NaN 的位模式
+/// 被当成极小的 double，`islessgreater(nanf, 1.0f)` 误判为 1。
+/// C99 谓词还必须是安静比较：NaN 时只返回 0，不得置 FE_INVALID。
+#[test]
+#[cfg(unix)]
+fn builtin_float_nan_predicates_compare_at_float_width() {
+    let src = r#"
+int main(void) {
+    volatile float nanf = __builtin_nanf("");
+    volatile float argf = 1.0f;
+    if (__builtin_isless(nanf, argf)) return 1;
+    if (__builtin_isgreater(nanf, argf)) return 2;
+    if (__builtin_islessgreater(nanf, argf)) return 3;
+    if (__builtin_islessequal(nanf, argf)) return 4;
+    if (__builtin_isgreaterequal(nanf, argf)) return 5;
+    if (__builtin_isunordered(nanf, argf) != 1) return 6;
+    if (!__builtin_isless(1.0f, 2.0f)) return 7;
+    if (!__builtin_isgreater(2.0f, 1.0f)) return 8;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("builtin-float-nan-predicates", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "float NaN predicate compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "float NaN predicate wrong (rc={rc})");
+}
+
+/// pr91323 / pr93133：C 标准把 `<`/`<=`/`>`/`>=` 定义为**信令**比较，任一
+/// 操作数为 NaN 时要置 FE_INVALID；`==`/`!=` 是安静比较。旧实现两类都用
+/// `ucomisd`，`nan > 1.0` 之后 `fetestexcept(FE_INVALID)` 为 0。
+#[test]
+#[cfg(unix)]
+fn fenv_float_double_ordered_compare_is_signaling() {
+    let src = r#"
+#include <fenv.h>
+#define CHK(expr, want) do { \
+    feclearexcept(FE_INVALID); \
+    volatile int r = (expr); \
+    (void)r; \
+    if (!!fetestexcept(FE_INVALID) != (want)) return __LINE__; \
+} while (0)
+int main(void) {
+    volatile float nanf = __builtin_nanf("");
+    volatile float argf = 1.0f;
+    volatile double nand = __builtin_nan("");
+    volatile double argd = 1.0;
+    CHK(nanf > argf, 1);
+    CHK(nanf < argf, 1);
+    CHK(nanf >= argf, 1);
+    CHK(nanf <= argf, 1);
+    CHK(nanf == argf, 0);
+    CHK(nanf != argf, 0);
+    CHK(__builtin_isless(nanf, argf), 0);
+    CHK(__builtin_islessgreater(nanf, argf), 0);
+    CHK(nand > argd, 1);
+    CHK(nand < argd, 1);
+    CHK(nand >= argd, 1);
+    CHK(nand <= argd, 1);
+    CHK(nand == argd, 0);
+    CHK(nand != argd, 0);
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run_flags("fenv-f32-f64-cmp", src, &["-lm"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "fenv f32/f64 compare compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "fenv signaling compare wrong at line {rc}");
+}
+
+/// pr52451：long double 比较走 x87，曾恒用 `fucomip`（安静），`nanl > 1.0L`
+/// 不置 FE_INVALID；C99 谓词走信令 `fcomip` 则会误置。另外 `__builtin_nanl`
+/// 曾按 8 字节 double 放进 xmm0，赋值时 `fstpt` 弹空栈 → indefinite NaN 并置
+/// FE_INVALID（volatile 初始化即带脏标志）。
+#[test]
+#[cfg(unix)]
+fn fenv_long_double_compare_and_nanl_init() {
+    let src = r#"
+#include <fenv.h>
+#define CHK(expr, want) do { \
+    feclearexcept(FE_INVALID); \
+    volatile int r = (expr); \
+    (void)r; \
+    if (!!fetestexcept(FE_INVALID) != (want)) return __LINE__; \
+} while (0)
+int main(void) {
+    feclearexcept(FE_INVALID);
+    volatile long double nanl = __builtin_nanl("");
+    volatile long double argl = 1.0L;
+    if (fetestexcept(FE_INVALID)) return 1;
+    CHK(nanl > argl, 1);
+    CHK(nanl < argl, 1);
+    CHK(nanl >= argl, 1);
+    CHK(nanl <= argl, 1);
+    CHK(nanl == argl, 0);
+    CHK(nanl != argl, 0);
+    CHK(__builtin_isless(nanl, argl), 0);
+    CHK(__builtin_isgreater(nanl, argl), 0);
+    CHK(__builtin_islessgreater(nanl, argl), 0);
+    CHK(__builtin_isunordered(nanl, argl), 0);
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run_flags("fenv-long-double-cmp", src, &["-lm"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "fenv long double compare compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "fenv long double compare wrong at line {rc}");
+}
+
+/// pr92690：向量复合字面量里的浮点→整数元素转换。gen_expr 把浮点值交付
+/// 在 xmm0，旧实现直接 `emit_store(0, ...)` 存 rax 残值，`(v4si){src[0], ...}`
+/// 于是把地址量写进向量。
+#[test]
+#[cfg(unix)]
+fn vector_init_float_to_int_elements_truncate() {
+    let src = r#"
+typedef int v4si __attribute__((vector_size(16)));
+typedef float v4sf __attribute__((vector_size(16)));
+static void __attribute__((noinline)) foo(v4si *dstp, v4sf *srcp) {
+    v4sf src = *srcp;
+    *dstp = (v4si) { src[0], src[1], 3, 4 };
+}
+int main(void) {
+    v4sf x = (v4sf) { 1, 2, 3.5f, 4.5f };
+    v4si y;
+    foo(&y, &x);
+    if (y[0] != 1 || y[1] != 2 || y[2] != 3 || y[3] != 4) return 1;
+    y = (v4si) { 10.9f, -2.7f, 0.5f, 7 };
+    if (y[0] != 10 || y[1] != -2 || y[2] != 0 || y[3] != 7) return 2;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("vector-init-float-to-int", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "vector float->int init compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "vector float->int element wrong (rc={rc})");
+}
+
+/// pr110228：GCC 的 `+` 输出带**隐式输入半**，编号排在全部显式操作数之后。
+/// `asm("movq $-1, %q1" : "+a"(x))` 只有一个显式操作数，`%1` 合法且指向
+/// 同一个寄存器。旧实现把 `%1` 判成越界并告警，模板里的 `%q1` 也未替换。
+#[test]
+#[cfg(unix)]
+fn asm_plus_output_implicit_input_operand() {
+    let src = r#"
+static int __attribute__((noinline)) bug(int x) {
+    asm("movq $-1, %q1" : "+a"(x));
+    return x;
+}
+int main(void) {
+    if (bug(42) != -1) return 1;
+    int y = 5;
+    asm("movq %1, %q2" : "+a"(y) : "r"(7));
+    if (y != 7) return 2;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("asm-plus-quot-q1", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "asm %q1 compile failed: {stderr}");
+    assert!(
+        !stderr.contains("only 1 operand") && !stderr.contains("references operand"),
+        "asm %q1 rejected by template validation: {stderr}"
+    );
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "asm + output implicit input wrong (rc={rc})");
+}
+
+/// vshuf-v2sf：全局 float 向量元素的赋值。值在 xmm0，旧实现走 GP 的
+/// `mov [rcx], rax`（rax 当时是全局地址），把**地址**当元素值写进全局。
+#[test]
+#[cfg(unix)]
+fn global_float_vector_shuffle_stores_values() {
+    let src = r#"
+typedef float V __attribute__((vector_size(8)));
+typedef unsigned int VI __attribute__((vector_size(8)));
+V a, c;
+static void __attribute__((noinline)) t(void) {
+    VI mask = { 1, 0 };
+    c = __builtin_shuffle(a, mask);
+}
+int main(void) {
+    a[0] = 2;
+    a[1] = 3;
+    t();
+    if (c[0] != 3.0f || c[1] != 2.0f) return 1;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("global-f32-vector-shuffle", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "global float vector shuffle compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "global float vector stored buffer address (rc={rc})");
+}
+
+/// stackalign/inline-1：`static void\ninline __attribute__((always_inline))` ——
+/// `inline` 出现在返回类型之后。类型循环在 `void` 处无条件 break，把 `inline`
+/// 当成声明符，报 `expected identifier, got KwInline`。
+#[test]
+#[cfg(unix)]
+fn inline_after_return_type_parses() {
+    let src = r#"
+static void
+inline __attribute__((always_inline))
+foo(int *p) {
+    *p = 7;
+}
+int main(void) {
+    int x = 0;
+    foo(&x);
+    return x == 7 ? 0 : 1;
+}
+"#;
+    let (out, exe) = run_compile_and_run("inline-after-type", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "`static void inline` compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "inline-after-type result wrong (rc={rc})");
+}
+
+/// `_Complex long double` 复数字面量 (纯虚 `1.0iL`) 的 x87 栈平衡。
+///
+/// `gen_expr_complex_lit` 曾在把实部/虚部写进复数结果带之后，再 `fldt`
+/// 一次实部当作「结果通道」。`long double` 的值通道是 x87 st(0)，但复数的
+/// 分量握手全走内存对，没有任何消费方会把这一项弹掉 —— 每求值一个复数字面量
+/// 就永久漏 1 枚 x87 栈项，第 8 项回绕后 `fstpt` 开始写出 indefinite
+/// (0xFFFFC000…) 即 `-nan`。compat/struct-by-value-18 的
+/// `checkScld1 (g1sScld1, (Sclcd1)1)` 因前面 6 个字面量赋值而读到 -nan。
+#[test]
+#[cfg(unix)]
+fn complex_ld_literal_keeps_x87_stack_balanced() {
+    let src = r#"
+typedef _Complex long double CL;
+CL g;
+int main(void) {
+    CL a, b, c, d, e, f, r;
+    a = 1.0iL; b = 2.0iL; c = 3.0iL; d = 4.0iL; e = 5.0iL; f = 6.0iL;
+    r = a + b + c + d + e + f;
+    if ((int)__real__ r != 0) return 1;
+    if ((int)__imag__ r != 21) return 2;
+    g = r;
+    if ((int)__imag__ g != 21) return 3;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("complex-ld-literal-x87-balance", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "complex LD literal compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "complex LD literal leaked x87 stack (rc={rc})");
+}
+
+/// 标量 → `_Complex` 显式转换 (C99 6.3.1.8p1): 实部 = 转换后的标量, 虚部 = +0。
+///
+/// 旧实现没有这条臂，两种坏法: `double` → `_Complex float` 同宽 8B，被
+/// `gen_same_size_bitcast` 当成对象表示重铸接走 (且该路径要向量临时带，没有
+/// 向量带的函数里直接触发 `vec_temp` 断言)；其余尺寸落 `_ => {}` 什么也不发，
+/// 消费端去读 `complex_result_off()` 里从未写过的带 (`_Complex long double`
+/// 读到 x87 indefinite `-nan`)。变量源还会在 `gen_complex_ld_materialize` 里
+/// 被 `gen_lvalue_addr(Cast)` 穿透成「标量变量的地址当 32 字节复数对读」。
+#[test]
+#[cfg(unix)]
+fn scalar_to_complex_cast_converts_components() {
+    let src = r#"
+typedef _Complex float CF;
+typedef _Complex double CD;
+typedef _Complex long double CL;
+int main(void) {
+    int i = 7;
+    double d = 2.5;
+    CF f = (CF)1;
+    CD g = (CD)i;
+    CL h = (CL)d;
+    CL k = (CL)i;
+    if ((int)__real__ f != 1 || (int)__imag__ f != 0) return 1;
+    if ((int)__real__ g != 7 || (int)__imag__ g != 0) return 2;
+    if ((int)__real__ h != 2 || (int)__imag__ h != 0) return 3;
+    if ((int)__real__ k != 7 || (int)__imag__ k != 0) return 4;
+    return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("scalar-to-complex-cast", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "scalar->_Complex cast compile failed: {stderr}"
+    );
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "scalar->_Complex cast produced wrong components (rc={rc})");
+}
+
+/// `long double` → `double`/`float` 的隐式转换（赋值与声明初始化两条路径）。
+///
+/// `long double` 的值通道是 x87 `st(0)`，`double` 是 xmm0 —— 两个寄存器组。
+/// `emit_float_precision_convert` 曾把 LongDouble 当成「以 double 存在 xmm0」，于是
+/// `double d = g(x);`（g 返 long double）一条转换都不发，按 double 从 xmm0 读返回值。
+/// 赋值臂与声明初始化臂各有自己的判据，两处都必须真的发 `fstpl`，所以两档都测。
+#[test]
+#[cfg(unix)]
+fn long_double_to_sse_conversion_in_assign_and_init() {
+    let src = r#"
+long double scale(long double x) { return x * 3.5L; }
+int main(void) {
+    double d;
+    d = scale(2.0L);
+    if (d != 7.0) return 1;
+    double e = scale(-1.5L);
+    if (e != -5.25) return 2;
+    float f = scale(2.0L);
+    if (f != 7.0f) return 3;
+    float g;
+    g = scale(-2.0L);
+    if (g != -7.0f) return 4;
+    long double l = scale(2.0L);
+    if (l != 7.0L) return 5;
+    long double m = 0.1;
+    if ((double)m != 0.1) return 6;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("long-double-to-sse", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: long double implicit conversion wrong (rc={rc})");
+    }
+}
+
+/// `InitList` 初始化式里的 `&x` 必须进入 SSA 的取址集合。
+///
+/// `func t = {&r};` 因为初始化列表被 `PreservedDecl` 冻结、初始化式从不 lower，
+/// 探针 IR 里看不到 `&r` —— 只读 IR 的 `addr_taken` 会把 `r` 当成可 SSA 化的
+/// 纯标量：初值 1 常量化、`if (r)` 折叠成恒真（torture pr115033 的 `ud2`）。
+#[test]
+#[cfg(unix)]
+fn initlist_addr_of_marks_object_memory_only() {
+    let src = r#"
+typedef struct func { int *a; } func;
+typedef struct mapped_iterator { func F; } mapped_iterator;
+__attribute__((noinline)) void ff(func *t) { *(t->a) = 0; }
+__attribute__((noinline)) mapped_iterator map_iterator(func F) {
+    mapped_iterator t = {F};
+    return t;
+}
+void map_to_vector(func *F) {
+    mapped_iterator t = map_iterator(*F);
+    ff(&t.F);
+}
+int main(void) {
+    int r = 1;
+    func t = {&r};
+    map_to_vector(&t);
+    return r;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("initlist-addr-escape", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: indirect write lost (rc={rc})");
+    }
+}
+
+/// 位域读不参与 GVN 值编号：字段宽度是 codegen 做 40/24 位掩码的唯一依据。
+///
+/// 把两次 `x.b` 归一到同一个名字等于先物化成普通临时值，下游再也看不到位域宽度，
+/// `(x.b<<8) + (x.b>>32)` 的 40 位旋转表达式会跳过尾部掩码（torture pr34971）。
+#[test]
+#[cfg(unix)]
+fn gvn_keeps_bitfield_reads_distinct() {
+    let src = r#"
+struct foo { unsigned long long b : 40; } x;
+int main(void) {
+    x.b = 0x0100000001ULL;
+    if ((x.b << 8) + (x.b >> 32) != 0x0000000101ULL) return 1;
+    x.b = 0x0100000000ULL;
+    if ((x.b << 8) + (x.b >> 32) != 0x0000000001ULL) return 2;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("gvn-bitfield-distinct", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: bitfield rotate lost width mask (rc={rc})");
+    }
+}
+
+/// 数组类型的 `IndexLoad` 结果不参与 GVN 值编号。
+///
+/// 归并后临时值被物化成 `int[2]` 变量，下游把槽里的**地址**当数组对象读
+/// （`lea` + `movsxd`），`inv_J(mat)` 从首元素地址解引用（torture pr38048-2）。
+#[test]
+#[cfg(unix)]
+fn gvn_skips_array_typed_index_results() {
+    let src = r#"
+static int inv_J(int a[][2]) {
+    int j, det = 0;
+    for (j = 0; j < 2; ++j) det += a[j][0] + a[j][1];
+    return det;
+}
+int main(void) {
+    int mat[2][2];
+    mat[0][0] = 1; mat[0][1] = 2; mat[1][0] = 4; mat[1][1] = 8;
+    return inv_J(mat) == 15 ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("gvn-array-index", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: array-typed load merged by GVN (rc={rc})");
+    }
+}
+
+/// 软件流水不得接纳调度区内含调用的循环。
+///
+/// 现有依赖模型只给调用定序、不建模「实参跨轮搬运」：实参的生产被排出本行而调用
+/// 留在本行时，kernel 每一轮都会重算上一轮的实参（torture 20080424-1 每次调用都
+/// 拿到 i=0 的地址，`bar` 里的 `g[i++]` 与期望不符）。
+#[test]
+#[cfg(unix)]
+fn pipelining_rejects_loops_with_calls() {
+    let src = r#"
+int g[48][3][3];
+void __attribute__((noinline)) bar(int x[3][3], int y[3][3]) {
+    static int i;
+    if (x != g[i + 8] || y != g[i++]) __builtin_abort();
+}
+static inline void __attribute__((always_inline)) foo(int x[][3][3]) {
+    for (int i = 0; i < 8; i++) {
+        int k = i + 8;
+        bar(x[k], x[k - 8]);
+    }
+}
+int main(void) { foo(g); return 0; }
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("pipeline-call-reject", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: pipelined loop reused stale call args (rc={rc})");
+    }
+}
+
+/// 内层循环的出口区不得吞掉「跳回外层头块」的尾巴。
+///
+/// `for(;c;--c){ for(...); ... }` 里内层循环的发射区域曾一路吞到 `for.step`，
+/// 而 `for.step` 的真分支指回**外层**头块；重建按内层 loop_ctx 把它发成
+/// `break`（只退一层），外层循环第一圈就落出、`b` 只减一次（torture pr104814）。
+#[test]
+#[cfg(unix)]
+fn nested_loop_exit_not_shared_across_outer_header() {
+    let src = r#"
+short a = 0;
+static long b = 0;
+int c = 7;
+char d = 0;
+short *e = &a;
+long f = 0;
+unsigned long foo(unsigned long h, long j) { return j == 0 ? h : h / j; }
+int main(void) {
+    for (; c; --c) {
+        for (int i = 0; i < 7; ++i)
+            ;
+        long m = foo((unsigned long)f, --b);
+        d = ((char)m | *e) <= 43165;
+    }
+    return b == -7 ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("nested-loop-exit", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: inner loop exit escaped outer header (rc={rc})");
+    }
+}
+
+/// `__thread` 必须是**真的**线程局部，且聚合 TLS 对象要有初值。
+///
+/// 旧实现只做了半套：符号类型 STT_TLS、.tdata/.tbss 段、pending_tls_rels
+/// 都在，但唯一活跃的产物路径（`-c` + host ld）对 TLS 符号发的是
+/// `mov a(%rip)` + `R_X86_64_PC32` —— 链接后指向 .tdata **模板**。两个后果
+/// 都是静默的：子线程写入的值主线程能直接看到（线程局部性丢失），两个线程
+/// 的 `&a` 相等。同时 `compile_rel` 的聚合分支 `global_init_bytes` 对
+/// InitList 返回 None，于是「分配了 offset 却一个字节也不 push」，相邻对象
+/// 拿到同一个 offset，.tdata 里也没有它们的初值。
+///
+/// 判据用子线程写完、主线程读原值：单线程跑一遍旧代码也是绿的，必须有
+/// 第二个线程才能区分「模板直连」与 local-exec。
+#[test]
+#[cfg(unix)]
+fn thread_local_is_per_thread_and_aggregates_initialized() {
+    let src = r#"
+#include <pthread.h>
+__thread char c8 = -3;
+__thread unsigned char u8 = 250;
+__thread short s16 = -1000;
+__thread unsigned short u16 = 60000;
+__thread int i32 = -123456;
+__thread unsigned int u32 = 4000000000u;
+__thread long l64 = -1234567890123L;
+__thread unsigned long ul64 = 12345678901234567890UL;
+__thread float f32 = 1.5f;
+__thread double d64 = 2.25;
+__thread long double ld80 = 3.125L;
+__thread int arr[4] = {1, 2, 3, 4};
+struct S { int a; long b; };
+__thread struct S st = {7, 8};
+__thread int tbss_int;            /* .tbss：不占 .tdata 字节 */
+static int fails;
+static void *thr(void *arg) {
+    int k = *(int *)arg;
+    c8 += k; u8 += k; s16 += k; u16 += k; i32 += k; u32 += k;
+    l64 += k; ul64 += k; f32 += k; d64 += k; ld80 += k;
+    arr[0] += k; st.a += k; st.b += k; tbss_int = k;
+    return 0;
+}
+int main(void) {
+    pthread_t t; int k = 100;
+    if (pthread_create(&t, 0, thr, &k)) return 99;
+    pthread_join(t, 0);
+    if (c8 != -3) fails |= 1;
+    if (u8 != 250) fails |= 2;
+    if (s16 != -1000) fails |= 4;
+    if (u16 != 60000) fails |= 8;
+    if (i32 != -123456) fails |= 16;
+    if (u32 != 4000000000u) fails |= 32;
+    if (l64 != -1234567890123L) fails |= 64;
+    if (ul64 != 12345678901234567890UL) fails |= 128;
+    if (f32 != 1.5f) fails |= 256;
+    if (d64 != 2.25) fails |= 512;
+    if (ld80 != 3.125L) fails |= 1024;
+    if (arr[0] != 1 || arr[3] != 4) fails |= 2048;
+    if (st.a != 7 || st.b != 8) fails |= 4096;
+    if (tbss_int != 0) fails |= 8192;
+    int *p = &arr[2]; *p = 42;
+    if (arr[2] != 42) fails |= 16384;
+    long *q = &st.b; *q = 99;
+    if (st.b != 99) fails |= 32768;
+    return fails;
+}
+"#;
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("tls-per-thread", src, &["-pthread", opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: __thread lost thread-locality (fails={rc})");
+    }
+}
+
+/// 嵌套函数里的外层 **VM struct**（含 VLA 字段的结构体）必须经静态链访问。
+///
+/// 三个独立的坑，全部是 GNU 扩展（嵌套函数 + VLA struct）的交叉点：
+/// 1. `gen_lvalue_addr` 的 upvar 分支把元数据槽的二次加载编成 mod=00/rm=rbx，
+///    真正的 disp32 被后续指令流误读（pr8081 的 `&b` 直接 SIGSEGV）；
+/// 2. `AddrOf` 的 Ident 分支没有 upvar 臂，`&b` 落到 `stack_home_off` 在本帧
+///    懒分配同名槽 —— 取到的是自己帧的地址，返回垃圾；
+/// 3. `gen_sret_return` 用 `Type::size()` 定长拷贝，VM struct 退化成 8 字节
+///    （实测 `char val[10]` 只拷 8）—— 且改运行时时长时不能用 r11 当累加器
+///    （`load_upvar` 拿 r11 当静态链 scratch，会变成「父帧地址 + n」）。
+/// 夹具同时覆盖：外层 VM struct 的读（常量下标/运行期下标）、写、取址、
+/// 按值返回（`return b` 与 `return *(block *)&b` 两种源形状）。
+#[test]
+#[cfg(unix)]
+fn nested_function_reads_outer_vla_struct() {
+    let src = r#"
+int main(void) {
+    int size = 10;
+    typedef struct { char val[size]; } block;
+    block a, b, c;
+    int get0(void) { return b.val[0]; }
+    int get9(void) { return b.val[9]; }
+    int geti(int i) { return b.val[i]; }
+    block *addr(void) { return &b; }
+    void fill(void) { for (int i = 0; i < size; i++) b.val[i] = (char)(i + 1); }
+    block __attribute__((noinline)) copy_b(void) { return b; }
+    block __attribute__((noinline)) ret_frame(void) { return *(block *)&b; }
+    fill();
+    int fails = 0;
+    if (get0() != 1) fails |= 1;
+    if (get9() != 10) fails |= 2;
+    if (geti(4) != 5) fails |= 4;
+    if (addr() != &b) fails |= 8;
+    if (addr()->val[6] != 7) fails |= 16;
+    a = copy_b();
+    for (int i = 0; i < size; i++) if (a.val[i] != (char)(i + 1)) fails |= 32;
+    c = ret_frame();
+    for (int i = 0; i < size; i++) if (c.val[i] != (char)(i + 1)) fails |= 64;
+    return fails;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("nested-vm-struct", src, &[opt]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{opt}: compile failed: {stderr}");
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(rc, 0, "{opt}: nested upvar of VM struct broken (fails={rc})");
+    }
+}
+
+/// 字符串字面量下标按**元素**跨度折常量：`L"a" "b"[1]` 是第二个 wchar_t
+/// （L'b'），不是首个 wchar_t 的第 2 个字节 0。按字节折叠会让比较恒为真，
+/// gcc-torture execute/20010325-1.c 因此运行时 abort。
+#[test]
+#[cfg(unix)]
+fn wide_string_concat_subscript_folds_per_element() {
+    let source = include_str!("../fixtures/c/wide_str_concat_subscript.c");
+    let (out, exe) = run_compile_and_run("wide-str-concat-subscript", source);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "wide string subscript folded per byte (fails={rc})");
 }

@@ -65,6 +65,221 @@ fn builtin_object_size_fortify_run_returns_zero() {
     assert_eq!(run_exe(&exe), 0);
 }
 
+/// `__builtin_object_size` / `__builtin_dynamic_object_size` 的完整语义矩阵：
+/// 外部不完整数组、局部/全局数组、结构体整体、成员、数组成员、字符串字面量、
+/// 函数形参指针、指针算术，mode 0/1/2/3 全组合，两个 builtin 都覆盖。
+///
+/// 判据是 **stdout 与 gcc 逐字节一致**（夹具另有一条未知返回值的硬断言：
+/// mode 0/1 → `(size_t)-1`，mode 2/3 → 0；不许为了省事把未知答成 0）。
+/// 对照基准取 **-O2**：object-size 是 gcc 的中间端分析，-O0 下 gcc 自己对
+/// `p->a` 子对象/指针算术答未知；内核同样以 -O2 编译。
+#[test]
+#[cfg(unix)]
+fn object_size_matrix_matches_gcc() {
+    let source = include_str!("../fixtures/c/builtin_object_size_matrix.c");
+    let rc = run_gcc_cross_check_both_opts(
+        "object-size-matrix",
+        source,
+        &["-O2", "-w"],
+        &["-O2"],
+    );
+    assert_eq!(
+        rc, 0,
+        "语义矩阵断言失败（退出码 = 夹具 main 里第一条不匹配项，见夹具注释）"
+    );
+}
+
+/// dcc 的 BOS 是**解析期常量**（内核把它放进 `if (p_size != SIZE_MAX)` 这类常量比较，
+/// 折得掉才有意义），因此 -O0/-O2 必须逐字节同值。gcc -O0 会少做一些分析，
+/// 不能当这条判据的参照。
+#[test]
+#[cfg(unix)]
+fn object_size_matrix_stable_across_opt_levels() {
+    let source = include_str!("../fixtures/c/builtin_object_size_matrix.c");
+    let mut outs = Vec::new();
+    for flag in ["-O0", "-O2"] {
+        let (output, exe) = run_compile_and_run_flags("object-size-stable", source, &[flag]);
+        assert!(
+            output.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (rc, stdout, stderr) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            rc,
+            0,
+            "{flag}: 语义矩阵断言失败: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        outs.push(stdout);
+    }
+    assert_eq!(outs[0], outs[1], "-O0 与 -O2 的 BOS 取值不一致");
+}
+
+/// 内核 `clear_bss()` 形状的最小 FORTIFY 夹具：`extern char buf[]` 上 `memset` 的
+/// `p_size` 必须是 SIZE_MAX，死分支里的 panic 桩**不能**产生 undefined 引用。
+/// dcc 曾把未知答成 0，`0 != SIZE_MAX && 0 < size` 恒真 → `__fortify_panic`
+/// 在内核 IDT 建立前触发 triple fault。gcc 对照同样不许引用该桩。
+#[test]
+#[cfg(unix)]
+fn object_size_fortify_extern_has_no_panic_ref() {
+    let source = include_str!("../fixtures/c/builtin_object_size_fortify_extern.c");
+    let (output, obj) = run_object_test_flags("bos-fortify-extern", source, &["-O2"]);
+    assert!(
+        output.status.success(),
+        "dcc 编译失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = fs::read(&obj).expect("read dcc object");
+    let _ = fs::remove_file(&obj);
+    let undef = elf64_undefined_symbols(&data);
+    assert!(
+        !undef.iter().any(|s| s.contains("fortify_panic_stub")),
+        "dcc 的 clear_bss 形状仍引用 fortify_panic_stub: {undef:?}"
+    );
+
+    // gcc 对照：同一源码同样不能引用 panic 桩。
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("dcc-bos-fortify-{}-x.c", temp_tag()));
+    let gcc_obj = dir.join(format!("dcc-bos-fortify-{}-x.gcc.o", temp_tag()));
+    fs::write(&src_path, source).expect("write fixture");
+    let gcc = Command::new("gcc")
+        .args(["-O2", "-w", "-c", "-o"])
+        .arg(&gcc_obj)
+        .arg(&src_path)
+        .output()
+        .expect("run gcc");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        gcc.status.success(),
+        "gcc 编译失败: {}",
+        String::from_utf8_lossy(&gcc.stderr)
+    );
+    let gdata = fs::read(&gcc_obj).expect("read gcc object");
+    let _ = fs::remove_file(&gcc_obj);
+    let gundef = elf64_undefined_symbols(&gdata);
+    assert!(
+        !gundef.iter().any(|s| s.contains("fortify_panic_stub")),
+        "gcc 对照异常（不应引用 panic 桩）: {gundef:?}"
+    );
+}
+
+/// 内核 `cpu_init_topology()` 形状：`memcpy(global.member_array, src,
+/// sizeof(global.member_array))` 上 FORTIFY 的 "field-spanning write" 判据：
+///
+///     if (p_size_field != SIZE_MAX && p_size != p_size_field && p_size_field < size)
+///
+/// `p_size_field` 必须是**整个数组成员**（28），不是元素大小（4）。dcc 曾把数组成员
+/// 的 mode 1 答成 4，于是 4 < 28 恒真、warn 桩被发出；内核里这条 WARN 在 IDT 还不能
+/// 解码 `__WARN_trap` 的极早期触发 ud1，表现为 PVH 启动在 copy_bootdata 之后死掉。
+/// 判据与 gcc 对照：两边都不许引用 warn/panic 桩。
+#[test]
+#[cfg(unix)]
+fn object_size_fortify_member_array_has_no_warn_ref() {
+    let source = include_str!("../fixtures/c/builtin_object_size_fortify_member.c");
+    let (output, obj) = run_object_test_flags("bos-fortify-member", source, &["-O2"]);
+    assert!(
+        output.status.success(),
+        "dcc 编译失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = fs::read(&obj).expect("read dcc object");
+    let _ = fs::remove_file(&obj);
+    let undef = elf64_undefined_symbols(&data);
+    assert!(
+        !undef.iter().any(|s| s.contains("fortify_warn_stub")),
+        "dcc 的数组成员 FORTIFY 判据仍引用 warn 桩: {undef:?}"
+    );
+    assert!(
+        !undef.iter().any(|s| s.contains("fortify_panic_stub")),
+        "dcc 的数组成员 FORTIFY 判据仍引用 panic 桩: {undef:?}"
+    );
+
+    // gcc 对照：同一源码同样不能引用 warn/panic 桩。
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("dcc-bos-fortify-member-{}-x.c", temp_tag()));
+    let gcc_obj = dir.join(format!("dcc-bos-fortify-member-{}-x.gcc.o", temp_tag()));
+    fs::write(&src_path, source).expect("write fixture");
+    let gcc = Command::new("gcc")
+        .args(["-O2", "-w", "-c", "-o"])
+        .arg(&gcc_obj)
+        .arg(&src_path)
+        .output()
+        .expect("run gcc");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        gcc.status.success(),
+        "gcc 编译失败: {}",
+        String::from_utf8_lossy(&gcc.stderr)
+    );
+    let gdata = fs::read(&gcc_obj).expect("read gcc object");
+    let _ = fs::remove_file(&gcc_obj);
+    let gundef = elf64_undefined_symbols(&gdata);
+    assert!(
+        !gundef.iter().any(|s| s.contains("fortify_warn_stub")),
+        "gcc 对照异常（不应引用 warn 桩）: {gundef:?}"
+    );
+    assert!(
+        !gundef.iter().any(|s| s.contains("fortify_panic_stub")),
+        "gcc 对照异常（不应引用 panic 桩）: {gundef:?}"
+    );
+}
+
+/// `sizeof` 参与的常量表达式必须在前端折成常量（内核
+/// `security/selinux/ss/ebitmap.c` 的 FORTIFY `memcmp` 形状）：
+/// `memcmp(p, q, EBITMAP_SIZE / 8)` 里 `(52 / sizeof(unsigned long)) * 64 / 8`
+/// 以前折不下来，`__builtin_constant_p(size)` 却已判 1 ⇒ 死支里的
+/// `__read_overflow*`（只有声明、没有定义的 `__compiletime_error` 桩）被发射，
+/// `LD vmlinux` 报 undefined reference。判据与 gcc 对照：不允许出现桩引用。
+#[test]
+#[cfg(unix)]
+fn sizeof_constexpr_folds_fortify_dead_check() {
+    let source = include_str!("../fixtures/c/sizeof_constexpr_dead_check.c");
+    let (output, obj) = run_object_test_flags("sizeof-constexpr-fortify", source, &["-O2"]);
+    assert!(
+        output.status.success(),
+        "dcc 编译失败: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = fs::read(&obj).expect("read dcc object");
+    let _ = fs::remove_file(&obj);
+    let undef = elf64_undefined_symbols(&data);
+    assert!(
+        !undef.iter().any(|s| s.contains("link_error_stub")),
+        "含 sizeof 的常量比较未折成假，死支仍引用桩: {undef:?}"
+    );
+    assert!(
+        !undef.iter().any(|s| s.contains("read_overflow_stub")),
+        "含 sizeof 的常量比较未折成假，死支仍引用桩: {undef:?}"
+    );
+
+    // gcc 对照：同一源码同样不能引用这些桩。
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("dcc-sizeof-constexpr-{}-x.c", temp_tag()));
+    let gcc_obj = dir.join(format!("dcc-sizeof-constexpr-{}-x.gcc.o", temp_tag()));
+    fs::write(&src_path, source).expect("write fixture");
+    let gcc = Command::new("gcc")
+        .args(["-O2", "-w", "-c", "-o"])
+        .arg(&gcc_obj)
+        .arg(&src_path)
+        .output()
+        .expect("run gcc");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        gcc.status.success(),
+        "gcc 编译失败: {}",
+        String::from_utf8_lossy(&gcc.stderr)
+    );
+    let gdata = fs::read(&gcc_obj).expect("read gcc object");
+    let _ = fs::remove_file(&gcc_obj);
+    let gundef = elf64_undefined_symbols(&gdata);
+    assert!(
+        !gundef.iter().any(|s| s.contains("link_error_stub") || s.contains("read_overflow_stub")),
+        "gcc 对照异常（不应引用桩）: {gundef:?}"
+    );
+}
+
 /// __builtin_apply / __builtin_return
 #[test]
 fn builtin_apply_return_run_returns_zero() {
@@ -90,6 +305,47 @@ fn builtin_constant_p_full_run_returns_zero() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "builtin_constant_p_full should return 0, got {rc}");
+}
+
+/// 反向护栏（带覆盖率插桩）：`__builtin_constant_p(<源码局部变量>)` 必须答 0。
+///
+/// 插桩点现在排在优化之后，因此不得反过来影响 constp 的答案；`int x = 1;` 不是
+/// 整型常量表达式（只有内联器造的 `__inl*$` 临时量算），gcc/clang 都答 0。
+/// main TU 用 `-fsanitize-coverage=trace-pc` 编译，KCOV 桩单独编译/链接（用户态
+/// 没有 KCOV 运行时，且桩本身若被插桩会自递归）。
+#[test]
+#[cfg(unix)]
+fn builtin_constant_p_source_local_under_kcov() {
+    let main_src = include_str!("../fixtures/c/constp.c");
+    let stub_src = include_str!("../fixtures/c/kcov_runtime_stub.c");
+    for (opt, tag) in [("-O2", "o2"), ("-O3", "o3")] {
+        let (out, main_obj) = run_object_test_flags(
+            "constp-kcov-main",
+            main_src,
+            &[opt, "-fsanitize-coverage=trace-pc"],
+        );
+        assert!(
+            out.status.success(),
+            "{opt}: 主 TU 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (stub_out, stub_obj) = run_object_test_flags("kcov-stub", stub_src, &["-O2"]);
+        assert!(
+            stub_out.status.success(),
+            "{opt}: KCOV 桩编译失败: {}",
+            String::from_utf8_lossy(&stub_out.stderr)
+        );
+        let exe = temp_dir("constp-kcov").join(format!("constp-kcov-{tag}.exe"));
+        let rc = host_link_objects_and_run(&exe, &[&main_obj, &stub_obj], false);
+        let _ = fs::remove_file(&exe);
+        let _ = fs::remove_file(&main_obj);
+        let _ = fs::remove_file(&stub_obj);
+        assert_eq!(
+            rc, 0,
+            "{opt}: 覆盖率插桩下 `__builtin_constant_p(源码变量)` 被判成了常量或整体行为变了\
+             （rc={rc}，夹具编号见 main）"
+        );
+    }
 }
 
 /// `__builtin_types_compatible_p` 的整张判定表必须逐条等于 gcc -O2 实测值。
@@ -1981,6 +2237,72 @@ fn m27_attr_alias_var_symbol_exists() {
     assert!(obj_str.contains("alias_var"), "missing alias_var symbol");
     assert!(obj_str.contains("real_var"), "missing real_var symbol");
     let _ = fs::remove_file(obj);
+}
+
+/// 内核 `MODULE_DEVICE_TABLE` 形状：`static typeof(name) sym` +
+/// `__attribute__((used, alias(#name)))` 只是**符号别名**。
+///
+/// 旧实现：(1) 照 used 路径给它分配 `.bss.<sym>` 实体；(2) 别名符号绑定
+/// 写死 GLOBAL。static 的别名在每个 TU 都有一份，于是 `ld -r` 链接
+/// composite object 时报 multiple definition —— msm.o 的 dsi.o 与
+/// adreno_device.o 都定义 `__mod_device_table__kmod_msm__of__dt_match`。
+#[test]
+#[cfg(unix)]
+fn attr_alias_static_module_device_table_is_local() {
+    let src = r#"
+struct of_device_id { char name[8]; };
+static const struct of_device_id dt_match[] = { { "a" } };
+#define ___PASTE(a, b) a##b
+#define __PASTE(a, b) ___PASTE(a, b)
+#define __mod_device_table(type, name) \
+	__PASTE(__mod_device_table__kmod_x__, \
+	__PASTE(type, \
+	__PASTE(__, name)))
+#define MODULE_DEVICE_TABLE(type, name) \
+static typeof(name) __mod_device_table(type, name) \
+  __attribute__ ((used, alias(#name)))
+MODULE_DEVICE_TABLE(of, dt_match);
+int main(void) { return dt_match[0].name[0] == 'a' ? 0 : 1; }
+"#;
+    let (out, obj) = run_object_test("attr-alias-static-mdt", src);
+    assert!(
+        out.status.success(),
+        "compile: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dump = std::process::Command::new("readelf")
+        .env("LC_ALL", "C")
+        .arg("-sW")
+        .arg(&obj)
+        .output()
+        .expect("run readelf -sW");
+    let text = String::from_utf8_lossy(&dump.stdout);
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("__mod_device_table__kmod_x__of__dt_match"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "static alias 只能有一个符号（旧实现多出 .bss 实体）：\n{}",
+        text
+    );
+    assert!(
+        rows[0].contains("LOCAL"),
+        "static 别名的绑定必须是 LOCAL（发成 GLOBAL 会让各 TU 互撞）：{}",
+        rows[0]
+    );
+    let _ = std::fs::remove_file(&obj);
+
+    // 别名与目标同址、语义不变
+    let (out, exe) = run_compile_and_run("attr-alias-static-mdt-run", src);
+    assert!(
+        out.status.success(),
+        "compile: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run_exe(&exe), 0);
+    let _ = std::fs::remove_file(&exe);
 }
 
 /// __attribute__((alias)) + __weak: 内核模式弱符号别名

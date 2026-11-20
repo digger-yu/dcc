@@ -4261,3 +4261,342 @@ fn gnu_stack_note_section_matches_gas() {
     let _ = fs::remove_file(&src3);
     let _ = fs::remove_file(&asm_path);
 }
+
+/// `-fPIC -shared` 必须产出**真能加载**的共享库：dcc 自己出 `.o`，链接交给宿主
+/// `ld -shared` 直驱（`via host ld`，不启动 gcc/cc）。
+///
+/// 为什么这条要钉住：`-shared` 此前被当成 `-fbuiltin-linker` 的别名（解析到
+/// `output_kind = Shared` 的同时把 `built_link` 置真），而内置链接器的 `.so` 写器
+/// 没有导出表 —— `.dynsym` 条目的符号名全写 0、`.dynamic` 里也没有 DT_HASH/
+/// DT_GNU_HASH，产物 `dlopen` 成功但 `dlsym` 一个符号也找不到。Lua 的 C 模块
+/// （`luaopen_*`）正是这一形，所以判据必须是「加载后真的调用到导出函数」，
+/// 只看退出码与文件存在会把静默坏产物放过去。
+///
+/// 夹具零第三方文件：C 源是内联字符串、没有 `#include`，宿主按 `-L/-l/-rpath`
+/// 直接链 `.so`（DT_NEEDED + RUNPATH 交给加载器），不借 `dlopen` 的系统头。
+/// 这样换一台机器 clone 下来跑 `cargo test`，输入完全一致。
+#[test]
+#[cfg(unix)]
+fn shared_library_is_loadable_and_exports_symbols() {
+    let dir = std::env::temp_dir();
+    let tag = temp_tag();
+    let stem = format!("dccshared{tag}");
+    let src = dir.join(format!("dcc-shared-mod-{tag}.c"));
+    let so = dir.join(format!("lib{stem}.so"));
+    fs::write(
+        &src,
+        "int shared_add(int a, int b) { return a + b; }\nstatic int hidden_helper(void) { return 1; }\n",
+    )
+    .expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fPIC", "-shared", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "dcc -fPIC -shared 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("via host ld"),
+        "`-shared` 的链接必须由宿主 ld 直驱（不得回退到 gcc/cc），实际 stderr: {stderr}"
+    );
+
+    // 产物形态：ET_DYN + 有 `--hash-style=gnu` 形的动态表，且不是可执行文件。
+    let bytes = fs::read(&so).expect("read .so");
+    assert_eq!(&bytes[0..4], b"\x7fELF", "不是 ELF 产物");
+    assert_eq!(
+        u16::from_le_bytes([bytes[16], bytes[17]]),
+        3,
+        "共享库 e_type 必须是 ET_DYN(3)"
+    );
+    let names = elf64_section_names(&bytes);
+    assert!(
+        names.iter().any(|n| n == ".dynsym"),
+        "共享库缺 `.dynsym`（导出表），节表: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == ".dynamic"),
+        "共享库缺 `.dynamic`，节表: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == ".interp"),
+        "共享库不得带 `.interp`（那是可执行/PIE 的 PT_INTERP），节表: {names:?}"
+    );
+
+    // 宿主程序：只写 extern 声明，按 `-L/-l` 直接链 `.so`；DT_NEEDED 与
+    // `-rpath` 交给加载器解析。全链没有 `#include`，输入零第三方文件。
+    let host_src = dir.join(format!("dcc-shared-host-{tag}.c"));
+    let host_exe = dir.join(format!("dcc-shared-host-{tag}"));
+    fs::write(
+        &host_src,
+        "extern int shared_add(int, int);\n\
+         int main(void) { return shared_add(20, 22) == 42 ? 0 : 1; }\n",
+    )
+    .expect("write host fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-o")
+        .arg(&host_exe)
+        .arg(&host_src)
+        .arg("-L")
+        .arg(&dir)
+        .arg(format!("-l{stem}"))
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "宿主链接 dcc 产出的 .so 失败（导出缺失或 DT_NEEDED/RUNPATH 不对）: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (code, stdout, err) = run_exe_bounded(&host_exe);
+    assert_eq!(
+        code,
+        0,
+        "加载 dcc 产出的 .so 失败 (rc={code}): {}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&err)
+    );
+
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&so);
+    let _ = fs::remove_file(&host_src);
+    let _ = fs::remove_file(&host_exe);
+}
+
+/// 共享库对**宿主未定义符号**必须放行，留给加载期绑定。
+///
+/// 这是 Lua C 模块的常态：`luaopen_lib1_sub` 里调 `lua_gettop` 等 12 个 `lua_*`，
+/// 它们都只存在于主程序（`-Wl,-E` 导出）里。旧路径（`-shared` ⇒ 内置链接器）
+/// 在这里直接报一串 E0302 未定义符号，于是模块根本链不出来；`ld -shared`
+/// 则按规范保留 `U` 形态。这里连「宿主符号真的在运行时被解析」一起验。
+///
+/// 夹具同样零第三方文件：两边 C 源都是内联字符串，没有 `#include`。
+#[test]
+#[cfg(unix)]
+fn shared_library_leaves_undefined_symbols_for_runtime_binding() {
+    let dir = std::env::temp_dir();
+    let tag = temp_tag();
+    let stem = format!("dcchost{tag}");
+    let src = dir.join(format!("dcc-shared-undef-{tag}.c"));
+    let so = dir.join(format!("lib{stem}.so"));
+    fs::write(
+        &src,
+        "extern int host_export(void);\nint shared_call_host(void) { return host_export() + 1; }\n",
+    )
+    .expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fPIC", "-shared", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "未定义宿主符号不得阻止 .so 链接: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 宿主定义 `host_export` 并以 `-Wl,-E` 导出（与 lua 主程序的构建同形），
+    // 再按 `-L/-l` 直接链 `.so`；加载期由 RUNPATH 找到模块、由主程序的动态
+    // 符号表满足 `host_export`。全链无 `#include`。
+    let host_src = dir.join(format!("dcc-shared-undef-host-{tag}.c"));
+    let host_exe = dir.join(format!("dcc-shared-undef-host-{tag}"));
+    fs::write(
+        &host_src,
+        "extern int shared_call_host(void);\n\
+         int host_export(void) { return 41; }\n\
+         int main(void) { return shared_call_host() == 42 ? 0 : 1; }\n",
+    )
+    .expect("write host fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-Wl,-E", "-o"])
+        .arg(&host_exe)
+        .arg(&host_src)
+        .arg("-L")
+        .arg(&dir)
+        .arg(format!("-l{stem}"))
+        .arg("-Wl,--allow-shlib-undefined")
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
+        .output()
+        .expect("run dcc");
+    assert!(
+        out.status.success(),
+        "编宿主程序失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (code, stdout, err) = run_exe_bounded(&host_exe);
+    assert_eq!(
+        code,
+        0,
+        "加载期绑定失败 (rc={code}): {}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&err)
+    );
+
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&so);
+    let _ = fs::remove_file(&host_src);
+    let _ = fs::remove_file(&host_exe);
+}
+
+/// `-Wl,--whole-archive` 必须对**显式 `.a` 路径**按位置生效，而不只是 `-l` 名字。
+///
+/// 区间标志是位置相关的（只包住它与 `--no-whole-archive` 之间的输入）。dcc 的
+/// CLI 曾把它当成“给后续 `-l` 名字打标记”的全局开关，显式的 `libw.a` 参数不在
+/// 集合里 ⇒ 归档中未被引用的成员仍被丢弃，`-shared --whole-archive` 静默退化成
+/// 普通静态链接。这里用「一个成员被引用、另一个只能靠 whole-archive 进来」的
+/// 形状，正反两臂同时成立才算通过：正臂两个符号都在 `.dynsym`，反臂都不在，
+/// 否则“两个都在”可能只是链接器顺手全拉了。
+///
+/// 归档用宿主 `ar` 打（dcc 不产归档），成员由 dcc 编；没有 `ar` 的环境跳过。
+#[test]
+#[cfg(unix)]
+fn whole_archive_applies_to_explicit_archive_paths() {
+    if Command::new("ar").arg("--version").output().is_err() {
+        eprintln!("skip whole_archive_applies_to_explicit_archive_paths: 宿主没有 ar");
+        return;
+    }
+    let dir = std::env::temp_dir();
+    let tag = temp_tag();
+    let w1_src = dir.join(format!("dcc-wa-w1-{tag}.c"));
+    let w2_src = dir.join(format!("dcc-wa-w2-{tag}.c"));
+    let w1_obj = dir.join(format!("dcc-wa-w1-{tag}.o"));
+    let w2_obj = dir.join(format!("dcc-wa-w2-{tag}.o"));
+    let archive = dir.join(format!("libdccwa{tag}.a"));
+    let so_whole = dir.join(format!("dcc-wa-whole-{tag}.so"));
+    let so_plain = dir.join(format!("dcc-wa-plain-{tag}.so"));
+    fs::write(&w1_src, "int w1_export(void) { return 1; }\n").expect("write w1");
+    fs::write(&w2_src, "int w2_export(void) { return 2; }\n").expect("write w2");
+    let compile = |src: &std::path::Path, obj: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-fPIC", "-c", "-o"])
+            .arg(obj)
+            .arg(src)
+            .output()
+            .expect("run dcc -c");
+        assert!(
+            out.status.success(),
+            "编归档成员失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    compile(&w1_src, &w1_obj);
+    compile(&w2_src, &w2_obj);
+    let out = Command::new("ar")
+        .arg("crs")
+        .arg(&archive)
+        .arg(&w1_obj)
+        .arg(&w2_obj)
+        .output()
+        .expect("run ar");
+    assert!(
+        out.status.success(),
+        "ar 打包失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `.dynsym` 里有定义的 T 符号。nm 的列是 `<addr> T <name>`。
+    let defined_t = |so: &std::path::Path, name: &str| -> bool {
+        let out = Command::new("nm")
+            .args(["-D", "--defined-only"])
+            .arg(so)
+            .output()
+            .expect("run nm");
+        assert!(
+            out.status.success(),
+            "nm -D 失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+            let mut f = l.split_whitespace();
+            let _addr = f.next();
+            f.next() == Some("T") && f.next() == Some(name)
+        })
+    };
+
+    // 正臂：区间包住显式 .a ⇒ 未被引用的 w2 也必须进 .dynsym。
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fPIC", "-shared", "-Wl,--whole-archive"])
+        .arg(&archive)
+        .arg("-Wl,--no-whole-archive")
+        .arg("-o")
+        .arg(&so_whole)
+        .output()
+        .expect("run dcc -shared");
+    assert!(
+        out.status.success(),
+        "`-shared --whole-archive lib*.a` 链接失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        defined_t(&so_whole, "w1_export"),
+        "示例符号 w1_export 不在 .dynsym"
+    );
+    assert!(
+        defined_t(&so_whole, "w2_export"),
+        "whole-archive 未生效：未被引用的成员 w2_export 没进 .dynsym"
+    );
+
+    // 反臂：不带区间标志时归档成员一个都不该被拉进来（没有未定义符号需要它们）。
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fPIC", "-shared"])
+        .arg(&archive)
+        .arg("-o")
+        .arg(&so_plain)
+        .output()
+        .expect("run dcc -shared");
+    assert!(
+        out.status.success(),
+        "普通静态归档链共享库失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !defined_t(&so_plain, "w1_export") && !defined_t(&so_plain, "w2_export"),
+        "反臂不成立：不包 whole-archive 也拉了归档成员（正臂通过就不能说明 flag 生效）"
+    );
+
+    for p in [&w1_src, &w2_src, &w1_obj, &w2_obj, &archive, &so_whole, &so_plain] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// `-fbuiltin-linker -shared` 必须**硬错**，不能产出「dlopen 成功、dlsym 全空」的
+/// 静默坏产物。
+///
+/// 内置链接器的 `.so` 写器缺整块导出能力（`st_name` 全 0、无 hash 表），修它需要
+/// 重写 dynsym/hash/相对重定位，属于独立工程；在补齐之前，唯一符合「链上 ⇒ 产物
+/// 必须能跑」底线的行为就是拒绝。报错里要指出去掉该选项即可（改由宿主 ld 链）。
+#[test]
+#[cfg(unix)]
+fn builtin_linker_rejects_shared_output() {
+    let dir = std::env::temp_dir();
+    let tag = temp_tag();
+    let src = dir.join(format!("dcc-shared-builtin-{tag}.c"));
+    let so = dir.join(format!("dcc-shared-builtin-{tag}.so"));
+    fs::write(&src, "int builtin_add(int a, int b) { return a + b; }\n").expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-fPIC", "-shared", "-fbuiltin-linker", "-o"])
+        .arg(&so)
+        .arg(&src)
+        .output()
+        .expect("run dcc");
+    assert!(
+        !out.status.success(),
+        "内置链接器必须拒绝 -shared（它写不出可加载的导出表）"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot emit a loadable shared object"),
+        "报错要说清是内置链接器不能产出共享库，实际: {stderr}"
+    );
+    assert!(
+        !so.exists(),
+        "拒绝时必须不留半成品产物: {}",
+        so.display()
+    );
+    let _ = fs::remove_file(&src);
+}

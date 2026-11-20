@@ -372,15 +372,18 @@ impl Codegen {
         // 一次 (oserror-1.4.1: 外层 unixLogError 的实参里又调 sqlite3CantopenError,
         // 内层 sub 多补 8 → call 处 rsp ≡ 8 → libtcl 的 movaps 崩)。
         // 静态路径的 sub/add 由 `emit_insn` 记账, 这里只需记住恢复点;
-        // 动态对齐路径 (`and rsp, mask` + `mov rsp, r10`) rsp 的临时值无法
-        // 静态表示, 一律在结尾按恢复点写回。
+        // 动态对齐路径 (`and rsp, mask`) rsp 的临时值无法静态表示, 一律在
+        // 结尾按恢复点写回。
         let shift_before = self.stack_shift;
         // 当 frame_align > 16 (例如 vector_size(32) 的 32 字节对齐参数),
         // 静态 sub frame_bytes 只能保证 rsp 16 对齐. 必须动态对齐 rsp 到
         // frame_align, 否则 force_mem 槽位的 32 对齐保证被破坏.
-        // r10 保存对齐前 rsp, r11 存放对齐 mask.
-        // `dynamic_align` 已在本函数 355 行定义（`raw_bytes` 也读它），这里不再
-        // 重复声明；下面 `if dynamic_align` 与结尾 1354 用的是同一枚。
+        // 对齐前的 rsp 先放 r10, 再**落到出参区上方的空档** [stack, stage_base):
+        // r10 是 caller-saved, callee 可以随意改写 (pr117938 的 bar 返回后
+        // `mov %r10,%rsp` 把 rsp 恢复成垃圾 —— 调用后又调 printf 的用例直接
+        // SIGSEGV)。空档由 `stage_base = stack + 16` 留出, 不出现在任何
+        // 栈参数槽/暂存槽里, 被调方也踩不到 (它的入参区止于 [rsp, rsp+stack))。
+        let dynamic_align = frame_align > 16;
         if dynamic_align {
             self.emit_insn(&Insn::mov_rm_reg(
                 crate::codegen::shared::asm_operand::Width::B64,
@@ -396,7 +399,7 @@ impl Codegen {
                 4,  // rsp
                 11, // r11
             ));
-            self.store_rsp_qword(10, align_save_slot);
+            self.store_rsp_qword(10, stack);
         } else {
             self.emit_sub_rsp(frame_bytes as i64);
         }
@@ -722,6 +725,27 @@ impl Codegen {
                     }
                     // 取址失败则回退到下方逐 chunk 路径。
                 }
+                // 整数内型 `_Complex` 实参的**逐分量转换**: 源表达式可能是标量
+                // (虚部 +0)、不同内型的复数、或宽窄不一的整数复数。直接按 8B
+                // chunk 从源 rvalue 带读会把源布局当成形参布局 —— `_Complex long`
+                // 形参收到 `_Complex int` 字面量 `1+2i` 时第二 chunk 读到带外垃圾
+                // (compat/scalar-by-value-3 的 init(&g, CINT(1,2)): 实参只落了
+                // 8B (1,2 打包)，被调方按 16B 读 → `g` 得到 0x200000004, 0x804)。
+                // 转换唯一真源是 materialize_value_slot (与 `=` 共用
+                // gen_aggregate_assign_to)；这里的浮动内型有各自的 SSE 转换路，不重复。
+                let int_complex_param = matches!(&effective_ty, Type::Complex(inner)
+                    if !matches!(
+                        &inner.base,
+                        Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                    ));
+                if int_complex_param
+                    && Self::complex_src_needs_convert(&effective_ty, arg.ty())
+                {
+                    let slot = self.materialize_value_slot(&effective_ty, arg);
+                    self.emit_lea_r13(1, slot);
+                    self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
+                    continue;
+                }
                 // _Complex long double: 两个 16 字节 tbyte 栈槽, 必须走 x87
                 // fldt/fstpt, 不能进下方任何 GP movq / SSE movsd 子路径
                 // (movq 会破坏 10 字节 tbyte, 读侧只能拿到尾数低 8 字节,
@@ -893,6 +917,20 @@ impl Codegen {
                         }
                     }
                 } else if Self::agg_retval_src_is_init_form(arg)
+                    || Self::is_int_complex_rvalue(arg)
+                {
+                    // 整数内型 `_Complex`（_Complex short/int/long）的 rvalue：
+                    // 值物化在帧底复数带，`gen_expr` 交付的是**带地址**
+                    // （aggregate.rs 的整数内型 Complex 分支末尾 `lea rax, result_off`）。
+                    // SysV 把这类实参归为 INTEGER 一个 eightbyte，被调方按
+                    // 4/8 字节从寄存器/栈槽读值；把 rax（地址）直接当值对存槽，
+                    // 被调方读到的就是指针字节（compat/struct-by-value-12 的
+                    // `check(g, (_Complex short)1)` 全挂）。按 8B chunk 从带里装载，
+                    // 与 CompoundLit / sret 的内存交付同一轴。
+                    self.gen_expr(arg, Self::EVAL_BASE);
+                    self.mov(1, 0); // rcx = rax (复数带地址)
+                    self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
+                } else if matches!(arg, Expr::CompoundLit { .. })
                     || Self::rvalue_is_buffer_addr(arg)
                 {
                     // 内存交付的聚合源: gen_expr 后 rax 里是**缓冲地址** (复合字面量 /
@@ -1075,9 +1113,12 @@ impl Codegen {
                         0,
                     ));
                 }
-                // C 语义: 可变参数函数的 float 参数默认提升为 double
-                // printf("%f", 1.0f) 实际传递的是 double 1.0
-                // K&R (无原型) 函数同样适用默认参数提升: float → double
+                // C 语义: 变参部分(`...`)的 float 实参默认提升为 double
+                // (printf("%f", 1.0f) 实际传递的是 double 1.0)。
+                // 但**具名形参**已有原型声明, 不做默认提升: 对
+                // `float vaf(float a, ...)` 的 `a`, gcc 按 movss 传 4 字节,
+                // 提升会让 callee 从 xmm0 低 32 位读到 0 (float32-basic 实测)。
+                // K&R (无原型) 函数则所有实参都走默认提升, 与具名与否无关。
                 let is_variadic = direct
                     .and_then(|name| self.variadic_funcs.get(name))
                     .copied()
@@ -1085,7 +1126,13 @@ impl Codegen {
                 let is_old_style = direct
                     .map(|name| self.old_style_funcs.contains(name))
                     .unwrap_or(false);
-                let promoted = (is_variadic || is_old_style) && matches!(effective_ty, Type::Float);
+                // 该实参位置是否有原型声明的形参类型 (有 = 具名形参)
+                let has_proto_param = direct
+                    .and_then(|name| self.func_param_types.get(name))
+                    .map(|ps| arg_idx < ps.len())
+                    .unwrap_or(false);
+                let promoted = (is_old_style || (is_variadic && !has_proto_param))
+                    && matches!(effective_ty, Type::Float);
                 if promoted {
                     // cvtss2sd xmm0, xmm0: float → double
                     self.emit_insn(&Insn::simd_arith_reg(
@@ -1343,9 +1390,9 @@ impl Codegen {
             }
         }
         if dynamic_align {
-            // 从槽里取回对齐前 rsp: `call` 早已踩掉 r10, 直接用寄存器的旧值是段错误
-            self.load_rsp_qword(10, align_save_slot);
-            // mov rsp, r10 (恢复对齐前 rsp)
+            // 从出参区上方空档取回对齐前 rsp (不能用 r10: callee 已改写它),
+            // 再 mov rsp, r10 恢复.
+            self.load_rsp_qword(10, stack);
             self.emit_insn(&Insn::mov_rm_reg(
                 crate::codegen::shared::asm_operand::Width::B64,
                 4,  // rsp

@@ -2455,15 +2455,25 @@ impl Codegen {
         Some((anon_name, vaddr))
     }
     pub(crate) fn materialize_compound_literal_rel(&mut self, e: &Expr) -> Option<(String, u64)> {
-        let (ty, inits) = match e {
-            Expr::CompoundLit { ty, inits, .. } => (ty.clone(), inits.clone()),
-            Expr::InitList { inits, ty, .. } => (ty.clone(), inits.clone()),
+        // 借用 AST 节点本身（不 clone）：缓存键按**节点地址**去重，AST 在一次
+        // TU 编译内不可变、节点地址稳定，同一节点重复到访才能命中。
+        let (ty, inits): (&Type, &[InitItem]) = match e {
+            Expr::CompoundLit { ty, inits, .. } => (ty, inits.as_slice()),
+            Expr::InitList { inits, ty, .. } => (ty, inits.as_slice()),
             _ => return None,
         };
         let sz = ty.size().max(1);
         let align = ty.align().max(1);
-        // 去重缓存: 同类型同内容只物化一次
-        let cache_key = format!("{:?}", e);
+        // 去重缓存: 同一节点只物化一次。
+        //
+        // 旧键是 `format!("{:?}", e)`（类型+初始化项序列化），在真实内核类型图
+        // 上会指数爆炸：`Type` 的派生 Debug 展开结构体字段，而内核结构体经指针
+        // 互相引用（etnaviv `etnaviv_pm_signal.sample` 的形参指回
+        // `etnaviv_pm_domain`，后者又有 `signal` 指针），6 个信号的复合字面量
+        // 实测单个键就要 >2.75GB（etnaviv_perfmon.c 被 OOM killer 杀，rc=137）。
+        // 去重的语义本就只是「同一节点别重复物化」（`materialize_nested_compound_lits`
+        // 预物化后 `gen_global_init_list` 会再访问同一节点），节点地址足够且无冲突。
+        let cache_key = (e as *const Expr as usize, sz);
         if let Some((cached_name, cached_off)) = self.compound_lit_cache.get(&cache_key) {
             return Some((cached_name.clone(), *cached_off));
         }
@@ -2491,7 +2501,7 @@ impl Codegen {
             GlobalVar {
                 offset: base,
                 size: sz,
-                ty,
+                ty: ty.clone(),
                 init: None,
                 section: 3, // .data
                 is_tls: false,
