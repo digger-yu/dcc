@@ -20643,6 +20643,21 @@ impl Sema {
                     return false;
                 }
             }
+            // D1170: 指针实参 → unique_ptr 类形参的 viability 过滤。模板成员特化
+            // 被物化进宿主类体后, sema 重载决议把它们和同名非模板一起选
+            // (json.h 的 `set(T*)` vs `set(unique_ptr<T>)`)。`unique_ptr` 的指针构造
+            // 在 C++ 里是 `explicit` ([unique.ptr.single.ctor]/2), 隐式转换不成立,
+            // 但 dcc 的 shim 头里没有 `explicit`, 导致 `array*` 被判成可隐式转为
+            // `unique_ptr<object>` → 决议选中模板特化而非非模板, 选定后 `coerce_to`
+            // 才硬拒 → 把一整个合法调用换成假拒。严格限定: 只对 `unique_ptr<T>`
+            // 实施 —— 直接剔除全部「裸指针 → unique_ptr」候选。
+            if let CxxType::Pointer { .. } = &src_ty {
+                if let CxxType::Class(class_id) = param {
+                    if self.is_unique_ptr_instance(*class_id) {
+                        return false;
+                    }
+                }
+            }
         }
         true
     }
