@@ -36,6 +36,23 @@ impl Codegen {
         64
     }
 
+    /// 把内联 asm 的助记符拆成「基名 + 宽度后缀」：`adcw` → `("adc", 16)`。
+    ///
+    /// AT&T 的宽度后缀就是末尾一个字母（b/w/l/q），无后缀时由操作数定宽
+    /// （`asm_int_bits`）。只认这四字母；其余（如 `cwtl` 的 `l`）把它当基名，
+    /// 由调用方的基名表决定收不收——本函数不做“这是不是一条真指令”的判断。
+    fn asm_width_suffix(mnemonic: &str) -> Option<(&str, u8)> {
+        let last = mnemonic.as_bytes().last().copied()?;
+        let bits = match last {
+            b'b' => 8,
+            b'w' => 16,
+            b'l' => 32,
+            b'q' => 64,
+            _ => return None,
+        };
+        Some((&mnemonic[..mnemonic.len() - 1], bits))
+    }
+
     fn emit_asm_instr(&mut self, mnemonic: &str, ops: &[AsmOperand], gas_line_full: &str) {
         // P9 步骤 5 (路线 5-X): 头尾薄包裹。不修改 724 个 match 分支体 ——
         // 只在入口记下 self.code.len(), match 走完后把这一段增量包装成带
@@ -598,7 +615,7 @@ impl Codegen {
             "testq" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 64),
             "testl" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 32),
             "testb" if ops.len() == 2 => self.emit_asm_test(&ops[0], &ops[1], 8),
-            "imul" if ops.len() == 2 => self.emit_asm_imul2(&ops[0], &ops[1]),
+            "imul" if ops.len() == 2 => self.emit_asm_imul2(&ops[0], &ops[1], 64),
             "imul" if ops.len() == 3 => self.emit_asm_imul3(&ops[0], &ops[1], &ops[2]),
             "mul" | "mulq" if ops.len() == 1 => self.emit_asm_unary_rm(&ops[0], 4, 64),
             "mull" if ops.len() == 1 => self.emit_asm_unary_rm(&ops[0], 4, 32),
@@ -628,13 +645,30 @@ impl Codegen {
             },
             "decl" if ops.len() == 1 => self.emit_asm_unary_rm(&ops[0], 1, 32),
 
-            // 旋转
+            // 旋转（rol/ror）与带进位旋转（rcl/rcr）是同一张 opcode 表的两个 digit：
+            // D0/D1/D2/D3 与 C0/C1 的 ModRM.reg = 0..3（0=rol 1=ror 2=rcl 3=rcr），
+            // 所以四者共用 `emit_asm_shift`，只差 op 号。
+            //
+            // 16 位（`*w`）以前整族缺表项：`arch/x86/kvm/emulate.c` 的 `EM_ASM_2CL`
+            // 按操作数宽度展开成 `rolb/rolw/roll/rolq` 四条内联 asm，`*w` 直接
+            // E0311（`not encodable by dcc`）把整个 emulate.o 挡下。`rcl/rcr` 四条宽度
+            // 全缺，同源（同一宏展开）。
             "rol" | "rolq" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 0, 64),
             "roll" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 0, 32),
+            "rolw" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 0, 16),
             "rolb" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 0, 8),
             "ror" | "rorq" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 1, 64),
             "rorl" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 1, 32),
+            "rorw" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 1, 16),
             "rorb" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 1, 8),
+            "rcl" | "rclq" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 2, 64),
+            "rcll" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 2, 32),
+            "rclw" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 2, 16),
+            "rclb" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 2, 8),
+            "rcr" | "rcrq" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 3, 64),
+            "rcrl" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 3, 32),
+            "rcrw" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 3, 16),
+            "rcrb" if ops.len() == 2 => self.emit_asm_rotate(&ops[0], &ops[1], 3, 8),
 
             // 预取 / 系统
             "prefetcht0" if ops.len() == 1 => self.emit_asm_prefetch(&ops[0], 0x18),
@@ -734,9 +768,24 @@ impl Codegen {
             "inb" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 8),
             "inw" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 16),
             "inl" if ops.len() == 2 => self.emit_asm_in(&ops[0], &ops[1], 32),
+            // 单操作数形（GAS 接受，目的地隐含累加器）：`inl %dx` = `in (%dx),%eax`、
+            // `inb $0x80` = `in $0x80,%al`。内核里带一行汇编的端口读就是这一形：
+            // `drivers/misc/vmw_balloon.c` 的 VMware 后门用 `asm volatile("inl %%dx" : …)`
+            // 拿回 EAX（`"=a"` 绑定），而 dcc 以前只接两操作数，整份 TU 报
+            // `E0311: 'inl %dx'`。编码与两操作数形完全一致：`emit_asm_in` 本就只写隐含
+            // 累加器（`val` 参数没被用过），这里把端口摆对就行。
+            "inb" if ops.len() == 1 => self.emit_asm_in(&ops[0], &ops[0], 8),
+            "inw" if ops.len() == 1 => self.emit_asm_in(&ops[0], &ops[0], 16),
+            "inl" if ops.len() == 1 => self.emit_asm_in(&ops[0], &ops[0], 32),
+            // 同上的单操作数写側：`outl %dx` = `out %eax,(%dx)`、`outb $0x80` = `out %al,$0x80`。
+            "outb" if ops.len() == 1 => self.emit_asm_out(&ops[0], &ops[0], 8),
+            "outw" if ops.len() == 1 => self.emit_asm_out(&ops[0], &ops[0], 16),
+            "outl" if ops.len() == 1 => self.emit_asm_out(&ops[0], &ops[0], 32),
             // 裸 in/out (无后缀): 默认 32 位, 支持立即数/DX/内存间接端口
             "in" if ops.len() == 2 => self.emit_asm_in_bare(&ops[0], &ops[1]),
             "out" if ops.len() == 2 => self.emit_asm_out_bare(&ops[0], &ops[1]),
+            "in" if ops.len() == 1 => self.emit_asm_in_bare(&ops[0], &ops[0]),
+            "out" if ops.len() == 1 => self.emit_asm_out_bare(&ops[0], &ops[0]),
             "insb" => {
                 self.emit_insn_expect(&Insn::raw(&[0x6C]));
             },
@@ -768,10 +817,23 @@ impl Codegen {
             "wrpkru" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xEF]));
             },
-            // rdrand: F3 0F C7 /6; rdseed: F3 0F C7 /7 (reg or mem)
+            // rdrand: 0F C7 /6; rdseed: 0F C7 /7 (reg or mem)。
+            //
+            // 寄存器形态的两个旧缺陷：① ModRM.reg 位写成了 0（`0xC0 | (d&7)`），
+            // 发出来的是 `0f c7 c0` 这种无定义编码（objdump 直接 `(bad)`，运行时
+            // 是 VMREAD 类无效指令）；② 没有 REX.W，64 位操作数被编成 32 位
+            // 操作数（只写低 32 位并清零高半，随机数变成 32 位）。GAS 对照：`rdrand %rax` =
+            // `48 0f c7 f0`、`rdseed %r8` = `49 0f c7 f8`，F3 前缀都不发。
             "rdrand" if ops.len() == 1 => match &ops[0] {
-                AsmOperand::Reg(d, _) => {
-                    self.emit_insn(&Insn::raw(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7)]));
+                AsmOperand::Reg(d, bits) => {
+                    if *bits == 16 {
+                        self.emit_insn(&Insn::raw(&[0x66]));
+                    }
+                    let rex = 0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
+                    if rex != 0x40 {
+                        self.emit_insn(&Insn::raw(&[rex]));
+                    }
+                    self.emit_insn(&Insn::raw(&[0x0F, 0xC7, 0xF0 | (d & 7)]));
                 },
                 AsmOperand::Mem {
                     disp,
@@ -813,8 +875,16 @@ impl Codegen {
                 },
             },
             "rdseed" if ops.len() == 1 => match &ops[0] {
-                AsmOperand::Reg(d, _) => {
-                    self.emit_insn(&Insn::raw(&[0xF3, 0x0F, 0xC7, 0xC0 | (d & 7) | (1 << 3)]));
+                AsmOperand::Reg(d, bits) => {
+                    // 同 rdrand：/7 的 digit 必须落在 ModRM.reg，64 位带 REX.W。
+                    if *bits == 16 {
+                        self.emit_insn(&Insn::raw(&[0x66]));
+                    }
+                    let rex = 0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
+                    if rex != 0x40 {
+                        self.emit_insn(&Insn::raw(&[rex]));
+                    }
+                    self.emit_insn(&Insn::raw(&[0x0F, 0xC7, 0xF8 | (d & 7)]));
                 },
                 AsmOperand::Mem {
                     disp,
@@ -931,9 +1001,23 @@ impl Codegen {
             "vmxoff" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xC4]));
             },
-            "vmptrld" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x03),
-            "vmptrst" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x07),
-            "vmclear" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x04),
+            "vmptrld" if ops.len() == 1 => self.emit_asm_vmxptr_mem(&ops[0], 0x00, 0x06),
+            "vmptrst" if ops.len() == 1 => self.emit_asm_vmxptr_mem(&ops[0], 0x00, 0x07),
+            "vmclear" if ops.len() == 1 => self.emit_asm_vmxptr_mem(&ops[0], 0x66, 0x06),
+            // INVVPID = 66 0F 38 81 /r, INVEPT = 66 0F 38 80 /r。
+            // AT&T 操作数序 `invvpid m128, r64`: 128 位描述符在前 (r/m),
+            // 扩展类型在 %rax (ModRM.reg)。vpid/eptp 由描述符内存携带。
+            "invvpid" | "invept" if ops.len() == 2 => {
+                let opc = if mnemonic == "invept" { 0x80 } else { 0x81 };
+                self.emit_asm_vpid_mem(&ops[0], &ops[1], opc);
+            },
+            // ADCX = 66 0F 38 F6 /r, ADOX = F3 0F 38 F6 /r (dst = ModRM.reg)。
+            // 内核 lib/crypto/x86/curve25519.h 的 `adcxq 8(%rsi), %r8` / `adcx %rcx, %r9`。
+            // 无后缀形式同样按 64 位发: 内核里的操作数全是 u64。
+            "adcx" | "adcxq" | "adox" | "adoxq" if ops.len() == 2 => {
+                let pfx = if mnemonic.starts_with("ado") { 0xF3 } else { 0x66 };
+                self.emit_asm_adx(&ops[0], &ops[1], pfx, 64);
+            },
             "vmread" if ops.len() == 2 => self.emit_asm_vmread(&ops[0], &ops[1]),
             "vmwrite" if ops.len() == 2 => self.emit_asm_vmwrite(&ops[0], &ops[1]),
             // vmxon: F3 0F C7 /6 (memory operand)
@@ -1209,6 +1293,9 @@ impl Codegen {
             "btw" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xA3, 16),
             "bts" | "btsq" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xAB, 64),
             "btsl" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xAB, 32),
+            // `btsw` 同族漏了一条：`bt/btr/btc` 早就三宽齐全，只有 bts 缺 16 位，
+            // `arch/x86/kvm/emulate.c` 的 `EM_ASM_2W(bts)` 正好踩在 case 2 上。
+            "btsw" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xAB, 16),
             "btr" | "btrq" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xB3, 64),
             "btrl" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xB3, 32),
             "btrw" if ops.len() == 2 => self.emit_asm_bit(&ops[0], &ops[1], 0xB3, 16),
@@ -1219,8 +1306,11 @@ impl Codegen {
             // 位扫描 / popcnt / bswap
             "bsf" | "bsfq" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBC, 64),
             "bsfl" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBC, 32),
+            // `bsfw`/`bsrw`：同上，`EM_ASM_2W(bsf/bsr)` 的 case 2 就是 66 0F BC/BD r16,r/m16。
+            "bsfw" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBC, 16),
             "bsr" | "bsrq" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBD, 64),
             "bsrl" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBD, 32),
+            "bsrw" if ops.len() == 2 => self.emit_asm_scan(&ops[0], &ops[1], 0xBD, 16),
             "popcnt" | "popcntq" if ops.len() == 2 => self.emit_asm_popcnt(&ops[0], &ops[1], 64),
             "popcntl" if ops.len() == 2 => self.emit_asm_popcnt(&ops[0], &ops[1], 32),
             "bswap" | "bswapq" if ops.len() == 1 => self.emit_asm_bswap(&ops[0], 64),
@@ -1237,14 +1327,28 @@ impl Codegen {
             "vmmcall" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD9]));
             },
-            // SVM: clgi (0F 01 DD), stgi (0F 01 DC), vmsave (0F 01 DB)
+            // SVM 指令组 0F 01 D8..DF: 操作数全是隐式的 (%rax/%rcx 等由约束
+            // 装载), 编码里没有 ModRM 字段, 所以带不带操作数都一样发。
+            // vmsave 旧走 emit_asm_sys_mem(0F 01 /6) 编成了 LMSW —— 6 是分组号,
+            // 不是 ModRM 字节 (0xDB)。
+            "vmrun" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD8]));
+            },
+            "vmload" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDA]));
+            },
+            "vmsave" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDB]));
+            },
+            "skinit" => {
+                self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDE]));
+            },
             "clgi" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDD]));
             },
             "stgi" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xDC]));
             },
-            "vmsave" if ops.len() == 1 => self.emit_asm_sys_mem(&ops[0], 0x01, 0x06),
 
             // 跳转
             "jmp" if ops.len() == 1 => self.emit_asm_jmp(&ops[0]),
@@ -1506,22 +1610,12 @@ impl Codegen {
             // aesenclast          : 66 0F 38 DD /r
             // aesdec              : 66 0F 38 DE /r
             // aesdeclast          : 66 0F 38 DF /r
-            "aesenc" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0xDC, 0)
-            },
-            "aesenclast" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0xDD, 0)
-            },
-            "aesdec" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0xDE, 0)
-            },
-            "aesdeclast" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0xDF, 0)
-            },
+            "aesenc" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0xDC),
+            "aesenclast" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0xDD),
+            "aesdec" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0xDE),
+            "aesdeclast" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0xDF),
             // aesimc xmm1, xmm2/m128 : 66 0F 38 DB /r
-            "aesimc" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0xDB, 0)
-            },
+            "aesimc" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0xDB),
             // aeskeygenassist xmm1, xmm2/m128, imm8 : 66 0F 3A DF /r ib
             "aeskeygenassist" if ops.len() == 3 => {
                 if let (AsmOperand::Imm(imm), src, AsmOperand::Reg(d, ds)) =
@@ -1553,29 +1647,17 @@ impl Codegen {
                 }
             },
             // sha1nexte xmm1, xmm2/m128 : 0F 38 C8 /r
-            "sha1nexte" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xC8, 0)
-            },
+            "sha1nexte" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xC8),
             // sha1msg1 xmm1, xmm2/m128 : 0F 38 C9 /r
-            "sha1msg1" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xC9, 0)
-            },
+            "sha1msg1" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xC9),
             // sha1msg2 xmm1, xmm2/m128 : 0F 38 CA /r
-            "sha1msg2" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xCA, 0)
-            },
+            "sha1msg2" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xCA),
             // sha256rnds2 xmm1, xmm2/m128, <XMM0> : 0F 38 CB /r (隐式 xmm0)
-            "sha256rnds2" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xCB, 0)
-            },
+            "sha256rnds2" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xCB),
             // sha256msg1 xmm1, xmm2/m128 : 0F 38 CC /r
-            "sha256msg1" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xCC, 0)
-            },
+            "sha256msg1" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xCC),
             // sha256msg2 xmm1, xmm2/m128 : 0F 38 CD /r
-            "sha256msg2" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 0, 2, 0xCD, 0)
-            },
+            "sha256msg2" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xCD),
 
             // === FMA (Fused Multiply-Add) — 4 操作数 ===
             // vfmadd132ps/pd/ss/sd: VEX.NDS.128/256.66.0F38.W 98-99 /r
@@ -1809,8 +1891,57 @@ impl Codegen {
 
             // === AVX/AVX2 整数 SIMD (0F 38 / 0F 3A 映射) ===
             // pshufb xmm1, xmm2/m128 : 66 0F 38 00 /r
-            "pshufb" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x00, 0)
+            "pshufb" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x00),
+            // vpshufb xmm1, xmm2, xmm3/m128 : VEX.NDS.66.0F38.W0 00 /r；zmm 走 EVEX。
+            "vpshufb" if ops.len() == 3 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_3op(
+                        &ops[0],
+                        &ops[1],
+                        &ops[2],
+                        512,
+                        1,
+                        2,
+                        0x00,
+                        0,
+                    )
+                } else {
+                    self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x00, 2, false)
+                }
+            },
+            // vpsllw/vpsrlw/vpsraw/vpslld/vpsrld/vpsrad/vpsllq/vpsrlq
+            //   立即数形式: VEX.128/256.66.0F 71/72/73 /ext ib (目的在 vvvv)
+            //   计数寄存器形式: VEX.NDS.66.0F F1/D1/E1/F2/D2/E2/F3/D3 /r
+            "vpsllw" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xF1, 0x71, 6)
+            },
+            "vpsrlw" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xD1, 0x71, 2)
+            },
+            "vpsraw" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xE1, 0x71, 4)
+            },
+            "vpslld" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xF2, 0x72, 6)
+            },
+            "vpsrld" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xD2, 0x72, 2)
+            },
+            "vpsrad" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xE2, 0x72, 4)
+            },
+            "vpsllq" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xF3, 0x73, 6)
+            },
+            "vpsrlq" if ops.len() == 3 => {
+                self.emit_asm_vex_packed_shift(&ops[0], &ops[1], &ops[2], 0xD3, 0x73, 2)
+            },
+            // vpslldq/vpsrldq 只有立即数形式: VEX.128/256.66.0F 73 /7 /3 ib
+            "vpslldq" if ops.len() == 3 => {
+                self.emit_asm_vex_shift_imm(&ops[0], &ops[1], &ops[2], 0x73, 7)
+            },
+            "vpsrldq" if ops.len() == 3 => {
+                self.emit_asm_vex_shift_imm(&ops[0], &ops[1], &ops[2], 0x73, 3)
             },
             // pshufd xmm1, xmm2/m128, imm8 : 66 0F 70 /r ib
             "pshufd" if ops.len() == 3 => {
@@ -1964,23 +2095,13 @@ impl Codegen {
                 }
             },
             // pmulhrsw xmm1, xmm2/m128 : 66 0F 38 0B /r
-            "pmulhrsw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x0B, 0)
-            },
+            "pmulhrsw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x0B),
             // pmaddubsw xmm1, xmm2/m128 : 66 0F 38 04 /r
-            "pmaddubsw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x04, 0)
-            },
+            "pmaddubsw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x04),
             // pabsb/pabsw/pabsd : 66 0F 38 1C/1D/1E /r
-            "pabsb" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x1C, 0)
-            },
-            "pabsw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x1D, 0)
-            },
-            "pabsd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x1E, 0)
-            },
+            "pabsb" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x1C),
+            "pabsw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x1D),
+            "pabsd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x1E),
             // palignr xmm1, xmm2/m128, imm8 : 66 0F 3A 0F /r ib
             "palignr" if ops.len() == 3 => {
                 if let (AsmOperand::Imm(imm), src, AsmOperand::Reg(d, ds)) =
@@ -2009,61 +2130,29 @@ impl Codegen {
                     self.asm_reject("pblendw needs imm, reg/mem, reg");
                 }
             },
-            // phminposuw xmm1, xmm2/m128, imm8 : 66 0F 38 41 /r ib
-            "phminposuw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x41, 0)
-            },
+            // phminposuw xmm1, xmm2/m128 : 66 0F 38 41 /r
+            "phminposuw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x41),
             // pmuldq xmm1, xmm2/m128 : 66 0F 38 28 /r
-            "pmuldq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x28, 0)
-            },
+            "pmuldq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x28),
             // pmulld xmm1, xmm2/m128 : 66 0F 38 40 /r
-            "pmulld" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x40, 0)
-            },
+            "pmulld" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x40),
             // pmuludq xmm1, xmm2/m128 : 66 0F F4 /r
-            "pmuludq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 1, 0xF4, 0)
-            },
+            "pmuludq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xF4),
             // pminub/pmaxub/pminuw/pmaxuw/pminsb/pmaxsb/pminud/pmaxud/pminsd/pmaxsd
             // 66 0F DA/DE/D8/DC/38/3C/3B/3F/39/3D
-            "pminub" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 1, 0xDA, 0)
-            },
-            "pmaxub" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 1, 0xDE, 0)
-            },
-            "pminuw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 1, 0xD8, 0)
-            },
-            "pmaxuw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 1, 0xDC, 0)
-            },
-            "pminsb" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x38, 0)
-            },
-            "pmaxsb" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x3C, 0)
-            },
-            "pminud" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x3B, 0)
-            },
-            "pmaxud" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x3F, 0)
-            },
-            "pminsd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x39, 0)
-            },
-            "pmaxsd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x3D, 0)
-            },
+            "pminub" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xDA),
+            "pmaxub" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xDE),
+            "pminuw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xD8),
+            "pmaxuw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xDC),
+            "pminsb" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x38),
+            "pmaxsb" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x3C),
+            "pminud" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x3B),
+            "pmaxud" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x3F),
+            "pminsd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x39),
+            "pmaxsd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x3D),
             // pcmpeqq/pcmpgtq : 66 0F 38 29/37 /r
-            "pcmpeqq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x29, 0)
-            },
-            "pcmpgtq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x37, 0)
-            },
+            "pcmpeqq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x29),
+            "pcmpgtq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x37),
             // pinsrb/pinsrd/pinsrq : 66 0F 3A 20/22/21 /r ib
             "pinsrb" if ops.len() == 3 => {
                 if let (AsmOperand::Imm(imm), src, AsmOperand::Reg(d, ds)) =
@@ -2371,42 +2460,18 @@ impl Codegen {
             // pmovsxbw / pmovsxbd / pmovsxbq / pmovsxwd / pmovsxwq / pmovsxdq
             // pmovzxbw / pmovzxbd / pmovzxbq / pmovzxwd / pmovzxwq / pmovzxdq
             // 66 0F 38 20-25 (sx) / 30-35 (zx)
-            "pmovsxbw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x20, 0)
-            },
-            "pmovsxbd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x21, 0)
-            },
-            "pmovsxbq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x22, 0)
-            },
-            "pmovsxwd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x23, 0)
-            },
-            "pmovsxwq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x24, 0)
-            },
-            "pmovsxdq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x25, 0)
-            },
-            "pmovzxbw" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x30, 0)
-            },
-            "pmovzxbd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x31, 0)
-            },
-            "pmovzxbq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x32, 0)
-            },
-            "pmovzxwd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x33, 0)
-            },
-            "pmovzxwq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x34, 0)
-            },
-            "pmovzxdq" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x35, 0)
-            },
+            "pmovsxbw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x20),
+            "pmovsxbd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x21),
+            "pmovsxbq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x22),
+            "pmovsxwd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x23),
+            "pmovsxwq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x24),
+            "pmovsxdq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x25),
+            "pmovzxbw" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x30),
+            "pmovzxbd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x31),
+            "pmovzxbq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x32),
+            "pmovzxwd" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x33),
+            "pmovzxwq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x34),
+            "pmovzxdq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x35),
             // pcmpestri/pcmpestrm/pcmpistri/pcmpistrm 复杂指令, 此处仅预留 nop
             // roundps/roundpd/roundss/roundsd : 66 0F 3A 08/09/0A/0B /r ib
             "roundps" if ops.len() == 3 => {
@@ -2723,6 +2788,44 @@ impl Codegen {
             "vbroadcasti128" if ops.len() == 2 => {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 1, 1, 2, 0x5A, 0)
             },
+            // vpbroadcastb/w/d/q : VEX.128/256.66.0F38.W0 78/79/58/59 /r
+            // 源可以是 xmm 或 m8/m16/m32/m64; L 由目的寄存器类决定。
+            // zmm 目的走 EVEX（q 的 W 位在 EVEX 下是 1，与 VEX 的 WIG 不同）。
+            "vpbroadcastb" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x78, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x78, 0)
+                }
+            },
+            "vpbroadcastw" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x79, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x79, 0)
+                }
+            },
+            "vpbroadcastd" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x58, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x58, 0)
+                }
+            },
+            "vpbroadcastq" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x59, 1)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x59, 0)
+                }
+            },
+            // vbroadcasti64x2 : EVEX.512.66.0F38.W1 5A /r；i32x4 : W0。
+            "vbroadcasti64x2" if ops.len() == 2 => {
+                self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x5A, 1)
+            },
+            "vbroadcasti32x4" if ops.len() == 2 => {
+                self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x5A, 0)
+            },
             // vperm2f128/vperm2i128 : 66 0F 3A 06/46 /r ib
             "vperm2f128" if ops.len() == 4 => {
                 if let (AsmOperand::Imm(imm), AsmOperand::Reg(s, ss), AsmOperand::Reg(d, ds), _) =
@@ -2825,7 +2928,11 @@ impl Codegen {
 
             // === AVX/AVX2 整数 SIMD ===
             "vpaddb" if ops.len() == 3 => {
-                self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0xFC, 0, false)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_3op(&ops[0], &ops[1], &ops[2], 512, 1, 1, 0xFC, 0)
+                } else {
+                    self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0xFC, 0, false)
+                }
             },
             "vpaddw" if ops.len() == 3 => {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0xFD, 0, false)
@@ -2876,7 +2983,12 @@ impl Codegen {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x76, 0, false)
             },
             "vpcmpgtb" if ops.len() == 3 => {
-                self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x64, 0, false)
+                if Self::asm_any_zmm(&ops) || Self::asm_op_is_mask(&ops[2]) {
+                    // EVEX 写 %k：ModRM.reg 是掩码号。
+                    self.emit_asm_evex_3op(&ops[0], &ops[1], &ops[2], 512, 1, 1, 0x64, 0)
+                } else {
+                    self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x64, 0, false)
+                }
             },
             "vpcmpgtw" if ops.len() == 3 => {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x65, 0, false)
@@ -3014,13 +3126,21 @@ impl Codegen {
             "vpcmpgtq" if ops.len() == 3 => {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x37, 2, false)
             },
+            // vptest : VEX.128/256.66.0F38.WIG 17 /r（置 ZF/CF，不写目标寄存器）
+            "vptest" if ops.len() == 2 => {
+                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x17, 0)
+            },
 
             // === AVX mov 指令 (256-bit) ===
             "vmovaps" if ops.len() == 2 => {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 0, 1, 0x28, 0)
             },
             "vmovapd" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x28, 0)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 1, 0x28, 1)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x28, 0)
+                }
             },
             "vmovups" if ops.len() == 2 => {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 0, 1, 0x10, 0)
@@ -3035,16 +3155,32 @@ impl Codegen {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 2, 1, 0x6F, 0)
             },
             "vmovdqa32" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x6F, 0)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 1, 0x6F, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x6F, 0)
+                }
             },
             "vmovdqu32" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 2, 1, 0x6F, 0)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 2, 1, 0x6F, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 2, 1, 0x6F, 0)
+                }
             },
             "vmovdqa64" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x6F, 1)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 1, 0x6F, 1)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0x6F, 1)
+                }
             },
             "vmovdqu64" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 2, 1, 0x6F, 1)
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 2, 1, 0x6F, 1)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 2, 1, 0x6F, 1)
+                }
             },
 
             // vzeroupper / vzeroall : 0F 77 (vex.128.0F)
@@ -3195,6 +3331,112 @@ impl Codegen {
                 self.emit_asm_amx_3op(&ops[0], &ops[1], &ops[2], 0x5F, 2)
             },
 
+            // === AVX-512 (EVEX) 搬移/整数指令 ===
+            // movntdq：传统 SSE2 是 66 0F E7。
+            "movntdq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xE7),
+            // vmovntdq：VEX.128/256.66.0F E7；zmm 走 EVEX.512.66.0F.W0 E7。
+            "vmovntdq" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 1, 0xE7, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 1, 0xE7, 0)
+                }
+            },
+            // vmovntdqa：VEX.128/256.66.0F38.W0 2A；zmm 走 EVEX。
+            "vmovntdqa" if ops.len() == 2 => {
+                if Self::asm_any_zmm(&ops) {
+                    self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 1, 2, 0x2A, 0)
+                } else {
+                    self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x2A, 0)
+                }
+            },
+            // vpmovm2b：EVEX.F3.0F38.W0 28 /r（%k → zmm，vvvv 未用）。
+            "vpmovm2b" if ops.len() == 2 => {
+                self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 2, 2, 0x28, 0)
+            },
+            // vpxorq/vpandq/vporq/vpandnq：EVEX.66.0F.W1 EF/DB/EB/DF /r；
+            // d 后缀是 W0 变体（指令语义相同，仅 W 位不同）。
+            "vpxorq" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xEF,
+                1,
+            ),
+            "vpxord" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xEF,
+                0,
+            ),
+            "vpandq" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xDB,
+                1,
+            ),
+            "vpandd" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xDB,
+                0,
+            ),
+            "vporq" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xEB,
+                1,
+            ),
+            "vpord" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xEB,
+                0,
+            ),
+            "vpandnq" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xDF,
+                1,
+            ),
+            "vpandnd" if ops.len() == 3 => self.emit_asm_evex_3op(
+                &ops[0],
+                &ops[1],
+                &ops[2],
+                Self::asm_vec_width(&ops),
+                1,
+                1,
+                0xDF,
+                0,
+            ),
+
             // === AVX-512 简化版 (无 mask / 无 broadcast) ===
             // vmovdqu32 (zmm) : 0F 6F (map=1, w=0) ; vmovdqu64 : 0F 6F (w=1)
             "vmovdqu32_z" if ops.len() == 2 => {
@@ -3330,14 +3572,22 @@ impl Codegen {
             "pmulhw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE5),
             "pmullw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xD5),
             "pmulhrw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE5), // pmulhrw 是 pmulhw 的别名
-            "psllw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xF1),
-            "psrlw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xD1),
-            "psraw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE1),
-            "pslld" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xF2),
-            "psrld" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xD2),
-            "psrad" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE2),
-            "psllq" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xF3),
-            "psrlq" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xD3),
+            "psllw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF1, 0x71, 6),
+            "psrlw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD1, 0x71, 2),
+            "psraw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE1, 0x71, 4),
+            "pslld" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF2, 0x72, 6),
+            "psrld" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD2, 0x72, 2),
+            "psrad" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE2, 0x72, 4),
+            "psllq" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF3, 0x73, 6),
+            "psrlq" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD3, 0x73, 2),
+            "psrldq" if ops.len() == 2 => match &ops[0] {
+                AsmOperand::Imm(v) => self.emit_asm_packed_shift_imm(*v, &ops[1], 0x73, 3),
+                _ => self.asm_reject("psrldq needs imm8, xmm"),
+            },
+            "pslldq" if ops.len() == 2 => match &ops[0] {
+                AsmOperand::Imm(v) => self.emit_asm_packed_shift_imm(*v, &ops[1], 0x73, 7),
+                _ => self.asm_reject("pslldq needs imm8, xmm"),
+            },
             // MMX 逻辑指令
             "por" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xEB),
             "pand" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xDB),
@@ -3398,10 +3648,12 @@ impl Codegen {
                 self.emit_insn_expect(&Insn::raw(&[0x48, 0xAF]));
             },
 
-            // === 循环指令 (单操作数: 相对偏移) ===
+            // === 循环指令 (单操作数: 相对偏移或标号) ===
             "loop" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
                     self.emit_insn(&Insn::raw(&[0xE2, *v as u8]));
+                } else if let AsmOperand::Sym(s) = &ops[0] {
+                    self.emit_asm_loop8(s, 0xE2, "loop");
                 } else {
                     self.asm_reject("loop needs imm8 offset");
                 }
@@ -3409,6 +3661,8 @@ impl Codegen {
             "loope" | "loopz" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
                     self.emit_insn(&Insn::raw(&[0xE1, *v as u8]));
+                } else if let AsmOperand::Sym(s) = &ops[0] {
+                    self.emit_asm_loop8(s, 0xE1, "loope");
                 } else {
                     self.asm_reject("loope needs imm8 offset");
                 }
@@ -3416,6 +3670,8 @@ impl Codegen {
             "loopne" | "loopnz" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
                     self.emit_insn(&Insn::raw(&[0xE0, *v as u8]));
+                } else if let AsmOperand::Sym(s) = &ops[0] {
+                    self.emit_asm_loop8(s, 0xE0, "loopne");
                 } else {
                     self.asm_reject("loopne needs imm8 offset");
                 }
@@ -3526,16 +3782,71 @@ impl Codegen {
                     self.asm_reject("bzhi needs reg, reg, reg");
                 }
             },
-            // mulx: VEX.NDS.128.F2.0F38.W0 F6 /r (dst, src1, src2)
-            "mulx" if ops.len() == 3 => {
-                if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(v, _vs), AsmOperand::Reg(d, _ds)) =
-                    (&ops[0], &ops[1], &ops[2])
-                {
-                    if *s <= 15 && *d <= 15 && *v <= 15 {
-                        self.emit_vex4_prefix(*d, *s, 2, 1, *v, 0, 3);
-                        self.emit_insn(&Insn::raw(&[0xF6, Self::modrm_reg_reg(*d, *s)]));
-                    } else {
+            // mulx: VEX.NDS.128.F2.0F38.W{0,1} F6 /r
+            // AT&T 序: `mulx src(r/m), dst1(vvvv), dst2(ModRM.reg)`。
+            // 内核 `lib/crypto/x86/curve25519.h` 写的是带内存源的 `mulxq 40(%rax), %r9, %rbx`；
+            // 旧分支只收 reg,reg,reg，且 W 硬编码 1（mulxl 会错编成 64 位）。
+            "mulx" | "mulxl" | "mulxq" if ops.len() == 3 => {
+                // W 跟操作数宽度/后缀走: q → 1, l → 0, 裸 mulx 看源寄存器宽度。
+                let w = match (&ops[0], mnemonic) {
+                    (_, "mulxq") => 1u8,
+                    (_, "mulxl") => 0u8,
+                    (AsmOperand::Reg(_, 64), _) => 1,
+                    _ => 0,
+                };
+                if let (AsmOperand::Reg(v, _vs), AsmOperand::Reg(d, _ds)) = (&ops[1], &ops[2]) {
+                    let (v, d) = (*v, *d);
+                    if v > 15 || d > 15 {
                         self.asm_reject("mulx needs GPR operands");
+                    } else {
+                        match &ops[0] {
+                            AsmOperand::Reg(s, _ss) if *s <= 15 => {
+                                self.emit_vex4_prefix(d, *s, 2, w, v, 0, 3);
+                                self.emit_insn(&Insn::raw(&[0xF6, Self::modrm_reg_reg(d, *s)]));
+                            },
+                            AsmOperand::Mem {
+                                disp,
+                                base,
+                                index,
+                                scale,
+                            } => {
+                                self.emit_vex4_prefix_x(
+                                    d,
+                                    index.unwrap_or(0),
+                                    *base,
+                                    2,
+                                    w,
+                                    v,
+                                    0,
+                                    3,
+                                );
+                                self.emit_insn(&Insn::raw(&[0xF6]));
+                                self.emit_asm_modrm_mem_only(d, *disp, *base, *index, *scale);
+                            },
+                            AsmOperand::SegMem {
+                                seg,
+                                disp,
+                                base,
+                                index,
+                                scale,
+                            } => {
+                                let (_code, pfx) = Self::seg_meta(*seg);
+                                self.emit_insn(&Insn::raw(&[pfx]));
+                                self.emit_vex4_prefix_x(
+                                    d,
+                                    index.unwrap_or(0),
+                                    *base,
+                                    2,
+                                    w,
+                                    v,
+                                    0,
+                                    3,
+                                );
+                                self.emit_insn(&Insn::raw(&[0xF6]));
+                                self.emit_asm_modrm_mem_only(d, *disp, *base, *index, *scale);
+                            },
+                            _ => self.asm_reject("mulx needs reg/mem source"),
+                        }
                     }
                 } else {
                     self.asm_reject("mulx needs reg, reg, reg");
@@ -3669,6 +3980,96 @@ impl Codegen {
                     }
                 } else {
                     self.asm_reject("adox needs reg, reg");
+                }
+            },
+
+            // ==== 宽度后缀兜底 ====
+            //
+            // 上面每一族都是逐条列 `*b/*w/*l/*q` 的，而内核里大量内联 asm 是意宏
+            // 按操作数宽度展开的（`arch/x86/kvm/emulate.c` 的 `EM_ASM_*`：一个
+            // `EM_ASM_2W(op)` 就同时生成 `opw/opl/opq` 三条，`EM_ASM_1SRC2` 还要再加
+            // `*b`），漏一条整 TU 就 E0311 —— 实测 emulate.c 一次报了 adcw/sbbw/xorw/
+            // testw/mulb/mulw/imulb/imulw/imull/imulq/divb/divw/idivb/idivw/imulw/imulq/
+            // notb/notw/negb/negw 共 10 组。
+            //
+            // 这里按「基名 + 末尾宽度字母」兜一层：宽度和 op 号交给**与上面同一批**
+            // 编码函数（emit_asm_alu / emit_asm_test / emit_asm_unary_rm / emit_asm_imul2），
+            // 不新开编码路径。只兜确定存在该宽度形式的四族（ALU、单操作数组、
+            // 双操作数 imul）；其余仍落到下面那条拒收——宁可报错也不能发宽度错的指令。
+            m if !m.is_empty()
+                && ops.len() <= 2
+                && Self::asm_width_suffix(m).is_some() =>
+            {
+                let (base, bits) = Self::asm_width_suffix(m).unwrap_or((m, 32));
+                let handled = match (base, ops.len()) {
+                    ("add", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 0, bits);
+                        true
+                    },
+                    ("or", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 1, bits);
+                        true
+                    },
+                    ("adc", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 2, bits);
+                        true
+                    },
+                    ("sbb", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 3, bits);
+                        true
+                    },
+                    ("and", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 4, bits);
+                        true
+                    },
+                    ("sub", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 5, bits);
+                        true
+                    },
+                    ("xor", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 6, bits);
+                        true
+                    },
+                    ("cmp", 2) => {
+                        self.emit_asm_alu(&ops[0], &ops[1], 7, bits);
+                        true
+                    },
+                    ("test", 2) => {
+                        self.emit_asm_test(&ops[0], &ops[1], bits);
+                        true
+                    },
+                    ("not", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 2, bits);
+                        true
+                    },
+                    ("neg", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 3, bits);
+                        true
+                    },
+                    ("mul", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 4, bits);
+                        true
+                    },
+                    ("imul", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 5, bits);
+                        true
+                    },
+                    ("div", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 6, bits);
+                        true
+                    },
+                    ("idiv", 1) => {
+                        self.emit_asm_unary_rm(&ops[0], 7, bits);
+                        true
+                    },
+                    ("imul", 2) => {
+                        self.emit_asm_imul2(&ops[0], &ops[1], bits);
+                        true
+                    },
+                    _ => false,
+                };
+                if !handled {
+                    self.asm_line_rejected = true;
                 }
             },
 
@@ -4370,8 +4771,17 @@ impl Codegen {
                     continue;
                 }
             }
-            if is_global
-                && !self.emit_asm_text
+            // `.globl`/`.global` 的登记**不能**用 `is_global` 过滤：GAS 的语义是「把
+            // 这个名字标成全局」——出现在哪条 asm 里都一样，尤其函数内联 asm。
+            //
+            // 命中过的形状：`arch/x86/include/asm/xen/hypercall.h:97` 的
+            // `__ADDRESSABLE_xen_hypercall` 把 `.global __SCK__xen_hypercall` 拼进
+            // **函数内联 asm**（`__HYPERCALL`）。函数内联 asm 走
+            // `emit_resolved_asm_lines(..., false)`，旧的 `is_global` 门槛把整条
+            // directive 丢掉 ⇒ symtab 里没有 `U __SCK__xen_hypercall` ⇒ objtool 报
+            // `static_call: can't find static_call_key symbol`（实测 arch/x86/xen/time.o）。
+            // 文件级 asm（`is_global=true`）与函数内联 asm 在这一行上语义相同。
+            if !self.emit_asm_text
                 && (trimmed.starts_with(".globl ") || trimmed.starts_with(".global "))
             {
                 if let Some(sym) = trimmed.split_whitespace().nth(1) {

@@ -94,8 +94,16 @@ pub fn parse_asm_operand_str(s: &str) -> AsmOperand {
             if let Ok(v) = i64::from_str_radix(hex, 16) {
                 return AsmOperand::Imm(v);
             }
+            // 满宽常量（0xFFFF_FFFF_FFFF_FFFF）：按 64 位补码折回 i64。
+            if let Ok(v) = u64::from_str_radix(hex, 16) {
+                return AsmOperand::Imm(v as i64);
+            }
         } else if let Ok(v) = rest.parse::<i64>() {
             return AsmOperand::Imm(v);
+        } else if let Ok(v) = rest.parse::<u64>() {
+            // 超 i64 的十进制字面量（`add $18446744073709551615, %0` = -1）：
+            // GAS 按宽度截成补码，不收 u64 会打成「符号」→ ALU 编不出来。
+            return AsmOperand::Imm(v as i64);
         }
         // 常量表达式形式的立即数（`$~0xfa1e0ff3`）：与 `constraint.rs` 里那份解析器同一口径。
         if let Some(v) = crate::codegen::x86_64::codegen::Codegen::eval_pure_numeric_arith(rest) {
@@ -189,8 +197,9 @@ fn strip_asm_seg_prefix(s: &str) -> (&str, Option<u8>) {
 /// seg_code for modrm reg field: 0=ES,1=CS,2=SS,3=DS,4=FS,5=GS
 /// prefix_byte for mov/push segment prefix
 fn parse_asm_seg(name: &str) -> Option<(u8, u8)> {
-    let n = name.strip_prefix('%').unwrap_or(name);
-    match n {
+    // GAS 的寄存器/段名不区分大小写
+    let n = name.strip_prefix('%').unwrap_or(name).to_ascii_lowercase();
+    match n.as_str() {
         "es" => Some((0, 0x26)),
         "cs" => Some((1, 0x2E)),
         "ss" => Some((2, 0x36)),
@@ -203,7 +212,10 @@ fn parse_asm_seg(name: &str) -> Option<(u8, u8)> {
 
 /// Parse AT&T register name → (reg_index, size_bits)
 fn parse_asm_reg(name: &str) -> Option<(u8, u8)> {
-    let n = name.strip_prefix('%').unwrap_or(name);
+    // GAS 的寄存器名不区分大小写（内核源里真的出现过 `%Zmm14`），先折成小写再查表；
+    // 符号名不走这个函数，不会被误折。
+    let n_lower = name.strip_prefix('%').unwrap_or(name).to_ascii_lowercase();
+    let n = n_lower.as_str();
     match n {
         // General purpose registers
         "rax" | "eax" | "ax" | "al" | "ah" => Some((0, 64)),
@@ -319,7 +331,7 @@ fn parse_asm_reg(name: &str) -> Option<(u8, u8)> {
 }
 
 /// Parse AT&T memory operand
-fn parse_asm_mem(s: &str) -> AsmOperand {
+pub(crate) fn parse_asm_mem(s: &str) -> AsmOperand {
     // `(sym)(%rip)`：GAS 允许把符号包在括号里。内核 `__WARN_bug_entry()` 的
     // `lea (2f)(%rip), %reg` 正是这种形状（`2:` 在 `__bug_table` 段）。旧解析把
     // 第一个 `(...)` 当寄存器间接，inner 变成 `sym)(%rip`，`parse_asm_reg` 失败后
@@ -351,7 +363,31 @@ fn parse_asm_mem(s: &str) -> AsmOperand {
     }
 
     // Format: [disp](%base[,%idx[,scale]])
-    let paren_pos = s.find('(').unwrap_or(s.len());
+    // 位移本身可以带括号：内核 `lib/raid/xor/x86/xor-sse.c` 的 `OFFS(x)` 宏展开成
+    // `16*(0 + 1)(%[p1])`。以前按「第一个 `(`」切分，`(0 + 1)` 被当成寻址组，disp
+    // 只剩 `16*` 折叠失败 → 整串退成 SymDisp（base 丢失，或直接判定非法操作数）。
+    // 改为从末尾向前找与收尾 `)` 配对的 `(`，那才是寻址组的开头。
+    let paren_pos = if s.ends_with(')') {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut start = s.len();
+        for i in (0..bytes.len()).rev() {
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        start = i;
+                        break;
+                    }
+                },
+                _ => {},
+            }
+        }
+        start
+    } else {
+        s.len()
+    };
     let disp_str = s[..paren_pos].trim();
     let rest = &s[paren_pos..];
 
@@ -448,10 +484,8 @@ mod tests {
     /// `arch/x86/lib/csum-copy_64.S` 那一族 `N*8(%rsp)` 位移必须是 `Mem`，不能变成一个
     /// 名叫 `0*8` 的「符号」。两层危害都钉住：数值对（`3*8` = 24）与 base 不得被丢。
     ///
-    /// 本用例**故意不含**带括号的四则式（如 `(4+1)*8(%rsp)`）：`parse_asm_mem` 用「第一个
-    /// `(`」切分位移与寻址寄存器，括号初值会被误判成寄存器组的开头（实测会退成
-    /// `disp=0, base=默认 rbp`）。那是这条切分算法自身的限制，与本缺陷无关；内核与
-    /// GAS 实际写的是不带外层括号的 `5*8(%rsp)` 一形。
+    /// 另含带括号的四则位移：内核 `lib/raid/xor/x86/xor-sse.c` 的 `OFFS(x)` 宏展开成
+    /// `16*(0+1)(%r12)`，寻址组必须从末尾配对，不能按第一个 `(` 切分。
     #[test]
     fn arithmetic_displacement_folds_and_keeps_base_register() {
         let rsp = parse_asm_reg("%rsp").map(|(r, _)| r).unwrap();
@@ -463,8 +497,32 @@ mod tests {
                 other => panic!("{text} 解析成了 {other:?}，不是 Mem（base 被丢了就是寻址错误）"),
             }
         }
-        // 括号四则式目前只能折到纯数值那一步；不能把括号串当符号发出去。
+        // 带括号的位移四则式：`16*(0+1)(%r12)` 必须折成 disp=16、base=r12。
+        let r12 = parse_asm_reg("%r12").map(|(r, _)| r).unwrap();
+        for (text, want) in [
+            ("16*(0 + 1)(%r12)", 16i32),
+            ("(4+1)*8(%rsp)", 40),
+            ("(8)(%rsp)", 8),
+        ] {
+            match parse_asm_operand_str(text) {
+                AsmOperand::Mem { disp, base, .. } => {
+                    let want_base = if text.contains("r12") { r12 } else { rsp };
+                    assert_eq!((disp, base), (want, want_base), "{text} 应折成 {want}");
+                },
+                other => panic!("{text} 解析成了 {other:?}，不是 Mem"),
+            }
+        }
         assert_eq!(fold_asm_disp_number("(4+1)*8"), Some(40));
+    }
+
+    /// 满宽立即数按 64 位补码收下：内核 `lib/crypto/x86/curve25519.h` 的常数时间 cswap
+    /// 写 `add $18446744073709551615, %0`（= -1），GAS 按宽度截断；不收 u64 就退成
+    /// 符号，整个 ALU 编不出来（`unsupported ALU operand pattern`）。
+    #[test]
+    fn full_width_immediate_folds_to_twos_complement() {
+        assert_eq!(parse_asm_operand_str("$18446744073709551615"), AsmOperand::Imm(-1));
+        assert_eq!(parse_asm_operand_str("$0xffffffffffffffff"), AsmOperand::Imm(-1));
+        assert_eq!(parse_asm_operand_str("$9223372036854775808"), AsmOperand::Imm(i64::MIN));
     }
 
     /// 真符号位移仍走 `SymDisp` 兼底：不能把 `foo+1` 当数值折成 `1`（那是静默错值）。

@@ -1,5 +1,46 @@
 // included from tests/integration.rs — not a standalone cargo target
 
+/// GCC 把「const 局部 + 常量初值」当 ICE 用只在优化档位下成立（`-O2` 过、`-O0` 报
+/// “expression in static assertion is not constant”）。内核
+/// `drivers/nvme/common/auth.c` 的 `const size_t label_len = sizeof(label) - 1;`
+/// 后接 `static_assert(label_len <= 255)` 就是靠这个口径编过的；dcc 以 `-O2` 编
+/// 内核，解析期静态断言按同一口径折（可见 const 局部值表）。
+#[test]
+fn static_assert_accepts_const_local_with_constant_initialiser() {
+    let output = run_syntax_test(
+        "static-assert-const-local",
+        "int f(void)\n\
+         {\n\
+             static const char label[] = \"tls13 nvme-tls-psk\";\n\
+             const unsigned long label_len = sizeof(label) - 1;\n\
+             _Static_assert(label_len <= 255, \"label too long\");\n\
+             return (int)label_len;\n\
+         }\n",
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 反过来：运行时值不能进常量表，否则假的静态断言会被当成真。
+#[test]
+fn static_assert_rejects_runtime_variable() {
+    let output = run_syntax_test(
+        "static-assert-runtime-var",
+        "int f(int n)\n\
+         {\n\
+             _Static_assert(n <= 255, \"runtime value\");\n\
+             return n;\n\
+         }\n",
+    );
+    assert!(
+        !output.status.success(),
+        "runtime value must not be folded into a constant"
+    );
+}
+
 #[test]
 fn failed_static_assert_is_a_hard_error() {
     // 🟢 `D788`：条件折得出且折成 0 ⇒ gcc `rc=1` 且不落产物。旧形把这降级成警告 W0010
@@ -283,6 +324,49 @@ int main(void) { return (int)(__savesegment_ds() + __savesegment_cs()); }
     // ## 应被令牌拼接
     assert!(text.contains("__savesegment_ds"), "paste 'ds' missing: {text}");
     assert!(text.contains("__savesegment_cs"), "paste 'cs' missing: {text}");
+}
+
+/// 自引用宏名作为实参传进外层宏后必须仍然“涂蓝”（C11 6.10.3.4：被跳过的宏名
+/// token 此后不可再被替换），而 `##` 把它拼成**新 token** 后又是可展开的。
+///
+/// 两个站点：
+/// * `drivers/scsi/esp_scsi.c`：`#define esp_read8(REG) esp->ops->esp_read8(esp, REG)`
+///   在 `ESP_FAMILY(esp_read8(ESP_UID))` 里先作为实参展开，代换进 ESP_FAMILY
+///   替换体后重扫时禁用集换成了 {ESP_FAMILY}，旧实现于是把成员名 `esp_read8`
+///   当成新调用、收到 2 个实参而误报 E0211。
+/// * `include/linux/minmax.h`：`min(x,y)` 把已涂蓝的 `min` 传给 `__cmp(op,...)`
+///   去 `__cmp_op_##op`；拼接产物 `__cmp_op_min` 必须继续展开成 `<`。
+#[test]
+fn paint_blue_survives_argument_substitution_and_paste() {
+    let src = r#"
+#define rd(REG) p->ops->rd(p, REG)
+#define FAM(x) (((x) >> 4) & 0x0f)
+int a = FAM(rd(1));
+
+#define cmpop_min <
+#define cmp(op, x, y) ((x) cmpop_##op (y) ? (x) : (y))
+#define once(op, x, y) ({ int ux = (x); int uy = (y); cmp(op, ux, uy); })
+#define twice(op, x, y) once(op, x, y)
+#define mymin(x, y) twice(min, x, y)
+int b = mymin(2, 3);
+"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-E", "-x", "c", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn dcc");
+    child.stdin.as_mut().unwrap().write_all(src.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 涂蓝的成员名不得被当成宏调用（错就会报 E0211 或留下占位符）。
+    assert!(text.contains("p->ops->rd(p, 1)"), "painted member call broken: {text}");
+    assert!(!text.contains('\u{3}'), "paint placeholder leaked into output: {text}");
+    // 拼出的新 token 仍可展开。
+    assert!(!text.contains("cmpop_min"), "pasted macro name left unexpanded: {text}");
+    assert!(text.contains("(ux) < (uy)"), "pasted token did not expand to '<': {text}");
 }
 
 /// #pragma pack / weak / STDC FENV_ACCESS / GCC diagnostic
@@ -2330,5 +2414,238 @@ int main(void) {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "<stdfloat.h> typedefs 应正确参与运算");
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// #define 落在函数式宏调用的实参中间：指令在扫描实参时立即执行，
+/// 实参在收尾 ')' 处一次性展开（C11 6.10.3.1）。预处理若在指令处切段，
+/// 宏调用会只看到前半截实参，后半截与 ')' 原样漏出（E0003）。
+/// 内核实例：drivers/gpu/drm/nouveau/include/nvif/ioctl.h 在
+/// struct_group_tagged(...) 实参里插 #define NVIF_IOCTL_V0_*。
+#[test]
+fn define_directive_inside_macro_arguments() {
+    let src = r#"
+#define TAG_(T) T
+#define GROUP_(TAG, NAME, ATTRS, MEMBERS...) \
+    union { \
+        struct { MEMBERS } ATTRS; \
+        struct TAG_(TAG) { MEMBERS } ATTRS NAME; \
+    } ATTRS
+#define GROUP(TAG, NAME, MEMBERS...) GROUP_(TAG, NAME, , MEMBERS)
+
+#define VAL 7
+struct s {
+    GROUP(hdr, __hdr,
+#define NAME_OFFSET 1
+        unsigned char version;
+        unsigned long token;
+    );
+    unsigned char data[];
+};
+
+int main(void) {
+    struct s v;
+    v.version = VAL;
+    v.__hdr.token = sizeof(v.__hdr);
+    return (v.version == 7 && v.__hdr.token == 16
+            && sizeof(v) == 16) ? 0 : 1;
+}
+"#;
+    let (output, exe) = run_compile_and_run("pp-define-inside-macro-args", src);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "宏实参里的 #define 后成员列表/布局不对");
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// 跨边界宏调用的链需要**多轮**重扫，两轮不够。
+///
+/// 函数式宏的替换体若以宏名结尾、实参表留在替换体外，展开结果要重扫
+/// 才能接成新调用；而新展开出的替换体又可能再留下跨边界调用。
+/// 下面是 nouveau push.h 的 PUSH_MTHD 派发链简化版（保留真实宏体形状）：
+///   PUSH_MTHD → PUSH_NV →(## 选 PUSH_NV_4)→ PUSH_NVSQ → PUSH
+///   →(## 选 PUSH_4D)→ PUSH_4 →…→ PUSH_1 →(## 拼 PUSH_MTHD_HDR)
+/// 旧实现只重扫一轮，实测 chan906f.c 残留 `PUSH_4D(,MTHD, …)` 报
+/// E0006 expected expression, got Comma。
+#[test]
+fn cross_boundary_macro_chain_needs_iterative_rescan() {
+    let src = r##"
+#define PUSH_ASSERT(c, m) do { } while (0)
+#define PUSH_HDR(p,o,n,f,s,m,c) do { } while (0)
+#define PUSH_DATA__(p, d, f, ...) do { (void)(d); } while (0)
+#define PUSH_MTHD_INC 4:4
+#define PUSH_DATA_(X,p,m,i0,i1,d,s,f,a...) PUSH_DATA__((p), (d), "-> "#m f, ##a)
+#define PUSH_1(X,f,ds,n,o,p,s,mA,dA) do {                             \
+	PUSH_##o##_HDR((p), s, mA, (ds)+(n));                         \
+	PUSH_##f(X, (p), X##mA, 1, o, (dA), ds, "");                  \
+} while(0)
+#define PUSH_2(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
+	PUSH_ASSERT((mB) - (mA) == (1?PUSH_##o##_INC), "mthd1");      \
+	PUSH_1(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
+	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
+} while(0)
+#define PUSH_3(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
+	PUSH_ASSERT((mB) - (mA) == (0?PUSH_##o##_INC), "mthd2");      \
+	PUSH_2(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
+	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
+} while(0)
+#define PUSH_4(X,f,ds,n,o,p,s,mB,dB,mA,dA,a...) do {                  \
+	PUSH_ASSERT((mB) - (mA) == (0?PUSH_##o##_INC), "mthd3");      \
+	PUSH_3(X, DATA_, 1, (ds) + (n), o, (p), s, X##mA, (dA), ##a); \
+	PUSH_##f(X, (p), X##mB, 0, o, (dB), ds, "");                  \
+} while(0)
+#define PUSH_1D(X,o,p,s,mA,dA) PUSH_1(X, DATA_, 1, 0, o, (p), s, X##mA, (dA))
+#define PUSH_2D(X,o,p,s,mA,dA,mB,dB) PUSH_2(X, DATA_, 1, 0, o, (p), s, X##mB, (dB), X##mA, (dA))
+#define PUSH_3D(X,o,p,s,mA,dA,mB,dB,mC,dC) PUSH_3(X, DATA_, 1, 0, o, (p), s, X##mC, (dC), X##mB, (dB), X##mA, (dA))
+#define PUSH_4D(X,o,p,s,mA,dA,mB,dB,mC,dC,mD,dD) PUSH_4(X, DATA_, 1, 0, o, (p), s, X##mD, (dD), X##mC, (dC), X##mB, (dB), X##mA, (dA))
+#define PUSH_(A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,IMPL,...) IMPL
+#define PUSH(A...) PUSH_(A, PUSH_10P, PUSH_10D,          \
+			    PUSH_9P , PUSH_9D,           \
+			    PUSH_8P , PUSH_8D,           \
+			    PUSH_7P , PUSH_7D,           \
+			    PUSH_6P , PUSH_6D,           \
+			    PUSH_5P , PUSH_5D,           \
+			    PUSH_4P , PUSH_4D,           \
+			    PUSH_3P , PUSH_3D,           \
+			    PUSH_2P , PUSH_2D,           \
+			    PUSH_1P , PUSH_1D)(, ##A)
+#define PUSH_NV_1(X,o,p,c,mA,d...) PUSH_##o(p,c,c##_##mA,d)
+#define PUSH_NV_2(X,o,p,c,mA,dA,mB,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,d)
+#define PUSH_NV_3(X,o,p,c,mA,dA,mB,dB,mC,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,dB, c##_##mC,d)
+#define PUSH_NV_4(X,o,p,c,mA,dA,mB,dB,mC,dC,mD,d...) PUSH_##o(p,c,c##_##mA,dA, c##_##mB,dB, c##_##mC,dC, c##_##mD,d)
+#define PUSH_NV_(A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,IMPL,...) IMPL
+#define PUSH_NV(A...) PUSH_NV_(A, PUSH_NV_10, PUSH_NV_10,       \
+				  PUSH_NV_9 , PUSH_NV_9,        \
+				  PUSH_NV_8 , PUSH_NV_8,        \
+				  PUSH_NV_7 , PUSH_NV_7,        \
+				  PUSH_NV_6 , PUSH_NV_6,        \
+				  PUSH_NV_5 , PUSH_NV_5,        \
+				  PUSH_NV_4 , PUSH_NV_4,        \
+				  PUSH_NV_3 , PUSH_NV_3,        \
+				  PUSH_NV_2 , PUSH_NV_2,        \
+				  PUSH_NV_1 , PUSH_NV_1)(, ##A)
+#define PUSH_NVSQ(A...) PUSH(MTHD, ##A)
+#define PUSH_MTHD_HDR(p,c,m,n) PUSH_HDR(p, INC_METHOD, "incr", "size %d", PUSH906F_SUBC_##c, m, n)
+#define PUSH_MTHD(A...) PUSH_NV(NVSQ, ##A)
+#define PUSH906F_SUBC_NV906F 0
+#define NV906F_SEMAPHOREA 0x10
+#define NV906F_SEMAPHOREB 0x14
+#define NV906F_SEMAPHOREC 0x18
+#define NV906F_SEMAPHORED 0x1C
+void f(void *push, unsigned addr, unsigned data) {
+    PUSH_MTHD(push, NV906F, SEMAPHOREA, 1, SEMAPHOREB, 2, SEMAPHOREC, 3, SEMAPHORED, 4);
+}
+"##;
+    let output = run_syntax_test("pp-cross-boundary-chain", src);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// 对象式宏的替换体里也要执行 `##`（C11 6.10.3.3 对两类宏都适用；
+/// `##` 的操作数**不做**宏展开，所以拼的是原始 token `RATES` 而不是 `3`）。
+/// 内核实例：`drivers/usb/gadget/function/f_uac1.c` 把
+/// `DECLARE_UAC_FORMAT_TYPE_I_DISCRETE_DESC(UAC_MAX_RATES)` 声明出来的
+/// tag 用 `#define uac_format_type_i_discrete_descriptor \
+///  uac_format_type_i_discrete_descriptor_##UAC_MAX_RATES` 别名回去；
+/// 旧实现把 `##` 原样留在替换体里（E0004 expected identifier, got Hash）。
+#[test]
+fn object_like_macro_paste_in_replacement() {
+    let src = r#"
+#define RATES 3
+#define DECLARE_DESC(n) struct desc_##n { int freq[n]; }
+DECLARE_DESC(RATES);
+#define desc_type desc_##RATES
+static struct desc_type d = { { 1, 2, 3 } };
+int main(void) {
+    return (sizeof(d.freq) == 12 && d.freq[2] == 3) ? 0 : 1;
+}
+"#;
+    let (output, exe) = run_compile_and_run("pp-object-like-paste", src);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "对象式宏替换体里的 ## 没有拼成标识符");
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// GNU comma elision `,##A` 的**非空**语义：逗号 + A 原样展开（A 可以是
+/// 多个逗号分隔的实参），既不做 token 粘贴、也不套拼接保护标记。
+///
+/// 形状取自 `drivers/gpu/drm/nouveau/include/nvhw/drf.h`：
+/// `DRF_TD(A...) DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)(X, ##A)`，以及
+/// `nouveau_bo.h` 的 `NVBO_TD32(A...) DRF_TD(NVBO_RD32_, ##A)`。
+/// 旧实现把 A 展开后的整个实参串包进 `\x01..\x02` 保护标记，调用点的
+/// 实参切分只数得到 1 个 → "DRF_TD_ requires 11 arguments, but only 3
+/// given"，连带 nouveau dispnv50 (core507d/base507c/ovly827e) 与 tegra
+/// 全组 E0006。真实调用是 7 个参数（走 DRF_TD_N 分支），这里一并验证
+/// 展开后的值语义（`d##_##r` 等三重拼接仍成立）。
+#[test]
+fn variadic_comma_elision_keeps_args_separate() {
+    let src = r#"
+#define NVVAL_TEST_X(a, f, cmp, v) ((void)(f), ((a) cmp (v)))
+#define DRF_RD_X(e, p, o, d) (d)
+#define DRF_TD_N(X, e, p, o, d, r, f, cmp, v) \
+    NVVAL_TEST_X(DRF_RD_X(e, (p), (o), d##_##r), d##_##r##_##f, cmp, d##_##r##_##f##_##v)
+#define DRF_TD_I(X, e, p, o, d, r, i, f, cmp, v) 0
+#define DRF_TD_(X, _1, _2, _3, _4, _5, _6, _7, _8, _9, IMPL, ...) IMPL
+#define DRF_TD(A...) DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)(X, ##A)
+#define NVBO_RD32_(bo, off) 0
+#define NVBO_TD32(A...) DRF_TD(NVBO_RD32_, ##A)
+enum { N1_C0 = 1, N1_C0_DONE = 1, N1_C0_DONE_TRUE = 1 };
+int main(void) {
+    int bo = N1_C0;
+    int r = NVBO_TD32(&bo, 0, N1, C0, DONE, ==, TRUE);
+    return r == 1 ? 0 : 1;
+}
+"#;
+    let (output, exe) = run_compile_and_run("pp-comma-elision", src);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, ",##A 非空时应把 A 的多个实参原样并入调用点参数列表");
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// `##__VA_ARGS__` / `,##A` 插入的实参文本不得被后续 replace_all_params
+/// 二次替换：实参里的独立标识符与宏形参同名时（内核 `dev_err(dev, fmt, ...)`
+/// 两层转发下的 `daifmt->fmt`），旧实现会把 `daifmt->fmt` 的 `fmt` 改写成
+/// 格式串实参，得到 `daifmt->"%s: ..."`。
+///
+/// 站点：`drivers/gpu/drm/mediatek/mtk_hdmi_common.c` 的 E0004
+/// (expected identifier, got StringLit) 与 meson 的 E0004 (got Amp)。
+#[test]
+fn va_args_inserted_text_not_parameter_substituted() {
+    let src = r#"
+struct disp_fmt { int fmt; };
+static int sink(void *d, const char *f, ...) { (void)d; (void)f; return 0; }
+#define INNER(dev, fmt, ...) sink(dev, fmt, ##__VA_ARGS__)
+#define OUTER(dev, fmt, ...) INNER(dev, fmt, ##__VA_ARGS__)
+int main(void) {
+    struct disp_fmt daifmt = { 7 };
+    OUTER((void *)0, "%d\n", daifmt.fmt);
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("pp-vaargs-no-resubst", src);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0);
     let _ = std::fs::remove_file(&exe);
 }

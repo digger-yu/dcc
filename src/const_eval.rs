@@ -71,6 +71,33 @@ pub fn eval(expr: &Expr) -> ConstEvalResult {
     }
 }
 
+/// 带「const 局部变量值表」的整数求值入口。
+///
+/// C 标准不把 const 局部变量算进 ICE，但 GCC 在 `-O2` 下会折它们（`-O0` 不折）。
+/// 内核里 `const size_t n = sizeof(arr) - 1; _Static_assert(n <= 255);` 这种写法
+/// （`drivers/nvme/common/auth.c`）因此只在优化档位下过；dcc 以 `-O2` 编内核，
+/// 解析期的静态断言就该按同一口径折。调用方把**当前可见的 const 局部**登记成
+/// 名字→值，这里走 [`eval_with_env`] 的查表臂；表为空时等价于 [`eval`]。
+pub fn eval_with_locals(
+    expr: &Expr,
+    locals: &HashMap<String, i128>,
+    fenv_access: bool,
+) -> ConstEvalResult {
+    if locals.is_empty() {
+        return eval(expr);
+    }
+    let env: HashMap<String, ConstValue> = locals
+        .iter()
+        .map(|(k, v)| (k.clone(), ConstValue::Int(*v)))
+        .collect();
+    match eval_with_env(expr, &env, fenv_access) {
+        Ok(ConstValue::Int(v)) => Ok(v),
+        Ok(ConstValue::Float(f)) => Ok(f.as_f64() as i128),
+        Ok(_) => Err(ConstEvalError::NotConstant),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEvalError> {
     match expr {
         Expr::Int { v, .. } => Ok(ConstValue::Int(*v)),
@@ -115,6 +142,22 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             },
             fenv_access,
         ),
+        // 二维数组的行 `arr[i]` 同样退化为首元素地址 (C11 6.3.2.1p3)：
+        // `const u8 *p = regs2[3];` 等价 `&regs2[3][0]`，是链接期可重定位常量。
+        // 缺这一臂时内核 `drivers/clk/qcom/dispcc-*.c` 的
+        // `.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_*]`（二维 `const u8`
+        // 表的一行）被 E1006 拒掉；与上面 Member 臂同一个退化口径。
+        Expr::Index {
+            ty: Type::Array(_, _),
+            ..
+        } => eval_full(
+            &Expr::AddrOf {
+                e: Box::new(expr.clone()),
+                ty: Type::Ptr(Box::new(crate::ast::QualType::new(expr.ty()))),
+                span: crate::diagnostics::Span::point("", 0, 0),
+            },
+            fenv_access,
+        ),
         Expr::String { data, .. } => {
             // 字符串字面量: 编译器生成的 label 与 codegen 中的 rodata 标签对齐
             // 调用方需要确保同源字符串复用同一 label
@@ -124,13 +167,8 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 label,
             })
         },
-        // `D743`：值位上一枚**类型仍然是数组**的下标表达式，C 的 decay 就是「取它自己的地址」。
-        // 实测 gcc 收 12 形（`int arr[2][2]; int *p = arr[1];`、`int *p = arr[1] + 1;`、
-        // `struct S { int a[2][2]; }; struct S s; int *p = s.a[1];`、`int *p = *arr + 1;`），
-        // 本站旧形全交 `E1006` ⇒ 过拒把真程序判死。
-        // 地址本体**不另算**：直接借下面 `&arr[i]` 那一路（同一枚 `pointee_byte_scale` 缩放）。
-        // 边界看清：`int a[4]; int v = a[0];` 里 `a[0]` 的**类型是 int** ⇒ 不进这一臂，
-        // 仍是「取一枚对象的值」⇒ 照旧不算常量表达式（那一格是 🔴 `D742`）。
+        // `D743`: a value-position subscript still typed as an array decays
+        // to its address; reuse the `&arr[i]` path below.
         e @ Expr::Index { .. } if matches!(e.ty(), Type::Array(..)) => eval_full(
             &Expr::AddrOf {
                 e: Box::new(e.clone()),
@@ -139,6 +177,48 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             },
             fenv_access,
         ),
+        // String-literal subscript `"abc"[i]` is a C23 integer constant
+        // expression. Keep the kernel executor case (kunit) compiling.
+        Expr::Index { arr, idx, .. } if matches!(arr.as_ref(), Expr::String { .. }) => {
+            let i = eval(idx)?;
+            let (data, elem_ty) = match arr.as_ref() {
+                Expr::String { data, ty, .. } => (
+                    data,
+                    match ty {
+                        Type::Ptr(inner) => inner.base.clone(),
+                        other => other.clone(),
+                    },
+                ),
+                _ => unreachable!(),
+            };
+            if i < 0 {
+                return Ok(ConstValue::Int(0));
+            }
+            let size = elem_ty.size().max(1).min(8);
+            let off = (i as usize).saturating_mul(size);
+            if off >= data.len() {
+                return Ok(ConstValue::Int(0));
+            }
+            let mut buf = [0u8; 8];
+            let avail = (data.len() - off).min(size);
+            buf[..avail].copy_from_slice(&data[off..off + avail]);
+            let v: i128 = if size == 1 || is_unsigned_int_ty(&elem_ty) {
+                match size {
+                    2 => u16::from_le_bytes([buf[0], buf[1]]) as i128,
+                    4 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i128,
+                    8 => u64::from_le_bytes(buf) as i128,
+                    _ => buf[0] as i128,
+                }
+            } else {
+                match size {
+                    2 => i16::from_le_bytes([buf[0], buf[1]]) as i128,
+                    4 => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i128,
+                    8 => i64::from_le_bytes(buf) as i128,
+                    _ => buf[0] as i8 as i128,
+                }
+            };
+            Ok(ConstValue::Int(v))
+        },
         Expr::AddrOf { e, .. } => match e.as_ref() {
             Expr::Ident { name, .. } => Ok(ConstValue::Addr {
                 name: name.name.clone(),
@@ -207,11 +287,6 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             } => {
                 if *is_arrow {
                     // Arrow form: ptr->field is (*ptr).field
-                    // Evaluate the pointer as an address constant
-                    let base_addr = match eval_full(expr, fenv_access)? {
-                        ConstValue::Addr { name, offset } => (name, offset),
-                        _ => return Err(ConstEvalError::NotConstant),
-                    };
                     // Look up field in the pointee struct/union
                     let pointee_ty = expr.ty();
                     let struct_ty = match &pointee_ty {
@@ -229,11 +304,34 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                         },
                         _ => return Err(ConstEvalError::NotConstant),
                     };
+                    // Evaluate the pointer as an address constant
+                    let base_addr = match eval_full(expr, fenv_access)? {
+                        ConstValue::Addr { name, offset } => (name, offset),
+                        // `((T *)0)->m` / `((T *)const)->m`: 基址是整数常量（空指针
+                        // 转换只是地址 0），成员地址就是 该整数 + 字段偏移 —— 整型
+                        // 常量表达式。`(unsigned long)&((T*)0)->m / sizeof(void*)`
+                        // 是 `"i"` 约束里常见的 offsetof 写法 (analyzer 的
+                        // asm-x86-linux-cpuid-paravirt-2.c)，旧实现把基址交给
+                        // 后端兜底成 0，地址整体丢失。
+                        ConstValue::Int(v) => {
+                            return Ok(ConstValue::Int(v + field_offset as i128));
+                        },
+                        _ => return Err(ConstEvalError::NotConstant),
+                    };
                     return Ok(ConstValue::Addr {
                         name: base_addr.0,
                         offset: base_addr.1 + field_offset as i128,
                     });
                 }
+                // 计算字段在结构体内的偏移
+                let field_offset = match &expr.ty() {
+                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+                        crate::ast::find_field(fields, &field.name)
+                            .map(|(f, extra_off)| f.offset + extra_off)
+                            .ok_or(ConstEvalError::NotConstant)?
+                    },
+                    _ => return Err(ConstEvalError::NotConstant),
+                };
                 // 递归求基地址: 必须是 &ident.field1.field2... 形式
                 let base_addr = match eval_full(
                     &Expr::AddrOf {
@@ -244,14 +342,10 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                     fenv_access,
                 )? {
                     ConstValue::Addr { name, offset } => (name, offset),
-                    _ => return Err(ConstEvalError::NotConstant),
-                };
-                // 计算字段在结构体内的偏移
-                let field_offset = match &expr.ty() {
-                    Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
-                        crate::ast::find_field(fields, &field.name)
-                            .map(|(f, extra_off)| f.offset + extra_off)
-                            .ok_or(ConstEvalError::NotConstant)?
+                    // `(*(T *)0).m` 与 arrow 臂同源: 基址是整数常量时结果是
+                    // 该整数 + 字段偏移 (见上方 arrow 臂的根因说明)。
+                    ConstValue::Int(v) => {
+                        return Ok(ConstValue::Int(v + field_offset as i128));
                     },
                     _ => return Err(ConstEvalError::NotConstant),
                 };
@@ -328,6 +422,12 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 },
                 UnOp::Not => match v {
                     ConstValue::Int(i) => Ok(ConstValue::Int((i == 0) as i128)),
+                    // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
+                    // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
+                    // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
+                    ConstValue::Str { .. } | ConstValue::Addr { .. } => {
+                        Ok(ConstValue::Int(0))
+                    },
                     _ => Err(ConstEvalError::NotConstant),
                 },
                 UnOp::BitNot => match v {
@@ -688,7 +788,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             Err(ConstEvalError::NotConstant)
         },
         Expr::Assign {
-            l: _,
+            l,
             r,
             op: _,
             ty,
@@ -704,6 +804,18 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             // 也已在 parser 展开成 `target = (target op rhs)`，所以这里只要按
             // 左值类型收口即可。左值是 `_Bool` 时归一化为 0/1（6.3.1.2p1）：
             // `v = (lb = 0x200)` 必须得 1，按原值传播就会得到 512（§5.30）。
+            //
+            // 【位域左值拒绝求值】位域不是独立类型：赋值表达式的值是**写回该位域后**
+            // 再读出的值 —— 先截断到 bit_width、再按字段符号性扩展（C11 6.5.16p3），
+            // 而 `ty` 只是字段的声明类型（`int`），上面那条「按左值类型收口」收不住它。
+            // 这里不做 store，算不出那个值；旧实现直接返回 RHS，于是
+            // `(l.m = 1081) == 1081`（`signed int m:11`）被折成常量真，-O1 把 abort
+            // 那一臂以外的代码连同那次 store 一起删掉（实测
+            // gcc.c-torture/execute/921016-1.c；`while ((x = 0));` 式的条件求值删除
+            // 同族）。宁可判 NotConstant，让运行期代码发出来。
+            if lvalue_is_bitfield_member(l) {
+                return Err(ConstEvalError::NotConstant);
+            }
             let v = eval_full(r, fenv_access)?;
             if matches!(ty, Type::Bool) {
                 return Ok(ConstValue::Int(if truthy_value(&v)? { 1 } else { 0 }));
@@ -1528,6 +1640,12 @@ fn eval_with_env(
                 },
                 UnOp::Not => match v {
                     ConstValue::Int(i) => Ok(ConstValue::Int((i == 0) as i128)),
+                    // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
+                    // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
+                    // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
+                    ConstValue::Str { .. } | ConstValue::Addr { .. } => {
+                        Ok(ConstValue::Int(0))
+                    },
                     _ => Err(ConstEvalError::NotConstant),
                 },
                 UnOp::BitNot => match v {
@@ -1778,6 +1896,29 @@ pub fn truth_by_int_range(e: &Expr) -> Option<bool> {
     }
 }
 
+/// 左值是不是位域成员（`s.m` / `p->m` / `arr[i].m`；嵌套成员只取最外层字段，
+/// 内层基类型已经是那条 Member 的 `ty()`，与 `expr_bitfield_width` 同一判法）。
+fn lvalue_is_bitfield_member(e: &Expr) -> bool {
+    let Expr::Member {
+        expr: inner, field, ..
+    } = e
+    else {
+        return false;
+    };
+    let inner_ty = inner.ty();
+    let struct_ty = match &inner_ty {
+        Type::Ptr(p) => &p.base,
+        Type::Array(elem, _) => &elem.base,
+        other => other,
+    };
+    match struct_ty {
+        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => find_field(fields, &field.name)
+            .map(|(f, _)| f.bit_width.is_some())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// 按类型规范化整数值: 有符号类型截断到位宽后符号扩展, 无符号
 /// 类型截断到位宽 (零扩展, 结果非负)。使 i128 承载的常量值与其
 /// C 类型宽度语义一致 (如 UInt 上下文中的 -1 → 4294967295)。
@@ -1893,14 +2034,53 @@ fn arith_binop_values(
             },
             _ => Err(ConstEvalError::NotConstant),
         },
-        BinOp::Lt => cmp_binop_values(l, r, lv, rv, |a, b| (a < b) as i128),
-        BinOp::Gt => cmp_binop_values(l, r, lv, rv, |a, b| (a > b) as i128),
-        BinOp::Le => cmp_binop_values(l, r, lv, rv, |a, b| (a <= b) as i128),
-        BinOp::Ge => cmp_binop_values(l, r, lv, rv, |a, b| (a >= b) as i128),
-        BinOp::EqEq => cmp_binop_values(l, r, lv, rv, |a, b| (a == b) as i128),
-        BinOp::Ne => cmp_binop_values(l, r, lv, rv, |a, b| (a != b) as i128),
+        BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+            // 地址常量 vs 空指针常量：`(fn == (fn_type)NULL) ? fn : fn` 是内核
+            // `_OF_DECLARE` 的静态初始化器形状（`include/linux/of.h:1591`，
+            // 实测 `kernel/dma/contiguous.c` 的 `__of_table_cma` 被 E1006 拒掉）。
+            // `&obj` 建不出空指针（C11 6.3.2.3p3），比较结果在链接前就确定。
+            if let Some(v) = addr_vs_null_cmp(op, &lv, &rv) {
+                return Ok(ConstValue::Int(v));
+            }
+            cmp_binop_values(l, r, lv, rv, |a, b| match op {
+                BinOp::Lt => (a < b) as i128,
+                BinOp::Gt => (a > b) as i128,
+                BinOp::Le => (a <= b) as i128,
+                BinOp::Ge => (a >= b) as i128,
+                BinOp::EqEq => (a == b) as i128,
+                _ => (a != b) as i128,
+            })
+        },
         _ => Err(ConstEvalError::NotConstant),
     }
+}
+
+/// 地址常量与空指针常量的比较折叠。
+///
+/// 只接「一侧是地址常量、另一侧是整数 0」这一形：`&obj != 0` 在链接前就为真
+/// （C11 6.3.2.3p3），而 `&a == &b` 这类跨符号顺序不可知，必须留给后端。
+/// 调用方已在比较臂里，`op` 必为六种比较之一。
+fn addr_vs_null_cmp(op: BinOp, lv: &ConstValue, rv: &ConstValue) -> Option<i128> {
+    let addr_is_left = matches!(lv, ConstValue::Addr { .. });
+    let is_addr_vs_null = match (lv, rv) {
+        (ConstValue::Addr { .. }, ConstValue::Int(0)) => true,
+        (ConstValue::Int(0), ConstValue::Addr { .. }) => true,
+        _ => false,
+    };
+    if !is_addr_vs_null {
+        return None;
+    }
+    // 地址非零：`<` 恒假，`>`/`!=`/`>=` 恒真，`==`/`<=` 恒假。
+    // 交换了左右侧时 `a < b` 与 `b > a` 同值，所以只需按「地址在左」翻译。
+    let (lt, gt) = if addr_is_left { (false, true) } else { (true, false) };
+    Some(match op {
+        BinOp::Lt => lt as i128,
+        BinOp::Gt => gt as i128,
+        BinOp::Le => lt as i128,
+        BinOp::Ge => gt as i128,
+        BinOp::EqEq => 0,
+        _ => 1,
+    })
 }
 
 /// 类型感知的整数比较: 在【公共类型】里求值 (C11 6.3.1.8)。
@@ -2128,6 +2308,16 @@ fn cmp_values<F: Fn(f64, f64) -> i128>(
     r: ConstValue,
     f: F,
 ) -> Result<ConstValue, ConstEvalError> {
+    // LongDouble / Float128 不做编译期比较折叠: 宿主无 80-bit / 128-bit
+    // 运算, 降级到 f64 会把仅尾数低位不同的两个值判成相等 (与解释器
+    // 对该类型的真实比较结果相反)。与 fold_float / mod_values 同口径。
+    let wide = |v: &ConstValue| match v {
+        ConstValue::Float(c) => c.is_long_double() || c.is_float128(),
+        _ => false,
+    };
+    if wide(&l) || wide(&r) {
+        return Err(ConstEvalError::NotConstant);
+    }
     // 提升到 f64 比较; 整数/整数走 i128 -> f64 精确
     let a = l.as_float().ok_or(ConstEvalError::NotConstant)?;
     let b = r.as_float().ok_or(ConstEvalError::NotConstant)?;
@@ -2151,7 +2341,8 @@ pub fn const_str_id(data: &[u8]) -> u64 {
 /// 支持十进制 / 0x / 0X / 0b / 0B / 八进制, 后缀 u/l/ll/U/L 忽略。
 /// 仅用于 __builtin_* 折叠等需要从字面量文本构造常量的场景。
 pub fn eval_int_lit(s: &str) -> Option<i128> {
-    // 规则不在这里复制 —— 单一真源见 [`crate::cpp::const_text::parse_integer_literal_text`]。
+    // Integer literal text has a single source of truth in the C++ front end;
+    // it already handles all integer suffixes and C23 digit separators.
     crate::cpp::const_text::parse_integer_literal_text(s)
 }
 
@@ -2457,31 +2648,74 @@ pub fn unwrap_string_cast(e: &Expr) -> &Expr {
     }
 }
 
-/// 编译期 `__builtin_object_size(ptr, type)` 求值。
-/// 未知时返回 `None`，调用方应回退为 `(size_t)-1`。
-pub fn object_size(ptr: &Expr, type_arg: i128) -> Option<i128> {
-    let mode = type_arg.clamp(0, 3);
-    // `&obj` 要的就是 `obj` 这个对象的大小；裸指针/裸变量身上没有「对象大小」可言，
-    // 两者必须分开问（`addressed`）。强制转换只是个壳，剥掉重问即可。
-    match ptr {
-        Expr::AddrOf { e, .. } => object_size_of(e, mode, true),
-        Expr::Cast { e, .. } => object_size(e, type_arg),
-        other => object_size_of(other, mode, false),
+/// `__builtin_object_size` / `__builtin_dynamic_object_size` 无法证明对象大小时的返回值：
+/// `type & 2 == 0`（「最大已知大小」，mode 0/1）→ `(size_t)-1`；`type & 2 != 0`
+/// （「最小已知大小」，mode 2/3）→ 0。
+///
+/// 这个极性不是可选的：内核 FORTIFY 用 `if (p_size != SIZE_MAX && p_size < size)`
+/// 判溢出，mode 0/1 的未知必须给 `SIZE_MAX` 才折得掉检查；给 0 会把每次
+/// `memset(extern_array, …)` 都判成越界（`clear_bss()` 在 IDT 之前 panic → triple fault）。
+pub fn object_size_unknown(type_arg: i128) -> i128 {
+    if type_arg & 2 == 0 {
+        u64::MAX as i128
+    } else {
+        0
     }
 }
 
-/// `addressed` = 传进来的这个表达式就是 `__builtin_object_size(&…)` 里被取地址的**对象**，
-/// 而不是一个指针值。
-fn object_size_of(expr: &Expr, mode: i128, addressed: bool) -> Option<i128> {
+/// `__builtin_object_size(ptr, type)` 的最终常量值（未知按 `type` 取 [`object_size_unknown`]）。
+pub fn object_size_value(ptr: &Expr, type_arg: i128) -> i128 {
+    object_size(ptr, type_arg).unwrap_or_else(|| object_size_unknown(type_arg))
+}
+
+/// 编译期 `__builtin_object_size(ptr, type)` 求值。未知时返回 `None`，
+/// 调用方应回退为 [`object_size_unknown`]（mode 0/1 → `(size_t)-1`，mode 2/3 → 0）。
+///
+/// 语义（与 GCC 13/Clang 对齐，`type & 1` 选「整体对象」还是「最近包围子对象」）：
+/// * 已知对象的整体大小 → mode 0/2；
+/// * 已知对象的成员子对象大小（数组成员取整个数组）→ mode 1/3；
+/// * 外部/不完整数组、函数形参指针、无法证明的指针值 → 未知。
+pub fn object_size(ptr: &Expr, type_arg: i128) -> Option<i128> {
+    let (whole, sub) = object_size_pair(ptr, false);
+    if type_arg & 1 == 0 {
+        whole
+    } else {
+        sub
+    }
+}
+
+/// 从已知大小里扣掉指针偏移；扣成负数（越界）按未知处理。
+fn shift_size(size: Option<i128>, off: i128) -> Option<i128> {
+    size.and_then(|s| s.checked_sub(off)).filter(|s| *s >= 0)
+}
+
+/// 指针/数组表达式的元素大小（用于指针算术的偏移换算）。
+fn pointee_size(ty: &Type) -> Option<i128> {
+    match ty {
+        Type::Ptr(inner) => Some(inner.size() as i128),
+        Type::Array(elem, _) => Some(elem.size() as i128),
+        _ => None,
+    }
+}
+
+/// 返回 `(整体对象大小, 最近包围子对象大小)`，`None` = 未知。
+///
+/// `addressed` = 这个表达式就是 `&…` 里被取地址的**对象**（而不是一个指针值），
+/// 因此标量/结构体对象也能给出自身大小；裸指针值则没有「对象大小」可言。
+fn object_size_pair(expr: &Expr, addressed: bool) -> (Option<i128>, Option<i128>) {
     match expr {
         Expr::Ident { ty, .. } => match ty {
-            Type::Array(elem, ArraySize::Const(n)) => {
+            // 完整数组：整体与子对象都是整个数组（`p` 退化到 `&p[0]` 后，最近包围
+            // 子对象仍是数组本身 —— gcc 实测 mode 0/1 都给数组总大小）。
+            Type::Array(elem, ArraySize::Const(n)) if *n > 0 => {
                 let total = (elem.size() * n) as i128;
-                if mode == 1 || mode == 3 {
-                    Some(elem.size() as i128)
-                } else {
-                    Some(total)
-                }
+                (Some(total), Some(total))
+            },
+            // 不完整数组（`extern char x[]`、柔性数组成员的对象形态）与 VLA：未知。
+            // 绝不能把 `Const(0)` 当成真实大小 0 —— `clear_bss()` 的
+            // `memset(__bss_start, …)` 正是撞在这里。
+            Type::Array(_, ArraySize::Const(_)) | Type::Array(_, ArraySize::Var(_)) => {
+                (None, None)
             },
             // 【未知必须答未知】指针形参身上没有对象大小可言：gcc 对「未定指针」
             // `p` 的 `__builtin_object_size(p, 0)` 答案是 `(size_t)-1`。
@@ -2495,78 +2729,142 @@ fn object_size_of(expr: &Expr, mode: i128, addressed: bool) -> Option<i128> {
             // 定义根本不存在，gcc 靠「永远不发出引用」保证）被每个 uaccess 调用点发出，
             // 实测 `kernel/sys.o`、`io_uring/io_uring.o` 等 116 个 TU 共 232 条链接期
             // undefined reference。
-            _ if addressed => Some(ty.size() as i128),
-            _ => None,
+            _ if addressed => {
+                let sz = ty.size() as i128;
+                (Some(sz), Some(sz))
+            },
+            _ => (None, None),
         },
+        // 字符串字面量: 含末尾 '\0' 的大小 (sizeof "abcd" == 5)，子对象也是整串。
         Expr::String { data, .. } => {
-            // 字符串字面量: 含末尾 '\0' 的大小 (sizeof "abcd" == 5)
             let total = data.len() as i128;
-            if mode == 1 || mode == 3 {
-                Some(1) // 子对象 (char) 元素大小
-            } else {
-                Some(total)
-            }
+            (Some(total), Some(total))
         },
+        // 下标：整体/子对象都按 `i * sizeof(elem)` 扣减（`p[i]` 等价于 `p + i`）。
         Expr::Index {
             arr,
             idx,
             ty: elem_ty,
             ..
         } => {
-            // `arr` 是「被下标的那个数组/指针」，不是对象本身（数组 Ident 走上面的
-            // Array 支，与 `addressed` 无关）。
-            let parent = object_size_of(arr, mode, false)?;
-            if let Ok(i) = eval(idx) {
-                let off = i * elem_ty.size() as i128;
-                let remain = parent.saturating_sub(off);
-                Some(remain.max(elem_ty.size() as i128))
-            } else if mode == 1 || mode == 3 {
-                None
-            } else {
-                Some(parent)
+            let (whole, sub) = object_size_pair(arr, false);
+            match eval(idx) {
+                Ok(i) if i >= 0 => {
+                    let off = i.saturating_mul(elem_ty.size() as i128);
+                    (shift_size(whole, off), shift_size(sub, off))
+                },
+                _ => (None, None),
             }
         },
+        // 成员访问：
+        // * 整体对象 = 成员所属对象剩余大小（父整体按成员偏移扣减）；
+        // * 子对象 = 成员自身大小，**数组成员取整个数组**（`char a[8]` → 8，不是 1）。
+        // `p->a` 里 `p` 是指针值（整体未知），但 `a` 的子对象大小仍由结构体类型确定。
         Expr::Member {
             expr,
             field,
             is_arrow,
             ..
         } => {
-            let lookup = |fields: &[crate::ast::Field]| -> Option<i128> {
-                let (f, _extra) = find_field(fields, &field.name)?;
-                let field_sz = f.ty.size() as i128;
-                Some(if mode == 1 || mode == 3 {
-                    match &f.ty {
-                        Type::Array(elem, _) => elem.size() as i128,
-                        _ => field_sz,
-                    }
-                } else {
-                    field_sz
-                })
+            // 直接访问 `obj.m`：base 是对象本身；箭头访问 `ptr->m`：base 是指针值。
+            let (parent_whole, _) = object_size_pair(expr, !*is_arrow);
+            let struct_ty = if *is_arrow {
+                match expr.ty() {
+                    Type::Ptr(inner) => inner.base.clone(),
+                    _ => return (None, None),
+                }
+            } else {
+                expr.ty()
             };
-            match (*is_arrow, expr.ty()) {
-                (true, Type::Ptr(inner)) => match &inner.base {
-                    Type::Struct(_, f, _, _) | Type::Union(_, f, _, _) => lookup(f.as_ref()),
-                    _ => None,
-                },
-                (false, Type::Struct(_, f, _, _) | Type::Union(_, f, _, _)) => lookup(f.as_ref()),
-                _ => None,
+            let fields = match &struct_ty {
+                Type::Struct(_, f, _, _) | Type::Union(_, f, _, _) => f,
+                _ => return (None, None),
+            };
+            let Some((f, extra)) = find_field(fields, &field.name) else {
+                return (None, None);
+            };
+            // 【指针成员的值不是对象】`p->ptr` / `obj.ptr` 作为
+            // `__builtin_object_size` 的实参时，gcc 对 mode 0/1 都答未知
+            // （(size_t)-1）：表达式是一个**指针值**，不是某个对象的地址，背后
+            // 能放多少东西无从得知。以前这里统一答「成员自身大小」，于是
+            // `memcpy(r->info, info, sizeof(*(r->info)))`（112 字节）的
+            // `__member_size(r->info)` 被答成 8 ⇒ FORTIFY 的 field-spanning
+            // 判据 `p_size_field < size`（8 < 112）成立 ⇒ 早期启动就 WARN
+            // （printk_ringbuffer 的 `prb_read`，IDT 还解不了 `__WARN_trap`）。
+            // 只有真正取地址（`&p->ptr`，即 addressed）时，指针对象本身才有
+            // 8 字节大小可言；这时的 whole/sub 仍按下面的通用规则算。
+            if matches!(f.ty, Type::Ptr(_)) && !addressed {
+                return (None, None);
+            }
+            let off = (f.offset + extra) as i128;
+            let whole = shift_size(parent_whole, off);
+            let sub = match &f.ty {
+                // 柔性数组 / VLA 成员：元素个数无法确定。
+                Type::Array(_, ArraySize::Var(_)) => None,
+                _ => Some(f.ty.size() as i128),
+            };
+            (whole, sub)
+        },
+        // `*p` 是「指针值」，背后有多大不知道（gcc 同样答未知）；只有 `*&x`
+        // 这种退回对象的形态才有大小可言。
+        Expr::Deref { e, .. } => {
+            if matches!(**e, Expr::AddrOf { .. }) {
+                object_size_pair(e, false)
+            } else {
+                (None, None)
             }
         },
-        // `*p` 是「指针值」，退回到「不知道它背后有多大」（gcc 同样答 -1）；
-        // 只有显式 `&…` 才是「对象」。
-        Expr::Deref { e, .. } => object_size_of(e, mode, false),
-        // Transparent wrappers: cast and address-of do not change object size
-        Expr::Cast { e, .. } => object_size_of(e, mode, addressed),
-        Expr::AddrOf { e, .. } => object_size_of(e, mode, true),
+        // 强制转换只是值的壳（`(char*)&obj` / `(void*)arr`），不改变对象身份；
+        // 但它本身是**值**不是对象，所以清掉 `addressed`。
+        Expr::Cast { e, .. } => object_size_pair(e, false),
+        // `&obj`：`obj` 就是被取地址的对象。
+        Expr::AddrOf { e, .. } => object_size_pair(e, true),
         // Compound literal: size is the type size
-        Expr::CompoundLit { ty, .. } => Some(ty.size() as i128),
-        // Pointer arithmetic: (ptr + offset) retains base object size
-        // Only when the left operand is actually a pointer type
-        Expr::Binop {
-            op: BinOp::Add, l, ..
-        } if matches!(l.ty(), Type::Ptr(_)) => object_size_of(l, mode, false),
-        _ => None,
+        Expr::CompoundLit { ty, .. } => {
+            let sz = ty.size() as i128;
+            (Some(sz), Some(sz))
+        },
+        // 指针算术：按偏移扣减（`p+1` / `1+p` / `p-1`），越界按未知处理。
+        Expr::Binop { op, l, r, .. } => match op {
+            BinOp::Add => {
+                if let Some(es) = pointee_size(&l.ty()) {
+                    let (w, s) = object_size_pair(l, false);
+                    match eval(r) {
+                        Ok(k) if k >= 0 => {
+                            let off = k.saturating_mul(es);
+                            (shift_size(w, off), shift_size(s, off))
+                        },
+                        _ => (None, None),
+                    }
+                } else if let Some(es) = pointee_size(&r.ty()) {
+                    let (w, s) = object_size_pair(r, false);
+                    match eval(l) {
+                        Ok(k) if k >= 0 => {
+                            let off = k.saturating_mul(es);
+                            (shift_size(w, off), shift_size(s, off))
+                        },
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            },
+            BinOp::Sub => {
+                let Some(es) = pointee_size(&l.ty()) else {
+                    return (None, None);
+                };
+                let (w, s) = object_size_pair(l, false);
+                match eval(r) {
+                    Ok(k) if k >= 0 => {
+                        let off = k.saturating_mul(es);
+                        (shift_size(w, off), shift_size(s, off))
+                    },
+                    _ => (None, None),
+                }
+            },
+            _ => (None, None),
+        },
+        _ => (None, None),
     }
 }
 
@@ -2575,6 +2873,7 @@ mod tests {
     use super::*;
     use crate::ast::{ArraySize, Type};
     use crate::diagnostics::Span;
+    use std::sync::Arc;
 
     fn int(v: i128) -> Expr {
         Expr::Int {
@@ -2635,7 +2934,166 @@ mod tests {
             ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(16)),
         };
         assert_eq!(object_size(&buf, 0), Some(16));
-        assert_eq!(object_size(&buf, 1), Some(1));
+        // 数组退化到 `&buf[0]` 后，最近包围子对象仍是数组本身（gcc 实测 mode 1 = 16），
+        // 不是元素大小 1。
+        assert_eq!(object_size(&buf, 1), Some(16));
+    }
+
+    #[test]
+    fn object_size_incomplete_array_is_unknown() {
+        // `extern char ext[];`：不完整数组的大小未知。mode 0/1 → (size_t)-1，
+        // mode 2/3 → 0（gcc 13 实测）。
+        let ext = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "ext".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0)),
+        };
+        assert_eq!(object_size(&ext, 0), None);
+        assert_eq!(object_size_value(&ext, 0), u64::MAX as i128);
+        assert_eq!(object_size_value(&ext, 1), u64::MAX as i128);
+        assert_eq!(object_size_value(&ext, 2), 0);
+        assert_eq!(object_size_value(&ext, 3), 0);
+    }
+
+    #[test]
+    fn object_size_member_array_and_scalar() {
+        // struct S { char a[8]; int b; };
+        let fields = Arc::new(vec![
+            crate::ast::Field {
+                name: "a".into(),
+                ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+                offset: 0,
+                bit_width: None,
+                bit_offset: 0,
+                quals: Default::default(),
+                ptr_quals: Vec::new(),
+                field_align: None,
+                field_packed: false,
+            },
+            crate::ast::Field {
+                name: "b".into(),
+                ty: Type::Int,
+                offset: 8,
+                bit_width: None,
+                bit_offset: 0,
+                quals: Default::default(),
+                ptr_quals: Vec::new(),
+                field_align: None,
+                field_packed: false,
+            },
+        ]);
+        let s_ty = Type::Struct("S".into(), fields, 4, false);
+        let obj = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "s".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: s_ty.clone(),
+        };
+        let member = |name: &str, ty: Type| Expr::Member {
+            expr: Box::new(obj.clone()),
+            field: crate::ast::Ident {
+                name: name.into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty,
+            is_arrow: false,
+        };
+        let a = member("a", Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)));
+        let b = member("b", Type::Int);
+        // `s.a`：整体 = 12（结构体），子对象 = 8（整个数组成员）。
+        assert_eq!(object_size(&a, 0), Some(12));
+        assert_eq!(object_size(&a, 1), Some(8));
+        assert_eq!(object_size(&a, 2), Some(12));
+        assert_eq!(object_size(&a, 3), Some(8));
+        // `&s.b`：整体剩余 = 12-8 = 4，子对象 = 4。
+        let addr_b = Expr::AddrOf {
+            e: Box::new(b),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(Type::Int.into())),
+        };
+        assert_eq!(object_size(&addr_b, 0), Some(4));
+        assert_eq!(object_size(&addr_b, 1), Some(4));
+    }
+
+    #[test]
+    fn object_size_param_pointer_member_subobject() {
+        // `struct S *p`（形参）上的 `p->a`：整体未知，但数组成员子对象仍可求（8）。
+        let fields = Arc::new(vec![crate::ast::Field {
+            name: "a".into(),
+            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+            offset: 0,
+            bit_width: None,
+            bit_offset: 0,
+            quals: Default::default(),
+            ptr_quals: Vec::new(),
+            field_align: None,
+            field_packed: false,
+        }]);
+        let p = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "p".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(
+                Type::Struct("S".into(), fields, 4, false).into(),
+            )),
+        };
+        let a = Expr::Member {
+            expr: Box::new(p),
+            field: crate::ast::Ident {
+                name: "a".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(8)),
+            is_arrow: true,
+        };
+        assert_eq!(object_size(&a, 0), None);
+        assert_eq!(object_size_value(&a, 0), u64::MAX as i128);
+        assert_eq!(object_size(&a, 1), Some(8));
+        assert_eq!(object_size_value(&a, 2), 0);
+        assert_eq!(object_size(&a, 3), Some(8));
+    }
+
+    #[test]
+    fn object_size_string_literal() {
+        let s = Expr::String {
+            data: b"abcd\0".to_vec(),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(Type::Char.into())),
+        };
+        for mode in 0..4 {
+            assert_eq!(object_size(&s, mode), Some(5));
+        }
+    }
+
+    #[test]
+    fn object_size_pointer_arithmetic() {
+        let buf = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "buf".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(16)),
+        };
+        let add = Expr::Binop {
+            op: BinOp::Add,
+            l: Box::new(buf),
+            r: Box::new(int(2)),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(Type::Char.into())),
+        };
+        for mode in 0..4 {
+            assert_eq!(object_size(&add, mode), Some(14));
+        }
     }
 
     fn float(v: f64, ty: Type) -> Expr {
@@ -3095,5 +3553,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `eval_int_lit` 必须在**所有进制**上先摘后缀再解析：旧实现只在十进制
+    /// 分支摘，十六进制的 `0x11223344u` 直接返回 None，parser 的
+    /// `__builtin_bswap*` 直折因此落空并把 `)` 吃掉了（§5.58 附带修复）。
+    #[test]
+    fn eval_int_lit_strips_suffix_in_every_radix() {
+        assert_eq!(super::eval_int_lit("0x11223344u"), Some(0x11223344));
+        assert_eq!(super::eval_int_lit("0xC03B3998U"), Some(0xc03b3998));
+        assert_eq!(super::eval_int_lit("0x11223344ul"), Some(0x11223344));
+        assert_eq!(super::eval_int_lit("0x11223344ULL"), Some(0x11223344));
+        assert_eq!(super::eval_int_lit("0x11223344"), Some(0x11223344));
+        assert_eq!(super::eval_int_lit("0b1010u"), Some(10));
+        assert_eq!(super::eval_int_lit("0777u"), Some(511));
+        assert_eq!(super::eval_int_lit("42u"), Some(42));
+        // 十六进制数字里的 b/e/f 不能被当成后缀剥掉。
+        assert_eq!(super::eval_int_lit("0xbeeff"), Some(0xbeeff));
+        assert_eq!(super::eval_int_lit("0x123wb"), Some(0x123));
     }
 }

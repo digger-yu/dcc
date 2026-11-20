@@ -891,13 +891,14 @@ impl Codegen {
     /// 本函数的用户标签在 AST 里被多少条跳转指着；不是本函数发射空间里的名字时返
     /// `None`（= 不参与 A2 的任何放宽）。
     ///
-    /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_<标签>`
-    /// （`c_label_to_asm`），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
+    /// 为什么必须拿发射名去问 AST 名：用户标签的发射形是 `.Ll_<函数名>_.<标签>`
+    /// （`c_label_to_asm`，分隔符 `_.` 保证 `func+label` 拼接唯一，见那里的
+    /// libata-pmp 撞名案例），它仍以 `.L` 开头，所以上面那条「`.L` 就是后端自造」的
     /// 谓词在这里**不能用**（用了会把每一个用户标签都当成看不见 CFG 的内部标签，
     /// 实测就是 A2 两个读数一直为零的原因）。反过来，`fresh_label()` 造的 `.L<数字>`
     /// 才是真正的后端自造名：它们的 CFG 在 AST 里不存在 ⇒ `None` ⇒ 必须整体清。
     fn a2_required_edges(&self, asm_name: &str) -> Option<u32> {
-        let mine = format!(".Ll_{}_", self.current_func_name);
+        let mine = format!(".Ll_{}_.", self.current_func_name);
         let tail = asm_name.strip_prefix(&mine)?;
         Some(self.a2_incoming.get(tail).copied().unwrap_or(0))
     }
@@ -2481,6 +2482,35 @@ impl Codegen {
         }
     }
 
+    /// EH 落地垫入口的栈复位。
+    ///
+    /// unwinder 交控制到标签时, `%rsp` 等于受保护 `call` **执行前**的值 —— 而
+    /// 调用点为了出参区 / 16 字节对齐常常把 rsp 压得比帧线低 (`Stmt::Invoke` 区间
+    /// 里就有 `sub $N,%rsp` 包着那次 call)。不在入口复位, catch 体随后顺延到
+    /// 函数出口时 `add $帧长,%rsp` 会少退那一段, `pop %r13; ret` 便从错误槽位
+    /// 读返回地址与 callee-saved 号 —— 实测 `tests/fixtures/cpp_abi_eh` 的 6 个
+    /// 夹具全部 SIGSEGV(139)。
+    ///
+    /// 帧线口径与尾声一致: `%r13` 是帧基 (过对齐帧里它已被序言下调到对齐基线);
+    /// frame-pointer 模式在 `mov %rsp,%r13` 之后又多推了 8 字节, 那 8 不在
+    /// `frame_size` 里。复位后 rsp 正落在帧线上, 所以 `stack_shift` 一并清零。
+    pub fn emit_eh_landing_pad_rsp_restore(&mut self) {
+        if self.cur_func_is_naked {
+            return;
+        }
+        let mut below_frame_line = self.frame_layout.frame_size;
+        if self.target.frame_pointer {
+            below_frame_line += 8;
+        }
+        // 0x89 方向编码（`4c 89 ec`），不是 0x8B 的 `49 8b e5`：objtool 的 x86
+        // 解码器对 0x8B 不认 `mov reg,reg` 这一形，看不到这条 rsp 恢复就会把 CFA
+        // 停在帧分配状态（详见 `emit_func_epilogue` 同位置注释）。
+        self.emit_insn(&Insn::raw_with_gas(&[0x4c, 0x89, 0xec], "mov %r13, %rsp"));
+        self.emit_sub_rsp(below_frame_line);
+        // rsp 已在帧线上: 后续调用点不再需要补偿任何「中途下推」。
+        self.stack_shift = 0;
+    }
+
     // ========================================================================
     // Arithmetic instructions
     // ========================================================================
@@ -2690,8 +2720,171 @@ impl Codegen {
         }
     }
 
+    // ========================================================================
+    // TLS (`__thread` / `_Thread_local`) 变量访问：ET_REL 的 local-exec 形态
+    // ========================================================================
+    //
+    // ET_REL 对 TLS 符号发「RIP 相对 + PC32」是错的：host ld 把 PC32 对
+    // STT_TLS 解析成**模板对象**（.tdata）的静态地址，所有线程因此读写同一份
+    // 存储 —— 线程局部性完全丢失，而且链接器不给任何诊断。实测
+    // `gcc.dg/torture/tls/tls-test.c`：主线程读到子线程写的 10，两个线程
+    // 拿到的 `&a` 相等。
+    //
+    // local-exec（GCC `-fno-pic` 的同形物）的机器形态是 `%fs:` 段前缀 +
+    // **绝对** disp32（ModRM.rm=100 后跟 SIB=0x25），重定位 R_X86_64_TPOFF32，
+    // 链接器算 S + A - TP。`host_ld` 对可执行文件一律 `-no-pie`，这条模型在
+    // 默认产物里总是可解析；链接成共享对象时才需要 IE/GD，那时 ld 会显式报错，
+    // 不再是静默错编。
+    //
+    // 为什么取址不能直接给 LEA 贴 `%fs:`：LEA 不参与段基址，`lea %fs:x` 得到
+    // 的是 x 本身（gas 也只给 "ineffectual" 警告）。所以取址先
+    // `mov %fs:0, %reg` 取出线程指针，再 lea 相对它。
+
+    pub(crate) fn is_tls_global(&self, resolved: &str) -> bool {
+        self.globals_raw.get(resolved).map(|g| g.is_tls).unwrap_or(false)
+    }
+
+    /// `[64][66][REX]<opcode> <modrm> 25 <disp32>`，并把 disp32 登记成 TPOFF32。
+    /// `prefix` 由调用方拼（操作数尺寸 0x66 / mandatory prefix F3、F2 / REX）；
+    /// 0x64 恒在最前 —— legacy prefix 区里段前缀先于 0x66 与 REX。
+    fn emit_tls_rel_stub(&mut self, prefix: &[u8], opcode: &[u8], reg_field: u8, resolved: &str) {
+        let mut b: Vec<u8> = Vec::with_capacity(prefix.len() + opcode.len() + 6);
+        b.push(0x64); // FS segment override
+        b.extend_from_slice(prefix);
+        b.extend_from_slice(opcode);
+        b.push(0x04 | ((reg_field & 7) << 3)); // mod=00, rm=100 → 后跟 SIB
+        b.push(0x25); // SIB: base=101(无) index=100(无) → 纯 disp32
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        self.emit_insn(&Insn::raw_bytes(&b));
+        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+    }
+
+    /// TLS 标量读：结果与普通全局同一套宽度/符号扩展约定。
+    fn emit_tls_rel_load(&mut self, reg: u8, resolved: &str, sz: usize, is_signed: bool) {
+        let rex_r: u8 = if reg >= 8 { 0x04 } else { 0 };
+        match sz {
+            1 => {
+                let p: Vec<u8> = if rex_r != 0 { vec![0x40 | rex_r] } else { vec![] };
+                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBE } else { 0xB6 }], reg, resolved);
+            },
+            2 => {
+                let mut p = vec![0x66];
+                if rex_r != 0 {
+                    p.push(0x40 | rex_r);
+                }
+                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBF } else { 0xB7 }], reg, resolved);
+            },
+            4 if is_signed => {
+                // movsxd r64, m32
+                self.emit_tls_rel_stub(&[0x48 | rex_r], &[0x63], reg, resolved);
+            },
+            4 => {
+                let p: Vec<u8> = if rex_r != 0 { vec![0x40 | rex_r] } else { vec![] };
+                self.emit_tls_rel_stub(&p, &[0x8B], reg, resolved);
+            },
+            _ => {
+                self.emit_tls_rel_stub(&[0x48 | rex_r], &[0x8B], reg, resolved);
+            },
+        }
+    }
+
+    /// TLS 标量写：宽度按对象尺寸，值寄存器在 ModRM.reg。
+    fn emit_tls_rel_store(&mut self, reg: u8, resolved: &str, sz: usize) {
+        let rex_r: u8 = if reg >= 8 { 0x04 } else { 0 };
+        match sz {
+            1 => {
+                // 8 位寄存器必须存在 REX 才能编到 %spl..%dil；恒带 0x40|R 无害。
+                self.emit_tls_rel_stub(&[0x40 | rex_r], &[0x88], reg, resolved);
+            },
+            2 => {
+                let mut p = vec![0x66];
+                if rex_r != 0 {
+                    p.push(0x40 | rex_r);
+                }
+                self.emit_tls_rel_stub(&p, &[0x89], reg, resolved);
+            },
+            4 => {
+                let p: Vec<u8> = if rex_r != 0 { vec![0x40 | rex_r] } else { vec![] };
+                self.emit_tls_rel_stub(&p, &[0x89], reg, resolved);
+            },
+            _ => {
+                self.emit_tls_rel_stub(&[0x48 | rex_r], &[0x89], reg, resolved);
+            },
+        }
+    }
+
+    /// TLS 标量取址（`&tls_var`）：`mov %fs:0, %reg` + `lea disp32(%reg), %reg`。
+    /// 两步都用 `reg` 自己，不占 rax —— 调用方可能正持有 rax 的值。
+    fn emit_tls_rel_addr(&mut self, reg: u8, resolved: &str) {
+        // mov %fs:0, %reg  (REX.W|R, 8B, modrm=reg,rm=100, SIB=0x25, disp32=0)
+        let mut b = vec![0x64u8, 0x48 | if reg >= 8 { 0x04 } else { 0 }];
+        b.push(0x8B);
+        b.push(0x04 | ((reg & 7) << 3));
+        b.push(0x25);
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        self.emit_insn(&Insn::raw_bytes(&b));
+        // lea disp32(%reg), %reg  (REX.W|R|B, 8D, mod=10)
+        // dest 在 ModRM.reg（REX.R）、base 在 ModRM.rm（REX.B）—— 同一个寄存器
+        // 两个字段都要扩展。只置 REX.B 会编成 `lea disp(%r8), %rax`（reg=8 时
+        // 实测：rax 被覆写成线程指针偏移 0，随后读 arr[0] 落到 TLS 块头部）。
+        let reb = if reg >= 8 { 0x05 } else { 0 };
+        let mut b = vec![0x48 | reb];
+        b.push(0x8D);
+        b.push(0x80 | ((reg & 7) << 3) | (reg & 7));
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        self.emit_insn(&Insn::raw_bytes(&b));
+        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string(), 0));
+    }
+
+    /// TLS 浮点读（st0 通道）：`fld %fs:disp32`，宽度 4/8/10。
+    pub(crate) fn emit_tls_rel_x87_load(&mut self, resolved: &str, width: u8) {
+        match width {
+            4 => self.emit_tls_rel_stub(&[], &[0xD9], 0, resolved),
+            10 => self.emit_tls_rel_stub(&[], &[0xDB], 5, resolved),
+            _ => self.emit_tls_rel_stub(&[], &[0xDD], 0, resolved),
+        }
+    }
+
+    /// TLS 浮点写（st0 通道）：`fstp %fs:disp32`，宽度 4/8/10。
+    pub(crate) fn emit_tls_rel_x87_store(&mut self, resolved: &str, width: u8) {
+        match width {
+            4 => self.emit_tls_rel_stub(&[], &[0xD9], 3, resolved),
+            10 => self.emit_tls_rel_stub(&[], &[0xDB], 7, resolved),
+            _ => self.emit_tls_rel_stub(&[], &[0xDD], 3, resolved),
+        }
+    }
+
+    /// TLS 的 movss/movsd/movups（`to_mem` 选 0x11）。binary128 用无前缀的
+    /// movups 整块搬运（mandatory prefix 会让 movss/movsd 只读 4/8 字节）。
+    pub(crate) fn emit_tls_rel_sse(
+        &mut self,
+        xmm: u8,
+        resolved: &str,
+        is_float: bool,
+        is_binary128: bool,
+        to_mem: bool,
+    ) {
+        let mut p: Vec<u8> = Vec::new();
+        if !is_binary128 {
+            p.push(if is_float { 0xF3 } else { 0xF2 });
+        }
+        if xmm >= 8 {
+            p.push(0x44);
+        }
+        self.emit_tls_rel_stub(&p, &[0x0F, if to_mem { 0x11 } else { 0x10 }], xmm, resolved);
+    }
+
     pub fn emit_global_addr(&mut self, reg: u8, name: &str) {
         let resolved = self.resolve_global_key(name).to_string();
+        // TLS：ET_REL 必须走 local-exec 形态（`%fs:` + TPOFF32）。
+        // 这里没有第二个选择 —— RIP 相对的 LEA 取到的是**模板对象**的静态地址
+        // （链接后 .tdata 的 vaddr），而每个线程的副本在各自 TLS 块里。实测
+        // `gcc.dg/torture/tls/tls-test.c`：两个线程 `&a` 相等、主线程直接看到
+        // 子线程写入的值。
+        if self.relocatable && self.is_tls_global(&resolved) {
+            self.emit_tls_rel_addr(reg, &resolved);
+            return;
+        }
         // 取址（LEA）**不发**段前缀，即使符号本体带 `__seg_gs`/`__seg_fs` —— 这不是保守，
         // 是硬件事实：LEA 不做内存访问，段重叠前缀对它的结果是空操作（gas 直接警告
         // “segment override on `lea' is ineffectual”；实测 `lea %fs:g(%rip)` 与不带前缀的
@@ -2713,10 +2906,6 @@ impl Codegen {
         // 崩在被踩坏之后的跳转上）。取到地址之后一切照旧（调用方照常 `add $off`）。
         // 只在 relocatable（交 `.o` 给真 ld）这一侧换形：ET_EXEC 自联那一侧的 TLS 由
         // `resolve()` 直接把 disp32 补成模板内绝对偏移，与 `emit_tls_fs_setup` 同旧账。
-        if self.relocatable && self.tls_global(&resolved) {
-            self.emit_tls_addr(reg, &resolved);
-            return;
-        }
         // P11 Bucket O7: 收敛到 typed Lea (rip_relative=true). 输出 [REX.W|REX.R,
         // 0x8D, modrm=0x05|((reg&7)<<3), disp32×4] — 与 raw_with_gas 手写逐字节一致.
         let gas = format!("lea {}(%rip), {}", resolved, GAS_REG64[(reg & 15) as usize]);
@@ -2740,15 +2929,23 @@ impl Codegen {
 
     pub fn emit_global_load(&mut self, reg: u8, name: &str) {
         let resolved = self.resolve_global_key(name).to_string();
-        // 段限定与 TLS 是两条独立的轴：下面 `is_tls` 决定的是**重定位种类**
-        // (pending_tls_rels vs pending_data_rels)，本行决定的是**指令字节**；
-        // 一个符号可以同时带其中之一，也可能只有段（非 TLS 的 per-cpu 对象）。
-        self.emit_global_seg(&resolved);
         let (sz, is_tls, _off, is_signed) = self
             .globals_raw
             .get(&resolved)
             .map(|g| (g.size, g.is_tls, g.offset, Self::is_signed_int(&g.ty)))
             .unwrap_or((8, false, 0, false));
+        // TLS（ET_REL）：`%fs:` + SIB 绝对 disp32 + TPOFF32。
+        // 不能走下面的 `mov a(%rip)` + PC32：host ld 对 STT_TLS 符号的 PC32
+        // 解析成模板地址，多线程丢失线程局部性且无任何诊断。
+        // 这里必须提前返回 —— 段前缀与 SIB 形态都和 RIP 相对的不兼容。
+        if is_tls && self.relocatable {
+            self.emit_tls_rel_load(reg, &resolved, sz, is_signed);
+            return;
+        }
+        // 段限定与 TLS 是两条独立的轴：下面 `is_tls` 决定的是**重定位种类**
+        // (pending_tls_rels vs pending_data_rels)，本行决定的是**指令字节**；
+        // 一个符号可以同时带其中之一，也可能只有段（非 TLS 的 per-cpu 对象）。
+        self.emit_global_seg(&resolved);
         let tls_exec = is_tls && !self.relocatable;
         // `D795`：relocatable 这一侧的 TLS 直读走 gcc 那一形 `%fs:<sym>@tpoff`
         // （重定位 `R_X86_64_TPOFF32`）。旧写法交 `mov sym(%rip)` + PC32 ⇒ 读的是
@@ -2844,7 +3041,13 @@ impl Codegen {
                 );
             }
         }
-        // 同 load：段前缀只改指令字节，`is_tls` 只改重定位种类，两条轴不合并。
+        // 同 load：ET_REL 的 TLS 走 local-exec，形态与 RIP 相对完全不同。
+        let is_tls = self.is_tls_global(&resolved);
+        if is_tls && self.relocatable {
+            let sz = self.globals_raw.get(&resolved).map(|g| g.size).unwrap_or(8);
+            self.emit_tls_rel_store(reg, &resolved, sz);
+            return;
+        }
         self.emit_global_seg(&resolved);
         let (sz, is_tls, _off) = self
             .globals_raw
@@ -3109,6 +3312,17 @@ impl Codegen {
             .push((cur, size, loc.file(), loc.line()));
         self.sret_watermark = cur + padded;
         let off = self.sret_region_base - cur - padded;
+        if std::env::var_os("DCC_TRACE_SRET").is_some() {
+            eprintln!(
+                "[sret] off={} size={} water={}->{} at {}:{}",
+                off,
+                size,
+                cur,
+                cur + padded,
+                loc.file(),
+                loc.line()
+            );
+        }
         // 同一条判据的反方向：sret/物化带的最低字节也不得越过帧底。这里的 `off`
         // 本身就是本槽的底（槽向下生长），所以不需要再加变量区的用量。
         self.check_frame_budget(off, "<sret>");
@@ -3223,6 +3437,9 @@ impl Codegen {
     }
 
     pub fn restore_sret_watermark(&mut self, mark: i64) {
+        if std::env::var_os("DCC_TRACE_SRET").is_some() && mark != self.sret_watermark {
+            eprintln!("[sret] restore {} -> {}", self.sret_watermark, mark);
+        }
         self.sret_watermark = mark;
     }
 
@@ -3412,6 +3629,66 @@ impl Codegen {
         ));
     }
 
+    /// `__attribute__((scalar_storage_order("big-endian")))` 结构体的标量字段：
+    /// 内存按大端存放、寄存器按小端解释 ⇒ 读入后翻转即为正确值（写回前同样翻转）。
+    /// 调用方保证 `reg` 里是 `size` 宽的整数位模式。1 字节无操作；2 字节用
+    /// `rol reg16, 8`；4/8 字节用 `bswap`。
+    ///
+    /// GCC 对 SSO 下的 `long double`（XFmode）自己就报 "sorry, unimplemented:
+    /// reverse storage order for XFmode"，所以 10/16 字节浮点不在支持范围。
+    pub fn emit_sso_byteswap(&mut self, reg: u8, size: usize) {
+        match size {
+            2 => {
+                self.emit_insn(&Insn::rol_reg_imm8_b16(reg, 8));
+            },
+            4 => {
+                self.emit_insn(&Insn::bswap_reg(
+                    crate::codegen::shared::asm_operand::Width::B32,
+                    reg,
+                ));
+            },
+            8 => {
+                self.emit_insn(&Insn::bswap_reg(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    reg,
+                ));
+            },
+            _ => {},
+        }
+    }
+
+    /// 浮点标量（xmm0）的 SSO 位模式翻转。位模式按整数翻转，不解释为数值，
+    /// 所以不会被 sNaN 触发 FP 异常。rcx 只是借道：先把原值压栈保存，
+    /// 避免踩掉写入路径里作为目标地址的 rcx。
+    pub fn emit_sso_byteswap_xmm0(&mut self, ty: &Type) {
+        let (w, size) = match ty {
+            Type::Float => (crate::codegen::shared::asm_operand::Width::B32, 4usize),
+            Type::Double => (crate::codegen::shared::asm_operand::Width::B64, 8usize),
+            _ => return,
+        };
+        self.push(1); // 保存 rcx（写入路径 = 目标地址）
+        self.emit_insn(&Insn::gpr_xmm(false, w, 1, 0)); // movd/movq rcx, xmm0
+        self.emit_sso_byteswap(1, size);
+        self.emit_insn(&Insn::gpr_xmm(true, w, 1, 0)); // movd/movq xmm0, rcx
+        self.pop(1);
+    }
+
+    /// SSO 下 16 字节整数（`__int128` / `_BitInt(65..128)`）：值模型是
+    /// `(lo, hi) = (低 64 位, 高 64 位)`。内存大端 b0..b15 下，正确的低半是
+    /// b8..b15（小端加载后需 bswap）、高半是 b0..b7（同样 bswap），即
+    /// 「交换两半 + 各自 bswap」。两步都是自逆操作，读入与写回共用。
+    pub fn emit_sso_byteswap_i128(&mut self, lo: u8, hi: u8) {
+        // 交换两半用栈中转：写入路径 rcx 是目标地址，读取路径 lo 可能就是
+        // rcx/rdx，任何固定临时寄存器都可能踩到活跃值。
+        if lo != hi {
+            self.push(lo);
+            self.mov(lo, hi);
+            self.pop(hi);
+        }
+        self.emit_sso_byteswap(lo, 8);
+        self.emit_sso_byteswap(hi, 8);
+    }
+
     pub fn flip_sign_xmm(&mut self, xmm: u8, ty: &Type) {
         let mask: u64 = if matches!(ty, Type::Float) {
             0x8000_0000
@@ -3569,41 +3846,14 @@ impl Codegen {
             return;
         }
         if expr_is_float {
-            // 浮点表达式结果已在 xmm0
-            // 但如果表达式类型与目标类型不匹配，需要转换
-            // 例如: double 表达式赋值给 float 变量，需要 cvtsd2ss
-            //
-            // D340 —— 但 `long double` 的结果**不在** xmm0, 它在 `st(0)`。站上之前这条
-            // 直接落到末尾的 `return`, 把「值已在 xmm0」当成真: 于是调用方随后存的
-            // 是**上一次 SSE 运算留下的残值**, 与源毫无关系 (`_Complex double dl = cl;`
-            // 的实部实测 `-0.00000`, 换一条前置语句就换成别的数)。换轨只有一个出处
-            // —— `emit_x87_to_xmm0{,_f32}` 的单步 80→64 / 80→32 舍入, 与
-            // `emit_store_scalar_float_at` 走的是同一条, 不在这里再造中间格式。
-            if matches!(src_ty, Type::LongDouble) && matches!(elem_ty, Type::Float | Type::Double)
-            {
-                if matches!(elem_ty, Type::Float) {
-                    self.emit_x87_to_xmm0_f32();
-                } else {
-                    self.emit_x87_to_xmm0();
-                }
-                return;
-            }
-            if matches!(elem_ty, Type::Float) && matches!(src_ty, Type::Double) {
-                // double -> float: cvtsd2ss xmm0, xmm0
-                self.emit_insn(&Insn::simd_arith_reg(
-                    crate::codegen::x86_64::opcode::SimdArithOp::CvtSdSs,
-                    crate::codegen::x86_64::opcode::SimdWidth::SD,
-                    0,
-                    0,
-                ));
-            } else if matches!(elem_ty, Type::Double) && matches!(src_ty, Type::Float) {
-                // float -> double: cvtss2sd xmm0, xmm0
-                self.emit_insn(&Insn::simd_arith_reg(
-                    crate::codegen::x86_64::opcode::SimdArithOp::CvtSdSs,
-                    crate::codegen::x86_64::opcode::SimdWidth::SS,
-                    0,
-                    0,
-                ));
+            // 源是标量浮点时，精度/通道转换统一走 `emit_float_precision_convert`：
+            // 它按 `float_in_st0` 判「值在哪」（long double 恒在 x87 st(0)，其余在
+            // xmm0），同通道 float↔double 与跨通道 st(0)↔xmm0 都在那一处。
+            // 旧写法只列 double↔float，`double d = <long double 表达式>` 因此一条
+            // 指令都不发 —— 声明初始化把 st(0) 的返回值当 xmm0 存（-O0 即错值）。
+            // Complex/Imaginary 源保持旧行为（结果在 xmm0，无需标量精度转换）。
+            if matches!(src_ty, Type::Float | Type::Double | Type::LongDouble) {
+                self.emit_float_precision_convert(src_ty, elem_ty);
             }
             return;
         }
@@ -3893,6 +4143,13 @@ impl Codegen {
     }
 
     pub fn vector_temp_base(&self, slot: usize, vec_size: usize) -> i64 {
+        if std::env::var_os("DCC_TRACE_AGG").is_some() {
+            eprintln!(
+                "[vec] func={} slot={} size={} vec_reserve={} frame={}",
+                self.current_func_name, slot, vec_size, self.frame_layout.vec_reserve,
+                self.frame_layout.frame_size
+            );
+        }
         self.frame_layout.vec_temp(slot as i64, vec_size)
     }
 
@@ -4372,15 +4629,33 @@ impl Codegen {
         pp: u8,
         mask: u8,
     ) {
+        // X' 固定 1（无 index 扩展）。带 SIB.index ≥ 8 的内存操作数必须走
+        // emit_evex_prefix_x，否则 r8-r15 作 index 会被静默当成 r0-r7。
+        self.emit_evex_prefix_x(r, 0, b, map, w, v, l, pp, mask);
+    }
+    /// EVEX 前缀，带 X 扩展（SIB.index ≥ 8 时必需）。
+    pub(crate) fn emit_evex_prefix_x(
+        &mut self,
+        r: u8,
+        x: u8,
+        b: u8,
+        map: u8,
+        w: u8,
+        v: u8,
+        l: u8,
+        pp: u8,
+        mask: u8,
+    ) {
         let r_inv = if r >= 8 { 0u8 } else { 1u8 };
         let r2 = if r >= 16 { 0u8 } else { 1u8 };
+        let x_inv = if x >= 8 { 0u8 } else { 1u8 };
         let b_inv = if b >= 8 { 0u8 } else { 1u8 };
         let v_inv = (!v) & 0x0F;
         // V' 位 (P2 bit3) = ~v[4]: 高位移位, 缺失会导致 src1 解码到 zmm16-31
         let v4 = if v >= 16 { 0u8 } else { 1u8 };
         self.emit_insn(&Insn::raw_bytes(&[
             0x62,
-            (r_inv << 7) | (1u8 << 6) | (b_inv << 5) | (r2 << 4) | (map & 0x0F),
+            (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (r2 << 4) | (map & 0x0F),
             (w << 7) | (v_inv << 3) | (1u8 << 2) | (pp & 0x03),
             (l << 5) | (v4 << 3) | (mask & 0x07),
         ]));
@@ -5034,12 +5309,30 @@ impl Codegen {
         self.emit_insn(&Insn::raw_bytes(&[0xC5, (r_inv << 7) | (v_inv << 3) | (l << 2) | pp]));
     }
     pub(crate) fn emit_vex4_prefix(&mut self, r: u8, b: u8, map: u8, w: u8, v: u8, l: u8, pp: u8) {
+        // X' 固定 1（无 index 扩展），等价于 X = 0。
+        self.emit_vex4_prefix_x(r, 0, b, map, w, v, l, pp);
+    }
+    /// 4 字节 VEX 前缀，带 X 扩展（SIB.index ≥ 8 时必需）。
+    /// `emit_vex4_prefix` 把 X' 位写死为 1，只能编 index 0-7 的内存操作数；
+    /// SIMD 3-op 的 `%[idx]` 可能落在 r8-r15，写死会让它静默变成无 index。
+    pub(crate) fn emit_vex4_prefix_x(
+        &mut self,
+        r: u8,
+        x: u8,
+        b: u8,
+        map: u8,
+        w: u8,
+        v: u8,
+        l: u8,
+        pp: u8,
+    ) {
         let r_inv = if r >= 8 { 0u8 } else { 1u8 };
+        let x_inv = if x >= 8 { 0u8 } else { 1u8 };
         let b_inv = if b >= 8 { 0u8 } else { 1u8 };
         let v_inv = (!v) & 0x0F;
         self.emit_insn(&Insn::raw_bytes(&[
             0xC4,
-            (r_inv << 7) | (1u8 << 6) | (b_inv << 5) | (map & 0x1F),
+            (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (map & 0x1F),
             (w << 7) | (v_inv << 3) | (l << 2) | (pp & 0x03),
         ]));
     }

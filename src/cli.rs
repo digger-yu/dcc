@@ -6,6 +6,7 @@
 
 use crate::link::BuildIdStyle;
 use crate::sanitizer::SanitizerFlags;
+use std::io::Write as _;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,10 @@ pub struct Config {
     pub std: StdMode,
     pub target: TargetTriple,
     pub freestanding: bool,
+    /// `-static`：静态链接。宿主 `ld` 直驱路径下不写 PT_INTERP、用 `libc.a`
+    /// 而不是 `libc.so`；host cc 退路原样透传。内置链接器的 `Executable`
+    /// 本来就是静态 ET_EXEC，本旗标在那里无额外语义。
+    pub link_static: bool,
     pub include_paths: Vec<PathBuf>,
     pub system_paths: Vec<PathBuf>,
     /// -iquote 搜索路径: 仅用于 "..." 引号包含
@@ -112,6 +117,11 @@ pub struct Config {
     pub sse: bool,
     pub kernel_code_model: bool,
     pub auto_var_init_zero: bool, // -ftrivial-auto-var-init=zero
+    /// `-ffp-int-builtin-inexact`（GCC 默认开）/ `-fno-fp-int-builtin-inexact`：
+    /// ceil/floor/round/trunc 内建是否允许因舍入而置 FE_INEXACT。C23 F.10.6.1 起
+    /// 要求这四个内建精确，GCC 用这个开关切换；默认仍允许不精确以兼容旧代码。
+    /// dcc 侧落地为 roundsd/roundss 的 imm8[2]（SPE：抑制精度异常）。
+    pub fp_int_builtin_inexact: bool,
     pub stack_protector: bool, // -fstack-protector / -fstack-protector-all / -fstack-protector-strong
     /// `-fstack-protector-strong`：插桩范围按 GCC 的 strong 判据**逐函数**判定
     /// （数组局部 / 局部地址被取 / VLA），而不是把每个函数都插桩。
@@ -130,6 +140,10 @@ pub struct Config {
     /// 构建，所以这个缺口一直没露出来，但它在 IBT 硬件上是 `#CP`。
     pub cf_protection: bool,
     pub debug_level: u8,   // 0=off (g0), 1=g1, 2=g2, 3=g3
+    /// `-gmlt` / `-gline-tables-only`：只发行号表，不发类型/变量 DIE。
+    /// 与 `debug_level` 正交：等级决定「发不发、发多少行号与 CFI」，
+    /// 本位决定「要不要展开类型图」。
+    pub debug_line_tables_only: bool,
     pub dwarf_version: u8, // DWARF version: 4 or 5 (default 4)
     pub lto_enabled: bool,
     pub function_sections: bool, // -ffunction-sections（-flto 时默认开启）
@@ -171,6 +185,12 @@ pub struct Config {
     pub link_libs: Vec<String>,
     /// --whole-archive 强制提取所有成员的静态库名
     pub whole_archive_libs: Vec<String>,
+    /// 位于 `--whole-archive` 区间内的**显式输入文件**（`.a` 路径）。
+    ///
+    /// `whole_archive_libs` 只能表达 `-lfoo` 形式；`ld --whole-archive libx.a`
+    /// 是按**位置**生效的，所以显式归档必须单独记下来，否则 host 链接路径把
+    /// flag 透传到所有对象之后，语义就丢了（未被引用的成员仍被丢弃）。
+    pub whole_archive_inputs: Vec<PathBuf>,
     /// 库搜索路径 (-L)
     pub lib_search_paths: Vec<PathBuf>,
     /// 未被内置链接器建模的 `-Wl,...` 原始选项，host-cc 链接时原样透传。
@@ -207,6 +227,9 @@ pub struct Config {
     pub warn_implicit_fallthrough: bool,
     /// -Wundef: #if 中未定义标识符警告
     pub warn_undef: bool,
+    /// -undef: 不预定义系统/编译器特有关宏（`__GNUC__`/`__x86_64__` 等），
+    /// C 标准要求的 `__STDC*` 保留，与 gcc `-undef` 同口径。
+    pub undef_builtins: bool,
     /// PGO / GCOV / AutoFDO / LBR / MemProf / Offloading 统一配置
     pub profile: crate::profile::ProfileConfig,
     /// IPA-SRA 配置: -fipa-sra
@@ -227,8 +250,10 @@ pub struct Config {
     pub vdso: Option<PathBuf>,
     /// -T <script>: 链接器脚本路径
     pub linker_script: Option<PathBuf>,
-    /// ftrace 插桩模式 (-pg/-mfentry/-mrecord-mcount)
+    /// ftrace 插桩模式 (-pg/-mfentry)
     pub ftrace_mode: FtraceMode,
+    /// `-mrecord-mcount`：独立于插桩模式的「记 `__mcount_loc`」开关
+    pub record_mcount: bool,
     /// -finstrument-functions: 函数入口/出口插桩
     pub instrument_functions: bool,
     /// 栈保护 guard 寄存器 (-mstack-protector-guard-reg=)
@@ -1476,6 +1501,12 @@ fn is_known_f_option(opt: &str) -> bool {
         // `-fplan9-extensions`：Plan 9 的嵌套 struct/匿名字段写法，内核仅在
         // `tools/` 一处用（且那一处并不依赖该旗标才能解析），接受不实现不报警。
         "-fplan9-extensions",
+        // `-finline-stringops[=memcpy|memcmp|memmove|memset|strlen...]`：要求把
+        // 指定 stringop 内联展开（消除对库函数的调用）。dcc 不实现 stringop 内联，
+        // 正确性不受影响（库调用本就对），只影响 gcc.dg inline-mem-* 的 dg-final
+        // `scan-assembler-not` 断言。它是已知选项而非未知旗标，不该每编译一个
+        // 用例就刷两条 "unknown -f option ignored"。
+        "-finline-stringops",
     ];
     known_prefixes
         .iter()
@@ -1516,6 +1547,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut std = StdMode::Gnu23;
     let mut target = TargetTriple::host();
     let mut freestanding = false;
+    let mut link_static = false;
     let mut permissive = false;
     let mut cxx_native_mode = crate::cpp::feature_matrix::CxxNativeMode::default();
     let mut include_paths: Vec<PathBuf> = vec![];
@@ -1546,6 +1578,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut sse = true;
     let mut kernel_code_model = false;
     let mut auto_var_init_zero = false;
+    // 三态：None = 跟语言标准走（C23 起 F.10.6.1 要求精确），Some 为显式开关。
+    let mut fp_int_builtin_inexact: Option<bool> = None;
     let mut stack_protector = false;
     let mut stack_protector_strong = false;
     let mut unwind_tables = true;
@@ -1554,6 +1588,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut patchable_function_entry = None;
     let mut cf_protection = false;
     let mut debug_level: u8 = 0;
+    let mut debug_line_tables_only = false;
     let mut dwarf_version: u8 = 4;
     let mut lto_enabled = false;
     let mut function_sections = false;
@@ -1593,6 +1628,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut gc_sections_root: Vec<String> = Vec::new();
     let mut link_libs: Vec<String> = Vec::new();
     let mut whole_archive_libs: Vec<String> = Vec::new();
+    let mut whole_archive_inputs: Vec<PathBuf> = Vec::new();
     let mut in_whole_archive = false;
     let mut lib_search_paths: Vec<PathBuf> = Vec::new();
     // 未被建模的 -Wl,... 原样保留，host-cc 链接时透传（-Wl,-E 等）。
@@ -1604,6 +1640,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut warn_implicit_decl = true;
     let mut warn_implicit_fallthrough = true;
     let mut warn_undef = false; // -Wundef 默认关闭
+    let mut undef_builtins = false; // -undef 默认关闭
     let mut warn_ignored_option = true; // -Wno-ignored-option 可关闭
     let mut profile = crate::profile::ProfileConfig::default();
     let mut ipa_sra = crate::ipa_sra::IpaSraConfig::default();
@@ -1616,6 +1653,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut vdso: Option<PathBuf> = None;
     let mut linker_script: Option<PathBuf> = None;
     let mut ftrace_mode = FtraceMode::None;
+    let mut record_mcount = false;
     let mut instrument_functions = false;
     let mut stack_protector_guard_reg = StackGuardReg::Fs;
     let mut stack_protector_guard_symbol: Option<String> = None;
@@ -1656,6 +1694,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-O1" => opt = 1,
             "-O2" => opt = 2,
             "-O3" => opt = 3,
+            // -Og：GCC 的「调试友好」级别（O1 的一个子集，不做跨过程/激进变换）。
+            // dcc 没有单独的调试优化管道，接受 -Og 并映射到 O1 —— 与 GCC 的
+            // 实际强度一致；拒绝这个 flag 会让只写了 `{ dg-options "-Og" }` 的
+            // 用例整份编不过（tree-ssa/ssa-copyprop-2.c）。
+            "-Og" => opt = 1,
             "-Ofast" => {
                 opt = 3;
                 fast_math = true;
@@ -1728,9 +1771,16 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 output_kind = LinkerOutputKind::PIE;
                 built_link = true;
             }
+            // `-shared` 只决定**产物形态**（ET_DYN 共享库），不决定用哪个链接器。
+            //
+            // 旧实现把它和 `-fbuiltin-linker` 绑在一起（`built_link = true`），于是
+            // `dcc -fPIC -shared -o lib.so lib.c` 只能走内置链接器 —— 而内置链接器的
+            // `.so` 输出没有 `.dynsym` 导出（符号名 st_name=0、无 hash 表），`dlopen`
+            // 成功但 `dlsym` 一个符号也找不到，正是「链上 ⇒ 产物必须能跑」所禁的静默
+            // 坏产物。现在与 gcc 同口径：`-shared` 走正常链接（宿主 ld 直驱，见
+            // `driver::run_shared_link`），内置链接器仍只由 `-fbuiltin-linker` 显式选中。
             "-shared" => {
                 output_kind = LinkerOutputKind::Shared;
-                built_link = true;
             }
             // PIC: 只影响稠密 switch 跳表（表项是绝对地址）能不能用，见 `Config::pic`
             "-fpic" | "-fPIC" => pic = true,
@@ -1748,7 +1798,6 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             "-flinker-output=so" => {
                 output_kind = LinkerOutputKind::Shared;
-                built_link = true;
             }
             "-fbuiltin-linker" => {
                 built_link = true;
@@ -1816,40 +1865,48 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 let v = &a[7..];
                 link_opts_z.push(v.to_string());
             }
-            // -rpath
+            // -rpath: 内置链接器要写进 dynamic 段，宿主 ld/cc 直驱只看
+            // `host_link_args`，不同步就会出现「解析了但静默不写 DT_RUNPATH」。
             "-rpath" => {
                 i += 1;
-                link_rpath.push(
-                    args.get(i)
-                        .ok_or_else(|| CliError::new("missing arg after -rpath"))?
-                        .clone(),
-                );
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after -rpath"))?
+                    .clone();
+                host_link_args.push(format!("-Wl,-rpath,{p}"));
+                link_rpath.push(p);
             }
             a if a.starts_with("-Wl,-rpath,") => {
+                host_link_args.push(a.to_string());
                 link_rpath.push(a[11..].to_string());
             }
             // -rpath-link
             "-rpath-link" => {
                 i += 1;
-                link_rpath_link.push(
-                    args.get(i)
-                        .ok_or_else(|| CliError::new("missing arg after -rpath-link"))?
-                        .clone(),
-                );
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after -rpath-link"))?
+                    .clone();
+                host_link_args.push(format!("-Wl,-rpath-link,{p}"));
+                link_rpath_link.push(p);
             }
             a if a.starts_with("-Wl,-rpath-link,") => {
+                host_link_args.push(a.to_string());
                 link_rpath_link.push(a[16..].to_string());
             }
-            // -runpath
+            // -runpath: GNU ld 没有独立开关，`-rpath` 在默认 new-dtags 下
+            // 写的就是 DT_RUNPATH，宿主路径按它转发。
             "-runpath" => {
                 i += 1;
-                link_runpath.push(
-                    args.get(i)
-                        .ok_or_else(|| CliError::new("missing arg after -runpath"))?
-                        .clone(),
-                );
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| CliError::new("missing arg after -runpath"))?
+                    .clone();
+                host_link_args.push(format!("-Wl,-rpath,{p}"));
+                link_runpath.push(p);
             }
             a if a.starts_with("-Wl,-runpath,") => {
+                host_link_args.push(format!("-Wl,-rpath,{}", &a[13..]));
                 link_runpath.push(a[13..].to_string());
             }
             // -fuse-ld=
@@ -2119,6 +2176,17 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-g1" => debug_level = 1,
             "-g2" => debug_level = 2,
             "-g3" => debug_level = 3,
+            // `-gmlt` (clang): 只发最小行号表。
+            //
+            // **不能**等同 `-g`：内核 `scripts/Makefile.autofdo` 在
+            // `CONFIG_AUTOFDO_CLANG` 下递这条，语义是「line-tables-only」。按全量
+            // DWARF 接的话，kernel TU 里几千个结构体全部递归展开成类型 DIE，
+            // `init/main.c` 实测峰值 15.5 GB（被 OOM 杀），而它只是被 `-gmlt` 一句话
+            // 引进来的。同时保留 `debug_level = 2`：行号表与 CFI 都要照发。
+            "-gmlt" | "-gline-tables-only" => {
+                debug_level = 2;
+                debug_line_tables_only = true;
+            }
             // `-ggdbN`：gcc 的语义是「调试级别 N，另加 gdb 扩展」，级别是有效信息，
             // 扩展部分对本后端无意义。内核宿主工具那套（tools/build 与 objtool 的
             // HOSTCFLAGS）写的是 `-ggdb3`，以前只列了 `-g`/`-g0..3`/`-gdwarf-[45]`，
@@ -2163,6 +2231,42 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 };
             }
             a if a.starts_with("-fsanitize") => {}
+            // clang 后端的私有开关：`-mllvm <arg>` / `--mllvm=<arg>`。
+            //
+            // 本编译器没有 LLVM 后端，但把这两形当未知旗标硬错会让调用方**无法**表达
+            // “这个参数对你无意义” —— 内核 `scripts/Makefile.kasan` 的 `cc-param`
+            // （`cc-option` 包着 `-mllvm -$(1)`）就在 `CONFIG_CC_IS_CLANG` 下走这条，
+            // 探针拿到的回答决定了后面整条 KASAN 参数链的形态。分开写的形必须吃掉
+            // 下一个 argv，否则那个值会掉进 inputs、被当源文件。
+            "-mllvm" => {
+                i += 1;
+            }
+            a if a.starts_with("--mllvm=") => {}
+            // gcc 的调优旋钮 `--param name=value`（两参数形）/ `--param=name=value`（单参数形）。
+            //
+            // dcc 没有与之对应的实现，但这族参数**不能**当未知旗标硬错：内核有两处
+            // `cc-option` 探针靠它取答案——`Makefile` 的
+            // `--param=allow-store-data-races=0`，以及 `scripts/Makefile.kcsan` 的
+            // `cc-param = --param $(1)`。硬错等于让探针替 dcc 回答「不支持」，参数被
+            // 静默丢掉且无从察觉；两参数形更糟：`name=value` 会掉进 inputs 被当源文件。
+            // 收下并忽略（值的语义是优化强度，不影响代码正确性）。
+            "--param" => {
+                i += 1;
+            }
+            a if a.starts_with("--param=") => {}
+            // clang cc1 风格的 KASAN 参数（不带 `-f`/`-mllvm` 前缀）。
+            //
+            // `scripts/Makefile.kasan` 的 `cc-param` 在 `CONFIG_CC_IS_CLANG` 下递过来
+            // 的就是这一族裸旗标（`-asan-stack=0`、`-asan-globals=1`、
+            // `-asan-instrumentation-with-call-threshold=10000` …）。dcc 预定义
+            // `__clang__`，内核据此走 clang 分支，所以这一族**必然**出现；以前它们
+            // 落到 `unknown flag` 硬错，任何一个开 KASAN 的 TU 都编不动。
+            //
+            // 只登记对本后端有实际含义的两条，其余（`-asan-stack`/`-asan-globals`/
+            // `-asan-instrument-allocas`）在 dcc 里没有对应实现，收下即可。
+            "-fasan-shadow-offset=0xdffffc0000000000" => {}
+            a if a.starts_with("-fasan-shadow-offset=") => {}
+            a if a.starts_with("-asan-") => {}
             "-ftrapv" => trapv = true,
             "-fno-trapv" => trapv = false,
             "-fbounds-check" => bounds_check = true,
@@ -2183,6 +2287,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             // -Wundef: #if 中未定义标识符警告
             "-Wundef" => warn_undef = true,
             "-Wno-undef" => warn_undef = false,
+            // -undef: 关掉全部预定义宏（标准 __STDC* 除外）。内核 dtc 的
+            // `dtc_cpp_flags` 固定带它，用来避免 dts 预处理看见编译器的
+            // 系统宏。
+            "-undef" => undef_builtins = true,
             // -Wignored-option: 控制未知 -f*/-m* 选项的警告
             "-Wno-ignored-option" => warn_ignored_option = false,
             // ====== PGO / GCOV / AutoFDO / LBR / MemProf ======
@@ -2464,6 +2572,10 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=iso9899:2017" => std = StdMode::C17,
             "-std=c23" => std = StdMode::C23,
             "-std=c2x" => std = StdMode::C23, // c2x = c23 别名
+            // GCC 14 起用 c2y 称呼下一个标准 (尚在草案, 核心语义是 C23 超集);
+            // dcc 无独立 C2y 模式, 按 C23 处理 —— 否则 gcc-dg 里
+            // `dg-options "-std=c2y"` 的用例会被 driver 直接拒掉 (bitint-132)。
+            "-std=c2y" => std = StdMode::C23,
             "-std=iso9899:2024" => std = StdMode::C23,
             "-std=gnu89" => std = StdMode::Gnu89,
             "-std=gnu90" => std = StdMode::Gnu89, // gnu90 = gnu89 别名
@@ -2473,7 +2585,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-std=gnu18" => std = StdMode::Gnu17, // gnu18 = gnu17 别名
             "-std=gnu23" => std = StdMode::Gnu23,
             "-std=gnu2x" => std = StdMode::Gnu23, // gnu2x = gnu23 别名
+            "-std=gnu2y" => std = StdMode::Gnu23, // 同上, c2y 家族按 C23 处理
             // C++ 标准模式
+            // `-std=c++98`（内核 `usr/include/Makefile` 的 UAPI 头 C++ 兼容性
+            // 自检）没有更老的 C++ 模式可用，按 C++11 解析：C++98 语料在
+            // C++11 下仍然成立，反过来不成立，但对头文件自检而言是安全的超集。
+            "-std=c++98" | "-std=c++03" => std = StdMode::Cpp11,
             "-std=c++11" | "-std=c++0x" => std = StdMode::Cpp11,
             "-std=c++14" | "-std=c++1y" => std = StdMode::Cpp14,
             "-std=c++17" | "-std=c++1z" => std = StdMode::Cpp17,
@@ -2627,6 +2744,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-mno-apx" => cpu_feature_overrides.apx_f = Some(false),
             "-mcmodel=kernel" => kernel_code_model = true,
             "-ftrivial-auto-var-init=zero" => auto_var_init_zero = true,
+            "-fno-fp-int-builtin-inexact" => fp_int_builtin_inexact = Some(false),
+            "-ffp-int-builtin-inexact" => fp_int_builtin_inexact = Some(true),
             "-fstack-protector" | "-fstack-protector-all" => {
                 stack_protector = true;
                 stack_protector_strong = false;
@@ -2719,31 +2838,31 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-nostdinc"
             | "-nostdlib"
             | "-nodefaultlibs"
-            | "-static"
-            | "-shared"
+            => {}
+            // `-static` is not a no-op: `host_ld` uses it to drop the dynamic
+            // linker and select `libc.a`.
+            "-static" => link_static = true,
+            // D318: accept the GCC build system's runtime-library switches so
+            // autoconf link probes can run while dcc ships no libstdc++/libgcc.
+            "-shared"
             | "-pie"
             | "-no-pie"
-            // D318: GCC 自己的构建系统到处在传这四枚**运行库选择/链接**标志
-            // (`gcc/Makefile.in`、`config/t-*.in`、libiberty/libstdc++ 的 testsuite)。
-            // 它们原先谁都不在已接受清单里, 于是走到本函数末尾的
-            // `Err(unknown flag)` **硬失败** —— 而 autoconf 的 `GCC_NO_EXECUTABLES`
-            // 正是拿一次链接探测来决定「这台机器的编译器能不能产出可执行文件」,
-            // 一次硬失败就把整个配置判成不能产可执行, 后续任何链接探测直接
-            // `configure: error: Link tests are not allowed after GCC_NO_EXECUTABLES`
-            // (实测 libiberty 就死在这一步, 与 C++ 前端毫无关系)。
-            // 按本项目对 `-static` / `-shared` / `-nostdlib` 已有的姿态接受并忽略:
-            // dcc 不构建 libstdc++/libgcc, 这两位的取舍对它没有可执行语义;
-            // `-rdynamic` 要的是 `--export-dynamic`, dcc 的链接器不产动态导出表,
-            // 忽略它同样不影响产出可执行文件 (真要插件导出, 那是另一条独立能力面)。
+            | "-pthread"
             | "-static-libgcc"
             | "-static-libstdc++"
             | "-shared-libgcc"
-            | "-rdynamic"
-            | "-pthread" => {}
+            | "-rdynamic" => {}
+            // `-save-temps[=obj|cwd]` has no dcc effect but appears in gcc.dg
+            // `dg-options`; accept it instead of failing the compile stage.
+            "-save-temps" | "-save-temps=obj" | "-save-temps=cwd" => {}
+            // The kernel userprogs build passes `--ld-path=ld`; dcc already
+            // drives the host linker from `DCC_LD`.
+            a if a.starts_with("--ld-path=") => {}
             // ftrace instrumentation flags
             "-pg" => ftrace_mode = FtraceMode::MCount,
             "-mfentry" => ftrace_mode = FtraceMode::FEntry,
-            "-mrecord-mcount" => ftrace_mode = FtraceMode::RecordMCount,
+            // 只开记录，不改插桩模式：见 `TargetOptions::record_mcount` 的注释。
+            "-mrecord-mcount" => record_mcount = true,
             "-finstrument-functions" => instrument_functions = true,
             "-fno-instrument-functions" => instrument_functions = false,
             // Stack protector guard register
@@ -3180,10 +3299,19 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 std::process::exit(0);
             }
             "--version" => {
-                println!("dcc {}", env!("CARGO_PKG_VERSION"));
-                println!("Digger C compiler. A suckless C compiler.");
-                println!("Target: {}", target.as_str());
-                println!("Default std: {}", std.as_str());
+                // 逐行写并**忽略写失败**：kbuild 的 `CC_VERSION_TEXT` 是
+                // `$(CC) --version | head -n 1`，head 读完第一行就把管道关掉，
+                // 后面几行的写入必然 EPIPE。`println!` 遇写错误会 panic，而 release
+                // 是 `panic = "abort"`，于是每次 make 解析 Makefile 都能看到一条
+                // `Aborted (core dumped)`（且 `CC_VERSION_TEXT` 被记成空串）。
+                // gcc 在这种情况下是被 SIGPIPE 杀掉的，行为等价，但这里更干净：
+                // 写不出去就算了，版本该说的第一行已经说出去了。
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "dcc {}", env!("CARGO_PKG_VERSION"));
+                let _ = writeln!(out, "Digger C compiler. A suckless C compiler.");
+                let _ = writeln!(out, "Target: {}", target.as_str());
+                let _ = writeln!(out, "Default std: {}", std.as_str());
+                let _ = out.flush();
                 std::process::exit(0);
             }
             "--help" | "-h" => {
@@ -3195,7 +3323,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             }
             a if a.starts_with('-') => return Err(CliError::new(&format!("unknown flag: {}", a))),
             _ => {
-                inputs.push(PathBuf::from(a));
+                let p = PathBuf::from(a);
+                if in_whole_archive {
+                    whole_archive_inputs.push(p.clone());
+                }
+                inputs.push(p);
             }
         }
         i += 1;
@@ -3398,6 +3530,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             std,
             target,
             freestanding,
+            link_static,
             include_paths,
             system_paths,
             quote_paths,
@@ -3427,6 +3560,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             sse,
             kernel_code_model,
             auto_var_init_zero,
+            fp_int_builtin_inexact: fp_int_builtin_inexact
+                .unwrap_or(!matches!(std, StdMode::C23 | StdMode::Gnu23)),
             stack_protector,
             stack_protector_strong,
             unwind_tables,
@@ -3435,6 +3570,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             patchable_function_entry,
             cf_protection,
             debug_level,
+            debug_line_tables_only,
             dwarf_version,
             lto_enabled,
             function_sections,
@@ -3463,6 +3599,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             link_opts: all_link_opts,
             link_libs: link_libs.clone(),
             whole_archive_libs: whole_archive_libs.clone(),
+            whole_archive_inputs: whole_archive_inputs.clone(),
             lib_search_paths: lib_search_paths.clone(),
             host_link_args: host_link_args.clone(),
             gc_sections_root: gc_sections_root.clone(),
@@ -3479,6 +3616,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_implicit_decl,
             warn_implicit_fallthrough,
             warn_undef,
+            undef_builtins,
             diag_color,
             diag_format,
             diag_show_template_tree,
@@ -3487,6 +3625,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             vdso: vdso.clone(),
             linker_script: linker_script.clone(),
             ftrace_mode,
+            record_mcount,
             instrument_functions,
             stack_protector_guard_reg,
             stack_protector_guard_symbol,
@@ -3535,6 +3674,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             std,
             target,
             freestanding,
+            link_static,
             include_paths,
             system_paths,
             quote_paths,
@@ -3564,6 +3704,8 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             sse,
             kernel_code_model,
             auto_var_init_zero,
+            fp_int_builtin_inexact: fp_int_builtin_inexact
+                .unwrap_or(!matches!(std, StdMode::C23 | StdMode::Gnu23)),
             stack_protector,
             stack_protector_strong,
             unwind_tables,
@@ -3572,6 +3714,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             patchable_function_entry,
             cf_protection,
             debug_level,
+            debug_line_tables_only,
             dwarf_version,
             lto_enabled,
             function_sections,
@@ -3601,6 +3744,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             link_libs: Vec::new(),
             host_link_args: Vec::new(),
             whole_archive_libs: Vec::new(),
+            whole_archive_inputs: Vec::new(),
             lib_search_paths: Vec::new(),
             gc_sections_root: Vec::new(),
             no_semantic_interposition: false,
@@ -3616,6 +3760,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             warn_implicit_decl,
             warn_implicit_fallthrough,
             warn_undef,
+            undef_builtins,
             diag_color,
             diag_format,
             diag_show_template_tree,
@@ -3624,6 +3769,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             vdso,
             linker_script,
             ftrace_mode,
+            record_mcount,
             instrument_functions,
             stack_protector_guard_reg,
             stack_protector_guard_symbol,
@@ -3800,6 +3946,23 @@ mod tests {
             1,
             "D813: --help 那一行只许一处、且要说默认档"
         );
+    }
+
+    #[test]
+    fn rpath_is_forwarded_to_host_link_args() {
+        for args in [
+            vec!["-Wl,-rpath,/opt/lib", "input.c"],
+            vec!["-rpath", "/opt/lib", "input.c"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let cfg = parse(&args).expect("rpath option should parse");
+            assert_eq!(cfg.link_opts.rpath.as_deref(), Some("/opt/lib"));
+            assert!(
+                cfg.host_link_args.iter().any(|a| a == "-Wl,-rpath,/opt/lib"),
+                "host ld/cc 直驱路径必须拿到 rpath: {:?}",
+                cfg.host_link_args
+            );
+        }
     }
 
     #[test]

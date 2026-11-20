@@ -37,9 +37,16 @@ fn rhs_pure_stage() -> bool {
 }
 
 /// 帧临时槽回读（`mov <disp>(%r13), %<reg>`）的 gas 文本，上面两处回读共用一份。
+///
+/// 两个细节都不能省：
+///   * `REG64` 表里的名字**已带 `%`**，不能再拼一个 —— 旧写法 `format!("mov %{}, {}")`
+///     在 -S 里渲染成 `mov %%rax, -16(%r13)`，gas 直接报 `bad register name`
+///     (torture/pr54436.c、pr56195.c 的 dg-do assemble 因此无法汇编)。
+///   * 这条指令是**回读**（`mov_rm_mem` 从槽里装寄存器），GAS 语序是
+///     `disp(%r13), %reg`；旧写法把方向写反了，-S 文本与 -c 字节不一致。
 fn gas_load_from_temp_slot(dst: u8, slot_off: i32) -> String {
     use crate::codegen::x86_64::emit::gas::{mem_disp as gas_mem_disp, REG64 as GAS_REG64};
-    format!("mov %{}, {}", GAS_REG64[(dst & 15) as usize], gas_mem_disp(13, slot_off as i64))
+    format!("mov {}, {}", gas_mem_disp(13, slot_off as i64), GAS_REG64[(dst & 15) as usize])
 }
 
 impl Codegen {
@@ -61,6 +68,32 @@ impl Codegen {
                 _ => return cur,
             }
         }
+    }
+
+    /// `&&`/`||` 的操作数：求值到 dst，并发出「真/假」标志位（供上层 jcc 消费）。
+    ///
+    /// 整数与指针沿用 `test dst64, dst64`；`__int128` 须先把高半（rdx）并进
+    /// dst，否则「高 1 低 0」被误判为 0。浮点值与 `_Complex` 的 rvalue 却不在
+    /// GP 寄存器里：浮点在 xmm0，复数在「内存对 + xmm0=实部 + rax=槽地址」——
+    /// 对 GP 寄存器 test 读到的是无关量（复数尤其：槽地址恒非零，于是
+    /// `c || x` 恒真，torture/pr117138 即此）。C11 6.5.13p2 / 6.5.14p2 只要求
+    /// 「与 0 比较」，直接复用 `emit_truth_flags` 的既有判据（已含 NaN 视为真、
+    /// 复数实虚部同为零的语义）。
+    fn gen_logic_operand_flags(&mut self, e: &Expr, dst: u8) {
+        self.gen_expr_decay(e, dst);
+        if matches!(e.ty(), Type::Float | Type::Double | Type::Complex(_)) {
+            self.emit_truth_flags(&e.ty());
+            return;
+        }
+        use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
+        if matches!(e.ty(), Type::Int128 | Type::UInt128) {
+            // or dst64, rdx (REX.W 09 /r, r/m=dst reg field=rdx(2))
+            let or_gas = format!("or %rdx, {}", GAS_REG64[(dst & 15) as usize]);
+            self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Or, Width::B64, dst, 2).with_gas(or_gas));
+        }
+        // test dst64, dst64 (REX.W 85 /r, reflexive ModRM)
+        let test_gas = format!("test {0}, {0}", GAS_REG64[(dst & 15) as usize]);
+        self.emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst).with_gas(test_gas));
     }
 
     /// 语句表达式的最后一个 item 是表达式语句时，把它的值放进 dst。
@@ -241,20 +274,13 @@ impl Codegen {
                 if matches!(op, BinOp::AndAnd | BinOp::OrOr) {
                     let l_false = self.fresh_label();
                     let l_end = self.fresh_label();
-                    self.gen_expr_decay(l, dst);
-                    // D332: 真值判定归 `emit_truth_flags_in` —— 这里过去自己抄了一份
-                    // 「int128 看两半 + test dst,dst」, 而标量浮点被这份判据当成 GP
-                    // 寄存器里的值 (浮点的交付约定是 xmm0 / st(0)), 于是 `vd && x`
-                    // 恒真、`!vd` 恒假。与 if/while/?: 共用同一张表之后, 这里只剩
-                    // 「取标志」。GAS_REG64 仍被下面的结果生成 (movzbq) 用着。
                     use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                     use crate::codegen::x86_64::emit::gas::REG8 as GAS_REG8;
-                    self.emit_truth_flags_in(&l.ty(), dst);
+                    self.gen_logic_operand_flags(l, dst);
                     match op {
                         BinOp::AndAnd => {
                             self.jmp_rel32(&l_false, JumpKind::Je);
-                            self.gen_expr_decay(r, dst);
-                            self.emit_truth_flags_in(&r.ty(), dst);
+                            self.gen_logic_operand_flags(r, dst);
                             // setne dst_low: 结果写入 dst 的低 8 位, 而非固定 al.
                             // `0F 95 /r` 的目的在 **r/m** ⇒ dst>=8 需要 REX.B.
                             let setne_gas = format!("setne {}", GAS_REG8[(dst & 15) as usize]);
@@ -276,8 +302,7 @@ impl Codegen {
                         },
                         BinOp::OrOr => {
                             self.jmp_rel32(&l_false, JumpKind::Jne);
-                            self.gen_expr_decay(r, dst);
-                            self.emit_truth_flags_in(&r.ty(), dst);
+                            self.gen_logic_operand_flags(r, dst);
                             let setne_gas = format!("setne {}", GAS_REG8[(dst & 15) as usize]);
                             self.emit_insn(&Insn::setcc_reg(CondCode::Ne, dst).with_gas(setne_gas));
                             let movzb_gas = format!(
@@ -503,30 +528,53 @@ impl Codegen {
                                     5 => "shr",
                                     _ => "sar",
                                 };
-                                let gas = format!("{mnem} {}, {v}", GAS_REG64[(dst & 15) as usize]);
+                                // GAS 语序：移位量在前、且要带 `$` 立即数前缀。
+                                // 旧写法 `{mnem} %reg, {v}` 把 -S 渲染成
+                                // `shr %rax, 16`，gas 报 `operand type mismatch`
+                                // (torture/pr54436.c 的 dg-do assemble)。
+                                let gas = format!("{mnem} ${v}, {}", GAS_REG64[(dst & 15) as usize]);
                                 self.emit_insn(
                                     &Insn::shift_reg_imm8_c1_b64(op_field, dst, v as u8)
                                         .with_gas(gas),
                                 );
                             }
-                            // 与通用路径尾部一致：32 位有符号 Shl 要符号扩展回 64 位。
+                            // 与通用路径尾部**逐条对齐**：`shl r64` 是 64 位移位，凡是
+                            // 32 位结果都必须截断回 32 位 —— 有符号配 `movsxd`，无符号配
+                            // `mov dst32,dst32`（零扩展）。
+                            //
+                            // 这里以前只补了有符号那一支，无符号的 32 位 `Shl` 把高位
+                            // 垃圾留给了后面的运算：`unsigned int f(unsigned a){return
+                            // a * 65536 / 8;}` 在 `-O0` 就错 —— `a*65536` 折成 `shl $16`
+                            // 走本快速路径，结果是 `a << 16`（64 位）再 `shr $3`，本应
+                            // 先回绕到 32 位。torture `991202-3.c`（gcc 侧 0，dcc 侧
+                            // 536870912）就是这个形状，且与优化级别无关。
                             let res_ty = e.ty();
                             if res_ty.size() == 4
                                 && res_ty.is_int()
                                 && matches!(*op, BinOp::Shl)
-                                && Self::is_signed_int(&res_ty)
                             {
                                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
-                                let gas = format!(
-                                    "movsxd {}, {}",
-                                    GAS_REG32[(dst & 15) as usize],
-                                    GAS_REG64[(dst & 15) as usize]
-                                );
-                                self.emit_insn(
-                                    &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst)
-                                        .with_gas(gas),
-                                )
-                                .expect("typed-opcode: mov_ext");
+                                if Self::is_signed_int(&res_ty) {
+                                    let gas = format!(
+                                        "movsxd {}, {}",
+                                        GAS_REG32[(dst & 15) as usize],
+                                        GAS_REG64[(dst & 15) as usize]
+                                    );
+                                    self.emit_insn(
+                                        &Insn::mov_ext(true, Width::B32, Width::B64, dst, dst)
+                                            .with_gas(gas),
+                                    )
+                                    .expect("typed-opcode: mov_ext");
+                                } else {
+                                    let gas = format!(
+                                        "mov {}, {}",
+                                        GAS_REG32[(dst & 15) as usize],
+                                        GAS_REG32[(dst & 15) as usize]
+                                    );
+                                    let _ = self.emit_insn(
+                                        &Insn::mov_rm_reg(Width::B32, dst, dst).with_gas(gas),
+                                    );
+                                }
                             }
                             return;
                         }
@@ -1025,16 +1073,44 @@ impl Codegen {
                 // 会把单个元素位模式覆盖整个向量槽,
                 // pr23135: res.v = i 后 i2[0] 变 i2[1] 的值)
                 let assign_l_ty = lv.ty();
+                if std::env::var_os("DCC_TRACE_AGG").is_some() {
+                    eprintln!(
+                        "[assign] lv_is_member={} l_ty={:?} r_is_ident={} r_is_cond={} r_is_assign={} r_is_call={}",
+                        matches!(lv, Expr::Member { .. }),
+                        assign_l_ty,
+                        matches!(&**r, Expr::Ident { .. }),
+                        matches!(&**r, Expr::Cond { .. }),
+                        matches!(&**r, Expr::Assign { .. }),
+                        matches!(&**r, Expr::Call { .. }),
+                    );
+                }
                 if matches!(assign_l_ty, Type::Vector(_, _)) && !matches!(lv, Expr::Ident { .. }) {
-                    // 交付约定轴: va_arg 聚合的 rvalue 不物化到「向量临时槽 0」, 而是
-                    // rax = 缓冲区地址 (`gen_expr_va_arg` 写 `alloc_sret_slot` 的槽,
-                    // 与向量临时槽基址不是一个地方)。无条件按向量临时槽读源会把
-                    // 装载器填好的值用错误源整体覆盖, 故先按约定把真源压栈,
-                    // 取完 LHS 地址 (会覆写 rax) 再弹出作 rsi。
-                    let rax_is_agg_addr = match **r {
-                        Expr::VaArg { ref ty, .. } => Self::va_arg_result_in_memory(ty),
-                        _ => false,
-                    };
+                    if std::env::var_os("DCC_TRACE_AGG").is_some() {
+                        let lv_desc = match lv {
+                            Expr::Ident { name, .. } => format!("Ident({})", name.name),
+                            Expr::Member { expr, field, .. } => format!(
+                                "Member({:?}.{})",
+                                std::mem::discriminant(expr.as_ref()),
+                                field.name
+                            ),
+                            other => format!("{:?}", std::mem::discriminant(other)),
+                        };
+                        let r_desc = match &**r {
+                            Expr::Ident { name, .. } => format!("Ident({})", name.name),
+                            other => format!("{:?}", std::mem::discriminant(other)),
+                        };
+                        eprintln!("[assign] -> vector fast path lv={} r={}", lv_desc, r_desc);
+                    }
+                    // 交付约定轴: 并非所有向量 rvalue 都物化到「向量临时槽 0」——
+                    // va_arg 聚合写在 `alloc_sret_slot` 的槽, sret 返回的 Call
+                    // (32 B 向量无 AVX 时分类是 Memory) 的 rax 是调用方缓冲区
+                    // **地址**。无条件按向量临时槽读源会把装载器填好的值用错误源
+                    // 整体覆盖 (vector-1: `u.v = ret()` 得到栈垃圾, 而
+                    // `v32qi w = ret()` 走整块拷贝路径正常)。判据只问
+                    // [`Self::rvalue_is_buffer_addr`] 这个交付真源, 不在此重写
+                    // 形态队集; 先按约定把真源压栈, 取完 LHS 地址 (会覆写 rax)
+                    // 再弹出作 rsi。
+                    let rax_is_agg_addr = Self::rvalue_is_buffer_addr(r);
                     self.gen_expr(r, Self::EVAL_BASE); // RHS → 向量临时槽 0 (或 rax = 聚合缓冲区地址)
                     if rax_is_agg_addr {
                         self.push(0);
@@ -1092,6 +1168,9 @@ impl Codegen {
                 if Self::assign_needs_addr_slot(lv, &assign_l_ty, r)
                     && self.gen_lvalue_addr(lv, Self::EVAL_BASE)
                 {
+                    if std::env::var_os("DCC_TRACE_AGG").is_some() {
+                        eprintln!("[assign] -> agg addr slot path");
+                    }
                     let addr_slot = self.alloc_sret_slot(8);
                     self.store_stack(0, addr_slot); // [slot] = 目标地址
                     let agg_dst = AggDst::Indirect { addr_slot };
@@ -1190,8 +1269,14 @@ impl Codegen {
                         // Without cvtsd2ss, movss would store the raw
                         // lower 32 bits of the double, not the float
                         // representation.
-                        if matches!(l_ty, Type::Float | Type::Double)
-                            && matches!(&r_ty, Type::Float | Type::Double)
+                        //
+                        // LongDouble 必须在列：它的值在 x87 st(0)（见
+                        // `float_in_st0`），与 xmm0 是两个寄存器组，
+                        // `double d = f(...)`（f 返 long double）需要一次
+                        // `fstpl` 板手。旧写法只列 Float|Double，这类赋值
+                        // 在 -O0 就把调用返回值当 double 从 xmm0 读。
+                        if matches!(l_ty, Type::Float | Type::Double | Type::LongDouble)
+                            && matches!(&r_ty, Type::Float | Type::Double | Type::LongDouble)
                         {
                             self.emit_float_precision_convert(&r_ty, l_ty);
                         }
@@ -1740,15 +1825,23 @@ impl Codegen {
                     let expr_ty = expr.ty();
                     let target_ty =
                         self.resolve_complete_struct_ty(Self::member_target_ty(expr_ty, *is_arrow));
-                    let field_info = match &target_ty {
-                        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+                    // `scalar_storage_order("big-endian")`：本结构体的直接标量字段按大端存。
+                    let sso = match &target_ty {
+                        Type::Struct(_, _, _, r) | Type::Union(_, _, _, r) => *r,
+                        _ => false,
+                    };
+                    // 字段表留着给位域容器定宽（`bitfield_unit_size_in` 需要看到同单元
+                    // 的全部位域：SSO 大端镜像后单个字段的 end 不再覆盖整个单元）。
+                    let (struct_fields, field_info) = match &target_ty {
+                        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => (
+                            fields.as_slice(),
                             find_field(fields, &field.name).map(|(f, extra)| {
                                 let mut fc = f.clone();
                                 fc.offset += extra;
                                 fc
-                            })
-                        },
-                        _ => None,
+                            }),
+                        ),
+                        _ => (&[][..], None),
                     };
                     let is_bitfield = field_info.as_ref().is_some_and(|f| f.bit_width.is_some());
                     // 2. 计算目标地址
@@ -1786,18 +1879,30 @@ impl Codegen {
                     }
                     // 3. 加上字段偏移 (超过 disp32 的超大结构体字段偏移走
                     //    add_reg_byte_offset 的 movabs+add 路径, 见 instructions.rs)
-                    if let Some(ref f) = field_info {
-                        let field_off = f.offset as i64;
-                        if field_off != 0 {
-                            if Self::fits_disp32(field_off) {
-                                let gas = format!("add ${}, %rax", field_off);
-                                self.emit_insn(&Insn::alu_acc_imm32_b64_acc_gas(
-                                    0x05,
-                                    field_off as i32,
-                                    &gas,
-                                ));
-                            } else {
-                                self.add_reg_byte_offset(0, field_off);
+                    //
+                    // VM struct (含 VLA 字段): 目标字段在首 VLA 字段之后时,
+                    // 静态 `f.offset` 是按 sizeof(VLA)=8 的退化值算的, 不是真实
+                    // 运行时偏移。读路径（`gen_expr_member_rvalue` /
+                    // `gen_lvalue_addr`）早已走 `gen_vm_member_offset`; 写路径
+                    // 此前漏了 —— `A[0].b = 5` 写到静态偏移、`A[1].b` 读到运行时
+                    // 偏移, 同一字段读写不一致 (tree-ssa/loop-interchange-15 的
+                    // 位域镜像)。位域仍用 `f.bit_offset` 定位到单元内, 不受影响。
+                    let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
+                        && self.gen_vm_member_offset(&target_ty, &field.name, 0);
+                    if !vm_off_done {
+                        if let Some(ref f) = field_info {
+                            let field_off = f.offset as i64;
+                            if field_off != 0 {
+                                if Self::fits_disp32(field_off) {
+                                    let gas = format!("add ${}, %rax", field_off);
+                                    self.emit_insn(&Insn::alu_acc_imm32_b64_acc_gas(
+                                        0x05,
+                                        field_off as i32,
+                                        &gas,
+                                    ));
+                                } else {
+                                    self.add_reg_byte_offset(0, field_off);
+                                }
                             }
                         }
                     }
@@ -1807,7 +1912,7 @@ impl Codegen {
                         let bw = f.bit_width.unwrap();
                         // 容器宽度取真实存储单元（与读取路径 `bitfield_unit_size` 同
                         // 一真源），写回才能不抹掉同单元邻位域。
-                        let container_size = f.bitfield_unit_size();
+                        let container_size = f.bitfield_unit_size_in(struct_fields);
                         let bit_off = f.bit_offset;
                         // 按嵌套深度计算帧槽偏移 (避免嵌套位域 RMW 互相覆盖).
                         // 走 LayoutMap::bf_rmw_slot 取 BF_RMW 专用带, 不再从 -8/-16
@@ -1887,6 +1992,10 @@ impl Codegen {
                                 .expect("typed-opcode: mov_ext_mem");
                             },
                             _ => {},
+                        }
+                        // SSO 大端：容器按大端解释（位域偏移已在布局阶段镜像）。
+                        if sso {
+                            self.emit_sso_byteswap(0, container_size);
                         }
                         // 保存容器值到帧临时槽2: [r13 + val_off]
                         self.emit_insn(&Insn::mov_rm_mem(false, Width::B64, 0, 13, val_off));
@@ -2003,6 +2112,9 @@ impl Codegen {
                             },
                             _ => {},
                         }
+                        if sso {
+                            self.emit_sso_byteswap(1, container_size);
+                        }
                         // 清除目标位: inv_mask = ~(((1<<bw)-1) << bit_off)
                         let mask: u64 = if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 };
                         let inv_mask = !(mask << bit_off);
@@ -2021,6 +2133,11 @@ impl Codegen {
                         // or rcx, rax
                         self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Or, Width::B64, 1, 0))
                             .expect("typed-opcode: alu_rm_reg_reg");
+                        // SSO 大端：容器写回前翻成内存字节序（rcx 此处只是搬运值，
+                        // 下方 2200+ 会重新从内存解码取表达式值）。
+                        if sso {
+                            self.emit_sso_byteswap(1, container_size);
+                        }
                         // 加载地址: rdx = [r13 + addr_off]
                         self.emit_insn(&Insn::mov_rm_mem(true, Width::B64, 2, 13, addr_off)); // mov rdx, [r13+addr_off]
                                                                                               // 存储容器 (结果在 rcx 中)
@@ -2157,6 +2274,10 @@ impl Codegen {
                                     .expect("typed-opcode: mov_ext_mem");
                                 },
                                 _ => {},
+                            }
+                            // SSO 大端：容器按大端解释后再提取位域值。
+                            if sso {
+                                self.emit_sso_byteswap(2, container_size);
                             }
                             // shr rdx, bit_off
                             if bit_off > 0 {
@@ -2306,23 +2427,59 @@ impl Codegen {
                                             | Type::Float128
                                     ) {
                                         self.emit_seg(self.lvalue_seg_prefix(lv));
+                                        // SSO 大端 float/double：写入前翻转位模式；
+                                        // 写后翻回，赋值表达式的值（xmm0）仍是解码值。
+                                        let sso_rev = sso
+                                            && matches!(fty, Type::Float | Type::Double);
+                                        if sso_rev {
+                                            self.emit_sso_byteswap_xmm0(fty);
+                                        }
                                         self.emit_store_scalar_float_at(&r.ty(), fty, 1);
+                                        if sso_rev {
+                                            self.emit_sso_byteswap_xmm0(fty);
+                                        }
                                     // 单一真源：收浮影子副本
                                     } else {
+                                        // SSO 大端整型：值在 rax（16 字节在
+                                        // rax:rdx），写前翻转、写后翻回。
+                                        // 指针字段不参与（与 GCC 实测一致）。
+                                        let is128 = matches!(fty, Type::Int128 | Type::UInt128);
+                                        let sso_rev = sso && !matches!(fty, Type::Ptr(_));
+                                        if sso_rev {
+                                            if is128 {
+                                                self.emit_sso_byteswap_i128(0, 2);
+                                            } else {
+                                                self.emit_sso_byteswap(0, size);
+                                            }
+                                        }
                                         self.emit_store_scalar_int_at(
                                             size,
                                             1,
                                             0,
                                             self.lvalue_seg_prefix(lv),
                                         );
+                                        if sso_rev {
+                                            if is128 {
+                                                self.emit_sso_byteswap_i128(0, 2);
+                                            } else {
+                                                self.emit_sso_byteswap(0, size);
+                                            }
+                                        }
                                     }
                                 } else {
+                                    let sso_rev = sso && !matches!(assign_l_ty, Type::Ptr(_));
+                                    if sso_rev {
+                                        self.emit_sso_byteswap(0, size);
+                                    }
                                     self.emit_store_scalar_int_at(
                                         size,
                                         1,
                                         0,
                                         self.lvalue_seg_prefix(lv),
                                     );
+                                    if sso_rev {
+                                        self.emit_sso_byteswap(0, size);
+                                    }
                                 }
                             }
                             // store 只写内存；赋值表达式的值（已按字段类型归约）
@@ -3241,82 +3398,71 @@ impl Codegen {
                 ref indices,
                 ..
             } => {
-                let base_off = Self::compute_offset(ty, member);
-                if indices.is_empty() {
-                    self.mov_imm(dst, base_off as i128);
-                } else {
-                    // 找到字段的类型
-                    let field_ty = Self::find_offsetof_field_type(ty, member);
-                    // dst = base_off
-                    self.mov_imm(dst, base_off as i128);
-                    // 对每个下标: dst += idx * stride
-                    let mut cur_ty = field_ty;
-                    for idx_expr in indices.iter() {
-                        if let Type::Array(elem, _) = &cur_ty {
-                            // 计算下标值到 rcx
-                            self.gen_expr(idx_expr, 1); // rcx = idx
-                                                        // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
-                            let idx_ty = idx_expr.ty();
-                            if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
-                                // movslq %ecx, %rcx: 48 63 C9
+                // 编译期下标并入 base_off，运行期下标带各自的元素类型逐个乘 stride：
+                // 一条 member-designator 里可能有多段带下标（`kv[0].tnode[i]`），
+                // 每段 stride 不同，不能只按「字段类型」整体循环。
+                let (base_off, plan) = Self::offsetof_plan(ty, member, indices);
+                self.mov_imm(dst, base_off as i128);
+                for (idx_no, elem_ty) in plan {
+                    let idx_expr = &indices[idx_no];
+                    // 计算下标值到 rcx
+                    self.gen_expr(idx_expr, 1); // rcx = idx
+                    // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
+                    let idx_ty = idx_expr.ty();
+                    if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
+                        // movslq %ecx, %rcx: 48 63 C9
+                        let insn = Insn::new(
+                            X86_64Opcode::MovExt {
+                                rip_relative: false,
+                                sign: true,
+                                from: crate::codegen::shared::asm_operand::Width::B32,
+                                to: crate::codegen::shared::asm_operand::Width::B64,
+                                dst: OpcodeOperand::Reg(
+                                    1,
+                                    crate::codegen::shared::asm_operand::Width::B64,
+                                ),
+                                src: OpcodeOperand::Reg(
+                                    1,
+                                    crate::codegen::shared::asm_operand::Width::B32,
+                                ),
+                            },
+                            &[],
+                        );
+                        self.emit_insn(&insn);
+                    }
+                    // 计算 stride = sizeof(elem) 并乘到 rcx
+                    if Self::type_has_vla(&elem_ty) {
+                        // VLA: 运行时计算 stride 到 r11
+                        self.gen_sizeof_runtime(&elem_ty, 11); // r11 = stride
+                                                               // rcx *= r11
+                        self.imul_reg(1, 11);
+                    } else {
+                        // 常量 stride
+                        let stride = elem_ty.size() as u128;
+                        if stride > 1 {
+                            if stride.is_power_of_two() {
+                                let shift = (stride.trailing_zeros() as u8).min(31);
+                                // 步骤 2d: Shift{Shl, B64, rcx(=1), Imm8(shift)}.
                                 let insn = Insn::new(
-                                    X86_64Opcode::MovExt {
-                                        rip_relative: false,
-                                        sign: true,
-                                        from: crate::codegen::shared::asm_operand::Width::B32,
-                                        to: crate::codegen::shared::asm_operand::Width::B64,
-                                        dst: OpcodeOperand::Reg(
-                                            1,
-                                            crate::codegen::shared::asm_operand::Width::B64,
-                                        ),
-                                        src: OpcodeOperand::Reg(
-                                            1,
-                                            crate::codegen::shared::asm_operand::Width::B32,
-                                        ),
+                                    X86_64Opcode::Shift {
+                                        op: ShiftOp::Shl,
+                                        width: Width::B64,
+                                        dst: OpcodeOperand::Reg(1, Width::B64),
+                                        amount: ShiftAmount::Imm8(shift),
                                     },
                                     &[],
                                 );
-                                self.emit_insn(&insn);
-                            }
-                            // 计算 stride = sizeof(elem) 并乘到 rcx
-                            if Self::type_has_vla(&elem.base) {
-                                // VLA: 运行时计算 stride 到 r11
-                                self.gen_sizeof_runtime(&elem.base, 11); // r11 = stride
-                                                                         // rcx *= r11
-                                self.imul_reg(1, 11);
-                            } else {
-                                // 常量 stride
-                                let stride = elem.size() as u128;
-                                if stride > 1 {
-                                    if stride.is_power_of_two() {
-                                        let shift = (stride.trailing_zeros() as u8).min(31);
-                                        // 步骤 2d: Shift{Shl, B64, rcx(=1), Imm8(shift)}.
-                                        let insn = Insn::new(
-                                            X86_64Opcode::Shift {
-                                                op: ShiftOp::Shl,
-                                                width: Width::B64,
-                                                dst: OpcodeOperand::Reg(1, Width::B64),
-                                                amount: ShiftAmount::Imm8(shift),
-                                            },
-                                            &[],
-                                        );
-                                        if !self.emit_insn(&insn) {
-                                            self.emit_insn(&Insn::shift_reg_imm8_c1_b64(
-                                                4, 1, shift,
-                                            ));
-                                        }
-                                    } else {
-                                        self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
-                                    }
+                                if !self.emit_insn(&insn) {
+                                    self.emit_insn(&Insn::shift_reg_imm8_c1_b64(4, 1, shift));
                                 }
+                            } else {
+                                self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
                             }
-                            // dst += rcx
-                            // P11: add rcx, dst via typed AluRm (AluRm r/m=dst, reg=rcx).
-                            self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, dst, 1));
-                            // 下降到元素类型
-                            cur_ty = elem.base.clone();
                         }
                     }
+                    // dst += rcx
+                    // P11: add rcx, dst via typed AluRm (AluRm r/m=dst, reg=rcx).
+                    self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, dst, 1));
                 }
             },
             Expr::Comma { l, r, .. } => {
@@ -3633,6 +3779,15 @@ impl Codegen {
                         }
                     } else if self.is_global_not_local(&name.name) {
                         self.emit_global_addr(dst, &name.name);
+                    } else if self.current_func_is_nested
+                        && self.upvar_offsets.contains_key(&name.name)
+                    {
+                        // 嵌套函数里 `&外层变量`: 必须走静态链（gen_lvalue_addr 的
+                        // upvar 分支，含 VLA/VM struct 的元数据槽二次加载）。
+                        // 旧代码落到下面的 `stack_home_off` —— 子帧 var_map 里没有
+                        // 这个名字，它会**在本帧懒分配一个同名槽**，于是 `&b` 指向
+                        // 自己的帧：pr8081 的 `return *(block *)&b;` 拷回本帧垃圾。
+                        self.gen_lvalue_addr(e, dst);
                     } else if let Some(&off) = self.vla_offsets.get(&name.name) {
                         // VLA/VM struct 变量: 取地址 = 数据区基址 (元数
                         // 据槽), 与数组名衰减语义一致 (C11 6.5.3.2: &
@@ -3670,15 +3825,15 @@ impl Codegen {
                     // &struct.field: 基址 + 字段偏移 (不加载值)
                     if *is_arrow {
                         self.gen_expr(expr, dst);
-                    } else if let Expr::Ident { name, .. } = expr.as_ref() {
-                        if self.is_global_not_local(&name.name) {
-                            self.emit_global_addr(dst, &name.name);
-                        } else {
-                            let off = self.var_offset(&name.name);
-                            // 同一件事的第三份手抄本（另两份在 lvalue.rs / mem/addr.rs）：
-                            // dst>=8 缺 REX.R 会把 lea 的目的编成低 8 号。单源入口。
-                            self.emit_lea_r13(dst, off);
-                        }
+                    } else if matches!(expr.as_ref(), Expr::Ident { .. }) {
+                        // 基址标识符统一走 gen_lvalue_addr 单一入口: global 取符号地址、
+                        // VLA/VM struct 二次加载数据基址 ([槽] 内容)、普通局部 lea 槽地址。
+                        // 旧写法在此硬写 `lea r13+var_offset`, 对 VLA struct 给出的是
+                        // **元数据槽**地址 —— `&s.s` 让被调方写进元数据槽, 把 [槽]
+                        // 里的数据基址覆盖成字段值, 之后 s 的全部成员读写全错
+                        // (compat/struct-by-value-22: initScd(&s.s, n) 后 s.c/s.d
+                        // 变栈垃圾, 且后续 s.a 填充也写错区域)。
+                        self.gen_lvalue_addr(expr, dst);
                     } else {
                         // 通用路径: 基址来自任意 lvalue (如 &s.a.b, &s.i[k].f)
                         if !self.gen_lvalue_addr(expr, dst) {

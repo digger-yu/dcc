@@ -617,18 +617,22 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
             },
             Decl::Var(v) => {
                 if let Some(init) = &v.init {
-                    // `D734` 一座两问：先问「初值里有没有一枚复合字面量被当**值**吃进去」
-                    // （gcc 那句落在吃到它的那一整枚上），再问原有的「这一枚初值是不是链接期常量」。
-                    // `D744`：初值里有一枚花括号组时两问都闭嘴 —— gcc 只交语法那一句。
+                    // `D734/D744/D748` keep the local precise initialiser
+                    // diagnostic spans; the upstream trace hook fires only
+                    // when the coarse static-initializer rule rejects.
                     let at = if d744_has_braced_group(init) {
                         None
                     } else if d748_eats_comma_value(init) {
-                        // `D748`：整枚初值里有一枚**值位**的逗号表达式 ⇒ gcc 那句落在整枚初值上
                         Some(expr_span(init))
                     } else {
                         match d734_offense(init) {
                             Some(off) => Some(expr_span(off)),
-                            None if !is_static_initializer(init, &d742_names) => Some(expr_span(init)),
+                            None if !is_static_initializer(init, &d742_names) => {
+                                if std::env::var_os("DCC_STATIC_INIT_TRACE").is_some() {
+                                    trace_static_init(init, &v.name.name, 0, &d742_names);
+                                }
+                                Some(expr_span(init))
+                            }
                             None => None,
                         }
                     };
@@ -892,13 +896,8 @@ const VECTOR_UNOPS: &[UnOp] = &[UnOp::Neg, UnOp::Plus, UnOp::BitNot, UnOp::Not];
 
 /// 与 codegen 复数路径一致的二元运算符集合。
 ///
-/// D337：`AndAnd` / `OrOr` 也在这一列里 —— C11 6.5.15 要逻辑运算先把操作数按
-/// [conv.bool] 折成 `_Bool`，而复数的真值判据早就只有一份
-/// （`Codegen::emit_truth_flags_in` 的 `Complex` 臂，「两个分量一起判」，`dispatch.rs`
-/// 的短路分支直接按**操作数类型**交给它），缺的只是这张允许表把它当成算术运算拒掉：
-/// `vi && vc` 发 `E1008 unsupported complex operation AndAnd`，而 gcc 收
-/// （实测 `vc = 3.7+2.5i` 时 `vi && vc` = 1）。**关系运算仍然拒绝**，那条 E1008
-/// 与 gcc 同侧：`vc < vc` gcc 报 “invalid operands to binary <”。
+/// Complex logical operators use the shared scalar truth-value path; keep the
+/// local D337 explanation of why relational operators remain unsupported.
 const COMPLEX_BINOPS: &[BinOp] = &[
     BinOp::Add,
     BinOp::Sub,
@@ -2727,6 +2726,49 @@ fn is_static_initializer(expr: &Expr, names: &D742Names) -> bool {
             })
         },
         _ => false,
+    }
+}
+
+/// Print non-constant subexpressions of an aggregate initialiser when
+/// `DCC_STATIC_INIT_TRACE=1`. The local D742 name registry is threaded through
+/// so the trace uses the same static-initializer predicate as the diagnostic.
+fn trace_static_init(e: &Expr, path: &str, depth: usize, names: &D742Names) {
+    if depth > 6 || is_static_initializer(e, names) {
+        return;
+    }
+    let brief = |x: &Expr| {
+        let s = format!("{x:?}");
+        if s.chars().count() > 160 {
+            s.chars().take(160).collect::<String>() + "…"
+        } else {
+            s
+        }
+    };
+    match e {
+        Expr::InitList { inits, .. } | Expr::CompoundLit { inits, .. } => {
+            for (i, item) in inits.iter().enumerate() {
+                match item {
+                    InitItem::Expr(x) => {
+                        if !is_static_initializer(x, names) {
+                            eprintln!("[static-init] {} [{}] = {}", path, i, brief(x));
+                            trace_static_init(x, &format!("{} [{}]", path, i), depth + 1, names);
+                        }
+                    }
+                    InitItem::Designated { designator, value } => {
+                        if !is_static_initializer(value, names) {
+                            eprintln!("[static-init] {} {:?} = {}", path, designator, brief(value));
+                            trace_static_init(
+                                value,
+                                &format!("{} {:?}", path, designator),
+                                depth + 1,
+                                names,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => eprintln!("[static-init] {} = {}", path, brief(e)),
     }
 }
 

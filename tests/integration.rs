@@ -54,6 +54,8 @@ include!("integration/opt_ssa_gate.rs");
 
 include!("integration/p16_rotation.rs");
 
+include!("integration/p16_dump.rs");
+
 include!("integration/codegen_cold_layout.rs");
 
 include!("integration/codegen_param_home.rs");

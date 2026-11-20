@@ -159,6 +159,24 @@ impl Codegen {
         !self.addr_escaped.contains(name)
     }
 
+    /// 汇总全程序里「被内联汇编操作数引用」的对象根名，一个 Codegen 实例只算一次。
+    ///
+    /// 消费方是 `func_setup::resolve_asm_reg`：GNU C 的 `register T v asm("rN")` 只在
+    /// asm 操作数里是可观察约定（GCC 文档的 supported use），未被引用、又在声明处有
+    /// 初值的声明按普通变量处理 —— `asmgoto-5.c` 的 14 个 `register int vN asm("rXX") = aN`
+    /// 就是这个形状（它们一个也没进 asm 模板，GCC 直接当普通局部变量）。
+    ///
+    /// 为什么程序级：file-scope 的绑定可以在**另一个**函数里被 asm 引用，而
+    /// `compile_rel` 要在任何函数体发射之前给定它的家。判据单源在
+    /// `ast_asm::program_asm_operand_names`（穷举遍历，含嵌套函数体）。
+    pub(crate) fn collect_asm_operand_names(&mut self, prog: &Program) {
+        if self.asm_operand_names_done {
+            return;
+        }
+        self.asm_operand_names_done = true;
+        self.asm_operand_names = crate::ast_asm::program_asm_operand_names(prog);
+    }
+
     /// 递归收集块内（含嵌套语句）的全部局部变量声明。
     ///
     /// 只取声明、不取表达式：本函数只用来统计「这个名字在函数里被声明了几次」。
@@ -470,9 +488,16 @@ impl Codegen {
         // 分配), 跨函数残留会导致 sizeof 读到别的函数帧的槽
         // (20040423-1: 匿名 struct 的空 tag 在 main/sub1 同 key)
         self.vm_struct_size_slots.clear();
+        // VM 成员偏移 scratch 槽池同样是每函数状态：槽偏移在各函数独立分配，
+        // 残留会让下一个函数复用到别人的帧槽（读到上一个函数的 sizeof 残值）。
+        self.vm_off_scratch.clear();
         self.homes.clear();
         // file-scope 绑定也要过同一道逸出判据：地址被取走的对象必须留在内存里。
         self.collect_addr_escaped(prog);
+        // 并行 worker 不复用主 Codegen 的扫描结果（`compile_func` 拿到的是完整
+        // `prog`，判据又只需一次 AST 遍历），所以这里也要收；主 Codegen 在
+        // `compile_module` 已收过，`done` 位让它成为空操作。
+        self.collect_asm_operand_names(prog);
         for (n, b) in self.global_homes.clone() {
             if !self.register_binding_allowed(&n) {
                 continue;
@@ -707,15 +732,24 @@ impl Codegen {
             self.compile_naked_func(f, prog, func_start);
             return;
         }
-        // ftrace: -mfentry/-mrecord-mcount insert call __fentry__ before prologue
-        if matches!(
-            self.target.ftrace_mode,
-            crate::cli::FtraceMode::FEntry | crate::cli::FtraceMode::RecordMCount
-        ) {
+        // ftrace: `-pg` 在序言后插 `call mcount`，`-mfentry` 改成序言前插
+        // `call __fentry__`（内核两种都是后者）；`-mrecord-mcount` 只负责把该调用点
+        // 记进 `__mcount_loc`，**自己不开插桩**（否则 vdso 把 `-pg -mfentry` 过滤掉、
+        // 只留 `-mrecord-mcount` 时会引用不存在的 `__fentry__`）。
+        let ftrace_callee = match self.target.ftrace_mode {
+            crate::cli::FtraceMode::MCount => Some("mcount"),
+            crate::cli::FtraceMode::FEntry | crate::cli::FtraceMode::RecordMCount => {
+                Some("__fentry__")
+            },
+            crate::cli::FtraceMode::None => None,
+        };
+        if let Some(callee) = ftrace_callee {
             let call_pos = self.pos();
-            self.call_label("__fentry__");
+            self.call_label(callee);
             // -mrecord-mcount: record call site address in __mcount_loc section
-            if matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount) {
+            if self.target.record_mcount
+                || matches!(self.target.ftrace_mode, crate::cli::FtraceMode::RecordMCount)
+            {
                 self.emit_mcount_loc_entry(call_pos, &f.name.name);
             }
         }
@@ -1317,6 +1351,8 @@ impl Codegen {
             // 帧已分配 ⇒ 此刻 rsp 正落在帧线上，从这里开始记「体内比帧线低多少」的账
             // （尾声据此决定发 `add $帧长,%rsp` 还是退回 `mov %r13,%rsp`）。
             self.arm_rsp_ledger();
+            // KSTACK_ERASE 的 `__sanitizer_cov_stack_depth()` 调用在**两分支汇合点**
+            // （形参全部落位之后）统一发射，见函数体发射之前的那一处。
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
                 && self.frame_layout.frame_size > 0
@@ -1524,14 +1560,72 @@ impl Codegen {
                     self.emit_x87_fstp_at(13, dst as i32, &Type::LongDouble);
                 }
             }
-            for (arg_off, off) in stack_param_stores {
-                // 栈传参位于调用方栈顶: 经过 call 压入的返回地址与
-                // 被调方 push r13 后, 第一个栈参数位于 [r13 + 16].
-                // arg_off 是字节偏移 (含对齐 padding, 与 caller 一致).
-                // (变参 overflow_arg_area 同样以 16 为基址 — 见 emit_va_start)
-                let incoming = 16i64 + arg_off;
-                self.load_stack(0, incoming);
-                self.store_stack(0, off);
+            // 连续 chunk 的栈参数落位：逐 chunk 的 `load; store` 对 256KB 的
+            // by-value 聚合参数是 65536 条指令（pr28982b 的 `bar`，目标文件
+            // 696KB vs gcc 5.2KB）。把 (源, 目标) 同步递增的区间合并，>=128B
+            // 的用 `rep movsb` 整块搬运。源在 r13 上方（调用方栈）、目标在帧内，
+            // 两者不可能重叠。
+            {
+                let mut i = 0usize;
+                while i < stack_param_stores.len() {
+                    let (a0, o0) = stack_param_stores[i];
+                    let delta = a0 - o0;
+                    let mut n = 1usize;
+                    while i + n < stack_param_stores.len() {
+                        let (a, o) = stack_param_stores[i + n];
+                        let k = n as i64;
+                        if a - o == delta && o == o0 + k * 8 {
+                            n += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let bytes = n as i64 * 8;
+                    if bytes >= 128 {
+                        // rdi 可能还是尚未落位的 sret 指针（它在本段之后才保存），
+                        // rcx/rsi 名义上是 caller-saved，但同批参数落位仍以
+                        // 不改写任何入站寄存器为准。
+                        for r in [1u8, 6, 7] {
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
+                                    op: crate::codegen::x86_64::opcode::StackOp::Push,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        r,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                },
+                                &[],
+                            ));
+                        }
+                        self.mov_imm(1, bytes as i128);
+                        self.emit_lea_r13(6, 16 + a0);
+                        self.emit_lea_r13(7, o0);
+                        self.emit_insn(&Insn::noarg(
+                            crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
+                        ));
+                        for r in [7u8, 6, 1] {
+                            self.emit_insn(&Insn::new(
+                                crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
+                                    op: crate::codegen::x86_64::opcode::StackOp::Pop,
+                                    width: crate::codegen::shared::asm_operand::Width::B64,
+                                    dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                        r,
+                                        crate::codegen::shared::asm_operand::Width::B64,
+                                    ),
+                                },
+                                &[],
+                            ));
+                        }
+                    } else {
+                        for k in 0..n {
+                            let (arg_off, off) = stack_param_stores[i + k];
+                            self.load_stack(0, 16 + arg_off);
+                            self.store_stack(0, off);
+                        }
+                    }
+                    i += n;
+                }
             }
             // A1: 保存 sret 指针 (rdi) 到帧底部专用槽, 供返回时写回聚合结果
             if has_sret {
@@ -1614,6 +1708,8 @@ impl Codegen {
             // 帧已分配 ⇒ 此刻 rsp 正落在帧线上，从这里开始记「体内比帧线低多少」的账
             // （尾声据此决定发 `add $帧长,%rsp` 还是退回 `mov %r13,%rsp`）。
             self.arm_rsp_ledger();
+            // KSTACK_ERASE 的 `__sanitizer_cov_stack_depth()` 调用在**两分支汇合点**
+            // （形参全部落位之后）统一发射，见函数体发射之前的那一处。
             // -ftrivial-auto-var-init=zero: 零初始化整个栈帧. 对超大帧跳过.
             if self.target.auto_var_init_zero
                 && self.frame_layout.frame_size > 0
@@ -1647,6 +1743,19 @@ impl Codegen {
             // （判据本体见 `special/sanitizer.rs::emit_kasan_stack_poison_redzones`）。
             if self.kasan && self.frame_layout.frame_size > 0 {
                 self.emit_kasan_stack_poison_redzones();
+            }
+        }
+        // KSTACK_ERASE (`-fsanitize-coverage=stack-depth`): 帧已分配、rsp 正落在
+        // 帧线上，此刻调 `__sanitizer_cov_stack_depth()` 记最低栈线。**必须晚于
+        // 形参落位**：该函数在核心里带 `__no_caller_saved_registers`，gcc 据此保证
+        // 不改写任何调用者保存寄存器；dcc 尚未实现该属性，被调方（kstack_erase.c
+        // 由 dcc 编）仍按普通 ABI 使用 r8 等 —— 早调会把尚未落栈的第 5 个及以后的
+        // 形参清成垃圾（实测 `bsearch` 的 cmp 指针变 0，`call *%r11` 撞 NULL）。
+        // objtool 认得这个符号（check.c 的 KSTACK_ERASE 项）。阈值与 clang 同口径：
+        // 只看帧大小。
+        if let Some(min) = self.stack_depth_min {
+            if self.frame_layout.frame_size >= min as i64 {
+                self.call_label("__sanitizer_cov_stack_depth");
             }
         }
         // P13 阶段6：帧规划到此结束 —— 「哪些局部的帧槽读写每一次都是可观察事件」
@@ -2053,6 +2162,14 @@ impl Codegen {
             let parent_var_map = self.var_map.clone();
             let parent_name = f.name.name.clone();
             let parent_static_chain_off = self.static_chain_offset;
+            // 父帧长必须在循环**外**取一次快照：`compile_func` 会把
+            // `self.frame_layout` 换成子函数自己的且返回时不恢复（父的体/尾声
+            // 此时已发完，本就不该再读它）。循环里每轮重读就会让第二个及以后
+            // 的嵌套函数拿到**上一个兄弟**的帧长 —— 实测 torture `pr128464.c`：
+            // g1 的 nonlocal goto 用 `lea -112(%r13),%rsp`（f 帧 112 ✓），到 g2
+            // 变成 `lea -48(%r13),%rsp`（g1 的帧 48 ✗），跳回 f 的 .Ll_f_l2 后
+            // `add $112,%rsp; pop %r13; ret` 从帧外取返回地址，SIGSEGV。
+            let parent_frame_size = self.frame_layout.frame_size;
             // 父级 upvars: name → (origin_offset, chain_depth, intermediate_offsets)
             let parent_upvar_info: HashMap<String, (i64, u32, Vec<i64>)> = f
                 .upvars
@@ -2134,11 +2251,11 @@ impl Codegen {
                 // 将嵌套函数加入 defined_funcs，这样 ELF 发射器知道它的符号
                 self.defined_funcs.insert(unique_name.clone());
                 // 非局部 goto 要用父帧长把 %rsp 拉回父帧底（见
-                // `Codegen::nonlocal_parent_frame`）。此处父函数正在发体中段，
-                // `frame_layout` 已解算定稿，读到就是父帧长；`compile_func` 会把
-                // 它改写成子函数自己的，所以子函数编完必须回填。
+                // `Codegen::nonlocal_parent_frame`）。用循环外取的
+                // `parent_frame_size` 快照：父函数正在发体中段时
+                // `frame_layout` 已解算定稿，但编完一个子函数就会被子函数覆盖。
                 let saved_parent_frame = self.nonlocal_parent_frame;
-                self.nonlocal_parent_frame = Some(self.frame_layout.frame_size);
+                self.nonlocal_parent_frame = Some(parent_frame_size);
                 self.compile_func(&nf_decl, prog);
                 self.nonlocal_parent_frame = saved_parent_frame;
                 // 恢复父级链状态 (父函数可能还有兄弟嵌套函数)

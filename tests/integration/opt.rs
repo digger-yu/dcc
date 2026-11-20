@@ -3038,3 +3038,219 @@ int main(void)
         );
     }
 }
+
+/// 未引用的 `static` 数据即使带 `__section` 也必须删除（section 不是保活理由）。
+///
+/// 现场见夹具头注释：dcc 旧判据把 `section.is_some()` 当硬根，让内核模块里
+/// `OF_EARLYCON_DECLARE` 的 `__maybe_unused` 表项保活，最终把 `initial_boot_params` /
+/// `fdt_*` 带进链接。这里用最小形状锁住：无 used、无引用 ⇒ 节与符号都不存在。
+#[test]
+#[cfg(unix)]
+fn dce_unused_section_static_is_dropped() {
+    let src = include_str!("../fixtures/opt/dce_unused_section_static.c");
+    let (out, obj) = run_object_test_flags("dce-unused-section", src, &["-O2"]);
+    assert!(
+        out.status.success(),
+        "编译失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(&obj).expect("read .o");
+    let _ = fs::remove_file(&obj);
+
+    let secs = elf64_sections(&bytes);
+    assert!(
+        !secs.contains_key("__earlycon_table"),
+        "未引用的 static + section（无 used）必须连同整节删除，实测仍有 __earlycon_table"
+    );
+    let syms = elf64_syms(&bytes);
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    for dead in ["dead_plain", "dead_unused"] {
+        assert!(
+            !names.contains(&dead),
+            "`{dead}` 未引用且无 used，必须被 DCE 删除；实测符号表: {names:?}"
+        );
+    }
+    assert!(
+        names.contains(&"dce_section_probe"),
+        "普通全局函数必须仍在（证明不是把整份产物删空）；实测符号表: {names:?}"
+    );
+}
+
+/// 反向护栏：`__used` + section 必须保留（内置 `__initcall`/`__earlycon_table` 的形态）。
+#[test]
+#[cfg(unix)]
+fn dce_used_section_static_is_kept() {
+    let src = include_str!("../fixtures/opt/dce_used_section_static.c");
+    let (out, obj) = run_object_test_flags("dce-used-section", src, &["-O2"]);
+    assert!(
+        out.status.success(),
+        "编译失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(&obj).expect("read .o");
+    let _ = fs::remove_file(&obj);
+
+    let secs = elf64_sections(&bytes);
+    assert!(
+        secs.contains_key("__earlycon_table"),
+        "`used` + section 的 static 数据必须保留（内置 initcall/earlycon 表项靠它保活）"
+    );
+    let syms = elf64_syms(&bytes);
+    assert!(
+        syms.iter().any(|s| s.name == "kept_used"),
+        "`kept_used` 带 `used`，必须出现在符号表里；实测: {:?}",
+        syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// 反向护栏：被引用的 static + section 必须保留。
+#[test]
+#[cfg(unix)]
+fn dce_referenced_section_static_is_kept() {
+    let src = include_str!("../fixtures/opt/dce_referenced_section_static.c");
+    let (out, obj) = run_object_test_flags("dce-referenced-section", src, &["-O2"]);
+    assert!(
+        out.status.success(),
+        "编译失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(&obj).expect("read .o");
+    let _ = fs::remove_file(&obj);
+
+    let secs = elf64_sections(&bytes);
+    assert!(
+        secs.contains_key("__earlycon_table"),
+        "被取地址的 static + section 必须保留"
+    );
+    let syms = elf64_syms(&bytes);
+    assert!(
+        syms.iter().any(|s| s.name == "kept_referenced"),
+        "`kept_referenced` 地址被取，必须出现在符号表里"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.name == "dce_referenced_section_addr" && s.stype == 2 && s.shndx != 0),
+        "引用者本身必须是已定义的 FUNC"
+    );
+}
+
+/// 函数侧同一条判据：未引用的 `static __section(".init.text")`（内核 `__init`）删除，
+/// 被引用者与带 `used` 者保留。
+#[test]
+#[cfg(unix)]
+fn dce_unused_section_function_is_dropped() {
+    let src = include_str!("../fixtures/opt/dce_section_function.c");
+    let (out, obj) = run_object_test_flags("dce-section-function", src, &["-O2"]);
+    assert!(
+        out.status.success(),
+        "编译失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(&obj).expect("read .o");
+    let _ = fs::remove_file(&obj);
+
+    let secs = elf64_sections(&bytes);
+    assert!(
+        secs.contains_key(".dce_init_probe"),
+        "被引用/带 used 的 section 函数仍要定节"
+    );
+    let syms = elf64_syms(&bytes);
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        !names.contains(&"dead_setup"),
+        "未引用的 static section 函数必须删除（旧判据把它当硬根，正是 8250_ingenic 的成因）；\
+         实测: {names:?}"
+    );
+    for live in ["live_setup", "used_setup"] {
+        assert!(
+            names.contains(&live),
+            "`{live}` 必须保留（一个地址被取、一个带 used）；实测: {names:?}"
+        );
+    }
+}
+
+/// 非 static 的 `__always_inline` 定义：本 TU 里的非 inline 原型让它同时提供外部定义。
+/// 即使它在本 TU 的调用点已全部内联、再没有 out-of-line 引用，副本也必须发射
+/// （gcc 发 `T`）。否则别的 TU 的外部调用在最终链接期就是 undefined reference。
+/// 内核现场（这些符号定义都在 .c 里、`__always_inline` 且非 static）：
+/// `get_pfnblock_migratetype`（mm/page_alloc.c）、`cyc2ns_read_begin/end`
+/// （arch/x86/kernel/tsc.c）、`exit_to_user_mode_loop`（kernel/entry/common.c）、
+/// `is_valid_bugaddr`（arch/x86/kernel/traps.c）。
+#[test]
+fn always_inline_external_def_is_emitted() {
+    let src = include_str!("../fixtures/c/always_inline_external_def.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, obj) = run_object_test_flags("alw-ext-def", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let defined: Vec<String> =
+            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        assert!(
+            defined.iter().any(|n| n == "alw_ext_provider"),
+            "{opt}: 非 static `__always_inline` 的 out-of-line 定义丢了（别的 TU 的外部调用\
+             会变成 undefined reference）；实测定义符号: {defined:?}"
+        );
+        assert!(
+            defined.iter().any(|n| n == "alw_ext_user"),
+            "{opt}: alw_ext_user 必须发射；实测: {defined:?}"
+        );
+    }
+}
+
+/// 有调用时行为正确：调用点内联后返回值仍是 `x * 2 + 1`，可执行文件现跑。
+#[test]
+#[cfg(unix)]
+fn always_inline_external_def_call_runs() {
+    let src = include_str!("../fixtures/c/always_inline_external_def.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("alw-ext-run", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(exe);
+        assert_eq!(rc, 0, "{opt}: always_inline 调用结果不对");
+    }
+}
+
+/// 反向护栏，两条既有正确行为都不能改坏：
+///   * 无人引用的 `static __always_inline` 仍按「定义即内联体」丢弃；
+///   * `extern __always_inline`（FORTIFY 的 `__FORTIFY_INLINE`，`__gnu_inline`）
+///     即使本 TU 里有非 inline 原型也只内联、不发射独立副本（否则 vDSO 链接会拿到
+///     `__fortify_panic` 的未定义引用）。
+#[test]
+fn always_inline_static_unused_and_extern_gnu_inline_are_dropped() {
+    let src = include_str!("../fixtures/c/always_inline_drop_rules.c");
+    for opt in ["-O0", "-O2"] {
+        let (out, obj) = run_object_test_flags("alw-drop", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let defined: Vec<String> =
+            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        assert!(
+            !defined.iter().any(|n| n == "alw_static_unused"),
+            "{opt}: 未引用的 `static __always_inline` 必须丢弃；实测定义符号: {defined:?}"
+        );
+        assert!(
+            !defined.iter().any(|n| n == "alw_fortify_never_emitted"),
+            "{opt}: `extern __always_inline`（FORTIFY/`__gnu_inline`）不得发射副本；\
+             实测定义符号: {defined:?}"
+        );
+        assert!(
+            defined.iter().any(|n| n == "alw_static_keep"),
+            "{opt}: alw_static_keep 必须发射；实测: {defined:?}"
+        );
+    }
+}

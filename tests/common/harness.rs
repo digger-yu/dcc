@@ -3,8 +3,9 @@
 //! 由壳 `tests/integration.rs` 以 `#[path = "common/harness.rs"] mod harness;` 挂载，
 //! 再 `use harness::*;` 注入各主题子文件（子文件自身不得写 `use`/`mod`）。条目一律
 //! `pub(crate)`：integration target 是独立 crate，`pub(crate)` 与 `pub` 效果相同，但
-//! 显式收敛可见面不对外承诺 API。体量自成一体的两组助手分入子模块后重导出：
-//! `harness/elf.rs`（ELF64 解析）、`harness/{driver_cli,cpp_frontend}.rs`（驱动 CLI 与 C++ 前端）。
+//! 显式收敛可见面不对外承诺 API。体量自成一体的几组助手分入子模块后重导出：
+//! `harness/elf.rs`（ELF64 解析）、`harness/{driver_cli,cpp_frontend}.rs`（驱动 CLI 与 C++ 前端）、
+//! `harness/probe.rs`（编译探针与 `.s`/`readelf` 读数）。
 //! 因本文件由 `#[path]` 挂载（子模块默认解析落到 `tests/common/`），需显式写前缀。
 
 #[path = "harness/cpp_frontend.rs"]
@@ -13,6 +14,8 @@ mod cpp_frontend;
 mod driver_cli;
 #[path = "harness/elf.rs"]
 mod elf;
+#[path = "harness/probe.rs"]
+mod probe;
 // 单入口重导出：同一 harness 被多个 target 共用（`integration` 与 `profile`），
 // 每个 target 只消费其中一部分属预期设计，所以在此声明点放宽 unused_imports；
 // 真正未使用的条目仍由 `dead_code` 在各 target 的挂载点上把关。
@@ -20,6 +23,8 @@ mod elf;
 pub(crate) use cpp_frontend::*;
 pub(crate) use driver_cli::*;
 pub(crate) use elf::*;
+#[allow(unused_imports)]
+pub(crate) use probe::*;
 
 use std::fs;
 use std::process::Command;
@@ -37,6 +42,53 @@ pub(crate) fn temp_tag() -> String {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{}-{n}", std::process::id())
+}
+
+/// 铺一套**内核风格**的最小头文件树：include guard、嵌套 include、
+/// `READ_ONCE`/`WRITE_ONCE` 与 `CONFIG_*` 宏。
+///
+/// 集成用例的夹具零第三方文件：不读宿主的 `/usr/src` 或任何发行版内核头，
+/// 换一台机器 clone 下来跑 `cargo test`，输入与断言完全一致。真实内核头的
+/// 覆盖由 `scripts/kernel_full_check.sh` 的全树构建负责。
+pub(crate) fn write_kernel_style_headers(root: &std::path::Path) {
+    fs::create_dir_all(root.join("include/linux")).expect("mkdir include/linux");
+    fs::create_dir_all(root.join("include/asm-generic")).expect("mkdir include/asm-generic");
+    fs::create_dir_all(root.join("generated")).expect("mkdir generated");
+    fs::write(
+        root.join("include/linux/compiler_attributes.h"),
+        "#ifndef _LINUX_COMPILER_ATTRIBUTES_H\n\
+         #define _LINUX_COMPILER_ATTRIBUTES_H\n\
+         #define __maybe_unused __attribute__((__unused__))\n\
+         #define __always_inline inline __attribute__((always_inline))\n\
+         #endif\n",
+    )
+    .expect("write compiler_attributes.h");
+    fs::write(
+        root.join("include/linux/compiler_types.h"),
+        "#ifndef _LINUX_COMPILER_TYPES_H\n\
+         #define _LINUX_COMPILER_TYPES_H\n\
+         #include <linux/compiler_attributes.h>\n\
+         #ifndef __CHECKER__\n\
+         # define __force\n\
+         # define __rcu\n\
+         #endif\n\
+         #endif\n",
+    )
+    .expect("write compiler_types.h");
+    fs::write(
+        root.join("include/asm-generic/rwonce.h"),
+        "#ifndef __ASM_GENERIC_RWONCE_H\n\
+         #define __ASM_GENERIC_RWONCE_H\n\
+         #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))\n\
+         #define WRITE_ONCE(x, val) do { *(volatile __typeof__(x) *)&(x) = (val); } while (0)\n\
+         #endif\n",
+    )
+    .expect("write rwonce.h");
+    fs::write(
+        root.join("generated/autoconf.h"),
+        "#define CONFIG_MTRR 1\n#define CONFIG_SMP 1\n",
+    )
+    .expect("write autoconf.h");
 }
 
 pub(crate) fn run_syntax_test(name: &str, source: &str) -> std::process::Output {
@@ -1738,9 +1790,13 @@ pub(crate) fn count_jmp_to_next(body: &str) -> usize {
 /// 故意让「源码序」与「地址序」不同序：`sink` 在**第 1 行**就有原型，而它在 `.text` 里排在
 /// `f` 之后。这正是 CU 区间取 `functions.first()/last()` 时会算错、取 min/max 时才对的形状
 /// （见 `src/debug.rs::normalize_cu`）。`v`/`t` 两个局部各自走寄存器家与栈槽家。
+///
+/// `v` 在声明**同一行**（行号不能变：行断点用例按 2/4/5 行钉住）多一句空 asm 操作数引用：
+/// GNU C 的 `register asm` 只在 asm 操作数处才是可观察约定（GCC 的 supported use），没有
+/// 引用的绑定按普通局部变量处理 —— 与 `gcc.c-torture/compile/asmgoto-5.c` 同一口径。
 pub(crate) const DWARF_GDB_SRC: &str = r#"int sink(int);
 int f(void) {
-    register int v asm("rbx") = 42;
+    register int v asm("rbx") = 42; __asm__ volatile("" : "+r"(v));
     int t = sink(0);
     return v + t;
 }

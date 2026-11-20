@@ -41,3 +41,22 @@ void kept_side_effect_arg(void)
 {
 	empty_shell(make_arg(&counter), probe_only_declared);
 }
+
+/* 4) 该被吸收，但只有在**死分支折掉、体变空之后**才看得出来。
+ * 体在编译期恒假的分支里带一个 static 局部（照抄内核 pr_info 展开出的
+ * `({ static const struct pi_entry _entry … })` 形状）：内联器在死分支折叠**之前**
+ * 扫体，判「体不可整体搬移」，只能靠空体吸收的第二跳。现场是
+ * arch/x86/kernel/alternative.c 的 `__apply_fineibt`（!CONFIG_FINEIBT 那份定义），
+ * 实参 `__cfi_sites`/`__cfi_sites_end` 只在 CONFIG_FINEIBT 的链接脚本段里定义。 */
+extern int probe_dead_declared[], probe_dead_declared_end[];
+
+void dead_branch_shell(int *a, int *b)
+{
+	if (0 && *a)
+		({ static int seen; seen++; });
+}
+
+void absorbed_after_dead_branch_fold(void)
+{
+	dead_branch_shell(probe_dead_declared, probe_dead_declared_end);
+}

@@ -118,9 +118,10 @@ int test_func(int a) {
     int obj6 = __builtin_object_size("abcd", 3);
     if (obj1 != 64) return 71;
     if (obj3 != 5) return 72;
-    if (obj4 != 1) return 73;
+    /* 字符串字面量的 mode 1/3 是整串（含 NUL），gcc 13 -O2 实测为 5。 */
+    if (obj4 != 5) return 73;
     if (obj5 != 5) return 74;
-    if (obj6 != 1) return 75;
+    if (obj6 != 5) return 75;
 
     /* __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ */
     const char *f1 = __func__;

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use crate::ast::{
     AddrSpace, ArraySize, BinOp, Block, BlockItem, Decl, Expr, FuncDecl, Ident, InitItem, Program,
-    QualifierFlags, Stmt, Type, VarDecl,
+    QualifierFlags, Stmt, Type, UnOp, VarDecl,
 };
 use crate::const_eval;
 use crate::diagnostics::Span;
@@ -51,6 +51,22 @@ const INLINE_MAX_DEPTH_FORCED: u32 = 24;
 // ---------------------------------------------------------------------------
 
 static INLINE_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// `DCC_REBUILD_DUMP=1` 诊断窗口：打印 `rebuild_block` 产出的函数体 AST；
+/// `DCC_REBUILD_DUMP_FN=<名>` 只打印指定函数。与 `DCC_DUPARG_DUMP`/
+/// `DCC_MEMDBG` 同风格。重建后的 AST 是「IR 已走完、汇编已太远」的盲区：
+/// torture pr104814 的「`if(c) break else break` 被发在内层循环」就是靠它看到的。
+/// 用 `OnceLock` 缓存：本判据在**每个函数**的重建点上求值，`env::var` 每次都要拿锁。
+static REBUILD_DUMP: OnceLock<(bool, Option<String>)> = OnceLock::new();
+
+fn rebuild_dump_cfg() -> &'static (bool, Option<String>) {
+    REBUILD_DUMP.get_or_init(|| {
+        (
+            std::env::var("DCC_REBUILD_DUMP").is_ok(),
+            std::env::var("DCC_REBUILD_DUMP_FN").ok(),
+        )
+    })
+}
 
 fn inline_trace_enabled() -> bool {
     *INLINE_TRACE_ENABLED.get_or_init(|| {
@@ -166,6 +182,18 @@ pub fn optimize_with_full_target(
     if !opt_skipped("fold_asm_immediate_consts") {
         crate::pass_probe::probe("fold_asm_immediate_consts", module, fold_asm_immediate_consts);
     }
+    // `static inline` 的定义就是内联体：调用点全展开后没人引用就不发副本。
+    // 必须排在内联之后（判据看的是展开后还剩不剩引用），且必须在 `level == 0`
+    // 提前返回**之前** —— 内核 `arch_static_branch` 这类 `"i"(形参)` 的
+    // `__always_inline` 助手在 -O0/-O1 没有跨函数 DCE，副本会直接编不出来。
+    if !opt_skipped("drop_unused_static_inline_defs") {
+        crate::pass_probe::probe(
+            "drop_unused_static_inline_defs",
+            module,
+            drop_unused_static_inline_defs,
+        );
+        dump_after_pass("drop_unused_static_inline_defs", module);
+    }
     if level == 0 {
         crate::pass_probe::flush("");
         return;
@@ -222,6 +250,19 @@ pub fn optimize_with_full_target(
     if !opt_skipped("eliminate_unreachable") {
         crate::pass_probe::probe("eliminate_unreachable", module, eliminate_unreachable);
         dump_after_pass("eliminate_unreachable", module);
+    }
+    // 第二跳：上面两条 pass 之后，某些 void 助手才第一次露出**空体**。
+    // 实测现场 `arch/x86/kernel/alternative.c` 的 `__apply_fineibt`（!CONFIG_FINEIBT
+    // 那一份定义）体内只剩
+    //     if (IS_ENABLED(CONFIG_CFI) && builtin)
+    //             pr_info("CFI: Using standard kCFI\n");
+    // 条件折假 ⇒ 体空。不在这里补一次吸收，`alternative_instructions()` 的调用点就继续
+    // 把实参算出来：`__cfi_sites`/`__cfi_sites_end` 只在 `CONFIG_FINEIBT` 的
+    // `vmlinux.lds.S` 段里定义，本配置下最终链接报 undefined reference（gcc 把
+    // 空体调用连同实参求值一起删掉）。第一次跑时体里还带着那条死分支，扫描不到空体。
+    if !opt_skipped("fold_empty_void_calls") {
+        crate::pass_probe::probe("fold_empty_void_calls#2", module, fold_empty_void_calls);
+        dump_after_pass("fold_empty_void_calls#2", module);
     }
     // 第二跳：上一轮死分支/不可达截除之后，**剩下的写入才可能只剩一个**。
     // 实测形状（`mm/shmem.c` 的错误路径）：
@@ -304,6 +345,18 @@ pub fn optimize_with_full_target(
     // 而这两个 pass 都只跑在第二轮内联**之前** ⇒ 这里按同一顺序补一轮，否则死臂里的
     // `__bad_udelay()` / `dm_zone_endio()` 全留在产物里（前者是链接期未定义引用，
     // 后者把整条 `dm_dax_ops` 链的同类问题遮在后面）。
+    // 汇合点上的「多值常量」条件折叠：`fc_thres_m` 在两条分支里各赋一个常量，
+    // 汇合之后的 `field_multiplier()` 守卫对两个取值都为假 —— 折掉它，否则
+    // `__bad_mask()` 成为链接期未定义引用（见 [`fold_multi_value_conditions`]）。
+    // 必须排在 `fold_constants#3` 之前：折出来的 `Int` 由它后面的分支折叠删掉。
+    if !opt_skipped("fold_multi_value_conditions") {
+        crate::pass_probe::probe(
+            "fold_multi_value_conditions",
+            module,
+            fold_multi_value_conditions,
+        );
+        dump_after_pass("fold_multi_value_conditions", module);
+    }
     if !opt_skipped("fold_constants") {
         crate::pass_probe::probe("fold_constants#3", module, fold_constants);
     }
@@ -719,6 +772,13 @@ fn run_ssa_passes(
                 // （克隆会把整棵 AST 再抄一份，正是要避免的那种开销）。
                 let orig_body = f.body.take();
                 let rebuilt = crate::ssa::rebuild_block(&ssa);
+                let (dump_on, dump_fn) = rebuild_dump_cfg();
+                if *dump_on && dump_fn.as_deref().map(|w| f.name.name == w).unwrap_or(true) {
+                    eprintln!(
+                        "==== [SSA REBUILD] {} ====\n{:#?}",
+                        f.name.name, rebuilt
+                    );
+                }
                 if std::env::var("DCC_DUPARG_DUMP").is_ok() {
                     dbg_dup_call_args(&f.name.name, &rebuilt);
                 }
@@ -1909,7 +1969,9 @@ fn expr_has_unsafe_ssa_pattern(e: &Expr, allow_static_locals: bool) -> bool {
 /// 判据只删「本文件内定义、`static`、且名字在任何保留实体里都没出现过」的对象；
 /// 保守方向一律选择留：
 ///   * 非 static / `extern`（可能有外部引用）;
-///   * `used`/`retain`/带 `section`（链接脚本、`__start_`/`__stop_`、gc-sections 语义）；
+///   * `used`/`retain`（**`section` 本身不是保留理由**：gcc/clang 对无人引用的
+///     static 数据照样删除，哪怕写了 `__section(...)`；内核里靠 `__used` 保活的
+///     `__initcall`/内置 `__earlycon_table` 表项走的是上一条，不依赖 section）；
 ///   * `alias_name`/`copy_fn`（符号别名的目标）；
 ///   * 任何 asm 文本里点名过的名字（与函数 DCE 共用 `collect_asm_names`）。
 ///
@@ -1929,6 +1991,9 @@ fn cross_variable_dce(module: &mut Module) {
             Decl::Func(f) => {
                 if let Some(b) = &f.body {
                     walk_block_ref(b, &mut |e| collect(e, &mut referenced));
+                    // `__cleanup__(fn)` 的回调名挂在声明上，表达式遍历看不见；
+                    // codegen 会为它发一条 `call fn`（见 collect_cleanup_fn_names）。
+                    collect_cleanup_fn_names(b, &mut referenced);
                 }
             },
             Decl::Var(v) => {
@@ -1951,7 +2016,6 @@ fn cross_variable_dce(module: &mut Module) {
             }
             if v.is_used_attr
                 || v.is_retain
-                || v.section.is_some()
                 || v.alias_name.is_some()
                 || v.copy_fn.is_some()
                 || v.asm_label.is_some()
@@ -2019,18 +2083,153 @@ fn cross_function_dce(module: &mut Module) {
     prog.decls = all;
 }
 
-/// 静态初始化器里出现的函数名 = 一次**真实引用**, 必须当跨函数 DCE 的根。
+/// Static initialisers name real functions; keep them as DCE roots.
 ///
-/// WHY 需要 `addr_of` 这一维: `D366` 的现场是 C++ 端为 `.init_array` 造的
-/// `AddrOf { e: Ident { ty: Ptr(Void) }, ty: Ptr(Void) }` (`native.rs` 里
-/// `init_fn_ty` 就是 `void (*)()` 擦过形的指针类型)。旧判据只认
-/// `Ident { ty: Type::Func(..) }`, 于是这枚地址**不进根集合**, `-O2` 的
-/// `cross_function_dce` 把合成初始化函数按「没人调用的 internal static」删掉,
-/// `.init_array` 里那条重定位照旧发出去 ⇒ 链接期
-/// `undefined reference to '__dcc_global_init_g_p'` (`-O0` 无此 pass, 所以绿)。
-/// 判据改成「**在 `AddrOf` 之下的 Ident 就是引用**」而不是「Ident 的类型长得像函数」——
-/// 取一个名字的地址, 语义上不可能是别的东西; 反过来裸 `Ident` (`int a = b;`)
-/// 仍然只按函数类型认, 免得把变量名塞进根集合。
+/// The `addr_of` dimension matters for D366: the C++ front end builds
+/// `AddrOf { e: Ident { ty: Ptr(Void) }, .. }` for `.init_array`, so the
+/// old `Ident { ty: Func(..) }` test missed it and DCE removed the
+/// synthetic init function at `-O2`. An identifier under `AddrOf` is
+/// always a reference; a bare identifier still needs a function type.
+/// 「定义即内联体」：`static inline` / `__always_inline`，**以及**非 static 的 `inline`。
+///
+/// 非 static 那一条不是猜的：内核在 `include/linux/compiler_types.h` 里把 `inline`
+/// 重定义成 `inline __gnu_inline __inline_maybe_unused notrace`，而 `__gnu_inline__`
+/// 的语义（GCC 手册 Common Function Attributes）就是「**只用于内联，绝不发射
+/// 独立副本**」——无论 static 与否。内核 `__FORTIFY_INLINE` 正是
+/// `extern __always_inline __gnu_inline …`（`include/linux/fortify-string.h:9`），
+/// 以前把它归成「发射 weak 副本」，每个 TU 都带一份 `strnlen`/`strcpy`/`memcpy`
+/// 的外带体，体里 `__builtin_object_size()` 折不出去 ⇒ 留下 `__fortify_panic`
+/// 引用。vdso 是 `-nostdinc` 且没有内核符号，于是
+/// `ld: undefined reference to __fortify_panic` 直接挡在 vDSO 链接上。
+fn is_inline_only_def(f: &crate::ast::FuncDecl) -> bool {
+    (f.is_inline || f.is_always_inline) && !f.is_weak
+}
+
+/// 这个定义是否属于「不发射独立副本」的 `inline` 定义。
+///
+/// 与 [`is_inline_only_def`] 的区别：后者回答「能不能内联」（非 static 的
+/// `inline` 也可以）；这里回答「没有 out-of-line 引用时能不能把定义删掉」。
+/// C 的规则是：非 static 的 `inline` 定义只有在本 TU 里同时存在一个非
+/// inline 声明时才提供外部定义（GCC 实测如此），否则它只是内联定义。
+fn is_droppable_inline_def(
+    f: &crate::ast::FuncDecl,
+    extern_decl_names: &HashSet<String>,
+) -> bool {
+    if f.is_weak || !(f.is_inline || f.is_always_inline) {
+        return false;
+    }
+    if f.is_static {
+        return true;
+    }
+    // `extern` 的 `__always_inline` 就是 FORTIFY 的 `__FORTIFY_INLINE`
+    // （`extern __always_inline __gnu_inline`，`include/linux/fortify-string.h:9`）：
+    // `__gnu_inline` 让 GCC 只内联、绝不发射独立副本。
+    if f.is_always_inline && f.is_extern {
+        return true;
+    }
+    // 其余非 static 的 `__always_inline` 与普通 `inline` 同规则：带 extern 关键字，
+    // 或本 TU 里有非 inline 原型/定义时，它就是外部定义，必须发射。
+    // 内核那一族 `__always_inline` 正是靠头里的原型换来符号：
+    // `mm/page_alloc.c` 的 `get_pfnblock_migratetype`（`include/linux/pageblock-flags.h`）、
+    // `arch/x86/kernel/tsc.c` 的 `cyc2ns_read_begin/end`（`arch/x86/include/asm/timer.h`）、
+    // `kernel/entry/common.c` 的 `exit_to_user_mode_loop`（`include/linux/irq-entry-common.h`）、
+    // `arch/x86/kernel/traps.c` 的 `is_valid_bugaddr`（`include/linux/bug.h`）。
+    // 以前这里对**所有**非 static `__always_inline` 无条件 `return true`，它们的副本
+    // 全被删 ⇒ 别的 TU 的外部调用在 vmlinux 链接期变成 undefined reference。
+    !(f.is_extern || extern_decl_names.contains(&f.name.name))
+}
+
+/// 丢弃「无人引用」的 `static inline` 函数定义。
+///
+/// GCC 对 `static` + `inline` 的语义是「定义即内联体」：没有任何 out-of-line
+/// 引用（调用点全部被内联展开、地址没被取、asm 文本没点名）时**不发射**独立
+/// 副本 —— `-O0` 实测同样如此（未使用的普通 `static` 会发射，`static inline`
+/// 不会：`nm` 里前者有 `t`、后者一个符号都没有）。
+///
+/// dcc 的 `cross_function_dce` 只在 `level >= 2` 跑，`-O0`/`-O1` 于是把副本
+/// 照样发射；而副本体里的 `"i"(形参)`（内核 `__always_inline` 的
+/// `arch_static_branch` 这类）离开调用点的常量实参根本折不出立即数 ⇒ 整个 TU
+/// 硬错误。实测默认档位：analyzer/torture/asm-x86-linux-cpuid-paravirt-2.c、
+/// asm-x86-linux-wfx_get_ps_timeout-full.c。
+///
+/// 判据刻意保守：从**所有**实体上收名字（函数体、全局初始化器、文件级 asm、
+/// asm 文本），只删「除自己体里的引用外没人提到」的 `static inline` 定义。
+/// 自引用（递归）是唯一放不下的形状：那点保守只会多留一份体，不会误删。
+fn drop_unused_static_inline_defs(module: &mut Module) {
+    let prog = module.source_mut();
+    // 非 static 的 `inline` 定义在 C 里是**内联定义**，只有当本 TU 里还有
+    // 一个非 inline 的声明（原型或定义）时，它才同时提供外部定义，GCC 会
+    // 发射这个符号。内核里 `fs/freevxfs/vxfs_subr.c` 的
+    // `inline void vxfs_put_page(...)`（原型在 vxfs_extern.h）、
+    // `fs/smb/server/misc.c` 的 `inline u64 ksmbd_UnixTimeToNT(...)`
+    // （原型在 misc.h）都靠这条规则给别的 TU 提供符号。
+    // `extern __always_inline`（FORTIFY 的 `__FORTIFY_INLINE`）例外：GCC
+    // 不发射它的副本，所以仍按「定义即内联体」丢弃。
+    let extern_decl_names: HashSet<String> = prog
+        .decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Func(f)
+                if !f.is_static && !f.is_inline && !f.is_always_inline =>
+            {
+                Some(f.name.name.clone())
+            },
+            _ => None,
+        })
+        .collect();
+    let mut referenced: HashSet<String> = collect_asm_names(prog);
+    let collect = |e: &Expr, out: &mut HashSet<String>| {
+        if let Expr::Ident { name, .. } = e {
+            out.insert(name.name.clone());
+        }
+    };
+    for d in &prog.decls {
+        match d {
+            Decl::Func(f) => {
+                // alias/ifunc/copy 的目标是按**名字**引用的，asm 文本取词器看不见。
+                if let Some(t) = &f.alias_name {
+                    referenced.insert(t.clone());
+                }
+                if let Some(t) = &f.ifunc_resolver {
+                    referenced.insert(t.clone());
+                }
+                if let Some(b) = &f.body {
+                    walk_block_ref(b, &mut |e| collect(e, &mut referenced));
+                    // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
+                    // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
+                    // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
+                    collect_cleanup_fn_names(b, &mut referenced);
+                }
+            },
+            Decl::Var(v) => {
+                if let Some(init) = &v.init {
+                    walk_expr_ref(init, &mut |e| collect(e, &mut referenced));
+                }
+            },
+            Decl::GlobalAsm { outputs, inputs, .. } => {
+                for e in outputs.iter().chain(inputs.iter()) {
+                    walk_expr_ref(e, &mut |e| collect(e, &mut referenced));
+                }
+            },
+            _ => {},
+        }
+    }
+    prog.decls.retain(|d| match d {
+        Decl::Func(f) => {
+            if !is_droppable_inline_def(f, &extern_decl_names) || f.body.is_none() {
+                return true;
+            }
+            // 硬根（used/retain/ctor/dtor/非 inline 的 section/alias/ifunc/…）
+            // 与 weak 一律保留：链接期还有别人可能引用它们。
+            if f.is_weak || crate::ssa::passes::is_dce_root_hard(f) {
+                return true;
+            }
+            referenced.contains(&f.name.name)
+        },
+        _ => true,
+    });
+}
+
 fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {
     collect_global_func_roots_at(expr, out, false);
 }
@@ -2604,9 +2803,16 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
                 if let (Expr::Float { c: lc, .. }, Expr::Float { c: rc, .. }) =
                     (l.as_ref(), r.as_ref())
                 {
-                    // LongDouble 不做编译期折叠：宿主无 80-bit 运算，
-                    // 留给后端 x87 运行时按目标舍入模式求值。
-                    if lc.is_long_double() || rc.is_long_double() {
+                    // LongDouble / Float128 不做编译期折叠：宿主无 80-bit /
+                    // 128-bit 运算，f64 中转会把 binary128 的低位舍掉——
+                    // `1.0f128 - FLT128_EPSILON * 0.5f128` 的正确值
+                    // 1 - 2^-113 在 f64 里就是 1.0，整条比较因此恒真
+                    // (float128-floath.c 最后一条检查 abort)。
+                    if lc.is_long_double()
+                        || rc.is_long_double()
+                        || lc.is_float128()
+                        || rc.is_float128()
+                    {
                         // fall through, keep original expression
                     } else if let Some(v) = eval_float_binop(op, lc.as_f64(), rc.as_f64()) {
                         // 结果精度必须匹配目标类型: Float 结果截为 f32
@@ -2732,6 +2938,21 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
                             e: taken,
                             span: span.clone(),
                         })
+                    };
+                    // 【条件求值不能随分支一起丢】`?:` 的条件**总是先求值一次**
+                    // （C11 6.5.15p4）：条件本身带副作用（赋值/自增/调用）时，把三元
+                    // 折成选中分支等于把那次求值删掉。实测 `int y = (x = 0) ? 1 : 2;`
+                    // 在 -O1/-O2 让 x 停在 1（-O0 正常）。做法与 [`and_or_result`]
+                    // 同源：留成 `(cond, taken)`，值只看右侧。
+                    let e = if crate::semantics::discarded_value_needs_code(&cond) {
+                        Box::new(Expr::Comma {
+                            l: cond,
+                            r: e,
+                            span: span.clone(),
+                            ty: ty.clone(),
+                        })
+                    } else {
+                        e
                     };
                     return fold_expr(*e, fenv_access);
                 }
@@ -2906,6 +3127,52 @@ fn fold_expr(e: Expr, fenv_access: bool) -> Expr {
             inits: fold_init_items(inits, fenv_access),
             span,
             ty,
+        },
+        // sizeof / _Alignof 是整数常量表达式，AST 层以前没有这一臂 ⇒ 含 sizeof 的
+        // 常量式（`(52 / sizeof(unsigned long)) * 8`）折不下来，只有后端着色时才算成
+        // 常量。内核 FORTIFY 的 `memcmp(p, q, EBITMAP_SIZE / 8)` 正是这个形状：
+        // `__builtin_constant_p(size)` 经 const_eval 已判成 1，而同一表达式里的
+        // `(p_size) < (size)` 折不成常量，死支里的 `__compiletime_error` 桩
+        // （`__read_overflow` / `__read_overflow2`）被发射 ⇒ 链接期
+        // undefined reference（security/selinux/ss/ebitmap.o）。sizeof 的操作数本来
+        // 就不求值（C11 6.5.3.4p2），含 VLA 的情形 const_eval 会拒绝、保留原节点。
+        Expr::SizeofTy { ty, span } => {
+            if ty.has_vla() {
+                Expr::SizeofTy { ty, span }
+            } else {
+                Expr::Int {
+                    v: ty.size() as i128,
+                    span,
+                    ty: Type::ULong,
+                }
+            }
+        },
+        Expr::SizeofExpr { e, span } => {
+            if e.ty().has_vla() {
+                Expr::SizeofExpr { e, span }
+            } else {
+                // sizeof(expr) 的细节（数组退化、字符串字面量含 NUL、位域）交给
+                // const_eval 统一出答案。
+                let node = Expr::SizeofExpr { e, span: span.clone() };
+                match const_eval::eval_full(&node, fenv_access) {
+                    Ok(crate::const_eval::ConstValue::Int(v)) => Expr::Int {
+                        v,
+                        span,
+                        ty: Type::ULong,
+                    },
+                    _ => node,
+                }
+            }
+        },
+        Expr::AlignofTy { ty, span } => Expr::Int {
+            v: ty.align() as i128,
+            span,
+            ty: Type::ULong,
+        },
+        Expr::AlignofExpr { e, span } => Expr::Int {
+            v: e.ty().align() as i128,
+            span,
+            ty: Type::ULong,
         },
         other => other,
     };
@@ -3434,7 +3701,7 @@ fn fold_constant_branches(module: &mut Module) {
                 // `prune_spliced_items`/`fold_asm_immediate_consts` **同一个**候选判定与
                 // 代回器（只写一次 + 初值可常量折叠 + 作用域内 + 被写过就标脏），
                 // 不另升第二套规则。
-                let mut cands: HashMap<String, Expr> = HashMap::new();
+                let mut cands: HashMap<String, Cand> = HashMap::new();
                 let mut dirty = std::collections::HashSet::new();
                 subst_cand_reads_items(&mut body.items, &mut cands, &mut dirty);
                 // 死分支折叠要问「丢掉的臂里的标号，臂外还有没有人跳」（`asm goto` 的
@@ -3960,16 +4227,27 @@ fn fold_branches_block(
                         span: span.clone(),
                     })
                 };
-                match taken {
-                    Stmt::Block { mut b, .. } => {
-                        fold_branches_block(&mut b.items, fenv_access, live_refs);
-                        for it in b.items.into_iter().rev() {
-                            items.insert(i, it);
-                        }
-                        continue;
-                    },
-                    other => items.insert(i, BlockItem::Stmt(other)),
+                // 【条件求值不能随未选中臂一起丢】与 `collapse_const_if_operand` /
+                // `range_if` 两支同一条做法：`if` 的条件总是先求值一次，它本身需要
+                // 发码时（赋值/自增/调用……）先留成一条语句，再接选中臂。
+                // 旧版直接只插选中臂，于是 `while ((x = 0));` 这类条件里的 store
+                // 被整条删除（实测 `while` / `for` 两支同此）。
+                let mut out: Vec<BlockItem> = Vec::new();
+                if crate::semantics::discarded_value_needs_code(&cond) {
+                    out.push(BlockItem::Stmt(Stmt::Expr {
+                        e: cond,
+                        span: span.clone(),
+                    }));
                 }
+                match taken {
+                    Stmt::Block { b, .. } => out.extend(b.items),
+                    other => out.push(BlockItem::Stmt(other)),
+                }
+                fold_branches_block(&mut out, fenv_access, live_refs);
+                for it in out.into_iter().rev() {
+                    items.insert(i, it);
+                }
+                continue;
             }
         } else if let Some(truth) = range_if.or(stmt_expr_if) {
             let item = items.remove(i);
@@ -4341,9 +4619,18 @@ fn fold_branches_stmt(
                     && !branch_drop_loses_live_label(body, live_refs)
                     && !expr_has_unresolved_constp(cond)
                 {
+                    // 循环体删了，但条件的那次求值还在：`while ((x = 0));`
+                    // 必须在折完后仍然写一次 x（与 `fold_if` 同一做法）。
+                    let mut items = Vec::new();
+                    if crate::semantics::discarded_value_needs_code(cond) {
+                        items.push(BlockItem::Stmt(Stmt::Expr {
+                            e: cond.clone(),
+                            span: span.clone(),
+                        }));
+                    }
                     *s = Stmt::Block {
                         b: Block {
-                            items: vec![],
+                            items,
                             span: span.clone(),
                         },
                         span: span.clone(),
@@ -4369,20 +4656,27 @@ fn fold_branches_stmt(
                         && !branch_drop_loses_live_label(body, live_refs)
                         && !expr_has_unresolved_constp(c)
                     {
+                        // 同 `while`：init 之后、循环之前还有一次条件求值。
+                        let mut items: Vec<BlockItem> = Vec::new();
                         if let Some(i) = init.take() {
-                            *s = Stmt::Expr {
+                            items.push(BlockItem::Stmt(Stmt::Expr {
                                 e: stmt_to_void_expr(*i),
                                 span: span.clone(),
-                            };
-                        } else {
-                            *s = Stmt::Block {
-                                b: Block {
-                                    items: vec![],
-                                    span: span.clone(),
-                                },
-                                span: span.clone(),
-                            };
+                            }));
                         }
+                        if crate::semantics::discarded_value_needs_code(c) {
+                            items.push(BlockItem::Stmt(Stmt::Expr {
+                                e: c.clone(),
+                                span: span.clone(),
+                            }));
+                        }
+                        *s = Stmt::Block {
+                            b: Block {
+                                items,
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        };
                         return;
                     }
                 }
@@ -4577,6 +4871,43 @@ fn fold_branches_stmt(
             }));
             if let Some(kept) = folded_cases {
                 out.extend(kept);
+                // 补落网：上面只摘掉了「臂顶层」与「块尾」的 break，**嵌在 if/裸块里**
+                // 的 break 还留在树里。`switch` 一旦删掉，这些 break 就会绑到外层
+                // 循环上（C 的 break 只认最近的循环/switch，switch 没了就轮到循环）。
+                // 内核实测形状（include/linux/rmap.h `__folio_try_dup_anon_rmap` 的
+                // `case PGTABLE_LEVEL_PTE`）：`if (!folio_test_large(folio)) { …;
+                // atomic_inc(&folio->_mapcount); break; }` —— 这个 switch 被内联进
+                // `copy_pte_range` 的 `do { … } while` 后，break 变成「跳出整个页表
+                // 拷贝循环」：`mm/memory.o` 里 5 处 `lock incl (%rbx)`（_mapcount）
+                // 后面直接 `jmp` 到循环出口的 `_raw_spin_unlock`，跳过 rmap 记账与
+                // `__copy_present_ptes`，fork 出来的子进程页表没建立。
+                // 改成跳到块尾的合成标号：语义与原来的「跳出 switch」逐字相同。
+                let exit = Ident {
+                    name: format!(
+                        "__inl{}__swend",
+                        STMT_INLINE_UID.fetch_add(1, Ordering::Relaxed)
+                    ),
+                    span: span.clone(),
+                };
+                let mut nested_break = false;
+                for it in out.iter_mut() {
+                    if let BlockItem::Stmt(st) = it {
+                        nested_break |= rewrite_breaks_to(st, &exit);
+                    }
+                }
+                if nested_break {
+                    out.push(BlockItem::Stmt(Stmt::Label {
+                        name: exit,
+                        stmt: Box::new(Stmt::Block {
+                            b: Block {
+                                items: vec![],
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        }),
+                        span: span.clone(),
+                    }));
+                }
             }
             *s = Stmt::Block {
                 b: Block {
@@ -4592,10 +4923,73 @@ fn fold_branches_stmt(
         // `!CONFIG_PROVE_LOCKING` 下**根本没定义**的 `extern int lockdep_is_held()`
         // （实测链接报 96 处，来自 `fs/file.o`、`kernel/workqueue.o`、`kernel/sched/fair.o` 等）。
         // do-while 的体一定执行一次，所以只做下探 + 折条件，不改整条语句的结构。
-        Stmt::Do { body, cond, .. } => {
+        //
+        // 但条件被折成**常量 0** 时必须把整条循环拍平成块：`do { X } while (0)` 就等价于
+        // 「X 执行一次」，不拍平就要为它发一条恒不成立的回边（x86-64 上是
+        // `mov $0,%eax; test %eax,%eax; jne <自身>` 三条指令 + 一条 CFG 回边）。
+        // 内核里这个形状是**每个宏包装的默认形态**（`WRITE_ONCE`、`KUNIT_*` 断言、
+        // `lockdep_assert`、`might_sleep` …），一个函数几十上百条；实测
+        // `lib/tests/overflow_kunit.o` 的 `same_type_test` 单函数残留上千条回边，
+        // 既是代码膨胀的主项，也是 objtool 处理 CFG 时爆栈（8MB 栈 SIGSEGV）的素材。
+        // gcc 在 tree 层就把 `do{}while(0)` 拍平了，产物里一条回边都不留。
+        //
+        // 拍平的两个细节：①体里的 `break`/`continue` 原本跳的是这条 do 循环，循环没了
+        // 就得改写成跳到块尾的合成标号（[`rewrite_breaks_to`] 的递归边界正好适用：
+        // 不跨嵌套循环/switch）；②合成标号用 `__inl<N>__…` 前缀，让 [`is_inliner_label`]
+        // 把它认成自造标号（死代码截除/标号拦网对它的口径与内联出口标号一致）。
+        Stmt::Do { body, cond, span } => {
             *cond = fold_expr(cond.clone(), fenv_access);
             fold_branches_in_expr(cond, fenv_access, live_refs);
             fold_branches_stmt(body, fenv_access, live_refs);
+            if !matches!(const_eval::eval(cond), Ok(0)) || expr_has_unresolved_constp(cond) {
+                return;
+            }
+            let exit = Ident {
+                name: format!(
+                    "__inl{}__doend",
+                    STMT_INLINE_UID.fetch_add(1, Ordering::Relaxed)
+                ),
+                span: span.clone(),
+            };
+            let empty = Stmt::Block {
+                b: Block {
+                    items: Vec::new(),
+                    span: span.clone(),
+                },
+                span: span.clone(),
+            };
+            let taken = std::mem::replace(&mut **body, empty);
+            let mut items = match taken {
+                Stmt::Block { b, .. } => b.items,
+                other => vec![BlockItem::Stmt(other)],
+            };
+            let mut moved = false;
+            for it in items.iter_mut() {
+                if let BlockItem::Stmt(st) = it {
+                    moved |= rewrite_breaks_to(st, &exit);
+                    moved |= rewrite_continues_to(st, &exit);
+                }
+            }
+            if moved {
+                items.push(BlockItem::Stmt(Stmt::Label {
+                    name: exit,
+                    stmt: Box::new(Stmt::Block {
+                        b: Block {
+                            items: Vec::new(),
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    }),
+                    span: span.clone(),
+                }));
+            }
+            *s = Stmt::Block {
+                b: Block {
+                    items,
+                    span: span.clone(),
+                },
+                span: span.clone(),
+            };
         },
         // `return ({ … })`：语句表达式当返回值时，里面的 switch / 死分支同样必须被看到。
         // 内核这一族宏恰好就是这个形状：
@@ -4617,6 +5011,76 @@ fn fold_branches_stmt(
             fold_branches_in_expr(e, fenv_access, live_refs);
         },
         _ => {},
+    }
+}
+
+/// 把**属于被常量 switch 折叠掉的那条 switch** 的 `break` 改写成 `goto label`。
+///
+/// 递归边界只有「if / 裸块 / 带标号语句」：循环与嵌套 `switch` 有自己的 break
+/// 归宿，跨过去改写就是另一个语义错误。语句表达式里的 break 与
+/// [`rewrite_returns_to_dest`] 同一条口径（不下探），当前形状用不到。
+fn rewrite_breaks_to(s: &mut Stmt, label: &Ident) -> bool {
+    match s {
+        Stmt::Break { span } => {
+            *s = Stmt::Goto {
+                target: label.clone(),
+                span: span.clone(),
+            };
+            true
+        },
+        Stmt::If { then_, else_, .. } => {
+            let mut hit = rewrite_breaks_to(then_, label);
+            if let Some(e) = else_ {
+                hit |= rewrite_breaks_to(e, label);
+            }
+            hit
+        },
+        Stmt::Block { b, .. } => {
+            let mut hit = false;
+            for it in b.items.iter_mut() {
+                if let BlockItem::Stmt(st) = it {
+                    hit |= rewrite_breaks_to(st, label);
+                }
+            }
+            hit
+        },
+        Stmt::Label { stmt, .. } => rewrite_breaks_to(stmt, label),
+        _ => false,
+    }
+}
+
+/// 与 [`rewrite_breaks_to`] 同一条递归边界，把 `continue` 改写成 `goto`。
+///
+/// 只服务「`do{…}while(0)` 拍平」：循环没了之后残留的 `continue` 会让 codegen 报
+/// 「不在循环里」，而它的原语义（跳到条件求值处，条件恒 0 ⇒ 退出这条假循环）与
+/// 「`goto` 块尾标号」逐字相同。
+fn rewrite_continues_to(s: &mut Stmt, label: &Ident) -> bool {
+    match s {
+        Stmt::Continue { span } => {
+            *s = Stmt::Goto {
+                target: label.clone(),
+                span: span.clone(),
+            };
+            true
+        },
+        Stmt::If { then_, else_, .. } => {
+            let mut hit = rewrite_continues_to(then_, label);
+            if let Some(e) = else_ {
+                hit |= rewrite_continues_to(e, label);
+            }
+            hit
+        },
+        Stmt::Block { b, .. } => {
+            let mut hit = false;
+            for it in b.items.iter_mut() {
+                if let BlockItem::Stmt(st) = it {
+                    hit |= rewrite_continues_to(st, label);
+                }
+            }
+            hit
+        },
+        Stmt::Label { stmt, .. } => rewrite_continues_to(stmt, label),
+        _ => false,
     }
 }
 
@@ -4788,9 +5252,11 @@ fn stmt_never_falls_through(s: &Stmt) -> bool {
     }
 }
 
-/// 内联器自己生成的标号：`__inl<N>__end`、`__inl<N>__l__inl<N>__end` 这类出口标号，
-/// 以及被它按 `__inl<N>__l` 前缀改名的源标签与 `asm goto` 落点
-/// （`__inl<N>__lt_yes` / `__inl<N>__lout` …）。
+/// 编译器自己生成的标号：内联器的 `__inl<N>__end`、`__inl<N>__l__inl<N>__end`
+/// 这类出口标号、被它按 `__inl<N>__l` 前缀改名的源标签与 `asm goto` 落点
+/// （`__inl<N>__lt_yes` / `__inl<N>__lout` …），以及常量 switch 折叠给残留
+/// `break` 发的块尾标号 `__inl<N>__swend`（见 [`rewrite_breaks_to`]）。
+/// 三者共用同一命名空间，源码写不出 `__inl<数字>__` 开头的标识符。
 ///
 /// 为什么在截断判据里要把它们豁免掉：这类名字只有**同一次展开内部**的 `goto` / `asm goto`
 /// 会引用，外部源码写不出来。「尾段里有没有可能被外部跳进来的落点」这个问题的
@@ -5430,7 +5896,30 @@ fn subst_const_calls_expr(e: &mut Expr, consts: &ConstStubExprs, const_vals: &Co
 /// 这四条一起让「任何时刻读 x 都得到 C」成立，代回是等值改写，与读点在第几层块无关。
 /// §3.23 那版条件位置代回被打回 10 条用例，缺的正是 4 与 5（并且它顺手动了 asm 代回时机）。
 fn propagate_const_locals_in_conditions(module: &mut Module) {
-    let prog = module.source_mut();
+    propagate_const_locals_in_program(module.source_mut());
+}
+
+// cprop 的块/项访问计数（仅 `DCC_CPROP_COUNT=1` 时打印）。一个块在 `subst_cprop_block`
+// 里会被重复访问「轮数」次，而每轮又递归到全部嵌套块 —— 计数就是放大倍数的直接证据。
+static CPROP_BLOCK_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CPROP_ITEMS_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+/// [`propagate_const_locals_in_conditions`] 的 `Program` 版：给 **sanitizer 插桩之前**
+/// 那次提前调用用（那里只有 AST，还没构造 `Module`）。
+///
+/// 为什么插桩前非要先跑一次：KCOV 的 `-fsanitize-coverage=trace-cmp` 是 AST 层插桩，
+/// 它看到 `__left == __right` 时取 `is_const_operand` 判断两侧是不是编译期常量 ——
+/// 而 KUnit 的 `__left`/`__right` 此刻还是 Ident。不先代回，这对常量就被包成
+/// `({ int __dcc_cmp_a = __left; …; call; __dcc_cmp_a == __dcc_cmp_b; })`，
+/// 常量比较从此活到运行期（GCC 的 `sancov_pass` 排在优化之后，从不为常量比较发回调）。
+/// 实测 `lib/tests/overflow_kunit.o` 的 `same_type_test` 因它长到 1.6 MB。
+pub(crate) fn propagate_const_locals_in_program(prog: &mut crate::ast::Program) {
+    let trace = std::env::var_os("DCC_CPROP_TRACE").is_some();
+    CPROP_BLOCK_VISITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    CPROP_ITEMS_VISITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let t_pass = std::time::Instant::now();
+    let mut fn_count = 0usize;
     for decl in &mut prog.decls {
         let Decl::Func(f) = decl else { continue };
         // 形参名先离开 `f.body` 的可变借用拿出来（两者同时借同一个对象会撞 borrowck），
@@ -5443,7 +5932,25 @@ fn propagate_const_locals_in_conditions(module: &mut Module) {
         let Some(body) = &mut f.body else { continue };
         // 本 pass 不改控制流，只在条件/选择子里做等值替换；要定位哪个函数被改过，
         // 开 `DCC_OPT_SKIP=propagate_const_locals_in_conditions` 对比产物就够了。
-        propagate_one_func(body, &param_names);
+        let fname = f.name.name.clone();
+        let t_fn = std::time::Instant::now();
+        fn_count += 1;
+        let ch = propagate_one_func(body, &param_names);
+        if trace {
+            eprintln!(
+                "[cprop] fn={fname} dt={}ms changed={ch}",
+                t_fn.elapsed().as_millis()
+            );
+        }
+    }
+    if std::env::var_os("DCC_CPROP_COUNT").is_some() {
+        eprintln!(
+            "[cprop-count] fns={} blocks={} items={} dt={}ms",
+            fn_count,
+            CPROP_BLOCK_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+            CPROP_ITEMS_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+            t_pass.elapsed().as_millis()
+        );
     }
 }
 
@@ -5451,45 +5958,69 @@ fn propagate_one_func(
     body: &mut Block,
     param_names: &std::collections::HashSet<String>,
 ) -> bool {
+    let trace = std::env::var_os("DCC_CPROP_TRACE").is_some();
+    let t_all = std::time::Instant::now();
     // 只声明一次的名单（包含嵌套块里的声明，用来拒绝遮蔽）
     let mut decl_counts: HashMap<String, usize> = HashMap::new();
     count_var_decls(&body.items, &mut decl_counts);
+    let mut t_mark = t_all.elapsed().as_millis();
     // 候选：初值是整字面量的局部。顶层与嵌套块都收 —— 内联展开后的形参临时量就坐在
     // 嵌套块里（`UInt __inl2439$_idx = 514;` 后面紧跟读它的 `if`），只认顶层的话
     // BUILD_BUG_ON 的条件永远折不动，`__compiletime_assert_N` 的调用就留在产物里。
     let mut cands: HashMap<String, Expr> = HashMap::new();
     collect_cprop_candidates(&body.items, &decl_counts, param_names, true, true, &mut cands);
-    let trace = std::env::var_os("DCC_CPROP_TRACE").is_some();
     if trace {
         let mut names: Vec<&String> = cands.keys().collect();
         names.sort();
-        eprintln!("[cprop] 收到候选 {names:?}");
+        eprintln!(
+            "[cprop] decls={}ms cands={}ms rss={}KB 收到候选 {names:?}",
+            t_mark,
+            t_all.elapsed().as_millis() - t_mark,
+            memdbg_rss_kb()
+        );
+        t_mark = t_all.elapsed().as_millis();
     }
-    if cands.is_empty() {
-        return false;
-    }
-    let consts: HashMap<String, i128> = cands
-        .iter()
-        .filter_map(|(n, e)| match e {
-            Expr::Int { v, .. } => Some((n.clone(), *v)),
-            _ => None,
-        })
-        .collect();
-    // 筛掉候选的事实：取址、asm 操作数里的名字、++/-- 目标，以及「赋了不同的常量」
-    let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
-    collect_cprop_disqualifiers(&body.items, &consts, &mut bad, false);
-    cands.retain(|n, _| !bad.contains(n));
-    if trace {
-        let mut badv: Vec<&String> = bad.iter().collect();
-        badv.sort();
-        eprintln!("[cprop] 被筛掉 {badv:?}");
-    }
-    if cands.is_empty() {
-        return false;
+    // 函数级候选为空**不等于**没活干：块内 `const` 局部走另一张表
+    //（[`block_const_local_cands`]，KUnit 断言宏那一族同名重复声明根本进不了函数级
+    // 候选表）。那张表不需危险集判据 —— `const` 对象语言层面就不可写。
+    if !cands.is_empty() {
+        let mut const_objs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        collect_const_decl_names(&body.items, &mut const_objs);
+        let consts: HashMap<String, (i128, bool)> = cands
+            .iter()
+            .filter_map(|(n, e)| match e {
+                // 第二元：这个对象的声明带 `const` —— 取地址不使它失效，判据见
+                // [`collect_cprop_disq_expr`] 的取地址臂。
+                Expr::Int { v, .. } => Some((n.clone(), (*v, const_objs.contains(n)))),
+                _ => None,
+            })
+            .collect();
+        // 筛掉候选的事实：取址、asm 操作数里的名字、++/-- 目标，以及「赋了不同的常量」
+        let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
+        collect_cprop_disqualifiers(&body.items, &consts, &mut bad, false);
+        cands.retain(|n, _| !bad.contains(n));
+        if trace {
+            let mut badv: Vec<&String> = bad.iter().collect();
+            badv.sort();
+            eprintln!(
+                "[cprop] disq={}ms rss={}KB 被筛掉 {badv:?}",
+                t_all.elapsed().as_millis() - t_mark,
+                memdbg_rss_kb()
+            );
+            t_mark = t_all.elapsed().as_millis();
+        }
     }
     let clean: std::collections::HashSet<String> = std::collections::HashSet::new();
     let visible: HashMap<String, Expr> = HashMap::new();
-    subst_cprop_items(&mut body.items, &cands, &visible, &clean)
+    let changed = subst_cprop_block(&mut body.items, &cands, &visible, &clean);
+    if trace {
+        eprintln!(
+            "[cprop] subst={}ms changed={changed} rss={}KB",
+            t_all.elapsed().as_millis() - t_mark,
+            memdbg_rss_kb()
+        );
+    }
+    changed
 }
 
 /// `DCC_FWD_TRACE=1` 的闸门：只读一次 env（本函数在每条存储上都会被叫，直接
@@ -5550,8 +6081,17 @@ fn propagate_const_stores_forward(module: &mut Module) -> bool {
         let mut qual: HashMap<String, crate::ast::Type> = params.clone();
         collect_forward_candidates(&body.items, &decl_counts, &mut qual);
         qual.retain(|n, ty| !params.contains_key(n) || is_int_scalar_for_cprop(ty));
-        // 地址逃逸/asm/自增自减这三类全局危害（与写值无关）⇒ 这个函数里整支作废
-        let probe: HashMap<String, i128> = qual.keys().map(|n| (n.clone(), 0)).collect();
+        // 地址逃逸/asm/自增自减这三类全局危害（与写值无关）⇒ 这个函数里整支作废。
+        // `const` 对象的取地址不算危害（写 const 对象是未定义行为），所以这里要把
+        // 哪些名字是 const 声明一并喂给判据。
+        // 哪些候选名是 `const` 声明：①地址逃逸判据（写 const 对象是 UB，取地址不算脏）；
+        // ②位置轴的 `vals` 要把它随常量值一起记下来（见 [`forward_items`] 的写入点）。
+        let mut const_objs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        collect_const_decl_names(&body.items, &mut const_objs);
+        let probe: HashMap<String, (i128, bool)> = qual
+            .keys()
+            .map(|n| (n.clone(), (0, const_objs.contains(n))))
+            .collect();
         let mut hazard: std::collections::HashSet<String> = std::collections::HashSet::new();
         collect_cprop_disqualifiers(&body.items, &probe, &mut hazard, true);
         qual.retain(|n, _| !hazard.contains(n));
@@ -5579,10 +6119,810 @@ fn propagate_const_stores_forward(module: &mut Module) -> bool {
         let axis = FwdAxis {
             targets: facts.goto_targets.into_iter().collect(),
             edges,
+            const_objs,
         };
         changed |= forward_items(&mut body.items, &qual, &axis);
     }
     changed
+}
+
+// ---- 条件位置的「多值常量」折叠 ----
+
+/// 局部变量在一整个函数里的**候选值集合**（每次存储都是整常量，或读另一个候选）。
+///
+/// 为什么需要它（现场 `drivers/net/ethernet/intel/ice/ice_common.o` 的 `U __bad_mask`）：
+/// `ice_fill_tx_timer_and_fc_thresh()` 的两条分支各自把 `fc_thres_m` 设成一个常量
+/// （`E830_…_M` / `E800_…_M`），汇合点之后的 `le16_encode_bits(val, fc_thres_m)` 展开出
+/// `field_multiplier(field)` 的守卫
+///     if ((field | (field - 1)) & ((field | (field - 1)) + 1)) __bad_mask();
+/// gcc 的 jump threading 会把汇合点之后的尾块复制到两条边上，于是每个副本里 `field`
+/// 是常量、守卫折成 0。dcc 不做尾部复制 ⇒ 守卫留在产物里；`__bad_mask` 全树只有
+/// `__compiletime_error` 声明、没有定义 ⇒ modpost 报 undefined symbol。
+///
+/// 本 pass 不复制控制流，只回答「这个条件是不是其实恒为某个常量」：若局部 x 的**每一次**
+/// 存储都是整常量（或另一个这样的局部；声明的初值也算一次存储），且 x 从未被取址 /
+/// 进 asm 操作数 / 被 `++`/`--` / 被复合赋值 / 是形参或 static/extern/TLS/volatile，
+/// 那么任何**有定义**的执行里读到的 x 都落在候选集合内（读在首次存储之前属于未定义
+/// 行为，不受约束）。条件在**所有**候选取值下都折成同一个常量时，直接把条件代成该常量，
+/// 随后 `fold_constant_branches` 删掉死支。
+///
+/// 与 cprop（`propagate_const_locals_in_conditions`）的分工：那一条要求「任何时刻读 x
+/// 都是**同一个** C」，所以「两条分支各赋不同常量」直接出局；这一条要求的是「值的集合
+/// 有限且条件对集合里每个成员都一样」。
+struct MvFacts {
+    /// 候选名 → 声明类型。
+    types: HashMap<String, crate::ast::Type>,
+    /// 候选名 → 全部存储的右值（声明初值 + 每条 `x = R`）。
+    stores: HashMap<String, Vec<Expr>>,
+    /// 出局的名字（取址 / asm / 自增自减 / 复合赋值 / 写穿成员）。
+    bad: std::collections::HashSet<String>,
+}
+
+fn fold_multi_value_conditions(module: &mut Module) -> bool {
+    let prog = module.source_mut();
+    let mut changed = false;
+    for decl in &mut prog.decls {
+        let Decl::Func(f) = decl else { continue };
+        let param_names: std::collections::HashSet<String> = f
+            .params
+            .iter()
+            .filter_map(|p| p.name.as_ref().map(|id| id.name.clone()))
+            .collect();
+        let Some(body) = &mut f.body else { continue };
+        let mut decl_counts: HashMap<String, usize> = HashMap::new();
+        count_var_decls(&body.items, &mut decl_counts);
+        let mut types: HashMap<String, crate::ast::Type> = HashMap::new();
+        collect_mv_candidates(&body.items, &decl_counts, &param_names, &mut types);
+        if types.is_empty() {
+            continue;
+        }
+        let mut facts = MvFacts {
+            types,
+            stores: HashMap::new(),
+            bad: std::collections::HashSet::new(),
+        };
+        mv_scan_items(&body.items, &mut facts);
+        if facts.bad.len() == facts.types.len() {
+            continue;
+        }
+        let sets = mv_value_sets(&facts);
+        if sets.is_empty() {
+            continue;
+        }
+        changed |= mv_fold_items(&mut body.items, &sets);
+    }
+    changed
+}
+
+/// 候选：整型标量、本函数里只声明一次、不是形参、非 static/extern/TLS/volatile/
+/// cleanup/register/asm 标号。理由与 cprop 的同名筛选一致：只声明一次排除遮蔽，
+/// 存储期/限定符排除「别的代码也能改它」。
+fn collect_mv_candidates(
+    items: &[BlockItem],
+    decl_counts: &HashMap<String, usize>,
+    param_names: &std::collections::HashSet<String>,
+    out: &mut HashMap<String, crate::ast::Type>,
+) {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                let n = &v.name.name;
+                if decl_counts.get(n).copied().unwrap_or(0) == 1
+                    && !param_names.contains(n)
+                    && !v.is_static
+                    && !v.is_extern
+                    && !v.is_thread_local
+                    && v.cleanup_fn.is_none()
+                    && v.register_name.is_none()
+                    && v.asm_label.is_none()
+                    && !crate::ast::type_has_volatile(&v.ty)
+                    && is_int_scalar_for_cprop(&v.ty)
+                {
+                    out.insert(n.clone(), v.ty.clone());
+                    // 初值是第一条存储；它里面可能嵌语句表达式块（内联临时量常在里面）。
+                    if let Some(e) = &v.init {
+                        collect_mv_candidates_expr(e, decl_counts, param_names, out);
+                    }
+                } else if let Some(e) = &v.init {
+                    collect_mv_candidates_expr(e, decl_counts, param_names, out);
+                }
+            },
+            BlockItem::Stmt(s) => collect_mv_candidates_stmt(s, decl_counts, param_names, out),
+            _ => {},
+        }
+    }
+}
+
+fn collect_mv_candidates_stmt(
+    s: &Stmt,
+    decl_counts: &HashMap<String, usize>,
+    param_names: &std::collections::HashSet<String>,
+    out: &mut HashMap<String, crate::ast::Type>,
+) {
+    match s {
+        Stmt::Block { b, .. } => collect_mv_candidates(&b.items, decl_counts, param_names, out),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_mv_candidates_expr(cond, decl_counts, param_names, out);
+            collect_mv_candidates_stmt(then_, decl_counts, param_names, out);
+            if let Some(el) = else_ {
+                collect_mv_candidates_stmt(el, decl_counts, param_names, out);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            collect_mv_candidates_expr(cond, decl_counts, param_names, out);
+            collect_mv_candidates_stmt(body, decl_counts, param_names, out);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_mv_candidates_stmt(i, decl_counts, param_names, out);
+            }
+            if let Some(c) = cond {
+                collect_mv_candidates_expr(c, decl_counts, param_names, out);
+            }
+            if let Some(st) = step {
+                collect_mv_candidates_expr(st, decl_counts, param_names, out);
+            }
+            collect_mv_candidates_stmt(body, decl_counts, param_names, out);
+        },
+        Stmt::Switch {
+            expr, prelude, cases, ..
+        } => {
+            collect_mv_candidates_expr(expr, decl_counts, param_names, out);
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(st) => {
+                        collect_mv_candidates_stmt(st, decl_counts, param_names, out)
+                    },
+                    BlockItem::Decl(d) => {
+                        if let Decl::Var(v) = d {
+                            if let Some(e) = &v.init {
+                                collect_mv_candidates_expr(e, decl_counts, param_names, out);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for c in cases {
+                collect_mv_candidates(&c.body.items, decl_counts, param_names, out);
+            }
+        },
+        Stmt::Label { stmt, .. } => collect_mv_candidates_stmt(stmt, decl_counts, param_names, out),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            collect_mv_candidates_expr(e, decl_counts, param_names, out)
+        },
+        _ => {},
+    }
+}
+
+fn collect_mv_candidates_expr(
+    e: &Expr,
+    decl_counts: &HashMap<String, usize>,
+    param_names: &std::collections::HashSet<String>,
+    out: &mut HashMap<String, crate::ast::Type>,
+) {
+    match e {
+        Expr::StmtExpr { block, .. } => {
+            collect_mv_candidates(&block.items, decl_counts, param_names, out)
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            collect_mv_candidates_expr(l, decl_counts, param_names, out);
+            collect_mv_candidates_expr(r, decl_counts, param_names, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => collect_mv_candidates_expr(x, decl_counts, param_names, out),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_mv_candidates_expr(cond, decl_counts, param_names, out);
+            collect_mv_candidates_expr(then_, decl_counts, param_names, out);
+            collect_mv_candidates_expr(else_, decl_counts, param_names, out);
+        },
+        Expr::Call { callee, args, .. } => {
+            collect_mv_candidates_expr(callee, decl_counts, param_names, out);
+            for a in args {
+                collect_mv_candidates_expr(a, decl_counts, param_names, out);
+            }
+        },
+        Expr::Index { arr, idx, .. } => {
+            collect_mv_candidates_expr(arr, decl_counts, param_names, out);
+            collect_mv_candidates_expr(idx, decl_counts, param_names, out);
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => {
+                        collect_mv_candidates_expr(x, decl_counts, param_names, out)
+                    },
+                    InitItem::Designated { value, .. } => {
+                        collect_mv_candidates_expr(value, decl_counts, param_names, out)
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// 收集存储 + 记录全局危害（取址 / asm / 自增自减 / 复合赋值 / 写穿成员）。
+fn mv_scan_items(items: &[BlockItem], f: &mut MvFacts) {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(e) = &v.init {
+                    mv_scan_expr(e, f);
+                }
+                mv_record_store(&v.name.name, &v.init, f);
+            },
+            BlockItem::Stmt(s) => mv_scan_stmt(s, f),
+            _ => {},
+        }
+    }
+}
+
+fn mv_scan_stmt(s: &Stmt, f: &mut MvFacts) {
+    match s {
+        Stmt::Block { b, .. } => mv_scan_items(&b.items, f),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            mv_scan_expr(cond, f);
+            mv_scan_stmt(then_, f);
+            if let Some(el) = else_ {
+                mv_scan_stmt(el, f);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            mv_scan_expr(cond, f);
+            mv_scan_stmt(body, f);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                mv_scan_stmt(i, f);
+            }
+            if let Some(c) = cond {
+                mv_scan_expr(c, f);
+            }
+            if let Some(st) = step {
+                mv_scan_expr(st, f);
+            }
+            mv_scan_stmt(body, f);
+        },
+        Stmt::Switch {
+            expr, prelude, cases, ..
+        } => {
+            mv_scan_expr(expr, f);
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(st) => mv_scan_stmt(st, f),
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        if let Some(e) = &v.init {
+                            mv_scan_expr(e, f);
+                        }
+                        mv_record_store(&v.name.name, &v.init, f);
+                    },
+                    _ => {},
+                }
+            }
+            for c in cases {
+                mv_scan_items(&c.body.items, f);
+            }
+        },
+        Stmt::Label { stmt, .. } => mv_scan_stmt(stmt, f),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => mv_scan_expr(e, f),
+        Stmt::AsmGoto {
+            outputs, inputs, ..
+        } => {
+            for o in outputs.iter().chain(inputs.iter()) {
+                mv_mark_all_idents(o, f);
+            }
+            for o in outputs.iter().chain(inputs.iter()) {
+                mv_scan_expr(o, f);
+            }
+        },
+        Stmt::GotoIndirect { expr, .. } => mv_scan_expr(expr, f),
+        _ => {},
+    }
+}
+
+fn mv_scan_expr(e: &Expr, f: &mut MvFacts) {
+    match e {
+        Expr::Assign { op, l, r, .. } => {
+            if let Expr::Ident { name, .. } = l.as_ref() {
+                if matches!(op, BinOp::Add) {
+                    mv_record_store(&name.name, &Some((**r).clone()), f);
+                } else if f.types.contains_key(&name.name) {
+                    f.bad.insert(name.name.clone());
+                }
+            } else if let Some(root) = ident_root_name(l) {
+                if f.types.contains_key(&root) {
+                    f.bad.insert(root);
+                }
+            }
+            mv_scan_expr(l, f);
+            mv_scan_expr(r, f);
+        },
+        Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. } => {
+            if let Some(n) = ident_root_name(x) {
+                if f.types.contains_key(&n) {
+                    f.bad.insert(n);
+                }
+            }
+            mv_scan_expr(x, f);
+        },
+        Expr::AddrOf { e: x, .. } => {
+            if let Some(n) = ident_root_name(x) {
+                if f.types.contains_key(&n) {
+                    f.bad.insert(n);
+                }
+            }
+            mv_scan_expr(x, f);
+        },
+        Expr::AsmExpr { outputs, inputs, .. } => {
+            for o in outputs.iter().chain(inputs.iter()) {
+                mv_mark_all_idents(o, f);
+            }
+            for o in outputs.iter().chain(inputs.iter()) {
+                mv_scan_expr(o, f);
+            }
+        },
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            mv_scan_expr(l, f);
+            mv_scan_expr(r, f);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => mv_scan_expr(x, f),
+        Expr::Member { expr: x, .. } => mv_scan_expr(x, f),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            mv_scan_expr(cond, f);
+            mv_scan_expr(then_, f);
+            mv_scan_expr(else_, f);
+        },
+        Expr::Call { callee, args, .. } => {
+            mv_scan_expr(callee, f);
+            for a in args {
+                mv_scan_expr(a, f);
+            }
+        },
+        Expr::Index { arr, idx, .. } => {
+            mv_scan_expr(arr, f);
+            mv_scan_expr(idx, f);
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => mv_scan_expr(x, f),
+                    InitItem::Designated { value, .. } => mv_scan_expr(value, f),
+                }
+            }
+        },
+        Expr::StmtExpr { block, .. } => mv_scan_items(&block.items, f),
+        _ => {},
+    }
+}
+
+fn mv_record_store(name: &str, init: &Option<Expr>, f: &mut MvFacts) {
+    if !f.types.contains_key(name) {
+        return;
+    }
+    match init {
+        Some(e) => f
+            .stores
+            .entry(name.to_string())
+            .or_default()
+            .push(e.clone()),
+        // 没有初值的声明不是存储：值仍然只能来自后续的 `x = R`，那些由
+        // `mv_scan_expr` 收。声明本身不产生候选值。
+        None => {},
+    }
+}
+
+/// asm 操作数里出现的候选名一律出局（内存约束不发 `&`，取址计数看不见）。
+fn mv_mark_all_idents(e: &Expr, f: &mut MvFacts) {
+    match e {
+        Expr::Ident { name, .. } => {
+            if f.types.contains_key(&name.name) {
+                f.bad.insert(name.name.clone());
+            }
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            mv_mark_all_idents(l, f);
+            mv_mark_all_idents(r, f);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => mv_mark_all_idents(x, f),
+        Expr::Call { callee, args, .. } => {
+            mv_mark_all_idents(callee, f);
+            for a in args {
+                mv_mark_all_idents(a, f);
+            }
+        },
+        Expr::Index { arr, idx, .. } => {
+            mv_mark_all_idents(arr, f);
+            mv_mark_all_idents(idx, f);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            mv_mark_all_idents(cond, f);
+            mv_mark_all_idents(then_, f);
+            mv_mark_all_idents(else_, f);
+        },
+        _ => {},
+    }
+}
+
+/// 按声明类型做一次 C 整数转换（复用 `const_eval` 的 `Cast` 语义，含 `_Bool` 的
+/// `v != 0` 与有符号截断/符号扩展）。
+fn mv_convert(v: i128, ty: &crate::ast::Type) -> i128 {
+    let span = crate::diagnostics::Span::point("", 0, 0);
+    let cast = Expr::Cast {
+        ty: ty.clone(),
+        e: Box::new(Expr::Int {
+            v,
+            span: span.clone(),
+            ty: ty.clone(),
+        }),
+        span,
+    };
+    match const_eval::eval_full(&cast, false) {
+        Ok(crate::const_eval::ConstValue::Int(x)) => x,
+        _ => v,
+    }
+}
+
+/// 不动点：候选名的值集合 = 每条存储的右值集合的并。
+fn mv_value_sets(f: &MvFacts) -> HashMap<String, Vec<i128>> {
+    let mut cur: HashMap<String, Vec<i128>> = HashMap::new();
+    loop {
+        let mut grew = false;
+        for (name, ty) in &f.types {
+            if f.bad.contains(name) || cur.contains_key(name) {
+                continue;
+            }
+            let Some(stores) = f.stores.get(name) else { continue };
+            if stores.is_empty() {
+                continue;
+            }
+            let mut vals: Vec<i128> = Vec::new();
+            let mut ok = true;
+            for st in stores {
+                let Some(vs) = mv_eval_set(st, &cur) else {
+                    ok = false;
+                    break;
+                };
+                for v in vs {
+                    let c = mv_convert(v, ty);
+                    if !vals.contains(&c) {
+                        vals.push(c);
+                    }
+                }
+            }
+            // 集合太大就放弃（组合枚举的代价是 |set|^名字数，这里先卡单个集合）。
+            if ok && !vals.is_empty() && vals.len() <= 6 {
+                cur.insert(name.clone(), vals);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    cur
+}
+
+fn mv_eval_set(e: &Expr, cur: &HashMap<String, Vec<i128>>) -> Option<Vec<i128>> {
+    if let Ok(crate::const_eval::ConstValue::Int(v)) = const_eval::eval_full(e, false) {
+        return Some(vec![v]);
+    }
+    match e {
+        // `(T)y`：先把 y 的候选值按 C 语义转到 T。
+        Expr::Cast { ty, e: inner, .. } => mv_eval_set(inner, cur)
+            .map(|vs| vs.into_iter().map(|v| mv_convert(v, ty)).collect()),
+        Expr::Ident { name, .. } => cur.get(&name.name).cloned(),
+        // `c ? A : B`：条件能折就选边，折不动就取两支的并 —— 两支都可能在运行期取值，
+        // 并集是保守的。（`(u16)(b ? 0xffu : 0xff00u)` 这种内联出来的形参初值正是它。）
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => match const_eval::eval_full(cond, false) {
+            Ok(crate::const_eval::ConstValue::Int(c)) => {
+                mv_eval_set(if c != 0 { then_ } else { else_ }, cur)
+            },
+            _ => {
+                let mut vals = mv_eval_set(then_, cur)?;
+                for v in mv_eval_set(else_, cur)? {
+                    if !vals.contains(&v) {
+                        vals.push(v);
+                    }
+                }
+                Some(vals)
+            },
+        },
+        _ => None,
+    }
+}
+
+/// 条件折成常量的两条上限：参与的名字数与取值组合数。超过就不折（宁可少折）。
+const MV_MAX_NAMES: usize = 2;
+const MV_MAX_COMBOS: usize = 36;
+
+fn mv_fold_items(items: &mut [BlockItem], sets: &HashMap<String, Vec<i128>>) -> bool {
+    let mut changed = false;
+    for it in items {
+        match it {
+            BlockItem::Stmt(s) => changed |= mv_fold_stmt(s, sets),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(e) = &mut v.init {
+                    changed |= mv_fold_expr(e, sets);
+                }
+            },
+            _ => {},
+        }
+    }
+    changed
+}
+
+fn mv_fold_stmt(s: &mut Stmt, sets: &HashMap<String, Vec<i128>>) -> bool {
+    let mut changed = false;
+    match s {
+        Stmt::Block { b, .. } => changed |= mv_fold_items(&mut b.items, sets),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            changed |= mv_try_fold_cond(cond, sets);
+            changed |= mv_fold_stmt(then_, sets);
+            if let Some(el) = else_ {
+                changed |= mv_fold_stmt(el, sets);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            changed |= mv_try_fold_cond(cond, sets);
+            changed |= mv_fold_stmt(body, sets);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                changed |= mv_fold_stmt(i, sets);
+            }
+            if let Some(c) = cond {
+                changed |= mv_try_fold_cond(c, sets);
+            }
+            if let Some(st) = step {
+                changed |= mv_fold_expr(st, sets);
+            }
+            changed |= mv_fold_stmt(body, sets);
+        },
+        Stmt::Switch {
+            expr, prelude, cases, ..
+        } => {
+            changed |= mv_fold_expr(expr, sets);
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(st) => changed |= mv_fold_stmt(st, sets),
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        if let Some(e) = &mut v.init {
+                            changed |= mv_fold_expr(e, sets);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for c in cases {
+                changed |= mv_fold_items(&mut c.body.items, sets);
+            }
+        },
+        Stmt::Label { stmt, .. } => changed |= mv_fold_stmt(stmt, sets),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            changed |= mv_fold_expr(e, sets)
+        },
+        Stmt::AsmGoto { inputs, .. } => {
+            for i in inputs {
+                changed |= mv_fold_expr(i, sets);
+            }
+        },
+        Stmt::GotoIndirect { expr, .. } => changed |= mv_fold_expr(expr, sets),
+        _ => {},
+    }
+    changed
+}
+
+/// 只下探到语句表达式块：守卫在 `({ … })` 里的语句级 `if`，本 pass 折的就是它。
+fn mv_fold_expr(e: &mut Expr, sets: &HashMap<String, Vec<i128>>) -> bool {
+    match e {
+        Expr::StmtExpr { block, .. } => mv_fold_items(&mut block.items, sets),
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            mv_fold_expr(l, sets) | mv_fold_expr(r, sets)
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => mv_fold_expr(x, sets),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => mv_fold_expr(cond, sets) | mv_fold_expr(then_, sets) | mv_fold_expr(else_, sets),
+        Expr::Call { callee, args, .. } => {
+            let mut changed = mv_fold_expr(callee, sets);
+            for a in args {
+                changed |= mv_fold_expr(a, sets);
+            }
+            changed
+        },
+        Expr::Index { arr, idx, .. } => mv_fold_expr(arr, sets) | mv_fold_expr(idx, sets),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            let mut changed = false;
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => changed |= mv_fold_expr(x, sets),
+                    InitItem::Designated { value, .. } => changed |= mv_fold_expr(value, sets),
+                }
+            }
+            changed
+        },
+        _ => false,
+    }
+}
+
+/// 条件里凡出现候选名就枚举其取值组合；**全部**组合都折成同一个整常量才替换。
+fn mv_try_fold_cond(cond: &mut Expr, sets: &HashMap<String, Vec<i128>>) -> bool {
+    // `__builtin_constant_p` 是语法查询，答案不是「这个变量的值的性质」：条件里还挂着
+    // 未解析的 constp 时不动（与 `fold_constant_branches` 同一口径）。
+    if expr_has_unresolved_constp(cond) {
+        return false;
+    }
+    let mut names: Vec<String> = Vec::new();
+    mv_collect_mentioned(cond, sets, &mut names);
+    names.sort();
+    names.dedup();
+    if names.is_empty() || names.len() > MV_MAX_NAMES {
+        return false;
+    }
+    let mut combos = 1usize;
+    for n in &names {
+        combos = combos.saturating_mul(sets[n].len());
+    }
+    if combos == 0 || combos > MV_MAX_COMBOS {
+        return false;
+    }
+    let mut agreed: Option<i128> = None;
+    for c in 0..combos {
+        let mut k = c;
+        let mut env: HashMap<String, i128> = HashMap::new();
+        for n in names.iter().rev() {
+            let len = sets[n].len();
+            env.insert(n.clone(), sets[n][k % len]);
+            k /= len;
+        }
+        match const_eval::eval_with_locals(cond, &env, false) {
+            Ok(v) => match agreed {
+                None => agreed = Some(v),
+                Some(prev) if prev == v => {},
+                Some(_) => return false,
+            },
+            Err(_) => return false,
+        }
+    }
+    let span = crate::diagnostics::Span::point("", 0, 0);
+    let ty = cond.ty();
+    *cond = Expr::Int {
+        v: agreed.unwrap_or(0),
+        span,
+        ty,
+    };
+    true
+}
+
+fn mv_collect_mentioned(
+    e: &Expr,
+    sets: &HashMap<String, Vec<i128>>,
+    out: &mut Vec<String>,
+) {
+    match e {
+        Expr::Ident { name, .. } => {
+            if sets.contains_key(&name.name) {
+                out.push(name.name.clone());
+            }
+        },
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
+            mv_collect_mentioned(l, sets, out);
+            mv_collect_mentioned(r, sets, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::VaArg { ap: x, .. } => mv_collect_mentioned(x, sets, out),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            mv_collect_mentioned(cond, sets, out);
+            mv_collect_mentioned(then_, sets, out);
+            mv_collect_mentioned(else_, sets, out);
+        },
+        Expr::Call { callee, args, .. } => {
+            mv_collect_mentioned(callee, sets, out);
+            for a in args {
+                mv_collect_mentioned(a, sets, out);
+            }
+        },
+        Expr::Index { arr, idx, .. } => {
+            mv_collect_mentioned(arr, sets, out);
+            mv_collect_mentioned(idx, sets, out);
+        },
+        _ => {},
+    }
 }
 
 /// 「位置轴」事实：哪些标号有 goto 跳入，以及每个标号有几条进入边。
@@ -5594,6 +6934,11 @@ struct FwdAxis {
     targets: std::collections::HashSet<String>,
     /// 标号名 → 本函数内 `goto L` 的**条数**（不聚重）。
     edges: HashMap<String, usize>,
+    /// 候选名里的 `const` 声明（集合外的名字一律按「非 const」）。
+    ///
+    /// 位置轴 `vals` 的写入点要把这一位随值一起记下，`AddrOf` 判据才分得清
+    /// 「取 `const` 对象的地址」（不算脏）与「取普通局部地址」（值随时会变）。
+    const_objs: std::collections::HashSet<String>,
 }
 
 impl FwdAxis {
@@ -5620,7 +6965,7 @@ fn forward_items(
     targets: &FwdAxis,
 ) -> bool {
     let mut known: HashMap<String, Expr> = HashMap::new();
-    let mut vals: HashMap<String, i128> = HashMap::new();
+    let mut vals: HashMap<String, (i128, bool)> = HashMap::new();
     let mut gi: Option<String> = None;
     let mut lctx = LabelCtx::new();
     forward_items_with(items, qual, targets, &mut lctx, &mut known, &mut vals, &mut gi)
@@ -5645,6 +6990,12 @@ struct LabelCtx {
     writes_at: HashMap<usize, std::collections::HashSet<String>>,
     /// 名字 → 最近一次「纯常量存储」发生在哪个项序号。
     store_at: HashMap<String, usize>,
+    /// 名字 → **本表覆盖到的这些层里**亲眼见到的 `goto` 条数。
+    ///
+    /// `FwdAxis::edges` 是**整函数**的条数（用于 [`FwdAxis::sole_in_edge`]），而本表只沿
+    /// 一条层链攒事实：`switch` 的每个 case 体都是从 [`forward_items`] 另起一张表，别的臂里
+    /// 的 `goto L` 在本层既数不到、也定不了位。两种条数不等就说明有本层看不见的进入边。
+    local_edges: HashMap<String, usize>,
     /// 函数里出现过 `goto *expr` ⇒ 落入点点不出来，退回「标号一律清表」。
     indirect: bool,
     /// 下一个可用序号。
@@ -5658,6 +7009,7 @@ impl LabelCtx {
             max_src: HashMap::new(),
             writes_at: HashMap::new(),
             store_at: HashMap::new(),
+            local_edges: HashMap::new(),
             indirect: false,
             next_seq: 0,
         }
@@ -5671,7 +7023,8 @@ impl LabelCtx {
     fn enter(&mut self, items: &[BlockItem], qual: &HashMap<String, crate::ast::Type>) -> usize {
         // 名字全集拿 `qual`（本函数唯有的候选名）当种子：写集合只用来回答
         // 「候选名在区间内被动过没有」，候选集之外的人不值得记。
-        let probe: HashMap<String, i128> = qual.keys().map(|n| (n.clone(), 0)).collect();
+        let probe: HashMap<String, (i128, bool)> =
+            qual.keys().map(|n| (n.clone(), (0, false))).collect();
         let base = self.next_seq;
         for (i, it) in items.iter().enumerate() {
             let (names, ind) = crate::ast_dispatch::goto_facts_of_item(it);
@@ -5692,6 +7045,7 @@ impl LabelCtx {
                 self.writes_at.insert(seq, ws);
             }
             for n in names {
+                *self.local_edges.entry(n.clone()).or_insert(0) += 1;
                 self.min_src
                     .entry(n.clone())
                     .and_modify(|v: &mut usize| {
@@ -5738,7 +7092,7 @@ fn forward_items_with(
     targets: &FwdAxis,
     lctx: &mut LabelCtx,
     known: &mut HashMap<String, Expr>,
-    vals: &mut HashMap<String, i128>,
+    vals: &mut HashMap<String, (i128, bool)>,
     goto_into: &mut Option<String>,
 ) -> bool {
     let clean: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -5791,7 +7145,16 @@ fn forward_items_with(
         // `goto *expr` 让落入点不可枚举，这时退回旧行为（[`LabelCtx::indirect`]）。
         if let BlockItem::Stmt(Stmt::Label { name, .. }) = it {
             if targets.jumped(&name.name) {
-                if lctx.indirect {
+                // 【本层看不见的进入边】整函数边数多于本层可见数 ⇒ 另有路径跳进来，而那条
+                // 路径上的位置本层比不出来（`min_src` 只是本层的最小值），它完全可能绕过了
+                // `x = C`。实测 `switch (c) { case 1: isz = 2; goto U;
+                // case 2: isz = 4; goto U; U: switch (isz) { … } }`：case 2 那一层只看得见
+                // 自己那条排在 `isz = 4` **之后**的 `goto U`，于是判「没绕过存储」把
+                // `isz` 代成 4 —— case 1 走进去就落进 case 4 的臂（-O1/-O2 错值，-O0 正常）。
+                // 定位不到就整表清掉（与 `indirect` 同一口径：宁可少折，不可错值）。
+                let seen = lctx.local_edges.get(&name.name).copied().unwrap_or(0);
+                let total = targets.edges.get(&name.name).copied().unwrap_or(0);
+                if lctx.indirect || total > seen {
                     known.clear();
                     vals.clear();
                 } else {
@@ -5942,7 +7305,7 @@ fn forward_items_with(
             }
             if qual.contains_key(&name) && !moved.contains(&name) {
                 known.insert(name.clone(), Expr::Int { v: c, span, ty });
-                vals.insert(name.clone(), c);
+                vals.insert(name.clone(), (c, targets.const_objs.contains(&name)));
                 lctx.store_at.insert(name, i);
             }
         }
@@ -5965,7 +7328,10 @@ fn forward_items_with(
                                 ty: v.ty.clone(),
                             },
                         );
-                        vals.insert(v.name.name.clone(), c);
+                        vals.insert(
+                            v.name.name.clone(),
+                            (c, targets.const_objs.contains(&v.name.name)),
+                        );
                         lctx.store_at.insert(v.name.name.clone(), i);
                     }
                 }
@@ -6144,7 +7510,7 @@ fn forward_nested(
     targets: &FwdAxis,
     lctx: &mut LabelCtx,
     known: &mut HashMap<String, Expr>,
-    vals: &mut HashMap<String, i128>,
+    vals: &mut HashMap<String, (i128, bool)>,
 ) -> (bool, Option<String>) {
     if let BlockItem::Stmt(Stmt::Block { b, .. }) = it {
         let mut gi: Option<String> = None;
@@ -7058,6 +8424,88 @@ fn walk_block_ref<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// 收集块内局部变量声明上的 `__attribute__((__cleanup__(fn)))` 名字（递归整棵块/语句树）。
+///
+/// 为什么要单独走一遍：[`walk_block_ref`] 只按**表达式**遍历，而 cleanup 回调的名字挂在
+/// 声明上，`codegen` 会在离开作用域时发一条 `call fn`。只被 cleanup 用到的
+/// `static` / `static inline` 函数于是被判成「无人引用」删掉，产物里只剩一条
+/// 未定义引用 —— 实测 `arch/x86/kvm/svm/sev.o` 的
+/// `class_mutex_destructor` / `__class_mutex_cleanup_ctx`，modpost 报
+/// `"class_mutex_destructor" [arch/x86/kvm/kvm.ko] undefined!`（allmodconfig round 16）。
+fn collect_cleanup_fn_names(b: &Block, out: &mut HashSet<String>) {
+    collect_cleanup_fn_names_block(b, out);
+    // `CLASS_INIT` 这类宏把「带 __cleanup__ 的变量」声明在语句表达式
+    // `({ ... })` 里，cleanup 调用发生在该语句表达式结束时。只走语句/声明树
+    // 会漏掉它，于是 `class_fd_prepare_destructor` 被 DCE 删掉、codegen 仍发
+    // `call` ⇒ modpost `undefined!`（实测 `fs/autofs/dev-ioctl.o`）。
+    walk_block_ref(b, &mut |e| {
+        if let Expr::StmtExpr { block, .. } = e {
+            collect_cleanup_fn_names_block(block, out);
+        }
+    });
+}
+
+fn collect_cleanup_fn_names_block(b: &Block, out: &mut HashSet<String>) {
+    for it in &b.items {
+        match it {
+            BlockItem::Stmt(s) => collect_cleanup_fn_names_stmt(s, out),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(cf) = &v.cleanup_fn {
+                    out.insert(cf.clone());
+                }
+            },
+            BlockItem::Decl(Decl::Func(ff)) => {
+                if let Some(body) = &ff.body {
+                    collect_cleanup_fn_names_block(body, out);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn collect_cleanup_fn_names_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Block { b, .. } => collect_cleanup_fn_names(b, out),
+        Stmt::If {
+            then_, else_, ..
+        } => {
+            collect_cleanup_fn_names_stmt(then_, out);
+            if let Some(e) = else_ {
+                collect_cleanup_fn_names_stmt(e, out);
+            }
+        },
+        Stmt::While { body, .. } | Stmt::Do { body, .. } => {
+            collect_cleanup_fn_names_stmt(body, out)
+        },
+        Stmt::For { init, body, .. } => {
+            if let Some(i) = init {
+                collect_cleanup_fn_names_stmt(i, out);
+            }
+            collect_cleanup_fn_names_stmt(body, out);
+        },
+        Stmt::Label { stmt, .. } => collect_cleanup_fn_names_stmt(stmt, out),
+        Stmt::Invoke { call, .. } => collect_cleanup_fn_names_stmt(call, out),
+        Stmt::Switch { cases, prelude, .. } => {
+            for it in prelude {
+                match it {
+                    BlockItem::Stmt(s) => collect_cleanup_fn_names_stmt(s, out),
+                    BlockItem::Decl(Decl::Var(v)) => {
+                        if let Some(cf) = &v.cleanup_fn {
+                            out.insert(cf.clone());
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for c in cases {
+                collect_cleanup_fn_names(&c.body, out);
+            }
+        },
+        _ => {},
+    }
+}
+
 fn walk_stmt_ref<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     match s {
         Stmt::Block { b, .. } => walk_block_ref(b, f),
@@ -7346,6 +8794,117 @@ fn collect_cprop_candidates(
                 }
             },
             _ => {},
+        }
+    }
+}
+
+/// 一个**块作用域**自己（不含嵌套块）可以直接代回的 `const` 局部量：名字 → 常量值。
+///
+/// 与 [`collect_cprop_candidates`] 的分工：那张表按**名字**建、覆盖整个函数，所以要求
+/// `decl_counts==1`；而 KUnit 的断言宏把 `const typeof(left) __left = (left);` 放进
+/// 自己的 `do { … } while (0)` 块里 —— `lib/tests/overflow_kunit.c` 的 `same_type_test`
+/// 有 8704 份同名声明，整族被 `decl_counts` 拒掉，每个断言都只剩运行时 `cmp`，
+/// `same_type_test` 因此长到 1.6 MB / 2.7 万次条件跳转，objtool 的 `validate_branch`
+/// 深递归把 8 MB 栈耗尽（`SIGSEGV: objtool stack overflow!`）。块内的事实与别处同名
+/// 声明无关，所以这条只看本项列表。
+///
+/// 只认 `const`：块内没有「写集」判据（跨 goto/循环做不到完备），而 `const` 对象从
+/// 语言层面就不可写（C11 6.7.3p6），声明之后每个读点都是同一个值。带标号的块整块
+/// 不认 —— `goto` 可以绕过初始化，与 [`collect_cprop_candidates`] 对嵌套块的口径一致。
+///
+/// 单个声明是不是「本块可代回的常量」；是则给出（常量，是否无需写集判据）。
+///
+/// 第二元为 `true` 表示语言层面（或编译器内部约定）已保证声明后不可写；
+/// 为 `false` 时调用方还要用 [`collect_cprop_disqualifiers`] 确认本块没有写点。
+///
+/// 为什么需要「无写点」这条退路：KUnit 的断言宏写的是
+/// `const typeof(left) __left = (left);`，而 parser 对 `const typeof(<复杂表达式>)`
+/// **不保留 `const`**（`typeof` 分支自己保存/恢复了限定符，但再往下的
+/// `finish_type` 会清 `spec_quals`；实测 `lib/tests/overflow_kunit.o` 的 8704 个
+/// `__left` 全部 `quals=0`）—— 只看 `quals` 的话块表一个名字都收不到，
+/// `same_type_test` 依旧 470 KB。用写集判据既安全（只读变量每次读都是初值）
+/// 又覆盖这一族。
+fn block_cand_of(v: &VarDecl) -> Option<(Expr, bool)> {
+    if !is_int_scalar_for_cprop(&v.ty) {
+        return None;
+    }
+    // `const` 附着在声明上（`const int x` 的 `spec_quals` 落到 `VarDecl::quals`）。
+    //
+    // 例外：KCOV 插桩自己造的临时量（[`crate::sanitizer::wrap_with_compare_trace`]
+    // 的 `__dcc_cmp_a`/`__dcc_cmp_b`、`__dcc_switch_v`）是「声明即唯一存储」的
+    // 编译器内部名字，不可能是 `const`，但同一个不变式成立。没有这条，
+    // `if (__builtin_expect(!!(__left == __right), 1))` 被包成
+    // `({ __dcc_cmp_a = __left; …, __dcc_cmp_a == __dcc_cmp_b; })` 后永远折不动。
+    let trusted = v.quals.is_const()
+        || v.name.name.starts_with("__dcc_cmp_")
+        || v.name.name == "__dcc_switch_v";
+    let init = const_foldable_init(v)?;
+    let c = store_value_as(&init, &v.ty, &v.span)?;
+    Some((
+        Expr::Int {
+            v: c,
+            span: v.span.clone(),
+            ty: v.ty.clone(),
+        },
+        trusted,
+    ))
+}
+
+/// 「块内无写点」的判据：把不可信候选喂给 [`collect_cprop_disqualifiers`]（
+/// `hazards_only=false`：取址 / asm 操作数 / `++`/`--` / 被赋别的值全部算脏），
+/// 清掉脏名字。
+fn prune_by_write_set(
+    items: &[BlockItem],
+    out: &mut HashMap<String, Expr>,
+    untrusted: &HashMap<String, (i128, bool)>,
+) {
+    if untrusted.is_empty() {
+        return;
+    }
+    let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
+    collect_cprop_disqualifiers(items, untrusted, &mut bad, false);
+    out.retain(|n, _| !bad.contains(n));
+}
+
+/// [`block_cand_of`] 的项列表版：本块（不含嵌套块）所有可代回的常量。
+fn block_const_local_cands(items: &[BlockItem]) -> HashMap<String, Expr> {
+    let mut out: HashMap<String, Expr> = HashMap::new();
+    if items_have_label(items) {
+        return out;
+    }
+    let mut untrusted: HashMap<String, (i128, bool)> = HashMap::new();
+    for it in items {
+        let BlockItem::Decl(Decl::Var(v)) = it else { continue };
+        let Some((c, trusted)) = block_cand_of(v) else { continue };
+        if !trusted {
+            if let Expr::Int { v: val, .. } = &c {
+                untrusted.insert(v.name.name.clone(), (*val, false));
+            }
+        }
+        out.entry(v.name.name.clone()).or_insert(c);
+    }
+    prune_by_write_set(items, &mut out, &untrusted);
+    out
+}
+
+/// 把块内声明的可见性叠到 `scope` 上（候选入表，非候选照样遮蔽外层同名）。
+///
+/// 遮蔽不能省：`int x = 1; { long x = 2; use(x); }` 内层读的绝不是 1。
+fn apply_block_scope(
+    items: &[BlockItem],
+    here: &HashMap<String, Expr>,
+    scope: &mut HashMap<String, Expr>,
+) {
+    for it in items {
+        if let BlockItem::Decl(Decl::Var(v)) = it {
+            match here.get(&v.name.name) {
+                Some(c) => {
+                    scope.insert(v.name.name.clone(), c.clone());
+                },
+                None => {
+                    scope.remove(&v.name.name);
+                },
+            }
         }
     }
 }
@@ -7645,12 +9204,143 @@ fn count_var_decls_expr(e: &Expr, out: &mut HashMap<String, usize>) {
     }
 }
 
+/// 收全函数（含嵌套块与语句表达式）里**声明带 `const`** 的局部名。
+///
+/// 只服务于 cprop 的「取地址」判据：[`collect_cprop_disq_expr`] 对 `&x` 一律判死，
+/// 而 `const` 对象取地址不等于它的值会变（C11 6.7.3p6：写 const 对象是未定义行为），
+/// 代回仍然成立。KUnit 的 `KUNIT_EXPECT_EQ` 正是这个形状。
+///
+/// 漏收的方向是安全的：名字没进集合 ⇒ 取地址照旧判死 ⇒ 只是少一次优化。
+fn collect_const_decl_names(items: &[BlockItem], out: &mut std::collections::HashSet<String>) {
+    for it in items {
+        match it {
+            BlockItem::Decl(Decl::Var(v)) => {
+                if v.quals.is_const() {
+                    out.insert(v.name.name.clone());
+                }
+                if let Some(e) = &v.init {
+                    collect_const_decl_names_expr(e, out);
+                }
+            },
+            BlockItem::Decl(Decl::Func(f)) => {
+                if let Some(b) = &f.body {
+                    collect_const_decl_names(&b.items, out);
+                }
+            },
+            BlockItem::Stmt(s) => collect_const_decl_names_stmt(s, out),
+            _ => {},
+        }
+    }
+}
+
+fn collect_const_decl_names_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    match s {
+        Stmt::Block { b, .. } => collect_const_decl_names(&b.items, out),
+        Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+            collect_const_decl_names_expr(e, out)
+        },
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_const_decl_names_expr(cond, out);
+            collect_const_decl_names_stmt(then_, out);
+            if let Some(el) = else_ {
+                collect_const_decl_names_stmt(el, out);
+            }
+        },
+        Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+            collect_const_decl_names_expr(cond, out);
+            collect_const_decl_names_stmt(body, out);
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_const_decl_names_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_const_decl_names_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_const_decl_names_expr(st, out);
+            }
+            collect_const_decl_names_stmt(body, out);
+        },
+        Stmt::Switch {
+            expr, prelude, cases, ..
+        } => {
+            collect_const_decl_names_expr(expr, out);
+            collect_const_decl_names(prelude, out);
+            for c in cases {
+                collect_const_decl_names(&c.body.items, out);
+            }
+        },
+        Stmt::Label { stmt, .. } => collect_const_decl_names_stmt(stmt, out),
+        Stmt::Invoke { call, .. } => collect_const_decl_names_stmt(call, out),
+        _ => {},
+    }
+}
+
+fn collect_const_decl_names_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
+    match e {
+        Expr::StmtExpr { block, .. } => collect_const_decl_names(&block.items, out),
+        Expr::Binop { l, r, .. }
+        | Expr::Assign { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            collect_const_decl_names_expr(l, out);
+            collect_const_decl_names_expr(r, out);
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. } => collect_const_decl_names_expr(x, out),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_const_decl_names_expr(cond, out);
+            collect_const_decl_names_expr(then_, out);
+            collect_const_decl_names_expr(else_, out);
+        },
+        Expr::Call { callee, args, .. } => {
+            collect_const_decl_names_expr(callee, out);
+            for a in args {
+                collect_const_decl_names_expr(a, out);
+            }
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    InitItem::Expr(x) => collect_const_decl_names_expr(x, out),
+                    InitItem::Designated { value, .. } => {
+                        collect_const_decl_names_expr(value, out)
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 /// 收「不能让这个局部当常量」的事实：取址、asm 操作数里的名字、`++`/`--` 目标，
 /// 以及「赋成了不同的常量」。与 `collect_cand_writes_*` 同口径，但那边不区分
 /// 「普通的 `x = 常量`」与「`x = 其他`」，而本判据要允前者。
 fn collect_cprop_disqualifiers(
     items: &[BlockItem],
-    consts: &HashMap<String, i128>,
+    consts: &HashMap<String, (i128, bool)>,
     out: &mut std::collections::HashSet<String>,
     hazards_only: bool,
 ) {
@@ -7678,7 +9368,7 @@ fn collect_cprop_disqualifiers(
 /// 两个模式共用一张臂表，不另起第二套判据（本仓的 walker 不一致已经出过几次问题）。
 fn collect_cprop_disq_stmt(
     s: &Stmt,
-    consts: &HashMap<String, i128>,
+    consts: &HashMap<String, (i128, bool)>,
     out: &mut std::collections::HashSet<String>,
     hazards_only: bool,
 ) {
@@ -7765,7 +9455,7 @@ fn collect_cprop_disq_stmt(
 
 fn collect_cprop_disq_expr(
     e: &Expr,
-    consts: &HashMap<String, i128>,
+    consts: &HashMap<String, (i128, bool)>,
     out: &mut std::collections::HashSet<String>,
     hazards_only: bool,
 ) {
@@ -7783,7 +9473,7 @@ fn collect_cprop_disq_expr(
                     // `x = <同一个常量>` 不会弄坏不变式；其他一律判死（包括复合赋值）
                     let ok = matches!(op, crate::ast::BinOp::Add)
                         && match const_eval::eval_full(r, false) {
-                            Ok(crate::const_eval::ConstValue::Int(v)) => v == *c,
+                            Ok(crate::const_eval::ConstValue::Int(v)) => v == c.0,
                             _ => false,
                         };
                     if !ok && !hazards_only {
@@ -7802,7 +9492,17 @@ fn collect_cprop_disq_expr(
             collect_cprop_disq_expr(x, consts, out, hazards_only);
         },
         Expr::AddrOf { e: x, .. } => {
-            mark_root(x, out);
+            // `const` 对象例外：取地址不等于它的值会变 —— 按 C11 6.7.3p6，写 const
+            // 对象是未定义行为，gcc 的常量传播同样以这条为前提。`KUNIT_EXPECT_EQ`
+            // 正是这个形状（`const typeof(left) __left = (left);` + 失败臂里
+            // `&__left`）：一律判死时 `lib/tests/overflow_kunit.c` 的 8704 个断言
+            // 全只剩运行时比较，`same_type_test` 长到 1.6 MB / 2.7 万次条件跳转，
+            // objtool 的 `validate_branch` 深递归把 8 MB 栈耗尽。
+            if let Some(n) = ident_root_name(x) {
+                if !consts.get(&n).is_some_and(|c| c.1) {
+                    out.insert(n);
+                }
+            }
             collect_cprop_disq_expr(x, consts, out, hazards_only);
         },
         // 初始化器里同样可能取址：`int *arr[3] = {&a, &b, &c};` 若看不见这三个 `&`，
@@ -7864,7 +9564,7 @@ fn collect_cprop_disq_expr(
 /// asm 的操作数：子树里出现的**任何**候选名字都判死（内存约束不发 `&`，取址计数看不见）。
 fn mark_all_idents(
     e: &Expr,
-    consts: &HashMap<String, i128>,
+    consts: &HashMap<String, (i128, bool)>,
     out: &mut std::collections::HashSet<String>,
 ) {
     match e {
@@ -7904,12 +9604,17 @@ fn mark_all_idents(
 ///
 /// 作用域按 C 规则走：候选只在自己被声明的那个项列表里、且只在其声明之后可见。
 /// `visible` 是外层已经可见的那部分（嵌套块继承）；本层再声明同名局部时以本层为准。
+///
+/// `here` 是本块自己声明的候选（[`block_const_local_cands`]），优先于继承表 `cands`
+/// —— 同名声明在**不同**块里各有一份是常态（KUnit 断言宏），内层那一份说了算。
 fn subst_cprop_items(
     items: &mut [BlockItem],
     cands: &HashMap<String, Expr>,
+    here: &HashMap<String, Expr>,
     visible: &HashMap<String, Expr>,
     clean: &std::collections::HashSet<String>,
 ) -> bool {
+    CPROP_ITEMS_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut scope = visible.clone();
     let mut changed = false;
     for it in items.iter_mut() {
@@ -7920,21 +9625,98 @@ fn subst_cprop_items(
                     changed |= subst_cprop_in_expr(e, cands, &scope, clean);
                 }
                 // 候选到这里才进作用域：初始化式自己读同名 (int x = x;) 不能代成新值。
-                if let Some(c) = cands.get(&v.name.name) {
-                    scope.insert(v.name.name.clone(), c.clone());
+                match here.get(&v.name.name).or_else(|| cands.get(&v.name.name)) {
+                    Some(c) => {
+                        scope.insert(v.name.name.clone(), c.clone());
+                    },
+                    // 非候选的声明同样要遮蔽外层同名候选：`int x = 1; { long x = 2; use(x); }`
+                    // 内层读的绝不是 1。函数级候选表全函数唯一，这条在旧口径下用不上；
+                    // 块内表按每块各建一张，遮蔽必须在这里挡。
+                    None => {
+                        scope.remove(&v.name.name);
+                    },
                 }
             },
             BlockItem::Decl(Decl::Func(f)) => {
                 if let Some(b) = &mut f.body {
                     // GNU 嵌套函数自成作用域，外面可见的候选也不往外层带。
                     let empty: HashMap<String, Expr> = HashMap::new();
-                    changed |= subst_cprop_items(&mut b.items, cands, &empty, clean);
+                    changed |= subst_cprop_items(&mut b.items, cands, &empty, &empty, clean);
                 }
             },
             _ => {},
         }
     }
     changed
+}
+
+/// 进入一个**新块作用域**：本块自己声明的 `const` 局部叠在继承表之上。
+///
+/// 旧口径是「每轮重收一次表 + 整块重走，最多三轮」（每轮都递归到全部嵌套块）。
+/// 在 KCOV 插桩后的 AST 上这是 **3^嵌套深度**：实测 `net/bridge/br_multicast.c`
+/// 单次代回访问 4291 万个块（日志 2.5 GB、500 s 未收敛、RSS 900 MB），而该文件
+/// 正常一个数量级是 2 万块。代回本身只在条件/赋值右值里换字面量，换出来的值又是
+/// 字面量，所以**同一张表重复走一遍是幂等的**；表能长只因为某个声明的初值刚被
+/// 折成字面量（KCOV 的 `int __dcc_cmp_a = __left;`）。于是把「让表长大」和
+/// 「真代回」拆开：[`settle_block_cands`] 只反复折本块顶层声明的初值把表收敛
+/// （不下探嵌套块），随后用收敛后的表**做一次**深度代回。
+fn subst_cprop_block(
+    items: &mut [BlockItem],
+    cands: &HashMap<String, Expr>,
+    visible: &HashMap<String, Expr>,
+    clean: &std::collections::HashSet<String>,
+) -> bool {
+    CPROP_BLOCK_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let here = settle_block_cands(items, cands, visible, clean);
+    subst_cprop_items(items, cands, &here, visible, clean)
+}
+
+/// 把本块的候选表折到不动点：反复对**本块顶层声明**的初值做代回，直到表不再变大。
+///
+/// 只动声明初值，不进语句不进嵌套块 —— 本块的表只由本块顶层声明决定
+///（[`block_const_local_cands`]），所以把初值折成字面量就够了。每轮都按声明顺序
+/// 维护 `scope`，与 [`subst_cprop_items`] 同一口径（只在声明之后可见）。
+/// 表要么变大要么不变（值只能是字面量，不会变），故比较长度即可判收敛。
+fn settle_block_cands(
+    items: &mut [BlockItem],
+    cands: &HashMap<String, Expr>,
+    visible: &HashMap<String, Expr>,
+    clean: &std::collections::HashSet<String>,
+) -> HashMap<String, Expr> {
+    let trace = std::env::var_os("DCC_CPROP_TRACE").is_some();
+    let mut here = block_const_local_cands(items);
+    for _ in 0..3 {
+        if trace && !here.is_empty() {
+            let mut names: Vec<&String> = here.keys().collect();
+            names.sort();
+            eprintln!("[cprop-block] here={names:?} items={}", items.len());
+        }
+        let mut scope = visible.clone();
+        for it in items.iter_mut() {
+            let BlockItem::Decl(Decl::Var(v)) = it else {
+                continue;
+            };
+            if let Some(e) = &mut v.init {
+                // 与 [`subst_cprop_items`] 一致：先用当前可见表折一遍初值。
+                subst_cprop_expr_scoped(e, cands, &scope, clean);
+            }
+            match here.get(&v.name.name).or_else(|| cands.get(&v.name.name)) {
+                Some(c) => {
+                    scope.insert(v.name.name.clone(), c.clone());
+                },
+                None => {
+                    scope.remove(&v.name.name);
+                },
+            }
+        }
+        let next = block_const_local_cands(items);
+        // 表没长（或反而变小，例如写集判据刷掉了某条）⇒ 再用同一张表走一遍不会多代任何东西。
+        if next.len() <= here.len() {
+            break;
+        }
+        here = next;
+    }
+    here
 }
 
 fn subst_cprop_in_expr(
@@ -8023,7 +9805,29 @@ fn subst_cprop_expr_scoped(
             }
         },
         Expr::StmtExpr { block, .. } => {
-            subst_cprop_items(&mut block.items, cands, visible, clean);
+            subst_cprop_block(&mut block.items, cands, visible, clean);
+            // **尾值的读点必须单独代一次**：语句表达式的值是块里最后那条表达式语句，
+            // 而 [`subst_cprop_stmt`] 对普通表达式语句走的是 reads=false 通道
+            //（[`subst_cprop_into_stmt_exprs`]：值被丢弃，只进 StmtExpr 与赋值右值）。
+            // 对块值来说那个「丢弃值」假设不成立：
+            //   `({ int __dcc_cmp_a = __left; …; __dcc_cmp_a == __dcc_cmp_b; })`
+            // 的尾项就是整个条件，不代回它，KCOV 包装的常量比较永远折不成字面量 ⇒
+            // `if (likely(1 == 1))` 塌不掉（实测 `lib/tests/overflow_kunit.o` 的
+            // `same_type_test` 留 1092 组 `cmp/sete`）。
+            let has_tail_expr = matches!(
+                block.items.last(),
+                Some(BlockItem::Stmt(Stmt::Expr { .. }))
+            );
+            if has_tail_expr {
+                // 重建一次块顶层表（与 `subst_cprop_block` 同一口径；最后一项自己
+                // 不参与建表，它在这里被读）。
+                let here = block_const_local_cands(&block.items);
+                let mut scope = visible.clone();
+                apply_block_scope(&block.items, &here, &mut scope);
+                if let Some(BlockItem::Stmt(Stmt::Expr { e, .. })) = block.items.last_mut() {
+                    subst_cprop_expr_scoped(e, cands, &scope, clean);
+                }
+            }
         },
         _ => subst_cand_reads_expr(e, visible, clean),
     }
@@ -8248,12 +10052,12 @@ fn subst_cprop_stmt(
         } => {
             changed |= subst_cprop_in_expr(expr, cands, visible, clean);
             // prelude 里声明的候选不外泄到 case 体：跳 `case` 标号能跳过它的初始化。
-            changed |= subst_cprop_items(prelude, cands, visible, clean);
+            changed |= subst_cprop_block(prelude, cands, visible, clean);
             for c in cases.iter_mut() {
-                changed |= subst_cprop_items(&mut c.body.items, cands, visible, clean);
+                changed |= subst_cprop_block(&mut c.body.items, cands, visible, clean);
             }
         },
-        Stmt::Block { b, .. } => changed |= subst_cprop_items(&mut b.items, cands, visible, clean),
+        Stmt::Block { b, .. } => changed |= subst_cprop_block(&mut b.items, cands, visible, clean),
         Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
             changed |= subst_cprop_into_stmt_exprs(e, cands, visible, clean)
         },
@@ -8331,7 +10135,7 @@ fn subst_cprop_values(
     reads: bool,
 ) -> bool {
     match e {
-        Expr::StmtExpr { block, .. } => subst_cprop_items(&mut block.items, cands, visible, clean),
+        Expr::StmtExpr { block, .. } => subst_cprop_block(&mut block.items, cands, visible, clean),
         Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
             subst_cprop_values(l, cands, visible, clean, reads)
                 | subst_cprop_values(r, cands, visible, clean, reads)
@@ -9438,7 +11242,12 @@ fn inline_forced_call_as_stmt_expr(
         return None;
     }
     //  callee 自己的准入与那条臂一致（全部失败关闭）。
-    if !f.is_static
+    //  可内联的「定义即内联体」有两类：`static`（任意）与 `inline`（含非 static，见
+    //  `is_inline_only_def`）。写成 `!is_inline_only_def(f)` 会把**所有 static 函数**
+    //  一并拒掉——那是把「新增非 static inline」误当成「收窄 static」的反向改错，
+    //  症状是 `-O2` 下 static 小函数不再内联（jump-table 门禁测试就是靠这条臂的
+    //  `StmtExpr` 形态翻转的）。
+    if !(f.is_static || is_inline_only_def(f))
         || f.is_noinline
         || f.is_variadic
         || f.returns_twice
@@ -10013,9 +11822,18 @@ fn type_has_vla_dim(t: &crate::ast::Type) -> bool {
         // 就是定长。把定长误判成 VLA 的代价是体被判「不可整体搬移」——宿主工具链里
         // sanitizer 注入的 `unsigned int guards[16]` 正是这一臂（见 sanitizer.rs 的
         // `guard_array_decl`），曾经把 `__always_inline` 助手的内联全灭。
-        crate::ast::Type::Array(_, sz) => match sz {
-            ArraySize::Var(e) => !dim_is_const_foldable(e),
-            _ => false,
+        //
+        // **元素类型必须递归**：`struct S { char d[n]; }; struct S A[2];` 的外层
+        // 维度是常量 2，但元素里的 VLA 字段让整个对象仍是变长的（静态 size() 会把
+        // `char d[n]` 退化成 8）。旧写法在 `Const` 臂直接 `=> false`，于是这种数组
+        // 被当定长搬进 caller —— 内联后 `sizeof(struct S)` 被 SSA 折成「只剩位域
+        // 容器」的 4，实测 -O2 的 `loop-interchange-15` 简化版输出 `sizeof=4`
+        // （正确 8/12），同一文件的 `A[j][i].b` 读写偏移也跟着错。
+        crate::ast::Type::Array(elem, sz) => match sz {
+            ArraySize::Var(e) => !dim_is_const_foldable(e) || type_has_vla_dim(&elem.base),
+            // 元素侧用 `has_vla()` 预筛：普通数组（`int tab[100]`）的元素没有
+            // Var 维度时立即返回，不做深递归（内核 TU 的声明数以千计）。
+            _ => elem.base.has_vla() && type_has_vla_dim(&elem.base),
         },
         crate::ast::Type::Ptr(p) => type_has_vla_dim(&p.base),
         crate::ast::Type::Struct(_, fields, _, _) | crate::ast::Type::Union(_, fields, _, _) => {
@@ -11196,6 +13014,22 @@ fn prefix_labels_in_items(items: &mut Vec<BlockItem>, prefix: &str) {
 // asm「只能接立即数」操作数的常量代回（内联形参临时量与写一次的常量局部同一机制）
 // ---------------------------------------------------------------------------
 
+/// 「只写一次的常量局部」候选：代回读取点用的常量初值 + 声明是否 `const` 修饰。
+///
+/// `is_const` 只参与一条判据 —— [`collect_cand_writes_expr`] 的取地址臂。对一个
+/// **`const` 对象**取地址不等于它会被改：按 C11 6.7.3p6，写 const 对象是未定义行为，
+/// gcc 的常量传播同样以这条为前提。旧口径把「取过地址」一律当脏，于是 KUnit 的
+/// `KUNIT_EXPECT_EQ`（`const typeof(left) __left = (left);`，失败臂里还有 `&__left`）
+/// 每个断言都只剩运行时比较：`lib/tests/overflow_kunit.c` 的 `same_type_test` 因此
+/// 长到 1.6 MB / 2.7 万次条件跳转，objtool 的 `validate_branch` 深递归按 800 B/层
+/// 把 8 MB 栈耗尽（`SIGSEGV: objtool stack overflow!`）。
+struct Cand {
+    /// 常量初值表达式（代回读取点时抄它）。
+    init: Expr,
+    /// 声明类型带 `const`：取地址不会让它的值变成未知。
+    is_const: bool,
+}
+
 /// 一条 `VarDecl` 的初值能不能作为代回值。
 ///
 /// 判据是「这个初值是编译期常量」（`const_eval::eval_full` 能算出来），而不是
@@ -11244,7 +13078,7 @@ fn ident_root_name(e: &Expr) -> Option<String> {
 /// 不会把已经脏了的候选代回去。
 fn collect_cand_writes_expr(
     e: &Expr,
-    cands: &HashMap<String, Expr>,
+    cands: &HashMap<String, Cand>,
     out: &mut std::collections::HashSet<String>,
 ) {
     let mark = |x: &Expr, out: &mut std::collections::HashSet<String>| {
@@ -11269,8 +13103,16 @@ fn collect_cand_writes_expr(
         },
         // `&p`：地址逃出去了，被调方可以透过它改 `p` 本身 ⇒ 这个候选之后不可代回。
         // `&p->x` / `&p[i]` 的根不是 `p`，只是从 `p` 算出的地址，不动 `p` 的值。
+        //
+        // 例外是 `const` 候选（[`Cand::is_const`]）：写 const 对象是未定义行为，
+        // 「取过地址」并不等于「值会变」，代回仍然成立。这条漏掉时 KUnit 的
+        // `KUNIT_EXPECT_EQ` 全部挡在表外（失败臂里有 `&__left`），见 [`Cand`]。
         Expr::AddrOf { e: x, .. } => {
-            mark(x, out);
+            if let Some(n) = ident_root_name(x) {
+                if !cands.get(&n).is_some_and(|c| c.is_const) {
+                    out.insert(n);
+                }
+            }
             collect_cand_writes_expr(x, cands, out);
         },
         Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
@@ -11346,7 +13188,7 @@ fn collect_cand_writes_expr(
 
 fn collect_cand_writes_items(
     items: &[BlockItem],
-    cands: &HashMap<String, Expr>,
+    cands: &HashMap<String, Cand>,
     out: &mut std::collections::HashSet<String>,
 ) {
     for it in items {
@@ -11364,7 +13206,7 @@ fn collect_cand_writes_items(
 
 fn collect_cand_writes_stmt(
     s: &Stmt,
-    cands: &HashMap<String, Expr>,
+    cands: &HashMap<String, Cand>,
     out: &mut std::collections::HashSet<String>,
 ) {
     match s {
@@ -11449,23 +13291,73 @@ fn collect_cand_writes_stmt(
     }
 }
 
+/// 代回器要的两张表长得不一样：asm 立即数那条路带 `is_const`（[`Cand`]），
+/// cprop 那条路只有「名字 → 常量表达式」。给它们一个共同的**只读**视图，
+/// 免得把同一棵遍历写两遍（既不想重复代码，也不想为了统一类型去克隆整张表）。
+trait CandInit {
+    fn cand_init(&self, name: &str) -> Option<&Expr>;
+}
+
+impl CandInit for HashMap<String, Cand> {
+    fn cand_init(&self, name: &str) -> Option<&Expr> {
+        self.get(name).map(|c| &c.init)
+    }
+}
+
+impl CandInit for HashMap<String, Expr> {
+    fn cand_init(&self, name: &str) -> Option<&Expr> {
+        self.get(name)
+    }
+}
+
 /// 把一棵表达式子树里「读候选临时量」的 `Ident` 换成 caller 的实参。
 ///
 /// 只动还没被标脏的候选；实参属 caller 作用域，替换后不再参与 callee 改名。
-fn subst_cand_reads_expr(
+fn subst_cand_reads_expr<C: CandInit>(
     e: &mut Expr,
-    cands: &HashMap<String, Expr>,
+    cands: &C,
     dirty: &std::collections::HashSet<String>,
+) {
+    subst_cand_reads_expr_impl(e, cands, dirty, true)
+}
+
+/// 只在**声明初值**上做的那一档：赋值左值与自增自减目标不代回。
+///
+/// 声明初值里可以嵌赋值表达式（`int z = (x = 3);`），而 `x` 若是候选，代回左值
+/// 会得到 `5 = 3` 这种不成形的 AST。立即数操作数那条路不需要这个保护（
+/// `"i"(x = 3)` 本身就不成立），所以只在初值这一档关上左值替换。
+fn subst_cand_reads_in_init<C: CandInit>(
+    e: &mut Expr,
+    cands: &C,
+    dirty: &std::collections::HashSet<String>,
+) {
+    subst_cand_reads_expr_impl(e, cands, dirty, false)
+}
+
+fn subst_cand_reads_expr_impl<C: CandInit>(
+    e: &mut Expr,
+    cands: &C,
+    dirty: &std::collections::HashSet<String>,
+    lvalue_ok: bool,
 ) {
     match e {
         Expr::Ident { name, .. } => {
-            if let (Some(arg), false) = (cands.get(&name.name), dirty.contains(&name.name)) {
-                *e = arg.clone();
+            if lvalue_ok {
+                if let (Some(init), false) = (cands.cand_init(&name.name), dirty.contains(&name.name)) {
+                    *e = init.clone();
+                }
             }
         },
-        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            subst_cand_reads_expr(l, cands, dirty);
-            subst_cand_reads_expr(r, cands, dirty);
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            subst_cand_reads_expr_impl(l, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(r, cands, dirty, lvalue_ok);
+        },
+        // 赋值：左值是写，不是读。
+        Expr::Assign { l, r, .. } => {
+            if lvalue_ok {
+                subst_cand_reads_expr_impl(l, cands, dirty, lvalue_ok);
+            }
+            subst_cand_reads_expr_impl(r, cands, dirty, lvalue_ok);
         },
         Expr::Unary { e: x, .. }
         | Expr::Real { e: x, .. }
@@ -11473,33 +13365,37 @@ fn subst_cand_reads_expr(
         | Expr::Cast { e: x, .. }
         | Expr::AddrOf { e: x, .. }
         | Expr::Deref { e: x, .. }
-        | Expr::PostInc { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. } => subst_cand_reads_expr_impl(x, cands, dirty, lvalue_ok),
+        Expr::PostInc { e: x, .. }
         | Expr::PostDec { e: x, .. }
         | Expr::PreInc { e: x, .. }
-        | Expr::PreDec { e: x, .. }
-        | Expr::SizeofExpr { e: x, .. }
-        | Expr::AlignofExpr { e: x, .. } => subst_cand_reads_expr(x, cands, dirty),
+        | Expr::PreDec { e: x, .. } => {
+            if lvalue_ok {
+                subst_cand_reads_expr_impl(x, cands, dirty, lvalue_ok);
+            }
+        },
         Expr::Call { callee, args, .. } => {
-            subst_cand_reads_expr(callee, cands, dirty);
+            subst_cand_reads_expr_impl(callee, cands, dirty, lvalue_ok);
             // 同 [`subst_cprop_expr_scoped`]：`__builtin_constant_p` 的操作数不求值。
             if !is_syntactic_query_callee(callee) {
                 for a in args {
-                    subst_cand_reads_expr(a, cands, dirty);
+                    subst_cand_reads_expr_impl(a, cands, dirty, lvalue_ok);
                 }
             }
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            subst_cand_reads_expr(cond, cands, dirty);
-            subst_cand_reads_expr(then_, cands, dirty);
-            subst_cand_reads_expr(else_, cands, dirty);
+            subst_cand_reads_expr_impl(cond, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(then_, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(else_, cands, dirty, lvalue_ok);
         },
         Expr::Index { arr, idx, .. } => {
-            subst_cand_reads_expr(arr, cands, dirty);
-            subst_cand_reads_expr(idx, cands, dirty);
+            subst_cand_reads_expr_impl(arr, cands, dirty, lvalue_ok);
+            subst_cand_reads_expr_impl(idx, cands, dirty, lvalue_ok);
         },
-        Expr::Member { expr, .. } => subst_cand_reads_expr(expr, cands, dirty),
+        Expr::Member { expr, .. } => subst_cand_reads_expr_impl(expr, cands, dirty, lvalue_ok),
         // 注意：语句表达式的**块**需要「收集 + 代回」两步，而本函数的候选表是只读的
         // （调用方里有一条作用域版本传 `&`）。所以下探放在有 `&mut` 的那一层：
         // [`subst_cand_reads_stmt`] 的表达式语句臂与 [`subst_cand_reads_items`] 的声明初值。
@@ -11514,7 +13410,7 @@ fn subst_cand_reads_expr(
 /// 与本轮之前的产物无谓漂移；只有非要常量不可的操作数才有必要。
 fn subst_asm_immediate_ops_in_expr(
     e: &mut Expr,
-    cands: &mut HashMap<String, Expr>,
+    cands: &mut HashMap<String, Cand>,
     dirty: &mut std::collections::HashSet<String>,
 ) {
     match e {
@@ -11601,7 +13497,7 @@ fn subst_asm_immediate_ops_in_expr(
 /// 代回实参会把值写进 caller 的变量，语义直接变。
 fn subst_cand_reads_stmt(
     s: &mut Stmt,
-    cands: &mut HashMap<String, Expr>,
+    cands: &mut HashMap<String, Cand>,
     dirty: &mut std::collections::HashSet<String>,
 ) {
     match s {
@@ -11664,7 +13560,14 @@ fn subst_cand_reads_stmt(
                 if let Some(n) = ident_root_name(l) {
                     if cands.contains_key(&n) && const_eval::eval_full(r, false).is_ok() {
                         dirty.remove(&n);
-                        cands.insert(n, (**r).clone());
+                        let is_const = cands.get(&n).is_some_and(|c| c.is_const);
+                        cands.insert(
+                            n,
+                            Cand {
+                                init: (**r).clone(),
+                                is_const,
+                            },
+                        );
                     }
                 }
             }
@@ -11766,7 +13669,7 @@ fn subst_cand_reads_stmt(
 
 fn subst_cand_reads_items(
     items: &mut [BlockItem],
-    cands: &mut HashMap<String, Expr>,
+    cands: &mut HashMap<String, Cand>,
     dirty: &mut std::collections::HashSet<String>,
 ) {
     // 本块新压入的候选名，离开本块时弹出：代回只在声明所在的作用域内成立。
@@ -11793,13 +13696,26 @@ fn subst_cand_reads_items(
                     && v.cleanup_fn.is_none()
                     && v.register_name.is_none()
                     && v.asm_label.is_none();
+                // 深链：先把初值里对**已有候选**的读代回，再判它能不能常量折叠。
+                //
+                // 内联两层以上时，形参临时量的初值往往不是裸常量，而是「拿上一层
+                // 形参临时量去索引全局表」：内核 `nf_hook` 被内联进 `ip_rcv` 后
+                // `static_branch_unlikely(&nf_hooks_needed[__inl2$_pf][__inl2$_hook])`
+                // 又被内联成 `__inl3$_key = &nf_hooks_needed[__inl2$_pf][__inl2$_hook];`，
+                // 而那两个名字本身已经是「只写一次 + 初值常量」的候选。旧口径只接
+                // 「初值恰好是一个 Ident 读」这一种链，这种复合形状折不动，于是
+                // `asm goto(... "i" (key) ...)` 的立即数约束永远等不到常量，整棵
+                // `net/ipv4/*.o` 报 `E0311: impossible constraint in 'asm'`。
+                if let Some(e) = &mut v.init {
+                    subst_cand_reads_in_init(e, cands, dirty);
+                }
                 let init = const_foldable_init(v).or_else(|| {
                     if !chain_ok {
                         return None;
                     }
                     match &v.init {
                         Some(Expr::Ident { name: n, .. }) if !dirty.contains(&n.name) => {
-                            cands.get(&n.name).cloned()
+                            cands.get(&n.name).map(|c| c.init.clone())
                         },
                         _ => None,
                     }
@@ -11811,7 +13727,10 @@ fn subst_cand_reads_items(
                         cands.remove(&name);
                         dirty.insert(name);
                     } else if !dirty.contains(&name) {
-                        cands.insert(name.clone(), init);
+                        // 声明带 `const` 的对象不会因为「取过地址」变成可变量，
+                        // 判据见 [`Cand::is_const`]。
+                        let is_const = v.quals.is_const();
+                        cands.insert(name.clone(), Cand { init, is_const });
                         pushed.push(name);
                     }
                 }
@@ -11852,7 +13771,7 @@ fn subst_cand_reads_items(
 /// 那条根本不会执行的分支被递归展开后带进了 `Stmt::Label`，之后的剪枝因为
 /// 「goto 可跳入死分支标签」拒绝工作，死分支里的 `"i"(形参)` 就被当成活代码编了。
 fn prune_spliced_items(items: &mut Vec<BlockItem>) {
-    let mut cands: HashMap<String, Expr> = HashMap::new();
+    let mut cands: HashMap<String, Cand> = HashMap::new();
     let mut dirty = std::collections::HashSet::new();
     subst_cand_reads_items(items, &mut cands, &mut dirty);
     // 代回之后，形参临时量可能已经没人读了；但它的**初始化**还留着，而初值常常是
@@ -11957,7 +13876,7 @@ fn fold_asm_immediate_consts(module: &mut Module) {
     for decl in &mut prog.decls {
         if let Decl::Func(f) = decl {
             if let Some(body) = &mut f.body {
-                let mut cands: HashMap<String, Expr> = HashMap::new();
+                let mut cands: HashMap<String, Cand> = HashMap::new();
                 let mut dirty = std::collections::HashSet::new();
                 // 形参不进候选表：它们的值是运行时的。内联产生的形参临时量是普通的
                 // `VarDecl`（初值 = caller 实参），走下面那条按作用域压栈的路。
@@ -12417,8 +14336,50 @@ fn call_site_shape(s: &Stmt) -> Option<(String, Vec<Expr>, Dest)> {
         // `if (f(...)) …`：条件整体就是一个调用，因此把求值提到 `if` 之前不改变
         // 任何可观察顺序（短路组合里嵌的调用不属于这一条，那里 cond 不是 Call）。
         Stmt::If {
-            cond, then_, else_, ..
+            cond,
+            then_,
+            else_,
+            span,
         } => {
+            // `if (!f(...)) A else B` 与 `if (f(...)) B else A` 语义逐字相同（f 的求值
+            // 已经由展开机器提到 if 之前），所以取反形状不需要在 AST 上再造一个 `!`，
+            // 直接把两个分支对调即可。
+            //
+            // 为什么必须接这一形：`drivers/char/tpm/tpm-chip.c` 的
+            //     if (!tpm_is_hwrng_enabled(chip)) return 0;
+            // 其中 `tpm_is_hwrng_enabled()` 的体以
+            // `if (!IS_ENABLED(CONFIG_HW_RANDOM_TPM)) return false;` 开头；该配置项未
+            // 定义时整条条件是常量假。不展开这个调用点，dcc 就看不到 callee 恒返 0 的
+            // 事实，`return 0;` 之后那段 `hwrng_register()` 照发 ⇒ 链接期未定义引用
+            // （该符号只在 CONFIG_HW_RANDOM=m 的模块里）。gcc 在 -O2 展开后把死尾段删净。
+            if let Expr::Unary {
+                op: UnOp::Not,
+                e,
+                ..
+            } = cond
+            {
+                if let Some((n, a)) = call_of(e) {
+                    let empty_then = Stmt::Block {
+                        b: Block {
+                            items: vec![],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    };
+                    let swapped_then = else_
+                        .as_ref()
+                        .map(|x| (**x).clone())
+                        .unwrap_or(empty_then);
+                    return Some((
+                        n,
+                        a,
+                        Dest::Cond {
+                            then_: swapped_then,
+                            else_: Some((**then_).clone()),
+                        },
+                    ));
+                }
+            }
             let (n, a) = call_of(cond)?;
             Some((
                 n,
@@ -12724,7 +14685,7 @@ fn try_static_inline_general(
         trace_inline_decision(&callee_name, "REJECT", "static-inline: DCC_INLINE_WALK 闸门关着");
         return false;
     }
-    if !f.is_static
+    if !(f.is_static || is_inline_only_def(f))
         || f.is_noinline
         || f.is_variadic
         || f.returns_twice
@@ -14204,6 +16165,20 @@ fn inline_expr(
             let args_have_forced = args
                 .iter()
                 .any(|a| expr_has_forced_inline_call(a, funcs, caller_flatten));
+            // 下探前的副作用快照。重试的条件不是「实参里有没有 forced 调用」，而是
+            // 「实参里有副作用」：`inline_forced_call_as_stmt_expr` 借道语句级通用臂，
+            // 形参临时量只对实参求值一次且固定从左到右（见 `try_static_inline_general`
+            // 的 `allow_effectful_args` 注释），与直接调用的求值次数逐字相同，所以实参
+            // 里原本就有的普通调用（如 `se_runnable(se)`）不应再否决展开。内核
+            // `if (___update_load_sum(now, &se->avg, !!se->on_rq, se_runnable(se), …))`
+            // 正是这一形状：`se_runnable` 是普通 static inline（体含 if，表达式位置
+            // 不展开），于是外层 `__always_inline` 被“实参有副作用”永久否决，每处
+            // 留一份外带副本 + 真调用（实测调度链多一层帧，16K 内核栈在
+            // kernel_init 期撞底）。非强制 callee 仍由 `inline_forced_call_as_stmt_expr`
+            // 内部的 `forced` 闸门拦着，本重试不会把普通 static 迁进表达式位置。
+            let args_dirty_before = args
+                .iter()
+                .any(crate::semantics::expr_has_side_effects);
             let callee_boxed = Box::new(inline_expr(
                 *callee,
                 funcs,
@@ -14232,7 +16207,10 @@ fn inline_expr(
             // 正是否决这条的判据（它防的是「实参里嵌着一个要递归多一层同步的可内联调用」）。
             // 那一层递归已经在下面走完了，剩下的就是一棵已展开的树，外层可以安心搬进
             // 形参临时量。展开顺序因此是由内向外，与 GCC 对 `__always_inline` 的做法一致。
-            if args_have_forced {
+            let args_dirty_after = args
+                .iter()
+                .any(crate::semantics::expr_has_side_effects);
+            if args_have_forced || args_dirty_before || args_dirty_after {
                 if let Some(expanded) = try_inline_call_at_expr_pos(
                     &callee_boxed, &args, funcs, level, caller_flatten, caller_is_hot,
                     fenv_access, depth, &ty, &span, true,
@@ -15253,10 +17231,17 @@ mod tests {
         };
         let (mut module, _) = ir::lower(prog).expect("lower");
         optimize(&mut module, 1);
-        let main_body = match &module.source().decls[1] {
-            Decl::Func(f) => f.body.as_ref().unwrap(),
-            _ => panic!("expected main"),
-        };
+        // 内联后 `sq`（static && always_inline）已无引用，DCE 会把它整个删掉，
+        // 因此 `main` 不再固定在下标 1。按名字查找，不假设声明顺序。
+        let main_body = module
+            .source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Func(f) if f.name.name == "main" => f.body.as_ref(),
+                _ => None,
+            })
+            .expect("main not found after inlining");
         match &main_body.items[0] {
             BlockItem::Stmt(Stmt::Return {
                 val: Some(Expr::Int { v: 25, .. }),

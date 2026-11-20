@@ -1333,27 +1333,40 @@ pub fn build_elf_rel_x86_64(
     // [7..7+N] extra sections
     // [7+N..7+N+G] SHT_GROUP sections (one per COMDAT group)
     // [7+N+G..7+N+G+M] extra rela sections
-    // [7+N+G+M] .rela.text
-    // [8+N+G+M] .rela.data
+    // [7+N+G+M] .rela.text            (仅当 text 有重定位时存在)
+    // [8+N+G+M] .rela.data            (仅当 data 有重定位时存在)
     // [9+N+G+M] .symtab
     // [10+N+G+M] .strtab
     // [11+N+G+M] .shstrtab
     // [12+N+G+M] .note.GNU-stack  (末位，见下)
+    //
+    // `.rela.text` 必须与 GAS 一致：**没有重定位就不发这个节**。空节本身会被链接器
+    // 当作"已被消费的重定位节"跳过，看似无害；但它的 `sh_link` 指向 `.symtab`，而一个
+    // 没有任何符号的 TU 只有那个空符号，`objcopy`/`strip` 这类工具会把这种"空符号表"
+    // 整个删掉 —— 于是留下一条 `sh_link = 0` 的悬空 SHT_RELA 节头。GNU ld 不把它认作
+    // 重定位节，转而把它当成普通输入节收进内核脚本的 `.rela.dyn : { *(.rela.*) }`，
+    // 并在 `--emit-relocs` 收尾时把该输出节升级成 SHF_ALLOC —— 最终 vmlinux 的
+    // `.rela.dyn` 变成"地址 0 的分配节"，链接报
+    // `section '.rela.dyn' can't be allocated in segment 1`。
+    // 实测 7.1 内核：17 个空 TU（mm/highmem.o、ipc/syscall.o …）各带一条这样的节。
     let n_extra = extra_sections.len() as u16;
     let n_comdat = comdat_groups.len() as u16;
     let n_extra_rela = extra_rela_sections.len() as u16;
+    let has_rela_text = !relocations.is_empty();
+    let rela_text_adj = if has_rela_text { 1 } else { 0 };
     let has_rela_data = !data_relocations.is_empty();
     let rela_data_adj = if has_rela_data { 1 } else { 0 };
     let _sh_rela: u16 = 7 + n_extra + n_comdat + n_extra_rela;
     let _sh_rela_data: u16 = 8 + n_extra + n_comdat + n_extra_rela;
-    let sh_symtab: u16 = 8 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
-    let sh_strtab: u16 = 9 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
-    let sh_shstrtab: u16 = 10 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
+    let sh_symtab: u16 =
+        7 + n_extra + n_comdat + n_extra_rela + rela_text_adj + rela_data_adj;
+    let sh_strtab: u16 = sh_symtab + 1;
+    let sh_shstrtab: u16 = sh_symtab + 2;
     // `.note.GNU-stack` 只能**追加**在固定表末尾：`.text`=1 … `.tbss`=6、自定义节从 7 起，
     // `codegen/x86_64/elf/resolve.rs` 里成片的 `7 + sec_idx` 依赖这个坐标，插在中间会把
     // 后面所有节号整体后移（与 `.tdata` 空节那次的处置同理）。
-    let _sh_note_stack: u16 = 11 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
-    let shnum: u16 = 12 + n_extra + n_comdat + n_extra_rela + rela_data_adj;
+    let _sh_note_stack: u16 = sh_symtab + 3;
+    let shnum: u16 = sh_symtab + 4;
 
     // 构建 .shstrtab (节名字符串表)
     let shstrtab = build_shstrtab_with_tls(extra_sections, extra_rela_sections, comdat_groups);
@@ -1573,8 +1586,10 @@ pub fn build_elf_rel_x86_64(
     }
 
     // ===== .rela.text =====
-    pad_to(&mut out, rela_off as usize);
-    out.extend_from_slice(&rela_data);
+    if has_rela_text {
+        pad_to(&mut out, rela_off as usize);
+        out.extend_from_slice(&rela_data);
+    }
 
     // ===== .rela.data =====
     if has_rela_data {
@@ -1837,20 +1852,23 @@ pub fn build_elf_rel_x86_64(
     let strtab_name_off = symtab_name_off + ".symtab".len() as u32 + 1;
     let shstrtab_name_off_val = strtab_name_off + ".strtab".len() as u32 + 1;
     let note_stack_name_off = shstrtab_name_off_val + ".shstrtab".len() as u32 + 1;
-    write_section_header(
-        &mut out,
-        rela_text_name_off,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        rela_off,
-        rela_data.len() as u64,
-        sh_symtab as u32,
-        1,
-        8,
-        24,
-        false,
-    );
+    // [.rela.text] —— 仅当 text 有重定位；理由见函数开头的节索引注释
+    if has_rela_text {
+        write_section_header(
+            &mut out,
+            rela_text_name_off,
+            SHT_RELA,
+            SHF_INFO_LINK,
+            0,
+            rela_off,
+            rela_data.len() as u64,
+            sh_symtab as u32,
+            1,
+            8,
+            24,
+            false,
+        );
+    }
 
     // [.rela.data]
     if has_rela_data {

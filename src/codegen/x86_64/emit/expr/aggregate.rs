@@ -205,8 +205,26 @@ impl Codegen {
     /// store 承载 (尺寸装不进一个寄存器, 或者尺寸是运行时值)。这也是
     /// `va_arg` 缓冲区交付 (`va_arg_result_in_memory`) 与内存返回
     /// (`needs_memory_return`) 共用的同一条「装不进寄存器」轴。
+    ///
+    /// 「装得进」的判据是标量 store 的**编码宽度集** {1,2,4,8}, 不是 `<= 8`:
+    /// packed 位域结构体可以只有 3 字节 (`struct __attribute__((packed))
+    /// { int b : 24; }`), 标量路径没有 3 字节宽度, 会退到 8 字节 store ——
+    /// 多写的 5 字节把紧随其后的全局/栈槽清零, 实测 `f = c[46] = h;` 的
+    /// 外层循环计数器被反复清 0 而挂死 (pr89111)。
     pub(crate) fn value_is_whole_copy(ty: &Type) -> bool {
-        Self::is_aggregate_shape(ty) && (ty.size() > 8 || ty.has_vla())
+        if !Self::is_aggregate_shape(ty) {
+            return false;
+        }
+        let sz = ty.size();
+        // 空聚合（GNU 空结构体，size 0）没有字节：标量 store 与整块拷贝都无事
+        // 可做。若按「尺寸不在 {1,2,4,8}」把它判成整块拷贝，`struct b d = f();`
+        // 会去要 f() 的物化缓冲地址（f 是函数指针参数时走不到调用快路径，
+        // 落到 `gen_lvalue_addr(Call)` 的 `complex_result_off`）—— 920928-5.c
+        // 在没有复数物化带的函数里直接 panic。
+        if sz == 0 && !ty.has_vla() {
+            return false;
+        }
+        ty.has_vla() || sz > 8 || !matches!(sz, 1 | 2 | 4 | 8)
     }
 
     /// **D136 单一真源 (存储宽度轴)**: 该聚合类型被整体赋值时, 存储是否**必须逐字节
@@ -345,6 +363,31 @@ impl Codegen {
         !matches!(lv, Expr::Ident { .. }) && Self::assign_needs_whole_copy(ty, rhs)
     }
 
+    /// 整数内型 `_Complex`（`_Complex short/int/long` 等，非浮点内型）的 **rvalue**：
+    /// `gen_expr` 交付的是帧底复数带的**地址**（值在 `[rax]`），而不是值对。
+    ///
+    /// 这是 complex 值模型与聚合值模型的交叉点：浮点内型复数走 xmm0/xmm1 值通道，
+    /// 整数内型复数没有 SSE 通道，而两个 GP 分量又无法用一条标量 store 承载，
+    /// 统一落到 `complex_result_off()` 的帧带（见本文件整数内型 Complex 分支与
+    /// `finish_complex_assign_value`）。消费侧（传参 / 聚合赋值源 / 返回）必须
+    /// 按「内存交付」读值；当成 rax=值对使用会拿到带地址本身
+    /// （compat/struct-by-value-12 的 `check(g, (_Complex short)1)` 即此）。
+    ///
+    /// lvalue 形态（Ident/Member/Index/Deref）不在此列：调用点的 lvalue 分支
+    /// 直接按变量槽取地址，不经过复数带。
+    pub(crate) fn is_int_complex_rvalue(e: &Expr) -> bool {
+        let e = Self::skip_noop_casts(e);
+        matches!(e.ty(), Type::Complex(ref c)
+            if !matches!(c.base, Type::Float | Type::Double | Type::LongDouble | Type::Float128))
+            && !matches!(
+                e,
+                Expr::Ident { .. }
+                    | Expr::Member { .. }
+                    | Expr::Index { .. }
+                    | Expr::Deref { .. }
+            )
+    }
+
     /// 这条聚合赋值是否必须走「整块拷贝」通道（而不是把 rax 低 8 字节标量 store 进目标）。
     ///
     /// 两条轴只要有一条成立就必须整块搬:
@@ -433,8 +476,20 @@ impl Codegen {
     /// 这条判据有两个读者, 必须是同一个答案: `gen_expr_cond` 用它**选发射路径**,
     /// [`Self::rvalue_is_buffer_addr`] 用它**报告交付形态**。两边一旦分叉,
     /// 消费端与发射端对同一个 rax 的解释就不同 (地址 vs 数据)。
+    ///
+    /// 判据**只看形态, 不看尺寸**。旧写法带 `value_is_whole_copy(ty)` (尺寸轴),
+    /// 于是 ≤16 B 的聚合三元掉进标量路径, 两支各自 `gen_expr(then_/else_, dst)`;
+    /// 而两支的交付位置由**各自表达形态**决定, 不由尺寸决定 ——
+    /// `StmtExpr` (`__always_inline` 展开) 与 `CompoundLit` 都恒交付缓冲地址。
+    /// 实测现场 (7.1 `vm_brk_flags`):
+    ///   `const vma_flags_t v = is_exec ? mk_vma_flags(VMA_EXEC_BIT) : EMPTY_VMA_FLAGS;`
+    /// `vma_flags_t` 是 8 B 结构体 (bitmap word), dcc 把临时量的**栈地址**
+    /// 写进 `v` 再按值传给 `do_brk_flags`, 于是匿名 BSS VMA 的 `vm_flags`
+    /// 成了 `0xffffc900…`（一个内核栈指针）: bit 3 (7.1 的 `VM_SHARED`)
+    /// 被偶地址置位, `do_anonymous_page` 对 `VM_SHARED` 的检查直接返回
+    /// `VM_FAULT_SIGBUS` —— 用户态写 `__environ` 即被 SIGBUS 打死。
     pub(crate) fn cond_materializes_aggregate(ty: &Type) -> bool {
-        matches!(ty, Type::Struct(..) | Type::Union(..)) && Self::value_is_whole_copy(ty)
+        matches!(ty, Type::Struct(..) | Type::Union(..))
     }
 
     /// 形态分类视图: 剥掉**同类型** (no-op) 的 `Cast` 包装。
@@ -759,6 +814,36 @@ impl Codegen {
         }
         // 1. 获取源地址到 rsi (复数分量转换判据见函数开头的
         // `complex_needs_component_convert`, 与上方 Call 快路径同源)
+        let trace_agg = std::env::var_os("DCC_TRACE_AGG").is_some();
+        if trace_agg {
+            let dst_desc = match dst {
+                AggDst::Local { off, .. } => format!("Local({off})"),
+                AggDst::Global(n) => format!("Global({n})"),
+                AggDst::Indirect { addr_slot } => format!("Indirect({addr_slot})"),
+            };
+            let r_name = match r {
+                Expr::Ident { name, .. } => format!(" name={}", name.name),
+                Expr::Member { field, .. } => format!(" field={}", field.name),
+                _ => String::new(),
+            };
+            eprintln!(
+                "[agg] dst={} dst_ty={:?} sz={} r_disc={:?} r_ty={:?}{} ident={} deref={} index={} member={} assign={} stmt={} cond={} call={}",
+                dst_desc,
+                dst_ty,
+                sz,
+                std::mem::discriminant(r),
+                r.ty(),
+                r_name,
+                matches!(r, Expr::Ident { .. }),
+                matches!(r, Expr::Deref { .. }),
+                matches!(r, Expr::Index { .. }),
+                matches!(r, Expr::Member { .. }),
+                matches!(r, Expr::Assign { .. }),
+                matches!(r, Expr::StmtExpr { .. }),
+                matches!(r, Expr::Cond { .. }),
+                matches!(r, Expr::Call { .. }),
+            );
+        }
         let got_src = if call_sret_handled {
             true
         } else if complex_needs_component_convert {
@@ -766,7 +851,12 @@ impl Codegen {
         } else {
             match r {
                 Expr::Ident { name: src_name, .. } => {
-                    if self.is_global_var(&src_name.name) {
+                    // 局部优先：参数/局部变量可以遮蔽同名全局变量。
+                    // 裸 `is_global_var` 只看全局表，`struct S num` 参数同名
+                    // 全局 `S num` 时把 `orig = num` 绑到全局符号
+                    // (ipa/20040703-wpa.c -O2 错值)。判据与 lvalue 路径
+                    // 统一走 `is_global_not_local`。
+                    if self.is_global_not_local(&src_name.name) {
                         self.emit_global_addr(6, &src_name.name); // rsi = 全局变量地址
                     } else if let Some(&off) = self.vla_offsets.get(&src_name.name) {
                         // VM struct/VLA 变量: 源地址 = 数据区基址槽
@@ -788,26 +878,32 @@ impl Codegen {
                 // 把 rax:rdx 当前 16 字节内容物化, 对聚合 rvalue (地址
                 // 约定) 会拷成地址字节 (20070919-1)
                 Expr::Index { .. } | Expr::Member { .. } => self.gen_lvalue_addr(r, 6),
-                // 链式聚合赋值 / 语句表达式块值: 交付形态只问单一真源 (D136)。
-                // >8 聚合的 `gen_expr` 交目标地址 (20070919-1: a = ({... p[3] = b;})),
-                // ≤8 那么交**数据** (`emit_agg_assign_value` 与标量臂同轴) ——
-                // 历史上本臂无条件 `mov rsi, rax`, 把数据当地址解引用 (实测
-                // `chain = (a3[0] = s3);` 的 rep movsb 从 0x6766650d050b 取源,
-                // SIGSEGV)。
-                Expr::Assign { .. } | Expr::StmtExpr { .. } => {
-                    self.gen_expr(r, 0);
-                    if Self::agg_src_is_buffer_addr(r) {
-                        self.mov(6, 0); // rsi = rax (聚合源地址)
-                    } else {
-                        self.agg_spill_reg_src(sz, 6);
-                    }
+                // 链式聚合赋值 / 语句表达式块值: gen_expr 约定返回聚合
+                // 目标地址, 直接作源 (20070919-1: a = ({ ...; p[3] = b; }))
+                //
+                // 向量目标不走本臂: 向量的值交付约定是「值物化在向量临时槽 0」,
+                // 不是 `rax = 缓冲地址`。`gen_expr` 对向量求值后 rax 只是逐元素
+                // 装载残留的**最后一个元素值** (gen_vector_load_into_slot 的
+                // Ident 分支末尾不设 rax), 把残值当源地址会拿它当指针 rep movsq
+                // —— torture pr94482: 内联后的 `v = ({ ...; z.j; })` 即此形状,
+                // rsi 取到末元素 1729 当地址, SIGSEGV。落到下方 `!got_src` 的
+                // Vector 分支, 由那里统一按「gen_expr + 槽 0」取源。
+                Expr::Assign { .. } | Expr::StmtExpr { .. }
+                    if !matches!(dst_ty, Type::Vector(_, _)) =>
+                {
+                    self.gen_expr(r, Self::EVAL_BASE);
+                    self.mov(6, 0); // rsi = rax (聚合源地址)
                     true
                 },
                 // 聚合三元 `c ? s1 : s2`: `gen_expr_cond` 已按同一条内存交付约定
                 // 把选中支整块物化进帧内临时槽, rax = 槽地址, 直接当源拷贝。
                 // 落到下面通用物化分支只会拷到 rax:rdx 的前 16 字节 (其中
                 // rdx 从未装载), sqlite3 的 `tok = (a.n==0 ? a : b);` 即此。
-                Expr::Cond { .. } if Self::rvalue_is_buffer_addr(r) => {
+                // 向量目标同上一臂, 一律交给 `!got_src` 的 Vector 分支。
+                Expr::Cond { .. }
+                    if !matches!(dst_ty, Type::Vector(_, _))
+                        && Self::rvalue_is_buffer_addr(r) =>
+                {
                     self.gen_expr(r, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (临时槽地址)
                     true
@@ -815,6 +911,9 @@ impl Codegen {
                 _ => false,
             }
         };
+        if trace_agg {
+            eprintln!("[agg] got_src={}", got_src);
+        }
         if !got_src {
             if matches!(dst_ty, Type::Vector(_, _)) {
                 self.gen_expr(r, Self::EVAL_BASE);
@@ -1700,12 +1799,16 @@ impl Codegen {
                 // C99: 未显式初始化的字段应零填充
                 let reverse_sso = *reverse_sso;
                 let struct_size = ty.size();
-                if struct_size > 0 && struct_size <= 128 {
-                    // 零填充整个结构 (小结构逐字节, 大结构用 rep stosb)
-                    for i in 0..struct_size {
-                        self.mov_imm(0, 0i128);
-                        self.emit_store(0, base + i as i64, 1);
-                    }
+                // C11 6.7.9p19/p21: 初始化器未列出的成员（含填充字节）必须置零。
+                // 旧写法只在 `struct_size <= 128` 时逐字节清零, >128B 的结构一个
+                // 字节都不清 —— 内核 `struct vma_merge_struct`（0x90B）的
+                // `VMG_MMAP_STATE` 指定初始化器因此把栈残值留在 `.target` 里,
+                // `vma_expand()` 把 1 当 `vm_area_struct *` 解引用（#PF at 0x29）。
+                // 清零与尺寸无关; 用 8/4/2/1 的 store 序列一次覆盖, `zero_mem`
+                // 只写 rax, 不动 rcx/rdi 这些求值期活跃的寄存器。
+                if struct_size > 0 {
+                    self.mov_imm(0, 0i128);
+                    self.zero_mem(base, struct_size);
                 }
                 let mut field_idx = 0;
                 // 跟踪已清零的位域容器偏移, 避免重复清零
@@ -1861,16 +1964,20 @@ impl Codegen {
                     }
                     if let Some(bw) = bit_w {
                         // ── 位域字段初始化: 读-改-写 ──
-                        // 计算容器大小: 扫描同 offset 的所有位域,
+                        // 计算容器大小: 扫描同 offset 的**全部**位域,
                         // 取 ceil(total_bits/8) 与 max_ty_size 的较大值,
                         // 再对齐到 {1,2,4,8} (下游 load/store switch
                         // 只处理这四种大小).
+                        //
+                        // 不能只看本字段/后续字段：SSO 大端的位偏移已在布局阶段
+                        // 镜像，单元里靠后的字段镜像后反而落在低位（16 位单元里
+                        // 的 `char c1:1` 在 bit3），按它自己推会把容器缩成 1 字节、
+                        // 读写落在单元前半段（gcc.c-torture 20230630-2/4.c）。
+                        // 小端单元内 end 单调递增，全量扫描与旧结果一致。
                         let container_size = {
                             let mut max_ty_size = sz;
                             let mut bits_end = bit_o + bw;
-                            let mut fi = field_idx + 1;
-                            while fi < fields.len() {
-                                let nf = &fields[fi];
+                            for nf in fields.iter() {
                                 if nf.bit_width.is_some() && nf.offset == off {
                                     let ts = nf.ty.size();
                                     if ts > max_ty_size {
@@ -1880,9 +1987,6 @@ impl Codegen {
                                     if end > bits_end {
                                         bits_end = end;
                                     }
-                                    fi += 1;
-                                } else {
-                                    break;
                                 }
                             }
                             let bytes_for_container = bits_end.div_ceil(8);
@@ -2021,6 +2125,11 @@ impl Codegen {
                             },
                             _ => {},
                         }
+                        // SSO 大端：内存中的容器按大端存放，先翻成解码值再参与
+                        // 位域 RMW（位序已由 parser 在布局阶段镜像）。
+                        if reverse_sso {
+                            self.emit_sso_byteswap(0, container_size);
+                        }
                         // 保存容器值 → 容器槽
                         self.emit_insn(&Insn::mov_rm_mem(
                             false,
@@ -2059,13 +2168,9 @@ impl Codegen {
                             }
                         }
                         // 左移到位置: shl rax, bit_o
-                        // 对于 reverse_sso: 反转位域在容器内的位置
-                        let effective_bit_o = if reverse_sso {
-                            let container_bits = (container_size * 8) as u32;
-                            container_bits - bit_o - bw
-                        } else {
-                            bit_o
-                        };
+                        // SSO 大端的位序镜像已在 布局阶段（parser）完成，
+                        // 这里直接用镜像后的 `bit_o`，不能再次反转。
+                        let effective_bit_o = bit_o;
                         if effective_bit_o > 0 {
                             // shl rax, imm8: 48 C1 E0 ib (accumulator /4).
                             self.emit_insn(&Insn::shift_reg_imm8_c1_b64(
@@ -2140,31 +2245,21 @@ impl Codegen {
                             13,
                             addr_off,
                         )); // mov rdx, [r13+addr_off]
-                            // 存储容器 (如果是最后一个位域且 reverse_sso, 需要先字节序反转)
-                            // 检查是否还有后续位域在同一容器
-                        let has_more_bitfields_in_container = {
-                            let mut fi = field_idx;
-                            let mut found_more = false;
-                            while fi < fields.len() {
-                                let f = &fields[fi];
-                                if f.bit_width.is_some() && f.offset == off {
-                                    // 这是同一容器的位域
-                                    if fi >= field_idx {
-                                        found_more = true;
-                                        break;
-                                    }
-                                } else if f.offset != off {
-                                    break;
-                                }
-                                fi += 1;
-                            }
-                            found_more
-                        };
-                        if reverse_sso && !has_more_bitfields_in_container {
-                            // 最后一个位域: 字节序反转整个容器
-                            // 注意: reverse_sso 改变位域在容器中的打包方向,
-                            // 不仅仅是字节序反转。完整实现需要修改位域布局逻辑。
-                            // 当前实现: 反转容器中的字节序 (近似处理)
+                        // 存储容器
+                        // SSO 大端：写回前统一把解码值翻成内存字节序。旧写法按
+                        // “是否本容器最后一个位域”判断，多字段同容器时前面的
+                        // 赋值只进容器槽不落内存，后续位域从内存重载时丢掉它。
+                        // 每次 RMW 都从内存重载，反复翻转是自洽的。
+                        if reverse_sso {
+                            // 从容器槽重载解码值，翻转成内存字节序后再存
+                            self.emit_insn(&Insn::mov_rm_mem(
+                                true,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                                1,
+                                13,
+                                val_off,
+                            )); // mov rcx, [r13+val_off]
+                            self.emit_sso_byteswap(1, container_size);
                             match container_size {
                                 2 => {
                                     self.emit_insn(&Insn::mov_rm_mem(
@@ -2248,7 +2343,7 @@ impl Codegen {
                                     )); // mov [rdx], rcx
                                 },
                                 _ => {
-                                    // 其他大小: 不反转 (1字节无需反转)
+                                    // 1 字节容器无需字节序翻转，直接存
                                     match container_size {
                                         4 => {
                                             self.emit_insn(&Insn::new(
@@ -2557,7 +2652,19 @@ impl Codegen {
         {
             return false;
         }
-        let slot_off = self.vector_temp_base(2, src_ty.size().max(to.size()));
+        // 重铸中转槽: 向量参与时走向量临时带; 纯 complex 参与时走帧底复数
+        // 物化带 (CX_FRAME_BAND)。complex 类型不进 `LateNeed::max_vec_bytes`,
+        // 拿向量带当复合体 scratch 会触发 `vec_temp` 的 fail-closed 断言 ——
+        // 实测 `(_Complex int)some_complex` 在无向量函数里编译期 panic。
+        let involves_vector = matches!(src_ty, Type::Vector(_, _))
+            || matches!(to, Type::Vector(_, _));
+        let slot_off = if involves_vector {
+            self.vector_temp_base(2, src_ty.size().max(to.size()))
+        } else {
+            // 帧底复数带起点: 复杂 rvalue 单次物化 32B < 48B 带宽, 一次
+            // 位重铸只用一个槽, 不与 binop 工作区重叠。
+            self.complex_result_off()
+        };
         self.materialize_bits_to_slot(from, slot_off);
         self.load_bits_from_slot(to, slot_off, dst);
         // 向量 bitcast 后, 结果在 slot 0 (temp slot), 需返回地址给 rax —
@@ -2606,10 +2713,23 @@ impl Codegen {
                 // 改用 r10, 否则 add dst,scratch 变自加 (r11+=r11)
                 let tmp: u8 = if dst == 11 { 10 } else { 11 };
                 let mut acc_open = false;
+                // 声明序上前一字段: 位域共享存储单元的判据 (见 shares_unit)。
+                // 同单元的连续位域 (如 `int a:3, b:17, c:12`) 只占一个容器,
+                // 按字段逐个 +sizeof(int) 会把 4 字节的单元算成 12 字节
+                // (loop-interchange-15: sizeof(struct S) 得 20 而 gcc 得 12,
+                // n=1 时得 16 而 gcc 得 8)。
+                let mut prev: Option<&crate::ast::Field> = None;
                 for f in fields.iter() {
                     let fa = f.field_align.unwrap_or(f.ty.align()).max(1);
+                    // 位域与前一字段同存储单元 (静态布局已把同单元位域归到
+                    // 同一个 `offset`/容器): 本字段不再推进动态偏移。
+                    let shares_unit = f.bit_width.is_some()
+                        && prev.is_some_and(|p: &crate::ast::Field| {
+                            p.bit_width.is_some() && p.offset == f.offset
+                        });
                     if !acc_open {
                         if !f.ty.has_vla() {
+                            prev = Some(f);
                             continue; // 静态前缀: f.offset 编译期正确
                         }
                         // 首个 VLA 字段: dst = f.offset + sizeof(f)
@@ -2623,7 +2743,7 @@ impl Codegen {
                             tmp,
                         ));
                         acc_open = true;
-                    } else {
+                    } else if !shares_unit {
                         // 动态区: dst = align_up(dst, fa) + sizeof(f)
                         if fa > 1 {
                             // add dst, (fa-1); and dst, ~(fa-1): AluRm r64, imm32
@@ -2644,6 +2764,7 @@ impl Codegen {
                             self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, f.ty.size() as i64));
                         }
                     }
+                    prev = Some(f);
                 }
                 if !acc_open {
                     // 无 VLA 字段 (不应发生, has_vla 才进来): 静态大小
@@ -2789,6 +2910,52 @@ impl Codegen {
         }
     }
     fn zero_mem(&mut self, off: i64, size: usize) {
+        use crate::codegen::shared::asm_operand::Width as W;
+        use crate::codegen::x86_64::opcode::{NoArgOp, Operand, StackOp, X86_64Opcode};
+        // 大块零填充必须批量。`struct big { int i[0x10000]; } b = {};`
+        // （pr28982b）逐 8B store 是 32768 条指令、目标文件 696KB，gcc 只有
+        // 5.2KB（398 条指令）。`rep stosq` + 尾字节 `rep stosb` 把同一块压成
+        // 两条。阈值 128B（旧实现下 16 条 store）以上才划算。
+        //
+        // `rep stos*` 吃 rax/rcx/rdi：此处可能位于表达式求值中间，三者都压栈
+        // 保护而**不**恢复成 0 以外的假设值；期间不发 rsp 相对寻址（目标一律
+        // r13 相对），push/pop 成对不影响栈上临时值。DF 由 SysV ABI 保证为 0
+        // （与既有 `rep movsb` 同口径，不另发 cld）。
+        const REP_STOS_MIN: usize = 128;
+        if size >= REP_STOS_MIN {
+            let qwords = size / 8;
+            let tail = size - qwords * 8;
+            for r in [0u8, 1, 7] {
+                self.emit_insn(&Insn::new(
+                    X86_64Opcode::Stack {
+                        op: StackOp::Push,
+                        width: W::B64,
+                        dst: Operand::Reg(r, W::B64),
+                    },
+                    &[],
+                ));
+            }
+            self.mov_imm(0, 0i128);
+            self.mov_imm(1, qwords as i128);
+            self.emit_lea_r13(7, off);
+            self.emit_insn(&Insn::noarg(NoArgOp::RepStosq));
+            if tail > 0 {
+                // rdi 已由 rep stosq 前进到块尾；al=0，按字节补齐尾数。
+                self.mov_imm(1, tail as i128);
+                self.emit_insn(&Insn::noarg(NoArgOp::RepStosb));
+            }
+            for r in [7u8, 1, 0] {
+                self.emit_insn(&Insn::new(
+                    X86_64Opcode::Stack {
+                        op: StackOp::Pop,
+                        width: W::B64,
+                        dst: Operand::Reg(r, W::B64),
+                    },
+                    &[],
+                ));
+            }
+            return;
+        }
         let mut o = off;
         let mut rem = size;
         while rem >= 8 {

@@ -165,8 +165,8 @@ fn gcc_poison_compile_and_run() {
 fn ubsan_runtime_division_by_zero() {
     let div_source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_divrem_overflow(void *data, long rhs) {\n\
-    (void)data;\n\
+void __ubsan_handle_divrem_overflow(void *data, long lhs, long rhs) {\n\
+    (void)data; (void)lhs;\n\
     exit(rhs == 0 ? 91 : 90);\n\
 }\n\
 int f(int x) { return 42 / x; }\n\
@@ -178,8 +178,8 @@ int main(void) { return f(0); }\n";
 
     let mod_source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_divrem_overflow(void *data, long rhs) {\n\
-    (void)data;\n\
+void __ubsan_handle_divrem_overflow(void *data, long lhs, long rhs) {\n\
+    (void)data; (void)lhs;\n\
     exit(rhs == 0 ? 96 : 90);\n\
 }\n\
 int f(int x) { return 42 % x; }\n\
@@ -196,8 +196,8 @@ int main(void) { return f(0); }\n";
 fn ubsan_runtime_shift_overflow() {
     let source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_shift_out_of_bounds(void *data, long rhs) {\n\
-    (void)data;\n\
+void __ubsan_handle_shift_out_of_bounds(void *data, long lhs, long rhs) {\n\
+    (void)data; (void)lhs;\n\
     exit(rhs == 32 ? 92 : 90);\n\
 }\n\
 int f(int x) { return 1 << x; }\n\
@@ -214,7 +214,8 @@ int main(void) { return f(32); }\n";
 fn ubsan_runtime_vla() {
     let source = "extern void exit(int);\n\
 __attribute__((no_sanitize(\"undefined\")))\n\
-void __ubsan_handle_vla_bound_not_positive(long bound) {\n\
+void __ubsan_handle_vla_bound_not_positive(void *data, long bound) {\n\
+    (void)data;\n\
     exit(bound < 1 ? 93 : 90);\n\
 }\n\
 int zero;\n\
@@ -283,6 +284,177 @@ int main(void) { return f(1e20f); }\n";
         run_sanitized_binary("ubsan-float", source, &["-fsanitize=undefined"]);
     assert_exit_code(&run, 95, &log);
     let _ = fs::remove_file(&exe_path);
+}
+
+/// -fsanitize=shift：只有 `rhs < 0 || rhs >= bitwidth(lhs)` 才调用 handler。
+///
+/// * 运行期移位：调用点必须在条件跳转之后，第一个实参是真实元数据对象
+///   （`&__dcc_ubsan_data_*`），不是常量 0；
+/// * 位宽内的常量 rhs（`x << 3`）：整个 handler 调用都不发射；
+/// * 元数据对象位于常规数据节（内核 `test_and_set_bit` 会写 `location.reported`，
+///   不能放 `.rodata`），绝不在 `.discard.*`。
+#[test]
+#[cfg(unix)]
+fn ubsan_shift_guard_and_metadata() {
+    let (out, obj) = run_object_test_flags(
+        "ubsan-shift-guard",
+        include_str!("../fixtures/c/ubsan_shift_guard.c"),
+        &["-O2", "-fsanitize=shift"],
+    );
+    assert!(
+        out.status.success(),
+        "dcc -fsanitize=shift failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dump = Command::new("objdump")
+        .args(["-dr"])
+        .arg(&obj)
+        .output()
+        .expect("objdump -dr");
+    assert!(dump.status.success(), "objdump -dr failed");
+    let text = String::from_utf8_lossy(&dump.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+
+    let is_cond_jump = |line: &str| {
+        line.split_whitespace().any(|t| {
+            matches!(
+                t,
+                "jb" | "jae" | "jl" | "jge" | "jne" | "je" | "jbe" | "ja" | "jle" | "jg" | "js"
+                    | "jns" | "jo" | "jno" | "jp" | "jnp"
+            )
+        })
+    };
+
+    let mut guarded_calls = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains("R_X86_64_PLT32") && line.contains("__ubsan_handle_sh") {
+            guarded_calls += 1;
+            let lo = i.saturating_sub(48);
+            assert!(
+                lines[lo..i].iter().any(|l| is_cond_jump(l)),
+                "shift handler call is not behind a conditional branch:\n{text}"
+            );
+            assert!(
+                lines[lo..i].iter().any(|l| l.contains("__dcc_ubsan_data_")),
+                "handler data argument must be a real object, not 0:\n{text}"
+            );
+        }
+    }
+    assert!(
+        guarded_calls >= 2,
+        "expected guarded shift call sites, got {guarded_calls}:\n{text}"
+    );
+
+    // `x << 3`：rhs 为位宽内常量，不应出现任何 handler 调用（clang 语义）。
+    let fstart = text
+        .find("<ubsan_shift_valid>:")
+        .expect("ubsan_shift_valid missing from disasm");
+    let frest = &text[fstart..];
+    let fend = frest[1..]
+        .find("\n\n")
+        .map(|n| n + 1)
+        .unwrap_or(frest.len());
+    assert!(
+        !frest[..fend].contains("__ubsan_handle_sh"),
+        "in-range constant shift must not emit a handler call:\n{}",
+        &frest[..fend]
+    );
+
+    // 元数据是真实静态对象：符号存在、所在节正确。
+    let syms = Command::new("objdump")
+        .arg("-t")
+        .arg(&obj)
+        .output()
+        .expect("objdump -t");
+    assert!(syms.status.success(), "objdump -t failed");
+    let sym_text = String::from_utf8_lossy(&syms.stdout).into_owned();
+    let mut data_sym: Option<(String, String)> = None;
+    for line in sym_text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() >= 6 && line.contains("__dcc_ubsan_data_") && toks[2] == "O" {
+            let sec = toks
+                .iter()
+                .find(|t| t.starts_with('.'))
+                .copied()
+                .unwrap_or("");
+            data_sym = Some((line.to_string(), sec.to_string()));
+            break;
+        }
+    }
+    let (sym_line, sec) = data_sym.expect("no __dcc_ubsan_data_* object symbol in ELF");
+    assert!(
+        matches!(
+            sec.as_str(),
+            ".data" | ".data.rel.local" | ".data.rel.ro" | ".rodata"
+        ),
+        "metadata object in unexpected section {sec}: {sym_line}"
+    );
+    assert!(
+        !sec.starts_with(".discard"),
+        "metadata must not land in .discard.*: {sym_line}"
+    );
+    assert!(
+        sym_text.lines().any(|l| l.contains("__dcc_ubsan_type_")),
+        "type descriptor object missing:\n{sym_text}"
+    );
+
+    // `.data` 字节里应能读到与 clang 一致的、不带引号的类型名。
+    let raw = fs::read(&obj).expect("read object");
+    let data = elf64_section_data(&raw, &sec)
+        .or_else(|| elf64_section_data(&raw, ".data"))
+        .expect("metadata section bytes");
+    assert!(
+        data.windows("unsigned int".len())
+            .any(|w| w == b"unsigned int"),
+        "type_name 'unsigned int' missing from metadata bytes"
+    );
+
+    let _ = fs::remove_file(&obj);
+}
+
+/// 内核 ABI 运行期对照：stub handler 照抄 `lib/ubsan.c` 的关键解引用逻辑。
+/// 合法移位不调用 handler；越界移位调用一次，且能用真实元数据解出
+/// file_name/line 与 lhs_type/rhs_type->type_name，不崩溃。
+#[test]
+#[cfg(unix)]
+fn ubsan_shift_kernel_abi_runtime() {
+    let (_, run, log, exe) = run_sanitized_binary(
+        "ubsan-shift-kernel-abi",
+        include_str!("../fixtures/c/ubsan_shift_kernel_abi.c"),
+        &["-O2", "-fsanitize=shift"],
+    );
+    assert_exit_code(&run, 0, &log);
+    let _ = fs::remove_file(&exe);
+
+    // 用 gcc 做对照：同一份源码 + 同一个内核式 handler，GCC 的元数据也能被解码。
+    if tool_exists("gcc") {
+        let dir = std::env::temp_dir();
+        let src = dir.join(format!("dcc-ubsan-shift-gcc-{}.c", temp_tag()));
+        let exe = dir.join(format!("dcc-ubsan-shift-gcc-{}", temp_tag()));
+        fs::write(&src, include_str!("../fixtures/c/ubsan_shift_kernel_abi.c"))
+            .expect("write gcc control source");
+        let cc = Command::new("gcc")
+            .args(["-O2", "-fsanitize=shift", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("run gcc control");
+        assert!(
+            cc.status.success(),
+            "gcc control compile failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let gcc_run = Command::new(&exe).output().expect("run gcc control binary");
+        let gcc_log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&gcc_run.stdout),
+            String::from_utf8_lossy(&gcc_run.stderr)
+        );
+        assert_exit_code(&gcc_run, 0, &gcc_log);
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&exe);
+    }
 }
 
 /// HWASAN/MTE: 软件 tag 路径测试.

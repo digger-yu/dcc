@@ -33,7 +33,9 @@ impl Backend for Codegen {
         apply_emit_options(self, input);
         // Perform the existing code generation (inherent Codegen::compile)
         self.compile_module(input.module);
+        crate::debug::dbg_rss("be-compile-module");
         build_aux_sections(self, input);
+        crate::debug::dbg_rss("be-aux-sections");
 
         // Map to CommonImage with explicit field mapping
         Ok(CommonImage {
@@ -172,6 +174,16 @@ fn apply_emit_options(cg: &mut Codegen, input: &CompileInput<'_>) {
     cg.bounds_check = opts.bounds_check;
     cg.trapv = opts.trapv;
     cg.kasan = opts.sanitizers.kasan;
+    // KSTACK_ERASE: 只有 `-fsanitize-coverage=stack-depth` 在场时才设阈值；
+    // `cov_stack_depth_min` 为 0（只有探针、没给阈值）时按 clang 默认的 100 字节。
+    cg.stack_depth_min = if opts.sanitizers.cov_stack_depth {
+        Some(match opts.sanitizers.cov_stack_depth_min {
+            0 => 100,
+            n => n,
+        })
+    } else {
+        None
+    };
 }
 
 /// 代码生成完成后组装所有附加节 (debug / unwind / sanitizer / offload / ifunc / LTO)
@@ -239,7 +251,11 @@ fn build_aux_sections(cg: &mut Codegen, input: &CompileInput<'_>) {
 
     if opts.sanitizers.any() {
         cg.extra_sections.push(elf::ElfSection {
-            name: ".dcc.san_info".to_string(),
+            // `.discard.*` 前缀：内核链接脚本的 `/DISCARD/` 会收走它，避免在
+            // `--orphan-handling=error`（CONFIG_LD_ORPHAN_WARN_LEVEL=error）下
+            // 变成「unplaced orphan section」而链接失败；用户态默认脚本仍会
+            // 把它作为独立输出段保留，元数据不丢。
+            name: ".discard.dcc.san_info".to_string(),
             data: crate::sanitizer::sanitizer_metadata(opts.sanitizers),
             ty: elf::SHT_PROGBITS,
             flags: 0,
@@ -501,16 +517,34 @@ fn build_debug_sections(
     });
 
     debug::dbg_mem("aux:before_cu");
-    let mut cu = build_dwarf_cu(module, &opts.source_name, &func_pcs, combined_line_entries);
+    let mut cu = build_dwarf_cu(
+        module,
+        &opts.source_name,
+        &func_pcs,
+        combined_line_entries,
+        opts.debug_line_tables_only,
+    );
     // Phase 6.2：把发射器采集的「局部 → 帧内位置」表填进 DWARF。以前这一步根本不存在
     // （`local_vars` 恒空），于是 `-g` 下变量一个 DIE 都没有，而 `src/ssa/regalloc.rs` 也
     // 因此必须禁止寄存器家。位置只有一个出处（`Codegen::debug_var_facts`），本函数只把它
     // 翻译成 DWARF 的说法：`%r13+off` → `DW_OP_fbreg(off - cfa)`，寄存器 → `DW_OP_regN`，
     // 溢出槽 → 它在帧里的实际偏移（与读/写路同一个 `spill_off`，不另算一份）。
-    fill_dwarf_local_vars(&mut cu, &cg.debug_var_facts, target);
+    //
+    // `-gmlt` 下整段跳过：行号表模式下 `build_dwarf_full` 一个局部/类型 DIE 都不发
+    // （见 `src/debug.rs` 里 `line_only` 那组分支），这里填进去的表**永远读不到**，
+    // 但填的过程要付 `ast_type_to_dwarf` 的展开代价 —— 那是值语义递归：`struct T`
+    // 内联全部成员，`T *` 还要把指涉的 `T` 整棵再展开一遍，嵌套深一层就乘一次扇出。
+    // 实测 `kernel/trace/trace_sched_wakeup.c`（`-gmlt`，KASAN globals + gcov 下
+    // 内联出上万个临时量）：RSS 在 cu:types 之后 2183MB → OOM 被杀（dmesg 见
+    // anon-rss 14GB），`be-aux-sections` 打点永不返回。这与类型 DIE / BTF 两处
+    // 已按 `line_tables_only` 关掉的爆炸同源，这里漏了同一道门。
+    if !opts.debug_line_tables_only {
+        fill_dwarf_local_vars(&mut cu, &cg.debug_var_facts, target);
+    }
     debug::dbg_mem("aux:after_cu+locals");
     let debug_opts = debug::DebugOptions {
         level: opts.debug_level,
+        line_tables_only: opts.debug_line_tables_only,
         dwarf_version: opts.dwarf_version,
         source_name: opts.source_name.clone(),
         ..Default::default()
