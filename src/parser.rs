@@ -3547,7 +3547,7 @@ impl<'a> Parser<'a> {
                 "__builtin_va_end" | "__builtin_clear_padding" |
                 "__builtin___clear_cache" | "__builtin_abort" |
                 "__builtin_exit" | "__builtin_unwind_init" | "__builtin_longjmp" |
-                "__builtin_va_start" => return Type::Void,
+                "__builtin_va_start" | "__builtin_c23_va_start" => return Type::Void,
                 // 返回 long 的 builtin
                 "__builtin_expect" => return Type::Long,
                 // 返回 unsigned 的 builtin
@@ -12324,13 +12324,23 @@ self.fold_array_dim(e)
     fn d895_check_decl(&mut self, d: &Decl, d896_asked: bool) {
         match d {
             Decl::Var(v) => {
+                // 🔴 `D895`：种类按**类型**分，不按语法外形分。`extern typeof(f) f;`
+                // （内核 `EXPORT_SYMBOL_GPL(f)` 的展开形态）与 `typedef` 出来的函数声明
+                // 都落成 `VarDecl`，携带的却是函数类型；按对象登记就会与先前那枚真正的
+                // 函数定义撞 `E1166 redeclared as different kind of symbol`。
+                let is_func_ty = matches!(v.ty, Type::Func(..));
+                let kind = if is_func_ty {
+                    D895Kind::Func
+                } else {
+                    D895Kind::Object
+                };
                 // 🔴 `D905`：主账里那串拼法要留下「写下的是 `[0]`」这一枚事实 —— 下一枚声明问
                 // 「先前那一枚完整吗」时只能从这里读（🟢 `D861` 的名册已被本枚覆盖）。
                 let spelling = self.d905_zero_bound_spelling(&v.ty, &v.name.name);
                 let ty = v.ty.clone();
                 self.d895_ask_cross_kind(
                     &v.name.name,
-                    D895Kind::Object,
+                    kind,
                     spelling,
                     v.init.is_some(),
                     &v.name.span,
@@ -22826,6 +22836,7 @@ self.fold_array_dim(e)
                                     | "__builtin_abort"
                                     | "__builtin_exit"
                                     | "__builtin_va_start"
+                                    | "__builtin_c23_va_start"
                                     | "__builtin_va_copy"
                                     | "__builtin_expect"
                                     | "__builtin_bswap16"
