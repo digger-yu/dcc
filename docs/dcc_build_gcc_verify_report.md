@@ -1,230 +1,573 @@
-# dcc 编译 gcc-15.3.0 验证报告
+# DCC — GCC 15.3.0 driver (`xgcc`, x86-64): build & verification results
 
-> 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
-> 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-21 · HEAD `7f379367` · 工作树干净。
+**Status (2026-11-21).** The 54 translation units that make up the `xgcc` driver are
+compiled **only by dcc**, linked by `ld`, and the resulting binary reports
+`xgcc (GCC) 15.3.0` with exit code 0. The driver also compiles and runs real C
+programs end to end (`hello.c`, `calc.c` at `-O2 -Wall`; program output is
+identical to the host gcc build of the same sources); `cc1`/`cc1plus` are not
+built by dcc yet, so
+stage D points `-B` at the host build tree for the C front end, assembler and
+collector — every byte of the **driver under test** is dcc output (§2).
 
-## 验证
+The rounds recorded here closed the gap between a driver that links and one that
+is usable (§5.10–§5.12): a dropped `vec<T>::iterate` overload (invisible from
+`--version` until the driver actually called it), a `switch`-in-`for` miscompile
+that made the driver loop forever on any input file, and a class
+copy-initialization lowered as a byte copy that double-freed `std::string`.
+§5.1–§5.9 are the earlier rounds that brought the 54 driver TUs to 54/54.
+Two remaining gaps are documented in §7: `cc1` is not dcc-built, and
+`diagnostic_context` currently has three different layouts across the 54 TUs
+(0x138 / 0x178 / 0x238 for `m_output_sinks`), which crashes `xgcc -v` and the
+missing-`cc1` error path.
+
+## 1. Sources and environment
+
+| Item | Value |
+|---|---|
+| dcc | this repository at `bf1b0ce2`; `cargo build --release -j8` → `target/release/dcc` (`dcc 0.1.0`) |
+| GCC | 15.3.0 source tree `/root/gcc-15.3.0` (`gcc/BASE-VER` = 15.3.0); configured host tree `/root/gcc-15.3.0/build` |
+| Build dir | `/root/gcc-15.3.0/build-dcc-only` (54 driver objects + `genversion.o` + `version_probe.o` + `dccpp_runtime.o`) |
+| Compiler flags | `-std=gnu++14 -Ulikely -Uunlikely -DIN_GCC -fno-exceptions -fno-rtti -DHAVE_CONFIG_H`, plus the `-I` set taken from `gcc/Makefile` (script §3) |
+| Linker | GNU ld 2.46 (`binutils`), invoked directly; no gcc driver in the link step |
+| Host libs | host `libstdc++`, `libgmp`, `libm`, `libgcc_s`, and `build/libiberty/libiberty.a` |
+| Host gcc | `/usr/local/bin/gcc` 15.3.0 — used **only** as the comparison baseline in stage D, never to compile a driver TU |
+| Host | Linux x86-64, 8 cores; driver build run at `JOBS=6` |
+
+## 2. What "dcc-only" means here
+
+* The 54 TUs are exactly the ones `gcc/Makefile.in` puts on the `xgcc` link line:
+
+  * `GCC_OBJS` — `gcc.cc gcc-main.cc ggc-none.cc gcc-urlifier.cc options-urls.cc`
+  * `c/gccspec.o` — `c/gccspec.cc`
+  * `OBJS-libcommon` — `diagnostic*.cc`, `edit-context.cc`, `pretty-print.cc`,
+    `intl.cc`, `json*.cc`, `sbitmap.cc`, `vec.cc`, `input.cc`, `hash-table.cc`,
+    `memory-block.cc`, `selftest*.cc`, `sort.cc`, `text-art/*.cc`
+  * `OBJS-libcommon-target` — `prefix.cc`, `opts*.cc`, `options.cc`, `hooks.cc`,
+    `common/common-targhooks.cc`, `common/config/i386/i386-common.cc`,
+    `file-find.cc`, `spellcheck.cc`, `opt-suggestions.cc`
+  * plus `errors.cc` (driver-time symbols such as `progname`)
+
+  The full list is embedded in `scripts/build_gcc_with_dcc.sh` (lines 248–303).
+
+* **Every object is checked to be dcc output**: the build asserts that
+  `readelf -p .comment <obj>` contains no `GCC:` producer string. A direct
+  `readelf -p .comment obj/gcc.o` prints nothing at all.
+
+* **The link is `ld`, not gcc**:
+
+  ```
+  ld -o xgcc -z muldefs --warn-unresolved-symbols \
+     crt1.o crti.o <54 objects> dccpp_runtime.o -lstdc++ -lgmp -lm \
+     -L<build>/libiberty -liberty -l:libgcc_s.so.1 \
+     -dynamic-linker /lib64/ld-linux-x86-64.so.2 -L/usr/lib/x86_64-linux-gnu -lc crtn.o
+  ```
+
+  `-z muldefs` folds the duplicate constant symbols dcc still emits per TU;
+  `--warn-unresolved-symbols` (not `--unresolved-symbols=ignore-all`) keeps
+  archive extraction working for libiberty while leaving unresolved names at 0.
+
+* **What is *not* dcc-built**: `cc1`, `cc1plus`, `as`, `collect2`. Those are not
+  part of the 54 TUs. Stage D (§4.3) therefore uses the host build tree for the
+  C front end via `-B`; the driver itself — argument decoding, specs, jobserver,
+  subprocess invocation, linker driver — is entirely the dcc-built `xgcc`.
+
+## 3. Build process
 
 ```bash
+cd /root/dcc
 cargo build --release -j8
-bash scripts/gcc_blockers_gate.sh --no-gcc
-OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 
-# 用 dcc 编出的 xgcc 编译 C 程序（driver 本体是 dcc 产物；cc1 暂用宿主构建树）
-OUT=/root/gcc-15.3.0/build-dcc-only
-$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello && ./hello
-$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc && ./calc
+JOBS=6 OUT=/root/gcc-15.3.0/build-dcc-only \
+  bash scripts/build_gcc_with_dcc.sh
 ```
 
-## 状态
+The script runs three stages and writes a machine-readable trail into `$OUT`:
 
-| 阶段 | 结果 |
-|------|------|
-| A 版本阶段 | ✅ 全绿 |
-| B xgcc driver（54 TU） | ✅ **54 通过 / 0 失败 / 0 错误族**；xgcc 链接成功 |
-| C `xgcc --version` | ✅ **达成**：退出码 0，首行 `xgcc (GCC) 15.3.0` |
-| D 用 xgcc 编译 C 程序 | ✅ **达成**：`hello` / `calc`（`-O2 -Wall`）编译运行正常，输出与宿主 gcc 逐字一致（需 `-B` 指到宿主 cc1，见「未闭合债务 1」） |
+| Artifact | Contents |
+|---|---|
+| `$OUT/report.txt` | human-readable stage log (timings, link result, `--version` output) |
+| `$OUT/tu_results.tsv` | `name  rc  seconds  first-error` for all 54 TUs |
+| `$OUT/results/<tu>.tsv` | per-TU result file written by the worker |
+| `$OUT/log/<tu>.log` | full dcc diagnostics for that TU |
+| `$OUT/log/xgcc-link.log` | `ld` output, including every undefined reference |
+| `$OUT/log/xgcc-version.log` | stdout/stderr of `xgcc --version` |
 
-54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
-+ `OBJS-libcommon-target` + `errors.cc` 为准。
+### 3.1 Stage A — version generation
 
-`gcc_blockers_gate.sh` 四段读数：编译 OK；cargo test 无新增失败；替身头
-自包含 53/53 + 全头集单 TU + 相链全过；54 TU 54/54 且 xgcc 链接成功
-（链接行补 `-lm`，`json-parsing.o` 的 `__issignalingf` 由 libm 提供）；
-`xgcc --version` 退出码 0，输出 `xgcc (GCC) 15.3.0`。剩余 6798 条未解析符号
-不在 `--version` 与成功编译路径上（多为尚未纳入 54 TU 的 gcc 库对象）。
+`genversion.cc` is compiled by dcc into `genversion.o`, linked by `ld`, and run to
+produce `version.h`:
 
-## 基线与进展
+```
+#define GCC_major_version 15
+#define version_string "15.3.0"
+#define pkgversion_string "(GCC) "
+```
 
-报告原先记录的 `53/1`（HEAD `fd070cbe`）在当前 HEAD `d466cb99` 上**不能复现**：
-本轮开跑前同口径全量重跑为 **49/5**，失败 TU 为 `diagnostic-format-sarif`、
-`diagnostic-path`、`pretty-print`、`styled-string`、`table`。
+A second dcc-built program, `version_probe`, links the same `version.h` and prints
+the line a real driver would print before any argument handling:
 
-本轮修复后同口径全量重跑：**54/0**。累计：
-**42/12 → 51/3 → 52/2 →（旧报 53/1）→ 49/5（当前 HEAD 基线）→ 52/2 → 53/1 → 54/0（本轮收尾）**。
+```
+$ ./version_probe
+gcc (GCC) 15.3.0
+```
 
-## 剩余 TU
+This separates "dcc can compile and run a deceptively simple GCC program" from
+"the driver starts and decodes arguments", which is what stage B/C test.
 
-无。54 个 driver TU 全部编过；`diagnostic-format-sarif` 与 `diagnostic-path`
-的最后两层分别由 D1178（函数内局部类提升）与 D1186（按值嵌套类的成员体延后）
-闭合。阶段 C 也已收尾：`xgcc --version` 退出码 0、首行 `xgcc (GCC) 15.3.0`；
-此前挡路的 `vec<T>::iterate` 两版类外定义见「本轮已闭合债务」第 6 条。
-阶段 D（用 xgcc 编译 C 程序）同样实测通过，见第 9 条。
+### 3.2 Stage B — 54 driver TUs
 
-## 本轮已闭合债务
+`$OUT/flags.nul` holds the NUL-separated compile flags; a per-TU `extra/<tu>.nul`
+adds TU-specific defines. Six workers run concurrently (`JOBS=6`).
 
-### 1. `std::map` 替身头从普通类改为真模板（sarif）
+Measured wall time per TU (latest full round, 2026-11-21):
 
-旧 `src/cpp/stdlib/headers/map` 写的是非模板 `class map`，`std::map<K,V>` 永远进不了
-`TemplateRegistry`，实例 `unknown class type: __dcc_template_std_map_...`。
-改为 `template <typename Key, typename Value, typename Compare, typename Alloc> class map`，
-存储用 `std::pair<K,V>[1024]`，迭代器为 `pair*`，实现 GCC sarif 实际用到的
-`find/end/begin/insert(pair)/iter->second/operator[]/count/erase`。
-修后原首错消失，暴露出下一层局部类问题。
+| TU | s | TU | s | TU | s |
+|---|---:|---|---:|---|---:|
+| box-drawing | 32 | canvas | 31 | common-targhooks | 140 |
+| diagnostic-color | 1 | diagnostic-format-json | 50 | diagnostic-format-sarif | 74 |
+| diagnostic-format-text | 49 | diagnostic-global-context | 30 | diagnostic-macro-unwinding | 117 |
+| diagnostic-path | 40 | diagnostic-show-locus | 49 | diagnostic-spec | **400** |
+| diagnostic | 89 | edit-context | 31 | errors | 1 |
+| file-find | 1 | gcc-main | 152 | gcc-urlifier | 60 |
+| gcc | 210 | gccspec | 154 | ggc-none | 31 |
+| hash-table | 28 | hooks | 98 | i386-common | 173 |
+| input | 36 | intl | 28 | json-parsing | 37 |
+| json | 33 | memory-block | 28 | opt-suggestions | 105 |
+| options-urls | 197 | options | 190 | opts-common | 51 |
+| opts-diagnostic | 67 | opts | 204 | prefix | 28 |
+| pretty-print | 57 | ruler | 35 | sbitmap | 27 |
+| selftest-diagnostic-path | 31 | selftest-diagnostic | 30 | selftest-json | 33 |
+| selftest-logical-location | 27 | selftest | 27 | selftests | 32 |
+| sort | 0 | spellcheck | 204 | style | 36 |
+| styled-string | 37 | table | 39 | theme | 33 |
+| tree-widget | 36 | vec | 31 | widget | 35 |
 
-### 2. D1172 回归：成员函数模板特化「类内声明、类外定义」（3 个 TU）
+* sum of per-TU times: **3 795 s**
+* slowest TU: `diagnostic-spec`, **400 s**
+* wall clock for the whole round: **≈13 min** at `JOBS=6` on 8 cores
+* compiled: **54 / 54**, failures: **0**
 
-`fd070cbe` 的 D1172 把有体成员模板特化既不插回宿主类、也没补类外定义，
-导致 `table` 的 `emplace_back`、`styled-string` 的 `insert<pair>`、
-`pretty-print` 的 `push_back<...>` 在 sema 成员查找里直接 `member not found`。
-本轮（D1174）改为：
+### 3.3 Stage C — link
 
-- `inject_member_fn_into_class` 对有体特化只注入 `is_decl=true` 的声明；
-- `materialize_member_specialization` 把带体那份以类外定义追加到声明流末尾
-  （此时所有类已登记，不会撞 D1172 原本要规避的 `json::array` 后声明问题）；
-- 按「宿主+名字+形参表+cv/static」去重，避免多个 `push_back<Subclass>` 折出
-  同一 `void push_back()` 时撞 ODR。
+```
+[OK] xgcc linked successfully        (script line: "xgcc 链接成功")
+[link] 6 798 unresolved symbols      (script line: "未解析符号 6798 条")
+```
 
-三 TU 均恢复 rc=0，`json`/`diagnostic-format-json` 无回归。
+Binary facts:
 
-### 3. D1175：隐式成员调用误抢非模板重载（table）
+| Metric | Value |
+|---|---|
+| `xgcc` size | 19 797 664 B |
+| `.text` / `.data` / `.bss` | 17 526 225 / 370 288 / 20 240 B |
+| ELF type | `ELF 64-bit LSB executable, x86-64, dynamically linked` |
+| `obj/` size | 30 MB across 57 objects |
 
-`record_member_demand` 只查模板候选，把 `std::vector<int>::insert(end, count, value)`
-误配成 `insert<InputIt>`（`InputIt=int`，体内 `*i` 硬错）。加判据：宿主存在同名
-同元数的非模板成员时不注入模板特化，交回 sema 普通重载决议；显式
-template-id 走独立路径不受影响。
+The 6 798 unresolved names are symbols defined in GCC objects that are **not** in
+the 54-TU driver set (`build1`, `bitmap_clear`, libbacktrace entries, …). `ld`
+warns but links; the dynamic loader binds the ones that some other library
+provides, and anything else stays 0 until a code path actually calls it.
 
-### 4. D1176：派生类里未限定成员模板调用（sarif）
+## 4. Verification results
 
-`sarif_invocation` 继承 `json::object`，其构造函数里裸写 `set<json::array>(...)`；
-继承来的成员模板不在 `class_member_names` 里，D107 守卫接不住，名字被补足成
-`json::object::set` 后走自由函数模板路，产出的 FreeFn 丢掉 `this`，体内裸 `set`
-报 `undeclared identifier`。修法：守卫用 `member_template_owner_via_bases`
-上溯属主；显式成员模板登记失败时剥掉 `<实参>` 转成普通成员访问，避免
-不可读的 `unsupported expression kind`。
+### 4.1 Per-TU compile and object checks
 
-### 5. D1186：按值嵌套类的**成员体**延后到外层类闭合之后（diagnostic-path）
+* `tu_results.tsv`: all 54 lines read `rc=0`, and the `first-error` column is
+  `<none>` for every TU.
+* `.comment` check (§2) passes for all 54 objects, `genversion.o`,
+  `version_probe.o` and `dccpp_runtime.o`.
+* No TU log contains an `error`/`panic` line: for every name in
+  `tu_results.tsv`, `grep -E '^error|panic' log/<tu>.log` is empty
+  (54/54 checked individually; the directory also holds a few stale
+  oddly-named logs from an earlier debugging session, which are ignored).
 
-`build_class_members` 第 0 遍会把「被外层非静态数据成员按值引用」的嵌套类
-提前构建（外层字段要它完整），但 `build_class_member` 连同它的成员函数体一起建。
-那一刻外层类**后声明**的成员还没登记，而类体是完整查找域
-（[class.member.lookup]/1）—— `diagnostic-path.cc` 的 `path_label` 里，嵌套类
-`path_label_effects` 的 `has_in_edge` 调 `path_label::get_prev_event`（后者写在
-嵌套类之后）直接报 `member 'get_prev_event' not found`。
+### 4.2 `xgcc --version`
 
-修法：第 0 遍提升期间置 `defer_pending_bodies`，嵌套类的成员体改走既有
-`deferred_instance_members` 池，在 `build_hir_from_decls` 末尾（全部顶层声明
-登记完之后）按「本 TU 用得到」的判据重放。布局与声明仍在第 0 遍完成，第 1 遍
-的按值完整性与第 3 遍的 complete-class context 都不受影响。
+```
+$ ./xgcc --version
+xgcc (GCC) 15.3.0
+Copyright (C) 2025 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
-副作用是本轮 `diagnostic-path` 的 `per_source_line_info` 不完整也一并消失：
-修前第 0 遍那个提前构建的嵌套类体里发出的实例请求，把 `hash_map<…>` 的
-首请求 cap 钉在了 `event_range` 之前；体延后后该请求不再参与首次落位，
-实例按声明使用点正常落在类之后。全量 54/54 通过，`gcc`/`vec`/`table`/
-`styled-string` 等敏感 TU 均无回归。
+rc=0
+```
 
-### 6. D(xgcc SIGSEGV)：`vec::iterate` 两版同元数类外定义 + 只实例化被调用的成员体
+The version string comes from the dcc-generated `version.h` (§3.1) and the
+driver's argument path, so this exercises `decode_argv`, `set_up_specs`,
+`putenv_COLLECT_AS_OPTIONS` and `maybe_print_and_exit` in dcc-compiled code.
 
-阶段 C 的 `--version` 崩在 `putenv_COLLECT_AS_OPTIONS` 的 `call 0`，病灶是两处叠加：
+### 4.3 Compiling C programs with the dcc-built driver (stage D)
 
-* **parser**：`same_member_def` 的身份键只看 (种类, 名, 元数)，于是
-  `vec<T>::iterate (unsigned, T *)` 与 `iterate (unsigned, T **)` 被认成同一条，
-  并回时丢掉先写的那枚。`do_spec_1` 的 `FOR_EACH_VEC_ELT (vec<char_p>, …)` 恰好
-  只用 `T *` 版 ⇒ `gcc.o` 里只剩一条未解析引用。修法：两枚都带体的普通成员函数
-  按 `member_param_tys` 区分（例外只覆盖带体的那一对，声明/定义两半不受影响）。
-* **sema**：`odr_used_sym_of` 过去把 `MethodRef` 也记成「使用」—— 而它铸在名字
-  查找处，带的是重载集的**第一枚**。于是未被调用、且对结构体实参非法的
-  `T *` 版成员体（`*ptr = 0`）被实例化，正是「两枚都留」会掉到 45/54 的原因。
-  修法：`MethodRef` 不再登记；选中的那一枚由外层 `Call`
-  (`HirCallee::Direct/Virtual`) 在同一座漏斗里登记，未调用的体不再实例化
-  ([temp.inst]/8)。
+`cc1`/`cc1plus`/`as`/`collect2` come from the host build tree via `-B`; only the
+driver is dcc's. Two programs were used, one trivial and one with recursion,
+structs, loops and a switch:
 
-验证：`/tmp/dccbug/vecit{5,6,7,8}.cpp` 只发射被引用的重载；`gcc.o` 里
-`vec<char_p>::iterate` 的 `T*`/`T**` 两枚均为 `W`；全量 54/54、`xgcc --version`
-退出码 0。
+```c
+/* hello.c */
+#include <stdio.h>
+static int add (int a, int b) { return a + b; }
+int main (void)
+{
+  int n = add (20, 22);
+  printf ("hello from dcc-built gcc: %d\n", n);
+  return n == 42 ? 0 : 1;
+}
+```
 
-### 7. D(xgcc hang)：switch 臂不得把 switch 之后的续体内联进 case 体
+```c
+/* calc.c (excerpt) */
+static int fib (int n) { return n < 2 ? n : fib (n - 1) + fib (n - 2); }
+struct pair { int lo; int hi; };
+static struct pair minmax (const int *a, int n) { /* loop + if/else */ }
+int main (void) { /* printf ("fib(10)=%d min=%d max=%d\n", …) */ }
+```
 
-`xgcc` 带任何**输入文件**即死循环（`--version` 不带输入文件，所以测不出来）。
-根因在 SSA→AST 结构化重建：`gcc.cc::process_command` 的
+Commands and observed results:
+
+```
+$ OUT=/root/gcc-15.3.0/build-dcc-only
+$ $OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello
+rc=0
+$ ./hello
+hello from dcc-built gcc: 42
+rc=0
+
+$ $OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc
+rc=0
+$ ./calc
+fib(10)=55 min=-8 max=99
+rc=0
+$ gcc -O2 calc.c -o calc_host && ./calc_host
+fib(10)=55 min=-8 max=99
+```
+
+The driver was exercised with `-o`, `-O2` and `-Wall`; the subprocess chain
+`xgcc → cc1 → as → collect2 → ld` runs to completion and both executables are
+correct. (A standalone `-c` invocation is only covered as the compile step of
+the link flow; see §7 for the `cc1`-less case.)
+
+### 4.4 Reproducers for the defects fixed in this cycle
+
+| Fixture | Shape | Before | After |
+|---|---|---|---|
+| `/tmp/dccbug/vecit.cpp` | two same-arity out-of-class `V<T>::iterate` definitions, call the `T*` one | call emitted, **definition missing** (`U`) | definition emitted (`W`) |
+| `/tmp/dccbug/vecit6.cpp` | both overloads called | only the `T**` body emitted | both bodies emitted |
+| `/tmp/dccbug/vecit8.cpp` | `T = struct`, only the `T**` overload called; the `T*` body contains `*p = 0` | error: `conversion from 'int' to non-scalar type 'S'` | compiles; only the called body is instantiated |
+| `/tmp/dcctest/brk.cpp` | `for { switch { case 1: have = 1; break; } if (have) break; }` | `break` jumped back to the loop head (infinite loop) | jumps to `loop_end`; runtime `1 3`, same as g++ |
+| `/tmp/dcctest/str3.cpp` | `std::string x = "";` | `free(): double free detected in tcache 2` | runs, prints `x=''` |
+| `/tmp/dcctest/str1.cpp` | `struct S { std::string a = ""; std::string b = ""; };` | link error: undefined `string_dtor_base` | links and runs, prints `a='' b=''` |
+
+### 4.5 Regression gate
+
+```
+$ bash scripts/gcc_blockers_gate.sh --no-gcc
+[1] cargo build --release              OK
+[2] cargo test --release vs baseline   "no new failures" (see caveat below)
+[3] shim_header_odr_check.sh           PASS=53 FAIL=0; single-TU OK; two-TU link OK,
+                                       multiple definition=0
+[4] 54-TU build                        skipped (--no-gcc)
+overall gate verdict                   PASS
+```
+
+(The gate script itself prints its labels in Chinese; the readings above are
+translated. Its last line is `总判据 / 全部通过` = "overall verdict / all passed".)
+
+**Caveat on [2]:** the lib test target currently does not compile. Three
+pre-existing errors, introduced by `d466cb99` (an `origin/main` merge) and
+untouched by this cycle, are:
+
+* `src/codegen/x86_64/parallel/orchestration.rs:897` — `E0062`, duplicate
+  `pending_tls_rels` field;
+* `src/preproc.rs:9523` and `:13863` — `E0061`, `preprocess` takes 20 arguments,
+  19 supplied.
+
+The gate pipes `cargo test` through `grep`, so a build failure yields an empty
+failure list and the baseline comparison reports "0 new failures". The reading is
+therefore **vacuous today**; regression coverage for this cycle comes from the
+54-TU rebuild plus the fixtures in §4.4. Restoring the test target (and making the
+gate fail on a non-zero cargo exit) is listed in §7.
+
+## 5. Defects fixed in this cycle
+
+### 5.1 `std::map` surrogate header was an ordinary class, not a template (sarif)
+
+`src/cpp/stdlib/headers/map` declared a non-template `class map`, so
+`std::map<K,V>` never entered `TemplateRegistry` and every use died with
+`unknown class type: __dcc_template_std_map_…`. Rewritten as
+`template <typename Key, typename Value, typename Compare, typename Alloc> class map`
+backed by `std::pair<K,V>[1024]`, with the member set GCC sarif actually uses
+(`find/end/begin/insert(pair)/iter->second/operator[]/count/erase`). Original
+first error gone; the next error was the local-class issue of §5.5.
+
+### 5.2 D1172 regression: member function template specializations (3 TUs)
+
+`fd070cbe` left a body-bearing member specialization neither injected into the
+host class nor emitted as an out-of-class definition, so `table::emplace_back`,
+`styled-string::insert<pair>` and `pretty-print::push_back<...>` failed with
+`member not found`. Fixed by (a) injecting only the declaration into the class,
+(b) appending the body-bearing specialization to the declaration stream as an
+out-of-class definition (after every class is registered), and (c) deduplicating
+by host + name + parameter list + cv/static. All three TUs returned to `rc=0`;
+`json` and `diagnostic-format-json` did not regress.
+
+### 5.3 D1175: an implicit member call grabbed a non-template overload (table)
+
+`record_member_demand` consulted template candidates only, so
+`std::vector<int>::insert(end, count, value)` was matched to `insert<InputIt>`
+(with `InputIt = int`, the body's `*i` then failing). The fix suppresses template
+specialization injection when the host already has a non-template member with the
+same name and arity, falling back to ordinary overload resolution; explicit
+`template-id` calls keep their own path.
+
+### 5.4 D1176: unqualified member template call inside a derived class (sarif)
+
+`sarif_invocation` inherits `json::object` and calls `set<json::array>(...)` from
+its constructor. Inherited member templates are not in `class_member_names`, so
+the guard missed them, the name was qualified to `json::object::set`, and the call
+took the free-function-template path — producing a `FreeFn` without `this`, whose
+body then reported `undeclared identifier`. Fixed by resolving the owner through
+`member_template_owner_via_bases`; when registration fails, the `<args>` are
+stripped and the call becomes an ordinary member access.
+
+### 5.5 D1186: member bodies of by-value nested classes are deferred (diagnostic-path)
+
+`build_class_members` pass 0 promotes a nested class referenced by value from an
+outer data member, but it used to build the nested class's member bodies at the
+same time — while later members of the outer class were not yet registered. Since
+a class body is a complete lookup domain ([class.member.lookup]/1),
+`path_label_effects::has_in_edge` calling `path_label::get_prev_event` (declared
+later) failed with `member 'get_prev_event' not found`.
+
+The fix sets `defer_pending_bodies` while the promotion happens; nested member
+bodies go into the existing `deferred_instance_members` pool and are replayed at
+the end of `build_hir_from_decls` under the "needed by this TU" criterion. Layout
+and declarations are still registered in pass 0, so the by-value completeness
+check of pass 1 and the complete-class context of pass 3 are unaffected.
+
+A side effect closed `diagnostic-path`'s `per_source_line_info` incompleteness:
+the early body used to pin the first `hash_map<…>` instantiation cap before
+`event_range`, which is no longer the case. 54/54, with `gcc`, `vec`, `table` and
+`styled-string` unchanged.
+
+### 5.6 Driver defines aligned with `build/gcc/Makefile`
+
+The driver's `HOST_FLAGS` had drifted from the Makefile the host tree was
+configured with. The important entry is `TOOLDIR_BASE_PREFIX="../../../"`: an
+absolute value trips the assertion at `gcc.cc:5522`. The script now passes the
+same defines as the host `gcc/Makefile`.
+
+### 5.7 A conditional region's stop point is the first one encountered
+
+`rebuild_bb` used `join.or(stop_at)`, letting an inner join override an outer stop
+point. If the outer stop lies upstream of the inner join, the arm inlined the
+outer continuation, and the sibling arm then received nothing because of
+`visited` — `if (c) { if (d) return; f (1); } f (2);` lost `f (2)` on the `c ==
+false` path (xgcc `end_going_arg`/`store_arg`). Fixed by keeping the outer
+`stop_at` when `can_reach_block (stop_at, join)`.
+
+### 5.8 Scalar placement new must store its initializer
+
+For `::new (slot) T (obj)` on a scalar `T`, the lowering computed the target
+address but never stored the initializer, so `vec::quick_push` wrote nothing.
+Fixed in `src/cpp/lower_ir.rs` (scalar placement new emits the store to the
+given address).
+
+### 5.9 `switch` case statements must drain `stmt_prelude`
+
+`parse_switch_stmt` did not drain `stmt_prelude` before each case statement, so
+statement-expression preludes from obstack macros leaked before the whole
+`switch`/`while`. Every character then appended `%O` to the spec output, which
+expanded to `.o.o.o.o-.om.ot…`. Fixed by draining per case statement.
+
+### 5.10 `vec<T>::iterate`: overload identity and only the called body is instantiated
+
+Symptom: `xgcc --version` died at `putenv_COLLECT_AS_OPTIONS` with `call 0`
+(`rip = 0`); the call target was
+`vec<char_p, va_heap, vl_ptr>::iterate (unsigned, char_p *)`, which had **101
+references and 0 definitions** across the 54 objects. Two defects stacked:
+
+* **parser** — `same_member_def` identified members by (kind, name, arity), so
+  the two out-of-class definitions `iterate (unsigned, T *)` and
+  `iterate (unsigned, T **)` were considered the same member and the first one
+  was dropped when merging. `do_spec_1`'s `FOR_EACH_VEC_ELT (vec<char_p>, …)`
+  uses exactly the `T *` overload. Fixed by comparing `member_param_tys` when
+  **both** declarations have bodies; declaration/definition pairs and member
+  template constructors keep the loose identity required by D413.
+* **sema** — `odr_used_sym_of` recorded a `MethodRef` as a use. A `MethodRef` is
+  created at name lookup with the **first** candidate of the overload set, before
+  `refine_method_overload` picks the real one, so the wrong candidate's body was
+  instantiated. For `T = struct`, the `T *` body's `*ptr = 0` is ill-formed, which
+  is why keeping both definitions used to drop the build to 45/54. Fixed by not
+  recording `MethodRef`; the selected symbol is recorded by the enclosing `Call`
+  (`HirCallee::Direct/Virtual`) in the same funnel, and the unused body is not
+  instantiated ([temp.inst]/8).
+
+Evidence: `vecit.cpp`/`vecit6.cpp`/`vecit8.cpp` (§4.4); in `gcc.o`,
+`vec<char_p>::iterate` now emits both `T*` and `T**` bodies (`W`), while the
+`struct` instantiation emits only the called `T**` body.
+
+### 5.11 A `switch` arm must not inline the post-switch continuation
+
+Symptom: `xgcc` **looped forever** on any input file (`--version` has no input
+file, which is why stage C did not see it).
+
+Root cause is in the SSA→AST structured rebuild. In
 
 ```c
 for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }
 ```
 
-被重建成 case 体里的 `if (have_c) break;` —— 这条 `break` 词法上绑到了 switch，
-循环永不退出。修法：`RebuildCtx` 增加 `hard_stop`（循环体内也生效，与只在直线区
-生效的 `stop_at` 分开）；switch 各臂以「switch 的汇聚块（后支配者）」为硬停止点，
-续体由本层在 `Stmt::Switch` 之后发一次。夹具 `/tmp/dcctest/brk.cpp` 修前死循环、
-修后跳 loop_end，运行时与 g++ 一致。
+the case arm's `Terminator::Jump (switch_end)` was recursively inlined, so the
+post-switch `if (have_c) break;` ended up **inside** the `switch` case body. The
+`break` then lexically bound to the `switch` instead of the `for`, and the loop
+never exited. The disassembly showed the break jumping to a trampoline that
+returned to the loop head instead of `for_end`.
 
-### 8. D(xgcc double-free)：类类型 copy-init 就地构造 + 成员析构用链接名
+Fix: `RebuildCtx` gained `hard_stop`, which — unlike the straight-line-only
+`stop_at` — is honoured inside loops. Each switch arm rebuilds with the switch's
+join block (its immediate post-dominator) as `hard_stop`; the arm terminates there
+and gets a `Stmt::Break`, and the continuation is emitted **once after**
+`Stmt::Switch` by the same level. Inside a loop body the join is only accepted if
+it is still in `body_set` or is the loop header; exits out of the loop keep using
+`rebuild_cycle`'s exit plan.
 
-驱动在 `driver::detect_jobserver` 里 `free(): double free detected in tcache 2`：
+Evidence: `brk.cpp` jumps to `loop_end` after the fix; the runtime output `1 3`
+matches g++. 54/54 unaffected.
 
-* **sema**：`T x = e;` 的 copy-initialization 旧路径先造一枚 T 临时量、再按字节
-  把它拷进 x。`std::string` 这种自己拥有堆缓冲的类于是同一指针释放两次。改为
-  `plan_ctor_args` + `ctor_init_expr` 就地构造（[dcl.init]/17.6.2 +
-  [class.copy.elision]/1）。
-* **lower_ir**：成员/基类/虚基析构的调用名用了**源名** (`class_sym.name`)，而
-  `std::string` 的 `name=string` / `linkage_name=std_string` 不同 ⇒ 拼出的
-  `string_dtor_base` 从未发射（链接期 undefined、运行期 `call 0`）。改为与定义侧
-  同一真源 `symbol_name`。
+### 5.12 Class copy-initialization constructs in place; member destructor uses the link name
 
-夹具：`/tmp/dcctest/str1.cpp`（含 `std::string` 成员的结构体，隐式析构）与
-`str3.cpp`（`std::string x = "";`）。
+Symptom: compiling any C file with the dcc-built driver aborted with
+`free(): double free detected in tcache 2` in
+`driver::detect_jobserver → jobserver_info::jobserver_info`.
 
-### 9. 用 dcc 编出的 xgcc 编译 C 程序（已实测通过）
+* **sema** — `T x = e;` (copy-initialization) built a `T` temporary and then
+  copied it into `x` **byte by byte**. For a class that owns a heap buffer
+  (`std::string` in the dcc surrogate runtime), the temporary's destructor and
+  `x`'s destructor both freed the same pointer. Fixed by constructing the result
+  object in place with `plan_ctor_args` + `ctor_init_expr`
+  ([dcl.init]/17.6.2 + [class.copy.elision]/1). The initializer expression is
+  built once and reused when no constructor accepts it, so `T x = f ();` cannot
+  call `f` twice.
+* **lower_ir** — member/base/virtual-base destructor calls were named from the
+  class symbol's **source name** (`class_sym.name`). Namespaced classes have two
+  different names: `std::string` has `name = "string"` and
+  `linkage_name = "std_string"`. The call site produced `string_dtor_base`, which
+  is never emitted (undefined at link time, `call 0` at run time). Fixed by using
+  the same source of truth as the definition side, `symbol_name`.
 
-`cc1`/`cc1plus` 尚未由 dcc 编译，`-B` 指到宿主构建树的 cc1/as/collect2 即可走完
-驱动的整条流水线（driver 本体全部是 dcc 产物）：
+Evidence: `str3.cpp` and `str1.cpp` (§4.4) now link and run; after this fix the
+linker's unresolved-symbol count dropped from 6 971 to 6 798 and the driver
+completes a real compile+link (§4.3).
+
+## 6. Reproduce
 
 ```bash
+DCC=/root/dcc/target/release/dcc
+SRC=/root/gcc-15.3.0
 OUT=/root/gcc-15.3.0/build-dcc-only
-$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello   # rc=0
-./hello        # hello from dcc-built gcc: 42
-$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc
-./calc         # fib(10)=55 min=-8 max=99（与宿主 gcc 输出逐字一致）
+
+# 0. dcc itself
+cd /root/dcc && cargo build --release -j8
+
+# 1. quick gate (build + test baseline + surrogate header ODR/link)
+bash scripts/gcc_blockers_gate.sh --no-gcc
+
+# 2. full round: 54 driver TUs + ld link + xgcc --version (≈13 min at JOBS=6)
+JOBS=6 OUT=$OUT bash scripts/build_gcc_with_dcc.sh
+
+# 3. read the trail
+cat $OUT/tu_results.tsv            # expect 54 × rc=0
+cat $OUT/report.txt                # expect the "[DONE] …" line (full dcc-only gcc build achieved)
+$OUT/xgcc --version                # expect rc=0, "xgcc (GCC) 15.3.0"
+
+# 4. compile and run C programs with the dcc-built driver
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello && ./hello
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc && ./calc
+
+# 5. defect fixtures (see §4.4)
+$DCC -c /tmp/dccbug/vecit8.cpp -o /tmp/vecit8.o
+$DCC -c /tmp/dcctest/brk.cpp   -o /tmp/brk.o
 ```
 
-## 未闭合债务
+The fixtures under `/tmp` are not versioned; their shapes are the table in §4.4
+and each is under 30 lines.
 
-### 1. `cc1` / `cc1plus` 尚未由 dcc 编译
+## 7. What is not verified / known gaps
 
-不带 `-B` 时驱动找不到 `cc1`，走进 `fatal_error`；而已编译的 54 TU 之外仍有
-约 6798 条未解析符号（多为尚未纳入的 gcc 库对象：`build1`、`bitmap_clear`、
-libcpp/libbacktrace 等）。对成功路径没有影响，但对错误路径/诊断输出有影响，见下条。
+* **`cc1` / `cc1plus` are not dcc-built.** Without `-B` the driver cannot compile
+  any input: it tries to execute `cc1`, fails, and enters `fatal_error`, which
+  currently crashes inside the diagnostics subsystem (next bullet). Stage D
+  therefore proves the **driver**, not dcc's C code generation — the C front end
+  is the host one. 6 798 names remain unresolved at link time for the same reason.
+* **`diagnostic_context` has three different layouts across the 54 TUs.** The
+  offset of `m_output_sinks` in the weak constructor is `0x138` in most TUs,
+  `0x178` in `diagnostic-macro-unwinding.o` and `gcc-urlifier.o`, and `0x238` in
+  `diagnostic.o`. The linker picks one weak constructor; call sites compiled with
+  another layout then read garbage (`supports_fnotice_on_stderr_p` walks a bogus
+  sink pointer and calls 0). This is what crashes `xgcc -v` and the missing-`cc1`
+  error path. Closing it means making layout computation independent of per-TU
+  state; the successful compile path does not touch it.
+* **`cargo test` does not build at this HEAD** (§4.5): two `E0061` errors in
+  `src/preproc.rs` and one `E0062` in `src/codegen/x86_64/parallel/orchestration.rs`
+  are `#[cfg(test)]` code from `d466cb99`. The gate's `[2]` step produces an empty
+  failure list and therefore cannot detect regressions until this is fixed (the
+  gate should also fail on a non-zero cargo exit).
+* **Weak-symbol merging is permissive.** `-z muldefs` lets the linker keep the
+  first of several strong constant definitions. This is correct for value-equal
+  compile-time constants, but an ODR violation between TUs would be silently
+  merged rather than diagnosed. The `diagnostic_context` case is the visible
+  instance of the same class of problem.
+* **The C++ runtime is a surrogate.** Driver code is compiled against
+  `src/cpp/stdlib/headers/*` and `dccpp_runtime.c` (`dccpp_string_*`, …), not
+  against the libstdc++ ABI. The driver only exchanges C ABI data with `cc1`,
+  `as` and `ld`, so this is acceptable here, but a dcc-built `cc1plus` would have
+  to agree with the compiler proper on these class layouts.
+* **No optimization level is specified for the driver TUs** (dcc default). The
+  numbers in §3.2 are for that configuration; `-O2` builds are not measured.
+* **Only x86-64 host builds are exercised.** Cross-compilation and 32-bit hosts
+  are out of scope for this report.
 
-### 2. `diagnostic_context` 的类布局在 54 个 TU 之间不一致
+## 8. Negative results (tried and not adopted)
 
-同一枚 `diagnostic_context` 的成员偏移在各 TU 的 weak 构造里不同：
-`m_output_sinks` 在多数 TU 是 `0x138`，`diagnostic-macro-unwinding.o` /
-`gcc-urlifier.o` 是 `0x178`，`diagnostic.o` 是 `0x238`。链接器挑中的 weak ctor
-与使用点错位 ⇒ `xgcc -v`、`load_specs` 里的 `fnotice` 在
-`supports_fnotice_on_stderr_p` 上读到垃圾 sink 指针并 `call 0`（无 `cc1` 时的
-`fatal_error` 同源）。这是下一步要闭合的布局一致性问题，与编译成功路径无关。
+Recorded so the same global changes are not reintroduced blindly:
 
-## 反向判据记录（本轮试过、未采用）
+1. **Globally tightening the member identity key** (`member_param_tys` in the
+   identity of every member) previously drove `gcc/opts` to 17/20 and manufactured
+   undefined `vec_iterate` symbols. The root cause was the `MethodRef`-as-use bug
+   (§5.10), not the identity key; the final exception is still limited to
+   body-bearing ordinary member-function pairs. Declaration/definition halves and
+   member-template constructors keep the loose identity D413 depends on.
+2. **Narrowing D307's reverse edge** (attach the edge only when the request name
+   contains the enclosing instance name) breaks placement of
+   `std::swap<env_manager::kv>` and similar instances.
+3. **Hoisting "instances whose arguments mention a nested type of the class" after
+   the class** advances `diagnostic-path` to `get_prev_event` but hits implicit
+   default-constructor completeness in `gcc.cc`'s `env_manager`. The working
+   answer is D1186 (defer nested member bodies), not moving the instance.
+4. **Moving `build_class_members` pass 2 wholesale** drops the build from 48 to 39
+   TUs.
+5. **Adjusting `finalize_out` anchors/caps globally** leaves consumers in front of
+   the producer; it must be done together with dependency edges.
+6. **Reporting a member demand from a free-function-template placement site by
+   "name contains `::`"** misfires on real free templates such as `std::forward`
+   (pretty-print/table regression); the owner must be resolved through the base
+   chain.
 
-`diagnostic-path` 起初的首错是 `invalid use of incomplete type
-'per_source_line_info'`。本轮在找到 D1186 之前试过两条全局方案，均实测回归并
-整体回退，记录以免重做：
+## 9. Red lines / do not redo
 
-1. **收窄 D307 反向边**（只给「请求名含包围实例名」的体请求挂边）：cap 污染链
-   消失，但 `std::swap<env_manager::kv>` 等实例失去落位约束。
-2. **把「实参含本类嵌套类型」的实例抬到类之后**：`diagnostic-path` 推进到
-   `get_prev_event`，`gcc.cc` 的 `env_manager`（成员 `vec<kv> m_keys;` 同形）
-   撞隐式默认构造完整性。真正的解是 D1186 —— 把嵌套类的体延后，而不是把
-   外层成员所依赖的实例挪到类之后。
-
-## 红线 / 勿重做
-
-- 顶层折不动的初值**拒绝静默零初始化**；聚合 `InitList` 运行期逐成员写入未实现。
-- 阶段 A 的 `gcc (GCC) 15.3.0` 是版本检查器输出，非 gcc driver。
-- 全局收紧成员身份键（`member_param_tys`）本身不是病根：先前实测把 gcc/opts 打成
-  17/20、制造 `vec_iterate` 未定义符号，根源是 `MethodRef` 在名字查找处把重载集
-  第一枚记成 odr-used（见「本轮已闭合债务」第 6 条）。那一侧修好后，允许
-  「两枚都带体的同元数普通成员函数」按形参类型并存；但仍须限定在**带体**的那一对，
-  声明/定义两半与成员模板构造的宽松身份键不能动（D413 依赖它）。
-- `build_class_members` 第 2 遍不能整体上移（见上，48→39）。
-- `finalize_out` 的锚点/cap 不能全局调；只抬高单个类实例也会把它的消费者
-  留在前面（本轮实测），必须与依赖边一起处理。
-- 在自由函数模板落位处按「名字带 `::`」回交成员需求会误伤 `std::forward`
-  等真自由模板（实测 pretty-print/table 回归），属主判据必须走基类链。
-- D307 的 `after` 反向边与「抬实例锚点到类之后」这两种改法都实测破坏了
-  `env_manager` 形状（成员 `vec<kv>`）的落位/隐式构造约束，见「反向判据记录」；
-  同一目标改用 D1186（延后嵌套类成员体）后 54/54 通过。
-- 若将来仍要让「实参含本类嵌套类型」的实例落到类之后，必须同时处理隐式默认
-  构造/成员初始化的完整性重查时机（`env_manager` 形状），否则 `D449` 的延迟
-  只覆盖布局、覆盖不到构造候选。
+* A top-level initializer that cannot be folded must **not** be silently
+  zero-initialized; aggregate `InitList` runtime per-member writes are not
+  implemented.
+* Stage A's `gcc (GCC) 15.3.0` is printed by `version_probe`, not by the driver.
+  The driver's own proof is `xgcc --version` in §4.2.
+* A `switch` arm must never inline the post-switch continuation: the lexical
+  owner of a `break` is part of the program's meaning (§5.11).
+* Class copy-initialization must not byte-copy a non-trivially-copyable class
+  (§5.12). When a constructor accepts the initializer, the object is built in
+  place.
+* Destructor call names must come from `symbol_name` (link name), never from the
+  class symbol's source name (§5.12).
+* Tightening member identity keys must remain limited to the body-bearing
+  ordinary member-function pair; declaration/definition halves and member-template
+  constructors need the loose identity (D413).
