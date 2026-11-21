@@ -3418,6 +3418,20 @@ impl<'a> Parser<'a> {
             if let Some(t) = crate::libm_builtins::result_type(name.name.as_str()) {
                 return t;
             }
+            // fN/fNx 宽度后缀变体（`__builtin_inff16` / `__builtin_nanf32x` /
+            // `__builtin_inff64x` / `__builtin_inff128` …）的返回类型按**同一张**
+            // 后缀表程序化回答。漏这一臂时它们退化成 int：调用点会插一条
+            // int→浮点转换，把 codegen 已经装进 xmm0/st(0) 的 ±Inf/NaN 位型
+            // 覆写成整数垃圾 —— isinf 全宽度夹具的 7..14 / 27..34 全因此读 0
+            // （`_Float16 h = __builtin_inff16();` 实测 h 是个栈地址数量级的值）。
+            if let Some((stem, base)) = Self::float_builtin_suffix(name.name.as_str()) {
+                // 只认常量家族（nan/nans/inf/huge_val）：后缀表是给「返回宽度 =
+                // 名字后缀」的浮点函数用的，`__builtin_isinf_signf16` 之类**谓词**
+                // 也以 `f16` 结尾但返回 int，盲目套用会把它们判成浮点。
+                if matches!(stem.as_str(), "nan" | "nans" | "inf" | "huge_val") {
+                    return base;
+                }
+            }
             match name.name.as_str() {
                 "__builtin_fma" => return Type::Double,
                 "__builtin_fmaf" => return Type::Float,
@@ -14197,7 +14211,18 @@ self.fold_array_dim(e)
                         "_Float64x" | "_Float128" | "__float128"
                     ) && Self::d980_spelling_in_scope(self.cur.text.as_str(), self.opts.arch) =>
                 {
-                    base = Some(Type::LongDouble);
+                    // `_Float128` / `__float128` 是**同一枚 binary128 类型**
+                    // （gcc `_Float128` 就是 `__float128` 的别名），dcc 有完整的
+                    // `Type::Float128` 软浮点通道；早先这三枚拼写统一折叠成
+                    // `Type::LongDouble`，于是 `4.5f128` 字面量（Float128）赋给
+                    // `_Float128`（LongDouble）走了不存在的跨通道转换 ——
+                    // C23 扩展浮点夹具与 isinf 全宽度夹具都读到垃圾。只有
+                    // `_Float64x` 在 x86-64 上真的是 80-bit（TF==XF），留 LongDouble。
+                    base = Some(if self.cur.text == "_Float64x" {
+                        Type::LongDouble
+                    } else {
+                        Type::Float128
+                    });
                     self.advance();
                 },
                 // 🔴 `D981` 改钉留痕：🟢 `D979` 那一枚 `_Float128x` 专属臂已并到上面那臂
