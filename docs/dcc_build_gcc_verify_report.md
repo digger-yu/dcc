@@ -127,14 +127,66 @@ template-id 走独立路径不受影响。
 `vec<char_p>::iterate` 的 `T*`/`T**` 两枚均为 `W`；全量 54/54、`xgcc --version`
 退出码 0。
 
+### 7. D(xgcc hang)：switch 臂不得把 switch 之后的续体内联进 case 体
+
+`xgcc` 带任何**输入文件**即死循环（`--version` 不带输入文件，所以测不出来）。
+根因在 SSA→AST 结构化重建：`gcc.cc::process_command` 的
+
+```c
+for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }
+```
+
+被重建成 case 体里的 `if (have_c) break;` —— 这条 `break` 词法上绑到了 switch，
+循环永不退出。修法：`RebuildCtx` 增加 `hard_stop`（循环体内也生效，与只在直线区
+生效的 `stop_at` 分开）；switch 各臂以「switch 的汇聚块（后支配者）」为硬停止点，
+续体由本层在 `Stmt::Switch` 之后发一次。夹具 `/tmp/dcctest/brk.cpp` 修前死循环、
+修后跳 loop_end，运行时与 g++ 一致。
+
+### 8. D(xgcc double-free)：类类型 copy-init 就地构造 + 成员析构用链接名
+
+驱动在 `driver::detect_jobserver` 里 `free(): double free detected in tcache 2`：
+
+* **sema**：`T x = e;` 的 copy-initialization 旧路径先造一枚 T 临时量、再按字节
+  把它拷进 x。`std::string` 这种自己拥有堆缓冲的类于是同一指针释放两次。改为
+  `plan_ctor_args` + `ctor_init_expr` 就地构造（[dcl.init]/17.6.2 +
+  [class.copy.elision]/1）。
+* **lower_ir**：成员/基类/虚基析构的调用名用了**源名** (`class_sym.name`)，而
+  `std::string` 的 `name=string` / `linkage_name=std_string` 不同 ⇒ 拼出的
+  `string_dtor_base` 从未发射（链接期 undefined、运行期 `call 0`）。改为与定义侧
+  同一真源 `symbol_name`。
+
+夹具：`/tmp/dcctest/str1.cpp`（含 `std::string` 成员的结构体，隐式析构）与
+`str3.cpp`（`std::string x = "";`）。
+
+### 9. 用 dcc 编出的 xgcc 编译 C 程序（已实测通过）
+
+`cc1`/`cc1plus` 尚未由 dcc 编译，`-B` 指到宿主构建树的 cc1/as/collect2 即可走完
+驱动的整条流水线（driver 本体全部是 dcc 产物）：
+
+```bash
+OUT=/root/gcc-15.3.0/build-dcc-only
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello   # rc=0
+./hello        # hello from dcc-built gcc: 42
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc
+./calc         # fib(10)=55 min=-8 max=99（与宿主 gcc 输出逐字一致）
+```
+
 ## 未闭合债务
 
-### 阶段 C 之后：xgcc 链接期未解析符号（6971 条）
+### 1. `cc1` / `cc1plus` 尚未由 dcc 编译
 
-`--version` 路径上的符号已全部闭合，但 `--warn-unresolved-symbols` 仍留下
-6971 条未解析符号（多为尚未纳入 54 TU 的 gcc 库对象：`build1`、`bitmap_clear`、
-libcpp/libbacktrace 等）。它们只有当 driver 真正走到对应代码路径时才会暴露
-（call 0），不属于 `--version` 这一关。
+不带 `-B` 时驱动找不到 `cc1`，走进 `fatal_error`；而已编译的 54 TU 之外仍有
+约 6798 条未解析符号（多为尚未纳入的 gcc 库对象：`build1`、`bitmap_clear`、
+libcpp/libbacktrace 等）。对成功路径没有影响，但对错误路径/诊断输出有影响，见下条。
+
+### 2. `diagnostic_context` 的类布局在 54 个 TU 之间不一致
+
+同一枚 `diagnostic_context` 的成员偏移在各 TU 的 weak 构造里不同：
+`m_output_sinks` 在多数 TU 是 `0x138`，`diagnostic-macro-unwinding.o` /
+`gcc-urlifier.o` 是 `0x178`，`diagnostic.o` 是 `0x238`。链接器挑中的 weak ctor
+与使用点错位 ⇒ `xgcc -v`、`load_specs` 里的 `fnotice` 在
+`supports_fnotice_on_stderr_p` 上读到垃圾 sink 指针并 `call 0`（无 `cc1` 时的
+`fatal_error` 同源）。这是下一步要闭合的布局一致性问题，与编译成功路径无关。
 
 ## 反向判据记录（本轮试过、未采用）
 
