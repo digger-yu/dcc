@@ -446,8 +446,8 @@ Symptom: compiling any C file with the dcc-built driver aborted with
   constructor, the local is built with `ctor_init_expr`
   ([class.copy.elision]/1). Implicitly synthesized copies and PODs keep the byte
   transfer. An earlier version that planned the constructor up front was rejected
-  because it changed four diagnostics/semantics tests (D462/D466 refusal wording,
-  `explicit` participating in copy-initialization).
+  because it changed four diagnostics/semantics tests; the full story and the
+  final verification are in §5.13.
 * **lower_ir** — member/base/virtual-base destructor calls were named from the
   class symbol's **source name** (`class_sym.name`). Namespaced classes have two
   different names: `std::string` has `name = "string"` and
@@ -458,6 +458,49 @@ Symptom: compiling any C file with the dcc-built driver aborted with
 Evidence: `str3.cpp` and `str1.cpp` (§4.4) now link and run; after this fix the
 linker's unresolved-symbol count dropped from 6 971 to 6 798 and the driver
 completes a real compile+link (§4.3).
+
+### 5.13 Restoring the test target surfaced four copy-initialization regressions
+
+The lib test target could not be built from `d466cb99` until `babeea7f` (§4.5), so
+these four tests had not run while the copy-initialization fix was developed. The
+**first** version of that fix (§5.12) planned the constructor up front and broke
+all four:
+
+| Test | Observed failure |
+|---|---|
+| `cpp_d462_copy_init_calls_converting_ctor` | `noconv n = t;` rejected with `cannot convert 'tag' to 'int' in constructor argument` instead of the gcc-family `conversion from 'tag' to non-scalar type 'noconv'` |
+| `cpp_d466_class_rvalue_enters_const_ref_ctor` | same wording change for `noconv n = tag();` |
+| `cpp::native::tests::d466_call_result_at_a_class_target_asks_about_the_target_not_the_callee` | `noconv(const other&)` against a `tag` argument rejected with `reference binding a class 6 object to 7, which is not a base class of it` |
+| `cpp_converting_constructor_call_and_copy_init_rejections` | a real semantic regression: `struct E { explicit E(int); }; E e = 4;` was **accepted** (gcc rejects it; an `explicit` constructor may not take part in copy-initialization) |
+
+Root cause: `plan_ctor_args` is the **direct-initialization** planner. Entering it
+before the legacy `coerce_to` path (a) moved refusals into `coerce_ctor_args`, so
+the message changed, (b) let reference-binding diagnostics escape instead of the
+"non-scalar type" family, and (c) did not exclude `explicit` constructors. A first
+mitigation that pre-checked viability with `resolve_ctor_symbol` was still too
+lenient — that resolver has a "same arity, take the first" fallback, so
+`noconv(int)` looked viable for a `tag` argument. A stricter gate based on
+`rank_candidate_params` restored the wording but still admitted `explicit`, which
+is why the fix was redesigned rather than patched.
+
+Final design (`d751f7e0`): nothing is planned up front. The legacy `coerce_to`
+path keeps ownership of conversions, refusals and the `explicit` rule; only the
+final **transfer into the local** changes — when the coerced value has the same
+class type and the class **declares** a copy/move constructor, the local is built
+with `ctor_init_expr` ([class.copy.elision]/1). PODs and classes with only an
+implicitly synthesized copy keep the previous byte transfer.
+
+Verification after the redesign:
+
+* the four tests pass: `cargo test --release --lib d466_call_result_at_a_class_target`,
+  `cargo test --release --test integration cpp_d46`, and
+  `cargo test --release --test integration cpp_converting_constructor_call_and_copy_init_rejections`;
+* the original fixtures still work: `str3.cpp` (`std::string x = "";`) and
+  `str1.cpp` (struct with two `std::string` members) compile, link and run
+  without `free(): double free`;
+* the full suite reports the same **169** failing test names as a reference
+  worktree at `8c0966ad` that carries only the test-target fix `babeea7f` —
+  0 introduced, 0 lost (§7).
 
 ## 6. Reproduce
 
@@ -513,7 +556,7 @@ and each is under 30 lines.
   **new** failures. To attribute this cycle's compiler changes, the suite was also
   run on a reference worktree at `8c0966ad` carrying the same test-target fixes:
   it produced exactly the same 169 names (0 introduced, 0 lost, including the four
-  copy-initialization tests discussed in §5.12).
+  copy-initialization tests discussed in §5.13).
 * **Weak-symbol merging is permissive.** `-z muldefs` lets the linker keep the
   first of several strong constant definitions. This is correct for value-equal
   compile-time constants, but an ODR violation between TUs would be silently
