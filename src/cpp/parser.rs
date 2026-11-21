@@ -5469,9 +5469,9 @@ impl<'a> CppParser<'a> {
     ///    ⇒ `int_traits<storage_ref>::get_precision` 被误实例化 ⇒ `base class
     ///    '__dcc_template_wide_int_ref_storage_n1_n0' not found`。
     ///  * **普通成员函数** (`gcc/vec.h` 的 `vec::iterate (unsigned, T *)` 与
-    ///    `vec::iterate (unsigned, T **)`) 同为「同元数重载」，但把两枚都留下会让 dcc 的
-    ///    成员重载决议选错支 ⇒ `gcc/gcc.cc` 报 `conversion from 'int' to non-scalar
-    ///    type 'kv'`。这一族另有一站 (见报告「遗留缺口」)，本轮不动。
+    ///    `vec::iterate (unsigned, T **)`) 同为「同元数重载」，也必须按形参类型区分
+    ///    (见下面的 D(xgcc SIGSEGV 阶段 C) 说明)；留两枚的前提是 sema 只实例化
+    ///    被调用的那一版体，那一侧已同步修好。
     ///  * **非模板构造**这一族 (`hash_table` 的两枚构造) 两枚都留下时 dcc 的行为是
     ///    正确的：两枚构造各自发出自己那枚链接名 (`ctor_complete_mbbbEmem_alloc_origin`
     ///    与 `ctor_complete_RKC…_mbbbEmem_alloc_origin`)，调用点各取所需。
@@ -5486,7 +5486,32 @@ impl<'a> CppParser<'a> {
         if Self::is_plain_ctor(a) && Self::is_plain_ctor(b) {
             return Self::member_param_tys(a) == Self::member_param_tys(b);
         }
+        // D(xgcc SIGSEGV 阶段 C): 「同元数的普通成员函数定义」之间同样要比形参类型。
+        //
+        // `gcc/vec.h` 的 `vec<T>::iterate (unsigned, T *)` 与 `iterate (unsigned, T **)`
+        // 是本轮 xgcc 崩溃的直接病灶: 两枚定义的 (kind, 名, 元数) 完全相同, 身份键
+        // 认不出它们, 于是并回时丢掉先写的那枚 —— 而 `do_spec_1` 的
+        // `FOR_EACH_VEC_ELT (vec<char_p>, …)` 恰恰只用 `T *` 版, 调用点落到一枚
+        // **从未发射**的符号, `--version` 在 `putenv_COLLECT_AS_OPTIONS` 里 `call 0`。
+        //
+        // 为什么现在敢留两枚 (修前实测留两枚会掉到 45/54): 那时的「使用」记号在
+        // 名字查找处就把**重载集第一枚**记进 `odr_used`, 于是未被调用、且对结构体
+        // 实参非法的 `T *` 版成员体被实例化 (`*ptr = 0`)。sema 侧现在改由调用点
+        // 决议后如实登记 (见 `odr_used_sym_of`), 未被调用的那一版体不再实例化
+        // ([temp.inst]/8), 两枚定义并存是安全的。
+        if Self::is_plain_member_fn(a) && Self::is_plain_member_fn(b) {
+            return Self::member_param_tys(a) == Self::member_param_tys(b);
+        }
         true
+    }
+
+    /// 这一位是不是「普通成员函数」(穿过任意层模板头链)。
+    fn is_plain_member_fn(d: &CppDecl) -> bool {
+        let mut cur = d;
+        while let CppDecl::Template { decl, .. } = cur {
+            cur = decl;
+        }
+        matches!(cur, CppDecl::MemberFn { .. })
     }
 
     /// 这一位是不是「**非模板**的构造」 (没有 `Template{..}` 头链的裸 `Ctor`)。

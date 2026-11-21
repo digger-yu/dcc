@@ -9232,10 +9232,17 @@ impl Sema {
         id
     }
 
-    /// D303: 一条 HIR 节点里有没有「被用到的函数符号」。三类:
+    /// D303: 一条 HIR 节点里有没有「被用到的函数符号」。两类:
     ///   * `Call` 的 `Direct` / `Virtual` 目标 —— 实打实的调用;
-    ///   * `MethodRef` —— 成员名作为值出现 (取函数指针、绑 `->*`)；
     ///   * `Global` 且符号是函数样 —— 函数名 decay 成指针 (初值表、实参都算使用)。
+    ///
+    /// `MethodRef` **不在此列** (D(xgcc SIGSEGV) 阶段 C): 它是在名字查找那一刻就
+    /// 铸出来的, `method` 带的是重载集的**第一个**候选 —— 真正的候选要等 `Call` 臂
+    /// 拿到实参后由 `refine_method_overload` 选。若在铸造处就记「使用」, 那枚可能
+    /// 从未被调用 (且对当前模板实参根本不合法) 的成员体会被实例化: `gcc/vec.h` 的
+    /// `vec<T>::iterate (unsigned, T *)` 成员体 `*ptr = 0` 对 `T = 结构体` 非法,
+    /// 而调用点只调 `iterate (unsigned, T **)`。选中的那一枚由外层 `Call` 节点
+    /// (`HirCallee::Direct/Virtual`) 在同一座漏斗里如实登记, 使用信息不丢。
     ///
     /// 构造/析构**不在这里**: 它们走 `HirCallee::{Constructor,Destructor}` 与
     /// `Construct`/`Destroy`, 只带 `ClassId` 不带符号 (隐式构造/析构由对象生命周期
@@ -9246,7 +9253,6 @@ impl Sema {
                 HirCallee::Direct(sym) | HirCallee::Virtual { method: sym, .. } => Some(*sym),
                 _ => None,
             },
-            HirExprKind::MethodRef { method, .. } => Some(*method),
             HirExprKind::Global(sym) => match self.get_symbol(*sym) {
                 Some(s)
                     if matches!(
