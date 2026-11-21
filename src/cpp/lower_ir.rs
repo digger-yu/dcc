@@ -13025,7 +13025,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
                         // 调用成员析构函数（base variant，因为成员是完整子对象）
                         let class_sym = self.lowerer.get_symbol(member_class.as_symbol())?;
-                        let dtor_name = format!("{}_dtor_base", class_sym.name);
+                        // D(xgcc): 用**链接名**而不是源名。命名空间里的类 (`std::string`)
+                        // 两枚名字不同 (`linkage_name = std_string`, `name = string`), 而
+                        // 定义侧 (`lower_dtor_def` 走 `symbol_name`) 发的是前者 —— 这里拿
+                        // `name` 就拼出 `string_dtor_base`, 链接期 undefined, 调用点
+                        // `--unresolved-symbols=ignore-all` 之后是 `call 0`
+                        // (实测 dcc 版 xgcc 的隐式析构里 `string_dtor_base` 无定义)。
+                        let dtor_name =
+                            format!("{}_dtor_base", self.lowerer.symbol_name(class_sym));
                         let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
                         let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
@@ -13065,7 +13072,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     let base_ptr = self.compute_member_ptr(this.clone(), offset, &base_ptr_ty)?;
 
                     let base_sym = self.lowerer.get_symbol(base_class.as_symbol())?;
-                    let dtor_name = format!("{}_dtor_base", base_sym.name);
+                    // 与成员那一支同一条口径: 类名取**链接名** (D(xgcc) 注释见上)。
+                    let dtor_name = format!("{}_dtor_base", self.lowerer.symbol_name(base_sym));
                     let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
                     let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 
@@ -13104,7 +13112,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     )?;
 
                     let vbase_sym = self.lowerer.get_symbol(vbase_class.as_symbol())?;
-                    let dtor_name = format!("{}_dtor_base", vbase_sym.name);
+                    // 同上: 链接名口径 (D(xgcc))。
+                    let dtor_name = format!("{}_dtor_base", self.lowerer.symbol_name(vbase_sym));
                     let fn_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
                     let callee_op = Operand::FnAddr(dtor_name, fn_ty);
 

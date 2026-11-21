@@ -16513,6 +16513,55 @@ impl Sema {
                     match init {
                         Some(e) => {
                             let mut raw = self.build_expr(e)?;
+                            // D(xgcc double-free) [dcl.init]/17.6.2 + [class.copy.elision]/1:
+                            // 类类型的 copy-initialization (`T x = e;`) 若目标类能收下 `e`
+                            // (拷贝/移动构造或转换构造), 结果对象必须由那枚构造**就地**
+                            // 建出来。旧路径把 `e` 先变成一枚 T 临时量, 再按字节把它拷进
+                            // x —— 对「自己拥有堆缓冲」的类就是同一条指针释放两次:
+                            // 实测 dcc 编出的 xgcc 在
+                            // `jobserver_info::jobserver_info` 的
+                            // `string js_needle = "--jobserver-auth=";` 上
+                            // `free(): double free detected in tcache 2`。
+                            if let CxxType::Class(class_id) = &var_ty {
+                                // 花括号初值另有既有路径 (`try_list_init_construction` /
+                                // `emit_agg_place`); 这里只接「一个表达式」的 copy-init。
+                                if !matches!(e, CppExpr::InitList(_)) {
+                                    let (chosen, ctor_args) = self.plan_ctor_args(
+                                        *class_id,
+                                        vec![raw],
+                                        std::slice::from_ref(e),
+                                    )?;
+                                    if chosen.is_some() {
+                                        let local_expr = self
+                                            .add_expr(HirExprKind::Local(sym), var_ty.clone());
+                                        let place_expr = self.add_expr(
+                                            HirExprKind::AddressOf(local_expr),
+                                            CxxType::ptr(Box::new(var_ty.clone())),
+                                        );
+                                        let construct_expr = self.ctor_init_expr(
+                                            *class_id,
+                                            place_expr,
+                                            chosen,
+                                            ctor_args,
+                                            true,
+                                        );
+                                        let decl_stmt = self.add_stmt(HirStmtKind::Decl {
+                                            symbol: sym,
+                                            init: None,
+                                        });
+                                        let construct_stmt =
+                                            self.add_stmt(HirStmtKind::Expr(construct_expr));
+                                        return Ok(self.add_stmt(HirStmtKind::Compound(vec![
+                                            decl_stmt,
+                                            construct_stmt,
+                                        ])));
+                                    }
+                                    // 没有可收下的构造 (聚合): 交回下面原路径, 复用已构建
+                                    // 的那一枚表达式, 不重求初值 (否则 `T x = f();` 会调用
+                                    // 两次)。
+                                    raw = ctor_args.first().copied().unwrap_or(raw);
+                                }
+                            }
                             // D491 + D516: 纯数据聚合 / 数组的列表初值由 `emit_agg_place`
                             // 逐叶子写，那一层不问语义判据、也不跑源端转换 —— 在声明圈沿
                             // 已展开的 HIR 列表**问并交付**一次。
