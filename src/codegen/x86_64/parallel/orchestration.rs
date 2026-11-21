@@ -894,7 +894,6 @@ mod tests {
             pending_data_rel_tails: vec![],
             pending_sib_data_rels: vec![],
             pending_data_rels_with_off: vec![],
-            pending_tls_rels: vec![],
             label_addr_refs: vec![],
             pending_custom_sec_rels: vec![],
             pushsection_code_ranges: vec![],

@@ -9539,6 +9539,7 @@ mod tests {
             128,
             false,
             false,
+            false, // undef_builtins
             0,
         );
         assert!(out.diags.is_empty(), "{:?}", out.diags);
@@ -13883,6 +13884,7 @@ int ok = 1;\n";
             128,
             false,
             false, // warn_undef
+            false, // undef_builtins
             0,     // opt_level
         );
         let e0210_count = out.diags.iter().filter(|d| d.code == "E0210").count();
