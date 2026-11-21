@@ -8766,16 +8766,8 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         place_id: HirExprId,
         src_id: HirExprId,
     ) -> Result<Operand, LowerIrError> {
-        let obj_ty = self.lowerer.lower_type(&CxxType::Class(class))?;
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(obj_ty)));
         let addr = self.lower_expr(place_id)?;
-        let dst = self.fresh_syn("elided_init_dst", ptr_ty.clone());
-        self.push_inst(Inst {
-            dest: Some(dst.clone()),
-            kind: InstKind::Cast { ty: ptr_ty, e: addr },
-            span: dummy_span(),
-        });
-        self.store_elided_result_into(class, Operand::Var(dst), src_id)?;
+        self.store_elided_result_into(class, addr, src_id)?;
         Ok(Operand::Void)
     }
 
@@ -8798,11 +8790,24 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 obj_ty
             )));
         }
+        // 目标地址必须先归一到「指向本类」的指针类型。placement new 那一格的地址
+        // 来自 `static_cast<void *>(buf)`，交付的是 `void *`；直接对它发
+        // `InstKind::Store` 会在 C 侧降成 `*(void *) = …`，被 C IR 校验判成
+        // «invalid use of void expression»（d559 夹具的 `::new (buf) P (mk ())`）。
+        // 归一放在这座唯一交付里，三个调用点（局部/成员、分配 new、placement new）
+        // 不再各自记得先 cast。
+        let ptr_ty = Type::Ptr(Box::new(QualType::new(obj_ty)));
+        let dst_typed = self.fresh_syn("elided_init_dst", ptr_ty.clone());
+        self.push_inst(Inst {
+            dest: Some(dst_typed.clone()),
+            kind: InstKind::Cast { ty: ptr_ty, e: dst },
+            span: dummy_span(),
+        });
         let value = self.lower_operand_for_target(&class_ty, src_id)?;
         self.push_inst(Inst {
             dest: None,
             kind: InstKind::Store {
-                e: dst,
+                e: Operand::Var(dst_typed),
                 src: value,
                 is_volatile: false,
             },
@@ -11764,12 +11769,22 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ///
     /// 末级叶子前调用 `run_condition_exit` (销毁条件里的临时量), 与 `lower_while` 等
     /// 原本「`lower_truth` 之后、`set_term` 之前」的同口径一致; 空 `cond_exit` 时跳过。
+    ///
+    /// `D647` 的二修: 条件里带 `&&` / `||` 时, 只有**求值完整个条件**的那条边才算全表达
+    /// 式末。`a && b` 的左支为真时只是「继续求 b」, 不能就地销毁 —— 从前三条递归调用
+    /// 都无条件 `run_condition_exit`, 于是一条 `for` 条件每个真轮会毁两次 (实测 d647
+    /// 夹具 `for-body` 一格 dcc `dtors=13` / g++ `12`)。两条 `*_exit` 旗说明本支的
+    /// 真/假边是不是整个条件的出口: 只有旗为真的那条边才走清理块, 另一条直连。
+    /// 顶层的三条循环调用都是 `(true, true)`, 因此「单一叶子条件」的块形状不变
+    /// (`while-rounds` 那种头块直接分支到体/出口的形态仍是重建层的输入)。
     fn lower_cond_br(
         &mut self,
         cond_id: HirExprId,
         true_bb: &str,
         false_bb: &str,
         cond_exit: &[HirStmtId],
+        exit_true: bool,
+        exit_false: bool,
     ) -> Result<(), LowerIrError> {
         let e = self.get_expr(cond_id)?;
         match &e.kind {
@@ -11779,10 +11794,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 rhs: r,
             } => {
                 // a && b: 先求 a; 假 → 短路出口, 真 → 继续求 b。
+                // 左支的真边只是「继续」, 假边才是整个条件的假出口。
                 let mid = self.unique_bb("and_mid");
-                self.lower_cond_br(*l, &mid, false_bb, cond_exit)?;
+                self.lower_cond_br(*l, &mid, false_bb, cond_exit, false, exit_false)?;
                 self.current_bb = mid;
-                self.lower_cond_br(*r, true_bb, false_bb, cond_exit)
+                self.lower_cond_br(*r, true_bb, false_bb, cond_exit, exit_true, exit_false)
             },
             HirExprKind::BinaryOp {
                 op: BinaryOp::LogicalOr,
@@ -11790,21 +11806,56 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 rhs: r,
             } => {
                 // a || b: 先求 a; 真 → 短路出口(整体真), 假 → 继续求 b。
+                // 左支的假边只是「继续」, 真边才是整个条件的真出口。
                 let mid = self.unique_bb("or_mid");
-                self.lower_cond_br(*l, true_bb, &mid, cond_exit)?;
+                self.lower_cond_br(*l, true_bb, &mid, cond_exit, exit_true, false)?;
                 self.current_bb = mid;
-                self.lower_cond_br(*r, true_bb, false_bb, cond_exit)
+                self.lower_cond_br(*r, true_bb, false_bb, cond_exit, exit_true, exit_false)
             },
             _ => {
                 let v = self.lower_truth(cond_id)?;
-                if !cond_exit.is_empty() {
+                if cond_exit.is_empty() || (exit_true && exit_false) {
+                    // 两边都是出口 (或没有要销毁的东西): 保持历史形状 ——
+                    // 叶子块自己销毁后直接 Branch, 循环头/出口边都还是重建层认得的
+                    // 「头块直接 je exit」。
+                    if !cond_exit.is_empty() {
+                        self.run_condition_exit(cond_exit)?;
+                    }
+                    self.set_term(Terminator::Branch {
+                        cond: v,
+                        t: true_bb.to_string(),
+                        f: false_bb.to_string(),
+                    });
+                } else if exit_true {
+                    // 只有真边结束整个条件: 真边走清理块, 假边直连继续求值。
+                    let clean = self.unique_bb("cond_exit_true");
+                    self.set_term(Terminator::Branch {
+                        cond: v,
+                        t: clean.clone(),
+                        f: false_bb.to_string(),
+                    });
+                    self.current_bb = clean;
                     self.run_condition_exit(cond_exit)?;
+                    self.set_term(Terminator::Jump(true_bb.to_string()));
+                } else if exit_false {
+                    // 只有假边结束整个条件 (即 `a && b` 的左支)。
+                    let clean = self.unique_bb("cond_exit_false");
+                    self.set_term(Terminator::Branch {
+                        cond: v,
+                        t: true_bb.to_string(),
+                        f: clean.clone(),
+                    });
+                    self.current_bb = clean;
+                    self.run_condition_exit(cond_exit)?;
+                    self.set_term(Terminator::Jump(false_bb.to_string()));
+                } else {
+                    // 两边都只是「继续求值」: 全表达式还没结束, 不销毁。
+                    self.set_term(Terminator::Branch {
+                        cond: v,
+                        t: true_bb.to_string(),
+                        f: false_bb.to_string(),
+                    });
                 }
-                self.set_term(Terminator::Branch {
-                    cond: v,
-                    t: true_bb.to_string(),
-                    f: false_bb.to_string(),
-                });
                 Ok(())
             },
         }
@@ -11835,7 +11886,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.current_bb = cond_bb.clone();
         // 内联短路: 循环头块直接分支到循环体 / 出口, 让重建层正确识别循环出口边
         // (见 [`Self::lower_cond_br`] 注释的死循环根因)。
-        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
+        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit, true, true)?;
 
         // 循环体
         self.break_stack.push(end_bb.clone());
@@ -11893,7 +11944,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
 
         // cond: true -> body, false -> end
         self.current_bb = cond_bb.clone();
-        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
+        self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit, true, true)?;
 
         self.current_bb = end_bb;
         Ok(())
@@ -11936,7 +11987,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.current_bb = cond_bb.clone();
         if let Some(cond_id) = cond {
             // 内联短路 (见 [`Self::lower_cond_br`]); 无条件循环走下方 Jump。
-            self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit)?;
+            self.lower_cond_br(cond_id, &body_bb, &end_bb, cond_exit, true, true)?;
         } else {
             // 无条件循环
             self.set_term(Terminator::Jump(body_bb.clone()));
@@ -17830,9 +17881,11 @@ mod tests {
     }
 
     /// `D647`/`D649` 的形状件（降级侧）：条件那一圈的销毁只许**一座**
-    /// (`run_condition_exit`)。直接读者四处 = `lower_if` / `lower_cond_br` 的叶子
+    /// (`run_condition_exit`)。直接读者六处 = `lower_if` / `lower_cond_br` 的叶子
     /// （`lower_while` / `lower_do_while` / `lower_for` 的 cond 共用这一座，
-    /// 短路递归也落在它的叶子上）/ `lower_for` 的 step / `lower_switch`；两条 EH 预扫
+    /// 短路递归也落在它的叶子上）/ `lower_for` 的 step / `lower_switch`，外加
+    /// `lower_cond_br` 里**单边出口**的两条清理块（`a && b` 左支的假边 / `a || b`
+    /// 左支的真边：只有那一侧结束整个全表达式，另一侧继续求值）；两条 EH 预扫
     /// 各自都要读新字段（漏一条，对象在清理集合里一直留到函数末，展开路径多毁一条）；
     /// 反向件是**语句边界那张表没被放宽** —— 条件走自己的座，「漏毁」与「时机」两轴
     /// 并成一张表就再没人说得出哪一格是谁负责。
@@ -17845,7 +17898,7 @@ mod tests {
             .unwrap_or(src);
         for (what, needle, want) in [
             ("冲刷条件那一圈那一座", concat!("fn run_condition_", "exit("), 1),
-            ("它的读者", concat!("self.run_condition_", "exit("), 4),
+            ("它的读者", concat!("self.run_condition_", "exit("), 6),
             ("清理集合预扫的条件那一圈", "eh_collect_cleanup_sites(hir, cond_exit,", 4),
             ("清理集合预扫的 step 那一圈", "eh_collect_cleanup_sites(hir, inc_exit,", 1),
             ("析构名单预扫的条件那一圈", "for s in cond_exit {", 4),
