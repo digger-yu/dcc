@@ -21281,7 +21281,18 @@ impl<'a> CppParser<'a> {
                 continue;
             }
             // Regular statement inside an arm
-            cur_stmts.push(self.parse_stmt()?);
+            //
+            // D44 同 `parse_body`: 语句表达式 `({...})` 里的块语句必须落在**本条语句**
+            // 之前。switch 的 case body 不走 `parse_body`, 旧写法让 obstack 宏
+            // (`obstack_1grow` / `obstack_grow`) 的 prelude 一路泄漏到外层的
+            // `parse_body`, 也就是整条 switch/while **之前** —— 于是那些 case 体
+            // 在每轮循环都被执行一遍。实测 `gcc.cc::do_spec_1`: `%O` 的 ".o" 被追加
+            // 在每个字符前, 规格展开成 `.o.o.o.o-.om.ot...`, xgcc 报
+            // "switch ... does not start with -"。
+            let prelude_mark = self.stmt_prelude.len();
+            let stmt = self.parse_stmt()?;
+            cur_stmts.extend(self.stmt_prelude.drain(prelude_mark..));
+            cur_stmts.push(stmt);
         }
         // Push last arm
         if cur_expr.is_some() || !cur_stmts.is_empty() {

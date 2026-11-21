@@ -1051,7 +1051,17 @@ fn rebuild_bb(
             } else {
                 None
             };
-            let path_stop = join.as_deref().or(stop_at);
+            // 停止点必须取「先遇到的那个」。本层给出的 `join` 不一定比外层 `stop_at`
+            // 更近: 若外层停止点在上游 (`stop_at` 可达 `join`)，臂在到达 `join` 之前
+            // 一定先经过它，必须停在那里把控制交回外层。旧写法 `join.or(stop_at)` 让
+            // 内层 join 无条件覆盖外层停止点，于是内层臂把外层续体内联进自己这一支，
+            // 兄弟臂再因 `visited` 拿空 —— 实测 `if(c){if(d)return;f(1);}f(2);` 中
+            // c==false 路径整体丢掉 f(2)（xgcc `end_going_arg` 的 `store_arg` 即此）。
+            let path_stop = match (join.as_deref(), stop_at) {
+                (Some(j), Some(s)) if j != s && can_reach_block(s, j, func) => Some(s),
+                (Some(j), _) => Some(j),
+                (None, s) => s,
+            };
             if std::env::var("DCC_LOOPDBG").is_ok() {
                 eprintln!(
                     "[loopdbg] branch bb={bb_name} t={t} f={f} join={join:?} stop_at={stop_at:?} outer_loop={:?}",

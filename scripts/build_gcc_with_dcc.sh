@@ -315,9 +315,13 @@ declare -A EXTRA=(
     # intl.cc 由 GCC Makefile 的 CFLAGS-intl.o 注入 -DLOCALEDIR=\"$(localedir)\"；
     # 不补这一格，gcc/intl.cc 里的 LOCALEDIR 会是未声明标识符。
     [intl]='-DLOCALEDIR="/usr/share/locale"'
-    # gcc.cc 由 GCC Makefile 的 DRIVER_DEFINES 注入下列 -D；dcc 复现构建必须补齐，
-    # 否则 spec_version / spec_host_machine / CONFIGURE_SPECS 等会沦为未声明标识符。
-    [gcc]='-DDEFAULT_TARGET_VERSION="15.3.0" -DDEFAULT_TARGET_MACHINE="x86_64-pc-linux-gnu" -DDEFAULT_REAL_TARGET_MACHINE="x86_64-pc-linux-gnu" -DCONFIGURE_SPECS="" -DSTANDARD_STARTFILE_PREFIX="/lib/" -DSTANDARD_EXEC_PREFIX="/usr/lib/gcc/" -DSTANDARD_LIBEXEC_PREFIX="/usr/libexec/gcc/" -DSTANDARD_BINDIR_PREFIX="/usr/bin/" -DTOOLDIR_BASE_PREFIX="/usr/" -DACCEL_DIR_SUFFIX="/accel" -DTOOL_INCLUDE_DIR="/usr/include" -DNATIVE_SYSTEM_HEADER_DIR="/usr/include" -DBASEVER="15.3.0"'
+    # gcc.cc 由 GCC Makefile 的 DRIVER_DEFINES (build/gcc/Makefile:2635) 注入下列 -D；
+    # dcc 复现构建必须**逐字**对齐该展开值，否则配置期常量会改变 driver 的路径决策。
+    # 特别注意 TOOLDIR_BASE_PREFIX：真实值是 libsubdir_to_prefix (../../../) 这类
+    # **相对**路径；写成 "/usr/" 会让 gcc.cc:5522 的
+    # `gcc_assert (!IS_ABSOLUTE_PATH (tooldir_base_prefix))` 直接触发，
+    # 而断言报告路径自身又因 error 钩子未装好而 call 0 —— 表现为“--version 段错误”。
+    [gcc]='-DSTANDARD_STARTFILE_PREFIX="../../../" -DSTANDARD_EXEC_PREFIX="/usr/local/lib/gcc/" -DSTANDARD_LIBEXEC_PREFIX="/usr/local/libexec/gcc/" -DDEFAULT_TARGET_VERSION="15.3.0" -DDEFAULT_REAL_TARGET_MACHINE="x86_64-pc-linux-gnu" -DDEFAULT_TARGET_MACHINE="x86_64-pc-linux-gnu" -DSTANDARD_BINDIR_PREFIX="/usr/local/bin/" -DTOOLDIR_BASE_PREFIX="../../../" -DACCEL_DIR_SUFFIX="" -DCONFIGURE_SPECS="" -DTOOL_INCLUDE_DIR="/usr/local/lib/gcc/x86_64-pc-linux-gnu/15.3.0/../../../x86_64-pc-linux-gnu/include" -DNATIVE_SYSTEM_HEADER_DIR="/usr/include" -DBASEVER="15.3.0"'
 )
 mkdir -p "$OUT/extra"
 for s in "${SRCS[@]}"; do
