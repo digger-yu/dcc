@@ -9731,6 +9731,41 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         ctor,
                     )?;
                 }
+            } else {
+                // 标量 placement new 与 D418 的标量 `new` 同一条轴: `::new (slot) T (obj)`
+                // 的初始化子必须**写到给定地址**。旧代码只认类类型, 非类这一支整枚 `args`
+                // 被丢掉, 只算出地址不落值 —— 实测 `vec<T>::quick_push` 的
+                // `::new (static_cast<void*>(slot)) T (obj)` 之后元素仍是 0,
+                // xgcc `diagnostic_context::color_init` 遍历 m_output_sinks 解引用空 sink
+                // 段错误。零值只问 `zero_scalar_operand`, 不另写宽度判据。
+                let ir_ty = self.lowerer.lower_type(ty)?;
+                let target_ptr_ty = Type::Ptr(Box::new(QualType::new(ir_ty.clone())));
+                let typed_place = self.fresh_syn("typed_place", target_ptr_ty.clone());
+                self.push_inst(Inst {
+                    dest: Some(typed_place.clone()),
+                    kind: InstKind::Cast {
+                        ty: target_ptr_ty,
+                        e: ptr_val.clone(),
+                    },
+                    span: dummy_span(),
+                });
+                let value = match args.first() {
+                    Some(init_id) => self.lower_expr(*init_id)?,
+                    None => zero_scalar_operand(&ir_ty).ok_or_else(|| {
+                        LowerIrError::Internal(format!(
+                            "placement new: no zero operand for {ir_ty:?}"
+                        ))
+                    })?,
+                };
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::Store {
+                        e: Operand::Var(typed_place),
+                        src: value,
+                        is_volatile: false,
+                    },
+                    span: dummy_span(),
+                });
             }
 
             // 把 void* / 其他指针类型 cast 到目标类型指针
