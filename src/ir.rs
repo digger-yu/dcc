@@ -4644,8 +4644,10 @@ int main(void) { return fa() + fb(); }
             "D742: 补 CONST 那一座判据只许一份"
         );
         assert_eq!(
+            // 合并后 `parse_func_ptr_inner_inner` 并进 `process_star_chain_iterative`，
+            // 两处同形的 VarDecl 收成一处 ⇒ 11 → 9（仍覆盖所有 VarDecl 构造点）。
             pcode_only.matches("quals: self.d742_decl_quals").count(),
-            11,
+            9,
             "D742: 十一处 VarDecl 的 quals 全走这座（九处带本条声明自己的 attrs 快照、两处读旗）"
         );
     }

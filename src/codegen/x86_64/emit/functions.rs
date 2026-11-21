@@ -827,10 +827,21 @@ impl Codegen {
         // 的纪律一致, 这里在**函数级**补这一笔: 任一 size>0 的聚合按值返回的 TU 都
         // 多留一个槽 (直接 `return 局部变量;` 走 var_offset 直载、不物料化的情况会
         // 多预留 16B, 无害 —— 少预留才会 E1128)。
-        if matches!(
-            f.ret_ty,
-            Type::Struct(..) | Type::Union(..) | Type::Array(..)
-        ) && f.ret_ty.size() > 0
+        // 返回类型还要覆盖 **ABI 本身走 sret** 的那些 (整数内型 `_Complex` 被
+        // `abi_classes` force 成 Memory 类): 它们的返回转换 (`gen_complex_return` →
+        // `materialize_value_slot`) 会在 sret 区分配 16B 槽, 而 `max_sret_bytes`
+        // 同样看不到返回级物料化。漏这一笔时帧不够高, 第一个槽直接压在
+        // `sret_ptr_off` 上 —— 保存的隐藏指针被分量值覆盖, 返回时按那个值写内存
+        // (`_Complex float` → `_Complex int` 的返回函数 rc=139)。
+        if f.ret_ty.size() > 0
+            && (matches!(
+                f.ret_ty,
+                Type::Struct(..)
+                    | Type::Union(..)
+                    | Type::Array(..)
+                    | Type::Complex(_)
+                    | Type::Imaginary(_)
+            ) || Self::needs_memory_return(&f.ret_ty))
         {
             sret_need += Self::sret_slot_bytes(f.ret_ty.size().max(16) as i64);
         }

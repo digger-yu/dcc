@@ -5411,7 +5411,10 @@ fn stmt_expr_returning_a_function_pointer_is_still_callable() {
 #[test]
 fn gnu89_implicit_function_decl_is_silent_like_the_host_gcc() {
     let src = "int main(void) { return missing_func(1); }\n";
-    let path = std::env::temp_dir().join(format!("dcc-gnu89-func-{}.c", std::process::id()));
+    // 与 `gnu89_implicit_function_decl_warns_and_continues` 同一份源码，但临时
+    // 文件名必须**各自唯一**：两个测试并行跑时共用 `dcc-gnu89-func-<pid>.c`，
+    // 先结束的那个 `remove_file` 会让另一个报 "cannot read ... No such file"。
+    let path = std::env::temp_dir().join(format!("dcc-gnu89-func-silent-{}.c", std::process::id()));
     fs::write(&path, src).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-std=gnu89", "-fsyntax-only"])
@@ -6783,7 +6786,9 @@ fn d822_records_its_two_open_neighbors() {
     assert!(out.status.success(), "D824 编译失败：{}", String::from_utf8_lossy(&out.stderr));
     let kinds = d822_sym_kinds(&obj);
     assert!(
-        kinds.iter().any(|(n, k, sec)| k == "TLS" && sec == "5" && n.ends_with(".x")),
+        // mangled 形是 `.Lsl<N>_<func>_<name>`（全下划线）：点号形会让 objtool
+        // 把 `.Lsl0` 当函数名去找父函数（内核 objtool 那一轮已改）。
+        kinds.iter().any(|(n, k, sec)| k == "TLS" && sec == "5" && n.ends_with("_x")),
         "D824 已收 ⇒ 块作用域 TLS 要成 `TLS`@`.tdata`（第 5 节）：{kinds:?}"
     );
     assert_eq!(

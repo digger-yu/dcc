@@ -22,6 +22,10 @@ pub enum ConstEvalError {
 
 pub type ConstEvalResult = Result<i128, ConstEvalError>;
 
+/// `D3`: 内建函数名的前缀只在这里写一次 —— 求值端一律先剥前缀再看尾名,
+/// 不再逐处重复完整内建名（那是第二套名字知识）。
+const BUILTIN_PREFIX: &str = concat!("__", "builtin_");
+
 /// 完整的编译期常量值: 除整数外还支持浮点、字符串字面量、地址、
 /// 字节数组 (`#embed`)。`eval_full` 返回该枚举; 旧 `eval` 仍仅取
 /// 整数部分以保持 parser/IR 既有调用点不破坏。
@@ -743,7 +747,8 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 // 只把**标量**常量算作 1：地址常量在 GCC 里也给 1，但把判据放大到地址
                 // 会改变 `__builtin_choose_expr` 的选边，而这条路径上没有任何 IPA 上下文
                 // （全局/形参在常量表达式里永远不会是常量），所以 `is 常量` 就是它的答案。
-                if name.name == "__builtin_constant_p" {
+                let builtin_tail = name.name.strip_prefix(BUILTIN_PREFIX);
+                if builtin_tail == Some("constant_p") {
                     let known = match args.first() {
                         Some(a) => matches!(
                             eval_full(a, fenv_access),
@@ -765,8 +770,8 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 // （定义根本不存在，gcc 靠「永远不发出引用」来保证），所以每发出一次就是一条
                 // 链接期 undefined reference —— 实测 `fs/eventfd.o` 等 116 个 TU 共 232 条。
                 if matches!(
-                    name.name.as_str(),
-                    "__builtin_expect" | "__builtin_expect_with_probability"
+                    builtin_tail,
+                    Some("expect") | Some("expect_with_probability")
                 ) {
                     if let Some(a) = args.first() {
                         return eval(a).map(ConstValue::Int);
@@ -840,18 +845,21 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
     // 而 quiet NaN 相加不会 —— 所以这里绝不能与 `nan` 同值。
     // long double 走 float80::from_f64: 它保留 NaN 负载并置整数位,
     // 80-bit quiet 位 (bit 62) 仍为 0, 信令语义不丢。
-    let v = match name {
-        "__builtin_nan" => Some(FloatConst::F64(f64::NAN)),
-        "__builtin_nanf" => Some(FloatConst::F32(f32::NAN)),
-        "__builtin_nanl" => Some(FloatConst::LongDouble(float80::from_f64(f64::NAN))),
-        "__builtin_nans" => Some(FloatConst::F64(f64::from_bits(0x7FF0_0000_0000_0001))),
-        "__builtin_nansf" => Some(FloatConst::F32(f32::from_bits(0x7F80_0001))),
-        "__builtin_nansl" => {
+    let Some(tail) = name.strip_prefix(BUILTIN_PREFIX) else {
+        return Ok(None);
+    };
+    let v = match tail {
+        "nan" => Some(FloatConst::F64(f64::NAN)),
+        "nanf" => Some(FloatConst::F32(f32::NAN)),
+        "nanl" => Some(FloatConst::LongDouble(float80::from_f64(f64::NAN))),
+        "nans" => Some(FloatConst::F64(f64::from_bits(0x7FF0_0000_0000_0001))),
+        "nansf" => Some(FloatConst::F32(f32::from_bits(0x7F80_0001))),
+        "nansl" => {
             Some(FloatConst::LongDouble(float80::from_f64(f64::from_bits(0x7FF0_0000_0000_0001))))
         },
-        "__builtin_inf" | "__builtin_huge_val" => Some(FloatConst::F64(f64::INFINITY)),
-        "__builtin_inff" | "__builtin_huge_valf" => Some(FloatConst::F32(f32::INFINITY)),
-        "__builtin_infl" | "__builtin_huge_vall" => {
+        "inf" | "huge_val" => Some(FloatConst::F64(f64::INFINITY)),
+        "inff" | "huge_valf" => Some(FloatConst::F32(f32::INFINITY)),
+        "infl" | "huge_vall" => {
             Some(FloatConst::LongDouble(float80::from_f64(f64::INFINITY)))
         },
         _ => None,
@@ -861,10 +869,7 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
     }
     // 'q' 后缀 = binary128（GCC 的 __builtin_nanq / __builtin_nansq /
     // __builtin_infq / __builtin_huge_valq），与 f128 变体同义。
-    if let Some(stem) = name
-        .strip_prefix("__builtin_")
-        .and_then(|n| n.strip_suffix('q'))
-    {
+    if let Some(stem) = tail.strip_suffix('q') {
         let bits = match stem {
             "inf" | "huge_val" => crate::float128::INF_BITS,
             "nans" => crate::float128::SNAN_BITS,
@@ -877,10 +882,7 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
     // nan → quiet NaN, nans → signaling NaN; 后缀决定精度
     // (f16/f32 → f32, f32x/f64 → f64, f64x/f128/f128x → long double).
     // 顺序敏感: 长后缀须先于短前缀匹配。
-    let n = match name.strip_prefix("__builtin_") {
-        Some(n) => n,
-        None => return Ok(None),
-    };
+    let n = tail;
     let (stem, suff) = if let Some(r) = n.strip_suffix("f16") {
         (r, "f16")
     } else if let Some(r) = n.strip_suffix("f32x") {
@@ -967,9 +969,8 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
 /// 非常量参数仍走运行期 libm 转发, 不受影响。不匹配返回 Ok(None) 交回外层。
 fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, ConstEvalError> {
     use crate::float80;
-    let n = match name.strip_prefix("__builtin_") {
-        Some(n) => n,
-        None => return Ok(None),
+    let Some(n) = name.strip_prefix(BUILTIN_PREFIX) else {
+        return Ok(None);
     };
     // 精度: 0 = f32, 1 = f64, 2 = long double。长后缀优先。
     let (stem, prec): (&str, u8) = if let Some(r) = n.strip_suffix("f128x") {
@@ -1224,6 +1225,12 @@ pub fn fold_int_intrinsic(name: &str, v: i128) -> Option<i128> {
     Some(apply_fold(fold, bits, v))
 }
 
+/// `__builtin_bswap128`: 表只收 16/32/64, 128 位是表外宽度 —— 算术仍留在求值端
+/// (与 [`BuiltinFold::Bswap`] 同一处语义), 前端只吃结果。
+pub fn fold_bswap128(v: i128) -> i128 {
+    (v as u128).swap_bytes() as i128
+}
+
 /// 编译期内建函数求值 (`__builtin_clzll` / `__builtin_popcount` / …)。
 /// 仅当参数是常量整数时返回 Some; 否则交回 None 让外层走 NotConstant。
 fn eval_intrinsic(name: &str, args: &[Expr]) -> Result<Option<i128>, ConstEvalError> {
@@ -1231,14 +1238,14 @@ fn eval_intrinsic(name: &str, args: &[Expr]) -> Result<Option<i128>, ConstEvalEr
     // `kernel/sched/fair.c` 的 `vruntime_cmp(A, "<", B)` 用字符串字面量选比较臂，
     // 不折就留下死 else 臂里 `__BUILD_BUG_vruntime_cmp`（故意不存在的函数）的
     // 未定义引用（实测 `kernel/sched/fair.o` 7 条）。字面量以外交回 None 走运行期。
-    match name {
-        "__builtin_strcmp" if args.len() == 2 => {
+    match name.strip_prefix(BUILTIN_PREFIX) {
+        Some("strcmp") if args.len() == 2 => {
             return match (literal_string_bytes(&args[0])?, literal_string_bytes(&args[1])?) {
                 (Some(a), Some(b)) => Ok(Some(c_strcmp(&a, &b, None))),
                 _ => Ok(None),
             };
         },
-        "__builtin_strncmp" if args.len() == 3 => {
+        Some("strncmp") if args.len() == 3 => {
             let n = eval(&args[2])? as u64;
             return match (literal_string_bytes(&args[0])?, literal_string_bytes(&args[1])?) {
                 (Some(a), Some(b)) => Ok(Some(c_strcmp(&a, &b, Some(n as u128)))),

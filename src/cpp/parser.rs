@@ -33551,9 +33551,12 @@ export template <class T> struct B {};\n";
     }
 
     #[test]
-    fn stmt_local_inline_aggr_with_member_fn_stays_clean_reject() {
-        // 守卫: 体里只能有纯数据成员。带成员函数/基类的内联定义拉平到文件作用域后
-        // `this` 与名称解析都不成立, 必须退回干净拒绝。
+    fn stmt_local_inline_aggr_hoists_member_fn_but_rejects_nested_type() {
+        // D1178 的上游口径: 局部类的成员只要是数据成员 / 成员函数 / 构造 / 析构 /
+        // using / typedef / static_assert 就可提升 (GCC `diagnostic-format-sarif.cc`
+        // 的 `escape_nonascii_renderer` 正是这一形)。两半各钉一面:
+        // 带成员函数的匿名聚合**要**提升并拿到唯一名; 带嵌套类型的仍干净拒绝
+        // (拉平作用域后无法保证按名唯一)。
         let src = b"int f() {\n\
             struct { int x; int get() { return x; } } s;\n\
             return 0;\n\
@@ -33561,10 +33564,24 @@ export template <class T> struct B {};\n";
         let mut p = CppParser::new(src, "t.cpp");
         let decls = p.parse_top_level().unwrap();
         assert!(
+            hoisted_anon_type_names(&decls)
+                .iter()
+                .any(|n| n.starts_with("__anon_aggr_")),
+            "带成员函数的内联定义按 D1178 必须能提升: {:?}",
+            hoisted_anon_type_names(&decls)
+        );
+
+        let nested = b"int g() {\n\
+            struct { struct Inner { int y; } n; int x; } s;\n\
+            return 0;\n\
+        }";
+        let mut p = CppParser::new(nested, "t.cpp");
+        let decls = p.parse_top_level().unwrap();
+        assert!(
             !hoisted_anon_type_names(&decls)
                 .iter()
                 .any(|n| n.starts_with("__anon_aggr_")),
-            "带成员函数的内联定义不得被前置: {:?}",
+            "带嵌套类型的内联定义必须仍被干净拒绝: {:?}",
             hoisted_anon_type_names(&decls)
         );
     }
@@ -36944,8 +36961,8 @@ mod toplevel_paren_disambiguation_tests {
         }
     }
 
-    /// `D669` 形状件：括号组之后的数组后缀一座问法、五条臂各读一次；
-    /// 组装所指数组类型那一圈也只有一座（四臂 + 形参数组调整 D104 共用）。
+    /// `D669` 形状件：括号组之后的数组后缀一座问法、六条臂各读一次；
+    /// 组装所指数组类型那一圈也只有一座（各臂 + 形参数组调整 D104 共用）。
     #[test]
     fn d669_paren_group_array_suffix_has_one_source_and_five_readers() {
         let code = include_str!("parser.rs")
@@ -36959,9 +36976,9 @@ mod toplevel_paren_disambiguation_tests {
         );
         assert_eq!(
             code.matches("self.parse_paren_group_array_suffix(").count(),
-            5,
-            "D669: 读者是五处 —— 全局变量、形参、局部探针、类成员探针、typedef 别名；\
-             少一处就是那一臂照旧把 `[` 当垃圾"
+            6,
+            "D669: 读者是六处 —— 全局变量、形参函数指针、形参括号声明符（`int (row)[3]`）、\
+             局部探针、类成员探针、typedef 别名；少一处就是那一臂照旧把 `[` 当垃圾"
         );
         assert_eq!(
             code.matches("fn wrap_pointee_array_dims(").count(),

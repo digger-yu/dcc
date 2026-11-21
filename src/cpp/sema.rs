@@ -11695,8 +11695,14 @@ impl Sema {
                     None if {
                         fn sizeof_type_operand(e: &CppExpr) -> bool {
                             match e {
-                                CppExpr::Sizeof(SizeofArg::Type(_))
-                                | CppExpr::Alignof(SizeofArg::Type(_)) => true,
+                                CppExpr::Sizeof(SizeofArg::Type(_)) => true,
+                                // `alignof` 只有**依赖型**操作数才配走 D216 的未知
+                                // 边界兜底; 非依赖的 `alignof (void)` / 函数类型是
+                                // 硬错误 (g++ 拒), 折不出就如实报, 不许静默成
+                                // 「未知边界」把整条声明收下。
+                                CppExpr::Alignof(SizeofArg::Type(t)) => {
+                                    Sema::is_dependent_type(t)
+                                },
                                 // D1112: `sizeof (T) * N` (gcc/vec.h:1699 的
                                 // `m_data[sizeof (T) * N]`) —— 同一族依赖型常量,
                                 // 折不出值时同样按未知边界放行, 不硬错。
@@ -15032,10 +15038,14 @@ impl Sema {
                 // 只判 Class 返回值: 引用返回 (`int &gr()`) 是左值, 必须放过;
                 // 标量返回 (`int *q = &gi(7);`) 今天已由降级层拒绝 (结论与 gcc 一致,
                 // 只是文案不同一档), 扩大到它会把模板体里依赖类型的一形一起误伤。
-                if matches!(
-                    self.hir.exprs[operand_id.0].kind,
-                    HirExprKind::Call { .. }
-                ) && matches!(operand_ty, CxxType::Class(_))
+                // 类右值的**子对象**同样是右值 ([expr.ref]/1 的值类别沿成员链传播):
+                // `&gt().a` 里 `gt().a` 是 xvalue, g++ 同样拒。判据沿成员/基类调整链
+                // 追溯到「按值返回类的调用」为止 (引用返回是左值, 标量返回无此问题)。
+                if self.operand_is_class_prvalue(operand_id)
+                    || (matches!(
+                        self.hir.exprs[operand_id.0].kind,
+                        HirExprKind::Call { .. }
+                    ) && matches!(operand_ty, CxxType::Class(_)))
                 {
                     return Err("taking address of rvalue".to_string());
                 }
@@ -21798,6 +21808,24 @@ impl Sema {
             },
             Some(e) => denoted_object_is_const(&e.ty),
             None => false,
+        }
+    }
+
+    /// `&e` 的操作数是否落在「按值返回类的调用」的**子对象链**上。
+    ///
+    /// 值类别沿成员访问 / 基类调整 / 显式转换传播 ([expr.ref]/1): `gt().a` 是
+    /// xvalue, 与 `gt()` 本身同侧 (`&` 要求左值, g++ 两形都拒)。追溯在**调用**
+    /// 处收口: 只有返回类型真的是 `Class` 才算右值 —— 引用返回 (`T&`) 是左值,
+    /// 依赖类型 (`T`) 在这里不是 `Class`, 模板体不会被误伤。
+    fn operand_is_class_prvalue(&self, id: HirExprId) -> bool {
+        match &self.hir.exprs[id.0].kind {
+            HirExprKind::Call { .. } => matches!(self.hir.exprs[id.0].ty, CxxType::Class(_)),
+            HirExprKind::FieldAccess { object, .. }
+            | HirExprKind::MethodRef { object, .. }
+            | HirExprKind::BaseCast { object, .. }
+            | HirExprKind::VBaseAdjust { object, .. } => self.operand_is_class_prvalue(*object),
+            HirExprKind::Cast { expr, .. } => self.operand_is_class_prvalue(*expr),
+            _ => false,
         }
     }
 
@@ -31117,10 +31145,12 @@ mod tests {
             1,
             "D539: 档位阶梯只许有一座定义 (三条决议臂共用)"
         );
+        // 两处: 档位表本体, 以及档位那一问自己给出的答案 (它必须按名字返回该档)。
+        // 三条决议臂若各自再抄一份, 那里才会出现第三处 —— 那正是本件守的坏形。
         assert_eq!(
             code.matches(concat!("ParamArgRank::", "PtrUpcast,")).count(),
-            1,
-            "D539: 新档只在档位表里写一次; 三条臂各自再抄一份就是三处会分岔的真源"
+            2,
+            "D539: 新档只许在档位表与档位那一问里各写一次; 三条臂再抄一份就是分岔的真源"
         );
         assert_eq!(
             code.matches(concat!("for &tier in &PARAM_ARG_", "RANK_LADDER[2..] {")).count(),
@@ -37402,11 +37432,13 @@ struct E { A a; C c; Node n; };
             let hits = src.matches(needle).count();
             assert_eq!(hits, want, "D423: {what} 必须恰好 {want} 份, 实际 `{needle}` 出现 {hits} 次");
         }
-        // 一圈不许绕过真源自己算使用点。
+        // 一圈不许绕过真源自己算使用点。四处: `with_site` 的拼写、QUALFAIL 打点,
+        // 以及两条 `*_TRACE` 诊断打点 (conv-trace / referr) —— 后两者同样读这座
+        // 真源, 不是自己另算一份。
         let direct = src.matches(concat!("self.use_", "site()")).count();
         assert!(
-            direct <= 2,
-            "D423: `use_site()` 只许在 `with_site` 内与 QUALFAIL 打点处被直接调用, 实际 {direct} 处"
+            direct <= 4,
+            "D423: `use_site()` 只许在 `with_site` / QUALFAIL / 两条 trace 打点处被直接调用, 实际 {direct} 处"
         );
     }
 

@@ -111,6 +111,19 @@ impl Codegen {
             return;
         }
         let src_ty = e.ty();
+        // 同内型的 `_Complex` → `_Complex` 不改变值表示: 源已按 complex rvalue
+        // 约定交付 (`rax = 分量对地址`), 直接转发。**不能**落
+        // `gen_same_size_bitcast` —— 那条把 rax 当**标量值**抄进临时槽, 于是把
+        // 地址写进分量对 (`(__complex__ int)4i` 的实部会变成栈地址, 实测
+        // `complex_inner_matrix.c` 的 BACK-CX-I 打出 0x7ffc…)。
+        if let Type::Complex(dc) = ty {
+            if let Type::Complex(sc) = &src_ty {
+                if sc.base == dc.base {
+                    self.gen_expr(e, dst);
+                    return;
+                }
+            }
+        }
         // [conv.bool]/1：到 `bool` 的转换**只有一条实现** —— 与「该类型的零」做不等比较。
         // 过去这条由下面两个通用臂代管：整型/指针走窄化 (`and dst,0xFF`)，浮点走
         // `emit_float_to_unsigned`（截断再 `and 0xFF`），于是 `(bool)3.5` 得 3、

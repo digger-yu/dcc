@@ -81,8 +81,12 @@ impl Codegen {
     /// 复数实虚部同为零的语义）。
     fn gen_logic_operand_flags(&mut self, e: &Expr, dst: u8) {
         self.gen_expr_decay(e, dst);
-        if matches!(e.ty(), Type::Float | Type::Double | Type::Complex(_)) {
-            self.emit_truth_flags(&e.ty());
+        // 判据只问「值通道」真源: `long double` / `_Float128` / `_Imaginary` 的值
+        // 都不在 GP 里, 漏掉它们就会落进下面的 `test dst` —— 比的是 rax 残值
+        // (实测 `volatile long double vl; vl || vi` 左真时返回 0)。
+        let ty = e.ty();
+        if self.is_scalar_float_channel_ty(&ty) || matches!(ty, Type::Complex(_)) {
+            self.emit_truth_flags(&ty);
             return;
         }
         use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;

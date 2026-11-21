@@ -5,7 +5,9 @@
  *      `undefined reference to '___once_key'`（实测全树 47 个对象）。
  *   B) static_key_enabled() 的 `__builtin_types_compatible_p` 守卫必须折成假，
  *      死支里那条 `trap_wrong_branch()` 不许留下引用。 */
-typedef _Bool bool;
+/* C23 起 `bool` 是关键字，`typedef _Bool bool;` 在默认档（gnu23）非法；
+   本夹具只关心 asm 立即数指向 mangled static，用独立拼写保住内核语义。 */
+typedef _Bool kern_bool;
 
 struct static_key {
 	int enabled;
@@ -14,7 +16,7 @@ struct static_key_true {
 	struct static_key key;
 };
 
-extern bool trap_wrong_branch(void);
+extern kern_bool trap_wrong_branch(void);
 extern int static_key_count(struct static_key *s);
 
 #define DEFINE_STATIC_KEY_TRUE(name) \

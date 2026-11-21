@@ -930,8 +930,7 @@ impl Codegen {
                     self.gen_expr(arg, Self::EVAL_BASE);
                     self.mov(1, 0); // rcx = rax (复数带地址)
                     self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
-                } else if matches!(arg, Expr::CompoundLit { .. })
-                    || Self::rvalue_is_buffer_addr(arg)
+                } else if Self::rvalue_is_buffer_addr(arg)
                 {
                     // 内存交付的聚合源: gen_expr 后 rax 里是**缓冲地址** (复合字面量 /
                     // 返 memory 类的 `f()` / 缓冲区交付的 `va_arg` / 链式赋值与

@@ -1997,12 +1997,16 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 return arg.map(|v| match name.as_str() {
-                    "__builtin_clzll" => (v as u64).leading_zeros() as usize,
-                    "__builtin_clz" => (v as u32).leading_zeros() as usize,
-                    "__builtin_ctzll" => (v as u64).trailing_zeros() as usize,
-                    "__builtin_ctz" => (v as u32).trailing_zeros() as usize,
-                    // ilog2: 向下取整的二进制对数
-                    _ => (usize::BITS - 1 - (v as usize).leading_zeros()) as usize,
+                    // D3: clz/ctz 的宽度与算术都问那张唯一的表，前端不再自己算。
+                    "__builtin_clz" | "__builtin_clzll" | "__builtin_ctz" | "__builtin_ctzll" => {
+                        crate::const_eval::fold_int_intrinsic(&name, v as i128)
+                            .unwrap_or_default() as usize
+                    },
+                    // ilog2: 向下取整的二进制对数 = 63 - clzll(v)
+                    _ => 63usize.saturating_sub(
+                        crate::const_eval::fold_int_intrinsic("__builtin_clzll", v as i128)
+                            .unwrap_or(64) as usize,
+                    ),
                 });
             }
             self.skip_balanced_call();
@@ -7265,6 +7269,7 @@ let d719_void_asm2 = self.skip_asm_label().is_some() || pre_attrs.register_name.
                     // Use decl_quals (from after *) for pointer types.
                     let var_q = self.d899_with_typeof(self.d899_written_quals(&ty));
                     self.register_var_qual(&name_for_decl.name, var_q);
+                    decl_q = Some(var_q);
                 }
                 let init = self.parse_expr_bp(2)?;
                 // `D730`：整枚初值是复合字面量 ⇒ 换成它带的那一枚初始化列。
@@ -22538,45 +22543,18 @@ self.fold_array_dim(e)
                                     saved;
                             }
                         }
-                        // __builtin_bswap16/32/64/128: 字节序反转 (编译期)
-                        if matches!(
-                            name.name.as_str(),
-                            "__builtin_bswap16"
-                                | "__builtin_bswap32"
-                                | "__builtin_bswap64"
-                                | "__builtin_bswap128"
-                        ) {
+                        // `__builtin_bswap128`: 表只收 16/32/64, 128 位是表外宽度;
+                        // 算术仍在求值端 ([`crate::const_eval::fold_bswap128`]),
+                        // 前端不再自己按字节翻转。
+                        if name.name.as_str() == "__builtin_bswap128" {
                             if let TokKind::Number = self.cur.kind {
-                                // 先折再吃 token（同 __builtin_abs 臂）：折不动就把
-                                // Number 原样留给普通调用路径。
                                 if let Some(v) = crate::const_eval::eval_int_lit(&self.cur.text) {
                                     self.advance();
                                     if self.expect(TokKind::RParen, "')'") {
-                                        let bits: u128 = v as u128;
-                                        let result = match name.name.as_str() {
-                                            "__builtin_bswap16" => {
-                                                (bits as u16).swap_bytes() as i128
-                                            },
-                                            "__builtin_bswap32" => {
-                                                (bits as u32).swap_bytes() as i128
-                                            },
-                                            "__builtin_bswap128" => bits.swap_bytes() as i128,
-                                            _ => (bits as u64).swap_bytes() as i128,
-                                        };
-                                        // 折叠结果类型必须与内建返回类型一致:
-                                        // 统一标 int 会在赋值时把 bswap64/128 的
-                                        // 高位 (及 128 位结果) 截掉。
-                                        let rty = match name.name.as_str() {
-                                            "__builtin_bswap16" | "__builtin_bswap32" => {
-                                                Type::UInt
-                                            },
-                                            "__builtin_bswap128" => Type::UInt128,
-                                            _ => Type::ULong,
-                                        };
                                         e = Expr::Int {
-                                            v: result,
+                                            v: crate::const_eval::fold_bswap128(v),
                                             span: sp.clone(),
-                                            ty: rty,
+                                            ty: Type::UInt128,
                                         };
                                         continue;
                                     }
@@ -22589,40 +22567,8 @@ self.fold_array_dim(e)
                         // (pr85156)。统一交给 codegen 的 gen_builtin 处理,
                         // 那里会先发射 args[1] 的 side effect, 再发射 args[0]
                         // 作为返回值, 语义与 GCC 一致。
-                        // __builtin_popcount / __builtin_popcountl / __builtin_popcountll
-                        if matches!(
-                            name.name.as_str(),
-                            "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll"
-                        ) {
-                            if let TokKind::Number = self.cur.kind {
-                                let lit = self.cur.text.clone();
-                                // 先尝试常量折叠, 失败则回退到普通函数调用
-                                if let Some(v) = crate::const_eval::eval_int_lit(&lit) {
-                                    // 保存状态, 以便回退
-                                    let saved_cur = self.cur.clone();
-                                    let saved_peek = self.peek.clone();
-                                    let saved_pos = self.lex.pos;
-                                    let saved_line = self.lex.line;
-                                    let saved_col = self.lex.col;
-                                    self.advance();
-                                    if self.expect(TokKind::RParen, "')'") {
-                                        let n = if v >= 0 { v as u64 } else { !v as u64 };
-                                        e = Expr::Int {
-                                            v: n.count_ones() as i128,
-                                            span: sp.clone(),
-                                            ty: int_t(),
-                                        };
-                                        continue;
-                                    }
-                                    // 期望 ) 失败, 恢复状态
-                                    self.cur = saved_cur;
-                                    self.peek = saved_peek;
-                                    self.lex.pos = saved_pos;
-                                    self.lex.line = saved_line;
-                                    self.lex.col = saved_col;
-                                }
-                            }
-                        }
+                        // popcount 一族已由上面的 `fold_int_intrinsic` 走表折掉
+                        // (宽度/算术同一真源), 这里不再另写一份。
                     }
                     // __builtin_convertvector(expr, type): 第二个实参是**类型名**
                     // （GCC / clang 扩展），不是表达式。普通实参循环把它当表达式
