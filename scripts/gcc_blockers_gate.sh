@@ -50,15 +50,25 @@ tlog="$(mktemp)"
 # 排在它前面的那些二进制 (实测漏掉了整个 tests/cpp_abi_gcc_cross_check.rs 组:
 # 3 个 group 测试失败)。基线不完整 ⇒ 门禁会漏报。
 cargo test --release --no-fail-fast 2>&1 | tee "$tlog" | grep -E '^test result:' | tail -5
-# 失败清单: 从每个 "failures:" 段里抓, 去重排序
-awk '/^failures:$/{f=1;next} /^test result/{f=0} f&&/^    /{sub(/^ +/,"");print}' "$tlog" \
-    | sort -u > /tmp/gate_failures.txt
+# 测试目标**编译不过**时一行 `test result` 都没有, 旧解析只能得到空清单, 于是
+# 「无新增失败」是一句空话 (实测 `d466cb99` 之后三个 `#[cfg(test)]` 编译错误
+# 被这样吞掉, 直到 `babeea7f` 才恢复)。只要日志里出现 "could not compile"
+# 就当场判失败, 不再让「跑不起来」冒充「跑过了」。
+if grep -q 'could not compile' "$tlog"; then
+    fail "测试目标编译失败, 见 $tlog"
+fi
+# 失败清单: rust libtest 的 "failures:" 段**第一块**是测试名 (4 空格 + 不含空白的
+# 名字), 后面跟一个空行; 再往后的 `---- name stdout ----` 与断言输出不是名字。
+# 旧解析一直收到下一个 `test result` 才停, 会把断言输出里的缩进行也当成测试名
+# (实测一份失败日志能收出 2 万条假名字)。
+awk '/^failures:$/{f=1;next} f&&/^$/{f=0;next} f&&/^    [^ ]+$/{sub(/^ +/,"");print}' "$tlog" \
+    | LC_ALL=C sort -u > /tmp/gate_failures.txt
 base_n=$(wc -l < "$BASELINE")
 now_n=$(wc -l < /tmp/gate_failures.txt)
 echo "    基线失败 $base_n 条 / 本次失败 $now_n 条"
 if [[ -f "$BASELINE" ]]; then
-    newf="$(comm -23 /tmp/gate_failures.txt <(sort "$BASELINE"))"
-    gonef="$(comm -13 /tmp/gate_failures.txt <(sort "$BASELINE"))"
+    newf="$(LC_ALL=C comm -23 /tmp/gate_failures.txt <(LC_ALL=C sort "$BASELINE"))"
+    gonef="$(LC_ALL=C comm -13 /tmp/gate_failures.txt <(LC_ALL=C sort "$BASELINE"))"
     if [[ -n "$newf" ]]; then
         fail "新增失败 $(printf '%s\n' "$newf" | grep -c . ) 条:"
         printf '%s\n' "$newf" | sed 's/^/      + /'
