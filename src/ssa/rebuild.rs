@@ -351,6 +351,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         subst: &subst,
         visited: &mut visited,
         env: &mut env,
+        hard_stop: None,
     };
     let decl_end = items.len();
     if flat {
@@ -749,6 +750,20 @@ struct RebuildCtx<'a> {
     visited: &'a mut HashSet<String>,
     /// SSA 变量名 → 当前活跃的 SSA 版本, 随 phi / 指令赋值推进
     env: &'a mut HashMap<String, SsaVar>,
+    /// 本层的**硬停止点**: 重建走到这个块就立即返回, 由调用方在结构语句之后
+    /// 统一发一次。
+    ///
+    /// 与 `stop_at` 分开的理由: `stop_at` 只在直线条带区生效
+    /// (`loop_ctx.is_none()`, 见 `rebuild_bb` 开头), 而这里要管的是**循环体内**的
+    /// `switch`。D(xgcc hang): `gcc.cc::process_command` 里
+    /// `for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }`
+    /// 的 case 臂沿 `Jump` 把**switch 之后的续体**内联进了 case 体 ——
+    /// 续体里的 `break` 属于外层 `for`, 嵌进 case 体后改绑到 `switch`, 循环永不
+    /// 退出 (dcc 编出的 xgcc 带任意输入文件即死循环)。
+    /// case 臂重建时把「switch 的汇聚块」挂在 `hard_stop` 上: 各臂在这里收尾并补
+    /// `Stmt::Break`, 续体由本层在 `Stmt::Switch` 之后发一次, `break` 的词法归属
+    /// 因此与源码一致。
+    hard_stop: Option<String>,
 }
 
 /// 重建后的 case 体是否已经自己终止 (return/break/continue/goto)。
@@ -791,6 +806,12 @@ fn rebuild_bb(
     let subst = cx.subst;
     // 步数闸门（见 `DEFAULT_REBUILD_STEPS`）：一旦作废就逐层立即返回，重建结果由调用方丢弃。
     if account_rebuild_step() {
+        return;
+    }
+    // 硬停止点 (见 [`RebuildCtx::hard_stop`]): 本层只管到它之前, 它本身由调用方在
+    // 结构语句 (switch) 之后发一次。位置在任何发射之前, 且**不看** `loop_ctx` ——
+    // 这正是它与 `stop_at` 的分工。
+    if cx.hard_stop.as_deref() == Some(bb_name) {
         return;
     }
     // C++ 零成本异常：落地垫块**不得被结构化重建消费**。它只由 unwinder 按 `.text`
@@ -1091,6 +1112,7 @@ fn rebuild_bb(
                                 subst: &then_subst,
                                 visited: &mut *cx.visited,
                                 env: &mut then_env,
+                                hard_stop: cx.hard_stop.clone(),
                             },
                             &mut then_items,
                             loop_ctx,
@@ -1111,6 +1133,7 @@ fn rebuild_bb(
                             subst: &then_subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
                         loop_ctx,
@@ -1140,6 +1163,7 @@ fn rebuild_bb(
                                 subst: &else_subst,
                                 visited: &mut *cx.visited,
                                 env: &mut else_env,
+                                hard_stop: cx.hard_stop.clone(),
                             },
                             &mut else_items,
                             loop_ctx,
@@ -1160,6 +1184,7 @@ fn rebuild_bb(
                             subst: &else_subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
                         loop_ctx,
@@ -1231,6 +1256,25 @@ fn rebuild_bb(
                 }
             };
             let mut cases = Vec::new();
+            // D(xgcc hang): switch 各臂**不得**把 switch 之后的续体内联进 case 体。
+            // 续体里的 `break` 属于外层循环 (或外层 switch); 嵌进本 switch 的 case 体
+            // 之后词法归属就变了 —— 实测 `gcc.cc::process_command` 的
+            // `for (...) { switch (...) { case OPT_c: have_c = 1; break; } if (have_c) break; }`
+            // 被重建成 case 体里的 `break` => 循环永不退出 (dcc 版 xgcc 编任何文件都
+            // 死循环)。汇聚块取后支配者 (与 [`branch_join`] 的第三条判据同源); 循环体内
+            // 只认「仍在 body_set 里 / 就是循环头」的汇聚点 —— 循环外的退出边已由
+            // `switch_edge_blocked` 交给 `rebuild_cycle` 的出口计划。
+            let switch_join: Option<String> = {
+                let ipdom = compute_ipdoms(func);
+                ipdom.get(bb_name).cloned().filter(|j| {
+                    j != bb_name
+                        && func.blocks.contains_key(j.as_str())
+                        && match loop_ctx {
+                            Some((lh, body_set)) => j == lh || body_set.contains(j),
+                            None => true,
+                        }
+                })
+            };
             // Each case branch rebuilds its path independently with its own
             // visited set, so that shared downstream blocks (e.g. switch_end)
             // are processed for each case rather than skipped on subsequent
@@ -1242,6 +1286,7 @@ fn rebuild_bb(
                 let mut case_visited = cx.visited.clone();
                 // `None`: 每条 case 自带 visited 副本, 链上的多入边块在各条
                 // case 路径里各自展开 (与旧行为一致), 因此不走 `stop_at` 机制。
+                // 续体的边界由 `hard_stop` 划 (见 [`RebuildCtx::hard_stop`])。
                 if switch_edge_blocked(target) {
                     target_items.push(BlockItem::Stmt(Stmt::Break {
                         span: func.span.clone(),
@@ -1255,6 +1300,7 @@ fn rebuild_bb(
                             subst: &target_subst,
                             visited: &mut case_visited,
                             env: &mut target_env,
+                            hard_stop: switch_join.clone(),
                         },
                         &mut target_items,
                         loop_ctx,
@@ -1298,6 +1344,7 @@ fn rebuild_bb(
                         subst: &def_subst,
                         visited: &mut def_visited,
                         env: &mut def_env,
+                        hard_stop: switch_join.clone(),
                     },
                     &mut def_items,
                     loop_ctx,
@@ -1324,6 +1371,14 @@ fn rebuild_bb(
                 prelude: vec![],
                 span: func.span.clone(),
             }));
+            // 续体在 `Stmt::Switch` **之后**发一次 —— 各臂一律在 `hard_stop` 处停下,
+            // 因此续体里的 `break`/`continue` 词法归属仍是外层循环 (D(xgcc hang))。
+            // 若它同时是本层的直线区停止点, 交给外层发, 与本函数 `If` 那一臂同一口径。
+            if let Some(j) = switch_join {
+                if Some(j.as_str()) != stop_at {
+                    rebuild_bb(&j, cx, out, loop_ctx, stop_at);
+                }
+            }
         },
     }
 }
@@ -1554,6 +1609,7 @@ fn rebuild_cycle(
                             subst: &then_subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
                         lctx,
@@ -1568,6 +1624,7 @@ fn rebuild_cycle(
                             subst: &then_subst,
                             visited: &mut *cx.visited,
                             env: &mut then_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut then_items,
                         lctx,
@@ -1587,6 +1644,7 @@ fn rebuild_cycle(
                             subst: &else_subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
                         lctx,
@@ -1601,6 +1659,7 @@ fn rebuild_cycle(
                             subst: &else_subst,
                             visited: &mut *cx.visited,
                             env: &mut else_env,
+                            hard_stop: cx.hard_stop.clone(),
                         },
                         &mut else_items,
                         lctx,
@@ -1648,6 +1707,7 @@ fn rebuild_cycle(
                     subst: &entry_subst,
                     visited: &mut *cx.visited,
                     env: &mut entry_env,
+                    hard_stop: cx.hard_stop.clone(),
                 },
                 &mut body_items,
                 Some((header, &body_bbs_set)),
