@@ -2,7 +2,7 @@
 
 > 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
 > 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-21 · HEAD `b9d986cc` · 工作树含本轮 D1186 改动。
+> 更新 2026-11-21 · HEAD `480a47ed` · 工作树干净。
 
 ## 验证
 
@@ -18,7 +18,7 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 |------|------|
 | A 版本阶段 | ✅ 全绿 |
 | B xgcc driver（54 TU） | ✅ **54 通过 / 0 失败 / 0 错误族**；xgcc 链接成功 |
-| C `xgcc --version` | ❌ 未达成（链接产物已生成，运行退出码 139） |
+| C `xgcc --version` | ✅ **达成**：退出码 0，首行 `xgcc (GCC) 15.3.0` |
 
 54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
 + `OBJS-libcommon-target` + `errors.cc` 为准。
@@ -26,7 +26,8 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 `gcc_blockers_gate.sh` 四段读数：编译 OK；cargo test 无新增失败；替身头
 自包含 53/53 + 全头集单 TU + 相链全过；54 TU 54/54 且 xgcc 链接成功
 （链接行补 `-lm`，`json-parsing.o` 的 `__issignalingf` 由 libm 提供）；
-`xgcc --version` 仍因 7093 条未解析符号在运行期 call 0（退出码 139）。
+`xgcc --version` 退出码 0，输出 `xgcc (GCC) 15.3.0`。剩余 6971 条未解析符号
+不在 `--version` 的调用路径上（多为尚未纳入 54 TU 的 gcc 库对象）。
 
 ## 基线与进展
 
@@ -41,8 +42,8 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 
 无。54 个 driver TU 全部编过；`diagnostic-format-sarif` 与 `diagnostic-path`
 的最后两层分别由 D1178（函数内局部类提升）与 D1186（按值嵌套类的成员体延后）
-闭合。剩余的是阶段 C：xgcc 已能链接，但 7093 条未解析符号使 `--version`
-运行期 call 0（退出码 139）—— 见「未闭合债务」。
+闭合。阶段 C 也已收尾：`xgcc --version` 退出码 0、首行 `xgcc (GCC) 15.3.0`；
+此前挡路的 `vec<T>::iterate` 两版类外定义见「本轮已闭合债务」第 7 条。
 
 ## 本轮已闭合债务
 
@@ -106,16 +107,34 @@ template-id 走独立路径不受影响。
 实例按声明使用点正常落在类之后。全量 54/54 通过，`gcc`/`vec`/`table`/
 `styled-string` 等敏感 TU 均无回归。
 
+### 6. D(xgcc SIGSEGV)：`vec::iterate` 两版同元数类外定义 + 只实例化被调用的成员体
+
+阶段 C 的 `--version` 崩在 `putenv_COLLECT_AS_OPTIONS` 的 `call 0`，病灶是两处叠加：
+
+* **parser**：`same_member_def` 的身份键只看 (种类, 名, 元数)，于是
+  `vec<T>::iterate (unsigned, T *)` 与 `iterate (unsigned, T **)` 被认成同一条，
+  并回时丢掉先写的那枚。`do_spec_1` 的 `FOR_EACH_VEC_ELT (vec<char_p>, …)` 恰好
+  只用 `T *` 版 ⇒ `gcc.o` 里只剩一条未解析引用。修法：两枚都带体的普通成员函数
+  按 `member_param_tys` 区分（例外只覆盖带体的那一对，声明/定义两半不受影响）。
+* **sema**：`odr_used_sym_of` 过去把 `MethodRef` 也记成「使用」—— 而它铸在名字
+  查找处，带的是重载集的**第一枚**。于是未被调用、且对结构体实参非法的
+  `T *` 版成员体（`*ptr = 0`）被实例化，正是「两枚都留」会掉到 45/54 的原因。
+  修法：`MethodRef` 不再登记；选中的那一枚由外层 `Call`
+  (`HirCallee::Direct/Virtual`) 在同一座漏斗里登记，未调用的体不再实例化
+  ([temp.inst]/8)。
+
+验证：`/tmp/dccbug/vecit{5,6,7,8}.cpp` 只发射被引用的重载；`gcc.o` 里
+`vec<char_p>::iterate` 的 `T*`/`T**` 两枚均为 `W`；全量 54/54、`xgcc --version`
+退出码 0。
+
 ## 未闭合债务
 
-### 阶段 C：xgcc 运行期未解析符号（7093 条）
+### 阶段 C 之后：xgcc 链接期未解析符号（6971 条）
 
-xgcc 已能链接（链接行补 `-lm` 后唯一一条硬错误
-`__issignalingf … DSO missing from command line` 消失），但链接器按
-`--warn-unresolved-symbols` 留下 7093 条未解析符号，`xgcc --version` 退出码 139
-（call 0）。下一步只需按 `$OUT/log/xgcc-link.log` 的 `undefined reference to`
-样本分组（主要应是 libcpp/libiberty/libbacktrace 等尚未纳入 54 TU 的库对象与
-dcc C++ 替身运行时缺项），不涉及编译前端。
+`--version` 路径上的符号已全部闭合，但 `--warn-unresolved-symbols` 仍留下
+6971 条未解析符号（多为尚未纳入 54 TU 的 gcc 库对象：`build1`、`bitmap_clear`、
+libcpp/libbacktrace 等）。它们只有当 driver 真正走到对应代码路径时才会暴露
+（call 0），不属于 `--version` 这一关。
 
 ## 反向判据记录（本轮试过、未采用）
 
@@ -134,8 +153,11 @@ dcc C++ 替身运行时缺项），不涉及编译前端。
 
 - 顶层折不动的初值**拒绝静默零初始化**；聚合 `InitList` 运行期逐成员写入未实现。
 - 阶段 A 的 `gcc (GCC) 15.3.0` 是版本检查器输出，非 gcc driver。
-- 全局收紧成员身份键（`member_param_tys`）、全局比形参类型、全局加模板头位，
-  均实测把 gcc/opts 打成 17/20 或制造 `vec_iterate` 未定义符号——例外必须锁到单个类名。
+- 全局收紧成员身份键（`member_param_tys`）本身不是病根：先前实测把 gcc/opts 打成
+  17/20、制造 `vec_iterate` 未定义符号，根源是 `MethodRef` 在名字查找处把重载集
+  第一枚记成 odr-used（见「本轮已闭合债务」第 6 条）。那一侧修好后，允许
+  「两枚都带体的同元数普通成员函数」按形参类型并存；但仍须限定在**带体**的那一对，
+  声明/定义两半与成员模板构造的宽松身份键不能动（D413 依赖它）。
 - `build_class_members` 第 2 遍不能整体上移（见上，48→39）。
 - `finalize_out` 的锚点/cap 不能全局调；只抬高单个类实例也会把它的消费者
   留在前面（本轮实测），必须与依赖边一起处理。
