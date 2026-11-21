@@ -24,7 +24,7 @@ missing-`cc1` error path.
 
 | Item | Value |
 |---|---|
-| dcc | this repository at `bf1b0ce2`; `cargo build --release -j8` → `target/release/dcc` (`dcc 0.1.0`) |
+| dcc | this repository at `ba9ad7c5`; `cargo build --release -j8` → `target/release/dcc` (`dcc 0.1.0`) |
 | GCC | 15.3.0 source tree `/root/gcc-15.3.0` (`gcc/BASE-VER` = 15.3.0); configured host tree `/root/gcc-15.3.0/build` |
 | Build dir | `/root/gcc-15.3.0/build-dcc-only` (54 driver objects + `genversion.o` + `version_probe.o` + `dccpp_runtime.o`) |
 | Compiler flags | `-std=gnu++14 -Ulikely -Uunlikely -DIN_GCC -fno-exceptions -fno-rtti -DHAVE_CONFIG_H`, plus the `-I` set taken from `gcc/Makefile` (script §3) |
@@ -263,7 +263,7 @@ the link flow; see §7 for the `cc1`-less case.)
 ```
 $ bash scripts/gcc_blockers_gate.sh --no-gcc
 [1] cargo build --release              OK
-[2] cargo test --release vs baseline   "no new failures" (see caveat below)
+[2] cargo test --release vs baseline   baseline 169 / current 169 — no new failures
 [3] shim_header_odr_check.sh           PASS=53 FAIL=0; single-TU OK; two-TU link OK,
                                        multiple definition=0
 [4] 54-TU build                        skipped (--no-gcc)
@@ -273,20 +273,15 @@ overall gate verdict                   PASS
 (The gate script itself prints its labels in Chinese; the readings above are
 translated. Its last line is `总判据 / 全部通过` = "overall verdict / all passed".)
 
-**Caveat on [2]:** the lib test target currently does not compile. Three
-pre-existing errors, introduced by `d466cb99` (an `origin/main` merge) and
-untouched by this cycle, are:
-
-* `src/codegen/x86_64/parallel/orchestration.rs:897` — `E0062`, duplicate
-  `pending_tls_rels` field;
-* `src/preproc.rs:9523` and `:13863` — `E0061`, `preprocess` takes 20 arguments,
-  19 supplied.
-
-The gate pipes `cargo test` through `grep`, so a build failure yields an empty
-failure list and the baseline comparison reports "0 new failures". The reading is
-therefore **vacuous today**; regression coverage for this cycle comes from the
-54-TU rebuild plus the fixtures in §4.4. Restoring the test target (and making the
-gate fail on a non-zero cargo exit) is listed in §7.
+**State of `[2]`.** The lib test target builds again (`babeea7f`). The suite comes
+out at **169** failing test names on this tree, and `scripts/baseline_test_failures.txt`
+was refreshed to exactly that set (`ba9ad7c5`); the previous 97-entry baseline
+predated `d466cb99`, after which the test target did not compile at all. The
+gate's parser was repaired in the same commit: it reads only the first
+`failures:` block (4-space indent, no internal whitespace, stopping at the blank
+line) instead of swallowing assertion output, and `[2]` now fails outright when
+the log contains `could not compile` — previously a build failure produced an
+empty list and a vacuous "no new failures".
 
 ## 5. Defects fixed in this cycle
 
@@ -444,11 +439,15 @@ Symptom: compiling any C file with the dcc-built driver aborted with
 * **sema** — `T x = e;` (copy-initialization) built a `T` temporary and then
   copied it into `x` **byte by byte**. For a class that owns a heap buffer
   (`std::string` in the dcc surrogate runtime), the temporary's destructor and
-  `x`'s destructor both freed the same pointer. Fixed by constructing the result
-  object in place with `plan_ctor_args` + `ctor_init_expr`
-  ([dcl.init]/17.6.2 + [class.copy.elision]/1). The initializer expression is
-  built once and reused when no constructor accepts it, so `T x = f ();` cannot
-  call `f` twice.
+  `x`'s destructor both freed the same pointer. The initializer still goes through
+  the legacy `coerce_to` path — that keeps the gcc wording for refusals and the
+  `explicit` rule — and only the final **transfer into the local** changes: if the
+  coerced value has the same class type and the class declares a copy/move
+  constructor, the local is built with `ctor_init_expr`
+  ([class.copy.elision]/1). Implicitly synthesized copies and PODs keep the byte
+  transfer. An earlier version that planned the constructor up front was rejected
+  because it changed four diagnostics/semantics tests (D462/D466 refusal wording,
+  `explicit` participating in copy-initialization).
 * **lower_ir** — member/base/virtual-base destructor calls were named from the
   class symbol's **source name** (`class_sym.name`). Namespaced classes have two
   different names: `std::string` has `name = "string"` and
@@ -508,11 +507,13 @@ and each is under 30 lines.
   sink pointer and calls 0). This is what crashes `xgcc -v` and the missing-`cc1`
   error path. Closing it means making layout computation independent of per-TU
   state; the successful compile path does not touch it.
-* **`cargo test` does not build at this HEAD** (§4.5): two `E0061` errors in
-  `src/preproc.rs` and one `E0062` in `src/codegen/x86_64/parallel/orchestration.rs`
-  are `#[cfg(test)]` code from `d466cb99`. The gate's `[2]` step produces an empty
-  failure list and therefore cannot detect regressions until this is fixed (the
-  gate should also fail on a non-zero cargo exit).
+* **The test baseline is a snapshot, not a clean slate.** 169 test names fail on
+  this tree (C declarator gaps, `cpp_abi_eh_group`, snapshot/parity cases …); they
+  are recorded in `scripts/baseline_test_failures.txt` and the gate only detects
+  **new** failures. To attribute this cycle's compiler changes, the suite was also
+  run on a reference worktree at `8c0966ad` carrying the same test-target fixes:
+  it produced exactly the same 169 names (0 introduced, 0 lost, including the four
+  copy-initialization tests discussed in §5.12).
 * **Weak-symbol merging is permissive.** `-z muldefs` lets the linker keep the
   first of several strong constant definitions. This is correct for value-equal
   compile-time constants, but an ODR violation between TUs would be silently
