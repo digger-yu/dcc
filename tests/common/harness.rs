@@ -696,6 +696,40 @@ pub(crate) fn tool_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 本机 gcc 若没装 sanitizer runtime（`-print-file-name=libasan_preinit.o`
+/// 只回名字、不回路径），返回发行版 gcc 库目录的 `-B` 参数；否则返回空。
+/// 供测试里**直接调用 gcc 链接**的那几处使用（dcc 自己链接时 driver 已兜底）。
+pub(crate) fn sanitizer_gcc_extra_args() -> Vec<String> {
+    let out = match Command::new("gcc")
+        .args(["-print-file-name=libasan_preinit.o"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists() {
+        return Vec::new();
+    }
+    let base = std::path::Path::new("/usr/lib/gcc/x86_64-linux-gnu");
+    let mut vers: Vec<String> = match std::fs::read_dir(base) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|v| {
+                let d = base.join(v);
+                d.join("libasan_preinit.o").exists() || d.join("libubsan_preinit.o").exists()
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    vers.sort();
+    match vers.last() {
+        Some(v) => vec![format!("-B{}/", base.join(v).display())],
+        None => Vec::new(),
+    }
+}
+
 pub(crate) fn qemu_runtime_target(
     name: &str,
     target: &str,
@@ -1887,7 +1921,12 @@ pub(crate) fn gdb_batch(exe: &std::path::Path, cmds: &[&str]) -> String {
         cmd.arg("-ex").arg(c);
     }
     // readelf/gdb 在本机 zh_CN.UTF-8 下会翻译固定文案，判据靠英文字面串，必须锁 C locale。
-    cmd.env("LC_ALL", "C").arg(exe);
+    // 开发环境可能把旧版 libstdc++ 挂在 LD_LIBRARY_PATH 上（agent 自带），gdb
+    // 启动即报 `GLIBCXX_3.4.30 not found` ⇒ 子进程里清掉它，用系统的运行时。
+    cmd.env("LC_ALL", "C")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .arg(exe);
     let out = cmd.output().expect("运行 gdb");
     format!(
         "{}{}",

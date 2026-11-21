@@ -20,6 +20,16 @@ use std::process::{Command, Stdio};
 mod harness;
 use harness::*;
 
+/// gcc 在本套件的 `LC_ALL=C` 环境里把诊断消息里的引号打成 ASCII（`'x'`），
+/// dcc 始终输出弯引号（`‘x’`）⇒ 两侧逐字对比前先统一成 ASCII。只动引号，
+/// 句子文字、行列号不受影响。
+fn ascii_quotes(s: &str) -> String {
+    s.replace('\u{2018}', "'")
+        .replace('\u{2019}', "'")
+        .replace('\u{201c}', "\"")
+        .replace('\u{201d}', "\"")
+}
+
 include!("integration/c_lang.rs");
 
 include!("integration/c_asm.rs");

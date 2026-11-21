@@ -3656,7 +3656,43 @@ fn push_sanitizer_link_deps(
 /// (此前这些符号不写入 .o, 链接“成功”但 call 落到地址 0, 运行即段错误)。
 /// kernel-* sanitizer 不透传宿主 asan/hwasan 运行时。
 fn host_sanitizer_flags(cfg: &Config) -> Vec<String> {
-    sanitizer_link_deps(cfg).0
+    let mut flags = sanitizer_link_deps(cfg).0;
+    // 宿主 cc 自己那套 sanitizer runtime 可能没装（本机 gcc 15.3 的
+    // `-print-file-name=libasan_preinit.o` 只回名字、不回路径）⇒ `-fsanitize=`
+    // 一次也没法链接。发行版 gcc 的 runtime 目录里有这些文件，同主版本 ABI
+    // 兼容 ⇒ 用 `-B` 把它挂进 start-file/runtime 搜索路径。
+    if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
+        if let Some(b) = sanitizer_runtime_b_dir() {
+            add_unique_string(&mut flags, b);
+        }
+    }
+    flags
+}
+
+/// 找一台带 sanitizer runtime 的 gcc 库目录（`libasan_preinit.o` / `libubsan_preinit.o`）。
+/// 宿主 cc 自己能解析这些文件时返回 `None`（保持原样）。
+fn sanitizer_runtime_b_dir() -> Option<String> {
+    let out = std::process::Command::new("gcc")
+        .args(["-print-file-name=libasan_preinit.o"])
+        .output()
+        .ok()?;
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if std::path::Path::new(&p).is_absolute() && std::path::Path::new(&p).exists() {
+        return None;
+    }
+    let base = std::path::Path::new("/usr/lib/gcc/x86_64-linux-gnu");
+    let mut vers: Vec<String> = std::fs::read_dir(base)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|v| {
+            let d = base.join(v);
+            d.join("libasan_preinit.o").exists() || d.join("libubsan_preinit.o").exists()
+        })
+        .collect();
+    vers.sort();
+    let v = vers.last()?;
+    Some(format!("-B{}/", base.join(v).display()))
 }
 
 /// 解析 host cc 驱动程序: 返回 (program, extra_args)。

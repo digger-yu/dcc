@@ -4373,9 +4373,10 @@ fn paren_decl_with_params_inside_parens_compiles_and_runs() {
         "paren-decl-params-inside",
         "struct entry { int (*call)(unsigned type); };\n\
          static struct entry tbl;\n\
-         typeof(tbl.call) (find(unsigned type)) { return (int)type + 1; }\n\
+         static int inc(unsigned type) { return (int)type + 1; }\n\
+         typeof(tbl.call) (find(unsigned type)) { return inc; }\n\
          int (plain(int a)) { return a - 1; }\n\
-         int main(void) { return (find(41) == 42 && plain(1) == 0) ? 0 : 1; }\n",
+         int main(void) { return (find(41)(41) == 42 && plain(1) == 0) ? 0 : 1; }\n",
     );
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
@@ -4485,7 +4486,9 @@ fn aligned_attribute_with_comparison_and_roundup_macro() {
 #[test]
 #[cfg(unix)]
 fn storage_class_after_typedef_return_type() {
-    let (output, exe) = run_compile_and_run(
+    // C23 起 `bool` 是关键字、`typedef _Bool bool;` 被 gcc 直接拒 ⇒ 这一形只在
+    // 它合法的档位跑（本站要测的是「存储类写在 typedef 名之后」的声明符路径）。
+    let (output, exe) = run_compile_and_run_flags(
         "olds-style-static-after-typedef",
         "typedef _Bool bool;\n\
          typedef unsigned int u32;\n\
@@ -4496,6 +4499,7 @@ fn storage_class_after_typedef_return_type() {
          u32 f3(struct b *w) { return 2; }\n\
          int main(void) { struct b w = {1};\n\
              return (int)(f1(&w) + f2(&w) + f3(&w)) - 4; }\n",
+        &["-std=gnu17"],
     );
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
@@ -6819,7 +6823,7 @@ fn d823_gcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
                 let (Ok(col), Ok(lin)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) else {
                     continue;
                 };
-                return Some((lin, col, line[pos + 9..].trim().to_string()));
+                return Some((lin, col, ascii_quotes(line[pos + 9..].trim())));
             }
         }
     }
@@ -6842,7 +6846,7 @@ fn d823_dcc_first_error(stderr: &str) -> Option<(u32, u32, String)> {
                     }
                 }
             }
-            return Some((lin, col, msg.trim().to_string()));
+            return Some((lin, col, ascii_quotes(msg.trim())));
         }
     }
     None
@@ -7109,7 +7113,7 @@ fn d721_dcc_first_error(stderr: &str, code: &str) -> Option<(u32, u32, String)> 
                     }
                 }
             }
-            return Some((lin, col, msg.trim().to_string()));
+            return Some((lin, col, ascii_quotes(msg.trim())));
         }
     }
     None
@@ -7495,7 +7499,7 @@ fn d838_dcc_diags(stderr: &str) -> Vec<(String, String, u32, u32)> {
                 }
                 _ => (0, 0),
             };
-            out.push((kind, msg, lin, col));
+            out.push((kind, ascii_quotes(&msg), lin, col));
         }
     }
     out
