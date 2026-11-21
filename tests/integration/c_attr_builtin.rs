@@ -3298,14 +3298,14 @@ fn attr_transparent_union_and_visibility_opts_match_gcc() {
 
 /// 分配器类属性（`malloc` / `alloc_size(1)` / `alloc_size(1,2)` /
 /// `assume_aligned(64)` / `warn_unused_result` / `sentinel` / `format_arg`）
-/// 作用在**只有声明、没有定义**的函数上：夹具的 `main` 只调用 `my_malloc`。
-/// 判据取「与宿主 gcc 逐名一致」这一条，实测 gcc 15.3 对同一份夹具的
-/// `.symtab` 只发 **一个** 未定义引用 `my_malloc` —— 其余七个纯声明、无任何
-/// 重定位指向的函数**不产生 UND 条目**（「声明过就该留个未定义引用」从来不是
-/// C 的链接语义，早期本判据把它当成期望，等于要求 dcc 与参考编译器相反）。
-/// 本条因此同时钉两向：属性必须被消化且不打断外部链接（`my_malloc` 必须在、
-/// `main` 必须已定义），以及替身头里几百个未调用的原型**不得**再统统变成
-/// 假 UND 把内置链接器淹成 E0302（D213 引用过滤的回归护栏，方向与旧断言相反）。
+/// 作用在**只有声明、没有定义**的函数上：夹具的 `main` 把八个名字各取一次
+/// 地址放进 `volatile` 表，因此它们都真供了重定位。判据取「与宿主 gcc 逐名
+/// 一致」这一条，实测 gcc 15.3 对同一份夹具的 `.symtab` 发出**恰好这八个**
+/// 未定义引用 —— 声明过但从未引用的名字（`never_called_here`）不产生 UND
+/// 条目（「声明过就该留个未定义引用」从来不是 C 的链接语义）。
+/// 本条因此同时钉两向：属性必须被消化且不打断外部链接（八个被引用的名字
+/// 全在、`main` 必须已定义），以及只声明未引用的原型**不得**变成假 UND 把
+/// 内置链接器淹成 E0302（D213 引用过滤的回归护栏）。
 #[test]
 #[cfg(unix)]
 fn attr_malloc_family_decls_keep_external_linkage() {
@@ -3321,9 +3321,18 @@ fn attr_malloc_family_decls_keep_external_linkage() {
     undef.sort();
     assert_eq!(
         undef,
-        vec!["my_malloc".to_string()],
-        "未定义引用集必须与 gcc 逐名一致：只有被重定位引用的 `my_malloc` 进表，\n\
-         其余七个只有声明的分配器/属性函数一个都不许出现"
+        vec![
+            "aligned_alloc".to_string(),
+            "check_permission".to_string(),
+            "combined_alloc".to_string(),
+            "execlp".to_string(),
+            "my_alloc".to_string(),
+            "my_calloc".to_string(),
+            "my_gettext".to_string(),
+            "my_malloc".to_string(),
+        ],
+        "未定义引用集必须与 gcc 逐名一致：只有被取地址引用的八个名字进表，\n\
+         从未引用的 `never_called_here` 一个都不许出现"
     );
     assert!(
         !undef.iter().any(|s| s == "never_called_here"),

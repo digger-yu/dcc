@@ -245,6 +245,15 @@ impl Codegen {
                 if matches!(ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
                     self.gen_expr(e, dst);
                     let struct_size = ty.size();
+                    // 空聚合（GNU `struct {}`，size 0）没有字节可搬，也无可访问成员：
+                    // 求值（完成调用副作用）后直接交一个「已取到地址」的答复即可。
+                    // 不得落到下面的物化带 —— 帧规划不会为它留复数带（见
+                    // `aggregate.rs::value_is_whole_copy` 的 size 0 早返），
+                    // 920928-5 的 `struct empty d = f();`（f 为函数指针参数）
+                    // 正是在这里 panic。
+                    if struct_size == 0 {
+                        return true;
+                    }
                     if struct_size > 16 {
                         // MEMORY 类: rax 已是被调方写入的 sret 缓冲地址
                         return true;
