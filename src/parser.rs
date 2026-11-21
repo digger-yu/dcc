@@ -17452,57 +17452,10 @@ self.fold_array_dim(e)
                 break;
             }
             // 内核宏 DECL_BUCKET_PARAMS 等使用 `size_t (name)` 在类型与参数名之间
-            // 加括号, 避免被预处理时替换为多 token 表达式. dcc 在 parse_type 之前
-            // 已经吞掉外层 __attribute__ 等, 但参数声明处的括号需要单独处理.
-            // 另一种情形: GNU 允许 `int (name)` 作为 `int name` 的语法变体
-            // (`(name)` 是 GNU/C11 允许的 declarator 形式).
-            if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Ident {
-                self.advance(); // (
-                let id = Ident {
-                    name: self.cur.text.clone(),
-                    span: self.cur.span.clone(),
-                };
-                self.advance(); // ident
-                if self.cur.kind == TokKind::RParen {
-                    self.advance();
-                }
-                // `void (cb)(struct inode *)`: 括号参数名后跟参数列表
-                // 等价于函数指针 `void (*cb)(struct inode *)`
-                if self.cur.kind == TokKind::LParen {
-                    self.advance(); // (
-                    let inner_params = self.parse_params()?;
-                    if !self.expect(TokKind::RParen, "')'") {
-                        return None;
-                    }
-                    let func_ty = Type::Func(
-                        Box::new(ty.into()),
-                        inner_params.iter().map(|p| p.ty.clone().into()).collect(),
-                    );
-                    ty = Type::Ptr(Box::new(func_ty.into()));
-                }
-                ps.push(Param {
-                    ty,
-                    name: Some(id),
-                    span: param_span,
-                    vla_dim: None,
-                    quals: QualifierFlags::NONE,
-                    home: None,
-                });
-                if self.cur.kind == TokKind::Comma {
-                    self.advance();
-                    if self.cur.kind == TokKind::Ellipsis {
-                        self.advance();
-                        self.last_variadic = true;
-                        break;
-                    }
-                    continue;
-                }
-                if self.cur.kind == TokKind::Ellipsis {
-                    self.advance();
-                    self.last_variadic = true;
-                }
-                break;
-            }
+            // 加括号, 避免被预处理时替换为多 token 表达式；`int (row)[3]` 也走这一形。
+            // 合并时这里曾留下上游的另一份 `(name)` 分支（只认随后的 `(params)`，
+            // 不吃 `[dims]` 也不交回共用尾巴）⇒ `int (row)[3]` 在 `[` 处炸
+            // `expected ')', got LBracket`。统一交给下面那条共用尾巴。
             // 括号包裹的声明符组: `void ((*f)(void))`, `void ((g))`,
             // `void ((*f) (void ()))` 等 — 整个声明符 (可嵌套) 被外层
             // 括号包住, 前面的 LParen-Star / LParen-Ident 探测均不命中
