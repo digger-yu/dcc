@@ -7044,7 +7044,7 @@ self.fold_array_dim(e)
                     _ => None,
                 };
                 if let Some(inits) = inits_opt {
-                    let count = Self::d739_array_len_from_inits(elem.size().max(1), inits);
+                    let count = Self::d739_array_len_from_inits(&elem.base, inits);
                     if count > 0 {
                         arr_ty = Type::Array(elem.clone(), ArraySize::Const(count));
                     }
@@ -11316,9 +11316,9 @@ self.fold_array_dim(e)
     /// 不是「一枚元素」—— 实测 gcc `sizeof((char[]){"xy"}) == 3`、`sizeof((char[]){"x"}) == 2`，
     /// 本站旧形两处都答 `1`。宽字符（元素宽度 > 1）按元素宽度折算字节，与声明符那一臂同一条规则。
     /// 声明符臂（`char s[] = "xy"`）与复合字面量的三臂都只读这里，不许第二座自算。
-    fn d739_array_len_from_inits(elem_sz: usize, inits: &[InitItem]) -> usize {
+    fn d739_array_len_from_inits(elem: &Type, inits: &[InitItem]) -> usize {
         if let [InitItem::Expr(Expr::String { data, .. })] = inits {
-            let elem_sz = elem_sz.max(1);
+            let elem_sz = elem.size().max(1);
             let num_elems = if elem_sz > 1 {
                 data.len().div_ceil(elem_sz)
             } else {
@@ -11326,7 +11326,13 @@ self.fold_array_dim(e)
             };
             return num_elems.max(1);
         }
-        inits.len()
+        // C11 6.7.9p22：稀疏指定下标 `[13] = 8` 的长度是**最大下标 + 1**，不是
+        // 初始化项的个数。此处从前直接交 `inits.len()`，于是
+        // `static const unsigned char a[] = { [13] = 8 };` 被定为 1 字节，
+        // 后面的指定项全部落在数组外（sparse designated 夹具 rc=1）。
+        // 判据复用 `ast::count_init_elements`（`deduce_incomplete_array_dim`
+        // 的同一真源），brace elision / 指定下标 / 字符串三种口径只此一份。
+        crate::ast::count_init_elements(elem, inits)
     }
 
     /// `D744`：语句表达式 `({...})` 落在文件作用域 ⇒ gcc 逐枚各一句
@@ -21305,7 +21311,7 @@ self.fold_array_dim(e)
                             return None;
                         }
                         if let Type::Array(elem, ArraySize::Const(0)) = &ty {
-                            let count = Self::d739_array_len_from_inits(elem.size().max(1), &inits);
+                            let count = Self::d739_array_len_from_inits(&elem.base, &inits);
                             ty = Type::Array(elem.clone(), ArraySize::Const(count));
                         }
                         let compound = Expr::CompoundLit {
@@ -21925,7 +21931,7 @@ self.fold_array_dim(e)
                     // Infer array size from initializer count for compound
                     // literals: (int[]){1,2,3} → int[3]
                     if let Type::Array(elem, ArraySize::Const(0)) = &ty {
-                        let count = Self::d739_array_len_from_inits(elem.size().max(1), &inits);
+                        let count = Self::d739_array_len_from_inits(&elem.base, &inits);
                         ty = Type::Array(elem.clone(), ArraySize::Const(count));
                     }
                     let compound = Expr::CompoundLit {
@@ -23603,7 +23609,7 @@ self.fold_array_dim(e)
                                 return None;
                             }
                             if let Type::Array(elem, ArraySize::Const(0)) = &ty {
-                                let count = Self::d739_array_len_from_inits(elem.size().max(1), &inits);
+                                let count = Self::d739_array_len_from_inits(&elem.base, &inits);
                                 ty = Type::Array(elem.clone(), ArraySize::Const(count));
                             }
                             let d879_cl = Expr::CompoundLit {
@@ -24153,14 +24159,17 @@ self.fold_array_dim(e)
         match (a, b) {
             // 整型一律**同变体才算兼容**：符号性是类型的一部分，`int` 与 `unsigned`
             // 不兼容；`char`、`signed char`、`unsigned char` 也是三个不同类型。
+            // 旧写法把每对同宽度有符号/无符号并成一组 (`Int | UInt` 等)，与上面
+            // 这段判据自己的说明相反，`__builtin_types_compatible_p(int, unsigned)`
+            // 因此答 1（types_compatible_table 夹具 CK(11) 实测）。
             (Type::Bool, Type::Bool) => true,
             (Type::Char, Type::Char) | (Type::SChar, Type::SChar) | (Type::UChar, Type::UChar) => {
                 true
             },
-            (Type::Short | Type::UShort, Type::Short | Type::UShort) => true,
-            (Type::Int | Type::UInt, Type::Int | Type::UInt) => true,
-            (Type::Long | Type::ULong, Type::Long | Type::ULong) => true,
-            (Type::LongLong | Type::ULongLong, Type::LongLong | Type::ULongLong) => true,
+            (Type::Short, Type::Short) | (Type::UShort, Type::UShort) => true,
+            (Type::Int, Type::Int) | (Type::UInt, Type::UInt) => true,
+            (Type::Long, Type::Long) | (Type::ULong, Type::ULong) => true,
+            (Type::LongLong, Type::LongLong) | (Type::ULongLong, Type::ULongLong) => true,
             (Type::Float, Type::Float) => true,
             (Type::Double, Type::Double) => true,
             (Type::LongDouble, Type::LongDouble) => true,
