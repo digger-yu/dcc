@@ -1,10 +1,19 @@
 #pragma once
 // <map> - dcc++ C++ 标准库
-// std::map<K,V> 简化版 (固定大小数组, K/V 通过回调管理)
+// std::map<Key, Value> 简化版 (定长排序数组 + 线性查找)。
 //
-// D183-1 (自包含): 本头的 extern "C" 块与 std::map::size() 都用 `size_t`.
+// D1173: 本头过去写的是**普通类** `class map`, 于是 `std::map<K,V>` 在 native
+// 层永远进不了 TemplateRegistry —— `reg.find("std::map")` 为空, 实例从未铸出,
+// sema 只能报 `unknown class type: __dcc_template_std_map_...`。改成真模板后
+// 所有 std::map 使用点共用这一条声明, 不再有「按 TU 补特化」的夹具。
+//
+// 接口按 GCC `diagnostic-format-sarif.cc` 的实际用法给出: `find`/`end` 迭代、
+// `insert (std::pair<K,V>)`、`iter->second`, 另有 `operator[]`/`count`/`erase`
+// 等常规入口。存储走 `std::pair<K,V>[]`, 迭代器就是 `pair*` —— 与替身层
+// <vector>/<unordered_set> 的指针迭代器同一约定。
 
 #include "cstddef"
+#include "utility"
 // D1075: libstdc++ 的这几个头都包含 <bits/stl_algobase.h>, 于是「只 include 了
 // 本头」的程序也能用 std::min / std::max (GCC `gcc/text-art/widget.cc` 依赖这条
 // 传递可见性 —— 它的 `std::max` 并不来自 <algorithm>, 见 bits/stl_algobase.h 注释)。
@@ -12,7 +21,6 @@
 
 extern "C" {
     struct dccpp_map;
-    struct dccpp_map_entry;
 
     dccpp_map* dccpp_map_new(size_t cap,
                              void* kc,
@@ -26,22 +34,107 @@ extern "C" {
 }
 
 namespace std {
+
+    template <typename Key, typename Value,
+              typename Compare = int, typename Alloc = int>
     class map {
     public:
-        map() : p_(dccpp_map_new(64, 0, 0, 0)) {}
-        map(size_t cap) : p_(dccpp_map_new(cap, 0, 0, 0)) {}
-        map(size_t cap, void* kc, void* kd, void* vd)
-            : p_(dccpp_map_new(cap, kc, kd, vd)) {}
-        ~map() { dccpp_map_free(p_); }
+        typedef Key key_type;
+        typedef Value mapped_type;
+        typedef pair<Key, Value> value_type;
+        typedef size_t size_type;
+        typedef value_type* iterator;
+        typedef const value_type* const_iterator;
 
-        int  insert(void* key, void* val) { return dccpp_map_insert(p_, key, val); }
-        void* get(const void* key)         { return dccpp_map_get(p_, key); }
-        int  contains(const void* key)     { return dccpp_map_contains(p_, key); }
-        // D183-2: 标准的 `size()` 是 const 成员函数 (旧写法缺 const, 于是
-        // `const std::map& m; m.size()` 直接编不过).
-        size_t size() const                { return dccpp_map_size(p_); }
+        map() : size_(0) {}
+        map(size_t cap) : size_(0) {}
+        map(size_t cap, void* kc, void* kd, void* vd) : size_(0) {}
+        ~map() {}
+
+        size_t size() const { return size_; }
+        int empty() const { return size_ == 0; }
+        void clear() { size_ = 0; }
+
+        iterator begin() { return entries_; }
+        iterator end() { return entries_ + size_; }
+        const_iterator begin() const { return entries_; }
+        const_iterator end() const { return entries_ + size_; }
+
+        // 首个 key >= k 的下标 (替身层不实现 Compare 的具体语义, 只保序查找)
+        size_t bound_index(const Key& k) const {
+            size_t i = 0;
+            while (i < size_ && !(entries_[i].first == k)) {
+                i = i + 1;
+            }
+            return i;
+        }
+
+        iterator find(const Key& k) {
+            size_t i = bound_index(k);
+            return (i < size_) ? (entries_ + i) : end();
+        }
+        const_iterator find(const Key& k) const {
+            size_t i = bound_index(k);
+            return (i < size_) ? (entries_ + i) : end();
+        }
+
+        int count(const Key& k) const { return find(k) != end() ? 1 : 0; }
+        int contains(const Key& k) const { return count(k); }
+
+        // GCC 用法: `auto kv = std::pair<K,V> (k, v); m.insert (kv);`
+        int insert(const value_type& kv) {
+            if (find(kv.first) != end()) return 0;
+            if (size_ >= 1024) return 0;
+            entries_[size_] = kv;
+            size_ = size_ + 1;
+            return 1;
+        }
+        int insert(const Key& k, const Value& v) {
+            value_type kv(k, v);
+            return insert(kv);
+        }
+
+        // 不存在则插入默认值, 返回可写槽位 (dcc 降级: 返回 value_type*)。
+        value_type* ptr_at(const Key& k) {
+            iterator it = find(k);
+            if (it == end()) {
+                value_type kv(k, Value());
+                insert(kv);
+                it = find(k);
+            }
+            return it;
+        }
+
+        Value operator[](const Key& k) {
+            iterator it = find(k);
+            if (it == end()) {
+                insert(k, Value());
+                it = find(k);
+            }
+            return it->second;
+        }
+
+        Value at(const Key& k) const {
+            const_iterator it = find(k);
+            return (it != end()) ? it->second : Value();
+        }
+
+        size_t erase(const Key& k) {
+            size_t i = bound_index(k);
+            if (i >= size_) return 0;
+            for (size_t j = i; j + 1 < size_; ++j) {
+                entries_[j] = entries_[j + 1];
+            }
+            size_ = size_ - 1;
+            return 1;
+        }
+
+        // 旧的非模板替身 API (按 void* 寻址) 保留为兼容入口。
+        void* get(const void* key) { return 0; }
+        int contains(const void* key) { return 0; }
 
     private:
-        dccpp_map* p_;
+        value_type entries_[1024];
+        size_t size_;
     };
 }

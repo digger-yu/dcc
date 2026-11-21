@@ -2,7 +2,7 @@
 
 > 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
 > 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-20 · HEAD `fd070cbe` · 工作树干净。
+> 更新 2026-11-21 · HEAD `d466cb99` · 工作树含本轮未提交改动。
 
 ## 验证
 
@@ -17,18 +17,28 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿 |
-| B xgcc driver（54 TU） | ✅ **53 通过 / 1 失败 / 1 错误族**（本轮 52/2 → 53/1） |
+| B xgcc driver（54 TU） | ❌ **53 通过 / 1 失败 / 1 错误族** |
 | C `xgcc --version` | ❌ 未达成 |
 
 54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
 + `OBJS-libcommon-target` + `errors.cc` 为准。
 
-测试基线：`3850 passed / 29 failed / 2 ignored`（29 为既有基线）。
+`gcc_blockers_gate.sh` 四段读数：编译 OK；cargo test 无新增失败；替身头
+自包含 53/53 + 全头集单 TU + 相链全过；54 TU 53/54（`diagnostic-path` 仍是
+`per_source_line_info` 不完整），xgcc 链接与 `--version` 仍未通。
 
-## 进展
+> 读数口径注记：`diagnostic-spec` 单编实测 **3m55s 通过**；8 路并发时它与
+> `opts`/`options` 争抢同一批慢核，会撞 900s 超时（`rc=124`，日志无 error）。
+> 因此并发全量的失败清单里若出现 `diagnostic-spec`，需先按单编复核，不能算回归。
 
-逐个攻坚，每修一个跑全量 54 TU 门禁、无回归即提交。累计 **42/12 → 51/3 → 52/2 → 53/1**。
-细节见 git log；下面只列未闭合债务。
+## 基线与进展
+
+报告原先记录的 `53/1`（HEAD `fd070cbe`）在当前 HEAD `d466cb99` 上**不能复现**：
+本轮开跑前同口径全量重跑为 **49/5**，失败 TU 为 `diagnostic-format-sarif`、
+`diagnostic-path`、`pretty-print`、`styled-string`、`table`。
+
+本轮修复后同口径全量重跑：**53/1**。累计：
+**42/12 → 51/3 → 52/2 →（旧报 53/1）→ 49/5（当前 HEAD 基线）→ 52/2（本轮）→ 53/1（本轮收尾）**。
 
 ## 剩余 1 TU 首错
 
@@ -36,58 +46,86 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 |----|------|
 | diagnostic-path | `invalid use of incomplete type 'per_source_line_info'` |
 
-注：`diagnostic-format-sarif` 和 `diagnostic-format-json` 已过。sarif 在 D1170+D1172 后首错前推至 `unknown class type: __dcc_template_std_map_ulong_p_sarif_location`（模板实例注册问题，新一层）。
+`sarif` 已全绿：`std::map` 债务闭合后，首错推进到「函数体内局部类」，
+由本轮 D1178（见下）把带基类的局部类提升到文件作用域，整只 TU 通过。
+`diagnostic-path` 仍停在「类内成员 `hash_map<…, 嵌套类>` 的实例落位」这一层，
+本轮两次全局方案都在验证中回归，已整体回退（见「未闭合债务」）。
 
-## 已闭合债务（本轮）
+## 本轮已闭合债务
 
-### diagnostic-spec — 两层修复，lazy 机制 + enum 折叠（commit `6fc899b0` + `3abb0c91`）
+### 1. `std::map` 替身头从普通类改为真模板（sarif）
 
-**第 1 层**：`undeclared tpl static access: test`（commit `6fc899b0`）
-- 根因：`is_a_helper<cgraph_node*>::test` 是裸 MemberFn（类模板特化的类外成员定义），排在 inst 合成函数之后。inst 函数体里的 `Tpl<Args>::member` 查不到成员 → 主循环 `?` 提前退出 → 后面的裸 MemberFn 永远得不到处理。
-- 首次尝试 native 层排序所有 `class.contains('<')` MemberFn → **50→4 大回归**（它们自身有依赖），立即 revert。
-- 最终修法：**扩展既有的 lazy 机制**（`build_decl_lazy`）——加 `tpl_static_access_member_from_err` 错误解析器 + `class.contains('<')` 的顶层裸 MemberFn 索引到 `fn_decl_index` + lazy 链尾部 `or_else` 拉前对应 MemberFn。零回归。
+旧 `src/cpp/stdlib/headers/map` 写的是非模板 `class map`，`std::map<K,V>` 永远进不了
+`TemplateRegistry`，实例 `unknown class type: __dcc_template_std_map_...`。
+改为 `template <typename Key, typename Value, typename Compare, typename Alloc> class map`，
+存储用 `std::pair<K,V>[1024]`，迭代器为 `pair*`，实现 GCC sarif 实际用到的
+`find/end/begin/insert(pair)/iter->second/operator[]/count/erase`。
+修后原首错消失，暴露出下一层局部类问题。
 
-**第 2 层**：`case label must be an integer constant expression`（commit `3abb0c91`）
-- 根因：`constexpr opt_code no_warning = opt_code()`（GCC tree.h:7009）。`opt_code()` 是 enum 值初始化（C++11 [dcl.init]/6 零初始化 → 0），cpp_const_eval 不认这种语法糖 → `static_const_values` 表没这项 → case label 折不出。
-- 修法：GlobalVar 整型/枚举初值折叠处加 fallback——`fold_int_const` 失败且 `var_ty` 是 Enum 且 init 是空 Call → 返回 0。
+### 2. D1172 回归：成员函数模板特化「类内声明、类外定义」（3 个 TU）
 
-### diagnostic-format-json / sarif — unique_ptr 过滤 + 模板体不再插回宿主类（commit `fd070cbe`）
+`fd070cbe` 的 D1172 把有体成员模板特化既不插回宿主类、也没补类外定义，
+导致 `table` 的 `emplace_back`、`styled-string` 的 `insert<pair>`、
+`pretty-print` 的 `push_back<...>` 在 sema 成员查找里直接 `member not found`。
+本轮（D1174）改为：
 
-**两个 TU 同源**：json namespace 里 `object` 排在 `array` 之前，native 层把 `set<array>` 等模板特化实例**插回到了 object 类的 members 里**（作为额外 MemberFn，有函数体）。sema 处理 object 时，那些特化函数体需要 `array` 完整 → `build_class_members` 返回 Err → Namespace 循环 `?` 终止 → array 永远得不到注册。同时模板候选和非模板候选一起 viability，`array*` 被误判为可隐式转为 `unique_ptr<array>`（shim 缺 `explicit`）→ 决议选中模板特化 → `coerce_to` 硬拒。
+- `inject_member_fn_into_class` 对有体特化只注入 `is_decl=true` 的声明；
+- `materialize_member_specialization` 把带体那份以类外定义追加到声明流末尾
+  （此时所有类已登记，不会撞 D1172 原本要规避的 `json::array` 后声明问题）；
+- 按「宿主+名字+形参表+cv/static」去重，避免多个 `push_back<Subclass>` 折出
+  同一 `void push_back()` 时撞 ODR。
 
-两次修复配合：
-- **D1170**（sema.rs `candidate_cv_viable`）：裸指针实参 → `unique_ptr<T>` 类形参一律剔除候选（C++ 标准里 `unique_ptr` 的指针构造是 `explicit`）。
-- **D1172**（native.rs `inject_member_fn_into_class`）：函数体形态的成员模板特化实例不再插回宿主类 members——native 已在顶层 decls 里生成 `__dcc_tplfn_*` 形式的特化。
+三 TU 均恢复 rc=0，`json`/`diagnostic-format-json` 无回归。
 
-修后 json TU 通过，sarif 首错前推到 `unknown class type: __dcc_template_std_map_ulong_p_sarif_location`（模板实例注册问题）。零回归（diagnostic-spec/spellcheck/vec 等关键 TU 验证过）。
+### 3. D1175：隐式成员调用误抢非模板重载（table）
+
+`record_member_demand` 只查模板候选，把 `std::vector<int>::insert(end, count, value)`
+误配成 `insert<InputIt>`（`InputIt=int`，体内 `*i` 硬错）。加判据：宿主存在同名
+同元数的非模板成员时不注入模板特化，交回 sema 普通重载决议；显式
+template-id 走独立路径不受影响。
+
+### 4. D1176：派生类里未限定成员模板调用（sarif）
+
+`sarif_invocation` 继承 `json::object`，其构造函数里裸写 `set<json::array>(...)`；
+继承来的成员模板不在 `class_member_names` 里，D107 守卫接不住，名字被补足成
+`json::object::set` 后走自由函数模板路，产出的 FreeFn 丢掉 `this`，体内裸 `set`
+报 `undeclared identifier`。修法：守卫用 `member_template_owner_via_bases`
+上溯属主；显式成员模板登记失败时剥掉 `<实参>` 转成普通成员访问，避免
+不可读的 `unsupported expression kind`。
 
 ## 未闭合债务
 
-### diagnostic-format-sarif — std::map 模板实例注册
-
-D1170+D1172 修完 array 问题后，sarif 首错前推：
-
-```
-error[E0500]: unknown class type: __dcc_template_std_map_ulong_p_sarif_location
-```
-
-`sarif_location.h:466` 有 `std::map<unsigned long, sarif_location *> m_artifact_location_map;`。dcc 找不到 `__dcc_template_std_map_ulong_p_sarif_location` 这个合成的类类型——模板实例注册链里断了一环。
-
-方向：查 native 层 `std::map` 特化展开后 `register_class` 有没有走到 `update_class_bases`，以及模板实例的锚点排序是否正确。
-
 ### diagnostic-path — per_source_line_info 嵌套类排序（高风险）
 
-`event_range` struct 有嵌套类 `per_source_line_info`（dcc 解析为 Class decl），
-成员 `hash_map<int_hash<...>, per_source_line_info> m_source_line_info_map`
-要求完整类型。
+`event_range`（匿名命名空间内）的嵌套类 `per_source_line_info` 在
+`hash_map<int_hash<int,-1,-2>, per_source_line_info>` 中被要求完整；合成的
+`hash_map` 实例当前被首请求点的 cap 固定在 `event_range` 之前。
 
-native 层合成的 `hash_map<..., per_source_line_info>` 实例排在真实 event_range 类体
-**之前** → 实例化时嵌套类还是空壳 → lazy 链拉整个 namespace（而非单独 event_range）
-→ depth 到 d10 仍在拉依赖。
+本轮把整条链用 `DCC_TPL_DEBUG`/`DCC_INCOMPLETE_DEBUG` 追到了底，两条全局方案
+都实测回归后**整体回退**，结论如下（下轮直接从这两条判据出发，不要再从锚点试）：
 
-方向：查 `native.rs` 模板实例锚点排序逻辑 —— 合成的依赖嵌套类的实例应让锚点落在
-外层类类体之后。对比已经修通的 `is_a_helper<cgraph_node*>` 实例（anchor=0 能被
-sema lazy 拉前），这次是「锚点太靠前」而非「太靠后」。
+1. **跨链 cap 污染**：D307 的「体里请求到的实例依赖包围类」反向边是**无条件**
+   挂的。`pair<mem_location*,mem_usage*>` → `mem_alloc_description<mem_usage>` →
+   `hash_table<…per_source_line_info…>` → `hash_map<…>` 四者互不相干，却因这条边
+   串成一条依赖链，把 `mem_usage` 那一格的 cap(2119) 一路下传到 `hash_map`，
+   实例被按回 `event_range` 之前。只把反向边收窄成「请求名含包围实例名」后该
+   cap 消失，但 `gcc.cc` 的 `std::swap<env_manager::kv>` 等实例因此失去落位
+   约束，报 `undeclared identifier: DEFAULT_TARGET_VERSION` ⇒ 回归，已回退。
+2. **真正的排序矛盾**：即使去掉污染，`hash_map` 自己的首请求 cap 就是
+   `event_range` 的顶层下标（2801），而它的实参要到该类闭合才完整。唯一正确
+   落位是**类之后**；实测把下界抬到 2802 后 `diagnostic-path` 的首错推进到
+   `member 'get_prev_event' not found`，`gcc.cc` 则在
+   `env_manager`（成员 `vec<kv> m_keys;` 同一形状）上撞
+   `no matching function for call to 'env_manager::env_manager()'` —— 隐式默认
+   构造在类构建期就要求成员类型完整，而延迟字段完整性（D449）只覆盖布局。
+   这两处说明下一步需要的是「把这类实例的下界与**隐式构造/成员初始化**的重查
+   时机一起推迟」，或让实例沉进类体（`InstPoint` 增加类容器轴）；单独抬锚点
+   或单独收窄依赖边都会各坏一半。
+
+顺带记录本轮实测的第二个新首错（抬锚点后暴露，随回退一并消失）：
+`path_label` 的嵌套类 `path_label_effects` 体内调用外层类**后声明**的
+`get_prev_event`，`build_class_members` 第 3 遍按成员序构建时该成员尚未登记。
+这与 [class.member.lookup]/1 的 complete-class context 不一致，属同一片债务。
 
 ## 红线 / 勿重做
 
@@ -96,4 +134,12 @@ sema lazy 拉前），这次是「锚点太靠前」而非「太靠后」。
 - 全局收紧成员身份键（`member_param_tys`）、全局比形参类型、全局加模板头位，
   均实测把 gcc/opts 打成 17/20 或制造 `vec_iterate` 未定义符号——例外必须锁到单个类名。
 - `build_class_members` 第 2 遍不能整体上移（见上，48→39）。
-- `finalize_out` 的锚点/cap 不能全局调。
+- `finalize_out` 的锚点/cap 不能全局调；只抬高单个类实例也会把它的消费者
+  留在前面（本轮实测），必须与依赖边一起处理。
+- 在自由函数模板落位处按「名字带 `::`」回交成员需求会误伤 `std::forward`
+  等真自由模板（实测 pretty-print/table 回归），属主判据必须走基类链。
+- D307 的 `after` 反向边不能按「请求名含包围实例名」全局收窄（实测 `gcc.cc`
+  `std::swap<env_manager::kv>` 失去落位约束 ⇒ `undeclared identifier:
+  DEFAULT_TARGET_VERSION`）；要动只能连同这些实例的正向落位约束一起改。
+- 单把「实参含本类嵌套类型」的实例抬到类之后会撞隐式默认构造/成员初始化的
+  完整性要求（`env_manager` 形状），必须与构造重查时机一并处理。
