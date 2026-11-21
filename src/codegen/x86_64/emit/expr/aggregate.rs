@@ -100,7 +100,7 @@ impl Codegen {
         self.emit_insn(&Insn::noarg(
             crate::codegen::x86_64::opcode::NoArgOp::RepMovsb,
         )); // rep movsb
-        self.emit_agg_assign_value(dst, 11, elem_ty);
+        self.emit_agg_assign_value(dst, 11, elem_ty, r);
     }
 
     /// **D136 单一真源 (整体拷贝臂的源地址交付)**: 把聚合 RHS 的**值所在地址**取到
@@ -158,8 +158,9 @@ impl Codegen {
     ///   不补这一条, `qa[0] = (struct Q4){7,9};` (size 4) 会把临时槽地址当数据
     ///   灌进目标 (实测交出指针字节)。
     ///  · `Assign` / `StmtExpr` 刻意**不**在这里放行: 它们作为本函数的调用者,
-    ///   交付形态正是 [`Self::emit_agg_assign_value`] 刚定下的「>8 交地址 / ≤8 交
-    ///   数据」, 与 `rvalue_is_buffer_addr` 同轴, 所以按原轴问即可。
+    ///   交付形态正是 [`Self::emit_agg_assign_value`] 刚定下的「与
+    ///   `assign_needs_whole_copy` 同轴」的回答, 与 `rvalue_is_buffer_addr` 一致,
+    ///   所以按原轴问即可。
     pub(crate) fn agg_src_is_buffer_addr(e: &Expr) -> bool {
         if matches!(Self::skip_noop_casts(e), Expr::CompoundLit { .. }) {
             return true;
@@ -170,16 +171,27 @@ impl Codegen {
     /// **D136 单一真源 (整体拷贝臂的表达式值交付)**: 拷贝完成后把「该赋值表达式的
     /// 值」放进 `dst`, 目标地址由未受 `rep movsb` 影响的 `addr_reg` 提供。
     ///
-    /// 约定不是新发明的, 就是 [`Self::rvalue_is_buffer_addr`] 声明的那条 ABI 轴:
-    ///  · `value_is_whole_copy` (>8 / VM 类型) ⇒ **目标地址**即值 (链式整体拷贝
-    ///   `a = (b = c)` 与语句表达式块值靠它传递);
-    ///  · 否则 (尺寸 ≤8) ⇒ **数据** (与标量臂「store 后 rax 仍是值」、以及消费者
-    ///   `lvalue.rs::gen_expr_member_rvalue` 把 ≤8 聚合 rvalue 当数据物化的假定一致)。
-    /// 本站把尺寸 ∈{3,5,6,7} 的聚合从标量臂改向拷贝臂, 就必须同步这条交付,
-    /// 否则 `(a3[0] = s3).v[2]` 会读出地址字节 (实测 got=-78 want=13)。
+    /// 判据与 [`Self::rvalue_is_buffer_addr`] 对 `Assign` 的回答**同一条**:
+    /// [`Self::assign_needs_whole_copy`] 成立 ⇒ **目标地址**即值 (链式整体拷贝
+    /// `a = (b = c)` 与语句表达式块值靠它传递); 否则 ⇒ **数据** (与标量臂
+    /// 「store 后 rax 仍是值」、以及消费者 `lvalue.rs::gen_expr_member_rvalue` 把
+    /// ≤8 聚合 rvalue 当数据物化的假定一致)。
+    ///
+    /// 旧写法只读 [`Self::value_is_whole_copy`] (尺寸轴), 于是「因**交付轴**才进
+    /// 拷贝臂」的小聚合赋值被交成数据: `c1 = (c2 = ({ …; t; }))` (2 字节) 里内层
+    /// 赋值交出的是 `c2` 的字节, 外层按 `rvalue_is_buffer_addr` 的同一回答把它当
+    /// 地址解引用 —— 段错误, 或地址若像指针就把垃圾拷进 c1 (small_agg_rvalue 夹具
+    /// 轴 6, 实测 rc=6)。尺寸 ∈{3,5,6,7} 且 RHS 是具名 lvalue 的那种赋值仍交数据:
+    /// 那一形状的 `assign_needs_whole_copy` 本来就不成立 (拷贝只因存储宽度轴而发)。
     /// ≤8 时按 8 字节读回目标: 与修前标量臂按 8 字节**写**同一宽度, 不比修前更越界。
-    pub(crate) fn emit_agg_assign_value(&mut self, dst: u8, addr_reg: u8, ty: &Type) {
-        if Self::value_is_whole_copy(ty) {
+    pub(crate) fn emit_agg_assign_value(
+        &mut self,
+        dst: u8,
+        addr_reg: u8,
+        ty: &Type,
+        rhs: &Expr,
+    ) {
+        if Self::assign_needs_whole_copy(ty, rhs) {
             if dst != addr_reg {
                 self.mov(dst, addr_reg);
             }

@@ -1229,7 +1229,7 @@ impl Codegen {
                             let aoff = self.var_offset(&name.name);
                             self.emit_lea_r13(dst, aoff);
                         }
-                        self.emit_agg_assign_value(dst, dst, l_ty);
+                        self.emit_agg_assign_value(dst, dst, l_ty, r);
                     } else if matches!(l_ty, Type::Complex(_)) {
                         // _Complex 赋值: 统一走整体拷贝。8B 的 rax 单槽路径
                         // 无法表达浮点 complex rvalue (值在 xmm0, rax 是地址/垃圾)
@@ -1245,6 +1245,12 @@ impl Codegen {
                         // **最后**一条指令留在 xmm0 上的虚部存进目标（实测 2.5，gcc 给
                         // 实部 3.7），整数目标存的则是配对地址。
                         let r_ty = self.complex_to_scalar_take_real(dst, &r.ty(), l_ty);
+                        // D336 修正：**全局**浮点对象的换轨只许 `emit_global_float_store`
+                        // 做（它内部就调 `emit_operand_to_st0`）。下面两处换轨若也做，
+                        // st(0) 会多压 1~2 枚永不弹出的值：`g_ld = vc;` 实测压 3 枚只弹
+                        // 1 枚，第一次赋值侥幸对、之后 x87 栈溢出，读出 `-nan`（d336
+                        // 夹具 B/C/D 组的 `ASSIGN_G ld` 与 `as_ld_i`）。同一通道内的精度
+                        // 转换（float↔double）仍照发，它不碰 x87 栈。
                         // D336：`bool` 左值不走 [conv.fpint] 截断。`is_integer_type` 把
                         // `bool` 算作整型，于是这一臂会先把 0.4 截成 0，再由真值判据
                         // 读那个 0 —— 实测 `bool b; b = 0.4;` dcc 0 / gcc 1（float /
@@ -1281,6 +1287,14 @@ impl Codegen {
                         // 在 -O0 就把调用返回值当 double 从 xmm0 读。
                         if matches!(l_ty, Type::Float | Type::Double | Type::LongDouble)
                             && matches!(&r_ty, Type::Float | Type::Double | Type::LongDouble)
+                            // 「值 → st(0)」这一半由**落槽点**各自完成：全局是
+                            // `emit_global_float_store`，局部是下面那条
+                            // `if self.float_in_st0(l_ty) { emit_operand_to_st0(...) }`。
+                            // 这里若也转一次，st(0) 会多压一枚永不弹出的值 —— 三个
+                            // 转换点叠在 `x = dd;` 上实测压 3 弹 1，x87 栈很快溢出，
+                            // 后续 long double 交付读成 `-nan`（d336 夹具 B/C/D 组）。
+                            // 只保留**同通道**精度转换与 st(0)→xmm0 的反向换轨。
+                            && !(self.float_in_st0(l_ty) && !self.float_in_st0(&r_ty))
                         {
                             self.emit_float_precision_convert(&r_ty, l_ty);
                         }
@@ -1293,16 +1307,11 @@ impl Codegen {
                         {
                             self.emit_scalar_to_xmm0_if_needed(r, l_ty);
                         }
-                        // D338：目标是 x87 通道（`long double`）而上一步把值留在了
-                        // SSE/GP 里 —— 双通道交界必须换轨。这一形此前没有那条臂，
-                        // `l = dd;` / `l = vc;`（局部变量赋值）都从 `st(0)` 取到栈上
-                        // 残留（实测 `-nan`，gcc 给 3.5 / 实部）。声明初始化那一形由
-                        // `emit_scalar_to_xmm0_if_needed_ty` 里的同一条臂负责，全局
-                        // 变量那一形由 `emit_global_float_store` 负责 —— 三份判据同一条
-                        // 交界，都走 `emit_operand_to_st0` 这唯一入口。
-                        if self.float_in_st0(l_ty) && !self.float_in_st0(&r_ty) {
-                            self.emit_operand_to_st0(&r_ty, dst);
-                        }
+                        // D336 修正：「值 → st(0)」的换轨只在**落槽点**发生一次：
+                        // 全局走 `emit_global_float_store`（它内部调
+                        // `emit_operand_to_st0`），局部走下面局部浮点存储臂的同一条调用。
+                        // 从前这里还有第三处无条件转换，`x = dd;` 于是压 3 枚 st(0) 只弹
+                        // 1 枚，后续 long double 交付读成 `-nan`（d336 夹具）。
                         // 赋值表达式的值是左值转换后的值 (C11 6.5.16p3),
                         // 而非右值原值: `ul = us = -1` 中内层 us=-1 的结果须
                         // 先截断到 unsigned short (65535) 再传播给外层, 否则
@@ -1428,7 +1437,9 @@ impl Codegen {
                             //    st(0) 上的栈上残留写进变量，导致 `F a; a=(signed char)0;`
                             //    得到 -nan。
                             if self.float_in_st0(l_ty) {
-                                self.emit_operand_to_st0(&r_ty, 0);
+                                // 整数 RHS 的值可能落在 `dst`（赋值结果还要被外层
+                                // 当值复用），按它取数而不是假死在 rax。
+                                self.emit_operand_to_st0(&r_ty, dst);
                             } else if matches!(l_ty, Type::Float128)
                                 && matches!(r_ty, Type::Float | Type::Double | Type::LongDouble)
                             {
@@ -1770,7 +1781,7 @@ impl Codegen {
                             Some(seg) => self.copy_agg_to_seg(agg_sz, seg),
                         }
                         // 3. 表达式值交付 (单一真源)
-                        self.emit_agg_assign_value(dst, 11, &assign_l_ty);
+                        self.emit_agg_assign_value(dst, 11, &assign_l_ty, r);
                     } else {
                         self.gen_expr(ptr_e, Self::EVAL_BASE); // rax = address
                                                                // 阶段2：右值是只会写 rax 的形态（字面量/标量名字）时，地址一条
