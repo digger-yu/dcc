@@ -6557,7 +6557,10 @@ self.fold_array_dim(e)
                 // depth==1，留着就正好是这里要防的泄漏。文件作用域的限定符
                 // 另存于 `global_var_quals`，供 _Generic 退化使用。
                 self.var_quals.clear();
-                self.global_var_quals.clear();
+                // `global_var_quals` 是**文件作用域**限定符的永久副本（`register_var_qual`
+                // 只在 `!in_function` 时写它），专门给 `_Generic` 的数组退化读；
+                // 这里清掉它，`static const T tbl[]` 的元素 const 就再也找不回来
+                // （内核实测：`_Generic(tbl, const T*:…, T*:…)` 选错支）。
                 // 🔴 `D999`：形参那一本与 `var_quals` 同一条命（上一枚函数的形参不许串进这一枚）
                 self.d999_param_quals.clear();
                 // const 局部值表同理: 旧函数的值不能成为新函数里同名的「常量」。
@@ -9584,6 +9587,19 @@ self.fold_array_dim(e)
             _ => None,
         }
         .unwrap_or_else(|| Expr::AlignofExpr { e: Box::new(e), span: sp })
+    }
+
+    /// `_Generic` 的 association 匹配：指针比较把**元素限定符**算进去。
+    /// `types_compatible` 是 `_Generic` 的相容读法但忽略 quals；对
+    /// `const T *` / `T *` 这两条同时在场的 association，忽略 quals 会让第一条
+    /// 通吃（内核 `pack_fields()` 的 `static const T f[]` 因此选错支）。
+    fn d877_generic_matches(ctrl: &Type, assoc: &Type) -> bool {
+        match (ctrl, assoc) {
+            (Type::Ptr(a), Type::Ptr(b)) => {
+                a.quals == b.quals && Self::types_compatible(&a.base, &b.base)
+            },
+            _ => Self::types_compatible(ctrl, assoc),
+        }
     }
 
     /// 🔴 `D877`：`_Generic` 的控制位起手是不是一枚**类型**。实测 gcc 在那里按「类型或表达式」解析
@@ -21505,15 +21521,18 @@ self.fold_array_dim(e)
                             return None;
                         }
                         let assoc_expr = self.parse_expr_bp(2)?;
-                        // 类型匹配: 简化比较 (忽略 const/volatile 限定符)
+                        // 类型匹配：指针的**元素限定符**必须参与（C11 6.5.2.1 的
+                        // compatible type）；`types_compatible` 对指针只比 pointee
+                        // 本体、忽略 quals ⇒ `const T *` 与 `T *` 两条 association
+                        // 会同时命中第一条，`_Generic(tbl, const T*:g, T*:h)` 选错支。
                         if debug_generic {
                             eprintln!(
                                 "DEBUG-GENERIC assoc={:?} compatible={}",
                                 assoc_ty,
-                                Self::types_compatible(&ctrl_ty, &assoc_ty)
+                                Self::d877_generic_matches(&ctrl_ty, &assoc_ty)
                             );
                         }
-                        if result.is_none() && Self::types_compatible(&ctrl_ty, &assoc_ty) {
+                        if result.is_none() && Self::d877_generic_matches(&ctrl_ty, &assoc_ty) {
                             result = Some(assoc_expr);
                         }
                     }

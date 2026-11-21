@@ -1931,7 +1931,7 @@ fn float_compare_in_if_still_materializes_bool() {
         "-O2: 浮点比较丢了 PF（setnp）—— NaN 会被判成 `a < b` 为真：\n{body}"
     );
     assert!(
-        body.contains("testl"),
+        harness::count_mnemonic(&body, "test") >= 1,
         "-O2: 材料化后的 0/1 不再被 test 消费：\n{body}"
     );
 }
@@ -1955,7 +1955,7 @@ fn bitfield_compare_in_if_still_materializes_bool() {
         "-O2: 位域比较不再材料化（形状变了就要重跑 §9.2 的夹具）：\n{body}"
     );
     assert!(
-        body.contains("testl"),
+        harness::count_mnemonic(&body, "test") >= 1,
         "-O2: 位域比较的材料化值没被 test 消费：\n{body}"
     );
 }

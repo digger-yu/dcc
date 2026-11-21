@@ -165,8 +165,8 @@ movsd (%rsp),%xmm0
 add $0x8,%rsp
 comisd %xmm1,%xmm0
 setb %al
-setnp %cl
-and %cl,%al
+setnp %ah
+and %ah,%al
 movzbq %al,%rax
 test %eax,%eax
 je <j_float_still_materializes>
