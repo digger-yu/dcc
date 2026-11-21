@@ -2,7 +2,7 @@
 
 > 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
 > 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-21 · HEAD `480a47ed` · 工作树干净。
+> 更新 2026-11-21 · HEAD `7f379367` · 工作树干净。
 
 ## 验证
 
@@ -10,6 +10,11 @@
 cargo build --release -j8
 bash scripts/gcc_blockers_gate.sh --no-gcc
 OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
+
+# 用 dcc 编出的 xgcc 编译 C 程序（driver 本体是 dcc 产物；cc1 暂用宿主构建树）
+OUT=/root/gcc-15.3.0/build-dcc-only
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello && ./hello
+$OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc && ./calc
 ```
 
 ## 状态
@@ -19,6 +24,7 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | A 版本阶段 | ✅ 全绿 |
 | B xgcc driver（54 TU） | ✅ **54 通过 / 0 失败 / 0 错误族**；xgcc 链接成功 |
 | C `xgcc --version` | ✅ **达成**：退出码 0，首行 `xgcc (GCC) 15.3.0` |
+| D 用 xgcc 编译 C 程序 | ✅ **达成**：`hello` / `calc`（`-O2 -Wall`）编译运行正常，输出与宿主 gcc 逐字一致（需 `-B` 指到宿主 cc1，见「未闭合债务 1」） |
 
 54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
 + `OBJS-libcommon-target` + `errors.cc` 为准。
@@ -26,8 +32,8 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 `gcc_blockers_gate.sh` 四段读数：编译 OK；cargo test 无新增失败；替身头
 自包含 53/53 + 全头集单 TU + 相链全过；54 TU 54/54 且 xgcc 链接成功
 （链接行补 `-lm`，`json-parsing.o` 的 `__issignalingf` 由 libm 提供）；
-`xgcc --version` 退出码 0，输出 `xgcc (GCC) 15.3.0`。剩余 6971 条未解析符号
-不在 `--version` 的调用路径上（多为尚未纳入 54 TU 的 gcc 库对象）。
+`xgcc --version` 退出码 0，输出 `xgcc (GCC) 15.3.0`。剩余 6798 条未解析符号
+不在 `--version` 与成功编译路径上（多为尚未纳入 54 TU 的 gcc 库对象）。
 
 ## 基线与进展
 
@@ -43,7 +49,8 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 无。54 个 driver TU 全部编过；`diagnostic-format-sarif` 与 `diagnostic-path`
 的最后两层分别由 D1178（函数内局部类提升）与 D1186（按值嵌套类的成员体延后）
 闭合。阶段 C 也已收尾：`xgcc --version` 退出码 0、首行 `xgcc (GCC) 15.3.0`；
-此前挡路的 `vec<T>::iterate` 两版类外定义见「本轮已闭合债务」第 7 条。
+此前挡路的 `vec<T>::iterate` 两版类外定义见「本轮已闭合债务」第 6 条。
+阶段 D（用 xgcc 编译 C 程序）同样实测通过，见第 9 条。
 
 ## 本轮已闭合债务
 
