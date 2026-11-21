@@ -1029,6 +1029,7 @@ fn instantiate_templates_from_decls(
         // 这一半, 不只是跨轮。
         fn_rets: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
         fn_inst_ns: HashMap::new(),
+        fn_inst_place_ns: HashMap::new(),
         fn_inst_outer_ns: HashMap::new(),
         fn_lookup_ns: None,
         fn_outer_ns: None,
@@ -2982,6 +2983,14 @@ struct TplResolver<'a> {
     /// 裸名在注册表里根本不存在。少了这一层语境, 调用原样落到 sema, 报
     /// `undeclared identifier: get_binary_precision` (polyres 实测)。
     fn_inst_ns: HashMap<String, String>,
+    /// 函数实例**实际落位**的命名空间（键 = 实例 C 名）。
+    ///
+    /// 与 [`Self::fn_inst_ns`] 是两件事：后者是**模板声明**所在的作用域，而实例随
+    /// **首次使用点**下沉（`merge_instantiated`），两者可以不同 —— d391 夹具里
+    /// `n::h` 的实例因为首次使用在 `main`(全局) 而落在顶层，若按声明前缀把调用改写成
+    /// `n::__dcc_tplfn_n_h_1_C` 就是查无此名；反之 `n::f` 首次使用在 `namespace n`
+    /// 内，实例下沉进 `n`，`main` 的裸名调用才需要限定。调用点改写必须读**落位**。
+    fn_inst_place_ns: HashMap<String, String>,
     /// D376: 成员模板实例的**外层命名空间** (`{实例类名}::{成员}` 的登记键里没有
     /// 命名空间, 而实例体里未限定名的查找起点是类模板定义所在的命名空间)。
     ///
@@ -4317,6 +4326,17 @@ impl<'a> TplResolver<'a> {
                 }
             }
             let point = self.fn_inst_point(anchor);
+            // 记下落位：调用点改写要按它决定裸名还是限定名（见
+            // [`Self::fn_inst_place_ns`]）。`args` 进来时已折过别名，与定义名同源。
+            let place_name = tplfn_c_name(name, idx, args);
+            match point.ns.first() {
+                Some((only, _)) => {
+                    self.fn_inst_place_ns.insert(place_name, only.clone());
+                },
+                None => {
+                    self.fn_inst_place_ns.remove(&place_name);
+                },
+            }
             let out_idx = self.push_out(point.clone(), renamed.clone());
             // D(sp): 记一条「调用者 → 被调函数实例」的依赖边。`finalize_out` 的
             // `emit_order` 是**后序** (被依赖者在前), 同锚点桶内又按 `(eff, 类优先,
@@ -6915,7 +6935,8 @@ impl<'a> TplResolver<'a> {
             let canon = self.reg.canonical_name(&name);
             let name = canon.as_str();
             self.ensure_fn_instance(name, idx, &resolved);
-            *f = CppExpr::Ident(folded_fn_inst_c_name(&self.reg, name, idx, &resolved));
+            let c_name = folded_fn_inst_c_name(&self.reg, name, idx, &resolved);
+            *f = self.fn_inst_callee_name(c_name);
             return;
         }
         // (c) D282 [temp.decls]/1.2 + [temp.inst]/1: 被调名是**某一枚类模板实例自己的
@@ -7345,7 +7366,8 @@ impl<'a> TplResolver<'a> {
         //     推出的 `sort_ctx` 被依赖上界误判成"还是形参" ⇒ 不单态化 ——
         //     那一格已在 `fn_inst_dep` 的**代入闭合**判据上修掉 (见该处 D1094)。
         self.ensure_fn_instance(name, idx, &resolved);
-        *f = CppExpr::Ident(folded_fn_inst_c_name(&self.reg, name, idx, &resolved));
+        let c_name = folded_fn_inst_c_name(&self.reg, name, idx, &resolved);
+        *f = self.fn_inst_callee_name(c_name);
     }
 
     /// M51: 记录一个"全部候选被剔除"的调用点.
@@ -7397,6 +7419,40 @@ impl<'a> TplResolver<'a> {
              were excluded by substitution failure or unsatisfied constraints",
             keys.join(", ")
         ));
+    }
+
+    /// 调用点写出的被调名：函数模板实例下沉进命名空间后，命名空间**外**的调用必须
+    /// 写成限定访问。
+    ///
+    /// `tplfn_c_name` 交的是**扁平 C 名**（`__dcc_tplfn_n_f_0_int`），而实例定义随
+    /// 使用点下沉进 `namespace n` 后，`compute_linkage_name` 给出的链接名是
+    /// `n___dcc_tplfn_n_f_0_int`。裸名在全局作用域既查不到声明（`undeclared
+    /// identifier`），即使有声明也指向另一个不存在的符号 —— 两项都在 d391 夹具上
+    /// 实测过（g/q 在 `namespace n` 内调裸名正常，`main` 在全局调用即报错）。
+    fn fn_inst_callee_name(&self, c_name: String) -> CppExpr {
+        let Some(ns) = self.fn_inst_callee_ns(&c_name) else {
+            return CppExpr::Ident(c_name);
+        };
+        if ns.is_empty() || self.lexically_inside_ns(&ns) {
+            return CppExpr::Ident(c_name);
+        }
+        CppExpr::QualifiedAccess(ns.split("::").map(str::to_string).collect(), c_name)
+    }
+
+    /// 实例**实际落位**的命名空间前缀；`None` = 实例落在顶层（裸名即可）。
+    ///
+    /// 读 [`Self::fn_inst_place_ns`]（首次使用点决定的落位），**不是**模板声明前缀
+    /// [`Self::fn_inst_ns`] —— 后者会把落在顶层的实例错写成 `n::…`。
+    fn fn_inst_callee_ns(&self, c_name: &str) -> Option<String> {
+        self.fn_inst_place_ns.get(c_name).cloned()
+    }
+
+    /// 当前走查位置是不是在 `ns` 之内（含其嵌套命名空间）。
+    fn lexically_inside_ns(&self, ns: &str) -> bool {
+        match self.fn_lookup_ns.as_deref() {
+            Some(cur) => cur == ns || cur.starts_with(&format!("{ns}::")),
+            None => false,
+        }
     }
 
     fn decl(&mut self, d: &mut CppDecl) {
@@ -8111,10 +8167,9 @@ impl<'a> TplResolver<'a> {
         let canon = self.reg.canonical_name(&sym_name);
         let canon = canon.as_str();
         self.ensure_fn_instance(canon, idx, &resolved);
+        let c_name = folded_fn_inst_c_name(&self.reg, canon, idx, &resolved);
         Some(CppExpr::Call(
-            Box::new(CppExpr::Ident(folded_fn_inst_c_name(
-                &self.reg, canon, idx, &resolved,
-            ))),
+            Box::new(self.fn_inst_callee_name(c_name)),
             vec![l.clone(), r.clone()],
         ))
     }
@@ -15888,6 +15943,16 @@ fn cpp_static_initializer(
         // D62: 函数名同样在这个 `Ident` 位置衰减成**函数指针**
         // (`{ do_define, ... }` 的 handler 槽), 与数组衰减同属链接期可重定位地址。
         CppExpr::Ident(name) => {
+            // M54 修正：**数组名在静态初值位置上一律退化成首元素地址**。
+            // 数组自己的初值同样会被记进下面两张「值折叠」表（`folded_globals` /
+            // `obj_inits`），先查表就把 `int *g_ptr = g_backing;` 折成了
+            // `InitList [10, 20, …]` —— 数据段里 g_ptr 躺的是 10 而不是
+            // `&g_backing`，运行期 `p[i]` 当着 10 解引用直接段错误（d96 夹具）。
+            // 目标类型是数组本身的初始化在 C++ 里不成立（数组不可拷贝初始化），
+            // 所以这一格只能是 array-to-pointer 退化。
+            if named_object_is_array(name, symbols) {
+                return static_addr_from_base(name, 0, ty, symbols);
+            }
             // A2: 具名编译期常量 (`enum` 枚举常量 `_3DNOW`、类内 `static const` 成员)
             // 作为静态初值的「值」侧: 直接折成整型常量。函数名/数组名不会进
             // `const_value_map`, 故不会与之争用, 仍走下面的取址/函数地址路径。
