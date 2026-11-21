@@ -765,6 +765,13 @@ impl MangleType {
     /// [`Self::ptr`] 会把这一位留在错误的层上 (身份就变成「指向 `const int` 这个
     /// 类型对象的指针」, 于是 `is_same<const int*, decltype(&c)>` 判假)。
     pub fn ptr_to_operand(to: MangleType) -> Self {
+        // [expr.type]/1: 一枚**引用表达式**在参与任何运算之前先调成所指类型 ——
+        // 引用不是对象, 所以 `&o`（`o : const P&`）是 `const P *`, 不是 `P & *`。
+        // 类型记账里留着引用层时, 模板实参推导会把它当成一枚独立实参类型
+        // (`Pointer(Reference(const LM))`), 于是 `make_unique<T> (&lm)` 报
+        // `invalid conversion from 'LM & *' to 'LM *'`（GCC
+        // `diagnostic-format-sarif.cc:3851` 的 `&line_maps`）。
+        let to = to.operand_type_of_ref();
         let (base, cv) = to.peel_top_cv();
         Self::ptr_cv(cv, Box::new(base.clone()))
     }
@@ -772,8 +779,25 @@ impl MangleType {
     /// 「引用一枚操作数类型」的那一层, 与 [`Self::ptr_to_operand`] 同一条理由
     /// ([dcl.ref]/1 引用自身没有 cv, 那一格只在 `to_cv` 上)。
     pub fn lref_to_operand(to: MangleType) -> Self {
+        // [dcl.ref]/6 的折叠: `T& &` 就是 `T&`。不剥的话 `&r`（`r : T&`）
+        // 会在记账里叠出 `T& &`, 引用层数直接进了实例化键。
+        let to = to.operand_type_of_ref();
         let (base, cv) = to.peel_top_cv();
         Self::lref_cv(cv, Box::new(base.clone()))
+    }
+
+    /// [expr.type]/1: 引用表达式的类型是**所指类型**。剥掉最外层引用, 并把它的
+    /// `to_cv` 转成对象的顶层 cv（`const P &` → `const P`）。
+    ///
+    /// 返回 owned: 两类引用节点都把所指类型持有在 `Box` 里, 而 cv 合并后的形状
+    /// 无法借出（`qualified` 可能新造一层 [`Self::Qualified`]）。非引用原样克隆。
+    pub fn operand_type_of_ref(&self) -> MangleType {
+        match self {
+            Self::Reference { to_cv, to } | Self::RvalueReference { to_cv, to } => {
+                Self::qualified(*to_cv, to.clone())
+            },
+            other => other.clone(),
+        }
     }
 
     /// [dcl.fct]/5: 形参表里**对象自身的顶层 cv 不参与函数类型身份** ——

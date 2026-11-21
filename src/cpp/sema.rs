@@ -2027,6 +2027,36 @@ fn class_ptr_conv_tier(p: &CxxType, a: &CxxType) -> Option<ParamArgRank> {
     })
 }
 
+/// D1180 [over.ics.rank]/3.2.6 + [dcl.init.ref]/5.2: 派生类**左值**绑到基类引用形参
+/// (`B &` / `const B &` ← `D` 左值) 是 Derived-to-Base Conversion。
+///
+/// 与 [`class_ptr_conv_tier`] 同一做法 —— **只判形状, 不判继承**: 「B 到底是不是 D
+/// 的基类」交给可行性那一问 (`coerce_to`), 排序端不重复一份基类表 (重复的判据
+/// 迟早两处漂移, 一漂移就是静默选错候选)。
+///
+/// 只接左值引用这一形: 右值引用绑基类另有 cv 与值类别规则, 不在本条债务里。
+fn ref_class_conv_tier(
+    p: &CxxType,
+    a: &CxxType,
+    a_is_lvalue: bool,
+    a_cv: Option<CvBits>,
+) -> Option<ParamArgRank> {
+    let (to_cv, to) = match p {
+        CxxType::LValueRef { to_cv, to } if a_is_lvalue => (*to_cv, &**to),
+        _ => return None,
+    };
+    let at = a.remove_reference();
+    if !matches!(to, CxxType::Class(_)) || !matches!(at, CxxType::Class(_)) || to == at {
+        return None;
+    }
+    Some(match a_cv {
+        // 非 const 基类引用接 const 对象接不住 —— 交给可行性判, 这里不给档位。
+        Some(cv) if !to_cv.covers(cv) => return None,
+        Some(cv) if cv == to_cv => ParamArgRank::PtrUpcast,
+        _ => ParamArgRank::PtrUpcastQualify,
+    })
+}
+
 /// D489: 显式转型的**三种拼法**。它们对「指针 -> 标量」不是同一份规则：
 ///  * `static_cast` —— 指针与整型之间根本没有这一挡 ([expr.static.cast]/10 只反向)；
 ///  * `reinterpret_cast` —— 指针可以交给「装得下全部位」的整型 ([expr.reinterpret.cast]/4)；
@@ -2148,6 +2178,15 @@ fn rank_param_arg(
         // D539: 「类指针交进另一枚类指针」单独成档。修前这一形整条落 `Inexact`，于是
         // `f (B*)` / `f (const B*)` 对一枚 `D2*` 实参同档，按声明序抢走加了 cv 的那一支
         // (实测 `/tmp/d539d/q05` `q07` 两支函数体不同值 ⇒ 静默调错函数)。
+        tier
+    } else if let Some(tier) = ref_class_conv_tier(p, a, a_is_lvalue, a_cv) {
+        // D1180 [over.ics.rank]/3.2.6: 派生类左值绑到**基类引用**形参是派生到基类
+        // 转换, 与指针上溯同一档 —— 优于 `Inexact`, 排在 identity/qualification 之后。
+        // 缺这一档时, `sarif_builder::make_location_object` 的
+        // `(sarif_location_manager &, location_t, role)` 与
+        // `(sarif_location_manager &, const diagnostic_event &, role)` 两枚候选同落
+        // `Inexact`, 调用点的「同元数取第一枚」按声明序选中 `location_t` 那枚,
+        // 报 `cannot convert 'diagnostic_event' to 'unsigned long'`。
         tier
     } else if !a_is_lvalue
         && matches!(
@@ -4143,7 +4182,38 @@ impl Sema {
             let mut final_enum: Option<SymbolId> = None;
             for (idx, part) in path.iter().enumerate() {
                 // [basic.lookup.qual] 首段向外查找, 后续段限定在已解析作用域内
-                let syms = self.lookup_qualifier_segment(scope, part, idx == 0);
+                let mut syms = self.lookup_qualifier_segment(scope, part, idx == 0);
+                if syms.is_empty() {
+                    // D1179 [class.member.lookup]/1: 嵌套类型名是**基类**的成员,
+                    // 通过**派生类**限定也必须可见 —— 例 `sarif_result::worklist_item`,
+                    // 而 `worklist_item` 定义在基类 `sarif_location_manager` 里。
+                    // 路径**中间段**走的是 `lookup_qualified` (只查 `scope.lookup_local`),
+                    // 不含基类链; 基类回退原先只对**末段** `name` 生效 (见下面 D220 臂)。
+                    // GCC `diagnostic-format-sarif.cc:2248` 的 `add_any_include_chain`
+                    // 因此停在 `'worklist_item' not found in qualified name`。
+                    // 只接作用域持有者 (Class/Enum): 数据成员 / 函数名作不了路径段,
+                    // 接进来会让下一段在没有作用域的情况下继续走, 反而吞掉真错误。
+                    if let Some(owner) = self.scopes[scope.0].owner_symbol {
+                        if matches!(
+                            self.get_symbol(owner).map(|s| s.kind),
+                            Some(CxxSymbolKind::Class)
+                        ) {
+                            let (hits, _) = self.lookup_in_class(ClassId::from(owner), part);
+                            let kept: Vec<SymbolId> = hits
+                                .into_iter()
+                                .filter(|&s| {
+                                    matches!(
+                                        self.get_symbol(s).map(|x| x.kind),
+                                        Some(CxxSymbolKind::Class) | Some(CxxSymbolKind::Enum)
+                                    )
+                                })
+                                .collect();
+                            if !kept.is_empty() {
+                                syms = kept;
+                            }
+                        }
+                    }
+                }
                 if syms.is_empty() {
                     if std::env::var("DCC_SEMA_TRACE").is_ok() {
                         // 诊断: 这条硬错只给出末段名, 看不出整条限定链与它是在
@@ -7153,6 +7223,42 @@ impl Sema {
                 eprintln!("[conv-trace] ctx={} site={} src={} dst={} curfn={}",
                     ctx, self.use_site(), self.type_display(&src_ty),
                     self.type_display(target), fty);
+                if let CxxType::Pointer { to: bx, .. } = &src_ty { if let CxxType::Class(x) = &**bx {
+                    eprintln!("[conv-trace]   src-class={:?} / {:?}",
+                        self.qualified_class_name(*x),
+                        self.get_symbol(x.as_symbol()).map(|s| s.name.clone()));
+                } }
+                eprintln!("[conv-trace]   cur-class={:?}",
+                    self.current_class.map(|c| (c.0, self.qualified_class_name(c))));
+                eprintln!("[conv-trace]   src-kind={:?}", self.hir.exprs[src.0].kind);
+                if let crate::cpp::hir::HirExprKind::Call {
+                    callee: crate::cpp::hir::HirCallee::Direct(s),
+                    ..
+                } = &self.hir.exprs[src.0].kind
+                {
+                    eprintln!("[conv-trace]   callee-sym={:?}", self.get_symbol(*s).map(|x| (x.name.clone(), x.ty.clone())));
+                }
+                if let Some(f) = self.current_fn_sym.and_then(|s| self.get_symbol(s)) {
+                    if let CxxType::Function { params, .. } = &f.ty {
+                        for (i, p) in params.iter().enumerate() {
+                            let mut q = String::new();
+                            let mut t: &CxxType = p;
+                            loop {
+                                match t {
+                                    CxxType::Pointer { to, .. } => t = to,
+                                    CxxType::Class(c) => { q = self.qualified_class_name(*c); break },
+                                    other => { q = format!("{:?}", other); break },
+                                }
+                            }
+                            eprintln!("[conv-trace]   param[{i}] = {q}");
+                        }
+                    }
+                }
+                if let CxxType::Pointer { to: by, .. } = &dest { if let CxxType::Class(y) = &**by {
+                    eprintln!("[conv-trace]   dst-class={:?} / {:?}",
+                        self.qualified_class_name(*y),
+                        self.get_symbol(y.as_symbol()).map(|s| s.name.clone()));
+                } }
             }
             return Some(self.with_site(format!(
                 "invalid conversion from '{}' to '{}' in {}",
@@ -9314,6 +9420,26 @@ impl Sema {
                 return Self::type_of_type_symbol(&self.symbols, nested[0]);
             }
             return None;
+        }
+        // D1183 [basic.lookup.qual]/1: 限定符是**命名空间**时, 末段必须在那个命名空间
+        // 的作用域里查, 不能落到下面那条「按末段短名全局取第一枚」的回退 —— 那条回退
+        // 不看命名空间, 于是 `json::string` 会被无关的同名类抢走。实测: `<string>`
+        // 替身头末尾为 `string::npos` 补的**全局** `typedef std::string string;`
+        // (见 src/cpp/stdlib/headers/string) 让 `json::string *` 解成
+        // `std::string *`, 到 `object::set (const char *, value *)` 处判
+        // `invalid conversion from 'string *' to 'value *'`
+        // (diagnostic-format-sarif 首错)。
+        //
+        // 只在**限定符确实是本 TU 登记过的命名空间**时接手; 查不到仍落到既有回退,
+        // 故「命名空间作用域登记不全」的那一族行为逐字不变 (不收紧, 无回归面)。
+        if let Some(ns) = self.find_namespace_scope(qual) {
+            if let Some(ty) = self
+                .lookup_qualified(ns, short)
+                .iter()
+                .find_map(|&s| Self::type_of_type_symbol(&self.symbols, s))
+            {
+                return Some(ty);
+            }
         }
         Self::resolve_type_symbol_by_name(&self.symbols, name)
     }

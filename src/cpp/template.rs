@@ -6650,6 +6650,22 @@ impl TemplateRegistry {
     pub fn index_type_alias(&mut self, prefix: &str, name: &str, target: &MangleType) {
         // D204: 别名与类名同为「命名空间作用域的类型名」, 进同一张裸名前缀表。
         self.note_type_name_prefix(name, prefix);
+        // D1182: 前置类声明被 parser 编码成**自指占位** `Typedef { target:
+        // Class(X), name: X }` (见 parser 侧注释), 它不是一个别名 —— 名字指的就
+        // 是它自己。这种占位**不能**进 `type_aliases`: `fold_arg` 的 D291 自指护栏
+        // 只拿**键**去比对 (`type_mentions_name(&target, &[n])`), 键是限定形
+        // (`json::string`) 时看不见目标里的短名 (`string`) ⇒ 折成裸 `Class
+        // ("string")`, 再在使用语境 (`std` / 全局) 里解析成**另一个**同名类。
+        // 后果是静默错类型: GCC `json.h` 的 `object::set<JsonType>` 体内
+        // `std::unique_ptr<JsonType>` 的 `release()` 返回 `std::string *` 而非
+        // `json::string *`, 到非模板 `set (const char *, value *)` 处判
+        // `invalid conversion from 'string *' to 'value *'`。
+        if matches!(target, MangleType::Class(t) if t == name) {
+            return;
+        }
+        if std::env::var_os("DCC_FOLD_TRACE").is_some() && name.contains("string") {
+            eprintln!("[alias] {prefix}::{name} -> {target:?}");
+        }
         let qualified = if prefix.is_empty() {
             name.to_string()
         } else {

@@ -4834,7 +4834,17 @@ impl<'a> CppParser<'a> {
             // 中途 `?` 报错时可能没来得及恢复), 确保泄露的形参名不会污染后续非模板类。
             self.cur_nttp_names.clear();
             match self.parse_decl_list() {
-                Ok(v) => decls.extend(v),
+                Ok(v) => {
+                    // D1178: 提升出来的定义必须排在**基类与成员所依赖的声明之后**。
+                    // 纯数据成员时代它可以统一前置到 TU 最前 (没有任何外部依赖);
+                    // 带基类的局部类若也前置, 就会排到基类定义之前 —— sema 逐条
+                    // 登记时基类还不存在, 直接 `unknown class type`。就地插到本批
+                    // 声明之前, 同时满足「晚于此前已登记的基类」与「先于引用它的
+                    // 函数体」两个要求 (函数体在本批解析期间已经消费过该类名)。
+                    let hoisted = std::mem::take(&mut self.stmt_hoisted_decls);
+                    decls.extend(hoisted);
+                    decls.extend(v);
+                },
                 Err(e) => {
                     // Record error diagnostic for fallback detection
                     self.diags.push(e.to_diag(&self.file));
@@ -26473,33 +26483,77 @@ impl<'a> CppParser<'a> {
                     ..
                 })) if matches!(text.as_str(), "struct" | "union" | "enum")
             );
-        is_tag_kw
-            && {
-                // D261 [class]/1 + [dcl.attr.alignment]/1: tag 关键字与 `{` 之间可以
-                // 有记录级 `alignas (...)` 与 tag 名 (`struct alignas (T) U { … }`,
-                // `gcc/vec.h:1387`; `struct U { … };`, mem-stats.h 的
-                // `embedded_size` 体)。原判据要求二者**紧邻**, 于是这两种写法整条
-                // 语句降级 OpaqueStmt, 还把后面的语句一起吞掉。
-                let mut k = 1;
-                while matches!(self.peek_token_at(k), Some(CppTok::Kw(CppKw::Alignas, _))) {
-                    k += 1; // `alignas` + `(args)` 三个 token
-                    if matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::LParen, .. }))) {
-                        k += 1;
-                        while k < 64 && !matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::RParen, .. })) | None) {
-                            k += 1;
-                        }
-                        k += 1;
-                    }
+        if !is_tag_kw {
+            return false;
+        }
+        // D261 [class]/1 + [dcl.attr.alignment]/1: tag 关键字与 `{` 之间可以
+        // 有记录级 `alignas (...)` 与 tag 名 (`struct alignas (T) U { … }`,
+        // `gcc/vec.h:1387`; `struct U { … };`, mem-stats.h 的
+        // `embedded_size` 体)。原判据要求二者**紧邻**, 于是这两种写法整条
+        // 语句降级 OpaqueStmt, 还把后面的语句一起吞掉。
+        let mut k = 1;
+        while matches!(self.peek_token_at(k), Some(CppTok::Kw(CppKw::Alignas, _))) {
+            k += 1; // `alignas` + `(args)` 三个 token
+            if matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::LParen, .. }))) {
+                k += 1;
+                while k < 64 && !matches!(self.peek_token_at(k), Some(CppTok::C(Tok { kind: TokKind::RParen, .. })) | None) {
+                    k += 1;
                 }
-                match self.peek_token_at(k) {
-                    Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
-                    Some(CppTok::C(Tok { kind: TokKind::Ident, .. })) => matches!(
-                        self.peek_token_at(k + 1),
-                        Some(CppTok::C(Tok { kind: TokKind::LBrace, .. }))
-                    ),
-                    _ => false,
-                }
+                k += 1;
             }
+        }
+        // tag 名 (`struct U`) 与可选 `final` 之后才可能是 `{` 或基类子句。
+        if matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) if text != "final"
+        ) {
+            k += 1;
+        }
+        if matches!(
+            self.peek_token_at(k),
+            Some(CppTok::C(Tok { kind: TokKind::Ident, text, .. })) if text == "final"
+        ) {
+            k += 1;
+        }
+        match self.peek_token_at(k) {
+            Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
+            // D1178 [class.head]: 基类子句 `class X : public Y, private Z { … }`。
+            // 旧判据只看 tag 名后是否紧跟 `{`, 于是函数体内**带基类**的局部类
+            // (GCC `diagnostic-format-sarif.cc:2121` 的 `escape_nonascii_renderer`)
+            // 连提升入口都进不来, 整条语句降级 `OpaqueStmt`。
+            // 这里只做**平衡扫描** (`<>`/`()` 记深度): 深度 0 遇 `{` 即命中;
+            // 遇 `;` 说明这是 `class X : public Y;` 一类的纯声明, 交回原路径 ——
+            // 与旧行为逐字一致, 不把「只是声明」误当定义。
+            Some(CppTok::C(Tok { kind: TokKind::Colon, .. })) => {
+                let mut j = k + 1;
+                let mut depth = 0i32;
+                let mut guard = 0usize;
+                while guard < 512 {
+                    match self.peek_token_at(j) {
+                        Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) if depth == 0 => {
+                            return true;
+                        },
+                        Some(CppTok::C(Tok { kind: TokKind::LParen, .. }))
+                        | Some(CppTok::C(Tok { kind: TokKind::Lt, .. })) => depth += 1,
+                        Some(CppTok::C(Tok { kind: TokKind::RParen, .. }))
+                        | Some(CppTok::C(Tok { kind: TokKind::Gt, .. })) => {
+                            if depth > 0 {
+                                depth -= 1;
+                            }
+                        },
+                        Some(CppTok::C(Tok { kind: TokKind::Semi, .. })) if depth == 0 => {
+                            return false;
+                        },
+                        Some(_) => {},
+                        None => return false,
+                    }
+                    j += 1;
+                    guard += 1;
+                }
+                false
+            },
+            _ => false,
+        }
     }
 
     /// D43: 解析**语句作用域**内联定义的本体, 把登记所需的 [`CppDecl`] 存进
@@ -26594,15 +26648,29 @@ impl<'a> CppParser<'a> {
                 name.clone()
             },
             CppDecl::Class(cd) => {
-                if !cd.bases.is_empty()
-                    || !cd
-                        .members
-                        .iter()
-                        .all(|m| matches!(m, CppDecl::MemberVar { .. }))
-                {
+                // D1178 [class.local]/1: 旧守卫只收「纯数据成员、无基类」。
+                // 提升后的局部类与同序位的顶层类**完全同构** —— sema/native 走的
+                // 是同一条类登记路径, complete-class context 与 vtable 的登记时机
+                // 只取决于声明顺序, 不再受函数体约束。因此判据改成「成员只能是
+                // 数据成员 / 成员函数 / 构造 / 析构」(类内定义的那一形):
+                // 嵌套类型与 `friend` 仍拒绝 —— 它们会再引入一套名字与访问关系,
+                // 拉平作用域后无法保证按名唯一。
+                if cd.members.iter().any(|m| {
+                    !matches!(
+                        m,
+                        CppDecl::MemberVar { .. }
+                            | CppDecl::MemberFn { .. }
+                            | CppDecl::Ctor { .. }
+                            | CppDecl::Dtor { .. }
+                            | CppDecl::Using { .. }
+                            | CppDecl::Typedef { .. }
+                            | CppDecl::StaticAssert { .. }
+                            | CppDecl::Empty
+                    )
+                }) {
                     return Err(CppParseError::Unexpected(
-                        "data-only inline definition",
-                        format!("class {} 的体内有非数据成员", cd.name),
+                        "class with only value/member-fn members",
+                        format!("class {} 的体内有暂不支持提升的成员形态", cd.name),
                         span,
                     ));
                 }

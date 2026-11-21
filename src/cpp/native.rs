@@ -211,6 +211,11 @@ fn decl_kind_name(d: &CppDecl) -> (&'static str, String) {
     }
 }
 
+/// `DCC_TPL_DEPS` 打开时是否打印依赖边来路 (见 [`TplResolver::finalize_out`])。
+fn dbg_deps() -> bool {
+    std::env::var_os("DCC_TPL_DEPS").is_some()
+}
+
 /// 会被 `filter_template_decls` 从输出声明序列中剔除的模板声明
 fn is_template_like_decl(d: &CppDecl) -> bool {
     matches!(
@@ -988,6 +993,7 @@ fn instantiate_templates_from_decls(
         ctor_demands: Vec::new(),
         ctor_param_demands: Vec::new(),
         member_demands: Vec::new(),
+        emitted_member_defs: HashSet::new(),
         deferred_static_member_tpl: false,
         in_deferred_pass: false,
         binop_deduce_cache: HashMap::new(),
@@ -1297,11 +1303,23 @@ fn instantiate_templates_from_decls(
         r.in_class_ctx = false;
         r.decl(&mut item.decl);
         if let Some(i) = item.out_index {
+            if dbg_deps() && !r.pending.is_empty() {
+                for &p in &r.pending {
+                    let (ck, cn) = decl_kind_name(&r.out[i].2);
+                    let (k, nm) = decl_kind_name(&r.out[p].2);
+                    eprintln!("[tpl] dep-add append cur=#{} {} {} -> #{} {} {}", i, ck, cn, p, k, nm);
+                }
+            }
             r.deps[i].append(&mut r.pending);
             // D307: 反向边 —— 体里请求到的那枚实例**依赖包围类** (它的模板实参可能
             // 正是这个类的嵌套实体 / 成员别名), 所以包围类必须先发射。
             for j in std::mem::take(&mut r.after) {
                 if j != i && !r.deps[j].contains(&i) {
+                    if dbg_deps() {
+                        let (ck, cn) = decl_kind_name(&r.out[j].2);
+                        let (k, nm) = decl_kind_name(&r.out[i].2);
+                        eprintln!("[tpl] dep-add after cur=#{} {} {} -> #{} {} {}", j, ck, cn, i, k, nm);
+                    }
                     r.deps[j].push(i);
                 }
             }
@@ -2647,14 +2665,27 @@ fn inject_member_fn_into_class(d: &mut CppDecl, class_name: &str, inst: &CppDecl
     match d {
         CppDecl::Class(c) => {
             if c.name == class_name {
-                // D1172: 不把有体的成员函数特化实例插回宿主类。native 层已经在顶层
-                // decls 里生成了 `__dcc_tplfn_*` 形式的特化, 插回宿主类会导致
-                // build_class_members 提前失败 (因为特化依赖的类型可能排在宿主类
-                // 之后), 进而 Namespace 循环被 `?` 终止, 后续类永远得不到注册
-                // (json::object 的 set<array> 特化就是这种情况)。
-                if !body.is_decl {
-                    return true; // 跳过, 但返回 true (幂等——假装插回去了)
-                }
+                // D1174: 有体特化按真实 C++ 的形状落 —— 类内只放声明, 体由
+                // `materialize_member_specialization` 以**类外定义**追加到
+                // `rewritten` 末尾。D1172 把整枚特化都拦在类外, 却没有补上那条
+                // 类外定义, 于是 sema 的成员查找直接报 `member '…' not found`
+                // (实测 table/styled-string/pretty-print 三个 TU); 反过来把带体
+                // 的特化插回类体又会让 `build_class_members` 在成员体阶段撞上
+                // 后声明的类型 (json::object 的 set<array> 依赖 json::array),
+                // Namespace 循环被 `?` 终止。声明/定义分离同时满足两端。
+                let decl_only = if body.is_decl {
+                    None
+                } else {
+                    let mut d = inst.clone();
+                    if let CppDecl::MemberFn { body, .. } = &mut d {
+                        *body = CppBody {
+                            stmts: Vec::new(),
+                            is_decl: true,
+                        };
+                    }
+                    Some(d)
+                };
+                let to_inject = decl_only.as_ref().unwrap_or(inst);
                 let same = |m: &CppDecl| match m {
                     CppDecl::MemberFn {
                         name: n,
@@ -2672,7 +2703,7 @@ fn inject_member_fn_into_class(d: &mut CppDecl, class_name: &str, inst: &CppDecl
                 if c.members.iter().any(same) {
                     return true;
                 }
-                c.members.push(inst.clone());
+                c.members.push(to_inject.clone());
                 return true;
             }
             c.members
@@ -2758,7 +2789,16 @@ struct TplResolver<'a> {
     /// 与构造需求同一条纪律：结算 ([`Self::apply_member_demands`]) 必须晚于全部实例类
     /// 产出。使用点 (`T<int> t; t.f (4)`) 走在实例类产出的**前面**，那一刻 `T<int>`
     /// 的类体还不在 `rewritten` / `out` 里，当场注入无处可放。
-    member_demands: Vec<(String, String, usize, Vec<MangleType>)>,
+    /// `(宿主短名, 属主限定名, 规范名, 模板下标, 实参)`。
+    /// 两个名字并存的原因见 [`Self::push_member_demand`] 的 D1181 注释。
+    member_demands: Vec<(String, String, String, usize, Vec<MangleType>)>,
+    /// D1174: 已追加到 `rewritten` 的**类外成员特化定义**签名集合。
+    ///
+    /// 同一模板的不同特化可能折出同一形参表 (`push_back<pp_token_begin_quote>()` 与
+    /// `push_back<pp_token_end_quote>()` 都是 `void push_back()`); dcc 的方法符号不带
+    /// 模板实参, 两条类外定义会撞 ODR。按 (宿主, 名字, 形参表, cv/static) 去重,
+    /// 与类内注入那枚「同签名只留一条」的既有纪律同一口径。
+    emitted_member_defs: HashSet<String>,
     /// D204: 走查期间有没有出现过「限定成员模板调用因基类实例尚未成体而答不出
     /// 属主」的调用点。置位时 [`Self::apply_deferred_static_member_tpl`] 在全部实例
     /// 产出之后对声明再走一遍改写 (与 D413/D426 同一条结算纪律)。
@@ -2991,6 +3031,11 @@ impl<'a> TplResolver<'a> {
             if self.body_derived {
                 self.after.push(idx);
             } else {
+                if dbg_deps() {
+                    let (ck, cn) = decl_kind_name(&self.out[self.current_out.unwrap_or(0)].2);
+                    let (k, nm) = decl_kind_name(&decl);
+                    eprintln!("[tpl] pend-site=push_out cur=#{} {} {} new=#{} {} {}", self.current_out.unwrap_or(0), ck, cn, idx, k, nm);
+                }
                 self.pending.push(idx);
             }
         }
@@ -3075,12 +3120,29 @@ impl<'a> TplResolver<'a> {
             Some(c) => {
                 for idx in owners {
                     if !self.deps[c].contains(&idx) {
+                        if dbg_deps() {
+                            let (ck, cn) = decl_kind_name(&self.out[c].2);
+                            let (k, nm) = decl_kind_name(&self.out[idx].2);
+                            eprintln!(
+                                "[tpl] dep-add nested-owner cur=#{} {} {} -> #{} {} {} names={:?}",
+                                c, ck, cn, idx, k, nm, names
+                            );
+                        }
                         self.deps[c].push(idx);
                     }
                 }
             },
             None => {
                 for idx in owners {
+                    if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                        // 「谁给我压了上界」—— cap 只记 (槽位, 上界) 二元组, 不留在
+                        // 依赖图上, 事后只能靠这一行把原生消费者认出来。
+                        let (k, nm) = decl_kind_name(&self.out[idx].2);
+                        eprintln!(
+                            "[tpl] cap#{} {} {} <= {} (原生消费者, 嵌套类所有者)",
+                            idx, k, nm, use_point_top
+                        );
+                    }
                     self.caps.push((idx, use_point_top));
                 }
             },
@@ -3091,6 +3153,23 @@ impl<'a> TplResolver<'a> {
     fn finalize_out(&mut self) -> Vec<(usize, InstPoint, CppDecl)> {
         let dbg_tpl = std::env::var("DCC_TPL_DEBUG").is_ok();
         let order = emit_order(self.out.len(), &self.deps);
+        if dbg_tpl {
+            if let Ok(filter) = std::env::var("DCC_TPL_DEPS") {
+                // `DCC_TPL_DEPS=名字片段`: 打印该实例的**直接依赖**名单。
+                // 「谁把我按到这一格」在上界那条边上只有槽位, 依赖边的来路则完全
+                // 看不出来 —— 跨链污染 (两个不相干的 hash_table 链) 得先看见这条边。
+                for i in 0..self.out.len() {
+                    let (k, nm) = decl_kind_name(&self.out[i].2);
+                    if !nm.contains(&filter) {
+                        continue;
+                    }
+                    for &c in &self.deps[i] {
+                        let (ck, cn) = decl_kind_name(&self.out[c].2);
+                        eprintln!("[tpl] dep#{} {} {} -> #{} {} {}", i, k, nm, c, ck, cn);
+                    }
+                }
+            }
+        }
         // D(opts-diagnostic): 把每枚实例**直接依赖**的类实例名摘出来, 挂到
         // [`InstPoint::class_deps`] 上。下沉进命名空间节点的类实例 (见
         // [`merge_instantiated`]) 与留在顶层的依赖者之间的先后, 靠这张表维持 ——
@@ -3183,7 +3262,7 @@ impl<'a> TplResolver<'a> {
         // 「依赖者先定, 被依赖者后收」。
         let caps = std::mem::take(&mut self.caps);
         let mut cap: Vec<usize> = vec![usize::MAX; self.out.len()];
-        for (i, c) in caps {
+        for &(i, c) in &caps {
             if i < cap.len() && c < cap[i] {
                 cap[i] = c;
             }
@@ -3191,7 +3270,29 @@ impl<'a> TplResolver<'a> {
         for &n in order.iter().rev() {
             for &c in &self.deps[n] {
                 if cap[n] < cap[c] {
+                    if dbg_tpl {
+                        // 上界沿依赖边下传的**每一条**: 跨链污染 (`mem_usage` 那条
+                        // 2119 按到 `per_source_line_info` 那条 2801 上) 只能靠这条
+                        // 边看出来, `cap-origin` 只记直接来源。
+                        let (kd, nd) = decl_kind_name(&self.out[c].2);
+                        let (kn, nn) = decl_kind_name(&self.out[n].2);
+                        eprintln!(
+                            "[tpl] cap-relax dep#{} {} {} <= cap of dependent#{} {} {} ({})",
+                            c, kd, nd, n, kn, nn, cap[n]
+                        );
+                    }
                     cap[c] = cap[n];
+                }
+            }
+        }
+        if std::env::var("DCC_TPL_DEBUG").is_ok() {
+            // 「这一格的上界是谁给的」—— `caps` 只是 (槽位, 上界) 二元组, 记不出
+            // 来源; 逐条打出来才能看出是不是被**下游**那条边一起按下去的
+            // (diagnostic-path 的 `per_source_line_info` 就是这条)。
+            for &(i, c) in &caps {
+                if i < self.out.len() {
+                    let (k, nm) = decl_kind_name(&self.out[i].2);
+                    eprintln!("[tpl] cap-origin slot={} {} {} cap={}", i, k, nm, c);
                 }
             }
         }
@@ -3841,6 +3942,14 @@ impl<'a> TplResolver<'a> {
                 // (D239 给基类子句补的就是这条边, 但那时只看 `Class` 项的 `bases`。)
                 if let Some(cur) = self.current_out {
                     if idx != cur && !self.pending.contains(&idx) {
+                        if dbg_deps() {
+                            let (ck, cn) = decl_kind_name(&self.out[cur].2);
+                            let (k, nm) = decl_kind_name(&self.out[idx].2);
+                            eprintln!(
+                                "[tpl] pend-site=dedup-cap cur=#{} {} {} new=#{} {} {}",
+                                cur, ck, cn, idx, k, nm
+                            );
+                        }
                         self.pending.push(idx);
                     }
                 }
@@ -3891,6 +4000,20 @@ impl<'a> TplResolver<'a> {
             } else {
                 bind_dependent_names(&inst, &tpl_params, args)
             };
+            if std::env::var_os("DCC_CONV_TRACE").is_some() && name.contains("unique_ptr") {
+                if let CppDecl::Class(cd) = &inst {
+                    for m in &cd.members {
+                        if let CppDecl::MemberFn { name: n, ret, .. } = m {
+                            if name.contains("unique_ptr") {
+                                eprintln!(
+                                    "[inst-member] {name} <{:?}> :: {n} -> {:?}",
+                                    args, ret
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             // D321 [temp.inst]/2: 实参表里出现「别的名义下的实例成员体重铸名」时, 这枚
             // 实例只是**布局**被要求 (`sizeof (vec_embedded)` 那一类), 它的成员体在真实
             // C++ 里不会被实例化 —— 通向那些体的唯一使用点, 正是眼下正在走的这一枚体。
@@ -4961,6 +5084,18 @@ impl<'a> TplResolver<'a> {
                 },
             }
         }
+        // D1175: 推导路只看模板候选表, 看不见宿主里同名的**非模板**重载。把一枚
+        // 模板特化注入进类体后, sema 的重载决议可能改选它而非原本正确的非模板
+        // (实测 `std::vector<int>::insert (end, count, value)` 被 `insert<InputIt>`
+        // 抢走, `InputIt` 推成 int ⇒ 体内 `*i` 报 dereference of non-pointer type)。
+        // 同名同元数的非模板成员在场时, 这一枚调用交回 sema 的普通成员决议 ——
+        // 显式 template-id 走 `record_member_demand_explicit`, 不经此门, 语义不变。
+        if self.nontemplate_member_arity_in_host(class_name, &qname, member, arg_tys.len()) {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] d426 non-template-arity {qname}/{member} arity={}", arg_tys.len());
+            }
+            return false;
+        }
         let Some((idx, resolved)) = self.reg.deduce_for_member_call(&qname, &arg_tys) else {
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!("[tpl] d426 deduce-fail qname={qname} args={arg_tys:?}");
@@ -5008,6 +5143,9 @@ impl<'a> TplResolver<'a> {
             .iter()
             .map(|t| self.resolve_member_aliases(t, alias_scope, ALIAS_RESOLVE_DEPTH))
             .collect();
+        if std::env::var_os("DCC_FOLD_TRACE").is_some() && member == "set" {
+            eprintln!("[mex] {qname} explicit={explicit:?} targs={targs:?}");
+        }
         if self.any_arg_dependent(&targs, alias_scope) {
             return false;
         }
@@ -5140,6 +5278,38 @@ impl<'a> TplResolver<'a> {
         .any(|k| hits(k))
     }
 
+    /// D1175: 宿主里是否有同名、同元数的**非模板**成员函数。
+    ///
+    /// 推导路 ([`Self::record_member_demand`]) 用它避开一类假阳性: 模板候选表
+    /// 里总有 `insert<InputIt>(pos, first, last)` 这类泛化重载, 而调用点其实
+    /// 匹配宿主的非模板 `insert(pos, count, value)`。注入前者会让 sema 改选
+    /// 错误实体 (`InputIt` 被推成 `int`, 体内 `*i` 直接硬错)。元数相等是保守
+    /// 下界 —— 显式 template-id 不经本问 ([`Self::record_member_demand_explicit`])。
+    fn nontemplate_member_arity_in_host(
+        &self,
+        class_name: &str,
+        qname: &str,
+        member: &str,
+        arity: usize,
+    ) -> bool {
+        let owner_of = |q: &str| q.rsplit_once("::").map(|(o, _)| o.to_string());
+        let hits = |k: &str| {
+            self.env
+                .class_plain_mfn_params
+                .get(k)
+                .and_then(|m| m.get(member))
+                .is_some_and(|sigs| sigs.iter().any(|s| s.len() == arity))
+        };
+        [
+            Some(class_name.to_string()),
+            owner_of(qname),
+            owner_of(&self.reg.canonical_name(qname)),
+        ]
+        .iter()
+        .flatten()
+        .any(|k| hits(k))
+    }
+
     /// D1063: 注入的成员模板特化与宿主非模板同名成员**是否同签名**。
     ///
     /// D622 的静默错值只发生在「同名同签名」这一格 —— sema 分不清注入的特化与
@@ -5195,8 +5365,15 @@ impl<'a> TplResolver<'a> {
             return false;
         };
         // D619: 链形属主 (`O::I`) 折回宿主在 AST 里的那枚短名, 判据见 [`Self::member_host_of`]。
+        // D1181: 两个名字**都**留在清单里 —— 短名只用于「往哪一枚类体里插」,
+        // 而 `MemberFn.class` 要写成**可解析的限定名**。只留短名时, 命名空间里的
+        // 类 (`json::object`) 生成的类外定义是 `object::set`, sema 的
+        // `resolve_class_path("object")` 在全局作用域找不到它, 报
+        // `out-of-line member 'set': unknown class 'object'`
+        // (GCC `diagnostic-format-sarif.cc` 的 `tfl_obj.set<sarif_location>` 实例)。
         let host = self.member_host_of(owner);
-        self.member_demands.push((host, canon.clone(), idx, resolved));
+        self.member_demands
+            .push((host, owner.to_string(), canon.clone(), idx, resolved));
         true
     }
 
@@ -5216,8 +5393,8 @@ impl<'a> TplResolver<'a> {
             if demands.is_empty() {
                 break;
             }
-            for (owner, qname, idx, args) in demands {
-                self.materialize_member_specialization(&owner, &qname, idx, &args);
+            for (host, owner, qname, idx, args) in demands {
+                self.materialize_member_specialization(&host, &owner, &qname, idx, &args);
             }
         }
     }
@@ -5229,6 +5406,7 @@ impl<'a> TplResolver<'a> {
     /// 没有 `this`, 见 [`rename_tpl_fn_inst`] 的 D251 注释)。
     fn materialize_member_specialization(
         &mut self,
+        host: &str,
         owner: &str,
         qname: &str,
         idx: usize,
@@ -5254,7 +5432,7 @@ impl<'a> TplResolver<'a> {
             return;
         };
         let shape_kind = decl_kind_name(&inst).0;
-        let Some(mut inst) = as_member_fn_shape(inst, owner) else {
+        let Some(mut inst) = as_member_fn_shape(inst, host) else {
             if dbg {
                 eprintln!("[tpl] d426 not-member-shape qname={qname} kind={shape_kind}");
             }
@@ -5267,11 +5445,46 @@ impl<'a> TplResolver<'a> {
         if let CppDecl::MemberFn { class, is_inline, .. } = &mut inst {
             // 实体归属**定义它的那一枚类** (基类成员模板经 `member_template_owner_via_bases`
             // 找到的宿主就是基类): 类的身份决定 `this` 的类型与链接名。
+            // D1181: 这里写**限定名** (`json::object`), 不写注入用的短名 —— 这一份
+            // 稍后会作为类外定义追加到声明流, sema 要靠它 `resolve_class_path`。
             *class = owner.to_string();
             *is_inline = true;
         }
-        if !self.inject_member_fn(owner, &inst) && dbg {
-            eprintln!("[tpl] d426 inject-miss host={owner} qname={qname}");
+        let injected = self.inject_member_fn(host, &inst);
+        if !injected && dbg {
+            eprintln!("[tpl] d426 inject-miss host={host} qname={qname}");
+        }
+        // D1174: 类内只留声明, 带体的那一份以类外定义的形式追加到最终声明流末尾。
+        // 位置是判据: 所有类 (含同命名空间里后声明的类) 此时都已登记, 特化体里
+        // 的跨类引用不再让 `build_class_members` 提前失败 (D1172 的原病因)。
+        if injected {
+            if let CppDecl::MemberFn {
+                name,
+                params,
+                is_const,
+                is_static,
+                body,
+                ..
+            } = &inst
+            {
+                if !body.is_decl {
+                    let sig = format!(
+                        "{}::{}|{}|{}|{}",
+                        owner,
+                        name,
+                        is_const,
+                        is_static,
+                        params
+                            .iter()
+                            .map(|(_, t)| crate::cpp::template::type_key(t))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    if self.emitted_member_defs.insert(sig) {
+                        self.rewritten.push(inst);
+                    }
+                }
+            }
         }
     }
 
@@ -5705,12 +5918,23 @@ impl<'a> TplResolver<'a> {
     /// 成员/成员函数/成员函数模板/嵌套类名全收)；命中则说明这是一个非限定
     /// 成员引用, 不得进入自由函数模板单态化。链遍历见 [`Self::current_class_chain`]。
     fn name_hidden_by_current_class(&self, name: &str) -> bool {
-        self.current_class_chain().iter().any(|c| {
+        let chain = self.current_class_chain();
+        if chain.iter().any(|c| {
             self.env
                 .class_member_names
                 .get(c)
                 .is_some_and(|s| s.contains(name))
-        })
+        }) {
+            return true;
+        }
+        // D1176: 继承来的成员模板不在派生类的 `class_member_names` 里。派生类
+        // 构造函数里裸写 `set<json::array> (...)` 时守卫因此落空, 名字被补足成
+        // `json::object::set` 后走自由模板路 —— 产出的 FreeFn 丢掉 `this`, 体内
+        // 的裸 `set` 直接 `undeclared identifier`。属主上溯沿用 D426 那一条链,
+        // 自由模板 (`std::forward`) 不会命中, 避免把非成员调用误当成员。
+        chain
+            .iter()
+            .any(|c| self.member_template_owner_via_bases(c, name).is_some())
     }
 
     /// D114 (CodeReview M3 防御护栏): 一个类型里是否**结构地**出现本 TU 某个模板形参名
@@ -6876,6 +7100,17 @@ impl<'a> TplResolver<'a> {
                                 CppExpr::Member(obj, member)
                             };
                         }
+                    } else if let CppExpr::MemberTemplate { obj, .. } = &*f {
+                        // D1176: 登记失败时也要剥掉 `<显式实参>`。留在 AST 里的
+                        // `MemberTemplate` 到 sema 只是一句不可读的
+                        // `unsupported expression kind`; 剥成普通成员访问后,
+                        // 有非模板重载就正常决议, 没有就如实报 `member not found`。
+                        let obj = obj.clone();
+                        *f = if is_arrow {
+                            CppExpr::PtrMember(obj, member)
+                        } else {
+                            CppExpr::Member(obj, member)
+                        };
                     }
                 },
             }
