@@ -13478,6 +13478,12 @@ self.fold_array_dim(e)
                             self.allow_named_type = true;
                             let ty = self.parse_type()?;
                             self.allow_named_type = false;
+                            self.decl_storage = saved_storage;
+                            self.decl_attrs = saved_attrs;
+                            self.spec_quals = saved_spec_quals;
+                            self.decl_quals = saved_decl_quals;
+                            self.spec_addr_space = saved_addr_space;
+                            self.decl_auto_type = saved_auto_type;
                             if self.cur.kind == TokKind::RParen {
                                 self.advance();
                             }
@@ -13498,6 +13504,12 @@ self.fold_array_dim(e)
                             }
                             self.d899_typeof_quals = inherited;
                             let e = self.parse_expr()?;
+                            self.decl_storage = saved_storage;
+                            self.decl_attrs = saved_attrs;
+                            self.spec_quals = saved_spec_quals;
+                            self.decl_quals = saved_decl_quals;
+                            self.spec_addr_space = saved_addr_space;
+                            self.decl_auto_type = saved_auto_type;
                             if self.cur.kind == TokKind::RParen {
                                 self.advance();
                             }
@@ -21222,10 +21234,7 @@ self.fold_array_dim(e)
                 // 嵌套块同一格）。从前这里没压作用域 ⇒ 组里那枚名子泄到外层那一枚块，
                 // 🔴 `D896` 的主账跟着误报（实测 `int f(void){ int w = ({ int t = 2; t + 1; });
                 // struct T t = { 1 }; }` 本站交 `conflicting types for ‘t’`、宿主 gcc 两句都不交）。
-                self.locals.push_scope();
-                let b = self.parse_block();
-                self.d744_in_refused_braced_group = d744_outer;
-
+                //
                 // 语句表达式自成一个**块作用域** (gcc: "the declarations are scoped
                 // to the block")。不 push 的话块内声明落进外层作用域,
                 // `rename_shadow_var` 的 `exists_in_outer_scopes` 看不到「外层已有
@@ -21236,7 +21245,7 @@ self.fold_array_dim(e)
                 // 退化成 0/1 (`alloc_thread_stack_node` 拿 1 当 vm_area 解引用)。
                 self.locals.push_scope();
                 let b = self.parse_block();
-                self.locals.pop_scope();
+                self.d744_in_refused_braced_group = d744_outer;
                 if !self.expect(TokKind::RBrace, "'}'") {
                     self.locals.pop_scope();
                     return None;
