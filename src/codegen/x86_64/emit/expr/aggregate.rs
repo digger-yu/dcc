@@ -1964,43 +1964,31 @@ impl Codegen {
                     }
                     if let Some(bw) = bit_w {
                         // ── 位域字段初始化: 读-改-写 ──
-                        // 计算容器大小: 扫描同 offset 的**全部**位域,
-                        // 取 ceil(total_bits/8) 与 max_ty_size 的较大值,
-                        // 再对齐到 {1,2,4,8} (下游 load/store switch
-                        // 只处理这四种大小).
-                        //
-                        // 不能只看本字段/后续字段：SSO 大端的位偏移已在布局阶段
-                        // 镜像，单元里靠后的字段镜像后反而落在低位（16 位单元里
-                        // 的 `char c1:1` 在 bit3），按它自己推会把容器缩成 1 字节、
-                        // 读写落在单元前半段（gcc.c-torture 20230630-2/4.c）。
-                        // 小端单元内 end 单调递增，全量扫描与旧结果一致。
-                        let container_size = {
-                            let mut max_ty_size = sz;
-                            let mut bits_end = bit_o + bw;
-                            for nf in fields.iter() {
-                                if nf.bit_width.is_some() && nf.offset == off {
-                                    let ts = nf.ty.size();
-                                    if ts > max_ty_size {
-                                        max_ty_size = ts;
-                                    }
-                                    let end = nf.bit_offset + nf.bit_width.unwrap();
-                                    if end > bits_end {
-                                        bits_end = end;
-                                    }
-                                }
-                            }
-                            let bytes_for_container = bits_end.div_ceil(8);
-                            let raw = (bytes_for_container as usize).max(max_ty_size);
-                            if raw <= 1 {
-                                1
-                            } else if raw <= 2 {
-                                2
-                            } else if raw <= 4 {
-                                4
-                            } else {
-                                8
-                            }
+                        // `Field::{offset, bit_offset}` 的语义（`BitFieldCursor` 唯一真源）是
+                        // 「首个位所在**字节** + 该字节内的位号」，不是「单元起点 + 单元内位号」。
+                        // 先折成绝对位，再按声明类型的自然容器求单元起点与单元内位号。
+                        let unit_bytes0 = if sz <= 1 {
+                            1usize
+                        } else if sz <= 2 {
+                            2
+                        } else if sz <= 4 {
+                            4
+                        } else {
+                            8
                         };
+                        let abs_bit = (off as u64) * 8 + bit_o as u64;
+                        let unit_start =
+                            (abs_bit / (unit_bytes0 as u64 * 8)) * unit_bytes0 as u64;
+                        let unit_bit = (abs_bit - unit_start * 8) as u32;
+                        let need_bytes = ((unit_bit + bw) as usize).div_ceil(8);
+                        let container_size = if need_bytes <= unit_bytes0 {
+                            unit_bytes0
+                        } else {
+                            8
+                        };
+                        let store_off = base + unit_start as i64;
+                        let off = unit_start as usize;
+                        let bit_o = unit_bit;
                         // 首次使用此容器时先清零整个容器 (确保非本字域的位 = 0)
                         if zeroed_containers.insert(off) {
                             self.mov_imm(0, 0); // rax = 0
@@ -2713,23 +2701,68 @@ impl Codegen {
                 // 改用 r10, 否则 add dst,scratch 变自加 (r11+=r11)
                 let tmp: u8 = if dst == 11 { 10 } else { 11 };
                 let mut acc_open = false;
-                // 声明序上前一字段: 位域共享存储单元的判据 (见 shares_unit)。
-                // 同单元的连续位域 (如 `int a:3, b:17, c:12`) 只占一个容器,
-                // 按字段逐个 +sizeof(int) 会把 4 字节的单元算成 12 字节
-                // (loop-interchange-15: sizeof(struct S) 得 20 而 gcc 得 12,
-                // n=1 时得 16 而 gcc 得 8)。
-                let mut prev: Option<&crate::ast::Field> = None;
-                for f in fields.iter() {
+                // VLA 之后的偏移是运行时算的，静态布局给出的 `offset` 对这段不可信
+                // （`char d[n]` 的静态 size 不是 n，紧随其后的位域 offset 会连带漂移）。
+                // 位域按**声明序分组**独立累计：容器宽度取组内最大声明类型，
+                // 宽度溢出或零宽位域就开新单元。gcc 对 `char d[n]; int a:3,b:17,c:12;`
+                // 只留一个 4 字节单元（n=1 ⇒ 8 字节），旧写法按静态 offset 相等
+                // 判「同单元」，c 的 offset 漂到 10 后被多算一个容器 ⇒ 12 字节。
+                let mut i = 0usize;
+                while i < fields.len() {
+                    let f = &fields[i];
+                    if f.bit_width.is_some() {
+                        let fa = fields[i..]
+                            .iter()
+                            .take_while(|g| g.bit_width.is_some())
+                            .map(|g| g.field_align.unwrap_or(g.ty.align()).max(1))
+                            .max()
+                            .unwrap_or(1);
+                        let container = fields[i..]
+                            .iter()
+                            .take_while(|g| g.bit_width.is_some())
+                            .map(|g| g.ty.size().max(1))
+                            .max()
+                            .unwrap_or(4);
+                        let mut unit = 0usize;
+                        let mut bits = 0u32;
+                        while i < fields.len() {
+                            let g = &fields[i];
+                            let Some(bw) = g.bit_width else { break };
+                            if bw == 0 {
+                                // 零宽位域：收掉当前单元，下一字段从新单元起。
+                                unit += container;
+                                bits = 0;
+                                i += 1;
+                                continue;
+                            }
+                            if bits + bw > (container as u32) * 8 {
+                                unit += container;
+                                bits = 0;
+                            }
+                            bits += bw;
+                            i += 1;
+                        }
+                        if bits > 0 {
+                            unit += container;
+                        }
+                        if acc_open {
+                            if fa > 1 {
+                                let m = (fa - 1) as i128;
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, m as i64));
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
+                                    4,
+                                    dst,
+                                    (!m as u64) as i64,
+                                ));
+                            }
+                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, unit as i64));
+                        }
+                        continue;
+                    }
                     let fa = f.field_align.unwrap_or(f.ty.align()).max(1);
-                    // 位域与前一字段同存储单元 (静态布局已把同单元位域归到
-                    // 同一个 `offset`/容器): 本字段不再推进动态偏移。
-                    let shares_unit = f.bit_width.is_some()
-                        && prev.is_some_and(|p: &crate::ast::Field| {
-                            p.bit_width.is_some() && p.offset == f.offset
-                        });
                     if !acc_open {
                         if !f.ty.has_vla() {
-                            prev = Some(f);
+                            i += 1;
                             continue; // 静态前缀: f.offset 编译期正确
                         }
                         // 首个 VLA 字段: dst = f.offset + sizeof(f)
@@ -2743,7 +2776,7 @@ impl Codegen {
                             tmp,
                         ));
                         acc_open = true;
-                    } else if !shares_unit {
+                    } else {
                         // 动态区: dst = align_up(dst, fa) + sizeof(f)
                         if fa > 1 {
                             // add dst, (fa-1); and dst, ~(fa-1): AluRm r64, imm32
@@ -2764,7 +2797,7 @@ impl Codegen {
                             self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, f.ty.size() as i64));
                         }
                     }
-                    prev = Some(f);
+                    i += 1;
                 }
                 if !acc_open {
                     // 无 VLA 字段 (不应发生, has_vla 才进来): 静态大小

@@ -28,7 +28,7 @@ mov (%rsp),%rdx
 mov %eax,(%rdx)
 pop %rdx
 mov %rcx,%rax
-.Ll_foo_lab0:
+.Ll_foo_.lab0:
 mov $0x0,%eax
 add $0x40,%rsp
 pop %r13

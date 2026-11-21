@@ -38,7 +38,7 @@ ret
 make_pair:
 push %r13
 mov %rsp,%r13
-sub $0x60,%rsp
+sub $0x70,%rsp
 mov %rdi,-0x40(%r13)
 mov %rsi,-0x48(%r13)
 lea -0x28(%r13),%rax
@@ -54,6 +54,6 @@ mov -0x48(%r13),%rax
 mov %rax,(%rcx)
 mov -0x28(%r13),%rax
 mov -0x20(%r13),%rdx
-add $0x60,%rsp
+add $0x70,%rsp
 pop %r13
 ret

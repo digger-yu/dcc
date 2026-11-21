@@ -1,21 +1,21 @@
 foo:
 push %r13
 mov %rsp,%r13
-sub $0x260,%rsp
+sub $0x270,%rsp
 mov %rdi,-0x38(%r13)
 movups %xmm0,-0x30(%r13)
 mov -0x30(%r13),%rax
 mov -0x28(%r13),%rdx
-mov %rax,-0x248(%r13)
-mov %rdx,-0x240(%r13)
+mov %rax,-0x258(%r13)
+mov %rdx,-0x250(%r13)
 mov $0x0,%eax
-mov %rax,-0x238(%r13)
+mov %rax,-0x248(%r13)
 cqto
-mov %rdx,-0x230(%r13)
-mov -0x248(%r13),%rax
-mov -0x240(%r13),%rdx
-mov -0x238(%r13),%rcx
-mov -0x230(%r13),%r8
+mov %rdx,-0x240(%r13)
+mov -0x258(%r13),%rax
+mov -0x250(%r13),%rdx
+mov -0x248(%r13),%rcx
+mov -0x240(%r13),%r8
 cmp %rax,%rcx
 sete %al
 cmp %r8,%rdx
@@ -25,16 +25,16 @@ movzbq %al,%rax
 xor $0x1,%rax
 neg %rax
 mov %rax,%rdx
-mov %rax,-0x258(%r13)
-mov %rdx,-0x250(%r13)
-lea -0x258(%r13),%rax
+mov %rax,-0x268(%r13)
+mov %rdx,-0x260(%r13)
+lea -0x268(%r13),%rax
 mov %rdi,%rax
 mov %rax,%rdi
-lea -0x258(%r13),%rsi
+lea -0x268(%r13),%rsi
 mov $0x10,%ecx
-rep movsb %ds:(%rsi),%es:(%rdi)
+rep movsb (%rsi),(%rdi)
 xor %eax,%eax
-add $0x260,%rsp
+add $0x270,%rsp
 pop %r13
 ret
 <nop padding>
