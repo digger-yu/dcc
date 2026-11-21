@@ -2,7 +2,7 @@
 
 > 口径：编译只调 dcc、链接只调 ld，`.o` 的 `.comment` 不得含 `GCC:`。
 > 路径 `/root/gcc-15.3.0`，install `/root/gcc-install`。
-> 更新 2026-11-21 · HEAD `d466cb99` · 工作树含本轮未提交改动。
+> 更新 2026-11-21 · HEAD `b9d986cc` · 工作树含本轮 D1186 改动。
 
 ## 验证
 
@@ -17,19 +17,16 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 | 阶段 | 结果 |
 |------|------|
 | A 版本阶段 | ✅ 全绿 |
-| B xgcc driver（54 TU） | ❌ **53 通过 / 1 失败 / 1 错误族** |
-| C `xgcc --version` | ❌ 未达成 |
+| B xgcc driver（54 TU） | ✅ **54 通过 / 0 失败 / 0 错误族**；xgcc 链接成功 |
+| C `xgcc --version` | ❌ 未达成（链接产物已生成，运行退出码 139） |
 
 54 TU 清单以 `gcc/Makefile.in` 的 `GCC_OBJS` + `c/gccspec.o` + `OBJS-libcommon`
 + `OBJS-libcommon-target` + `errors.cc` 为准。
 
 `gcc_blockers_gate.sh` 四段读数：编译 OK；cargo test 无新增失败；替身头
-自包含 53/53 + 全头集单 TU + 相链全过；54 TU 53/54（`diagnostic-path` 仍是
-`per_source_line_info` 不完整），xgcc 链接与 `--version` 仍未通。
-
-> 读数口径注记：`diagnostic-spec` 单编实测 **3m55s 通过**；8 路并发时它与
-> `opts`/`options` 争抢同一批慢核，会撞 900s 超时（`rc=124`，日志无 error）。
-> 因此并发全量的失败清单里若出现 `diagnostic-spec`，需先按单编复核，不能算回归。
+自包含 53/53 + 全头集单 TU + 相链全过；54 TU 54/54 且 xgcc 链接成功
+（链接行补 `-lm`，`json-parsing.o` 的 `__issignalingf` 由 libm 提供）；
+`xgcc --version` 仍因 7093 条未解析符号在运行期 call 0（退出码 139）。
 
 ## 基线与进展
 
@@ -37,19 +34,15 @@ OUT=$PWD/target/gccdcc_1102 JOBS=8 bash scripts/cpp_tu_error_table.sh --compile
 本轮开跑前同口径全量重跑为 **49/5**，失败 TU 为 `diagnostic-format-sarif`、
 `diagnostic-path`、`pretty-print`、`styled-string`、`table`。
 
-本轮修复后同口径全量重跑：**53/1**。累计：
-**42/12 → 51/3 → 52/2 →（旧报 53/1）→ 49/5（当前 HEAD 基线）→ 52/2（本轮）→ 53/1（本轮收尾）**。
+本轮修复后同口径全量重跑：**54/0**。累计：
+**42/12 → 51/3 → 52/2 →（旧报 53/1）→ 49/5（当前 HEAD 基线）→ 52/2 → 53/1 → 54/0（本轮收尾）**。
 
-## 剩余 1 TU 首错
+## 剩余 TU
 
-| TU | 首错 |
-|----|------|
-| diagnostic-path | `invalid use of incomplete type 'per_source_line_info'` |
-
-`sarif` 已全绿：`std::map` 债务闭合后，首错推进到「函数体内局部类」，
-由本轮 D1178（见下）把带基类的局部类提升到文件作用域，整只 TU 通过。
-`diagnostic-path` 仍停在「类内成员 `hash_map<…, 嵌套类>` 的实例落位」这一层，
-本轮两次全局方案都在验证中回归，已整体回退（见「未闭合债务」）。
+无。54 个 driver TU 全部编过；`diagnostic-format-sarif` 与 `diagnostic-path`
+的最后两层分别由 D1178（函数内局部类提升）与 D1186（按值嵌套类的成员体延后）
+闭合。剩余的是阶段 C：xgcc 已能链接，但 7093 条未解析符号使 `--version`
+运行期 call 0（退出码 139）—— 见「未闭合债务」。
 
 ## 本轮已闭合债务
 
@@ -93,39 +86,49 @@ template-id 走独立路径不受影响。
 上溯属主；显式成员模板登记失败时剥掉 `<实参>` 转成普通成员访问，避免
 不可读的 `unsupported expression kind`。
 
+### 5. D1186：按值嵌套类的**成员体**延后到外层类闭合之后（diagnostic-path）
+
+`build_class_members` 第 0 遍会把「被外层非静态数据成员按值引用」的嵌套类
+提前构建（外层字段要它完整），但 `build_class_member` 连同它的成员函数体一起建。
+那一刻外层类**后声明**的成员还没登记，而类体是完整查找域
+（[class.member.lookup]/1）—— `diagnostic-path.cc` 的 `path_label` 里，嵌套类
+`path_label_effects` 的 `has_in_edge` 调 `path_label::get_prev_event`（后者写在
+嵌套类之后）直接报 `member 'get_prev_event' not found`。
+
+修法：第 0 遍提升期间置 `defer_pending_bodies`，嵌套类的成员体改走既有
+`deferred_instance_members` 池，在 `build_hir_from_decls` 末尾（全部顶层声明
+登记完之后）按「本 TU 用得到」的判据重放。布局与声明仍在第 0 遍完成，第 1 遍
+的按值完整性与第 3 遍的 complete-class context 都不受影响。
+
+副作用是本轮 `diagnostic-path` 的 `per_source_line_info` 不完整也一并消失：
+修前第 0 遍那个提前构建的嵌套类体里发出的实例请求，把 `hash_map<…>` 的
+首请求 cap 钉在了 `event_range` 之前；体延后后该请求不再参与首次落位，
+实例按声明使用点正常落在类之后。全量 54/54 通过，`gcc`/`vec`/`table`/
+`styled-string` 等敏感 TU 均无回归。
+
 ## 未闭合债务
 
-### diagnostic-path — per_source_line_info 嵌套类排序（高风险）
+### 阶段 C：xgcc 运行期未解析符号（7093 条）
 
-`event_range`（匿名命名空间内）的嵌套类 `per_source_line_info` 在
-`hash_map<int_hash<int,-1,-2>, per_source_line_info>` 中被要求完整；合成的
-`hash_map` 实例当前被首请求点的 cap 固定在 `event_range` 之前。
+xgcc 已能链接（链接行补 `-lm` 后唯一一条硬错误
+`__issignalingf … DSO missing from command line` 消失），但链接器按
+`--warn-unresolved-symbols` 留下 7093 条未解析符号，`xgcc --version` 退出码 139
+（call 0）。下一步只需按 `$OUT/log/xgcc-link.log` 的 `undefined reference to`
+样本分组（主要应是 libcpp/libiberty/libbacktrace 等尚未纳入 54 TU 的库对象与
+dcc C++ 替身运行时缺项），不涉及编译前端。
 
-本轮把整条链用 `DCC_TPL_DEBUG`/`DCC_INCOMPLETE_DEBUG` 追到了底，两条全局方案
-都实测回归后**整体回退**，结论如下（下轮直接从这两条判据出发，不要再从锚点试）：
+## 反向判据记录（本轮试过、未采用）
 
-1. **跨链 cap 污染**：D307 的「体里请求到的实例依赖包围类」反向边是**无条件**
-   挂的。`pair<mem_location*,mem_usage*>` → `mem_alloc_description<mem_usage>` →
-   `hash_table<…per_source_line_info…>` → `hash_map<…>` 四者互不相干，却因这条边
-   串成一条依赖链，把 `mem_usage` 那一格的 cap(2119) 一路下传到 `hash_map`，
-   实例被按回 `event_range` 之前。只把反向边收窄成「请求名含包围实例名」后该
-   cap 消失，但 `gcc.cc` 的 `std::swap<env_manager::kv>` 等实例因此失去落位
-   约束，报 `undeclared identifier: DEFAULT_TARGET_VERSION` ⇒ 回归，已回退。
-2. **真正的排序矛盾**：即使去掉污染，`hash_map` 自己的首请求 cap 就是
-   `event_range` 的顶层下标（2801），而它的实参要到该类闭合才完整。唯一正确
-   落位是**类之后**；实测把下界抬到 2802 后 `diagnostic-path` 的首错推进到
-   `member 'get_prev_event' not found`，`gcc.cc` 则在
-   `env_manager`（成员 `vec<kv> m_keys;` 同一形状）上撞
-   `no matching function for call to 'env_manager::env_manager()'` —— 隐式默认
-   构造在类构建期就要求成员类型完整，而延迟字段完整性（D449）只覆盖布局。
-   这两处说明下一步需要的是「把这类实例的下界与**隐式构造/成员初始化**的重查
-   时机一起推迟」，或让实例沉进类体（`InstPoint` 增加类容器轴）；单独抬锚点
-   或单独收窄依赖边都会各坏一半。
+`diagnostic-path` 起初的首错是 `invalid use of incomplete type
+'per_source_line_info'`。本轮在找到 D1186 之前试过两条全局方案，均实测回归并
+整体回退，记录以免重做：
 
-顺带记录本轮实测的第二个新首错（抬锚点后暴露，随回退一并消失）：
-`path_label` 的嵌套类 `path_label_effects` 体内调用外层类**后声明**的
-`get_prev_event`，`build_class_members` 第 3 遍按成员序构建时该成员尚未登记。
-这与 [class.member.lookup]/1 的 complete-class context 不一致，属同一片债务。
+1. **收窄 D307 反向边**（只给「请求名含包围实例名」的体请求挂边）：cap 污染链
+   消失，但 `std::swap<env_manager::kv>` 等实例失去落位约束。
+2. **把「实参含本类嵌套类型」的实例抬到类之后**：`diagnostic-path` 推进到
+   `get_prev_event`，`gcc.cc` 的 `env_manager`（成员 `vec<kv> m_keys;` 同形）
+   撞隐式默认构造完整性。真正的解是 D1186 —— 把嵌套类的体延后，而不是把
+   外层成员所依赖的实例挪到类之后。
 
 ## 红线 / 勿重做
 
@@ -138,8 +141,9 @@ template-id 走独立路径不受影响。
   留在前面（本轮实测），必须与依赖边一起处理。
 - 在自由函数模板落位处按「名字带 `::`」回交成员需求会误伤 `std::forward`
   等真自由模板（实测 pretty-print/table 回归），属主判据必须走基类链。
-- D307 的 `after` 反向边不能按「请求名含包围实例名」全局收窄（实测 `gcc.cc`
-  `std::swap<env_manager::kv>` 失去落位约束 ⇒ `undeclared identifier:
-  DEFAULT_TARGET_VERSION`）；要动只能连同这些实例的正向落位约束一起改。
-- 单把「实参含本类嵌套类型」的实例抬到类之后会撞隐式默认构造/成员初始化的
-  完整性要求（`env_manager` 形状），必须与构造重查时机一并处理。
+- D307 的 `after` 反向边与「抬实例锚点到类之后」这两种改法都实测破坏了
+  `env_manager` 形状（成员 `vec<kv>`）的落位/隐式构造约束，见「反向判据记录」；
+  同一目标改用 D1186（延后嵌套类成员体）后 54/54 通过。
+- 若将来仍要让「实参含本类嵌套类型」的实例落到类之后，必须同时处理隐式默认
+  构造/成员初始化的完整性重查时机（`env_manager` 形状），否则 `D449` 的延迟
+  只覆盖布局、覆盖不到构造候选。

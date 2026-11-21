@@ -385,7 +385,10 @@ link_xgcc() {
     local out=$1; shift
     local -a rt=()
     [[ -n "$RT_OBJ" ]] && rt+=("$RT_OBJ")
-    link_dcc_objects "$out" "$@" "${rt[@]}" -lstdc++ -lgmp
+    # -lm: `json-parsing.cc` 的 `__issignalingf` 由 libm 提供。libstdc++.so 的
+    # DT_NEEDED 里虽有 libm, 但 ld 对「只经 DSO 依赖可见」的符号仍报
+    # `DSO missing from command line`(实测正是唯一一条硬错误), 必须显式点名。
+    link_dcc_objects "$out" "$@" "${rt[@]}" -lstdc++ -lgmp -lm
 }
 
 # 本轮编成功的 .o (按 TU 清单顺序, 便于与链接日志对照)

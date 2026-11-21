@@ -27647,6 +27647,17 @@ impl Sema {
         //     同一套按名去重, 一并改成按下标。
         let mut hoisted: Vec<usize> = Vec::new();
         let mut hoisted_enums: Vec<usize> = Vec::new();
+        // D1186 [class.member.lookup]/1: 第 0 遍提升的嵌套类只为**布局**服务
+        // (外层按值字段要它完整)。但 `build_class_members` 会连同它的成员函数体
+        // 一起构建, 而那一刻外层类**后声明**的成员还没登记 —— 嵌套类成员体里
+        // `outer.later_member()` (`diagnostic-path.cc` 的
+        // `path_label_effects::has_in_edge` 调 `path_label::get_prev_event`) 因此
+        // 报 `member 'get_prev_event' not found`。这里只把它们的**体**推迟到
+        // TU 末尾的 drain (与 D74 的合成实例同一池子): 外层类闭合后, 类体的
+        // 完整查找域 ([class.member.lookup]/1) 才真正成立。布局与声明照旧在第 0
+        // 遍完成, 第 1 遍的按值完整性不受影响。
+        let prev_defer_hoist = self.defer_pending_bodies;
+        self.defer_pending_bodies = true;
         for (idx, member) in members.iter().enumerate() {
             if let CppDecl::Class(inner) = member {
                 if byval_refd.iter().any(|r| *r == inner.name) {
@@ -27663,6 +27674,7 @@ impl Sema {
                 }
             }
         }
+        self.defer_pending_bodies = prev_defer_hoist;
         // 0c. D112: **成员 typedef 的引用前置登记**。上面第 1 遍用 `convert_type` 解析
         //     数据成员类型, 而成员 typedef (`using iterator = T*;` / `using value_type = T;`)
         //     原本要到第 3 遍才登记成 `TypeAlias` 符号 —— 于是 `iterator m_base;` 在第 1 遍
