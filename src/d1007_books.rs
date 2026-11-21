@@ -127,13 +127,15 @@ fn d1007_one_helper_three_arms_and_one_base_snapshot() {
     let pins: &[(&str, usize)] = &[
         ("fn d1007_finish_group_def(", 1),
         ("self.d1007_finish_group_def(", 2),
-        ("let mut group_params: Option<Vec<Param>> = None;", 1),
-        ("let mut d1007_group_params: Option<Vec<Param>> = None;", 1),
+        // 单层 star_chain 与多层 star_chain 各一座 ⇒ 组参数表的收集位两处。
+        ("let mut d1007_group_params: Option<Vec<Param>> = None;", 2),
         ("let (name, _d1007_group_params) =", 1),
-        ("group_base_ty = Some(ty.clone());", 1),
+        // 合并后「折之前的基类型」与上游 `group_base_ty` 是同一格，改名为
+        // `d1007_base_ty`；下面那条组合判据同样只剩一座。
+        ("d1007_base_ty = Some(ty.clone());", 1),
         ("outer_params = Some(params.clone());", 1),
-        ("if let Some(ps) = d1007_group_params.as_ref()", 1),
-        ("if let (Some(ps), Some(base)) = (group_params.as_ref(), group_base_ty.as_ref()) {", 1),
+        ("if let Some(ps) = d1007_group_params.clone()", 1),
+        ("if let (Some(ps), Some(base)) = (d1007_group_params.as_ref(), d1007_base_ty.as_ref())", 1),
         ("return self.d1007_finish_group_def(", 2),
     ];
     for (seat, want) in pins {
