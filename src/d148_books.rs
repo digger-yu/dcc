@@ -87,8 +87,9 @@ fn d150_d157_both_decl_init_ends_use_the_one_whole_copy_verdict() {
 fn d148_green_delivery_arms_are_untouched() {
     let s = include_str!("codegen/x86_64/emit/expr/aggregate.rs");
     let code = s.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+    // 合并后这一臂多了「目标不是向量」的前置条件；判据仍看两枚关键键。
     assert!(
-        code.contains("Expr::Cond { .. } if Self::rvalue_is_buffer_addr(r)"),
+        code.contains("Expr::Cond { .. }") && code.contains("Self::rvalue_is_buffer_addr(r)"),
         "the aggregate-ternary temp-slot address arm must stay"
     );
     assert!(

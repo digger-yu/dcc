@@ -1970,7 +1970,9 @@ fn bin_operand_ty_records_arithmetic_width_too() {
 fn call_arg_ty_records_builtin_argument_width() {
     use crate::ssa::ir::InstKind;
 
-    let src = "int clz_probe(void) {\n    return 64 - __builtin_clzll(3ULL);\n}\n";
+    // 内建调用会被 SSA 常量折叠掉（没有 Call 指令可查）⇒ 用一个真实的普通调用，
+    // 实参仍是「阶梯猜错类型的裸字面量」，记账条件与内建那条完全同形。
+    let src = "int sink(unsigned long long);\nint clz_probe(void) {\n    return sink(3ULL);\n}\n";
     let base = try_build(src, "clz_probe").expect("该形态应能进 SSA");
     let mut calls = 0usize;
     for b in &base.block_order {
@@ -1981,7 +1983,7 @@ fn call_arg_ty_records_builtin_argument_width() {
                     base.call_arg_ty(&d.name()),
                     Some(&[Type::ULongLong][..]),
                     "{} 的实参在 AST 里是 unsigned long long：宽度必须在 build 期就按指令\
-                     槽位记下，否则重建后前导零按 32 位口径算",
+                     槽位记下，否则重建按量级阶梯猜成 int",
                     d.name()
                 );
                 calls += 1;

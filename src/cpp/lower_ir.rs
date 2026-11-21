@@ -17830,8 +17830,9 @@ mod tests {
     }
 
     /// `D647`/`D649` 的形状件（降级侧）：条件那一圈的销毁只许**一座**
-    /// (`run_condition_exit`)，六处使用 = 六条控制臂（`lower_if` / `lower_while` /
-    /// `lower_do_while` / `lower_for` 的 cond 与 step / `lower_switch`）；两条 EH 预扫
+    /// (`run_condition_exit`)。直接读者四处 = `lower_if` / `lower_cond_br` 的叶子
+    /// （`lower_while` / `lower_do_while` / `lower_for` 的 cond 共用这一座，
+    /// 短路递归也落在它的叶子上）/ `lower_for` 的 step / `lower_switch`；两条 EH 预扫
     /// 各自都要读新字段（漏一条，对象在清理集合里一直留到函数末，展开路径多毁一条）；
     /// 反向件是**语句边界那张表没被放宽** —— 条件走自己的座，「漏毁」与「时机」两轴
     /// 并成一张表就再没人说得出哪一格是谁负责。
@@ -17844,7 +17845,7 @@ mod tests {
             .unwrap_or(src);
         for (what, needle, want) in [
             ("冲刷条件那一圈那一座", concat!("fn run_condition_", "exit("), 1),
-            ("它的读者", concat!("self.run_condition_", "exit("), 6),
+            ("它的读者", concat!("self.run_condition_", "exit("), 4),
             ("清理集合预扫的条件那一圈", "eh_collect_cleanup_sites(hir, cond_exit,", 4),
             ("清理集合预扫的 step 那一圈", "eh_collect_cleanup_sites(hir, inc_exit,", 1),
             ("析构名单预扫的条件那一圈", "for s in cond_exit {", 4),

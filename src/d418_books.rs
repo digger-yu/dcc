@@ -38,8 +38,9 @@ fn d418_scalar_new_writes_the_initializer_or_a_typed_zero() {
             && code.contains("None => zero_scalar_operand(&ir_ty).ok_or_else("),
         "D418: both the direct-initializer and the value-initialization half"
     );
+    // placement new 另有一座（另一条语义），D418 自己只许一座。
     assert!(
-        code.matches("None => zero_scalar_operand(&ir_ty)").count() == 1,
+        code.matches("D418: no zero operand").count() == 1,
         "D418: exactly one typed-zero seat"
     );
     assert!(

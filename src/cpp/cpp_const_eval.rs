@@ -1363,6 +1363,12 @@ pub fn alignof_mangle_type_with(
     complete: &mut dyn FnMut(&crate::cpp::mangle::MangleType) -> Option<i128>,
 ) -> Option<i128> {
     use crate::cpp::mangle::MangleType;
+    // [expr.alignof]/1: 操作数必须是**完整对象类型**。`void` 与函数类型不是对象
+    // 类型 (`alignof (void)` g++ 四档 std 全拒); 三者 (parse / sema / 链接期)
+    // 共用本座, 所以在这一处拒绝, 别处不再重判。
+    if matches!(ty, MangleType::Void | MangleType::Function { .. }) {
+        return None;
+    }
     match ty {
         MangleType::Bool | MangleType::Char | MangleType::Schar | MangleType::Uchar => Some(1),
         MangleType::Short | MangleType::Ushort | MangleType::Char16 => Some(2),

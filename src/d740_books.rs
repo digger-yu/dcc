@@ -49,7 +49,9 @@ fn d740_parser_accepts_array_type_id_in_compound_literal() {
         "D740: cast detection needs a trailing array-bound parser (parse_mangle_type has no [N] arm)"
     );
     assert!(
-        s.contains("kind: TokKind::LBracket,") && s.contains("let arr_ty = self.parse_type_id_array_bounds_from_bracket(ty)?;"),
+        s.contains("kind: TokKind::LBracket,")
+            && s.contains("self.parse_type_id_array_bounds_from_bracket(ty)")
+            && s.contains("Ok(arr_ty) =>"),
         "D740: cast detection must parse `[N]`/`[]` after the base type"
     );
     assert!(

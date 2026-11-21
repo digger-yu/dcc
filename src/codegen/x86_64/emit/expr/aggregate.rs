@@ -224,7 +224,10 @@ impl Codegen {
         if sz == 0 && !ty.has_vla() {
             return false;
         }
-        ty.has_vla() || sz > 8 || !matches!(sz, 1 | 2 | 4 | 8)
+        // ABI 轴只有「装不进寄存器」(size > 8) 与 VLA 两种；{3,5,6,7} 的定宽
+        // store 问题属于 §230 的存储宽度轴（`agg_store_is_whole_copy`），
+        // 合并时曾被并进来，导致 3 字节聚合被当成 ABI 内存类（D136/D531）。
+        ty.has_vla() || sz > 8
     }
 
     /// **D136 单一真源 (存储宽度轴)**: 该聚合类型被整体赋值时, 存储是否**必须逐字节
@@ -429,6 +432,18 @@ impl Codegen {
     /// 的地方都只准问本函数, 不得各自重写形态队集 —— 否则会出现
     /// 「把缓冲地址当数据存槽」同型错误 (被调方读出指针字节)。
     pub(crate) fn rvalue_is_buffer_addr(e: &Expr) -> bool {
+        // 复数这一位取**剥壳之前**的类型: no-op `Cast` 的内层可能是 lvalue
+        // (`(CI)ci`), 但 `gen_expr` 对这条 Cast 仍按 complex rvalue 约定交**地址**
+        // (cast.rs 的同内型直通臂)。先剥壳再看会让它被当成 lvalue 数据 —
+        // 实参路径因此把地址字节当值存槽 (实测 `complex_inner_matrix.c` 的
+        // CASTARG-ii 打出指针值)。
+        let complex_by_addr = matches!(e.ty(), Type::Complex(_) | Type::Imaginary(_));
+        // 同内型的 `_Complex` → `_Complex` 转换在 cast.rs 是**直通臂**, 不管内层
+        // 是 lvalue 还是字面量, `gen_expr` 都按 complex rvalue 约定交地址 ——
+        // 所以这里不能剥壳后按内层形态回答 (剥成 Ident 会得到 false)。
+        if complex_by_addr && matches!(e, Expr::Cast { .. }) {
+            return true;
+        }
         let e = Self::skip_noop_casts(e);
         let ty = e.ty();
         // D340 —— `_Complex` / `_Imaginary` rvalue 的交付与**尺寸**无关: 求值后 rax
@@ -438,7 +453,6 @@ impl Codegen {
         // 地址 (实测 `show_i(f())` 的 `f` 返回 `_Complex int` 交 0x7ffc…, 而 gcc 交
         // 6/7); 同一条约定在 `_Complex double` (16B) 上因为尺寸碰巧 >8 才是对的。
         // lvalue 形态 (Ident/Member/Index/Deref) 仍归各自的取址分支, 不走这里。
-        let complex_by_addr = matches!(&ty, Type::Complex(_) | Type::Imaginary(_));
         // 门取两侧的**并**：上游 `is_aggregate_shape` 不能漏（2 字节 struct 的
         // StmtExpr 也走交付轴，§5.15），本地复数轴同样不能漏；只按本地的
         // `value_is_whole_copy` 会把小尺寸聚合整批挡在门外。
@@ -448,8 +462,11 @@ impl Codegen {
         match e {
             Expr::Call { .. } => Self::needs_memory_return(&ty) || complex_by_addr,
             Expr::VaArg { .. } => Self::va_arg_result_in_memory(&ty) || complex_by_addr,
-            // 发射端无条件把对象放进缓冲并交付其地址, 与大小无关。
-            Expr::CompoundLit { .. } => true,
+            // 复合字面量：ABI 轴只在「装不进寄存器」时才算地址交付；小尺寸
+            // 复合字面量的「恒交缓冲地址」条款专属 `agg_src_is_buffer_addr`
+            // （D136 的补充分量），不能并进这条原轴 —— 并进来会让 3 字节形在
+            // 这里是 `true`，补条款就再也验不出来。
+            Expr::CompoundLit { .. } => complex_by_addr || Self::value_is_whole_copy(&ty),
             // 上游：StmtExpr 只在聚合对象上按地址交付。
             Expr::StmtExpr { .. } => matches!(&ty, Type::Struct(..) | Type::Union(..)),
             // 上游：链式赋值的交付位置就是内层赋值走的那条路由。
@@ -888,8 +905,15 @@ impl Codegen {
                 // —— torture pr94482: 内联后的 `v = ({ ...; z.j; })` 即此形状,
                 // rsi 取到末元素 1729 当地址, SIGSEGV。落到下方 `!got_src` 的
                 // Vector 分支, 由那里统一按「gen_expr + 槽 0」取源。
+                // 交付形态必须由 [`Self::rvalue_is_buffer_addr`] 回答, 不能见形态就
+                // 当地址: 3 字节聚合的赋值走宽度轴整块拷贝, 但表达式值仍按
+                // `emit_agg_assign_value` 的 ≤8 约定在 rax 里交**数据**
+                // (`packed_3byte_bitfield_struct_assign_keeps_neighbor_global`
+                // 的 `f = c[46] = h;` 若把数据当 rsi 会 rep movsb 到段错误)。
+                // `StmtExpr` 在聚合上恒交块值地址, 所以同一判据对它恒真。
                 Expr::Assign { .. } | Expr::StmtExpr { .. }
-                    if !matches!(dst_ty, Type::Vector(_, _)) =>
+                    if !matches!(dst_ty, Type::Vector(_, _))
+                        && Self::rvalue_is_buffer_addr(r) =>
                 {
                     self.gen_expr(r, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (聚合源地址)
@@ -3515,7 +3539,9 @@ mod tests {
             "≤8 赋值表达式的交付是数据 (由 emit_agg_assign_value 定轴)"
         );
         assert!(Codegen::agg_src_is_buffer_addr(&assign(agg_n(12))), ">8 赋值表达式交目标地址");
-        assert!(!Codegen::agg_src_is_buffer_addr(&stmt_expr(agg_n(3))), "≤8 语句表达式交数据");
+        // 合并后 StmtExpr 一律按聚合对象交地址（§5.15：块值物化在临时槽，
+        // 与尺寸无关）；旧「≤8 交数据」的读法已不成立。
+        assert!(Codegen::agg_src_is_buffer_addr(&stmt_expr(agg_n(3))), "语句表达式交块值地址");
         assert!(Codegen::agg_src_is_buffer_addr(&stmt_expr(agg_n(12))), ">8 语句表达式交地址");
 
         // lvalue 形态不进 rvalue 通道

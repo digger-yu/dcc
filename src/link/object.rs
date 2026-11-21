@@ -1085,7 +1085,9 @@ mod tests {
         // 末尾 —— `.text`=1 … `.tbss`=6、自定义节从 7 起，`codegen/x86_64/elf/resolve.rs`
         // 里成片的 `7 + sec_idx` 依赖这套坐标。字段级判据见集成用例
         // `gnu_stack_note_section_matches_gas`。
-        assert_eq!(parsed.sections.len(), 12);
+        // 空 `.rela.text` 不再发（没有重定位就没有该节）⇒ 1 null + 6 标准 +
+        // symtab/strtab/shstrtab + .note.GNU-stack = 11。
+        assert_eq!(parsed.sections.len(), 11);
         let last = parsed.sections.last().expect("section");
         assert_eq!(last.name, ".note.GNU-stack");
         assert_eq!(last.flags, 0, ".note.GNU-stack 不得带任何节标志");

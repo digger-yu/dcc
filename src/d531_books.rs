@@ -76,7 +76,8 @@ fn d531_decay_site_and_aggregate_predicate_untouched() {
     );
     let agg = include_str!("codegen/x86_64/emit/expr/aggregate.rs");
     assert!(
-        agg.contains("Self::is_aggregate_shape(ty) && (ty.size() > 8 || ty.has_vla())"),
+        agg.contains("ty.has_vla() || sz > 8")
+            && !agg.contains("!matches!(sz, 1 | 2 | 4 | 8)"),
         "D531: value_is_whole_copy must not be widened as a workaround"
     );
     let lower = include_str!("cpp/lower_ir.rs");

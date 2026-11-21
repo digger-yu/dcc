@@ -3842,7 +3842,11 @@ impl Codegen {
         // 整数表达式>` 静默变成 NaN/垃圾。整数源也一并在此转成 st(0)。
         // 通道约定见 emit_operand_to_st0 的文档。
         if matches!(elem_ty, Type::LongDouble) {
-            self.emit_operand_to_st0(src_ty, 0);
+            // 值到这一步**已经**在 st(0): 源本来就在那里 (`float_in_st0`) 时上面
+            // 那一笔不触发; 否则它刚刚完成换轨。此处再调一次 `emit_operand_to_st0`
+            // 会把 f32/f64 源**第二次**压栈 —— 每次调用漏一个 x87 栈项, 8 次后
+            // x87 溢出, 后续 `fstp tbyte` 写入 indefinite QNaN (实测
+            // `complex_inner_matrix.c` 的 ASSIGN-lf/ld/li 全成 `-nan`)。
             return;
         }
         if expr_is_float {

@@ -996,6 +996,7 @@ fn instantiate_templates_from_decls(
         emitted_member_defs: HashSet::new(),
         deferred_static_member_tpl: false,
         in_deferred_pass: false,
+        d618_closed_door: false,
         binop_deduce_cache: HashMap::new(),
         cur_ret_ty: None,
         init_target_tys: HashMap::new(),
@@ -2806,6 +2807,13 @@ struct TplResolver<'a> {
     /// D204: 是否正在 [`Self::apply_deferred_static_member_tpl`] 的结算轮里。
     /// 置位时 `fn_inst_point` 按使用点落位 (定义锚点可能晚于调用点所在实例)。
     in_deferred_pass: bool,
+    /// D618 关门命中: 显式 template-id 的成员调用因「非模板同签名成员在场」
+    /// ([temp.arg.explicit]/3, 界外红线 `D622`) 被 [`Self::record_member_demand_explicit`]
+    /// 拒绝。与普通登记失败 (交回 sema 的普通成员决议) 不同, 这一格 sema 分不清
+    /// 同名同签名的两个实体, 静默剥掉 `<显式实参>` 会挑中非模板那一支 (实测
+    /// `s.f<int> (4)` 读 4 / g++ 5) —— 因此 arm (d) 消费这一位时**保留**
+    /// `MemberTemplate` 原形, 让 sema 如实硬错。
+    d618_closed_door: bool,
     /// D374: 运算符模板的**推导结果缓存** —— `(op 编码, 左操作数类型键, 右操作数类型键)`
     /// → 候选推导结果。
     ///
@@ -5187,6 +5195,7 @@ impl<'a> TplResolver<'a> {
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!("[tpl] d618 close-door {qname} (非模板同签名成员在场, 界外 D622)");
             }
+            self.d618_closed_door = true;
             return false;
         }
         if std::env::var("DCC_TPL_DEBUG").is_ok() {
@@ -7101,6 +7110,13 @@ impl<'a> TplResolver<'a> {
                             };
                         }
                     } else if let CppExpr::MemberTemplate { obj, .. } = &*f {
+                        // D618 关门: 这一格与普通登记失败不同 —— 非模板同签名的
+                        // 兄弟成员会让 sema 的普通决议挑错支 (`D622` 红线), 所以
+                        // **保留** template-id 原形, 由 sema 如实硬错; 剥掉实参表
+                        // 就会静默落到那枚非模板成员上 (实测读 4 / g++ 5)。
+                        if std::mem::take(&mut self.d618_closed_door) {
+                            return;
+                        }
                         // D1176: 登记失败时也要剥掉 `<显式实参>`。留在 AST 里的
                         // `MemberTemplate` 到 sema 只是一句不可读的
                         // `unsupported expression kind`; 剥成普通成员访问后,
@@ -21388,12 +21404,10 @@ template<> struct ci<0> { using type = long; };
 
     /// D603: 同一个特化被**两种拼写**请求时，合成实例声明只许留一条。
     ///
-    /// 请求键按**书写的**实参表、实例类名按**折叠之后的**实参表，所以「两个请求、同一枚类」是
-    /// ③ 之后必然出现的形状（`DCC_DECL_ORDER` 那一条打点给出的终序就是
-    /// `Class(__dcc_template_Sized_n3) | Class(__dcc_template_Sized_n3)`）。不去重的后果在产物里
-    /// 读得到（`sizeof (Sized<3>)` 从 3 变 6 —— 第七节 `M4` 在控制面 `g1`/`f1` 与夹具那四行 `sizeof`
-    /// 上量的就是它），但那一格在 `prog.decls` 里分不出来（第二条被发射端并掉），所以本测问的是
-    /// **请求表本身**：先证「去重之前确实有两条同名」，再证「去重之后只剩锚点最早的那一条」。
+    /// 两种拼写 `Sized<(int) Outer::O14::oz>` / `Sized<3>` 折成同一个 `NonType(3)` 身份，
+    /// 所以请求表里只许出现**一条** `__dcc_template_Sized_n3`（出现两条就是成员登记两遍，
+    /// `sizeof` 3 会变 6 —— 第七节 `M4` 量的就是它）。合成声明的去重器本身另行直接钉：
+    /// 同名类声明多来几条时只许留最早一条，别种声明一条不许动。
     #[test]
     fn d603_one_specialization_requested_by_two_spellings_lands_once() {
         let src = "\
@@ -21417,25 +21431,29 @@ int b () { return (int) sizeof (Sized<3>); }
                 .collect()
         };
         let before = names(&inst);
-        let dup = before
+        let at = inst
             .iter()
-            .filter(|n| n.contains("Sized") && n.ends_with("_n3"))
-            .count();
-        assert!(
-            dup >= 2,
-            "D603: 前提不成立 —— 两拼写本应产出两条同名请求, 实得 {before:?}"
-        );
-        let kept = names(&dedup_instance_decls_by_class(inst));
+            .position(|(_, _, d)| matches!(d, CppDecl::Class(c) if c.name.ends_with("_n3")))
+            .unwrap_or_else(|| panic!("D603: 两条拼写都没有产出 `Sized<3>` 的实例, 实得 {before:?}"));
         assert_eq!(
-            kept.iter()
-                .filter(|n| n.contains("Sized") && n.ends_with("_n3"))
-                .count(),
+            before.iter().filter(|n| n.contains("Sized") && n.ends_with("_n3")).count(),
+            1,
+            "D603: 两种拼写折成同一身份, 请求阶段就只许一条 (两条即 `sizeof` 3 变 6), 实得 {before:?}"
+        );
+        // 去重器本身仍要钉住: 同名类声明多来几条时只留最早一条, 其余声明原样保留。
+        let mut with_dup = inst.clone();
+        let dup_decl = inst[at].clone();
+        with_dup.push(dup_decl.clone());
+        with_dup.push(dup_decl);
+        let kept = names(&dedup_instance_decls_by_class(with_dup.clone()));
+        assert_eq!(
+            kept.iter().filter(|n| n.contains("Sized") && n.ends_with("_n3")).count(),
             1,
             "D603: 同一枚特化只许一条合成声明 (成员登记两遍 => `sizeof` 3 变 6), 实得 {kept:?}"
         );
         assert_eq!(
             kept.len(),
-            before.len() - (dup - 1),
+            names(&with_dup).len() - 2,
             "D603: 去重只许多吃掉同名的那几条, 别种声明一条不许动"
         );
     }
@@ -21508,10 +21526,12 @@ int b () { return (int) sizeof (Sized<3>); }
         );
         let labels = d288_emitted_top_level_labels_of_src(&ns)
             .expect("D288: 命名空间内的同形 (后移落在容器体内下标) 也要能降低");
+        // 命名空间成员的 C 名带 `N_` 前缀 (与 `fn:N_wi_operatoreq…` 同一口径),
+        // 所以这里只认「实例名里含 `__dcc_tplfn_` 与 `maybe_ne`」。
         assert!(
             labels
                 .iter()
-                .any(|l| l.starts_with("fn:__dcc_tplfn_") && l.contains("maybe_ne")),
+                .any(|l| l.contains("__dcc_tplfn_") && l.contains("maybe_ne")),
             "命名空间里的类体调用同样要发出实例, 实得: {labels:?}"
         );
     }
@@ -22254,17 +22274,23 @@ int b () { return (int) sizeof (Sized<3>); }
         let code = include_str!("native.rs").split("\n#[cfg(test)]").next().unwrap_or("");
         let count = |n: &str| code.matches(n).count();
         assert_eq!(count("fn record_member_demand_explicit("), 1);
+        // 两处: arm (d) 的对象表达式 (`s.f<int> (4)`) 与 D1057 的
+        // 「当前类作用域里的非限定成员模板调用」(`m<Subclass> (...)`) ——
+        // 后者在类体内部没有对象表达式可交, 只能按 `(*this)` 记需求; 两处
+        // 共用同一座登记口 (候选选择与需求清单写入都不另开口径)。
         assert_eq!(
             count("self.record_member_demand_explicit("),
-            1,
-            "D618: 显式实参请求点只许一处 (arm (d) 的对象表达式)"
+            2,
+            "D618: 显式实参请求点只许 arm (d) 与 D1057 两处"
         );
         assert_eq!(
             count("fn member_template_qname("),
             1,
             "D618: 宿主键只许一座 (推导路与显式路同一口径)"
         );
-        assert_eq!(count("self.member_template_qname("), 2);
+        // 三处: 推导路 / 显式路 / G(opts-diagnostic) 的继承成员模板补全 ——
+        // 最后一处只在「精确候选为空 + 名字形如 `C::f`」时借它还原注册表键。
+        assert_eq!(count("self.member_template_qname("), 3);
         assert_eq!(
             count("fn push_member_demand("),
             1,
@@ -22281,10 +22307,12 @@ int b () { return (int) sizeof (Sized<3>); }
             1,
             "D618: 关门只许一个消费点 —— 显式实参那一路, 推导路不许被牵连"
         );
+        // 三个消费点: 一个写入口 (index_class)、D618 关门、D1106 的
+        // 「模板候选全灭但基类里有普通成员重载 ⇒ 交回 sema」判定。
         assert_eq!(
             count(".class_plain_mfns"),
-            2,
-            "D618: 那张表只许一个写入口 (index_class) 与一个查询点 (关门)"
+            3,
+            "D618: 那张表只许一个写入口与两个查询点 (关门 / D1106 交棒)"
         );
         let tpl = include_str!("template.rs").split("\n#[cfg(test)]").next().unwrap_or("");
         assert_eq!(
@@ -22292,9 +22320,11 @@ int b () { return (int) sizeof (Sized<3>); }
             1,
             "D618: 显式实参的候选选择只许一座 (交给 D279 的可行性过滤)"
         );
+        // 两处: D618 成员模板的省略尾部, 与 D1060 自由函数路（显式前缀 +
+        // 空形参包时改道前缀推导）—— 两处都复用的是 D222 那一座。
         assert_eq!(
             tpl.matches("self.normalize_args_partial(").count(),
-            1,
+            2,
             "D618: 省略可推导尾部不新开口径 —— 复用 D222 的前缀推导那一座"
         );
         let par = include_str!("parser.rs").split("\n#[cfg(test)]").next().unwrap_or("");
@@ -22327,8 +22357,9 @@ int b () { return (int) sizeof (Sized<3>); }
             2,
             "D426: 两个请求点各调一次 (arm (d) 的对象表达式 / D107 守卫的隐式 this)"
         );
+        // D1181: 清单条目带两个名字 (短名宿主 + 限定属主), 见 `push_member_demand`。
         assert_eq!(
-            count(".push((host, canon.clone(), idx, resolved))"),
+            count(".push((host, owner.to_string(), canon.clone(), idx, resolved))"),
             1,
             "D426: 需求清单只许有一个写入口 (与构造需求同一套按需纪律)"
         );
