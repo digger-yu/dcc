@@ -706,6 +706,55 @@ the causes; the sections below name each source change.
   `xgcc` link line does not contain it, and the unused `attribute_urlifier`
   vtable is now dropped by the pruning pass.
 
+### 5.17 Weak-inline body attribution: failed bodies no longer leak their cleanup
+
+Two independent defects made a weak inline definition carry code that belongs
+to a different function. Both are real miscompilations of ordinary C++ input,
+not artefacts of the driver build:
+
+* **A failed `build_body` left its scope-exit frame on the Sema stack.** The
+  `DtorFrame::Block` pushed by `build_body` was popped only on the normal exit;
+  lazy pull-ahead continues building other declarations after a body fails, so
+  the abandoned frame survived. Every later `return` collects
+  `pending_scope_exit_locals (false)` from the whole stack, so the next function
+  body got the *previous* function's destructor calls in front of its own code.
+  In `diagnostic-path.o` this hit 73 weak inline definitions; `pp_prefixing_rule`
+  was 391 B instead of 36 B, carrying ten `Destroy` calls for
+  `print_path_summary_as_text`'s `vector<thread_event_printer>`,
+  `ascii_theme` and `unique_ptr` locals. `Sema::build_body` is now a wrapper
+  around `build_body_inner` that, on the error exit, truncates `dtor_frames` to
+  its entry depth and restores `func_temps`. `build_decl_lazy` additionally
+  restores `current_fn_sym` / `current_fn_params` / `dtor_frames` /
+  `func_temps` on the Err path of a retried declaration. Regression test:
+  `failed_body_build_rolls_back_scope_dtor_frames`.
+* **An enum comparison could be bound to a class `operator==` through two
+  user-defined conversions.** `try_binary_operator_overload` accepted any
+  viable user-defined candidate whenever an operand was class *or enum*, without
+  ranking it against the built-in operator. `diagnostic-spec.cc`'s
+  `hash_table<…nowarn_spec_t…>::find_slot_with_hash` therefore compiled
+  `insert == INSERT` (`insert_option`) as `nowarn_spec_t (insert) ==
+  nowarn_spec_t (INSERT)` — `nowarn_spec_t` has a converting constructor from
+  `opt_code` and a free `operator==` — and the weak copy grew from 2 709 B to
+  3 349 B. Candidates that need the rank-3 user-defined conversion are now
+  rejected when **neither** operand is a class, so the built-in operator wins as
+  [over.match.oper]/1 requires. Regression test:
+  `enum_comparison_does_not_use_a_class_operator_via_udc`.
+
+Verification: a fresh `diagnostic-path.o` and `diagnostic-spec.o` have **zero**
+size disagreements over their common weak symbols (`find_slot_with_hash` is
+`0xa95` for `mem_location` and `0xad9` for `p_c_void` in both), and
+`pp_prefixing_rule` is a single `lea 0x24(%rdi); ret` body. A full 59-object
+audit (`nm -S` over the 55 driver TUs plus libcpp/libbacktrace) still reports
+8 weak names whose size differs, each by exactly 2 bytes: one extra
+`mov $0,%al` before a non-variadic call (`pp_set_prefix`, `pp_format`,
+`pp_begin_url`, `pp_end_url`, `hash_table::expand`,
+`diagnostic_context_get_file_cache`, one constructor). The instruction streams
+are otherwise identical, and AL is dead for a non-variadic callee, so this is
+a cosmetic codegen shape — not another function's body.
+`build_gcc_with_dcc.sh` no longer moves `diagnostic-path.o` to the end of the
+link line; the full round links with 0 unresolved symbols and
+`xgcc --version` exits 0.
+
 ## 6. Reproduce
 
 ```bash
@@ -810,15 +859,18 @@ The layout fix is the one that turned a link that merely *warned* into a driver
 that *runs*: `xgcc --version` now prints the three-line banner with rc=0 (§4.2),
 and stage C ends with `[DONE] 完整 dcc-only gcc 构建达成`.
 
-**Known defect (still open):** `diagnostic-path.cc`'s lazy replay can attribute
-a function body to the wrong symbol. 73 weak inline functions in
-`diagnostic-path.o` have bodies of the wrong size (e.g. `pp_prefixing_rule`
-913 B instead of 54 B — the body is another function's cleanup tail).
-`build_gcc_with_dcc.sh` still puts that object last on the link line so the
-linker keeps the correct copy from the other TUs. The pruning pass now scans
-**all** same-name declarations (not just the last one), so this duplication can
-no longer hide a live reference, but the body-attribution defect itself remains
-and can miscompile ordinary C++ input.
+**Fixed 2026-11-23 — lazy-replay body attribution.** `diagnostic-path.cc` no
+longer emits weak inline bodies that belong to another function. Root cause and
+fix are in §5.17: a failed `build_body` kept its `DtorFrame` (and temporary-slot
+list / `current_fn_*` context) on the Sema stacks, and the next built function
+collected those abandoned locals in its `return` path; separately, enum
+comparisons could bind to a class `operator==` through two user-defined
+conversions. A fresh `diagnostic-path.o` and `diagnostic-spec.o` now agree on the
+size of every common weak symbol, `pp_prefixing_rule` is its real 36-byte body,
+and `build_gcc_with_dcc.sh` no longer reorders `diagnostic-path.o` on the link
+line. Both defects have Sema regression tests
+(`failed_body_build_rolls_back_scope_dtor_frames`,
+`enum_comparison_does_not_use_a_class_operator_via_udc`).
 
 ## 8. Negative results (tried and not adopted)
 
@@ -863,8 +915,12 @@ Recorded so the same global changes are not reintroduced blindly:
 * Tightening member identity keys must remain limited to the body-bearing
   ordinary member-function pair; declaration/definition halves and member-template
   constructors need the loose identity (D413).
-* Do not trust a weak definition just because it is emitted: `diagnostic-path.o`
-  currently carries 73 weak inline bodies that belong to other functions
-  (§7.1). Until the lazy-replay attribution bug is fixed, keep that object last
-  on the link line and do not treat `xgcc --version` as proof that the driver's
-  weak copies are correct.
+* A failed function-body build must unwind `dtor_frames`, `func_temps` and the
+  `current_fn_*` context before lazy replay continues (§5.17). A leaked
+  scope-exit frame makes the next `return` emit another function's destructor
+  tail into what becomes a weak inline definition. Do not reintroduce a
+  link-order placement of `diagnostic-path.o` to paper over weak-copy
+  mismatches; compare `nm -S` sizes across TUs instead.
+* With no class operand, a user-defined operator that needs a user-defined
+  conversion must not beat the built-in operator (§5.17). Enum comparisons are
+  otherwise silently rerouted through unrelated converting constructors.

@@ -14557,13 +14557,14 @@ fn build_program(
     let mut fn_slots: HashMap<String, usize> = HashMap::new();
     for func in &output.functions {
         let decl = build_func_decl(func, &member_fns, &fn_linkage)?;
-        // 同一链接名只发一条定义。sema 的惰性重放会为同一个实体重建多次
+        // 同一链接名只发一条定义。sema 的惰性补全/重放会为同一个实体重建多次
         // （diagnostic-path.cc 实测 `path_print_policy_get_source_policy_K`
         // 在 `.o` 里留下 38 条同名符号），重复条目会让 codegen 的
-        // 「名字 -> 标号/尺寸」索引与链接器的 `-z muldefs` 选中**不同的副本**：
-        // 实测 xgcc 启动时 `pp_prefixing_rule` 的符号指向了另一枚函数体，
-        // 于是把 `mempool_obstack_chunk_free` 当 vector 数据指针 free 掉。
-        // 保留**最后一次**有体的重建（它是最近一轮完整构建），无体声明不覆盖定义。
+        // 「名字 -> 标号/尺寸」索引与链接器的 `-z muldefs` 选中**不同的副本**。
+        // 保留**第一次**有体的构建：它是正常声明序下按该实体自己的定义点建出来的，
+        // 重放只用于补「第一次没建成」的实体。重放体本身的正确性由 sema 的失败
+        // 回卷保证（`build_body` 的 Err 出口会退掉析构帧与临时量槽，见
+        // `Sema::build_body`），不再依赖这里的取舍去掩盖半截体。
         let name = match &decl {
             ast::Decl::Func(f) => Some(f.name.name.clone()),
             _ => None,
@@ -14573,10 +14574,6 @@ fn build_program(
                 let new_has_body = matches!(&decl, ast::Decl::Func(f) if f.body.is_some());
                 let old_has_body =
                     matches!(&prog.decls[idx], ast::Decl::Func(f) if f.body.is_some());
-                // **保留第一次**有体的构建：后续懒重放可能是半截（实测
-                // diagnostic-path.o 里 73 个 weak 内联函数的体被重放成别的函数的
-                // 清理尾巴，`pp_prefixing_rule` 从 54B 变成 913B）。第一次构建是
-                // 正常声明序下的完整体；重放只用于补「第一次没建成」的实体。
                 if !old_has_body && new_has_body {
                     prog.decls[idx] = decl;
                 }
