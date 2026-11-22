@@ -1242,8 +1242,9 @@ pub struct CxxSymbol {
     /// 发射端把它与「本 TU 有没有初值」(真源是 `global_var_inits`) 两条一起判，
     /// 于是声明的书写次序不影响结论。
     pub is_extern_decl: bool,
-    /// D429 [class.copy.ctor]/1: 这一枚构造是 **dcc 合成的隐式拷贝构造实体**，不是源码
-    /// 里写出来的构造函数。
+    /// D429 [class.copy.ctor]/1: 这一枚构造是 **dcc 合成的隐式拷贝/移动构造实体**，不是源码
+    /// 里写出来的构造函数（拷贝与移动两半共用这一位，写入集中在
+    /// [`Self::mark_synthesized_copy_move_ctors`]）。
     ///
     /// WHY 放符号上而不是只放类别名表上: 这条事实有两个消费点，而它们读的是**不同的表** ——
     /// 决议端读 `ClassInfo::constructors`（[`Self::class_needs_construction`]），降级端
@@ -3016,6 +3017,19 @@ impl Sema {
         // `va_heap::reserve<char const*>` 正是这一形: 命名空间内的使用把它沉进
         // `pp_markup`, 而 `vec_safe_reserve` 实例 (顶层) 里的调用先于那个节点发射。
         if kind == CxxSymbolKind::Function && name.starts_with("__dcc_tplfn_") {
+            return Some(name.to_string());
+        }
+        // D(opts-diagnostic): **类模板实例**的名字与上面 `__dcc_tplfn_` 同一种身份 ——
+        // `instantiated_class_name` 已把规范模板名 (含命名空间链) 摊平成 TU 内唯一的
+        // `__dcc_template_…`。实例声明可能被**下沉进命名空间节点**
+        // (`native::merge_instantiated`), 若这里再按 `current_scope` 加 `ns_` 前缀,
+        // 同一个特化就有了两个链接名: 定义侧/`diagnostic.o` 里的
+        // `diagnostic_context::add_sink` 参数拼出 `C__dcc_template_std_unique_ptr_…`,
+        // 而使用侧 (`opts-diagnostic.cc`, 实例下沉在 `gcc::diagnostics_output_spec`)
+        // 拼出 `Cgcc_diagnostics_output_spec___dcc_template_std_unique_ptr_…` ——
+        // 链接期缺 `diagnostic_context_add_sink_…`。扁平名为准, 与特化身份无关的
+        // 词法位置不参与命名。
+        if kind == CxxSymbolKind::Class && name.starts_with("__dcc_template_") {
             return Some(name.to_string());
         }
         // 从当前作用域向上收集 namespace 前缀
@@ -12388,12 +12402,17 @@ impl Sema {
                 }
             }
         }
-        // 类名查找
+        // 类名查找 (enum 名同权: `::new (p) T` 的 T 代成枚举 `machine_mode` 时,
+        // 这里只认 Class 就会把合法的 placement-new 报成 `unknown type name` ——
+        // GCC `vec.h` 的 `vec_default_construct` 正是这一形, 实测
+        // `unknown type name: machine_mode (使用点: __dcc_tplfn_vec_default_construct_507_machine_mode)`)。
         let syms = self.lookup_unqualified(&t);
         for &sym in &syms {
             if let Some(s) = self.get_symbol(sym) {
-                if matches!(s.kind, CxxSymbolKind::Class) {
-                    return Ok(CxxType::Class(ClassId::from(sym)));
+                match s.kind {
+                    CxxSymbolKind::Class => return Ok(CxxType::Class(ClassId::from(sym))),
+                    CxxSymbolKind::Enum => return Ok(CxxType::Enum(ClassId::from(sym))),
+                    _ => {},
                 }
             }
         }
@@ -15208,6 +15227,17 @@ impl Sema {
                     CxxType::ptr(Box::new(operand_ty.remove_reference().clone())),
                 ))
             },
+            // [expr.type.conv]/2 的**零实参**形态 `T()` —— 与 `(T)0` / `T(0)` 是
+            // 两个语义: 类目标交给 `build_class_temporary` 的零实参那一支 (聚合
+            // 补零 / 默认构造 / 空类不调), 标量目标是**类型正确**的零。
+            // `typename iterator_traits<It>::iterator_category()` 正是这一形。
+            CppExpr::ValueInit(ty) => {
+                let target = self.convert_type(ty)?;
+                if let CxxType::Class(class_id) = target {
+                    return self.build_class_temporary(class_id.as_symbol(), &[]);
+                }
+                Ok(self.add_expr(HirExprKind::IntLiteral(0), target))
+            },
             CppExpr::Cast(ty, expr) => {
                 let target = self.convert_type(ty)?;
                 // D499 [expr.type.conv]/2 + [expr.cast]/4: 目标是**一枚类对象**时，
@@ -15867,6 +15897,48 @@ impl Sema {
             CppStmt::Expr(e) => {
                 let expr_id = self.build_expr(e)?;
                 Ok(self.add_stmt(HirStmtKind::Expr(expr_id)))
+            },
+            // GNU 扩展 asm 语句 ([asm]/1)。语义只做两件事: 把各操作数建成 HIR
+            // 表达式; 按规则要求输出操作数是**可修改左值**。约束字符串的解释
+            // (寄存器类 / 内存操作数 / `+` 读改写) 与 SSA/后端落法全部复用
+            // C 侧既有通道, 这里不复制第二份判据。
+            CppStmt::Asm {
+                asm_str,
+                volatile,
+                outputs,
+                inputs,
+                clobbers,
+            } => {
+                let mut hout = Vec::with_capacity(outputs.len());
+                for o in outputs {
+                    let expr = self.build_expr(&o.expr)?;
+                    if !self.hir_id_is_lvalue(expr) {
+                        return Err(
+                            "asm output operand must be a modifiable lvalue".to_string()
+                        );
+                    }
+                    hout.push(crate::cpp::hir::HirAsmOperand {
+                        name: o.name.clone(),
+                        constraint: o.constraint.clone(),
+                        expr,
+                    });
+                }
+                let mut hin = Vec::with_capacity(inputs.len());
+                for o in inputs {
+                    let expr = self.build_expr(&o.expr)?;
+                    hin.push(crate::cpp::hir::HirAsmOperand {
+                        name: o.name.clone(),
+                        constraint: o.constraint.clone(),
+                        expr,
+                    });
+                }
+                Ok(self.add_stmt(HirStmtKind::Asm {
+                    asm_str: asm_str.clone(),
+                    volatile: *volatile,
+                    outputs: hout,
+                    inputs: hin,
+                    clobbers: clobbers.clone(),
+                }))
             },
             CppStmt::Return(e) => {
                 // `D646`: 返回表达式自己引出的临时量要在**这条 return 之内**毁掉（它是
@@ -20007,6 +20079,25 @@ impl Sema {
         args: Vec<HirExprId>,
         target_is_object_storage: bool,
     ) -> HirExprId {
+        // D(tag-ctor): 选中的构造只有**符号**没有**体**, 且类本身既没有用户构造、
+        // 也不需要真实构造动作 (平凡空类) —— 交回 lower_ir 的平凡就地初始化路径。
+        // sema 为每个类都登记隐式默认构造的符号, 但只为 `class_needs_construction`
+        // 的类合成体; 照符号发调用在链接期就是 `..._ctor_complete` 未定义。
+        // 实测 `std::iterator_traits<T*>::iterator_category()` 的 value-init
+        // (`src/cpp/stdlib/headers/iterator:66` 的 `std::distance`) 在 g++ 里
+        // 一条调用都不发, 而 dcc 发 `std_random_access_iterator_tag_ctor_complete`
+        // (style.o 的未解析符号)。用户构造 (即使体在别的 TU) 一律不接 ——
+        // 那可能真有副作用。
+        let ctor = match ctor {
+            Some(c)
+                if !self.member_body_exists(c)
+                    && !self.class_has_user_ctor(class_id)
+                    && !self.type_needs_construction(&CxxType::Class(class_id)) =>
+            {
+                None
+            },
+            other => other,
+        };
         let elided = match ctor {
             Some(c) if args.len() == 1 => {
                 if matches!(self.classify_ctor_for(c, class_id), CtorKind::Copy | CtorKind::Move) {
@@ -25047,7 +25138,17 @@ impl Sema {
         }
         match found {
             Some(c) => Ok(Some(c)),
-            None => self.ensure_implicit_copy_ctor(class_id),
+            // D(move-ctor): 要移动构造却没有候选 ⇒ 合成**移动**构造那一半;
+            // 只有要拷贝时才合成拷贝构造。过去不分两半, 一律合成拷贝构造 ——
+            // 对 `copy ctor = delete` 的类会发出一枚语言上已删除的实体,
+            // 而合法的移动调用点反而没有定义 (见 `ensure_implicit_move_ctor`)。
+            None => {
+                if matches!(want, CtorKind::Move) {
+                    self.ensure_implicit_move_ctor(class_id)
+                } else {
+                    self.ensure_implicit_copy_ctor(class_id)
+                }
+            },
         }
     }
 
@@ -25539,6 +25640,22 @@ impl Sema {
     /// 于是子对象自己的拷贝构造由同一份 [`Self::copy_ctor_candidate`] 递归选定，标量成员走成员圈那一条就地写。
     /// 链接性 Vague（隐式成员每个 TU 各生成一份），与
     /// [`Self::synthesize_implicit_default_ctor`] 同一形状。
+    ///
+    /// D429: 把 `build_constructor` 本次新增的构造符号全部标成「dcc 合成的隐式
+    /// 拷贝/移动构造」（[`CxxSymbol::is_implicit_copy_ctor`]）。拷贝与移动两半共用
+    /// 这一处写入：该位的唯一语义是「不是**用户声明**的构造」([dcl.init.aggr]/1、
+    /// [`Self::class_needs_construction`])，两半的语言性质相同，各写一遍就是第二份判据。
+    ///
+    /// 只标本次调用新增的区间，不按名字匹配 —— 名字那一份真源在
+    /// `build_constructor` 里，这里复述它就成了第二份判据。
+    fn mark_synthesized_copy_move_ctors(&mut self, created: usize, owner: SymbolId) {
+        for s in &mut self.symbols[created..] {
+            if s.kind == CxxSymbolKind::Constructor && s.owner == Some(owner) {
+                s.is_implicit_copy_ctor = true;
+            }
+        }
+    }
+
     fn ensure_implicit_copy_ctor(
         &mut self,
         class_id: ClassId,
@@ -25573,18 +25690,9 @@ impl Sema {
             class_id,
         );
         self.current_class = saved_class;
-        // `build_constructor` 一次产出**两个**构造符号 (C1 complete + C2 base 变体),
-        // 两者的 `owner` 都是本类: 只标记返回的那一枚, 另一枚仍会被「这个类有没有构造」
-        // 那两条判据扫到 (符号表全扫, 见 `lower_ir.rs::class_has_ctor_symbol`)。
-        // 按「本次调用新增的符号」这一区间标，不按名字匹配 —— 名字那一份真源在
-        // `build_constructor` 里，这里复述它就成了第二份判据。
         match built {
             Ok(sym) => {
-                for s in &mut self.symbols[created..] {
-                    if s.kind == CxxSymbolKind::Constructor && s.owner == Some(owner) {
-                        s.is_implicit_copy_ctor = true;
-                    }
-                }
+                self.mark_synthesized_copy_move_ctors(created, owner);
                 if let Some(i) = self.get_class_info_mut(class_id) {
                     i.constructors.push(sym);
                 }
@@ -25594,6 +25702,64 @@ impl Sema {
                 eprintln!("[sema] 合成隐式拷贝构造失败 {link}: {e}");
                 Ok(None)
             }
+        }
+    }
+
+    /// 合成隐式**移动**构造函数 ([class.copy.ctor]/8-9)。
+    ///
+    /// 与 [`Self::ensure_implicit_copy_ctor`] 逐字同构，差别只在形参类型
+    /// (`C&&`) 与成员初始化列表的 `move_from_src = true`
+    /// ([`Self::memberwise_copy_inits`] 已支持这条轴)。
+    ///
+    /// 为什么必须有这一半: 过去 `resolve_copy_ctor` 在「要移动构造、候选表里
+    /// 一枚都没有」时回落去合成**拷贝**构造。对 `copy ctor = delete` 的类
+    /// (`gcc/text-art/types.h:434` 的 `styled_string (const styled_string &)
+    /// = delete`) 这是双重错误: 语言上隐式拷贝构造是 deleted 的, 而合法的
+    /// 移动 (`table.h:39` 的 `table_cell_content (styled_string &&)` 调用点)
+    /// 反而没有实体 —— 实测 table.o 的
+    /// `text_art_styled_string_ctor_complete_RKCtext_art_styled_string` 未解析。
+    fn ensure_implicit_move_ctor(
+        &mut self,
+        class_id: ClassId,
+    ) -> Result<Option<SymbolId>, String> {
+        let link = self.class_link_name(class_id);
+        if link.is_empty() {
+            return Ok(None);
+        }
+        let src = "__dcc_src".to_string();
+        let params = vec![(
+            src.clone(),
+            CxxType::rref_cv(CvBits::NONE, Box::new(CxxType::Class(class_id))),
+        )];
+        let inits = self.memberwise_copy_inits(class_id, &src, true);
+        let owner = class_id.as_symbol();
+        let empty_body = crate::cpp::parser::CppBody {
+            stmts: Vec::new(),
+            is_decl: false,
+        };
+        let created = self.symbols.len();
+        let saved_class = std::mem::replace(&mut self.current_class, Some(class_id));
+        let built = self.build_constructor(
+            &link,
+            &params,
+            &inits,
+            &empty_body,
+            FnSym::ctor(Access::Public, owner).with_linkage(CxxLinkage::Vague),
+            class_id,
+        );
+        self.current_class = saved_class;
+        match built {
+            Ok(sym) => {
+                self.mark_synthesized_copy_move_ctors(created, owner);
+                if let Some(i) = self.get_class_info_mut(class_id) {
+                    i.constructors.push(sym);
+                }
+                Ok(Some(sym))
+            },
+            Err(e) => {
+                eprintln!("[sema] 合成隐式移动构造失败 {link}: {e}");
+                Ok(None)
+            },
         }
     }
 
@@ -28404,9 +28570,40 @@ impl Sema {
                         }
                     }
                 }
-                let field_sym =
-                    self.add_symbol(name.clone(), CxxSymbolKind::Field, field_ty, access);
+                // D1053: 同一条 Class decl 会被惰性拉前**重试多次** (见 `build_decl`
+                // 里「重建多轮」那一段)。方法是声明/定义两半、有
+                // `find_class_member_symbol` 复用; 数据成员没有两半 —— 合法程序里
+                // 同名数据成员只能出现一次, 所以重试时必须复用上一轮那枚字段符号。
+                // 无条件 `add_symbol` 会在符号表里留下一整份重复字段列表, 而
+                // `build_class_abis` 按 `owner` 全扫建布局: 类大小随**重试次数**
+                // 膨胀 (实测 `diagnostic.cc` 的 `diagnostic_context` 被重试两次,
+                // sizeof 360 → 976、`m_output_sinks` 0x138 → 0x238; 其它 TU 里同一类
+                // 仍是 0x138) ⇒ 跨 TU 布局不一致, xgcc 的 `color_init` 按 0x238 读
+                // `global_dc` 越界, 启动即 SIGSEGV。
                 let owner = self.current_class.unwrap().as_symbol();
+                let existing_field = self
+                    .lookup_qualified(self.current_scope, name)
+                    .into_iter()
+                    .find(|&s| {
+                        self.get_symbol(s)
+                            .map(|x| {
+                                matches!(
+                                    x.kind,
+                                    CxxSymbolKind::Field | CxxSymbolKind::Variable
+                                ) && x.owner == Some(owner)
+                            })
+                            .unwrap_or(false)
+                    });
+                let field_sym = match existing_field {
+                    // 同一条声明重试 ⇒ 类型相同, 只把上一轮的符号交回。
+                    Some(sym) => {
+                        if let Some(s) = self.get_symbol_mut(sym) {
+                            s.ty = field_ty;
+                        }
+                        sym
+                    },
+                    None => self.add_symbol(name.clone(), CxxSymbolKind::Field, field_ty, access),
+                };
                 self.set_owner(field_sym, owner);
                 let dcv = self.declared_object_cv(ty, *is_const, *is_volatile);
                 self.mark_object_const(field_sym, dcv.is_const);
@@ -29421,24 +29618,116 @@ impl Sema {
         }
     }
 
-    fn register_classes_deep(&mut self, decls: &[CppDecl]) {
+    /// 收集本 TU 里**完整定义过**的类名 (限定拼写), 供
+    /// [`Self::register_classes_deep`] 判断自指 Typedef 前向占位要不要登记。
+    ///
+    /// 拼写口径与 [`Self::qualified_name_in_current_scope`] 一致: 命名空间链用
+    /// `ns_name` 拼接, 匿名命名空间不贡献前缀 (与 `scope_chain_names` 同一规则),
+    /// 类体里的嵌套类带包围类前缀。
+    fn collect_class_def_names(decls: &[CppDecl], prefix: &str, out: &mut HashSet<String>) {
+        fn join(prefix: &str, name: &str) -> String {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}::{name}")
+            }
+        }
+        for d in decls {
+            match d {
+                CppDecl::Class(c) => {
+                    let q = join(prefix, &c.name);
+                    out.insert(q.clone());
+                    Self::collect_class_def_names(&c.members, &q, out);
+                },
+                CppDecl::Namespace { name, body } => {
+                    let p = match name {
+                        Some(n) if !n.is_empty() => join(prefix, n),
+                        _ => prefix.to_string(),
+                    };
+                    Self::collect_class_def_names(body, &p, out);
+                },
+                CppDecl::InlineNamespace { name, body } => {
+                    let p = match name {
+                        Some(n) if !n.is_empty() => join(prefix, n),
+                        _ => prefix.to_string(),
+                    };
+                    Self::collect_class_def_names(body, &p, out);
+                },
+                CppDecl::ExportBlock(inner) => {
+                    Self::collect_class_def_names(inner, prefix, out)
+                },
+                CppDecl::RawExternC(_t, inner) => {
+                    Self::collect_class_def_names(inner, prefix, out)
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn register_classes_deep(&mut self, decls: &[CppDecl], in_class_body: bool) {
+        // D(json): 本 TU **完整定义过**的类名 (限定拼写)。自指 Typedef 前向占位只在
+        // 「这个名字在本 TU 里没有完整定义」时才登记 —— 否则占位会抢在同名完整
+        // 定义之前进入符号表, 提前使用点 (模板实例的成员体) 命中不完整的壳, 丢失
+        // 基类关系。实测 GCC `json.h:47` 的 `class string;` 与 `:215` 的
+        // `class string : public value` 就是这一形: 登记占位后
+        // `unique_ptr<json::string>` 的转换构造函数体里 `__ptr_(__u.release())`
+        // 报 `invalid conversion from 'string *' to 'value *'`。
+        // 只在 urlifier 这类「前向声明、全 TU 无定义」(hard-reg-set.h:379 的
+        // `class simplifiable_subreg;`) 的形状下才需要占位。
+        let mut defined_classes: HashSet<String> = HashSet::new();
+        Self::collect_class_def_names(decls, "", &mut defined_classes);
+        // 短名集: 裸名解析的全局回退按**短名**匹配 (`std::string` 与 `json::string`
+        // 都叫 `string`)。若短名已被某枚完整类占用, 再登记一个同短名的前向壳
+        // 会让回退先命中壳 (不完整、无基类) —— `json.h` 的 `unique_ptr<json::string>`
+        // 转换正是这样被判非法的。
+        let defined_short: HashSet<String> = defined_classes
+            .iter()
+            .map(|q| q.rsplit("::").next().unwrap_or(q).to_string())
+            .collect();
+        self.register_classes_deep_inner(decls, in_class_body, &defined_classes, &defined_short);
+    }
+
+    fn register_classes_deep_inner(
+        &mut self,
+        decls: &[CppDecl],
+        in_class_body: bool,
+        defined_classes: &HashSet<String>,
+        defined_short: &HashSet<String>,
+    ) {
         for decl in decls {
             match decl {
                 CppDecl::Class(c) => {
                     // 前向注册只登记类符号本身, 一律 public: 顶层 class 也是 public
                     let access = Access::Public;
-                    // 只添加 class 符号到当前作用域
-                    let class_sym = self.add_symbol(
-                        c.name.clone(),
-                        CxxSymbolKind::Class,
-                        CxxType::Void,
-                        access,
-                    );
+                    // D(json)：**同一实体只许一枚前置符号**。自指 Typedef 占位
+                    // (`class X;` 的编码, 见下面 `CppDecl::Typedef` 臂) 与随后出现的
+                    // 完整定义 (`class X : public B {...};`) 若各 `add_symbol` 一次,
+                    // 符号表里就有两枚同限定名的 Class —— 一枚不完整 (没有基类),
+                    // 一枚完整。使用点按短名做全局回退时可能先命中不完整那枚,
+                    // 于是派生到基的指针转换被判非法。实测 GCC `json.h`: 42-48 行的
+                    // `class string;` 与 215 行的 `class string : public value {...}`
+                    // 各登记一次, `unique_ptr<json::string>` 的转换构造函数体里
+                    // `__ptr_(__u.release())` 报
+                    // `invalid conversion from 'string *' to 'value *'`。
+                    // 复用判据与第二遍 `register_class` 完全相同
+                    // ([`Self::find_forward_class_symbol`]: 同限定名 + 尚未建类作用域),
+                    // 因此「前向声明 + 完整定义」在预扫与正式遍看到的是同一个 ClassId。
+                    let class_sym = match self.find_forward_class_symbol(&c.name) {
+                        Some(existing) => existing,
+                        None => {
+                            let sym = self.add_symbol(
+                                c.name.clone(),
+                                CxxSymbolKind::Class,
+                                CxxType::Void,
+                                access,
+                            );
+                            if let Some(s) = self.symbols.get_mut(sym.0) {
+                                s.ty = CxxType::Class(ClassId(sym.0));
+                            }
+                            sym
+                        },
+                    };
                     let class_id = ClassId(class_sym.0);
-                    // 更新类型
-                    if let Some(sym) = self.symbols.get_mut(class_sym.0) {
-                        sym.ty = CxxType::Class(class_id);
-                    }
                     // 确保 class_infos 长度足够
                     while self.class_infos.len() <= class_id.0 {
                         self.class_infos.push(ClassInfo::default());
@@ -29465,7 +29754,12 @@ impl Sema {
                     // 包围类在第二遍前仍无 class_scope, 占位复用逻辑不受扰动。
                     let outer = self.current_scope;
                     self.push_namespace_scope(Some(c.name.as_str()));
-                    self.register_classes_deep(&c.members);
+                    self.register_classes_deep_inner(
+                        &c.members,
+                        true,
+                        defined_classes,
+                        defined_short,
+                    );
                     self.current_scope = outer;
                 },
                 CppDecl::Namespace { name, body } | CppDecl::InlineNamespace { name, body } => {
@@ -29476,14 +29770,53 @@ impl Sema {
                     // 命名空间实体 (重开语义)。
                     let outer = self.current_scope;
                     let (_, reopened) = self.enter_namespace(name.as_deref());
-                    self.register_classes_deep(body);
+                    self.register_classes_deep_inner(
+                        body,
+                        in_class_body,
+                        defined_classes,
+                        defined_short,
+                    );
                     if reopened {
                         self.current_scope = outer;
                     } else {
                         self.pop_scope();
                     }
                 },
-                CppDecl::ExportBlock(inner) => self.register_classes_deep(inner),
+                // D(opts-diagnostic): D101 把前向声明 `class X;` 编成自指
+                // `Typedef { target: Class(X), name: X }` 占位。前向登记遍也必须认它:
+                // 声明流里排在后面的前向类 (`hard-reg-set.h:379` 的
+                // `class simplifiable_subreg;`) 在**更早**的使用点 (实例类
+                // `__dcc_template_hash_table_simplifiable_subregs_hasher_…` 的字段/形参
+                // 类型) 之前就得是可查的类符号, 否则第二遍 `build_decl` 在走到那条
+                // Typedef 之前就报 `unknown class type: simplifiable_subreg` 并中止整
+                // TU。`register_forward_class` 自带「同名未完整类复用」去重, 后续完整
+                // 定义的 Class 臂会复用它, 不会多出一枚实体。
+                CppDecl::Typedef { target, name, .. } => {
+                    // 只认**类体之外**的前向声明占位: 类体内同形的自指 Typedef 还可能是
+                    // 实例类成员枚举的改名对照 (`traits_v<int>::kind` 的 `kind` 与摊平名),
+                    // 提前铸前向类会遮蔽真正的枚举别名 —— 成员位交给第二遍 `build_decl`
+                    // 按当时的符号表现场判定, 那时的 `lookup_unqualified` 已经能看见别名。
+                    //
+                    // D(json): 本 TU 里**有完整定义**的同名类不登记占位 —— 占位会抢在
+                    // 定义之前进符号表, 提前使用点 (模板实例成员体) 命中不完整壳, 丢
+                    // 基类关系 (`json.h` 的 `string` 就是实测现场, 见函数头注释)。
+                    if !in_class_body
+                        && matches!(target, MangleType::Class(n) if n == name)
+                        && !defined_classes
+                            .contains(&self.qualified_name_in_current_scope(name))
+                        // 短名已被完整类占用 ⇒ 再铸同短名前向壳会污染裸名回退。
+                        && !defined_short.contains(name)
+                        && self.lookup_unqualified(name).is_empty()
+                    {
+                        let _ = self.register_forward_class(name);
+                    }
+                },
+                CppDecl::ExportBlock(inner) => self.register_classes_deep_inner(
+                    inner,
+                    in_class_body,
+                    defined_classes,
+                    defined_short,
+                ),
                 // D45/D70: 前向占位遍也要走进 `extern "C" { ... }` 块。块内的 tag
                 // 定义若不在这一遍登记, 第二遍 `register_class` 就找不到可复用
                 // 的占位符号 (`find_forward_class_symbol` 一见已有类作用域就跳过),
@@ -29493,7 +29826,12 @@ impl Sema {
                 // 来自 glibc, 完整定义来自 GCC 自己的 include/obstack.h)。
                 // D70: 块体已在主解析器解析并随声明携带, 这里直接递归登记,
                 // 不再剥壳子解析 (单一真源, 也去掉了旧的「按 tag 关键字筛」性能护栏).
-                CppDecl::RawExternC(_text, inner) => self.register_classes_deep(inner),
+                CppDecl::RawExternC(_text, inner) => self.register_classes_deep_inner(
+                    inner,
+                    in_class_body,
+                    defined_classes,
+                    defined_short,
+                ),
                 _ => {},
             }
         }
@@ -30907,15 +31245,21 @@ impl Sema {
         // 谓词的单一真源 (类内声明与类外定义都参与)。
         self.collect_noexcept_specs(decls);
 
-        // 第一遍：注册所有类名（前向声明），只添加符号，不 push scope
-        self.register_classes_deep(decls);
-
-        // D117: 前向登记具名枚举类型 (与上面类前向遍同构), 使按模板锚点合成、
+        // D117: 前向登记具名枚举类型 (与下面类前向遍同构), 使按模板锚点合成、
         // 排到枚举声明之前的实例类字段/默认实参在第二遍 `convert_type` 能解析。
         // 排在别名遍**之前**: 枚举底层整数不依赖别名表 (无环), 而「指向枚举的指针/
         // 引用 typedef」 (`typedef mem_alloc_origin *p;`) 的别名目标 convert_type 需要
         // 枚举止步先就绪, 否则该别名的 forwardable 登记会静默落空。
+        //
+        // D(opts-diagnostic): 排**类**前向遍之前 —— 前向声明 `class X;` 在 AST 里是与
+        // 匿名枚举 typedef 同形的自指 `Typedef { target: Class(X), name: X }`,
+        // 类前向遍按「名字还没登记」把后者也铸成前向类就会挡住真正的枚举别名
+        // (`typedef enum {…} gmp_randalg_t;` ⇒ `invalid use of incomplete type
+        // 'gmp_randalg_t'`)。枚举先就绪, 类前向遍那条臂就会如实跳过枚举名。
         self.register_enums_deep(decls);
+
+        // 第一遍：注册所有类名（前向声明），只添加符号，不 push scope
+        self.register_classes_deep(decls, false);
 
         // D99: 前向登记顶层 / 命名空间 typedef 指针/引用别名, 使按模板定义锚点
         // 合成、早于别名声明落地的实例类字段能解析 `Class(别名)`。连调两遍收敛
@@ -34594,7 +34938,7 @@ struct W { int v; W() { v = 1; } };
             members: vec![nested],
             member_access: Vec::new(),
         });
-        sema.register_classes_deep(std::slice::from_ref(&outer));
+        sema.register_classes_deep(std::slice::from_ref(&outer), false);
 
         // (1) 嵌套 tag 的短名符号应在前向遍就被登记 (撤销递归时本断言翻红)。
         let velt = sema
@@ -35979,7 +36323,7 @@ struct U { E m; };
 
         // 结构件 + 反向件①: 预登记遍只立类型名。
         let mut sema = Sema::new();
-        sema.register_classes_deep(std::slice::from_ref(&owner));
+        sema.register_classes_deep(std::slice::from_ref(&owner), false);
         sema.predeclare_instance_member_decls(std::slice::from_ref(&owner));
         let fwd = sema
             .symbols()
@@ -36039,7 +36383,7 @@ struct U { E m; };
             member_access: Vec::new(),
         });
         let mut src = Sema::new();
-        src.register_classes_deep(std::slice::from_ref(&plain));
+        src.register_classes_deep(std::slice::from_ref(&plain), false);
         src.predeclare_instance_member_decls(std::slice::from_ref(&plain));
         assert!(
             !src.symbols()
@@ -38592,9 +38936,10 @@ struct E { A a; C c; Node n; };
         let use_needle = concat!("self.class_has_user_", "ctor(");
         assert_eq!(
             src.matches(use_needle).count(),
-            4,
-            "D424: 「有没有用户声明构造」这一问的四处消费者 (值初始化那一圈 / 候选表那一问 / \
-             可用性那一问的 deletedness 例外 / `D496` 的「空实参表那一格是不是值初始化」) \
+            5,
+            "D424: 「有没有用户声明构造」这一问的消费者 (值初始化那一圈 / 候选表那一问 / \
+             可用性那一问的 deletedness 例外 / `D496` 的「空实参表那一格是不是值初始化」/ \
+             `ctor_init_expr` 对「无体的隐式默认构造」的交回判决) \
              必须共用同一份判据, 实际 {} 次",
             src.matches(use_needle).count()
         );

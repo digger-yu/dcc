@@ -18,6 +18,9 @@
 
 #include "cstddef"
 #include "bits/stl_algobase.h"
+// 排序的移动语义需要 `std::move` (定义在 <utility>); 替身层不自带传递包含,
+// 这里显式拉进来, 不让「能不能用 move」取决于包含顺序。
+#include "utility"
 // D1109: 真实 libstdc++ 的 <algorithm> 经 <bits/stl_algobase.h> 传递提供
 // std::distance / std::advance (定义在 <bits/stl_iterator_base_funcs.h>,
 // 本替身层收在 <iterator>)。GCC 源码 (text-art/style.cc) 在只 include
@@ -51,13 +54,21 @@ namespace std {
         template <typename It, typename Compare>
         inline void insertion_sort(It first, It last, Compare comp) {
             for (It i = first + 1; i != last; ++i) {
-                typename elem<It>::type key = *i;
+                // [alg.sort]: 元素在排序过程中可以被**移动** (MoveConstructible /
+                // MoveAssignable), 这里必须照此实现 —— 替身头里的 `T key = *i;`
+                // 是拷贝, 对「拷贝构造 = delete、只可移动」的元素 (GCC
+                // `text-art/types.h:434` 的 `styled_string`) 会发出一次
+                // `styled_string_ctor_complete_RKC…` 调用而那个实体永不定义
+                // (label 的拷贝构造经成员拷贝把它带出来, ruler/table 的链接期
+                // 缺符号即此)。移动不改变排序语义: key 仍持有被移动元素的值,
+                // 后面只与 `comp` 比较、再移动回去。
+                typename elem<It>::type key = std::move(*i);
                 It j = i;
                 while (j != first && comp(key, *(j - 1))) {
-                    *j = *(j - 1);
+                    *j = std::move(*(j - 1));
                     --j;
                 }
-                *j = key;
+                *j = std::move(key);
             }
         }
     }

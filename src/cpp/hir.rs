@@ -388,12 +388,35 @@ pub struct HirStmt {
     pub kind: HirStmtKind,
 }
 
+/// GNU 扩展 asm 语句里的一条操作数 (`CppStmt::Asm` 的语义形态)。
+///
+/// 约束字符串原样保留: 它的解释 (寄存器类 / 内存操作数 / `+` 读改写) 的唯一真源
+/// 是 `codegen::shared::asm_constraints`，前端不复制一份判据。
+#[derive(Debug, Clone)]
+pub struct HirAsmOperand {
+    pub name: Option<String>,
+    pub constraint: String,
+    pub expr: HirExprId,
+}
+
 #[derive(Debug, Clone)]
 pub enum HirStmtKind {
     /// 空语句
     Null,
     /// 表达式语句
     Expr(HirExprId),
+    /// GNU 扩展内联汇编语句。
+    ///
+    /// 语法与操作数由 parser 认 (`CppStmt::Asm`)，语义层只负责把每个操作数
+    /// 表达式建成 HIR；SSA/后端落法复用 C 侧既有 asm 通道
+    /// (`ssa::ir::InstKind::InlineAsm` → `ast::Expr::AsmExpr`)。
+    Asm {
+        asm_str: String,
+        volatile: bool,
+        outputs: Vec<HirAsmOperand>,
+        inputs: Vec<HirAsmOperand>,
+        clobbers: Vec<String>,
+    },
     /// 复合语句（块）
     Compound(Vec<HirStmtId>),
     /// if 语句

@@ -334,11 +334,20 @@ INCS=(-I"$BUILD_TREE/gcc/probe-gen-include" -I"$BUILD_TREE/gcc" -I"$SRC/gcc"
 #                         common/config/i386/i386-common.cc file-find.cc
 #                         spellcheck.cc opt-suggestions.cc
 #   另加                : errors.cc (GCC 的通用错误类; `progname` 等 driver 期符号)
+#   另加一枚 (dcc 口径, 见下):
+#     * config/i386/driver-i386.cc —— xgcc 链接行 (Makefile.in:2297) 的
+#       $(EXTRA_GCC_OBJS): i386 的 host 侧 CPU 探测 (`host_detect_local_cpu`),
+#       被 i386.h 的 spec 函数表引用 (`%:local_cpu_detect(...)`)。
+# 注: `gcc-attribute-urlifier.cc` **不**在清单里 —— 它属于 cc1 的 OBJS, 且自身
+# 引用 libbackend 的 `targetm`; 真实 xgcc 也不链接它。此前它出现在未解析清单里,
+# 是因为 dcc 无条件发射 weak vtable; 现在 `opt::drop_unused_cxx_vague_defs` 会把
+# 无人引用的 weak vtable/typeinfo 整份丢弃, 那份槽位引用不再存在。
 mapfile -t SRCS <<EOF
 $SRC/gcc/gcc.cc
 $SRC/gcc/gcc-main.cc
 $SRC/gcc/ggc-none.cc
 $SRC/gcc/gcc-urlifier.cc
+$SRC/gcc/config/i386/driver-i386.cc
 $BUILD_TREE/gcc/options-urls.cc
 $SRC/gcc/c/gccspec.cc
 $SRC/gcc/diagnostic-spec.cc

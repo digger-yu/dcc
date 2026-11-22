@@ -1590,12 +1590,42 @@ pub enum CppStmt {
         init: CppExpr,
         is_volatile: bool,
     },
+    /// GNU 扩展内联汇编语句: `asm [volatile] ( "模板" : 输出 : 输入 : clobber )`。
+    ///
+    /// 为什么必须有它: `gcc/config/i386/cpuid.h` 的 `__cpuid` / `__cpuid_count`
+    /// 宏正是这一形 (x86_64 上 `__get_cpuid_max` 也落到它)，而
+    /// `config/i386/driver-i386.cc` 是 xgcc 链接行里 `$(EXTRA_GCC_OBJS)` 的成员，
+    /// 它的 `host_detect_local_cpu` 被 `i386.h` 的 spec 函数表引用。没有 asm
+    /// 语句支持，该 TU 编不出来，`%:local_cpu_detect(...)` 在链接期就是空的。
+    ///
+    /// 这里只承载**语法**；约束字符串的解释 (寄存器类 / 内存操作数 / `+` 读改写)
+    /// 与 SSA/后端落法全部交给既有的 C 侧 asm 通道
+    /// (`ssa::ir::InstKind::InlineAsm` → `ast::Expr::AsmExpr`)，前端不复制一份。
+    Asm {
+        asm_str: String,
+        volatile: bool,
+        outputs: Vec<CppAsmOperand>,
+        inputs: Vec<CppAsmOperand>,
+        clobbers: Vec<String>,
+    },
     /// 空声明 `;` 已被调用方过滤
     Decl(CppDecl),
     /// 无法解析的语句，保留原始源文本。
     /// parse_body 容错恢复时，将跳过区域的原文保存于此，
     /// 避免函数体内后续语句因单条错误全部丢失。
     OpaqueStmt(String),
+}
+
+/// GNU 扩展 asm 语句里的一条操作数 ([asm]/rules)。
+///
+/// 语法是三段: 可选的符号名 `[name]`、约束字符串 (相邻字面量拼接)、以及括号里
+/// 的表达式 (输出位置要求左值)。语义层只把这三段原样往下交 —— 约束的解释
+/// (寄存器类 / 内存 / `+`) 的唯一真源在 `codegen::shared::asm_constraints`。
+#[derive(Debug, Clone)]
+pub struct CppAsmOperand {
+    pub name: Option<String>,
+    pub constraint: String,
+    pub expr: CppExpr,
 }
 
 #[derive(Debug, Clone)]
@@ -1734,6 +1764,15 @@ pub enum CppExpr {
     Ref(Box<CppExpr>),
     AddrOf(Box<CppExpr>),
     Cast(MangleType, Box<CppExpr>),
+    /// [expr.type.conv]/2 的**零实参**形态: `T()` 值初始化。
+    ///
+    /// 必须与 `Cast(T, IntLit(0))` 分开: 后者是「把 0 转换成 T」(类目标时就是
+    /// `T(0)`, 需要一条接受 int 的构造); `T()` 是值初始化, 类目标走默认构造/
+    /// 聚合补零, 标量目标写类型正确的零。旧实现把两者折成同一节点, 于是
+    /// `typename iterator_traits<It>::iterator_category()` 被当成
+    /// `random_access_iterator_tag(0)` —— 不存在的构造在链接期留下
+    /// `std_random_access_iterator_tag_ctor_complete` 未定义。
+    ValueInit(MangleType),
     /// `sizeof(T)` 或 `sizeof expr` (M8: 仅作常量返回)
     Sizeof(SizeofArg),
     /// D358: `alignof (T)` / `_Alignof (T)` 与 GNU `__alignof__ (T|expr)` ([expr.alignof])。
@@ -1961,6 +2000,8 @@ impl CppExpr {
             },
             CppExpr::Ternary { cond, then, els } => vec![cond, then, els],
             CppExpr::PackExpansion(o) => vec![o],
+            // `T()` 值初始化只有目标类型, 没有子表达式。
+            CppExpr::ValueInit(_) => Vec::new(),
         }
     }
 
@@ -2045,6 +2086,14 @@ impl CppStmt {
             CppStmt::RangeFor { range_expr, .. } => vec![range_expr],
             CppStmt::ThisMember(_, inner) => inner.sub_exprs_mut(),
             CppStmt::Labeled { stmt, .. } => stmt.sub_exprs_mut(),
+            // GNU asm 语句的操作数表达式也是包展开 / 类型替换的载体。
+            CppStmt::Asm {
+                outputs, inputs, ..
+            } => outputs
+                .iter_mut()
+                .chain(inputs.iter_mut())
+                .map(|o| &mut o.expr)
+                .collect(),
             CppStmt::OpaqueStmt(_) => Vec::new(),
         }
     }
@@ -5304,19 +5353,13 @@ impl<'a> CppParser<'a> {
             if let Some(idx) = class.members.iter().position(|m| {
                 Self::member_identity(m) == Self::member_identity(&member)
                     && Self::member_has_body(m) == Some(false)
-                    && !{
-                        // 精确特例: 仅 wide_int_ref_storage 的「非模板构造声明 vs 成员模板
-                        // 构造定义」同 identity 时不顶掉 —— 那对是不同重载
-                        // ((const wi::storage_ref&) vs template<T>(const T&))，顶掉会让
-                        // 调用点落进模板构造、实例化 GCC 从不生成的
-                        // int_traits<storage_ref>::get_precision。
-                        // 别的类 (poly_int 的 (const poly_int<N,Ca>&) 等) 顶掉是实例发射
-                        // 所必需的，保持原行为 (否则 vec_iterate 等丢符号)。
-                        class.name == "wide_int_ref_storage"
-                            && matches!(m, CppDecl::Ctor { .. })
-                            && matches!(&member, CppDecl::Template { decl, .. }
-                                        if matches!(&**decl, CppDecl::Ctor { .. }))
-                    }
+                    // [temp.decls]/1.2: 顶掉的必须是**同模板性**的那条声明。
+                    // 身份键穿过模板头链, 若不判这一位, `template<typename T>
+                    // widest_int_storage (const T&)` 的类外定义会顶掉排在它前面的
+                    // **非模板拷贝构造声明** (`widest_int_storage (const
+                    // widest_int_storage &)`, 同为 `(ctor, "", 1)` 纯声明) ——
+                    // 拷贝构造的声明被抹掉, 而模板构造的声明仍无体。
+                    && Self::member_has_template_head(m) == Self::member_has_template_head(&member)
             }) {
                 class.members[idx] = member;
                 return;
@@ -5631,12 +5674,9 @@ impl<'a> CppParser<'a> {
     /// gcc/opts 立刻回归 17/20，已被 `505ee08e` 回滚)。本实现的例外**只**覆盖
     /// 「**非模板**构造」这一种形状，理由逐条如下:
     ///  * **成员模板** (外层套着 `Template{..}` 的那些，例如 `gcc/wide-int.h` 的
-    ///    `template<typename T> wide_int_ref_storage (const T &)`) 走的是
-    ///    `place_member_in_class_body` 的 D413 分支 (类外定义**顶掉**类内纯声明)，
-    ///    那条分支要的是**宽松**身份 —— `template<class T> X (const T &)` 与
-    ///    `X (const S &)` 必须认成同一条，否则 `wide_int_ref_storage` 的构造声明会被顶掉
-    ///    ⇒ `int_traits<storage_ref>::get_precision` 被误实例化 ⇒ `base class
-    ///    '__dcc_template_wide_int_ref_storage_n1_n0' not found`。
+    ///    `template<typename T> wide_int_ref_storage (const T &)`) 与非模板成员
+    ///    按 [temp.decls]/1.2 是**两个实体** —— 模板头这一位参与身份 (见下),
+    ///    类外定义顶掉的也只是同模板性的那条类内声明。
     ///  * **普通成员函数** (`gcc/vec.h` 的 `vec::iterate (unsigned, T *)` 与
     ///    `vec::iterate (unsigned, T **)`) 同为「同元数重载」，也必须按形参类型区分
     ///    (见下面的 D(xgcc SIGSEGV 阶段 C) 说明)；留两枚的前提是 sema 只实例化
@@ -5649,6 +5689,15 @@ impl<'a> CppParser<'a> {
             && Self::member_identity(a) == Self::member_identity(b)
             && Self::member_has_body(a) == Self::member_has_body(b))
         {
+            return false;
+        }
+        // [temp.decls]/1.2: 成员模板与同名同元数的非模板成员是**两个实体**。
+        // 身份键 (`member_identity`) 故意穿过模板头链，于是 `widest_int_storage` 的
+        // 非模板拷贝构造定义与 `template<typename T> widest_int_storage(const T&)`
+        // 定义拿到同一枚 `(ctor, "", 1) + 有体`，后者被这条去重静默丢弃 ⇒ 实例类里
+        // 只剩那条纯声明 ⇒ 转换构造调用点发 `ctor_base_RKl` 而无人发射它
+        // (opts.spellcheck 的 `widest_int(x)` 即此)。模板头这一位必须参与身份。
+        if Self::member_has_template_head(a) != Self::member_has_template_head(b) {
             return false;
         }
         // D(xgcc SIGSEGV): 只有「两枚**非模板构造**」这一族才按形参类型区分。
@@ -5728,6 +5777,15 @@ impl<'a> CppParser<'a> {
             CppDecl::Dtor { .. } => Some((2, String::new(), 0)),
             _ => None,
         }
+    }
+
+    /// 这一位成员是不是**成员模板** (外层有至少一重 `Template` 头)。
+    ///
+    /// [temp.decls]/1.2 的身份位: 成员模板与同名同元数的非模板成员是两个实体。
+    /// 类模板自身的类外定义只带一重头, 由 `detach_out_of_class_member` 剥掉,
+    /// 因此这里只看**成员自己**那几重头 (剥完剩下的)。
+    fn member_has_template_head(d: &CppDecl) -> bool {
+        matches!(d, CppDecl::Template { .. })
     }
 
     /// 这一位成员带不带体 (穿过模板头链)。
@@ -8719,6 +8777,48 @@ impl<'a> CppParser<'a> {
         false
     }
 
+    /// D(urlifier): 从下标 `k` 起跨过声明符层之后，若看到的是
+    /// `( *` / `( &` / `( &&`，这条成员声明就是**函数指针**。
+    ///
+    /// 与 [`Self::declarator_layers_then_fn_at`] 同一条前瞻机器（层与属性的跨法
+    /// 完全一致），区别只在落点：那边问「`(` 前是不是 Ident」（函数声明），
+    /// 这边问「`(` 后是不是声明符层」（括号声明符 `(*name)`）。两问互斥：
+    /// `struct Tag *f(int)` 落前一条，`struct Tag *(*f)(int)` 落后一条。
+    fn declarator_layers_then_fnptr_at(&self, k: usize) -> bool {
+        let mut i = k;
+        for _ in 0..64 {
+            if let Some(end) = self.attribute_specifier_seq_end_at(i) {
+                i = end;
+                continue;
+            }
+            match self.peek_token_at(i) {
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Star | TokKind::Amp | TokKind::AndAnd,
+                    ..
+                })) => i += 1,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::KwConst | TokKind::KwVolatile,
+                    ..
+                }))
+                | Some(CppTok::Kw(CppKw::Const | CppKw::Volatile, _)) => i += 1,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LParen,
+                    ..
+                })) => {
+                    return matches!(
+                        self.peek_token_at(i + 1),
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::Star | TokKind::Amp | TokKind::AndAnd,
+                            ..
+                        }))
+                    );
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// D68: 消费一条**声明开头**的 attribute-specifier-seq ([dcl.attr]/[attr.common]):
     /// GNU `__attribute__((...))` 与 C++11 `[[...]]`, 可连续多组。
     ///
@@ -10795,6 +10895,18 @@ impl<'a> CppParser<'a> {
             // 从这里起 tag 名是第 2 个 token（`struct`=0、`Tag`=1），层从 2 起跨。
             if self.declarator_layers_then_fn_at(2) {
                 return Ok(vec![self.parse_member_fn_inline()?]);
+            }
+            // D(urlifier): `struct Tag *(*fp)(...)` —— 返回该 tag 指针的**函数指针**
+            // 成员。上面两条固定偏移只认 `(` 落在 t2 的那一形 (`struct Tag (*fp)(…)`)，
+            // 多出来的返回层 `*` 把 `(` 推到 t3，而 `declarator_layers_then_fn_at`
+            // 只认「层之后是 Ident」—— 两处判据同时落空，整条被派给成员变量臂，
+            // 在形参表处失败并降级成 Opaque（类是 `vectorize`，即 urlifier TU 的首错）。
+            // 实测来源: `gcc/target.def:2094` 的 `class vector_costs *,` 经
+            // `target.h:327` 的 DEFHOOK 展开成
+            //   `class vector_costs * (*create_costs) (vec_info *vinfo, bool …);`
+            // 判据与上面同一条前瞻机器，只多看一层「`(` 后是不是声明符层的 `*`」。
+            if self.declarator_layers_then_fnptr_at(2) {
+                return Ok(vec![self.parse_member_fnptr()?]);
             }
             // 其余 (`struct Tag *p;` / `struct Tag x;` / `struct Tag arr[N];`) 按成员变量
             return self.parse_member_var();
@@ -13588,7 +13700,14 @@ impl<'a> CppParser<'a> {
                                 break;
                             }
                         },
-                        _ => return c,
+                        // 实参表内部是**任意** token 序列 (`<C>` / `<int>` /
+                        // `<<T, N>>`): 反向扫描只认角括号、其余原样跳过。
+                        // 旧实现在这里 `return c` —— 撞到第一个实参 token 就放弃,
+                        // 于是 `P<C>::operator C ()` 的链首被判在 `::` 上 (而非 0),
+                        // `operator_decl_has_return_type` 误判「前面有返回类型」,
+                        // 转换函数 (无返回类型) 整条解析失败降级 Opaque。
+                        Some(_) => {},
+                        None => return c,
                     }
                     match s.checked_sub(1) {
                         Some(i) => s = i,
@@ -20420,6 +20539,313 @@ impl<'a> CppParser<'a> {
         }
     }
 
+    /// 前瞻: 语句是不是一条 GNU 扩展 asm (`asm` / `__asm__`，可带
+    /// `volatile` / `__volatile__`，随后必须是 `(`)。
+    ///
+    /// 只看不动; `asm` 是 C++ 保留字所以属性/变量名不会撞上，而 `__asm__`
+    /// 只有在「关键字 + 可选 volatile + `(`」这一整条形状成立时才进本臂 ——
+    /// 其它拼写 (比如 glibc 声明尾缀里那个 `__asm("name")`) 走各自既有的路径。
+    fn at_asm_stmt(&self) -> bool {
+        let Some(CppTok::C(Tok {
+            kind: TokKind::Ident,
+            text,
+            ..
+        })) = &self.peek
+        else {
+            return false;
+        };
+        if text != "asm" && text != "__asm__" && text != "__asm" {
+            return false;
+        }
+        let mut i = 1;
+        // `volatile` / `__volatile__` 在词法里是**关键字** (`CppKw::Volatile` /
+        // `TokKind::KwVolatile`), 不是普通 Ident —— 两种拼写都要认。
+        if matches!(
+            self.peek_token_at(i),
+            Some(CppTok::Kw(CppKw::Volatile, _))
+                | Some(CppTok::C(Tok {
+                    kind: TokKind::KwVolatile,
+                    ..
+                }))
+        ) {
+            i += 1;
+        }
+        matches!(
+            self.peek_token_at(i),
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        )
+    }
+
+    /// 解析 GNU 扩展 asm 语句: `asm [volatile] ( "模板" [: 输出 [: 输入 [: clobber]]] ) ;`。
+    ///
+    /// 只做语法; 约束语义与代码生成复用 C 侧既有通道 (见 [`CppStmt::Asm`])。
+    fn parse_asm_stmt(&mut self) -> Result<CppStmt, CppParseError> {
+        self.bump(); // asm / __asm__
+        let mut volatile = false;
+        loop {
+            if matches!(
+                &self.peek,
+                Some(CppTok::Kw(CppKw::Volatile, _))
+                    | Some(CppTok::C(Tok {
+                        kind: TokKind::KwVolatile,
+                        ..
+                    }))
+            ) {
+                volatile = true;
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        // `asm goto` 是另一条产生式 (带标签操作数)，本形态不支持时如实拒绝，
+        // 绝不把它当普通 asm 静默编掉。
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Ident,
+                text,
+                ..
+            })) if text == "goto"
+        ) {
+            return Err(CppParseError::Unsupported("asm goto", self.span()));
+        }
+        if !matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::LParen,
+                ..
+            }))
+        ) {
+            return Err(CppParseError::Unexpected(
+                "(",
+                format!("{:?}", self.peek),
+                self.span(),
+            ));
+        }
+        self.bump(); // (
+        let mut asm_str = String::new();
+        while self.at_string_literal() {
+            asm_str.push_str(&self.take_string_literal()?);
+        }
+        let mut outputs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut clobbers = Vec::new();
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Colon,
+                ..
+            }))
+        ) {
+            self.bump();
+            outputs = self.parse_asm_operand_list()?;
+        }
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Colon,
+                ..
+            }))
+        ) {
+            self.bump();
+            inputs = self.parse_asm_operand_list()?;
+        }
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Colon,
+                ..
+            }))
+        ) {
+            self.bump();
+            clobbers = self.parse_asm_clobber_list()?;
+        }
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::RParen,
+                ..
+            }))
+        ) {
+            self.bump();
+        }
+        if matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Semi,
+                ..
+            }))
+        ) {
+            self.bump();
+        }
+        Ok(CppStmt::Asm {
+            asm_str,
+            volatile,
+            outputs,
+            inputs,
+            clobbers,
+        })
+    }
+
+    /// asm 操作数列表: `[ [name] ] "约束" ( 表达式 ) [, …]`，到 `:` / `)` 结束。
+    fn parse_asm_operand_list(&mut self) -> Result<Vec<CppAsmOperand>, CppParseError> {
+        let mut ops = Vec::new();
+        loop {
+            match &self.peek {
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Colon | TokKind::RParen | TokKind::Semi,
+                    ..
+                }))
+                | None => break,
+                _ => {},
+            }
+            let name = if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LBracket,
+                    ..
+                }))
+            ) {
+                self.bump();
+                let mut n = String::new();
+                while let Some(CppTok::C(Tok { kind, text, .. })) = &self.peek {
+                    if *kind == TokKind::RBracket {
+                        break;
+                    }
+                    if !n.is_empty() {
+                        n.push(' ');
+                    }
+                    n.push_str(text);
+                    self.bump();
+                }
+                if matches!(
+                    &self.peek,
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::RBracket,
+                        ..
+                    }))
+                ) {
+                    self.bump();
+                }
+                Some(n)
+            } else {
+                None
+            };
+            let mut constraint = String::new();
+            while self.at_string_literal() {
+                constraint.push_str(&self.take_string_literal()?);
+            }
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LParen,
+                    ..
+                }))
+            ) {
+                return Err(CppParseError::Unexpected(
+                    "(",
+                    format!("{:?}", self.peek),
+                    self.span(),
+                ));
+            }
+            self.bump(); // (
+            let expr = self.parse_expr()?;
+            if !matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::RParen,
+                    ..
+                }))
+            ) {
+                return Err(CppParseError::Unexpected(
+                    ")",
+                    format!("{:?}", self.peek),
+                    self.span(),
+                ));
+            }
+            self.bump(); // )
+            ops.push(CppAsmOperand {
+                name,
+                constraint,
+                expr,
+            });
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Comma,
+                    ..
+                }))
+            ) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        Ok(ops)
+    }
+
+    /// asm clobber 列表: 逗号分隔的字符串字面量，到 `)` 结束。
+    fn parse_asm_clobber_list(&mut self) -> Result<Vec<String>, CppParseError> {
+        let mut out = Vec::new();
+        while self.at_string_literal() {
+            out.push(self.take_string_literal()?);
+            if matches!(
+                &self.peek,
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Comma,
+                    ..
+                }))
+            ) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        Ok(out)
+    }
+
+    /// 当前 token 是不是一个字符串字面量 (asm 模板 / 约束 / clobber 共用)。
+    fn at_string_literal(&self) -> bool {
+        matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::StringLit
+                    | TokKind::U8StringLit
+                    | TokKind::WideStringLit
+                    | TokKind::Char16StringLit
+                    | TokKind::Char32StringLit,
+                ..
+            }))
+        )
+    }
+
+    /// 取一个字符串字面量并解码转义 (相邻字面量的拼接由调用方负责)。
+    fn take_string_literal(&mut self) -> Result<String, CppParseError> {
+        let text = match &self.peek {
+            Some(CppTok::C(Tok { text, .. })) => text.clone(),
+            _ => {
+                return Err(CppParseError::Unexpected(
+                    "string literal",
+                    "<eof>".to_string(),
+                    self.span(),
+                ))
+            },
+        };
+        self.bump();
+        // 去掉执行前缀 (`u8` / `L` / `u` / `U`) 与两侧引号, 再按唯一真源解码
+        // ([`crate::cpp::const_text::decode_string_escapes`])。
+        let body = match text.find('"') {
+            Some(i) => &text[i + 1..],
+            None => text.as_str(),
+        };
+        let body = body.strip_suffix('"').unwrap_or(body);
+        Ok(String::from_utf8_lossy(&crate::cpp::const_text::decode_string_escapes(body))
+            .into_owned())
+    }
+
     fn parse_stmt(&mut self) -> Result<CppStmt, CppParseError> {
         // label: stmt — check for ident followed by colon before anything else
         if matches!(
@@ -20455,6 +20881,12 @@ impl<'a> CppParser<'a> {
                 .pop()
                 .ok_or_else(|| CppParseError::Unsupported("static_assert", self.span()))?;
             return Ok(CppStmt::Decl(decl));
+        }
+        // GNU 扩展 asm 语句。判据必须是「关键字后确实跟着 `(`」这一整条前瞻 ——
+        // `asm` 在 C++ 里是保留字，但 `__asm__` 也是普通标识符拼写，只有形状对
+        // 才进本臂，其它用法 (语法错误) 仍交给既有表达式/声明路径如实报错。
+        if self.at_asm_stmt() {
+            return self.parse_asm_stmt();
         }
         if matches!(
             &self.peek,
@@ -21694,6 +22126,7 @@ impl<'a> CppParser<'a> {
             | CppStmt::StaticLocal { .. }
             | CppStmt::LocalVarList { .. }
             | CppStmt::Decl(_)
+            | CppStmt::Asm { .. }
             | CppStmt::ThisMember(_, _)
             | CppStmt::Try { .. }
             | CppStmt::OpaqueStmt(_) => false,
@@ -21911,6 +22344,7 @@ impl<'a> CppParser<'a> {
             | CppStmt::Decl(_)
             | CppStmt::ThisMember(_, _)
             | CppStmt::Fallthrough { .. }
+            | CppStmt::Asm { .. }
             | CppStmt::OpaqueStmt(_)
             | CppStmt::StructuredBinding { .. }
             | CppStmt::IfConstexpr { .. } => {},
@@ -23532,8 +23966,8 @@ impl<'a> CppParser<'a> {
         }
         self.bump(); // ')'
         Ok(match args.len() {
-            // `T()` 值初始化: 标量零初始化, 等价于 Cast(ty, 0)。
-            0 => CppExpr::Cast(ty, Box::new(CppExpr::IntLit(0))),
+            // `T()` 值初始化: 与 `T(0)` 是**两个语义**, 见 [`CppExpr::ValueInit`]。
+            0 => CppExpr::ValueInit(ty),
             // `T(expr)` 标量转换: 与 `(T)expr` 同义。
             1 => {
                 let arg = args.into_iter().next().unwrap();
@@ -25921,7 +26355,10 @@ impl<'a> CppParser<'a> {
         // M53: `{` (列表初始化 `T name{v};`) 只对「类型说明符来源明确」的声明
         // 放行 —— 内置关键字 / 已知类型名 / 限定名 / `auto`, 因为 `Foo{1,2};`
         // 这种函数式转换表达式与 `Foo f{1,2};` 只差一个名字 token.
-        let after_name = self.peek_token_at(i + 1);
+        // 名字之后先跨过 GNU/C++11 属性尾缀 (`int *p __attribute__((__unused__));`)
+        // —— 解析端本来就消费它们 (`skip_specifiers`), 判据端不看就会把整条声明
+        // 误判成表达式 (见 [`Self::skip_attr_suffix_at`])。
+        let after_name = self.peek_token_at(self.skip_attr_suffix_at(i + 1));
         let is_lparen_or_semi_or_assign = matches!(
             after_name,
             Some(CppTok::C(Tok {
@@ -26762,11 +27199,108 @@ impl<'a> CppParser<'a> {
         }
     }
 
-    /// M9: 解析局部变量声明
+    /// 非消费式跳过声明符**名字之后**的 GNU/C++11 属性
+    /// (`__attribute__((...))` / `[[...]]`, 可连续多组), 返回其后的下标。
     ///
-    /// 一条声明 = decl-specifier + **init-declarator 列表** ([dcl.dcls]):
-    /// `int a = 0, *b, c[2];` 整体是**一条**语句 (见 [`CppStmt::LocalVarList`]),
-    /// 单 declarator 的常见情形退化成 [`CppStmt::LocalVar`] / [`CppStmt::StaticLocal`]。
+    /// 只服务「这是不是一条声明」的形状前瞻 ([`Self::is_local_var_decl_start_impl`]):
+    /// 真正的解析端 (`parse_init_declarator` 之后的 `skip_specifiers`) 早已消费这些
+    /// 尾缀, 但前瞻若不在名字后跨过它们, `int *p __attribute__((__unused__));`
+    /// 会因「名字之后不是 `;`/`=`/`(`/`{`/`[`」被判成表达式语句 —— 实测
+    /// `gcc/wide-int.h:1547` 的 `typename wi::binary_traits<T, WIDEST_INT(N)>::result_type
+    /// *assertion ATTRIBUTE_UNUSED;` 整条落进表达式路径, 变成
+    /// `TplStaticAccess{...} * assertion`, 报 `undeclared tpl static access: result_type`。
+    fn skip_attr_suffix_at(&self, mut i: usize) -> usize {
+        loop {
+            match self.peek_token_at(i) {
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    text,
+                    ..
+                })) if text == "__attribute__" || text == "__attribute" => {
+                    if !matches!(
+                        self.peek_token_at(i + 1),
+                        Some(CppTok::C(Tok {
+                            kind: TokKind::LParen,
+                            ..
+                        }))
+                    ) {
+                        return i;
+                    }
+                    let mut depth = 0i32;
+                    let mut j = i + 1;
+                    let mut closed = false;
+                    while let Some(t) = self.peek_token_at(j) {
+                        match t {
+                            CppTok::C(Tok {
+                                kind: TokKind::LParen,
+                                ..
+                            }) => depth += 1,
+                            CppTok::C(Tok {
+                                kind: TokKind::RParen,
+                                ..
+                            }) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            },
+                            _ => {},
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return i;
+                    }
+                    i = j;
+                },
+                // C++11 `[[...]]`: 两个**相邻**的 `[` 才是属性 (数组后缀 `[N]` 不进这一支)。
+                Some(CppTok::C(Tok {
+                    kind: TokKind::LBracket,
+                    ..
+                })) if matches!(
+                    self.peek_token_at(i + 1),
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::LBracket,
+                        ..
+                    }))
+                ) =>
+                {
+                    let mut depth = 0i32;
+                    let mut j = i;
+                    let mut closed = false;
+                    while let Some(t) = self.peek_token_at(j) {
+                        match t {
+                            CppTok::C(Tok {
+                                kind: TokKind::LBracket,
+                                ..
+                            }) => depth += 1,
+                            CppTok::C(Tok {
+                                kind: TokKind::RBracket,
+                                ..
+                            }) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            },
+                            _ => {},
+                        }
+                        j += 1;
+                    }
+                    if !closed {
+                        return i;
+                    }
+                    i = j;
+                },
+                _ => return i,
+            }
+        }
+    }
+
     /// D43: 从第 `i` 个 token 起跳过一整块**平衡**的 `{...}` (含嵌套)。第 `i` 个
     /// 不是 `{` 时返回 `None` (调用方按「没有内联定义体」继续), 花括号不平衡时
     /// 同样返回 `None` —— 宁可让这条语句走今天的路径, 也不吞掉一个未闭合的体。
@@ -27109,6 +27643,11 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
     }
 }
 
+    /// M9: 解析局部变量声明
+    ///
+    /// 一条声明 = decl-specifier + **init-declarator 列表** ([dcl.dcls]):
+    /// `int a = 0, *b, c[2];` 整体是**一条**语句 (见 [`CppStmt::LocalVarList`]),
+    /// 单 declarator 的常见情形退化成 [`CppStmt::LocalVar`] / [`CppStmt::StaticLocal`]。
     fn parse_local_var_decl(&mut self) -> Result<CppStmt, CppParseError> {
         if !self.at_typedef_storage() {
             return self.parse_local_var_decl_impl();
@@ -34682,27 +35221,26 @@ export template <class T> struct B {};\n";
         assert_no_error_diag(src);
     }
 
-    /// `T()` 值初始化: 0 实参折叠成 `Cast(ty, IntLit(0))` (标量零初始化)。
+    /// `T()` 值初始化: 0 实参产出 [`CppExpr::ValueInit`], **不是** `Cast(ty, IntLit 0)`
+    /// ([expr.type.conv]/2: `int()` 是值初始化, `int(0)` 是把 0 转换成 int; 类目标
+    /// 时两者分别是默认构造与 `T(0)`)。
     #[test]
     fn d60_functional_cast_value_init_is_zero() {
         let src = b"int f() { int a = int(); double d = double(); return a; }";
         let stmts = fn_body_stmts(src, "f");
         match &stmts[0] {
             CppStmt::LocalVar {
-                init: Some(CppExpr::Cast(ty, inner)),
+                init: Some(CppExpr::ValueInit(ty)),
                 ..
-            } => {
-                assert_eq!(*ty, MangleType::Int);
-                assert!(matches!(&**inner, CppExpr::IntLit(0)), "T() 应零初始化: {inner:?}");
-            },
-            other => panic!("int() 应产出 Cast(Int, IntLit 0), 实得 {other:?}"),
+            } => assert_eq!(*ty, MangleType::Int),
+            other => panic!("int() 应产出 ValueInit(Int), 实得 {other:?}"),
         }
         match &stmts[1] {
             CppStmt::LocalVar {
-                init: Some(CppExpr::Cast(MangleType::Double, _)),
+                init: Some(CppExpr::ValueInit(MangleType::Double)),
                 ..
             } => {},
-            other => panic!("double() 应产出 Cast(Double, ..), 实得 {other:?}"),
+            other => panic!("double() 应产出 ValueInit(Double), 实得 {other:?}"),
         }
         assert_no_error_diag(src);
     }

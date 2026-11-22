@@ -228,7 +228,16 @@ impl TemplateDecl {
         s.push_str(self.requires.as_deref().unwrap_or(""));
         s.push('|');
         match &self.decl {
-            CppDecl::FreeFn { ret, params, .. } => {
+            // D(fix wi::neg): 类外/命名空间限定的**函数定义** (`template <typename T>
+            // ..., wi::neg (const T &x) { … }`) 在 AST 里是 `MemberFn` 而不是 `FreeFn`
+            // (限定链的收尾走同一条 class-out-of-line 解析), 而 `fingerprint` 原先
+            // 只认 `FreeFn` ⇒ 两条 `wi::neg` 定义 (1 参 / 2 参) 都落进 `_ => "other"`,
+            // 拿到**同一枚指纹**, `register_with_prefix` 的 retain 把先登记的那条
+            // (1 参定义) 抹掉 ⇒ 只有声明的 1 参候选被推导选中, 链接期
+            // `undefined reference to '__dcc_tplfn_wi_neg_86_long'`。
+            // 与下面 `type_fingerprint` 的 FreeFn|MemberFn 同一支 ([temp.decls]/1.2:
+            // 成员/限定函数的声明与定义是同一个实体, 重载按形参类型区分)。
+            CppDecl::FreeFn { ret, params, .. } | CppDecl::MemberFn { ret, params, .. } => {
                 s.push_str("fn(");
                 for (n, t) in params {
                     s.push_str(n);
@@ -8900,6 +8909,8 @@ pub fn substitute_expr(e: &CppExpr, params: &[String], args: &[MangleType]) -> C
             substitute_type(ty, params, args),
             Box::new(substitute_expr(inner, params, args)),
         ),
+        // `T()` 值初始化: 只有目标类型可能提到模板形参。
+        CppExpr::ValueInit(ty) => CppExpr::ValueInit(substitute_type(ty, params, args)),
         CppExpr::StaticCast { ty, expr } => CppExpr::StaticCast {
             ty: substitute_type(ty, params, args),
             expr: Box::new(substitute_expr(expr, params, args)),
@@ -9443,6 +9454,35 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             CppStmt::CoReturn(e.as_ref().map(|x| substitute_expr(x, params, args)))
         },
         CppStmt::Decl(d) => CppStmt::Decl(substitute_decl(d, params, args, None)),
+        // GNU asm 语句的操作数表达式随模板实例化一起代入 (模板串 / 约束 / clobber
+        // 是字面量, 不携带模板形参, 原样保留)。
+        CppStmt::Asm {
+            asm_str,
+            volatile,
+            outputs,
+            inputs,
+            clobbers,
+        } => CppStmt::Asm {
+            asm_str: asm_str.clone(),
+            volatile: *volatile,
+            outputs: outputs
+                .iter()
+                .map(|o| crate::cpp::parser::CppAsmOperand {
+                    name: o.name.clone(),
+                    constraint: o.constraint.clone(),
+                    expr: substitute_expr(&o.expr, params, args),
+                })
+                .collect(),
+            inputs: inputs
+                .iter()
+                .map(|o| crate::cpp::parser::CppAsmOperand {
+                    name: o.name.clone(),
+                    constraint: o.constraint.clone(),
+                    expr: substitute_expr(&o.expr, params, args),
+                })
+                .collect(),
+            clobbers: clobbers.clone(),
+        },
         other => other.clone(),
     }
 }

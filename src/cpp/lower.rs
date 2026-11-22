@@ -1509,6 +1509,11 @@ impl Lower {
             CppExpr::Cast(t, a) => {
                 CppExpr::Cast(t.clone(), Box::new(self.fold_static_init_expr(a)))
             },
+            // 静态初值里的 `T()` 就是 `(T)0` 那一形 (标量/聚合零初始化), 折成
+            // Cast 后交回同一条常量折叠路。
+            CppExpr::ValueInit(t) => {
+                CppExpr::Cast(t.clone(), Box::new(CppExpr::IntLit(0)))
+            },
             CppExpr::StaticCast { ty, expr } => CppExpr::StaticCast {
                 ty: ty.clone(),
                 expr: Box::new(self.fold_static_init_expr(expr)),
@@ -1636,6 +1641,8 @@ impl Lower {
             CppExpr::UnaryOp(_, inner) => self.infer_type(inner, is_decltype_auto),
             CppExpr::BinOp(_, l, _) => self.infer_type(l, is_decltype_auto),
             CppExpr::Cast(t, _) => t.clone(),
+            // `T()` 值初始化的类型就是 T 自己。
+            CppExpr::ValueInit(t) => t.clone(),
             CppExpr::Call(f, _) => {
                 if let CppExpr::Member(_, method) = &**f {
                     // M26.1: 成员调用 `obj.method()` -> 查方法返回类型注册表
@@ -1744,6 +1751,9 @@ impl Lower {
             | CppExpr::StrConcat(_)
             | CppExpr::Lambda(_) => false,
             CppExpr::New(..) | CppExpr::NewArr { .. } => true,
+            // `T()` 值初始化可能跑一条会抛的构造 (保守口径, 与 `noexcept` 谓词一致
+            // 地宁多报不少报)。
+            CppExpr::ValueInit(_) => true,
             CppExpr::PlacementNew { ptr, ty: _, args } => {
                 self.expr_can_throw(ptr) || args.iter().any(|a| self.expr_can_throw(a))
             },
@@ -5548,6 +5558,62 @@ impl Lower {
                 self.out.push_str(": ");
                 self.emit_stmt(stmt);
             },
+            // GNU asm 语句: 旧文本路径把语法原样交回 C 前端 (C 侧本来就有
+            // `asm` 表达式通道), 约束字符串与操作数按同一套规则重排。
+            CppStmt::Asm {
+                asm_str,
+                volatile,
+                outputs,
+                inputs,
+                clobbers,
+            } => {
+                self.out.push_str("__asm__ ");
+                if *volatile {
+                    self.out.push_str("volatile ");
+                }
+                self.out.push('(');
+                self.out.push_str(&asm_c_string_lit(asm_str));
+                self.out.push_str(" : ");
+                for (i, o) in outputs.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(n) = &o.name {
+                        self.out.push('[');
+                        self.out.push_str(n);
+                        self.out.push_str("] ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(&o.constraint));
+                    self.out.push_str(" (");
+                    let e = self.expr_to_c(&o.expr);
+                    self.out.push_str(&e);
+                    self.out.push(')');
+                }
+                self.out.push_str(" : ");
+                for (i, o) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    if let Some(n) = &o.name {
+                        self.out.push('[');
+                        self.out.push_str(n);
+                        self.out.push_str("] ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(&o.constraint));
+                    self.out.push_str(" (");
+                    let e = self.expr_to_c(&o.expr);
+                    self.out.push_str(&e);
+                    self.out.push(')');
+                }
+                self.out.push_str(" : ");
+                for (i, c) in clobbers.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&asm_c_string_lit(c));
+                }
+                self.out.push_str(");\n");
+            },
         }
     }
 
@@ -6041,6 +6107,11 @@ impl Lower {
             CppExpr::AddrOf(e) => {
                 self.out.push('&');
                 self.emit_expr(e);
+            },
+            // `T()` 值初始化: 旧文本路径用 C99 复合字面量 `((T){0})` ——
+            // 标量与聚合都合法, 零初始化语义一致。
+            CppExpr::ValueInit(ty) => {
+                self.out.push_str(&format!("(({}){{0}})", self.mangle_to_c_ns(ty)));
             },
             CppExpr::Cast(ty, e) => {
                 // M26.3: 虚基 this-adjust 上转型: (Base*)&obj / (Base*)p / (Base)obj
@@ -6645,6 +6716,27 @@ fn c_decl_type_to_mangle(ty: &str) -> MangleType {
         "unsigned __int128" => MangleType::UInt128,
         _ => MangleType::Int,
     }
+}
+
+/// 把 asm 模板 / 约束 / clobber 的**已解码**文本重新写成 C 字符串字面量。
+///
+/// 旧文本路径把整个 asm 语句交回 C 前端, 转义必须按 C 词法再编码一次:
+/// `\n` / `\t` / `\\` / `"` 是 cpuid 模板与常见 clobber 里实际出现的全部形态。
+fn asm_c_string_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

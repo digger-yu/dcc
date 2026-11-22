@@ -388,6 +388,17 @@ fn eh_collect_dtor_stmts(
                 out.stmt_of.entry(unit).or_insert(stmt_id);
             }
         },
+        // asm 操作数表达式里的类临时量同样要登记销毁点 (与 `Expr` 同一条判据)。
+        HirStmtKind::Asm {
+            outputs, inputs, ..
+        } => {
+            for op in outputs.iter().chain(inputs.iter()) {
+                if let Some(unit) = eh_destroy_unit_of(hir, op.expr) {
+                    out.symbols.insert(unit.symbol());
+                    out.stmt_of.entry(unit).or_insert(stmt_id);
+                }
+            }
+        },
         HirStmtKind::Compound(ss) => {
             for s in ss {
                 rec(out, *s);
@@ -2025,7 +2036,10 @@ fn needs_base_offset_adjustment(src: &CxxType, target: &CxxType) -> bool {
 /// 只发一条 —— 那是漏毁不是时机差。条件那一圈有自己的读同一座冲刷的位置：
 /// [`Self::run_condition_exit`]（五条控制支各读一次，点在「条件求值完了、分支还没走」）。
 fn is_full_expr_boundary(kind: &HirStmtKind) -> bool {
-    matches!(kind, HirStmtKind::Expr(_) | HirStmtKind::Decl { .. })
+    matches!(
+        kind,
+        HirStmtKind::Expr(_) | HirStmtKind::Decl { .. } | HirStmtKind::Asm { .. }
+    )
 }
 
 /// 构造调用点的实参是否必须按**引用绑定** (地址) 语境降级 —— D116 R7 收口的第七处消费点。
@@ -7660,6 +7674,206 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         self.lower_operand_for_target(sym_ty, init_id)
     }
 
+    /// asm **输出操作数**的 HIR 左值 → AST 左值 (`InstKind::InlineAsm::outputs`
+    /// 要求的是 AST lvalue, 重建侧只对 `Expr::Ident` 做 SSA 版本替换)。
+    ///
+    /// 覆盖的形态与 `ssa/build.rs` 的 C 侧输出同一族里**本管线能表达**的那几种:
+    /// * 具名对象 (`Local` / `Global`) —— 普通局部/形参、静态局部、命名空间变量;
+    /// * 数组下标且下标是整型字面量 (`"=a" (regs[0])`, `cpuid.h` 的缓存探测);
+    /// 其余形态 (成员访问 / 任意下标 / 解引用) 明确报 unsupported —— 绝不把
+    /// 地址或别的左值当成可写槽位静默输出 (那是错值, 比编不出来更坏)。
+    ///
+    /// 返回 `(AST 左值, 新 SSA 版本)`: 普通局部输出必须登记一个新的 SSA 版本
+    /// (asm 写它), 后续读才看得见新值; 静态/全局对象的输出不走 SSA (`None`),
+    /// 与 C 侧 `ssa/build.rs` 同一判据。
+    fn lower_asm_output_lvalue(
+        &mut self,
+        expr_id: HirExprId,
+        _constraint: &str,
+    ) -> Result<(crate::ast::Expr, Option<SsaVar>), LowerIrError> {
+        let (kind, cxx_ty) = {
+            let e = self.get_expr(expr_id)?;
+            (e.kind.clone(), e.ty.clone())
+        };
+        match kind {
+            HirExprKind::Local(sym_id) => {
+                let sym = self.lowerer.get_symbol(sym_id)?.clone();
+                let ty = self.lowerer.lower_type(&sym.ty)?;
+                if let Some(lname) = sym.linkage_name.clone() {
+                    // 静态存储对象 (函数局部 static / 命名空间对象): 名字即符号。
+                    return Ok((
+                        crate::ast::Expr::Ident {
+                            name: crate::ast::Ident {
+                                name: lname,
+                                span: dummy_span(),
+                            },
+                            span: dummy_span(),
+                            ty,
+                        },
+                        None,
+                    ));
+                }
+                let slot = IrLowerer::local_slot_name(&sym);
+                let var = self.fresh_var(&slot, ty.clone());
+                self.locals.insert(slot.clone(), var.clone());
+                Ok((
+                    crate::ast::Expr::Ident {
+                        name: crate::ast::Ident {
+                            name: slot,
+                            span: dummy_span(),
+                        },
+                        span: dummy_span(),
+                        ty,
+                    },
+                    Some(var),
+                ))
+            },
+            HirExprKind::Global(sym_id) => {
+                let sym = self.lowerer.get_symbol(sym_id)?.clone();
+                let name = self.lowerer.symbol_name(&sym);
+                let ty = self.lowerer.lower_type(&sym.ty)?;
+                Ok((
+                    crate::ast::Expr::Ident {
+                        name: crate::ast::Ident {
+                            name,
+                            span: dummy_span(),
+                        },
+                        span: dummy_span(),
+                        ty,
+                    },
+                    None,
+                ))
+            },
+            HirExprKind::Index { array, index } => {
+                let (arr_kind, arr_ty) = {
+                    let e = self.get_expr(array)?;
+                    (e.kind.clone(), e.ty.clone())
+                };
+                let base_ty = self.lowerer.lower_type(&arr_ty)?;
+                let base = match arr_kind {
+                    HirExprKind::Local(sym_id) => {
+                        let sym = self.lowerer.get_symbol(sym_id)?.clone();
+                        let name = match sym.linkage_name.clone() {
+                            Some(lname) => lname,
+                            None => IrLowerer::local_slot_name(&sym),
+                        };
+                        crate::ast::Expr::Ident {
+                            name: crate::ast::Ident {
+                                name,
+                                span: dummy_span(),
+                            },
+                            span: dummy_span(),
+                            ty: base_ty,
+                        }
+                    },
+                    HirExprKind::Global(sym_id) => {
+                        let sym = self.lowerer.get_symbol(sym_id)?;
+                        let name = self.lowerer.symbol_name(sym);
+                        crate::ast::Expr::Ident {
+                            name: crate::ast::Ident {
+                                name,
+                                span: dummy_span(),
+                            },
+                            span: dummy_span(),
+                            ty: base_ty,
+                        }
+                    },
+                    _ => {
+                        return Err(LowerIrError::Unsupported(
+                            "inline asm output array base must be a named object".to_string(),
+                        ))
+                    },
+                };
+                let idx = match self.get_expr(index)?.kind {
+                    HirExprKind::IntLiteral(v) => crate::ast::Expr::Int {
+                        v,
+                        span: dummy_span(),
+                        ty: Type::Int,
+                    },
+                    _ => {
+                        return Err(LowerIrError::Unsupported(
+                            "inline asm output array index must be an integer literal"
+                                .to_string(),
+                        ))
+                    },
+                };
+                let elem_ty = self.lowerer.lower_type(&cxx_ty)?;
+                Ok((
+                    crate::ast::Expr::Index {
+                        arr: Box::new(base),
+                        idx: Box::new(idx),
+                        span: dummy_span(),
+                        ty: elem_ty,
+                    },
+                    None,
+                ))
+            },
+            // `*p` (两种 HIR 拼写: `Dereference` 与 `UnaryOp{Deref}`) —— `p` 本层
+            // 只接受具名指针 (局部/形参/全局)。`cpuid.h:333` 的
+            // `__get_cpuid (..., *__eax, …)` 就是这一形。
+            HirExprKind::Dereference(inner)
+            | HirExprKind::UnaryOp {
+                op: UnaryOp::Deref,
+                operand: inner,
+            } => {
+                let (inner_kind, inner_cxx_ty) = {
+                    let e = self.get_expr(inner)?;
+                    (e.kind.clone(), e.ty.clone())
+                };
+                let ptr_ty = self.lowerer.lower_type(&inner_cxx_ty)?;
+                let base = match inner_kind {
+                    HirExprKind::Local(sym_id) => {
+                        let sym = self.lowerer.get_symbol(sym_id)?.clone();
+                        let name = match sym.linkage_name.clone() {
+                            Some(lname) => lname,
+                            None => IrLowerer::local_slot_name(&sym),
+                        };
+                        crate::ast::Expr::Ident {
+                            name: crate::ast::Ident {
+                                name,
+                                span: dummy_span(),
+                            },
+                            span: dummy_span(),
+                            ty: ptr_ty,
+                        }
+                    },
+                    HirExprKind::Global(sym_id) => {
+                        let sym = self.lowerer.get_symbol(sym_id)?;
+                        let name = self.lowerer.symbol_name(sym);
+                        crate::ast::Expr::Ident {
+                            name: crate::ast::Ident {
+                                name,
+                                span: dummy_span(),
+                            },
+                            span: dummy_span(),
+                            ty: ptr_ty,
+                        }
+                    },
+                    _ => {
+                        return Err(LowerIrError::Unsupported(
+                            "inline asm output dereference base must be a named pointer"
+                                .to_string(),
+                        ))
+                    },
+                };
+                let ty = self.lowerer.lower_type(&cxx_ty)?;
+                Ok((
+                    crate::ast::Expr::Deref {
+                        e: Box::new(base),
+                        span: dummy_span(),
+                        ty,
+                    },
+                    None,
+                ))
+            },
+            _ => Err(LowerIrError::Unsupported(format!(
+                "inline asm output operand must be a variable or an array element \
+                 (got {:?})",
+                kind
+            ))),
+        }
+    }
+
     /// 求 class **左值对象**的地址 (用于 `&obj.field`)。
     ///
     /// 与 `lower_member_object` 的区别: 后者面向 `MemberLoad`/`MemberStore`,
@@ -11061,14 +11275,30 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         let Some(abi) = self.lowerer.abis.get(&class).cloned() else {
             return Ok(false);
         };
-        if !abi.bases.is_empty()
-            || !abi.virtual_bases.is_empty()
+        if !abi.virtual_bases.is_empty()
             || abi.needs_vptr
             || abi.is_union
         {
             return Ok(false);
         }
-        if self.class_has_ctor_symbol(class, &mut Vec::new()) {
+        // 基类子句: `emit_agg_place` 只写**本类字段**, 不覆盖基类子对象 ⇒ 非空基类
+        // 必须退回构造调用。但「链上全是空类」时没有任何子对象状态可写 —— std 的
+        // iterator tag 一族 (`struct random_access_iterator_tag : bidirectional_iterator_tag {};`,
+        // src/cpp/stdlib/headers/iterator:19) 正是这个形状: 它的 value-init 在 g++
+        // 里一条调用都不发 (平凡类, 不合成构造), 而这里若退回构造调用就会留下
+        // `..._ctor_complete` 未定义符号 (实测 style.o 的
+        // `std_random_access_iterator_tag_ctor_complete`)。
+        if !abi.bases.is_empty() && !self.class_is_emptily_constructible(class, &mut Vec::new()) {
+            return Ok(false);
+        }
+        // 有**定义**的构造 (用户写的 / 合成为 vptr / NSDMI 的那一族) 才必须退回调用;
+        // 只登记了符号、没有体的隐式构造 (sema 为每个类都登记符号, 但只为
+        // `class_needs_construction` 的类合成体) 不阻止平凡就地初始化 —— 否则
+        // `std::distance` 里 value-init 的空 tag 仍会按符号发调用并留下
+        // `std_random_access_iterator_tag_ctor_complete` 未定义。
+        if self.has_ctor_definition(class, CtorVariant::Complete)
+            || self.has_ctor_definition(class, CtorVariant::Base)
+        {
             return Ok(false);
         }
         for f in &abi.fields {
@@ -11087,6 +11317,37 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         }
         self.emit_agg_place(place, &CxxType::Class(class), args, 0)?;
         Ok(true)
+    }
+
+    /// 「整条基类链都是空类, 且没有任何构造实体」的递归判据。
+    ///
+    /// 只服务 [`Self::try_trivial_place_init`] 的基类子句: 空类链上没有任何子对象
+    /// 状态, 值初始化既不需要写字节, 也没有构造可调。**非空**基类仍必须退回原路径
+    /// (基类子对象的初始化由它自己的构造负责, `emit_agg_place` 不覆盖)。
+    /// 有构造符号 (用户声明/合成) 的类一律不接 —— 那意味着基类构造必须真的运行。
+    fn class_is_emptily_constructible(&self, class: ClassId, seen: &mut Vec<ClassId>) -> bool {
+        if seen.contains(&class) {
+            return false;
+        }
+        seen.push(class);
+        let Some(abi) = self.lowerer.abis.get(&class) else {
+            return false;
+        };
+        if !abi.fields.is_empty()
+            || !abi.virtual_bases.is_empty()
+            || abi.needs_vptr
+            || abi.is_union
+        {
+            return false;
+        }
+        if self.has_ctor_definition(class, CtorVariant::Complete)
+            || self.has_ctor_definition(class, CtorVariant::Base)
+        {
+            return false;
+        }
+        abi.bases
+            .iter()
+            .all(|b| self.class_is_emptily_constructible(b.base, seen))
     }
 
     /// `new` / placement new 是否必须发构造调用。
@@ -11213,6 +11474,74 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         match &stmt.kind {
             HirStmtKind::Expr(expr_id) => {
                 let _ = self.lower_expr(*expr_id)?;
+                Ok(())
+            },
+
+            // GNU 扩展 asm 语句 → 既有的 C 侧 asm 通道: `InstKind::InlineAsm`
+            // 在 SSA→AST 重建时翻成 `ast::Expr::AsmExpr`, 之后由 C 后端的
+            // `ast_asm` / 发射层消费。约束字符串的语义 (寄存器类 / 内存操作数 /
+            // `+` 读改写) 不在本层解释, 与 `ssa/build.rs` 同一份真源。
+            HirStmtKind::Asm {
+                asm_str,
+                volatile,
+                outputs,
+                inputs,
+                clobbers,
+            } => {
+                let has_outputs = !outputs.is_empty();
+                let mut out_exprs = Vec::with_capacity(outputs.len());
+                let mut out_names = Vec::with_capacity(outputs.len());
+                let mut out_constraints = Vec::with_capacity(outputs.len());
+                let mut out_vars = Vec::with_capacity(outputs.len());
+                for op in outputs {
+                    let (ast_lvalue, var) =
+                        self.lower_asm_output_lvalue(op.expr, &op.constraint)?;
+                    out_exprs.push(ast_lvalue);
+                    out_names.push(op.name.clone());
+                    out_constraints.push(op.constraint.clone());
+                    out_vars.push(var);
+                }
+                let mut in_ops = Vec::with_capacity(inputs.len());
+                let mut in_names = Vec::with_capacity(inputs.len());
+                let mut in_constraints = Vec::with_capacity(inputs.len());
+                for op in inputs {
+                    // `"m"` / `"+m"` 操作数在 IR 里存**地址** (与 `ssa/build.rs`
+                    // 的降级同一判据); 重建侧会把它还原成 `*addr`。寄存器约束
+                    // 直接交值操作数。
+                    let wants_memory =
+                        crate::codegen::shared::asm_constraints::constraint_prefers_memory(
+                            &op.constraint,
+                            op.constraint.contains('+'),
+                        );
+                    let operand = if wants_memory {
+                        self.lower_object_lvalue_addr(op.expr)?
+                    } else {
+                        self.lower_expr(op.expr)?
+                    };
+                    in_ops.push(operand);
+                    in_names.push(op.name.clone());
+                    in_constraints.push(op.constraint.clone());
+                }
+                self.push_inst(Inst {
+                    dest: None,
+                    kind: InstKind::InlineAsm {
+                        asm_str: asm_str.clone(),
+                        outputs: out_exprs,
+                        output_names: out_names,
+                        output_constraints: out_constraints,
+                        output_vars: out_vars,
+                        inputs: in_ops,
+                        input_names: in_names,
+                        input_constraints: in_constraints,
+                        clobbers: clobbers.clone(),
+                        // 无输出的 asm 是**隐式 volatile** (GCC 手册), 与 C 侧
+                        // `ssa/build.rs` 的同名判据逐字一致; 否则 `asm("nop")`
+                        // 会被优化通道整条删掉。
+                        volatile: *volatile || !has_outputs,
+                        ty: Type::Void,
+                    },
+                    span: dummy_span(),
+                });
                 Ok(())
             },
 
@@ -17847,8 +18176,8 @@ mod tests {
         );
         assert_eq!(
             code.matches(concat!("eh_destroy_unit_", "of(hir, ")).count(),
-            2,
-            "D633: 析构名单与激活/退休两张表必须读同一座认形"
+            3,
+            "D633: 析构名单、激活/退休两张表、asm 操作数预扫必须读同一座认形"
         );
         assert_eq!(
             code.matches(concat!("fn eh_constructed_place_", "of(")).count(),
@@ -17997,8 +18326,8 @@ mod tests {
             (
                 "语句边界那张表的本体",
                 concat!(
-                    "matches!(kind, HirStmtKind::Expr(_) | HirStmtKind::Decl ",
-                    "{ .. })"
+                    "HirStmtKind::Expr(_) | HirStmtKind::Decl { .. } | HirStmtKind::Asm ",
+                    "{ .. }"
                 ),
                 1,
             ),
