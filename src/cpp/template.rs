@@ -9372,6 +9372,8 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
                         },
                         bit_width: d.bit_width.clone(),
                         top_cv: d.top_cv,
+                        alias_name: d.alias_name.clone(),
+                        is_weak: d.is_weak,
                     })
                     .collect(),
             }
@@ -9875,6 +9877,8 @@ pub fn substitute_decl(
             param_defaults,
             is_const,
             is_volatile,
+            alias_name,
+            is_weak,
             ..
         } => CppDecl::FreeFn {
             ret: substitute_type(ret, params, args),
@@ -9909,6 +9913,8 @@ pub fn substitute_decl(
             // `const` 对象上调用是否合法的判据 (不能在这一步丢)。
             is_const: *is_const,
             is_volatile: *is_volatile,
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         CppDecl::MemberFn {
             class,
@@ -10932,6 +10938,8 @@ mod tests {
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         };
         let targs = TemplateArgs {
             fn_param_defaults: Vec::new(),
@@ -10981,6 +10989,8 @@ mod tests {
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         };
         let targs = TemplateArgs {
             fn_param_defaults: Vec::new(),
@@ -11017,6 +11027,8 @@ mod tests {
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         };
         let targs = TemplateArgs {
             fn_param_defaults: Vec::new(),
@@ -13916,6 +13928,8 @@ mod m51_tests {
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }
     }
 

@@ -205,6 +205,8 @@ fn free_fn_decl(ret: MangleType, name: &str, params: Vec<(String, MangleType)>) 
         is_inline: false,
         is_const: false,
         is_volatile: false,
+        alias_name: None,
+        is_weak: false,
     }
 }
 fn span() -> Span {
@@ -1901,6 +1903,8 @@ impl Machine {
             is_inline: false,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }
     }
 
@@ -1926,6 +1930,8 @@ impl Machine {
             is_inline: false,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }
     }
 
@@ -1951,6 +1957,8 @@ impl Machine {
             is_inline: false,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
             trailing_ret_type: None,
         }
     }
@@ -2544,6 +2552,8 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
             // D426: 跳板就是用户写的协程函数, 尾缀 cv 跟着声明走。
             is_const: ramp_const,
             is_volatile: ramp_volatile,
+            alias_name: None,
+            is_weak: false,
         };
         let pp_void = || vec![("pp".to_string(), MangleType::ptr(Box::new(MangleType::Void)))];
         protos.push(free_fn_decl(MangleType::Void, &step_name, pp_void()));
@@ -2619,6 +2629,8 @@ pub fn lower_coroutines(decls: &[CppDecl]) -> Result<Vec<CppDecl>, String> {
             is_inline: false,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         });
     }
 

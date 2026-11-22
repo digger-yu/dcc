@@ -2139,6 +2139,21 @@ fn is_droppable_inline_def(
     !(f.is_extern || extern_decl_names.contains(&f.name.name))
 }
 
+/// 收集函数体里「按名引用」的一切实体：表达式标识符（含 `AddrOf`/`InitList`/
+/// vtable 槽/内联 asm 的 outputs+inputs）与局部声明上的 `__cleanup__` 回调名。
+///
+/// 抽成小函数是为了让 C 的 `drop_unused_static_inline_defs` 与 C++ 的
+/// [`drop_unused_cxx_vague_defs`] 用同一份引用采集；行为与原先内联在 C 路径里的
+/// 三行完全一致（`walk_block_ref` + `collect_cleanup_fn_names`）。
+fn collect_body_refs(b: &Block, out: &mut HashSet<String>) {
+    walk_block_ref(b, &mut |e| {
+        if let Expr::Ident { name, .. } = e {
+            out.insert(name.name.clone());
+        }
+    });
+    collect_cleanup_fn_names(b, out);
+}
+
 /// 丢弃「无人引用」的 `static inline` 函数定义。
 ///
 /// GCC 对 `static` + `inline` 的语义是「定义即内联体」：没有任何 out-of-line
@@ -2194,11 +2209,7 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
                     referenced.insert(t.clone());
                 }
                 if let Some(b) = &f.body {
-                    walk_block_ref(b, &mut |e| collect(e, &mut referenced));
-                    // `__cleanup__(fn)` 的回调名只挂在局部变量声明上，表达式遍历看不见；
-                    // 漏掉它就会把「只被 cleanup 用到」的 static inline 定义删掉，而
-                    // codegen 照样发 `call fn` ⇒ 链接期 undefined reference。
-                    collect_cleanup_fn_names(b, &mut referenced);
+                    collect_body_refs(b, &mut referenced);
                 }
             },
             Decl::Var(v) => {
@@ -2225,6 +2236,174 @@ fn drop_unused_static_inline_defs(module: &mut Module) {
                 return true;
             }
             referenced.contains(&f.name.name)
+        },
+        _ => true,
+    });
+}
+
+/// C++ native 专用：丢弃**不可达**的 vague（weak）函数定义。
+///
+/// C++ 的 `inline` / 模板实例 / 类体内定义在 native 侧统一由
+/// `CxxLinkage::Vague` => `is_weak` 表达；C 的
+/// [`drop_unused_static_inline_defs`] 只看 `is_inline` 位，并且对 `is_weak`
+/// 一律放行，于是头文件里每个 inline 定义都在每个 TU 发一份 `W`
+/// （`diagnostic-spec.o` 实测 2988 个定义，宿主只有 14 个）。
+///
+/// 只由 `driver::emit_native_program` 在这条 C++ 路径上调用，**不进入**
+/// `optimize()`，C 路径行为逐字不变。候选 = 有体 + `is_weak` + 非 `static`
+/// + 非 `is_inline`（C++ native 没有别的 weak 来源）。
+///
+/// 保守性：从硬根（`is_dce_root_hard` 的 main/used/retain/ctor/dtor/alias/
+/// ifunc、所有全局初始化器、文件级 asm、`__cleanup__` 回调）出发，只沿
+/// **候选函数体里按名引用**做闭包；非候选（含所有无体声明）无条件保留，
+/// 它们体里的引用同样是根。递归/自引用安全，漏删只会多留一份体。
+pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
+    let prog = module.source_mut();
+    // 候选 = 本 TU 私有定义（内部链接 `static`）或模糊链接（`inline`/模板实例）。
+    // 内部链接的未引用定义同样必须丢：GCC 头里的 `static inline` 助手
+    // （如 `build/gcc/tm-preds.h` 的 `lookup_constraint`）在 -O0 下会被
+    // 无条件发射成局部 `t`，其体内引用的后端符号（`lookup_constraint_1` 等）
+    // 于是留在重定位表里，链接期成为 undefined —— 宿主用 -O2 把这些助手内联
+    // 掉了才看不到。删掉不可达的定义既不改语义（内部链接无外部引用），
+    // 也与 GCC 的「未使用 inline 不发副本」一致。
+    let is_candidate = |f: &FuncDecl| {
+        f.body.is_some() && (f.is_weak || f.is_static) && !f.is_inline
+    };
+    // 名字 => decl 下标。只收候选，重名定义在 native 输出里本就不该存在；
+    // 万一有，取最后一条的体（retain 按名字整体处理，不会出现半删）。
+    let mut candidate_index: HashMap<String, usize> = prog
+        .decls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match d {
+            Decl::Func(f) if is_candidate(f) => Some((f.name.name.clone(), i)),
+            _ => None,
+        })
+        .collect();
+    if candidate_index.is_empty() {
+        return;
+    }
+
+    let mut roots: HashSet<String> = collect_asm_names(prog);
+    let add_expr_refs = |e: &Expr, out: &mut HashSet<String>| {
+        walk_expr_ref(e, &mut |x| {
+            if let Expr::Ident { name, .. } = x {
+                out.insert(name.name.clone());
+            }
+        });
+    };
+    for d in &prog.decls {
+        match d {
+            Decl::Func(f) => {
+                // alias/ifunc 的目标按名字引用，asm 文本取词器看不见。
+                if let Some(t) = &f.alias_name {
+                    roots.insert(t.clone());
+                }
+                if let Some(t) = &f.ifunc_resolver {
+                    roots.insert(t.clone());
+                }
+                if crate::ssa::passes::is_dce_root_hard(f) {
+                    roots.insert(f.name.name.clone());
+                }
+                // 非候选一定保留 => 它体里引用的候选也就是根。
+                if !is_candidate(f) {
+                    if let Some(b) = &f.body {
+                        collect_body_refs(b, &mut roots);
+                    }
+                }
+            },
+            Decl::Var(v) => {
+                if let Some(init) = &v.init {
+                    add_expr_refs(init, &mut roots);
+                }
+            },
+            Decl::GlobalAsm { outputs, inputs, .. } => {
+                for e in outputs.iter().chain(inputs.iter()) {
+                    add_expr_refs(e, &mut roots);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // ABI 构造/析构变体（C1/C2、D1/D2）在**同一签名**内必须成套存在：g++ 在定义
+    // 可见时会同时发 `ctor_base` 与 `ctor_complete`。但只按「类」成组会把同一类
+    // 其它签名的未使用 ctor 也留下（`dump_location_t_ctor_complete_PKCgimple…`
+    // 会拖进 `dump_user_location_t` 的 extern ctor → 链接期 undefined）。因此
+    // 分组键 = 变体标记之前 + 之后（= 类名 + 形参签名），只有**该签名**的某一个
+    // 变体出现在根集合里时，才保留它的兄弟变体。
+    let variant_key = |name: &str| -> Option<String> {
+        for tok in ["_ctor_complete", "_ctor_base", "_dtor_complete", "_dtor_base"] {
+            if let Some(pos) = name.rfind(tok) {
+                return Some(format!("{}{}", &name[..pos], &name[pos + tok.len()..]));
+            }
+        }
+        None
+    };
+    let mut used_variant_keys: HashSet<String> = HashSet::new();
+    for r in &roots {
+        if let Some(k) = variant_key(r) {
+            used_variant_keys.insert(k);
+        }
+    }
+    candidate_index.retain(|name, _| {
+        !matches!(
+            variant_key(name),
+            Some(k) if used_variant_keys.contains(&k)
+        )
+    });
+    // 被强制保留的变体不再是候选 ⇒ 它们体里的引用也要升为根。
+    for d in &prog.decls {
+        if let Decl::Func(f) = d {
+            if matches!(
+                variant_key(&f.name.name),
+                Some(k) if used_variant_keys.contains(&k)
+            ) {
+                if let Some(b) = &f.body {
+                    collect_body_refs(b, &mut roots);
+                }
+            }
+        }
+    }
+
+    // 不动点：可达候选体里按名引用的其它候选。
+    let mut keep: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for name in roots {
+        if candidate_index.contains_key(&name) && keep.insert(name.clone()) {
+            queue.push(name);
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < queue.len() {
+        let name = queue[cursor].clone();
+        cursor += 1;
+        let Some(&idx) = candidate_index.get(&name) else {
+            continue;
+        };
+        let Decl::Func(f) = &prog.decls[idx] else {
+            continue;
+        };
+        let Some(body) = &f.body else {
+            continue;
+        };
+        let mut refs = HashSet::new();
+        collect_body_refs(body, &mut refs);
+        for r in refs {
+            if candidate_index.contains_key(&r) && keep.insert(r.clone()) {
+                queue.push(r);
+            }
+        }
+    }
+
+    prog.decls.retain(|d| match d {
+        Decl::Func(f) => {
+            !is_candidate(f)
+                || keep.contains(&f.name.name)
+                || matches!(
+                    variant_key(&f.name.name),
+                    Some(k) if used_variant_keys.contains(&k)
+                )
         },
         _ => true,
     });

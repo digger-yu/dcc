@@ -137,6 +137,95 @@ build_cpp_runtime() {
     return 0
 }
 
+# ── 阶段 B2: xgcc 的 LIBDEPS 里两个 GCC 自带库，同样只用 dcc 编译 ──────────
+# xgcc 的链接行（GCC Makefile:2333）是 `$(GCC_OBJS) c/gccspec.o libcommon-target.a
+# $(LIBDEPS)`，其中 LIBDEPS 含 libcpp.a / libbacktrace.a。历史上这两个库直接链
+# 宿主构建树里的 g++ 产物 —— 但 dcc 的 C++ 链接名是自有扁平方案，driver TU 对
+# libcpp 的 C++ 实体（`cpp_wcwidth`、`line_maps::*`、`rich_location::*`、`htab_*`
+# 之外的 `ht_lookup_with_hash`…）发出的引用是 dcc 名，宿主 Itanium 名对不上，
+# 链接期因此留下 30+ 条未解析。这里按同一口径把两个库编出来。
+#
+# lex.cc 例外（构建配置，不改 GCC 源码）: 它的 x86 向量化扫描器
+# （lex.cc:273，`GCC_VERSION >= 4005` 且 x86）用 `__attribute__((vector_size(16)))`
+# 与 `__builtin_ia32_*`；dcc 的 C++ 前端尚未实现向量类型（`sizeof(v16qi)` 得 1）。
+# `-include` 的兼容头在 ansidecl.h 定义 GCC_VERSION 之后把它降到 4000，让 lex.cc
+# 走上游为老编译器保留的 `search_line_acc_char` 分支（lex.cc:807 的
+# `#define search_line_fast search_line_acc_char`）—— 正确性由该分支自身保证。
+LIBCPP_TUS=(charset directives errors expr files identifiers init lex line-map
+            macro mkdeps pch symtab traditional)
+LIBBACKTRACE_TUS=(backtrace simple state fileline posix atomic dwarf print sort
+                  elf mmapio mmap)
+
+build_libcpp() {
+    local dir="$OUT/libcpp"
+    mkdir -p "$dir"
+    cat > "$OUT/dcc_lex_compat.h" <<'EOF'
+/* dcc 构建配置: C++ 前端尚未实现 __attribute__((vector_size))，lex.cc 的 x86
+   向量化扫描器分支无法正确编译。在 ansidecl.h 定义 GCC_VERSION 之后把它降到
+   4000，选择上游为老编译器保留的可移植 search_line_acc_char 分支。
+   只改宏值，不改任何 GCC 源码。 */
+#include "ansidecl.h"
+#undef GCC_VERSION
+#define GCC_VERSION 4000
+EOF
+    # line-map.cc 不包含 GCC 的 input.h，而那里有两个同名异签重载
+    # (`get_pure_location(location_t)` / `get_discriminator_from_loc(location_t)`)。
+    # dcc 的扁平链接名按「本 TU 是否看得见同名异签」决定，于是同一实体在
+    # line-map.cc 里发成裸名、在 input.cc 里发成带签名后缀的名字，链接期对不上。
+    # 补上同签名声明，让定义侧与使用侧算出同一个名字（只补声明，不改源码）。
+    cat > "$OUT/dcc_libcpp_linemap_compat.h" <<'EOF'
+#include "config.h"
+#include "system.h"
+#include "line-map.h"
+extern int get_discriminator_from_loc (location_t);
+extern location_t get_pure_location (location_t);
+EOF
+    local -a common=(-c -O0 -DHAVE_CONFIG_H
+                     -I"$BUILD_TREE/libcpp" -I"$SRC/libcpp"
+                     -I"$SRC/include" -I"$SRC/libcpp/include")
+    local s fail=0
+    for s in "${LIBCPP_TUS[@]}"; do
+        local -a extra=()
+        [[ "$s" == lex ]] && extra=(-include "$OUT/dcc_lex_compat.h")
+        [[ "$s" == line-map ]] && extra=(-include "$OUT/dcc_libcpp_linemap_compat.h")
+        if "$DCC" "${common[@]}" "${extra[@]}" -o "$dir/$s.o" "$SRC/libcpp/$s.cc" \
+                > "$OUT/log/libcpp-$s.log" 2>&1; then
+            verify_object "$dir/$s.o" || fail=1
+        else
+            log "[FAIL] libcpp/$s.cc 编译失败，见 $OUT/log/libcpp-$s.log"
+            tail -3 "$OUT/log/libcpp-$s.log" | tee -a "$REPORT"
+            fail=1
+        fi
+    done
+    (( fail == 0 )) || return 1
+    ar rcs "$OUT/libcpp.a" "$dir"/*.o || return 1
+    log "[OK] libcpp.a 由 dcc 编译（${#LIBCPP_TUS[@]} TU） → $OUT/libcpp.a"
+    return 0
+}
+
+build_libbacktrace() {
+    local dir="$OUT/libbacktrace"
+    mkdir -p "$dir"
+    local -a flags=(-c -O0 -DHAVE_CONFIG_H
+                    -I"$BUILD_TREE/libbacktrace" -I"$SRC/libbacktrace"
+                    -I"$SRC/include" -I"$SRC/libgcc" -funwind-tables)
+    local s fail=0
+    for s in "${LIBBACKTRACE_TUS[@]}"; do
+        if "$DCC" "${flags[@]}" -o "$dir/$s.o" "$SRC/libbacktrace/$s.c" \
+                > "$OUT/log/libbacktrace-$s.log" 2>&1; then
+            verify_object "$dir/$s.o" || fail=1
+        else
+            log "[FAIL] libbacktrace/$s.c 编译失败，见 $OUT/log/libbacktrace-$s.log"
+            tail -3 "$OUT/log/libbacktrace-$s.log" | tee -a "$REPORT"
+            fail=1
+        fi
+    done
+    (( fail == 0 )) || return 1
+    ar rcs "$OUT/libbacktrace.a" "$dir"/*.o || return 1
+    log "[OK] libbacktrace.a 由 dcc 编译（${#LIBBACKTRACE_TUS[@]} TU） → $OUT/libbacktrace.a"
+    return 0
+}
+
 [[ -x "$DCC" ]] || { log "[FATAL] 找不到 dcc: $DCC"; exit 1; }
 [[ -f "$SRC/gcc/genversion.cc" ]] || { log "[FATAL] 找不到 GCC 源码: $SRC"; exit 1; }
 check_disk
@@ -385,14 +474,46 @@ if (( FAIL == 0 )) || (( PROBE_LINK == 1 )); then
     build_cpp_runtime && RT_OBJ="$OUT/obj/dccpp_runtime.o"
 fi
 
+# 阶段 B2: 两个 LIBDEPS 归档。失败不阻塞链接（仍用 --warn-unresolved-symbols
+# 留读数），但未解析符号数会直接反映出来。
+LD_LIBS=()
+if (( FAIL == 0 )) || (( PROBE_LINK == 1 )); then
+    log ""
+    log "=== 阶段 B2: dcc 编译 GCC 自带库（libcpp / libbacktrace） ==="
+    if build_libcpp; then
+        LD_LIBS+=(-L"$OUT" -lcpp)
+    fi
+    if build_libbacktrace; then
+        # libbacktrace 的 elf.c 按 config.h 的 HAVE_ZLIB/HAVE_ZSTD 调 zlib/zstd。
+        LD_LIBS+=(-L"$OUT" -lbacktrace -lz -lzstd)
+    fi
+    check_disk
+fi
+
 link_xgcc() {
     local out=$1; shift
     local -a rt=()
     [[ -n "$RT_OBJ" ]] && rt+=("$RT_OBJ")
+    # 已知缺陷（台账「未解析符号」一节）: diagnostic-path.cc 的 sema 懒重放会把
+    # 部分头文件 inline 函数的体错配成别的函数的清理尾巴（该 .o 里 73 个 weak
+    # 符号的尺寸与其它 TU 的同名副本不一致，`pp_prefixing_rule` 由 54B 变成 913B），
+    # 链接器取到坏副本时 xgcc 启动即段错误。这里把该 TU 的目标文件排到最后，
+    # 使这些 weak 定义优先取其它 TU 的正确副本；根因（懒重放的函数体归属）待修。
+    local -a objs=()
+    local -a tail=()
+    local o
+    for o in "$@"; do
+        if [[ "$(basename "$o")" == "diagnostic-path.o" ]]; then
+            tail+=("$o")
+        else
+            objs+=("$o")
+        fi
+    done
     # -lm: `json-parsing.cc` 的 `__issignalingf` 由 libm 提供。libstdc++.so 的
     # DT_NEEDED 里虽有 libm, 但 ld 对「只经 DSO 依赖可见」的符号仍报
     # `DSO missing from command line`(实测正是唯一一条硬错误), 必须显式点名。
-    link_dcc_objects "$out" "$@" "${rt[@]}" -lstdc++ -lgmp -lm
+    link_dcc_objects "$out" "${objs[@]}" "${rt[@]}" "${tail[@]}" \
+        "${LD_LIBS[@]}" -lstdc++ -lgmp -lm
 }
 
 # 本轮编成功的 .o (按 TU 清单顺序, 便于与链接日志对照)

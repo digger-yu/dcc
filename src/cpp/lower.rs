@@ -3439,6 +3439,7 @@ impl Lower {
                 is_volatile: _,
                 is_const: _,
                 is_extern,
+                ..
             } => {
                 // M54: 数组维度必须补成 declarator 后缀. `mangle_to_c` 故意丢掉
                 // 数组性 (它服务 mangled 名), 旧实现因此把 `int g[10];` 发成

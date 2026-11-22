@@ -1582,6 +1582,8 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_inline: false,
                         is_const: false,
                         is_volatile: false,
+                        alias_name: None,
+                        is_weak: false,
                     });
                 }
             },
@@ -1598,6 +1600,8 @@ pub fn decls_from_bmf(bmf: &BmfModule) -> Vec<CppDecl> {
                         is_volatile: false,
                         is_const: false,
                         is_extern: false,
+                        alias_name: None,
+                        is_weak: false,
                     });
                 }
             },

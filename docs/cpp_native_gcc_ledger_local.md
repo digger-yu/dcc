@@ -1140,3 +1140,82 @@ argc=0 abort **消失**（store_arg 已执行）；但前进到新的 SIGSEGV（
 spec 上拿到的是另一份垃圾「Value can't be converted to integer」，即 spec 参数
 传递此前已坏，只是这次换了个症状）。
 `cargo test --release` 3840 passed / 29 failed / 2 ignored（+1 为新增夹具），无新增失败。
+
+### 2026-11-22：未解析符号 6779 → 9（真因逐条修复）
+
+目标：`xgcc` 链接不再留下 `ld --warn-unresolved-symbols` 的未解析符号。基线为
+6779 条 warning / 213 个唯一名；本轮后 13 条 / 9 个唯一名，54/54 driver TU 编译，
+libcpp 14 TU 与 libbacktrace 12 TU 也改由 dcc 编译（不再是宿主 g++ 归档）。
+
+**已修根因（每条都有最小复现与回归测试）**
+
+1. **C++ vague 定义无条件发射**：`diagnostic-spec.o` 有 2988 个函数定义（宿主 14），
+   头文件里每个 `inline`/模板成员体都在每个 TU 发一份 weak 副本，把 libbackend
+   符号（`build1`、`mode_for_size`、`ggc_*`…）拖进链接。新增
+   `opt::drop_unused_cxx_vague_defs`：从硬根（used/retain/ctor/dtor/alias/ifunc、
+   全局初始化器、文件级 asm、`__cleanup__`）做**不动点**可达性裁剪，只在
+   `driver::emit_native_program` 的 C++ 路径调用；内部链接的未引用 `static`
+   定义同样裁掉（`tm-preds.h` 的 `lookup_constraint` 一族）。
+2. **namespace 类外 `inline`**、**类外成员定义带说明符返回类型**
+   （`inline enum E C::f()`）：parser 的 `pending_decl_spec` 只被变量分支消费，
+   函数分支丢失 `inline` ⇒ 强 `T`。`parse_free_fn` 入口并入 pending 的
+   `is_static`/`is_inline` 后与 g++ 一致（`cgraph_node::optimize_for_size_p`
+   变 `W`，未被引用即被裁）。
+3. **`__attribute__((alias("…")))` 在 C++ parser 被当噪声丢弃**：`ggc-none.cc`
+   的 4 枚别名（`ggc_internal_alloc*`）没有定义。alias/weak 现在经
+   `CppDecl::FreeFn/GlobalVar` → `CxxSymbol::alias_target` →
+   `native::build_program` 强制补一条 `body:None` 别名声明（链接名走
+   `symbol_link_name`，与 1 参 inline 重载区分）。
+4. **模板延迟体在 drain 里再次入池后被 `= pool` 覆盖**（`diagnostic-path.cc`
+   366 条 lazy-build、0 条定义、43 个跨 TU 未定义）：`build_class_members`
+   两个 defer 窗口用闭包保证 Err 也复原；`build_decl_lazy` 保存/恢复
+   `defer_pending_bodies`；drain 期间 `draining_deferred_bodies` 关闭延迟判据，
+   重新入池的条目并入下一轮（上限 8 轮）。
+5. **libcpp/libbacktrace 改用 dcc 编译**：dcc 的扁平 C++ 链接名与宿主 Itanium
+   名对不上（`cpp_wcwidth`、`line_maps::*`、`rich_location::*` 等）。新增
+   `build_libcpp`/`build_libbacktrace`。两个构建配置例外（不改 GCC 源码）：
+   `lex.cc` 用 `-include` 把 `GCC_VERSION` 降到 4000，走上游为老编译器保留的
+   `search_line_acc_char` 分支（dcc C++ 前端尚未实现 `vector_size`）；
+   `line-map.cc` 补上它不包含的 GCC input.h 两个同名重载声明，让定义侧与
+   使用侧算出同一个带签名后缀的名字。
+6. **编 libcpp 暴露的 C++ 缺口**：`mutable` 聚合成员在 const 方法里写子字段被
+   误拒（`outer_mutable_allows_write`）；同元数成员重载回退按隐式对象
+   constness 排序（`get_range(0)` 选非 const 版）；块作用域 typedef 以解析结果
+   登记进 `type_names`（`v16qi data, t;` 的「有属性 + 多 declarator」不再落进
+   表达式路径）；引用到数组声明符 `T (&r)[N][M]` 支持（`lex.cc` 的
+   `cpp_hashnode *(&n_modules)[…]`）。
+7. **编 libbacktrace 暴露的 C 缺口**：`const unsigned char *a, *b;` 的基类型 cv
+   只作用于第一枚声明符（后续 `&b` 丢 const）；`NULL`（`(void*)0`）到函数指针
+   是合法空指针常量转换，不再报 E1205（`(int*)0` 仍报）。
+8. **重复函数条目**：sema 懒重放会把同一链接名重建多次（`diagnostic-path.o`
+   单个符号 38 条），native 现在按链接名只发一条（保留第一个有体的构建）。
+
+**剩余 9 个唯一名（根因已定位，未修）**
+
+- `attribute_urlifier_get_url_for_quoted_text_PKcmK`：定义在
+  `gcc/gcc-attribute-urlifier.cc`（`OBJS-libcommon` 里，历史 TU 清单漏了），
+  该 TU 目前撞 `unknown class type: simplifiable_subreg`。
+- `host_detect_local_cpu`：`EXTRA_GCC_OBJS = driver-i386.o`，该 TU 撞类外
+  转换运算符模板定义 `poly_int<N,C>::operator C () const` 的解析。
+- `diagnostic_context_add_sink_*` / `_set_output_format_*`：`opts-diagnostic.cc`
+  的 `auto sink = factory.make_sink(...)` 推导出带命名空间前缀的类型名
+  （`gcc_diagnostics_output_spec_…`），而 `diagnostic.cc` 的同一成员用
+  `unique_ptr` 裸名定义 —— 两 TU 类型名不一致。
+- 5 个模板/隐式成员实例（`std::pair<mem_location*, vec_usage>` ctor、
+  `widest_int_storage<131072>::ctor_base(const long&)`、`wi::neg<long>`、
+  `std::random_access_iterator_tag` ctor、`text_art::styled_string` 拷贝 ctor）：
+  定义侧没有发射，或只在定义 TU 发射而使用 TU 需要 weak 副本。
+- `diagnostic_text_output_format::print_path`：定义在 `diagnostic-path.cc`，被
+  下面的已知缺陷波及。
+
+**已知缺陷（必须先修，不能当成已闭合）**：`diagnostic-path.cc` 的 sema 懒重放会
+把函数体错配到别的符号。该 `.o` 里 73 个 weak 内联函数的体尺寸与其它 TU 的
+同名副本不一致（`pp_prefixing_rule` 从 54B 变 913B，体实际是另一个函数的清理
+尾巴）。`build_gcc_with_dcc.sh` 把该目标文件排在链接行最后，让链接器取其它 TU
+的正确副本 —— `xgcc --version` 因此可运行，但这是构建顺序缓解，不是修复；
+同一机制会错误编译普通 C++ 输入。下一步应先定位懒重放的「函数体归属」，
+再处理剩余 9 个符号。
+
+**验证**：`cargo build --release` 通过；`cargo test --release --no-fail-fast`
+与空基线一致；`JOBS=6 bash scripts/build_gcc_with_dcc.sh` 54/54、13 条
+未解析（9 唯一）、`xgcc --version` 输出 `xgcc (GCC) 15.3.0`。
