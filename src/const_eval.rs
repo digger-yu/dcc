@@ -190,6 +190,10 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                     data,
                     match ty {
                         Type::Ptr(inner) => inner.base.clone(),
+                        // SSA→AST 重建把字面量建成 `char[N]`（元素数在数组尺寸里），
+                        // 元素类型仍是最内层 —— 取整棵数组的 `size()` 会把 stride
+                        // 当成 N，`"\u00e9"[1]` 落到越界分支折成 0（g++ 是 0xA9）。
+                        Type::Array(inner, _) => inner.base.clone(),
                         other => other.clone(),
                     },
                 ),

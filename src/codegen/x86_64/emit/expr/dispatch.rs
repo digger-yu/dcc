@@ -729,7 +729,7 @@ impl Codegen {
                 // `dst == 1`（rcx）那一支原本就强制存（左值可能是 shift 计数），旋钮开不开
                 // 都不变；`rhs_only_writes_stage` 也已经自己排掉了需 `%cl` 的变量移位。
                 let rhs_pure = rhs_pure_stage() && dst != 1 && Self::rhs_only_writes_stage(r);
-                let need_save_lhs = !(rhs_isolated || rhs_pure) || dst == 1;
+                let mut need_save_lhs = !(rhs_isolated || rhs_pure) || dst == 1;
                 // 诊断（与 `DCC_STAGE_PROBE` 同风格）：左值要溅帧槽时，把右值树的形状前两级
                 // 打出来聚合。不写这个就只能猜「为什么 248 条链里只消掉了 13 条」。
                 if need_save_lhs && std::env::var_os("DCC_RHS_PROBE").is_some() {
@@ -742,7 +742,7 @@ impl Codegen {
                         &s[..cut]
                     );
                 }
-                let callee_reg = if use_callee_saved && need_save_lhs {
+                let mut callee_reg = if use_callee_saved && need_save_lhs {
                     self.alloc_callee_saved()
                 } else {
                     None
@@ -806,6 +806,37 @@ impl Codegen {
                         Some(n) => n,
                         None => {
                             rhs_in_rcx = callee_reg.is_none() || dst == 0 || dst == 2;
+                            // 「左操作数已经停好车」只对 `need_save_lhs` 成立。右值是
+                            // 字面量/名字或只写暂存号时左值故意留在 `dst` 里（见上面
+                            // `rhs_isolated`/`rhs_pure`），此刻池又发不出号 —— 直接把
+                            // 右值写进 `dst` 会吃掉那份活着的左值（实测四变量各占一个号
+                            // 时 `c * 3` 编成 `3 * 3`）。先给活左值找一处停车位：
+                            //   * 池里还有号 → 停进池号，`dst` 即成为死副本（dead-dst）；
+                            //   * 池也空了 → 停进本层帧槽，走 borrow-rcx 那一臂。
+                            if !need_save_lhs {
+                                if let Some(reg) = self.alloc_callee_saved() {
+                                    self.mov(reg, dst);
+                                    callee_reg = Some(reg);
+                                    need_save_lhs = true;
+                                    // rax/rdx 被除法族钉死，右值仍须借 %rcx。
+                                    rhs_in_rcx = dst == 0 || dst == 2;
+                                } else {
+                                    use crate::codegen::x86_64::emit::gas::{
+                                        mem_disp as gas_mem_disp, REG64 as GAS_REG64,
+                                    };
+                                    let gas = format!(
+                                        "mov {}, {}",
+                                        GAS_REG64[(dst & 15) as usize],
+                                        gas_mem_disp(13, slot_off as i64)
+                                    );
+                                    self.emit_insn(
+                                        &Insn::mov_rm_mem(false, Width::B64, dst, 13, slot_off)
+                                            .with_gas(gas),
+                                    );
+                                    need_save_lhs = true;
+                                    rhs_in_rcx = true;
+                                }
+                            }
                             if std::env::var_os("DCC_STAGE_PROBE").is_some() {
                                 eprintln!(
                                     "STAGE-FALLBACK dst={} callee_reg={:?} -> {}",

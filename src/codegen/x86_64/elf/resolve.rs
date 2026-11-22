@@ -727,6 +727,26 @@ impl Codegen {
                 SlotSec::Data => self.data_relocations.push(relocation),
             }
         }
+        // static local 跳转表（`static void *tbl[] = {&&L, …}`）里指向本 TU 文本标号的槽：
+        // 标号是 `.Ll_<func>_<name>` 内部标号，按 GAS 约定不进 symtab，所以发
+        // R_X86_64_64 时符号取 `.text` 节符号、addend 填标号在 `.text` 内的偏移。
+        // 从前的消费点只有 ET_EXEC 的绝对地址回填（`resolve()`），`-c` 产物里这些槽
+        // 恒为 0 —— 链出的可执行文件一跳表就跳进 0 地址。
+        for (data_off, label_name, addend) in std::mem::take(&mut self.pending_data_textlabel_rels)
+        {
+            let Some(&label_off) = self.labels.get(&label_name) else {
+                continue;
+            };
+            let Some((sym_idx, _)) = self.reloc_sym_index(".text", "data->text label R_64") else {
+                continue;
+            };
+            self.data_relocations.push(ElfRela {
+                offset: data_off,
+                sym_index: sym_idx,
+                rel_type: R_X86_64_64,
+                addend: label_off as i64 + addend,
+            });
+        }
         if !tdata_relas.is_empty() {
             self.extra_rela_sections.push(ExtraRelaSection {
                 name: ".rela.tdata".to_string(),
