@@ -496,15 +496,75 @@ implicitly synthesized copy keep the previous byte transfer.
 
 Verification after the redesign:
 
-* the four tests pass: `cargo test --release --lib d466_call_result_at_a_class_target`,
-  `cargo test --release --test integration cpp_d46`, and
-  `cargo test --release --test integration cpp_converting_constructor_call_and_copy_init_rejections`;
+* the four tests pass on the current tree (§4.5 reports an empty baseline):
+
+  ```
+  cargo test --release --lib d466_call_result_at_a_class_target
+                                                          1 passed; 0 failed
+  cargo test --release --test integration cpp_d46
+                                                          9 passed; 0 failed
+  cargo test --release --test integration \
+      cpp_converting_constructor_call_and_copy_init_rejections
+                                                          1 passed; 0 failed
+  ```
+
+  (`cpp_d46` selects the D461–D466 constructor group, including both
+  copy-initialization tests below.)
 * the original fixtures still work: `str3.cpp` (`std::string x = "";`) and
   `str1.cpp` (struct with two `std::string` members) compile, link and run
   without `free(): double free`;
-* the full suite reports the same **169** failing test names as a reference
-  worktree at `8c0966ad` that carries only the test-target fix `babeea7f` —
-  0 introduced, 0 lost (§7).
+* at the time of `d751f7e0` the suite still carried a 169-name baseline; the
+  current tree reports **0** failing test names (§4.5), and no test that was
+  green before the fix changed state.
+
+**Regression tests, in detail.** The four tests already existed from the D372 /
+D462 / D466 rounds; the copy-init fix had to make them pass again without
+weakening what they pin. Each one guards a different half of the behaviour:
+
+* **`cpp_d462_copy_init_calls_converting_ctor`**
+  (`tests/integration/cpp_lang.rs`, fixture
+  `tests/fixtures/cpp/d462_copy_init_calls_converting_ctor.cpp`)
+  * g++ `-std=c++20 -fsyntax-only` must accept the fixture (it has to be
+    standard C++, not a dcc-only shape);
+  * dcc compiles it with `--cxx-native=on`, the object is host-linked and
+    **run**, and the exit code must equal g++'s — `box q = t;` and the other
+    cells sum to `9/5/9/1/2 = 26`, so a missing constructor call cannot hide
+    behind a coincidentally equal value;
+  * the refusal cell `noconv n = t;` (only `noconv(int)` available) must fail
+    with `non-scalar type`: no fallback to a byte copy.
+
+* **`cpp_d466_class_rvalue_enters_const_ref_ctor`**
+  (`tests/integration/cpp_lang.rs`, fixture
+  `tests/fixtures/cpp/d466_class_rvalue_into_const_ref_ctor.cpp`)
+  * same compile/link/run-vs-g++ shape for a **class rvalue** entering
+    `const other&` (`56+14+40+0 = 110`);
+  * the functional-notation cell `Q(4)` (the callee really is a type name)
+    must stay accepted, so the new `const`-rvalue rule is not a blanket
+    "accept anything";
+  * `noconv n = tag();` must be rejected with the same `non-scalar type`
+    wording.
+
+* **`cpp::native::tests::d466_call_result_at_a_class_target_asks_about_the_target_not_the_callee`**
+  (`src/cpp/native.rs`, lowered through `lower_decls_native`)
+  * four `ACCEPT` cells: `return a * 8;`, `Ps s = t * 2;`, `Q a = Q(4);` and
+    `OC n = tag();` — the request must ask about the **target class**, not
+    about a class named like the callee;
+  * two `REJECT` cells: `noconv n = tag();` and a `noconv(const other&)` that
+    cannot bind `tag`; both must error with `non-scalar type`.
+
+* **`cpp_converting_constructor_call_and_copy_init_rejections`**
+  (`tests/integration/cpp_lang.rs`, asm fingerprint + five refusal cells)
+  * `copy_site` (`W w = 4;`), `value_arg` (`take_value(5)`) and `ret_site`
+    (`return 7;`) must each contain a `call …ctor…` in the emitted assembly —
+    a value that merely reads correctly through object bytes cannot pass;
+  * `copy-init-explicit`, `copy-init-explicit-long`, `copy-init-aggregate`,
+    `argument-explicit` and `return-explicit` must all be rejected with
+    `conversion from … non-scalar`, and g++ must reject the same cells.
+
+The three-layer guard is deliberate: a silent bit-copy can produce the right
+value by accident, so the tests combine (a) running the object and comparing
+with g++, (b) requiring an actual constructor call in the assembly, and
+(c) requiring the gcc-family refusal wording where no conversion exists.
 
 ### 5.14 Access control restored: friends, local classes, overload keys
 
@@ -620,7 +680,7 @@ and each is under 30 lines.
   any input: it tries to execute `cc1`, fails, and enters `fatal_error`, which
   currently crashes inside the diagnostics subsystem (next bullet). Stage D
   therefore proves the **driver**, not dcc's C code generation — the C front end
-  is the host one. 6 798 names remain unresolved at link time for the same reason.
+  is the host one. 6 779 names remain unresolved at link time for the same reason.
 * **`diagnostic_context` has three different layouts across the 54 TUs.** The
   offset of `m_output_sinks` in the weak constructor is `0x138` in most TUs,
   `0x178` in `diagnostic-macro-unwinding.o` and `gcc-urlifier.o`, and `0x238` in
@@ -629,13 +689,14 @@ and each is under 30 lines.
   sink pointer and calls 0). This is what crashes `xgcc -v` and the missing-`cc1`
   error path. Closing it means making layout computation independent of per-TU
   state; the successful compile path does not touch it.
-* **The test baseline is a snapshot, not a clean slate.** 169 test names fail on
-  this tree (C declarator gaps, `cpp_abi_eh_group`, snapshot/parity cases …); they
-  are recorded in `scripts/baseline_test_failures.txt` and the gate only detects
-  **new** failures. To attribute this cycle's compiler changes, the suite was also
-  run on a reference worktree at `8c0966ad` carrying the same test-target fixes:
-  it produced exactly the same 169 names (0 introduced, 0 lost, including the four
-  copy-initialization tests discussed in §5.13).
+* **The test baseline is empty on this tree.** After the fixes recorded here the
+  suite reports **0** failing test names and `scripts/baseline_test_failures.txt`
+  is empty; the gate still compares against that file, so any future regression
+  appears as a *new* failure. During the cycle the baseline was a snapshot (169
+  names at its widest), and compiler changes were attributed by also running the
+  suite on a reference worktree at `8c0966ad` carrying the same test-target
+  fixes: it produced exactly those 169 names (0 introduced, 0 lost, including
+  the four copy-initialization tests detailed in §5.13).
 * **Weak-symbol merging is permissive.** `-z muldefs` lets the linker keep the
   first of several strong constant definitions. This is correct for value-equal
   compile-time constants, but an ODR violation between TUs would be silently
