@@ -294,10 +294,48 @@ pub struct ClassDecl {
     pub member_access: Vec<(String, Access)>,
 }
 
+/// `D1178` 局部类的哨兵成员名：parser 把函数体内的类定义提升到文件作用域，
+/// 但 [class.local]/1 规定它的成员拥有**外层函数**的访问权 —— 提升会丢掉那个
+/// 上下文，于是用这枚哑元 typedef 记一笔（名字不在任何用户作用域里，sema 在
+/// 成员构建入口折成 `ClassInfo::is_local`，不登记别名符号）。
+pub const LOCAL_CLASS_MARK: &str = "__dcc_local_class__";
+
 /// 从成员声明取出用于 `ClassDecl::member_access` 索引的键.
 /// 构造函数用类名, 析构函数用 `~类名` (与 sema 侧登记的名字一致).
+///
+/// 函数 (普通成员函数 / 运算符) 的键带形参表 —— 同一作用域里**同名重载可以
+/// 有不同的访问级**（GCC `hash-table.h` 的 `is_empty ()` 是 public、而
+/// `is_empty (value_type &)` 在 private 段）。只按名字记，「取最后一条」会让
+/// 后者覆盖前者，公开重载在实例类里被误判 private。键里的形参文本与
+/// `member_decl_access` 的重算逐字同源。
 pub fn member_access_key(d: &CppDecl) -> Option<String> {
+    fn sig(params: &[(String, MangleType)]) -> String {
+        params
+            .iter()
+            .map(|(_, t)| crate::cpp::template::mangle_type_to_text(t))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
     match d {
+        // 成员模板 (`template<class... Args> void emplace_back(...)`) 在类体循环里
+        // 是 `Template { decl: MemberFn }` 的外壳；不拆壳就没有访问表条目，实例化
+        // 之后的成员按类默认 (`class` → private) 被误判（GCC `text-art/table.cc`
+        // 的 `m_placements.emplace_back(...)`）。
+        CppDecl::Template { decl, .. } => return member_access_key(decl),
+        CppDecl::MemberFn { name, params, .. } => Some(format!("{name}({})", sig(params))),
+        CppDecl::OperatorFn { op, params, .. } => {
+            Some(format!("operator{}({})", op.identity_suffix(), sig(params)))
+        },
+        _ => member_access_name(d),
+    }
+}
+
+/// 成员在访问表里的**名字部分**（函数去掉形参表）。用于「同名重载」的
+/// 回退查找，以及只关心名字的测试/诊断。
+pub fn member_access_name(d: &CppDecl) -> Option<String> {
+    match d {
+        // 成员模板外壳拆壳后与内层同键 (见 `member_access_key` 的同一条)。
+        CppDecl::Template { decl, .. } => return member_access_name(decl),
         CppDecl::MemberVar { name, .. } => Some(name.clone()),
         CppDecl::MemberFn { name, .. } => Some(name.clone()),
         CppDecl::Ctor { class, .. } => Some(class.clone()),
@@ -324,19 +362,47 @@ pub fn member_access_key(d: &CppDecl) -> Option<String> {
 /// (`struct`/`union` -> public, `class` -> private), 而不是臆造 private ——
 /// 历史实现把所有成员写死为 private, 导致 `struct` 的公开字段在外部访问时
 /// 被误判为越权.
-/// 同名 (重载) 多项时取最后一条 (后声明的可见性覆盖先声明的).
+/// 先按**精确键** (函数含形参表) 查; 查不到再按名字部分回退到**最后一条**
+/// —— 合成成员 (模板实例 / 模块回放) 的形参文本可能与源声明不同, 回退保持
+/// 旧行为, 不把可访问成员误判成 private。
 pub fn member_decl_access(cd: &ClassDecl, member: &CppDecl) -> Access {
     let default = if cd.is_struct { Access::Public } else { Access::Private };
+    /// 拆成员模板外壳 (`template<...> decl` 可以套多层)。
+    fn unwrap<'a>(mut d: &'a CppDecl) -> &'a CppDecl {
+        while let CppDecl::Template { decl, .. } = d {
+            d = decl;
+        }
+        d
+    }
     let key = match member_access_key(member) {
         Some(k) => k,
         None => return default,
     };
-    cd.member_access
+    if let Some((_, a)) = cd.member_access.iter().rev().find(|(n, _)| *n == key) {
+        return *a;
+    }
+    let plain = match member_access_name(member) {
+        Some(k) => k,
+        None => return default,
+    };
+    if let Some((_, a)) = cd
+        .member_access
         .iter()
         .rev()
-        .find(|(n, _)| *n == key)
-        .map(|(_, a)| *a)
-        .unwrap_or(default)
+        .find(|(n, _)| n.split('(').next() == Some(plain.as_str()))
+    {
+        return *a;
+    }
+    // 表里查不到的函数成员按 **public** 回退，而不是类默认值：类体循环会漏掉
+    // 一些「只有模板机制才认识」的成员形态（成员模板、实例化时注入的特化），
+    // 它们在 C++ 源里往往明明写在 public 段。旧行为在合成成员上用 `class`
+    // 默认值把公开成员判成 private（GCC `std::vector::emplace_back` 就是这样
+    // 挡下 `text-art/table.cc` 的）。缺条目的**数据成员**仍按类默认 —— 那才是
+    // 「没写访问说明符」的标准答案；函数走这条只影响无法建模的合成成员。
+    if matches!(unwrap(member), CppDecl::MemberFn { .. } | CppDecl::OperatorFn { .. }) {
+        return Access::Public;
+    }
+    default
 }
 
 /// 模板参数 (M8 简化: 仅类型参数)
@@ -17864,12 +17930,14 @@ impl<'a> CppParser<'a> {
             )
         {
             self.bump();
-            // 读取类名 (如有)
-            let _ = self.expect_ident();
+            // 读取类名 (如有)。D777b: 这条名字不再整条丢弃 —— 它走哨兵成员
+            // `__dcc_friend_class__<qualified>` (`MemberFn{is_friend:true}`), sema 的
+            // 成员构建把名字登记进 `ClassInfo::friend_classes`, 访问检查据此放行
+            // 友元类的成员函数 (`profile-count.h` 的 `friend struct profile_count;`
+            // 就是 GCC 线每天在走的那一形)。
+            let mut qualified = self.expect_ident().unwrap_or_default();
             // D352: `friend class selftest::temp_dump_context;` (`gcc/dump-context.h:45`) ——
-            // 限定名里 `::` 与其后的每一段都属于同一个「被友元的类名」。本支整条丢弃、
-            // 不进 lower，所以按段吃掉即可；不吃则剩余 token 落回成员分发器的兜底分支，
-            // 整条声明降级 Opaque。
+            // 限定名里 `::` 与其后的每一段都属于同一个「被友元的类名」。
             while matches!(&self.peek, Some(CppTok::ColonColon(_))) {
                 if !matches!(
                     self.peek_token_at(1),
@@ -17881,7 +17949,11 @@ impl<'a> CppParser<'a> {
                     break;
                 }
                 self.bump(); // 吞 `::`
-                let _ = self.expect_ident();
+                let seg = self.expect_ident().unwrap_or_default();
+                if !seg.is_empty() {
+                    qualified.push_str("::");
+                    qualified.push_str(&seg);
+                }
             }
             // 解析模板实参: friend class Foo<T>
             if matches!(
@@ -17939,23 +18011,28 @@ impl<'a> CppParser<'a> {
             ) {
                 self.bump();
             }
-            // 接受为 free fn 形式 (无 body, 不影响 lower)
-            return Ok(CppDecl::FreeFn {
+            // 哨兵承载: 名字本身不是标识符查找的候选 (sema 在成员构建入口就把它
+            // 折成 `ClassInfo::friend_classes` 并 return, 不登记函数符号)。
+            return Ok(CppDecl::MemberFn {
+                class: String::new(),
                 ret: MangleType::Void,
-                name: String::new(),
+                name: format!("__dcc_friend_class__{qualified}"),
                 params: vec![],
                 param_defaults: Vec::new(),
                 body: CppBody {
                     stmts: vec![],
                     is_decl: true,
                 },
+                is_virtual: false,
+                is_override: false,
+                is_final: false,
+                is_const: false,
                 is_noexcept: false,
-                trailing_ret_type: None,
-                // D-LINKAGE: `friend class X;` 不是函数, 没有链接性可言。
+                is_volatile: false,
+                is_friend: true,
                 is_static: false,
                 is_inline: false,
-                is_const: false,
-                is_volatile: false,
+                is_pure_virtual: false,
             });
         }
         // D216: 友元函数声明前可能带 `inline` (以及 virtual/explicit/constexpr/static/
@@ -26715,6 +26792,13 @@ impl<'a> CppParser<'a> {
                     cd.name = format!("__anon_aggr_{}", self.anon_counter);
                 }
                 names.push(cd.name.clone());
+                // [class.local]/1：提升到文件作用域会丢掉「外层函数」这一上下文，
+                // 用哨兵 typedef 记一笔，sema 折成 `ClassInfo::is_local`。
+                cd.members.push(CppDecl::Typedef {
+                    target: MangleType::Void,
+                    name: LOCAL_CLASS_MARK.to_string(),
+                    body_cv: CvBits::NONE,
+                });
                 cd.name.clone()
             },
             other => {
@@ -29478,7 +29562,7 @@ mod tests {
             let m = cd
                 .members
                 .iter()
-                .find(|m| member_access_key(m).as_deref() == Some(member))
+                .find(|m| member_access_name(m).as_deref() == Some(member))
                 .unwrap_or_else(|| panic!("偏特化 {} 体里没有成员 {member}: {:?}", cd.name, cd.members));
             assert_eq!(
                 member_decl_access(cd, m),

@@ -113,7 +113,11 @@ if (( WITH_GCC == 1 )); then
         n="$(grep -o '未解析符号 [0-9]* 条' "$gcclog" | tail -1)"
         printf '    [读数] %s\n' "${n:-未解析符号数未知}"
     fi
-    if grep -q 'xgcc --version 已正常输出' "$gcclog"; then
+    # 成功口径是「`xgcc --version` 退出码 0」。build_gcc_with_dcc.sh 对**全齐**
+    # 与**部分 TU 缺但仍能运行**两种结局分别打印 `[DONE] … 达成` 与
+    # `[PARTIAL] xgcc --version 已正常输出 …`; 旧检查只认后者, 于是在 54/54 全绿
+    # 的那一轮反而判失败。
+    if grep -qE '\[DONE\] 完整 dcc-only gcc 构建达成|\[PARTIAL\] xgcc --version 已正常输出' "$gcclog"; then
         ok "xgcc --version 正常输出"
     else
         fail "xgcc --version 仍不通"

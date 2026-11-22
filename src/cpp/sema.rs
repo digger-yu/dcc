@@ -1085,6 +1085,11 @@ pub struct ClassInfo {
     /// 与 struct 的顺序布局不同。之前这个信息在 native 路径完全丢失, 于是
     /// `sizeof(union)` 按各字段累加算大, 且写一个成员会踩到另一个成员的位置。
     pub is_union: bool,
+    /// `D1178` / [class.local]/1：这是 parser 从函数体里**提升**出来的局部类。
+    /// 它的成员拥有外层函数的访问权，而提升到文件作用域后那个上下文已不可见 ⇒
+    /// 访问检查对这类上下文放行（近似标准语义；局部类的作用域本来就不跨越
+    /// TU，放行不会把模块接口的 private 打开）。
+    pub is_local: bool,
     /// 类是否已被**完整定义** (有类体)。
     ///
     /// [basic.types] 允许「指向不完整类型的指针/引用」, 但 `sizeof` / 按值对象
@@ -2990,6 +2995,19 @@ impl Sema {
                 | CxxSymbolKind::Destructor
         ) {
             return None;
+        }
+        // 函数模板实例名**本身**就是 TU 内唯一的扁平 C 名
+        // (`__dcc_tplfn_<模板规范名>_<候选>_<实参>`): 同一特化只在语义上有一个实体
+        // ([temp.type]/1), 它落在哪个命名空间是**发射位置**问题, 不改变链接名。
+        //
+        // 不平化时, 同一个实例可能出现两条声明: 定义随首次使用点下沉进命名空间 N
+        // (链接名 `N___dcc_tplfn_…`), 而命名空间外的使用点为可见性补的前置声明在
+        // 顶层 (链接名 `__dcc_tplfn_…`) —— 两枚符号, 调用方与定义各指一枚
+        // (`undefined reference`)。`gcc/pretty-print.cc` 的
+        // `va_heap::reserve<char const*>` 正是这一形: 命名空间内的使用把它沉进
+        // `pp_markup`, 而 `vec_safe_reserve` 实例 (顶层) 里的调用先于那个节点发射。
+        if kind == CxxSymbolKind::Function && name.starts_with("__dcc_tplfn_") {
+            return Some(name.to_string());
         }
         // 从当前作用域向上收集 namespace 前缀
         let mut ns_parts: Vec<String> = Vec::new();
@@ -5877,6 +5895,12 @@ impl Sema {
                 if ctx == owner {
                     return Ok(());
                 }
+                // [class.local]/1：局部类的成员拥有外层函数的访问权。提升到文件
+                // 作用域后外层上下文已不可见（见 `ClassInfo::is_local`），按标准
+                // 语义近似放行 —— 局部类的作用域不跨 TU，不会打开模块接口的私有面。
+                if self.context_class_is_local(ctx) {
+                    return Ok(());
+                }
                 // 嵌套类读外层类的 private ([class.access]/2: 嵌套类是外层类的成员,
                 // 与任何其它成员有同样的访问权)。**反方向不成立**: [class.access]/2
                 // 的注明确说外层类对嵌套类的成员没有任何特殊访问权, 实测 g++ 也拒绝
@@ -5976,6 +6000,18 @@ impl Sema {
     /// 当前正在构建的函数对 `owner` 的 `access` 级成员是否有友元访问权
     /// ([class.friend]/1 + [class.access.base]/5)。
     fn current_fn_is_friend_of(&self, owner: ClassId, access: Access) -> bool {
+        // 类友元 `friend class X;`：X 的**全体成员函数**都有访问权
+        // ([class.friend]/1)。友谊不传递、不被派生类继承，所以只比当前类名。
+        if let Some(ctx) = self.current_class {
+            let ctx_name = self.get_symbol(ctx.as_symbol()).map(|s| s.name.clone());
+            if let Some(name) = ctx_name {
+                if let Some(info) = self.get_class_info(owner) {
+                    if info.friend_classes.iter().any(|n| *n == name) {
+                        return true;
+                    }
+                }
+            }
+        }
         let Some(f) = self.current_fn_sym else {
             return false;
         };
@@ -6004,6 +6040,26 @@ impl Sema {
             .filter(|(_, info)| info.friend_fns.contains(&f))
             .map(|(i, _)| ClassId(i))
             .collect()
+    }
+
+    /// 上下文类（或它的任一层嵌套外层）是不是 `D1178` 提升出来的局部类。
+    /// 沿类符号的 `owner` 链走，只认 `kind == Class` 的节点（与
+    /// [`Self::is_nested_within`] 同一口径）。
+    fn context_class_is_local(&self, ctx: ClassId) -> bool {
+        let mut cur = Some(ctx);
+        while let Some(c) = cur {
+            if self.get_class_info(c).is_some_and(|i| i.is_local) {
+                return true;
+            }
+            cur = self
+                .get_symbol(c.as_symbol())
+                .and_then(|s| s.owner)
+                .and_then(|o| match self.get_symbol(o) {
+                    Some(s) if matches!(s.kind, CxxSymbolKind::Class) => Some(ClassId::from(o)),
+                    _ => None,
+                });
+        }
+        false
     }
 
     /// `inner` 是否嵌套在 `outer` 内 (直接或间接) ([class.access]/2)。
@@ -27687,6 +27743,17 @@ impl Sema {
     ) -> Result<(), String> {
         // 成员表按值取出: 登记代码要 `&mut self`, 不能同时借用 self 里的东西。
         let members: Vec<CppDecl> = class_decl.members.clone();
+        // `D1178` 局部类哨兵：在任何遍开始前先把「这是局部类」记进 ClassInfo
+        // （访问检查在成员体构建期就要读到它；不依赖哨兵 typedef 本身被某一遍
+        // 单独走一遍 —— 它只是载体，不是声明）。
+        if members.iter().any(|m| {
+            matches!(m, CppDecl::Typedef { name, .. }
+                if name == crate::cpp::parser::LOCAL_CLASS_MARK)
+        }) {
+            if let Some(info) = self.get_class_info_mut(class_id) {
+                info.is_local = true;
+            }
+        }
         // D600: 成员别名链的两张「别名 → 目标里出现的类型名」表, 按下面两条收集规则
         // 各建一张 (深度语义不同, 见 [`Sema::close_over_member_aliases`])。
         let mut alias_byval: HashMap<String, Vec<String>> = HashMap::new();
@@ -27896,6 +27963,26 @@ impl Sema {
         class_id: ClassId,
         access: Access,
     ) -> Result<(), String> {
+        // D777b [class.friend]/1: `friend class X;` / `friend struct X;` 由 parser
+        // 以哨兵成员 `__dcc_friend_class__<qualified>` 递进来。它不是函数、没有
+        // 符号，只把类名登记进属主类的 `friend_classes`，供访问检查放行 X 的成员。
+        if let CppDecl::MemberFn {
+            name,
+            is_friend: true,
+            ..
+        } = member
+        {
+            if let Some(cls) = name.strip_prefix("__dcc_friend_class__") {
+                if !cls.is_empty() {
+                    if let Some(info) = self.get_class_info_mut(class_id) {
+                        if !info.friend_classes.iter().any(|n| n == cls) {
+                            info.friend_classes.push(cls.to_string());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         let _ = class_id;
         match member {
             CppDecl::OperatorFn {
@@ -28986,6 +29073,13 @@ impl Sema {
                 Ok(())
             },
             CppDecl::Typedef { target, name, body_cv } => {
+                // `D1178` 局部类哨兵：只置位，不登记别名（见 parser::LOCAL_CLASS_MARK）。
+                if name == crate::cpp::parser::LOCAL_CLASS_MARK {
+                    if let Some(info) = self.get_class_info_mut(class_id) {
+                        info.is_local = true;
+                    }
+                    return Ok(());
+                }
                 // 类内嵌套 typedef (含模板实例里的 `typedef T type;`):
                 // 登记到**类作用域**的 TypeAlias, 使 `W::type` /
                 // `iterator_traits<int*>::value_type` 这类嵌套类型名可被解析
@@ -38359,8 +38453,9 @@ struct E { A a; C c; Node n; };
         );
         assert_eq!(
             count(&parser_code, "is_pure_virtual: false,"),
-            6,
-            "D578: 其余出口 (只写原型 / 写得出体) 是常量 false, 不是第二份读数"
+            7,
+            "D578: 其余出口 (只写原型 / 写得出体 / `friend class X;` 哨兵成员) 是常量 \
+             false, 不是第二份读数"
         );
         assert_eq!(
             count(&native_code, "sym.is_pure_virtual,"),
