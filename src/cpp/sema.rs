@@ -12954,6 +12954,20 @@ impl Sema {
         if !lhs_is_class && !rhs_is_class {
             return Ok(None);
         }
+        // [over.match.oper]/1 + [over.match.best]: 两侧都不是**类**时 (枚举 / 标量),
+        // 内建运算符始终是一枚可行候选且最多只付标准转换, 靠 user-defined conversion
+        // 挤进来的用户候选不能盖过它。rank 3 正是 `op_conv_rank` 里唯一的 UDC 档
+        // (标量/枚举 → 有转换构造的类)。
+        //
+        // 缺这一条时, 只要作用域里可见一个 `operator== (C, C)` (C 有标量→类的转换
+        // 构造), `insert == INSERT` 就会编译成 `C (insert), C (INSERT), operator==` ——
+        // 枚举的相等比较被换成两个构造 + 一次类比较, 条件语义完全变了。实测
+        // `diagnostic-spec.cc` 的 `hash_table::find_slot_with_hash` 里
+        // `insert_option` 被转成 `nowarn_spec_t`, 而该体是 weak 内联体, 链接器会把
+        // 这份错误定义当成符号真身。
+        let lhs_is_object = matches!(obj_ty, CxxType::Class(_));
+        let rhs_is_object = matches!(rhs_ty.remove_reference(), CxxType::Class(_));
+        let udc_candidate_allowed = lhs_is_object || rhs_is_object;
 
         // 1) 成员运算符: lhs 类里的 `operatorop`, 形参数 = 1 (rhs)
         let mut best: Option<(u32, usize, SymbolId)> = None;
@@ -12989,6 +13003,10 @@ impl Sema {
                     continue;
                 }
                 if let Some(rank) = self.op_arg_rank(&rhs_ty, &params[0]) {
+                    // 见上: 两侧都不是类时, UDC 候选不许盖过内建运算符。
+                    if !udc_candidate_allowed && rank >= 3 {
+                        continue;
+                    }
                     // 同分时取**声明序靠前**的候选 (与 GCC 的
                     // “不可区分则歧义”相比, 这里保守选第一个, 避免把
                     // 既有能编过的代码变成硬错误).
@@ -13059,6 +13077,10 @@ impl Sema {
                 (Some(a), Some(b)) => (a, b),
                 _ => continue,
             };
+            // 见上: 两侧都不是类时, 靠 UDC 可行的自由运算符候选不许盖过内建运算符。
+            if !udc_candidate_allowed && (r1 >= 3 || r2 >= 3) {
+                continue;
+            }
             // D583: 与成员那一臂同一判据, 两个操作数各付各的值类别档 (低位 0..1 各一档,
             // 故 rank 的权重取 8 以免被低位吃掉)。
             let ref_penalty = Self::op_arg_refkind_penalty(&params[0], lhs_is_lvalue) * 2
@@ -17947,7 +17969,31 @@ impl Sema {
         }
     }
 
+    /// 体构建的**失败出口**必须回卷作用域析构帧栈与临时量槽名单。
+    ///
+    /// 帧栈只在正常收尾时按配对 `pop` (见 [`Self::build_body_inner`] 末尾); 惰性
+    /// 补全会在一次体构建失败后继续拉前别的 decl, 若把残留帧留在栈上, 后续函数体
+    /// 里的 `return` / `break` 会经 [`Self::pending_scope_exit_locals`] 把**上一个
+    /// 函数**的自动量当成自己仍存活的局部量, 为它们发出析构调用 —— 实测
+    /// `diagnostic-path.o` 里 `pp_prefixing_rule` 的体被前置了 10 条
+    /// `print_path_summary_as_text` 的 `Destroy`(体尺寸 391B, 正确体只有取址+返回),
+    /// 且这些「清理尾巴」被链接器当成 weak 内联体的真身。`func_temps` 同一条纪律:
+    /// 失败时 `build_function` / `build_constructor` 的 `saved_temps` 恢复不会执行,
+    /// 槽位名单必须在这里退回到入口状态, 不把失败体的临时量带进下一次构建。
     fn build_body(&mut self, body: &CppBody) -> Result<Vec<HirStmtId>, String> {
+        let entry_frames = self.dtor_frames.len();
+        let entry_temps = self.func_temps.clone();
+        let result = self.build_body_inner(body);
+        if result.is_err() {
+            // 只截断到入口深度: 入口之上的帧全部由本条 body 压入 (含循环边界),
+            // 失败时它们的配对 `pop` 都在未走到的后继语句里, 留着就是泄漏。
+            self.dtor_frames.truncate(entry_frames);
+            self.func_temps = entry_temps;
+        }
+        result
+    }
+
+    fn build_body_inner(&mut self, body: &CppBody) -> Result<Vec<HirStmtId>, String> {
         self.push_scope(ScopeKind::Block);
         self.dtor_frames.push(DtorFrame::Block(Vec::new()));
         let mut stmts = Vec::new();
@@ -31037,6 +31083,15 @@ impl Sema {
         let saved_scope = self.current_scope;
         let saved_class = self.current_class;
         let saved_fn_const = self.current_fn_is_const;
+        // 函数级上下文同样要回滚: 失败的 `build_function` / `build_constructor` 会把
+        // `current_fn_sym` / `current_fn_params` / `func_temps` 停在半截状态 (它们的
+        // 恢复语句排在成功路径上), 而 `build_body` 的失败出口已经回卷析构帧栈。
+        // 若这里不回卷, 被拉前的下一个 decl 会在「上一枚失败函数的当前函数」上下文里
+        // 做访问检查 / NRVO 判定 / 临时量登记 —— 符号归属与体内容都会错位。
+        let saved_fn_sym = self.current_fn_sym;
+        let saved_fn_params = self.current_fn_params.clone();
+        let saved_dtor_frames = self.dtor_frames.len();
+        let saved_func_temps = self.func_temps.clone();
         if std::env::var("DCC_LAZY_DEBUG").is_ok() {
             if let CppDecl::Class(c) = &decls[decl_idx] {
                 eprintln!("[lazy-build] idx={} class='{}' processed={}", decl_idx, c.name, processed.contains(&decl_idx));
@@ -31054,6 +31109,10 @@ impl Sema {
             self.current_scope = saved_scope;
             self.current_class = saved_class;
             self.current_fn_is_const = saved_fn_const;
+            self.current_fn_sym = saved_fn_sym;
+            self.current_fn_params = saved_fn_params;
+            self.dtor_frames.truncate(saved_dtor_frames);
+            self.func_temps = saved_func_temps;
         }
         let e = match built {
             Ok(()) => {
@@ -43769,6 +43828,100 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             1,
             "D565: 措辞在代码里只许一份副本"
         );
+    }
+
+    /// 失败的体构建必须回卷作用域析构帧栈。
+    ///
+    /// 帧只在正常收尾时按配对 `pop`; 失败时若留在栈上, 下一次体构建里的 `return`
+    /// 会把**上一个函数**的自动量当成自己仍存活的局部量, 为它们发析构调用。
+    /// `diagnostic-path.o` 里 `pp_prefixing_rule` 的体因此被前置了 10 条
+    /// `print_path_summary_as_text` 的 `Destroy`, weak 内联体从「取址+返回」变成
+    /// 391B 的清理尾巴; 该方法同时是惰性补全在失败后继续拉前别的 decl 的必经之路,
+    /// 因此这里直接对 `build_body` 钉两问: 成功体里 `Q q;` 确实登记了析构 (证明
+    /// 失败件里的同一句会进帧, 断言不是空转), 而失败体返回 Err 后帧栈深度回到
+    /// 入口值、临时量槽名单也回到入口状态。
+    #[test]
+    fn failed_body_build_rolls_back_scope_dtor_frames() {
+        let src = "struct Q { ~Q () {} };\n\
+                   struct Inc;\n\
+                   int ok () { Q q; return 0; }\n\
+                   int bad () { Q q; Inc i; return 0; }\n";
+        fn body_of<'a>(decls: &'a [CppDecl], name: &str) -> &'a CppBody {
+            decls
+                .iter()
+                .find_map(|d| match d {
+                    CppDecl::FreeFn { name: n, body, .. } if n == name => Some(body),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("找不到 {name}"))
+        }
+        let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let mut sema = Sema::new();
+        sema.build_decl(&decls[0]).expect("class Q");
+        let ok_body = sema.build_body(body_of(&decls, "ok")).expect("ok body");
+        let has_destroy = ok_body.iter().any(|id| {
+            matches!(
+                sema.hir.stmts[id.0].kind,
+                HirStmtKind::Expr(e)
+                    if matches!(sema.hir.exprs[e.0].kind, HirExprKind::Destroy { .. })
+            )
+        });
+        assert!(
+            has_destroy,
+            "ok 体末必须有一条 Q 的 Destroy —— 帧登记没发生, 本件就是空转"
+        );
+        let before_frames = sema.dtor_frames.len();
+        let before_temps = sema.func_temps.len();
+        let err = sema
+            .build_body(body_of(&decls, "bad"))
+            .expect_err("按值声明不完整类型必须拒");
+        assert!(err.contains("Inc"), "失败点该指向 Inc, 实得: {err}");
+        assert_eq!(
+            sema.dtor_frames.len(),
+            before_frames,
+            "失败的体构建把析构帧留在栈上: 后续函数的 return 会替它发析构"
+        );
+        assert_eq!(sema.func_temps.len(), before_temps, "临时量槽名单也必须回卷");
+    }
+
+    /// 枚举之间的大小/相等比较必须走内建运算符。
+    ///
+    /// [over.match.oper]/1: 两侧都不是类时, 内建运算符始终是一枚可行候选, 且只付
+    /// 标准转换; 一个需要 user-defined conversion 的自由 `operator==` (形参是某个
+    /// 「有标量→类转换构造」的类) 不能盖过它。缺这条判据时 `e == ONE` 会被编译成
+    /// `N (e), N (ONE), operator==` —— 枚举的相等比较变成两次构造 + 一次类比较,
+    /// 条件语义完全变了 (实测 `diagnostic-spec.cc` 的 `hash_table::find_slot_with_hash`
+    /// 把 `insert_option` 转成 `nowarn_spec_t`; 该体是 weak 内联体, 链接器会把这份
+    /// 错误定义当成符号真身)。
+    #[test]
+    fn enum_comparison_does_not_use_a_class_operator_via_udc() {
+        let src = "class N { public: N (int); };\n\
+                   inline bool operator== (const N &, const N &) { return true; }\n\
+                   enum E { ZERO, ONE };\n\
+                   bool f (E e) { return e == ONE; }\n";
+        let mut p = crate::cpp::parser::CppParser::new(src.as_bytes(), "t.cpp");
+        let decls = p.parse_top_level().expect("parse");
+        let mut sema = Sema::new();
+        sema.build_hir_from_decls(&decls).expect("build");
+        let op = sema
+            .lookup_unqualified("operatoreq")
+            .into_iter()
+            .find(|&s| matches!(sema.get_symbol(s).map(|x| x.kind), Some(CxxSymbolKind::Function)))
+            .expect("源里的 operator== 必须登记成符号 (否则本件空转)");
+        let called = sema.hir.exprs.iter().any(|e| {
+            matches!(
+                &e.kind,
+                HirExprKind::Call { callee: HirCallee::Direct(s), .. } if *s == op
+            )
+        });
+        assert!(!called, "枚举相等比较被编译成类 operator== 调用 (经 UDC)");
+        let builtin = sema
+            .hir
+            .exprs
+            .iter()
+            .any(|e| matches!(&e.kind, HirExprKind::BinaryOp { op: BinaryOp::Eq, .. }));
+        assert!(builtin, "e == ONE 必须落成内建比较");
     }
 }
 

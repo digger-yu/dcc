@@ -1208,13 +1208,12 @@ libcpp 14 TU 与 libbacktrace 12 TU 也改由 dcc 编译（不再是宿主 g++ �
 - `diagnostic_text_output_format::print_path`：定义在 `diagnostic-path.cc`，被
   下面的已知缺陷波及。
 
-**已知缺陷（必须先修，不能当成已闭合）**：`diagnostic-path.cc` 的 sema 懒重放会
-把函数体错配到别的符号。该 `.o` 里 73 个 weak 内联函数的体尺寸与其它 TU 的
-同名副本不一致（`pp_prefixing_rule` 从 54B 变 913B，体实际是另一个函数的清理
-尾巴）。`build_gcc_with_dcc.sh` 把该目标文件排在链接行最后，让链接器取其它 TU
-的正确副本 —— `xgcc --version` 因此可运行，但这是构建顺序缓解，不是修复；
-同一机制会错误编译普通 C++ 输入。下一步应先定位懒重放的「函数体归属」，
-再处理剩余 9 个符号。
+**已知缺陷（2026-11-23 已修，见文末「懒重放的函数体归属」一节）**：`diagnostic-path.cc`
+的 sema 懒重放曾把函数体错配到别的符号。该 `.o` 里 73 个 weak 内联函数的体尺寸
+与其它 TU 的同名副本不一致（`pp_prefixing_rule` 从 54B 变 913B，体实际是另一个
+函数的清理尾巴）。当时 `build_gcc_with_dcc.sh` 把该目标文件排在链接行最后，让
+链接器取其它 TU 的正确副本 —— 这是构建顺序缓解，不是修复；同一机制会错误编译
+普通 C++ 输入。
 
 **验证**：`cargo build --release` 通过；`cargo test --release --no-fail-fast`
 与空基线一致；`JOBS=6 bash scripts/build_gcc_with_dcc.sh` 54/54、13 条
@@ -1269,7 +1268,49 @@ libcpp 14 TU 与 libbacktrace 12 TU 也改由 dcc 编译（不再是宿主 g++ �
   报告末行 `[DONE] 完整 dcc-only gcc 构建达成`。
 - xgcc 7 351 376 B（.text 5 507 489 / .data 676 360 / .bss 20 688）。
 
-**仍未闭合**：`diagnostic-path.cc` 的懒重放会把函数体错配到别的符号（73 个
-weak 内联体的尺寸与其它 TU 不一致）。构建脚本仍把该 .o 排在链接行最后；
-剪枝现在会扫全部同名声明，不会再因此漏掉活引用，但「函数体归属」本身没修，
-普通 C++ 输入仍可能被错编。
+**已闭合（2026-11-23）**：`diagnostic-path.cc` 的懒重放函数体归属已修 ——
+失败体构建留下的析构帧不再被后续函数体收走；`build_gcc_with_dcc.sh` 也移除了
+`diagnostic-path.o` 的链接行尾部排序。同一轮还修掉 `insert == INSERT` 被
+user-defined conversion 抢进类 `operator==` 的误编译。细节与回归件见文末
+「2026-11-23：懒重放的函数体归属与枚举运算符 UDC 收口」。
+
+---
+
+## 2026-11-23：懒重放的函数体归属与枚举运算符 UDC 收口
+
+上一轮列的「仍未闭合」有两层，症状都是 weak 内联体被错编成别的函数的内容：
+
+1. **失败的体构建把析构帧留给下一次构建**（`diagnostic-path.cc` 71 个 weak
+   内联体的尺寸与其它 TU 不一致；`pp_prefixing_rule` 实测 391B 而非 36B，
+   前面挂着 10 条 `Destroy`）。`build_body` 的 `DtorFrame::Block` 只在正常
+   收尾 `pop`；惰性补全在一次体构建失败后继续拉前/重放别的 decl，残留帧被
+   后续函数里的 `return` 经 `pending_scope_exit_locals` 收走，于是那个函数的
+   体被前置了上一个函数（`print_path_summary_as_text`）的
+   `vector<thread_event_printer>` / `ascii_theme` / `unique_ptr` 析构。修法：
+   - `Sema::build_body` 拆成失败回卷外壳 + `build_body_inner`：Err 出口按入口
+     深度 `truncate` `dtor_frames`，并恢复 `func_temps`；
+   - `build_decl_lazy` 的 Err 路径同时回滚 `current_fn_sym` /
+     `current_fn_params` / `dtor_frames` / `func_temps`（此前只回滚 scope /
+     class / const 位）。
+   回归件 `failed_body_build_rolls_back_scope_dtor_frames`：成功体里 `Q q;`
+   必须落一条 `Destroy`（防空转），失败体返回 Err 后帧栈深度与临时量槽名单
+   都回到入口值。
+2. **`insert == INSERT` 被编成类 `operator==`**（`diagnostic-spec.cc` 的
+   `hash_table<…nowarn_spec_t…>::find_slot_with_hash` 2709B → 3349B）：
+   `try_binary_operator_overload` 只要任一操作数是类/枚举就采纳可行的用户
+   候选；`nowarn_spec_t` 有 `nowarn_spec_t(opt_code)` 转换构造与自由
+   `operator==`，两个枚举操作数各付一次 user-defined conversion（rank 3）
+   也能“可行”，盖过了内建比较，枚举的 `==` 因此变成两次构造 + 一次类比较。
+   修法：两侧都不是类时拒绝 rank 3 候选（[over.match.oper]/1：内建运算符
+   始终可行且只付标准转换）。回归件
+   `enum_comparison_does_not_use_a_class_operator_via_udc`。
+   `hash_table::find_slot_with_hash` 的公共实例现在与 `diagnostic-path.o`
+   的同名副本同尺寸（`mem_location` 0xa95、`p_c_void` 0xad9）。
+
+**验证（2026-11-23）**：`cargo build --release`；`cargo test --release
+--no-fail-fast`（EXIT=0，0 失败）；`JOBS=6 bash scripts/build_gcc_with_dcc.sh`
+（链接行不再给 `diagnostic-path.o` 排序）55/55、未解析 0、`xgcc --version`
+rc=0、`[DONE] 完整 dcc-only gcc 构建达成`。59 个 .o（55 个 driver TU +
+libcpp/libbacktrace）的 weak 符号尺寸审计：只有 8 个名字各差 2 字节，差异
+都是非变参调用前多一条无害的 `mov $0,%al`，指令流其余部分逐条相同 ——
+不再是「体属于别的函数」。

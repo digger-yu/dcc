@@ -503,25 +503,13 @@ link_xgcc() {
     local out=$1; shift
     local -a rt=()
     [[ -n "$RT_OBJ" ]] && rt+=("$RT_OBJ")
-    # 已知缺陷（台账「未解析符号」一节）: diagnostic-path.cc 的 sema 懒重放会把
-    # 部分头文件 inline 函数的体错配成别的函数的清理尾巴（该 .o 里 73 个 weak
-    # 符号的尺寸与其它 TU 的同名副本不一致，`pp_prefixing_rule` 由 54B 变成 913B），
-    # 链接器取到坏副本时 xgcc 启动即段错误。这里把该 TU 的目标文件排到最后，
-    # 使这些 weak 定义优先取其它 TU 的正确副本；根因（懒重放的函数体归属）待修。
-    local -a objs=()
-    local -a tail=()
-    local o
-    for o in "$@"; do
-        if [[ "$(basename "$o")" == "diagnostic-path.o" ]]; then
-            tail+=("$o")
-        else
-            objs+=("$o")
-        fi
-    done
+    # 链接行按 TU 清单原序, 不再为 `diagnostic-path.o` 做尾部排序: 惰性补全的
+    # 失败回卷 (sema `build_body` 的 Err 出口退掉析构帧/临时量槽) 已修掉「体被
+    # 前置别的函数清理尾巴」的根因, weak 内联体不再需要靠链接顺序挑副本。
     # -lm: `json-parsing.cc` 的 `__issignalingf` 由 libm 提供。libstdc++.so 的
     # DT_NEEDED 里虽有 libm, 但 ld 对「只经 DSO 依赖可见」的符号仍报
     # `DSO missing from command line`(实测正是唯一一条硬错误), 必须显式点名。
-    link_dcc_objects "$out" "${objs[@]}" "${rt[@]}" "${tail[@]}" \
+    link_dcc_objects "$out" "$@" "${rt[@]}" \
         "${LD_LIBS[@]}" -lstdc++ -lgmp -lm
 }
 
