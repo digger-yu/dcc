@@ -3765,6 +3765,8 @@ fn test_parse_class_template_records_member_access() {
     assert_eq!(class_decl.members.len(), 2, "size_ + size()");
     // 首成员继承 class 默认私有; 显式 `public:` 记录在 member_access 里,
     // 由 sema 的 member_decl_access 反查, 不得整体丢失.
+    // 函数成员的键带形参表 (`size()`): 同名重载可以各有访问级, 只按名字记会
+    // 让后一条覆盖前一条 (见 parser::member_access_key).
     let access_of = |name: &str| {
         class_decl
             .member_access
@@ -3773,7 +3775,7 @@ fn test_parse_class_template_records_member_access() {
             .map(|(_, a)| *a)
     };
     assert_eq!(
-        access_of("size"),
+        access_of("size()"),
         Some(Access::Public),
         "`public:` member must be recorded, got {:?}",
         class_decl.member_access
