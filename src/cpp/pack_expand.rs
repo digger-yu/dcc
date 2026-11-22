@@ -658,6 +658,8 @@ mod pack_expand_tests {
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }
     }
 

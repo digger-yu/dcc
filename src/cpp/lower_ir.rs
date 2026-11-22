@@ -6411,7 +6411,28 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     HirExprKind::UnaryOp {
                         op: UnaryOp::Deref,
                         operand,
-                    } => *operand,
+                    } => {
+                        // 只有「所指本身就是函数或其指针」时才能把 `*` 当函数指示符
+                        // 转换剥掉。形如 `f`（`F&` 即引用到函数指针）的 `f(args)`
+                        // 经引用解到的是**指针槽的地址**：剥掉 Deref 会把槽地址当
+                        // 代码地址调用。引用到函数指针那一形必须保留 Deref，让
+                        // `lower_value` 真正 Load 出槽里的指针。
+                        let operand_ty = self.get_expr(*operand).ok().map(|e| e.ty);
+                        let strip = match operand_ty.as_ref() {
+                            Some(CxxType::Function { .. }) => true,
+                            Some(CxxType::Pointer { to, .. })
+                            | Some(CxxType::LValueRef { to, .. })
+                            | Some(CxxType::RValueRef { to, .. }) => {
+                                matches!(to.as_ref(), CxxType::Function { .. })
+                            },
+                            _ => false,
+                        };
+                        if strip {
+                            *operand
+                        } else {
+                            *callee_expr
+                        }
+                    },
                     _ => *callee_expr,
                 };
                 // 形参表从指针所指的函数类型取, 与 `Direct` 同一 ABI 适配路径
@@ -6430,6 +6451,15 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     | CxxType::LValueRef { to: inner, .. }
                     | CxxType::RValueRef { to: inner, .. } => match inner.as_ref() {
                         CxxType::Function { params, .. } => params.clone(),
+                        // 引用/指针到**函数指针** (`F&` / `F*`): 形参表在再下一层。
+                        CxxType::Pointer { to: inner2, .. } => match inner2.as_ref() {
+                            CxxType::Function { params, .. } => params.clone(),
+                            other => {
+                                return Err(LowerIrError::Unsupported(format!(
+                                    "indirect call target is not a function pointer: {other:?}"
+                                )))
+                            },
+                        },
                         other => {
                             return Err(LowerIrError::Unsupported(format!(
                                 "indirect call target is not a function pointer: {other:?}"
@@ -15293,6 +15323,8 @@ mod tests {
             is_scoped: false,
             is_pure_virtual: false,
             has_c_linkage: false,
+            alias_target: None,
+            alias_is_weak: false,
         });
         symbols.push(CxxSymbol {
             linkage: crate::cpp::sema::CxxLinkage::External,
@@ -15321,6 +15353,8 @@ mod tests {
             is_scoped: false,
             is_pure_virtual: false,
             has_c_linkage: false,
+            alias_target: None,
+            alias_is_weak: false,
         });
 
         let mut lowerer = IrLowerer::new(&hir, &symbols);
@@ -15616,6 +15650,8 @@ mod tests {
             is_scoped: false,
             is_pure_virtual: false,
             has_c_linkage: false,
+            alias_target: None,
+            alias_is_weak: false,
         };
         let fn_symbol = CxxSymbol {
             linkage: crate::cpp::sema::CxxLinkage::External,
@@ -15644,6 +15680,8 @@ mod tests {
             is_scoped: false,
             is_pure_virtual: false,
             has_c_linkage: false,
+            alias_target: None,
+            alias_is_weak: false,
         };
 
         // Use take_symbols() from sema

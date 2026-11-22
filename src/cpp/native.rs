@@ -489,6 +489,8 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             is_inline: _,
             is_const,
             is_volatile,
+            alias_name,
+            is_weak,
         } => CppDecl::FreeFn {
             ret: ret.clone(),
             name: new_name,
@@ -509,6 +511,8 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             // D426: 类体内成员模板的尾缀 cv 跟着实例走 (成员调用点 `const` 的判据)。
             is_const: *is_const,
             is_volatile: *is_volatile,
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         // D251: 静态成员函数模板的单态化产物是**一个函数实体** ([basic.def.outside]/1 +
         // [temp.inst]/1); 静态成员本来没有 `this` ([class.static.data]/1), 所以按顶层
@@ -537,6 +541,8 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             // D426: 形虽按自由函数发出, cv 是实体的属性, 物化回成员形状时要用。
             is_const: *is_const,
             is_volatile: *is_volatile,
+            alias_name: None,
+            is_weak: false,
         },
         // D374: **非成员运算符模板**的特化是一个普通函数实体 ([temp.inst]/1);
         // 它没有 `this`, 与 `MemberFn` 那一支同法按顶层 `FreeFn` 发出 —— sema 的
@@ -564,6 +570,8 @@ fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleTyp
             // 形参/返回形状承载, 不走 FreeFn 这两位)。
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         },
         other => other.clone(),
     }
@@ -11432,6 +11440,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_volatile,
             is_const,
             is_extern,
+            alias_name,
+            is_weak,
         } => CppDecl::GlobalVar {
             ty: replace_template_type(ty, reg),
             name: name.clone(),
@@ -11442,6 +11452,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             is_volatile: *is_volatile,
             is_const: *is_const,
             is_extern: *is_extern,
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         CppDecl::FreeFn {
             ret,
@@ -11455,6 +11467,8 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             param_defaults,
             is_const,
             is_volatile,
+            alias_name,
+            is_weak,
         } => CppDecl::FreeFn {
             ret: replace_template_type(ret, reg),
             name: name.clone(),
@@ -11484,6 +11498,9 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             // D426: cv 尾缀同样是声明事实, 类型改写原样带过。
             is_const: *is_const,
             is_volatile: *is_volatile,
+            // GNU alias 是声明事实, 类型改写原样带过。
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         CppDecl::Class(c) => {
             // D437 [class.base.init]/2 + [class.name]/2: mem-initializer-id 写成**裸模板名**
@@ -12108,6 +12125,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_volatile,
             is_const,
             is_extern,
+            alias_name,
+            is_weak,
         } => CppDecl::GlobalVar {
             ty: b(ty),
             name: name.clone(),
@@ -12116,6 +12135,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             is_volatile: *is_volatile,
             is_const: *is_const,
             is_extern: *is_extern,
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         CppDecl::FreeFn {
             ret,
@@ -12129,6 +12150,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             param_defaults,
             is_const,
             is_volatile,
+            alias_name,
+            is_weak,
         } => CppDecl::FreeFn {
             ret: b(ret),
             name: name.clone(),
@@ -12144,6 +12167,8 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             // D426: cv 尾缀同样是声明事实, 类型改写原样带过。
             is_const: *is_const,
             is_volatile: *is_volatile,
+            alias_name: alias_name.clone(),
+            is_weak: *is_weak,
         },
         CppDecl::MemberFn {
             class,
@@ -12507,6 +12532,8 @@ fn replace_template_types_in_stmt(s: &CppStmt, reg: &TemplateRegistry) -> CppStm
                             .map(|e| replace_template_types_in_expr(e, reg)),
                         bit_width: d.bit_width.clone(),
                         top_cv: d.top_cv,
+                        alias_name: d.alias_name.clone(),
+                        is_weak: d.is_weak,
                     })
                     .collect(),
             }
@@ -14476,8 +14503,37 @@ fn build_program(
         })
         .map(|s| symbol_link_name(symbols, s))
         .collect();
+    // 链接名 -> 已发条目在 `prog.decls` 里的下标（见下面惰性重放去重）。
+    let mut fn_slots: HashMap<String, usize> = HashMap::new();
     for func in &output.functions {
         let decl = build_func_decl(func, &member_fns, &fn_linkage)?;
+        // 同一链接名只发一条定义。sema 的惰性重放会为同一个实体重建多次
+        // （diagnostic-path.cc 实测 `path_print_policy_get_source_policy_K`
+        // 在 `.o` 里留下 38 条同名符号），重复条目会让 codegen 的
+        // 「名字 -> 标号/尺寸」索引与链接器的 `-z muldefs` 选中**不同的副本**：
+        // 实测 xgcc 启动时 `pp_prefixing_rule` 的符号指向了另一枚函数体，
+        // 于是把 `mempool_obstack_chunk_free` 当 vector 数据指针 free 掉。
+        // 保留**最后一次**有体的重建（它是最近一轮完整构建），无体声明不覆盖定义。
+        let name = match &decl {
+            ast::Decl::Func(f) => Some(f.name.name.clone()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            if let Some(&idx) = fn_slots.get(&name) {
+                let new_has_body = matches!(&decl, ast::Decl::Func(f) if f.body.is_some());
+                let old_has_body =
+                    matches!(&prog.decls[idx], ast::Decl::Func(f) if f.body.is_some());
+                // **保留第一次**有体的构建：后续懒重放可能是半截（实测
+                // diagnostic-path.o 里 73 个 weak 内联函数的体被重放成别的函数的
+                // 清理尾巴，`pp_prefixing_rule` 从 54B 变成 913B）。第一次构建是
+                // 正常声明序下的完整体；重放只用于补「第一次没建成」的实体。
+                if !old_has_body && new_has_body {
+                    prog.decls[idx] = decl;
+                }
+                continue;
+            }
+            fn_slots.insert(name, prog.decls.len());
+        }
         prog.decls.push(decl);
     }
 
@@ -14910,6 +14966,98 @@ fn build_program(
         prog.decls.push(build_extern_func_decl(sym, symbols));
     }
     let _ = hir; // 当前未直接读 (已通过 lower_ir 用过), 保留参数便于扩展
+
+    // GNU `__attribute__((alias("target")))`: 发射真正的别名声明。
+    //
+    // parser 过去把 alias 当属性噪声丢弃, 目标文件里既没有别名符号也没有定义,
+    // 链接期成为 undefined reference (gcc/ggc-none.cc 的 4 枚)。这里按符号表
+    // 逐条补一条 `body: None` + `alias_name` 的声明, 其余交给 codegen 的 alias
+    // 通道 (rel_symbols.rs): 它把别名符号的 section/value/size 抄成目标的。
+    //
+    // 链接名必须用 `symbol_link_name` (真源) —— 裸名会丢掉重载后缀, 而 ggc.h
+    // 还有一个 1 参 `inline ggc_internal_alloc(size_t)` 与别名同源名。
+    // 同一链接名只许有一条声明 (链接行没有 `-z muldefs`), 故先摘掉此前为
+    // 该符号发出的普通 extern 原型 / 静态对象声明, 再追加别名那一条。
+    {
+        let mut emitted_aliases: HashSet<String> = HashSet::new();
+        for sym in symbols {
+            let Some(target) = sym.alias_target.as_deref() else {
+                continue;
+            };
+            let is_fn = matches!(
+                sym.kind,
+                CxxSymbolKind::Function
+                    | CxxSymbolKind::Method
+                    | CxxSymbolKind::Constructor
+                    | CxxSymbolKind::Destructor
+            );
+            let is_var = matches!(sym.kind, CxxSymbolKind::Variable);
+            if !is_fn && !is_var {
+                continue;
+            }
+            let link = symbol_link_name(symbols, sym);
+            if !emitted_aliases.insert(link.clone()) {
+                continue;
+            }
+            let mut kept_definition = false;
+            prog.decls.retain(|d| match d {
+                ast::Decl::Func(f) if f.name.name == link => {
+                    if f.body.is_some() {
+                        kept_definition = true;
+                        true
+                    } else {
+                        false
+                    }
+                },
+                ast::Decl::Var(v) if v.name.name == link => false,
+                _ => true,
+            });
+            // 真有函数体 (= 不是别名声明) 时不动它, 避免把定义换成无体别名。
+            if kept_definition {
+                continue;
+            }
+            if is_fn {
+                if let ast::Decl::Func(mut f) = build_extern_func_decl(&link, symbols) {
+                    f.alias_name = Some(target.to_string());
+                    f.is_weak = sym.alias_is_weak;
+                    f.is_extern = true;
+                    f.is_static = false;
+                    prog.decls.push(ast::Decl::Func(f));
+                }
+            } else {
+                let ty = cxx_ty_to_ast_ty(&sym.ty, abi_map, symbols).unwrap_or(ast::Type::Int);
+                prog.decls.push(ast::Decl::Var(ast::VarDecl {
+                    ty,
+                    name: ast::Ident {
+                        name: link,
+                        span: dummy_span(),
+                    },
+                    init: None,
+                    span: dummy_span(),
+                    is_extern: true,
+                    is_static: false,
+                    section: None,
+                    alignment: None,
+                    is_weak: sym.alias_is_weak,
+                    visibility: None,
+                    is_unused: false,
+                    register_name: None,
+                    home: None,
+                    cleanup_fn: None,
+                    is_thread_local: false,
+                    no_sanitize: Vec::new(),
+                    alias_name: Some(target.to_string()),
+                    copy_fn: None,
+                    is_retain: false,
+                    is_used_attr: false,
+                    quals: ast::QualifierFlags::NONE,
+                    addr_space: ast::AddrSpace::None,
+                    tls_model: None,
+                    asm_label: None,
+                }));
+            }
+        }
+    }
 
     // zero-cost EH 的 `DW.ref.<sym>` 间接槽。
     //

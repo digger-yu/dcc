@@ -2576,6 +2576,16 @@ fn emit_native_program(
         cfg.strict_overflow,
         cfg.pic,
     );
+    // C++ native 专有：vague（weak）定义在 C 里被 `drop_unused_static_inline_defs`
+    // 一律放行，C++ 的 inline/模板副本因此全量发射。此 pass 只在这条路径调用，
+    // 不动 `optimize()` 的 C 语义；`-O0` 也生效（codegen 直接读 AST）。
+    //
+    // 模块导出 TU 例外：`export module` 的导出实体（`answer`、`Widget::get` 等）
+    // 在本 TU 里无人引用，但 import TU 会按链接名调用它们 —— 按可达性裁剪会把
+    // 导出面整段删掉。模块单元不是「单 TU 内自给自足」的翻译单元，故不裁剪。
+    if cfg.emit_module_file.is_none() {
+        crate::opt::drop_unused_cxx_vague_defs(&mut module);
+    }
     if cfg.opt > 0 {
         ir::resync(&mut module).map_err(|d| {
             let mut d = d;

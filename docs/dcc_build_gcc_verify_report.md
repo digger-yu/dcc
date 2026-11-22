@@ -680,7 +680,8 @@ and each is under 30 lines.
   any input: it tries to execute `cc1`, fails, and enters `fatal_error`, which
   currently crashes inside the diagnostics subsystem (next bullet). Stage D
   therefore proves the **driver**, not dcc's C code generation — the C front end
-  is the host one. 6 779 names remain unresolved at link time for the same reason.
+  is the host one. See §7.1: the link-time unresolved-symbol debt is now down to
+  **9 unique names**, and how each one arises is recorded there.
 * **`diagnostic_context` has three different layouts across the 54 TUs.** The
   offset of `m_output_sinks` in the weak constructor is `0x138` in most TUs,
   `0x178` in `diagnostic-macro-unwinding.o` and `gcc-urlifier.o`, and `0x238` in
@@ -711,6 +712,45 @@ and each is under 30 lines.
   numbers in §3.2 are for that configuration; `-O2` builds are not measured.
 * **Only x86-64 host builds are exercised.** Cross-compilation and 32-bit hosts
   are out of scope for this report.
+
+## 7.1 Unresolved symbols: 6 779 → 9 (2026-11-22)
+
+`ld --warn-unresolved-symbols` used to report **6 779** lines (213 unique names).
+After this round the same link reports **13 lines / 9 unique names**, and all
+54 driver TUs compile. The big drops came from fixing the causes rather than
+adding definitions:
+
+| Cause | Fix |
+|---|---|
+| C++ `inline`/template definitions were emitted for **every** inline body in every TU (2 988 defs in `diagnostic-spec.o`, host `g++` 14), pulling libbackend symbols (`build1`, `mode_for_size`, `ggc_*`, …) into the link | new `opt::drop_unused_cxx_vague_defs` (reachability fixpoint from hard roots) + internal `static` bodies with no reference; runs only on the C++ native path |
+| Namespace-scope out-of-class `inline` definitions were emitted strong; out-of-class member `inline` with an **elaborated return type** (`inline enum E C::f()`) lost the inline bit | parser/sema linkage joins (`CxxLinkage::from_decl` + `pending_decl_spec`) |
+| `__attribute__((alias("…")))` was dropped by the C++ parser (`ggc-none.cc`'s four aliases) | alias/weak carried through `CppDecl` → `CxxSymbol` → forced `body:None` alias decl (codegen already supported it) |
+| Deferred template member bodies were re-deferred during drain and overwritten by `= pool` (366 lazy builds, 0 definitions in `diagnostic-path.o`) | drain restores the defer flag, `draining_deferred_bodies` guard, requeue-to-fixpoint, `build_decl_lazy` save/restore |
+| libcpp/libbacktrace were host-built archives; dcc's flat C++ link names do not match Itanium names | both libraries are now compiled by dcc (`build_libcpp` / `build_libbacktrace`); `lex.cc` uses upstream's portable `search_line_acc_char` branch via `GCC_VERSION=4000`, `line-map.cc` gets the two rival declarations it does not include |
+| C++ front end gaps hit while compiling libcpp: `mutable` aggregate sub-field write, const/non-const member overload fallback, function-local typedef name not registered, reference-to-array declarators | sema/parser fixes, each with a regression test |
+| C gaps hit while compiling libbacktrace: base-type `const` lost on the 2nd+ declarator, `NULL (void*)` to function pointer rejected | parser fixes |
+| Duplicate function definitions from lazy replay (38 copies of one symbol in `diagnostic-path.o`) | native emits one entry per link name |
+
+The 9 remaining names and the exact reason each is still open:
+
+| Symbol | Why it is still unresolved |
+|---|---|
+| `attribute_urlifier_get_url_for_quoted_text_PKcmK` | defined in `gcc/gcc-attribute-urlifier.cc` (in `OBJS-libcommon`, missing from the TU list); that TU currently fails on `unknown class type: simplifiable_subreg` during a header template instantiation |
+| `host_detect_local_cpu` | `EXTRA_GCC_OBJS = driver-i386.o`; `driver-i386.cc` currently fails on an out-of-class conversion-operator template definition (`poly_int<N,C>::operator C () const`) |
+| `diagnostic_context_add_sink_…` / `_set_output_format_…` | `opts-diagnostic.o` deduces `auto sink` from `output_factory::make_sink` with a namespace-prefixed type name (`gcc_diagnostics_output_spec_…`); `diagnostic.o` defines the same member under the plain `unique_ptr` name |
+| `__dcc_template_std_pair_p_mem_location_p_vec_usage_ctor_complete` | template ctor instance used by `vec.o` but its definition is not emitted there (deferred-body requirement check) |
+| `__dcc_template_widest_int_storage_n131072_ctor_base_RKl`, `__dcc_tplfn_wi_neg_86_long` | same template-instantiation gap (`opts.o`, `spellcheck.o`) |
+| `std_random_access_iterator_tag_ctor_complete`, `text_art_styled_string_ctor_complete_RKCtext_art_styled_string` | implicit copy/default ctor used in another TU but only the defining TU could emit it |
+| `diagnostic_text_output_format_print_path_RKCdiagnostic_path` | defined in `diagnostic-path.cc`; see the known defect below |
+
+**Known defect (must be fixed before trusting the driver):** `diagnostic-path.cc`'s
+lazy replay can attribute a function body to the wrong symbol. 73 weak inline
+functions in `diagnostic-path.o` have bodies of the wrong size (e.g.
+`pp_prefixing_rule` 913 B instead of 54 B — the body is another function's
+cleanup tail). `build_gcc_with_dcc.sh` puts that object last on the link line so
+the linker keeps the correct copy from the other TUs; this makes
+`xgcc --version` work but is a build-order mitigation, not a fix. The same
+mechanism can miscompile ordinary C++ input.
 
 ## 8. Negative results (tried and not adopted)
 
@@ -755,3 +795,8 @@ Recorded so the same global changes are not reintroduced blindly:
 * Tightening member identity keys must remain limited to the body-bearing
   ordinary member-function pair; declaration/definition halves and member-template
   constructors need the loose identity (D413).
+* Do not trust a weak definition just because it is emitted: `diagnostic-path.o`
+  currently carries 73 weak inline bodies that belong to other functions
+  (§7.1). Until the lazy-replay attribution bug is fixed, keep that object last
+  on the link line and do not treat `xgcc --version` as proof that the driver's
+  weak copies are correct.

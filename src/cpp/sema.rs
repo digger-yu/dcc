@@ -1310,6 +1310,15 @@ pub struct CxxSymbol {
     /// (D181)。glibc 的 `__asm("strchr")` 是「C 链接 + 显式链接名」两件事叠加,
     /// 显式那件更具体。
     pub has_c_linkage: bool,
+    /// GNU `__attribute__((alias("target")))`: 本符号是目标符号的别名。
+    ///
+    /// 存属性里写的**汇编名原文** (gcc 语义: alias 的实参就是目标符号名,
+    /// 不再二次 mangle)。native 发射端据此补一条 `ast::FuncDecl` /
+    /// `ast::VarDecl` (无体 + `alias_name`), 由 codegen 的 alias 通道落成
+    /// 与目标同 `st_value` 的符号。
+    pub alias_target: Option<String>,
+    /// 同一声明上的 `__attribute__((weak))`: 别名符号按 STB_WEAK 发射。
+    pub alias_is_weak: bool,
 }
 
 // === 作用域 ===
@@ -3132,6 +3141,8 @@ impl Sema {
             is_scoped: false,
             is_pure_virtual: false,
             has_c_linkage: false,
+            alias_target: None,
+            alias_is_weak: false,
         };
         self.symbols.push(sym);
         self.scopes[scope.0].add_symbol(name, id);
@@ -11135,6 +11146,13 @@ impl Sema {
             if self.is_mutable_field(field) {
                 return None; // `cw.mm = 5`（mutable 字段）g++ 收，放行
             }
+            // `D382` ② [dcl.type.cv]/4: `mutable` 限定的是**成员子对象**本身，穿透进去的
+            // 子字段同样不被 const 对象约束 —— `struct R { mutable EL m; ... } const 成员
+            // 函数里 `m.column = c` 合法（`m` 是 mutable）。最内层字段已由上一支判过，
+            // 这里问访问链上**外层** mutable 能否解除这一格的 readonly。
+            if self.outer_mutable_allows_write(lhs) {
+                return None;
+            }
             // D561 边界：闭包合成类（`__dcc_lambda_*`）的字段写由 D561 的闭包 const
             // 模型负责——引用捕获成员实际改写外部变量、值捕获成员在 mutable lambda 里
             // 可改；旧实现整支交回 member 写同样放行。这里不按普通类拦截，否则会把
@@ -11182,6 +11200,67 @@ impl Sema {
     /// D382 ①：字段符号是否 declared `mutable`（符号层承载，与 g++ 同侧）。
     fn is_mutable_field(&self, sym: SymbolId) -> bool {
         self.get_symbol(sym).map(|s| s.is_mutable).unwrap_or(false)
+    }
+
+    /// `D382` ② [dcl.type.cv]/4：`mutable` 加在成员上时，**该成员子对象**在 const 对象 /
+    /// const 成员函数体内仍可写，从它继续访问下去的子字段也一样（`m.column`，`m` 是
+    /// mutable）。这里沿 `FieldAccess` 基链**由内向外**走，问外层 mutable 能否解除这一格
+    /// 的 readonly；最内层那一枚由 [`Self::is_mutable_field`] 直接判，不在这里重复。
+    ///
+    /// 次序是这条规则的全部内容，不能简化成「链上有没有 mutable」：
+    ///  * 先遇到 `mutable` 成员 ⇒ 外层（含 const 根对象 / `this`）的 const 被解除；
+    ///  * 先遇到声明为 `const` 的成员 ⇒ 它把子对象重新钉成只读，更外层的 mutable 救不了
+    ///    （`struct A { mutable B b; }; struct B { const int x; };` 里 `a.b.x = 1` 仍拒）；
+    ///  * 最内层字段自己声明为 `const` 时，外层 mutable 同样无效。
+    ///
+    /// `BaseCast` / `VBaseAdjust` 只是同一对象内的基类子对象调整，可以穿过；`Deref`
+    /// **不穿** —— 一旦越过解引用，`mutable` 管的是指针对象自己，管不到所指对象
+    /// （`const X *q; ...->z = 1` 的只读在所指上）。
+    fn outer_mutable_allows_write(&self, mut id: HirExprId) -> bool {
+        // 与 [`Self::final_member_write`] 同一段剥壳，落到最内层字段访问。
+        loop {
+            let Some(e) = self.hir.exprs.get(id.0) else {
+                return false;
+            };
+            match &e.kind {
+                HirExprKind::AddressOf(i)
+                | HirExprKind::UnaryOp { op: UnaryOp::PreInc, operand: i }
+                | HirExprKind::UnaryOp { op: UnaryOp::PreDec, operand: i } => id = *i,
+                _ => break,
+            }
+        }
+        let Some(HirExprKind::FieldAccess { object, field }) = self
+            .hir
+            .exprs
+            .get(id.0)
+            .map(|e| &e.kind)
+        else {
+            return false;
+        };
+        if self.get_symbol(*field).map(|s| s.is_const).unwrap_or(false) {
+            return false;
+        }
+        let mut id = *object;
+        loop {
+            let Some(e) = self.hir.exprs.get(id.0) else {
+                return false;
+            };
+            match &e.kind {
+                HirExprKind::FieldAccess { object, field } => {
+                    if self.is_mutable_field(*field) {
+                        return true;
+                    }
+                    if self.get_symbol(*field).map(|s| s.is_const).unwrap_or(false) {
+                        return false;
+                    }
+                    id = *object;
+                },
+                HirExprKind::BaseCast { object, .. } | HirExprKind::VBaseAdjust { object, .. } => {
+                    id = *object;
+                },
+                _ => return false,
+            }
+        }
     }
 
     /// D382/D561 边界：字段符号是否属于一枚**闭包合成类**（`__dcc_lambda_*`）。
@@ -20541,11 +20620,37 @@ impl Sema {
             }
         }
         // 2. 参数个数相同 (存在隐式转换)
+        //
+        // 隐式对象参数的 cv 是**可行性**的一部分 ([over.match.funcs]/5，与 `D539`/`D573`
+        // 同一口径)，而上面两圈档位表不含 `Inexact`/`User` —— `get_range (0)` 这种
+        // 「`int` 字面量交 `unsigned` 形参」正好落在这一圈。修前这里直接按声明序取第一枚，
+        // 于是 `const LR *get_range (unsigned) const;` 声明在前时，非 const 成员函数体内
+        // 的 `LR *r = get_range (0);` 选到 const 版，报一句看不出 const 丢了没丢的
+        // `invalid conversion from 'LR *' to 'LR *'`（g++ 选非 const 版）。这里按对象
+        // 的 constness 分两档：非 const 对象先非 const 后 const，const 对象只认 const。
+        let arity_matches = |s: SymbolId| -> Option<bool> {
+            match self.get_symbol(s).map(|x| &x.ty) {
+                Some(CxxType::Function { params, is_const, .. }) if params.len() == arg_tys.len() => {
+                    Some(*is_const)
+                },
+                _ => None,
+            }
+        };
+        if !object_is_const {
+            if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(false)) {
+                return Ok(s);
+            }
+            if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(true)) {
+                return Ok(s);
+            }
+        } else if let Some(s) = syms.iter().copied().find(|&s| arity_matches(s) == Some(true)) {
+            return Ok(s);
+        }
+        // 兜底：候选的 constness 与对象都对不上（例如 const 对象上只有非 const 成员），
+        // 保留旧行为按声明序交回，让后面的 `this` 绑定那一问给出 `discards qualifiers`。
         for &s in &syms {
-            if let Some(CxxType::Function { params, .. }) = self.get_symbol(s).map(|x| &x.ty) {
-                if params.len() == arg_tys.len() {
-                    return Ok(s);
-                }
+            if arity_matches(s).is_some() {
+                return Ok(s);
             }
         }
         Ok(callee)
@@ -22254,7 +22359,14 @@ impl Sema {
             // 的自由函数在 native 路径上完全进不去。
             None => {
                 if let Some(ns_scope) = self.find_namespace_scope(class) {
-                    return self.build_out_of_line_ns_free_fn(ns_scope, name, ret, params, body);
+                    return self.build_out_of_line_ns_free_fn(
+                        ns_scope,
+                        name,
+                        ret,
+                        params,
+                        body,
+                        quals.is_inline,
+                    );
                 }
                 return Err(format!("out-of-line member '{}': unknown class '{}'", name, class));
             },
@@ -22384,6 +22496,7 @@ impl Sema {
         ret: &crate::cpp::mangle::MangleType,
         params: &[(String, crate::cpp::mangle::MangleType)],
         body: &CppBody,
+        is_inline: bool,
     ) -> Result<(), String> {
         // D176-C: 与顶层 FreeFn 臂同法 (纯推导形从函数体反推)。
         let deduce = Self::deduced_ret_mode(ret);
@@ -22398,11 +22511,14 @@ impl Sema {
         let existing = self.find_scope_fn_symbol(ns_scope, name, &param_views);
         let outer = self.current_scope;
         self.current_scope = ns_scope;
-        // D-LINKAGE: 定义在 `ns::` 里的自由函数, 链接性按**该命名空间**判:
-        // 匿名命名空间 => 内部链接 ([basic.link]/5)。类外定义按 [class.mem]/1
-        // 不得重复写 `static`/`inline`, 所以这里不再读本条声明的位旗 —— 命名空间
-        // 里那条声明已经把它 join 进同一个符号了。
-        let linkage = self.unnamed_namespace_linkage();
+        // D-LINKAGE: 命名空间自由函数的类外定义 (`inline int ns::f (...) {}`) 与
+        // 其它自由函数同一规则 ([dcl.fct.spec]/4): 显式 `inline` => 模糊链接,
+        // 再与命名空间自身的链接性 join (匿名命名空间 => 内部链接, [basic.link]/5)。
+        // 旧实现把「类外定义不得重复写 static/inline」这条**类成员**规则
+        // ([class.mem]/1) 套到了命名空间自由函数上, 于是 `inline int ns::p(...)`
+        // 被登记成 External, 发射端发强 `T ns_p` —— g++ 不发未使用的副本,
+        // dcc 的副本还把它体内的外部引用拖进链接。
+        let linkage = CxxLinkage::from_decl(false, is_inline).join(self.unnamed_namespace_linkage());
         let props = FnSym::free_fn(Access::Public);
         let props = match existing {
             Some(sym) => props.on_existing(sym),
@@ -26600,6 +26716,8 @@ impl Sema {
                 is_static,
                 is_inline,
                 param_defaults,
+                alias_name,
+                is_weak,
                 ..
             } => {
                 // 计算返回类型: D171 [dcl.fct]/[dcl.spec.auto] trailing 返回类型
@@ -26646,6 +26764,12 @@ impl Sema {
                 // `__gmpz_init` 与 `gcc/system.h` 的友元 `__gmpz_init(auto_mpz&)`)。
                 self.mark_c_linkage_if_in_c_context(fn_sym);
                 self.record_fn_param_defaults(fn_sym, param_defaults);
+                // GNU alias: 把目标汇编名登记到**符号**上。符号照普通外部链接
+                // 登记 (无函数体不等于没声明), native 发射端按它补别名 decl。
+                if alias_name.is_some() {
+                    self.symbols[fn_sym.0].alias_target = alias_name.clone();
+                    self.symbols[fn_sym.0].alias_is_weak = *is_weak;
+                }
                 self.hir.top_level.push(HirTopLevelDecl::Function(fn_sym));
                 Ok(())
             },
@@ -26849,6 +26973,8 @@ impl Sema {
                 is_volatile,
                 is_static,
                 is_extern,
+                alias_name,
+                is_weak,
                 ..
             } => {
                 // D356: 限定名形式的变量定义 (`int N::y = 1;`) 必须引用已声明实体;
@@ -26930,6 +27056,11 @@ impl Sema {
                         Access::Public,
                     ),
                 };
+                // GNU alias: 同函数那一支, 目标汇编名落在符号上供 native 发射。
+                if alias_name.is_some() {
+                    self.symbols[sym.0].alias_target = alias_name.clone();
+                    self.symbols[sym.0].alias_is_weak = *is_weak;
+                }
                 // D190 [basic.link]/3 + [basic.def]/2: 命名作用域对象的**链接性**与
                 // 「本 TU 是否定义它」都是声明自己说出来的事，过去两条都被丢掉 ——
                 // 于是每个对象都在本 TU 落一份内部链接的 `.bss` 定义（`nm` 里 `b`），
@@ -27402,6 +27533,8 @@ impl Sema {
                     is_volatile: false,
                     is_const: false,
                     is_extern: false,
+                    alias_name: None,
+                    is_weak: false,
                 })
             },
             CppDecl::Concept { .. }
@@ -27820,23 +27953,32 @@ impl Sema {
         // 遍完成, 第 1 遍的按值完整性不受影响。
         let prev_defer_hoist = self.defer_pending_bodies;
         self.defer_pending_bodies = true;
-        for (idx, member) in members.iter().enumerate() {
-            if let CppDecl::Class(inner) = member {
-                if byval_refd.iter().any(|r| *r == inner.name) {
-                    let acc = self.member_access_of(class_decl, member);
-                    self.build_class_member(member, class_id, acc)?;
-                    hoisted.push(idx);
+        // 窗口体包进闭包: 任一条 `build_class_member` 返回 Err 时也必须把旗标复原。
+        // 修前只在成功路径复位 —— 一条 Err 就把 `defer_pending_bodies` 永久留在
+        // true, 一路泄漏到 TU 末尾的 drain: 那里每个成员体都会被再次塞回池子,
+        // 随后被 `= pool` 覆盖丢弃, 调用侧照发 `<class>_ctor_*`/方法调用, 链接期
+        // undefined reference (diagnostic-path.cc 的 43 个跨 TU 未定义名)。
+        let hoist_result = (|| -> Result<(), String> {
+            for (idx, member) in members.iter().enumerate() {
+                if let CppDecl::Class(inner) = member {
+                    if byval_refd.iter().any(|r| *r == inner.name) {
+                        let acc = self.member_access_of(class_decl, member);
+                        self.build_class_member(member, class_id, acc)?;
+                        hoisted.push(idx);
+                    }
+                }
+                if let CppDecl::Enum { name, .. } = member {
+                    if !name.is_empty() {
+                        let acc = self.member_access_of(class_decl, member);
+                        self.build_class_member(member, class_id, acc)?;
+                        hoisted_enums.push(idx);
+                    }
                 }
             }
-            if let CppDecl::Enum { name, .. } = member {
-                if !name.is_empty() {
-                    let acc = self.member_access_of(class_decl, member);
-                    self.build_class_member(member, class_id, acc)?;
-                    hoisted_enums.push(idx);
-                }
-            }
-        }
+            Ok(())
+        })();
         self.defer_pending_bodies = prev_defer_hoist;
+        hoist_result?;
         // 0c. D112: **成员 typedef 的引用前置登记**。上面第 1 遍用 `convert_type` 解析
         //     数据成员类型, 而成员 typedef (`using iterator = T*;` / `using value_type = T;`)
         //     原本要到第 3 遍才登记成 `TypeAlias` 符号 —— 于是 `iterator m_base;` 在第 1 遍
@@ -27940,20 +28082,26 @@ impl Sema {
         if synth_instance {
             self.defer_pending_bodies = true;
         }
-        for (idx, member) in members.iter().enumerate() {
-            if matches!(member, CppDecl::MemberVar { .. } | CppDecl::AnonAggr { .. }) {
-                continue;
+        // 同第 0 遍: 正式遍窗口也必须在 Err 路径复原旗标, 否则一条成员体错误
+        // 会把 defer 状态泄漏给整个 TU 剩余部分与末尾 drain。
+        let pass3_result = (|| -> Result<(), String> {
+            for (idx, member) in members.iter().enumerate() {
+                if matches!(member, CppDecl::MemberVar { .. } | CppDecl::AnonAggr { .. }) {
+                    continue;
+                }
+                // 已在第 0 遍提前构建的嵌套类、第 0b 遍登记过的成员枚举都不得重复走:
+                // `register_enum` 会为每个枚举器 add_symbol, 跑两遍会落下两条同名
+                // EnumConstant 符号。跳过的判据是**成员位置** (见第 0b 遍那两段)。
+                if hoisted.contains(&idx) || hoisted_enums.contains(&idx) {
+                    continue;
+                }
+                let acc = self.member_access_of(class_decl, member);
+                self.build_class_member(member, class_id, acc)?;
             }
-            // 已在第 0 遍提前构建的嵌套类、第 0b 遍登记过的成员枚举都不得重复走:
-            // `register_enum` 会为每个枚举器 add_symbol, 跑两遍会落下两条同名
-            // EnumConstant 符号。跳过的判据是**成员位置** (见第 0b 遍那两段)。
-            if hoisted.contains(&idx) || hoisted_enums.contains(&idx) {
-                continue;
-            }
-            let acc = self.member_access_of(class_decl, member);
-            self.build_class_member(member, class_id, acc)?;
-        }
+            Ok(())
+        })();
         self.defer_pending_bodies = prev_defer;
+        pass3_result?;
         Ok(())
     }
 
@@ -28039,7 +28187,10 @@ impl Sema {
                 }
                 // D74: 合成实例的运算符体延后构建 (符号已在预声明遍登记, 复用不重复
                 // 登记; 运算符线外路径不复用 existing, 故不剥其体以免重复登记)。
-                if self.defer_pending_bodies && !body.is_decl {
+                if self.defer_pending_bodies
+                    && !self.draining_deferred_bodies
+                    && !body.is_decl
+                {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
@@ -28063,7 +28214,10 @@ impl Sema {
                     &ret_ty,
                     body,
                 )?;
-                if synth.is_some() && self.defer_pending_bodies {
+                if synth.is_some()
+                    && self.defer_pending_bodies
+                    && !self.draining_deferred_bodies
+                {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
@@ -28476,7 +28630,10 @@ impl Sema {
                     *is_const,
                 );
                 // D74: 合成实例的成员函数体延后构建 (见 `deferred_instance_members`)。
-                if self.defer_pending_bodies && !body.is_decl {
+                if self.defer_pending_bodies
+                    && !self.draining_deferred_bodies
+                    && !body.is_decl
+                {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
@@ -28576,6 +28733,7 @@ impl Sema {
                 // 而 `instance_member_body_required` 仍按 [temp.inst]/8 决定建不建。
                 if (self.defer_pending_bodies
                     || (*is_ctor_template && !self.draining_deferred_bodies))
+                    && !self.draining_deferred_bodies
                     && !body.is_decl
                 {
                     if let Some(sym) = existing {
@@ -28599,7 +28757,10 @@ impl Sema {
                 // D74 延后的理由。
                 let synth =
                     self.defaulted_ctor_definition(class_id, *is_defaulted, existing, &param_tys, body);
-                if synth.is_some() && self.defer_pending_bodies {
+                if synth.is_some()
+                    && self.defer_pending_bodies
+                    && !self.draining_deferred_bodies
+                {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
@@ -28702,7 +28863,10 @@ impl Sema {
                 // D74: 合成实例的析构函数体延后构建。`info.destructor` 已在预声明
                 // 遍无条件置号, 标记进 `deferred_member_syms` 使包围类的
                 // `class_needs_destruction` 不因体未进表而静默漏发析构调用。
-                if self.defer_pending_bodies && !body.is_decl {
+                if self.defer_pending_bodies
+                    && !self.draining_deferred_bodies
+                    && !body.is_decl
+                {
                     if let Some(sym) = existing {
                         self.deferred_member_syms.insert(sym);
                         self.deferred_instance_members
@@ -30522,6 +30686,11 @@ impl Sema {
         // (`is_replay=false`) 时仍是正常路径, 重复定义照旧硬拒。
         let saved_replay = self.lazy_replay;
         self.lazy_replay = is_replay;
+        // 与 `lazy_replay` 同一纪律: `build_decl` 可能在 `build_class_members`
+        // 的 defer 窗口里返回 Err, 而窗口体虽已自行复原旗标, 这里再存/还原一份
+        // 是对「任何 Err 路径」的兜底 —— 旗标一旦泄漏到 TU 末尾的 drain, 所有
+        // 延迟成员体都会被重新入池后丢弃 (链接期 undefined)。
+        let saved_defer = self.defer_pending_bodies;
         // `build_decl` 中途 `Err` 时不会走完自己的 `pop_scope` / `current_class`
         // 还原 (它按成功路径收尾)。若任由上下文残留, 后面被拉前的 decl 会把符号
         // 登记进那个残留的类作用域 —— 实测 `options.cc` 里 `diagnostic_t` 因此出现
@@ -30537,6 +30706,9 @@ impl Sema {
         }
         let built = self.build_decl(&decls[decl_idx]);
         self.lazy_replay = saved_replay;
+        // defer 旗标与 `lazy_replay` 同处还原: Ok / Err 两条路都回到调用前的值,
+        // 不允许失败一次的类把整个 TU 的后续构建切进 defer 模式。
+        self.defer_pending_bodies = saved_defer;
         if built.is_err() {
             // 只还原**上下文指针**, 不 truncate `scopes`: 失败的 `build_decl` 已经在
             // 类作用域里登记过成员函数等符号, 截断作用域对象会让它们整枚消失
@@ -30561,7 +30733,11 @@ impl Sema {
                 top_decl_trace_label(&decls[decl_idx])
             );
         }
-        if depth >= 24 {
+        // 递归拉前链的防御上限。修复 defer 泄漏后, 类成员体会按其真实定义点
+        // 构建, 拉前链比「成员体全被误延迟」时更长 (diagnostic-path.cc 实测
+        // 24 层正好卡在 `expand_location` 之前); 每层都必须处理一条尚未
+        // processed 的 decl, 不会成环, 64 层足够覆盖真实的嵌套实例链。
+        if depth >= 64 {
             return Err(e);
         }
         // 从错误里取「缺失的名字」及其定义者所在 decl。两条来路:
@@ -30941,7 +31117,18 @@ impl Sema {
         // 「用得到定义」的判据见 [`Sema::instance_member_body_required`]。需要**迭代到
         // 不动点**: 建一个体会往 HIR 里追加新的符号引用, 从而把池子里别的成员变成
         // 「用得到」。
+        // drain 期间强制关掉 defer: 否则 `build_class_member` 的延迟判据会把
+        // 刚取出的成员体**再次**塞回 `deferred_instance_members`, 随后被
+        // `= pool` 覆盖丢弃 —— diagnostic-path.cc 实测 366 条 lazy-build、0 条
+        // 定义、43 个跨 TU 未定义符号。旗标在结束时无条件复原。
+        let saved_defer_drain = self.defer_pending_bodies;
+        self.defer_pending_bodies = false;
+        let drain_result = (|| -> Result<(), String> {
         let mut pool = std::mem::take(&mut self.deferred_instance_members);
+        // 防御上限: 正常路径每轮池子严格变短; 若仍有条目在 drain 中被重新入池,
+        // 并入下一轮继续构建而不是静默丢弃。超过上限说明延迟判据仍有漏洞,
+        // 按内部错误报出。
+        let mut requeue_rounds = 0usize;
         loop {
             let mut built = 0usize;
             let mut rest = Vec::with_capacity(pool.len());
@@ -30969,12 +31156,26 @@ impl Sema {
                 // D468: 这一圈是**来构建体的**, 延后判据必须在此关掉, 否则体被重新
                 // 收进池子而池子随后按 `rest` 覆盖 ⇒ 那一格永远没有体。
                 self.draining_deferred_bodies = true;
-                self.build_class_member(&member, class_id, acc)?;
+                let build_result = self.build_class_member(&member, class_id, acc);
                 self.draining_deferred_bodies = false;
                 self.current_class = saved_class;
+                build_result?;
                 built += 1;
             }
             pool = rest;
+            // 本轮若仍有条目被重新塞回池子, 并入下一轮; 绝不按 `= pool` 丢弃。
+            let reentered = std::mem::take(&mut self.deferred_instance_members);
+            if !reentered.is_empty() {
+                requeue_rounds += 1;
+                if requeue_rounds > 8 {
+                    return Err(
+                        "internal error: deferred member bodies requeued during drain"
+                            .to_string(),
+                    );
+                }
+                pool.extend(reentered);
+                built += 1;
+            }
             if built == 0 {
                 break;
             }
@@ -30988,6 +31189,10 @@ impl Sema {
             self.deferred_member_syms.remove(sym);
         }
         self.deferred_instance_members = pool;
+        Ok(())
+        })();
+        self.defer_pending_bodies = saved_defer_drain;
+        drain_result?;
 
         // D176-C: [dcl.spec.auto]/10 —— 写了推导返回类型 (`auto f()` /
         // `decltype(auto) f()`) 却在本 TU 内始终没有定义, 调用点就永远拿不到真实
@@ -33135,6 +33340,141 @@ mod tests {
         );
     }
 
+    /// `D382` ② 行为件: `mutable` 加在成员上时，该成员子对象在 const 对象 / const 成员
+    /// 函数体内仍可写，穿透进去的子字段也一样（`m.column`，`m` 是 mutable）；访问链上
+    /// **任一外层成员** mutable 就够，最内层不必是。外层与最内层都不 mutable 的写必须
+    /// 仍与 g++ 同侧拒 —— 这一格是本站的静默面（把 `mutable` 放宽到整条链就会漏拒）。
+    #[test]
+    fn d382_mutable_member_makes_its_subobjects_writable() {
+        // ① 收：外层成员 mutable，写它的嵌套字段
+        for (what, src) in [
+            (
+                "const 成员函数里写 mutable 聚合成员的子字段 (/tmp/librepro/mut.cpp)",
+                "struct EL { int column; int line; };\n\
+                 struct R { mutable EL m; void f (int c) const { m.column = c; } };\n",
+            ),
+            (
+                "const 对象引用上写 mutable 聚合成员的子字段",
+                "struct EL { int column; };\nstruct R { mutable EL m; };\n\
+                 int set (const R &r) { r.m.column = 1; return r.m.column; }\n",
+            ),
+            (
+                "mutable 成员在更外层 (a.b.c.z, b 是 mutable)",
+                "struct C { int z; };\nstruct B { mutable C c; };\nstruct A { B b; };\n\
+                 int set (const A &a) { a.b.c.z = 1; return a.b.c.z; }\n",
+            ),
+            (
+                "最内层 mutable 仍收 (a.b.x, x 是 mutable)",
+                "struct B { mutable int x; };\nstruct A { B b; };\n\
+                 int set (const A &a) { a.b.x = 1; return a.b.x; }\n",
+            ),
+            (
+                "const 中间成员内的 mutable 字段仍收 (a.b.x, x 是 mutable)",
+                "struct B { mutable int x; };\nstruct A { const B b; };\n\
+                 int set (const A &a) { a.b.x = 1; return a.b.x; }\n",
+            ),
+            (
+                "直接写 mutable 字段",
+                "struct W { mutable int mm; void f () const { mm = 5; } };\n",
+            ),
+        ] {
+            if let Err(e) = hir_of_src(src) {
+                panic!("D382②: {what} 必须收 (g++ 同形收), 实得: {e}");
+            }
+        }
+        // ② 仍拒：外层与最内层都不 mutable，const 对象的写必须响亮
+        for (what, src) in [
+            (
+                "const 成员函数里写非 mutable 聚合成员的子字段",
+                "struct EL { int column; };\n\
+                 struct R2 { EL m; void f () const { m.column = 1; } };\n",
+            ),
+            (
+                "const 对象引用上写非 mutable 聚合成员的子字段",
+                "struct EL { int column; };\nstruct R3 { EL m; };\n\
+                 int set (const R3 &r) { r.m.column = 1; return 0; }\n",
+            ),
+            (
+                "const 对象上直接写非 mutable 字段",
+                "struct S { int v; };\nvoid h (const S &s) { s.v = 1; }\n",
+            ),
+            (
+                "mutable 聚合成员内声明为 const 的字段",
+                "struct B { const int x = 0; };\nstruct A { mutable B b; };\n\
+                 int f (const A &a) { a.b.x = 1; return a.b.x; }\n",
+            ),
+            (
+                "mutable 外层与最终字段之间还有 const 成员",
+                "struct C { int z; };\nstruct B { const C c; };\nstruct A { mutable B b; };\n\
+                 int f (const A &a) { a.b.c.z = 1; return a.b.c.z; }\n",
+            ),
+        ] {
+            match hir_of_src(src) {
+                Ok(()) => panic!("D382②: {what} 必须拒 (g++ 同形拒)"),
+                Err(e) => assert!(
+                    e.contains("read-only"),
+                    "D382②: {what} 的拒绝要点出只读, 实得: {e}"
+                ),
+            }
+        }
+    }
+
+    /// 成员函数重载决议的**隐式对象参数 constness** 在档位表之外（`Inexact` 实参，如
+    /// `int` 字面量交 `unsigned` 形参）也必须生效：非 const 成员函数体内的裸调必须
+    /// 优先非 const 版。复现 `libcpp/line-map.cc:2324` 的
+    /// `location_range *locrange = get_range (0);`（`const` 版声明在前、`non-const`
+    /// 版在后）；反例是 const 对象调非 const 成员仍要拒（`discards qualifiers`）。
+    #[test]
+    fn member_overload_fallback_respects_implicit_object_constness() {
+        // ① 收：const 版声明在前，非 const 成员函数体内裸调 / 非 const 对象显式调，
+        //    都必须选非 const 版（否则 `LR *r = get_range (0)` 会因 const 返回而报错）。
+        for (what, src) in [
+            (
+                "const 版在前 + 非 const 成员函数体内裸调 (line-map.cc:2324)",
+                "struct LR { int v; };\nLR g[2];\n\
+                 struct RL {\n\
+                   const LR *get_range (unsigned int idx) const;\n\
+                   LR *get_range (unsigned int idx);\n\
+                   void set (int c);\n\
+                 };\n\
+                 const LR *RL::get_range (unsigned int idx) const { return &g[idx]; }\n\
+                 LR *RL::get_range (unsigned int idx) { return &g[idx]; }\n\
+                 void RL::set (int c) { LR *r = get_range (0); r->v = c; }\n",
+            ),
+            (
+                "const 版在前 + 非 const 对象显式调",
+                "struct LR { int v; };\nLR g[2];\n\
+                 struct RL {\n\
+                   const LR *get_range (unsigned int idx) const { return &g[idx]; }\n\
+                   LR *get_range (unsigned int idx) { return &g[idx]; }\n\
+                 };\n\
+                 int get (RL &rl) { LR *r = rl.get_range (0); return r->v; }\n",
+            ),
+            (
+                "non-const 版在前 + const 对象仍选 const 版",
+                "struct LR { int v; };\nLR g[2];\n\
+                 struct RL {\n\
+                   LR *get_range (unsigned int idx) { return &g[idx]; }\n\
+                   const LR *get_range (unsigned int idx) const { return &g[idx]; }\n\
+                 };\n\
+                 int get (const RL &rl) { const LR *r = rl.get_range (0); return r->v; }\n",
+            ),
+        ] {
+            if let Err(e) = hir_of_src(src) {
+                panic!("D382/重载: {what} 必须收 (g++ 同形收), 实得: {e}");
+            }
+        }
+        // ② 仍拒：const 对象上只有非 const 重载时，绑定那一问必须响亮
+        let only_nonconst = "struct S { void f () { } };\n\
+                             int g (const S &s) { s.f (); return 0; }\n";
+        let err = hir_of_src(only_nonconst)
+            .expect_err("D382/重载: const 对象调非 const 成员必须拒 (g++ 同形拒)");
+        assert!(
+            err.contains("discards qualifiers"),
+            "D382/重载: 拒绝要点出丢弃限定, 实得: {err}"
+        );
+    }
+
     /// `D574` 的形状件: 数组元素上的成员调用只有一条 cv 真源, 取址也仍只有一条通道。
     ///
     ///  * 接收者取址与源码级 `&e` 共用 `build_addr_of_inner`, **只分下标一位**
@@ -33661,6 +34001,35 @@ mod tests {
             CxxLinkage::Internal,
             "`static inline` 里内部链接优先 ([basic.link]/6: 任一声明写 `static`, \
              整个名字就是内部链接, 哪怕别处写成 `inline`)"
+        );
+    }
+
+    /// 命名空间自由函数的**类外定义**同样服从 [dcl.fct.spec]/4：这里写的
+    /// `inline int ns::p(...)` 是模糊链接，而不是类成员 [class.mem]/1 的
+    /// 「类外定义不得重复写 inline」。
+    ///
+    /// 缺陷：parser 只有词形，`ns::p` 统一发成 `CppDecl::MemberFn`；
+    /// `build_out_of_line_ns_free_fn` 按类成员规则丢掉了 `is_inline`，于是
+    /// `inline int ns::p(const int&) { … }` 被登记成 External，native 发强 `T ns_p`
+    /// （g++ 对未使用的副本一个符号都不发），副本体内的外部引用被拖进链接。
+    /// 牙：把本函数里的 `from_decl(false, is_inline)` 改回 `from_decl(false, false)`
+    /// 本断言即翻红。
+    #[test]
+    fn d175_namespace_out_of_line_definition_honours_inline() {
+        let src = "\
+namespace ns { int p(const int &); int q(const int &); }
+inline int ns::p(const int &x) { return x + 1; }
+int ns::q(const int &x) { return x + 2; }
+";
+        assert_eq!(
+            d175_linkage_of(src, "p"),
+            CxxLinkage::Vague,
+            "`inline int ns::p(...)` 是命名空间自由函数 => 模糊链接"
+        );
+        assert_eq!(
+            d175_linkage_of(src, "q"),
+            CxxLinkage::External,
+            "没有 `inline` 的类外定义仍发强 `T`（不能为省事一律改 weak）"
         );
     }
 
@@ -36252,6 +36621,8 @@ struct E { A a; C c; Node n; };
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }];
         let result = sema.build_hir_from_decls(&decls);
         assert!(result.is_ok(), "build error: {:?}", result.err());
@@ -36452,6 +36823,8 @@ struct E { A a; C c; Node n; };
                 is_volatile: false,
                 is_const: false,
                 is_extern: false,
+                alias_name: None,
+                is_weak: false,
             });
             decls.push(CppDecl::FreeFn {
                 is_inline: false,
@@ -36474,6 +36847,8 @@ struct E { A a; C c; Node n; };
                 trailing_ret_type: None,
                 is_const: false,
                 is_volatile: false,
+                alias_name: None,
+                is_weak: false,
             });
         }
         decls
@@ -36617,6 +36992,8 @@ struct E { A a; C c; Node n; };
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }];
         let result = sema.build_hir_from_decls(&decls);
         assert!(result.is_ok(), "build error: {:?}", result.err());
@@ -36693,6 +37070,8 @@ struct E { A a; C c; Node n; };
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         }];
         let result = sema.build_hir_from_decls(&decls);
         // 注意：`i` 在 for init 中未声明为 LocalVar，而是直接赋值，会找不到 `i`
@@ -38833,7 +39212,7 @@ struct E { A a; C c; Node n; };
             .and_then(|s| s.split(concat!("fn register_enums_", "deep(")).next())
             .expect("D468: 找不到类成员构建那一圈的身体");
         let drain = src
-            .split("std::mem::take(&mut self.deferred_instance_members)")
+            .split("let saved_defer_drain = self.defer_pending_bodies;")
             .nth(1)
             .and_then(|s| s.split("self.deferred_instance_members = pool;").next())
             .expect("D468: 找不到 drain 那一圈的身体");
@@ -38845,14 +39224,15 @@ struct E { A a; C c; Node n; };
                 1,
             ),
             (
-                "其余三臂仍只按「合成实例的类体」那一问延后",
+                "每一臂的延后判据都带 drain 重入闸",
                 member,
-                "self.defer_pending_bodies && !body.is_decl",
-                3,
+                "&& !self.draining_deferred_bodies",
+                7,
             ),
             ("延后的每一臂都仍要求真有体", member, "&& !body.is_decl", 4),
             ("成员构建那一圈不许写重入标志", member, "self.draining_deferred_bodies =", 0),
             ("drain 那一圈把标志置真并复原", drain, "self.draining_deferred_bodies =", 2),
+            ("drain 前强制关掉 defer", drain, "self.defer_pending_bodies = false", 1),
         ] {
             let got = text.matches(needle).count();
             assert_eq!(got, want, "D468: {what} 应恰好 {want} 处, 实得 {got}");
@@ -40045,6 +40425,8 @@ public:
             trailing_ret_type: None,
             is_const: false,
             is_volatile: false,
+            alias_name: None,
+            is_weak: false,
         };
         let decls = vec![
             poly,

@@ -5601,6 +5601,11 @@ self.fold_array_dim(e)
             let mut empty_taken = false;
             let mut first = true;
             let saved_auto = self.decl_auto_type;
+            // 说明符里的基类型 cv（`const unsigned char *a, *b` 的 const）属于**每一个**
+            // 声明符：第一个带 `*` 的声明符会把 `spec_quals` 折进所指那一层后清空
+            // （`parse_ptr_suffix` 的 `d903_inner`），不恢复就把第二个起的 const 丢了。
+            let base_spec_quals = self.spec_quals;
+            let base_decl_quals = self.decl_quals;
             while let Some(ds) = self.parse_var_or_func(ty.clone(), attrs.clone(), storage, first) {
                 // 🔴 `D937` 住址②：声明符折完之后、任何**对象专属**的那几问之前，按旗换登记。
                 let ds = self.d937_take_typedefs(ds, storage.is_typedef, storage.scspec_in_error);
@@ -5629,6 +5634,9 @@ self.fold_array_dim(e)
                 self.advance();
                 // 多声明符 (__auto_type a = 1, b = 2;): 恢复 auto 标志供下一声明符使用
                 self.decl_auto_type = saved_auto;
+                // 每个声明符都重新带上说明符里的基类型 cv（见上方快照）。
+                self.spec_quals = base_spec_quals;
+                self.decl_quals = base_decl_quals;
             }
             if decls.is_empty() && !empty_taken {
                 None
@@ -5744,6 +5752,9 @@ self.fold_array_dim(e)
             let mut empty_taken = false;
             let mut first = true;
             let saved_auto = self.decl_auto_type;
+            // 与 tag 那一臂同一条：基类型 cv 属于每一个声明符，不在声明符之间消耗掉。
+            let base_spec_quals = self.spec_quals;
+            let base_decl_quals = self.decl_quals;
             while let Some(ds) = self.parse_var_or_func(ty.clone(), attrs.clone(), storage, first) {
                 // 🔴 `D937` 住址②：声明符折完之后、任何**对象专属**的那几问之前，按旗换登记。
                 let ds = self.d937_take_typedefs(ds, storage.is_typedef, storage.scspec_in_error);
@@ -5773,6 +5784,9 @@ self.fold_array_dim(e)
                 self.advance();
                 // 多声明符 (__auto_type a = 1, b = 2;): 恢复 auto 标志供下一声明符使用
                 self.decl_auto_type = saved_auto;
+                // 每个声明符都重新带上说明符里的基类型 cv（见上方快照）。
+                self.spec_quals = base_spec_quals;
+                self.decl_quals = base_decl_quals;
             }
             if decls.is_empty() && !empty_taken {
                 None
@@ -20396,7 +20410,34 @@ self.fold_array_dim(e)
     fn d1024_null_ptr_const(e: &Expr) -> bool {
         match e {
             Expr::Int { v, .. } => *v == 0,
-            Expr::Cast { e, .. } => Self::d1024_null_ptr_const(e),
+            Expr::Cast { ty, e, .. } => {
+                // C11 6.3.2.3p3：整数常量表达式 0，或这样的表达式转成 `void *`。
+                // `(int)0` 仍是整数常量表达式（E3 宿主零句）；`(void *)0` 是那一枚
+                // 空指针常量（E2）；`(int *)0`／`(char *)0` 等**非 void** 指针 cast
+                // 不是空指针常量，必须继续按不兼容指针报（实测 gcc 同拒）。
+                let keeps_null = matches!(
+                    ty,
+                    Type::Bool
+                        | Type::Char
+                        | Type::SChar
+                        | Type::UChar
+                        | Type::Char8
+                        | Type::Char16
+                        | Type::Char32
+                        | Type::Short
+                        | Type::UShort
+                        | Type::Int
+                        | Type::UInt
+                        | Type::Long
+                        | Type::ULong
+                        | Type::LongLong
+                        | Type::ULongLong
+                        | Type::Int128
+                        | Type::UInt128
+                        | Type::Enum(..)
+                ) || matches!(ty, Type::Ptr(q) if matches!(&q.base, Type::Void));
+                keeps_null && Self::d1024_null_ptr_const(e)
+            },
             _ => false,
         }
     }
@@ -20701,10 +20742,10 @@ self.fold_array_dim(e)
             }
             // 整数喂指针那一格：只有**空指针常量**宿主放过（实测 `E1`/`E2`/`E3` 零句、
             // `A6`/`B1`/`B10` 逐枚硬问）⇒ 这一格先答掉。
-            if matches!(param, Type::Ptr(_))
-                && !matches!(actual, Type::Ptr(_))
-                && Self::d1024_null_ptr_const(arg)
-            {
+            // 空指针常量喂**任意**指针（含函数指针）：C11 6.3.2.3p3/p4 允许
+            // `((void *) 0)` 转成任何指针类型 ⇒ 不要求 actual 自己不是指针。
+            // 判据仍只认整数 0 与 `(void *)0`：`(char *)0`→`int *` 之类照旧报。
+            if matches!(param, Type::Ptr(_)) && Self::d1024_null_ptr_const(arg) {
                 continue;
             }
             let at = Self::d879_expr_span(arg);
