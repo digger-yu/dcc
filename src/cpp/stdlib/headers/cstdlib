@@ -40,6 +40,18 @@ extern "C" {
     void   srand(unsigned seed);
 }
 
+// [c.math.abs] 绝对值重载族。
+//
+// 真实 libstdc++ 的 `<stdlib.h>` 把 `std::abs` 用 `using std::abs;` 带到全局
+// 命名空间；GCC 的 `spellcheck.h:113` 正是**无 using** 地写
+// `abs ((ssize_t)a - (ssize_t)b)`。dcc 的替身头此前一条 `abs` 都没声明 ——
+// 未限定调用于是落进跨命名空间的名称回退，错误命中 `wide-int.h` 的
+// `wi::abs<long>` 模板（该实例的体又经 `wi::sub` 拖出 libbackend 的
+// `wi::sub_large`，链接期未解析）。补上 int / long / long long 三枚。
+inline int       abs (int x)       { return x < 0 ? -x : x; }
+inline long      abs (long x)      { return x < 0 ? -x : x; }
+inline long long abs (long long x) { return x < 0 ? -x : x; }
+
 namespace std {
     inline void*  malloc(size_t n) { return ::malloc(n); }
     inline void*  calloc(size_t nmemb, size_t sz) { return ::calloc(nmemb, sz); }
@@ -57,4 +69,8 @@ namespace std {
     inline char*  getenv(const char* name) { return ::getenv(name); }
     inline int    rand(void) { return ::rand(); }
     inline void   srand(unsigned seed) { ::srand(seed); }
+    // 同一条 [c.math.abs] 的限定拼写 (`std::abs(x)`)。
+    inline int       abs (int x)       { return ::abs (x); }
+    inline long      abs (long x)      { return ::abs (x); }
+    inline long long abs (long long x) { return ::abs (x); }
 }

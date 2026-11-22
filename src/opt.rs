@@ -2269,8 +2269,15 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     let is_candidate = |f: &FuncDecl| {
         f.body.is_some() && (f.is_weak || f.is_static) && !f.is_inline
     };
-    // 名字 => decl 下标。只收候选，重名定义在 native 输出里本就不该存在；
-    // 万一有，取最后一条的体（retain 按名字整体处理，不会出现半删）。
+    // 名字 => decl 下标 (只收候选)。`candidate_index` 供「按名字问是否存在」;
+    // 可达性必须用 `candidate_all`: dcc 的 native 侧「同一链接名只发一条」是
+    // **输出**口径, AST 里仍可能留有多条同名 FuncDecl (懒重放的已知缺陷,
+    // diagnostic-path.o 单个符号 38 条), 而且各条的体**不一定相同**。
+    // 只扫最后一条会漏掉别的副本体里的引用 —— 实测
+    // `diagnostic-format-sarif.cc` 的 `diagnostic_text_output_format`
+    // 构造函数: 写 `&_ZTV29diagnostic_text_output_format` 的那一条不是最后
+    // 一条, vtable 因此被判「无人引用」裁掉, 而构造函数保留 ⇒ vptr 写成
+    // 未声明符号的局部临时地址, xgcc 启动即 SIGSEGV。
     let mut candidate_index: HashMap<String, usize> = prog
         .decls
         .iter()
@@ -2280,6 +2287,14 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
             _ => None,
         })
         .collect();
+    let mut candidate_all: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, d) in prog.decls.iter().enumerate() {
+        if let Decl::Func(f) = d {
+            if is_candidate(f) {
+                candidate_all.entry(f.name.name.clone()).or_default().push(i);
+            }
+        }
+    }
     if candidate_index.is_empty() {
         return;
     }
@@ -2313,8 +2328,18 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
                 }
             },
             Decl::Var(v) => {
-                if let Some(init) = &v.init {
-                    add_expr_refs(init, &mut roots);
+                // ABI 数据 (`_ZTV` / `_ZTI` / `_ZTS`) 的初值引用**暂不作为根**:
+                // dcc 的保守策略是「见到多态类体就发一份 weak vtable/typeinfo」,
+                // 这些数据本身可能整份无人引用。若把它们的初值也当根, 弱定义里
+                // 指向 vfunc / typeinfo 的槽位会把「本该丢弃的类」的符号拖进链接
+                // (实测 `gcc-urlifier.o` 的 `_ZTV18attribute_urlifier` 槽位引用
+                // `attribute_urlifier::get_url_for_quoted_text`, 定义在另一个
+                // 不进 driver 链接的 TU; 真实 g++ 在这里根本不发 vtable)。
+                // 它们是否保留由下面的不动点按「被保留代码是否引用」决定。
+                if !is_cxx_abi_data_name(&v.name.name) {
+                    if let Some(init) = &v.init {
+                        add_expr_refs(init, &mut roots);
+                    }
                 }
             },
             Decl::GlobalAsm { outputs, inputs, .. } => {
@@ -2352,6 +2377,12 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
             Some(k) if used_variant_keys.contains(&k)
         )
     });
+    candidate_all.retain(|name, _| {
+        !matches!(
+            variant_key(name),
+            Some(k) if used_variant_keys.contains(&k)
+        )
+    });
     // 被强制保留的变体不再是候选 ⇒ 它们体里的引用也要升为根。
     for d in &prog.decls {
         if let Decl::Func(f) = d {
@@ -2367,33 +2398,119 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
     }
 
     // 不动点：可达候选体里按名引用的其它候选。
-    let mut keep: HashSet<String> = HashSet::new();
-    let mut queue: Vec<String> = Vec::new();
-    for name in roots {
-        if candidate_index.contains_key(&name) && keep.insert(name.clone()) {
-            queue.push(name);
-        }
-    }
-    let mut cursor = 0usize;
-    while cursor < queue.len() {
-        let name = queue[cursor].clone();
-        cursor += 1;
-        let Some(&idx) = candidate_index.get(&name) else {
-            continue;
-        };
-        let Decl::Func(f) = &prog.decls[idx] else {
-            continue;
-        };
-        let Some(body) = &f.body else {
-            continue;
-        };
-        let mut refs = HashSet::new();
-        collect_body_refs(body, &mut refs);
-        for r in refs {
-            if candidate_index.contains_key(&r) && keep.insert(r.clone()) {
-                queue.push(r);
+    //
+    // 写成局部闭包是为了在下面「ABI 数据判定」之后用**补过根的种子**重算一次
+    // (vtable 的槽位引用析构/实现函数; 只有被保留的 vtable 才把它们带成根)。
+    let compute_keep = |seed: &HashSet<String>,
+                        candidate_all: &HashMap<String, Vec<usize>>,
+                        prog: &crate::ast::Program|
+     -> HashSet<String> {
+        let mut keep: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = Vec::new();
+        for name in seed {
+            if candidate_all.contains_key(name) && keep.insert(name.clone()) {
+                queue.push(name.clone());
             }
         }
+        let mut cursor = 0usize;
+        while cursor < queue.len() {
+            let name = queue[cursor].clone();
+            cursor += 1;
+            let Some(idxs) = candidate_all.get(&name) else {
+                continue;
+            };
+            // 同名多条声明 (重复副本) 的**每一个**体都算: 只要其中一条体
+            // 引用了某个候选, 那条候选就是可达的 —— 被裁掉的副本不会进产物,
+            // 但留下来的副本可能是任何一条 (native 按第一条有体的发), 少扫
+            // 一条就少一条引用 (见上面 `candidate_all` 的说明)。
+            for &idx in idxs {
+                let Decl::Func(f) = &prog.decls[idx] else {
+                    continue;
+                };
+                let Some(body) = &f.body else {
+                    continue;
+                };
+                let mut refs = HashSet::new();
+                collect_body_refs(body, &mut refs);
+                for r in refs {
+                    if candidate_all.contains_key(&r) && keep.insert(r.clone()) {
+                        queue.push(r);
+                    }
+                }
+            }
+        }
+        keep
+    };
+    let mut keep = compute_keep(&roots, &candidate_all, prog);
+
+    // ABI 数据 (`_ZTV` / `_ZTI` / `_ZTS`) 只保留「被最终保留的代码/数据按名引用」的
+    // 那些, 并沿它们初值里的引用做闭包 (vtable → typeinfo → 名字串)。dcc 的
+    // vtable/typeinfo 是「每个多态类、每个 TU 各一份 weak 定义」, 但**不构造对象、
+    // 不做虚调用**的 TU 里那一份完全没人引用; 留着它就把槽位里的 vfunc 变成
+    // 链接期未解析符号 (真实 g++ 按 key-function 规则根本不发这份 vtable)。
+    // 判定用**名字**: 代码里的 `&_ZTV…` / `_ZTI…` 引用就是保留依据。
+    //
+    // 两件事必须**迭代到不动点**, 不能各做一遍:
+    //   1) `live` 只扫当前 `keep` 的体;
+    //   2) 保下来的 ABI 数据把槽位里的 vfunc 升为新根, 让 `keep` 变大 —— 而
+    //      新进来的函数体又可能引用**更多** ABI 数据。
+    // 只做一遍时, 第二轮才被保下来的构造函数体里的 `&_ZTV…` 不再参与判定:
+    // 实测 `diagnostic-format-sarif.o` 的 `diagnostic_text_output_format`
+    // 构造函数 (`..._ctor_complete_...`) 由 vtable 槽位引的 vfunc 链带进 keep,
+    // 它的 `&_ZTV29diagnostic_text_output_format` 却晚了一步 ⇒ vtable 被裁,
+    // 而构造函数留下, vptr 写成未声明符号的局部临时地址, xgcc 启动 SIGSEGV。
+    let mut abi_keep: HashSet<String> = HashSet::new();
+    loop {
+        let mut live: HashSet<String> = roots.clone();
+        for name in &keep {
+            let Some(idxs) = candidate_all.get(name) else {
+                continue;
+            };
+            for &idx in idxs {
+                let Decl::Func(f) = &prog.decls[idx] else {
+                    continue;
+                };
+                if let Some(b) = &f.body {
+                    collect_body_refs(b, &mut live);
+                }
+            }
+        }
+        let before_abi = abi_keep.len();
+        loop {
+            let mut changed = false;
+            for d in prog.decls.iter() {
+                let Decl::Var(v) = d else { continue };
+                if !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name) {
+                    continue;
+                }
+                if !live.contains(&v.name.name) {
+                    continue;
+                }
+                abi_keep.insert(v.name.name.clone());
+                if let Some(init) = &v.init {
+                    add_expr_refs(init, &mut live);
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // 被保留的 vtable 槽位引用了实现函数 (析构 / vfunc / thunk) —— 它们同样是根。
+        let mut seed = roots.clone();
+        for d in prog.decls.iter() {
+            let Decl::Var(v) = d else { continue };
+            if abi_keep.contains(&v.name.name) {
+                if let Some(init) = &v.init {
+                    add_expr_refs(init, &mut seed);
+                }
+            }
+        }
+        let new_keep = compute_keep(&seed, &candidate_all, prog);
+        if new_keep == keep && abi_keep.len() == before_abi {
+            break;
+        }
+        keep = new_keep;
     }
 
     prog.decls.retain(|d| match d {
@@ -2405,8 +2522,19 @@ pub fn drop_unused_cxx_vague_defs(module: &mut Module) {
                     Some(k) if used_variant_keys.contains(&k)
                 )
         },
+        // 未命中的 weak vtable/typeinfo 整份丢弃; 其它数据 (普通全局/静态对象)
+        // 一律保留。
+        Decl::Var(v) => !is_cxx_abi_data_name(&v.name.name) || abi_keep.contains(&v.name.name),
         _ => true,
     });
+}
+
+/// 本 TU 里由 native 发射的 C++ ABI 弱数据符号 (vtable / typeinfo / 名字串)。
+///
+/// `weak_static_var` 只服务这三族 (`_ZTV…` / `_ZTI…` / `_ZTS…`), 用户声明不会
+/// 以这三个前缀命名。
+fn is_cxx_abi_data_name(name: &str) -> bool {
+    name.starts_with("_ZTV") || name.starts_with("_ZTI") || name.starts_with("_ZTS")
 }
 
 fn collect_global_func_roots(expr: &Expr, out: &mut Vec<String>) {

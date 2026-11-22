@@ -3831,20 +3831,30 @@ impl<'a> TplResolver<'a> {
                     self.request_type_instances(arg);
                 }
             },
+            MangleType::Qualified { to, .. } => self.request_type_instances(to),
+            // [basic.types]/4: 指针/引用所指类型只要求**声明**, 不要求完整;
+            // [dcl.fct]/5: 函数**声明**的形参/返回类型同样可以是不完整类。
+            // 本函数是「属主类按值成员必须完整」这条 emit-order 规则的执行端,
+            // 而这三种位置从来不是完整性使用点 —— 真使用点 (成员访问 / delete /
+            // new / sizeof / 按值构造) 由收集侧与表达式降级各自登记。
+            //
+            // 不下钻的具体代价: `gcc/target.h:327` 用 target.def 展开出的钩子
+            // 成员 `bool (*avoid_store_forwarding_p) (vec<store_fwd_info>, rtx,
+            // int, bool);` 是**函数指针成员**, 其形参 `vec<store_fwd_info>` 在
+            // 本 TU 只有前向声明 (`target.h:169`; 定义在 urlifier TU 不可见的
+            // avoid-store-forwarding.h)。旧代码沿函数类型与指针下钻 ⇒ 把
+            // `vec<store_fwd_info>` 当完整性使用点实例化 ⇒ 布局它内部的
+            // `alignas (T)` 字段时撞 `invalid use of incomplete type
+            // 'store_fwd_info'`。g++ 在这一格从不实例化 (成员指针/声明位置
+            // 只需要声明), 故这里只保留**按值出现**的那几支。
             MangleType::Pointer { to, .. }
             | MangleType::Reference { to, .. }
-            | MangleType::RvalueReference { to, .. }
-            | MangleType::Qualified { to, .. } => self.request_type_instances(to),
+            | MangleType::RvalueReference { to, .. } => self.request_type_instances(to),
+            MangleType::Function { .. } => {},
             MangleType::Array(elem, _) | MangleType::ArrayDyn(elem, _) => {
                 self.request_type_instances(elem)
             },
             MangleType::Complex(inner) => self.request_type_instances(inner),
-            MangleType::Function { ret, params } => {
-                self.request_type_instances(ret);
-                for p in params.iter() {
-                    self.request_type_instances(p);
-                }
-            },
             MangleType::MemberPointer { class, pointee, .. } => {
                 self.request_type_instances(class);
                 self.request_type_instances(pointee);
@@ -6572,6 +6582,16 @@ impl<'a> TplResolver<'a> {
             self.resolve_member_aliases(&peel_refs(a.clone()), alias_scope, ALIAS_RESOLVE_DEPTH);
         let p =
             self.resolve_member_aliases(&peel_refs(p.clone()), alias_scope, ALIAS_RESOLVE_DEPTH);
+        // D(ssize_t)：typedef 是它所命名类型的**同义词** ([dcl.typedef]/1)，不是新类型。
+        // 实参的书写类型可能是一枚 TU 级别名（`abs ((ssize_t)… - (ssize_t)…)` 的两个
+        // cast 让实参类型停在 `Class("ssize_t")`），这里不折就把它当成类类型，与普通
+        // `abs(long)` 的比较被判成「需要用户定义转换」⇒ 普通重载被认为更差，调用点被
+        // 自由函数模板 `wi::abs<T>` 劫持，实例体经 `wi::neg`/`wi::sub` 拖出 libbackend
+        // 的 `wi_sub_large`（真实 xgcc 链接集里没有它）。折叠与推导那一圈同源
+        // （`deduce_for_call` 的 `fold_args` 也走 `fold_typedef`），两侧不能各用一套
+        // 类型身份。
+        let a = self.env.fold_typedef(&a);
+        let p = self.env.fold_typedef(&p);
         let p = self.reg.fold_args(std::slice::from_ref(&p))[0].clone();
         if self.any_arg_dependent(std::slice::from_ref(&a), alias_scope)
             || self.any_arg_dependent(std::slice::from_ref(&p), alias_scope)
@@ -7789,6 +7809,15 @@ impl<'a> TplResolver<'a> {
             | CppStmt::CoAwait(e)
             | CppStmt::CoYield(e)
             | CppStmt::Throw(Some(e)) => self.expr(e),
+            // GNU asm 语句: 操作数表达式里的模板调用/实例化请求照常走查 ——
+            // `asm ("" : "=r" (f<T>(x)))` 的被调名必须和普通表达式一样被改写。
+            CppStmt::Asm {
+                outputs, inputs, ..
+            } => {
+                for o in outputs.iter_mut().chain(inputs.iter_mut()) {
+                    self.expr(&mut o.expr);
+                }
+            },
             // D413 [dcl.init.return]: `return e;` 与 `S s = e;` 是同一次初始化 —— 目标类型
             // 是函数的返回类型，而它**不在 `e` 里**，所以这一圈要问 `cur_ret_ty`。
             // 实测修前两形都不问：`S g(){ return 4; }` 停在
@@ -8624,6 +8653,11 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
         | CppExpr::ConstCast { ty: t, .. }
         | CppExpr::ReinterpretCast { ty: t, .. }
         | CppExpr::DynamicCast { ty: t, .. }
+        // `T()` 值初始化的结果是 `T` 的 prvalue —— 类型推断与 `Cast(T, x)` 同形。
+        // 缺这一臂时 `dist_impl (a, b, typename traits<It>::category ())` 的第三个
+        // 实参推不出类型, 隐式实参推导整条放弃, 调用点名字不改写, 实例体里留下
+        // `undeclared identifier: dist_impl`。
+        | CppExpr::ValueInit(t)
         | CppExpr::TypeidType(t) => Some(t.clone()),
         CppExpr::TypedInitList { ty, .. } => Some(ty.clone()),
         CppExpr::Call(f, _) => match &**f {
@@ -11012,6 +11046,15 @@ fn collect_template_refs_from_stmt(
     out: &mut RefSink,
 ) {
     match s {
+        // GNU asm 语句: 操作数表达式按普通表达式收集 —— 完整性使用点
+        // (`"m" (v[i])`) 与模板调用都在表达式侧, 没有第二套判据。
+        CppStmt::Asm {
+            outputs, inputs, ..
+        } => {
+            for o in outputs.iter().chain(inputs.iter()) {
+                collect_template_refs_from_expr(&o.expr, done, out);
+            }
+        },
         // D199: 局部变量声明要把**名字**记进词法表 —— 它是体内成员访问使用点
         // (`FIXED_WIDE_INT (N) result; result.set_len (result.write_val (...))`) 唯一
         // 的类型来源。没有这一步, 只有形参能被解析, 体里现场定义的特化对象就仍然
@@ -11207,6 +11250,10 @@ fn collect_template_refs_from_expr(
         CppExpr::Cast(ty, inner) | CppExpr::StaticCast { ty, expr: inner } => {
             collect_template_refs_from_type(ty, done, out, Need::Complete);
             collect_template_refs_from_expr(inner, done, out);
+        },
+        // `T()` 值初始化: 目标类型是完整性使用点 (要造一枚 T 的对象)。
+        CppExpr::ValueInit(ty) => {
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
         },
         CppExpr::Call(f, args) => {
             collect_template_refs_from_expr(f, done, out);
@@ -12626,6 +12673,8 @@ fn replace_template_types_in_expr(e: &CppExpr, reg: &TemplateRegistry) -> CppExp
             replace_template_type(ty, reg),
             Box::new(replace_template_types_in_expr(inner, reg)),
         ),
+        // `T()` 值初始化: 目标类型随实例化替换 (语义节点本身不变)。
+        CppExpr::ValueInit(ty) => CppExpr::ValueInit(replace_template_type(ty, reg)),
         CppExpr::StaticCast { ty, expr } => CppExpr::StaticCast {
             ty: replace_template_type(ty, reg),
             expr: Box::new(replace_template_types_in_expr(expr, reg)),
@@ -13601,6 +13650,7 @@ fn q_expr(e: &mut CppExpr, writer: &QScope, reg: &TemplateRegistry) {
             q_type(ty, writer, reg);
             q_expr(x, writer, reg);
         },
+        CppExpr::ValueInit(ty) => q_type(ty, writer, reg),
         CppExpr::StaticCast { ty, expr }
         | CppExpr::ConstCast { ty, expr }
         | CppExpr::ReinterpretCast { ty, expr }
@@ -17034,6 +17084,7 @@ fn detect_features_from_expr(e: &CppExpr, features: &mut HashSet<CppFeature>) {
             detect_features_from_type(ty, features);
             detect_features_from_expr(inner, features);
         },
+        CppExpr::ValueInit(ty) => detect_features_from_type(ty, features),
         CppExpr::TemplateIdent { args, .. } => {
             features.insert(CppFeature::FunctionTemplate);
             for a in args {

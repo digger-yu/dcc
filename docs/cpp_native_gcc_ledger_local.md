@@ -1219,3 +1219,57 @@ libcpp 14 TU 与 libbacktrace 12 TU 也改由 dcc 编译（不再是宿主 g++ �
 **验证**：`cargo build --release` 通过；`cargo test --release --no-fail-fast`
 与空基线一致；`JOBS=6 bash scripts/build_gcc_with_dcc.sh` 54/54、13 条
 未解析（9 唯一）、`xgcc --version` 输出 `xgcc (GCC) 15.3.0`。
+
+---
+
+## 2026-11-22 收口轮：未解析符号 9 → 0，xgcc 可运行
+
+上一轮停在「9 个唯一名 + `--version` 靠构建顺序缓解」。这一轮把原因的最后一层
+全部修掉，**链接期未解析引用 = 0**，`xgcc --version` rc=0。
+
+**修复面（按真源）**
+
+1. **类布局的惰性重试去重**（sema `build_member_var`）：同一条 `CppDecl::Class`
+   会被拉前重试多次，每次重试都 `add_symbol` 一整份 `Field` ⇒
+   `build_class_abis` 按 owner 全扫时把同一字段排两遍。实测
+   `diagnostic_context` 在 `diagnostic.o` 里 360 → 976 字节（`m_output_sinks`
+   0x138 → 0x238），其它 TU 仍是 360 ⇒ `color_init` 越界读 `global_dc+0x238`，
+   xgcc 启动 SIGSEGV。现在同名的同类字段复用上一轮的符号。
+2. **剪枝的两处不动点**（`opt::drop_unused_cxx_vague_defs`）：
+   - 可达性扫描**每个**同名声明，不再只取最后一条（懒重放会留下体不同的副本）；
+   - ABI 数据 keep 与代码 keep 一起迭代：只在「第二轮才可达的构造函数」体里
+     出现的 `&_ZTV…` 也必须算数。实测 `diagnostic-format-sarif.o` 的
+     `diagnostic_text_output_format` ctor 把栈临时地址写进 vptr，链接器正好
+     选中这份 weak 副本 ⇒ 启动段错误。
+3. **`wi_sub_large`**：`spellcheck.h` 的 `abs((ssize_t)…)` 因实参类型停在拼写
+   别名 `Class("ssize_t")` 被 `wi::abs<T>` 模板劫持；`<cstdlib>` 补
+   `abs(int/long/long long)`，`arg_binds_directly` 先折 typedef 再比较。
+4. **`T()` 值初始化**（`CppExpr::ValueInit`）：`tag()` 不再编成 `tag(0)`，
+   消掉 `std_random_access_iterator_tag_ctor_complete`；类目标走零实参
+   `build_class_temporary`，标量目标写类型正确的零。
+5. **隐式移动构造**（`ensure_implicit_move_ctor`）：`copy ctor = delete` 的类
+   （`text_art::styled_string`）要移动时合成 `C&&` 那一半，不再错误地合成
+   拷贝构造。
+6. **C++ GNU asm**：`CppStmt::Asm`（模板串 / volatile / 命名操作数 / 约束 /
+   clobber）经 HIR 落到既有 `InlineAsm`，`constraint_prefers_memory` 仍是
+   `"m"` 判据的唯一真源 ⇒ `driver-i386.cc` 可编。
+7. **模板类型请求不下钻函数类型**（`[temp.inst]/2`）：不再因为
+   `bool (*)(vec<store_fwd_info>, …)` 去实例化 `vec<store_fwd_info>`。
+8. **前向类占位规则**：预扫复用后出现定义的符号；本 TU 有完整定义或短名已被
+   完整类占用时不登记占位（`json.h` 的 `string`）。
+9. **TU 清单**：加入 `config/i386/driver-i386.cc`（`EXTRA_GCC_OBJS`）；
+   `gcc-attribute-urlifier.cc` 仍不入列（真实 xgcc 链接行没有它），无人引用的
+   `attribute_urlifier` weak vtable 由剪枝整份丢弃。
+
+**验证（2026-11-22 全量轮）**
+
+- `cargo test --release --no-fail-fast`：14 个 test result 全 ok，EXIT=0。
+- `JOBS=6 bash scripts/build_gcc_with_dcc.sh`：55/55 TU、失败 0；
+  `[链接] 未解析符号 0`；`xgcc --version` 输出三行 banner、rc=0；
+  报告末行 `[DONE] 完整 dcc-only gcc 构建达成`。
+- xgcc 7 351 376 B（.text 5 507 489 / .data 676 360 / .bss 20 688）。
+
+**仍未闭合**：`diagnostic-path.cc` 的懒重放会把函数体错配到别的符号（73 个
+weak 内联体的尺寸与其它 TU 不一致）。构建脚本仍把该 .o 排在链接行最后；
+剪枝现在会扫全部同名声明，不会再因此漏掉活引用，但「函数体归属」本身没修，
+普通 C++ 输入仍可能被错编。

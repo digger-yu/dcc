@@ -1080,6 +1080,7 @@ fn stmt_kind(s: &CppStmt) -> &'static str {
         CppStmt::CoYield(_) => "co_yield",
         CppStmt::CoReturn(_) => "co_return",
         CppStmt::StructuredBinding { .. } => "structured binding",
+        CppStmt::Asm { .. } => "asm statement",
         CppStmt::OpaqueStmt(_) => "unparsed statement",
     }
 }

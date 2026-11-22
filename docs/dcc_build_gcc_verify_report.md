@@ -118,71 +118,72 @@ gcc (GCC) 15.3.0
 This separates "dcc can compile and run a deceptively simple GCC program" from
 "the driver starts and decodes arguments", which is what stage B/C test.
 
-### 3.2 Stage B — 54 driver TUs
+### 3.2 Stage B — 55 driver TUs
 
 `$OUT/flags.nul` holds the NUL-separated compile flags; a per-TU `extra/<tu>.nul`
 adds TU-specific defines. Six workers run concurrently (`JOBS=6`).
 
-Measured wall time per TU (latest full round, 2026-11-21):
+Measured wall time per TU (latest full round, 2026-11-22):
 
 | TU | s | TU | s | TU | s |
 |---|---:|---|---:|---|---:|
-| box-drawing | 32 | canvas | 31 | common-targhooks | 140 |
-| diagnostic-color | 1 | diagnostic-format-json | 50 | diagnostic-format-sarif | 74 |
-| diagnostic-format-text | 49 | diagnostic-global-context | 30 | diagnostic-macro-unwinding | 117 |
-| diagnostic-path | 40 | diagnostic-show-locus | 49 | diagnostic-spec | **400** |
-| diagnostic | 89 | edit-context | 31 | errors | 1 |
-| file-find | 1 | gcc-main | 152 | gcc-urlifier | 60 |
-| gcc | 210 | gccspec | 154 | ggc-none | 31 |
-| hash-table | 28 | hooks | 98 | i386-common | 173 |
-| input | 36 | intl | 28 | json-parsing | 37 |
-| json | 33 | memory-block | 28 | opt-suggestions | 105 |
-| options-urls | 197 | options | 190 | opts-common | 51 |
-| opts-diagnostic | 67 | opts | 204 | prefix | 28 |
-| pretty-print | 57 | ruler | 35 | sbitmap | 27 |
-| selftest-diagnostic-path | 31 | selftest-diagnostic | 30 | selftest-json | 33 |
-| selftest-logical-location | 27 | selftest | 27 | selftests | 32 |
-| sort | 0 | spellcheck | 204 | style | 36 |
-| styled-string | 37 | table | 39 | theme | 33 |
-| tree-widget | 36 | vec | 31 | widget | 35 |
+| box-drawing | 30 | canvas | 31 | common-targhooks | 229 |
+| diagnostic | 77 | diagnostic-color | 1 | diagnostic-format-json | 50 |
+| diagnostic-format-sarif | 69 | diagnostic-format-text | 36 | diagnostic-global-context | 30 |
+| diagnostic-macro-unwinding | 150 | diagnostic-path | 47 | diagnostic-show-locus | 53 |
+| diagnostic-spec | **442** | driver-i386 | 169 | edit-context | 31 |
+| errors | 1 | file-find | 1 | gcc | 231 |
+| gcc-main | 102 | gccspec | 195 | gcc-urlifier | 62 |
+| ggc-none | 28 | hash-table | 29 | hooks | 181 |
+| i386-common | 255 | input | 39 | intl | 30 |
+| json | 37 | json-parsing | 44 | memory-block | 28 |
+| options | 292 | options-urls | 217 | opts | 297 |
+| opts-common | 55 | opts-diagnostic | 89 | opt-suggestions | 132 |
+| prefix | 31 | pretty-print | 80 | ruler | 33 |
+| sbitmap | 31 | selftest | 28 | selftest-diagnostic | 29 |
+| selftest-diagnostic-path | 31 | selftest-json | 33 | selftest-logical-location | 27 |
+| selftests | 31 | sort | 0 | spellcheck | 290 |
+| style | 33 | styled-string | 34 | table | 42 |
+| theme | 36 | tree-widget | 39 | vec | 34 |
+| widget | 39 | | | | |
 
-* sum of per-TU times: **3 795 s**
-* slowest TU: `diagnostic-spec`, **400 s**
-* wall clock for the whole round: **≈13 min** at `JOBS=6` on 8 cores
-* compiled: **54 / 54**, failures: **0**
+* sum of per-TU times: **4 691 s**
+* slowest TU: `diagnostic-spec`, **442 s**
+* wall clock for the whole round: **≈14 min** at `JOBS=6` on 8 cores
+* compiled: **55 / 55**, failures: **0**
 
 ### 3.3 Stage C — link
 
 ```
 [OK] xgcc linked successfully        (script line: "xgcc 链接成功")
-[link] 6 798 unresolved symbols      (script line: "未解析符号 6798 条")
+[link] 0 unresolved symbols          (script line: "未解析符号 0")
 ```
 
 Binary facts:
 
 | Metric | Value |
 |---|---|
-| `xgcc` size | 19 797 664 B |
-| `.text` / `.data` / `.bss` | 17 526 225 / 370 288 / 20 240 B |
+| `xgcc` size | 7 351 376 B |
+| `.text` / `.data` / `.bss` | 5 507 489 / 676 360 / 20 688 B |
 | ELF type | `ELF 64-bit LSB executable, x86-64, dynamically linked` |
-| `obj/` size | 30 MB across 57 objects |
+| `obj/` size | 7 MB across 59 objects |
 
-The 6 798 unresolved names are symbols defined in GCC objects that are **not** in
-the 54-TU driver set (`build1`, `bitmap_clear`, libbacktrace entries, …). `ld`
-warns but links; the dynamic loader binds the ones that some other library
-provides, and anything else stays 0 until a code path actually calls it.
+There are **no** unresolved names: every symbol referenced by the 55 driver
+objects, the dcc-built `libcpp.a` / `libbacktrace.a`, `libiberty.a` and the
+surrogate runtime is defined by something on the link line. The remainder of
+this report records how the last symbols were closed (§5.16, §7.1).
 
 ## 4. Verification results
 
 ### 4.1 Per-TU compile and object checks
 
-* `tu_results.tsv`: all 54 lines read `rc=0`, and the `first-error` column is
+* `tu_results.tsv`: all 55 lines read `rc=0`, and the `first-error` column is
   `<none>` for every TU.
-* `.comment` check (§2) passes for all 54 objects, `genversion.o`,
+* `.comment` check (§2) passes for all 55 objects, `genversion.o`,
   `version_probe.o` and `dccpp_runtime.o`.
 * No TU log contains an `error`/`panic` line: for every name in
   `tu_results.tsv`, `grep -E '^error|panic' log/<tu>.log` is empty
-  (54/54 checked individually; the directory also holds a few stale
+  (55/55 checked individually; the directory also holds a few stale
   oddly-named logs from an earlier debugging session, which are ignored).
 
 ### 4.2 `xgcc --version`
@@ -641,6 +642,70 @@ Evidence: all 54 driver TUs compile and link again (§4.1), and the
 and outside its namespace — still compiles and runs to the same result as g++
 (§4.4).
 
+### 5.16 Closing the last unresolved symbols (2026-11-22 cycle)
+
+The previous cycle ended at 9 unique names. This cycle closes them by fixing
+the causes; the sections below name each source change.
+
+* **GNU `asm` statements in C++** (`parser.rs` → `hir.rs` → `sema.rs` →
+  `lower_ir.rs`; the legacy text path re-emits the statement). `CppStmt::Asm`
+  keeps the template string, the `volatile` flag, named outputs/inputs with
+  their constraint strings and a clobber list. Lowering reuses the existing
+  `InlineAsm` channel, and `constraint_prefers_memory` stays the only judge of
+  `"m"` vs register operands, so `config/i386/driver-i386.cc`
+  (`host_detect_local_cpu`) compiles unchanged.
+* **`T()` is not `T(0)`** ([expr.type.conv]/2). The parser now emits
+  `CppExpr::ValueInit(ty)` for a zero-argument functional cast. A class target
+  goes through zero-argument `build_class_temporary` (implicit default ctor or
+  trivial in-place initialization); a scalar target is a typed zero. This is
+  what removed `std_random_access_iterator_tag_ctor_complete`: the tag class has
+  no `tag(int)` constructor, and `iterator_category()` was being lowered as one.
+* **Implicit move constructor** ([class.copy.ctor]/8-9). `resolve_copy_ctor`
+  used to synthesize a copy constructor whenever the move half was requested.
+  For `styled_string (const styled_string &) = delete` that produced an entity
+  the language deleted while the legal move had none. `ensure_implicit_move_ctor`
+  now synthesizes the `C&&` half, marked through the same
+  `mark_synthesized_copy_move_ctors` write as the copy half.
+* **`abs` overloads and typedef folding.** `<cstdlib>` gained the global and
+  `std::` `abs(int/long/long long)` overloads, and the plain-overload guard
+  (`arg_binds_directly`) now folds typedefs before comparing types. Without the
+  fold, `abs ((ssize_t)…)` in `spellcheck.h` carries the *spelled* type
+  `Class("ssize_t")`, looks like a class conversion and lets the `wi::abs<T>`
+  template win; that instance's body reaches `wi::sub` → `wi_sub_large`, which
+  lives in libbackend and is not on the driver link line.
+* **Lazy-retry field deduplication.** `build_member_var` now reuses the `Field`
+  symbol of the same name in the same class instead of appending a second one.
+  The lazy pull-ahead path may rebuild one `CppDecl::Class` several times; each
+  retry used to append a full field list, and `build_class_abis` lays a class out
+  from its owned symbols. `diagnostic_context` grew 360 → 976 bytes in
+  `diagnostic.o` while other TUs stayed at 360, so `color_init` from
+  `diagnostic.o` read `global_dc + 0x238` past a 360-byte object and crashed the
+  driver at startup.
+* **Vague-definition pruning is now a real fixpoint.** Two bugs were fixed in
+  `opt::drop_unused_cxx_vague_defs`:
+  * reachability scans **every** declaration with a given link name, not just
+    the last one — lazy replay can leave several copies with different bodies;
+  * the ABI-data keep set and the code keep set are iterated together. A vtable
+    that is referenced only by a constructor which *itself* becomes reachable
+    after the first ABI round must still be kept. `diagnostic-format-sarif.o`
+    was the witness: its `diagnostic_text_output_format` constructor stored the
+    address of a stack temporary as the vptr because its `&_ZTV29…` arrived one
+    round too late, and the linker picked that weak copy.
+* **Template type requests stop at function types.** `[temp.inst]/2` only
+  requires declarations for pointer/reference/function positions;
+  `request_type_instances` no longer descends into `MangleType::Function`.
+  `gcc/target.h`'s `bool (*avoid_store_forwarding_p)(vec<store_fwd_info>, …)`
+  therefore no longer instantiates `vec<store_fwd_info>` for layout.
+* **Forward-class placeholders.** The pre-scan reuses the forward symbol for a
+  later definition, and does not create a placeholder when the TU contains the
+  complete definition or the short name is already taken by a complete class
+  (`json.h`'s `class string;` vs `std::string`; `hard-reg-set.h`'s
+  `class simplifiable_subreg;` still gets its placeholder).
+* **TU list.** `config/i386/driver-i386.cc` joins the list
+  (`$(EXTRA_GCC_OBJS)`); `gcc-attribute-urlifier.cc` stays out because the real
+  `xgcc` link line does not contain it, and the unused `attribute_urlifier`
+  vtable is now dropped by the pruning pass.
+
 ## 6. Reproduce
 
 ```bash
@@ -654,12 +719,12 @@ cd /root/dcc && cargo build --release -j8
 # 1. quick gate (build + test baseline + surrogate header ODR/link)
 bash scripts/gcc_blockers_gate.sh --no-gcc
 
-# 2. full round: 54 driver TUs + ld link + xgcc --version (≈13 min at JOBS=6)
+# 2. full round: 55 driver TUs + ld link + xgcc --version (≈14 min at JOBS=6)
 JOBS=6 OUT=$OUT bash scripts/build_gcc_with_dcc.sh
 
 # 3. read the trail
-cat $OUT/tu_results.tsv            # expect 54 × rc=0
-cat $OUT/report.txt                # expect the "[DONE] …" line (full dcc-only gcc build achieved)
+cat $OUT/tu_results.tsv            # expect 55 × rc=0
+cat $OUT/report.txt                # expect "[link] 0 unresolved symbols" and the "[DONE] …" line
 $OUT/xgcc --version                # expect rc=0, "xgcc (GCC) 15.3.0"
 
 # 4. compile and run C programs with the dcc-built driver
@@ -677,19 +742,19 @@ and each is under 30 lines.
 ## 7. What is not verified / known gaps
 
 * **`cc1` / `cc1plus` are not dcc-built.** Without `-B` the driver cannot compile
-  any input: it tries to execute `cc1`, fails, and enters `fatal_error`, which
-  currently crashes inside the diagnostics subsystem (next bullet). Stage D
+  any input: it tries to execute `cc1`, fails, and enters `fatal_error`. Stage D
   therefore proves the **driver**, not dcc's C code generation — the C front end
-  is the host one. See §7.1: the link-time unresolved-symbol debt is now down to
-  **9 unique names**, and how each one arises is recorded there.
-* **`diagnostic_context` has three different layouts across the 54 TUs.** The
-  offset of `m_output_sinks` in the weak constructor is `0x138` in most TUs,
-  `0x178` in `diagnostic-macro-unwinding.o` and `gcc-urlifier.o`, and `0x238` in
-  `diagnostic.o`. The linker picks one weak constructor; call sites compiled with
-  another layout then read garbage (`supports_fnotice_on_stderr_p` walks a bogus
-  sink pointer and calls 0). This is what crashes `xgcc -v` and the missing-`cc1`
-  error path. Closing it means making layout computation independent of per-TU
-  state; the successful compile path does not touch it.
+  is the host one. See §7.1: the link-time unresolved-symbol debt is now **0**.
+* **`diagnostic_context` layout divergence is fixed, but the mechanism that
+  caused it is only guarded, not removed.** dcc computes a class layout from the
+  symbols owned by that class, and the lazy pull-ahead path can rebuild the same
+  `CppDecl::Class` more than once; every retry used to append a fresh set of
+  `Field` symbols (`diagnostic_context` was 360 B in most TUs, 488 B in
+  `diagnostic-macro-unwinding.o`/`gcc-urlifier.o`, 976 B in `diagnostic.o`).
+  Field registration now reuses the symbol of the same name in the same class,
+  so all TUs agree (360 B / `m_output_sinks` at `0x138`) and `xgcc --version`
+  runs. Any *new* non-idempotent registration added to the retry path would
+  reintroduce the same class of bug.
 * **The test baseline is empty on this tree.** After the fixes recorded here the
   suite reports **0** failing test names and `scripts/baseline_test_failures.txt`
   is empty; the gate still compares against that file, so any future regression
@@ -701,8 +766,8 @@ and each is under 30 lines.
 * **Weak-symbol merging is permissive.** `-z muldefs` lets the linker keep the
   first of several strong constant definitions. This is correct for value-equal
   compile-time constants, but an ODR violation between TUs would be silently
-  merged rather than diagnosed. The `diagnostic_context` case is the visible
-  instance of the same class of problem.
+  merged rather than diagnosed. The fixed `diagnostic_context` case was the
+  visible instance of the same class of problem.
 * **The C++ runtime is a surrogate.** Driver code is compiled against
   `src/cpp/stdlib/headers/*` and `dccpp_runtime.c` (`dccpp_string_*`, …), not
   against the libstdc++ ABI. The driver only exchanges C ABI data with `cc1`,
@@ -713,44 +778,47 @@ and each is under 30 lines.
 * **Only x86-64 host builds are exercised.** Cross-compilation and 32-bit hosts
   are out of scope for this report.
 
-## 7.1 Unresolved symbols: 6 779 → 9 (2026-11-22)
+## 7.1 Unresolved symbols: 6 779 → 0 (2026-11-22)
 
 `ld --warn-unresolved-symbols` used to report **6 779** lines (213 unique names).
-After this round the same link reports **13 lines / 9 unique names**, and all
-54 driver TUs compile. The big drops came from fixing the causes rather than
-adding definitions:
+The 2026-11-22 full round links with **0** unresolved references, and all 55
+driver TUs compile. Every drop came from fixing a cause in dcc, not from adding
+definitions or stubs:
 
 | Cause | Fix |
 |---|---|
-| C++ `inline`/template definitions were emitted for **every** inline body in every TU (2 988 defs in `diagnostic-spec.o`, host `g++` 14), pulling libbackend symbols (`build1`, `mode_for_size`, `ggc_*`, …) into the link | new `opt::drop_unused_cxx_vague_defs` (reachability fixpoint from hard roots) + internal `static` bodies with no reference; runs only on the C++ native path |
+| C++ `inline`/template definitions were emitted for **every** inline body in every TU (2 988 defs in `diagnostic-spec.o`, host `g++` 14), pulling libbackend symbols (`build1`, `mode_for_size`, `ggc_*`, …) into the link | `opt::drop_unused_cxx_vague_defs` (reachability fixpoint from hard roots) + internal `static` bodies with no reference; runs only on the C++ native path |
 | Namespace-scope out-of-class `inline` definitions were emitted strong; out-of-class member `inline` with an **elaborated return type** (`inline enum E C::f()`) lost the inline bit | parser/sema linkage joins (`CxxLinkage::from_decl` + `pending_decl_spec`) |
 | `__attribute__((alias("…")))` was dropped by the C++ parser (`ggc-none.cc`'s four aliases) | alias/weak carried through `CppDecl` → `CxxSymbol` → forced `body:None` alias decl (codegen already supported it) |
 | Deferred template member bodies were re-deferred during drain and overwritten by `= pool` (366 lazy builds, 0 definitions in `diagnostic-path.o`) | drain restores the defer flag, `draining_deferred_bodies` guard, requeue-to-fixpoint, `build_decl_lazy` save/restore |
-| libcpp/libbacktrace were host-built archives; dcc's flat C++ link names do not match Itanium names | both libraries are now compiled by dcc (`build_libcpp` / `build_libbacktrace`); `lex.cc` uses upstream's portable `search_line_acc_char` branch via `GCC_VERSION=4000`, `line-map.cc` gets the two rival declarations it does not include |
+| libcpp/libbacktrace were host-built archives; dcc's flat C++ link names do not match Itanium names | both libraries are compiled by dcc (`build_libcpp` / `build_libbacktrace`) |
 | C++ front end gaps hit while compiling libcpp: `mutable` aggregate sub-field write, const/non-const member overload fallback, function-local typedef name not registered, reference-to-array declarators | sema/parser fixes, each with a regression test |
 | C gaps hit while compiling libbacktrace: base-type `const` lost on the 2nd+ declarator, `NULL (void*)` to function pointer rejected | parser fixes |
 | Duplicate function definitions from lazy replay (38 copies of one symbol in `diagnostic-path.o`) | native emits one entry per link name |
+| `gcc-attribute-urlifier.cc`'s `attribute_urlifier` vtable kept the `targetm` slot alive even though no driver object constructs the class | weak `_ZTV`/`_ZTI`/`_ZTS` data that nothing references is dropped whole (§5.16) |
+| `config/i386/driver-i386.cc` (`host_detect_local_cpu`) could not be compiled: GNU `asm` statements in C++ | `CppStmt::Asm` parsed into HIR and lowered onto the existing `InlineAsm` channel (§5.16) |
+| `driver-i386.cc` also failed on `struct vector_costs *(*create_costs)(…)` class members | declarator disambiguation for elaborated-type-specifier + function pointer (§5.16) |
+| `std_random_access_iterator_tag_ctor_complete`: `T()` was lowered as `T(0)` | `CppExpr::ValueInit` (`[expr.type.conv]/2`) and zero-argument temporary construction (§5.16) |
+| `text_art::styled_string` move construction had no entity (`copy ctor = delete`) | implicit move constructor synthesized when the move half is requested (§5.16) |
+| `wi_sub_large`: `spellcheck.h`'s unqualified `abs((ssize_t)…)` was hijacked to the `wi::abs<T>` function template | `abs` overloads in the `<cstdlib>` surrogate + typedef folding in the plain-overload guard (§5.16) |
+| `std::pair<mem_location*, vec_usage>` default constructor / `widest_int_storage` ctor instances | `ValueInit` + trivial in-place initialization gates; verified on `vec.o` |
+| `diagnostic_context_add_sink_…` / `_set_output_format_…` (one instance, two link names), `diagnostic_text_output_format_print_path` | flat class-instance names, one entry per link name, and the `opts-diagnostic` deferred-body fixes from the previous cycle |
+| `diagnostic_context` had **three different layouts** across TUs (360 vs 488 vs 976 bytes) and `color_init` in `diagnostic.o` read `global_dc + 0x238`, past the 360-byte object | lazy-retry now reuses field symbols instead of appending a second field list; all TUs agree on 360 bytes / `m_output_sinks` at 0x138 |
+| `gcc-urlifier`/`diagnostic-macro-unwinding` layout variants | same fix; verified with `nm -S` (`global_diagnostic_context` = 0x168) and the generated offset in `diagnostic.o` |
 
-The 9 remaining names and the exact reason each is still open:
+The layout fix is the one that turned a link that merely *warned* into a driver
+that *runs*: `xgcc --version` now prints the three-line banner with rc=0 (§4.2),
+and stage C ends with `[DONE] 完整 dcc-only gcc 构建达成`.
 
-| Symbol | Why it is still unresolved |
-|---|---|
-| `attribute_urlifier_get_url_for_quoted_text_PKcmK` | defined in `gcc/gcc-attribute-urlifier.cc` (in `OBJS-libcommon`, missing from the TU list); that TU currently fails on `unknown class type: simplifiable_subreg` during a header template instantiation |
-| `host_detect_local_cpu` | `EXTRA_GCC_OBJS = driver-i386.o`; `driver-i386.cc` currently fails on an out-of-class conversion-operator template definition (`poly_int<N,C>::operator C () const`) |
-| `diagnostic_context_add_sink_…` / `_set_output_format_…` | `opts-diagnostic.o` deduces `auto sink` from `output_factory::make_sink` with a namespace-prefixed type name (`gcc_diagnostics_output_spec_…`); `diagnostic.o` defines the same member under the plain `unique_ptr` name |
-| `__dcc_template_std_pair_p_mem_location_p_vec_usage_ctor_complete` | template ctor instance used by `vec.o` but its definition is not emitted there (deferred-body requirement check) |
-| `__dcc_template_widest_int_storage_n131072_ctor_base_RKl`, `__dcc_tplfn_wi_neg_86_long` | same template-instantiation gap (`opts.o`, `spellcheck.o`) |
-| `std_random_access_iterator_tag_ctor_complete`, `text_art_styled_string_ctor_complete_RKCtext_art_styled_string` | implicit copy/default ctor used in another TU but only the defining TU could emit it |
-| `diagnostic_text_output_format_print_path_RKCdiagnostic_path` | defined in `diagnostic-path.cc`; see the known defect below |
-
-**Known defect (must be fixed before trusting the driver):** `diagnostic-path.cc`'s
-lazy replay can attribute a function body to the wrong symbol. 73 weak inline
-functions in `diagnostic-path.o` have bodies of the wrong size (e.g.
-`pp_prefixing_rule` 913 B instead of 54 B — the body is another function's
-cleanup tail). `build_gcc_with_dcc.sh` puts that object last on the link line so
-the linker keeps the correct copy from the other TUs; this makes
-`xgcc --version` work but is a build-order mitigation, not a fix. The same
-mechanism can miscompile ordinary C++ input.
+**Known defect (still open):** `diagnostic-path.cc`'s lazy replay can attribute
+a function body to the wrong symbol. 73 weak inline functions in
+`diagnostic-path.o` have bodies of the wrong size (e.g. `pp_prefixing_rule`
+913 B instead of 54 B — the body is another function's cleanup tail).
+`build_gcc_with_dcc.sh` still puts that object last on the link line so the
+linker keeps the correct copy from the other TUs. The pruning pass now scans
+**all** same-name declarations (not just the last one), so this duplication can
+no longer hide a live reference, but the body-attribution defect itself remains
+and can miscompile ordinary C++ input.
 
 ## 8. Negative results (tried and not adopted)
 
