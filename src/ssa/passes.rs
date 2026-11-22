@@ -3453,7 +3453,16 @@ fn operand_identity(o: &Operand) -> String {
             format!("#f{:?}{}", f, type_tag_of(ty).unwrap_or_default())
         },
         Operand::Str(s, elem) => {
-            format!("#s{}:{}", s.len(), type_tag_of(elem).unwrap_or_default())
+            // 字符串字面量的身份是**内容**，不是长度：`"ul_gt_ll_neg"` 与
+            // `"ll_lt_ul_neg"` 同为 12 字节，只按长度做值号会让 GVN 把后一枚
+            // 的地址当成前一枚的公共子式复用（实测 -O2 把整条 printf 的 tag
+            // 参数都印成第一枚串，值全对、标签全错）。`const_str_id` 就是
+            // 发射侧给字符串标签用的那枚内容哈希，两边同一真源。
+            format!(
+                "#s{}:{}",
+                crate::const_eval::const_str_id(s),
+                type_tag_of(elem).unwrap_or_default()
+            )
         },
         Operand::SymAddr(n, _) => format!("#sym{n}"),
         Operand::FnAddr(n, _) => format!("#fn{n}"),

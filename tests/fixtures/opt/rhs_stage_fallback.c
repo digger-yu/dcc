@@ -29,15 +29,20 @@ register long pin_r8 asm ("r8");
 static long arr[24];
 static long gv;
 
-/* 退路一 (dead-dst): 一层嵌套, 池里还有空闲号。 */
+/* 退路一 (dead-dst): 一层嵌套, 池里还有空闲号。
+   空 asm 的作用只是让帧规划为本函数预留整池（`compute_callee_plan`：含 asm ⇒
+   0x0F），否则没有变量家的函数连一个「空闲池号」都不会被规划出来，这条退路
+   在夹具里根本走不到。asm 本身不改任何值。 */
 long shallow_sum (long k, long m)
 {
+  __asm__ volatile ("" ::: "memory");
   return k + (k * 3 + (k - 1) * (k + 2) + ((k ^ 5) * (m + 7)));
 }
 
 /* 退路二 (borrow-rcx): 深右嵌套把池占满, 并把每种整数运算都放进借用窗口里。 */
 long deep_mix (long k, long m)
 {
+  __asm__ volatile ("" ::: "memory");
   long p = k | (m & (k + (m << 2) + (k >> (m & 7))));
   long q = (p % (k | 1)) + (p / (m | 1));
   long r = (p & 0xFFFF) | (q ^ (p - q));

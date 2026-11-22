@@ -4298,6 +4298,11 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         deliver_addr: bool,
     ) -> Result<Operand, LowerIrError> {
         use UnaryOp::*;
+        // `D528` [expr.ass]/6: 成员自增自减同样是写, 基数必须是可修改的 lvalue
+        // (`++ fq ().w` 的基数 `fq ()` 是 prvalue, g++ 拒)。
+        if let Some(bad) = self.member_base_offending_rvalue(object_id)? {
+            return Err(self.reject_member_store_on_rvalue_base(bad, field_id));
+        }
         // D512 + D521 [expr.pre.incdec]/1: **两轨共用一位基数** —— 都走地址那一圈
         // (`member_base_by_addr`), 因为「读旧值」与「写回」说的是同一格。修前非位域那一支
         // 走 `lower_field_access` + `lower_field_store`, 两座各自叫一次 `lower_member_object`
@@ -5916,6 +5921,14 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
     ) -> Result<Operand, LowerIrError> {
         // 分解为: tmp = lhs op rhs; lhs = tmp
         let lhs_expr = self.get_expr(lhs_id)?;
+        // `D528` [expr.ass]/6: 左侧是成员访问时, 基数必须是可修改的 lvalue ——
+        // 复合赋值的 `Field` 臂直接取 `&o.f` 读写, 不走 `lower_assign` 那道门,
+        // 于是 `fq ().w += 7` 被收下 (g++ 拒)。这一问与两个写入口同源。
+        if let HirExprKind::FieldAccess { object, field } = &lhs_expr.kind {
+            if let Some(bad) = self.member_base_offending_rvalue(*object)? {
+                return Err(self.reject_member_store_on_rvalue_base(bad, *field));
+            }
+        }
         // D75: 左侧是返回引用的调用时不能这样分解, 见
         // `lower_ref_lvalue_compound_assign` 的两条理由。
         if let Some(referent) = ref_lvalue_designated_addr(&lhs_expr) {
@@ -8591,6 +8604,25 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             ],
         ))));
 
+        // 空指针源直接交 null，不进 runtime ([expr.dynamic.cast]/2)。
+        // 这不仅是标准要求：libstdc++ 的 `__dynamic_cast` 各版本并不都在入口
+        // 判空（旧版首条指令就是 `mov (%rdi),%rdi` 解引用 src 取 vptr），实现在
+        // 它那侧崩掉还是在我们这侧短路，按 [expr.dynamic.cast]/2 本来就该由调用方
+        // 先判 —— g++ 也是这么编的。
+        let src_lowered_ty = self.lowerer.lower_type(src_ty)?;
+        let nonnull = self.normalize_truth(object.clone(), &src_lowered_ty);
+        let call_bb = self.unique_bb("dyn_cast_call");
+        let null_bb = self.unique_bb("dyn_cast_null");
+        let merge_bb = self.unique_bb("dyn_cast_merge");
+        self.set_term(Terminator::Branch {
+            cond: nonnull,
+            t: call_bb.clone(),
+            f: null_bb.clone(),
+        });
+
+        // 非空分支: 调用 __dynamic_cast。
+        self.current_bb = call_bb;
+
         // 构造参数
         // 1. object 指针（转为 void*）
         let void_ptr_ty = Type::Ptr(Box::new(QualType::new(Type::Void)));
@@ -8653,7 +8685,24 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         };
         self.push_inst(cast_result);
 
-        Ok(Operand::Var(dest))
+        let result_base = self.fresh_logical_base("dyncast");
+        self.push_branch_result(&result_base, result_ty, Operand::Var(dest));
+        self.set_term(Terminator::Jump(merge_bb.clone()));
+
+        // 空指针分支: 结果是 null。
+        self.current_bb = null_bb;
+        self.push_branch_result(&result_base, result_ty, Operand::Int(0));
+        self.set_term(Terminator::Jump(merge_bb.clone()));
+
+        // 汇聚点: 两条路径写进同一基名的 C 局部, 读取按名字落回它 (与
+        // `lower_conditional` / 短路同一口径, 不需要 phi)。
+        self.current_bb = merge_bb;
+        Ok(Operand::Var(SsaVar {
+            base: result_base,
+            version: 0,
+            ty: result_ty.clone(),
+            span: dummy_span(),
+        }))
     }
 
     // --- construct / destroy ---

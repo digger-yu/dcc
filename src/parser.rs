@@ -789,6 +789,10 @@ pub struct Parser<'a> {
     // 圈里那枚 `storage.is_typedef` 读不到它）。逐串清零由 `begin_specifier_run` 管。
     d958_typedef_written: bool,
     decl_attrs: ParsedAttrs,                   // 类型说明符之间出现的 GNU 属性
+    /// 🔴 `D777` 残面（`A12`）：本串说明符里**逐字写过** `_Noreturn` 那一枚拼写。
+    /// 空声明那一问要按它把 gcc 的 `error: ‘_Noreturn’ in empty declaration` 交出来 ——
+    /// 属性拼法 `__attribute__((noreturn))` 空声明时 gcc 只警告，两枚拼写不许混为一谈。
+    d777_noreturn_spec_written: bool,
     decl_auto_type: bool,                      // __auto_type：类型由初始化表达式推导
     // D688：本条声明的说明符串里，`auto` 是**写在 storage class 那一格**还是**推导那一格**。
     // gcc 的门在 `declspecs_add_scspec` 的 RID_AUTO 臂（方言旗 + 有没有吃过类型说明符），
@@ -1050,6 +1054,7 @@ impl<'a> Parser<'a> {
             decl_storage: StorageClass::default(),
             d958_typedef_written: false,
             decl_attrs: ParsedAttrs::default(),
+            d777_noreturn_spec_written: false,
             decl_auto_type: false,
             d688_auto_written: false,
             allow_named_type: false,
@@ -8704,13 +8709,26 @@ self.fold_array_dim(e)
     }
 
     /// D677 唯一收口: `;` 就在眼前 ⇒ 这是一条空声明, 收下并 warn, 不产生任何 Decl。
+    ///
+    /// `D777`（`A12`）：唯一例外是说明符串里**逐字**写过 `_Noreturn` —— gcc 四档都交
+    /// `error: ‘_Noreturn’ in empty declaration`（属性拼法只警告，见字段注释）⇒ 这里
+    /// 改用硬错、不再补那条 warning（本站这一格只交一句，与既有格数一致）。
     fn eat_empty_declaration(&mut self) -> bool {
         if !self.declarator_may_be_empty() {
             return false;
         }
         let sp = self.cur.span.clone();
-        self.diags
-            .push(Diagnostic::warn("W0503", Self::useless_type_name_msg(), sp));
+        if self.d777_noreturn_spec_written {
+            self.d777_noreturn_spec_written = false;
+            self.diags.push(Diagnostic::err(
+                "E0004",
+                Self::empty_decl_msg(EmptyDeclMsg::InEmptyDecl("_Noreturn".to_string())),
+                sp,
+            ));
+        } else {
+            self.diags
+                .push(Diagnostic::warn("W0503", Self::useless_type_name_msg(), sp));
+        }
         self.advance(); // ;
         true
     }
@@ -9015,6 +9033,8 @@ self.fold_array_dim(e)
         // 🔴 `D958`：`typedef` 那一枚事实同样按串记 ⇒ `constexpr int a; typedef constexpr int T;`
         // 这类邻着的两条声明不许互相污染（反面锚见 `gen_d958.py` 的锚表）。
         self.d958_typedef_written = false;
+        // 🔴 `D777`：`_Noreturn` 拼写同样按串记（空声明那一问只认本条写下的那一枚）。
+        self.d777_noreturn_spec_written = false;
         // 🔴 `D869`：逐圈旗、说明符那一枚 typedef 的旗、以及折叠座记下的「元素写下成 `[]`」那一格
         // 都只属于**这一串**说明符 ⇒ 上一条声明读不到数就不许递给下一条。
         self.d1009_had_star_dim = false;
@@ -13806,6 +13826,7 @@ self.fold_array_dim(e)
                 // 防止执行流落入后续代码
                 TokKind::Ident if self.cur.text == "_Noreturn" => {
                     self.decl_attrs.is_noreturn = true;
+                    self.d777_noreturn_spec_written = true;
                     self.advance();
                 },
                 // _Thread_local / __thread：线程局部存储
@@ -15230,6 +15251,7 @@ self.fold_array_dim(e)
                 // _Noreturn: 函数说明符, 可出现在基类型之后 (`void _Noreturn f()`)
                 TokKind::Ident if self.cur.text == "_Noreturn" => {
                     self.decl_attrs.is_noreturn = true;
+                    self.d777_noreturn_spec_written = true;
                     self.advance();
                 },
                 // _Thread_local / __thread: 存储类, 可出现在类型之后
@@ -25155,8 +25177,9 @@ mod tests {
         );
         assert_eq!(
             code.matches("Self::empty_decl_msg(").count(),
-            6,
-            "D678: 措辞的一份副本 = 座里那六条答案路径，多一条就是句子在别处被手写"
+            7,
+            "D678: 措辞的一份副本 = 座里那六条答案路径 + `D777` 的 `_Noreturn` 空声明一条 \
+             （它同样走这一份措辞，不在别处手写句子）"
         );
         assert_eq!(
             code.matches("fn empty_decl_spec_role(").count(),

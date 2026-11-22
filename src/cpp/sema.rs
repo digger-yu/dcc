@@ -5843,14 +5843,9 @@ impl Sema {
             None => return Ok(()),
             Some(o) => ClassId::from(o),
         };
-        // D216: 访问控制在 C++→C 转译里是**语义层面的无操作** —— 生成的 C 直接访问
-        // 结构体字段, 与 C++ 的 private/protected 无关。作为转译器, 这里不再把越权访问
-        // 当作硬错误阻断整个 TU (否则 GCC 这类大量使用 friend 跨类访问的代码根本无法
-        // 转译)。严格访问控制是编译器语义, 转译器通常不做; 这里选择放行。
-        //
         // [class.friend]: 友元有访问权但**不是**成员。它与属主类的联系只能靠符号 id
-        // 建立 —— 在「类外给出的那份友元定义」里, 词法上下文 (`current_class`) 根本不是
-        // 属主类, 只看词法上下文就会把合法访问判成越权。
+        // 建立 —— 在「类外给出的那份友元定义」里, 词法上下文 (`current_class`) 根本
+        // 不是属主类, 只看词法上下文就会把合法访问判成越权。
         if self.current_fn_is_friend_of(owner, access) {
             return Ok(());
         }
@@ -5859,8 +5854,25 @@ impl Sema {
         if self.using_path_grants(via, owner, access, name, member) {
             return Ok(());
         }
+        // D216: 旧 C++→C 转译路径曾把访问控制整条放行（生成的 C 直接访问结构体
+        // 字段）。native 是唯一产物路径后，放行与 [class.access] 直接冲突，也让
+        // 跨模块 TU 的 `private`/`protected` 成员失去约束（M28.3 的 BMF 访问级
+        // 就是为这一问落的地）。这里按标准判定：类内/嵌套/派生 protected/友元
+        // 四条合法路径之外的越权访问一律交硬错，消息点名成员与访问级。
+        let access_msg = || -> String {
+            let lvl = match access {
+                Access::Private => "private",
+                Access::Protected => "protected",
+                Access::Public => "public",
+            };
+            let cls = self
+                .get_symbol(owner.as_symbol())
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("<class#{}>", owner.0));
+            format!("'{}' is a {} member of '{}'", name, lvl, cls)
+        };
         match self.current_class {
-            None => Ok(()),
+            None => Err(access_msg()),
             Some(ctx) => {
                 if ctx == owner {
                     return Ok(());
@@ -5875,7 +5887,7 @@ impl Sema {
                 if access == Access::Protected && self.is_base_of(owner, ctx) {
                     return Ok(());
                 }
-                Ok(())
+                Err(access_msg())
             },
         }
     }
@@ -39524,11 +39536,12 @@ struct E { A a; C c; Node n; };
         }
         let denied =
             "struct Cat {\nprivate:\n    int secret;\n};\nint peek(Cat c) { return c.secret; }";
-        // D216: C++→C 转译器不把访问控制当硬错误 —— 生成的 C 直接访问结构体字段, 可见性
-        // 级别无关紧要。GCC 等大量依赖 friend 跨类访问的代码必须能转译, 故越权访问放行。
+        // D216 收口: native 是唯一产物路径后访问控制按标准判定 —— 自由函数读
+        // private 必须硬错，消息点名成员与访问级。
+        let err = hir_of_src(denied).expect_err("越权访问必须被拒");
         assert!(
-            hir_of_src(denied).is_ok(),
-            "越权访问在转译器下应被放行 (字段访问在 C 里是直接的)"
+            err.contains("secret") && err.contains("private"),
+            "拒绝句要点名成员与访问级: {err}"
         );
     }
 
@@ -39583,11 +39596,9 @@ protected:
 };
 \
                       int f(D& d) { return d.p; }";
-        // D216: 转译器不强制访问控制, 越权访问放行 (见 access_check_allows... 注释)。
-        assert!(
-            hir_of_src(denied).is_ok(),
-            "越权访问在转译器下应被放行"
-        );
+        // D216 收口: 再导出仍是 protected ⇒ 自由函数读它必须被拒。
+        let err = hir_of_src(denied).expect_err("protected 再导出对自由函数仍须拒绝");
+        assert!(err.contains("protected"), "拒绝句要点名访问级: {err}");
     }
 
     /// using 声明不能把基类的 private 洗成 public ([access.subo]/1: 再导出不得越过
@@ -39601,11 +39612,9 @@ public:
 };
 \
                       int f(D& d) { return d.q; }";
-        // D216: 转译器不强制访问控制, 越权访问放行 (见 access_check_allows... 注释)。
-        assert!(
-            hir_of_src(denied).is_ok(),
-            "越权访问在转译器下应被放行"
-        );
+        // D216 收口: using 声明洗不掉基类 private ⇒ 访问必须被拒。
+        let err = hir_of_src(denied).expect_err("基类 private 不许被 using 洗成 public");
+        assert!(err.contains("private"), "拒绝句要点名访问级: {err}");
     }
 
     /// 构造函数体写在 `virtual` 成员函数**之前**时的 vptr 回归
