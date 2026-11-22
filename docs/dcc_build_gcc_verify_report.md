@@ -1,6 +1,6 @@
 # DCC — GCC 15.3.0 driver (`xgcc`, x86-64): build & verification results
 
-**Status (2026-11-21).** The 54 translation units that make up the `xgcc` driver are
+**Status (2026-11-22).** The 54 translation units that make up the `xgcc` driver are
 compiled **only by dcc**, linked by `ld`, and the resulting binary reports
 `xgcc (GCC) 15.3.0` with exit code 0. The driver also compiles and runs real C
 programs end to end (`hello.c`, `calc.c` at `-O2 -Wall`; program output is
@@ -15,6 +15,10 @@ is usable (§5.10–§5.12): a dropped `vec<T>::iterate` overload (invisible fro
 that made the driver loop forever on any input file, and a class
 copy-initialization lowered as a byte copy that double-freed `std::string`.
 §5.1–§5.9 are the earlier rounds that brought the 54 driver TUs to 54/54.
+The latest round (§5.14–§5.15) restores C++ access control on the native path —
+with `friend class`/`friend struct` and function-local classes — and makes a
+template function instance keep one link name no matter which namespace it lands
+in; the regression baseline is now **empty** (§4.5).
 Two remaining gaps are documented in §7: `cc1` is not dcc-built, and
 `diagnostic_context` currently has three different layouts across the 54 TUs
 (0x138 / 0x178 / 0x238 for `m_output_sinks`), which crashes `xgcc -v` and the
@@ -24,7 +28,7 @@ missing-`cc1` error path.
 
 | Item | Value |
 |---|---|
-| dcc | this repository at `ba9ad7c5`; `cargo build --release -j8` → `target/release/dcc` (`dcc 0.1.0`) |
+| dcc | this repository at `386adc97`; `cargo build --release -j8` → `target/release/dcc` (`dcc 0.1.0`) |
 | GCC | 15.3.0 source tree `/root/gcc-15.3.0` (`gcc/BASE-VER` = 15.3.0); configured host tree `/root/gcc-15.3.0/build` |
 | Build dir | `/root/gcc-15.3.0/build-dcc-only` (54 driver objects + `genversion.o` + `version_probe.o` + `dccpp_runtime.o`) |
 | Compiler flags | `-std=gnu++14 -Ulikely -Uunlikely -DIN_GCC -fno-exceptions -fno-rtti -DHAVE_CONFIG_H`, plus the `-I` set taken from `gcc/Makefile` (script §3) |
@@ -263,7 +267,7 @@ the link flow; see §7 for the `cc1`-less case.)
 ```
 $ bash scripts/gcc_blockers_gate.sh --no-gcc
 [1] cargo build --release              OK
-[2] cargo test --release vs baseline   baseline 169 / current 169 — no new failures
+[2] cargo test --release vs baseline   baseline 0 / current 0 — no new failures
 [3] shim_header_odr_check.sh           PASS=53 FAIL=0; single-TU OK; two-TU link OK,
                                        multiple definition=0
 [4] 54-TU build                        skipped (--no-gcc)
@@ -273,15 +277,15 @@ overall gate verdict                   PASS
 (The gate script itself prints its labels in Chinese; the readings above are
 translated. Its last line is `总判据 / 全部通过` = "overall verdict / all passed".)
 
-**State of `[2]`.** The lib test target builds again (`babeea7f`). The suite comes
-out at **169** failing test names on this tree, and `scripts/baseline_test_failures.txt`
-was refreshed to exactly that set (`ba9ad7c5`); the previous 97-entry baseline
-predated `d466cb99`, after which the test target did not compile at all. The
-gate's parser was repaired in the same commit: it reads only the first
-`failures:` block (4-space indent, no internal whitespace, stopping at the blank
-line) instead of swallowing assertion output, and `[2]` now fails outright when
-the log contains `could not compile` — previously a build failure produced an
-empty list and a vacuous "no new failures".
+**State of `[2]`.** The baseline file (`scripts/baseline_test_failures.txt`) is
+now **empty**: the suite has no failing test names on this tree, and `[2]` reads
+`基线失败 0 条 / 本次失败 0 条`. The gate still keeps the file (empty rather than
+absent) so that any future regression is reported as a *new* failure instead of
+being silently swallowed by a missing baseline. The parser fix from the previous
+round is still in force: `[2]` reads only the first `failures:` block (4-space
+indent, no internal whitespace, stopping at the blank line) instead of swallowing
+assertion output, and it fails outright when the log contains `could not
+compile`.
 
 ## 5. Defects fixed in this cycle
 
@@ -501,6 +505,81 @@ Verification after the redesign:
 * the full suite reports the same **169** failing test names as a reference
   worktree at `8c0966ad` that carries only the test-target fix `babeea7f` —
   0 introduced, 0 lost (§7).
+
+### 5.14 Access control restored: friends, local classes, overload keys
+
+The native path had inherited a blanket "members are always accessible" rule
+from the old C→C translation path (the generated C had to touch fields
+directly). Once native became the only output path, that permission silently
+defeated `private`/`protected` — the cross-TU module test that requires a
+rejection was green for the wrong reason, and three `D216` unit tests were
+written to expect acceptance.
+
+* `check_member_access` now implements [class.access]: the four legal paths
+  (same class, nested class reading its outer class, derived class reading a
+  `protected` base member, friend) pass, everything else returns
+  `'X' is a private/protected member of 'C'`.
+* `friend class X;` / `friend struct X;` (qualified names included) used to be
+  parsed and thrown away, so a friend class could not reach the private
+  members it is entitled to (`profile-count.h`, `hash-table.h`). The parser now
+  carries the name as a sentinel member; sema records it in
+  `ClassInfo::friend_classes`, and the access check lets member functions of a
+  friend class through ([class.friend]/1 — friendship is neither inherited nor
+  transitive).
+* A class defined inside a function body is hoisted to file scope by the
+  parser, which loses the enclosing function's access rights
+  ([class.local]/1). The hoist leaves a sentinel member; sema marks
+  `ClassInfo::is_local`, and the access check accepts a context whose owner
+  chain contains such a class. A local class cannot escape its TU, so this
+  approximation cannot open a module interface.
+* The class body's `member_access` table keyed **functions by bare name**, so
+  two same-name overloads with different access levels overwrote each other
+  (`hash-table.h`: public `is_empty ()`, private `is_empty (value_type &)`).
+  Function keys now include the parameter text, member-template wrappers are
+  unwrapped, and a name-only fallback keeps synthesized members (whose written
+  parameter text can differ) from being misjudged as private.
+
+Evidence: `cpp_module_cross_tu_private_access_rejected` and the three `D216`
+unit tests now pass with the rejecting expectation, and all 54 driver TUs still
+compile (§4.1).
+
+### 5.15 One instance, one link name (pretty-print, opts-diagnostic)
+
+A function template instance is emitted under a flat, TU-unique C name
+(`__dcc_tplfn_<template>_<candidate>_<arguments>`), but `compute_linkage_name`
+still prefixed the namespace of the declaration's scope. The same
+specialization could therefore exist as two symbols: the definition (placed by
+its first use point inside namespace `N`) computed `N___dcc_tplfn_…`, while a
+top-level declaration computed `__dcc_tplfn_…`.
+
+`gcc/pretty-print.cc` hit the consequence through two independent uses of
+`va_heap::reserve<char const*>`: one inside `pp_markup`, one inside the
+top-level `vec_safe_reserve` instance. The D244 placement cap hoisted the
+top-level caller above the `pp_markup` node, so its call was emitted before the
+instance existed and failed with
+`'__dcc_tplfn_va_heap_reserve_494_p_c_char' not found in qualified name`.
+`gcc/opts-diagnostic.cc` failed on the analogous `std::forward` instance.
+
+Fix, in two parts:
+
+* `compute_linkage_name` returns the flat name for `__dcc_tplfn_*` functions
+  ([temp.type]/1: one specialization, one entity; the namespace is a placement
+  detail, not part of the instance's identity), and instance call sites are
+  always spelled as **bare** names. Bare lookup from the use point walks
+  outward, so it finds the instance whether it lands in the enclosing namespace
+  or at file scope.
+* When a later request for an already-created instance comes from outside the
+  namespace that received its definition, a declaration-only twin is emitted at
+  the caller's position with a dependency edge from the caller. The edge both
+  orders the declaration first and lets the caller's placement cap flow down to
+  it, so the declaration can never end up after the use that needs it. This is
+  the same mechanism as the existing D288 declaration twin, extended to
+  cross-namespace uses.
+
+Evidence: all 54 driver TUs compile and link again (§4.1), and the
+`d391_enum_param_template` g++ cross-check fixture — a template used both inside
+and outside its namespace — still compiles and runs to the same result as g++
+(§4.4).
 
 ## 6. Reproduce
 
