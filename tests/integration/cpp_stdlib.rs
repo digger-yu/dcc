@@ -149,3 +149,40 @@ fn cpp_ranges() {
     }
     let _ = fs::remove_file(_obj);
 }
+
+// ===== §4.4 版本化夹具: 原先散在 /tmp 的两枚 std::string copy-init 复现件 =====
+
+/// §5.12 / §4.4: `std::string x = "";` 的 copy-initialization 必须就地构造.
+/// 修前先生成临时量再按字节拷入, 替身 `std::string` 的堆缓冲被临时量与 `x`
+/// 各释放一次 (`free(): double free detected in tcache 2`).
+///
+/// 判据是运行期 stdout (`x=''\n`) 与退出码 0: 只 `-c` 通过不代表销毁路径对.
+#[test]
+#[cfg(unix)]
+fn cpp_copy_init_string_local() {
+    let src = include_str!("../fixtures/cpp/copy_init_string_local.cpp");
+    let (out, obj) = run_cpp_object_test("cpp-copy-init-string-local", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let (code, stdout) =
+        host_link_cpp_object_and_run_capture_with_runtime("cpp-copy-init-string-local", &obj);
+    let _ = fs::remove_file(&obj);
+    assert_eq!(code, 0, "运行退出码非 0, stdout={stdout:?}");
+    assert_eq!(stdout, "x=''\n");
+}
+
+/// §5.12 / §4.4: 两个 `std::string` 成员的默认成员初始化式 + 隐式析构.
+/// 修前成员析构调用用了源名 (`string_dtor_base`), 链接期 undefined.
+///
+/// 判据: 链接成功 + 运行期 stdout `a='' b=''\n` + 退出码 0.
+#[test]
+#[cfg(unix)]
+fn cpp_copy_init_string_member() {
+    let src = include_str!("../fixtures/cpp/copy_init_string_member.cpp");
+    let (out, obj) = run_cpp_object_test("cpp-copy-init-string-member", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let (code, stdout) =
+        host_link_cpp_object_and_run_capture_with_runtime("cpp-copy-init-string-member", &obj);
+    let _ = fs::remove_file(&obj);
+    assert_eq!(code, 0, "运行退出码非 0, stdout={stdout:?}");
+    assert_eq!(stdout, "a='' b=''\n");
+}

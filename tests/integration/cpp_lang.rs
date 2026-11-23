@@ -11542,3 +11542,98 @@ fn conv_func_captureless_lambda_to_function_pointer() {
             "conv.func L9: D561 残面应按原样硬拒, 现读: {derr}");
     for f in [&csrc, &dobj] { let _ = fs::remove_file(f); }
 }
+
+// ===== §4.4 版本化夹具: GCC driver 验证里原先散在 /tmp 的四枚 =====
+//
+// 四枚夹具的原文在报告 §4.4 的表格里只有形状摘要, 而 `/tmp` 目录在下一轮就消失了;
+// 这里把形状落成可编译、可断言的版本化夹具, 并逐枚挂上判据:
+//   * 两枚同元数 `V<T>::iterate` 类外定义, 只调用 / 都调用;
+//   * `T = struct` 时只实例化被调用的 `T **` 版, `T *` 版的非法体不许被碰;
+//   * `switch` 臂里的 `break` 不得吞掉 switch 之后的 for 出口.
+// 每一条都与 g++ 逐字节 + 退出码 + 3 轮自洽对照 (`cpp_gcc_cross_check`).
+
+/// §5.10 / §4.4: 只调用 `T *` 版时, 该重载必须**有定义** (修前合并丢掉定义,
+/// 产物里只剩一条 `U` 调用).
+#[test]
+#[cfg(unix)]
+fn cpp_template_member_iterate_overload_ptr() {
+    let src = include_str!("../fixtures/cpp/template_member_iterate_overload_ptr.cpp");
+    cpp_gcc_cross_check("cpp-tpl-iter-ptr", src);
+
+    let (out, obj) = run_cpp_object_test("cpp-tpl-iter-ptr-syms", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let iter: Vec<String> = defined_symbols(&obj)
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .filter(|name| name.contains("iterate"))
+        .collect();
+    let _ = fs::remove_file(&obj);
+    assert_eq!(
+        iter,
+        vec!["__dcc_template_V_int_iterate_jPi".to_string()],
+        "只调用 `T *` 版时, 产物里只该有这一枚 iterate 定义"
+    );
+}
+
+/// §5.10 / §4.4: 两枚都调用时, `T *` 与 `T **` 的体都必须发射.
+#[test]
+#[cfg(unix)]
+fn cpp_template_member_iterate_overload_both() {
+    let src = include_str!("../fixtures/cpp/template_member_iterate_overload_both.cpp");
+    cpp_gcc_cross_check("cpp-tpl-iter-both", src);
+
+    let (out, obj) = run_cpp_object_test("cpp-tpl-iter-both-syms", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let mut iter: Vec<String> = defined_symbols(&obj)
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .filter(|name| name.contains("iterate"))
+        .collect();
+    iter.sort();
+    let _ = fs::remove_file(&obj);
+    assert_eq!(
+        iter,
+        vec![
+            "__dcc_template_V_int_iterate_jPPi".to_string(),
+            "__dcc_template_V_int_iterate_jPi".to_string(),
+        ],
+        "两枚重载都调用时, 两枚定义都必须发射"
+    );
+}
+
+/// §5.10 / §4.4: `T = struct S` 时只调用 `T **` 版; `T *` 版的体 `*p = 0`
+/// 对 `S` 非法, 因此**不许**被实例化 ([temp.inst]/8).
+#[test]
+#[cfg(unix)]
+fn cpp_template_member_iterate_unused_bad_body() {
+    let src = include_str!("../fixtures/cpp/template_member_iterate_unused_bad_body.cpp");
+    cpp_gcc_cross_check("cpp-tpl-iter-unused", src);
+
+    let (out, obj) = run_cpp_object_test("cpp-tpl-iter-unused-syms", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let iter: Vec<String> = defined_symbols(&obj)
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .filter(|name| name.contains("iterate"))
+        .collect();
+    let _ = fs::remove_file(&obj);
+    assert_eq!(iter.len(), 1, "只调用 `T **` 版时只该实例化这一枚, 实得 {iter:?}");
+    assert!(
+        iter[0].ends_with("jPPCS"),
+        "被调用的 `T **` 版定义应在, 实得 {iter:?}"
+    );
+    assert!(
+        !iter.iter().any(|name| name.ends_with("jPS")),
+        "`T *` 版的非法体不许被实例化, 实得 {iter:?}"
+    );
+}
+
+/// §5.11 / §4.4: switch 臂里的 `break` 只结束 switch; switch 之后的
+/// `if (have && i == 3) break;` 才结束 for. 修前续体被内联进 case 体,
+/// 运行期死循环; 修后 stdout 与 g++ 同为 `1 3\n`.
+#[test]
+#[cfg(unix)]
+fn cpp_switch_break_in_loop_continuation() {
+    let src = include_str!("../fixtures/cpp/switch_break_in_loop_continuation.cpp");
+    cpp_gcc_cross_check("cpp-switch-break-loop", src);
+}

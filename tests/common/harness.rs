@@ -853,21 +853,97 @@ pub(crate) fn run_cpp_object_test(
 /// 链接失败返回 -2, 主机没有 g++ 返回 -100 (便于和夹具自身的断言退出码区分).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path) -> i32 {
-    if Command::new("g++").arg("--version").output().is_err() {
-        return -100;
-    }
-    let dir = std::env::temp_dir();
-    let exe = dir.join(format!("dcc-m51-link-{name}-{}.bin", temp_tag()));
-    let link = Command::new("g++")
-        .arg("-o")
-        .arg(&exe)
+    host_link_cpp_object_and_run_capture(name, object).0
+}
+
+/// `nm -S --defined-only` 的 (类型, 名字, 尺寸) 三元组.
+///
+/// 供夹具断言「该重载**有定义**」而不是只看到一条调用: 只按字符串 grep 会把
+/// `U` 与 `W` 混在一起, 尺寸也读不出来.
+#[allow(dead_code)]
+pub(crate) fn defined_symbols(object: &std::path::Path) -> Vec<(String, String, u64)> {
+    let out = Command::new("nm")
+        .args(["-S", "--defined-only"])
         .arg(object)
         .output()
-        .expect("run g++");
+        .expect("run nm");
+    assert!(
+        out.status.success(),
+        "nm 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _addr = fields.next()?;
+            let size = u64::from_str_radix(fields.next()?, 16).ok()?;
+            let ty = fields.next()?.to_string();
+            let name = fields.next()?.to_string();
+            Some((ty, name, size))
+        })
+        .collect()
+}
+
+/// 与 [`host_link_cpp_object_and_run`] 同一座链接通道, 但把运行期 stdout 一并交回:
+/// 夹具的判据是输出文本时走这一座.
+#[allow(dead_code)]
+pub(crate) fn host_link_cpp_object_and_run_capture(
+    name: &str,
+    object: &std::path::Path,
+) -> (i32, String) {
+    link_and_run_cpp_object(name, object, false)
+}
+
+/// 同上, 并额外链上 dcc 的 C++ 运行时 (`src/cpp/stdlib/runtime/dccpp_runtime.c`).
+///
+/// `dcc -c` 不打包运行时; 用到 `std::string` 这类替身头的夹具会引用
+/// `dccpp_string_*`, 只经宿主 g++ 链接会留 undefined reference.
+/// 运行时必须用 **C 编译器** 预编: 把 `.c` 直接丢给 g++ 会按 C++ mangling
+/// `dccpp_*`, 反而自造 undefined reference (与
+/// `tests/cpp_abi_gcc_cross_check.rs` / `scripts/cpp_abi_gcc_cross_check.sh` 同一理由).
+#[allow(dead_code)]
+pub(crate) fn host_link_cpp_object_and_run_capture_with_runtime(
+    name: &str,
+    object: &std::path::Path,
+) -> (i32, String) {
+    link_and_run_cpp_object(name, object, true)
+}
+
+fn link_and_run_cpp_object(
+    name: &str,
+    object: &std::path::Path,
+    with_runtime: bool,
+) -> (i32, String) {
+    if Command::new("g++").arg("--version").output().is_err() {
+        return (-100, String::new());
+    }
+    let dir = std::env::temp_dir().join(format!("dcc-cpp-link-{name}-{}", temp_tag()));
+    let _ = fs::create_dir_all(&dir);
+    let exe = dir.join("a.out");
+    let mut link = Command::new("g++");
+    link.arg("-no-pie").arg("-o").arg(&exe).arg(object);
+    if with_runtime {
+        let rt = dir.join("dccpp_runtime.o");
+        let rt_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/cpp/stdlib/runtime/dccpp_runtime.c");
+        let cc = std::env::var("CC_BIN").unwrap_or_else(|_| "gcc".to_string());
+        let built = Command::new(&cc)
+            .args(["-std=gnu11", "-O0", "-c", "-o"])
+            .arg(&rt)
+            .arg(&rt_src)
+            .output()
+            .expect("run cc on dccpp_runtime.c");
+        if !built.status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return (-101, String::from_utf8_lossy(&built.stderr).to_string());
+        }
+        link.arg(&rt).arg("-lstdc++");
+    }
+    let link = link.output().expect("run g++");
     if !link.status.success() {
-        let _ = fs::remove_file(&exe);
-        eprintln!("g++ link failed: {}", String::from_utf8_lossy(&link.stderr));
-        return -2;
+        let _ = fs::remove_dir_all(&dir);
+        return (-2, String::from_utf8_lossy(&link.stderr).to_string());
     }
     #[cfg(unix)]
     {
@@ -875,8 +951,11 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
         let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
     }
     let run = Command::new(&exe).output().expect("run exe");
-    let _ = fs::remove_file(&exe);
-    run.status.code().unwrap_or(-3)
+    let _ = fs::remove_dir_all(&dir);
+    (
+        run.status.code().unwrap_or(-3),
+        String::from_utf8_lossy(&run.stdout).to_string(),
+    )
 }
 
 /// M51 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
