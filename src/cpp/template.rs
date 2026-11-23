@@ -8307,7 +8307,20 @@ pub(crate) fn collect_bindings(
             MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => &**to,
             other => other,
         };
-        a.strip_fn_param_top_cv().clone()
+        let a = a.strip_fn_param_top_cv().clone();
+        // [temp.deduct.call]/2: 形参不是引用时, 数组实参先做**数组→指针**转换
+        // (标准转换参与推导)。引用形参不退化 —— 那是 `const char (&)[I]` 能从
+        // 字符串字面量推出 `I` 的前提 (libcody `S2C (u8"…")` 全族的首错)。
+        // 数组形参 (`T[I]` 自身) 同样不退化: 这一层递归来自上一层的引用形参,
+        // 两侧都是数组形态才能由下面的数组臂绑出边界名。
+        match a {
+            MangleType::Array(elem, _) | MangleType::ArrayDyn(elem, _)
+                if !matches!(pt, MangleType::Array(..) | MangleType::ArrayDyn(..)) =>
+            {
+                MangleType::ptr(elem)
+            },
+            other => other,
+        }
     };
     let at = &at_owned;
     match (pt, at) {
@@ -8359,6 +8372,34 @@ pub(crate) fn collect_bindings(
         },
         (MangleType::Reference { to: a, .. }, _) | (MangleType::RvalueReference { to: a, .. }, _) => {
             collect_bindings(a, at, names, out)
+        },
+        // [temp.deduct.call]/2 + [temp.dep.constexpr]: 数组形参 `T[I]` / `T[N]`
+        // 与数组实参配对 —— 元素类型继续推, 依赖边界名 `I` 从实参**长度**绑成
+        // `NonType`。这是字符串字面量 (`const char[N]` 左值) 命中
+        // `template<unsigned I> f (const char (&)[I])` 的唯一通道: 缺这一臂时
+        // 候选按「推不出」剔除, 报 `no matching function for call to 'S2C(p_char)'`
+        // (libcody 全部 TU 的首错)。
+        (MangleType::Array(p, n), MangleType::Array(a, m)) => {
+            if n == m {
+                collect_bindings(p, a, names, out);
+            }
+        },
+        (MangleType::Array(p, n), MangleType::ArrayDyn(a, _)) => {
+            // 模式写死长度而实参长度未知: 只要长度不是 0 当作可容纳, 元素照推。
+            if *n != 0 {
+                collect_bindings(p, a, names, out);
+            }
+        },
+        (MangleType::ArrayDyn(p, bound), MangleType::Array(a, m)) => {
+            if let ArrayBound::Dep(name) = bound {
+                if names.iter().any(|x| x.as_str() == &**name) {
+                    out.push(((*name).to_string(), MangleType::NonType(*m as i64)));
+                }
+            }
+            collect_bindings(p, a, names, out);
+        },
+        (MangleType::ArrayDyn(p, _), MangleType::ArrayDyn(a, _)) => {
+            collect_bindings(p, a, names, out)
         },
         _ => {},
     }

@@ -6180,6 +6180,22 @@ impl<'a> TplResolver<'a> {
     /// const), 剥掉它就把 const 弄丢了 (实测 `binding reference of type 'theme &' to
     /// 'const theme' discards qualifiers`)。
     fn infer_call_arg_ty_deduce(&self, e: &CppExpr) -> Option<MangleType> {
+        // [expr.prim.lit]/8: 字符串字面量是 `const char[N]` **左值数组**, 不是
+        // `char *`。推导必须看到数组形态 —— 引用形参 `const char (&)[I]` 才推得出
+        // `I` (libcody `S2C (u8"…")` 全族)。非引用形参由 `collect_bindings` 按
+        // 数组→指针退化 ([temp.deduct.call]/2)。`infer_call_arg_ty` 仍交指针:
+        // 它的其它消费者 (成员访问 / 候选可行性) 口径不变。
+        if let Some(lex) = crate::cpp::parser::string_lit_parts(e) {
+            let elem = match lex.enc {
+                crate::cpp::const_text::StrEncoding::Narrow => MangleType::Char,
+                crate::cpp::const_text::StrEncoding::Wide => MangleType::Wchar,
+                crate::cpp::const_text::StrEncoding::Char16 => MangleType::Char16,
+                crate::cpp::const_text::StrEncoding::Char32 => MangleType::Char32,
+            };
+            // 含结尾零码元 ([lex.string]/14), 与 `char s[] = "…";` 同一条推导。
+            let n = crate::cpp::parser::CppParser::deduce_array_bound_from_init(e)?;
+            return Some(MangleType::Array(Box::new(elem), n));
+        }
         let t = self.infer_call_arg_ty(e)?;
         Some(match &t {
             // 已经带着引用层的类型原样保留 —— 那一层的 `to_cv` 是**所指对象的 cv**。

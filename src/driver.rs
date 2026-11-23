@@ -1816,6 +1816,16 @@ fn cpp_std_mode(std: crate::cli::StdMode) -> crate::cli::StdMode {
 fn run_cpp_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagnostic>> {
     use crate::cpp::parser::CppParser;
 
+    // 可执行输出与 C 路径同一真源: dcc 只出 .o, 最终链接委托宿主。C++ 分支在
+    // `run()` 里早于那处回退, 于是 `dcc foo.cpp -o foo` 一直走内置链接器 ——
+    // 任何 libc 调用 (printf / fopen) 都报 `ET_EXEC mode cannot resolve external
+    // symbols`, autoconf 的 C++ link+run 探针因此判「cannot run C++ compiled
+    // programs」 (GCC configure 的子配置 libcody)。回退谓词自身已排除
+    // `-c/-S/-E/-M/-pie/-fbuiltin-linker` 与多输入, 显式内置链接器路径不变。
+    if needs_host_cc_link(cfg) {
+        return run_with_host_link(cfg.clone());
+    }
+
     let file_name = input.display().to_string();
 
     // -E 模式: 复用 C 预处理器 (C++ 注释 + 基本宏支持, 不解析 #include <iostream> 等)

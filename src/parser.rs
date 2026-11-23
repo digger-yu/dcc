@@ -6410,14 +6410,25 @@ self.fold_array_dim(e)
                     // parse_type() 会消费指针后缀 (如 `int *` → Ptr(Int)).
                     // 但在 K&R 声明 `int *out, lo, hi;` 中, `*` 只属于 `out`,
                     // 不属于 `lo` 或 `hi`. 因此需要分离基础类型和指针层数.
-                    let (true_base_ty, ptr_levels) = {
-                        let mut ty = parsed_ty;
-                        let mut levels: i32 = 0;
-                        while let Type::Ptr(inner) = ty {
-                            ty = inner.base.clone();
-                            levels += 1;
+                    //
+                    // D(cc1-configure): 逐层剥 `*` 时必须保留**每一层 QualType 的
+                    // quals** —— `const Bytef *buf;` 的 const 住在 Ptr 内层的
+                    // QualType 上, 旧写法只取 `.base` 就把它丢了, 定义得到的函数
+                    // 类型是 `unsigned char *` 而原型是 `const unsigned char *`,
+                    // 报 conflicting types (zlib adler32_z / crc32 全族首错).
+                    // `parsed_ty` 本身就是**第一枚**声明符的完整类型 (含全部指针
+                    // 层与内层 quals), 原样使用即可; 基础层与它的 quals 留给后续
+                    // 声明符 (`const T *a, b;` 的 b 是 `const T`).
+                    let (true_base_ty, base_quals) = {
+                        let mut inner = QualType::new(parsed_ty.clone());
+                        loop {
+                            let next = match &inner.base {
+                                Type::Ptr(inner) => (**inner).clone(),
+                                _ => break,
+                            };
+                            inner = next;
                         }
-                        (ty, levels)
+                        (inner.base, inner.quals)
                     };
                     let base_ty = true_base_ty.clone();
                     // 第一个声明符: 类型含指针/数组后缀
@@ -6469,19 +6480,27 @@ self.fold_array_dim(e)
                     } else if self.cur.kind == TokKind::Ident {
                         let name = self.cur.text.clone();
                         self.advance();
-                        // 第一个声明符获得 parse_type() 消费的指针层 + 可能的数组后缀
-                        let mut decl_ty = true_base_ty.clone();
-                        // 重新应用 parse_type() 消费的指针
-                        for _ in 0..ptr_levels {
-                            decl_ty = Type::Ptr(Box::new(decl_ty.clone().into()));
-                        }
-                        if self.cur.kind == TokKind::LBracket {
-                            decl_ty = self.parse_array_suffix(decl_ty);
-                        }
+                        // 第一枚声明符的完整类型就是 parse_type() 交回的那一份:
+                        // 各层 `*` 与内层 QualType 的 quals 都在 (`const Bytef *buf`
+                        // 的 const 在 Ptr 内层)。只有数组后缀要重新装配最外层。
+                        let decl_ty = if self.cur.kind == TokKind::LBracket {
+                            self.parse_array_suffix(parsed_ty)
+                        } else {
+                            parsed_ty
+                        };
+                        // 形参自己的顶层 qual 与原型路径 `d999_param_quals`
+                        // 同口径: 指针形参只取 declarator 层 (`* const`), 标量
+                        // 形参取说明符层 (`const int x` 的 const)。
+                        let top_quals = if matches!(decl_ty, Type::Ptr(_)) {
+                            self.decl_quals
+                        } else {
+                            self.spec_quals | self.decl_quals
+                        };
                         for p in &mut kr_params {
                             if let Some(n) = &p.name {
                                 if n.name == name {
                                     p.ty = decl_ty.clone();
+                                    p.quals = top_quals;
                                     d838_typed.insert(name.clone());
                                 }
                             }
@@ -6490,10 +6509,17 @@ self.fold_array_dim(e)
                     // 后续声明符: , *name 或 , name[] 共享同一基础类型
                     while self.cur.kind == TokKind::Comma {
                         self.advance();
-                        // 解析额外的指针/数组后缀
-                        let mut decl_ty = base_ty.clone();
-                        decl_ty = self.parse_ptr_suffix(decl_ty);
-                        decl_ty = self.parse_array_suffix(decl_ty);
+                        // 后续声明符共享基础类型: `const T *a, b;` 的 b 仍是
+                        // `const T`; 带 `*` 时把基础层的 quals 交给指针装配,
+                        // 于是 `const T *a, *b;` 的两个所指都保留 const。
+                        let has_ptr = self.cur.kind == TokKind::Star;
+                        let decl_ty = if has_ptr {
+                            self.parse_ptr_suffix_with_quals(base_ty.clone(), base_quals)
+                        } else {
+                            base_ty.clone()
+                        };
+                        let base_is_ptr = has_ptr || matches!(decl_ty, Type::Ptr(_));
+                        let decl_ty = self.parse_array_suffix(decl_ty);
                         if self.cur.kind == TokKind::Ident {
                             let name = self.cur.text.clone();
                             self.advance();
@@ -6501,6 +6527,12 @@ self.fold_array_dim(e)
                                 if let Some(n) = &p.name {
                                     if n.name == name {
                                         p.ty = decl_ty.clone();
+                                        // 数组形参的 const 属于元素, 不写进形参自身。
+                                        if !base_is_ptr
+                                            && !matches!(p.ty, Type::Ptr(_) | Type::Array(..))
+                                        {
+                                            p.quals = base_quals;
+                                        }
                                         d838_typed.insert(name.clone());
                                     }
                                 }

@@ -6098,7 +6098,8 @@ impl<'a> CppParser<'a> {
     /// (`{` / `:` / `;`)；`struct tm *gmtime(...)` 等类型使用形态返回
     /// false，交由函数/变量声明解析。
     fn aggr_looks_like_def(&self) -> bool {
-        match self.peek_token_at(1) {
+        let k = self.skip_aggr_head_prefix_at(1);
+        match self.peek_token_at(k) {
             Some(CppTok::C(Tok {
                 kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
                 ..
@@ -6107,13 +6108,28 @@ impl<'a> CppParser<'a> {
                 kind: TokKind::Ident,
                 ..
             })) => matches!(
-                self.peek_token_at(2),
+                self.peek_token_at(k + 1),
                 Some(CppTok::C(Tok {
                     kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
                     ..
                 }))
             ),
             _ => false,
+        }
+    }
+
+    /// [dcl.attr]/1: tag 关键字与 tag 名之间可以夹杂 `alignas (...)` 与
+    /// attribute-specifier-seq (`[[gnu::may_alias]]` / `__attribute__((...))`)。
+    /// 形状前瞻必须跨过它们 —— 否则 `union [[gnu::may_alias]] U { … }`
+    /// (libstdc++ `<bits/std_function.h:85>`) 被判成 elaborated 类型,
+    /// 整条定义降级成 `Opaque`。非消费式: 只读 token 流。
+    fn skip_aggr_head_prefix_at(&self, mut i: usize) -> usize {
+        loop {
+            let next = self.skip_attr_suffix_at(self.skip_aggr_head_alignas(i));
+            if next == i {
+                return i;
+            }
+            i = next;
         }
     }
 
@@ -6709,7 +6725,10 @@ impl<'a> CppParser<'a> {
         // 说明符 (函数声明/变量声明), 不是类定义. 只有 `class Name {` /
         // `class Name :` / `class Name ;` 才是类定义/前向声明.
         if self.at(CppKw::Class) {
-            let is_def = match self.peek_token_at(1) {
+            // 前瞻用与 `aggr_looks_like_def` 同一座「跨过 alignas/属性」的形状判定
+            // (`class [[attr]] X {` 的属性序列在名字之前)。
+            let k = self.skip_aggr_head_prefix_at(1);
+            let is_def = match self.peek_token_at(k) {
                 Some(CppTok::C(Tok {
                     kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
                     ..
@@ -6718,7 +6737,7 @@ impl<'a> CppParser<'a> {
                     kind: TokKind::Ident,
                     ..
                 })) => matches!(
-                    self.peek_token_at(2),
+                    self.peek_token_at(k + 1),
                     Some(CppTok::C(Tok {
                         kind: TokKind::LBrace | TokKind::Colon | TokKind::Semi,
                         ..
@@ -9989,6 +10008,8 @@ impl<'a> CppParser<'a> {
 
     fn parse_class_decl(&mut self) -> Result<CppDecl, CppParseError> {
         self.expect_kw(CppKw::Class)?;
+        // [dcl.attr]/1: `class [[attr]] X { … }` 的属性序列写在 tag 名之前。
+        self.skip_attribute_specifier_seq();
         let name = self.expect_ident()?;
         // M30.2: 前置声明 `class X;` - no-op (Typedef 占位, lower 不输出;
         // 后续完整定义正常处理). GCC 头大量使用前向声明.
@@ -10117,7 +10138,7 @@ impl<'a> CppParser<'a> {
     }
 
     fn aggr_definition_follows(&self) -> bool {
-        let k = self.skip_aggr_head_alignas(1);
+        let k = self.skip_aggr_head_prefix_at(1);
         match self.peek_token_at(k) {
             Some(CppTok::C(Tok { kind: TokKind::LBrace, .. })) => true,
             Some(CppTok::C(Tok { kind: TokKind::Ident, .. })) => matches!(
@@ -10135,7 +10156,7 @@ impl<'a> CppParser<'a> {
     /// 只读前瞻到基类表后那枚配平的 `{`: 认出才整条交回 `parse_class_decl`,
     /// 合法位域 (`int :3;`)、`class C m : 3;`、指针/变量声明的 token 流都不命中。
     fn class_base_clause_definition_follows(&self) -> bool {
-        let mut k = self.skip_aggr_head_alignas(1);
+        let mut k = self.skip_aggr_head_prefix_at(1);
         // 匿名 class 不可能带基类; tag 必须是标识符。
         if !matches!(
             self.peek_token_at(k),
@@ -10245,6 +10266,11 @@ impl<'a> CppParser<'a> {
         // `gcc/vec.h:1387`)。它在类型上, 抬升的是**整个记录**的对齐, 与字段级
         // `alignas` (D256) 是两条规则。
         let record_align = self.parse_align_specifiers()?;
+        // [dcl.attr]/1: attribute-specifier-seq 可以写在 tag 关键字与 tag 名之间
+        // —— libstdc++ `<bits/std_function.h:85>` 的
+        // `union [[gnu::may_alias]] _Any_data { … }`。不容忍时整条定义被顶层容错
+        // 降级成 `Opaque` (`unsupported opaque declaration`), libcody 全族编不过。
+        self.skip_attribute_specifier_seq();
         self.aggr_def_terminated_by_semi = false;
         // M30.2: tag 名可选 (`union { ... } temp;` 匿名定义实例成员)
         let name = if matches!(
@@ -14648,8 +14674,25 @@ impl<'a> CppParser<'a> {
                 // `allow_dyn=true`: 数组维是模板参数 N / 省略边界 `[]` 时折成
                 // `ArrayDyn` (保留维度信息), 而非像形参函数指针臂 (allow_dyn=false)
                 // 那样硬拒。括号声明符位本就该如实建模依赖维, 与 fnptr 臂口径独立。
-                let array_pointee = self.parse_paren_group_array_suffix(&ty, true)?;
-                let mut result = array_pointee.unwrap_or(ty);
+                //
+                // [dcl.ref]/1 + [dcl.array]/1: `const char (&s)[I]` 的 const 限定的是
+                // **元素** —— 数组自身与引用都不带顶层 cv。`parse_mangle_type` 没有
+                // `*`/`&` 可挂时把说明符 cv 暂存在 `type_top_cv`, 这里必须在套数组 /
+                // 引用之前把它落进元素类型; 否则 const 整个丢失, 签名变成
+                // `char (&)[I]`, 调用点按「非 const 引用绑字面量」硬拒
+                // (libcody `S2C` 全族)。
+                let elem_ty = if param_cv.is_none() {
+                    ty
+                } else {
+                    let cv = param_cv;
+                    param_cv = CvBits::NONE;
+                    MangleType::Qualified {
+                        cv,
+                        to: Box::new(ty),
+                    }
+                };
+                let array_pointee = self.parse_paren_group_array_suffix(&elem_ty, true)?;
+                let mut result = array_pointee.unwrap_or(elem_ty);
                 for l in &layers {
                     result = match l {
                         0 => MangleType::ptr(Box::new(result)),

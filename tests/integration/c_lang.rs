@@ -17614,3 +17614,30 @@ fn wide_string_concat_subscript_folds_per_element() {
     let _ = fs::remove_file(&exe);
     assert_eq!(rc, 0, "wide string subscript folded per byte (fails={rc})");
 }
+
+/// D(cc1-configure): K&R 定义的参数类型表里 `const Bytef *buf;` 的 const
+/// 必须保留 —— 旧实现逐层剥指针只取 `.base`, 定义得到的函数类型与原型冲突
+/// (`E0007 conflicting types`), zlib adler32.c / crc32.c 全族编不过.
+#[test]
+#[cfg(unix)]
+fn kr_definition_keeps_pointer_const_from_type_table() {
+    let src = include_str!("../fixtures/c/kr_const_ptr.c");
+    let (out, exe) = run_compile_and_run("kr-const-ptr", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "K&R const pointer mangled (fails={rc})");
+}
+
+/// 修 const 保留不能放宽成「忽略限定符」: 真正的 const 冲突仍必须硬拒.
+#[test]
+fn kr_definition_still_rejects_a_real_qualification_mismatch() {
+    let (out, obj) = run_object_test(
+        "kr-qual-mismatch",
+        "extern int f (const char *);\nint f (char *p) { return p != 0; }\n",
+    );
+    let _ = fs::remove_file(&obj);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "真冲突必须拒绝: {stderr}");
+    assert!(stderr.contains("E0007"), "{stderr}");
+}

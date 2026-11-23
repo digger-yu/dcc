@@ -978,8 +978,69 @@ bodies, inline namespaces and `using`-introduced declarations. Regression test:
 
 Result: the entire C++14 probe compiles and **`configure` now completes with
 `CC=CXX=dcc`** (`config.status` → `Makefile`, exit code 0). The next stage of
-the cc1 bootstrap is `make all-gcc`; `cc1` / `cc1plus` are still not
-dcc-built.
+the cc1 bootstrap is `make all-gcc`, covered in §7.2.1.
+
+### 7.2.1 First `make all-gcc` rounds
+
+`make -j4 -k all-gcc` with `CC=CXX=dcc` first produced 46 errors and no `gcc/`
+objects. The failures clustered in three support components; fixing them moved
+the build into libcody/libcpp and exposed the gaps listed at the end.
+
+1. **zlib (C frontend)**: K&R definitions such as
+   `uLong adler32_z (adler, buf, len)` with the type table
+   `const Bytef *buf;` were typed as `unsigned char *`. The K&R declarator
+   rebuild stripped `Ptr` layers with `.base`, dropping the pointee
+   `QualType`'s `const`, so the definition conflicted with the prototype
+   (`E0007`). The first declarator now keeps the complete parsed type, and
+   the base layer's cv survives the subsequent-declarator assembly.
+2. **libcpp (C++ frontend, `-O2`)**: glibc's `<string.h>` / `<strings.h>`
+   provide `extern "C++"` inline overloads under `__OPTIMIZE__` whose bodies
+   call `__builtin_memchr` / `__builtin_strchr` / `__builtin_strrchr` /
+   `__builtin_strstr` / `__builtin_strpbrk` / `__builtin_index` /
+   `__builtin_rindex`. Those names were C-accounting-only (`cr`), which does
+   not inject names into the C++ pipeline, so every libcpp TU stopped at
+   `undeclared identifier: __builtin_memchr`. They are now eager builtins with
+   const-correct signatures; the backend forwards `index`/`rindex` to libc.
+3. **libcody configure (driver)**: the autoconf link+run probe calls
+   `fopen`/`fclose`, but C++ inputs reached `run_cpp_driver` before the
+   host-link fallback, and the built-in ET_EXEC linker cannot resolve libc
+   symbols. `run_cpp_driver` now applies `needs_host_cc_link` with the same
+   semantics as the C path.
+4. **libcody build (C++ frontend)**: libstdc++'s
+   `union [[gnu::may_alias]] _Any_data` was rejected because the attribute
+   between the tag keyword and the tag name was not skipped, degrading the
+   declaration to `Opaque`. Aggregate/class lookahead and parsing now skip an
+   attribute-specifier-seq after the tag keyword.
+5. **libcody `S2C` (template deduction)**: a string literal is a
+   `const char[N]` lvalue, but deduction saw `char *`, so
+   `const char (&)[I]` never deduced `I`. Deduction now types literals as
+   arrays, `collect_bindings` binds dependent array bounds from the actual
+   length and decays arrays only for non-reference parameters, and the
+   parenthesized-declarator cv lands on the element instead of the reference.
+
+The bootstrap script records two build-time exceptions
+(`DCC_BOOTSTRAP_STRICT=1` disables them): the libcpp `lex.cc`/`line-map.cc`
+compat headers already used by the xgcc build, and building the host-only
+libcody library with the host `g++` (dcc has no anonymous-union member
+promotion yet). libcpp is built at `-O0` in the bootstrap because dcc does not
+implement GNU `gnu_inline` "no out-of-line definition" semantics: glibc's
+`__extern_always_inline` overloads would otherwise be emitted as weak
+definitions with the same name as the libc function and recurse into
+themselves at runtime.
+
+Open gaps found in this round (not yet fixed):
+
+* GNU `__gnu_inline__` / `extern inline` emission (self-recursive weak copies).
+* Anonymous union/struct member promotion in the C++ frontend (libcody
+  `Packet`).
+* Variadic function-pointer types (`typedef void (*f)(int, ...)`): lto-plugin
+  calls through such a pointer and is rejected with "too many arguments".
+* Pointer-to-`_Bool` implicit conversion is rejected as an int-conversion
+  error; C11 6.3.1.2 allows any scalar value to convert to `_Bool`.
+* Block-scope `const char (&r)[N] = "…";` still reports "address of
+  non-addressable object".
+
+`cc1` / `cc1plus` are still not dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 
