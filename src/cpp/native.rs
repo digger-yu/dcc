@@ -10597,7 +10597,22 @@ fn collect_template_refs_from_decl(
                 }
             }
             // 类体内的使用点不能把实例落在类体里 (那会变成嵌套类), 链在此截断。
-            let saved = out.suspend_ns_chain();
+            //
+            // D(cc1-configure): 例外是 dcc 自己合成的实例类 (`__dcc_template_*`):
+            // 它没有「源码里的类体」这层词法归属 —— 产出时就已按 `point.ns` 落进
+            // 某个命名空间体, 体内的请求属于**同一个**命名空间 (命名空间体本就容纳
+            // 独立类定义), 必须留在这层当兄弟声明。清链会把它甩到 TU 顶层、那个
+            // 命名空间节点**之前**; 依赖它的实例却在命名空间体内稍后构建, 于是
+            // `sum<1,2>::value` 折 `sum<2>::value` 时对方只有前置符号, 报
+            // `undeclared tpl static access: value` (GCC configure 的 C++14 探针)。
+            // 落位安全性仍由 `merge_instantiated` 的 `is_named_namespace_at` 闸门
+            // 逐段校验 (槽位不是同名命名空间就退回顶层), 这里只是不再**主动**作废。
+            let keep_ns = is_instance_class_name(&c.name);
+            let saved = if keep_ns {
+                Vec::new()
+            } else {
+                out.suspend_ns_chain()
+            };
             // D317: 类体是一层**独立**作用域 ([class.member.lookup]/1: 类内名字在整段
             // 类体里都可见, 包括声明之前)。预折这一趟压上这一层, 于是成员函数体里的
             // 非限定 `decltype(m)` 认得 `m`, 而别的类里同名的 `m` 绝不串味 —— 不压层就
@@ -10626,7 +10641,9 @@ fn collect_template_refs_from_decl(
                 collect_template_refs_from_decl(m, done, out);
             }
             out.pop_var_scope();
-            out.resume_ns_chain(saved);
+            if !keep_ns {
+                out.resume_ns_chain(saved);
+            }
         },
         CppDecl::MemberVar { ty, name, init, .. } => {
             // D317: 成员名进的是**类层** (见上面 Class 臂), 只在预折趟里记。
