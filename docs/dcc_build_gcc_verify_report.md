@@ -946,21 +946,40 @@ its consumer by the existing dependency edge (`emit_order`). Regression test:
 `tests/fixtures/cpp/template_variadic_static_const_fold.cpp` (all six
 `sum<…>` assertions from the probe, cross-checked against g++).
 
-Result: the whole `test_variadic_templates` block compiles. `configure` now
-advances to the next construct of the same probe,
-`cxx11::test_return_type_deduction`:
+Result: the whole `test_variadic_templates` block compiles. The next stop was
+`cxx14::test_return_type_deduction`:
 
 ```cpp
-auto f(int& x) { return x; }
-static_assert(is_same<int, decltype(f(x))>::value, "");
-// error: static assertion failed
+namespace cxx11 { namespace test_rvalue_references {
+template <int N> struct answer { static constexpr int value = N; };
+answer<1> f(int&); answer<2> f(const int&); answer<3> f(int&&);
+} }
+namespace cxx14 { namespace test_return_type_deduction {
+auto f(int& x) { return x; }         // same name, different namespace
+decltype(auto) g(int& x) { return x; }
+static_assert(is_same<int, decltype(f(x))>::value, "");  // failed
+} }
 ```
 
-The `decltype` argument stays unexpanded
-(`DecltypeOf(DeferredDecltype { … resolved: None })`), so the partial
-specialization `is_same<T, T>` does not match and the primary template's
-`value = false` fails the assertion. That is the next target. `cc1` /
-`cc1plus` are still not dcc-built.
+The pre-fold pass that resolves `decltype` template arguments kept one
+signature table keyed by the **bare** function name, so the three
+`test_rvalue_references::f` overloads and `test_return_type_deduction::f`
+formed a single candidate set; the call `f(x)` tied and the `decltype` stayed
+unresolved. `is_same<int, decltype(f(x))>` then matched the primary template
+(`value = false`) and the assertion failed.
+
+`build_decltype_fn_sigs` now records every signature under both its
+namespace-qualified name and its bare name, and `call_ret_ty` performs
+[basic.lookup.unqual]/1 lookup along the use point's `InstPoint::ns` chain
+(innermost first, first hit wins), with the bare key as fallback for class
+bodies, inline namespaces and `using`-introduced declarations. Regression test:
+`cpp_decltype_template_arg_uses_written_namespace` with
+`tests/fixtures/cpp/template_decltype_arg_scope.cpp`.
+
+Result: the entire C++14 probe compiles and **`configure` now completes with
+`CC=CXX=dcc`** (`config.status` → `Makefile`, exit code 0). The next stage of
+the cc1 bootstrap is `make all-gcc`; `cc1` / `cc1plus` are still not
+dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

@@ -1381,3 +1381,45 @@ decltype(f(x))>::value, "")` 判假 —— `decltype` 实参仍是
 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
 `scripts/check_fixtures.sh` 通过；`configure` 重跑确认停在上述 decltype
 断言（不再是 `sum<1,2>`）。
+
+---
+
+## 2026-11-23：cc1 自举推进 —— decltype 模板实参的词法作用域查找
+
+上一节留下的首错：`cxx14::test_return_type_deduction` 的
+`static_assert(is_same<int, decltype(f(x))>::value, "")` 判假，实参仍是
+`DecltypeOf(DeferredDecltype { … resolved: None })`。
+
+根因不在 decltype 折叠本身，而在**预折趟的签名表口径**：`build_decltype_fn_sigs`
+把全 TU 所有命名空间的函数都挂在**裸名**键下。探针里
+`cxx11::test_rvalue_references` 的 `answer<1/2/3> f(int& / const int& / int&&)`
+与 `cxx14::test_return_type_deduction` 的 `auto f(int&)` 同叫 `f`，候选合成
+一个集合；`call_ret_ty` 按实参类型打分时引用形参与值实参逐字不等，五枚候选
+全部 0 分 ⇒ 打平 ⇒ 按「歧义不猜」返回 `None`，`decltype(f(x))` 折不出。
+`is_same<int, decltype(f(x))>` 于是落主模板（`value = false`），断言判假。
+`DCC_D317_DEBUG=1` 现场：`call f sigs=6 args=["int"]` 后紧跟
+`unfold decltype(f(x)`。单独编 cxx14 那一段能过（`sigs=1`），删掉 cxx11 的
+`test_rvalue_references` 也能过 —— 正是「无关命名空间的同名重载污染候选集」。
+
+修法（[basic.lookup.unqual]/1「内层声明隐藏外层」）：
+- `collect_decltype_fn_sigs` 带命名空间前缀递归，每枚签名同时登记**限定名**
+  （`cxx14::test_return_type_deduction::f`）与**裸名**（回退路）；
+- 新增 `RefSink::fn_sigs_in_scope`：沿 `InstPoint::ns` 由内向外逐层问限定键，
+  第一个命中即答案；整条链都没有才退回裸名键。回退路保住类体（链被截断）、
+  `inline namespace` 与 `using` 引入的声明的既有能力。
+- 链取 `InstPoint::ns` 而不是 `fn_lookup_ns`：后者只在改写走查的函数体里置位，
+  预折趟在声明层走查时恒为 `None`。
+
+回归件：`cpp_decltype_template_arg_uses_written_namespace` +
+`tests/fixtures/cpp/template_decltype_arg_scope.cpp`（两个命名空间各一组同名
+`f` / `g`，`auto` 与 `decltype(auto)` 两条推导都得折对，与 g++ 逐字节对照）。
+
+**里程碑**：GCC `configure` 在 `CC=CXX=dcc` 下**完整通过**（
+`/root/gcc-15.3.0/configure --disable-bootstrap --enable-languages=c,c++
+--disable-multilib --disable-nls --disable-werror`，CFG_RC=0，
+`config.status` → `Makefile`）。下一站是 `make all-gcc`：`cc1`/`cc1plus`
+仍未由 dcc 构建，第一批编译错误就是下一批待修能力。
+
+验证：`cargo test --release --no-fail-fast` EXIT=0、0 失败；`JOBS=6
+bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
+`scripts/check_fixtures.sh` 通过。
