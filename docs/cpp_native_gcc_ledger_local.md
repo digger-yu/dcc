@@ -1337,9 +1337,47 @@ libcpp/libbacktrace）的 weak 符号尺寸审计：只有 8 个名字各差 2 �
 
 结果：`configure` 越过 `check<void>`，停在同一探针的
 `cxx11::test_variadic_templates`：`sum<1,2>::value` 报
-`undeclared tpl static access: value`（`sum<2>` 空包可折）。下一站是
-**初始化表达式里的 pack 展开实参未并入具体实参表**，实例的 `value` 从未登记。
-`cc1`/`cc1plus` 仍未由 dcc 构建。
+`undeclared tpl static access: value`（`sum<2>` 空包可折）。下一站见下节。
 
 验证：`cargo test --release --no-fail-fast` 0 失败；
 `JOBS=6 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`。
+
+---
+
+## 2026-11-23：cc1 自举推进 —— 按需派生实例的落位（static constexpr 折叠）
+
+**更正上一节的猜测**：pack 展开实参早已正确并入具体实参表（`sum<2>` 被实例化、
+`value` 被折出）。真正的缺陷在**落位**，不在折叠：引用收集器
+`collect_template_refs_from_decl` 的 `Class` 臂对**所有**类体清空命名空间链
+（源码类体的既有保守口径）。dcc 自己合成的 `__dcc_template_*` 实例类也走了这条
+臂 —— 而它的 `InstPoint::ns` 恰恰记录着「这枚实例被管线放进哪个命名空间」，
+它没有源码类体那层词法归属，体内请求属于同一层、应当作为兄弟声明留下。
+
+清链的后果：`sum<1,2>` 体内请求的派生实例 `sum<2>` 带着空链落到 TU 顶层
+（`namespace n` 节点**之前**），而依赖它的 `sum<1,2>` 在命名空间体内稍后构建。
+折 `sum<2>::value` 那一刻只有 `register_classes_deep` 的前置符号、没有成员表，
+于是 `undeclared tpl static access: value`。debug 现场：
+`emit#2 slot=3 … ns=[] kind=class __dcc_template_n_sum_n2`（修前）→
+`ns=[n@3]`（修后），命名空间体成员序 `sum<> / FullSpec / assert / sum<1> /
+assert / sum<2> / sum<1,2> / assert`。
+
+修法：`Class` 臂只在**非实例类**时 suspend/resume 命名空间链（判据
+`is_instance_class_name`）。落位安全边界不动：`merge_instantiated` 的
+`is_named_namespace_at` 仍逐段校验槽位必须是同名命名空间，否则退回顶层；派生
+实例与依赖者的先后仍由既有 `push_out` 依赖边 + `emit_order` 决定。
+
+回归件：`cpp_variadic_static_const_fold_dependency_in_namespace` +
+`tests/fixtures/cpp/template_variadic_static_const_fold.cpp`（探针里的全部六条
+`sum<…>` 断言，与 g++ 逐字节 + 退出码对照）。
+
+结果：`configure` 的 `test_variadic_templates` 整段通过，前进到同一探针的
+`cxx11::test_return_type_deduction`：`static_assert(is_same<int,
+decltype(f(x))>::value, "")` 判假 —— `decltype` 实参仍是
+`DecltypeOf(DeferredDecltype { … resolved: None })`，`is_same<T,T>` 偏特化匹配
+不上，主模板 `value = false`。下一站是 **decltype 模板实参的身份展开**。
+`cc1`/`cc1plus` 仍未由 dcc 构建。
+
+验证：`cargo test --release --no-fail-fast` EXIT=0、0 失败；`JOBS=6
+bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
+`scripts/check_fixtures.sh` 通过；`configure` 重跑确认停在上述 decltype
+断言（不再是 `sum<1,2>`）。

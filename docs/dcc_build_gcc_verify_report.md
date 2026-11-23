@@ -910,23 +910,57 @@ back to `canonical_name`). It is used by native instance requests, Sema's
 `cpp_namespace_same_named_template_resolves_by_scope` with
 `tests/fixtures/cpp/namespace_same_named_template.cpp`.
 
-Result: `configure` advances past `check<void>` and now stops on the next
+Result: `configure` advanced past `check<void>` and stopped on the next
 construct of the same probe, `cxx11::test_variadic_templates`:
 
 ```cpp
+namespace n {
 template <int...> struct sum;
 template <int N0, int... N1toN> struct sum<N0, N1toN...> {
   static constexpr auto value = N0 + sum<N1toN...>::value;
 };
 template <> struct sum<> { static constexpr auto value = 0; };
-static_assert (sum<1, 2>::value == 3, "");
-// error: undeclared tpl static access: value
+static_assert (sum<1, 2>::value == 3, "");  // error: undeclared tpl static access
+}
 ```
 
-`sum<2>::value` (empty pack) folds; `sum<1,2>` does not: the pack-expanded
-argument in the **initializer expression** is not merged into the concrete
-argument list, so the instance's `value` is never registered. That is the next
-target. `cc1` / `cc1plus` are still not dcc-built.
+The pack argument itself was already handled (`sum<2>` — the shorter argument
+list — was instantiated and its initializer folded). The defect was
+**placement**: the reference collector's class-body arm suspended the
+namespace chain for every `CppDecl::Class`, including dcc's own synthetic
+`__dcc_template_*` instance classes. A synthetic instance carries
+`InstPoint::ns` precisely because the pipeline placed it inside a namespace;
+its body is not a source-level lexical boundary. Clearing the chain dropped
+the derived `sum<2>` at TU top level — before the `namespace n` node —
+while its consumer `sum<1,2>` was built later *inside* that namespace, so
+`sum<2>::value` had only a forward symbol and the fold reported
+`undeclared tpl static access: value`.
+
+The collector now keeps the chain for instance classes
+(`is_instance_class_name`); source class bodies keep the old truncation.
+Placement safety is unchanged: `merge_instantiated`'s `is_named_namespace_at`
+gate still refuses any slot that is not the same-named namespace and falls
+back to top level. The derived instance now lands inside `n`, ordered before
+its consumer by the existing dependency edge (`emit_order`). Regression test:
+`cpp_variadic_static_const_fold_dependency_in_namespace` with
+`tests/fixtures/cpp/template_variadic_static_const_fold.cpp` (all six
+`sum<…>` assertions from the probe, cross-checked against g++).
+
+Result: the whole `test_variadic_templates` block compiles. `configure` now
+advances to the next construct of the same probe,
+`cxx11::test_return_type_deduction`:
+
+```cpp
+auto f(int& x) { return x; }
+static_assert(is_same<int, decltype(f(x))>::value, "");
+// error: static assertion failed
+```
+
+The `decltype` argument stays unexpanded
+(`DecltypeOf(DeferredDecltype { … resolved: None })`), so the partial
+specialization `is_same<T, T>` does not match and the primary template's
+`value = false` fails the assertion. That is the next target. `cc1` /
+`cc1plus` are still not dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

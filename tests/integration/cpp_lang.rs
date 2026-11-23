@@ -11653,3 +11653,18 @@ fn cpp_namespace_same_named_template_resolves_by_scope() {
     let src = include_str!("../fixtures/cpp/namespace_same_named_template.cpp");
     cpp_gcc_cross_check("cpp-ns-same-named-template", src);
 }
+
+/// D(cc1-configure): 命名空间内变参偏特化的 static constexpr 递归依赖 ——
+/// `sum<1,2>::value` 要折 `sum<2>::value`, 而 `sum<2>` 是按需派生出来的实例.
+///
+/// 修前引用收集器的类体臂把 `__dcc_template_*` 实例类当成源码类体处理, 清掉了
+/// 它的命名空间链: 派生实例落到 TU 顶层 (命名空间节点之前), 依赖者却在命名
+/// 空间体内稍后构建 ⇒ 折常量时对方只有前置符号, 报
+/// `undeclared tpl static access: value` (GCC `configure` C++14 探针首错).
+/// 修后派生实例与依赖者同在那个命名空间体内, 并沿依赖边排在前面.
+#[test]
+#[cfg(unix)]
+fn cpp_variadic_static_const_fold_dependency_in_namespace() {
+    let src = include_str!("../fixtures/cpp/template_variadic_static_const_fold.cpp");
+    cpp_gcc_cross_check("cpp-variadic-static-const-fold", src);
+}
