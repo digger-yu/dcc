@@ -1893,6 +1893,42 @@ impl TemplateRegistry {
         }
     }
 
+    /// 未限定模板名的**词法作用域**归一: 从 `ns` 起由内向外试 `ns::name`.
+    ///
+    /// [`Self::canonical_name`] 只能在「全 TU 的声明前缀唯一」时归一裸名; 一旦两个
+    /// 命名空间各有一枚同名模板 (`cxx11::a::check` / `cxx11::b::check`), 它按 D268
+    /// 的「歧义不猜」原样返回裸名. 但 C++ 的未限定查找是**有作用域**的: 写在
+    /// `namespace b` 里的 `check<void>` 必须解析到 `cxx11::b::check`.
+    ///
+    /// 缺这一层时, 同一枚 typedef 会算出 `__dcc_template_check_void` —— 一个两边
+    /// 都不认的名字. 实测 GCC `configure` 的 C++14 探针: `cxx11::test_static_assert
+    /// ::check` 与 `cxx11::test_double_right_angle_brackets::check` 并存, 后者里的
+    /// `typedef check<void> …` 触发 `unknown class type`.
+    ///
+    /// 命中面只认**精确登记名** (有体主模板 / 偏特化 / 全特化). 由内向外一路不命中
+    /// 时退回 [`Self::canonical_name`] —— 全局模板与「声明前缀唯一」两种既有行为
+    /// 逐字不变. 已带 `::` 的书写形态仍走 D1105 的相对限定名解析.
+    pub fn canonical_name_in_scope(&self, name: &str, ns: Option<&str>) -> String {
+        if name.contains("::") {
+            return match self.qualify_relative_name(name, ns) {
+                Some(q) => self.canonical_name(&q),
+                None => self.canonical_name(name),
+            };
+        }
+        let mut scope = ns;
+        while let Some(s) = scope {
+            let q = format!("{s}::{name}");
+            let declared = self.templates.iter().any(|t| t.name == q)
+                || self.partials.iter().any(|p| p.name == q)
+                || self.full_specs.iter().any(|f| f.name == q);
+            if declared {
+                return q;
+            }
+            scope = s.rfind("::").map(|i| &s[..i]);
+        }
+        self.canonical_name(name)
+    }
+
     /// D612: 声明侧是否存在**不带前缀**的这条登记 (三张有体的表;
     /// `fwd_class_templates` 本来就按短名索引, 不参与这一问)。
     ///

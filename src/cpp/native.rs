@@ -3895,13 +3895,16 @@ impl<'a> TplResolver<'a> {
         } else {
             Some(ns_chain.as_str())
         };
-        let qualified = self
-            .reg
-            .qualify_relative_name(name, ns)
-            .unwrap_or_else(|| name.to_string());
         // 名字先归一: `vector<int>` 与 `std::vector<int>` 是同一个类型, 必须得到
         // 同一个实例名与同一个去重 key (否则同一个类体会被发两次)。
-        let canon = self.reg.canonical_name(&qualified);
+        //
+        // D(cc1-configure): 归一路径必须带上**引用点的词法命名空间** ——
+        // `canonical_name` 只在全 TU 前缀唯一时归一裸名, 两个命名空间各有一枚同名
+        // 模板时它按「歧义不猜」原样返回 (D268), 于是 `namespace b { check<void> }`
+        // 会与 `namespace a { check<void> }` 算成同一枚 `__dcc_template_check_void`.
+        // `canonical_name_in_scope` 先按 `ns` 链由内向外解析裸名, 命中不了再退回
+        // 那条既有纪律. 实测 GCC configure 的 C++14 探针 (两个 `check` 模板).
+        let canon = self.reg.canonical_name_in_scope(name, ns);
         let name = canon.as_str();
         // [temp.arg.nontype]: 实参表里的依赖常量子式 (`is_pointer<T*>::value`) 必须先
         // 折成 `NonType`, 否则它既匹配不到 `enable_if<true, T>` 这类偏特化, 又把整棵

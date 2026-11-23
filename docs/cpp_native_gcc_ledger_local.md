@@ -1314,3 +1314,32 @@ rc=0、`[DONE] 完整 dcc-only gcc 构建达成`。59 个 .o（55 个 driver TU 
 libcpp/libbacktrace）的 weak 符号尺寸审计：只有 8 个名字各差 2 字节，差异
 都是非变参调用前多一条无害的 `mov $0,%al`，指令流其余部分逐条相同 ——
 不再是「体属于别的函数」。
+
+---
+
+## 2026-11-23：cc1 自举推进 —— configure 的 C++14 探针
+
+`scripts/cc1plus_bootstrap.sh`（`CC=CXX=dcc`）此前停在 `configure` 的 C++14
+探针：`unknown class type: __dcc_template_check_void`。探针里两个命名空间各有一枚
+`check` 类模板（`cxx11::test_static_assert::check` /
+`cxx11::test_double_right_angle_brackets::check`），裸名 `check<void>` 写在后者
+里面；`canonical_name` 按 D268「跨命名空间歧义不猜」原样返回裸名，两枚特化都拼成
+`__dcc_template_check_void`。
+
+修法：`TemplateRegistry::canonical_name_in_scope` 按**词法命名空间链**由内向外
+解析未限定模板名（命中不了再退回 `canonical_name`）。使用点统一到：
+- native `instantiate_class_ref`（实例请求 / 收集侧）；
+- sema `Template` / `TplMember` 类型转换；
+- sema `TplStaticAccess` 与 `static_assert` 常量折叠（`fold_qual_const_node`）。
+
+回归件：`cpp_namespace_same_named_template_resolves_by_scope` +
+`tests/fixtures/cpp/namespace_same_named_template.cpp`（与 g++ 逐字节对照）。
+
+结果：`configure` 越过 `check<void>`，停在同一探针的
+`cxx11::test_variadic_templates`：`sum<1,2>::value` 报
+`undeclared tpl static access: value`（`sum<2>` 空包可折）。下一站是
+**初始化表达式里的 pack 展开实参未并入具体实参表**，实例的 `value` 从未登记。
+`cc1`/`cc1plus` 仍未由 dcc 构建。
+
+验证：`cargo test --release --no-fail-fast` 0 失败；
+`JOBS=6 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`。
