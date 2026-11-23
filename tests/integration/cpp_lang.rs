@@ -11637,3 +11637,19 @@ fn cpp_switch_break_in_loop_continuation() {
     let src = include_str!("../fixtures/cpp/switch_break_in_loop_continuation.cpp");
     cpp_gcc_cross_check("cpp-switch-break-loop", src);
 }
+
+/// D(cc1-configure): 两个命名空间各有一枚同名类模板时, 未限定 `check<void>`
+/// 必须按**书写点所在的命名空间**解析 (GCC `configure` 的 C++14 探针原形:
+/// `cxx11::test_static_assert::check` 与
+/// `cxx11::test_double_right_angle_brackets::check` 并存).
+///
+/// 修前 `canonical_name` 见两个前缀判为歧义、把裸名原样保留, 于是 typedef 目标
+/// 算出 `__dcc_template_check_void` —— 两边都不认的名字, 报
+/// `unknown class type`. 判据: 与 g++ 逐字节 + 退出码一致 (夹具里的
+/// `static_assert(check<int>::value == 7)` 与 `return` 编码两处解析结果).
+#[test]
+#[cfg(unix)]
+fn cpp_namespace_same_named_template_resolves_by_scope() {
+    let src = include_str!("../fixtures/cpp/namespace_same_named_template.cpp");
+    cpp_gcc_cross_check("cpp-ns-same-named-template", src);
+}

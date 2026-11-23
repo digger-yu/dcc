@@ -885,6 +885,49 @@ line. Both defects have Sema regression tests
 (`failed_body_build_rolls_back_scope_dtor_frames`,
 `enum_comparison_does_not_use_a_class_operator_via_udc`).
 
+### 7.2 Toward a dcc-built cc1: the `configure` C++14 probe
+
+`scripts/cc1plus_bootstrap.sh` configures GCC with `CC=CXX=dcc`. Until this
+cycle it stopped inside `configure` at the C++14 feature probe with
+
+```
+error[E0500]: ... unknown class type: __dcc_template_check_void
+```
+
+The probe declares two same-named class templates in different namespaces
+(`cxx11::test_static_assert::check` and
+`cxx11::test_double_right_angle_brackets::check`) and uses a bare
+`check<void>` inside the second one. `TemplateRegistry::canonical_name`
+deliberately refuses to resolve a bare name when the TU has several declaration
+prefixes (D268), so the specialization was flattened into the unregistered
+`__dcc_template_check_void`.
+
+`TemplateRegistry::canonical_name_in_scope` now resolves an unqualified
+template name against the lexical namespace chain (innermost first, falling
+back to `canonical_name`). It is used by native instance requests, Sema's
+`Template` / `TplMember` type conversion, and `TplStaticAccess` /
+`static_assert` constant folding. Regression test:
+`cpp_namespace_same_named_template_resolves_by_scope` with
+`tests/fixtures/cpp/namespace_same_named_template.cpp`.
+
+Result: `configure` advances past `check<void>` and now stops on the next
+construct of the same probe, `cxx11::test_variadic_templates`:
+
+```cpp
+template <int...> struct sum;
+template <int N0, int... N1toN> struct sum<N0, N1toN...> {
+  static constexpr auto value = N0 + sum<N1toN...>::value;
+};
+template <> struct sum<> { static constexpr auto value = 0; };
+static_assert (sum<1, 2>::value == 3, "");
+// error: undeclared tpl static access: value
+```
+
+`sum<2>::value` (empty pack) folds; `sum<1,2>` does not: the pack-expanded
+argument in the **initializer expression** is not merged into the concrete
+argument list, so the instance's `value` is never registered. That is the next
+target. `cc1` / `cc1plus` are still not dcc-built.
+
 ## 8. Negative results (tried and not adopted)
 
 Recorded so the same global changes are not reintroduced blindly:

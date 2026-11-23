@@ -4652,6 +4652,14 @@ impl Sema {
                 tail,
                 member,
             } => {
+                // 与 `build_expr` 的 TplStaticAccess 臂同一条词法解析: 命名空间作用域
+                // 的 `static_assert(is_same<…>::value, …)` 不经过 build_expr, 走的是
+                // 这座常量折叠器; 两处必须用同一个 (名字, 实参) 才能命中同一实例.
+                let ns_chain = self.current_namespace_chain();
+                let scoped = self
+                    .templates
+                    .canonical_name_in_scope(name, ns_chain.as_deref());
+                let name = scoped.as_str();
                 if tail.is_empty() {
                     return self.tpl_instance_constant_value(name, args, member);
                 }
@@ -11685,6 +11693,42 @@ impl Sema {
         out
     }
 
+    /// 当前词法位置的命名空间链 (`a::b`).
+    ///
+    /// 只取 `ScopeKind::Namespace` 的 `ns_name`, 匿名命名空间 (无名字) 跳过;
+    /// 函数 / 块 / 类作用域不贡献段. 供未限定模板名的词法解析
+    /// ([`TemplateRegistry::canonical_name_in_scope`]) 使用 —— 同一枚裸名
+    /// `check` 写在 `namespace b` 里必须解析到 `b::check`, 即使全 TU 还有
+    /// `a::check` 让 `canonical_name` 判为歧义.
+    fn current_namespace_chain(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut scope = Some(self.current_scope);
+        while let Some(sid) = scope {
+            let s = &self.scopes[sid.0];
+            if s.kind == ScopeKind::Namespace {
+                let name = s
+                    .ns_name
+                    .clone()
+                    .or_else(|| {
+                        s.owner_symbol
+                            .and_then(|o| self.symbols.get(o.0))
+                            .map(|sym| sym.name.clone())
+                    })
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    parts.push(name);
+                }
+            }
+            scope = s.parent;
+        }
+        parts.reverse();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("::"))
+        }
+    }
+
     /// 类型转换的**防环闸** ([`Self::convert_type_stack`] 的说明写在那张表的注释里)。
     ///
     /// 只做两件事: 同一枚类型键**在途** ⇒ 如实报错 (再折还是它); 在途层数过深 ⇒
@@ -11901,6 +11945,18 @@ impl Sema {
                 })
             },
             MangleType::Template { name, args } => {
+                // D(cc1-configure): 未限定模板名先按**引用点的词法命名空间**解析
+                // ([basic.lookup.unqual]). 全 TU 里两个命名空间各有一枚同名模板时
+                // `canonical_name` 按 D268「歧义不猜」原样返回裸名, 于是
+                // `namespace b { typedef check<void> t; }` 会算出
+                // `__dcc_template_check_void` —— 两边都不认的名字. 实测 GCC
+                // configure 的 C++14 探针 (`cxx11::test_static_assert::check` 与
+                // `cxx11::test_double_right_angle_brackets::check` 并存)。
+                let ns_chain = self.current_namespace_chain();
+                let scoped = self
+                    .templates
+                    .canonical_name_in_scope(name, ns_chain.as_deref());
+                let name = scoped.as_str();
                 // 模板类型 id: native 流水线 Step 0 已将已知类模板实例化并替换成
                 // MangleType::Class. 仍为 Template 的是 stub 头里手写的实例结构体
                 // (如 <expected> 为 std::expected<int,int> 提供 expected_int_int),
@@ -11924,7 +11980,7 @@ impl Sema {
                 let fwd_ok = self
                     .templates
                     .fwd_class_templates
-                    .get(name.as_str())
+                    .get(crate::cpp::template::short_name(name))
                     .is_some_and(|fwd| fwd.unambiguous() && fwd.arity_ok(args.len()));
                 if fwd_ok {
                     let cid = self.register_forward_class(&inst)?;
@@ -11939,7 +11995,7 @@ impl Sema {
                 // 元数仍要合法 (与 D101 同一纪律: 不放过 `mode<int,long>` 这类
                 // 非法程序的静默错值); 之后真正要求完整性的使用点会实例化出
                 // 同名类体, 经 `build_decl::Class` 按名复用这个 ClassId 并转完整。
-                if let Some(td) = self.templates.find(name.as_str()) {
+                if let Some(td) = self.templates.find(name) {
                     let arity_ok = args.len() <= td.param_names.len()
                         && args.len()
                             + td.defaults
@@ -12186,6 +12242,14 @@ impl Sema {
             // 取到目标后**回到本函数**继续转换: 目标自身可能又是限定名 / 模板引用
             // (链式别名), 由同一个臂再走一次。
             MangleType::TplMember { name, args, tail } => {
+                // 头段模板名的词法解析与 Template / TplStaticAccess 两臂同一口径
+                // (见 `current_namespace_chain` 的说明): `A<…>::type` 写在哪个命名
+                // 空间里就解析哪个命名空间的 `A`.
+                let ns_chain = self.current_namespace_chain();
+                let scoped = self
+                    .templates
+                    .canonical_name_in_scope(name, ns_chain.as_deref());
+                let name = scoped.as_str();
                 // D203 同一口径: 头段实参表先归一 (折叠依赖常量子式 + 补齐省略的
                 // 默认实参), 归一后的 key 才与实例化时登记的实体一致。
                 let norm = self.templates.normalize_template_id(name, args);
@@ -13459,6 +13523,17 @@ impl Sema {
                 // 从未发射过的伪实例 `__dcc_template_xcallocator_value_type`, 报
                 // `undeclared tpl static access: data_free` (或更早在 sema 里被同名
                 // 全局 typedef 劫持成 `char *`)。
+                // D(cc1-configure): 头段模板名同样要按**当前词法命名空间**解析。
+                // `is_same<...>::value` 在两个命名空间各有同名模板时必须落到本作用域
+                // 那一枚; 否则 `tpl_instance_constant_value` / `normalize_template_id`
+                // 都按歧义裸名查空, 报 `undeclared tpl static access: value`
+                // (GCC configure 的 C++14 探针: `cxx11::test_decltype` 与
+                // `cxx14::test_return_type_deduction` 各有一枚 `is_same`)。
+                let ns_chain = self.current_namespace_chain();
+                let scoped = self
+                    .templates
+                    .canonical_name_in_scope(name, ns_chain.as_deref());
+                let name = scoped.as_str();
                 let site = self.site_name();
                 let norm_args = self
                     .templates
