@@ -3346,6 +3346,7 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
                 false,
                 None,
                 cfg.link_static,
+                cfg.static_libstdcxx || cfg.input_lang == InputLang::Cpp,
             ) {
                 r?;
                 eprintln!("dcc: {} (via host ld)", final_output.display());
@@ -3455,6 +3456,7 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
             false,
             None,
             link_static,
+            cfg_saved.static_libstdcxx || cfg_saved.input_lang == InputLang::Cpp,
         ) {
             r?;
             eprintln!("dcc: {} (via host ld)", final_output.display());
@@ -3798,6 +3800,7 @@ fn compile_and_link_multiple(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             false,
             None,
             cfg.link_static,
+            cfg.static_libstdcxx || cfg.input_lang == InputLang::Cpp,
         ) {
             r?;
             if cfg.verbose {
@@ -3888,6 +3891,7 @@ fn run_shared_link(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
             true,
             soname,
             cfg.link_static,
+            cfg.static_libstdcxx || cfg.input_lang == InputLang::Cpp,
         ) {
             r?;
             eprintln!("dcc: {} (shared, via host ld)", cfg.output.display());
@@ -3941,6 +3945,7 @@ fn try_host_ld_link(
     shared: bool,
     soname: Option<&str>,
     static_link: bool,
+    link_cpp_runtime: bool,
 ) -> Option<Result<(), Vec<Diagnostic>>> {
     // ASan/UBSan 运行时是 cc 驱动替我们补的（-lasan + crt 钩子）；直驱未建模，
     // 不去猜库名，直接交回 cc。
@@ -3964,6 +3969,7 @@ fn try_host_ld_link(
         shared,
         soname,
         static_link,
+        link_cpp_runtime,
     };
     match link::host_ld::link(&req) {
         Ok(link::host_ld::Outcome::Linked) => Some(Ok(())),

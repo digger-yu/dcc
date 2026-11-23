@@ -18,6 +18,22 @@
 
 #include "cstddef"
 
+// 头文件的**全局名字集**以系统 <string.h> 为唯一真源。
+//
+// 真实 libstdc++ 的 <cstring> 就是「包含 C 头 + 把名字引进 std::」；替身层此
+// 前只有下面这十几枚手写声明, 于是 <cstring> 与 <string.h> 的**全局**视图不同:
+// `gcc/system.h` 在 `#ifdef HAVE_STRING_H` 下才 include <string.h>，而 configure
+// 的 C++ 探针没有 `-DHAVE_CONFIG_H`，该分支不成立 —— `(void) strsignal;` 在
+// g++ 处有声明、在 dcc 处 `undeclared identifier`，gcc_AC_CHECK_DECLS(strsignal)
+// 因此失败并把 `HAVE_DECL_STRSIGNAL 0` 写进 auto-host.h，system.h 随即补
+// `extern const char *strsignal(int);`，与 glibc 的 `char *` 返回类型冲突 ——
+// 此后**每个**包含 system.h 的探针都失败，`HAVE_DECL_*` 60 余项全成 0
+// (gcc 主体第一步的 `'strsignal' conflicts with a previous declaration` 即此)。
+//
+// 系统 string.h 不带 `extern __inline`（实测 glibc 2.36 该文件 0 处），不会
+// 引入 D185 那条 gnu_inline 自递归问题；下面的手写声明与它同签名重复声明合法。
+#include <string.h>
+
 extern "C" {
     size_t strlen(const char* s);
     int    strcmp(const char* a, const char* b);

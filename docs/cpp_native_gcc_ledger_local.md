@@ -1490,6 +1490,51 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 * 块作用域 `const char (&r)[N] = "…";` 报 `address of non-addressable
   object`。
 
+### 第 12 轮：`make all-gcc` 进入 `gcc/` 主体
+
+**能力修复**（每个都有回归件或既有夹具覆盖）：
+* C 风格 cast 的整数目标按**目标宽度/符号性**归一（`integer_cast_shape` /
+  `normalize_int_cast`）—— 修前 `(unsigned long)-1 >> 63` 折成 -1，
+  `stdint.m4` 报 `uint64_t or int64_t not found`；typedef 目标先经 sema
+  `expand_typedefs_in_const_expr` 折成底层类型。
+* `-print-prog-name=ld`（单横线 + `=` 连接）被接受（`gcc/configure` 探针）。
+* type-id 的**分组声明符** `T (*)` / `T (*)(params)`（autoconf
+  `gcc_AC_CHECK_DECLS` 探针形 `(char *(*)) name`），以及块语句的**无后缀**
+  括号指针 `char *(*pfn) = …;`（`pfn` 是 `char **`）。回归件
+  `cpp_autoconf_has_decl_probe_parses`。
+* `<cstring>` 包含系统 `<string.h>`（全局名字集真源），`<cstdlib>` 补
+  `setenv`/`unsetenv` —— configure 的 C++ 探针没有 `HAVE_CONFIG_H`，此前
+  `(void) strsignal;` 未声明，把 `HAVE_DECL_*` 60 余项写成 0，随后
+  `'strsignal' conflicts with a previous declaration`。
+* 块作用域 `static` 对象的 `__dcc_static_<n>` 改成**内部链接**（每 TU 计数器
+  同名会 `multiple definition`）；命名空间作用域的 `const`/`constexpr` 对象
+  同样是内部链接（`vec.h` 的 `vNULL`）。回归件
+  `cpp_static_local_symbols_are_tu_local`、
+  `cpp_namespace_const_has_internal_linkage`。
+* `if`/`while`/`do`/`switch` 条件接受**逗号表达式**（`genhooks.cc` 的
+  `while (fscanf (…), buf[0] = '\0', …)`）。回归件
+  `cpp_comma_expression_in_statement_conditions`。
+* 纯 `.o` 链接由 `-static-libstdc++` 推出「需要 C++ 运行时」，补
+  `-lstdc++ -lm -lgcc_s`。回归件
+  `cpp_object_only_link_pulls_cpp_runtime`。
+
+**构建期例外**（新增，`DCC_BOOTSTRAP_STRICT=1` 关闭）：
+* gcc 子 configure 用**宿主 g++** 探测（make 仍传 `CC=CXX=dcc`）：dcc 的
+  探针失败会把 `#define ssize_t int` 一类后备定义写进 confdefs，毒死其后
+  每个包含 `system.h` 的探针。`config.cache` 不得跨编译器复用。
+* gcc 的 generator（`build/*.o`）以 `-O0` 构建：dcc `-O1/-O2` 的产物运行期
+  SIGSEGV（同一源码 -O0 输出正确）。
+
+**本轮新登记的开放缺陷**：
+* dcc `-O1`/`-O2` miscompile：`gengenrtl.cc` 的 `always_void_p` /
+  `special_rtx` / `excluded_rtx` 触发
+  `regalloc 后置校验命中 … 'address-escaped'`，生成器运行期崩溃
+  （正确性级；cc1 自身也用 -O2，最终必须修）。
+* 模板类型身份：`pair<uint*, char>` 与 `pair<unsigned*, char>` 被当成不同类
+  （`uint` 未归一），引用绑定报 `not a base class of it`。
+* `member 'assign' not found`；`OpaqueStmt` 于函数指针数组初始化语句 ——
+  这两类是剩余 14 个 generator TU 的首错。
+
 验证：`cargo test --release -j2 --no-fail-fast` EXIT=0、0 失败；
 `JOBS=2 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
 `scripts/check_fixtures.sh` 通过。

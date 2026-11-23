@@ -1551,6 +1551,51 @@ fn cast_target_is_pointer(ty: &crate::cpp::mangle::MangleType) -> bool {
     matches!(ty, crate::cpp::mangle::MangleType::Pointer { .. })
 }
 
+/// [conv.integral]/2: 整数转换的目标类型形状 = (位宽, 是否无符号)。
+///
+/// 常量求值必须带这一步: `(unsigned long) -1` 的值是 `2^64-1`, 随后的 `>>`
+/// 才是无符号（逻辑）移位。旧实现对该 cast 原样交回 `-1`, 于是
+/// `((uint64_t) -1 >> 31) >> 31 == 3` 折成假、`stdint.m4` 的数组边界变成
+/// 负数 —— gcc 子配置直接报 `uint64_t or int64_t not found`。
+///
+/// 只认内建整数类型 (含 cv 包装)。`char` 按 x86-64 SysV 取有符号
+/// (`gcc/config/i386` 的默认)。typedef 名不在这里解析 —— 类型解析点
+/// (`expand_alias_type`) 已把它折成内建类型。
+pub(crate) fn integer_cast_shape(ty: &crate::cpp::mangle::MangleType) -> Option<(u32, bool)> {
+    use crate::cpp::mangle::MangleType as T;
+    match ty {
+        T::Qualified { to, .. } => integer_cast_shape(to),
+        T::Bool => Some((1, true)),
+        T::Char | T::Schar => Some((8, false)),
+        T::Uchar => Some((8, true)),
+        T::Short => Some((16, false)),
+        T::Ushort => Some((16, true)),
+        T::Int | T::Wchar => Some((32, false)),
+        T::Uint | T::Char32 => Some((32, true)),
+        T::Char16 => Some((16, true)),
+        T::Long | T::LongLong => Some((64, false)),
+        T::Ulong | T::UlongLong => Some((64, true)),
+        T::Int128 => Some((128, false)),
+        T::UInt128 => Some((128, true)),
+        _ => None,
+    }
+}
+
+/// [conv.integral]/2 的取值: 无符号按模 `2^N` 回绕, 有符号再把最高位解释成
+/// 符号位 (二进制补码)。`x` 已经是 `i128`, 128 位目标无需再折。
+pub(crate) fn normalize_int_cast(x: i128, bits: u32, unsigned: bool) -> i128 {
+    if bits >= 128 {
+        return x;
+    }
+    let mask: i128 = (1i128 << bits) - 1;
+    let v = x & mask;
+    if unsigned || (v & (1i128 << (bits - 1))) == 0 {
+        v
+    } else {
+        v - (1i128 << bits)
+    }
+}
+
 /// **带对象模型的**表达式求值: [`eval_cpp_const`] 的真身。
 ///
 /// 与只认整数的旧入口相比, 这里多出的是 [expr.const]/5 真正允许的那几形:
@@ -1652,6 +1697,12 @@ pub fn eval_const_val(
             if let ConstVal::Int(x) = v {
                 if cast_target_is_pointer(ty) {
                     return if x == 0 { Some(ConstVal::Null) } else { None };
+                }
+                // [conv.integral]/2: 整数 cast 必须把值折到目标宽度/符号性,
+                // 否则 `(unsigned long) -1` 交回 `-1`、其后的 `>>` 成了算术
+                // 移位 (`stdint.m4` 探针因此折成负数边界)。
+                if let Some((bits, unsigned)) = integer_cast_shape(ty) {
+                    return Some(ConstVal::Int(normalize_int_cast(x, bits, unsigned)));
                 }
             }
             Some(v)

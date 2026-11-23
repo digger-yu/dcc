@@ -1040,7 +1040,92 @@ Open gaps found in this round (not yet fixed):
 * Block-scope `const char (&r)[N] = "…";` still reports "address of
   non-addressable object".
 
+### 7.2.2 Second round: `all-gcc` reaches the `gcc/` sources
+
+Three structural fixes moved the build past the support libraries:
+
+1. **Stale libcpp pre-build (bootstrap script).** The compat headers are
+   injected with `-include`, which `-MMD` records in `.deps/lex.Po`. Every
+   rewrite of a header therefore made `lex.o` stale, and the top-level make
+   recompiled it with its own command-line `CXXFLAGS` (no compat header),
+   reintroducing `__builtin_ia32_pmovmskb128`. The script now rewrites a header
+   only when its content changes and compares mtimes in the pre-build guard.
+2. **lto-plugin with the host gcc (build-time exception).** dcc emits no PIC
+   objects, so the plugin link failed on `R_X86_64_PC32 against stderr`.
+   `libiberty/pic/libiberty.a` and the plugin are pre-built by the host gcc.
+3. **gcc sub-configure with the host g++ (build-time exception).** autoconf's
+   `AC_CHECK_TYPE(ssize_t/rlim_t/…)` writes fallback definitions
+   (`#define ssize_t int`) into `confdefs.h` when a probe fails. One such
+   failure poisons every later probe that includes `system.h`, because glibc's
+   `typedef __ssize_t ssize_t;` then expands to `typedef __ssize_t int;`.
+   `auto-host.h` ended up with `HAVE_DECL_*` = 0 for 60+ names and the first
+   `gcc/` TU died on `'strsignal' conflicts with a previous declaration`.
+   `gcc/configure` now runs under the host `g++` while the make command line
+   still passes `CC=CXX=dcc` (the same split as GCC's own bootstrap);
+   `config.cache` must not be carried across compiler changes.
+
+With those in place the first `gcc/` objects compiled. Gaps fixed to get there:
+
+* C-style casts to integer types were treated as identity, so
+  `(unsigned long)-1 >> 63` folded to `-1` and `stdint.m4` reported
+  "uint64_t or int64_t not found". Cast folding now normalises through the
+  target width and signedness; typedef targets are expanded to their
+  underlying type before folding.
+* `-print-prog-name=ld` (single dash, `=`-joined) was rejected; `gcc/configure`
+  probes it.
+* Type-ids with a grouped declarator (`(char *(*)) name`, the
+  `gcc_AC_CHECK_DECLS` probe template) were not parsed, and block statements
+  had the same gap for `char *(*pfn) = …;` (a `char **`).
+* The `<cstring>` shim did not include the system `<string.h>`, so
+  `(void) strsignal;` was undeclared in probes compiled without
+  `HAVE_CONFIG_H`; `<cstdlib>` lacked `setenv`/`unsetenv`.
+* Block-scope `static` objects kept the default external linkage on their
+  per-TU `__dcc_static_<n>` names, so any two objects collided
+  (`multiple definition of '__dcc_static_0'`); they are now `STB_LOCAL`.
+* `if`/`while`/`do`/`switch` conditions used `parse_expr`, which stops at the
+  assignment level, so comma conditions (`gcc/genhooks.cc`) degraded to
+  `OpaqueStmt`.
+
+The generators (`genhooks`, `gengenrtl`, `genmodes`, `gengtype`) now link but
+crashed at run time when built with `-O2`; the same sources built with `-O0`
+produce correct output. The root cause is a dcc optimisation defect (a
+regalloc decision made before the body is rebuilt conflicts with
+`address-escaped` facts that only the rebuilt body shows — reported as
+`regalloc 后置校验命中` for `defs[idx].enumname` in `always_void_p` /
+`special_rtx` / `excluded_rtx`). It is recorded as an open defect; as a
+build-time exception the generators are built with `-O0` for now, while cc1
+itself still uses `-O2`.
+
 `cc1` / `cc1plus` are still not dcc-built.
+
+### 7.2.3 Round three: generator links, more gcc/ objects
+
+With the generators at `-O0`, the next round linked and ran the generators and
+added more `gcc/build/*.o` objects (`sort`, `errors`, `genhooks`, `gengenrtl`,
+`genenums`, …). Three more defects surfaced and were fixed:
+
+* **`constexpr` objects at namespace scope kept external linkage**
+  ([basic.link]/3). `gcc/vec.h:569`'s `constexpr vnull vNULL{ };` was emitted
+  as a strong definition in every TU that includes `vec.h`, so
+  `read-md.o` and `genmddeps.o` collided on `vNULL`. Namespace-scope `const`
+  objects are now `STB_LOCAL` (extern declarations still return early as
+  declarations).
+* **Object-only links lacked the C++ runtime.** `dcc -o build/genenums *.o`
+  has no extension to derive the language from, and dcc's direct `ld` driver
+  did not add `-lstdc++ -lm -lgcc_s`, so the link failed on
+  `__cxa_pure_virtual` / `__gxx_personality_v0` / `_Unwind_Resume`. The
+  `-static-libstdc++` switch (present on every GCC builder link) now marks the
+  link as needing the C++ runtime.
+* **Comma expressions in statement conditions** (see §7.2.2) — these blocked
+  `genhooks.cc` until fixed.
+
+Current state: 22 `gcc/build/*.o` objects build; 14 generator TUs still fail,
+clustered around template identity (`pair<uint*, char>` vs
+`pair<unsigned*, char>` treated as different classes, breaking reference
+binding), `member 'assign' not found`, and `OpaqueStmt` on statement
+expressions whose type is a function-pointer array initializer. These are
+recorded as the next round's targets. `cc1` / `cc1plus` are still not
+dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

@@ -2872,10 +2872,18 @@ impl<'a> CppParser<'a> {
                 // `5 == 1` 而硬错（实测）—— 与运行期 `(bool)5 -> 5` 是同一条规则的两个
                 // 消费位点（另一个在 `cpp_const_eval::eval_const_val` 的 cast 臂）。
                 if matches!(ty, crate::cpp::mangle::MangleType::Bool) {
-                    Some((v != 0) as i128)
-                } else {
-                    Some(v)
+                    return Some((v != 0) as i128);
                 }
+                // [conv.integral]/2: 整数转换要折到目标宽度/符号性 ——
+                // `(unsigned long) -1` 是 2^64-1, 后面的 `>>` 才是逻辑移位。
+                // 目标不是内建整数类型 (typedef 名 `Class(...)` / 枚举 / 类) 时
+                // **不在这里猜**: 本求值器没有符号表, 交 sema 的
+                // `expand_typedefs_in_const_expr` 折出底层类型后再求值。
+                let (bits, unsigned) =
+                    crate::cpp::cpp_const_eval::integer_cast_shape(ty)?;
+                Some(crate::cpp::cpp_const_eval::normalize_int_cast(
+                    v, bits, unsigned,
+                ))
             },
             CppExpr::UnaryOp(op, x) => {
                 let v = self.fold_int_const_expr(x)?;
@@ -16840,7 +16848,9 @@ impl<'a> CppParser<'a> {
         if self.at_func_cast_nttp_start() {
             return self.parse_nt_expr_template_arg(None);
         }
-        let ty = self.parse_mangle_type_depth(depth, false)?;
+        // 模板实参是 type-id 位置: `S<void (*)(int)>` 这一形要能被吃下,
+        // 因此允许分组声明符后缀（与 cast 的 type-id 同一口径）。
+        let ty = self.parse_mangle_type_depth(depth, false, true)?;
         // D317 [temp.arg.type]/1: 类型**实参**保留它自己的顶层 cv ——
         // `is_same<const int, int>` 在 C++ 里是 false。[dcl.fct]/5 那条「丢顶层 cv」
         // 管的是**函数类型**的形参表, 不是模板实参; `parse_mangle_type_depth` 把没被
@@ -17232,7 +17242,17 @@ impl<'a> CppParser<'a> {
     }
 
     fn parse_mangle_type(&mut self) -> Result<MangleType, CppParseError> {
-        self.parse_mangle_type_depth(0, false)
+        self.parse_mangle_type_depth(0, false, false)
+    }
+
+    /// C 风格 cast 的 type-id：允许**分组声明符**后缀 `T (*)` / `T (*)(params)`。
+    ///
+    /// 只有表达式位置的 type-id 能开这一位: 声明路径（[`Self::parse_local_var_decl`]
+    /// 的类型解析）也走 [`Self::parse_mangle_type`]，那里的 `(*name)` 是**声明符**
+    /// 而不是类型的一部分 —— 若在那一侧消费掉，`char *(*pfn);` 会变成「类型
+    /// `char **` + 缺失的名字」，整条语句降级 OpaqueStmt。
+    fn parse_mangle_type_allow_group(&mut self) -> Result<MangleType, CppParseError> {
+        self.parse_mangle_type_depth(0, false, true)
     }
 
     /// D499: **表达式位置**的 type-id ([expr.type.conv]/1 的函数式转换头)。
@@ -17242,7 +17262,7 @@ impl<'a> CppParser<'a> {
     /// 写在表达式里时那一段 `::type` **就是类型的一部分**，括号属于转换的实参表。守卫不撤
     /// 就会把链截成 `traits<int>::init_cast<char>`（实测 `peek = ::`），尾巴在 AST 形状上丢掉。
     fn parse_mangle_type_in_expr(&mut self) -> Result<MangleType, CppParseError> {
-        self.parse_mangle_type_depth(0, true)
+        self.parse_mangle_type_depth(0, true, false)
     }
 
     /// 带模板嵌套深度的 parse_mangle_type.
@@ -17253,6 +17273,7 @@ impl<'a> CppParser<'a> {
         &mut self,
         depth: u32,
         no_declarator_boundary: bool,
+        allow_group_suffix: bool,
     ) -> Result<MangleType, CppParseError> {
         // 提前检查深度限制，避免在深度递归后才检测
         if depth > MAX_TEMPLATE_DEPTH {
@@ -17760,7 +17781,7 @@ impl<'a> CppParser<'a> {
             // GCC 扩展的复数前缀: 内型递归解析 (本身可以是多词基本类型, 如
             // `_Complex long double`)。`*` / `&` / `[]` 后缀仍由本函数后面的
             // 统一逻辑处理, 所以这里只替换「类型主体」。
-            let inner = self.parse_mangle_type_depth(depth + 1, no_declarator_boundary)?;
+            let inner = self.parse_mangle_type_depth(depth + 1, no_declarator_boundary, allow_group_suffix)?;
             MangleType::Complex(Box::new(inner))
         } else {
             match canonical_simple_type(&spec_words) {
@@ -17833,7 +17854,93 @@ impl<'a> CppParser<'a> {
         }
         // D661: 剩余声明符层的消费与顶层 cv 的交付搬进唯一一座
         // [`Self::finish_type_layers`]；`decltype (expr)` 那一臂自带的那份简化版同时收掉。
-        self.finish_type_layers(ty, lead_cv, non_pointer_spec)
+        let ty = self.finish_type_layers(ty, lead_cv, non_pointer_spec)?;
+        // [dcl.decl]/4: type-id 里的分组声明符 `T (*)` / `T (*)(params)`。
+        // 只有 `allow_group_suffix` 的调用点（表达式位置的 type-id）开这一位，
+        // 声明路径的 `(*name)` 是声明符，不能被类型解析器吃掉。
+        if allow_group_suffix {
+            self.parse_type_grouped_suffix(ty)
+        } else {
+            Ok(ty)
+        }
+    }
+
+    /// [dcl.decl]/4 分组声明符（type-id 面向）: `T (*)` / `T (*)(params)`。
+    ///
+    /// autoconf 的 `gcc_AC_CHECK_DECLS` 探针把函数名 cast 成 `char *(*)`
+    /// （`char *(*pfn) = (char *(*)) unsetenv;`）—— 括号只是多余的括号，内层 `*`
+    /// 就是那一层指针，目标类型即 `char **`。此前 [`Self::parse_mangle_type`] 在
+    /// `char *` 之后就返回（没有 `(` 后缀臂），C 风格 cast 检测据此判「不是转换」
+    /// 并整盘回滚，语句落 `OpaqueStmt`。后果不止这一条语句: 探针是 HAVE_DECL_*
+    /// 的统一模板，失败把 60+ 个 `HAVE_DECL_*(unsetenv/snprintf/malloc/…)` 全写成
+    /// 0，`gcc/system.h` 于是按「系统没声明」补 `extern void *strsignal(int);`，
+    /// 与 glibc 的 `extern char *strsignal(int)` 冲突，gcc 主体第一步就编不过。
+    ///
+    /// 只接管「`(` 后（跳过 cv）紧跟 `*`」这一形: 其它 `(` 原样返回，不碰 cast
+    /// 检测 / 模板实参 / sizeof 各自对 `(` 的既有语义。
+    fn parse_type_grouped_suffix(
+        &mut self,
+        mut ty: MangleType,
+    ) -> Result<MangleType, CppParseError> {
+        fn is_cv_tok(t: &CppTok) -> bool {
+            matches!(
+                t,
+                CppTok::Kw(CppKw::Const, _) | CppTok::Kw(CppKw::Volatile, _)
+            ) || matches!(
+                t,
+                CppTok::C(Tok {
+                    kind: TokKind::KwRestrict | TokKind::KwVolatile,
+                    ..
+                })
+            )
+        }
+        loop {
+            if !self.at_tok(TokKind::LParen) {
+                return Ok(ty);
+            }
+            // 前瞻 `(` cv* `*`；不是这一形就把 `(` 原样留給调用方。
+            let mut i = 1;
+            while self.peek_token_at(i).as_ref().map_or(false, is_cv_tok) {
+                i += 1;
+            }
+            if !matches!(
+                self.peek_token_at(i),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Star,
+                    ..
+                }))
+            ) {
+                return Ok(ty);
+            }
+            self.bump(); // '('
+            while self.peek.as_ref().map_or(false, is_cv_tok) {
+                self.bump();
+            }
+            self.expect_tok(TokKind::Star)?;
+            // `*` 之后的 cv 限定的是指针本身；type-id 里它是顶层 cv，不参与类型身份。
+            while self.peek.as_ref().map_or(false, is_cv_tok) {
+                self.bump();
+            }
+            if !self.at_tok(TokKind::RParen) {
+                return Err(CppParseError::Unexpected(
+                    ")",
+                    format!("{:?}", self.peek),
+                    self.span(),
+                ));
+            }
+            self.bump(); // ')'
+            if self.at_tok(TokKind::LParen) {
+                // `T (*)(params)`: 指向函数的指针。
+                let ps = self.parse_param_list()?;
+                ty = MangleType::ptr(Box::new(MangleType::Function {
+                    ret: Box::new(ty),
+                    params: ps.into_iter().map(|(_, t)| t).collect(),
+                }));
+            } else {
+                // `T (*)`: 多余的括号，内层 `*` 是数据指针层。
+                ty = MangleType::ptr(Box::new(ty));
+            }
+        }
     }
 
     /// D87 + D661: 一枚类型叶子建成之后，**同一处**消费剩余的声明符层（`*` 的分层 cv /
@@ -21109,7 +21216,8 @@ impl<'a> CppParser<'a> {
                 ));
             }
             self.bump(); // '('
-            let cond = self.parse_expr()?;
+            // 同 if/while: do-while 的条件是 expression, 允许逗号运算符。
+            let cond = self.parse_comma_expr()?;
             if !matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -21467,9 +21575,13 @@ impl<'a> CppParser<'a> {
         // 语句, 条件取变量名 `Ident(name)`; 调用方再把「声明 + if/while」包进一个
         // Block, 使变量作用域恰覆盖 then/else 且不及其后 ([stmt.cond]/1)。
         let cond_decl = self.try_parse_condition_decl()?;
+        // [stmt.cond]/1: condition 的文法是 expression（含逗号运算符）。
+        // `parse_expr` 只到赋值层, 于是 `if (fscanf (…), buf[0] = 0, fscanf (…) != -1)`
+        // 这种「多步逗号条件」整条降级 OpaqueStmt（实测 gcc/genhooks.cc 的
+        // `while (fscanf (f, "%*[^@]"), buf[0] = '\0', …)`）。
         let cond = match &cond_decl {
             Some((_, c)) => c.clone(),
-            None => self.parse_expr()?,
+            None => self.parse_comma_expr()?,
         };
         if !matches!(
             &self.peek,
@@ -21562,7 +21674,9 @@ impl<'a> CppParser<'a> {
         let cond_decl = self.try_parse_condition_decl()?;
         let cond = match &cond_decl {
             Some(_) => CppExpr::Cast(MangleType::Bool, Box::new(CppExpr::IntLit(1))),
-            None => self.parse_expr()?,
+            // 同 if: condition 是 expression, 逗号表达式合法 (gcc/genhooks.cc 的
+            // `while (fscanf (…), buf[0] = '\0', …)`)。
+            None => self.parse_comma_expr()?,
         };
         if !matches!(
             &self.peek,
@@ -21850,7 +21964,8 @@ impl<'a> CppParser<'a> {
             return Err(CppParseError::Unexpected("(", format!("{:?}", self.peek), self.span()));
         }
         self.bump();
-        let expr = self.parse_expr()?;
+        // [stmt.switch]/1: switch 条件同样是 expression, 允许逗号运算符。
+        let expr = self.parse_comma_expr()?;
         // expect `)`
         if !matches!(
             &self.peek,
@@ -24363,8 +24478,17 @@ impl<'a> CppParser<'a> {
                 // 用整体克隆在检测失败/非转换时整盘回滚到进入前的状态。
                 let snap = self.clone();
                 self.bump();
-                match self.parse_mangle_type() {
+                // 表达式位置的 type-id 允许分组声明符 `T (*)`: autoconf 探针
+                // `(char *(*)) unsetenv` 的目标类型就是 `char **`。
+                match self.parse_mangle_type_allow_group() {
                     Ok(ty) => {
+                        // [dcl.typedef]/1: typedef 名在表达式里只是**另一个名字**,
+                        // 转型目标必须折成底层类型 —— 否则 `(uint64_t) -1` 的
+                        // `Cast(Class("uint64_t"), …)` 让常量求值看不见无符号
+                        // 64 位 (`stdint.m4` 的数组边界因此折成负数, gcc 子配置
+                        // 报 `uint64_t or int64_t not found`)。与模板 id 那条
+                        // 出口共用同一座 `expand_alias_type`。
+                        let ty = self.expand_alias_type(ty);
                         // D-fix: 仅凭「type-id 后紧跟 `)`」就判为 C 风格转换是错的 ——
                         // `(A<int>::p)` 这类括号表达式里, `A<int>::p` 被 parse_mangle_type
                         // 整段当成类型吃光, 外层 `)` 之后并没有转换操作数。真正的 C 风格
@@ -26372,7 +26496,24 @@ impl<'a> CppParser<'a> {
                             kind: TokKind::LParen,
                             ..
                         }))
-                    )));
+                    ))
+                    // autoconf 探针形 `char *(*pfn) = (char *(*)) name;`: 括号声明符
+                    // **无**函数/数组后缀, 收尾直接是 `;` / `=` / `,` / `{`。只在类型段
+                    // 语法上明确 (内置词 / tag) 时放行 —— `T (*p) = &x;` 与表达式
+                    // `(*p) = &x` 同形, 名字写的类型要按 [stmt.ambig] 问「是不是类型名」,
+                    // 那个判据不在这一层猜 (与改动前同侧)。
+                    || ((first_is_builtin || first_is_tag_spec)
+                        && has_star
+                        && matches!(
+                            after_paren,
+                            Some(CppTok::C(Tok {
+                                kind: TokKind::Semi
+                                    | TokKind::Assign
+                                    | TokKind::Comma
+                                    | TokKind::LBrace,
+                                ..
+                            }))
+                        )));
         }
         // 此时第 i 个 token 应是变量名 (ident)。C++20 **上下文**关键字
         // (`module`/`import`) 与 C++11 的 `final`/`override` 在非模块/非 virt-specifier
@@ -28442,26 +28583,26 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             Ok(t) => t,
             Err(_) => return None,
         };
-        // 既无 `[` 又无 `(`，就不是「括号包裹的声明符」(而是 `T (*p) = &x;` 这类
-        // 括号包裹的普通指针)，回退给通用路径。
-        if array_pointee.is_none()
-            && !matches!(
-                &self.peek,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::LParen,
-                    ..
-                }))
-            )
-        {
-            return None;
-        }
-        let params: Vec<MangleType> = if matches!(
+        // 无 `[` 也无 `(` 时的两条出口: `T (*p)` 是多余括号的数据指针 (见下),
+        // 纯引用层 (`T (&r)`) 回退通用路径。
+        let at_params = matches!(
             &self.peek,
             Some(CppTok::C(Tok {
                 kind: TokKind::LParen,
                 ..
             }))
-        ) {
+        );
+        if array_pointee.is_none() && !at_params {
+            // 无任何后缀: 括号只是**多余的括号**, 内层 `*` 是数据指针层
+            // (`char *(*pfn)` 的 `pfn` 是 `char **`)。autoconf 的
+            // `char *(*pfn) = (char *(*)) unsetenv;` 就是这一形。纯引用层
+            // (`T (&r)`) 不放行 —— 与表达式 `f (&x) (args);` 同形, 判定端
+            // ([`Self::is_type_specifier`] 那一侧) 也不收它。
+            if layers.iter().any(|l| *l != 0) {
+                return None;
+            }
+        }
+        let params: Vec<MangleType> = if at_params {
             match self.parse_param_list() {
                 Ok(ps) => ps.into_iter().map(|(_, t)| t).collect(),
                 Err(_) => return None,
@@ -28471,10 +28612,12 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         };
         let pointee = match array_pointee {
             Some(pointee) => pointee,
-            None => MangleType::Function {
+            None if at_params => MangleType::Function {
                 ret: Box::new(ret.clone()),
                 params,
             },
+            // 无后缀: 括号是分组, 基础类型就是 `ret`, 指针层随后照常套。
+            None => ret.clone(),
         };
         let mut ty = pointee;
         // 层的套法: 括号内从左到右即由内到外 (`(&arr)[N]` ⇒ Reference(Array))。
@@ -30899,20 +31042,27 @@ mod tests {
             "局部括号函数指针声明符解析结果不符: {:?}",
             got
         );
-        // 反护栏: 括号里没参数表的 `int (*p) = &x;` 不进新分支, 且后面的语句仍
-        // 要存活 (不得因为抢了解释器而整个函数体被吞)。
+        // 反护栏: 括号里没参数表的 `int (*p) = &x;` 是**数据指针声明**
+        // ([stmt.ambig]/1: 类型说明符语法上明确时一律按声明解析), 但后面的语句
+        // 必须存活 (不得因为抢了解释器而整个函数体被吞)。修前它被当表达式
+        // `(*p) = &x` —— `p` 未声明, 这条在 g++ 处是声明, dcc 的旧判据是缺陷。
         let mut q =
             CppParser::new(b"int probe2() {\n int x = 1;\n int (*p) = &x;\n return 0;\n}", "t.cpp");
         let d2 = q.parse_top_level().unwrap();
-        let bad = d2.iter().find_map(|d| match d {
-            CppDecl::FreeFn { name, body, .. } if name == "probe2" => Some(
-                body.stmts
-                    .iter()
-                    .any(|s| matches!(s, CppStmt::LocalVar { name, .. } if name == "p")),
-            ),
-            _ => None,
-        });
-        assert!(!bad.unwrap_or(false), "括号指针被误抢成函数指针声明: {:?}", d2);
+        let (has_local_p, stmt_count) = d2
+            .iter()
+            .find_map(|d| match d {
+                CppDecl::FreeFn { name, body, .. } if name == "probe2" => Some((
+                    body.stmts
+                        .iter()
+                        .any(|s| matches!(s, CppStmt::LocalVar { name, .. } if name == "p")),
+                    body.stmts.len(),
+                )),
+                _ => None,
+            })
+            .expect("probe2 必须解析出来");
+        assert!(has_local_p, "`int (*p) = &x;` 必须按声明解析: {:?}", d2);
+        assert_eq!(stmt_count, 3, "后面的语句必须存活 (不得吞体): {:?}", d2);
     }
 
     /// M54: 全局数组声明符的**维度必须折进类型** —— 旧实现把 `[...]` 整段
