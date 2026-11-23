@@ -5759,6 +5759,65 @@ impl Sema {
                 }
             }
         }
+        // [class.member.lookup]/2 + [basic.lookup.qual]/1: 基类里声明的嵌套 typedef
+        // 通过派生类作用域同样可见。`hash_table<Descriptor>` 的类型别名写成
+        // `typename Descriptor::value_type`, 实例化后文本落到
+        // `nofree_string_hash::value_type` —— 它其实声明在 `pointer_hash<const char>`
+        // (`nofree_string_hash` → `string_hash` → `pointer_hash`)。上面那圈
+        // `lookup_qualified(scope, n)` 只看**本类**作用域, 于是 placement-new 的
+        // 类型-id 报 `unknown type name: nofree_string_hash::value_type`
+        // (gentarget-def 的 `hash_table::expand`)。
+        // 基类链复用值查找的真源 [`Self::lookup_in_class`] (含 using 声明与基类递归);
+        // 多继承下命中不同基类同名成员是歧义 ([class.member.lookup]/4) —— 这里不猜,
+        // 返回 None 让调用点如实报错。
+        for n in &names {
+            let (hits, ambiguous) = self.lookup_in_class(owner, n);
+            if ambiguous {
+                continue;
+            }
+            for &s in &hits {
+                if let Some(t) = Self::type_of_type_symbol(&self.symbols, s) {
+                    return Some(t);
+                }
+            }
+        }
+        // [class.member.lookup]/2 + [temp.local]/1: 基类是**模板实例**时, 它的嵌套类名
+        // 只存在于模板注册表那份类体里 (符号表没有该实例的作用域成员)。GCC
+        // `genrecog.cc` 的 `class state : public list_head <decision>` 之后写
+        // `state::range` 正是这一形 (`range` 是 `list_head<T>` 的嵌套类)。
+        // 逐层沿基类走, 把 `实例名::member` 交给链解析的唯一真源
+        // [`TemplateRegistry::nested_type_name_through_registry`] (D301 的嵌套改名
+        // 与 D442 的基类链都在那一座里, 这里不另立规则)。
+        let mut stack = vec![owner];
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        while let Some(cid) = stack.pop() {
+            if !seen.insert(cid.0) {
+                continue;
+            }
+            let Some(owner_name) = self
+                .get_symbol(ClassId::from(cid).as_symbol())
+                .map(|s| s.name.clone())
+            else {
+                continue;
+            };
+            if crate::cpp::template::is_instance_class_name(&owner_name) {
+                for n in &names {
+                    let text = format!("{owner_name}::{n}");
+                    if let Some(MangleType::Class(target)) =
+                        self.templates.nested_type_name_through_registry(&text)
+                    {
+                        if let Some(sid) = self.class_symbol_named(&target) {
+                            return Some(CxxType::Class(ClassId::from(sid)));
+                        }
+                    }
+                }
+            }
+            if let Some(info) = self.get_class_info(cid) {
+                for b in &info.bases {
+                    stack.push(b.class);
+                }
+            }
+        }
         None
     }
 
@@ -11506,72 +11565,135 @@ impl Sema {
             //    展开出来的每一条声明都必须**留在同一个 Compound 里**, 否则后面的
             //    `*__begin` / `++__begin` 引用到一个从未发出的局部量 (lower 期
             //    `local variable not found`)。
-            let range_decl = self.build_stmt(&CppStmt::LocalVar {
-                ty: MangleType::DecltypeAuto,
-                name: range_name.clone(),
-                init: Some(range_expr.clone()),
-                is_volatile: false,
-                is_const: false,
-            
-                qual_path: None,})?;
-            let mut head = vec![range_decl];
-            let range_ty = self
-                .lookup_unqualified(&range_name)
-                .into_iter()
-                .filter_map(|s| self.get_symbol(s).map(|x| x.ty.clone()))
-                .next()
-                .ok_or_else(|| format!("range-based for: `__range` ({}) 未登记", range_name))?;
-
-            // 2) begin/end 表达式。[stmt.for]/1 的三条来源:
-            //    * 数组 (含 `auto (&__range)[N]`) -> 首元素 / 一过尾, 不查 `begin`;
-            //    * 其余一律**成员优先** ([iterator.range]/1), 成员不存在才退回自由
-            //      函数 `begin(__range)` / `end(__range)` (ADL 的替身: dcc 的非限定查找)。
-            let mut bound = &range_ty;
-            while let CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } = bound {
-                bound = to;
-            }
-            let (begin_expr, end_expr) = match bound {
-                CxxType::Array(_, Some(_)) => {
-                    // [stmt.for]/1.2 的数组情形**尚未**正确落地:
-                    //   * `&__range[0]` 形态 → `multi-index on non-array/pointer`
-                    //     (`__range` 是 `T (&)[N]`, 下标落在引用上);
-                    //   * `__range + 0` / `__range + N` 形态能编过, 但产出的循环**不终止**
-                    //     (实测 `/tmp/rf3.cpp` 挂死: `__begin`/`__end` 的加法落到了
-                    //     `T (*)[N]` 而非 `T *`, 步进量与比较对象都不是元素指针)。
-                    // 宁可在**这里**干净拒绝, 也不发一个会静默死循环的程序 —— 台账红线
-                    // 「守零静默错值」。见 task #24。
+            //
+            // [stmt.for]/1.4: range-expression 是花括号列表时, 标准类型是
+            // `std::initializer_list<T>` (`{a,b,c}` 的 T 由各子句推导)。native 路径
+            // 没有 initializer_list 类型, 但「常量 N 枚同型子句」与一个隐藏的
+            // `const T __arr[N]` 逐个初始化**可观察行为相同**: 迭代就是指针扫描,
+            // 子句各求值一次。元素类型取首子句的类型 (与 `build_expr` 的 `InitList`
+            // 臂同一口径 —— 那里也是「首元素类型即列表类型」), 之后交给既有的
+            // 数组初值数据轴 (`deliver_data_list_init`), 不再造第二份逐元素写。
+            let (mut head, begin_expr, end_expr) = if let CppExpr::InitList(items) = range_expr {
+                if items.is_empty() {
+                    // 空表没有元素类型可推, `for (auto x : {})` 在 g++ 也不是良构。
                     return Err(
-                        "range-based for over a C array: begin/end lowering not implemented (task #24)"
+                        "range-based for over an empty braced-init-list has no element type"
                             .to_string(),
                     );
-                },
-                other => {
-                    let cls = match other {
-                        CxxType::Class(cid) => Some(*cid),
-                        _ => None,
-                    };
-                    let has_member = |name: &str| match cls {
-                        Some(cid) => !self.lookup_in_class(cid, name).0.is_empty(),
-                        None => false,
-                    };
-                    let pick = |name: &str| -> CppExpr {
-                        if has_member(name) {
-                            CppExpr::Call(
-                                Box::new(CppExpr::Member(
-                                    Box::new(CppExpr::Ident(range_name.clone())),
-                                    name.to_string(),
-                                )),
-                                Vec::new(),
-                            )
-                        } else {
-                            CppExpr::Call(
-                                Box::new(CppExpr::Ident(name.to_string())),
-                                vec![CppExpr::Ident(range_name.clone())],
-                            )
-                        }
-                    };
-                    (pick("begin"), pick("end"))
-                },
+                }
+                let mut elems = Vec::with_capacity(items.len());
+                for it in items {
+                    elems.push(self.build_expr(it)?);
+                }
+                let elem_ty = self.hir.exprs[elems[0].0].ty.clone();
+                let n = elems.len();
+                let arr_ty = CxxType::Array(Box::new(elem_ty.clone()), Some(n));
+                let sym = self.add_symbol(
+                    range_name.clone(),
+                    CxxSymbolKind::Variable,
+                    arr_ty.clone(),
+                    Access::Private,
+                );
+                // 标准的 backing array 是 `const T[N]`; 循环变量 `auto x` 按值拷贝时
+                // 顶层 cv 会被 auto 去掉, `auto&` 绑到 const 元素 —— 与 initializer_list
+                // 的元素类型一致。
+                self.mark_object_const(sym, true);
+                let raw = self.add_expr(
+                    HirExprKind::InitList {
+                        elems,
+                        target_ty: Some(arr_ty.clone()),
+                    },
+                    elem_ty,
+                );
+                let init = self.deliver_data_list_init(raw, &arr_ty, "range-based for range")?;
+                let head = vec![self.add_stmt(HirStmtKind::Decl {
+                    symbol: sym,
+                    init: Some(init),
+                })];
+                // [stmt.for]/1.2 的数组情形: `&__arr[0]` / `&__arr[N]`。这里临时量是
+                // **数组对象本身** (不是 `T(&)[N]`), 所以下标下落在一级数组上, 不会
+                // 重演 `multi-index on non-array/pointer`; 取址后就是元素指针,
+                // `++__begin` 的步进量也是 `sizeof(T)` 而不是 `sizeof(T[N])`。
+                let make_bound = |idx: i64| {
+                    CppExpr::AddrOf(Box::new(CppExpr::BinOp(
+                        BinOpKind::Index,
+                        Box::new(CppExpr::Ident(range_name.clone())),
+                        Box::new(CppExpr::IntLit(idx)),
+                    )))
+                };
+                (head, make_bound(0), make_bound(n as i64))
+            } else {
+                let range_decl = self.build_stmt(&CppStmt::LocalVar {
+                    ty: MangleType::DecltypeAuto,
+                    name: range_name.clone(),
+                    init: Some(range_expr.clone()),
+                    is_volatile: false,
+                    is_const: false,
+
+                    qual_path: None,
+                })?;
+                let mut head = vec![range_decl];
+                let range_ty = self
+                    .lookup_unqualified(&range_name)
+                    .into_iter()
+                    .filter_map(|s| self.get_symbol(s).map(|x| x.ty.clone()))
+                    .next()
+                    .ok_or_else(|| {
+                        format!("range-based for: `__range` ({}) 未登记", range_name)
+                    })?;
+
+                // 2) begin/end 表达式。[stmt.for]/1 的三条来源:
+                //    * 数组 (含 `auto (&__range)[N]`) -> 首元素 / 一过尾, 不查 `begin`;
+                //    * 其余一律**成员优先** ([iterator.range]/1), 成员不存在才退回自由
+                //      函数 `begin(__range)` / `end(__range)` (ADL 的替身: dcc 的非限定查找)。
+                let mut bound = &range_ty;
+                while let CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } = bound {
+                    bound = to;
+                }
+                let (begin_expr, end_expr) = match bound {
+                    CxxType::Array(_, Some(_)) => {
+                        // [stmt.for]/1.2 的数组情形**尚未**正确落地:
+                        //   * `&__range[0]` 形态 → `multi-index on non-array/pointer`
+                        //     (`__range` 是 `T (&)[N]`, 下标落在引用上);
+                        //   * `__range + 0` / `__range + N` 形态能编过, 但产出的循环**不终止**
+                        //     (实测 `/tmp/rf3.cpp` 挂死: `__begin`/`__end` 的加法落到了
+                        //     `T (*)[N]` 而非 `T *`, 步进量与比较对象都不是元素指针)。
+                        // 宁可在**这里**干净拒绝, 也不发一个会静默死循环的程序 —— 台账红线
+                        // 「守零静默错值」。见 task #24。
+                        return Err(
+                            "range-based for over a C array: begin/end lowering not implemented (task #24)"
+                                .to_string(),
+                        );
+                    },
+                    other => {
+                        let cls = match other {
+                            CxxType::Class(cid) => Some(*cid),
+                            _ => None,
+                        };
+                        let has_member = |name: &str| match cls {
+                            Some(cid) => !self.lookup_in_class(cid, name).0.is_empty(),
+                            None => false,
+                        };
+                        let pick = |name: &str| -> CppExpr {
+                            if has_member(name) {
+                                CppExpr::Call(
+                                    Box::new(CppExpr::Member(
+                                        Box::new(CppExpr::Ident(range_name.clone())),
+                                        name.to_string(),
+                                    )),
+                                    Vec::new(),
+                                )
+                            } else {
+                                CppExpr::Call(
+                                    Box::new(CppExpr::Ident(name.to_string())),
+                                    vec![CppExpr::Ident(range_name.clone())],
+                                )
+                            }
+                        };
+                        (pick("begin"), pick("end"))
+                    },
+                };
+                (head, begin_expr, end_expr)
             };
 
             // 3) `auto&& __begin = begin-expr; auto&& __end = end-expr;`
@@ -12560,6 +12682,17 @@ impl Sema {
         if t.contains("::") {
             if let Some(sym) = self.resolve_qualified_type_symbol(&t) {
                 if let Some(ty) = Self::type_of_type_symbol(&self.symbols, sym) {
+                    return Ok(ty);
+                }
+            }
+            // D(...): 上面那条逐段走法只认 nested-name-specifier 的类作用域, 不查
+            // 基类链; 而同一拼写在声明位 (`convert_type` 的 `Class` 臂) 是能过基类的。
+            // 实例化后的 `typename Descriptor::value_type` 文本正是这一形
+            // (`nofree_string_hash::value_type` ← `pointer_hash<const char>`),
+            // placement-new 的类型-id 因此报 `unknown type name`。嵌套类型解析复用
+            // 唯一真源 [`Self::resolve_nested_type_name`] (含基类链 / 别名 / 实例类)。
+            if let Some((qual, member)) = t.rsplit_once("::") {
+                if let Some(ty) = self.resolve_nested_type_name(qual, member) {
                     return Ok(ty);
                 }
             }
@@ -14357,6 +14490,44 @@ impl Sema {
                         {
                             let joined = format!("{}::{}", path.join("::"), name);
                             return self.functional_cast_or_temporary(ty, args, &joined);
+                        }
+                    }
+                }
+                // [utility.arg.requirements] + 本仓 `<utility>` 替身: `std::move (x)`。
+                //
+                // 走到这一格说明 native 的模板调用重写那一趟没看到这枚调用。实测来源是
+                // **类模板实例的类外成员定义**: 实例类体按设计只留声明
+                // (`strip_instance_member_bodies`), 体由 sema 从定义那一份构建, 于是
+                // `std::move` 原样落进名字解析; 而命名空间作用域的函数模板在 sema 没有
+                // 符号 (`lookup_qualified (std 作用域, "move")` 为空 —— `std` 作用域只有
+                // 头文件里的非模板实体) ⇒ 整份 TU 报
+                // `'move' not found in qualified name` (gentarget-def 的
+                // `hash_table::expand`: `new (q) value_type (std::move (x))`)。
+                //
+                // 语义按替身体 `T&& move (T& x) { return (T&&) x; }` 就地落地:
+                // `T = remove_reference_t<decltype(x)>` ([temp.deduct.call]/3), 结果是一枚
+                // 指向同一对象的右值引用 —— 对**非类**实参 (标量 / 指针 / 枚举) 就是
+                // 值类别标记, 不发任何运行期动作。类实参**不**在本格接管: 类对象的
+                // `move` 必须落到移动构造/移动赋值那套语义上, 用这里的 Cast 冒充会静默
+                // 改选拷贝构造 (踩「零静默错值」红线), 宁可维持原来的响亮错误。
+                if let CppExpr::QualifiedAccess(path, name) = callee.as_ref() {
+                    if name == "move" && path.len() == 1 && path[0] == "std" && args.len() == 1 {
+                        let arg_id = self.build_expr(&args[0])?;
+                        let arg_ty = self.hir.exprs[arg_id.0].ty.clone();
+                        let base = match arg_ty {
+                            CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => *to,
+                            other => other,
+                        };
+                        if !matches!(base, CxxType::Class(_) | CxxType::Array(..)) {
+                            let target = CxxType::rref(Box::new(base));
+                            return Ok(self.add_expr(
+                                HirExprKind::Cast {
+                                    expr: arg_id,
+                                    target: target.clone(),
+                                    kind: CastKind::Static,
+                                },
+                                target,
+                            ));
                         }
                     }
                 }
@@ -43524,7 +43695,9 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             ("「只问」那一族的旧名不许留着", "fn check_data_list_", 0),
             ("交付那一族的三个入口各一份", "fn deliver_data_list_", 3),
             ("构造决议那一路的交付另有一份", "fn deliver_aggregate_slot_args(", 1),
-            ("列表那一路的交付被声明圈三处叫到", "self.deliver_data_list_init(", 4),
+            // range-for 的隐藏数组（`for (auto x : {a, b})`）也走同一座交付尾：
+            // 子句表就是那枚隐藏 `const T[N]` 的初值，元素位同样要「问并交付」。
+            ("列表那一路的交付被声明圈四处叫到（含 range-for 隐藏数组）", "self.deliver_data_list_init(", 5),
             ("构造决议那一支也问交付", "self.deliver_aggregate_slot_args(", 1),
             ("标量叶子的交付只有一座尾", "self.coerce_scalar_dest(e, ty, ctx)", 1),
             ("类别名叶子交回既有那条轴", "self.coerce_to(e, ty, ctx)", 1),

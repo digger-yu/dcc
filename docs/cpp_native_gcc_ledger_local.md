@@ -1605,3 +1605,66 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 
 验证：`cargo test --release -j2 --lib`、`--test integration`、
 `scripts/check_fixtures.sh` 与 `JOBS=2 scripts/build_gcc_with_dcc.sh` 全绿。
+
+### 第 14 轮：再推三枚 generator TU 转绿（共 8/11）
+
+**能力修复**（每条都有最小件或真实 TU 回归）：
+
+* **`<string>` 补 `find(const char*)` / `find(const char*, size_t)`**
+  （`gensupport.cc:884` 的 `line.find ("^")`）。替身此前只有 `find(char)` 与
+  `find(const string&)`，重载决议退到 `find(char)`，报
+  `cannot convert 'char *' to 'char' in call argument`。
+* **`&(++p)` 取址**（`lower_ir::lower_address_of`）。[expr.pre.incr]/1 规定前缀
+  `++`/`--` 的结果是**操作数那枚对象**，故 `&(++p)` 与 `&p` 同址；修前落到
+  fallback 报 `address of complex expression`（`gensupport.cc:943` 的
+  `skip_spaces (&(++templ))`）。先发自增副作用、再按同一操作数取址；只接管
+  local / global 操作数（字段 / 下标需把对象地址从自增通道交回，不能重求基址）。
+* **range-for 的花括号列表**（`sema::build_range_for`）。[stmt.for]/1.4 的
+  `std::initializer_list<T>` 在本后端没有对应的类实体，改为物化一个隐藏的
+  `const T[N]` 数组（元素类型取首子句类型，与 `build_expr` 的 `InitList` 臂同一
+  口径），begin/end 是 `&__arr[0]` / `&__arr[N]`。子句只 build 一次，交给既有
+  的数组初值数据轴 `deliver_data_list_init`。回归件 `/tmp/rf_init.cpp`、
+  `/tmp/rf_init2.cpp`（值 / const& / & / break 四形与 g++ 逐值一致）。
+  `read-rtl.cc` 的 `for (auto attrs : { codes.attrs, ints.attrs, modes.attrs })`
+  因此转绿。
+* **继承链上的成员别名**（sema `nested_type_in_class` + `type_name_to_cxx_type`；
+  native `member_alias_status`）。`hash_table<Descriptor>` 的
+  `typedef typename Descriptor::value_type value_type;` 实例化后落到
+  `nofree_string_hash::value_type`，而它声明在
+  `pointer_hash<const char>`（`nofree_string_hash` → `string_hash` →
+  `pointer_hash`）。两处查找都只看直接类作用域 ⇒ 类型域报
+  `unknown type name`、推导域不折别名（`std::move` 的实参类型未知）。
+  修法：类型域按 `lookup_in_class` 走基类链；推导域把限定名也接到**实例感知**
+  的基类链（`class_and_bases`），规则与裸名分支共用
+  `member_alias_in_chain`（含 using 声明、冲突置不可解析、未代入目标跳过）。
+* **未代入形参的实例请求不再落位**（native `instantiate_class_ref`）。扫模板定义
+  体时 `std::is_trivially_copyable<T>` 这类**形参名**实参被排进实例化队列；
+  它没有身份，却把自己的落位上界沿依赖边下传给每个 vec 实例
+  （`cap-relax … <= 4094`），把 `vec<parameter::type_enum,…>` 拉到 `parameter`
+  之前。判据复用 `mentions_dep_param`（整名 / 限定名首段），与折叠侧同一口径。
+* **匿名聚合体成员的访问级别**（parser `member_access_name` 的 `AnonAggr` 臂）。
+  公开段里的 `union { … } u;` 在 sema 里合成「嵌套类 + 字段 u」，访问表没有
+  键 ⇒ 回落类默认（`class` → private）⇒ 类外访问报
+  `'u' is a private member of 'rtx_test'`（genrecog）。
+* **基类模板实例里的嵌套类名**（sema `nested_type_in_class` 的注册表臂）。
+  `class state : public list_head <decision>` 之后写 `state::range`
+  （`range` 是 `list_head<T>` 的嵌套类）—— 实例类的成员只存在于模板注册表，
+  符号表没有该作用域 ⇒ `unknown class type: state::range`。沿基类链把
+  `实例名::member` 交给 `nested_type_name_through_registry`（D301 改名与 D442
+  基类链的同一真源）。
+
+**仍红（首错已前推）**：
+
+* `genrecog`：`alignas argument of member 'm_vecpfx' … unknown class type:
+  pending_param` —— 实参是**函数作用域** typedef
+  （`genrecog.cc:2666`，`auto_vec <pending_param, 32>`）。收集侧已按别名目标
+  发实例，重写侧/`convert_type` 仍按别名拼写算名。尝试过的三条路（请求时展开、
+  实例体二次代入、sema 折叠）都会让**身份**与 sema 的常量名不一致（实例不完整
+  或运行期段错误），已全部回滚；正确落点要同时统一「实例名 / sema 查找键」两侧，
+  属独立站。
+* `genoutput`：成员模板 `add_object (const machine_mode&)` 的 `T = const
+  machine_mode` 推导。
+* `print-rtl`：`is_a` 偏特化体里的 `'T' not found in qualified name`。
+
+**本轮转绿**：`gensupport`、`read-rtl`、`gentarget-def`
+（连同第 13 轮的 5 枚，generator 11 枚中已有 8 枚可产出 `.o`）。
