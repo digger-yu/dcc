@@ -8317,7 +8317,16 @@ pub(crate) fn collect_bindings(
             MangleType::Array(elem, _) | MangleType::ArrayDyn(elem, _)
                 if !matches!(pt, MangleType::Array(..) | MangleType::ArrayDyn(..)) =>
             {
-                MangleType::ptr(elem)
+                // [temp.deduct.call]/2 + [expr.prim.lit]/8: 字符串字面量的元素是
+                // `const char`, 数组→指针转换把元素的**顶层 cv 搬进指针的所指**
+                // (`const char *`), 不是丢掉它。旧写法 `ptr(elem)` 把
+                // `make_pair (n, "…")` 推成 `pair<unsigned, char *>`, 与声明处的
+                // `pair<unsigned, const char *>` 成了两枚不同的类 (GCC
+                // `genpreds.cc:1665`)。
+                match elem.as_ref() {
+                    MangleType::Qualified { cv, to } => MangleType::ptr_cv(*cv, to.clone()),
+                    other => MangleType::ptr(Box::new(other.clone())),
+                }
             },
             other => other,
         }
@@ -8365,7 +8374,29 @@ pub(crate) fn collect_bindings(
             };
             out.push((n, at.clone()));
         },
-        // 引用形参: 按 [temp.deduct.call]/1 先剥掉参考再推 (`const T&` ← `int` 值实参)
+        // [temp.deduct.call]/3: 形参是**非 cv 限定**的 `T&`、实参是左值引用形态
+        // (推导端用 `Reference` 编码左值, `to_cv` 就是实参对象的 cv) 时,
+        // T = 实参对象的类型 **含其顶层 cv**。这里把 cv 落回 `Qualified`, 而不是
+        // 让整条引用进 T —— 后者会让 T 变成 `const X&`, 依赖 T 的别名
+        // (`wi::int_traits<WI_BINARY_RESULT (T1, T2)>`, `wide-int.h:2177`)
+        // 当场失配 (`undeclared tpl static access`, rtl.cc 实测)。
+        // 代入侧 (`substitute_type_ex` 的 Reference 臂) 会把这个 `Qualified`
+        // 的 cv 并进 `to_cv`, 形参因此仍是 `const X&` (GCC `inchash.h:48` 的
+        // `add_object (op_info->mode)`, `op_info` 是 `const operand_data *`)。
+        // 形参自己带 cv (`const T&`) 或实参无 cv 时都不吃这一臂: 前者 cv 属于
+        // 形参 (T 是去 cv 的 X), 后者与旧口径逐字相同。
+        (MangleType::Reference { to_cv, to: a }, MangleType::Reference { to_cv: arg_cv, to: b })
+            if !to_cv.is_const
+                && !to_cv.is_volatile
+                && (arg_cv.is_const || arg_cv.is_volatile)
+                && matches!(a.as_ref(), MangleType::Class(n) if names.iter().any(|x| x == n)) =>
+        {
+            let n = match a.as_ref() {
+                MangleType::Class(n) => n.clone(),
+                _ => unreachable!(),
+            };
+            out.push((n, MangleType::qualified(*arg_cv, b.clone())));
+        },
         (MangleType::Reference { to: a, .. }, MangleType::Reference { to: b, .. })
         | (MangleType::RvalueReference { to: a, .. }, MangleType::RvalueReference { to: b, .. }) => {
             collect_bindings(a, b, names, out)
@@ -8791,7 +8822,15 @@ fn substitute_type_ex(
             if let Some(pos) = n.find("::") {
                 let (head, rest) = (&n[..pos], &n[pos + 2..]);
                 if let Some(idx) = params.iter().position(|p| p == head) {
-                    match args.get(idx) {
+                    // T 绑定带顶层 cv 时 (`T = const X`), 限定名首段的属主查找与
+                    // `X::rest` 相同 —— cv 在属主位没有意义。不剥掉这一层就会把
+                    // `T::includes_p` 原样留给 sema (`'T' not found in qualified
+                    // name`, print-rtl 的 `is_a<const rtx_insn *>` 实例族)。
+                    let bound = args.get(idx).map(|a| match a {
+                        MangleType::Qualified { to, .. } => to.as_ref(),
+                        other => other,
+                    });
+                    match bound {
                         Some(MangleType::Class(m)) => {
                             // 去掉 elaborated 前缀再拼接: `struct Outer::Inner` 代入后
                             // 不应留下 `struct Foo::Inner` 这种半缀形态。
@@ -9494,10 +9533,12 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
         },
         CppStmt::Switch {
             expr,
+            prologue,
             arms,
             label_spans,
         } => CppStmt::Switch {
             expr: substitute_expr(expr, params, args),
+            prologue: substitute_body(prologue, params, args),
             arms: arms
                 .iter()
                 .map(|(e, b)| {

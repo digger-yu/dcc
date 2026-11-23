@@ -1571,6 +1571,13 @@ pub enum CppStmt {
     /// `switch (expr) { case val: stmts... default: stmts... }`
     Switch {
         expr: CppExpr,
+        /// 第一个 `case`/`default` 标签**之前**的语句 ([stmt.switch]/1: switch 体
+        /// 是一个复合语句, 这些声明属于该作用域, 对每个 arm 可见; 控制流总是跳到
+        /// 某个标签, 所以它们的初始化不可达)。此前它们被并进「`None` 臂」, 与
+        /// 真正的 `default:` 无法区分 —— 后续 arm 既看不见声明, 那几行还会被当成
+        /// default 体执行 (GCC `print-rtl.cc:664` 的 `const char *str;` 因此报
+        /// `undeclared identifier: str`)。
+        prologue: CppBody,
         /// Each arm: None = default, Some(expr) = case expr
         arms: Vec<(Option<CppExpr>, CppBody)>,
         /// 每个 arm 的 case/default 标签 span, 与 `arms` 一一对应.
@@ -2055,8 +2062,11 @@ impl CppStmt {
             CppStmt::While { cond, .. } | CppStmt::DoWhile { cond, .. } => vec![cond],
             CppStmt::For { cond, .. } => cond.iter_mut().collect(),
             CppStmt::Break | CppStmt::Continue | CppStmt::Fallthrough { .. } => Vec::new(),
-            CppStmt::Switch { expr, arms, .. } => {
+            CppStmt::Switch { expr, prologue, arms, .. } => {
                 let mut v = vec![expr];
+                for s in &mut prologue.stmts {
+                    v.extend(s.sub_exprs_mut());
+                }
                 for (_, body) in arms {
                     for s in &mut body.stmts {
                         v.extend(s.sub_exprs_mut());
@@ -2124,7 +2134,11 @@ impl CppStmt {
                 v.extend(catches.iter_mut().map(|c| &mut c.body));
                 v
             },
-            CppStmt::Switch { arms, .. } => arms.iter_mut().map(|(_, b)| b).collect(),
+            CppStmt::Switch { prologue, arms, .. } => {
+                let mut v = vec![prologue];
+                v.extend(arms.iter_mut().map(|(_, b)| b));
+                v
+            },
             CppStmt::ThisMember(_, inner) => inner.sub_bodies_mut(),
             CppStmt::Labeled { stmt, .. } => stmt.sub_bodies_mut(),
             _ => Vec::new(),
@@ -3173,6 +3187,20 @@ impl<'a> CppParser<'a> {
             CppExpr::UnaryOp(k, a) => {
                 CppExpr::UnaryOp(*k, Box::new(self.fold_static_init_constants(a)))
             },
+            // D(fix): 三元式的三个操作数同样要折叠 —— 本函数此前只认 BinOp / UnaryOp
+            // 的递归，三元式整个落到 `other`，于是**分支里的常量算术**（GCC
+            // `rtl.cc:125` 的 `rtx_code_size[]`：`RTX_CODE_HWINT_P (ENUM) ?
+            // RTX_HDR_SIZE + (sizeof FORMAT - 1) * sizeof (HOST_WIDE_INT) : …`）
+            // 在 parse 期原样保留，链接期选支后再折时 `sizeof FORMAT` 的字符串
+            // 操作数已经没有类型可问 ⇒ 整份 TU 报「static initializer …
+            // not representable at link time」。折叠每一支与 BinOp 那一臂同一口径
+            // （`fold_static_init_constants` 自底向上，根节点形态仍由
+            // `init_node_folds_to_int_lit` 把关）。
+            CppExpr::Ternary { cond, then, els } => CppExpr::Ternary {
+                cond: Box::new(self.fold_static_init_constants(cond)),
+                then: Box::new(self.fold_static_init_constants(then)),
+                els: Box::new(self.fold_static_init_constants(els)),
+            },
             CppExpr::InitList(v) => CppExpr::InitList(
                 v.iter()
                     .map(|a| self.fold_static_init_constants(a))
@@ -3483,9 +3511,10 @@ impl<'a> CppParser<'a> {
             | CppStmt::For { body, .. }
             | CppStmt::DoWhile { body, .. } => Self::stmt_seq_has_return(&body.stmts),
             CppStmt::Block(body) => Self::stmt_seq_has_return(&body.stmts),
-            CppStmt::Switch { arms, .. } => arms
-                .iter()
-                .any(|(_, b)| Self::stmt_seq_has_return(&b.stmts)),
+            CppStmt::Switch { prologue, arms, .. } => {
+                Self::stmt_seq_has_return(&prologue.stmts)
+                    || arms.iter().any(|(_, b)| Self::stmt_seq_has_return(&b.stmts))
+            },
             _ => false,
         })
     }
@@ -10217,9 +10246,12 @@ impl<'a> CppParser<'a> {
     fn emit_top_aggr(&mut self, is_union: bool) -> Result<Vec<CppDecl>, CppParseError> {
         let (classdecl, tag, inst) = self.parse_aggr_decl_impl(is_union, true, None)?;
         let mut out = vec![classdecl];
-        if let (Some(tagname), Some(inst_name)) = (tag, inst) {
-            let kw = if is_union { "union" } else { "struct" };
-            let ty = MangleType::Class(format!("{} {}", kw, tagname));
+        let Some(tagname) = tag else {
+            return Ok(out);
+        };
+        let kw = if is_union { "union" } else { "struct" };
+        let obj_ty = MangleType::Class(format!("{} {}", kw, tagname));
+        if let Some(inst_name) = inst {
             let more_declarators = matches!(
                 &self.peek,
                 Some(CppTok::C(Tok {
@@ -10229,7 +10261,7 @@ impl<'a> CppParser<'a> {
             );
             if more_declarators {
                 out.extend(self.finish_global_var(
-                    ty,
+                    obj_ty,
                     inst_name,
                     GlobalVarQuals::default(),
                     CvBits::NONE,
@@ -10238,7 +10270,7 @@ impl<'a> CppParser<'a> {
                 return Ok(out);
             }
             out.push(CppDecl::GlobalVar {
-                ty,
+                ty: obj_ty,
                 name: inst_name,
                 init: None,
                 is_static: false,
@@ -10248,6 +10280,55 @@ impl<'a> CppParser<'a> {
                 alias_name: None,
                 is_weak: false,
             });
+            return Ok(out);
+        }
+        // D(fix): 内联聚合定义 + **指针声明符** (`struct clobber_pat { … }
+        // *clobber_list;`, GCC `genemit.cc:35`)。`parse_aggr_decl_impl` 的尾随
+        // 实例位只认裸 Ident, 撞 `*` 时整条留给顶层容错降级成
+        // `unsupported opaque declaration: clobber_list;`。与 `static` 那一支
+        // (`parse_global_var_decl` 的 D731 臂) 同一判据: `*` + 名字 + 声明符尾
+        // (`;`/`,`/`=`/`[`) 才走, 其余保持原路。
+        let mut stars = 0usize;
+        while matches!(
+            self.peek_token_at(stars),
+            Some(CppTok::C(Tok {
+                kind: TokKind::Star,
+                ..
+            }))
+        ) {
+            stars += 1;
+        }
+        if stars > 0
+            && matches!(
+                self.peek_token_at(stars),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    ..
+                }))
+            )
+            && matches!(
+                self.peek_token_at(stars + 1),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Semi | TokKind::Comma | TokKind::Assign | TokKind::LBracket,
+                    ..
+                }))
+            )
+        {
+            for _ in 0..stars {
+                self.bump();
+            }
+            let name = self.expect_ident()?;
+            let mut ty = obj_ty;
+            for _ in 0..stars {
+                ty = MangleType::ptr(Box::new(ty));
+            }
+            out.extend(self.finish_global_var(
+                ty,
+                name,
+                GlobalVarQuals::default(),
+                CvBits::NONE,
+                None,
+            )?);
         }
         Ok(out)
     }
@@ -20318,6 +20399,12 @@ impl<'a> CppParser<'a> {
                 _ => false,
             },
             // C++ 关键字 (`class` / `namespace` / `using` / `constexpr` / `try` ...) 同样可起头
+            // D(fix): `const` / `volatile` / `static` 在 C++ 词法层是 `CppKw` 而不是
+            // C 侧 `TokKind::KwConst` —— 上面那张表只收 C 拼写, 于是
+            // `({ const char *const p = …; p; })` (libiberty `ASTRDUP` 的展开) 被
+            // 判成「以花括号初值列表为实参的调用」, `const` 落进表达式路径 ⇒
+            // 整条语句 `OpaqueStmt`, read-rtl.cc 因此编不过。三种前缀本来就是
+            // 声明起头 ([dcl.spec]), 与已知类型名同理不会与初值列表混淆。
             Some(CppTok::Kw(kw, _)) => matches!(
                 kw,
                 CppKw::Class
@@ -20332,6 +20419,9 @@ impl<'a> CppParser<'a> {
                     | CppKw::Try
                     | CppKw::Catch
                     | CppKw::Template
+                    | CppKw::Const
+                    | CppKw::Volatile
+                    | CppKw::Static
             ),
             _ => false,
         }
@@ -21991,6 +22081,8 @@ impl<'a> CppParser<'a> {
         // Parse body: collect case/default arms
         let mut arms: Vec<(Option<CppExpr>, CppBody)> = Vec::new();
         let mut label_spans: Vec<Span> = Vec::new();
+        let mut prologue: Vec<CppStmt> = Vec::new();
+        let mut seen_label = false;
         let mut cur_expr: Option<CppExpr> = None;
         let mut cur_stmts: Vec<CppStmt> = Vec::new();
         let mut cur_label: Span = self.span();
@@ -22011,15 +22103,22 @@ impl<'a> CppParser<'a> {
             ) {
                 // Push previous arm if any
                 if cur_expr.is_some() || !cur_stmts.is_empty() {
-                    arms.push((
-                        cur_expr.take(),
-                        CppBody {
-                            stmts: std::mem::take(&mut cur_stmts),
-                            is_decl: false,
-                        },
-                    ));
-                    label_spans.push(cur_label.clone());
+                    if !seen_label {
+                        // [stmt.switch]/1: 第一个标签**之前**的语句属于 switch 的
+                        // 复合语句作用域, 不是任何 arm 的体 (也不是 default 的体)。
+                        prologue.append(&mut cur_stmts);
+                    } else {
+                        arms.push((
+                            cur_expr.take(),
+                            CppBody {
+                                stmts: std::mem::take(&mut cur_stmts),
+                                is_decl: false,
+                            },
+                        ));
+                        label_spans.push(cur_label.clone());
+                    }
                 }
+                seen_label = true;
                 cur_label = self.span(); // `case` 关键字位置
                 self.bump(); // past `case`
                 let case_expr = self.parse_expr()?;
@@ -22066,15 +22165,22 @@ impl<'a> CppParser<'a> {
             ) {
                 // Push previous arm if any
                 if cur_expr.is_some() || !cur_stmts.is_empty() {
-                    arms.push((
-                        cur_expr.take(),
-                        CppBody {
-                            stmts: std::mem::take(&mut cur_stmts),
-                            is_decl: false,
-                        },
-                    ));
-                    label_spans.push(cur_label.clone());
+                    if !seen_label {
+                        // [stmt.switch]/1: 第一个标签**之前**的语句属于 switch 的
+                        // 复合语句作用域, 不是任何 arm 的体 (也不是 default 的体)。
+                        prologue.append(&mut cur_stmts);
+                    } else {
+                        arms.push((
+                            cur_expr.take(),
+                            CppBody {
+                                stmts: std::mem::take(&mut cur_stmts),
+                                is_decl: false,
+                            },
+                        ));
+                        label_spans.push(cur_label.clone());
+                    }
                 }
+                seen_label = true;
                 cur_label = self.span(); // `default` 关键字位置
                 self.bump(); // past `default`
                              // expect `:`
@@ -22198,7 +22304,10 @@ impl<'a> CppParser<'a> {
             cur_stmts.push(stmt);
         }
         // Push last arm
-        if cur_expr.is_some() || !cur_stmts.is_empty() {
+        if !seen_label {
+            // 整个体没有任何标签: 全是 prologue (控制流永远进不来)。
+            prologue.append(&mut cur_stmts);
+        } else if cur_expr.is_some() || !cur_stmts.is_empty() {
             arms.push((
                 cur_expr,
                 CppBody {
@@ -22212,6 +22321,10 @@ impl<'a> CppParser<'a> {
         self.bump();
         Ok(CppStmt::Switch {
             expr,
+            prologue: CppBody {
+                stmts: prologue,
+                is_decl: false,
+            },
             arms,
             label_spans,
         })
@@ -26467,7 +26580,46 @@ impl<'a> CppParser<'a> {
             //     会被误判成声明并降级 OpaqueStmt (实测 diagnostic-path.cc:667 的
             //     `diagnostic_start_span (&dc) (loc_policy, &pp, exploc);`)。
             //     改动前引用层的层数为 0, 本就不进声明路径; 这里保持那一行为不变。
-            let after_paren = self.peek_token_at(j + 2);
+            // 名字之后的**括号内数组后缀** (`rtx (*const fns[]) (rtx)`): 先跳过
+            // `[...]` 组, `)` 的检查落在后缀之后 —— 数组是括号里的那一层, 成员
+            // 类型是「数组(指针(函数))」。只对有 `*` 层的形态放行 (与下面同一消歧),
+            // 无 `*` 的 `(&arr[N])` 仍走原判据。
+            let mut name_end = j + 1;
+            if has_star {
+                while matches!(
+                    self.peek_token_at(name_end),
+                    Some(CppTok::C(Tok {
+                        kind: TokKind::LBracket,
+                        ..
+                    }))
+                ) {
+                    let mut depth = 0usize;
+                    loop {
+                        match self.peek_token_at(name_end) {
+                            Some(CppTok::C(Tok {
+                                kind: TokKind::LBracket,
+                                ..
+                            })) => {
+                                depth += 1;
+                                name_end += 1;
+                            },
+                            Some(CppTok::C(Tok {
+                                kind: TokKind::RBracket,
+                                ..
+                            })) => {
+                                name_end += 1;
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    break;
+                                }
+                            },
+                            None => return false,
+                            _ => name_end += 1,
+                        }
+                    }
+                }
+            }
+            let after_paren = self.peek_token_at(name_end + 1);
             return layers > 0
                 && matches!(
                     self.peek_token_at(j),
@@ -26477,7 +26629,7 @@ impl<'a> CppParser<'a> {
                     }))
                 )
                 && matches!(
-                    self.peek_token_at(j + 1),
+                    self.peek_token_at(name_end),
                     Some(CppTok::C(Tok {
                         kind: TokKind::RParen,
                         ..
@@ -28562,8 +28714,19 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             return None;
         }
         let name = self.expect_ident().ok()?;
-        // 只支持名字后紧跟 `)`: `(*arr[3])(int)` 这种函数指针数组要在括号内解析
-        // 数组后缀, 不属本轮范围。
+        // `rtx (*const fns[]) (rtx)`: 数组后缀写在**括号内**，语义上包在
+        // 「指针 → 函数」之外 (数组的每个元素是一枚函数指针; GCC `genattrtab.cc`
+        // 的 `static rtx (*const no_address_fn[]) (rtx) = {…}` 就是这一形)。
+        // 只接「有参数表 + 层全是指针」这一形；`(&arr[N])` 的引用到数组
+        // 不在本轮范围，一律 `None` 回退旧路 (与改前逐字相同)。
+        let inner = match self.parse_array_declarator_suffix(true) {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        if inner.unmodeled {
+            return None;
+        }
+        let has_inner_dims = inner.deduce_outer || !inner.dims.is_empty();
         if !matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -28610,6 +28773,9 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         } else {
             Vec::new()
         };
+        // `)` 之后的数组后缀与括号内数组后缀不能共存于本探针的建模范围
+        // (`(*f[])[N]` 是「数组 → 指针 → 数组」), 先记住再移动 `array_pointee`。
+        let has_group_array = array_pointee.is_some();
         let pointee = match array_pointee {
             Some(pointee) => pointee,
             None if at_params => MangleType::Function {
@@ -28627,6 +28793,32 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                 1 => MangleType::lref(Box::new(ty)),
                 _ => MangleType::rref(Box::new(ty)),
             };
+        }
+        // 括号内的数组后缀套在**最外层** (`(*fns[]) (params)` ⇒ 数组(指针(函数))),
+        // 与 [`InitDeclarator::full_ty`] 的 layering 同序。只在「有参数表 + 层全是
+        // 指针 + `)` 之后没有数组后缀」时成立; 其余形态 (`(&arr[N])` 引用到数组)
+        // 回退旧路, 与改前逐字相同。
+        if has_inner_dims {
+            if !at_params || has_group_array || layers.iter().any(|l| *l != 0) {
+                return None;
+            }
+            if inner.deduce_outer {
+                ty = MangleType::ArrayDyn(Box::new(ty), ArrayBound::Unknown);
+            }
+            for n in inner.dims.iter().rev() {
+                ty = match n {
+                    ArrayDim::Const(k) => MangleType::Array(Box::new(ty), *k),
+                    ArrayDim::Sym(name) => {
+                        MangleType::ArrayDyn(Box::new(ty), ArrayBound::Dep(name.as_str().into()))
+                    },
+                    ArrayDim::Deferred(b) => {
+                        MangleType::ArrayDyn(Box::new(ty), ArrayBound::Deferred(b.clone()))
+                    },
+                    ArrayDim::Unknown => {
+                        MangleType::ArrayDyn(Box::new(ty), ArrayBound::Unknown)
+                    },
+                };
+            }
         }
         let init = if matches!(
             &self.peek,
