@@ -525,6 +525,21 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     ef("__builtin_bzero", Void, &[VoidPtr, ULong], false, None),
     ef("__builtin_mempcpy", VoidPtr, &[VoidPtr, VoidPtr, ULong], false, Some(VoidPtr)),
     ef("__builtin_stpcpy", CharPtr, &[CharPtr, CharPtr], false, Some(CharPtr)),
+    // glibc `<string.h>` 在 C++ 且 `__OPTIMIZE__` 下提供带 `__asm` 的 inline 重载,
+    // 体内直接调下面这些内建 (`string.h:107/250/281/335/366`). 它们必须**注入
+    // 名字** (`Eager`) —— 只做 C 返回类型记账 (`cr`) 时 sema 查不到名字, 任何
+    // 含 `<string.h>` 的 C++ TU 在 -O2 下都会在 inline 体内报
+    // `undeclared identifier: __builtin_memchr` (libcpp 全部 TU 的首错).
+    // 形参写 `const *` 是为同时接纳 glibc 的 const / 非 const 两个重载; 返回
+    // `char *` 在 const 重载里由隐式限定转换补上 const ([conv.qual]).
+    ef("__builtin_memchr", VoidPtr, &[ConstVoidPtr, Int, ULong], false, Some(VoidPtr)),
+    ef("__builtin_strchr", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
+    ef("__builtin_strrchr", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
+    ef("__builtin_strstr", CharPtr, &[ConstCharPtr, ConstCharPtr], false, Some(CharPtr)),
+    ef("__builtin_strpbrk", CharPtr, &[ConstCharPtr, ConstCharPtr], false, Some(CharPtr)),
+    // `<strings.h>` 的 C++ inline 重载 (`index` / `rindex`) 走同样的内建。
+    ef("__builtin_index", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
+    ef("__builtin_rindex", CharPtr, &[ConstCharPtr, Int], false, Some(CharPtr)),
     ef("__builtin_memcpy_inline", Int, &[VoidPtr, VoidPtr, ULong], false, None),
     ef("__builtin_memset_inline", Int, &[VoidPtr, Int, ULong], false, None),
     ef("__builtin_expect", Long, &[Long, Long], false, Some(Long)),
@@ -646,7 +661,6 @@ pub static BUILTIN_SYMBOLS: &[BuiltinSymbol] = &[
     cr("__builtin_log", Double),
     cr("__builtin_logf", Double),
     cr("__builtin_logl", LongDouble),
-    cr("__builtin_memchr", VoidPtr),
     cr("__builtin_memcmp", Int),
     cr("__builtin_memcmp_eq", Int),
     cr("__builtin_memcpy", VoidPtr),
@@ -1464,7 +1478,13 @@ mod tests {
         // 复数/向量特判 (留在前端, 见下面那条测试)。第 116 条是合一之后按 GCC 15
         // 真值补登记的 `__builtin_c23_va_start` (C23 stdarg.h 的展开名, 结果 void),
         // 它不在旧 match 的 126 个名字里 —— 旧前端根本不认识这个名字。
-        assert_eq!(accounted, 116, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
+        // 122 = 116 + 6: glibc `<string.h>`/`<strings.h>` 的 C++ inline 重载体内
+        // 调用的 `__builtin_strchr` / `__builtin_strrchr` / `__builtin_strstr` /
+        // `__builtin_strpbrk` / `__builtin_index` / `__builtin_rindex`。它们从
+        // `CAccounting`（只记账）升为 `Eager`（注入名字）—— 不注入时 sema 在
+        // inline 体内报 undeclared；`c_result` 仍保留，C 侧记账逐字不变
+        // （`__builtin_memchr` 原就是 cr，只是换了注入类别，不计入增量）。
+        assert_eq!(accounted, 122, "C 记账条目数变了, 每一处都是 C 前端的结果宽度变更");
     }
 
     /// 前端**保留**的 11 个特判名字不允许被表抢先回答: 复数族的结果是 `_Complex T`
@@ -1534,12 +1554,6 @@ const C_NAME_ONLY_BUILTINS: &[&str] = &[
     "__builtin_offsetof",
     "__builtin_strcmp",
     "__builtin_strcat",
-    "__builtin_strchr",
-    "__builtin_strrchr",
-    "__builtin_strstr",
-    "__builtin_strpbrk",
-    "__builtin_index",
-    "__builtin_rindex",
     "__builtin_nonzero_p",
     "__builtin_mul_loop",
     "__builtin_overflow_p",

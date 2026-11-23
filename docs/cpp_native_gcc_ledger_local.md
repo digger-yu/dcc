@@ -1423,3 +1423,73 @@ bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
 验证：`cargo test --release --no-fail-fast` EXIT=0、0 失败；`JOBS=6
 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
 `scripts/check_fixtures.sh` 通过。
+
+---
+
+## 2026-11-23：make all-gcc 首轮 —— 支撑组件与五项前端能力
+
+`make -j4 -k all-gcc`（`CC=CXX=dcc`，configure 已通过）首轮 **46 个错误、
+`gcc/` 0 个对象**。错误聚在三个支撑组件，修完推进到 libcody/libcpp，
+并暴露四项 gcc 主体能力缺口（末尾清单）。
+
+1. **zlib → C 前端：K&R 类型表丢所述 const**。`uLong adler32_z (adler, buf,
+   len)` 后跟 `const Bytef *buf;`，旧解析逐层剥 `Ptr` 时只取 `.base`，把
+   `Ptr` 内层 `QualType` 的 `const` 丢了 ⇒ 定义与原型冲突（E0007）。
+   修法：第一枚声明符直接使用 `parse_type()` 的完整结果；基础层 cv 经
+   `parse_ptr_suffix_with_quals` 传给后续声明符。回归件
+   `kr_definition_keeps_pointer_const_from_type_table` +
+   `tests/fixtures/c/kr_const_ptr.c`，另有反向用例钉住真冲突仍拒绝。
+2. **libcpp → C++ 前端：`-O2` 下 glibc 字符串 inline 内建未注入**。
+   `<string.h>`/`<strings.h>` 在 `__OPTIMIZE__` 下给出 `extern "C++"` inline
+   重载，体内直接调 `__builtin_memchr` / `__builtin_strchr` /
+   `__builtin_strrchr` / `__builtin_strstr` / `__builtin_strpbrk` /
+   `__builtin_index` / `__builtin_rindex`。这些名字原为 `CAccounting`（只做
+   C 返回类型记账，不注入名字）⇒ sema 在 inline 体内报
+   `undeclared identifier: __builtin_memchr`（libcpp 全 TU 首错）。
+   修法：升为 `Eager` 内建（`const *` 形参同时接纳两个重载），后端把
+   `index`/`rindex` 与其它几个一起转发 libc。回归件
+   `cpp_o2_glibc_string_inline_builtins`（只钉「-O2 头能编过」；运行期受
+   下一条开放缺陷限制）。
+3. **libcody configure → 驱动：C++ 可执行输出绕过宿主链接回退**。
+   autoconf 的 link+run 探针用 `fopen`/`fclose`；C++ 输入在 `run()` 里先于
+   `needs_host_cc_link` 进入 `run_cpp_driver`，于是走内置 ET_EXEC 链接器 ⇒
+   `unresolved symbol 'fopen'` ⇒ `cannot run C++ compiled programs`。
+   修法：`run_cpp_driver` 开头按同一谓词委托 `run_with_host_link`（显式
+   `-fbuiltin-linker`/`-pie`/`-c` 等仍走原路）。回归件
+   `cpp_executable_output_links_via_host`。
+4. **libcody 构建 → C++ 前端：tag 关键字后的属性序列**。libstdc++
+   `<bits/std_function.h:85>` 的 `union [[gnu::may_alias]] _Any_data` 被判成
+   elaborated 类型，整条降级 `Opaque`。修法：聚合/类的形状前瞻与解析都跨过
+   tag 关键字后的 attribute-specifier-seq（`skip_aggr_head_prefix_at`）。
+   回归件 `cpp_attribute_before_aggregate_tag_parses`。
+5. **libcody `S2C` → 模板推导：`const char (&)[I]` 从字符串字面量推不出 I**。
+   字面量是 `const char[N]` 左值，旧推导给的是 `char *`。三处同修：
+   - `infer_call_arg_ty_deduce` 按字面量编码输出 `Array(elem, N+1)`；
+   - `collect_bindings` 新增数组臂（依赖边界 `Dep(name)` ← 实参长度绑成
+     `NonType`），非引用形参才做数组→指针退化；
+   - 括号声明符 `(&s)[I]` 的说明符 cv 落进**元素**（数组/引用都不带顶层
+     cv）；sema 把字符串字面量读作左值（HIR `StringLiteral` 与
+     `cpp_expr_is_glvalue` 两处）。
+   回归件 `cpp_array_reference_param_deduces_from_string_literal`。
+
+**构建期例外**（脚本 `scripts/cc1plus_bootstrap.sh`，`DCC_BOOTSTRAP_STRICT=1`
+关闭）：libcpp 的 `lex.cc`/`line-map.cc` 兼容头（与 xgcc 构建同一结论），
+libcody 交宿主 g++ 构建（宿主工具库，dcc 匿名 union 成员提升未实现），
+libcpp 以 `-O0` 构建（见下条 gnu_inline）。
+
+**本轮新登记的开放缺陷**（未修）：
+* GNU `__gnu_inline__`/`extern inline` 的「不发射独立定义」语义缺失。
+  glibc 的 `__extern_always_inline` 重载被发成与 libc 同名的弱定义，体内
+  `__builtin_memchr` 又转发同名符号 ⇒ **运行期自我递归**（`-O2` 下
+  `memchr`/`strchr` 实测 segfault；正确性级缺陷）。
+* C++ 匿名 union/struct 的成员提升缺失（libcody `Packet` 的变体 union）。
+* 变参函数指针类型 `typedef void (*f)(int, ...)` 的 `...` 未入类型，
+  lto-plugin 经其调用报 `too many arguments`。
+* 指针→`_Bool` 隐式转换被当成 int-conversion 错误（C11 6.3.1.2 允许任意
+  标量转 `_Bool`），lto-plugin 的 glibc `assert` 展开因此硬拒。
+* 块作用域 `const char (&r)[N] = "…";` 报 `address of non-addressable
+  object`。
+
+验证：`cargo test --release -j2 --no-fail-fast` EXIT=0、0 失败；
+`JOBS=2 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
+`scripts/check_fixtures.sh` 通过。

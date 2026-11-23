@@ -1460,6 +1460,9 @@ impl Codegen {
             | "__builtin_strrchr"
             | "__builtin_strstr"
             | "__builtin_strpbrk"
+            // glibc `<strings.h>` 的 C++ inline 重载 (`index` / `rindex`) 同名转发。
+            | "__builtin_index"
+            | "__builtin_rindex"
             | "__builtin_stpcpy"
             | "__builtin_strnlen"
             | "__builtin_strspn"

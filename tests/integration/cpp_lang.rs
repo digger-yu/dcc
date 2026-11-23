@@ -11683,3 +11683,81 @@ fn cpp_decltype_template_arg_uses_written_namespace() {
     let src = include_str!("../fixtures/cpp/template_decltype_arg_scope.cpp");
     cpp_gcc_cross_check("cpp-decltype-arg-scope", src);
 }
+
+/// D(cc1-configure): 字符串字面量是 `const char[N]` 左值数组, 模板形参
+/// `const char (&)[I]` 必须从它推出 `I`; 引用形参不退化、元素 const 保留.
+///
+/// 修前三处同时缺失: 推导端把字面量当 `char *` (候选按推不出剔除)、括号
+/// 声明符把说明符 cv 挂在引用顶层 (const 丢失)、sema 把字面量读成右值
+/// (非 const 引用绑右值) —— libcody `Detail::S2C` 全族因此编不过.
+#[test]
+#[cfg(unix)]
+fn cpp_array_reference_param_deduces_from_string_literal() {
+    let src = include_str!("../fixtures/cpp/template_array_ref_param.cpp");
+    cpp_gcc_cross_check("cpp-array-ref-param", src);
+}
+
+/// [dcl.attr]/1: attribute-specifier-seq 可以写在 tag 关键字与 tag 名之间
+/// (`union [[gnu::may_alias]] U { … }`). 修前整条定义降级成 `Opaque`.
+#[test]
+#[cfg(unix)]
+fn cpp_attribute_before_aggregate_tag_parses() {
+    let src = include_str!("../fixtures/cpp/union_may_alias_attr.cpp");
+    cpp_gcc_cross_check("cpp-attr-before-tag", src);
+}
+
+/// glibc `<string.h>` / `<strings.h>` 在 C++ `-O2` 下的 inline 重载体内直接
+/// 调用 `__builtin_memchr` / `__builtin_strchr` / `__builtin_index` 等.
+/// 这些名字必须注入 C++ 名字表, 否则 libcpp 全部 TU 报
+/// `undeclared identifier: __builtin_memchr`.
+#[test]
+#[cfg(unix)]
+fn cpp_o2_glibc_string_inline_builtins() {
+    let src = include_str!("../fixtures/cpp/builtin_string_header.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-o2-strhdr-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let obj = dir.join(format!("{tag}.o"));
+    fs::write(&cpp, src).expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-O2", "-std=gnu++17", "-c", "-o"])
+        .arg(&obj)
+        .arg(&cpp)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(&cpp);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "compile: {stderr}");
+    // 运行期此刻**不**作判据: dcc 目前把 glibc `__extern_always_inline` +
+    // `__asm` 的 inline 重载按普通弱定义发射, 体内 `__builtin_strchr` 又转发
+    // 到同名 libc 符号 ⇒ 自我递归 (独立的开放缺陷, 记在台账). 本测试只钉
+    // 「这些名字必须注入、`-O2` 下的 `<string.h>` 必须能编过」.
+    let _ = fs::remove_file(&obj);
+}
+
+/// 单文件 C++ 可执行输出必须像 C 路径一样委托宿主链接 (`needs_host_cc_link`):
+/// dcc 的内置 ET_EXEC 链接器解析不了 libc 外部符号.
+#[test]
+#[cfg(unix)]
+fn cpp_executable_output_links_via_host() {
+    let src = include_str!("../fixtures/cpp/host_link_printf.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-hostlink-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let exe = dir.join(format!("{tag}.exe"));
+    fs::write(&cpp, src).expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg(&cpp)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(&cpp);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "link: {stderr}");
+    assert!(stderr.contains("(via host"), "链接方式必须自报: {stderr}");
+    let run = Command::new(&exe).output().expect("run exe");
+    let _ = fs::remove_file(&exe);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "host-link-ok\n");
+    assert_eq!(run.status.code(), Some(0));
+}

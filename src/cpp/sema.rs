@@ -21272,6 +21272,10 @@ impl Sema {
         use crate::cpp::hir::HirExprKind as K;
         match &e.kind {
             K::Local(_) | K::Global(_) | K::FieldAccess { .. } | K::MethodRef { .. } => true,
+            // [expr.prim.lit]/8: 字符串字面量是 `const char[N]` **左值**。
+            // 少了这一格, `const char (&)[N]` 形参绑字面量被读成「非 const
+            // 左值引用绑右值」硬拒 (libcody `S2C` 全族)。
+            K::StringLiteral(_) => true,
             K::BaseCast { .. } | K::VBaseAdjust { .. } => true,
             K::Dereference(_) | K::Index { .. } => true,
             // [expr.unary.op]/1 与 [expr.pre.incr]/1: 解引用的结果是左值，**前缀**自增/自减的
@@ -21320,7 +21324,11 @@ impl Sema {
     pub(crate) fn cpp_expr_is_glvalue(e: &CppExpr) -> bool {
         matches!(
             e,
-            CppExpr::Ident(_)
+            // [expr.prim.lit]/8: 字符串字面量是 `const T[N]` 左值。
+            CppExpr::StrLit(_)
+                | CppExpr::StrConcat(_)
+                | CppExpr::TypedStrLit { .. }
+                | CppExpr::Ident(_)
                 | CppExpr::This
                 | CppExpr::ThisMember(_)
                 | CppExpr::QualifiedAccess(..)
