@@ -114,6 +114,28 @@ namespace std {
         void append(const string& other) { *this += other; }
         void clear() { dccpp_string_clear(p_); }
 
+        // [string.modifiers] `assign` 一族。GCC `gensupport.cc:680` 的
+        // `name.assign (ns, len)` 是 `(const char*, size_t)` —— 替身缺这一族时
+        // native 后端报 `member 'assign' not found` 并丢掉整份 gensupport.o。
+        // 与 find/rfind 同一条理由: **精确参数个数**、不写默认实参、彼此不转发,
+        // 绕开 dcc 重载决议对「默认实参补齐 / 同名再解析」的误选。
+        void assign(const char* s) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, s, dccpp_string_strlen(s));
+        }
+        void assign(const char* s, size_t n) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, s, n);
+        }
+        void assign(const string& other) {
+            dccpp_string_clear(p_);
+            dccpp_string_append(p_, dccpp_string_cstr(other.p_), dccpp_string_size(other.p_));
+        }
+        void assign(size_t n, char c) {
+            dccpp_string_clear(p_);
+            for (size_t i = 0; i < n; ++i) dccpp_string_push_back(p_, c);
+        }
+
         const char* data() const { return dccpp_string_cstr(p_); }
 
         // D(jobserver): <string> 替身原先只有 append/size/compare 一族, 缺

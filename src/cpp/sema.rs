@@ -10779,7 +10779,8 @@ impl Sema {
                     Self::lambda_collect_declared_names(&c.body, out);
                 }
             },
-            CppStmt::Switch { arms, .. } => {
+            CppStmt::Switch { prologue, arms, .. } => {
+                Self::lambda_collect_declared_names(prologue, out);
                 for (_, b) in arms {
                     Self::lambda_collect_declared_names(b, out);
                 }
@@ -10969,9 +10970,12 @@ impl Sema {
                         .iter()
                         .any(|c| Self::lambda_body_has_value_return(&c.body))
             },
-            CppStmt::Switch { arms, .. } => arms
-                .iter()
-                .any(|(_, b)| Self::lambda_body_has_value_return(b)),
+            CppStmt::Switch { prologue, arms, .. } => {
+                Self::lambda_body_has_value_return(prologue)
+                    || arms
+                        .iter()
+                        .any(|(_, b)| Self::lambda_body_has_value_return(b))
+            },
             CppStmt::Labeled { stmt, .. } | CppStmt::ThisMember(_, stmt) => {
                 Self::lambda_stmt_has_value_return(stmt)
             },
@@ -17297,7 +17301,9 @@ impl Sema {
                 // 折进去只是把值当地址 (`static const int &sr = 3;` 修前 rc=139)。
                 let guard_sym = if !needs_construction
                     && !ref_static
-                    && init.as_ref().is_some_and(Self::static_data_init_shape_foldable)
+                    && init
+                        .as_ref()
+                        .is_some_and(|e| self.static_data_init_shape_foldable(e))
                 {
                     None
                 } else {
@@ -17371,7 +17377,7 @@ impl Sema {
                     if matches!(self.get_symbol(var_sym).map(|s| s.ty.clone()),
                                  Some(CxxType::Array(..)))
                         && !needs_construction
-                        && !Self::static_data_init_shape_foldable(e)
+                        && !self.static_data_init_shape_foldable(e)
                     {
                         return Err(format!(
                             "block-scope static array '{name}' has a dynamic initializer that is \
@@ -17657,10 +17663,22 @@ impl Sema {
                 // [[fallthrough]]; 只是给诊断用的标记, 语义上是空操作
                 Ok(self.add_stmt(HirStmtKind::Fallthrough))
             },
-            CppStmt::Switch { expr, arms, .. } => {
+            CppStmt::Switch { expr, prologue, arms, .. } => {
                 let before = self.class_typed_local_symbols();
                 let cond_id = self.build_expr(expr)?;
                 let cond_exit = self.condition_exit_stmts(&before);
+                // [stmt.switch]/1: 第一个标签之前的**声明**属于 switch 体的复合
+                // 语句作用域, 对每个 arm 可见; 控制流总是跳到某个标签, 所以它们的
+                // 初始化不可达 ([stmt.dcl]/3)。这里在进入 switch 作用域**之前**
+                // 构建它们 —— 声明因此挂在包围块上 (生成的 C 结构同形: 声明在
+                // switch 语句之前、同一个块里), 再把它们与 switch 包进同一层
+                // Compound。合法程序里 prologue 只能是无初始化/平凡初始化声明,
+                // 「初始化被提前执行」不可观测; GCC `print-rtl.cc:664` 的
+                // `const char *str;` 就是这一形。
+                let mut lead: Vec<HirStmtId> = Vec::new();
+                for stmt in &prologue.stmts {
+                    lead.push(self.build_stmt(stmt)?);
+                }
                 // switch body 是一个独立作用域 (`switch (x) { case 1: int y; }`)
                 self.push_scope(ScopeKind::Block);
                 // `break` 离开 switch 时先析构 case 体与 switch 作用域的局部量,
@@ -17702,9 +17720,17 @@ impl Sema {
                     body,
                     cond_exit,
                 });
-                Ok(match switch_exit {
-                    Some(exit) => self.add_stmt(HirStmtKind::Compound(vec![switch_stmt, exit])),
-                    None => switch_stmt,
+                let mut outer = lead;
+                match switch_exit {
+                    Some(exit) => {
+                        outer.push(self.add_stmt(HirStmtKind::Compound(vec![switch_stmt, exit])));
+                    },
+                    None => outer.push(switch_stmt),
+                }
+                Ok(if outer.len() == 1 {
+                    outer[0]
+                } else {
+                    self.add_stmt(HirStmtKind::Compound(outer))
                 })
             },
             // D176-B: 语句位置的 `static_assert` (函数体内) 与顶层同一份判定,
@@ -17847,15 +17873,24 @@ impl Sema {
     // 绝不引入回归。GCC `opts.cc` 的块作用域 `static const` 数组 `specifics[]` 正是
     // `{ "optimizers", 1U << 18 }, …` 这一形: 元素里的 `1U << 18` 经此闸门放行,
     // 再由 `cpp_static_initializer` 折成 `262144` 落进 `.rodata`。
-    fn static_data_init_shape_foldable(e: &CppExpr) -> bool {
+    fn static_data_init_shape_foldable(&self, e: &CppExpr) -> bool {
         match e {
             // 顶层 `BinOp` 用「整型常量形状」闸门 (与 `const_init_int` 同口径)。
             CppExpr::BinOp(_, l, r) => Self::int_const_init_shape(l) && Self::int_const_init_shape(r),
             // 聚合初值要**逐元素**递归用本函数, 否则嵌进 `InitList` 的位掩码常量
             // (`{ "optimizers", 1U << 18 }`) 会被共享 `static_data_init_shape` 判否。
             CppExpr::InitList(items) | CppExpr::TypedInitList { elems: items, .. } => {
-                items.iter().all(Self::static_data_init_shape_foldable)
-            }
+                items.iter().all(|it| self.static_data_init_shape_foldable(it))
+            },
+            // 函数名: 静态初值里它衰减成**链接期可重定位地址**
+            // (`native::cpp_static_initializer` 的 `Ident` 臂 → `function_addr_initializer`),
+            // 纯形状闸门看不见符号表, 必须在这里按符号唯一性问一次。GCC
+            // `genattrtab.cc:1494` 的块作用域
+            // `static rtx (*const no_address_fn[]) (rtx) = {identity_fn, …}`
+            // 就是这一形; 变量名仍交回 guard 运行期初始化 (那条路径本来是好的)。
+            CppExpr::Ident(n) => {
+                crate::cpp::native::resolve_global_fn(&self.symbols, n).is_some()
+            },
             _ => Self::static_data_init_shape(e),
         }
     }

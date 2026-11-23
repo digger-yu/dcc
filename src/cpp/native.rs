@@ -5042,6 +5042,16 @@ impl<'a> TplResolver<'a> {
         }
     }
 
+    /// [expr.type.conv]/1 的目标是否**类类型**：只有类目标的 cast 是一次构造，
+    /// 标量目标的 `Cast` 仍走原来的数值转换路径。三枚类形与
+    /// [`Self::collect_class_casts_in_expr`] 的筛子同一口径。
+    fn is_class_target_type(t: &MangleType) -> bool {
+        matches!(
+            t,
+            MangleType::Class(_) | MangleType::Template { .. } | MangleType::TplMember { .. }
+        )
+    }
+
     /// D466: 「这个名字在调用位是不是函数」—— 只汇总既有的三处真源，不另建第四张表：
     /// 单态化产出的实例符号名（`__dcc_tplfn_…`，由构造就是函数）、种子表里的非模板函数名
     /// ([`TplEnv::plain_fns`]，D374)、注册表里「只由函数模板承载」的那个名字
@@ -5178,6 +5188,12 @@ impl<'a> TplResolver<'a> {
         };
         let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
         for a in args.iter() {
+            // 成员模板需求这一圈仍用「可行性口径」(`infer_call_arg_ty`, 不带值类别 /
+            // 顶层 cv): 换 `infer_call_arg_ty_deduce` 会把 `T = const machine_mode`
+            // 的实参推进来 (genoutput.cc 的 `add_object (op_info->mode)`), 特化体
+            // 里 `T*` 的实例名随之漂移, 调用点反而落到一枚**未声明**的
+            // `__dcc_tplfn_wi_add_…` (`undeclared identifier`)。彻底修它要把
+            // 「成员模板特化的声明孪生体」也按新实例名补齐, 属下一站的范围。
             match self.infer_call_arg_ty(a) {
                 Some(t) => {
                     arg_tys.push(self.resolve_member_aliases(&t, alias_scope, ALIAS_RESOLVE_DEPTH))
@@ -6186,11 +6202,23 @@ impl<'a> TplResolver<'a> {
         // 数组→指针退化 ([temp.deduct.call]/2)。`infer_call_arg_ty` 仍交指针:
         // 它的其它消费者 (成员访问 / 候选可行性) 口径不变。
         if let Some(lex) = crate::cpp::parser::string_lit_parts(e) {
-            let elem = match lex.enc {
+            let base = match lex.enc {
                 crate::cpp::const_text::StrEncoding::Narrow => MangleType::Char,
                 crate::cpp::const_text::StrEncoding::Wide => MangleType::Wchar,
                 crate::cpp::const_text::StrEncoding::Char16 => MangleType::Char16,
                 crate::cpp::const_text::StrEncoding::Char32 => MangleType::Char32,
+            };
+            // [expr.prim.lit]/8: 字面量的元素类型是 **const** T —— 按值形参的
+            // 数组→指针退化 ([temp.deduct.call]/2) 因此得到 `const char *`, 不是
+            // `char *`。少了这一位, `std::make_pair (n, "CT_MEMORY")` 推出
+            // `pair<unsigned, char *>` 而与声明处的 `pair<unsigned, const char *>`
+            // 成了两个类 (GCC `genpreds.cc:1665` 的 `auto_vec<std::pair<unsigned
+            // int, const char *>>` 在实参绑定处报 `invalid initialization of
+            // reference`)。引用形参 (`const char (&)[I]`) 那一支由
+            // `collect_bindings` 的数组臂照常推边界, 元素 cv 不参与。
+            let elem = MangleType::Qualified {
+                cv: crate::cpp::mangle::CvBits::CONST,
+                to: Box::new(base),
             };
             // 含结尾零码元 ([lex.string]/14), 与 `char s[] = "…";` 同一条推导。
             let n = crate::cpp::parser::CppParser::deduce_array_bound_from_init(e)?;
@@ -8372,7 +8400,8 @@ impl<'a> TplResolver<'a> {
                 }
             },
             CppExpr::QualifiedAccess(path, _) => self.qualify_ns_path(path),
-            CppExpr::Call(f, args) => {                for a in args.iter_mut() {
+            CppExpr::Call(f, args) => {
+                for a in args.iter_mut() {
                     self.expr(a);
                 }
                 // 先尝试把被调名当模板调用解析/改写, 再递归 callee 子表达式
@@ -8382,6 +8411,19 @@ impl<'a> TplResolver<'a> {
                 // 这一步不碰调用点, 只把需求记进 `ctor_demands` (见
                 // [`Self::request_call_arg_ctor_conversions`])。
                 self.request_call_arg_ctor_conversions(f, args);
+                // [expr.type.conv]/1: 表达式位置的 `T (a…)` 是目标类的临时量构造 ——
+                // 与 `S s (a…)` 的初始化式是同一次构造, 只是**没有任何**形参类型来
+                // 承载那一问 (它出现在赋值右侧 / 二元运算的一侧 / 实参里)。若不在这里
+                // 登记, 目标类的成员模板转换构造永不物化: 实测 `rtl.h:4613` 的
+                // `*offset = poly_uint64 (*offset) + suboffset;` 停在
+                // `table=2` (默认/拷贝构造), 随后按拷贝构造把源类地址绑到目标类引用上
+                // (`strip_offset_and_add` 首错)。识别只问
+                // [`Self::callee_written_type`] (与 `ctor_request_of` 的 `Call` 支同一真源)。
+                if let Some(t) = self.callee_written_type(f) {
+                    let inner: Vec<(&CppExpr, Option<MangleType>)> =
+                        args.iter().map(|a| (a, None)).collect();
+                    self.register_ctor_request(&t, &t, &inner);
+                }
                 self.expr(f);
             },
             CppExpr::BinOp(op, l, r) => {
@@ -8410,9 +8452,24 @@ impl<'a> TplResolver<'a> {
             // 只走查对象子表达式, 节点原样留给 sema 硬拒 (不静默降级)。
             CppExpr::MemberTemplate { obj, .. } => self.expr(obj),
             CppExpr::MemberStar(o, _) | CppExpr::PtrMemberStar(o, _) => self.expr(o),
-            CppExpr::Cast(_, inner)
-            | CppExpr::StaticCast { expr: inner, .. }
-            | CppExpr::ConstCast { expr: inner, .. }
+            // [expr.type.conv]/1: 类目标的 `T (x)` / `(T) x` 与初始化式是同一次
+            // 构造 —— 目标类的成员模板转换构造必须在使用点之前物化。只问这两形;
+            // `const_cast` / `reinterpret_cast` / `dynamic_cast` 到类不是构造。
+            CppExpr::Cast(t, inner) => {
+                self.expr(inner);
+                if Self::is_class_target_type(t) {
+                    let ty = t.clone();
+                    self.register_ctor_request(&ty, &ty, &[(inner.as_ref(), None)]);
+                }
+            },
+            CppExpr::StaticCast { ty: t, expr: inner } => {
+                self.expr(inner);
+                if Self::is_class_target_type(t) {
+                    let ty = t.clone();
+                    self.register_ctor_request(&ty, &ty, &[(inner.as_ref(), None)]);
+                }
+            },
+            CppExpr::ConstCast { expr: inner, .. }
             | CppExpr::ReinterpretCast { expr: inner, .. }
             | CppExpr::DynamicCast { expr: inner, .. }
             | CppExpr::Delete(inner)
@@ -16526,7 +16583,7 @@ fn function_addr_initializer(
 /// 与 [`resolve_global_var`] 同源: 先按名字定位到唯一 `Function` 符号, 发射名
 /// 交 [`symbol_link_name`] (真源), 本函数不复刻命名规则。多个**不同发射名**的同名
 /// 重载视为歧义 -> `None` (不知道取哪一个函数地址, 绝不随便挑一个)。
-fn resolve_global_fn<'a>(symbols: &'a [CxxSymbol], name: &str) -> Option<&'a CxxSymbol> {
+pub(crate) fn resolve_global_fn<'a>(symbols: &'a [CxxSymbol], name: &str) -> Option<&'a CxxSymbol> {
     let mut cands = symbols
         .iter()
         .filter(|s| matches!(s.kind, CxxSymbolKind::Function) && s.name == name);

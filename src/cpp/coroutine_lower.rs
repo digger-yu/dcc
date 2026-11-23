@@ -1783,6 +1783,10 @@ impl Machine {
         spans.push(span());
         CppStmt::Switch {
             expr: frame(STATE),
+            prologue: CppBody {
+                stmts: Vec::new(),
+                is_decl: false,
+            },
             arms,
             label_spans: spans,
         }

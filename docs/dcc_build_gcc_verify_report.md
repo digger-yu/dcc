@@ -1119,13 +1119,28 @@ added more `gcc/build/*.o` objects (`sort`, `errors`, `genhooks`, `gengenrtl`,
 * **Comma expressions in statement conditions** (see §7.2.2) — these blocked
   `genhooks.cc` until fixed.
 
-Current state: 22 `gcc/build/*.o` objects build; 14 generator TUs still fail,
-clustered around template identity (`pair<uint*, char>` vs
-`pair<unsigned*, char>` treated as different classes, breaking reference
-binding), `member 'assign' not found`, and `OpaqueStmt` on statement
-expressions whose type is a function-pointer array initializer. These are
-recorded as the next round's targets. `cc1` / `cc1plus` are still not
-dcc-built.
+Current state: the 22 `gcc/build/*.o` objects from round three still build; of the
+14 failing generator TUs, **five now build** (`rtl`, `genattrtab`, `genautomata`,
+`genemit`, `genpreds`) after the fixes recorded in the ledger's round 13:
+
+* expression-position `T (x)` now registers the constructor-template demand
+  (`poly_uint64 (*offset)` in `rtl.h:4613`);
+* static initializers fold ternary operands (`rtx_code_size[]` in `rtl.cc:125`);
+* whole-aggregate assignment to static storage is a width-carrying store
+  (`transform_time = create_ticker ()` in `genautomata.cc`);
+* function-pointer array declarators (`rtx (*const fns[]) (rtx)`) and the
+  statement-start gate for them (`genattrtab.cc:1494`);
+* string literals deduce `const char *`, and non-cv `T&` deduction keeps the
+  argument's top-level cv (`genpreds.cc:1665`).
+
+Six generator TUs still fail, each at a **deeper first error** than before:
+`genoutput` (`binding reference of type 'machine_mode &' to 'const machine_mode'`
+in `inchash::hash::add_object`), `genrecog` (`alignas (T)` with a nested enum of
+a class emitted later), `gensupport` (`cannot convert 'char *' to 'char' in call
+argument`), `read-rtl` (`undeclared identifier: begin`), `print-rtl`
+(`'T' not found in qualified name` inside an `is_a` instance) and
+`gentarget-def` (`unknown type name: nofree_string_hash::value_type`).
+`cc1` / `cc1plus` are still not dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

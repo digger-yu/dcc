@@ -3154,11 +3154,30 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         src: Operand,
         deliver_addr: bool,
     ) -> Result<Operand, LowerIrError> {
+        // D525: 地址只求一次 —— 标量臂 (写后交回) 与聚合臂 (整宽拷贝) 共用这一枚。
+        let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
+        let addr = self.lower_sym_addr(lname, ptr_ty);
         if matches!(ty, Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)) {
-            return Err(LowerIrError::Unsupported(format!(
-                "assignment to static aggregate object '{}' by value",
-                lname
-            )));
+            // [expr.ass]/1 整体赋值: 聚合赋值在后端已是一条按宽度整体拷贝
+            // (`ssa::expr_rebuild::store_pointee_ty` 保留 `Struct`/`Union` 指型,
+            // D126/D580 放开), 唯一要求是**地址带着聚合指型** —— 与
+            // [`Self::lower_object_whole_assign`] 同一条写臂。旧实现把聚合一律
+            // 判为不支持, 于是 `static ticker_t transform_time;` 的
+            // `transform_time = create_ticker ()` (GCC `genautomata.cc`) 整份 TU
+            // 硬拒; 而同一赋值落到局部量/引用时早已走整宽拷贝。
+            self.push_inst(Inst {
+                dest: None,
+                kind: InstKind::Store {
+                    e: addr.clone(),
+                    src: src.clone(),
+                    is_volatile: false,
+                },
+                span: dummy_span(),
+            });
+            if deliver_addr {
+                return Ok(addr);
+            }
+            return Ok(src);
         }
         // [conv.bool]/1：写进**静态存储** bool 对象的值必须是 0/1。
         // `static bool sb = dn;`（初值来自另一个全局）走的正是这条运行期 guard 初始化,
@@ -3169,8 +3188,6 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         } else {
             src
         };
-        let ptr_ty = Type::Ptr(Box::new(QualType::new(ty.clone())));
-        let addr = self.lower_sym_addr(lname, ptr_ty);
         let val = self.fresh_syn("static_store", ty.clone());
         self.push_inst(Inst {
             dest: Some(val.clone()),
@@ -7601,14 +7618,21 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                                 )?;
                             } else {
                                 return Err(LowerIrError::Unsupported(format!(
-                                    "reference binding a class {} object to {}, which is not a base                          class of it",
-                                    from.0, to.0
+                                    "reference binding a class {} ('{}') object to {} in '{}', which is not a base class of it",
+                                    from.0,
+                                    self.lowerer.symbols[from.0].name,
+                                    to.0,
+                                    self.ssa.name
                                 )));
                             }
                         } else {
                             return Err(LowerIrError::Unsupported(format!(
-                                "reference binding a class {} object to {}, which is not a base                          class of it",
-                                from.0, to.0
+                                "reference binding a class {} ('{}') object to {} ('{}') in '{}', which is not a base class of it",
+                                from.0,
+                                self.lowerer.symbols[from.0].name,
+                                to.0,
+                                self.lowerer.symbols[to.0].name,
+                                self.ssa.name
                             )));
                         }
                     },

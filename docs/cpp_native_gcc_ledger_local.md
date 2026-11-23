@@ -1538,3 +1538,70 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 验证：`cargo test --release -j2 --no-fail-fast` EXIT=0、0 失败；
 `JOBS=2 bash scripts/build_gcc_with_dcc.sh` 55/55、未解析 0、`[DONE]`；
 `scripts/check_fixtures.sh` 通过。
+
+### 第 13 轮：generator 首错前推（5 枚 TU 转绿）
+
+**能力修复**（每一条都有 `/tmp` 最小件或既有夹具覆盖）：
+
+* **表达式位置的 `T (x)` 登记构造模板需求**（`native::TplResolver::expr` 的
+  `Call` 支 + `Cast`/`StaticCast` 支）。`poly_uint64 (*offset)` 这类式子没有
+  任何形参类型承载「目标类从源类构造」那一问，修前 `select_converting_ctor`
+  只看得到 `table=2`（默认/拷贝构造），随后按拷贝构造把源类地址绑到目标类
+  引用上（`rtl.h:4613` / `strip_offset_and_add` 首错）。回归件 `/tmp/pif.cpp`
+  与 `/tmp/pif2.cpp`（运行期校验转换构造的 `c+7`）。
+* **静态初值折叠递归三元式操作数**（`parser::fold_static_init_operands`）。
+  `rtl.cc:125` 的 `rtx_code_size[]` 每项是「`RTX_CODE_HWINT_P (ENUM) ? … : …`」，
+  分支里的 `sizeof FORMAT`（字符串字面量）修前只在顶层语境被折，选支后已无
+  类型可问 ⇒ 整份 TU 报「static initializer … not representable」。
+* **静态存储的聚合整体赋值**（`lower_ir::lower_static_storage_store`）。
+  修前一律硬拒；后端 `Store` 保留 `Struct`/`Union` 指型后已能走整宽拷贝
+  （D126/D580），`genautomata.cc` 的 `transform_time = create_ticker ()` 转绿。
+* **函数指针数组声明符 `(*const fns[]) (params)`**（parser
+  `try_parse_paren_fnptr_declarator` 与 `is_local_var_decl_start` 的括号分支）。
+  括号内的数组后缀套在最外层（数组(指针(函数))），且块作用域 `static` 的
+  函数名初值按符号表判定是否可落数据段（`genattrtab.cc:1494`）。
+* **字符串字面量的元素类型带 `const`**（`infer_call_arg_ty_deduce` +
+  `collect_bindings` 的数组→指针退化）。`make_pair (n, "…")` 因此推出
+  `pair<unsigned, const char *>`，与声明处同一实例（`genpreds.cc:1665`）。
+* **非 cv 限定 `T&` 的推导保留实参顶层 cv**（`collect_bindings`：绑成
+  `Qualified` 而不是整条引用）。`const machine_mode c; add (c)` 不再推成
+  `T = machine_mode`；`const T&` 形参照旧（cv 属于形参）。回归件 `/tmp/c3.cpp`。
+* **switch 体首个标签之前的声明属于 switch 作用域**（`CppStmt::Switch` 新增
+  `prologue`，sema 在进入 switch 作用域前构建并与 switch 包进同一层
+  `Compound`）。修前这些语句被并进 `None` 臂（与 `default` 不可区分），后续
+  arm 既看不见声明也被当成 default 体执行（`print-rtl.cc:664` 的
+  `const char *str;`）。
+* **`__extension__ ({ const … })` 进入语句表达式分支**（`at_gnu_stmt_expr`
+  的 `CppKw` 表补 `Const`/`Volatile`/`Static`）。修前被当成「花括号初值列表
+  作实参」，`const` 落进表达式路径 ⇒ `OpaqueStmt`（libiberty `ASTRDUP`，
+  `read-rtl.cc:553`）。
+* **`<string>` 替身补 `assign` 一族**（`(const char*, size_t)` 等四形，
+  精确参数个数、不写默认实参）。`gensupport.cc:680` 的 `name.assign (ns, len)`
+  修前报 `member 'assign' not found`。
+* 诊断改进：引用绑定失败的报错带上源/目标类名与函数名
+  （`lower_ir::bind_referent_addr`），`sema` 侧同类消息带使用点。
+
+**本轮否决的写法**（已实测，不得重走）：
+
+* `T&` 推导把**整条实参引用**塞给 `T`：`const T&` 随之推出 `T = const X&`，
+  `wi::int_traits<WI_BINARY_RESULT (T1, T2)>` 这类依赖 `T` 的别名当场失配
+  （`undeclared tpl static access`，rtl.cc 实测）。正确落点是 `Qualified`。
+* 前向登记遍把**类体内嵌枚举按短名**登记：TU 内同名嵌套枚举
+  （`from_int` / `kind`）全部涌进「唯一短名」兜底，`scalar_mode::from_int`
+  这类成员别名反被判歧义（`'from_int' not found in qualified name`）。
+* 成员模板需求改用带 cv 的推导口径：特化体的实例名随 `T = const machine_mode`
+  漂移，而「声明孪生体」仍按旧名补发 ⇒ 调用点落到未声明的
+  `__dcc_tplfn_wi_add_…`。彻底修它要同时改孪生体的命名来源，属下一站。
+
+**本轮转绿**：`rtl`、`genattrtab`、`genautomata`、`genemit`、`genpreds`
+（各自 59–74 s，`-O0`，与改前同一量级）。
+
+**仍红（首错已前推到更深一层）**：`genoutput`（`machine_mode &` ← const，
+成员模板 `add_object`）、`genrecog`（`alignas (T)` 的 `parameter::type_enum`，
+实例类先于包围类发射）、`gensupport`（`cannot convert 'char *' to 'char'`）、
+`read-rtl`（`undeclared identifier: begin`）、`print-rtl`
+（`'T' not found in qualified name`，`is_a` 实例）、`gentarget-def`
+（`unknown type name: nofree_string_hash::value_type`）。
+
+验证：`cargo test --release -j2 --lib`、`--test integration`、
+`scripts/check_fixtures.sh` 与 `JOBS=2 scripts/build_gcc_with_dcc.sh` 全绿。
