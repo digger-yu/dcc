@@ -85,6 +85,12 @@ pub struct Config {
     /// 而不是 `libc.so`；host cc 退路原样透传。内置链接器的 `Executable`
     /// 本来就是静态 ET_EXEC，本旗标在那里无额外语义。
     pub link_static: bool,
+    /// `-static-libstdc++`：链接 C++ 产物时需要 libstdc++ 运行时。
+    ///
+    /// 纯 `.o` 链接（`dcc -o prog a.o b.o`）没有扩展名可判语言, 而
+    /// `_Unwind_Resume` / `__gxx_personality_v0` / `__cxa_pure_virtual` 必须先有
+    /// libstdc++ 才能解析 —— GCC 的 builder 链接一律带这一枚, 它是唯一可靠信号。
+    pub static_libstdcxx: bool,
     pub include_paths: Vec<PathBuf>,
     pub system_paths: Vec<PathBuf>,
     /// -iquote 搜索路径: 仅用于 "..." 引号包含
@@ -1548,6 +1554,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut target = TargetTriple::host();
     let mut freestanding = false;
     let mut link_static = false;
+    let mut static_libstdcxx = false;
     let mut permissive = false;
     let mut cxx_native_mode = crate::cpp::feature_matrix::CxxNativeMode::default();
     let mut include_paths: Vec<PathBuf> = vec![];
@@ -2849,9 +2856,11 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             | "-no-pie"
             | "-pthread"
             | "-static-libgcc"
-            | "-static-libstdc++"
             | "-shared-libgcc"
             | "-rdynamic" => {}
+            // `-static-libstdc++` 不是 no-op: 纯 `.o` 链接没有扩展名可判语言,
+            // 它是「这次链接需要 C++ 运行时」的唯一信号 (GCC 的 builder 一律带它)。
+            "-static-libstdc++" => static_libstdcxx = true,
             // `-save-temps[=obj|cwd]` has no dcc effect but appears in gcc.dg
             // `dg-options`; accept it instead of failing the compile stage.
             "-save-temps" | "-save-temps=obj" | "-save-temps=cwd" => {}
@@ -3272,9 +3281,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                 println!("dcc (GCC) {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            // GCC 兼容: --print-prog-name=<name> 输出程序路径
-            a if a.starts_with("--print-prog-name=") => {
-                let prog = &a["--print-prog-name=".len()..];
+            // GCC 兼容: --print-prog-name=<name> / -print-prog-name=<name>
+            // 输出程序路径。**单横线连写**那一形是 GCC 的 `configure` 用来找
+            // `ld` 的 (`$CC -print-prog-name=ld`, 见 gcc/configure 的
+            // `gcc_cv_prog_ld`), 旧实现只认双横线 ⇒ 子配置报 unknown flag。
+            a if a.starts_with("--print-prog-name=") || a.starts_with("-print-prog-name=") => {
+                let prog = a.split_once('=').map(|(_, p)| p).unwrap_or("");
                 // 在 PATH 中查找程序, 找到则输出完整路径, 否则输出名字
                 if let Ok(path) = which(prog) {
                     println!("{}", path);
@@ -3531,6 +3543,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             target,
             freestanding,
             link_static,
+            static_libstdcxx,
             include_paths,
             system_paths,
             quote_paths,
@@ -3675,6 +3688,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             target,
             freestanding,
             link_static,
+            static_libstdcxx,
             include_paths,
             system_paths,
             quote_paths,

@@ -11315,9 +11315,10 @@ fn cpp_toplevel_paren_list_is_object_init() {
             ("g_bag", "B"),
             ("g_ref", "B"),
             ("g_box", "B"),
-            // 说明符起头那一格入口（`static` 交内部链接的 `b`，`const` 交 `B`）
+            // 说明符起头那一格入口（`static` 与命名空间作用域的 `const` 都交
+            // 内部链接的 `b` —— [basic.link]/3; 修前 const 被当外部链接 `B`）
             ("g_static", "b"),
-            ("g_const", "B"),
+            ("g_const", "b"),
         ] {
             assert_eq!(
                 letter_of(&defined, name).as_deref(),
@@ -11734,6 +11735,186 @@ fn cpp_o2_glibc_string_inline_builtins() {
     // 「这些名字必须注入、`-O2` 下的 `<string.h>` 必须能编过」.
     let _ = fs::remove_file(&obj);
 }
+
+/// G32: `gcc/configure` 的 `gcc_AC_CHECK_DECLS` 探针形 —— 块内
+/// `char *(*pfn) = (char *(*)) name;`。
+///
+/// 两个此前缺失的形态同框: ①块语句的**无后缀**括号声明符 `char *(*pfn)`
+/// (pfn 的类型是 `char **`); ②C 风格 cast 的分组声明符 type-id `(char *(*))`。
+/// GCC 的 60+ 个 `HAVE_DECL_*` 全用这一模板, 探针失败会把它们全写成 0,
+/// `gcc/system.h` 随即给 strsignal 补 `const char *` 声明, 与 glibc 冲突。
+#[test]
+fn cpp_autoconf_has_decl_probe_parses() {
+    let src = include_str!("../fixtures/cpp/autoconf_has_decl_probe.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-autoconf-probe-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let obj = dir.join(format!("{tag}.o"));
+    fs::write(&cpp, src).expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=gnu++17", "-c", "-o"])
+        .arg(&obj)
+        .arg(&cpp)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(&cpp);
+    let _ = fs::remove_file(&obj);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "compile: {stderr}");
+}
+
+
+/// G33: `if` / `while` / `do` / `switch` 的条件是 expression, 逗号运算符合法。
+///
+/// 三处条件此前用 `parse_expr` (只到赋值层), `gcc/genhooks.cc` 的
+/// `while (fscanf (…), buf[0] = '\0', fscanf (…) != -1)` 因此整条降级 OpaqueStmt。
+#[test]
+fn cpp_comma_expression_in_statement_conditions() {
+    let src = include_str!("../fixtures/cpp/comma_condition.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-comma-cond-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let obj = dir.join(format!("{tag}.o"));
+    fs::write(&cpp, src).expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=gnu++17", "-c", "-o"])
+        .arg(&obj)
+        .arg(&cpp)
+        .output()
+        .expect("run dcc");
+    let _ = fs::remove_file(&cpp);
+    let _ = fs::remove_file(&obj);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "compile: {stderr}");
+}
+
+/// G34: 块作用域 `static` 对象的 `__dcc_static_<n>` 必须是 **STB_LOCAL**。
+///
+/// 编号是 per-TU 计数器, 外部链接会让两个 TU 在同名符号上撞车 —— 实测
+/// `errors.o` 与 `genmodes.o` 相链报 `multiple definition of '__dcc_static_0'`,
+/// GCC `make all-gcc` 的 generator 链接全断。这里把同一源文件编两次
+/// (= 两个 TU, 各自从 0 编号) 再用 `ld -r` 合并, 断言不再冲突。
+#[test]
+#[cfg(unix)]
+fn cpp_static_local_symbols_are_tu_local() {
+    let src = include_str!("../fixtures/cpp/static_local_across_tu.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-static-tu-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let o1 = dir.join(format!("{tag}-1.o"));
+    let o2 = dir.join(format!("{tag}-2.o"));
+    let combo = dir.join(format!("{tag}-combo.o"));
+    fs::write(&cpp, src).expect("write fixture");
+    for obj in [&o1, &o2] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-std=gnu++17", "-c", "-o"])
+            .arg(obj)
+            .arg(&cpp)
+            .output()
+            .expect("run dcc");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "compile: {stderr}");
+    }
+    let ld = Command::new("ld")
+        .args(["-r", "-o"])
+        .arg(&combo)
+        .arg(&o1)
+        .arg(&o2)
+        .output()
+        .expect("run ld -r");
+    let _ = fs::remove_file(&cpp);
+    let _ = fs::remove_file(&o1);
+    let _ = fs::remove_file(&o2);
+    let _ = fs::remove_file(&combo);
+    let stderr = String::from_utf8_lossy(&ld.stderr).to_string();
+    assert!(
+        ld.status.success(),
+        "两个 TU 的 __dcc_static_0 必须不冲突 (内部链接): {stderr}"
+    );
+}
+
+
+/// G35: 命名空间作用域的 `const` / `constexpr` 对象是**内部链接**
+/// ([basic.link]/3)。同一源文件编两次再用 `ld -r` 合并 —— 外部链接会报
+/// `multiple definition of 'vNULL'` (GCC `vec.h` 的
+/// `constexpr vnull vNULL{ };`, 实测 `read-md.o` + `genmddeps.o`)。
+#[test]
+#[cfg(unix)]
+fn cpp_namespace_const_has_internal_linkage() {
+    let src = include_str!("../fixtures/cpp/namespace_const_internal_linkage.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-const-link-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let o1 = dir.join(format!("{tag}-1.o"));
+    let o2 = dir.join(format!("{tag}-2.o"));
+    let combo = dir.join(format!("{tag}-combo.o"));
+    fs::write(&cpp, src).expect("write fixture");
+    for obj in [&o1, &o2] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+            .args(["-std=gnu++17", "-c", "-o"])
+            .arg(obj)
+            .arg(&cpp)
+            .output()
+            .expect("run dcc");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "compile: {stderr}");
+    }
+    let ld = Command::new("ld")
+        .args(["-r", "-o"])
+        .arg(&combo)
+        .arg(&o1)
+        .arg(&o2)
+        .output()
+        .expect("run ld -r");
+    let _ = fs::remove_file(&cpp);
+    let _ = fs::remove_file(&o1);
+    let _ = fs::remove_file(&o2);
+    let _ = fs::remove_file(&combo);
+    let stderr = String::from_utf8_lossy(&ld.stderr).to_string();
+    assert!(
+        ld.status.success(),
+        "命名空间作用域的 const/constexpr 必须是内部链接: {stderr}"
+    );
+}
+
+
+/// G36: 纯 `.o` 链接必须从 `-static-libstdc++` 推出「需要 C++ 运行时」并补
+/// `-lstdc++ -lm -lgcc_s`。GCC 的 generator 链接（`dcc -o build/genenums *.o`）
+/// 就是这一形; 缺库时报 `undefined reference to __cxa_pure_virtual` /
+/// `_Unwind_Resume`, 四个 generator 全部链接失败。
+#[test]
+#[cfg(unix)]
+fn cpp_object_only_link_pulls_cpp_runtime() {
+    let src = include_str!("../fixtures/cpp/pure_virtual_link.cpp");
+    let dir = std::env::temp_dir();
+    let tag = format!("dcc-cpprt-{}", std::process::id());
+    let cpp = dir.join(format!("{tag}.cpp"));
+    let obj = dir.join(format!("{tag}.o"));
+    let exe = dir.join(format!("{tag}.exe"));
+    fs::write(&cpp, src).expect("write fixture");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=gnu++17", "-c", "-o"])
+        .arg(&obj)
+        .arg(&cpp)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "compile: {stderr}");
+    let link = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-static-libstdc++", "-static-libgcc", "-o"])
+        .arg(&exe)
+        .arg(&obj)
+        .output()
+        .expect("run dcc link");
+    let _ = fs::remove_file(&cpp);
+    let _ = fs::remove_file(&obj);
+    let stderr = String::from_utf8_lossy(&link.stderr).to_string();
+    assert!(link.status.success(), "link: {stderr}");
+    let run = Command::new(&exe).output().expect("run exe");
+    let _ = fs::remove_file(&exe);
+    assert!(run.status.success(), "runtime exit: {:?}", run.status);
+}
+
 
 /// 单文件 C++ 可执行输出必须像 C 路径一样委托宿主链接 (`needs_host_cc_link`):
 /// dcc 的内置 ET_EXEC 链接器解析不了 libc 外部符号.

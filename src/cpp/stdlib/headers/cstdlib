@@ -36,6 +36,12 @@ extern "C" {
     void   abort(void);
     int    system(const char* cmd);
     char*  getenv(const char* name);
+    // D(configure): glibc 的 <stdlib.h> 在 __USE_MISC 下才露出这两枚；GCC 的
+    // `gcc_AC_CHECK_DECLS(unsetenv)` 探针在 system.h 里 `#define
+    // HAVE_DECL_UNSETENV 1` 之后**不再**依赖 system.h 的后备声明，裸名
+    // `unsetenv` 只来自本头 —— 缺它则探针失败, HAVE_DECL_UNSETENV 被写成 0。
+    int    setenv(const char* name, const char* value, int overwrite);
+    int    unsetenv(const char* name);
     int    rand(void);
     void   srand(unsigned seed);
 }
@@ -67,6 +73,8 @@ namespace std {
     inline void   abort(void) { ::abort(); }
     inline int    system(const char* cmd) { return ::system(cmd); }
     inline char*  getenv(const char* name) { return ::getenv(name); }
+    inline int    setenv(const char* name, const char* value, int overwrite) { return ::setenv(name, value, overwrite); }
+    inline int    unsetenv(const char* name) { return ::unsetenv(name); }
     inline int    rand(void) { return ::rand(); }
     inline void   srand(unsigned seed) { ::srand(seed); }
     // 同一条 [c.math.abs] 的限定拼写 (`std::abs(x)`)。

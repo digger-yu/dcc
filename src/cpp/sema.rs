@@ -4864,6 +4864,9 @@ impl Sema {
     ) -> (Option<i128>, bool) {
         let missing = std::cell::Cell::new(false);
         let mut rewritten = e.clone();
+        // [dcl.typedef]/1: 转型目标上的 typedef 名先折成底层类型, 常量求值器
+        // 才看得见宽度/符号性 (`(uint64_t) -1` 的 `Cast(Class("uint64_t"), …)`)。
+        self.expand_typedefs_in_const_expr(&mut rewritten);
         crate::cpp::cpp_const_eval::prefold_qualified_consts(&mut rewritten, &|node| {
             match self.fold_const_subnode(node) {
                 Some(v) => Some(v),
@@ -4898,6 +4901,43 @@ impl Sema {
         });
         let v = crate::cpp::cpp_const_eval::eval_cpp_const(&rewritten, env);
         (v, missing.get())
+    }
+
+    /// [dcl.typedef]/1: 常量表达式里**转型目标**（以及 `sizeof`/`alignof` 的
+    /// 类型操作数）上的 typedef 名折成符号表里的底层类型。
+    ///
+    /// 为什么必须在 sema 做: parser 的 `expand_alias_type` 只展开**别名模板**
+    /// (`using X = Y<T>`)，普通 typedef 名在类型叶子处原样保留为 `Class(name)`,
+    /// 由 sema 的名字/类型解析才有真值。常量求值器 `eval_cpp_const` 是纯表达式
+    /// 求值 (无符号表)，看到 `Class("uint64_t")` 只能按「未知类型」原值放行 ——
+    /// `(uint64_t) -1` 于是仍是 `-1`，随后的 `>>` 走算术移位，
+    /// `1 - 2 * !(((uint64_t)-1 >> 31) >> 31 == 3)` 折成负边界；gcc 子配置的
+    /// `stdint.m4` 探针因此报 `uint64_t or int64_t not found`。
+    fn expand_typedefs_in_const_expr(&self, e: &mut CppExpr) {
+        let resolve = |ty: &mut crate::cpp::mangle::MangleType| {
+            let target = match &*ty {
+                crate::cpp::mangle::MangleType::Class(name) => {
+                    Self::resolve_type_symbol_by_name(&self.symbols, name)
+                },
+                _ => None,
+            };
+            if let Some(cx) = target {
+                *ty = self.mangle_of_cxx_type(&cx);
+            }
+        };
+        match e {
+            CppExpr::Cast(ty, _)
+            | CppExpr::StaticCast { ty, .. }
+            | CppExpr::ConstCast { ty, .. }
+            | CppExpr::ReinterpretCast { ty, .. }
+            | CppExpr::DynamicCast { ty, .. } => resolve(ty),
+            CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(t))
+            | CppExpr::Alignof(crate::cpp::parser::SizeofArg::Type(t)) => resolve(t),
+            _ => {},
+        }
+        for child in e.sub_exprs_mut() {
+            self.expand_typedefs_in_const_expr(child);
+        }
     }
 
     /// D200: 常量折叠的 `sizeof(类型)` 能力面 ([expr.sizeof])。
@@ -17276,10 +17316,19 @@ impl Sema {
                 // `need_definition` 都读它)。
                 if let Some(s) = self.symbols.get_mut(var_sym.0) {
                     s.linkage_name = Some(var_link.clone());
+                    // [basic.link]/3: 块作用域的 static 对象名**没有链接** —— 每个
+                    // TU 私有。`__dcc_static_<n>` 的编号是 per-TU 计数器 (都从 0 起),
+                    // 留成默认的 External 就让两个 TU 在同名符号上撞车: 实测
+                    // `errors.o` 与 `genmodes.o` 相链报
+                    // `multiple definition of '__dcc_static_0'`, 整个 `all-gcc`
+                    // 的 generator 链接全断。内部链接 (STB_LOCAL) 是这条语义的
+                    // 唯一正确落点 —— 与 `native::` 那侧 `is_static` 的消费一致。
+                    s.linkage = CxxLinkage::Internal;
                 }
                 if let Some(g) = guard_sym {
                     if let Some(s) = self.symbols.get_mut(g.0) {
                         s.linkage_name = Some(guard_link.clone());
+                        s.linkage = CxxLinkage::Internal;
                     }
                 }
 
@@ -17724,12 +17773,14 @@ impl Sema {
         };
         match truth {
             Some(true) => Ok(()),
-            Some(false) => Err(format!(
-                "static assertion failed: {}",
-                message
-                    .clone()
-                    .unwrap_or_else(|| "<no message>".to_string())
-            )),
+            Some(false) => {
+                Err(format!(
+                    "static assertion failed: {}",
+                    message
+                        .clone()
+                        .unwrap_or_else(|| "<no message>".to_string())
+                ))
+            },
             None => {
                 eprintln!(
                     "dcc: warning: static_assert condition is not evaluatable at compile time, \
@@ -27337,6 +27388,15 @@ impl Sema {
                 // `W ga[2] = {1,2}` 交出 `A 1 2`（g++ `A 3 6`），构造函数一次都没跑。
                 let is_ctor_array = matches!(&var_ty, CxxType::Array(..))
                     && self.type_needs_construction(&var_ty);
+                // [basic.link]/6: 「const 默认内部链接」的前提是它**没有**被显式
+                // `extern` 声明过 —— 本 TU 里先写 `extern const int g_ro;` 之后,
+                // 后面的 `const int g_ro = 41;` 是**外部链接**定义 (g++ 实测: 跨 TU
+                // 引用能解析; 只有 `const int x = 1;` 才是本 TU 私有的 `b g_ro`)。
+                // 判据取 redecl 复用的符号在**覆盖前**的 `is_extern_decl` 位。
+                let was_extern_declared = match &redecl {
+                    Some((sid, _)) => self.symbols[sid.0].is_extern_decl,
+                    None => false,
+                };
                 let sym = match redecl {
                     Some((sid, completes)) => {
                         if completes {
@@ -27379,6 +27439,17 @@ impl Sema {
                 let dcv = self.declared_object_cv(ty, *is_const, *is_volatile);
                 self.mark_object_const(sym, dcv.is_const);
                 self.mark_object_volatile(sym, dcv.is_volatile);
+                // [basic.link]/3: 命名空间作用域的**非 extern const 对象**默认
+                // 内部链接（`constexpr` 隐含 const）。`gcc/vec.h:569` 的
+                // `constexpr vnull vNULL{ };` 正是这一形: 留成 External 时每个包含
+                // vec.h 的 TU 各发一份强 `vNULL`, `read-md.o` 与 `genmddeps.o`
+                // 相链即 `multiple definition of 'vNULL'`, 整条 generator 链接断掉。
+                // 例外两枚: 本声明自身写 `extern` (`extern const int x = 5;` 是
+                // 外部链接的**定义**), 或本 TU 先写过 `extern const int x;` 声明
+                // (`was_extern_declared`, [basic.link]/6)。
+                if dcv.is_const && !*is_extern && !was_extern_declared {
+                    self.symbols[sym.0].linkage = CxxLinkage::Internal;
+                }
                 // D609: 命名作用域里**带初值的整型 `const`** 就是一个编译期常量
                 // ([expr.const] 的整型常量表达式判据), 它的值要能被「类内 `static const`
                 // 的初值」「数组边界」「`case` 标签」这些需要常量的位置问出来 —— 此前只有
