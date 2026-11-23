@@ -254,14 +254,20 @@ the link flow; see §7 for the `cc1`-less case.)
 
 ### 4.4 Reproducers for the defects fixed in this cycle
 
-| Fixture | Shape | Before | After |
+| Fixture (versioned under `tests/fixtures/cpp/`) | Shape | Before | After |
 |---|---|---|---|
-| `/tmp/dccbug/vecit.cpp` | two same-arity out-of-class `V<T>::iterate` definitions, call the `T*` one | call emitted, **definition missing** (`U`) | definition emitted (`W`) |
-| `/tmp/dccbug/vecit6.cpp` | both overloads called | only the `T**` body emitted | both bodies emitted |
-| `/tmp/dccbug/vecit8.cpp` | `T = struct`, only the `T**` overload called; the `T*` body contains `*p = 0` | error: `conversion from 'int' to non-scalar type 'S'` | compiles; only the called body is instantiated |
-| `/tmp/dcctest/brk.cpp` | `for { switch { case 1: have = 1; break; } if (have) break; }` | `break` jumped back to the loop head (infinite loop) | jumps to `loop_end`; runtime `1 3`, same as g++ |
-| `/tmp/dcctest/str3.cpp` | `std::string x = "";` | `free(): double free detected in tcache 2` | runs, prints `x=''` |
-| `/tmp/dcctest/str1.cpp` | `struct S { std::string a = ""; std::string b = ""; };` | link error: undefined `string_dtor_base` | links and runs, prints `a='' b=''` |
+| `template_member_iterate_overload_ptr.cpp` | two same-arity out-of-class `V<T>::iterate` definitions, call the `T*` one | call emitted, **definition missing** (`U`) | definition emitted (`W`) |
+| `template_member_iterate_overload_both.cpp` | both overloads called | only the `T**` body emitted | both bodies emitted |
+| `template_member_iterate_unused_bad_body.cpp` | `T = struct`, only the `T**` overload called; the `T*` body contains `*p = 0` | error: `conversion from 'int' to non-scalar type 'S'` | compiles; only the called body is instantiated |
+| `switch_break_in_loop_continuation.cpp` | `for { switch { case 1: have = 1; break; } if (have && i == 3) break; }` | `break` jumped back to the loop head (infinite loop) | jumps to `loop_end`; runtime `1 3`, same as g++ |
+| `copy_init_string_local.cpp` | `std::string x = "";` | `free(): double free detected in tcache 2` | runs, prints `x=''` |
+| `copy_init_string_member.cpp` | `struct S { std::string a = ""; std::string b = ""; };` | link error: undefined `string_dtor_base` | links and runs, prints `a='' b=''` |
+
+The earlier copies lived under `/tmp/dccbug` and `/tmp/dcctest` and were not
+versioned; by 2026-11-23 those directories were gone. The six files above were
+reconstructed from this table and are now pinned by integration tests
+(`cpp_template_member_iterate_*`, `cpp_switch_break_in_loop_continuation`,
+`cpp_copy_init_string_*`), so §4.4 no longer depends on a volatile directory.
 
 ### 4.5 Regression gate
 
@@ -403,7 +409,9 @@ references and 0 definitions** across the 54 objects. Two defects stacked:
   (`HirCallee::Direct/Virtual`) in the same funnel, and the unused body is not
   instantiated ([temp.inst]/8).
 
-Evidence: `vecit.cpp`/`vecit6.cpp`/`vecit8.cpp` (§4.4); in `gcc.o`,
+Evidence: `template_member_iterate_overload_ptr.cpp` /
+`template_member_iterate_overload_both.cpp` /
+`template_member_iterate_unused_bad_body.cpp` (§4.4); in `gcc.o`,
 `vec<char_p>::iterate` now emits both `T*` and `T**` bodies (`W`), while the
 `struct` instantiation emits only the called `T**` body.
 
@@ -432,8 +440,8 @@ and gets a `Stmt::Break`, and the continuation is emitted **once after**
 it is still in `body_set` or is the loop header; exits out of the loop keep using
 `rebuild_cycle`'s exit plan.
 
-Evidence: `brk.cpp` jumps to `loop_end` after the fix; the runtime output `1 3`
-matches g++. 54/54 unaffected.
+Evidence: `switch_break_in_loop_continuation.cpp` jumps to `loop_end` after the
+fix; the runtime output `1 3` matches g++. 54/54 unaffected.
 
 ### 5.12 Class copy-initialization constructs in place; member destructor uses the link name
 
@@ -460,7 +468,8 @@ Symptom: compiling any C file with the dcc-built driver aborted with
   is never emitted (undefined at link time, `call 0` at run time). Fixed by using
   the same source of truth as the definition side, `symbol_name`.
 
-Evidence: `str3.cpp` and `str1.cpp` (§4.4) now link and run; after this fix the
+Evidence: `copy_init_string_local.cpp` and `copy_init_string_member.cpp`
+(§4.4) now link and run; after this fix the
 linker's unresolved-symbol count dropped from 6 971 to 6 798 and the driver
 completes a real compile+link (§4.3).
 
@@ -780,13 +789,17 @@ $OUT/xgcc --version                # expect rc=0, "xgcc (GCC) 15.3.0"
 $OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ hello.c -o hello && ./hello
 $OUT/xgcc -B/root/gcc-15.3.0/build/gcc/ -O2 -Wall calc.c -o calc && ./calc
 
-# 5. defect fixtures (see §4.4)
-$DCC -c /tmp/dccbug/vecit8.cpp -o /tmp/vecit8.o
-$DCC -c /tmp/dcctest/brk.cpp   -o /tmp/brk.o
+# 5. defect fixtures (see §4.4; versioned under tests/fixtures/cpp)
+$DCC -c tests/fixtures/cpp/template_member_iterate_unused_bad_body.cpp -o /tmp/vecit8.o
+$DCC -c tests/fixtures/cpp/switch_break_in_loop_continuation.cpp -o /tmp/brk.o
+# all §4.4 assertions (compile + symbol + g++ cross-check + std::string runtime):
+cargo test --release --test integration cpp_template_member_iterate
+cargo test --release --test integration cpp_switch_break_in_loop_continuation
+cargo test --release --test integration cpp_copy_init_string
 ```
 
-The fixtures under `/tmp` are not versioned; their shapes are the table in §4.4
-and each is under 30 lines.
+The six §4.4 fixtures are versioned under `tests/fixtures/cpp/` and each is
+referenced by an integration test; nothing in §4.4 depends on `/tmp` anymore.
 
 ## 7. What is not verified / known gaps
 

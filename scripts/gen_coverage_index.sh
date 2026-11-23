@@ -277,6 +277,7 @@ assert_bytes_present compile
 assert_disasm_present compile
 extract_function_body compile
 object_symbol_size compile
+defined_symbols compile
 readelf_relocations compile
 elf64_sections compile
 elf64_shdrs compile
@@ -322,6 +323,8 @@ run_host_link_and_run cross-check
 run_host_link_and_run_with cross-check
 host_link_objects_and_run cross-check
 host_link_cpp_object_and_run cross-check
+host_link_cpp_object_and_run_capture cross-check
+host_link_cpp_object_and_run_capture_with_runtime cross-check
 gxx_truth cross-check
 dcc_result cross-check
 check_one cross-check
@@ -330,6 +333,8 @@ run_sanitized_binary sanitize
 assert_runtime_fails_with sanitize
 assert_exit_code sanitize
 tool_exists aux
+host_cc_available aux
+sanitizer_gcc_extra_args aux
 gcc_src_tree_or_skip aux
 fixtures_dir aux
 fixtures aux
