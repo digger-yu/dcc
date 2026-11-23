@@ -1212,6 +1212,14 @@ pub fn preprocess(
     pp.define_builtin("__clang_major__", "18");
     pp.define_builtin("__clang_minor__", "1");
     pp.define_builtin("__clang_patchlevel__", "0");
+    // `__has_include` / `__has_include_next` 同时是**运算符**和**预定义宏**：
+    // 运算符形态由 `replace_has_include{,_next}` 在 #if 求值前展开；宏形态只用于
+    // `#ifdef`/`#ifndef` 判定。GCC/Clang 都把它登记成宏，dcc 旧实现只在 #if 里
+    // 识别运算符，于是 `#ifndef __has_include` 判定为真。内核
+    // `security/landlock/setup.c:43` 的编译器守卫会因此走 `WARN_ON_ONCE(1);
+    // return;`，打印警告并跳过 errata 表初始化。
+    pp.define_builtin("__has_include", "1");
+    pp.define_builtin("__has_include_next", "1");
     pp.define_builtin("__GXX_ABI_VERSION", "1017");
     pp.define_builtin("__CHAR_BIT__", "8");
     pp.define_builtin("__SCHAR_MAX__", "127");

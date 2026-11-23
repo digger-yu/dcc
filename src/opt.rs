@@ -4694,6 +4694,12 @@ fn fold_branches_stmt(
                 fold_branches_block(&mut c.body.items, fenv_access, live_refs);
             }
             *expr = fold_expr(expr.clone(), fenv_access);
+            // 选择子本身也可能坐着 `({...})`：内核里 `switch (atomic_cmpxchg_returning(...))`
+            // 这类写法内联后就是 `switch ((enum …)({ … switch (sizeof(*p)) { … } … }))`，
+            // 里面那层常量 switch 只有下探到这里才会被折；缺失时它的
+            // `default: __cmpxchg_wrong_size();` 会作为真引用留到链接期（实测
+            // `drivers/usb/gadget/function/f_fs.o` 的 ffs_ep0_read/ffs_ep0_write）。
+            fold_branches_in_expr(expr, fenv_access, live_refs);
             // 选择子里挂着未解析的 `__builtin_constant_p` 时不折（同上：此刻只能答 0，
             // 按那个 0 选臂会把「本该保留的臂」当成死臂处理）。
             if expr_has_unresolved_constp(expr) {
@@ -10309,6 +10315,19 @@ fn function_inline(module: &mut Module, level: u8) {
 /// Computed as: body_expr_nodes + param_count * avg_arg_nodes.
 const INLINE_COST_THRESHOLD: usize = 20;
 
+/// 表达式位置、`static` 小函数在 `-O2` 起的成本上限（AST 节点数）。
+///
+/// 与 [`INLINE_COST_THRESHOLD`]（20）分开：那个是 `-O3` 的「零参小函数」启发式，
+/// 而这里对齐 gcc `-O2 -finline-functions` 的口径 —— 表达式位置的内部链接小函数
+/// 也照样展开（gcc 的 `max-inline-insns-single` 约 70 条指令，AST 节点数约为其两倍）。
+///
+/// 为什么必须做：语句位置早有 [`STATIC_INLINE_COST_THRESHOLD`]（200）的通用路，
+/// 表达式位置却一直卡在 20，于是 `VM_BUG_ON_PAGE(bad_range(zone, page), page)` 这类
+/// **实参位置**的小 static 函数（cost 22）永远留独立副本，深调用链上每个都白占
+/// 一层帧（16KB 内核栈上 40 层就是几千字节）。判据仍要求实参无副作用
+/// （逐表达式替换会按形参出现次数克隆实参）。
+const INLINE_COST_THRESHOLD_EXPR_O2: usize = 120;
+
 /// Count AST nodes in an expression (recursive).
 fn expr_node_count(e: &Expr) -> usize {
     match e {
@@ -12592,7 +12611,18 @@ fn scan_expr(e: &Expr, acc: &mut InlineScan) {
         },
         Expr::Call { callee, args, .. } => {
             if let Expr::Ident { name, .. } = callee.as_ref() {
-                acc.calls.push(name.name.clone());
+                // `__builtin_return_address(0)`（内核 `_RET_IP_`）**不阻止**整体搬移：
+                // GCC 把带 `_RET_IP_` 的 `static inline` 体内联后，该内建取的就是
+                // 外层函数的返回地址 —— 与这里搬移后的发射结果一致，也正是 lockdep
+                // 想要的「近似调用点」。拒掉它的代价是内核里一大批 lockdep 注解包装
+                // （典型 `seqcount_lockdep_reader_access`）都留一份外联副本，每层白付
+                // 0x110 帧；16KB 内核栈的分配器→lockdep→unwind 链上这足以打穿 guard。
+                // 只放行常量 0：`__builtin_return_address(1)`/frame_address 仍然拒。
+                let retaddr0 = name.name == "__builtin_return_address"
+                    && matches!(args.first(), Some(Expr::Int { v: 0, .. }));
+                if !retaddr0 {
+                    acc.calls.push(name.name.clone());
+                }
             } else {
                 // 函数指针与被计算的 callee：本身也要扫（里面可能有调用）。
                 scan_expr(callee, acc);
@@ -14837,7 +14867,28 @@ fn try_static_inline_general(
                 && f.params
                     .iter()
                     .any(|q| q.name.as_ref().is_some_and(|n| n.name == an.name));
-            if a.ty() == p.ty
+            // 函数名作实参时它的类型是 `Func(..)`，形参是 `Ptr(Func(..))`：
+            // 两者数值上是同一个地址（C11 6.3.2.1p4 的函数指示符转换），
+            // 直绑不会跳过任何有语义的转换 —— 且这是**唯一**能让内联体里
+            // `cmp(key, pivot)` 变成 `patch_cmp(key, pivot)` 的入口。
+            //
+            // 为什么必须做：`__inline_bsearch(..., patch_cmp)` 内联后，旧路径建
+            // `__inlN$_cmp = patch_cmp` 局部变量，体内的调用仍是**间接调用**；
+            // 内核 `smp_text_poke_int3_handler` 因此经函数指针调 `patch_cmp`。
+            // ftrace 启动时 patch_cmp 的入口被写成 int3，handler 一调它就再次
+            // 进 `exc_int3 → handler → …`，自递归打穿 16KB 栈（实测 PID 1 栈溢出）。
+            // 直绑后调用点变成直接调用，`always_inline` 的 `patch_cmp` 随之展开。
+            // 只对**强制内联**的实参做直绑：普通 `static inline`（如
+            // `rb_sched_core_cmp`）直绑后会在展开体里留下一条真实调用，而
+            // `drop_unused_static_inline_defs` 可能已按「只被取过址」把定义删掉
+            // ⇒ 链接期 undefined reference（实测 `kernel/sched/core.o`）。
+            // `__always_inline` 的实参随后一定被展开，不会留下悬空引用。
+            let fn_designator_to_ptr = matches!(a.ty(), Type::Func(..))
+                && matches!(&p.ty, Type::Ptr(q) if q.base == a.ty())
+                && funcs
+                    .get(&an.name)
+                    .is_some_and(|fd| fd.is_always_inline);
+            if (a.ty() == p.ty || fn_designator_to_ptr)
                 && !cycle
                 && !param_written_or_addressed(body, &pname)
                 && !asm_written.iter().any(|n| n == &pname)
@@ -15454,11 +15505,18 @@ fn subst_params_mut(
             subst_params_mut(x, params, pack_args, ctx);
             ctx.in_addr = outer;
         },
+        // `&*p` 就是 `p` 的值：解引用的基址是指针值，不是形参槽本身。
+        // 与箭头成员同理（`Member` 臂里已按 `is_arrow` 处理）。
+        Expr::Deref { e: x, .. } => {
+            let outer = ctx.in_addr;
+            ctx.in_addr = false;
+            subst_params_mut(x, params, pack_args, ctx);
+            ctx.in_addr = outer;
+        },
         Expr::Unary { e: x, .. }
         | Expr::Real { e: x, .. }
         | Expr::Imag { e: x, .. }
         | Expr::Cast { e: x, .. }
-        | Expr::Deref { e: x, .. }
         | Expr::PostInc { e: x, .. }
         | Expr::PostDec { e: x, .. }
         | Expr::PreInc { e: x, .. }
@@ -15472,7 +15530,31 @@ fn subst_params_mut(
         //   「未折叠的 sizeof(形参)」会在展开体里留个名字 —— 但 sizeof 在语义分析阶段
         //   就是常量，发射期不会读到它。
         Expr::SizeofExpr { .. } | Expr::AlignofExpr { .. } => {},
-        Expr::Member { expr: x, .. } => subst_params_mut(x, params, pack_args, ctx),
+        Expr::Member {
+            expr: x, is_arrow, ..
+        } => {
+            // `&p->f` 的箭头基址是**指针值**：`&` 作用在成员上，算出来的是
+            // `p + offsetof(f)`，并不取形参 `p` 自身那个**槽**的地址。把 `p`
+            // 换成调用点的实参表达式后，指向仍是同一对象 —— 与 `__expand_string(&in)`
+            // 那种「取形参槽地址交给被调方写回」不是一回事。
+            //
+            // 旧实现一律按「取址语境」下探，于是 `__always_inline` 的
+            // `arch_atomic_read()`（体是 `*(volatile const int *)&v->counter`）
+            // 在每个 TU 都被判成「形参被取址」而拒绝表达式内联，剩下一份**外联副本**。
+            // 内核里这种副本有数百份，ftrace 启动时给每个函数入口打 int3；而
+            // `smp_text_poke_int3_handler` 又会调 `atomic_read` ⇒ 命中副本入口的
+            // int3 ⇒ 处理器自递归，16KB 栈瞬间见底（PID 1 栈溢出即此）。
+            //
+            // 点访问 (`&s.f`) 的基址是对象本身，仍可能是形参对象的子对象，保持保守。
+            if *is_arrow {
+                let outer = ctx.in_addr;
+                ctx.in_addr = false;
+                subst_params_mut(x, params, pack_args, ctx);
+                ctx.in_addr = outer;
+            } else {
+                subst_params_mut(x, params, pack_args, ctx);
+            }
+        },
         Expr::Index { arr, idx, .. } => {
             subst_params_mut(arr, params, pack_args, ctx);
             // **下标不是被取址的对象**：`&arr[i]` 里 `i` 只贡献那个值，替换成实参
@@ -15824,16 +15906,20 @@ fn try_inline_call(
         f.is_static
             && level >= 2
             && pure_args
-            && cost <= INLINE_COST_THRESHOLD
+            && cost <= INLINE_COST_THRESHOLD_EXPR_O2
     };
     if !heuristic_ok {
         trace_inline_decision(
             name,
             "REJECT",
             &format!(
-                "cost {} > {} or not O3-static{}",
+                "cost {} > {} or not O2+-static{}",
                 cost,
-                INLINE_COST_THRESHOLD,
+                if profile_relaxed {
+                    INLINE_COST_THRESHOLD * 2
+                } else {
+                    INLINE_COST_THRESHOLD_EXPR_O2
+                },
                 if profile_relaxed { " (profile-relaxed)" } else { "" },
             ),
         );
@@ -15942,12 +16028,54 @@ fn cast_to_declared_ty(a: Expr, ty: &Type, span: Span) -> Expr {
     }
 }
 
+/// 形参名在 `ret` 里被引用的次数（按名字统计，不区分内层同名遮蔽：多算只会让
+/// 下面那条「带标号实参不得被克隆」的判据更保守，不会放过真正的重复）。
+fn count_ident_refs(ret: &Expr, name: &str) -> usize {
+    let mut n = 0usize;
+    walk_expr_ref(ret, &mut |x| {
+        if let Expr::Ident { name: id, .. } = x {
+            if id.name == name {
+                n += 1;
+            }
+        }
+    });
+    n
+}
+
 /// 参数替换: 将函数体返回表达式中的形参替换为实参.
 /// 返回 `None` = 这个体不能只搬表达式（有形参被取址，见 [`SubstCtx`]）。
 fn substitute_call(f: &FuncDecl, ret: &Expr, args: &[Expr], name: &str) -> Option<Expr> {
     let bindings = bind_inline_params(f, args);
     if bindings.len() != f.params.len() {
         return Some(ret.clone());
+    }
+    // 实参里带标号（GCC 语句表达式 `({ … })` 里可能坐着内联器自造的出口标号
+    // `__inlN__end`）时，逐表达式替换**会按形参出现次数克隆实参**。同一份标号被
+    // 复制到多处后，汇编里只剩一个定义，各副本里的 `goto` 全都落到那一处 —— 落点
+    // 可能正好在另一份副本的 `sub rsp` 出参暂存区之后，跳过去就永远少一次
+    // `add rsp`。
+    //
+    // 实测 `mm/vmalloc.c` 的 `fatal_signal_pending(get_current())`：`get_current()`
+    // 先被展开成带 `__inl27911__end` 的语句表达式，再作为实参在 `task_sigpending(p)
+    // && __fatal_signal_pending(p)` 里出现两次 ⇒ 两份同名标号；`&&` 的短路那一跳落进
+    // 第二份的 `sub $16` 之后，`add $16` 无配对，rsp 永久高 0x10，随后
+    // `split_page` 的返回地址写进 `pages` 形参槽 ⇒ 空指针写 0x8（QEMU PVH 引导崩在
+    // `vm_area_alloc_pages`）。
+    //
+    // 只在**出现不止一次**时拒绝：单次出现只搬一份，标号仍然唯一。多拒的代价不是
+    // 性能而是栈：always_inline 会退到语句展开（多一组临时槽），16KB 内核栈的余量
+    // 经不起把整棵调用链的帧都抬高。拒掉之后 always_inline 仍有出路：会转去
+    // `inline_forced_call_as_stmt_expr`（语句级通用臂），实参先存进形参临时量，只求值
+    // 一次、标号也不复制；非强制内联则保留真调用，同样是对的。
+    for (pname, a) in &bindings {
+        if expr_has_any_label(a) && count_ident_refs(ret, pname) > 1 {
+            trace_inline_decision(
+                name,
+                "REJECT",
+                "实参里带标号的语句表达式被多处引用（逐表达式替换会复制标号）",
+            );
+            return None;
+        }
     }
     let (e, needs_slot) = substitute_params(ret.clone(), &bindings, &[]);
     if needs_slot {
@@ -15986,9 +16114,21 @@ fn try_inline_variadic_pack(f: &FuncDecl, args: &[Expr], name: &str) -> Option<E
         trace_inline_decision(name, "REJECT", "forced variadic but direct recursion");
         return None;
     }
+    // 同 [`substitute_call`]：实参里的语句表达式可能带内联器自造标号，逐表达式替换
+    // 会按出现次数克隆它，复制出来的同名标号让 `goto` 落错副本。只在出现多次时拒绝。
     let bindings = bind_inline_params(f, args);
     if bindings.len() != f.params.len() {
         return None; // 无形名实参 (如 `void f(int, ...)`): 无法绑定
+    }
+    for (pname, a) in &bindings {
+        if expr_has_any_label(a) && count_ident_refs(&ret, pname) > 1 {
+            trace_inline_decision(
+                name,
+                "REJECT",
+                "实参里带标号的语句表达式被多处引用（逐表达式替换会复制标号）",
+            );
+            return None;
+        }
     }
     let pack_args = &args[f.params.len()..];
     trace_inline_decision(name, "INLINE", "always_inline variadic + va_arg_pack");

@@ -1865,6 +1865,15 @@ impl<'a> Parser<'a> {
                             self.advance();
                         }
                     },
+                    // `noinstr` 展开成 `__attribute__((__no_sanitize_coverage__))`
+                    // （include/linux/compiler-gcc.h）。内核靠它把中断入口那一段
+                    // 「preempt_count 还没更新」的代码排除在 KCOV 之外；丢掉这个
+                    // 属性，`__sanitizer_cov_trace_pc` 就会在硬中断里、按任务上下文
+                    // 记账，KCOV 自检（`kcov_mode` 已开但 area 未建）当场空指针。
+                    "no_sanitize_coverage" => {
+                        attrs.no_sanitize.push("coverage".to_string());
+                        self.advance();
+                    },
                     "target_clones" => {
                         // __attribute__((target_clones("default,avx2,avx512f")))
                         self.advance();
@@ -5405,6 +5414,13 @@ impl<'a> Parser<'a> {
                 };
                 // 函数声明后不再解析额外属性 (避免吞掉下一个声明的属性)
                 // #pragma weak name 在 codegen 体现为 STB_WEAK 绑定
+                // 嵌套函数/函数原型返回外层作用域时必须恢复 `current_function`：
+                // 内核 `BUILD_BUG_ON` 会展开成函数体内的
+                // `extern void __compiletime_assert_NNN(void);`，它走的就是
+                // is_nested_func 分支。旧代码只在非嵌套分支恢复，于是外层函数的
+                // `__func__` 被改写成断言桩名（kobject 调试日志里的
+                // `__compiletime_assert_509`）。
+                self.current_function = saved_func;
                 let pragma_weak = self.is_weak_symbol(&name_for_decl.name);
                 if attrs.is_nodiscard {
                     self.nodiscard_fns.insert(name_for_decl.name.clone());
@@ -12418,10 +12434,18 @@ impl<'a> Parser<'a> {
                     } else if matches!(op, BinOp::Shl | BinOp::Shr) {
                         // C11 6.5.7: 移位运算结果类型 = 左操作数整数提升后的类型.
                         // 不使用通常算术转换 (右操作数仅为移位计数).
+                        // `_Bool` 与窄整型一样按 6.3.1.1 提升到 `int`；漏掉它会让
+                        // `(bool)fnptr << id` 的 Binop 类型停在 Bool，UBSan 的
+                        // shift 检查随后按 1 bit 处理（内核 cgroup_init_subsys 的
+                        // `have_fork_callback |= (bool)ss->fork << ss->id` 在
+                        // id==8 时因此误报 shift-out-of-bounds）。
                         match &lt {
-                            Type::Char | Type::SChar | Type::UChar | Type::Short | Type::UShort => {
-                                Type::Int
-                            },
+                            Type::Bool
+                            | Type::Char
+                            | Type::SChar
+                            | Type::UChar
+                            | Type::Short
+                            | Type::UShort => Type::Int,
                             _ => lt,
                         }
                     } else if matches!(&lt, Type::Int128 | Type::UInt128)

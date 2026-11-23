@@ -32,6 +32,8 @@ struct ScopedVarAlloc<'a> {
     /// 帧头里 callee-saved 保存槽的个数（§5.42；`compute_callee_plan` 的 popcount）。
     /// 槽数与 temp 槽区一起把变量区推下去，所以每个声明槽的偏移都跟着它走。
     cs_slots: i32,
+    /// 帧顶那一格（`%r13-8`）是否预留（§8.11；canary / 跳表基址二选一）。
+    top_cell: bool,
     kasan_rz_slots: i32,
     over_align: usize,
     /// 当前水位（槽数，向下生长）
@@ -98,7 +100,7 @@ impl<'a> ScopedVarAlloc<'a> {
         }
         let mut used = self.total.saturating_mul(8);
         let total_before = self.total;
-        let hdr = LayoutMap::hdr_of(self.temp_slots as i64, self.cs_slots as i64);
+        let hdr = LayoutMap::hdr_of(self.temp_slots as i64, self.cs_slots as i64, self.top_cell);
         // 过对齐局部：把游标上圆整, 使其基址
         // -(used+hdr)-(slots-1)*8 成为该变量有效对齐的整数倍。
         //
@@ -402,6 +404,13 @@ pub struct LateNeed {
     /// 搭 `max_vec_bytes` 同一趟穷举扫描：带为 0 后「漏扫一种来源」的代价由
     /// `LayoutMap::cx_rvalue_off` 的断言兑底（当场报错，不静默写坏相邻区域）。
     needs_cx_band: bool,
+    /// 本函数出现过的最宽复数/虚数字节数（0 = 没有复数类型）。
+    ///
+    /// 与 `max_vec_bytes` 同一个用途：`_Complex long double` / `_Complex _Float128`
+    /// 是两个 16B 分量（写到 `rvalue_off + 40`），普通 16B 复数只写到
+    /// `rvalue_off + 16`。带宽按它定尺（`abi::layout::cx_band_reserve`），不再让
+    /// 只出现 8B/16B 聚合 rvalue 的函数也付 48B。
+    max_cx_bytes: usize,
     /// 本函数里**嵌套最深的那条位域 RMW 链**的层数（0 = 没有写位域 / 位域自增的站点）。
     /// 它是 BF RMW 带的尺寸输入，单源于 `abi::layout::bf_rmw_band_reserve`（§5.12）。
     bf_rmw_depth: usize,
@@ -1233,6 +1242,246 @@ impl Codegen {
             .unwrap_or(0)
     }
 
+    /// 浮点/复数/向量类型会走 `float.rs` / x87 / float128 / `builtins.rs` 的
+    /// 私有 `expr_depth += 1` 路径，不在 [`spill_slot_depth_expr`] 的推进表里。
+    fn spill_ty_unsupported(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Float
+                | Type::Double
+                | Type::LongDouble
+                | Type::Float128
+                | Type::Complex(_)
+                | Type::Imaginary(_)
+                | Type::Vector(_, _)
+        )
+    }
+
+    /// `temp_slot` 槽带**真正可能用到**的最大下标（见 [`spill_slot_depth_expr`]）。
+    ///
+    /// `None` = 体里出现浮点/复数/向量，调用方必须退回
+    /// [`Self::max_expr_depth_stmt`] 的粗上界。
+    pub fn spill_slot_depth_stmt(items: &[BlockItem]) -> Option<u32> {
+        Self::spill_slot_depth_items_at(items, 0)
+    }
+
+    fn spill_slot_depth_items_at(items: &[BlockItem], d: u32) -> Option<u32> {
+        let mut max = 0;
+        for it in items {
+            let v = match it {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    if Self::spill_ty_unsupported(&v.ty) {
+                        return None;
+                    }
+                    match &v.init {
+                        Some(e) => Self::spill_slot_depth_expr(e, d)?,
+                        None => 0,
+                    }
+                },
+                BlockItem::Stmt(s) => Self::spill_slot_depth_stmt_inner(s, d)?,
+                BlockItem::Decl(_) => 0,
+            };
+            max = max.max(v);
+        }
+        Some(max)
+    }
+
+    /// 发射期 `temp_slot(d)` 的**唯一**消费者是 Binop 左值溅出槽
+    /// （`dispatch.rs`）。`expr_depth` 只在两处推进：Binop 的 RHS 求值
+    /// （`dispatch.rs` 的 `self.expr_depth += 1`）与 `++/--` 的操作数
+    /// （`int_ops.rs`）。所以「最大槽下标」= 任意 Binop 溅出点处已被
+    /// 推进的层数，按这两条边精确递归即可。
+    ///
+    /// 旧上界 [`Self::max_expr_depth_stmt`] 把 Call/成员链/赋值也都算进深度，
+    /// 内核对同一函数普遍高估 4–8 个槽（每个 8B）。16KB 内核栈上，几十层
+    /// 调试路径的累计高估就是 guard page。
+    fn spill_slot_depth_expr(e: &Expr, d: u32) -> Option<u32> {
+        if Self::spill_ty_unsupported(&e.ty()) {
+            return None;
+        }
+        match e {
+            // 本 Binop 的槽在**当前**深度分配；RHS 在 d+1 求值（其中嵌套
+            // Binop 的槽也用 d+1）。
+            Expr::Binop { l, r, .. } => {
+                let a = Self::spill_slot_depth_expr(l, d)?;
+                let b = Self::spill_slot_depth_expr(r, d + 1)?;
+                Some(d.max(a).max(b))
+            },
+            // 前后缀自增/自减在 `int_ops.rs` 里对 RHS/操作数推进一层。
+            Expr::PostInc { e, .. }
+            | Expr::PostDec { e, .. }
+            | Expr::PreInc { e, .. }
+            | Expr::PreDec { e, .. } => Self::spill_slot_depth_expr(e, d + 1),
+            Expr::Call { callee, args, .. } => {
+                let mut m = Self::spill_slot_depth_expr(callee, d)?;
+                for a in args {
+                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                }
+                Some(m)
+            },
+            Expr::Comma { l, r, .. } => {
+                let a = Self::spill_slot_depth_expr(l, d)?;
+                let b = Self::spill_slot_depth_expr(r, d)?;
+                Some(a.max(b))
+            },
+            Expr::Assign { l, r, .. } => {
+                let a = Self::spill_slot_depth_expr(l, d)?;
+                let b = Self::spill_slot_depth_expr(r, d)?;
+                Some(a.max(b))
+            },
+            Expr::Unary { e, .. }
+            | Expr::Cast { e, .. }
+            | Expr::AddrOf { e, .. }
+            | Expr::Deref { e, .. }
+            | Expr::Real { e, .. }
+            | Expr::Imag { e, .. }
+            | Expr::SizeofExpr { e, .. }
+            | Expr::AlignofExpr { e, .. } => Self::spill_slot_depth_expr(e, d),
+            Expr::Index { arr, idx, .. } => {
+                let a = Self::spill_slot_depth_expr(arr, d)?;
+                let b = Self::spill_slot_depth_expr(idx, d)?;
+                Some(a.max(b))
+            },
+            Expr::Member { expr, .. } => Self::spill_slot_depth_expr(expr, d),
+            Expr::Cond {
+                cond, then_, else_, ..
+            } => {
+                let a = Self::spill_slot_depth_expr(cond, d)?;
+                let b = Self::spill_slot_depth_expr(then_, d)?;
+                let c = Self::spill_slot_depth_expr(else_, d)?;
+                Some(a.max(b).max(c))
+            },
+            // 语句表达式在**当前**深度里执行其块（不是从 0 开始）。
+            Expr::StmtExpr { block, .. } => Self::spill_slot_depth_items_at(&block.items, d),
+            Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+                let mut m = 0;
+                for it in inits {
+                    let v = match it {
+                        InitItem::Expr(e) => Self::spill_slot_depth_expr(e, d)?,
+                        InitItem::Designated { value, .. } => {
+                            Self::spill_slot_depth_expr(value, d)?
+                        },
+                    };
+                    m = m.max(v);
+                }
+                Some(m)
+            },
+            Expr::AsmExpr {
+                outputs, inputs, ..
+            } => {
+                let mut m = 0;
+                for a in outputs.iter().chain(inputs.iter()) {
+                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                }
+                Some(m)
+            },
+            Expr::VaArg { ap, .. } => Self::spill_slot_depth_expr(ap, d),
+            Expr::Offsetof { indices, .. } => {
+                let mut m = 0;
+                for a in indices {
+                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                }
+                Some(m)
+            },
+            Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::ComplexLit { .. }
+            | Expr::ComplexIntLit { .. }
+            | Expr::String { .. }
+            | Expr::Char { .. }
+            | Expr::Ident { .. }
+            | Expr::SizeofTy { .. }
+            | Expr::AlignofTy { .. }
+            | Expr::LabelAddr { .. }
+            | Expr::VaArgPack { .. } => Some(0),
+        }
+    }
+
+    fn spill_slot_depth_stmt_inner(s: &Stmt, d: u32) -> Option<u32> {
+        match s {
+            Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
+                Self::spill_slot_depth_expr(e, d)
+            },
+            Stmt::Return { val: None, .. } => Some(0),
+            Stmt::If {
+                cond, then_, else_, ..
+            } => {
+                let a = Self::spill_slot_depth_expr(cond, d)?;
+                let b = Self::spill_slot_depth_stmt_inner(then_, d)?;
+                let c = match else_ {
+                    Some(e) => Self::spill_slot_depth_stmt_inner(e, d)?,
+                    None => 0,
+                };
+                Some(a.max(b).max(c))
+            },
+            Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
+                let a = Self::spill_slot_depth_expr(cond, d)?;
+                let b = Self::spill_slot_depth_stmt_inner(body, d)?;
+                Some(a.max(b))
+            },
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                let mut m = 0;
+                if let Some(s) = init {
+                    m = m.max(Self::spill_slot_depth_stmt_inner(s, d)?);
+                }
+                for e in cond.iter().chain(step.iter()) {
+                    m = m.max(Self::spill_slot_depth_expr(e, d)?);
+                }
+                let b = Self::spill_slot_depth_stmt_inner(body, d)?;
+                Some(m.max(b))
+            },
+            Stmt::Block { b, .. } => Self::spill_slot_depth_items_at(&b.items, d),
+            Stmt::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                let mut m = Self::spill_slot_depth_expr(expr, d)?;
+                m = m.max(Self::spill_slot_depth_items_at(prelude, d)?);
+                for c in cases {
+                    if let Some(v) = &c.val {
+                        m = m.max(Self::spill_slot_depth_expr(v, d)?);
+                    }
+                    if let Some(v) = &c.range_end {
+                        m = m.max(Self::spill_slot_depth_expr(v, d)?);
+                    }
+                    m = m.max(Self::spill_slot_depth_items_at(&c.body.items, d)?);
+                }
+                Some(m)
+            },
+            Stmt::GotoIndirect { expr, .. } => Self::spill_slot_depth_expr(expr, d),
+            Stmt::Label { stmt, .. } => Self::spill_slot_depth_stmt_inner(stmt, d),
+            Stmt::AsmGoto {
+                outputs, inputs, ..
+            } => {
+                let mut m = 0;
+                for a in outputs.iter().chain(inputs.iter()) {
+                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                }
+                Some(m)
+            },
+            Stmt::Invoke { call, .. } => Self::spill_slot_depth_stmt_inner(call, d),
+            Stmt::EhLandingPad {
+                object, selector, ..
+            } => {
+                let a = Self::spill_slot_depth_expr(object, d)?;
+                let b = Self::spill_slot_depth_expr(selector, d)?;
+                Some(a.max(b))
+            },
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Fallthrough { .. }
+            | Stmt::Goto { .. } => Some(0),
+        }
+    }
+
     // ========================================================================
     // sret / 物化槽字节水位静态扫描
     // ------------------------------------------------------------------------
@@ -1255,7 +1504,15 @@ impl Codegen {
     pub fn max_sret_bytes(items: &[BlockItem]) -> i64 {
         items
             .iter()
-            .map(Self::sret_bytes_block_item)
+            .map(|it| {
+                let v = Self::sret_bytes_block_item(it);
+                if v > 0 && std::env::var_os("DCC_SRET_PROBE").is_some() {
+                    let d = format!("{it:?}");
+                    let cut = d.len().min(200);
+                    eprintln!("SRETITEM +{v} {}", &d[..cut].replace('\n', " "));
+                }
+                v
+            })
             .max()
             .unwrap_or(0)
     }
@@ -1307,9 +1564,14 @@ impl Codegen {
                 // 字面 24：两个 `alloc_sret_slot(16)` / `alloc_sret_slot(8)` 实际步进是
                 // 16 + 16 = 32，而本扫描以前写 24 ⇒ 永远少算 8B（以前被每帧那堆
                 // 无条件预留吃掉，没人看见）。
-                let base = Self::sret_bytes_expr(expr)
-                    + Self::sret_slot_bytes(16)
-                    + Self::sret_slot_bytes(8);
+                // `sw_lo_slot`（范围比较 low）只在出现 `case lo ... hi` 时才分配：
+                // 发射侧 `emit/stmt.rs` 的 Switch 分支按同一判据给槽。
+                let range_low = if cases.iter().any(|c| c.range_end.is_some()) {
+                    Self::sret_slot_bytes(8)
+                } else {
+                    0
+                };
+                let base = Self::sret_bytes_expr(expr) + Self::sret_slot_bytes(16) + range_low;
                 // `prelude` 也在同一帧里，它那次结构体返回同样要占槽。
                 let body = prelude
                     .iter()
@@ -1353,6 +1615,15 @@ impl Codegen {
         }
     }
 
+    /// 诊断（`DCC_SRET_PROBE`）：打印每一笔非零 sret 预算的来源表达式。
+    fn sret_probe(e: &Expr, own: i64) {
+        if own > 0 && std::env::var_os("DCC_SRET_PROBE").is_some() {
+            let d = format!("{e:?}");
+            let cut = d.len().min(120);
+            eprintln!("SRETPROBE +{own} {}", &d[..cut].replace('\n', " "));
+        }
+    }
+
     /// 表达式树在一次求值内“新增的 sret/物化字节”峰值。按当前代码生成,
     /// 表达式求值期间不释放任何槽, 故对各分配站点与其子树求和。
     fn sret_bytes_expr(e: &Expr) -> i64 {
@@ -1378,6 +1649,7 @@ impl Codegen {
                     .iter()
                     .map(|a| Self::complex_ld_slot(&a.ty()))
                     .sum();
+                Self::sret_probe(e, sret + arg_slots);
                 sret
                     + arg_slots
                     + std::iter::once(callee.as_ref())
@@ -1396,6 +1668,7 @@ impl Codegen {
                     } else {
                         0
                     };
+                Self::sret_probe(e, own);
                 own + Self::sret_bytes_expr(ap)
             },
             Expr::Binop { l, r, .. } => {
@@ -1418,6 +1691,7 @@ impl Codegen {
                 // 内部不回收（`||`/`&&` 短路的左支槽也要活到整个条件求值完），
                 // 取 max 会让 `a1!=ld1 || a2!=ld2 || …` 只算一个 64B —— 实测
                 // `complex-7.c` 的 `check_long_double` 就是五段串联，水位 320B。
+                Self::sret_probe(e, Self::complex_ld_sret_binop(e).max(operand_slots) + f128_slots);
                 Self::complex_ld_sret_binop(e).max(operand_slots)
                     + f128_slots
                     + Self::sret_bytes_expr(l)
@@ -1438,15 +1712,28 @@ impl Codegen {
                 } else {
                     0
                 };
+                Self::sret_probe(e, addr_slot);
                 addr_slot + Self::sret_bytes_expr(l) + Self::sret_bytes_expr(r)
             },
             Expr::StmtExpr { block, ty, .. } => {
-                // 聚合 StmtExpr 分配一个类型槽; 内部块另算
-                let own = if ty.size() > 0 {
+                // 只有**聚合**结果才真的在发射侧物化进 sret 槽：`gen_stmt_expr_value`
+                // 只在 `Type::Struct | Type::Union` 分支 `alloc_sret_slot`，标量结果
+                // 直接留在 dst，复数走帧底复数带、向量走向量带。
+                //
+                // 旧判据是 `ty.size() > 0`，于是每个返回 `int`/指针的 `({ ... })`
+                // 都白记 16B —— 内核里 `likely()` / `preempt_count()` /
+                // `this_cpu_read()` 全是语句表达式，逐个累加（本扫描对子树求和），
+                // 一个普通函数就能记出 96B 的 `sret_need`（`lib/smp_processor_id.c`
+                // 的 `check_preemption_disabled` 实测 6 个 = 96B），在 16KB 内核栈上
+                // 直接抵掉一层调用帧。内部块里的聚合仍由 `max_sret_bytes` 另算。
+                let own = if ty.size() > 0
+                    && matches!(ty, Type::Struct(..) | Type::Union(..))
+                {
                     (ty.size() as i64 + 15) & !15
                 } else {
                     0
                 };
+                Self::sret_probe(e, own);
                 own + Self::max_sret_bytes(&block.items)
             },
             Expr::Comma { l, r, .. } => Self::sret_bytes_expr(l).max(Self::sret_bytes_expr(r)),
@@ -1458,18 +1745,17 @@ impl Codegen {
             | Expr::PostDec { e: inner, .. }
             | Expr::PreInc { e: inner, .. }
             | Expr::PreDec { e: inner, .. } => Self::sret_bytes_expr(inner),
+            // 含 VLA 字段的成员/下标访问现在把行偏移 scratch 落在**晚分配带**
+            // （`emit/vla.rs::gen_vm_member_offset` → `vm_off_slot` →
+            // `LateNeed::vm_off_slots`），发射侧已经没有 `alloc_sret_slot` 站点。
+            // 旧扫描仍按「每个 VLA 字段一份 16B」给 sret 预算，于是内核里
+            // `text_poke_array.vec[n]` 这种柔性数组成员访问让整帧白付 16–32B
+            // （`smp_text_poke_int3_handler` 实测 32B，且 int3 处理会嵌套，每层都付）。
+            // 真要是漏扫导致 sret 不够，发射期的 E1128 / sret 水位断言会当场报。
             Expr::Index { arr, idx, .. } => {
-                Self::vla_offset_scratch(&arr.ty())
-                    + Self::sret_bytes_expr(arr).max(Self::sret_bytes_expr(idx))
+                Self::sret_bytes_expr(arr).max(Self::sret_bytes_expr(idx))
             },
-            Expr::Member { expr, .. } => {
-                // 含 VLA 字段的聚合成员访问的 sret 侧预算。发射侧现在改用了
-                // **晚分配带**的按序号 scratch 池（`Codegen::vm_off_scratch` /
-                // `LateNeed::vm_off_slots`），这里不再有 `alloc_sret_slot` 站点；
-                // 这笔预算保留为过近似（多留不会坏，少留就是 E1128），
-                // 历史依据见 `pr82210.c` 的 `foo`：预算 0B、实际曾要 32B。
-                Self::vla_offset_scratch(&expr.ty()) + Self::sret_bytes_expr(expr)
-            },
+            Expr::Member { expr, .. } => Self::sret_bytes_expr(expr),
             Expr::Cond {
                 cond,
                 then_,
@@ -1486,6 +1772,7 @@ impl Codegen {
                 } else {
                     0
                 };
+                Self::sret_probe(e, own);
                 own + Self::sret_bytes_expr(cond)
                     .max(Self::sret_bytes_expr(then_))
                     .max(Self::sret_bytes_expr(else_))
@@ -1625,27 +1912,6 @@ impl Codegen {
             total = total.saturating_add(own.saturating_mul(reps));
         }
         total
-    }
-
-    /// 含 VLA 字段的聚合类型做一次成员/下标访问要多少帧内偏移暂存。
-    ///
-    /// 口径：基类型里每个带 VLA 的字段一份，每份走分配器那把尺（`sret_slot_bytes`，
-    /// 16B 步进）。数组基址不是记录类型时也给一份（访问同样要算行偏移）。
-    /// 宁可多给：少给就是发射期 `E1128`，多给只是这一帧大 16 字节。
-    fn vla_offset_scratch(ty: &Type) -> i64 {
-        let n: i64 = match ty {
-            Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
-                fields.iter().filter(|f| f.ty.has_vla()).count() as i64
-            },
-            other => {
-                if other.has_vla() {
-                    1
-                } else {
-                    0
-                }
-            },
-        };
-        n.max(0) * Self::sret_slot_bytes(8)
     }
 
     /// `_Complex long double` 表达式在消费端物化一槽的字节数。
@@ -1792,6 +2058,22 @@ impl Codegen {
                 Self::late_need_type(&v.ty, need);
                 if let Some(e) = &v.init {
                     Self::late_need_expr(e, need);
+                    // 「局部聚合 = 调用返回聚合」这一形态在发射期走
+                    // `materialize_value_slot`（≤16B 聚合 rvalue 落帧底物化带），而扫描侧
+                    // 原先只有「调用被当作 Member/Index/Deref 的基址」才算带
+                    // （§8.6 第 3 条为了不再给 `irqentry_enter()` 的 8B 返回值白开 24B
+                    // 而收窄的）。声明初始化式恰好是收窄时漏掉的那一族：内核
+                    // `struct range r = mhp_get_pluggable_range(...)`（mm/memory_hotplug.c）
+                    // 实测直接触发 `cx_rvalue_off` 的 fail-closed 断言（dcc abort）。
+                    // 这里只补这一种位置，不把判据放宽回「每个聚合返回值都算」。
+                    if matches!(e, Expr::Call { .. })
+                        && matches!(v.ty, Type::Struct(_, _, _, _) | Type::Union(_, _, _, _))
+                    {
+                        let bytes = v.ty.size();
+                        if bytes > 0 && bytes <= 16 {
+                            Self::charge_cx_band(need, bytes);
+                        }
+                    }
                 }
             },
             // 块级 struct/union 定义：`gen_vm_struct_bind` 同样按 tag 登一个尺寸槽
@@ -1818,8 +2100,20 @@ impl Codegen {
         match ty {
             // 复数/虚数类型 ⇒ 本函数会走帧底那条物化带（消费点全部由 `Type::Complex` /
             // `Type::Imaginary` 把门，判据单源于 `abi::layout::cx_band_reserve`）。
-            Type::Complex(q) | Type::Imaginary(q) => {
+            Type::Complex(q) => {
                 need.needs_cx_band = true;
+                let bytes = Type::Complex(q.clone()).size();
+                if bytes > need.max_cx_bytes {
+                    need.max_cx_bytes = bytes;
+                }
+                Self::late_need_type(&q.base, need)
+            },
+            Type::Imaginary(q) => {
+                need.needs_cx_band = true;
+                let bytes = Type::Imaginary(q.clone()).size();
+                if bytes > need.max_cx_bytes {
+                    need.max_cx_bytes = bytes;
+                }
                 Self::late_need_type(&q.base, need)
             },
             Type::Ptr(q) | Type::Atomic(q) => Self::late_need_type(&q.base, need),
@@ -2001,12 +2295,23 @@ impl Codegen {
     /// 这也是一份**名单**而不是完备判据，所以下面那条断言是它的兑现：漏一种形态就是
     /// 编译错误（torture 全量与内核全树跑一遍就能把缺的形状抓出来），而不是静默把值
     /// 写到变参保存区/向量带上。
+    /// 登记一次「物化带」需求，并记下**最大对象宽度**（`cx_band_reserve` 的尺寸输入）。
+    ///
+    /// 两个字段必须一起写：只置 `needs_cx_band` 而不记宽度，尺寸就退回「按 16B 对象
+    /// 给 24B」，白付 8B；反过来只记宽度不置位会让整条带缺失（发射期 `cx_rvalue_off`
+    /// 当场断言）。所有记账点都必须走这里 —— 少走一处就是扫描缺口。
+    fn charge_cx_band(need: &mut LateNeed, bytes: usize) {
+        need.needs_cx_band = true;
+        if bytes > need.max_cx_bytes {
+            need.max_cx_bytes = bytes;
+        }
+    }
+
     fn expr_materializes_small_aggregate(e: &Expr) -> bool {
         use crate::ast::Expr as E;
         if !matches!(
             e,
-            E::Call { .. }
-                | E::CompoundLit { .. }
+            E::CompoundLit { .. }
                 | E::InitList { .. }
                 | E::StmtExpr { .. }
                 | E::Cast { .. }
@@ -2268,7 +2573,25 @@ impl Codegen {
         // 登记。位域 RMW 带按**链深度**给（`bf_rmw_chain_depth`），与向量带一样不再恒给；
         // 那一轴在 `late_need_block` 里按块算一次，不在这里逐节点递归。
         if Self::expr_materializes_small_aggregate(e) {
-            need.needs_cx_band = true;
+            Self::charge_cx_band(need, e.ty().size());
+        }
+        // 返回 ≤16B 聚合的**调用**只有被当作成员/下标/解引用的基址时才走帧底带
+        // (`f().a` / `f()[i]` / `*f()`：`mem/addr.rs` 的 `gen_lvalue_addr(Call)`
+        // 把 rax[:rdx] 落到 `complex_result_off()`)。单独作为一个右值（赋值、
+        // 实参、返回）时发侧走 `materialize_value_slot` / sret 槽，不用这条带。
+        // 旧判据把每个这样的调用都算成「需要带」，内核里 `irqentry_enter()`
+        // 这种 8B 状态返回让整帧白开 24B（`exc_int3` 实测）。
+        if let E::Member { expr, .. } | E::Index { arr: expr, .. } | E::Deref { e: expr, .. } = e
+        {
+            if matches!(expr.as_ref(), E::Call { .. }) {
+                let ty = expr.ty();
+                if matches!(ty, Type::Struct(..) | Type::Union(..))
+                    && ty.size() > 0
+                    && ty.size() <= 16
+                {
+                    Self::charge_cx_band(need, ty.size());
+                }
+            }
         }
         match e {
             E::Ident { .. }
@@ -2437,8 +2760,8 @@ impl Codegen {
     /// 口径与 `emit/vla.rs::gen_vm_member_offset` 阶段 1 一致：目标字段在首个 VLA
     /// 字段之前时静态偏移就是对的（不分配槽）；否则要算 `[首个 VLA 字段, 目标字段)
     /// 内 VLA 字段的 `sizeof`（每个一槽。取 `..tf_idx` 作上界：anchor ≤ tf_idx，
-    /// 过近似安全）。与 `vla_offset_scratch` 的求和不同，这里是**全函数取最大**：
-    /// 发射侧槽按序号复用（`Codegen::vm_off_scratch`），与成员访问次数无关。
+    /// 过近似安全）。这里是**全函数取最大**而非求和：发射侧槽按序号复用
+    /// （`Codegen::vm_off_scratch`），与成员访问次数无关。
     pub fn vm_off_slots_for(expr_ty: Type, is_arrow: bool, field_name: &str) -> i64 {
         let target_ty = Self::member_target_ty(expr_ty, is_arrow);
         let Type::Struct(_, fields, _, false) = &target_ty else {
@@ -2526,6 +2849,7 @@ impl Codegen {
         // return，不能留下上个函数的尺寸。
         self.max_vec_bytes = 0;
         self.needs_cx_band = false;
+        self.max_cx_bytes = 0;
         self.bf_rmw_max_depth = 0;
         self.reg_homed_names.clear();
         let Some(b) = body else { return };
@@ -2566,6 +2890,7 @@ impl Codegen {
         Self::late_need_type(ret_ty, &mut need);
         self.max_vec_bytes = need.max_vec_bytes;
         self.needs_cx_band = need.needs_cx_band;
+        self.max_cx_bytes = need.max_cx_bytes;
         self.bf_rmw_max_depth = need.bf_rmw_depth;
         // §11.23 步 3：这份预算不再**预扣进变量区水位**，而是作为晚分配带的尺寸交给
         // 布局解算（`FramePlan::late_slots`）。带里的对象不再挤在局部变量底下，于是
@@ -3367,6 +3692,7 @@ impl Codegen {
         items: &[BlockItem],
         temp_slots: i32,
         cs_slots: i32,
+        top_cell: bool,
         kasan_rz_slots: i32,
         static_local_map: &crate::static_locals::StaticLocalMap,
         func_name: &str,
@@ -3403,6 +3729,7 @@ impl Codegen {
             func_name,
             temp_slots,
             cs_slots,
+            top_cell,
             kasan_rz_slots,
             over_align,
             total: *total_slots,
@@ -3863,7 +4190,7 @@ impl Codegen {
             if self.callee_plan & bit == 0 {
                 continue;
             }
-            let off = -(16 + cs_j * 8) as i32;
+            let off = self.frame_layout.cs_save_slot(cs_j) as i32;
             Self::emit_callee_save_site(
                 self,
                 bit,
@@ -4098,6 +4425,7 @@ mod tests {
             items,
             2,
             0, // cs_slots: 本用例只数槽位/字节数，与帧头坐标无关
+            true, // top_cell: 同上，坐标无关
             0, // kasan_rz_slots
             &StaticLocalMap::default(),
             fname,
@@ -4254,12 +4582,12 @@ mod tests {
     /// 本用例把两侧口径钉在一起：形状对了就必须留，形状不对时一格都不许多留。
     #[test]
     fn aggregate_assign_through_runtime_address_is_budgeted() {
-        // 尺子本身：分配器按 16B 步进，扫描登记必须是同一个式子。
+        // 尺子本身：分配器按 8B 步进（`sret_slot_bytes`），扫描登记必须是同一个式子。
         assert_eq!(Codegen::sret_slot_bytes(0), 0);
-        assert_eq!(Codegen::sret_slot_bytes(1), 16);
-        assert_eq!(Codegen::sret_slot_bytes(8), 16);
+        assert_eq!(Codegen::sret_slot_bytes(1), 8);
+        assert_eq!(Codegen::sret_slot_bytes(8), 8);
         assert_eq!(Codegen::sret_slot_bytes(16), 16);
-        assert_eq!(Codegen::sret_slot_bytes(17), 32);
+        assert_eq!(Codegen::sret_slot_bytes(17), 24);
 
         let src = "struct S { long a, b; }; struct T { struct S q; }; \
                    long f(struct T *t, struct S s){ *t = (struct T){ s }; return t->q.a; }";

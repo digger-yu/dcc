@@ -6203,3 +6203,39 @@ fn asm_immediate_c_integer_suffix_folds_to_number() {
     );
     let _ = fs::remove_file(&obj);
 }
+
+/// `movw $imm, mem` 的立即数必须按操作数宽度发射（16 位 → 2 字节）。
+///
+/// 红法（旧编译器 rc=2）：C7 /0 一律发 4 字节立即数，多出的两个 0 字节会被
+/// CPU 当成下一条指令 `add %al,(%rax)` 执行。内核形态是
+/// `this_cpu_write(cpu_tss_rw.x86_tss.io_bitmap_base, IO_BITMAP_OFFSET_INVALID)`
+/// （`movw $0x4088, %gs:(%rbx)`）：启动到 `/init` 后第一次上下文切换、
+/// `__switch_to_xtra` 的 io_bitmap 失效路径就在内核态跳 0 页 panic。
+#[test]
+fn asm_movw_imm_to_mem_emits_two_byte_immediate() {
+    let source = r#"
+struct tss { unsigned long pad[12]; unsigned short io_bitmap_base; };
+
+void set_imm16(struct tss *t) {
+    asm volatile("movw %[val], %%gs:%[var]"
+                 : [var] "=m" (t->io_bitmap_base)
+                 : [val] "i" (0x4088));
+}
+"#;
+    let (output, obj) = run_object_test("asm-movw-imm-gs-mem", source);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let insns = harness::objdump_insns_of(&obj, "set_imm16", &["movw", "add"]);
+    assert!(
+        insns.iter().any(|i| i.contains("movw") && i.contains("$0x4088")),
+        "缺少 `movw $0x4088, %gs:…`：{insns:?}"
+    );
+    assert!(
+        !insns.iter().any(|i| i.contains("%al,(%rax)")),
+        "movw 的 16 位立即数后多出了可执行字节（`add %al,(%rax)`）：{insns:?}"
+    );
+    let _ = fs::remove_file(&obj);
+}

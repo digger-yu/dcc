@@ -1609,6 +1609,17 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut vdso: Option<PathBuf> = None;
     let mut linker_script: Option<PathBuf> = None;
     let mut ftrace_mode = FtraceMode::None;
+    // gcc 的 `-mfentry` 只有和 `-pg` 同时出现才真正插桩（"only useful with -pg"）；
+    // 单独一条 `-mfentry` 是空操作。内核 kbuild 正靠这条语义表达「这个文件不插桩」：
+    // `arch/x86/kernel/Makefile` 的 `CFLAGS_REMOVE_ftrace.o = -pg` 只摘掉 `-pg`，
+    // 命令行里仍留着 `-pg` 之后的 `-mrecord-mcount -mfentry`。实测（allmodconfig）：
+    // `ftrace.o` 的 .cmd 是 `-mfentry -mrecord-mcount`（无 `-pg`），普通 TU 是
+    // `-pg -mfentry -mrecord-mcount`。dcc 以前见了 `-mfentry` 就插桩，于是
+    // `ftrace_graph_func()` 自己也带 `call __fentry__`；一开 function_graph，
+    // 入口钩子调自己 ⇒ 无界递归 ⇒ 栈溢出 + double fault（启动期 `init_trace_selftests`
+    // 停在 `Testing tracer function_graph:`，两 CPU 在 int3/invalid_op/find_bug 里打转）。
+    let mut ftrace_pg = false;
+    let mut ftrace_mfentry = false;
     let mut record_mcount = false;
     let mut instrument_functions = false;
     let mut stack_protector_guard_reg = StackGuardReg::Fs;
@@ -2797,8 +2808,24 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             // 按已知但无效果接受；换掉 dcc 链接器要写 `DCC_LD`。
             a if a.starts_with("--ld-path=") => {}
             // ftrace instrumentation flags
-            "-pg" => ftrace_mode = FtraceMode::MCount,
-            "-mfentry" => ftrace_mode = FtraceMode::FEntry,
+            //
+            // gcc 语义：`-mfentry` 只在 `-pg` 同时给出时才插桩；单独 `-mfentry` 既不发
+            // `call __fentry__`、也不影响模式。见上面 `ftrace_pg` / `ftrace_mfentry`
+            // 的注释（内核 `CFLAGS_REMOVE_<file>.o = -pg` 依赖这一条）。
+            "-pg" => {
+                ftrace_pg = true;
+                ftrace_mode = if ftrace_mfentry {
+                    FtraceMode::FEntry
+                } else {
+                    FtraceMode::MCount
+                };
+            },
+            "-mfentry" => {
+                ftrace_mfentry = true;
+                if ftrace_pg {
+                    ftrace_mode = FtraceMode::FEntry;
+                }
+            },
             // 只开记录，不改插桩模式：见 `TargetOptions::record_mcount` 的注释。
             "-mrecord-mcount" => record_mcount = true,
             "-finstrument-functions" => instrument_functions = true,

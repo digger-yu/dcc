@@ -1703,6 +1703,75 @@ int main(void)
     let _ = run_gcc_cross_check_opt("const-switch-braced-o1", src, &["-O1"]);
 }
 
+/// 常量 switch 坐在**另一个 switch 的选择子**里时，同样必须被折掉。
+///
+/// 现场（Linux 7.1 全树链接，`drivers/usb/gadget/function/f_fs.o`）：
+/// ```c
+/// switch (ffs_setup_state_clear_cancelled(ffs))   // ← 选择子是内联后的 ({... cmpxchg ... })
+/// ```
+/// 内联把 `cmpxchg()` 的 `({ switch (sizeof(*(p))) { … default: __cmpxchg_wrong_size(); } })`
+/// 整个塞进外层 switch 的选择子。`fold_branches_stmt` 的 `Stmt::Switch` 臂当时只折
+/// `prelude`/`cases` 与选择子的 `fold_expr`，没有对选择子再跑 `fold_branches_in_expr`
+/// ⇒ 里面那层常量 switch 一次都没被访问，`default` 里的陷阱调用作为真引用留到 modpost：
+/// `ERROR: modpost: "__cmpxchg_wrong_size" [drivers/usb/gadget/function/usb_f_fs.ko] undefined!`
+#[test]
+#[cfg(unix)]
+fn const_switch_inside_switch_selector_leave_no_trap_references() {
+    let src = r#"
+extern void trap_sel(void);
+static inline __attribute__((always_inline)) unsigned pick_val(unsigned *p, unsigned nw)
+{
+	return ({
+		unsigned __ret;
+		unsigned __old = 0, __new = nw;
+		switch (sizeof(*p)) {
+		case 1: __ret = __old + 1; break;
+		case 4: __ret = __old + 4; break;
+		case 8: __ret = __old + 8; break;
+		default: trap_sel(); __ret = 0;
+		}
+		(void)__new;
+		__ret;
+	});
+}
+static unsigned dispatch(unsigned *p, unsigned v)
+{
+	switch ((unsigned)pick_val(p, v)) {
+	case 0: return 1;
+	case 4: return 2;
+	default: return 3;
+	}
+}
+int main(void) { unsigned x = 0; return (int)(dispatch(&x, 7) + x); }
+"#;
+    for level in ["-O2", "-O1"] {
+        let (out, obj) = run_object_test_flags("const-switch-in-selector", src, &[level]);
+        assert!(
+            out.status.success(),
+            "编译失败[{level}]: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = fs::read(&obj).expect("read .o");
+        let _ = fs::remove_file(&obj);
+        let syms = elf64_syms_by_type(&bytes);
+        let rels = elf64_all_rela(&bytes);
+        let referenced = rels.iter().any(|(_, idx, _, _)| {
+            syms.get(*idx as usize)
+                .map(|s| s.name == "trap_sel")
+                .unwrap_or(false)
+        });
+        assert!(
+            !referenced,
+            "[{level}] 外层 switch 选择子里的常量 switch 没被折：trap_sel 仍被重定位引用"
+        );
+    }
+    // 运行期与 gcc 同值：x86-64 上 sizeof(*p)==4 ⇒ pick_val=4 ⇒ dispatch 命中 case 4 ⇒ 2
+    assert_eq!(
+        run_gcc_cross_check_opt("const-switch-in-selector-o2", src, &["-O2"]),
+        2
+    );
+}
+
 /// 反向护栏：常量 switch 折叠**不得**改变 C 语义。判据是运行期与 gcc 同值，覆盖
 /// fall-through、GNU 区间、无命中、`default` 收尾、循环内的常量 switch、以及
 /// 「被丢的臂里有标签所以不许折」这一条保守面。

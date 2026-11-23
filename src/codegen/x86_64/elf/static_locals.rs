@@ -120,6 +120,8 @@ impl Codegen {
         // &&label 的情况 (label_owner_ok 仅为 &&label 的编译期静态化判断服务)。
         let prev_owner = self.static_local_label_owner.take();
         self.static_local_label_owner = Some(info.owner_func.clone());
+        let prev_self = self.static_local_init_self.take();
+        self.static_local_init_self = Some((info.source_name.clone(), info.mangled_name.clone()));
         // 尝试写入初始值
         let has_init = if use_data {
             if let Some(init) = &info.init {
@@ -229,6 +231,7 @@ impl Codegen {
             false
         };
         self.static_local_label_owner = prev_owner;
+        self.static_local_init_self = prev_self;
         if !has_init {
             if use_data {
                 self.data_section.resize(self.data_section.len() + sz, 0);

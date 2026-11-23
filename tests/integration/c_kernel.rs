@@ -1308,7 +1308,16 @@ int test_func(int x) { return x + 1; }
     let _ = fs::remove_file(&src_path);
     let _ = fs::remove_file(&obj_path);
 
-    // Test -mfentry mode
+    // Test -mfentry mode.
+    //
+    // gcc 语义：`-mfentry` **只在 `-pg` 同时出现时**才插桩，单独一条是空操作。
+    // 内核 kbuild 正是靠这条表达「本文件不插桩」：`CFLAGS_REMOVE_ftrace.o = -pg`
+    // 只摘掉 `-pg`，命令行里仍留着 `-mrecord-mcount -mfentry`。实测 allmodconfig
+    // 的 `arch/x86/kernel/ftrace.o` 就是这种形状；dcc 以前见了 `-mfentry` 就发
+    // `call __fentry__`，于是 `ftrace_graph_func()` 自己也带入口钩子，一开
+    // function_graph 就无限递归（启动期 `init_trace_selftests` 卡死）。
+    let has_fentry_ref = |obj: &[u8]| obj.windows(b"__fentry__".len()).any(|w| w == b"__fentry__");
+
     let src_path = tmp.join("ftrace_fentry.c");
     let obj_path = tmp.join("ftrace_fentry.o");
     fs::write(&src_path, src).unwrap();
@@ -1322,6 +1331,34 @@ int test_func(int x) { return x + 1; }
         output.status.success(),
         "ftrace -mfentry compile failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let obj_bytes = fs::read(&obj_path).unwrap();
+    assert!(
+        !has_fentry_ref(&obj_bytes),
+        "-mfentry without -pg must not emit __fentry__ (gcc semantics)"
+    );
+
+    // ...but `-pg -mfentry` (the kbuild command line for normal TUs) must.
+    let obj_path = tmp.join("ftrace_pg_fentry.o");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-c", "-pg", "-mfentry", "-o"])
+        .arg(&obj_path)
+        .arg(&src_path)
+        .output()
+        .expect("run dcc -pg -mfentry");
+    assert!(
+        output.status.success(),
+        "ftrace -pg -mfentry compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let obj_bytes = fs::read(&obj_path).unwrap();
+    assert!(
+        has_fentry_ref(&obj_bytes),
+        "-pg -mfentry must emit __fentry__ (kbuild normal TU)"
+    );
+    assert!(
+        !obj_bytes.windows(b"mcount\0".len()).any(|w| w == b"mcount\0"),
+        "-pg -mfentry must not leave a plain mcount reference"
     );
     let _ = fs::remove_file(&src_path);
     let _ = fs::remove_file(&obj_path);

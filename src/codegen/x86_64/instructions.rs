@@ -3074,13 +3074,28 @@ impl Codegen {
     // Local variable registration / slot allocation
     // ========================================================================
 
-    /// 帧头字节数（§5.42）: 16(canary 格 + 变量区第一槽) + 8*cs_slots(计划 popcount)
-    /// + temp_slots*8。变量区第一个槽的偏移就是 `-hdr`，cs=4 时与旧口径 48+8t 同值。
+    /// 帧顶那一格（`%r13-8`）要不要预留（§8.11）：只有栈金丝雀与跳表基址两个主人。
+    ///
+    /// 帧解算之后以 `LayoutMap` 为准（它才是本次发射的布局事实，且不会再变）；
+    /// 解算之前从函数级事实推 —— 两个输入都在序言之前定稿（`func_canary` 在
+    /// `compile_func` 入口、`disptab_base_reg_sym` 在 `decide_disptab_base_reg`）。
+    pub(crate) fn frame_top_cell(&self) -> bool {
+        if self.frame_layout.frame_size > 0 {
+            self.frame_layout.top_cell
+        } else {
+            self.func_canary || self.disptab_base_reg_sym.is_some()
+        }
+    }
+
+    /// 帧头字节数（§5.42）: `(FRAME_TOP_BYTES 若 top_cell) + 8(变量区第一槽)
+    /// + 8*cs_slots(计划 popcount) + temp_slots*8`。变量区第一个槽的偏移就是 `-hdr`，
+    /// top_cell 为真且 cs=4 时与旧口径 48+8t 同值（见 [`LayoutMap::hdr_of`]）。
     /// 变量区与 sret/物化槽区都从帧头之下向下生长, 两条边界必须同口径。
     pub fn frame_hdr(&self) -> i64 {
         crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
             self.temp_slots as i64,
             self.callee_plan.count_ones() as i64,
+            self.frame_top_cell(),
         )
     }
 
@@ -3273,12 +3288,22 @@ impl Codegen {
     /// 压穿 spill 带顶 ⇒ E1128），自己另推一份就又会漂移。实测 `block/blk-mq.o`：扫描
     /// 按「请求 8B」登记 8，而分配器按 16B 步进 ⇒ 预算永远差一倍的量。
     pub(crate) fn sret_slot_bytes(requested: i64) -> i64 {
-        (requested + 15) & !15
+        // 8 字节步进：请求 ≤8B 的槽（asm 非 Ident 输出的中介槽、switch 值槽、
+        // ≤8B 语句表达式聚合结果）只需要 8B。16 字节对齐的类型尺寸必然是 16 的
+        // 倍数，请求仍然 ≥16，步进不变。
+        //
+        // 以前恒按 `(x+15)&!15` 步进，每个 8B 站点白付 8B —— 内核里几乎每个含
+        // per-cpu / atomic / barrier asm 的函数都有这样一个站点（`incl %%gs:%[var]`
+        // 的输出是 Deref，不是 Ident），于是**整帧**的 sret 带恒为 16B。实测
+        // `check_preemption_disabled` 的 sret 16→8 直接让帧 0xd0→0xc8；40 多层
+        // 调用链上这就是两百多字节，正是 16KB 内核栈打穿守卫页的量级。
+        (requested + 7) & !7
     }
 
     #[track_caller]
     pub fn alloc_sret_slot(&mut self, size: usize) -> i64 {
-        // 统一按 16 字节对齐向下步进: 任何尺寸序列都互不重叠
+        // 按本槽请求尺寸向下步进（`sret_slot_bytes`，≥8 的 8 字节倍数）：
+        // 每个槽按自己的 padded 尺寸前进，任意尺寸序列都互不重叠。
         // (旧 bump 以"调用次数 * 当前 padded"定址, 8B→32B→8B 会撞槽)。
         let padded = Self::sret_slot_bytes(size as i64);
         let cur = self.sret_watermark;

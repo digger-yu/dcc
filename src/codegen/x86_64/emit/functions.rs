@@ -446,6 +446,11 @@ impl Codegen {
             // 操作数），规划器只能从池里补。逐句复算发射期的 owned/scratch 状态
             // 是做两份真源，而少预留的后果是**编不过**（E0311）或毁调用者。
             // 多付的上限是 (4-实用数)*8B，小于一个 16 字节对齐单位。
+            //
+            // 2026-11-22 试过按约束文本收窄（clobber 点名的池号 + 固定字母 + 仅
+            // 内存操作数时只留 r12）：实测 `mm/page_alloc.o` 的 248 个函数一个都没
+            // 变（内核 asm 几乎都带 `r` 类通用操作数），收益为零而风险为正 —— 保持
+            // 原判据。
             mask |= 0x0F;
         }
         mask
@@ -739,7 +744,15 @@ impl Codegen {
             },
             crate::cli::FtraceMode::None => None,
         };
-        if let Some(callee) = ftrace_callee {
+        // `__attribute__((no_instrument_function))`（内核 `notrace`，`noinstr` 的
+        // `__noinstr_section` 里也带）必须**同时**关掉 fentry 与 `__mcount_loc`
+        // 记录 —— GCC 对这类函数既不插桩也不记录站点。漏掉这一条时，内核里所有
+        // `notrace`/`noinstr` 函数仍被 ftrace 当成可跟踪函数改写入口：启动期的
+        // 函数追踪自检先把它们入口打成 int3，而 `smp_text_poke_int3_handler`
+        // 本身就是 `noinstr` —— 它一被调用就命中自己入口的 int3，处理器在
+        // `exc_int3 → handler → exc_int3 → …` 上自递归，16KB 内核栈被几十层
+        // handler 帧打穿（PID 1 栈溢出即此形状）。
+        if let Some(callee) = ftrace_callee.filter(|_| !self.current_no_instrument) {
             let call_pos = self.pos();
             self.call_label(callee);
             // -mrecord-mcount: record call site address in __mcount_loc section
@@ -798,16 +811,32 @@ impl Codegen {
         self.ban_escaping_asm_regs(f.body.as_ref());
         // 本函数序言/尾声补丁点在 sites 中的起始下标 (与嵌套函数隔离)
         let callee_sites_base = self.callee_save_patch_sites.len();
+        let mut spill_slots = None;
         if let Some(body) = &f.body {
             self.max_expr_depth = Self::max_expr_depth_stmt(&body.items);
+            // `temp_slot` 只服务 Binop 左值溅出槽；按发射期**真正推进
+            // `expr_depth`** 的两条边（Binop 的 RHS、`++/--` 操作数）数，
+            // 而不是整棵 AST 的嵌套（旧口径把 call/成员链也算进去，内核里
+            // 普遍高估 4–8 个槽）。含浮点/向量时退回旧上界（那些路径另有
+            // 自己的 `expr_depth += 1`）。
+            spill_slots = Self::spill_slot_depth_stmt(&body.items);
         }
-        let temp_slots = (self.max_expr_depth as i32 + 1).max(2);
+        let temp_slots = match spill_slots {
+            // 精确模型给出 0 层时一个槽就够（`E1136` 在发射期兜底：真按第 1 层
+            // 取槽会当场编译失败，而不是静默越界）。`None`（含浮点/向量/复数，
+            // 那些路径另有 `expr_depth += 1`）仍按旧上界并保留两槽地板。
+            Some(d) => (d as i32 + 1).max(1),
+            None => (self.max_expr_depth as i32 + 1).max(2),
+        };
         self.temp_slots = temp_slots;
         // §5.42：帧头里 callee-saved 保存槽的个数 = 计划位图的 popcount。
-        // 它是帧几何的一个输入（`hdr_of(temp_slots, cs_slots)`），所以必须在
+        // 它是帧几何的一个输入（`hdr_of(temp_slots, cs_slots, top_cell)`），所以必须在
         // 第一处形参偏移计算之前就定下 —— 而计划本身在 `compile_func` 入口由
         // `compute_callee_plan` 写完（homes/局部声明的家/asm 固定约束）。
         let cs_slots = self.callee_plan.count_ones() as i64;
+        // §8.11：帧顶那一格只有栈金丝雀与跳表基址两个主人。两者都不存在的函数
+        // （内核 16KB 栈上占多数）不再为它付 8B —— 启动路径实测溢出缺口只有 24–56B。
+        let top_cell = self.frame_top_cell();
         // sret/物化槽最大同时存活字节水位 (与运行时分配器同口径静态扫描)
         let sret_need: i64 = f
             .body
@@ -850,6 +879,7 @@ impl Codegen {
                     &body.items,
                     temp_slots,
                     cs_slots as i32,
+                    top_cell,
                     kasan_rz_slots,
                     &self.static_local_map,
                     &f.name.name,
@@ -950,7 +980,7 @@ impl Codegen {
                     let aligned = (stack_arg_off + 15) & !15;
                     stack_arg_off = aligned + 32;
                     if let Some(nm) = nm_opt {
-                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         // 32 字节 (real@off, imag@off+16) 在帧槽中占 4 个
                         // 8 字节槽。局部槽公式与标量 LD (16B→-(SIZE-8)=-8)
                         // 及通用聚合 base=-(u+hdr)-(chunks-1)*8 一致:
@@ -974,7 +1004,7 @@ impl Codegen {
                     // SysV ABI: 聚合参数可以部分通过寄存器、部分通过栈传递。
                     // 例如 _Complex double 在只有 1 个 XMM 可用时，实部用寄存器，
                     // 虚部通过栈传递。必须逐个 chunk 处理，不能整体判断。
-                    let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                    let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                     let base_off = -(used_before + hdr) - (chunks as i64 - 1) * 8;
                     if let Some(nm) = nm_opt {
                         self.var_map
@@ -1099,7 +1129,7 @@ impl Codegen {
                     let aligned = (stack_arg_off + 15) & !15;
                     stack_arg_off = aligned + 16;
                     if let Some(nm) = nm_opt {
-                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr) - 8;
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         // 不走逐字 8+8 搬运：改由 ld_param_stores 在入口降级。
@@ -1124,7 +1154,7 @@ impl Codegen {
                         let saved_fp = fp_idx;
                         fp_idx += 1;
                         if let Some(nm) = nm_opt {
-                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr) - 8;
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             // wide128=true ⇒ 入口用 movups 保存完整 16 字节。
@@ -1136,7 +1166,7 @@ impl Codegen {
                         let aligned = (stack_arg_off + 15) & !15;
                         stack_arg_off = aligned + 16;
                         if let Some(nm) = nm_opt {
-                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr) - 8;
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             stack_param_stores.push((aligned, off));
@@ -1151,7 +1181,7 @@ impl Codegen {
                         let saved_fp = fp_idx;
                         fp_idx += 1;
                         if let Some(nm) = nm_opt {
-                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr);
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             xmm_param_stores.push((saved_fp as u8, off, p.ty.clone(), false));
@@ -1161,7 +1191,7 @@ impl Codegen {
                         let my_stack_off = stack_arg_off;
                         stack_arg_off += 8;
                         if let Some(nm) = nm_opt {
-                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                            let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                             let off = -(used_before + hdr);
                             self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                             stack_param_stores.push((my_stack_off, off));
@@ -1174,7 +1204,7 @@ impl Codegen {
                     param_used_total += 8;
                     gp_idx += 1;
                     if let Some(nm) = nm_opt {
-                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr);
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         // 家有号 ⇒ 入站值直接搬到家号，不写帧槽。两边都是 GP 号且
@@ -1199,7 +1229,7 @@ impl Codegen {
                     let my_stack_off = stack_arg_off;
                     stack_arg_off += 8;
                     if let Some(nm) = nm_opt {
-                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots);
+                        let hdr = LayoutMap::hdr_of(temp_slots as i64, cs_slots, top_cell);
                         let off = -(used_before + hdr);
                         self.var_map.insert(nm.name.clone(), (off, p.ty.clone()));
                         stack_param_stores.push((my_stack_off, off));
@@ -1262,7 +1292,10 @@ impl Codegen {
             // 见 `abi/layout.rs` 里 `bf_rmw_band_top` / `tramp_top` 的推导。
             let bf_rmw_reserve_honest: i64 =
                 crate::codegen::x86_64::abi::layout::bf_rmw_band_reserve(self.bf_rmw_max_depth);
-            let cx_band: i64 = crate::codegen::x86_64::abi::layout::cx_band_reserve(self.needs_cx_band);
+            let cx_band: i64 = crate::codegen::x86_64::abi::layout::cx_band_reserve(
+                self.needs_cx_band,
+                self.max_cx_bytes,
+            );
             let vec_reserve_honest: i64 =
                 crate::codegen::x86_64::abi::layout::vec_band_reserve(self.max_vec_bytes);
             let va_slots: i64 = if f.is_variadic {
@@ -1290,11 +1323,13 @@ impl Codegen {
                     -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
                         temp_slots as i64,
                         cs_slots,
+                        top_cell,
                     );
             }
             let plan = crate::codegen::x86_64::abi::layout::FramePlan {
                     temp_slots: temp_slots as i64,
                     cs_slots,
+                    top_cell,
                     var_bytes,
                     // 晚分配带（§11.23 步 3）：尺寸就是规划期那份可枚举预算。
                     // 带为 0 的函数（一个发射期对象也没有）仍与今天逐字节相同。
@@ -1387,7 +1422,7 @@ impl Codegen {
                 if self.callee_plan & bit == 0 {
                     continue;
                 }
-                let off = -(16 + cs_j * 8) as i32;
+                let off = self.frame_layout.cs_save_slot(cs_j) as i32;
                 Self::emit_callee_save_site(
                     self,
                     bit,
@@ -1624,6 +1659,7 @@ impl Codegen {
                     &body.items,
                     temp_slots,
                     cs_slots as i32,
+                    top_cell,
                     kasan_rz_slots,
                     &self.static_local_map,
                     &f.name.name,
@@ -1639,6 +1675,7 @@ impl Codegen {
                     -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
                         temp_slots as i64,
                         cs_slots,
+                        top_cell,
                     );
             }
             // 包含 padding 条目, 每个占 8 字节. 使用累加器替代 O(n) 遍历.
@@ -1655,6 +1692,7 @@ impl Codegen {
             let plan = crate::codegen::x86_64::abi::layout::FramePlan {
                     temp_slots: temp_slots as i64,
                     cs_slots,
+                    top_cell,
                     var_bytes,
                     late_slots: self.late_slot_budget,
                     sret_need,
@@ -1663,6 +1701,7 @@ impl Codegen {
                     bf_rmw_reserve: crate::codegen::x86_64::abi::layout::bf_rmw_band_reserve(self.bf_rmw_max_depth),
                     cx_band: crate::codegen::x86_64::abi::layout::cx_band_reserve(
                         self.needs_cx_band,
+                        self.max_cx_bytes,
                     ),
                     vec_reserve: main_vec_reserve,
                     tramp_reserve: 0,

@@ -545,6 +545,19 @@ struct InstrumentCtx {
     ubsan_data_objs: HashMap<String, String>,
     /// 元数据/临时量名字序号。
     ubsan_seq: usize,
+    /// KCOV trace-cmp 临时量名字序号。
+    ///
+    /// 名字必须**逐包装器唯一**：`__dcc_cmp_a` 这种固定名在嵌套比较里会被
+    /// 多层 StmtExpr 同名遮蔽，而后端的家分配以名字为键，内层临时量会拿到
+    /// 外层同名量的同一个栈槽（内核 `d_is_dir(a) != d_is_dir(b)` 的右操作数
+    /// 把左值槽覆盖，graft_tree 误判 -ENOTDIR）。
+    cmp_seq: usize,
+    /// 预处理输出行号 → 源文件行号的映射。
+    ///
+    /// UBSan 的 `source_location` 是**写进目标文件的数据**，不能在诊断打印时才
+    /// 回映射；`span.line` 此刻是预处理流的行号（内核 cgroup.c 的 6319 会变成
+    /// 130146），必须先经这张表换算，否则运行期报告指向不存在的源码行。
+    line_map: Vec<crate::preproc::LineSpan>,
 }
 
 impl InstrumentCtx {
@@ -562,6 +575,8 @@ impl InstrumentCtx {
             ubsan_type_descs: HashMap::new(),
             ubsan_data_objs: HashMap::new(),
             ubsan_seq: 0,
+            cmp_seq: 0,
+            line_map: Vec::new(),
         }
     }
 
@@ -582,12 +597,18 @@ impl InstrumentCtx {
 
 /// 顶层入口:在 driver parse 之后、IR lower 之前调用。
 /// `arch` 用于 KASAN-kernel shadow 偏移选择与 HWASAN 内联 tag 检查。
-pub fn instrument_program(prog: &mut Program, flags: SanitizerFlags, arch: Arch) {
+pub fn instrument_program(
+    prog: &mut Program,
+    flags: SanitizerFlags,
+    arch: Arch,
+    line_map: &[crate::preproc::LineSpan],
+) {
     if !flags.any() {
         return;
     }
     let mut ctx = InstrumentCtx {
         tu_init_pending: flags.needs_tu_init(),
+        line_map: line_map.to_vec(),
         ..InstrumentCtx::new(arch)
     };
     // KCOV 跨函数 inline 合并: 预扫描识别 always_inline 函数
@@ -1398,7 +1419,8 @@ fn instrument_expr(
         ExprKind::Binop(op) => {
             // 比较 trace (fuzzer)
             if flags.needs_compare_trace() && is_compare_op(op) {
-                let wrapped = wrap_with_compare_trace(expr, &span);
+                let wrapped = wrap_with_compare_trace(expr, &span, ctx.cmp_seq);
+                ctx.cmp_seq += 1;
                 *expr = wrapped;
             }
             // UBSAN 检查
@@ -1920,7 +1942,12 @@ fn ubsan_static_var(name: String, ty: Type, init: Expr, span: &Span) -> Decl {
     })
 }
 
-fn ubsan_location_init(span: &Span) -> InitItem {
+fn ubsan_location_init(span: &Span, line_map: &[crate::preproc::LineSpan]) -> InitItem {
+    // `span` 来自预处理流坐标；写进目标文件的 source_location 必须是源文件坐标，
+    // 否则运行期打印的是预处理行号（cgroup.c:6319 → 130146）。
+    let mut located = span.clone();
+    crate::driver::remap_span(&mut located, line_map);
+    let span = &located;
     InitItem::Designated {
         designator: Designator::Field(ubsan_ident("location", span)),
         value: Expr::InitList {
@@ -2031,7 +2058,7 @@ fn ubsan_pair_data_var(
     let init = Expr::InitList {
         ty: ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("lhs_type", span)),
                 value: ubsan_addr_of_var(&lhs_desc, span),
@@ -2075,7 +2102,7 @@ fn ubsan_overflow_data_var(
     let init = Expr::InitList {
         ty: data_ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("type", span)),
                 value: ubsan_addr_of_var(&desc, span),
@@ -2115,7 +2142,7 @@ fn ubsan_type_mismatch_data_var(
     let init = Expr::InitList {
         ty: data_ty.clone(),
         inits: vec![
-            ubsan_location_init(span),
+            ubsan_location_init(span, &ctx.line_map),
             InitItem::Designated {
                 designator: Designator::Field(ubsan_ident("type", span)),
                 value: ubsan_addr_of_var(&desc, span),
@@ -3649,10 +3676,50 @@ fn stmt_expr_with_temps(
     ty: Type,
     span: &Span,
 ) -> Expr {
-    let mut items: Vec<BlockItem> = Vec::with_capacity(binds.len() + stmts.len() + 1);
+    let mut items: Vec<BlockItem> = Vec::with_capacity(binds.len() * 2 + stmts.len() + 1);
+    // 先声明、再赋值，而不是「声明带初值」：后者在**嵌套**语句表达式里会把
+    // 初值写进帧临时槽、而后续读按变量家取（`home_for` 与 regalloc 交付的
+    // `Location::Spill` 不一致）。KCOV 的 `trace_cmp(a,b)` 于是拿到未初始化
+    // 值 —— 内核 `graft_tree()` 的 `d_is_dir(mp) != d_is_dir(mnt_root)` 恒等，
+    // devtmpfs 挂载因此返回 -ENOTDIR。拆成 Decl(无初值)+Assign 后走普通
+    // 赋值通道，读写共用同一份 home。
+    for (name, init) in binds.iter() {
+        let bty = init.ty();
+        let mut item = local_decl_with_init(
+            name,
+            bty.clone(),
+            Expr::Int {
+                v: 0,
+                span: span.clone(),
+                ty: bty.clone(),
+            },
+            span,
+        );
+        // 只要声明，不带初值（指针/聚合类型的 0 初值也不合适）。
+        if let BlockItem::Decl(Decl::Var(v)) = &mut item {
+            v.init = None;
+        }
+        items.push(item);
+    }
     for (name, init) in binds {
         let bty = init.ty();
-        items.push(local_decl_with_init(name, bty, init, span));
+        items.push(BlockItem::Stmt(Stmt::Expr {
+            e: Expr::Assign {
+                op: crate::ast::BinOp::Add,
+                l: Box::new(Expr::Ident {
+                    name: Ident {
+                        name: name.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                    ty: bty.clone(),
+                }),
+                r: Box::new(init),
+                span: span.clone(),
+                ty: bty,
+            },
+            span: span.clone(),
+        }));
     }
     for s in stmts {
         items.push(BlockItem::Stmt(Stmt::Expr {
@@ -3715,7 +3782,7 @@ fn is_cheap_repeatable(e: &Expr) -> bool {
     }
 }
 
-fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
+fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
     if let Expr::Binop { l, r, ty, .. } = expr {
         let (a, b) = (l.as_ref().clone(), r.as_ref().clone());
         // 两侧都是编译期常量 ⇒ 这条比较活不到运行期（后续 `fold_constants` 会把它
@@ -3780,12 +3847,22 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
                 ty: ty.clone(),
             };
         }
+        // 非廉价操作数（调用、嵌套 StmtExpr、位运算……）需要临时量语句表达式。
+        // 这条路径在**嵌套**插桩里不可靠：`Decl(无初值)+Assign` 的写家走
+        // `home_for` / regalloc 交付的 `Location::Spill`，而尾部的读用另一个家，
+        // 结果是「比较两个未初始化值」。内核 `graft_tree()` 的
+        // `d_is_dir(mp->mp->m_dentry) != d_is_dir(mnt->mnt.mnt_root)` 因此恒等，
+        // devtmpfs 挂载被拒 -ENOTDIR（2026-11-21，allmodconfig #25）。
+        // 在编译器修好家分配之前，**宁可不插桩**：扫到的是覆盖率，错的是语义。
+        if !(is_cheap_repeatable(&a) && is_cheap_repeatable(&b)) {
+            return expr.clone();
+        }
         // 两个操作数落临时：回调与比较结果共用同一份值，各求值一次。
         // 旧写法 `(call(a, b), a < b)` 把 a/b 各复制两份，嵌套比较指数膨胀。
         if can_bind_temp(&a) && can_bind_temp(&b) {
             let ta = Expr::Ident {
                 name: Ident {
-                    name: "__dcc_cmp_a".to_string(),
+                    name: format!("__dcc_cmp_a_{seq}"),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -3793,7 +3870,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span) -> Expr {
             };
             let tb = Expr::Ident {
                 name: Ident {
-                    name: "__dcc_cmp_b".to_string(),
+                    name: format!("__dcc_cmp_b_{seq}"),
                     span: span.clone(),
                 },
                 span: span.clone(),
@@ -4073,8 +4150,9 @@ fn sanitizer_call(name: &str, span: &Span) -> BlockItem {
 }
 
 /// 根据 no_sanitize 属性计算本函数实际启用的 sanitizer 通道。
-/// KCOV / Fuzzer 不受 no_sanitize 控制 (coverage 反馈不影响
-/// 代码语义,总是插入)。
+/// KCOV 的 *值* 语义不受 `no_sanitize` 影响，但 GCC 的 `no_sanitize("coverage")`
+/// / `__no_sanitize_coverage__` 确实关掉覆盖率插桩 —— 内核 `noinstr` 就靠它把
+/// 中断入口那一段（`preempt_count` 尚未更新）排除在 `trace-pc` 之外。
 fn effective_flags(no_sanitize: &[String], flags: SanitizerFlags) -> SanitizerFlags {
     let mut out = flags;
     for tag in no_sanitize {
@@ -4092,6 +4170,12 @@ fn effective_flags(no_sanitize: &[String], flags: SanitizerFlags) -> SanitizerFl
             "thread" | "kernel-kcsan" | "no_sanitize_thread" => out.kcsan = false,
             "memory" | "no_sanitize_memory" => out.msan = false,
             "dataflow" => out.dfsan = false,
+            "coverage" | "no_sanitize_coverage" => {
+                out.kcov = false;
+                out.cov_trace_cmp = false;
+                out.cov_trace_switch = false;
+                out.cov_8bit_counters = false;
+            },
             "cfi" | "cfi-icall" => out.cfi_icall = false,
             "cfi-vcall" => out.cfi_vcall = false,
             "cfi-nvcall" => out.cfi_nvcall = false,
@@ -4437,7 +4521,7 @@ mod tests {
             kcov: true,
             ..Default::default()
         };
-        instrument_program(&mut prog, flags, Arch::X86_64);
+        instrument_program(&mut prog, flags, Arch::X86_64, &[]);
         let Decl::Func(f0) = &prog.decls[0] else {
             panic!()
         };
@@ -4469,6 +4553,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         for decl in &prog.decls {
             let Decl::Func(f) = decl else { continue };
@@ -4572,6 +4657,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4678,7 +4764,7 @@ mod tests {
             kcov: true,
             ..Default::default()
         };
-        instrument_program(&mut prog, flags, Arch::X86_64);
+        instrument_program(&mut prog, flags, Arch::X86_64, &[]);
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
         };
@@ -4736,6 +4822,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4789,6 +4876,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4835,6 +4923,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4885,6 +4974,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -4977,6 +5067,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5028,6 +5119,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5079,6 +5171,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5134,6 +5227,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5187,6 +5281,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5240,6 +5335,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5427,6 +5523,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5485,6 +5582,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5545,6 +5643,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5574,6 +5673,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5666,6 +5766,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5836,6 +5937,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5894,6 +5996,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -5958,6 +6061,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6026,6 +6130,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6110,6 +6215,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6153,6 +6259,7 @@ mod tests {
             &mut prog,
             SanitizerFlags { kcov: true, ..Default::default() },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else { panic!() };
         let names = call_names_in_block(f.body.as_ref().unwrap());
@@ -6248,6 +6355,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6312,6 +6420,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6395,6 +6504,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6422,6 +6532,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         for decl in &prog.decls {
             let Decl::Func(f) = decl else { continue };
@@ -6450,6 +6561,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6517,6 +6629,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6544,6 +6657,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6624,6 +6738,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6687,6 +6802,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6864,6 +6980,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::AArch64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6927,6 +7044,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::AArch64,
+            &[],
         );
         let Decl::Func(f) = &prog.decls[0] else {
             panic!()
@@ -6990,6 +7108,7 @@ mod tests {
                 ..Default::default()
             },
             Arch::X86_64,
+            &[],
         );
         // main should have its own guard array declaration
         let mut main_guard_var: Option<String> = None;

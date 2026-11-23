@@ -269,6 +269,33 @@ pub fn compute(func: &Function) -> Interference {
         })
         .collect();
 
+    // phi 的 incoming 是「**前驱出口处**的读」：`live_out[p] ⊇ phi_use(p→s)`。
+    // 它们不能只记在 `points[s]` 里，因为块内逆序遍历只能把同一块里定义的值撑到块首；
+    // 定义在**前驱**块的值需要这条按边的 use 才能活到前驱出口。
+    // 不补这一条，跨块只被 phi 读的值活性偏短（甚至为零），寄存器分配就会把它与
+    // 另一个真正同时活着的值分到同一个号 —— `fs/select.c:poll_freewait` 里 `p` 与
+    // `i` 同绑 `%rbx`、`p->entry` 读到 `1+8` 的实测形状即此。
+    let mut phi_edge_uses: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); n];
+    for (si, bname) in order.iter().enumerate() {
+        let Some(bb) = func.blocks.get(bname) else {
+            continue;
+        };
+        for phi in &bb.phis {
+            for (src, pred) in &phi.incoming {
+                if let Some(&pi) = idx.get(pred.as_str()) {
+                    let names = phi_edge_uses[si]
+                        .iter_mut()
+                        .find(|(p, _)| *p == pi)
+                        .map(|(_, v)| v);
+                    match names {
+                        Some(v) => v.push(src.name()),
+                        None => phi_edge_uses[si].push((pi, vec![src.name()])),
+                    }
+                }
+            }
+        }
+    }
+
     let mut live_after: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     let mut changed = true;
     while changed {
@@ -276,6 +303,14 @@ pub fn compute(func: &Function) -> Interference {
         for bi in 0..n {
             let mut next: BTreeSet<String> = BTreeSet::new();
             for &si in &succs[bi] {
+                // phi 边上的读发生在本块出口，因此绕过 `kills[si]` 的过滤
+                for (pi, names) in phi_edge_uses[si].iter() {
+                    if *pi == bi {
+                        for nm in names {
+                            next.insert(nm.clone());
+                        }
+                    }
+                }
                 for g in gens[si].iter() {
                     next.insert(g.clone());
                 }

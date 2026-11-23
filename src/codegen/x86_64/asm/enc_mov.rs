@@ -853,7 +853,17 @@ impl Codegen {
                         )]));
                     }
                     self.emit_asm_modrm_mem(0xC7, 0, *disp, *base, *index, *scale, false);
-                    self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                    if bits == 16 {
+                        // C7 /0 的立即数宽度跟操作数走：16 位操作数只许 2 字节。
+                        // 旧实现一律发 4 字节 ⇒ 多出的两个 0 被 CPU 当成下一条指令
+                        // `add %al,(%rax)` 执行；内核 `this_cpu_write(cpu_tss_rw.
+                        // x86_tss.io_bitmap_base, …)`（`movw $0x4088, %gs:(%rbx)`）
+                        // 因此在内核态跳 0 页 fault（启动到 /init 后第一次上下文
+                        // 切换、`__switch_to_xtra` 的 io_bitmap 失效路径即此）。
+                        self.emit_insn(&Insn::raw(&(*v as i16).to_le_bytes()));
+                    } else {
+                        self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                    }
                 }
             },
             // imm64 → mem (内核 movabs 内存目标)

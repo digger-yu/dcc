@@ -1089,7 +1089,12 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // 挪到优化之后还有一项与 clang 一致的好处：被内联展开的代码此时已经在调用方体里，
     // 覆盖回调会按最终形态注入，而不是随内联复制/丢失。
     if cfg.sanitizers.any() {
-        sanitizer::instrument_program(module.source_mut(), cfg.sanitizers, cfg.target.arch);
+        sanitizer::instrument_program(
+            module.source_mut(),
+            cfg.sanitizers,
+            cfg.target.arch,
+            &line_map,
+        );
         phase("sanitize");
     }
     if cfg.opt > 0 || cfg.sanitizers.any() {
@@ -4206,7 +4211,7 @@ fn remap_diags(diags: &mut [Diagnostic], line_map: &[LineSpan]) {
 }
 
 /// 将单个 span 从预处理文本行号映射回源文件位置
-fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSpan]) {
+pub(crate) fn remap_span(span: &mut crate::diagnostics::Span, line_map: &[LineSpan]) {
     let line = span.line;
     if line_map.is_empty() {
         return;

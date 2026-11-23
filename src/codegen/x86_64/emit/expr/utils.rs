@@ -1579,6 +1579,32 @@ impl Codegen {
         }
     }
 
+    /// 把 static local 初始化式里出现的**源码名**解析成链接符号名。
+    ///
+    /// 三条规则，顺序不能换：
+    /// 1. 与「正在初始化的这个 static local」同名 ⇒ 自引用（C11 6.2.1p7：
+    ///    声明符作用域在声明符末尾开始，初始化式里的同名标识符就是它自己）。
+    ///    必须在这里截住：`static_local_map.resolve()` 是「同名取最后一个」，
+    ///    而同名 static 在语句表达式宏展开后可以有多份（`register_nmi_handler`
+    ///    在 `kgdb_arch_init` 里两份 `nmiaction` 各自 `LIST_HEAD_INIT(self.list)`）。
+    /// 2. 否则按属主函数查表（同名唯一时的常规路径）。
+    /// 3. 都不是就返回裸名（全局对象/函数符号）。
+    fn resolve_static_init_sym(&self, name: &str) -> String {
+        if let Some((src, mangled)) = &self.static_local_init_self {
+            if src == name {
+                return mangled.clone();
+            }
+        }
+        match &self.static_local_label_owner {
+            Some(owner) => self
+                .static_local_map
+                .resolve(owner, name)
+                .map(str::to_string)
+                .unwrap_or_else(|| name.to_string()),
+            None => name.to_string(),
+        }
+    }
+
     pub(crate) fn eval_const_expr(
         &mut self,
         e: &Expr,
@@ -1854,14 +1880,7 @@ impl Codegen {
                     // 源名解析到 mangled 名 `.Lsl<N>.<func>.<name>`, 否则裸名在链接期
                     // undefined reference (如 `static struct B f3 = { b, ... };` 引用
                     // `static char b[..]`)。
-                    let sym = if let Some(owner) = &self.static_local_label_owner {
-                        self.static_local_map
-                            .resolve(owner, &name)
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| name.clone())
-                    } else {
-                        name.clone()
-                    };
+                    let sym = self.resolve_static_init_sym(&name);
                     if let Some((off, sec)) = rel {
                         let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
                         self.push_data_symbol_rel(
@@ -1895,14 +1914,7 @@ impl Codegen {
                     // 必须把源名解析到 mangled 名 `.Lsl<N>.<func>.<name>`，否则引用裸名
                     // 会在链接期 undefined reference。仅当处于 static local 初始化上下文
                     // (static_local_label_owner 有值且确为该函数的静态局部) 才替换。
-                    let sym = if let Some(owner) = &self.static_local_label_owner {
-                        self.static_local_map
-                            .resolve(owner, &name.name)
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| name.name.clone())
-                    } else {
-                        name.name.clone()
-                    };
+                    let sym = self.resolve_static_init_sym(&name.name);
                     if let Some((off, sec)) = rel {
                         let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
                         self.push_data_symbol_rel(Some((off, sec)), sym, rel_type, 0);
@@ -1922,14 +1934,7 @@ impl Codegen {
                         if let (Expr::Ident { name, .. }, Ok(i)) =
                             (arr.as_ref(), const_eval::eval(idx))
                         {
-                            let sym = if let Some(owner) = &self.static_local_label_owner {
-                                self.static_local_map
-                                    .resolve(owner, &name.name)
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| name.name.clone())
-                            } else {
-                                name.name.clone()
-                            };
+                            let sym = self.resolve_static_init_sym(&name.name);
                             if let Some((off, sec)) = rel {
                                 let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
                                 let addend = (i as i64) * elem_ty.size().max(1) as i64;

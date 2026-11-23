@@ -701,6 +701,22 @@ impl Codegen {
                 //       / 再往下是变量区（基址 hdr = 16 + 8*cs + temp*8）
                 // 槽坐标必须走 `frame_layout.temp_slot` —— 它是 cs_slots 的单一消费者；
                 // 自己拼 48 常量会在 cs<4 时与变量区重叠。
+                // fail-closed：槽带按 `spill_slot_depth_*` 的精确模型定尺后，
+                // 真的越界就当场报错，而不是静默写到变量区。
+                if self.frame_layout.frame_size > 0
+                    && self.expr_depth as i64 >= self.frame_layout.temp_slots
+                {
+                    self.report_internal_bug(
+                        "E1136",
+                        format!(
+                            "temp 槽越界：depth={} temp_slots={}（函数 {}）",
+                            self.expr_depth,
+                            self.frame_layout.temp_slots,
+                            self.current_func_name
+                        ),
+                        "spill_slot_depth_* 的推进表漏了一种抬高 expr_depth 的形态",
+                    );
+                }
                 let slot_off = self.frame_layout.temp_slot(self.expr_depth as i64);
                 // 尝试使用被调用者保存寄存器代替帧槽 (减少内存访问).
                 // callee-saved 跨 call 保活 (ABI 保证 + 本编译器序言保存
@@ -3528,6 +3544,15 @@ impl Codegen {
                 self.mov_imm(dst, base_off as i128);
                 for (idx_no, elem_ty) in plan {
                     let idx_expr = &indices[idx_no];
+                    // 下标表达式里可能有**调用**（`offsetof(struct skb_shared_info,
+                    // frags[skb_shinfo(skb)->nr_frags])` 就是），返回值落在 `%rax`，
+                    // 而 `dst` 常常正是 `%rax` —— `mov_imm(dst, base_off)` 刚写进去的
+                    // 基址会被调用返回值覆盖，`add rcx,dst` 于是把 stride 加到 shinfo
+                    // 指针上，offsetof 的值成了一个野地址（实测 `pskb_expand_head`
+                    // 的 memcpy 长度取到它，`rep movsb` 当场写穿）。
+                    // 累加值放在栈上跨过下标求值；push/pop 走 `emit_insn`，
+                    // `stack_shift` 记 +8，内层调用照常补偿栈对齐。
+                    self.push(dst);
                     // 计算下标值到 rcx
                     self.gen_expr(idx_expr, 1); // rcx = idx
                     // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
@@ -3585,6 +3610,7 @@ impl Codegen {
                     }
                     // dst += rcx
                     // P11: add rcx, dst via typed AluRm (AluRm r/m=dst, reg=rcx).
+                    self.pop(dst);
                     self.emit_insn(&Insn::alu_rm_reg_reg(AluOp::Add, Width::B64, dst, 1));
                 }
             },

@@ -2710,6 +2710,21 @@ pub fn unwrap_string_cast(e: &Expr) -> &Expr {
                 e
             }
         },
+        // `&"abc"` 与退化后的 `"abc"` 指向同一个字符对象 (C11 6.3.2.1p3 +
+        // 6.5.3.2p3: `&*E` 等价 `E`)，静态指针槽里应写同一个 rodata 地址。
+        // 内核 `STATIC_LOCKDEP_MAP_INIT(name, &name)` 的 `.key = &"file:line"`
+        // 完全依赖这一步：旧实现只认 Cast→String，`&String` 落到
+        // `Expr::AddrOf` 的 `_ => NotConstant`，key 槽被 0 填充，随后
+        // `lockdep_copy_map()` 把这份 map 拷到栈上，`assign_lock_key()` 认定
+        // 它是「non-static key」并关闭 lockdep。
+        Expr::AddrOf { e: inner, .. } => {
+            let stripped = unwrap_string_cast(inner);
+            if matches!(stripped, Expr::String { .. }) {
+                stripped
+            } else {
+                e
+            }
+        },
         _ => e,
     }
 }
@@ -2813,6 +2828,17 @@ fn object_size_pair(expr: &Expr, addressed: bool) -> (Option<i128>, Option<i128>
             ty: elem_ty,
             ..
         } => {
+            // 【指针元素的值不是对象】`T *a[N]` 里的 `a[i]` 求值得到一个**指针值**，
+            // 它指向多大对象编译器无从得知；gcc 13 对
+            // `__builtin_object_size(a[0], 0)` 答 `(size_t)-1`。
+            // 旧实现直接按数组扣减，答成 `sizeof(a)`（8 个指针 = 64），于是内核
+            // FORTIFY 把 `memcpy(xbuf[0], m, 128)`（crypto testmgr 的
+            // test_akcipher_one）判成「128 byte write of buffer size 64」并
+            // `__fortify_panic` —— 启动期 cryptomgr 自检直接 panic。
+            // 只有 `&a[i]`（addressed）时，那个指针对象本身才在数组里，按通用规则扣减。
+            if matches!(elem_ty, Type::Ptr(_)) && !addressed {
+                return (None, None);
+            }
             let (whole, sub) = object_size_pair(arr, false);
             match eval(idx) {
                 Ok(i) if i >= 0 => {
@@ -2867,6 +2893,13 @@ fn object_size_pair(expr: &Expr, addressed: bool) -> (Option<i128>, Option<i128>
             let sub = match &f.ty {
                 // 柔性数组 / VLA 成员：元素个数无法确定。
                 Type::Array(_, ArraySize::Var(_)) => None,
+                // 【柔性数组（`[]`）/ 零长数组（`[0]`）成员】自身没有固定大小：
+                // 能确定的只是**父对象剩余量**。父对象已知时 gcc 答剩余（`struct
+                // flex g; g.buf` → 0）；父对象未知（`p->buf`）时答 `(size_t)-1`。
+                // 旧实现走 `ty.size()` 答 0，于是内核 FORTIFY 的 field-spanning
+                // 判据 `p_size_field < size` 在每次 `memcpy(fp->insns, …)`
+                // （net/core/filter.c:1383）都成立，启动期到处 WARN。
+                Type::Array(_, ArraySize::Const(0)) => shift_size(parent_whole, off),
                 _ => Some(f.ty.size() as i128),
             };
             (whole, sub)
@@ -3022,6 +3055,119 @@ mod tests {
         assert_eq!(object_size_value(&ext, 1), u64::MAX as i128);
         assert_eq!(object_size_value(&ext, 2), 0);
         assert_eq!(object_size_value(&ext, 3), 0);
+    }
+
+    #[test]
+    fn object_size_pointer_array_element_is_unknown() {
+        // `char *xbuf[8];` 的 `xbuf[0]` 求值得到指针值，所指对象大小未知：
+        // gcc 13 对 mode 0/1 答 `(size_t)-1`，mode 2/3 答 0。旧实现按数组扣减
+        // 答成 64，内核 FORTIFY 因此把 `memcpy(xbuf[0], m, 128)` 判成越界。
+        let xbuf = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "xbuf".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Array(
+                Box::new(Type::Ptr(Box::new(Type::Char.into())).into()),
+                ArraySize::Const(8),
+            ),
+        };
+        let elem = Expr::Index {
+            arr: Box::new(xbuf.clone()),
+            idx: Box::new(int(0)),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(Type::Char.into())),
+        };
+        for mode in 0..4 {
+            assert_eq!(object_size(&elem, mode), None, "mode {mode}");
+        }
+        assert_eq!(object_size_value(&elem, 0), u64::MAX as i128);
+        assert_eq!(object_size_value(&elem, 2), 0);
+        // 数组本身仍是 8 * 8 = 64；`&xbuf[0]` 的那个指针对象就在数组里，也答 64。
+        assert_eq!(object_size(&xbuf, 0), Some(64));
+        let addr = Expr::AddrOf {
+            e: Box::new(elem),
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(Type::Ptr(Box::new(Type::Char.into())).into())),
+        };
+        assert_eq!(object_size(&addr, 0), Some(64));
+    }
+
+    #[test]
+    fn object_size_flexible_array_member_is_unknown() {
+        // struct flex { int n; char buf[]; };
+        let fields = Arc::new(vec![
+            crate::ast::Field {
+                name: "n".into(),
+                ty: Type::Int,
+                offset: 0,
+                bit_width: None,
+                bit_offset: 0,
+                quals: Default::default(),
+                ptr_quals: Vec::new(),
+                field_align: None,
+                field_packed: false,
+            },
+            crate::ast::Field {
+                name: "buf".into(),
+                ty: Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0)),
+                offset: 4,
+                bit_width: None,
+                bit_offset: 0,
+                quals: Default::default(),
+                ptr_quals: Vec::new(),
+                field_align: None,
+                field_packed: false,
+            },
+        ]);
+        let flex_ty = Type::Struct("flex".into(), fields, 4, false);
+        let field_ty = Type::Array(Box::new(Type::Char.into()), ArraySize::Const(0));
+        // `p->buf`（p 是形参指针）：父对象未知 ⇒ mode 0/1 未知，mode 2/3 为 0。
+        let p = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "p".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: Type::Ptr(Box::new(flex_ty.clone().into())),
+        };
+        let via_ptr = Expr::Member {
+            expr: Box::new(p),
+            field: crate::ast::Ident {
+                name: "buf".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: field_ty.clone(),
+            is_arrow: true,
+        };
+        for mode in 0..4 {
+            assert_eq!(object_size(&via_ptr, mode), None, "mode {mode}");
+        }
+        assert_eq!(object_size_value(&via_ptr, 0), u64::MAX as i128);
+        assert_eq!(object_size_value(&via_ptr, 2), 0);
+        // `g.buf`（已知对象）：父对象剩余量为 0，gcc 对 mode 0/1 都答 0。
+        let g = Expr::Ident {
+            name: crate::ast::Ident {
+                name: "g".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: flex_ty,
+        };
+        let via_obj = Expr::Member {
+            expr: Box::new(g),
+            field: crate::ast::Ident {
+                name: "buf".into(),
+                span: Span::point("t.c", 1, 1),
+            },
+            span: Span::point("t.c", 1, 1),
+            ty: field_ty,
+            is_arrow: false,
+        };
+        assert_eq!(object_size(&via_obj, 0), Some(0));
+        assert_eq!(object_size(&via_obj, 1), Some(0));
     }
 
     #[test]

@@ -1419,7 +1419,15 @@ impl Codegen {
                 // 16 字节栈对齐 ABI (pr44575: case 体中 call printf
                 // 时 libc 内 movaps 对齐崩溃)。
                 let sw_slot = self.alloc_sret_slot(16); // int128 需低/高 16 字节
-                let sw_lo_slot = self.alloc_sret_slot(8); // 范围比较 low 暂存
+                // 范围比较 low 暂存只给 `case lo ... hi` 用。以前无条件分配，
+                // 而 `alloc_sret_slot(8)` 按 16B 步进 ⇒ 每个 switch 白付 16B。
+                // 内核里绝大多数 switch 没有范围 case（`text_poke` 的 opcode
+                // 分派就是），16KB 栈上这是实打实的一格。
+                let sw_lo_slot = if cases.iter().any(|c| c.range_end.is_some()) {
+                    self.alloc_sret_slot(8)
+                } else {
+                    0
+                };
                 if switch_is_int128 {
                     // __int128: gen_expr 已正确加载 rax(low) + rdx(high)
                     self.store_stack(0, sw_slot); // low

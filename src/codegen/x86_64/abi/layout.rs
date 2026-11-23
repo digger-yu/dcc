@@ -48,11 +48,30 @@ pub const CX_FRAME_BAND: i64 = 48;
 ///
 /// 万一出现「没扫到却真用了带」的路径，[`LayoutMap::cx_rvalue_off`] 会在发射期
 /// 直接报错（与 [`LayoutMap::vec_temp`] 同一条 fail-closed 纪律）。
-pub fn cx_band_reserve(need: bool) -> i64 {
-    if need {
-        CX_FRAME_BAND
-    } else {
+/// 带宽同样跟着**本函数最宽的复数类型**走（与 [`vec_band_reserve`] 同一纪律）：
+///
+/// * 16B 复数（`_Complex double` / `_Complex _Float128` 之外的一切）以及 ≤16B 聚合
+///   rvalue 只需 `rvalue_off + 16`，即 `8 (前导) + 16 = 24B`；
+/// * `_Complex long double` / `_Complex _Float128` 是两个 16B 分量，
+///   写 `off+8 .. off+40`，仍取 [`CX_FRAME_BAND`]（48B，含 8B guard）。
+///
+/// 以前无论最宽复数多宽都开 48B，内核里绝大多数函数只出现 ≤16B 的聚合 rvalue
+/// （`irqentry_enter()` 的 8B 状态、`text_poke` 的 16B 记录），帧底于是白留 24B。
+/// 16KB 内核栈上 40 多层的调试路径每条帧省 24B 就是一层调用。
+pub fn cx_band_reserve(need: bool, max_cx_bytes: usize) -> i64 {
+    if !need {
         0
+    } else if max_cx_bytes > 16 {
+        CX_FRAME_BAND
+    } else if max_cx_bytes == 0 || max_cx_bytes > 8 {
+        // 前导 8B（`rvalue_off = -frame_size + 8`）+ 最宽 16B 数据；紧随其后的
+        // 变参保存区/静态链槽从 `-frame_size + cx_band` 开始，正好不重叠。
+        // `max == 0` 表示「有站点但没登记宽度」——按最宽的 16B 对象保守给。
+        24
+    } else {
+        // 只出现 ≤8B 的聚合 rvalue（内核里多数是返回状态码的小结构，如
+        // `irqentry_state_t`）：前导 8B + 8B 数据 = 16B，比 16B 对象少 8B。
+        16
     }
 }
 /// 向量临时槽区：512 字节（32 个 16B 槽）。嵌套向量 binop 每层要更深的操作数槽，
@@ -135,8 +154,13 @@ pub const BF_RMW_PER_DEPTH: i64 = 3;
 /// 溅出槽（`temp_slots` 个）→ 变量区（第一槽偏移 `-hdr`）。旧口径恒给 4 个
 /// callee-saved 槽（`FIXED_HDR = 48`），内核 trace 上 119 帧平均只真用 1.11 个，
 /// 白付接近 3KB（报告 §5.42）。
+///
+/// **按需**（§8.11）：这一格只有两个主人 —— 栈金丝雀与跳表基址 `%rbp` 的存槽。
+/// 两者都不存在的函数（内核 16KB 栈上占多数）不该为它付 8B；`FramePlan::top_cell`
+/// 为假时 `hdr_of` 不含本项，callee-saved 槽整体上移一格。
 pub const FRAME_TOP_BYTES: i64 = 8;
-/// 每个 callee-saved 保存槽的字节数。第 j 个**已规划**的槽在 `-(16 + 8j)`。
+/// 每个 callee-saved 保存槽的字节数。第 j 个**已规划**的槽在
+/// `-(FRAME_TOP_BYTES(若 top_cell) + 8 + 8j)`（见 [`LayoutMap::cs_save_slot_off`]）。
 pub const CS_SAVE_SLOT_BYTES: i64 = 8;
 /// callee-saved 池的槽数上限（rbx/r12/r14/r15，与 `abi::regbank::POOL` 同序）。
 pub const CS_POOL_SLOTS: i64 = 4;
@@ -205,6 +229,11 @@ pub struct FramePlan {
     /// 发射期的发号器只在这个集合里取号（`RegBank::set_plan_mask`），所以「规划了
     /// 几个槽」= 「序言会保存几个号」，两者不允许漂移（`patch_callee_saves` 断言）。
     pub cs_slots: i64,
+    /// 帧顶那一格（`%r13-8`）要不要预留（§8.11）：`func_canary || disptab_base`。
+    ///
+    /// 金丝雀与跳表基址都不存在的函数不付这 8B —— 内核 16KB 任务栈上每个
+    /// 这样的帧都多出 8B 余量，而启动路径的溢出缺口实测只有 24–56B。
+    pub top_cell: bool,
 }
 
 /// 解算的输出：一帧里所有带的边界与大小，一次算完，此后无人再「现场推算」。
@@ -215,7 +244,9 @@ pub struct LayoutMap {
     pub temp_slots: i64,
     /// 帧头里 callee-saved 保存槽的个数（见 [`FramePlan::cs_slots`]）
     pub cs_slots: i64,
-    /// 帧头：`16 (canary 格 + 变量区第一槽) + 8*cs_slots + 8*temp_slots`
+    /// 帧顶那一格（`%r13-8`）是否预留（见 [`FramePlan::top_cell`]）
+    pub top_cell: bool,
+    /// 帧头：`(8 (canary 格，按需) + 8 (变量区第一槽)) + 8*cs_slots + 8*temp_slots`
     /// （见 [`LayoutMap::hdr_of`]）
     pub hdr: i64,
     pub var_bytes: i64,
@@ -285,6 +316,8 @@ impl LayoutMap {
         Self {
             temp_slots: 0,
             cs_slots: CS_POOL_SLOTS,
+            // 占位口径保持旧形状（恒有帧顶格），与 `FIXED_HDR = 48` 的读数一致。
+            top_cell: true,
             hdr: FIXED_HDR,
             var_bytes: 0,
             sret_need: 0,
@@ -312,17 +345,32 @@ impl LayoutMap {
         }
     }
 
-    /// 帧头的唯一算式：`16 (canary 格 + 变量区第一槽) + 8*cs_slots + 8*temp_slots`。
+    /// 帧头的唯一算式：`(FRAME_TOP_BYTES 若 top_cell) + 8 (变量区第一槽)
+    /// + 8*cs_slots + 8*temp_slots`。
     /// `emit/func_setup.rs` 的静态助手与 `Codegen::frame_hdr()` 都必须走这里，
     /// 否则「变量区从哪儿开始」就又有了第二个真源。
     ///
-    /// 布局（自 `%r13` 向下）：canary @ -8 → callee-saved 槽 j @ -(16+8j) →
-    /// temp 槽 d @ -(16+8*cs+8d) → 变量区第一槽 @ -hdr（`-hdr` 就是它的偏移）。
-    /// **`+16` 里那个 8 不是洞**：变量槽的偏移就是 `-hdr`，它占 `[-hdr, -hdr+8)`，
-    /// 也就是帧头区实际字节数 = `hdr - 8`；旧口径的 `48+8t` 与本式在 cs=4 时
-    /// 逐字节相等（48 = 16+32），cs 少一个就整整省 8B。
-    pub const fn hdr_of(temp_slots: i64, cs_slots: i64) -> i64 {
-        16 + cs_slots * CS_SAVE_SLOT_BYTES + temp_slots * 8
+    /// 布局（自 `%r13` 向下）：canary @ -8（仅 `top_cell`）→ callee-saved 槽 j @
+    /// `-(top + 8 + 8j)` → temp 槽 d @ `-(top + 8 + 8*cs + 8d)` → 变量区第一槽 @
+    /// `-hdr`（`-hdr` 就是它的偏移）。旧口径的 `16+8cs+8t` 在 `top_cell` 为真时与之
+    /// 逐字节相等；`top_cell` 为假时整帧少 8B（报告 §8.11）。
+    pub const fn hdr_of(temp_slots: i64, cs_slots: i64, top_cell: bool) -> i64 {
+        let top = if top_cell { FRAME_TOP_BYTES } else { 0 };
+        top + CS_SAVE_SLOT_BYTES + cs_slots * CS_SAVE_SLOT_BYTES + temp_slots * 8
+    }
+
+    /// 第 `j` 个已规划 callee-saved 保存槽的偏移：`-(top + 8 + 8j)`。
+    ///
+    /// 序言保存与尾声恢复共用本函数 —— 两处各写一遍 `-(16 + 8*j)` 在 `top_cell`
+    /// 为假时就会把值存进取值不同的一格（那是静默毁调用者）。
+    pub const fn cs_save_slot_off(j: i64, top_cell: bool) -> i64 {
+        let top = if top_cell { FRAME_TOP_BYTES } else { 0 };
+        -(top + CS_SAVE_SLOT_BYTES + j * CS_SAVE_SLOT_BYTES)
+    }
+
+    /// 本帧的第 `j` 个 callee-saved 保存槽偏移（`self.top_cell` 是解算事实）。
+    pub const fn cs_save_slot(&self, j: i64) -> i64 {
+        Self::cs_save_slot_off(j, self.top_cell)
     }
 
     /// 一次解算。求和顺序与搬迁前 `emit/functions.rs` 的 `raw` 完全一致
@@ -330,8 +378,21 @@ impl LayoutMap {
     /// 与旧代码逐字同口径（旧式全程 `saturating_add`，本函数不得改成会 overflow-check
     /// 的裸 `+`：那是 dev profile 下的不等价）。
     pub fn resolve(p: &FramePlan) -> Self {
-        let hdr = Self::hdr_of(p.temp_slots, p.cs_slots);
+        let hdr = Self::hdr_of(p.temp_slots, p.cs_slots, p.top_cell);
         let spill_band_bytes = p.spill_slots.saturating_mul(SPILL_SLOT_BYTES);
+        // 帧底那摞带的总高（不含 sret/spill：那两个是分配区，不是定长带）。
+        let bottom_bands = p
+            .cx_band
+            .saturating_add(p.va_slots)
+            .saturating_add(p.static_chain_slot)
+            .saturating_add(p.vec_reserve)
+            .saturating_add(p.bf_rmw_reserve)
+            .saturating_add(p.tramp_reserve);
+        // §8.11：`BOTTOM_PAD` 是「带底不得探到帧底以下」的那 8B 显式间隙，
+        // 但它的消费者只有帧底那摞带（`rvalue_off` / 变参区 / 静态链 / vec / bf /
+        // trampoline）。一条带都没有的帧（内核 16KB 栈上的多数）这 8B 没有主人，
+        // 不该进 `frame_size` —— 16 字节对齐会把它放大到整 8 或 16B 的余量。
+        let bottom_pad = if bottom_bands > 0 { BOTTOM_PAD } else { 0 };
         // 晚分配带的尺寸就是规划期那份预算（`Codegen::late_slot_budget`），
         // 一口 8 字节一个对象槽，与 `var_alloc_slots` 同口径。
         let late_band_bytes = p.late_slots.saturating_mul(8);
@@ -344,7 +405,7 @@ impl LayoutMap {
             .saturating_add(p.static_chain_slot)
             .saturating_add(p.cx_band)
             .saturating_add(p.va_slots)
-            .saturating_add(BOTTOM_PAD)
+            .saturating_add(bottom_pad)
             .saturating_add(p.vec_reserve)
             .saturating_add(p.bf_rmw_reserve)
             .saturating_add(p.tramp_reserve)
@@ -372,6 +433,7 @@ impl LayoutMap {
         Self {
             temp_slots: p.temp_slots,
             cs_slots: p.cs_slots,
+            top_cell: p.top_cell,
             hdr,
             var_bytes: p.var_bytes,
             sret_need: p.sret_need,
@@ -417,7 +479,7 @@ impl LayoutMap {
                 .saturating_sub(p.vec_reserve)
                 .saturating_sub(p.va_slots)
                 .saturating_sub(p.static_chain_slot)
-                .saturating_sub(BOTTOM_PAD)
+                .saturating_sub(bottom_pad)
                 .saturating_sub(p.cx_band)
                 .saturating_sub(spill_band_bytes)
                 .saturating_sub(late_band_bytes),
@@ -532,7 +594,16 @@ impl LayoutMap {
     /// 带不够深同理：最深处那一槽的最低字节必须在带内，否则就是链深度算少了，
     /// 宁可报错也不要静默往带外写（实测 F3 那类 9 层链在旧的恒 64B 带下就是这么跑的）。
     pub fn bf_rmw_slot(&self, depth: i64, slot_idx: i64) -> i32 {
-        let off = self.bf_rmw_band_top - depth * BF_RMW_SLOT_BYTES - slot_idx * 8;
+        // 带顶那 8B 是**保留间隙**：槽按 `off..off+8` 写（与变量区同口径），
+        // 若 depth=0 的槽从 `bf_rmw_band_top` 起算，它就会越过带顶、压进紧邻
+        // 上方的 sret/物化带。实测（内核 `bpf_convert_filter` 的
+        // `*p = (struct bpf_insn){ … }`，结构含位域）：聚合赋值的目标地址放在
+        // sret 槽 `bf_rmw_band_top`（两者首字节相同），随后复合字面量的位域
+        // 初始化用 depth=0 的 RMW 槽写同一地址 ⇒ 目标指针被覆盖，整个赋值
+        // 拷回了源对象自身，`t[0]` 永远是 0；BPF 过滤器因此全是零指令。
+        // 整体下移一格后，depth 0..D-1 的所有槽都落在 `[top-reserve, top)` 内，
+        // `bf_rmw_band_reserve(D) = D*32` 的高度仍然够（每层 3 槽 + 顶层间隙 8B）。
+        let off = self.bf_rmw_band_top - 8 - depth * BF_RMW_SLOT_BYTES - slot_idx * 8;
         assert!(
             self.bf_rmw_reserve > 0 || self.frame_size == 0,
             "位域 RMW 槽被使用，但本函数没有位域 RMW 带（bf_rmw_reserve=0, frame_size={}, \
@@ -565,13 +636,15 @@ impl LayoutMap {
     /// （objdump 表现为 `(bad)`，执行到那里 SIGILL）。独立复核拓到了这一条，
     /// 而三档产物哈希抓不到它（语料里没有 `expr_depth >= 10` 的帧槽回退）。
     /// 下面那条宽度契约用例就是守这条线的。
-    pub const fn temp_slot_off(depth: i64, cs_slots: i64) -> i32 {
-        -(16 + cs_slots * CS_SAVE_SLOT_BYTES + depth * 8) as i32
+    pub const fn temp_slot_off(depth: i64, cs_slots: i64, top_cell: bool) -> i32 {
+        let top = if top_cell { FRAME_TOP_BYTES } else { 0 };
+        -(top + CS_SAVE_SLOT_BYTES + cs_slots * CS_SAVE_SLOT_BYTES + depth * 8) as i32
     }
 
-    /// 本帧的 temp 槽偏移（`self.cs_slots` 是解算定下的布局事实，发射期只读它）。
+    /// 本帧的 temp 槽偏移（`self.cs_slots`/`self.top_cell` 是解算定下的布局事实，
+    /// 发射期只读它们）。
     pub const fn temp_slot(&self, depth: i64) -> i32 {
-        Self::temp_slot_off(depth, self.cs_slots)
+        Self::temp_slot_off(depth, self.cs_slots, self.top_cell)
     }
 
     /// 帧底基址（`-frame_size`）。KASAN 毒化整个帧、VLA 动态栈基恢复都以它为轴。
@@ -615,6 +688,7 @@ mod tests {
         let p = FramePlan {
             temp_slots: 3,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 80,
             // 晚分配带传 0：本用例测的就是「带不存在时全部坐标逐字节等于搬迁前」
             late_slots: 0,
@@ -709,6 +783,7 @@ mod tests {
         let p = FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 16,
             late_slots: 0,
             sret_need: 0,
@@ -783,6 +858,7 @@ mod tests {
         let base = FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 16,
             late_slots: 0,
             sret_need: 0,
@@ -813,6 +889,7 @@ mod tests {
         let mut p = FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
@@ -849,6 +926,7 @@ mod tests {
         let base = FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
@@ -891,6 +969,7 @@ mod tests {
         let base = FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
@@ -934,6 +1013,7 @@ mod tests {
         let p = FramePlan {
             temp_slots: 2, // hdr = 16 + 32 + 16 = 64（§5.42）
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 32,
             late_slots: 0,
             sret_need: 16,
@@ -989,16 +1069,18 @@ mod tests {
     fn temp_slot_off_keeps_the_disp32_emit_width() {
         // 边界：|off| < 128 走 disp8，否则走 disp32（消费点的分岔）。
         // cs_slots=4 时与旧产物逐字节相同（旧式裸 48 = 16+32 同值），消洞只动变量区顶。
-        assert_eq!(LayoutMap::temp_slot_off(9, 4), -120); // 仍在 disp8 范围内
-        assert_eq!(LayoutMap::temp_slot_off(10, 4), -128); // 刚越界，走 disp32
-        assert_eq!(LayoutMap::temp_slot_off(14, 4), -160);
+        assert_eq!(LayoutMap::temp_slot_off(9, 4, true), -120); // 仍在 disp8 范围内
+        assert_eq!(LayoutMap::temp_slot_off(10, 4, true), -128); // 刚越界，走 disp32
+        assert_eq!(LayoutMap::temp_slot_off(14, 4, true), -160);
         // §5.42：cs 少一个，temp 槽整条带上移 8B（变量区随之上移，不重叠）
-        assert_eq!(LayoutMap::temp_slot_off(0, 0), -16);
-        assert_eq!(LayoutMap::temp_slot_off(0, 1), -24);
-        assert_eq!(LayoutMap::temp_slot_off(0, 4), -48);
+        assert_eq!(LayoutMap::temp_slot_off(0, 0, true), -16);
+        assert_eq!(LayoutMap::temp_slot_off(0, 1, true), -24);
+        assert_eq!(LayoutMap::temp_slot_off(0, 4, true), -48);
+        assert_eq!(LayoutMap::temp_slot_off(0, 0, false), -8, "无帧顶格时整带上移 8B");
+        assert_eq!(LayoutMap::temp_slot_off(0, 1, false), -16);
         // 发射宽度必须是 4 字节（i32），否则 disp32 位置会多吃 4 字节
         assert_eq!(
-            LayoutMap::temp_slot_off(10, 4).to_le_bytes().len(),
+            LayoutMap::temp_slot_off(10, 4, true).to_le_bytes().len(),
             4,
             "消费点用 `&slot_off.to_le_bytes()` 直发 disp32，宽度只能是 4 字节"
         );
@@ -1008,12 +1090,19 @@ mod tests {
     #[test]
     fn hdr_is_a_single_formula() {
         // §5.42：canary 格 + 变量区第一槽 + 计划内的 cs 槽 + temp 槽。
-        assert_eq!(LayoutMap::hdr_of(0, 0), 16, "无 cs 无 temp：canary 格 + 变量区第一槽");
-        assert_eq!(LayoutMap::hdr_of(0, 4), 48, "cs=4 时与旧口径 48 同值");
-        assert_eq!(LayoutMap::hdr_of(2, 4), 64);
+        assert_eq!(LayoutMap::hdr_of(0, 0, true), 16, "无 cs 无 temp：canary 格 + 变量区第一槽");
+        assert_eq!(LayoutMap::hdr_of(0, 4, true), 48, "cs=4 时与旧口径 48 同值");
+        assert_eq!(LayoutMap::hdr_of(2, 4, true), 64);
+        assert_eq!(
+            LayoutMap::hdr_of(0, 0, false),
+            8,
+            "没有金丝雀/跳表基址的函数不付帧顶那一格"
+        );
+        assert_eq!(LayoutMap::hdr_of(2, 4, false), 56);
         let p = FramePlan {
             temp_slots: 7,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 0,
             late_slots: 0,
             sret_need: 0,
@@ -1026,7 +1115,37 @@ mod tests {
             stack_reserve: 48,
             spill_slots: 0,
         };
-        assert_eq!(LayoutMap::resolve(&p).hdr, LayoutMap::hdr_of(7, 4));
+        assert_eq!(LayoutMap::resolve(&p).hdr, LayoutMap::hdr_of(7, 4, true));
+    }
+
+    /// §8.11：没有金丝雀/跳表基址、也没有帧底那摞带的帧，两笔固定开销都不付。
+    ///
+    /// 内核 16KB 任务栈上这类帧占多数，实测溢出缺口只有 24–56B，所以每帧
+    /// 16B 的余量就是「能不能启动」的一部分。
+    #[test]
+    fn lean_frame_drops_top_cell_and_bottom_pad() {
+        let mk = |top_cell: bool| FramePlan {
+            temp_slots: 1,
+            cs_slots: 1,
+            top_cell,
+            var_bytes: 8,
+            late_slots: 0,
+            sret_need: 0,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            cx_band: 0,
+            vec_reserve: 0,
+            tramp_reserve: 0,
+            stack_reserve: 0,
+            spill_slots: 0,
+        };
+        let with = LayoutMap::resolve(&mk(true));
+        let without = LayoutMap::resolve(&mk(false));
+        assert_eq!(with.hdr - without.hdr, FRAME_TOP_BYTES, "帧顶格只在 top_cell 时预留");
+        assert_eq!(without.hdr, 24, "8(变量区第一槽) + 8(cs) + 8(temp)");
+        assert_eq!(without.frame_size, 32, "lean 帧不再有帧底间隙");
+        assert_eq!(with.frame_size, without.frame_size + 16, "两笔固定开销合起来省 16B");
     }
 
     /// 发射期对象不再挤在变量区里了，它自己的那条带就是它的额度：带的顶贴着
@@ -1045,6 +1164,7 @@ mod tests {
             LayoutMap::resolve(&FramePlan {
                 temp_slots: 2,
                 cs_slots: 4,
+                top_cell: true,
                 var_bytes: 64,
                 late_slots,
                 sret_need: 32,
@@ -1060,7 +1180,7 @@ mod tests {
         };
         let no_band = mk(0);
         let band = mk(2);
-        let hdr = LayoutMap::hdr_of(2, 4);
+        let hdr = LayoutMap::hdr_of(2, 4, true);
         // 1. 坐标关系：顶 = -(hdr + var_bytes)，底 = 顶 - 带字节 = sret 区的顶
         assert_eq!(no_band.late_band_bytes, 0, "没给预算就没有带");
         assert_eq!(band.late_band_top, -(hdr + 64));

@@ -3595,6 +3595,64 @@ int main(void) {
     let _ = fs::remove_file(exe);
 }
 
+/// 同名 static 的**自引用初始化式**: 语句表达式宏展开两次, 每份的
+/// `.list = LIST_HEAD_INIT(x.list)` 必须指向**自己**。
+///
+/// 红法(旧编译器 rc=2): static local 的初始化式在预注册期发射, 那时没有
+/// 声明点绑定, 名字解析退到 `static_local_map.resolve()` 的「同名取最后一份」
+/// ⇒ 第一份的 `list.next/prev` 指向第二份 ⇒ `list_empty()` 恒假。
+/// 实测形态: 内核 `arch/x86/kernel/kgdb.c` 的 `kgdb_arch_init()` 里
+/// `register_nmi_handler()` 展开两次 (NMI_LOCAL / NMI_UNKNOWN, 同名
+/// `kgdb_nmi_handler_na`), 启动期 `__register_nmi_handler` 的
+/// `WARN_ON_ONCE(!action->handler || !list_empty(&action->list))` 直接响。
+#[test]
+fn static_local_self_referential_init_in_statement_expr() {
+    let source = r#"
+struct lh { struct lh *next, *prev; };
+struct act { struct lh list; const char *name; };
+static int fail;
+static struct act *saved;
+int streq(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+void check(struct act *a, int t, const char *want) {
+    if (a->list.next != &a->list) fail |= 1;
+    if (a->list.prev != &a->list) fail |= 2;
+    if (!streq(a->name, want)) fail |= 4;
+    if (t == 0)
+        saved = a;
+    else if (a == saved)
+        fail |= 8;
+}
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define REGISTER(t, n) ({                                       \
+    static struct act na = {                                    \
+        .list = LIST_HEAD_INIT(na.list),                        \
+        .name = (n),                                            \
+    };                                                          \
+    check(&na, (t), (n));                                       \
+})
+int main(void) {
+    REGISTER(0, "local");
+    REGISTER(1, "unknown");
+    return fail;
+}
+"#;
+    let (output, exe) = run_compile_and_run("static-local-self-ref-init", source);
+    assert!(
+        output.status.success(),
+        "compile stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = run_exe(&exe);
+    assert_eq!(
+        rc, 0,
+        "static_local_self_referential_init should return 0, got {rc}"
+    );
+    let _ = fs::remove_file(exe);
+}
+
 /// 字符数组用字符串字面量初始化: 每一处**声明点**都必须复制字符**内容**。
 ///
 /// 红法(旧编译器 rc=2): 块内声明走 `gen_aggregate_assign`, 那条路把 `Expr::String`

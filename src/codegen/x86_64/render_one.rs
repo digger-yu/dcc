@@ -1310,6 +1310,10 @@ impl<'a> Dec<'a> {
         let (_, mem) = self.modrm_gp(rex, width)?;
         let text = if imm8 {
             format!("mov ${}, {mem}", self.take()? as i32)
+        } else if width == 2 {
+            // `66 C7 /0` 的立即数跟操作数宽度走：16 位操作数只有 imm16。
+            // 按 imm32 读会多吞两个字节，整份反汇编从这条起错位。
+            format!("mov ${}, {mem}", self.take_i16()?)
         } else {
             format!("mov ${}, {mem}", self.take_i32()?)
         };

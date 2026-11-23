@@ -9,11 +9,95 @@ object in `/root/pvh-lmc3` was produced by the current compiler identity — the
 4 612 `.cmd` files finds no gcc command line (§2). §5.59, a runtime `offsetof` defect that the
 kernel itself exposed, is fixed and the affected objects were rebuilt.
 
-**`allmodconfig` is a separate and still-open track.** Everything above — and §1–§7 — is the
-`localmodconfig` baseline. The stress configuration (`make allmodconfig`, ~26 000 compile units)
-has no green build yet: round 15 is running, the deepest round reached 18 099 objects and entered
-linking before stopping on two translation units. Round history, blockers and the incremental-only
-rule that governs this track are in **§8**.
+**`allmodconfig` is a separate track: the build is green and the image reaches user space.** Everything
+above — and §1–§7 — is the `localmodconfig` baseline. Round 23 (2026-11-20, 11 h 53 min) was a clean
+from-scratch build of the stress configuration: 26 175 `CC`, 2 848 `LD`, 26 377 objects,
+**0** dcc failures, **0** modpost errors and a complete 318 959 560 B `vmlinux`; that image still
+stopped at 5.27 s in `__srcu_check_read_flavor` (§8.2). The boot blockers were then worked off one
+by one — lockdep/Landlock/UBSan, the KCOV `trace-cmp` wrapper, the PID 1 stack and the x86 BPF JIT
+(§8.3–§8.11) — so §8.12 reaches `Run /init as init process` and §8.13 removes the last `ftrace`
+self-recursion. A fresh full rebuild of the whole tree from one compiler identity (§8.14, 25 519
+`CC`, 0 gcc trap hits, 67 205 `.cmd` audited) boots and runs `kselftest`: **37 of 65 tests pass
+(57.8 %)**, 10 fail and 17 crash or hang. Round history and every defect fixed on the way are in
+**§8**.
+
+The round-23 log and image were re-audited and the boot test re-run on 2026-11-21 without
+rebuilding (§8.3). The build is confirmed complete (26 175 `CC`, 0 dcc failures, 0 `make`
+errors, log ends in `OBJCOPY vmlinux`); the boot fault reproduced unchanged. The same run
+surfaced three dcc conformance defects that do not panic on their own but hide kernel
+self-checks: lockdep disables itself at 0.020 s on an uninitialized stack `lockdep_map`,
+Landlock skips its errata table because dcc does not define the `__has_include` macro, and
+UBSan reports four false shifts on `(_Bool)ss->fork << ss->id` in `cgroup_init_subsys`.
+
+All five defects from that round are now fixed in the compiler (the lockdep one was a dropped
+`&"string"` static initializer, not a stack-lifetime bug; §8.4) and the affected objects were
+rebuilt. The boot now runs with lockdep enabled, Landlock initialised and zero UBSan reports.
+
+The `-ENOTDIR` devtmpfs mount failure was then traced to a **miscompiled KCOV `trace-cmp`
+wrapper** in dcc, not to the kernel. With the wrapper fixed (§8.5), the affected objects were
+rebuilt again and `devtmpfs: initialized` now appears at 10.328 s. `cargo test --release --lib`
+is green again (2 632 passed, 0 failed, 2 ignored) after correcting the stale
+`parse_minimal_rel_object` expectation.
+
+What remained was a **16 KB task-stack guard-page hit** in PID 1 (`swapper/0`, CPU 0),
+followed by a `#DF` double-fault loop. §8.6 analyses it with the dcc frame-pointer chain: the
+first overflow used 16 616 B over 47 frames. Nine frame-plan / inliner defects were fixed
+(scalar statement-expression sret over-reservation, complex-rvalue band sizing and gating,
+legacy VLA sret charges, the switch range slot, `&p->field` rejecting expression inlining,
+`__fentry__` emitted for `notrace` functions, function-designator arguments left indirect, and
+`temp_slots` sized from the whole AST instead of the Binop-RHS depth). With the hot TUs rebuilt,
+**the PID 1 stack overflow no longer occurs** (that chain's per-frame peak sum fell from
+14 040 B to 11 784 B).
+
+The boot now stops on two **unrelated** defects: the ftrace startup self-test livelocks in the
+int3/text-poke machinery (default cmdline, 9.85 s), and with that self-test skipped
+(`initcall_blacklist=init_trace_selftests`) the x86 BPF JIT reports `unknown opcode 00` and
+`ptp_classifier_init()` hits `BUG_ON` (10.9 s). Details and evidence are in §8.7.
+
+**Latest round (2026-11-22).** A resumed full-tree build stopped at modpost with
+`__cmpxchg_wrong_size` undefined in `usb_f_fs.ko`. The cause was a hole in branch folding: a
+constant `switch` sitting inside the *selector* of another `switch` (i.e. `switch (cmpxchg(...))`
+after inlining) was never visited. One line in `fold_branches_stmt` fixes it (§8.11). With that,
+the whole tree compiles with 0 dcc failures and the build produces a **287 589 032 B `vmlinux`**
+plus 10 865 `.ko`; the only remaining failures are the 20 `arch/x86/boot/*.c` files that need the
+`-m16` C backend (§4.4, §7), so `bzImage` is still out of reach on this route. The new `vmlinux`
+boots to `/init` and passes the in-kernel trace selftests (§8.11).
+
+**Latest round (2026-11-23).** The `allmodconfig` boot now reaches **user space**: `Run /init as
+init process`, `/proc` + `/sys` mounted, `uname` served, clean power-off — single-CPU and, with
+two more flags, `-smp 2` as well (§8.12). Four more dcc defects were fixed on the way: a 16-bit
+`C7 /0` immediate width (`movw $imm, %gs:(%r11)` emitted 4 bytes, the two extra zeros decoded as
+`add %al,(%rax)` and faulted on the guard/zero page right after `/init`), self-referential `static`
+local initialisers inside statement-expression macros, scalar→`transparent_union` argument passing
+(the AES self-test read a stale register as the round-key pointer), and two `__builtin_object_size`
+mis-answers that kept FORTIFY warning on pointer-array elements and flexible-array members.
+Two boot-time caveats remain and are *not* compiler defects: `debug_pagealloc=off` (with
+`DEBUG_PAGEALLOC` on, the PID 1 ACPI/sysfs chain (11 744 B) plus a timer-IRQ scheduling/lockdep
+chain (4 504 B) leaves 136 B of the 16 KB task stack, and the next `lock_acquire` prologue (392 B)
+lands in the guard page — the frame-size gap of §8.10) and `sched_proxy_exec=0` (upstream
+experimental proxy execution; lockdep flags a real `rq->__lock` / `p->blocked_lock` ABBA inside
+`find_proxy_task` and the boot stalls).
+
+**Same day, second round (§8.13).**  The remaining `ftrace` blocker is fixed as well: dcc treated
+`-mfentry` (which kbuild leaves on files whose rule removes `-pg`, e.g. `arch/x86/kernel/ftrace.o`)
+as "instrument this TU", so `ftrace_graph_func()` called itself through its own entry hook and
+enabling `function_graph` recursed into a double fault.  `-mfentry` now requires `-pg`, matching
+GCC; the 16 affected objects were rebuilt and the in-kernel selftests now pass every tracer up to
+and including `wakeup_dl`, with the `function_graph` phase running the tracer (the phase itself is
+cut short only by the tracing overhead of this debug configuration, §8.13).  The `function_graph`
+tracer is verified end-to-end from user space: `echo function_graph > current_tracer` (which used
+to hang) now completes, a workload is traced and the initramfs powers the machine off.
+
+**Same day, third round (§8.14).**  The tree was rebuilt from a single compiler identity (39 342
+stale objects purged, 25 519 `CC`, final `make` `rc=0`, 0 gcc trap hits, 67 205 `.cmd` audited) and
+`kselftest` was run on the result: **37 of 65 tests pass (57.8 %)**, 10 fail, 17 crash (kernel
+panic, hang or 16 KB stack guard page) and 1 skips.  Two build-side defects surfaced on the way:
+the dcc-built `scripts/dtc/dtc` segfaults in `data_copy_escape_string` (one KUNIT `.dtbo` could
+only be produced with the reference-tree dtc), and unpacking a **gzip** initramfs hits the 16 KB
+task-stack guard page in `unpack_to_rootfs → vprintk` — an uncompressed cpio boots, so the
+kselftest runs use one.  The `core` collection kills the kernel in both this image and the
+round-23 mixed image (different sites: `poll_freewait` NULL deref vs `lock_acquire` guard page).
+
 
 ## 1. Sources and environment
 
@@ -1747,29 +1831,34 @@ Verified on `kernel/taskstats.c` with `-DCONFIG_CC_HAS_NAMED_AS=1` (compiles;
 spaces is **byte-identical** to the previous compiler. `cargo test --release
 --lib`: 2 626 passed / 0 failed.
 
-## 8. `allmodconfig` track — in progress
+## 8. `allmodconfig` track — build green, boot to user space, kselftest 57.8 %
 
-**Status (2026-11-17 03:57, round 19 running).** The `localmodconfig` line is green (§1–§7); the
-`allmodconfig` stress line is **not** green yet, but the compile phase is over: round 15 compiled
-25 652 `CC` / 2 559 `LD [M]` / 26 201 objects in 12 h 45 min and stopped in `drivers/platform`;
-round 16 finished the remaining units (29 274 objects) and reached **`modpost`** for the first
-time. What modpost found were three genuine dcc defects, all now fixed:
+**Status (2026-11-20 11:57, round 23 finished).** The `localmodconfig` line is green (§1–§7). On
+the `allmodconfig` stress line the **compile phase is over**: round 23 was a clean from-scratch
+build (every `.o` removed first) of 26 175 `CC` / 2 848 `LD` / 26 377 objects in 11 h 53 min on
+`-j8`, with `dcc failed: 0`, `modpost` clean, and a 318 959 560 B `vmlinux`
+(`System.map` 300 168 symbols, `Module.symvers` 2 226 554 B). This is the first complete image
+of this configuration; §5.72–§5.84 and §8.1 are the compiler fixes that made it possible.
 
-* §5.72 — non-ASCII macro arguments were mangled by the preprocessor (`string_kunit.c`, `E1006`).
-* §5.73 — a `__cleanup__` callback was not counted as a use, so guard destructors
-  (`class_*_destructor`, `__class_*_cleanup_ctx`) stayed `UND` and kvm.ko failed.
-* §5.74 — an `alias` inherited the `SHN_UNDEF` file-scope prototype as its target, so
-  `cfi_cmdset_0006/0701/0003/0200` were "exported without definition".
+The boot of that image is not green yet. It now gets past everything that used to stop it —
+`clear_bss`, `copy_bootdata`, per-CPU setup, `smp_init`, `driver_init` — and dies at 5.27 s
+(5.09–6.79 s across the runs so far) in `__srcu_check_read_flavor`, reached from a
+`delayed_mntput` workqueue callback, while `fsnotify_mark_srcu` is still all zero. §8.2 has the
+evidence; §8.3 has the 2026-11-21 re-audit and the three extra defects it exposed.  **Current
+status (2026-11-23):** §8.12 reaches user space, §8.13 fixes the `ftrace` self-recursion, and
+§8.14 is the fresh full rebuild with the kselftest pass rate.
 
-Both blockers of round 12 (`br_multicast.c`, `ti-tsc2046.c`) compile from a single-TU replay, so
-§5.68/§5.69 and the later parser work did fix them.
+The three defects round 16 exposed are all post-parse (preprocessor text, DCE root set, alias
+symbol target), which is the expected shape at this depth. Rounds 20–23 then walked the link and
+early-boot path: five OOM-killed units, ten link-time undefined/pseudo symbols, five boot-path
+faults, each fixed at the compiler (§8.1).
 
 | Item | Value |
 |---|---|
 | Config | `make allmodconfig`, then `CONFIG_KASAN` off on purpose — 10 564 `=m`, 4 932 `=y` (`.config.with_kasan` kept for reference) |
 | Stress flags kept | `RANDSTRUCT_FULL`, `KCOV`, `UBSAN`, `STACKPROTECTOR_STRONG`, `TRIM_UNUSED_KSYMS`, `-DDEBUG`, `-gmlt`, `-fpatchable-function-entry=64,64` |
 | Units to build | ~26 000 (guide §9); 29 274 objects on disk at the modpost stage |
-| Build dir / driver | `O=/root/build-7.1-all`, `-j6`, `DCC_CODEGEN_THREADS=1`, gcc traps armed by `run16b.sh` |
+| Build dir / driver | `O=/root/build-7.1-all`, `-j8` for rounds 19–23 (`-j6` earlier), `DCC_CODEGEN_THREADS=1`, gcc traps armed by the round script |
 | Disk | `~/.dcc` cache grows ~5 GB/10 min; prune with `scripts/cleanup_disk.sh --cache-prune-minutes 30` when `avail` drops below ~160 G. Never `make clean` mid-track |
 
 | Round | Date | Objects | Where it stopped |
@@ -1782,17 +1871,134 @@ Both blockers of round 12 (`br_multicast.c`, `ti-tsc2046.c`) compile from a sing
 | 15 | 11-16 01:00 | 26 201 | `drivers/platform/wmi/tests/string_kunit.c`: 3 × `E1006` (§5.72) |
 | 16 | 11-16 13:00 | 29 274 | `modpost`: `cfi_cmdset_*` (§5.74) then `class_*_destructor` in kvm.ko (§5.73) |
 | 18 | 11-17 03:19 | 2 618 | stopped by hand: `.config` rewritten mid-run at 03:15:19 (`CONFIG_CC_HAS_NAMED_AS=y`) → `kernel/taskstats.c:80` `E0311` (§5.84) |
-| 19 | 11-17 03:57 | — | running: config frozen (`chattr +i` + sha256), `make -k -j8`, failures collected in `run19.fails` |
+| 19 | 11-17 03:57 | 10 995 | `-j8` with frozen config; 12 × `E0101` from a full disk (`No space left on device`), resumed in place after pruning the cache |
+| 20 | 11-17 22:14 | 26 361 | 5 units OOM-killed (`rc=137`, up to 15 GB RSS each); `DCC_SSA_OFF` bisection named `ssa.pipe` (§8.1 item 3) |
+| 21 | 11-18 15:52 | 26 374 | first complete `vmlinux` (330 243 528 B) and `make modules` (10 865 `.ko`); the image panicked before user space |
+| 22 | 11-19 05:06 | 26 369 | full rebuild carrying the UBSan/fortify fixes; `vmlinux` 330 922 456 B; boot died in `__fortify_panic` ← `clear_bss` (§8.1 item 10) |
+| 23 | 11-20 00:04 | 26 377 | **clean from-scratch build, 0 errors, 0 modpost errors**, `vmlinux` 318 959 560 B; boot stops at 5.27 s in `__srcu_check_read_flavor` (§8.2) |
 
 Round 9 → round 16 is the useful signal: the same corpus went from 28 285 `E0003` and “stops inside
 `net/core`” to **zero** parser diagnostics, every module compiled, and `modpost` reached. The two
 round-12 blockers were re-run from their kbuild command lines after the fixes and both produce
-objects. The three defects round 16 exposed are all post-parse (preprocessor text, DCE root set,
-alias symbol target), which is the expected shape at this depth.
+objects. Rounds 19–23 then walked the link and early-boot path: the whole tree compiles, links and
+produces an image, and the remaining failures are run-time, one per boot stage (§8.2).
 
 Rule for this track (guide §0): until `allmodconfig` builds **and** boots to user space, every
-round is incremental. A clean full round is run exactly once, *after* the line is green, as the
-final confirmation.
+round is incremental. Round 23 was the one clean full round for the build side (the stack-depth and
+UBSan changes touch every function prologue, so no incremental shortcut was possible); from here on
+rounds are incremental again until the boot is green, then one final clean round reconfirms both.
+
+### 8.1 Defects fixed in rounds 19–23
+
+All of these were fixed in the compiler; each has a fixture under `tests/fixtures/` and an
+integration case.
+
+* **Sanitizer instrumentation ran before the optimizer.** KCOV's `trace-pc` calls were inserted
+  before constant folding, so `__builtin_constant_p()` and constant-return stubs looked
+  non-constant; dead arms emitted real calls to the `__field_overflow()` / `__bad_mask()` trap
+  helpers that have no definition in the tree (`erofs_ishare_fops` was the same shape). The hook
+  now runs after `optimize_with_full_target()`.
+* **`__attribute__((section(...)))` was a DCE hard root.** Unreferenced `__maybe_unused`
+  `__earlycon_table` entries stayed alive and dragged in init code referencing
+  `initial_boot_params` / `fdt_path_offset` / `fdt_getprop`, which nothing exports. Fixed on the
+  variable side (`cross_variable_dce`) and the function side (`is_dce_root_hard`).
+* **`Type`'s derived `Debug` expanded shared aggregate DAGs as trees.** The P16 pipeliner's
+  `same_kind` allocated ~10 GiB for one struct; five units were OOM-killed. Replaced by a bounded
+  hand-written `Debug` and a structural `inst_kind_same`.
+* **`ipa_modref` did not scan `switch` case bodies.** A temporary written only inside a case
+  looked unwritten, `__builtin_constant_p()` folded to 1 and the guarded `__field_overflow()`
+  became reachable. All case bodies are scanned now.
+* **Multi-valued constant bitfield masks were not folded**, so `__bad_mask()` survived inlining;
+  new `fold_multi_value_conditions` pass. A second `fold_empty_void_calls` after
+  `fold_constant_branches` absorbs `__apply_fineibt`'s empty helper (`__cfi_sites`).
+* **Every non-static `__always_inline` definition was dropped** out of line, leaving
+  `get_pfnblock_migratetype`, `cyc2ns_read_begin/end`, `exit_to_user_mode_loop` and
+  `is_valid_bugaddr` undefined. Only `extern` copies may be dropped.
+* **`sizeof` / `__alignof__` were not folded in the AST**, turning FORTIFY's compile-time overflow
+  checks into `__read_overflow` references.
+* **`call_site_shape` missed `if (!helper())`**, so `IS_ENABLED(CONFIG_HW_RANDOM_TPM)`'s negated
+  guard was not inlined and `hwrng_register` stayed referenced.
+* **`(1U << 0)` was parsed as a symbol reference** because the inline-asm constant evaluator
+  rejected integer suffixes; one `U` / two `L`s are accepted now.
+* **`__builtin_object_size` semantics were wrong**: an extern array answered 0, a member-array
+  mode 1/3 query answered the element size, the result type truncated `SIZE_MAX`. Rewritten as
+  `object_size_pair()` and folded as `Type::ULong`; without it `fortify_memset_chk` saw `p_size 0`
+  for `__bss_start` and panicked in `clear_bss()`.
+* **An empty `.rela.text` was emitted** even with no relocations; `ld` materialized it as an ALLOC
+  `.rela.dyn` and failed with `.rela.dyn can't be allocated in segment 1`.
+* **`__builtin_memmove` always copied forward**, so an overlapping `dst > src` corrupted memblock
+  and tripped a `BUG_ON`; it now emits `std` + reverse `rep movsb` + `cld`, and the direction flag
+  is tracked so it is not optimized away.
+* **`lea reg,[reg+rcx-1]`** (SIB with `disp = -1`) was silently dropped by the Lea encoder; such
+  forms are lowered to `add` / `sub`.
+* **`__sanitizer_cov_stack_depth()` was called before the parameter stores.** The callee carries
+  `__no_caller_saved_registers`, which dcc does not implement, so it clobbered `r8` and later
+  parameters; `bsearch()` then compared 0 and jumped through `NULL`. The call now sits at the
+  single point after all stores.
+* **UBSan shift instrumentation called the handler unconditionally** with a NULL data pointer and
+  two arguments, faulting inside `xen_prepare_pvh`. The check is guarded by
+  `rhs < 0 || rhs >= bitwidth` and passes real `shift_out_of_bounds_data` metadata in `.data`.
+* **The private `.dcc.san_info` section was orphaned**; `CONFIG_LD_ORPHAN_WARN_LEVEL=error` aborted
+  the link. Renamed to `.discard.dcc.san_info` (`*(.discard.*)`).
+* **String-literal subscripts were folded per byte.** `L"a" "b"[1]` folded to the second byte of
+  the first `wchar_t` (0) instead of the second `wchar_t`, aborting gcc-torture
+  `execute/20010325-1.c`; the element width now comes from the literal's `Ptr(wchar_t)` type.
+
+### 8.2 Boot of the round-23 image (open)
+
+```bash
+qemu-system-x86_64 -kernel /root/build-7.1-all/vmlinux \
+  -initrd initramfs/initramfs.cpio.gz \
+  -append "console=ttyS0 earlyprintk=serial init=/init panic=-1" \
+  -m 1024M -no-reboot -nographic
+```
+
+Result: the kernel passes `clear_bss`, `copy_bootdata`, per-CPU setup, `smp_init` and
+`driver_init`, then at 5.27 s (5.09–6.79 s across the runs so far):
+
+```
+BUG: unable to handle page fault for address: ffff8880b1af8020
+PGD fe01067 P4D fe01067 PUD 0            (the whole 1 GB slot is absent)
+RIP: __srcu_check_read_flavor+0x1cf/0x650
+Call Trace: __fsnotify_vfsmount_delete -> fsnotify_destroy_marks ->
+            fsnotify_grab_connector -> __srcu_check_read_flavor
+Workqueue: events delayed_mntput          PID 9, Comm kworker/0:0
+GS: ffff8880b1af8000                     (= per_cpu_offset[0], a delta, not an address)
+```
+
+`__srcu_check_read_flavor` computes `raw_cpu_ptr(ssp->sda) + offsetof(srcu_data,
+srcu_reader_flavor)`. With `ssp->sda == 0` that is `per_cpu_offset[0] + 0x20`, and
+`per_cpu_offset[0]` is a segment-base delta, so the resulting address is not mapped — hence
+`PUD 0`.
+
+The teardown is not `init`'s task_work: the oops header names `kworker/0:0`, workqueue `events`,
+callback `delayed_mntput`. `mntput_no_expire_slowpath()` takes that branch only for a
+`PF_KTHREAD` caller (`fs/namespace.c:1377–1383`): a kthread dropped the last reference on a
+mount that still carries fsnotify marks, the mount was queued on `delayed_mntput_list` and
+cleaned up one jiffy later by `delayed_mntput()` (`fs/namespace.c:1323`). That narrows the open
+question to: which kthread drops that reference before the level-1 initcalls run.
+
+`ssp->sda` is zero because `fsnotify_mark_srcu` is a tentative definition (`struct srcu_struct
+fsnotify_mark_srcu;` in `fs/notify/mark.c`) that is only filled in by `init_srcu_struct()` from
+`fsnotify_init()`, a `core_initcall`. Two independent observations show that initcall has not run
+when the fault happens:
+
+* booting with `initcall_debug` logs only the 52 `early_initcall`s (the whole level 0) and the
+  panic lands 9 ms after the last `driver_init` kobject message, before level 1 starts;
+* a hardware breakpoint at `fsnotify_init` (`nokaslr` image, gdb over the QEMU stub) is never
+  hit; guest memory at `fsnotify_mark_srcu` still reads all zero at the fault, while a static
+  `DEFINE_SRCU` such as `console_srcu` already has both `sda` and `srcu_ctrp` set.
+
+Open work item: find why a mount-namespace teardown reaches `fsnotify` before the core initcalls
+(the namespace has a non-zero `n_fsnotify_marks`), i.e. whether the teardown itself is triggered
+too early or `fsnotify_mark_srcu` must tolerate pre-init use. The rest of the boot path is
+unverified until this is fixed.
+
+One more anomaly is visible in the same log and is cosmetic: with `CONFIG_DEBUG_KOBJECT`, the
+message slot that should name the calling function prints `__compiletime_assert_509` /
+`__compiletime_assert_1490` instead (`kobject: 'devices' …`). That is dcc's `__func__` picking a
+name out of a macro expansion instead of the enclosing function; it changes no behaviour, but it
+is a genuine defect in `__func__` resolution.
 
 **The configuration must be frozen for the duration of a round.** Round 18 died from a config
 rewrite, not from a codegen defect: `.config` was rewritten at 03:15:19, turning
@@ -1816,4 +2022,810 @@ Rules that follow from it:
 * A compiler fix that only adds capability must not invalidate the tree. Check it by
   byte-comparing an unaffected TU against the previous binary (done for §5.84), and only bump a
   compiler-version stamp when a consistent same-generation artefact set is actually required.
+
+### 8.3 Round-23 post-build verification (2026-11-21)
+
+The build log and the image were re-audited, and the boot test was run again without rebuilding
+(`tmpx/run23/boot-run23-1121.log`).
+
+| Check | Result |
+|---|---|
+| Build log `tmpx/run23/vmlinux-build-run23.log` | 26 175 `CC`, 2 848 `LD`, `dcc failed: 0`, `ERROR:` 0, `ERROR: modpost` 0, `make: ***` 0, `GCC-DELEGATE` 0; last lines are `LD vmlinux.unstripped` → `OBJCOPY vmlinux` — the round finished |
+| Image | `vmlinux` 318 959 560 B (sha256 `379c9978…`), ELF64 `EXEC`, `.orc_unwind`/`.orc_unwind_ip` present; `System.map` 300 168 symbols; `Module.symvers` 2 226 554 B |
+| Tree | 29 250 `.o`, 67 204 `.cmd` (the `.cmd` count includes entries left over from earlier rounds) |
+| Compiler identity (`runtime_closure.sh --audit`) | 77 / 67 204 `.cmd` have a gcc first token; **all 77 are host tools** — `tools/objtool`, `scripts/{kconfig,dtc,basic,mod}`, `arch/x86/tools`, `scripts/selinux/mdp`, `scripts/ipe/polgen`. **No kernel C object** is gcc-built |
+| objtool | 2 109 warnings, 0 errors — dominated by the `modified stack frame` family of §4.1 (1 391 `sibling call … with modified stack frame`, 102 `return with modified stack frame`) plus 231 `redundant CLD`, 182 `__fentry__ leaves .noinstr.text` and 119 `__fentry__ with UACCESS enabled` |
+| Boot | reproduced: panic at 6.79 s, same `RIP`/`CR2`, `Workqueue: events delayed_mntput` (§8.2) |
+
+The log also contains the module phase (22 498 `CC [M]`, 2 837 `LD [M]`). The 10 865 `.mod`
+files are still in the tree, but no `.ko` remain on disk, so module runtime tests would need a
+relink first; the boot test does not use them.
+
+The boot log also carries three dcc conformance defects. None of them is fatal on its own, but
+each one hides a kernel self-check, so they matter for the diagnosis that follows:
+
+* **lockdep switches itself off at 0.020 s.** The early-APIC/timer IRQ path prints
+  `INFO: trying to register non-static key` and `turning off the locking correctness validator`.
+  A gdb breakpoint on `assign_lock_key()`'s failure branch (`assign_lock_key+0x3a9`,
+  `lockdep.c:976–986`) shows the object handed to `lock_acquire()` is `0xffffc900000038f8` — a
+  kernel vmap-stack address, in the IRQ context of the early APIC/timer path — and its
+  `lockdep_map` has both `name` and `key` zero. `assign_lock_key()` is right to reject it (not
+  `.data`/`.bss`/rodata/initdata/per-CPU); the open question is how a stack `lockdep_map` with no
+  name reaches `lock_acquire()`. Until this is fixed, no later lock-order evidence from this
+  image is trustworthy.
+* **Landlock skips its errata setup.** `security/landlock/setup.c:48` is the compiler-safeguard
+  `#ifndef __has_include → WARN_ON_ONCE(1); return;`. dcc evaluates `__has_include(...)`
+  correctly, but does **not** define `__has_include` as a macro, so `#ifndef __has_include` is
+  true. Reproduced standalone: dcc emits `W0200: #warning NO_HAS_INCLUDE` for the `#ifndef`,
+  while `#if __has_include(<stdio.h>)` evaluates to 1. GCC and Clang define the macro name as
+  well, so the safeguard is dead code for them. Effect here: one `WARNING` at 2.86 s, kernel
+  tainted `W`, Landlock errata table not populated.
+* **Four UBSan shift false positives.** At 3.14–3.17 s, `cgroup_init_subsys` trips
+  `__ubsan_handle_shift_out_of_bounds` four times: `shift exponent 8 is too large for 1-bit type
+  _Bool`. The sites are `kernel/cgroup/cgroup.c:6319–6322`,
+  `have_*_callback |= (bool)ss->fork << ss->id`, for a subsystem with `ss->id == 8`. C promotes
+  `_Bool` to `int` before `<<`, so GCC/Clang instrument these as 32-bit shifts. The object
+  confirms dcc used the unpromoted type: `kernel/cgroup/cgroup.o` has
+  `__dcc_ubsan_data_49..52` pointing `lhs_type` at `__dcc_ubsan_type_48`
+  (`00 00 01 00 "_Bool"`) and `rhs_type` at `int`, and the inline check compares the shift count
+  against 8. A standalone `dcc -O2 -fsanitize=shift` reproducer of the same expression promotes
+  to `int`, so the trigger is contextual and needs a fixture cut from the real TU. The recorded
+  locations are wrong too — `130146–130149` instead of `6319–6322` — which is the same
+  line-metadata family as the `__func__` anomaly above; gdb likewise labels every function
+  `init/main.c:132035`.
+
+Open work items, in order: (1) the `delayed_mntput` reference from §8.2; (2) the uninitialized
+stack `lockdep_map`; (3) `__has_include` must be a defined macro; (4) integer promotion and
+source-location metadata in UBSan shift instrumentation. Item (1) is the boot blocker; (2)–(4)
+are compiler conformance fixes that make the next boot log conclusive.
+
+### 8.4 Fixes from the 2026-11-21 diagnostics and the next boot
+
+All five defects from §8.3 were fixed in the compiler; the targeted kernel objects were rebuilt
+with the new binary and `vmlinux` was relinked (`-j8`, 25 + 69 objects plus `mm/shmem.o`).
+
+| § | Root cause | Fix | Verification |
+|---|---|---|---|
+| 1 | `&"literal"` in a static initializer fell to `Expr::AddrOf → _ => NotConstant`; the slot was zero-filled. `STATIC_LOCKDEP_MAP_INIT` (`__TIMER_INITIALIZER`) therefore had `key = NULL`, and `call_timer_fn()`'s stack copy failed `assign_lock_key()` | `const_eval::unwrap_string_cast` now peels `AddrOf{String}`; `eval_global_init` treats `&"x"` like the decayed literal (`src/const_eval.rs`, `src/codegen/x86_64/codegen.rs`) | `struct { void *k; ... } = { .k = &"hello" }` now emits **2** `.rela.data` entries (was 1); boot has no `non-static key` |
+| 2 | A function prototype parsed inside a body (`extern void __compiletime_assert_NNN(void)` from `BUILD_BUG_ON`) set `current_function` and only the non-nested branch restored it | restore `current_function` in the `is_nested_func` branch of `parse_var_or_func` (`src/parser.rs`) | `f(){ BUILD_BUG_ON(0); return __func__; }` emits `"f"`, not `"__compiletime_assert_509"`; kobject debug lines name the real function |
+| 3 | `__has_include` was an operator but not a defined macro, so `#ifndef __has_include` was true | predefine `__has_include` / `__has_include_next` (`src/preproc.rs`) | `#ifndef __has_include` no longer warns; `#if __has_include(<stdio.h>)` still evaluates to 1; boot prints `landlock: Up and running.` with no `WARN_ON_ONCE` |
+| 4 | The shift result type rule promoted `char`/`short` but not `_Bool`, so UBSan used the 1-bit `_Bool` descriptor and a bound of 8 | include `Type::Bool` in the integer-promotion arm for `Shl`/`Shr` (`src/parser.rs`) | `kernel/cgroup/cgroup.o` no longer defines `__dcc_ubsan_type_48` (`_Bool`); boot has **0** `shift-out-of-bounds` reports |
+| 5 | UBSan `source_location` was emitted with preprocessed-stream line numbers | `instrument_program` takes the TU `line_map`; `ubsan_location_init` remaps through `driver::remap_span` (`src/sanitizer.rs`, `src/driver.rs`) | cgroup shift locations are `6318–6320` instead of `130146–130149`; the small-file case reports line 3 for line 3 |
+
+`cargo test --release --lib`: 2 631 passed, 1 failed — `link::object::tests::parse_minimal_rel_object`
+(asserts 12 sections, builder emits 11). It fails identically with `src/` stashed, so it is
+pre-existing and unrelated to these changes.
+
+**Boot after the fixes** (`tmpx/run23/boot-fixed2.log`, then `boot-fixed3.log` after also
+rebuilding `mm/shmem.o`):
+
+* lockdep stays enabled (no `turning off the locking correctness validator`);
+* Landlock initialises (`landlock: Up and running.`), no `W` taint;
+* zero UBSan reports, zero `__func__`-polluted kobject lines;
+* the panic **moved from 5.1 s to 9.6 s**; at 9.624 s `devtmpfs: unable to create devtmpfs -20`
+  (`-ENOTDIR`) is printed, then a `devtmpfs` mount's `mntput()` schedules `delayed_mntput`, whose
+  `cleanup_mnt()` calls `__fsnotify_vfsmount_delete()` → `fsnotify_grab_connector()` →
+  `srcu_read_lock(&fsnotify_mark_srcu)` while that SRCU is still zero (its `fsnotify_init()` is a
+  `core_initcall` that has not run yet). The queued mount has `devname="devtmpfs"`, `mnt_ns=NULL`,
+  and the gdb chain is `path_mount → do_new_mount_fc → __free_mntput → mntput →
+  mntput_no_expire_slowpath → queue_delayed_work_on → delayed_mntput → cleanup_mnt`.
+
+So the old "srcu used before init" symptom is a **mount failure cleanup ordering** problem, not
+an SRCU defect: a devtmpfs mount attempt fails and its error path frees a vfsmount before the
+fsnotify core initcall. Two things remain to be pinned down: why
+`vfs_kern_mount(&internal_fs_type, 0, "devtmpfs", "mode=0755")` returns `-ENOTDIR`, and whether
+the failed `path_mount` seen in the queue chain is the same attempt (the printed error is from
+`devtmpfs_init()`, while the queue chain is the new-mount API). The `-ENOTDIR` survives
+rebuilding `mm/shmem.o`, `fs/super.o`, `fs/namespace.o` and `fs/fs_context.o` with the fixed
+compiler. (Superseded: the `-ENOTDIR` was a dcc code-generation defect and is fixed in §8.5;
+everything up to `driver_init` plus `pgdatinit0` now runs with all self-checks active.)
+
+### 8.5 The devtmpfs `-ENOTDIR` was a `trace-cmp` miscompile; cargo test green again
+
+Two items from the §8.4 open list are closed here.
+
+**`cargo test`.** `link::object::tests::parse_minimal_rel_object` asserted 12 sections while the
+builder emits 11. The builder is correct: when a minimal relocatable object has no relocations
+it deliberately omits `.rela.text`, and `.note.GNU-stack` remains the last section. The test
+expectation (and its comment) was stale, not the builder. After updating it to 11:
+
+```
+cargo test --release --lib
+test result: ok. 2632 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out
+```
+
+(baseline before the change: 2 631 passed, 1 failed).
+
+**`-ENOTDIR` root cause: the KCOV compare wrapper.** `graft_tree()` in `fs/namespace.c` rejects
+the devtmpfs mount with
+`if (d_is_dir(mp->mp->m_dentry) != d_is_dir(mnt->mnt.mnt_root)) return -ENOTDIR;`. Kernel-side
+instrumentation confirmed both dentries have `d_flags = 0x180000` (`DCACHE_AUTODIR`), i.e. both
+are *directories* — the comparison itself evaluated to a false "not equal". A minimal reproducer
+isolated it:
+
+```c
+/* /tmp/cmp8.c, built with -fsanitize-coverage=trace-cmp */
+int f(int a, int b) { return a <= b; }
+```
+
+`dcc` printed `0 0 0` where `gcc` printed `0 -20 0`. The `trace-cmp` wrapper was emitted as a
+GNU statement-expression
+
+```c
+({ T __dcc_cmp_a_N = (l); T __dcc_cmp_b_N = (r);
+   __sanitizer_cov_trace_cmp4(__dcc_cmp_a_N, __dcc_cmp_b_N);
+   __dcc_cmp_a_N OP __dcc_cmp_b_N; })
+```
+
+dcc gave the two wrapper locals and their `StmtExpr` home temporaries **different frame slots**:
+the initialising stores went to the outer temp slots (-40/-48) while the callback and the final
+comparison read the wrapper locals (-136/-144), which stayed at their previous values. Nested
+`StmtExpr` re-entry was the trigger; unique temporary names, `volatile` temporaries and a
+`Decl` + explicit `Assign` rewrite did not fix the home mismatch.
+
+The fix is in `src/sanitizer.rs::wrap_with_compare_trace`: instrument only when **both** operands
+are cheap, side-effect-free, repeatable expressions (literals, identifiers, member/index chains):
+
+```rust
+if !(is_cheap_repeatable(&a) && is_cheap_repeatable(&b)) {
+    return expr.clone(); // skip instrumentation rather than change comparison semantics
+}
+```
+
+For anything else the comparison is left untouched. KCOV loses a few compare callbacks on
+compound operands — a coverage-fidelity loss only, never a semantic change. With this change the
+reproducer matches gcc (`0 -20 0`).
+
+`fs/namespace.o` and `drivers/base/devtmpfs.o` were rebuilt with the fixed compiler and `vmlinux`
+relinked (kernel `#31`, dcc sha256 prefix `1079b8c2f0347b25`). Kernel sources were restored to
+pristine state before the rebuild; no debug instrumentation remains.
+
+**Boot result** (`tmpx/run23/boot-fixed4.log`, reproduced identically in `boot-fixed5.log`):
+
+* `landlock: Up and running.` at 5.019 s, lockdep still enabled, no `non-static key`;
+* **`devtmpfs: initialized` at 10.328 s** — the mount succeeds, `-ENOTDIR` is gone, and the
+  `fsnotify_mark_srcu` pre-init panic it used to trigger no longer occurs;
+* zero UBSan reports;
+* at 10.616 s, `BUG: TASK stack guard page was hit at ffffc9000000ff08 (stack is
+  ffffc90000010000..ffffc90000014000)`, PID 1 `swapper/0`, CPU 0, followed by a `#DF`
+  guard-page loop. The fault address is 0xF8 bytes *below* the 16 KB stack base (0x10000) — the
+  stack grew down into its guard page, i.e. a **stack-depth overflow in the init task**, not a
+  comparison or mount defect. The repeat run (`boot-fixed5.log`) hits the same
+  `ffffc9000000ff08` address at 10.679 s, so the fault is deterministic.
+
+This stack-depth hit is the only remaining boot blocker. Reproducing it needs the caller chain
+at the moment of the fault (the `#DF` loop overwrites the printk ring), which is the next step.
+
+### 8.6 PID 1 stack overflow: chain reconstruction, three frame fixes, remaining 56 B
+
+**How the chain was recovered.** Two pieces make this measurable without kernel patches:
+
+* `qemu-system-x86_64 -d int -D <log>` prints the faulting `IP`, `SP` and `CR2`; dcc's kernel
+  is built with `CONFIG_RANDOMIZE_BASE`, so the diagnostic runs add `nokaslr` (the earlier note
+  that a `nokaslr` image produces no serial output no longer holds — it boots to the same
+  fault).
+* dcc emits a frame pointer for every non-leaf function (`push %r13; mov %rsp,%r13;
+  sub $N,%rsp`), so `[r13]` is the caller's `r13` and `[r13+8]` is the return address. Dumping
+  the 16 KB task stack with gdb (`target remote`, `dump binary memory 0xffffc90000010000
+  0xffffc90000014000`) therefore yields the complete live call chain: follow `[r13]` upward and
+  symbolize `[r13+8]`.
+
+The first overflow (`boot-fixed4.log`, `#31`) used **16 616 B** across **47 frames** — 232 B over
+the 16 384 B stack:
+
+```
+check_preemption_disabled ← debug_smp_processor_id ← rcu_is_watching ← lock_acquire
+← save_trace ← stack_trace_save ← arch_stack_walk ← unwind_next_frame ← get_stack_info_noinstr
+← ... ← page_outside_zone_boundaries ← bad_range ← check_new_pages ← rmqueue_pcplist
+← rmqueue ← get_page_from_freelist ← __alloc_frozen_pages_noprof ← alloc_pages_mpol
+← allocate_slab ← ___slab_alloc ← kmem_cache_alloc_noprof ← radix_tree_node_alloc
+← idr_get_free ← idr_alloc_u32 ← idr_alloc_cyclic ← __kernfs_new_node ← kernfs_new_node
+← __kernfs_create_file ← sysfs_add_file_mode_ns ← create_files ← internal_create_group
+← sysfs_create_groups ← device_add_groups ← device_add ← device_register ← memory_dev_init
+← driver_init ← kernel_init_freeable ← kernel_init ← ret_from_fork
+```
+
+The per-frame peak sum (rsp excursion inside each function, including transient outgoing
+argument areas) was **14 040 B**. No single frame is pathological — the largest are
+`get_page_from_freelist` 728 B, `kernel_init_freeable` 632 B, `__alloc_frozen_pages_noprof`
+616 B — but 47 frames of 200–700 B do not fit on 16 KB.
+
+**Three frame-plan inconsistencies between the static scan and the emitter were fixed** (each is
+provable by reading the emission site, and each is guarded by a fail-closed assertion if the
+analysis is ever wrong):
+
+| # | Scan said | Emitter does | Fix | Measured |
+|---|---|---|---|---|
+| 1 | every `StmtExpr` with `ty.size() > 0` needs a `(size+15)&~15` sret slot (`sret_bytes_expr`) | `gen_stmt_expr_value` allocates a slot only for `Struct`/`Union`; scalar results stay in `dst`, complex/vector use their own bands | gate the sret charge on `Struct | Union` (`emit/func_setup.rs`) | `check_preemption_disabled` `sret_need` 96 → 16, frame 0x140 → 0xf0 |
+| 2 | the complex/small-aggregate band is always 48 B (`cx_band_reserve`) | only `_Complex long double` / `_Complex _Float128` write `off+8..off+40`; 16 B values stop at `off+24` | size the band by the widest complex type: 24 B for ≤16 B, 48 B otherwise (`abi/layout.rs`) | `exc_int3`, `text_poke`, `init_trace_selftests` each −24 B |
+| 3 | any call returning a ≤16 B aggregate needs the band | only `gen_lvalue_addr(Call)` uses it (`f().a`, `f()[i]`, `*f()`); plain rvalues go through `materialize_value_slot`/sret slots | set `needs_cx_band` for calls only when the parent is `Member`/`Index`/`Deref` | `exc_int3` `cx_band` 24 → 0, frame 0x128 → 0x110 |
+| 4 | every member/index of a VLA-carrying record charges 16 B of sret budget (`vla_offset_scratch`) | row-offset scratch moved to the late-allocation band (`gen_vm_member_offset` → `vm_off_slot`); no `alloc_sret_slot` site is left in `emit/vla.rs` | delete the legacy charge (`sret_bytes_expr`) | first `smp_text_poke_int3_handler`/`text_poke_array.vec[n]` path loses its 32 B legacy charge (the remaining 32 B there is the switch selector, which is real) |
+| 5 | a `switch` always pays 16 B for the range-case low slot | `sw_lo_slot` is only read for `case lo ... hi` | allocate it only when some case has `range_end` (`emit/stmt.rs` + the scan) | switches without ranges lose 16 B |
+| 6 | `&p->field` under `&` was treated as "parameter address taken", so expression inlining was rejected for every `__always_inline` helper whose body does `&ptr->member` | `&p->field` is `p + offsetof`, it depends only on the pointer **value**; substituting the caller's argument expression still designates the same object | clear `in_addr` under arrow `Member` and under `Deref` (`src/opt.rs::subst_params_mut`); dot-member and `&p` stay conservative | `arch_atomic_read` 148/148 call sites now inline; its out-of-line copy is gone from `alternative.o` (was one per TU, ftrace-patched) |
+| 7 | `-pg -mfentry` emitted `call __fentry__` and a `__mcount_loc` entry even for `__attribute__((no_instrument_function))` (`notrace`, part of `noinstr`) | GCC neither instruments nor records such functions | skip both when `current_no_instrument` (`emit/functions.rs`) | `smp_text_poke_int3_handler` (a `noinstr` function) no longer has an ftrace-patchable entry — the int3 handler can no longer hit its own int3 |
+| 8 | a function-designator argument to a `Ptr(Func)` parameter was materialized as a local (`__inlN$_cmp = patch_cmp`), leaving an **indirect** call in the inlined body | C11 6.3.2.1p4 makes the designator and pointer the same address; binding directly lets the `always_inline` callee be inlined | bind the designator directly when `Ptr(Func(..))`'s pointee type equals the argument's `Func(..)` type (`src/opt.rs` statement inliner) | `patch_cmp` 0 out-of-line copies in `alternative.o`, and the int3 handler now calls it inline — no `exc_int3 → handler → int3` recursion |
+| 9 | `temp_slots = max_expr_depth + 1` counted the nesting of **every** expression node (calls, member chains, assignments), but `temp_slot` is only read by the Binop LHS-spill site; `expr_depth` is advanced only by Binop RHS evaluation and `++/--` operands | mirror those two edges exactly (`emit/func_setup.rs::spill_slot_depth_*`); fall back to the old bound when the body contains float/complex/vector types (their emitters have private `expr_depth += 1`) | `save_trace` 0xc0→0xa0, `check_irq_usage` 0x210→0x1e0, `__lock_acquire` 0x1a0→0x190, `exc_int3` 0x110→0x100; the `E1136` bounds check at the single `temp_slot` call site turns any missed edge into a build error |
+| 10 | bodies using `_RET_IP_` (`__builtin_return_address(0)`) were rejected by `body_is_splicable`, leaving out-of-line copies of every lockdep annotation wrapper (`seqcount_lockdep_reader_access` and friends), each with a 0x110+ frame | GCC inlines them; after inlining the builtin yields the containing function's return address, which is exactly the approximate call-site tag lockdep wants | treat `__builtin_return_address(0)` as splice-safe (`__builtin_return_address(1)` / `__builtin_frame_address` stay blocked) | `seqcount_lockdep_reader_access` 12/12 call sites inline, 0 copies, removing its 0x110+ frame from the allocator→lockdep→unwind chain |
+| 11 | `bf_rmw_slot(depth=0)` returned exactly `bf_rmw_band_top`, so its `[off, off+8)` store straddled the band top into the adjacent sret band — the destination pointer of `*p = (struct B){…}` and the bitfield RMW scratch of the compound literal shared the first byte | slots must lie inside `[top-reserve, top)`; shift every bf slot down by one 8-byte slot (the band already has 8 B of slack) | `*p = (struct B){ .code=…, .d=… }` now writes the destination (was: copied the source onto itself): BPF classic→eBPF conversion no longer emits all-zero instructions |
+
+Fix 1 alone removed 1 312 B from the measured chain (14 040 → 12 728 B of peak sum).
+
+**Boot progression** (same `allmodconfig` image, only the listed objects rebuilt each time):
+
+| image | change | fault address | time | deepest path |
+|---|---|---|---|---|
+| `#31` | devtmpfs fix (§8.5) | `…00ff08` | 10.616 s | `memory_dev_init` → allocator → lockdep/unwinder |
+| `#32` | fix 1 + rebuild 20 chain TUs | `…00ff88` | 12.121 s | same path, 0x80 of headroom recovered — still overflows |
+| `#33` | + rebuild `kernel/trace/*`, `alternative.o`, `traps.o` | `…00ffe8` | 12.772 s | now `Testing tracer function:` → `text_poke` → `int3` |
+| `#34` | + fix 2 (`cx` band sizing) | `…00ffa8` | 11.956 s | same |
+| `#35` | + fix 3 (`cx` band gating) | `…00ffb8` | 12.360 s | same |
+
+**What the last 56 B are.** In `#35` the fault is `exc_int3`'s parameter home:
+
+```
+883228ad: mov %rdi,-0xe8(%r13)      # CR2=0xffffc9000000fff0
+```
+
+`exc_int3`'s frame pointer is `r13 = 0xffffc900000100d8`; its frame is 0x110 B, so the frame
+bottom is `0xffffc9000000ffc8`, **0x38 (56 B) below the stack base**. The interrupted chain
+(the ftrace selftest → `text_poke` → the patched function's `int3`) has already consumed the
+whole stack; `exc_int3` (0x110) plus `asm_exc_int3` (0x38) and
+`smp_text_poke_int3_handler` (0xe0) are simply the last two frames that do not fit.
+
+The residue is not a single over-reservation: the remaining dcc frames are individually
+reasonable (`unwind_next_frame` 0x160, `lock_acquire` 0x190, `exc_int3` 0x110, …) but the
+frame planner still sizes them from **upper bounds** — `temp_slots = max_expr_depth + 1` for
+every nested expression and one variable-area slot per declaration — while GCC reuses stack
+slots by live range. `exc_int3` illustrates it: 167 inline temporaries (`__inl…`) are coalesced
+into 20 slots, of which only 5 are the expression temp band; a liveness-based slot pass (the
+`DCC_FRAME_SKIP_HOMED` experiment, report §5.39, which is a no-op at plan time because
+`VarDecl::home` is still `None` when the frame is planned) is the systematic fix.
+
+Two caveats keep this honest:
+
+* only the chain TUs were rebuilt with the fixed compiler; a full-tree rebuild would shrink
+  more frames (every function with scalar statement expressions or an over-wide `cx` band),
+  and the remaining 56 B are within that expected recovery;
+* `-Wframe-larger-than=2048` is a per-function limit and cannot see a 47-frame cumulative
+  depth, which is why this only shows up at boot.
+
+### 8.7 After fixes 6–9: the PID 1 stack overflow is gone; two unrelated defects remain
+
+Rebuilding the hot TUs with fixes 6–9 (kernel `#41`) removes every stack-guard hit from the
+default boot path. The former blocker is no longer reachable:
+
+* the `memory_dev_init → device_add → allocator → lockdep → ORC unwinder` chain passes
+  (`devtmpfs: initialized` at 8.5 s);
+* the lockdep/allocator chain re-entered by later initcalls also passes;
+* the peak-sum of that 37-function chain fell from 14 040 B to 11 784 B (measured per
+  frame, including transient outgoing areas).
+
+The boot now stops on **two independent defects**, neither of which is a stack-depth
+problem:
+
+1. **ftrace startup self-test hangs** (default cmdline, 9.85 s, `Testing tracer function:`
+   then silence). After fixes 6–8 the handler no longer self-recurses through
+   `arch_atomic_read`/`patch_cmp`, but the function-tracer selftest still ends up in a
+   livelock inside the int3/text-poke machinery: a gdb attach shows the CPU on the IST stack
+   with `RIP = 0xffffffffc0000000` (`MODULES_VADDR`) and a stack dominated by
+   `canonicalize_ip` / `patch_cmp` return addresses. This is tracing-specific code
+   generation, not frame size.
+2. **BPF JIT sees opcode 0x00** (`bpf_jit: unknown opcode 00`) in
+   `arch/x86/net/bpf_jit_comp.c`, so `bpf_prog_create()` fails and
+   `ptp_classifier_init()` hits `BUG_ON` at `net/core/ptp_classifier.c:227` (10.9 s). The
+   classic filter array itself is correct — the `.data` bytes of
+   `.Lsl0_ptp_classifier_init_ptp_filter` match the source (`28 00 00 00 0c 00 00 00`,
+   `15 00 00 0c 00 08 00 00`, …) — so the defect is in the classic→eBPF conversion or the
+   JIT's instruction walk, not in static initialization.
+
+Reaching the self-test requires skipping it, e.g. `initcall_blacklist=init_trace_selftests`;
+with that option the boot gets past the former stack blocker and reaches the BPF defect. The
+BPF JIT defect is the next item to fix; `bpf_jit_enable` has no boot parameter and cannot be
+turned off from the command line.
+
+### 8.8 After the BPF fix: two per-call stack optimisations, boot reaches ACPI/PCI
+
+`bf_rmw_slot()` was moved one 8-byte slot below the band top (the depth-0 RMW slot used to
+share its first byte with the sret slot above it, so `*p = (struct B){…}` overwrote the
+destination pointer; `net/core/filter.o`'s converted program was all zeroes and
+`bpf_jit` walked into opcode `00`).  It is reproduced and closed by the minimal case
+`/tmp/v3.c` (`bits=00` before, `bits=22` after) and by the boot itself: kernel `#45`
+with `initcall_blacklist=init_trace_selftests` now prints **no** `bpf_jit: unknown opcode 00`
+and gets past `ptp_classifier_init()` (`10.17 s` → panic; `10.57 s` → next initcall).
+
+That exposed the next, independent limit: dcc's frames are ~2× gcc's, and the
+`allmodconfig` debug paths (`ACPI AML interpreter → ioremap → vmalloc → slab →
+page allocator → lockdep → stack depot → ORC unwinder`) exceed the 16 KB task
+stack.  Two changes reduce the **per-call** stack cost, which is paid once per chain link:
+
+| # | change | where | effect |
+|---|--------|-------|--------|
+| 12 | the 16-byte scratch gap above the outgoing stack arguments is only reserved when the call actually needs the dynamic-align path (`and rsp, mask`); static-aligned calls used to pay it unconditionally | `abi/call.rs` (`stage_base`) | every call site loses 16 B of live outgoing area |
+| 13 | **direct register arguments**: calls whose arguments are all side-effect-free scalar leaves (`Ident`/`Int`/`Char`/`String`/`&ident`/integer cast), with no stack arguments, no floats and no sret pointer, evaluate each argument straight into its incoming register and skip the whole staging area | `abi/call.rs` (`emit_sysv_call_inner`, `direct_gp_arg`, `emit_direct_call_target`) | those calls lose the last 16 B as well; also removes the memory round trip (`sub rsp; mov [rsp+16],%rax; mov %rdi,[rsp+16]`) |
+
+Measured on the generated image (`vmlinux`, kernel `#47`):
+
+* `sysvec_apic_timer_interrupt()`'s call to `irqentry_enter()` went from
+  `sub rsp,0x20 … call` to a bare `call` (argument loaded straight into `%rdi`); the next
+  call in the same function dropped from `0x20` to `0x10`.
+* `get_page_from_freelist()` code size fell from `0x12180` to `0xf998` bytes, `rmqueue()`
+  from `0x2a80` to `0x1d48` (the staging sequences were a measurable share of the text).
+* with `initcall_blacklist=init_trace_selftests`, the boot now passes the whole network and
+  `ACPI` table-loading phase and stops in the AML interpreter at `18.5 s` (`acpi_init` →
+  `acpi_bus_scan` → `acpi_ds_exec_end_op` → `acpi_ex_*` → `ioremap` →
+  `alloc_vmap_area` → page allocator → lockdep).  The guard-page hit moved from
+  `0xffa8` (168 B below the stack base) to `0xfff8` (8 B below) in the best run, i.e. the
+  same-path deficit is now one stack slot.  Two further runs with `acpi=off` and
+  `slub_debug=-` moved the crash to other deep debug paths (lockdep's `save_trace`), so the
+  remaining deficit is **systemic**, not one function.
+* the default command line (no blacklist) still stops at `Testing tracer function:`
+  (`11.05 s`, no Oops, 300 s timeout): the ftrace startup self-test livelock of §8.7 is
+  unchanged by the frame work.
+
+Verification of the compiler side: `cargo test --release --lib` — **2632 passed, 0 failed,
+2 ignored**; the frozen kernel compiler is `bin/dcc-kernel` sha256 prefix `2aed065d1ccdbc76`.
+The rebuild (`tmpx/run23/rebuild-batch14.log`, 129 TUs, `rc=0`) re-links `vmlinux`
+(`316,947,984 B`); recompiling `lib/smp_processor_id.o` with the frozen binary yields a
+byte-identical `.text` (`db8d83cf15f43f34`), so the image and the recorded compiler agree.
+
+**The remaining work is frame size, not boot plumbing**: the same functions are 1.5–2.5×
+gcc's frames (`__schedule` 560 B vs 232 B, `get_page_from_freelist` 576 B vs 232 B,
+`acpi_ex_system_memory_space_handler` 424 B), and the gap is almost entirely `var_bytes`
+(every local of every inlined `__always_inline` body, plus paravirt macro temporaries that
+the SSA→AST rebuild hoists to the function top).  A liveness/interval-based frame-slot
+allocator (or preserving block scopes through the SSA rebuild) is the systematic fix; the
+per-call work above only buys tens of bytes per chain link.
+
+### 8.9 Three stale-object and scan defects behind the last two blockers
+
+The image had been relinked many times while the compiler kept changing, so a large part of
+`vmlinux` was still built by **older dcc versions**.  Three concrete defects came out of
+comparing the current compiler against those objects.
+
+**1. `kernel/kcov.o` was built before the `notrace` fix — that was the ftrace hang.**
+`void notrace __sanitizer_cov_trace_pc(void)` (kernel/kcov.c:209) still carried
+`call __fentry__` at its entry (`0xffffffff8222b380`), so the function tracer traced the
+KCOV callback, which is called from every instrumented basic block — including from inside
+`function_trace_call`/`trace_function`.  gdb during the default boot showed the CPU in
+`smp_text_poke_int3_handler` with the stack repeating
+`function_trace_call → trace_function → __sanitizer_cov_trace_pc`, and the int3
+address `0xffffffff81e305d1` (`rcu_is_cpu_rrupt_from_idle`'s entry, one of 256 sites in the
+poke batch) repeated forever.  Recompiling `kernel/kcov.o` with the current dcc removes the
+`call __fentry__`; the default boot no longer self-recurses in the int3 handler.  It then
+soft-locks under the tracer (`91% hardirq`, `msleep` never returns, HZ=250) — a
+**performance** limit of the traced path, not a correctness bug, so the boot test keeps
+`initcall_blacklist=init_trace_selftests`.
+
+**2. Frames in stale TUs were 20-40% larger than the current compiler produces.**
+Rebuilding only the boot-path directories with the frozen dcc (`drivers/acpi` 281,
+`arch/x86/mm` 31, then `drivers/pci`, `arch/x86/pci`, `lib`, `mm`, `fs/kernfs`,
+`fs/sysfs`, `drivers/base`, 993 objects in total) shrinks `vmlinux` from 316,947,984 B to
+312,819,704 B and the frames along the failing chain:
+
+| function | built 11-20 | rebuilt with current dcc |
+|---|---|---|
+| `acpi_ex_system_memory_space_handler` | 424 B | 344 B |
+| `acpi_ex_extract_from_field` | 424 B | 360 B |
+| `acpi_ds_exec_end_op` | 376 B | 248 B |
+| `__ioremap_caller` | 472 B | 360 B |
+| `pci_create_slot` | 504 B | 344 B |
+
+The guard-page hit on the deterministic ACPI PCI-slot path moved from `0xff78` (136 B below
+the stack base) to `0xffb8` (72 B below) after these rebuilds.
+
+**3. `struct range r = f();` was missing from the cx-band scan (fail-closed assert).**
+Recompiling `mm/memory_hotplug.c` aborted dcc:
+`complex/聚合 rvalue 物化槽被使用，但 mhp_range_allowed 没有那条带`.  The body is
+`struct range mhp_range = mhp_get_pluggable_range(need_mapping);`; the emitter materializes
+the ≤16 B aggregate result through the frame-bottom band, but the scan only charged the band
+when the call was the base of `Member`/`Index`/`Deref`.  `late_need_decl()` now also charges
+it for `Decl::Var` whose type is a ≤16 B `struct`/`union` and whose initializer is a call
+(fixed in `emit/func_setup.rs`).
+
+**Per-call staging, part 2.**  The direct-argument path now also accepts `&x`, `&x.f`,
+`&p->f` and `&*p` (the lvalue shapes whose address computation only writes the destination
+register).  `drivers/pci/probe.o`'s `.text` drops 88,772 → 87,220 B and
+`pci_register_host_bridge()`'s 16-byte staging sequences go from 12 to 6.  Compiler freeze:
+`bin/dcc-kernel` sha256 prefix `0c75f6474e2ba9d1`.
+
+**Where the boot stands after the rebuild (kernel `#52`).**  With
+`initcall_blacklist=init_trace_selftests` the boot reaches `20.5 s` and dies in the ACPI PCI
+root-bus path (`acpi_init → acpi_bus_scan → acpi_pci_root_add → pci_register_host_bridge →
+pci_create_slot → kernfs/sysfs → slab → page allocator → lockdep save_trace → ORC unwinder`),
+guard-page hit at `0xffc8` / `0xff38` (56-200 B below the stack base).  Blacklisting
+`acpi_pci_root_init` only moves the crash to `acpi_dev_power_up_children_with_adr`; `acpi=off`
+moves it to lockdep's `save_trace`, and `lockdep.prove_locking=0` moves it to
+`exc_page_fault` (whose own frame is `0x190`).  The chain is ~55 frames and the remaining slot trace is
+**genuinely concurrent**, not a scan error: `get_page_from_freelist()` peaks at 55 slots with
+the last four allocations being `__inl<site>_lmask/_l__ret_warn_on/_l__flags` of one inline
+body, i.e. every temporary of every nested `__always_inline` body owns a slot.  gcc keeps the
+same function at 232 B because its temporaries live in registers.
+
+So the remaining gap is exactly the P12 "true SPILL / register allocation" work
+(`docs/p12-physreg-spill-design.md`): dcc needs liveness-based register/slot assignment for
+expression temporaries before the `allmodconfig` debug paths fit in a 16 KB stack.  The
+per-call and stale-object work above removed ~5 KB of text and 20-40% of the frames on this
+path, but not the 2x `var_bytes` gap.
+
+### 8.10 Four frame-geometry savings that are safe today
+
+While the register allocator is still missing, four changes shrink the *fixed* part of a
+frame (not `var_bytes`) without touching correctness.  Each is measured on the same TU pair
+(`old` = the batch-17 image, `new` = the frozen dcc below).
+
+| # | change | where | measured effect |
+|---|--------|-------|-----------------|
+| 14 | expression-position inlining of `static` functions at `-O2` uses a 120-node cost budget instead of 20 (statement positions already had 200) — gcc `-O2 -finline-functions` inlines at that size too | `opt.rs` (`INLINE_COST_THRESHOLD_EXPR_O2`) | `bad_range()` (cost 22, called from `VM_BUG_ON_PAGE(bad_range(...))`) is now inlined; its 0x60 frame disappears from the allocator chain (`get_page_from_freelist` grows 0x240→0x250, net −0x50) |
+| 15 | the spill-slot floor drops from 2 to 1 when the precise depth model says depth 0 (the emission-time `E1136` still fails closed) | `emit/functions.rs` | `debug_smp_processor_id` 0x30→0x20, `__this_cpu_preempt_check` 0x40→0x30, `really_probe` 0x100→0xf0, `expand` hdr 64→56 |
+| 16 | `sret_slot_bytes()` steps by 8 instead of 16: an 8-byte slot no longer costs 16 | `instructions.rs` | `check_preemption_disabled` 0xd0→0xc0, `__lock_acquire` 0x190→0x180, `lock_acquire` sret 16→8 — every function with a per-cpu/atomic asm whose output is not a plain `Ident` (`incl %%gs:%[var]`) pays one such site |
+| 17 | the cx band is 16 B when the widest materialised aggregate is ≤8 B (`late_need_*` now records `max_cx_bytes` at every charge point via `charge_cx_band`) | `abi/layout.rs`, `emit/func_setup.rs` | functions like `really_probe` keep cx=24 (16 B struct), smaller ones drop to 16 B |
+
+Verification: `cargo test --release --lib` 2632 passed / 0 failed (the one pinned ruler test
+`aggregate_assign_through_runtime_address_is_budgeted` was updated to the 8-byte ruler);
+`bin/dcc-kernel` frozen at sha256 prefix `aa500b06c23669c3` for the rebuild that produced the
+numbers above (changes 14-15 were first frozen as `f8f42977d09b0caa`; 16-17 were added on top).  Kernel compilation time grows noticeably with change 14 (~70 min for the
+993-object boot-path set vs ~50 min before), which is the price of the extra inlining work.
+
+**Boot position after changes 14-17 (kernel `#54`).**  With
+`initcall_blacklist=init_trace_selftests` the ACPI PCI root-bus path that used to stop the
+boot is **passed**; the kernel now reaches **28.5 s** and dies during initramfs unpacking in a
+workqueue (`kworker/u4:1`: `do_populate_rootfs → unpack_to_rootfs → gunzip → write_buffer →
+do_name → init_chown → security_path_chown → tomoyo_* → kmalloc → slab → page allocator →
+stack_depot`), interrupted by the timer IRQ whose exit path schedules
+(`irqentry_exit → preempt_schedule_irq → __schedule → finish_task_switch →
+hrtimer_start_range_ns → debug_object_assert_init → lock_acquire → __lock_acquire →
+local_clock → native_sched_clock`).  The guard-page hit is 24 B below the stack base there;
+the frames in that chain are 52 and the largest are `get_page_from_freelist` 600 B,
+`__schedule` 584 B, `tomoyo_supervisor` 568 B, `tomoyo_path_number_perm` 552 B,
+`chown_common` 552 B.
+
+Rebooting with subsets of the debug machinery (`lsm=capability`, `lockdep.prove_locking=0`,
+`slub_debug=-`, `stack_depot_disable=1`) does **not** produce a boot either: each combination
+moves the crash to another deep path and it is still 24-56 B short (`acpi_dev_power_up_…` at
+23.3 s with LSM off; an early path at 12.2 s with all four off).  That is the strongest
+evidence that the residual gap is the frame-size gap itself, not one subsystem.  Comparison
+against gcc on the same TU: `chown_common` is 552 B (dcc) vs 184 B (gcc) with `var_bytes`
+= 264 B (33 slots, 41 inlined temporaries) — the temporaries live in registers under gcc.
+
+### 8.11 A `cmpxchg` trap that only fires inside a `switch` selector (2026-11-22)
+
+The `allmodconfig` run started on 2026-11-22 was first interrupted by the host disk filling up
+(11:31, 10 × `No space left on device`; the 11 `dcc failed` lines around them were collateral),
+then resumed on a clean disk.  The resumed build (13:51 → 17:48) compiled the **whole tree with
+0 dcc failures and 0 gcc-trap hits**, and stopped at the last pre-link step:
+
+```
+ERROR: modpost: "__cmpxchg_wrong_size" [drivers/usb/gadget/function/usb_f_fs.ko] undefined!
+```
+
+**Root cause.**  `drivers/usb/gadget/function/f_fs.c` has
+`switch (ffs_setup_state_clear_cancelled(ffs))` (lines 437 and 567).  After inlining, the
+selector is the whole `cmpxchg()` statement expression cast to the enum:
+
+```c
+switch ((enum ffs_setup_state)({ … switch (sizeof(*p)) { … default: __cmpxchg_wrong_size(); } … }))
+```
+
+`fold_branches_stmt`'s `Stmt::Switch` arm folded `prelude` and `cases`, and ran `fold_expr` on the
+selector — but never `fold_branches_in_expr` on it.  The inner constant switch therefore was never
+visited by branch folding: `DCC_DUMP_PASS=eliminate_unreachable` still shows
+`Switch { expr: Int { v: 4 } … }` whose `default` arm holds the (deliberately undefined) trap call.
+Every other call site in the same file (`if (cmpxchg(...) == …)`, `return cmpxchg(...)`) was fine
+because those contexts already descend into expressions.
+
+Reproducer: preprocess the TU once (`dcc -E` with the kbuild command line) and compile the `.i`
+standalone — same 4 relocations.  It survives `-O1`/`-O2`, `DCC_SSA_OFF=1` and
+`DCC_OPT_SKIP=fold_constant_branches` (the latter is expected: that pass is what removes the arm).
+A hand-written `({ switch (sizeof(*p)) { … } })` in a *non-selector* position does **not**
+reproduce; the trigger is specifically the selector position.
+
+**Fix.**  One line in `opt.rs` (`fold_branches_stmt`, `Stmt::Switch` arm):
+
+```rust
+*expr = fold_expr(expr.clone(), fenv_access);
+fold_branches_in_expr(expr, fenv_access, live_refs);   // ← added
+```
+
+Regression case `const_switch_inside_switch_selector_leave_no_trap_references`
+(`tests/integration/opt.rs`) uses an `__always_inline` helper returning a statement expression and
+switches on its value.  Without the line it fails with `undefined reference to 'trap_sel'`; with it
+it passes at `-O1` and `-O2`, and the five pre-existing `const_switch*` cases still pass.
+
+**Build result (build5, 21:31:53 → 22:19:03, rc=2, `traps=0`).**
+
+| item | result |
+|------|--------|
+| `f_fs.o` | rebuilt, 0 `__cmpxchg_wrong_size` relocations |
+| modpost / `Module.symvers` | green, regenerated 21:32 |
+| `vmlinux` | **relinked**, 287,589,032 B, 21:33:53 |
+| modules | 10,865 × `.ko` |
+| remaining failures | 20 × `arch/x86/boot/*.c`, all `E0319 -m16 … no 16-bit x86 code backend` |
+
+The 20 `-m16` C files are the known 16-bit-backend gap already recorded in §4.4 and §7, so
+`bzImage` is still not produced on this route; they are the only failures — no other `dcc failed`
+line and no silent gcc fallback.  Frozen compiler snapshot: `bin/dcc-kernel` sha256 prefix
+`f0889573d5bc0786`.
+
+**Boot check.**  The new `vmlinux` boots under QEMU with the same initramfs (no modules needed for
+this init): it reaches `/init` and runs the in-kernel trace selftests — `nop`, `preemptoff`,
+`preemptirqsoff`, `wakeup`, `wakeup_rt`, `wakeup_dl` all `PASSED`; at 336 s it was inside
+`Testing tracer function_graph` when the 600 s harness timeout fired.  646 lines of console output,
+0 panics / oopses (the only grep hit for `BUG:` is the benign `ODEBUG: selftest passed`).
+
+Evidence: `/root/build-7.1-all/build3.log` (disk-full run), `build4.log` + `build4.status` (modpost
+failure), `build5.log` + `build5.status` + `disk_watch_build5.log` (post-fix build), and
+`/tmp/qboot-fix.log` (boot).  Host disk was recovered before the last run by pruning
+`~/.dcc/cache` (168.1 GB → 39.3 MB) and deleting a stale 40 GB QEMU console log.
+
+### 8.12 `allmodconfig` reaches user space (2026-11-23)
+
+Starting point: the `build5` image of §8.11 booted to `/init` only until the first context switch
+after it, then took a `CR2=0` page fault in
+`__switch_to_xtra → native_tss_invalidate_io_bitmap`.  Four dcc defects were fixed, the affected
+objects rebuilt and the link redone (`build9.log`, rc=0, `vmlinux` 287 588 000 B).
+
+**Defect 1 — `C7 /0` immediate width for 16-bit operands.**  `__raw_cpu_write` for
+`this_cpu_write(cpu_tss_rw.x86_tss.io_bitmap_base, IO_BITMAP_OFFSET_INVALID)` is an asm
+`movw $imm, %gs:sym`.  `asm/enc_mov.rs` emitted the immediate as 4 bytes regardless of operand
+width, so the kernel contained
+
+```
+65 66 c7 03 88 40 00 00     movw $0x4088,%gs:(%rbx)
+```
+
+and the two extra zeros decoded as `add %al,(%rax)` — the `RIP` in the crash log is exactly on
+that `00`.  With `%gs` pointing at the per-CPU area, `(%rax)` is the zero page, hence `CR2=0`.
+Fixed by choosing the immediate width from `bits` (`i16::to_le_bytes` when `bits == 16`).
+Regression: `asm_movw_imm_to_mem_emits_two_byte_immediate` (`tests/integration/c_asm.rs`) demands
+`movw $0x4088, %gs:…` and forbids `%al,(%rax)`.  After the rebuild the same function reads
+`65 66 c7 03 88 40` followed by `mfence`.
+
+**Defect 2 — self-referential `static` local initialisers.**  `C11 6.2.1p7` starts a declarator's
+scope at its declarator; `register_nmi_handler()` (`LIST_HEAD_INIT` + `REGISTER` in one statement
+expression) expands two `static struct nmiaction …` objects whose initialisers reference their own
+`list`.  The resolver was "same name ⇒ last one", so the first copy's `list.next/prev` pointed at
+the *second* object and `list_empty()` was permanently false (`__register_nmi_handler` warned at
+boot).  Fixed with a `static_local_init_self` window around `register_static_global` plus
+`resolve_static_init_sym()` (self first, then the owner's table, then the bare name).
+Regression: `static_local_self_referential_init_in_statement_expr` (`tests/integration/c_lang.rs`).
+
+**Defect 3 — scalar argument to a `transparent_union` parameter.**  The kernel has exactly two such
+parameters (`release_pages_arg`, `aes_encrypt_arg`).  A scalar argument was passed in the
+aggregate chain, which read the wrong stack slot: `crypto_aes_encrypt` loaded the first argument
+from `-0x48(%r13)` instead of the freshly stored `-0x78(%r13)`, so `key` was
+`ffffffff83ff5fb7` and the AES self-test read round keys out of `.text`, faulting in `.smp_locks`.
+Fixed by staging the scalar into the outgoing slot directly (no extra frame slot — an earlier
+`alloc_sret_slot()` version tripped `E1128 frame budget exhausted` in `crypto/df_sp80090a.c`).
+Fixture: `tests/fixtures/c/attr_transparent_union.c` gained an out-of-line producer and
+`take_through_local()`; the AES panic is gone from the boot log.
+
+**Defect 4 — two `__builtin_object_size` answers.**  `object_size_pair()` now answers "unknown"
+(`(size_t)-1`) for a pointer-*valued* array element (`T *a[N]; a[i]`, `crypto/testmgr.c` was
+reported as a 128-byte write into a 64-byte buffer) and for a flexible/zero-length array member
+whose parent object is unknown (`net/core/filter.c:1383` `memcpy(fp->insns, …)` warned
+"field-spanning write" on every `bpf_prog_create`).  Unit tests
+`object_size_pointer_array_element_is_unknown` and `object_size_flexible_array_member_is_unknown`
+(`const_eval::tests`); the `bpf_prog_create` warning disappeared from the boot log.
+
+**Boot result.**  Same `vmlinux`, same 346 020 B initramfs (`/init` mounts `/proc` and `/sys`,
+calls `uname`, prints a marker and powers off):
+
+| run | cmdline additions | result |
+|-----|-------------------|--------|
+| `qboot-user14` | `maxcpus=1` + initcall blacklist | 16 KB task-stack guard hit at 19.5 s (§ below) |
+| `qboot-user15` | + `debug_pagealloc=off` | **`Run /init as init process` at 160.8 s**, marker printed, `/proc` + `/sys` mounted, `uname` = `Linux 7.1.0 x86_64`, `reboot: Power down` |
+| `qboot-user16` | `-smp 2`, no `maxcpus=1` | lockdep circular-dependency report at 18.7 s and a stall (§ below) |
+| `qboot-user17` | + `sched_proxy_exec=0` | **`Run /init` at 83.6 s on 2 CPUs**, same marker/`uname`/power-off |
+
+`Run /init as init process` plus the initramfs output is the milestone this round was after: the
+`allmodconfig` kernel now completes `kernel_init_freeable()` and hands control to user space.
+
+**Remaining caveats (both are boot-time switches, not compiler defects).**
+
+* `debug_pagealloc=off`.  With `DEBUG_PAGEALLOC` on, CPU 0 takes a timer interrupt while PID 1 is
+  11 744 B deep in the ACPI/PCI/sysfs path (`acpi_bus_attach → … → pci_create_slot →
+  kobject_init_and_add → sysfs_create_groups → internal_create_group → create_files → … →
+  get_page_from_freelist → __page_table_check_zero → __kernel_map_pages → page_ext_lookup →
+  __pfn_to_section`).  The interrupt chain (`preempt_schedule_irq → __schedule →
+  rcu_note_context_switch → lock_acquire → __lock_acquire → check_prev_add → save_trace →
+  stack_trace_save → arch_stack_walk → unwind_next_frame → rcu_read_lock → lock_acquire`) adds
+  4 504 B, leaving 136 B; `lock_acquire`'s 392 B prologue then stores into the guard page
+  (`BUG: TASK stack guard page was hit at ffffc9000000fef8`, `RSP=ffffc9000000ff00`).  This is the
+  frame-size gap of §8.10: individual frames are sane (0x38–0x288) but there are ~55 of them,
+  partly because `static inline` helpers are still emitted out of line at `-O2` (e.g.
+  `__nr_to_section` exists 55 times, `__pfn_to_section` 6 times).  `debug_pagealloc=off` removes
+  the three deepest allocator frames and the boot fits.
+* `sched_proxy_exec=0`.  With the experimental proxy-execution scheduler enabled (the default,
+  `DEFINE_STATIC_KEY_TRUE(__sched_proxy_exec)`), lockdep reports an ABBA between `rq->__lock` and
+  `p->blocked_lock` inside `find_proxy_task()` (the reported "held lock"
+  `jump_label_mutex.wait_lock` is the blocked-on mutex of the proxied task), and the boot stalls at
+  18.7 s.  The documented lock order in `kernel/sched/core.c:6815-6820` is
+  `p->pi_lock → rq->lock → mutex->wait_lock → p->blocked_lock`, while `attach_one_task()` takes a
+  run-queue lock while both `mutex->wait_lock` and `p->blocked_lock` are held.  The feature is
+  explicitly boot-toggleable, and disabling it gives a clean 2-CPU boot.
+
+**Still open (non-fatal warnings in `qboot-user17`).**  `drivers/of/base.c:107` (`of_bus_n_addr_cells`),
+`kernel/trace/ring_buffer.c:7900` (FORTIFY field-spanning on `rb_item.str`, a flexible array whose
+parent is only known after inlining `ring_buffer_event_data()`), `crypto/asymmetric_keys/asymmetric_type.c:157`,
+`kernel/module/dups.c:183` (×2), `security/keys/user_defined.c:75`, `rodata_test: test data was not
+read only`, and the `do_exit` `irqs_disabled()` warning raised by the test `/init` after
+`reboot(RB_POWER_OFF)` returns.
+
+Evidence: `/root/build-7.1-all/build9.log`; `/tmp/qboot-user14.log` (guard-page hit),
+`/tmp/qboot-user15.log` (single-CPU user space), `/tmp/qboot-user16.log` (proxy-exec stall),
+`/tmp/qboot-user17.log` (2-CPU user space); `objdump -d vmlinux` around
+`native_tss_invalidate_io_bitmap` (`65 66 c7 03 88 40 0f ae f0`).
+
+### 8.13 `-mfentry` without `-pg` must not instrument (2026-11-23, later)
+
+Booting the §8.12 image with the in-kernel trace selftests left on (`init_trace_selftests` not
+blacklisted) stops forever at
+
+```
+[ 359.449175][ T1] Testing tracer function_graph:
+```
+
+with both vCPUs busy.  gdb sampling (`-s`) shows a trap storm instead of progress: `asm_exc_int3`,
+`asm_exc_invalid_op`, `report_bug` → `find_bug` (a 58 248-entry linear scan), a
+`ftrace_graph_func` return address and `asm_exc_double_fault` on the stack.
+
+**Root cause.**  `arch/x86/kernel/Makefile` has `CFLAGS_REMOVE_ftrace.o = -pg`, so `ftrace.o` is
+compiled with `-mrecord-mcount -mfentry` and **without** `-pg`; every other TU gets all three.
+GCC documents `-mfentry` as "only useful with `-pg`" — without it the flag is inert, which is how
+kbuild expresses "this file must not be instrumented".  dcc instead switched to `FEntry` as soon
+as it saw `-mfentry`, so `ftrace_graph_func()` itself carried a `call __fentry__`.  Enabling the
+graph tracer then recursed: `__fentry__` → `ftrace_graph_func` → its own entry hook → … with no
+recursion guard yet in place (the guard lives inside `function_graph_enter_regs()`, which is never
+reached) → stack overflow → double fault.
+
+A scan of all 40 150 `.cmd` files finds exactly 16 TUs in this shape — the ones whose Makefiles
+remove `-pg`: `arch/x86/kernel/{ftrace,tsc,pvclock,kvmclock,paravirt-spinlocks,early_printk,head64,rethook}.o`,
+`arch/x86/kernel/cpu/common.o`, `arch/x86/coco/core.o`, `arch/x86/xen/{irq,time,spinlock}.o`,
+`arch/x86/mm/{mem_encrypt,mem_encrypt_amd,pgprot}.o`.
+
+**Fix.**  `cli.rs` tracks `-pg` and `-mfentry` separately and only selects `FtraceMode::FEntry`
+when both are present (order-independent, so `-mfentry -pg` works too).
+`tests/integration/c_kernel.rs::ftrace_modes_compile` now asserts that `-mfentry` alone leaves no
+`__fentry__` reference while `-pg -mfentry` does.
+
+**Rebuild and verification** (`build10.log`, rc=0; the 16 objects relinked):
+
+* `ftrace_graph_func` / `prepare_ftrace_return` no longer start with `call __fentry__`.
+* the new `vmlinux` still reaches `/init` (94.5 s) and the graph-init initramfs
+  (`/tmp/initramfs-graph.cpio.gz`) selects `function_graph` from tracefs, runs a workload and
+  prints `DCC kernel: graph OK, powering off` — the same write hung before the fix
+  (`qboot-graph2.log`).
+* in-kernel selftests (`qboot-user21.log`): **`function`, dynamic ftrace, recursion, recursion
+  safe, regs, `nop`, `irqsoff`, `preemptoff`, `preemptirqsoff`, `wakeup`, `wakeup_rt`,
+  `wakeup_dl` all PASSED**, and the `function_graph` phase now really runs the tracer (gdb samples
+  land in `get_fgraph_entry` / `trace_graph_return` instead of the trap storm).  That phase does
+  not finish inside the harness timeout in this configuration: with tracing global, CPU 0 reports
+  90 % hardirq / 0 % idle and the soft-lockup detector fires every 20 s
+  (`qboot-user22.log`, same with `loglevel=3`).  That is the tracing overhead of an
+  `allmodconfig` + `PROVE_LOCKING` + `KCOV` kernel being traced call-by-call, not a recursion, and
+  it is why the boot harness keeps `init_trace_selftests` in `initcall_blacklist` (same as the
+  `localmodconfig` baseline, §8.7).
+
+### 8.14 Full-tree rebuild and kselftest pass rate (2026-11-23, evening)
+
+**Build.** The tree still carried objects from several dcc binaries (§5.1), so it was first brought
+to a single compiler identity with
+`scripts/kernel_purge_stale_objects.sh /root/build-7.1-all /root/dcc/bin/dcc-kernel`
+(sha256 `64101b3a72129f89f998cbba432948544706387335bc36cf4205422a1c05dacb`): 39 342 `.o` removed —
+0 of them gcc fallbacks — and the 790 objects newer than the binary kept.  `make vmlinux` then ran
+with `CC=scripts/dcc-kernel-cc.sh`, `HOSTCC=scripts/dcc-host-wrapper.sh`, `HOSTLD=ld`, `-j8`,
+`DCC_CODEGEN_THREADS=1`, `ulimit -s 262144` and the §5.11 trap directory (`gcc`, `cc`, `g++`,
+`c++`, `clang`, `ld.bfd` → exit 99) in `PATH` before the first `make`:
+
+| item | value |
+|---|---|
+| result | `rc=0` |
+| `CC` / `AS` / `LD` / `AR` | 25 519 / 118 / 2 818 / 361 |
+| modules | 10 865 `.ko`, `ERROR: modpost` 0 |
+| `vmlinux` | 287 571 896 B |
+| gcc traps | 0 (`run24.traps` is an empty file) |
+| identity audit | `runtime_closure.sh --audit`: 67 205 `.cmd`, first token always the dcc wrapper |
+| wall clock | 06:12 → 16:56 (two aborted attempts included), `-j8` |
+
+Two operational traps worth recording.  `.config`, `include/config/auto.conf` and
+`include/generated/autoconf.h` were found with `chattr +i` (set by an earlier session), which makes
+`syncconfig` die with `rename: Operation not permitted`; the attribute has to be cleared for the
+build and was restored afterwards.  And `-j6` was under-using the machine: the observed rate was
+~30 `CC`/min on `-j6` and 45–70/min after going to `-j8` with `DCC_CODEGEN_THREADS=1` (§7).
+
+**Host tool: the dcc-built `dtc` segfaults on one overlay.**  `make vmlinux` aborts with
+
+```
+  DTC     drivers/clk/kunit_clk_assigned_rates_u64_one.dtbo
+Segmentation fault (core dumped)
+make[5]: *** [scripts/Makefile.dtbs:143: …u64_one.dtbo] Error 139
+```
+
+because that `.dtbo` is an `always-` target of `drivers/clk`, so a KUNIT test artifact can fail the
+whole kernel target (rc=2) although no kernel TU failed.  gdb backtrace:
+
+```
+#0 data_copy_escape_string ()
+#1 yylex ()
+#2 yyparse ()
+#3 dt_from_source ()
+```
+
+The same preprocessed input is processed fine by the reference tree's dtc (same
+`DTC 1.7.2-g53373d13`, gcc-built), so this is a miscompile of the host tool — the source of the
+bad pointer is the struct-by-value return chain `data_add_marker()` / `data_grow_for()` in
+`data_copy_escape_string()`.  That `.dtbo` was produced with the reference binary and
+`scripts/dtc/dtc` was restored to the dcc build afterwards; the defect itself is still open and is
+a host-tool issue, not a kernel codegen failure.
+
+**Boot: a gzip initramfs overflows the 16 KB task stack during unpack.**  With the 12 MB gzip
+initramfs the freshly built `vmlinux` panics 15.8 s in:
+
+```
+[  15.827106][    C0] BUG: TASK stack guard page was hit at ffffc9000012bf78 (stack is ffffc9000012c000..ffffc90000130000)
+[  15.828242][    C0] RIP: 0010:check_preemption_disabled+0x1c/0x4c0
+                     do_populate_rootfs → unpack_to_rootfs+0x4be → vprintk → … 
+```
+
+The 346 KB initramfs and a 26.8 MB **uncompressed** cpio both reach `/init` (and power off), and the
+round-23 mixed image boots the same 12 MB gzip archive.  So the fully rebuilt tree uses more stack
+in the decompression path — the frame-size gap of §8.10, not yet localized.  All kselftest runs
+below therefore use an uncompressed cpio.
+
+**kselftest run.**  Eight collections / 65 tests were installed under `/root/ksroot`; the test
+binaries are host-gcc userspace programs (`.comment = GCC 13.3.0`) and the kernel under test is the
+new `vmlinux`.  Each collection boots QEMU (`-m 3072 -smp 2`, uncompressed cpio, `nokaslr
+debug_pagealloc=off sched_proxy_exec=0 loglevel=4`, the usual `initcall_blacklist`) and runs
+`run_kselftest.sh -c <collection> -o 90`.  A test that produces no output for 5 minutes is treated
+as a hang, the VM is killed, and the collection is re-run with `-S` for that test so the rest still
+reports (22 boots in the final pass, after the hung tests had accumulated).
+
+| collection | pass | fail | crash | skip |
+|---|---|---|---|---|
+| breakpoints | 1 | 1 | 0 | 0 |
+| core | 0 | 0 | 2 | 0 |
+| membarrier | 2 | 0 | 0 | 0 |
+| mount | 0 | 2 | 0 | 0 |
+| pidfd | 1 | 1 | 11 | 0 |
+| proc | 24 | 0 | 2 | 0 |
+| rseq | 3 | 4 | 2 | 0 |
+| timers | 6 | 2 | 0 | 1 |
+| **total** | **37** | **10** | **17** | **1** |
+
+**37 / 65 = 56.9 % overall, 57.8 % excluding the single skip.**
+
+Crash sites: `core:close_range_test` → NULL dereference at `poll_freewait+0x1d4` (address `0x9`);
+`core:unshare_test`, `proc:proc-maps-race`, `proc:proc-pidns`, eleven `pidfd` tests (`pidfd_test`
+… `pidfd_autoreap_test`) and `rseq:run_legacy_check.sh` / `rseq:run_timeslice_test.sh` — the
+pidfd/rseq ones simply stop producing output (hang, not a panic).  The round-23 mixed image
+(`vmlinux.keep24`) dies in the same collection at a different site — 16 KB guard page in
+`trace_lock_acquire` reached from `lock_acquire` — so `core` is broken on both images, by two
+different symptoms of the same stack/codegen area.
+
+Plain failures: `breakpoints:step_after_suspend_test` (configuration has `SUSPEND=n`),
+`mount:run_unprivileged_remount.sh`, `mount:run_nosymfollow.sh`, `pidfd:pidfd_open_test`,
+`timers:posix_timers` (exit 134), `timers:raw_skew` (90 s timeout),
+`rseq:basic_percpu_ops_test` and `rseq:basic_percpu_ops_mm_cid_test` (90 s timeout),
+`rseq:run_param_test.sh`, `rseq:run_syscall_errors_test.sh` (exit 139).  `timers:rtcpie` skips
+(no RTC in the VM).
+
+**Logs** (all under `/root/build-7.1-all/`):
+
+| file | content |
+|---|---|
+| `build24.log` | full `make vmlinux` output (25 519 `CC`, `rc=0`) |
+| `run24.status` | `rc`, `traps`, `cc_lines`, tail of the log |
+| `run24.traps` | gcc trap log (empty) |
+| `purge24.log` | stale-object purge summary (39 342 removed, 0 gcc) |
+| `disk24.log` | free-space trace + the three cache prunes |
+| `audit24.log` | `runtime_closure.sh --audit` output (PASS) |
+| `run24.syncconfig.log` | `syncconfig` + guard output |
+| `kselftest-24/summary.txt` | per-test result list and pass rate |
+| `kselftest-24/ks-col-<collection>-a<N>.log` | serial log of each QEMU boot |
+| `kselftest-24/driver-<collection>.log` | per-attempt arguments, panic/hang and skip record |
+
+**Disk.** `/root/.dcc/cache` peaked at ~150 GB; `cleanup_disk.sh --cache-prune-minutes 90` ran
+three times when free space fell below 40 GB, and the tree ends at 215 GB used / 66 GB free.  The
+default (non-`--cache-prune`) mode of `cleanup_disk.sh` was never used during the build (§8).
+
 

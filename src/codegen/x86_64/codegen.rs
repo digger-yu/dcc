@@ -148,6 +148,9 @@ pub struct Codegen {
     /// `abi::layout::cx_band_reserve`，判据来源见 `LateNeed::needs_cx_band`）。
     /// 与 `max_vec_bytes` 同一趟规划写下，逐函数复位。
     pub needs_cx_band: bool,
+    /// 本函数出现过的最宽复数/虚数字节数（`cx_band_reserve` 的定尺输入，
+    /// 判据来源见 `LateNeed::max_cx_bytes`）。与 `max_vec_bytes` 同一趟规划写下。
+    pub max_cx_bytes: usize,
     /// 本函数里嵌套最深的位域 RMW 链层数（BF RMW 带的尺寸输入，单源于
     /// `abi::layout::bf_rmw_band_reserve`）。与 `max_vec_bytes` 同一趟规划写下。
     pub bf_rmw_max_depth: usize,
@@ -524,6 +527,18 @@ pub struct Codegen {
     /// 预注册 static local 期间该变量的**属主函数名**：`&&label` 初始化式的标签
     /// 命名空间（见 `c_label_to_asm`）。只在 `register_static_global` 调用期间非空。
     pub static_local_label_owner: Option<String>,
+    /// 正在为其发射初始化式的 static local 自身：(源码名, mangled 名)。
+    ///
+    /// 与 `static_local_label_owner` 同窗口（`register_static_global` 期间）。
+    /// 存在理由：C11 6.2.1p7 —— 声明符的作用域在声明符**结束处**开始，因此
+    /// 初始化式里的同名标识符指的就是**这个正在定义的对象**。而
+    /// `static_local_map.resolve()` 只会「同名取最后一个」：内核
+    /// `register_nmi_handler()` 的语句表达式宏在 `kgdb_arch_init()` 里展开两次，
+    /// 两份 `static struct nmiaction kgdb_nmi_handler_na` 的初始化式
+    /// `.list = LIST_HEAD_INIT(kgdb_nmi_handler_na.list)` 都自引用，结果第一份的
+    /// `list.next/prev` 指到了**第二份**头上 ⇒ `list_empty()` 恒假，启动期
+    /// `__register_nmi_handler` 发 WARN，链表随后串错对象。
+    pub static_local_init_self: Option<(String, String)>,
     pub current_func_ret_ty: Type,   // 当前函数的返回类型
     pub current_no_instrument: bool, // 当前函数标了 __attribute__((no_instrument_function))
     /// 静态局部变量分析 pass 的结果 (由 compile() 预计算，后端消费)
@@ -1246,6 +1261,7 @@ impl Codegen {
             late_slot_budget: 0,
             max_vec_bytes: 0,
             needs_cx_band: false,
+            max_cx_bytes: 0,
             bf_rmw_max_depth: 0,
             vec_perm_level: 0,
             late_slot_used: 0,
@@ -1352,6 +1368,7 @@ impl Codegen {
             nested_func_rename_counter: 0,
             current_func_name: String::new(),
             static_local_label_owner: None,
+            static_local_init_self: None,
             current_func_ret_ty: Type::Int,
             static_local_map: crate::static_locals::StaticLocalMap::default(),
             static_visible: HashMap::new(),
@@ -1832,10 +1849,21 @@ impl Codegen {
                     self.rodata.push(0);
                 }
                 let offset = self.rodata.len() as u64;
-                // 字符串字面量初始化指针 (char *s = "hello"): 字符串进 rodata 池,
-                // 指针槽写入字符串 rodata 偏移 (占位), resolve 阶段修补为绝对地址。
+                // 字符串字面量初始化指针 (char *s = "hello" / void *p = &"hello"):
+                // 字符串进 rodata 池, 指针槽写入字符串 rodata 偏移 (占位),
+                // resolve 阶段修补为绝对地址。`&"x"` 与退化后的 `"x"` 是同一
+                // 地址 (C11 6.5.3.2p3)，静态槽里必须写同一个 rodata 偏移；
+                // 内核 `STATIC_LOCKDEP_MAP_INIT` 的 `.key = &"file:line"` 依赖它。
+                let init_str = v
+                    .init
+                    .as_ref()
+                    .map(crate::const_eval::unwrap_string_cast)
+                    .and_then(|e| match e {
+                        Expr::String { data, .. } => Some(data),
+                        _ => None,
+                    });
                 if matches!(&v.ty, Type::Ptr(_)) {
-                    if let Some(Expr::String { data, .. }) = &v.init {
+                    if let Some(data) = init_str {
                         // 1. 预留 8 字节指针槽 (offset 处)
                         self.rodata.extend_from_slice(&[0u8; 8]);
                         // 2. 字符串追加到 rodata 末尾 (池化去重)
@@ -3646,6 +3674,7 @@ mod tests {
         cg.frame_layout = LayoutMap::resolve(&FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 512,
             // 晚分配带与本用例无关（测的是 spill 翻译点），传 0 保持原有坐标
             late_slots: 0,
@@ -3735,6 +3764,7 @@ mod tests {
         cg.frame_layout = LayoutMap::resolve(&FramePlan {
             temp_slots: 2,
             cs_slots: 4,
+            top_cell: true,
             var_bytes: 128,
             late_slots: 2,
             sret_need: 64,

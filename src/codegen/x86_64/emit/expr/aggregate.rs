@@ -1080,6 +1080,13 @@ impl Codegen {
                     // the source address for the copy.
                     self.gen_expr(rhs, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (compound lit temp address)
+                } else if matches!(rhs, Expr::Assign { .. }) {
+                    // 聚合赋值的表达式值 = 结果对象地址（见本函数 1041-1043 行），
+                    // 与 CompoundLit / sret 调用同构：直接拿 rax 当源地址。
+                    // 走通用路径会把「地址的低 32 位」当值物化 ——
+                    // `new->suid = new->uid = kuid` 因此把指针写进 cred。
+                    self.gen_expr(rhs, Self::EVAL_BASE);
+                    self.mov(6, 0); // rsi = rax (内层赋值的结果对象地址)
                 } else if self.gen_lvalue_addr(rhs, 6) {
                     // 右值本身就是一个内存对象（`y = x` 剥掉 `+0` 后就是 `x`）：
                     // `gen_lvalue_addr` 已经把它的地址发到 rsi（同文件第 73 行用的同一个助手），
