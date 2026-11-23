@@ -747,14 +747,29 @@ struct DecltypeFnSig {
 }
 
 /// D317: 预折趟的函数签名表 (名 → 各重载)。
+///
+/// 键有**两种拼写**, 同一枚签名两份都登记:
+/// * 命名空间限定名 (`cxx14::test_return_type_deduction::f`) —— 使用点在命名空间
+///   体内时按 `InstPoint::ns` 链由内向外查, 命中的第一层就是
+///   [basic.lookup.unqual]/1「内层声明隐藏外层」的答案;
+/// * 裸名 —— 回退路: 类体内的链被 [`RefSink::suspend_ns_chain`] 截断, 而
+///   `inline namespace` 的成员经隐式 using-directive 在包围命名空间里也可见,
+///   这些场合只能按裸名问。
+///
+/// 不做限定键时, 全 TU **不同命名空间**的同名函数会并成一个候选集:
+/// GCC `configure` C++14 探针里 `cxx11::test_rvalue_references::f` (三枚不同
+/// 返回类型) 与 `cxx14::test_return_type_deduction::f` (auto) 同叫 `f`,
+/// `decltype(f(x))` 因候选打平而折不出, `is_same<int, decltype(f(x))>` 于是
+/// 匹配主模板、`value = false`, 断言判假。
 fn build_decltype_fn_sigs(decls: &[CppDecl]) -> HashMap<String, Vec<DecltypeFnSig>> {
     let mut out = HashMap::new();
-    collect_decltype_fn_sigs(decls, &mut out);
+    collect_decltype_fn_sigs(decls, "", &mut out);
     out
 }
 
 fn collect_decltype_fn_sigs(
     decls: &[CppDecl],
+    prefix: &str,
     out: &mut HashMap<String, Vec<DecltypeFnSig>>,
 ) {
     for d in decls {
@@ -766,7 +781,16 @@ fn collect_decltype_fn_sigs(
                 body,
                 trailing_ret_type,
                 ..
-            } => push_decltype_fn_sig(out, name, ret, params, body, trailing_ret_type.as_ref(), &[]),
+            } => push_decltype_fn_sig(
+                out,
+                prefix,
+                name,
+                ret,
+                params,
+                body,
+                trailing_ret_type.as_ref(),
+                &[],
+            ),
             CppDecl::Template { params: targs, decl, .. } => {
                 if std::env::var_os("DCC_D317_DEBUG").is_some() {
                     eprintln!(
@@ -806,6 +830,7 @@ fn collect_decltype_fn_sigs(
                 {
                     push_decltype_fn_sig(
                         out,
+                        prefix,
                         name,
                         ret,
                         params,
@@ -815,11 +840,18 @@ fn collect_decltype_fn_sigs(
                     );
                 }
             },
-            CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
-                collect_decltype_fn_sigs(body, out)
+            CppDecl::Namespace { name, body } | CppDecl::InlineNamespace { name, body } => {
+                // 匿名命名空间的成员经隐式 using-directive 在包围作用域里可见
+                // ([namespace.unnamed]/1), 它的名字不进限定键 —— 前缀原样下传。
+                let child = match name.as_deref() {
+                    Some(n) if prefix.is_empty() => n.to_string(),
+                    Some(n) => format!("{prefix}::{n}"),
+                    None => prefix.to_string(),
+                };
+                collect_decltype_fn_sigs(body, &child, out)
             },
-            CppDecl::ExportBlock(body) => collect_decltype_fn_sigs(body, out),
-            CppDecl::RawExternC(_, body) => collect_decltype_fn_sigs(body, out),
+            CppDecl::ExportBlock(body) => collect_decltype_fn_sigs(body, prefix, out),
+            CppDecl::RawExternC(_, body) => collect_decltype_fn_sigs(body, prefix, out),
             _ => {},
         }
     }
@@ -827,6 +859,7 @@ fn collect_decltype_fn_sigs(
 
 fn push_decltype_fn_sig(
     out: &mut HashMap<String, Vec<DecltypeFnSig>>,
+    prefix: &str,
     name: &str,
     ret: &MangleType,
     params: &[(String, MangleType)],
@@ -841,13 +874,21 @@ fn push_decltype_fn_sig(
     if !body.is_decl {
         collect_returns_from_body(body, &mut returns);
     }
-    out.entry(name.to_string()).or_default().push(DecltypeFnSig {
+    let sig = DecltypeFnSig {
         params: params.to_vec(),
         ret: ret.clone(),
         trailing: trailing.cloned(),
         returns,
         tpl_params: tpl_params.to_vec(),
-    });
+    };
+    // 限定键供命名空间内的使用点按链精确查找 (见 `build_decltype_fn_sigs`
+    // 的注释); 裸名键保留为回退路。
+    if !prefix.is_empty() {
+        out.entry(format!("{prefix}::{name}"))
+            .or_default()
+            .push(sig.clone());
+    }
+    out.entry(name.to_string()).or_default().push(sig);
 }
 
 fn collect_returns_from_body(body: &CppBody, out: &mut Vec<CppExpr>) {
@@ -9882,6 +9923,38 @@ impl RefSink {
         }
     }
 
+    /// D(cc1-configure): 按使用点的词法命名空间链取「这个名字能看见哪些签名」。
+    ///
+    /// [basic.lookup.unqual]/1: 未限定查找由内向外逐层进行, **第一个**含该名字的
+    /// 作用域决定候选集 —— 外层的同名声明被内层隐藏, 不许并进来。所以这里沿
+    /// `point.ns` (外层→内层) 反向走, 问限定键 (`a::b::f`); 只有整条链都没有
+    /// 时, 才退回裸名键 (类体内链被截断、`inline namespace` / `using` 引入的
+    /// 声明、全局函数这些场合的既有行为)。
+    ///
+    /// 链上的命名空间用 `InstPoint::ns` 而不是 `fn_lookup_ns`: 后者只在改写走查
+    /// 的函数体里置位, 预折趟在**声明层**走查时恒为 `None`。
+    fn fn_sigs_in_scope(&self, name: &str) -> Option<&Vec<DecltypeFnSig>> {
+        let table = self.fn_sigs.as_ref()?;
+        if !self.point.ns.is_empty() {
+            let mut prefix = String::new();
+            for i in (0..self.point.ns.len()).rev() {
+                prefix.clear();
+                for (k, (ns, _)) in self.point.ns[..=i].iter().enumerate() {
+                    if k > 0 {
+                        prefix.push_str("::");
+                    }
+                    prefix.push_str(ns);
+                }
+                prefix.push_str("::");
+                prefix.push_str(name);
+                if let Some(v) = table.get(&prefix) {
+                    return Some(v);
+                }
+            }
+        }
+        table.get(name)
+    }
+
     /// [over.call]: 对一个**裸名**可调用实体求调用结果的类型。
     ///
     /// 只处理「形参个数一致」的候选; 存在多枚时按实参类型与代入后形参类型的
@@ -9898,7 +9971,7 @@ impl RefSink {
             return None;
         }
         let dbg = std::env::var_os("DCC_D317_DEBUG").is_some();
-        let sigs = match self.fn_sigs.as_ref().and_then(|m| m.get(name)) {
+        let sigs = match self.fn_sigs_in_scope(name) {
             Some(s) => s,
             None => {
                 if dbg {

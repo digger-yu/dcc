@@ -11668,3 +11668,18 @@ fn cpp_variadic_static_const_fold_dependency_in_namespace() {
     let src = include_str!("../fixtures/cpp/template_variadic_static_const_fold.cpp");
     cpp_gcc_cross_check("cpp-variadic-static-const-fold", src);
 }
+
+/// D(cc1-configure): `decltype(...)` 作模板实参时, 操作数里的未限定调用必须按
+/// **书写点所在的命名空间**折成具体类型, 实参才参与特化身份判定.
+///
+/// 修前预折趟的签名表只按裸名索引: `other::f` (三枚不同返回类型) 与
+/// `target::f` (auto) 并成一个候选集, `decltype(f(x))` 因候选打平折不出,
+/// `is_same<int, decltype(f(x))>` 匹配主模板 (`value = false`) ⇒
+/// `static assertion failed` (GCC `configure` C++14 探针的
+/// `cxx14::test_return_type_deduction`).
+#[test]
+#[cfg(unix)]
+fn cpp_decltype_template_arg_uses_written_namespace() {
+    let src = include_str!("../fixtures/cpp/template_decltype_arg_scope.cpp");
+    cpp_gcc_cross_check("cpp-decltype-arg-scope", src);
+}
