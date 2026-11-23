@@ -3954,6 +3954,26 @@ impl<'a> TplResolver<'a> {
         // 是这一步的唯一入口), key / 实例名 / typedef 展开三处才从同一份实参表出发。
         let folded = self.reg.normalize_template_id(name, args);
         let args = folded.as_slice();
+        // [temp.res]/1: 形参名不是类型。扫模板**定义**体时未代入的形参会被当成实参排进
+        // 实例化队列 —— `vec.h:1093` 的 `static_assert (std::is_trivially_copyable<T>::value)`
+        // 就是这一形。那不是任何特化, 也永远不会被真正的使用点请求 (真正的
+        // `vec<parameter::type_enum, …>` 带的是代入后的类型)。
+        //
+        // 它不只是垃圾: `push_out` 给它记的落位上界会被 D244 沿依赖边**下传**给每一个
+        // 依赖它的 vec 实例 (实测 `cap-relax … __dcc_template_vec_parameter_type_enum_… <=
+        // 4094`), 把 `vec<parameter::type_enum, va_heap, vl_embed>` 拉到 `parameter`
+        // 之前, 布局 `alignas (T)` 时报 `unknown class type: parameter::type_enum`
+        // (genrecog)。判据复用 [`mentions_dep_param`] (整名 / 限定名首段命中形参名,
+        // 与折叠侧同一口径), 不另立一套。
+        if args
+            .iter()
+            .any(|a| mentions_dep_param(&self.reg.formal_param_names, a))
+        {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] skip-dependent-inst class {} args={:?}", name, args);
+            }
+            return;
+        }
         // D264: 实参里有本项体内的块作用域类型名 ⇒ 这个特化不属于本 TU, 不生成。
         if self.refs_body_local_type(args) {
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
@@ -6477,26 +6497,33 @@ impl<'a> TplResolver<'a> {
                 Some(p) => &head[p + 2..],
                 None => head,
             };
-            return match self
-                .env
-                .class_typedefs
-                .get(head_short)
-                .and_then(|m| m.get(tail))
-            {
-                Some(Some(t)) => AliasStatus::Resolved(t.clone()),
-                Some(None) => AliasStatus::Unresolvable,
-                // 头段类根本没进表 (函数体内局部类 / 未实例化偏特体等不覆盖形态):
-                // 若末段名在本 TU 里**确实是某个类的成员别名**, 就不敢断言「这不是别名」
-                // —— 同一个短名可能属于另一个未登记的类, 拼不拼得对无法判定 -> 保守不可解析。
-                None if self.env.alias_names.contains(tail) => AliasStatus::Unresolvable,
-                None => AliasStatus::NotAnAlias,
-            };
+            // [class.member.lookup]/1-2: 限定符类**继承来的**成员别名同样可见。
+            // 派生类的基类是类模板实例时 (`nf_direct : pointer_hash<const char>`),
+            // 别名登记在实例基类的表项里 (`__dcc_template_pointer_hash_q_c_char::
+            // value_type`), 派生类自己没有这一格。只查 `class_typedefs[head_short]`
+            // 会落到「不可解析」, TplResolver 因此不折 `nf_direct::value_type` ⇒
+            // 含它的调用 (`std::move (x)`) 实参类型未知 ⇒ 整个实例体留给 sema, 而
+            // sema 的命名空间作用域里没有函数模板名 ⇒ `'move' not found in qualified
+            // name` (gentarget-def 的 `hash_table::expand`)。
+            // 链用**实例感知**的那一条真源 [`Self::class_and_bases`]: 基类写成
+            // (名, 实参) 时由注册表换算成实例键, 与成员名表 / 成员模板属主同一口径。
+            let chain = self.class_and_bases(head_short);
+            return self.member_alias_in_chain(&chain, tail);
         }
-        // 裸名: 沿当前类作用域链上溯 (非限定名查找语义), 多层都给目标时要一致
+        // 裸名: 沿当前类作用域链上溯 (非限定名查找语义)
+        self.member_alias_in_chain(alias_scope, bare)
+    }
+
+    /// [`Self::member_alias_status`] 在一条类作用域链上的查找 —— 限定名的头段链与
+    /// 当前类链共用这一份规则 (两条入口不会随时间长出两个口径)。
+    ///
+    /// 多层同名且目标不同 => 不可解析; 显式 `using Base::x;` 登记成 `Some(None)`
+    /// (目标在别的类里, 本表拿不到) 同样不可解析, 而不是被当成「不是别名」照常 bake。
+    fn member_alias_in_chain(&self, chain: &[String], member: &str) -> AliasStatus {
         let mut found: Option<MangleType> = None;
         let mut saw_conflict = false;
-        for c in alias_scope {
-            match self.env.class_typedefs.get(c).and_then(|m| m.get(bare)) {
+        for c in chain {
+            match self.env.class_typedefs.get(c).and_then(|m| m.get(member)) {
                 // 该类没有这个成员别名: 沿链继续上溯
                 None => {},
                 // 有, 但并集时发现跨作用域同名给出不同目标 -> 不可解析
@@ -6540,7 +6567,7 @@ impl<'a> TplResolver<'a> {
             // (`tpl_id (s.v)` 在全局作用域、`v : S::vt`) -> 不可解析, 而不是「不是别名」。
             // 否则两条判定会**两边都不拦** (调用点链为空时既折不动、也不判依赖),
             // 裸别名名照旧被 bake 进伪实体签名 = D114 原症状在非成员调用点原样存活。
-            None if self.env.alias_names.contains(bare) => AliasStatus::Unresolvable,
+            None if self.env.alias_names.contains(member) => AliasStatus::Unresolvable,
             None => AliasStatus::NotAnAlias,
         }
     }
@@ -9338,6 +9365,43 @@ impl RefItem {
     }
 }
 
+/// [basic.scope.block] + [dcl.typedef]/1: 按词法作用域栈把块作用域别名折成目标类型
+/// (含嵌套位置)。
+///
+/// 复用 [`crate::cpp::template::substitute_type`] 作为唯一的「名字→类型」代入实现:
+/// 它覆盖 Template/TplMember/Pointer/Array/NtExpr 等全部复合形态, 这里只负责把别名
+/// 表摊成参数表并迭代到不动点 (别名链 `typedef A B; typedef B C;`), 深度上限只防
+/// 自指别名。收集侧 ([`RefSink`]) 与重写侧 ([`TplEnv`]) **共用这一份** —— 别名不是
+/// 类型身份的一部分, 两侧若各折一套, 同一个特化就会算出两个实例名。
+fn expand_alias_scopes(
+    scopes: &[HashMap<String, MangleType>],
+    ty: &MangleType,
+) -> MangleType {
+    if scopes.iter().all(|s| s.is_empty()) {
+        return ty.clone();
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut targets: Vec<MangleType> = Vec::new();
+    // 逆序 = 内层优先; 同名的外层声明不再进入参数表 ([basic.scope.hiding])。
+    for scope in scopes.iter().rev() {
+        for (n, t) in scope {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.clone());
+                targets.push(t.clone());
+            }
+        }
+    }
+    let mut cur = ty.clone();
+    for _ in 0..8 {
+        let next = crate::cpp::template::substitute_type(&cur, &names, &targets);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 struct RefSink {
     /// 当前使用点 (top 由触发它的顶层声明给定, ns 随下降逐段延长)
     point: InstPoint,
@@ -9538,29 +9602,7 @@ impl RefSink {
     /// 这里只负责按词法作用域把别名表摊成参数表, 并迭代到不动点 (别名链
     /// `typedef A B; typedef B C;`)。深度上限只防自指别名。
     fn expand_local_aliases(&self, ty: &MangleType) -> MangleType {
-        if self.local_aliases.iter().all(|s| s.is_empty()) {
-            return ty.clone();
-        }
-        let mut names: Vec<String> = Vec::new();
-        let mut targets: Vec<MangleType> = Vec::new();
-        // 逆序 = 内层优先; 同名的外层声明不再进入参数表 ([basic.scope.hiding])。
-        for scope in self.local_aliases.iter().rev() {
-            for (n, t) in scope {
-                if !names.iter().any(|x| x == n) {
-                    names.push(n.clone());
-                    targets.push(t.clone());
-                }
-            }
-        }
-        let mut cur = ty.clone();
-        for _ in 0..8 {
-            let next = crate::cpp::template::substitute_type(&cur, &names, &targets);
-            if next == cur {
-                break;
-            }
-            cur = next;
-        }
-        cur
+        expand_alias_scopes(&self.local_aliases, ty)
     }
 
     /// D264: 展平当前所有层里可见的块作用域类型名, 交给 [`TplResolver`] 在

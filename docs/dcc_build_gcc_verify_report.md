@@ -1120,27 +1120,32 @@ added more `gcc/build/*.o` objects (`sort`, `errors`, `genhooks`, `gengenrtl`,
   `genhooks.cc` until fixed.
 
 Current state: the 22 `gcc/build/*.o` objects from round three still build; of the
-14 failing generator TUs, **five now build** (`rtl`, `genattrtab`, `genautomata`,
-`genemit`, `genpreds`) after the fixes recorded in the ledger's round 13:
+14 failing generator TUs, **eight now build** (`rtl`, `genattrtab`, `genautomata`,
+`genemit`, `genpreds`, `gensupport`, `read-rtl`, `gentarget-def`).  The first five
+came from round 13's fixes (recorded in the ledger); round 14 added:
 
-* expression-position `T (x)` now registers the constructor-template demand
-  (`poly_uint64 (*offset)` in `rtl.h:4613`);
-* static initializers fold ternary operands (`rtx_code_size[]` in `rtl.cc:125`);
-* whole-aggregate assignment to static storage is a width-carrying store
-  (`transform_time = create_ticker ()` in `genautomata.cc`);
-* function-pointer array declarators (`rtx (*const fns[]) (rtx)`) and the
-  statement-start gate for them (`genattrtab.cc:1494`);
-* string literals deduce `const char *`, and non-cv `T&` deduction keeps the
-  argument's top-level cv (`genpreds.cc:1665`).
+* `<string>::find (const char *)` / `find (const char *, size_t)` and
+  address-of a prefix increment (`&(++p)` is the operand object) — `gensupport`;
+* range-based `for` over a braced-init-list materialises a hidden `const T[N]`
+  and iterates element pointers — `read-rtl`;
+* member typedefs and nested class names inherited through a **template-instance**
+  base (`nofree_string_hash::value_type`, `state::range`), plus the
+  instance-aware base chain in the deduction-side member-alias lookup —
+  `gentarget-def` and part of `genrecog`;
+* instantiation requests whose arguments still name a formal template parameter
+  are dropped, so they cannot pull real instances before their enclosing class
+  (the `std::is_trivially_copyable<T>` request used to cap every `vec`
+  instantiation at index 4094) — `genrecog`;
+* anonymous aggregate members (`union { … } u;`) now take the access level of
+  their declaration instead of the class default — `genrecog`.
 
-Six generator TUs still fail, each at a **deeper first error** than before:
-`genoutput` (`binding reference of type 'machine_mode &' to 'const machine_mode'`
-in `inchash::hash::add_object`), `genrecog` (`alignas (T)` with a nested enum of
-a class emitted later), `gensupport` (`cannot convert 'char *' to 'char' in call
-argument`), `read-rtl` (`undeclared identifier: begin`), `print-rtl`
-(`'T' not found in qualified name` inside an `is_a` instance) and
-`gentarget-def` (`unknown type name: nofree_string_hash::value_type`).
-`cc1` / `cc1plus` are still not dcc-built.
+Three generator TUs still fail, each at a deeper first error than before:
+`genrecog` (a **function-scope** typedef used as a template argument,
+`auto_vec <pending_param, 32>`; the identity of such an instance is not shared
+between the collector and `convert_type` yet), `genoutput`
+(`binding reference of type 'machine_mode &' to 'const machine_mode'` in
+`inchash::hash::add_object`) and `print-rtl` (`'T' not found in qualified name`
+inside an `is_a` instance).  `cc1` / `cc1plus` are still not dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

@@ -337,6 +337,12 @@ pub fn member_access_name(d: &CppDecl) -> Option<String> {
         // 成员模板外壳拆壳后与内层同键 (见 `member_access_key` 的同一条)。
         CppDecl::Template { decl, .. } => return member_access_name(decl),
         CppDecl::MemberVar { name, .. } => Some(name.clone()),
+        // [dcl.type.anon]/1: 匿名聚合体 + 实例名 (`union { … } u;`) 在 sema 里合成
+        // 一枚嵌套类 + 以 `u` 命名的字段, 访问级别取这一格的声明说明符。这里不登记
+        // 键 ⇒ 访问表查不到 ⇒ 回落到类默认 (`class` → private), 公开段里的
+        // `union { … } u;` 从类外访问即报 `'u' is a private member of 'C'`
+        // (genrecog 的 `rtx_test::u`)。
+        CppDecl::AnonAggr { name, .. } => Some(name.clone()),
         CppDecl::MemberFn { name, .. } => Some(name.clone()),
         CppDecl::Ctor { class, .. } => Some(class.clone()),
         CppDecl::Dtor { class, .. } => Some(format!("~{}", class)),

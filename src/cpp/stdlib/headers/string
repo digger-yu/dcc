@@ -198,6 +198,37 @@ namespace std {
             }
             return npos;
         }
+        // [string.find]: `find(const charT* s)` / `find(const charT* s, size_type pos)`
+        // —— GCC `gensupport.cc:884` 的 `line.find ("^")` / `line.find ("<<")` 是
+        // `const char*` 实参; 替身缺这两枚时重载决议退到 `find(char)`, 报
+        // `cannot convert 'char *' to 'char' in call argument`。仍按上面那一条
+        // 「独立实现、不转发」的纪律写, 避免 dcc 在成员体内再解析同名重载。
+        size_t find(const char* sub) const {
+            const char* s = c_str();
+            size_t n = size();
+            size_t m = dccpp_string_strlen(sub);
+            if (m == 0) return 0;
+            if (m > n) return npos;
+            for (size_t i = 0; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
+        size_t find(const char* sub, size_t pos) const {
+            const char* s = c_str();
+            size_t n = size();
+            size_t m = dccpp_string_strlen(sub);
+            if (m == 0) return pos;
+            if (m > n) return npos;
+            for (size_t i = pos; i <= n - m; ++i) {
+                size_t j = 0;
+                while (j < m && s[i + j] == sub[j]) ++j;
+                if (j == m) return i;
+            }
+            return npos;
+        }
 
         size_t rfind(char c) const {
             const char* s = c_str();

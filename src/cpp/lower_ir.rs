@@ -8196,6 +8196,31 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             HirExprKind::FieldAccess { object, field } => {
                 self.field_lvalue_addr(*object, *field, result_ty)
             },
+            // [expr.pre.incr]/1: 前缀 `++`/`--` 的结果是**操作数那枚对象** (左值),
+            // 因此 `&(++p)` 与 `&p` 同址。GCC `gensupport.cc:943` 的
+            // `skip_spaces (&(++templ))` 就是这一形: 修前落到下面的 fallback, 整份
+            // TU 报 `address of complex expression`。
+            //
+            // 顺序: 先让自增把副作用发出去 (它同时把对象写成新值), 再按**同一操作数**
+            // 取地址。只有具名实体 (local / global) 才接管 —— 它们的取址不重复求值;
+            // 字段 / 下标操作数若要支持, 得把「对象地址」从自增那条通道一并交回,
+            // 不能在这里把基址表达式再求一遍 (那会重复副作用)。
+            HirExprKind::UnaryOp {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+            } => {
+                let simple = matches!(
+                    self.get_expr(*operand)?.kind,
+                    HirExprKind::Local(_) | HirExprKind::Global(_)
+                );
+                if !simple {
+                    return Err(LowerIrError::Unsupported(
+                        "address of complex expression".to_string(),
+                    ));
+                }
+                let _ = self.lower_value(inner_id)?;
+                self.lower_address_of(*operand, result_ty)
+            },
             // [expr.comma]/1: 逗号式的结果类型与值类别由**右子式**决定, 右子式是
             // 左值时整个逗号式就是左值, `&(0, s)` 合法 (g++ 收)。左子式仍须求值
             // (副作用不能丢), 再对右子式取地址; 右子式不是左值时落到下面的硬错,
