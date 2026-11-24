@@ -12152,6 +12152,20 @@ fn cpp_cc1_explicit_tpl_arg_call() {
     cpp_gcc_cross_check("cpp-cc1-explicit-tpl-arg-call", src);
 }
 
+/// 第 18 轮（续 7）: gcc/vec.h 的 `vec_safe_push` / `vec_safe_reserve` 形状。
+/// (1) 类模板第三形参带依赖默认实参 (`typename A::default_layout`), 使用点只写
+/// `vec<c_token, va_gc>`; (2) `struct` / 裸名两种拼写在同一个被推导形参上相遇 ——
+/// [dcl.type.elab] 说 tag 不参与类型身份, 修前 `fold_arg` 的保底分支把原拼写带回
+/// 实参表, 逐字相等判成推导冲突; (3) 尾部 `bool exact = false` 的 bool 字面量默认
+/// 不被 D111 的「安全叶子」认领, 少给实参的调用被判无默认。三处合起来是
+/// c/c-decl.cc、c/c-parser.cc、c-family/c-common.cc 的首错。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_vec_safe_deduce() {
+    let src = include_str!("../fixtures/cpp/cc1_vec_safe_deduce.cpp");
+    cpp_gcc_cross_check("cpp-cc1-vec-safe-deduce", src);
+}
+
 /// 第 18 轮（续 5）: 数组元素 cv 进 `CxxType::Array` —— `const T (*p)[N]`。
 /// [dcl.array]/1 把元素 cv 定为数组类型身份的一部分; 修前 `convert_type` 的
 /// `Qualified` 臂把它丢掉, `const int (*)[3]` 与 `int (*)[3]` 是同一个值 ⇒

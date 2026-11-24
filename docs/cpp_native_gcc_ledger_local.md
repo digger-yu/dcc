@@ -2287,3 +2287,73 @@ native 判成「候选全灭」：
 继承（GCC 语料未用到该形）；反方向的「形参类有转换构造函数」这一轴仍不在
 可行性闸里（由 sema 的构造决议负责）；`operator*` 的推断只问成员运算符，未覆盖
 自由函数 `operator*` 与非类类型的 `operator->` 链。
+
+### 第 18 轮（续 7）：vec_safe_* 的指针引用模板推导
+
+**症状**：三只 C 前端 TU 的首错同属一族的 `gcc/vec.h` 模板：
+
+* `c/c-decl.cc`：`no matching function for call to 'vec_safe_push(r_p_t_vec_p_c_goto_bindings_va_gc, r_p_c_goto_bindings)': all template candidates were excluded`
+  （`c-decl.cc:4137` 的 `vec_safe_push (label_vars->gotos, g)`）
+* `c/c-parser.cc`：`no matching function for call to 'vec_safe_reserve(r_p_t_vec_c_token_va_gc, int)'`
+* `c-family/c-common.cc`：`no matching function for call to 'vec_safe_reserve(r_p_t_vec_p_tree_node_va_gc, uint)'`
+
+**最小复现**：两参数的 `vec<T, A>` 与不带缺省尾部形参的
+`vec_safe_reserve (vec<T, A> *&v, unsigned)` 在 dcc 上**是绿的** —— 真实形状必须
+同时具备三件事才能复现：`vec` 是「三形参 + 第三位 `L = typename A::default_layout`
+依赖默认」的类模板（并有 `vec<T, A, vl_embed>` 偏特化）、调用实参的 template-id
+省略第三位、函数模板形参是 `vec<T, A, vl_embed> *&v`。两条根因分别由
+`vec_safe_push` 与 `vec_safe_reserve` 命中。
+
+**根因 1（elaborated tag 让同一个 `T` 的两次绑定判成冲突）**：
+`c-decl.cc:413` 的 `typedef struct c_goto_bindings *c_goto_bindings_p;` 让
+`label_vars::gotos` 的元素类型在 AST 里是 `Pointer(Class("struct c_goto_bindings"))`
+—— typedef 目标保留了 elaborated-type-specifier 的 tag。`vec_safe_push` 的 `T`
+因此从两处推导：vector 元素位得 `Pointer(Class("struct c_goto_bindings"))`，
+形参 `const T &obj` 对实参 `g`（声明类型是裸 `c_goto_bindings *`）得
+`Pointer(Class("c_goto_bindings"))`。按 [dcl.type.elab]/[temp.type]/1 二者是
+**同一个类型**（`type_key` 早已把 tag 剥掉，所以实例键/实例名一直是同一个），但
+`fold_arg` 的 `Class` 臂只在**查表**时剥 tag、保底分支却 `ty.clone()` 把原拼写
+带回去，于是 `deduced_for` 的逐字相等判成「推导冲突」，整个候选集落空。
+
+**根因 2（bool 字面量的缺省实参不算「安全叶子」）**：`vec_safe_reserve (v, 1)`
+只给两个实参，第三个 `bool exact = false` 靠 D111 的元数闸放行；该闸要求省略段
+每一位 `has_leaf()`。`true`/`false` 在 dcc 表达式层是
+`Cast(Bool, IntLit(0/1))`（D64 用 Cast 壳保住 bool 类型身份），而「安全叶子」
+判定只认 `IntLit/FloatLit/StrLit/TypedStrLit` 四个变体，bool 字面量落进 `_ => None`
+⇒ `raw` 有值、`leaf` 为空 ⇒ 元数闸硬拒。它其实与整数/浮点/字符串字面量同格：
+原样追加到调用点只是多写一个 `false`，不引用任何名字。
+
+**修法**：
+
+* `fold_arg` 的 `Class` 臂记住 tag 是否被剥（`bare_tag`），保底分支在剥过 tag 时
+  返回**裸名** `Class(n)` 而不是 `ty.clone()` —— tag 不参与类型身份，实参表里也
+  不该留下两种拼写。`canonical_type_arg_name` 仍优先（命名空间唯一前缀的归一）。
+* `parse_param_list` 的「安全叶子」判定新增一臂：`Cast(Bool, IntLit(_))` 是
+  上下文无关的 bool 字面量，记进 `leaf`。D387 的 `raw` 路径与调用点补齐不变，
+  两条路仍然是同一份 `ParamDefault`。
+
+**验证**：新夹具 `cc1_vec_safe_deduce` 走 `cpp_gcc_cross_check`，用
+`g_last_exact` / `g_last_nelems` 把缺省实参的**值**做成可观察输出（缺省调用必须
+传 `false`，显式 `true` 才为真），并同时覆盖 typedef 目标带 `struct` 的
+`vec_safe_push`。两编译器输出逐字一致：`gotos 2 11 22 exact=0` /
+`reserve 1 exact=0 nelems=1` / `reserve2 1 exact=1 nelems=4` / `space 1`。
+三只 TU 均越过本族首错，推进到各自的下一处独立错误（如实转报，未修）：
+
+* `c/c-decl.cc`：rc=1（385 秒），
+  `unsupported statement kind: OpaqueStmt(" ((((IS_ADHOC_LOC …` ——
+  该文件自身的 location 宏表达式（与 `gimple-parser.cc` 同族），与本族无关。
+* `c/c-parser.cc`：rc=1（376 秒），同一处 `OpaqueStmt(…IS_ADHOC_LOC…)`。
+* `c-family/c-common.cc`：rc=1（501 秒），
+  `no matching function for call to 'maybe_ne(__dcc_template_poly_int_n1_long, __dcc_template_poly_int_n1_long)': all template candidates were excluded`
+  —— `poly-int.h` 的 `maybe_ne` 实例体，与本族无关。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1769 passed**
+（6 ignored，0 failed）/ fixtures 全绿（scanned=151、fixtures=1260）；新增夹具一枚。
+`c/c-lang.cc`、`c/c-convert.cc` 等既有绿未重测。
+
+**残留（边界）**：`fold_arg` 只在 `Class` 入参位上剥 tag，其它携带书写名的节点
+（如 `Template{name}` 头段、`TplMember` 段名）仍可能带 elaborated 前缀，身份比对
+照旧依赖 `type_key` 的归一；`deduced_for` 仍是逐字比较（模型里两种拼写已在入口
+归一，不再需要第二套判据）。bool 字面量之外，`= (T)0` 这类「带类型的标量字面量」
+缺省实参仍不算安全叶子（保守假阴性，GCC 语料未用到）。`vec_safe_reserve` 的第三
+形参在 `GATHER_STATISTICS` 打开时还会展开出三个 location 形参，那条分支未验证。

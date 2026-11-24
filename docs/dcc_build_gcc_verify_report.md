@@ -1470,3 +1470,37 @@ and `c/gimple-parser.cc` (rc 1, 591 s) at `unsupported statement kind:
 OpaqueStmt(…IS_ADHOC_LOC…)` in its own location macros — both unrelated to this
 family. Gates: lib 3908 passed / 2 ignored, integration 1768 passed / 6 ignored,
 fixtures green (`scanned=151`, `fixtures=1259`).
+
+Follow-up 7 (2026-11-25): three C front-end TUs stopped in the same
+`gcc/vec.h` family — `c/c-decl.cc` at
+`no matching function for call to 'vec_safe_push(r_p_t_vec_p_c_goto_bindings_va_gc, r_p_c_goto_bindings)'`,
+`c/c-parser.cc` and `c-family/c-common.cc` at the same diagnostic for
+`vec_safe_reserve (… , int/uint)`. Two independent gaps stacked on those
+calls. First, `typedef struct c_goto_bindings *c_goto_bindings_p;` makes the
+vector element type carry the elaborated spelling `struct c_goto_bindings`
+while the argument `g` is declared with the bare name; [dcl.type.elab] says
+the tag is not part of the type identity (`type_key` already strips it, so
+instance keys/names were never split), but `fold_arg`'s `Class` arm only used
+the stripped name for lookups and its fallback returned the original spelling
+via `ty.clone()`. The deducer then bound `T` twice with two spellings of one
+type and its literal-equality conflict check rejected the whole candidate set.
+The fallback now returns the bare name whenever a tag was stripped. Second,
+`vec_safe_reserve (…, bool exact = false)` is normally called with two
+arguments; D111's arity gate demands a "safe leaf" default for every omitted
+parameter, but `true`/`false` are parsed as `Cast(Bool, IntLit(0/1))` (D64
+keeps the bool type identity) and the leaf classifier only knew the
+int/float/string literals, so `leaf` stayed empty and the candidate was
+rejected. A bool literal is context-independent like the other literals and
+is now recorded as a leaf. A new cross-checked fixture
+(`cc1_vec_safe_deduce`) makes the defaulted argument's *value* observable
+(`g_last_exact`): calls without the third argument must pass `false`, only an
+explicit `true` may be true; both compilers print
+`gotos 2 11 22 exact=0 / reserve 1 exact=0 nelems=1 / reserve2 1 exact=1 nelems=4 / space 1`.
+All three TUs advance to their next independent errors: `c/c-decl.cc` (rc 1,
+385 s) and `c/c-parser.cc` (rc 1, 376 s) both stop at
+`unsupported statement kind: OpaqueStmt(…IS_ADHOC_LOC…)` in their own location
+macros, and `c-family/c-common.cc` (rc 1, 501 s) at
+`no matching function for call to 'maybe_ne(poly_int<1,long>, poly_int<1,long>)'`
+in a `poly-int.h` instance — all unrelated to this family. Gates: lib 3908
+passed / 2 ignored, integration 1769 passed / 6 ignored, fixtures green
+(`scanned=151`, `fixtures=1260`).

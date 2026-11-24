@@ -7820,7 +7820,8 @@ impl TemplateRegistry {
                 // `cannot convert '...size_class canvas' to 'unsigned long'`。
                 // 复用 sema 的唯一真源 elaborated_tag_name, 只剥这四种前缀,
                 // 不泛化去空白 (D208 那层仍管空白归一)。
-                let n: &str = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+                let bare_tag = crate::cpp::sema::elaborated_tag_name(n);
+                let n: &str = bare_tag.unwrap_or(n);
                 // D235 [difflib]/1 + [temp.arg.type]: 限定名指向**成员 typedef** 时,
                 // 它指的就是那个目标类型 —— `va_heap::default_layout` 与 `vl_ptr`
                 // 是同一个类型, 不是两个。别名不参与身份判定的后果不是报错而是
@@ -7929,6 +7930,17 @@ impl TemplateRegistry {
                     // (`__dcc_template_tr_X` vs `__dcc_template_tr_ns_X`) 各算一份布局。
                     None => match self.canonical_type_arg_name(n) {
                         Some(c) => MangleType::Class(c),
+                        // [dcl.type.elab]: 已剥掉的 tag 不参与类型身份, 保底分支也不能把
+                        // **原拼写**带回去。带回去时同一个类在实参位上留下两种拼写
+                        // (`struct X` / `X`), 一旦它们经不同路径绑到同一枚函数模板形参,
+                        // `deduced_for` 的逐字相等就把它判成「推导冲突」, 整族候选被剔除。
+                        // 实测 `gcc/c/c-decl.cc:4137` 的 `vec_safe_push (label_vars->gotos, g)`:
+                        // vector 元素来自 `typedef struct c_goto_bindings *c_goto_bindings_p`
+                        // (目标保留 `struct ` 前缀), 实参 `g` 的声明类型是裸 `c_goto_bindings *`
+                        // ⇒ `T` 两次绑定同键不同拼写 ⇒
+                        // `no matching function for call to 'vec_safe_push(…)': all template
+                        // candidates were excluded`。
+                        None if bare_tag.is_some() => MangleType::Class(n.to_string()),
                         None => ty.clone(),
                     },
                 }
