@@ -1737,3 +1737,62 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 （`template_member_fn_const_arg` / `global_addr_of_member_init` /
 `template_partial_spec_const_ptr` / `template_overload_template_args`）走
 `cpp_gcc_cross_check` 逐字节对照；`scripts/check_fixtures.sh` 全绿。
+
+### 第 16 轮：genrecog 转绿（generator 11/11）
+
+`genrecog` 是上一轮登记为「独立站」的那一枚：函数作用域 typedef 作模板实参
+（`gcc/genrecog.cc:2666` 的 `auto_vec <pending_param, 32>`）。它一路推出七道
+墙，按出现顺序修完 —— 前一道不修就看不到后一道，所以逐条都附真源：
+
+* **块作用域别名进入模板实参身份**（native `TplEnv::scope_aliases` +
+  `TplResolver::stmt` 的 `Typedef` / `LocalVar` / `LocalVarList` /
+  `StructuredBinding` 臂）。收集侧（`RefSink::local_aliases`）早就按词法别名把
+  实参折成目标类型，重写侧只认 TU / 命名空间级别名 ⇒ 同一枚特化两个身份，
+  重写侧那枚 `__dcc_template_auto_vec_pending_param_n32` 的类体落在命名空间
+  作用域，报 `alignas argument of member 'm_vecpfx' … unknown class type:
+  pending_param`。修法是把折开**做在类型进入 env / AST 的那一刻**（别名表与
+  `scopes` 同 push/pop，折开的类型写回声明节点），于是变量类型、实例请求、
+  最终 `replace_template_types_in_decls` 三处读到同一份实参 ——
+  上一轮试过的「只在请求时展开」「实例体二次代入」「sema 折叠」三条路的
+  身份分叉不再存在。
+* **推导沿实例化基类找成员运算符**（native `class_lookup_chain`）。成员表按
+  **实例类名**建键，而基类子句里的名字是书写形态（`vec<T, va_heap>`）⇒
+  `auto_vec<T,N>::operator[]`（定义在基类 `vec` 里）查不到，`&worklist[0] + n`
+  推不出类型 ⇒ `std::reverse` 的隐式实参推导整条放弃（`'reverse' not found in
+  qualified name`，`genrecog.cc:4105`）。修法是给基类补一条**实例名边**
+  （真源 `TplEnv::inst_owner`，D1079），并集姿势，查不到就维持旧行为。
+* **限定写的嵌套类走 `qual_path`**（sema `nested_name_is_member_class` +
+  `build_stmt` 的 `LocalVar` 臂）。平行通道（D1102）原先只认成员 typedef，
+  而 `state::range r (start, end);`（`genrecog.cc:3732`）的 `range` 是嵌套
+  **类**：AST 只剩裸末段、属主只在 `qual_path` 里 ⇒ `unknown class type:
+  range`。新问答只认类目标（嵌套枚举维持 D31 的「同名不许静默挑中」，别名由
+  既有问答先行命中）。
+* **结算遍之后重新抽干工作表**（native `instantiate_templates_from_decls` 的
+  外层轮次）。构造需求 / 成员模板需求 / 延迟静态成员模板三遍都是「此刻才查到
+  候选」才物化，会往工作表里**新塞实例**，而旧写法只抽干一次 ⇒ 新项没人走查，
+  体里的模板调用原样漏给 sema（`'move' not found in qualified name`，使用点是
+  `insertion_sort` 实例）。现在「抽干 → 结算 → 再抽干」跑到工作表为空。
+* **结算遍的锚点用过滤后坐标**（native `apply_deferred_static_member_tpl`）。
+  第二遍走查把 `rewritten` 的**原始**下标当 `point.top`，而锚点轴只数非模板
+  声明（genrecog 实测 5465 vs 5043）⇒ 越界锚点在 `merge_instantiated` 的
+  `*a <= i` 永不成立，实例被兜底追加到**全部源声明之后**、也就在使用点之后
+  （`undeclared identifier: __dcc_tplfn_std_reverse_…`）。修法是逐项按
+  `live` 计数（与队列初值 / `anchor_of` 同一坐标）。另补 `raise-anchor` 与
+  `[ANCHOR]` 两条门控诊断，这一类落位问题不再静默。
+* **条件式的公共类型转换**（sema `ternary_result_type` 之后；[expr.cond]/3）。
+  公共类型是**类**而另一臂类型不同（枚举值）时，那一臂要按转换构造物化成该类
+  临时量；旧写法只让条件式**记账**成类、分支仍是枚举 ⇒ 取址 / 引用绑定在降级
+  层断在 `AddressOf(Conditional)` 上。
+* **右值取址先物化临时量**（lower_ir `lower_address_of` /
+  `lower_object_lvalue_addr`；[dcl.init.ref]/5 + [class.temp]/1）。隐式通道把
+  「引用绑到右值」编成 `AddressOf(prvalue)`：`Call` 臂原只认领类调用，其余形状
+  （类 prvalue 条件式、标量 `-x`）落 `address of non-addressable object`。
+  物化只开在**隐式通道**那条入口上；源码级 `&右值` 仍走 `lower_address_of`
+  的硬错兜底（D360 反向件 `&gi ()` / `&gt ()` 必须与 gcc 同侧拒绝），两类
+  入口的分界正是「谁在调用 `lower_object_lvalue_addr`」。
+
+**本轮转绿**：`genrecog`（generator 11 枚中 **11/11** 可产出 `.o`）。
+**门禁**：`cargo test --release --lib` 3907 passed / `--test integration` 1755 passed /
+`scripts/check_fixtures.sh` 全绿；新增 2 枚版本化夹具
+（`template_arg_function_scope_typedef` / `conditional_class_enum_ref_binding`）
+走 `cpp_gcc_cross_check` 双编译器对照。

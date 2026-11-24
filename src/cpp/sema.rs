@@ -5644,6 +5644,26 @@ impl Sema {
         false
     }
 
+    /// D(genrecog-nested) [basic.lookup.qual]/1: `qual::member` 是不是 `qual` 的
+    /// **嵌套类** (而不是成员 typedef)。
+    ///
+    /// 为什么需要与 [`Self::nested_name_is_member_typedef`] 并列的第二个问答:
+    /// 局部声明通道 (`build_stmt` 的 `LocalVar` 臂) 原先只在成员 typedef 那一族把
+    /// `qual_path` 接到类型解析上, 而嵌套类与它同一条查找规则 —— parser 的末段口径
+    /// (D612) 让 AST 里只剩裸名, 属主只在 `qual_path` 里:
+    /// `state::range r (start, end);` (真源 `gcc/genrecog.cc:3732`) 的 `range` 是
+    /// `state` 的嵌套类, 裸名在函数体作用域里查不到 ⇒
+    /// `unknown class type: range (使用点: merge_into_decision)`。
+    ///
+    /// 判据只认**类**目标: 嵌套枚举维持 D31 的「同名不许静默挑中」, 别名由上面那枚
+    /// 问答先行命中 (调用点用 `||` 串联, 本函数只补它没覆盖的那一格)。
+    fn nested_name_is_member_class(&self, qual: &str, member: &str) -> bool {
+        matches!(
+            self.resolve_nested_type_name(qual, member),
+            Some(CxxType::Class(_))
+        )
+    }
+
     fn resolve_nested_type_name(&self, qual: &str, member: &str) -> Option<CxxType> {
         let tail = qual.rsplit("::").next().unwrap_or(qual);
         let mut candidates = vec![qual];
@@ -15718,6 +15738,32 @@ impl Sema {
                 // 因为这一圈从前只取 `then` 的类型、两支都不问任何判据。
                 let then_id = self.coerce_scalar_dest_refusing(then_id, &ty, "conditional expression", false, false)?;
                 let else_id = self.coerce_scalar_dest_refusing(else_id, &ty, "conditional expression", false, false)?;
+                // D(genrecog-cond-addr) [expr.cond]/3: 公共类型是**类**时, 类型不同的那一支
+                // 要先按隐式转换构造物化成该类 —— 真实源码里存在「类值一支 + 枚举值一支」
+                // 的条件式, 公共类型由转换构造函数给出 (`Class`), 而分支本身原样留着。
+                // 那样条件式的记账类型是类、分支却是枚举, 取址 / 引用绑定整条路在降级层
+                // 断在 `AddressOf(Conditional)` 上 (`address of non-addressable object`,
+                // 实测 genrecog TU)。
+                //
+                // 只改**类型确实不同**的那一支: 同类的两支原样保留 (那一条是拷贝省略的轴,
+                // 给按值分支补一次拷贝构造会多跑一枚可观察的构造, D429 记过同一教训)。
+                let (then_id, else_id) = if matches!(ty, CxxType::Class(_)) {
+                    let then_cur = self.hir.exprs[then_id.0].ty.clone();
+                    let else_cur = self.hir.exprs[else_id.0].ty.clone();
+                    let then_id = if *then_cur.remove_reference() != ty {
+                        self.coerce_to(then_id, &ty, "conditional expression")?
+                    } else {
+                        then_id
+                    };
+                    let else_id = if *else_cur.remove_reference() != ty {
+                        self.coerce_to(else_id, &ty, "conditional expression")?
+                    } else {
+                        else_id
+                    };
+                    (then_id, else_id)
+                } else {
+                    (then_id, else_id)
+                };
                 Ok(self.add_expr(
                     HirExprKind::Conditional {
                         cond: cond_id,
@@ -16642,7 +16688,12 @@ impl Sema {
                 let ty_qualified = match qual_path.as_deref() {
                     Some(q) if q.contains("::") => {
                         let pos = q.rfind("::").unwrap_or(0);
-                        if self.nested_name_is_member_typedef(&q[..pos], &q[pos + 2..]) {
+                        if self.nested_name_is_member_typedef(&q[..pos], &q[pos + 2..])
+                            // D(genrecog-nested): 嵌套类与成员 typedef 同一条限定查找
+                            // 规则 —— 裸末段在函数体作用域里无名, 属主只在 `qual_path`
+                            // (`state::range r (start, end);`, `gcc/genrecog.cc:3732`)。
+                            || self.nested_name_is_member_class(&q[..pos], &q[pos + 2..])
+                        {
                             crate::cpp::mangle::qualify_base_class_name(ty, Some(q))
                         } else {
                             ty.clone()

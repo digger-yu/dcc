@@ -8025,9 +8025,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // D529 实测物化会把写落进栈上副本, 16 形静默丢写。
                 if let HirExprKind::Conditional { cond, then_expr, else_expr } = &obj_expr.kind {
                     let (cond, then_expr, else_expr) = (*cond, *then_expr, *else_expr);
-                    if self.object_base_addr_seekable(then_expr)?
-                        && self.object_base_addr_seekable(else_expr)?
-                    {
+                    let then_ok = self.object_base_addr_seekable(then_expr)?;
+                    let else_ok = self.object_base_addr_seekable(else_expr)?;
+                    if then_ok && else_ok {
                         let then_bb = self.unique_bb("condaddr_then");
                         let else_bb = self.unique_bb("condaddr_else");
                         let merge_bb = self.unique_bb("condaddr_merge");
@@ -8054,6 +8054,22 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                             span: dummy_span(),
                         }));
                     }
+                    if std::env::var_os("DCC_LOWER_TRACE").is_some() {
+                        // D(genrecog-cond-addr) 诊断: 条件式取址的门控为什么没过 ——
+                        // 两臂各自的可寻址性与节点形态必须一起打出, 否则只知道
+                        // 「落到了硬错」, 看不出是哪一臂、为什么。
+                        let te = self.get_expr(then_expr).ok();
+                        let ee = self.get_expr(else_expr).ok();
+                        eprintln!(
+                            "[lower] cond-addr gate: then ok={} kind={:?} ty={:?} | else ok={} kind={:?} ty={:?}",
+                            then_ok,
+                            te.as_ref().map(|e| &e.kind),
+                            te.as_ref().map(|e| &e.ty),
+                            else_ok,
+                            ee.as_ref().map(|e| &e.kind),
+                            ee.as_ref().map(|e| &e.ty),
+                        );
+                    }
                 }
                 // D1114: `&BaseCast(obj, Derived, Base)` —— sema 在隐式基类转换前插
                 // BaseCast, 但它本身不是左值表达式, 落到这里原本硬错 (实测 widget
@@ -8071,6 +8087,33 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     if offset == 0 {
                         return Ok(base_addr);
                     }
+                }
+                if std::env::var_os("DCC_LOWER_TRACE").is_some() {
+                    eprintln!(
+                        "[lower] non-addressable: kind={:?} ty={:?}",
+                        obj_expr.kind, obj_expr.ty
+                    );
+                }
+                // D(genrecog-cond-addr) [dcl.init.ref]/5 + [class.temp]/1: 隐式通道的
+                // 「引用绑定到右值 / 在右值上取成员」要求先**物化临时量**再取它的地址。
+                //
+                // 为什么不会把源码级 `&右值` 一起放进来: 那条走的是
+                // [`Self::lower_address_of`] 的独立入口, 它的兜底仍按 gcc 同侧硬错
+                // (D360 反向件 `&gi ()`); 它委托到本函数的只有 Index 与 (两臂可寻址
+                // 或类 prvalue 的) 条件式, 都不是「标量右值」。本函数其余调用方
+                // 都是隐式通道 (引用绑定 / 隐式 `this` / 成员访问基数)。
+                //
+                // 实测 genrecog TU 里 `AddressOf(UnaryOp::Minus)` (标量实参交
+                // `const int &` 形参): 修前整份 TU 报
+                // `address of non-addressable object`。
+                if !Self::is_addressable_glvalue(&obj_expr.kind) {
+                    let value = self.lower_expr(object_id)?;
+                    let ir_ty = self.lowerer.lower_type(&obj_expr.ty)?;
+                    let addr = self.materialize_ref_temp(value, &ir_ty)?;
+                    if let CxxType::Class(class_id) = obj_expr.ty.clone() {
+                        self.register_full_expression_temp(addr.clone(), class_id, None);
+                    }
+                    return Ok(addr);
                 }
                 Err(LowerIrError::Unsupported("address of non-addressable object".to_string()))
             },
@@ -8244,6 +8287,49 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 let base = self.lower_object_lvalue_addr(inner_id)?;
                 self.compute_member_ptr(base, 0, result_ty)
             },
+            // D(genrecog-cond-addr) [expr.cond]/5: 条件式取址分两形, 与
+            // [`Self::lower_object_lvalue_addr`] 的 D637 臂共用门控与分支范式。
+            //
+            // **glvalue 条件式** (两臂同为左值): 地址 = 被选中那一臂的地址 (真源在那条
+            // 隐式通道里, 这里只委托过去, 绝不物化副本 —— D529)。
+            // **类 prvalue 条件式**: 结果是一枚临时量, `&` 取物化后那个临时量的地址。
+            // 只有**类**开这个口子: sema 对源码级 `&<类右值>` 已按 [unary.op]/1 拒掉
+            // (D360 反向件的 `addr-of-class-prvalue`), 能走到这里的类条件式都是隐式
+            // 通道 (引用绑定 / 隐式 `this`); 标量 prvalue 维持源码级的硬错面
+            // (`&gi ()` 与 gcc 同侧, 见同一反向件)。
+            //
+            // 实测 genrecog TU 的条件式 (`… ? <类值调用> : <枚举值>`, 公共类型是转换
+            // 构造出来的类) 正是第二形: 修前整份 TU 报 `address of non-addressable
+            // object` / `address of complex expression`。
+            HirExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let (then_expr, else_expr) = (*then_expr, *else_expr);
+                if matches!(
+                    inner_expr.ty,
+                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
+                ) || (self.object_base_addr_seekable(then_expr)?
+                    && self.object_base_addr_seekable(else_expr)?)
+                {
+                    let base = self.lower_object_lvalue_addr(inner_id)?;
+                    return self.compute_member_ptr(base, 0, result_ty);
+                }
+                let CxxType::Class(class_id) = inner_expr.ty.clone() else {
+                    return Err(LowerIrError::Unsupported(
+                        "address of complex expression".to_string(),
+                    ));
+                };
+                let val = self.lower_expr(inner_id)?;
+                let ir_ty = self.lowerer.lower_type(&inner_expr.ty)?;
+                let addr = self.materialize_ref_temp(val, &ir_ty)?;
+                self.register_full_expression_temp(addr.clone(), class_id, None);
+                self.compute_member_ptr(addr, 0, result_ty)
+            },
+            // D(genrecog-cond-addr) 注: 标量 prvalue 的取址在源码级必须与 gcc 同侧
+            // 拒绝 (`&gi ()`), 需要物化的那一半只在**隐式通道**
+            // ([`Self::lower_object_lvalue_addr`]) 里。
             // 在**类右值**上调用成员 ([class.temp]/3 旧文): 隐式对象实参是物化出来的
             // 临时对象, 而 sema 把这一形编成 `AddressOf(Call)` —— `Call` 的结果是**值**,
             // 不是内存位置, 所以这里补的正是「物化」那一步: 把返回值存进一个新临时槽,
@@ -8276,6 +8362,9 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 if matches!(inner_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(inner_id);
                 }
+                // 源码级 `&右值` 的拒绝面必须与 gcc 同侧 (D360 反向件: `&gt ()` /
+                // `&gi ()` / `&gt ().a` 三形 gcc 全拒)。需要物化的那一半在**隐式
+                // 通道** [`Self::lower_object_lvalue_addr`] 里, 这里不开第二个口子。
                 Err(LowerIrError::Unsupported("address of complex expression".to_string()))
             },
         }
@@ -14915,7 +15004,12 @@ mod tests {
             .unwrap_or(src);
         for (what, needle, want) in [
             ("登记那一座", concat!("fn register_full_expression_", "temp("), 1),
-            ("登记的读者", concat!("self.register_full_expression_", "temp("), 3),
+            // 读者 = 引用形参的载体 / 类右值调 `this` 的载体 / D645 的第三处,
+            // 外加 D(genrecog-cond-addr) 补的两处**同类**物化取址 (类 prvalue 条件式
+            // 的取址、隐式通道里的一般 prvalue 兜底)。两处都只登记**类**临时量,
+            // 平凡可析构的类仍在 [`IrLowerer::register_full_expression_temp`] 那一座
+            // 被挡下 —— 新读者多出来的只是「谁要求了物化」, 记账与冲刷仍是同一张表。
+            ("登记的读者", concat!("self.register_full_expression_", "temp("), 5),
             ("冲刷那一座", concat!("fn flush_full_expression_", "temps("), 1),
             // `D647`/`D649` 之后第三处读者是条件那一圈 (`run_condition_exit`)；边界那张表
             // 仍然只认语句级的两形（表没被放宽，条件走自己的座）。

@@ -1133,7 +1133,13 @@ fn instantiate_templates_from_decls(
         .into(),
     };
     let dbg_tpl_refs = std::env::var("DCC_TPL_DEBUG").is_ok();
-    while let Some(mut item) = r.queue.pop_front() {
+    // D(genrecog-reverse): 外层轮次 = 「工作表抽干 → 结算遍 → 再看工作表」。
+    // 结算遍 (D413/D426/D204) 都是**此刻才查到候选**才物化, 因此会往工作表里
+    // **新塞实例**; 旧写法只抽干一次, 那些新项没有人走查 —— 体里的模板调用原样
+    // 漏给 sema (`'move' not found in qualified name`, 使用点在
+    // `__dcc_tplfn_std___dcc_algo_detail_insertion_sort_…`)。
+    loop {
+        while let Some(mut item) = r.queue.pop_front() {
         // D321: 资源闸已经落下了 —— 工作表里剩下的项**一律不再展开**。继续走就等于
         // 继续申请实例、继续吃内存, 而这条闸存在的唯一理由就是「先报错, 别爆」
         // (D321 原现场: rc=137 被 OOM killer 杀掉, stderr 一行都没有)。
@@ -1445,6 +1451,15 @@ fn instantiate_templates_from_decls(
     // D204: 最后才补判那些「走查时基类实例还没成体」的限定成员模板调用 ——
     // 必须排在全部需求结算之后 (候选表此刻才完整), 又必须早于 `finalize_out`。
     r.apply_deferred_static_member_tpl();
+    // D(genrecog-reverse): 结算遍可能又往工作表里塞了实例 (见外层 `loop` 的注释)。
+    // 工作表空了才收工; 撞闸则立刻停下, 由下面那道闸如实报错。
+    if r.queue.is_empty() || r.resource_limit.is_some() {
+        break;
+    }
+    }
+    if let Some(msg) = r.resource_limit.take() {
+        return Err(NativeError::Internal(msg));
+    }
     let out = r.finalize_out();
     Ok((r.rewritten, out))
 }
@@ -1714,6 +1729,25 @@ struct TplEnv {
     /// `type_key` 变成 `q_c_int` 之类的形状, 连带改写推导阶段的比较键, 把
     /// 「问对象的 cv」变成「改写类型的身份」。两张表各答一问, 互不污染。
     scope_const: Vec<HashMap<String, bool>>,
+    /// D(genrecog-alias) [basic.scope.block] + [dcl.typedef]/1: 块作用域 `typedef` /
+    /// using 别名 (名字 → 目标类型), 与 [`Self::scopes`] 同步 push/pop。
+    ///
+    /// 为什么重写侧需要它: 收集侧 ([`RefSink::local_aliases`]) 早就在 `push_ref` 里
+    /// 按词法别名把实参折成目标类型, 而重写侧原先只认 TU / 命名空间级 [`Self::typedefs`]
+    /// (D195 只收那一层)。于是同一枚特化在两边算成**两个身份**:
+    /// 收集侧 `auto_vec<std::pair<parameter *, unsigned>, 32>`, 重写侧
+    /// `auto_vec<pending_param, 32>` —— 后者也真的被发成一枚实例类, 而它的类体落在
+    /// 命名空间作用域, 别名在那里不可见 ([temp.inst]/2):
+    /// `alignas argument of member 'm_vecpfx' is not a complete type:
+    /// unknown class type: pending_param (使用点:
+    /// __dcc_template_vec_pending_param_va_heap_vl_embed)`
+    /// (真源 `gcc/genrecog.cc:2666` 的函数作用域 typedef +
+    /// `auto_vec <pending_param, 32> pending_params;`)。
+    ///
+    /// 别名不是类型身份的一部分, 所以折开必须发生在**类型进入 env / AST 的那一刻**
+    /// (见 [`TplResolver::stmt`] 的 `Typedef` 与 `LocalVar` 臂): 变量类型、实例请求、
+    /// 最终 `replace_template_types_in_decls` 三处读到的实参表才是同一份。
+    scope_aliases: Vec<HashMap<String, MangleType>>,
     /// D1077 [dcl.type.cv]/1 + [class.mem]: 类名 -> 数据成员名 -> 该成员对象自身
     /// 是否 `const` (`None` = 同短名的两个类在这一位上冲突, 判不出)。
     ///
@@ -2244,8 +2278,7 @@ fn class_owner_of(t: &MangleType, env: &TplEnv) -> Option<String> {
             if env.class_mfns.contains_key(&owner) || env.class_fields.contains_key(&owner) {
                 return Some(owner);
             }
-            let raw_key = TemplateRegistry::key_for(name, args);
-            env.inst_owner.get(&raw_key).cloned().or(Some(owner))
+            env.registered_instance_name(name, args).or(Some(owner))
         },
         _ => None,
     }
@@ -2275,6 +2308,7 @@ impl TplEnv {
             ns_types: HashSet::new(),
             scopes: Vec::new(),
             scope_const: Vec::new(),
+            scope_aliases: Vec::new(),
             class_field_const: HashMap::new(),
             inst_owner: HashMap::new(),
             cur_fn_is_const: false,
@@ -2552,9 +2586,74 @@ impl TplEnv {
         // D1077: cv 表与类型表**同步** push (层数恒等), 否则「按名问对象的 cv」
         // 会跨作用域层串味 (内层的 const 局部被外层同名名字看到)。
         self.scope_const.push(HashMap::new());
+        // D(genrecog-alias): 别名与名字同生同灭 —— 出块即失效 ([basic.scope.block]),
+        // 所以三层栈必须逐层对齐, 任何一层单独 push 都会让别名漏到相邻块。
+        self.scope_aliases.push(HashMap::new());
     }    fn pop_scope(&mut self) {
         self.scopes.pop();
         self.scope_const.pop();
+        self.scope_aliases.pop();
+    }
+
+    /// D(genrecog-alias) [dcl.typedef]/1: 登记一个块作用域别名 (与 [`Self::declare`]
+    /// 同一个作用域层, 内层同名声明天然遮蔽外层)。
+    ///
+    /// `body_cv` 是别名**自身**的顶层 cv (`typedef const int lit;` 的 `const`,
+    /// D551 把它放在别名声明的第三格而不是目标类型里)。折开别名时这一位必须跟着
+    /// 目标一起走 —— 否则写回 AST 之后 `lit x;` 的 `x` 掉了 const, `g1 (x)` 就被
+    /// 过收成能编译 (D551 的反向件 `cpp_block_scope_typedef_carries_its_body_cv`)。
+    fn declare_block_alias(&mut self, name: &str, target: &MangleType, body_cv: CvBits) {
+        if name.is_empty() {
+            return;
+        }
+        // 与显式写的 `const int` 同一形态 (`Qualified{const, 目标}`, `qualified`
+        // 自带 cv==NONE 的折叠), 不另造表示。
+        let target = MangleType::qualified(body_cv, Box::new(target.clone()));
+        if let Some(top) = self.scope_aliases.last_mut() {
+            top.insert(name.to_string(), target);
+        }
+    }
+
+    /// D(genrecog-alias): 按块作用域别名栈折开类型 (含嵌套位置)。
+    ///
+    /// 复用 [`expand_alias_scopes`] 作为唯一代入实现 —— 收集侧
+    /// ([`RefSink::expand_local_aliases`]) 走的就是这一份, 两侧口径不许分家
+    /// (分开就是同一特化两个实例名)。
+    fn expand_block_aliases(&self, ty: &MangleType) -> MangleType {
+        expand_alias_scopes(&self.scope_aliases, ty)
+    }
+
+    /// D(genrecog-alias): 这个类型树里有没有**模板 id** (`Template` / `TplMember`)。
+    ///
+    /// 块作用域别名折开之后**只**在「类型里确实有 template-id」时写回 AST: 那种
+    /// 类型要靠最终 `replace_template_types_in_decls` 换成实例类名, 实参必须是折开
+    /// 后的那一份。纯别名声明 (`typedef const int lit; lit x;`) 写回会把别名拼写
+    /// 换成目标类型, 而 sema 的「别名体 cv」通道 (D551) 认的是**别名拼写** —— 换掉
+    /// 就丢 const, `g1 (x)` 会被过收成能编译 (反向件
+    /// `cpp_block_scope_typedef_carries_its_body_cv`)。
+    fn type_mentions_template_id(t: &MangleType) -> bool {
+        match t {
+            MangleType::Template { .. } | MangleType::TplMember { .. } => true,
+            MangleType::Qualified { to, .. }
+            | MangleType::Pointer { to, .. }
+            | MangleType::Reference { to, .. }
+            | MangleType::RvalueReference { to, .. }
+            | MangleType::Array(to, _)
+            | MangleType::ArrayDyn(to, _) => Self::type_mentions_template_id(to),
+            MangleType::Function { ret, params } => {
+                Self::type_mentions_template_id(ret)
+                    || params.iter().any(Self::type_mentions_template_id)
+            },
+            _ => false,
+        }
+    }
+
+    /// D1079 [temp.type]/1: 「书写形态的 (模板名, 实参表) → 登记端铸出的实例类名」——
+    /// **唯一**的查找桥。`inst_owner` 由登记端 (`instantiate_class_ref`) 落账; 所有
+    /// 查找端 (对象属主 / 基类链) 只许走这里, 形状件钉住「读取只有这一处」。
+    fn registered_instance_name(&self, name: &str, args: &[MangleType]) -> Option<String> {
+        let key = TemplateRegistry::key_for(name, args);
+        self.inst_owner.get(&key).cloned()
     }
 
     fn declare(&mut self, name: String, ty: MangleType) {
@@ -5183,14 +5282,26 @@ impl<'a> TplResolver<'a> {
         // `decl()` 需要 `&mut self`, 与对 `self.rewritten` / `self.out` 的整体可变
         // 借用冲突; 且它自己可能 `push_out` 追加新实例。逐项 clone → 走查 → 写回,
         // 既有项的下标与顺序都不动, 结算期间新产出的实例照常留在表里。
+        // D(genrecog-reverse) 源声明的锚点必须落在 `filter_template_decls` **之后**
+        // 的坐标轴上 (与队列初值 `live` / 注册表 `anchor_of` / `merge_instantiated`
+        // 的 `*a <= i` 同一坐标)。`i` 是 `self.rewritten` 的**原始**下标 (含模板声明),
+        // 直接拿它当 `top` 会把这一遍新产出的实例锚到越界位置 —— genrecog 实测
+        // `rewritten` 5465 条而过滤后只有 5043 条, 于是 `match_pattern_2` 体里的
+        // `std::reverse` 带着 `top=5423` 出生, `merge_instantiated` 的插入条件永不
+        // 成立, 实例被兜底追加到**全部源声明之后** ⇒
+        // `undeclared identifier: __dcc_tplfn_std_reverse_60_p_pattern_pos`。
+        let mut live = 0usize;
         for i in 0..self.rewritten.len() {
             self.point = InstPoint {
-                top: i,
+                top: live,
                 ..InstPoint::default()
             };
             let mut d = self.rewritten[i].clone();
             self.decl(&mut d);
             self.rewritten[i] = d;
+            if !is_template_like_decl(&self.rewritten[i]) {
+                live += 1;
+            }
         }
         for i in 0..self.out.len() {
             let p = self.out[i].1.clone();
@@ -5199,9 +5310,33 @@ impl<'a> TplResolver<'a> {
             // `current_out` 有值时记边), 所以这里必须逐项还原它的 out 下标;
             // 一律填 `None` 会让这一遍新产出的定义永远排不到调用者之前。
             self.current_out = Some(i);
+            self.current_is_class = matches!(self.out[i].2, CppDecl::Class(_));
+            self.in_class_ctx = false;
             let mut d = self.out[i].2.clone();
             self.decl(&mut d);
             self.out[i].2 = d;
+            // D(genrecog-reverse) 结算轮也必须把本项**新发现的依赖边**落账 ——
+            // 主循环在工作表项末尾做同一件事 (见 `instantiate_templates_from_decls`),
+            // 这里原先漏了: 本遍改走查 `std::sort<…>` 的体时才推出来的
+            // `insertion_sort<…>` 实例因此没有 `sort -> insertion_sort` 这条边,
+            // 发射序把它排在 `sort` **之后**, sema 构建 `sort` 体时报
+            // `undeclared identifier: __dcc_tplfn_std___dcc_algo_detail_insertion_sort_…`。
+            if dbg_deps() && !self.pending.is_empty() {
+                for &p in &self.pending {
+                    let (ck, cn) = decl_kind_name(&self.out[i].2);
+                    let (k, nm) = decl_kind_name(&self.out[p].2);
+                    eprintln!(
+                        "[tpl] dep-add append(deferred) cur=#{} {} {} -> #{} {} {}",
+                        i, ck, cn, p, k, nm
+                    );
+                }
+            }
+            self.deps[i].append(&mut self.pending);
+            for j in std::mem::take(&mut self.after) {
+                if j != i && !self.deps[j].contains(&i) {
+                    self.deps[j].push(i);
+                }
+            }
         }
         self.point = saved_point;
         self.current_out = saved_out;
@@ -8118,6 +8253,23 @@ impl<'a> TplResolver<'a> {
             CppStmt::Block(b) => self.body(b),
             CppStmt::ThisMember(_, inner) => self.stmt(inner),
             CppStmt::Labeled { stmt, .. } => self.stmt(stmt),
+            // D(genrecog-alias) [basic.scope.block] + [dcl.typedef]/1: 体里的别名与
+            // TU 级别名是同一个类型规则 —— `typedef std::pair<parameter *, unsigned>
+            // pending_param;` 之后写 `auto_vec<pending_param, 32>`, 两处拼写指同一枚
+            // 特化 ([temp.type]/1)。别名在这里折开; 含 template-id 的类型**写回声明**
+            // (最终 `replace_template_types_in_decls` 要按折开后的实参查实例), 其余
+            // 保持别名拼写 (sema 的别名体 cv 通道认拼写, 见
+            // [`TplEnv::type_mentions_template_id`])。
+            // 只看先前声明 ([basic.scope.hiding]): 自指别名在登记之前不会递归展开。
+            CppStmt::Typedef { names } => {
+                for (n, ty, cv) in names.iter_mut() {
+                    let expanded = self.env.expand_block_aliases(ty);
+                    if TplEnv::type_mentions_template_id(ty) {
+                        *ty = expanded.clone();
+                    }
+                    self.env.declare_block_alias(n, &expanded, *cv);
+                }
+            },
             CppStmt::LocalVar {
                 ty,
                 name,
@@ -8134,6 +8286,14 @@ impl<'a> TplResolver<'a> {
                 qual_path,
                 ..
             } => {
+                // D(genrecog-alias): 声明里的块作用域别名先折开。含 template-id 的
+                // 类型**写回 AST** (env 的变量类型与最终 `replace_template_type` 必须
+                // 读到同一份实参); 纯别名声明保持拼写, 见
+                // [`TplEnv::type_mentions_template_id`]。
+                let expanded = self.env.expand_block_aliases(ty);
+                if TplEnv::type_mentions_template_id(ty) {
+                    *ty = expanded.clone();
+                }
                 // D1102: 属主走**平行通道** —— 源上写的是 `canvas::size_t` 这一类
                 // **限定写的类成员 typedef**, 而 AST 里的拼写是末段裸名 (D612) ⇒
                 // 裸名折叠只会命中**全局** `size_t` (`unsigned long`)。
@@ -8156,6 +8316,11 @@ impl<'a> TplResolver<'a> {
                 self.env.declare_const(&n, *is_const);
             },
             CppStmt::LocalVarList { spec, declarators } => {
+                // D(genrecog-alias): 共享 decl-specifier 上的别名与 `LocalVar` 同一
+                // 口径 (逐 declarator 的类型都由它叠加出来); 写回仍只对 template-id.
+                if TplEnv::type_mentions_template_id(&spec.ty) {
+                    spec.ty = self.env.expand_block_aliases(&spec.ty);
+                }
                 // 一条声明里的每个 declarator 都必须各自登记名字与类型, 不能只认
                 // 第一个 —— 否则 `int a = 0, b = 1;` 里的 `b` 在后续查找中失踪。
                 // 类型是共享 decl-specifier 叠加**它自己的** `*`/`&`/`[N]` 层级。
@@ -8204,9 +8369,14 @@ impl<'a> TplResolver<'a> {
                 names, ty, init, ..
             } => {
                 self.expr(init);
-                let t = ty.clone();
+                // D(genrecog-alias): 与 `LocalVar` 同一口径 (别名不进类型身份;
+                // 写回仍只对 template-id)。
+                let expanded = self.env.expand_block_aliases(ty);
+                if TplEnv::type_mentions_template_id(ty) {
+                    *ty = expanded.clone();
+                }
                 for n in names.iter() {
-                    self.env.declare(n.clone(), t.clone());
+                    self.env.declare(n.clone(), expanded.clone());
                 }
             },
             CppStmt::Decl(d) => self.decl(d),
@@ -9116,8 +9286,24 @@ fn class_lookup_chain(env: &TplEnv, owner: &str) -> Vec<String> {
             continue;
         }
         if let Some(bases) = env.class_bases.get(&c) {
-            for (bname, _bargs) in bases {
+            for (bname, bargs) in bases {
                 stack.push(bname.clone());
+                // D(genrecog-reverse): 基类是**类模板特化**时, 成员表 (`class_ops` /
+                // `class_fields` / `class_mfns`) 全部按**实例类名**建键, 短名那一档
+                // 永远查不到 —— 派生实例 `auto_vec<T, N>` 的 `operator[]` / `length`
+                // 都继承自 `vec<T, va_heap>`, 于是 `worklist[i]` 推不出元素类型,
+                // `&worklist[0] + n` 也推不出, 真源的 `std::reverse` 隐式实参推导
+                // 整条放弃 ⇒ 调用点留给 sema ⇒ `'reverse' not found in qualified
+                // name` (实测 `gcc/genrecog.cc:4105`)。
+                // `inst_owner` 是「书写形态实例键 → 登记端实例类名」的唯一真源
+                // (D1079, 桥 = `TplEnv::registered_instance_name`); 这里只**补一条
+                // 额外的边** (并集姿势, 不替换短名那一档), 找不到 (基类实例尚未出生)
+                // 就维持旧行为。
+                if let Some(args) = bargs {
+                    if let Some(inst) = env.registered_instance_name(bname, args) {
+                        stack.push(inst);
+                    }
+                }
             }
         }
         out.push(c);
@@ -13450,9 +13636,30 @@ fn merge_instantiated(
             }
         }
     }
-    for (a, pt, _) in own.iter_mut() {
+    for (a, pt, d) in own.iter_mut() {
         if let Some(j) = pt.class_deps.iter().filter_map(|n| class_ns.get(n)).copied().max() {
             if *a <= j {
+                // D(genrecog-reverse) 诊断: 让位这一步此前是静默的 —— 看不出
+                // 「哪枚依赖边的锚点把谁甩到了最后」, 也看不出让位是否**晚于**使用点
+                // (会变成 `undeclared identifier: __dcc_tplfn_…`)。与其它落位诊断
+                // 同一门控 (`DCC_TPL_DEPS`)。
+                if dbg_deps() {
+                    let (k, nm) = decl_kind_name(d);
+                    let hit: Vec<&str> = pt
+                        .class_deps
+                        .iter()
+                        .filter(|n| class_ns.get(*n) == Some(&j))
+                        .map(|s| s.as_str())
+                        .collect();
+                    eprintln!(
+                        "[tpl] raise-anchor {} {}: anchor {} -> {} (sunk class {})",
+                        k,
+                        nm,
+                        *a,
+                        j + 1,
+                        hit.join(",")
+                    );
+                }
                 *a = j + 1;
             }
         }
@@ -14219,6 +14426,19 @@ pub fn lower_decls_native(decls: &[CppDecl]) -> Result<NativeLowered, NativeErro
     // 进那个体内 —— 详见 `merge_instantiated` / [`InstPoint`]。
     let mut inst = instantiated;
     inst.sort_by_key(|(a, _, _)| *a);
+    if std::env::var("DCC_DECL_ORDER").is_ok() {
+        // D(genrecog-reverse) 诊断: 锚点坐标 (`point.top`) 与合并后的序列长度必须同源,
+        // 否则 `merge_instantiated` 的 `*a <= i` 永远不成立, 实例被兜底追加到**全部
+        // 源声明之后** —— 使用点在那之前就构建, 于是 `undeclared identifier`。
+        eprintln!(
+            "[ANCHOR] decls={} non_template={} rewritten={} filtered={} max_anchor={}",
+            decls.len(),
+            decls.iter().filter(|d| !is_template_like_decl(d)).count(),
+            rewritten.len(),
+            filtered.len(),
+            inst.iter().map(|(a, _, _)| *a).max().unwrap_or(0)
+        );
+    }
     // D603: **同一个特化只许一枚实体** ([temp.spec]/5, 与 D170 那条「同名 = 值被并成一格」
     // 同一条红线)。请求键是「模板名 + **书写的实参表**」, 而实例类名是「模板名 +
     // **折叠之后的实参表**」: `Sized<3>` 与 `Sized<(int) Outer::O14::oz>` 是两个请求、
@@ -24625,18 +24845,29 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
 
     /// D1079 形状件: 查找端与登记端之间只许有**一座**桥 (`TplEnv::inst_owner`) ——
     /// 两边各写一份拼装规则, 迟早漂移成两枚实例名。
+    ///
+    /// D(genrecog-reverse): 查找端变成**两个** (对象属主 `class_owner_of` 与基类链
+    /// `class_lookup_chain`, 后者让派生实例的成员表能沿实例化基类查到), 但读取
+    /// **仍然只有一处** —— 两端都走 `TplEnv::registered_instance_name` 这一座桥。
     #[test]
     fn d1079_instance_owner_bridge_has_one_site() {
+        // 断言只看产品代码: 测试模块里那句 needle 自己会命中, 不剥掉就多数一处。
         let src = include_str!("native.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         assert_eq!(
-            src.matches(concat!("inst_owner", ".insert(")).count(),
+            code.matches(concat!("inst_owner", ".insert(")).count(),
             1,
             "D1079: 「书写形态实例键 → 实例类名」的落账只许一处 (登记端)"
         );
         assert_eq!(
-            src.matches(concat!("env.inst_owner", ".get(")).count(),
+            code.matches(concat!("self.inst_owner", ".get(")).count(),
             1,
-            "D1079: 那张表的读取只许一处 (查找端)"
+            "D1079: 那张表的读取只许一处 (桥本体 `registered_instance_name`)"
+        );
+        assert_eq!(
+            code.matches(".registered_instance_name(").count(),
+            2,
+            "D1079: 两个查找端 (对象属主 / 基类链) 都必须走同一座桥"
         );
     }
 
