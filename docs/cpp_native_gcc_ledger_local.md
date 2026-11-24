@@ -1950,3 +1950,59 @@ static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同�
 `case label must be an integer constant expression`。门禁：lib 3907 passed /
 integration 1761 passed / fixtures 全绿（scanned=151、fixtures=1252）；新增夹具
 `cc1_same_name_template_arity`（`cpp_gcc_cross_check` 双编译器逐值对照）。
+
+### 第 18 轮（续 2）：枚举初值里的 typedef 转型
+
+**症状**：`c/c-convert.cc` 越过上一错后先打出一条非阻断诊断
+`[enum] initializer of 'TDF_ERROR' is not an integer constant expression:
+( ( uint32_t ) 1 << 30 )`（`gcc/dumpfile.h:204`），随后首个硬错仍是
+`case label must be an integer constant expression`。最小复现（`-std=gnu++14`）：
+
+```cpp
+typedef unsigned int uint32_t;
+enum E { A = ((uint32_t)1 << 30), B = ((unsigned int)1 << 30) };
+int main () { return A == B && A == (int)0x40000000 ? 0 : 1; }
+```
+
+g++ 退出 0；dcc 修前**编译成功但退出 1** —— `A` 退回“下一个值”，是静默错值
+（`B` 内建转型正常）。
+
+**根因**（两层，缺一不可）：
+
+1. **parser 的常量折叠不认识 typedef 转型目标**。`fold_enum_init_text` 把初值
+   文本重解析成 `CppExpr` 后走唯一折叠入口 `fold_int_const_expr`，其 Cast 臂只问
+   `cpp_const_eval::integer_cast_shape(ty)`；`uint32_t` 在类型叶子处是
+   `Class("uint32_t")`（`expand_alias_type` 只展开**别名模板**），于是折不出
+   `[conv.integral]/2` 需要的宽度/符号性，整条初值放弃。
+2. **typedef 目标表没有跨 `extern "C"` 子解析器回灌**。glibc 的
+   `typedef unsigned int __uint32_t;` 写在 `bits/types.h` 的
+   `extern "C" { … }` 里，由子解析器登记；既有 `absorb_fold_tables` 只并回
+   `type_names`/`int_consts`/`const_arrays`/`global_obj_tys`，目标的**类型信息**丢失，
+   块外的 `typedef __uint32_t uint32_t;` 只剩一层 `Class("__uint32_t")`。
+
+**修法**：parser 新增 `typedef_targets: HashMap<String, Option<MangleType>>`，
+在四处 typedef 声明点（`parse_typedef_decl`、`typedef struct/enum`、
+`typedef __typeof__`、作用域内 `using X = T`）登记目标类型；函数体内
+（`fn_body_depth > 0`）不登记，防止局部 typedef 遮蔽全局别名造成错值；同名不同
+目标记 `None`（歧义 ⇒ 折不出，不猜）。`fold_int_const_expr` 的 Cast 臂先用
+`resolve_typedef_cast_target` 把目标里的 typedef 名折成底层类型，再交给既有
+`integer_cast_shape`/`normalize_int_cast` —— **不新增求值器**。`absorb_fold_tables`
+把子解析器的 `typedef_targets` 一并回灌（含子解析器已判歧义的名字），与
+`type_names` 同一处收口。新增注释均用中文写明 [dcl.typedef]/1 与
+“与 sema 的 `expand_typedefs_in_const_expr` 同一条规则”。
+
+**验证**：三类最小复现（`(uint32_t)1 << 30`、`(u32)-1 >> 1`、`(u8)300`）与 g++
+逐值一致，`A == B` 成立；`c/c-convert.cc` 的 `TDF_ERROR` 诊断消失，首个独立硬错
+推进为 `case label must be an integer constant expression`。经 `DCC_ENUM_DEBUG`
+临时探针定位到该错**不是** `case TDF_ERROR`（TU 里没有这个名字），而是
+`attribs.h:387` 的 `case mode_chars[access_none]:`：`class attr_access` 的
+`static constexpr char mode_chars[5]` 以枚举量下标，sema 的 `fold_int_const`
+→ `eval_cpp_const` 没有对象模型（parser 侧的 `eval_with_const_objects` 才有），
+留给下一站。门禁：lib 3907 passed / integration 1762 passed / fixtures 全绿
+（scanned=151、fixtures=1253）；新增夹具 `cc1_enum_typedef_cast`
+（`cpp_gcc_cross_check`，覆盖 extern "C" 内的 `__uint32_t`、typedef 链、
+无符号右移与 `case` 标签）。
+
+**遗留**：`register_enum` 折不出时仍把 `next_val` 写进 `enum_constant_values`
+（本轮修法让该枚举不再走到这一支，但“失败也登记值”仍是静默错值通道，
+未在本题范围改动）；`mode_chars[access_none]` 的 case 折叠缺口待下一站。

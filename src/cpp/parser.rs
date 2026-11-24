@@ -2458,6 +2458,18 @@ pub struct CppParser<'a> {
     /// 只登记声明名 (不带命名空间前缀): 同名多条声明类型不一致时按
     /// “歧义”从表里删掉 —— 宁可折不出, 也绝不拿别人的类型算尺寸。
     global_obj_tys: std::collections::HashMap<String, MangleType>,
+    /// [dcl.typedef]/1: typedef 名 → **登记时解析出的目标类型**的解析期副本。
+    ///
+    /// 常量折叠 `(uint32_t)1 << 30` 必须看见目标类型的宽度/符号性, 而
+    /// [`Self::fold_int_const_expr`] 的 Cast 臂只认内建整数叶子
+    /// ([`crate::cpp::cpp_const_eval::integer_cast_shape`]); typedef 名在类型叶子处
+    /// 仍是 `Class(name)` (parser 的 `expand_alias_type` 只展开**别名模板**), 于是
+    /// `gcc/dumpfile.h:204` 的 `TDF_ERROR = ((uint32_t)1 << 30)` 折不出值、枚举量
+    /// 退回“下一个值”, `case TDF_ERROR:` 随之失去常量身份 —— 这是**静默错值**。
+    /// sema 侧的同一条规则由 `expand_typedefs_in_const_expr` 用符号表完成; 解析期
+    /// 没有符号表, 只能读本表。同名不同目标按“歧义”记成 `None` (与
+    /// [`Self::int_consts`] / [`Self::global_obj_tys`] 同一纪律: 宁可折不出, 不猜)。
+    typedef_targets: std::collections::HashMap<String, Option<MangleType>>,
     /// M54: 函数体嵌套深度 (>0 表示正在解析某个函数/lambda 体内的一条语句).
     /// 局部声明会**遮蔽**全局对象 (`void f(){ int g[3]; char b[sizeof(g)]; }`
     /// 里的 `g` 不是全局 `g`), 而本解析器没有作用域链, 故函数体内一律
@@ -2724,6 +2736,7 @@ impl<'a> CppParser<'a> {
             type_top_cv: CvBits::NONE,
             tpl_entity_via_member_arms: false,
             global_obj_tys: std::collections::HashMap::new(),
+            typedef_targets: std::collections::HashMap::new(),
             fn_body_depth: 0,
             template_depth: 0,
             stmt_prelude: Vec::new(),
@@ -2913,20 +2926,25 @@ impl<'a> CppParser<'a> {
                 ty, expr: inner, ..
             } => {
                 let v = self.fold_int_const_expr(inner)?;
+                // [dcl.typedef]/1: 转型目标上的 typedef 名先折成登记时的底层类型,
+                // 下面 `integer_cast_shape` 才看得见宽度/符号性。与 sema 的
+                // `expand_typedefs_in_const_expr` 同一条规则, 只是解析期读
+                // `typedef_targets` 这份副本 (见字段注释)。
+                let target = self.resolve_typedef_cast_target(ty);
                 // [conv.bool]/1：剥掉 cast 的时候**不能连这一步也剥掉**。这四个臂过去
                 // 共用一条「形状不变、值照抄」，于是 `static_assert((bool)5 == 1)` 被折成
                 // `5 == 1` 而硬错（实测）—— 与运行期 `(bool)5 -> 5` 是同一条规则的两个
                 // 消费位点（另一个在 `cpp_const_eval::eval_const_val` 的 cast 臂）。
-                if matches!(ty, crate::cpp::mangle::MangleType::Bool) {
+                if matches!(target, crate::cpp::mangle::MangleType::Bool) {
                     return Some((v != 0) as i128);
                 }
                 // [conv.integral]/2: 整数转换要折到目标宽度/符号性 ——
                 // `(unsigned long) -1` 是 2^64-1, 后面的 `>>` 才是逻辑移位。
-                // 目标不是内建整数类型 (typedef 名 `Class(...)` / 枚举 / 类) 时
+                // 目标不是内建整数类型 (未登记的 typedef 名 / 枚举 / 类) 时
                 // **不在这里猜**: 本求值器没有符号表, 交 sema 的
                 // `expand_typedefs_in_const_expr` 折出底层类型后再求值。
                 let (bits, unsigned) =
-                    crate::cpp::cpp_const_eval::integer_cast_shape(ty)?;
+                    crate::cpp::cpp_const_eval::integer_cast_shape(&target)?;
                 Some(crate::cpp::cpp_const_eval::normalize_int_cast(
                     v, bits, unsigned,
                 ))
@@ -2973,6 +2991,54 @@ impl<'a> CppParser<'a> {
                 self.fold_int_const_expr(if c != 0 { then } else { els })
             },
             _ => None,
+        }
+    }
+
+    /// [dcl.typedef]/1: 把**转型目标**上的 typedef 名折成登记时的底层类型。
+    ///
+    /// 与 sema 的 `expand_typedefs_in_const_expr` 是同一条规则; 解析期没有符号表,
+    /// 读的是 typedef 声明处留下的 [`Self::typedef_targets`] 副本。只服务常量折叠
+    /// 的 Cast 臂, 别处仍按 `Class(name)` 保名 (类型身份不能在这里被改写)。
+    /// 未登记或同名歧义时原样返回, 由 `integer_cast_shape` 如实答“折不出”。
+    fn resolve_typedef_cast_target(&self, ty: &MangleType) -> MangleType {
+        self.resolve_typedef_cast_target_at(ty, 0)
+    }
+
+    fn resolve_typedef_cast_target_at(&self, ty: &MangleType, depth: u32) -> MangleType {
+        // `typedef A B; typedef B A;` 这类畸形链不能死循环; 超过上限原样返回。
+        if depth > 16 {
+            return ty.clone();
+        }
+        match ty {
+            MangleType::Class(name) => match self.typedef_targets.get(name) {
+                Some(Some(target)) => self.resolve_typedef_cast_target_at(target, depth + 1),
+                _ => ty.clone(),
+            },
+            MangleType::Qualified { cv, to } => {
+                let inner = self.resolve_typedef_cast_target_at(to, depth + 1);
+                MangleType::qualified(*cv, Box::new(inner))
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    /// [dcl.typedef]/1: 登记 typedef 名 → 目标类型, 供解析期常量折叠的 Cast 臂使用。
+    ///
+    /// 只在文件 / 命名空间 / 类作用域登记: 函数体内的局部 typedef 会遮蔽同名全局
+    /// 别名, 而本解析器没有作用域链, 登记进去就会把某个全局折叠引到局部目标上
+    /// (静默错值)。同名多次登记目标一致就保持, 不一致记 `None` (歧义, 折不出)。
+    fn record_typedef_target(&mut self, name: &str, target: &MangleType) {
+        if name.is_empty() || self.fn_body_depth > 0 {
+            return;
+        }
+        match self.typedef_targets.get(name) {
+            Some(Some(prev)) if prev == target => {},
+            Some(_) => {
+                self.typedef_targets.insert(name.to_string(), None);
+            },
+            None => {
+                self.typedef_targets.insert(name.to_string(), Some(target.clone()));
+            },
         }
     }
 
@@ -9156,6 +9222,7 @@ impl<'a> CppParser<'a> {
             if record_alias {
                 self.typedef_alias
                     .insert(path[0].clone(), (format!("{:?}", target), vec![]));
+                self.record_typedef_target(&path[0], &target);
             }
             return Ok(CppDecl::Typedef {
                 target,
@@ -12143,6 +12210,22 @@ impl<'a> CppParser<'a> {
                 .entry(name.clone())
                 .or_insert_with(|| f.clone());
         }
+        // [dcl.typedef]/1: 块内 typedef 的**目标类型**也要并回主解析器。glibc 的
+        // `bits/types.h` 整段在 `extern "C" { … }` 里, `typedef unsigned int
+        // __uint32_t;` 只登记在子解析器; 不并回, 块外的 `typedef __uint32_t
+        // uint32_t;` 在常量折叠里只能看到 `Class("__uint32_t")`, `(uint32_t)1 << 30`
+        // 折不出宽度/符号性 (`gcc/dumpfile.h:204` 的 `TDF_ERROR`)。逐条走同一登记
+        // 入口, 保持「同名目标不一致记歧义」的纪律; 子解析器已判歧义的同样记歧义。
+        for (name, target) in &sub.typedef_targets {
+            match target {
+                Some(t) => self.record_typedef_target(name, t),
+                None => {
+                    if !name.is_empty() && self.fn_body_depth == 0 {
+                        self.typedef_targets.insert(name.clone(), None);
+                    }
+                },
+            }
+        }
         // D70: 块内 `typedef struct {...} mydiv_t;` 的类型名由子解析器的 AST 路径
         // (`parse_typedef_aggr_decl` -> `register_type_name`) 登记在**子解析器**里。
         // 若不并回主解析器的 `type_names`, 块外 `sizeof(mydiv_t)` / `typeid(mydiv_t)`
@@ -12235,8 +12318,10 @@ impl<'a> CppParser<'a> {
                         alias_name: None,
                         is_weak: false,
                     };
+                    let target = d.full_ty(&typeof_spec);
+                    self.record_typedef_target(&d.name, &target);
                     typeof_decls.push(CppDecl::Typedef {
-                        target: d.full_ty(&typeof_spec),
+                        target,
                         name: d.name,
                         body_cv: CvBits::NONE,
                     });
@@ -12901,6 +12986,7 @@ impl<'a> CppParser<'a> {
                 self.typedef_alias
                     .insert(d.name.clone(), (tname.clone(), args.clone()));
             }
+            self.record_typedef_target(&d.name, &ty);
             out.push(CppDecl::Typedef {
                 target: ty,
                 name: d.name.clone(),
@@ -13109,8 +13195,10 @@ impl<'a> CppParser<'a> {
                 alias_name: None,
                 is_weak: false,
             };
+            let target = d.full_ty(&spec);
+            self.record_typedef_target(&d.name, &target);
             out.push(CppDecl::Typedef {
-                target: d.full_ty(&spec),
+                target,
                 name: d.name.clone(),
                 // `typedef struct {...} Name;`: 体是类类型, 没有标量顶层 cv。
                 body_cv: CvBits::NONE,

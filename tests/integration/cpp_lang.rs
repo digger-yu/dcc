@@ -12098,3 +12098,16 @@ fn cpp_cc1_same_name_template_arity() {
     let src = include_str!("../fixtures/cpp/cc1_same_name_template_arity.cpp");
     cpp_gcc_cross_check("cpp-cc1-same-name-tpl-arity", src);
 }
+
+/// CC1 站: 枚举初值里的 **typedef 转型** (`TDF_ERROR = ((uint32_t)1 << 30)`,
+/// GCC `gcc/dumpfile.h:204`)。`uint32_t` 的底层 `__uint32_t` 声明在 glibc 的
+/// `extern "C" { … }` 块里, 所以只并回 `type_names` 不够: 常量折叠还必须知道
+/// 目标的宽度/符号性 ([dcl.typedef]/1)。修前 TDF_ERROR 折不出值、退回“下一个值”
+/// (静默错值), 且 `case TDF_ERROR:` 报 `case label must be an integer constant
+/// expression`。夹具同时钉住 typedef 链与 `(T)-1 >> 1` 的无符号右移。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_enum_typedef_cast() {
+    let src = include_str!("../fixtures/cpp/cc1_enum_typedef_cast.cpp");
+    cpp_gcc_cross_check("cpp-cc1-enum-typedef-cast", src);
+}

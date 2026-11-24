@@ -1348,3 +1348,20 @@ the next independent one (`case label must be an integer constant
 expression`). Gates: lib 3907 passed / 2 ignored, integration 1761 passed,
 fixtures green (`scanned=151`, `fixtures=1252`); new cross-checked fixture
 `cc1_same_name_template_arity`.
+
+Follow-up 2 (2026-11-24): the enum initializer `TDF_ERROR = ((uint32_t)1 << 30)`
+(`gcc/dumpfile.h:204`) failed to fold, so the enumerator silently fell back to
+"next value" and `case TDF_ERROR:` lost its constant identity. The cast target
+`uint32_t` stayed `Class("uint32_t")` in the parser's constant folder, which
+only understands builtin integer leaves; `expand_alias_type` expands alias
+templates, not plain typedefs. The parser now keeps a typedef-name → target
+type table (`typedef_targets`) and resolves it in the Cast arm of the existing
+`fold_int_const_expr` (the sema counterpart is `expand_typedefs_in_const_expr`);
+targets declared inside `extern "C" { … }` are absorbed from the sub-parser
+next to `type_names`, which is exactly where glibc's `__uint32_t` lives. The
+warning is gone and `c/c-convert.cc` advances to the next independent error,
+`case mode_chars[access_none]:` (`attribs.h:387`) — a `constexpr char[]` member
+indexed by an enumerator, which sema's case folding cannot evaluate yet.
+Gates: lib 3907 passed / 2 ignored, integration 1762 passed, fixtures green
+(`scanned=151`, `fixtures=1253`); new cross-checked fixture
+`cc1_enum_typedef_cast`.
