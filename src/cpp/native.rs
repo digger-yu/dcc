@@ -15001,7 +15001,7 @@ fn class_ids_in_type(ty: &CxxType, out: &mut Vec<ClassId>) {
         CxxType::Pointer { to: inner, .. }
         | CxxType::LValueRef { to: inner, .. }
         | CxxType::RValueRef { to: inner, .. }
-        | CxxType::Array(inner, _) => class_ids_in_type(inner, out),
+        | CxxType::Array { to: inner, .. } => class_ids_in_type(inner, out),
         CxxType::MemberPointer { member, .. } => class_ids_in_type(member, out),
         CxxType::Function { ret, params, .. } => {
             class_ids_in_type(ret, out);
@@ -16351,11 +16351,11 @@ impl<'a> StaticInitLayout<'a> {
 /// 类型是否含**未定边界的数组**层 ([basic.types]: 不完整数组没有大小)。
 /// `sizeof` 的两侧语境 (parse 期用 MangleType、链接期用 CxxType) 各自守这一条,
 /// 因为同一事实到这两个类型表示上是两种形状 (parser 用 `n == 0` 编码, 符号表用
-/// `Array(_, None)`), 但都不允许把它折成 `0` 或退化后的指针宽度。
+/// `Array { len: None, .. }`), 但都不允许把它折成 `0` 或退化后的指针宽度。
 fn cxx_ty_has_unknown_bound(ty: &CxxType) -> bool {
     match ty {
-        CxxType::Array(_, None) => true,
-        CxxType::Array(inner, Some(_)) => cxx_ty_has_unknown_bound(inner),
+        CxxType::Array { len: None, .. } => true,
+        CxxType::Array { to: inner, .. } => cxx_ty_has_unknown_bound(inner),
         _ => false,
     }
 }
@@ -16363,7 +16363,7 @@ fn cxx_ty_has_unknown_bound(ty: &CxxType) -> bool {
 /// `a[i]` / `*p` 的**元素或所指**类型 ([expr.sub] / [expr.unary.op])。
 fn element_or_pointee(ty: CxxType) -> Option<CxxType> {
     match ty {
-        CxxType::Array(inner, _) | CxxType::Complex(inner) => Some(*inner),
+        CxxType::Array { to: inner, .. } | CxxType::Complex(inner) => Some(*inner),
         CxxType::Pointer { to, .. }
         | CxxType::LValueRef { to, .. }
         | CxxType::RValueRef { to, .. } => Some(*to),
@@ -17213,7 +17213,7 @@ fn static_addr_from_base(
 /// **唯一**符号，再看它的类型，避免拿另一个命名空间里同名对象的数组性来配本
 /// 作用域对象的地址。
 fn named_object_is_array(name: &str, symbols: &[CxxSymbol]) -> bool {
-    matches!(resolve_global_var(symbols, name), Some(s) if matches!(s.ty, CxxType::Array(..)))
+    matches!(resolve_global_var(symbols, name), Some(s) if matches!(s.ty, CxxType::Array { .. }))
 }
 
 /// D62: 函数名在初值语境衰减成函数指针 (`{ do_define, ... }` 的 handler 槽)。

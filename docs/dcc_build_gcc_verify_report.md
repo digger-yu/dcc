@@ -1407,3 +1407,32 @@ invalid later-declared form dcc still accepts the program silently (g++ does
 not); the proposed "static const without a folded value is a hard error"
 safety net was not added because legitimate `static const int x;` plus an
 out-of-class definition share the same read seam.
+
+Follow-up 5 (2026-11-24): the array element's top-level cv is now part of the
+semantic type. `CxxType::Array` became a named variant
+`Array { cv, to, len }`, where `cv` is the *element* top-level cv of that
+layer ([dcl.array]/1; each layer of a multidimensional array carries its
+own). `convert_type` no longer drops the inner `Qualified` wrapper for arrays,
+the reference arms read `Array.cv` instead of the temporary
+`mangle_array_element_cv` bridge (removed), and the reverse bridges re-wrap it
+only when non-NONE so cv-free keys and manglings are unchanged. Real consumers
+were wired: `denoted_object_cv` (pointer/reference to array), `ref_bind_cv_error`,
+`decayed_array_ptr_ty` (uses the current layer's cv, falling back to the symbol
+flag only for cv-free array shapes so multidimensional `const` is not lifted to
+the outer pointer), `decay_argument_type`, `auto_deduce_ptr_ty`, the
+`op_arg_rank` array arm ([conv.qual]/4), `extern_entity_ty_matches`,
+`global_var_redeclaration`, and the `type_sig` array arm (`A4_Ki`). Layout
+never reads it. Two parenthesised-declarator probes that bypass `full_ty`
+also dropped the specifier cv for `const T (*p)[N]` (local variable and
+parameter); both now push it into the array element before wrapping the
+dimension. Gates: lib 3908 passed / 2 ignored, integration 1767 passed /
+6 ignored, fixtures green (`scanned=151`, `fixtures=1258`); three new
+cross-checked fixtures
+(`cc1_array_element_cv_pointer`, `cc1_array_const_pointer_elements`,
+`cc1_array_const_2d`) plus a negative `read-only` unit test for
+`p[0][0] = 9`. `c/c-lang.cc` and `c/c-convert.cc` stay green. Residual:
+pointer-to-array qualification *adding* element cv (`int (*)[3]` to
+`const int (*)[3]`) is still rejected, S3 (removing the reference bridge) was
+not done, and a generic object-top-level cv representation remains deferred —
+non-array objects still carry their top-level cv in the symbol `is_const` /
+`is_volatile` flags, not in `CxxType`.

@@ -72,7 +72,7 @@ pub fn collect_adl_namespaces_for_type(ty: &CxxType) -> Vec<String> {
         CxxType::Pointer { to: inner, .. }
         | CxxType::LValueRef { to: inner, .. }
         | CxxType::RValueRef { to: inner, .. }
-        | CxxType::Array(inner, _) => collect_adl_namespaces_for_type(inner),
+        | CxxType::Array { to: inner, .. } => collect_adl_namespaces_for_type(inner),
 
         // Alias and complex types - skip for now
         CxxType::Alias(_) | CxxType::Function { .. } | CxxType::MemberPointer { .. } => Vec::new(),

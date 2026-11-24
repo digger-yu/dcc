@@ -71,7 +71,7 @@ fn d740_parser_accepts_array_type_id_in_compound_literal() {
 fn d740_cast_arm_rebuilds_array_type_and_infers_bound() {
     let s = include_str!("cpp/lower_ir.rs");
     assert!(
-        s.contains("if let CxxType::Array(elem, bound) = target"),
+        s.contains("if let CxxType::Array { to: elem, len: bound, .. } = target"),
         "D740: array compound literal must be recognized from the Cast target"
     );
     assert!(

@@ -551,8 +551,18 @@ pub enum CxxType {
         to_cv: CvBits,
         to: Box<CxxType>,
     },
-    /// 数组 T[N] 或 T[]
-    Array(Box<CxxType>, Option<usize>),
+    /// 数组 T[N] 或 T[]。
+    ///
+    /// `cv` = **元素**类型的顶层 cv ([dcl.array]/1: `const T a[4]` 的元素是
+    /// `const T`, `int *const a[4]` 的元素是 `int *const`)。数组类型自身没有
+    /// 顶层 cv, 多维数组的每一层各带自己那一层元素的 cv。
+    ///
+    /// 这一位只进**类型身份** (重载/引用绑定/模板实参), 布局 (size/align) 不看它。
+    Array {
+        cv: CvBits,
+        to: Box<CxxType>,
+        len: Option<usize>,
+    },
     /// 函数类型
     Function {
         ret: Box<CxxType>,
@@ -694,6 +704,20 @@ impl CxxType {
         CxxType::RValueRef { to_cv, to }
     }
 
+    /// 元素无限定的数组 `T[N]` / `T[]`。
+    pub fn array(to: Box<CxxType>, len: Option<usize>) -> Self {
+        CxxType::Array {
+            cv: CvBits::NONE,
+            to,
+            len,
+        }
+    }
+
+    /// 带元素顶层 cv 的数组 ([dcl.array]/1)。
+    pub fn array_cv(cv: CvBits, to: Box<CxxType>, len: Option<usize>) -> Self {
+        CxxType::Array { cv, to, len }
+    }
+
     /// 本节点指向的类型 (只对 Pointer / LValueRef / RValueRef 有意义)。
     /// 读取所指的 cv 一律走 [`CxxType::pointee_cv`], 不要求调用方先match 变体。
     pub fn pointee(&self) -> Option<&CxxType> {
@@ -734,7 +758,7 @@ impl CxxType {
             CxxType::Pointer { to: inner, .. }
             | CxxType::LValueRef { to: inner, .. }
             | CxxType::RValueRef { to: inner, .. }
-            | CxxType::Array(inner, _) => inner.is_variadic_fn(),
+            | CxxType::Array { to: inner, .. } => inner.is_variadic_fn(),
             _ => false,
         }
     }
@@ -864,8 +888,10 @@ impl CxxType {
             CxxType::Pointer { to: inner, .. }
             | CxxType::LValueRef { to: inner, .. }
             | CxxType::RValueRef { to: inner, .. }
-            | CxxType::Complex(inner)
-            | CxxType::Array(inner, _) => inner.is_volatile(),
+            | CxxType::Complex(inner) => inner.is_volatile(),
+            // 数组的元素 cv 现在由本节点的 `cv` 承载; 内层数组 (元素又是数组)
+            // 仍然递归 —— 两处都要问, 否则 `volatile int a[2][3]` 的内层读不到。
+            CxxType::Array { cv, to: inner, .. } => cv.is_volatile || inner.is_volatile(),
             CxxType::Function { is_volatile, .. } => *is_volatile,
             CxxType::MemberPointer { member, .. } => member.is_volatile(),
             CxxType::Void
@@ -899,7 +925,7 @@ impl CxxType {
     /// 对于 `T[N]`、`T[]`、`T*` 返回 `T`；其他类型返回 None。
     pub fn element_type(&self) -> Option<&CxxType> {
         match self {
-            CxxType::Array(inner, _) | CxxType::Pointer { to: inner, .. } => Some(inner),
+            CxxType::Array { to: inner, .. } | CxxType::Pointer { to: inner, .. } => Some(inner),
             _ => None,
         }
     }
@@ -1880,7 +1906,7 @@ enum DerefBase {
 fn classify_deref_base(operand_ty: &CxxType) -> DerefBase {
     match operand_ty.remove_reference() {
         CxxType::Pointer { to: t, .. } => DerefBase::Pointer((**t).clone()),
-        CxxType::Array(inner, _) => DerefBase::Array((**inner).clone()),
+        CxxType::Array { to: inner, .. } => DerefBase::Array((**inner).clone()),
         _ => DerefBase::NotDereferenceable,
     }
 }
@@ -2337,7 +2363,11 @@ fn const_lref_binds_class_rvalue(p: &CxxType, a: &CxxType) -> bool {
 /// 是 identity（`ref_binds_identity` 用原始类型判），不在这条路上。
 fn decay_argument_type(t: &CxxType) -> Option<CxxType> {
     match t {
-        CxxType::Array(elem, _) => Some(CxxType::ptr(Box::new((**elem).clone()))),
+        // [dcl.array]/1 + [conv.qual]: 退化后的指针带上元素 cv —— `const char[1]`
+        // 退化成 `const char *`, 与 `char[1]` 不再是同一个类型。
+        CxxType::Array { cv, to: elem, .. } => {
+            Some(CxxType::ptr_cv(*cv, Box::new((**elem).clone())))
+        },
         f @ CxxType::Function { .. } => Some(CxxType::ptr(Box::new(f.clone()))),
         _ => None,
     }
@@ -2459,6 +2489,12 @@ fn denoted_object_cv(ty: &CxxType) -> CvBits {
         CxxType::Pointer { .. } | CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
     ) {
         return CvBits::NONE;
+    }
+    // [dcl.array]/1: 数组类型自身没有顶层 cv, 元素 cv 在 `Array.cv` 上。指针
+    // 所指是数组时 (`const int (*p)[3]`) 那一层 `to_cv` 是 NONE, 但 `*p` 的元素
+    // 是 const —— 与引用到数组的过桥同一条口径。
+    if matches!(&**to, CxxType::Array { .. }) {
+        return to_cv.union_with(Sema::array_element_cv(to));
     }
     to_cv
 }
@@ -3216,9 +3252,10 @@ impl Sema {
             }
             let same = existing.ty == *ty;
             let completes = match (&existing.ty, ty) {
-                (CxxType::Array(old_inner, None), CxxType::Array(new_inner, Some(n))) => {
-                    *n > 0 && **old_inner == **new_inner
-                },
+                (
+                    CxxType::Array { cv: old_cv, to: old_inner, len: None },
+                    CxxType::Array { cv: new_cv, to: new_inner, len: Some(n) },
+                ) => *n > 0 && old_cv == new_cv && **old_inner == **new_inner,
                 _ => false,
             };
             if same {
@@ -5008,7 +5045,7 @@ impl Sema {
         // 拿的是指针的 8 而 g++ 是 6 (`sizeof L"ab"` 同理差 4 与 12)。
         if let Some(lex) = crate::cpp::parser::string_lit_parts(e) {
             let n = lex.units().len();
-            return Some(CxxType::Array(
+            return Some(CxxType::array(
                 Box::new(self.str_encoding_cxx_ty(lex.enc)),
                 Some(n),
             ));
@@ -5040,7 +5077,7 @@ impl Sema {
             };
             let ty = if elem_of {
                 match &referenced {
-                    CxxType::Array(inner, _) | CxxType::Pointer { to: inner, .. } => {
+                    CxxType::Array { to: inner, .. } | CxxType::Pointer { to: inner, .. } => {
                         (**inner).clone()
                     },
                     _ => return None,
@@ -7233,7 +7270,7 @@ impl Sema {
         matches!(
             t,
             CxxType::Pointer { .. }
-                | CxxType::Array(..)
+                | CxxType::Array { .. }
                 | CxxType::Function { .. }
                 | CxxType::MemberPointer { .. }
         )
@@ -7392,15 +7429,17 @@ impl Sema {
                 ctx
             )));
         }
-        if let (CxxType::Array(elem, _), CxxType::Pointer { to_cv: d_cv, to: d_to }) =
-            (&src_ty, &dest)
+        if let (
+            CxxType::Array { .. },
+            CxxType::Pointer { to_cv: d_cv, to: d_to },
+        ) = (&src_ty, &dest)
         {
             // `D538` [conv.array]/1 + [conv.qual]: 数组交进指针之前那一次**退化**不是「没人问」
             // 的一格。上面 D488 那一问只对「两侧已经写成指针」的开，数组走的是另一条无人区 ——
             // 于是 `const int ca [2]; take_p (ca);` 把「指向 const int」静默交进「指向 int」
             // （实测 `/tmp/d538` 11 形过收）。问的仍是 `pointer_conversion_ok` 那一份真源，
             // 只是先按 [`Self::decayed_array_ptr_ty`] 把退化那一步的类型造出来。
-            let decayed = self.decayed_array_ptr_ty(src, elem);
+            let decayed = self.decayed_array_ptr_ty(src, &src_ty);
             return if matches!(&decayed, CxxType::Pointer { to_cv, to }
                 if self.pointer_conversion_ok(*to_cv, to, *d_cv, d_to))
             {
@@ -7494,12 +7533,38 @@ impl Sema {
     /// 一座四处用（`scalar_conversion_rejection` 的可行性问、`candidate_cv_viable` 的候选筛、
     /// `build_addr_of` 的 `&a[i]`、[`Self::decayed_operand_ty`] 的 `?:` 公共类型）。
     ///
-    /// 退化那一层的 cv 取自**数组对象自己那一格**（`object_top_cv`，`D535` 口径：
-    /// `const int ca [2]` 的限定由数组对象承载 —— `CxxType::Integer` 里没有 cv 位，
-    /// 元素类型带不出来）。这里只**合成类型**，判不合式一律交回 [`Self::pointer_conversion_ok`]，
+    /// 退化那一层的 cv 取自**数组类型本层**的元素 cv（`Array.cv`，[dcl.array]/1）：
+    /// `const int ca [2]` 的元素是 `const int`, 退化后的指针 `to_cv` 就是它。
+    /// 旧形状的数组 (类型里没有承载 cv 的层) 才回落到 `object_top_cv` 读对象符号上的
+    /// 声明 cv（`D535` 口径）。这里只**合成类型**，判不合式一律交回 [`Self::pointer_conversion_ok`]，
     /// 不在此处或调用点抄第二份子集判定。
-    fn decayed_array_ptr_ty(&self, src: HirExprId, elem: &CxxType) -> CxxType {
-        CxxType::ptr_cv(self.object_top_cv(src), Box::new(elem.clone()))
+    fn decayed_array_ptr_ty(&self, src: HirExprId, arr_ty: &CxxType) -> CxxType {
+        let CxxType::Array { cv, to: elem, .. } = arr_ty else {
+            return arr_ty.clone();
+        };
+        // 元素 cv 已进类型 (`Array.cv`) 时以它为准: 多维数组的**外层**元素是数组,
+        // 自己没有顶层 cv (`const int[2][3]` 退化成 `const int (*)[3]` 的 to_cv 是
+        // NONE)。数组对象符号上的声明 cv 是旧模型的同一份事实, 两处并起来会把
+        // const 抬到外层指针上。只有类型里没有承载 cv 的数组 (旧形状) 才回落到
+        // `object_top_cv` (D535 口径), 既有读数不变。
+        let cv = if Self::array_type_carries_cv(arr_ty) {
+            *cv
+        } else {
+            self.object_top_cv(src)
+        };
+        CxxType::ptr_cv(cv, elem.clone())
+    }
+
+    /// 数组类型 (含嵌套层) 是否有一段承载了元素 cv。
+    fn array_type_carries_cv(ty: &CxxType) -> bool {
+        let mut t = ty;
+        while let CxxType::Array { cv, to, .. } = t {
+            if !cv.is_none() {
+                return true;
+            }
+            t = to;
+        }
+        false
     }
 
     /// `D538` 「参与公共类型计算的那一枚类型」= 数组先退化、其余原样。
@@ -7515,7 +7580,7 @@ impl Sema {
     fn decayed_operand_ty(&self, id: HirExprId) -> CxxType {
         let ty = self.hir.exprs[id.0].ty.clone();
         match &ty {
-            CxxType::Array(elem, _) => self.decayed_array_ptr_ty(id, elem),
+            CxxType::Array { .. } => self.decayed_array_ptr_ty(id, &ty),
             _ => ty,
         }
     }
@@ -7579,7 +7644,7 @@ impl Sema {
         let is_pointerish = matches!(
             src.remove_reference(),
             CxxType::Pointer { .. }
-                | CxxType::Array(..)
+                | CxxType::Array { .. }
                 | CxxType::Function { .. }
                 | CxxType::NullPtr
         );
@@ -9227,7 +9292,7 @@ impl Sema {
                 }
             },
             // 数组的**元素**必须完整 (T[N] 要能求出尺寸)。指针元素天然完整。
-            CxxType::Array(inner, _) => self.require_complete_type(inner),
+            CxxType::Array { to: inner, .. } => self.require_complete_type(inner),
             _ => Ok(()),
         }
     }
@@ -9251,7 +9316,7 @@ impl Sema {
     ) -> Result<CxxType, String> {
         match (&ty, init) {
             // 只补**最外层**: 内层省略边界在 C++ 里不合法, 不存在第二处待补。
-            (CxxType::Array(elem, None), Some(e)) => {
+            (CxxType::Array { to: elem, len: None, .. }, Some(e)) => {
                 // D565: 先答「这一枚初始化式**有没有可能**推出边界」，再数边界 ——
                 // 顺序要紧：`P p[] = P{1,2};` 在 `deduce_array_bound_from_init` 里会被
                 // 数成两枚子句（`TypedInitList` 那一臂），而 [dcl.array]/1 只认**顶层裸
@@ -9260,7 +9325,7 @@ impl Sema {
                     return Err(CppParser::array_bound_no_deduction_msg(name));
                 }
                 match CppParser::deduce_array_bound_from_init(e) {
-                    Some(n) => Ok(CxxType::Array(elem.clone(), Some(n))),
+                    Some(n) => Ok(CxxType::array(elem.clone(), Some(n))),
                     None => {
                         // 走到这里说明形状合格（裸列表 / 字符串字面量），只是**枚数还没定**：
                         // 参数包未摊平那一族（`int a[] = {f(args)...};`，见本函数上方的 D 账），
@@ -9279,7 +9344,7 @@ impl Sema {
     fn first_incomplete_class(&self, ty: &CxxType) -> Option<ClassId> {
         match ty {
             CxxType::Class(c) => (!self.is_class_complete(*c)).then_some(*c),
-            CxxType::Array(inner, _) => self.first_incomplete_class(inner),
+            CxxType::Array { to: inner, .. } => self.first_incomplete_class(inner),
             _ => None,
         }
     }
@@ -9302,7 +9367,7 @@ impl Sema {
     fn collect_byval_classes(ty: &CxxType, out: &mut Vec<ClassId>) {
         match ty {
             CxxType::Class(c) => out.push(*c),
-            CxxType::Array(inner, _) => Self::collect_byval_classes(inner, out),
+            CxxType::Array { to: inner, .. } => Self::collect_byval_classes(inner, out),
             _ => {},
         }
     }
@@ -9941,7 +10006,7 @@ impl Sema {
         base: &CxxType,
         by_ref: bool,
     ) -> Result<LambdaCapture, String> {
-        if matches!(base, CxxType::Array(..)) {
+        if matches!(base, CxxType::Array { .. }) {
             return Err(format!(
                 "capture of array '{name}' is not supported (D561 wall)"
             ));
@@ -10499,10 +10564,20 @@ impl Sema {
             CxxType::RValueRef { to_cv, to } => {
                 MangleType::rref_cv(*to_cv, Box::new(self.mangle_of_cxx_type(to)))
             },
-            CxxType::Array(t, Some(n)) => {
-                MangleType::Array(Box::new(self.mangle_of_cxx_type(t)), *n)
+            CxxType::Array { cv, to, len } => {
+                let inner = self.mangle_of_cxx_type(to);
+                // [dcl.array]/1: 元素 cv 是数组类型身份的一部分; 反向桥把它放回
+                // 元素的 `Qualified`。cv NONE 时不加这一层, 既有键/编码逐字不变。
+                let elem = if cv.is_none() {
+                    inner
+                } else {
+                    MangleType::Qualified {
+                        cv: *cv,
+                        to: Box::new(inner),
+                    }
+                };
+                MangleType::Array(Box::new(elem), len.unwrap_or(0))
             },
-            CxxType::Array(t, None) => MangleType::Array(Box::new(self.mangle_of_cxx_type(t)), 0),
             CxxType::Complex(t) => MangleType::Complex(Box::new(self.mangle_of_cxx_type(t))),
             other => crate::cpp::template::cxx_type_to_mangle(other),
         }
@@ -11069,7 +11144,7 @@ impl Sema {
     /// 修饰 (Reference/Array/Function…) 也返回 `None`。
     /// D216: 块作用域 `extern` 声明与外层实体的**类型一致性**判据 ([basic.link]/4)。
     ///
-    /// 数组只比**元素类型**, 不比边界: `CxxType::Array(elem, Option<usize>)` 的
+    /// 数组只比**元素类型**, 不比边界: `CxxType::Array { cv, to, len }` 的
     /// 边界本就是 `None`-可知的 ([dcl.array]/2 允许 `extern int a[];` 之后再给
     /// 边界), 而文件作用域与块作用域两条书写路径对 `NUM_MACHINE_MODES` 这类
     /// 依赖边界的折叠时点也不同 —— 比边界只会造出假诊断, 不是实体身份的一部分。
@@ -11078,9 +11153,10 @@ impl Sema {
     /// 相等, 而那才是 redeclare 一个**别的**对象会碰到的那位。
     fn extern_entity_ty_matches(entity: &CxxType, written: &CxxType) -> bool {
         match (entity, written) {
-            (CxxType::Array(a, _), CxxType::Array(b, _)) => {
-                Self::extern_entity_ty_matches(a, b)
-            },
+            (
+                CxxType::Array { cv: a_cv, to: a, .. },
+                CxxType::Array { cv: b_cv, to: b, .. },
+            ) => a_cv == b_cv && Self::extern_entity_ty_matches(a, b),
             _ => entity == written,
         }
     }
@@ -11132,7 +11208,7 @@ impl Sema {
     /// (非指针初值配 `auto *`) 返回 `None`, 由调用点**干净拒绝**, 绝不静默给错类型。
     fn auto_deduce_ptr_ty(u: &CxxType, k: usize) -> Option<CxxType> {
         let du = match u {
-            CxxType::Array(elem, _) => CxxType::ptr(elem.clone()),
+            CxxType::Array { cv, to: elem, .. } => CxxType::ptr_cv(*cv, elem.clone()),
             other => other.clone(),
         };
         let mut layers = 0usize;
@@ -11484,8 +11560,21 @@ impl Sema {
             CxxType::Pointer { to, .. } => format!("{} *", self.type_display(to)),
             CxxType::LValueRef { to, .. } => format!("{} &", self.type_display(to)),
             CxxType::RValueRef { to, .. } => format!("{} &&", self.type_display(to)),
-            CxxType::Array(elem, Some(n)) => format!("{}[{}]", self.type_display(elem), n),
-            CxxType::Array(elem, None) => format!("{}[]", self.type_display(elem)),
+            // [dcl.array]/1: 元素 cv 属于这一层数组类型, 诊断里必须看得见
+            // (`const int[3]` 与 `int[3]` 是两种类型)。
+            CxxType::Array { cv, to: elem, len } => {
+                let mut prefix = String::new();
+                if cv.is_const {
+                    prefix.push_str("const ");
+                }
+                if cv.is_volatile {
+                    prefix.push_str("volatile ");
+                }
+                match len {
+                    Some(n) => format!("{}{}[{}]", prefix, self.type_display(elem), n),
+                    None => format!("{}{}[]", prefix, self.type_display(elem)),
+                }
+            },
             // D489 的显式圈会点名函数指针（`static_cast<long>(&f)` 那一形），
             // 交 `{:?}` 会把内部结构丢给用户。
             CxxType::Function { ret, params, .. } => {
@@ -11607,7 +11696,7 @@ impl Sema {
                 }
                 let elem_ty = self.hir.exprs[elems[0].0].ty.clone();
                 let n = elems.len();
-                let arr_ty = CxxType::Array(Box::new(elem_ty.clone()), Some(n));
+                let arr_ty = CxxType::array(Box::new(elem_ty.clone()), Some(n));
                 let sym = self.add_symbol(
                     range_name.clone(),
                     CxxSymbolKind::Variable,
@@ -11671,7 +11760,7 @@ impl Sema {
                     bound = to;
                 }
                 let (begin_expr, end_expr) = match bound {
-                    CxxType::Array(_, Some(_)) => {
+                    CxxType::Array { len: Some(_), .. } => {
                         // [stmt.for]/1.2 的数组情形**尚未**正确落地:
                         //   * `&__range[0]` 形态 → `multi-index on non-array/pointer`
                         //     (`__range` 是 `T (&)[N]`, 下标落在引用上);
@@ -12005,15 +12094,11 @@ impl Sema {
             MangleType::Reference { to_cv, to: t } => {
                 let inner = self.convert_type(t)?;
                 let mut cv = to_cv.union_with(self.alias_referent_cv(t));
-                // [dcl.array]/1: 数组类型自身没有顶层 cv —— 元素 cv 借引用这一位承载,
-                // 否则 `CxxType` 侧 `const T (&)[N]` 与 `T (&)[N]` 无法区分: D534 的
-                // 引用绑定检查 (`ref_bind_cv_error`) 把数组对象的声明 cv 读成源 cv,
-                // 却看目标引用的 `to_cv` (数组永远是 NONE), 于是合法绑定
-                // `array_slice<const T *const>` 的实参 `const T *const[4]` 被判
-                // `discards qualifiers`。与 `object_top_cv` 对数组对象读「声明处 cv」
-                // 是同一口径 (D535/D574)。
-                if matches!(inner, CxxType::Array(..)) {
-                    cv = cv.union_with(Self::mangle_array_element_cv(t));
+                // [dcl.array]/1: 数组类型自身没有顶层 cv —— 元素 cv 现在由
+                // `CxxType::Array.cv` 承载; 引用到数组时仍并进引用的 `to_cv`
+                // (S3 之前的过桥, 与 D534 的 `ref_bind_cv_error` 同一口径)。
+                if matches!(inner, CxxType::Array { .. }) {
+                    cv = cv.union_with(Self::array_element_cv(&inner));
                 }
                 Ok(CxxType::lref_cv(cv, Box::new(inner)))
             },
@@ -12027,8 +12112,8 @@ impl Sema {
                 let inner = self.convert_type(t)?;
                 let mut cv = to_cv.union_with(self.alias_referent_cv(t));
                 // 与上面 Reference 臂同一承载 (数组元素 cv)。
-                if matches!(inner, CxxType::Array(..)) {
-                    cv = cv.union_with(Self::mangle_array_element_cv(t));
+                if matches!(inner, CxxType::Array { .. }) {
+                    cv = cv.union_with(Self::array_element_cv(&inner));
                 }
                 Ok(CxxType::rref_cv(cv, Box::new(inner)))
             },
@@ -12038,9 +12123,16 @@ impl Sema {
                 // (`extern char ea[];` / `T a[];` 无初值), [basic.types] 里
                 // 它没有大小 (零长度数组在标准 C++ 中也非法), 故对应到
                 // `Array(_, None) = 边界未知`, 而不是“长度为 0 的数组”。
+                // [dcl.array]/1: 元素 cv 是数组类型身份的一部分, 由新加的 `cv` 位承载。
+                // 多维数组的每一层各带自己那一层元素的 cv, 所以这里只取**本层**元素的
+                // `Qualified`, 内层数组由递归的 Array 臂自己处理。
+                let cv = match &**t {
+                    MangleType::Qualified { cv, .. } => *cv,
+                    other => self.alias_referent_cv(other),
+                };
                 Ok(match *n {
-                    0 => CxxType::Array(Box::new(inner), None),
-                    k => CxxType::Array(Box::new(inner), Some(k)),
+                    0 => CxxType::array_cv(cv, Box::new(inner), None),
+                    k => CxxType::array_cv(cv, Box::new(inner), Some(k)),
                 })
             },
             // 边界**尚未求值**的数组。负载是 [`crate::cpp::mangle::ArrayBound`] 而不是
@@ -12062,8 +12154,13 @@ impl Sema {
             //     点名边界原文。
             MangleType::ArrayDyn(t, bound) => {
                 let inner = self.convert_type(t)?;
+                // 与定长 `Array` 臂同一条 [dcl.array]/1 承载。
+                let cv = match &**t {
+                    MangleType::Qualified { cv, .. } => *cv,
+                    other => self.alias_referent_cv(other),
+                };
                 let Some(deferred) = bound.deferred() else {
-                    return Ok(CxxType::Array(Box::new(inner), None));
+                    return Ok(CxxType::array_cv(cv, Box::new(inner), None));
                 };
                 // 环境: 类成员声明符里的裸名边界 (`struct X { static const int N; int a[N]; }`)
                 // 要在**包围类的作用域**里找 ([class.mem] 的 complete-class context),
@@ -12083,7 +12180,7 @@ impl Sema {
                 };
                 match self.fold_int_const(&deferred.expr, &env) {
                     Some(v) if v >= 0 => usize::try_from(v)
-                        .map(|k| CxxType::Array(Box::new(inner), Some(k)))
+                        .map(|k| CxxType::array_cv(cv, Box::new(inner.clone()), Some(k)))
                         .map_err(|_| {
                             format!("array bound '{}' is too large to be an array size", text)
                         }),
@@ -12131,7 +12228,7 @@ impl Sema {
                         sizeof_type_operand(&deferred.expr)
                     } =>
                     {
-                        Ok(CxxType::Array(Box::new(inner), None))
+                        Ok(CxxType::array_cv(cv, Box::new(inner.clone()), None))
                     }
                     None => Err(format!(
                         "array bound '{}' is not an integer constant expression",
@@ -13164,8 +13261,13 @@ impl Sema {
             return Some(r);
         }
         // 数组实参退化成指针 (`os << "abc"` 的 `char[N]` → `const char*`)
-        if let (CxxType::Array(elem, _), CxxType::Pointer { to: p, .. }) = (a, param) {
-            if elem.as_ref() == p.as_ref() {
+        if let (
+            CxxType::Array { cv, to: elem, .. },
+            CxxType::Pointer { to_cv, to: p },
+        ) = (a, param)
+        {
+            // 元素 cv 只许加不许剥 ([conv.qual]/4); cv NONE 时与旧读数一致。
+            if to_cv.covers(*cv) && elem.as_ref() == p.as_ref() {
                 return Some(1);
             }
         }
@@ -13690,7 +13792,7 @@ impl Sema {
                 let last_idx = hir_idx.pop().unwrap();
                 let obj_ty = self.hir.exprs[obj_id.0].ty.clone();
                 let elem_ty = match &obj_ty {
-                    CxxType::Array(inner, _) => *inner.clone(),
+                    CxxType::Array { to: inner, .. } => *inner.clone(),
                     CxxType::Pointer { to: inner, .. } => *inner.clone(),
                     _ => return Err("multi-index on non-array/pointer".into()),
                 };
@@ -13881,7 +13983,7 @@ impl Sema {
                             let is_const = info.map(|s| s.is_const).unwrap_or(false);
                             if matches!(info.map(|s| s.kind), Some(CxxSymbolKind::Method))
                                 || is_const
-                                || matches!(ty, CxxType::Array(..))
+                                || matches!(ty, CxxType::Array { .. })
                             {
                                 self.check_member_access(sym, member, Some(ClassId::from(cls)))?;
                                 return Ok(self.add_expr(HirExprKind::Global(sym), ty));
@@ -13966,7 +14068,7 @@ impl Sema {
                     if let Some(lex) = crate::cpp::parser::string_lit_parts(e) {
                         let n = lex.units().len();
                         let ty =
-                            CxxType::Array(Box::new(self.str_encoding_cxx_ty(lex.enc)), Some(n));
+                            CxxType::array(Box::new(self.str_encoding_cxx_ty(lex.enc)), Some(n));
                         return Ok(self.add_expr(
                             HirExprKind::SizeOf(ty),
                             CxxType::integer(IntKind::ULong),
@@ -14563,7 +14665,7 @@ impl Sema {
                             CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => *to,
                             other => other,
                         };
-                        if !matches!(base, CxxType::Class(_) | CxxType::Array(..)) {
+                        if !matches!(base, CxxType::Class(_) | CxxType::Array { .. }) {
                             let target = CxxType::rref(Box::new(base));
                             return Ok(self.add_expr(
                                 HirExprKind::Cast {
@@ -15305,7 +15407,7 @@ impl Sema {
                         // 只剥一层 ([dcl.ref]/9 引用折叠保证 HIR 无两层引用, 与
                         // `classify_deref_base` 同口径)。
                         let elem_ty = match lhs_ty.remove_reference() {
-                            CxxType::Array(inner, _) => *inner.clone(),
+                            CxxType::Array { to: inner, .. } => *inner.clone(),
                             CxxType::Pointer { to: inner, .. } => *inner.clone(),
                             _ => return Err("subscripted value is not an array or pointer".into()),
                         };
@@ -15352,7 +15454,7 @@ impl Sema {
                             && Self::is_int_like_ty(lhs_ty.remove_reference())
                             && matches!(
                                 rhs_ty.remove_reference(),
-                                CxxType::Pointer { .. } | CxxType::Array(..)
+                                CxxType::Pointer { .. } | CxxType::Array { .. }
                             )
                         {
                             std::mem::swap(&mut lhs_id, &mut rhs_id);
@@ -15390,8 +15492,8 @@ impl Sema {
                                 if matches!(
                                     (lhs_ty.remove_reference(), rhs_ty.remove_reference()),
                                     (
-                                        CxxType::Pointer { .. } | CxxType::Array(..),
-                                        CxxType::Pointer { .. } | CxxType::Array(..)
+                                        CxxType::Pointer { .. } | CxxType::Array { .. },
+                                        CxxType::Pointer { .. } | CxxType::Array { .. }
                                     )
                                 ) =>
                             {
@@ -15413,7 +15515,7 @@ impl Sema {
                                 Some(ty) => ty,
                                 None => {
                                     let base = lhs_ty.remove_reference();
-                                    if matches!(base, CxxType::Pointer { .. } | CxxType::Array(..))
+                                    if matches!(base, CxxType::Pointer { .. } | CxxType::Array { .. })
                                     {
                                         base.clone()
                                     } else {
@@ -17437,7 +17539,7 @@ impl Sema {
                 // 读回 `1 2` 而 g++ `3 6`）；判据仍用 `D399` 那份 `type_needs_construction`，
                 // 不看穿引用层。
                 let ctor_array =
-                    matches!(&var_ty, CxxType::Array(..)) && self.type_needs_construction(&var_ty);
+                    matches!(&var_ty, CxxType::Array { .. }) && self.type_needs_construction(&var_ty);
                 // D405: 「自身是聚合而成员需要构造」的类对象与「元素需要构造的数组」是同一
                 // 一形 —— guard 之下要的都是「逐子句就地初始化」那条轴（`list_init_place`），
                 // 不是一条构造调用。修前这一形在这里被当成构造实参表，报
@@ -17622,7 +17724,7 @@ impl Sema {
                 // 会把已经能正确发射的形状白白拒掉）。
                 if let Some(e) = init {
                     if matches!(self.get_symbol(var_sym).map(|s| s.ty.clone()),
-                                 Some(CxxType::Array(..)))
+                                 Some(CxxType::Array { .. }))
                         && !needs_construction
                         && !self.static_data_init_shape_foldable(e)
                     {
@@ -18666,7 +18768,7 @@ impl Sema {
     fn automatic_object_dtor_class(ty: &CxxType) -> Option<ClassId> {
         match ty {
             CxxType::Class(class) => Some(*class),
-            CxxType::Array(elem, Some(_)) => Self::automatic_object_dtor_class(elem),
+            CxxType::Array { to: elem, .. } => Self::automatic_object_dtor_class(elem),
             _ => None,
         }
     }
@@ -18730,7 +18832,7 @@ impl Sema {
         slot_ty: &CxxType,
         class: ClassId,
     ) {
-        if let CxxType::Array(elem, Some(n)) = slot_ty {
+        if let CxxType::Array { to: elem, len: Some(n), .. } = slot_ty {
             for i in (0..*n).rev() {
                 let idx = self
                     .add_expr(HirExprKind::IntLiteral(i as i128), CxxType::integer(IntKind::Int));
@@ -18946,7 +19048,7 @@ impl Sema {
     fn type_needs_construction(&self, ty: &CxxType) -> bool {
         match ty {
             CxxType::Class(class_id) => self.class_needs_construction(*class_id),
-            CxxType::Array(elem, _) => self.type_needs_construction(elem),
+            CxxType::Array { to: elem, .. } => self.type_needs_construction(elem),
             _ => false,
         }
     }
@@ -19052,7 +19154,7 @@ impl Sema {
     ) -> Result<Vec<HirExprId>, String> {
         let mut out = Vec::with_capacity(elems.len());
         match ty {
-            CxxType::Array(elem, n) => {
+            CxxType::Array { to: elem, len: n, .. } => {
                 let take = n.map_or(elems.len(), |n| n.min(elems.len()));
                 for (i, &e) in elems.iter().enumerate() {
                     if i < take {
@@ -19312,7 +19414,7 @@ impl Sema {
         if units.len() > n {
             return Err(format!(
                 "initializer-string for '{}' is too long (needs {} element(s), has {}) in {}",
-                self.type_display(&CxxType::Array(Box::new(elem.clone()), Some(n))),
+                self.type_display(&CxxType::array(Box::new(elem.clone()), Some(n))),
                 units.len(),
                 n,
                 ctx
@@ -19340,7 +19442,7 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 // D65/D66 [dcl.init.string]/1: 字符串子句先折成码元表，**再**数子句 ——
                 // 顺序反了会把 `"hi"` 当成一枚子句而放过「装不下」的形状。
                 let expanded = self.string_init_as_clauses(elem, *n, clauses, ctx)?;
@@ -19441,7 +19543,7 @@ impl Sema {
     /// 在这里被当成不参与省略，于是它的省略形子句直接交进构造决议那条轴。
     fn elision_slots(&self, ty: &CxxType) -> Option<Vec<CxxType>> {
         match ty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 let e = (**elem).clone();
                 Some(vec![e; *n])
             },
@@ -19529,7 +19631,7 @@ impl Sema {
         // 条件刻意收窄: 唯一成员是定长数组, 且子句数恰等于数组长度。显式写了
         // `{{…}}` 那一层时只有 1 枚子句, 走原路径; 多个成员的类也不在此列。
         if clauses.len() > 1 && slots.len() == 1 {
-            if let CxxType::Array(_, Some(n)) = &slots[0] {
+            if let CxxType::Array { len: Some(n), .. } = &slots[0] {
                 if *n == clauses.len() {
                     let inner = self.elide_clauses_into(&slots[0], clauses)?;
                     return Ok(vec![CppExpr::InitList(inner)]);
@@ -19569,7 +19671,7 @@ impl Sema {
             // 窄字面量, 于是 `struct S{char16_t s[4];} x = {u"ab"}` 被当成省略形、
             // 码元没人写进那一格 (实测 `x.s[1]` 静默读出 0 而 g++ 是 98)。
             let string_to_array =
-                matches!(st, CxxType::Array(..)) && crate::cpp::parser::string_lit_parts(c).is_some();
+                matches!(st, CxxType::Array { .. }) && crate::cpp::parser::string_lit_parts(c).is_some();
             if self.elision_slots(st).is_some() && !string_to_array {
                 // 这一格是**子聚合**而子句没写括号 ⇒ 省略：它吃掉自己那几枚（联合体只有
                 // 首成员那一格，容量 1 也一样要括号化 —— 不括号化的话交下去就是一枚标量
@@ -19587,7 +19689,7 @@ impl Sema {
             // (构造轴 / 就地物化 / 数据段折叠) 因此只见普通的括号列表, 不必各自再认
             // 一次字符串字面量。合式性 (元素是不是同一种字符、码元装不装得下) 也由
             // [`Self::string_init_as_clauses`] 这一座判据当场问掉。
-            if let CxxType::Array(elem, Some(n)) = st {
+            if let CxxType::Array { to: elem, len: Some(n), .. } = st {
                 if let Some(units) =
                     self.string_init_as_clauses(elem, *n, std::slice::from_ref(c), "initialization")?
                 {
@@ -19656,7 +19758,7 @@ impl Sema {
         let enc = lex.enc;
         // 指针目标 (`const char16_t *p = u"ab"`) 不在这格 —— 那是普通的指针转换,
         // 由 `coerce_to` 按字面量自己的类型判。
-        let CxxType::Array(elem, _) = ty else {
+        let CxxType::Array { to: elem, .. } = ty else {
             return Ok(());
         };
         let Some(elem_enc) = elem.str_encoding() else {
@@ -19676,7 +19778,7 @@ impl Sema {
         // 装不下一律硬错 (实测 `char s[2] = "ab"` 与 `char16_t s[2] = u"ab"` 在
         // g++ 默认档位都是 error, 只有 `-fpermissive` 才降格成 warning):
         // 边界为 0 = 未知 (只有声明的 `extern char ea[]`), 那一形不在这一格判。
-        if let CxxType::Array(_, Some(n)) = ty {
+        if let CxxType::Array { len: Some(n), .. } = ty {
             let need = lex.units().len();
             if *n != 0 && *n < need {
                 return Err(format!(
@@ -19793,7 +19895,7 @@ impl Sema {
                 )?;
                 Ok(Some(vec![stmt]))
             },
-            CxxType::Array(elem, bound) => {
+            CxxType::Array { to: elem, len: bound, .. } => {
                 let Some(n) = *bound else {
                     // `extern int a[];` 之后再给边界是合法的，但列表初始化必须在**已知**
                     // 边界上做 ([dcl.init.aggr]/11)。未知边界在这里折不出元素个数。
@@ -19884,7 +19986,7 @@ impl Sema {
                 self.empty_default_init_is_value_init(*class_id)
                     && self.all_virtual_bases_of(*class_id).is_empty()
             },
-            CxxType::Array(elem, Some(_)) => self.empty_clause_init_is_value_init(elem),
+            CxxType::Array { to: elem, .. } => self.empty_clause_init_is_value_init(elem),
             _ => false,
         }
     }
@@ -20023,7 +20125,7 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 let mut out = Vec::with_capacity(*n);
                 for i in 0..*n {
                     let elem_place = self.index_place(place_obj, i, elem)?;
@@ -20031,7 +20133,7 @@ impl Sema {
                 }
                 Ok(out)
             },
-            CxxType::Array(_, None) => Err(format!(
+            CxxType::Array { len: None, .. } => Err(format!(
                 "zero-initialization of '{}' needs a known bound ([dcl.init.aggr]/11) in {}",
                 self.type_display(ty),
                 ctx
@@ -20083,7 +20185,7 @@ impl Sema {
         ctx: &str,
     ) -> Result<Vec<HirStmtId>, String> {
         match ty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 let mut out = Vec::new();
                 for i in 0..*n {
                     if !self.type_needs_construction(elem) {
@@ -20094,7 +20196,7 @@ impl Sema {
                 }
                 Ok(out)
             },
-            CxxType::Array(_, None) => Err(format!(
+            CxxType::Array { len: None, .. } => Err(format!(
                 "default-initialization of '{}' needs a known bound in {}",
                 self.type_display(ty),
                 ctx
@@ -20886,7 +20988,7 @@ impl Sema {
         if Self::is_arithmetic_ty(pr) && Self::is_arithmetic_ty(ar) {
             return Some(1);
         }
-        if let (CxxType::Pointer { to, .. }, CxxType::Array(elem, _)) = (pr, &*ar) {
+        if let (CxxType::Pointer { to, .. }, CxxType::Array { to: elem, .. }) = (pr, &*ar) {
             if **to == **elem {
                 return Some(1);
             }
@@ -21521,10 +21623,12 @@ impl Sema {
                 Some(e) => e.ty.remove_reference().clone(),
                 None => continue,
             };
-            if let (CxxType::Array(elem, _), CxxType::Pointer { to_cv: d_cv, to: d_to }) =
-                (&src_ty, param)
+            if let (
+                CxxType::Array { .. },
+                CxxType::Pointer { to_cv: d_cv, to: d_to },
+            ) = (&src_ty, param)
             {
-                let decayed = self.decayed_array_ptr_ty(arg, elem);
+                let decayed = self.decayed_array_ptr_ty(arg, &src_ty);
                 if let CxxType::Pointer { to_cv, to } = &decayed {
                     if !self.pointer_conversion_ok(*to_cv, to, *d_cv, d_to) {
                         return false;
@@ -21990,7 +22094,7 @@ impl Sema {
         let ref_base = (**to).remove_reference().clone();
         if matches!(
             ref_base,
-            CxxType::Class(_) | CxxType::Array(..) | CxxType::Function { .. }
+            CxxType::Class(_) | CxxType::Array { .. } | CxxType::Function { .. }
         ) {
             return None;
         }
@@ -22093,11 +22197,11 @@ impl Sema {
             // 讲的是标量加法 `vl + 1`（坏在值类别那一轴，属 `D522`/`D532`）；这一支的结果
             // 类型本身就是数组，谈的是元素那一片的限定，不是「有没有那一格」。
             HirExprKind::BinaryOp { op: BinaryOp::Add, lhs, rhs }
-                if matches!(o.ty.remove_reference(), CxxType::Array(..)) =>
+                if matches!(o.ty.remove_reference(), CxxType::Array { .. }) =>
             {
                 let side = if matches!(
                     self.hir.exprs.get(lhs.0).map(|e| e.ty.remove_reference()),
-                    Some(CxxType::Array(..))
+                    Some(CxxType::Array { .. })
                 ) {
                     *lhs
                 } else {
@@ -22155,7 +22259,7 @@ impl Sema {
             // 落到的就是首元素那一格 —— 元素限定由数组对象承载 (`D535` 同一口径),
             // 而 `denoted_object_cv` 只认指针/引用的 `to_cv`，数组那一格会读成
             // 「没带 cv」(`const C arr[2]; (*arr).g ();` 实测 false-accept)。
-            Some(e) if matches!(e.ty.remove_reference(), CxxType::Array(..)) => {
+            Some(e) if matches!(e.ty.remove_reference(), CxxType::Array { .. }) => {
                 self.object_top_cv(inner)
             },
             Some(e) => denoted_object_cv(&e.ty),
@@ -22175,8 +22279,15 @@ impl Sema {
     /// 「一条拒绝必须点出使用点」在本格失守 —— 实测修前 `SB::sm (const 实参)` 与
     /// `Only o; o.m (a);` 两形都只交出光秃一句（同一份源码里可以出现在几十个点）。
     fn ref_bind_cv_error(&self, src: HirExprId, target: &CxxType) -> Option<String> {
-        let CxxType::LValueRef { to_cv, .. } = target else {
+        let CxxType::LValueRef { to_cv, to } = target else {
             return None;
+        };
+        // 数组引用的目标 cv 现在仍由 `to_cv` 承载 (过桥), 但 `Array.cv` 已是元素
+        // cv 的真源: 两处取并, 免得调用方少走一次桥就退化成「没带 cv」。
+        let to_cv = if matches!(&**to, CxxType::Array { .. }) {
+            to_cv.union_with(Self::array_element_cv(to))
+        } else {
+            *to_cv
         };
         let src_cv = self.object_top_cv(src);
         if src_cv.is_none() || to_cv.covers(src_cv) {
@@ -22509,23 +22620,22 @@ impl Sema {
         }
     }
 
-    /// 数组**元素**类型的顶层 cv (`const int a[3]` 的元素是 `const int`)。
+    /// 数组**最内层元素**的顶层 cv (`const int a[3]` 的元素是 `const int`)。
     ///
-    /// `CxxType::Array` 不承载元素 cv (类型模型的历史缺口), 而「数组引用」与
-    /// 「数组对象的声明 cv」两侧都要答这一问: 引用数组时把这一位并进引用的
-    /// `to_cv` (见 `convert_type_inner` 的 Reference/RvalueReference 臂), 与
-    /// `object_top_cv` 读数组对象声明处 cv 的做法同一口径 —— 于是 D534 的
-    /// `ref_bind_cv_error` 不会把 `const T *const[4]` 绑 `T (&)[4]` 的合法情形
-    /// 判成 `discards qualifiers`。多维数组一直剥到最内层元素。
-    fn mangle_array_element_cv(mt: &MangleType) -> CvBits {
-        let mut t = mt;
-        loop {
-            match t {
-                MangleType::Array(inner, _) | MangleType::ArrayDyn(inner, _) => t = inner,
-                MangleType::Qualified { cv, .. } => return *cv,
-                _ => return CvBits::NONE,
-            }
+    /// 多维数组按 [dcl.array]/1 每层各带自己那一层元素的 cv, 而整个数组类型的
+    /// 限定看的是最内层 (`const int a[2][3]` 的外层元素是 `const int[3]`, 它自己
+    /// 没有顶层 cv)。引用数组时把这一位并进引用的 `to_cv` (见
+    /// `convert_type_inner` 的 Reference/RvalueReference 臂), 与 `object_top_cv`
+    /// 读数组对象声明处 cv 的做法同一口径 —— 于是 D534 的 `ref_bind_cv_error`
+    /// 不会把 `const T *const[4]` 绑 `T (&)[4]` 的合法情形判成 `discards qualifiers`。
+    fn array_element_cv(ty: &CxxType) -> CvBits {
+        let mut t = ty;
+        let mut cv = CvBits::NONE;
+        while let CxxType::Array { cv: layer, to, .. } = t {
+            cv = *layer;
+            t = to;
         }
+        cv
     }
 
     /// 声明处对象顶层 cv 的**唯一合成点**: 说明符序列里写下的 cv ∪ 别名体带来的 cv。
@@ -22548,7 +22658,7 @@ impl Sema {
             Some(e) if matches!(e.kind, HirExprKind::This) => self.current_fn_is_const,
             // `D574`: `*arr` 的首元素 cv 来自数组对象本身 —— 与 `dereferent_cv`
             // 的数组臂同一条规则, 这里只取 const 一位。
-            Some(e) if matches!(e.ty.remove_reference(), CxxType::Array(..)) => {
+            Some(e) if matches!(e.ty.remove_reference(), CxxType::Array { .. }) => {
                 self.expr_is_const_object(inner)
             },
             Some(e) => denoted_object_is_const(&e.ty),
@@ -22617,7 +22727,7 @@ impl Sema {
                     // 数组对象承载 —— 这一支从前手写 `CxxType::ptr`（无 cv），于是
                     // `const int ca [2]; take_p (&ca [0]);` 交出去的是 `int*`（g++ 同句拒）。
                     // 取址的其余分支由 `D534` 那座已带上 cv，只有这条**数组改写**漏了。
-                    CxxType::Array(inner, _) => self.decayed_array_ptr_ty(array, inner),
+                    CxxType::Array { .. } => self.decayed_array_ptr_ty(array, &array_ty),
                     _ => array_ty.clone(),
                 };
                 return Ok(self.add_expr(
@@ -23351,7 +23461,7 @@ impl Sema {
         i: usize,
     ) -> Result<Vec<HirStmtId>, String> {
         let elem_ty = match var_ty {
-            CxxType::Array(e, _) => (**e).clone(),
+            CxxType::Array { to: e, .. } => (**e).clone(),
             _ => return Err("element dtor requested for a non-array type".to_string()),
         };
         let idx = self.add_expr(HirExprKind::IntLiteral(i as i128), CxxType::integer(IntKind::Int));
@@ -23373,7 +23483,7 @@ impl Sema {
         var_ty: &CxxType,
     ) -> Result<Vec<HirStmtId>, String> {
         let elem_class = match var_ty {
-            CxxType::Array(e, _) => match e.remove_reference() {
+            CxxType::Array { to: e, .. } => match e.remove_reference() {
                 CxxType::Class(c) => *c,
                 _ => return Ok(Vec::new()),
             },
@@ -23383,7 +23493,7 @@ impl Sema {
         if !self.class_needs_destruction(elem_class) {
             return Ok(Vec::new());
         }
-        if let CxxType::Array(_, bound) = var_ty {
+        if let CxxType::Array { len: bound, .. } = var_ty {
             let n = match bound {
                 Some(k) => *k,
                 None => {
@@ -23439,7 +23549,7 @@ impl Sema {
         clauses: &[CppExpr],
     ) -> Result<(), String> {
         let array_of_class = match var_ty {
-            CxxType::Array(elem, Some(_)) => match elem.remove_reference() {
+            CxxType::Array { to: elem, .. } => match elem.remove_reference() {
                 CxxType::Class(c) => Some(*c),
                 _ => None,
             },
@@ -23448,7 +23558,7 @@ impl Sema {
         let class_id = match (var_ty, array_of_class) {
             (CxxType::Class(c), _) => *c,
             (_, Some(c)) => c,
-            (CxxType::Array(_, _), None) => {
+            (CxxType::Array { .. }, None) => {
                 return Err(format!(
                     "cannot dynamically initialize array '{}' of a non-class element type",
                     self.get_symbol(object)
@@ -23529,7 +23639,7 @@ impl Sema {
             // 对象位是 `Global(object)` 而不是 `Local(sym)` —— 静态存储不在栈帧上,
             // lower_ir 的 `Construct` 那一支按 place 表达式求地址, 两种存储期同一条路。
             let bound_ok = match var_ty {
-                CxxType::Array(_, Some(_)) | CxxType::Class(_) => true,
+                CxxType::Array { len: Some(_), .. } | CxxType::Class(_) => true,
                 _ => false,
             };
             if !bound_ok {
@@ -23622,7 +23732,7 @@ impl Sema {
             // 按索引**升序**登记即得到降序销毁; 每个元素各一枚 handle, 不需要数组 cookie
             // (`delete[]` 那一族才需要, 见登记为未实现的那条轴)。
             let n = match var_ty {
-                CxxType::Array(_, Some(k)) => *k,
+                CxxType::Array { len: Some(k), .. } => *k,
                 _ => return Err("array dtor registration without a known bound".to_string()),
             };
             for i in 0..n {
@@ -24084,7 +24194,7 @@ impl Sema {
             other => other.clone(),
         };
         match base {
-            CxxType::Array(elem, _) => CxxType::ptr(Box::new(*elem)),
+            CxxType::Array { to: elem, .. } => CxxType::ptr(Box::new(*elem)),
             f @ CxxType::Function { .. } => CxxType::ptr(Box::new(f)),
             other => other,
         }
@@ -24956,7 +25066,7 @@ impl Sema {
         match ty {
             CxxType::Class(cid) => self.class_dtor_is_trivial(*cid, seen),
             // 数组的析构 = 逐元素的析构 ([basic.life]/1 的数组对象生命周期)。
-            CxxType::Array(inner, _) => self.trait_dtor_is_trivial(inner, seen),
+            CxxType::Array { to: inner, .. } => self.trait_dtor_is_trivial(inner, seen),
             // 指针与引用是标量 ([basic.types]/1): 它们**平凡可析构**, 且不递归进所指
             // 对象 —— `T *` 平凡, 即使 `T` 有不平凡析构 (对象的生命周期与指针无关)。
             _ => Ok(true),
@@ -25315,7 +25425,7 @@ impl Sema {
         let mut cur = ty.remove_reference();
         loop {
             match cur {
-                CxxType::Array(elem, _) => cur = elem.remove_reference(),
+                CxxType::Array { to: elem, .. } => cur = elem.remove_reference(),
                 CxxType::Class(c) => {
                     let c = *c;
                     if self.class_default_ctor_available(c) {
@@ -25496,7 +25606,7 @@ impl Sema {
         let mut cur = ty;
         loop {
             match cur {
-                CxxType::Array(elem, _) => {
+                CxxType::Array { to: elem, .. } => {
                     if matches!(
                         &**elem,
                         CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
@@ -26682,7 +26792,7 @@ impl Sema {
             // 拷贝构造 `buf(o.buf)` / 整对象拷贝) 与空实参表值初始化 (`arr()`) 都放行 —— 它们
             // 的实参是成员访问/整对象, 不是构造调用, 不会误伤。
             if let Some(ft) = field_ty.as_ref() {
-                if let CxxType::Array(elem, _) = ft {
+                if let CxxType::Array { to: elem, .. } = ft {
                     if let Some(entry) = eff_init.as_ref() {
                         if !entry.braces {
                             let args = &entry.args;
@@ -26847,7 +26957,7 @@ impl Sema {
                     // 纯数据数组 (`int arr[3]`) 按 `type_needs_construction` 为假原样跳过;
                     // 显式 mem-init 那一形走上面 `Some(entry)` 臂，归 D651 那片地。
                     if let Some(fty) = field_ty.clone() {
-                        if matches!(fty, CxxType::Array(..))
+                        if matches!(fty, CxxType::Array { .. })
                             && self.type_needs_construction(&fty)
                         {
                             let this_obj = self.build_expr(&CppExpr::This)?;
@@ -27243,7 +27353,7 @@ impl Sema {
         }
         // 字段 (含**元素需要构造的数组**) 需要构造 → 同上。
         // D473: 修前这一圈只认 `CxxType::Class(c)`，而 `N arr[3]` 是
-        // `CxxType::Array(N, 3)` —— 被整条跳过，于是 `struct S { N arr[3]; };`
+        // `CxxType::Array { cv, to, len }` —— 被整条跳过，于是 `struct S { N arr[3]; };`
         // 的 `class_needs_construction(S)` 答 false，`S s;` 在 `build_var_decl` 的
         // 「无显式 init 且需要构造」闸门不进，数组成员一条元素构造都不发
         // (实测 dcc `1 0 -827602248` / g++ `7 7 7`)。判据与
@@ -27265,7 +27375,7 @@ impl Sema {
     fn type_needs_construction_rec(&self, ty: &CxxType, seen: &mut Vec<ClassId>) -> bool {
         match ty {
             CxxType::Class(c) => self.class_needs_construction_rec(*c, seen),
-            CxxType::Array(elem, _) => self.type_needs_construction_rec(elem, seen),
+            CxxType::Array { to: elem, .. } => self.type_needs_construction_rec(elem, seen),
             _ => false,
         }
     }
@@ -27694,7 +27804,7 @@ impl Sema {
                 // ([dcl.init.aggr]/2: 每个元素按自己的类型拷贝初始化)，此前只有
                 // `CxxType::Class` 进得了那条链，数组初值于是按**数据**落进 .data ——
                 // `W ga[2] = {1,2}` 交出 `A 1 2`（g++ `A 3 6`），构造函数一次都没跑。
-                let is_ctor_array = matches!(&var_ty, CxxType::Array(..))
+                let is_ctor_array = matches!(&var_ty, CxxType::Array { .. })
                     && self.type_needs_construction(&var_ty);
                 // [basic.link]/6: 「const 默认内部链接」的前提是它**没有**被显式
                 // `extern` 声明过 —— 本 TU 里先写 `extern const int g_ro;` 之后,
@@ -27933,7 +28043,7 @@ impl Sema {
                         // native 侧才折成字节，元素位与标量叶的隐式转换必须在声明圈
                         // 问并交付过一次 —— `char *gp = 5;` 从前整条绕过 `D478`。
                         built = self.deliver_data_list_init(built, &var_ty, "initialization")?;
-                        if !matches!(var_ty, CxxType::Array(..) | CxxType::Class(_)) {
+                        if !matches!(var_ty, CxxType::Array { .. } | CxxType::Class(_)) {
                             self.reject_scalar_dest_ask_only(
                                 built,
                                 &var_ty,
@@ -30925,7 +31035,7 @@ impl Sema {
             CxxType::LValueRef { to: t, .. }
             | CxxType::RValueRef { to: t, .. }
             | CxxType::Pointer { to: t, .. } => self.class_name_of_type(t),
-            CxxType::Array(t, _) => self.class_name_of_type(t),
+            CxxType::Array { to: t, .. } => self.class_name_of_type(t),
             _ => None,
         }
     }
@@ -32242,7 +32352,7 @@ mod tests {
             "D526: const 引用必须走「绑转换后的临时量」那一支 —— 缺这一支就是把合法程序换成假拒"
         );
         assert!(
-            body.contains("CxxType::Class(_) | CxxType::Array(..)"),
+            body.contains("CxxType::Class(_) | CxxType::Array { .. }"),
             "D526: 类与数组目标交给各自的轴 (派生→基的引用绑定是合法的)"
         );
         assert!(
@@ -32293,7 +32403,7 @@ mod tests {
         let body = &code[at..at + code[at..].find("\n    }").expect("D538: 找不到函数结尾")];
         assert!(
             body.contains(concat!("CxxType::ptr_", "cv(")) && body.contains("object_top_cv(src)"),
-            "D538: 退化那一层的 cv 必须由 `object_top_cv` 供 (`D535` 口径: 数组对象承载元素限定)"
+            "D538: 退化那一层的 cv 必须来自数组类型/对象 (`Array.cv` 优先, `object_top_cv` 兜旧形状)"
         );
         assert!(
             !body.contains("covers("),
@@ -32313,7 +32423,8 @@ mod tests {
             .expect("D538: 找不到候选筛");
         let filter = &code[at2..at2 + code[at2..].find("\n    }").expect("D538: 找不到候选筛结尾")];
         assert!(
-            filter.contains(concat!("CxxType::Array(elem, _), CxxType::", "Pointer")),
+            filter.contains("CxxType::Array { .. }")
+                && filter.contains("CxxType::Pointer { to_cv: d_cv, to: d_to }"),
             "D538: 候选筛必须把「数组交进指针形参」也当一条可行性轴 (可行性先于排序, `D534` 同一句)"
         );
         // `D554` 把这座筛从两处用到六处（成员 / 纯 ADL / 限定名 ADL / 静态成员各补一条臂），
@@ -32336,7 +32447,7 @@ mod tests {
         assert!(
             judge.contains(concat!(
                 "op: BinaryOp::Add, lhs, rhs }\n                if matches!(o.ty.",
-                "remove_reference(), CxxType::Array(..))"
+                "remove_reference(), CxxType::Array { .. })"
             )),
             "D538: `ca + 1` 那一格的 cv 要从被加的数组取 (数组类型的 Add 才算)"
         );
@@ -34481,12 +34592,12 @@ mod tests {
         // 第三问: `*数组` 的两座读法各有一条数组臂
         let dc = body_of(concat!("dereferent", "_cv"));
         assert!(
-            dc.contains("CxxType::Array(..)") && dc.contains("self.object_top_cv(inner)"),
+            dc.contains("CxxType::Array { .. }") && dc.contains("self.object_top_cv(inner)"),
             "D574: `dereferent_cv` 的数组臂要读数组对象那一格"
         );
         let di = body_of(concat!("dereferent_is_const", "_object"));
         assert!(
-            di.contains("CxxType::Array(..)") && di.contains("self.expr_is_const_object(inner)"),
+            di.contains("CxxType::Array { .. }") && di.contains("self.expr_is_const_object(inner)"),
             "D574: `dereferent_is_const_object` 的数组臂与 `dereferent_cv` 同一条规则"
         );
     }
@@ -35494,7 +35605,7 @@ struct W { int v; W() { v = 1; } };
         // 指针初值配 `auto *`: decay 后即变量类型
         assert_eq!(Sema::auto_deduce_ptr_ty(&ip, 1), Some(ip.clone()));
         // 数组初值 decay 成元素指针: `auto *p = arr[4]` → int*
-        let arr = CxxType::Array(Box::new(i.clone()), Some(4));
+        let arr = CxxType::array(Box::new(i.clone()), Some(4));
         assert_eq!(Sema::auto_deduce_ptr_ty(&arr, 1), Some(ip.clone()));
         // 多指针: `auto **q` 配 int**
         let ipp = CxxType::ptr(Box::new(ip.clone()));
@@ -37213,7 +37324,7 @@ struct E { A a; C c; Node n; };
         );
         // 引用到数组: 剥一层后仍走衰减臂 (`H (*rp)[4]` 上的 `*rp` 等价 `(*rp)[0]`)
         assert_eq!(
-            classify_deref_base(&CxxType::lref(Box::new(CxxType::Array(
+            classify_deref_base(&CxxType::lref(Box::new(CxxType::array(
                 Box::new(i.clone()),
                 Some(4)
             )))),
@@ -37232,7 +37343,7 @@ struct E { A a; C c; Node n; };
         let ip = CxxType::ptr(Box::new(i.clone()));
         assert_eq!(classify_deref_base(&ip), DerefBase::Pointer(i.clone()));
         assert_eq!(
-            classify_deref_base(&CxxType::Array(Box::new(i.clone()), Some(4))),
+            classify_deref_base(&CxxType::array(Box::new(i.clone()), Some(4))),
             DerefBase::Array(i.clone())
         );
         // 二级指针只剥一层, 结果仍是 `H *` (对应夹具的 `**rp` 需两次间接)
@@ -44470,6 +44581,21 @@ struct Outer { struct Inner { int iv; Inner() : iv(1) {} int later() { return ta
             .any(|e| matches!(&e.kind, HirExprKind::BinaryOp { op: BinaryOp::Eq, .. }));
         assert!(builtin, "e == ONE 必须落成内建比较");
     }
+
+    /// 第 18 轮（续 5）: [dcl.array]/1 + [dcl.type.cv]/1 —— `const T (*p)[N]` 的
+    /// 元素 cv 进入 `CxxType::Array` 之后, 通过 `p[0][0]` 写必须被拒 (g++ 同句
+    /// `assignment of read-only location`)。修前 `convert_type` 的 `Qualified`
+    /// 臂丢掉元素 cv, 这条写入点读不出 const ⇒ 静默过收。
+    #[test]
+    fn cc1_array_element_cv_blocks_write_through_pointer_to_array() {
+        let src = "const int grid[2][3] = {{1,2,3},{4,5,6}};\n\
+                   int main () { const int (*p)[3] = grid; p[0][0] = 9; return 0; }\n";
+        let err = native_hir_of_src(src).expect_err("通过 const 元素数组的指针写必须拒");
+        assert!(
+            err.contains("read-only"),
+            "错误文本必须点名只读位置 (`assignment of read-only location`): {err}"
+        );
+    }
 }
 
 // ===== G14: Dependent Name Resolution Helper Types =====
@@ -44591,7 +44717,7 @@ fn size_queryable_shape(ty: &CxxType) -> bool {
     match ty {
         CxxType::Void | CxxType::Ellipsis | CxxType::Function { .. } => false,
         CxxType::Dependent(_) | CxxType::Alias(_) => false,
-        CxxType::Array(_, None) => false,
+        CxxType::Array { len: None, .. } => false,
         CxxType::Bool
         | CxxType::Integer { .. }
         | CxxType::Float { .. }
@@ -44605,7 +44731,7 @@ fn size_queryable_shape(ty: &CxxType) -> bool {
         | CxxType::LValueRef { .. }
         | CxxType::RValueRef { .. }
         | CxxType::MemberPointer { .. } => true,
-        CxxType::Complex(inner) | CxxType::Array(inner, Some(_)) => size_queryable_shape(inner),
+        CxxType::Complex(inner) | CxxType::Array { to: inner, .. } => size_queryable_shape(inner),
     }
 }
 
@@ -44621,7 +44747,7 @@ fn reachable_class_ids(ty: &CxxType, out: &mut Vec<ClassId>, seen: &mut HashSet<
                 out.push(*id);
             }
         },
-        CxxType::Array(inner, _)
+        CxxType::Array { to: inner, .. }
         | CxxType::Complex(inner)
         | CxxType::Pointer { to: inner, .. }
         | CxxType::LValueRef { to: inner, .. }

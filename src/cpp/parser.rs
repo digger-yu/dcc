@@ -15036,7 +15036,15 @@ impl<'a> CppParser<'a> {
                     // 形参位沿用 D104 的保守口径 `allow_dyn = false`。同样必须在参数表探针之前，
                     // 否则 `int (*cb(void))[3]` 那一种「形参是返回指针到数组的函数」会被丢掉
                     // Function 层 —— 静默错类型不给。
-                    let array_pointee = self.parse_paren_group_array_suffix(&ty, false)?;
+                    // [dcl.array]/1: 说明符 cv 属于数组**元素** (`const int (*p)[N]`
+                    // 的元素是 `const int`)。这一支在套 `[N]` 之前把它落进基础类型,
+                    // 与 `InitDeclarator::full_ty` / 通用括号声明符同一口径。
+                    let array_base = if param_cv.is_none() {
+                        ty.clone()
+                    } else {
+                        MangleType::qualified(param_cv, Box::new(ty.clone()))
+                    };
+                    let array_pointee = self.parse_paren_group_array_suffix(&array_base, false)?;
                     let mut fn_params: Vec<MangleType> = Vec::new();
                     if matches!(
                         &self.peek,
@@ -28701,7 +28709,12 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             ) {
                 let saved_lex = self.lex.clone();
                 let saved_peek = self.peek.clone();
-                if let Some((name, fptr_ty, init)) = self.try_parse_paren_fnptr_declarator(&ty) {
+                // 说明符 cv 与类型解析尾部留下的 cv 都归基础类型 (与 `full_ty` 的
+                // `spec_cv ∪ elem_cv` 同一条); 成功取出后要清掉, 免得漏进后续声明。
+                let paren_cv = CvBits { is_const, is_volatile }.union_with(self.type_top_cv);
+                if let Some((name, fptr_ty, init)) =
+                    self.try_parse_paren_fnptr_declarator(&ty, paren_cv)
+                {
                     if matches!(
                         &self.peek,
                         Some(CppTok::C(Tok {
@@ -28710,6 +28723,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                         }))
                     ) {
                         self.bump();
+                        self.type_top_cv = CvBits::NONE;
                         let name = self.bind_block_local(&name);
                         return Ok(if is_static {
                             CppStmt::StaticLocal {
@@ -28845,6 +28859,7 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
     fn try_parse_paren_fnptr_declarator(
         &mut self,
         ret: &MangleType,
+        spec_cv: CvBits,
     ) -> Option<(String, MangleType, Option<CppExpr>)> {
         if !matches!(
             &self.peek,
@@ -28856,6 +28871,17 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
             return None;
         }
         self.bump(); // (
+                     // [dcl.array]/1: `const T (*p)[N]` 的 const 限定的是数组**元素**
+                     // (与 `InitDeclarator::full_ty` 同一口径)。说明符 cv 在这条括号
+                     // 探针里必须落进基础类型, 再随 `[N]` 一起包成数组; 否则整位丢失
+                     // —— 变量声明的这条括号路不经过 `full_ty` 的 elem_cv 归并。
+        let base_cv = spec_cv;
+        let ret = if base_cv.is_none() {
+            ret.clone()
+        } else {
+            MangleType::qualified(base_cv, Box::new(ret.clone()))
+        };
+        let ret = &ret;
                      // 括号内的指针/引用层: `(*f)` 一层, `(**pf)` 两层, `(&arr)[N]` 是
                      // 引用到数组; `*` 与名字之间的 cv-qualifier
                      // (`int (*const f)(void)`) 与其余几条路径同样消化 (双 token 形态都要跳)。

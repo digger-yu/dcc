@@ -14636,7 +14636,19 @@ pub fn cxx_type_to_mangle(ty: &crate::cpp::sema::CxxType) -> MangleType {
         CxxType::LValueRef { to_cv, to: t } | CxxType::RValueRef { to_cv, to: t } => {
             MangleType::lref_cv(*to_cv, Box::new(cxx_type_to_mangle(t)))
         },
-        CxxType::Array(t, n) => MangleType::Array(Box::new(cxx_type_to_mangle(t)), n.unwrap_or(0)),
+        CxxType::Array { cv, to, len } => {
+            // [dcl.array]/1: 元素 cv 放回元素的 `Qualified`, 反向桥不丢身份。
+            let inner = cxx_type_to_mangle(to);
+            let elem = if cv.is_none() {
+                inner
+            } else {
+                MangleType::Qualified {
+                    cv: *cv,
+                    to: Box::new(inner),
+                }
+            };
+            MangleType::Array(Box::new(elem), len.unwrap_or(0))
+        },
         CxxType::Class(cid) => MangleType::Class(format!("cls_{}", cid.0)),
         // `...` 有自己的 Itanium 码 (`z`); 落到兼底分支会被当成一个名字为
         // `__unknown__` 的**类类型**, 变参函数的链接名因此错编。
