@@ -1668,3 +1668,72 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 
 **本轮转绿**：`gensupport`、`read-rtl`、`gentarget-def`
 （连同第 13 轮的 5 枚，generator 11 枚中已有 8 枚可产出 `.o`）。
+
+### 第 15 轮：genoutput / print-rtl 转绿（共 10/11）
+
+**能力修复**（每条都有最小件 / 版本化夹具）：
+
+* **成员函数模板的实参推导要带 cv**（native `record_member_demand` /
+  `record_member_demand_explicit` 的推导输入；template `normalize_args_for_member_call`
+  的前缀回退）。可行性口径（`infer_call_arg_ty`）丢顶层 cv，于是
+  `template<class T> void add_object (T &)` 对 `const operand_data *` 的成员
+  `op_info->mode` 推成 `T = machine_mode`，注入的形参 `machine_mode &` 绑不上
+  `const machine_mode` 左值（`binding reference … discards qualifiers`，
+  GCC `inchash.h:117` + `genoutput.cc:597`）。[temp.deduct.call]/3 要求 T 吃掉
+  实参对象的顶层 cv ⇒ 推导这一圈改用 `infer_call_arg_ty_deduce`，可行性那一圈
+  仍用旧口径（两问分开，`D1103` 的同一纪律）。
+* **注入特化的 `env.class` 必须是类表键**（native `decl` 的 `MemberFn` 臂）。
+  注入的成员函数模板特化按 `D1181` 写**限定名** (`inchash::hash`) 给 sema 的类外
+  定义查找，而 `env` 里的类表 (成员名 / 基类链 / 字段 / 别名 / 成员函数) 全按
+  **短名**建键 ⇒ 推迟趟里这类成员体上的 D107 守卫与基类链整条落空，裸调用
+  `add (&obj, sizeof (T))` 被自由模板推导劫持成 `wi::add<const machine_mode*,
+  unsigned long>`（`undeclared identifier`）。走查入口用 `member_host_of`
+  折回宿主短名（与注入侧同一个问答，第二个读者，`D619` 的形状件随之更新为 2）。
+* **全局对象成员取址 `&g.f`**（native `static_addr_initializer` +
+  `static_addr_from_member`）。`&odata_end = &null_operand.next` 是链接期地址
+  常量；旧实现只认 `&g` / `&a[i]`，整份 TU 报「static initializer 不可链接期
+  表示」。表达式发成以对象**发射链接名**为根的 `ast::Member` 链，每层
+  `ast::Type` 取自布局层（`IrLowerer::lower_type`），字段偏移由后端
+  `const_eval` 的 Member 臂按布局表算 —— 偏移只有一份真源。只接以具名全局
+  对象为根的链（`&p->f` 要读指针值，不是链接期常量）。
+* **推导的顶层 cv 只对实参那一层生效**（template `collect_bindings` 拆出
+  `collect_bindings_at(..., top)`, 外加 `decay_array_once`）。旧实现每次递归都
+  重跑「丢掉实参顶层 cv」，于是 `U *` 对 `const X *` 的内层拿到 `X`，`T` 丢
+  const；反之把实参 cv 无条件带下去又会把模式自己的 cv 并进 T。真口诀是
+  **差集**（内层 cv = 实参 cv − 模式 cv），且结构分解层不再跑实参层规则。
+  数组→指针退化保留在「引用形参 ← 数组实参」那一支（dcc 的
+  `make_pair (const T1&, const T2&)` 依赖字符串字面量推成 `const char *`,
+  `D317`）。
+* **偏特化的 `const T *` 模式看到所指 cv**（template `match_pattern_arg` 的
+  `Ptr` 臂）。内层递归改为把 `Pointer::to_cv` 并进所指类型；`is_a_helper<const T *>`
+  这一族此前**从不被选中**，退回主模板后实例体里留下未代入的 `T`
+  （`'T' not found in qualified name`，`gcc/is-a.h:203`，print-rtl）。
+* **成员函数模板的显式特化优先**（native `collect_member_expl_specs` +
+  `TemplateRegistry::{register_member_expl_spec, member_explicit_spec_accepts}`）。
+  parser 把 `template <> template <> bool H<具体实参>::test (具体形参表)` 剥成
+  类外的裸 `MemberFn`（`D281` 的 sema 路）。旧重写器只看类内泛型成员模板并把它
+  实例化出来，显式特化被**静默绕过** —— 最小件实测 g++ 0 / dcc 1（静默错值），
+  print-rtl 里则是泛型体绑不上 const 实参。现在该 (主模板, 实参表, 成员名) 的
+  特化签名接得住调用时，调用点原样交 sema 的类作用域决议。
+* **重载可行性要比较模板实参**（template `nondependent_template_args_match`
+  的默认实参补齐与 (Template, Template) 否决臂；`call_arg_compatible` 的
+  `tpl_view`）。`vec<T>` 与 `vec<T, va_gc>` 是两个类，只比模板名会让
+  `debug_helper (vec<T>&)` 恒胜，调用点随后把 `vec<T, va_gc, vl_embed>&` 绑到
+  `vec<T, va_heap, vl_ptr>&` 上（`cannot bind non-const lvalue reference`，
+  `DEFINE_DEBUG_VEC`，print-rtl）。模式侧补齐默认实参后才能逐位比较。
+
+**仍红**：
+
+* `genrecog`：`alignas argument of member 'm_vecpfx' … unknown class type:
+  pending_param` —— 实参是**函数作用域** typedef（`genrecog.cc:2666`，
+  `auto_vec <pending_param, 32>`）。收集侧已按别名目标发实例，重写侧 /
+  `convert_type` 仍按别名拼写算名。尝试过的三条路（请求时展开、实例体二次
+  代入、sema 折叠）都会让**身份**与 sema 的常量名不一致（实例不完整或运行期
+  段错误），已全部回滚；正确落点要同时统一「实例名 / sema 查找键」两侧，
+  属独立站。
+
+**本轮转绿**：`genoutput`、`print-rtl`（generator 11 枚中 10 枚可产出 `.o`）。
+**门禁**：`cargo test --release --lib` 3907 passed；新增 4 枚版本化夹具
+（`template_member_fn_const_arg` / `global_addr_of_member_init` /
+`template_partial_spec_const_ptr` / `template_overload_template_args`）走
+`cpp_gcc_cross_check` 逐字节对照；`scripts/check_fixtures.sh` 全绿。

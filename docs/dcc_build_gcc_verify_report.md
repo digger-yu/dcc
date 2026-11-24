@@ -1120,8 +1120,9 @@ added more `gcc/build/*.o` objects (`sort`, `errors`, `genhooks`, `gengenrtl`,
   `genhooks.cc` until fixed.
 
 Current state: the 22 `gcc/build/*.o` objects from round three still build; of the
-14 failing generator TUs, **eight now build** (`rtl`, `genattrtab`, `genautomata`,
-`genemit`, `genpreds`, `gensupport`, `read-rtl`, `gentarget-def`).  The first five
+14 failing generator TUs, **ten now build** (`rtl`, `genattrtab`, `genautomata`,
+`genemit`, `genpreds`, `gensupport`, `read-rtl`, `gentarget-def`, `genoutput`,
+`print-rtl`).  The first five
 came from round 13's fixes (recorded in the ledger); round 14 added:
 
 * `<string>::find (const char *)` / `find (const char *, size_t)` and
@@ -1139,13 +1140,33 @@ came from round 13's fixes (recorded in the ledger); round 14 added:
 * anonymous aggregate members (`union { … } u;`) now take the access level of
   their declaration instead of the class default — `genrecog`.
 
-Three generator TUs still fail, each at a deeper first error than before:
-`genrecog` (a **function-scope** typedef used as a template argument,
+Round 15 added the two remaining deductions of that chain:
+
+* deduction keeps the **pointee** cv at every structural level (`U *` against
+  `const X *` deduces `U = const X`; the top-level cv is still dropped, but only
+  for the argument itself), the pattern side of a `const T *` partial
+  specialization sees that cv, and a member-template call with explicit prefix
+  arguments deduces its tail from the same cv-aware argument types —
+  `genoutput`'s `inchash::hash::add_object (op_info->mode)` and the `is_a`
+  family in `print-rtl`;
+* an **explicit specialization** of a member function template
+  (`template <> template <> bool is_a_helper<const rtx_insn *>::test (const_rtx)`)
+  wins over the generic member template of the instance class; deferring that
+  call to sema's class-scope lookup also removes a **silent wrong value**
+  (generic body `false` vs. specialization `true`) — `print-rtl`;
+* overload viability compares the **template arguments** of same-named class
+  template instances (the pattern side is padded with default arguments first),
+  so `debug_helper (vec<T> &)` and `debug_helper (vec<T, va_gc> &)` no longer
+  collapse into the first viable candidate — `print-rtl`'s `DEFINE_DEBUG_VEC`;
+* a global object's member address (`&global.field`) is emitted as a link-time
+  address constant with the field offset taken from the ABI layout —
+  `genoutput`'s `odata_end = &null_operand.next`.
+
+One generator TU still fails, at a deeper first error than before: `genrecog`
+(a **function-scope** typedef used as a template argument,
 `auto_vec <pending_param, 32>`; the identity of such an instance is not shared
-between the collector and `convert_type` yet), `genoutput`
-(`binding reference of type 'machine_mode &' to 'const machine_mode'` in
-`inchash::hash::add_object`) and `print-rtl` (`'T' not found in qualified name`
-inside an `is_a` instance).  `cc1` / `cc1plus` are still not dcc-built.
+between the collector and `convert_type` yet).  `cc1` / `cc1plus` are still not
+dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 
