@@ -7030,8 +7030,17 @@ impl<'a> TplResolver<'a> {
                 return true;
             }
         }
-        // 没有同元数普通重载: 默认参/可变参可能仍让它可行, 判不出 -> 交回。
-        same_arity == 0
+        if same_arity > 0 {
+            return false;
+        }
+        // D1192 [over.match.viable]/1: 没有同元数普通重载时, 多给的实参只能由
+        // C 省略号吸收; 形参更多则可能靠尾部默认实参 (判不出)。两条都不成立时,
+        // 这组普通候选**确定不可行**, 推导成功的模板就该胜出。
+        // 修前这里一律答「判不出 -> 交回」, 于是 `canonicalize_attr_name (s, len)`
+        // (gcc/attribs.h 的 2 形参模板 + 1 形参非模板 `(tree)`) 推导明明成功却被
+        // 静默放弃, sema 只看得见那枚非模板, 报 c-convert 的错误首错。
+        sigs.iter()
+            .any(|sig| tys.len() < sig.len() || matches!(sig.last(), Some(MangleType::Ellipsis)))
     }
 
     /// 实参类型 `a` 绑定到普通函数形参 `p` 是否**不劣于**模板的恒等绑定。
