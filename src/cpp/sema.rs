@@ -8051,11 +8051,11 @@ impl Sema {
         // (`W &rw = w;`) 早从 `src_obj is Class` 那一支返回 `Ok(None)` 了, 走不到这里。
         if let CxxType::LValueRef { to_cv, to } = target {
             if !to_cv.is_const {
-                return Err(format!(
+                return Err(self.with_site(format!(
                     "cannot bind non-const lvalue reference of type '{}' to a temporary of type '{}'",
                     self.ref_target_display(target),
                     self.type_display(to)
-                ));
+                )));
             }
         }
         // `D553`: 可行性那一问的值类别必须与绑定那一问同源。

@@ -190,7 +190,32 @@ pub(crate) fn collect_templates(decls: &[CppDecl]) -> TemplateRegistry {
             live += 1;
         }
     }
+    collect_member_expl_specs(decls, &mut reg);
     reg
+}
+
+/// D(is-a) [temp.expl.spec]/1: 收集类外成员定义的**显式特化**形参表
+/// (`template <> template <> bool H<具体实参>::test (具体形参表) { … }`)。
+///
+/// parser 把双重空模板头剥成**裸** `MemberFn { class: "H<具体实参>" }` (与 D281 的
+/// sema 路同一形态), 所以这里只走「不在模板头里」的那一层: 顶层与命名空间体 (含
+/// `extern "C++"` / export 块)。模板头里的 `MemberFn` 是**泛型**成员模板的定义,
+/// 不是特化, 绝不能进这张表。
+fn collect_member_expl_specs(decls: &[CppDecl], reg: &mut TemplateRegistry) {
+    for d in decls {
+        match d {
+            CppDecl::MemberFn {
+                class, name, params, ..
+            } => reg.register_member_expl_spec(class, name, params),
+            CppDecl::Namespace { body, .. } | CppDecl::InlineNamespace { body, .. } => {
+                collect_member_expl_specs(body, reg)
+            },
+            CppDecl::RawExternC(_, body) | CppDecl::ExportBlock(body) => {
+                collect_member_expl_specs(body, reg)
+            },
+            _ => {},
+        }
+    }
 }
 
 /// 发射项的 (类别标签, 名字) —— 诊断专用。非 `Class` 的发射项同样要有可读身份,
@@ -5208,13 +5233,15 @@ impl<'a> TplResolver<'a> {
         };
         let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
         for a in args.iter() {
-            // 成员模板需求这一圈仍用「可行性口径」(`infer_call_arg_ty`, 不带值类别 /
-            // 顶层 cv): 换 `infer_call_arg_ty_deduce` 会把 `T = const machine_mode`
-            // 的实参推进来 (genoutput.cc 的 `add_object (op_info->mode)`), 特化体
-            // 里 `T*` 的实例名随之漂移, 调用点反而落到一枚**未声明**的
-            // `__dcc_tplfn_wi_add_…` (`undeclared identifier`)。彻底修它要把
-            // 「成员模板特化的声明孪生体」也按新实例名补齐, 属下一站的范围。
-            match self.infer_call_arg_ty(a) {
+            // D(genoutput): 推导要用**类型 + 值类别/顶层 cv** 那一口径。可行性口径
+            // (`infer_call_arg_ty`) 丢掉 `const operand_data *` 成员的 cv, 于是
+            // `template<class T> void add_object (T &)` 推成 `T = machine_mode`
+            // 并注入 `machine_mode &` 形参 —— 实参是 `const machine_mode` 左值,
+            // sema 只能报 `binding reference of type 'machine_mode &' to
+            // 'const machine_mode' discards qualifiers` (GCC `inchash.h:117` +
+            // `genoutput.cc:597`)。[temp.deduct.call]/3 要求 T 吃掉实参对象的
+            // 顶层 cv (`T = const machine_mode`), 只有这一口径带得出来。
+            match self.infer_call_arg_ty_deduce(a) {
                 Some(t) => {
                     arg_tys.push(self.resolve_member_aliases(&t, alias_scope, ALIAS_RESOLVE_DEPTH))
                 },
@@ -6995,7 +7022,14 @@ impl<'a> TplResolver<'a> {
                 let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
                 let mut inferable = true;
                 for a in args.iter() {
-                    match self.infer_call_arg_ty(a) {
+                    // D(is-a): 这是**推导**输入 (`normalize_args_partial` → `deduce_args_
+                    // with_prefix`), 必须用带值类别 / 顶层 cv 的那一口径。可行性口径
+                    // (`infer_call_arg_ty`) 会丢掉被指对象的 const —— 实测
+                    // `is_a<const rtx_insn*> (p)` (p : `const rtx_def *`) 把 U 推成
+                    // `rtx_def`, 实例形参 `rtx_def *` 绑不上 `const rtx_def *`, 报
+                    // `invalid conversion from 'rtx_def *' to 'rtx_def *'`
+                    // (GCC `is-a.h` + print-rtl)。
+                    match self.infer_call_arg_ty_deduce(a) {
                         // D223: 与隐式路径 (下面 (b) 支) 同一件事 —— 实参类型必须先沿
                         // 别名表折成具体类型再进推导, 否则 `typedef B * bptr; bptr b;`
                         // 的 `b` 以裸别名 `Class("bptr")` 的身份去配 `U *`, 永不合一。
@@ -7118,6 +7152,8 @@ impl<'a> TplResolver<'a> {
         // 两形在这里**同一个出口**解析: 实例类名 + 成员名, 候选表按类内成员模板
         // 同一口径登记 (`member_owner_instance_key`)。对象是变量/字段的普通成员调用
         // 不在此列 (那条归 sema); 只有折叠产物里的实例类名 (`__dcc_template_…`) 才认。
+        // D(is-a): `TplStaticAccess` 的**书写类身份** (模板名, 归一化实参表) 留在
+        // 旁边, 供下面「这一格是不是成员函数模板的显式特化」那一问使用。
         let member_tpl_owner = match &*f {
             CppExpr::TplStaticAccess {
                 name: tname,
@@ -7141,19 +7177,21 @@ impl<'a> TplResolver<'a> {
                     }
                 };
                 match class_name {
-                    Some(class_name) => Some((class_name, member.clone())),
+                    Some(class_name) => {
+                        Some((class_name, member.clone(), Some((tname.clone(), folded))))
+                    },
                     None => return,
                 }
             },
             CppExpr::Member(obj, member) if is_call => match &**obj {
                 CppExpr::Ident(class_name) if is_instance_class_name(class_name) => {
-                    Some((class_name.clone(), member.clone()))
+                    Some((class_name.clone(), member.clone(), None))
                 },
                 _ => None,
             },
             _ => None,
         };
-        if let Some((class_name, member)) = member_tpl_owner {
+        if let Some((class_name, member, written_id)) = member_tpl_owner {
             let mut qname = format!("{class_name}::{member}");
             if std::env::var("DCC_TPL_DEBUG").is_ok() {
                 eprintln!(
@@ -7197,6 +7235,29 @@ impl<'a> TplResolver<'a> {
                         }
                         return;
                     },
+                }
+            }
+            // D(is-a) [temp.expl.spec]/1: 这一格若已有**签名接得住**的成员函数模板
+            // 显式特化, 它就是普通成员函数 —— 原样交 sema 的类作用域决议, 不许把
+            // 类内那枚泛型成员模板实例化出来顶替 (见 `member_template_expl_specs`)。
+            // 书写形 (`TplStaticAccess`) 直接用它的 (模板名, 实参表); 折叠形
+            // (`Member(Ident(实例类名), …)`, D376) 经 D198 的身份表反查同一对值 ——
+            // 两条形都落到同一张表上, 不给显式特化留「换个写法就绕过」的口子。
+            let spec_src: Option<(String, Vec<MangleType>)> = written_id.clone().or_else(|| {
+                self.reg
+                    .instance_identity
+                    .get(&class_name)
+                    .map(|(t, a)| (t.clone(), a.clone()))
+            });
+            if let Some((tname, folded)) = spec_src {
+                if self
+                    .reg
+                    .member_explicit_spec_accepts(&tname, &folded, &member, &arg_tys)
+                {
+                    if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                        eprintln!("[tpl] d282 expl-spec qname={qname} (交 sema 的类作用域决议)");
+                    }
+                    return;
                 }
             }
             let Some((idx, resolved)) = self.reg.deduce_for_call(&qname, &arg_tys) else {
@@ -7628,7 +7689,19 @@ impl<'a> TplResolver<'a> {
                 ..
             } => {
                 let cls = class.clone();
-                let prev = self.env.class.replace(cls.clone());
+                // D(genoutput): `class` 可能是**限定名** (`inchash::hash`) —— 类外定义的
+                // 成员、以及 D1181 为 sema 的类外定义查找而写明限定名的注入特化都是
+                // 这一形。而 `env` 里的类表 (`class_member_names` / `class_bases` /
+                // `class_fields` / `class_typedefs` / `class_mfns`) 全部按**短类名**
+                // 建键 (D1067 记过同一事实)。`env.class` 一带前缀, 这些查询就整条落空:
+                // 实测 `inchash::hash::add_object` 的实例体在推迟趟里裸调用
+                // `add (&obj, sizeof(T))`, D107 守卫查不到成员 `add`, 名字被自由模板
+                // 推导劫持成 `wi::add<const machine_mode*, ulong>`, sema 报
+                // `undeclared identifier` (GCC `inchash.h:117` + `genoutput.cc:597`)。
+                // 归属查表用 [`Self::member_host_of`] 折回宿主在 AST 里的那枚短名;
+                // `cls` 本身仍只用于按**实例类名**建键的 `instance_dep_params`。
+                let lookup_cls = self.member_host_of(&cls);
+                let prev = self.env.class.replace(lookup_cls);
                 // D1077 [class.mem]/6: `*this` 的 cv = 当前成员函数是不是 const
                 // 成员函数。数据成员按名访问时对象的 cv 要用它 (见
                 // `TplEnv::member_object_const`)。
@@ -15644,6 +15717,12 @@ impl<'a> StaticInitLayout<'a> {
         Self { lowerer }
     }
 
+    /// `CxxType -> ast::Type` —— 布局已注册的 lowerer 上调 `lower_type`, 与类定义
+    /// / 字段发射同一座真源 (字段偏移只在 `ast::Type::Struct` 里带着)。
+    fn ast_ty(&self, ty: &CxxType) -> Option<ast::Type> {
+        self.lowerer.lower_type(ty).ok()
+    }
+
     /// `sizeof` 的两种实参形态 ([expr.sizeof]/1: 结果是字节数, 类型为 `size_t`)。
     fn sizeof_value(&self, arg: &crate::cpp::parser::SizeofArg) -> Option<i128> {
         use crate::cpp::parser::SizeofArg as S;
@@ -16076,7 +16155,7 @@ fn cpp_static_initializer(
                 ty: ty.clone(),
             })
         },
-        CppExpr::AddrOf(inner) => static_addr_initializer(inner, ty, symbols),
+        CppExpr::AddrOf(inner) => static_addr_initializer(inner, ty, symbols, layout),
         // 初值上的常量转换：去掉 cast 节点后形状不变（宽度由对象类型决定），
         // 因此可逐层剥开。其余形态（函数调用 / 成员访问 …）不建模。
         CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
@@ -16514,6 +16593,7 @@ fn static_addr_initializer(
     inner: &CppExpr,
     ty: &ast::Type,
     symbols: &[CxxSymbol],
+    layout: &StaticInitLayout,
 ) -> Option<ast::Expr> {
     match inner {
         // `&x` / `&arr`: 任意变量取址 (标量也可, 与数组衰减不同)。
@@ -16530,12 +16610,79 @@ fn static_addr_initializer(
             };
             static_addr_from_base(name, *k, ty, symbols)
         },
+        // `&obj.field` / `&obj.a.b`: 具名全局对象内部的字段地址同样是链接期常量
+        // (地址常量 + 常量偏移), 由 `ast::Member` 链表达 —— 后端
+        // `const_eval::eval_full` 的 Member 臂按**布局表**算字段偏移, 与运行期
+        // `&obj.f` 同一座算式。GCC `genoutput.cc:137` 的
+        // `static struct operand_data **odata_end = &null_operand.next;` 正是这一形;
+        // 缺这一臂整份 TU 只能报「static initializer 不可链接期表示」。
+        // 只接**以具名全局对象为根**的成员链: `&p->f` 要读指针 `p` 的值, 那不是
+        // 链接期可表示的常量, 仍如实交回 `None`。
+        CppExpr::Member(base, field) => static_addr_from_member(base, field, ty, symbols, layout),
         // `&*p` 与 `p` 同值（p 本身必须是链接期地址，否则不接）。
         CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, sub) => {
-            static_addr_initializer(sub, ty, symbols)
+            static_addr_initializer(sub, ty, symbols, layout)
         },
         _ => None,
     }
+}
+
+/// `&<具名全局对象>.f1.….fn` 的链接期表示: 以对象的**发射链接名**为根的
+/// `ast::Member` 链。每一层的 `ast::Type` 都取自布局层 ([`IrLowerer::lower_type`]),
+/// 后端据此查 `Field::offset` —— 偏移只有这一份真源, 本函数不自算。
+fn static_addr_from_member(
+    base: &CppExpr,
+    field: &str,
+    ty: &ast::Type,
+    symbols: &[CxxSymbol],
+    layout: &StaticInitLayout,
+) -> Option<ast::Expr> {
+    /// 成员链的根必须是具名全局对象; 中间层只能是 `Member` (`a.b.c`)。
+    fn root_chain(e: &CppExpr) -> Option<(String, Vec<&str>)> {
+        match e {
+            CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) => Some((n.clone(), Vec::new())),
+            CppExpr::Member(inner, f) => {
+                let (n, mut path) = root_chain(inner)?;
+                path.push(f.as_str());
+                Some((n, path))
+            },
+            _ => None,
+        }
+    }
+    let span = dummy_span();
+    let (name, path) = root_chain(base)?;
+    let sym = resolve_global_var(symbols, &name)?;
+    let link = sym.linkage_name.clone()?;
+    let mut cur_ty = sym.ty.clone();
+    let root_ast = layout.ast_ty(&cur_ty)?;
+    let mut expr = ast::Expr::Ident {
+        name: ast::Ident {
+            name: link,
+            span: span.clone(),
+        },
+        span: span.clone(),
+        ty: root_ast,
+    };
+    for f in path.into_iter().chain(std::iter::once(field)) {
+        let next_ty = layout.lowerer.member_cxx_type(&cur_ty, f)?;
+        let next_ast = layout.ast_ty(&next_ty)?;
+        expr = ast::Expr::Member {
+            expr: Box::new(expr),
+            field: ast::Ident {
+                name: f.to_string(),
+                span: span.clone(),
+            },
+            span: span.clone(),
+            ty: next_ast,
+            is_arrow: false,
+        };
+        cur_ty = next_ty;
+    }
+    Some(ast::Expr::AddrOf {
+        e: Box::new(expr),
+        span,
+        ty: ty.clone(),
+    })
 }
 
 /// 以具名对象 `base` 为基、向后偏移 `off` 个元素，发射 `Expr::AddrOf` 初值。
@@ -22962,8 +23109,10 @@ int b () { return (int) sizeof (Sized<3>); }
         assert_eq!(count("fn member_host_of("), 1);
         assert_eq!(
             count("self.member_host_of("),
-            1,
-            "D619: 链 → AST 短名的折回只许在需求清单那一个写入口里做"
+            2,
+            "D619: 链 → AST 短名的折回只许一座 (`member_host_of`); 两个读者各一次 —— \
+             需求清单的写入口 (注入特化进宿主类体) 与成员函数体走查入口 (D(is-a): \
+             `env.class` 必须是类表键, 限定名要先折回短名, 否则 D107 守卫/基类链全落空)"
         );
         assert_eq!(count("fn temporary_class_ty("), 1);
         assert_eq!(
@@ -24162,8 +24311,10 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             assert_eq!(got, want, "D470: {what} 应恰好 {want} 处, 实得 {got}");
         }
         let tpl = include_str!("template.rs");
+        // D(is-a): 推导那张表现在是 `collect_bindings` (公开入口) + `_at` (递归体)
+        // 两段, 形状件的切片起点随之落到后者 —— 「模板↔模板那一臂」在递归体里。
         let zip = tpl
-            .split("fn collect_bindings")
+            .split(concat!("fn collect_bindings", "_at"))
             .nth(1)
             .and_then(|s| s.split(concat!("fn bind_", "pack(")).next())
             .expect("D470: 找不到推导那张表的身体");

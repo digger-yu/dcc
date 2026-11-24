@@ -11942,3 +11942,53 @@ fn cpp_executable_output_links_via_host() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "host-link-ok\n");
     assert_eq!(run.status.code(), Some(0));
 }
+
+// ===== 第 15 轮: generator TU 收敛带出的四处模板推导 / 静态初值缺陷 =====
+
+/// [temp.deduct.call]/3: 成员函数模板的非 cv `T &` 形参对 const 成员必须推得
+/// `T = const X` (GCC `inchash.h:117` 的 `add_object (op_info->mode)`,
+/// `op_info` 是 `const operand_data *`).
+///
+/// 修前成员模板需求这一圈用「可行性口径」取实参类型 (丢顶层 cv), 注入的特化
+/// 形参成 `machine_mode &`, sema 报 `binding reference … discards qualifiers`.
+#[test]
+#[cfg(unix)]
+fn cpp_gen15_member_tpl_const_arg() {
+    let src = include_str!("../fixtures/cpp/template_member_fn_const_arg.cpp");
+    cpp_gcc_cross_check("cpp-member-tpl-const-arg", src);
+}
+
+/// 全局对象的**成员取址** `&g.f` 是链接期地址常量, 后端按布局表算字段偏移
+/// (GCC `genoutput.cc:137` 的 `odata_end = &null_operand.next`).
+///
+/// 修前只认 `&g` / `&a[i]`, 整份 TU 报「static initializer 不可链接期表示」;
+/// 若偏移被丢掉则写穿到前一个字段 —— 夹具用运行期断言把两种都抓住.
+#[test]
+#[cfg(unix)]
+fn cpp_gen15_global_member_addr() {
+    let src = include_str!("../fixtures/cpp/global_addr_of_member_init.cpp");
+    cpp_gcc_cross_check("cpp-global-addr-member", src);
+}
+
+/// 偏特化 `const T *` 的匹配必须看到**指针所指**的 cv (GCC `is-a.h:203`), 且
+/// 成员函数模板的**显式特化** (`template <> template <>`) 必须优先于类内泛型体.
+///
+/// 修前所指 cv 在模式匹配里被丢掉 ⇒ 偏特化永不选中, 落回主模板后实例体里留下
+/// 未代入的 `T` (`'T' not found in qualified name`); 只修匹配不修特化时则是
+/// **静默错值** (泛型体 false / 特化体 true, g++ 0 / dcc 1).
+#[test]
+#[cfg(unix)]
+fn cpp_gen15_partial_spec_const_ptr() {
+    let src = include_str!("../fixtures/cpp/template_partial_spec_const_ptr.cpp");
+    cpp_gcc_cross_check("cpp-partial-spec-const-ptr", src);
+}
+
+/// 同名函数模板的两个重载只有**模板实参**不同 (`vec<T>` 与 `vec<T, gc_tag<T>>`):
+/// 候选可行性必须逐位比较模板实参 (模式侧也要按默认实参补齐), 只比模板名会让
+/// 第一枚恒胜, 调用点随后绑不上 (GCC `print-rtl.cc` 的 `DEFINE_DEBUG_VEC`).
+#[test]
+#[cfg(unix)]
+fn cpp_gen15_overload_tpl_args() {
+    let src = include_str!("../fixtures/cpp/template_overload_template_args.cpp");
+    cpp_gcc_cross_check("cpp-overload-tpl-args", src);
+}
