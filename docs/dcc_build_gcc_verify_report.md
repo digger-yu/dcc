@@ -1332,3 +1332,19 @@ green (`scanned=151`, `fixtures=1251`). Two new cross-checked fixtures cover
 the `ENUM_BITFIELD` + `extern` shape and the `array_slice<const T *const>`
 aggregate-construction shape. Remaining: the other 32 front-end TUs, and a
 `libbackend.a` rebuild (host objects) before a real `cc1` link can be tried.
+
+Follow-up on the same station (2026-11-24): `c/c-convert.cc` used to stop at
+`invalid conversion from 'char *' to 'tree_node *' in call argument
+(使用点: canonicalize_attr_name)`. `gcc/attribs.h` declares two same-named
+functions — a two-parameter template `(const char *&, T &)` and a
+one-parameter `(tree)` overload — so `canonicalize_attr_name (s, len)` deduces
+the template successfully. The native pass still handed the call back to sema
+because `plain_overload_not_worse` treated "no plain overload with the same
+arity" as undecidable. It now applies [over.match.viable]/1: a plain candidate
+with fewer parameters is not viable unless its last parameter is a C ellipsis
+(fewer arguments may still be absorbed by trailing defaults, so that case stays
+undecidable), and the deduced template wins. The TU advances past that error to
+the next independent one (`case label must be an integer constant
+expression`). Gates: lib 3907 passed / 2 ignored, integration 1761 passed,
+fixtures green (`scanned=151`, `fixtures=1252`); new cross-checked fixture
+`cc1_same_name_template_arity`.

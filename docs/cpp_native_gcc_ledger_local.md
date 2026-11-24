@@ -1919,3 +1919,34 @@ static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同�
 
 **遗留**（不变）：类模板体内 `static const int sz = (int) sizeof (嵌套类)` 的
 非确定折叠值仍在册；cc1 的链接还缺 host 后端目标文件。
+
+### 第 18 轮（续 1）：c-convert 首错
+
+**症状**：`c/c-convert.cc` 的首错为
+`error[E0500]: … invalid conversion from 'char *' to 'tree_node *' in call argument
+(使用点: canonicalize_attr_name)`。同一错误在 headers-only 探针（`config.h` /
+`system.h` / `coretypes.h` / `tree.h` / `attribs.h` / `langhooks.h` /
+`langhooks-def.h`）上秒级复现。
+
+**根因**：`gcc/attribs.h:142-168` 是**同名两枚**——
+`template <typename T> bool canonicalize_attr_name (const char *&s, T &l)` 与
+`tree canonicalize_attr_name (tree)`。调用点 `canonicalize_attr_name (s, l)`
+（2 实参）的模板推导其实**成功**（`DCC_TPL_DEBUG` 打出
+`args=[r_p_c_char,r_ulong]`），但随后 native 的 `plain_overload_not_worse`
+（`src/cpp/native.rs`）在「同名非模板重载全部与本调用不同元数」时答 true
+（判不出 ⇒ 交回 sema）。sema 只看得见那枚 1 形参的非模板符号，于是按它报转换 /
+元数错误。按 [over.match.viable]/1，普通候选对本次调用**不可行**（实参多于形参
+且无 C 省略号吸收），推导成功的模板就该胜出。
+
+**修法**：`plain_overload_not_worse` 在 `same_arity == 0` 时不再一律答「判不出」，
+而是逐条检查普通签名能否吸收这组实参：实参少于形参（尾部可能带默认实参，判不出）
+或形参表尾是 `Ellipsis`（C 可变参）时仍答 true；两者都不成立 ⇒ 这一族确定不可行，
+答 false，让模板实例化继续。
+
+**验证**：最小复现（模板 `f (const char *&, T &)` + 非模板 `f (Tree)`）在
+`-std=gnu++14` 下与 g++ 逐值一致；headers-only 探针不再报该首错（推进到
+`get_identifier_with_length` 未声明——该探针缺 `stringpool.h`，g++ 同样拒绝，
+两编译器口径一致）；`c/c-convert.cc` 越过本错，下一个独立首错为
+`case label must be an integer constant expression`。门禁：lib 3907 passed /
+integration 1761 passed / fixtures 全绿（scanned=151、fixtures=1252）；新增夹具
+`cc1_same_name_template_arity`（`cpp_gcc_cross_check` 双编译器逐值对照）。

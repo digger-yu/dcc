@@ -12086,3 +12086,15 @@ fn cpp_cc1_array_slice_const_aggregate() {
     let src = include_str!("../fixtures/cpp/cc1_array_slice_const_aggregate.cpp");
     cpp_gcc_cross_check("cpp-cc1-array-slice-const-agg", src);
 }
+
+/// CC1 站: 同名两枚 —— 2 形参模板 `canon (const char *&, T &)` 与 1 形参非模板
+/// `canon (tree)` (GCC `gcc/attribs.h:142-168` 的 `canonicalize_attr_name` 形状)。
+/// [over.match.viable]/1: 实参个数与某一族普通重载全不符 (且无省略号可吸收) 时,
+/// 本该整体排除那一族; 修前 `plain_overload_not_worse` 把这一格答成「判不出」,
+/// 调用点被交回 sema 只剩那枚 1 形参非模板 ⇒ c-convert 的错误首错。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_same_name_template_arity() {
+    let src = include_str!("../fixtures/cpp/cc1_same_name_template_arity.cpp");
+    cpp_gcc_cross_check("cpp-cc1-same-name-tpl-arity", src);
+}
