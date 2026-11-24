@@ -15174,6 +15174,23 @@ impl<'a> CppParser<'a> {
                             self.int_const_value(&n).map(|v| CppExpr::IntLit(v as i64))
                         }
                     },
+                    // [lex.bool]: `true`/`false` 在表达式层是 `Cast(Bool, IntLit(1/0))`
+                    // (D64 用 Cast 壳保住 bool 类型身份, 不折成 int)。它仍是上面 (1)
+                    // 说的**上下文无关字面量**: 原样追加到调用点只是多写一个
+                    // `true`/`false`, 不引用任何名字。漏这一臂时 gcc/vec.h 的
+                    // `vec_safe_reserve (… *&v, unsigned, bool exact = false)` 少给实参
+                    // 被判「省略的形参没有默认」(D111 的元数闸只认 `has_leaf`),
+                    // 候选全灭: `no matching function for call to 'vec_safe_reserve(…)'
+                    // (c/c-parser.cc、c-family/c-common.cc 的首错)。
+                    Some(e @ CppExpr::Cast(..)) => {
+                        let bool_lit = matches!(
+                            &e,
+                            CppExpr::Cast(t, inner)
+                                if matches!(*t, MangleType::Bool)
+                                    && matches!(**inner, CppExpr::IntLit(_))
+                        );
+                        if bool_lit { Some(e) } else { None }
+                    },
                     _ => None,
                 };
                 match (consumed, safe_default) {
