@@ -523,6 +523,40 @@ namespace std {
         return d_first;
     }
 
+    // [alg.set.union]: 有序区间的并集。等价元素先拷第一区间的, 第一区间耗尽后
+    // 拷第二区间 (与 libstdc++ 的 _GLIBCXX20_CONSTEXPR 版本同一次序)。
+    // 真源: GCC `gcc/genrecog.cc:3670` 的
+    // `std::set_union (trans1->labels.begin (), …, next->begin ())` —— 输出迭代器
+    // 是预先 `safe_grow` 过的 `int_set` 裸指针, 不依赖插入器。
+    template <typename It1, typename It2, typename Out>
+    inline Out set_union(It1 first1, It1 last1, It2 first2, It2 last2, Out d_first) {
+        while (first1 != last1 && first2 != last2) {
+            if (*first1 < *first2) {
+                *d_first = *first1;
+                ++first1;
+            } else if (*first2 < *first1) {
+                *d_first = *first2;
+                ++first2;
+            } else {
+                *d_first = *first1;
+                ++first1;
+                ++first2;
+            }
+            ++d_first;
+        }
+        while (first1 != last1) {
+            *d_first = *first1;
+            ++first1;
+            ++d_first;
+        }
+        while (first2 != last2) {
+            *d_first = *first2;
+            ++first2;
+            ++d_first;
+        }
+        return d_first;
+    }
+
     // ===== 相邻查找 =====
     template <typename It, typename T>
     inline It adjacent_find(It first, It last, const T& value) {

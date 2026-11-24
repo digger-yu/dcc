@@ -1120,9 +1120,9 @@ added more `gcc/build/*.o` objects (`sort`, `errors`, `genhooks`, `gengenrtl`,
   `genhooks.cc` until fixed.
 
 Current state: the 22 `gcc/build/*.o` objects from round three still build; of the
-14 failing generator TUs, **ten now build** (`rtl`, `genattrtab`, `genautomata`,
+14 failing generator TUs, **eleven now build** (`rtl`, `genattrtab`, `genautomata`,
 `genemit`, `genpreds`, `gensupport`, `read-rtl`, `gentarget-def`, `genoutput`,
-`print-rtl`).  The first five
+`print-rtl`, `genrecog`).  The first five
 came from round 13's fixes (recorded in the ledger); round 14 added:
 
 * `<string>::find (const char *)` / `find (const char *, size_t)` and
@@ -1162,11 +1162,45 @@ Round 15 added the two remaining deductions of that chain:
   address constant with the field offset taken from the ABI layout —
   `genoutput`'s `odata_end = &null_operand.next`.
 
-One generator TU still fails, at a deeper first error than before: `genrecog`
-(a **function-scope** typedef used as a template argument,
-`auto_vec <pending_param, 32>`; the identity of such an instance is not shared
-between the collector and `convert_type` yet).  `cc1` / `cc1plus` are still not
-dcc-built.
+Round 16 closed the last generator TU (`genrecog`), which had been failing on a
+function-scope typedef used as a template argument.  All eleven tracked
+generator TUs now produce objects:
+
+* **block-scope typedefs take part in template-argument identity** — the rewrite
+  walk keeps a lexical alias stack next to the variable scopes and folds a
+  declaration's type (and its written AST node) before it enters the
+  environment, so `typedef std::pair<parameter *, unsigned> pending_param;
+  auto_vec<pending_param, 32> v;` requests the same specialization the collector
+  already expanded instead of minting
+  `__dcc_template_auto_vec_pending_param_n32` (whose body then failed on
+  `alignas (T)` with `unknown class type: pending_param`);
+* **inherited member operators are found on instance classes** — the member
+  lookup chain maps a template-specialization base back to its instance class
+  name (`inst_owner`), so `auto_vec<T, N>::operator[]` (declared in
+  `vec<T, va_heap>`) yields the element type and `&worklist[0] + n` becomes
+  deducible;
+* **qualified nested class names resolve through `qual_path`** — the local
+  declaration channel now also qualifies a nested **class** (not only member
+  typedefs), for `state::range r (start, end);`;
+* **settlement passes drain the worklist** — instances materialised by the
+  ctor / member-template / deferred passes are queued but were never walked,
+  leaving raw template calls in their bodies; the worklist is now re-drained
+  until the settlement passes stop producing new instances;
+* **deferred-pass anchors use the filtered coordinate** — the second walk used
+  the raw `rewritten` index as `point.top`, which can exceed the merged
+  declaration count, so instances were appended after every source declaration
+  (and therefore after their use point → `undeclared identifier:
+  __dcc_tplfn_…`);
+* **[expr.cond]/3 conversions and prvalue address materialisation** — a
+  class-typed conditional converts its differently-typed arm through the
+  converting constructor, and `&` on a prvalue (a conditional, or a scalar such
+  as `-x` bound to `const T &`) materialises a temporary before taking its
+  address.
+
+`scripts/check_fixtures.sh`, the library suite and the integration suite stay
+green with two new versioned fixtures
+(`template_arg_function_scope_typedef`, `conditional_class_enum_ref_binding`).
+`cc1` / `cc1plus` are still not dcc-built.
 
 ## 8. Negative results (tried and not adopted)
 

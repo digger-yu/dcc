@@ -11992,3 +11992,33 @@ fn cpp_gen15_overload_tpl_args() {
     let src = include_str!("../fixtures/cpp/template_overload_template_args.cpp");
     cpp_gcc_cross_check("cpp-overload-tpl-args", src);
 }
+
+// ===== 第 16 轮: genrecog TU 收敛带出的三处类型身份 / 名字解析缺陷 =====
+
+/// 形状一: **函数作用域 typedef 作模板实参** (`auto_vec<local_param, 2>`) ——
+/// 别名与目标是同一个特化, 实例类名里不许留下只在体里可见的别名拼写;
+/// 形状二: 派生实例的 `operator[]` 继承自基类 (成员表按实例类名建键, 基类那一档
+/// 要沿实例化后的基类名查); 形状三: 限定名写的嵌套类 (`holder::range`) 的属主在
+/// `qual_path` 里, 而 AST 只剩末段。
+///
+/// 真源 `gcc/genrecog.cc`: `auto_vec <pending_param, 32>` / `&worklist[0] + n` /
+/// `state::range r (start, end)` —— 修前首错依次是
+/// `unknown class type: pending_param` / `'reverse' not found in qualified name` /
+/// `unknown class type: range`。
+#[test]
+#[cfg(unix)]
+fn cpp_gen16_function_scope_typedef_tpl_arg() {
+    let src = include_str!("../fixtures/cpp/template_arg_function_scope_typedef.cpp");
+    cpp_gcc_cross_check("cpp-gen16-fn-scope-typedef", src);
+}
+
+/// [expr.cond]/3 + [dcl.init.ref]/5: 条件式公共类型是类而另一臂是枚举值时, 那一臂
+/// 要按转换构造物化 (修前 `AddressOf(Conditional)` 在降级层报
+/// `address of non-addressable object`); 标量 prvalue 绑 `const T&` 形参时同样要先
+/// 物化临时量 (`&(-x)` 一族)。
+#[test]
+#[cfg(unix)]
+fn cpp_gen16_conditional_ref_binding() {
+    let src = include_str!("../fixtures/cpp/conditional_class_enum_ref_binding.cpp");
+    cpp_gcc_cross_check("cpp-gen16-cond-ref-bind", src);
+}
