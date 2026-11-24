@@ -1436,3 +1436,37 @@ pointer-to-array qualification *adding* element cv (`int (*)[3]` to
 not done, and a generic object-top-level cv representation remains deferred —
 non-array objects still carry their top-level cv in the symbol `is_const` /
 `is_volatile` flags, not in `CxxType`.
+
+Follow-up 6 (2026-11-24): two TUs stopped in the same family — a function
+template call with explicit template arguments where a further parameter is
+deduced. `c/c-typeck.cc` reported `no matching function for call to
+'as_a(scalar_float_mode)'` for `as_a <scalar_float_mode> (mode_to_inner (…))`
+(`tree.h`'s `SCALAR_FLOAT_TYPE_MODE`, `real.h`'s `FLOAT_MODE_FORMAT`): the
+argument is a `scalar_mode` wrapper class with `operator machine_mode ()`, while
+`as_a<T>`'s parameter is the non-dependent `machine_mode`. The D279 viability
+gate (`call_arg_compatible`) compares class-family names only and vetoed the
+candidate even though a user-defined conversion sequence is a valid implicit
+conversion sequence ([over.best.ics]/1); since the template arguments were all
+explicit and nothing needed deduction, that veto emptied the candidate set.
+`PlainClassInfo` now records the conversion targets of class-scope conversion
+functions, and the gate admits a class-valued argument whose class declares a
+conversion function to the parameter type (aliases folded, one identity
+source). Pointer/array/template-specialization shapes keep the old veto, so
+D279's `is_a <rtx_expr_list *> (rtx)` and D374's `dyn_cast<T>(opt_mode<…>)`
+stay correctly rejected. `c/gimple-parser.cc` reported the same "all candidates
+excluded" for `safe_dyn_cast <gswitch *> (*gsi_last_bb (bb))`: the deduced `U`
+comes from a class-typed `operator*` call, but `infer_expr_ty`'s Deref arm only
+knew `Pointer`, so argument-type inference failed and the call was never
+monomorphized. That arm now falls back to `member_operator_ret` with
+`Operator::Mul` at arity 0 ([over.deref]/1), the same operator lookup the index
+arm uses — `Mul` rather than `Deref` because declaration-side `operator *` is
+always parsed as `Mul` and sema names the member call the same way. A new
+cross-checked fixture covers all three shapes (`as_a` through the conversion
+function, `as_a` on `opt_mode<…>` as a negative control for candidate order, and
+`safe_dyn_cast` through `*iterator`); both compilers print `5 5 / 9 / 1`. Both
+TUs advance to their next independent errors: `c/c-typeck.cc` (rc 1, 481 s) now
+stops at `'eq_p_large' not found in qualified name …` in a `wi::eq_p` instance,
+and `c/gimple-parser.cc` (rc 1, 591 s) at `unsupported statement kind:
+OpaqueStmt(…IS_ADHOC_LOC…)` in its own location macros — both unrelated to this
+family. Gates: lib 3908 passed / 2 ignored, integration 1768 passed / 6 ignored,
+fixtures green (`scanned=151`, `fixtures=1259`).

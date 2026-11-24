@@ -12138,6 +12138,20 @@ fn cpp_cc1_sizeof_nested_static_const() {
     cpp_gcc_cross_check("cpp-cc1-sizeof-nested-static-const", src);
 }
 
+/// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
+/// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
+/// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
+/// [over.best.ics]/1 的用户定义转换序列让这枚候选可行; 修前 D279 的
+/// 「类族名不同 ⇒ 确定不可行」否决忽略了转换函数, 显式实参表被误剪。
+/// (2) `safe_dyn_cast <gswitch *> (*gsi_last_bb (bb))`: 实参是类类型的
+/// `operator*` 调用 ([over.deref]/1), 被推导的 `U` 只能从它的返回类型得到。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_explicit_tpl_arg_call() {
+    let src = include_str!("../fixtures/cpp/cc1_explicit_tpl_arg_call.cpp");
+    cpp_gcc_cross_check("cpp-cc1-explicit-tpl-arg-call", src);
+}
+
 /// 第 18 轮（续 5）: 数组元素 cv 进 `CxxType::Array` —— `const T (*p)[N]`。
 /// [dcl.array]/1 把元素 cv 定为数组类型身份的一部分; 修前 `convert_type` 的
 /// `Qualified` 臂把它丢掉, `const int (*)[3]` 与 `int (*)[3]` 是同一个值 ⇒
