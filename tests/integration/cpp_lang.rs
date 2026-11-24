@@ -12022,3 +12022,43 @@ fn cpp_gen16_conditional_ref_binding() {
     let src = include_str!("../fixtures/cpp/conditional_class_enum_ref_binding.cpp");
     cpp_gcc_cross_check("cpp-gen16-cond-ref-bind", src);
 }
+
+// ===== 第 17 轮: genmatch TU 收敛带出的四类缺陷 =====
+
+/// 形状一: 块作用域 `enum E { … };` (无声明符) 与匿名 union 内含匿名 struct 定义
+/// (`union { enum arg_kind m_kind; …; struct { int *p; unsigned len; } m_Z; }
+/// args[N];`, 真源 `gcc/genmatch.cc:148-197`) —— 两条语句原先都降级
+/// `OpaqueStmt` ⇒ `unsupported statement kind`。
+/// 形状二: 布局与取值逐值对齐 g++ (`sizeof` 与成员重叠).
+#[test]
+#[cfg(unix)]
+fn cpp_gen17_local_enum_and_anonymous_union() {
+    let src = include_str!("../fixtures/cpp/local_enum_anonymous_union.cpp");
+    cpp_gcc_cross_check("cpp-gen17-local-enum-union", src);
+}
+
+/// [temp.type]/1 + [class.member.lookup]/1: **继承来的**成员 typedef 作模板实参时
+/// 必须折成目标 (`nofree_string_hash` → `string_hash` → `pointer_hash<const char>`
+/// 的 `value_type`), 否则 `pair<T::value_type,int>` 与 `pair<const char*,int>` 是
+/// 两枚实体 (`invalid initialization of reference of type …`); 并且嵌套类
+/// `hash_entry` 的字段类型折到 pair 之后, 该 pair 必须完整
+/// (`type trait requires a complete type: … is incomplete`)。
+#[test]
+#[cfg(unix)]
+fn cpp_gen17_inherited_member_typedef_identity() {
+    let src = include_str!("../fixtures/cpp/inherited_member_typedef_identity.cpp");
+    cpp_gcc_cross_check("cpp-gen17-inherited-typedef", src);
+}
+
+/// [class.member.lookup]/1 + [over.match.viable]/1:
+///   ① 类限定调用 `Derived::f` 的 `f` 可以是**基类**里的成员函数模板 (类内声明 +
+///      类外定义), 修前按直接限定名查注册表恒空 ⇒ `'f' not found in qualified name`;
+///   ② 同名两枚 `is_a` 重载在实参是 `T&` (`vec<T*>::operator[]` 的返回) 时必须按
+///      类族否决标量形参那一枚, 否则实例体里的 `T::includes_p` 拿指针去限定名查找
+///      (`'T' not found in qualified name`)。
+#[test]
+#[cfg(unix)]
+fn cpp_gen17_inherited_static_member_template() {
+    let src = include_str!("../fixtures/cpp/inherited_static_member_template.cpp");
+    cpp_gcc_cross_check("cpp-gen17-inherited-member-tpl", src);
+}

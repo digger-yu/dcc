@@ -27857,17 +27857,21 @@ impl<'a> CppParser<'a> {
             })) if text == "union"
         );
         let mut def = if is_enum {
+            // 前瞻必须在 `parse_enum_decl` **之前**做: 它自己会把整个枚举体
+            // (连同收尾的 `;`) 吃干净, 之后手里只剩「下一条语句的开头」。
+            let has_declarator = self.scan_name_after_aggr_body().is_some();
             let d = self.parse_enum_decl()?;
-            // 与 `parse_aggr_decl_impl` 同口径: 定义后面直接 `;` 说明这条声明只引入类型名,
-            // 不引入对象, 那个 `;` 在这里吃掉, 调用方据此发 `CppDecl::Empty`。
-            if matches!(
-                &self.peek,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Semi,
-                    ..
-                }))
-            ) {
-                self.bump();
+            // 与 `parse_aggr_decl_impl` 同口径: 定义后面没有声明符说明这条声明只引入
+            // 类型名, 不引入对象, 调用方据此发 `CppDecl::Empty`。
+            //
+            // D(genmatch-local-enum): 判据不能看 `peek` —— `parse_enum_decl` 在自己
+            // 末尾就把定义收尾的 `;` 吃掉了 (D272 记过的同一件事), 于是原来那句
+            // 「peek 是 `;` 才置旗」永远不成立: 块作用域 `enum E { … };` (无声明符)
+            // 被调用方当成「还有声明符」继续解析, 撞上下一条语句报 Unexpected, 整条
+            // 降级 OpaqueStmt (实测 genmatch.cc 的 `diag_vfprintf`: 体内
+            // `enum arg_kind { … };` 后紧跟 `union { … } args[DIAG_ARGMAX];`)。
+            // 判据复用类作用域 enum 路径的**同一枚前瞻** `scan_name_after_aggr_body`。
+            if !has_declarator {
                 self.aggr_def_terminated_by_semi = true;
             }
             d
@@ -27893,8 +27897,17 @@ impl<'a> CppParser<'a> {
                 // 是同一条类登记路径, complete-class context 与 vtable 的登记时机
                 // 只取决于声明顺序, 不再受函数体约束。因此判据改成「成员只能是
                 // 数据成员 / 成员函数 / 构造 / 析构」(类内定义的那一形):
-                // 嵌套类型与 `friend` 仍拒绝 —— 它们会再引入一套名字与访问关系,
-                // 拉平作用域后无法保证按名唯一。
+                // `friend` 仍拒绝 —— 它会再引入一套访问关系。
+                //
+                // D(genmatch-local-union): **嵌套类型** (`struct/union/enum` 定义)
+                // 也必须收。GCC `gcc/genmatch.cc:148-197` 的 `diag_vfprintf` 体里
+                //   union { enum arg_kind m_kind; …; struct { int *p; unsigned len; }
+                //           m_Z; } args[DIAG_ARGMAX];
+                // 是一枚**块作用域匿名 union**, 成员里带匿名 struct 定义; 旧守卫把
+                // 整条语句降级 OpaqueStmt (`unsupported statement kind`) ⇒ genmatch
+                // 编不过。嵌套类型不引入新的顶层名字: 它登记在包围类的作用域下
+                // (`__anon_aggr_N::<name>`), 而包围类名本身仍受下面那条「名字已被
+                // 占用」的判据约束 —— 「拉平后按名唯一」这条理由对它们不成立。
                 if cd.members.iter().any(|m| {
                     !matches!(
                         m,
@@ -27905,6 +27918,11 @@ impl<'a> CppParser<'a> {
                             | CppDecl::Using { .. }
                             | CppDecl::Typedef { .. }
                             | CppDecl::StaticAssert { .. }
+                            | CppDecl::Class(_)
+                            | CppDecl::Enum { .. }
+                            // 匿名聚合成员 (`struct { … } z;`) 的合成类名来自全局
+                            // 唯一计数器, 同样不产生「拉平后重名」。
+                            | CppDecl::AnonAggr { .. }
                             | CppDecl::Empty
                     )
                 }) {
@@ -34867,12 +34885,15 @@ export template <class T> struct B {};\n";
     }
 
     #[test]
-    fn stmt_local_inline_aggr_hoists_member_fn_but_rejects_nested_type() {
+    fn stmt_local_inline_aggr_hoists_member_fn_and_nested_type() {
         // D1178 的上游口径: 局部类的成员只要是数据成员 / 成员函数 / 构造 / 析构 /
-        // using / typedef / static_assert 就可提升 (GCC `diagnostic-format-sarif.cc`
-        // 的 `escape_nonascii_renderer` 正是这一形)。两半各钉一面:
-        // 带成员函数的匿名聚合**要**提升并拿到唯一名; 带嵌套类型的仍干净拒绝
-        // (拉平作用域后无法保证按名唯一)。
+        // using / typedef / static_assert / 嵌套类型就可提升 (GCC
+        // `diagnostic-format-sarif.cc` 的 `escape_nonascii_renderer` 正是这一形)。
+        // 三面各钉一格: 带成员函数的匿名聚合**要**提升并拿到唯一名; 带**嵌套类型**
+        // 的内联定义同样提升 (D(genmatch-local-union): `genmatch.cc` 的
+        // `union { enum arg_kind m_kind; …; struct { int *p; unsigned len; } m_Z; }
+        // args[DIAG_ARGMAX];`); 真正的「拉平后重名」仍由外层类名冲突拒绝 (上一条
+        // 用例的 `struct W` 两定义)。
         let src = b"int f() {\n\
             struct { int x; int get() { return x; } } s;\n\
             return 0;\n\
@@ -34894,11 +34915,17 @@ export template <class T> struct B {};\n";
         let mut p = CppParser::new(nested, "t.cpp");
         let decls = p.parse_top_level().unwrap();
         assert!(
-            !hoisted_anon_type_names(&decls)
+            hoisted_anon_type_names(&decls)
                 .iter()
                 .any(|n| n.starts_with("__anon_aggr_")),
-            "带嵌套类型的内联定义必须仍被干净拒绝: {:?}",
+            "带嵌套类型的内联定义同样要能提升 (嵌套名登记在包围类作用域下, 不产生\
+             顶层重名): {:?}",
             hoisted_anon_type_names(&decls)
+        );
+        let stmts = fn_body_stmts(nested, "g");
+        assert!(
+            !stmts.iter().any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
+            "带嵌套类型的内联定义不许再降级成 OpaqueStmt: {stmts:?}"
         );
     }
 

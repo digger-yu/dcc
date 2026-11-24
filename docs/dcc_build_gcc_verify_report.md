@@ -1202,6 +1202,47 @@ green with two new versioned fixtures
 (`template_arg_function_scope_typedef`, `conditional_class_enum_ref_binding`).
 `cc1` / `cc1plus` are still not dcc-built.
 
+Round 17 closed `genmatch`, the last red TU of the remaining-generator batch
+(the other 22 build; `genversion` needs the Makefile-provided `BASEVER` /
+`DATESTAMP` / `DEVPHASE` / `REVISION` / `PKGVERSION` / `BUGURL` defines and
+builds with them). `genmatch.cc` surfaced five independent defects:
+
+* **typedef chains through inherited members take part in type identity** —
+  `TplMember` heads that name a *plain* class now fold through the base chain
+  (`nofree_string_hash` → `string_hash` → `pointer_hash<const char>`'s
+  `value_type`), both in the argument-identity folder and, for inherited member
+  typedefs, in the `Class` arm.  Without it `std::pair<T::value_type, int>` and
+  `std::pair<const char *, int>` were two entities (`invalid initialization of
+  reference of type …`).
+* **member-type completeness lands on the chain's terminal type** — a field
+  written through a member typedef (`Key m_key`, `Key = Traits::key_type`) is a
+  `TplMember` node; the request now carries the chain tail and the resolver
+  answers `{instance}::member` once the head instance exists, so the
+  `std::pair<…>` it names is instantiated *and* ordered before its consumer.
+  This is what `__has_trivial_destructor (hash_entry)` needs (it recurses into
+  fields: `type trait requires a complete type: … is incomplete`).
+* **block-scope `enum` definitions and nested types inside local aggregates** —
+  a bare `enum E { … };` statement set its "no declarator" flag from a token
+  that `parse_enum_decl` had already consumed, and the local-aggregate hoist
+  guard rejected nested type definitions; both statements of
+  `diag_vfprintf`'s `union { enum arg_kind m_kind; …; struct { … } m_Z; }
+  args[DIAG_ARGMAX];` degraded to `OpaqueStmt`.
+* **overload viability sees through references to pointers** — `vec<T*>`'s
+  `operator[]` returns `T*&`, which the class-family comparison read as "not
+  comparable" and therefore *accepted* the scalar `is_a (machine_mode)`
+  candidate for `is_a <expr *> (e->ops[0])`; the instantiated body then left
+  `T::includes_p` unresolved (`'T' not found in qualified name`).  The
+  comparison now peels references (still at most one pointer).
+* **unqualified member lookup and qualified member-template calls follow base
+  classes** — inherited data members (`parent` in `dt_operand::get_name`) now
+  contribute an argument type, and `sinfo_hashmap_traits::is_empty` (declared
+  and defined out-of-line in its base `simple_hashmap_traits<…>`) resolves to
+  the base instance's member template and is instantiated there.
+
+`genmatch.o` is 2,230,640 bytes with 80 strong `T` symbols.  Three new fixtures
+(`local_enum_anonymous_union`, `inherited_member_typedef_identity`,
+`inherited_static_member_template`) run under `cpp_gcc_cross_check`.
+
 ## 8. Negative results (tried and not adopted)
 
 Recorded so the same global changes are not reintroduced blindly:

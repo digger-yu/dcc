@@ -7657,6 +7657,29 @@ impl TemplateRegistry {
                 if let Some(target) = self.resolve_type_chain(name, &norm, &folded_tail) {
                     return self.fold_arg(&target, depth + 1);
                 }
+                // D(genmatch-trait) +D235/D442c: 头段是**普通类** (不是模板实例) 时,
+                // 上面那条实例链必然落空 (`instance_class_of` 只认模板实例), 但
+                // `Owner::member` 的别名目标就在 `member_typedefs` / 基类链里 ——
+                // 与 `nested_type_name_through_registry` 的 D442c 那一格**同一座**
+                // 查表 ([`Self::find_plain_class_alias`])。
+                //
+                // 缺这一格的后果是**同一个特化两枚实体** ([temp.type]/1): 字段/形参
+                // 类型写成 `T::value_type` 时键停在 `…_nofree_string_hash_value_type`,
+                // 而实参表达式那一侧已折成 `const char *` 得到 `…_p_c_char` ——
+                // sema 报 `invalid initialization of reference of type 'const
+                // __dcc_template_std_pair_nofree_string_hash_value_type_int &' from
+                // expression of type '__dcc_template_std_pair_p_c_char_int'` (genmatch)。
+                //
+                // 只处理**单段、不带实参**的尾巴 (`T::value_type` 这一形); 多段链
+                // 的头段换成别名后还要继续解析, 那属于链走查, 不在身份折叠里复制。
+                if all_links_plain && folded_tail.len() == 1 {
+                    let member = folded_tail[0].name.clone();
+                    if let Some(target) =
+                        self.find_plain_class_alias(name, &member, &mut Vec::new(), 0)
+                    {
+                        return self.fold_arg(&target, depth + 1);
+                    }
+                }
                 MangleType::TplMember {
                     name: name.clone(),
                     args: inner,
@@ -7755,6 +7778,29 @@ impl TemplateRegistry {
                 if n.contains("::") {
                     if let Some(target) = self.member_typedefs.get(n).cloned() {
                         return self.fold_arg(&target, depth + 1);
+                    }
+                    // D(genmatch-trait) +D442c: 成员别名可能是**继承来的** ——
+                    // `nofree_string_hash : typed_noop_remove<const char *>` 的
+                    // `value_type` 不在 `member_typedefs` (那张表按「声明它的那个类」
+                    // 记账), 只有沿基类链问才能拿到目标。不折的后果是同一个特化
+                    // 两枚实体 ([temp.type]/1): 键停在 `pair<nofree_string_hash_
+                    // value_type,int>`, 而实参表达式那一侧已折成 `const char *`
+                    // 得到 `pair<p_c_char,int>`, sema 报 `invalid initialization of
+                    // reference of type … from expression of type …` (genmatch)。
+                    // 与 `nested_type_name_through_registry` 的普通类那一格
+                    // **同一座**查表 ([`Self::find_plain_class_alias`])。
+                    if let Some((head, member)) = n.rsplit_once("::") {
+                        if !head.is_empty()
+                            && !member.is_empty()
+                            && !member.contains('<')
+                            && !head.contains('<')
+                        {
+                            if let Some(target) =
+                                self.find_plain_class_alias(head, member, &mut Vec::new(), 0)
+                            {
+                                return self.fold_arg(&target, depth + 1);
+                            }
+                        }
                     }
                 }
                 // D291 [dcl.typedef]/1: 命名空间作用域的 typedef / using 名与它命名的
@@ -8849,9 +8895,18 @@ pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
             // 体内是 `T::includes_p (…)`, T 无人代入 ⇒ `'T' not found in qualified name`
             // (print-rtl)。比名仍只比**类族名**, 不引入第二套类型等价。
             MangleType::Qualified { to, .. } => record(to),
-            MangleType::Pointer { to, .. }
-            | MangleType::Reference { to, .. }
-            | MangleType::RvalueReference { to, .. } => match &**to {
+            // D(is-a-ref): **引用不改变「是哪一族类」** —— `operand *&` 与 `operand *`
+            // 在这一问上同族 (被指对象都没变)。旧实现把引用与指针合在同一层只剥
+            // 一次, 于是 `Reference{Pointer{operand}}` (vec 的 `T& operator[]` 对
+            // `T = operand *` 的返回值) 剥完仍是 `Pointer`, 落进 `_ => None` ⇒
+            // `(Some(..), None)` 整条放行, `is_a <capture *> (e->ops[0])` 选中
+            // machmode 的 `is_a (machine_mode)`, 实例体里 `T::includes_p` 的 T 是
+            // `capture *` ⇒ `'T' not found in qualified name` (genmatch)。
+            // 引用层可以逐跳剥尽, 指针仍只认**一层** (`record` 的定义见上)。
+            MangleType::Reference { to, .. } | MangleType::RvalueReference { to, .. } => {
+                record(to)
+            },
+            MangleType::Pointer { to, .. } => match &**to {
                 MangleType::Class(n) => Some(n.as_str()),
                 // D374 已把 `Template` 记成类族 (它和裸类名没有同一性), 这里同样要认
                 // —— `const opt_mode<U> &` 的所指是**裸** `Template(opt_mode)`
