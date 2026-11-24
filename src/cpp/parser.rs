@@ -2880,11 +2880,24 @@ impl<'a> CppParser<'a> {
             .iter()
             .filter_map(|(n, v)| v.map(|v| (n.clone(), v)))
             .collect();
-        let objects: std::collections::HashMap<String, Vec<i128>> = self
+        let mut objects: std::collections::HashMap<String, Vec<i128>> = self
             .const_arrays
             .iter()
             .filter_map(|(n, v)| v.as_ref().map(|v| (n.clone(), v.clone())))
             .collect();
+        // [class.static.data]/3 + [basic.lookup.unqual]/8: 类作用域里的裸名先在本类
+        // 找。数组内容表按 `Class::name` 登记, 这里按当前类把前缀剥成裸名别名 ——
+        // 只是同一张表的改名, 下标/解引用语义仍由唯一求值器给出。裸名已存在时
+        // 让位 (与 `fold_int_const_expr` 的 Ident 臂「先全局后本类」同序), 不改变
+        // 既有解析结果。
+        if let Some(class) = &self.class_const_scope {
+            let prefix = format!("{class}::");
+            for (n, v) in &self.const_arrays {
+                if let (Some(rest), Some(elems)) = (n.strip_prefix(&prefix), v.as_ref()) {
+                    objects.entry(rest.to_string()).or_insert_with(|| elems.clone());
+                }
+            }
+        }
         eval_cpp_const_with_objects(e, &ints, &objects)
     }
 
@@ -10670,6 +10683,27 @@ impl<'a> CppParser<'a> {
                 }
             }
         }
+        // [class.static.data]/5: 类内带初值的 `static constexpr` **数组**同样是
+        // 编译期对象, 它和全局 const 数组一字不差, 只是作用域挂在类上 ——
+        // `attr_access::mode_chars[access_none]` (GCC `gcc/attribs.h:373`) 的 case
+        // 标签就靠它的内容折出整数。键仍带类名 (与上面的整型常量同一口径), 内容
+        // 只从唯一真源 `const_init_elems` 取, 折不出就整条不登记 (不猜内容)。
+        for d in &r {
+            if let CppDecl::MemberVar {
+                is_static: true,
+                name,
+                ty: MangleType::Array(elem, _),
+                init: Some(e),
+                ..
+            } = d
+            {
+                if !class.is_empty() {
+                    if let Some(elems) = self.const_init_elems(elem, e) {
+                        self.record_const_array(&format!("{class}::{name}"), elems);
+                    }
+                }
+            }
+        }
         // 注入类名到 MemberFn / Ctor / Dtor / OperatorFn
         Ok(r.into_iter()
             .map(|d| inject_class_name(d, class, &saved))
@@ -16659,6 +16693,15 @@ impl<'a> CppParser<'a> {
             false
         };
         let spec = self.skip_specifiers();
+        // [basic.lookup.unqual]/8: 类外定义的成员函数体里, 裸名先查**本类**作用域
+        // (`attr_access::from_mode_char` 的 `mode_chars[access_none]`,
+        // GCC `gcc/attribs.h:387`)。本函数体不是类体内的 inline 定义, 因此
+        // `parse_member_decl_with_class` 那条登记作用域的通道够不着; 这里按同一个
+        // 字段、同一个存回方式补上, 折叠仍只有 `fold_int_const_expr` 一份实现。
+        let prev_scope = self.class_const_scope.take();
+        if !class.is_empty() {
+            self.class_const_scope = Some(class.clone());
+        }
         let body = if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -16667,14 +16710,16 @@ impl<'a> CppParser<'a> {
             }))
         ) {
             self.bump();
-            CppBody {
+            Ok(CppBody {
                 stmts: vec![],
                 is_decl: true,
-            }
+            })
         } else {
             self.note_body_param_names(&params);
-            self.parse_body()?
+            self.parse_body()
         };
+        self.class_const_scope = prev_scope;
+        let body = body?;
         Ok(vec![CppDecl::MemberFn {
             class,
             ret,

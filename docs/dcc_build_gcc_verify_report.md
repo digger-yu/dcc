@@ -1365,3 +1365,19 @@ indexed by an enumerator, which sema's case folding cannot evaluate yet.
 Gates: lib 3907 passed / 2 ignored, integration 1762 passed, fixtures green
 (`scanned=151`, `fixtures=1253`); new cross-checked fixture
 `cc1_enum_typedef_cast`.
+
+Follow-up 3 (2026-11-24): `case mode_chars[access_none]:` (`gcc/attribs.h:387`)
+is a `static constexpr char[5]` member indexed by a nested enumerator. Two gaps
+stacked: the parser's constant-array content table was only filled for global
+objects (`finish_global_var`), never for class-scope `MemberVar` arrays, and
+out-of-class member definitions (`attr_access::from_mode_char`) parsed their
+bodies without the class scope that in-class members get. Both now use the
+existing `const_arrays` table and `class_const_scope`: static member arrays with
+an in-class initializer register under `Class::name` through the same
+`const_init_elems` entry as globals ([class.static.data]/5), the object model
+exposes those entries as bare names while a class scope is active, and
+`out_of_class_member_from_parts` sets that scope while parsing a member body
+([basic.lookup.unqual]/8). No second evaluator was added. `c/c-convert.cc` is
+now fully green (85 592 B object, rc 0). Gates: lib 3907 passed / 2 ignored,
+integration 1763 passed / 6 ignored, fixtures green (`scanned=151`,
+`fixtures=1254`); new cross-checked fixture `cc1_constexpr_array_case`.

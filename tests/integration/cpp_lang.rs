@@ -12111,3 +12111,17 @@ fn cpp_cc1_enum_typedef_cast() {
     let src = include_str!("../fixtures/cpp/cc1_enum_typedef_cast.cpp");
     cpp_gcc_cross_check("cpp-cc1-enum-typedef-cast", src);
 }
+
+/// CC1 站: case 标签是**类作用域 static constexpr 数组**的元素, 下标是嵌套枚举量
+/// (`case mode_chars[access_none]:`, GCC `gcc/attribs.h:373-392` 的真实形状)。
+/// [class.static.data]/5 让它与全局 const 数组同一种编译期对象,
+/// [basic.lookup.unqual]/8 让类外定义的成员函数体里裸名先查本类作用域 —— 修前
+/// 数组内容表只登记全局对象, `Class::name` 既没登记、类外函数体也没有类作用域,
+/// 两条叠加 ⇒ `case label must be an integer constant expression`。夹具同时覆盖
+/// 类体内 inline 定义与类外定义两条通道。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_constexpr_array_case() {
+    let src = include_str!("../fixtures/cpp/cc1_constexpr_array_case.cpp");
+    cpp_gcc_cross_check("cpp-cc1-constexpr-array-case", src);
+}

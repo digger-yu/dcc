@@ -2006,3 +2006,60 @@ g++ 退出 0；dcc 修前**编译成功但退出 1** —— `A` 退回“下一�
 **遗留**：`register_enum` 折不出时仍把 `next_val` 写进 `enum_constant_values`
 （本轮修法让该枚举不再走到这一支，但“失败也登记值”仍是静默错值通道，
 未在本题范围改动）；`mode_chars[access_none]` 的 case 折叠缺口待下一站。
+
+### 第 18 轮（续 3）：case 标签里的类静态 constexpr 数组元素
+
+**症状**：`c/c-convert.cc` 的硬错
+`case label must be an integer constant expression`，出处是
+`gcc/attribs.h:387` 的 `case mode_chars[access_none]:`。最小复现（`-std=gnu++14`）：
+
+```cpp
+struct A {
+  enum mode { n0, n1 };
+  static constexpr char chars[2] = { 'x', 'y' };
+  static int f (char c) { switch (c) { case chars[n0]: return 0;
+                                       case chars[n1]: return 1; } return 2; }
+};
+int main () { return A::f ('y') == 1 && A::f ('x') == 0 ? 0 : 1; }
+```
+
+g++ 退出 0；dcc 修前编译报上述硬错。真实源码里的 `from_mode_char` 更严一层：
+它是**类外定义**（`inline access_mode attr_access::from_mode_char (char c)`），
+裸名 `mode_chars` 走的是成员函数体里的类作用域查找。
+
+**根因**（两层，缺一不可）：
+
+1. **数组内容表只登记全局对象**。parser 的 `const_arrays` 由
+   `finish_global_var` 在顶层/局部 `const` 数组处登记；类作用域里
+   `static constexpr char mode_chars[5] = {…}` 是 `CppDecl::MemberVar`，从来没
+   进过这张表（`parse_member_decl_with_class` 只登记**标量**静态常量的值），
+   于是 `chars[n0]` 的下标求值找不到名为 `chars` 的对象。
+2. **类外成员函数体没有类作用域**。`parse_member_decl_with_class` 在解析**类体
+   内**的成员声明期间会设 `class_const_scope`，而 `out_of_class_member_from_parts`
+   解析类外定义时没有设 —— 即便数组按 `Class::name` 登记，裸名也配不上。
+
+**修法**（全部复用既有折叠真源，不新增求值器）：
+
+* `parse_member_decl_with_class` 在既有“标量静态常量”登记之后，对
+  `is_static` + `MangleType::Array` + 带初值的 `MemberVar` 调
+  `const_init_elems`（与全局 const 数组同一入口、同一元素类型判据），键带类名
+  （`Class::name`），内容不一致仍走 `record_const_array` 的“冲突即作废”。
+  [class.static.data]/5：C++14 里带类内初值的静态数据成员只能是 `const`
+  整型/`constexpr`，所以这条登记与全局 const 数组是同一语义。
+* `eval_with_const_objects` 在 `class_const_scope` 有效时，把本类登记的表项按
+  前缀剥成裸名别名（裸名已存在时让位，与 `Ident` 臂的“先全局后本类”同序）。
+  下标/指针算术仍只有 `eval_cpp_const_with_objects` 一份实现。
+* `out_of_class_member_from_parts` 解析普通成员函数体期间按
+  `parse_member_decl_with_class` 的同一手法设/还原 `class_const_scope`
+  （[basic.lookup.unqual]/8：成员函数体的非限定查找包含类作用域）。
+
+**验证**：三形最小复现（类内 inline 定义、类外定义、类外定义 + 类内 inline
+两条通道并存）与 g++ 逐值一致；`c/c-convert.cc` 本轮**整只 TU 转绿**
+（`c_c-convert.o` 85,592 字节，rc=0，日志无 error）。门禁：lib 3907 passed
+（2 ignored）/ integration 1763 passed（6 ignored）/ fixtures 全绿
+（scanned=151、fixtures=1254）；新增夹具 `cc1_constexpr_array_case`
+（`cpp_gcc_cross_check`，覆盖 `attribs.h` 的类外定义形与类内 inline 形）。
+
+**遗留**：限定名下标形 `A::chars[A::n0]` 仍折不出（`eval_cpp_const_with_objects`
+没有 `QualifiedAccess` 的对象解析），GCC 源码不使用该拼写，未在本题范围改动；
+`register_enum` 折不出仍登记 `next_val` 的通道同上站。
