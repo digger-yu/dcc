@@ -1796,3 +1796,65 @@ libcpp 以 `-O0` 构建（见下条 gnu_inline）。
 `scripts/check_fixtures.sh` 全绿；新增 2 枚版本化夹具
 （`template_arg_function_scope_typedef` / `conditional_class_enum_ref_binding`）
 走 `cpp_gcc_cross_check` 双编译器对照。
+
+### 第 17 轮：genmatch 转绿（余下 generator TU 全部可产出 `.o`）
+
+`gcc/genmatch.cc` 是本批最后一只红 TU。它在同一条链上留下五处独立缺陷：
+
+* **继承来的成员 typedef 参与类型身份**（template `fold_arg` 的 `TplMember` /
+  `Class` 两臂）。`nofree_string_hash` 自己没有 `value_type`，它来自
+  `string_hash : pointer_hash<const char>`；`TplMember` 头段是**普通类**时
+  `resolve_type_chain` 必然落空，旧实现于是把
+  `std::pair<T::value_type,int>` 与 `std::pair<const char*,int>` 当成两枚实体
+  （`invalid initialization of reference of type … from expression of type …`）。
+  两臂都补 `find_plain_class_alias` 这一格（与 `nested_type_name_through_registry`
+  的 D442c 同一座查表）。
+* **成员类型的完整性落到链尾终态**（采集端 `TplMember` 臂 + `RefItem::member_tail`
+  + 工作项结算处的 `resolve_type_chain`）。字段写成成员别名时类型树是
+  `TplMember{simple_hashmap_traits<…>, tail=[key_type]}`：只请求头段实例时，
+  链尾真正指向的 `std::pair<…>` 既不入表也没有落位边，而
+  `__has_trivial_destructor (hash_entry)` 会递归检查字段 ⇒
+  `type trait requires a complete type: … is incomplete`。链尾随请求一起走，
+  头段实例建好后由注册表解析，终态类型按 `Need::Complete` 再采集一遍。
+* **块作用域的具名枚举 / 局部聚合里的嵌套类型**（parser）。
+  `parse_enum_decl` 自己吃掉定义收尾的 `;`，于是 `parse_local_inline_aggr_def`
+  里那句「peek 是 `;` 才置 `aggr_def_terminated_by_semi`」永远不成立 ——
+  `enum E { … };`（无声明符）被当成还有声明符，撞下一条语句报 Unexpected；
+  改用类作用域 enum 路径的同一枚前瞻 `scan_name_after_aggr_body`。局部聚合的
+  提升守卫此前拒绝嵌套类型，而嵌套名登记在包围类作用域下（不产生顶层重名），
+  现在收 `CppDecl::Class` / `Enum` / `AnonAggr`（`genmatch.cc` 的
+  `union { enum arg_kind m_kind; …; struct { int *p; unsigned len; } m_Z; }
+  args[DIAG_ARGMAX];`）。
+* **形参可行性要透过「引用的指针」看类族**（template `call_arg_compatible`
+  的 `record`）。`vec<T*>::operator[]` 返回 `T*&`，旧实现把
+  `Reference{Pointer{T}}` 判成「不可比」⇒ 整条放行，`is_a <expr *> (e->ops[0])`
+  选中 machmode 的 `is_a (machine_mode)`，实例体里的 `T::includes_p` 拿指针去
+  限定名查找（`'T' not found in qualified name`）。引用层现在逐跳剥尽，指针
+  仍只认一层。
+* **未限定成员查找与类限定成员模板调用沿基类链**（`TplEnv::lookup` 的
+  `field_of` 兜底；`fn_call_site` 支 (b) 的 `member_template_qname` 兜底）。
+  `dt_operand::get_name` 体里的 `parent` 是基类 `dt_node` 的字段，推不出类型
+  就等于把 `as_a` 的候选筛选整体放行；`sinfo_hashmap_traits::is_empty` 声明并
+  类外定义在基类 `simple_hashmap_traits<…>` 里，按直接限定名查注册表恒空 ⇒
+  `'is_empty' not found in qualified name`。
+
+另修一处由第 16 轮引入的**过宽分支**：工作项结算里「摊平实例名补落位边」只按
+前缀判形，会把实例类的**成员类模板**（`{实例}::Box`，仍可实例化）一并吞掉，
+D616 的 `tr<int>::Box<4>::got` 因此丢请求（`undeclared tpl static access: got`）。
+现在「注册表里确有同名模板」时不走该分支。
+
+**本轮转绿**：`genmatch`（余下 generator 批次 24 只中 22 只此前已 PASS；
+`genversion` 需要 Makefile 提供的 `BASEVER`/`DATESTAMP`/`DEVPHASE`/`REVISION`/
+`PKGVERSION`/`BUGURL` 宏，带上后同样产出 `.o`）。`/tmp/genmatch.o` 2,230,640
+字节、80 个强 `T` 符号（含 `main`）。
+
+**门禁**：`cargo test --release --lib` 3907 passed / `--test integration` 1755 passed /
+`scripts/check_fixtures.sh` 全绿；新增 3 枚夹具
+（`local_enum_anonymous_union` / `inherited_member_typedef_identity` /
+`inherited_static_member_template`）走 `cpp_gcc_cross_check` 双编译器逐值对照。
+
+**遗留观察（未修，登记）**：类模板体内以 `sizeof (嵌套类)` 初始化
+`static const int` 时，dcc 会折出一个**非确定值**
+（`template <class K,…> struct m { typedef … K; struct e { K k; int v; };
+static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同）。
+这是静默错值，不属本轮任何一处根因，单列待修。

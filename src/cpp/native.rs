@@ -1223,23 +1223,7 @@ fn instantiate_templates_from_decls(
         }
         // 1) 类模板引用 (内层先于外层, 见 collect_template_refs_from_type 后序);
         // 已入过表的 key 整棵子树跳过, 避免深嵌套类型被反复全量展开
-        let mut sink = RefSink {
-            point: item.point.clone(),
-            aliases: r.aliases.clone(),
-            member_aliases: r.member_aliases.clone(),
-            alias_depth: 0,
-            vars: vec![HashMap::new()],
-            local_ty_scopes: vec![Vec::new()],
-            local_aliases: vec![HashMap::new()],
-            items: Vec::new(),
-            // D317: 正常收集这一路只**读**作用域表, 不折 decltype、也不往里记全局名
-            // (否则 `lookup_var` 的既有判据会被全局层改动, 引出新的完整性使用点)。
-            resolve_decltype_only: false,
-            ambiguous_globals: HashSet::new(),
-            formal_names: Vec::new(),
-            fn_rets: r.fn_rets.clone(),
-            fn_sigs: None,
-        };
+        let mut sink = r.ref_sink(item.point.clone());
         collect_template_refs_from_decl(&item.decl, &r.seen_class, &mut sink);
         let mut refs = std::mem::take(&mut sink.items);
         // D269: 类外成员定义的限定前缀 `Tpl<实参>::m` 也是一个完整性使用点
@@ -1292,7 +1276,14 @@ fn instantiate_templates_from_decls(
                 body_info
             );
         }
-        for item in refs {
+        // D(genmatch-trait): 链尾解析会**追加**新请求 (终态类型里的实例), 所以这里
+        // 按工作表逐条消费而不是 `for` 一次性取走; `tail_seen` 挡住自指别名链
+        // (`typedef X::type type;` 折回自己) 的无限追加。
+        let mut tail_seen: HashSet<String> = HashSet::new();
+        let mut ri = 0usize;
+        while ri < refs.len() {
+            let item = refs[ri].clone();
+            ri += 1;
             // D195: 延迟位置补发的「嵌套 template-id 实参」请求只在**安全**时兑现。
             // 带基类子句的模板 (`wide_int_ref_storage : wi::storage_ref`) 在这一格
             // 实例化会落位到基类定义之前, 撞 `base class 'storage_ref' is incomplete`;
@@ -1306,7 +1297,7 @@ fn instantiate_templates_from_decls(
             {
                 continue;
             }
-            r.point = item.point;
+            r.point = item.point.clone();
             // D(opts-diagnostic): 请求发出前把裸成员 typedef 实参按书写点属主折成
             // 终态。折不动就原样交回, 既有路径逐字不变。
             let args = r
@@ -1314,9 +1305,75 @@ fn instantiate_templates_from_decls(
                 .fold_member_typedef_args(member_alias_owner.as_deref(), &item.args)
                 .unwrap_or_else(|| item.args.clone());
             if item.links.is_empty() {
+                // D(genmatch-trait): **摊平实例名** (`__dcc_template_*`) 做类型使用点时
+                // 要补一条落位边。收集器 (`collect_template_refs_from_type` 的 `Class`
+                // 臂) 早就按 `is_instance_class_name` 推了这条引用, 但这里原先把它当
+                // 模板名送进 `instantiate_class_ref` —— 实例名不是模板名, 注册表查不到,
+                // 于是**一条边也没落下**。真实源码: `gcc/ggc.h:182` 的
+                // `need_finalization_p<T>` 对 `T = hash_entry` 求值
+                // `__has_trivial_destructor (T)`, 而 `hash_entry` 的值类型
+                // `std::pair<…>` 的实例落位晚于该函数实例 ⇒ sema 报
+                // `type trait requires a complete type: … is incomplete` (genmatch)。
+                //
+                // 只对**已存在**的实例槽补边 (查不到 = 还没产出, 维持旧行为; 本函数不
+                // 负责凭空为摊平名铸实例 —— 摊平名只可能由 `instantiate_class` 铸出)。
+                //
+                // 但**注册表里确有同名模板**时不走这条: `is_instance_class_name` 只按
+                // 前缀判形 (`__dcc_template_…`), 而实例类的**成员类模板**也登记成
+                // `{实例}::Box` 这一形 —— 它是可实例化的模板, 必须照旧交给
+                // `instantiate_class_ref` (D616 的 `tr<int>::Box<4>::got` 正是这一格;
+                // 误吞即丢请求, sema 报 `undeclared tpl static access: got`)。
+                if crate::cpp::template::is_instance_class_name(&item.name)
+                    && r.reg.find(&item.name).is_none()
+                {
+                    let idx = r.out.iter().position(|(_, _, d)| {
+                        matches!(d, CppDecl::Class(cc) if cc.name == item.name)
+                    });
+                    if let (Some(idx), Some(cur)) = (idx, r.current_out) {
+                        if idx != cur && !r.pending.contains(&idx) {
+                            r.pending.push(idx);
+                        }
+                    }
+                    continue;
+                }
                 r.instantiate_class_ref(&item.name, &args);
             } else {
                 r.instantiate_static_access_chain(&item.name, &args, &item.links);
+            }
+            // D(genmatch-trait) [temp.inst]/2 + [class.mem]/13: 限定**成员类型**的
+            // 完整性要落到链尾解析出的终态类型上。
+            //
+            // 头段实例刚刚建好 (或早已在表里), 此刻注册表才答得出
+            // `{实例}::key_type` 指的是谁 —— 收集期那条 `TplMember` 只能携带链尾,
+            // 把解析放在这里是因为它是**唯一**同时具备「头段实例已存在」与「注册表
+            // 可见」的时点。终态类型按 `Need::Complete` 再收集一遍, 于是
+            // `hash_map::hash_entry` 的字段 `Key m_key` 真正请求到 `std::pair<…>`,
+            // 依赖边 (本项 → pair) 也就落在 `deps` 上, 发射序把 pair 排到包围类之前。
+            if !item.member_tail.is_empty() {
+                let tkey = format!(
+                    "{}::{}",
+                    TemplateRegistry::key_for(&item.name, &item.args),
+                    item.member_tail
+                        .iter()
+                        .map(|l| l.name.clone())
+                        .collect::<Vec<_>>()
+                        .join("::")
+                );
+                if tail_seen.insert(tkey) {
+                    if let Some(term) =
+                        r.reg
+                            .resolve_type_chain(&item.name, &item.args, &item.member_tail)
+                    {
+                        let mut extra = r.ref_sink(item.point.clone());
+                        collect_template_refs_from_type(
+                            &term,
+                            &r.seen_class,
+                            &mut extra,
+                            Need::Complete,
+                        );
+                        refs.extend(std::mem::take(&mut extra.items));
+                    }
+                }
             }
         }
         // D239: 基类子句所指的实例必须是**本项的依赖**, 即使它早已实例化过。
@@ -2737,6 +2794,17 @@ impl TplEnv {
                     return Some(t.clone());
                 }
             }
+            // D(is-a-inherit) [class.member.lookup]/1: 未限定的成员名可以**继承**而来。
+            // `dt_operand::get_name` 体里的 `parent` 是基类 `dt_node` 的字段, 只查本类
+            // 键推不出类型 ⇒ `as_a <dt_operand *> (parent)` 的实参类型未知 ⇒ 形参可行性
+            // 这一闸对**全部**候选放行 (D279 的保守口径), 于是选中 machmode 的
+            // `as_a (machine_mode)`, 实例体里 `T::includes_p` 的 T 无人代入 ⇒
+            // `'T' not found in qualified name` (genmatch)。
+            // 与 `field_of` 共用同一条基类链走查 (那座函数就是「按名找字段」的真源),
+            // 歧义口径也一致: 两条基类路径给出不同类型时如实推不出。
+            if let Some(t) = field_of(&MangleType::Class(cls.clone()), name, self) {
+                return Some(t);
+            }
         }
         self.globals.get(name).cloned()
     }
@@ -3187,6 +3255,29 @@ enum AliasStatus {
 }
 
 impl<'a> TplResolver<'a> {
+    /// 为一个队列项建收集器: 只**读**本实例的作用域快照, 不写任何全局表。
+    ///
+    /// D317 的契约 (正常收集这一路不折 decltype、也不把全局名记进 `vars`) 就在
+    /// 这一处: 两处构造 (整项收集 / 解析链尾后的补收集) 共用它, 免得第二条路
+    /// 悄悄把 `resolve_decltype_only` 打开或漏带别名表。
+    fn ref_sink(&self, point: InstPoint) -> RefSink {
+        RefSink {
+            point,
+            aliases: self.aliases.clone(),
+            member_aliases: self.member_aliases.clone(),
+            alias_depth: 0,
+            vars: vec![HashMap::new()],
+            local_ty_scopes: vec![Vec::new()],
+            local_aliases: vec![HashMap::new()],
+            items: Vec::new(),
+            resolve_decltype_only: false,
+            ambiguous_globals: HashSet::new(),
+            formal_names: Vec::new(),
+            fn_rets: self.fn_rets.clone(),
+            fn_sigs: None,
+        }
+    }
+
     /// D307: 本次类实例请求是不是从「某枚**类实例**的成员体」里发出来的。
     ///
     /// 三个条件缺一即回到旧路径:
@@ -7535,6 +7626,27 @@ impl<'a> TplResolver<'a> {
                 let path_has_class = path.iter().any(|p| self.env.class_fields.contains_key(p));
                 if path_has_class && self.reg.has_template_named(&qname) {
                     qname
+                } else if path_has_class {
+                    // D(genmatch-isempty) [class.member.lookup]/1: 成员模板可能**继承**
+                    // 自基类 —— `sinfo_hashmap_traits::is_empty` 声明在基类
+                    // `simple_hashmap_traits<pointer_hash<dt_simplify>, sinfo *>` 里,
+                    // 派生类那一段什么都没有, `has_template_named("派生::is_empty")`
+                    // 因此恒假, 旧路径按 `return` 把调用原样交回 sema, 而 sema 的限定
+                    // 查找只认普通 Function/Variable 符号 ⇒ `'is_empty' not found in
+                    // qualified name` (genmatch)。
+                    //
+                    // 属主上溯走既有唯一真源 [`Self::member_template_qname`] (D426/D619:
+                    // 基类链 + 登记段还原 + 实例基类换名), 命中才用它 —— 找不到仍
+                    // 原样交回, 不猜属主、也不扩权给非模板静态成员。
+                    match path.last().map(|p| p.as_str()).unwrap_or("") {
+                        owner if !owner.is_empty() => {
+                            match self.member_template_qname(owner, n) {
+                                Some(q) if self.reg.has_template_named(&q) => q,
+                                _ => return,
+                            }
+                        },
+                        _ => return,
+                    }
                 } else if path
                     .iter()
                     .any(|p| self.env.class_fields.contains_key(p) || self.reg.has_template_named(p))
@@ -9602,10 +9714,20 @@ fn field_of(bt: &MangleType, field: &str, env: &TplEnv) -> Option<MangleType> {
 /// `links` 是链式静态访问 (`A<..>::B<..>::member`) 的中间限定链接; 空 = 旧的
 /// 「头段 + 一枚末段」形态 (逐字保持)。链尾必须随请求一起走, 因为**头段实例的
 /// 名字只有在头段建成之后才知道** —— 收集期无法把它折成 `{实例}::B<..>` 的名字。
+#[derive(Clone)]
 struct RefItem {
     name: String,
     args: Vec<MangleType>,
     links: Vec<TplSegment>,
+    /// D(genmatch-trait): 限定**成员类型** (`Traits::key_type`) 的链尾。
+    ///
+    /// 与上面的 `links` 不是同一件事: `links` 要的是「逐段建**成员类模板实例**」,
+    /// 这里要的是「把这条**别名链**解析到终态类型」。头段实例建好之后, 结算处才能
+    /// 用注册表回答 `{实例}::member` 指的是哪个类型 ([`TemplateRegistry::
+    /// resolve_type_chain`]) —— 而那个终态类型正是完整性要求真正落在的东西
+    /// (`hash_map::hash_entry` 的字段 `Key m_key` 折到 `std::pair<…>`, 无这一格就
+    /// 只请求了 `simple_hashmap_traits<…>` 本身, 那枚 pair 从不入表 / 没有落位边)。
+    member_tail: Vec<TplSegment>,
     point: InstPoint,
     /// 来自 `Need::Deferred` 位置上「嵌套 template-id 实参」的补发请求 (见
     /// `collect_template_refs_from_type`)。结算处据此拒绝过早实例化带基类的模板。
@@ -9618,6 +9740,7 @@ impl RefItem {
             name: name.to_string(),
             args: args.to_vec(),
             links: Vec::new(),
+            member_tail: Vec::new(),
             point,
             deferred_nested: false,
         }
@@ -9811,6 +9934,7 @@ impl RefSink {
             name: name.to_string(),
             args: args.to_vec(),
             links: links.to_vec(),
+            member_tail: Vec::new(),
             point: self.point.clone(),
             deferred_nested: false,
         });
@@ -11394,7 +11518,28 @@ fn collect_template_refs_from_type(
         MangleType::TplMember { name, args, tail } => {
             // 限定成员类型 (`__conditional<C>::type`) 的**解析本身**就要有实例类,
             // 与完整性要求无关, 故这一支不受 `need` 抑制。
+            //
+            // D(genmatch-trait): 但**完整性**要求要顺着链尾落到终态类型上。字段
+            // `Key m_key` 经成员 typedef 代换后是 `TplMember{simple_hashmap_traits<…>,
+            // tail=[key_type]}` —— 只请求头段实例的话, 这条链真正指到的
+            // `std::pair<…>` 既不入工作表也没有落位边, 而 `__has_trivial_destructor`
+            // 对该字段的求值要求它完整 (`class_dtor_is_trivial` 的字段递归), 实测
+            // genmatch 报 `type trait requires a complete type: '__dcc_template_std_
+            // pair_…' is incomplete`。
+            // 链尾随请求一起走 (RefItem::member_tail), 由结算处用注册表解析 ——
+            // 收集期看不到实例类体, 猜名字就是错值。
+            let complete_tail = need == Need::Complete && !tail.is_empty();
             if done.contains(&TemplateRegistry::key_for(name, args)) {
+                if !complete_tail {
+                    return;
+                }
+                // 头段已入表: 不再重复请求它的实参 (M51 的复杂度短路), 但尾部解析
+                // 仍要单独占一条请求 —— 它的终态类型与本条链的身份无关。
+                let before = out.items.len();
+                out.push_ref(name, args);
+                if out.items.len() > before {
+                    out.items[before].member_tail = tail.clone();
+                }
                 return;
             }
             for a in args {
@@ -11408,7 +11553,11 @@ fn collect_template_refs_from_type(
                     collect_template_refs_from_type(a, done, out, Need::Complete);
                 }
             }
+            let before = out.items.len();
             out.push_ref(name, args);
+            if complete_tail && out.items.len() > before {
+                out.items[before].member_tail = tail.clone();
+            }
         },
         // [temp.dep.constexpr]: 依赖非类型子式的操作数可能引用类模板
         // (`enable_if<!is_pointer<T>::value, int>`), 不递进就会漏开实例化。
@@ -11917,6 +12066,14 @@ fn collect_template_refs_from_expr(
             crate::cpp::parser::SizeofArg::Pack(_) => {},
         },
         CppExpr::TypeidType(t) => collect_template_refs_from_type(t, done, out, Need::Complete),
+        // D(genmatch-trait) [meta.unary.prop]: **类型 trait 的实参要求完整类型**
+        // (`__has_trivial_destructor` / `std::is_*` 一族都按完整类型定义; 缺这一臂
+        // 时 `gcc/ggc.h:182` 的 `return !__has_trivial_destructor (T);` 里那个 T
+        // 既不开实例化、也不产生落位边 —— 使用点实例排在 T 的成员类型之后才构建,
+        // sema 报 `type trait requires a complete type: … is incomplete` (genmatch)。
+        CppExpr::TypeTrait { ty, .. } => {
+            collect_template_refs_from_type(ty, done, out, Need::Complete);
+        },
         // D249: 这条臂原先带 `!done.contains(key)` 守卫, 与 D246 在类型收集端废掉的
         // 那条短路同形 —— 短路该省的只是「再实例化一遍」, 不是这条**引用本身**:
         // 引用还要负责长成落位上界与依赖边 (`instantiate_class_ref` 的去重支)。
@@ -23123,9 +23280,10 @@ int b () { return (int) sizeof (Sized<3>); }
             1,
             "D618: 宿主键只许一座 (推导路与显式路同一口径)"
         );
-        // 三处: 推导路 / 显式路 / G(opts-diagnostic) 的继承成员模板补全 ——
-        // 最后一处只在「精确候选为空 + 名字形如 `C::f`」时借它还原注册表键。
-        assert_eq!(count("self.member_template_qname("), 3);
+        // 四处: 推导路 / 显式路 / G(opts-diagnostic) 的继承成员模板补全 /
+        // D(genmatch-isempty) 的**类限定调用**属主上溯 (`C::f` 里 f 继承自基类)。
+        // 最后一处只在「直接限定名没登记成模板 + 头段是类」时借它还原属主。
+        assert_eq!(count("self.member_template_qname("), 4);
         assert_eq!(
             count("fn push_member_demand("),
             1,
