@@ -154,8 +154,8 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
             }
             let start_line = line + src.get(i..j).unwrap_or("").matches('\n').count();
             let mut is_header = false;
-            let text: String;
-            if j < b.len() && (b[j] == b'<' || b[j] == b'\"') {
+
+            let text: String = if j < b.len() && (b[j] == b'<' || b[j] == b'\"') {
                 // header 单元: `import <a/b.h>;` / `import "x.h";`
                 is_header = true;
                 let close = if b[j] == b'<' { b'>' } else { b'\"' };
@@ -164,7 +164,7 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
                 while j < b.len() && b[j] != close {
                     j += 1;
                 }
-                text = src.get(start..j).unwrap_or("").to_string();
+                src.get(start..j).unwrap_or("").to_string()
             } else {
                 // 模块名 (含 `:partition`) 或限定名 `a.b`
                 let start = j;
@@ -175,8 +175,8 @@ pub fn import_sites(src: &str) -> Vec<ImportSite> {
                     }
                     j += 1;
                 }
-                text = src.get(start..j).unwrap_or("").to_string();
-            }
+                src.get(start..j).unwrap_or("").to_string()
+            };
             if !text.is_empty() {
                 out.push(ImportSite {
                     name: text,

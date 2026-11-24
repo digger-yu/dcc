@@ -291,7 +291,10 @@ impl Codegen {
             };
             offset += field.offset + inner_off;
             let mut cur_ty = field.ty.clone();
-            for _ in bracket_part.split(['[', ']']).filter(|s| !s.trim().is_empty()) {
+            for _ in bracket_part
+                .split(['[', ']'])
+                .filter(|s| !s.trim().is_empty())
+            {
                 let elem = match &cur_ty {
                     Type::Array(elem, _) => elem.base.clone(),
                     _ => break,

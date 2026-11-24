@@ -72,7 +72,7 @@ impl Codegen {
                     } else {
                         if parent_off != 0 {
                             // add dst, imm32: 走 alu_rm_reg_imm32_b64 (恒 0x81 id)
-                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off as i64));
+                            self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, dst, parent_off));
                         }
                     }
                     return true;

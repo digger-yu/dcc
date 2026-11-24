@@ -446,14 +446,23 @@ pub(crate) fn run_gcc_cross_check_opt(name: &str, source: &str, dcc_flags: &[&st
 /// `impossible constraint in 'asm'` —— GCC 在 -O0 的展开不把常量传给 asm 操作数。
 /// 拿这种夹具跑「gcc -O0 对照」只会测到 gcc 的报错，而内核的真实档位是 -O2，
 /// 所以两侧必须同档跑。返回两边一致的退出码供调用方再断言具体值。
-pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags: &[&str], dcc_flags: &[&str]) -> i32 {
+pub(crate) fn run_gcc_cross_check_both_opts(
+    name: &str,
+    source: &str,
+    gcc_flags: &[&str],
+    dcc_flags: &[&str],
+) -> i32 {
     let dir = std::env::temp_dir();
     let pid = temp_tag();
     let gsrc = dir.join(format!("dcc-xboth-{name}-{pid}.c"));
     let gexe = dir.join(format!("dcc-xboth-{name}-{pid}.gcc"));
     fs::write(&gsrc, source).expect("write C fixture for gcc");
     let mut gbuild = Command::new("gcc");
-    gbuild.args(gcc_flags).args(["-std=gnu2x", "-w", "-o"]).arg(&gexe).arg(&gsrc);
+    gbuild
+        .args(gcc_flags)
+        .args(["-std=gnu2x", "-w", "-o"])
+        .arg(&gexe)
+        .arg(&gsrc);
     let gbuild = gbuild.output().expect("run gcc");
     let (dbuild, dexe) = run_compile_and_run_flags(name, source, dcc_flags);
     let _ = fs::remove_file(&gsrc);
@@ -481,7 +490,8 @@ pub(crate) fn run_gcc_cross_check_both_opts(name: &str, source: &str, gcc_flags:
         dcc_flags.join(" ")
     );
     assert_eq!(
-        gcode, dcode,
+        gcode,
+        dcode,
         "{name}: gcc({}) 与 dcc({}) 的退出码不一致",
         gcc_flags.join(" "),
         dcc_flags.join(" ")
@@ -766,6 +776,21 @@ pub(crate) fn assert_bytes_present(text: &[u8], needle: &[u8], label: &str) {
     );
 }
 
+/// 与 `assert_bytes_present` 相同，但允许 needle 里的某些字节是通配（`None`）。
+///
+/// 用于「指令存在性」判据：`mov %rbx, disp8(%r13)` 的 disp8 由帧布局决定，
+/// 布局调整时判据不该跟着改；要钉的是这条保存本身没被 patch 成 nop。
+pub(crate) fn assert_bytes_present_pattern(text: &[u8], needle: &[Option<u8>], label: &str) {
+    let ok = text
+        .windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(b, n)| n.is_none_or(|n| *b == n)));
+    assert!(
+        ok,
+        "missing {label} bytes {:02x?} in .text",
+        needle.iter().map(|b| b.unwrap_or(0)).collect::<Vec<u8>>()
+    );
+}
+
 pub(crate) fn assert_disasm_present(disasm: &str, needle: &str) {
     assert!(disasm.contains(needle), "missing disassembly pattern `{needle}`:\n{disasm}");
 }
@@ -815,7 +840,13 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&exe, fs::Permissions::from_mode(0o755));
     }
-    let run = Command::new(&exe).output().expect("run exe");
+    let run = Command::new(&exe)
+        // 宿主环境（IDE/agent）会注入它自带的 libstdc++ 路径；可执行文件是用系统
+        // g++ 链接的，混用两套 libstdc++ 会让 libstdc++ 的 `__dynamic_cast` 与
+        // dcc 发射的 typeinfo 布局对不上（实测 SIGSEGV），与代码生成无关。
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run exe");
     let _ = fs::remove_file(&exe);
     run.status.code().unwrap_or(-3)
 }
@@ -845,7 +876,11 @@ pub(crate) fn gxx_native_cpp_exit_code(name: &str, source: &str) -> i32 {
         eprintln!("g++ native compile failed: {}", String::from_utf8_lossy(&compile.stderr));
         return -4;
     }
-    let run = Command::new(&exe).output().expect("run exe");
+    // 与 `host_link_cpp_object_and_run` 同一份环境口径：两侧都不许吃注入的库路径。
+    let run = Command::new(&exe)
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run exe");
     let _ = fs::remove_file(&exe);
     run.status.code().unwrap_or(-3)
 }
@@ -1403,7 +1438,9 @@ pub(crate) fn elf64_rela(data: &[u8], section: &str) -> Vec<(u64, u32, u32, i64)
     let Some(raw) = elf64_section_data(data, section) else {
         return Vec::new();
     };
-    raw.chunks_exact(24)
+    raw.as_chunks::<24>()
+        .0
+        .iter()
         .map(|e| {
             let info = u64::from_le_bytes(e[8..16].try_into().unwrap());
             (
@@ -1865,6 +1902,9 @@ pub(crate) fn gdb_batch(exe: &std::path::Path, cmds: &[&str]) -> String {
     }
     // readelf/gdb 在本机 zh_CN.UTF-8 下会翻译固定文案，判据靠英文字面串，必须锁 C locale。
     cmd.env("LC_ALL", "C").arg(exe);
+    // 宿主环境可能注入库路径（IDE/agent 自带的 libstdc++ 比系统新），
+    // 那会让系统 gdb 起不来（GLIBCXX_3.4.30 not found）。gdb 要用系统库。
+    cmd.env_remove("LD_LIBRARY_PATH");
     let out = cmd.output().expect("运行 gdb");
     format!(
         "{}{}",
@@ -1880,7 +1920,7 @@ pub(crate) fn gdb_bp_addr(out: &str, which: &str) -> String {
         panic!("{which} 那次会话里 gdb 没有报出 `Breakpoint 1 at 0x...`：\n{out}")
     });
     let rest = &out[p + "Breakpoint 1 at 0x".len()..];
-    rest.split(|c: char| !matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F'))
+    rest.split(|c: char| !c.is_ascii_hexdigit())
         .next()
         .unwrap_or("")
         .to_string()
@@ -1985,12 +2025,12 @@ pub(crate) fn dwarf_reg_name(loc: &str) -> Option<String> {
 ///
 /// 也只按「助记符 + 操作数」判，不盯整行字节：寄存器家与槽偏移随 regalloc 变。
 /// 自 `tests/integration/c_asm.rs` 上移（§5.19，现 `cmpxchg16b` 一组也在用）。
-pub(crate) fn objdump_insns_of(
-    obj: &std::path::Path,
-    func: &str,
-    watched: &[&str],
-) -> Vec<String> {
-    let out = Command::new("objdump").args(["-d"]).arg(obj).output().expect("objdump -d");
+pub(crate) fn objdump_insns_of(obj: &std::path::Path, func: &str, watched: &[&str]) -> Vec<String> {
+    let out = Command::new("objdump")
+        .args(["-d"])
+        .arg(obj)
+        .output()
+        .expect("objdump -d");
     assert!(out.status.success(), "objdump -d failed: {}", obj.display());
     let text = String::from_utf8_lossy(&out.stdout);
     let start = text
@@ -2000,7 +2040,9 @@ pub(crate) fn objdump_insns_of(
     let end = rest.find("\n\n").unwrap_or(rest.len());
     let mut lines = Vec::new();
     for line in rest[..end].lines() {
-        let Some((_, after_colon)) = line.trim().split_once(':') else { continue };
+        let Some((_, after_colon)) = line.trim().split_once(':') else {
+            continue;
+        };
         let after_colon = after_colon.trim_start();
         // 跳过十六进制字节列（两个十六进制字符一段，直到第一个助记符）。
         let mut idx = 0usize;
@@ -2015,7 +2057,9 @@ pub(crate) fn objdump_insns_of(
             break;
         }
         let inst = after_colon[idx..].trim_start();
-        let Some(mnemonic) = inst.split_whitespace().next() else { continue };
+        let Some(mnemonic) = inst.split_whitespace().next() else {
+            continue;
+        };
         if watched.contains(&mnemonic) {
             lines.push(inst.to_string());
         }

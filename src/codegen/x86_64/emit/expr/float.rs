@@ -1033,7 +1033,13 @@ impl Codegen {
         } else {
             (crate::codegen::x86_64::opcode::SimdArithOp::Ucomi, "ucomiss")
         };
-        let ucomi_mnem = if is_float { cmp_mnem } else if ordered { "comisd" } else { "ucomisd" };
+        let ucomi_mnem = if is_float {
+            cmp_mnem
+        } else if ordered {
+            "comisd"
+        } else {
+            "ucomisd"
+        };
         self.emit_insn(
             &Insn::simd_arith_reg(cmp_op, width, 0, 1)
                 .with_gas(format!("{ucomi_mnem} %xmm1, %xmm0")),

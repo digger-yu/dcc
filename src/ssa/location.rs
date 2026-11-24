@@ -350,9 +350,9 @@ impl Splits {
     }
 }
 
-/// 版本分裂表的类型判据住在 `LocMap::compute_splits`（它要用本表的条目与
-/// `original_locals`，两者都在手上）。这里不再放一个同名自由函数：两份入口就是
-/// 两份「哪些版本属于同一个基名」的知道，一漂就错得静默。
+// 版本分裂表的类型判据住在 `LocMap::compute_splits`（它要用本表的条目与
+// `original_locals`，两者都在手上）。这里不再放一个同名自由函数：两份入口就是
+// 两份「哪些版本属于同一个基名」的知道，一漂就错得静默。
 
 // ── 编译期钉子：LocMap 必须**不**实现 Clone ──────────────────────────────────
 //
@@ -582,7 +582,7 @@ mod tests {
         }
         fn scan_stmt(s: &crate::ast::Stmt, declared: &mut bool, assigned: &mut bool) {
             match s {
-                crate::ast::Stmt::Expr { e, .. } => scan_expr(e, declared, assigned),
+                crate::ast::Stmt::Expr { e, .. } => scan_expr(e, assigned),
                 crate::ast::Stmt::Block { b, .. } => scan(b, declared, assigned),
                 crate::ast::Stmt::While { body, .. }
                 | crate::ast::Stmt::Do { body, .. }
@@ -601,7 +601,7 @@ mod tests {
                 _ => {},
             }
         }
-        fn scan_expr(e: &crate::ast::Expr, declared: &mut bool, assigned: &mut bool) {
+        fn scan_expr(e: &crate::ast::Expr, assigned: &mut bool) {
             match e {
                 crate::ast::Expr::Assign { l, r, .. } => {
                     if let crate::ast::Expr::Ident { name, .. } = &**l {
@@ -609,7 +609,7 @@ mod tests {
                             *assigned = true;
                         }
                     }
-                    scan_expr(r, declared, assigned);
+                    scan_expr(r, assigned);
                 },
                 crate::ast::Expr::Ident { name, .. } => {
                     if name.name.ends_with("_s1") {
@@ -617,12 +617,12 @@ mod tests {
                     }
                 },
                 crate::ast::Expr::Binop { l, r, .. } | crate::ast::Expr::Comma { l, r, .. } => {
-                    scan_expr(l, declared, assigned);
-                    scan_expr(r, declared, assigned);
+                    scan_expr(l, assigned);
+                    scan_expr(r, assigned);
                 },
                 crate::ast::Expr::Unary { e, .. }
                 | crate::ast::Expr::Cast { e, .. }
-                | crate::ast::Expr::Deref { e, .. } => scan_expr(e, declared, assigned),
+                | crate::ast::Expr::Deref { e, .. } => scan_expr(e, assigned),
                 _ => {},
             }
         }
@@ -707,7 +707,7 @@ mod tests {
         func.value_loc = m;
 
         let s = func.value_loc.compute_splits(&func);
-        let made: Vec<String> = s.new_locals().into_iter().map(|t| t.0.clone()).collect();
+        let made: Vec<String> = s.new_locals().iter().map(|t| t.0.clone()).collect();
         // 1) 不得踩到用户的名字
         for name in &made {
             assert!(

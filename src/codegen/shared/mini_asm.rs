@@ -163,12 +163,12 @@ fn parse_imm_core(s: &str) -> Option<i64> {
 
 /// i32 视图 (RISC-V / MIPS 的立即数域可负)。
 fn parse_imm_i32(s: &str) -> Option<i32> {
-    Some(parse_imm_core(s)?.try_into().ok()?)
+    parse_imm_core(s)?.try_into().ok()
 }
 
 /// u32 视图 (AArch64 / ARM 的无符号立即数域)。非数字或负数一律 None。
 fn parse_imm_scalar(s: &str) -> Option<u32> {
-    Some(parse_imm_core(s)?.try_into().ok()?)
+    parse_imm_core(s)?.try_into().ok()
 }
 fn req_imm(ops: &[String], i: usize) -> Option<u32> {
     parse_imm_scalar(ops.get(i)?)
@@ -1260,7 +1260,7 @@ mod tests {
             for arity in 0..=4usize {
                 // arity 越高池子越小, 避免组合爆炸同时覆盖主要形态
                 let n = match arity {
-                    0 | 1 | 2 => pool.len(),
+                    0..=2 => pool.len(),
                     3 => pool.len().min(20),
                     _ => pool.len().min(6),
                 };

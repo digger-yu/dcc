@@ -244,11 +244,7 @@ impl Codegen {
                 if *r >= 8 {
                     self.emit_insn(&Insn::raw(&[Self::rex(false, 0, 0, *r)]));
                 }
-                self.emit_insn(&Insn::raw(&[
-                    0x0F,
-                    0x00,
-                    0xC0 | ((ext & 7) << 3) | (r & 7),
-                ]));
+                self.emit_insn(&Insn::raw(&[0x0F, 0x00, 0xC0 | ((ext & 7) << 3) | (r & 7)]));
             },
             AsmOperand::Mem {
                 disp,
@@ -258,9 +254,7 @@ impl Codegen {
             } => {
                 // 同上：空 REX 不发，只在 base/index 真的在 %r8-%r15 时发。
                 if *base >= 8 || index.map_or(false, |i| i >= 8) {
-                    self.emit_insn(&Insn::raw(&[
-                        Self::rex(false, 0, index.unwrap_or(0), *base),
-                    ]));
+                    self.emit_insn(&Insn::raw(&[Self::rex(false, 0, index.unwrap_or(0), *base)]));
                 }
                 self.emit_insn(&Insn::raw(&[0x0F, 0x00]));
                 self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);

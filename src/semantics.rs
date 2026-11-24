@@ -933,13 +933,24 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
 /// 判据只写一份，两侧都从这里取。
 pub fn expr_has_side_effects(e: &Expr) -> bool {
     match e {
-        Expr::Unary { op, e: inner, ty, .. } => {
+        Expr::Unary {
+            op, e: inner, ty, ..
+        } => {
             // 整数/指针取负不写内存、不调用、不触发异常，重复求值无害；只有浮点
             // （可能带 sNaN 的 fenv 异常）才保持「有副作用」。这一条以前对所有类型
             // 都判真，代价是内核 `BUILD_BUG_ON_ZERO(e)` 的 `-!!(e)` 让**整条实参**
             // 被当成有副作用，`__always_inline` 因此拒展开（实测 `field_multiplier`
             // 留在 `__bad_mask` 引用上，见 kernel 构建 §5.0q）。
-            (matches!(op, ast::UnOp::Neg) && matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128 | Type::Complex(_) | Type::Imaginary(_)))
+            (matches!(op, ast::UnOp::Neg)
+                && matches!(
+                    ty,
+                    Type::Float
+                        | Type::Double
+                        | Type::LongDouble
+                        | Type::Float128
+                        | Type::Complex(_)
+                        | Type::Imaginary(_)
+                ))
                 || expr_has_side_effects(inner) // PreDecr/PostDecr/PreIncr/PostIncr 是独立变体
         },
         Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
@@ -1005,9 +1016,7 @@ pub fn discarded_value_needs_code(e: &Expr) -> bool {
         // 才真的去算维度（C11 6.7.6.3p9，副作用计入）。旧规则里这两形直接归「可删」，
         // 这里保持同样的覆盖面，但多一道 `has_vla()` 的拦网（拿不准就留）。
         Expr::SizeofExpr { e, .. } | Expr::AlignofExpr { e, .. } => e.ty().has_vla(),
-        Expr::Offsetof { indices, .. } => {
-            indices.iter().any(|i| discarded_value_needs_code(i))
-        },
+        Expr::Offsetof { indices, .. } => indices.iter().any(|i| discarded_value_needs_code(i)),
         Expr::Cast { e, .. }
         | Expr::Real { e, .. }
         | Expr::Imag { e, .. }
@@ -1083,9 +1092,7 @@ pub fn dropping_value_is_safe(e: &Expr) -> bool {
         | Expr::Unary { e, .. }
         | Expr::Deref { e, .. }
         | Expr::Member { expr: e, .. } => dropping_value_is_safe(e),
-        Expr::Index { arr, idx, .. } => {
-            dropping_value_is_safe(arr) && dropping_value_is_safe(idx)
-        },
+        Expr::Index { arr, idx, .. } => dropping_value_is_safe(arr) && dropping_value_is_safe(idx),
         // 整数除/模会 #DE 陷入：求值本身就是可观察行为。
         Expr::Binop { op, l, r, .. } => {
             !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
@@ -2047,9 +2054,7 @@ pub mod cpu_isa {
     pub fn slot_masks(arch: &str) -> Option<Vec<(usize, u32)>> {
         let mut out: Vec<(usize, u32)> = Vec::new();
         for b in cpuid_bits(arch) {
-            let Some(slot) = cache_slot(b.leaf, b.subleaf, b.reg) else {
-                return None;
-            };
+            let slot = cache_slot(b.leaf, b.subleaf, b.reg)?;
             let mask = 1u32 << b.bit;
             if let Some(e) = out.iter_mut().find(|(s, _)| *s == slot) {
                 e.1 |= mask;
@@ -3195,8 +3200,8 @@ pub mod cpu_isa {
                 }
             }
             // 控制用的三个槽也得在尺寸内。
-            assert!(SLOT_VENDOR_KIND < SLOT_WORDS);
-            assert!(SLOT_INIT_DONE < SLOT_WORDS);
+            const { assert!(SLOT_VENDOR_KIND < SLOT_WORDS) };
+            const { assert!(SLOT_INIT_DONE < SLOT_WORDS) };
         }
 
         /// 每一条 `Gate::LeafAtLeast` 都必须**真的可以被满足**，而且必须在比较之前
@@ -3786,10 +3791,7 @@ pub mod cpu_isa {
         fn decode_formula_matches_gcc_for_each_vendor() {
             // eax: ext_family=0x0(<<20) ext_model=0x2(<<12) family=0xf(<<8) model=0x3(<<4)
             let raw_f15m3_with_ext = 0x0002_0f30u32;
-            assert_eq!(
-                decode_family_model(raw_f15m3_with_ext, VENDOR_INTEL),
-                (0x0f + 0x00, 0x03 + 0x20)
-            );
+            assert_eq!(decode_family_model(raw_f15m3_with_ext, VENDOR_INTEL), (0x0f, 0x03 + 0x20));
             // family==0xf 时 gcc 同时加扩展 family：造一个 ext_family=6 的 0x0f 情号
             let raw = 0x0062_0f30u32; // ext_family=6, ext_model=0x20, family=0xf, model=3
             assert_eq!(decode_family_model(raw, VENDOR_INTEL), (0x0f + 6, 0x03 + 0x20));

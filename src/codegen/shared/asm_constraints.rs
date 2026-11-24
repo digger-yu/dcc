@@ -424,13 +424,13 @@ pub fn constraint_is_immediate_only(constraint: &str) -> bool {
 /// 必响，并在 WARN 报告路径上打穿任务栈。
 pub fn immediate_letter_range(letter: char) -> Option<(i128, i128)> {
     Some(match letter {
-        'I' => (0, 31),           // 32 位移位量
-        'J' => (0, 63),           // 64 位移位量
-        'K' => (0xff, 0xff),      // 恰好 0xff
-        'L' => (0xffff, 0xffff),  // 恰好 0xffff
-        'M' => (0, 3),            // lea 的 scale
-        'N' => (0, 255),          // out 的端口号
-        'O' => (0, 0x7fff_ffff),  // imm31
+        'I' => (0, 31),          // 32 位移位量
+        'J' => (0, 63),          // 64 位移位量
+        'K' => (0xff, 0xff),     // 恰好 0xff
+        'L' => (0xffff, 0xffff), // 恰好 0xffff
+        'M' => (0, 3),           // lea 的 scale
+        'N' => (0, 255),         // out 的端口号
+        'O' => (0, 0x7fff_ffff), // imm31
         _ => return None,
     })
 }
@@ -476,7 +476,9 @@ pub fn immediate_text_fits(constraint: &str, text: &str) -> bool {
     let t = text.trim().strip_prefix('$').unwrap_or(text.trim());
     let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("-0x")) {
         let neg = t.starts_with('-');
-        i128::from_str_radix(hex, 16).ok().map(|v| if neg { -v } else { v })
+        i128::from_str_radix(hex, 16)
+            .ok()
+            .map(|v| if neg { -v } else { v })
     } else {
         t.parse::<i128>().ok()
     };
@@ -750,7 +752,9 @@ pub fn resolve_asm_operands(
         }
     }
     let named_kind = |c: &str| -> Option<ConstraintKind> {
-        matching_constraint_name(c).and_then(|n| name_index.get(n)).map(|&i| ConstraintKind::Matched(i))
+        matching_constraint_name(c)
+            .and_then(|n| name_index.get(n))
+            .map(|&i| ConstraintKind::Matched(i))
     };
 
     // 第一遍: 处理输出

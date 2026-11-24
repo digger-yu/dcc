@@ -43,7 +43,9 @@ int main() { Counter c; c.bump(); c.bump(); return c.n; }
     let is_defined = |dump: &str, name: &str| -> bool {
         dump.lines().any(|l| {
             let fields: Vec<&str> = l.split_whitespace().collect();
-            fields.len() == 3 && fields[2] == name && fields[0].starts_with(|c: char| c.is_ascii_hexdigit())
+            fields.len() == 3
+                && fields[2] == name
+                && fields[0].starts_with(|c: char| c.is_ascii_hexdigit())
         })
     };
     let nm_of = |obj: &std::path::Path| -> String {
@@ -1569,10 +1571,7 @@ fn help_documents_the_cxx_native_switch() {
     let out = dcc_cmd().arg("--help").output().expect("运行 dcc --help");
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("--cxx-native"),
-        "--help 没有列出 --cxx-native:\n{text}"
-    );
+    assert!(text.contains("--cxx-native"), "--help 没有列出 --cxx-native:\n{text}");
 }
 
 #[test]
@@ -1592,7 +1591,8 @@ fn invalid_mode_is_a_hard_error() {
         assert!(!out.status.success(), "{arg} 被接受了 (应当报错退出)");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            err.contains("unknown C++ native mode") || err.contains("missing value after --cxx-native"),
+            err.contains("unknown C++ native mode")
+                || err.contains("missing value after --cxx-native"),
             "{arg} 的错误信息不对: {err}"
         );
     }
@@ -1616,7 +1616,9 @@ fn off_forces_legacy_with_visible_decision_and_summary() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "off 模式编译失败:\n{err}");
     assert!(
-        err.contains("c++ backend decision: path=legacy reason=--cxx-native=off forced legacy backend"),
+        err.contains(
+            "c++ backend decision: path=legacy reason=--cxx-native=off forced legacy backend"
+        ),
         "verbose 没有暴露 off 的决策与原因:\n{err}"
     );
     assert!(
@@ -1677,10 +1679,7 @@ fn on_never_falls_back_silently() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "on 模式静默接住了它不该支持的 TU:\n{err}");
     assert!(err.contains("E0500"), "on 模式必须报 E0500:\n{err}");
-    assert!(
-        !err.contains("using C++ legacy backend path"),
-        "on 模式偷偷走了 legacy:\n{err}"
-    );
+    assert!(!err.contains("using C++ legacy backend path"), "on 模式偷偷走了 legacy:\n{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1754,10 +1753,7 @@ fn strip_cpp_keywords_is_not_exported_in_default_build() {
 #[cfg(not(feature = "legacy-strip-debug"))]
 fn lower_module_remains_accessible_in_default_build() {
     let c_ty = dcc::cpp::lower::mangle_to_c(&MangleType::Int);
-    assert!(
-        !c_ty.is_empty(),
-        "`cpp::lower::mangle_to_c` 在默认构建下必须可用并产出类型名"
-    );
+    assert!(!c_ty.is_empty(), "`cpp::lower::mangle_to_c` 在默认构建下必须可用并产出类型名");
 }
 
 /// Verify strip_cpp_keywords removes all entries in CPP_STRIP_KEYWORDS.

@@ -1349,8 +1349,7 @@ pub fn build_elf_rel_x86_64(
     let rela_data_adj = if has_rela_data { 1 } else { 0 };
     let _sh_rela: u16 = 7 + n_extra + n_comdat + n_extra_rela;
     let _sh_rela_data: u16 = 8 + n_extra + n_comdat + n_extra_rela;
-    let sh_symtab: u16 =
-        7 + n_extra + n_comdat + n_extra_rela + rela_text_adj + rela_data_adj;
+    let sh_symtab: u16 = 7 + n_extra + n_comdat + n_extra_rela + rela_text_adj + rela_data_adj;
     let sh_strtab: u16 = sh_symtab + 1;
     let sh_shstrtab: u16 = sh_symtab + 2;
     // `.note.GNU-stack` 只能**追加**在固定表末尾：`.text`=1 … `.tbss`=6、自定义节从 7 起，

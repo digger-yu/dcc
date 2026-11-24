@@ -17,11 +17,7 @@ fn static_assert_accepts_const_local_with_constant_initialiser() {
              return (int)label_len;\n\
          }\n",
     );
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// 反过来：运行时值不能进常量表，否则假的静态断言会被当成真。
@@ -35,10 +31,7 @@ fn static_assert_rejects_runtime_variable() {
              return n;\n\
          }\n",
     );
-    assert!(
-        !output.status.success(),
-        "runtime value must not be folded into a constant"
-    );
+    assert!(!output.status.success(), "runtime value must not be folded into a constant");
 }
 
 #[test]
@@ -356,7 +349,12 @@ int b = mymin(2, 3);
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn dcc");
-    child.stdin.as_mut().unwrap().write_all(src.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(src.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1003,7 +1001,6 @@ int main(void) { return 0; }
 /// #error 宏展开后消息: 宏参数应出现在 error 消息中
 #[test]
 fn error_message_after_macro_expansion() {
-
     let dir = std::env::temp_dir();
     let src = dir.join(format!("dcc-err-macro-{}.c", std::process::id()));
     // 使用函数式宏展开后触发 #error
@@ -1037,7 +1034,6 @@ int main(void) { CHECK(1); return 0; }
 /// #error 在头文件中的诊断应携带头文件源码行 (回归测试)
 #[test]
 fn error_in_header_carries_header_source_line_regression() {
-
     let dir = std::env::temp_dir();
     let hdr = dir.join(format!("dcc-err-hdr-{}.h", std::process::id()));
     let src = dir.join(format!("dcc-err-hdr-src-{}.c", std::process::id()));
@@ -1544,10 +1540,7 @@ _Static_assert(offsetof(union u, c[3]) == 3, "top-level union + subscript");
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains("W0010"),
-        "这些断言 gcc 全部成立，不该有 W0010:\n{stderr}"
-    );
+    assert!(!stderr.contains("W0010"), "这些断言 gcc 全部成立，不该有 W0010:\n{stderr}");
 }
 
 /// 反向对照：下标算出的偏移与断言不符时必须照样报 W0010 —— 修 `[...]` 不能顺手
@@ -2159,10 +2152,7 @@ fn c11_std_headers_compat_macros_compile() {
         String::from_utf8_lossy(&coutput.stderr)
     );
     let bytes = fs::read(&obj).expect("read object");
-    let names: Vec<String> = elf64_syms(&bytes)
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
+    let names: Vec<String> = elf64_syms(&bytes).into_iter().map(|s| s.name).collect();
     for expected in ["a", "x", "foo", "main"] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -2306,11 +2296,7 @@ int ok = 1;
 int main(void) { return 0; }
 ";
     let output = run_syntax_test("bitint-lit-suffix-if", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// C23 扩展浮点类型 `_FloatN` / `_FloatNx` 与字面量后缀 f16/f32/f64/f128/
@@ -2417,11 +2403,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-define-inside-macro-args", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "宏实参里的 #define 后成员列表/布局不对");
     let _ = std::fs::remove_file(&exe);
@@ -2506,11 +2488,7 @@ void f(void *push, unsigned addr, unsigned data) {
 }
 "##;
     let output = run_syntax_test("pp-cross-boundary-chain", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// 对象式宏的替换体里也要执行 `##`（C11 6.10.3.3 对两类宏都适用；
@@ -2533,11 +2511,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-object-like-paste", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, "对象式宏替换体里的 ## 没有拼成标识符");
     let _ = std::fs::remove_file(&exe);
@@ -2574,11 +2548,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-comma-elision", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0, ",##A 非空时应把 A 的多个实参原样并入调用点参数列表");
     let _ = std::fs::remove_file(&exe);
@@ -2605,11 +2575,7 @@ int main(void) {
 }
 "#;
     let (output, exe) = run_compile_and_run("pp-vaargs-no-resubst", src);
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let rc = run_exe(&exe);
     assert_eq!(rc, 0);
     let _ = std::fs::remove_file(&exe);

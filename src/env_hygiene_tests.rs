@@ -38,7 +38,7 @@ fn scan_env_mutations(text: &str) -> Vec<(usize, String)> {
         let marked_here = raw.contains("ok-env-mutation:");
         let marked_prev = idx
             .checked_sub(1)
-            .map_or(false, |p| lines[p].contains("ok-env-mutation:"));
+            .is_some_and(|p| lines[p].contains("ok-env-mutation:"));
         if marked_here || marked_prev {
             continue;
         }

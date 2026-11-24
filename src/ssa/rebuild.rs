@@ -1391,21 +1391,9 @@ fn rebuild_cycle(
                 let then_subst = subst.clone();
                 let else_subst = subst.clone();
                 let lctx = Some((header, &body_bbs_set));
-                if side_in_loop(t) {
-                    rebuild_bb(
-                        t,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            subst: &then_subst,
-                            visited: &mut *cx.visited,
-                            env: &mut then_env,
-                        },
-                        &mut then_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else if expand_on_edge(t) {
+                // `side_in_loop` 与 `expand_on_edge` 在这里的落点是同一段代码：
+                // 两者都是「把该后继就地展开进本分支」。
+                if side_in_loop(t) || expand_on_edge(t) {
                     rebuild_bb(
                         t,
                         &mut RebuildCtx {
@@ -1424,21 +1412,7 @@ fn rebuild_cycle(
                         span: func.span.clone(),
                     }));
                 }
-                if side_in_loop(f) {
-                    rebuild_bb(
-                        f,
-                        &mut RebuildCtx {
-                            func,
-                            doms,
-                            subst: &else_subst,
-                            visited: &mut *cx.visited,
-                            env: &mut else_env,
-                        },
-                        &mut else_items,
-                        lctx,
-                        stop_at,
-                    );
-                } else if expand_on_edge(f) {
+                if side_in_loop(f) || expand_on_edge(f) {
                     rebuild_bb(
                         f,
                         &mut RebuildCtx {

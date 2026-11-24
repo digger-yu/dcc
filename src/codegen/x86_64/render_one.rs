@@ -1636,9 +1636,9 @@ impl<'a> Dec<'a> {
             // 写法，同一族指令两种拼法就是下一次漂移的起点）。
             // 注意 `op` 已在函数开头 take 过，这里不能再 take。
             op @ (0xA4 | 0xA5 | 0xA6 | 0xA7 | 0xAA | 0xAB | 0xAE | 0xAF) => {
-                Some((self.pos - start, Self::string_op_text(op, &pfx, rex.w)?))
+                Some((self.pos - start, Self::string_op_text(op, pfx, rex.w)?))
             },
-            0xD8..=0xDF => self.decode_x87(start, &pfx, &rex, op),
+            0xD8..=0xDF => self.decode_x87(start, pfx, &rex, op),
             0xF8 => Some((self.pos - start, "clc".into())),
             0xF9 => Some((self.pos - start, "stc".into())),
             0xFA => Some((self.pos - start, "cli".into())),

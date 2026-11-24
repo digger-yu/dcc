@@ -55,8 +55,8 @@ impl Insn {
     /// 未覆盖的操作码返回 None, 调用方自行走旧路径.
     pub fn encode_bytes(&self) -> Option<Vec<u8>> {
         match self.op {
-            Riscv64Opcode::Nop => Some(0x0000_13u32.to_le_bytes().to_vec()),
-            Riscv64Opcode::Ecall => Some(0x0000_73u32.to_le_bytes().to_vec()),
+            Riscv64Opcode::Nop => Some(0x0000_0013u32.to_le_bytes().to_vec()),
+            Riscv64Opcode::Ecall => Some(0x0000_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Ebreak => Some(0x0010_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Mret => Some(0x3020_0073u32.to_le_bytes().to_vec()),
             Riscv64Opcode::Wfi => Some(0x1050_0073u32.to_le_bytes().to_vec()),

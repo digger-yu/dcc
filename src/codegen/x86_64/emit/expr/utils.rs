@@ -1521,7 +1521,8 @@ impl Codegen {
         if matches!(sec, Some(v) if v == usize::MAX) {
             self.pending_rodata_rels.push((off, sym, rel_type, addend));
         } else {
-            self.pending_data64_rels.push((off, sym, sec, rel_type, addend));
+            self.pending_data64_rels
+                .push((off, sym, sec, rel_type, addend));
         }
     }
 
@@ -1756,9 +1757,8 @@ impl Codegen {
                                 self.pending_rodata_rels
                                     .push((off, anon_name, rel_type, addend));
                             } else {
-                                self.pending_data64_rels.push((
-                                    off, anon_name, sec, rel_type, addend,
-                                ));
+                                self.pending_data64_rels
+                                    .push((off, anon_name, sec, rel_type, addend));
                             }
                             return vec![0u8; sz];
                         }
@@ -1883,12 +1883,7 @@ impl Codegen {
                     let sym = self.resolve_static_init_sym(&name);
                     if let Some((off, sec)) = rel {
                         let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
-                        self.push_data_symbol_rel(
-                            Some((off, sec)),
-                            sym,
-                            rel_type,
-                            offset as i64,
-                        );
+                        self.push_data_symbol_rel(Some((off, sec)), sym, rel_type, offset as i64);
                     }
                     vec![0u8; size]
                 },
@@ -1938,12 +1933,7 @@ impl Codegen {
                             if let Some((off, sec)) = rel {
                                 let rel_type = if width <= 4 { R_X86_64_32 } else { R_X86_64_64 };
                                 let addend = (i as i64) * elem_ty.size().max(1) as i64;
-                                self.push_data_symbol_rel(
-                                    Some((off, sec)),
-                                    sym,
-                                    rel_type,
-                                    addend,
-                                );
+                                self.push_data_symbol_rel(Some((off, sec)), sym, rel_type, addend);
                             }
                             vec![0u8; width.max(8)]
                         } else if let (Expr::String { data, .. }, Ok(i)) =
@@ -2398,9 +2388,7 @@ impl Codegen {
         match e {
             Expr::CompoundLit { .. } | Expr::InitList { .. } => Some((e, 0)),
             Expr::Cast { e: inner, .. } => Self::compound_member_chain(inner),
-            Expr::Index {
-                arr, idx, ty, ..
-            } => {
+            Expr::Index { arr, idx, ty, .. } => {
                 let (base, off) = Self::compound_member_chain(arr)?;
                 let i = const_eval::eval(idx).ok()?;
                 let elem_size = ty.size().max(1);

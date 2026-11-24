@@ -248,9 +248,7 @@ fn collect_asm_ident_names(e: &Expr, facts: &mut BodyFacts) {
         | Expr::PostDec { e: expr, .. }
         | Expr::PreInc { e: expr, .. }
         | Expr::PreDec { e: expr, .. } => collect_asm_ident_names(expr, facts),
-        Expr::Binop { l, r, .. }
-        | Expr::Assign { l, r, .. }
-        | Expr::Comma { l, r, .. } => {
+        Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
             collect_asm_ident_names(l, facts);
             collect_asm_ident_names(r, facts);
         },
@@ -1175,7 +1173,7 @@ fn fold_constant_p_expr(e: &mut Expr, proven: &HashMap<String, i128>) {
                             "CONSTP-ZERO| proven({})={:?} arg={:?}",
                             keys.len(),
                             keys,
-                            &args[0]
+                            args[0]
                         );
                     }
                     *e = Expr::Int {
@@ -1291,7 +1289,10 @@ fn fold_constant_p_stmt(s: &mut Stmt, proven: &HashMap<String, i128>) {
         },
         Stmt::Block { b, .. } => fold_constant_p_block(b, proven),
         Stmt::Switch {
-            expr, prelude, cases, ..
+            expr,
+            prelude,
+            cases,
+            ..
         } => {
             fold_constant_p_expr(expr, proven);
             for it in prelude.iter_mut() {

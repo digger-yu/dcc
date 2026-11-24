@@ -37,11 +37,8 @@ impl Codegen {
             // 不能漏），也可能是一段数据伪指令 `.long call_sites`。只取行首到第一个
             // 空白/逗号/星号之前的那个 token，并先剔掉行首的数字局部标签与 `:`。
             let mut text = l.trim();
-            loop {
-                let (head, rest) = match text.find(|c: char| c == ':' || c.is_whitespace()) {
-                    Some(i) => (&text[..i], &text[i + 1..]),
-                    None => break,
-                };
+            while let Some(i) = text.find(|c: char| c == ':' || c.is_whitespace()) {
+                let (head, rest) = (&text[..i], &text[i + 1..]);
                 // `1b`/`1f`/`2:` 这种行首局部标签：剔掉后继续看下一个 token
                 if head.chars().all(|c| c.is_ascii_digit())
                     || head.parse::<u32>().is_ok()

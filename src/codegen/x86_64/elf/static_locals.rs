@@ -76,7 +76,7 @@ impl Codegen {
         let has_label_ref = info
             .init
             .as_ref()
-            .map_or(false, |e| Self::init_contains_label_addr(e));
+            .is_some_and(Self::init_contains_label_addr);
         let label_owner_ok = has_label_ref
             && !self.nested_func_parent.contains_key(&info.owner_func)
             && !info.owner_func.is_empty();
@@ -84,10 +84,10 @@ impl Codegen {
             true // 由下面的初始化发射成败决定（失败则回退 BSS + 运行时初始化）
         } else if initialized && !has_label_ref {
             let init = info.init.as_ref().unwrap();
-            if Self::static_brace_list(init).is_some() {
+            // 花括号初始化表与字符串字面量都先按 DAT 试一次（真正的可行性由
+            // `global_init_bytes` 在下面兜底）。
+            if Self::static_brace_list(init).is_some() || matches!(init, Expr::String { .. }) {
                 true // 尝试, 可能失败
-            } else if matches!(init, Expr::String { .. }) {
-                true
             } else {
                 let is_float = info.ty.is_real_float();
                 global_init_bytes(init, sz, is_float, &info.ty).is_some()
@@ -172,13 +172,8 @@ impl Codegen {
                         // 不能把内容当嵌套列表铺进指针槽。
                         if Self::ptr_decay_literal(&info.ty, e) {
                             let base = self.data_section.len() as u64;
-                            let bytes = self.eval_const_expr(
-                                e,
-                                Some((base, None)),
-                                sz,
-                                &info.ty,
-                                false,
-                            );
+                            let bytes =
+                                self.eval_const_expr(e, Some((base, None)), sz, &info.ty, false);
                             self.data_section.extend_from_slice(&bytes);
                             for _ in bytes.len()..sz {
                                 self.data_section.push(0);

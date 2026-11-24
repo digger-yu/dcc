@@ -425,11 +425,7 @@ int main(void) {
 fn mno_sse_call_result_used_as_index_runtime() {
     let src = include_str!("../fixtures/c/per_cpu_call_index.c");
     for flag in ["-O0", "-O2"] {
-        let (out, exe) = run_compile_and_run_flags(
-            "mno-sse-call-index",
-            src,
-            &[flag, "-mno-sse"],
-        );
+        let (out, exe) = run_compile_and_run_flags("mno-sse-call-index", src, &[flag, "-mno-sse"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{flag} -mno-sse: 编译失败: {stderr}");
         let rc = run_exe(&exe);
@@ -1056,7 +1052,9 @@ fn kernel_style_header_compiler_types_preprocess_e2e() {
         "`__maybe_unused` 未按内核风格头展开: {text}"
     );
     assert!(
-        text.contains("__force int x") || text.contains("int x = 1;") || text.contains("int x = 1 ;"),
+        text.contains("__force int x")
+            || text.contains("int x = 1;")
+            || text.contains("int x = 1 ;"),
         "`__force` 应展开为空但保留声明: {text}"
     );
     let _ = fs::remove_dir_all(&root);
@@ -1065,11 +1063,8 @@ fn kernel_style_header_compiler_types_preprocess_e2e() {
 /// 内核风格头 rwonce.h 预处理：验证 READ_ONCE/WRITE_ONCE 宏展开。
 #[test]
 fn kernel_style_header_rwonce_preprocess_e2e() {
-    let root = std::env::temp_dir().join(format!(
-        "dcc-khdr-rwonce-{}-{}",
-        std::process::id(),
-        temp_tag()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("dcc-khdr-rwonce-{}-{}", std::process::id(), temp_tag()));
     write_kernel_style_headers(&root);
     let src = root.join("use_rwonce.c");
     let out = root.join("use_rwonce.i");
@@ -1091,15 +1086,9 @@ fn kernel_style_header_rwonce_preprocess_e2e() {
         .expect("run dcc -E");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "rwonce.h preprocess must succeed; stderr: {stderr}"
-    );
+    assert!(output.status.success(), "rwonce.h preprocess must succeed; stderr: {stderr}");
     let text = fs::read_to_string(&out).unwrap_or_default();
-    assert!(
-        text.contains("const volatile"),
-        "READ_ONCE 未展开成 volatile 读: {text}"
-    );
+    assert!(text.contains("const volatile"), "READ_ONCE 未展开成 volatile 读: {text}");
     assert!(
         text.contains("do {") || text.contains("while (0)"),
         "WRITE_ONCE 未展开成 do/while 语句: {text}"
@@ -1141,30 +1130,18 @@ fn kernel_style_header_autoconf_preprocess_e2e() {
         .expect("run dcc -E");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "autoconf.h preprocess must succeed; stderr: {stderr}"
-    );
+    assert!(output.status.success(), "autoconf.h preprocess must succeed; stderr: {stderr}");
     let text = fs::read_to_string(&out).unwrap_or_default();
-    assert!(
-        text.contains("return 12345;"),
-        "CONFIG_MTRR 已定义，应保留 #ifdef 分支: {text}"
-    );
-    assert!(
-        !text.contains("54321"),
-        "CONFIG_MTRR 已定义，#else 分支不应出现: {text}"
-    );
+    assert!(text.contains("return 12345;"), "CONFIG_MTRR 已定义，应保留 #ifdef 分支: {text}");
+    assert!(!text.contains("54321"), "CONFIG_MTRR 已定义，#else 分支不应出现: {text}");
     let _ = fs::remove_dir_all(&root);
 }
 
 /// 内核风格头依赖图：嵌套 include 闭包必须被 `-MMD` 完整记录。
 #[test]
 fn kernel_style_header_graph_dependency_closure() {
-    let root = std::env::temp_dir().join(format!(
-        "dcc-khdr-graph-{}-{}",
-        std::process::id(),
-        temp_tag()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("dcc-khdr-graph-{}-{}", std::process::id(), temp_tag()));
     write_kernel_style_headers(&root);
     let src = root.join("graph.c");
     let obj = root.join("graph.o");
@@ -1198,10 +1175,7 @@ fn kernel_style_header_graph_dependency_closure() {
         .expect("run dcc -MMD");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "header graph compile must succeed; stderr: {stderr}"
-    );
+    assert!(output.status.success(), "header graph compile must succeed; stderr: {stderr}");
     let dep_text = fs::read_to_string(&dep).unwrap_or_default();
     for header in ["autoconf.h", "compiler_types.h", "compiler_attributes.h"] {
         assert!(
@@ -1209,10 +1183,7 @@ fn kernel_style_header_graph_dependency_closure() {
             "depfile 应记录嵌套 include 闭包里的 {header}: {dep_text}"
         );
     }
-    assert!(
-        !dep_text.contains("/usr/src"),
-        "depfile 不得指向宿主第三方路径: {dep_text}"
-    );
+    assert!(!dep_text.contains("/usr/src"), "depfile 不得指向宿主第三方路径: {dep_text}");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1357,7 +1328,9 @@ int test_func(int x) { return x + 1; }
         "-pg -mfentry must emit __fentry__ (kbuild normal TU)"
     );
     assert!(
-        !obj_bytes.windows(b"mcount\0".len()).any(|w| w == b"mcount\0"),
+        !obj_bytes
+            .windows(b"mcount\0".len())
+            .any(|w| w == b"mcount\0"),
         "-pg -mfentry must not leave a plain mcount reference"
     );
     let _ = fs::remove_file(&src_path);
@@ -1451,11 +1424,7 @@ void handler(unsigned int i, cb_t c) { (void)c; }
 extern typeof(handler) handler;             /* EXPORT_SYMBOL_GPL 的展开形态 */
 ";
     let bytes = dcc_obj_bytes("export-typeof", source, &["-O2"]);
-    assert!(
-        bytes.len() > 64,
-        "typeof 重声明的 TU 应产出目标文件，实际 {} 字节",
-        bytes.len()
-    );
+    assert!(bytes.len() > 64, "typeof 重声明的 TU 应产出目标文件，实际 {} 字节", bytes.len());
 }
 
 /// `__bug_table` pushsection 区里的数字标签必须在函数级并行合并下保持命名空间唯一。
@@ -1491,10 +1460,7 @@ void f4(void) { bug_b(); bug_a(); bar(); }
     // -O2 且多函数 ⇒ 走 `emit_functions_parallel`；撞名正是在合并阶段暴露的。
     let bytes = dcc_obj_bytes("bug-annot-merge", source, &["-O2"]);
     let text = String::from_utf8_lossy(&bytes);
-    assert!(
-        text.contains("__bug_table"),
-        "并行合并后 __bug_table 区应仍然存在"
-    );
+    assert!(text.contains("__bug_table"), "并行合并后 __bug_table 区应仍然存在");
 }
 
 /// `-fstack-protector-strong` 的金丝雀失败路径（`call __stack_chk_fail`）不得被
@@ -1554,11 +1520,7 @@ int main(void)
 }
 ";
     // 判据一：编得过去（E1136 是硬错误，rc≠0 时 dcc_obj_bytes 当场变红）。
-    let bytes = dcc_obj_bytes(
-        "canary-noreturn-obj",
-        source,
-        &["-O2", "-fstack-protector-strong"],
-    );
+    let bytes = dcc_obj_bytes("canary-noreturn-obj", source, &["-O2", "-fstack-protector-strong"]);
     // 判据二：这个夹具**确实**走到了金丝雀路径，否则用例只是空跑。
     let text = String::from_utf8_lossy(&bytes);
     assert!(
@@ -1567,11 +1529,7 @@ int main(void)
     );
     // 判据三：行为与 gcc 一致（成功路径上的家确实没被这次调用毁掉）。
     for opt in ["-O0", "-O2", "-O3"] {
-        run_gcc_cross_check_opt(
-            "canary-noreturn-exec",
-            source,
-            &[opt, "-fstack-protector-strong"],
-        );
+        run_gcc_cross_check_opt("canary-noreturn-exec", source, &[opt, "-fstack-protector-strong"]);
     }
 }
 
@@ -1777,7 +1735,11 @@ long fake_key;
             continue;
         }
         // 格式: <addr> <flags> <section> <size> <name>
-        if let Some(sec) = toks[..toks.len() - 1].iter().rev().find(|t| t.starts_with('.')) {
+        if let Some(sec) = toks[..toks.len() - 1]
+            .iter()
+            .rev()
+            .find(|t| t.starts_with('.'))
+        {
             sym_section = sec.to_string();
         }
         break;
@@ -1870,7 +1832,9 @@ void caller(struct task_struct *task)
     let syms = String::from_utf8_lossy(&nm.stdout).to_string();
     for dead in ["sw_enabled", "key_false", "arch_static_branch"] {
         assert!(
-            !syms.lines().any(|l| l.split_whitespace().last() == Some(dead)),
+            !syms
+                .lines()
+                .any(|l| l.split_whitespace().last() == Some(dead)),
             "{dead} 仍留着 out-of-line 副本（说明 always_inline 没展开）:\n{syms}"
         );
     }
@@ -1974,11 +1938,8 @@ int prpsinfo_probe(void)
 #[cfg(unix)]
 fn cf_protection_emits_endbr64_after_patchable_prefix() {
     let src = std::env::temp_dir().join(format!("dcc-endbr-{}.c", std::process::id()));
-    fs::write(
-        &src,
-        "int f(int x) { return x + 1; }\nint g(void) { return f(2); }\n",
-    )
-    .expect("write endbr fixture");
+    fs::write(&src, "int f(int x) { return x + 1; }\nint g(void) { return f(2); }\n")
+        .expect("write endbr fixture");
     let dir = std::env::temp_dir();
     let build = |tag: &str, extra: &[&str]| -> String {
         let obj = dir.join(format!("dcc-endbr-{}-{}.o", std::process::id(), tag));
@@ -1990,11 +1951,7 @@ fn cf_protection_emits_endbr64_after_patchable_prefix() {
             .arg(&src)
             .output()
             .expect("run dcc");
-        assert!(
-            out.status.success(),
-            "{tag} 编译失败: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&out.stderr));
         let dis = Command::new("objdump")
             .arg("-d")
             .arg(&obj)
@@ -2016,18 +1973,11 @@ fn cf_protection_emits_endbr64_after_patchable_prefix() {
             "{sym} 入口第一条指令不是 endbr64（实际 {next}）:\n{ibt}"
         );
     }
-    assert_eq!(
-        ibt.matches("endbr64").count(),
-        2,
-        "endbr64 条数应等于函数个数:\n{ibt}"
-    );
+    assert_eq!(ibt.matches("endbr64").count(), 2, "endbr64 条数应等于函数个数:\n{ibt}");
     // 判据二：没传 -fcf-protection、或显式 none，都不许凭空发 endbr64（否则普通产物字节会变）。
     let plain = build("plain", &["-fpatchable-function-entry=16,16"]);
     assert_eq!(plain.matches("endbr64").count(), 0, "未开启 CFI 却发了 endbr64:\n{plain}");
-    let none = build(
-        "none",
-        &["-fcf-protection=none", "-fpatchable-function-entry=16,16"],
-    );
+    let none = build("none", &["-fcf-protection=none", "-fpatchable-function-entry=16,16"]);
     assert_eq!(none.matches("endbr64").count(), 0, "none 档却发了 endbr64:\n{none}");
     let _ = fs::remove_file(&src);
 }
@@ -2084,10 +2034,7 @@ void foo(struct pt_regs *r) { call_on_stack(0x1000, r, 3, 4); }
         .output()
         .expect("run dcc");
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(
-        out.status.success(),
-        "call_on_stack 形状编不过（GP 池耗尽）: {stderr}"
-    );
+    assert!(out.status.success(), "call_on_stack 形状编不过（GP 池耗尽）: {stderr}");
     let dis = Command::new("objdump")
         .arg("-d")
         .arg(&obj)
@@ -2099,7 +2046,9 @@ void foo(struct pt_regs *r) { call_on_stack(0x1000, r, 3, 4); }
     let lines: Vec<&str> = text.lines().collect();
     let mut checked = false;
     for (i, line) in lines.iter().enumerate() {
-        let Some(p) = line.find("%rsp,(") else { continue };
+        let Some(p) = line.find("%rsp,(") else {
+            continue;
+        };
         let rest = &line[p + "%rsp,(".len()..];
         let Some(q) = rest.find(')') else { continue };
         let store_reg = &rest[..q];
@@ -2145,12 +2094,8 @@ void *alloc_like(unsigned long n)
 		_res; });
 }
 "#;
-    let (output, bytes) = run_compile_object_env(
-        "typeof-block-extern",
-        source,
-        "-O2",
-        &[("DCC_NO_PARALLEL", "1")],
-    );
+    let (output, bytes) =
+        run_compile_object_env("typeof-block-extern", source, "-O2", &[("DCC_NO_PARALLEL", "1")]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert!(
@@ -2325,8 +2270,7 @@ int main(void) { return stmt_expr_sites(); }
         .collect();
     assert!(dup.is_empty(), "check 被发成了独立副本（里层调用点未展开）: {dup:?}");
     // if 条件 / 声明初值 / 表达式位置三处都走同一条下探，值必须与 gcc 一致（两侧同 -O2）
-    let code =
-        run_gcc_cross_check_both_opts("forced-inline-stmt-expr", source, &["-O2"], &["-O2"]);
+    let code = run_gcc_cross_check_both_opts("forced-inline-stmt-expr", source, &["-O2"], &["-O2"]);
     assert_eq!(code, 6, "语句表达式里的展开在三种位置上都必须与 gcc 同值");
 }
 
@@ -2404,7 +2348,10 @@ int main(void) { return asm_call_guard(7, 1000); }
     let mut pushed = 0usize;
     let mut popped = 0usize;
     let mut seen_call = false;
-    for l in lines[start + 1..].iter().take_while(|l| !l.trim().is_empty()) {
+    for l in lines[start + 1..]
+        .iter()
+        .take_while(|l| !l.trim().is_empty())
+    {
         let m = l.split_whitespace().nth(1).unwrap_or("");
         if m == "call" || m == "callq" {
             seen_call = true;
@@ -2418,10 +2365,7 @@ int main(void) { return asm_call_guard(7, 1000); }
             popped += 1;
         }
     }
-    assert!(
-        seen_call,
-        "asm_call_guard 里没发出 call（asm 模板没被编出来）:\n{text}"
-    );
+    assert!(seen_call, "asm_call_guard 里没发出 call（asm 模板没被编出来）:\n{text}");
     assert!(
         pushed >= 1 && popped >= 1,
         "call 前没插守护（push={pushed} pop={popped}），延伸池家会被这次调用毁掉"
@@ -2515,14 +2459,8 @@ u16 inw_lit(void) { u16 v; __asm__ volatile("inw %w1, %w0" : "=a"(v) : "Nd"(0x43
         .output()
         .expect("run dcc");
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(
-        output.status.success(),
-        "端口常量 + `%wN` 必须能编，stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("port operand"),
-        "`in`/`out` 的立即端口又被拒了:\n{stderr}"
-    );
+    assert!(output.status.success(), "端口常量 + `%wN` 必须能编，stderr:\n{stderr}");
+    assert!(!stderr.contains("port operand"), "`in`/`out` 的立即端口又被拒了:\n{stderr}");
     let dis = Command::new("objdump")
         .arg("-d")
         .arg(&obj)
@@ -2534,10 +2472,7 @@ u16 inw_lit(void) { u16 v; __asm__ volatile("inw %w1, %w0" : "=a"(v) : "Nd"(0x43
     // 与 GAS/gcc 逐字节同口径：`out %al,$0x21` = e6 21，`in $0x21,%al` = e4 21，
     // `in $0x43,%ax` = 66 e5 43（16 位带 0x66 前缀）。
     for needle in ["e6 21", "e4 21", "66 e5 43"] {
-        assert!(
-            text.contains(needle),
-            "产物里缺 {needle} 这条编码，objdump 实际:\n{text}"
-        );
+        assert!(text.contains(needle), "产物里缺 {needle} 这条编码，objdump 实际:\n{text}");
     }
 }
 
@@ -2581,12 +2516,8 @@ int use_rt(long nr, const ul *a) { if (ta(nr, a)) return 1; return 0; }
 static inline int wrap(long bit, const volatile ul *w) { return ta(bit, w); }
 int use_lit(const ul *a) { return wrap(5, a); }
 "#;
-    let (output, bytes) = run_compile_object_env(
-        "constant-p-ternary",
-        source,
-        "-O2",
-        &[("DCC_NO_PARALLEL", "1")],
-    );
+    let (output, bytes) =
+        run_compile_object_env("constant-p-ternary", source, "-O2", &[("DCC_NO_PARALLEL", "1")]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert!(
@@ -2616,10 +2547,7 @@ int use_lit(const ul *a) { return wrap(5, a); }
         .take_while(|l| !l.starts_with("0000"))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        body.contains("bt"),
-        "`use_rt` 该走运行时 `bt` 那一支，实际:\n{body}"
-    );
+    assert!(body.contains("bt"), "`use_rt` 该走运行时 `bt` 那一支，实际:\n{body}");
     assert!(
         !body.contains("testb"),
         "`use_rt` 里出现了只有常量分支才有的 `testb $imm`:\n{body}"
@@ -2704,10 +2632,8 @@ fn builtin_constant_p_ignores_switch_case_inlined_writes() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert!(!bytes.is_empty(), "object empty");
-    let obj = std::env::temp_dir().join(format!(
-        "dcc-constp-switch-case-write-{}.o",
-        std::process::id()
-    ));
+    let obj =
+        std::env::temp_dir().join(format!("dcc-constp-switch-case-write-{}.o", std::process::id()));
     fs::write(&obj, &bytes).expect("write object back for nm");
     let und = Command::new("nm").arg("-u").arg(&obj).output().expect("nm");
     let _ = fs::remove_file(&obj);
@@ -2769,10 +2695,8 @@ fn field_mask_guard_folds_for_multi_value_constant_mask() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert!(!bytes.is_empty(), "object empty");
-    let obj = std::env::temp_dir().join(format!(
-        "dcc-field-mask-multi-value-{}.o",
-        std::process::id()
-    ));
+    let obj =
+        std::env::temp_dir().join(format!("dcc-field-mask-multi-value-{}.o", std::process::id()));
     fs::write(&obj, &bytes).expect("write object back for nm");
     let und = Command::new("nm").arg("-u").arg(&obj).output().expect("nm");
     let _ = fs::remove_file(&obj);
@@ -2860,15 +2784,16 @@ void f(void)
     // 替换节里那条 `jmp` 的目标在 `.text`，必须在**它自己那张重定位表里**留下一条 PC32；
     // 回归时的形状是「`.rela.altinstr_replacement` 整张表不存在」，所以判据要卡在
     // 「表头之后的行里能找到 R_X86_64_PC32」，不能全文件扫（那里哪里都有 PC32）。
-    let after = text
-        .find(".rela.altinstr_replacement")
-        .unwrap_or_else(|| panic!("产物里没有 .rela.altinstr_replacement，跨节跳转被写死了位移:\n{text}"));
+    let after = text.find(".rela.altinstr_replacement").unwrap_or_else(|| {
+        panic!("产物里没有 .rela.altinstr_replacement，跨节跳转被写死了位移:\n{text}")
+    });
     let sec_relocs = &text[after..];
     assert!(
         sec_relocs
             .lines()
             .skip(1)
-            .take_while(|l| !l.trim().is_empty() && !l.starts_with("重定位节")
+            .take_while(|l| !l.trim().is_empty()
+                && !l.starts_with("重定位节")
                 && !l.starts_with("Relocation section"))
             .any(|l| l.contains("R_X86_64_PC32")),
         "`.rela.altinstr_replacement` 里没有 PC32 重定位（跳转被写死）:\n{text}"
@@ -2898,12 +2823,8 @@ void f(void)
 		::: "memory");
 }
 "#;
-    let (output, bytes) = run_compile_object_env(
-        "extable-paren-label",
-        source,
-        "-O2",
-        &[("DCC_NO_PARALLEL", "1")],
-    );
+    let (output, bytes) =
+        run_compile_object_env("extable-paren-label", source, "-O2", &[("DCC_NO_PARALLEL", "1")]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert!(!bytes.is_empty(), "object empty");
@@ -3452,7 +3373,10 @@ const struct outer o = { .in = &(struct inner){ .p = &real } };\n";
         .expect("objdump");
     let text = String::from_utf8_lossy(&rel.stdout).to_string();
     let _ = fs::remove_file(&obj);
-    let rodata_part = text.split("RELOCATION RECORDS FOR [.rodata]").nth(1).unwrap_or("");
+    let rodata_part = text
+        .split("RELOCATION RECORDS FOR [.rodata]")
+        .nth(1)
+        .unwrap_or("");
     let rodata_part = rodata_part
         .split("RELOCATION RECORDS FOR [")
         .next()
@@ -3494,7 +3418,10 @@ int use(void) { return tab[0] != 0; }\n";
         .expect("objdump");
     let text = String::from_utf8_lossy(&rel.stdout).to_string();
     let _ = fs::remove_file(&obj);
-    let data_part = text.split("RELOCATION RECORDS FOR [.data]").nth(1).unwrap_or("");
+    let data_part = text
+        .split("RELOCATION RECORDS FOR [.data]")
+        .nth(1)
+        .unwrap_or("");
     let data_part = data_part
         .split("RELOCATION RECORDS FOR [")
         .next()
@@ -3637,7 +3564,11 @@ __export_symbol_exported_fn:\\n\
         "导出条目夹具应能编: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let secs = Command::new("readelf").arg("-SW").arg(&obj).output().expect("readelf -SW");
+    let secs = Command::new("readelf")
+        .arg("-SW")
+        .arg(&obj)
+        .output()
+        .expect("readelf -SW");
     let secs_text = String::from_utf8_lossy(&secs.stdout).to_string();
     // `.export_symbol` 的节号：符号条目的 Ndx 列必须是它，不能落到 .text。
     let sec_index = secs_text
@@ -3650,12 +3581,18 @@ __export_symbol_exported_fn:\\n\
             (f.next()? == ".export_symbol").then(|| idx.parse::<u32>().ok())?
         })
         .expect("`.export_symbol` 节应存在");
-    let syms = Command::new("readelf").arg("-sW").arg(&obj).output().expect("readelf -sW");
+    let syms = Command::new("readelf")
+        .arg("-sW")
+        .arg(&obj)
+        .output()
+        .expect("readelf -sW");
     let syms_text = String::from_utf8_lossy(&syms.stdout).to_string();
     let line = syms_text
         .lines()
         .find(|l| l.contains("__export_symbol_exported_fn"))
-        .unwrap_or_else(|| panic!("只定义不引用的 asm 标号不进 symtab，modpost 认不出导出条目:\n{syms_text}"));
+        .unwrap_or_else(|| {
+            panic!("只定义不引用的 asm 标号不进 symtab，modpost 认不出导出条目:\n{syms_text}")
+        });
     let f: Vec<&str> = line.split_whitespace().collect();
     // Num: Value Size Type Bind Vis Ndx Name → 这条链上字段下标固定。
     assert!(
@@ -3728,7 +3665,11 @@ int dense_call(int x) { return dense(x); }
             .arg(&src)
             .output()
             .expect("run dcc");
-        assert!(out.status.success(), "编译失败({extra:?}): {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "编译失败({extra:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rel = Command::new("objdump")
             .arg("-r")
             .arg(obj)
@@ -3773,10 +3714,7 @@ fn bitfield_const_encode_folds_traps_away() {
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
         let und = elf64_undefined_symbols(&bytes);
-        let kept: Vec<&String> = und
-            .iter()
-            .filter(|n| n.starts_with("trap_"))
-            .collect();
+        let kept: Vec<&String> = und.iter().filter(|n| n.starts_with("trap_")).collect();
         assert_eq!(
             kept.len(),
             1,
@@ -3901,7 +3839,9 @@ fn once_key_asm_immediate_targets_mangled_static() {
             "{flag}: `__jump_table` 条目应当有 1 条重定位，实际 {} 条",
             rela.len()
         );
-        let target = syms.get(rela[0].1 as usize).expect("jump_table 重定位的符号存在");
+        let target = syms
+            .get(rela[0].1 as usize)
+            .expect("jump_table 重定位的符号存在");
         assert!(
             target.name.ends_with("___once_key") && target.shndx != 0,
             "{flag}: `__jump_table` 条目应指向已定义的 static 键（mangled 名），\
@@ -3922,12 +3862,9 @@ fn once_key_asm_immediate_targets_mangled_static() {
 #[cfg(unix)]
 fn fallthrough_gnu_attr_double_underscore_is_recognized() {
     let src = include_str!("../fixtures/c/fallthrough_gnu_attr_double_underscore.c");
-    let (out, obj) = run_object_test_flags("ftattr", src, &["-O2", "-Wall", "-Wimplicit-fallthrough"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let (out, obj) =
+        run_object_test_flags("ftattr", src, &["-O2", "-Wall", "-Wimplicit-fallthrough"]);
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_file(&obj);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let n = err.matches("W0501").count();
@@ -3946,13 +3883,9 @@ fn fallthrough_gnu_attr_double_underscore_is_recognized() {
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("--> "))
         // 形式是 `…/<名>.c:行:列`：从右往左第三段才是行号（rsplitn(3) 的 [1]）。
-        .filter_map(|l| l.rsplitn(3, ':').nth(1)?.parse().ok())
+        .filter_map(|l| l.rsplit(':').nth(1)?.parse().ok())
         .collect();
-    assert_eq!(
-        reported.len(),
-        1,
-        "W0501 的位置行应当只有一条，实际: {reported:?}\n{err}"
-    );
+    assert_eq!(reported.len(), 1, "W0501 的位置行应当只有一条，实际: {reported:?}\n{err}");
     assert!(
         reported[0] >= bug_line,
         "唯一那条 W0501 指向第 {} 行，不在没标记的 f_real_bug（自第 {bug_line} 行起）里 —— \
@@ -3974,11 +3907,7 @@ fn fallthrough_inside_macro_body_is_recognized() {
     let src = include_str!("../fixtures/c/fallthrough_inside_macro_body.c");
     let (out, obj) =
         run_object_test_flags("ftmacro", src, &["-O2", "-Wall", "-Wimplicit-fallthrough"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_file(&obj);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(
@@ -3994,7 +3923,7 @@ fn fallthrough_inside_macro_body_is_recognized() {
     let reported: Vec<usize> = err
         .lines()
         .filter_map(|l| l.trim_start().strip_prefix("--> "))
-        .filter_map(|l| l.rsplitn(3, ':').nth(1)?.parse().ok())
+        .filter_map(|l| l.rsplit(':').nth(1)?.parse().ok())
         .collect();
     assert_eq!(reported.len(), 1, "W0501 的位置行应当只有一条，实际: {reported:?}\n{err}");
     assert!(
@@ -4094,20 +4023,13 @@ fn has_attribute_accepts_reserved_identifier_spelling() {
         .arg(&sp)
         .output()
         .expect("run dcc -E");
-    assert!(
-        output.status.success(),
-        "-E 失败: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "-E 失败: {}", String::from_utf8_lossy(&output.stderr));
     let pp = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
         pp.contains("int yes_us;"),
         "`__has_attribute(__fallthrough__)` 被判成不支持，内核会退到注释后备支:\n{pp}"
     );
-    assert!(
-        !pp.contains("int no_us;"),
-        "取错了 #if 分支（该走属性支）:\n{pp}"
-    );
+    assert!(!pp.contains("int no_us;"), "取错了 #if 分支（该走属性支）:\n{pp}");
     assert!(
         !pp.contains("int mismatch;"),
         "裸名与两侧下划线名答案不一致（同一属性的两种写法）:\n{pp}"
@@ -4117,15 +4039,13 @@ fn has_attribute_accepts_reserved_identifier_spelling() {
         src,
         &["-O2", "-std=gnu11", "-Wall", "-Wimplicit-fallthrough"],
     );
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_file(&obj);
     let _ = fs::remove_file(&sp);
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr).matches("W0501").count(),
+        String::from_utf8_lossy(&out.stderr)
+            .matches("W0501")
+            .count(),
         0,
         "宏体里的 `fallthrough;`（展开成 __attribute((__fallthrough__))）没被认出:\n{}",
         String::from_utf8_lossy(&out.stderr)
@@ -4169,11 +4089,13 @@ fn same_tu_empty_void_call_is_absorbed_but_not_over_absorbed() {
             .iter()
             .filter_map(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name.clone()))
             .collect();
-        let n_end = names.iter().filter(|n| *n == "probe_only_declared_end").count();
+        let n_end = names
+            .iter()
+            .filter(|n| *n == "probe_only_declared_end")
+            .count();
         let n_decl = names.iter().filter(|n| *n == "probe_only_declared").count();
         assert_eq!(
-            n_end,
-            0,
+            n_end, 0,
             "{flag}: 空体调用没被吸收 —— 只有被吸收那次用到 `_end` 数组，它还留着 \
             {n_end} 条重定位（现场后果就是链接期 undefined reference）"
         );
@@ -4233,8 +4155,7 @@ fn dead_else_if_arm_is_collapsed_and_live_one_is_taken() {
         let rc = run_exe(&exe);
         let _ = fs::remove_file(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{flag}: 分支选择被改坏（退出码 1=恒假 else-if 没塌、2=恒真 else-if 没选中、\
              3=连塌两跳后的值不对），实际 {rc}"
         );
@@ -4253,11 +4174,7 @@ fn implicit_fallthrough_matches_gcc_shape_by_shape() {
     let src = include_str!("../fixtures/c/fallthrough_gcc_parity_shapes.c");
     let (out, obj) =
         run_object_test_flags("ftshapes", src, &["-O0", "-Wall", "-Wimplicit-fallthrough"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let _ = fs::remove_file(&obj);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     // 只取紧跟在 W0501 之后的那一行 `--> 路径:行:列`：别的警告也带 `-->`（比如
@@ -4271,7 +4188,10 @@ fn implicit_fallthrough_matches_gcc_shape_by_shape() {
         }
         if pending {
             if let Some(rest) = l.trim_start().strip_prefix("--> ") {
-                if let Some(ln) = rest.rsplitn(3, ':').nth(1).and_then(|v| v.parse::<usize>().ok())
+                if let Some(ln) = rest
+                    .rsplit(':')
+                    .nth(1)
+                    .and_then(|v| v.parse::<usize>().ok())
                 {
                     lines.push(ln);
                 }
@@ -4281,8 +4201,10 @@ fn implicit_fallthrough_matches_gcc_shape_by_shape() {
     }
     let nth = |fn_name: &str| -> usize {
         src.lines()
-            .position(|l| l.starts_with(&format!("int {fn_name}("))
-                || l.starts_with(&format!("void {fn_name}(")))
+            .position(|l| {
+                l.starts_with(&format!("int {fn_name}("))
+                    || l.starts_with(&format!("void {fn_name}("))
+            })
             .unwrap_or_else(|| panic!("夹具里应有 {fn_name}"))
             + 1
     };
@@ -4322,10 +4244,7 @@ fn implicit_fallthrough_matches_gcc_shape_by_shape() {
         !err.contains("W1015"),
         "`__builtin_trap()` 不该报「返回类型未知」（它没有声明可写）:\n{err}"
     );
-    assert!(
-        !err.contains("W0502"),
-        "不该出现 misplaced fallthrough 警告:\n{err}"
-    );
+    assert!(!err.contains("W0502"), "不该出现 misplaced fallthrough 警告:\n{err}");
 }
 
 /// 块级 `const` 出块后不得继续遮蔽同名变量。现场（实测 `mm/compaction.c:643`）：函数
@@ -4349,8 +4268,7 @@ fn block_scoped_const_does_not_leak_out_of_its_block() {
         let rc = run_exe(&exe);
         let _ = fs::remove_file(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{flag}: 赋值落错了对象（退出码 1=块内读错, 2=出块后写错, 3=兄弟块串了, \
              4=嵌套块写错），实际 {rc}"
         );
@@ -4412,8 +4330,7 @@ fn named_struct_field_may_share_a_typedef_name() {
         let rc = run_exe(&exe);
         let _ = fs::remove_file(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{flag}: 偏移/布局与 gcc 实测不一致（退出码 1-8=具名成员的 size/offset/读写, \
              9-11=匿名内联体的展平对照），实际 {rc}"
         );
@@ -4681,10 +4598,7 @@ char *get_taint_buf(void) { return taint_buf; }
 fn compound_literal_key_does_not_expand_recursive_struct_graph() {
     let mut src = String::from("struct L0 { int x; };\n");
     for i in 1..=12 {
-        src.push_str(&format!(
-            "struct L{i} {{ struct L{} *p0, *p1, *p2, *p3; }};\n",
-            i - 1
-        ));
+        src.push_str(&format!("struct L{i} {{ struct L{} *p0, *p1, *p2, *p3; }};\n", i - 1));
     }
     src.push_str(
         r#"
@@ -4720,10 +4634,7 @@ int main(void) {
         .get(hit.1 as usize)
         .map(|s| s.name.as_str())
         .unwrap_or("<符号索引越界>");
-    assert_eq!(
-        target, lit.name,
-        "h.p 应指向复合字面量匿名对象，实际指向 {target}"
-    );
+    assert_eq!(target, lit.name, "h.p 应指向复合字面量匿名对象，实际指向 {target}");
 
     let (out, exe) = run_compile_and_run_flags("cmplit-recursive-types-run", &src, &["-O2"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -4811,27 +4722,38 @@ int f(void) { return __mod_table[0]; }
 "#;
     let bytes = dcc_obj_bytes("static-alias", src, &["-O2"]);
     let syms = elf64_syms_by_type(&bytes);
-    let table = syms
-        .iter()
-        .find(|s| s.name == "table")
-        .unwrap_or_else(|| panic!("没有 table 符号；符号表: {:?}", syms.iter().map(|s| &s.name).collect::<Vec<_>>()));
+    let table = syms.iter().find(|s| s.name == "table").unwrap_or_else(|| {
+        panic!(
+            "没有 table 符号；符号表: {:?}",
+            syms.iter().map(|s| &s.name).collect::<Vec<_>>()
+        )
+    });
     let aliases: Vec<_> = syms.iter().filter(|s| s.name == "__mod_table").collect();
     assert_eq!(
         aliases.len(),
         1,
         "static 别名只应有一个符号，实际 {} 个：{:?}",
         aliases.len(),
-        aliases.iter().map(|s| (s.bind, s.stype, s.shndx, s.value)).collect::<Vec<_>>()
+        aliases
+            .iter()
+            .map(|s| (s.bind, s.stype, s.shndx, s.value))
+            .collect::<Vec<_>>()
     );
     let alias = aliases[0];
     assert_eq!(alias.bind, 0, "static 别名必须是 STB_LOCAL，实际 bind={}", alias.bind);
-    assert_eq!(alias.stype, 1 /* STT_OBJECT */, "别名应是对象符号，实际 stype={}", alias.stype);
+    assert_eq!(
+        alias.stype, 1, /* STT_OBJECT */
+        "别名应是对象符号，实际 stype={}",
+        alias.stype
+    );
     assert_eq!(alias.shndx, table.shndx, "别名应与目标同节（不得另建 .bss 实体）");
     assert_eq!(alias.value, table.value, "别名应与目标同地址");
     assert_eq!(alias.size, table.size, "别名应与目标同大小");
     let secs = elf64_section_names(&bytes);
     assert!(
-        !secs.iter().any(|n| n.starts_with(".bss.") || n.contains("__mod_table")),
+        !secs
+            .iter()
+            .any(|n| n.starts_with(".bss.") || n.contains("__mod_table")),
         "别名不应产生存储节；节名: {secs:?}"
     );
 }
@@ -4854,7 +4776,12 @@ int g(void) { return alias_var; }
     let alias = syms
         .iter()
         .find(|s| s.name == "alias_var")
-        .unwrap_or_else(|| panic!("extern 别名没有登记符号；符号表: {:?}", syms.iter().map(|s| &s.name).collect::<Vec<_>>()));
+        .unwrap_or_else(|| {
+            panic!(
+                "extern 别名没有登记符号；符号表: {:?}",
+                syms.iter().map(|s| &s.name).collect::<Vec<_>>()
+            )
+        });
     assert_eq!(alias.bind, 1 /* STB_GLOBAL */, "外部别名应是 GLOBAL，bind={}", alias.bind);
     assert_eq!(alias.shndx, 0 /* SHN_UNDEF */, "外部别名应是 UND，shndx={}", alias.shndx);
     let relas = elf64_rela(&bytes, ".rela.text");
@@ -4891,11 +4818,8 @@ int g(void) { return alias_var; }
 #[cfg(unix)]
 fn is_enabled_false_guarded_tail_behind_negated_helper_is_dropped() {
     let src = include_str!("../fixtures/c/is_enabled_false_negated_helper.c");
-    let (out, obj) = run_object_test_flags(
-        "is-enabled-negated-helper",
-        src,
-        &["-O2", "-std=gnu11"],
-    );
+    let (out, obj) =
+        run_object_test_flags("is-enabled-negated-helper", src, &["-O2", "-std=gnu11"]);
     assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
@@ -5016,8 +4940,7 @@ fn kernel_runtime_const_pushsection_reloc_shape() {
         assert_eq!(s.sh_size, 4, "{sec_name} 本 TU 只有一处引用，应恰好 4 字节");
         let payload = elf64_section_data(&obj, sec_name).expect("section payload");
         assert_eq!(
-            payload,
-            &[0u8; 4],
+            payload, &[0u8; 4],
             "{sec_name} 的初值必须全 0：位移完全由重定位给出（否则运行期会把两次位移叠加）"
         );
 
@@ -5030,10 +4953,7 @@ fn kernel_runtime_const_pushsection_reloc_shape() {
         assert_eq!(r.sh_type, 4, "{rela_name} 必须是 SHT_RELA");
         assert_eq!(r.sh_entsize, 24, "{rela_name} 的 sh_entsize 必须是 Elf64_Rela 的 24");
         assert_eq!(r.sh_size, 24, "{rela_name} 应恰好一条重定位");
-        assert_eq!(
-            r.sh_info as usize, si,
-            "{rela_name} 的 sh_info 必须指向目标节 {sec_name}"
-        );
+        assert_eq!(r.sh_info as usize, si, "{rela_name} 的 sh_info 必须指向目标节 {sec_name}");
         let link = &shdrs[r.sh_link as usize];
         assert_eq!(
             link.sh_type, 2,
@@ -5067,7 +4987,11 @@ fn kernel_runtime_const_pushsection_reloc_shape() {
                 .unwrap_or_else(|| panic!("gcc 产物缺少 `{sec_name}`；实际节: {gnames:?}"));
             let gs = &gshdrs[gsi];
             assert_eq!(gs.sh_type, s.sh_type, "{sec_name} 的节类型与 gcc 不一致");
-            assert_eq!(gs.sh_flags & 0x2, s.sh_flags & 0x2, "{sec_name} 的 SHF_ALLOC 与 gcc 不一致");
+            assert_eq!(
+                gs.sh_flags & 0x2,
+                s.sh_flags & 0x2,
+                "{sec_name} 的 SHF_ALLOC 与 gcc 不一致"
+            );
             assert_eq!(gs.sh_addralign, s.sh_addralign, "{sec_name} 的 sh_addralign 与 gcc 不一致");
             assert_eq!(gs.sh_size, s.sh_size, "{sec_name} 的尺寸与 gcc 不一致");
             let grelas = elf64_rela(gcc, &rela_name);
@@ -5121,7 +5045,7 @@ fn kernel_empty_tu_has_no_empty_rela_sections() {
     assert!(!shdrs.is_empty(), "空 TU 产物解析失败");
     let names: Vec<&str> = shdrs.iter().map(|s| s.name.as_str()).collect();
     assert!(
-        !names.iter().any(|n| *n == ".rela.text"),
+        !names.contains(&".rela.text"),
         "空 TU 不得发出 `.rela.text`（GAS 同形）；实际节: {names:?}"
     );
     for (i, s) in shdrs.iter().enumerate() {
@@ -5140,8 +5064,11 @@ fn kernel_empty_tu_has_no_empty_rela_sections() {
     // 反向对照：真正有 text 重定位的 TU 必须照旧发出 `.rela.text`。
     let src2 = dir.join(format!("dcc-rela-tu-{tag}.c"));
     let obj2 = dir.join(format!("dcc-rela-tu-{tag}.o"));
-    fs::write(&src2, "extern int dcc_rela_target;\nint dcc_rela_read(void) { return dcc_rela_target; }\n")
-        .expect("write rela TU");
+    fs::write(
+        &src2,
+        "extern int dcc_rela_target;\nint dcc_rela_read(void) { return dcc_rela_target; }\n",
+    )
+    .expect("write rela TU");
     let out2 = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-O2", "-c", "-o"])
         .arg(&obj2)

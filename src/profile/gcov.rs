@@ -399,7 +399,13 @@ fn counter_array_decl(total: usize, span: Span) -> Decl {
 }
 
 /// standalone: 把 `__dcc_gcov_counter_inc(idx)` 换成 `__dcc_gcov_counters[idx]++`。
-fn insert_counter_bump(body: &mut Option<crate::ast::Block>, pos: usize, idx: u32, total: usize, span: &Span) {
+fn insert_counter_bump(
+    body: &mut Option<crate::ast::Block>,
+    pos: usize,
+    idx: u32,
+    total: usize,
+    span: &Span,
+) {
     let Some(b) = body else { return };
     let arr = Expr::Ident {
         name: Ident {

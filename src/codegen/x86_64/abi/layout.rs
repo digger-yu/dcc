@@ -613,8 +613,7 @@ impl LayoutMap {
         );
         assert!(
             self.bf_rmw_reserve <= 0
-                || off <= self.bf_rmw_band_top
-                && off >= self.bf_rmw_band_top - self.bf_rmw_reserve,
+                || off <= self.bf_rmw_band_top && off >= self.bf_rmw_band_top - self.bf_rmw_reserve,
             "位域 RMW 槽探出本带：depth={depth} slot={slot_idx} 落在 {off}，而带区间是 \
              [{}, {}]（reserve={}B）—— 链深度算少了",
             self.bf_rmw_band_top - self.bf_rmw_reserve,
@@ -707,7 +706,12 @@ mod tests {
         // 与旧口径的 48+8t 逐字节相等（48 = 16+32），所以本用例仍然逐字节等于搬迁前。
         // cs 个数是计划位图的 popcount，本用例给满 4 个。
         let hdr = 48 + 3 * 8; // 72
-        let raw = 80 + hdr + 64 + 0 + 8 + CX_FRAME_BAND + 176 + BOTTOM_PAD + 512
+        let raw = (80 + hdr + 64)
+            + 8
+            + CX_FRAME_BAND
+            + 176
+            + BOTTOM_PAD
+            + 512
             + BF_RMW_RESERVE
             + 256
             + 176;
@@ -745,8 +749,7 @@ mod tests {
             for slot in 0..3 {
                 let off = l.bf_rmw_slot(depth, slot) as i64;
                 assert!(
-                    off > l.bf_rmw_band_top - l.bf_rmw_reserve
-                        && off <= l.bf_rmw_band_top,
+                    off > l.bf_rmw_band_top - l.bf_rmw_reserve && off <= l.bf_rmw_band_top,
                     "depth={depth} slot={slot} 落在带外：{off} vs 带 [{}, {}]",
                     l.bf_rmw_band_top - l.bf_rmw_reserve,
                     l.bf_rmw_band_top
@@ -1093,11 +1096,7 @@ mod tests {
         assert_eq!(LayoutMap::hdr_of(0, 0, true), 16, "无 cs 无 temp：canary 格 + 变量区第一槽");
         assert_eq!(LayoutMap::hdr_of(0, 4, true), 48, "cs=4 时与旧口径 48 同值");
         assert_eq!(LayoutMap::hdr_of(2, 4, true), 64);
-        assert_eq!(
-            LayoutMap::hdr_of(0, 0, false),
-            8,
-            "没有金丝雀/跳表基址的函数不付帧顶那一格"
-        );
+        assert_eq!(LayoutMap::hdr_of(0, 0, false), 8, "没有金丝雀/跳表基址的函数不付帧顶那一格");
         assert_eq!(LayoutMap::hdr_of(2, 4, false), 56);
         let p = FramePlan {
             temp_slots: 7,

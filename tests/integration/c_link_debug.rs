@@ -809,7 +809,11 @@ int use(void) { return w_pre_type() + w_after_type() + *w_after_star() + w_decl_
         .output()
         .expect("run dcc -c");
     assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
-    let readelf = Command::new("readelf").args(["-sW"]).arg(&op).output().expect("readelf");
+    let readelf = Command::new("readelf")
+        .args(["-sW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let syms = String::from_utf8_lossy(&readelf.stdout).to_string();
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
@@ -860,7 +864,11 @@ int use(int x) { return f1(x) + f2(x); }
     let bytes = fs::read(&op).expect("read .o");
     let secs = elf64_sections(&bytes);
     let bss_size = secs.get(".bss").map(|s| s.2).unwrap_or(0);
-    let readelf = Command::new("readelf").args(["-sW"]).arg(&op).output().expect("readelf");
+    let readelf = Command::new("readelf")
+        .args(["-sW"])
+        .arg(&op)
+        .output()
+        .expect("readelf");
     let syms = String::from_utf8_lossy(&readelf.stdout).to_string();
     let _ = fs::remove_file(&sp);
     let _ = fs::remove_file(&op);
@@ -894,8 +902,7 @@ fn extern_redeclaration_after_definition_keeps_definition() {
             .output()
             .expect("readelf");
         let syms = String::from_utf8_lossy(&readelf.stdout).to_string();
-        syms
-            .lines()
+        syms.lines()
             .find(|l| l.split_whitespace().last() == Some(name))
             .unwrap_or_else(|| panic!("{name} 应出现在符号表: {syms}"))
             .to_string()
@@ -947,11 +954,7 @@ fn extern_redeclaration_after_definition_keeps_definition() {
             .arg(&sp)
             .output()
             .expect("run dcc -c");
-        assert!(
-            out.status.success(),
-            "{tag} compile: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{tag} compile: {}", String::from_utf8_lossy(&out.stderr));
         let line = sym_line(&op, name);
         // TLS 对象的符号类型是 TLS（与 gcc 同形），不是 OBJECT
         assert!(
@@ -959,10 +962,7 @@ fn extern_redeclaration_after_definition_keeps_definition() {
             "{tag}: {name} 应是数据对象: {line}"
         );
         assert!(!line.contains("UND"), "{tag}: {name} 是定义而不是引用: {line}");
-        assert!(
-            line.contains("GLOBAL"),
-            "{tag}: {name} 应是外部链接的定义: {line}"
-        );
+        assert!(line.contains("GLOBAL"), "{tag}: {name} 应是外部链接的定义: {line}");
         let _ = fs::remove_file(&sp);
         let _ = fs::remove_file(&op);
     }
@@ -1052,11 +1052,7 @@ fn block_scope_extern_takes_address_emits_undefined_reference() {
         .arg(&sp)
         .output()
         .expect("run dcc -c");
-    assert!(
-        out.status.success(),
-        "compile: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
     let readelf = Command::new("readelf")
         .args(["-sW"])
         .arg(&op)
@@ -1743,8 +1739,7 @@ fn ifunc_resolver_runtime() {
     // 夹具自己只在「选中的是 fast_impl(=2) 且与 builtin 读数一致」时退 0。
     assert_eq!(rc, 0, "ifunc resolver 应选中非 default 实现, got {rc}; stdout: {stdout}");
     assert_eq!(
-        stdout,
-        "by_sse2=2 want_a=2\nby_avx2=11 want_b=11\n",
+        stdout, "by_sse2=2 want_a=2\nby_avx2=11 want_b=11\n",
         "选型输出与预期不符（恒假 resolver/恒返 default 只能得到 by_sse2=1）"
     );
 }
@@ -3282,8 +3277,8 @@ fn vdso_embed_note_section_verification() {
 fn btf_qualifier_records_and_strtab_track_qualified_declarations() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/c/btf_qualifiers.c");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/btf_qualifiers.c");
     let qualified_obj = dir.join(format!("dcc-btf-qualified-{pid}.o"));
     let control_src = dir.join(format!("dcc-btf-control-{pid}.c"));
     let control_obj = dir.join(format!("dcc-btf-control-{pid}.o"));
@@ -3330,11 +3325,7 @@ fn btf_qualifier_records_and_strtab_track_qualified_declarations() {
         assert_eq!(hdr_len, 24, "BTF v1 头部应为 24 字节");
         assert_eq!(type_off, 0, "type_off 应为 0 (类型段紧跟头部)");
         assert_eq!(str_off, type_len, "str_off 应等于 type_len (字符串段紧跟类型段)");
-        assert_eq!(
-            hdr_len + type_len + str_len,
-            btf.len(),
-            "头部声明的三段长度应正好覆盖整个节"
-        );
+        assert_eq!(hdr_len + type_len + str_len, btf.len(), "头部声明的三段长度应正好覆盖整个节");
 
         let strs = &btf[hdr_len + str_off..hdr_len + str_off + str_len];
         // 字符串表按 NUL 切 token —— 夹具里的类型名与字段名均应被 intern
@@ -3364,7 +3355,7 @@ fn btf_qualifier_records_and_strtab_track_qualified_declarations() {
             match kind {
                 10 => konst += 1,
                 9 => vol += 1,
-                _ => {}
+                _ => {},
             }
             records += 1;
             p += 12;
@@ -3435,8 +3426,8 @@ fn btf_qualifier_records_and_strtab_track_qualified_declarations() {
 fn cfi_directives_survive_asm_text_and_eh_frame_chain() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/c/cfi_directives.c");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/cfi_directives.c");
     let asm_path = dir.join(format!("dcc-cfi-{pid}.s"));
     let obj_path = dir.join(format!("dcc-cfi-{pid}.o"));
 
@@ -3504,11 +3495,7 @@ fn cfi_directives_survive_asm_text_and_eh_frame_chain() {
     let eh = elf64_section_data(&data, ".eh_frame").expect(".eh_frame 数据");
     assert_eq!(eh.len() as u64, eh_size, "节头尺寸与实际载荷应一致");
     assert!(eh.len() >= 24, ".eh_frame 至少容纳一个 CIE");
-    assert_eq!(
-        u32::from_le_bytes(eh[0..4].try_into().unwrap()),
-        20,
-        "首单元 (CIE) 长度应为 20"
-    );
+    assert_eq!(u32::from_le_bytes(eh[0..4].try_into().unwrap()), 20, "首单元 (CIE) 长度应为 20");
     assert_eq!(
         u32::from_le_bytes(eh[4..8].try_into().unwrap()),
         0,
@@ -3584,11 +3571,7 @@ fn shf_merge_strings_flags_and_payload_are_read_from_section_headers() {
     assert_eq!(sflags & 0x10, 0x10, "合并串节必须带 SHF_MERGE");
     assert_eq!(sflags & 0x20, 0x20, "合并串节必须带 SHF_STRINGS");
     let merged = elf64_section_data(&data, ".rodata.str.merged").expect("节载荷");
-    assert_eq!(
-        merged,
-        b"hello\0world\0",
-        "两条 .string 应被合并到一个 NUL 分隔的 12 字节串池"
-    );
+    assert_eq!(merged, b"hello\0world\0", "两条 .string 应被合并到一个 NUL 分隔的 12 字节串池");
     assert_eq!(ssize, merged.len() as u64, "节头 sh_size 应等于串池尺寸");
 
     let (ctype, cflags, csize) = *sections
@@ -3596,11 +3579,7 @@ fn shf_merge_strings_flags_and_payload_are_read_from_section_headers() {
         .expect("夹具的 .pushsection .rodata.custom 应出现在节头表");
     assert_eq!(ctype, 1, "自定义 rodata 应为 SHT_PROGBITS");
     assert_eq!(cflags, 0x2, "\"a\" 只应得到 SHF_ALLOC, 实际 {:#x}", cflags);
-    assert_eq!(
-        cflags & (0x10 | 0x20),
-        0,
-        "未写 MS 的节不得带 SHF_MERGE/SHF_STRINGS"
-    );
+    assert_eq!(cflags & (0x10 | 0x20), 0, "未写 MS 的节不得带 SHF_MERGE/SHF_STRINGS");
     assert_eq!(csize, 8, ".quad 应为 8 字节");
     let custom = elf64_section_data(&data, ".rodata.custom").expect("节载荷");
     assert_eq!(
@@ -3626,8 +3605,8 @@ fn shf_merge_strings_flags_and_payload_are_read_from_section_headers() {
 fn tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/c/tls_model_attr.c");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/tls_model_attr.c");
     let host_obj = dir.join(format!("dcc-tls-host-{pid}.o"));
     let a64_obj = dir.join(format!("dcc-tls-a64-{pid}.o"));
 
@@ -3647,27 +3626,15 @@ fn tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64() {
     let sections = elf64_sections(&data);
 
     // SHF_WRITE 0x1 / SHF_ALLOC 0x2 / SHF_TLS 0x400, SHT_NOBITS 8
-    let (tbss_type, tbss_flags, tbss_size) = *sections
-        .get(".tbss")
-        .expect("__thread 变量应落入 .tbss");
+    let (tbss_type, tbss_flags, tbss_size) =
+        *sections.get(".tbss").expect("__thread 变量应落入 .tbss");
     assert_eq!(tbss_type, 8, ".tbss 应为 SHT_NOBITS (不占文件空间)");
-    assert_eq!(
-        tbss_flags & 0x400,
-        0x400,
-        ".tbss 必须带 SHF_TLS, 实际 {:#x}",
-        tbss_flags
-    );
-    assert_eq!(
-        tbss_flags & 0x2,
-        0x2,
-        ".tbss 必须带 SHF_ALLOC, 实际 {:#x}",
-        tbss_flags
-    );
+    assert_eq!(tbss_flags & 0x400, 0x400, ".tbss 必须带 SHF_TLS, 实际 {:#x}", tbss_flags);
+    assert_eq!(tbss_flags & 0x2, 0x2, ".tbss 必须带 SHF_ALLOC, 实际 {:#x}", tbss_flags);
     assert_eq!(tbss_flags & 0x1, 0x1, ".tbss 必须是可写段 (SHF_WRITE)");
     assert_eq!(tbss_size, 20, "5 个 int 线程变量应占 20 字节");
-    let (tdata_type, tdata_flags, tdata_size) = *sections
-        .get(".tdata")
-        .expect("TLS 初始化数据节应存在");
+    let (tdata_type, tdata_flags, tdata_size) =
+        *sections.get(".tdata").expect("TLS 初始化数据节应存在");
     assert_eq!(tdata_type, 1, ".tdata 应为 SHT_PROGBITS");
     // **只有真有 TLS 初始化内容时才带 ALLOC/TLS**。本夹具的 5 个 `__thread int` 全部未初始化
     // ⇒ 全进 `.tbss`，`.tdata` 是一个 **空节**。以前这里断言「空 `.tdata` 也必须带 SHF_ALLOC
@@ -3684,12 +3651,7 @@ fn tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64() {
             "空 .tdata 不得带 SHF_ALLOC（否则 ld 把它当孤儿 ALLOC 节摄进 LOAD 段），实际 {:#x}",
             tdata_flags
         );
-        assert_eq!(
-            tdata_flags & 0x400,
-            0,
-            "空 .tdata 不得带 SHF_TLS，实际 {:#x}",
-            tdata_flags
-        );
+        assert_eq!(tdata_flags & 0x400, 0, "空 .tdata 不得带 SHF_TLS，实际 {:#x}", tdata_flags);
     } else {
         assert_eq!(tdata_flags & 0x400, 0x400, ".tdata 有内容时必须带 SHF_TLS");
         assert_eq!(tdata_flags & 0x2, 0x2, ".tdata 有内容时必须带 SHF_ALLOC");
@@ -3742,10 +3704,7 @@ fn tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64() {
         .expect("run readelf -rW");
     let relocs = String::from_utf8_lossy(&relocs_out.stdout).into_owned();
     let _ = fs::remove_file(&a64_obj);
-    assert!(
-        relocs_out.status.success(),
-        "readelf -rW 读 aarch64 TLS 产物失败"
-    );
+    assert!(relocs_out.status.success(), "readelf -rW 读 aarch64 TLS 产物失败");
     for part in [
         "R_AARCH64_TLSDESC_ADR_PAGE21",
         "R_AARCH64_TLSDESC_LD64_LO12",
@@ -3865,7 +3824,8 @@ fn target_clones_link_mode_is_announced_on_both_paths() {
     assert_eq!(rc, 0, "动态产物里 compute(10) 必须返回 21；stderr:\n{run_stderr}");
 
     // ---- 2) 显式 `-fbuiltin-linker`：仍静态，但仍必须自报 ----
-    let (ok, stderr, exe) = harness::dcc_link_capture_flags(src, "builtin", &["-O0", "-fbuiltin-linker"]);
+    let (ok, stderr, exe) =
+        harness::dcc_link_capture_flags(src, "builtin", &["-O0", "-fbuiltin-linker"]);
     assert!(ok, "纯 target_clones 应能用内置链接器链上；stderr:\n{stderr}");
     assert!(
         stderr.contains("static (no PT_INTERP / DT_NEEDED)"),
@@ -3934,7 +3894,8 @@ fn target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed() {
     );
 
     // ---- 2) 底线：显式走内置链接器时，失败仍必须被归因、不得静默 ----
-    let (ok, stderr, exe) = harness::dcc_link_capture_flags(src, "libc-builtin", &["-O0", "-fbuiltin-linker"]);
+    let (ok, stderr, exe) =
+        harness::dcc_link_capture_flags(src, "libc-builtin", &["-O0", "-fbuiltin-linker"]);
     let _ = std::fs::remove_file(&exe);
     let lower = stderr.to_lowercase();
     assert!(
@@ -3984,10 +3945,7 @@ asm(".text\n\nmy_local_thunk:\n\tret\n");   /* asm 里定义的标号，没写 .
 int via_asm(void) { int r; asm volatile("call my_local_thunk" : "=a"(r)); return r; }
 "#;
     let (out, obj) = run_object_test_flags("und-notype", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}", String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms(&bytes);
@@ -4002,17 +3960,20 @@ int via_asm(void) { int r; asm volatile("call my_local_thunk" : "=a"(r)); return
         "未定义引用必须发 STT_NOTYPE（GAS 同口径），实测 UND FUNC 有 {} 条: {:?}\n\
          它们会在 `ld -r` 后把 FUNC 带到 SYM_CODE 定义上，objtool 因此报\
          `can't find starting instruction` 并让 vmlinux.o 以 255 失败",
-        und_func.len(), und_func
+        und_func.len(),
+        und_func
     );
 
     // 反向护栏：不是「干脆全发 NOTYPE」—— 本 TU 真定义的全局函数仍要是 FUNC
     assert!(
-        syms.iter().any(|s| s.name == "caller" && s.shndx != 0 && s.stype == 2),
+        syms.iter()
+            .any(|s| s.name == "caller" && s.shndx != 0 && s.stype == 2),
         "本 TU 定义的全局函数 `caller` 必须是 FUNC 定义项（不是 UND、也不是 NOTYPE）"
     );
     // 真外部函数以 NOTYPE 的 UND 项存在（gcc 对 strcmp 就是这么发的）
     assert!(
-        syms.iter().any(|s| s.name == "declared_fn" && s.shndx == 0 && s.stype == 0),
+        syms.iter()
+            .any(|s| s.name == "declared_fn" && s.shndx == 0 && s.stype == 0),
         "`declared_fn` 应以 STT_NOTYPE 的 UND 项存在"
     );
 }
@@ -4042,11 +4003,7 @@ extern struct S gstruct;
 int f(void) { return gdata + gbuf[0] + gstruct.a + (gfn ? 1 : 0); }
 "#;
     let (out, obj) = run_object_test_flags("und-data-notype", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms(&bytes);
@@ -4079,8 +4036,7 @@ int f(void) { return gdata + gbuf[0] + gstruct.a + (gfn ? 1 : 0); }
 
     // 反向护栏：本 TU 定义的函数仍必须是 FUNC 定义项，不能「干脆全发 NOTYPE」。
     assert!(
-        syms
-            .iter()
+        syms.iter()
             .any(|s| s.name == "f" && s.shndx != 0 && s.stype == 2),
         "本 TU 定义的全局函数 `f` 必须是 FUNC 定义项"
     );
@@ -4109,11 +4065,7 @@ __attribute__((weak)) void weak_fn(void) {}         /* 显式 weak ⇒ WEAK */
 int use(int y) { return si(y) + gnu_inline_fn(y); }
 "#;
     let (out, obj) = run_object_test_flags("static-inline-local", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms(&bytes);
@@ -4140,13 +4092,8 @@ int use(int y) { return si(y) + gnu_inline_fn(y); }
         Some(2),
         "`__attribute__((weak))` 仍必须是 WEAK —— 本改动不得把它一并推平"
     );
-    assert_eq!(
-        bind_of("use"),
-        Some(1),
-        "普通全局函数仍必须是 GLOBAL"
-    );
+    assert_eq!(bind_of("use"), Some(1), "普通全局函数仍必须是 GLOBAL");
 }
-
 
 /// `.note.GNU-stack` 必须与 GAS 逐字段同形，且**追加**在 ET_REL 固定节表末尾。
 ///
@@ -4176,11 +4123,7 @@ fn gnu_stack_note_section_matches_gas() {
         .arg(&src_path)
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let data = fs::read(&obj_path).expect("read object");
 
     // 与 gcc 产物实测同字段：SHT_PROGBITS(1)、flags 0（**不得**带 SHF_ALLOC）、size 0、align 1。
@@ -4244,13 +4187,13 @@ fn gnu_stack_note_section_matches_gas() {
         .arg(&src3)
         .output()
         .expect("run dcc");
-    assert!(
-        o3.status.success(),
-        "-S 失败: {}",
-        String::from_utf8_lossy(&o3.stderr)
-    );
+    assert!(o3.status.success(), "-S 失败: {}", String::from_utf8_lossy(&o3.stderr));
     let text = fs::read_to_string(&asm_path).expect("read asm");
-    let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
     assert_eq!(
         last.trim_end(),
         "\t.section .note.GNU-stack,\"\",@progbits",
@@ -4306,20 +4249,13 @@ fn shared_library_is_loadable_and_exports_symbols() {
     // 产物形态：ET_DYN + 有 `--hash-style=gnu` 形的动态表，且不是可执行文件。
     let bytes = fs::read(&so).expect("read .so");
     assert_eq!(&bytes[0..4], b"\x7fELF", "不是 ELF 产物");
-    assert_eq!(
-        u16::from_le_bytes([bytes[16], bytes[17]]),
-        3,
-        "共享库 e_type 必须是 ET_DYN(3)"
-    );
+    assert_eq!(u16::from_le_bytes([bytes[16], bytes[17]]), 3, "共享库 e_type 必须是 ET_DYN(3)");
     let names = elf64_section_names(&bytes);
     assert!(
         names.iter().any(|n| n == ".dynsym"),
         "共享库缺 `.dynsym`（导出表），节表: {names:?}"
     );
-    assert!(
-        names.iter().any(|n| n == ".dynamic"),
-        "共享库缺 `.dynamic`，节表: {names:?}"
-    );
+    assert!(names.iter().any(|n| n == ".dynamic"), "共享库缺 `.dynamic`，节表: {names:?}");
     assert!(
         !names.iter().any(|n| n == ".interp"),
         "共享库不得带 `.interp`（那是可执行/PIE 的 PT_INTERP），节表: {names:?}"
@@ -4421,11 +4357,7 @@ fn shared_library_leaves_undefined_symbols_for_runtime_binding() {
         .arg(format!("-Wl,-rpath,{}", dir.display()))
         .output()
         .expect("run dcc");
-    assert!(
-        out.status.success(),
-        "编宿主程序失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编宿主程序失败: {}", String::from_utf8_lossy(&out.stderr));
     let (code, stdout, err) = run_exe_bounded(&host_exe);
     assert_eq!(
         code,
@@ -4476,11 +4408,7 @@ fn whole_archive_applies_to_explicit_archive_paths() {
             .arg(src)
             .output()
             .expect("run dcc -c");
-        assert!(
-            out.status.success(),
-            "编归档成员失败: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "编归档成员失败: {}", String::from_utf8_lossy(&out.stderr));
     };
     compile(&w1_src, &w1_obj);
     compile(&w2_src, &w2_obj);
@@ -4491,11 +4419,7 @@ fn whole_archive_applies_to_explicit_archive_paths() {
         .arg(&w2_obj)
         .output()
         .expect("run ar");
-    assert!(
-        out.status.success(),
-        "ar 打包失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "ar 打包失败: {}", String::from_utf8_lossy(&out.stderr));
 
     // `.dynsym` 里有定义的 T 符号。nm 的列是 `<addr> T <name>`。
     let defined_t = |so: &std::path::Path, name: &str| -> bool {
@@ -4504,11 +4428,7 @@ fn whole_archive_applies_to_explicit_archive_paths() {
             .arg(so)
             .output()
             .expect("run nm");
-        assert!(
-            out.status.success(),
-            "nm -D 失败: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "nm -D 失败: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).lines().any(|l| {
             let mut f = l.split_whitespace();
             let _addr = f.next();
@@ -4530,10 +4450,7 @@ fn whole_archive_applies_to_explicit_archive_paths() {
         "`-shared --whole-archive lib*.a` 链接失败: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        defined_t(&so_whole, "w1_export"),
-        "示例符号 w1_export 不在 .dynsym"
-    );
+    assert!(defined_t(&so_whole, "w1_export"), "示例符号 w1_export 不在 .dynsym");
     assert!(
         defined_t(&so_whole, "w2_export"),
         "whole-archive 未生效：未被引用的成员 w2_export 没进 .dynsym"
@@ -4557,7 +4474,9 @@ fn whole_archive_applies_to_explicit_archive_paths() {
         "反臂不成立：不包 whole-archive 也拉了归档成员（正臂通过就不能说明 flag 生效）"
     );
 
-    for p in [&w1_src, &w2_src, &w1_obj, &w2_obj, &archive, &so_whole, &so_plain] {
+    for p in [
+        &w1_src, &w2_src, &w1_obj, &w2_obj, &archive, &so_whole, &so_plain,
+    ] {
         let _ = fs::remove_file(p);
     }
 }
@@ -4582,19 +4501,12 @@ fn builtin_linker_rejects_shared_output() {
         .arg(&src)
         .output()
         .expect("run dcc");
-    assert!(
-        !out.status.success(),
-        "内置链接器必须拒绝 -shared（它写不出可加载的导出表）"
-    );
+    assert!(!out.status.success(), "内置链接器必须拒绝 -shared（它写不出可加载的导出表）");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("cannot emit a loadable shared object"),
         "报错要说清是内置链接器不能产出共享库，实际: {stderr}"
     );
-    assert!(
-        !so.exists(),
-        "拒绝时必须不留半成品产物: {}",
-        so.display()
-    );
+    assert!(!so.exists(), "拒绝时必须不留半成品产物: {}", so.display());
     let _ = fs::remove_file(&src);
 }

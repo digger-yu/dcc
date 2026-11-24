@@ -172,10 +172,7 @@ impl Codegen {
             if !matches!(c.base, Type::Float | Type::Double | Type::LongDouble | Type::Float128))
             && !matches!(
                 e,
-                Expr::Ident { .. }
-                    | Expr::Member { .. }
-                    | Expr::Index { .. }
-                    | Expr::Deref { .. }
+                Expr::Ident { .. } | Expr::Member { .. } | Expr::Index { .. } | Expr::Deref { .. }
             )
     }
 
@@ -412,7 +409,9 @@ impl Codegen {
                     // 实测（§5.56）`tcp_input.c` 的 `INDIRECT_CALL_INET(...)`：
                     // 8 B union `tcp_seq_and_ts_off` 的三元进入本路径后，臂里的
                     // `__f1(...)` 变成 `undefined reference to '__f1'`。
-                } else if name.name.starts_with("__builtin_") && !Self::is_fortify_builtin(&name.name) {
+                } else if name.name.starts_with("__builtin_")
+                    && !Self::is_fortify_builtin(&name.name)
+                {
                     // 编译器内建不能当外部符号 `call`：一律跳过下方 SysV 调用段，
                     // 落到函数尾部的通用物化路径 —— 那条路径用 `gen_expr` 求 RHS，
                     // 会走 `gen_builtin` 的内建实现（向量 rvalue 交付在
@@ -426,6 +425,20 @@ impl Codegen {
                     // E0018，而同一内建在标量交付路径上工作正常。真正未实现的内建仍会在
                     // `gen_expr` → `emit_call` 里得到 E0018，不损失任何诊断。
                 } else if Self::needs_memory_return(call_ty) {
+                    if call_ty.has_vla() {
+                        // VM 聚合的尺寸是运行时的，装不进按 `Type::size()`（VLA 只算
+                        // 8B）分配的定长 sret 槽：被调方按真实尺寸写回时会踩掉相邻
+                        // 的 `__vmsize_*` 槽（实测 `a = copy_b()` 把 10 字节写进 8 字节
+                        // 槽，随后 `-0x80` 从 10 变成 0x0a09，`a = ...` 的重复拷贝
+                        // 长度变成 2569，一路碾过 b 的元数据）。
+                        // 直接把目标的运行时地址当隐藏返回缓冲交给被调方。
+                        let ptr_slot = self.alloc_sret_slot(8);
+                        self.emit_agg_dst_addr(dst, 7);
+                        self.store_stack(7, ptr_slot);
+                        self.emit_sysv_call_sret_ptr_slot(&name.name, args, ptr_slot);
+                        self.emit_agg_dst_addr(dst, 0);
+                        return;
+                    }
                     // sret 返回: 分配隐藏指针槽, 调用后从槽拷贝到目标变量
                     let sret_off = self.alloc_sret_slot(call_ty.size());
                     self.emit_sysv_call(Some(&name.name), None, args, Some(sret_off));
@@ -634,8 +647,7 @@ impl Codegen {
                 // rdx 从未装载), sqlite3 的 `tok = (a.n==0 ? a : b);` 即此。
                 // 向量目标同上一臂, 一律交给 `!got_src` 的 Vector 分支。
                 Expr::Cond { .. }
-                    if !matches!(dst_ty, Type::Vector(_, _))
-                        && Self::rvalue_is_buffer_addr(r) =>
+                    if !matches!(dst_ty, Type::Vector(_, _)) && Self::rvalue_is_buffer_addr(r) =>
                 {
                     self.gen_expr(r, Self::EVAL_BASE);
                     self.mov(6, 0); // rsi = rax (临时槽地址)
@@ -1943,11 +1955,11 @@ impl Codegen {
                             13,
                             addr_off,
                         )); // mov rdx, [r13+addr_off]
-                        // 存储容器
-                        // SSO 大端：写回前统一把解码值翻成内存字节序。旧写法按
-                        // “是否本容器最后一个位域”判断，多字段同容器时前面的
-                        // 赋值只进容器槽不落内存，后续位域从内存重载时丢掉它。
-                        // 每次 RMW 都从内存重载，反复翻转是自洽的。
+                            // 存储容器
+                            // SSO 大端：写回前统一把解码值翻成内存字节序。旧写法按
+                            // “是否本容器最后一个位域”判断，多字段同容器时前面的
+                            // 赋值只进容器槽不落内存，后续位域从内存重载时丢掉它。
+                            // 每次 RMW 都从内存重载，反复翻转是自洽的。
                         if reverse_sso {
                             // 从容器槽重载解码值，翻转成内存字节序后再存
                             self.emit_insn(&Insn::mov_rm_mem(
@@ -2354,8 +2366,8 @@ impl Codegen {
         // 物化带 (CX_FRAME_BAND)。complex 类型不进 `LateNeed::max_vec_bytes`,
         // 拿向量带当复合体 scratch 会触发 `vec_temp` 的 fail-closed 断言 ——
         // 实测 `(_Complex int)some_complex` 在无向量函数里编译期 panic。
-        let involves_vector = matches!(src_ty, Type::Vector(_, _))
-            || matches!(to, Type::Vector(_, _));
+        let involves_vector =
+            matches!(src_ty, Type::Vector(_, _)) || matches!(to, Type::Vector(_, _));
         let slot_off = if involves_vector {
             self.vector_temp_base(2, src_ty.size().max(to.size()))
         } else {
@@ -2693,7 +2705,8 @@ pub(crate) fn designator_bitfield(ty: &Type, d: &Designator) -> Option<(u32, u32
                 _ => return None,
             };
             let (f, extra) = find_field(fields, &name.name)?;
-            f.bit_width.map(|bw| (f.bit_offset + (extra as u32) * 8, bw))
+            f.bit_width
+                .map(|bw| (f.bit_offset + (extra as u32) * 8, bw))
         },
         Designator::Chain(items) => {
             let (last, parents) = items.split_last()?;

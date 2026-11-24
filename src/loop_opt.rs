@@ -402,12 +402,7 @@ fn split_invariants(body: &mut Block, scan: &NameScan, ctx: &LicmCtx) -> Vec<Blo
 
 /// 退化护栏（根因 3/5）：外提绝不能把"让循环有条件终止"的写入搬走。
 /// `all` 是外提前的完整体、`keep[i]` 表示第 i 项留在体内。
-fn degenerate_split(
-    all: &[BlockItem],
-    keep: &[bool],
-    scan: &NameScan,
-    ctx: &LicmCtx<'_>,
-) -> bool {
+fn degenerate_split(all: &[BlockItem], keep: &[bool], scan: &NameScan, ctx: &LicmCtx<'_>) -> bool {
     // 整个体被搬空 —— 原复现形态：`while (n > 0) {}` 忙等。
     if !keep.iter().any(|k| *k) {
         return true;
@@ -1038,9 +1033,9 @@ fn try_unroll_for_stmt(
         // 条目 (那会丢掉循环体的一部分语义)。
         let mut copy: Vec<BlockItem> = Vec::with_capacity(body_items.len());
         for bi in &body_items {
-            match subst_induction(bi, &ivar, k as i128) {
-                Some(rewritten) => copy.push(rewritten),
-                None => return None,
+            {
+                let rewritten = subst_induction(bi, &ivar, k as i128)?;
+                copy.push(rewritten)
             }
         }
         items.extend(copy);
@@ -1097,7 +1092,7 @@ fn unroll_stmt_is_safe(s: &Stmt, break_shielded: bool, cont_shielded: bool) -> b
             unroll_stmt_is_safe(then_, break_shielded, cont_shielded)
                 && else_
                     .as_ref()
-                    .map_or(true, |e| unroll_stmt_is_safe(e, break_shielded, cont_shielded))
+                    .is_none_or(|e| unroll_stmt_is_safe(e, break_shielded, cont_shielded))
         },
         // 更内层的循环同时屏蔽 break 与 continue。
         Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Do { body, .. } => {
@@ -1141,6 +1136,9 @@ fn rewrite_ivars(item: &mut BlockItem, ivar: &str, value: i128) -> bool {
     }
 }
 
+// `fold` 而不是 `all`：`rewrite_ivars` 有副作用（真改 AST），`all` 会在第一个
+// `false` 处短路，后面的子项就不被替换了 —— 那是静默误编译，不是风格问题。
+#[allow(clippy::unnecessary_fold)]
 fn rewrite_stmt_ivars(s: &mut Stmt, ivar: &str, value: i128) -> bool {
     match s {
         Stmt::Expr { e, .. } => rewrite_expr_ivars(e, ivar, value),
@@ -1201,11 +1199,11 @@ fn rewrite_stmt_ivars(s: &mut Stmt, ivar: &str, value: i128) -> bool {
                 let mut ok = c
                     .val
                     .as_mut()
-                    .map_or(true, |e| rewrite_expr_ivars(e, ivar, value));
+                    .is_none_or(|e| rewrite_expr_ivars(e, ivar, value));
                 ok = c
                     .range_end
                     .as_mut()
-                    .map_or(true, |e| rewrite_expr_ivars(e, ivar, value))
+                    .is_none_or(|e| rewrite_expr_ivars(e, ivar, value))
                     && ok;
                 c.body
                     .items

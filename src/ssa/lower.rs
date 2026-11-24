@@ -489,7 +489,7 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
                 continue;
             };
             let inside = in_body.contains(bb_name);
-            let counts_for_outside = !inside && header_pos.map_or(true, |hp| pos < hp);
+            let counts_for_outside = !inside && header_pos.is_none_or(|hp| pos < hp);
             for inst in &bb.insts {
                 if let Some(d) = &inst.dest {
                     bump_version(&mut max_version, &d.base, d.version);
@@ -515,17 +515,14 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
             .unwrap_or_default();
         // 真正的 preheader: header 的前驱中不在循环体内者。旧实现写魔法串
         // `"__entry"` (全仓无消费者), phi 的「从哪条边进来」这个信息因此丢失。
-        let preheader = all_preds
-            .get(&header)
-            .map(|ps| {
-                let mut outside: Vec<&String> = ps
-                    .iter()
-                    .filter(|p| !in_body.contains(p.as_str()))
-                    .collect();
-                outside.sort();
-                outside.first().map(|p| (*p).clone())
-            })
-            .flatten();
+        let preheader = all_preds.get(&header).and_then(|ps| {
+            let mut outside: Vec<&String> = ps
+                .iter()
+                .filter(|p| !in_body.contains(p.as_str()))
+                .collect();
+            outside.sort();
+            outside.first().map(|p| (*p).clone())
+        });
         let mut new_phis: Vec<Phi> = Vec::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
         // body_defs 是 HashMap, 直接迭代会把随机序写进 bb.phis; 按名字排序保证可复现。
@@ -614,7 +611,7 @@ fn undefined_read_in_loop(
         if v.base != base || defined.contains(&v.name()) {
             return;
         }
-        if best.as_ref().map_or(true, |b| v.version < b.version) {
+        if best.as_ref().is_none_or(|b| v.version < b.version) {
             best = Some(v.clone());
         }
     };

@@ -1606,7 +1606,6 @@ fn fno_flags_accepted() {
 /// 生成 `.text.ifunc` 节, 包含 CPUID 检测机器码.
 #[test]
 fn target_clones_resolver_code_generation() {
-
     let mut table = TargetClonesTable::new();
     table.parse("my_func", "sse4.2,avx2,default");
 
@@ -1637,7 +1636,6 @@ fn target_clones_resolver_code_generation() {
 /// target_clones resolver vaddr 回填: 验证变体地址正确写入 resolver 代码.
 #[test]
 fn target_clones_resolver_vaddr_patching() {
-
     let tcf = TargetClonesFunc {
         resolver_name: "test_fn".into(),
         variants: vec![
@@ -1896,10 +1894,7 @@ fn c_small_agg_rvalue_delivery_gcc_cross_check() {
 fn c_agg_member_of_inline_temp_gcc_cross_check() {
     let src = include_str!("../fixtures/c/agg_member_of_inline_temp.c");
     let rc = run_gcc_cross_check("c-agg-member-of-inline-temp", src);
-    assert_eq!(
-        rc, 0,
-        "agg_member_of_inline_temp: 1/2/4/8 是内联临时量的成员路径，16/32 是"
-    );
+    assert_eq!(rc, 0, "agg_member_of_inline_temp: 1/2/4/8 是内联临时量的成员路径，16/32 是");
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
         assert_eq!(
             run_gcc_cross_check_opt("c-agg-member-of-inline-temp", src, &[flag]),
@@ -1944,10 +1939,7 @@ fn c_bswap_high_reg_rex_b_gcc_cross_check() {
 fn c_offsetof_runtime_subscript_gcc_cross_check() {
     let src = include_str!("../fixtures/c/offsetof_runtime_subscript.c");
     let rc = run_gcc_cross_check("c-offsetof-runtime-subscript", src);
-    assert_eq!(
-        rc, 0,
-        "offsetof_runtime_subscript: 1–6 依次是常量/运行期/移位下标的期望偏移"
-    );
+    assert_eq!(rc, 0, "offsetof_runtime_subscript: 1–6 依次是常量/运行期/移位下标的期望偏移");
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
         assert_eq!(
             run_gcc_cross_check_opt("c-offsetof-runtime-subscript", src, &[flag]),
@@ -2638,11 +2630,7 @@ fn arm_member_offset_aarch64_addresses_members_at_exact_offsets() {
     );
     let bytes = fs::read(&object_path).expect("read object");
     assert_eq!(&bytes[0..4], &[0x7f, b'E', b'L', b'F'], "交叉产物应为 ELF");
-    assert_eq!(
-        u16::from_le_bytes([bytes[18], bytes[19]]),
-        183,
-        "e_machine 应为 AArch64 (183)"
-    );
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 183, "e_machine 应为 AArch64 (183)");
 
     let disasm = Command::new("aarch64-linux-gnu-objdump")
         .args(["-d"])
@@ -2726,11 +2714,7 @@ fn riscv_d_extension_emits_double_precision_ops_per_function() {
     );
     let bytes = fs::read(&object_path).expect("read object");
     assert_eq!(&bytes[0..4], &[0x7f, b'E', b'L', b'F'], "交叉产物应为 ELF");
-    assert_eq!(
-        u16::from_le_bytes([bytes[18], bytes[19]]),
-        243,
-        "e_machine 应为 RISC-V (243)"
-    );
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 243, "e_machine 应为 RISC-V (243)");
 
     let disasm = Command::new("riscv64-linux-gnu-objdump")
         .args(["-d"])
@@ -2813,8 +2797,8 @@ fn naked_nonx86_bodies_skip_prologue_and_auto_return() {
     }
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/c/naked_nonx86.c");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/naked_nonx86.c");
 
     // ---- AArch64 ----
     let a64_obj = dir.join(format!("dcc-naked-a64-{pid}.o"));
@@ -2868,7 +2852,9 @@ fn naked_nonx86_bodies_skip_prologue_and_auto_return() {
         "aarch64 naked_simple 应原样保留内联汇编 (dmb/nop/mov), 实际:\n{simple}"
     );
     assert!(
-        !simple.contains(" ret") && !simple.contains("sub sp, sp") && !simple.contains("add sp, sp"),
+        !simple.contains(" ret")
+            && !simple.contains("sub sp, sp")
+            && !simple.contains("add sp, sp"),
         "aarch64 naked_simple 不应有 prologue/epilogue 或自动 ret:\n{simple}"
     );
     let goto_body = body_of(&a64, "naked_goto");
@@ -2882,10 +2868,7 @@ fn naked_nonx86_bodies_skip_prologue_and_auto_return() {
         2,
         "aarch64 naked_multi 的两条 asm 语句都应各发一份 (无合并/丢弃), 实际:\n{multi}"
     );
-    assert!(
-        !multi.contains(" ret"),
-        "aarch64 naked_multi 不应被补 ret:\n{multi}"
-    );
+    assert!(!multi.contains(" ret"), "aarch64 naked_multi 不应被补 ret:\n{multi}");
     let a64_main = body_of(&a64, "main");
     assert!(
         a64_main.contains("sub sp, sp, #0x10") && a64_main.contains("add sp, sp, #0x10"),
@@ -2985,7 +2968,9 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
     );
 
     if !tool_exists("arm-linux-gnueabi-objdump") {
-        eprintln!("skip: 无 arm-linux-gnueabi-objdump, 不跑偏移断言 (宿主 objdump 不支持交叉反汇编)");
+        eprintln!(
+            "skip: 无 arm-linux-gnueabi-objdump, 不跑偏移断言 (宿主 objdump 不支持交叉反汇编)"
+        );
         let _ = fs::remove_dir_all(&dir);
         return;
     }
@@ -3000,7 +2985,9 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
         String::from_utf8_lossy(&raw.stderr)
     );
     let _ = fs::remove_file(&obj);
-    let text = String::from_utf8_lossy(&raw.stdout).into_owned().replace('\t', " ");
+    let text = String::from_utf8_lossy(&raw.stdout)
+        .into_owned()
+        .replace('\t', " ");
 
     let body_of = |what: &str| -> String {
         let marker = format!("<{what}>:");
@@ -3027,10 +3014,7 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
     };
 
     let main_body = body_of("main");
-    assert!(
-        !main_body.is_empty(),
-        "应能切出 `<main>` 体, 反汇编全文: {text}"
-    );
+    assert!(!main_body.is_empty(), "应能切出 `<main>` 体, 反汇编全文: {text}");
     assert!(
         main_body.contains("push {fp, lr}") && main_body.contains("mov fp, sp"),
         "非 naked 函数的 ARM32 prologue 应保留 push {{fp, lr}} + mov fp, sp, 实际:\n{main_body}"
@@ -3077,10 +3061,7 @@ fn arm32_member_offset_reads_use_exact_fp_immediates() {
     }
     seen.sort_unstable();
     for off in [4u32, 8, 16, 24, 32] {
-        assert!(
-            seen.contains(&off),
-            "`[fp, #{off}]` 应出现在成员读集中, 实际采集到: {seen:?}"
-        );
+        assert!(seen.contains(&off), "`[fp, #{off}]` 应出现在成员读集中, 实际采集到: {seen:?}");
     }
     assert!(
         !seen.contains(&0),
@@ -3132,8 +3113,14 @@ fn stack_only_targets_never_silently_ignore_register_homes() {
         (o.status.code().unwrap_or(-1), text)
     };
 
-    let invalid = mk("invalid", "register unsigned long p asm(\"rbx\");\nunsigned long f(void){return p;}\n");
-    let valid = mk("valid", "register unsigned long p asm(\"sp\");\nunsigned long f(void){return p;}\n");
+    let invalid = mk(
+        "invalid",
+        "register unsigned long p asm(\"rbx\");\nunsigned long f(void){return p;}\n",
+    );
+    let valid = mk(
+        "valid",
+        "register unsigned long p asm(\"sp\");\nunsigned long f(void){return p;}\n",
+    );
     let plain = mk("plain", "struct S { int a; char b[4]; };\nint f(struct S s){ return s.a + s.b[1]; }\nint main(void){ struct S s; s.a = 3; s.b[0] = 1; return f(s) - 4; }\n");
 
     for triple in [
@@ -3156,8 +3143,7 @@ fn stack_only_targets_never_silently_ignore_register_homes() {
             "{triple}: 合法寄存器名不得改成硬错误（内核的 asm(\"sp\") 在 gcc 上能编）: {msg2}"
         );
         assert!(
-            msg2.contains("warning[E1131]") && msg2.contains("尚不支持")
-                && msg2.contains("栈槽"),
+            msg2.contains("warning[E1131]") && msg2.contains("尚不支持") && msg2.contains("栈槽"),
             "{triple}: 合法名必须给出可见警告（说清缺什么、现在实际发生什么），实际: {msg2}"
         );
         let (rc3, msg3) = compile(triple, &plain);
@@ -3171,11 +3157,20 @@ fn stack_only_targets_never_silently_ignore_register_homes() {
     // x86_64：小写合法名照旧可绑；大写与 APX 号被拒（与 gcc 同判据）
     let (rc_ok, msg_ok) = compile("x86_64-linux-gnu", &invalid);
     assert_eq!(rc_ok, 0, "x86_64 上 asm(\"rbx\") 是合法家请求，实际: {msg_ok}");
-    let upper = mk("upper", "register unsigned long p asm(\"RBX\");\nunsigned long f(void){return p;}\n");
-    let apx = mk("apx", "register unsigned long p asm(\"r16\");\nunsigned long f(void){return p;}\n");
+    let upper = mk(
+        "upper",
+        "register unsigned long p asm(\"RBX\");\nunsigned long f(void){return p;}\n",
+    );
+    let apx = mk(
+        "apx",
+        "register unsigned long p asm(\"r16\");\nunsigned long f(void){return p;}\n",
+    );
     for (name, src) in [("RBX", &upper), ("r16", &apx)] {
         let (rc, msg) = compile("x86_64-linux-gnu", src);
-        assert_ne!(rc, 0, "x86_64 上 asm(\"{name}\") 必须被拒（gcc 同样报 invalid register name）: {msg}");
+        assert_ne!(
+            rc, 0,
+            "x86_64 上 asm(\"{name}\") 必须被拒（gcc 同样报 invalid register name）: {msg}"
+        );
         assert!(msg.contains("invalid register name"), "{name}: {msg}");
     }
     let (rc_plain, msg_plain) = compile("x86_64-linux-gnu", &plain);

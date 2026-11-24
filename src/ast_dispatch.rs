@@ -114,7 +114,7 @@ impl DispatchFacts {
     pub fn primary_table(&self) -> Option<&str> {
         let mut best: Option<(&str, u32)> = None;
         for (name, n) in &self.tables {
-            if best.map_or(true, |(_, bn)| *n > bn) {
+            if best.is_none_or(|(_, bn)| *n > bn) {
                 best = Some((name.as_str(), *n));
             }
         }
@@ -296,7 +296,9 @@ fn walk_stmt(st: &Stmt, out: &mut DispatchFacts) {
             }
         },
         Stmt::Block { b, .. } => walk_block(b, out),
-        Stmt::Label { name, stmt: inner, .. } => {
+        Stmt::Label {
+            name, stmt: inner, ..
+        } => {
             note_label(out, &name.name);
             walk_stmt(inner, out);
         },
@@ -608,8 +610,11 @@ mod tests {
         );
         // 没人跳的孤儿标号不是屏障（实测 `mm/shmem.o` 的 `allocated:` 在死块删掉后
         // 就成了这种）：漏了这条，第二跳不动点就不会收敛。
-        assert!(goto_targets_of("long f(long c){ long x = 0;\n\
+        assert!(goto_targets_of(
+            "long f(long c){ long x = 0;\n\
                                   x = 1;\n\
-                                  orphan: return x; }").is_empty());
+                                  orphan: return x; }"
+        )
+        .is_empty());
     }
 }

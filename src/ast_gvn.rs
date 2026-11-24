@@ -792,14 +792,14 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
         Stmt::Expr { e, .. } => {
             if let Expr::Assign { l, r, .. } = e {
                 let mut deps = HashSet::new();
-                names_in(&**r, &mut deps);
-                propagate_copies_expr(&mut **r, &mut tr.copies);
+                names_in(r, &mut deps);
+                propagate_copies_expr(r, &tr.copies);
                 if let Expr::Ident { name, .. } = &**l {
                     let target = name.name.clone();
                     // 调用/汇编/语句表达式, 或右值里出现过间接写 ⇒ 名字表不可信。
                     let mut rhs_writes = HashSet::new();
-                    collect_expr_writes(&**r, &mut rhs_writes);
-                    let opaque = is_opaque_expr(&**r) || has_indirect(&rhs_writes);
+                    collect_expr_writes(r, &mut rhs_writes);
+                    let opaque = is_opaque_expr(r) || has_indirect(&rhs_writes);
                     // 同上: 读到 volatile 对象的赋值不得被 CSE/拷贝传播替换。
                     let touches_volatile = deps.iter().any(|n| scope.volatile.contains(n));
                     // 赋值同样可能带隐式转换（`fs = s64;`），变量的值不等于右值表达式的值。
@@ -808,9 +808,9 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                         .types
                         .get(&target)
                         .or_else(|| scope.global_types.get(&target))
-                        .map_or(false, |t| *t == r.ty());
+                        .is_some_and(|t| *t == r.ty());
                     if !touches_volatile {
-                        if let Some(key) = gvn_key_string(&**r, fenv_access) {
+                        if let Some(key) = gvn_key_string(r, fenv_access) {
                             if let Some((prev, _)) = tr.avail.get(&key) {
                                 let prev = prev.clone();
                                 **r = ident_expr(&prev, r.ty());
@@ -832,11 +832,11 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                     }
                 } else {
                     // `*p = x` / `a[i] = x` / `s.x = y`: 被写对象名字不可知。
-                    propagate_copies_expr(e, &mut tr.copies);
+                    propagate_copies_expr(e, &tr.copies);
                     tr.kill_all();
                 }
             } else {
-                propagate_copies_expr(e, &mut tr.copies);
+                propagate_copies_expr(e, &tr.copies);
                 let mut written = HashSet::new();
                 written_root(e, &mut written);
                 if has_indirect(&written) || is_opaque_expr(e) {
@@ -849,7 +849,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
             let mut cond_writes = HashSet::new();
             written_root(cond, &mut cond_writes);
             if has_indirect(&cond_writes) || is_opaque_expr(cond) {
@@ -887,7 +887,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             } else {
                 tr.kill_names(&body_writes);
             }
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
             let mut cw = HashSet::new();
             written_root(cond, &mut cw);
             if has_indirect(&cw) || is_opaque_expr(cond) {
@@ -903,7 +903,7 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             let mut sub = ValTrack::default();
             gvn_stmt(body, &mut sub, fenv_access, scope);
             tr.kill_all();
-            propagate_copies_expr(cond, &mut tr.copies);
+            propagate_copies_expr(cond, &tr.copies);
         },
         Stmt::For {
             init,
@@ -930,10 +930,10 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
                 tr.kill_names(&body_writes);
             }
             if let Some(c) = cond {
-                propagate_copies_expr(c, &mut tr.copies);
+                propagate_copies_expr(c, &tr.copies);
             }
             if let Some(st) = step {
-                propagate_copies_expr(st, &mut tr.copies);
+                propagate_copies_expr(st, &tr.copies);
             }
             // 循环体每轮重求值, 携带值使外层表不可信: 体内用全新状态跑。
             let mut sub = ValTrack::default();
@@ -1093,7 +1093,7 @@ fn rewrite_item_aliases(item: &mut BlockItem, alias: &HashMap<String, String>) -
         BlockItem::Decl(Decl::Var(v)) => v
             .init
             .as_mut()
-            .map_or(true, |init| rewrite_expr_aliases(init, alias)),
+            .is_none_or(|init| rewrite_expr_aliases(init, alias)),
         BlockItem::Stmt(s) => rewrite_stmt_aliases(s, alias),
         // 嵌套函数定义有自己的作用域, 其体内可能出现被合并的名字 ⇒ 保守放弃。
         BlockItem::Decl(_) => false,
@@ -1234,9 +1234,7 @@ fn collect_assignments_stmt(
 fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
     match s {
         Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias),
-        Stmt::Return { val, .. } => val
-            .as_mut()
-            .map_or(true, |e| rewrite_expr_aliases(e, alias)),
+        Stmt::Return { val, .. } => val.as_mut().is_none_or(|e| rewrite_expr_aliases(e, alias)),
         Stmt::If {
             cond, then_, else_, ..
         } => {
@@ -1244,7 +1242,7 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
                 && rewrite_stmt_aliases(then_, alias)
                 && else_
                     .as_mut()
-                    .map_or(true, |e| rewrite_stmt_aliases(e, alias))
+                    .is_none_or(|e| rewrite_stmt_aliases(e, alias))
         },
         Stmt::Block { b, .. } => rewrite_block_aliases(b, alias),
         Stmt::While { cond, body, .. } => {
@@ -1260,14 +1258,11 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
             body,
             ..
         } => {
-            init.as_mut()
-                .map_or(true, |i| rewrite_stmt_aliases(i, alias))
-                && cond
-                    .as_mut()
-                    .map_or(true, |c| rewrite_expr_aliases(c, alias))
+            init.as_mut().is_none_or(|i| rewrite_stmt_aliases(i, alias))
+                && cond.as_mut().is_none_or(|c| rewrite_expr_aliases(c, alias))
                 && step
                     .as_mut()
-                    .map_or(true, |st| rewrite_expr_aliases(st, alias))
+                    .is_none_or(|st| rewrite_expr_aliases(st, alias))
                 && rewrite_stmt_aliases(body, alias)
         },
         // 标签名与变量名不在同一命名空间, 只递归其内嵌语句。
@@ -1277,10 +1272,10 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
                 && cases.iter_mut().all(|c| {
                     c.val
                         .as_mut()
-                        .map_or(true, |v| rewrite_expr_aliases(v, alias))
+                        .is_none_or(|v| rewrite_expr_aliases(v, alias))
                         && c.range_end
                             .as_mut()
-                            .map_or(true, |v| rewrite_expr_aliases(v, alias))
+                            .is_none_or(|v| rewrite_expr_aliases(v, alias))
                         && rewrite_block_aliases(&mut c.body, alias)
                 })
         },

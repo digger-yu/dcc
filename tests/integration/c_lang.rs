@@ -671,21 +671,21 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         "idx_store_gs",   // p[i] = v 写
         "preinc_gs",      // ++*p 读—改—写
         "arrow_gs",       // *s->vp（字段是段指针）
-        "use_ret_gs_ptr"  // 经函数返回类型带段的指针解引用
+        "use_ret_gs_ptr", // 经函数返回类型带段的指针解引用
     ];
     const FS_ACCESS: [&str; 1] = ["use_param_fs"];
     // 段限定符加在**对象本体**上（夹具 §20）：段属于符号而不属于任何表达式的类型，
     // 所以这一族的真源是「符号→段」表（`emit_global_load/store` 两个下发口）与
     // 「先取址后访问」那一族的前缀真源。旧状态是**不发前缀且不报错**（silently-wrong）。
     const OBJ_GS_ACCESS: [&str; 8] = [
-        "obj_read_gs",     // 标量读
-        "obj_write_gs",    // 标量写
-        "obj_incdec_gs",   // 自增后读回（读—改—写）
-        "obj_idx_gs",      // 先取址、后访问：下标读
-        "obj_idx_wr_gs",   // 下标写
-        "obj_member_gs",   // 成员读（基址 + 字段偏移）
+        "obj_read_gs",      // 标量读
+        "obj_write_gs",     // 标量写
+        "obj_incdec_gs",    // 自增后读回（读—改—写）
+        "obj_idx_gs",       // 先取址、后访问：下标读
+        "obj_idx_wr_gs",    // 下标写
+        "obj_member_gs",    // 成员读（基址 + 字段偏移）
         "obj_member_wr_gs", // 成员写
-        "obj_agg_copy_gs", // 聚合拷贝（64 位下 `rep movsb` 的段前缀被 CPU 忽略）
+        "obj_agg_copy_gs",  // 聚合拷贝（64 位下 `rep movsb` 的段前缀被 CPU 忽略）
     ];
     // fs 只定义不调用（用户态 FS base 是 TLS 地址，实测执行就是 SIGSEGV），断言在 asm 上。
     const OBJ_FS_ACCESS: [&str; 3] = ["obj_read_fs", "obj_write_fs", "obj_static_fs"];
@@ -711,10 +711,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         );
         for name in GS_ACCESS {
             let body = harness::seg_asm_body(&asm_text, name);
-            assert!(
-                !body.is_empty(),
-                "[{flag}] 夹具里找不到函数 {name}（改名会让这些断言空判）"
-            );
+            assert!(!body.is_empty(), "[{flag}] 夹具里找不到函数 {name}（改名会让这些断言空判）");
             assert!(
                 body.contains("%gs:"),
                 "[{flag}] {name}: 段限定 pointee 的访问必须发 %gs:，实得\n{body}"
@@ -722,10 +719,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         }
         for name in FS_ACCESS {
             let body = harness::seg_asm_body(&asm_text, name);
-            assert!(
-                !body.is_empty(),
-                "[{flag}] 夹具里找不到函数 {name}（改名会让这些断言空判）"
-            );
+            assert!(!body.is_empty(), "[{flag}] 夹具里找不到函数 {name}（改名会让这些断言空判）");
             assert!(
                 body.contains("%fs:"),
                 "[{flag}] {name}: __seg_fs pointee 必须发 %fs:，实得\n{body}"
@@ -733,10 +727,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         }
         for name in OBJ_GS_ACCESS {
             let body = harness::seg_asm_body(&asm_text, name);
-            assert!(
-                !body.is_empty(),
-                "[{flag}] 夹具里找不到对象本体带段的函数 {name}"
-            );
+            assert!(!body.is_empty(), "[{flag}] 夹具里找不到对象本体带段的函数 {name}");
             assert!(
                 body.contains("%gs:"),
                 "[{flag}] {name}: `__seg_gs` 加在对象本体上，每一笔访问必须发 %gs:，实得\n{body}"
@@ -744,10 +735,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         }
         for name in OBJ_FS_ACCESS {
             let body = harness::seg_asm_body(&asm_text, name);
-            assert!(
-                !body.is_empty(),
-                "[{flag}] 夹具里找不到对象本体带段的函数 {name}"
-            );
+            assert!(!body.is_empty(), "[{flag}] 夹具里找不到对象本体带段的函数 {name}");
             assert!(
                 body.contains("%fs:"),
                 "[{flag}] {name}: `__seg_fs` 加在对象本体上必须发 %fs:，实得\n{body}"
@@ -755,10 +743,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         }
         for name in NO_SEGMENT {
             let body = harness::seg_asm_body(&asm_text, name);
-            assert!(
-                !body.is_empty(),
-                "[{flag}] 夹具里找不到反向对照函数 {name}"
-            );
+            assert!(!body.is_empty(), "[{flag}] 夹具里找不到反向对照函数 {name}");
             assert!(
                 !harness::seg_has_prefix(&body),
                 "[{flag}] {name}: 无限定 / Generic 段不得发前缀，实得\n{body}"
@@ -831,11 +816,16 @@ fn seg_qualifier_on_object_body_emits_segment_prefixes() {
         ("static_gs_inc", 2),
         ("two", 2),
     ];
-    const FS: [&str; 5] =
-        ["fs_rd", "fs_wr", "fs_static_rd", "fs_static_wr", "fs_arr_rd"];
+    const FS: [&str; 5] = [
+        "fs_rd",
+        "fs_wr",
+        "fs_static_rd",
+        "fs_static_wr",
+        "fs_arr_rd",
+    ];
     const NO_PREFIX: [&str; 13] = [
-        "obj_take",     // &gv —— LEA 发前缀无效，必须不发
-        "fld_take",     // &gs —— 同上，目标是结构体
+        "obj_take", // &gv —— LEA 发前缀无效，必须不发
+        "fld_take", // &gs —— 同上，目标是结构体
         "plain_take",
         "plain_rd",
         "plain_wr",
@@ -844,9 +834,9 @@ fn seg_qualifier_on_object_body_emits_segment_prefixes() {
         "plain_fld_wr",
         "plain_agg_copy",
         "static_plain_wr",
-        "pseg_wr_obj",      // 带段指针的**本体**：默认段
+        "pseg_wr_obj",        // 带段指针的**本体**：默认段
         "p_plain_rd_pointee", // 普通指针的解引用
-        "shadow_gs",        // 局部遮蔽同名段全局：走的是栈，不是段
+        "shadow_gs",          // 局部遮蔽同名段全局：走的是栈，不是段
     ];
 
     for flag in ["", "-O2"] {
@@ -1621,10 +1611,7 @@ fn fstrict_aliasing_is_reported_as_inert_but_fno_is_silent() {
     let (ok, err) = run("");
     let _ = fs::remove_file(&path);
     assert!(ok, "默认应编译成功: {err}");
-    assert!(
-        !err.contains("strict-aliasing"),
-        "不传标志时不得警告: {err}"
-    );
+    assert!(!err.contains("strict-aliasing"), "不传标志时不得警告: {err}");
 }
 
 // ===== M15: const_eval / 严格类型检查 / 运行时检查 =====
@@ -1786,10 +1773,7 @@ fn ld80_asm_x_rejects_long_double() {
     let obj_path = dir.join(format!("{tag}.o"));
     // 负向夹具（本夹具就是期望 E0311 拒绝）属于 tests/fixtures/errors/：
     // 放在 fixtures/c/ 会被链接型语级测试当成待修债。
-    fs::write(
-        &src_path,
-        include_str!("../fixtures/errors/ld80_asm_x_rejects_long_double.c"),
-    )
+    fs::write(&src_path, include_str!("../fixtures/errors/ld80_asm_x_rejects_long_double.c"))
         .expect("write C fixture");
     let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .args(["-c", "-o"])
@@ -2484,7 +2468,8 @@ fn bitfield_init_list_uses_rmw_band() {
         let (rc, stdout, _) = run_exe_bounded(&exe);
         let _ = std::fs::remove_file(&exe);
         assert_eq!(
-            rc, 0,
+            rc,
+            0,
             "{level}: 位域初始化列表重写槽踩到了变量区/保存区（rc={rc}）{}",
             String::from_utf8_lossy(&stdout)
         );
@@ -2814,11 +2799,7 @@ fn ptr_decay_of_array_compound_literal_emits_relocation() {
         .arg(&src)
         .output()
         .expect("run dcc -c");
-    assert!(
-        out.status.success(),
-        "dcc -c stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "dcc -c stderr: {}", String::from_utf8_lossy(&out.stderr));
     let rel = Command::new("objdump")
         .args(["-r", "-j", ".data"])
         .arg(&obj)
@@ -3646,10 +3627,7 @@ int main(void) {
         String::from_utf8_lossy(&output.stderr)
     );
     let rc = run_exe(&exe);
-    assert_eq!(
-        rc, 0,
-        "static_local_self_referential_init should return 0, got {rc}"
-    );
+    assert_eq!(rc, 0, "static_local_self_referential_init should return 0, got {rc}");
     let _ = fs::remove_file(exe);
 }
 
@@ -3829,11 +3807,8 @@ int main(void){
 "#;
     for lvl in 0..=3u8 {
         let flag = format!("-O{lvl}");
-        let (output, exe) = run_compile_and_run_flags(
-            "licm-loop-variant-subscript",
-            source,
-            &[flag.as_str()],
-        );
+        let (output, exe) =
+            run_compile_and_run_flags("licm-loop-variant-subscript", source, &[flag.as_str()]);
         assert!(
             output.status.success(),
             "-O{lvl} compile stderr: {}",
@@ -4653,22 +4628,13 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
     let dir = std::env::temp_dir().join(format!("dcc-ld-global-read-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
-    fs::write(
-        dir.join("ld_global_read.c"),
-        include_str!("../fixtures/c/ld_global_read.c"),
-    )
-    .expect("write fixture");
+    fs::write(dir.join("ld_global_read.c"), include_str!("../fixtures/c/ld_global_read.c"))
+        .expect("write fixture");
 
     let obj_path = dir.join("ld_global_read.o");
     let compile = Command::new(env!("CARGO_BIN_EXE_dcc"))
         .current_dir(&dir)
-        .args([
-            "-O0",
-            "-c",
-            "ld_global_read.c",
-            "-o",
-            "ld_global_read.o",
-        ])
+        .args(["-O0", "-c", "ld_global_read.c", "-o", "ld_global_read.o"])
         .output()
         .expect("run dcc");
     assert!(
@@ -4679,19 +4645,19 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
 
     // ---- 1) 发射侧: `.data` 里的真 80-bit extended 位型与 ABI 尺寸 ----
     let obj = fs::read(&obj_path).expect("read object");
-    assert_eq!(
-        u16::from_le_bytes(obj[18..20].try_into().unwrap()),
-        62,
-        "应为 x86-64 目标"
-    );
+    assert_eq!(u16::from_le_bytes(obj[18..20].try_into().unwrap()), 62, "应为 x86-64 目标");
 
     let syms = elf64_syms(&obj);
     let locate = |want: &str| -> (u64, u64) {
         syms.iter()
             .find(|s| s.name == want)
             .map(|s| (s.value, s.size))
-            .unwrap_or_else(|| panic!("`.symtab` 应有全局量 {want}, 实际: {:?}", 
-                syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "`.symtab` 应有全局量 {want}, 实际: {:?}",
+                    syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+                )
+            })
     };
     let (gh_off, gh_size) = locate("gh");
     let (ga_off, ga_size) = locate("ga");
@@ -4717,30 +4683,11 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
             "{label}: 80-bit 有显式整数位, 与 f64 的隐含整数位不同 —— \
              若这里为 0 说明又被按 f64 写出"
         );
-        assert_eq!(
-            &slot[10..16],
-            &[0u8; 6],
-            "{label}: 10 字节有效长度之后应为填充零"
-        );
+        assert_eq!(&slot[10..16], &[0u8; 6], "{label}: 10 字节有效长度之后应为填充零");
     };
-    decode(
-        &data[gh_off as usize..],
-        0x3fff,
-        1u64 << 63,
-        "gh = 1.0L",
-    );
-    decode(
-        &data[ga_off as usize..],
-        0x4000,
-        0xa000_0000_0000_0000,
-        "ga[0] = 2.5L",
-    );
-    decode(
-        &data[ga_off as usize + 16..],
-        0x4000,
-        0xc000_0000_0000_0000,
-        "ga[1] = 3.0L",
-    );
+    decode(&data[gh_off as usize..], 0x3fff, 1u64 << 63, "gh = 1.0L");
+    decode(&data[ga_off as usize..], 0x4000, 0xa000_0000_0000_0000, "ga[0] = 2.5L");
+    decode(&data[ga_off as usize + 16..], 0x4000, 0xc000_0000_0000_0000, "ga[1] = 3.0L");
 
     // ---- 2) 读侧文本面 (无外部依赖): `<main>` 体内禁止 movsd ----
     let mut main_body = String::new();
@@ -4772,10 +4719,7 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
                 main_body.push('\n');
             }
         }
-        assert!(
-            !main_body.is_empty(),
-            "objdump 应能切出 `<main>` 体, 反汇编全文: {text}"
-        );
+        assert!(!main_body.is_empty(), "objdump 应能切出 `<main>` 体, 反汇编全文: {text}");
         assert!(
             !main_body.contains("movsd"),
             "long double 读侧不得再用 f64 的 movsd (原 xfail 特征), `<main>` 体:\n{main_body}"
@@ -4818,14 +4762,8 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
             String::from_utf8_lossy(&dis.stderr)
         );
         let exe_text = String::from_utf8_lossy(&dis.stdout).into_owned();
-        let gh_loads: Vec<&str> = exe_text
-            .lines()
-            .filter(|l| l.contains("<gh>"))
-            .collect();
-        assert!(
-            !gh_loads.is_empty(),
-            "链接产物反汇编应出现对 <gh> 的引用, 实际: {exe_text}"
-        );
+        let gh_loads: Vec<&str> = exe_text.lines().filter(|l| l.contains("<gh>")).collect();
+        assert!(!gh_loads.is_empty(), "链接产物反汇编应出现对 <gh> 的引用, 实际: {exe_text}");
         for line in &gh_loads {
             assert!(
                 line.contains("fldt"),
@@ -4844,10 +4782,7 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
         Some(0),
         "四项判据全真才是 rc=0 (原 xfail 为 rc=1): stdout={stdout}"
     );
-    assert!(
-        stdout.contains("r=15 want=15"),
-        "stdout 应含 `r=15 want=15`, 实际: {stdout}"
-    );
+    assert!(stdout.contains("r=15 want=15"), "stdout 应含 `r=15 want=15`, 实际: {stdout}");
     assert!(
         stdout.contains("gh=1.000000000000000000000000000"),
         "全局 gh 应精确打印 1.0 (27 位小数), 实际: {stdout}"
@@ -4950,11 +4885,7 @@ fn deep_right_nested_binops_stay_decodable_and_correct() {
 
     // 静态：编成目标文件后反汇编不得出现不可解码字节。
     let (output, obj) = run_object_test_flags("deep-nested-binop", &src, &["-O0"]);
-    assert!(
-        output.status.success(),
-        "编译失败：{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "编译失败：{}", String::from_utf8_lossy(&output.stderr));
     let dump = Command::new("objdump")
         .args(["-d", "--no-show-raw-insn"])
         .arg(&obj)
@@ -4965,16 +4896,15 @@ fn deep_right_nested_binops_stay_decodable_and_correct() {
     assert!(
         !text.contains("(bad)"),
         "深嵌套表达式落在 disp32 编码上时字节流被写坏了（发射宽度应该永远是 4 字节）：\n{}",
-        text.lines().filter(|l| l.contains("bad")).collect::<Vec<_>>().join("\n")
+        text.lines()
+            .filter(|l| l.contains("bad"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 
     // 动态：写坏编码必然 SIGILL（退出码 132），能跑对才是真的对。
     let (cout, exe) = run_compile_and_run("deep-nested-binop-run", &src);
-    assert!(
-        cout.status.success(),
-        "编译失败：{}",
-        String::from_utf8_lossy(&cout.stderr)
-    );
+    assert!(cout.status.success(), "编译失败：{}", String::from_utf8_lossy(&cout.stderr));
     let code = run_exe(&exe);
     let _ = fs::remove_file(exe);
     assert_eq!(code, 0, "深嵌套右结合加法链的求值结果错（期望 78）");
@@ -5071,14 +5001,8 @@ fn frame_slots_are_planned_not_lazily_guessed() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let _ = std::fs::remove_file(exe);
     assert!(out.status.success(), "-O2 应能编过: {stderr}");
-    assert!(
-        !stderr.contains("E1134"),
-        "帧内槽兜底被触到（该名字没在规划期登记）: {stderr}"
-    );
+    assert!(!stderr.contains("E1134"), "帧内槽兜底被触到（该名字没在规划期登记）: {stderr}");
 }
-
-
-
 
 // ============================================================================
 // N13（本轮已修）：-O2/-O3 的整体结构体赋值曾把源对象的第二个成员写成垃圾
@@ -5292,7 +5216,10 @@ fn int_const_width_suffix() {
 fn array_dim_from_init() {
     let source = include_str!("../fixtures/c/array_dim_from_init.c");
     let rc = run_gcc_cross_check_opt("array-dim-from-init", source, &["-O2"]);
-    assert_eq!(rc, 0, "函数指针数组的维度应由初始化器推出（ext_n=3 acc=7 local_n=2），got rc={rc}");
+    assert_eq!(
+        rc, 0,
+        "函数指针数组的维度应由初始化器推出（ext_n=3 acc=7 local_n=2），got rc={rc}"
+    );
 }
 
 /// 块作用域的 `extern` 声明必须指向**外层全局对象**，不得另建一个对象。
@@ -5306,7 +5233,10 @@ fn array_dim_from_init() {
 fn block_extern_refers_to_outer_global() {
     let source = include_str!("../fixtures/c/block_extern_ref.c");
     let rc = run_gcc_cross_check_opt("block-extern-ref", source, &["-O2"]);
-    assert_eq!(rc, 0, "块内 extern 声明应绑定外层全局（same=1 arr_same=1 val=114），got rc={rc}");
+    assert_eq!(
+        rc, 0,
+        "块内 extern 声明应绑定外层全局（same=1 arr_same=1 val=114），got rc={rc}"
+    );
 }
 
 /// 一元 `*` 作用在数组上必须给出**元素类型**（C11 6.5.3.2p2 + 6.3.2.1p3）。
@@ -5398,7 +5328,6 @@ fn bool_conversion_nonzero_matches_gcc() {
          18=三目/逻辑回归、19=形参→返回值中转、20=静态初始化折叠）",
     );
 }
-
 
 /// §5.31：`++`/`--` 在栈槽路径上按宽度零扩展读数，随后却是 64 位加法 ——
 /// `int block = -1; ++block` 得到 0x1_0000_0000 而不是 0。
@@ -5889,10 +5818,7 @@ int main(void) {
 "#;
     let (out, exe) = run_compile_and_run("scalar-to-complex-cast", src);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "scalar->_Complex cast compile failed: {stderr}"
-    );
+    assert!(out.status.success(), "scalar->_Complex cast compile failed: {stderr}");
     let rc = run_exe(&exe);
     let _ = fs::remove_file(&exe);
     assert_eq!(rc, 0, "scalar->_Complex cast produced wrong components (rc={rc})");

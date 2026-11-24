@@ -135,7 +135,7 @@ pub(crate) enum UnaryOp {
     Idiv,
 }
 
-/// P11 Bucket M: UnaryOp::Mul uses /4 modrm_reg_field. Neg/Not are covered above.
+// P11 Bucket M: UnaryOp::Mul uses /4 modrm_reg_field. Neg/Not are covered above.
 // (no change to enum body; we just lift the #[allow(dead_code)] for Mul usage)
 
 /// 移位族 — 步骤 1 不实现.
@@ -878,10 +878,7 @@ impl X86_64Opcode {
                     if mem.index.is_some() || mem.seg.is_some() {
                         return None;
                     }
-                    let base = match mem.base {
-                        Some(b) => b,
-                        None => return None,
-                    };
+                    let base = mem.base?;
                     let is_b64 = matches!(width, Width::B64);
                     let is_b16 = matches!(width, Width::B16);
                     let is_b8 = matches!(width, Width::B8);
@@ -929,8 +926,7 @@ impl X86_64Opcode {
                         rex |= 0x01;
                     }
                     let need_high_byte = is_b8 && (*dst_idx >= 4 || base >= 4);
-                    let need_rex =
-                        is_b64 || *dst_idx >= 8 || base >= 8 || need_high_byte;
+                    let need_rex = is_b64 || *dst_idx >= 8 || base >= 8 || need_high_byte;
                     // disp 长度: base=rbp(5)/r13(13) mod=00 → rip-relative, 需 disp=0 时走 mod=01.
                     // base=rsp(4) 在本分支不产 SIB (rm=100 在 mod=00 是 SIB 标记) ⇒ 同样要 disp.
                     let disp = mem.disp;
@@ -1456,7 +1452,7 @@ impl X86_64Opcode {
                         }
                         out.push(rex);
                         out.push(0xB8 + (reg_idx & 7));
-                        out.extend_from_slice(&(*imm as i64).to_le_bytes());
+                        out.extend_from_slice(&(*imm).to_le_bytes());
                     } else {
                         // B32
                         if *reg_idx >= 8 {
@@ -1530,7 +1526,7 @@ impl X86_64Opcode {
                 let need_rex = need_rex_w
                     || reg_idx >= 8
                     || base >= 8
-                    || index_reg.map_or(false, |ir| ir >= 8)
+                    || index_reg.is_some_and(|ir| ir >= 8)
                     || need_high_byte;
 
                 // ModRM / SIB / disp: 有 index 时必须发 SIB; 无 index 时仅 base=rsp(4)
@@ -1705,10 +1701,7 @@ impl X86_64Opcode {
                         if mem.seg.is_some() && mem.index.is_none() {
                             return None;
                         }
-                        let base = match mem.base {
-                            Some(b) => b,
-                            None => return None,
-                        };
+                        let base = mem.base?;
                         // REX: W (B64), R=dst>=8, B=base>=8, X=index>=8.
                         let mut rex: u8 = 0x40;
                         if rex_w {
@@ -1728,7 +1721,7 @@ impl X86_64Opcode {
                         let need_rex = rex_w
                             || *dst_idx >= 8
                             || base >= 8
-                            || index_reg.map_or(false, |ir| ir >= 8);
+                            || index_reg.is_some_and(|ir| ir >= 8);
                         // ModRM mod / disp 长度: 基址低 3 位是 101 (rbp/r13) 时 mod=00 不是
                         // 「[基址+0]」（带 SIB 也一样），必须落 disp；判据单一入口见
                         // [`modrm_needs_disp`]。旧写法在这里额外开了一个
@@ -3628,7 +3621,7 @@ impl X86_64Opcode {
                     | SimdArithOp::Unpcklps
                     | SimdArithOp::PMinMaxUb
                     | SimdArithOp::PMaddwd
-                    | SimdArithOp::PSadbw => format!("{base}"),
+                    | SimdArithOp::PSadbw => base.to_string(),
                     _ => format!("{base}{w}"),
                 };
                 format!("{m}\t{}, {}", fmt_operand(src), fmt_operand(dst))

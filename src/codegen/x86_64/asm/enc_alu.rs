@@ -256,11 +256,8 @@ impl Codegen {
                         self.push_rip_data_rel(pos, sym.clone(), 1);
                     } else {
                         self.emit_insn(&Insn::raw(&[Self::rex(w, 0, 0, 0)]));
-                        let (opcode, imm_size): (u8, u8) = if *v >= -128 && *v <= 127 {
-                            (0x83, 1)
-                        } else {
-                            (0x81, 4)
-                        };
+                        let (opcode, imm_size): (u8, u8) =
+                            if *v >= -128 && *v <= 127 { (0x83, 1) } else { (0x81, 4) };
                         self.emit_insn(&Insn::raw(&[opcode]));
                         self.emit_asm_modrm_mem_only(op, 0, ASM_BASE_RIP, None, 1);
                         let pos = self.pos() - 4;
@@ -1053,10 +1050,7 @@ impl Codegen {
                 self.emit_insn(&Insn::raw(&[Self::rex(w, 0, index.unwrap_or(0), *base), 0xD3]));
                 self.emit_asm_modrm_mem_only(op, *disp, *base, *index, *scale);
             },
-            (
-                AsmOperand::Imm(count),
-                AsmOperand::SymDisp(sym, _),
-            ) if (0..=255).contains(count) => {
+            (AsmOperand::Imm(count), AsmOperand::SymDisp(sym, _)) if (0..=255).contains(count) => {
                 // `sarq $5, sym(%rip)`：移位指令对内存目标只有 `C1 /id ib` 这一族（imm8），
                 // 编码与上面 `(Imm, SymDisp)` 那条 ALU 形状同一家。以前这里没有分支，
                 // 直接 `asm_reject("unsupported shift operand pattern")`（E0311）——

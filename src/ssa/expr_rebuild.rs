@@ -735,7 +735,10 @@ pub(super) fn inst_to_expr_resolved(
                     .take(input_names.len())
                     .enumerate()
                     .map(|(idx, o)| {
-                        let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                        let raw = input_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("r");
                         let expr = resolve_operand(o, &fake_env, subst, func);
                         // `"m"` / `"+m"` 操作数在 IR 里存的是**地址**（与 `ssa/build.rs` 的
                         // 降级同一份判据）：发射侧需要的是一个左值，把地址直接当成值会
@@ -1225,13 +1228,11 @@ fn inst_to_expr(kind: &InstKind, env: &HashMap<String, SsaVar>, func: &Function)
             outputs: outputs
                 .iter()
                 .enumerate()
-                .map(|(idx, output)| {
-                    match output_vars.get(idx).and_then(|v| v.as_ref()) {
-                        Some(v) if matches!(output, Expr::Ident { .. }) => {
-                            ssa_ident_expr(&func.local_splits.ast_name(v), v)
-                        },
-                        _ => output.clone(),
-                    }
+                .map(|(idx, output)| match output_vars.get(idx).and_then(|v| v.as_ref()) {
+                    Some(v) if matches!(output, Expr::Ident { .. }) => {
+                        ssa_ident_expr(&func.local_splits.ast_name(v), v)
+                    },
+                    _ => output.clone(),
                 })
                 .collect(),
             output_names: output_names.clone(),

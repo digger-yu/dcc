@@ -4,8 +4,8 @@
 
 use crate::cli::{Arch, Os, StdMode, TargetTriple};
 // 进程内热表（宏表、include 记录、守卫表）改走 FNV-1a：理由与边界见 `fast_hash` 模块头。
-use crate::fast_hash::{FastStrMap, FastStrSet};
 use crate::diagnostics::{Diagnostic, Span};
+use crate::fast_hash::{FastStrMap, FastStrSet};
 use crate::tokens::strip_int_suffix;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -309,8 +309,12 @@ type MacroCacheData = (
 /// 子条目的读数并入父条目，所父条目的回放也不会拿着跳 TU 的值。从没读过身份宏的文件
 /// 的条目因此跳 TU 共享，而真读了它的（实测 `include/rdma/ib_verbs.h`、`include/kunit/test.h`、
 /// `include/linux/moduleparam.h`）依旧逐 TU 分存——不是抹掉差异，而是把差异限到真看见它的地方。
-pub const TU_IDENTITY_MACROS: &[&str] =
-    &["KBUILD_MODFILE", "KBUILD_BASENAME", "KBUILD_MODNAME", "__KBUILD_MODNAME"];
+pub const TU_IDENTITY_MACROS: &[&str] = &[
+    "KBUILD_MODFILE",
+    "KBUILD_BASENAME",
+    "KBUILD_MODNAME",
+    "__KBUILD_MODNAME",
+];
 
 /// 一个「文件展开层」内对身份宏的观察记录。用定长小表而不是 map：名单只有 4 个名字，
 /// 而同一个名字在本层里可能被读到不同值（那种记 `conflicted`，该文件就不落缓存）。
@@ -783,10 +787,7 @@ pub fn preprocess(
     // 且 `__x86_64__` 一族**必须消失**（gcc -m32 就是这样）。
     let x86_32 = target.is_x86_32_mode();
     let is_lp64 = !x86_32
-        && matches!(
-            target.arch,
-            Arch::X86_64 | Arch::AArch64 | Arch::RiscV64 | Arch::Mips64
-        );
+        && matches!(target.arch, Arch::X86_64 | Arch::AArch64 | Arch::RiscV64 | Arch::Mips64);
     let is_big_endian = matches!(target.arch, Arch::Mips | Arch::Mips64);
     // 架构标识宏
     match target.arch {
@@ -2363,10 +2364,14 @@ impl Preprocessor {
                 let content = decode_source(&bytes);
                 // 强制包含文件也计入 include 图: -MD 依赖 + 缓存依赖闭包
                 self.deps.push(resolved.display().to_string());
-                self.deps_seen.borrow_mut().insert(resolved.display().to_string());
+                self.deps_seen
+                    .borrow_mut()
+                    .insert(resolved.display().to_string());
                 self.dep_hashes
                     .push((resolved.display().to_string(), Self::hash_content(&content)));
-                self.dep_hash_seen.borrow_mut().insert(resolved.display().to_string());
+                self.dep_hash_seen
+                    .borrow_mut()
+                    .insert(resolved.display().to_string());
                 self.include_count += 1;
                 let saved_file = self.file.clone();
                 let saved_dir = self.base_dir.clone();
@@ -2930,10 +2935,7 @@ impl Preprocessor {
 
     /// 扫描文本末尾时点还处于未闭合状态的 '(' 中，是否有位于函数式宏名之后的。
     /// 用于判断 #define/#undef 是否落在宏调用实参内部（此时不能切段，见主循环注释）。
-    fn ends_inside_func_macro_invocation(
-        text: &str,
-        macros: &FastStrMap<MacroDef>,
-    ) -> bool {
+    fn ends_inside_func_macro_invocation(text: &str, macros: &FastStrMap<MacroDef>) -> bool {
         let b = text.as_bytes();
         // 每个未闭合 '(' 前面紧邻的标识符（不是标识符则为 None）
         let mut stack: Vec<Option<String>> = Vec::new();
@@ -3250,7 +3252,7 @@ impl Preprocessor {
         // `\` 本来就该继续注释（拼接后注释到下一行为止），一并按拼接处理。
         (in_comment, line.ends_with('\\'))
     }
-    
+
     /// 将物理行合并为逻辑行 (行尾 `\` 与下一行**直接**拼接，两个字符一起删)，
     /// 同时记录每个逻辑行覆盖的物理行号范围。
     ///
@@ -4056,7 +4058,9 @@ impl Preprocessor {
     fn include_resolved_file(&mut self, full_path: PathBuf, path: &str, line_no: u32) {
         // 每个被包含的文件开一层身份宏记录；弹出时并进父层，所以父条目也知道自己嵌进了
         // 哪些身份宏的值——「本条目能不能被下一个 TU 复用」的判据就在这一条上。
-        self.identity_scopes.borrow_mut().push(IdentityScope::default());
+        self.identity_scopes
+            .borrow_mut()
+            .push(IdentityScope::default());
         self.include_resolved_file_inner(full_path, path, line_no);
         let popped = self.identity_scopes.borrow_mut().pop();
         let mine = match popped {
@@ -4094,7 +4098,9 @@ impl Preprocessor {
             return;
         }
         self.deps.push(full_path.to_string_lossy().into_owned());
-        self.deps_seen.borrow_mut().insert(full_path.to_string_lossy().into_owned());
+        self.deps_seen
+            .borrow_mut()
+            .insert(full_path.to_string_lossy().into_owned());
 
         // 进程内 include 内容缓存: 命中时复用 (text, content_hash, guard),
         // 未命中时读取磁盘并填充缓存。Arc 包裹允许多处 include 共享同一份
@@ -4198,7 +4204,9 @@ impl Preprocessor {
                         // 缓存命中: 直接使用缓存的预处理输出和宏
                         self.push_out(&format!("/* #include \"{}\" (cached) */\n", path));
                         self.deps.push(full_path.to_string_lossy().into_owned());
-                        self.deps_seen.borrow_mut().insert(full_path.to_string_lossy().into_owned());
+                        self.deps_seen
+                            .borrow_mut()
+                            .insert(full_path.to_string_lossy().into_owned());
                         // 回填传递依赖: 父条目依赖闭包完整 + -MD 依赖更完整
                         for (dpath, dhash) in &cached_deps {
                             if self.dep_hash_seen.borrow_mut().insert(dpath.clone()) {
@@ -4373,9 +4381,7 @@ impl Preprocessor {
                     entry_stack: pack_stack_before,
                     events: self.pack_history[pack_hist_before..]
                         .iter()
-                        .map(|(line, pack)| {
-                            (line.saturating_sub(out_lines_before + 1), *pack)
-                        })
+                        .map(|(line, pack)| (line.saturating_sub(out_lines_before + 1), *pack))
                         .collect(),
                     exit_stack: self.pack_stack.clone(),
                 };
@@ -5999,7 +6005,12 @@ impl Preprocessor {
                                 let mut args = raw_args.clone();
                                 args.push("0".to_string());
                                 let substituted = self.substitute_params(
-                                    &def.body, params, &args, &args, def.variadic);
+                                    &def.body,
+                                    params,
+                                    &args,
+                                    &args,
+                                    def.variadic,
+                                );
                                 let mut new_disabled = disabled.clone();
                                 new_disabled.insert(ident.to_string());
                                 let rescanned = self.expand_with_disabled(
@@ -6126,9 +6137,7 @@ impl Preprocessor {
                             .next()
                             .map(|c| c.is_ascii_alphabetic() || c == '_')
                             .unwrap_or(false)
-                            && body
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                            && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                         let mut new_disabled = disabled.clone();
                         new_disabled.insert(ident.to_string());
                         let mut j = i;
@@ -6168,11 +6177,12 @@ impl Preprocessor {
                                     // 涂蓝（`drivers/platform/wmi/tests/string_kunit.c`
                                     // 的 `cpu_to_le16(u'Ä'), cpu_to_le16(u'E')` 就因此把
                                     // 第二个调用留在输出里 → E1006）。
-                                    let wide_prefix = (prev == b'u' || prev == b'U' || prev == b'L')
-                                        && !(k >= 2
-                                            && (bytes[k - 2].is_ascii_alphanumeric()
-                                                || bytes[k - 2] == b'_'
-                                                || bytes[k - 2] == b'.'));
+                                    let wide_prefix =
+                                        (prev == b'u' || prev == b'U' || prev == b'L')
+                                            && !(k >= 2
+                                                && (bytes[k - 2].is_ascii_alphanumeric()
+                                                    || bytes[k - 2] == b'_'
+                                                    || bytes[k - 2] == b'.'));
                                     let is_quote = c == b'"'
                                         || (c == b'\''
                                             && (wide_prefix
@@ -6229,11 +6239,8 @@ impl Preprocessor {
                             // （`arch/x86/kvm/vmx/nested.o`）。
                             // 只有 `#define F F` 这种替换体等于自身的情况必须
                             // 继续带 A 的禁令，否则会自递归。
-                            let combine_disabled = if body == ident {
-                                &new_disabled
-                            } else {
-                                disabled
-                            };
+                            let combine_disabled =
+                                if body == ident { &new_disabled } else { disabled };
                             let head = self.expand_with_disabled(
                                 &format!("{}{}", body, call_args),
                                 combine_disabled,
@@ -6516,7 +6523,10 @@ impl Preprocessor {
         let raw_resolved: Vec<String> = if self.painted_tokens.is_empty() {
             raw_args.to_vec()
         } else {
-            raw_args.iter().map(|a| self.resolve_painted_arg(a)).collect()
+            raw_args
+                .iter()
+                .map(|a| self.resolve_painted_arg(a))
+                .collect()
         };
         // 第一步: 处理 # (字符串化) — 按标准用**原始**实参 token（stringify_arg 自己
         // 负责去掉多余空白）；必须在 ## 之前, 否则参数名被替换后 # 找不到模式
@@ -6854,8 +6864,7 @@ impl Preprocessor {
                         // `DRF_TD_(X, ##A, DRF_TD_I, DRF_TD_N)` 因此报
                         // "DRF_TD_ requires 11 arguments, but only 3 given"，
                         // 连带 core507d.c / base507c.c / ovly827e.c / tegra 全部 E0006。
-                        let left_is_comma = left.is_empty()
-                            && before.chars().last().map_or(false, |c| c == ',');
+                        let left_is_comma = left.is_empty() && before.ends_with(',');
                         if left_is_comma {
                             // 逗号后原样插入 A，但仍要用保护标记围住——这段是
                             // **实参内容**，不能参与后续 replace_all_params：
@@ -6993,7 +7002,7 @@ impl Preprocessor {
                         continue;
                     }
                     // 降序长度优先, 与旧行为的“长参数名优先”一致
-                    if best.map_or(true, |(_, bend)| end > bend) {
+                    if best.is_none_or(|(_, bend)| end > bend) {
                         best = Some((idx, end));
                     }
                 }
@@ -7009,7 +7018,8 @@ impl Preprocessor {
             out.push(c);
             i += 1;
         }
-        String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 
     /// 将参数值转为字符串字面量 (换行/连续空白折叠为单空格，符合 C11 6.10.3.2p2)
@@ -7754,11 +7764,19 @@ impl Preprocessor {
         }
         if let Some(p) = or_at {
             let lv = self.eval_int_expr(&s[..p]);
-            return Some(if lv != 0 { 1 } else { self.eval_int_expr(s[p + 2..].trim()) });
+            return Some(if lv != 0 {
+                1
+            } else {
+                self.eval_int_expr(s[p + 2..].trim())
+            });
         }
         if let Some(p) = and_at {
             let lv = self.eval_int_expr(&s[..p]);
-            return Some(if lv == 0 { 0 } else { self.eval_int_expr(s[p + 2..].trim()) });
+            return Some(if lv == 0 {
+                0
+            } else {
+                self.eval_int_expr(s[p + 2..].trim())
+            });
         }
         None
     }
@@ -9491,25 +9509,28 @@ impl Preprocessor {
     /// 本层现在能否落一份缓存：取该写入的读数；本层 conflicted 时返 `None`（不落）。
     fn take_identity_for_save(&self) -> Option<Vec<(String, u64)>> {
         let stack = self.identity_scopes.borrow();
-        stack.last().filter(|s| !s.conflicted).map(|s| s.reads.clone())
+        stack
+            .last()
+            .filter(|s| !s.conflicted)
+            .map(|s| s.reads.clone())
     }
 
     fn load_from_cache(&self, cache_path: &Path) -> Option<MacroCacheData> {
         let content = fs::read_to_string(cache_path).ok()?;
         let mut lines = content.lines();
-    
+
         // 第一行: 标记（V9：多了 PACK 段，旧条目直接当 miss）
         if lines.next()? != "DCC_CACHE_V9" {
             return None;
         }
-    
+
         // 第二行: COUNTER_DELTA <n> — 本头文件处理期间的 __COUNTER__ 消耗量
         let line = lines.next()?;
         let counter_delta = {
             let rest = line.strip_prefix("COUNTER_DELTA\t")?;
             rest.trim().parse().unwrap_or(0)
         };
-    
+
         // IDREAD 段: <宏名>\t<当时该宏的定义指纹（未定义记 0）>。空段是常态（绝大多数
         // 文件从不读身份宏），那时候条目在所有 TU 里都可复用。
         let mut identity = Vec::new();
@@ -9526,7 +9547,7 @@ impl Preprocessor {
                 }
             }
         }
-    
+
         // DEPS 段: <path>\t<hash_hex>
         let mut deps = Vec::new();
         if lines.next()? != "DEPS" {
@@ -9645,16 +9666,7 @@ impl Preprocessor {
             }
         }
 
-        Some((
-            output,
-            macros,
-            removed,
-            deps,
-            counter_delta,
-            line_spans,
-            identity,
-            pack,
-        ))
+        Some((output, macros, removed, deps, counter_delta, line_spans, identity, pack))
     }
 
     /// 解析缓存里的 pack 值: `-` 表示 None (默认对齐), 其余为十进制对齐。
@@ -9732,10 +9744,7 @@ impl Preprocessor {
         content.push_str("END_LINESPANS\n");
         // PACK 段: 命中时据此重建 pack_history 并恢复 pack 栈深度。
         content.push_str("PACK\n");
-        content.push_str(&format!(
-            "ENTRY\t{}\n",
-            Self::format_pack_stack(&pack.entry_stack)
-        ));
+        content.push_str(&format!("ENTRY\t{}\n", Self::format_pack_stack(&pack.entry_stack)));
         content.push_str("EVENTS\n");
         for (rel, val) in &pack.events {
             match val {
@@ -11759,7 +11768,10 @@ n\
             false,
         );
         // 整段 `#define` 必须是**一条**逻辑行（旧行为：在 `/*` 那行断开，后面泄露成多行）。
-        let def = lines.iter().find(|l| l.text.starts_with("#define")).expect("有 #define 逻辑行");
+        let def = lines
+            .iter()
+            .find(|l| l.text.starts_with("#define"))
+            .expect("有 #define 逻辑行");
         assert!(
             def.text.contains("static const int e = 1;"),
             "宏体必须吃进注释之后的那行，实际: {:?}",
@@ -11875,11 +11887,7 @@ n\
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let hdr = dir.join("packed.h");
-        fs::write(
-            &hdr,
-            "#pragma pack(1)\nstruct P { char c; int i; };\n#pragma pack()\n",
-        )
-        .unwrap();
+        fs::write(&hdr, "#pragma pack(1)\nstruct P { char c; int i; };\n#pragma pack()\n").unwrap();
         let src = "#include \"packed.h\"\nint p_size(void) { return sizeof(struct P); }\n";
         let _cache_root = set_cache_root(&dir.join("home"));
         let mut histories = Vec::new();
@@ -12936,7 +12944,9 @@ n\
         .unwrap();
         fs::write(
             dir.join("wl12xx/wl12xx.h"),
-            format!("{tag}#ifndef __WL12XX_H__\n#define __WL12XX_H__\n#include \"conf.h\"\n#endif\n"),
+            format!(
+                "{tag}#ifndef __WL12XX_H__\n#define __WL12XX_H__\n#include \"conf.h\"\n#endif\n"
+            ),
         )
         .unwrap();
         // 先 include wlcore 的头（种下 "conf.h" -> wlcore/conf.h），再 include wl12xx

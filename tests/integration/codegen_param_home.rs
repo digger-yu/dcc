@@ -46,7 +46,9 @@ fn param_home_removes_the_entry_store() {
         while i + 3 < bs.len() {
             // REX.W(|B) 89 /r，modrm.reg=7( edi/rdi )，mod≠3（内存目的）
             let rex = bs[i];
-            if (rex == 0x48 || rex == 0x49) && bs[i + 1] == 0x89 && (bs[i + 2] >> 3) & 7 == 7
+            if (rex == 0x48 || rex == 0x49)
+                && bs[i + 1] == 0x89
+                && (bs[i + 2] >> 3) & 7 == 7
                 && bs[i + 2] >> 6 != 3
             {
                 c += 1;
@@ -138,8 +140,9 @@ fn param_home_skips_volatile_params() {
 #[test]
 fn param_home_is_off_by_default() {
     let src = "int f(int n){int s=0;for(int i=0;i<n;i++)s+=n;return s;}\n";
-    let (o1, b1) = run_compile_object_env("cold-param-default", &src, "-O2", &[]);
-    let (o2, b2) = run_compile_object_env("cold-param-default", &src, "-O2", &[("DCC_HOME_PARAMS", "0")]);
+    let (o1, b1) = run_compile_object_env("cold-param-default", src, "-O2", &[]);
+    let (o2, b2) =
+        run_compile_object_env("cold-param-default", src, "-O2", &[("DCC_HOME_PARAMS", "0")]);
     assert!(o1.status.success() && o2.status.success());
     assert_eq!(b1, b2, "默认位与显式关不一致 ⇒ 旋钮在默认路径上漏生效");
 }

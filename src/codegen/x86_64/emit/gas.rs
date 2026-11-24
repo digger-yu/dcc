@@ -49,10 +49,10 @@ pub(crate) const XMM: [&str; 16] = [
 /// 按宽度 (1/2/4/8 字节) 取 64/32/16/8 位 GP 名.
 pub(crate) fn gp(reg: u8, sz: usize) -> &'static str {
     match sz {
-        1 => &REG8[(reg & 15) as usize],
-        2 => &REG16[(reg & 15) as usize],
-        4 => &REG32[(reg & 15) as usize],
-        _ => &REG64[(reg & 15) as usize],
+        1 => REG8[(reg & 15) as usize],
+        2 => REG16[(reg & 15) as usize],
+        4 => REG32[(reg & 15) as usize],
+        _ => REG64[(reg & 15) as usize],
     }
 }
 

@@ -6338,16 +6338,14 @@ impl<'a> CppParser<'a> {
         self.bump(); // consume 'extern'
                      // [link.spec]/2: 一个 linkage-specification 可以带多个链接字符串
                      // (`extern "C" "ISO"`), 逐个吃掉。
-        loop {
-            if let Some(CppTok::C(Tok {
+        while matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
                 kind: TokKind::StringLit,
                 ..
-            })) = &self.peek
-            {
-                self.bump();
-            } else {
-                break;
-            }
+            }))
+        ) {
+            self.bump();
         }
         // [dcl.attr]: linkage-spec 与内部声明/块之间可以插入属性序列 ——
         // glibc++ 里大量出现 `extern "C++" __attribute__((__noreturn__,
@@ -15819,7 +15817,11 @@ fn canonical_simple_type(words: &[&str]) -> Option<MangleType> {
     }
     // `void` / `bool` 只能单独出现
     if void_ || bool_ {
-        return (words.len() == 1).then(|| if void_ { MangleType::Void } else { MangleType::Bool });
+        return (words.len() == 1).then_some(if void_ {
+            MangleType::Void
+        } else {
+            MangleType::Bool
+        });
     }
     if float_ {
         // `float` 不与其他说明符组合 (`long float` 在 GNU C 里是警告, C++ 里非法)

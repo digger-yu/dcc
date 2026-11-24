@@ -110,7 +110,8 @@ impl FrameGuard {
             .filter(|n| locals.contains(*n))
             .cloned()
             .collect();
-        let g = FrameGuard {
+
+        FrameGuard {
             returns_twice: self_has_returns_twice(f),
             addr_escaped: !escaped_local.is_empty(),
             escaped_names: escaped_local,
@@ -119,8 +120,7 @@ impl FrameGuard {
             volatile_obj: crate::opt::func_refs_volatile(f, volatile_globals),
             nested_fn: block_has_nested_fn(body),
             variadic: f.is_variadic,
-        };
-        g
+        }
     }
 
     /// **S2 A1 的四条件**（方案 §3 A1：「帧槽只在 returns_twice / addr_escaped / VLA /
@@ -176,16 +176,9 @@ pub fn volatile_global_names(prog: &crate::ast::Program) -> HashSet<String> {
 ///   * `count(L) == 0` ⇒ L 的唯一前驱就是落空，事实照旧全留（A2 落空继承那一臂）；
 ///   * `count(L) == 已经数到的前驱快照数` ⇒ L 的全部前驱边都已经发完了，取交（A2 多前驱取交那一臂）；
 ///   * 其余（前驱边还没发完，例如循环回跳）⇒ 整体清。
+#[derive(Default)]
 pub struct JumpEdges {
     pub counts: HashMap<String, u32>,
-}
-
-impl Default for JumpEdges {
-    fn default() -> Self {
-        Self {
-            counts: HashMap::new(),
-        }
-    }
 }
 
 impl JumpEdges {
@@ -400,7 +393,7 @@ fn stmt_jump_targets(s: &Stmt, out: &mut JumpEdges) {
 /// 有 ⇒ A2 在整个函数上不得放宽：间接跳转可以落到任何一个被取址的标签，而「哪些标签
 /// 被取址」与「什么时候落进来」在单遍发射里都不可知。宁可不放宽，不可漏一个前驱。
 pub fn has_unnamed_jump(f: &FuncDecl) -> bool {
-    f.body.as_ref().is_some_and(|b| block_has_unnamed_jump(b))
+    f.body.as_ref().is_some_and(block_has_unnamed_jump)
 }
 
 fn block_has_unnamed_jump(b: &Block) -> bool {
@@ -520,7 +513,7 @@ pub fn has_vla_local(f: &FuncDecl) -> bool {
     {
         return true;
     }
-    f.body.as_ref().is_some_and(|b| block_has_vla(b))
+    f.body.as_ref().is_some_and(block_has_vla)
 }
 
 fn block_has_vla(b: &Block) -> bool {

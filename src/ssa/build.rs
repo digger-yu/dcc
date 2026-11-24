@@ -1190,14 +1190,10 @@ impl Builder {
                 //     按类型定语义：实测 -O2 把 uchar 目标当 int，300 被判成放得下。
                 if let Some(ref d) = dest {
                     let arg_tys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
-                    let guessed_wrong = args.iter().zip(arg_tys.iter()).any(|(a, t)| {
-                        match a {
-                            Expr::Int { v, .. } => {
-                                crate::ssa::expr_rebuild::int_const_ty(*v) != *t
-                            },
-                            Expr::Cast { ty, .. } => ty.is_int(),
-                            _ => false,
-                        }
+                    let guessed_wrong = args.iter().zip(arg_tys.iter()).any(|(a, t)| match a {
+                        Expr::Int { v, .. } => crate::ssa::expr_rebuild::int_const_ty(*v) != *t,
+                        Expr::Cast { ty, .. } => ty.is_int(),
+                        _ => false,
                     });
                     if guessed_wrong {
                         self.func.note_call_arg_tys(d.name(), &arg_tys);
@@ -1785,7 +1781,10 @@ impl Builder {
                         input_ops.push(Operand::Int(v));
                         continue;
                     }
-                    let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                    let raw = input_constraints
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("r");
                     if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                         raw,
                         raw.contains('+'),
@@ -1803,7 +1802,10 @@ impl Builder {
                 for (idx, out) in outputs.iter().enumerate() {
                     if output_constraints.get(idx).is_some_and(|c| c.contains('+')) {
                         // `+m` 是读—改—写的内存对象：与 inputs 侧同一条口径，存地址。
-                        let raw = output_constraints.get(idx).map(String::as_str).unwrap_or("");
+                        let raw = output_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("");
                         if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                             raw, true,
                         ) {

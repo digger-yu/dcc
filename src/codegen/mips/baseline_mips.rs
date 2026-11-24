@@ -362,7 +362,7 @@ impl MipsCodegen {
     }
 
     fn finalize_branches(&mut self) {
-        let pending: Vec<_> = self.pending_branches.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_branches);
         for (at, label, kind) in pending {
             if let Some(&target) = self.labels.get(&label) {
                 match kind {
@@ -2479,12 +2479,12 @@ mod backend {
                 ..crate::debug::DebugOptions::default()
             };
             let cu = crate::codegen::build_dwarf_cu(
-            module,
-            &opts.source_name,
-            &func_pcs,
-            vec![],
-            opts.debug_line_tables_only,
-        );
+                module,
+                &opts.source_name,
+                &func_pcs,
+                vec![],
+                opts.debug_line_tables_only,
+            );
             let dbg = crate::debug::build_dwarf_full(cu, &dbg_opts);
             let extra_secs = crate::debug::dwarf_elf_sections(&dbg);
             // 不再在这里手工 push `.debug_info`：它与 `extra_secs`（来自

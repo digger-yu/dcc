@@ -285,7 +285,7 @@ impl ArmCodegen {
     }
 
     pub(crate) fn finalize_branches(&mut self) {
-        let pending: Vec<_> = self.pending_branches.drain(..).collect();
+        let pending: Vec<_> = std::mem::take(&mut self.pending_branches);
         for (at, label, kind) in pending {
             if let Some(&target) = self.labels.get(&label) {
                 match kind {

@@ -129,7 +129,7 @@ impl Codegen {
                     let idx_expr = &indices[idx_no];
                     // 计算下标值到 rcx
                     self.gen_expr(idx_expr, 1); // rcx = idx
-                    // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
+                                                // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
                     let idx_ty = idx_expr.ty();
                     if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
                         // movslq %ecx, %rcx: 48 63 C9
@@ -156,7 +156,7 @@ impl Codegen {
                     if Self::type_has_vla(&elem_ty) {
                         // VLA: 运行时计算 stride 到 r11
                         self.gen_sizeof_runtime(&elem_ty, 11); // r11 = stride
-                                                             // rcx *= r11
+                                                               // rcx *= r11
                         self.imul_reg(1, 11);
                     } else {
                         // 常量 stride
@@ -164,9 +164,8 @@ impl Codegen {
                         if stride > 1 {
                             if stride.is_power_of_two() {
                                 let shift = (stride.trailing_zeros() as u8).min(31);
-                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(
-                                    0b100, 1, shift,
-                                )); // shl rcx, shift
+                                self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b100, 1, shift));
+                            // shl rcx, shift
                             } else {
                                 self.imul_imm(1, stride as i128); // imul rcx, rcx, stride
                             }

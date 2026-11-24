@@ -292,9 +292,7 @@ fn fp_stmt(s: &Stmt, h: &mut u64) {
             }
         },
         Stmt::Invoke {
-            call,
-            landing_pad,
-            ..
+            call, landing_pad, ..
         } => {
             fp_stmt(call, h);
             if let Some(l) = landing_pad {

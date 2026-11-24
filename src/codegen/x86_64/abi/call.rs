@@ -35,6 +35,20 @@ impl Codegen {
         self.restore_ext_homes(n);
     }
 
+    /// 隐藏返回指针已经物化在 8 字节帧槽 `ptr_slot` 里（运行时地址）。
+    ///
+    /// 用于运行时尺寸的聚合返回（VM struct / VLA）：定长 sret 槽装不下它，
+    /// 只能把目标对象的真实地址交给被调方写。
+    pub fn emit_sysv_call_sret_ptr_slot(&mut self, direct: &str, args: &[Expr], ptr_slot: i64) {
+        if self.ext_home_saves.is_empty() {
+            self.emit_sysv_call_inner_ex(Some(direct), None, args, None, Some(ptr_slot));
+            return;
+        }
+        let n = self.persist_ext_homes();
+        self.emit_sysv_call_inner_ex(Some(direct), None, args, None, Some(ptr_slot));
+        self.restore_ext_homes(n);
+    }
+
     /// 把所有延伸池家存进各自的槽并开启覆盖；返回**本次新开启**的个数（嵌套 call 只该
     /// 回滚自己那一层，不然内层会把外层正在用的覆盖一并抽掉）。
     pub(crate) fn persist_ext_homes(&mut self) -> usize {
@@ -109,11 +123,27 @@ impl Codegen {
         args: &[Expr],
         sret_off: Option<i64>,
     ) {
+        self.emit_sysv_call_inner_ex(direct, callee, args, sret_off, None);
+    }
+
+    fn emit_sysv_call_inner_ex(
+        &mut self,
+        direct: Option<&str>,
+        callee: Option<&Expr>,
+        args: &[Expr],
+        sret_off: Option<i64>,
+        sret_ptr_slot: Option<i64>,
+    ) {
+        let has_sret = sret_off.is_some() || sret_ptr_slot.is_some();
         let gp_regs = [7u8, 6, 2, 1, 8, 9];
-        let mut gp = usize::from(sret_off.is_some());
+        let mut gp = usize::from(has_sret);
         let mut fp = 0usize;
         let mut stack = 0usize;
         let mut locs: Vec<Vec<ArgLoc>> = Vec::with_capacity(args.len());
+        // 每个实参的「形参类型」（已做数组衰减/默认提升）。直通路径要用它排出
+        // `_Bool` 形参：那条路径直接 `gen_expr(arg, 入参号)`，不经过下面的
+        // 归一化点，传 512 会让被调方拿到被截断的低字节 0。
+        let mut arg_eff_tys: Vec<Option<Type>> = Vec::with_capacity(args.len());
         let mut max_force_align = 8usize; // force_mem 区起始对齐 (至少 8)
         for (arg_idx, arg) in args.iter().enumerate() {
             // __builtin_va_arg_pack: 把当前函数已保存的变参 (reg_save_area +
@@ -192,6 +222,7 @@ impl Codegen {
                 }
                 max_force_align = max_force_align.max(16);
                 locs.push(my_locs);
+                arg_eff_tys.push(None);
                 continue;
             }
             let param_ty = direct
@@ -324,6 +355,7 @@ impl Codegen {
                 }
                 locs.push(arg_locs);
             }
+            arg_eff_tys.push(Some(effective_ty.clone()));
         }
 
         let register_pieces = locs
@@ -345,31 +377,37 @@ impl Codegen {
         // 没有 sret 隐藏指针。满足时一次 `call` 前不再 `sub rsp`，调用链上每一层
         // 都少 16B（16KB 内核栈上 40 层就是 640B；`irqentry_exit → … →
         // check_preemption_disabled` 实测就是差这几十字节打穿守卫页）。
-        if direct.is_some()
-            && sret_off.is_none()
-            && stack_pieces == 0
-            && fp == 0
-            && locs.iter().enumerate().all(|(i, ls)| {
-                ls.len() == 1
-                    && matches!(ls[0], ArgLoc::Gp(_))
-                    && Self::direct_gp_arg(&args[i], &self.homes, &self.auto_homes)
-                    && (matches!(args[i], Expr::String { .. })
-                        || !matches!(
-                            args[i].ty(),
-                            Type::Func(..)
-                                | Type::Array(..)
-                                | Type::Struct(..)
-                                | Type::Union(..)
-                                | Type::Vector(..)
-                                | Type::Float
-                                | Type::Double
-                                | Type::LongDouble
-                                | Type::Float128
-                                | Type::Complex(..)
-                        ))
-            })
-        {
-            let name = direct.expect("direct 已判非空");
+        // 下面这些判据都满足、且 `direct` 非空时，实参可以直通入参寄存器。
+        // 用 `filter` 把「非空」并进同一个判据：先 `is_some()` 再 `expect()` 的
+        // 形态会被 clippy 判成多余解包，而这里两个事实本来就是同一条。
+        let leaf_direct = direct.filter(|_| {
+            !has_sret
+                && stack_pieces == 0
+                && fp == 0
+                && locs.iter().enumerate().all(|(i, ls)| {
+                    ls.len() == 1
+                        && matches!(ls[0], ArgLoc::Gp(_))
+                        // `_Bool` 形参必须先归一化成 0/1；这条快路只搬值，
+                        // 所以只要有一个 Bool 实参就退回通用路径。
+                        && !matches!(arg_eff_tys.get(i), Some(Some(Type::Bool)))
+                        && Self::direct_gp_arg(&args[i], &self.homes, &self.auto_homes)
+                        && (matches!(args[i], Expr::String { .. })
+                            || !matches!(
+                                args[i].ty(),
+                                Type::Func(..)
+                                    | Type::Array(..)
+                                    | Type::Struct(..)
+                                    | Type::Union(..)
+                                    | Type::Vector(..)
+                                    | Type::Float
+                                    | Type::Double
+                                    | Type::LongDouble
+                                    | Type::Float128
+                                    | Type::Complex(..)
+                            ))
+                })
+        });
+        if let Some(name) = leaf_direct {
             // 倒序装载：后装的实参不会用到先装好的入参寄存器（叶子实参只可能
             // 借用 %rax 当 scratch）。
             for (arg, ls) in args.iter().zip(locs.iter()).rev() {
@@ -384,7 +422,7 @@ impl Codegen {
             self.emit_direct_call_target(name);
             return;
         }
-        let hidden_slots = usize::from(sret_off.is_some());
+        let hidden_slots = usize::from(has_sret);
         let callee_scratch_slots = usize::from(direct.is_none());
         // 静态对齐时不需要 `[stack, stack+16)` 那 16B 空档：它唯一的用途是给下面的
         // 动态对齐路径存原 rsp。以前无条件留，于是**每次调用**（哪怕 0 个实参）都白占
@@ -451,6 +489,13 @@ impl Codegen {
         let mut stage = stage_base;
         let sret_slot = if let Some(off) = sret_off {
             self.emit_lea_r13(0, off);
+            self.store_rsp_qword(0, stage);
+            let slot = stage;
+            stage += 8;
+            Some(slot)
+        } else if let Some(ptr_slot) = sret_ptr_slot {
+            // 运行时地址：槽里已经存好目标指针
+            self.load_stack(0, ptr_slot);
             self.store_rsp_qword(0, stage);
             let slot = stage;
             stage += 8;
@@ -534,15 +579,12 @@ impl Codegen {
                 // 未消费的 GP 溢出槽); 中间的 XMM loc 已由 XMM 段处理, 这里
                 // 跳过即可 (k 只数 Stack, 与 overflow 区布局逐槽对应)。
                 let mut k: i64 = 0;
-                while let Some(loc) = loc_iter.next() {
-                    match loc {
-                        ArgLoc::Stack(off) => {
-                            let src_off = self.variadic_overflow_offset + k * 8;
-                            self.load_stack(0, src_off); // rax = [r13+overflow_off+k*8]
-                            self.store_rsp_qword(0, off);
-                            k += 1;
-                        },
-                        _ => {},
+                for loc in loc_iter {
+                    if let ArgLoc::Stack(off) = loc {
+                        let src_off = self.variadic_overflow_offset + k * 8;
+                        self.load_stack(0, src_off); // rax = [r13+overflow_off+k*8]
+                        self.store_rsp_qword(0, off);
+                        k += 1;
                     }
                 }
                 continue;
@@ -651,7 +693,7 @@ impl Codegen {
                                 crate::codegen::shared::asm_operand::Width::B32,
                                 1,
                                 0,
-                                disp as i32,
+                                disp,
                             ));
                         },
                         2 => {
@@ -662,7 +704,7 @@ impl Codegen {
                                 crate::codegen::shared::asm_operand::Width::B32,
                                 1,
                                 0,
-                                disp as i32,
+                                disp,
                             ));
                         },
                         4 => {
@@ -672,7 +714,7 @@ impl Codegen {
                                 crate::codegen::shared::asm_operand::Width::B32,
                                 1,
                                 0,
-                                disp as i32,
+                                disp,
                             ));
                         },
                         _ => {
@@ -682,7 +724,7 @@ impl Codegen {
                                 crate::codegen::shared::asm_operand::Width::B64,
                                 1,
                                 0,
-                                disp as i32,
+                                disp,
                             ));
                         },
                     }
@@ -759,13 +801,11 @@ impl Codegen {
                 // 转换唯一真源是 materialize_value_slot (与 `=` 共用
                 // gen_aggregate_assign_to)；这里的浮动内型有各自的 SSE 转换路，不重复。
                 let int_complex_param = matches!(&effective_ty, Type::Complex(inner)
-                    if !matches!(
-                        &inner.base,
-                        Type::Float | Type::Double | Type::LongDouble | Type::Float128
-                    ));
-                if int_complex_param
-                    && Self::complex_src_needs_convert(&effective_ty, arg.ty())
-                {
+                if !matches!(
+                    &inner.base,
+                    Type::Float | Type::Double | Type::LongDouble | Type::Float128
+                ));
+                if int_complex_param && Self::complex_src_needs_convert(&effective_ty, arg.ty()) {
                     let slot = self.materialize_value_slot(&effective_ty, arg);
                     self.emit_lea_r13(1, slot);
                     self.stage_agg_chunks_from_mem(arg_locs, &mut staged, &mut stage);
@@ -837,11 +877,8 @@ impl Codegen {
                                 // 注意: 必须写入 rcx (寄存器 1), 下方 movsd [rcx] 硬编码 rcx
                                 self.emit_global_addr(1, &name.name);
                                 if chunk_off != 0 {
-                                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(
-                                        0,
-                                        1,
-                                        chunk_off as i64,
-                                    )); // add rcx, imm32
+                                    self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, chunk_off));
+                                    // add rcx, imm32
                                 }
                                 // movsd/movss xmm0, [rcx]: typed SimdMov (load)
                                 let simd_w = if pfx == 0xF3 {
@@ -875,22 +912,24 @@ impl Codegen {
                             },
                         }
                     }
-                } else if !matches!(
-                    arg.ty(),
-                    Type::Int128
-                        | Type::UInt128
-                        | Type::Complex(_)
-                        | Type::Imaginary(_)
-                        | Type::Struct(_, _, _, _)
-                        | Type::Union(_, _, _, _)
-                        | Type::Array(_, ArraySize::Const(_))
-                        | Type::Atomic(_)
-                        | Type::Float
-                        | Type::Double
-                        | Type::LongDouble
-                        | Type::Float128
-                        | Type::Vector(_, _)
-                ) {
+                } else if !matches!(effective_ty, Type::Int128 | Type::UInt128)
+                    && !matches!(
+                        arg.ty(),
+                        Type::Int128
+                            | Type::UInt128
+                            | Type::Complex(_)
+                            | Type::Imaginary(_)
+                            | Type::Struct(_, _, _, _)
+                            | Type::Union(_, _, _, _)
+                            | Type::Array(_, ArraySize::Const(_))
+                            | Type::Atomic(_)
+                            | Type::Float
+                            | Type::Double
+                            | Type::LongDouble
+                            | Type::Float128
+                            | Type::Vector(_, _)
+                    )
+                {
                     // 【标量实参 → 聚合形参】这就是 `__attribute__((transparent_union))`
                     // 的全部用法（内核只有 `release_pages_arg` / `aes_encrypt_arg` 两处）：
                     // 形参是联合体，实参是它的某个**成员类型**（都是指针）。C 语义要求
@@ -1457,13 +1496,8 @@ impl Codegen {
         auto_homes: &HashMap<String, crate::location::Location>,
     ) -> bool {
         let is_reg_homed = |name: &str| {
-            matches!(
-                homes.get(name).map(|(l, _)| l),
-                Some(crate::location::Location::Reg(_))
-            ) || matches!(
-                auto_homes.get(name),
-                Some(crate::location::Location::Reg(_))
-            )
+            matches!(homes.get(name).map(|(l, _)| l), Some(crate::location::Location::Reg(_)))
+                || matches!(auto_homes.get(name), Some(crate::location::Location::Reg(_)))
         };
         match e {
             Expr::Ident { name, .. } => !is_reg_homed(&name.name),
@@ -1500,13 +1534,8 @@ impl Codegen {
         auto_homes: &HashMap<String, crate::location::Location>,
     ) -> bool {
         let is_reg_homed = |name: &str| {
-            matches!(
-                homes.get(name).map(|(l, _)| l),
-                Some(crate::location::Location::Reg(_))
-            ) || matches!(
-                auto_homes.get(name),
-                Some(crate::location::Location::Reg(_))
-            )
+            matches!(homes.get(name).map(|(l, _)| l), Some(crate::location::Location::Reg(_)))
+                || matches!(auto_homes.get(name), Some(crate::location::Location::Reg(_)))
         };
         match e {
             Expr::Ident { name, .. } => !is_reg_homed(&name.name),

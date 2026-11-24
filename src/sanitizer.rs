@@ -171,10 +171,7 @@ pub const UBSAN_CHECK_ALL: u32 = UBSAN_CHECK_SHIFT
     | UBSAN_CHECK_TYPE_MISMATCH;
 
 /// 位 → 可读的检查名（按固定顺序，给警告用）。
-const UBSAN_ONLY_NAMES: &[(u32, &str)] = &[
-    (UBSAN_ONLY_BOOL, "bool"),
-    (UBSAN_ONLY_ENUM, "enum"),
-];
+const UBSAN_ONLY_NAMES: &[(u32, &str)] = &[(UBSAN_ONLY_BOOL, "bool"), (UBSAN_ONLY_ENUM, "enum")];
 
 impl SanitizerFlags {
     /// 从 `-fsanitize=*` / `-fsanitize-coverage` 等 CLI 字符串解析。
@@ -419,10 +416,7 @@ impl SanitizerFlags {
     /// 局部声明会把 `__always_inline` 的体内联全灭）。`fuzzer`/`8bit-counters`/`pc-table`
     /// 确实需要每边计数器，保持原样。
     pub fn needs_edge_coverage(&self) -> bool {
-        self.cov_trace_pc_guard
-            || self.cov_8bit_counters
-            || self.cov_pc_table
-            || self.fuzzer
+        self.cov_trace_pc_guard || self.cov_8bit_counters || self.cov_pc_table || self.fuzzer
     }
 
     /// KCSAN 内存访问 watchpoint。
@@ -1431,7 +1425,8 @@ fn instrument_expr(
             }
         },
         ExprKind::Unary(op, ty) => {
-            if flags.needs_ubsan_signed_overflow() && matches!(op, UnOp::Neg) && is_signed_int(&ty) {
+            if flags.needs_ubsan_signed_overflow() && matches!(op, UnOp::Neg) && is_signed_int(&ty)
+            {
                 let wrapped = wrap_ubsan_negate(expr, &span, ctx);
                 *expr = wrapped;
             }
@@ -1665,10 +1660,7 @@ impl Expr {
 /// 实测夹具：`dcc -O2 -fsanitize-coverage=trace-cmp` 编 nf_hook 那一形，去掉这两个
 /// 运算符后死臂照 gcc 一样整块消失。
 fn is_compare_op(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
-    )
+    matches!(op, BinOp::EqEq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
 }
 
 fn is_integer_ty(ty: &Type) -> bool {
@@ -2078,20 +2070,12 @@ fn ubsan_pair_data_var(
 
 /// `struct overflow_data` 全局对象（divrem / add/sub/mul / vla 共用布局），
 /// 返回符号名。`tag` 只参与去重键，避免不同通道复用同一对象。
-fn ubsan_overflow_data_var(
-    ctx: &mut InstrumentCtx,
-    tag: &str,
-    ty: &Type,
-    span: &Span,
-) -> String {
+fn ubsan_overflow_data_var(ctx: &mut InstrumentCtx, tag: &str, ty: &Type, span: &Span) -> String {
     let type_name = match ubsan_int_desc(ty) {
         Some((n, _, _)) => n.to_string(),
         None => ubsan_type_display_name(ty),
     };
-    let key = format!(
-        "{}\0{}\0{}\0{}\0{}",
-        tag, span.file, span.line, span.col, type_name
-    );
+    let key = format!("{}\0{}\0{}\0{}\0{}", tag, span.file, span.line, span.col, type_name);
     if let Some(v) = ctx.ubsan_data_objs.get(&key) {
         return v.clone();
     }
@@ -2203,7 +2187,12 @@ fn ubsan_cast_to(e: &Expr, ty: &Type, span: &Span) -> Expr {
 }
 
 /// 根据 `op` 决定是否需要 UBSAN 包装。
-fn try_wrap_ubsan(expr: &Expr, op: BinOp, flags: SanitizerFlags, ctx: &mut InstrumentCtx) -> Option<Expr> {
+fn try_wrap_ubsan(
+    expr: &Expr,
+    op: BinOp,
+    flags: SanitizerFlags,
+    ctx: &mut InstrumentCtx,
+) -> Option<Expr> {
     let span = expr.span();
     match op {
         BinOp::Div | BinOp::Mod => {
@@ -2276,13 +2265,7 @@ fn try_wrap_ubsan(expr: &Expr, op: BinOp, flags: SanitizerFlags, ctx: &mut Instr
 ///
 /// 只有越界时才调 handler（clang 语义）。操作数不是无副作用的廉价表达式时先落
 /// 临时量，保证每个操作数只求值一次。
-fn wrap_ubsan_shift(
-    expr: &Expr,
-    l: &Expr,
-    r: &Expr,
-    span: &Span,
-    ctx: &mut InstrumentCtx,
-) -> Expr {
+fn wrap_ubsan_shift(expr: &Expr, l: &Expr, r: &Expr, span: &Span, ctx: &mut InstrumentCtx) -> Expr {
     let op = if let Expr::Binop { op, .. } = expr {
         *op
     } else {
@@ -3237,12 +3220,7 @@ fn make_kernel_hwasan_check(addr: Expr, size: usize, is_write: bool, span: &Span
 /// 生成 `__ubsan_handle_type_mismatch_v1(&data, ptr)` 对齐违规调用表达式。
 /// 当指针地址不满足类型对齐要求时由 runtime 报告。
 /// 与 null_deref_check 共用同一 handler (GCC/LLVM UBSAN 约定)。
-fn alignment_check_handler(
-    ptr: &Expr,
-    align: usize,
-    span: &Span,
-    ctx: &mut InstrumentCtx,
-) -> Expr {
+fn alignment_check_handler(ptr: &Expr, align: usize, span: &Span, ctx: &mut InstrumentCtx) -> Expr {
     null_deref_check(ptr, align, 0, span, ctx)
 }
 
@@ -3777,6 +3755,10 @@ fn is_cheap_repeatable(e: &Expr) -> bool {
         | Expr::AlignofTy { .. }
         | Expr::Ident { .. } => true,
         Expr::Member { expr, .. } => is_cheap_repeatable(expr),
+        // `*p` 与 `p->f` 是同一类访问（都是经指针读一次内存），`Member` 早就放行，
+        // `Deref` 漏了它 —— `return *p == 7;` 因此既没有 cmp 回调也没有任何插桩。
+        // 只放行「指针一侧本身廉价」的形态，`*f(x)` / `**g()` 仍在白名单外。
+        Expr::Deref { e: inner, .. } => is_cheap_repeatable(inner),
         Expr::Cast { e, .. } | Expr::Unary { e, .. } => is_cheap_repeatable(e),
         _ => false,
     }
@@ -6245,34 +6227,55 @@ mod tests {
             fp_contract: false,
             cx_limited_range: false,
         };
-        let Decl::Func(f) = &mut prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &mut prog.decls[0] else {
+            panic!()
+        };
         f.body = Some(Block {
             items: vec![BlockItem::Stmt(Stmt::If {
-                cond: Expr::Int { v: 1, span: Span::point("t.c", 1, 1), ty: Type::Int },
-                then_: Box::new(Stmt::Return { val: None, span: Span::point("t.c", 2, 1) }),
-                else_: Some(Box::new(Stmt::Return { val: None, span: Span::point("t.c", 3, 1) })),
+                cond: Expr::Int {
+                    v: 1,
+                    span: Span::point("t.c", 1, 1),
+                    ty: Type::Int,
+                },
+                then_: Box::new(Stmt::Return {
+                    val: None,
+                    span: Span::point("t.c", 2, 1),
+                }),
+                else_: Some(Box::new(Stmt::Return {
+                    val: None,
+                    span: Span::point("t.c", 3, 1),
+                })),
                 span: Span::point("t.c", 1, 1),
             })],
             span: Span::point("t.c", 1, 1),
         });
         instrument_program(
             &mut prog,
-            SanitizerFlags { kcov: true, ..Default::default() },
+            SanitizerFlags {
+                kcov: true,
+                ..Default::default()
+            },
             Arch::X86_64,
             &[],
         );
-        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &prog.decls[0] else {
+            panic!()
+        };
         let names = call_names_in_block(f.body.as_ref().unwrap());
         assert!(
             names.iter().any(|n| n == "__sanitizer_cov_trace_pc"),
             "trace-pc 应在函数入口发 PC 回调，got: {names:?}"
         );
         assert!(
-            !names.iter().any(|n| n.starts_with("__sanitizer_cov_trace_pc_guard")),
+            !names
+                .iter()
+                .any(|n| n.starts_with("__sanitizer_cov_trace_pc_guard")),
             "trace-pc 不该发 guard 回调（那是 trace-pc-guard 的活），got: {names:?}"
         );
         // 体内也不能留 `static` 数组声明：那正是内联被否决的那一条。
-        let Decl::Func(f) = &prog.decls[0] else { panic!() };
+        let Decl::Func(f) = &prog.decls[0] else {
+            panic!()
+        };
         for it in &f.body.as_ref().unwrap().items {
             if let BlockItem::Decl(Decl::Var(v)) = it {
                 assert!(!v.is_static, "trace-pc 不该往函数体里塞静态声明：{}", v.name.name);

@@ -323,11 +323,8 @@ fn collect_volatiles_block(b: &Block, out: &mut HashSet<String>) {
 
 fn collect_volatiles_stmt(s: &Stmt, out: &mut HashSet<String>) {
     match s {
-        Stmt::Return { val, .. } => {
-            if let Some(e) = val {
-                collect_volatiles_expr(e, out);
-            }
-        },
+        Stmt::Return { val: Some(e), .. } => collect_volatiles_expr(e, out),
+        Stmt::Return { val: None, .. } => {},
         Stmt::Expr { e, .. } => collect_volatiles_expr(e, out),
         Stmt::If {
             cond, then_, else_, ..
@@ -529,7 +526,7 @@ fn fold_decl(decl: &mut Decl, volatiles: &HashSet<String>, so: bool) {
     }
 }
 
-fn fold_block(items: &mut Vec<BlockItem>, volatiles: &HashSet<String>, so: bool) {
+fn fold_block(items: &mut [BlockItem], volatiles: &HashSet<String>, so: bool) {
     for item in items.iter_mut() {
         match item {
             BlockItem::Stmt(s) => fold_stmt(s, volatiles, so),
@@ -540,11 +537,8 @@ fn fold_block(items: &mut Vec<BlockItem>, volatiles: &HashSet<String>, so: bool)
 
 fn fold_stmt(s: &mut Stmt, volatiles: &HashSet<String>, so: bool) {
     match s {
-        Stmt::Return { val, .. } => {
-            if let Some(e) = val {
-                fold_expr(e, volatiles, so);
-            }
-        },
+        Stmt::Return { val: Some(e), .. } => fold_expr(e, volatiles, so),
+        Stmt::Return { val: None, .. } => {},
         Stmt::Expr { e, .. } => fold_expr(e, volatiles, so),
         Stmt::If {
             cond, then_, else_, ..

@@ -93,9 +93,7 @@ impl<'a> ScopedVarAlloc<'a> {
         //
         // 为什么值得：`__schedule` 实测 var=776 B（97 槽）里绝大多数是内联展开留下
         // 的 `__inlN$_p` 临时量，而反汇编只触及 24 个槽。gcc 对同一函数是 96 B。
-        if skip_homed_frame_slots()
-            && matches!(v.home, Some(crate::location::Location::Reg(_)))
-        {
+        if skip_homed_frame_slots() && matches!(v.home, Some(crate::location::Location::Reg(_))) {
             return;
         }
         let mut used = self.total.saturating_mul(8);
@@ -134,7 +132,10 @@ impl<'a> ScopedVarAlloc<'a> {
             );
         }
         let advanced = used.saturating_sub(self.total.saturating_mul(8));
-        self.total = self.total.saturating_add(advanced / 8).saturating_add(slots);
+        self.total = self
+            .total
+            .saturating_add(advanced / 8)
+            .saturating_add(slots);
         self.total = self.total.saturating_add(self.kasan_rz_slots as i64);
         if self.total > self.peak {
             self.peak = self.total;
@@ -173,7 +174,9 @@ impl<'a> ScopedVarAlloc<'a> {
                         continue;
                     }
                     if v.is_static
-                        && self.static_local_map.is_static_local(self.func_name, &v.name.name)
+                        && self
+                            .static_local_map
+                            .is_static_local(self.func_name, &v.name.name)
                     {
                         continue;
                     }
@@ -388,6 +391,13 @@ pub struct LateNeed {
     /// 旧实现每站点 `alloc_sret_slot(8)`，同一表达式树里十几次成员访问就撑爆
     /// 预算（E1128）—— 那一笔在 sret 带里，而这里登记的是晚分配带的槽。
     vm_off_slots: i64,
+    /// `__builtin_setjmp` 的调用站点数（每个站点一份 6 槽的快照区）。
+    ///
+    /// 快照区必须是帧内**固定**槽位：旧实现用 `sub rsp` 临时区，`add rsp` 之后那块
+    /// 空间立刻被后续 `call` 的出参/返回地址踩掉（返回地址正好落在 rbp 快照上），
+    /// longjmp 回来恢复的是返回地址。槽位在发射期才登记（`register_var`），所以
+    /// 这里按站点数 × 6 计入晚分配带预算。
+    setjmp_sites: i64,
     /// 本函数里出现过的**最大向量字节数**（不是晚分配带的输入，是向量临时槽带的）。
     ///
     /// `vector_temp_base(slot, vec_size)` 把槽按 `slot * round8(vec_size)` 摆放，所以
@@ -872,7 +882,11 @@ impl Codegen {
         }
         !matches!(
             v.ty,
-            Type::Array(..) | Type::Struct(..) | Type::Union(..) | Type::Vector(..) | Type::Complex(..)
+            Type::Array(..)
+                | Type::Struct(..)
+                | Type::Union(..)
+                | Type::Vector(..)
+                | Type::Complex(..)
         )
     }
 
@@ -1121,8 +1135,7 @@ impl Codegen {
                 prelude,
                 ..
             } => {
-                let mut d = Self::max_expr_depth_expr(expr)
-                    .max(Self::max_expr_depth_stmt(prelude));
+                let mut d = Self::max_expr_depth_expr(expr).max(Self::max_expr_depth_stmt(prelude));
                 for c in cases {
                     if let Some(v) = &c.val {
                         d = d.max(Self::max_expr_depth_expr(v));
@@ -1302,9 +1315,20 @@ impl Codegen {
         match e {
             // 本 Binop 的槽在**当前**深度分配；RHS 在 d+1 求值（其中嵌套
             // Binop 的槽也用 d+1）。
-            Expr::Binop { l, r, .. } => {
-                let a = Self::spill_slot_depth_expr(l, d)?;
-                let b = Self::spill_slot_depth_expr(r, d + 1)?;
+            //
+            // `i + p` 在发射器里被对调成 `p + i`（缩放只作用右操作数），所以整数一侧
+            // 实际落在 d+1。判据与发射臂共用 `swaps_ptr_add_operands`，不在这里再写一遍。
+            Expr::Binop { op, l, r, .. } => {
+                let (first, second) =
+                    if crate::codegen::x86_64::emit::expr::dispatch::swaps_ptr_add_operands(
+                        l, r, *op,
+                    ) {
+                        (r, l)
+                    } else {
+                        (l, r)
+                    };
+                let a = Self::spill_slot_depth_expr(first, d)?;
+                let b = Self::spill_slot_depth_expr(second, d + 1)?;
                 Some(d.max(a).max(b))
             },
             // 前后缀自增/自减在 `int_ops.rs` 里对 RHS/操作数推进一层。
@@ -1509,7 +1533,7 @@ impl Codegen {
                 if v > 0 && std::env::var_os("DCC_SRET_PROBE").is_some() {
                     let d = format!("{it:?}");
                     let cut = d.len().min(200);
-                    eprintln!("SRETITEM +{v} {}", &d[..cut].replace('\n', " "));
+                    eprintln!("SRETITEM +{v} {}", d[..cut].replace('\n', " "));
                 }
                 v
             })
@@ -1600,9 +1624,9 @@ impl Codegen {
             | Stmt::Goto { .. } => 0,
             // C++ 零成本异常：受保护调用的体里可以有聚合赋值；落地垫只接两个寄存器。
             Stmt::Invoke { call, .. } => Self::sret_bytes_stmt(call),
-            Stmt::EhLandingPad { object, selector, .. } => {
-                Self::sret_bytes_expr(object).max(Self::sret_bytes_expr(selector))
-            },
+            Stmt::EhLandingPad {
+                object, selector, ..
+            } => Self::sret_bytes_expr(object).max(Self::sret_bytes_expr(selector)),
             // asm 语句的操作数也可以含聚合赋值（`(struct S){...}` 等）。
             Stmt::AsmGoto {
                 outputs, inputs, ..
@@ -1620,7 +1644,7 @@ impl Codegen {
         if own > 0 && std::env::var_os("DCC_SRET_PROBE").is_some() {
             let d = format!("{e:?}");
             let cut = d.len().min(120);
-            eprintln!("SRETPROBE +{own} {}", &d[..cut].replace('\n', " "));
+            eprintln!("SRETPROBE +{own} {}", d[..cut].replace('\n', " "));
         }
     }
 
@@ -1645,13 +1669,9 @@ impl Codegen {
                 // `check_long_double(0, ld1…ld5)` 就是五次 32B。旧版本靠每帧
                 // 恒 512B 的向量带兜住这笔账，`vec_band_reserve` 改成「无向量
                 // 0 预留」后立刻变成 E1128。
-                let arg_slots: i64 = args
-                    .iter()
-                    .map(|a| Self::complex_ld_slot(&a.ty()))
-                    .sum();
+                let arg_slots: i64 = args.iter().map(|a| Self::complex_ld_slot(&a.ty())).sum();
                 Self::sret_probe(e, sret + arg_slots);
-                sret
-                    + arg_slots
+                sret + arg_slots
                     + std::iter::once(callee.as_ref())
                         .map(Self::sret_bytes_expr)
                         .chain(args.iter().map(Self::sret_bytes_expr))
@@ -1680,8 +1700,7 @@ impl Codegen {
                 // (complex.rs 的比较分支就是两次 `spill_complex_ld_operand`),
                 // 所以这里按**操作数类型**补登记; 与结果侧取 max, 避免同一个
                 // 槽被算两遍。
-                let operand_slots = Self::complex_ld_slot(&l.ty())
-                    + Self::complex_ld_slot(&r.ty());
+                let operand_slots = Self::complex_ld_slot(&l.ty()) + Self::complex_ld_slot(&r.ty());
                 // `_Complex _Float128` 二元/比较: 发射侧
                 // `gen_complex_f128_binop` 对两个操作数各物化一次
                 // (`gen_complex_f128_materialize`), 每份 32B 分量对槽;
@@ -1726,9 +1745,7 @@ impl Codegen {
                 // 一个普通函数就能记出 96B 的 `sret_need`（`lib/smp_processor_id.c`
                 // 的 `check_preemption_disabled` 实测 6 个 = 96B），在 16KB 内核栈上
                 // 直接抵掉一层调用帧。内部块里的聚合仍由 `max_sret_bytes` 另算。
-                let own = if ty.size() > 0
-                    && matches!(ty, Type::Struct(..) | Type::Union(..))
-                {
+                let own = if ty.size() > 0 && matches!(ty, Type::Struct(..) | Type::Union(..)) {
                     (ty.size() as i64 + 15) & !15
                 } else {
                     0
@@ -1847,10 +1864,8 @@ impl Codegen {
     fn sret_bytes_inits(ty: &Type, inits: &[InitItem]) -> i64 {
         // 标量目标只有第一条初始化项会被求值（`gen_init_list` / `gen_expr_init_list`
         // 的「首个元素就是要赋的值」），其余项没有发射站点。
-        let aggregate_list = matches!(
-            ty,
-            Type::Array(..) | Type::Vector(..) | Type::Struct(..) | Type::Union(..)
-        );
+        let aggregate_list =
+            matches!(ty, Type::Array(..) | Type::Vector(..) | Type::Struct(..) | Type::Union(..));
         let mut total = 0i64;
         for (i, item) in inits.iter().enumerate() {
             if !aggregate_list && i > 0 {
@@ -1898,14 +1913,13 @@ impl Codegen {
                 InitItem::Designated {
                     designator: Designator::Range(first, last),
                     ..
-                } if matches!(ty, Type::Array(..)) => match (
-                    crate::const_eval::eval(first),
-                    crate::const_eval::eval(last),
-                ) {
-                    (Ok(f), Ok(l)) if l >= f && f >= 0 => {
-                        i64::try_from(l - f + 1).unwrap_or(i64::MAX).min(1 << 20)
-                    },
-                    _ => 1,
+                } if matches!(ty, Type::Array(..)) => {
+                    match (crate::const_eval::eval(first), crate::const_eval::eval(last)) {
+                        (Ok(f), Ok(l)) if l >= f && f >= 0 => {
+                            i64::try_from(l - f + 1).unwrap_or(i64::MAX).min(1 << 20)
+                        },
+                        _ => 1,
+                    }
                 },
                 _ => 1,
             };
@@ -2242,7 +2256,13 @@ impl Codegen {
     /// K&R 形参、`Type::Named(..)`——漏答是静默往带外写，多答只是多 32B。
     fn member_names_bitfield(e: &Expr) -> bool {
         use crate::ast::Expr as E;
-        let E::Member { expr: base, field, is_arrow, .. } = e else {
+        let E::Member {
+            expr: base,
+            field,
+            is_arrow,
+            ..
+        } = e
+        else {
             return false;
         };
         let base_ty = if *is_arrow {
@@ -2358,7 +2378,9 @@ impl Codegen {
             | E::PostDec { e: x, .. }
             | E::PreInc { e: x, .. }
             | E::PreDec { e: x, .. } => vec![x.as_ref()],
-            E::Cond { cond, then_, else_, .. } => vec![cond.as_ref(), then_, else_],
+            E::Cond {
+                cond, then_, else_, ..
+            } => vec![cond.as_ref(), then_, else_],
             E::Call { callee, args, .. } => {
                 let mut v: Vec<&Expr> = vec![callee.as_ref()];
                 v.extend(args.iter());
@@ -2368,18 +2390,20 @@ impl Codegen {
                 use crate::ast::InitItem;
                 inits
                     .iter()
-                    .filter_map(|it| match it {
-                        InitItem::Expr(x) => Some(x),
-                        InitItem::Designated { value, .. } => Some(value),
+                    .map(|it| match it {
+                        InitItem::Expr(x) => x,
+                        InitItem::Designated { value, .. } => value,
                     })
                     .collect()
             },
             E::StmtExpr { block, .. } => return Self::bf_rmw_depth_block(block),
-            E::AsmExpr { outputs, inputs, .. } => {
+            E::AsmExpr {
+                outputs, inputs, ..
+            } => {
                 return outputs
                     .iter()
                     .chain(inputs.iter())
-                    .map(|x| Self::bf_rmw_chain_depth(x))
+                    .map(Self::bf_rmw_chain_depth)
                     .max()
                     .unwrap_or(0);
             },
@@ -2456,10 +2480,7 @@ impl Codegen {
         match item {
             crate::ast::BlockItem::Stmt(s) => Self::bf_rmw_depth_stmt(s),
             crate::ast::BlockItem::Decl(crate::ast::Decl::Var(v)) => {
-                let d = v
-                    .init
-                    .as_ref()
-                    .map_or(0, |e| Self::bf_rmw_chain_depth(e));
+                let d = v.init.as_ref().map_or(0, Self::bf_rmw_chain_depth);
                 // 声明初始化列表：`InitList` 自带的 `ty` 是占位 `Type::Int`，
                 // 站点判据只能问声明的类型。`gen_init_list` 对位域成员发 3 槽 RMW，
                 // 占一层。
@@ -2477,7 +2498,7 @@ impl Codegen {
             }) => outputs
                 .iter()
                 .chain(inputs.iter())
-                .map(|e| Self::bf_rmw_chain_depth(e))
+                .map(Self::bf_rmw_chain_depth)
                 .max()
                 .unwrap_or(0),
             // 类型/函数/标号/typedef 声明不带位域写（嵌套函数自己一帧）。
@@ -2489,9 +2510,7 @@ impl Codegen {
     /// 少扫一条子树（`collect_local_decls_stmt` 同一纪律）。
     fn bf_rmw_depth_stmt(s: &crate::ast::Stmt) -> usize {
         use crate::ast::Stmt as S;
-        let m = |x: Option<&crate::ast::Expr>| {
-            x.map_or(0, |e| Self::bf_rmw_chain_depth(e))
-        };
+        let m = |x: Option<&crate::ast::Expr>| x.map_or(0, Self::bf_rmw_chain_depth);
         match s {
             S::Expr { e, .. } => Self::bf_rmw_chain_depth(e),
             S::Return { val, .. } => m(val.as_ref()),
@@ -2524,32 +2543,29 @@ impl Codegen {
                 prelude,
                 ..
             } => std::iter::once(Self::bf_rmw_chain_depth(expr))
-                .chain(prelude.iter().map(|i| Self::bf_rmw_depth_item(i)))
-                .chain(cases.iter().flat_map(|c| {
-                    c.body.items.iter().map(|i| Self::bf_rmw_depth_item(i))
-                }))
+                .chain(prelude.iter().map(Self::bf_rmw_depth_item))
+                .chain(
+                    cases
+                        .iter()
+                        .flat_map(|c| c.body.items.iter().map(Self::bf_rmw_depth_item)),
+                )
                 .max()
                 .unwrap_or(0),
             S::Label { stmt, .. } => Self::bf_rmw_depth_stmt(stmt),
             // 控制流边与不带表达式的形态。
-            S::Goto { .. }
-            | S::Break { .. }
-            | S::Continue { .. }
-            | S::Fallthrough { .. } => 0,
+            S::Goto { .. } | S::Break { .. } | S::Continue { .. } | S::Fallthrough { .. } => 0,
             S::GotoIndirect { expr, .. } => Self::bf_rmw_chain_depth(expr),
             S::Invoke { call, .. } => Self::bf_rmw_depth_stmt(call),
             S::EhLandingPad {
                 object, selector, ..
-            } => {
-                Self::bf_rmw_chain_depth(object).max(Self::bf_rmw_chain_depth(selector))
-            },
+            } => Self::bf_rmw_chain_depth(object).max(Self::bf_rmw_chain_depth(selector)),
             // asm 的操作数是普通表达式，里面可以有位域写（`(int){s.bf = 1}` 一类）。
             S::AsmGoto {
                 outputs, inputs, ..
             } => outputs
                 .iter()
                 .chain(inputs.iter())
-                .map(|e| Self::bf_rmw_chain_depth(e))
+                .map(Self::bf_rmw_chain_depth)
                 .max()
                 .unwrap_or(0),
         }
@@ -2581,8 +2597,7 @@ impl Codegen {
         // 实参、返回）时发侧走 `materialize_value_slot` / sret 槽，不用这条带。
         // 旧判据把每个这样的调用都算成「需要带」，内核里 `irqentry_enter()`
         // 这种 8B 状态返回让整帧白开 24B（`exc_int3` 实测）。
-        if let E::Member { expr, .. } | E::Index { arr: expr, .. } | E::Deref { e: expr, .. } = e
-        {
+        if let E::Member { expr, .. } | E::Index { arr: expr, .. } | E::Deref { e: expr, .. } = e {
             if matches!(expr.as_ref(), E::Call { .. }) {
                 let ty = expr.ty();
                 if matches!(ty, Type::Struct(..) | Type::Union(..))
@@ -2618,7 +2633,12 @@ impl Codegen {
             | E::PostDec { e: x, .. }
             | E::PreInc { e: x, .. }
             | E::PreDec { e: x, .. } => Self::late_need_expr(x, need),
-            E::Member { expr: x, field, is_arrow, .. } => {
+            E::Member {
+                expr: x,
+                field,
+                is_arrow,
+                ..
+            } => {
                 // VM 记录的成员访问要一个运行时槽暂存前置 VLA 字段的 sizeof;
                 // 槽数口径与发射点 `gen_vm_member_offset` 的阶段 1 同源。
                 let n = Self::vm_off_slots_for(x.ty(), *is_arrow, &field.name);
@@ -2669,6 +2689,13 @@ impl Codegen {
                 {
                     if cn.name == "__builtin_va_start" && matches!(ty, Type::Array(_, _)) {
                         need.push_ap(an.name.clone());
+                    }
+                }
+                // `__builtin_setjmp` 站点：`special/builtins.rs` 在发射期为它登记一个
+                // 48B（6 槽）的帧内快照区，与这里的计数一一对应。
+                if let E::Ident { name: cn, .. } = &**callee {
+                    if cn.name == "__builtin_setjmp" {
+                        need.setjmp_sites += 1;
                     }
                 }
                 Self::late_need_expr(callee, need);
@@ -2785,11 +2812,7 @@ impl Codegen {
     /// 诊断（`DCC_FRAME_DUMP=<函数名子串>`）：打印一帧的组成，用来回答「这个函数
     /// 的帧到底被哪条带吃掉了」。内核侧 `perf_event_task_tick` 12KB 帧打穿 IRQ 栈
     /// 就是这么定位的。只写 stderr、不进产物；未设置环境变量时零副作用。
-    pub fn frame_dump(
-        &self,
-        name: &str,
-        plan: &crate::codegen::x86_64::abi::layout::FramePlan,
-    ) {
+    pub fn frame_dump(&self, name: &str, plan: &crate::codegen::x86_64::abi::layout::FramePlan) {
         let Ok(pat) = std::env::var("DCC_FRAME_DUMP") else {
             return;
         };
@@ -2823,10 +2846,7 @@ impl Codegen {
         let mut entries: Vec<(&String, &(i64, Type))> = self.var_map.iter().collect();
         entries.sort_by_key(|(_, (off, _))| -*off);
         for (n, (off, ty)) in entries {
-            eprintln!(
-                "VAR {name} <- {n} off={off} slots={}",
-                Self::var_alloc_slots(ty)
-            );
+            eprintln!("VAR {name} <- {n} off={off} slots={}", Self::var_alloc_slots(ty));
         }
     }
 
@@ -2878,6 +2898,8 @@ impl Codegen {
         }
         // VM 成员偏移 scratch 池：每个序号一份 `Type::Long`（发射点是 `register_var(_, &Type::Long)`）。
         slots += need.vm_off_slots.max(0);
+        // `__builtin_setjmp` 快照区：每站点 48B = 6 槽（见 `LateNeed::setjmp_sites`）。
+        slots += need.setjmp_sites.saturating_mul(6);
         // 形参类型树也喂给同一个扫面：向量形参的尺寸同样是向量带的需求。放在 `slots`
         // 算完之后，所以这里只会多填 `max_vec_bytes`，不会改变晚分配带口径。
         for p in params {
@@ -3196,7 +3218,9 @@ impl Codegen {
                 Self::collect_free_idents_expr(se, out);
                 Self::collect_free_idents_type_seen(&elem.base, out, done, stack);
             },
-            Type::Array(elem, _) => Self::collect_free_idents_type_seen(&elem.base, out, done, stack),
+            Type::Array(elem, _) => {
+                Self::collect_free_idents_type_seen(&elem.base, out, done, stack)
+            },
             Type::Func(ret, params) => {
                 Self::collect_free_idents_type_seen(&ret.base, out, done, stack);
                 for p in params {
@@ -3209,7 +3233,9 @@ impl Codegen {
                     // `DCC_TYPE_CYCLE_TRACE=1` 时把回指自己的记录名打出来：这是诊断
                     // 「哪张类型图带了环」的唯一手段，平时不产生任何输出。
                     static CYCLE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *CYCLE_TRACE.get_or_init(|| std::env::var_os("DCC_TYPE_CYCLE_TRACE").is_some()) {
+                    if *CYCLE_TRACE
+                        .get_or_init(|| std::env::var_os("DCC_TYPE_CYCLE_TRACE").is_some())
+                    {
                         eprintln!("[type-cycle] {name} fields={}", fields.len());
                     }
                     return;
@@ -4424,9 +4450,9 @@ mod tests {
             &mut var_map,
             items,
             2,
-            0, // cs_slots: 本用例只数槽位/字节数，与帧头坐标无关
+            0,    // cs_slots: 本用例只数槽位/字节数，与帧头坐标无关
             true, // top_cell: 同上，坐标无关
-            0, // kasan_rz_slots
+            0,    // kasan_rz_slots
             &StaticLocalMap::default(),
             fname,
             &mut total,
@@ -4689,11 +4715,7 @@ mod tests {
         }
         let mut out: Vec<(String, Type)> = Vec::new();
         Codegen::collect_free_idents_type(&cur, &mut out);
-        assert_eq!(
-            out.len(),
-            1,
-            "共享叶子只能被收集一次（不去重时是 2^20 条路径）"
-        );
+        assert_eq!(out.len(), 1, "共享叶子只能被收集一次（不去重时是 2^20 条路径）");
     }
 
     /// 真自引用记录（`struct list_head { struct list_head *next; }`）必须被切断：

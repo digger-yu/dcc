@@ -49,7 +49,8 @@ fn o1_constant_folding_emits_immediate() {
         "常量折叠后应发 5 字节 `mov $5, %eax`"
     );
     assert!(
-        !obj.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00]),
+        !obj.windows(7)
+            .any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00]),
         "非负常量不该再发 7 字节符号扩展形"
     );
 }
@@ -68,7 +69,9 @@ fn imm32_short_mov_knob_arms_encode_differently_and_agree_in_value() {
         let obj = dir.join(format!("dcc-immshort-{pid}-{tag}.o"));
         let exe = dir.join(format!("dcc-immshort-{pid}-{tag}"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_dcc"));
-        cmd.args(["-std=gnu23", "-O2", "-o"]).arg(&exe).arg(&source_path);
+        cmd.args(["-std=gnu23", "-O2", "-o"])
+            .arg(&exe)
+            .arg(&source_path);
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -99,8 +102,11 @@ fn imm32_short_mov_knob_arms_encode_differently_and_agree_in_value() {
         "门开臂应能看到 5 字节短形"
     );
     assert!(
-        off.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00])
-            || off.windows(7).any(|w| w == [0x48, 0xC7, 0xC0, 0x2d, 0x00, 0x00, 0x00]),
+        off.windows(7)
+            .any(|w| w == [0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00])
+            || off
+                .windows(7)
+                .any(|w| w == [0x48, 0xC7, 0xC0, 0x2d, 0x00, 0x00, 0x00]),
         "门关臂应退回 7 字节 REX.W C7 /0"
     );
 }
@@ -160,24 +166,21 @@ int main(void){ struct P p = mk(10); char b[16]; memset(b, 0, sizeof b);
         t.lines()
             .map(str::trim)
             .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with('.')
-                    && !l.starts_with('#')
-                    && !l.ends_with(':')
+                !l.is_empty() && !l.starts_with('.') && !l.starts_with('#') && !l.ends_with(':')
             })
             .count()
     };
-    assert_eq!(
-        n_lines(&off),
-        n_lines(&on),
-        "两臂指令条数不同 ⇒ 这一档不再是纯体量交换"
-    );
+    assert_eq!(n_lines(&off), n_lines(&on), "两臂指令条数不同 ⇒ 这一档不再是纯体量交换");
 
     // 值必须与 gcc 一致（迁移过的站点如果错改符号，这里就红）。注意
     // `run_compile_and_run` 返回的是**编译**那一步的 Output，退出码得从真跑一遍拿；
     // 而 `run_exe_bounded` 必须带超时 —— 静默误编译最常见的形态就是死循环。
     let (compile, exe) = crate::harness::run_compile_and_run("immx-value", SRC);
-    assert!(compile.status.success(), "编译失败：{}", String::from_utf8_lossy(&compile.stderr));
+    assert!(
+        compile.status.success(),
+        "编译失败：{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
     let (code, _stdout, _stderr) = crate::harness::run_exe_bounded(&exe);
     let _ = std::fs::remove_file(&exe);
     assert_eq!(code, 117, "门开臂执行值错（gcc -O0 也是 117）");
@@ -542,7 +545,11 @@ fn vrp_wide_literal_cmp_not_masked_to_dest() {
     let src = include_str!("../fixtures/opt/vrp_wide_literal_cmp.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("vrp-wide-lit", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: wide-literal comparison folded wrong");
         let _ = fs::remove_file(&exe);
@@ -558,7 +565,11 @@ fn float_cmp_does_not_clobber_register_home() {
     let src = include_str!("../fixtures/opt/float_cmp_home_clobber.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("float-cmp-home", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: float compare clobbered a register home (rc={rc})");
         let _ = fs::remove_file(&exe);
@@ -580,7 +591,11 @@ fn ssa_asm_output_operand_binding_survives_roundtrip() {
     let src = include_str!("../fixtures/opt/ssa_asm_output_slot_alignment.c");
     for level in ["-O0", "-O1", "-O2", "-O3"] {
         let (out, exe) = run_compile_and_run_flags("ssa-asm-binding", src, &[level]);
-        assert!(out.status.success(), "compile {level}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "compile {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let rc = run_exe(&exe);
         assert_eq!(rc, 0, "{level}: inline asm output bound to the wrong slot/register");
         let _ = fs::remove_file(&exe);
@@ -1614,10 +1629,7 @@ static int lk2(int x)
 int probe(void *p) { return sz(p, 1) + lk(2) + lk2(3) + debug_flags; }
 "#;
     let (out, obj) = run_object_test_flags("const-switch-traps", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}", String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -1625,7 +1637,9 @@ int probe(void *p) { return sz(p, 1) + lk(2) + lk2(3) + debug_flags; }
     let rels = elf64_all_rela(&bytes);
     for trap in ["trap_size", "trap_lock"] {
         let referenced = rels.iter().any(|(_, idx, _, _)| {
-            syms.get(*idx as usize).map(|s| s.name == trap).unwrap_or(false)
+            syms.get(*idx as usize)
+                .map(|s| s.name == trap)
+                .unwrap_or(false)
         });
         assert!(
             !referenced,
@@ -1681,17 +1695,16 @@ int main(void)
 "#;
     // 花括号臂的 break 必须被看到 ⇒ 命中 case 8 后不得拼进 default 的 trap_d()
     let (out, obj) = run_object_test_flags("const-switch-braced", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}", String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
     let rels = elf64_all_rela(&bytes);
-    let referenced = rels
-        .iter()
-        .any(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name == "trap_d").unwrap_or(false));
+    let referenced = rels.iter().any(|(_, idx, _, _)| {
+        syms.get(*idx as usize)
+            .map(|s| s.name == "trap_d")
+            .unwrap_or(false)
+    });
     assert!(
         !referenced,
         "花括号臂里（case 8 后紧跟的块）的 break 必须被当成终止；否则会拼出不该发码的 \
@@ -1766,10 +1779,7 @@ int main(void) { unsigned x = 0; return (int)(dispatch(&x, 7) + x); }
         );
     }
     // 运行期与 gcc 同值：x86-64 上 sizeof(*p)==4 ⇒ pick_val=4 ⇒ dispatch 命中 case 4 ⇒ 2
-    assert_eq!(
-        run_gcc_cross_check_opt("const-switch-in-selector-o2", src, &["-O2"]),
-        2
-    );
+    assert_eq!(run_gcc_cross_check_opt("const-switch-in-selector-o2", src, &["-O2"]), 2);
 }
 
 /// 反向护栏：常量 switch 折叠**不得**改变 C 语义。判据是运行期与 gcc 同值，覆盖
@@ -1823,7 +1833,8 @@ fn forced_inline_void_switch_leaves_no_trap_relocation() {
         let (out, obj) = run_object_test_flags("inline-void-trap-reloc", src, &[flag]);
         assert!(
             out.status.success(),
-            "{flag}: 编译失败: {}", String::from_utf8_lossy(&out.stderr)
+            "{flag}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
@@ -1984,7 +1995,7 @@ fn extern_decl_after_inline_def_keeps_addr_taken_static_defined() {
             .collect();
         assert!(
             bad.is_empty(),
-            "{flag}: .rela.text 里有 {} 条重定位指向未定义的 cmp_fn", 
+            "{flag}: .rela.text 里有 {} 条重定位指向未定义的 cmp_fn",
             bad.len()
         );
     }
@@ -2051,11 +2062,9 @@ fn asm_symbol_offset_does_not_become_a_symbol_name() {
                 .get(*idx as usize)
                 .unwrap_or_else(|| panic!("{flag}: .rela.my_aux+{off:#x} 的符号索引 {idx} 越界"));
             assert_eq!(
-                s.name,
-                "cpu_data",
+                s.name, "cpu_data",
                 "{flag}: .rela.my_aux 绑到了错误的符号 (idx={idx} name={} shndx={})",
-                s.name,
-                s.shndx
+                s.name, s.shndx
             );
             assert_ne!(s.shndx, 0, "{flag}: .rela.my_aux 绑到了未定义的 cpu_data");
             assert_eq!(*addend, 8, "{flag}: .quad cpu_data+8 的位移必须并进 addend");
@@ -2104,7 +2113,9 @@ fn asm_symbol_offset_matches_gcc_at_all_levels() {
 #[cfg(unix)]
 fn compiletime_assert_block_scope_proto_calls_leave_no_relocation() {
     let src = include_str!("../fixtures/opt/compiletime_assert_block_proto.c");
-    let dead_arms: [&str; 6] = ["trap_c1", "trap_c2", "trap_c3", "trap_c4", "trap_c5", "trap_c6"];
+    let dead_arms: [&str; 6] = [
+        "trap_c1", "trap_c2", "trap_c3", "trap_c4", "trap_c5", "trap_c6",
+    ];
     for flag in ["-O2", "-O3"] {
         let (out, obj) = run_object_test_flags("cta-block-proto", src, &[flag]);
         assert!(
@@ -2177,11 +2188,7 @@ fn unreferenced_hidden_declaration_is_not_emitted_as_undefined() {
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
         let syms = elf64_syms_by_type(&bytes);
-        let und_of = |n: &str| {
-            syms.iter()
-                .filter(|s| s.name == n && s.shndx == 0)
-                .count()
-        };
+        let und_of = |n: &str| syms.iter().filter(|s| s.name == n && s.shndx == 0).count();
         assert_eq!(
             und_of("vdso_u_arch_data"),
             0,
@@ -2189,11 +2196,7 @@ fn unreferenced_hidden_declaration_is_not_emitted_as_undefined() {
              `hidden symbol 'vdso_u_arch_data' isn't defined`）"
         );
         // 反向护栏：被真引用的符号不得被误删（否则就是静默指错地址）。
-        assert_eq!(
-            und_of("use_other"),
-            1,
-            "{flag}: 被调用的 `use_other` 的 UND 条目被误删了"
-        );
+        assert_eq!(und_of("use_other"), 1, "{flag}: 被调用的 `use_other` 的 UND 条目被误删了");
     }
 }
 
@@ -2245,11 +2248,7 @@ static int pick(int c, int *p)
 int probe(int c, int *p) { return pick(c, p); }
 "#;
     let (out, obj) = run_object_test_flags("dce-switch-tail", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2268,7 +2267,10 @@ int probe(int c, int *p) { return pick(c, p); }
     assert!(
         elf64_rela(&bytes, ".rela.text")
             .iter()
-            .any(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name == "fmt_arg").unwrap_or(false)),
+            .any(|(_, idx, _, _)| syms
+                .get(*idx as usize)
+                .map(|s| s.name == "fmt_arg")
+                .unwrap_or(false)),
         "活臂 `fmt_arg` 的引用被一并抹掉了（过修）"
     );
     assert!(
@@ -2306,11 +2308,7 @@ __inl1__end:
 int probe(int x) { return early(x); }
 "#;
     let (out, obj) = run_object_test_flags("dce-inl-label", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2361,11 +2359,7 @@ int probe(unsigned int *rd)
 }
 "#;
     let (out, obj) = run_object_test_flags("const-stub-param", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2416,10 +2410,7 @@ int probe(unsigned int *rd)
 #[cfg(unix)]
 fn opteq_contract_fixtures_are_level_independent() {
     for (name, src) in [
-        (
-            "chained-trunc",
-            include_str!("../fixtures/c/chained_assign_truncation.c"),
-        ),
+        ("chained-trunc", include_str!("../fixtures/c/chained_assign_truncation.c")),
         ("ptr-initlist-takeaddr", include_str!("../fixtures/c/pointer.c")),
         ("constp-source-local", include_str!("../fixtures/c/constp.c")),
         ("builtins-levels", include_str!("../fixtures/c/builtins.c")),
@@ -2566,8 +2557,7 @@ int main(void)
         let rc = crate::harness::run_exe_bounded(&exe).0;
         let _ = std::fs::remove_file(&exe);
         assert_eq!(
-            rc,
-            0,
+            rc, 0,
             "{level}: 常量存前代越过了控制流边界（rc={rc}：1=回边上把 `yystate != 0` 代成了 \
              假，2=多进入边的标号后被递表代坏，3=另一条边代坏，4=该保留的折叠被一并清掉）"
         );
@@ -2576,11 +2566,7 @@ int main(void)
     // 产物级的反向护栏：回边清表不得连「跳回跨度内没被写过的名字」一起清掉。
     // 判据只看 `trap_flag` 的重定位条数（它在 -O1 必须是 0，因为 `flag` 恒为 0）。
     let (out, obj) = run_object_test_flags("cprop-keep-fold", src, &["-O1"]);
-    assert!(
-        out.status.success(),
-        "-O1: 编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "-O1: 编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = std::fs::read(&obj).expect("read .o");
     let _ = std::fs::remove_file(&obj);
     let syms = elf64_syms_by_type(&bytes);
@@ -2678,7 +2664,7 @@ int use(void)
             .filter_map(|(_, idx, _, _)| syms.get(*idx as usize).map(|s| s.name.as_str()))
             .collect();
         assert!(
-            names.iter().any(|n| *n == "K"),
+            names.contains(&"K"),
             "{level}: `%c0 + %c1` 没代成 `K + 0`（符号键丢了），实测符号: {:?}",
             names
         );
@@ -2754,11 +2740,8 @@ int use(void)
 }
 "#;
     for level in ["-O2", "-O3"] {
-        let (out, obj) = run_object_test_flags(
-            "jumplabel-kcov",
-            src,
-            &[level, "-fsanitize-coverage=trace-pc"],
-        );
+        let (out, obj) =
+            run_object_test_flags("jumplabel-kcov", src, &[level, "-fsanitize-coverage=trace-pc"]);
         assert!(
             out.status.success(),
             "{level}: KCOV 下编译失败: {}",
@@ -3118,11 +3101,7 @@ int main(void)
 fn dce_unused_section_static_is_dropped() {
     let src = include_str!("../fixtures/opt/dce_unused_section_static.c");
     let (out, obj) = run_object_test_flags("dce-unused-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
@@ -3151,11 +3130,7 @@ fn dce_unused_section_static_is_dropped() {
 fn dce_used_section_static_is_kept() {
     let src = include_str!("../fixtures/opt/dce_used_section_static.c");
     let (out, obj) = run_object_test_flags("dce-used-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
@@ -3178,19 +3153,12 @@ fn dce_used_section_static_is_kept() {
 fn dce_referenced_section_static_is_kept() {
     let src = include_str!("../fixtures/opt/dce_referenced_section_static.c");
     let (out, obj) = run_object_test_flags("dce-referenced-section", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
     let secs = elf64_sections(&bytes);
-    assert!(
-        secs.contains_key("__earlycon_table"),
-        "被取地址的 static + section 必须保留"
-    );
+    assert!(secs.contains_key("__earlycon_table"), "被取地址的 static + section 必须保留");
     let syms = elf64_syms(&bytes);
     assert!(
         syms.iter().any(|s| s.name == "kept_referenced"),
@@ -3210,19 +3178,12 @@ fn dce_referenced_section_static_is_kept() {
 fn dce_unused_section_function_is_dropped() {
     let src = include_str!("../fixtures/opt/dce_section_function.c");
     let (out, obj) = run_object_test_flags("dce-section-function", src, &["-O2"]);
-    assert!(
-        out.status.success(),
-        "编译失败: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "编译失败: {}", String::from_utf8_lossy(&out.stderr));
     let bytes = fs::read(&obj).expect("read .o");
     let _ = fs::remove_file(&obj);
 
     let secs = elf64_sections(&bytes);
-    assert!(
-        secs.contains_key(".dce_init_probe"),
-        "被引用/带 used 的 section 函数仍要定节"
-    );
+    assert!(secs.contains_key(".dce_init_probe"), "被引用/带 used 的 section 函数仍要定节");
     let syms = elf64_syms(&bytes);
     let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
     assert!(
@@ -3257,8 +3218,10 @@ fn always_inline_external_def_is_emitted() {
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
-        let defined: Vec<String> =
-            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        let defined: Vec<String> = elf64_func_symbols(&bytes)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
         assert!(
             defined.iter().any(|n| n == "alw_ext_provider"),
             "{opt}: 非 static `__always_inline` 的 out-of-line 定义丢了（别的 TU 的外部调用\
@@ -3306,8 +3269,10 @@ fn always_inline_static_unused_and_extern_gnu_inline_are_dropped() {
         );
         let bytes = fs::read(&obj).expect("read .o");
         let _ = fs::remove_file(&obj);
-        let defined: Vec<String> =
-            elf64_func_symbols(&bytes).into_iter().map(|(n, _, _)| n).collect();
+        let defined: Vec<String> = elf64_func_symbols(&bytes)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
         assert!(
             !defined.iter().any(|n| n == "alw_static_unused"),
             "{opt}: 未引用的 `static __always_inline` 必须丢弃；实测定义符号: {defined:?}"

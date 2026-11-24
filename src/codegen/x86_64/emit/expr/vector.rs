@@ -61,8 +61,8 @@ impl Codegen {
                 0,
                 1,
             )); // mov rax, rcx
-            // movss/movsd [rax], xmm0 (store=true 才是存储方向；
-            // emit_xmm_rax_disp 是加载方向，会把全局值读进 xmm0 覆盖结果)
+                // movss/movsd [rax], xmm0 (store=true 才是存储方向；
+                // emit_xmm_rax_disp 是加载方向，会把全局值读进 xmm0 覆盖结果)
             let width = if is_float {
                 crate::codegen::x86_64::opcode::SimdWidth::SS
             } else {
@@ -511,7 +511,12 @@ impl Codegen {
                         elem_ty,
                         // plain `char` 元素：值表示有符号（与 `signed char` 同），符号性判据
                         // 必须把它算进来，否则 `vector char` 的 `>>` 会走逻辑移位那条臂。
-                        Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
+                        Type::Char
+                            | Type::SChar
+                            | Type::Short
+                            | Type::Int
+                            | Type::Long
+                            | Type::LongLong
                     )
                 {
                     let from = match elem_size {
@@ -887,7 +892,12 @@ impl Codegen {
                     ));
                     let signed = matches!(
                         elem_ty,
-                        Type::Char | Type::SChar | Type::Short | Type::Int | Type::Long | Type::LongLong
+                        Type::Char
+                            | Type::SChar
+                            | Type::Short
+                            | Type::Int
+                            | Type::Long
+                            | Type::LongLong
                     );
                     match op {
                         BinOp::Shl => {
@@ -1342,7 +1352,13 @@ impl Codegen {
                 self.emit_load_mem(elem_size);
             }
             if is_global {
-                self.emit_global_vector_elem_store(name, i, elem_size, is_float_elem, is_double_elem);
+                self.emit_global_vector_elem_store(
+                    name,
+                    i,
+                    elem_size,
+                    is_float_elem,
+                    is_double_elem,
+                );
             } else {
                 let var_off = self.var_offset(name);
                 let dst_off = var_off + (i * elem_size) as i64;

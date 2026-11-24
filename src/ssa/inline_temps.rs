@@ -278,7 +278,10 @@ fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
                         if !matches!(o, Operand::Var(v) if v.name() == name) {
                             continue;
                         }
-                        let raw = input_constraints.get(idx).map(String::as_str).unwrap_or("r");
+                        let raw = input_constraints
+                            .get(idx)
+                            .map(String::as_str)
+                            .unwrap_or("r");
                         if crate::codegen::shared::asm_constraints::constraint_prefers_memory(
                             raw,
                             raw.contains('+'),
@@ -288,10 +291,9 @@ fn addr_feeds_asm_mem(func: &Function, name: &str, depth: usize) -> bool {
                     }
                 },
                 InstKind::MemberAddr { obj, .. } => {
-                    if let (true, Some(d)) = (
-                        matches!(obj, Operand::Var(v) if v.name() == name),
-                        inst.dest.as_ref(),
-                    ) {
+                    if let (true, Some(d)) =
+                        (matches!(obj, Operand::Var(v) if v.name() == name), inst.dest.as_ref())
+                    {
                         if addr_feeds_asm_mem(func, &d.name(), depth + 1) {
                             return true;
                         }

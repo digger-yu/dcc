@@ -2451,7 +2451,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
         // `ret`/`ret imm16`：本块到此为止。
         0xC2 | 0xC3 => return RawWrite::Terminate,
         // `jmp rel8/16/32`：本块到此为止（实测 `raw:e9` 在 luaV_execute 391 次，旧版全杀）。
-        0xE9 | 0xEB | 0xEA => return RawWrite::Terminate,
+        0xE9..=0xEB => return RawWrite::Terminate,
         // `call rel32`（E8）：A1 的分流点（实测 238 次）。
         0xE8 => return RawWrite::Call,
         // `loop`/`loope/loopne`（E0-E3）既写 rcx 又可能跳转：两件事拆不开 ⇒ 保守。
@@ -2554,7 +2554,7 @@ pub(crate) fn raw_writes(bytes: &[u8]) -> RawWrite {
                 // AND：拿到立即数才能说上界。取不到立即数（字节不够）或立即数为负/超过
                 // 2^31-1 时退回普通写——宁可少一条事实，不可多一条错事实。
                 match raw_immediate(bytes, op_at, op0) {
-                    Some(imm) if imm >= 0 && imm < (1i64 << 31) => {
+                    Some(imm) if (0..(1i64 << 31)).contains(&imm) => {
                         let bits = 64 - (imm as u64).leading_zeros();
                         if bits <= 31 {
                             RawWrite::Masked {
@@ -3493,7 +3493,7 @@ mod tests {
     fn raw_writes_never_reports_a_memory_write_as_a_single_reg() {
         // `add QWORD PTR [rbx], imm32`：mod=00 且 r/m=3 ⇒ 写内存。
         // 必须是 `Memory`（保留寄存器事实、弃槽事实），不能是 `Reg(3)`。
-        assert!(matches!(raw_writes(&[0x48, 0x81, 0x00 + 3, 1, 0, 0, 0]), RawWrite::Memory));
+        assert!(matches!(raw_writes(&[0x48, 0x81, 3, 1, 0, 0, 0]), RawWrite::Memory));
         // `mul r/m64`（F7 /4）：同时写 rax 与 rdx（rdx 只在高位非零时被改），不碰内存。
         // 报成只写一号就是漏一个号 ⇒ 必须带 rdx。
         assert!(matches!(

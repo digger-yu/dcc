@@ -628,9 +628,7 @@ impl Codegen {
                             .or_else(|| syms.iter().find(|s| s.name == *alias_target))
                             .cloned()
                     };
-                    if let Some(target_sym) =
-                        pick(&global_syms).or_else(|| pick(&local_syms))
-                    {
+                    if let Some(target_sym) = pick(&global_syms).or_else(|| pick(&local_syms)) {
                         let alias_sym = ElfSym {
                             name: f.name.name.clone(),
                             section: target_sym.section,
@@ -810,9 +808,7 @@ impl Codegen {
                             .or_else(|| syms.iter().find(|s| s.name == *alias_target))
                             .cloned()
                     };
-                    if let Some(target_sym) =
-                        pick(&global_syms).or_else(|| pick(&local_syms))
-                    {
+                    if let Some(target_sym) = pick(&global_syms).or_else(|| pick(&local_syms)) {
                         let alias_sym = ElfSym {
                             name: v.name.name.clone(),
                             section: target_sym.section,

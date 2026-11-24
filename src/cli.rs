@@ -128,7 +128,7 @@ pub struct Config {
     /// 内核早启动路径（`native_write_cr4()` 在 GS 基址建立前执行）依赖这一点：
     /// 它只有标量局部，GCC 不插 canary，dcc 若无条件插就会在 `%gs:0x28` 上 #PF。
     pub stack_protector_strong: bool,
-    pub unwind_tables: bool,      // -fno-asynchronous-unwind-tables / -fno-unwind-tables
+    pub unwind_tables: bool, // -fno-asynchronous-unwind-tables / -fno-unwind-tables
     pub function_return_thunk_extern: bool,
     pub indirect_branch_thunk_extern: bool,
     pub patchable_function_entry: Option<(usize, usize)>,
@@ -139,7 +139,7 @@ pub struct Config {
     /// 「接受但忽略」，于是 C 代码里 endbr64 计数为 0 —— objtool `--ibt` 只 WARN 不挡
     /// 构建，所以这个缺口一直没露出来，但它在 IBT 硬件上是 `#CP`。
     pub cf_protection: bool,
-    pub debug_level: u8,   // 0=off (g0), 1=g1, 2=g2, 3=g3
+    pub debug_level: u8, // 0=off (g0), 1=g1, 2=g2, 3=g3
     /// `-gmlt` / `-gline-tables-only`：只发行号表，不发类型/变量 DIE。
     /// 与 `debug_level` 正交：等级决定「发不发、发多少行号与 CFI」，
     /// 本位决定「要不要展开类型图」。
@@ -161,9 +161,9 @@ pub struct Config {
     /// C 输入一律硬错 `E0319`（dcc 没有 16 位 x86 后端）——以前 `-m16` 被当成
     /// 「不认识的 -m 选项」只留一行警告就吐掉，于是 `arch/x86/realmode/rm/*.S` 被出成
     /// **ELF64** 对象（与同批 gcc 产物连文件类别都不同），而最终链的是 `-m elf_i386`。
-    pub parallel_codegen: bool,  // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
-    pub jobs: Option<usize>,     // -j<N>: 多文件并行编译线程数 (None=auto)
-    pub permissive: bool,        // -fpermissive：未知 typedef 降级为 int
+    pub parallel_codegen: bool, // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
+    pub jobs: Option<usize>, // -j<N>: 多文件并行编译线程数 (None=auto)
+    pub permissive: bool,    // -fpermissive：未知 typedef 降级为 int
     pub cxx_native_mode: crate::cpp::feature_matrix::CxxNativeMode,
     pub raw_args: Vec<String>, // 原始参数（sanitizer/LTO 探测）
 
@@ -1482,12 +1482,7 @@ fn input_lang_from_name(name: &str) -> Result<InputLang, CliError> {
         "c++" | "cpp" | "cxx" | "c++-header" | "c++-system-header" | "c++-user-header" => {
             InputLang::Cpp
         },
-        other => {
-            return Err(CliError::new(&format!(
-                "unsupported -x language: {}",
-                other
-            )))
-        },
+        other => return Err(CliError::new(&format!("unsupported -x language: {}", other))),
     })
 }
 
@@ -3859,7 +3854,9 @@ mod tests {
             let cfg = parse(&args).expect("rpath option should parse");
             assert_eq!(cfg.link_opts.rpath.as_deref(), Some("/opt/lib"));
             assert!(
-                cfg.host_link_args.iter().any(|a| a == "-Wl,-rpath,/opt/lib"),
+                cfg.host_link_args
+                    .iter()
+                    .any(|a| a == "-Wl,-rpath,/opt/lib"),
                 "host ld/cc 直驱路径必须拿到 rpath: {:?}",
                 cfg.host_link_args
             );

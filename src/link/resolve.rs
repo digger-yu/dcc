@@ -298,8 +298,7 @@ pub fn resolve_with_config(
             // 以前这个硬错是**幽灵 UND 条目替它报的**（不在名单里的 libc 名字如
             // `getc_unlocked`/`asprintf` 会先撞进来报错），所以下面这条判据长期被遮蔽；
             // 去掉幽灵条目时它就直接变成静默坏产物。修的是这里，而不是把幽灵留着。
-            let implicit_undef_ok =
-                matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
+            let implicit_undef_ok = matches!(cfg.output_kind, OutputKind::PIE | OutputKind::Shared);
             if extra_undef_allowed.iter().any(|n| *n == name)
                 || (implicit_undef_ok && is_implicit_undef(name))
             {

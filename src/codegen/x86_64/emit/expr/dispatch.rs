@@ -14,6 +14,19 @@ use crate::codegen::x86_64::opcode::{CondCode, SimdArithOp, SimdWidth};
 use crate::codegen::x86_64::{AggDst, Codegen, JumpKind, VaListAddress};
 use crate::const_eval;
 
+/// `i + p` 会被发射器**对调**成 `p + i`（缩放只作用在右操作数上；见 Binop 臂里
+/// `let (l, r) = if matches!(op, BinOp::Add) …`）。
+///
+/// 帧规划的 `func_setup::spill_slot_depth_expr` 必须用**同一个**判据算深度：
+/// 对调后原本的整数一侧落在右操作数（`expr_depth + 1`）里，如果它本身是一棵
+/// 需要溅出槽的 Binop，就比不搭车算出来的深度多一层。实测 `top - old + nw`
+/// 只算 0 层（`temp_slots = 1`），发射期却按第 1 层要槽 ⇒ `E1136`。
+pub(crate) fn swaps_ptr_add_operands(l: &Expr, r: &Expr, op: BinOp) -> bool {
+    matches!(op, BinOp::Add)
+        && !matches!(l.ty(), Type::Ptr(_) | Type::Array(_, _))
+        && matches!(r.ty(), Type::Ptr(_) | Type::Array(_, _))
+}
+
 /// `DCC_DEST_ASSIGN`：赋值目标是有 GP 家的局部且赋值值无人要时，把右值直接算进那个家。
 /// 默认 0 ⇒ 产物逐字节不变（由 `lvm.o`/`sqlite3.c` 的零漂移对照与全量用例把守）。
 fn dest_assign_enabled() -> bool {
@@ -209,7 +222,7 @@ impl Codegen {
                 // 否则上半部为垃圾寄存器值 (pr61375: mask = 0xffff<<56 折叠后
                 // hi=0xFFFF, 但 mov_imm 只写 rax, AND 时 hi 半部取错值)。
                 if matches!(ty, Type::Int128 | Type::UInt128) {
-                    self.mov_imm(2, (masked >> 64) as i128);
+                    self.mov_imm(2, masked >> 64);
                 }
             },
             Expr::Char { v, ty, .. } => {
@@ -265,7 +278,7 @@ impl Codegen {
                         // __int128 / unsigned __int128 折叠常量: 高 64 位写入 rdx,
                         // 与 Expr::Int 字面量路径一致 (pr61375: mask = 0xffff<<56)。
                         if matches!(binop_ty, Type::Int128 | Type::UInt128) {
-                            self.mov_imm(2, (val >> 64) as i128);
+                            self.mov_imm(2, val >> 64);
                         }
                         return;
                     }
@@ -410,10 +423,7 @@ impl Codegen {
                 // `sub/idiv 16/imul newstack,16/add`，把 `L->top.p` 写成野指针
                 // （lua 的 `correctstack` 因此踩栈上界断言）。Add 可交换，
                 // 对调不改变语义；`i - p` 不是合法 C，无需处理。
-                let (l, r) = if matches!(op, BinOp::Add)
-                    && !matches!(l.ty(), Type::Ptr(_) | Type::Array(_, _))
-                    && matches!(r.ty(), Type::Ptr(_) | Type::Array(_, _))
-                {
+                let (l, r) = if swaps_ptr_add_operands(l, r, *op) {
                     (r, l)
                 } else {
                     (l, r)
@@ -508,7 +518,7 @@ impl Codegen {
                     && !Self::expr_has_side_effects(r)
                 {
                     if let Ok(v) = const_eval::eval(r) {
-                        if v >= 0 && v <= 63 {
+                        if (0..=63).contains(&v) {
                             use crate::codegen::x86_64::emit::gas::REG64 as GAS_REG64;
                             self.gen_expr_decay(l, dst);
                             if v != 0 {
@@ -532,7 +542,8 @@ impl Codegen {
                                 // 旧写法 `{mnem} %reg, {v}` 把 -S 渲染成
                                 // `shr %rax, 16`，gas 报 `operand type mismatch`
                                 // (torture/pr54436.c 的 dg-do assemble)。
-                                let gas = format!("{mnem} ${v}, {}", GAS_REG64[(dst & 15) as usize]);
+                                let gas =
+                                    format!("{mnem} ${v}, {}", GAS_REG64[(dst & 15) as usize]);
                                 self.emit_insn(
                                     &Insn::shift_reg_imm8_c1_b64(op_field, dst, v as u8)
                                         .with_gas(gas),
@@ -549,10 +560,7 @@ impl Codegen {
                             // 先回绕到 32 位。torture `991202-3.c`（gcc 侧 0，dcc 侧
                             // 536870912）就是这个形状，且与优化级别无关。
                             let res_ty = e.ty();
-                            if res_ty.size() == 4
-                                && res_ty.is_int()
-                                && matches!(*op, BinOp::Shl)
-                            {
+                            if res_ty.size() == 4 && res_ty.is_int() && matches!(*op, BinOp::Shl) {
                                 use crate::codegen::x86_64::emit::gas::REG32 as GAS_REG32;
                                 if Self::is_signed_int(&res_ty) {
                                     let gas = format!(
@@ -710,9 +718,7 @@ impl Codegen {
                         "E1136",
                         format!(
                             "temp 槽越界：depth={} temp_slots={}（函数 {}）",
-                            self.expr_depth,
-                            self.frame_layout.temp_slots,
-                            self.current_func_name
+                            self.expr_depth, self.frame_layout.temp_slots, self.current_func_name
                         ),
                         "spill_slot_depth_* 的推进表漏了一种抬高 expr_depth 的形态",
                     );
@@ -1232,7 +1238,7 @@ impl Codegen {
                     // 「小尺寸 + CompoundLit」硬写一遍，于是 `g = ({…; t;})`
                     // （2 B 结构）落进下方标量 store，把物化槽地址当数据写进目标
                     // （报告 §5.15）。
-                    let is_aggregate = Self::assign_needs_whole_copy(&l_ty, r);
+                    let is_aggregate = Self::assign_needs_whole_copy(l_ty, r);
                     if is_aggregate {
                         // struct/array 整体赋值: 逐块拷贝
                         self.gen_aggregate_assign(&name.name, l_ty, r);
@@ -2564,8 +2570,8 @@ impl Codegen {
                                         self.emit_seg(self.lvalue_seg_prefix(lv));
                                         // SSO 大端 float/double：写入前翻转位模式；
                                         // 写后翻回，赋值表达式的值（xmm0）仍是解码值。
-                                        let sso_rev = sso
-                                            && matches!(fty, Type::Float | Type::Double);
+                                        let sso_rev =
+                                            sso && matches!(fty, Type::Float | Type::Double);
                                         if sso_rev {
                                             self.emit_sso_byteswap_xmm0(fty);
                                         }
@@ -2674,7 +2680,7 @@ impl Codegen {
                         } else {
                             // 整数分量: 值在 rax(:rdx), 按内型宽度存储
                             if part_off != 0 {
-                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, part_off as i64));
+                                self.emit_insn(&Insn::alu_rm_reg_imm32_b64(0, 1, part_off));
                                 // add rcx, imm32
                             }
                             self.emit_store_scalar_int_at(inner.size(), 1, 0, None);
@@ -3555,7 +3561,7 @@ impl Codegen {
                     self.push(dst);
                     // 计算下标值到 rcx
                     self.gen_expr(idx_expr, 1); // rcx = idx
-                    // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
+                                                // 有符号 32 位或更小整数需先符号扩展, 否则负索引乘 stride 错误
                     let idx_ty = idx_expr.ty();
                     if Self::is_signed_int(&idx_ty) && idx_ty.size() <= 4 {
                         // movslq %ecx, %rcx: 48 63 C9

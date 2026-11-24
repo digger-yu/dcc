@@ -378,7 +378,7 @@ pub fn default_encode(isa: AsmIsa, mnemonic: &str, operands: &[String]) -> Optio
 /// 表本身是 match 分支, 这里给出与之等价的名单, 由
 /// `mnemonic_table_matches_mini_asm_dispatch` 测试钉住不与编码表漂移。
 fn mnemonic_in_table(isa: AsmIsa, mnemonic: &str) -> bool {
-    known_mnemonics(isa).iter().any(|m| *m == mnemonic)
+    known_mnemonics(isa).contains(&mnemonic)
 }
 
 /// 各 ISA 已支持助记符名单 (单一真源, 供诊断与能力矩阵使用)。
@@ -759,7 +759,7 @@ mod tests {
         let sn = analyze(AsmIsa::AArch64, ".globl foo\nnop\nbar:\n");
         assert!(!sn.needs_gas_text());
         assert_eq!(sn.bytes.len(), 4);
-        assert!(sn.all_non_code() == false);
+        assert!(!sn.all_non_code());
     }
 
     #[test]

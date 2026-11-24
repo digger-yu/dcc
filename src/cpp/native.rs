@@ -1733,7 +1733,7 @@ fn bind_dependent_names(decl: &CppDecl, params: &[String], args: &[MangleType]) 
             params: bp(ps),
             body: body.clone(),
             is_noexcept: *is_noexcept,
-            trailing_ret_type: trailing_ret_type.as_ref().map(&b),
+            trailing_ret_type: trailing_ret_type.as_ref().map(b),
         },
         CppDecl::MemberFn {
             class,
@@ -2481,7 +2481,7 @@ fn collect_rtti_needed(
             }
         }
     }
-    needed.extend(seeds.into_iter());
+    needed.extend(seeds);
     // 基类闭包: 每条 typeinfo 都会引用它的基类 typeinfo
     let mut frontier: Vec<ClassId> = needed.iter().copied().collect();
     while let Some(cid) = frontier.pop() {

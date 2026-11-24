@@ -108,7 +108,7 @@ pub fn reg_name_is_known(arch: Arch, text: &str) -> bool {
         // 否则同一件事又出现两套口径。
         return crate::codegen::x86_64::is_user_register_name(text);
     }
-    target_reg_names(arch).iter().any(|n| *n == bare)
+    target_reg_names(arch).contains(&bare)
 }
 
 /// 诊断码：本后端没有寄存器家，却收到了非栈家（后端内部不变量被违反）。

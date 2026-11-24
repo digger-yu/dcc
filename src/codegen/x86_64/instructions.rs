@@ -233,7 +233,7 @@ impl Codegen {
             X86_64Opcode::MovRm { dst, src, .. } | X86_64Opcode::MovExt { dst, src, .. } => {
                 match (dst, src) {
                     (O::Reg(d, _), O::Mem(m)) => {
-                        Some(*d) != m.base && m.index.map_or(true, |(i, _)| i != *d)
+                        Some(*d) != m.base && m.index.is_none_or(|(i, _)| i != *d)
                     },
                     // mem ← reg：目的不碰寄存器；reg ← reg：自反形态
                     (O::Mem(_), O::Reg(_, _)) | (O::Reg(_, _), O::Reg(_, _)) => true,
@@ -707,7 +707,7 @@ impl Codegen {
                 let dead_pc: Option<u64> = match (
                     overwritten,
                     self.peep_last.as_ref().map(|l| l.pc),
-                    self.peep_last.as_ref().map_or(false, |l| l.carries_reloc),
+                    self.peep_last.as_ref().is_some_and(|l| l.carries_reloc),
                 ) {
                     // 上一条带符号补丁 ⇒ 绝不回删：truncate 只能退字节，退不了已
                     // 记进台账的那条补丁位置，链接期那个位置会被当成 disp32 写出去。
@@ -2099,7 +2099,11 @@ impl Codegen {
     ///    段前缀、`mfence`……）—— 默认中性。这一条不是猜：本端所有会写 rsp 的发射都走
     ///    第 1 层那两个构造子，唯一的例外是**内联汇编**，而它在
     ///    [`Codegen::mark_asm_stack_effects`] 里被就地弃账。
-    fn note_rsp_ledger(&mut self, op: &crate::codegen::x86_64::opcode::X86_64Opcode, text: Option<&str>) {
+    fn note_rsp_ledger(
+        &mut self,
+        op: &crate::codegen::x86_64::opcode::X86_64Opcode,
+        text: Option<&str>,
+    ) {
         use crate::codegen::x86_64::opcode::{AluOp, StackOp, X86_64Opcode};
         let Some(cur) = self.rsp_below_frame_line else {
             return;
@@ -2119,7 +2123,12 @@ impl Codegen {
                 width: crate::codegen::shared::asm_operand::Width::B64,
                 dst: OpcodeOperand::Reg(_, crate::codegen::shared::asm_operand::Width::B64),
             } => Some(Some(-8)),
-            X86_64Opcode::AluRm { op, width, dst, src } => {
+            X86_64Opcode::AluRm {
+                op,
+                width,
+                dst,
+                src,
+            } => {
                 use crate::codegen::shared::asm_operand::Width;
                 let dst_is_rsp = matches!(dst, OpcodeOperand::Reg(4, _));
                 if !dst_is_rsp || !matches!(width, Width::B64) {
@@ -2740,7 +2749,10 @@ impl Codegen {
     // `mov %fs:0, %reg` 取出线程指针，再 lea 相对它。
 
     pub(crate) fn is_tls_global(&self, resolved: &str) -> bool {
-        self.globals_raw.get(resolved).map(|g| g.is_tls).unwrap_or(false)
+        self.globals_raw
+            .get(resolved)
+            .map(|g| g.is_tls)
+            .unwrap_or(false)
     }
 
     /// `[64][66][REX]<opcode> <modrm> 25 <disp32>`，并把 disp32 登记成 TPOFF32。
@@ -2755,7 +2767,8 @@ impl Codegen {
         b.push(0x25); // SIB: base=101(无) index=100(无) → 纯 disp32
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string()));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string()));
     }
 
     /// TLS 标量读：结果与普通全局同一套宽度/符号扩展约定。
@@ -2764,14 +2777,24 @@ impl Codegen {
         match sz {
             1 => {
                 let p: Vec<u8> = if rex_r != 0 { vec![0x40 | rex_r] } else { vec![] };
-                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBE } else { 0xB6 }], reg, resolved);
+                self.emit_tls_rel_stub(
+                    &p,
+                    &[0x0F, if is_signed { 0xBE } else { 0xB6 }],
+                    reg,
+                    resolved,
+                );
             },
             2 => {
                 let mut p = vec![0x66];
                 if rex_r != 0 {
                     p.push(0x40 | rex_r);
                 }
-                self.emit_tls_rel_stub(&p, &[0x0F, if is_signed { 0xBF } else { 0xB7 }], reg, resolved);
+                self.emit_tls_rel_stub(
+                    &p,
+                    &[0x0F, if is_signed { 0xBF } else { 0xB7 }],
+                    reg,
+                    resolved,
+                );
             },
             4 if is_signed => {
                 // movsxd r64, m32
@@ -2832,7 +2855,8 @@ impl Codegen {
         b.push(0x80 | ((reg & 7) << 3) | (reg & 7));
         b.extend_from_slice(&[0, 0, 0, 0]);
         self.emit_insn(&Insn::raw_bytes(&b));
-        self.pending_tls_rels.push((self.pos() - 4, resolved.to_string()));
+        self.pending_tls_rels
+            .push((self.pos() - 4, resolved.to_string()));
     }
 
     /// TLS 浮点读（st0 通道）：`fld %fs:disp32`，宽度 4/8/10。
@@ -2953,8 +2977,8 @@ impl Codegen {
         let width_b64 = Width::B64;
         let insn: Insn = match sz {
             1 => {
-                let w = if is_signed { Width::B8 } else { Width::B8 };
-                Insn::mov_ext_rip(is_signed, w, width_b32, reg, 0)
+                // 1 字节：符号/零扩展都由 `mov_ext_rip` 的 sign 位决定，源宽度恒 B8。
+                Insn::mov_ext_rip(is_signed, Width::B8, width_b32, reg, 0)
             },
             2 => Insn::mov_ext_rip(is_signed, Width::B16, width_b32, reg, 0),
             4 => {
@@ -3309,8 +3333,7 @@ impl Codegen {
         let cur = self.sret_watermark;
         // 诊断日志（不影响任何产物字节）：记下「哪个发射站点、请求多少字节、当时水位」。
         let loc = std::panic::Location::caller();
-        self.sret_site_log
-            .push((cur, size, loc.file(), loc.line()));
+        self.sret_site_log.push((cur, size, loc.file(), loc.line()));
         self.sret_watermark = cur + padded;
         let off = self.sret_region_base - cur - padded;
         if std::env::var_os("DCC_TRACE_SRET").is_some() {
@@ -4101,7 +4124,10 @@ impl Codegen {
         if std::env::var_os("DCC_TRACE_AGG").is_some() {
             eprintln!(
                 "[vec] func={} slot={} size={} vec_reserve={} frame={}",
-                self.current_func_name, slot, vec_size, self.frame_layout.vec_reserve,
+                self.current_func_name,
+                slot,
+                vec_size,
+                self.frame_layout.vec_reserve,
                 self.frame_layout.frame_size
             );
         }
@@ -5609,14 +5635,20 @@ mod tests {
     #[test]
     fn rsp_mentioned_as_register_is_not_a_memory_base() {
         // 基址位（`(%rsp)` / `-4(%rsp)` / `4096(%rsp)`）⇒ 不动栈指针，不弃账。
-        for neutral in ["lock addl $0,-4(%rsp)", "movq %rax,(%rsp)", "lea 4096(%rsp), %rcx"] {
-            assert!(
-                !Codegen::mentions_rsp_not_as_base(neutral),
-                "基址位被误判成写 rsp: {neutral}"
-            );
+        for neutral in [
+            "lock addl $0,-4(%rsp)",
+            "movq %rax,(%rsp)",
+            "lea 4096(%rsp), %rcx",
+        ] {
+            assert!(!Codegen::mentions_rsp_not_as_base(neutral), "基址位被误判成写 rsp: {neutral}");
         }
         // 反向对照：rsp 自己当操作数（可能被写）必须抓到。
-        for writing in ["mov %rax, %rsp", "lea %rsp, %rcx", "add %rsp, %rax", "mov %esp, %eax"] {
+        for writing in [
+            "mov %rax, %rsp",
+            "lea %rsp, %rcx",
+            "add %rsp, %rax",
+            "mov %esp, %eax",
+        ] {
             assert!(
                 Codegen::mentions_rsp_not_as_base(writing),
                 "rsp 被当成寄存器却没抓到: {writing}"

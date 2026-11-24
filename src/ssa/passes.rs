@@ -1325,7 +1325,7 @@ fn slice_is_movable(insts: &[Inst], picked: &HashSet<usize>) -> bool {
             // 4. 上提项的 dest 被被跨过指令以**同名 SSA** 读写 (版本级冲突)。
             if let Some(d) = &insts[i].dest {
                 let dn = d.name();
-                if j_uses.iter().any(|u| *u == dn) {
+                if j_uses.contains(&dn) {
                     return false;
                 }
             }
@@ -2582,8 +2582,14 @@ pub fn cross_function_dce_with_roots(
     let mut addr_edges: HashMap<String, HashSet<String>> = HashMap::new();
     for f in funcs.iter() {
         let (calls, addrs) = collect_func_refs(f, &func_names);
-        callee_edges.entry(f.name.name.clone()).or_default().extend(calls);
-        addr_edges.entry(f.name.name.clone()).or_default().extend(addrs);
+        callee_edges
+            .entry(f.name.name.clone())
+            .or_default()
+            .extend(calls);
+        addr_edges
+            .entry(f.name.name.clone())
+            .or_default()
+            .extend(addrs);
     }
 
     // 排障用：`DCC_DCE_TRACE=<函数名>` 打出「谁把这个 static 函数钉成了根」。
@@ -2592,7 +2598,7 @@ pub fn cross_function_dce_with_roots(
     if let Some(who) = std::env::var_os("DCC_DCE_TRACE") {
         let who = who.to_string_lossy().into_owned();
         for (caller, cs) in &callee_edges {
-            if cs.iter().any(|c| *c == who) {
+            if cs.contains(&who) {
                 eprintln!("DCE-REF| {caller} -> {who}");
             }
         }
@@ -2632,8 +2638,7 @@ pub fn cross_function_dce_with_roots(
         }
         // 裸声明（`body.is_none()`）不给同名 static 定义续命：C 里这两种 decl 可以共存，
         // 名字的链接归属归定义那一侧，发不发射只看有没有人真用它。
-        if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str())
-        {
+        if f.body.is_none() && !is_dce_root_hard(f) && static_defs.contains(f.name.name.as_str()) {
             continue;
         }
         roots.insert(f.name.name.clone());
@@ -2837,10 +2842,7 @@ fn walk_type_refs(
         Type::Array(inner, ArraySize::Const(_)) => {
             walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
         },
-        Type::Ptr(inner)
-        | Type::Complex(inner)
-        | Type::Imaginary(inner)
-        | Type::Atomic(inner) => {
+        Type::Ptr(inner) | Type::Complex(inner) | Type::Imaginary(inner) | Type::Atomic(inner) => {
             walk_type_refs(&inner.base, func_names, calls, address_taken, seen)
         },
         // **结构/联合的字段类型也要下探**：内核 `__DEFINE_FLEX()` 展开的是
@@ -3908,11 +3910,7 @@ fn collect_var_table(func: &Function) -> HashMap<String, SsaVar> {
 /// 「数组对象在自己的槽里」取址, 读到的却是槽里存的地址。实测 torture
 /// `pr38048-2.c` (`det += a[j][0] + a[j][1]`): -O2 把 `a[j][0]` 读成指针本身的
 /// 低 4 字节, `inv_J` 由 15 变 3。
-fn val_key(
-    k: &InstKind,
-    _defs: &HashMap<String, InstKind>,
-    dest_ty: &Type,
-) -> Option<ValKey> {
+fn val_key(k: &InstKind, _defs: &HashMap<String, InstKind>, dest_ty: &Type) -> Option<ValKey> {
     if matches!(dest_ty, Type::Array(..)) {
         return None;
     }
@@ -3947,8 +3945,7 @@ fn val_key(
             // `pr34971.c` (`(x.b<<8) + (x.b>>32)`, b 是 40 位位域): -O2 把两次读
             // 归一后移位跳过 40 位掩码, `0x10000000100 + 1` 直接与 `0x101` 比较而 abort。
             if let Type::Struct(_, fields, _, _) = obj_ty {
-                if crate::ast::find_field(fields, field)
-                    .is_some_and(|(f, _)| f.bit_width.is_some())
+                if crate::ast::find_field(fields, field).is_some_and(|(f, _)| f.bit_width.is_some())
                 {
                     return None;
                 }
@@ -3990,10 +3987,7 @@ fn inst_reads_symbol_value(k: &InstKind) -> bool {
         InstKind::Bin { l, r, .. } => hit(l) || hit(r),
         InstKind::Un { e, .. } | InstKind::Cast { e, .. } => hit(e),
         InstKind::Select {
-            cond,
-            then_,
-            else_,
-            ..
+            cond, then_, else_, ..
         } => hit(cond) || hit(then_) || hit(else_),
         _ => false,
     }
@@ -5522,12 +5516,10 @@ mod tests {
         let mut f = Function::new("g".into(), Type::Int, span.clone());
         let a = sv("_a", 0, Type::Int);
         let b = sv("_b", 0, Type::Int);
-        let read = || {
-            InstKind::Bin {
-                op: BinOp::Add,
-                l: Operand::SymAddr("g".into(), Type::Int),
-                r: Operand::Int(0),
-            }
+        let read = || InstKind::Bin {
+            op: BinOp::Add,
+            l: Operand::SymAddr("g".into(), Type::Int),
+            r: Operand::Int(0),
         };
         let addr = sv("_addr", 0, Type::Ptr(Box::new(QualType::new(Type::Int))));
         let bb = f.blocks.get_mut("entry").unwrap();
@@ -5556,10 +5548,7 @@ mod tests {
                 kind: InstKind::Call {
                     callee: Operand::SymAddr(
                         "f".into(),
-                        Type::Func(
-                            Box::new(QualType::new(Type::Void)),
-                            Vec::new(),
-                        ),
+                        Type::Func(Box::new(QualType::new(Type::Void)), Vec::new()),
                     ),
                     args: Vec::new(),
                     ret_ty: Type::Int,
@@ -5577,7 +5566,9 @@ mod tests {
         };
         gvn(&mut f);
         let insts = &f.blocks.get("entry").unwrap().insts;
-        let def = insts.iter().find(|i| i.dest.as_ref().map(|d| d.name()) == Some(b.name()));
+        let def = insts
+            .iter()
+            .find(|i| i.dest.as_ref().map(|d| d.name()) == Some(b.name()));
         match &def.expect("第二条读不见了").kind {
             InstKind::Bin { l, .. } => assert!(
                 matches!(l, Operand::SymAddr(n, _) if n == "g"),

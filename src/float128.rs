@@ -415,7 +415,7 @@ pub fn to_f80(b: &[u8; 16]) -> crate::float80::Bits {
         }
         (mant, -16494) // 次正规：mant × 2^-16494
     } else {
-        ((1u128 << 112) | mant, (exp as i64) - 16383 - 112)
+        ((1u128 << 112) | mant, exp - 16383 - 112)
     };
     let w = round_to_float(sign, h, e, 63, 16383, 16383);
     let biased = ((w >> 63) & 0x7FFF) as u16;

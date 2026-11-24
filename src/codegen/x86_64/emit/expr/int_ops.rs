@@ -554,10 +554,7 @@ impl Codegen {
         self.emit_insn(&Insn::test_rm_reg(Width::B64, dst, dst));
         // setne dst8：`0F 95 /r` 的目的在 r/m ⇒ dst>=8 需要 REX.B（编码层处理）。
         // 不用 `setne %al` 再搬：`dst` 可以是任意号（归约轴允许 dst=%rax/%rcx/…）。
-        self.emit_insn(&Insn::setcc_reg(
-            crate::codegen::x86_64::opcode::CondCode::Ne,
-            dst,
-        ));
+        self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::Ne, dst));
         // movzbq dst8, dst64：0/1 落到整个 64 位寄存器，后续按任意宽度读都对。
         self.emit_insn(&Insn::mov_ext(false, Width::B8, Width::B64, dst, dst));
     }

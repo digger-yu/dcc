@@ -99,8 +99,8 @@ impl Codegen {
                 // int a[8][6] = {14 个标量} → 每行 6 个分一组。否则每个标量会被
                 // 当成一整行 (elem_size 字节) 错铺 (pr58626.c 全局数组全零)。
                 // 与局部初始化路径 gen_init_list_at 的 group_for_brace_elision 保持一致。
-                let effective_inits;
-                if matches!(
+
+                let effective_inits = if matches!(
                     &elem_ty.base,
                     Type::Array(_, _) | Type::Struct(_, _, _, _) | Type::Union(_, _, _, _)
                 ) {
@@ -118,14 +118,14 @@ impl Codegen {
                                 && !(Self::is_char_array(&elem_ty.base)
                                     && matches!(e, Expr::String { .. })))
                     });
-                    effective_inits = if needs_elision {
+                    if needs_elision {
                         Self::group_for_brace_elision(&elem_ty.base, inits)
                     } else {
                         inits.to_vec()
-                    };
+                    }
                 } else {
-                    effective_inits = inits.to_vec();
-                }
+                    inits.to_vec()
+                };
                 let inits = &effective_inits;
                 // GNU 范围设计符的**链式**形式 `[f ... l].field = v` 等价于对
                 // k∈[f,l] 依次写 `[k].field = v`。顶层 `[f ... l] = v` 由下面的
@@ -157,7 +157,8 @@ impl Codegen {
                             out.push(it.clone());
                             continue;
                         };
-                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last)) else {
+                        let (Ok(f), Ok(l)) = (const_eval::eval(first), const_eval::eval(last))
+                        else {
                             out.push(it.clone());
                             continue;
                         };
@@ -339,7 +340,8 @@ impl Codegen {
                             // 链式设计符（`.a.b = …`）的 next subobject 在同一父对象内，
                             // 顶层 field_idx 不能简单 +1，这里保持旧行为不动。
                             if let Designator::Field(name) = designator {
-                                if let Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) = ty {
+                                if let Type::Struct(_, fs, _, _) | Type::Union(_, fs, _, false) = ty
+                                {
                                     if let Some(idx) =
                                         fs.iter().position(|f| f.name.as_str() == name.name)
                                     {
@@ -425,13 +427,13 @@ impl Codegen {
                                 // `n == 0` 的数组字段），在 release 下则回绕成一个天文数字，把
                                 // 后面的初始化元素全部吃进本字段（静默误编译）。
                                 let remaining = match &field_ty {
-                                    Some(Type::Array(elem_ty, ArraySize::Const(n))) => (elem_ty
-                                        .size()
-                                        .saturating_mul(*n))
-                                        .saturating_sub(elem_ty.size()),
-                                    _ => field_ty
-                                        .as_ref()
-                                        .map_or(0, |t| t.size().saturating_sub(sz)),
+                                    Some(Type::Array(elem_ty, ArraySize::Const(n))) => {
+                                        (elem_ty.size().saturating_mul(*n))
+                                            .saturating_sub(elem_ty.size())
+                                    },
+                                    _ => {
+                                        field_ty.as_ref().map_or(0, |t| t.size().saturating_sub(sz))
+                                    },
                                 };
                                 // 对于数组: 每个标量占 elem_size 字节
                                 if let Some(Type::Array(elem_ty, _)) = &field_ty {

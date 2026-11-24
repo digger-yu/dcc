@@ -358,7 +358,7 @@ pub fn deliver(
         apply_bindings(body, plan, &func.local_splits, params);
     }
     if dump_on() {
-        eprint!("[regalloc] {}\n", func.name);
+        eprintln!("[regalloc] {}", func.name);
         // §5.3 结构化一行计数（全语料聚合的入口）：分 callee-saved 池 / caller-saved
         // 延伸池，spill = Location::Spill 数，reuse* 来自 ranges_disjoint ∀ 判据。
         //
@@ -390,16 +390,16 @@ pub fn deliver(
             plan.stats.reuse_rejected_overlap,
         );
         for (n, r) in &plan.bindings {
-            eprint!("  bind {n} -> %{r}\n");
+            eprintln!("  bind {n} -> %{r}");
         }
         for (n, why) in &plan.rejected {
-            eprint!("  skip {n}: {why}\n");
+            eprintln!("  skip {n}: {why}");
         }
         // 量化行：Phase 0 的「值不值得干」与 Phase 5 的归属数据都从这里取（全语料聚合）。
         // §5.3 起再加 §5.3 要求的 spill / 借用深度：spill 数（=pool_full_rejects）、
         // 复用尝试 / 成功 / 因干涉被拒。前者是溢出的直接收益，后三者是借用池的利用质量。
-        eprint!(
-            "  stats cands={} poolfull={} live={} live_cands={} shareable={} nocall={} needssave={} reuse_att={} reuse_ok={} reuse_rej={}\n",
+        eprintln!(
+            "  stats cands={} poolfull={} live={} live_cands={} shareable={} nocall={} needssave={} reuse_att={} reuse_ok={} reuse_rej={}",
             plan.stats.pool_candidates,
             plan.stats.pool_full_rejects,
             plan.stats.max_live_bases,
@@ -428,11 +428,7 @@ fn post_rebuild_conflicts(plan: &Plan, rebuilt: &Block) -> Vec<(String, &'static
             Some("address-escaped")
         } else if post.asm_names.contains(base) {
             Some("inline-asm-operand")
-        } else if post
-            .infos
-            .get(base.as_str())
-            .map_or(false, |i| i.user_bound)
-        {
+        } else if post.infos.get(base.as_str()).is_some_and(|i| i.user_bound) {
             Some("already-register-asm")
         } else {
             None
@@ -746,7 +742,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         let held_by_pool: Vec<u8> = pool
             .iter()
             .enumerate()
-            .filter(|(i, _)| slot_holders.get(*i).map_or(false, |v| !v.is_empty()))
+            .filter(|(i, _)| slot_holders.get(*i).is_some_and(|v| !v.is_empty()))
             .map(|(_, (_, r))| *r)
             .collect();
         let stage_free_after = |rv: u8| -> bool {
@@ -791,7 +787,7 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
                         let ok = cv.iter().all(|cv_name| {
                             holders.iter().all(|h| {
                                 let hv = crate::ssa::liveness::versions_of_base(func, h);
-                                iv.ranges_disjoint(&[cv_name.clone()], &hv)
+                                iv.ranges_disjoint(std::slice::from_ref(cv_name), &hv)
                             })
                         });
                         if !ok && dump_on() {
@@ -1566,11 +1562,9 @@ fn volatile_touched_names(func: &Function) -> HashSet<String> {
                     src,
                     is_volatile,
                     ..
-                } => {
-                    if *is_volatile {
-                        push_op(&mut out, obj);
-                        push_op(&mut out, src);
-                    }
+                } if *is_volatile => {
+                    push_op(&mut out, obj);
+                    push_op(&mut out, src);
                 },
                 _ => {},
             }

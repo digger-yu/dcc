@@ -1220,13 +1220,13 @@ fn shape_probe_report(func: &Function) -> String {
                     .preds
                     .iter()
                     .all(|p| p.as_str() == header || body.contains(p.as_str()));
-                let head_direct = term_succs(&hb.term).iter().any(|x| *x == s);
+                let head_direct = term_succs(&hb.term).contains(&s);
                 let latch_exit = body.iter().any(|m| {
                     m != header
                         && func
                             .blocks
                             .get(m)
-                            .map(|b| term_succs(&b.term).iter().any(|x| *x == s))
+                            .map(|b| term_succs(&b.term).contains(&s))
                             .unwrap_or(false)
                 });
                 let folded = probe_fold_stub(s, func, &body);
@@ -1794,7 +1794,12 @@ fn bin_operand_ty_records_arithmetic_width_too() {
     let pbase = try_build(psrc, "p_shift").expect("指针算术形态应能进 SSA");
     for b in &pbase.block_order {
         for inst in &pbase.blocks[b].insts {
-            if let InstKind::Bin { op: BinOp::Add, l, r } = &inst.kind {
+            if let InstKind::Bin {
+                op: BinOp::Add,
+                l,
+                r,
+            } = &inst.kind
+            {
                 let operand_ty = |o: &crate::ssa::ir::Operand| -> Option<Type> {
                     match o {
                         crate::ssa::ir::Operand::Var(v) => Some(v.ty.clone()),
@@ -1802,9 +1807,8 @@ fn bin_operand_ty_records_arithmetic_width_too() {
                         _ => None,
                     }
                 };
-                let is_ptr = |o: &crate::ssa::ir::Operand| {
-                    matches!(operand_ty(o), Some(Type::Ptr(_)))
-                };
+                let is_ptr =
+                    |o: &crate::ssa::ir::Operand| matches!(operand_ty(o), Some(Type::Ptr(_)));
                 if !(is_ptr(l) || is_ptr(r)) {
                     continue;
                 }

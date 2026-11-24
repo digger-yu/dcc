@@ -1733,7 +1733,7 @@ mod tests {
         let _ = before;
         // 丢掉 parse 阶段的诊断，只留展开阶段的（用例只关心 E1125/W 的形状）。
         let mut out = Vec::new();
-        for d in diags.into_iter().skip(before.max(0)) {
+        for d in diags.into_iter().skip(before) {
             out.push(d);
         }
         (prog, out)

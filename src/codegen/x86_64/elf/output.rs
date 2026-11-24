@@ -773,12 +773,8 @@ impl Codegen {
             },
             ".byte" => {
                 for expr in Self::split_asm_args(args_str) {
-                    let (val, sym, deferred) = Self::parse_asm_data_expr(
-                        expr.trim(),
-                        locals,
-                        line_idx,
-                        numeric_label_map,
-                    );
+                    let (val, sym, deferred) =
+                        Self::parse_asm_data_expr(expr.trim(), locals, line_idx, numeric_label_map);
                     if let Some((left_label, right_label)) = deferred {
                         let data_offset = self.extra_sections[sec_idx].data.len();
                         self.deferred_pushsection_fixups
@@ -804,12 +800,8 @@ impl Codegen {
             },
             ".short" | ".word" | ".2byte" => {
                 for expr in Self::split_asm_args(args_str) {
-                    let (val, sym, deferred) = Self::parse_asm_data_expr(
-                        expr.trim(),
-                        locals,
-                        line_idx,
-                        numeric_label_map,
-                    );
+                    let (val, sym, deferred) =
+                        Self::parse_asm_data_expr(expr.trim(), locals, line_idx, numeric_label_map);
                     if let Some((left_label, right_label)) = deferred {
                         let data_offset = self.extra_sections[sec_idx].data.len();
                         self.deferred_pushsection_fixups
@@ -837,12 +829,8 @@ impl Codegen {
             },
             ".int" | ".long" | ".4byte" => {
                 for expr in Self::split_asm_args(args_str) {
-                    let (val, sym, deferred) = Self::parse_asm_data_expr(
-                        expr.trim(),
-                        locals,
-                        line_idx,
-                        numeric_label_map,
-                    );
+                    let (val, sym, deferred) =
+                        Self::parse_asm_data_expr(expr.trim(), locals, line_idx, numeric_label_map);
                     if let Some((left_label, right_label)) = deferred {
                         let data_offset = self.extra_sections[sec_idx].data.len();
                         self.deferred_pushsection_fixups
@@ -870,12 +858,8 @@ impl Codegen {
             },
             ".quad" | ".8byte" => {
                 for expr in Self::split_asm_args(args_str) {
-                    let (val, sym, deferred) = Self::parse_asm_data_expr(
-                        expr.trim(),
-                        locals,
-                        line_idx,
-                        numeric_label_map,
-                    );
+                    let (val, sym, deferred) =
+                        Self::parse_asm_data_expr(expr.trim(), locals, line_idx, numeric_label_map);
                     if let Some((left_label, right_label)) = deferred {
                         // `.quad a - b`：两个标号都在本 TU 内时求差是**绝对值**，不产生
                         // 重定位。旧写法把 deferred 丢掉，于是这类条目静默写成 0（GAS
@@ -1038,10 +1022,8 @@ impl Codegen {
         // 拉平，就退回按名字排，`__per_cpu_hot_end - __per_cpu_hot_start` 从 59 变 72，
         // `ASSERT(... <= 64, "percpu cache hot data too large")` 直接失败（实测 7.1 内核
         // `ld .tmp_vmlinux1` 卡在这一条）。gcc 给 `int` 的 percpu 变量就是 align 4。
-        let ptr_table = matches!(
-            name,
-            ".init_array" | ".fini_array" | ".preinit_array" | ".ctors" | ".dtors"
-        );
+        let ptr_table =
+            matches!(name, ".init_array" | ".fini_array" | ".preinit_array" | ".ctors" | ".dtors");
         if !is_merge && ptr_table && self.extra_sections[idx].align < 8 {
             self.extra_sections[idx].align = 8;
         }

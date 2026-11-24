@@ -80,10 +80,8 @@ impl Codegen {
         // 临时探针（DCC_DUMP_LEFTOVER）：列出「内联之后仍被直接调用」的强制内联函数，
         // 用来定位“某个调用点没能内联、于是要发射一份带 asm goto 的外带副本”的现场。
         if std::env::var_os("DCC_DUMP_LEFTOVER").is_some() {
-            let names: std::collections::HashSet<String> = top_funcs
-                .iter()
-                .map(|f| f.name.name.clone())
-                .collect();
+            let names: std::collections::HashSet<String> =
+                top_funcs.iter().map(|f| f.name.name.clone()).collect();
             for f in &top_funcs {
                 let (calls, _) = crate::ssa::passes::collect_func_refs(f, &names);
                 let mut left: Vec<&String> = calls
@@ -205,9 +203,9 @@ impl Codegen {
                     Self::collect_stmt_decls(e, out);
                 }
             },
-            Stmt::While { body, .. }
-            | Stmt::Do { body, .. }
-            | Stmt::Label { stmt: body, .. } => Self::collect_stmt_decls(body, out),
+            Stmt::While { body, .. } | Stmt::Do { body, .. } | Stmt::Label { stmt: body, .. } => {
+                Self::collect_stmt_decls(body, out)
+            },
             // `for` 的声明在 `init` 里（`for (int i = 0; ...)`）—— 漏掉它就会让
             // 一个真住在池号上的循环变量跑到计划外（实测 `-O2` 冷格外置夹具的
             // `i` 落 r12 ⇒ E1137）。
@@ -1319,31 +1317,30 @@ impl Codegen {
                 && cld_param_stores.is_empty()
             {
                 self.cur_func_do_align = true;
-                self.cur_func_anchor_off =
-                    -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
-                        temp_slots as i64,
-                        cs_slots,
-                        top_cell,
-                    );
-            }
-            let plan = crate::codegen::x86_64::abi::layout::FramePlan {
-                    temp_slots: temp_slots as i64,
+                self.cur_func_anchor_off = -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
+                    temp_slots as i64,
                     cs_slots,
                     top_cell,
-                    var_bytes,
-                    // 晚分配带（§11.23 步 3）：尺寸就是规划期那份可枚举预算。
-                    // 带为 0 的函数（一个发射期对象也没有）仍与今天逐字节相同。
-                    late_slots: self.late_slot_budget,
-                    sret_need,
-                    va_slots,
-                    static_chain_slot: sc_slot,
-                    bf_rmw_reserve: bf_rmw_reserve_honest,
-                    cx_band,
-                    vec_reserve: vec_reserve_honest,
-                    tramp_reserve: tramp_reserve_honest,
-                    stack_reserve: self.stack_reserve_bytes(),
-                    spill_slots,
-                };
+                );
+            }
+            let plan = crate::codegen::x86_64::abi::layout::FramePlan {
+                temp_slots: temp_slots as i64,
+                cs_slots,
+                top_cell,
+                var_bytes,
+                // 晚分配带（§11.23 步 3）：尺寸就是规划期那份可枚举预算。
+                // 带为 0 的函数（一个发射期对象也没有）仍与今天逐字节相同。
+                late_slots: self.late_slot_budget,
+                sret_need,
+                va_slots,
+                static_chain_slot: sc_slot,
+                bf_rmw_reserve: bf_rmw_reserve_honest,
+                cx_band,
+                vec_reserve: vec_reserve_honest,
+                tramp_reserve: tramp_reserve_honest,
+                stack_reserve: self.stack_reserve_bytes(),
+                spill_slots,
+            };
             self.frame_dump(&f.name.name, &plan);
             let layout = crate::codegen::x86_64::abi::layout::LayoutMap::resolve(&plan);
             self.frame_layout = layout;
@@ -1671,12 +1668,11 @@ impl Codegen {
             // `main`/无参分支无栈传参, 过对齐局部一旦存在就对齐帧基.
             if self.cur_func_over_align > 0 {
                 self.cur_func_do_align = true;
-                self.cur_func_anchor_off =
-                    -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
-                        temp_slots as i64,
-                        cs_slots,
-                        top_cell,
-                    );
+                self.cur_func_anchor_off = -crate::codegen::x86_64::abi::layout::LayoutMap::hdr_of(
+                    temp_slots as i64,
+                    cs_slots,
+                    top_cell,
+                );
             }
             // 包含 padding 条目, 每个占 8 字节. 使用累加器替代 O(n) 遍历.
             self.plan_late_slot_budget(f.body.as_ref(), &f.params, &f.ret_ty);
@@ -1690,24 +1686,26 @@ impl Codegen {
             let main_vec_reserve =
                 crate::codegen::x86_64::abi::layout::vec_band_reserve(self.max_vec_bytes);
             let plan = crate::codegen::x86_64::abi::layout::FramePlan {
-                    temp_slots: temp_slots as i64,
-                    cs_slots,
-                    top_cell,
-                    var_bytes,
-                    late_slots: self.late_slot_budget,
-                    sret_need,
-                    va_slots: 0,
-                    static_chain_slot: 0,
-                    bf_rmw_reserve: crate::codegen::x86_64::abi::layout::bf_rmw_band_reserve(self.bf_rmw_max_depth),
-                    cx_band: crate::codegen::x86_64::abi::layout::cx_band_reserve(
-                        self.needs_cx_band,
-                        self.max_cx_bytes,
-                    ),
-                    vec_reserve: main_vec_reserve,
-                    tramp_reserve: 0,
-                    stack_reserve: self.stack_reserve_bytes(),
-                    spill_slots,
-                };
+                temp_slots: temp_slots as i64,
+                cs_slots,
+                top_cell,
+                var_bytes,
+                late_slots: self.late_slot_budget,
+                sret_need,
+                va_slots: 0,
+                static_chain_slot: 0,
+                bf_rmw_reserve: crate::codegen::x86_64::abi::layout::bf_rmw_band_reserve(
+                    self.bf_rmw_max_depth,
+                ),
+                cx_band: crate::codegen::x86_64::abi::layout::cx_band_reserve(
+                    self.needs_cx_band,
+                    self.max_cx_bytes,
+                ),
+                vec_reserve: main_vec_reserve,
+                tramp_reserve: 0,
+                stack_reserve: self.stack_reserve_bytes(),
+                spill_slots,
+            };
             self.frame_dump(&f.name.name, &plan);
             let layout = crate::codegen::x86_64::abi::layout::LayoutMap::resolve(&plan);
             self.frame_layout = layout;

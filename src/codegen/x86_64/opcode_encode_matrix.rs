@@ -48,7 +48,7 @@ mod encode_matrix {
         match op.encode() {
             Some(b) => {
                 assert!(
-                    b.len() >= 1 && b.len() <= 16,
+                    !b.is_empty() && b.len() <= 16,
                     "{}: 字节长度异常 {}: {:02X?}",
                     ctx,
                     b.len(),

@@ -513,10 +513,22 @@ impl Codegen {
             eprintln!(
                 "[DBG-ASM] fn={} outs={} constraints={} names={} ins={}",
                 self.current_func_name,
-                outputs.iter().map(|e| format!("{}", crate::const_eval::ExprDebug(e))).collect::<Vec<_>>().join(" | "),
+                outputs
+                    .iter()
+                    .map(|e| format!("{}", crate::const_eval::ExprDebug(e)))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
                 output_constraints.join("|"),
-                output_names.iter().map(|n| n.clone().unwrap_or_default()).collect::<Vec<_>>().join("|"),
-                inputs.iter().map(|e| format!("{}", crate::const_eval::ExprDebug(e))).collect::<Vec<_>>().join(" | "),
+                output_names
+                    .iter()
+                    .map(|n| n.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|"),
+                inputs
+                    .iter()
+                    .map(|e| format!("{}", crate::const_eval::ExprDebug(e)))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
             );
         }
         // 具名匹配约束 `[name]`（GCC `"[a]"` / `"[a],m"`）：名字解析成操作数的
@@ -587,8 +599,8 @@ impl Codegen {
         let mut slots: Vec<Slot> = Vec::new();
         let mut meta: Vec<(u8, u8, bool, bool, u8)> = Vec::new(); // (reg, xmm_width, is_output, is_mem, flags_raw)
                                                                   // flags_raw: bit 0 = early_clobber
-        // 非 Ident 输出左值的写回地址：(输出下标, 驻足号, sret 帧槽)。
-        // 地址在模板之前算好；写回只 store（+ 必要时 load 一次地址），不再求值。
+                                                                  // 非 Ident 输出左值的写回地址：(输出下标, 驻足号, sret 帧槽)。
+                                                                  // 地址在模板之前算好；写回只 store（+ 必要时 load 一次地址），不再求值。
         let mut saved_addrs: Vec<(usize, Option<u8>, Option<i64>)> = Vec::new();
 
         // 解析 clobber 列表, 把被 clobber 的寄存器加入统一规划器的排除集合。
@@ -607,8 +619,7 @@ impl Codegen {
         // 实测 r12=0、CR2=0，启动期 triple fault）。
         let mem_needs_scratch = |op: &Expr, raw: &str| {
             let (_o, is_inout, _e, _m) = Self::parse_asm_constraint_flags(raw);
-            Self::asm_constraint_prefers_memory(raw, is_inout)
-                && !matches!(op, Expr::Ident { .. })
+            Self::asm_constraint_prefers_memory(raw, is_inout) && !matches!(op, Expr::Ident { .. })
         };
         // 固定寄存器约束（`a/b/c/d/S/D` 与 `{eax}` 这类显式寄存器）必须**先于**任何
         // 分配成集：除了下面给规划器 `reserve_gp`，`"m"` 操作数的地址 scratch 也
@@ -626,7 +637,10 @@ impl Codegen {
         let mut mem_scratch: Vec<Option<(u8, bool)>> =
             Vec::with_capacity(outputs.len() + inputs.len());
         for (i, op) in outputs.iter().enumerate() {
-            let raw = output_constraints.get(i).map(String::as_str).unwrap_or("=r");
+            let raw = output_constraints
+                .get(i)
+                .map(String::as_str)
+                .unwrap_or("=r");
             mem_scratch.push(if mem_needs_scratch(op, raw) {
                 // 第二项 = 是否"借号"（池内四个号全被活值占着时压栈保存后借用）。
                 Some(self.alloc_asm_mem_scratch(&clobber_gp, &fixed_gp))
@@ -665,14 +679,7 @@ impl Codegen {
         // 后面固定约束要的号（同一句 asm 两个操作数共享一个号 = 静默错值）。
         // 号码表已在 scratch 分配前算好（`fixed_regs`），与那边同一真源。
         for &(reg, is_out) in &fixed_regs {
-            planner.reserve_gp(
-                reg,
-                if is_out {
-                    AsmRegUse::Output
-                } else {
-                    AsmRegUse::Input
-                },
-            );
+            planner.reserve_gp(reg, if is_out { AsmRegUse::Output } else { AsmRegUse::Input });
         }
 
         // ===== 处理 outputs =====
@@ -1449,7 +1456,10 @@ impl Codegen {
         if !self.current_func_name.is_empty() {
             let mut dests: Vec<(usize, String, String)> = Vec::new();
             for i in 0..num_outputs {
-                let raw = output_constraints.get(i).map(String::as_str).unwrap_or("=r");
+                let raw = output_constraints
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("=r");
                 if Self::parse_asm_constraint_flags(raw).3.is_some() {
                     continue;
                 }
@@ -1647,13 +1657,32 @@ impl Codegen {
             kv.sort();
             eprintln!(
                 "[DBG-ASM]   slots={} bindings={} map={}",
-                slots.iter().map(|s| match s {
-                    Slot::Imm(t) => format!("Imm({t:?})"),
-                    Slot::Mem(t) => format!("Mem({t:?})"),
-                    Slot::Reg(r, n) => format!("Reg({r},{n})"),
-                }).collect::<Vec<_>>().join(" | "),
-                bindings.iter().map(|b| format!("reg={} out={} mem={} mm={} sa={:?}/{:?}", b.reg, b.is_output, b.is_mem, b.xmm_width, b.saved_addr_reg, b.saved_addr_slot)).collect::<Vec<_>>().join(" | "),
-                kv.iter().map(|(k, v)| format!("{k}=>{v}")).collect::<Vec<_>>().join(" "),
+                slots
+                    .iter()
+                    .map(|s| match s {
+                        Slot::Imm(t) => format!("Imm({t:?})"),
+                        Slot::Mem(t) => format!("Mem({t:?})"),
+                        Slot::Reg(r, n) => format!("Reg({r},{n})"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                bindings
+                    .iter()
+                    .map(|b| format!(
+                        "reg={} out={} mem={} mm={} sa={:?}/{:?}",
+                        b.reg,
+                        b.is_output,
+                        b.is_mem,
+                        b.xmm_width,
+                        b.saved_addr_reg,
+                        b.saved_addr_slot
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                kv.iter()
+                    .map(|(k, v)| format!("{k}=>{v}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
             );
         }
         map

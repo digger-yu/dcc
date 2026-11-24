@@ -284,11 +284,9 @@ pub fn build_dep_graph(
         match a {
             Operand::Var(v) => {
                 let b = addr_base.get(&v.name())?;
-                if user_base.contains(b) {
-                    Some(b.clone())
-                } else {
-                    Some(b.clone())
-                }
+                // 这里不做 `user_base` 过滤：`read_bases` 那边才按用户基名筛，
+                // 两侧判据不同是刻意的（写侧要覆盖全部被写过的基名）。
+                Some(b.clone())
             },
             _ => None,
         }
@@ -1744,7 +1742,7 @@ impl InstancePlan {
             return false;
         }
         // 1. 覆盖性：每个 (p,k) 出现且仅出现一次。
-        let mut seen = vec![0u8; n.checked_mul(trip).unwrap_or(usize::MAX)];
+        let mut seen = vec![0u8; n.saturating_mul(trip)];
         let got = self.flatten();
         for &(p, k) in &got {
             if p >= n || k >= trip {
@@ -1756,7 +1754,7 @@ impl InstancePlan {
             }
             seen[i] = 1;
         }
-        if seen.iter().any(|&c| c == 0) {
+        if seen.contains(&0) {
             return false;
         }
         // 2. 序恒等：与 T 序逐元素相等（不只是「非降」，而是同一个序列）。
@@ -2575,7 +2573,7 @@ pub fn plan_for_header_with(
     if lp
         .trip
         .checked_mul(lp.nodes.len().max(1))
-        .map_or(true, |n| n > MAX_PIPE_INSTANCES)
+        .is_none_or(|n| n > MAX_PIPE_INSTANCES)
     {
         return Err("trip×节点数过大：放弃流水以限制编译代价");
     }
@@ -3363,39 +3361,114 @@ pub fn apply_plan(
 fn inst_kind_same(a: &InstKind, b: &InstKind) -> bool {
     use InstKind::*;
     match (a, b) {
-        (Bin { op: oa, l: la, r: ra }, Bin { op: ob, l: lb, r: rb }) => {
-            oa == ob && la == lb && ra == rb
-        },
+        (
+            Bin {
+                op: oa,
+                l: la,
+                r: ra,
+            },
+            Bin {
+                op: ob,
+                l: lb,
+                r: rb,
+            },
+        ) => oa == ob && la == lb && ra == rb,
         (Un { op: oa, e: ea }, Un { op: ob, e: eb }) => oa == ob && ea == eb,
         (Cast { ty: ta, e: ea }, Cast { ty: tb, e: eb }) => ta == tb && ea == eb,
         (AddrOf { base: ba }, AddrOf { base: bb }) => ba == bb,
         (
-            Load { e: ea, ty: ta, is_volatile: va },
-            Load { e: eb, ty: tb, is_volatile: vb },
+            Load {
+                e: ea,
+                ty: ta,
+                is_volatile: va,
+            },
+            Load {
+                e: eb,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => ea == eb && ta == tb && va == vb,
         (
-            Store { e: ea, src: sa, is_volatile: va },
-            Store { e: eb, src: sb, is_volatile: vb },
+            Store {
+                e: ea,
+                src: sa,
+                is_volatile: va,
+            },
+            Store {
+                e: eb,
+                src: sb,
+                is_volatile: vb,
+            },
         ) => ea == eb && sa == sb && va == vb,
         (
-            IndexLoad { arr: aa, idx: ia, ty: ta, is_volatile: va },
-            IndexLoad { arr: ab, idx: ib, ty: tb, is_volatile: vb },
+            IndexLoad {
+                arr: aa,
+                idx: ia,
+                ty: ta,
+                is_volatile: va,
+            },
+            IndexLoad {
+                arr: ab,
+                idx: ib,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => aa == ab && ia == ib && ta == tb && va == vb,
         (
-            IndexStore { arr: aa, idx: ia, src: sa, ty: ta, is_volatile: va },
-            IndexStore { arr: ab, idx: ib, src: sb, ty: tb, is_volatile: vb },
+            IndexStore {
+                arr: aa,
+                idx: ia,
+                src: sa,
+                ty: ta,
+                is_volatile: va,
+            },
+            IndexStore {
+                arr: ab,
+                idx: ib,
+                src: sb,
+                ty: tb,
+                is_volatile: vb,
+            },
         ) => aa == ab && ia == ib && sa == sb && ta == tb && va == vb,
         (
-            Call { callee: ca, args: ga, ret_ty: ta },
-            Call { callee: cb, args: gb, ret_ty: tb },
+            Call {
+                callee: ca,
+                args: ga,
+                ret_ty: ta,
+            },
+            Call {
+                callee: cb,
+                args: gb,
+                ret_ty: tb,
+            },
         ) => ca == cb && ga == gb && ta == tb,
         (
-            MemberAddr { obj: oa, obj_ty: ta, field: fa, ty: ya, is_arrow: aa },
-            MemberAddr { obj: ob, obj_ty: tb, field: fb, ty: yb, is_arrow: ab },
+            MemberAddr {
+                obj: oa,
+                obj_ty: ta,
+                field: fa,
+                ty: ya,
+                is_arrow: aa,
+            },
+            MemberAddr {
+                obj: ob,
+                obj_ty: tb,
+                field: fb,
+                ty: yb,
+                is_arrow: ab,
+            },
         ) => oa == ob && ta == tb && fa == fb && ya == yb && aa == ab,
         (
-            IndexAddr { arr: aa, idx: ia, ty: ta },
-            IndexAddr { arr: ab, idx: ib, ty: tb },
+            IndexAddr {
+                arr: aa,
+                idx: ia,
+                ty: ta,
+            },
+            IndexAddr {
+                arr: ab,
+                idx: ib,
+                ty: tb,
+            },
         ) => aa == ab && ia == ib && ta == tb,
         (
             MemberLoad {
@@ -3436,8 +3509,16 @@ fn inst_kind_same(a: &InstKind, b: &InstKind) -> bool {
             },
         ) => oa == ob && ta == tb && fa == fb && sa == sb && ya == yb && va == vb && ra == rb,
         (
-            Select { cond: ca, then_: ta, else_: ea },
-            Select { cond: cb, then_: tb, else_: eb },
+            Select {
+                cond: ca,
+                then_: ta,
+                else_: ea,
+            },
+            Select {
+                cond: cb,
+                then_: tb,
+                else_: eb,
+            },
         ) => ca == cb && ta == tb && ea == eb,
         _ => false,
     }
@@ -3854,10 +3935,10 @@ fn apply_into(
             Some(k) => {
                 let want = k as i64 - if carried { 1 } else { 0 };
                 if want < 0 {
-                    return Ok(phi_pre
+                    return phi_pre
                         .get(&key)
                         .cloned()
-                        .ok_or("phi 没有 preheader 侧输入")?);
+                        .ok_or("phi 没有 preheader 侧输入");
                 }
                 let sv = inst_name
                     .get(&(q, want as usize))
@@ -4147,7 +4228,7 @@ fn apply_into(
         if name == latch || name == header {
             continue;
         }
-        if succ_names(func, &name).iter().any(|s| *s == latch) {
+        if succ_names(func, &name).contains(&latch) {
             return Err("latch 仍被其它块引用，无法摘除");
         }
     }
@@ -4341,7 +4422,7 @@ mod apply_tests {
             "preheader 只能无条件进 head（判定统一由 head 负责）"
         );
         assert!(
-            f.blocks["for.cond"].insts.len() >= 1 + p.inst.prologue.len(),
+            f.blocks["for.cond"].insts.len() > p.inst.prologue.len(),
             "preheader = 原有指令 + prologue"
         );
         assert!(f.blocks["for.end"].insts.len() >= p.inst.epilogue.len());

@@ -785,9 +785,7 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     if let Some(note) = cfg.sanitizers.accepted_only_note() {
         diags.push(Diagnostic::warn(
             "W1017",
-            format!(
-                "-fsanitize={note} 已被接受但未插桩：dcc 还没有这几类 UBSan check 的实现"
-            ),
+            format!("-fsanitize={note} 已被接受但未插桩：dcc 还没有这几类 UBSan check 的实现"),
             crate::diagnostics::Span::point(&file_name, 1, 1),
         ));
     }
@@ -900,10 +898,7 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             // 内核构建：kbuild 不会把 `<stem>.gcovrt.c` 编进来，内核也不认
             // dcc 的 .gcda 布局。改为 TU 内静态 counter，避免全树链接期
             // 出现 `__dcc_gcov_counter_inc` 未定义引用。
-            standalone: cfg
-                .defines
-                .iter()
-                .any(|(n, _)| n == "__KERNEL__"),
+            standalone: cfg.defines.iter().any(|(n, _)| n == "__KERNEL__"),
         };
         let mut gcov_unit =
             crate::profile::gcov::instrument_program(&mut prog, &file_name, &gcov_cfg);
@@ -2427,11 +2422,7 @@ fn write_emit_output(
             // P7-3: 不允许"静默跳过" —— as 缺失/失败必须作为诊断上抛。
             // 后端若没声明 GasTextOutput, codegen 侧已 E0312; 走到这里说明
             // 能力声明与本机工具链不一致 (如交叉 as 被卸), 直接报错。
-            let path = assemble_gas_text(
-                &gas_text_with_gnu_stack_note(text, cfg),
-                requested,
-                cfg,
-            )?;
+            let path = assemble_gas_text(&gas_text_with_gnu_stack_note(text, cfg), requested, cfg)?;
             eprintln!("dcc: wrote {}", path.display());
             return Ok(path);
         }
@@ -2446,7 +2437,7 @@ fn write_emit_output(
     let bytes = match emitted {
         crate::codegen::shared::asm_source::Emitted::Text(t) => {
             gas_text_with_gnu_stack_note(t, cfg).into_bytes()
-        }
+        },
         other => other.as_bytes(),
     };
     if out.to_str() == Some("-") {
@@ -2803,14 +2794,14 @@ fn emit_native_program(
     // 与 parse 阶段同一策略 —— 无错误时立即输出，否则 warning-only 场景会整个
     // 丢失（旧形状是后端的警告只参与「是否致命」的判定就被丢掉）。
     if !codegen_notes.is_empty() {
-        let dcfg = diag_cfg(&cfg);
+        let dcfg = diag_cfg(cfg);
         for d in &codegen_notes {
             if matches!(d.sev, Severity::Warning) {
                 d.print_with(&dcfg);
             }
         }
     }
-    let out = write_emit_output(&cfg.output, &emitted, cfg.emit_asm, &cfg)?;
+    let out = write_emit_output(&cfg.output, &emitted, cfg.emit_asm, cfg)?;
 
     // 自举回归对比 (与 run() 一致)
     if let Some(ref_path) = cfg.bootstrap_compare.as_ref() {
@@ -3246,7 +3237,7 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
     // 失败时也要把「这条路径怎么链」说明白：内置链接器写的是静态 ET_EXEC（无
     // PT_INTERP/DT_NEEDED），那一串 E0302 里大部分名字本来由动态链接器/libc 提供，
     // 不说清就会被误读成「宿主 cc 也链不上」。不退回到静默失败。
-    let bytes = link_result.map_err(|errs| {
+    let bytes = link_result.inspect_err(|errs| {
         if errs.iter().any(|d| d.code == "E0302") {
             eprintln!(
                 "dcc: the above unresolved symbol(s) came from the BUILT-IN linker path \
@@ -3256,7 +3247,6 @@ fn run_builtin_linker(cfg: &Config) -> Result<(), Vec<Diagnostic>> {
                  linked)"
             );
         }
-        errs
     })?;
     // tmp_guard drop 时统一清理临时 .o (链接/写输出失败路径也不例外)
     std::fs::write(&cfg.output, &bytes).map_err(|e| {
@@ -3492,7 +3482,7 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // `link::host_ld`），环境不满足时才退回 host cc —— 两条路都会自报。
     if host_ld_ok {
         if let Some(r) = try_host_ld_link(
-            &[tmp_o.clone()],
+            std::slice::from_ref(&tmp_o),
             &final_output,
             &link_libs,
             &whole_archive_libs,
@@ -3529,10 +3519,10 @@ fn run_with_host_link(mut cfg: Config) -> Result<(), Vec<Diagnostic>> {
     link_result
 }
 
-/// `elf_has_ifunc_symbols` 已随「含 IFUNC 就改道内置链接器」那条分支一起删除：
-/// 现在 `.o` 里的 IFUNC 符号带真 resolver 体（`codegen::x86_64::ifunc`），宿主 `ld`
-/// 能原生处理，不需要再靠扫 symtab 来决定链接路径。扫 symtab 那个机制本身也是个
-/// 坑：它对「有 IFUNC 符号」和「有真 resolver」不加区分，前者恰好是旧缺陷的形状。
+// `elf_has_ifunc_symbols` 已随「含 IFUNC 就改道内置链接器」那条分支一起删除：
+// 现在 `.o` 里的 IFUNC 符号带真 resolver 体（`codegen::x86_64::ifunc`），宿主 `ld`
+// 能原生处理，不需要再靠扫 symtab 来决定链接路径。扫 symtab 那个机制本身也是个
+// 坑：它对「有 IFUNC 符号」和「有真 resolver」不加区分，前者恰好是旧缺陷的形状。
 
 fn add_unique_string(v: &mut Vec<String>, value: impl Into<String>) {
     let value = value.into();

@@ -397,8 +397,7 @@ mod tests {
             sym("default_impl", STT_FUNC, 0x38, 60),
         ]);
         let err = bind_static_exec_ifuncs(&mut layout)
-            .err()
-            .expect("无 default 变体时应 Err, 不得静默绑 resolver");
+            .expect_err("无 default 变体时应 Err, 不得静默绑 resolver");
         assert_eq!(err, vec!["ifunc_func".to_string()]);
         // 符号未被就地改写
         assert_eq!(layout.symbols[1].kind, STT_GNU_IFUNC);

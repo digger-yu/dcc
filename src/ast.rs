@@ -810,9 +810,7 @@ pub enum InitItem {
 /// 匿名位域不可初始化, 不计入; 联合只占 1 个标量槽。
 pub fn init_scalar_capacity(ty: &Type) -> usize {
     match ty {
-        Type::Array(elem, ArraySize::Const(n)) => {
-            (*n).max(0) as usize * init_scalar_capacity(&elem.base)
-        },
+        Type::Array(elem, ArraySize::Const(n)) => (*n) * init_scalar_capacity(&elem.base),
         // VLA / 未知维度: 保守按 1 (调用方遇到 0/1 都不做分组)
         Type::Array(_, _) => 1,
         Type::Struct(_, fields, _, _) => fields
@@ -940,8 +938,7 @@ pub fn deduce_incomplete_array_dim(ty: Type, init: Option<&Expr>) -> Type {
     // `static char core_modes[] = { "file\npipe" "\nsocket" };` 正是这个形状，
     // `sizeof(core_modes) - 1` 变成 0，sysctl 注册时报 `core_modes No maxlen`。
     // 宽字符串（`wchar_t` = int）同一规则，按元素宽度折算个数。
-    if let (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) = (&ty, init)
-    {
+    if let (Type::Array(elem, ArraySize::Const(0)), Expr::InitList { inits, .. }) = (&ty, init) {
         if let [InitItem::Expr(Expr::String { data, .. })] = inits.as_slice() {
             if is_char_array_element(&elem.base) {
                 let elem_sz = elem.size().max(1);
@@ -1719,7 +1716,7 @@ impl Field {
     pub fn bitfield_unit_size(&self) -> usize {
         let bw = self.bit_width.unwrap_or(0);
         let end_bits = self.bit_offset + bw;
-        let needed = (end_bits as usize + 7) / 8;
+        let needed = (end_bits as usize).div_ceil(8);
         needed.max(self.ty.size()).next_power_of_two().min(8)
     }
 
@@ -2312,7 +2309,7 @@ impl Type {
                             &mut unit_bits,
                         );
                         let a = eff(f) as u128;
-                        let aligned = ((next_bit + a * 8 - 1) / (a * 8)) * (a * 8);
+                        let aligned = next_bit.div_ceil(a * 8) * (a * 8);
                         next_bit = aligned;
                         f.offset = (next_bit / 8) as usize;
                         f.bit_offset = 0;
@@ -2347,8 +2344,7 @@ impl Type {
                             );
                             let unit_bytes = u128::from(want_bits / 8);
                             // 新单元起点对齐到声明类型
-                            let aligned =
-                                ((next_bit / 8 + unit_bytes - 1) / unit_bytes) * unit_bytes;
+                            let aligned = (next_bit / 8).div_ceil(unit_bytes) * unit_bytes;
                             unit_start_bit = aligned * 8;
                             start_bit = unit_start_bit;
                             unit_bits = want_bits;
@@ -2368,8 +2364,7 @@ impl Type {
                             unit_used = bit_in_unit;
                         } else {
                             // 该单元剩余位不足: 推进到下一对齐单元
-                            let next_start_byte =
-                                ((cur_byte + unit_bytes - 1) / unit_bytes) * unit_bytes;
+                            let next_start_byte = cur_byte.div_ceil(unit_bytes) * unit_bytes;
                             unit_start_bit = next_start_byte * 8;
                             start_bit = unit_start_bit;
                             unit_bits = want_bits;
@@ -2401,7 +2396,7 @@ impl Type {
                     // 字节边界, 剩余字节仍可放本普通字段 (如 `char x; int:1..:5;
                     // short s;` 的 s 落在字节 6, 而不是单元末尾字节 8)。
                     if unit_start_bit != u128::MAX {
-                        let used_bytes = (unit_used + 7) / 8;
+                        let used_bytes = unit_used.div_ceil(8);
                         let flush_bit = (unit_start_bit + u128::from(used_bytes * 8)).max(next_bit);
                         next_bit = (flush_bit + 7) & !7;
                         unit_start_bit = u128::MAX;
@@ -2654,7 +2649,9 @@ impl Expr {
             // gcc 给 `unsigned long`，见 `.work_tmp/auto_type_probe.c` 的 a3/a4 两形），
             // 于是内核 `min()/max()` 里的 `is_signed_type(typeof(...))` 判定走错臂，
             // `__compiletime_assert_NNN` 那一族死臂折不掉（实测 `lib/kstrtox.o` 11 条）。
-            Expr::SizeofTy { .. } | Expr::SizeofExpr { .. } | Expr::AlignofTy { .. }
+            Expr::SizeofTy { .. }
+            | Expr::SizeofExpr { .. }
+            | Expr::AlignofTy { .. }
             | Expr::AlignofExpr { .. } => Type::ULong,
             // `offsetof` 自带 `result_ty`（parser 写的），跟着它走而不是另定一套。
             Expr::Offsetof { result_ty, .. } => result_ty.clone(),
@@ -2820,12 +2817,8 @@ mod tests {
                 field_align: None,
                 field_packed: false,
             };
-            ty = Type::Struct(
-                format!("L{level}"),
-                Arc::new(vec![field("a"), field("b")]),
-                8,
-                false,
-            );
+            ty =
+                Type::Struct(format!("L{level}"), Arc::new(vec![field("a"), field("b")]), 8, false);
         }
         let text = format!("{ty:?}");
         assert!(

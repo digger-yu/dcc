@@ -42,11 +42,7 @@ fn p16_dump_bounds_shared_aggregate_types() {
     let _ = fs::remove_file(&asm_path);
     let _ = fs::remove_file(&err_path);
 
-    assert!(
-        out.status.success(),
-        "夹具编译失败：{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "夹具编译失败：{}", String::from_utf8_lossy(&out.stderr));
     assert!(
         dump.contains("fn invalidate header=for.body"),
         "P16 没有接受该循环（可观测面丢失）：\n{dump}"

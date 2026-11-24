@@ -96,7 +96,7 @@ pub(super) fn loop_shape(
         };
         // 后继从 terminator 现取: `term_succs` 的文档写明 SSA pass 改过 terminator 后
         // `b.succs` 可能过期, 读旧边集会**漏掉真存在的出口边** (静默误编译的方向)。
-        if term_succs(&bb.term).iter().any(|s| *s == header) {
+        if term_succs(&bb.term).contains(&header) {
             latches.push(name.clone());
         }
     }
@@ -198,7 +198,7 @@ fn loop_exit_region(
                 if f == header || region.contains(&f) {
                     continue;
                 }
-                if !candidates.iter().any(|c| *c == f) {
+                if !candidates.contains(&f) {
                     candidates.push(f);
                 }
             }
@@ -359,7 +359,7 @@ pub(super) fn loop_exit_plan(
     for (src, tgt) in edges.iter() {
         let f = fold(tgt);
         let c = exit_class_of(&f, func, header, &region, doms);
-        if c == ExitClass::Shared && !shared.iter().any(|e| *e == f) {
+        if c == ExitClass::Shared && !shared.contains(&f) {
             shared.push(f.clone());
         }
         edge_class.push((src.clone(), tgt.clone(), c));
@@ -411,7 +411,7 @@ pub(super) fn loop_exit_plan(
             if is_eh_pad(&fs, func) {
                 continue;
             }
-            if !tail_exits.iter().any(|e| *e == fs) {
+            if !tail_exits.contains(&fs) {
                 tail_exits.push(fs);
             }
         }
@@ -459,7 +459,7 @@ pub(super) fn loop_exit_plan(
     //    落出），那条边是循环条件本身而不是体内 `break` ⇒ 不该被挡。少了这个限定会把
     //    `while(n--)` 这一整族 C 里最常见的循环踢出 SSA（相对 HEAD 的**覆盖面倒退**，实测
     //    `DCC_SSA_BAIL=1` 会报 `共享续体的循环 (f_while_kdec)`），而倒退不会让任何测试变红。
-    let header_writes_user_storage = func.blocks.get(header).map_or(false, |b| {
+    let header_writes_user_storage = func.blocks.get(header).is_some_and(|b| {
         b.insts.iter().any(|i| {
             !is_pass_hint_inst(&i.kind)
                 && i.dest

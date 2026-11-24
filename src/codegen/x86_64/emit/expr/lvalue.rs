@@ -576,14 +576,13 @@ impl Codegen {
         let vm_off_done = matches!(&target_ty, Type::Struct(_, _, _, _))
             && self.gen_vm_member_offset(&target_ty, &field.name, dst);
         // DEBUG: trace field resolution
-        if std::env::var("DCC_DEBUG_FIELD").is_ok() {
-            if field.name == "pBt"
-                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_) if s.as_str() == "Db")))
-            {
-                eprintln!("[FIELD] name={} arrow={} expr_ty={:?} target_ty={:?} field_info={:?} ty={:?} vm_off_done={}",
+        if std::env::var("DCC_DEBUG_FIELD").is_ok()
+            && (field.name == "pBt"
+                || (matches!(&expr_ty, Type::Ptr(p) if matches!(&p.base, Type::Struct(s,_,_,_) if s.as_str() == "Db"))))
+        {
+            eprintln!("[FIELD] name={} arrow={} expr_ty={:?} target_ty={:?} field_info={:?} ty={:?} vm_off_done={}",
                     field.name, is_arrow, expr_ty, target_ty,
                     field_info.as_ref().map(|f| (f.offset, format!("{:?}", f.ty))), ty, vm_off_done);
-            }
         }
         if std::env::var("DCC_DBG_NOFIELD").is_ok() && field_info.is_none() {
             eprintln!(

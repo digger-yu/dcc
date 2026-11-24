@@ -90,24 +90,83 @@ pub struct MathBuiltin {
 /// 走同一份判据；codegen 的显式分支在 match 中排在转发之前，不会被抢走。
 const REAL_BASES: &[&str] = &[
     // 三角 / 反三角 / 双曲
-    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cos", "cosh", "sin", "sinh",
-    "tan", "tanh",
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "cos",
+    "cosh",
+    "sin",
+    "sinh",
+    "tan",
+    "tanh",
     // 指数 / 对数
-    "exp", "exp2", "exp10", "expm1", "log", "log2", "log10", "log1p", "logb", "pow", "sqrt",
-    "cbrt", "hypot",
+    "exp",
+    "exp2",
+    "exp10",
+    "expm1",
+    "log",
+    "log2",
+    "log10",
+    "log1p",
+    "logb",
+    "pow",
+    "sqrt",
+    "cbrt",
+    "hypot",
     // 误差函数 / 伽马（`gamma` 与 `lgamma` 是 glibc 并存的两个老符号）
-    "erf", "erfc", "lgamma", "gamma", "tgamma",
+    "erf",
+    "erfc",
+    "lgamma",
+    "gamma",
+    "tgamma",
     // 取整（浮点返回）
-    "ceil", "floor", "round", "trunc", "nearbyint", "rint",
+    "ceil",
+    "floor",
+    "round",
+    "trunc",
+    "nearbyint",
+    "rint",
     // 分解 / 组合 / 缩放（drem/scalb/pow10/significand 是 BSD/C99 遗留名，
     // glibc 仍导出；GCC 的 `__builtin_*` 也照旧提供）
-    "frexp", "ldexp", "scalbn", "scalbln", "scalb", "remquo", "remainder", "drem", "fmod",
-    "fdim", "fmax", "fmin", "fma", "nextafter", "nexttoward", "copysign", "modf", "fabs",
-    "significand", "pow10",
+    "frexp",
+    "ldexp",
+    "scalbn",
+    "scalbln",
+    "scalb",
+    "remquo",
+    "remainder",
+    "drem",
+    "fmod",
+    "fdim",
+    "fmax",
+    "fmin",
+    "fma",
+    "nextafter",
+    "nexttoward",
+    "copysign",
+    "modf",
+    "fabs",
+    "significand",
+    "pow10",
     // Bessel
-    "j0", "j1", "jn", "y0", "y1", "yn",
+    "j0",
+    "j1",
+    "jn",
+    "y0",
+    "y1",
+    "yn",
     // C23 的 π 族
-    "sinpi", "cospi", "tanpi", "asinpi", "acospi", "atanpi", "atan2pi",
+    "sinpi",
+    "cospi",
+    "tanpi",
+    "asinpi",
+    "acospi",
+    "atanpi",
+    "atan2pi",
 ];
 
 /// 复数实参、实浮点返回的基名（复数模/幅角/实部/虚部）。
@@ -202,10 +261,9 @@ pub fn classify(bare: &str) -> Option<MathBuiltin> {
     // `llrintf` 剥 f 得 `llrint`（在表）✓。
     let (stem, suffix) = if let Some(s) = bare.strip_suffix('f') {
         (s, MathSuffix::Float)
-    } else if let Some(s) = bare.strip_suffix('l') {
-        (s, MathSuffix::LongDouble)
     } else {
-        return None;
+        let s = bare.strip_suffix('l')?;
+        (s, MathSuffix::LongDouble)
     };
     let (base, class) = lookup_exact(stem)?;
     Some(MathBuiltin {
@@ -290,20 +348,9 @@ mod tests {
 
     #[test]
     fn complex_kinds() {
-        assert_eq!(
-            result_type("__builtin_cabs"),
-            Some(Type::Double),
-            "cabs 返回实浮点"
-        );
-        assert_eq!(
-            result_type("__builtin_cabsf"),
-            Some(Type::Float),
-            "cabsf 返回 float"
-        );
-        assert!(matches!(
-            result_type("__builtin_csqrtf"),
-            Some(Type::Complex(_))
-        ));
+        assert_eq!(result_type("__builtin_cabs"), Some(Type::Double), "cabs 返回实浮点");
+        assert_eq!(result_type("__builtin_cabsf"), Some(Type::Float), "cabsf 返回 float");
+        assert!(matches!(result_type("__builtin_csqrtf"), Some(Type::Complex(_))));
         assert_eq!(
             libm_symbol("__builtin_cabs").as_deref(),
             Some("cabs"),

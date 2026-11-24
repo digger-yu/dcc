@@ -99,13 +99,23 @@ int main(void) {
     let gcc = run_gcc_cross_check("a1-equiv", SRC);
     for (lvl, tag) in [("-O0", "O0"), ("-O1", "O1"), ("-O2", "O2"), ("-O3", "O3")] {
         for (rules, name) in [(A1_ON, "a1"), (DEF_NOW, "base")] {
-            let (o, e) = run_compile_and_run_env(&format!("a1-{tag}-{name}"), SRC, &[lvl], &[("DCC_BLOCKOPT_RULES", rules)]);
-            assert!(o.status.success(), "{lvl}/{name} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
+            let (o, e) = run_compile_and_run_env(
+                &format!("a1-{tag}-{name}"),
+                SRC,
+                &[lvl],
+                &[("DCC_BLOCKOPT_RULES", rules)],
+            );
+            assert!(
+                o.status.success(),
+                "{lvl}/{name} 编译失败: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             assert_eq!(run_exe(&e), gcc, "{lvl} 开 {name} 档算出与 gcc 不同的结果");
         }
     }
     // 门控不变量：关 A1 必须与今天逐字节相同（否则 5454 组合的门关档就漂了）。
-    let base = compile_asm_text_with_env("a1-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("a1-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a1 = compile_asm_text_with_env("a1-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A1_ON)]).0;
     let (b, a) = (frame_loads_in_asm(&base), frame_loads_in_asm(&a1));
     assert!(
@@ -128,7 +138,8 @@ int run(int n) {
 }
 int main(void) { return run(3) == 106 ? 0 : 1; }
 "#;
-    let base = compile_asm_text_with_env("a2-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("a2-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a2 = compile_asm_text_with_env("a2-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A2_ON)]).0;
     let gcc = run_gcc_cross_check("a2-equiv", SRC);
     assert_eq!(run_exe_and_check("a2-run", SRC, A2_ON), gcc, "A2 开着就算错值");
@@ -187,7 +198,12 @@ int main(void) { return join(1, 3) + join(2, 5) + join(7, 9) >= -3 ? 0 : 1; }
     // 值判据：与 gcc 交叉对拍，两臂都要对。
     let gcc = run_gcc_cross_check("a2j-equiv", SRC);
     for (rules, tag) in [(DEF_NOW, "off"), (A2_ON, "on")] {
-        let (o, e) = run_compile_and_run_env(&format!("a2j-{tag}"), SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", rules)]);
+        let (o, e) = run_compile_and_run_env(
+            &format!("a2j-{tag}"),
+            SRC,
+            &["-O2"],
+            &[("DCC_BLOCKOPT_RULES", rules)],
+        );
         assert!(o.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(run_exe(&e), gcc, "{tag} 档与 gcc 结果不同");
     }
@@ -207,12 +223,13 @@ int run(int n) {
 }
 int main(void) { return run(3) != 0 ? 0 : 1; }
 "#;
-    let base = compile_asm_text_with_env("lh-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let base =
+        compile_asm_text_with_env("lh-base", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let a2 = compile_asm_text_with_env("lh-a2", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A2_ON)]).0;
     let body = |t: &str| {
         t.split_inclusive("\nrun:")
             .nth(1)
-            .map(|s| frame_loads_in_asm(s))
+            .map(frame_loads_in_asm)
             .unwrap_or_else(|| panic!("夹具里没有 run 的函数体"))
     };
     assert_eq!(
@@ -263,7 +280,8 @@ int main(void) {
 fn nonlocal_home_longjmp_ext() {
     // 正面判据：含 `__builtin_setjmp` 的函数必须落进 returns_twice 影响域（被拉出 SSA）。
     // 红法：从 `RETURNS_TWICE_NAMES` 删掉这两个名字 ⇒ 下面那句 assert 立即变红。
-    let (_, err) = compile_asm_text_with_env("lj-bail", LONGJMP_SRC, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (_, err) =
+        compile_asm_text_with_env("lj-bail", LONGJMP_SRC, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     assert!(
         err.contains("SSA bail: returns_twice cone (main)"),
         "__builtin_setjmp 没被认成二次返回点，因此它的接收帧仍可绑 caller-saved 家，\n\
@@ -274,7 +292,8 @@ fn nonlocal_home_longjmp_ext() {
 static int mark(int v) { return v + 1; }
 int main(void) { int acc = 7; acc = acc + mark(acc); return acc == 15 ? 0 : 1; }
 "#;
-    let (_, err_plain) = compile_asm_text_with_env("plain-bail", PLAIN, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (_, err_plain) =
+        compile_asm_text_with_env("plain-bail", PLAIN, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     assert!(
         !err_plain.contains("returns_twice cone (main)"),
         "不含二次返回点的普通函数也被拉出了影响域 ⇒ 认得判据发成了「全部拒绝」"
@@ -355,7 +374,11 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
         s.lines()
             .filter(|l| l.contains("regionstat"))
             .filter_map(|l| l.split(key).nth(1))
-            .filter_map(|t| t.trim_start_matches('=').split(|c: char| !c.is_ascii_digit()).next())
+            .filter_map(|t| {
+                t.trim_start_matches('=')
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+            })
             .map(|v| v.parse::<u64>().unwrap_or(0))
             .sum()
     };
@@ -401,13 +424,11 @@ int main(void) { return wide(2) > 0 ? 0 : 1; }
         let r = run_exe_and_check(&format!("a3-{tag}"), SRC, rules);
         assert_eq!(r, gcc, "{tag} 档与 gcc 结果不同");
     }
-    let off = compile_asm_text_with_env("a3-off", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
+    let off =
+        compile_asm_text_with_env("a3-off", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", DEF_NOW)]).0;
     let on = compile_asm_text_with_env("a3-on", SRC, &["-O2"], &[("DCC_BLOCKOPT_RULES", A3_ON)]).0;
     let (a, b) = (frame_loads_in_asm(&off), frame_loads_in_asm(&on));
-    assert!(
-        b <= a,
-        "开 A3 帧载入变多了（关 {a} / 开 {b}）：容量淘汰不能新增任何一次访存"
-    );
+    assert!(b <= a, "开 A3 帧载入变多了（关 {a} / 开 {b}）：容量淘汰不能新增任何一次访存");
 }
 
 /// 方案 §4.4：`-g` 下的位置必须能分段（loclist），而区内家不得依赖它。
@@ -505,11 +526,17 @@ int main(void) { return run(5) > 0 ? 0 : 1; }
     );
     // 值判据：开与关、带不带 -g 都算得与 gcc 一样。
     let gcc = run_gcc_cross_check("g-loc-equ", SRC);
-    for (tag, flags, knob) in
-        [("g0", &["-O2", "-g"][..], "1"), ("g1", &["-O2", "-g"][..], "0"), ("g2", &["-O2"][..], "1")]
-    {
-        let (o, e) =
-            run_compile_and_run_env(&format!("g-loc-{tag}"), SRC, flags, &[("DCC_REGION_HOME", knob)]);
+    for (tag, flags, knob) in [
+        ("g0", &["-O2", "-g"][..], "1"),
+        ("g1", &["-O2", "-g"][..], "0"),
+        ("g2", &["-O2"][..], "1"),
+    ] {
+        let (o, e) = run_compile_and_run_env(
+            &format!("g-loc-{tag}"),
+            SRC,
+            flags,
+            &[("DCC_REGION_HOME", knob)],
+        );
         assert!(o.status.success(), "{tag} 编译失败: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(run_exe(&e), gcc, "{tag} 档与 gcc 结果不同");
     }
@@ -587,7 +614,12 @@ int main(void) { return run(3) == 8 ? 0 : 1; }
         !loc_line.is_empty(),
         "在 `.debug_info` 里找不到局部 `v` 的 DIE（那等于 -g 下这个变量根本来就不存在）。\n\
          dump 开头：\n{}",
-        lines.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        lines
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(
         loc_line.contains("DW_OP_fbreg") && !loc_line.contains("DW_OP_reg"),
@@ -672,8 +704,7 @@ int main(void) { return 0; }
 
 #[test]
 fn nested_call_sites_are_16_byte_aligned() {
-    let (out, asm) =
-        run_asm_output_test_flags("nested-call-align", NESTED_CALL_ALIGN_SRC, "-O1");
+    let (out, asm) = run_asm_output_test_flags("nested-call-align", NESTED_CALL_ALIGN_SRC, "-O1");
     assert!(
         out.status.success(),
         "dcc -O1 -S 失败: {}",
@@ -688,11 +719,12 @@ fn nested_call_sites_are_16_byte_aligned() {
         "预期 f 里两次调用（内层 lasterr + 外层 logerr），实际 {} 次:\n{body}",
         offs.len()
     );
-    let bad: Vec<i64> = offs.iter().copied().filter(|o| o.rem_euclid(16) != 0).collect();
-    assert!(
-        bad.is_empty(),
-        "call 处 rsp 未 16 对齐（偏移 {bad:?}；合法值只有 0）:\n{body}"
-    );
+    let bad: Vec<i64> = offs
+        .iter()
+        .copied()
+        .filter(|o| o.rem_euclid(16) != 0)
+        .collect();
+    assert!(bad.is_empty(), "call 处 rsp 未 16 对齐（偏移 {bad:?}；合法值只有 0）:\n{body}");
 }
 
 // ============================================================================
@@ -840,7 +872,8 @@ int main(void){
     for flags in [&["-O0"][..], &["-O1"][..], &["-O2"][..], &["-O3"][..]] {
         let code = run_gcc_cross_check_opt("switch-case-deep-expr", SRC, flags);
         assert_eq!(
-            code, 0,
+            code,
+            0,
             "switch-case-deep-expr [{}]: case 体里的深表达式结果错（scratch 槽压到了参数）",
             flags.join(" ")
         );

@@ -570,7 +570,7 @@ mod tests {
             while let Some(r) = bank.alloc_temp() {
                 assert_ne!(r, bound, "{bound} 已被变量的家占用");
             }
-            let mut got: Vec<u8> = bank.pool().iter().copied().collect();
+            let mut got: Vec<u8> = bank.pool().to_vec();
             got.remove(step);
             // 其余三个按升序被发完
             assert_eq!(

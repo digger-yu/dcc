@@ -310,7 +310,10 @@ fn encode_type(out: &mut Vec<u8>, t: &ValueType) {
             encode_type(out, inner);
         },
         ValueType::Imaginary(inner) => {
-            out.push(9);
+            // 10，不是 9：9 已经是 `Float128`（无载荷），两者共用标签会让解码侧
+            // 第一条 `9 =>` 吃掉 Imaginary 的载荷字节并把类型认成 Float128
+            // （`match_overlapping_arm` 抓到的就是这个真 bug）。
+            out.push(10);
             encode_type(out, inner);
         },
     }
@@ -603,7 +606,7 @@ fn decode_type(data: &[u8], cur: &mut usize) -> Result<ValueType, String> {
             let inner = decode_type(data, cur)?;
             Ok(ValueType::Complex(Box::new(inner)))
         },
-        9 => {
+        10 => {
             let inner = decode_type(data, cur)?;
             Ok(ValueType::Imaginary(Box::new(inner)))
         },

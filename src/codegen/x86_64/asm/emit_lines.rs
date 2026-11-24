@@ -332,29 +332,17 @@ impl Codegen {
             // x87 算术 (单操作数: st(i) 或内存)；`s` 后缀 D8 /n，`l` 后缀 DC /n：
             //   fadds=D8 /0 faddl=DC /0  fmuls=D8 /1 fmull=DC /1
             //   fsubs=D8 /4 fsubl=DC /4  fdivs=D8 /6 fdivl=DC /6
-            "fadd" | "fadds" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 0, false)
-            },
+            "fadd" | "fadds" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 0, false),
             "faddl" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 0, false),
-            "fmul" | "fmuls" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 1, false)
-            },
+            "fmul" | "fmuls" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 1, false),
             "fmull" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 1, false),
-            "fsub" | "fsubs" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 4, false)
-            },
+            "fsub" | "fsubs" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 4, false),
             "fsubl" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 4, false),
-            "fsubr" | "fsubrs" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 5, false)
-            },
+            "fsubr" | "fsubrs" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 5, false),
             "fsubrl" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 5, false),
-            "fdiv" | "fdivs" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 6, false)
-            },
+            "fdiv" | "fdivs" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 6, false),
             "fdivl" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 6, false),
-            "fdivr" | "fdivrs" if ops.len() == 1 => {
-                self.emit_asm_x87_mem(&ops[0], 0xD8, 7, false)
-            },
+            "fdivr" | "fdivrs" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xD8, 7, false),
             "fdivrl" if ops.len() == 1 => self.emit_asm_x87_mem(&ops[0], 0xDC, 7, false),
             // x87 双精度内存算术
             "fadd" | "fadds" | "faddl" if ops.len() == 2 => {
@@ -829,7 +817,8 @@ impl Codegen {
                     if *bits == 16 {
                         self.emit_insn(&Insn::raw(&[0x66]));
                     }
-                    let rex = 0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
+                    let rex =
+                        0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
                     if rex != 0x40 {
                         self.emit_insn(&Insn::raw(&[rex]));
                     }
@@ -880,7 +869,8 @@ impl Codegen {
                     if *bits == 16 {
                         self.emit_insn(&Insn::raw(&[0x66]));
                     }
-                    let rex = 0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
+                    let rex =
+                        0x40 | if *bits == 64 { 0x08 } else { 0 } | if *d >= 8 { 0x01 } else { 0 };
                     if rex != 0x40 {
                         self.emit_insn(&Insn::raw(&[rex]));
                     }
@@ -1895,16 +1885,7 @@ impl Codegen {
             // vpshufb xmm1, xmm2, xmm3/m128 : VEX.NDS.66.0F38.W0 00 /r；zmm 走 EVEX。
             "vpshufb" if ops.len() == 3 => {
                 if Self::asm_any_zmm(&ops) {
-                    self.emit_asm_evex_3op(
-                        &ops[0],
-                        &ops[1],
-                        &ops[2],
-                        512,
-                        1,
-                        2,
-                        0x00,
-                        0,
-                    )
+                    self.emit_asm_evex_3op(&ops[0], &ops[1], &ops[2], 512, 1, 2, 0x00, 0)
                 } else {
                     self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x00, 2, false)
                 }
@@ -3127,9 +3108,7 @@ impl Codegen {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x37, 2, false)
             },
             // vptest : VEX.128/256.66.0F38.WIG 17 /r（置 ZF/CF，不写目标寄存器）
-            "vptest" if ops.len() == 2 => {
-                self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x17, 0)
-            },
+            "vptest" if ops.len() == 2 => self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x17, 0),
 
             // === AVX mov 指令 (256-bit) ===
             "vmovaps" if ops.len() == 2 => {
@@ -3572,14 +3551,30 @@ impl Codegen {
             "pmulhw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE5),
             "pmullw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xD5),
             "pmulhrw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0xE5), // pmulhrw 是 pmulhw 的别名
-            "psllw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF1, 0x71, 6),
-            "psrlw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD1, 0x71, 2),
-            "psraw" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE1, 0x71, 4),
-            "pslld" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF2, 0x72, 6),
-            "psrld" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD2, 0x72, 2),
-            "psrad" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE2, 0x72, 4),
-            "psllq" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF3, 0x73, 6),
-            "psrlq" if ops.len() == 2 => self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD3, 0x73, 2),
+            "psllw" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF1, 0x71, 6)
+            },
+            "psrlw" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD1, 0x71, 2)
+            },
+            "psraw" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE1, 0x71, 4)
+            },
+            "pslld" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF2, 0x72, 6)
+            },
+            "psrld" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD2, 0x72, 2)
+            },
+            "psrad" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xE2, 0x72, 4)
+            },
+            "psllq" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xF3, 0x73, 6)
+            },
+            "psrlq" if ops.len() == 2 => {
+                self.emit_asm_packed_shift(&ops[0], &ops[1], 0xD3, 0x73, 2)
+            },
             "psrldq" if ops.len() == 2 => match &ops[0] {
                 AsmOperand::Imm(v) => self.emit_asm_packed_shift_imm(*v, &ops[1], 0x73, 3),
                 _ => self.asm_reject("psrldq needs imm8, xmm"),
@@ -3996,10 +3991,7 @@ impl Codegen {
             // 编码函数（emit_asm_alu / emit_asm_test / emit_asm_unary_rm / emit_asm_imul2），
             // 不新开编码路径。只兜确定存在该宽度形式的四族（ALU、单操作数组、
             // 双操作数 imul）；其余仍落到下面那条拒收——宁可报错也不能发宽度错的指令。
-            m if !m.is_empty()
-                && ops.len() <= 2
-                && Self::asm_width_suffix(m).is_some() =>
-            {
+            m if !m.is_empty() && ops.len() <= 2 && Self::asm_width_suffix(m).is_some() => {
                 let (base, bits) = Self::asm_width_suffix(m).unwrap_or((m, 32));
                 let handled = match (base, ops.len()) {
                     ("add", 2) => {

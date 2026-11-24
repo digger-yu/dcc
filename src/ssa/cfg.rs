@@ -431,8 +431,9 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
     let mut visited: HashSet<&str> = HashSet::new();
     visited.insert(EXIT);
     let mut stack: Vec<(&str, usize)> = vec![(EXIT, 0)];
-    loop {
-        let Some(&(n, idx)) = stack.last() else { break };
+    // `last().copied()`：`(&str, usize)` 是 Copy，先取值再匹配，循环体里
+    // `stack.last_mut()` / `stack.pop()` 就不会和循环条件里的借用打架。
+    while let Some((n, idx)) = stack.last().copied() {
         let children: &[&str] = match rev.get(n) {
             Some(v) => v.as_slice(),
             None => &[],
@@ -481,7 +482,7 @@ pub(super) fn compute_ipdoms(func: &Function) -> HashMap<String, String> {
                 }
                 cand = Some(match cand {
                     None => *p,
-                    Some(x) => intersect_post_dom(x, *p, &idom, &num),
+                    Some(x) => intersect_post_dom(x, p, &idom, &num),
                 });
             }
             if let Some(d) = cand {

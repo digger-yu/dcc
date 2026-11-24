@@ -264,9 +264,9 @@ impl Codegen {
         // 诊断（`DCC_TRACE_VM=<字段名子串>`，空值 = 全部）：记录 VM struct
         // 成员访问究竟走了运行时偏移还是退回静态偏移，以及退回的原因。
         // 只写 stderr、不进产物；未设置环境变量时零副作用。
-        let trace = std::env::var("DCC_TRACE_VM").ok().filter(|p| {
-            p.is_empty() || field_name.contains(p.as_str())
-        });
+        let trace = std::env::var("DCC_TRACE_VM")
+            .ok()
+            .filter(|p| p.is_empty() || field_name.contains(p.as_str()));
         if let Some(p) = &trace {
             let tag = match ty {
                 Type::Struct(t, _, _, packed) | Type::Union(t, _, _, packed) => {

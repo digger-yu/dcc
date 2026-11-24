@@ -340,9 +340,8 @@ impl Codegen {
                 _ => None,
             }
         };
-        let is_fp_cand = |t: &Type| {
-            matches!(t, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
-        };
+        let is_fp_cand =
+            |t: &Type| matches!(t, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
         let inner_ty = match (cand(&l.ty()), cand(&r.ty())) {
             (Some(a), Some(b)) => {
                 // C99 6.3.1.8: 浮点类别优先于整数 (整数操作数提升到浮点
@@ -373,8 +372,14 @@ impl Codegen {
             // AST 的 int 布局在 result_off+4 读 imag → 垃圾
             // (compat 11/12 号 `t = g + 1` 虚部 255、比较整槽含地址位,
             // Scc2/Scs2 全 F; `y + 1` 实参比较同错)。提升唯一真源放这里。
-            Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 | Type::Char16
-            | Type::Short | Type::UShort => Type::Int,
+            Type::Bool
+            | Type::Char
+            | Type::SChar
+            | Type::UChar
+            | Type::Char8
+            | Type::Char16
+            | Type::Short
+            | Type::UShort => Type::Int,
             other => other,
         };
         let inner_sz = inner_ty.size() as i64;
@@ -1160,10 +1165,7 @@ impl Codegen {
         // 虚数字面量 (4.0i / 3j): 实部+虚部都来自字面量, 通用路径
         // (gen_expr 后只存实部并清零虚部) 无法表达, 直接分存两分量
         if let Expr::ComplexLit { real, imag, .. } = init {
-            if matches!(
-                inner,
-                Type::Float | Type::Double | Type::LongDouble | Type::Float128
-            ) {
+            if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
                 self.gen_float_imm_load(*real, inner);
                 self.gen_float_store_at(off, inner);
                 self.gen_float_imm_load(*imag, inner);
@@ -1232,10 +1234,7 @@ impl Codegen {
         // 旧实现信任 gen_expr 后实部在 xmm0 — 对 binop/字面量成立
         // (尾部重载), 对 sret Call 返回 (Memory 类, xmm0 未定义)
         // 不成立: rr = cl2(x) 实部被垃圾污染 (B 打印 0.0)。
-        if matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        ) {
+        if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             let result_off = self.complex_result_off();
             if init_is_complex {
                 // 读取宽度按源内型: 产出端 (binop 等) 按运算 inner 写
@@ -1340,10 +1339,7 @@ impl Codegen {
         // 标量初始化保持清零
         let imag_base = off + inner_sz;
         let imag_bytes = inner_sz as usize;
-        if matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        ) {
+        if matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
             if init_is_complex {
                 self.gen_complex_imag_into_xmm0(init, inner);
             } else {
@@ -2226,9 +2222,9 @@ impl Codegen {
                 },
                 &[],
             )); // mov [rsp+0], rdi
-            // 虚部在 rax (add rax, r8 之后), 旧写法这里也写 rdi ——
-            // `_Complex long` 乘法虚部恒等于实部
-            // (cc5: lm = 2999999992,2999999992 应为 ...,4000000006)。
+                // 虚部在 rax (add rax, r8 之后), 旧写法这里也写 rdi ——
+                // `_Complex long` 乘法虚部恒等于实部
+                // (cc5: lm = 2999999992,2999999992 应为 ...,4000000006)。
             self.emit_insn(&Insn::mov_rm_mem(
                 false,
                 crate::codegen::shared::asm_operand::Width::B64,
@@ -2395,8 +2391,8 @@ impl Codegen {
                 8,
             )); // add eax, r8d (imag)
                 // 存回 (截断到分量宽度): real 在 edi, imag 在 eax。
-            // 旧实现三个宽度分支的第二个 store 都写 edi —— 虚部
-            // 恒等于实部 (cc4: `_Complex char * 3` 输出 6,6 而非 6,0)。
+                // 旧实现三个宽度分支的第二个 store 都写 edi —— 虚部
+                // 恒等于实部 (cc4: `_Complex char * 3` 输出 6,6 而非 6,0)。
             let w = Self::int_complex_component_width(inner_sz);
             self.emit_insn(&Insn::mov_rm_mem(false, w, 7, 4, 0));
             self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 4, inner_sz as i32));
@@ -2499,10 +2495,7 @@ impl Codegen {
             // 标量: __real__ = 自身, __imag__ = 0
             if is_real {
                 self.gen_expr(e, dst);
-            } else if matches!(
-                ty,
-                Type::Float | Type::Double | Type::LongDouble | Type::Float128
-            ) {
+            } else if matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128) {
                 self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Xorps, SimdWidth::PS, 0, 0));
             // xorps xmm0, xmm0
             } else {
@@ -2511,10 +2504,8 @@ impl Codegen {
             return;
         }
         let inner_sz = inner.size() as i64;
-        let is_float = matches!(
-            inner,
-            Type::Float | Type::Double | Type::LongDouble | Type::Float128
-        );
+        let is_float =
+            matches!(inner, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
         // 分量在变量/字段内存中的偏移: 统一连续布局, 虚部槽 = off+inner_sz
         // (旧 LongDouble 向后 -8-inner_sz 与整体拷贝窗口 [off, off+size) 错位)
         let part_off = if is_real { 0 } else { inner_sz };
@@ -3740,12 +3731,6 @@ impl Codegen {
         self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, 0));
         self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 13, result_off as i32));
         self.emit_insn(&Insn::mov_rm_mem(true, w, 0, 4, inner_sz as i32));
-        self.emit_insn(&Insn::mov_rm_mem(
-            false,
-            w,
-            0,
-            13,
-            (result_off + inner_sz) as i32,
-        ));
+        self.emit_insn(&Insn::mov_rm_mem(false, w, 0, 13, (result_off + inner_sz) as i32));
     }
 }

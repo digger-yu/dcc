@@ -582,12 +582,12 @@ fn bound_flow(s: &Stmt, want_continue: bool) -> bool {
         } => {
             expr_has_loop_control(cond, want_continue)
                 || stmt(then_)
-                || else_.as_ref().map_or(false, |e| stmt(e))
+                || else_.as_ref().is_some_and(|e| stmt(e))
         },
         Stmt::For { init, .. } => {
             // 内层循环屏蔽 break; continue 在 for-init (声明) 里不可能出现。
             if want_continue {
-                init.as_ref().map_or(false, |i| stmt(i))
+                init.as_ref().is_some_and(|i| stmt(i))
             } else {
                 false
             }
@@ -614,10 +614,7 @@ fn bound_flow(s: &Stmt, want_continue: bool) -> bool {
 
 /// 表达式里的 `break`/`continue` 只能来自语句表达式 `({...})` —— 保守报「有」。
 fn expr_has_loop_control(e: &Expr, _want_continue: bool) -> bool {
-    match e {
-        Expr::StmtExpr { .. } => true,
-        _ => false,
-    }
+    matches!(e, Expr::StmtExpr { .. })
 }
 
 /// 判断 switch 的 case 值是否密集 (适合跳转表优化).

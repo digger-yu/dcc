@@ -1074,16 +1074,8 @@ impl Codegen {
             // 逐元素 stride: 向量操作数按 lane 前移; 标量只物化一份, 每个 lane
             // 复用同一槽。若对标量也加 lane 偏移, 从第 2 个 lane 起读到槽外
             // (pr116037: `x + vv` 只有 v[0] 正确)。
-            let l_eo = if l_is_vec {
-                (i as i64) * (elem_size as i64)
-            } else {
-                0
-            };
-            let r_eo = if r_is_vec {
-                (i as i64) * (elem_size as i64)
-            } else {
-                0
-            };
+            let l_eo = if l_is_vec { (i as i64) * (elem_size as i64) } else { 0 };
+            let r_eo = if r_is_vec { (i as i64) * (elem_size as i64) } else { 0 };
             // 加载操作数到 GP 寄存器对:
             // rax:rdx = left (low:high), rcx:r8 = right (low:high)
             self.load_stack(0, l_off + l_eo); // rax = left low 64-bit

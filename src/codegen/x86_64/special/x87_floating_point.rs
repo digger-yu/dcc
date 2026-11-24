@@ -507,7 +507,14 @@ impl Codegen {
         self.gen_float_cmp_x87_core(op, ty, l, r, false);
     }
 
-    fn gen_float_cmp_x87_core(&mut self, op: BinOp, ty: &Type, l: &Expr, r: &Expr, signaling: bool) {
+    fn gen_float_cmp_x87_core(
+        &mut self,
+        op: BinOp,
+        ty: &Type,
+        l: &Expr,
+        r: &Expr,
+        signaling: bool,
+    ) {
         let is_ld = matches!(ty, Type::LongDouble);
         // 固定 16 字节: 既够装 tbyte, 又保证嵌套求值里 `call` 时 rsp 仍 16 字节对齐
         // （旧代码非 ld 时用 8, 会在比较表达式含调用时把对齐破坏给被调方）。
@@ -535,13 +542,13 @@ impl Codegen {
         }
         self.emit_insn(&Insn::add_rsp_imm(save_bytes as i64)); // add rsp, 16
                                                                // 现在 st(0) = l, st(1) = r
-        // fcomip/fucomip st(0), st(1): 比较 st(0) vs st(1), 设置 EFLAGS, 弹出 st(0)
+                                                               // fcomip/fucomip st(0), st(1): 比较 st(0) vs st(1), 设置 EFLAGS, 弹出 st(0)
         self.emit_insn(&Insn::x87_fixed(0xDF, if signaling { 0xF1 } else { 0xE9 }));
-                                                      // 实测（fnstsw 读 TOP 位）：FUCOMIP 只弹**一次**，
-                                                      // 弹出的是左操作数，右操作数仍留在 st(0)。不弹掉它，
-                                                      // 每个浮点比较就漏一层 x87 栈（8 层后溢出成静默错值，
-                                                      // 表现为“前 7 次比较正确、第 8 次开始全错”）。
-                                                      // `fstp st(0)` 不修改 EFLAGS，所以可以安全放在 setcc 之前。
+        // 实测（fnstsw 读 TOP 位）：FUCOMIP 只弹**一次**，
+        // 弹出的是左操作数，右操作数仍留在 st(0)。不弹掉它，
+        // 每个浮点比较就漏一层 x87 栈（8 层后溢出成静默错值，
+        // 表现为“前 7 次比较正确、第 8 次开始全错”）。
+        // `fstp st(0)` 不修改 EFLAGS，所以可以安全放在 setcc 之前。
         self.emit_x87_fstp_st0();
         self.emit_x87_setcc_flags(op);
     }

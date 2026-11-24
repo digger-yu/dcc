@@ -192,7 +192,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             if i < 0 {
                 return Ok(ConstValue::Int(0));
             }
-            let size = elem_ty.size().max(1).min(8);
+            let size = elem_ty.size().clamp(1, 8);
             let off = (i as usize).saturating_mul(size);
             if off >= data.len() {
                 return Ok(ConstValue::Int(0));
@@ -429,9 +429,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                     // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
                     // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
                     // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
-                    ConstValue::Str { .. } | ConstValue::Addr { .. } => {
-                        Ok(ConstValue::Int(0))
-                    },
+                    ConstValue::Str { .. } | ConstValue::Addr { .. } => Ok(ConstValue::Int(0)),
                     _ => Err(ConstEvalError::NotConstant),
                 },
                 UnOp::BitNot => match v {
@@ -644,9 +642,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
                 // （`opt_float_truth_condition.c` 的 while_d 返回 0）。
                 Err(_) => match eval_full(cond, fenv_access) {
                     Ok(
-                        ConstValue::Addr { .. }
-                        | ConstValue::Str { .. }
-                        | ConstValue::Bytes { .. },
+                        ConstValue::Addr { .. } | ConstValue::Str { .. } | ConstValue::Bytes { .. },
                     ) => true,
                     Ok(_) => return Err(ConstEvalError::NotConstant),
                     Err(e) => return Err(e),
@@ -1149,7 +1145,7 @@ fn literal_string_bytes(e: &Expr) -> Result<Option<Vec<u8>>, ConstEvalError> {
 /// C 的 `strcmp`/`strncmp` 在对**常量字符串**求值：按无符号字节比，返回第一个不同处
 /// 的差（比较到 NUL 就停），与 glibc/gcc 的折叠结果同口径。
 fn c_strcmp(a: &[u8], b: &[u8], n: Option<u128>) -> i128 {
-    let limit = n.unwrap_or(u128::MAX) as u128;
+    let limit = n.unwrap_or(u128::MAX);
     for i in 0..limit {
         let idx = i as usize;
         // 超出实际长度就是已经跑进结尾 NUL 之后，按 0 参比（两边一致时自然提前终止）。
@@ -1404,7 +1400,8 @@ fn eval_stmt_expr_block(block: &Block) -> Result<ConstValue, ConstEvalError> {
                 other => Err(se_reject("末项不是表达式语句", other)),
             };
         }
-        let step = interp_block_item(&items[i], i, &mut env, &mut locals, &top_labels, false, &mut steps)?;
+        let step =
+            interp_block_item(&items[i], i, &mut env, &mut locals, &top_labels, false, &mut steps)?;
         i = match step {
             Step::Next => i + 1,
             // 只许前跳：后跳意味着回路，不是直线程序。
@@ -1530,7 +1527,11 @@ fn interp_block_item(
                 // `pts_feature(&pts, PT_FEAT_DMA_INCOHERENT) && !pt_test_sw_bit_acquire(&pts, …)`
                 // 塌不掉 ⇒ `drivers/iommu/generic_pt/fmt/iommu_amdv1.o` 把只有声明、没有
                 // 定义的 `__pt_no_sw_bit` 留到链接期（`gcc -O2` 不留）。
-                Err(_) if v.cleanup_fn.is_none() && v.register_name.is_none() && init_is_pure_read(init) => {
+                Err(_)
+                    if v.cleanup_fn.is_none()
+                        && v.register_name.is_none()
+                        && init_is_pure_read(init) =>
+                {
                     Ok(Step::Next)
                 },
                 Err(_) => Err(se_reject("声明初值不是常量", item)),
@@ -1723,9 +1724,7 @@ fn eval_with_env(
                     // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
                     // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
                     // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
-                    ConstValue::Str { .. } | ConstValue::Addr { .. } => {
-                        Ok(ConstValue::Int(0))
-                    },
+                    ConstValue::Str { .. } | ConstValue::Addr { .. } => Ok(ConstValue::Int(0)),
                     _ => Err(ConstEvalError::NotConstant),
                 },
                 UnOp::BitNot => match v {
@@ -1887,10 +1886,7 @@ fn int_range(e: &Expr) -> Option<(i128, i128)> {
 /// [`eval_full`] 判不出真值 ⇒ 整条比较判不出 ⇒ `if (!(!(...)))` 留在产物里 ⇒
 /// 链接期 `undefined reference`。GCC 是按值域消掉的：不需要知道 X。
 fn cmp_by_int_range(op: BinOp, l: &Expr, r: &Expr) -> Option<bool> {
-    if !matches!(
-        op,
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne
-    ) {
+    if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::EqEq | BinOp::Ne) {
         return None;
     }
     let (ll, lh) = int_range(l)?;
@@ -1968,7 +1964,9 @@ pub fn truth_by_int_range(e: &Expr) -> Option<bool> {
         Expr::Int { v, .. } => Some(*v != 0),
         Expr::Char { v, .. } => Some(*v != 0),
         Expr::Unary {
-            op: UnOp::Not, e: x, ..
+            op: UnOp::Not,
+            e: x,
+            ..
         } => truth_by_int_range(x).map(|b| !b),
         Expr::Comma { r, .. } => truth_by_int_range(r),
         Expr::Binop { op, l, r, .. } => cmp_by_int_range(*op, l, r),
@@ -1992,9 +1990,11 @@ fn lvalue_is_bitfield_member(e: &Expr) -> bool {
         other => other,
     };
     match struct_ty {
-        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => find_field(fields, &field.name)
-            .map(|(f, _)| f.bit_width.is_some())
-            .unwrap_or(false),
+        Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, false) => {
+            find_field(fields, &field.name)
+                .map(|(f, _)| f.bit_width.is_some())
+                .unwrap_or(false)
+        },
         _ => false,
     }
 }
@@ -2142,11 +2142,11 @@ fn arith_binop_values(
 /// 调用方已在比较臂里，`op` 必为六种比较之一。
 fn addr_vs_null_cmp(op: BinOp, lv: &ConstValue, rv: &ConstValue) -> Option<i128> {
     let addr_is_left = matches!(lv, ConstValue::Addr { .. });
-    let is_addr_vs_null = match (lv, rv) {
-        (ConstValue::Addr { .. }, ConstValue::Int(0)) => true,
-        (ConstValue::Int(0), ConstValue::Addr { .. }) => true,
-        _ => false,
-    };
+    let is_addr_vs_null = matches!(
+        (lv, rv),
+        (ConstValue::Addr { .. }, ConstValue::Int(0))
+            | (ConstValue::Int(0), ConstValue::Addr { .. })
+    );
     if !is_addr_vs_null {
         return None;
     }
@@ -2443,7 +2443,8 @@ pub fn eval_offsetof_opt(ty: &Type, member: &str) -> Option<usize> {
     let mut offset = 0usize;
     for (i, part) in parts.iter().enumerate() {
         let (name, subs) = split_offsetof_part(part);
-        let Some((field, inner_off)) = find_field(&current_fields, name).map(|(f, o)| (f.clone(), o))
+        let Some((field, inner_off)) =
+            find_field(&current_fields, name).map(|(f, o)| (f.clone(), o))
         else {
             break;
         };
@@ -2795,9 +2796,7 @@ fn object_size_pair(expr: &Expr, addressed: bool) -> (Option<i128>, Option<i128>
             // 不完整数组（`extern char x[]`、柔性数组成员的对象形态）与 VLA：未知。
             // 绝不能把 `Const(0)` 当成真实大小 0 —— `clear_bss()` 的
             // `memset(__bss_start, …)` 正是撞在这里。
-            Type::Array(_, ArraySize::Const(_)) | Type::Array(_, ArraySize::Var(_)) => {
-                (None, None)
-            },
+            Type::Array(_, ArraySize::Const(_)) | Type::Array(_, ArraySize::Var(_)) => (None, None),
             // 【未知必须答未知】指针形参身上没有对象大小可言：gcc 对「未定指针」
             // `p` 的 `__builtin_object_size(p, 0)` 答案是 `(size_t)-1`。
             //
@@ -3253,9 +3252,7 @@ mod tests {
                 span: Span::point("t.c", 1, 1),
             },
             span: Span::point("t.c", 1, 1),
-            ty: Type::Ptr(Box::new(
-                Type::Struct("S".into(), fields, 4, false).into(),
-            )),
+            ty: Type::Ptr(Box::new(Type::Struct("S".into(), fields, 4, false).into())),
         };
         let a = Expr::Member {
             expr: Box::new(p),

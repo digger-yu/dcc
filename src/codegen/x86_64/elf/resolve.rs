@@ -375,7 +375,8 @@ impl Codegen {
             // 同样可能引用 `sym±N` 这种内联 asm 写法（实测全树 417 处
             // `undefined reference to 'boot_cpu_data+100'`，站点在 `main.o:(.altinstr_aux+0x2)`）。
             // 剥位移已收进 [`reloc_sym_index`] 本身，这里只需把它返回的位移并进 addend。
-            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&rel.symbol, ".rela<custom section>")
+            let Some((sym_idx, sym_off)) =
+                self.reloc_sym_index(&rel.symbol, ".rela<custom section>")
             else {
                 continue;
             };
@@ -606,7 +607,8 @@ impl Codegen {
         // (sym + elem_off) - rip 地址.
         for (disp32_pos, var_name, elem_off) in std::mem::take(&mut self.pending_data_rels_with_off)
         {
-            let Some((sym_idx, sym_off)) = self.reloc_sym_index(&var_name, "global var PC32 (elem)")
+            let Some((sym_idx, sym_off)) =
+                self.reloc_sym_index(&var_name, "global var PC32 (elem)")
             else {
                 continue;
             };
@@ -891,12 +893,7 @@ impl Codegen {
         let move_ranges: Vec<(u64, u64, usize, u64)> = custom_func_ranges
             .iter()
             .map(|(_, emitted_start, emitted_size, sec_idx, sec_off)| {
-                (
-                    *emitted_start,
-                    *emitted_size as u64,
-                    *sec_idx as usize,
-                    *sec_off,
-                )
+                (*emitted_start, *emitted_size as u64, *sec_idx as usize, *sec_off)
             })
             .chain(self.pushsection_code_ranges.iter().copied())
             .collect();
@@ -1143,10 +1140,7 @@ mod tests {
         cg.sym_index.insert(".rodata".to_string(), 2);
         cg.sym_index.insert(".data".to_string(), 4);
         assert_eq!(cg.reloc_sym_index(".rodata", "string literal PC32"), Some((2, 0)));
-        assert_eq!(
-            cg.reloc_sym_index(".data", "ubsan OutOfBoundsData PC32"),
-            Some((4, 0))
-        );
+        assert_eq!(cg.reloc_sym_index(".data", "ubsan OutOfBoundsData PC32"), Some((4, 0)));
         assert!(cg.diagnostics.is_empty(), "unexpected: {:?}", error_codes(&cg));
     }
 
@@ -1158,14 +1152,8 @@ mod tests {
     fn trailing_symbol_offset_is_stripped_and_returned_as_addend_delta() {
         let mut cg = x86();
         cg.sym_index.insert("boot_cpu_data".to_string(), 11);
-        assert_eq!(
-            cg.reloc_sym_index("boot_cpu_data+114", "global var PC32"),
-            Some((11, 114))
-        );
-        assert_eq!(
-            cg.reloc_sym_index("boot_cpu_data-0x10", "pending code reloc"),
-            Some((11, -16))
-        );
+        assert_eq!(cg.reloc_sym_index("boot_cpu_data+114", "global var PC32"), Some((11, 114)));
+        assert_eq!(cg.reloc_sym_index("boot_cpu_data-0x10", "pending code reloc"), Some((11, -16)));
         // 整名命中优先：即使 symtab 里真有个带位移的名字也不该被拆。
         cg.sym_index.insert("weird+8".to_string(), 12);
         assert_eq!(cg.reloc_sym_index("weird+8", "data 64-bit symbol R_64"), Some((12, 0)));

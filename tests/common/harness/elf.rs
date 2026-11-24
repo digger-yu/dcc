@@ -161,7 +161,7 @@ pub(crate) fn elf64_dynamic_needed(data: &[u8]) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for ent in dynamic.chunks_exact(16) {
+    for ent in dynamic.as_chunks::<16>().0 {
         let tag = u64::from_le_bytes(ent[0..8].try_into().unwrap());
         let val = u64::from_le_bytes(ent[8..16].try_into().unwrap()) as usize;
         if tag == 0 {

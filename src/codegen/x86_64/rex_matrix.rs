@@ -188,7 +188,10 @@ fn check_at(cg: &Codegen, case: &str, expected: &str) {
 /// 只看首行：一个编码点发了多条时逐条跑本函数（或由调用方只传首条的意图）。
 fn check_only_regs(cg: &Codegen, case: &str, allowed: &[impl AsRef<str>]) {
     let line = first_line(cg, case);
-    let body = line.splitn(2, char::is_whitespace).nth(1).unwrap_or("");
+    let body = line
+        .split_once(char::is_whitespace)
+        .map(|x| x.1)
+        .unwrap_or("");
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0usize;
     let mut seen = 0usize;
@@ -562,7 +565,7 @@ fn emit_asm_alu_imm8_to_reg_matrix() {
 
 /// `mov $imm, [mem]`（`C6 /0 ib` 与 `C7 /0 id`）：目的在 **r/m**，base/index 只要有一个
 /// >=8 就必须发 REX。旧代码把 need_rex 硬编码成 false：实测 `movb $77, -0x40(%r13)`
-/// 被编成 `-0x40(%rbp)` —— 写进了别人的栈槽，长度完全一样，既不崩溃也无诊断。
+/// > 被编成 `-0x40(%rbp)` —— 写进了别人的栈槽，长度完全一样，既不崩溃也无诊断。
 #[test]
 fn emit_asm_mov_imm_to_mem_matrix() {
     for bits in [8u8, 16, 32, 64] {

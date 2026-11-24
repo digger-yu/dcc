@@ -34,9 +34,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -96,7 +96,7 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 // ---- ELF64 .text extraction (mirrors tests/common/harness/elf.rs minimal slice) ----
-fn elf64_text<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
+fn elf64_text(data: &[u8]) -> Option<&[u8]> {
     fn read_cstr(b: &[u8]) -> String {
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf8_lossy(&b[..end]).into_owned()
@@ -111,7 +111,7 @@ fn elf64_text<'a>(data: &'a [u8]) -> Option<&'a [u8]> {
     if e_shoff + e_shentsize * e_shnum > data.len() {
         return None;
     }
-    let shstr = e_shoff + e_shstrndx as usize * e_shentsize;
+    let shstr = e_shoff + e_shstrndx * e_shentsize;
     let shstr_off = u64::from_le_bytes(data[shstr + 24..shstr + 32].try_into().ok()?) as usize;
     for i in 0..e_shnum {
         let off = e_shoff + i * e_shentsize;

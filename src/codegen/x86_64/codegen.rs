@@ -1754,8 +1754,7 @@ impl Codegen {
                 Some(pi) => {
                     // 前一次已带初始化器时保留它（重复定义由诊断负责），否则后者接管：
                     // tentative→tentative 取最后一个，tentative→真定义 必须取真定义。
-                    let prev_has_init =
-                        matches!(&prog.decls[pi], Decl::Var(p) if p.init.is_some());
+                    let prev_has_init = matches!(&prog.decls[pi], Decl::Var(p) if p.init.is_some());
                     if !prev_has_init {
                         chosen.insert(v.name.name.as_str(), i);
                     }
@@ -2444,11 +2443,8 @@ impl Codegen {
                                 // kernel/panic.c 的 `taint_buf = init_taint_buf` 即此形状：
                                 // 链接后指针为 0，print_tainted() 在 seq_buf_init 里写
                                 // 空指针（CR2=0）。
-                                if let Some((base_name, byte_off)) =
-                                    Self::static_addr_parts(init)
-                                {
-                                    let ref_off =
-                                        self.extra_sections[sec_idx].data.len() as u64;
+                                if let Some((base_name, byte_off)) = Self::static_addr_parts(init) {
+                                    let ref_off = self.extra_sections[sec_idx].data.len() as u64;
                                     let width = if sz <= 4 { 4 } else { 8 };
                                     self.extra_sections[sec_idx]
                                         .data
@@ -2472,9 +2468,7 @@ impl Codegen {
                                     if let Some(bytes) =
                                         global::global_init_bytes(init, sz, is_float, &v.ty)
                                     {
-                                        self.extra_sections[sec_idx]
-                                            .data
-                                            .extend_from_slice(&bytes);
+                                        self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
                                         has_init = true;
                                     }
                                 }
@@ -2675,11 +2669,8 @@ impl Codegen {
                                 // kernel/panic.c 的 `taint_buf = init_taint_buf` 即此形状：
                                 // 链接后指针为 0，print_tainted() 在 seq_buf_init 里写
                                 // 空指针（CR2=0）。
-                                if let Some((base_name, byte_off)) =
-                                    Self::static_addr_parts(init)
-                                {
-                                    let ref_off =
-                                        self.extra_sections[sec_idx].data.len() as u64;
+                                if let Some((base_name, byte_off)) = Self::static_addr_parts(init) {
+                                    let ref_off = self.extra_sections[sec_idx].data.len() as u64;
                                     let width = if sz <= 4 { 4 } else { 8 };
                                     self.extra_sections[sec_idx]
                                         .data
@@ -2703,9 +2694,7 @@ impl Codegen {
                                     if let Some(bytes) =
                                         global::global_init_bytes(init, sz, is_float, &v.ty)
                                     {
-                                        self.extra_sections[sec_idx]
-                                            .data
-                                            .extend_from_slice(&bytes);
+                                        self.extra_sections[sec_idx].data.extend_from_slice(&bytes);
                                         has_init = true;
                                     }
                                 }
@@ -3199,12 +3188,7 @@ impl Codegen {
         let move_ranges: Vec<(u64, u64, usize, u64)> = custom_func_ranges
             .iter()
             .map(|(_, emitted_start, emitted_size, sec_idx, sec_off)| {
-                (
-                    *emitted_start,
-                    *emitted_size as u64,
-                    *sec_idx as usize,
-                    *sec_off,
-                )
+                (*emitted_start, *emitted_size as u64, *sec_idx as usize, *sec_off)
             })
             .chain(self.pushsection_code_ranges.iter().copied())
             .collect();
@@ -3392,9 +3376,10 @@ impl Codegen {
                     let (sec, sec_off) = Self::final_text_loc(dst, move_ranges);
                     let symbol = match sec {
                         1 => Some(".text".to_string()),
-                        n if n >= 7 => {
-                            self.extra_sections.get((n - 7) as usize).map(|s| s.name.clone())
-                        },
+                        n if n >= 7 => self
+                            .extra_sections
+                            .get((n - 7) as usize)
+                            .map(|s| s.name.clone()),
                         _ => None,
                     };
                     match symbol {

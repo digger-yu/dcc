@@ -340,7 +340,8 @@ fn loop_multi_exit_matches_gcc_at_all_levels() {
 #[test]
 fn plain_loops_still_go_through_ssa() {
     let src = "long s(long n){long acc=0;for(long i=0;i<n;i++)acc+=i*3;return acc+n;}\n";
-    let (on, _) = compile_asm_text_with_env("multiexit-plain", src, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
+    let (on, _) =
+        compile_asm_text_with_env("multiexit-plain", src, &["-O2"], &[("DCC_SSA_BAIL", "1")]);
     let (off, _) = compile_asm_text_with_env(
         "multiexit-plain-off",
         src,
@@ -597,7 +598,10 @@ fn link_only_defects_survive_all_levels() {
     let copy_alias = "static int _internal_impl(int a, int b){ return a + b; }\n\
                       int public_api(int a, int b) __attribute__((copy(\"_internal_impl\")));\n\
                       int main(void){ return public_api(3, 4) == 7 ? 0 : 1; }\n";
-    for (tag, src) in [("nested-func-link", nested), ("copy-alias-link", copy_alias)] {
+    for (tag, src) in [
+        ("nested-func-link", nested),
+        ("copy-alias-link", copy_alias),
+    ] {
         for flag in ["-O0", "-O1", "-O2", "-O3"] {
             let (build, exe) = run_compile_and_run_flags(tag, src, &[flag, "-std=gnu2x"]);
             assert!(
@@ -637,7 +641,11 @@ fn ssa_regalloc_reaches_the_product() {
     );
     let regs: Vec<&str> = on_err
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("bind ").and_then(|r| r.split(" -> ").nth(1)))
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("bind ")
+                .and_then(|r| r.split(" -> ").nth(1))
+        })
         .collect();
     assert_eq!(
         regs.len(),
@@ -766,19 +774,17 @@ fn frame_pointer_mode_keeps_calls_aligned_and_fde_distinct() {
         );
     }
     // 2) 产物：FP 序言在 `mov %rsp, %rbp` 之后紧跟一次 `sub $8, %rsp`（对齐补偿）
-    let (asm_text, stderr) = compile_asm_text_with_env(
-        "fp-prologue",
-        source,
-        &["-O0", "-fno-omit-frame-pointer"],
-        &[],
-    );
+    let (asm_text, stderr) =
+        compile_asm_text_with_env("fp-prologue", source, &["-O0", "-fno-omit-frame-pointer"], &[]);
     assert!(!asm_text.is_empty(), "应产出汇编：\n{stderr}");
     let anchor = "mov %rsp, %rbp";
     let at = asm_text
         .find(anchor)
         .unwrap_or_else(|| panic!("FP 档序言里没有 `{anchor}`：\n{asm_text}"));
     assert!(
-        asm_text[at + anchor.len()..].trim_start().starts_with("sub $8, %rsp"),
+        asm_text[at + anchor.len()..]
+            .trim_start()
+            .starts_with("sub $8, %rsp"),
         "FP 档序言必须紧接一次 `sub $8, %rsp` 把体内对齐补回来：\n{}",
         asm_text[at..].chars().take(120).collect::<String>()
     );
@@ -811,10 +817,7 @@ fn frame_pointer_mode_keeps_calls_aligned_and_fde_distinct() {
     );
     // 4) 反向对照：默认档不受这条影响（既不出现 FP 序言，也不多推 8 字节）
     let (def_text, _) = compile_asm_text_with_env("fp-default", source, &["-O0"], &[]);
-    assert!(
-        !def_text.contains("mov %rsp, %rbp"),
-        "默认档不应出现 FP 序言：\n{def_text}"
-    );
+    assert!(!def_text.contains("mov %rsp, %rbp"), "默认档不应出现 FP 序言：\n{def_text}");
 }
 
 // ===== G2：AST 层 `eliminate_unreachable` (`dce_block`) 与 Label/Return 混排 =====
@@ -967,10 +970,7 @@ fn nested_func_symbol_facts_survive_parallel_codegen() {
         par_asm, par2_asm,
         "同一份源两次发射的 .text 不同 ⇒ 还有按 HashMap 随机序发射的站点"
     );
-    assert_eq!(
-        par_bytes, par2_bytes,
-        "同一份源两次 .o 不同 ⇒ 除 .text 之外的产物事实也不确定"
-    );
+    assert_eq!(par_bytes, par2_bytes, "同一份源两次 .o 不同 ⇒ 除 .text 之外的产物事实也不确定");
     let _ = std::fs::remove_file(&par);
     let _ = std::fs::remove_file(&ser);
     let _ = std::fs::remove_file(&src);
@@ -1086,8 +1086,10 @@ int main(void) { long r = f(7); return (int)(r % 251); }
     // 池必须真的满：callee-saved + 延伸池不够分，后面那批必须走 spill。
     // （否则下面「延伸池当 home」是在测一条不会触发的路径，空跑。）
     assert!(
-        diag.split_whitespace()
-            .any(|tok| tok.strip_prefix("poolfull=").and_then(|v| v.parse::<usize>().ok()).map_or(false, |n| n > 0)),
+        diag.split_whitespace().any(|tok| tok
+            .strip_prefix("poolfull=")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > 0)),
         "被测源必须把自动池占满并出现 spill（否则本用例是空跑）：\n{diag}"
     );
     // 延伸池号 r8 应当被当 home 发出去（Phase 5.1 转正后的可见证据）。
@@ -1444,11 +1446,7 @@ fn o2_assign_with_isolated_rhs_skips_push_pop() {
         "store_val",
     );
     assert!(body.contains("g(%rip)"), "-O2: 存储不是 RIP 相对直写：\n{body}");
-    assert_eq!(
-        harness::non_frame_push_pop(&body),
-        0,
-        "-O2: 隔离右值的赋值仍在押栈：\n{body}"
-    );
+    assert_eq!(harness::non_frame_push_pop(&body), 0, "-O2: 隔离右值的赋值仍在押栈：\n{body}");
 }
 
 /// P13 阶段3：整型比较作为 `if` 的条件时必须直生 `cmp; jcc`，不得先材料化 `setcc`。
@@ -1463,10 +1461,7 @@ fn o2_int_compare_in_if_emits_jcc_without_setcc() {
         "-O2",
         "f",
     );
-    assert!(
-        harness::count_cond_jump(&body) >= 1,
-        "-O2: 整型条件没有直生条件跳转：\n{body}"
-    );
+    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 整型条件没有直生条件跳转：\n{body}");
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
@@ -1511,7 +1506,10 @@ fn o2_narrow_char_compare_branches_directly_but_materializes_when_value_used() {
         0,
         "-O2: 窄类型比较作为条件时仍发了 setcc：\n{branch}"
     );
-    assert!(harness::count_cond_jump(&branch) >= 1, "-O2: 窄类型条件没有直生分支：\n{branch}");
+    assert!(
+        harness::count_cond_jump(&branch) >= 1,
+        "-O2: 窄类型条件没有直生分支：\n{branch}"
+    );
 
     let value = harness::dcc_fn_body_at("p13-narrow-bool", src, "-O2", "narrow_bool");
     assert!(
@@ -1529,10 +1527,7 @@ fn o2_ternary_condition_emits_jcc_for_int_compare() {
         "-O2",
         "f",
     );
-    assert!(
-        harness::count_cond_jump(&body) >= 1,
-        "-O2: 三元条件没有直生条件跳转：\n{body}"
-    );
+    assert!(harness::count_cond_jump(&body) >= 1, "-O2: 三元条件没有直生条件跳转：\n{body}");
     assert_eq!(
         harness::count_mnemonic_prefix(&body, "set"),
         0,
@@ -1566,10 +1561,7 @@ fn float_compare_in_if_still_materializes_bool() {
         harness::count_mnemonic(&body, "setnp") >= 1,
         "-O2: 浮点比较丢了 PF（setnp）—— NaN 会被判成 `a < b` 为真：\n{body}"
     );
-    assert!(
-        body.contains("testl"),
-        "-O2: 材料化后的 0/1 不再被 test 消费：\n{body}"
-    );
+    assert!(body.contains("testl"), "-O2: 材料化后的 0/1 不再被 test 消费：\n{body}");
 }
 
 /// 位域比较的白名单反面：位域没有自己的地址，先把容器取出再 `and` 掩码，所以它的
@@ -1590,10 +1582,7 @@ fn bitfield_compare_in_if_still_materializes_bool() {
         harness::count_mnemonic_prefix(&body, "set") >= 1,
         "-O2: 位域比较不再材料化（形状变了就要重跑 §9.2 的夹具）：\n{body}"
     );
-    assert!(
-        body.contains("testl"),
-        "-O2: 位域比较的材料化值没被 test 消费：\n{body}"
-    );
+    assert!(body.contains("testl"), "-O2: 位域比较的材料化值没被 test 消费：\n{body}");
 }
 
 /// §2.2 的负结果防线：「落点是下一条指令」的 `jmp` 目前**必须保留**。
@@ -1963,7 +1952,10 @@ fn o2_inlines_call_sites_behind_switch_and_jump_table_labels() {
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("add3"))
         .count();
-    assert_eq!(calls, 0, "-O2 + DCC_INLINE_WALK=1: switch/标签臂体里的调用点没进内联视野：\n{body}");
+    assert_eq!(
+        calls, 0,
+        "-O2 + DCC_INLINE_WALK=1: switch/标签臂体里的调用点没进内联视野：\n{body}"
+    );
     // 防伪结构：臂体确实挂在分派标签下面（批 1 的跳表形态），否则这条测试永远绿。
     assert!(
         body.contains("(%rip)") && body.contains("jmp"),
@@ -2120,12 +2112,20 @@ fn switch_prelude_only_callee_survives_cross_function_dce() {
     // ① 能链接、能跑，且四档与 gcc 同结果。注意 C 的语义：`switch` 会直接跳到匹配的 `case`，
     // 所以 prelude 里那句 `a = addone(x)` **不执行**（gcc 为此报 `-Wswitch-unreachable`），
     // `a` 保持 0 ⇒ `fs(1)` 返回 -2 ⇒ main 归一到 0。两边都必须是这个结果。
-    harness::assert_all_levels_match_gcc("prelude-dce", src, "prelude 里唯一的调用点被 DCE 删掉被调者");
+    harness::assert_all_levels_match_gcc(
+        "prelude-dce",
+        src,
+        "prelude 里唯一的调用点被 DCE 删掉被调者",
+    );
 
     // ② 汇编自洽：两臂都查；关臂还必须先证明「那次 call 真的留着」，否则这条判据是空跑的。
     for envs in [&[] as &[(&str, &str)], &[("DCC_INLINE_WALK", "0")][..]] {
-        let (asm, _) =
-            harness::compile_asm_text_with_env("prelude-dce-asm", src, &["-std=gnu23", "-O2"], envs);
+        let (asm, _) = harness::compile_asm_text_with_env(
+            "prelude-dce-asm",
+            src,
+            &["-std=gnu23", "-O2"],
+            envs,
+        );
         let called = asm
             .lines()
             .any(|l| l.trim_start().starts_with("call") && l.contains("addone"));
@@ -2186,8 +2186,12 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
             .count()
     };
     let gate = &[("DCC_INLINE_SHAPE", "1"), ("DCC_INLINE_WALK", "1")][..];
-    let (on_asm, _) =
-        harness::compile_asm_text_with_env("prelude-init-on", in_prelude, &["-std=gnu23", "-O2"], gate);
+    let (on_asm, _) = harness::compile_asm_text_with_env(
+        "prelude-init-on",
+        in_prelude,
+        &["-std=gnu23", "-O2"],
+        gate,
+    );
     let (blk_asm, _) =
         harness::compile_asm_text_with_env("block-init-on", in_block, &["-std=gnu23", "-O2"], gate);
     assert_eq!(
@@ -2208,12 +2212,8 @@ fn switch_prelude_decl_init_site_is_walked_like_a_block_statement() {
         &["-std=gnu23", "-O2"],
         &[],
     );
-    let (def_blk, _) = harness::compile_asm_text_with_env(
-        "block-init-def",
-        in_block,
-        &["-std=gnu23", "-O2"],
-        &[],
-    );
+    let (def_blk, _) =
+        harness::compile_asm_text_with_env("block-init-def", in_block, &["-std=gnu23", "-O2"], &[]);
     assert_eq!(
         calls_in(&def_pre, "pk"),
         calls_in(&def_blk, "bk"),
@@ -2263,7 +2263,10 @@ fn o2_always_inline_control_flow_expands_but_recursion_stays_a_call() {
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("helper"))
         .count();
-    assert_eq!(calls, 0, "-O2 + DCC_INLINE_WALK=1: 带控制流的 always_inline 在赋值点必须展开：\n{body}");
+    assert_eq!(
+        calls, 0,
+        "-O2 + DCC_INLINE_WALK=1: 带控制流的 always_inline 在赋值点必须展开：\n{body}"
+    );
 
     let rec = "static __attribute__((always_inline)) int rec_sum(int x) {\n\
                    if (x <= 0) { return 0; }\n\
@@ -2417,7 +2420,8 @@ fn setjmp_longjmp_across_hoisted_dispatch_keeps_the_captured_table_base() {
         let (rc, stdout, stderr) = harness::run_exe_bounded(&exe);
         let _ = std::fs::remove_file(&exe);
         assert_eq!(
-            rc, 0,
+            rc,
+            0,
             "{level}: longjmp 落回外层后那一跳用了别人的表（退出码 {rc}；1/2/3 分别是三次分派错，\
              139=SIGSEGV）\nstdout={} stderr={}",
             String::from_utf8_lossy(&stdout),
@@ -2473,7 +2477,10 @@ fn o2_compound_assign_and_decl_init_shapes_expand_under_gate() {
     assert_eq!(calls_in(&on, "pointer_and_array"), 0, "开臂：*p += / a[1] -= 没展开");
     // 声明初值：开臂展开、关臂留着调用（这一形只有开臂才有）
     assert_eq!(calls_in(&on, "decl_init"), 0, "开臂：声明初值 `int v = f(...)` 没展开");
-    assert!(calls_in(&off, "decl_init") >= 1, "门关时声明初值必须仍是调用（否则这个门是空的）");
+    assert!(
+        calls_in(&off, "decl_init") >= 1,
+        "门关时声明初值必须仍是调用（否则这个门是空的）"
+    );
     // 反向对照：调用嵌在 Binop 里（`int v = f(...) + 1;`）两臂都不接
     assert!(calls_in(&on, "decl_init_nested") >= 1, "嵌在更大表达式里的调用被误接了");
     // 默认档：这两类**默认关**（同轮配对量出来 Lua +1.9% / SQLite +1.4%，而同一二进制的

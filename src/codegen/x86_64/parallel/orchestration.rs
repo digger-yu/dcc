@@ -281,8 +281,10 @@ impl Codegen {
         }
         // 内联 asm 声明的 global 符号：合并进主 Codegen 的同一张表，ELF 建表侧
         // 才能给未定义的键发 GLOBAL UND（见 `rel_symbols` 的同名分支）。
-        self.global_asm_exports.extend(chunk.global_asm_exports.iter().cloned());
-        self.asm_func_symbols.extend(chunk.asm_func_symbols.iter().cloned());
+        self.global_asm_exports
+            .extend(chunk.global_asm_exports.iter().cloned());
+        self.asm_func_symbols
+            .extend(chunk.asm_func_symbols.iter().cloned());
         // N10: `.rodata` 的按内容键重放必须提到这里 —— 它需要借用整个 chunk，
         // 而下面几个 `for x in chunk.field` 会部分移动它（`merge_chunk_rodata`
         // 只改 `self.rodata` / `self.string_pool`，与其余合并项无顺序依赖）。
@@ -467,7 +469,8 @@ impl Codegen {
             self.label_addr_refs.push((base + pos, lbl));
         }
         for (pos, lbl) in chunk.pending_asm_internal_symdisp_rels {
-            self.pending_asm_internal_symdisp_rels.push((base + pos, lbl));
+            self.pending_asm_internal_symdisp_rels
+                .push((base + pos, lbl));
         }
         let mut sec_map = HashMap::new();
         // old_chunk_idx → (global_sec_idx, data_offset_delta)

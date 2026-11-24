@@ -767,7 +767,7 @@ impl Insn {
                 (2, disp.to_le_bytes(), 4)
             };
         // /0 = C7 mov m32, imm32.
-        let modrm = (modrm_mod << 6) | 0x00 | rm_field;
+        let modrm = (modrm_mod << 6) | rm_field;
         let imm32 = imm.to_le_bytes();
         let mut out = Vec::with_capacity(11);
         out.push(rex);
@@ -846,7 +846,7 @@ impl Insn {
         }
         let modrm_rm = if need_sib { 4 } else { rm_field };
         // /0 = mov m8/m16/m32/m64, imm. reg field = 0.
-        let modrm = (modrm_mod << 6) | 0x00 | modrm_rm;
+        let modrm = (modrm_mod << 6) | modrm_rm;
         let mut out = Vec::with_capacity(16);
         if is_b16 {
             out.push(0x66);
@@ -858,7 +858,7 @@ impl Insn {
         out.push(modrm);
         if need_sib {
             // SIB: scale=0 (scale=1), index=4 (ESP=无 index), base=rm_field.
-            let sib = (0u8 << 6) | (4u8 << 3) | rm_field;
+            let sib = (4u8 << 3) | rm_field;
             out.push(sib);
         }
         out.extend_from_slice(&disp_bytes[..disp_len]);
@@ -1193,15 +1193,9 @@ impl Insn {
         // 带 gas_text：不带时 -S 只能渲染成 "/* raw */"，-S 与 -c 的 .text
         // 文本就对不上了（check_asm_text_parity.sh 的判据正是逐行对齐）。
         let gas = if matches!(width, Width::B64) {
-            format!(
-                "bswap {}",
-                crate::codegen::x86_64::emit::gas::REG64[(reg_idx & 15) as usize]
-            )
+            format!("bswap {}", crate::codegen::x86_64::emit::gas::REG64[(reg_idx & 15) as usize])
         } else {
-            format!(
-                "bswap {}",
-                crate::codegen::x86_64::emit::gas::REG32[(reg_idx & 15) as usize]
-            )
+            format!("bswap {}", crate::codegen::x86_64::emit::gas::REG32[(reg_idx & 15) as usize])
         };
         Insn::raw_bytes(&out).with_gas(gas)
     }

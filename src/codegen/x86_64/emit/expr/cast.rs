@@ -723,10 +723,7 @@ impl Codegen {
             // 单一真源 `emit_float_to_unsigned` —— 用 64 位有符号截断转换再按
             // 目标宽度截断 (旧实现在此手写 32 位 cvtt + 饱和, 会把 [2^31,2^32)
             // 夹成 INT_MAX), 负源值钳 0。
-            (
-                src @ (Type::Float | Type::Double | Type::LongDouble),
-                Type::Bool,
-            ) => {
+            (src @ (Type::Float | Type::Double | Type::LongDouble), Type::Bool) => {
                 // 浮点 → _Bool 是 `(value != 0)`（NaN 算真），不是「先截断成整数」：
                 // `(_Bool)0.5` 必须为真（gcc 为真，§5.30 夹具 `boolwide.c`）。
                 // 值已在 xmm0（LongDouble 在 `src_is_ld` 段已落 f64，不做二次弹出）。

@@ -1110,7 +1110,8 @@ impl Codegen {
                 continue;
             }
             if c == b'.' {
-                let prev_ok = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'+' | b'-' | b'(' | b',');
+                let prev_ok =
+                    i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'+' | b'-' | b'(' | b',');
                 let next_ok = i + 1 >= b.len()
                     || matches!(b[i + 1], b' ' | b'\t' | b'+' | b'-' | b')' | b',' | b'*');
                 if prev_ok && next_ok {

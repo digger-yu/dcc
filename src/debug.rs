@@ -615,6 +615,9 @@ impl DwarfParamLocation {
     /// `DW_OP_reg0..reg31` 是**单字节、无操作数**的；而 fbreg / call_frame_cfa 后面跟一条
     /// sleb128。两者形状不同，所以下面按 `op` 分岔而不是统一发一个偏移（那会多发 1 字节，
     /// 长度与内容不一致就仍旧错位）。
+    /// `Result<(), ()>` 是刻意的：这里只有「成功 / 偏移或形状不支持」两种结局，
+    /// 调用方要把整个表达式退回旧路径，不需要区分原因（也没有可展示的文本）。
+    #[allow(clippy::result_unit_err)]
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ()> {
         out.push(self.op);
         if self.is_register() {
@@ -1402,11 +1405,7 @@ pub(crate) fn dbg_phase(tag: &str, t0: std::time::Instant) {
         return;
     }
     let kb = crate::debug::dbg_rss_kb();
-    eprintln!(
-        "DBGPHASE {tag}: t={:.3}s rss={} MB",
-        t0.elapsed().as_secs_f64(),
-        kb / 1024
-    );
+    eprintln!("DBGPHASE {tag}: t={:.3}s rss={} MB", t0.elapsed().as_secs_f64(), kb / 1024);
 }
 
 /// 当前进程常驻集（kB）。读不到就报 0，不让诊断改变行为。
@@ -1428,9 +1427,7 @@ pub(crate) fn dbg_rss_kb() -> u64 {
 /// `compile_rel` 在 `emit_functions` 之后还有一整串后处理（自定义节搬迁、
 /// ifunc 合成、重定位回填）。单靠两个点分不清是哪一段把 RSS 拉上去的。
 pub(crate) fn dbg_rss(tag: &str) {
-    if std::env::var_os("DCC_DBG_MEM").is_none()
-        && std::env::var_os("DCC_FN_RSS").is_none()
-    {
+    if std::env::var_os("DCC_DBG_MEM").is_none() && std::env::var_os("DCC_FN_RSS").is_none() {
         return;
     }
     eprintln!("DBGRSS {tag}: rss={} MB", crate::debug::dbg_rss_kb() / 1024);
@@ -1798,8 +1795,7 @@ fn build_abbrev_and_info(
         let has_local_vars = !f.local_vars.is_empty();
         let has_lexical_blocks = !f.lexical_blocks.is_empty();
         // `-gmlt` 不发子程序子 DIE（形参/局部/词法块），所以 children 位置零。
-        let has_children =
-            !line_only && (has_params || has_local_vars || has_lexical_blocks);
+        let has_children = !line_only && (has_params || has_local_vars || has_lexical_blocks);
         let has_linkage = f.linkage_name.is_some();
         let has_decl_line = f.decl_line > 0;
         // Build attribute list conditionally:
@@ -5986,7 +5982,7 @@ mod tests {
         assert_eq!(addr, 8, "本用例只喂 x86_64（address_size = 8）");
         assert!(ar.len() > 12, ".debug_aranges 只有头也没有终止项？");
         let mut i = 12usize; // 4 长度 + 2 版本 + 4 CU 偏移 + 1 指针大小 + 1 段选择子
-        while i % (2 * addr) != 0 {
+        while !i.is_multiple_of(2 * addr) {
             i += 1; // 对齐填充
         }
         let mut n = 0usize;
@@ -6372,6 +6368,6 @@ mod tests {
         });
         let sec = build_dwarf_full(cu_with(vec![f], vec![]), &opts);
         assert!(sec.loc.is_empty() && sec.loc_relocs.is_empty(), "DWARF5 不发 .debug_loc");
-        assert!(sec.info.iter().any(|b| *b == DW_OP_reg0 + 3), "退回单 exprloc：号必须仍发出去");
+        assert!(sec.info.contains(&(DW_OP_reg0 + 3)), "退回单 exprloc：号必须仍发出去");
     }
 }

@@ -1256,11 +1256,10 @@ impl Codegen {
                     .get(1)
                     .and_then(|e| const_eval::eval(e).ok())
                     .unwrap_or(0);
-                let size = args
-                    .first()
-                    .map_or_else(|| const_eval::object_size_unknown(type_arg), |p| {
-                        const_eval::object_size_value(p, type_arg)
-                    });
+                let size = args.first().map_or_else(
+                    || const_eval::object_size_unknown(type_arg),
+                    |p| const_eval::object_size_value(p, type_arg),
+                );
                 self.mov_imm(dst, size);
                 true
             },
@@ -1317,9 +1316,7 @@ impl Codegen {
             //   否则（dst > src 且重叠）        -> std + 从尾部反向 rep movsb + cld
             "__builtin_memmove" => {
                 use crate::codegen::shared::asm_operand::Width;
-                use crate::codegen::x86_64::opcode::{
-                    AluOp, NoArgOp, Operand, X86_64Opcode,
-                };
+                use crate::codegen::x86_64::opcode::{AluOp, NoArgOp, Operand, X86_64Opcode};
                 if args.len() < 3 {
                     self.mov_imm(dst, 0);
                     return true;
@@ -1328,7 +1325,7 @@ impl Codegen {
                 self.gen_expr(&args[1], 6); // rsi = src
                 self.gen_expr(&args[0], 7); // rdi = dst
                 self.gen_expr(&args[2], 1); // rcx = n
-                // 保存 rdi 作为返回值 (memmove 返回 dst)
+                                            // 保存 rdi 作为返回值 (memmove 返回 dst)
                 self.emit_insn(&Insn::new(
                     X86_64Opcode::Stack {
                         op: crate::codegen::x86_64::opcode::StackOp::Push,
@@ -1359,8 +1356,8 @@ impl Codegen {
                 }
                 self.emit_insn(&Insn::noarg(NoArgOp::Std)); // std
                 self.emit_insn(&Insn::noarg(NoArgOp::RepMovsb)); // rep movsb (反向)
-                // `emit_insn` 默认会省掉「冗余 cld」（本单元没有能弄脏 DF 的 asm 时），
-                // 但这里刚刚自己 `std` 过，这条 cld 是 ABI 必需的，不能省。
+                                                                 // `emit_insn` 默认会省掉「冗余 cld」（本单元没有能弄脏 DF 的 asm 时），
+                                                                 // 但这里刚刚自己 `std` 过，这条 cld 是 ABI 必需的，不能省。
                 self.asm_sets_direction = true;
                 self.emit_insn(&Insn::noarg(NoArgOp::Cld)); // cld（恢复 DF=0）
                 self.jmp_rel32(&l_done, JumpKind::Jmp);
@@ -1579,14 +1576,22 @@ impl Codegen {
                 true
             },
             // __builtin_setjmp(buf): GCC 语义实现.
-            // buf 布局 (前 3 个 slot, 兼容 GCC 5-word buffer 约定):
+            // buf 布局:
             //   buf[0] = receiver label 地址 (__builtin_longjmp 的落点)
-            //   buf[1] = 捕获时刻 rsp (含本 builtin 内部分配的 48 字节临时区)
+            //   buf[1] = 快照区基址 (本帧内的固定 48B 槽, 见下)
             //   buf[2] = r13 (dcc 帧基址)
+            //   buf[3] = 捕获时刻 rsp (longjmp 用它复原栈)
             // 直接调用返回 0; 经 __builtin_longjmp 返回时 receiver 处写 1.
-            // 栈上临时区布局: [rsp]=setjmp 结果, [rsp+8..48]=callee-saved
+            // 快照区布局: [基址]=setjmp 结果, [基址+8..48]=callee-saved
             // GP 寄存器 (rbx,r12,r14,r15,rbp) 备份 — longjmp 返回时恢复,
             // 避免陈旧寄存器值 (对应 GCC returns_twice 语义)。
+            //
+            // 快照区**必须是帧内的固定槽, 不能是 setjmp 自己 `sub rsp` 出来的
+            // 临时区**：那样 `add rsp` 之后这块空间立刻变成后续调用的出参/返回地址区，
+            // `call inner` 的返回地址正好落在 `[rsp+0x28]`（rbp 快照）上，longjmp
+            // 回来恢复的 %rbp 变成了返回地址 —— 跳表分派 `jmp *(%rbp,%idx,8)` 直接
+            // 在 `.text` 里乱跳。槽位由 `plan_late_slot_budget` 的
+            // `setjmp_sites * 6` 计入晚分配带预算。
             //
             // 为什么 `rbp` 也进快照（阶段 6 批 4）：SysV 的 callee-saved 集就是
             // rbx/rbp/r12-r15，而 glibc 的 `sigsetjmp` 存的正是这五个。本端以前只存四个
@@ -1598,62 +1603,37 @@ impl Codegen {
                 }
                 let recv = self.fresh_label();
                 let cont = self.fresh_label();
+                // 快照区：本帧内固定 48B（6 槽）。名字按发射位置唯一 ⇒ 一个站点一份；
+                // 预算由 `late_need_expr` 的 `setjmp_sites * 6` 计入晚分配带（少记即 E1133）。
+                let snap = self.register_var(
+                    &format!("__setjmp_snap_{}", self.pos()),
+                    &Type::Array(Box::new(QualType::new(Type::Char)), ArraySize::Const(48)),
+                );
                 // rdi = buf
                 self.gen_expr(&args[0], 7);
-                // 栈上临时区
-                self.emit_insn(&Insn::sub_rsp_imm(0x30)); // sub rsp, 48
+                // 直接返回 0；receiver 那条路把它改写成 1
+                self.emit_insn(&Insn::store_imm_mem(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    13,
+                    snap as i32,
+                    0,
+                ));
+                // 保存 callee-saved GP 寄存器（SysV：rbx/rbp/r12-r15）
+                self.store_stack(3, snap + 8); // rbx
+                self.store_stack(12, snap + 16); // r12
+                self.store_stack(14, snap + 24); // r14
+                self.store_stack(15, snap + 32); // r15
+                self.store_stack(5, snap + 40); // rbp
+                                                // buf[1] = 快照区基址（诊断用；longjmp 不需要它，槽位是常量偏移）
+                self.emit_lea_r13(0, snap);
                 self.emit_insn(&Insn::mov_rm_mem(
                     false,
                     crate::codegen::shared::asm_operand::Width::B64,
                     0,
-                    4,
-                    0,
-                )); // mov qword [rsp], 0 placeholder
-                    // 保存 callee-saved pool 寄存器
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    3,
-                    4,
-                    8,
-                )); // mov [rsp+8], rbx
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    12,
-                    4,
-                    0x10,
-                )); // mov [rsp+16], r12
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    14,
-                    4,
-                    0x18,
-                )); // mov [rsp+24], r14
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    15,
-                    4,
-                    0x20,
-                )); // mov [rsp+32], r15
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    5,
-                    4,
-                    0x28,
-                )); // mov [rsp+40], rbp
-                    // buf[1] = rsp (含临时区)
-                self.emit_insn(&Insn::mov_rm_mem(
-                    false,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    4,
                     7,
                     8,
-                )); // mov [rdi+8], rsp
-                    // buf[2] = r13
+                )); // mov [rdi+8], rax
+                    // buf[2] = r13 (dcc 帧基址)
                 self.emit_insn(&Insn::mov_rm_mem(
                     false,
                     crate::codegen::shared::asm_operand::Width::B64,
@@ -1661,6 +1641,14 @@ impl Codegen {
                     7,
                     0x10,
                 )); // mov [rdi+16], r13
+                    // buf[3] = 捕获时刻 rsp（longjmp 用它复原栈；含 VLA 时 rsp 与序言值不同）
+                self.emit_insn(&Insn::mov_rm_mem(
+                    false,
+                    crate::codegen::shared::asm_operand::Width::B64,
+                    4,
+                    7,
+                    0x18,
+                )); // mov [rdi+24], rsp
                     // buf[0] = receiver 地址: lea rax, [rip+recv] → mov [rdi], rax
                 self.emit_insn(&Insn::lea_rip(0));
                 let disp_pos = self.pos() - 4;
@@ -1686,59 +1674,28 @@ impl Codegen {
                 )); // mov [rdi], rax
                     // 直接路径跳过 receiver
                 self.jmp_rel32(&cont, JumpKind::Jmp);
-                // receiver: longjmp 落点 (rsp/r13 已恢复到捕获点)
+                // receiver: longjmp 落点 (rsp/r13 已由 longjmp 恢复到捕获点)
                 self.label(&recv);
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    3,
-                    4,
-                    8,
-                )); // mov rbx, [rsp+8]
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    12,
-                    4,
-                    0x10,
-                )); // mov r12, [rsp+16]
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    14,
-                    4,
-                    0x18,
-                )); // mov r14, [rsp+24]
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    15,
-                    4,
-                    0x20,
-                )); // mov r15, [rsp+32]
-                self.emit_insn(&Insn::mov_rm_mem(
-                    true,
-                    crate::codegen::shared::asm_operand::Width::B64,
-                    5,
-                    4,
-                    0x28,
-                )); // mov rbp, [rsp+40]
+                self.load_stack(3, snap + 8); // rbx
+                self.load_stack(12, snap + 16); // r12
+                self.load_stack(14, snap + 24); // r14
+                self.load_stack(15, snap + 32); // r15
+                self.load_stack(5, snap + 40); // rbp
                 self.emit_insn(&Insn::store_imm_mem(
                     crate::codegen::shared::asm_operand::Width::B64,
-                    4,
-                    0,
+                    13,
+                    snap as i32,
                     1,
-                )); // mov qword [rsp], 1
+                )); // 快照槽 = 1
                 self.label(&cont);
-                // 结果 → dst
+                // 结果 → dst（零扩展由调用者按 dst 宽度处理）
                 self.emit_insn(&Insn::mov_rm_mem(
                     true,
                     crate::codegen::shared::asm_operand::Width::B64,
                     dst,
-                    4,
-                    0,
-                )); // mov dst, [rsp]
-                self.emit_insn(&Insn::add_rsp_imm(0x30)); // add rsp, 48
+                    13,
+                    snap as i32,
+                ));
                 true
             },
             // __builtin_longjmp(buf, val): 恢复 rsp/r13 后跳转到 receiver.
@@ -1756,8 +1713,8 @@ impl Codegen {
                     crate::codegen::shared::asm_operand::Width::B64,
                     4,
                     7,
-                    8,
-                )); // mov rsp, [rdi+8]
+                    0x18,
+                )); // mov rsp, [rdi+24]
                 self.emit_insn(&Insn::mov_rm_mem(
                     true,
                     crate::codegen::shared::asm_operand::Width::B64,
@@ -2974,10 +2931,10 @@ impl Codegen {
                 let is_f = matches!(arg_ty, Type::Float);
                 // 1. isinf: |x| == +Inf 且非 NaN
                 self.gen_expr(&args[0], Self::EVAL_BASE); // xmm0 = x
-                // abs 掩码必须按类型取: float 的符号位在低 dword 的 bit31, 用 64 位
-                // 掩码 0x7FFF_FFFF_FFFF_FFFF 时低 32 位恰是 0xFFFF_FFFF, 清不掉那个
-                // 符号位 —— `-Inf` 掩完仍是 `-Inf`, ucomiss 判等失败, isinf 返回 0
-                // (float32-tg-2 / float64-tg-2 等用例实测)。
+                                                          // abs 掩码必须按类型取: float 的符号位在低 dword 的 bit31, 用 64 位
+                                                          // 掩码 0x7FFF_FFFF_FFFF_FFFF 时低 32 位恰是 0xFFFF_FFFF, 清不掉那个
+                                                          // 符号位 —— `-Inf` 掩完仍是 `-Inf`, ucomiss 判等失败, isinf 返回 0
+                                                          // (float32-tg-2 / float64-tg-2 等用例实测)。
                 let abs_mask: i64 = if is_f {
                     0x7FFF_FFFF
                 } else {
@@ -3083,7 +3040,8 @@ impl Codegen {
                         // movmskps 收集的是 4 个 dword 的 bit31: float 的符号位落在
                         // eax bit0, 而 double 的符号位是 lane1 的 bit31 → eax bit1。
                         // 不右移就只看到 dword0 的符号, double `-Inf` 会返回 +1。
-                        self.emit_insn(&Insn::shift_reg_imm8_c1_b32(0b101, 0, 1)); // shr eax, 1
+                        self.emit_insn(&Insn::shift_reg_imm8_c1_b32(0b101, 0, 1));
+                        // shr eax, 1
                     }
                     self.emit_insn(&Insn::alu_rm_reg_imm8(4, 0, 1)); // and eax, 1 (eax = sign)
                     self.emit_insn(&Insn::new(
@@ -3110,7 +3068,7 @@ impl Codegen {
                         6,
                     )); // xor esi, esi
                 }
-                    // 3. 合成: eax=isinf, edx=isinf, eax=-isinf; 若 sign==0, eax=edx
+                // 3. 合成: eax=isinf, edx=isinf, eax=-isinf; 若 sign==0, eax=edx
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                         rip_relative: false,
@@ -3196,11 +3154,7 @@ impl Codegen {
                 let is_f = matches!(arg_ty, Type::Float);
                 // abs 掩码按类型取：float 的符号位在低 dword 的 bit31，64 位掩码
                 // 0x7FFF_FFFF_FFFF_FFFF 的低 32 位是全 1，清不掉那个符号位。
-                let abs_mask: u64 = if is_f {
-                    0x7FFF_FFFF
-                } else {
-                    0x7FFF_FFFF_FFFF_FFFF
-                };
+                let abs_mask: u64 = if is_f { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF };
                 self.gen_expr(&args[0], Self::EVAL_BASE); // xmm0 = x
                                                           // 加载 abs_mask 到 xmm1
                 self.emit_insn(&Insn::new(
@@ -3451,16 +3405,16 @@ impl Codegen {
                     Type::Float128 => {
                         // xmm0 = {lo64, hi64}: exp = hi[62:48], 尾数 = lo | hi[47:0]
                         self.emit_insn(&Insn::gpr_xmm(false, Width::B64, 0, 0)); // movq rax, xmm0
-                        // 高低 64 位互换用 pshufd $0x4E（不是 psrlq $64：
-                        // packed shift 的计数 ≥ 元素宽度时结果是**全零**，不是把
-                        // 高半搬到低半）。66 0F 70 C0 4E = pshufd xmm0,xmm0,0x4E。
+                                                                                 // 高低 64 位互换用 pshufd $0x4E（不是 psrlq $64：
+                                                                                 // packed shift 的计数 ≥ 元素宽度时结果是**全零**，不是把
+                                                                                 // 高半搬到低半）。66 0F 70 C0 4E = pshufd xmm0,xmm0,0x4E。
                         self.emit_insn(&Insn::raw_bytes(&[0x66, 0x0F, 0x70, 0xC0, 0x4E]));
                         self.emit_insn(&Insn::gpr_xmm(false, Width::B64, 1, 0)); // movq rcx, xmm0
                         self.mov(2, 1); // mov rdx, rcx
                         self.emit_insn(&Insn::shift_reg_imm8_c1_b64(5, 2, 48)); // shr rdx, 48
                         self.emit_insn(&Insn::alu_rm_reg_imm32_b64(4, 2, 0x7FFF)); // and edx, 0x7FFF
                         self.emit_insn(&Insn::shift_reg_imm8_c1_b64(4, 1, 16)); // shl rcx, 16
-                        // or rcx, rax (48 09 C1): 尾数非零 = lo!=0 || hi[47:0]!=0
+                                                                                // or rcx, rax (48 09 C1): 尾数非零 = lo!=0 || hi[47:0]!=0
                         self.emit_insn(&Insn::raw_bytes(&[0x48, 0x09, 0xC1]));
                         // 统一约定: ecx = 指数, rdx = 尾数（tail 分类读这对寄存器）
                         self.mov(0, 1); // mov rax, rcx
@@ -3817,7 +3771,9 @@ impl Codegen {
             // 循环体只有 8 条指令且每轮的「数据位」就是 data 的最低位，
             // 直接按位宽展开（最多 64 轮）—— 不必占一个计数器寄存器
             // （rcx 存着 crc，而 dcc 的表达式求值区只有 rax/rcx/rdx）。
-            "__builtin_crc32_data8" | "__builtin_crc32_data16" | "__builtin_crc32_data32"
+            "__builtin_crc32_data8"
+            | "__builtin_crc32_data16"
+            | "__builtin_crc32_data32"
             | "__builtin_crc32_data64" => {
                 if args.len() < 3 {
                     self.mov_imm(dst, 0);
@@ -3855,16 +3811,31 @@ impl Codegen {
                 use crate::codegen::x86_64::opcode::AluOp as A;
                 for _ in 0..bits {
                     self.mov(8, 1); // r8 = crc
-                    self.emit_insn(&Insn::alu_rm_reg_reg(A::Xor, crate::codegen::shared::asm_operand::Width::B64, 8, 0)); // r8 ^= data
+                    self.emit_insn(&Insn::alu_rm_reg_reg(
+                        A::Xor,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        8,
+                        0,
+                    )); // r8 ^= data
                     self.emit_insn(&Insn::alu_rm_reg_imm8_b64(4, 8, 1)); // r8 &= 1
                     self.emit_insn(&Insn::unary_rm_reg(
                         crate::codegen::x86_64::opcode::UnaryOp::Neg,
                         crate::codegen::shared::asm_operand::Width::B64,
                         8,
                     )); // r8 = -r8（0/全 1 掩码）
-                    self.emit_insn(&Insn::alu_rm_reg_reg(A::And, crate::codegen::shared::asm_operand::Width::B64, 8, 2)); // r8 &= poly
+                    self.emit_insn(&Insn::alu_rm_reg_reg(
+                        A::And,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        8,
+                        2,
+                    )); // r8 &= poly
                     self.emit_insn(&Insn::shift_reg_imm8_c1_b64(5, 1, 1)); // crc >>= 1
-                    self.emit_insn(&Insn::alu_rm_reg_reg(A::Xor, crate::codegen::shared::asm_operand::Width::B64, 1, 8)); // crc ^= r8
+                    self.emit_insn(&Insn::alu_rm_reg_reg(
+                        A::Xor,
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        1,
+                        8,
+                    )); // crc ^= r8
                     self.emit_insn(&Insn::shift_reg_imm8_c1_b64(5, 0, 1)); // data >>= 1
                 }
                 self.pop(8); // 恢复 r8
@@ -4221,9 +4192,7 @@ impl Codegen {
                 // 必须按操作数完整 128 位宽度运算, 再检查结果能否放入目标类型。
                 // 只按目标宽度算会把 ~g (2^128-1) 当成 2^64-1 判成“不溢出”
                 // (pr117476-2)。加法/减法可精确判; 乘法保留下方 64 位路径。
-                if size < 16
-                    && op != 2
-                    && (args[0].ty().size() >= 16 || args[1].ty().size() >= 16)
+                if size < 16 && op != 2 && (args[0].ty().size() >= 16 || args[1].ty().size() >= 16)
                 {
                     // 两个操作数按自身符号性扩展到 128 位: gen_expr 对 <128 位
                     // 整数只保证低宽度有效, 有符号 int 的高位必须 movsx/cqo。
@@ -4304,7 +4273,7 @@ impl Codegen {
                         8,
                         11,
                     ); // adc/sbb r8, r11 (high)
-                      // CF (第128位进位) → r10 (0/1)
+                       // CF (第128位进位) → r10 (0/1)
                     self.emit_insn(&Insn::setcc_reg(
                         crate::codegen::x86_64::opcode::CondCode::B,
                         2,
@@ -4313,11 +4282,7 @@ impl Codegen {
                     self.mov(10, 2); // r10 = cf
                     if unsigned {
                         // overflow = cf | (r8 != 0) | ((rcx >> 8*size) != 0)
-                        self.emit_alu_rm_reg64(
-                            crate::codegen::x86_64::opcode::AluOp::Or,
-                            10,
-                            8,
-                        );
+                        self.emit_alu_rm_reg64(crate::codegen::x86_64::opcode::AluOp::Or, 10, 8);
                         if size < 8 {
                             let bits = (size * 8) as u8;
                             self.mov(2, 1); // rdx = rcx
@@ -4373,11 +4338,7 @@ impl Codegen {
                                 8,
                                 2,
                             ); // r8 ^= sign
-                            self.emit_alu_rm_reg64(
-                                crate::codegen::x86_64::opcode::AluOp::Or,
-                                0,
-                                8,
-                            ); // rax |= r8
+                            self.emit_alu_rm_reg64(crate::codegen::x86_64::opcode::AluOp::Or, 0, 8); // rax |= r8
                             self.emit_alu_rm_reg64(
                                 crate::codegen::x86_64::opcode::AluOp::Or,
                                 10,
@@ -6874,11 +6835,10 @@ impl Codegen {
                     .get(1)
                     .and_then(|e| const_eval::eval(e).ok())
                     .unwrap_or(0);
-                let size = args
-                    .first()
-                    .map_or_else(|| const_eval::object_size_unknown(type_arg), |p| {
-                        const_eval::object_size_value(p, type_arg)
-                    });
+                let size = args.first().map_or_else(
+                    || const_eval::object_size_unknown(type_arg),
+                    |p| const_eval::object_size_value(p, type_arg),
+                );
                 self.mov_imm(dst, size);
                 true
             },
@@ -7345,11 +7305,7 @@ impl Codegen {
                     return true;
                 }
                 let is_f = matches!(arg_ty, Type::Float);
-                let mask: u64 = if is_f {
-                    0x7FFF_FFFF
-                } else {
-                    0x7FFF_FFFF_FFFF_FFFF
-                };
+                let mask: u64 = if is_f { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF };
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                         rip_relative: false,
@@ -7553,11 +7509,7 @@ impl Codegen {
                 self.gen_expr(&args[0], Self::EVAL_BASE);
                 // abs 掩码按类型取（float 的符号位在低 dword bit31，64 位掩码
                 // 清不掉，−Inf 掩完仍是 −Inf，比较得 1 ⇒ isfinite 误报）。
-                let abs_mask: u64 = if is_f {
-                    0x7FFF_FFFF
-                } else {
-                    0x7FFF_FFFF_FFFF_FFFF
-                };
+                let abs_mask: u64 = if is_f { 0x7FFF_FFFF } else { 0x7FFF_FFFF_FFFF_FFFF };
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
                         rip_relative: false,
@@ -7782,11 +7734,7 @@ impl Codegen {
                 // ucomiss/ucomisd xmm0, xmm1: 比较 a vs b
                 self.emit_insn(&Insn::simd_arith_reg(
                     SimdArithOp::Ucomi,
-                    if cmp_double {
-                        SimdWidth::SD
-                    } else {
-                        SimdWidth::SS
-                    },
+                    if cmp_double { SimdWidth::SD } else { SimdWidth::SS },
                     0,
                     1,
                 ));
@@ -9207,13 +9155,13 @@ impl Codegen {
                 )); // and ecx, eax (ecx = MXCSR & excepts)
                 self.emit_insn(&Insn::add_rsp_imm(8)); // add rsp, 8
                                                        // 测试 x87 FPU 状态字异常标志
-                // x87 状态字低 6 位与 FE_* 同布局, 但 DE(0x02) 不在
-                // FE_ALL_EXCEPT(0x3d) 里: glibc 的 fetestexcept 只返回
-                // `sw & excepts & FE_ALL_EXCEPT`。旧写法 `and ax, ax` 是空操作,
-                // 把残留的 DE 也报出去 —— torture/float128-div-underflow.c 的
-                // `fetestexcept(FE_UNDERFLOW|FE_INEXACT)` 因此误报 0x02 而 abort。
-                // fnstsw ax 会覆盖 eax 低 16 位 (此时 eax 保存 excepts 掩码),
-                // 先入栈保全, 读完状态字再按掩码过滤。
+                                                       // x87 状态字低 6 位与 FE_* 同布局, 但 DE(0x02) 不在
+                                                       // FE_ALL_EXCEPT(0x3d) 里: glibc 的 fetestexcept 只返回
+                                                       // `sw & excepts & FE_ALL_EXCEPT`。旧写法 `and ax, ax` 是空操作,
+                                                       // 把残留的 DE 也报出去 —— torture/float128-div-underflow.c 的
+                                                       // `fetestexcept(FE_UNDERFLOW|FE_INEXACT)` 因此误报 0x02 而 abort。
+                                                       // fnstsw ax 会覆盖 eax 低 16 位 (此时 eax 保存 excepts 掩码),
+                                                       // 先入栈保全, 读完状态字再按掩码过滤。
                 self.push(0);
                 self.emit_insn(&Insn::sub_rsp_imm(8)); // sub rsp, 8
                 self.emit_insn(&Insn::x87_fixed(0xDF, 0xE0)); // fnstsw ax (x87 状态字 -> ax)
@@ -9243,7 +9191,7 @@ impl Codegen {
                     0,
                     2,
                 )); // and eax, edx (只保留 excepts 选中的位)
-                // 合并 MXCSR 和 x87 结果 (OR)
+                    // 合并 MXCSR 和 x87 结果 (OR)
                 self.emit_insn(&Insn::alu_rm_reg_reg(
                     crate::codegen::x86_64::opcode::AluOp::Or,
                     crate::codegen::shared::asm_operand::Width::B32,

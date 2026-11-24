@@ -772,11 +772,7 @@ fn va_arg_prologue_omits_xmm_under_mno_sse() {
         assert!(dump.status.success(), "{tag}: objdump -d failed");
         let text = String::from_utf8_lossy(&dump.stdout).into_owned();
         let _ = fs::remove_file(&obj);
-        assert_eq!(
-            text.contains("%xmm"),
-            want_xmm,
-            "{tag}: 变参序言的 XMM spill 形态不符\n{text}"
-        );
+        assert_eq!(text.contains("%xmm"), want_xmm, "{tag}: 变参序言的 XMM spill 形态不符\n{text}");
     }
 }
 
@@ -826,8 +822,5 @@ int main (void) {
     );
     let rc = run_exe(&exe);
     let _ = fs::remove_file(&exe);
-    assert_eq!(
-        rc, 0,
-        "complex LD struct-by-value/va_arg mismatch (rc={rc})"
-    );
+    assert_eq!(rc, 0, "complex LD struct-by-value/va_arg mismatch (rc={rc})");
 }
