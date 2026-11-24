@@ -1381,3 +1381,29 @@ exposes those entries as bare names while a class scope is active, and
 now fully green (85 592 B object, rc 0). Gates: lib 3907 passed / 2 ignored,
 integration 1763 passed / 6 ignored, fixtures green (`scanned=151`,
 `fixtures=1254`); new cross-checked fixture `cc1_constexpr_array_case`.
+
+Follow-up 4 (2026-11-24): the latent silent wrong value registered at the
+start of round 18 is now closed. `static const int sz = (int) sizeof (e);`
+where `e` is a nested class defined earlier in the same class body printed a
+different garbage number on every run, in class templates and in plain
+classes alike. `build_class_members` folds static data member initializers in
+its data-member pass (pass 1) while nested classes are only built in pass 3,
+and pass 0 hoisted only nested classes referenced *by value* from non-static
+fields. `fold_sizeof_type` therefore failed on an incomplete `e`, returned
+`None` with `missing_dep == false`, left no entry in `static_const_values`,
+and every use degraded to a nameless `HirExprKind::Global` that lower_ir reads
+from an unallocated stack slot. Pass 0 now also hoists nested classes that
+were declared *before* a static data member whose initializer names them in a
+type operand (`sizeof`/`alignof`, the cast family, `T()`, type traits,
+`offsetof`), collected by one recursive walk that reuses `sub_exprs_mut`, and
+closed over member typedef aliases with the existing rule. Later-declared
+nested classes are deliberately not hoisted: [class.mem]/6 excludes static
+data member initializers from the complete-class context and g++ rejects that
+program. Both forms now fold to the g++ value (8 and 16) deterministically
+across three runs. Gates: lib 3907 passed / 2 ignored, integration 1764
+passed / 6 ignored, fixtures green (`scanned=151`, `fixtures=1255`); new
+cross-checked fixture `cc1_sizeof_nested_static_const`. Residual: on the
+invalid later-declared form dcc still accepts the program silently (g++ does
+not); the proposed "static const without a folded value is a hard error"
+safety net was not added because legitimate `static const int x;` plus an
+out-of-class definition share the same read seam.
