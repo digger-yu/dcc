@@ -1,14 +1,14 @@
 arith_basic:
 push %r13
 mov %rsp,%r13
-sub $0x70,%rsp
+sub $0x50,%rsp
 mov %rbx,-0x8(%r13)
 mov %r12,-0x10(%r13)
 mov %r14,-0x18(%r13)
 mov %r15,-0x20(%r13)
-mov %rdi,-0x58(%r13)
-mov %rsi,-0x60(%r13)
-mov %rdx,-0x68(%r13)
+mov %rdi,-0x38(%r13)
+mov %rsi,-0x40(%r13)
+mov %rdx,-0x48(%r13)
 movslq %edi,%rax
 mov %rax,-0x28(%r13)
 movslq %esi,%r8
@@ -33,11 +33,11 @@ cqto
 idiv %r8
 movslq %eax,%rax
 mov %eax,%r12d
-movslq -0x58(%r13),%rax
+movslq -0x38(%r13),%rax
 shl $0x2,%rax
 movslq %eax,%rax
 mov %rax,-0x28(%r13)
-movslq -0x60(%r13),%r8
+movslq -0x40(%r13),%r8
 sar $0x1,%r8
 add %r8,%rax
 movslq %eax,%rax
@@ -61,7 +61,7 @@ mov -0x8(%r13),%rbx
 mov -0x10(%r13),%r12
 mov -0x18(%r13),%r14
 mov -0x20(%r13),%r15
-add $0x70,%rsp
+add $0x50,%rsp
 pop %r13
 ret
 <nop padding>

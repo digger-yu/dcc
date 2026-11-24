@@ -3288,3 +3288,178 @@ fn always_inline_static_unused_and_extern_gnu_inline_are_dropped() {
         );
     }
 }
+
+/// `for` 的 init 是**声明**且初值是另一个局部/形参（`for (int x = v; …)`）时，
+/// `-O2` 的 `ast_gvn`（`coalesce_block`）曾在 for-init 的合成块上把 `x` 与 `v`
+/// 合并并删掉 `x` 的声明 —— 而 cond/step/body 里的 `x` 仍是旧名，SSA 构建
+/// 于是把它当文件作用域符号（`SymAddr("x")`），init 的 store 也不见了。
+///
+/// 现场：`static int a2(int v){int out=-1;for(int x=v;out<0;)out=x;return out;}`
+/// 在 `-O2` 返回 `x` 的地址（垃圾值 / 偶发死循环），`-O0`/`-O1` 与 gcc 都返回 12。
+/// 红法：把 `gvn_stmt` 的 `Stmt::For` 臂改回 `gvn_stmt(i, tr, …)` ⇒ 本用例在
+/// `-O2`/`-O3` 断言失败（输出不是 `12`，或被 `run_exe_bounded` 判为 HANG）。
+#[test]
+#[cfg(unix)]
+fn for_init_decl_copy_survives_o2_coalesce() {
+    let src = r#"
+#include <stdio.h>
+static int a2(int v) { int out = -1; for (int x = v; out < 0; ) out = x; return out; }
+static int a6(int v) { int seed = v + 1; int out = -1; for (int x = seed; out < 0; ) out = x; return out; }
+int main(void)
+{
+    int r2 = a2(12), r6 = a6(20);
+    printf("%d %d\n", r2, r6);
+    return (r2 == 12 && r6 == 21) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-init-decl-copy", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "12 21\n",
+            "{opt}: for-init 声明被误编译（x 被当成文件作用域符号）"
+        );
+        assert_eq!(rc, 0, "{opt}: for-init 声明用例退出码应为 0");
+    }
+}
+
+/// 嵌套形态：外层 `for` 的 init 也是声明（`bool done = false`），内层
+/// `for (int x = v; …)`。两层 init 都落在 for-init 合成块里，`-O2` 曾把内层的
+/// `x`/外层 `done` 的声明一并删掉（`a1=1310720 a4=1310720` 那族现场）。
+#[test]
+#[cfg(unix)]
+fn nested_for_init_decls_survive_o2_coalesce() {
+    let src = r#"
+#include <stdio.h>
+#include <stdbool.h>
+static int a1(int v)
+{
+    int out = -1;
+    for (bool done = false; !done; done = true)
+        for (int x = v; !done; done = true)
+            out = x;
+    return out;
+}
+static int a4(int v)
+{
+    int out = -1;
+    for (int i = 0; i < 1; i++)
+        for (int x = v; out < 0; )
+            out = x;
+    return out;
+}
+static int a5(int v)
+{
+    int out = -1;
+    for (int i = 0; i < 2; i++) {
+        for (int x = v; out < 0; )
+            out = x;
+    }
+    return out;
+}
+int main(void)
+{
+    int r1 = a1(11), r4 = a4(14), r5 = a5(15);
+    printf("%d %d %d\n", r1, r4, r5);
+    return (r1 == 11 && r4 == 14 && r5 == 15) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("nested-for-init-decl", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "11 14 15\n",
+            "{opt}: 嵌套 for-init 声明被误编译"
+        );
+        assert_eq!(rc, 0, "{opt}: 嵌套 for-init 声明用例退出码应为 0");
+    }
+}
+
+/// `for` 首次条件在编译期恒假、init 为**表达式**：循环体一次都不该执行。
+///
+/// 缺陷现场：builder 在循环之后沿用「体内最后那个版本」(`out.2`)，但首次条件
+/// 为假时那条出口路径上并没有 `out.2` 的定义 —— IR 不是合法 SSA。`-O2` 的
+/// jump_threading 把常量分支折成 `Jump(for.end)`、dbe 再删掉循环体后，只剩一条
+/// 悬空读；regalloc 的活性因此看不到 `out` 还活着，把 `x` 复用到同一个号，
+/// `return out` 读到 `x` 的值 (e1–e4 得 12，应为 5)。`-O0/-O1/-O3` 不暴露是
+/// 因为那条 pass 组合没跑全。
+///
+/// 同时保留一条「首次条件为真」的对照 (`run`)，确认出口 phi 不会把真会执行的
+/// 循环改坏。
+#[test]
+#[cfg(unix)]
+fn for_false_first_condition_expr_init_never_enters_body() {
+    let src = r#"
+#include <stdio.h>
+static int e1(int v) { int out = 5, x; for (x = v; out < 0; ) out = x; return out; }
+static int e3(int v) { int out = 5, x; for (x = v; out < 0; x++) out = x; return out; }
+static int run(int v) { int out = -1, x; for (x = v; out < 0; ) out = x; return out; }
+int main(void)
+{
+    printf("%d %d %d\n", e1(12), e3(12), run(12));
+    return (e1(12) == 5 && e3(12) == 5 && run(12) == 12) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-false-cond-expr", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "5 5 12\n",
+            "{opt}: 首次条件恒假的 for 仍执行了循环体 (或循环后读到错误定义)"
+        );
+        assert_eq!(rc, 0, "{opt}: for 常量假条件用例退出码应为 0");
+    }
+}
+
+/// 同上，但 init 是**声明** (`for (int x = v; …)`)：两种 init 形态都必须覆盖。
+#[test]
+#[cfg(unix)]
+fn for_false_first_condition_decl_init_never_enters_body() {
+    let src = r#"
+#include <stdio.h>
+static int e2(int v) { int out = 5; for (int x = v; out < 0; ) out = x; return out; }
+static int e4(int v) { int out = 5; for (int x = v; out < 0; x++) out = x; return out; }
+int main(void)
+{
+    printf("%d %d\n", e2(12), e4(12));
+    return (e2(12) == 5 && e4(12) == 5) ? 0 : 1;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2", "-O3"] {
+        let (out, exe) = run_compile_and_run_flags("for-false-cond-decl", src, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: 编译失败: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (rc, stdout, _) = run_exe_bounded(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "5 5\n",
+            "{opt}: 声明式 init + 首次条件恒假的 for 仍执行了循环体"
+        );
+        assert_eq!(rc, 0, "{opt}: for 声明 init 常量假条件用例退出码应为 0");
+    }
+}

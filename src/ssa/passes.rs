@@ -149,6 +149,13 @@ pub fn run_pipelining(func: &mut Function) -> bool {
         }
         headers.push(name);
     }
+    // 候选头必须**真有回边**：循环出口块现在也会带出口 phi，只按「有 phi」筛会把
+    // 它们送进闸门，白算一遍支配集并制造「没有回边」的噪声拒因。无 phi 的函数
+    // 在这里提前结束，不必为这条筛选付一次支配集计算。
+    if !headers.is_empty() {
+        let doms = crate::ssa::compute_dominators(func);
+        headers.retain(|h| crate::ssa::pipelining::is_loop_header(func, h, &doms));
+    }
     let mut changed = false;
     // 诊断窗口：流水的错值只在真实管线里出现，单测看的是未经其它 pass 的 SSA，
     // 所以必须有一条路径能看到「计划 + 落地后 IR」（只写 stderr，不参与产物字节）。

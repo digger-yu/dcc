@@ -1389,11 +1389,13 @@ mod shape_tests {
         panic!("找不到函数 {name}");
     }
 
-    /// 所有带 phi 的块都是候选头（头的判据是「有 phi 且有回边」，不是「是分支块」）。
+    /// 所有带 phi **且有回边**的块都是候选头（头的判据是「有 phi 且有回边」，不是
+    /// 「有 phi」—— 循环出口 phi 同样让块带 phi）。
     fn classify_any(f: &Function) -> Result<PipelinedLoop, Vec<(String, &'static str)>> {
         let mut errs = Vec::new();
+        let doms = crate::ssa::compute_dominators(f);
         for name in crate::ssa::ordered_block_names(f) {
-            if f.blocks[&name].phis.is_empty() {
+            if f.blocks[&name].phis.is_empty() || !is_loop_header(f, &name, &doms) {
                 continue;
             }
             match classify_loop(f, &name) {
@@ -2666,11 +2668,31 @@ pub fn plan_for_header(func: &Function, header: &str) -> Result<PipelinePlan, &'
     plan_for_header_with(func, header, &Resources::default())
 }
 
+/// 该「带 phi 的块」是否**真有回边**（即真的是某个自然循环的头）。
+///
+/// 循环出口 phi 也会让块带 phi；只按「有 phi」筛候选，闸门就会把它们当头并报
+/// 「没有回边」。出口 phi 现在是常态（`insert_loop_phis` 给每个唯一出口都补），
+/// 不筛掉就多算一遍支配集并制造噪声拒因。
+pub(super) fn is_loop_header(
+    func: &Function,
+    header: &str,
+    doms: &HashMap<String, HashSet<String>>,
+) -> bool {
+    crate::ssa::cfg::collect_all_preds(func)
+        .get(header)
+        .is_some_and(|preds| {
+            preds
+                .iter()
+                .any(|p| crate::ssa::cfg::is_back_edge(p, header, doms))
+        })
+}
+
 /// 函数里所有可流水循环的计划（按块名序遍历，保证可复现）。
 pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
     let mut out = Vec::new();
+    let doms = crate::ssa::compute_dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
-        if func.blocks[&name].phis.is_empty() {
+        if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
         }
         if let Ok(p) = plan_for_header_with(func, &name, res) {
@@ -2687,8 +2709,9 @@ pub fn plans_for(func: &Function, res: &Resources) -> Vec<PipelinePlan> {
 /// 全部是这个入口给出的原因定位的。
 pub fn rejections(func: &Function, res: &Resources) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
+    let doms = crate::ssa::compute_dominators(func);
     for name in crate::ssa::ordered_block_names(func) {
-        if func.blocks[&name].phis.is_empty() {
+        if func.blocks[&name].phis.is_empty() || !is_loop_header(func, &name, &doms) {
             continue;
         }
         if let Err(e) = plan_for_header_with(func, &name, res) {
@@ -2788,8 +2811,9 @@ mod gate_tests {
                 .into_iter()
                 .map(|p| p.lp.header.clone())
                 .collect();
+            let doms = crate::ssa::compute_dominators(&f);
             for b in crate::ssa::ordered_block_names(&f) {
-                if f.blocks[&b].phis.is_empty() {
+                if f.blocks[&b].phis.is_empty() || !is_loop_header(&f, &b, &doms) {
                     continue;
                 }
                 assert!(

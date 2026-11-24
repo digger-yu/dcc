@@ -118,27 +118,27 @@ ret
 j_dowhile:
 push %r13
 mov %rsp,%r13
-sub $0x30,%rsp
+sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
+mov %rdi,-0x18(%r13)
 mov $0x0,%eax
 mov %eax,%ebx
 mov $0x1,%eax
 test %eax,%eax
 je <j_dowhile>
-movslq -0x20(%r13),%rax
+movslq -0x18(%r13),%rax
 movslq %ebx,%r8
 add %r8,%rax
 movslq %eax,%rax
 mov %eax,%ebx
-movslq -0x20(%r13),%rax
+movslq -0x18(%r13),%rax
 add $0x0,%rax
 movslq %eax,%rax
 add $0xffffffffffffffff,%rax
 movslq %eax,%rax
 add $0x0,%rax
 movslq %eax,%rax
-mov %eax,-0x20(%r13)
+mov %eax,-0x18(%r13)
 test %eax,%eax
 jle <j_dowhile>
 jmp <j_dowhile>
@@ -146,7 +146,7 @@ jmp <j_dowhile>
 jmp <j_dowhile>
 movslq %ebx,%rax
 mov -0x8(%r13),%rbx
-add $0x30,%rsp
+add $0x20,%rsp
 pop %r13
 ret
 <nop padding>
@@ -205,8 +205,8 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
-mov %rsi,-0x28(%r13)
+mov %rdi,-0x18(%r13)
+mov %rsi,-0x20(%r13)
 movslq %edi,%rax
 movslq %esi,%r8
 cmp %r8d,%eax
@@ -226,8 +226,8 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
-mov %rsi,-0x28(%r13)
+mov %rdi,-0x18(%r13)
+mov %rsi,-0x20(%r13)
 movslq %edi,%rax
 movslq %esi,%r8
 cmp %r8d,%eax

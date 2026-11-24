@@ -203,6 +203,16 @@ pub struct FramePlan {
     pub late_slots: i64,
     /// sret/物化槽的最大同时存活水位（`max_sret_bytes()` 静态扫描）
     pub sret_need: i64,
+    /// sret **隐藏指针**（入站 `rdi`）专用槽的字节数：内存返回的函数为 8，其余为 0。
+    ///
+    /// 这一格在 `sret_ptr_off = -frame_size + cx + va + sc`，也就是帧底那 8 字节
+    /// （帧底一条恒带都没有时它正是 [`BOTTOM_PAD`] 的位置）。以前这 8 字节只在
+    /// 「`bottom_bands > 0`」时才作为 pad 计进 `frame_size`，于是 no-bands 的帧里
+    /// 它落在帧底最后一格，而那一格同时是晚分配带 / sret 物化区 / spill 带的底：
+    /// `raw` 恰好 16 对齐时三者同址（实测 dtc 的 `data_copy_escape_string`：sret
+    /// 指针被 `data_add_marker` 的返回缓冲覆盖，写回时把长度当指针 ⇒ SIGSEGV）。
+    /// 有 sret 的函数必须显式付这一格。
+    pub sret_ptr_slot: i64,
     /// 变参 reg save area（非变参函数传 0）
     pub va_slots: i64,
     /// 嵌套函数静态链槽（非嵌套传 0）
@@ -392,7 +402,12 @@ impl LayoutMap {
         // 但它的消费者只有帧底那摞带（`rvalue_off` / 变参区 / 静态链 / vec / bf /
         // trampoline）。一条带都没有的帧（内核 16KB 栈上的多数）这 8B 没有主人，
         // 不该进 `frame_size` —— 16 字节对齐会把它放大到整 8 或 16B 的余量。
-        let bottom_pad = if bottom_bands > 0 { BOTTOM_PAD } else { 0 };
+        // 例外：sret 隐藏指针槽（`sret_ptr_slot > 0`）就住在这 8 字节上，它同样是主人。
+        let bottom_pad = if bottom_bands > 0 || p.sret_ptr_slot > 0 {
+            BOTTOM_PAD
+        } else {
+            0
+        };
         // 晚分配带的尺寸就是规划期那份预算（`Codegen::late_slot_budget`），
         // 一口 8 字节一个对象槽，与 `var_alloc_slots` 同口径。
         let late_band_bytes = p.late_slots.saturating_mul(8);
@@ -692,6 +707,7 @@ mod tests {
             // 晚分配带传 0：本用例测的就是「带不存在时全部坐标逐字节等于搬迁前」
             late_slots: 0,
             sret_need: 64,
+            sret_ptr_slot: 0,
             va_slots: 48 + 128,
             static_chain_slot: 8,
             bf_rmw_reserve: BF_RMW_RESERVE,
@@ -790,6 +806,7 @@ mod tests {
             var_bytes: 16,
             late_slots: 0,
             sret_need: 0,
+            sret_ptr_slot: 0,
             va_slots: 48 + 128,
             static_chain_slot: 8,
             bf_rmw_reserve: bf_rmw_band_reserve(3),
@@ -865,6 +882,7 @@ mod tests {
             var_bytes: 16,
             late_slots: 0,
             sret_need: 0,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -896,6 +914,7 @@ mod tests {
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -933,6 +952,7 @@ mod tests {
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -976,6 +996,7 @@ mod tests {
             var_bytes: 16,
             late_slots: 0,
             sret_need: 32,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -1020,6 +1041,7 @@ mod tests {
             var_bytes: 32,
             late_slots: 0,
             sret_need: 16,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -1105,6 +1127,7 @@ mod tests {
             var_bytes: 0,
             late_slots: 0,
             sret_need: 0,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -1130,6 +1153,7 @@ mod tests {
             var_bytes: 8,
             late_slots: 0,
             sret_need: 0,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -1145,6 +1169,66 @@ mod tests {
         assert_eq!(without.hdr, 24, "8(变量区第一槽) + 8(cs) + 8(temp)");
         assert_eq!(without.frame_size, 32, "lean 帧不再有帧底间隙");
         assert_eq!(with.frame_size, without.frame_size + 16, "两笔固定开销合起来省 16B");
+    }
+
+    /// sret 隐藏指针槽必须真的占住帧底那一格。
+    ///
+    /// 它的坐标恒为 `-frame_size + cx + va + sc`，帧底一条恒带都没有时就是帧底那 8
+    /// 字节。以前这 8 字节只在 `bottom_bands > 0` 时才作为 `BOTTOM_PAD` 进求和，
+    /// 于是 `raw` 恰好 16 对齐的帧里它与「晚分配带 / sret 物化区 / spill 带」的最后
+    /// 一格同址：返回缓冲写进去就把保存的 sret 指针踩成数据（实测 dtc 的
+    /// `data_copy_escape_string` 在这里 SIGSEGV）。
+    ///
+    /// 红法：把 `resolve` 里 `p.sret_ptr_slot > 0` 从 `bottom_pad` 判据删掉 ⇒
+    /// 下面两条「复位后必须让开」的断言变红。
+    #[test]
+    fn sret_pointer_slot_owns_the_frame_bottom() {
+        let mk = |late_slots: i64, sret_need: i64, sret_ptr_slot: i64| FramePlan {
+            temp_slots: 1,
+            cs_slots: 1,
+            top_cell: false,
+            var_bytes: 8,
+            late_slots,
+            sret_need,
+            sret_ptr_slot,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            cx_band: 0,
+            vec_reserve: 0,
+            tramp_reserve: 0,
+            stack_reserve: 0,
+            spill_slots: 0,
+        };
+        // hdr_of(1, 1, false) = 24
+        let hdr = LayoutMap::hdr_of(1, 1, false);
+        // 形状 1（dtc 的 `data_copy_escape_string`）：sret 物化区一直排到帧底。
+        let s0 = LayoutMap::resolve(&mk(0, 32, 0));
+        assert_eq!(s0.frame_size, hdr + 8 + 32, "raw 恰是 16 的对齐倍数 ⇒ 没有取整富余");
+        assert_eq!(
+            s0.sret_ptr_off,
+            s0.sret_region_base - s0.sret_need,
+            "修复前的形状：指针槽就是 sret 物化区的最低一格（同址 ⇒ 被返回缓冲覆盖）"
+        );
+        let s1 = LayoutMap::resolve(&mk(0, 32, 8));
+        assert_eq!(s1.sret_ptr_off, s1.frame_base());
+        assert!(
+            s1.sret_ptr_off + 8 <= s1.sret_region_base - s1.sret_need,
+            "登记了 sret 指针槽之后，物化区的底必须让开 8 字节（指针 {} / 物化区底 {}）",
+            s1.sret_ptr_off,
+            s1.sret_region_base - s1.sret_need
+        );
+        // 形状 2（最小复现）：晚分配带一直排到帧底。
+        let l0 = LayoutMap::resolve(&mk(4, 0, 0));
+        assert_eq!(l0.frame_size, hdr + 8 + 32);
+        assert_eq!(l0.sret_ptr_off, l0.late_band_bottom(), "修复前：指针槽与晚分配带底槽同址");
+        let l1 = LayoutMap::resolve(&mk(4, 0, 8));
+        assert!(l1.sret_ptr_off + 8 <= l1.late_band_bottom());
+        // 没有 sret 的函数一分钱也不多付（lean 帧的零 diff 形状不变）。
+        let lean0 = LayoutMap::resolve(&mk(0, 0, 0));
+        let lean1 = LayoutMap::resolve(&mk(0, 0, 8));
+        assert_eq!(lean0.frame_size, 32, "变量区 8 + 帧头 24，16 对齐不多付");
+        assert_eq!(lean1.frame_size, 48, "指针槽 8 + 16 对齐富余");
     }
 
     /// 发射期对象不再挤在变量区里了，它自己的那条带就是它的额度：带的顶贴着
@@ -1167,6 +1251,7 @@ mod tests {
                 var_bytes: 64,
                 late_slots,
                 sret_need: 32,
+                sret_ptr_slot: 0,
                 va_slots: 0,
                 static_chain_slot: 0,
                 bf_rmw_reserve: 0,

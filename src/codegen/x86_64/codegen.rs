@@ -3664,6 +3664,7 @@ mod tests {
             // 晚分配带与本用例无关（测的是 spill 翻译点），传 0 保持原有坐标
             late_slots: 0,
             sret_need: 64,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,
@@ -3753,6 +3754,7 @@ mod tests {
             var_bytes: 128,
             late_slots: 2,
             sret_need: 64,
+            sret_ptr_slot: 0,
             va_slots: 0,
             static_chain_slot: 0,
             bf_rmw_reserve: 0,

@@ -6163,3 +6163,216 @@ fn wide_string_concat_subscript_folds_per_element() {
     let _ = fs::remove_file(&exe);
     assert_eq!(rc, 0, "wide string subscript folded per byte (fails={rc})");
 }
+
+/// sret 隐藏指针槽 vs 帧底各带：一个 24 字节聚合沿 `data_grow_for` →
+/// `data_add_marker` → 调用方 的按值返回链反复 `realloc` 并递增计数。
+///
+/// 缺陷（dtc / `data_copy_escape_string` 段错误的根因）：sret 指针存在
+/// `-frame_size + cx + va + sc`，而帧底一条恒带都没有时它就是帧底最后一格；
+/// 只有当帧底有恒带时那 8 字节才作为 `BOTTOM_PAD` 计入 `frame_size`。于是
+/// `raw` 恰好 16 对齐的帧里，这一格同时是晚分配带（`(struct data){0}` 复合字面量
+/// 的暂存）或 sret 物化区的最低槽 —— 返回缓冲把保存的 sret 指针写成 `len`
+/// 之类的小整数，写回时按这个「指针」寻址 ⇒ SIGSEGV。
+///
+/// 红法：把 `FramePlan::sret_ptr_slot` 从 `LayoutMap::resolve` 的 `bottom_pad`
+/// 判据里去掉（或让 `functions.rs` 不登记它）⇒ 本用例在 -O2 下段错误。
+#[test]
+fn sret_hidden_pointer_survives_aggregate_return_chain() {
+    let source = r#"
+#include <stdlib.h>
+#include <string.h>
+
+struct marker {
+    struct marker *next;
+    unsigned int offset;
+};
+
+struct data {
+    unsigned int len;
+    char *val;
+    struct marker *markers;
+};
+
+static void *xrealloc(void *p, unsigned int n)
+{
+    void *np = realloc(p, n);
+    if (!np)
+        abort();
+    return np;
+}
+
+static struct data data_grow_for(struct data d, unsigned int xlen)
+{
+    struct data nd;
+    unsigned int newsize;
+
+    if (xlen == 0)
+        return d;
+
+    nd = d;
+    newsize = xlen;
+    while ((d.len + xlen) > newsize)
+        newsize *= 2;
+    nd.val = xrealloc(d.val, newsize);
+    return nd;
+}
+
+static struct data data_append_markers(struct data d, struct marker *m)
+{
+    struct marker **mp = &d.markers;
+
+    while (*mp)
+        mp = &((*mp)->next);
+    *mp = m;
+    return d;
+}
+
+static struct data data_add_marker(struct data d, unsigned int type)
+{
+    struct marker *m = malloc(sizeof(*m));
+    if (!m)
+        abort();
+    m->next = 0;
+    m->offset = d.len;
+    (void)type;
+    return data_append_markers(d, m);
+}
+
+static struct data data_copy_escape_string(const char *s, int len)
+{
+    int i = 0;
+    struct data d;
+    char *q;
+
+    d = data_add_marker((struct data){0}, 1);
+    d = data_grow_for(d, len + 1);
+
+    q = d.val;
+    while (i < len) {
+        char c = s[i++];
+        q[d.len++] = c;
+    }
+    q[d.len++] = '\0';
+    return d;
+}
+
+int main(void)
+{
+    struct data d = data_copy_escape_string("hello", 5);
+
+    if (d.len != 6)
+        return 1;
+    if (!d.val || strcmp(d.val, "hello") != 0)
+        return 2;
+    if (!d.markers || d.markers->offset != 0)
+        return 3;
+    free(d.val);
+    free(d.markers);
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("sret-agg-return-chain", source, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            rc, 0,
+            "{opt}: aggregate sret return chain corrupted the hidden pointer (fails={rc})"
+        );
+    }
+}
+
+/// 成员左值上的**聚合链式赋值**必须把内层的**值**传给外层目标。
+///
+/// `a = b = c` 的值是「赋完之后 a 那个对象」，聚合类型按地址交付；内层赋值必须先
+/// 把 c 搬到 b，外层再照着 b 的**内容**搬。修复前成员左值走的是「无条件 rep movsb」
+/// 通道（比 `Ident` 左值的 `assign_needs_whole_copy` 宽），内层把 rax 留成**源地址**，
+/// 外层的 General RHS 分支又把这个地址当数据存进暂存槽 —— 4 B 的聚合于是把源地址
+/// 低 4 字节写进目标。
+///
+/// 现场（Linux 7.1 allmodconfig，`security/commoncap.c:963` 与 `kernel/cred.c:248`）：
+/// `new->suid = new->fsuid = new->euid;` 让 `struct cred` 的 saved-uid/saved-gid 变成
+/// 内核堆指针的低 32 位（`/proc/self/status` 的 `Uid: 0 0 <指针> 0`），
+/// `pidfd_open_test` 报 "suid 0 does not match suid from ioctl …"。
+#[test]
+fn aggregate_chained_assign_member_delivers_value() {
+    let source = r#"
+typedef struct { unsigned int val; } kuid_t;
+typedef struct { unsigned int val; } kgid_t;
+
+struct cred {
+    int dummy;
+    kuid_t uid;
+    kgid_t gid;
+    kuid_t suid;
+    kgid_t sgid;
+    kuid_t euid;
+    kgid_t egid;
+    kuid_t fsuid;
+    kgid_t fsgid;
+};
+
+struct big { long a, b; };
+struct box { struct big x, y, z; };
+
+static void prep(struct cred *n)
+{
+    n->suid = n->fsuid = n->euid;
+    n->sgid = n->fsgid = n->egid;
+}
+
+static void chain_big(struct box *p, struct box *q)
+{
+    p->x = p->y = q->z;
+}
+
+int main(void)
+{
+    struct cred c;
+    c.euid.val = 7;
+    c.egid.val = 9;
+    c.suid.val = 111;
+    c.sgid.val = 222;
+    c.fsuid.val = 333;
+    c.fsgid.val = 444;
+    prep(&c);
+    if (c.fsuid.val != 7) return 1;
+    if (c.suid.val != 7) return 2;      /* 修复前是 &c.euid 的低 32 位 */
+    if (c.fsgid.val != 9) return 3;
+    if (c.sgid.val != 9) return 4;      /* 修复前是 &c.egid 的低 32 位 */
+
+    struct box p = { { 0, 0 }, { 0, 0 }, { 0, 0 } }, q;
+    q.z.a = 11;
+    q.z.b = 22;
+    chain_big(&p, &q);
+    if (p.x.a != 11 || p.x.b != 22) return 5;
+    if (p.y.a != 11 || p.y.b != 22) return 6;
+
+    /* 语句表达式（小聚合，rax 交付的是缓冲地址）作为成员赋值的右侧 */
+    struct big src = { 33, 44 };
+    struct box b = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    b.z = ({ struct big t = src; t; });
+    if (b.z.a != 33 || b.z.b != 44) return 7;
+    return 0;
+}
+"#;
+    for opt in ["-O0", "-O1", "-O2"] {
+        let (out, exe) = run_compile_and_run_flags("agg-chain-member", source, &[opt]);
+        assert!(
+            out.status.success(),
+            "{opt}: compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rc = run_exe(&exe);
+        let _ = fs::remove_file(&exe);
+        assert_eq!(
+            rc, 0,
+            "{opt}: aggregate chained assignment through a member stored a pointer, not the value (fails={rc})"
+        );
+    }
+}

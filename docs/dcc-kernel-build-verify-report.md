@@ -2755,8 +2755,8 @@ The same preprocessed input is processed fine by the reference tree's dtc (same
 `DTC 1.7.2-g53373d13`, gcc-built), so this is a miscompile of the host tool — the source of the
 bad pointer is the struct-by-value return chain `data_add_marker()` / `data_grow_for()` in
 `data_copy_escape_string()`.  That `.dtbo` was produced with the reference binary and
-`scripts/dtc/dtc` was restored to the dcc build afterwards; the defect itself is still open and is
-a host-tool issue, not a kernel codegen failure.
+`scripts/dtc/dtc` was restored to the dcc build afterwards; the defect is a host-tool sret
+hidden-pointer slot collision and was fixed on 2026-11-24 (§8.15), not a kernel codegen failure.
 
 **Boot: a gzip initramfs overflows the 16 KB task stack during unpack.**  With the 12 MB gzip
 initramfs the freshly built `vmlinux` panics 15.8 s in:
@@ -2771,6 +2771,16 @@ The 346 KB initramfs and a 26.8 MB **uncompressed** cpio both reach `/init` (and
 round-23 mixed image boots the same 12 MB gzip archive.  So the fully rebuilt tree uses more stack
 in the decompression path — the frame-size gap of §8.10, not yet localized.  All kselftest runs
 below therefore use an uncompressed cpio.
+
+**Correction (2026-11-24, see §8.15).**  The "round-23 boots / build24 does not" comparison above
+used *different* command lines.  A per-function `push + sub $N,%rsp` comparison of
+`vmlinux.keep24` against the build24 image shows **identical frames** for every function of the
+unpack chain (and for the whole image except two +16 B entries), and keeping
+`debug_pagealloc=off sched_proxy_exec=0` in the command line boots the 11.8 MB gzip archive on
+both kernels.  What the build24 line lacked was `debug_pagealloc=off`, which adds the extra depth
+that overflows the 16 KiB stack.  The residual frame gap of §8.10 is still real (one boot of the
+`#80` image with the normal command line died in `trace_lock_acquire → rcu_is_watching →
+debug_smp_processor_id`), but it is not a keep24→build24 compiler regression.
 
 **kselftest run.**  Eight collections / 65 tests were installed under `/root/ksroot`; the test
 binaries are host-gcc userspace programs (`.comment = GCC 13.3.0`) and the kernel under test is the
@@ -2809,6 +2819,12 @@ Plain failures: `breakpoints:step_after_suspend_test` (configuration has `SUSPEN
 `rseq:run_param_test.sh`, `rseq:run_syscall_errors_test.sh` (exit 139).  `timers:rtcpie` skips
 (no RTC in the VM).
 
+These results are superseded by the §8.15 re-run after five compiler fixes (sret slot, member
+aggregate assignment, `ast_gvn` for-init coalescing, loop-exit SSA, register-homed frame slots);
+`core` becomes 2/2, `pidfd` 13/14 (only the 32 k-fork `pidfd_test` remains, environment-bound),
+`proc` 25/25 with `kfence.sample_interval=0`, `timers` 8 pass / 1 skip, and
+`rseq:run_syscall_errors_test.sh` passes.
+
 **Logs** (all under `/root/build-7.1-all/`):
 
 | file | content |
@@ -2827,5 +2843,98 @@ Plain failures: `breakpoints:step_after_suspend_test` (configuration has `SUSPEN
 **Disk.** `/root/.dcc/cache` peaked at ~150 GB; `cleanup_disk.sh --cache-prune-minutes 90` ran
 three times when free space fell below 40 GB, and the tree ends at 215 GB used / 66 GB free.  The
 default (non-`--cache-prune`) mode of `cleanup_disk.sh` was never used during the build (§8).
+
+### 8.15 Round 24: host-tool `dtc`, aggregate assignment, `for` scoping and loop-exit SSA (2026-11-24)
+
+Five compiler defects were reduced, fixed and covered by regression cases; the kernel tree was
+then partially rebuilt (`#80`, `vmlinux` 07:02) and the affected kselftest collections re-run.
+`cargo test --release --lib` 2 636 passed / 0 failed, `--test integration` 1 475 passed / 0 failed,
+`cargo fmt --check` clean.
+
+**1. The dcc-built host `dtc` segfault was an sret hidden-pointer slot collision.**  Repro:
+`dtc -@ -I dts -O dtb -o out.dtbo drivers/clk/.kunit_clk_assigned_rates_u64_one.dtbo.dts.tmp`
+→ SIGSEGV in `data_copy_escape_string` (the gcc-built `/root/build-gcc-ref/scripts/dtc/dtc`
+accepts it).  `LayoutMap::resolve` placed `sret_ptr_off` at `-frame_size + cx + va + static_chain`;
+when the function has no bottom band that coordinate is the frame's last 8 bytes, but
+`frame_size` only charged a `BOTTOM_PAD` when `bottom_bands > 0`.  In `data.c` the saved hidden
+pointer slot therefore aliased the return buffer `data_add_marker()` writes through, so the
+pointer was overwritten by the callee's data.  Fix: `FramePlan::sret_ptr_slot` (`layout.rs`) is
+now an input to `frame_size`, so a memory-returning function always owns the frame-bottom cell
+(no-sret frames are byte-identical).  `data_copy_escape_string` goes 0x80→0x90, the hidden pointer
+moves to `-0x90`, the buffer stays at `-0x80`.  The rebuilt `dtc` produces a `.dtbo`
+**byte-identical** to the gcc-built reference for all 17 overlay inputs, and the regression case
+`sret_hidden_pointer_survives_aggregate_return_chain` (`tests/integration/c_lang.rs`) fails on the
+old tree at `-O0` (SIGSEGV) and passes at `-O0/-O1/-O2` now.
+
+**2. A chained aggregate assignment through a member lvalue stored the source address.**  For
+`new->suid = new->fsuid = new->euid;` (`security/commoncap.c`, `kernel/cred.c`, `kernel/sys.c`)
+the inner member assignment delivered `&new->euid` (the `rep movsb` destination) into the outer
+assignment, so `struct cred`'s saved uid/gid became the low 32 bits of a kernel heap pointer.
+`getuid()`-style single assignments were fine, and `kthreadd`'s `init_cred` hid it.  Fix: member
+lvalues take the same `assign_needs_whole_copy` path as `Ident` lvalues, and the General RHS side
+gets `rvalue_is_buffer_addr()` (`mov rsi, rax`).  Kernel evidence was `Uid: 0 0 242546200 0` in
+`/proc/self/status`; after the fix `pidfd_open_test`'s suid check and `pidfd_autoreap_test`'s
+`PIDFD_INFO_EXIT` check pass.  Regression case
+`aggregate_chained_assign_member_delivers_value`.
+
+**3. `ast_gvn` deleted a for-init declaration but only rewrote the synthetic block.**  The parser
+wraps `for (int x = v; …)`'s declaration in a declaration-only `Stmt::Block`, while C99 6.8.5.3
+gives `x` scope over cond/step/body.  `coalesce_block` aliased the copy to `v` and removed the
+declaration, but `rewrite_block_aliases` only covered that inner block, so SSA construction no
+longer saw `Decl x` and fell back to a file-scope `SymAddr("x")` — `-O2` returned the name's
+address (0x140000) or looped forever.  Fix: for-init synthetic blocks run GVN propagation but not
+`coalesce_block` (`ast_gvn.rs`).  This is what made `scoped_guard()`/`guard()`'s
+`for (const auto uptr = …; …)` miscompile in `include/linux/uaccess.h:744` and turned
+`epoll_put_uevent()` into an `-EFAULT` (`pidfd_test`'s `epoll_wait`).  Regression cases
+`for_init_decl_copy_survives_o2_coalesce`, `nested_for_init_decls_survive_o2_coalesce`.
+
+**4. SSA had no loop-exit phi, so a compile-time-false first condition ran the body once.**  For
+`int out = 5; int x; for (x = v; out < 0; x++) out = x;` at `-O2` the SCCP-folded `for.cond →
+for.end` edge left `out`'s only definition inside the (now unreachable) body, `jump_threading` +
+DCE removed it, and regalloc coalesced `out` with `x` (`bind out -> %rbx`, `bind x -> %rbx`) —
+the function returned `v` instead of 5.  `insert_loop_phis` only inserted header phis.  Fix:
+`ssa/lower.rs` adds exit phis for single-latch/single-exit loops (pre-loop version on the entry
+edge, in-body version on the latch edge), `ssa/rebuild.rs` reads `phi.incoming.first()` instead of
+the block's first phi, and `pipelining`/`passes` filter loop headers by a real back edge so exit
+blocks with phis are not mistaken for candidates.  Regression cases
+`for_false_first_condition_{expr,decl}_init_never_enters_body`; `-O0 … -O3` now all agree with gcc.
+
+**5. Register-homed scalars no longer pay a frame slot.**  `ssa::regalloc::deliver` writes
+`VarDecl::home = Location::Reg(..)` before `compile_func`, but `ScopedVarAlloc::alloc_one` still
+reserved 8 B per declaration; the `skip_homed_frame_slots()` toggle was off on the outdated
+assumption that `home` was unset at plan time.  It is now on by default with a single predicate
+`home_skips_frame_slot(home, ty)` (GP home, scalar ≤ 8 B, not array/struct/union/vector/complex/
+VLA, not function/function-pointer, and **not address-escaped** — the last condition is required
+by `E1134`/`E1133`).  Measured on the same compiler with `DCC_FRAME_SKIP_HOMED` on/off:
+`fs/open.c` −944 B (36 fns), `kernel/sched/core.c` −816 B (38), `mm/slub.c` −432 B (23),
+`kernel/printk/printk.c` −352 B (12), `kernel/locking/lockdep.c` −224 B (12), `mm/page_alloc.c`
+−64 B, `init/initramfs.c` −48 B — 2 880 B over 127 functions; e.g. `populate_rootfs` 88→72,
+`get_record_print_text_size` 216→168, `kmem_cache_free` 104→72.
+
+**Boot with the gzip initramfs.**  With `debug_pagealloc=off sched_proxy_exec=0` (and
+`kfence.sample_interval=0`, see below) the 11.8 MB gzip archive reaches
+`Run /init as init process` on the rebuilt image, and the uncompressed cpio still does.  The
+`trace_lock_acquire → rcu_is_watching → debug_smp_processor_id` guard-page hit still occurs
+non-deterministically on deep lockdep paths: the chain functions contain `asm`/`READ_ONCE` and are
+therefore excluded from SSA reconstruction (`opt.rs` `func_refs_volatile`), so they have no
+register homes and the ~100 B-level savings above cannot reach them.  Closing that needs the P12
+register allocator (or an analysis-only SSA channel for volatile/asm functions), not more
+frame-geometry tweaks.
+
+**kselftest re-run** (QEMU `-m 3072 -smp 2`, uncompressed cpio, `nokaslr debug_pagealloc=off
+sched_proxy_exec=0 slub_debug=- kfence.sample_interval=0`, `-o` as noted):
+
+| collection | before (§8.14) | after |
+|---|---|---|
+| core | 0 pass / 2 crash | **2/2 pass** (`close_range_test` 9/9, `unshare_test` 1/1) |
+| pidfd | 1 pass / 1 fail / 11 crash·hang | **13 pass / 1 environment-bound**; `pidfd_test` is a 32 k-fork pid-recycle stress test (needs the pid counter to wrap 0x8000) and cannot finish under TCG — not a hang |
+| proc | 24 pass / 2 crash | **25 pass / 1 timeout**; `proc:read` is a KFENCE + `DEBUG_PREEMPT` serial-warning storm, passes with `kfence.sample_interval=0` |
+| timers | 6 pass / 2 fail / 1 skip | **8 pass / 1 skip**; `posix_timers` 19/19 (one rerun 18/19, `check signal distribution` is upstream-flaky), `raw_skew` passes with `-o 600` |
+| rseq | 3 pass / 4 fail / 2 crash | `basic_test`, both benchmarks, `run_syscall_errors_test` pass; two `basic_percpu_ops*` and `run_param_test.sh` are scale-bound (8×4000 threads/iters = 13 s ⇒ full 200×100000 ≈ 2.2 h; `run_param_test` completes 218 calls in 17 min with 0 failures); `run_legacy_check` passes with `rseq_debug=0`; `run_timeslice_test` hits an **upstream kernel-source bug** (`kernel/entry/common.c` takes `cpu_base->lock` from TSE after `local_irq_enable()`; fixed upstream by `f8184588`, absent in this tree) and passes with `rseq_slice_ext=0` |
+
+Two environment traps worth recording: `kfence.sample_interval=0` is required for stable timings
+(the allmodconfig kernel otherwise prints two `BUG: using smp_processor_id() in preemptible
+[00000000]` lines per KFENCE sample, which floods the 115 200-baud console), and any test whose
+runtime is dominated by fork/pid churn (pidfd_test) is not meaningful under TCG.
 
 

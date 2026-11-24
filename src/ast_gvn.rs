@@ -729,6 +729,20 @@ fn trace_loop_guard(cond: &Expr, body_writes: &HashSet<String>, tr: &ValTrack) {
 }
 
 fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
+    gvn_block_impl(block, fenv_access, scope, true);
+}
+
+/// `coalesce` = 是否允许在本块上跑 [`coalesce_block`]。
+///
+/// 只有 **for-init 的合成块** 传 `false`：C99 6.8.5.3 规定 for-init 里声明的名字
+/// 作用域覆盖 cond/step/body，但 AST 把声明包在一个只含声明的 `Stmt::Block` 里。
+/// `coalesce_block` 的改写与删声明都**只覆盖它拿到的那个块**：在这个合成块上跑，
+/// `for (int x = v; ...)` 的 `x` 会被「合并到一个稳定拷贝源」并删掉声明，而
+/// cond/step/body 里的 `x` 仍是原名字 —— SSA 构建看不到声明，把 `x` 当成文件作用域
+/// 符号（`SymAddr("x")`），init 的 store 也随之消失：`-O2` 下
+/// `static int a2(int v){int out=-1;for(int x=v;out<0;)out=x;return out;}` 返回
+/// `x` 的地址而非 12（死循环 / 垃圾值），`-O0`/`-O1` 正常。
+fn gvn_block_impl(block: &mut Block, fenv_access: bool, scope: &FnScope, coalesce: bool) {
     let mut tr = ValTrack::default();
     for item in &mut block.items {
         match item {
@@ -777,7 +791,9 @@ fn gvn_block(block: &mut Block, fenv_access: bool, scope: &FnScope) {
             _ => {},
         }
     }
-    coalesce_block(block, scope);
+    if coalesce {
+        coalesce_block(block, scope);
+    }
 }
 
 /// 语句内所有可外推的拷贝来源替换 + 值编号替换, 同时维持 `ValTrack` 的作废。
@@ -913,7 +929,19 @@ fn gvn_stmt(s: &mut Stmt, tr: &mut ValTrack, fenv_access: bool, scope: &FnScope)
             ..
         } => {
             if let Some(i) = init {
-                gvn_stmt(i, tr, fenv_access, scope);
+                // for-init 的声明作用于 cond/step/body，但 AST 把它们包在一个只含
+                // 声明的合成块里。`coalesce_block` 只能改写/删除该块内的名字，在
+                // 这个块上合并会「删了声明、留下 cond/step/body 里的旧名」——SSA
+                // 构建于是把该名当文件作用域符号（见 `gvn_block_impl` 的说明）。
+                match &mut **i {
+                    Stmt::Block { b, .. } => {
+                        gvn_block_impl(b, fenv_access, scope, false);
+                        // 与 `Stmt::Block` 臂同一处置：块内的声明与写入对外层可见，
+                        // 外层「可用表达式/拷贝」表必须作废。
+                        tr.kill_all();
+                    },
+                    other => gvn_stmt(other, tr, fenv_access, scope),
+                }
             }
             // 与 `Stmt::While` 同理：cond 与 step 每轮重求值，体和 step 里的写
             // 先作废，之后才允许把拷贝传播进这两个位置。

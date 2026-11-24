@@ -36,6 +36,10 @@ struct ScopedVarAlloc<'a> {
     top_cell: bool,
     kasan_rz_slots: i32,
     over_align: usize,
+    /// 地址逸出（`&v`）的名字集合。有寄存器家的变量只要地址可能被取，就必须保留
+    /// 帧槽：`&v` 要的是一个真地址，寄存器家给不了。判据与
+    /// `Codegen::register_binding_allowed` 同源（程序级 `addr_escaped`）。
+    escaping: &'a HashSet<String>,
     /// 当前水位（槽数，向下生长）
     total: i64,
     /// 历史最高水位（含已被回收的块）
@@ -43,7 +47,7 @@ struct ScopedVarAlloc<'a> {
     spill: i64,
 }
 
-/// 「有寄存器家的变量还占不占帧槽」（`DCC_FRAME_SKIP_HOMED`，只读一次）。
+/// 「有寄存器家的变量还占不占帧槽」（默认开；`DCC_FRAME_SKIP_HOMED=0` 是 A/B 关臂）。
 ///
 /// 规划期给体内**每一个**声明都留一个槽（[`ScopedVarAlloc`]），因为那时还不知道
 /// 谁会拿到寄存器家。但 `v.home == Location::Reg(_)` 的变量在发射期每一次读写都
@@ -51,13 +55,18 @@ struct ScopedVarAlloc<'a> {
 ///
 /// 为什么值得（报告 §5.39）：`__schedule` 实测帧 992 B 里 `var` 占 776 B（97 槽），
 /// 而反汇编只触及其中 24 个槽；同一函数 gcc 是 96 B。缺口不是「局部变量多」，是
-/// 「内联展开的临时量每个都占一格，而它们绝大多数住在寄存器里」。
+/// 「内联展开的临时量每个都占一格，而它们绝大多数住在寄存器里」。分配器交付的
+/// `VarDecl::home` 在帧规划之前就已写好（`ssa::regalloc::deliver` 在 `opt` 阶段运行，
+/// 早于 `compile_func`），所以这项裁剪在正常流水线上真的生效：实测 `fs/open.o`
+/// 36 个函数共省 944 B（`__x64_compat_sys_openat` 128→64、`__x64_sys_fchownat`
+/// 112→64），16 KB 内核栈上的深调用链直接受益。
 ///
 /// 安全性靠 `var_offset` 的 fail-closed 兜底：真有一个 Reg 家的名字被问到帧偏移，
 /// 那里报 `E1134` 让本次编译失败，而不是静默按 `Type::Int` 猜一个槽读错宽度。
+/// 关臂（`DCC_FRAME_SKIP_HOMED=0`）保留给「同一编译器上的帧尺寸对照」。
 fn skip_homed_frame_slots() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DCC_FRAME_SKIP_HOMED").is_some())
+    *ON.get_or_init(|| std::env::var("DCC_FRAME_SKIP_HOMED").map_or(true, |v| v != "0"))
 }
 
 /// 逐笔帧槽分配追踪（`DCC_SLOT_TRACE`，只读一次）。
@@ -93,7 +102,10 @@ impl<'a> ScopedVarAlloc<'a> {
         //
         // 为什么值得：`__schedule` 实测 var=776 B（97 槽）里绝大多数是内联展开留下
         // 的 `__inlN$_p` 临时量，而反汇编只触及 24 个槽。gcc 对同一函数是 96 B。
-        if skip_homed_frame_slots() && matches!(v.home, Some(crate::location::Location::Reg(_))) {
+        if skip_homed_frame_slots()
+            && Codegen::home_skips_frame_slot(v.home, &alloc_ty)
+            && !self.escaping.contains(name)
+        {
             return;
         }
         let mut used = self.total.saturating_mul(8);
@@ -868,26 +880,53 @@ impl Codegen {
         if !skip_homed_frame_slots() {
             return false;
         }
+        // 地址被取过的变量必须留真实帧槽（`&v` 要一个地址，寄存器家给不了）。
+        // 与规划期 `ScopedVarAlloc` 的同一道判据：两处必须一起看这张集合，否则
+        // 规划期跳过、发射期又登记 ⇒ E1133；反过来就是 `var_offset` 撞 E1134。
+        if self.addr_escaped.contains(&v.name.name) {
+            return false;
+        }
         let home = v
             .home
             .or_else(|| self.auto_homes.get(&v.name.name).copied());
+        Self::home_skips_frame_slot(home, &v.ty)
+    }
+
+    /// 「这个有家的声明能不能省掉帧槽」的唯一判据（规划期 [`ScopedVarAlloc::alloc_one`]
+    /// 与发射期 [`Self::decl_skips_frame_slot`] 共用）。
+    ///
+    /// 除了「GP 家 + 标量 ≤8B + 非聚合/向量/复数/VLA」，**函数指针类型必须留槽**：
+    /// 后端有若干处把 `var_map` 里有没有这个名字当作「它是变量而不是函数符号」的判据
+    /// （最典型是 `emit/expr/call.rs::ident_callee_is_variable` 决定直接/间接调用）。
+    /// 函数指针局部一旦省掉槽，`ret = call();` 就会被当成对符号 `call` 的直接调用
+    /// （实测 `kernel/printk/printk.c` 的 `console_init` ⇒ 链接期
+    /// `undefined reference to 'call'`）。函数指针占的槽很少，保住它换来的是这组
+    /// `var_map` 判据继续成立。
+    pub(crate) fn home_skips_frame_slot(
+        home: Option<crate::location::Location>,
+        ty: &Type,
+    ) -> bool {
         let Some(crate::location::Location::Reg(r)) = home else {
             return false;
         };
         if r.bank != crate::location::RegBank::Gp {
             return false;
         }
-        if Self::type_has_vla(&v.ty) || v.ty.size() > 8 {
+        if Self::type_has_vla(ty) || ty.size() > 8 {
             return false;
         }
-        !matches!(
-            v.ty,
+        if matches!(
+            ty,
             Type::Array(..)
                 | Type::Struct(..)
                 | Type::Union(..)
                 | Type::Vector(..)
                 | Type::Complex(..)
-        )
+                | Type::Func(..)
+        ) {
+            return false;
+        }
+        !matches!(ty, Type::Ptr(inner) if matches!(&inner.base, Type::Func(..)))
     }
 
     /// 变量声明处的**家**写入的唯一入口（P12 Phase 4.1c）。
@@ -2728,10 +2767,12 @@ impl Codegen {
 
     /// 发射点那条「聚合成员赋值 + 一般 RHS」分支在规划期的静态对应（判据见
     /// `emit/expr/dispatch.rs` 里写 `<agg_member_tmp>` 的那一段）。三条必须和发射点一一对齐：
-    ///   * LHS 是成员访问，且**字段类型**（`Member` 节点自带的 `ty`）是聚合 —— 就是发射点的
-    ///     `field_is_aggregate`；
+    ///   * LHS 是成员访问，且**字段类型**（`Member` 节点自带的 `ty`）走整块拷贝 —— 就是发射点的
+    ///     `field_is_aggregate`（`assign_needs_whole_copy`，数组恒真）；
     ///   * RHS 不在那五族「直接拿地址」的形状里 —— 就是发射点的
-    ///     `rhs_is_lvalue || rhs_is_ident || rhs_is_compound`。
+    ///     `rhs_is_lvalue || rhs_is_ident || rhs_is_compound`；
+    ///   * RHS 也不在「rax 交付缓冲地址」的其余几形（链式聚合赋值 / 语句表达式 / 物化的聚合
+    ///     三元 / 内存返回的 Call）—— 发射点同样直接 `mov rsi, rax`，不占暂存。
     ///
     /// 宁多不少：多计只是多 16 字节，少计就是 `E1133`。旧写法拿 **RHS 自己的类型**
     /// 当「是不是聚合赋值」的代理，而发射点看的是 LHS 字段类型：ASan 把一次读改写成
@@ -2745,19 +2786,21 @@ impl Codegen {
         if !matches!(l, Expr::Member { .. }) {
             return false;
         }
-        if !matches!(l.ty(), Type::Struct(_, _, _, _) | Type::Union(_, _, _, _) | Type::Array(_, _))
-        {
+        // 进不进整块拷贝通道只看发射点那一条判据（数组例外：不可赋值，恒整块搬）。
+        if !(matches!(l.ty(), Type::Array(_, _)) || Self::assign_needs_whole_copy(&l.ty(), r)) {
             return false;
         }
-        // RHS 落在这五族形状时发射点走 `gen_lvalue_addr`/直接取地址，不需要暂存
-        !matches!(
+        // RHS 落在这五族形状时发射点走 `gen_lvalue_addr`/直接取地址，不需要暂存；
+        // 交付约定轴报「rax 是缓冲地址」的其余几形（链式聚合赋值 / 语句表达式 /
+        // 物化的聚合三元 / 内存返回的 Call）同样直接 `mov rsi, rax`。
+        !(matches!(
             r,
             Expr::Member { .. }
                 | Expr::Index { .. }
                 | Expr::Deref { .. }
                 | Expr::Ident { .. }
                 | Expr::CompoundLit { .. }
-        )
+        ) || Self::rvalue_is_buffer_addr(r))
     }
 
     /// VM 尺寸元信息槽的**键**（与 `emit/vla.rs::gen_vm_type_bind` 共用一份拼法：两处各写
@@ -2948,7 +2991,9 @@ impl Codegen {
             // 帧里却仍是 8 槽）。这里把「有家」的名单传下去，补登记同样跳过它们。
             if skip_homed_frame_slots() {
                 for v in &ext_decls {
-                    if matches!(v.home, Some(crate::location::Location::Reg(_))) {
+                    if matches!(v.home, Some(crate::location::Location::Reg(_)))
+                        && !self.addr_escaped.contains(&v.name.name)
+                    {
                         self.reg_homed_names.insert(v.name.name.clone());
                     }
                 }
@@ -3725,6 +3770,7 @@ impl Codegen {
         total_slots: &mut i64,
         spill_slots: &mut i64,
         over_align: usize,
+        escaping: &HashSet<String>,
     ) {
         let mut decls: Vec<&VarDecl> = Vec::new();
         Self::collect_frame_var_decls(items, static_local_map, func_name, &mut decls);
@@ -3758,6 +3804,7 @@ impl Codegen {
             top_cell,
             kasan_rz_slots,
             over_align,
+            escaping,
             total: *total_slots,
             peak: *total_slots,
             spill: 0,
@@ -4458,6 +4505,7 @@ mod tests {
             &mut total,
             &mut spill,
             0, // over_align: 测试无过量对齐变量
+            &HashSet::new(),
         );
         // 第三个读数就是「遍历真的跑了」的证据：没有它，spill == 0 可能只是根本没进入循环。
         (spill, var_map.len(), total)
@@ -4566,9 +4614,20 @@ mod tests {
         assert_eq!(n.ap_names, vec!["a".to_string(), "b".to_string()]);
 
         // 4. 聚合成员赋值的一般 RHS 才需要 `<agg_member_tmp>`
+        //
+        // 聚合三元 `c ? x : y` 交付的是**缓冲地址**（`rvalue_is_buffer_addr`），发射点直接
+        // `mov rsi, rax`，不需要暂存；逗号 RHS 才是「rax:rdx 是数据」的一般臂，需要暂存。
+        let cond_src = "struct S{long a,b;}; struct T{struct S q; long g;}; \
+                        long f(int c, struct S x, struct S y){ struct T t; \
+                        t.q = c ? x : y; return t.g; }";
+        assert!(
+            !Codegen::late_need(&body_of(cond_src, "f")).agg_tmp,
+            "聚合三元交付缓冲地址，不得多计暂存"
+        );
         let agg_src = "struct S{long a,b;}; struct T{struct S q; long g;}; \
-                       long f(int c, struct S x, struct S y){ struct T t; \
-                       t.q = c ? x : y; return t.g; }";
+                       int probe(void); \
+                       long f(struct S x){ struct T t; \
+                       t.q = (probe(), x); return t.g; }";
         assert!(Codegen::late_need(&body_of(agg_src, "f")).agg_tmp);
         // 反向对照：Ident / 复合字面量 RHS 走「直接拿地址」那几臂 ⇒ 不需暂存
         let no_tmp_src = "struct S{long a,b;}; struct T{struct S q; long g;}; \

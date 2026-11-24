@@ -832,7 +832,7 @@ fn rebuild_bb(
                 cx.env.insert(phi_name(&phi.dest), src.clone());
             }
         }
-        if let Some((src, _)) = bb.phis.first().and_then(|p| p.incoming.first()) {
+        if let Some((src, _)) = phi.incoming.first() {
             cx.env.insert(phi_name(&phi.dest), src.clone());
         }
     }

@@ -3,8 +3,8 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
-mov %rsi,-0x28(%r13)
+mov %rdi,-0x18(%r13)
+mov %rsi,-0x20(%r13)
 mov %rdi,%rax
 movslq (%rax),%rax
 mov %eax,%ebx
@@ -26,8 +26,8 @@ push %r13
 mov %rsp,%r13
 sub $0x30,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
-mov %rsi,-0x28(%r13)
+mov %rdi,-0x18(%r13)
+mov %rsi,-0x20(%r13)
 mov %rdi,%rax
 mov (%rax),%rax
 mov %rax,%rbx

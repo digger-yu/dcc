@@ -2397,14 +2397,19 @@ impl Codegen {
                             }
                         }
                     } else {
-                        // Check if field type is aggregate (struct/union/array)
+                        // 字段是否必须走「整块拷贝」通道：与 `Ident` 左值、`assign_needs_addr_slot`
+                        // 以及规划期预算共用同一条判据 `assign_needs_whole_copy`。
+                        //
+                        // 以前这里是「无条件 struct/union/array」，比 `Ident` 左值宽：4 B 的
+                        // `kuid_t`/`kgid_t`（内核 `struct cred.suid` 一族）在 `Ident` 左值上走
+                        // 标量数据通道，在成员左值上却走 `rep movsb` 并把 rax 留成**源地址**。
+                        // 链式赋值 `new->suid = new->fsuid = new->euid` 于是把内层地址的低 4 字节
+                        // 写进 suid（`/proc/self/status` 的 saved-uid 变成一个内核堆指针），
+                        // 根因就是两条通道对「赋值表达式的值」口径不一致。
+                        // 数组不在此列：C 不允许数组赋值，任何形态都只能整块搬。
                         let field_is_aggregate = field_info.as_ref().is_some_and(|f| {
-                            matches!(
-                                &f.ty,
-                                Type::Struct(_, _, _, _)
-                                    | Type::Union(_, _, _, _)
-                                    | Type::Array(_, _)
-                            )
+                            matches!(&f.ty, Type::Array(_, _))
+                                || Self::assign_needs_whole_copy(&f.ty, r)
                         });
                         if field_is_aggregate {
                             // Aggregate member assignment: use rep movsb to copy full struct
@@ -2456,6 +2461,31 @@ impl Codegen {
                                 self.pop(1); // rcx = target address
                             } else if rhs_is_compound {
                                 self.gen_expr(r, Self::EVAL_BASE); // rax = compound lit temp address
+                                self.pop(1); // rcx = target address
+                                self.emit_insn(&Insn::new(
+                                    crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {
+                                        rip_relative: false,
+                                        width: crate::codegen::shared::asm_operand::Width::B64,
+                                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                            6,
+                                            crate::codegen::shared::asm_operand::Width::B64,
+                                        ),
+                                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                            0,
+                                            crate::codegen::shared::asm_operand::Width::B64,
+                                        ),
+                                    },
+                                    &[],
+                                )); // mov rsi, rax
+                            } else if Self::rvalue_is_buffer_addr(r) {
+                                // 交付约定轴里剩下的几形（链式聚合赋值 / 语句表达式 /
+                                // 物化过的聚合三元 / 内存返回的 Call）：rax 里是**源缓冲
+                                // 地址**，不是数据。旧写法把它当 rax:rdx 数据存进暂存槽，
+                                // 再按 agg_sz 从暂存槽搬 —— 小聚合（≤8 B）搬的是地址的低
+                                // 几个字节（`s.a = (t.b = u.c)` 的 u.c 地址字节），大聚合
+                                // 连地址都没搬对。判据只问 `rvalue_is_buffer_addr`，不在此
+                                // 重写形态队集。
+                                self.gen_expr(r, Self::EVAL_BASE); // rax = 源缓冲地址
                                 self.pop(1); // rcx = target address
                                 self.emit_insn(&Insn::new(
                                     crate::codegen::x86_64::opcode::X86_64Opcode::MovRm {

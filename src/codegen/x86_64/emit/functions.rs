@@ -863,6 +863,10 @@ impl Codegen {
         // 今天分配器还不产出 Spill 家 ⇒ 两个分支都是 0 ⇒ 帧与今天逐字节相同（设计 §11.4 的
         // 「band 是解算输入，不是事后发明」在这里兑现）。
         let mut spill_slots: i64 = 0;
+        // 内存返回（sret）：隐藏第一参数 rdi 指向调用方缓冲区。两个分支的帧规划都要
+        // 知道它 —— 它在帧底住一格（`FramePlan::sret_ptr_slot`），不登记就会被
+        // 晚分配带 / sret 物化区的底格覆盖。
+        let func_has_sret = Self::needs_memory_return(&f.ret_ty);
         if f.name.name != "main" || self.relocatable {
             // 先预注册函数体中的局部变量 (使参数偏移自然在局部变量下方).
             // 使用 var_map_total_slots 累加器替代 O(n) 遍历.
@@ -884,6 +888,7 @@ impl Codegen {
                     &mut self.var_map_total_slots,
                     &mut spill_slots,
                     self.cur_func_over_align,
+                    &self.addr_escaped,
                 );
             }
             // 参数必须落在已占用的变量区下方。占用量只准问分配器自己维护的游标
@@ -905,7 +910,7 @@ impl Codegen {
             // A1: 内存返回 (sret) — 隐藏第一参数 rdi 指向调用方缓冲区.
             // 真实参数从 rsi (gp_idx=1) 开始. sret 指针保存在帧底部专用槽
             // (帧建立后计算偏移), 避免与 alloc_sret_slot 的嵌套调用临时缓冲冲突.
-            let has_sret = Self::needs_memory_return(&f.ret_ty);
+            let has_sret = func_has_sret;
             if has_sret {
                 self.variadic_named_gp = 1;
             }
@@ -1332,6 +1337,8 @@ impl Codegen {
                 // 带为 0 的函数（一个发射期对象也没有）仍与今天逐字节相同。
                 late_slots: self.late_slot_budget,
                 sret_need,
+                // sret 隐藏指针（rdi）的专用槽：坐标是帧底那 8 字节，必须显式计入帧大小。
+                sret_ptr_slot: if func_has_sret { 8 } else { 0 },
                 va_slots,
                 static_chain_slot: sc_slot,
                 bf_rmw_reserve: bf_rmw_reserve_honest,
@@ -1663,6 +1670,7 @@ impl Codegen {
                     &mut self.var_map_total_slots,
                     &mut spill_slots,
                     self.cur_func_over_align,
+                    &self.addr_escaped,
                 );
             }
             // `main`/无参分支无栈传参, 过对齐局部一旦存在就对齐帧基.
@@ -1692,6 +1700,7 @@ impl Codegen {
                 var_bytes,
                 late_slots: self.late_slot_budget,
                 sret_need,
+                sret_ptr_slot: if func_has_sret { 8 } else { 0 },
                 va_slots: 0,
                 static_chain_slot: 0,
                 bf_rmw_reserve: crate::codegen::x86_64::abi::layout::bf_rmw_band_reserve(

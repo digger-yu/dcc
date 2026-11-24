@@ -1,9 +1,9 @@
 scalar_only:
 push %r13
 mov %rsp,%r13
-sub $0x30,%rsp
+sub $0x20,%rsp
 mov %rbx,-0x8(%r13)
-mov %rdi,-0x20(%r13)
+mov %rdi,-0x18(%r13)
 movslq %edi,%rax
 add $0x1,%rax
 movslq %eax,%rax
@@ -13,7 +13,7 @@ mov $0x3,%r8d
 imul %r8,%rax
 movslq %eax,%rax
 mov -0x8(%r13),%rbx
-add $0x30,%rsp
+add $0x20,%rsp
 pop %r13
 ret
 <nop padding>
@@ -24,7 +24,7 @@ sub $0x40,%rsp
 mov %gs:0x0(%rip),%rax
 mov %rax,-0x8(%r13)
 mov %rbx,-0x10(%r13)
-mov %rdi,-0x38(%r13)
+mov %rdi,-0x30(%r13)
 mov $0x0,%eax
 mov %eax,%ebx
 mov $0x1,%eax
@@ -36,7 +36,7 @@ movslq %ebx,%rcx
 pop %rax
 add %rcx,%rax
 push %rax
-movslq -0x38(%r13),%rax
+movslq -0x30(%r13),%rax
 movslq %ebx,%r8
 add %r8,%rax
 movsbq %al,%rax
@@ -59,7 +59,7 @@ jmp <with_array>
 jmp <with_array>
 lea -0x28(%r13),%rax
 push %rax
-movslq -0x38(%r13),%rcx
+movslq -0x30(%r13),%rcx
 and $0xf,%rcx
 pop %rax
 add %rcx,%rax
@@ -76,11 +76,11 @@ ret
 with_addr:
 push %r13
 mov %rsp,%r13
-sub $0x40,%rsp
+sub $0x30,%rsp
 mov %gs:0x0(%rip),%rax
 mov %rax,-0x8(%r13)
 mov %rbx,-0x10(%r13)
-mov %rdi,-0x30(%r13)
+mov %rdi,-0x28(%r13)
 movslq 0x0(%rip),%rax
 mov %eax,-0x20(%r13)
 lea -0x20(%r13),%rax
@@ -94,7 +94,7 @@ pop %rcx
 mov %eax,(%rcx)
 movslq -0x20(%r13),%rax
 mov %rax,-0x18(%r13)
-mov -0x30(%r13),%rax
+mov -0x28(%r13),%rax
 movslq (%rax),%rax
 mov %rax,%r8
 mov -0x18(%r13),%rax
@@ -105,7 +105,7 @@ xor %gs:0x0(%rip),%r11
 je <with_addr>
 call <with_addr>
 mov -0x10(%r13),%rbx
-add $0x40,%rsp
+add $0x30,%rsp
 pop %r13
 ret
 <nop padding>
