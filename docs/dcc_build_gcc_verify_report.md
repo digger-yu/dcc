@@ -1295,3 +1295,40 @@ Recorded so the same global changes are not reintroduced blindly:
 * With no class operand, a user-defined operator that needs a user-defined
   conversion must not beat the built-in operator (§5.17). Enum comparisons are
   otherwise silently rerouted through unrelated converting constructors.
+
+## 10. cc1 front end (C) — first station (2026-11-24)
+
+The next milestone is `cc1`. Its link line is `C_OBJS` (11 `gcc/c/*.cc` TUs +
+`c-family/stub-objc.o`) + `C_COMMON_OBJS` (20 TUs) + `C_TARGET_OBJS`
+(`i386-c.o`, `glibc-c.o`) + `attribs.o` + `cc1-checksum.o` + `BACKEND`
+(`libbackend.a`). The host build tree keeps `cc1` but its `libbackend.a` is a
+*thin* archive whose member objects have been deleted, so the link step cannot
+run against it; the station therefore compiles the 33 front-end TUs one by one
+(`.work_tmp/cc1_frontend/build_frontend.sh`, flags from the build Makefile).
+
+`c/c-lang.cc` is the first green TU: **30 736 B**, 12 strong `T` symbols, no
+`.comment` producer string. Seven independent defects had to be closed
+(details in the ledger round 18):
+
+1. class members spelled `NamedType const name` / `enum rid const rid : 16`
+   (`ENUM_BITFIELD`) were routed to `Unsupported` and degraded to Opaque;
+2. an `extern` object declaration without an initializer is not a definition
+   and must not require a complete type (`attribs.h` declares
+   `scoped_attribute_specs` tables before the struct is defined);
+3. the top-level cv of an array element belongs to the element type
+   (`const T a[4]`, `int *const a[4]`);
+4. a reference to an array must carry the element cv in its `to_cv`, otherwise
+   `T (&)[N]` cannot bind `const T *const[N]`;
+5. elaborated tag spellings leaked into instantiated class names
+   (`…_struct scoped_attribute_specs`), splitting one specialization into a
+   forward shell and the real class;
+6. the `convert_type` recursion guard then mistook the legal
+   `struct X → X` step for self-recursion once `type_key` normalized tags;
+7. aggregate initialization `lang_hooks = { …, c_objc_attribute_table, … }`
+   never asked the field's constructor template to be materialized.
+
+Gates: lib 3907 passed / 2 ignored, integration 1760 passed, fixtures scan
+green (`scanned=151`, `fixtures=1251`). Two new cross-checked fixtures cover
+the `ENUM_BITFIELD` + `extern` shape and the `array_slice<const T *const>`
+aggregate-construction shape. Remaining: the other 32 front-end TUs, and a
+`libbackend.a` rebuild (host objects) before a real `cc1` link can be tried.

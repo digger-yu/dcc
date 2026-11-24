@@ -4871,6 +4871,97 @@ impl<'a> TplResolver<'a> {
         for (target, args) in &requests {
             self.register_ctor_request(ty, target, args);
         }
+        // [dcl.init.aggr]/2: 聚合目标的括号子句按**字段声明序**逐格初始化 —— 子句
+        // 本身可能又是一次「用数组 / 别类构造字段类型」的转换 ([over.match.ctor])。
+        // 需求收集此前只问聚合类自己（聚合没有用户提供的构造 ⇒ 候选为空）就停，
+        // 字段那一枚构造模板便永远等不到物化：GCC `langhooks.h:552` 的
+        // `array_slice<const struct scoped_attribute_specs *const> attribute_table`
+        // 由 `LANG_HOOKS_ATTRIBUTE_TABLE` 的 4 元数组初始化，sema 只能报
+        // `no matching function for call to '__dcc_template_array_slice_…(…)' in
+        // dynamic initialization`（c-lang.cc 首错）。这一圈只继续**收集需求**，
+        // 构造决议与可行性仍全在 sema（与上面 `register_ctor_request` 同一分层）。
+        if let [e] = init {
+            let clauses = match e {
+                CppExpr::InitList(items) => Some(items),
+                CppExpr::TypedInitList { elems, .. } => Some(elems),
+                _ => None,
+            };
+            if let Some(items) = clauses {
+                let fields = self.aggregate_field_tys(ty);
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(ft) = fields.get(i) {
+                        self.ensure_ctor_for_init(ft, std::slice::from_ref(item));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 聚合类（[dcl.init.aggr]/1：没有用户提供的构造）的字段类型，按声明序。
+    ///
+    /// 只为聚合初始化的**子句→字段**分派服务：名字在改写后的声明流里查（类体是
+    /// `CppDecl::Class`，可能在 namespace / `extern "C++"` 块里）。不是聚合
+    /// （有用户声明的构造）或查不到类体时交回空表 —— 子句表那时是**构造实参表**
+    /// 而不是字段初值，按字段分派会把两件不同的事混在一起。
+    fn aggregate_field_tys(&self, ty: &MangleType) -> Vec<MangleType> {
+        let name = match ty {
+            MangleType::Class(n) => n.as_str(),
+            _ => return Vec::new(),
+        };
+        // [dcl.type.elab]: 声明点写 `struct lang_hooks x = {…}` 时类型名带 tag 前缀,
+        // 而类体登记的名字是裸名 —— 两个拼写查同一枚类。
+        let bare = crate::cpp::sema::elaborated_tag_name(name).unwrap_or(name);
+        let Some(class) = Self::find_class_decl_in(&self.rewritten, name)
+            .or_else(|| Self::find_class_decl_in(&self.rewritten, bare))
+        else {
+            return Vec::new();
+        };
+        if class
+            .members
+            .iter()
+            .any(|m| matches!(m, CppDecl::Ctor { .. }))
+        {
+            return Vec::new();
+        }
+        class
+            .members
+            .iter()
+            .filter_map(|m| match m {
+                CppDecl::MemberVar {
+                    ty, is_static: false, ..
+                } => Some(ty.clone()),
+                // 匿名聚合实例成员 (`union { … } u;`) 也是聚合的一个字段格：
+                // 它的初值子句按整枚匿名对象分派，不需要继续往里拆。
+                CppDecl::AnonAggr { .. } => None,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 在改写后的声明流里按类名找类体（穿透 namespace / 模板声明）。
+    fn find_class_decl_in<'d>(
+        decls: &'d [CppDecl],
+        name: &str,
+    ) -> Option<&'d crate::cpp::parser::ClassDecl> {
+        for d in decls {
+            match d {
+                CppDecl::Class(c) if c.name == name => return Some(c),
+                CppDecl::Namespace { body, .. } | CppDecl::RawExternC(_, body) => {
+                    if let Some(c) = Self::find_class_decl_in(body, name) {
+                        return Some(c);
+                    }
+                },
+                CppDecl::Template { decl, .. } => {
+                    if let CppDecl::Class(c) = decl.as_ref() {
+                        if c.name == name {
+                            return Some(c);
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        None
     }
 
     /// **一条构造需求的一圈**（宿主名集合、别名折叠、[class]/2 完整性请求、拷贝轴排除、
@@ -24186,7 +24277,10 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
             ("判据的身体", concat!("fn ensure_ctor_for_", "init("), 1),
             // D1106: 第五处 = **表达式位置的函数式临时量构造** `T<Args>(a…)`
             // (赋值右侧 / 实参位置), 与声明初始化共用同一座构造需求登记。
-            ("问句的圈数", concat!("self.ensure_ctor_for_", "init("), 6),
+            // CC1 站: 第六处之后的第 7 圈 = **聚合初始化的子句→字段分派**
+            // ([dcl.init.aggr]/2, `H h = { table }` 的字段要由数组构造)。它是对
+            // 本函数自身的递归调用 (同一座判据、同一张需求表), 不是第二份请求代码。
+            ("问句的圈数", concat!("self.ensure_ctor_for_", "init("), 7),
             (
                 // D477: 第三个来路 —— 委托那一格 `(本类, 本类)`，表 +1 而**圈 +0**
                 "那张表的落点 (字段 + 建表 + 成员插 + 委托插 + 一处读 + 基类两种拼写各一次)",

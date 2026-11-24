@@ -1858,3 +1858,64 @@ D616 的 `tr<int>::Box<4>::got` 因此丢请求（`undeclared tpl static access:
 （`template <class K,…> struct m { typedef … K; struct e { K k; int v; };
 static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同）。
 这是静默错值，不属本轮任何一处根因，单列待修。
+
+### 第 18 轮：cc1 全链路第一站（C 前端 `c/c-lang.cc` 转绿）
+
+链路枚举（`gcc/c/Make-lang.in` 的 `cc1` 规则）：`C_OBJS`（`c/*.cc` 11 只 +
+`c-family/stub-objc.o`）+ `C_COMMON_OBJS`（20 只）+ `C_TARGET_OBJS`（`i386-c.o`、
+`glibc-c.o`）+ `attribs.o`，再加 `cc1-checksum.o` 与 `BACKEND`（`libbackend.a`）。
+本机 host build 的 `libbackend.a` 是 thin 归档、后端 `.o` 已被清理，因此**链接**这一步
+本轮不跑；先逐只把前端 TU 交给 dcc。脚本：`.work_tmp/cc1_frontend/build_frontend.sh`
+（`-std=gnu++14 -DIN_GCC_FRONTEND -DIN_GCC -DHAVE_CONFIG_H` + Makefile 的 `-I` 集）。
+
+`c/c-lang.cc`（首只 TU）留下七处独立缺陷，全部本轮闭合：
+
+* **类成员的「具名类型 + 后置 cv」**（parser `parse_member_decl` 的 Ident 分发）。
+  `ENUM_BITFIELD(rid) const rid : 16;` 在 C++ 下展开成
+  `enum rid const rid : 16;`，分发器见到「第二 token 是关键字」一律
+  `Unsupported("class member")` ⇒ 整条成员降级 Opaque ⇒ sema 硬错。类型解析器本来
+  就认后置 cv（`finish_type_layers`），缺的只是分发口；改派 `parse_member_decl_qualified`
+  （「先按 `parse_mangle_type` 吞类型、再据后续 token 判函数/函数指针/变量」的唯一入口）。
+* **`extern` 对象声明不要求完整类型**（sema `GlobalVar` 臂，[basic.def]/2）。
+  `extern const struct scoped_attribute_specs c_common_gnu_attribute_table;` 写在
+  `attribs.h` 的完整定义之前，旧实现无条件 `require_complete_type` ⇒
+  `invalid use of incomplete type`。只在「定义」（非 `extern` 或带初值）时查完整性。
+* **数组元素的顶层 cv 进类型身份**（parser `InitDeclarator::full_ty`，[dcl.array]/1）。
+  `const T a[4]` 的元素是 `const T`，`int *const a[4]` 的元素是 `int *const`；旧实现
+  把这一位只留在对象的 `is_const` 旗标里，模板实参推导与类型身份看到的是去 cv 的元素。
+* **引用到数组时元素 cv 的过桥**（sema `convert_type` 的 Reference/RvalueReference 臂）。
+  `CxxType::Array` 不承载元素 cv，于是 `T (&)[N]` 的 `to_cv` 恒 NONE，D534 的
+  `ref_bind_cv_error` 把 `const T *const[4]` 绑 `T (&)[4]` 的合法情形判成
+  `discards qualifiers`。引用数组时把元素 cv 并进引用的 `to_cv`（与 `object_top_cv`
+  读数组对象声明 cv 同一口径）。
+* **elaborated tag 进实例名**（template `type_key` 的 `Class` 臂，[temp.type]/1）。
+  `array_slice<const struct S *const>` 的实例名被铸成 `…_struct S`（含空格），
+  与 `fold_arg`（已剥 tag）登记的那一枚算出两个名字：字段停在 sema 前向登记的空壳，
+  构造候选集为空 ⇒ `no matching function for call to …`。`type_key` 按
+  `elaborated_tag_name` 归一（`struct T`/`T` 同一身份）。
+* **递归防护键与身份归一冲突**（sema `convert_type`）。`type_key` 归一后，
+  `struct X → X` 的**合法降级**与自递归同键，被防护直接拒绝 ⇒ 前向不完整类。
+  防护键对 elaborated `Class` 保留原拼写（`elab:` 前缀），其余形状仍用同一份身份真源。
+* **聚合初始化的子句→字段构造需求**（native `ensure_ctor_for_init`，
+  [dcl.init.aggr]/2）。`struct lang_hooks lang_hooks = { …, c_objc_attribute_table, … }`
+  里字段 `array_slice<const struct scoped_attribute_specs *const> attribute_table`
+  由 4 元数组构造；需求收集此前只问聚合类自己（聚合无用户构造 ⇒ 候选为空）就停，
+  字段那枚构造模板永远等不到物化。新增一圈：聚合目标（无用户声明构造）按字段声明序
+  把子句逐格递归交回同一座 `ensure_ctor_for_init`（类体在改写后的声明流里按名查，
+  elaborated tag 归一后再查）。
+
+两处顺带回归（同一批改动暴露、同轮修）：`collect_byval_class_names` 要穿过
+`Qualified`（`const struct S {…} a[4]` 的内联定义仍按值触发前置构建）；
+`const_init_elems` 要剥元素 `Qualified`（`constexpr char msg[]` 的内容表仍可登记，
+否则 `static_assert` 退化成「不可求值」警告）。
+
+**本轮转绿**：`c/c-lang.o`（30,736 字节、12 个强 `T` 符号、无 `.comment`）。
+其余 32 只前端 TU 尚未逐个复测。
+
+**门禁**：`cargo test --release --lib` 3907 passed / `--test integration` 1760 passed /
+`scripts/check_fixtures.sh` 全绿；新增 2 枚夹具
+（`cc1_enum_bitfield_const_member` / `cc1_array_slice_const_aggregate`）走
+`cpp_gcc_cross_check` 双编译器逐值对照。
+
+**遗留**（不变）：类模板体内 `static const int sz = (int) sizeof (嵌套类)` 的
+非确定折叠值仍在册；cc1 的链接还缺 host 后端目标文件。

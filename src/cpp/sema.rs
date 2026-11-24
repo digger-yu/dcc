@@ -11924,7 +11924,18 @@ impl Sema {
         /// 在途层数上限: 合法程序的类型嵌套深度远小于此 (限定名链本身限 8 跳,
         /// [temp.arg] 的实参表再套几层), 这一档只兜「键每轮都换、链却无限长」的形态。
         const MAX_CONVERT_DEPTH: usize = 256;
-        let key = crate::cpp::template::type_key(mt);
+        // 递归防护的键必须**保形**: `struct X` → `X` 是这一层自己走的一步降级
+        // ([dcl.type.elab]), 而 [`type_key`] 按 [temp.type]/1 把两者归一成同一个
+        // 身份 —— 直接拿它当防护键会把「elaborated → 裸名」的**合法**一跳到成
+        // 自递归, 让 `struct nested` 直接落成前向不完整类 (实测
+        // `struct outer { struct nested { … } n; };` 的字段完整性检查)。只给
+        // tag 前缀加一层区分; 其余形状仍共用同一份身份真源。
+        let key = match mt {
+            MangleType::Class(n) if crate::cpp::sema::elaborated_tag_name(n).is_some() => {
+                format!("elab:{n}")
+            },
+            other => crate::cpp::template::type_key(other),
+        };
         if self.convert_type_stack.iter().any(|k| k == &key) {
             return Err(self.with_site(format!(
                 "recursive type conversion: '{key}' refers to itself (site '{}')",
@@ -11993,7 +12004,17 @@ impl Sema {
             },
             MangleType::Reference { to_cv, to: t } => {
                 let inner = self.convert_type(t)?;
-                let cv = to_cv.union_with(self.alias_referent_cv(t));
+                let mut cv = to_cv.union_with(self.alias_referent_cv(t));
+                // [dcl.array]/1: 数组类型自身没有顶层 cv —— 元素 cv 借引用这一位承载,
+                // 否则 `CxxType` 侧 `const T (&)[N]` 与 `T (&)[N]` 无法区分: D534 的
+                // 引用绑定检查 (`ref_bind_cv_error`) 把数组对象的声明 cv 读成源 cv,
+                // 却看目标引用的 `to_cv` (数组永远是 NONE), 于是合法绑定
+                // `array_slice<const T *const>` 的实参 `const T *const[4]` 被判
+                // `discards qualifiers`。与 `object_top_cv` 对数组对象读「声明处 cv」
+                // 是同一口径 (D535/D574)。
+                if matches!(inner, CxxType::Array(..)) {
+                    cv = cv.union_with(Self::mangle_array_element_cv(t));
+                }
                 Ok(CxxType::lref_cv(cv, Box::new(inner)))
             },
             // D311: 这条桥是本缺陷的**正确性枢轴**。`CxxType` 早就分得出
@@ -12004,7 +12025,11 @@ impl Sema {
             // 绑 `T&&` 的 identity 档永远 fire 不到。
             MangleType::RvalueReference { to_cv, to: t } => {
                 let inner = self.convert_type(t)?;
-                let cv = to_cv.union_with(self.alias_referent_cv(t));
+                let mut cv = to_cv.union_with(self.alias_referent_cv(t));
+                // 与上面 Reference 臂同一承载 (数组元素 cv)。
+                if matches!(inner, CxxType::Array(..)) {
+                    cv = cv.union_with(Self::mangle_array_element_cv(t));
+                }
                 Ok(CxxType::rref_cv(cv, Box::new(inner)))
             },
             MangleType::Array(t, n) => {
@@ -22484,6 +22509,25 @@ impl Sema {
         }
     }
 
+    /// 数组**元素**类型的顶层 cv (`const int a[3]` 的元素是 `const int`)。
+    ///
+    /// `CxxType::Array` 不承载元素 cv (类型模型的历史缺口), 而「数组引用」与
+    /// 「数组对象的声明 cv」两侧都要答这一问: 引用数组时把这一位并进引用的
+    /// `to_cv` (见 `convert_type_inner` 的 Reference/RvalueReference 臂), 与
+    /// `object_top_cv` 读数组对象声明处 cv 的做法同一口径 —— 于是 D534 的
+    /// `ref_bind_cv_error` 不会把 `const T *const[4]` 绑 `T (&)[4]` 的合法情形
+    /// 判成 `discards qualifiers`。多维数组一直剥到最内层元素。
+    fn mangle_array_element_cv(mt: &MangleType) -> CvBits {
+        let mut t = mt;
+        loop {
+            match t {
+                MangleType::Array(inner, _) | MangleType::ArrayDyn(inner, _) => t = inner,
+                MangleType::Qualified { cv, .. } => return *cv,
+                _ => return CvBits::NONE,
+            }
+        }
+    }
+
     /// 声明处对象顶层 cv 的**唯一合成点**: 说明符序列里写下的 cv ∪ 别名体带来的 cv。
     /// 三个对象登记点 (块内 static / 全局 / 字段) 都经这一座取值, 于是 `volatile int v;`
     /// 与 `vi v;` 走同一条判据 ([dcl.type.cv]/1)。
@@ -27624,8 +27668,15 @@ impl Sema {
                 // (`LocalVar`) / 静态局部 (`StaticLocal`) 同一份判据。
                 let var_ty =
                     Self::complete_array_bound_from_init(var_ty, init.as_ref(), name)?;
-                // 全局对象定义要求完整类型 (含数组元素)。
-                self.require_complete_type(&var_ty)?;
+                // 全局对象**定义**要求完整类型 (含数组元素)。[basic.def]/2: `extern T x;`
+                // (无初值) 只是声明, 不是定义 —— 不要求 T 完整。GCC 头里
+                // `extern const struct scoped_attribute_specs c_common_gnu_attribute_table;`
+                // 写在 `struct scoped_attribute_specs` 的完整定义之前, 旧实现把整条
+                // 声明当定义查完整性, 于是 `attribs.h` 一被包含就硬错
+                // (`invalid use of incomplete type 'scoped_attribute_specs'`)。
+                if !(*is_extern && init.is_none()) {
+                    self.require_complete_type(&var_ty)?;
+                }
                 // D398: 花括号省略在**前端**一次性补回去（判据见 `expand_aggregate_init`）。
                 // 之后这条声明的三个消费点 —— 构造轴 `list_init_place`、就地物化
                 // `lower_ir::emit_agg_place`、数据段折叠 `native::cpp_static_initializer`
@@ -28465,6 +28516,10 @@ impl Sema {
             MangleType::Class(n) => {
                 out.push(elaborated_tag_name(n).unwrap_or(n.as_str()).to_string())
             },
+            // [dcl.array]/1: 数组元素的顶层 cv 是元素类型的一部分 (`const T a[4]`),
+            // 不改变「按值存储」这件事 —— 不穿这一层就漏掉内联定义的嵌套类
+            // (GCC `optabs-tree.h` 的 `const struct stringop_strategy {…} size[4];`)。
+            MangleType::Qualified { to: t, .. } => Self::collect_byval_class_names(t, out),
             MangleType::Array(t, _) | MangleType::ArrayDyn(t, _) => {
                 Self::collect_byval_class_names(t, out)
             },

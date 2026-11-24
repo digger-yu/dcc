@@ -12062,3 +12062,27 @@ fn cpp_gen17_inherited_static_member_template() {
     let src = include_str!("../fixtures/cpp/inherited_static_member_template.cpp");
     cpp_gcc_cross_check("cpp-gen17-inherited-member-tpl", src);
 }
+
+/// CC1 站: 类内「具名类型 + 后置 cv + 位域」成员 (`ENUM_BITFIELD(rid) const rid : 16;`
+/// 在 C++ 下展开成 `enum rid const rid : 16;`) 必须被登记成字段 —— 旧分发把
+/// 「第二 token 是关键字」的成员一律判 Unsupported, 整条降级 Opaque。
+/// 同一夹具还钉住 [basic.def]/2: `extern const struct later x;` 写在完整定义之前时
+/// 只是声明, 不要求类型完整 (`invalid use of incomplete type` 是静默错值方向的拒绝)。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_enum_bitfield_const_member() {
+    let src = include_str!("../fixtures/cpp/cc1_enum_bitfield_const_member.cpp");
+    cpp_gcc_cross_check("cpp-cc1-enum-bitfield-const", src);
+}
+
+/// CC1 站: `array_slice<const T *const>` 由数组在**聚合初始化**里构造
+/// (GCC `langhooks.h:552` 的 `attribute_table`)。四舱门:
+/// [dcl.array]/1 元素顶层 cv、[temp.deduct.call]/2 `T (&)[N]` 推出带 cv 的 T、
+/// [dcl.init.aggr]/2 字段子句是一次构造模板调用、[temp.type]/1 `struct T` 与 `T`
+/// 是同一个实例名。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_array_slice_const_aggregate() {
+    let src = include_str!("../fixtures/cpp/cc1_array_slice_const_aggregate.cpp");
+    cpp_gcc_cross_check("cpp-cc1-array-slice-const-agg", src);
+}
