@@ -12137,3 +12137,35 @@ fn cpp_cc1_sizeof_nested_static_const() {
     let src = include_str!("../fixtures/cpp/cc1_sizeof_nested_static_const.cpp");
     cpp_gcc_cross_check("cpp-cc1-sizeof-nested-static-const", src);
 }
+
+/// 第 18 轮（续 5）: 数组元素 cv 进 `CxxType::Array` —— `const T (*p)[N]`。
+/// [dcl.array]/1 把元素 cv 定为数组类型身份的一部分; 修前 `convert_type` 的
+/// `Qualified` 臂把它丢掉, `const int (*)[3]` 与 `int (*)[3]` 是同一个值 ⇒
+/// 初始化/传参/引用绑定都读不到 const。夹具同时钉住 `const T (&)[N]` 的绑定
+/// (引用 to_cv 的过桥) 与 sizeof 矩阵。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_array_element_cv_pointer() {
+    let src = include_str!("../fixtures/cpp/cc1_array_element_cv_pointer.cpp");
+    cpp_gcc_cross_check("cpp-cc1-array-element-cv-pointer", src);
+}
+
+/// 第 18 轮（续 5）: `const char *const a[]` —— 元素是 `const char *const`,
+/// 退化后的指针 `to_cv` 必须带上这一位, 与形参 `const char *const *` 对齐
+/// ([conv.array]/1 + [conv.qual])。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_array_const_pointer_elements() {
+    let src = include_str!("../fixtures/cpp/cc1_array_const_pointer_elements.cpp");
+    cpp_gcc_cross_check("cpp-cc1-array-const-pointer-elements", src);
+}
+
+/// 第 18 轮（续 5）: 多维 `const char a[2][3]` —— 每一层数组各带自己那一层
+/// 元素的 cv (外层元素是 `const char[3]`, 内层元素才是 `const char`)。
+/// 夹具钉住下标读值、sizeof 矩阵与按行绑 `const char (&)[3]`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_array_const_2d() {
+    let src = include_str!("../fixtures/cpp/cc1_array_const_2d.cpp");
+    cpp_gcc_cross_check("cpp-cc1-array-const-2d", src);
+}

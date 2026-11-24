@@ -819,8 +819,15 @@ fn type_sig(symbols: &[CxxSymbol], ty: &CxxType) -> String {
         CxxType::RValueRef { to_cv, to: inner } => {
             format!("O{}{}", to_cv.sig_suffix(), type_sig(symbols, inner))
         },
-        CxxType::Array(inner, len) => {
-            format!("A{}{}", len.unwrap_or(0), type_sig(symbols, inner))
+        CxxType::Array { cv, to: inner, len } => {
+            // [dcl.array]/1: 元素 cv 是数组类型身份的一部分; Itanium 的 cv 码紧接在
+            // `A<n>_` 之后 (`const int[4]` = `A4_Ki`), 与 `Pointer` 臂同一份编码真源。
+            format!(
+                "A{}{}{}",
+                len.unwrap_or(0),
+                cv.sig_suffix(),
+                type_sig(symbols, inner)
+            )
         },
         CxxType::Class(id) => format!(
             "C{}",
@@ -1359,11 +1366,11 @@ impl<'a> IrLowerer<'a> {
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
             },
-            CxxType::Array(inner, Some(n)) => {
+            CxxType::Array { to: inner, len: Some(n), .. } => {
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Array(Box::new(QualType::new(inner_ty)), crate::ast::ArraySize::Const(*n)))
             },
-            CxxType::Array(inner, None) => {
+            CxxType::Array { to: inner, len: None, .. } => {
                 // 未指定大小的数组 → 指针（C 语义退化）
                 let inner_ty = self.lower_type(inner)?;
                 Ok(Type::Ptr(Box::new(QualType::new(inner_ty))))
@@ -1437,7 +1444,7 @@ impl<'a> IrLowerer<'a> {
                 })?;
                 Ok(abi.size)
             },
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 Ok(self.size_of_cxx_type(elem)? * *n as u64)
             },
             other => Ok(type_size(&self.lower_type(other)?)),
@@ -1463,7 +1470,7 @@ impl<'a> IrLowerer<'a> {
                     .ok_or_else(|| LowerIrError::Internal(format!("ABI for class {} not found", id.0)))?;
                 Ok(abi.align)
             },
-            CxxType::Array(elem, _) => self.align_of_cxx_type(elem),
+            CxxType::Array { to: elem, .. } => self.align_of_cxx_type(elem),
             CxxType::LValueRef { to, .. } | CxxType::RValueRef { to, .. } => {
                 self.align_of_cxx_type(to)
             },
@@ -1800,7 +1807,7 @@ fn scalar_ref_referent(ty: &CxxType) -> Option<CxxType> {
         CxxType::LValueRef { to: inner, .. } | CxxType::RValueRef { to: inner, .. } => {
             match inner.as_ref() {
                 CxxType::Class(_)
-                | CxxType::Array(..)
+                | CxxType::Array { .. }
                 | CxxType::Function { .. }
                 | CxxType::MemberPointer { .. }
                 | CxxType::Dependent(_)
@@ -2340,7 +2347,7 @@ fn is_union_layout(abi: &ClassAbi) -> bool {
 fn is_char_array_for_string_init(cty: &CxxType) -> bool {
     matches!(
         cty,
-        CxxType::Array(elem, Some(n)) if *n > 0 && elem.str_encoding().is_some()
+        CxxType::Array { to: elem, len: Some(n), .. } if *n > 0 && elem.str_encoding().is_some()
     )
 }
 
@@ -3473,7 +3480,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                     // `lea`, 唯独模板方法实例里走了取值分支)。
                     // 数组全局必须走 `lower_sym_addr` (AddrOf → `lea`), 与
                     // `HirExprKind::Global` 臂的同名判据同一口径。
-                    if let CxxType::Array(inner, _) = &sym_ty {
+                    if let CxxType::Array { to: inner, .. } = &sym_ty {
                         let elem_ty = self.lowerer.lower_type(inner)?;
                         return Ok(self.lower_sym_addr(
                             lname,
@@ -3623,7 +3630,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // `mov (%rax),%eax` 段错误 (同模式在 free 函数 `hash_table_higher_prime_index`
                 // 里被正确衰减退化为 `lea`, 唯独模板方法实例里走了取值分支)。数组全局必须
                 // 走 `lower_sym_addr` (AddrOf → `lea`), 与 vtable/typeinfo 数组全局同口径。
-                if let CxxType::Array(inner, _) = &sym_ty {
+                if let CxxType::Array { to: inner, .. } = &sym_ty {
                     let elem_ty = self.lowerer.lower_type(inner)?;
                     return Ok(self.lower_sym_addr(
                         name,
@@ -3696,7 +3703,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 // 已退化成 `Ptr(elem)`, 会把初值列折成首元素标量 (实测
                 // `int* p = (int[]){1,2,3}` 里 p 拿到 1 → 段错误)。这里从 target
                 // 显式重建 `Type::Array`, 边界由初值列元素个数推断。
-                if let CxxType::Array(elem, bound) = target {
+                if let CxxType::Array { to: elem, len: bound, .. } = target {
                     let init_elems = match &self.get_expr(*expr)?.kind {
                         HirExprKind::InitList { elems, .. } => Some(elems.clone()),
                         _ => None,
@@ -4802,7 +4809,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         if matches!(
             o.ty,
             CxxType::Class(_)
-                | CxxType::Array(..)
+                | CxxType::Array { .. }
                 | CxxType::LValueRef { .. }
                 | CxxType::RValueRef { .. }
         ) {
@@ -7451,7 +7458,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         // `*(arr + 2)` 那一形，`d116_agg_ref_in_value_context_loads_object` 的对照格)
         // 落到它的 `_` 臂会变成硬拒 —— 那是把**已绿的夹具**换红 (`D87` 量过的代价)，
         // 宁可留在今天这条按值的路上一格一格另记。
-        if matches!(base.ty, CxxType::Array(..))
+        if matches!(base.ty, CxxType::Array { .. })
             && !matches!(base.kind, HirExprKind::Local(_) | HirExprKind::Global(_))
             && self.object_base_addr_seekable(array_id)?
         {
@@ -10951,7 +10958,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             _ => return Ok(None),
         };
         let elem_enc = match sym_cxx_ty {
-            CxxType::Array(elem, _) => elem.str_encoding(),
+            CxxType::Array { to: elem, .. } => elem.str_encoding(),
             _ => None,
         };
         if elem_enc != Some(enc) {
@@ -11055,7 +11062,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         };
         // 顶层必须是数组或类。指针/引用指向聚合 (`P *p = ...`) 不是聚合声明。
         match sym_cxx_ty {
-            CxxType::Array(..) | CxxType::Class(_) => {},
+            CxxType::Array { .. } | CxxType::Class(_) => {},
             _ => return Ok(false),
         }
         // 可物化性 (纯度 / 边界 / 零值形状 / 预算) 整棵树一次判完;
@@ -11089,7 +11096,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return None;
         }
         match cty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 if *n == 0 {
                     return None;
                 }
@@ -11216,7 +11223,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             return false;
         }
         match cty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 if elems.len() > *n {
                     return false;
                 }
@@ -11265,7 +11272,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             Err(_) => return false,
         };
         let is_list = matches!(x.kind, HirExprKind::InitList { .. });
-        let is_agg = matches!(cty, CxxType::Array(..) | CxxType::Class(_));
+        let is_agg = matches!(cty, CxxType::Array { .. } | CxxType::Class(_));
         if is_agg {
             if !is_list {
                 return false;
@@ -11293,7 +11300,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
         cty: &CxxType,
         elem: HirExprId,
     ) -> Result<Vec<HirExprId>, LowerIrError> {
-        let is_agg = matches!(cty, CxxType::Array(..) | CxxType::Class(_));
+        let is_agg = matches!(cty, CxxType::Array { .. } | CxxType::Class(_));
         let x = self.get_expr(elem)?;
         match &x.kind {
             HirExprKind::InitList { elems, .. } if is_agg => Ok(elems.clone()),
@@ -11325,7 +11332,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
             )));
         }
         match cty {
-            CxxType::Array(elem, Some(n)) => {
+            CxxType::Array { to: elem, len: Some(n), .. } => {
                 let elt_ll = self.lowerer.lower_type(elem)?;
                 let step = type_size(&elt_ll);
                 let elt_ptr = Type::Ptr(Box::new(QualType::new(elt_ll)));
@@ -11816,7 +11823,7 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                         if matches!(
                             &self.get_expr(*init_id)?.kind,
                             HirExprKind::InitList { .. }
-                        ) && matches!(sym_cxx_ty, CxxType::Array(..) | CxxType::Class(_))
+                        ) && matches!(sym_cxx_ty, CxxType::Array { .. } | CxxType::Class(_))
                         {
                             return Err(LowerIrError::Unsupported(format!(
                                 "local aggregate '{name}' of type {sym_cxx_ty:?} cannot be \
@@ -14154,7 +14161,7 @@ mod tests {
         let hir = HirTranslationUnit::new();
         let lowerer = IrLowerer::new(&hir, &symbols);
 
-        let arr_ty = CxxType::Array(
+        let arr_ty = CxxType::array(
             Box::new(CxxType::Integer {
                 bits: 32,
                 signed: true,
@@ -14448,7 +14455,7 @@ mod tests {
         assert_eq!(aggregate_ref_referent(&CxxType::rref(Box::new(h.clone()))), Some(h.clone()));
         // 数组所指**刻意排除**: 数组出现在值位置是 array-to-pointer 退化 ([conv.array]),
         // 要的就是那个地址, 补整体载入反而是错的。
-        let arr = CxxType::Array(Box::new(i.clone()), Some(3));
+        let arr = CxxType::array(Box::new(i.clone()), Some(3));
         assert_eq!(aggregate_ref_referent(&CxxType::lref(Box::new(arr))), None);
         // 没有可整体载入的对象本体的那些所指: 口径与 `scalar_ref_referent` 的排除清单对称。
         for r in [
@@ -14562,7 +14569,7 @@ mod tests {
             CxxType::Complex(Box::new(i.clone())),
             CxxType::ptr(Box::new(i.clone())),
             CxxType::Class(ClassId(7)),
-            CxxType::Array(Box::new(i.clone()), Some(3)),
+            CxxType::array(Box::new(i.clone()), Some(3)),
             CxxType::Void,
             CxxType::Function {
                 ret: Box::new(i.clone()),
@@ -14858,7 +14865,7 @@ mod tests {
                     kind: IntKind::canonical(32, true),
         };
         let cls = CxxType::Class(ClassId(7));
-        let arr = CxxType::Array(Box::new(i.clone()), Some(3));
+        let arr = CxxType::array(Box::new(i.clone()), Some(3));
         // 引用形参: 标量 / 类 / 数组所指一律按引用绑定降级。
         for to in [i.clone(), cls.clone(), arr.clone()] {
             assert!(
@@ -17251,7 +17258,7 @@ mod tests {
     #[test]
     fn d90_is_char_array_for_string_init_is_exactly_bounded_char_arrays() {
         let c8 = |signed| CxxType::Integer { bits: 8, signed , kind: IntKind::canonical(8, signed)};
-        let arr = |elem: CxxType, n: Option<usize>| CxxType::Array(Box::new(elem), n);
+        let arr = |elem: CxxType, n: Option<usize>| CxxType::array(Box::new(elem), n);
         // 接: 元素属于某一种字符类型 (`char` 族 / `wchar_t` / `char16_t` /
         // `char32_t`) 且边界已知非零 —— 边界推导已按**元素宽度**算过码元数,
         // 宽字面量与窄字面量在这里同构。
@@ -18034,7 +18041,7 @@ mod tests {
         // 类型侧的三道界。
         for needle in [
             "CxxType::Class(_)",
-            "CxxType::Array(..)",
+            "CxxType::Array { .. }",
             "CxxType::LValueRef { .. }",
         ] {
             assert!(

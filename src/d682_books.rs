@@ -31,7 +31,7 @@ fn d682_upstream_green_seats_are_untouched() {
             "D682 不许摘掉 D65/D66 字符串字面量分支");
     assert!(s.contains("D65/D66 [expr.sizeof]/1 + [expr.unary.op]"),
             "D682 不许摘掉 D65/D66 注释");
-    assert!(s.contains("CxxType::Array(inner, _) | CxxType::Pointer { to: inner, .. } => {"),
+    assert!(s.contains("CxxType::Array { to: inner, .. } | CxxType::Pointer { to: inner, .. } => {"),
             "D682 不许摘掉 elem_of 的数组/指针取元素分支");
     assert!(s.contains("fn fold_sizeof_type("), "D682 不许摘掉类型形 sizeof 路径");
     assert!(s.contains("fn fold_sizeof_expr("), "D682 不许摘掉表达式形 sizeof 路径");

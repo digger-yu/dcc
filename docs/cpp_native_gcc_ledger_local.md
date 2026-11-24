@@ -2134,3 +2134,90 @@ passed（2 ignored）/ integration 1764 passed（6 ignored）/ fixtures 全绿
 留作下一轮单独评估。上一轮登记的「类模板内 `sizeof (嵌套类)` 静态常量非确定
 值」至此闭合。
 
+### 第 18 轮（续 5）：数组元素 cv 进入 CxxType
+
+**背景**：第 18 轮开篇把「数组元素的顶层 cv」落在 parser 的 `InitDeclarator::full_ty`
+（[dcl.array]/1），但语义层 `CxxType::Array(Box<CxxType>, Option<usize>)` 只带元素
+类型与边界 —— `convert_type_inner` 的 `MangleType::Qualified { to, .. } => …` 臂把
+这一位**如实丢掉**。于是 `const int (*)[3]` 与 `int (*)[3]`、`const char *const[4]`
+与 `const char *[4]` 在类型身份上是同一个值；引用到数组时只能靠
+`convert_type` 的 Reference 臂把元素 cv 借并进 `to_cv` 的临时过桥补救
+（D534 那一站），指针到数组没有这条桥，`denoted_object_cv` / 赋值只读检查
+都读不到 const。
+
+**类型模型（S1）**：`Array` 改成具名变体
+
+```rust
+Array { cv: CvBits, to: Box<CxxType>, len: Option<usize> }
+```
+
+`cv` = **本层元素**的顶层 cv（[dcl.array]/1: `const T a[4]` 的元素是 `const T`,
+`int *const a[4]` 的元素是 `int *const`）；数组类型自身没有顶层 cv，多维数组的
+每一层各带自己那一层元素的 cv（`const int a[2][3]` 只有内层 `cv = CONST`）。
+新增构造器 `CxxType::array(to, len)`（cv NONE）与 `CxxType::array_cv(cv, to, len)`，
+与既有 `ptr_cv` / `lref_cv` 同形。`cv` 只进**类型身份**，布局 (size/align) 不看它。
+
+**过桥**：`convert_type_inner` 的 `MangleType::Array` / `ArrayDyn` 臂把**本层**元素的
+`Qualified{cv}`（或直接别名体的 cv，`alias_referent_cv`）搬进 `cv`，不再丢弃；
+内层数组由递归的 Array 臂各自承载。Reference / RvalueReference 臂改为读
+`Array.cv`（`Sema::array_element_cv` 一直剥到最内层），旧的
+`mangle_array_element_cv` 删除（无死代码）。反向桥
+`mangle_of_cxx_type` / `cxx_type_to_mangle` 只在 cv 非 NONE 时把元素重新包成
+`MangleType::Qualified`，cv NONE 的键与编码逐字不变。
+
+**消费点（S2）**：
+* `denoted_object_cv`：指针/引用的所指是数组时并上 `Array.cv` —— `const int (*p)[3]`
+  的 `to_cv` 是 NONE，但 `*p` / `p[i][j]` 的元素是 const。
+* `ref_bind_cv_error`：目标数组引用的 cv = `to_cv ∪ array_element_cv`（过桥仍在，
+  S3 保留）；数组引用绑定不再依赖调用方是否走过桥。
+* `decayed_array_ptr_ty`：退化那一层的 cv 取**本层** `Array.cv`；数组类型里
+  没有任何 cv 层时才回落到 `object_top_cv(src)`（旧形状的符号旗标）。这一条是
+  本轮实测出来的必要区分：`const int grid[2][3]` 的元素 cv 在内层，外层 cv 是
+  NONE，若再把符号上的声明 cv 并进外层指针，就会把 const 抬到 `int (*)[3]` 上，
+  让 `const int (*p)[3] = grid;` 假拒。
+* `decay_argument_type` / `auto_deduce_ptr_ty`：数组退化出的指针带上元素 cv。
+* `CxxType::is_volatile`：读本层 `cv`（再递归内层数组）—— `volatile int a[2][3]`
+  的 volatile 载入/存储此前只有符号旗标，类型层读不到。
+* `rank_param_arg` 的数组退化臂 (`op_arg_rank`)：比较元素类型时同时要求
+  目标 `to_cv` 覆盖源元素 cv（[conv.qual]/4，只许加不许剥）。
+* 身份判据：`extern_entity_ty_matches`（[basic.link]/4）与
+  `global_var_redeclaration` 的不完整数组补齐都比 `cv`；`type_sig` 的数组臂
+  在 `A<n>_` 之后写 cv 码（`const int[4]` = `A4_Ki`），与 Pointer 臂同一份
+  `CvBits::sig_suffix` 真源。
+* 布局：`abi_layout` 的 size/align、`lower_type` 的 `Type::Array` 都只看元素与
+  边界，刻意不读 `cv`。
+
+**parser 的一处同源缺口**（本轮实测暴露）：两条「括号声明符」探针不经过
+`InitDeclarator::full_ty`，把说明符 cv 丢了 —— 局部变量 `const int (*p)[3]`
+（`try_parse_paren_fnptr_declarator`）与形参 `const int (*p)[3]`
+（`parse_param_list` 的函数指针括号臂）都组装成 `Pointer(Array(Int, 3))`。
+修法是在套 `[N]` 之前把说明符 cv 落进基础类型（[dcl.array]/1 同一口径），
+形参那一支只在 `[` 后缀确实存在时使用限定后的基类型，函数指针的返回类型
+口径不变。
+
+**验证**：三枚新夹具走 `cpp_gcc_cross_check` 双编译器逐值对照：
+`cc1_array_element_cv_pointer`（`const T (*p)[N]` 初始化/传参/`const T (&)[N]`
+绑定 + sizeof 矩阵）、`cc1_array_const_pointer_elements`（`const char *const a[]`
+退化到 `const char *const *`）、`cc1_array_const_2d`（`const char a[2][3]` 的
+逐层元素 cv、按行绑定、sizeof）。负向面在 `src/cpp/sema.rs` 单测
+`cc1_array_element_cv_blocks_write_through_pointer_to_array`：`p[0][0] = 9`
+必须报 `read-only`（g++ 同句 `assignment of read-only location`）。正向上还
+手工核对了 `sizeof`/绑定矩阵（数组对象、所指行、元素、引用绑定与重载选择），
+dcc 与 g++ 逐值一致。
+
+**门禁**：`cargo test --release --lib` 3908 passed（2 ignored）/
+`--test integration` 1767 passed（6 ignored）/ `scripts/check_fixtures.sh` 全绿
+（scanned=151、fixtures=1258）。`c/c-lang.cc` 与 `c/c-convert.cc` 重跑仍绿
+（`c_c-lang` rc=0/112s、`c_c-convert` rc=0/366s，日志
+`/root/gcc-15.3.0/build-dcc-cc1/log`）。
+
+**残留（边界）**：
+* 「给数组元素**加** cv」的指针转换仍未建模：`int (*)[3]` 交进
+  `const int (*)[3]` 在 g++ 是 [conv.qual] 的合法加限定，dcc 的
+  `pointer_conversion_ok` 对所指数组按身份逐字比，仍判不可行。夹具刻意从
+  const 源出发，不依赖这一格；补它要让指针转换认识数组层的 cv 加法，留作
+  单独一轮。
+* S3（移除引用到数组的 `to_cv` 过桥）按计划**未做**。
+* 通用的「对象顶层 cv」表示仍未引入：非数组对象的顶层 cv 继续由符号
+  `is_const` / `is_volatile` 两枚旗标承载（`CxxType` 只在指针/引用/数组三层
+  上携带 cv）。

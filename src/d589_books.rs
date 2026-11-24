@@ -45,7 +45,8 @@ fn d589_upstream_conv_ranks_untouched() {
     // conv_func and array-decay arms remain.
     assert!(
         s.contains("Self::conv_func_rank(a, param)")
-            && s.contains("CxxType::Array(elem, _), CxxType::Pointer { to: p, .. }"),
+            && s.contains("CxxType::Array { cv, to: elem, .. }")
+            && s.contains("CxxType::Pointer { to_cv, to: p }"),
         "D589 must not remove the conv_func / array-decay conversion ranks"
     );
     // The shared base-class query used by the new arm is unchanged.

@@ -964,11 +964,11 @@ fn type_size_align(ty: &CxxType, calc: &ItaniumAbiCalculator) -> (u64, u64) {
         // SysV 下大小/对齐与指针相同 (g++ 实测 `sizeof(nullptr_t)==8`)。
         CxxType::NullPtr => (POINTER_SIZE, POINTER_ALIGN),
         CxxType::LValueRef { .. } | CxxType::RValueRef { .. } => (POINTER_SIZE, POINTER_ALIGN),
-        CxxType::Array(elem, Some(count)) => {
+        CxxType::Array { to: elem, len: Some(count), .. } => {
             let (elem_size, elem_align) = type_size_align(elem, calc);
             (elem_size * *count as u64, elem_align)
         },
-        CxxType::Array(elem, None) => {
+        CxxType::Array { to: elem, len: None, .. } => {
             // 不完整数组类型，大小为 0
             let (_, elem_align) = type_size_align(elem, calc);
             (0, elem_align)
@@ -2753,7 +2753,7 @@ mod tests {
             class_id,
             vec![(
                 "arr".into(),
-                CxxType::Array(
+                CxxType::array(
                     Box::new(CxxType::Integer {
                         bits: 32,
                         signed: true,
