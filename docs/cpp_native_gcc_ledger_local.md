@@ -1853,7 +1853,7 @@ D616 的 `tr<int>::Box<4>::got` 因此丢请求（`undeclared tpl static access:
 （`local_enum_anonymous_union` / `inherited_member_typedef_identity` /
 `inherited_static_member_template`）走 `cpp_gcc_cross_check` 双编译器逐值对照。
 
-**遗留观察（未修，登记）**：类模板体内以 `sizeof (嵌套类)` 初始化
+**遗留观察（已修，见「第 18 轮（续 4）」）**：类模板体内以 `sizeof (嵌套类)` 初始化
 `static const int` 时，dcc 会折出一个**非确定值**
 （`template <class K,…> struct m { typedef … K; struct e { K k; int v; };
 static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同）。
@@ -1917,8 +1917,8 @@ static const int sz = (int) sizeof (e); };` 实测 g++ `16`、dcc 每次不同�
 （`cc1_enum_bitfield_const_member` / `cc1_array_slice_const_aggregate`）走
 `cpp_gcc_cross_check` 双编译器逐值对照。
 
-**遗留**（不变）：类模板体内 `static const int sz = (int) sizeof (嵌套类)` 的
-非确定折叠值仍在册；cc1 的链接还缺 host 后端目标文件。
+**遗留**（已修一）：类模板体内 `static const int sz = (int) sizeof (嵌套类)` 的
+非确定折叠值在「第 18 轮（续 4）」闭合；cc1 的链接还缺 host 后端目标文件。
 
 ### 第 18 轮（续 1）：c-convert 首错
 
@@ -2063,3 +2063,74 @@ g++ 退出 0；dcc 修前编译报上述硬错。真实源码里的 `from_mode_c
 **遗留**：限定名下标形 `A::chars[A::n0]` 仍折不出（`eval_cpp_const_with_objects`
 没有 `QualifiedAccess` 的对象解析），GCC 源码不使用该拼写，未在本题范围改动；
 `register_enum` 折不出仍登记 `next_val` 的通道同上站。
+
+### 第 18 轮（续 4）：类模板内 sizeof(嵌套类) 的静态常量
+
+**症状**（第 18 轮开篇登记的静默错值，本轮闭合）：
+
+```cpp
+template <class K, class V> struct m {
+  typedef K key_type;
+  struct e { K k; V v; };
+  static const int sz = (int) sizeof (e);
+};
+int main () { printf ("%d\n", m<char, int>::sz); return 0; }
+```
+
+g++ 编出 `8`；dcc 每次运行打印**不同的垃圾值**（实测三跑 `1969024536` /
+`-1259717096` / `1651052056`）。非模板形同理：
+
+```cpp
+struct M { struct e { char k; int v; }; static const int sz = (int) sizeof (e); };
+```
+
+**根因**（`Sema::build_class_members` 的遍序）：
+
+1. 第 1 遍（数据成员登记）就折 `static const` 初值。`DCC_D196_DEBUG` 实测
+   `class=__dcc_template_m_char_int field=sz
+   init=Cast(Int, Sizeof(Type(Class("__dcc_template_m_char_int_e")))) => None
+   missing=false`。
+2. 嵌套类 `e` 原本只在第 3 遍构建（第 0 遍只抬「被非静态字段**按值引用**」的
+   嵌套类，`byval_refd`），此刻 `fold_sizeof_type` → `size_of_cxx_with_layout`
+   → `require_complete_type` 必然失败。
+3. `fold_int_const_qual_at` 的 `missing_dep` 只对**限定常量形状**置位
+   （`is_qual_const_shape`），`sizeof` 折不出时它是 `false` ⇒ 既不写
+   `static_const_values`、也不进 `pending_static_const_folds`。
+4. 使用点因此落到 `HirExprKind::Global`（`Field` + `is_static`，没有链接名），
+   lower 期按栈局部读，读到从未分配的槽。
+
+**修法**（只改前置构建，不新增求值路径）：
+
+* 新增 `Sema::collect_init_type_operand_class_names`：在一个初值表达式里收集
+  **类型操作数**上的类名 —— `sizeof`/`alignof(Type)`、`Cast`/`static_cast`/
+  `const_cast`/`reinterpret_cast`/`dynamic_cast`、`T()` 值初始化、类型谓词与
+  `offsetof`。子树遍历复用 `CppExpr::sub_exprs_mut` 这唯一一份穷尽表（克隆一次
+  后按 `&mut` 递归），不另抄变体表；收集面与既有
+  `expand_typedefs_in_const_expr` 的类型操作数同一条。
+* `build_class_members` 第 0 遍新增一段「0a」：按**成员声明序**维护已出现的
+  嵌套类定义，遇到带初值的静态数据成员就把它的类型操作数类名与**更早**的嵌套
+  类求交，命中的成员下标进 `static_operand_refd`，与 `byval_refd` 同一窗口
+  （`defer_pending_bodies=true`）提前构建 —— 布局与声明在此完成，成员体仍延后
+  （D1186 的 complete-class context 不受影响）。
+* 初值里的类型操作数写成本类成员别名时（`typedef e alias; sizeof (alias)`），
+  候选名同样过 `close_over_member_aliases(&alias_any, …)`，与第 0/0b 遍同一条
+  别名闭合规则。
+* **不抬声明在静态成员之后的嵌套类**：`[class.mem]/6` 的 complete-class
+  context 不含静态数据成员初值，g++ 在该处直接拒绝（`error: 'e' was not
+  declared in this scope`）。
+
+**验证**：模板 `m<char,int>::sz` = `8`、`m<long,int>::sz` = `16`，非模板
+`M::sz` = `8`，均与 g++ 逐值一致；各编译三次输出恒定，确定性成立。`c/c-lang.cc`
+与 `c/c-convert.cc` 的既有绿不受影响（本轮不重测其余 TU）。门禁：lib 3907
+passed（2 ignored）/ integration 1764 passed（6 ignored）/ fixtures 全绿
+（scanned=151、fixtures=1255）；新增夹具 `cc1_sizeof_nested_static_const`
+（`cpp_gcc_cross_check`，覆盖模板形 char/int 与 long/int、非模板形、普通静态
+常量对照列、运行期 `sizeof` 对象对照列）。
+
+**遗留（边界）**：声明在静态成员**之后**的嵌套类仍不抬（与 g++ 的合法边界一致），
+但 dcc 这时不报错而按表达式形 `sizeof (e)` 静默收下（g++ 拒绝），差异只在非法
+程序上；「静态 const 无折叠值即硬诊断」的安全网本轮**未加**，理由是
+`static const int x;` + 类外定义的合法写法也走同一读数点，误报风险高于收益，
+留作下一轮单独评估。上一轮登记的「类模板内 `sizeof (嵌套类)` 静态常量非确定
+值」至此闭合。
+

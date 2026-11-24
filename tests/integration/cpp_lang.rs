@@ -12125,3 +12125,15 @@ fn cpp_cc1_constexpr_array_case() {
     let src = include_str!("../fixtures/cpp/cc1_constexpr_array_case.cpp");
     cpp_gcc_cross_check("cpp-cc1-constexpr-array-case", src);
 }
+
+/// CC1 站: `static const int sz = (int) sizeof (嵌套类);` —— 类模板与普通类两形。
+/// [class.mem]/6 的 complete-class context 不含静态数据成员初值, 初值只看得见
+/// **声明在它之前**的嵌套类; 修前嵌套类排在第 3 遍, 第 1 遍折初值时操作数不完整,
+/// 折不出且 `missing_dep=false` ⇒ 使用点读一枚从未分配的栈槽 (每次运行不同的垃圾
+/// 值)。修法是第 0 遍按声明序把「更早的嵌套类 + 后续静态初值类型操作数」提前构建。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_sizeof_nested_static_const() {
+    let src = include_str!("../fixtures/cpp/cc1_sizeof_nested_static_const.cpp");
+    cpp_gcc_cross_check("cpp-cc1-sizeof-nested-static-const", src);
+}

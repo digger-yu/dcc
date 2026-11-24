@@ -28527,6 +28527,47 @@ impl Sema {
         }
     }
 
+    /// 常量初值里**类型操作数**上出现的类名。
+    ///
+    /// WHY (第 18 轮续 4): [class.mem]/6 的 complete-class context **不含**静态数据
+    /// 成员初值 —— 初值只看得见声明在它之前的成员。第 1 遍折
+    /// `static const int sz = (int) sizeof (e);` 时, 之前声明的嵌套类 `e` 仍排在第 3
+    /// 遍未构建, `fold_sizeof_type` 的 `require_complete_type` 只能失败; 它返回
+    /// `None` 且 `missing_dep=false`, 于是使用点退化成一枚没有链接名的 `Global`,
+    /// lower 期去读从未分配的栈槽 —— 每次运行打印不同的垃圾值。
+    ///
+    /// 收集面与 [`Self::expand_typedefs_in_const_expr`] 的**类型操作数**同一条
+    /// ([expr.sizeof] / [expr.alignof] / [expr.cast] / [expr.type.conv] /
+    /// [meta.unary.trait] / [expr.offsetof]): 只认这些语法上就是 type-id 的位置,
+    /// 不做「任意 Ident 都当类型」的猜测。
+    fn collect_init_type_operand_class_names(e: &CppExpr, out: &mut Vec<String>) {
+        // 借用 `sub_exprs_mut` 的唯一一份穷尽遍历: 克隆一次后按 `&mut` 递归,
+        // 不为只读遍历再抄一张变体表 (漏一格就是漏掉一次前置构建)。
+        let mut owned = e.clone();
+        Self::collect_init_type_operand_class_names_mut(&mut owned, out);
+    }
+
+    fn collect_init_type_operand_class_names_mut(e: &mut CppExpr, out: &mut Vec<String>) {
+        match e {
+            CppExpr::Cast(ty, _)
+            | CppExpr::StaticCast { ty, .. }
+            | CppExpr::ConstCast { ty, .. }
+            | CppExpr::ReinterpretCast { ty, .. }
+            | CppExpr::DynamicCast { ty, .. }
+            | CppExpr::ValueInit(ty)
+            | CppExpr::TypeTrait { ty, .. }
+            | CppExpr::Offsetof { ty, .. } => Self::collect_type_names_shallow_first(ty, out),
+            CppExpr::Sizeof(crate::cpp::parser::SizeofArg::Type(t))
+            | CppExpr::Alignof(crate::cpp::parser::SizeofArg::Type(t)) => {
+                Self::collect_type_names_shallow_first(t, out)
+            },
+            _ => {},
+        }
+        for child in e.sub_exprs_mut() {
+            Self::collect_init_type_operand_class_names_mut(child, out);
+        }
+    }
+
     /// 按 **complete-class context** 处理一个类体的全部成员。
     ///
     /// C++ 语义要求类体的所有成员对整个类体可见: [class.mem]/6 把成员函数体、
@@ -28599,6 +28640,42 @@ impl Sema {
         // 按值那一族的跟进用 `alias_byval` —— `using p = N*;` 的目标不在按值位置出现,
         // 因此不会把 `N` 拉进按值集合 (D20 那条 complete-class context 的顾虑不动)。
         Self::close_over_member_aliases(&alias_byval, &mut byval_refd);
+        // 0a. 第 18 轮续 4: **静态数据成员初值引用的、声明在它之前的嵌套类**。
+        //     [class.mem]/6 的 complete-class context 不含静态数据成员初值, 因此
+        //     `static const int sz = (int) sizeof (e);` 只看得见它**前面**的 `e`:
+        //     g++ 在 `e` 声明在后时拒绝 (操作数不完整), 这里也就只按成员**声明序**
+        //     收集「更早的嵌套类定义 → 后续静态初值的类型操作数」这一对。第 1 遍
+        //     折初值时若 `e` 还不完整, 折不出且 `missing_dep=false`, 使用点会退化成
+        //     读一枚没分配的槽 (静默错值), 所以必须在第 1 遍之前把它构建出来。
+        //     构建仍走第 0 遍的窗口 (`defer_pending_bodies=true`), 布局与声明在此完成、
+        //     成员体照旧延后 (见上面 D1186 那段), complete-class context 不受影响。
+        let mut static_operand_refd: Vec<usize> = Vec::new();
+        {
+            let mut earlier_classes: Vec<(usize, String)> = Vec::new();
+            for (idx, member) in members.iter().enumerate() {
+                match member {
+                    CppDecl::Class(inner) => earlier_classes.push((idx, inner.name.clone())),
+                    CppDecl::MemberVar {
+                        is_static: true,
+                        init: Some(init),
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        Self::collect_init_type_operand_class_names(init, &mut names);
+                        // 初值里的类型操作数也可能写成本类成员别名
+                        // (`typedef e alias; sizeof (alias)`), 与第 0/0b 遍同一条
+                        // 别名闭合规则。
+                        Self::close_over_member_aliases(&alias_any, &mut names);
+                        for (cidx, cname) in &earlier_classes {
+                            if names.iter().any(|n| n == cname) {
+                                static_operand_refd.push(*cidx);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
         // 0b. D31 + D608: **成员枚举的前置登记**。上面第 0 遍只为被按值直接
         //     引用的嵌套**类**开前置, 而 `CppDecl::Enum` 的 `register_enum` 原本排在
         //     第 3 遍 —— 于是类内 `enum ut {..}; ut m;` 在第 1 遍 convert_type 时
@@ -28639,7 +28716,9 @@ impl Sema {
         let hoist_result = (|| -> Result<(), String> {
             for (idx, member) in members.iter().enumerate() {
                 if let CppDecl::Class(inner) = member {
-                    if byval_refd.iter().any(|r| *r == inner.name) {
+                    if byval_refd.iter().any(|r| *r == inner.name)
+                        || static_operand_refd.contains(&idx)
+                    {
                         let acc = self.member_access_of(class_decl, member);
                         self.build_class_member(member, class_id, acc)?;
                         hoisted.push(idx);
