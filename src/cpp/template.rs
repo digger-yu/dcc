@@ -728,6 +728,13 @@ pub struct PlainClassInfo {
     /// 类体引入的**成员名** (typedef / 嵌套类 / enum 及其枚举量 / 变量 / 函数)。
     /// [temp.deduct]/8 的“依赖名是否存在”判据只看名字, 不需要代入后的类型。
     member_names: Vec<String>,
+    /// [class.conv.fct]/1: 类体声明的**用户定义转换函数**的转换目标类型
+    /// (`operator machine_mode () const` ⇒ `Class("machine_mode")`)。
+    ///
+    /// 唯一读者是 [`TemplateRegistry::params_accept_call_args`] 的可行性闸:
+    /// D279 的「类族名不同 ⇒ 不可行」判据只有在这一问**确实没有转换函数**时才成立
+    /// ([over.best.ics]/1 允许用户定义转换序列), 见 `class_arg_converts_to`。
+    conv_targets: Vec<MangleType>,
 }
 
 /// D480/D495: 一枚**具体**形参 (不含候选自身的模板形参) 接一枚实参所要走的路。
@@ -3202,11 +3209,50 @@ impl TemplateRegistry {
             // `typedef opt_mode<machine_mode> opt_machine_mode` 就是这一形)。
             let pty = self.fold_arg(&pty, 0);
             let aty = self.fold_arg(aty, 0);
-            if !call_arg_compatible(&pty, &aty) {
+            // [over.best.ics]/1: 用户定义转换序列同样是合法的隐式转换序列。D279 那条
+            // 「类族名不同 ⇒ 确定不可行」的判据只有在**确实没有转换函数**时才成立 ——
+            // `as_a<T>(machine_mode)` 收一枚 `scalar_mode` (带 `operator machine_mode ()`)
+            // 就是这一形: 两枚类族名不同, 但实参类声明了到形参类型的转换函数。
+            // 少了这一问, 显式实参表的全元数候选被误剪 ⇒ `all template candidates were
+            // excluded` (GCC `gcc/c/c-typeck.cc` 的 `FLOAT_MODE_FORMAT` 族)。
+            if !call_arg_compatible(&pty, &aty) && !self.class_arg_converts_to(&pty, &aty) {
                 return false;
             }
         }
         true
+    }
+
+    /// [class.conv.fct]/1 + [over.best.ics]/1: 实参是**类值**、且该类声明了到形参类型的
+    /// 用户定义转换函数时, 这一格**可行** (隐式转换序列里的用户定义转换)。
+    ///
+    /// 只放行「类值 ← 类值」这一形: 指针 / 引用 / 数组那几条轴由
+    /// [`call_arg_compatible`] 的确定性判据负责 (D279 的
+    /// `is_a <rtx_expr_list *> (rtx)` 正是靠它剪掉的, 那一形的实参是指针)。
+    /// 转换目标按 [`Self::fold_arg`] 折别名后逐字比 —— 与推导、可行性两侧共用同一份
+    /// 类型身份, 不另写第二套等价。
+    fn class_arg_converts_to(&self, param: &MangleType, arg: &MangleType) -> bool {
+        fn peel(t: &MangleType) -> &MangleType {
+            match t {
+                MangleType::Qualified { to, .. }
+                | MangleType::Reference { to, .. }
+                | MangleType::RvalueReference { to, .. } => peel(to),
+                other => other,
+            }
+        }
+        let MangleType::Class(raw) = peel(arg) else {
+            return false;
+        };
+        // 与 [`Self::class_identity`] 同一口径: 书写名可以带 elaborated tag, 表键是裸名。
+        let n = crate::cpp::sema::elaborated_tag_name(raw).unwrap_or(raw.as_str());
+        let Some(info) = self
+            .plain_classes
+            .get(n)
+            .or_else(|| self.plain_classes.get(short_name(n)))
+        else {
+            return false;
+        };
+        let p = self.fold_arg(peel(param), 0);
+        info.conv_targets.iter().any(|t| self.fold_arg(t, 0) == p)
     }
 
     /// D282 [temp.decls]/1.2 + [temp.inst]/1: 类模板实例的**成员模板**本身也是模板,
@@ -8165,6 +8211,21 @@ fn plain_class_info(c: &crate::cpp::parser::ClassDecl) -> PlainClassInfo {
     }
     collect_class_consts(&c.members, &mut info.consts);
     collect_member_names(&c.members, &mut info.member_names);
+    // [class.conv.fct]/1: 转换函数的转换目标就是 `CastTo` 携带的那枚类型 (parser 的
+    // `parse_operator_name` 已按转型的目标建好这一位); 只需零形参的那一形 ——
+    // `operator T (...)` 在 C++ 里不存在可调用的实参 (转换函数不接受形参)。
+    for m in &c.members {
+        if let CppDecl::OperatorFn {
+            op: crate::cpp::mangle::Operator::CastTo(target, _),
+            params,
+            ..
+        } = m
+        {
+            if params.is_empty() {
+                info.conv_targets.push(target.clone());
+            }
+        }
+    }
     info
 }
 
@@ -11116,6 +11177,7 @@ mod tests {
                 consts: vec![("CAP".to_string(), 8)],
                 bases: vec![],
                 member_names: vec![],
+                conv_targets: vec![],
             },
         );
         // `CAP` 不是类型键, 唯一命中常量 → 折成 NonType(8)。
@@ -11130,6 +11192,7 @@ mod tests {
                 consts: vec![("SPAN".to_string(), 3)],
                 bases: vec![],
                 member_names: vec![],
+                conv_targets: vec![],
             },
         );
         assert_eq!(
@@ -11148,6 +11211,7 @@ mod tests {
                 consts: vec![("SHARED".to_string(), 1)],
                 bases: vec![],
                 member_names: vec![],
+                conv_targets: vec![],
             },
         );
         reg.plain_classes.insert(
@@ -11156,6 +11220,7 @@ mod tests {
                 consts: vec![("SHARED".to_string(), 2)],
                 bases: vec![],
                 member_names: vec![],
+                conv_targets: vec![],
             },
         );
         assert_eq!(

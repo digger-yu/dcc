@@ -9350,7 +9350,25 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
                 let t = env.fold_typedef(&infer_expr_ty(x, env)?);
                 match peel_refs(t) {
                     MangleType::Pointer { to: inner, .. } => Some(*inner),
-                    _ => None,
+                    // [over.deref]/1: 类类型的 `*p` 是一次成员 `operator*` 调用, 结果类型
+                    // 是那枚运算符的返回类型。缺这一臂时 `*gsi_last_bb (bb)` (GCC
+                    // `gimple_stmt_iterator::operator*` 返回 `gimple *`) 推不出类型 ⇒
+                    // `safe_dyn_cast <gswitch *> (*gsi_last_bb (bb))` 的 U 无从推导 ⇒
+                    // 调用点不被单态化 ⇒ `all template candidates were excluded`
+                    // (gcc/c/gimple-parser.cc 的首错)。与下标那一臂同一条选路
+                    // ([`member_operator_ret`]), 不另写运算符查找。
+                    //
+                    // 算符码用 `Mul` 而不是 `Deref`: 声明侧 `operator *` 一律解析成
+                    // `Operator::Mul` (一元/二元只由 `is_unary` 与形参个数区分), 而
+                    // sema 的成员运算符调用 (*同一实体*) 也按 `Mul` 的编码取名 ——
+                    // 两侧必须用同一份口径, 否则 `class_ops` 里恒查不到这一枚。
+                    other => member_operator_ret(
+                        &other,
+                        crate::cpp::mangle::Operator::Mul.encode_name(),
+                        0,
+                        env,
+                        object_is_const(env, x),
+                    ),
                 }
             },
             _ => infer_expr_ty(x, env),

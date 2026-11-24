@@ -2221,3 +2221,69 @@ dcc 与 g++ 逐值一致。
 * 通用的「对象顶层 cv」表示仍未引入：非数组对象的顶层 cv 继续由符号
   `is_const` / `is_volatile` 两枚旗标承载（`CxxType` 只在指针/引用/数组三层
   上携带 cv）。
+
+### 第 18 轮（续 6）：显式模板实参 + 推导尾参的调用
+
+**症状**：两只 C 前端 TU 的首错同属一族 —— 带显式模板实参的函数模板调用被
+native 判成「候选全灭」：
+
+* `c/c-typeck.cc`：`no matching function for call to 'as_a(scalar_float_mode)'`。
+  真源是 `gcc/tree.h` 的 `SCALAR_FLOAT_TYPE_MODE` / `gcc/real.h` 的
+  `FLOAT_MODE_FORMAT`：`as_a <scalar_float_mode> (mode_to_inner (…))` 的实参类型
+  是 `scalar_mode`（`machine_mode` 的封装类，带 `operator machine_mode ()`），
+  而 `as_a<T>` 的形参是不含模板形参的 `machine_mode`。
+* `c/gimple-parser.cc`：`no matching function for call to 'safe_dyn_cast(p_gswitch)'`。
+  `safe_dyn_cast <gswitch *> (*gsi_last_bb (bb))` 的实参是类类型的 `operator*`
+  调用（`gimple_stmt_iterator::operator *` 返回 `gimple *`），被推导的 `U` 只能
+  从它的返回类型得到。
+
+**根因**（两条，都落在「显式模板实参」这条候选选择路上）：
+
+1. **可行性闸不认转换函数**。`params_accept_call_args` 的 `call_arg_compatible`
+   只按类族名比较，于是 `machine_mode ← scalar_mode` 被当成「两枚互不相干的类」
+   剪掉。按 [over.best.ics]/1，用户定义转换序列（[class.conv.fct]/1 的
+   `operator machine_mode ()`）是合法的隐式转换序列，这一格本可行。该候选的
+   模板形参已全部显式给出（无需推导），被剪后 `as_a` 的整个候选集落空。
+2. **被推导尾参的类型推断不认类类型的 `operator*`**。`infer_expr_ty` 的 Deref 臂
+   只处理 `Pointer`，类操作数一律交 `None` ⇒ `infer_call_arg_ty_deduce` 失败 ⇒
+   native 保守地不实例化 ⇒ 调用点名字不被改写 ⇒ 报候选全灭。按 [over.deref]/1，
+   `*p` 对类类型是一次成员 `operator*` 调用，结果类型是它的返回类型。
+
+**修法**：
+
+* `PlainClassInfo` 新增 `conv_targets`：`plain_class_info` 从类体成员的
+  `OperatorFn { op: Operator::CastTo(t, _) }`（零形参那一形）收集转换目标。
+  可行性闸新增 `class_arg_converts_to`：实参剥引用/顶层 cv 后取裸类名，查它的
+  转换目标（按 `fold_arg` 折别名后与形参类型逐字比）—— 与推导/可行性两侧共用
+  同一份类型身份。`call_arg_compatible` 否决但这一问为真时放行。指针 / 数组 /
+  模板实参那几条轴仍走原判据：D279 的 `is_a <rtx_expr_list *> (rtx)`（实参是
+  指针）与 D374 的 `dyn_cast <T> (opt_mode<…>)`（实参是模板特化，且 `opt_mode`
+  没有转换函数）两格的正确剪除都不受影响。
+* `infer_expr_ty` 的 Deref 臂在操作数不是指针时改走 `member_operator_ret`
+  （`operator*`，arity 0），与下标那一臂同一份运算符查找，不新建表。算符码用
+  `Operator::Mul` 而非 `Deref`：声明侧 `operator *` 一律解析成 `Mul`（一元/二元
+  只由 `is_unary` 与形参个数区分），sema 的成员运算符调用（同一实体）也按 `Mul`
+  的编码取名 —— 两侧必须同口径，否则 `class_ops` 里恒查不到这一枚。
+
+**验证**：新夹具 `cc1_explicit_tpl_arg_call` 走 `cpp_gcc_cross_check`，覆盖三形：
+`as_a <scalar_float_mode> (scalar_mode)` 的转换函数绑定、
+`as_a <scalar_float_mode> (opt_mode<machine_mode>)` 的第二枚候选对照列（`U`
+被推导，防退回错误候选）、`safe_dyn_cast <gswitch *> (*iterator)`。两编译器输出
+逐字一致（`5 5` / `9` / `1`）。两只 TU 均越过本族首错，推进到各自的下一处
+独立错误（如实转报，未修）：
+
+* `c/c-typeck.cc`：rc=1（481 秒），
+  `'eq_p_large' not found in qualified name (完整路径 wi::, 限定符解析为类别名 '<not a class>') (使用点: __dcc_tplfn_wi_eq_p_176_t_generic_wide_int_t_wide_int_ref_storage_n0_n1_int)`
+  —— wide-int 的 `wi::eq_p` 实例体，与本族无关。
+* `c/gimple-parser.cc`：rc=1（591 秒），
+  `unsupported statement kind: OpaqueStmt(" ((((IS_ADHOC_LOC …` ——
+  `gimple-parser.cc` 自身的 location 宏表达式，与本族无关。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1768 passed**
+（6 ignored，0 failed）/ fixtures 全绿（scanned=151、fixtures=1259）；新增夹具
+一枚。`c/c-lang.cc`、`c/c-convert.cc` 等既有绿未重测。
+
+**残留（边界）**：`conv_targets` 只收类体**直接声明**的转换函数，不沿基类链
+继承（GCC 语料未用到该形）；反方向的「形参类有转换构造函数」这一轴仍不在
+可行性闸里（由 sema 的构造决议负责）；`operator*` 的推断只问成员运算符，未覆盖
+自由函数 `operator*` 与非类类型的 `operator->` 链。
