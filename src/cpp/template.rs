@@ -1089,7 +1089,18 @@ pub fn type_key(ty: &MangleType) -> String {
         MangleType::RvalueReference { to_cv, to: t } => {
             format!("rr_{}{}", to_cv.key_tag(), type_key(t))
         },
-        MangleType::Class(n) => n.replace("::", "_"),
+        // [dcl.type.elab] + [temp.type]/1: elaborated-type-specifier 的 tag 关键字
+        // (`struct S` / `union U` / `enum E` / `class C`) 只是语法修饰, 不进类型身份 ——
+        // `array_slice<const struct S *const>` 与 `array_slice<const S *const>` 是同一枚
+        // 实例。不剥时实例名带空格 (`…_q_c_p_c_struct S`), 与登记端 (`fold_arg` 已剥
+        // tag) 算出两个名字: 字段类型停在 sema 前向登记的那一枚, 它的构造候选集为空
+        // ⇒ `no matching function for call to '__dcc_template_array_slice_…'(…)`
+        // (GCC `langhooks.h:552` 的 `array_slice<const struct scoped_attribute_specs
+        // *const>` 正是这一形, c-lang.cc 的 dynamic initialization 首错)。
+        MangleType::Class(n) => {
+            let bare = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+            bare.replace("::", "_")
+        },
         MangleType::Template { name, args } => {
             let flat_name = name.replace("::", "_");
             let mut s = format!("t_{}", flat_name);

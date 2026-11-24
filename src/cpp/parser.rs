@@ -1361,6 +1361,24 @@ impl InitDeclarator {
                 params: params.clone(),
             };
         }
+        // [dcl.array]/1: 数组类型自身没有顶层 cv —— 声明符末尾留在 `top_cv` 的那一位
+        // 属于**元素类型** (`int *const a[3]` 的元素是 `int *const`); 没有任何 `*`/`&`
+        // 层时 decl-specifier 的 cv 也是元素的 (`const int a[3]` 的元素是 `const int`,
+        // 有指针层时它已作为所指 cv 被 `full_ty` 上面那圈取走, 不能再并一次)。
+        // 非数组对象保持既有承载 (对象 cv 是 `InitDeclarator::top_cv` 旗标, 不进类型
+        // 身份) —— 但数组必须落进类型: 否则模板实参推导与类型身份看到的是去 cv 的
+        // 元素, GCC `vec.h` 的 `array_slice<const T *const>` 用 `T (&)[N]` 从
+        // `const T *const [4]` 构造时推成 `T = const T *`, 引用绑不上 (实测
+        // `binding reference of type 'int *[1] &' to 'const int *[1]'`)。
+        if !self.array_dims.is_empty() {
+            let mut elem_cv = self.top_cv;
+            if self.layers.is_empty() {
+                elem_cv = elem_cv.union_with(spec_cv);
+            }
+            if !elem_cv.is_none() {
+                ty = MangleType::qualified(elem_cv, Box::new(ty));
+            }
+        }
         for n in self.array_dims.iter().rev() {
             ty = match n {
                 ArrayDim::Const(k) => MangleType::Array(Box::new(ty), *k),
@@ -2774,6 +2792,14 @@ impl<'a> CppParser<'a> {
     /// 比较会拿着 255 答否 (静默错值)。编码与元素不符、或元素不是字符类型时
     /// **折不出来** (调用点如实报错), 不猜内容。
     fn const_init_elems(&self, elem_ty: &MangleType, init: &CppExpr) -> Option<Vec<i128>> {
+        // [dcl.array]/1: `constexpr char msg[] = "hi"` 的**元素类型**是 `const char`
+        // —— cv 不改变码元宽度/符号性, 判据只看被限定的那一枚叶子 (D320 的
+        // `msg[1]` 折叠因此照旧成立; 不剥时 `static_assert` 变成「不可求值」的警告,
+        // 断言静默不检查)。
+        let elem_ty = match elem_ty {
+            MangleType::Qualified { to, .. } => to.as_ref(),
+            other => other,
+        };
         let raw: Vec<i128> = match init {
             // D65/D66: 字面量的**码元序列**就是数组的元素序列 ([dcl.init.string]/1)。
             // 编码与元素类型不符时折不出来 (调用点如实报错) —— 按 `char` 猜内容会把
@@ -11344,6 +11370,18 @@ impl<'a> CppParser<'a> {
                         return Ok(vec![self.parse_member_fn_inline()?]);
                     }
                     return self.parse_member_var();
+                },
+                Some(CppTok::Kw(CppKw::Const | CppKw::Volatile, _)) => {
+                    // `T const x;` / `T const f();` —— cv 限定的是刚写下的**具名类型**,
+                    // 不是下一条成员的开头。旧分发把所有「第二 token 是关键字」的形态
+                    // 一律判成 `Unsupported("class member")`, 整条成员降级 Opaque,
+                    // sema 随即硬错 (GCC `c-family/c-common.h:396` 的
+                    // `ENUM_BITFIELD(rid) const rid : 16;` 展开成
+                    // `enum rid const rid : 16;` 就是这一形)。类型解析器本来就认
+                    // 后置 cv ([`Self::finish_type_layers`]), 缺的只是分发口:
+                    // 交 M52 那条「先按 parse_mangle_type 吞类型、再据后续 token
+                    // 判 函数/函数指针/变量」的唯一入口, 不在这里另写第三份判据。
+                    return self.parse_member_decl_qualified();
                 },
                 Some(CppTok::Kw(_, _)) => {
                     // 第二 token 是关键字: 可能是 `class operator+` (operator fn)
@@ -31129,8 +31167,16 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // [dcl.array]/1: `static const char rc[4][16]` 的元素类型是 `const char`
+        // (cv 属于最内层元素), 外层两维按源顺序套上。
         let rc_ty = MangleType::Array(
-            Box::new(MangleType::Array(Box::new(MangleType::Char), 16)),
+            Box::new(MangleType::Array(
+                Box::new(MangleType::qualified(
+                    crate::cpp::mangle::CvBits::CONST,
+                    Box::new(MangleType::Char),
+                )),
+                16,
+            )),
             4,
         );
         assert_eq!(
