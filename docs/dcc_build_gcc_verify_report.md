@@ -1758,3 +1758,39 @@ never requests the class instance; sema registers only a forward shell and
 ledger. `c-common.cc` (rc 1, 2538 s) still reports its poly_int instance
 error. Gates: lib 3908 passed / 2 ignored, integration 1777 passed /
 6 ignored, fixtures green (`scanned=151`, `fixtures=1268`).
+
+Follow-up 14 (2026-11-25): `c-family/c-pch.cc` is now green (rc 0, 489 s,
+81 600 B object) and `c-family/c-lex.cc` advances past its first error. Both had
+stopped at `invalid use of incomplete type
+'__dcc_template_hash_map_p_c_tree_node_int___dcc_template_simple_hashmap_traits___dcc_template_default_hash_traits_p_c_tree_node_int'`.
+`CppExpr::New` carries its type operand as a plain `String`, and the reference
+collector's arm was `New (_, args)` — it walked only the argument list and threw
+the spelling away, so `new <alias>` never requested a class instance.
+`gcc/debug.h:264` typedefs `decl_to_instance_map_t` and uses it by value only
+through `:268`/`:274`'s `new decl_to_instance_map_t (count)`; sema therefore
+registered a forward shell and [expr.new]/4's completeness requirement rejected
+it. The arm now folds the spelling through `mangle_type_from_text` (the same
+encoder `rewrite_new_ty_spelling` and sema's `type_name_to_cxx_type` use) and
+walks the result with `Need::Complete`, so the existing alias pass-through in
+`collect_template_refs_from_type`'s `Class` arm requests the *target*
+specialization — aliases and alias chains resolve there, direct template-id
+spellings become `Template { … }` with the declaration-side encoding (D170), and
+no `hash_map`/`child_map_t` special case exists. The seven-line reproducer from
+the ledger now compiles (g++ and dcc both rc 0; `DCC_TPL_DEBUG` shows
+`refs item#src template map_t` and the emitted instance class). A new
+cross-checked fixture `cc1_new_alias_instance` covers a namespace-scope alias, an
+alias chain and a directly written template-id through
+`sizeof (new T (…))` (unevaluated, so no `operator new` is required by the
+host-gcc link, while [expr.new]/4 still demands completeness); both compilers
+print `8 8 8`, and the pre-fix binary reports
+`invalid use of incomplete type '__dcc_template_pair_box_p_c_void_int'`. A
+member-alias probe (`new child_map_t (…)` with a by-value nested-class array)
+also fails before and passes after. `c-lex.cc` (rc 1, 396 s) now stops at
+`invalid conversion from 'overflow_type *' to 'overflow_type *' in call argument
+(使用点: __dcc_tplfn_wi_mul_219_t_generic_wide_int_t_widest_int_storage_n131072_t_generic_wide_int_t_widest_int_storage_n131072)`
+— identical source and target spellings, an identity/cv issue unrelated to
+`new`. Gates: lib 3908 passed / 2 ignored, integration 1778 passed / 6 ignored,
+fixtures green (`scanned=151`, `fixtures=1269`). Residuals: `NewArr`'s type
+spelling is still dropped (same [expr.new]/4 rule, left for the next round), and
+`sizeof (new <member alias> (…))` still reports `unknown type name` from sema's
+`type_name_to_cxx_type` on that operand path.

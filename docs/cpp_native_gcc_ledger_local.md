@@ -3098,6 +3098,7 @@ struct target { array_slice<const struct scoped_attribute_specs *const> attribut
   ([expr.new]/4) 便硬拒。修法方向：`New` 的类型拼写先经注册表的别名表折成
   `MangleType`，再按 `Need::Complete` 走 `collect_template_refs_from_type`
   （`PlacementNew` 已有同形一臂）。本轮按「只修首错」未动。
+  （已修，见「第 18 轮（续 14）」）
 * `c-family/c-common.cc`（rc 1，2538 秒）**仍停在**同一句
   `invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`（`DCC_INCOMPLETE_DEBUG`
   的现场不变：`global :: fn(__dcc_tplfn_maybe_ne_344_n1_ulong_ulong) :: block() …`）。
@@ -3108,3 +3109,80 @@ struct target { array_slice<const struct scoped_attribute_specs *const> attribut
   两枚实例位置，再决定是「类实例复用/登记」还是「defer 链上的第二处落位」。
 * 1b 的布局闭包只覆盖「按值」那条轴；`AnonAggr` 已下钻，但成员类型写成
   `T::type` 这类依赖别名时叫不出实例名，按闭包会漏边（语料里未见）。
+
+### 第 18 轮（续 14）：new 表达式的类型拼写与实例请求
+
+**症状**（续 13 登记的残留首错，两只 TU 同一句）：
+
+```
+c-family/c-lex.cc: invalid use of incomplete type
+  '__dcc_template_hash_map_p_c_tree_node_int___dcc_template_simple_hashmap_traits___dcc_template_default_hash_traits_p_c_tree_node_int'
+c-family/c-pch.cc: 同一句
+```
+
+**最小复现**（g++ rc=0；dcc 修前报 `invalid use of incomplete type
+'__dcc_template_map_t_p_c_void_int'`）：
+
+```cpp
+template <typename K, typename V> struct map_t { explicit map_t (int n = 0) {} };
+typedef map_t<const void *, int> m_t;
+extern m_t *g_map;
+inline m_t *make (int c = 13) { if (!g_map) g_map = new m_t (c); return g_map; }
+```
+
+**根因**：`CppExpr::New(ty, args)` 的**类型拼写只是一枚 `String`**，而引用收集器
+（`collect_template_refs_from_expr`）那一臂写成 `New(_, args)` —— 只下钻实参，
+把类型操作数整枚丢掉。于是 `new <别名>` 从不发出实例化请求：
+`gcc/debug.h:264` 的 `typedef hash_map<const_tree, int> decl_to_instance_map_t;`
+在本 TU 里只以 `:268`/`:274` 的 `new decl_to_instance_map_t (count)` 按值使用，
+`[INST]` 里没有 `hash_map<…>` 这枚类实例，sema 按 D195 只登记一枚前向壳，
+使用点按 [expr.new]/4（`new` 要求类型完整）硬拒。
+
+对照：同一节点的 `PlacementNew { ty, args }` 臂早已把类型写成
+`collect_template_refs_from_type(&MangleType::Class(ty), …, Need::Complete)`；
+普通 `New` 缺的正是同一问。
+
+**修法**：`New` 臂先用 [`mangle_type_from_text`]（`new` 拼写 → 结构化
+`MangleType` 的唯一编码器，`rewrite_new_ty_spelling` 与 sema 的
+`type_name_to_cxx_type` 共用它）把类型拼写折成类型树，再按 `Need::Complete`
+走 `collect_template_refs_from_type`：
+
+* 别名（裸名 / 别名链）由 `MangleType::Class` 臂既有的两张别名表穿透到目标，
+  请求落在 `pair_box<const void *, int>` 这样的**目标特化**上，别名本身不产生实体；
+* 书写形态就是 template-id 时直接得到 `Template{…}`，与声明位同形（D170）；
+* `*` / cv / 内建词都由同一座编码器处理，收集器里不另写第二份名字解析；
+* `[INST]` 与落位依赖边因此自动存在（`push_ref` 一处产出），不再需要特判
+  `hash_map` / `child_map_t`。
+
+**验证**：
+
+* 7 行复现：g++ rc=0；dcc 修后 rc=0，`DCC_TPL_DEBUG` 出现
+  `[tpl] refs item#src template map_t n=0` 与
+  `emit#0 … kind=class __dcc_template_map_t_p_c_void_int`。
+* 新夹具 `cc1_new_alias_instance`（`sizeof (new <别名>)` 三形：命名空间级别名、
+  别名链、类型操作数直接写 template-id；两个编译器都打印 `8 8 8`）。
+  夹具用 `sizeof` 是因为 `new` 表达式不评值（不产生 `operator new` 调用，
+  `cpp_gcc_cross_check` 用主机 gcc 链接），而 [expr.new]/4 的完整性要求照样成立
+  —— 正是本轮的判定点。修前二进制上报
+  `invalid use of incomplete type '__dcc_template_pair_box_p_c_void_int'`。
+* 小探针（成员别名 `new child_map_t (…)` + 按值嵌套类数组）：修前
+  `invalid use of incomplete type 'timevar_def' (字段 'm_defs' of timer …)`,
+  修后 rc=0 —— 别名表本来就收类内 typedef（D(opts-diagnostic)），本臂补上后
+  成员别名同样穿透。
+* `c-family/c-pch.cc` **转绿**（rc 0，489 秒，81 600 B 目标文件）。
+* `c-family/c-lex.cc` rc 1（396 秒），越过本轮首错，停在新的独立错误：
+  `invalid conversion from 'overflow_type *' to 'overflow_type *' in call argument
+  (使用点: __dcc_tplfn_wi_mul_219_t_generic_wide_int_t_widest_int_storage_n131072_t_generic_wide_int_t_widest_int_storage_n131072)`。
+  源与目标类型名逐字相同 ⇒ 是别名/cv 身份换算问题，与 `new` 这一族无关。
+
+**门禁**：lib 3908 passed（2 ignored，0 failed）/ integration 1778 passed
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1269`）；
+新增夹具一枚。
+
+**残留**：
+
+* `CppExpr::NewArr { ty, count, .. }` 同样只有一枚 `String` 类型拼写、同样只下钻
+  `count`；`new T[n]` 也要求 `T` 完整（[expr.new]/4），本轮按「只修首错」未动。
+* `sizeof (new <类成员别名> (…))` 在 sema 侧仍报 `unknown type name: child_map_t`
+  （修前修后同句，`new` 本体在成员体里是好的）—— 是 `sizeof` 操作数走的
+  `type_name_to_cxx_type` 缺类作用域别名，另一族。
