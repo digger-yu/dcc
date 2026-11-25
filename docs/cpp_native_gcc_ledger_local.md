@@ -2940,3 +2940,171 @@ c-family/c-common.cc:   no matching function for call to
   往返校验，还原出的是成员模板的 template-id，与书写形 `Box<…>` 仍不匹配，
   行为与修前一致。
 
+
+### 第 18 轮（续 13）：嵌套类成员 typedef 与实例完整性
+
+**症状**：三只 TU 的首错，逐字如下 ——
+
+```
+c-family/c-lex.cc:    unknown class type: child_map_t (使用点: timevar_def)
+c-family/c-pch.cc:    unknown class type: scoped_attribute_specs
+                      (使用点: __dcc_template_array_slice_q_c_p_c_scoped_attribute_specs)
+c-family/c-common.cc: invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'
+```
+
+**族一：嵌套类字段引用的外围成员 typedef**（c-lex）
+
+真源 `gcc/timevar.h` 的 `class timer`：`:123` `struct timevar_def;`（类内前向声明）、
+`:132` `typedef hash_map<timevar_def *, timevar_time_def> child_map_t;`、`:135` 的
+`struct timevar_def` 有字段 `child_map_t *children;`、`:184`
+`timevar_def m_timevars[TIMEVAR_LAST];`（按值 ⇒ 第 0 遍必须先把它建成体）。
+
+最小复现（g++ rc=0）：
+
+```cpp
+template <typename K, typename V> struct hash_map { struct entry { K k; V v; }; int n; };
+class timer {
+ public:
+  class named_items;
+ private:
+  typedef hash_map<int, long> child_map_t;
+  struct timevar_def { int elapsed; child_map_t *children; };
+  timevar_def m_timevars[3];
+  named_items *p;
+};
+```
+
+修前 dcc 报 `unknown class type: child_map_t (使用点: timevar_def)`；把成员 typedef
+改成「被本类自己的字段引用」就绿，说明缺口只在**收集面**。
+
+**根因（两条，缺一不可）**：
+
+1. 第 0 遍为定布局先构建「被本类非静态数据成员按值引用」的嵌套类，而 D112 的成员
+   typedef 前置登记（0c）排在它**之后**，且候选集只看本类自己的非静态数据成员与
+   成员函数签名 —— 嵌套类字段里出现的别名谁都不抬。
+2. 类内前向声明 `struct Tag;` 经 `register_class` + `pop_scope` 登记，留下一枚带
+   `owner_symbol` 的类作用域；而 `find_forward_class_symbol` 把「已有类作用域」当成
+   「已经完整定义过」而拒绝复用 ⇒ 后面的真正定义 (`struct Tag { … };`) 登记成**第二
+   枚** ClassId，按值字段仍绑在只有符号、没有类体的那一枚上
+   （`invalid use of incomplete type 'inner'`）。真实 `timevar.h` 同时具备这两形。
+
+**修法**：
+
+* 把 D112 的实现抽成 `Sema::hoist_member_typedefs`（唯一一座），收集面加上「第 0 遍
+  要构建的那几枚嵌套类」的非静态数据成员与成员函数签名；在**第 0 遍之前**预跑一次、
+  0c 再跑一次。两轮共用 `hoisted_tds`，幂等；预跑漏掉的（别名目标 = 第 0 遍才登记的
+  嵌套类 / 嵌套枚举，如 `struct C { enum E { one = 1 }; typedef E t; t f; };`）由 0c
+  补上。计数判据改成「**真的**登记成 `TypeAlias`」（`Sema::member_alias_registered`）：
+  `build_class_member` 的 `Typedef` 臂目标解析失败时**仍返回 Ok**，只看返回值会把一次
+  没登记的尝试记成已登记。
+* 新增 `Sema::register_nested_forward_class`：类内前向声明只建 Class 符号 + pad
+  `class_infos`，**不建类作用域**（与 `register_forward_class` 同姿态，但登记在当前
+  类作用域）。`is_complete` 保持 false ⇒ 指针/引用/友元合法、按值使用仍要求完整；
+  真正的定义随后经 `register_class` 复用同一 ClassId。
+
+**族二：模板实参里的 elaborated tag**（c-pch）
+
+真源 `gcc/target.h:169` `array_slice<const struct scoped_attribute_specs *const>
+attribute_table;` —— `scoped_attribute_specs` 的定义在 `attribs.h`，而
+`c-family/c-pch.cc` 只经 `target.h` 用它的**指针**，本 TU 里从没声明过它。
+
+最小复现（g++ rc=0，`scoped_attribute_specs` 从不声明）：
+
+```cpp
+template <typename T> class array_slice { using iterator = T *; iterator m_base; unsigned m_size; };
+struct target { array_slice<const struct scoped_attribute_specs *const> attribute_table; };
+```
+
+修前逐字复现 c-pch 首错。**根因**：`fold_args` / `type_key` 为了类型身份把 `struct `
+前缀剥掉（两处一致，见 D(opts-diagnostic)），实例体里的成员类型只剩裸名
+`Class("scoped_attribute_specs")`；本 TU 从未声明过它，sema 构建实例体时只能报
+`unknown class type`。**修法**：`instantiate_class_ref` 把实例交给 sema 之前，用
+`redecorate_elaborated_args` 把**书写形态**里那层 tag 恢复到实例体的类型上
+（身份换算仍剥 tag，实例名/实体不变）。sema 的 `Class` 臂原本就有
+[dcl.type.elab]/2「首次引入 tag ⇒ 登记不完整类」那条路，认得的正是这个拼写；
+按值使用仍要求完整（[basic.types]）。
+
+**族三：函数实例定义被钳回使用点**（c-common）
+
+真源 `gcc/poly-int.h`：`struct poly_int` 定义在 `:377`，`maybe_ne<N, Ca, Cb>` 在
+`:1209`，体里读 `a.coeffs[…]`（要求实例完整）。
+
+现场（`DCC_DECL_ORDER` + `DCC_INCOMPLETE_DEBUG`）：
+
+```
+[INST]  Fn(__dcc_tplfn_maybe_ne_344_n1_ulong_ulong)  anchor=459
+        Class(__dcc_template_poly_int_n1_ulong)      anchor=514
+[ORDER] 522 Fn(...)  …  603 Class(...)
+[dcc-incomplete] '__dcc_template_poly_int_n1_ulong'
+        <- global :: fn(__dcc_tplfn_maybe_ne_344_n1_ulong_ulong) :: block() …
+```
+
+**根因**：`fn_inst_point` 的两条旧规则（都写在 D(anchor-cand) 的声明/定义拆分
+**之前**）：
+
+1. 旧 D(sp)：调用点落在某枚已产出实例里时把定义锚点钳回调用者那一格；
+2. 旧 D204：结算轮（成员体 drain）里新产出的函数实例整枚退回使用点。
+
+`poly_int` 的模板定义锚点（514）比使用点（459）更晚，被钳回/退回后函数体在 459
+构建，而类实例最早只能落在模板定义点 514 ⇒ 体内 `a.coeffs[…]` 报
+`invalid use of incomplete type`。同一族还有一处判据错位：`def_after_use` 把
+`(top, 体内下标)` 当元组比较，定义端更晚时 `fn_inst_point` 会清空命名空间链，
+`None < Some(k)` 于是把「更晚」判成 false。
+
+**修法（两条，门禁全绿，但 c-common 的首错仍在 —— 见「残留」）**：
+
+* 删掉这两条退回规则：使用点只需要**声明**（[dcl.fct]/6），由
+  `ensure_fn_instance` 的 `make_decl_only` 孪生体留在那里；定义按
+  `max(模板定义锚点, 使用点)` 落位（[temp.res]/1 + [temp.point]/1）。
+  `def_after_use` 改成先比顶层锚点、相等时才比体内下标。
+* 1b 让位判据收窄：**类实例**只用**布局闭包**（基类子句 + 按值非静态数据成员，
+  `class_layout_dep_names`），不再用传递实例化闭包 —— 后者把「成员函数签名 / 体内
+  调用」也当依赖，会把 `poly_int<1,ulong>` 这类只有签名依赖的实例整枚抬到末尾重开的
+  `namespace wi` 之后。实测 `raise-anchor` 从 17 条降到 9 条：
+  `poly_int<1,{long,ushort,ulong}>`、`poly_int<1,generic_wide_int<wide_int_ref_storage>>`、
+  `wi::int_traits<generic_wide_int<…>>` 不再让位；真正按值含 `extended_tree<N>` 的
+  `generic_wide_int<…>` / `poly_int<1,generic_wide_int<…>>` 仍照旧让位。
+
+**验证**：
+
+* 两枚夹具（`cc1_nested_typedef_in_nested_class`、`cc1_instance_completeness`）走
+  `cpp_gcc_cross_check`：前者两编译器都打印 `104 16 / 7 1 4`；后者三形（elaborated
+  实参的 `array_slice` 字段、具名对象 `box<struct never_defined>`、调用点在实例体里
+  而函数模板定义更晚）都打印 `24 0 1 / 16 0 1 / 5`。
+* 头前缀探针：`config.h`+`system.h`+`coretypes.h`+`timevar.h` 修前停在
+  `unknown class type: child_map_t`，修后 rc=0。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1777 passed**
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1268`）；新增夹具两枚。
+
+**残留**：
+
+* `c-family/c-lex.cc`（rc 1，836 秒）与 `c-family/c-pch.cc`（rc 1，725 秒）都越过各自
+  本轮首错，停在**同一句**新的独立错误：`invalid use of incomplete type
+  '__dcc_template_hash_map_p_c_tree_node_int___dcc_template_simple_hashmap_traits___dcc_template_default_hash_traits_p_c_tree_node_int'`。
+  最小复现（g++ rc=0，dcc 报同一句）：
+
+  ```cpp
+  template <typename K, typename V> struct map_t { explicit map_t (int n = 0) {} };
+  typedef map_t<const void *, int> m_t;
+  extern m_t *g_map;
+  inline m_t *make (int c = 13) { if (!g_map) g_map = new m_t (c); return g_map; }
+  ```
+
+  **根因**：`CppExpr::New(ty_str, args)` 的**类型拼写只是一个 `String`**，收集器那一臂
+  写的是 `New(_, args)`（只看实参），于是 `new <别名>` 从不请求实例；本 TU 里
+  `decl_to_instance_map_t` 又只在此处按值使用（`gcc/debug.h:268`/`:274`），
+  `[INST]` 里根本没有这枚类实例 ⇒ sema 只能按 D195 登记前向壳，`new` 要求完整
+  ([expr.new]/4) 便硬拒。修法方向：`New` 的类型拼写先经注册表的别名表折成
+  `MangleType`，再按 `Need::Complete` 走 `collect_template_refs_from_type`
+  （`PlacementNew` 已有同形一臂）。本轮按「只修首错」未动。
+* `c-family/c-common.cc`（rc 1，2538 秒）**仍停在**同一句
+  `invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`（`DCC_INCOMPLETE_DEBUG`
+  的现场不变：`global :: fn(__dcc_tplfn_maybe_ne_344_n1_ulong_ulong) :: block() …`）。
+  也就是说「函数实例定义落位」不是这枚错误的**唯一**来源：修前 `[INST]`/`[ORDER]`
+  的 459/522 对 514/603 只能证明它是一条必要条件；删掉两条退回规则后同一句仍在，
+  说明类实例 `poly_int<1,ulong>` 在 sema 里仍被解析成一枚不完整符号（或它落位仍在
+  函数体之后）。下一轮应先用 `DCC_DECL_ORDER` 的 `[INST]`/`[ORDER]` 对齐修后的
+  两枚实例位置，再决定是「类实例复用/登记」还是「defer 链上的第二处落位」。
+* 1b 的布局闭包只覆盖「按值」那条轴；`AnonAggr` 已下钻，但成员类型写成
+  `T::type` 这类依赖别名时叫不出实例名，按闭包会漏边（语料里未见）。

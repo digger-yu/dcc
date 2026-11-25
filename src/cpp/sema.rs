@@ -9520,6 +9520,57 @@ impl Sema {
         Ok(class_id)
     }
 
+    /// [dcl.type.elab]/1: **类体内** `struct Tag;` / `class Tag;` 的前向声明登记。
+    ///
+    /// 与 [`Self::register_forward_class`] 同一姿态 —— 只建 Class 符号 + pad
+    /// `class_infos`, `is_complete` 保持 false, **不建类作用域**; 区别只在登记位置:
+    /// 这里落在**当前**作用域 (类体所在的那个类作用域), 而不是最近的命名空间。
+    ///
+    /// 为什么不复用 `register_class` + `pop_scope` (顶层同名规则): 那条路会留下一枚
+    /// 带 `owner_symbol` 的类作用域, 而 [`Self::find_forward_class_symbol`] 把「已有类
+    /// 作用域」当成「已经完整定义过」而拒绝复用 ⇒ 后面的真正定义 (`struct Tag { … };`)
+    /// 被登记成**第二枚** ClassId, 而字段/形参类型仍绑在只有符号、没有类体的那一枚上,
+    /// 按值使用报 `invalid use of incomplete type 'Tag'` (实测 GCC `gcc/timevar.h:123`
+    /// 的 `struct timevar_def;` + `:135` 的定义 + `:184` 的
+    /// `timevar_def m_timevars[TIMEVAR_LAST];`)。
+    ///
+    /// 同作用域已有同名 Class 符号时直接复用: 冗余前向声明合法 ([dcl.type.elab]/1),
+    /// 重复符号会让非限定查找变歧义。同名的**非类**符号 (`typedef` / 字段) 存在时什么
+    /// 也不登记 —— 那种 elaborated 写法本身非法 ([dcl.type.elab]/2), 保持修前的静默
+    /// 跳过, 由后续按值使用处的既有诊断负责。
+    fn register_nested_forward_class(&mut self, name: &str, access: Access) -> Option<ClassId> {
+        if let Some(syms) = self
+            .scopes
+            .get(self.current_scope.0)
+            .and_then(|s| s.lookup_local(name))
+        {
+            return syms
+                .iter()
+                .copied()
+                .find(|id| {
+                    self.symbols
+                        .get(id.0)
+                        .is_some_and(|s| matches!(s.kind, CxxSymbolKind::Class))
+                })
+                .map(|sym| ClassId(sym.0));
+        }
+        let sym = self.add_symbol(
+            name.to_string(),
+            CxxSymbolKind::Class,
+            CxxType::Void,
+            access,
+        );
+        if let Some(s) = self.symbols.get_mut(sym.0) {
+            s.ty = CxxType::Class(ClassId(sym.0));
+        }
+        let class_id = ClassId(sym.0);
+        while self.class_infos.len() <= class_id.0 {
+            self.class_infos.push(ClassInfo::default());
+        }
+        // is_complete 保持 false (ClassInfo::default)。
+        Some(class_id)
+    }
+
     // --- HIR 构建 ---
 
     /// 获取构建好的 HIR
@@ -28727,6 +28778,111 @@ impl Sema {
         }
     }
 
+    /// `name` 在**当前（类）作用域**里是否已经是一枚 `TypeAlias` 符号。
+    ///
+    /// 成员 typedef 的前置登记要按「是否真的登记上了」记账 —— `build_class_member`
+    /// 的 `Typedef` 臂目标解析失败时仍返回 `Ok` (best-effort 跳过), 只看返回值会把
+    /// 一次**没登记**的尝试记成已登记 (见 [`Self::hoist_member_typedefs`])。
+    fn member_alias_registered(&self, name: &str) -> bool {
+        self.scopes
+            .get(self.current_scope.0)
+            .and_then(|s| s.lookup_local(name))
+            .is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    self.symbols
+                        .get(id.0)
+                        .is_some_and(|s| matches!(s.kind, CxxSymbolKind::TypeAlias))
+                })
+            })
+    }
+
+    /// D112: **成员 typedef 的引用前置登记**。第 1 遍用 `convert_type` 解析数据成员
+    /// 类型 (以及第 0 遍解析第 0 遍提前构建的嵌套类字段), 而成员 typedef
+    /// (`using iterator = T*;` / `using value_type = T;`) 原本要到第 3 遍才登记成
+    /// `TypeAlias` 符号 —— 于是 `iterator m_base;` 在第 1 遍查不到 `iterator`, 报
+    /// `unknown class type: iterator` (GCC `vec.h:2424` `array_slice<T>::iterator
+    /// m_base;`, 及一切「用本类成员别名声明非静态数据成员」形状)。
+    ///
+    /// 成员 typedef 没有函数体/初值, 提前登记不触碰 complete-class context, 因此沿用
+    /// 第 0/0b 遍的窄判据: 只要本类某个**会先被解析的**类型里以任意深度出现该别名名
+    /// 就登记。收集面 = 本类非静态数据成员 + 成员函数签名 (`extra_needed` 由调用方
+    /// 追加第 0 遍要构建的嵌套类成员)。别名链 (`using b = a; b m;`) 里被登记别名的
+    /// 目标又引用本类另一成员别名时, 按声明序迭代到不动点。登记为 best-effort
+    /// (`is_ok` 才收): 目标此刻解析不出 (如依赖第 3 遍才完整的嵌套类) 就跳过, 仍由
+    /// 第 3 遍原路登记, 与修改前行为一致 (`existing_type_alias_in_scope` 命中只更新、
+    /// 不重复 push)。`hoisted_tds` 跨多轮共用, 保证同一条别名只登记一次。
+    fn hoist_member_typedefs(
+        &mut self,
+        class_decl: &ClassDecl,
+        class_id: ClassId,
+        members: &[CppDecl],
+        extra_needed: &[String],
+        alias_any: &HashMap<String, Vec<String>>,
+        hoisted_tds: &mut Vec<String>,
+    ) {
+        let mut td_needed: Vec<String> = extra_needed.to_vec();
+        for member in members {
+            if let CppDecl::MemberVar { ty, is_static, .. } = member {
+                if *is_static {
+                    continue;
+                }
+                Self::collect_type_names_shallow_first(ty, &mut td_needed);
+            }
+            // D(opts-diagnostic): 成员函数的**返回/形参类型**里裸写的成员 typedef
+            // 也要抬起。否则 `canvas::get_size()` 的 `size_t get_size()` 在第 2/3 遍
+            // 解析返回类型时, 类内 `size_t` 还没登记, 落到内建 fallback
+            // (`unsigned long`), 与表达式的 `size<canvas>` 不符 ⇒
+            // `cannot convert 'size<canvas>' to 'unsigned long' in return`。
+            // 特别是 D613 补全把字段类型里的裸别名换成实例名后, 字段那条来源不再
+            // 提供这些名字, 更依赖这里。
+            if let CppDecl::MemberFn { ret, params, .. } = member {
+                Self::collect_type_names_shallow_first(ret, &mut td_needed);
+                for (_, pty) in params {
+                    Self::collect_type_names_shallow_first(pty, &mut td_needed);
+                }
+            }
+        }
+        // D600: 别名链的**上一环**也要进候选集 —— `typedef N t1; typedef t1 t2; t2 f;`
+        // 的字段类型只写出 `t2`, 于是 `t1` 从不被抬起, 折 `t2` 时查无 `t1` 而整条登记
+        // 被 `is_ok` 那道 best-effort 门丢掉 (RED 4: `unknown class type: t2`)。
+        // 下面那圈「按声明序迭代到不动点」因此改由候选集负责链, 不再依赖登记成功的顺序。
+        Self::close_over_member_aliases(alias_any, &mut td_needed);
+        loop {
+            let before = hoisted_tds.len();
+            for member in members {
+                let CppDecl::Typedef { target, name, .. } = member else {
+                    continue;
+                };
+                if hoisted_tds.contains(name) || !td_needed.contains(name) {
+                    continue;
+                }
+                // 前置声明占位 (`struct X;` 编码为 `Typedef{target:Class(X), name:X}`) 不是
+                // 别名: 它在第 0 遍已按**不完整嵌套类**登记 (见那里), 本遍不再按别名处理。
+                if let MangleType::Class(tn) = target {
+                    if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
+                        continue;
+                    }
+                }
+                let acc = self.member_access_of(class_decl, member);
+                let built = self.build_class_member(member, class_id, acc).is_ok();
+                // 计数必须按「**真的**登记成别名」: `CppDecl::Typedef` 那一臂是
+                // best-effort 的 —— 目标解析失败时它**照样返回 Ok** (整条静默跳过)。
+                // 只按 `is_ok` 记账会让预跑那一轮把 `t` 记进 `hoisted_tds`, 于是 0c
+                // 那一轮不再重试, 字段侧停在 `unknown class type: t`
+                // (实测 `struct C { enum E { one = 1 }; typedef E t; t f; };`:
+                // 预跑时枚举还没有符号, 它要到第 0 遍才登记)。
+                if built && self.member_alias_registered(name) {
+                    hoisted_tds.push(name.clone());
+                    // 目标里若又引用本类另一成员别名, 并入 needed 以覆盖别名链。
+                    Self::collect_type_names_shallow_first(target, &mut td_needed);
+                }
+            }
+            if hoisted_tds.len() == before {
+                break;
+            }
+        }
+    }
+
     /// 按 **complete-class context** 处理一个类体的全部成员。
     ///
     /// C++ 语义要求类体的所有成员对整个类体可见: [class.mem]/6 把成员函数体、
@@ -28856,6 +29012,48 @@ impl Sema {
         //     同一套按名去重, 一并改成按下标。
         let mut hoisted: Vec<usize> = Vec::new();
         let mut hoisted_enums: Vec<usize> = Vec::new();
+        // 第 18 轮（续 13）[class.mem]/1 + D112: **嵌套类字段引用的外围成员 typedef**。
+        // 第 0 遍会把「被本类按值引用」的嵌套类提前构建, 而它自己的字段类型
+        // (`child_map_t *children`) 在那时就要在第 1 遍 `convert_type` 里解析; 0c 的
+        // 成员 typedef 提前登记原本只看**本类自己的**数据成员与成员函数签名, 于是
+        // 嵌套类字段引用的别名还没进类作用域 ⇒ `unknown class type: child_map_t`
+        // (实测 GCC `gcc/timevar.h:132` 的 `typedef hash_map<timevar_def *, …>
+        // child_map_t;` 与 `:157` 的 `child_map_t *children;`, c-family/c-lex.cc 首错)。
+        // 收集面与 0c 同一份判据 (`collect_type_names_shallow_first` + 别名链闭合),
+        // 只把「第 0 遍真要构建的那几枚嵌套类」的成员也算进来; 登记必须早于第 0 遍。
+        let mut nested_alias_needed: Vec<String> = Vec::new();
+        for (idx, member) in members.iter().enumerate() {
+            let CppDecl::Class(inner) = member else {
+                continue;
+            };
+            if !(byval_refd.iter().any(|r| *r == inner.name) || static_operand_refd.contains(&idx))
+            {
+                continue;
+            }
+            for im in &inner.members {
+                match im {
+                    CppDecl::MemberVar {
+                        ty, is_static: false, ..
+                    } => Self::collect_type_names_shallow_first(ty, &mut nested_alias_needed),
+                    CppDecl::MemberFn { ret, params, .. } => {
+                        Self::collect_type_names_shallow_first(ret, &mut nested_alias_needed);
+                        for (_, pty) in params {
+                            Self::collect_type_names_shallow_first(pty, &mut nested_alias_needed);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        let mut hoisted_tds: Vec<String> = Vec::new();
+        self.hoist_member_typedefs(
+            class_decl,
+            class_id,
+            &members,
+            &nested_alias_needed,
+            &alias_any,
+            &mut hoisted_tds,
+        );
         // D1186 [class.member.lookup]/1: 第 0 遍提升的嵌套类只为**布局**服务
         // (外层按值字段要它完整)。但 `build_class_members` 会连同它的成员函数体
         // 一起构建, 而那一刻外层类**后声明**的成员还没登记 —— 嵌套类成员体里
@@ -28914,72 +29112,12 @@ impl Sema {
         })();
         self.defer_pending_bodies = prev_defer_hoist;
         hoist_result?;
-        // 0c. D112: **成员 typedef 的引用前置登记**。上面第 1 遍用 `convert_type` 解析
-        //     数据成员类型, 而成员 typedef (`using iterator = T*;` / `using value_type = T;`)
-        //     原本要到第 3 遍才登记成 `TypeAlias` 符号 —— 于是 `iterator m_base;` 在第 1 遍
-        //     查不到 `iterator`, 报 `unknown class type: iterator` (GCC `vec.h:2424`
-        //     `array_slice<T>::iterator m_base;`, 及一切「用本类成员别名声明非静态数据成员」
-        //     形状)。成员 typedef 没有函数体/初值, 提前登记不触碰 complete-class context,
-        //     因此沿用第 0/0b 遍的窄判据: 只要本类某个非静态数据成员的类型里以任意深度
-        //     出现该别名名就登记; 别名链 (`using b = a; b m;`) 里被登记别名的目标又引用
-        //     本类另一成员别名时, 按声明序迭代到不动点。登记为 best-effort (`is_ok` 才收):
-        //     目标此刻解析不出 (如依赖第 3 遍才完整的嵌套类) 就跳过, 仍由第 3 遍原路登记,
-        //     与修改前行为一致 (`existing_type_alias_in_scope` 命中只更新、不重复 push)。
-        let mut td_needed: Vec<String> = Vec::new();
-        for member in &members {
-            if let CppDecl::MemberVar { ty, is_static, .. } = member {
-                if *is_static {
-                    continue;
-                }
-                Self::collect_type_names_shallow_first(ty, &mut td_needed);
-            }
-            // D(opts-diagnostic): 成员函数的**返回/形参类型**里裸写的成员 typedef
-            // 也要抬起。否则 `canvas::get_size()` 的 `size_t get_size()` 在第 2/3 遍
-            // 解析返回类型时, 类内 `size_t` 还没登记, 落到内建 fallback
-            // (`unsigned long`), 与表达式的 `size<canvas>` 不符 ⇒
-            // `cannot convert 'size<canvas>' to 'unsigned long' in return`。
-            // 特别是 D613 补全把字段类型里的裸别名换成实例名后, 字段那条来源不再
-            // 提供这些名字, 更依赖这里。
-            if let CppDecl::MemberFn { ret, params, .. } = member {
-                Self::collect_type_names_shallow_first(ret, &mut td_needed);
-                for (_, pty) in params {
-                    Self::collect_type_names_shallow_first(pty, &mut td_needed);
-                }
-            }
-        }
-        // D600: 别名链的**上一环**也要进候选集 —— `typedef N t1; typedef t1 t2; t2 f;`
-        // 的字段类型只写出 `t2`, 于是 `t1` 从不被抬起, 折 `t2` 时查无 `t1` 而整条登记
-        // 被 `is_ok` 那道 best-effort 门丢掉 (RED 4: `unknown class type: t2`)。
-        // 下面那圈「按声明序迭代到不动点」因此改由候选集负责链, 不再依赖登记成功的顺序。
-        Self::close_over_member_aliases(&alias_any, &mut td_needed);
-        let mut hoisted_tds: Vec<String> = Vec::new();
-        loop {
-            let before = hoisted_tds.len();
-            for member in &members {
-                let CppDecl::Typedef { target, name, .. } = member else {
-                    continue;
-                };
-                if hoisted_tds.contains(name) || !td_needed.contains(name) {
-                    continue;
-                }
-                // 前置声明占位 (`struct X;` 编码为 `Typedef{target:Class(X), name:X}`) 不是
-                // 别名: 它在第 0 遍已按**不完整嵌套类**登记 (见那里), 本遍不再按别名处理。
-                if let MangleType::Class(tn) = target {
-                    if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
-                        continue;
-                    }
-                }
-                let acc = self.member_access_of(class_decl, member);
-                if self.build_class_member(member, class_id, acc).is_ok() {
-                    hoisted_tds.push(name.clone());
-                    // 目标里若又引用本类另一成员别名, 并入 needed 以覆盖别名链。
-                    Self::collect_type_names_shallow_first(target, &mut td_needed);
-                }
-            }
-            if hoisted_tds.len() == before {
-                break;
-            }
-        }
+        // 0c. D112: **成员 typedef 的引用前置登记** (判据与理由见
+        //     [`Self::hoist_member_typedefs`])。第 0 遍已用它预算过一次 (嵌套类字段),
+        //     这里再走一遍是为了兜住「别名目标本身要靠第 0 遍才登记」的那一半
+        //     (`typedef N t;` 的 `N` 是嵌套类 / 嵌套枚举): 两遍共用 `hoisted_tds`,
+        //     第二遍只补第一遍登记不成功的条目。
+        self.hoist_member_typedefs(class_decl, class_id, &members, &[], &alias_any, &mut hoisted_tds);
         // 1. 数据成员先全部登记 (仍按声明顺序 → 字段布局不变)。
         //    D20: 匿名聚合体成员 (`struct {..} out;`) 也归本遍——它本质就是一个
         //    数据成员, 按声明序登记才能保持 `out` 在其声明位置的字段布局。
@@ -30251,25 +30389,15 @@ impl Sema {
                 // 后面 `Tag *p;` / `friend class Tag;` 的裸名于是查不到
                 // (`unknown class type: Tag`, 实测 GCC `gcc/timevar.h:176`+`:199`:
                 // `class named_items;` 与 `named_items *m_jit_client_items;`)。
-                // 登记路径与本函数顶层同名规则同一条 ([`Self::register_class`] +
-                // `pop_scope`, 见上面 `CppDecl::Typedef` 的顶层臂): 前向声明只建符号
-                // 与类作用域, `ClassInfo::is_complete` 保持 false ⇒ 按值使用照旧报
+                // 登记路径见 [`Self::register_nested_forward_class`]: 只建符号、不建
+                // 类作用域 —— 留下类作用域会让 `find_forward_class_symbol` 把这条前向
+                // 声明误判成「已经完整定义过」, 后面的真正定义登记成第二枚 ClassId。
+                // `ClassInfo::is_complete` 保持 false ⇒ 按值使用照旧报
                 // `invalid use of incomplete type` (与 g++ 一致), 指针/引用/友元不需要。
-                // 同作用域已有同名符号时不再登记: 冗余声明合法 ([dcl.type.elab]/1),
-                // 重复符号会让 lookup 变歧义。`self_forward_decl` 是另一条规则
-                // (`typedef struct X X;` 指本类自己), 保持原样。
                 if !self_forward_decl {
                     if let MangleType::Class(t) = target {
-                        let redundant = self
-                            .scopes
-                            .get(self.current_scope.0)
-                            .and_then(|s| s.lookup_local(name))
-                            .is_some_and(|syms| !syms.is_empty());
-                        if t == name && !redundant {
-                            let (_class_id, _class_scope) =
-                                self.register_class(name.clone(), access, &[]);
-                            // register_class push 了 class scope, 前向声明无成员需 pop
-                            self.pop_scope();
+                        if t == name {
+                            self.register_nested_forward_class(name, access);
                             return Ok(());
                         }
                     }
@@ -36228,9 +36356,12 @@ struct W { int v; W() { v = 1; } };
                 "Self::close_over_member_aliases(&alias_byval, &mut byval_refd)",
                 "第 0 遍（按值嵌套类）",
             ),
+            // 第 18 轮（续 13）: 成员别名的候选集闭合搬进了
+            // [`Self::hoist_member_typedefs`]（第 0 遍预跑 + 0c 复审两处调用它，
+            // 闭合本身仍只写一次、幂等）—— 本件钉的仍是「只有一座」这件事。
             (
-                "Self::close_over_member_aliases(&alias_any, &mut td_needed)",
-                "第 0c 遍（成员别名）",
+                "Self::close_over_member_aliases(alias_any, &mut td_needed)",
+                "成员别名前置登记（预跑 + 0c 共用一座）",
             ),
         ] {
             assert_eq!(
