@@ -3277,3 +3277,100 @@ int f () { wi::overflow_type o; return wi::mul (1, 2, &o); }
 * 局部声明的限定符是**类作用域别名**（D1091 的 `canvas::size_t`）仍走原两格判据，
   α/β/γ 三处缺口与续 15 无关，维持原状。
 * `CppExpr::NewArr` 的类型拼写仍然丢失（续 14 残留，未动）。
+
+### 第 18 轮（续 16）：上下文关键字 final 与抽象函数指针形参
+
+**症状**（失败族 E，三只 TU、两种形状，都是同一条顶层容错降级）：
+
+```
+c-family/c-cppbuiltin.cc:       unsupported opaque declaration:  void final (rtx_insn *, FILE *, int);
+c-family/c-gimplify.cc:         unsupported opaque declaration:  tree get_continuation_for_phi (gphi *, ao_ref *, bool, …
+c-family/c-pretty-print.cc:     同一句
+```
+
+**最小复现**（两只都 g++ rc=0；dcc 修前 rc=1，报上面同句）：
+
+```cpp
+/* (1) 名字位的上下文关键字: 真源 gcc/output.h:70 */
+extern void final (int);
+struct S { void final (); };            /* 成员位同形 */
+void *final (int);                      /* 带一层 `*` 的同形 */
+
+/* (2) 函数指针形参 + 默认实参: 真源 gcc/tree-ssa-alias.h:157 */
+extern void f1 (int (*p)(int) = nullptr);
+struct S2 { void m (int (*p)(int) = nullptr); };
+```
+
+形状 2 的逐项二分（g++ 全收；dcc 修前只有最后一项失败）：
+
+| 形参拼写 | 修前 dcc |
+| --- | --- |
+| 匿名 `unsigned int &` | rc 0 |
+| 匿名函数指针 `void *(*)(ao_ref *, bool, void *, translate_flags *)` | rc 0 |
+| 枚举默认实参 `translate_flags = TR_VALUEIZE_AND_DISAMBIGUATE` | rc 0 |
+| **函数指针形参 + 默认实参** `int (*p)(int) = nullptr` | **rc 1** ⇒ Opaque |
+
+**根因**（两处，各对应一只夹具）：
+
+1. **D1193 —— 名字位只认 `TokKind::Ident`**。`final`/`override` 在词法器里是
+   `CppTok::Kw(CppKw::Final/Override)`；[lex.key]/1 把它们定为「有特别含义的
+   **标识符**」，[class.virtual]/2 只允许它们出现在 virt-specifier 位（成员函数
+   `params` 之后）。dcc 的 `at_name_ident`/`expect_ident` 早已按这个口径放行，
+   但四处**前瞻/分发**各自手抄了 `TokKind::Ident`：顶层「函数 vs 变量」前瞻、
+   类内类型关键字起手分支、`parse_member_decl_qualified`、类内 Ident 起手分支的
+   第二 token。`void final (int);` 因此被判成「既不像函数也不落变量」⇒ 顶层容错
+   降级 `CppDecl::Opaque` ⇒ sema 硬报 `unsupported opaque declaration`。
+2. **D1194 —— 默认实参只挂在普通声明符分支尾**。`parse_param_list` 有三条形参
+   声明符分支：普通（`int x`）、函数指针（`int (*p)(int)`）、括号声明符
+   （`int (&a)[N]`）。后两条 push 完形参就 `continue`，而 `= expr` 的消费点
+   （D111 安全叶子 / D387 完整表达式）只在第一条的尾部 —— `=` 留在流里，下一轮
+   循环把它当类型起手，`parse_mangle_type` 失败，整条声明降级 Opaque。
+
+**修法**：
+
+* `src/cpp/parser.rs`：把「名字位置」那张表收成**按 token** 的唯一真源
+  `tok_is_name_ident(Option<&CppTok>)`（`at_name_ident` 改为它的委托，
+  集合仍是 `Ident` + `module`/`import`/`export`/`final`/`override`），四处前瞻
+  /分发改读同一座；类内 Ident 起手分支补一条 `Kw(Final|Override)` 臂，交
+  `parse_member_decl_qualified`（先 `parse_mangle_type` 吞类型，再据后续 token
+  判形），不新增第二份判据。
+* 默认实参的整段消费逻辑抽成 `parse_param_default(&params)`（语义逐字不变：
+  D111 的叶子判定 + D387 的 `raw` + 解析失败时 depth-skip 回退），**三条**声明符
+  分支都在 push 后调用同一个入口。函数指针 / 括号分支因此第一次拥有默认实参。
+  `D665` 的形状件随之更新：那枚「解析失败就回滚」的探针臂缩进由 20 空格降到
+  16 空格（数量仍是 2，另一枚在模板形参默认值处）。
+
+**验证**：
+
+* 两只最小复现：g++ rc=0；dcc 修前 rc=1（上面两句），修后 rc=0。同族探针
+  `void final ();`（空形参表）、`extern void final (…);`、`void final (int x) {}`、
+  `struct S { void final (); }`、`int (*p)(int) = nullptr`（顶层/成员/具名/匿名）、
+  `void (*p)() = nullptr` 全部转 rc=0；virt-specifier 位 `void f () final` /
+  `void f () override` 修前修后同为 rc=0（关键字身份未变）。
+* 新夹具 `cc1_contextual_final`（自由函数 `final` 重载 + `void *final (int)` +
+  `int kind () final` 控制形）两编译器都打印 `42 7`。
+* 新夹具 `cc1_unnamed_fnptr_param`（真源声明 + 匿名/具名函数指针形参的
+  「声明 + 定义」+ 默认实参真的生效）两编译器都打印 `4 8 10`。
+* 三只 TU（全部越过失败族 E，停在各自新的独立错误）：
+  * `c-family/c-cppbuiltin.cc` rc 1（356 秒）→
+    `invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *' to
+    'machine_mode *' in call argument (使用点: c_cpp_builtins)`；
+  * `c-family/c-gimplify.cc` rc 1（282 秒）→
+    `invalid conversion from 'gimple *' to 'gimple *' in call argument
+    (使用点: gimple_assign_lhs)`；
+  * `c-family/c-pretty-print.cc` rc 1（265 秒）→ 与上一句**逐字相同**。
+
+**门禁**：lib 3908 passed（2 ignored，0 failed）/ integration 1781 passed
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1272`）；
+新增夹具两枚。
+
+**残留**：
+
+* 后两只 TU 的新首错是续 15 那一族的另一实例：源与目标逐字相同
+  （`gimple *` → `gimple *`）却判成不同实体 —— 与 `final` / 默认实参无关，
+  按「只修首错」未动。
+* `c-cppbuiltin.cc` 的新首错（`opt_mode<scalar_float_mode> *` →
+  `machine_mode *`）是模板实例签名与别名/枚举身份的另一族，同样未动。
+* 括号声明符分支的默认实参（`int (&a)[N] = …`）本轮只由同一入口顺带覆盖，
+  语料里未出现该形，因此没有独立夹具。
+
