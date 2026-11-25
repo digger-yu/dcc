@@ -5701,6 +5701,28 @@ impl Sema {
         )
     }
 
+    /// 第 18 轮（续 15）[basic.lookup.qual]/1: 限定符是**命名空间**、且该级作用域里
+    /// 确有这枚类型 (类 / 枚 / 别名) —— 局部声明属主还原的第三格判据。
+    ///
+    /// 与上面两格并列 (调用点 `||` 串联): parser 的末段口径 (D612) 让
+    /// `wi::overflow_type o;` 在 AST 里只剩 `Class("overflow_type")`, 属主只在
+    /// `qual_path`; 非限定查找于是先撞上**全局**同名枚 (`c-family/c-common.h` 的
+    /// `enum overflow_type`), 把局部变量定成另一枚枚举 —— `wi::mul` 实例的
+    /// `wi::overflow_type *` 形参处报「源与目标逐字相同的转换拒绝」
+    /// (`c-family/c-lex.cc` 首错)。判据只认**该命名空间确实声明了这枚类型**:
+    /// 查不到就维持既有非限定查找 (含唯一裸名回退), 不按末段名猜一层。
+    fn namespace_declares_type(&self, qual: &str, member: &str) -> bool {
+        let Some(ns) = self.find_namespace_scope(qual) else {
+            return false;
+        };
+        self.lookup_qualified(ns, member).into_iter().any(|s| {
+            matches!(
+                self.get_symbol(s).map(|x| x.kind),
+                Some(CxxSymbolKind::Class | CxxSymbolKind::Enum | CxxSymbolKind::TypeAlias)
+            )
+        })
+    }
+
     fn resolve_nested_type_name(&self, qual: &str, member: &str) -> Option<CxxType> {
         let tail = qual.rsplit("::").next().unwrap_or(qual);
         let mut candidates = vec![qual];
@@ -16920,6 +16942,9 @@ impl Sema {
                             // 规则 —— 裸末段在函数体作用域里无名, 属主只在 `qual_path`
                             // (`state::range r (start, end);`, `gcc/genrecog.cc:3732`)。
                             || self.nested_name_is_member_class(&q[..pos], &q[pos + 2..])
+                            // 第 18 轮（续 15）: 限定符是**命名空间**时同理 ——
+                            // `wi::overflow_type o;` 的裸末段会撞上全局同名枚。
+                            || self.namespace_declares_type(&q[..pos], &q[pos + 2..])
                         {
                             crate::cpp::mangle::qualify_base_class_name(ty, Some(q))
                         } else {

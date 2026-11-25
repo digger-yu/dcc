@@ -3186,3 +3186,94 @@ inline m_t *make (int c = 13) { if (!g_map) g_map = new m_t (c); return g_map; }
 * `sizeof (new <类成员别名> (…))` 在 sema 侧仍报 `unknown type name: child_map_t`
   （修前修后同句，`new` 本体在成员体里是好的）—— 是 `sizeof` 操作数走的
   `type_name_to_cxx_type` 缺类作用域别名，另一族。
+
+### 第 18 轮（续 15）：同一别名的两枚拼写被误判转换
+
+**症状**（续 14 登记的残留首错，`c-family/c-lex.cc`）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: invalid conversion
+from 'overflow_type *' to 'overflow_type *' in call argument
+(使用点: __dcc_tplfn_wi_mul_219_t_generic_wide_int_t_widest_int_storage_n131072_t_generic_wide_int_t_widest_int_storage_n131072)
+```
+
+源与目标逐字相同。`DCC_CONV_TRACE` 打出两枚 `CxxType` 的**内部身份**才看清：
+
+```
+src-ty=Pointer { to: Enum(ClassId(61)) }   scope=ScopeId(0)  name="overflow_type"  ← 全局
+dst-ty=Pointer { to: Enum(ClassId(43)) }   scope=ScopeId(5)  name="overflow_type"  ← namespace wi
+```
+
+不是别名拼写、也不是 cv 层：是**两枚真正不同的枚举实体**（`c-family/c-common.h:1485`
+的全局 `enum overflow_type` 与 `gcc/wide-int.h:377` 的 `wi::overflow_type`）被同一
+拼写在不同作用域里各解析中一枚。
+
+**最小复现**（g++ rc=0；dcc 修前报同一句；不需要 GCC 头）：
+
+```cpp
+enum overflow_type { OT_NONE };
+namespace wi {
+  enum overflow_type { OVF_NONE = 0 };
+  template <typename T1, typename T2> T1 mul (const T1 &, const T2 &, overflow_type *);
+  void take (overflow_type *);
+}
+/* 命名空间限定的类外定义：形参表的 overflow_type 按 wi 查（[basic.lookup.unqual]/8） */
+template <typename T1, typename T2>
+T1 wi::mul (const T1 &x, const T2 &y, overflow_type *overflow) { take (overflow); return x; }
+int f () { wi::overflow_type o; return wi::mul (1, 2, &o); }
+```
+
+**根因**（两处，缺一不可）：
+
+1. **实例签名按使用点解析**。`wi::mul` 的定义是**命名空间限定的类外定义**
+   （`wide-int.h:3069` 写作 `wi::mul (…)`，处在全局作用域），parser 把形参类型的
+   拼写记成裸名 `Class("overflow_type")`。`prefer-def` 选中这条有体定义后，
+   `rename_tpl_fn_inst` 把它改名成 `__dcc_tplfn_wi_mul_…` 并当成**顶层 FreeFn**
+   落位；sema 构符号时按**落位作用域**（全局）解析裸名 ⇒ 绑到 `::overflow_type`。
+   体内 `mul_internal (…, overflow)` 的形参在 `namespace wi` 的声明点解析
+   （`Enum(43)`）⇒ 两枚实体相遇，报「源与目标逐字相同」的转换拒绝。
+   `signop` 之所以没出问题：全局没有同名实体，既有「唯一裸名」回退碰巧答对。
+2. **局部声明的属主丢失**。`c-lex.cc:1014` 的 `wi::overflow_type wioverflow;`
+   在 AST 里同样只剩 `Class("overflow_type")`（D612 的末段口径），属主只在
+   `qual_path`；而 `LocalVar` 臂的属主还原只认**类作用域**（成员 typedef /
+   嵌套类），限定符是**命名空间**时不动 ⇒ 非限定查找先撞上全局同名枚。
+
+**修法**：
+
+* `src/cpp/native.rs`：函数模板实例在落位前对**签名**（返回类型 / 尾置返回 / 形参表）
+  做一次「按模板声明命名空间补全」——新增 `qualify_type_at_scope` /
+  `qualify_leaf_at_scope`，与 D616 给实例体折相对限定符同一坐标、同一份
+  `declared_scope_path`。判据只用注册表已有的两张账：`type_name_prefixes`
+  （命名空间作用域类/别名）与 `const_scope_prefixes`（枚名），**这一级精确命中**
+  才补成 `wi::overflow_type`；含限定符/模板实参/空格、或形参名（依赖名）一律原样，
+  拼不出也原样交回既有查找 —— 不按裸名猜一层。
+* `src/cpp/sema.rs`：`build_stmt` 的 `LocalVar` 臂属主还原加第三格判据
+  `namespace_declares_type`（`find_namespace_scope` + `lookup_qualified` 确有一枚
+  Class/Enum/TypeAlias 才放行），与既有「成员 typedef」「嵌套类」两格用 `||` 串联，
+  仍走 `qualify_base_class_name` 这条侧信道，**不改** `MangleType` 的拼写（D612
+  的形状件逐字通过）。
+
+**验证**：
+
+* 最小复现：g++ rc=0；dcc 修前 rc=1（上面那句），修后 rc=0。同名**类**那一半
+  （`wi::widget w; w.wi_w`）修前报 `member 'wi_w' not found`，修后 rc=0。
+* 用真实 `wide-int.h` 的探针（`#include "config.h"/"system.h"/"coretypes.h"/
+  "wide-int.h"` + 全局 `enum overflow_type` + `wi::umul (wval, ten, &wioverflow)`）
+  修前复现同一句，修后 rc=0。
+* 新夹具 `cc1_same_type_alias_arg`（同名枚 + 同名类 + 命名空间限定类外模板定义 +
+  限定局部声明），两个编译器都打印 `42 1 7 1000`。
+* `c-family/c-lex.cc` **转绿**：rc 0（605 秒，344 600 B 目标文件）—— 本站
+  C 前端第 18 个 TU。
+
+**门禁**：lib 3908 passed（2 ignored，0 failed）/ integration 1779 passed
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1270`）；
+新增夹具一枚。
+
+**残留**：
+
+* 同一条规则在**非模板**的命名空间限定定义上也成立（`void wi::f (overflow_type *);`
+  的符号类型仍按全局解析）—— 那枚符号只做声明用，本轮按「只修首错」未动；
+  实例体（`CppDecl::FreeFn` 那一格）之外的 `MemberFn` 符号同步补齐属另一族。
+* 局部声明的限定符是**类作用域别名**（D1091 的 `canvas::size_t`）仍走原两格判据，
+  α/β/γ 三处缺口与续 15 无关，维持原状。
+* `CppExpr::NewArr` 的类型拼写仍然丢失（续 14 残留，未动）。

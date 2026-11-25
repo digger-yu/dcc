@@ -1794,3 +1794,34 @@ fixtures green (`scanned=151`, `fixtures=1269`). Residuals: `NewArr`'s type
 spelling is still dropped (same [expr.new]/4 rule, left for the next round), and
 `sizeof (new <member alias> (…))` still reports `unknown type name` from sema's
 `type_name_to_cxx_type` on that operand path.
+
+Follow-up 15 (2026-11-25): `c-family/c-lex.cc` is now green (rc 0, 605 s,
+344 600 B object). It had stopped at `invalid conversion from 'overflow_type *'
+to 'overflow_type *' in call argument (使用点: __dcc_tplfn_wi_mul_219_…)` —
+identical source and target spellings. `DCC_CONV_TRACE` showed two genuinely
+different enumerations: `Enum(61)` in the global scope (`enum overflow_type`
+from `c-family/c-common.h:1485`) versus `Enum(43)` in `namespace wi`
+(`gcc/wide-int.h:377`). `wi::mul` is a namespace-qualified out-of-namespace
+definition (`wide-int.h:3069`), so its parameter list must be looked up in
+`wi` ([basic.lookup.unqual]/8), but the instantiated signature was resolved at
+the use point (global scope) and bound to the global enumerator, while the
+callee inside the body (`mul_internal`) had the `wi` one. A second occurrence
+was the local declaration `wi::overflow_type wioverflow;`: the parser keeps
+only the last segment (D612) and the owner side channel was applied only to
+class scopes. The fix qualifies bare names in a function-template instance's
+signature (return type, trailing return type, parameter list) at the template's
+declared namespace before placement, using only the registry's existing
+`type_name_prefixes` / `const_scope_prefixes` tables and rewriting solely on an
+exact scope hit; and the `LocalVar` owner restoration gains a namespace
+predicate (`find_namespace_scope` + `lookup_qualified` finding a
+class/enum/alias), chained with the existing member-typedef and nested-class
+predicates. A standalone reproducer (global and `wi` enumerations plus a
+qualified definition) fails before and compiles after, and the same-name class
+half (`wi::widget w; w.wi_w`) reports `member 'wi_w' not found` before the fix.
+New cross-checked fixture `cc1_same_type_alias_arg` prints `42 1 7 1000` on both
+compilers. Gates: lib 3908 passed / 2 ignored, integration 1779 passed /
+6 ignored, fixtures green (`scanned=151`, `fixtures=1270`). Residuals: the same
+lookup rule is still missing on non-template namespace-qualified definitions
+(`void wi::f (overflow_type *)` resolves its parameter globally, verified with a
+probe), class-scope alias owners (D1091 α/β/γ) are unchanged, and `NewArr`'s
+type spelling is still not collected.
