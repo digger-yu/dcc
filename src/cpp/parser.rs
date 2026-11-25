@@ -24811,42 +24811,50 @@ impl<'a> CppParser<'a> {
                         // 操作数的 token (`(x)` / `x` / 字面量 / 一元运算符 / `{...}` 等)。
                         // 故仅在「`)` 且其后 token 能起手表达式」时判为转换, 否则回退成
                         // 括号表达式 (整盘快照已就绪, 直接落到下面的 `*self = snap`)。
-                        let is_cast_rparen = matches!(
+                        let at_cast_rparen = matches!(
                             &self.peek,
                             Some(CppTok::C(Tok {
                                 kind: TokKind::RParen,
                                 ..
                             }))
-                        ) && self.peek_token_at(1).as_ref().map_or(false, |t| {
-                            !matches!(
-                                t,
-                                CppTok::C(Tok {
-                                    kind: TokKind::Semi
-                                        | TokKind::Comma
-                                        | TokKind::RParen
-                                        | TokKind::RBrace
-                                        | TokKind::Colon
-                                        | TokKind::RBracket,
-                                    ..
-                                })
-                            )
-                        });
-                        if is_cast_rparen {
-                            // 确认是 C 风格转换
+                        );
+                        if at_cast_rparen {
+                            // 判据: 「`)` 之后**能解析出一枚操作数**才是转换」——
+                            // 直接试解析 unary-expression, 失败就交给下面的
+                            // `*self = snap` 整盘回滚成括号表达式。旧写法把这句判据
+                            // 翻成一张**否定清单** (`;`/`,`/`)`/`}`/`:`/`]`), 于是
+                            // `->` / `.` / `?` / `=` 这些**只能跟在操作数后面**的
+                            // token 全部漏网: 实测 `function_arg_info (tree type,
+                            // bool named)` 的 mem-init
+                            // `mode (… : (type)->type_common.mode)`, 形参名 `type`
+                            // 与全局 typedef 同名 (mem-init 解析时形参还没进
+                            // `value_name_scopes`), `(type)` 被当成转换目标, 在 `->`
+                            // 处报 Unsupported("expression"), 整个 ctor 随之降级
+                            // Opaque。清单永远列不全 ([expr.cast] 只要求 `)` 后是
+                            // 一枚 cast-expression), 试解析与文法同形。
                             self.bump(); // 吞 `)`
-                            let e = self.parse_unary()?;
-                            // G12/D561-G: `...` 是 **cast-expression 整体**的后缀
-                            // ([expr.prim.pack.expand] 的 pattern 文法)。操作数若已经
-                            // 带着展开 (如 `(int)sizeof(x)...`, sizeof 的提前返回先
-                            // 收走了 `...`), 把整个转换提成展开模式 —— 与具名转换
-                            // (`static_cast` 走 `parse_postfix_tail`) 同形, 否则展开
-                            // 器只看到 `Cast(int, PackExpansion)` 而硬报语境不支持。
-                            return Ok(match e {
-                                CppExpr::PackExpansion(inner) => CppExpr::PackExpansion(
-                                    Box::new(CppExpr::Cast(ty, inner)),
-                                ),
-                                other => CppExpr::Cast(ty, Box::new(other)),
-                            });
+                            match self.parse_unary() {
+                                Ok(e) => {
+                                    // G12/D561-G: `...` 是 **cast-expression 整体**
+                                    // 的后缀 ([expr.prim.pack.expand] 的 pattern
+                                    // 文法)。操作数若已经带着展开 (如
+                                    // `(int)sizeof(x)...`, sizeof 的提前返回先收走
+                                    // 了 `...`), 把整个转换提成展开模式 —— 与具名
+                                    // 转换 (`static_cast` 走 `parse_postfix_tail`)
+                                    // 同形, 否则展开器只看到
+                                    // `Cast(int, PackExpansion)` 而硬报语境不支持。
+                                    return Ok(match e {
+                                        CppExpr::PackExpansion(inner) => CppExpr::PackExpansion(
+                                            Box::new(CppExpr::Cast(ty, inner)),
+                                        ),
+                                        other => CppExpr::Cast(ty, Box::new(other)),
+                                    });
+                                },
+                                Err(err) if err.is_fatal() => return Err(err),
+                                // 操作数起不来 ⇒ 这段 `(...)` 只能是括号表达式;
+                                // 落到函数末尾那条 `*self = snap` 整盘回滚。
+                                Err(_) => {},
+                            }
                         } else if matches!(
                             &self.peek,
                             Some(CppTok::C(Tok {

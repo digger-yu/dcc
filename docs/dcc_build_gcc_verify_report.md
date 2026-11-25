@@ -1538,3 +1538,32 @@ get_continuation_for_phi (gphi *, ao_ref *, bool, …`, and `c/c-typeck.cc`
 (rc 1, 488 s) at `unsupported statement kind: OpaqueStmt(" (tree t =
 builtin_typetail; …")`. Gates: lib 3908 passed / 2 ignored, integration 1770
 passed / 6 ignored, fixtures green (`scanned=151`, `fixtures=1261`).
+
+Follow-up 9 (2026-11-25): two TUs (`c-family/c-attribs.cc`,
+`c-family/c-warn.cc`) stopped at `unparsable class member declaration in class
+'function_arg_info'` on the fourth member of `gcc/calls.h` — the constructor
+`function_arg_info (tree type, bool named)`. Constructor detection was not the
+problem: the class-member dispatch takes `Ident` + `(` to `parse_ctor` without
+looking at the parameter list, and the first two constructors parsed fine. The
+failing step was the mem-initializer argument `(type)->type_common.mode`. The
+`(T)`-is-a-cast decision in `parse_primary` asks `is_known_type_name`, whose
+full-source scan collects every `typedef … NAME;`, including libstdc++'s
+`typedef T type;` — so the global name `type` is a "known type". Constructor
+parameters enter `value_name_scopes` only after the initializer list
+(`note_body_param_names` runs later), so the shadowing parameter could not
+rescue the parse, and the old negative list (`;` `,` `)` `}` `:` `]`) did not
+exclude `->`; the parser consumed `)` as if a cast and failed at `->` with
+`Unsupported("expression")`. Because the whole constructor then degraded to
+`Opaque`, sema emitted its hard D324 error. The decision is now the grammar
+itself: after `(type-id)` the parser tries one unary-expression, and a
+non-fatal failure falls back (through the existing full parser snapshot) to a
+parenthesized expression; tokens such as `->`, `.`, `?` and `=` can never start
+an operand, so they need no second table. A new cross-checked fixture
+(`cc1_ctor_param_typedef`) pins the four-constructor shape, the member-body
+`((type)->…)` form where a member hides the global typedef, `(v).m` / `(v)?:`,
+and the still-must-be-a-cast `(type) 3`. Both TUs advance: `c-attribs.cc`
+(rc 1, 370 s) to `member 'length' not found`, and `c-warn.cc` (rc 1, 324 s) to
+`cannot convert 'binary_op_rich_location *' to 'unsigned long' in call
+argument` at `warn_tautological_bitwise_comparison`. Gates: lib 3908 passed /
+2 ignored, integration 1771 passed / 6 ignored, fixtures green
+(`scanned=151`, `fixtures=1262`).
