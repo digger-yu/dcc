@@ -213,6 +213,18 @@ pub struct TemplateDecl {
     /// native 调用点会据此补齐缺省实参 (保证值正确而非静默错值); 无默认/默认不可
     /// 解析的少给实参仍维持拒绝 (与 g++ 一致)。来自 `TemplateArgs::fn_param_defaults`。
     pub fn_param_defaults: Vec<ParamDefault>,
+    /// D(anchor-cand) [temp.point]/1: **这一条候选**在顶层声明序列里的源码锚点
+    /// (`usize::MAX` = 未登记, 调用方回落到 [`TemplateRegistry::anchor_of`])。
+    ///
+    /// 与 `anchors` 那张「同名首次出现」的表分开: 同一个函数模板常有两行 AST ——
+    /// 命名空间内的**前置声明**与之后的**类外定义**, 两者锚点相距很远。实例体里
+    /// 的非依赖名按**定义点**查找 ([basic.lookup.unqual]: 模板定义处的作用域), 所以
+    /// 实例只能落在**选中那条候选**之后; 取首次出现 (声明) 的锚点会把实例排到
+    /// 定义点之前, 而定义之前、声明之后又可能新开命名空间块 —— 体内引用那些块里
+    /// 声明的名字 (如 `gcc/wide-int.h:2104` 的 `wi::eq_p_large`) 时 sema 单遍登记
+    /// 还没见到它们, 报
+    /// `'eq_p_large' not found in qualified name (完整路径 wi::, 限定符解析为类别名 '<not a class>')`。
+    pub anchor: usize,
 }
 
 impl TemplateDecl {
@@ -1554,6 +1566,7 @@ impl TemplateRegistry {
             is_variadic_param,
             template_params: targs.params.clone(),
             fn_param_defaults: targs.fn_param_defaults.clone(),
+            anchor: usize::MAX,
         })
     }
 
@@ -1745,7 +1758,15 @@ impl TemplateRegistry {
     /// M51: 只对"完全同一模板"去重 (名称 + 形参表 + requires + 函数签名),
     /// 同名但签名不同的**重载函数模板**必须共存, 否则隐式推导时只剩一个候选,
     /// 无法实现"替换失败的候选被静默剔除、其余候选仍可选中"的 SFINAE 语义.
-    pub fn register(&mut self, targs: &TemplateArgs, requires: &Option<String>, decl: &CppDecl) {
+    ///
+    /// 返回值 = 本次**真正入表**的那条候选下标 (未登记 / 不是可实例化模板时 `None`),
+    /// 供调用方登记候选级锚点 (见 [`TemplateDecl::anchor`])。
+    pub fn register(
+        &mut self,
+        targs: &TemplateArgs,
+        requires: &Option<String>,
+        decl: &CppDecl,
+    ) -> Option<usize> {
         // D204: 形参名是依赖名, 实参折叠不得把它归一成某个同名命名空间类型。
         self.note_formal_names(targs.params.iter().map(|p| p.name.clone()));
         if let Some(mut td) = Self::decl_from(targs, requires, decl.clone()) {
@@ -1755,7 +1776,9 @@ impl TemplateRegistry {
             let fp = td.fingerprint();
             self.templates.retain(|t| t.fingerprint() != fp);
             self.templates.push(td);
+            return Some(self.templates.len() - 1);
         }
+        None
     }
 
     /// D376 [temp.expl.spec]/1.2: 类外定义的**成员模板**
@@ -1812,10 +1835,9 @@ impl TemplateRegistry {
         targs: &TemplateArgs,
         requires: &Option<String>,
         decl: &CppDecl,
-    ) {
+    ) -> Option<usize> {
         if prefix.is_empty() {
-            self.register(targs, requires, decl);
-            return;
+            return self.register(targs, requires, decl);
         }
         // D204: 与 `register` 同一句 —— 这条臂不走 `register`, 形参名必须自己记下。
         self.note_formal_names(targs.params.iter().map(|p| p.name.clone()));
@@ -1829,7 +1851,9 @@ impl TemplateRegistry {
             let fp = td.fingerprint();
             self.templates.retain(|t| t.fingerprint() != fp);
             self.templates.push(td);
+            return Some(self.templates.len() - 1);
         }
+        None
     }
 
     /// 把**使用点写的名字**归一到注册表里的规范名。
@@ -2702,6 +2726,18 @@ impl TemplateRegistry {
             .copied()
             .or_else(|| self.anchors.get(&canon).copied())
             .unwrap_or(usize::MAX)
+    }
+
+    /// D(anchor-cand): **选中的那条候选**自己的锚点 (未登记时 `None`)。
+    ///
+    /// `anchor_of` 答的是「同名模板的首次出现」, 对「前有声明、后有定义」的函数模板
+    /// 那是**声明**的位置; 而实例体按定义点查找名字 ([basic.lookup.unqual]), 必须
+    /// 落在**定义**之后。见 [`TemplateDecl::anchor`]。
+    pub fn anchor_of_candidate(&self, idx: usize) -> Option<usize> {
+        self.templates
+            .get(idx)
+            .map(|t| t.anchor)
+            .filter(|a| *a != usize::MAX)
     }
 
     /// M51: 展开约束文本中的概念引用 `C<args...>` → `(概念体[形参:=实参])`.
@@ -4091,6 +4127,7 @@ impl TemplateRegistry {
             is_variadic_param: vec![false; n],
             template_params: Vec::new(),
             fn_param_defaults: Vec::new(),
+            anchor: usize::MAX,
         })
     }
 

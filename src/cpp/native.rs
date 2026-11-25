@@ -363,7 +363,14 @@ fn collect_templates_from_decl(
             // (`parser::parse_template_decl` 的既有口径), 而 `std::is_pointer<…>`
             // 这类使用点写的是限定名; 两个键指向同一条模板声明才不会出现
             // 「短名能实例化、限定名不能」的分裂。
-            reg.register_with_prefix(ns_prefix, params, requires, decl);
+            // D(anchor-cand): 锚点按**候选**登记 (与 `set_anchor` 的「同名首次
+            // 出现」并行)。同名模板常有两行 AST —— 命名空间内的前置声明 +
+            // 之后的类外定义 —— 只按首次出现 (声明) 落位会把实例体排到定义点
+            // 之前, 而声明与定义之间重开的命名空间块里的名字 (如
+            // `gcc/wide-int.h:2104` 的 `wi::eq_p_large`) 那时还没进 sema。
+            if let Some(i) = reg.register_with_prefix(ns_prefix, params, requires, decl) {
+                reg.templates[i].anchor = anchor;
+            }
             if let Some(n) = template_entity_name(decl) {
                 reg.set_anchor(&n, anchor);
                 if !ns_prefix.is_empty() {
@@ -495,6 +502,26 @@ fn collect_templates_from_decl(
             reg.index_type_alias(ns_prefix, name, target);
         },
         _ => {},
+    }
+}
+
+/// D(anchor-cand): 把一条函数声明改成**纯声明孪生体** (体清空, `is_decl = true`)。
+///
+/// 孪生体是「使用点只需要声明」([dcl.fct]/6) 的物化: 定义按模板**定义点**落位
+/// (见 [`TemplateDecl::anchor`]), 使用点更早时补这一枚前置声明。必须覆盖全部带体
+/// 的函数变体 —— 类外定义的函数模板在 AST 里是 `MemberFn`, 漏掉它孪生体会把**完整
+/// 的体**提前发出, 体内按定义点查找的限定名在 sema 单遍登记里又不可见了。
+fn make_decl_only(d: &mut CppDecl) {
+    if let CppDecl::FreeFn { body, .. }
+    | CppDecl::MemberFn { body, .. }
+    | CppDecl::Ctor { body, .. }
+    | CppDecl::Dtor { body, .. }
+    | CppDecl::OperatorFn { body, .. } = d
+    {
+        *body = CppBody {
+            stmts: Vec::new(),
+            is_decl: true,
+        };
     }
 }
 
@@ -3337,6 +3364,19 @@ impl<'a> TplResolver<'a> {
         idx
     }
 
+    /// D(anchor-cand): 收进一枚**与调用点无关**的实例声明 (函数模板实例的定义)。
+    ///
+    /// 定义不是谁的被调方: 不记「调用者依赖它」的边, 也不记落位上界 (`caps`)。
+    /// 若照 [`Self::push_out`] 记, 调用链上的上界会沿依赖边下传, 把定义连同体一起
+    /// 按回使用点 —— 体里按模板定义点查找的名字 (如 `wi::eq_p_large`) 在 sema 单遍
+    /// 登记里又不可见了。调用点要的只是声明, 那枚由 `push_out` 放在使用点。
+    fn push_out_detached(&mut self, point: InstPoint, decl: CppDecl) -> usize {
+        let idx = self.out.len();
+        self.out.push((point.top, point, decl));
+        self.deps.push(Vec::new());
+        idx
+    }
+
     /// D451: 实参表里点名了「另一枚实例的**嵌套类**」⇒ 那枚包围实例是本项的被依赖者,
     /// 把这条边补进 `deps` (被依赖者先发射, 且 D244 的落位上界沿边下传)。
     ///
@@ -4467,6 +4507,9 @@ impl<'a> TplResolver<'a> {
             if let Some(slot) = hit {
                 // D288: cap 必须与**定义的实际落位**同判据 —— 用未后移的 `point.top`
                 // 会把这枚实例重新按回包围类**之前**, 等于把本条修复撤销。
+                // D(anchor-cand): `fn_slot` 里那一枚是**纯声明** (见
+                // [`Self::ensure_fn_instance`]), 上界压它正合适: 调用点要的只是声明,
+                // 定义 (带体) 不参与调用链的上界下传。
                 self.caps.push((slot, self.eff_fn_top()));
                 if let Some(cur) = self.current_out {
                     if slot != cur && !self.pending.contains(&slot) {
@@ -4492,12 +4535,7 @@ impl<'a> TplResolver<'a> {
                 });
                 if def_ns.is_some() && req_ns != def_ns && !has_top_decl {
                     let mut fwd = self.out[slot].2.clone();
-                    if let CppDecl::FreeFn { body, .. } = &mut fwd {
-                        *body = CppBody {
-                            stmts: Vec::new(),
-                            is_decl: true,
-                        };
-                    }
+                    make_decl_only(&mut fwd);
                     let at = match self.current_out {
                         Some(cur) => self.out[cur].1.clone(),
                         None => self.point.clone(),
@@ -4524,7 +4562,19 @@ impl<'a> TplResolver<'a> {
             }
             return;
         }
-        let anchor = self.reg.anchor_of(name);
+        // D(anchor-cand) [basic.lookup.unqual] + [temp.point]/1: 实例体里的**非依赖名**
+        // 按模板**定义点**查找, 所以定义至少要落在定义点之后。`anchor_of` 答的是
+        // 「同名首次出现」—— 函数模板常先有命名空间内的声明 (`wi::eq_p` 在
+        // `wide-int.h:578`)、后有类外定义 (`:2246`), 取声明锚点会把实例体排到
+        // 定义点之前; 而这两点之间重开的命名空间块里声明的名字 (如 `:2104` 的
+        // `wi::eq_p_large`) 此刻还没进 sema, 体内那句 (已被改写成限定的)
+        // `wi::eq_p_large (…)` 就查不到 —— 同一条错误在 `c/c-typeck.cc` /
+        // `c-family/c-lex.cc` / `c-family/c-pretty-print.cc` 三只 TU 上逐字相同。
+        // 选中的候选 (`idx`) 才是产出这具实例体的那条, 用它自己的锚点。
+        let anchor = self
+            .reg
+            .anchor_of_candidate(idx)
+            .unwrap_or_else(|| self.reg.anchor_of(name));
         // #44: 选定候选的**来源**必须能看出来 —— 类内声明 (`is_decl`) 与类外定义是同一个
         // 模板实体的两行 AST, 若注册表里两者都在而推导取了声明那一枚, 产出的就是
         // 「有引用无定义」的符号 (`nm` 里 `U`), 编译能过链接必炸。候选条数一起打,
@@ -4650,7 +4700,28 @@ impl<'a> TplResolver<'a> {
                 }
             }
             let point = self.fn_inst_point(anchor);
-            let out_idx = self.push_out(point.clone(), renamed.clone());
+            // D(anchor-cand) [dcl.fct]/6 + [basic.lookup.unqual]:
+            //  * 调用点只需要**声明** —— 声明放在本次使用点 (`self.point`), 于是
+            //    调用链上的落位上界 (`caps`) 只会压这枚声明, 压不到定义;
+            //  * 定义 (带体) 按 `max(模板定义锚点, 使用点)` 落位, 且**不挂**任何
+            //    调用边/落位上界 —— 体里的非依赖名按模板定义点查找, 被使用点的
+            //    上界拉回去就会落在定义点之前 (`gcc/wide-int.h` 的 `wi::eq_p`
+            //    声明在 :578、定义在 :2244, 而 :2102 才声明 `eq_p_large`; 实例被
+            //    按回 459 时体内那句 `wi::eq_p_large` 在 sema 单遍登记里还不存在,
+            //    报 `'eq_p_large' not found in qualified name`)。
+            let def_after_use = anchor == usize::MAX
+                || (point.top, point.ns.first().map(|(_, l)| *l))
+                    > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
+            let (out_idx, body_idx) = if def_after_use {
+                let mut decl_only = renamed.clone();
+                make_decl_only(&mut decl_only);
+                let d = self.push_out(self.point.clone(), decl_only);
+                let b = self.push_out_detached(point.clone(), renamed.clone());
+                (d, b)
+            } else {
+                let b = self.push_out(point.clone(), renamed.clone());
+                (b, b)
+            };
             // D(sp): 记一条「调用者 → 被调函数实例」的依赖边。`finalize_out` 的
             // `emit_order` 是**后序** (被依赖者在前), 同锚点桶内又按 `(eff, 类优先,
             // 后序位置)` 排 —— 有这条边, 定义才可能排到调用点之前。没有它时定义按
@@ -4661,9 +4732,6 @@ impl<'a> TplResolver<'a> {
             // 只在定义**确实**会落到请求点之后 (或定义锚点未知、POI 只能退回使用点,
             // 此时同锚点桶内只能靠后序定位) 时记: 定义本来就在前的调用不添边,
             // 免得给整张实例化图平白多出一批回边。
-            let def_after_use = anchor == usize::MAX
-                || (point.top, point.ns.first().map(|(_, l)| *l))
-                    > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
             if def_after_use {
                 if let Some(cur) = self.current_out {
                     if cur != out_idx && !self.deps[cur].contains(&out_idx) {
@@ -4674,36 +4742,13 @@ impl<'a> TplResolver<'a> {
             // D451: 函数实例的实参同样可能点名别枚实例的嵌套类 (`need_finalization_p<
             // hash_map<…>::hash_entry>` 就是语料里那一站的使用点) ⇒ 包围类先发射。
             self.note_nested_entity_deps(out_idx, args);
-            self.fn_slot.insert(key, out_idx);
-            // D288: 定义落在包围类**之后**, 而使用点在类体里 —— 调用只需要声明
-            // ([dcl.fct]/6 的完整性要求只在定义上)。于是在原始使用点补一枚
-            // 「纯声明孪生体」: 声明 + 定义是同一实体的两条声明, sema 端由
-            // `find_fn_redeclaration` 合并 (与普通 C++ 原型 + 定义完全同形),
-            // 符号身份与发射记账都不变。
-            // 判据是**位置**而非「在类体里」: 只有定义确实排在本次请求点之后才需要
-            // 这枚前置声明 (比较两轴: 顶层锚点 + 容器体内下标, 与 `fn_inst_point`
-            // 的后移同一坐标)。孪生体留在原始请求点, 与定义同容器, 作用域不会分叉。
-            let def_after_use = (point.top, point.ns.first().map(|(_, l)| *l))
-                > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
-            // 判据是**位置** (定义确实排在本次请求点之后), 与请求点是不是类体无关:
-            // 函数实例体里的调用点同样只需要声明 ([dcl.fct]/6 的完整性要求只在定义上)。
-            // 只认 `in_class_ctx` 时, 实例体之间互调的落位差一格就漏前置声明, sema 于是
-            // 报 `undeclared identifier: __dcc_tplfn_…` (实测 spellcheck.cc 的
-            // `wi::get_binary_precision_163_…` 调用
-            // `int_traits<…>::get_binary_precision_749_…`)。
-            if def_after_use {
-                let mut fwd = renamed.clone();
-                if let CppDecl::FreeFn { body, .. } = &mut fwd {
-                    *body = CppBody {
-                        stmts: Vec::new(),
-                        is_decl: true,
-                    };
-                }
-                self.push_out(self.point.clone(), fwd);
+            if body_idx != out_idx {
+                self.note_nested_entity_deps(body_idx, args);
             }
+            self.fn_slot.insert(key.clone(), out_idx);
             self.queue.push_back(QueueItem {
                 decl: renamed,
-                out_index: Some(out_idx),
+                out_index: Some(body_idx),
                 in_template_body: false,
                 point,
             });

@@ -2357,3 +2357,105 @@ native 判成「候选全灭」：
 归一，不再需要第二套判据）。bool 字面量之外，`= (T)0` 这类「带类型的标量字面量」
 缺省实参仍不算安全叶子（保守假阴性，GCC 语料未用到）。`vec_safe_reserve` 的第三
 形参在 `GATHER_STATISTICS` 打开时还会展开出三个 location 形参，那条分支未验证。
+
+### 第 18 轮（续 8）：函数模板实例体按定义点落位（`wi::` 限定查找）
+
+**症状**：三只 C 前端 TU 的首错逐字相同 ——
+
+```
+'eq_p_large' not found in qualified name (完整路径 wi::,
+ 限定符解析为类别名 '<not a class>')
+(使用点: __dcc_tplfn_wi_eq_p_176_t_generic_wide_int_t_wide_int_ref_storage_n0_n1_int)
+```
+
+`c/c-typeck.cc` 481→488 秒、`c-family/c-lex.cc` 195→305 秒、
+`c-family/c-pretty-print.cc` 166→243 秒，三只都停在这条上。
+
+**最小复现**（`-std=gnu++14`，g++ 退出 0）：
+
+```cpp
+namespace wi {
+  template <typename T1, typename T2> bool eq_p (const T1 &, const T2 &);  // 声明
+  inline bool early (long a, long b) { return eq_p (a, b); }                // 使用点
+}
+namespace wi { bool eq_p_large (long a, long b); }        // 声明在「声明」与「定义」之间
+template <typename T1, typename T2> bool wi::eq_p (const T1 &x, const T2 &y)
+{ return eq_p_large (x, y); }                              // 类外定义
+int main () { return wi::early (1, 2) ? 1 : 0; }
+```
+
+修前 dcc 报同一条 `'eq_p_large' not found in qualified name (完整路径 wi::)`。
+
+**根因**（两层，缺一不可）：
+
+1. **函数模板的落位锚点是「同名首次出现」**。`TemplateRegistry::anchors` 由
+   `set_anchor` 的 `or_insert` 建表，同名模板的两行 AST（命名空间内的前置声明 +
+   类外定义，后者在 AST 里是 `MemberFn { class: "wi" }`）只留下**声明**的锚点
+   （实测 `wi::eq_p` = 439），定义那一行（488）从未参与落位。实例体里的非依赖名
+   按**定义点**查找（[basic.lookup.unqual]、两阶段查找），而 `wi::eq_p_large`
+   写在 `wide-int.h:2102` 这个重开的 `namespace wi` 块里 —— 旧落位把实例整体
+   排在 459（使用点），早于 2102 的块，体内被改写成 `wi::eq_p_large` 的那句在
+   sema 单遍登记里还不存在。
+2. **声明与定义是同一枚实例条目，落位上界会沿调用链把它们一起拉回使用点**。
+   `finalize_out` 的 D244 把 `cap` 沿依赖边下传给被调方（`cap[c] = cap[n]`），
+   而 `caps` 里那一枚「消费者在它自己那一格就要能用」的上界（实测 459）压的是
+   **同一枚**带体声明。即便把锚点换成选中候选的定义锚点（488），定义仍被这条
+   上界按回 459 —— 只改锚点不够。
+
+**修法**（把「声明」与「定义」拆成两条发射项，各自承担一半约束）：
+
+* `TemplateDecl` 新增 `anchor: usize`（候选级锚点，`usize::MAX` = 未登记）；
+  `register` / `register_with_prefix` 返回刚入表那条候选的下标，
+  `collect_templates_from_decl` 用它登记 `reg.templates[i].anchor = anchor` ——
+  与 `set_anchor` 的「同名首次出现」并行，互不改写。
+* 新增 `TemplateRegistry::anchor_of_candidate(idx)`：选中的候选（`prefer-def`
+  之后就是定义那一行）自己的锚点。`anchor_of` 保持原语义 —— `binop_tpl_site`
+  的「模板必须在使用点之前**声明**」那一闸问的仍是声明点，不能改用定义锚点。
+* `ensure_fn_instance` 在 `max(定义锚点, 使用点) > 使用点` 时发**两条**声明：
+  一枚 `make_decl_only` 的**纯声明**放本次使用点（照旧走 `push_out`：记调用边、
+  记 `caps`，于是所有调用链上界只压它），一枚**带体的定义**用新入口
+  `push_out_detached` 放在 `max(定义锚点, 使用点)`（不记调用边、不记 `caps`，
+  定义的落位不再受使用点上界影响）。两条同名同签名的声明在 sema 端由
+  `find_fn_redeclaration` 合并 —— 与手写「原型 + 定义」同形（D288 那枚孪生体
+  本来就走这条路）。`fn_slot` 指向纯声明（去重时的 `caps`/`pending` 都压它），
+  队列项（走查实例体、改写体内调用）用定义那一条的槽位，于是体内请求的被调方
+  仍排在定义之前。
+* `make_decl_only` 覆盖 `FreeFn` / `MemberFn` / `Ctor` / `Dtor` / `OperatorFn`
+  五个带体的变体（类外定义的函数模板是 `MemberFn`，只认 `FreeFn` 会漏体）。
+* 无符号模型不动：`wi` 不特殊化、`eq_p_large` 不点名，判据只有「候选级锚点 +
+  声明/定义分离」两条。
+
+**验证**：最小复现与 g++ 逐值一致；三只 TU 都越过本族首错，推进到各自下一处
+独立错误（如实转报，未修）：
+
+* `c-family/c-lex.cc`：rc=1（305 秒），
+  `unknown class type: named_items (使用点: timer)`；
+* `c-family/c-pretty-print.cc`：rc=1（243 秒），
+  `unsupported opaque declaration:  tree get_continuation_for_phi (gphi *, ao_ref *, bool, …`；
+* `c/c-typeck.cc`：rc=1（488 秒），
+  `unsupported statement kind: OpaqueStmt(" (tree t = builtin_typetail; t; t =
+  ((t)->common.chain)) ++nargs; … auto_diagnostic_grou…`。
+
+新夹具 `cc1_namespace_tpl_body_lookup` 走 `cpp_gcc_cross_check`，钉住
+`wide-int.h` 的三段形状（块内声明 + 重开块里的 `eq_p_large`/`lts_p_large` +
+类外定义）与两层调用（`early` 直接调、`not_less` 经 `ne_p` 再调），两编译器输出
+逐字一致（`1 0 0` / `1 0 1`）。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1770 passed**
+（6 ignored，0 failed）/ fixtures 全绿（scanned=151、fixtures=1261）；新增夹具一枚。
+
+**残留（边界）**：
+
+* 每条「定义晚于使用点」的函数模板实例现在多发一枚纯声明，编译时间略涨
+  （c-lex 195→305 秒这一格同时含本轮之前的基线差异，未单列归因）；纯声明带的
+  是同一份签名，形参里若有**按值**的实例类，仍由既有 `note_nested_entity_deps`
+  把包围类提前（新增对定义槽位也调一次）。
+* 另有一族**形状相近、根因不同**的失败未在本题范围：命名空间里的类模板作函数
+  形参、且写在同命名空间的模板里时，形参侧保留书写名 `Template{name: "G"}`
+  而实参侧是实例名 `wi::G`，`collect_bindings_at` 的 template-id 臂逐字比名字
+  判不相等 ⇒ 推导失败（`'eq_p' not found in qualified name` 同一句诊断）。GCC
+  语料未触发，未改。
+* 定义槽位不参与 `caps` 的代价是：若「定义点」本身晚于某枚原生声明对实例的
+  使用，仍会出现 `undeclared identifier`；当前语料未出现（调用点一律先看到纯
+  声明）。
+
