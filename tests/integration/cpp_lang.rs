@@ -12406,3 +12406,22 @@ fn cpp_cc1_unnamed_fnptr_param() {
     let src = include_str!("../fixtures/cpp/cc1_unnamed_fnptr_param.cpp");
     cpp_gcc_cross_check("cpp-cc1-unnamed-fnptr-param", src);
 }
+
+/// 第 18 轮（续 18）: **`IS_ADHOC_LOC` 展开后的 if 语句** —— 真源
+/// `gcc/c/c-tree.h:201-207` 的 `c_expr::get_location`：
+/// `if (EXPR_HAS_LOCATION (value)) return EXPR_LOCATION (value); else …`，
+/// 经 `line-map.h`/`input.h`/`tree.h` 三层宏展开后条件以
+/// `(IS_ADHOC_LOC (…)) ? get_location_from_adhoc_loc (…) : (…)` 起手。
+///
+/// 旧判据把「C 风格转换」写成 `)` 之后不是分隔符（`;` `,` `)` `}` `:` `]`）
+/// 的**否定清单**，`?` 与 `->` / `.` / `=` 都不在清单里 ⇒ `(IS_ADHOC_LOC (…))`
+/// 被当成 type-id，转换的操作数在 `?` 处解析失败，整条 `if` 降级
+/// `OpaqueStmt`（c-decl / c-parser / gimple-parser 三只 TU 逐字同句首错）。
+/// 判据改为「`)` 之后试解析一枚操作数、失败整盘回滚」后形状恢复；夹具同时钉住
+/// `IS_ADHOC_LOC` 真/假两支、`CAN_HAVE_LOCATION_P` 的假支与 `set_error`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_adhoc_loc_if() {
+    let src = include_str!("../fixtures/cpp/cc1_adhoc_loc_if.cpp");
+    cpp_gcc_cross_check("cpp-cc1-adhoc-loc-if", src);
+}

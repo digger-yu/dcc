@@ -1903,3 +1903,45 @@ non-scalar type '__dcc_template_generic_wide_int_wide_int_storage' in
 initialization (使用点: pp_c_integer_constant)`. Gates: lib 3908 passed /
 2 ignored, integration 1782 passed / 6 ignored, fixtures green
 (`scanned=151`, `fixtures=1273`).
+
+Follow-up 18 (2026-11-25): the `IS_ADHOC_LOC` `OpaqueStmt` recorded for
+`c-decl.cc`, `c-parser.cc` and `gimple-parser.cc` does **not** reproduce at
+HEAD. The statement is `c_expr::get_location` (`gcc/c/c-tree.h:201-207`); its
+condition expands through `IS_ADHOC_LOC` (`line-map.h`), `LOCATION_LOCUS`
+(`input.h`) and `EXPR_LOCATION` / `EXPR_HAS_LOCATION` (`tree.h`) into
+`((IS_ADHOC_LOC (…)) ? get_location_from_adhoc_loc (…) : (…)) != 0`. Four
+independent checks. (1) All four TUs (including `c-typeck.cc`) re-run at HEAD
+with `DCC_PARSE_DEBUG=1` report zero `[stmt-recover]` events, and none of the
+four logs contains `IS_ADHOC_LOC` or `OpaqueStmt`. (2) The `c-decl.cc`
+preprocessed stream truncated right after `struct c_expr` (120,693 of 146,727
+lines) also compiles with zero recoveries. (3) The expanded condition copied
+verbatim into a hand-written source — keeping the `tree_code_type_tmpl <0>::
+tree_code_type[(int) (…)]` spelling — compiles to the same output on both
+compilers. (4) Replaying `30ccd0bb` (the HEAD at the time the 11-24 logs were
+written) and rebuilding shows no such recovery either; its first error is still
+the pre-`501b6e32` `vec_safe_push` family. The record therefore came from an
+older binary (the work tree reuses `target/release/dcc` across commits), and the
+"first error" is emission-order dependent (native walks `HashMap`s, seeded per
+process): at HEAD `c-decl.cc` rc 1 (558 s) and `c-parser.cc` rc 1 (582 s) both
+stop at `cannot convert '__dcc_template_std_unique_ptr_deferred_diagnostic' to
+'int' in built-in operator operand (使用点: operatorcvb)`; `c-typeck.cc` rc 1
+(750 s) at `invalid initialization of reference of type 'const
+__dcc_template_poly_int_n1___dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1 &'
+from expression of type
+'__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n0'`;
+`gimple-parser.cc` rc 1 (793 s) at `no match for 'operator|=' (operand types
+are '__dcc_template_generic_wide_int_wide_int_storage' and
+'__dcc_template_generic_wide_int_wide_int_storage')`. No `src/` change was
+needed; the new fixture `cc1_adhoc_loc_if.cpp` pins the shape and prints
+`42 / 2147483690 / 2147483756 / 2147483764 / 1 0` on both compilers. It uses
+the C++20 `constexpr inline tree_code_type[]` table because the gnu++14
+spelling `tree_code_type_tmpl <0>::tree_code_type[(int) (CODE)]` hits a
+*separate* open defect: a class template's static constexpr array is
+materialised as an uninitialised local temp (`lea -48(%r13)`, no symbol, no
+`.data`), so a runtime subscript reads zero — with
+`enum E{A=1,B=2,C=3}; template<int N> struct T{static constexpr enum E
+v[]={A,B,C};}; template<int N> constexpr enum E T<N>::v[];` the expression
+`T<0>::v[1] + T<0>::v[gi] + (int) (T<0>::v)[2]` yields 7 under g++ and 88
+under dcc, while a non-template class's identical array emits `lea S_v(%rip)`
+correctly. Gates: lib 3908 passed / 2 ignored, integration 1783 passed /
+6 ignored, fixtures green (`scanned=151`, `fixtures=1274`).
