@@ -2993,6 +2993,129 @@ impl Sema {
         }
     }
 
+    /// D369: 类内带初值的 `static constexpr` **数组**成员要有一枚真实实体。
+    ///
+    /// [class.static.data]/1: 静态数据成员是**有链接的对象**, 不是子对象。类内初值
+    /// (C++17 起隐式 inline) 与类模板实例的成员, 其定义由**类定义**给出 —— g++ 把它
+    /// 发成一枚只读数据符号 (`S_v`), 使用点按地址读。dcc 的读侧
+    /// (`TplStaticAccess` / `QualifiedAccess`) 早已发 `Global(符号)`, 但**实体发射**
+    /// 那一半 (D369) 只认类外定义 (`constexpr int S::v[2];`): 类内初值这条从没建过
+    /// 符号, 于是 `T<0>::v[gi]` 在 lower 期落进「全局表里查不到 ⇒ 替引用者分配栈槽」
+    /// 的旧兜底, 读到未初始化的栈内存 (实测 g++ `13` / dcc `165`, 每次运行不同)。
+    ///
+    /// WHY 只接「元素为标量的数组」: 标量 `static const/constexpr` 已由
+    /// [`Self::const_fold_at_read_seam`] 在使用点折成字面量 ([class.static.data]/5),
+    /// 根本不需要存储; 数组无法在读取口折成单个字面量, 存储是**语义必需**的。
+    /// 元素为类/指针/嵌套数组的形态保持旧行为 (不在本题范围; 发射端能否折出它们
+    /// 是另一条更宽的链, 这里不把「折不出」变成既有绿的硬错)。
+    ///
+    /// 链接性: 类模板实例 ([temp.inst]/1) 与类内 `constexpr` 初值 (C++17 隐式 inline)
+    /// 都是**模糊链接** —— 每个实例化它的 TU 各发一份同值定义, 由链接器合并; 发强
+    /// 符号会让 cc1 这类多 TU 链接报 `multiple definition`。
+    fn register_static_array_member_definition(
+        &mut self,
+        owner: SymbolId,
+        member: &str,
+        ty: &CxxType,
+        init: &CppExpr,
+        is_const: bool,
+    ) -> Result<(), String> {
+        if !Self::static_array_member_needs_storage(ty) {
+            return Ok(());
+        }
+        let Some(owner_sym) = self.get_symbol(owner) else {
+            return Ok(());
+        };
+        let owner_name = owner_sym.name.clone();
+        let class_scope = owner_sym.scope;
+        let Some(class_link) =
+            crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, owner)
+        else {
+            return Ok(());
+        };
+        // 主模板的定义体**不发射**: 它的初值还含未代入的形参 (或按主模板语义没有
+        // 确定的存储), 真正的定义随每个实例类各带一份代入后的初值。只认实例类与
+        // 非模板类 (后者 `template_def_params` 为空)。`is_instance_class_name` 优先,
+        // 是因为实例类可能在外层模板体里被惰性创建 ([temp.inst]/2)。
+        let is_instance = crate::cpp::template::is_instance_class_name(&owner_name);
+        if !is_instance && !self.template_def_params.is_empty() {
+            return Ok(());
+        }
+        let link = crate::cpp::lower_ir::static_data_member_symbol(&class_link, member);
+        // 类外定义的拼写与 `finish_global_var` 同一口径 (`Cls::member`): 后续出现的
+        // 类外定义 (`constexpr int S::v[2];`) 因此能按 [basic.def]/2 认成同一条实体
+        // 的复声明 (`global_var_redeclaration` 按作用域里的名字找), 而不是再造一枚
+        // 同链接名的第二枚符号。
+        let qname = format!("{owner_name}::{member}");
+        // 定义落在类作用域的**外层** (命名空间 / 翻译单元) —— 类外定义也在那里。
+        let def_scope = self.scopes[class_scope.0]
+            .parent
+            .unwrap_or_else(|| self.global_scope());
+        // D1053: 同一条类声明会被惰性拉前重试多次, 每次都会走本函数; 同一实体只能
+        // 有一枚符号。判据同时看名字与链接名, 避免与同名的命名空间变量混淆。
+        let existing: Option<SymbolId> = self.scopes[def_scope.0]
+            .lookup_local(&qname)
+            .map(|ids| ids.to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .find(|&s| {
+                self.get_symbol(s).is_some_and(|x| {
+                    x.kind == CxxSymbolKind::Variable
+                        && x.linkage_name.as_deref() == Some(link.as_str())
+                })
+            });
+        let sym = match existing {
+            Some(sym) => sym,
+            None => {
+                let saved_scope = self.current_scope;
+                self.current_scope = def_scope;
+                let sym =
+                    self.add_symbol(qname, CxxSymbolKind::Variable, ty.clone(), Access::Public);
+                self.current_scope = saved_scope;
+                if let Some(s) = self.get_symbol_mut(sym) {
+                    s.linkage_name = Some(link.clone());
+                    s.linkage = CxxLinkage::Vague;
+                    // 这是**定义** ([basic.def]/2), 不是 `extern` 声明。
+                    s.is_extern_decl = false;
+                }
+                self.mark_object_const(sym, is_const);
+                // 这一类成员在 C++ 里只能是 `constexpr` ([class.static.data]/5 +
+                // [dcl.constexpr]/1: `volatile constexpr` 非法), 故不登记 volatile 位。
+                self.hir.top_level.push(HirTopLevelDecl::Variable(sym));
+                sym
+            },
+        };
+        // 初值只从类定义这一处来; 已有初值 (重试 / 类外定义先到) 不覆盖。
+        self.global_var_inits
+            .entry(sym)
+            .or_insert_with(|| init.clone());
+        Ok(())
+    }
+
+    /// D369: 「元素为标量的数组」—— 类内 `static constexpr` 成员里唯一**必须**有存储
+    /// 的那一族 (标量已在使用点折成字面量)。元素类型集合与 `cpp_static_initializer`
+    /// 的标量臂同一条: 整型/浮点/枚举/宽字符。类、指针与嵌套数组保持旧路。
+    fn static_array_member_needs_storage(ty: &CxxType) -> bool {
+        let CxxType::Array {
+            to,
+            len: Some(_),
+            ..
+        } = ty
+        else {
+            return false;
+        };
+        matches!(
+            **to,
+            CxxType::Bool
+                | CxxType::Integer { .. }
+                | CxxType::Float { .. }
+                | CxxType::Enum(_)
+                | CxxType::Wchar
+                | CxxType::Char16
+                | CxxType::Char32
+        )
+    }
+
     /// D363 [dcl.fct.spec]/2: `explicit` 是**函数身份**的一部分，声明与定义必须一致。
     /// 按 OR 合并（任一处说了 explicit，这枚实体就是 explicit）：本站不在这里补
     /// 「声明与定义的说明符不一致」那条诊断（属「接受面」族，与 `D345`/`D354` 同批）。
@@ -29713,6 +29836,21 @@ impl Sema {
                                 });
                             }
                         }
+                    }
+                    // D369: 数组成员折不成标量常量, 存储是语义必需 —— 按类定义给它
+                    // 一枚真实 (只读) 实体, 读侧 `Global(符号)` 才接得上。
+                    if let Some(expr) = init {
+                        let field_ty = self
+                            .get_symbol(field_sym)
+                            .map(|s| s.ty.clone())
+                            .unwrap_or(CxxType::Void);
+                        self.register_static_array_member_definition(
+                            owner,
+                            name,
+                            &field_ty,
+                            expr,
+                            *is_const,
+                        )?;
                     }
                 }
                 Ok(())

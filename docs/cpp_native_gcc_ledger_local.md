@@ -3582,3 +3582,106 @@ int main () { return idx_const () + idx_var (gi) + (int) addr ()[2]; }
 * 本轮无法把 23:29 的日志反推到产出它的那枚提交（只能确定 `30ccd0bb` 与 HEAD
   都干净）；若要钉死闭合点，需逐枚重建回放，成本约 2.5 分钟/枚 + 2~8 分钟复测。
 
+### 第 18 轮（续 19）：类模板静态 constexpr 数组的发射
+
+**症状**（续 18 登记的头号残留，静默错值）：类模板的静态 constexpr 数组成员在
+运行期被读时，dcc 把它当作一枚**未初始化的栈临时量**：
+
+```cpp
+template <int N> struct T { static constexpr int v[2] = { 3, 4 }; };
+int gi = 1;
+static int addr () { return 5; }
+int main () { return T<0>::v[1] + T<0>::v[gi] + addr (); }
+```
+
+g++（gnu++17）交 `13`（4 + 4 + 5，与题面写的 `7` 不同：那是最小枚举形的值）；
+dcc 修前交 `165`，且每次运行不同。`-S` 实证：修前产物里 `T<0>::v` 是
+`lea -48(%r13)`（无名栈槽，既无符号也无 `.data`），修后是
+`lea __dcc_template_T_n0_v(%rip)`；`nm` 修前无该符号，修后
+`0000000000000004 V __dcc_template_T_n0_v`（弱定义，.data，2×4 字节）。
+续 18 的最小枚举形（`enum E { A=1,B=2,C=3 }; … T<0>::v[1] + T<0>::v[gi] +
+(int) addr()[2]`，gnu++14，带 `template <int N> constexpr enum E T<N>::v[];`）修前
+g++ `7` / dcc `88`，修后两侧均 `7`。
+
+**根因**（读侧已有、写侧缺一半，D369）：
+
+1. 读侧是**对的**且早已落地：`CppExpr::TplStaticAccess` 对「static 且
+   const / Method / 数组类型」的成员发 `HirExprKind::Global(符号)`
+   （`build_expr`，本轮未改）；`symbol_link_name_with_plan` 的 `Field + is_static`
+   臂按 `<类链接名>_<成员名>` 算名字。
+2. 写侧从来不给**类内初值**这一形建实体。`build_class_member` 的静态成员分支
+   只把标量初值折进 `static_const_values`（`const_fold_at_read_seam` 在使用点
+   折成字面量，故标量不需要存储）；数组折不成单个字面量，存储是语义必需
+   （[class.static.data]/1：静态数据成员是**有链接的对象**），但没有任何一条
+   路径为它登记 `HirTopLevelDecl::Variable` + `global_var_inits`。
+   于是 lower_ir 的全局表里查不到这个名字，codegen 落进 D368 那条
+   「替引用者凭空分配一枚本地栈槽」的旧兜底 —— 不响、读栈垃圾。
+3. 类外定义那条路（`constexpr int S::v[2] = {3,4};` / `static const int v[2];`
+   + `const int S::v[2] = …;`）本来是好的（`static_data_member_def_linkage_name`
+   → 命名空间变量），所以续 18 在 `-S` 里看到非模板类发 `lea S_v(%rip)`；
+   但「类内初值 + 类外无初值复声明」这一形（`constexpr int S::v[2];`，GCC
+   `tree-core.h:2398` 的 C++14 写法）只建出一枚全零 `.bss`，读 0 —— 同一缺口的
+   非模板半边。本轮一并闭合：`struct S { static constexpr int v[2] = {3,4}; }`
+   修前 `T<0>::v[1]+T<0>::v[gi]` = 0/栈垃圾，修后与 g++ 同值。
+
+**修法**（只补写侧，不新增第二份求值/命名真源）：
+
+* `Sema::register_static_array_member_definition`：静态数据成员带初值、类型是
+  「元素为标量的数组」时，在**类作用域的外层**（命名空间/翻译单元，类外定义
+  也在那里）登记一枚 `CxxSymbolKind::Variable`：
+  * 名字取类外定义的同一拼写 `<类名>::<成员名>`，因此后续出现的类外复声明
+    经 `global_var_redeclaration` 认成同一条实体（[basic.def]/2），不会造出
+    第二枚同链接名符号；
+  * 链接名由既有 `compute_linkage_name` → `static_data_member_def_linkage_name`
+    → `static_data_member_symbol` 给出，与使用侧同一个函数；
+  * `linkage = Vague`、`is_extern_decl = false`，`global_var_inits` 记类内初值，
+    并 push `HirTopLevelDecl::Variable`。
+* 判据 `static_array_member_needs_storage`：`Array` 且元素是
+  Bool/Integer/Float/Enum/Wchar/Char16/Char32（与 `cpp_static_initializer` 的
+  标量臂同一条集）。元素是类/指针/嵌套数组的形态**不改**：它们的静态初值折叠
+  是另一条更宽的链，本轮不把「折不出」变成既有绿的硬错。
+* 主模板定义体**不发射**（`template_def_params` 非空且不是实例类名时跳过）：
+  其初值还含未代入的形参，真正的定义随每个实例类各带一份代入后的初值。
+  不特判任何具体表名（`tree_code_type` 只是其中一个使用者）。
+* `lower_ir::StaticObjectDef` 新增 `is_vague_linkage`，`native` 把它投到
+  `ast::VarDecl::is_weak`（`symbols.rs` 注释早就写明「模糊链接（inline 变量 /
+  模板静态数据成员）→ V/W」，此前变量侧写死 `is_weak: false`）。多 TU 实测：
+  两个 TU 各含同一 `tree_code_type_tmpl<0>`，产物各是一枚 `V`，链接并跑与 g++
+  同值（发强符号会 `multiple definition`）。
+* 不登记 volatile 位：这类成员只能是 `constexpr`（[class.static.data]/5 +
+  [dcl.constexpr]/1），也避开 D534 的「volatile 登记点只许七处」钉子。
+
+**验证**：
+
+* 最小复现（gnu++17）`-O0` / `-O2` 各跑 3 次，均 `13`，各次一致；gnu++14 枚举形
+  各跑 3 次均 `7`（= g++）。
+* 对照列：`static const int v[2]; + const int S::v[2] = {3,4};` → `8`（不变）；
+  `static constexpr int v[2] = {3,4};`（仅类内初值）→ `4`（修前 `165`）；
+  `static constexpr … + constexpr int S::v[2];`（类内初值 + 类外复声明）→ `8`
+  （修前 `0`）。
+* 新夹具 `cc1_static_constexpr_array_tpl.cpp` 按 GCC `tree-core.h:2393-2408` 的
+  原样拼写（`tree_code_type_tmpl <0>::tree_code_type[(int) (CODE)]` 宏、
+  类内初值 + 类外模板定义、非模板对照类、变量下标、取首地址后指针下标）。
+  基线二进制上运行交 `12582912 12582912 12582912 / 0 0 0 / 29836 32765`（垃圾），
+  修后与 g++ 逐字节相同 `0 2 2 / 11 22 22 / 1 3`；dcc 默认标准与 `-std=gnu++14`
+  两配置都一致。
+* 门禁：lib 3908 passed（2 ignored，0 failed）/ fixtures 全绿（`scanned=151`、
+  `fixtures=1275`）；integration 1770 passed / 6 ignored / **14 failed**。
+  这 14 条全部在 `tests/integration/c_lang.rs`（host gcc 诊断逐字对照族），
+  **在未改动的基线上逐条复现**（stash 三份 `src/cpp/*.rs` 重建后跑整套：
+  1769 passed / 15 failed，其中多出的一枚正是本轮新夹具 —— 它在基线上必然
+  报垃圾值）。另两条 `d980_…` / `strict_aliasing_overflow_flags` 在整套并行
+  下偶发、单跑通过，与本轮改动无关。
+
+**残留（边界）**：
+
+* 元素为**类 / 指针 / 嵌套数组**的类内静态 constexpr 数组仍按旧路（模板实例
+  里仍是未初始化栈槽）。它们要的是 `cpp_static_initializer` 更宽的折叠面，
+  与「必须有存储」是两件事，留待下一站。
+* 实例类的静态**非数组**、非 const 数据成员仍不可路由
+  （`static_field_entity_is_routable` 原样保留，D369 的另一半）。
+* 实体落在 `.data` 而不是 `.rodata`：`ast::VarDecl` 的 `section`/`quals` 那两位
+  本轮未接（值正确性不受影响）。
+* 成员函数体里对**本类**静态数组成员的**裸名**读取（`v[i]` 而非
+  `T<0>::v[i]`）仍报硬错 `field 'v' not in layout of class`（响而非静默），
+  属 `static_field_entity_is_routable` 的实例类半边。

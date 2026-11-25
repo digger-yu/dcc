@@ -15707,9 +15707,12 @@ fn build_program(
             span: dummy_span(),
             is_extern: is_decl_only,
             is_static: !is_decl_only && so.is_internal_linkage,
+            // 模糊链接 (类模板实例的静态数据成员 / 类内 constexpr 初值) 必须发弱定义:
+            // 每个实例化它的 TU 各有一份**同值**数据, 强符号会在多 TU 链接时报
+            // multiple definition (与函数侧 `CxxLinkage::Vague → is_weak` 同一投影)。
+            is_weak: so.is_vague_linkage && !is_decl_only,
             section: None,
             alignment: None,
-            is_weak: false,
             visibility: None,
             is_unused: false,
             register_name: None,

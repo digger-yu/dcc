@@ -1945,3 +1945,48 @@ v[]={A,B,C};}; template<int N> constexpr enum E T<N>::v[];` the expression
 under dcc, while a non-template class's identical array emits `lea S_v(%rip)`
 correctly. Gates: lib 3908 passed / 2 ignored, integration 1783 passed /
 6 ignored, fixtures green (`scanned=151`, `fixtures=1274`).
+
+Follow-up 19 (2026-11-25): the class-template static constexpr array is now a
+real object. `T<0>::v[1] + T<0>::v[gi] + addr()` printed a different garbage
+number on every run because the read side (`TplStaticAccess` →
+`HirExprKind::Global`) was already right, while nothing ever created the
+entity: `build_class_member` folded scalar static members into
+`static_const_values` (no storage needed, the use site folds to a literal) but
+left array members with no symbol at all, so lower_ir missed the name and
+codegen fell back to the old D368 "allocate a local stack slot for the
+reference" path. `-S` before: `lea -48(%r13)`, no symbol, no `.data`; after:
+`lea __dcc_template_T_n0_v(%rip)`, and `nm` shows
+`V __dcc_template_T_n0_v`. The fix adds one registration: a static data
+member with an initializer whose type is an array of scalar elements
+(Bool/Integer/Float/Enum/Wchar/Char16/Char32 — the same set the data-section
+folder accepts) creates a `Variable` symbol in the enclosing namespace under
+the out-of-class spelling `Class::member`, so a later out-of-class redeclaration
+is the same entity; the link name comes from the existing
+`static_data_member_def_linkage_name`/`static_data_member_symbol` pair, the
+initializer goes into `global_var_inits`, and the linkage is `Vague`. To make
+that linkage reach the object file, `StaticObjectDef` gained
+`is_vague_linkage` and `native` now projects it to `VarDecl::is_weak` (the ELF
+layer already documents "inline variable / template static data member → V/W");
+without it two TUs including the same table would both emit strong definitions.
+Nothing is special-cased by name, and primary template bodies are skipped
+(instances carry the substituted initializer). The gnu++14 shape from
+`gcc/tree-core.h:2393-2408` (`template <int N> struct tree_code_type_tmpl { …
+}; template <int N> constexpr enum tree_code_class
+tree_code_type_tmpl<N>::tree_code_type[];` with the
+`tree_code_type_tmpl <0>::tree_code_type[(int) (CODE)]` macro) now compiles
+and runs: g++ 7, dcc 7, at `-O0` and `-O2`, three runs each. Two shapes that
+were silently wrong before are also fixed, since they are the same gap on the
+non-template half: `struct S { static constexpr int v[2] = {3,4}; }` read stack
+garbage, and the same plus `constexpr int S::v[2];` read zero; both now match
+g++. The plain out-of-class definition form (`static const int v[2];` +
+`const int S::v[2] = {3,4};`) is unchanged. A two-TU link with the same table
+in both objects links and agrees with g++. New cross-checked fixture
+`cc1_static_constexpr_array_tpl` prints `0 2 2 / 11 22 22 / 1 3` on both
+compilers (the unmodified baseline prints garbage). Gates: lib 3908 passed /
+2 ignored, fixtures green (`scanned=151`, `fixtures=1275`), integration 1770
+passed / 6 ignored; the 14 failures are all host-gcc diagnostic comparisons in
+`tests/integration/c_lang.rs` and reproduce identically on the unmodified
+baseline (1769 passed / 15 failed there, the extra one being the new fixture
+failing as expected). Residual: arrays of class/pointer/nested-array elements,
+the instance-class routability of non-array static members, and `.rodata`
+placement are unchanged.
