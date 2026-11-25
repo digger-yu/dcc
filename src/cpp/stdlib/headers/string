@@ -94,6 +94,12 @@ namespace std {
         char  at(size_t i) const { return dccpp_string_at(p_, i); }
         const char* c_str() const { return dccpp_string_cstr(p_); }
         size_t size()      const { return dccpp_string_size(p_); }
+        // [string.accessors]/1: `size_type length () const` 与 `size()` 同值
+        // (libstdc++ 里就是 `return size ()`)。GCC `c-family/c-attribs.cc:5407`
+        // 的 `if (!spec.length ())` 与 `:5896` 的
+        // `build_string (spec.length (), spec.c_str ())` 都要它; 替身缺这一枚时
+        // native 后端报 `member 'length' not found` 并丢掉整份 c-attribs.o。
+        size_t length()    const { return dccpp_string_size(p_); }
         int    empty()     const { return dccpp_string_size(p_) == 0; }
 
         // D1080 [string.access]/1: `front()` / `back()` 取首/末字符。

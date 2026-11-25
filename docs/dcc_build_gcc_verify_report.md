@@ -1602,3 +1602,39 @@ errors: `c-lex.cc` (rc 1, 411 s) at `member 'len' not found`, `c-pch.cc`
 __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`. Gates: lib
 3908 passed / 2 ignored, integration 1773 passed / 6 ignored, fixtures green
 (`scanned=151`, `fixtures=1264`).
+
+Follow-up 11 (2026-11-25): both remaining TUs stopped on a missing member
+again, this time without a use point. `c-family/c-lex.cc` reported `member
+'len' not found`; `DCC_MEM_DEBUG` showed the object's class complete with a
+single base that was still a shell (`is_complete=false`, 0 bases) — the
+access is `x.len` in `wide_int_storage::from` (`gcc/wide-int.h:1289`), where
+`wide_int_ref` is `generic_wide_int<wide_int_ref_storage<false,true>>` and
+`len` lives two levels down in `wi::storage_ref`. `DCC_TPL_DEBUG` plus
+`DCC_DECL_ORDER` showed both instances anchored on the `from` body but raised
+to the end of the declaration stream (indices 13401/13402) by
+`merge_instantiated`'s yield rule, so the body was built first and the base
+instance was only the pass-1 forward symbol. The old error text claimed "no
+such member" for what was really "not built yet" — the same discipline the
+code already applied to the object type (`Incomplete *p; p->x;` must not
+degrade into `member not found`), just missing the base-chain half. Sema now
+has `first_incomplete_base` (BFS over `ClassInfo::bases`) and a single
+`member_missing_msg` used by all four member-access arms; when the walk is
+cut by an incomplete base the diagnostic becomes
+`invalid use of incomplete type '<base>'`, which reconnects to the existing
+lazy pull-forward (`build_decl_lazy` → `class_decl_index`), so the base
+instance is built first and the declaration replayed. `c-family/c-attribs.cc`
+reported `member 'length' not found` for `if (!spec.length ())`
+(`:5407`): dcc's `<string>` surrogate had `size ()` but not
+`[string.accessors]/1`'s `length ()`; it was added (`return` the same
+`dccpp_string_size`). One fixture (`cc1_member_len_lookup`, both compilers
+printing `7 7 7 32 8`) pins both shapes — the three-level
+`generic_wide_int`/`ref_storage`/`storage_ref` chain with the accessor
+defined out of class, and `length ()` through an unevaluated `decltype`
+(the harness links with `gcc`, so no `std::string` runtime references); it
+reports `member 'length' not found` before the surrogate fix. Both TUs
+advance to their next independent errors: `c-lex.cc` (rc 1, 339 s) at
+`undeclared identifier: __dcc_tplfn_wi_neg_p_174_t_generic_wide_int_t_wide_int_ref_storage_n0_n1 (使用点: print_dec_buf_size)`
+and `c-attribs.cc` (rc 1, 481 s) at `undeclared identifier:
+__dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`. Gates: lib
+3908 passed / 2 ignored, integration 1774 passed / 6 ignored, fixtures green
+(`scanned=151`, `fixtures=1265`).
