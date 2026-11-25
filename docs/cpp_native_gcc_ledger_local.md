@@ -2798,3 +2798,145 @@ int f (const char *p) { std::string s; s = p; return (int) s.length (); }
   同锚点内只剩后序位置决定先后。
 * `std::string` 替身里 `resize` / `operator[]` 同样缺席，但 c-attribs 的首错
   已推进到别处（`mode_to_bits` 的 `operatorml`），按「只修首错」的纪律未扩面。
+
+### 第 18 轮（续 12）：算子模板实例的声明/定义落位
+
+**症状**：五只 TU 的首错落在同一簇（都是 dcc 自己合成的函数/算符模板实例在使用点
+不可见），字面分两族：
+
+```
+c-family/c-lex.cc:      undeclared identifier:
+  __dcc_tplfn_wi_neg_p_174_t_generic_wide_int_t_wide_int_ref_storage_n0_n1
+  (使用点: print_dec_buf_size)
+c-family/c-attribs.cc:  undeclared identifier:
+  __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)
+c-family/c-pch.cc:      同一句
+c-family/c-format.cc:   同一句
+c-family/c-common.cc:   no matching function for call to
+  'maybe_ne(__dcc_template_poly_int_n1_long, __dcc_template_poly_int_n1_long)':
+  all template candidates were excluded by substitution failure or unsatisfied
+  constraints
+```
+
+（`operatorml` = `Operator::Mul` 的 `encode_name`，即 `operator*`；真源
+`gcc/machmode.h:584` 的 `mode_to_bits` 是
+`return mode_to_bytes (mode) * BITS_PER_UNIT;`，被调方是
+`gcc/poly-int.h:1018` 的非成员运算符模板。`wi::neg_p` 是
+`gcc/wide-int.h:2226` 的 `UNARY_PREDICATE` 宏展开，`maybe_ne` 是
+`gcc/poly-int.h:1209`。）
+
+**根因一（落位，c-pch / c-format / c-attribs / c-lex）**：实例本身建出来了，但
+被 `merge_instantiated` 的**让位**（1b）整枚抬到使用点之后。
+
+* `DCC_TPL_DEBUG` 打出的 `[INST]` 里它明明在锚点 555（= `mode_to_bits` 的顶层
+  下标），终序 `[ORDER]` 里却落在第 13412 项（`mode_to_bits` 在第 613 项）。
+  `DCC_SEMA_TRACE` 也印证：两条为它铸返回类型的类实例紧挨在
+  `FreeFn(mode_to_bits)` 之前，只有这枚函数实例不在。
+* 1b 的判据是 `pt.class_deps`（`finalize_out` 算出的**传递**类实例闭包）里有一枚
+  沉进了某个命名空间节点 `j`；`*a <= j` 时把整枚抬到 `j + 1`。这里那枚是
+  `wi::extended_tree<131072>` 一族 —— 它们的使用点在 TU 末尾重开的 `namespace wi`
+  块里（锚点 13100），于是实例被抬到 13101，远在使用点 555 之后。
+* 1b 的原意（D(opts-diagnostic)）是「依赖的类实例必须先成体」，对**定义**成立；
+  但锚点同时也是这枚函数实例的**使用点**，[dcl.fct]/6 说那里只需要一枚声明。
+  整枚抬过去就把声明也甩到了调用点之后 —— 与「续 8」在函数模板上修过的
+  「声明留使用点 + 定义按定义点」同一条规则，只是这一次让位发生在
+  `merge_instantiated` 而不是 `ensure_fn_instance`。
+
+**根因二（推导，c-common）**：`TplEnv` 记的类型已经是**实例名**，推导认不出来。
+
+* `index_class(&mut self.env, c, Some(reg))` 对实例类体的成员类型过
+  `replace_template_type`（`poly_int<1,long>` → `Class("__dcc_template_poly_int_n1_long")`），
+  所以实例类成员体里 `maybe_ne (a, b)` 的两个实参类型都是实例名。
+* 函数模板的模式一侧（`td.decl` 的形参表）永远停在书写形
+  `Template{poly_int,[N,C]}`。`collect_bindings_at` 的两条 `(Template, Template)`
+  臂都要求两侧同为 template-id，`(Template, Class)` 落进「什么都不绑」的兜底 ⇒
+  `N`/`Ca`/`Cb` 全推不出 ⇒ 候选全体剔除 ⇒ `no_match` 硬错（`c-common.cc:1107`
+  的 `maybe_ne (TYPE_VECTOR_SUBPARTS (…), TYPE_VECTOR_SUBPARTS (…))`）。
+* [temp.type]/1：实例名与它的 class-template-id 是**同一个类型**，只是写法被
+  单态化改写。身份账 `instance_identity` 记着生成这个名字的
+  `(主模板, 实参)`，是唯一可靠的反推真源。
+
+**修法**（两处，各自只改一条判据）：
+
+* `merge_instantiated` 1b：抬锚之前，若这一项是**带体**的函数
+  （`FreeFn` / `MemberFn` / `Ctor` / `Dtor` / `OperatorFn`，新增判据
+  `decl_has_function_body`），先复制一份 `make_decl_only` 的**纯声明孪生体**留在
+  原锚点，再让带体的定义去 `j + 1`。类实例不动（它必须在使用点成体，续 10 的
+  地板已管那一侧）。两条同名同签名的声明在 sema 由既有的
+  `find_fn_redeclaration` 合并，与续 8 发出的那一对同形。
+* `TemplateRegistry::unfold_instance_type`：把**身份账里对得上号**的实例类名
+  （`declared_instance_name(主模板, 实参) == 名字` 逐字复现）还原成
+  `Template{主模板, 实参}`，沿引用/指针/cv/数组/函数类型/包逐层同构；对不上号的
+  名字原样保留（绝不按前缀猜属主或实参）。`deduce_args_with_prefix` 在折叠之前
+  跑这一道，于是 `deduce_for_call` / `deduce_for_operator_call` /
+  `deduce_for_member_call` / 显式前缀那几条路同源。
+
+**最小复现**：
+
+* 根因二（8 行，g++ 与 dcc 都退出 0）：
+
+  ```cpp
+  template <int N, typename C> struct poly_int { C coeffs[N]; };
+  typedef poly_int<1, long> poly_int64;
+  template <int N, typename C>
+  bool maybe_ne (const poly_int<N, C> &a, const poly_int<N, C> &b)
+  { return a.coeffs[0] != b.coeffs[0]; }
+  template <typename T> struct holder {
+    T a, b;
+    bool diff () { return maybe_ne (a, b); }
+  };
+  int main () { holder<poly_int64> h; h.a.coeffs[0] = 1; h.b.coeffs[0] = 2;
+                return h.diff () ? 0 : 1; }
+  ```
+
+  修前 `no matching function for call to 'maybe_ne(r___dcc_template_poly_int_n1_long,
+  …)'`；修后 rc=0。
+* 根因一（头前缀探针，`config.h` + `system.h` + `coretypes.h` + `target.h` +
+  `c-common.h` + 一个 `main`，与 `c-pch.cc` 同 flags）修前逐字复现
+  `undeclared identifier: __dcc_tplfn_operatorml_330_n1_ushort_int
+  (使用点: mode_to_bits)`，修后越过它（该探针的下一处是
+  `unknown class type: scoped_attribute_specs`，属独立错误）。
+
+**验证**：五只 TU 都越过本族首错，推进到各自下一处独立错误（如实转报，未修）：
+
+* `c-family/c-lex.cc` rc=1（344 秒）→
+  `unknown class type: child_map_t (使用点: timevar_def)`（续 10 已登记的残留）；
+* `c-family/c-attribs.cc` rc=1（422 秒）→
+  `conversion from 'char' to non-scalar type 'string' in assignment
+  (使用点: build_attr_access_from_parms)`；
+* `c-family/c-pch.cc` rc=1（348 秒）→
+  `unknown class type: scoped_attribute_specs
+  (使用点: __dcc_template_array_slice_q_c_p_c_scoped_attribute_specs)`；
+* `c-family/c-format.cc` rc=1（125 秒）→
+  `unsupported statement kind: OpaqueStmt(" += __builtin_offsetof
+  (allocation_object, u.data);\n\n  m_elt_size")`；
+* `c-family/c-common.cc` rc=1（1894 秒）→
+  `invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`
+  （无使用点；根因二修好后才走到 sema，属类实例完整性/落位一族，独立缺陷）。
+
+新夹具 `cc1_operator_tpl_instance` 走 `cpp_gcc_cross_check`，三形同文件：
+`poly_int` 上的 `operator*` / `operator-`（由**非模板** inline `bits_of` /
+`minus_one` 调用）、`neg_p` 形的自由函数模板（由 `print_dec_buf_size` 调用）、
+以及实例类成员体里的 `maybe_ne`（`holder<poly_int64>::diff`）。两编译器输出逐字
+一致（`24 8 4 24 1`，退出码 0）；其中第三形修前红
+（`no matching function for call to 'maybe_ne(...)'`）。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1775 passed**
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1266`）；新增夹具一枚
+（`cc1_operator_tpl_instance`）。
+
+**残留**：
+
+* 让位（1b）本身仍是「传递闭包里有下沉类实例就抬」：本轮只保证**声明**不被抬
+  过使用点，带体的**定义**照旧抬到命名空间节点之后。闭包来自 `deps` 图，
+  `class_closure` 会把「经由函数实例间接依赖」的类也算进来（本轮的
+  `wi::extended_tree<131072>` 即此），对「函数体此刻是否真的需要它完整」是
+  过近似 —— 收窄它需要区分直接/传递依赖，本轮未动。
+* `c-family/c-common.cc` 的新首错（`invalid use of incomplete type
+  '__dcc_template_poly_int_n1_ulong'`，无使用点）是类实例完整性一族：某条使用
+  到的类实例泊在更后面。它与根因二相邻但不同源，按「只修首错」的纪律未修。
+* `unfold_instance_type` 只认**已产出**实例的身份账；尚未实例化过的类模板不会
+  被还原（那时它本来也不是一个类型）。链上实例（`{属主实例}::短名`）能通过
+  往返校验，还原出的是成员模板的 template-id，与书写形 `Box<…>` 仍不匹配，
+  行为与修前一致。
+

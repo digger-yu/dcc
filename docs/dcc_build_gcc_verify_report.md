@@ -1638,3 +1638,47 @@ and `c-attribs.cc` (rc 1, 481 s) at `undeclared identifier:
 __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`. Gates: lib
 3908 passed / 2 ignored, integration 1774 passed / 6 ignored, fixtures green
 (`scanned=151`, `fixtures=1265`).
+
+Follow-up 12 (2026-11-25): five TUs stopped in one cluster — synthesized operator /
+function-template instances were not visible at their use point. Four of them
+(`c-lex` at `print_dec_buf_size`, `c-pch` / `c-format` / `c-attribs` at
+`mode_to_bits`) reported `undeclared identifier: __dcc_tplfn_*`; `c-common`
+reported `no matching function for call to 'maybe_ne(poly_int<1,long>,
+poly_int<1,long>)'`. The first group was a placement bug: the instance did exist
+(`[INST]` anchor 555, the index of `mode_to_bits`) but `merge_instantiated`'s
+yield rule raised the whole item to `j + 1`, where `j` is a late reopened
+`namespace wi` node (anchor 13100) holding a class instance that the operator
+instance depends on transitively (`wi::extended_tree<131072>`); the final order
+then put it at item 13412, long after the call site. The yield rule is right for
+the *definition*, but the anchor is also the instance's use point, where
+[dcl.fct]/6 asks only for a declaration — the same split round 18 (follow-up 8)
+already made in `ensure_fn_instance`. The raise now first leaves a
+`make_decl_only` twin at the original anchor for the five function variants and
+moves only the body. The second group was a deduction bug: `TplEnv` records
+instance members through `index_class(Some(reg))`, which folds every class
+template spelling to its instance name, while the template's parameter patterns
+stay `Template{poly_int,[N,C]}`; `collect_bindings_at` has no `(Template, Class)`
+arm, so no binding was taken and every candidate was rejected. `TemplateRegistry
+::unfold_instance_type` now maps an instance name back to its class-template-id,
+but only when `instance_identity` reproduces the name verbatim through
+`declared_instance_name` (no guessing from prefixes or arity), and
+`deduce_args_with_prefix` applies it before folding so all four deduction
+routes share one rule ([temp.type]/1). A header-prefix probe
+(`config.h`/`system.h`/`coretypes.h`/`target.h`/`c-common.h`) reproduces the
+`mode_to_bits` error before the fix and advances past it after. All five TUs
+move to their next independent errors: `c-lex.cc` (rc 1, 344 s)
+`unknown class type: child_map_t (使用点: timevar_def)`, `c-attribs.cc`
+(rc 1, 422 s) `conversion from 'char' to non-scalar type 'string' in assignment
+(使用点: build_attr_access_from_parms)`, `c-pch.cc` (rc 1, 348 s) `unknown class
+type: scoped_attribute_specs (使用点:
+__dcc_template_array_slice_q_c_p_c_scoped_attribute_specs)`, `c-format.cc`
+(rc 1, 125 s) `unsupported statement kind: OpaqueStmt(" += __builtin_offsetof
+(allocation_object, u.data); …")`, and `c-common.cc` (rc 1, 1894 s) `invalid use
+of incomplete type '__dcc_template_poly_int_n1_ulong'`. One fixture
+(`cc1_operator_tpl_instance`) pins all three shapes (`operator*`/`operator-` on
+a `poly_int`-like class called from non-template inlines, a `neg_p`-like free
+template, and `maybe_ne` inside an instance member body); both compilers print
+`24 8 4 24 1` and exit 0, and the third shape fails before the deduction fix.
+Gates: lib 3908 passed / 2 ignored, integration 1775 passed / 6 ignored,
+fixtures green (`scanned=151`, `fixtures=1266`).
+

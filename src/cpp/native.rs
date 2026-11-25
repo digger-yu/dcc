@@ -532,6 +532,21 @@ fn make_decl_only(d: &mut CppDecl) {
     }
 }
 
+/// 这条声明是不是一枚**带体**的函数 (声明/定义可以分两处落位的形态)。
+///
+/// 与 [`make_decl_only`] 覆盖同一批变体, 判据只看「有没有体」: 已经只是声明的
+/// 函数不需要孪生体。
+fn decl_has_function_body(d: &CppDecl) -> bool {
+    match d {
+        CppDecl::FreeFn { body, .. }
+        | CppDecl::MemberFn { body, .. }
+        | CppDecl::Ctor { body, .. }
+        | CppDecl::Dtor { body, .. }
+        | CppDecl::OperatorFn { body, .. } => !body.is_decl,
+        _ => false,
+    }
+}
+
 /// 重命名模板函数实例化后的函数名
 fn rename_tpl_fn_inst(decl: &CppDecl, name: &str, cand: usize, args: &[MangleType]) -> CppDecl {
     let new_name = tplfn_c_name(name, cand, args);
@@ -13997,6 +14012,8 @@ fn merge_instantiated(
             }
         }
     }
+    // 第 18 轮（续 12）: 让位时给带体的函数实例补的**纯声明孪生体**（留在原锚点）。
+    let mut twins: Vec<(usize, InstPoint, CppDecl)> = Vec::new();
     for (a, pt, d) in own.iter_mut() {
         if let Some(j) = pt.class_deps.iter().filter_map(|n| class_ns.get(n)).copied().max() {
             if *a <= j {
@@ -14021,10 +14038,26 @@ fn merge_instantiated(
                         hit.join(",")
                     );
                 }
+                // 第 18 轮（续 12）[temp.point]/1 + [dcl.fct]/6: 让位的只是**定义**。
+                // 锚点 `a` 同时是这枚函数实例的**使用点**（实例在此处还只有声明也
+                // 够用）, 整枚抬过 `j` 会把使用点甩到声明之前 —— 实测
+                // `gcc/insn-modes.h` 的 `mode_to_bits` 调
+                // `operator* (poly_uint16, int)`: 实例的 `class_deps` 传递闭包里
+                // 有一枚沉进末尾重开 `namespace wi` 块的类实例, 让位把实例整体
+                // 抬到最后 ⇒ `undeclared identifier: __dcc_tplfn_operatorml_330_…`
+                // (c-pch / c-format / c-attribs 三只 TU 的同一首错)。
+                // 与「续 8」的函数模板声明/定义分离同一条规则: 纯声明留在使用点,
+                // 带体的定义才让位到依赖的类实例之后。
+                if decl_has_function_body(d) {
+                    let mut fwd = d.clone();
+                    make_decl_only(&mut fwd);
+                    twins.push((*a, pt.clone(), fwd));
+                }
                 *a = j + 1;
             }
         }
     }
+    own.extend(twins);
     // 抬锚之后 `own` 不再严格有序 (被抬的那枚越过了同锚点的邻居), 稳排回去 ——
     // 同锚点内保持 `finalize_out` 的终序 (类在前、函数在后, D250)。
     own.make_contiguous().sort_by_key(|(a, _, _)| *a);

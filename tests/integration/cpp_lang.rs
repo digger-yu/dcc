@@ -12183,6 +12183,24 @@ fn cpp_cc1_member_len_lookup() {
     cpp_gcc_cross_check("cpp-cc1-member-len-lookup", src);
 }
 
+/// 第 18 轮（续 12）: 算子 / 函数模板实例在**使用点**的声明落位。
+/// (1) 真源 `gcc/machmode.h:584` 的 `mode_to_bits` 调 `poly-int.h:1018` 的
+/// `operator * (const poly_int<N, Ca> &, const Cb &)`: 实例被「依赖的类实例
+/// 下沉」让位整枚抬过使用点 ⇒ `undeclared identifier:
+/// __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`
+/// (c-pch / c-format / c-attribs 三只 TU 的同一首错)。
+/// (2) 真源 `gcc/wide-int.h:2226` 的 `wi::neg_p` 由 `print_dec_buf_size` 调
+/// (`undeclared identifier: __dcc_tplfn_wi_neg_p_174_…`, c-lex 首错)。
+/// (3) 真源 `gcc/poly-int.h:1209` 的 `maybe_ne` 在实例类成员体里调用: 成员类型
+/// 已被折成实例名 ⇒ `no matching function for call to
+/// 'maybe_ne(poly_int<1,long>, poly_int<1,long>)'` (c-common.cc 首错)。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_operator_tpl_instance() {
+    let src = include_str!("../fixtures/cpp/cc1_operator_tpl_instance.cpp");
+    cpp_gcc_cross_check("cpp-cc1-operator-tpl-instance", src);
+}
+
 /// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
 /// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
 /// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
