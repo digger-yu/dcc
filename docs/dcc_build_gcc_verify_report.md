@@ -1866,3 +1866,40 @@ to 'machine_mode *' in call argument (使用点: c_cpp_builtins)`;
 follow-up 15, left for the next round. Gates: lib 3908 passed / 2 ignored,
 integration 1781 passed / 6 ignored, fixtures green (`scanned=151`,
 `fixtures=1272`).
+
+Follow-up 17 (2026-11-25): the same-spelling conversion rejections in
+`c-family/c-cppbuiltin.cc`, `c-family/c-gimplify.cc` and
+`c-family/c-pretty-print.cc` came from two overload-viability holes, not from
+duplicated entities. `DCC_CONV_TRACE` showed both `gimple` sides to be the same
+`ClassId`, differing only in pointee cv (`const gimple *` versus `gimple *`).
+(1) The per-argument probe `arg_binds_directly` behind
+`plain_overload_not_worse` compared only the top-level type: both
+`opt_mode<scalar_float_mode> *` and `machine_mode *` are pointers, so it
+answered "plain is not worse", the D374 gate dropped the successfully deduced
+template (`mode_iterator::start`, `machmode.h:1115/1124`) and sema saw only the
+non-template overload, rejecting the conversion. The probe now descends through
+pointer layers (`mangle_binds_directly`) and enforces "cv may be added, never
+dropped" with `CvBits::covers`. (2) `call_arg_compatible`, the
+[over.match.viable] sieve for explicit template arguments, compares only
+class-family names and ignored pointee cv: `GIMPLE_CHECK2<const gassign *> (gs)`
+with `gs : const gimple *` accepted both `GIMPLE_CHECK2` templates
+(`gimple.h:98/104`) and took the non-const one first; the instantiated
+`gimple *` parameter then rejected the const argument inside
+`gimple_assign_lhs`. The sieve now vetoes a pointer pair whose target pointee cv
+does not cover the argument's. Both reproducers fail before and compile after,
+and the real-header probe (`coretypes.h`/`tree.h`/`gimple.h` plus
+`gimple_assign_lhs (g)`) reports the same error before (115 s) and rc 0 after.
+New cross-checked fixture `cc1_same_spelling_entities` (qualified
+`mode_iterator::start` call plus `GIMPLE_CHECK2<const gassign *>`) prints
+`7 35` on both compilers, and reverting only the native half reproduces the
+opt_mode error in `main`. All three TUs pass this family and stop at new
+independent errors: `c-cppbuiltin.cc` rc 1, 541 s, `global object
+'gt_ggc_r_gt_c_family_c_cppbuiltin_h' has a static initializer that is not
+representable at link time (dynamic initialization is not emitted); refusing to
+silently zero-initialize it`; `c-gimplify.cc` rc 1, 289 s, `undeclared tpl
+static access: test`; `c-pretty-print.cc` rc 1, 269 s, `conversion from
+'__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n0' to
+non-scalar type '__dcc_template_generic_wide_int_wide_int_storage' in
+initialization (使用点: pp_c_integer_constant)`. Gates: lib 3908 passed /
+2 ignored, integration 1782 passed / 6 ignored, fixtures green
+(`scanned=151`, `fixtures=1273`).

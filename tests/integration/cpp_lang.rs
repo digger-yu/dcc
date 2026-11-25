@@ -12358,6 +12358,28 @@ fn cpp_cc1_same_type_alias_arg() {
     cpp_gcc_cross_check("cpp-cc1-same-type-alias-arg", src);
 }
 
+/// 第 18 轮（续 17）: **同拼写两实体**的另两形 —— 重载可行性漏判。
+///
+/// 形状 1（`c-family/c-cppbuiltin.cc`）：`machmode.h:1115/1124` 的
+/// `mode_iterator::start` 重载对（模板 `start (opt_mode<T> *)` 与非模板
+/// `start (machine_mode *)`），实参 `opt_mode<scalar_float_mode> *`。修前
+/// `plain_overload_not_worse` 只比顶层 `Pointer`，把两支当同一族 ⇒ 模板不物化，
+/// 报 `invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *' to
+/// 'machine_mode *'`。
+///
+/// 形状 2（`c-family/c-gimplify.cc` / `c-family/c-pretty-print.cc`）：
+/// `gimple.h:98/104` 的 `GIMPLE_CHECK2 (gimple *)` / `(const gimple *)` 只差
+/// 所指 cv，调用点是 `gimple.h:2665` 的 `gimple_assign_lhs (const gimple *)`
+/// 体内 `GIMPLE_CHECK2<const gassign *> (gs)`。修前显式模板实参的可行性判据忽略
+/// pointee cv ⇒ 选中非 const 那支，随后 coerce 硬拒，报源与目标逐字相同的
+/// `invalid conversion from 'gimple *' to 'gimple *'`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_same_spelling_entities() {
+    let src = include_str!("../fixtures/cpp/cc1_same_spelling_entities.cpp");
+    cpp_gcc_cross_check("cpp-cc1-same-spelling-entities", src);
+}
+
 /// 第 18 轮（续 16）: **上下文关键字 `final` 作声明符名** ——
 /// 真源 `gcc/output.h:70` 的 `extern void final (rtx_insn *, FILE *, int);`。
 /// [lex.key]/1 把 `final`/`override` 定为「有特别含义的标识符」：只有

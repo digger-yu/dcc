@@ -9115,6 +9115,23 @@ pub fn call_arg_compatible(param: &MangleType, arg: &MangleType) -> bool {
     if type_key(param) == type_key(arg) {
         return true;
     }
+    // [conv.qual]/4 + [over.match.viable]/1: 指针转换**不许剥掉**所指的 cv ——
+    // `const T *` 交进 `T *` 没有隐式转换。下面那闸（以及 `record`）只比类族名，
+    // 忽略 pointee 的 cv，于是「仅差所指 cv」的同名模板重载在**显式模板实参**的
+    // 调用点会被判成同族可行、按登记顺序选中非 const 那一支；随后 `coerce_to`
+    // 才硬拒，报出源与目标逐字相同的 `invalid conversion`（GCC `gimple.h:98/104`
+    // 的 `GIMPLE_CHECK2 (gimple *)` / `GIMPLE_CHECK2 (const gimple *)`，两只 TU
+    // c-gimplify.cc / c-pretty-print.cc 的首错）。判据用既定真源 `CvBits::covers`：
+    // 加 cv 可以、剥 cv 不行，只否决确定不可行的一形。
+    if let (
+        MangleType::Pointer { to_cv: pcv, .. },
+        MangleType::Pointer { to_cv: acv, .. },
+    ) = (param, arg)
+    {
+        if !pcv.covers(*acv) {
+            return false;
+        }
+    }
     // D621 [conv.ptr]/1 + [over.match.viable]/1 的**标量那一侧**: 形参是标量而实参是指针 /
     // 数组 / `nullptr` ⇒ 这一格**确定不可行** —— 指针到整型 / 浮点 / `bool` 没有任何标准转换
     // (`bool` 那一条只在「语境转换」里成立, 函数实参不是那个语境)。

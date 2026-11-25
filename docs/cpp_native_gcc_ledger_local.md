@@ -3374,3 +3374,115 @@ struct S2 { void m (int (*p)(int) = nullptr); };
 * 括号声明符分支的默认实参（`int (&a)[N] = …`）本轮只由同一入口顺带覆盖，
   语料里未出现该形，因此没有独立夹具。
 
+### 第 18 轮（续 17）：同拼写两实体的另两形
+
+**症状**（续 16 登记的三只 TU 新首错，两族，都是「源与目标逐字相同 / 只差
+被指 cv」的转换拒绝）：
+
+```
+c-family/c-cppbuiltin.cc:    invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *'
+                             to 'machine_mode *' in call argument (使用点: c_cpp_builtins)
+c-family/c-gimplify.cc:      invalid conversion from 'gimple *' to 'gimple *' in call argument
+                             (使用点: gimple_assign_lhs)
+c-family/c-pretty-print.cc:  同一句
+```
+
+`DCC_CONV_TRACE` 打出的内部身份先把「两枚同名实体」这一假说排除：`gimple`
+那一族两侧都是**同一枚类**（`Class(847)`），真正差的是**被指 cv**
+（`rawsrc = Pointer { const, Class(847) }`、`rawdst = Pointer { 非 const,
+Class(847) }`）。`opt_mode<scalar_float_mode> *` 与 `machine_mode *` 也不是
+用户定义转换或别名层，而是**重载集里选错了候选**。
+
+**最小复现**（两形都 g++ rc=0；dcc 修前 rc=1，报上面同句）：
+
+```cpp
+/* (1) gcc/machmode.h:1115/1124 的 mode_iterator::start 重载对 */
+enum machine_mode { E_VOIDmode, M0 };
+enum scalar_float_mode { S0 };
+enum mode_class { MODE_FLOAT };
+template <typename T> struct opt_mode { };
+template <typename T> void start (opt_mode<T> *);
+void start (machine_mode *);
+void g () { opt_mode<scalar_float_mode> it; start (&it); }
+
+/* (2) gcc/gimple.h:98/104 的 GIMPLE_CHECK2 重载对（只差所指 cv） */
+struct gimple { int x; };
+struct gassign : public gimple { };
+template <typename T> struct is_a_helper { static T cast (const gimple *); };
+template <typename T, typename U> T as_a (U *p) { return is_a_helper<T>::cast (p); }
+template <typename T> T GIMPLE_CHECK2 (gimple *gs) { return as_a<T> (gs); }
+template <typename T> T GIMPLE_CHECK2 (const gimple *gs) { return as_a<T> (gs); }
+inline int lhs (const gimple *gs) {
+  const gassign *ass = GIMPLE_CHECK2<const gassign *> (gs);
+  return ass == 0;
+}
+```
+
+形状 (1) 的调用点写成真实的**限定名** `mode_iterator::start (&it, MODE_FLOAT)`
+（`c-cppbuiltin.cc:1386` 的 `FOR_EACH_MODE_IN_CLASS`）同样复现，故与裸名 /
+限定名无关。
+
+**根因**（两处，都在「候选可行性」这一面）：
+
+1. **`native.rs` 的逐参判据只比顶层类型**。`plain_overload_not_worse` 的
+   `arg_binds_directly` 对实参与形参都只剥到 `Pointer` 就按 `class_like()`
+   比较 —— 两侧都是指针 ⇒ 双双 false ⇒ 答「普通重载不劣」。D374 的闸据此把
+   **推导已成功**的模板候选放下（`DCC_TPL_DEBUG` 打出
+   `b-plain-wins name=start args=[p_t_opt_mode_scalar_float_mode]`），模板实例
+   根本不物化；sema 只剩 `start (machine_mode *)`，到绑定那一问才报转换拒绝。
+   指针的**所指**才是「是不是同一枚类」的关键。
+2. **`template.rs` 的显式模板实参可行性闸忽略被指 cv**。`call_arg_compatible`
+   只比类族名：`GIMPLE_CHECK2<const gassign *> (gs)`（`gs : const gimple *`）
+   把两枚只差 `const` 的同名模板都判可行，`find_map` 按登记顺序选中**非 const**
+   那支（`gimple.h:98` 在前）；实例形参是 `gimple *`，调用点随后在
+   `coerce_to` 硬拒 —— 源与目标逐字相同，只有 cv 不同。
+
+**修法**：
+
+* `src/cpp/native.rs`：`arg_binds_directly` 的末步抽成
+  [`Self::mangle_binds_directly`]，对 `Pointer/Pointer` **逐层**下到所指再判
+  （指针那一层顺带按 `CvBits::covers` 判「加 cv 可以、剥 cv 不行」）；非指针
+  形状保持旧的「类族名不同 ⇒ 普通重载明确更差」口径，判不出仍答「不劣」。
+* `src/cpp/template.rs`：`call_arg_compatible` 在 `type_key` 相等之后补一条
+  指针被指 cv 的可行性判据（`pcv.covers(acv)`），只否决确定不可行的「剥 cv」
+  一形；类族名比较与既有 D279/D374/D621 各支不动。
+
+**验证**：
+
+* 两形最小复现：g++ rc=0；dcc 修前 rc=1（上面两句），修后 rc=0。
+* 真实头文件探针（`config.h`/`system.h`/`coretypes.h`/`function.h`/
+  `basic-block.h`/`tree.h`/`gimple.h` + `gimple_assign_lhs (g)`）修前 115 秒
+  报同一句，修后 rc=0。
+* 新夹具 `cc1_same_spelling_entities`（一文件两形：限定名的
+  `mode_iterator::start` 调用 + `GIMPLE_CHECK2<const gassign *>` 调用）两个
+  编译器都打印 `7 35`。把 native 那半单独回退后，夹具在 `main` 处逐字复现
+  `invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *' to
+  'machine_mode *'` —— 两个形状都被钉住。
+
+**门禁**：lib 3908 passed（2 ignored，0 failed）/ integration 1782 passed
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1273`）；
+新增夹具一枚。
+
+**三只 TU 全部越过本族、停在各自新的独立错误**：
+
+* `c-family/c-cppbuiltin.cc` rc 1（541 秒）→
+  `global object 'gt_ggc_r_gt_c_family_c_cppbuiltin_h' has a static initializer
+  that is not representable at link time (dynamic initialization is not
+  emitted); refusing to silently zero-initialize it`；
+* `c-family/c-gimplify.cc` rc 1（289 秒）→
+  `undeclared tpl static access: test`；
+* `c-family/c-pretty-print.cc` rc 1（269 秒）→
+  `conversion from '__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n0'
+  to non-scalar type '__dcc_template_generic_wide_int_wide_int_storage' in
+  initialization (使用点: pp_c_integer_constant)`。
+
+**残留**：
+
+* 三只 TU 的新首错各属别的族（静态初始化的链接期落位 / 模板静态成员 `test`
+  的属主登记 / `wide_int` 存储类型的转换构造），本轮按「只修首错」未动。
+* 形状 (1) 的判据只下沉**一层**指针；更深指针层与数组退化的「普通重载是否
+  更差」仍按旧口径（保守，不误剪）。
+* `arg_binds_directly` 与 `call_arg_compatible` 现在各自持有一条指针 cv 判据
+  （前者供 D374 的闸、后者供 [over.match.viable]）；两者语义不同（「普通
+  重载更差」vs「没有隐式转换」），故未合并。
+
