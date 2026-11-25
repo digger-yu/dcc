@@ -121,7 +121,7 @@ fn d334_pick_partial_binds_trailing_pack() {
     for d in &decls {
         match d {
             CppDecl::Template { params, requires, decl, .. } => {
-                reg.register(params, requires, decl)
+                reg.register(params, requires, decl);
             },
             CppDecl::PartialSpec { params, pattern_text, decl, .. } => {
                 let names: Vec<String> = params.params.iter().map(|x| x.name.clone()).collect();

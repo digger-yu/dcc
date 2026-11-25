@@ -12166,6 +12166,21 @@ fn cpp_cc1_vec_safe_deduce() {
     cpp_gcc_cross_check("cpp-cc1-vec-safe-deduce", src);
 }
 
+/// 第 18 轮（续 8）: 函数模板实例体的落位按**定义点**, 不按首次声明点。
+/// `gcc/wide-int.h` 的 `wi::eq_p` 先在命名空间块里声明（:578）、类外定义在
+/// :2244, 两点之间重开的 `namespace wi` 块声明了 `eq_p_large`（:2104）。
+/// 实例体里的非限定名按定义点查找（[basic.lookup.unqual]）, 修前落位取「同名
+/// 首次出现」的声明锚点, 实例排到 `eq_p_large` 声明块之前 ⇒ 体内改写出的限定名
+/// `wi::eq_p_large` 在 sema 单遍登记里还不存在, 报
+/// `'eq_p_large' not found in qualified name (完整路径 wi::)`（c/c-typeck.cc、
+/// c-family/c-lex.cc、c-family/c-pretty-print.cc 三只 TU 的同一首错）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_namespace_tpl_body_lookup() {
+    let src = include_str!("../fixtures/cpp/cc1_namespace_tpl_body_lookup.cpp");
+    cpp_gcc_cross_check("cpp-cc1-namespace-tpl-body-lookup", src);
+}
+
 /// 第 18 轮（续 5）: 数组元素 cv 进 `CxxType::Array` —— `const T (*p)[N]`。
 /// [dcl.array]/1 把元素 cv 定为数组类型身份的一部分; 修前 `convert_type` 的
 /// `Qualified` 臂把它丢掉, `const int (*)[3]` 与 `int (*)[3]` 是同一个值 ⇒

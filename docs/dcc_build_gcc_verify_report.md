@@ -1504,3 +1504,37 @@ macros, and `c-family/c-common.cc` (rc 1, 501 s) at
 in a `poly-int.h` instance — all unrelated to this family. Gates: lib 3908
 passed / 2 ignored, integration 1769 passed / 6 ignored, fixtures green
 (`scanned=151`, `fixtures=1260`).
+
+Follow-up 8 (2026-11-25): three C front-end TUs stopped at one and the same
+message, `'eq_p_large' not found in qualified name (完整路径 wi::, 限定符解析为
+类别名 '<not a class>')` at use site
+`__dcc_tplfn_wi_eq_p_176_t_generic_wide_int_t_wide_int_ref_storage_n0_n1_int`
+(`c/c-typeck.cc`, `c-family/c-lex.cc`, `c-family/c-pretty-print.cc`).
+`gcc/wide-int.h` declares `wi::eq_p` inside a `namespace wi` block (`:578`),
+defines it out of namespace (`:2244`) and, between those two points, reopens
+`namespace wi` to declare `eq_p_large` (`:2104`); the instance body calls the
+unqualified `eq_p_large`, which two-phase lookup binds at the *definition*
+point. Two independent placement rules made that impossible. First, the
+registry kept only the anchor of the *first* declaration of a name
+(`set_anchor`'s `or_insert`), so a function template with a declaration and a
+later out-of-namespace definition was anchored at the declaration; the
+instance was thereby emitted before the reopened namespace block that declares
+`eq_p_large`. Second, declaration and definition were one emitted item, so
+D244's upper-bound (`caps`) propagated along the dependency edges
+(`cap[c] = cap[n]`) pulled that single item back to the consumer's position
+(459) even after the anchor had been corrected. The fix records a per-candidate
+anchor on `TemplateDecl` (the `prefer-def` choice is the definition) and
+splits the entity: a body-less declaration is emitted at the use point and
+stays subject to the `caps` chain, while the definition (body) is emitted
+detached (no call edge, no cap) at `max(definition anchor, use point)`; sema
+merges the pair as an ordinary prototype plus definition, exactly like the
+existing D288 twin. A new cross-checked fixture
+(`cc1_namespace_tpl_body_lookup`) reproduces the three-part shape and both
+compilers print `1 0 0 / 1 0 1`. All three TUs advance to their next
+independent errors: `c-family/c-lex.cc` (rc 1, 305 s) at
+`unknown class type: named_items (使用点: timer)`, `c-family/c-pretty-print.cc`
+(rc 1, 243 s) at `unsupported opaque declaration: tree
+get_continuation_for_phi (gphi *, ao_ref *, bool, …`, and `c/c-typeck.cc`
+(rc 1, 488 s) at `unsupported statement kind: OpaqueStmt(" (tree t =
+builtin_typetail; …")`. Gates: lib 3908 passed / 2 ignored, integration 1770
+passed / 6 ignored, fixtures green (`scanned=151`, `fixtures=1261`).
