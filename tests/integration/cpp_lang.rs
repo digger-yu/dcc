@@ -12181,6 +12181,22 @@ fn cpp_cc1_namespace_tpl_body_lookup() {
     cpp_gcc_cross_check("cpp-cc1-namespace-tpl-body-lookup", src);
 }
 
+/// 第 18 轮（续 9）: ctor 的 mem-init 里「`(T)` 是 C 风格转换还是括号表达式」
+/// 由「`)` 之后能否起手操作数」决定, 不能靠一张「`)` 后面不是分隔符」的否定
+/// 清单 —— `->` / `.` / `?` 这些只能跟在操作数后面的 token 会漏网。
+/// 真源 `gcc/calls.h:34-56` 的 `function_arg_info (tree type, bool named)`,
+/// 形参名 `type` 与全局 typedef 同名（`ensure_type_names` 收的全名集）,
+/// 修前 `: type (type), mode (… (type)->type_common.mode …)` 里 `(type)` 被
+/// 当成转换目标, 在 `->` 处报 `Unsupported("expression")`, 整个 ctor 降级
+/// `Opaque`, sema 硬报 `unparsable class member declaration in class
+/// 'function_arg_info'`（c-family/c-attribs.cc、c-family/c-warn.cc 的首错）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_ctor_param_typedef() {
+    let src = include_str!("../fixtures/cpp/cc1_ctor_param_typedef.cpp");
+    cpp_gcc_cross_check("cpp-cc1-ctor-param-typedef", src);
+}
+
 /// 第 18 轮（续 5）: 数组元素 cv 进 `CxxType::Array` —— `const T (*p)[N]`。
 /// [dcl.array]/1 把元素 cv 定为数组类型身份的一部分; 修前 `convert_type` 的
 /// `Qualified` 臂把它丢掉, `const int (*)[3]` 与 `int (*)[3]` 是同一个值 ⇒

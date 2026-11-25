@@ -2459,3 +2459,90 @@ int main () { return wi::early (1, 2) ? 1 : 0; }
   使用，仍会出现 `undeclared identifier`；当前语料未出现（调用点一律先看到纯
   声明）。
 
+
+### 第 18 轮（续 9）：ctor 形参首类型是指针 typedef
+
+**症状**：两只 TU 的首错逐字相同 —— `c-family/c-attribs.cc`、`c-family/c-warn.cc`：
+
+```
+error[E0500]: C++ native backend: native backend unsupported:
+  unparsable class member declaration in class 'function_arg_info':
+  (tree type, bool named)
+    : type (type), mode (((((enum tree_code) ((type))->base.code) == VECTOR_TYPE)
+      ? vector_type_mode (type) : (type)->type_common.mode)), named (named),
+      pass_by_reference (false)
+  {}
+  function_arg_info(前端无法解析这条成员声明, 它不会被登记成字段, …)
+```
+
+类本体在 `gcc/calls.h:34-56`，四枚构造函数里第三枚
+`function_arg_info (tree type, bool named)`。Opaque 原文从**形参表**起（不含类名），
+是因为 `capture_start` 取的是 `self.lex.pos` —— 预读的类名 token 已被词法化，
+起点落在它之后；失败成员就是这一枚 ctor。
+
+**最小复现**（g++ rc=0；修前 dcc 报同一句，类名 `A`）：
+
+```cpp
+struct S { int m; };
+typedef S type;                       // 与 libstdc++ `typedef T type;` 同形
+struct A {
+  S *p;
+  int q;
+  A (type *type) : p (type), q ((type)->m) {}   // 形参名 `type` 遮蔽同名 typedef
+};
+int main () { S s; s.m = 3; A a (&s); return a.q == 3 ? 0 : 1; }
+```
+
+**根因**（与「ctor 识别看参数类型」的假设相反，ctor 识别没参与）：
+
+1. 类内分发的 `Ident` + `(` 臂（`parse_member_decl` → `parse_ctor`）对四枚 ctor
+   一视同仁，不看形参；前两枚能过、第三枚不能过，差别不在识别而在
+   **mem-init 的实参表达式**。
+2. `parse_primary` 的「`(T)` 是 C 风格转换还是括号表达式」判据是
+   `ensure_type_names`（扫全文收 `typedef … NAME;`）之下的 `is_known_type_name`。
+   libstdc++ 的模板 typedef `typedef T type;` 把 `type` 收进全局全名集；而
+   `parse_ctor` 里 `note_body_param_names (&params)` 在
+   `parse_ctor_init_list` **之后**才调，mem-init 解析时形参 `type` 还没进
+   `value_name_scopes` ⇒ `(type)` 被判成 cast 检测。旧判据只说「`)` 之后
+   **不是** `;`/`,`/`)`/`}`/`:`/`]`」，`->` 不在其中 ⇒ 吞掉 `)` 后
+   `parse_unary` 在 `->` 处报 `Unsupported("expression")`，`parse_ctor_init_list`
+   冒泡 ⇒ 整条 ctor 降级 `Opaque` ⇒ sema D324 硬错。
+3. 同一张**否定清单**还漏 `.` / `?` / `=` 等「只能跟在操作数后面」的 token；
+   [expr.cast] 的判据是「`)` 之后是一枚 cast-expression」，清单永远列不全。
+
+**修法**：把这条判据从**预测清单**改成**试解析**——`(type-id)` 之后直接
+`parse_unary()`，成功才产 `CppExpr::Cast`；非致命失败不在此处上抛，落到既有的
+`*self = snap` 整盘回滚，按括号表达式重解。`snap` 本来就是 cast 检测前的完整
+快照，回滚路径与 D-fix 的 `(A<int>::p)` 同一条。ctor 识别、形参类型、类的形状
+一概未动；`;`/`,`/`)`/`}`/`:`/`]` 六个旧出口在试解析下必然失败，行为不变。
+
+**验证**：
+
+* 最小复现两编译器 rc=0 且输出一致；`(type) 3` 这类**真转换**、`(v).m`、
+  `(v) ? … : …` 一并交叉核对。
+* 头前缀复现（`#include config.h/system.h/coretypes.h/tree.h/calls.h` + `main`，
+  与 `c-attribs.cc` 同 flags）修前复现同一句，修后推进到
+  `unknown class type: CUMULATIVE_ARGS`（该前缀缺 target 头，属独立错误）。
+* `c-family/c-attribs.cc`：rc=1（370 秒），越过本族首错，下一处独立错误
+  `member 'length' not found`。
+* `c-family/c-warn.cc`：rc=1（324 秒），下一处独立错误
+  `cannot convert 'binary_op_rich_location *' to 'unsigned long' in call argument
+  (使用点: warn_tautological_bitwise_comparison)`。
+
+新夹具 `cc1_ctor_param_typedef` 走 `cpp_gcc_cross_check`，钉住
+`function_arg_info` 的四枚 ctor（含第三枚的 `(type)` / `((type))->` mem-init）、
+成员函数体里成员名与全局 typedef 同名的 `((type)->…)`、`(v).m` / `(v)?:` 两类
+后缀，以及 `(type) 3` 这种必须仍判成 cast 的正面形状；两编译器输出逐字一致。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1771 passed**
+（6 ignored，0 failed）/ fixtures 全绿（scanned=151、fixtures=1262）；新增夹具一枚。
+
+**残留**：
+
+* 本轮没有把 ctor 形参登记提前到 mem-init 之前（[class.base.init] 里形参本就在
+  作用域内）—— 修点选在 cast 判据这一侧，因为它同时覆盖成员函数体里「成员名
+  遮蔽全局 typedef」的同一形（`value_name_scopes` 只收形参/局部，不收成员）。
+  两张表各自的边界仍可能漏：`ensure_type_names` 的全文扫描会把任意
+  `typedef … type;` 收成全名集，`is_known_type_name` 只按作用域栈遮蔽。
+* 试解析失败的代价是每个「`(...)` 是括号表达式、`(` 内首 token 又长得像类型」
+  的位置多一次 cast 尝试 + 一次整盘克隆回滚（既有路径，未新增分配）。
