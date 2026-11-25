@@ -4574,7 +4574,20 @@ impl<'a> CppParser<'a> {
     /// 上下文关键字 `module` / `import` / `export` (非模块语法位置按标识符对待,
     /// 与 GCC 默认一致)。文本由 [`Self::expect_ident`] 回收。
     fn at_name_ident(&self) -> bool {
-        match &self.peek {
+        Self::tok_is_name_ident(self.peek.as_ref())
+    }
+
+    /// D1193: 同一张「名字位置」表的**按 token** 形态 —— 前瞻 (`peek_token_at`) 拿到的是
+    /// 值而非 `self.peek`, 分流判据因此必须能问一份 token 而不是游标。
+    ///
+    /// [lex.key]/1 + [class.virtual]/2: `final` / `override` 是「有特别含义的
+    /// **标识符**」, 只在 virt-specifier 位置 (`void f () final`) 是关键字;
+    /// 出现在声明符名位时 (`void final (int);` —— GCC `gcc/output.h:70` 的
+    /// 自由函数 `final`) 必须当标识符。只认 `TokKind::Ident` 的前瞻会把它
+    /// 判成「既不是函数也不是变量」, 整条声明降级 `CppDecl::Opaque`, sema 硬报
+    /// `unsupported opaque declaration`。
+    fn tok_is_name_ident(tok: Option<&CppTok>) -> bool {
+        match tok {
             Some(CppTok::C(Tok {
                 kind: TokKind::Ident,
                 ..
@@ -7264,13 +7277,9 @@ impl<'a> CppParser<'a> {
             }
             let name_pos = j;
             let name_tok = self.peek_token_at(name_pos);
-            let is_name_ident = matches!(
-                name_tok,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Ident,
-                    ..
-                }))
-            );
+            // D1193: 名字位置共用 [`Self::tok_is_name_ident`] —— 上下文关键字
+            // `final`/`override` 在这一位是标识符 (`extern void final (...);`)。
+            let is_name_ident = Self::tok_is_name_ident(name_tok.as_ref());
             // M30.2: 类外成员定义 `Ret Class::method(` / `Ret C::~C(` -
             // 名字段为 `Ident (:: [~] Ident)+ (` (析构中间带 ~)。
             // D11: 同一条文法链的**静态数据成员定义**形态 (`int V<T>::cnt = 0;`)
@@ -11522,6 +11531,13 @@ impl<'a> CppParser<'a> {
                     // 判 函数/函数指针/变量」的唯一入口, 不在这里另写第三份判据。
                     return self.parse_member_decl_qualified();
                 },
+                // D1193: 具名类型之后的 `final`/`override` 是**声明符名**
+                // ([lex.key]/1: 上下文关键字), 与第二 token 是 Ident 同形
+                // (`T final (int);`)。交 M52 唯一入口 (先吞类型再据后续 token 判形),
+                // 不在本分发器里另写一份判据。
+                Some(CppTok::Kw(CppKw::Final | CppKw::Override, _)) => {
+                    return self.parse_member_decl_qualified();
+                },
                 Some(CppTok::Kw(_, _)) => {
                     // 第二 token 是关键字: 可能是 `class operator+` (operator fn)
                     if self.is_operator_fn_start() {
@@ -11888,13 +11904,9 @@ impl<'a> CppParser<'a> {
             }
             // 此时 token[j] 应是 ident 函数名
             let name_tok = self.peek_token_at(j);
-            let is_fn = matches!(
-                name_tok,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Ident,
-                    ..
-                }))
-            ) && matches!(
+            // D1193: 与顶层同一张名字位置表 —— `final`/`override` 作成员函数名
+            // (`struct S { void final (); };`) 时是标识符。
+            let is_fn = Self::tok_is_name_ident(name_tok.as_ref()) && matches!(
                 self.peek_token_at(j + 1),
                 Some(CppTok::C(Tok {
                     kind: TokKind::LParen,
@@ -11992,13 +12004,9 @@ impl<'a> CppParser<'a> {
         }
         let tok1 = self.peek.clone();
         let is_operator = matches!(&tok1, Some(CppTok::Kw(CppKw::Operator, _)));
-        let is_fn = (matches!(
-            &tok1,
-            Some(CppTok::C(Tok {
-                kind: TokKind::Ident,
-                ..
-            }))
-        ) && matches!(
+        // D1193: 类型之后的名字位共用 [`Self::tok_is_name_ident`] ——
+        // `final`/`override` 在这里是标识符, 不是 virt-specifier。
+        let is_fn = (Self::tok_is_name_ident(tok1.as_ref()) && matches!(
             self.peek_token_at(1),
             Some(CppTok::C(Tok {
                 kind: TokKind::LParen,
@@ -14772,6 +14780,155 @@ impl<'a> CppParser<'a> {
         MangleType::qualified(cv, Box::new(ty))
     }
 
+    /// D1194: 形参默认实参 `= expr` 的**唯一消费点**。
+    ///
+    /// 旧行为 (M30.2) 是 depth-skip 直接丢弃值 —— 那是 deduce 少实参无法安全放宽
+    /// 的根因 (调用点拿不到缺省值 -> 补进去就是静默错值)。D111 改为**尝试解析**
+    /// 该赋值表达式: 成功且是「安全叶子」(字面量 / 不引用本函数形参的 Ident) 才记
+    /// `Some`, 供 deduce 放宽少实参并由 native 调用点补齐; 解析失败或复杂默认
+    /// (调用/成员/括号/引用形参等) 一律退回 depth-skip 并记 `None` (= 保守不放宽
+    /// -> 硬拒, 属安全假阴性, 绝不产生静默错值)。
+    ///
+    /// 为什么必须是**唯一**消费点: `parse_param_list` 里有三条声明符分支
+    /// (普通声明符 / 函数指针形参 `int (*p)(int)` / 括号声明符 `(&a)[N]`),
+    /// 后两条在 push 完形参后直接 `continue`。默认实参若只挂在普通分支尾,
+    /// `int (*p)(int) = nullptr` 的 `=` 就留在流里, 下一轮循环把它当类型起手 ⇒
+    /// `parse_mangle_type` 失败 ⇒ 整条声明降级 `CppDecl::Opaque`。实测真源
+    /// `gcc/tree-ssa-alias.h:157` 的 `bool (*)(edge, void *) = nullptr`
+    /// (c-family/c-gimplify.cc、c-family/c-pretty-print.cc 的首错)。
+    fn parse_param_default(&mut self, params: &[(String, MangleType)]) -> ParamDefault {
+        let mut out = ParamDefault::none();
+        if !matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Assign,
+                ..
+            }))
+        ) {
+            return out;
+        }
+        self.bump(); // =
+                     // 快照: parse_assignment 失败时回退 (词法 + 非词法状态一并还原,
+                     // 循本仓库 parse_member_decl_qualified 同款回滚约定, 消除 deferred_gt
+                     // 在投机解析里被 `>>` 拆分累加两次而未还原的残险)。
+        let saved_lex = self.lex.clone();
+        let saved_peek = self.peek.clone();
+        let saved_deferred_gt = self.deferred_gt;
+        let saved_nttp_angle_stop = self.nttp_angle_stop;
+        let parsed = match self.parse_assignment() {
+            Ok(e) => Some(e),
+            Err(_) => {
+                self.lex = saved_lex;
+                self.peek = saved_peek;
+                self.deferred_gt = saved_deferred_gt;
+                self.nttp_angle_stop = saved_nttp_angle_stop;
+                None
+            },
+        };
+        // D111(B-2) 安全叶子判定 —— 默认表达式会被 native **原样 append 到调用点**、
+        // 由调用方作用域求值, 故只有「与调用方作用域无关」的值才安全:
+        //   (1) 字面量 (Int/Float/Str) 本就上下文无关;
+        //   (2) 引用一个编译期整数常量 (枚举量 / `const int`) 的裸 Ident —— 在**声明
+        //       作用域**经 `int_const_value` 当场折成 `IntLit(值)` 再携带, 从而免疫调用
+        //       点同名遮蔽 (实测: 调用点若恰有同名局部 `int SIGNED=1`, 原样携带 Ident 会
+        //       把默认解析成 1 -> 静默错值; 折成字面量则恒等于声明值)。
+        // 引用本形参名 / 本模板非类型形参名 (`cur_nttp_names`) / `_`、非常量 Ident、
+        // 以及调用/成员/括号等复杂式一律 None = 保守不放宽 -> 硬拒, 绝不产生静默错值。
+        let consumed = parsed.is_some();
+        // D387: 完整表达式另存一半 —— 叶子判定不过不等于「这一位没有默认实参」,
+        // 只等于「D111 那条原样携带的路不认领它」。
+        let raw_default = parsed.clone();
+        let safe_default: Option<CppExpr> = match parsed {
+            Some(
+                e @ (CppExpr::IntLit(_)
+                | CppExpr::FloatLit(_)
+                | CppExpr::StrLit(_)
+                | CppExpr::TypedStrLit { .. }),
+            ) => Some(e),
+            Some(CppExpr::Ident(n)) => {
+                let shadows_param = params.iter().any(|(pn, _)| pn == &n);
+                let shadows_tmpl = self.cur_nttp_names.iter().any(|p| p == &n);
+                if n == "_" || shadows_param || shadows_tmpl {
+                    None
+                } else {
+                    self.int_const_value(&n).map(|v| CppExpr::IntLit(v as i64))
+                }
+            },
+            // [lex.bool]: `true`/`false` 在表达式层是 `Cast(Bool, IntLit(1/0))`
+            // (D64 用 Cast 壳保住 bool 类型身份, 不折成 int)。它仍是上面 (1)
+            // 说的**上下文无关字面量**: 原样追加到调用点只是多写一个
+            // `true`/`false`, 不引用任何名字。漏这一臂时 gcc/vec.h 的
+            // `vec_safe_reserve (… *&v, unsigned, bool exact = false)` 少给实参
+            // 被判「省略的形参没有默认」(D111 的元数闸只认 `has_leaf`),
+            // 候选全灭: `no matching function for call to 'vec_safe_reserve(…)'
+            // (c/c-parser.cc、c-family/c-common.cc 的首错)。
+            Some(e @ CppExpr::Cast(..)) => {
+                let bool_lit = matches!(
+                    &e,
+                    CppExpr::Cast(t, inner)
+                        if matches!(*t, MangleType::Bool)
+                            && matches!(**inner, CppExpr::IntLit(_))
+                );
+                if bool_lit { Some(e) } else { None }
+            },
+            _ => None,
+        };
+        match (consumed, safe_default) {
+            (_, Some(e)) => {
+                // parse_assignment 停在 `,` / `)` (均不消费), 循环尾的 Comma 分支照常处理。
+                out.leaf = Some(e);
+                out.raw = raw_default;
+            },
+            (true, None) => {
+                // 已消费但判定不安全 (或折叠失败): 默认表达式已被 parse_assignment 吃掉、
+                // 无法再 skip; `leaf` 记 None 即可 (deduce 不放宽)。self.peek 已停在 `,`/`)`, 无需再 skip。
+                // D387: 但 `raw` 要留下, sema 的调用点补齐靠它把 `= gv` / `= base()` /
+                // `= 2 + 3` 这一族在**声明作用域**里求出来。
+                out.raw = raw_default;
+            },
+            (false, _) => {
+                // 回退: 用旧的 depth-skip 把 `= ...` 消费到 `,`/`)`, 记 None。
+                let mut depth = 0i32;
+                while let Some(tt) = &self.peek {
+                    match tt {
+                        CppTok::C(Tok {
+                            kind: TokKind::LParen | TokKind::LBrace,
+                            ..
+                        }) => {
+                            depth += 1;
+                            self.bump();
+                        },
+                        CppTok::C(Tok {
+                            kind: TokKind::RParen,
+                            ..
+                        }) => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            self.bump();
+                        },
+                        CppTok::C(Tok {
+                            kind: TokKind::RBrace,
+                            ..
+                        }) => {
+                            depth -= 1;
+                            self.bump();
+                        },
+                        CppTok::C(Tok {
+                            kind: TokKind::Comma,
+                            ..
+                        }) if depth == 0 => break,
+                        _ => {
+                            self.bump();
+                        },
+                    }
+                }
+            },
+        }
+        out
+    }
+
     fn parse_param_list(&mut self) -> Result<Vec<(String, MangleType)>, CppParseError> {
         if !matches!(
             &self.peek,
@@ -14999,6 +15156,11 @@ impl<'a> CppParser<'a> {
                     Self::apply_param_top_cv(result, param_cv, array_adjusted),
                 ));
                 defaults.push(ParamDefault::none());
+                // D1194: 括号声明符同样可以带默认实参 (`int (&a)[N] = …`),
+                // 与普通/函数指针两条分支共用 [`Self::parse_param_default`]。
+                if let Some(slot) = defaults.last_mut() {
+                    *slot = self.parse_param_default(&params);
+                }
                 if matches!(
                     &self.peek,
                     Some(CppTok::C(Tok {
@@ -15108,6 +15270,12 @@ impl<'a> CppParser<'a> {
                         },
                     ));
                     defaults.push(ParamDefault::none());
+                    // D1194: 函数指针形参也可以带默认实参
+                    // (`int (*p)(int) = nullptr`)。旧写法此处直接落到 Comma 检查,
+                    // `=` 留在流里被下一轮当类型起手 ⇒ 整条声明降级 Opaque。
+                    if let Some(slot) = defaults.last_mut() {
+                        *slot = self.parse_param_default(&params);
+                    }
                     if matches!(
                         &self.peek,
                         Some(CppTok::C(Tok {
@@ -15149,145 +15317,12 @@ impl<'a> CppParser<'a> {
                 },
             ));
             defaults.push(ParamDefault::none());
-            // M30.2 / D111: 默认实参 `= expr`。
-            // 旧行为 (M30.2) 是 depth-skip 直接丢弃值 —— 那是 deduce 少实参无法安全放宽
-            // 的根因 (调用点拿不到缺省值 -> 补进去就是静默错值)。D111 改为**尝试解析**
-            // 该赋值表达式: 成功且是「安全叶子」(字面量 / 不引用本函数形参的 Ident) 才记
-            // `Some`, 供 deduce 放宽少实参并由 native 调用点补齐; 解析失败或复杂默认
-            // (调用/成员/括号/引用形参等) 一律退回 depth-skip 并记 `None` (= 保守不放宽
-            // -> 硬拒, 属安全假阴性, 绝不产生静默错值)。
-            if matches!(
-                &self.peek,
-                Some(CppTok::C(Tok {
-                    kind: TokKind::Assign,
-                    ..
-                }))
-            ) {
-                self.bump(); // =
-                             // 快照: parse_assignment 失败时回退 (词法 + 非词法状态一并还原,
-                             // 循本仓库 parse_member_decl_qualified 同款回滚约定, 消除 deferred_gt
-                             // 在投机解析里被 `>>` 拆分累加两次而未还原的残险)。
-                let saved_lex = self.lex.clone();
-                let saved_peek = self.peek.clone();
-                let saved_deferred_gt = self.deferred_gt;
-                let saved_nttp_angle_stop = self.nttp_angle_stop;
-                let parsed = match self.parse_assignment() {
-                    Ok(e) => Some(e),
-                    Err(_) => {
-                        self.lex = saved_lex;
-                        self.peek = saved_peek;
-                        self.deferred_gt = saved_deferred_gt;
-                        self.nttp_angle_stop = saved_nttp_angle_stop;
-                        None
-                    },
-                };
-                // D111(B-2) 安全叶子判定 —— 默认表达式会被 native **原样 append 到调用点**、
-                // 由调用方作用域求值, 故只有「与调用方作用域无关」的值才安全:
-                //   (1) 字面量 (Int/Float/Str) 本就上下文无关;
-                //   (2) 引用一个编译期整数常量 (枚举量 / `const int`) 的裸 Ident —— 在**声明
-                //       作用域**经 `int_const_value` 当场折成 `IntLit(值)` 再携带, 从而免疫调用
-                //       点同名遮蔽 (实测: 调用点若恰有同名局部 `int SIGNED=1`, 原样携带 Ident 会
-                //       把默认解析成 1 -> 静默错值; 折成字面量则恒等于声明值)。
-                // 引用本形参名 / 本模板非类型形参名 (`cur_nttp_names`) / `_`、非常量 Ident、
-                // 以及调用/成员/括号等复杂式一律 None = 保守不放宽 -> 硬拒, 绝不产生静默错值。
-                let consumed = parsed.is_some();
-                // D387: 完整表达式另存一半 —— 叶子判定不过不等于「这一位没有默认实参」,
-                // 只等于「D111 那条原样携带的路不认领它」。
-                let raw_default = parsed.clone();
-                let safe_default: Option<CppExpr> = match parsed {
-                    Some(
-                        e @ (CppExpr::IntLit(_)
-                        | CppExpr::FloatLit(_)
-                        | CppExpr::StrLit(_)
-                        | CppExpr::TypedStrLit { .. }),
-                    ) => {
-                        Some(e)
-                    },
-                    Some(CppExpr::Ident(n)) => {
-                        let shadows_param = params.iter().any(|(pn, _)| pn == &n);
-                        let shadows_tmpl = self.cur_nttp_names.iter().any(|p| p == &n);
-                        if n == "_" || shadows_param || shadows_tmpl {
-                            None
-                        } else {
-                            self.int_const_value(&n).map(|v| CppExpr::IntLit(v as i64))
-                        }
-                    },
-                    // [lex.bool]: `true`/`false` 在表达式层是 `Cast(Bool, IntLit(1/0))`
-                    // (D64 用 Cast 壳保住 bool 类型身份, 不折成 int)。它仍是上面 (1)
-                    // 说的**上下文无关字面量**: 原样追加到调用点只是多写一个
-                    // `true`/`false`, 不引用任何名字。漏这一臂时 gcc/vec.h 的
-                    // `vec_safe_reserve (… *&v, unsigned, bool exact = false)` 少给实参
-                    // 被判「省略的形参没有默认」(D111 的元数闸只认 `has_leaf`),
-                    // 候选全灭: `no matching function for call to 'vec_safe_reserve(…)'
-                    // (c/c-parser.cc、c-family/c-common.cc 的首错)。
-                    Some(e @ CppExpr::Cast(..)) => {
-                        let bool_lit = matches!(
-                            &e,
-                            CppExpr::Cast(t, inner)
-                                if matches!(*t, MangleType::Bool)
-                                    && matches!(**inner, CppExpr::IntLit(_))
-                        );
-                        if bool_lit { Some(e) } else { None }
-                    },
-                    _ => None,
-                };
-                match (consumed, safe_default) {
-                    (_, Some(e)) => {
-                        // parse_assignment 停在 `,` / `)` (均不消费), 循环尾的 Comma 分支照常处理。
-                        if let Some(slot) = defaults.last_mut() {
-                            slot.leaf = Some(e);
-                            slot.raw = raw_default;
-                        }
-                    },
-                    (true, None) => {
-                        // 已消费但判定不安全 (或折叠失败): 默认表达式已被 parse_assignment 吃掉、
-                        // 无法再 skip; `leaf` 记 None 即可 (deduce 不放宽)。self.peek 已停在 `,`/`)`, 无需再 skip。
-                        // D387: 但 `raw` 要留下, sema 的调用点补齐靠它把 `= gv` / `= base()` /
-                        // `= 2 + 3` 这一族在**声明作用域**里求出来。
-                        if let Some(slot) = defaults.last_mut() {
-                            slot.raw = raw_default;
-                        }
-                    },
-                    (false, _) => {
-                        // 回退: 用旧的 depth-skip 把 `= ...` 消费到 `,`/`)`, 记 None。
-                        let mut depth = 0i32;
-                        while let Some(tt) = &self.peek {
-                            match tt {
-                                CppTok::C(Tok {
-                                    kind: TokKind::LParen | TokKind::LBrace,
-                                    ..
-                                }) => {
-                                    depth += 1;
-                                    self.bump();
-                                },
-                                CppTok::C(Tok {
-                                    kind: TokKind::RParen,
-                                    ..
-                                }) => {
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                    depth -= 1;
-                                    self.bump();
-                                },
-                                CppTok::C(Tok {
-                                    kind: TokKind::RBrace,
-                                    ..
-                                }) => {
-                                    depth -= 1;
-                                    self.bump();
-                                },
-                                CppTok::C(Tok {
-                                    kind: TokKind::Comma,
-                                    ..
-                                }) if depth == 0 => break,
-                                _ => {
-                                    self.bump();
-                                },
-                            }
-                        }
-                    },
-                }
+            // D1194: 默认实参 `= expr` 的唯一消费点 (见
+            // [`Self::parse_param_default`]) —— 三种形参声明符形态
+            // (普通 / 函数指针 / 括号) 必须共用同一处, 否则早退的那两条分支
+            // 会把 `=` 留进流里。
+            if let Some(slot) = defaults.last_mut() {
+                *slot = self.parse_param_default(&params);
             }
             if matches!(
                 &self.peek,
@@ -38282,10 +38317,12 @@ mod toplevel_paren_disambiguation_tests {
         // 「什么错都吞」的分流探针臂（`Err(_)` + restore）在语法层一条都不许留：
         // 实测 `typedef __restrict char *cb;` 与 `__restrict int x;` 正是被这两臂把
         // 已经给出的拒绝答案丢掉的（其余位置的同一问登在台账 `D666`）。
+        // D1194: 默认实参的消费点已抽成 `parse_param_default`（缩进降一级），
+        // 那枚「解析失败就回滚」的探针臂仍在，只是从 20 空格变成 16 空格。
         assert_eq!(
             code.matches("Err(_) => {\n                        self.lex = saved_lex;")
                 .count()
-                + code.matches("Err(_) => {\n                    self.lex = saved_lex;")
+                + code.matches("Err(_) => {\n                self.lex = saved_lex;")
                     .count(),
             2,
             "D665: 模板形参与默认参那两枚探针臂是本站未收的射程（见台账 D666），\

@@ -12357,3 +12357,30 @@ fn cpp_cc1_same_type_alias_arg() {
     let src = include_str!("../fixtures/cpp/cc1_same_type_alias_arg.cpp");
     cpp_gcc_cross_check("cpp-cc1-same-type-alias-arg", src);
 }
+
+/// 第 18 轮（续 16）: **上下文关键字 `final` 作声明符名** ——
+/// 真源 `gcc/output.h:70` 的 `extern void final (rtx_insn *, FILE *, int);`。
+/// [lex.key]/1 把 `final`/`override` 定为「有特别含义的标识符」：只有
+/// virt-specifier 位置是关键字。修前顶层「函数 vs 变量」前瞻只认
+/// `TokKind::Ident`，`Kw(Final)` 在名字位被判成「既非函数亦非变量」⇒
+/// 整条降级 Opaque ⇒ `unsupported opaque declaration:  void final (…)`。
+/// 夹具同时钉住 virt-specifier 位（`int kind () final;`）仍是关键字。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_contextual_final() {
+    let src = include_str!("../fixtures/cpp/cc1_contextual_final.cpp");
+    cpp_gcc_cross_check("cpp-cc1-contextual-final", src);
+}
+
+/// 第 18 轮（续 16）: **带默认实参的函数指针形参** —— 真源
+/// `gcc/tree-ssa-alias.h:151-159` 的 `bool (*)(edge, void *) = nullptr`。
+/// 逐项二分后唯一致命项是这个默认实参：函数指针形参分支在 push 完形参后
+/// 直接 `continue`，`=` 留在流里被下一轮当类型起手 ⇒ 整条声明降级 Opaque ⇒
+/// `unsupported opaque declaration:  tree get_continuation_for_phi (…)`。
+/// 夹具的 `apply (3)` 钉住默认实参真的生效（否则形参不是空指针）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_unnamed_fnptr_param() {
+    let src = include_str!("../fixtures/cpp/cc1_unnamed_fnptr_param.cpp");
+    cpp_gcc_cross_check("cpp-cc1-unnamed-fnptr-param", src);
+}

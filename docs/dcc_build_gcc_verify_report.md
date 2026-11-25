@@ -1825,3 +1825,44 @@ lookup rule is still missing on non-template namespace-qualified definitions
 (`void wi::f (overflow_type *)` resolves its parameter globally, verified with a
 probe), class-scope alias owners (D1091 α/β/γ) are unchanged, and `NewArr`'s
 type spelling is still not collected.
+
+Follow-up 16 (2026-11-25): failure family E (`unsupported opaque declaration`)
+in three TUs, two distinct shapes. (1) `c-family/c-cppbuiltin.cc` stopped at
+`void final (rtx_insn *, FILE *, int);` (`gcc/output.h:70`): `final` and
+`override` are lexed as `CppTok::Kw`, and although `at_name_ident`/`expect_ident`
+already accept them as identifiers ([lex.key]/1, [class.virtual]/2: only the
+virt-specifier position is a keyword), four lookahead/dispatch sites each
+hand-copied a `TokKind::Ident` test — the top-level function-vs-variable
+lookahead, the class-scope builtin-type branch, `parse_member_decl_qualified`,
+and the second-token arm of the class-scope Identifier branch. A declaration
+whose declarator name is `final` matched neither the function nor the variable
+form and fell to the top-level recovery (`CppDecl::Opaque`). The name-position
+table is now a single token-level predicate (`tok_is_name_ident`, with
+`at_name_ident` delegating to it) read by all four sites, and the Identifier
+branch routes `Kw(Final|Override)` to the existing `parse_member_decl_qualified`
+entry (D1193). (2) `c-gimplify.cc` and `c-pretty-print.cc` both stopped at
+`get_continuation_for_phi (…)` (`gcc/tree-ssa-alias.h:151-159`). Bisection
+shows the unnamed reference parameter, the unnamed function-pointer parameter
+and an enumeration default all parse on their own; the only fatal spelling is a
+**function-pointer parameter with a default argument**
+(`bool (*)(edge, void *) = nullptr`). `parse_param_list` carried the default
+argument consumer only at the tail of the ordinary declarator branch; the
+function-pointer and parenthesized-declarator branches push the parameter and
+`continue` immediately, so `= nullptr` stayed in the stream, the next iteration
+treated `=` as a type start and the whole declaration degraded to Opaque. The
+consumer is now `parse_param_default(&params)` (same D111 safe-leaf / D387 raw
+semantics and the same depth-skip fallback) invoked by all three branches
+(D1194). Cross-checked fixtures `cc1_contextual_final` (overloaded free
+function `final`, `void *final (int)`, plus a `int kind () final;` control that
+proves the virt-specifier position still works) prints `42 7`, and
+`cc1_unnamed_fnptr_param` (the real declaration plus a default argument that
+must actually take effect) prints `4 8 10` on both compilers. All three TUs now
+pass family E and stop at new independent errors: `c-cppbuiltin.cc` rc 1,
+356 s, `invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *'
+to 'machine_mode *' in call argument (使用点: c_cpp_builtins)`;
+`c-gimplify.cc` rc 1, 282 s, and `c-pretty-print.cc` rc 1, 265 s, both
+`invalid conversion from 'gimple *' to 'gimple *' in call argument
+(使用点: gimple_assign_lhs)` — the same-spelling/two-entity family seen in
+follow-up 15, left for the next round. Gates: lib 3908 passed / 2 ignored,
+integration 1781 passed / 6 ignored, fixtures green (`scanned=151`,
+`fixtures=1272`).
