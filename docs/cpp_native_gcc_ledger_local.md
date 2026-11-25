@@ -2546,3 +2546,140 @@ int main () { S s; s.m = 3; A a (&s); return a.q == 3 ? 0 : 1; }
   `typedef … type;` 收成全名集，`is_known_type_name` 只按作用域栈遮蔽。
 * 试解析失败的代价是每个「`(...)` 是括号表达式、`(` 内首 token 又长得像类型」
   的位置多一次 cast 尝试 + 一次整盘克隆回滚（既有路径，未新增分配）。
+
+### 第 18 轮（续 10）：不完整嵌套类与类模板体外围名查找
+
+**症状**：三只 TU 的首错分成两族，逐字如下 ——
+
+```
+c-family/c-lex.cc、c-family/c-pch.cc:
+  unknown class type: named_items (使用点: timer)
+c-family/c-format.cc:
+  unknown class type: pool_allocator
+    (使用点: __dcc_template_object_allocator_format_wanted_type)
+```
+
+**族一：`gcc/timevar.h` 的不完整嵌套类**（c-lex / c-pch）
+
+真源 `class timer`：`:176` `class named_items;`（类体内的前向声明）、`:199`
+`named_items *m_jit_client_items;`、`:201` `friend class named_items;`。
+`named_items` 的完整定义只写在 `timevar.cc` 里，本 TU 永远看不到。
+
+最小复现（g++ rc=0）：
+
+```cpp
+class timer
+{
+public:
+  class named_items;
+private:
+  named_items *p;
+  friend class named_items;
+};
+int main () { return sizeof (timer) == sizeof (void *) ? 0 : 1; }
+```
+
+修前 dcc 报 `unparsable class member declaration in class 'timer'`（`class`
+拼写）；把前向声明改写成 `struct named_items;` 则报
+`unknown class type: named_items (使用点: timer)` —— 同一缺口的两个症状。
+
+**根因（三层，缺一不可）**：
+
+1. 类内分发器的「内联聚合定义」判据 [`CppParser::at_inline_aggr_def`] 只认
+   `struct`/`union` 的 `TokKind`；`class` 在 C++ 词法里是 `CppTok::Kw(CppKw::Class)`。
+   于是 `class Tag;` 走成员变量的类型位置：`parse_mangle_type` 吃掉 `class Tag`
+   后 `expect_ident` 撞 `;` ⇒ 整条降级 `Opaque` ⇒ sema D324 硬错。
+2. **主因**：即使走到已有的 opaque 聚合支（`struct Tag;`），那条
+   `Typedef{target: Class(Tag), name: Tag}`（与顶层 `struct X;` 同一编码）在类体这一支
+   只按**别名**处理 —— `convert_type(Class(Tag))` 此刻查不到（该名字还没进类作用域），
+   整条声明**静默消失**。后面任何裸名引用（`Tag *p;` / `friend`）就报
+   `unknown class type: Tag`。真源 TU 正是停在这一格。
+3. `parse_aggr_decl_impl` 的 opaque 支（无类体）返回时没有置
+   `aggr_def_terminated_by_semi`：`parse_member_var` 随后把**下一条成员开头的标识符**
+   当成它的声明符名，合成一枚按值字段（实测
+   `invalid use of incomplete type 'named_items' (字段 'named_items' of timer …)`）。
+   `struct Tag;` 紧跟 `Tag *p;` 就红在这一格。
+
+**修法**（三条各归各位）：
+
+* parser：类体分发器在 `!defines` 分支先判 `class/struct/union [attrs] Tag ;`
+  这一形（`skip_aggr_head_prefix_at(1)` 之后 Ident + `;`），直接交既有的 opaque 支
+  产出前向声明，并**只发这一条** —— 它已连同自己的 `;` 收尾，语法上没有声明符位
+  （[dcl.type.elab]/1），绝不能让后一条成员的标识符被吃成它的声明符。
+* sema：类成员 `CppDecl::Typedef` 的自指形（`target: Class(T)` 且 `T == name`）在
+  **第 0 遍**（数据成员之前）登记成**不完整嵌套类**：`register_class` + `pop_scope`，
+  与本函数顶层那条同名规则同一条路径；按**成员下标**记入 `hoisted`，第 3 遍不再走
+  （否则同一条声明登记两次）。同作用域已有同名符号时跳过 —— 冗余前向声明合法
+  （[dcl.type.elab]/1），重复符号会让 lookup 变歧义。
+* 边界守住 [basic.types]：前向声明只建符号，`ClassInfo::is_complete` 保持 false ⇒
+  指针 / 引用 / friend 合法，**按值**使用仍报 `invalid use of incomplete type`
+  （与 g++ 同判）。
+
+**族二：类模板实例体的外围名**（c-format）
+
+真源 `gcc/alloc-pool.h`：`:477` `typedef base_pool_allocator <memory_block_pool>
+pool_allocator;`，`:480` 起的 `object_allocator<T>` 有字段 `pool_allocator
+m_allocator;`；`c-family/c-format.cc:1882` 的
+`object_allocator <format_wanted_type> fwt_pool (…)` 把它实例化。
+
+最小复现（g++ 输出 `8 16 / 3 5 1`，修前 dcc 报同一句 `unknown class type:
+pool_allocator (使用点: __dcc_template_obj_int)`）：
+
+```cpp
+template <typename T> class obj;                     // 只需前置声明
+template <typename U> struct holder { obj<int> *p; int n; };  // 指针：不要求完整
+struct early_user { holder<char> *h; int q; };       // 早期使用点
+typedef base_alloc<block> pool_allocator;            // 夹在中间
+template <typename T> class obj
+{ public: pool_allocator m; T *v; };                 // 定义点才看得见那个别名
+```
+
+**根因**：`inst_point` 的落位 = `max(模板定义锚点, 使用点)` 是正确的（M51 的下界
+也在），但 D244 的落位**上界** `cap` 记的是**原始使用点**且沿依赖边下传：早期使用
+链（`early_user` → `holder<char>` 实例 → 它的指针字段 `obj<int>`）把 `obj<int>`
+的实例按到自己的模板定义点**之前**，早于 `pool_allocator` 那行 typedef。实例体里的
+非依赖名按 [temp.res]/1 + [basic.lookup.unqual] 应在**定义点**解析，而 sema 是单遍
+登记 —— 落到 typedef 之前就查不到。这正是「续 8」在**函数**模板上修过的同一条规则
+（实例体按定义点落位），类模板这一侧只是缺了那条下界。
+
+**修法**：`InstPoint` 新增 `def_floor`（= 该类实例所属模板的**定义锚点**，
+`0` = 无约束），由 `inst_point` 落账（锚点未登记的 `usize::MAX` 哨兵折成 0）；
+`finalize_out` 在应用 `caps` **之后**给 `CppDecl::Class` 实例加一条地板
+`eff = max(eff, def_floor)`。**只对类实例**：函数实例已在续 8 拆成「声明留在使用点 +
+定义取 `max(定义锚点, 使用点)`」，这里再压会把定义按回使用点、体里按定义点查找的
+名字重新不可见。
+
+**验证**：
+
+* 两枚夹具修前红、修后与 g++ 逐值一致：
+  `cc1_incomplete_nested_friend`（`class`/`struct` 两种前向声明 + 指针成员 +
+  friend + `sizeof` 矩阵，两编译器都打印 `16 16 / 0 1 1 0`）；
+  `cc1_tpl_body_enclosing_name`（上面的早期使用链，两编译器都打印
+  `8 16 / 3 5 1`）。
+* 头前缀探针：`timevar.h` 前缀（修前同句 `unknown class type: named_items
+  (使用点: timer)`）推进到 `unknown class type: child_map_t (使用点: timevar_def)`；
+  `alloc-pool.h` + `object_allocator<fwt>` 探针 rc=0。
+* 三只 TU 都越过本族首错，推进到各自下一处独立错误（如实转报，未修）：
+  `c-family/c-lex.cc` rc=1（411 秒）→ `member 'len' not found`；
+  `c-family/c-pch.cc` rc=1（286 秒）→ `undeclared identifier:
+  __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`；
+  `c-family/c-format.cc` rc=1（117 秒）→ 同一句
+  `undeclared identifier: __dcc_tplfn_operatorml_330_n1_ushort_int
+  (使用点: mode_to_bits)`。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1773 passed**
+（6 ignored，0 failed）/ fixtures 全绿（scanned=152、fixtures=1264）；新增夹具两枚。
+
+**残留**：
+
+* 三只 TU 的新首错（`member 'len' not found`、`__dcc_tplfn_operatorml_330_n1_ushort_int`
+  未声明）都是独立缺陷，本轮未修。
+* `timevar.h` 的 `timer` 在纯头前缀探针里还会撞 `unknown class type: child_map_t
+  (使用点: timevar_def)`：成员 typedef（`typedef hash_map<…> child_map_t;`）被
+  **嵌套类**的字段引用，而 D112 的提前登记只覆盖「本类自己的非静态数据成员」。真源
+  TU 里未出现（c-lex / c-pch 先遇到别的错），未改。
+* 类实例的落位地板只作用于顶层锚点轴；命名空间体内的下标轴（`eff_local`）没有同款
+  地板 —— 使用点落在命名空间体内、又被上界拉前到定义点之前的形状尚未在语料中出现。
+* 前向声明的登记以「当前类作用域里是否已有同名符号」判重；`friend class Tag;` 走
+  parser 的哨兵成员（`__dcc_friend_class__…`），只记名字、不建类符号，故友元声明在
+  前、前向声明在后的顺序没有语义差异。

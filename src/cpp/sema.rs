@@ -28841,6 +28841,25 @@ impl Sema {
                         hoisted_enums.push(idx);
                     }
                 }
+                // [dcl.type.elab]/1: 类体内的 `class X;` / `struct X;` **前向声明**
+                // (parser 编码为自指 `Typedef{target: Class(X), name: X}`) 也必须在
+                // 第 1 遍之前登记: 后面的任何成员都可能裸名引用 X (`X *m;` /
+                // `friend class X;` / 形参), 而第 1 遍 `convert_type` 只看得见此刻
+                // 已登记的符号。它不建体、不占布局, 提前登记不触碰 complete-class
+                // context。第 3 遍 (以及 D112 别名前置那圈) 对这条编码一律跳过,
+                // 唯一登记点就是这里 —— 与第 0 遍的嵌套类同一套「按下标去重」。
+                // 实测真源 GCC `gcc/timevar.h:176` 的 `class named_items;`: 不提前
+                // 登记时 `:199` 的 `named_items *m_jit_client_items;` 报
+                // `unknown class type: named_items (使用点: timer)`。
+                if let CppDecl::Typedef { target, name, .. } = member {
+                    if let MangleType::Class(tn) = target {
+                        if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
+                            let acc = self.member_access_of(class_decl, member);
+                            self.build_class_member(member, class_id, acc)?;
+                            hoisted.push(idx);
+                        }
+                    }
+                }
             }
             Ok(())
         })();
@@ -28894,8 +28913,8 @@ impl Sema {
                 if hoisted_tds.contains(name) || !td_needed.contains(name) {
                     continue;
                 }
-                // 前置声明占位 (`struct X;` 编码为 `Typedef{target:Class(X), name:X}`) 留给
-                // 第 3 遍按类符号处理, 不在本遍当别名登记。
+                // 前置声明占位 (`struct X;` 编码为 `Typedef{target:Class(X), name:X}`) 不是
+                // 别名: 它在第 0 遍已按**不完整嵌套类**登记 (见那里), 本遍不再按别名处理。
                 if let MangleType::Class(tn) = target {
                     if elaborated_tag_name(tn).unwrap_or(tn.as_str()) == name.as_str() {
                         continue;
@@ -30174,6 +30193,38 @@ impl Sema {
                             && t == name
                             && elaborated_tag_name(t).unwrap_or(t.as_str())
                                 == owner_name.as_str());
+                // [dcl.type.elab]/1: 类体内的 `class Tag;` / `struct Tag;` / `union Tag;`
+                // 是**嵌套类的前向声明** (parser 与顶层同形, 编码成
+                // `Typedef{target: Class(Tag), name: Tag}`, 见
+                // `parse_member_decl` 的「前向声明」臂)。它声明的是**一枚不完整的嵌套
+                // 类**, 不是别名: 登记别名会去 `convert_type(Class(Tag))` —— 此刻
+                // 该名字在作用域链上还不存在 ⇒ 转换失败, 整条声明**静默消失**,
+                // 后面 `Tag *p;` / `friend class Tag;` 的裸名于是查不到
+                // (`unknown class type: Tag`, 实测 GCC `gcc/timevar.h:176`+`:199`:
+                // `class named_items;` 与 `named_items *m_jit_client_items;`)。
+                // 登记路径与本函数顶层同名规则同一条 ([`Self::register_class`] +
+                // `pop_scope`, 见上面 `CppDecl::Typedef` 的顶层臂): 前向声明只建符号
+                // 与类作用域, `ClassInfo::is_complete` 保持 false ⇒ 按值使用照旧报
+                // `invalid use of incomplete type` (与 g++ 一致), 指针/引用/友元不需要。
+                // 同作用域已有同名符号时不再登记: 冗余声明合法 ([dcl.type.elab]/1),
+                // 重复符号会让 lookup 变歧义。`self_forward_decl` 是另一条规则
+                // (`typedef struct X X;` 指本类自己), 保持原样。
+                if !self_forward_decl {
+                    if let MangleType::Class(t) = target {
+                        let redundant = self
+                            .scopes
+                            .get(self.current_scope.0)
+                            .and_then(|s| s.lookup_local(name))
+                            .is_some_and(|syms| !syms.is_empty());
+                        if t == name && !redundant {
+                            let (_class_id, _class_scope) =
+                                self.register_class(name.clone(), access, &[]);
+                            // register_class push 了 class scope, 前向声明无成员需 pop
+                            self.pop_scope();
+                            return Ok(());
+                        }
+                    }
+                }
                 if !self_forward_decl {
                     if let Ok(ty) = self.convert_type(target) {
                         // `D535`: 类内嵌套别名 (`typedef const int kind;`) 与顶层别名同一承载。
