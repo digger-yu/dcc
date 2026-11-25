@@ -56,6 +56,11 @@ pub struct StaticObjectDef {
     /// D190 [basic.link]: 内部链接 (`static` 写的 / 匿名命名空间) ⇒ 本 TU 私有定义;
     /// 否则外部链接, 定义发强符号 `D`、声明发未定义引用 `U`。
     pub is_internal_linkage: bool,
+    /// 模糊链接 ([basic.link]/6 + [temp.inst]/1): 类模板实例的静态数据成员、
+    /// 类内 `constexpr` 初值 (C++17 隐式 inline) ⇒ 每个用到它的 TU 各发一份**同值**
+    /// 定义, 由链接器合并。发成强符号会让 cc1 这类多 TU 链接报
+    /// `multiple definition`。与函数侧 `CxxLinkage::Vague → is_weak` 同一投影。
+    pub is_vague_linkage: bool,
 }
 
 /// Lowering 结果
@@ -969,7 +974,10 @@ impl<'a> IrLowerer<'a> {
                             name,
                             ty,
                             is_extern_decl: sym.is_extern_decl,
-                            is_internal_linkage: sym.linkage == crate::cpp::sema::CxxLinkage::Internal,
+                            is_internal_linkage: sym.linkage
+                                == crate::cpp::sema::CxxLinkage::Internal,
+                            is_vague_linkage: sym.linkage
+                                == crate::cpp::sema::CxxLinkage::Vague,
                         });
                     }
                 }

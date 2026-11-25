@@ -12126,6 +12126,20 @@ fn cpp_cc1_constexpr_array_case() {
     cpp_gcc_cross_check("cpp-cc1-constexpr-array-case", src);
 }
 
+/// CC1 站: **类模板**的静态 constexpr 数组成员在运行期被读 (GCC
+/// `gcc/tree-core.h:2393-2408` 的 `tree_code_type_tmpl <0>::tree_code_type[…]`)。
+/// [class.static.data]/1 要求它是一枚有链接的对象; 修前实体发射只认类外定义,
+/// 类内初值这一形没有符号, lower 期落进「全局表查不到 ⇒ 分配栈槽」的旧兜底
+/// (`-S` 实测 `lea -48(%r13)`, 产物里既无符号也无 `.data`), 运行期读未初始化栈
+/// 内存 (最小复现 g++ `13` / dcc `165`, 每次运行不同)。夹具同时钉住非模板类的
+/// 对照列与实现 GCC 宏拼写 (`tree_code_type_tmpl <0>::tree_code_type[…]`)。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_static_constexpr_array_tpl() {
+    let src = include_str!("../fixtures/cpp/cc1_static_constexpr_array_tpl.cpp");
+    cpp_gcc_cross_check("cpp-cc1-static-constexpr-array-tpl", src);
+}
+
 /// CC1 站: `static const int sz = (int) sizeof (嵌套类);` —— 类模板与普通类两形。
 /// [class.mem]/6 的 complete-class context 不含静态数据成员初值, 初值只看得见
 /// **声明在它之前**的嵌套类; 修前嵌套类排在第 3 遍, 第 1 遍折初值时操作数不完整,
