@@ -12276,7 +12276,20 @@ fn collect_template_refs_from_expr(
                 collect_template_refs_from_type(a, done, out, Need::Deferred);
             }
         },
-        CppExpr::New(_, args) => {
+        // [expr.new]/4: `new T (...)` 的 T 必须**完整** —— 类型操作数是一个
+        // type-id 使用点, 与 `PlacementNew` 同一判据。旧写法 `New (_, args)` 只下钻
+        // 实参, 把**类型拼写**整枚丢掉: `new <别名>` 于是从不发出实例化请求 ——
+        // 真源 `gcc/debug.h:268`/`:274` 的 `new decl_to_instance_map_t (count)` 与
+        // `gcc/timevar.h` 的 `new child_map_t ()` 都是这一形, 被推迟的实例只剩
+        // 前向壳, 使用点报 `invalid use of incomplete type
+        // '__dcc_template_hash_map_p_c_tree_node_int_…'`。
+        // 拼写先经 [`mangle_type_from_text`] 编成结构化 `MangleType`; 别名穿透
+        // (`MangleType::Class` 臂) 与实例请求都交给
+        // [`collect_template_refs_from_type`], 不在这里另写一份名字解析 ——
+        // 别名只是另一个名字, 完整性要求穿透到它的目标 ([temp.inst]/2)。
+        CppExpr::New(ty, args) => {
+            let ty = mangle_type_from_text(ty);
+            collect_template_refs_from_type(&ty, done, out, Need::Complete);
             for a in args {
                 collect_template_refs_from_expr(a, done, out);
             }

@@ -12236,6 +12236,21 @@ fn cpp_cc1_instance_completeness() {
     cpp_gcc_cross_check("cpp-cc1-instance-completeness", src);
 }
 
+/// 第 18 轮（续 14）: **new 表达式的类型拼写与实例请求**。
+/// 真源 `gcc/debug.h:264` 的 `typedef hash_map<const_tree, int>
+/// decl_to_instance_map_t;` 与 `:268`/`:274` 的 `new decl_to_instance_map_t (count)`
+/// —— 别名在整个 TU 里只以 `new` 表达式按值使用。收集器那一臂旧写法是
+/// `CppExpr::New (_, args)`，把**类型拼写**整枚丢掉 ⇒ 从不请求
+/// `hash_map<…>` 的实例 ⇒ 使用点按 [expr.new]/4 报 `invalid use of incomplete
+/// type '__dcc_template_hash_map_p_c_tree_node_int_…'`（c-lex.cc / c-pch.cc 首错）。
+/// 夹具用 `sizeof (new T (…))` 钉住判定点：new 表达式不评值，但类型必须完整。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_new_alias_instance() {
+    let src = include_str!("../fixtures/cpp/cc1_new_alias_instance.cpp");
+    cpp_gcc_cross_check("cpp-cc1-new-alias-instance", src);
+}
+
 /// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
 /// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
 /// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
