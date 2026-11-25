@@ -2064,6 +2064,68 @@ impl TemplateRegistry {
         instantiated_class_name(&canon, &folded)
     }
 
+    /// 第 18 轮（续 12）[temp.type]/1: 把**合成实例类名**还原成它所指的
+    /// class-template-id。
+    ///
+    /// `native` 的 `index_class(Some(reg))` 会把实例类体里每一处类模板拼写折成
+    /// 实例名 (`replace_template_type`: `poly_int<1,long>` →
+    /// `Class("__dcc_template_poly_int_n1_long")`), `TplEnv` 里记下的成员/返回类型
+    /// 因此是**实例名**。而函数模板推导的模式一侧 (`td.decl` 的形参表) 永远停在
+    /// 书写形 `Template{poly_int,[N,C]}` —— 两边一个是类、一个是 template-id,
+    /// `collect_bindings_at` 没有可用的臂, 一个绑定也收不到。
+    ///
+    /// 实测: `maybe_ne (TYPE_VECTOR_SUBPARTS (…), TYPE_VECTOR_SUBPARTS (…))`
+    /// (`c-family/c-common.cc:1107`) 的两个实参都是 `poly_int<1,long>` 的实例名,
+    /// 四枚 `maybe_ne` 候选全体「推不出」⇒
+    /// `no matching function for call to 'maybe_ne(poly_int<1,long>, poly_int<1,long>)'`
+    /// (c-common.cc 的首错)。还原后 `N`/`C` 正常绑定, 实例与书写形那一侧同键
+    /// ([temp.type]/1: 别名/单态化换了写法, 类型没换)。
+    ///
+    /// 只认**身份账里对得上号**的名字 (生成它的那一次实例化就是唯一真源, 见
+    /// [`Self::instance_identity`]), 且必须能被 [`Self::declared_instance_name`]
+    /// 逐字复现 —— 任何对不上号的名字原样保留, 绝不按前缀猜属主或实参。
+    pub fn unfold_instance_type(&self, ty: &MangleType) -> MangleType {
+        match ty {
+            MangleType::Class(n) => match self.instance_identity.get(n) {
+                Some((primary, args)) if self.declared_instance_name(primary, args) == *n => {
+                    MangleType::Template {
+                        name: primary.clone(),
+                        args: args.clone(),
+                    }
+                },
+                _ => ty.clone(),
+            },
+            // 推导的入口类型常是 `const poly_int<…> &` —— 实例名可能嵌在引用 /
+            // 指针 / cv / 数组里, 逐层同构地还原。
+            MangleType::Pointer { to_cv, to } => {
+                MangleType::ptr_cv(*to_cv, Box::new(self.unfold_instance_type(to)))
+            },
+            MangleType::Reference { to_cv, to } => {
+                MangleType::lref_cv(*to_cv, Box::new(self.unfold_instance_type(to)))
+            },
+            MangleType::RvalueReference { to_cv, to } => {
+                MangleType::rref_cv(*to_cv, Box::new(self.unfold_instance_type(to)))
+            },
+            MangleType::Qualified { cv, to } => {
+                MangleType::qualified(*cv, Box::new(self.unfold_instance_type(to)))
+            },
+            MangleType::Array(t, n) => {
+                MangleType::Array(Box::new(self.unfold_instance_type(t)), *n)
+            },
+            MangleType::ArrayDyn(t, sz) => {
+                MangleType::ArrayDyn(Box::new(self.unfold_instance_type(t)), sz.clone())
+            },
+            MangleType::Function { ret, params } => MangleType::Function {
+                ret: Box::new(self.unfold_instance_type(ret)),
+                params: params.iter().map(|p| self.unfold_instance_type(p)).collect(),
+            },
+            MangleType::VariadicPack(p) => {
+                MangleType::VariadicPack(p.iter().map(|t| self.unfold_instance_type(t)).collect())
+            },
+            other => other.clone(),
+        }
+    }
+
     /// 注册偏特化
     pub fn register_partial(
         &mut self,
@@ -2966,8 +3028,14 @@ impl TemplateRegistry {
         // 边界被折成 `NonType(2)`。不折的话 `collect_bindings` 拿到的是未折的
         // `NtExpr`/`TplMember`, 与形参位的 `Class("NumValues")` 永远合不上 → 候选全体
         // 按「替换失败」剔除 → 调用点不被单态化 → 下游 `incomplete type`。
-        let call_arg_tys: Vec<MangleType> =
-            call_arg_tys.iter().map(|t| self.fold_arg(t, 0)).collect();
+        let call_arg_tys: Vec<MangleType> = call_arg_tys
+            .iter()
+            // 第 18 轮（续 12）: 先还原「实例类名 → class-template-id」再折叠。
+            // `TplEnv` 里的类型已经被 `index_class` 折成实例名 (见
+            // [`Self::unfold_instance_type`]), 不还原时 `poly_int<N,C>` 这类形参
+            // 一个绑定都收不到 (`maybe_ne` 全族候选被剔除)。
+            .map(|t| self.fold_arg(&self.unfold_instance_type(t), 0))
+            .collect();
         // 从函数参数类型推导: 形参类型中出现的形参名 ← 实参类型
         let fn_params: Vec<MangleType> = match &td.decl {
             CppDecl::FreeFn { params, .. } => params.iter().map(|(_, t)| t.clone()).collect(),
