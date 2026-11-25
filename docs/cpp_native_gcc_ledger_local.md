@@ -2683,3 +2683,118 @@ template <typename T> class obj
 * 前向声明的登记以「当前类作用域里是否已有同名符号」判重；`friend class Tag;` 走
   parser 的哨兵成员（`__dcc_friend_class__…`），只记名字、不建类符号，故友元声明在
   前、前向声明在后的顺序没有语义差异。
+
+### 第 18 轮（续 11）：成员 len/length 的查找缺口
+
+**症状**：两只 TU 的首错各缺一枚成员，且都**不带使用点** ——
+
+```
+c-family/c-lex.cc:      member 'len' not found
+c-family/c-attribs.cc:  member 'length' not found
+```
+
+**族一：基类链上那枚实例还只有壳（c-lex）**
+
+真源 `gcc/wide-int.h:1289` 的 `wide_int_storage::from`：
+
+```cpp
+static wide_int from (const wide_int_ref &x, unsigned int precision, signop sgn)
+{ … result.write_val (x.len), x.val, x.len, x.precision, precision, sgn … }
+```
+
+`wide_int_ref` = `generic_wide_int <wide_int_ref_storage <false> >`，`len` 落在
+三层继承的最底层 `wi::storage_ref`。
+
+用 `DCC_MEM_DEBUG`（本轮临时加在成员查找失败处）打出的现场：
+
+```
+[mem-debug] site=from class=__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1
+            name=len obj_ty=__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1
+[mem-debug]   complete=true bases=[__dcc_template_wide_int_ref_storage_n0_n1(false/0)]
+```
+
+即：派生实例完整，基类实例是一枚**壳**（`is_complete=false`、0 基类、0 成员）。
+现场不是「类里没有 len」，而是「沿基类链的走查在那一格断了」。
+
+落位证据（`DCC_TPL_DEBUG` + `DCC_DECL_ORDER`）：两枚实例的锚点都是 459
+（= `wide_int_storage::from` 这条**类外**成员定义，`ns=[]`），但
+`merge_instantiated` 的**让位**（D(opts-diagnostic) 的 1b：按 `class_deps`
+让到下沉类实例之后）把它们抬到声明流末尾（`ORDER` 下标 13401/13402，而
+`from` 的体在 476 附近）。于是 `from` 的体先建，两枚实例的完整定义还在后面，
+sema 单遍走到 `x.len` 时基类只有第一遍登记的壳。
+
+**根因**：成员查找沿基类链走（[class.member.lookup]/1），链上有一格没成体，
+走查就断在那一格；旧实现把「还没建」报成「没有这个成员」。这与
+`require_complete_type` 那段既有注释（`Incomplete *p; p->x;` 不能默默退化成
+`member 'x' not found`）是同一条纪律，缺的只是**基类链**这一半 —— 旧判据只看
+对象自身的类型，不看基类链。
+
+**修法**（全部在 sema，诊断/拉前一侧）：
+
+* 新增 `Sema::first_incomplete_base`：BFS（visited 防菱形）沿基类链交出第一枚
+  不完整基类的 `ClassId`，与 `first_incomplete_class` 同口径（交 id 不交文本）。
+* 新增 `Sema::member_missing_msg`：`member '{}' not found` 的**唯一**拼写处；
+  四个成员访问臂（`.` / `->` / `this->` / `.*` + `->*`）统一经它出口。链断在
+  不完整基类上时改报 `invalid use of incomplete type '<基类>'`。
+* 报法一改就接上既有的拉前链 `build_decl_lazy`（`incomplete_type_name_from_err`
+  → `class_decl_index`，`__dcc_template_*` 前缀在主循环也允许拉前）：先把那枚
+  基类实例的完整定义建出来，再重放本条声明，`x.len` 于是查得到。
+
+**族二：`<string>` 替身缺 `length ()`（c-attribs）**
+
+真源 `c-family/c-attribs.cc:5407` / `:5896`：
+
+```cpp
+if (!spec.length ())
+  return NULL_TREE;
+return build_string (spec.length (), spec.c_str ());
+```
+
+dcc 的 `<string>` 替身（`src/cpp/stdlib/headers/string`）只有 `size ()`，缺
+[string.accessors]/1 的 `length ()`（libstdc++ 里它就是 `return size ()`）。
+最小复现（g++ rc=0）：
+
+```cpp
+#include <string>
+int f (const char *p) { std::string s; s = p; return (int) s.length (); }
+```
+
+修前同一句 `member 'length' not found`。修法是替身补上这一枚（与 `size ()`
+同一个 C 运行时真源 `dccpp_string_size`），与既有的 `assign` / `find` /
+`rfind` / `substr` / `front` / `back` 一族同一姿态：**只补 GCC 语料真正用到的
+成员**，不扩面。
+
+**验证**：
+
+* 夹具 `cc1_member_len_lookup`（两形同壳，g++ 与 dcc 都打印 `7 7 7 32 8`）：
+  形一按真源摆出 `generic_wide_int<storage>` + `ref_storage<SE,HDP>` +
+  `wi::storage_ref` 三层链，成员体写在**类外**（`wide_int_storage::from` 的位置）；
+  形二用 unevaluated 的 `decltype (((std::string *) 0)->length ())` 钉住这枚
+  成员 —— 本夹具由 host `gcc` 链接（不带 libstdc++），`decltype` 不产生任何
+  `std::string` 运行期引用。
+* 修前判据（只回退 `<string>` 那一枚成员，不重建 dcc）：夹具立刻报
+  `member 'length' not found`；补回后 rc=0。`len` 那一半的真凭据是上面的
+  `DCC_MEM_DEBUG` 现场与两只 TU 的推进（见下）。
+* 两只 TU 都越过本族首错，推进到各自下一处独立错误（如实转报，未修）：
+  `c-family/c-lex.cc` rc=1（339 秒）→ `undeclared identifier:
+  __dcc_tplfn_wi_neg_p_174_t_generic_wide_int_t_wide_int_ref_storage_n0_n1
+  (使用点: print_dec_buf_size)`；
+  `c-family/c-attribs.cc` rc=1（481 秒）→ `undeclared identifier:
+  __dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`
+  （与 c-pch / c-format 同一句，独立缺陷）。
+
+**门禁**：lib **3908 passed**（2 ignored，0 failed）/ integration **1774 passed**
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1265`）；新增夹具一枚
+（`cc1_member_len_lookup`）。
+
+**残留**：
+
+* 两族的新首错都是独立缺陷，本轮未修。
+* 让位（1b）会把**类实例**抬到使用点之后：本轮只在诊断/拉前一侧兜住（sema
+  按需建那枚基类），没有动 `merge_instantiated` 的让位规则 —— 让位本身有它的
+  理由（下沉进命名空间体的类实例必须先成体）。另一条更靠上游的缺口仍在：
+  「基类实例晚于派生实例被请求」时，D239 那条 `deps` 边落空
+  （`instance_class_name` 此刻查不到 ⇒ `emit#27 派生 / emit#28 基类`），
+  同锚点内只剩后序位置决定先后。
+* `std::string` 替身里 `resize` / `operator[]` 同样缺席，但 c-attribs 的首错
+  已推进到别处（`mode_to_bits` 的 `operatorml`），按「只修首错」的纪律未扩面。

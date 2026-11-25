@@ -9338,6 +9338,55 @@ impl Sema {
         }
     }
 
+    /// [class.member.access]/2 + [class.member.lookup]/1: 成员查找沿**基类链**走查,
+    /// 链上任何一枚基类此刻还没成体, 那条走查就在那一格断了 —— 此时「类里没有
+    /// 这个名字」这个结论**不成立**, 报 `member 'x' not found` 是把「还没建」伪装成
+    /// 「不存在」。
+    ///
+    /// 实测 (`c-family/c-lex.cc` 首错): `gcc/wide-int.h:1289` 的
+    /// `wide_int_storage::from` 体里 `x.len` (`x` 是 `wide_int_ref` =
+    /// `generic_wide_int<wide_int_ref_storage<false,true>>`)。旧行为:
+    /// 派生实例按落位排在基类实例之前, 基类只剩一枚**壳** (无基类、无成员) ⇒
+    /// `member 'len' not found`; 而基类实例的完整定义就在本 TU 的声明流里
+    /// (只是排在后面), 报法一改, [`Self::build_decl_lazy`] 的拉前链就会先把
+    /// 那枚 `__dcc_template_*` 类建出来再重放本条声明。
+    ///
+    /// 只回答**第一枚**不完整的基类 (BFS, 防菱形环), 与
+    /// [`Self::first_incomplete_class`] 同口径: 交 `ClassId` 而不是文本, 名字
+    /// 只在拼诊断时取一次 ([`Self::incomplete_type_name`]), 不另造一份真源。
+    fn first_incomplete_base(&self, class_id: ClassId) -> Option<ClassId> {
+        let mut queue = std::collections::VecDeque::from([class_id]);
+        let mut seen = std::collections::HashSet::from([class_id]);
+        while let Some(cur) = queue.pop_front() {
+            let Some(info) = self.get_class_info(cur) else {
+                continue;
+            };
+            for b in &info.bases {
+                if seen.insert(b.class) {
+                    if !self.is_class_complete(b.class) {
+                        return Some(b.class);
+                    }
+                    queue.push_back(b.class);
+                }
+            }
+        }
+        None
+    }
+
+    /// `member 'x' not found` 的唯一拼写处: 沿基类链的走查被一枚不完整的基类
+    /// **截断**时改为如实报这一格 ([`Self::first_incomplete_base`] 的理由)。
+    /// 四个成员访问臂 (`Member` 覆盖 `.` / `->`，另有 `this->` / `.*` / `->*`)
+    /// 共用这一份判据, 各写一份就会在新增访问形态时漏掉一格。
+    fn member_missing_msg(&self, class_id: ClassId, name: &str) -> String {
+        match self.first_incomplete_base(class_id) {
+            Some(base) => format!(
+                "invalid use of incomplete type '{}'",
+                self.incomplete_type_name(base)
+            ),
+            None => format!("member '{}' not found", name),
+        }
+    }
+
     /// D449: [`Self::require_complete_type`] 的**同一趟**遍历, 但回答「哪一格不完整」
     /// (交出 `ClassId` 本身) 而不是错误文本 —— 推迟重查要按那一格查完整性与按值环路,
     /// 从错误串里回挖名字等于再造一份真源, 而且同名两个类时那一步是不可逆的。
@@ -13736,7 +13785,7 @@ impl Sema {
                     return Err(format!("ambiguous member '{}'", field_name));
                 }
                 if syms.is_empty() {
-                    return Err(format!("member '{}' not found", field_name));
+                    return Err(self.member_missing_msg(class_id, field_name));
                 }
                 let field_sym = syms[0];
                 let field_ty = self
@@ -13765,7 +13814,7 @@ impl Sema {
                     return Err(format!("ambiguous member '{}'", field_name));
                 }
                 if syms.is_empty() {
-                    return Err(format!("member '{}' not found", field_name));
+                    return Err(self.member_missing_msg(class_id, field_name));
                 }
                 let field_sym = syms[0];
                 let field_ty = self
@@ -14237,7 +14286,7 @@ impl Sema {
                     return Err(format!("ambiguous member '{}'", name));
                 }
                 if syms.is_empty() {
-                    return Err(format!("member '{}' not found", name));
+                    return Err(self.member_missing_msg(class_id, name));
                 }
                 let field_sym = syms[0];
 
@@ -14470,7 +14519,7 @@ impl Sema {
                     return Err(format!("ambiguous member '{}'", name));
                 }
                 if syms.is_empty() {
-                    return Err(format!("member '{}' not found", name));
+                    return Err(self.member_missing_msg(class_id, name));
                 }
                 let field_sym = syms[0];
 

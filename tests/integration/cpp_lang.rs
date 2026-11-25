@@ -12167,6 +12167,22 @@ fn cpp_cc1_tpl_body_enclosing_name() {
     cpp_gcc_cross_check("cpp-cc1-tpl-body-enclosing-name", src);
 }
 
+/// 第 18 轮（续 11）: 成员名 `len` / `length` 的查找缺口（两只 TU 的首错）。
+/// (1) 真源 `gcc/wide-int.h:1289` 的 `wide_int_storage::from` 体里 `x.len`
+/// (`x` 是 `wide_int_ref` = `generic_wide_int<wide_int_ref_storage<false,true>>`):
+/// 成员查找要沿三层继承走到底层 `wi::storage_ref`, 基类链上那一格还只有壳时
+/// 旧实现报 `member 'len' not found`（`c-family/c-lex.cc` 首错）。
+/// (2) 真源 `c-family/c-attribs.cc:5407` 的 `if (!spec.length ())`:
+/// dcc `<string>` 替身缺 [string.accessors]/1 的 `length ()`（`c-attribs.cc`
+/// 首错）。夹具用 unevaluated 的 `decltype` 钉住这枚成员, 因此 host `gcc`
+/// 链接（不带 libstdc++）也能对照。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_member_len_lookup() {
+    let src = include_str!("../fixtures/cpp/cc1_member_len_lookup.cpp");
+    cpp_gcc_cross_check("cpp-cc1-member-len-lookup", src);
+}
+
 /// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
 /// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
 /// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
