@@ -3486,3 +3486,99 @@ inline int lhs (const gimple *gs) {
   （前者供 D374 的闸、后者供 [over.match.viable]）；两者语义不同（「普通
   重载更差」vs「没有隐式转换」），故未合并。
 
+### 第 18 轮（续 18）：IS_ADHOC_LOC 展开后的 if 语句
+
+**登记的症状**：`build-dcc-cc1/log/c_c-decl.log`（11-24 23:29）、
+`c_c-parser.log`（23:35）与 `c_gimple-parser.log`（16:18）把
+`gcc/c/c-tree.h:201-207` 的
+
+```cpp
+if (EXPR_HAS_LOCATION (value))
+  return EXPR_LOCATION (value);
+else
+  return make_location (get_start (), get_start (), get_finish ());
+```
+
+记为整条 `OpaqueStmt(" ((((IS_ADHOC_LOC …")`。条件由 `line-map.h:599-611` 的
+`IS_ADHOC_LOC`、`input.h:193-195` 的 `LOCATION_LOCUS`、`tree.h:1325-1328` 的
+`EXPR_LOCATION` / `EXPR_HAS_LOCATION` 三层宏展开而成，形如
+`((IS_ADHOC_LOC (X)) ? get_location_from_adhoc_loc (line_table, X) : (X)) != 0`。
+
+**本轮实测：HEAD 上不复现。** 四项独立取证：
+
+* `c/c-decl.cc`、`c/c-parser.cc`、`c/gimple-parser.cc`、`c/c-typeck.cc` 四只 TU
+  在 HEAD（`53f266a3`，二进制与源码同源、`cargo build --release` 判定 fresh）
+  复跑，`DCC_PARSE_DEBUG=1` 下 `[stmt-recover]` 计数为 **0**；四份日志里
+  `IS_ADHOC_LOC` / `OpaqueStmt` 字样也为 0 —— 该语句解析干净，没有任何语句级
+  降级。
+* 把 `c-decl.cc` 的预处理产物（146,727 行）截到 `struct c_expr` 之后
+  （120,693 行）单独编译，同样零恢复。
+* 把日志里的展开文本**原样**抄成手写源（保留 `tree_code_type_tmpl <0>::
+  tree_code_type[(int) (…)]` 这一拼写）逐字通过，g++ / dcc 同值。
+* 回放 `30ccd0bb`（11-24 15:01，即 23:29 日志所在时点的 HEAD）重建后复跑
+  `c-decl.cc` 与 headers-only 探针，同样没有该恢复 —— 它的首错还是
+  `501b6e32` 之前的 `vec_safe_push` 族。
+
+⇒ 该 if 的解析缺口在更早的批次里已闭合；23:29 的日志出自更早的二进制（工作树
+在多次提交之间复用 `target/release/dcc` 时就会这样）。**本轮不改 `src/`**，只补
+一枚回归夹具把这个形状钉住。
+
+另记（引用「首错」时必须带构建来源）：native 发射函数体的顺序按 `HashMap`
+迭代，随机种子逐进程变化，同一 TU 的「首错」在两次运行间可以不同 —— 本轮
+`c-decl` 与 `c-parser` 同为 `… operatorcvb`，而 23:29 的记录是 OpaqueStmt。
+
+**新夹具**：`tests/fixtures/cpp/cc1_adhoc_loc_if.cpp` 按三层宏原样拼出该条件
+（`IS_ADHOC_LOC` 真/假两支、`CAN_HAVE_LOCATION_P` 假支、`set_error`），集成
+测试 `cpp_cc1_adhoc_loc_if` 走 `cpp_gcc_cross_check`；两编译器输出
+`42 / 2147483690 / 2147483756 / 2147483764 / 1 0`。
+
+**同轮发现（残留，未改）**：`TREE_CODE_CLASS` 在 gnu++14 下写作
+`tree_code_type_tmpl <0>::tree_code_type[(int) (CODE)]` —— **类模板的静态
+constexpr 数组成员**。dcc 把这种取下标整体当成一枚**未初始化的局部临时量**
+（`-S` 实证：`lea -48(%r13)` 之后再按下标寻址，产物里既无符号也无 `.data` 表），
+运行期读到 0；非模板类的同形（`struct S { static constexpr enum E v[] = …; }`）
+则正确发 `lea S_v(%rip)`。夹具若改用这一拼写，`EXPR_HAS_LOCATION` 恒 false、
+与 g++ 不同值（实测 g++ `7` / dcc `88`），故夹具改用 c++20 的
+`constexpr inline enum tree_code_class tree_code_type[]`（同一张表、同一语义；
+`tree-core.h:2395-2397` 在 `__cpp_inline_variables >= 201606L` 下正是这一支）。
+最小复现：
+
+```cpp
+enum E { A = 1, B = 2, C = 3 };
+template <int N> struct T { static constexpr enum E v[] = { A, B, C }; };
+template <int N> constexpr enum E T<N>::v[];
+int gi = 1;
+int idx_const () { return (int) T<0>::v[1]; }      /* g++ 2 / dcc 错值 */
+int idx_var (int i) { return (int) T<0>::v[i]; }
+const enum E *addr () { return T<0>::v; }
+int main () { return idx_const () + idx_var (gi) + (int) addr ()[2]; }
+```
+
+（g++ rc 7 / dcc rc 88。）这一环属 native 的静态数据发射；若在真 TU 里生效，
+`EXPR_P` 一类宏会全盘读错 —— 是下一位接手的头号目标（只影响运行期语义，
+不影响本轮的「编过」）。
+
+**四只 TU 的新首错**（HEAD，四只并行复跑）：
+
+* `c/c-decl.cc` rc 1（558 秒）→
+  `cannot convert '__dcc_template_std_unique_ptr_deferred_diagnostic' to 'int'
+  in built-in operator operand (使用点: operatorcvb)`；
+* `c/c-parser.cc` rc 1（582 秒）→ 与上一句**逐字相同**；
+* `c/c-typeck.cc` rc 1（750 秒）→ `invalid initialization of reference of type
+  'const __dcc_template_poly_int_n1___dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1 &'
+  from expression of type
+  '__dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n0'`；
+* `c/gimple-parser.cc` rc 1（793 秒）→ `no match for 'operator|=' (operand types
+  are '__dcc_template_generic_wide_int_wide_int_storage' and
+  '__dcc_template_generic_wide_int_wide_int_storage')`。
+
+**门禁**：lib 3908 passed（2 ignored，0 failed）/ integration 1783 passed
+（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1274`）；
+新增夹具一枚、集成测试一枚。
+
+**残留**：
+
+* 类模板静态 constexpr 数组成员的发射缺口（上面那枚最小复现），未在本轮改动。
+* 本轮无法把 23:29 的日志反推到产出它的那枚提交（只能确定 `30ccd0bb` 与 HEAD
+  都干净）；若要钉死闭合点，需逐枚重建回放，成本约 2.5 分钟/枚 + 2~8 分钟复测。
+
