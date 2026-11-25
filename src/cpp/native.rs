@@ -89,6 +89,12 @@ struct InstPoint {
     /// 这张表就是判「谁必须落在谁之后」的真源: 只有**确实依赖**某个下沉类实例的
     /// 实例才需要让位, 否则一让位就会把别的调用点甩到定义之前
     /// (`undeclared identifier: __dcc_tplfn_std_move_17_string`)。
+    ///
+    /// 第 18 轮（续 13）: **类实例**填的是**布局闭包** (基类 + 按值非静态数据成员,
+    /// 见 [`class_layout_dep_names`]), 不是完整的实例化依赖闭包 —— 成员函数签名 /
+    /// 体内调用都不要求那一格在类定义处完整; 用宽判据会把只有签名依赖的类实例抬到
+    /// 末尾重开的命名空间之后 (`invalid use of incomplete type
+    /// '__dcc_template_poly_int_n1_ulong'`, c-family/c-common.cc 首错)。
     class_deps: Vec<String>,
     /// 落位**下界** = 该实例所属模板的**定义锚点** (只有类实例用它, `0` = 无约束)。
     ///
@@ -3530,6 +3536,69 @@ impl<'a> TplResolver<'a> {
             class_closure[n] = acc;
         }
         let class_deps_of: Vec<Vec<String>> = class_closure;
+        // 第 18 轮（续 13）: **类实例**在 1b 让位时只认「布局依赖」。
+        //
+        // 上面那张闭包沿 `deps` 图 (实例化请求) 传递, 把「成员函数签名 / 体内调用」
+        // 也记成依赖; 而对**类定义**来说, 只有基类子句 ([class.derived]/1) 与按值的
+        // 非静态数据成员 ([class.mem]/1) 要求那一格**已完整**。宽判据的实测后果:
+        // c-family/c-common.cc 里 `poly_int<1,unsigned long>` 只在成员函数签名里
+        // 间接碰到沉进末尾 `namespace wi` 的 `extended_tree<N>`, 于是被 1b 整枚抬到
+        // 13189 (使用点 514 之后) ⇒ `invalid use of incomplete type
+        // '__dcc_template_poly_int_n1_ulong'`。真正需要让位的 (按值成员
+        // `generic_wide_int<extended_tree<N>>`) 仍会被下面的布局闭包抬过去。
+        //
+        // 与上面同一遍算齐: 先取每枚类实例的**直接**布局名 (基类 + 按值成员),
+        // 再按 `name -> 槽位` 做一遍到不动点的传递闭包。布局图无环 (按值环 =
+        // 无限大的对象), 但仍以迭代次数上界兜住异常输入。
+        let mut class_slot: HashMap<String, usize> = HashMap::new();
+        for (i, (_, _, d)) in self.out.iter().enumerate() {
+            if let CppDecl::Class(c) = d {
+                class_slot.entry(c.name.clone()).or_insert(i);
+            }
+        }
+        let mut layout_deps_of: Vec<Vec<String>> = self
+            .out
+            .iter()
+            .map(|(_, _, d)| {
+                let mut v = Vec::new();
+                if let CppDecl::Class(c) = d {
+                    class_layout_dep_names(c, &mut v);
+                }
+                v.sort();
+                v.dedup();
+                v
+            })
+            .collect();
+        for _round in 0..layout_deps_of.len() {
+            let mut changed = false;
+            for n in 0..layout_deps_of.len() {
+                let mut add: Vec<String> = Vec::new();
+                for nm in &layout_deps_of[n] {
+                    let Some(&s) = class_slot.get(nm.as_str()) else {
+                        continue;
+                    };
+                    if s == n {
+                        continue;
+                    }
+                    for t in &layout_deps_of[s] {
+                        if !layout_deps_of[n].contains(t) && !add.contains(t) {
+                            add.push(t.clone());
+                        }
+                    }
+                }
+                if !add.is_empty() {
+                    changed = true;
+                    add.sort();
+                    add.dedup();
+                    layout_deps_of[n].extend(add);
+                    layout_deps_of[n].sort();
+                    layout_deps_of[n].dedup();
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut eff: Vec<usize> = self.out.iter().map(|(a, _, _)| *a).collect();
         // 命名空间链内的落位下标同样要按依赖收紧 (同一容器里的两个实例若互为
         // 依赖, 被依赖者的体内下标必须不大于依赖者), 否则下面按体内下标的稳定
@@ -3710,7 +3779,14 @@ impl<'a> TplResolver<'a> {
                 *local = eff_local[n];
             }
             // D(opts-diagnostic): 挂上这枚实例直接依赖的类实例名 (见上)。
-            p.class_deps = class_deps_of[n].clone();
+            // 第 18 轮（续 13）: 类实例用**布局闭包** (基类 + 按值成员), 其余
+            // (函数 / 构造 / 析构实例) 仍用传递类实例闭包 —— 后者的体确实会用到
+            // 依赖类, 而「声明留在使用点」的孪生体规则已经在 1b 里兜住那一侧。
+            p.class_deps = if matches!(&d, CppDecl::Class(_)) {
+                layout_deps_of[n].clone()
+            } else {
+                class_deps_of[n].clone()
+            };
             slot_ids.push(n);
             out.push((eff[n], p, d));
         }
@@ -3885,14 +3961,19 @@ impl<'a> TplResolver<'a> {
     /// 命名空间**外面**去, 而它的形参类型 (`wi` 的限定拼写) 只在 `N` 里解析得到。
     /// 无链时 (源类就在顶层) 才动 `top`。
     fn fn_inst_point(&self, def_anchor: usize) -> InstPoint {
-        // D204: 结算轮 (`apply_deferred_static_member_tpl`) 里新产出的函数实例只被
-        // 这一遍走查的声明调用, 落位必须**早于调用者**。`def_anchor` 是成员模板的
-        // 注册锚点 (源声明位置), 它常常晚于调用点所在实例, 拿它当 POI 会把定义排到
-        // 调用者之后 ⇒ `undeclared identifier: __dcc_tplfn_…`。按 [temp.point]/1
-        // 退回使用点: `merge_instantiated` 的 `a <= i` 会把实例插到调用者那一格之前。
-        if self.in_deferred_pass {
-            return self.point.clone();
-        }
+        // 第 18 轮（续 13）: 结算轮 (`apply_deferred_static_member_tpl` /
+        // 成员体 drain) 新产出的函数实例**不再**整枚退回使用点。
+        //
+        // 旧 D204 规则的前提是「声明与定义是同一项」: 定义排在调用者之后就会变成
+        // `undeclared identifier: __dcc_tplfn_…`。现在 [`Self::ensure_fn_instance`]
+        // 已经按 [dcl.fct]/6 在使用点留一枚 `make_decl_only` 的**声明孪生体**, 调用点
+        // 只要声明; 定义体必须按 [temp.res]/1 + [temp.point]/1 落在
+        // `max(模板定义锚点, 使用点)`, 否则体内用到的、定义在两者之间的名字在 sema
+        // 单遍登记里还不存在 —— 实测 c-family/c-common.cc 的
+        // `maybe_ne<1, unsigned long>` 正是在一枚类实例的成员体里被请求的
+        // (锚点 459), 退回使用点后 `a.coeffs[…]` 报 `invalid use of incomplete type
+        // '__dcc_template_poly_int_n1_ulong'` (类实例最早只能落在模板定义点 514)。
+        //
         // D204: 实例成员模板候选的限定名 (`__dcc_template_…::f`) 不是源声明名,
         // `TemplateRegistry::anchor_of` 答 `usize::MAX` (「表里没有」)。直接拿它当
         // POI 会把函数定义扔到 TU 末尾、排在调用点之后, sema 于是报
@@ -3903,20 +3984,23 @@ impl<'a> TplResolver<'a> {
             return self.point.clone();
         }
         if !self.in_class_ctx {
-            let p = self.inst_point(def_anchor);
-            // D(sp): 调用点本身落在一枚**已产出实例**里时 (`current_out` 有值),
-            // 被调函数定义不许排到它之后 —— 定义锚点是成员模板的源声明位置, 可能
-            // 比调用者所在实例更靠后, 于是 `undeclared identifier: __dcc_tplfn_…`
-            // (实测 spellcheck.cc 的
-            // `wi::get_binary_precision_163_…` → `int_traits<…>::get_binary_precision_749_…`)。
-            // 顶层锚点钳回调用者那一格, 由 `merge_instantiated` 的 `a <= i` 插到
-            // 调用者之前; 命名空间链不动 (那是另一条轴)。
-            if self.current_out.is_some() && p.top > self.point.top {
-                let mut p = p;
-                p.top = self.point.top;
-                return p;
-            }
-            return p;
+            // 第 18 轮（续 13）: 这里**不再**把定义锚点钳回调用者那一格。
+            //
+            // 旧 D(sp) 规则 (调用点落在一枚已产出实例里时把 `top` 压回
+            // `self.point.top`) 写在 D(anchor-cand) 的声明/定义拆分**之前**: 那时
+            // 定义与声明是同一项, 定义排在调用者之后就会变成
+            // `undeclared identifier: __dcc_tplfn_…` (实测 spellcheck.cc 的
+            // `wi::get_binary_precision_163_…`)。现在 [`Self::ensure_fn_instance`]
+            // 会按 [dcl.fct]/6 先在使用点留一枚 `make_decl_only` 的**声明孪生体**,
+            // 调用点只要声明; 定义则按 [temp.res]/1 + [temp.point]/1 落在
+            // `max(模板定义锚点, 使用点)`。再钳回使用点会让**定义体**排在定义锚点
+            // 之前, 体内用到的、定义在两者之间的名字在 sema 单遍登记里还不存在 ——
+            // 实测 c-family/c-common.cc:
+            // `maybe_ne<1, unsigned long>` 被一枚锚点 459 的实例请求, 而
+            // `poly_int<1, unsigned long>` 的模板定义锚点是 514; 钳回 459 后函数体
+            // 里的 `a.coeffs[…]` 报 `invalid use of incomplete type
+            // '__dcc_template_poly_int_n1_ulong'`。
+            return self.inst_point(def_anchor);
         }
         let mut raised = self.point.clone();
         match raised.ns.first_mut() {
@@ -4472,6 +4556,13 @@ impl<'a> TplResolver<'a> {
             if let Some(ns) = self.reg.instance_outer_ns(&inst_name) {
                 self.fn_inst_outer_ns.insert(inst_name.clone(), ns);
             }
+            // [basic.scope.pdecl]/7 + [dcl.type.elab]/2: 实参里书写的
+            // elaborated-type-specifier (`array_slice<const struct S *const>`) 声明了
+            // 那枚 tag, 但身份折叠把 tag 关键字剥掉了 (见
+            // [`redecorate_elaborated_args`]), 实例体里的成员类型只剩裸名。这里把
+            // 书写形态恢复回**交给 sema 的那一份** (`inst`), 环境的字段表 (`index_class`
+            // 已在上面登记) 保持折叠后的裸名 —— 身份换算两侧都剥 tag, 不会分裂实体。
+            inst = redecorate_elaborated_args(inst, &raw_args);
             let point = self.inst_point(anchor);
             // D307: 请求来自类实例的成员体 ⇒ 走反向边 (包围类在前)。
             self.body_derived = self.class_request_from_body();
@@ -4764,9 +4855,17 @@ impl<'a> TplResolver<'a> {
             //    声明在 :578、定义在 :2244, 而 :2102 才声明 `eq_p_large`; 实例被
             //    按回 459 时体内那句 `wi::eq_p_large` 在 sema 单遍登记里还不存在,
             //    报 `'eq_p_large' not found in qualified name`)。
+            // 第 18 轮（续 13）: 「定义落得比使用点晚」必须按**两条轴分别**判 ——
+            // 旧写法把 (top, 体内下标) 当元组比较, 而定义端锚点更靠后时
+            // `fn_inst_point` 会**清空**命名空间链 (`ns = []`), `None < Some(k)` 于是
+            // 让 `(更晚的 top, None) > (更早的 top, Some(k))` 判成 false: 既不补声明
+            // 孪生体, 定义又被排在调用点之后 (`undeclared identifier: __dcc_tplfn_…`)。
+            // 先比顶层锚点, 相等时才比体内下标。
             let def_after_use = anchor == usize::MAX
-                || (point.top, point.ns.first().map(|(_, l)| *l))
-                    > (self.point.top, self.point.ns.first().map(|(_, l)| *l));
+                || point.top > self.point.top
+                || (point.top == self.point.top
+                    && point.ns.first().map(|(_, l)| *l)
+                        > self.point.ns.first().map(|(_, l)| *l));
             let (out_idx, body_idx) = if def_after_use {
                 let mut decl_only = renamed.clone();
                 make_decl_only(&mut decl_only);
@@ -13940,6 +14039,122 @@ fn dedup_instance_decls_by_class(
             _ => true,
         })
         .collect()
+}
+
+/// 收集模板实参里**以 elaborated-type-specifier 书写**的类名 (`Box<struct S>` 里的
+/// `struct S`): 交出 (`裸名`, `书写形态`) 对, 供
+/// [`redecorate_elaborated_args`] 把这层拼写恢复回实例体。
+fn collect_elaborated_class_args(ty: &MangleType, out: &mut Vec<(String, MangleType)>) {
+    match ty {
+        MangleType::Class(n) => {
+            if let Some(bare) = crate::cpp::sema::elaborated_tag_name(n) {
+                if !bare.is_empty() && !out.iter().any(|(b, _)| b == bare) {
+                    out.push((bare.to_string(), ty.clone()));
+                }
+            }
+        },
+        MangleType::Pointer { to, .. }
+        | MangleType::Reference { to, .. }
+        | MangleType::RvalueReference { to, .. }
+        | MangleType::Qualified { to, .. }
+        | MangleType::Complex(to)
+        | MangleType::Array(to, _)
+        | MangleType::ArrayDyn(to, _) => collect_elaborated_class_args(to, out),
+        MangleType::Function { ret, params } => {
+            collect_elaborated_class_args(ret, out);
+            for p in params {
+                collect_elaborated_class_args(p, out);
+            }
+        },
+        MangleType::Template { args, .. } | MangleType::TplMember { args, .. } => {
+            for a in args {
+                collect_elaborated_class_args(a, out);
+            }
+        },
+        MangleType::VariadicPack(p) => {
+            for a in p {
+                collect_elaborated_class_args(a, out);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// [basic.scope.pdecl]/7 + [dcl.type.elab]/2: 模板实参里书写的 elaborated-type-specifier
+/// (`Box<struct S>`) 在**书写点**所在的命名空间引入一枚 (不完整的) 类声明。
+///
+/// native 单态化为了类型身份把 tag 关键字折掉了 (`fold_args` / `type_key` 都剥, 两者
+/// 一致), 于是实例体里的成员类型只剩裸名 `Class("S")`; 本 TU 若**从没有别处**声明过
+/// `S` (GCC `target.h:169` 的 `array_slice<const struct scoped_attribute_specs *const>
+/// attribute_table;`, `scoped_attribute_specs` 的定义在 `attribs.h`, 而
+/// `c-family/c-pch.cc` 并不包含它), sema 构建实例体时只能报
+/// `unknown class type: S (使用点: __dcc_template_Box_…)`。
+///
+/// 修法只把**书写形态**里那层拼写恢复回实例体: 身份换算仍走 [`type_key`] (剥 tag),
+/// 实例名与实体不变; sema 的 `Class` 臂原本就有 [dcl.type.elab] 「首次引入 tag ⇒ 登记
+/// 不完整类」那条路 (`convert_type_inner`), 认得的正是这个拼写。按值使用仍要求完整
+/// ([basic.types]), 与 g++ 同判。
+fn redecorate_elaborated_args(d: CppDecl, raw_args: &[MangleType]) -> CppDecl {
+    let mut elab: Vec<(String, MangleType)> = Vec::new();
+    for a in raw_args {
+        collect_elaborated_class_args(a, &mut elab);
+    }
+    if elab.is_empty() {
+        return d;
+    }
+    let names: Vec<String> = elab.iter().map(|(n, _)| n.clone()).collect();
+    let tys: Vec<MangleType> = elab.iter().map(|(_, t)| t.clone()).collect();
+    crate::cpp::template::substitute_decl(&d, &names, &tys, None)
+}
+
+/// 第 18 轮（续 13）: 一个**类型**里按值出现的类实例名 —— 即「这一格必须完整」
+/// 的那一份 ([class.mem]/1 + [basic.types])。
+///
+/// 指针 / 引用 / 函数类型一律**不**下钻: 它们不要求所指完整, 因此不构成
+/// 「谁必须排在谁之前」的约束。数组元素与顶层 cv 仍是按值存储
+/// ([dcl.array]/2), 继续下钻。实例化后的成员类型可能还停在 template-id 形态
+/// (折叠在 `replace_template_types_in_decls` 才做), 其登记名就是实例名。
+fn collect_layout_class_names(ty: &MangleType, out: &mut Vec<String>) {
+    match ty {
+        MangleType::Class(n) => out
+            .push(crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n).to_string()),
+        MangleType::Qualified { to, .. }
+        | MangleType::Array(to, _)
+        | MangleType::ArrayDyn(to, _) => collect_layout_class_names(to, out),
+        MangleType::Template { name, args } => {
+            out.push(crate::cpp::template::instantiated_class_name(name, args))
+        },
+        _ => {},
+    }
+}
+
+/// 一个类定义的**布局依赖**名集合: 基类子句 ([class.derived]/1) + 每个按值的
+/// 非静态数据成员 (匿名聚合体按同一判据下钻)。
+fn class_layout_dep_names(c: &crate::cpp::parser::ClassDecl, out: &mut Vec<String>) {
+    fn walk_members(members: &[CppDecl], out: &mut Vec<String>) {
+        for m in members {
+            match m {
+                CppDecl::MemberVar {
+                    ty, is_static: false, ..
+                } => collect_layout_class_names(ty, out),
+                CppDecl::AnonAggr { members, .. } => walk_members(members, out),
+                _ => {},
+            }
+        }
+    }
+    for b in &c.bases {
+        match &b.template_args {
+            Some(a) if !a.is_empty() => {
+                out.push(crate::cpp::template::instantiated_class_name(&b.name, a))
+            },
+            _ => out.push(
+                crate::cpp::sema::elaborated_tag_name(&b.name)
+                    .unwrap_or(&b.name)
+                    .to_string(),
+            ),
+        }
+    }
+    walk_members(&c.members, out);
 }
 
 fn merge_instantiated(

@@ -1682,3 +1682,79 @@ template, and `maybe_ne` inside an instance member body); both compilers print
 Gates: lib 3908 passed / 2 ignored, integration 1775 passed / 6 ignored,
 fixtures green (`scanned=151`, `fixtures=1266`).
 
+
+Follow-up 13 (2026-11-25): three C front-end TUs stopped in one
+class/instance-completeness cluster, with independent root causes.
+
+`c-family/c-lex.cc` reported `unknown class type: child_map_t (使用点:
+timevar_def)`. In `gcc/timevar.h` a member typedef
+(`:132 typedef hash_map<timevar_def *, timevar_time_def> child_map_t;`) is
+referenced only from a *nested* class field (`:157 child_map_t *children;`),
+and that nested class is built in pass 0 because the outer class stores an
+array of it by value (`:184`). Pass 0's member-typedef hoisting (D112) only
+looked at the outer class's own data members and member-function signatures.
+It was extracted into one `hoist_member_typedefs` and now runs before pass 0
+with the nested classes it will build in the candidate set, then again as
+pass 0c (the shared `hoisted_tds` keeps it idempotent); a typedef counts as
+hoisted only once a `TypeAlias` symbol really exists, because the `Typedef`
+arm returns `Ok` even when its target cannot be resolved. The same fixture
+pins a second gap in that shape: a class-scope forward declaration
+registered through `register_class` + `pop_scope` left a class scope behind,
+so `find_forward_class_symbol` treated it as already defined and the real
+definition became a second ClassId (`invalid use of incomplete type
+'inner'`); `register_nested_forward_class` registers the symbol without a
+class scope, like `register_forward_class`.
+
+`c-family/c-pch.cc` reported `unknown class type: scoped_attribute_specs
+(使用点: __dcc_template_array_slice_q_c_p_c_scoped_attribute_specs)`.
+`gcc/target.h:169` instantiates `array_slice<const struct
+scoped_attribute_specs *const>` while the struct is never declared in the TU
+(its definition lives in `attribs.h`, which c-pch.cc does not include).
+`fold_args`/`type_key` strip the elaborated tag for type identity, so the
+instance body saw a bare `Class("scoped_attribute_specs")` with no symbol.
+`instantiate_class_ref` now restores the written spelling on the instance
+body (`redecorate_elaborated_args`), which reconnects to sema's existing
+[dcl.type.elab]/2 "the first tag introduces an incomplete class" path;
+identity still strips the tag, so no second entity appears.
+
+`c-family/c-common.cc` reported `invalid use of incomplete type
+'__dcc_template_poly_int_n1_ulong'`. `DCC_DECL_ORDER` showed
+`maybe_ne<1,unsigned long>` anchored at 459 and `poly_int<1,unsigned long>`
+at 514 (the class template's definition), with the failure inside the
+function instance body. Two placement rules in `fn_inst_point` predate the
+declaration/definition split and pulled the body back to the caller (the old
+D(sp) clamp, and the D204 fallback for deferred-pass instances). They are
+removed: the `make_decl_only` twin already covers [dcl.fct]/6 at the use
+point, and the definition now sits at max(definition anchor, use point)
+([temp.res]/1, [temp.point]/1); `def_after_use` compares the top anchor
+first and the in-namespace index only on a tie, so a cleared namespace chain
+no longer reads as "earlier". `merge_instantiated`'s yield rule was also
+narrowed for class instances: raising now uses a layout closure (base
+classes plus by-value non-static data members) instead of the transitive
+instantiation closure, so instances that only appear in signatures are no
+longer pushed past their consumers (`raise-anchor` lines 17 → 9). This did
+not close the c-common error: it still reports the same diagnostic, so the
+function-instance placement is only one necessary condition and the class
+instance side needs the post-fix `[INST]`/`[ORDER]` dump (recorded as a
+residual in the ledger).
+
+Verification: two cross-checked fixtures. `cc1_nested_typedef_in_nested_class`
+(a `timevar.h`-shaped class with a member typedef used by a nested class field,
+a forward declaration plus later definition, and a by-value array) prints
+`104 16 / 7 1 4` on both compilers. `cc1_instance_completeness` covers the
+elaborated template argument (`array_slice<const struct S *const>` plus a
+named `box<struct never_defined>` object) and a call inside an instance body
+whose callee template is defined later; both print `24 0 1 / 16 0 1 / 5`.
+A `config.h`/`system.h`/`coretypes.h`/`timevar.h` header probe stops at
+`unknown class type: child_map_t` before the fix and exits 0 after it.
+`c-lex.cc` (rc 1, 836 s) and `c-pch.cc` (rc 1, 725 s) both advance past their
+first error and stop at the same new independent one: `invalid use of
+incomplete type '__dcc_template_hash_map_p_c_tree_node_int___dcc_template_simple_hashmap_traits___dcc_template_default_hash_traits_p_c_tree_node_int'`.
+The collector's `CppExpr::New` arm ignores the type spelling (`New(_, args)`),
+so `new decl_to_instance_map_t (count)` (`gcc/debug.h:274`, the only by-value
+use of `typedef hash_map<const_tree, int> decl_to_instance_map_t;` at `:268`)
+never requests the class instance; sema registers only a forward shell and
+`new` demands completeness ([expr.new]/4). A seven-line reproducer is in the
+ledger. `c-common.cc` (rc 1, 2538 s) still reports its poly_int instance
+error. Gates: lib 3908 passed / 2 ignored, integration 1777 passed /
+6 ignored, fixtures green (`scanned=151`, `fixtures=1268`).

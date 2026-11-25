@@ -12201,6 +12201,41 @@ fn cpp_cc1_operator_tpl_instance() {
     cpp_gcc_cross_check("cpp-cc1-operator-tpl-instance", src);
 }
 
+/// 第 18 轮（续 13）: **嵌套类字段引用的外围成员 typedef**。
+/// 真源 `gcc/timevar.h` 的 `class timer`: `:123` `struct timevar_def;`、`:132`
+/// `typedef hash_map<timevar_def *, …> child_map_t;`、`:135` 的 `timevar_def` 有字段
+/// `child_map_t *children;`、`:184` 的 `timevar_def m_timevars[TIMEVAR_LAST];` 按值
+/// 引用它。第 0 遍为定布局先构建嵌套类, 而 D112 的成员 typedef 提前登记只看本类
+/// 自己的数据成员 ⇒ 报 `unknown class type: child_map_t (使用点: timevar_def)`
+/// （c-family/c-lex.cc 首错）。夹具同时钉住「类内前向声明 + 后置定义 + 按值字段」
+/// 这一形: 前向声明若留下类作用域, `find_forward_class_symbol` 会把真正定义登记成
+/// 第二枚 ClassId ⇒ `invalid use of incomplete type`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_nested_typedef_in_nested_class() {
+    let src = include_str!("../fixtures/cpp/cc1_nested_typedef_in_nested_class.cpp");
+    cpp_gcc_cross_check("cpp-cc1-nested-typedef-in-nested-class", src);
+}
+
+/// 第 18 轮（续 13）: **实例体里的 elaborated 模板实参** + **函数定义落位**。
+/// 真源 `gcc/target.h:169` 的 `array_slice<const struct scoped_attribute_specs *const>
+/// attribute_table;`: `scoped_attribute_specs` 的定义在 `attribs.h`, 而
+/// `c-family/c-pch.cc` 只经 `target.h` 用它的指针, 本 TU 里从没声明过它 —— 修前报
+/// `unknown class type: scoped_attribute_specs
+/// (使用点: __dcc_template_array_slice_q_c_p_c_scoped_attribute_specs)`（c-pch.cc 首错）。
+/// [basic.scope.pdecl]/7: 模板实参里的 elaborated-type-specifier 在书写点引入一枚
+/// 不完整类; 夹具第二形把它写成具名对象, 钉住「实例类插在使用点之前」这一侧。
+/// 第三形对应 `gcc/poly-int.h` 的 `maybe_ne`（:1209）与 `poly_int` 定义（:377）:
+/// 调用点落在另一枚实例体里、被调函数模板定义更晚时, 定义体不得被钳回使用点,
+/// 否则体内用到的类实例还不完整 (`invalid use of incomplete type
+/// '__dcc_template_poly_int_n1_ulong'`, c-common.cc 首错)。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_instance_completeness() {
+    let src = include_str!("../fixtures/cpp/cc1_instance_completeness.cpp");
+    cpp_gcc_cross_check("cpp-cc1-instance-completeness", src);
+}
+
 /// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
 /// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
 /// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
