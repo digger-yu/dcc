@@ -12341,3 +12341,19 @@ fn cpp_cc1_array_const_2d() {
     let src = include_str!("../fixtures/cpp/cc1_array_const_2d.cpp");
     cpp_gcc_cross_check("cpp-cc1-array-const-2d", src);
 }
+
+/// 第 18 轮（续 15）: **同一拼写的两枚实体**在转换检查里被当成不同类型 ——
+/// 真源 `gcc/c-family/c-lex.cc:1014` 的 `wi::overflow_type wioverflow;` 与
+/// `gcc/wide-int.h:3069` 的命名空间限定类外定义 `wi::mul (…, overflow_type *)`，
+/// 而全局另有一枚同名 `enum overflow_type`（`c-family/c-common.h:1485`）。
+/// (1) 模板实例的**签名**按使用点解析裸名 ⇒ 绑到全局那枚，体内 `mul_internal`
+/// 的形参在 `namespace wi` 解析 ⇒ `invalid conversion from 'overflow_type *' to
+/// 'overflow_type *'`；(2) 局部声明 `wi::overflow_type o;` 的末段口径（D612）
+/// 让非限定查找先撞上全局同名枚/类。夹具同时钉住同名**类**的那一半
+/// （修前 `member 'wi_w' not found`）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_same_type_alias_arg() {
+    let src = include_str!("../fixtures/cpp/cc1_same_type_alias_arg.cpp");
+    cpp_gcc_cross_check("cpp-cc1-same-type-alias-arg", src);
+}

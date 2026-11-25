@@ -4830,7 +4830,32 @@ impl<'a> TplResolver<'a> {
                     },
                     _ => Some(String::new()),
                 };
-                q_decl(&mut renamed, &QScope { class: None, path }, &self.reg);
+                q_decl(&mut renamed, &QScope { class: None, path: path.clone() }, &self.reg);
+                // 第 18 轮（续 15）[basic.lookup.unqual]/8: 实例的**签名**（返回类型与
+                // 形参表）里的未限定类型名，按模板**声明所在命名空间**查 —— 与上面 D616
+                // 给体内相对限定符的折法是同一坐标，只是作用在类型树上。缺这一步时
+                // 签名里的裸名留在使用点解析：`wi::mul (…)` 的 `overflow_type *`
+                // 会被全局同名枚举劫持，实例体把它交给 `wi::mul_internal` 的
+                // `wi::overflow_type *` 形参时报「源与目标逐字相同的转换拒绝」
+                // （`c-family/c-lex.cc` 首错）。只在注册表记下「这个名字确实在这一级
+                // 命名空间作用域声明过」时补全，拼不出就原样交回既有查找。
+                if let Some(path) = path.as_deref().filter(|p| !p.is_empty()) {
+                    if let CppDecl::FreeFn {
+                        ret,
+                        params,
+                        trailing_ret_type,
+                        ..
+                    } = &mut renamed
+                    {
+                        qualify_type_at_scope(ret, path, &self.reg);
+                        if let Some(t) = trailing_ret_type.as_mut() {
+                            qualify_type_at_scope(t, path, &self.reg);
+                        }
+                        for (_, t) in params.iter_mut() {
+                            qualify_type_at_scope(t, path, &self.reg);
+                        }
+                    }
+                }
             }
             if let CppDecl::FreeFn { ret, name: rn, .. } = &renamed {
                 self.env.fn_ret.insert(rn.clone(), ret.clone());
@@ -14586,6 +14611,61 @@ fn q_type(ty: &mut MangleType, writer: &QScope, reg: &TemplateRegistry) {
         },
         MangleType::Qualified { to, .. } => q_type(to, writer, reg),
         _ => {},
+    }
+}
+
+/// 第 18 轮（续 15）[basic.lookup.unqual]/8: 命名空间限定的函数定义（含由它实例化的
+/// 函数模板）里，**签名**中的未限定类型名按声明所在命名空间查，而不是按使用点查。
+///
+/// 注册表已记下每个裸类型名在哪些作用域声明过（[`TemplateRegistry::type_name_prefixes`]
+/// 的类/别名与 [`TemplateRegistry::const_scope_prefixes`] 的枚名），这里只在
+/// 「书写作用域这一级**精确命中**」时补成限定名；拼不出、含限定符/模板实参/空格、
+/// 或是模板形参名（依赖名）都原样交回既有查找 —— 不按裸名猜一层，也不新立第二张表。
+fn qualify_type_at_scope(ty: &mut MangleType, path: &str, reg: &TemplateRegistry) {
+    match ty {
+        MangleType::Class(name) => qualify_leaf_at_scope(name, path, reg),
+        MangleType::Pointer { to, .. }
+        | MangleType::Reference { to, .. }
+        | MangleType::RvalueReference { to, .. }
+        | MangleType::Array(to, _)
+        | MangleType::ArrayDyn(to, _)
+        | MangleType::Complex(to)
+        | MangleType::Qualified { to, .. } => qualify_type_at_scope(to, path, reg),
+        MangleType::Function { ret, params } => {
+            qualify_type_at_scope(ret, path, reg);
+            for p in params.iter_mut() {
+                qualify_type_at_scope(p, path, reg);
+            }
+        },
+        MangleType::VariadicPack(p) => {
+            for t in p.iter_mut() {
+                qualify_type_at_scope(t, path, reg);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// [`qualify_type_at_scope`] 的叶子那一半：裸名是否在 `path` 这一级声明过。
+fn qualify_leaf_at_scope(name: &mut String, path: &str, reg: &TemplateRegistry) {
+    if name.is_empty()
+        || name.contains("::")
+        || name.contains('<')
+        || name.contains(' ')
+        || reg.formal_param_names.contains(name.as_str())
+    {
+        return;
+    }
+    let declared_here = reg
+        .type_name_prefixes
+        .get(name.as_str())
+        .is_some_and(|v| v.iter().any(|p| p == path))
+        || reg
+            .const_scope_prefixes
+            .get(name.as_str())
+            .is_some_and(|v| v.iter().any(|p| p == path));
+    if declared_here {
+        *name = format!("{path}::{name}");
     }
 }
 
