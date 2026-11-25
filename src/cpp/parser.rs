@@ -11102,6 +11102,44 @@ impl<'a> CppParser<'a> {
                 }
                 return Ok(vec![self.parse_aggr_decl(is_u)?]);
             }
+            // [dcl.type.elab]/1: `class Tag;` / `struct Tag;` / `union Tag;` 写在类体里
+            // 是**嵌套类的前向声明** —— elaborated-type-specifier 引入 class-name,
+            // 语法上**没有声明符位**, 也**不要求 Tag 完整** ([class.name]/1)。
+            //
+            // 旧路径两条都错:
+            //   * `class Tag;` 不被 `at_inline_aggr_def` 认 (那张判据只认
+            //     `struct`/`union`, `class` 是 `CppTok::Kw`), 于是落到成员变量的
+            //     类型位置: `parse_mangle_type` 吃掉 `class Tag` 后 `expect_ident`
+            //     撞 `;` ⇒ 整条降级 `Opaque`, sema 硬报
+            //     `unparsable class member declaration`;
+            //   * `struct Tag;` 虽由 `parse_aggr_decl_impl` 的 opaque 支产出正确的
+            //     `Typedef{Class(Tag), Tag}`, 但该支没有置
+            //     `aggr_def_terminated_by_semi`, 紧接着那条成员开头的标识符会被当成
+            //     它的声明符名 —— 于是一条前向声明被合成「字段 Tag」(按值), 下游报
+            //     `unknown class type: Tag` / `invalid use of incomplete type`。
+            // 实测真源 `gcc/timevar.h:176` 的 `class named_items;` 与 `:199` 的
+            // `named_items *m_jit_client_items;` (c-lex.cc / c-pch.cc 的首错)。
+            //
+            // 前向声明本身交给**已有**的 opaque 支 (`parse_aggr_decl_impl`), 编码与
+            // 顶层 `struct X;` 同一份 (`Typedef{Class(Tag), Tag}`); sema 据此登记一枚
+            // **不完整嵌套类**, 后续裸名/`friend` 引用才解析得到。
+            let fwd_tag = self.skip_aggr_head_prefix_at(1);
+            if matches!(
+                self.peek_token_at(fwd_tag),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    ..
+                }))
+            ) && matches!(
+                self.peek_token_at(fwd_tag + 1),
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Semi,
+                    ..
+                }))
+            ) {
+                // 只发前向声明本身: 它已连同自己的 `;` 收尾, 后面绝无声明符。
+                return Ok(vec![self.parse_aggr_decl_impl(false, true, None)?.0]);
+            }
             // 非 defines: `struct/union Tag ...` 是 **elaborated-type-specifier**
             // 类型的成员声明。不能像以前那样直接 `self.bump()` 吃掉关键字 ——
             // 那会把 tag key 丢失, 下游 convert_type 只看到裸 `Class("Tag")`,

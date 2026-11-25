@@ -90,6 +90,13 @@ struct InstPoint {
     /// 实例才需要让位, 否则一让位就会把别的调用点甩到定义之前
     /// (`undeclared identifier: __dcc_tplfn_std_move_17_string`)。
     class_deps: Vec<String>,
+    /// 落位**下界** = 该实例所属模板的**定义锚点** (只有类实例用它, `0` = 无约束)。
+    ///
+    /// [temp.res]/1 + [basic.lookup.unqual]: 模板体里的**非依赖名**按定义点查找,
+    /// 所以实例体不得早于模板定义 —— 否则定义点之前声明的东西 (尤其全局 typedef
+    /// 别名) 在 sema 眼里还没登记。本字段只做一件事: 给 D244 的落位上界加一条地板,
+    /// 上界沿依赖边下传时不许把类实例按到定义点之前 (见 `finalize_out`)。
+    def_floor: usize,
 }
 
 /// 桥接入口错误
@@ -1149,6 +1156,7 @@ fn instantiate_templates_from_decls(
                         ns: Vec::new(),
                         from_body: false,
                         class_deps: Vec::new(),
+                        def_floor: 0,
                     },
                 });
                 if !is_template_like_decl(decl) {
@@ -3612,6 +3620,32 @@ impl<'a> TplResolver<'a> {
             if cap[i] < eff[i] {
                 eff[i] = cap[i];
             }
+            // [temp.res]/1 + [basic.lookup.unqual]: 类模板体的**非依赖名**按模板
+            // **定义点**查找, 因此实例不得早于定义锚点 —— 否则定义点之前声明的名字
+            // (最典型的是全局 typedef 别名) 在 sema 单遍登记里还没出现。D244 的上界
+            // 沿依赖边**下传**时可能把它按到定义点之前 (跨链污染): 实测
+            // `gcc/alloc-pool.h` 里 `object_allocator<format_wanted_type>` 被
+            // `mem_alloc_description<pool_usage>` 那条链的上界按到 `:477` 的
+            // `typedef base_pool_allocator<memory_block_pool> pool_allocator;` 之前,
+            // 实例体的字段类型 `pool_allocator m_allocator;` 于是报
+            // `unknown class type: pool_allocator` (c-family/c-format.cc 首错)。
+            // 只对**类实例**加这条地板: 函数实例的声明/定义已在「续 8」拆成两条
+            // (声明留在使用点, 定义取 `max(定义锚点, 使用点)`), 这里再压会把它按回
+            // 使用点, 体里按定义点查找的名字重新不可见。`0` = 无约束。
+            if !matches!(&self.out[i].2, CppDecl::Class(_)) {
+                continue;
+            }
+            let floor = self.out[i].1.def_floor;
+            if floor > eff[i] {
+                if dbg_tpl {
+                    let (k, nm) = decl_kind_name(&self.out[i].2);
+                    eprintln!(
+                        "[tpl] def-floor #{} {} {} eff {}->{} (模板定义锚点)",
+                        i, k, nm, eff[i], floor
+                    );
+                }
+                eff[i] = floor;
+            }
         }
         let mut slots: Vec<Option<(usize, InstPoint, CppDecl)>> = std::mem::take(&mut self.out)
             .into_iter()
@@ -3795,14 +3829,19 @@ impl<'a> TplResolver<'a> {
     /// 命名空间链只在**使用点胜出**时有效 (链是相对使用点那个顶层声明记的);
     /// 定义锚点更靠后时链作废, 退回顶层落位。
     fn inst_point(&self, def_anchor: usize) -> InstPoint {
+        // 落位下界: 只有真实的顶层下标才配当约束 (`usize::MAX` 是「锚点未登记」哨兵)。
+        let floor = if def_anchor == usize::MAX { 0 } else { def_anchor };
         if self.point.top >= def_anchor {
-            self.point.clone()
+            let mut p = self.point.clone();
+            p.def_floor = floor;
+            p
         } else {
             InstPoint {
                 top: def_anchor,
                 ns: Vec::new(),
                 from_body: self.point.from_body,
                 class_deps: Vec::new(),
+                def_floor: floor,
             }
         }
     }
@@ -3878,6 +3917,7 @@ impl<'a> TplResolver<'a> {
                 ns: Vec::new(),
                 from_body: raised.from_body,
                 class_deps: Vec::new(),
+                def_floor: 0,
             }
         }
     }
@@ -13905,6 +13945,7 @@ fn merge_instantiated(
                     ns: pt.ns[1..].to_vec(),
                     from_body: pt.from_body,
                     class_deps: pt.class_deps.clone(),
+                    def_floor: 0,
                 },
             )),
             _ => None,

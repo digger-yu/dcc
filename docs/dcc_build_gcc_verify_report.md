@@ -1567,3 +1567,38 @@ and the still-must-be-a-cast `(type) 3`. Both TUs advance: `c-attribs.cc`
 argument` at `warn_tautological_bitwise_comparison`. Gates: lib 3908 passed /
 2 ignored, integration 1771 passed / 6 ignored, fixtures green
 (`scanned=151`, `fixtures=1262`).
+
+Follow-up 10 (2026-11-25): the remaining `unknown class type` family split
+into two independent causes. `c-family/c-lex.cc` and `c-family/c-pch.cc`
+stopped at `unknown class type: named_items (使用点: timer)` — `gcc/timevar.h`
+declares `class named_items;` inside `class timer` (`:176`), then uses it as a
+pointer member (`:199`) and as a friend (`:201`), while the definition lives
+only in `timevar.cc`. The class-member dispatcher recognised `struct`/`union`
+inline declarations only, so the `class` spelling degraded to `Opaque`; more
+importantly, the elaborated-type-specifier was never registered as an
+*incomplete nested class*, so the bare name in the pointer member resolved to
+nothing. A third gap turned `struct Tag;` followed by `Tag *p;` into a bogus
+by-value field, because the bodyless aggregate path did not mark its `;` as
+consumed. The parser now routes `class/struct/union [attrs] Tag ;` to the
+existing opaque aggregate branch and emits only that declaration; sema
+registers the self-referential `Typedef` as an incomplete nested class in the
+pre-pass (before data members), keeping `is_complete` false so by-value uses
+still fail as g++. `c-family/c-format.cc` stopped at `unknown class type:
+pool_allocator (使用点: __dcc_template_object_allocator_format_wanted_type)`:
+`gcc/alloc-pool.h` typedefs `pool_allocator` (`:477`) before
+`object_allocator<T>` (`:480`) whose field is `pool_allocator m_allocator;`.
+The instance body's non-dependent names must be looked up at the template
+definition point ([temp.res]/1), but D244's placement upper bound records the
+raw use point and propagates down dependency edges, so an early pointer use
+pulled the instance before the typedef and sema could not resolve the alias.
+`InstPoint` now carries `def_floor` (the template definition anchor) and
+`finalize_out` applies it as a floor for class instances only — the class
+counterpart of follow-up 8's rule for function instances. Two new
+cross-checked fixtures (`cc1_incomplete_nested_friend` printing `16 16 / 0 1 1 0`,
+`cc1_tpl_body_enclosing_name` printing `8 16 / 3 5 1`) fail before the change
+and match g++ after it. All three TUs advance to their next independent
+errors: `c-lex.cc` (rc 1, 411 s) at `member 'len' not found`, `c-pch.cc`
+(rc 1, 286 s) and `c-format.cc` (rc 1, 117 s) both at `undeclared identifier:
+__dcc_tplfn_operatorml_330_n1_ushort_int (使用点: mode_to_bits)`. Gates: lib
+3908 passed / 2 ignored, integration 1773 passed / 6 ignored, fixtures green
+(`scanned=151`, `fixtures=1264`).

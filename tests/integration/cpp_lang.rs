@@ -12138,6 +12138,35 @@ fn cpp_cc1_sizeof_nested_static_const() {
     cpp_gcc_cross_check("cpp-cc1-sizeof-nested-static-const", src);
 }
 
+/// 第 18 轮（续 10）: 类体内的**不完整嵌套类前向声明**。
+/// 真源 `gcc/timevar.h:176` 的 `class named_items;` + `:199`
+/// `named_items *m_jit_client_items;` + `:201` `friend class named_items;`
+/// （完整定义只在 `timevar.cc`，本 TU 永远看不到）。
+/// 两条独立缺口：`class Tag;` 不被认成前向声明（降级 `Opaque`）；前向声明没有
+/// 登记成**不完整嵌套类**，后续裸名引用报 `unknown class type: named_items`
+/// （`c-family/c-lex.cc`、`c-family/c-pch.cc` 的首错）。夹具同时钉住
+/// `struct Tag;` 之后那条「下一个成员开头的标识符不得被当成声明符」。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_incomplete_nested_friend() {
+    let src = include_str!("../fixtures/cpp/cc1_incomplete_nested_friend.cpp");
+    cpp_gcc_cross_check("cpp-cc1-incomplete-nested-friend", src);
+}
+
+/// 第 18 轮（续 10）: 类模板**实例体里的外围名**按定义点查找。
+/// 真源 `gcc/alloc-pool.h:477-541`：`typedef base_pool_allocator<memory_block_pool>
+/// pool_allocator;` 之后才是 `object_allocator<T>` 的 `pool_allocator m_allocator;`
+/// 字段（`c-family/c-format.cc:1882` 用 `object_allocator <format_wanted_type>`）。
+/// 修前实例被「早期指针使用」的落位上界按回 typedef 之前，实例体的非依赖名
+/// 报 `unknown class type: pool_allocator`。夹具钉住「实例不得早于模板定义锚点」
+/// 这条地板（与续 8 的函数模板同一规则）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_tpl_body_enclosing_name() {
+    let src = include_str!("../fixtures/cpp/cc1_tpl_body_enclosing_name.cpp");
+    cpp_gcc_cross_check("cpp-cc1-tpl-body-enclosing-name", src);
+}
+
 /// 第 18 轮（续 6）: 函数模板调用「显式模板实参 + 尾部待推导形参」两形。
 /// (1) `as_a <scalar_float_mode> (mode_to_inner (…))`: 实参是带
 /// `operator machine_mode ()` 的封装类, 形参 `machine_mode` 不含模板形参 ——
