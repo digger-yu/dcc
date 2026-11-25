@@ -7293,10 +7293,38 @@ impl<'a> TplResolver<'a> {
         if crate::cpp::template::type_key(&a) == crate::cpp::template::type_key(&p) {
             return true;
         }
-        let class_like = |t: &MangleType| {
-            matches!(t, MangleType::Class(_) | MangleType::Template { .. })
-        };
-        !(class_like(&a) || class_like(&p))
+        Self::mangle_binds_directly(&a, &p)
+    }
+
+    /// [`Self::arg_binds_directly`] 的**逐层**版本：`T *` 与 `X *` 之间的可行性由
+    /// **所指**决定，只比顶层 `Pointer` 会把「`opt_mode<T> *` 形参 vs
+    /// `machine_mode *` 形参」当成同一族放行。真实现场是 `machmode.h:1115/1124`
+    /// 的 `mode_iterator::start` 重载对（模板 `start (opt_mode<T> *)` 与非模板
+    /// `start (machine_mode *)`），调用点实参是 `opt_mode<scalar_float_mode> *`
+    /// （`c-family/c-cppbuiltin.cc` 的 `FOR_EACH_MODE_IN_CLASS (mode_iter, MODE_FLOAT)`）：
+    /// 旧判据答「普通重载不劣」⇒ 模板那支根本不物化，sema 只剩非模板候选，
+    /// 报 `invalid conversion from '__dcc_template_opt_mode_scalar_float_mode *'
+    /// to 'machine_mode *'`。
+    ///
+    /// 判据仍是原来那一条（类族名不同 ⇒ 普通重载明确更差），只是把比较点下沉一层；
+    /// 指针那层顺带按 `CvBits::covers` 判「加 cv 可以、剥 cv 不行」。一层都不像
+    /// 类族时照旧答「判不出 ⇒ 不劣」，不放宽也不收窄别的形状。
+    fn mangle_binds_directly(a: &MangleType, p: &MangleType) -> bool {
+        if crate::cpp::template::type_key(a) == crate::cpp::template::type_key(p) {
+            return true;
+        }
+        match (a, p) {
+            (
+                MangleType::Pointer { to_cv: acv, to: at },
+                MangleType::Pointer { to_cv: pcv, to: pt },
+            ) => pcv.covers(*acv) && Self::mangle_binds_directly(at, pt),
+            _ => {
+                let class_like = |t: &MangleType| {
+                    matches!(t, MangleType::Class(_) | MangleType::Template { .. })
+                };
+                !(class_like(a) || class_like(p))
+            },
+        }
     }
 
     /// 处理一个调用点: 把被调模板名改写为单态化后的 C 链接名
