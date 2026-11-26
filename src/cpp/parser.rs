@@ -21905,6 +21905,60 @@ impl<'a> CppParser<'a> {
         Ok(CppStmt::Expr(e))
     }
 
+    /// [cmacro]/4 的 member-designator: `identifier ( . identifier )*`。
+    ///
+    /// 只认 `.` 链 (GCC `alloc-pool.h:271` 的 `u.data`); 带下标的 `a[0]` 形态
+    /// 仍交回原路径报错 —— C++ 侧偏移真源 (布局字段表) 尚无逐段下标求值,
+    /// 不在这里接一半。
+    fn parse_offsetof_member_designator(&mut self) -> Result<String, CppParseError> {
+        let mut out = String::new();
+        match &self.peek {
+            Some(CppTok::C(Tok {
+                kind: TokKind::Ident,
+                text,
+                ..
+            })) => {
+                out.push_str(text);
+                self.bump();
+            },
+            _ => {
+                return Err(CppParseError::Unexpected(
+                    "offsetof member",
+                    format!("{:?}", self.peek),
+                    self.span(),
+                ));
+            },
+        }
+        while matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Dot,
+                ..
+            }))
+        ) {
+            self.bump();
+            match &self.peek {
+                Some(CppTok::C(Tok {
+                    kind: TokKind::Ident,
+                    text,
+                    ..
+                })) => {
+                    out.push('.');
+                    out.push_str(text);
+                    self.bump();
+                },
+                _ => {
+                    return Err(CppParseError::Unexpected(
+                        "offsetof member",
+                        format!("{:?}", self.peek),
+                        self.span(),
+                    ));
+                },
+            }
+        }
+        Ok(out)
+    }
+
     /// 解析逗号表达式列表 ([expr.comma]): `e1, e2, ...`
     ///
     /// 只用于「表达式语句」与 `for` 的 step 这两个位置 —— 那里的 `,` 一定是逗号
@@ -24231,21 +24285,14 @@ impl<'a> CppParser<'a> {
                         ));
                     }
                     self.bump();
-                    let member = match &self.peek {
-                        Some(CppTok::C(Tok {
-                            kind: TokKind::Ident,
-                            text,
-                            ..
-                        })) => text.clone(),
-                        _ => {
-                            return Err(CppParseError::Unexpected(
-                                "offsetof member",
-                                format!("{:?}", self.peek),
-                                self.span(),
-                            ));
-                        },
-                    };
-                    self.bump();
+                    // [cmacro]/4: 第二实参是 **member-designator**
+                    // `identifier ( . identifier | [ constant-expression ] )*`,
+                    // 不是单个字段名 —— GCC `alloc-pool.h:271` 的
+                    // `offsetof (allocation_object, u.data)` 在旧实现里吃到第一个
+                    // `.` 就报 Unexpected(")"), 整条语句降级 OpaqueStmt。
+                    // 这里按书写形拼成 `u.data`, 偏移与类型逐段解析 (见
+                    // `IrLowerer::offset_of_class_member`)。
+                    let member = self.parse_offsetof_member_designator()?;
                     if !matches!(
                         &self.peek,
                         Some(CppTok::C(Tok {
@@ -28359,8 +28406,10 @@ impl<'a> CppParser<'a> {
             // consume_inst=false: 定义后的实例声明符留给调用方的尾流。
             self.parse_aggr_decl_impl(is_union, false, None)?.0
         };
-        // 收集本定义占用的一切名字 (类型名 + 枚举量名), 守卫 1/2/3 都看它。
+        // 本定义引入的**类型名** (拉平后是同一作用域里的一枚类型, 必须全新)
+        // 与**枚举量名** (两个块作用域的枚举量在 C++ 里互不相干, 见下面那条判据)。
         let mut names: Vec<String> = Vec::new();
+        let mut variant_names: Vec<String> = Vec::new();
         let ty_name = match &mut def {
             CppDecl::Enum { name, variants, .. } => {
                 if name == "_anon" {
@@ -28368,7 +28417,7 @@ impl<'a> CppParser<'a> {
                     *name = format!("__anon_enum_{}", self.anon_counter);
                 }
                 names.push(name.clone());
-                names.extend(variants.iter().map(|(v, _)| v.clone()));
+                variant_names.extend(variants.iter().map(|(v, _)| v.clone()));
                 name.clone()
             },
             CppDecl::Class(cd) => {
@@ -28434,14 +28483,10 @@ impl<'a> CppParser<'a> {
                 ));
             },
         };
+        // 类型名: 拉平后只有一个名字空间, 重名必然挑错定义。
         for n in &names {
-            let clashes_const = self.int_consts[..int_consts_mark]
-                .iter()
-                .any(|(cn, _)| cn == n);
-            let clashes_glob = self.global_obj_tys.contains_key(n.as_str());
             if self.ast_defined_type_names.contains(n.as_str())
-                || clashes_const
-                || clashes_glob
+                || self.global_obj_tys.contains_key(n.as_str())
                 || self.stmt_hoisted_names.contains(n.as_str())
             {
                 return Err(CppParseError::Unexpected(
@@ -28451,10 +28496,55 @@ impl<'a> CppParser<'a> {
                 ));
             }
         }
+        // 枚举量: [basic.scope.block] 里两个块作用域的枚举各有自己的枚举量 ——
+        // 拉到 TU 作用域后它们只剩「按名」一个身份。名字与已登记的**类型名 /
+        // 全局对象名**相撞时仍拒; 与另一条枚举的枚举量同名则是本轮的缺口:
+        // GCC `c-family/c-pragma.cc:729` 与同文件另一函数各写
+        // `enum { …, push, pop }`, 两条枚举的枚举量同名却属于不同块作用域。
+        // 拉平后 sema 只有一枚全局 `push`, 用它初始化另一条枚举类型的变量会被判
+        // `cannot convert '__anon_enum_2' to '__anon_enum_3'` (值是否相同都不行:
+        // 枚举类型身份不同)。因此这类定义不再拉平: 改把定义**就地**留在本块
+        // ([basic.scope.block]), 由 sema 在块作用域里登记 (枚举量随块弹出),
+        // 类型名仍由 parser 登记给尾随声明符使用 —— 与 D260 块作用域 typedef 的
+        // 「就地登记」同一姿势。
+        let mut variant_clash = false;
+        for n in &variant_names {
+            let clashes_typed = self.ast_defined_type_names.contains(n.as_str())
+                || self.global_obj_tys.contains_key(n.as_str());
+            if clashes_typed {
+                return Err(CppParseError::Unexpected(
+                    "inline definition with a fresh name",
+                    format!("名字 {n} 已被占用, 拉平作用域后会按名挑错定义"),
+                    span,
+                ));
+            }
+            if self.int_consts[..int_consts_mark]
+                .iter()
+                .any(|(cn, _)| cn == n)
+            {
+                variant_clash = true;
+            }
+        }
+        if variant_clash && self.template_depth > 0 {
+            // 模板体里的定义依赖形参, 由实例化路径按实参重造, 这一形不走就地
+            // 登记 (与 D264 同一条纪律), 保持旧守卫的干净拒绝。
+            return Err(CppParseError::Unexpected(
+                "inline definition with a fresh name",
+                "块作用域模板体里的枚举量名与已提升的同名枚举量相撞".to_string(),
+                span,
+            ));
+        }
         self.stmt_hoisted_names.extend(names);
+        self.stmt_hoisted_names.extend(variant_names);
         // 尾随声明符之后的使用点 (`Phase *p;`) 要靠类型名查找命中, 故只把**类型名**
         // 登记为已知类型名 (枚举量名不是类型, 登记它们会弄坏 typeid/sizeof 的消歧)。
         self.register_type_name(&ty_name);
+        if variant_clash {
+            // 就地保留: 语句级有序产出, sema 在**所在块**的作用域里登记这枚枚举。
+            // 模板体的那一形已在上面的守卫里拒绝 (依赖形参, 由实例化路径重造)。
+            self.stmt_prelude.push(CppStmt::Decl(def));
+            return Ok(MangleType::Class(ty_name));
+        }
         self.stmt_hoisted_decls.push(def);
         Ok(MangleType::Class(ty_name))
     }
@@ -35314,35 +35404,52 @@ export template <class T> struct B {};\n";
     }
 
     #[test]
-    fn stmt_local_inline_def_guard_rejects_repeated_enumerator_name() {
-        // 作用域拉平的代价: 定义被 hoist 到文件作用域, 两个函数各写的 `A` 会撞名
-        // (C++ 里它们本来分属不同函数作用域)。守卫必须让**第二条**退回干净拒绝,
-        // 绝不能把撞名变成静默错值。
+    fn stmt_local_inline_enum_with_repeated_enumerator_name_is_kept_in_place() {
+        // [basic.scope.block]: 两个函数各写的 `enum {A = …}` 属于**不同**的块作用域，
+        // 枚举量同名也互不相干。旧做法是「拉平 + 按名守卫」——第二条退回 OpaqueStmt；
+        // 现在与已提升枚举量相撞的定义**就地**留在所在块（sema 在块作用域登记，
+        // 随块弹出），两枚枚举各自完整。绝不能塌成同一枚类型（那就是静默错值）。
         let src = b"int f() { enum {A = 1} x; x = A; return (int)x; }\n\
                     int g() { enum {A = 2} y; y = A; return (int)y; }";
         let mut p = CppParser::new(src, "t.cpp");
         let decls = p.parse_top_level().unwrap();
+        // 只有第一条被提升到 TU 作用域。
         assert_eq!(
             decls
                 .iter()
                 .filter(|d| matches!(d, CppDecl::Enum { .. }))
                 .count(),
             1,
-            "撞名的第二份定义不得被登记: {:?}",
+            "只有第一条枚举被提升: {:?}",
             hoisted_anon_type_names(&decls)
         );
-        let second_rejected = decls.iter().any(|d| match d {
-            CppDecl::FreeFn { name, body, .. } if name == "g" => body
-                .stmts
-                .iter()
-                .any(|s| matches!(s, CppStmt::OpaqueStmt(_))),
-            _ => false,
+        // 第二条留在 g 的体内（不是 OpaqueStmt），且保住自己的初值。
+        let g_enum = decls.iter().find_map(|d| match d {
+            CppDecl::FreeFn { name, body, .. } if name == "g" => {
+                body.stmts.iter().find_map(|s| match s {
+                    CppStmt::Decl(CppDecl::Enum { name, variants, .. }) => {
+                        Some((name.clone(), variants.clone()))
+                    },
+                    _ => None,
+                })
+            },
+            _ => None,
         });
-        assert!(second_rejected, "g 里的那条语句必须维持 OpaqueStmt 干净拒绝");
+        let (g_name, g_variants) =
+            g_enum.expect("g 里的枚举必须就地保留为 CppStmt::Decl(Enum)");
+        assert_eq!(
+            g_variants,
+            vec![("A".to_string(), Some("2".to_string()))],
+            "就地保留的枚举必须保住自己的初值"
+        );
+        assert!(
+            !hoisted_anon_type_names(&decls).iter().any(|n| n == &g_name),
+            "就地保留的那一枚不得与已提升的类型同名登记: {g_name}"
+        );
         let msgs: Vec<&str> = p.diags.iter().map(|d| d.msg.as_str()).collect();
         assert!(
-            msgs.iter().any(|m| m.contains("fresh name")),
-            "守卫拒绝的诊断必须可见, got {msgs:?}"
+            !msgs.iter().any(|m| m.contains("fresh name")),
+            "同名枚举量不再是拒绝理由, got {msgs:?}"
         );
     }
 

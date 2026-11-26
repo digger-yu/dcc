@@ -2308,3 +2308,41 @@ serially: **rc 0 after about 27 minutes**, so this TU turned green and the cc1
 front end is now 24 of 35. Gates (`LC_ALL=C`): lib 3909 passed / 2 ignored,
 integration 1795 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1286`).
+
+Follow-up 28 (2026-11-26): three statement-level parser gaps were closed.
+`c-family/c-pragma.cc:729` wrote `enum { bad, push, pop } action = bad;` in a
+second function after another function had already declared
+`enum { set, push, pop }`; D43 hoisting flattened the first enum and recorded
+its enumerators in the TU-wide constant table, so the second one tripped the
+"fresh name" guard and the whole statement degraded to `OpaqueStmt` (and even
+if hoisted, `push` would name the wrong enum type:
+`cannot convert '__anon_enum_2' to '__anon_enum_3'`). Block-scope enum
+definitions whose enumerator names collide with anything already registered
+are now kept in place instead: the parser queues
+`CppStmt::Decl(CppDecl::Enum)` in `stmt_prelude` and sema registers it in the
+current block scope, so the type and its enumerators pop with the block
+(same posture as block-scope typedefs); template bodies keep the old clean
+rejection. `c-family/c-format.cc` stopped at
+`OpaqueStmt(" += __builtin_offsetof (allocation_object, u.data); …")`: the
+`offsetof` arm accepted only a bare identifier as member-designator, while
+[cmacro]/4 allows an `identifier ( . identifier | [ constant-expression ] )*`
+chain. It is now parsed as a `.`-chain and `IrLowerer::offset_of_class_member`
+accumulates segment offsets over the same flattened field tables used by
+`&o.f`; the one further gap the statement exposed — a bare nested class name
+of a *class-template instance* in a type position, which only exists under its
+D301 flat name — is resolved through `nested_type_in_class` before the
+`unknown class type` hard error. `c-family/c-omp.cc` failed with
+`nested declaration statement not yet supported` because a block-scope
+`using namespace omp_addr_tokenizer;` reached sema's catch-all; the statement
+arm now reuses `build_decl`, attaching the using-directive to the current
+block scope. Three cross-checked fixtures pin the shapes
+(`cc1_stmt_enum_decl` `0 1 2 0 1 2`, `cc1_stmt_compound_assign_offsetof`
+`8 0 8 8`, `cc1_stmt_nested_decl` `4`), and the unit test that pinned the old
+rejection was rewritten around the new in-place contract. `c-pragma.cc` and
+`c-omp.cc` were rerun serially: both **rc 0** (1202 s and 272 s), turning the
+cc1 front end green at **26 of 35**; `c-format.cc` (378 s) advanced past all
+three to the independent link-time initializer gap
+`global object 'print_char_table' has a static initializer that is not
+representable at link time …`. Gates (`LC_ALL=C`): lib 3909 passed / 2
+ignored, integration 1798 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1289`).

@@ -5587,6 +5587,36 @@ impl Sema {
         CxxType::integer(IntKind::Int)
     }
 
+    /// 枚举体的每条初值是否都能在本作用域已知常量上**折出整数值**。
+    ///
+    /// 只用于「语句位置的枚举定义」那条诊断判据 (见 `build_stmt` 的
+    /// `CppStmt::Decl(CppDecl::Enum)` 臂): 折得出才谈得上登记, 折不出说明它
+    /// 依赖尚未代入的模板形参 —— `register_enum` 的宽松路径会按"下一个值"
+    /// 登记出一个**静默错值**, 那一形必须继续拒。
+    ///
+    /// 求值入口与 [`Self::register_enum`] 同一座真源 (`const_text`), `known`
+    /// 也按同一姿势从 [`Self::enum_constant_values`] 累积, 不另写求值器。
+    fn enum_inits_foldable(&self, variants: &[(String, Option<String>)]) -> bool {
+        let mut known: HashMap<String, i128> = self
+            .enum_constant_values
+            .iter()
+            .filter_map(|(&sym, &v)| self.get_symbol(sym).map(|s| (s.name.clone(), v)))
+            .collect();
+        let mut next: i128 = 0;
+        for (var_name, init_text) in variants {
+            let value = match init_text {
+                Some(text) => match crate::cpp::const_text::eval_integer_const_text(text, &known) {
+                    Some(v) => v,
+                    None => return false,
+                },
+                None => next,
+            };
+            known.insert(var_name.clone(), value);
+            next = value.wrapping_add(1);
+        }
+        true
+    }
+
     /// 登记一个 `enum`: 顶层 enum 与类内 enum **共用**本实现 (原先两处手写重复,
     /// 且都把算出来的常量值丢弃了)。
     ///
@@ -12847,6 +12877,21 @@ impl Sema {
                         return self.convert_type(&target);
                     }
                 }
+                // [temp.local]/1 + D301: **实例类**的嵌套类型在符号表里按改名后的
+                // 扁平名登记 (`__dcc_template_P_int_allocation_object`), 源短名
+                // `allocation_object` 只存在于类体拼写中 —— 于是成员体内裸写嵌套
+                // 类名的类型位置 (`offsetof (allocation_object, u.data)` 的类型
+                // 操作数) 按名查不到, 报 `unknown class type`。这里在全部既有兜底
+                // 之后、硬错之前, 用 D301 的改名真源在**当前类作用域**里再问一次
+                // (`nested_type_in_class`, 与限定名解析 `resolve_nested_type_name`
+                // 同一条改名判据); [temp.local]/1 规定嵌套类名在外层类作用域中就是
+                // 那个短名, 两个拼写是同一实体。只有原本要报硬错的那一格多问一次,
+                // 普通类的裸名解析逐字不变。
+                if let Some(cid) = self.current_class {
+                    if let Some(ty) = self.nested_type_in_class(cid, name) {
+                        return Ok(ty);
+                    }
+                }
                 Err(self.with_site(format!("unknown class type: {}", name)))
             },
             // D212: **限定类型 id 链** (`[typename] A<B>::[template] C<D>::…::m`)。
@@ -18463,7 +18508,61 @@ impl Sema {
             // 那里完成。本条语句自身在 HIR 里没有产物, 与 `static_assert` / 块作用域
             // `extern` 共用「空 Compound = 不产出代码」这一出口。
             CppStmt::Decl(CppDecl::Empty) => Ok(self.add_stmt(HirStmtKind::Compound(vec![]))),
-            // D264 [local.classes] + [temp.inst]: 块作用域的**类/枚举定义**只可能来自
+            // [namespace.udir]/1 + [namespace.udecl]/1: 语句位置的 `using` 是
+            // **块作用域**的 using-directive / using-declaration —— 它不产生
+            // 实体, 但改变本块的查找: `using namespace omp_addr_tokenizer;` 之后
+            // 块内裸写 `omp_addr_token` 必须查得到 (GCC `c-family/c-omp.cc` 的
+            // `handle_omp_array_sections` 等四个函数都这么写)。parser 已把两者
+            // 解析成 `CppDecl::Using` / `UsingEnum` 语句, 旧代码落进下面那条
+            // catch-all, 报 `nested declaration statement` 硬错。
+            //
+            // 登记复用顶层同一条路 (`build_decl`), 它把 using-directive 挂到
+            // **当前作用域** —— 语句上下文里就是所在块, 随块弹出
+            // ([basic.scope.block]); 语句本身没有运行期产物, 与块作用域
+            // `static_assert` 共用「空 Compound」出口。
+            CppStmt::Decl(d @ (CppDecl::Using { .. } | CppDecl::UsingEnum { .. })) => {
+                self.build_decl(d)?;
+                Ok(self.add_stmt(HirStmtKind::Compound(vec![])))
+            },
+            // 块作用域枚举定义有两个来源:
+            //  (1) parser 因「枚举量名与别处已提升的同名枚举量相撞」而**就地
+            //      保留**的非模板定义 —— `c-family/c-pragma.cc:729` 的
+            //      `enum { bad, push, pop } action = bad;` 与同文件另一函数的
+            //      `enum { set, push, pop }` 同名。拉平到 TU 作用域会让两枚枚举
+            //      的枚举量塌成同一枚全局符号, 用另一条枚举的常量初始化本枚举
+            //      变量即 `cannot convert '__anon_enum_2' to '__anon_enum_3'`;
+            //      就地登记则各自活在**所在块**的作用域里 ([basic.scope.block]),
+            //      随块弹出。
+            //  (2) 模板体里依赖形参、尚未按实参重造的局部枚举 (parser 留在体内)。
+            // 判据是「每条初值都能在本作用域已知常量上折出整数值」: (1) 全部折得
+            // 出; (2) 若没重造则含依赖名, 折不出 —— 后者按"下一个值"登记会把不
+            // 确定变成静默错值, 维持原诊断。
+            CppStmt::Decl(
+                d @ CppDecl::Enum {
+                    name,
+                    underlying,
+                    variants,
+                    ..
+                },
+            ) => {
+                let base_ok = match underlying {
+                    Some(t) => matches!(
+                        self.type_name_to_cxx_type(t),
+                        Ok(CxxType::Integer { .. } | CxxType::Bool)
+                    ),
+                    None => true,
+                };
+                if !base_ok || !self.enum_inits_foldable(variants) {
+                    return Err(self.with_site(format!(
+                        "a block-scope definition (enum '{name}') reached statement building: it \
+                         belongs to each instantiation of its template body and is not re-created \
+                         there yet"
+                    )));
+                }
+                self.build_decl(d)?;
+                Ok(self.add_stmt(HirStmtKind::Compound(vec![])))
+            },
+            // D264 [local.classes] + [temp.inst]: 块作用域的**类定义**只可能来自
             // 模板体 (parser 不再把模板体里的定义拉平到 TU 作用域)。走到这里 = 那个体
             // 被当作普通函数构建了, 也就是实例化路径还没有按实参重造这个局部类。
             // 必须点名: 它的成员 (`char data[sizeof (T)];`) 与 `alignas (T)` 都依赖实参,
@@ -18471,7 +18570,6 @@ impl Sema {
             CppStmt::Decl(d) => {
                 let intro = match d {
                     CppDecl::Class(c) => Some(format!("class '{}'", c.name)),
-                    CppDecl::Enum { name, .. } => Some(format!("enum '{name}'")),
                     _ => None,
                 };
                 match intro {
