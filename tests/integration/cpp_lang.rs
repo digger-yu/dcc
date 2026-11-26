@@ -12603,3 +12603,41 @@ fn cpp_cc1_instance_access_control() {
     let src = include_str!("../fixtures/cpp/cc1_instance_access_control.cpp");
     cpp_gcc_cross_check("cpp-cc1-instance-access-control", src);
 }
+
+/// 第 18 轮（续 29）: 两条同名枚举量的块作用域匿名枚举。真源
+/// `gcc/c-family/c-pragma.cc:729` 的 `enum { bad, push, pop } action = bad;`
+/// 与同文件另一函数的 `enum { set, push, pop }` 在拉平到 TU 作用域后按名相撞，
+/// 旧守卫整条降级 OpaqueStmt；修后与已提升枚举量相撞的定义按
+/// [basic.scope.block] 就地登记在所在块。两编译器逐值相同（`0 1 2 0 1 2`）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_stmt_enum_decl() {
+    let src = include_str!("../fixtures/cpp/cc1_stmt_enum_decl.cpp");
+    cpp_gcc_cross_check("cpp-cc1-stmt-enum-decl", src);
+}
+
+/// 第 18 轮（续 29）: `offsetof` 的 member-designator（`. ` 链）。真源
+/// `gcc/alloc-pool.h:271` 的 `size += offsetof (allocation_object, u.data);`
+/// 展成 `__builtin_offsetof (…, u.data)`；旧解析器只吃一个裸 Ident，在 `.` 处
+/// 报错、整条复合赋值降级 OpaqueStmt（`c-family/c-format.cc` 首错）。修后偏移
+/// 逐段问布局字段表；第二形同时钉住「类模板实例的嵌套类」这个类型操作数
+/// （`base_pool_allocator<T>::allocation_object` 按 D301 扁平名登记，类型位置
+/// 的裸短名按 [temp.local]/1 解析回同一实体）。两编译器逐值相同（`8 0 8 8`）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_stmt_compound_assign_offsetof() {
+    let src = include_str!("../fixtures/cpp/cc1_stmt_compound_assign_offsetof.cpp");
+    cpp_gcc_cross_check("cpp-cc1-stmt-compound-assign-offsetof", src);
+}
+
+/// 第 18 轮（续 29）: 函数体内的 `using namespace` 语句。真源
+/// `gcc/c-family/c-omp.cc` 四个函数开头的 `using namespace omp_addr_tokenizer;`；
+/// 旧代码把它当普通声明语句交给 sema 的 catch-all，报
+/// `nested declaration statement not yet supported`。修后 using-directive 挂在
+/// 当前（块）作用域上，随块弹出。两编译器逐值相同（`4`）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_stmt_nested_decl() {
+    let src = include_str!("../fixtures/cpp/cc1_stmt_nested_decl.cpp");
+    cpp_gcc_cross_check("cpp-cc1-stmt-nested-decl", src);
+}

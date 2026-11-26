@@ -4446,3 +4446,90 @@ integration **1795 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 
 
 
+### 第 18 轮（续 29）：语句级三处解析缺口
+
+**症状**（三条 TU 首错，逐字）：
+
+```
+c-family/c-pragma.cc: unsupported statement kind: OpaqueStmt(" { bad, push, pop } action = bad;\n\n  token")
+c-family/c-format.cc: unsupported statement kind: OpaqueStmt(" += __builtin_offsetof (allocation_object, u.data);\n\n  m_elt_size")
+c-family/c-omp.cc:    nested declaration statement not yet supported
+```
+
+OpaqueStmt 的文本**少了头一个 token**：`parse_body` 的 `capture_start` 取
+`self.lex.pos`，而 `peek` 早已词法化 —— 所以两处文本分别是
+`enum { bad, push, pop } action = bad;`（c-pragma.cc:729）与
+`size += offsetof (allocation_object, u.data);`（alloc-pool.h:271）的尾巴，
+定位时别被缺头误导。
+
+**根因 ①（c-pragma.cc）**：内联匿名枚举的解析本身是 D43 已覆盖的形；真正撞的是
+**两条不同块作用域的匿名枚举共用枚举量名**。同 TU 另一函数先写
+`enum { set, push, pop } action;`，D43 把它提升到 TU 作用域并把枚举量记进
+`int_consts`；本条 `enum { bad, push, pop } action = bad;` 的 `push`/`pop`
+撞上，守卫按「名字已被占用」整条拒绝（`DCC_PARSE_DEBUG` 打出
+`inline definition with a fresh name`），语句降级 OpaqueStmt。按
+[basic.scope.block]/2 两条枚举本不相干；而拉平后只有一枚全局 `push`，即便放行
+也会用错枚举类型（实测：`cannot convert '__anon_enum_2' to '__anon_enum_3'`）。
+
+**修法 ①**（parser + sema 各一处）：与**任何已登记枚举量/整型常量**同名的块作用域
+枚举定义不再拉平，改为在体内**就地**保留 —— parser 把
+`CppStmt::Decl(CppDecl::Enum)` 压进 `stmt_prelude`（有序地排在本条声明之前），
+类型名照旧 `register_type_name` 供尾随声明符使用；sema 新增语句臂，把该枚举登记在
+**当前块**的作用域（枚举类型与枚举量随块弹出，与 D260 块作用域 typedef 同一姿势），
+语句本身无运行期产物。模板体（`template_depth > 0`）维持旧守卫的干净拒绝
+（定义依赖形参，由实例化路径按实参重造）。
+
+**根因 ②（c-format.cc）**：D34 的 `__builtin_offsetof` 只吃**一个裸 Ident** 作
+member-designator，而 [cmacro]/4 的 member-designator 是
+`identifier ( . identifier | [ constant-expression ] )*` 序列 ——
+`offsetof (allocation_object, u.data)` 在第一个 `.` 处报 `Unexpected(")")`，
+整条复合赋值语句降级 OpaqueStmt。
+
+**修法 ②**（parser + lower_ir）：新增 `parse_offsetof_member_designator` 读 `.`
+链（`u.data`，带下标的 `a[0]` 仍交回原路径报错，不接一半）；偏移真源
+`IrLowerer::offset_of_class_member` 由单段查表改成**逐段累加**（每段仍问
+`field_offset_in_class`，段的类型问 `member_cxx_type` 作为下一段宿主），常量折叠
+（sema `fold_offsetof`）、运行期 lowering、链接期初值折叠与 C 文本回退四处共用这
+一个入口。顺带补上本条语句暴露的独立一格：类型操作数是**类模板实例的嵌套类**时，
+符号表里只有 D301 的扁平名（`__dcc_template_P_int_allocation_object`），成员体内
+的裸短名按名查不到 —— `convert_type` 在 `unknown class type` 硬错之前补问一次
+`nested_type_in_class(current_class, name)`（D301 改名真源，[temp.local]/1 规定
+两个拼写是同一实体）。
+
+**根因 ③（c-omp.cc）**：`handle_omp_array_sections` 等四个函数开头写
+`using namespace omp_addr_tokenizer;`。parser 已把它解析成
+`CppDecl::Using { is_namespace: true }` 并包成 `CppStmt::Decl`，但 sema 只有顶层
+decl 通道处理 `Using`，语句位置落进 catch-all，报
+`nested declaration statement not yet supported`。
+
+**修法 ③**（sema 一处）：[namespace.udir]/1 允许块作用域的 using-directive，且它
+改变**本块**的查找。语句臂对 `CppDecl::Using` / `UsingEnum` 复用顶层 `build_decl`
+—— using-directive 挂到当前（块）作用域、随块弹出，语句无产物。
+
+**验证**：三枚夹具各钉一形，均走 `cpp_gcc_cross_check`（两编译器 stdout +退出码
+逐字相同）：`cc1_stmt_enum_decl`（两条同名枚举量的匿名枚举，`0 1 2 0 1 2`）、
+`cc1_stmt_compound_assign_offsetof`（`size += __builtin_offsetof (…, u.data)`，
+含**类模板实例的嵌套类**宿主，`8 0 8 8`）、`cc1_stmt_nested_decl`（函数体内
+`using namespace` 后裸用该命名空间的类型与枚举量，`4`）。原单测
+`stmt_local_inline_def_guard_rejects_repeated_enumerator_name` 按新口径改写为
+`stmt_local_inline_enum_with_repeated_enumerator_name_is_kept_in_place`：钉住
+「只有第一条被提升、第二条就地保留且保住自己的初值、两枚不得同名登记」。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：
+
+* `c-family/c-pragma.cc` **rc=0**（1202 s，`obj/c-family_c-pragma.o` 213 KB，
+  日志 0 条 `^error`）—— 本站转绿；
+* `c-family/c-omp.cc` **rc=0**（272 s）—— 本站转绿；cc1 前端 **26/35**；
+* `c-family/c-format.cc` **rc=1**（378 s），越过本站三处后停在**独立**的链接期
+  初值缺口，逐字：
+  `global object 'print_char_table' has a static initializer that is not representable at link time (dynamic initialization is not emitted); refusing to silently zero-initialize it`。
+
+**门禁**（`LC_ALL=C`）：lib **3909 passed**（2 ignored，0 failed；改写的单测同一枚）/
+integration **1798 passed**（6 ignored，0 failed，+3 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1289`，+3）。
+
+**残留**：(a) member-designator 的 `[constant-expression]` 下标形仍未接
+（解析期如实报错，不静默）；(b) 模板体内与已提升枚举量同名的局部枚举仍按旧守卫
+拒绝（依赖形参，留给实例化路径重造）；(c) 就地保留的枚举只在**所在块**可见，
+parser 的 `int_consts` 仍按 TU 级记账 —— 同一名字在后续块里写**不同值**时会让该
+名字在常量表里被判歧义（折不出，不猜值）。

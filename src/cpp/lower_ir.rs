@@ -1496,10 +1496,33 @@ impl<'a> IrLowerer<'a> {
     /// 各算一份而漂移 —— 那正是 `scripts/cpp_abi_layout_gcc_diff.sh` 逐条对拍
     /// 要抓的静默错偏移。
     pub fn offset_of_class_member(&self, ty: &CxxType, field: &str) -> Result<u64, LowerIrError> {
-        let class_id = class_of_object_type(ty).ok_or_else(|| {
-            LowerIrError::Unsupported("offsetof on non-class type".to_string())
-        })?;
-        self.field_offset_in_class(class_id, field)
+        // [cmacro]/4: `offsetof` 的第二实参是 member-designator, 可以是
+        // `a.b.c` 这样的**逐段**路径 (GCC `alloc-pool.h:271` 的
+        // `offsetof (allocation_object, u.data)`)。旧的单段查表在第一个 `.` 处
+        // 就把整段当成一个字段名, 于是查不到。这里逐段累加: 每一段的偏移仍问
+        // [`Self::field_offset_in_class`] (展平字段表, 与 `&o.f` 同一真源),
+        // 段的类型问 [`Self::member_cxx_type`] 作为下一段的宿主 —— 「代码里读的
+        // 偏移」与「常量里写的偏移」因此不可能漂移。
+        let mut cur = ty.clone();
+        let mut total = 0u64;
+        let mut parts = field.split('.').peekable();
+        while let Some(part) = parts.next() {
+            let class_id = class_of_object_type(&cur).ok_or_else(|| {
+                LowerIrError::Unsupported("offsetof on non-class type".to_string())
+            })?;
+            total += self.field_offset_in_class(class_id, part)?;
+            if parts.peek().is_some() {
+                // 中间段: 取它的类型继续下钻; 取不到说明这一段不是聚合/类字段,
+                // 路径本身不可解 —— 如实拒绝, 不按已累加的偏移猜。
+                cur = self.member_cxx_type(&cur, part).ok_or_else(|| {
+                    LowerIrError::Unsupported(format!(
+                        "offsetof member designator segment '{}' is not a class field",
+                        part
+                    ))
+                })?;
+            }
+        }
+        Ok(total)
     }
 
     /// `obj.f` 的**字段类型** (仍是 CxxType, 不降级)。
