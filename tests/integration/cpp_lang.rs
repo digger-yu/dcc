@@ -12485,3 +12485,19 @@ fn cpp_cc1_contextual_bool() {
     let src = include_str!("../fixtures/cpp/cc1_contextual_bool.cpp");
     cpp_gcc_cross_check("cpp-cc1-contextual-bool", src);
 }
+
+/// 第 18 轮（续 22）: **指针不能转整型** —— 同元数重载里那一枚指针候选必须被选中。
+/// 真源 `gcc/diagnostic-core.h:141-143` 的两枚 `error_at`（`location_t` / `rich_location *`，
+/// 第二形参 `diagnostic_option_id` 是一枚可由 `int` 隐式构造的类）与
+/// `gcc/c-family/c-type-mismatch.h:112` 的两级派生末梢 `binary_op_rich_location`：
+/// 修前排序把「指针 → 整型」记成 `Inexact`，整条签名的最差档又被别位拉到 `User`，
+/// 档位阶梯全部落空 ⇒ 声明序第一枚 `location_t` 抢先，硬错
+/// `cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument`。
+/// 夹具同时钉变参同形、两级派生与 `[conv.bool]` 的指针 → bool 反而面。
+/// 两编译器逐值相同：`2 2 2 1`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_pointer_integer_overload() {
+    let src = include_str!("../fixtures/cpp/cc1_pointer_integer_overload.cpp");
+    cpp_gcc_cross_check("cpp-cc1-pointer-integer-overload", src);
+}
