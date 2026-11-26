@@ -3845,3 +3845,83 @@ rc 0；只有 `explicit operator bool` 的 `struct P; P p; p != 0;` 修后仍 rc
 **1787 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
 （`scanned=151`、`fixtures=1278`）。
 
+### 第 18 轮（续 22）：指针不能转整型的重载可行性
+
+**症状**：四只 TU 同一句首错
+`cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument`
+（使用点 `implicit_decl_permerror`（c-decl）/
+`c_parser_struct_or_union_specifier`（c-parser）/
+`convert_for_assignment`（c-typeck）；c-warn 在
+`warn_tautological_bitwise_comparison`，源类型是两级派生的
+`binary_op_rich_location *`）。
+
+**真源**：`gcc/diagnostic-core.h:141-143` 的两枚 `error_at`
+（`warning_at` / `permerror_opt` / `pedwarn` 同形），`location_t` 就是
+`unsigned long`；`gcc/c-family/c-type-mismatch.h:112` 的
+`binary_op_rich_location : gcc_rich_location : rich_location`。同文件
+`:71-77` 的 `diagnostic_option_id` 是一枚**带 `(int)` 构造的类**，调用点交的
+实参是枚举常量 ⇒ 第二形参位一次用户定义转换。
+
+**根因**：`rank_candidate_params` 只答**整条签名最差**那一档。两枚同元数候选
+的首参分别是 `location_t`（指针 → 整型，被记成 `Inexact`）与
+`rich_location *`（上转型 `PtrUpcast`），但第二位同为
+`Enum → diagnostic_option_id` 的 `User`，于是**两枚的整条等级都是 `User`**；
+`pick_best_candidate` 的档位阶梯（Exact / Qualify / PtrUpcast /
+PtrUpcastQualify）全部落空，`Inexact` 那一圈也够不到，最后按声明序取第一枚
+—— 正是 `location_t` 那枚，选定之后 `coerce_to` 硬拒。
+
+「指针族实参交进整型族形参」在 C++ 里根本没有隐式标准转换（[conv.ptr]/1 +
+[over.match.viable]/1；那是 `reinterpret_cast` 的活），本不该留在候选表里。
+`template.rs` 的 `scalar_param_rejects_pointer_arg`（D621）早给模板推导线立了
+同一条，**sema 的候选筛这一座没有**。
+
+**修法**：`src/cpp/sema.rs` 的 `candidate_cv_viable` 补上这条可行性轴：形参
+不是引用、且是 `is_integral_dest_ty`（整型 / 浮点 / `wchar_t` / `char16_t` /
+`char32_t` / 枚举，**不含 `bool`**）而实参是 `is_pointer_like_ty`（指针 /
+数组 / 函数 / 成员指针）⇒ 这一枚候选不可行。两侧各问既有真源，不新写子集
+判定；`bool` 目的留给 [conv.bool]（指针 → bool 合法），引用形参留给绑定那一条
+轴（`T *&` 收 `T *` 合法）。清掉整型那一枚后指针重载成为**唯一**可行候选，
+与声明序无关；若**所有**候选都是这一形，筛仍「原样交回整张表」，调用点发它
+自己那句转换诊断 —— 不新增拒绝面。
+
+**验证**：最小形（`diagnostic_option_id` 同形的类 + 枚举实参 + 两级派生指针）
+
+```cpp
+typedef unsigned long location_t;
+struct rich { int x; };
+struct oid { oid (int); };
+enum opt { OPT_W };
+bool at (location_t, oid, const char *, ...);
+bool at (rich *, oid, const char *, ...);
+struct gcc_rich : rich {};
+void f (gcc_rich *r) { at (r, OPT_W, "x", 1); }
+```
+
+修前 dcc 报上面那句（g++ rc 0），修后两编译器都收。反面对照旧：只有
+`location_t` 一枚时 dcc 仍拒（g++ 亦拒）；`void f (long); f (p);` 仍拒；只有
+`bool` 形参时 `f (p)` 仍走 [conv.bool] 收。
+
+**四只 TU**（串行、同一枚 `target/release/dcc`）：
+
+* `c/c-decl.cc`：rc=1（约 585 s）→ 下一句独立首错
+  `member 'insert' not found`；
+* `c/c-parser.cc`：rc=1（约 630 s）→
+  `unsupported opaque declaration: gt_pch_p_8c_parser (__attribute__ ((__unused__))`；
+* `c/c-typeck.cc`：rc=1（约 805 s）→
+  `invalid initialization of reference of type 'const __dcc_template_poly_int_n1___dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1 &' from expression of type '__dcc_template_generic_wide_int_wide_int_storage'`
+  （wide-int 族另一形：源类型是 `wide_int_storage` 而不是续 20 登记的
+  `ref_storage<0,0>`）；
+* `c-family/c-warn.cc`：rc=1（约 490 s）→
+  `address of complex expression`。
+
+四只 TU 的「指针 → 整型」首错全部消失。
+
+**新夹具**：`tests/fixtures/cpp/cc1_pointer_integer_overload.cpp` —— 定长（整型
+那枚**声明在前**，与 `diagnostic-core.h` 同序）/ 变参（`…` 逐字同形）/ 两级
+派生末梢 / 指针 → `bool` 反面对，四形同钉；两编译器都打印 `2 2 2 1`，集成测试
+`cpp_cc1_pointer_integer_overload`。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1788 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1279`）。
+

@@ -21946,6 +21946,24 @@ impl Sema {
                 Some(e) => e.ty.remove_reference().clone(),
                 None => continue,
             };
+            // D1181 [conv.ptr]/1 + [over.match.viable]/1: **指针族实参交进整型族形参**
+            // 在 C++ 里根本没有隐式转换 —— 那是 `reinterpret_cast` 的活, 只在显式语境成立。
+            // 排序那一问把这一格记成 `Inexact` (「接不住」与「要转换」同档), 于是
+            // `error_at (rich_location *, …)` / `error_at (location_t, …)` 这一族同名重载里
+            // `location_t` 那枚照样留在候选表; 一旦整条签名的最差档被**别位**拉到 `User`
+            // (这里就是 `diagnostic_option_id`: 一枚能由 `int` 隐式构造的类, 而实参是
+            // 枚举常量), 档位阶梯全部落空, 声明序第一枚 `location_t` 抢先, 随后硬错
+            // `cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument`。
+            // 可行性先于排序 (与 `D534`/`D538`/`D539` 同一句): 这一枚候选请出候选表。
+            // 判据不自写 —— 两侧各问既有的那份真源; `bool` 目的不在 `is_integral_dest_ty`
+            // 里 ([conv.bool] 的指针→bool 合法), 引用形参属绑定那一条轴 (`T *&` 收 `T *`
+            // 是合法绑定), 都不在这里作答。
+            if !matches!(param, CxxType::LValueRef { .. } | CxxType::RValueRef { .. })
+                && Self::is_integral_dest_ty(param.remove_reference())
+                && Self::is_pointer_like_ty(&src_ty)
+            {
+                return false;
+            }
             if let (
                 CxxType::Array { .. },
                 CxxType::Pointer { to_cv: d_cv, to: d_to },

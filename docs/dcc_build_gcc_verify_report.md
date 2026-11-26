@@ -2076,3 +2076,38 @@ the `<memory>` shim, including a `name_hint`-shaped member) prints
 ignored, integration 1787 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1278`).
 
+Follow-up 21 (2026-11-26): the four TUs then met one more shared error,
+`cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument`
+(use points `implicit_decl_permerror`, `c_parser_struct_or_union_specifier`,
+`convert_for_assignment`, and `warn_tautological_bitwise_comparison` with the
+two-level derived `binary_op_rich_location *`). GCC's
+`diagnostic-core.h:141-143` declares two same-arity `error_at` overloads,
+`(location_t, const char *, ...)` and `(rich_location *, const char *, ...)`,
+and `diagnostic_option_id` is a class implicitly constructible from `int`
+while the argument is an enumerator. `rank_candidate_params` only reports the
+*worst* tier of a whole signature, so both candidates rated `User`
+(pointer→integer was merely "Inexact", the option-id slot forced a
+user-defined conversion); the tier ladder found nothing, the declaration-order
+fallback took the `location_t` overload, and the call site rejected the
+pointer. The missing axis is [conv.ptr]/1 + [over.match.viable]/1: a
+non-reference integral, floating-point or enumeration parameter can never
+accept a pointer, array, function or member-pointer argument (that is
+`reinterpret_cast`'s job). `candidate_cv_viable` in `src/cpp/sema.rs` now
+applies exactly that predicate, reusing the existing single sources
+`is_integral_dest_ty` / `is_pointer_like_ty`, keeping `bool` destinations
+viable ([conv.bool]) and leaving reference parameters to the binding axis.
+The pointer overload becomes the only viable candidate regardless of
+declaration order; when every candidate is that shape nothing is pruned, so no
+new rejection surface is opened. Per-TU reruns (serial): `c/c-decl.cc` rc 1
+advances to `member 'insert' not found`, `c/c-parser.cc` rc 1 to
+`unsupported opaque declaration: gt_pch_p_8c_parser (__attribute__
+((__unused__))`, `c/c-typeck.cc` rc 1 to a wide-int reference-init instance
+whose source is `generic_wide_int_wide_int_storage`, and
+`c-family/c-warn.cc` rc 1 to `address of complex expression`; the
+pointer→integer error is gone from all four. New cross-checked fixture
+`cc1_pointer_integer_overload` fixes the integral overload first, the C
+ellipsis form, the two-level derived pointer and the pointer→bool guard, and
+prints `2 2 2 1` on both compilers. Gates (`LC_ALL=C`): lib 3908 passed / 2
+ignored, integration 1788 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1279`).
+
