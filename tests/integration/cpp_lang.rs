@@ -12501,3 +12501,17 @@ fn cpp_cc1_pointer_integer_overload() {
     let src = include_str!("../fixtures/cpp/cc1_pointer_integer_overload.cpp");
     cpp_gcc_cross_check("cpp-cc1-pointer-integer-overload", src);
 }
+
+/// 第 18 轮（续 23）: `<string>` 替身的 `insert` 与 `operator=(char)`。
+/// 真源 `c/c-decl.cc:6395` 的 `spec.insert (0, "[")`（缺 `insert` ⇒
+/// `member 'insert' not found`）与 `c-family/c-attribs.cc:5831` 的
+/// `spec = '+';`（缺 `operator=(char)` ⇒ `conversion from 'char' to
+/// non-scalar type 'string' in assignment`）。夹具用 unevaluated `decltype`
+/// 钉住两枚成员（host `gcc` 链接，不引入 `std::string` 运行期引用）。
+/// 两编译器逐值相同：`8 8`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_stdlib_shim_gaps() {
+    let src = include_str!("../fixtures/cpp/cc1_stdlib_shim_gaps.cpp");
+    cpp_gcc_cross_check("cpp-cc1-stdlib-shim-gaps", src);
+}
