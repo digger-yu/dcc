@@ -2572,3 +2572,32 @@ at `unable to deduce return type of 'operatorcl'` (Bool vs Int). Gates
 (`LC_ALL=C`): lib 3911 passed / 2 ignored / 0 failed, integration 1804 passed
 / 6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1295`).
 The cc1 front end is now at 30 of 35 green.
+
+Follow-up 7 (2026-11-26): `gcc/c-family/c-opts.cc` used to stop at
+`unable to deduce return type of 'operatorcl'` (Bool vs Int) for the
+`deprecated_in` lambda at `c-opts.cc:1029` (`return !!warn_deprecated;` /
+`return (warn_deprecated && cxx_dialect >= d);`). The registered plan of
+reconciling `bool` and `int` through the usual arithmetic conversions was
+measured against g++ 15.3 and discarded: both the lambda and the plain auto
+function forms are ill-formed (`inconsistent types 'bool' and 'int' deduced
+for lambda return type`, `inconsistent deduction for auto return type: 'bool'
+and then 'int'`), and [dcl.spec.auto]/9 only asks for one type. The actual
+defect was sema's result type for `&&` and `||`: it shared
+`relational_result_type()` (`int`, the C rule) with the comparison operators,
+while `lower_logical_and` / `lower_logical_or` have always produced
+`Type::Bool` and native's `infer_expr_ty` / `binop_ty` also record `Bool`.
+Only the HIR type was `int`, so the two returns were judged incompatible. The
+fix is one arm in `sema.rs`: `&&` / `||` now yield `CxxType::Bool`
+([expr.log.and]/1); the comparison operators keep their existing record
+(another family). This only changes type bookkeeping (implicit conversions,
+overload viability, auto deduction), not emission. Negative controls stay
+errors on both compilers: `return true; return 1;` and class-vs-`int`
+branches. New cross-checked fixture `cc1_lambda_return_deduce.cpp` covers the
+lambda, `operator()` and auto function shapes for `&&` / `||` (`11010101` on
+both compilers), and the lib unit test
+`cc1_lambda_return_deduce_keeps_single_type` pins the positive shape plus
+both rejections. `c-family/c-opts.cc` is now green: rc 0 in 734 s, a
+160 856-byte object with 20 text symbols, no further error. Gates
+(`LC_ALL=C`): lib 3912 passed / 2 ignored / 0 failed, integration 1805 passed
+/ 6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1296`).
+The cc1 front end is now at 31 of 35 green.

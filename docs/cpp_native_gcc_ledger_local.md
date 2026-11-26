@@ -5135,3 +5135,86 @@ cap 链把函数实例 `maybe_ne<1,ulong>` 与类实例 `poly_int<1,ulong>` 一�
   留作下一轮。
 * c-common 的 `input_nelts`、c-opts 的 `operator()` 返回类型推导都是独立族，
   本轮按「只修首错」未动。
+
+### 第 18 轮（续 36）：lambda 返回类型的不同分支归并 —— 实为 `&&` / `||` 的结果类型
+
+**症状**（`c-family/c-opts.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unable to deduce return type of 'operatorcl': return statements deduce different types (Bool vs Integer { bits: 32, signed: true, kind: Int })
+```
+
+**真源** `gcc/c-family/c-opts.cc:1029`（GCC 15.3 原形）：
+
+```cpp
+auto deprecated_in = [&](enum cxx_dialect d)
+{
+  if (OPTION_SET_P (warn_deprecated)) return !!warn_deprecated;
+  return (warn_deprecated && cxx_dialect >= d);
+};
+```
+
+两枚 return 在标准 C++ 里都推出 `bool`：`!x`（[expr.unary.op]/9）与 `x && y`
+（[expr.log.and]/1）的结果都是 `bool`。
+
+**任务书的假设与实测相反**：任务书写「`return true;` + `return 1;` 应按通常算术
+转换归并为 `int`」。g++ 15.3 实测两形**都是硬错**，逐字：
+
+```
+error: inconsistent types 'bool' and 'int' deduced for lambda return type
+```
+
+`auto f () { if (true) return true; return 1; }` 同样
+`error: inconsistent deduction for auto return type: 'bool' and then 'int'`。
+[dcl.spec.auto]/9 只要求多枚 return 推出**同一个**类型，**没有**算术归并；照任务书
+做归并会让 dcc 接受 g++ 拒绝的程序（且与本站的 g++ 对照门禁背道而驰）。因此本轮
+不新增归并，而是修类型记账的真源。
+
+**根因**：`sema.rs` 的二元运算结果类型把 `LogicalAnd` / `LogicalOr` 与比较运算符
+放进同一条 `relational_result_type()`（`int`，C 语义），可是：
+
+* 降级层 `lower_logical_and` / `lower_logical_or` 交出的**一直**是 `Type::Bool`
+  （`lower_ir.rs`，短路分支写的就是 `bool` 结果槽）；
+* native 的类型推导 `infer_expr_ty` / `binop_ty` 也把 `Eq..Ge` 与 `LAnd/LOr`
+  记成 `Bool`（`native.rs`）。
+
+只有 sema 的 HIR 类型是 `int`，三处口径互相矛盾。`deduce_ret_from_body` 逐枚
+return 比较 HIR 类型，于是 `!!x`（`Bool`）与 `x && y`（`Integer{32,signed}`）被判成
+不同分支而硬拒 —— 触发点不是「真有两种类型」，而是 `&&` 记错了类型。
+
+**修法**（一处）：`sema.rs` 的 `result_ty` 把 `LogicalAnd | LogicalOr` 拆成独立臂，
+值为 `CxxType::Bool`（[expr.log.and]/1、[expr.log.or]/1）。比较运算符那一格维持
+既有口径（`int`，C 语义；C++ 应为 `bool`，属另一族，本轮不动）。降级层本就产出
+`Bool`，所以该改动只影响类型记账（隐式转换插入、重载可行性、auto 返回类型推导），
+不改变发射。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 `-std=gnu++14` 对照）：
+
+* 最小复现（GCC 原形 lambda）：修后 dcc rc=0，与 g++ 同值 `11`。
+* 反面一（`bool` vs `int`）：`auto p = [] { if (1) return true; return 1; };` 两侧
+  都拒；dcc 逐字 `different types (Bool vs Integer { … })`，g++ 逐字
+  `inconsistent types 'bool' and 'int'`。
+* 反面二（类 vs `int`）：dcc 逐字
+  `different types (Class(ClassId(6)) vs Integer { … })`，g++
+  `inconsistent types 'S' and 'int'`。不存在任何归并，mismatched class type 仍硬错。
+* 新夹具 `tests/fixtures/cpp/cc1_lambda_return_deduce.cpp` 按 GCC 原形覆盖
+  lambda / 类 `operator()` / auto 函数三形 × `&&` / `||` 两运算符（含短路取值与
+  `bool` 参与算术），两编译器逐值 `11010101`、rc 0；单测
+  `cc1_lambda_return_deduce_keeps_single_type`（`native_hir_of_src`）钉住正面与
+  两条反面。
+
+**TU 复测**（串行、同一枚二进制）：`c-family/c-opts.cc` **rc=0**（734 s），产出
+`obj/c-family_c-opts.o`（160 856 B，`nm` 20 个 `T` 符号），**本 TU 转绿**，无下一枚
+独立错误。cc1 前端 31/35。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed，+1 为新单测）/
+integration **1805 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1296`，+1）。
+
+**残留**：
+
+* 比较运算符（`==`/`!=`/`<`/`<=`/`>`/`>=`）的结果类型仍记 `int`（C 语义），C++
+  应为 `bool`。同一枚 lambda 若写成 `return (a < b); return true;` 仍会撞本族；
+  `sizeof (a < b)` 也仍给 4 而不是 1。降级层/输出侧的对照需要另立一轮，本轮未动。
+* `deduce_ret_from_body` 仍按 `CxxType` 全等比较（[dcl.spec.auto]/9 的实义），
+  未引入任何算术/指针归并 —— 与 g++ 15.3 的拒绝面逐形一致。

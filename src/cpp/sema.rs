@@ -16045,15 +16045,24 @@ impl Sema {
                         // `d < 0.4` 标成 double, 赋值处多插一条 double→int 转换,
                         // 把已算好的 0/1 盖掉)。
                         let result_ty = match bin_op {
-                            // [expr.rel] / [expr.eq] / [expr.log.and]: 结果是 `int`
+                            // [expr.log.and]/1 / [expr.log.or]/1: `&&` / `||` 的结果是
+                            // **`bool`**（C++ 与 C 不同, C 里才是 `int`）。这一格过去与
+                            // 比较运算符同记 `int`, 而降级层的 `lower_logical_and` /
+                            // `lower_logical_or` 交出的**一直**是 `Type::Bool`, native 的
+                            // 常量/模板推导 (`infer_expr_ty` / `binop_ty`) 也按 `Bool` 记
+                            // —— 只有 sema 的 HIR 类型是 `int`。于是
+                            // `return !!x;  return (x && y);` 这类 auto 返回类型推导
+                            // (`deduce_ret_from_body`) 把两枚 return 判成不同类型而硬拒
+                            // （`gcc/c-family/c-opts.cc` 的首错: Bool vs Integer）。
+                            BinaryOp::LogicalAnd | BinaryOp::LogicalOr => CxxType::Bool,
+                            // [expr.rel] / [expr.eq]: 比较结果沿用既有口径 `int`
+                            // （C 语义; C++ 应为 `bool`, 属另一族, 本轮不动）。
                             BinaryOp::Eq
                             | BinaryOp::Ne
                             | BinaryOp::Lt
                             | BinaryOp::Le
                             | BinaryOp::Gt
-                            | BinaryOp::Ge
-                            | BinaryOp::LogicalAnd
-                            | BinaryOp::LogicalOr => CxxType::relational_result_type(),
+                            | BinaryOp::Ge => CxxType::relational_result_type(),
                             // [expr.shift]: 结果 = 左操作数提升后的类型
                             BinaryOp::Shl | BinaryOp::Shr => lhs_ty.clone(),
                             // [ptr.sub]/1: 两枚**对象指针**相减的结果是 `ptrdiff_t`（整数），

@@ -12808,3 +12808,24 @@ fn cpp_cc1_out_of_class_array_def() {
     let src = include_str!("../fixtures/cpp/cc1_out_of_class_array_def.cpp");
     cpp_gcc_cross_check("cpp-cc1-out-of-class-array-def", src);
 }
+
+/// 第 18 轮（续 36）: lambda / auto 函数返回类型的两枚 `bool` 分支。
+///
+/// 首错来自 `gcc/c-family/c-opts.cc:1029` 的
+/// `auto deprecated_in = [&](enum cxx_dialect d) { if (…) return !!warn_deprecated;
+///  return (warn_deprecated && cxx_dialect >= d); };` —— 两枚 return 在 g++ 那里都
+/// 推出 `bool`, dcc 的 sema 却把 `&&` / `||` 记成 `int` (与比较运算符共用
+/// `relational_result_type`), 于是 auto 返回类型推导报
+/// `return statements deduce different types (Bool vs Integer { … })`。
+///
+/// [dcl.spec.auto]/9 要求多枚 return 推出同一个类型 (`bool` 与 `int` 混用是
+/// ill-formed, g++ 15.3 同侧拒绝), 所以修在类型的真源: `&&` / `||` 的结果是 `bool`
+/// ([expr.log.and]/1), 与降级层 (`lower_logical_and` / `lower_logical_or` 交出
+/// `Type::Bool`) 及 native 推导早已使用的 `Bool` 对齐。夹具覆盖 lambda /
+/// 类 `operator()` / auto 函数三形, 两编译器逐值 `11010101`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_lambda_return_deduce() {
+    let src = include_str!("../fixtures/cpp/cc1_lambda_return_deduce.cpp");
+    cpp_gcc_cross_check("cpp-cc1-lambda-return-deduce", src);
+}
