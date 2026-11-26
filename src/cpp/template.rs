@@ -5484,6 +5484,26 @@ impl TemplateRegistry {
         self.class_alias_target(&c, member, member_args)
     }
 
+    /// [class.base.init]/2: 类 `class` 的直基里，书写名为 `base` 的**唯一**模板基类的
+    /// 实参表 (`None` = 没这枚基类, 或同名两枚 ⇒ 有歧义)。
+    ///
+    /// 唯一读者是 native 的 mem-initializer-id 改写：`: Base<goal_t, candidate_t> (x)`
+    /// 里的 `goal_t` / `candidate_t` 是**基类自己的成员 typedef**（继承进派生类作用域），
+    /// 派生类书写点没有那条作用域，只能借这枚基类的实参表把实参折回目标类型。
+    /// 抗歧义判据与 native 的 `base_id_map` 同一条：同名两枚就不猜。
+    pub fn unique_template_base_args(&self, class: &str, base: &str) -> Option<Vec<MangleType>> {
+        let info = self.plain_classes.get(class)?;
+        let mut hits = info
+            .bases
+            .iter()
+            .filter(|(n, a)| n == base && !a.is_empty());
+        let first = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(first.1.clone())
+    }
+
     /// D212: 取头段 `name<args>` 的类体。
     ///
     /// 修前只认 `inst_cache` (「实例必须已在缓存里, 由引用点触发实例化」)。那个前提

@@ -3796,6 +3796,70 @@ impl<'a> TplResolver<'a> {
                 eff[i] = floor;
             }
         }
+        // 地板在 D242 的依赖抬升**之后**才生效, 于是它的新位置还没有传给依赖者 ——
+        // 「被依赖者不早于地板」只对类自己成立, 依赖它的函数实例仍停在 cap 压出的
+        // 旧位置。实测 `c-family/c-common.cc`: 函数实例 `maybe_ne<1,ulong>` 被一枚
+        // 原生消费者 (锚点 459) 的 cap 链按到 459, 它依赖的类实例
+        // `poly_int<1,ulong>` 随后被地板装回模板定义点 514 ⇒ 函数体 (在 459 就地
+        // 构建) 里 `a.coeffs[…]` 撞 `invalid use of incomplete type`。
+        // 依赖者必须再抬到被依赖者的**装回后**位置: `eff` 只增不减, 按 deps 的
+        // 后序反复松弛到不动点 (类实例的地板是唯一的下界来源, 轮数以项数为界)。
+        for _round in 0..self.out.len() {
+            let mut changed = false;
+            for &n in &order {
+                // 纯声明 (函数实例的 `make_decl_only` 孪生体) 的落位就是**使用点**:
+                // 它只负责让调用点看得见名字, 把它抬过使用点就变成
+                // `undeclared identifier: __dcc_tplfn_…` (续 12 的那一族)。只有
+                // 类定义 (布局要完整) 与带体的函数定义才需要跟着被依赖者后移。
+                if !matches!(&self.out[n].2, CppDecl::Class(_))
+                    && !decl_has_function_body(&self.out[n].2)
+                {
+                    continue;
+                }
+                let n_is_class = matches!(&self.out[n].2, CppDecl::Class(_));
+                let mut max_child = 0usize;
+                let mut best_c = 0usize;
+                for &c in &self.deps[n] {
+                    // **类定义**只受布局依赖约束 (基类 + 按值成员): 成员体里用到的
+                    // 实例 (函数调用 / 成员体内部构造) 在 [temp.inst]/8 的晚检查轮
+                    // 才构建, 不要求先于类定义。用全依赖边会让一条「体里用到」的边
+                    // 把整族 `poly_int` 实例连锁抬到定义点之后 (实测探针:
+                    // `poly_int<1,long>` 527→3021, 连带 `operator*` 实例 555→3021,
+                    // 调用点反而看不见它的声明)。
+                    // 带体的**函数定义**相反: 它的体在声明流里就地构建, 体里用到的
+                    // 类必须先完整 ⇒ 依赖边照旧全部保留。
+                    if n_is_class {
+                        let in_layout = match &self.out[c].2 {
+                            CppDecl::Class(cc) => layout_deps_of[n].contains(&cc.name),
+                            _ => false,
+                        };
+                        if !in_layout {
+                            continue;
+                        }
+                    }
+                    if eff[c] > max_child {
+                        max_child = eff[c];
+                        best_c = c;
+                    }
+                }
+                if max_child > eff[n] {
+                    if dbg_tpl {
+                        let c = best_c;
+                        let (k, nm) = decl_kind_name(&self.out[c].2);
+                        let (kn, nn) = decl_kind_name(&self.out[n].2);
+                        eprintln!(
+                            "[tpl] raise-postfloor#{} {} {} eff {}->{} by #{} {} {}",
+                            n, kn, nn, eff[n], max_child, c, k, nm
+                        );
+                    }
+                    eff[n] = max_child;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut slots: Vec<Option<(usize, InstPoint, CppDecl)>> = std::mem::take(&mut self.out)
             .into_iter()
             .map(Some)
@@ -13246,6 +13310,32 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
             inits: inits
                 .iter()
                 .map(|i| {
+                    // [class.base.init]/2 + [temp.type]/1: `: Base<goal_t, candidate_t> (x)`
+                    // 里的实参可能写成**基类自己的成员 typedef 名** —— 它们继承进派生类
+                    // 作用域, 解析出来就是那枚直基的模板实参。派生类书写点没有那条作用域,
+                    // 所以先按基类实例的类体 typedef 把每个实参折回目标; 只有折后实参与
+                    // 基类实参逐字相同才认成那枚直基 (不同就是别的类型, 原样交回旧路径
+                    // 由 sema 如实报错, 不在书写点猜)。
+                    let rewritten: Option<String> = i.template_args.as_ref().and_then(|args| {
+                        let bargs = reg.unique_template_base_args(class, &i.name)?;
+                        let resolved: Option<Vec<MangleType>> = args
+                            .iter()
+                            .map(|a| match a {
+                                MangleType::Class(n) if !n.contains('<') && !n.contains(' ') => {
+                                    reg.instance_typedef(&i.name, &bargs, n, &[])
+                                },
+                                _ => Some(a.clone()),
+                            })
+                            .collect();
+                        let ra = resolved?;
+                        if reg.fold_args(&ra) != reg.fold_args(&bargs) {
+                            return None;
+                        }
+                        Some(
+                            reg.instance_class_name(&i.name, &bargs)
+                                .unwrap_or_else(|| reg.declared_instance_name(&i.name, &bargs)),
+                        )
+                    });
                     // D436: mem-initializer-id 写成 template-id (`: stor<false,true>(x)`)
                     // 时, 把它摊成实例名 —— 与**基类子句同一条算路** (上面 `CppDecl::Class`
                     // 臂的 `reg.instance_class_name(...).unwrap_or_else(declared_instance_name)`),
@@ -13254,8 +13344,10 @@ fn replace_template_types_in_decl(d: &CppDecl, reg: &TemplateRegistry) -> CppDec
                     // (与基类一致), 后续只认这条已代入的名字。
                     let (name, template_args) = match &i.template_args {
                         Some(args) => (
-                            reg.instance_class_name(&i.name, args)
-                                .unwrap_or_else(|| reg.declared_instance_name(&i.name, args)),
+                            rewritten.unwrap_or_else(|| {
+                                reg.instance_class_name(&i.name, args)
+                                    .unwrap_or_else(|| reg.declared_instance_name(&i.name, args))
+                            }),
                             None,
                         ),
                         None => (i.name.clone(), None),

@@ -12250,6 +12250,24 @@ fn cpp_cc1_instance_completeness() {
     cpp_gcc_cross_check("cpp-cc1-instance-completeness", src);
 }
 
+/// 第 18 轮（续 35）: **类模板实例完整性的第二组形状**。
+/// (1) `best_macro_match : public best_match<tree, cpp_hashnode *>` 的类外构造
+/// 把 mem-initializer-id 写成 `: best_match<goal_t, candidate_t> (…)` —— 实参是
+/// 基类自己的成员 typedef（继承名）。修前 dcc 按书写形态摊成
+/// `__dcc_template_best_match_goal_t_candidate_t`，sema 报
+/// `class 'best_macro_match' does not have any field named '…'`
+/// （c-spellcheck.cc 首错）。[class.base.init]/2 + [temp.type]/1 要求按
+/// **代入后的实参表**认成那枚直基子对象。
+/// (2) `gcc/debug.h:264` / `gcc/timevar.h:132` 的成员别名与按值字段
+/// （`typedef hash_map<…> child_map_t; child_map_t m;`）：完整性要求必须穿透
+/// 别名落到同一枚特化，实例定义得在使用点之前（[basic.types]/4）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_instance_completeness_2() {
+    let src = include_str!("../fixtures/cpp/cc1_instance_completeness_2.cpp");
+    cpp_gcc_cross_check("cpp-cc1-instance-completeness-2", src);
+}
+
 /// 第 18 轮（续 14）: **new 表达式的类型拼写与实例请求**。
 /// 真源 `gcc/debug.h:264` 的 `typedef hash_map<const_tree, int>
 /// decl_to_instance_map_t;` 与 `:268`/`:274` 的 `new decl_to_instance_map_t (count)`
