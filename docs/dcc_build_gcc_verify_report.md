@@ -2509,3 +2509,29 @@ two-dimensional char array). Gates (`LC_ALL=C`): lib 3911 passed / 2
 ignored, integration 1802 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1293`). The cc1 front end remains at 28 of 35
 green.
+
+The next station was `gcc/attribs.cc`, which stopped on
+`unsupported opaque declaration:  char attr_access::mode_names[][11];` —
+the out-of-class definition of `attr_access`'s two-dimensional mode-name
+table. The out-of-class classifier in the parser only skipped a single
+`[...]` group after the member name, so the second group failed the
+terminator test, the declaration fell through both the function and the
+variable entry points and was downgraded to `CppDecl::Opaque`; the same
+happened even when the definition spelled the complete bounds. Three tight
+fixes close it: `qualified_chain_ends_with` now loops over all array
+suffixes (the declarator grammar has no limit on their number), the new
+`Sema::adopt_static_member_decl_ty` takes the omitted outermost bound and
+the element type back from the in-class declaration
+([class.static.data]/2), reusing one `static_data_member_field` lookup
+shared with the linkage-name path, and `static_array_member_needs_storage`
+accepts nested arrays with a scalar leaf so the in-class initializer of a
+`char names[4][11]` member is emitted instead of a zero-filled entity. In
+the real TU `readelf -sW obj/attribs.o` shows a 44-byte weak
+`attr_access_mode_names` whose bytes are exactly `none\0…read_write\0`.
+`gcc/attribs.cc` now compiles green: rc 0 in 720 s, 384 360 B object (text
+212 079 / data 6 600 / bss 56), no further error. New cross-checked
+fixture `cc1_out_of_class_array_def.cpp` covers the GCC shape plus the
+definition-with-initializer and fully-spelled-bounds variants. Gates
+(`LC_ALL=C`): lib 3911 passed / 2 ignored / 0 failed, integration 1803
+passed / 6 ignored / 0 failed, fixtures green (`scanned=151`,
+`fixtures=1294`). The cc1 front end is at 29 of 35 green.

@@ -4942,3 +4942,79 @@ integration **1802 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 编不过）；(d) `lambda_predecl` 的 `operator()` 只登记声明，若调用点需要它的
 `const`/引用限定以外的属性（`noexcept` / 尾置属性）仍按 sema 既有口径走 lambda
 合成路径，不受影响。
+
+### 第 18 轮（续 34）：类外静态数组成员的省略边界
+
+**症状**（`gcc/attribs.cc` 的新首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
+```
+
+真源两处：`gcc/attribs.h:376` 的类内 `static constexpr char mode_names[4][11] = { "none", … };`
+（初值在声明上），`gcc/attribs.cc:2620` 的类外定义 `constexpr char attr_access::mode_names[][11];`
+（只补存储，[class.static.data]/2 允许省略最外层边界）。
+
+**定位**：`DCC_PARSE_TRACE=1` 打出 `C++ feature not yet supported: declaration form`，
+即整条走到 `parse_decl` 末尾的兜底。最小复现（g++ 全收）：
+
+```cpp
+struct A { static const char names[2][3]; };
+const char A::names[][3] = { "ab", "cd" };
+```
+
+实测**写出全边界也照样 Opaque**（`const char A::names[2][3] = …;` 逐字同一条错），
+所以这不是「不完整数组」那一侧的问题，而是**类外定义的分类器根本不认数组后缀**：
+`qualified_chain_ends_with` 里 G(spellcheck) 只跳**一组** `[...]`（为
+`tree_code_type_tmpl<N>::tree_code_type[];` 补的），第二组 `[3]` / `[11]` 落在
+终结符检查上 ⇒ `looks_like_out_of_class_var_def` 判否 ⇒ 两条入口（函数/变量）
+都不接 ⇒ 顶层容错吞成 `CppDecl::Opaque` ⇒ sema 硬报。
+
+**三段修法**（各补一处真源，不新增第二份判据）：
+
+1. `parser.rs` `qualified_chain_ends_with`：把「跳一组数组后缀」改成
+   `while` 循环（[dcl.array]/1 的维度链本就没有个数上限）。于是类外定义走
+   `parse_free_fn` → `out_of_class_member_from_parts` 的变量臂，名字仍是
+   `Cls::member`（与 D362 同一个拼写），数组维度与初值交回 `finish_global_var`
+   的既有后缀解析器。
+2. `sema.rs` `adopt_static_member_decl_ty`：定义的最外层边界**确实省略**时
+   （`Array { len: None }`），类型（边界 + 元素类型）从类内声明取回。不接这一步
+   的话定义自身是不完整数组：`require_complete_type` 硬拒，或登记一枚 0 边界的
+   实体。查找与 `static_data_member_def_linkage_name` 抽出同一个
+   `static_data_member_field`（「`::` 左边是类 + 成员是 static Field」只此一处），
+   两条消费点的判据因此不会漂移。写出边界的定义保持原判据（冲突声明不在这一格
+   悄悄抹平）。
+3. `sema.rs` `static_array_member_needs_storage`：允许**嵌套数组 + 标量叶**
+   （每层边界都要有）。D369 原本只认「元素为标量」的一维数组，于是
+   `mode_names[4][11]` 的类内初值不登记存储 —— 类外定义只补一枚零初始化实体，
+   读侧拿到全零（静默错值）。判据仍是一条递归谓词，类 / 指针元素照旧走旧路。
+
+**验证**（同一枚 `target/release/dcc`，g++ `-std=gnu++14` 对照）：
+
+* 最小复现 `A::names[][3] = {"ab","cd"}`、显式 `[2][3]`、以及类内初值 + 类外
+  `[]` 三形逐值相同。取整行指针 / 变量下标 / `sizeof` 的完整形
+  （`mode_names[4][11]` 四行 + 变量下标 + 行指针 + `sizeof` = 44/6）两侧逐字节一致。
+* `nm` 实证：`A::names` 是一枚真实对象（`V`，与 D369 的模糊链接同一取舍）；
+  真 TU 里 `readelf -sW obj/attribs.o` 给出
+  `attr_access_mode_names  44 OBJECT WEAK DEFAULT 3`，`.data` 里那 44 字节逐字是
+  `none\0…read_only\0write_only\0read_write\0`（类内初值真的落到数据段，
+  不是零初始化）。
+* 新夹具 `cc1_out_of_class_array_def.cpp`（GCC 原形 + 类外自带初值 + 写全边界
+  三形）× 两编译器逐值相同；单测 `cpp_cc1_out_of_class_array_def` 经
+  `cpp_gcc_cross_check` 三轮自洽。
+
+**TU 复测**（串行、同一枚二进制）：`gcc/attribs.cc` **rc=0**（720 s），
+产出 `obj/attribs.o`（384 360 B；text 212 079 / data 6 600 / bss 56），
+**本 TU 转绿**，无下一枚独立错误。cc1 前端 29/35。
+
+**门禁**（`LC_ALL=C`）：lib **3911 passed**（2 ignored，0 failed）/ integration
+**1803 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1294`，+1）。
+
+**残留**：(a) 写出**冲突边界**的定义（类内 `[2][3]`、类外 `[3][3]`）当前不报
+`conflicting declaration` —— 修前那一条是 Opaque 硬错，本轮之后编得过（读侧仍按
+类内类型；属「接受面」族，与 D345/D354 同批）；(b) 类外定义路径仍不携带
+`const`/`constexpr`/`inline` 说明符（`out_of_class_member_from_parts` 的变量臂传
+`GlobalVarQuals::default()`，先于本轮即如此），实体类型/链接性由类内声明一侧说话，
+attribs 这一形不受影响；(c) `adopt_static_member_decl_ty` 只接管最外层省略那一形，
+更深的省略（`char a[][3][]` 这类非法拼写）不在这一格。

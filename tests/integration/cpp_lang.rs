@@ -12769,3 +12769,24 @@ fn cpp_cc1_lambda_as_tparam() {
     let src = include_str!("../fixtures/cpp/cc1_lambda_as_tparam.cpp");
     cpp_gcc_cross_check("cpp-cc1-lambda-as-tparam", src);
 }
+
+/// 第 18 轮（续 34）: 类外静态数组成员定义的**省略最外层边界**。
+///
+/// 首错来自 `gcc/attribs.cc:2620` 的 `constexpr char attr_access::mode_names[][11];`
+/// —— 类内声明 (`attribs.h:376`) 给出 `static constexpr char mode_names[4][11]` 与
+/// 初值, 类外定义只补存储。dcc 的类外定义分类器 `qualified_chain_ends_with` 只跳过
+/// **一组**数组后缀, 第二组 `[11]` 落在终结符检查上 ⇒ 判否 ⇒ 整条降级
+/// `CppDecl::Opaque` ⇒ `unsupported opaque declaration`。
+///
+/// 两处修法: parser 循环跳过全部数组后缀 (与 [dcl.array]/1 的维度链一致);
+/// sema 在这一形上把省略的边界 (与元素类型) 从类内声明取回
+/// ([class.static.data]/2), 并让「嵌套数组 + 标量叶」也走 D369 的存储登记 ——
+/// 否则类内初值那条路对二维表仍旧不发射, 定义一侧只能得到零初始化。
+/// 夹具覆盖 GCC 原形 (变量下标 / 整行指针 / sizeof) 与「类外自带初值」
+/// 「类外写全边界」两个对照形, 两编译器逐值相同。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_out_of_class_array_def() {
+    let src = include_str!("../fixtures/cpp/cc1_out_of_class_array_def.cpp");
+    cpp_gcc_cross_check("cpp-cc1-out-of-class-array-def", src);
+}
