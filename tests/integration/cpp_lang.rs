@@ -12751,3 +12751,21 @@ fn cpp_cc1_adl_pointer_arg() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 第 18 轮（续 33）: `auto x = <lambda>` 作函数模板实参。
+///
+/// 首错来自 `gcc/attribs.cc:1608` 的 `auto predicate = [value](…)->bool{…}` 与
+/// `:1621` 的同形, 随后 `remove_attributes_matching (attrs, predicate)` 把闭包交给
+/// 函数模板: native 的 `infer_expr_ty` 没有 Lambda 臂 ⇒ `auto` 停在 `Auto` ⇒ 物化
+/// `remove_attributes_matching<auto>` ⇒ sema 报 `unsupported type: Auto`。
+///
+/// 修法两侧各一半: native 按 parser 铸的闭包名 (`__lambda_N`) 推导类型并记下签名;
+/// sema 在第二遍之前预登记那枚闭包类与 `operator()` 声明 —— 函数实例按「被依赖者
+/// 先出」排在调用者之前, 那时闭包类必须已经存在。夹具覆盖按值 / 无 / 按引用捕获,
+/// 直接作实参与经 range-for 类范围两种消费者 (两编译器逐值 `21303`)。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_lambda_as_tparam() {
+    let src = include_str!("../fixtures/cpp/cc1_lambda_as_tparam.cpp");
+    cpp_gcc_cross_check("cpp-cc1-lambda-as-tparam", src);
+}

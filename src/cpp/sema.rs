@@ -1859,6 +1859,25 @@ pub struct Sema {
     /// 建的作用域而不是再 push 一个 —— 两个作用域会让后登记的成员 (字段 / 别名 /
     /// 嵌套类型) 落进「查不到」的那一个。见 `build_decl::Class` 的复用分支。
     predeclared_instance_scopes: HashMap<ClassId, ScopeId>,
+    /// D(cc1-lambda-arg) 第 18 轮（续 33）: **被 native 当模板实参用过**的闭包类
+    /// 预登记表 (parser 闭包名 `__lambda_N` → 类 / 类作用域 / `operator()` 声明)。
+    ///
+    /// 闭包类本来是在 lowering 到 lambda 表达式时才合成的; 但 `auto x = [..]{…}`
+    /// 一旦作模板实参, 实例体按「被依赖者先出」排在**调用者之前**, 那时闭包类还
+    /// 不存在 (`predicate (…)` 的成员查找落空)。这里在第二遍之前只登记**声明**
+    /// (类符号 + `operator()` 签名), 体仍由 `build_lambda_closure` 在调用者那一遍
+    /// 补上, 并且复用同一个 ClassId —— 见 `lambda_escaping` 的筛选口径。
+    lambda_predecl: HashMap<String, LambdaPredecl>,
+}
+
+/// D(cc1-lambda-arg): 一枚被预登记的闭包类。`build_lambda_closure` 走到该 lambda
+/// 时复用 `class`/`scope`, 只补字段、构造函数与 `operator()` 的体。
+#[derive(Clone, Copy)]
+struct LambdaPredecl {
+    class: ClassId,
+    scope: ScopeId,
+    /// 预登记的 `operator()` 声明符号 (`None` = 尾置返回类型缺失, 答不出签名)。
+    op: Option<SymbolId>,
 }
 
 /// D449: 一条被推迟重查的完整性要求 (见 [`Sema::deferred_field_completeness`])。
@@ -2614,6 +2633,7 @@ impl Sema {
             draining_deferred_bodies: false,
             deferred_field_completeness: Vec::new(),
             predeclared_instance_scopes: HashMap::new(),
+            lambda_predecl: HashMap::new(),
         };
 
         // 注册 C++ runtime symbols（如 dccpp_dur_free, __dcc_eh_throw 等）
@@ -10655,9 +10675,30 @@ impl Sema {
         //    因此布局/链接名不会与另一枚 lambda 撞车。
         let saved_scope = self.current_scope;
         let saved_class = self.current_class;
-        let closure_name = format!("__dcc_lambda_{}", self.lambda_counter);
+        // D(cc1-lambda-arg) 第 18 轮（续 33）: 这枚 lambda 若已被预登记 (它的类型
+        // 作过模板实参), 复用那一枚类与类作用域 —— 实例体 (排在调用者之前) 已经
+        // 按同一个 ClassId 解析过 `operator()`; 在这里另铸一枚, 闭包就被拆成两个
+        // 互不相干的类, 调用点的实参转换必然失败。
+        let pre = self.lambda_predecl.get(&lam.closure_name).copied();
+        // 计数器只用于 `__dcc_lambda_thunk_{counter-1}` 的命名, 预登记路径也照常
+        // 推进, 使两条路径铸出的名字仍两两不同。
         self.lambda_counter += 1;
-        let (class_id, class_scope) = self.register_class(closure_name.clone(), Access::Private, &[]);
+        let (class_id, class_scope, closure_name) = match pre {
+            Some(p) => {
+                self.current_scope = p.scope;
+                let name = self
+                    .get_symbol(p.class.as_symbol())
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                (p.class, p.scope, name)
+            },
+            None => {
+                let name = format!("__dcc_lambda_{}", self.lambda_counter - 1);
+                let (cid, scope) =
+                    self.register_class(name.clone(), Access::Private, &[]);
+                (cid, scope, name)
+            },
+        };
         let class_sym = class_id.as_symbol();
         if let Some(info) = self.class_infos.get_mut(class_id.0) {
             info.is_complete = true;
@@ -10759,12 +10800,19 @@ impl Sema {
                 is_volatile: false,
                 ref_qual: None,
             };
-            let op_sym = self.add_symbol(
-                LAMBDA_OPERATOR_NAME.to_string(),
-                CxxSymbolKind::Method,
-                fn_ty,
-                Access::Public,
-            );
+            // 预登记路径已经有 `operator()` 的声明符号 —— 成员查找与调用点的
+            // 重载决议都按它答过, 这里只补体 (与类外成员定义「声明→定义」同形,
+            // 走 `on_existing`)。
+            let op_sym = match pre.and_then(|p| p.op) {
+                Some(s) => s,
+                None => self.add_symbol(
+                    LAMBDA_OPERATOR_NAME.to_string(),
+                    CxxSymbolKind::Method,
+                    fn_ty,
+                    Access::Public,
+                ),
+            };
+            // 预登记路径的 owner 已在预登记遍设过, 这一句是幂等的。
             self.set_owner(op_sym, class_sym);
             self.current_class = Some(class_id);
             Self::lambda_rewrite_body(&mut body, &member_names);
@@ -10785,7 +10833,11 @@ impl Sema {
             self.current_class = saved_class;
             let op_sym = built?;
             if let Some(info) = self.class_infos.get_mut(class_id.0) {
-                info.methods.push(op_sym);
+                // 预登记遍已经推过同一枚符号, 不重复入表 (重复会让成员表出现两个
+                // 同 id 的条目, 某些遍历按它计数)。
+                if !info.methods.contains(&op_sym) {
+                    info.methods.push(op_sym);
+                }
             }
             // [conv.func]/1: 无捕获 + 非泛型 lambda 额外铸一枚 thunk 自由函数。
             // 直接复用上面已 `convert_type` / `lambda_rewrite_body` 成形的
@@ -12763,6 +12815,13 @@ impl Sema {
                 Err(format!("unknown class type: {}", inst))
             },
             MangleType::Class(name) => {
+                // D(cc1-lambda-arg) 第 18 轮（续 33）: native 从 `auto x = <lambda>`
+                // 推出的类型是 parser 铸的闭包名 (`__lambda_N`), 它不对应任何声明,
+                // 只对应 sema 预登记的那枚闭包类。按名字直取 ClassId, 不走符号查找
+                // (那枚类是按 `__dcc_lambda_N` 登记在符号表里的)。
+                if let Some(p) = self.lambda_predecl.get(name) {
+                    return Ok(CxxType::Class(p.class));
+                }
                 // D(opts-diagnostic): 源码写了 `::name` 时 parser 保留的前导 `::` 表示
                 // **全局作用域限定** —— 必须绕过当前类作用域的成员 typedef 查找,
                 // 直接走全局符号 + 内建表。否则 array2 实例里的 `::size_t` 会被
@@ -32463,6 +32522,97 @@ impl Sema {
         self.predeclared_instance_scopes.insert(class_id, class_scope);
     }
 
+    /// D(cc1-lambda-arg) 第 18 轮（续 33）: 在第二遍之前预登记**作模板实参用过**的
+    /// 闭包类 (类符号 + `operator()` 声明)。
+    ///
+    /// 筛选口径由 native 给: 只有推导 `auto x = <lambda>` 且那个类型真的落进模板
+    /// 实参表的闭包名才进 [`crate::cpp::template::TemplateRegistry::lambda_escaping`]。
+    /// 其余 lambda 一个都不碰 —— 模板体内的 lambda 会随实例化被 lowering 多次
+    /// (同一个 parser 闭包名), 预登记它们会把两枚不同实例的闭包并成一个类, 那是
+    /// 静默错值; 那一路仍按旧口径在 lowering 时现铸 `__dcc_lambda_N`。
+    ///
+    /// **best-effort**: 形参/返回类型折不出 (引用了后登记的别名等) 就只登记类名,
+    /// `operator()` 留给调用者那一遍补 —— 真正的失败点在实例体, 那里会如实拒绝,
+    /// 不在这里猜一个能编过的签名。
+    fn predeclare_escaping_lambda_closures(&mut self) {
+        let mut wanted: Vec<(String, crate::cpp::template::LambdaClosureSig)> = self
+            .templates
+            .lambda_escaping
+            .iter()
+            .filter_map(|n| {
+                self.templates
+                    .lambda_closures
+                    .get(n)
+                    .map(|s| (n.clone(), s.clone()))
+            })
+            .collect();
+        // 发号必须可复现: `HashSet` 的遍历序每个进程都不同, 直接按它发号会让同一份
+        // 源码在不同运行里铸出不同的闭包类名。
+        wanted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (closure_name, sig) in wanted {
+            if self.lambda_predecl.contains_key(&closure_name) {
+                continue;
+            }
+            let minted = format!("__dcc_lambda_{}", self.lambda_counter);
+            self.lambda_counter += 1;
+            let Ok(class_id) = self.register_forward_class(&minted) else {
+                continue;
+            };
+            // 类作用域由本遍创建, `build_lambda_closure` 复用同一个 (与 D492 的
+            // `predeclared_instance_scopes` 同一条「一个类只有一个类作用域」纪律)。
+            let class_scope = self.push_scope(ScopeKind::Class);
+            if let Some(s) = self.scopes.get_mut(class_scope.0) {
+                s.owner_symbol = Some(class_id.as_symbol());
+            }
+            if let Some(sym) = self.symbols.get_mut(class_id.0) {
+                sym.scope = class_scope;
+            }
+            let saved_class = self.current_class;
+            self.current_class = Some(class_id);
+            if let Some(info) = self.class_infos.get_mut(class_id.0) {
+                info.is_complete = true;
+            }
+            // `operator()` 声明与 `build_lambda_closure` 第 6 步同一签名口径。
+            // 没有尾置返回类型的 lambda 要从体里推导, 预登记期答不出 ⇒ 只登记类。
+            let op = sig.ret.as_ref().and_then(|ret_mt| {
+                let ret = self.convert_type(ret_mt).ok()?;
+                let mut params: Vec<CxxType> = Vec::with_capacity(sig.params.len());
+                for p in &sig.params {
+                    params.push(self.convert_type(p).ok()?);
+                }
+                let fn_ty = CxxType::Function {
+                    ret: Box::new(ret),
+                    params,
+                    is_const: !sig.is_mutable,
+                    is_volatile: false,
+                    ref_qual: None,
+                };
+                Some(self.add_symbol(
+                    LAMBDA_OPERATOR_NAME.to_string(),
+                    CxxSymbolKind::Method,
+                    fn_ty,
+                    Access::Public,
+                ))
+            });
+            if let Some(op_sym) = op {
+                self.set_owner(op_sym, class_id.as_symbol());
+                if let Some(info) = self.class_infos.get_mut(class_id.0) {
+                    info.methods.push(op_sym);
+                }
+            }
+            self.current_class = saved_class;
+            self.pop_scope();
+            self.lambda_predecl.insert(
+                closure_name,
+                LambdaPredecl {
+                    class: class_id,
+                    scope: class_scope,
+                    op,
+                },
+            );
+        }
+    }
+
     /// 从 `require_complete_type` 的错误串里取出不完整类型名 (`'X'`)。
     /// 形如 `invalid use of incomplete type 'X'`, 可能前后还被 `with_site` 包了上下文,
     /// 故用子串查找而非前缀匹配。
@@ -32858,6 +33008,12 @@ impl Sema {
         // 这类「这枚类有没有转型函数」的询问必须答类的事实, 不是登记顺序的事实。
         // 只登记声明, 不动落位与体 (体仍在 D74 的延迟池)。
         self.predeclare_instance_member_decls(decls);
+
+        // D(cc1-lambda-arg): 作模板实参用过的闭包类同样要在第二遍之前**只登记声明**
+        // —— 函数实例的落位在调用者之前 (被依赖者先出), 那时 lowering 调用者的体才
+        // 合成闭包类的旧路赶不上。筛选口径 (哪些闭包名) 由 native 在 `ensure_fn_instance`
+        // 里记进 `templates.lambda_escaping`。
+        self.predeclare_escaping_lambda_closures();
 
         // 第二遍：完整构建
         //
