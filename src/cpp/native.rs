@@ -26382,4 +26382,47 @@ int use_it(box<int> &b) { bump(b.begin()); return *b.begin(); }
         );
     }
 
+    /// 第 18 轮（续 36）: `&&` / `||` 的 HIR 结果类型是 `bool`。
+    ///
+    /// 修前 sema 与比较运算符共用 `relational_result_type()`（记 `int`），而降级层
+    /// `lower_logical_and` / `lower_logical_or` 交出的**一直**是 `Type::Bool`，
+    /// native 的 `infer_expr_ty` / `binop_ty` 也按 `Bool` 记。于是
+    /// `gcc/c-family/c-opts.cc:1029` 的
+    /// `return !!warn_deprecated; return (warn_deprecated && cxx_dialect >= d);`
+    /// 被 auto 返回类型推导判成 `Bool` vs `Integer{32,signed}` 而硬拒。
+    ///
+    /// [dcl.spec.auto]/9 要求多枚 return 推出**同一个**类型：`bool` 与 `int` 混用是
+    /// ill-formed（g++ 15.3 逐字 `inconsistent types 'bool' and 'int' deduced`），
+    /// 所以修在类型真源（`&&` / `||` 的结果是 `bool`），**不做**算术归并。
+    #[test]
+    fn cc1_lambda_return_deduce_keeps_single_type() {
+        // 正面: GCC 原形 —— 两枚 return 都经 `!` / `&&` / `||`, 推出同一个 `bool`。
+        native_hir_of_src(
+            "int w; int d0;\n\
+             int f () {\n\
+               auto p = [&] (int d) { if (w) return !!w; return (w && d0 >= d); };\n\
+               auto q = [] (int a, int b) { if (a) return !!a; return (a || b); };\n\
+               auto g = [&] (int d) { if (w) return !!w; return (w && d0 >= d); };\n\
+               return p (1) + q (0, 1) + g (2);\n\
+             }",
+        )
+        .expect("`&&` / `||` 的两枚 return 在 g++ 与 dcc 那里都推出 bool");
+
+        // 反面一: `bool` 与 `int` 混用 (g++: inconsistent types 'bool' and 'int')。
+        let err = native_hir_of_src(
+            "int f () { auto p = [] { if (1) return true; return 1; }; return p (); }",
+        )
+        .expect_err("[dcl.spec.auto]/9: 两枚 return 的类型不同必须硬拒");
+        assert!(err.contains("different types"), "{err}");
+
+        // 反面二: 类与 `int` 混用同样必须拒绝 —— 归并只到「同一个类型」为止。
+        let err = native_hir_of_src(
+            "struct S { int a; };\n\
+             int f (int c) { auto p = [c] { if (c) { S s; s.a = 1; return s; } return 1; };\n\
+             return p () + 1; }",
+        )
+        .expect_err("类与 int 的返回分支不得被归并");
+        assert!(err.contains("different types"), "{err}");
+    }
+
 }
