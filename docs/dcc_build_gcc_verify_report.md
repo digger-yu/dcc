@@ -2417,3 +2417,50 @@ only through argument-dependent lookup with a pointer argument
 verbatim. Gates (`LC_ALL=C`): lib 3910 passed / 2 ignored, integration 1800
 passed / 6 ignored / 0 failed, fixtures green (`scanned=151`,
 `fixtures=1291`). The cc1 front end remains at 28 of 35 green.
+
+Follow-up 31 (2026-11-26): argument-dependent lookup for an unqualified function
+call whose argument is a *pointer or reference to a class template
+specialization* is now implemented, closing `gcc/attribs.cc`'s
+`undeclared identifier: begin (使用点: handle_ignored_attributes_option)`
+(`attribs.cc:237`, `for (auto opt : v)` with `v` of type `vec<char *> *`).
+Four independent gaps stacked behind that one message. (1) Sema's
+`adl_namespaces_for_type` handled only a top-level `CxxType::Class`; pointer,
+reference and array types were delegated to `adl::collect_adl_namespaces_for_type`,
+whose `extract_class_namespace` has no symbol table and always returns empty, so
+a pointer argument contributed no associated namespace. It now recurses through
+the pointer/reference/array layers itself and, for an instantiated class name,
+walks `templates.instance_identity` back to the primary template's declared
+namespace (the same rule as native's `adl_namespaces_of_class`). (2) The
+`begin`/`end` of a range-for are implicit calls created by sema's
+`build_range_for`; they never pass through native's `fn_call_site`, so the
+function template was never monomorphized and no symbol existed to find. Native
+now calls `materialize_range_free_fn` for a range that is neither an array nor a
+class with a same-named member, running the *same* deduction and
+`ensure_fn_instance` path as a source-level call; sema's `range_free_callee_name`
+consumes the resulting instance name only when the symbol actually exists and
+otherwise falls back to ordinary unqualified lookup, so a guard that declines to
+instantiate can never produce a dangling name. (3) `fn_call_site` only expanded
+an unqualified template name along the lexical namespace chain; it now also
+consults the associated namespaces of the argument types (pointers, references,
+class template specializations and their template arguments). (4) The pattern
+side spelled `vec<T>` while the argument side carried the registered name
+(`ns::vec`), so `Template`-`Template` comparison rejected every candidate; a new
+`qualify_pattern_templates` completes short class-template names from the
+template's declaration namespace, and `free_call_instance` deliberately matches
+registered names *exactly* (`deduce_for_call_exact`) instead of using
+`canonical_name`'s unique-short-prefix rewrite — otherwise an unrelated
+namespace's `begin` would be pulled in. All name formatting goes through the new
+`template::fn_instance_c_name` (native's `tplfn_c_name` delegates to it), so the
+instance created by the rewriter and the one consumed by sema cannot diverge.
+New cross-checked fixture `cc1_adl_pointer_arg.cpp` covers pointer- and
+reference-argument range-for, explicit unqualified calls, nested namespaces and
+both a function template and a non-template inline function (`10 10 4 10 1 10`,
+rc 0 on both compilers); `cpp_cc1_adl_pointer_arg` additionally compiles a
+non-ADL control (a viable same-named template in a namespace *not* associated
+with the argument) and asserts that both dcc and g++ reject it.
+`gcc/attribs.cc` was rerun serially: rc 1 after about ten minutes, past the
+`begin` error, stopping at the next independent error `unsupported type: Auto`
+(no use site attached; left for the next station). Gates (`LC_ALL=C`): lib 3910
+passed / 2 ignored, integration 1801 passed / 6 ignored / 0 failed, fixtures
+green (`scanned=151`, `fixtures=1292`). The cc1 front end remains at 28 of 35
+green.
