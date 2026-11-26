@@ -7465,6 +7465,18 @@ impl Sema {
         if matches!(dest, CxxType::Ellipsis | CxxType::Void) {
             return None;
         }
+        // [conv] 里**没有**「转换到数组类型」这一档: 数组目的不是本判据的问题,
+        // 逐元素交付归 `deliver_data_list_*` / `emit_agg_place`。修前
+        // `const enum c_declspec_word a[] = { cdw_const, ... }`（GCC
+        // `c/c-decl.cc:7651` 的 `ignored_quals_list`）的整枚花括号表被
+        // `build_expr` 按**首元素**定型成 `c_declspec_word`, 于是走进下面枚举源
+        // 那一支: 目的既不是同一枚举也不是算术目的 ⇒ 硬拒成
+        // `cannot convert 'c_declspec_word' to 'const c_declspec_word[6]' in
+        // initialization`。`int` 元素数组不触发只是因为它不是枚举源。数组目的
+        // 本身不可能由任何一段标准转换得到, 故在这里让路 (与 `...`/`void` 同一格)。
+        if matches!(dest, CxxType::Array { .. }) {
+            return None;
+        }
         // D487 [conv.ptr]/1 + [basic.fundamental]/10: `nullptr` 的静态类型是
         // `std::nullptr_t`。它交进任意指针 / 成员指针是标准转换；交进 `bool` / 整型 /
         // 浮点 / 枚举**没有**任何转换（g++ 逐形实测 `bool b = nullptr;` 也拒 ——

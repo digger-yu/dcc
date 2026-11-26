@@ -12507,11 +12507,26 @@ fn cpp_cc1_pointer_integer_overload() {
 /// `member 'insert' not found`）与 `c-family/c-attribs.cc:5831` 的
 /// `spec = '+';`（缺 `operator=(char)` ⇒ `conversion from 'char' to
 /// non-scalar type 'string' in assignment`）。夹具用 unevaluated `decltype`
-/// 钉住两枚成员（host `gcc` 链接，不引入 `std::string` 运行期引用）。
-/// 两编译器逐值相同：`8 8`。
+/// 钉住各枚成员（host `gcc` 链接，不引入 `std::string` 运行期引用）。
+/// 续 24 又补了同族的 `resize` 两枚与 `operator[]`（`&spec[...]` 给 sprintf 写）。
+/// 两编译器逐值相同：`8 8 4 4 8`。
 #[test]
 #[cfg(unix)]
 fn cpp_cc1_stdlib_shim_gaps() {
     let src = include_str!("../fixtures/cpp/cc1_stdlib_shim_gaps.cpp");
     cpp_gcc_cross_check("cpp-cc1-stdlib-shim-gaps", src);
+}
+
+/// 第 18 轮（续 24）: 局部 `const enum` 数组的聚合初值。
+/// 真源 `c/c-decl.cc:7651`（`grokdeclarator`）的
+/// `const enum c_declspec_word ignored_quals_list[] = { cdw_const, ... };`。
+/// 修前整枚花括号表按首元素定型成枚举值, 被声明的隐式转换判据硬拒成
+/// `cannot convert 'c_declspec_word' to 'const c_declspec_word[6]' in
+/// initialization`; 数组目的本就不该进标量转换判据。
+/// 两编译器逐值相同：`4 0 24 36`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_array_init_from_enum() {
+    let src = include_str!("../fixtures/cpp/cc1_array_init_from_enum.cpp");
+    cpp_gcc_cross_check("cpp-cc1-array-init-from-enum", src);
 }
