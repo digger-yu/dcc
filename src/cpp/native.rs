@@ -17370,7 +17370,9 @@ fn cpp_static_initializer(
                 ty: ty.clone(),
             })
         },
-        CppExpr::AddrOf(inner) => static_addr_initializer(inner, ty, symbols, layout),
+        CppExpr::AddrOf(inner) => {
+            static_addr_initializer(inner, ty, symbols, layout, const_value_map)
+        },
         // 初值上的常量转换：去掉 cast 节点后形状不变（宽度由对象类型决定），
         // 因此可逐层剥开。其余形态（函数调用 / 成员访问 …）不建模。
         CppExpr::Cast(_, inner) | CppExpr::StaticCast { expr: inner, .. } => {
@@ -17809,6 +17811,7 @@ fn static_addr_initializer(
     ty: &ast::Type,
     symbols: &[CxxSymbol],
     layout: &StaticInitLayout,
+    const_value_map: &HashMap<String, i128>,
 ) -> Option<ast::Expr> {
     match inner {
         // `&x` / `&arr`: 任意变量取址 (标量也可, 与数组衰减不同)。
@@ -17819,11 +17822,17 @@ fn static_addr_initializer(
             None => function_addr_initializer(name, ty, symbols),
         },
         // `&arr[k]`：下标只接常量偏移，否则不是链接期可表示量。
+        // [expr.sub]/1 的索引可以是任意整型常量表达式, 不止字面量:
+        // `gcc/tree.h` 的 `T_I` 展开成 `&integer_types[itk_int]`, 索引是枚举量。
+        // 语法层的 `fold_static_init_operands` 不进入取址根节点 (`AddrOf` 是
+        // 「链接期地址」节点), 下标因此保留 `Ident` —— 这里用与 `arr + k`
+        // 同一份常量折叠 ([`const_init_int`]) 求值; 折不出的下标仍如实 `None`。
         CppExpr::BinOp(crate::cpp::parser::BinOpKind::Index, base, idx) => {
-            let (CppExpr::Ident(name), CppExpr::IntLit(k)) = (base.as_ref(), idx.as_ref()) else {
+            let CppExpr::Ident(name) = base.as_ref() else {
                 return None;
             };
-            static_addr_from_base(name, *k, ty, symbols)
+            let k = i64::try_from(const_init_int(idx, symbols, layout, const_value_map)?).ok()?;
+            static_addr_from_base(name, k, ty, symbols)
         },
         // `&obj.field` / `&obj.a.b`: 具名全局对象内部的字段地址同样是链接期常量
         // (地址常量 + 常量偏移), 由 `ast::Member` 链表达 —— 后端
@@ -17833,39 +17842,69 @@ fn static_addr_initializer(
         // 缺这一臂整份 TU 只能报「static initializer 不可链接期表示」。
         // 只接**以具名全局对象为根**的成员链: `&p->f` 要读指针 `p` 的值, 那不是
         // 链接期可表示的常量, 仍如实交回 `None`。
-        CppExpr::Member(base, field) => static_addr_from_member(base, field, ty, symbols, layout),
+        // GTY root 表的 `&lazy_hex_fp_values[0].hex_str` 是同一形再套一层数组
+        // 下标 (根 → 元素 → 成员), 同一条链在 [`static_addr_from_member`] 里接。
+        CppExpr::Member(base, field) => {
+            static_addr_from_member(base, field, ty, symbols, layout, const_value_map)
+        },
         // `&*p` 与 `p` 同值（p 本身必须是链接期地址，否则不接）。
         CppExpr::UnaryOp(crate::cpp::parser::UnaryOpKind::Deref, sub) => {
-            static_addr_initializer(sub, ty, symbols, layout)
+            static_addr_initializer(sub, ty, symbols, layout, const_value_map)
         },
         _ => None,
     }
 }
 
-/// `&<具名全局对象>.f1.….fn` 的链接期表示: 以对象的**发射链接名**为根的
-/// `ast::Member` 链。每一层的 `ast::Type` 都取自布局层 ([`IrLowerer::lower_type`]),
-/// 后端据此查 `Field::offset` —— 偏移只有这一份真源, 本函数不自算。
+/// 取址链上的一步：数组元素下标或成员名 ([expr.sub] / [expr.ref])。
+enum AddrChainStep {
+    Index(i128),
+    Field(String),
+}
+
+/// `&<具名全局对象>[i].f1.….fn` 的链接期表示: 以对象的**发射链接名**为根的
+/// `ast::Member` / `ast::Index` 链。每一层的 `ast::Type` 都取自布局层
+/// ([`IrLowerer::lower_type`]), 后端据此查 `Field::offset` 与元素宽度 —— 偏移
+/// 只有这一份真源, 本函数不自算。
 fn static_addr_from_member(
     base: &CppExpr,
     field: &str,
     ty: &ast::Type,
     symbols: &[CxxSymbol],
     layout: &StaticInitLayout,
+    const_value_map: &HashMap<String, i128>,
 ) -> Option<ast::Expr> {
-    /// 成员链的根必须是具名全局对象; 中间层只能是 `Member` (`a.b.c`)。
-    fn root_chain(e: &CppExpr) -> Option<(String, Vec<&str>)> {
+    /// 链的根必须是具名全局对象; 中间层只能是 `Member` (`a.b.c`) 或 `Index`
+    /// (`a[i]`, `a[i].b`)。后一形是 GTY root 表的 `&lazy_hex_fp_values[0].hex_str`
+    /// —— 元素是聚合体, 成员地址 = 数组基址 + 常量下标 + 字段偏移, 三者都是
+    /// 链接期常量, 后端 `const_eval` 的 `AddrOf(Index)` / `AddrOf(Member)` 臂
+    /// 递归求同一条地址链。下标仍按 [`const_init_int`] 折常量。
+    fn root_chain(
+        e: &CppExpr,
+        symbols: &[CxxSymbol],
+        layout: &StaticInitLayout,
+        const_value_map: &HashMap<String, i128>,
+        steps: &mut Vec<AddrChainStep>,
+    ) -> Option<String> {
         match e {
-            CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) => Some((n.clone(), Vec::new())),
+            CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) => Some(n.clone()),
             CppExpr::Member(inner, f) => {
-                let (n, mut path) = root_chain(inner)?;
-                path.push(f.as_str());
-                Some((n, path))
+                let root = root_chain(inner, symbols, layout, const_value_map, steps)?;
+                steps.push(AddrChainStep::Field(f.clone()));
+                Some(root)
+            },
+            CppExpr::BinOp(crate::cpp::parser::BinOpKind::Index, inner, idx) => {
+                let root = root_chain(inner, symbols, layout, const_value_map, steps)?;
+                let k = i64::try_from(const_init_int(idx, symbols, layout, const_value_map)?).ok()?;
+                steps.push(AddrChainStep::Index(i128::from(k)));
+                Some(root)
             },
             _ => None,
         }
     }
     let span = dummy_span();
-    let (name, path) = root_chain(base)?;
+    let mut steps = Vec::new();
+    let name = root_chain(base, symbols, layout, const_value_map, &mut steps)?;
+    steps.push(AddrChainStep::Field(field.to_string()));
     let sym = resolve_global_var(symbols, &name)?;
     let link = sym.linkage_name.clone()?;
     let mut cur_ty = sym.ty.clone();
@@ -17878,20 +17917,39 @@ fn static_addr_from_member(
         span: span.clone(),
         ty: root_ast,
     };
-    for f in path.into_iter().chain(std::iter::once(field)) {
-        let next_ty = layout.lowerer.member_cxx_type(&cur_ty, f)?;
-        let next_ast = layout.ast_ty(&next_ty)?;
-        expr = ast::Expr::Member {
-            expr: Box::new(expr),
-            field: ast::Ident {
-                name: f.to_string(),
-                span: span.clone(),
+    for step in steps {
+        match step {
+            AddrChainStep::Index(k) => {
+                let elem = element_or_pointee(cur_ty.clone())?;
+                let elem_ast = layout.ast_ty(&elem)?;
+                expr = ast::Expr::Index {
+                    arr: Box::new(expr),
+                    idx: Box::new(ast::Expr::Int {
+                        v: k,
+                        span: span.clone(),
+                        ty: ast::Type::Int,
+                    }),
+                    span: span.clone(),
+                    ty: elem_ast,
+                };
+                cur_ty = elem;
             },
-            span: span.clone(),
-            ty: next_ast,
-            is_arrow: false,
-        };
-        cur_ty = next_ty;
+            AddrChainStep::Field(f) => {
+                let next_ty = layout.lowerer.member_cxx_type(&cur_ty, &f)?;
+                let next_ast = layout.ast_ty(&next_ty)?;
+                expr = ast::Expr::Member {
+                    expr: Box::new(expr),
+                    field: ast::Ident {
+                        name: f,
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                    ty: next_ast,
+                    is_arrow: false,
+                };
+                cur_ty = next_ty;
+            },
+        }
     }
     Some(ast::Expr::AddrOf {
         e: Box::new(expr),

@@ -2346,3 +2346,36 @@ three to the independent link-time initializer gap
 representable at link time …`. Gates (`LC_ALL=C`): lib 3909 passed / 2
 ignored, integration 1798 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1289`).
+
+Follow-up 29 (2026-11-26): two TUs stopped at the same family,
+`global object '<name>' has a static initializer that is not representable at
+link time (dynamic initialization is not emitted)` —
+`gt_ggc_r_gt_c_family_c_cppbuiltin_h` and `print_char_table`. Both
+initializers are in fact constant; the writer simply did not know two address
+shapes. First, the member chain in `static_addr_from_member` accepted only a
+bare `Ident`/`QualifiedAccess` root with `Member` steps, so a constant array
+subscript in the middle (`&lazy_hex_fp_values[0].hex_str`, from
+`build/gcc/gt-c-family-c-cppbuiltin.h`) made the whole chain fail; the chain
+is now a sequence of `Index(i128)`/`Field` steps decomposed from
+`Member`/`BinOp(Index, …)`, and the AST is built level by level with element
+and field types taken from the layout layer, so the existing recursive
+`AddrOf(Index)`/`AddrOf(Member)` arms of `const_eval::eval_full` produce the
+`R_X86_64_64` addend with no second offset computation. Second, the `&arr[i]`
+arm matched only an integer literal, while `gcc/tree.h` defines
+`integer_type_node` as `integer_types[itk_int]`, so every `format_type_detail`
+row in `print_char_table` initialized its `type` field with
+`&integer_types[itk_int]`; the parser-side `fold_static_init_operands` does not
+descend into an `AddrOf` root (address constants are their own root kind), so
+`arr + itk_int` folded but `&arr[itk_int]` did not. The link-time index now
+goes through the same `const_init_int` used by `arr + k`, and an index that
+cannot be folded still returns `None` rather than guessing. The
+named-global-object root requirement is unchanged (`&p->f`/`&(*p).f` still
+rejected). New cross-checked fixture `cc1_link_time_static_init.cpp` mirrors
+both real tables (member-of-element addresses, `1 * (CNT)`, `sizeof (arr[0])`,
+function-address casts, `LAST_GGC_ROOT_TAB`, partial `NOLENGTHS`) and
+dereferences them at run time: `1 1 1 25 hx sfx 42 7 24`, rc 0 on both
+compilers. `c-family/c-cppbuiltin.cc` and `c-family/c-format.cc` were rerun
+serially: both **rc 0** (576 s and 347 s, zero `^error` lines), so the cc1
+front end is now **28 of 35** green. Gates (`LC_ALL=C`): lib 3909 passed /
+2 ignored, integration 1799 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1290`).
