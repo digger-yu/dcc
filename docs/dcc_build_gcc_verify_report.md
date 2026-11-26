@@ -2277,3 +2277,34 @@ error, stopping at the next independent one,
 (`scanned=151`, `fixtures=1285`). The cc1 front end is still 23 of 35 TUs
 green; `c/c-decl.cc` advanced again but did not turn green.
 
+Follow-up 27 (2026-11-26): `c/c-decl.cc` stopped at
+`'m_entries' is a private member of '__dcc_template_hash_table_c_struct_hasher_n0_xcallocator'`.
+A minimal repro is a class template with
+`template <typename E> friend void gt_ggc_mx (HT<E> *);` whose function-template
+body reads `h->m`. The parser consumed and then dropped the template header of
+a friend declaration (D327) and parsed the entity as an ordinary member, so
+sema registered the friend as one concrete function symbol whose parameter even
+named a bogus instance `__dcc_template_HT_E`; the use point is the distinct
+specialization symbol `__dcc_tplfn_gt_ggc_mx_1_int`, so `friend_grantors_of`
+matched nothing and a legal access was rejected as if written outside any
+class. Per [temp.friend]/1 a template friend grants access to all of its
+specializations, and because a class-template body is expanded per instance,
+every instance inherits that declaration. The parser now keeps the header
+(same single header machine, dispatched through `tpl_entity_via_member_arms`)
+and rewrites the entity into `Template { MemberFn { is_friend: true } }`, the
+only shape reserved for friend function templates, so ordinary member function
+templates remain distinguishable. Sema records the names in
+`ClassInfo::friend_fn_templates` and matches the current
+`__dcc_tplfn_<template>_<cand>_<args>` symbol against the registry's candidate
+indices, which bounds the match so template names that are prefixes of one
+another cannot be confused. The friend branch returns before any parameter
+conversion, which also removes the bogus `HT<E>` instantiation and the
+unrelated `unknown class type: T` rejection. New cross-checked fixture
+`cc1_instance_access_control` covers two instances, member and member-template
+access, a friend struct and friend templates (`2 1 11 107 1 2 3 3`, rc 0 on
+both compilers); a `native_hir_of_src` unit test pins that a same-named but
+non-friend function template is still rejected. `c/c-decl.cc` was rerun
+serially: **rc 0 after about 27 minutes**, so this TU turned green and the cc1
+front end is now 24 of 35. Gates (`LC_ALL=C`): lib 3909 passed / 2 ignored,
+integration 1795 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1286`).

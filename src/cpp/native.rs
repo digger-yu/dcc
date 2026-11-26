@@ -18805,6 +18805,36 @@ mod tests {
         assert!(err.contains("901"), "{err}");
     }
 
+    /// 第 18 轮（续 28）[temp.friend]/1：`template <…> friend …` 授予的是该函数
+    /// 模板**全部特化**的访问权；同名但**不是友元**的另一枚函数模板读同一实例的
+    /// private 仍须被拒。两向都钉，防止「按名字整体放行」这条退化实现混进来。
+    #[test]
+    fn cc1_instance_access_control_covers_friend_templates_only() {
+        let ok = "\
+            template <typename D> class H {\n\
+              int m;\n\
+              template <typename T> friend int probe (H<T> *);\n\
+            public:\n\
+              H () : m (1) {}\n\
+            };\n\
+            template <typename T> int probe (H<T> *h) { return h->m; }\n\
+            int main (void) { H<int> h; return probe (&h); }\n";
+        native_hir_of_src(ok).expect("友元函数模板的特化必须能读实例 private");
+
+        let bad = "\
+            template <typename D> class H {\n\
+              int m;\n\
+              template <typename T> friend int probe (H<T> *);\n\
+            public:\n\
+              H () : m (1) {}\n\
+            };\n\
+            template <typename T> int probe (H<T> *h) { return h->m; }\n\
+            template <typename T> int thief (H<T> *h) { return h->m; }\n\
+            int main (void) { H<int> h; return probe (&h) + thief (&h); }\n";
+        let err = native_hir_of_src(bad).expect_err("非友元模板读 private 必须被拒");
+        assert!(err.contains("private member"), "{err}");
+    }
+
     /// D315: `static_assert` 的条件必须被当成一个**模板使用点**。
     ///
     /// 判据是**双向**的, 因为这条缺陷的形状恰恰是「静默空过」: 折不出常量时

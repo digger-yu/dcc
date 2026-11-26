@@ -12586,3 +12586,20 @@ fn cpp_cc1_gt_pch_tpl_overload() {
     let src = include_str!("../fixtures/cpp/cc1_gt_pch_tpl_overload.cpp");
     cpp_gcc_cross_check("cpp-cc1-gt-pch-tpl-overload", src);
 }
+
+/// 第 18 轮（续 28）: 实例类的访问控制上下文 —— `template <…> friend …` 授予
+/// 的是该函数模板**全部特化**的访问权，而类模板的每个实例都带同一份 friend
+/// 声明。真源 `gcc/hash-table.h:515-526` 的六条友元全是这一形，
+/// `gcc/hash-table.h:1244` 的 `gt_ggc_mx` 体读 `h->m_entries`（private）；
+/// 修前 friend 模板被降级成一枚具体函数符号，使用点那枚 `__dcc_tplfn_…`
+/// 特化对不上，报 `'m_entries' is a private member of
+/// '__dcc_template_hash_table_c_struct_hasher_n0_xcallocator'`（`c/c-decl.cc`
+/// 首错）。夹具同时钉住实例自己的成员函数 / 成员模板读 private、`friend struct`
+/// 读实例 private，以及两个不同实例各自继承同一份友元。两编译器逐值相同
+/// （`2 1 11 107 1 2 3 3`，rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_instance_access_control() {
+    let src = include_str!("../fixtures/cpp/cc1_instance_access_control.cpp");
+    cpp_gcc_cross_check("cpp-cc1-instance-access-control", src);
+}

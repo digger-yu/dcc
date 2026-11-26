@@ -3389,6 +3389,13 @@ impl TemplateRegistry {
                 continue;
             }
             let short = match &**decl {
+                // 第 18 轮（续 28）: `template <…> friend …` 是**友元**声明，不是本
+                // 实例的成员模板 —— 按成员模板登记会让它在类作用域里被当成可调用
+                // 候选（访问权也不该由这条路径授予）。友元模板按名记在
+                // `ClassInfo::friend_fn_templates`（sema）。
+                CppDecl::MemberFn {
+                    is_friend: true, ..
+                } => continue,
                 CppDecl::FreeFn { name, .. } | CppDecl::MemberFn { name, .. } => name.clone(),
                 // D413: 实例类的**构造函数模板**也要进注册表，键与 `decl_from` 那条
                 // `{class}::ctor` 同形（实例 AST 由 `substitute_decl` 的 Ctor 臂重建，

@@ -4365,4 +4365,84 @@ w1..w7 / x1..x9 的十六枚最小件里，除「不带 `extern` 的块作用域
 `ExternDecl` 包裹的那一枚会登记）。属性 `alias` / `weak` 在块作用域声明上不读取
 （旧行为同样忽略）。
 
+### 第 18 轮（续 28）：实例类的访问控制上下文
+
+**症状**（续 27 登记的 `c/c-decl.cc` 首错，逐字）：
+
+```
+'m_entries' is a private member of '__dcc_template_hash_table_c_struct_hasher_n0_xcallocator'
+```
+
+**最小复现**（g++ rc=0；dcc 修前逐字报同一句）：
+
+```cpp
+template <typename D> class HT {
+  int m;
+  template <typename E> friend void gt_ggc_mx (HT<E> *);
+public:
+  HT () : m (7) {}
+};
+template <typename E> void gt_ggc_mx (HT<E> *h) { int x = h->m; (void)x; }
+int main () { HT<int> h; gt_ggc_mx (&h); return 0; }
+```
+
+**根因**：`template <…> friend …` 的**模板头被整条吞掉**（`parse_member_decl` 的
+D327 臂只 `bump` 头再按普通成员解析），产物是一条裸 `FreeFn`，与「非模板 friend」逐字
+同形。sema 于是按**具体函数**登记它（符号 297，形参还是从依赖的 `HT<E>` 误铸出来的
+实例 `__dcc_template_HT_E`），而使用点是另一枚特化符号 299
+(`__dcc_tplfn_gt_ggc_mx_1_int`)。`friend_grantors_of(299)` 查不到任何类 ⇒ 访问检查
+按「无类上下文」直接拒。临时探针（`DCC_FRIEND_DEBUG`，已撤）的读数：
+
+```
+[friend-reg] class=__dcc_template_HT_int name=gt_ggc_mx sym=297 params=["__dcc_template_HT_E *"]
+[access-deny-none] owner=__dcc_template_HT_int fn=(299, "__dcc_tplfn_gt_ggc_mx_1_int", [])
+                   owner_friends=[(297, gt_ggc_mx, HT<E> *)]
+```
+
+按 [temp.friend]/1，`template <…> friend` 授予的是该函数模板**全部特化**的访问权；
+类模板的类体逐实例展开，所以「`hash_table` 的友元」对它的**每个实例**都成立。用符号
+id 记账注定对不上，必须按**模板名**记账。
+
+**修法**（parser 一处、sema 两处，不新增第二套模板头解析）：
+
+* parser：D327 的 `MemberTemplateEntity::Friend` 臂不再吞头，改为置
+  `tpl_entity_via_member_arms` 后交 `parse_template_decl(false)` —— 复用既有唯一头部
+  机器（形参表 / requires / 全特化前瞻），实体仍由 `parse_member_decl` 的 friend 臂读；
+  随后 `mark_friend_tpl` 把 `Template { FreeFn }` 的实体改写成
+  `MemberFn { is_friend: true }`。`Template { MemberFn { is_friend: true } }` 是
+  「友元函数模板」的**唯一形状**（普通成员函数模板是 `Template { FreeFn }`，二者不再
+  混淆）；`friend class/struct X;` 的哨兵 MemberFn 也被裹进 Template，sema 同一臂拆壳。
+* sema `ClassInfo`：新增 `friend_fn_templates: Vec<String>`。`build_class_member`
+  入口把两种外壳（裸 `MemberFn{is_friend}` / `Template{MemberFn{is_friend}}`）拆开：
+  哨兵名照旧进 `friend_classes`，普通名字进 `friend_fn_templates`。这条臂在**参数转换
+  之前**返回，顺带消掉旧路径误铸 `HT<E>` 实例与「`unknown class type: T`」的假拒。
+* sema `current_fn_is_friend_of`：新增「当前函数是 owner 体内某个友元函数模板的特化」。
+  特化名由 `tplfn_c_name` 铸成 `__dcc_tplfn_<flat 模板名>_<候选下标>_<实参…>`，按注册表
+  `candidates_named(模板名)` 的**候选下标**做前缀匹配 —— 用下标限定匹配边界，模板名
+  互为前缀（`f` 与 `f_2`）时不会误认。
+
+实例与 primary 的「同一上下文」**无需**再补：sema 建实例类时 `current_class` 就是实例
+类，字段 owner 也是实例类，`ctx == owner` 已成立（夹具的成员函数 / 成员模板两形钉住）。
+
+**验证**：新夹具 `cc1_instance_access_control` 走 `cpp_gcc_cross_check`，覆盖两个不同
+实例各带同一份好友声明、实例成员函数、成员模板、`friend struct` 读 private；两编译器
+逐值相同：`2 1 11 107 1 2 3 3`，rc=0。反向用 `native_hir_of_src` 单测
+（`cc1_instance_access_control_covers_friend_templates_only`）钉住「同名但**不是友元**
+的另一枚函数模板读同一实例 private 仍须被拒」，防止退化实现按名字整体放行。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：`c/c-decl.cc` **rc=0**（约 27 min，
+`obj/c_c-decl.o` 1.28 MB、ELF relocatable，日志 0 条 `^error`）—— 本站**转绿**，cc1 前端
+**24/35**（较上轮 +1）。没有下一句首错：该 TU 已经编过。
+
+**门禁**（`LC_ALL=C`）：lib **3909 passed**（2 ignored，0 failed，+1 为新单测）/
+integration **1795 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1286`）。另：D578 形状闸的 `is_pure_virtual: false,` 计数
+7 → 8 —— 新增的「模板头 + friend」函数实体出口同样是常量 false，不是第二份读数。
+
+**残留**：(a) 类体内**带定义**的 `template <…> friend …` 体不落（与其余 Template 成员
+同一旧行为）；(b) 按名记账对「同名的另一枚**非**友元模板」略宽（GCC 语料里同名的
+`gt_pch_nx` 各重载本来都在 friend 列表内），形参模式逐项比对留给下一站；(c)
+`template <…> friend struct X;` 的类名仍按裸名登记（X 的全部特化共享同一条目）。
+
+
 

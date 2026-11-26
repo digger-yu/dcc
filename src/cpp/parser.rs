@@ -10917,6 +10917,68 @@ impl<'a> CppParser<'a> {
         }
     }
 
+    /// 第 18 轮（续 28）: 把 `template <…> friend …` 的实体改写成
+    /// `CppDecl::MemberFn { is_friend: true }`（外壳仍是 `CppDecl::Template`）。
+    ///
+    /// 为什么需要这个形状: 实体本身由 `parse_member_decl` 的 `friend` 臂产出，是
+    /// `FreeFn` —— 与**普通成员函数模板**（`Template { FreeFn }`）逐字同形，sema
+    /// 无法据此判断谁是友元。`MemberFn` 的 `is_friend` 位是现成的唯一标记，而
+    /// `Template { MemberFn }` 这一组合只有本函数会产出（成员函数模板不经
+    /// `parse_member_decl` 的 friend 臂），下游按它登记「友元函数模板名」即可。
+    /// `friend class X;` 走 `MemberFn` 哨兵，本来就带 `is_friend`，原样保留。
+    fn mark_friend_tpl(decl: CppDecl) -> CppDecl {
+        let CppDecl::Template {
+            params,
+            decl,
+            requires,
+            is_export,
+        } = decl
+        else {
+            return decl;
+        };
+        let inner = match *decl {
+            CppDecl::FreeFn {
+                ret,
+                name,
+                params: ps,
+                param_defaults,
+                body,
+                is_noexcept,
+                trailing_ret_type: _,
+                is_static: _,
+                is_inline,
+                is_const,
+                is_volatile,
+                alias_name: _,
+                is_weak: _,
+            } => CppDecl::MemberFn {
+                class: String::new(),
+                ret,
+                name,
+                params: ps,
+                param_defaults,
+                body,
+                is_virtual: false,
+                is_override: false,
+                is_final: false,
+                is_const,
+                is_noexcept,
+                is_volatile,
+                is_friend: true,
+                is_static: false,
+                is_inline,
+                is_pure_virtual: false,
+            },
+            other => other,
+        };
+        CppDecl::Template {
+            params,
+            decl: Box::new(inner),
+            requires,
+            is_export,
+        }
+    }
+
     /// 解析类内**一条**成员声明, 返回它展开出的全部成员.
     ///
     /// 文法里只有成员变量声明这一条形带头带 init-declarator 列表
@@ -10971,7 +11033,7 @@ impl<'a> CppParser<'a> {
             // X 这个实体分派**，交给**早已认识该实体**的那一臂，而不是按 X 的拼写
             // 一条条加特例。三个出口的来源、证据与「为什么析构函数故意不在其中」都写在
             // [`Self::class_member_template_entity`] 里 (单一判据点)。
-            let (header_len, entity) = self.class_member_template_entity();
+            let (_header_len, entity) = self.class_member_template_entity();
             match entity {
                 // D327 [class.friend]/2: `template <typename, typename> friend struct vec;`
                 // 是**friend 声明**，不是「模板成员」—— friendship 不产生任何实体。此前这条
@@ -10979,10 +11041,19 @@ impl<'a> CppParser<'a> {
                 // 降级 Opaque；类内 Opaque 成员是硬错 (D324 那一臂)，于是合法代码被打红
                 // (实测夹具 `d113_partial_spec_friend_member_alias` 与 `gcc/is-a.h` 同族)。
                 MemberTemplateEntity::Friend => {
-                    for _ in 0..header_len {
-                        self.bump();
-                    }
-                    return self.parse_member_decl();
+                    // 第 18 轮（续 28）[temp.friend]/1: `template <…> friend …` 的模板头
+                    // **不能再整条丢掉**。旧实现把头吞掉后按普通成员解析，产物是一条裸
+                    // `FreeFn`，与「非模板 friend」逐字同形；sema 只能把它当具体函数登
+                    // 记，而**友元函数模板的访问权覆盖它的全部特化** —— 特化在符号表里
+                    // 是另一枚 `__dcc_tplfn_…` 符号，永远对不上，`hash-table.h` 里
+                    // `gt_ggc_mx` 读 `hash_table<>::m_entries` 因此被判越权。
+                    // 现在只把「实体谁来读」那一步仍然交给 `parse_member_decl`（复用同
+                    // 一台头部机器，见 `tpl_entity_via_member_arms` 的注释），实体产物
+                    // 再改写成 `MemberFn { is_friend: true }` —— 这一形状就是「友元函数
+                    // 模板」的唯一标记（普通成员函数模板是 `Template { FreeFn }`）。
+                    self.tpl_entity_via_member_arms = true;
+                    let decls = self.parse_template_decl(false)?;
+                    return Ok(decls.into_iter().map(Self::mark_friend_tpl).collect());
                 },
                 // D328: 构造函数模板 / 转换函数模板 —— 头留给 `parse_template_decl` 的
                 // **同一台**头部机器消化 (形参表、默认实参、requires 都在那边)，只把

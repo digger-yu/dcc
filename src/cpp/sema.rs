@@ -1148,6 +1148,18 @@ pub struct ClassInfo {
     /// 即放行。类名可能先于定义出现 (前向 `friend class X;`), 故这里只存名字, 在
     /// `check_member_access` 时刻再按名字查 `current_class` 比对, 延迟到解析时点才消解。
     pub friend_classes: Vec<String>,
+    /// 第 18 轮（续 28）[temp.friend]/1: 本类体内以 `template <…> friend …` 声明的
+    /// **友元函数模板**名（解析器给的书写名）。
+    ///
+    /// 一个 friend 函数模板授予的是**其全部特化**的访问权，而特化在符号表里是另一
+    /// 枚实体（名字由 `tplfn_c_name` 铸成 `__dcc_tplfn_<模板名>_<候选>_<实参>`），
+    /// 与类体内那条朋友声明登记的符号 id 对不上。只能按「模板名」记账，访问检查时
+    /// 再把当前函数符号名折回模板名比对
+    /// （[`Self::current_fn_is_specialization_of_friend_template`]）。
+    ///
+    /// 类模板的每个实例都会各自展开类体，因此同一份 friend 声明会登记到**每一个
+    /// 实例**的这张表里 —— 这就是「`hash_table` 的友元是它每个实例的友元」。
+    pub friend_fn_templates: Vec<String>,
     /// D302 [class.dtor]/4-5: 这个类里**写出来的**析构函数是哪一种。
     ///
     /// 为什么不能拿 [`ClassInfo::destructor`] 反推: 隐式析构的合成路径
@@ -6358,7 +6370,46 @@ impl Sema {
         // ([class.access.base]/5 的「inside of C ... for a friend of D」形态; 实测
         // g++ 接受 `struct D : B { friend int f(const D&); };` 里 `f` 读 B 的
         // protected, 而对 B 的 private 则拒绝 —— 所以这条只对 protected 开放)。
-        access == Access::Protected && grantors.iter().any(|&g| self.is_base_of(owner, g))
+        if access == Access::Protected && grantors.iter().any(|&g| self.is_base_of(owner, g)) {
+            return true;
+        }
+        // 第 18 轮（续 28）[temp.friend]/1: `template <…> friend void f (…)` 授予的
+        // 是 f 的**全部特化**。特化是另一枚 `__dcc_tplfn_…` 符号, 与朋友声明处那枚
+        // 符号 id 不同 —— 按模板名折回比对（类模板的每个实例都带同一份 friend 声明,
+        // 所以「`hash_table` 的友元」对每个实例都成立）。
+        self.current_fn_is_specialization_of_friend_template(owner)
+    }
+
+    /// 当前函数是否是 `owner` 体内声明的某个**友元函数模板**的特化。
+    ///
+    /// 符号表里的特化名由 `native::tplfn_c_name` 铸造：
+    /// `__dcc_tplfn_<规范模板名里的 :: 摊平为 _>_<候选下标>_<实参…>`。这里用
+    /// 注册表的候选下标（而不是「前缀 + 任意数字」）来限定匹配边界，避免
+    /// 模板名互为前缀时（`f` 与 `f_2`）把别的模板实例误认成朋友。
+    fn current_fn_is_specialization_of_friend_template(&self, owner: ClassId) -> bool {
+        let Some(f) = self.current_fn_sym else {
+            return false;
+        };
+        let Some(info) = self.get_class_info(owner) else {
+            return false;
+        };
+        if info.friend_fn_templates.is_empty() {
+            return false;
+        }
+        let Some(sym) = self.get_symbol(f) else {
+            return false;
+        };
+        if !sym.name.starts_with("__dcc_tplfn_") {
+            return false;
+        }
+        info.friend_fn_templates.iter().any(|tmpl| {
+            let canon = self.templates.canonical_name(tmpl);
+            let flat = canon.replace("::", "_");
+            self.templates
+                .candidates_named(&canon)
+                .iter()
+                .any(|(idx, _)| sym.name.starts_with(&format!("__dcc_tplfn_{}_{}_", flat, idx)))
+        })
     }
 
     /// 把访问权授予了 `f` 的那些类 ([class.friend])。
@@ -29476,11 +29527,30 @@ impl Sema {
         // D777b [class.friend]/1: `friend class X;` / `friend struct X;` 由 parser
         // 以哨兵成员 `__dcc_friend_class__<qualified>` 递进来。它不是函数、没有
         // 符号，只把类名登记进属主类的 `friend_classes`，供访问检查放行 X 的成员。
-        if let CppDecl::MemberFn {
+        //
+        // 第 18 轮（续 28）: `template <…> friend …` 自本轮起由 parser **保留模板头**，
+        // 外层是 `CppDecl::Template`，里层实体被改写成 `MemberFn { is_friend: true }`
+        // （普通成员函数模板是 `Template { FreeFn }`，两者不会混）。两种外壳在这里
+        // 一并拆开：哨兵名照旧登记友元类；普通名字登记**友元函数模板名** ——
+        // [temp.friend]/1 授予的是该模板**全部特化**的访问权，而特化在符号表里是
+        // 另一枚 `__dcc_tplfn_…` 符号，只能按模板名记账（见 `friend_fn_templates`）。
+        let friend_decl = match member {
+            CppDecl::MemberFn {
+                is_friend: true, ..
+            } => Some(member),
+            CppDecl::Template { decl, .. } => match &**decl {
+                CppDecl::MemberFn {
+                    is_friend: true, ..
+                } => Some(&**decl),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(CppDecl::MemberFn {
             name,
             is_friend: true,
             ..
-        } = member
+        }) = friend_decl
         {
             if let Some(cls) = name.strip_prefix("__dcc_friend_class__") {
                 if !cls.is_empty() {
@@ -29492,6 +29562,14 @@ impl Sema {
                 }
                 return Ok(());
             }
+            if !name.is_empty() {
+                if let Some(info) = self.get_class_info_mut(class_id) {
+                    if !info.friend_fn_templates.iter().any(|n| n == name) {
+                        info.friend_fn_templates.push(name.clone());
+                    }
+                }
+            }
+            return Ok(());
         }
         let _ = class_id;
         match member {
@@ -40427,9 +40505,9 @@ struct E { A a; C c; Node n; };
         );
         assert_eq!(
             count(&parser_code, "is_pure_virtual: false,"),
-            7,
-            "D578: 其余出口 (只写原型 / 写得出体 / `friend class X;` 哨兵成员) 是常量 \
-             false, 不是第二份读数"
+            8,
+            "D578: 其余出口 (只写原型 / 写得出体 / `friend class X;` 哨兵成员 / 「头 + friend」\
+             的函数实体改写) 是常量 false, 不是第二份读数"
         );
         assert_eq!(
             count(&native_code, "sym.is_pure_virtual,"),
