@@ -12641,3 +12641,20 @@ fn cpp_cc1_stmt_nested_decl() {
     let src = include_str!("../fixtures/cpp/cc1_stmt_nested_decl.cpp");
     cpp_gcc_cross_check("cpp-cc1-stmt-nested-decl", src);
 }
+
+/// 第 18 轮（续 30）: 链接期静态初值里的地址常量。两条首错同族：
+/// `c-family/c-cppbuiltin.cc` 的 GTY root 表
+/// `gt_ggc_r_gt_c_family_c_cppbuiltin_h`（`&lazy_hex_fp_values[0].hex_str`）与
+/// `c-family/c-format.cc` 的 `print_char_table`（`T_I` 展开成
+/// `&integer_types[itk_int]`）。修前成员链的根只认裸 `Ident`/`Member`（夹一层
+/// 数组下标即折不出），取址链的下标也只认字面量（枚举常量下标折不出），整份
+/// TU 报 `static initializer … not representable at link time`。修后取址链支持
+/// 「具名全局对象 → 常量下标 → 成员」并可带任意整型常量表达式下标，地址常量
+/// 按 `R_X86_64_64` 的 addend 落盘。两编译器逐值相同
+/// （`1 1 1 25 hx sfx 42 7 24`，rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_link_time_static_init() {
+    let src = include_str!("../fixtures/cpp/cc1_link_time_static_init.cpp");
+    cpp_gcc_cross_check("cpp-cc1-link-time-static-init", src);
+}

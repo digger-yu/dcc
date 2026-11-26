@@ -4533,3 +4533,96 @@ integration **1798 passed**（6 ignored，0 failed，+3 为新夹具）/ fixture
 拒绝（依赖形参，留给实例化路径重造）；(c) 就地保留的枚举只在**所在块**可见，
 parser 的 `int_consts` 仍按 TU 级记账 —— 同一名字在后续块里写**不同值**时会让该
 名字在常量表里被判歧义（折不出，不猜值）。
+
+### 第 18 轮（续 30）：链接期静态初值的地址常量
+
+**症状**（两只 TU 的首错同族，逐字）：
+
+```
+c-family/c-cppbuiltin.cc:
+  global object 'gt_ggc_r_gt_c_family_c_cppbuiltin_h' has a static initializer
+  that is not representable at link time (dynamic initialization is not
+  emitted); refusing to silently zero-initialize it
+c-family/c-format.cc:
+  global object 'print_char_table' has a static initializer that is not
+  representable at link time (dynamic initialization is not emitted);
+  refusing to silently zero-initialize it
+```
+
+两只都是**常量**初始化（全零或地址重定位即可落盘），拒绝它们的是写端不认识的
+取址形状，不是真的动态初始化。
+
+**最小复现**（g++ rc=0；修前 dcc 逐字报上面的首错）：
+
+```cpp
+// 形一（c-cppbuiltin.cc / gt-c-family-c-cppbuiltin.h:26）
+struct lazy_hex_fp_value_struct { const char *hex_str; int mode; const char *fp_suffix; };
+static lazy_hex_fp_value_struct lazy_hex_fp_values[25];
+const ggc_root_tab t[] = {
+  { &lazy_hex_fp_values[0].hex_str, 25, sizeof (lazy_hex_fp_values[0]),
+    (gt_pointer_walker) &gt_ggc_m_S, (gt_pointer_walker) &gt_pch_n_S },
+  { 0, 0, 0, 0, 0 }
+};
+// 形二（c-format.cc / tree.h 的 T_I）
+enum integer_type_kind { itk_char, itk_schar, itk_int };
+int integer_types[3];
+format_type_detail t89_i = { STD_C89, 0, &integer_types[itk_int] };
+```
+
+形一去掉取址那一项、形二把 `&integer_types[itk_int]` 换成
+`&integer_types[2]` 后都能编过 —— 定位到两个具体缺口。
+
+**根因族一：取址链不接受「数组元素 → 成员」**
+
+`static_addr_from_member` 的链分解 (`root_chain`) 只认裸 `Ident` /
+`QualifiedAccess` 与 `Member`（`a.b.c`），中间夹一层 `Index` 便整条返回
+`None`。GTY root 表的 `&lazy_hex_fp_values[0].hex_str` 正是「具名全局数组 →
+常量下标 → 成员」，三段的地址都由链接期常量构成（数组基址 + 0 + 字段偏移），
+后端 `const_eval::eval_full` 的 `AddrOf(Member)` / `AddrOf(Index)` 臂本来就能
+递归求同一条链 —— 缺的只是 native 侧把链造出来。
+
+**根因族二：`&arr[常量表达式]` 的下标只认字面量**
+
+取址臂的下标匹配是 `(Ident, IntLit)`。`gcc/tree.h:4704` 的
+`integer_type_node` 是宏 `integer_types[itk_int]`，`format_type_detail::type`
+的初值于是 `&integer_types[itk_int]`。语法层的 `fold_static_init_operands`
+只递归 `Call`/`BinOp`/`UnaryOp`/`Ternary`/`InitList`/`Cast` 的子节点，
+**不进入取址根节点**（`AddrOf` 是「链接期地址」节点），所以 `arr + itk_int`
+会被折成 `arr + 2`，而 `&arr[itk_int]` 的下标仍是 `Ident` —— 同一个常量在
+两个语境能力不一致是本族的老形状。
+
+**修法**（`src/cpp/native.rs` 一处，不新增第二套判据）：
+
+* 链分解改用 `AddrChainStep`（`Index(i128)` / `Field(String)`），
+  `root_chain` 递归接受 `Member` 与 `BinOp(Index, …)`；`static_addr_from_member`
+  按步骤逐层造 `ast::Member` / `ast::Index` 节点，类型全部取自布局层
+  （`element_or_pointee` 取元素、`member_cxx_type` 取字段），偏移不自算。
+* 取址臂的下标与 `arr + k` 同一份常量折叠 `const_init_int`（枚举量/`static
+  const` 成员/`sizeof` 等），折不出则仍返回 `None`，绝不猜下标。
+* 仍然保留「根必须是具名全局对象」的闸门：`&p->f`、`&(*p).f` 不接。
+
+**验证**：新夹具 `cc1_link_time_static_init.cpp` 同时复刻两张表 —— GTY root 表
+（`&arr[0].hex_str` / `&arr[0].fp_suffix`、`1 * (CNT)`、`sizeof (arr[0])`、
+函数地址转型、`LAST_GGC_ROOT_TAB` 全零尾项、`&count` / `&array`）与
+`print_char_table`（每行 `format_type_detail` 里的 `&integer_types[itk_int]`、
+`NOLENGTHS` 部分初始化补零），运行期真正解引用两张表并用指针相等钉住字段
+偏移。两编译器逐值相同：`1 1 1 25 hx sfx 42 7 24`，rc=0。修前两个最小件分别
+逐字报上面两条首错。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：
+
+* `c-family/c-cppbuiltin.cc` **rc=0**（576 s，`obj/c-family_c-cppbuiltin.o`
+  239 240 B，ELF relocatable，日志 0 条 `^error`）—— 本站转绿；
+* `c-family/c-format.cc` **rc=0**（347 s，`obj/c-family_c-format.o`
+  1 143 848 B，日志 0 条 `^error`）—— 本站转绿；cc1 前端 **28/35**。
+
+两只都没有下一句首错。
+
+**门禁**（`LC_ALL=C`）：lib **3909 passed**（2 ignored，0 failed）/
+integration **1799 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1290`，+1）。
+
+**残留**：(a) 取址链的根仍必须是具名全局对象（`&p->f` / `&(*p).f` 需读指针
+值，仍如实拒绝）；(b) 下标必须能经 `const_init_int` 折成整数（运行期下标仍是
+动态初始化，拒绝）；(c) 函数地址只剥 cast、不校验函数类型兼容性（沿用既有
+`function_addr_initializer` 行为）。
