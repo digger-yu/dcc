@@ -5018,3 +5018,120 @@ const char A::names[][3] = { "ab", "cd" };
 `GlobalVarQuals::default()`，先于本轮即如此），实体类型/链接性由类内声明一侧说话，
 attribs 这一形不受影响；(c) `adopt_static_member_decl_ty` 只接管最外层省略那一形，
 更深的省略（`char a[][3][]` 这类非法拼写）不在这一格。
+
+### 第 18 轮（续 35）：实例完整性的最后三格
+
+**症状**（任务书给的三格，逐字如下；但第 2 格在 HEAD 上已被「续 14」闭合）：
+
+```
+c-family/c-spellcheck.cc: class 'best_macro_match' does not have any field named
+  '__dcc_template_best_match_goal_t_candidate_t' (使用点: best_macro_match)
+c-family/c-opts.cc: invalid use of incomplete type
+  '__dcc_template_hash_map_p_c_tree_node_int_…'
+c-family/c-common.cc: invalid use of incomplete type
+  '__dcc_template_poly_int_n1_ulong'
+```
+
+**族一：mem-initializer-id 的实参是基类自己的成员 typedef**（c-spellcheck）
+
+真源 `gcc/c-family/c-spellcheck.cc:82`：`best_macro_match` 的类外构造写成
+`: best_match <goal_t, candidate_t> (goal, best_distance_so_far)`，而 `goal_t` /
+`candidate_t` 是基类 `best_match<tree, cpp_hashnode *>` 自己的成员 typedef
+（继承进派生类作用域）。最小复现（g++ rc=0）：
+
+```cpp
+template <typename G, typename C> struct best_match {
+  typedef G goal_t; typedef C candidate_t;
+  C best; unsigned len;
+  best_match (G g, unsigned d) : best(0), len(d) {}
+  void consider (C c) { best = c; }
+};
+struct node;
+class best_macro_match : public best_match<int, node *> {
+ public: best_macro_match (int goal, unsigned d, int r);
+};
+best_macro_match::best_macro_match (int goal, unsigned d, int r)
+: best_match <goal_t, candidate_t> (goal, d) {}
+```
+
+**根因**：`replace_template_types_in_decl` 的 `Ctor` 臂把带实参表的 mem-init id
+按**书写形态**摊平（`reg.instance_class_name` / `declared_instance_name`），实参
+停在 `Class("goal_t")` / `Class("candidate_t")` 上 ⇒ 铸出一枚从不存在的特化名。
+派生类书写点没有那条继承作用域，sema 既不认字段也不认基类 ⇒「没有这个字段」。
+
+**修法**：`TemplateRegistry::unique_template_base_args`（新，[class.base.init]/2）
+交出「类 `class` 的直基里书写名为 `base` 的**唯一**模板基类」的实参表（同名两枚
+⇒ 有歧义，不猜）；`Ctor` 臂在摊平前先用**基类实例的类体 typedef**（
+`reg.instance_typedef`，与 `T::member` 同一条查表）把每个实参折回目标，折后实参
+与基类实参逐字相同才认成那枚直基，否则原样交回旧路径由 sema 如实报错。判据按
+[temp.type]/1：实例身份由**代入后**的实参表决定。
+
+**族二：hash_map 实例的前向壳**（c-opts）——HEAD 已闭合，本轮只做实证
+
+任务书登记的那句 `invalid use of incomplete type
+'__dcc_template_hash_map_p_c_tree_node_int_…'` 来自「`new <别名>` 从不请求实例」，
+已由「续 14」（`CppExpr::New` 的类型拼写按 `Need::Complete` 走收集器，HEAD 提交
+`6c0275b9`）修好。本轮用同一枚二进制复跑 `c-family/c-opts.cc`：该句**不再出现**，
+首错推进到 `unable to deduce return type of 'operatorcl': return statements deduce
+different types (Bool vs Integer { bits: 32, signed: true, kind: Int })`（与实例
+完整性无关，属返回类型推导族）。7 行 `new` 别名复现与「按值字段里的别名特化」
+探针都 rc=0；新夹具的第二形把这条形状钉住（见下）。
+
+**族三：def_floor 在 D242 抬升之后生效，依赖者没有跟着重抬**（c-common）
+
+现场（`DCC_TPL_DEBUG` + `DCC_INCOMPLETE_DEBUG`）：
+
+```
+[tpl] raise#708 eff 15084->15161 by child#158 fn maybe_ne_345_n1_ulong_ulong
+[tpl] cap-relax dep#158 … <= cap of dependent#148 class vector_builder… (459)
+[tpl] cap-relax dep#29 class poly_int_n1_ulong <= dependent#170 (459)
+[tpl] def-floor #29 class poly_int_n1_ulong eff 459->514 (模板定义锚点)
+[tpl] emit#110 slot=29 anchor=514 top=572 cap=459 kind=class poly_int_n1_ulong
+[dcc-incomplete] 'poly_int_n1_ulong' <- global :: fn(maybe_ne_345_n1_ulong_ulong) :: block…
+```
+
+**根因**：`finalize_out` 的顺序是「D242 依赖抬升 → D244 cap → 类实例 def_floor」。
+cap 链把函数实例 `maybe_ne<1,ulong>` 与类实例 `poly_int<1,ulong>` 一起按到 459；
+随后地板只把**类自己**装回模板定义点 514，依赖它的函数实例仍停在 459 ——
+函数体在 459 就地构建，`poly_int<1,ulong>` 的实例定义要到 514 才出现 ⇒
+`a.coeffs[…]` 报 `invalid use of incomplete type`。最小探针（config.h + tree.h +
+`maybe_ne (poly_uint64, poly_uint64)`）修前逐字复现，修后与 g++ 同值。
+
+**修法**（`native.rs::finalize_out`，地板之后补一轮松弛到不动点）：
+
+* **纯声明不抬**：`make_decl_only` 孪生体的落位就是使用点，抬过它立刻变成
+  `undeclared identifier: __dcc_tplfn_…`（续 12 那一族，实测探针）。
+* **类实例只按布局闭包抬**（`layout_deps_of`，基类 + 按值成员）：
+  [temp.inst]/8 的成员体晚检查不要求体里用到的实例先于类定义；用全依赖边会把
+  一族 `poly_int` 连锁抬到 3000+（实测 `poly_int<1,long>` 527→3021，连带
+  `operator*` 实例 555→3021，调用点反而看不见声明）。
+* **带体的函数定义保留全依赖边**：它的体在声明流里就地构建，体里用到的类必须先
+  完整。`eff` 只增不减，轮数以项数为界，通常两轮即停。
+
+**验证**：
+
+* 三枚探针（基类 typedef 的 mem-init、`new <别名>`、`maybe_ne`/`poly_int`）修后
+  与 g++ rc 均为 0；新夹具 `cc1_instance_completeness_2.cpp` 走
+  `cpp_gcc_cross_check`，两编译器都打印 `16 3 1 7` / `32 0 16`。
+* 三只 TU 串行复跑（同一枚二进制）：
+  * `c-family/c-spellcheck.cc` **rc=0**（225 s）—— **本 TU 转绿**；
+  * `c-family/c-common.cc` rc=1（28 分 3 秒），越过
+    `poly_int_n1_ulong` 首错，停在下一句独立错误
+    `unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)`；
+  * `c-family/c-opts.cc` rc=1（7 分 25 秒），首错为
+    `unable to deduce return type of 'operatorcl': return statements deduce
+    different types (Bool vs Integer { bits: 32, signed: true, kind: Int })`。
+
+**门禁**（`LC_ALL=C`）：lib **3911 passed**（2 ignored，0 failed）/ integration
+**1804 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1295`，+1）。
+
+**残留**：
+
+* 后地板松弛只补在顶层锚点轴；命名空间体内的下标轴（`eff_local`）仍没有同款
+  二次松弛（语料里这两族的冲突都在顶层，未实测体内那一形）。
+* D244 的 cap 仍沿**全依赖边**下传；本轮只保证「地板之后的依赖者重抬」，没有
+  收窄 cap 本身的传递面。真正的判定需要区分「声明所需」与「体所需」的依赖边，
+  留作下一轮。
+* c-common 的 `input_nelts`、c-opts 的 `operator()` 返回类型推导都是独立族，
+  本轮按「只修首错」未动。

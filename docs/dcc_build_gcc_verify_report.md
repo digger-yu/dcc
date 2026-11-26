@@ -2535,3 +2535,40 @@ definition-with-initializer and fully-spelled-bounds variants. Gates
 (`LC_ALL=C`): lib 3911 passed / 2 ignored / 0 failed, integration 1803
 passed / 6 ignored / 0 failed, fixtures green (`scanned=151`,
 `fixtures=1294`). The cc1 front end is at 29 of 35 green.
+
+Follow-up 6 (2026-11-26): the class-template instance-completeness station
+closed two independent placement defects and confirmed that a third had
+already been fixed. `gcc/c-family/c-spellcheck.cc` used to stop at
+`class 'best_macro_match' does not have any field named
+'__dcc_template_best_match_goal_t_candidate_t'`: its out-of-class constructor
+writes `: best_match <goal_t, candidate_t> (…)`, where both arguments are the
+*base class's own member typedefs* inherited into the derived scope. Native
+flattened the mem-initializer-id from its written form, producing a
+specialization name that never existed. The flattening now resolves each
+argument through the unique template base's class-body typedefs
+(`[class.base.init]/2` + `[temp.type]/1`) and only accepts the base when the
+substituted arguments match its own; otherwise the old path (and sema's honest
+diagnostic) is kept. `gcc/c-family/c-common.cc` stopped at
+`invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'` because
+the class-instance definition floor is applied *after* the D242 dependency
+raise and the D244 cap pass: the cap chain pushed both
+`maybe_ne<1,unsigned long>` and `poly_int<1,unsigned long>` to 459, the floor
+then moved only the class to its template definition anchor 514, and the
+function body was built at 459. A post-floor relaxation now raises dependents
+to the floored position; pure declarations (the `make_decl_only` twins) are
+never moved, class instances follow only their layout closure (bases plus
+by-value members), and function definitions keep every dependency edge. The
+third registered error, the `hash_map<const_tree,int>` forward shell in
+`c-family/c-opts.cc`, is not reproducible at HEAD: requesting instances from
+`new` type spellings (ledger round 18 continuation 14, commit `6c0275b9`) had
+already closed it, and the TU now stops at an unrelated return-type deduction
+error. New cross-checked fixture `cc1_instance_completeness_2.cpp` covers the
+base-instance constructor and a by-value member-alias field (`16 3 1 7` /
+`32 0 16` on both compilers). TU reruns, serially and with the same binary:
+`c-spellcheck.cc` rc 0 in 225 s (green), `c-common.cc` rc 1 in 28 min 3 s
+stopping at `unknown class type: input_nelts (使用点:
+__dcc_template_poly_int_n1_long)`, and `c-opts.cc` rc 1 in 7 min 25 s stopping
+at `unable to deduce return type of 'operatorcl'` (Bool vs Int). Gates
+(`LC_ALL=C`): lib 3911 passed / 2 ignored / 0 failed, integration 1804 passed
+/ 6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1295`).
+The cc1 front end is now at 30 of 35 green.
