@@ -4199,3 +4199,75 @@ return ((wi::to_offset (DECL_FIELD_OFFSET (field)) << LOG2_BITS_PER_UNIT)
 **1792 passed**（6 ignored，0 failed，较上轮 +2 为新夹具）/ fixtures 全绿
 （`scanned=151`、`fixtures=1283`）。cc1 前端 35 只 TU 已转绿 **23** 只。
 
+### 第 18 轮（续 26）：实例名里的 elaborated template-id
+
+**症状**（续 25 登记的 `c/c-decl.cc` 首错）：
+
+```
+unknown class type: __dcc_template_struct vec_c_token_va_gc
+```
+
+实例名里带着**含空格**的 `struct vec`，说明合成实例名是从带 tag 的书写形态铸出来的。
+真源是 GCC 生成的 `build/gcc/gt-c-c-decl.h:2311`（`c-decl.cc` 末尾
+`#include "gt-c-c-decl.h"`）把 class-template-id 写成 **elaborated type specifier**：
+
+```cpp
+struct vec<c_token,va_gc> * x ATTRIBUTE_UNUSED = (struct vec<c_token,va_gc> *)x_p;
+```
+
+**最小复现**（g++ rc=0；dcc 修前逐字报上面的首错）：
+
+```cpp
+struct token { int t; };
+struct va_gc { };
+template <typename T, typename A> struct vec { T *p; int n; };
+struct wrapper { struct vec<struct token, struct va_gc> *v; };
+```
+
+**根因**：`parse_mangle_type_depth` 对 `class-key ident` 那一支为 legacy C 输出把
+关键字与 tag 一起存进 `full_name`（`Class("struct vec")`），而后面 template-id 那一支
+直接 `let tpl_name = full_name.clone()` —— tag 于是成了**模板名**的一部分，进入
+注册表查找、实参推导与实例名铸造三条下游：
+
+* `canonical_name("struct vec")` 查不到登记名 `vec` ⇒ `instantiate_class` 返回 None
+  （`reg.find` 也落空 ⇒ 连「模板实参推导失败」的硬错都不报，静默跳过）；
+* `instantiated_class_name` / `type_key` 把 `::` 摊平却不剥 tag ⇒ 实例名
+  `__dcc_template_struct vec_token_va_gc`（C 标识符非法）；
+* 成员声明里的 `Template{name:"struct vec"}` 被 `replace_template_type` 换成这枚
+  从未登记过的类名 ⇒ sema 报 `unknown class type`。
+
+按 [dcl.type.elab]/1 + [temp.type]/1，`struct vec<T,A>` 与 `vec<T,A>` 是同一个
+class-template-id，tag 只是语法修饰（与续 7 的 `fold_arg` 剥 `Class` 实参 tag、
+续 13 的 `redecorate_elaborated_args` 同一口径）。
+
+**修法**（单点、无第二套判据）：`parse_mangle_type_depth` 铸 `tpl_name` 时复用唯一
+真源 `sema::elaborated_tag_name` 剥掉 `struct`/`class`/`union`/`enum` 前缀。语法层
+仍如实记录 `Class("struct X")`（C 输出与 sema 的 [dcl.type.elab]/2 首引登记需要它），
+只有 **class-template-id 的模板名**在入口归一到裸名 —— 身份换算侧
+（`fold_arg`/`type_key`）逐字不变。
+
+**验证**：新夹具 `cc1_elaborated_tpl_id.cpp` 走 `cpp_gcc_cross_check`，覆盖四种书写点
+（成员声明类型、局部变量类型、C 风格 cast、`class` 键同形）与 `sizeof (struct vec<…>)`，
+并用「elaborated 形 ↔ 裸形」的指针互赋钉住同一实例身份；两编译器输出逐字一致
+（`3 4 9 16`，rc=0）。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：`c/c-decl.cc` rc=1（约 14 min）——
+越过本族首错，下一句独立错误（如实转报，未修）：
+
+```
+too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)
+[candidate parameters: (bool)] (使用点: __dcc_tplfn_gt_pch_nx_535_c_token_va_gc)
+```
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1793 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1284`）。cc1 前端 35 只 TU 仍为 **23** 只绿（`c-decl.cc`
+推进到新错误，未转绿）。
+
+**残留**：下一句是 `gt_pch_nx (x)`（`build/gcc/gt-c-c-decl.h:1302`，`x` 的类型为
+`vec<c_token,va_gc> * const`）。按 `gcc/vec.h:1466-1500`，候选集应有
+`gt_pch_nx (vec<T, A, vl_embed> *)` 一族函数模板，而 dcc 报出的候选表只剩
+`[candidate parameters: (bool)]`（`gcc/ggc.h` 的普通内联重载）—— 说明这些函数模板在
+收集/推导阶段整批落空, 与本轮无关, 下一轮单独定位。
+
+

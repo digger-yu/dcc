@@ -18205,7 +18205,19 @@ impl<'a> CppParser<'a> {
             // ([`TemplateRegistry::canonical_name`], D268), 不是语法层的: 语法层只许
             // 如实记录。两个命名空间各有一枚 `poly<long>` 时, 旧的剥前缀还会把两个
             // 实体塌成一个 (canonical_name 见到 size>1 的前缀集就不猜, 但键已被丢)。
-            let tpl_name = full_name.clone();
+            //
+            // [dcl.type.elab]/1 + [temp.type]/1: `struct vec<T, A>` 与 `vec<T, A>` 是
+            // **同一个 class-template-id** —— elaborated tag 只是语法修饰, 不进类型身份。
+            // 上面 `Class` 那一支为 legacy C 输出把关键字与 tag 一起存进名字, 但
+            // template-id 的模板名要进注册表查找 / 实参推导 / 实例名铸造, 带着 `struct `
+            // 前缀就三处全落空: 实例名被铸成含空格的 `__dcc_template_struct vec_token_va_gc`
+            // (GCC 生成的 `gt-*.h` 里 `struct vec<c_token,va_gc> * x = (struct vec<…> *)x_p;`
+            // 正是这一形), sema 随后报 `unknown class type: __dcc_template_struct vec_…`。
+            // 剥前缀用唯一真源 `elaborated_tag_name`, 与 `Class` 实参那一侧
+            // ([`fold_arg`] / [`type_key`]) 同一口径。
+            let tpl_name = crate::cpp::sema::elaborated_tag_name(&full_name)
+                .map(str::to_string)
+                .unwrap_or_else(|| full_name.clone());
             // D196: `>>` 拆分时本层只吃了一半, 后面那个 `::` 属于外层模板 id
             // ([temp.names]/2) —— 不能在这里当成 `Tpl<Args>::member` 吃掉。
             ty = if matches!(&self.peek, Some(CppTok::ColonColon(_))) && !split_close {

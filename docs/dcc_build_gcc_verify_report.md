@@ -2208,3 +2208,32 @@ Gates (`LC_ALL=C`): lib 3908 passed / 2 ignored, integration 1792 passed /
 6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1283`). The
 cc1 front end is now 23 of 35 TUs green.
 
+Follow-up 25 (2026-11-26): `c/c-decl.cc` reached the last line before
+`#include "gt-c-c-decl.h"` and then failed with
+`unknown class type: __dcc_template_struct vec_c_token_va_gc`. GTY writes the
+class-template-id as an elaborated-type-specifier
+(`struct vec<c_token,va_gc> * x = (struct vec<c_token,va_gc> *) x_p;`,
+`gt-c-c-decl.h:2311`), and the type-id parser stored `class-key ident` into
+`full_name` (`Class("struct vec")`, kept for the legacy C spelling) before
+copying that same string into the template-id's `name`. The tag therefore
+became part of the template name, so the registry lookup failed
+(`canonical_name("struct vec")` != `vec`, so no instance was even attempted,
+not even the hard "deduction failed" diagnostic), while
+`instantiated_class_name` / `type_key` flattened `::` but not the tag and
+minted `__dcc_template_struct vec_token_va_gc` (an illegal C identifier).
+Per [dcl.type.elab]/1 + [temp.type]/1 `struct vec<T,A>` and `vec<T,A>` are the
+same class-template-id, so the parser now normalises the template-id's name
+through the single existing authority `sema::elaborated_tag_name`; the
+identity side (`fold_arg` / `type_key`) is unchanged. New cross-checked
+fixture `cc1_elaborated_tpl_id` covers a member declaration, a local variable
+type, a C-style cast, the `class` key and `sizeof`, and pins instance identity
+by assigning elaborated and bare pointer types to each other (`3 4 9 16`,
+rc 0 on both compilers). `c/c-decl.cc` was rerun serially: rc 1 after about
+14 minutes, past this error, stopping at the next independent one,
+`too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)
+[candidate parameters: (bool)] (使用点: __dcc_tplfn_gt_pch_nx_535_c_token_va_gc)`
+— left unfixed and reported verbatim. Gates (`LC_ALL=C`): lib 3908 passed /
+2 ignored, integration 1793 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1284`). The cc1 front end is still 23 of 35 TUs
+green; `c/c-decl.cc` advanced but did not turn green.
+

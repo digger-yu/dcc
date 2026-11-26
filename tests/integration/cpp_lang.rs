@@ -12558,3 +12558,17 @@ fn cpp_cc1_address_of_lvalue_expr() {
     let src = include_str!("../fixtures/cpp/cc1_address_of_lvalue_expr.cpp");
     cpp_gcc_cross_check("cpp-cc1-address-of-lvalue-expr", src);
 }
+
+/// 第 18 轮（续 26）: class-template-id 的 **elaborated** 拼写
+/// (`struct vec<struct token, struct va_gc>`) 与裸形是同一个类型
+/// ([dcl.type.elab]/1 + [temp.type]/1)。真源 `build/gcc/gt-c-c-decl.h:2311`
+/// 的 `struct vec<c_token,va_gc> * x = (struct vec<…> *) x_p;`。修前模板名
+/// 连 tag 一起进注册表查找与实例名铸造 ⇒ `unknown class type:
+/// __dcc_template_struct vec_token_va_gc` (c/c-decl.cc 首错)。
+/// 两编译器逐值相同（`3 4 9 16`，rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_elaborated_tpl_id() {
+    let src = include_str!("../fixtures/cpp/cc1_elaborated_tpl_id.cpp");
+    cpp_gcc_cross_check("cpp-cc1-elaborated-tpl-id", src);
+}
