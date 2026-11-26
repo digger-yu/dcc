@@ -2169,3 +2169,42 @@ identifier: __unused__ (使用点: gt_ggc_mx)`. Gates (`LC_ALL=C`): lib 3908
 passed / 2 ignored, integration 1790 passed / 6 ignored / 0 failed, fixtures
 green (`scanned=151`, `fixtures=1281`).
 
+Follow-up 24 (2026-11-26): two clusters, three TUs turned green. First, the
+GTY-generated `gt-c-c-decl.h` / `gt-c-c-parser.h` place `ATTRIBUTE_UNUSED`
+(expanded to `__attribute__ ((__unused__))`) inside declarators in three
+positions: after a parameter declarator (`c_token& x_r ATTRIBUTE_UNUSED`),
+before a parameter's decl-specifier (`ATTRIBUTE_UNUSED void *this_obj`), and
+between `*` and the declarator name (`c_token * ATTRIBUTE_UNUSED x = &x_r;`).
+dcc consumed only cv / `*` / `__restrict` in the ptr-operator loop, so the
+attribute word became the declarator name and `((__unused__))` its argument
+list (`undeclared identifier: __unused__`), while a leading parameter
+attribute made the whole function declaration opaque and the class-scope
+`function vs variable` lookahead advanced one token at a time through the
+multi-token attribute (misclassified as a function name). All six sites now
+delegate to the existing single consumers `skip_leading_attributes` and
+`skip_gnu_suffixes`; the member lookahead jumps to the balanced end returned
+by `attribute_specifier_seq_end_at`. Second, `gcc/tree.h:6816`'s
+`int_bit_position` builds
+`((wi::to_offset (…) << LOG2_BITS_PER_UNIT) + wi::to_offset (…)).to_shwi ()`,
+where both operators are namespace function templates whose return type is a
+dependent member alias (`WI_BINARY_OPERATOR_RESULT`). `binop_tpl_site` used to
+skip template rewriting whenever *any* plain function of the same name existed
+in the TU (the `<string>` shim's `operator+(const string&, const char*)`, plus
+standard-library `operator<<` overloads pulled in by `system.h`), so
+`generic_wide_int`'s `+`/`<<` fell back to built-in binary operations typed as
+the left operand's class, and the implicit `this` of `.to_shwi ()` raised
+`address of complex expression` in `c-attribs.cc` and `c-warn.cc` alike. The
+gate now asks the existing `plain_overload_not_worse` per argument, free
+operator signatures are recorded in `fn_params` by the seed pass, dedup hits in
+`ensure_fn_instance` re-register the instance return type in the current
+environment, and `resolve_member_aliases` folds the dependent member alias
+before outer deduction (same `resolve_type_chain` authority as D212). New
+cross-checked fixtures `cc1_gty_unused_attr` and
+`cc1_address_of_lvalue_expr` pin both shapes. Per-TU reruns (serial):
+`c/c-parser.cc` rc 0 (3 024 264 B), `c-family/c-attribs.cc` rc 0
+(1 162 032 B), `c-family/c-warn.cc` rc 0 (1 361 744 B); `c/c-decl.cc` rc 1
+advances to `unknown class type: __dcc_template_struct vec_c_token_va_gc`.
+Gates (`LC_ALL=C`): lib 3908 passed / 2 ignored, integration 1792 passed /
+6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1283`). The
+cc1 front end is now 23 of 35 TUs green.
+

@@ -8377,6 +8377,35 @@ impl<'a, 'b> FuncLowerer<'a, 'b> {
                 if matches!(inner_expr.ty, CxxType::LValueRef { .. } | CxxType::RValueRef { .. }) {
                     return self.lower_expr(inner_id);
                 }
+                if std::env::var_os("DCC_LOWER_TRACE").is_some() {
+                    // 诊断: 取址落进硬错时把操作数形态与类型打出 (与
+                    // `lower_object_lvalue_addr` 的 non-addressable 同一格)。
+                    eprintln!(
+                        "[lower] addr-of unsupported: fn={} kind={:?} ty={:?}",
+                        self.ssa.name, inner_expr.kind, inner_expr.ty
+                    );
+                    let describe = |id: HirExprId| -> String {
+                        match self.get_expr(id) {
+                            Ok(e) => match &e.kind {
+                                HirExprKind::Local(s) | HirExprKind::Global(s) => format!(
+                                    "{}({}) {:?}",
+                                    if matches!(e.kind, HirExprKind::Local(_)) {
+                                        "local"
+                                    } else {
+                                        "global"
+                                    },
+                                    self.lowerer.get_symbol(*s).map(|s| s.name.clone()).unwrap_or_default(),
+                                    e.ty
+                                ),
+                                k => format!("{:?} {:?}", k, e.ty),
+                            },
+                            Err(_) => "<gone>".to_string(),
+                        }
+                    };
+                    if let HirExprKind::BinaryOp { lhs, rhs, .. } = &inner_expr.kind {
+                        eprintln!("[lower]   lhs={} rhs={}", describe(*lhs), describe(*rhs));
+                    }
+                }
                 // 源码级 `&右值` 的拒绝面必须与 gcc 同侧 (D360 反向件: `&gt ()` /
                 // `&gi ()` / `&gt ().a` 三形 gcc 全拒)。需要物化的那一半在**隐式
                 // 通道** [`Self::lower_object_lvalue_addr`] 里, 这里不开第二个口子。

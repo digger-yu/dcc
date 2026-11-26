@@ -2543,9 +2543,25 @@ impl TplEnv {
             },
             // D374: 非模板运算符在符号表里, sema 的运算符决议自己看得见 —— 登记它
             // 让 BinOp 前置改写**不抢**这类调用点 (非模板优先, [over.match.best])。
-            CppDecl::OperatorFn { class: None, op, .. } => {
-                self.plain_fns
-                    .insert(format!("operator{}", op.identity_suffix()));
+            //
+            // 形参表也一并登记: `binop_tpl_site` 现在按**本组实参**问
+            // `plain_overload_not_worse`。只记名字的话, 那张表查不到签名 =>
+            // 「判不出」=> 一律交回, 于是 TU 里任何一枚别种类型的非模板
+            // `operator+`/`operator<<` 又会把所有模板改写关掉 (本仓 `<string>`
+            // 替身的 `operator+(const string&, const char*)` 就是这一枚)。
+            CppDecl::OperatorFn {
+                class: None,
+                op,
+                params,
+                ..
+            } => {
+                let name = format!("operator{}", op.identity_suffix());
+                self.plain_fns.insert(name.clone());
+                let sig: Vec<MangleType> = params.iter().map(|(_, t)| t.clone()).collect();
+                let entry = self.fn_params.entry(name).or_default();
+                if !entry.contains(&sig) {
+                    entry.push(sig);
+                }
             },
             CppDecl::Class(c) => {
                 // seed 侧只有 `TplEnv`, 没有注册表: 此刻根本还没有实例, 成员别名链
@@ -4728,6 +4744,17 @@ impl<'a> TplResolver<'a> {
                 let def_ns = self.out[slot].1.ns.first().map(|(n, _)| n.clone());
                 let req_ns = self.point.ns.first().map(|(n, _)| n.clone());
                 let c_name = tplfn_c_name(name, idx, args);
+                // 去重击中时也要把实例的**返回类型**登记进本使用点的类型推断表 ——
+                // 首次请求可能发生在**另一枚函数**的 env 里, 那一轮的登记对当前
+                // env 不可见。缺这一步时, 同一函数体里「模板实例调用再参与外层
+                // 二元运算」的实参类型推不出来 (实测 `tree.h` 的
+                // `(wi::to_offset (…) << 3) + wi::to_offset (…)`: 内层 `<<` 已
+                // 改写成实例调用, 外层 `+` 却因 `infer_expr_ty (Call(Ident(实例名)))`
+                // 查不到返回类型而退回内建二元运算 => 类类型 BinaryOp =>
+                // 隐式 `this` 处 `address of complex expression`)。
+                if let CppDecl::FreeFn { name: rn, ret, .. } = &self.out[slot].2 {
+                    self.env.fn_ret.insert(rn.clone(), ret.clone());
+                }
                 let has_top_decl = self.out.iter().any(|(_, p, d)| {
                     p.ns.is_empty()
                         && matches!(d, CppDecl::FreeFn { name: n, .. } if *n == c_name)
@@ -9056,8 +9083,7 @@ impl<'a> TplResolver<'a> {
         let dbg = std::env::var_os("DCC_TPL_DEBUG").is_some();
         let code = Self::binop_tpl_op_code(op)?;
         let sym_name = format!("operator{code}");
-        // 有同名非模板函数 ⇒ 交回 sema 的常规重载决议 (非模板优先).
-        if !self.reg.has_template_named(&sym_name) || self.env.plain_fns.contains(&sym_name) {
+        if !self.reg.has_template_named(&sym_name) {
             if dbg {
                 eprintln!(
                     "[tpl] binop-skip {sym_name} tpl={} plain={}",
@@ -9091,6 +9117,20 @@ impl<'a> TplResolver<'a> {
         };
         let lt = fold_operand_core(&self.env, &lt0);
         let rt = fold_operand_core(&self.env, &rt0);
+        // [temp.deduct.call]/3: 推导看到的是**替换后**的实参类型。内层模板实例
+        // 的返回类型常写成依赖成员别名 (`WI_BINARY_OPERATOR_RESULT` 展开为
+        // `typename wi::binary_traits<T1,T1>::operator_result`), 它在实例签名里
+        // 已代入实参但仍是 `TplMember` 链 —— 不折就被当成「依赖 / 判不出」,
+        // 外层 `+` 的推导必落空 (实测 `tree.h:6816` 的
+        // `(to_offset (…) << 3) + to_offset (…)`)。`resolve_member_aliases`
+        // 与实例签名 / 实参绑定的其它消费点读**同一座** `resolve_type_chain`
+        // 真源 (D212), 这里只是把折的动作提前到推导之前。
+        let fold_arg = |t: &MangleType| {
+            let t = self.resolve_member_aliases(t, &[], ALIAS_RESOLVE_DEPTH);
+            fold_operand_core(&self.env, &t)
+        };
+        let lt = fold_arg(&lt);
+        let rt = fold_arg(&rt);
         // D374: 只要有一侧是**枚举**, 就不走运算符模板 —— gcc 头里的枚举比较
         // (含「枚举 vs 带 `operator machine_mode()` 的包装类」) 在 g++ 里由内建
         // 运算符经整型提升/用户转换胜出, 模板候选则因返回类型
@@ -9107,6 +9147,32 @@ impl<'a> TplResolver<'a> {
         }
         // 左侧类自己有同名成员运算符 ⇒ 那是 sema 的候选, 不改写.
         if class_has_member_op(&self.env, &lt, code) {
+            return None;
+        }
+        // 同名**非模板**重载只在它对本组实参确实可行 (且不劣于模板的恒等绑定)
+        // 时才压过模板 ([over.match.best]/2)。旧判据是名字级的 `plain_fns.contains`,
+        // 于是 TU 里只要出现过一枚**别的类型**的非模板 `operator+`/`operator<<`
+        // (dcc 的 `<string>` 替身 `string operator+(const string&, const char*)`,
+        // 以及 `system.h` 带进来的标准库同名重载), 本 TU 里**所有** `+`/`<<`
+        // 的模板改写就被一并关掉 —— `wi::generic_wide_int` 的 `operator+`/`<<`
+        // 因此退回 sema 的内建二元运算并按**类类型**记账, `tree.h` 的
+        // `int_bit_position` 随后在 `(… << 3) + wi::to_offset (…)` 的隐式
+        // `this` 处报 `address of complex expression` (c-family/c-warn.cc 与
+        // c-attribs.cc 的首错)。候选筛法复用既有 `plain_overload_not_worse`
+        // (与 D374/D1192 的普通重载优先同一真源), 不另写一份可行性判据。
+        if self.env.plain_fns.contains(&sym_name)
+            && self.plain_overload_not_worse(
+                &sym_name,
+                &[lt.clone(), rt.clone()],
+                &[],
+            )
+        {
+            if dbg {
+                eprintln!(
+                    "[tpl] binop-skip {sym_name} plain-viable l={:?} r={:?}",
+                    lt, rt
+                );
+            }
             return None;
         }
         let key = (

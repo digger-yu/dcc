@@ -12530,3 +12530,31 @@ fn cpp_cc1_array_init_from_enum() {
     let src = include_str!("../fixtures/cpp/cc1_array_init_from_enum.cpp");
     cpp_gcc_cross_check("cpp-cc1-array-init-from-enum", src);
 }
+
+/// 第 18 轮（续 25）: GTY 生成的 `gt-*.h` 里 `ATTRIBUTE_UNUSED`
+/// （`__attribute__ ((__unused__))`）的三种声明符位置 —— 形参尾随属性、
+/// 形参 decl-specifier 之前的属性、`*` 与声明符名之间的属性；另钉函数指针
+/// 变量与类成员的尾随属性。修前分别报 `undeclared identifier: __unused__
+/// (使用点: gt_ggc_mx)` 与 `unsupported opaque declaration:
+/// gt_pch_p_8c_parser (__attribute__ ((__unused__))`。
+/// 两编译器逐值相同（rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_gty_unused_attr() {
+    let src = include_str!("../fixtures/cpp/cc1_gty_unused_attr.cpp");
+    cpp_gcc_cross_check("cpp-cc1-gty-unused-attr", src);
+}
+
+/// 第 18 轮（续 25）: 同名非模板 `operator+` / `operator<<` 不得掐死
+/// **别种类型**的运算符模板改写。真源 `gcc/tree.h:6816` 的
+/// `int_bit_position`：`((wi::to_offset (…) << 3) + wi::to_offset (…)).to_shwi ()`。
+/// 旧判据按名字整体交回 sema ⇒ 内建二元运算按类类型记账 ⇒ 隐式 `this` 处报
+/// `address of complex expression`；修后内层 `<<` 与外层 `+` 都改写成模板
+/// 实例调用，返回类型里的依赖成员别名在外层推导前折开。
+/// 两编译器逐值相同（rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_address_of_lvalue_expr() {
+    let src = include_str!("../fixtures/cpp/cc1_address_of_lvalue_expr.cpp");
+    cpp_gcc_cross_check("cpp-cc1-address-of-lvalue-expr", src);
+}
