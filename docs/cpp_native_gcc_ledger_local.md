@@ -4096,3 +4096,106 @@ int f (int x) { const E a[] = { A, B, C }; return (int) a[x]; }
 **1790 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
 （`scanned=151`、`fixtures=1281`）。
 
+### 第 18 轮（续 25）：GTY 尾随属性与左值取址
+
+**症状**（续 24 登记的三只 TU 首错，四只 TU 本轮复测）：
+
+```
+c/c-decl.cc:            undeclared identifier: __unused__ (使用点: gt_ggc_mx)
+c/c-parser.cc:          unsupported opaque declaration:
+                        gt_pch_p_8c_parser (__attribute__ ((__unused__))
+c-family/c-attribs.cc:  address of complex expression
+c-family/c-warn.cc:     address of complex expression
+```
+
+前两条同源：GCC 生成的 `gt-c-c-decl.h` / `gt-c-c-parser.h` 把
+`ATTRIBUTE_UNUSED`（展开为 `__attribute__ ((__unused__))`）放在**声明符内侧**的
+三个位置 ——
+
+```cpp
+void gt_ggc_mx (struct c_token& x_r ATTRIBUTE_UNUSED);      // 形参声明符之后
+void gt_pch_p_8c_parser (ATTRIBUTE_UNUSED void *this_obj, …); // 形参说明符之前
+struct c_token * ATTRIBUTE_UNUSED x = &x_r;                  // `*` 与声明符名之间
+```
+
+后两条同源：`gcc/tree.h:6816` 的 `int_bit_position`
+
+```cpp
+return ((wi::to_offset (DECL_FIELD_OFFSET (field)) << LOG2_BITS_PER_UNIT)
+        + wi::to_offset (DECL_FIELD_BIT_OFFSET (field))).to_shwi ();
+```
+
+**根因族一：声明符位置的属性没有被消费点覆盖**
+
+* `finish_type_layers` 的 ptr-operator 圈只认 cv / `*` / `__restrict`。`*` 之后
+  的属性词被当成声明符名（`expect_ident` 取到 `__attribute__`），随后
+  `((__unused__))` 成了它的实参表 ⇒ sema 报 `undeclared identifier: __unused__`
+  （c-decl），类内分发器同时在「函数 vs 变量」前瞻里按 `j += 1` 跨属性（多 token
+  段），`__attribute__` 被误判成函数名 ⇒ `unparsable class member declaration`。
+* `parse_param_list` 在 `parse_mangle_type` 之前没有属性消费点 ⇒ 整个函数声明
+  降级 Opaque（c-parser）。
+* `parse_declarator_ptr_layers`（逗号之后的声明符）与函数指针声明符的两条尾部
+  （命名空间 / 局部）没有 `skip_gnu_suffixes` ⇒ `void (*p)(void)
+  __attribute__((…));` 整条降级 Opaque。
+
+**修法**：属性一律交回既有唯一消费点 —— `skip_leading_attributes`
+（[dcl.decl] ptr-operator / parameter-declaration 的 attribute-specifier-seq）
+与 `skip_gnu_suffixes`（声明符尾缀）。落点：`finish_type_layers`、
+`parse_declarator_ptr_layers` 的循环头各一处；`parse_param_list` 的形参循环头；
+`parse_global_fnptr_decl` 与 `try_parse_paren_fnptr_declarator` 的 init 之前；
+类内 `parse_member_decl` 的「函数 vs 变量」前瞻把 `j += 1` 换成
+`attribute_specifier_seq_end_at` 的配平终点。属性语义仍是 no-op，未新增第二份
+属性解析器。
+
+**根因族二：同名**非模板**运算符按名字整体压掉运算符模板**
+
+`binop_tpl_site` 的旧门控是 `plain_fns.contains (sym_name)`：只要 TU 里出现过
+**任意**一枚非模板 `operator+` / `operator<<`（本仓 `<string>` 替身的
+`operator+ (const string&, const char*)`、`system.h` 带进来的标准库同名重载），
+**所有** `+` / `<<` 的模板改写就被关掉。`wi::generic_wide_int` 的
+`operator+` / `operator<<` 因而退回 sema 的内建二元运算并按**类类型**记账
+（`lower_binary_op` 的 result 兜底取左操作数类型），`.to_shwi ()` 的隐式 `this`
+（`AddressOf(BinaryOp{Class})`）在降级层报 `address of complex expression`。
+同一个 TU 里的 `int_bit_position` 因此三只 TU 同时红。
+
+三处配套缺口（缺一即复发）：
+
+1. **候选按实参筛**：`plain_fns` 命中时不再一律交回，而是复用既有
+   `plain_overload_not_worse`（D374/D1192 的普通重载优先真源）逐实参判可行；
+2. **运算符形参表登记**：`CppDecl::OperatorFn { class: None, .. }` 的 seed 只记
+   名字、不记 `fn_params`，于是上一条永远「判不出」⇒ 一并登记签名；
+3. **实例返回类型进当前 env**：内层 `<<` 已改写成实例调用，外层 `+` 的
+   `infer_call_arg_ty` 需要知道那枚实例的返回类型。首次请求发生在**另一枚函数**
+   的 env 里，去重击中 (`seen_fn`) 时旧代码直接 return，当前 env 拿不到 ret ⇒
+   外层 infer-fail。去重分支补一次 `env.fn_ret.insert(实例名, ret)`；再在推导前
+   用 `resolve_member_aliases` 把实例签名里的依赖成员别名
+   （`typename wi::binary_traits<T1,T1>::operator_result`）折到具体类 ——
+   与 D212 的 `resolve_type_chain` 同一真源，不另写判据。
+
+**验证**（最小复现，g++ 均 rc=0；修前 dcc 各报上面的原句）：
+
+* 三种属性位置各一枚；`void (*p)(void) __attribute__((__unused__));`、
+  `int * __attribute__((__unused__)) m;` 同绿；
+* 同名非模板 `operator+`/`operator<<` + 另一枚类型的模板 `+`/`<<`
+  （返回类型写成依赖成员别名）⇒ 修前 `address of complex expression`，修后模板
+  被选中且逐值正确；`string + const char*` 一类普通重载仍走 sema。
+
+**四只 TU**（串行、同一枚 `target/release/dcc`）：
+
+* `c/c-decl.cc`：rc=1（约 12 min）→ 越过 `__unused__`，下一句独立首错
+  `unknown class type: __dcc_template_struct vec_c_token_va_gc`（elaborated tag
+  拼写进了实例名，独立缺陷）；
+* `c/c-parser.cc`：**rc=0**（约 29 min，3 024 264 B 目标文件）—— 转绿；
+* `c-family/c-attribs.cc`：**rc=0**（约 9.5 min，1 162 032 B）—— 转绿；
+* `c-family/c-warn.cc`：**rc=0**（约 13 min，1 361 744 B）—— 转绿。
+
+**新夹具**：`cc1_gty_unused_attr.cpp`（三种属性位置 + 函数指针/成员尾随属性，
+逐值 `t.x == 3 && p.tok.x == 7 && *h.p == 42`）与
+`cc1_address_of_lvalue_expr.cpp`（同名非模板运算符 + 依赖成员别名的模板
+运算符，`((a << 3) + b).get () == 42`、普通重载 `(p + q).v == 10`），都走
+`cpp_gcc_cross_check` 双编译器逐值对照。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1792 passed**（6 ignored，0 failed，较上轮 +2 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1283`）。cc1 前端 35 只 TU 已转绿 **23** 只。
+

@@ -11894,13 +11894,27 @@ impl<'a> CppParser<'a> {
             // 「函数 vs 变量」前瞻停在层中间 ⇒ 整条落进成员变量臂 ⇒ D324 那一臂硬错。
             // `CppKw::Static` 是这一臂原有的额外一类（`static` 写在层位的拼写），保留；
             // 其余层表交回唯一真源 [`Self::at_declarator_layer_at`]，与建层那一圈同表。
-            while self.at_declarator_layer_at(j)
-                || matches!(
-                    self.peek_token_at(j),
-                    Some(CppTok::Kw(CppKw::Static, _))
-                )
-            {
-                j += 1;
+            //
+            // [dcl.decl]: `*` 之后还可以夹 attribute-specifier-seq
+            // (`int * __attribute__((__unused__)) m;`)。属性是**多 token** 段，
+            // 不能按 `j += 1` 跨（会停在 `((…))` 中间，把 `__attribute__` 当成函数名），
+            // 必须按配平后的终点整段跨过 —— 与 [`Self::declarator_layers_then_fn_at`]
+            // 同一手法。
+            loop {
+                if let Some(after) = self.attribute_specifier_seq_end_at(j) {
+                    j = after;
+                    continue;
+                }
+                if self.at_declarator_layer_at(j)
+                    || matches!(
+                        self.peek_token_at(j),
+                        Some(CppTok::Kw(CppKw::Static, _))
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
             }
             // 此时 token[j] 应是 ident 函数名
             let name_tok = self.peek_token_at(j);
@@ -14977,6 +14991,14 @@ impl<'a> CppParser<'a> {
                 defaults.push(ParamDefault::none());
                 break;
             }
+            // [dcl.fct] 的 parameter-declaration 以 decl-specifier-seq 起头，
+            // 而 attribute-specifier-seq 可以写在它**之前** —— GCC 生成的
+            // gt-*.h 形如
+            //   `gt_pch_p_8c_parser (ATTRIBUTE_UNUSED void *this_obj, …)`。
+            // 旧实现直接交给 `parse_mangle_type`，`__attribute__` 处既不是
+            // 类型词也不是声明符名，整条函数声明降级 `unsupported opaque
+            // declaration`。属性不参与语义，与声明开头共用同一个消费点。
+            self.skip_leading_attributes();
             let mut ty = self.parse_mangle_type()?;
             // D317: 形参自身没被 `*`/`&` 取走的那一位 cv 是**对象顶层 cv**
             // (`const int c` 的 const)。它对函数类型身份无影响 ([dcl.fct]/5:
@@ -18347,6 +18369,17 @@ impl<'a> CppParser<'a> {
         // `CvBits`，单独用 `seen_restrict` 跟踪、同样随 `*` 清零。
         let mut seen_restrict = false;
         loop {
+            // [dcl.decl] 的 ptr-operator 允许 `*` 之后夹一条
+            // attribute-specifier-seq (`int * __attribute__((__unused__)) p;`)。
+            // GCC 生成的 gt-*.h 里 `struct c_token * ATTRIBUTE_UNUSED x = &x_r;`
+            // 正是这一形: 旧实现把 `__attribute__` 当成声明符名，
+            // `((__unused__))` 随后被当作它的实参表 ⇒ sema 报
+            // `undeclared identifier: __unused__`。属性本身不参与本仓语义
+            // (与 D347 的 `skip_leading_attributes` 同一条消费口径)，这里只吞掉。
+            if self.at_attribute_specifier_seq() {
+                self.skip_leading_attributes();
+                continue;
+            }
             // M30.2: `*` 之间可有 cv 限定 (`char * const p` 合法 C),
             // 之前 break 导致 expect_ident 撞上 Const.
             if self.at(CppKw::Const) || self.at(CppKw::Volatile) {
@@ -20030,6 +20063,10 @@ impl<'a> CppParser<'a> {
                 },
             };
         }
+        // 声明符之后的 GNU 尾缀 (`void (*p)(void) __attribute__((__unused__));`)
+        // 与变量/函数声明同一条消费口径 `skip_gnu_suffixes`；它必须在
+        // `= init` 与 `;` 之前，否则 `__attribute__` 留在流里让整条声明降级。
+        self.skip_gnu_suffixes();
         // 可选简单初值 `= &fn` 与结尾 `;` (逗号 declarator 列表为后续项, libcpp
         // 首错形态均为单 declarator)。
         let init = if matches!(
@@ -29139,6 +29176,10 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
                 };
             }
         }
+        // 声明符之后的 GNU 尾缀 (`void (*p)(void) __attribute__((__unused__));`)
+        // 与全局/成员两条同形路径共用 `skip_gnu_suffixes`。不吞掉时
+        // `__attribute__` 留在流里，整条局部声明降级 OpaqueStmt。
+        self.skip_gnu_suffixes();
         let init = if matches!(
             &self.peek,
             Some(CppTok::C(Tok {
@@ -29174,6 +29215,14 @@ fn typedef_body_cv(ty: &MangleType, spec_cv: CvBits) -> CvBits {
         // 指针的所指 const 都因此丢失 (类型身份与写入判据同时错)。
         let mut pending = CvBits::NONE;
         loop {
+            // 与 [`Self::finish_type_layers`] 同一格: 逗号之后的声明符
+            // (`int a, * __attribute__((__unused__)) b;`) 也会在 `*` 之后
+            // 夹一条 attribute-specifier-seq。第一条声明符已由类型解析器
+            // 吞掉，这一条是它的唯一消费点。
+            if self.at_attribute_specifier_seq() {
+                self.skip_leading_attributes();
+                continue;
+            }
             if self.at(CppKw::Const) || self.at(CppKw::Volatile) {
                 pending = pending.union_with(if self.at(CppKw::Const) {
                     CvBits::CONST
