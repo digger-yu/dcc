@@ -2237,3 +2237,43 @@ rc 0 on both compilers). `c/c-decl.cc` was rerun serially: rc 1 after about
 (`scanned=151`, `fixtures=1284`). The cc1 front end is still 23 of 35 TUs
 green; `c/c-decl.cc` advanced but did not turn green.
 
+Follow-up 26 (2026-11-26): `c/c-decl.cc` stopped at
+`too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)
+[candidate parameters: (bool)] (使用点: __dcc_tplfn_gt_pch_nx_535_c_token_va_gc)`.
+The repro is eight lines (`inline void h (bool) {}` plus a function template
+whose body declares `extern void h (T *, int, int);` and calls it with three
+arguments) and fails identically without any template at all, so the vec.h
+templates were never the problem. Both the parser and sema used to swallow a
+block-scope `extern` function declaration as a no-op, so the name never
+entered any scope. That was harmless for `extern void gt_ggc_mx (T &);` (the
+target overload is declared elsewhere) but not for
+`gt_pch_nx (vec<T, A, vl_embed> *, gt_pointer_operator, void *)` at
+`gcc/vec.h:1466-1500`, whose body's
+`extern void gt_pch_nx (T *, gt_pointer_operator, void *);` is the only
+source of the element-type overload: the generated
+`gt-c-c-decl.h` defines the non-template `gt_pch_nx (struct c_token *, …)`
+after `gt_pch_p_18vec_c_token_va_gc_`, so the instantiated body (`T =
+c_token`) saw only `ggc.h`'s one-parameter `gt_pch_nx (bool)` and rejected
+three arguments. Per [basic.scope.pdecl]/7 + [basic.link]/6 such a
+declaration declares the function in the innermost enclosing namespace, so
+the parser now parses its signature (return type, optional `::`-qualified
+name, parameter list, specifiers/attributes, `;`) into a bodyless
+`CppDecl::FreeFn` and rolls back to the old wholesale swallow if that parse
+fails (function-pointer variables etc., same lexer snapshot mechanism as
+`parse_bitfield_width`), and sema registers it through the existing
+`build_decl` while `current_scope` is the nearest namespace/global scope —
+the same posture the variable form of block-scope `extern` already uses, so
+the later namespace definition merges into the same symbol via
+`find_fn_redeclaration`. New cross-checked fixture `cc1_gt_pch_tpl_overload`
+mirrors vec.h's real shape (primary template with a defaulted third
+parameter, `vl_embed` partial specialization, the `extern` declaration in the
+three-parameter template body) and orders the `c_token` overload after the
+use point, as `gt-c-c-decl.h` does (`3 110 120 130`, rc 0 on both compilers).
+`c/c-decl.cc` was rerun serially: rc 1 after about 12 minutes, past this
+error, stopping at the next independent one,
+`'m_entries' is a private member of '__dcc_template_hash_table_c_struct_hasher_n0_xcallocator'`
+— left unfixed and reported verbatim. Gates (`LC_ALL=C`): lib 3908 passed /
+2 ignored, integration 1794 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1285`). The cc1 front end is still 23 of 35 TUs
+green; `c/c-decl.cc` advanced again but did not turn green.
+
