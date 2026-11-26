@@ -2481,6 +2481,19 @@ fn own_denoted_cv(ty: &CxxType) -> CvBits {
                 CxxType::Pointer { .. } | CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
             ) {
                 CvBits::NONE
+            } else if let CxxType::Array { cv, .. } = &**to {
+                // D535 的两种拼写: 显式写的 `const int (&)[N]` 把元素 cv 记在引用的
+                // `to_cv` 上; 由 `auto &&` 推导出来的同型却记在 `Array.cv` 上。
+                // 只读 `to_cv` 时后者整条丢掉 const —— 实测 `for (int &x : ca)`
+                // (ca 是 const 数组, `__range` 由 `auto &&` 绑出) 会把
+                // `&__range[0]` 交成 `int *`, g++ 同句报 `discards qualifiers`。
+                // 以类型里**承载 cv 的那一层**为准, 与 `decayed_array_ptr_ty`
+                // 同一条规则 (Array.cv 优先, 旧形状回落到 `to_cv`)。
+                if cv.is_none() {
+                    *to_cv
+                } else {
+                    *cv
+                }
             } else {
                 *to_cv
             }
@@ -12098,19 +12111,24 @@ impl Sema {
                     bound = to;
                 }
                 let (begin_expr, end_expr) = match bound {
-                    CxxType::Array { len: Some(_), .. } => {
-                        // [stmt.for]/1.2 的数组情形**尚未**正确落地:
-                        //   * `&__range[0]` 形态 → `multi-index on non-array/pointer`
-                        //     (`__range` 是 `T (&)[N]`, 下标落在引用上);
-                        //   * `__range + 0` / `__range + N` 形态能编过, 但产出的循环**不终止**
-                        //     (实测 `/tmp/rf3.cpp` 挂死: `__begin`/`__end` 的加法落到了
-                        //     `T (*)[N]` 而非 `T *`, 步进量与比较对象都不是元素指针)。
-                        // 宁可在**这里**干净拒绝, 也不发一个会静默死循环的程序 —— 台账红线
-                        // 「守零静默错值」。见 task #24。
-                        return Err(
-                            "range-based for over a C array: begin/end lowering not implemented (task #24)"
-                                .to_string(),
-                        );
+                    // [stmt.for]/1.2 的数组情形: `__range` 是 `T (&)[N]`, begin-expr /
+                    // end-expr 就是首元素与一过尾的地址 (`__range` / `__range + N`)。
+                    // 这里写成 `&__range[0]` / `&__range[N]` 而不是 `__range + k`:
+                    // 引用在 ABI 层是 `T (*)[N]`, 对它做指针加法会按 **sizeof (T[N])**
+                    // 缩放 (实测 `int a[3]; auto &&r = a; int *t = r + 1;` 得 `a + 12`
+                    // 而不是 `a + 4`) —— 那正是本臂此前拒绝的原因。取元素地址走
+                    // `AddressOf(Index)` 的既有降级 (步长取元素类型, 与 `lower_index`
+                    // 同一真源), 一维与多维同解: 二维时元素是 `int[3]`, `auto &row`
+                    // 按 12 字节步进正是数组行的宽度。
+                    CxxType::Array { len: Some(n), .. } => {
+                        let make_bound = |idx: usize| {
+                            CppExpr::AddrOf(Box::new(CppExpr::BinOp(
+                                BinOpKind::Index,
+                                Box::new(CppExpr::Ident(range_name.clone())),
+                                Box::new(CppExpr::IntLit(idx as i64)),
+                            )))
+                        };
+                        (make_bound(0), make_bound(*n))
                     },
                     other => {
                         let cls = match other {
@@ -23260,22 +23278,33 @@ impl Sema {
         if fold_index {
             if let HirExprKind::Index { array, index } = self.hir.exprs[operand_id.0].kind {
                 let array_ty = self.hir.exprs[array.0].ty.clone();
-                let ptr_ty = match &array_ty {
-                    // `D538`: `&ca [0]` 与 `ca + 0` 是同一格的两枚拼法，退化那一层的 cv 由
-                    // 数组对象承载 —— 这一支从前手写 `CxxType::ptr`（无 cv），于是
-                    // `const int ca [2]; take_p (&ca [0]);` 交出去的是 `int*`（g++ 同句拒）。
-                    // 取址的其余分支由 `D534` 那座已带上 cv，只有这条**数组改写**漏了。
-                    CxxType::Array { .. } => self.decayed_array_ptr_ty(array, &array_ty),
-                    _ => array_ty.clone(),
-                };
-                return Ok(self.add_expr(
-                    HirExprKind::BinaryOp {
-                        op: BinaryOp::Add,
-                        lhs: array,
-                        rhs: index,
-                    },
-                    ptr_ty,
-                ));
+                // 「数组**引用**」基数的下标不折成加法: 引用在 ABI 层是 `T (*)[N]`,
+                // 加法会按 `sizeof (T[N])` 缩放 (实测 `int a[3]; auto &&r = a;
+                // int *q = &r[1];` 交出 `a + 12`)。保留 `AddressOf(Index)` 交给降级层
+                // 的既有下标臂 (步长取**元素**类型, 与 `lower_index` 同一真源), 结果
+                // 指针类型也由本函数下方那只按被取址那一格统一合成。
+                let base_is_array_ref = matches!(
+                    array_ty,
+                    CxxType::LValueRef { .. } | CxxType::RValueRef { .. }
+                ) && matches!(array_ty.remove_reference(), CxxType::Array { .. });
+                if !base_is_array_ref {
+                    let ptr_ty = match &array_ty {
+                        // `D538`: `&ca [0]` 与 `ca + 0` 是同一格的两枚拼法，退化那一层的 cv 由
+                        // 数组对象承载 —— 这一支从前手写 `CxxType::ptr`（无 cv），于是
+                        // `const int ca [2]; take_p (&ca [0]);` 交出去的是 `int*`（g++ 同句拒）。
+                        // 取址的其余分支由 `D534` 那座已带上 cv，只有这条**数组改写**漏了。
+                        CxxType::Array { .. } => self.decayed_array_ptr_ty(array, &array_ty),
+                        _ => array_ty.clone(),
+                    };
+                    return Ok(self.add_expr(
+                        HirExprKind::BinaryOp {
+                            op: BinaryOp::Add,
+                            lhs: array,
+                            rhs: index,
+                        },
+                        ptr_ty,
+                    ));
+                }
             }
         }
         // [expr.type]/1 + [expr.unary.op]/3: 一枚引用表达式在参与任何运算之前先把

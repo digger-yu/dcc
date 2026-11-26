@@ -12658,3 +12658,21 @@ fn cpp_cc1_link_time_static_init() {
     let src = include_str!("../fixtures/cpp/cc1_link_time_static_init.cpp");
     cpp_gcc_cross_check("cpp-cc1-link-time-static-init", src);
 }
+
+/// 第 18 轮（续 31）: 内建 C 数组上的 range-based for。首错来自
+/// `gcc/attribs.cc:186` 的 `for (auto scoped_array : attribute_tables)`
+/// （`static array_slice<...> attribute_tables[2]`），整份 TU 报
+/// `range-based for over a C array: begin/end lowering not implemented (task #24)`。
+///
+/// [stmt.for]/1.2 的两个边界是 `__range` / `__range + N`，即元素指针。修前直接
+/// 用 `__range + k` 会按 `sizeof (T[N])` 缩放（引用在 ABI 层是 `T (*)[N]`），
+/// 循环不终止；本实现改写成 `&__range[0]` / `&__range[N]`，步长真源取元素类型
+/// （与 `lower_index` 同一座）。一维、二维（`auto &row`）、成员数组 / 局部
+/// `static` 数组与结构体元素同解；类自己的 begin()/end() 范围行为不变。
+/// 指针仍按普通 `begin(__range)` 查找如实拒绝（g++ 同侧）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_range_for_c_array() {
+    let src = include_str!("../fixtures/cpp/cc1_range_for_c_array.cpp");
+    cpp_gcc_cross_check("cpp-cc1-range-for-c-array", src);
+}
