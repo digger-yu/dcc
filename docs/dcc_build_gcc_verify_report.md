@@ -2111,3 +2111,29 @@ prints `2 2 2 1` on both compilers. Gates (`LC_ALL=C`): lib 3908 passed / 2
 ignored, integration 1788 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1279`).
 
+Follow-up 22 (2026-11-26): the two TUs then surfaced two `<string>`-shim gaps,
+both in `src/cpp/stdlib/headers/string` (the same family as the `length ()`
+gap): `c/c-decl.cc` reported `member 'insert' not found` at
+`get_parm_array_spec`'s `spec.insert (0, "[")` (c-decl.cc:6395), and
+`c-family/c-attribs.cc` reported `conversion from 'char' to non-scalar type
+'string' in assignment` at `build_attr_access_from_parms`'s `spec = '+'`
+(c-attribs.cc:5831). The first is [string.modifiers]/2
+`insert(size_type, const CharT*)`, absent from the shim entirely; it is
+implemented on the existing `dccpp_string_*` runtime by building a fresh
+buffer (prefix, inserted text, suffix) and swapping `p_`. The second is
+[string.op=]/2 `operator=(charT)`, while the shim only had `const char*` and
+`const string&` assignments, so `char` matched neither; the new overload is
+`clear` + `push_back`. Both are minimal single-overload additions. Minimal
+repros (`spec.insert (0, "[")` on `"2]"` and `spec = '+'`) were rejected by
+the baseline and now compile and run with the same values as g++ (`3` / `1`).
+Per-TU reruns (serial): `c/c-decl.cc` rc 1 advances to `cannot convert
+'c_declspec_word' to 'const c_declspec_word[6]' in initialization (使用点:
+grokdeclarator)` (about 600 s), and `c-family/c-attribs.cc` rc 1 advances to
+`member 'resize' not found` (570 s), the `resize`/`operator[]` residue already
+registered in Follow-up 11 and left untouched. New cross-checked fixture
+`cc1_stdlib_shim_gaps` pins both members with unevaluated `decltype` (the
+fixture is linked by host `gcc` without libstdc++ or the dccpp runtime, and
+prints `8 8` on both compilers). Gates (`LC_ALL=C`): lib 3908 passed / 2
+ignored, integration 1789 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1280`).
+

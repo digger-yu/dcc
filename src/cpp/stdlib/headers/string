@@ -56,6 +56,18 @@ namespace std {
             return *this;
         }
 
+        // [string.op=]/2: `basic_string& operator=(charT c)` —— 内容换成一个字符。
+        // GCC `c-family/c-attribs.cc:5831` 的 `spec = '+';`
+        // （`build_attr_access_from_parms`）走这一枚; 替身原先只有 `const char*`
+        // 与 `const string&` 两枚, `char` 既不能转指针也不构造 `string`, native
+        // 后端于是报 `conversion from 'char' to non-scalar type 'string' in
+        // assignment` 并丢掉整份 c-attribs.o。底层仍复用 `dccpp_string_*`。
+        string& operator=(char c) {
+            dccpp_string_clear(p_);
+            dccpp_string_push_back(p_, c);
+            return *this;
+        }
+
         string& operator+=(const string& other) {
             dccpp_string_append(p_, dccpp_string_cstr(other.p_), dccpp_string_size(other.p_));
             return *this;
@@ -140,6 +152,23 @@ namespace std {
         void assign(size_t n, char c) {
             dccpp_string_clear(p_);
             for (size_t i = 0; i < n; ++i) dccpp_string_push_back(p_, c);
+        }
+
+        // [string.modifiers]/2: `basic_string& insert(size_type pos, const CharT* s)`
+        // —— 在 pos 处插入 C 字符串。GCC `c/c-decl.cc:6395` 的
+        // `spec.insert (0, "[");`（`get_parm_array_spec`）走这一枚;
+        // 替身原先完全没有 `insert`, native 后端报 `member 'insert' not found`
+        // 并丢掉整份 c-decl.o。C 运行时没有原地插入, 于是新建缓冲按
+        // 「前缀 + 插入串 + 后缀」拼好后整体换掉 p_ (与 ctor/assign 同一真源)。
+        string& insert(size_t pos, const char* s) {
+            dccpp_string* np = dccpp_string_new();
+            size_t n = size();
+            dccpp_string_append(np, c_str(), pos);
+            dccpp_string_append(np, s, dccpp_string_strlen(s));
+            dccpp_string_append(np, c_str() + pos, n - pos);
+            dccpp_string_free(p_);
+            p_ = np;
+            return *this;
         }
 
         const char* data() const { return dccpp_string_cstr(p_); }

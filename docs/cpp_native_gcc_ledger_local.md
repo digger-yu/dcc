@@ -3925,3 +3925,77 @@ void f (gcc_rich *r) { at (r, OPT_W, "x", 1); }
 **1788 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
 （`scanned=151`、`fixtures=1279`）。
 
+### 第 18 轮（续 23）：替身 insert 与 char 赋值
+
+**症状**（续 22 登记的两只 TU 首错）：
+
+```
+c/c-decl.cc:            member 'insert' not found
+c-family/c-attribs.cc:  conversion from 'char' to non-scalar type 'string'
+                        in assignment (使用点: build_attr_access_from_parms)
+```
+
+两处都不在 `hash_set` / `hash_map` / `vec` 替身上，而是 `<string>` 替身
+（`src/cpp/stdlib/headers/string`）缺成员 —— 与「续 11」的 `length ()` 同一族。
+
+**族一：`std::string::insert`（c-decl）**
+
+真源 `c/c-decl.cc:6395` 的 `get_parm_array_spec`（`std::string spec`）：
+
+```cpp
+spec.insert (0, "[");
+```
+
+即 [string.modifiers]/2 的 `basic_string& insert(size_type pos, const CharT* s)`。
+替身原先完全没有 `insert`，native 后端在成员查找处报 `member 'insert' not found`
+（该错不带使用点），整份 c-decl.o 丢失。C 运行时没有原地插入，替身按
+「`dccpp_string_new` 新缓冲 + 前缀 + 插入串 + 后缀」拼好后整体换掉 `p_`，
+与 ctor / `assign` 复用同一组 `dccpp_string_*` 真源；只加**一枚**语料用到的
+`(size_t, const char*)` 重载，不扩面。
+
+**族二：`std::string::operator=(char)`（c-attribs）**
+
+真源 `c-family/c-attribs.cc:5831` 的 `build_attr_access_from_parms`：
+
+```cpp
+spec = '+';
+```
+
+即 [string.op=]/2 的 `basic_string& operator=(charT c)`。替身原先只有
+`operator=(const char*)` 与 `operator=(const string&)` 两枚：`char` 既不能转
+指针，也没有 `string(char)` 构造，sema 于是把它当成「char → 非标量 string 的
+拷贝赋值」而硬拒。补一枚 `operator=(char)`（`clear` + `push_back`），同样
+复用既有 C 运行时时源。
+
+**验证**（两枚最小复现，g++ rc=0；修前 dcc 各报上面那句）：
+
+```cpp
+std::string spec = "2]"; spec.insert (0, "[");   // 运行值 3
+std::string spec;        spec = '+';              // 运行值 1
+```
+
+修后 dcc 两枚 rc=0，链接 `dccpp_runtime.c` 运行后与 g++ 逐值相同（`3` / `1`）。
+
+**两只 TU**（串行、同一枚 `target/release/dcc`）：
+
+* `c/c-decl.cc`：rc=1（约 600 s）→ 下一句独立首错
+  `cannot convert 'c_declspec_word' to 'const c_declspec_word[6]' in
+  initialization (使用点: grokdeclarator)`；
+* `c-family/c-attribs.cc`：rc=1（570 s）→ 下一句独立首错
+  `member 'resize' not found`（即续 11 残留登记的 `resize` / `operator[]`
+  缺席，独立缺陷，本轮按「只修首错」纪律未动）。
+
+**新夹具**：`tests/fixtures/cpp/cc1_stdlib_shim_gaps.cpp` —— 两形同钉，都用
+unevaluated 的 `decltype`（本夹具由 host `gcc` 链接，不带 libstdc++ 也不带
+dccpp 运行时，`decltype` 不产生任何 `std::string` 运行期引用；另备
+`__gxx_personality_v0` 空桩，与续 11 夹具同款）。取链式 `size ()` 的
+`sizeof`（两编译器都是 `size_t` = 8）而非直接取 `insert` 返回的 `string&`，
+因为两侧 `std::string` 布局不同（libstdc++ 32 字节 / 替身 8 字节）。
+两编译器都打印 `8 8`，集成测试 `cpp_cc1_stdlib_shim_gaps`。旧 header 回退
+验证：`insert` 一形报 `member 'insert' not found`；单独去掉 `operator=(char)`
+一形报 `conversion from 'char' to non-scalar type 'string' in assignment`。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1789 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1280`）。
+
