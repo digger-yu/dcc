@@ -147,13 +147,9 @@ pub struct NativeLowered {
 /// 的那个和不带的那个) 推导结果完全一样, 不带下标会让它们撞同一个符号,
 /// 重载选择结果错 (g++ 交叉验证时发现).
 fn tplfn_c_name(name: &str, cand: usize, args: &[MangleType]) -> String {
-    use crate::cpp::template::type_key;
-    let keys: Vec<String> = args.iter().map(type_key).collect();
-    // 名字是**规范名** (可能带命名空间, 如 `std::print`), 而这里要的是一个 C
-    // 标识符: `::` 必须展平 (与 `template::instantiated_class_name` 同一规则),
-    // 否则产出 `__dcc_tplfn_std::print_...` 这种非法符号。
-    let flat = name.replace("::", "_");
-    format!("__dcc_tplfn_{}_{}_{}", flat, cand, keys.join("_"))
+    // 拼名规则只写在 `template::fn_instance_c_name` 一处: sema 在 range-for 脱糖点
+    // 也要拼同一个名字 (第 18 轮（续 32）), 两份拼法一旦漂移就变成两个实体。
+    crate::cpp::template::fn_instance_c_name(name, cand, args)
 }
 
 /// D(opts-diagnostic) / D423: 调用点改写出的函数实例 C 名, 与发射侧
@@ -6640,6 +6636,129 @@ impl<'a> TplResolver<'a> {
         class_scope_chain(&self.env, Some(self.reg))
     }
 
+    /// 第 18 轮（续 32）[basic.lookup.argdep]/2: 一个实参类型的**关联命名空间**
+    /// (由内到外, 不含全局 `""`)。
+    ///
+    /// 只认命名空间这一维度: 指针/引用/数组递归到元素; 类按**声明名**取前缀;
+    /// 类模板实例名 (`__dcc_template_ns_vec_int`) 本身没有词法位置, 真源是
+    /// [`TemplateRegistry::instance_identity`] 记下的主模板登记名。类模板实参的
+    /// 关联命名空间也并进来 ([basic.lookup.argdep]/2 的「模板实参的关联实体」),
+    /// 与 GCC 语料里 `begin (all)` 这种实参是容器特化的调用同形。
+    fn adl_namespaces_of_ty(&self, ty: &MangleType) -> Vec<String> {
+        match ty {
+            MangleType::Pointer { to, .. }
+            | MangleType::Reference { to, .. }
+            | MangleType::RvalueReference { to, .. }
+            | MangleType::Qualified { to, .. }
+            | MangleType::Array(to, _)
+            | MangleType::ArrayDyn(to, _) => self.adl_namespaces_of_ty(to),
+            MangleType::Class(n) => self.adl_namespaces_of_class(n),
+            MangleType::Template { name, args } => {
+                let mut out = self.adl_namespaces_of_class(name);
+                for a in args {
+                    for ns in self.adl_namespaces_of_ty(a) {
+                        if !out.contains(&ns) {
+                            out.push(ns);
+                        }
+                    }
+                }
+                out
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Self::adl_namespaces_of_ty`] 的类名一臂 (见该函数注释)。
+    fn adl_namespaces_of_class(&self, name: &str) -> Vec<String> {
+        let decl = self
+            .reg
+            .instance_identity
+            .get(name)
+            .map(|(primary, _)| primary.as_str())
+            .unwrap_or(name);
+        let mut out: Vec<String> = Vec::new();
+        let mut scope = decl.rfind("::").map(|i| &decl[..i]);
+        while let Some(s) = scope {
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+            scope = s.rfind("::").map(|i| &s[..i]);
+        }
+        out
+    }
+
+    /// 第 18 轮（续 32）[stmt.rangefor]/1: range-for 的自由函数 `begin`/`end` 是
+    /// **脱糖产生的隐式调用**, 源码里没有那个调用点 —— 它从不经过 `fn_call_site`,
+    /// 函数模板实例因此从未物化, sema 脱糖后只能报 `undeclared identifier: begin`
+    /// (实测 `gcc/attribs.cc:237` 的 `for (auto opt : v)`, `v` 是 `vec<char *> *`)。
+    ///
+    /// 这里在重写阶段按**与源级调用同一条**「推导 + 单态化」把实例登记下来
+    /// (`ensure_fn_instance`); sema 在脱糖点用同一份注册表信息
+    /// ([`TemplateRegistry::free_call_instance`]) 取那枚 C 名, 不另拼第二份。
+    /// 数组与「类自带同名成员」两形不走自由函数 ([stmt.rangefor]/1), 此处让路。
+    fn materialize_range_free_fn(&mut self, name: &str, range_expr: &CppExpr) {
+        let Some(rt) = infer_expr_ty(range_expr, &self.env) else {
+            return;
+        };
+        let bare = peel_refs(self.env.fold_typedef(&rt));
+        if matches!(bare, MangleType::Array(..) | MangleType::ArrayDyn(..)) {
+            return;
+        }
+        if let Some(owner) = class_owner_of(&bare, &self.env) {
+            if self
+                .env
+                .class_mfns
+                .get(&owner)
+                .map(|m| m.contains_key(name))
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let Some(t) = self.infer_call_arg_ty_deduce(range_expr) else {
+            return;
+        };
+        let alias_scope = self.current_class_chain();
+        let t = self.resolve_member_aliases(&t, &alias_scope, ALIAS_RESOLVE_DEPTH);
+        if self.any_arg_dependent(std::slice::from_ref(&t), &alias_scope) {
+            return;
+        }
+        // 词法命名空间链 = 当前声明的 `point.ns` (外层→内层, 由本层拼出全路径),
+        // 实例体另加 `fn_lookup_ns`。两者都按**内层在前**排进候选表。
+        let mut ns: Vec<String> = Vec::new();
+        let mut path = String::new();
+        for (seg, _) in &self.point.ns {
+            path = if path.is_empty() {
+                seg.clone()
+            } else {
+                format!("{path}::{seg}")
+            };
+            ns.push(path.clone());
+        }
+        ns.reverse();
+        let mut scope: Option<&str> = self.fn_lookup_ns.as_deref();
+        while let Some(s) = scope {
+            if !s.is_empty() && !ns.iter().any(|x| x == s) {
+                ns.push(s.to_string());
+            }
+            scope = s.rfind("::").map(|i| &s[..i]);
+        }
+        // 实参类型里**相对书写**的类模板拼写 (`vec<int>`, 写在命名空间体内) 要先按
+        // 词法作用域补全, 否则与同样补全后的形参模式 (`outer::adlns::vec<T>`)
+        // 在 `Template` 名字比对上永远不等。
+        let t = match ns.first() {
+            Some(inner) if !inner.is_empty() => self.reg.qualify_pattern_templates(&t, inner),
+            _ => t,
+        };
+        ns.extend(self.adl_namespaces_of_ty(&t));
+        if let Some((canon, idx, folded)) = self.reg.free_call_instance(name, &[t], &ns) {
+            if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                eprintln!("[tpl] range-for free {} -> {} #{}", name, canon, idx);
+            }
+            self.ensure_fn_instance(&canon, idx, &folded);
+        }
+    }
+
     /// D282 [class.member.lookup]/2: 从一枚**实例类**出发, 沿基类链找「哪个类把
     /// `member` 登记成了成员模板」, 返回**拥有它的那个类名**。
     ///
@@ -8195,6 +8314,36 @@ impl<'a> TplResolver<'a> {
                     scope = s.rfind("::").map(|i| &s[..i]);
                 }
             }
+            // 第 18 轮（续 32）[basic.lookup.argdep]/2: 普通非限定查找没找到的
+            // 函数模板, 再按**实参类型的关联命名空间**找一遍。GCC 头里
+            // `begin (vec<T> *v)` / `end` 一族就是靠这一格才能从命名空间外被
+            // 调用 (实参是指向类模板特化的指针: [basic.lookup.argdep]/2 把该类
+            // 记为关联类, 即使中间隔着一层指针)。词法链优先 —— 命中即不再问 ADL。
+            if !self.reg.has_template_named(&name) && !name.contains("::") {
+                let alias_scope = self.current_class_chain();
+                let mut adl_ns: Vec<String> = Vec::new();
+                for a in args.iter() {
+                    let Some(t) = self.infer_call_arg_ty_deduce(a) else {
+                        continue;
+                    };
+                    let t = self.resolve_member_aliases(&t, &alias_scope, ALIAS_RESOLVE_DEPTH);
+                    for ns in self.adl_namespaces_of_ty(&t) {
+                        if !adl_ns.contains(&ns) {
+                            adl_ns.push(ns);
+                        }
+                    }
+                }
+                for ns in adl_ns {
+                    let q = format!("{ns}::{name}");
+                    if self.reg.has_template_named(&q) {
+                        if std::env::var("DCC_TPL_DEBUG").is_ok() {
+                            eprintln!("[tpl] adl {} -> {}", name, q);
+                        }
+                        name = q;
+                        break;
+                    }
+                }
+            }
         }
         // NOTE(D107): 非限定调用命中当前类成员的遮蔽判定已上移到 fn_call_site
         // 头部统一守卫 (对 Ident 与 TemplateIdent 同判, 真源 class_member_names,
@@ -8831,6 +8980,11 @@ impl<'a> TplResolver<'a> {
                 // 这里在声明后补一次: 从 range_expr 的 `begin()` 返回类型取元素型,
                 // 覆盖循环变量的类型。只对仍含 Auto 的变量动手, 显式类型照旧。
                 self.expr(range_expr);
+                // 第 18 轮（续 32）: 范围不是数组、也没有同名成员时, begin/end 是
+                // [stmt.rangefor]/1 的隐式自由函数调用 —— 这里按源级调用同一条
+                // 单态化把它物化, sema 脱糖点才有实例可指 (见该函数注释)。
+                self.materialize_range_free_fn("begin", range_expr);
+                self.materialize_range_free_fn("end", range_expr);
                 let elem = infer_expr_ty(range_expr, &self.env)
                     .and_then(|rt| {
                         let owner = class_owner_of(&member_object_ty(self.env.fold_typedef(&rt)), &self.env)?;
@@ -24314,10 +24468,11 @@ int b () { return (int) sizeof (Sized<3>); }
         );
         assert_eq!(
             tpl.matches("self.prefer_definition(").count(),
-            4,
+            5,
             "D426: 有体优先只一座; D618 加第三条选择路 (显式实参)、D1060 再加第四条 \
-             (空包前缀推导 normalize_args_partial, 为修 pretty-print 的 push_back<pp_token_text>)。\
-             四条各调一次, 都是 D426 那一座 prefer_definition 的合法入口, 不是第二套有体优先实现"
+             (空包前缀推导 normalize_args_partial, 为修 pretty-print 的 push_back<pp_token_text>)、\
+             第 18 轮（续 32）加第五条 (ADL 的按登记名精确推导 `deduce_for_call_exact`)。\
+             五条各调一次, 都是 D426 那一座 prefer_definition 的合法入口, 不是第二套有体优先实现"
         );
     }
 

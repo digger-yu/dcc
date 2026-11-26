@@ -4717,3 +4717,115 @@ integration **1800 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 （`Array { len: None }`，如 `extern int a[]`，仍落到 `begin()` 查找并如实拒绝，
 g++ 同侧）；(c) 元素类型必须完整（不完整元素类型在后续 `*__begin` 处报错，
 不在这里猜）。
+
+### 第 18 轮（续 32）：指针实参的 ADL
+
+**症状**（`gcc/attribs.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported:
+  undeclared identifier: begin (使用点: handle_ignored_attributes_option)
+```
+
+触点是 `attribs.cc:237` 的 `for (auto opt : v)`，`v` 是 `vec<char *> *`。
+（顺带核对：这棵 GCC 15.3.0 树的 `vec` / `begin` / `end` / `vec_safe_length`
+都是**全局**命名空间的模板，`namespace gcc` 包的是另外几个头；但语义仍是
+[basic.lookup.argdep]/2 —— 指针实参把所指的类模板特化记为关联类，dcc 的非限定
+查找缺这一格。）
+
+**最小复现**（g++ rc=0；修前 dcc 逐字报上面的首错，或指针直调时报
+`no matching function for call to 'begin(...)'`）：
+
+```cpp
+namespace ns {
+  template <typename T> struct vec { T *p; };
+  template <typename T> T *begin (vec<T> *v) { return v->p; }
+  template <typename T> T *end (vec<T> *v) { return v->p + 2; }
+}
+int main () {
+  ns::vec<int> r; int a[2] = {1,2}; r.p = a;
+  ns::vec<int> *v = &r; int s = 0;
+  for (int x : v) s += x;          // 指针实参 → ADL
+  return s == 3 ? 0 : 1;
+}
+```
+
+同一个坑还有三面：`begin (v)` 直调（native 的模板调用改写同样只查词法链）、
+`vec<T> &` 引用实参、以及**嵌套命名空间**（内层 + 全部外层都要参与）。
+
+**根因（四处，各自独立）**：
+
+① **sema 的 ADL 命名空间在指针处断链**。`adl_namespaces_for_type` 只处理顶层
+`CxxType::Class`，指针/引用/数组落到 `adl::collect_adl_namespaces_for_type`，
+而那一层的 `extract_class_namespace` 只拿到 `ClassId` 没有符号表、恒返回空。
+指针实参因此一个关联命名空间都收不到。
+
+② **脱糖出来的 begin/end 没有调用点**。range-for 的 `begin`/`end` 是
+[stmt.rangefor]/1 的**隐式调用**，源码里不存在 —— 它由 sema 的 `build_range_for`
+合成，永远不经过 native 的 `fn_call_site`，函数模板实例因此从未单态化，语义层
+只能报 `undeclared identifier: begin`。这一条与 ADL 无关地独立存在：即便全局
+模板（GCC 这棵树的 `vec.h` 正是全局）也需要先把它物化出来。
+
+③ **native 的非限定模板调用只查词法链**。`fn_call_site` 在 `Ident` 形下只按
+`fn_lookup_ns` 由内向外拼限定名，词法链之外（ADL 的那一段）完全不问。
+
+④ **模式侧与实参侧的名字身份不一致**。形参模式的类模板拼写是**短名**
+（`vec<T>`，写在命名空间体内），实参侧由 `instance_identity` 还原出的主模板名是
+**登记名**（`ns::vec`）；`Template`-`Template` 比较逐字比名字，于是推导整批按
+替换失败剔除。另有一面方向相反的坑：ADL 的裸名不能按
+`canonical_name` 的「短名唯一前缀」归一 —— 全 TU 只有 `other::begin` 时，
+非关联命名空间的模板会被误收。
+
+**修法**（三处，模式/身份/实例化各一条真源）：
+
+* `sema::adl_namespaces_for_type` 自己递归指针 / 引用 / 数组（关联类在所指那一层），
+  类模板实例再经 `templates.instance_identity` 回到主模板名取命名空间前缀 ——
+  与 native 的 `adl_namespaces_of_class` 同一判据。
+* `native.rs` 新增 `materialize_range_free_fn`：range 既不是数组、也没有同名成员时，
+  按**与源级调用同一条**推导 + `ensure_fn_instance` 把 `begin`/`end` 的实例物化；
+  `fn_call_site` 的词法链之外补 ADL（实参类型 → `adl_namespaces_of_ty`，指针 /
+  引用 / 类模板特化 / 模板实参都递归）。sema 的 `build_range_for` 用
+  `range_free_callee_name` 取同一枚实例的 C 名（符号必须已存在才用，否则退回
+  普通非限定查找、如实报错）。两份拼法共用
+  `template::fn_instance_c_name`（native 的 `tplfn_c_name` 改为委托）。
+* `template.rs`：`free_call_instance` 是「非限定调用 → 关联命名空间 → 函数模板
+  实例」的唯一解析口，候选名按**登记名逐字**匹配（`deduce_for_call_exact`，
+  不走短名归一）；`qualify_pattern_templates` 把形参模式里的短名类模板按模板
+  声明所在命名空间补全（只认精确登记名，一路不命中就原样保留），native 的
+  range-for 探针另把实参类型里相对书写的类模板同样补全。于是
+  `vec<T>` ↔ `ns::vec<int>`、`outer::adlns::begin` 的归属都只有一处判据。
+
+**验证**：新夹具 `tests/fixtures/cpp/cc1_adl_pointer_arg.cpp` 复刻 GCC 那一形并扩展
+到：指针实参的 range-for（隐式 begin/end）、指针 / 引用实参的显式非限定调用、
+嵌套命名空间（`outer::adlns`）、函数模板与非模板 inline 函数两形、类内自由函数
+里的同一条 range-for。两编译器逐值相同（`10 10 4 10 1 10`）。单测
+`cpp_cc1_adl_pointer_arg` 另带**非 ADL 对照**：关联命名空间里没有 `begin`、而
+签名可行的同名模板躺在非关联命名空间 `other` 里时，dcc 与 g++ 都必须拒绝
+（这一条同时钉住「按登记名精确匹配」，否则裸名归一会把 `other::begin` 收进来）。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：
+
+* `gcc/attribs.cc` **rc=1**（约 10 分钟，无 `attribs.o`），越过了本站的
+  `undeclared identifier: begin`，下一句独立首错逐字：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported: unsupported type: Auto
+  ```
+
+  该诊断不带使用点，与 range-for 的类（`vec<attribute_spec *>` 成员 begin /
+  全局 begin 模板 / `auto opt`）在最小复现里均已逐形验证可编；按「下一个独立缺口」
+  留待下一站定位。
+
+**门禁**（`LC_ALL=C`）：lib **3910 passed**（2 ignored，0 failed；D426 的
+`prefer_definition` 调用点数守卫按新增的第五条合法入口更新）/ integration
+**1801 passed**（6 ignored，0 failed，+1 为新夹具与负例）/ fixtures 全绿
+（`scanned=151`、`fixtures=1292`，+1）。
+
+**残留**：(a) 源级非限定调用仍先走 `canonical_name` 的短名唯一前缀归一
+（既有 D268 口径），ADL 只在词法链未命中时补充 —— 因此「全 TU 仅一枚
+`other::begin`」的源级直调仍可能被归一误收（range-for 脱糖点已改走精确匹配）；
+(b) 关联命名空间只覆盖类（含类模板特化与模板实参），未覆盖基类链、枚举、联合与
+函数/成员指针类型的关联实体；(c) `range_free_callee_name` 依赖 native 先物化：
+native 因依赖名 / 普通重载更优等守卫跳过时，语义层退回普通查找并如实报错，
+绝不拼一个不存在的实例符号；(d) 实例落位沿用既有锚点 + `point.ns` 链规则，
+本轮不另立一套定序。

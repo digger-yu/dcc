@@ -12676,3 +12676,78 @@ fn cpp_cc1_range_for_c_array() {
     let src = include_str!("../fixtures/cpp/cc1_range_for_c_array.cpp");
     cpp_gcc_cross_check("cpp-cc1-range-for-c-array", src);
 }
+
+/// 第 18 轮（续 32）: 指针 / 引用实参的 ADL。
+///
+/// 首错来自 `gcc/attribs.cc:237` 的 `for (auto opt : v)`（`v` 是 `vec<char *> *`）：
+/// range-for 脱糖出的 `begin (v)` 是非限定调用，只能按实参类型的关联命名空间
+/// 找到 `gcc/vec.h:455` 的 `T *begin (vec<T, A, L> *v)`，整份 TU 报
+/// `undeclared identifier: begin`。[basic.lookup.argdep]/2 把「指向类模板特化的
+/// 指针 / 引用」的所指类记为关联类；dcc 的非限定查找没有这一格。
+///
+/// 夹具覆盖：指针实参的 range-for（隐式 begin/end，即 GCC 那一形）、指针 /
+/// 引用实参的显式非限定调用、嵌套命名空间（内层 + 全部外层）、函数模板与非模板
+/// inline 函数两形；两编译器逐值相同（`10 10 4 10 1 10`）。
+///
+/// **非 ADL 对照**（负例）：同一枚 `ns::vec<T> *` 实参，关联命名空间里没有
+/// `begin`，而一枚签名可行的同名模板躺在**非关联**命名空间 `other` 里 —— g++ 与
+/// dcc 都必须拒绝（ADL 只在关联命名空间里找，绝不按短名全局兜底）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_adl_pointer_arg() {
+    let src = include_str!("../fixtures/cpp/cc1_adl_pointer_arg.cpp");
+    cpp_gcc_cross_check("cpp-cc1-adl-pointer-arg", src);
+
+    // 负例只做「两编译器同侧拒绝」的对照，不参与退出码比较。
+    let dir = std::env::temp_dir().join(format!("dcc-adl-neg-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let neg = dir.join("neg.cpp");
+    let neg_src = concat!(
+        "namespace ns { template <typename T> struct vec { T *p; }; }\n",
+        "namespace other {\n",
+        "  template <typename T> T *begin (ns::vec<T> *v) { return v->p; }\n",
+        "  template <typename T> T *end (ns::vec<T> *v) { return v->p + 2; }\n",
+        "}\n",
+        "int main () {\n",
+        "  ns::vec<int> r; int a[2] = {1, 2}; r.p = a; ns::vec<int> *v = &r;\n",
+        "  int s = 0; for (int x : v) s += x; return s == 3 ? 0 : 1;\n",
+        "}\n"
+    );
+    fs::write(&neg, neg_src).expect("write ADL negative control");
+
+    // dcc 侧: 必须非零退出 (指针实参无关联命名空间里的 begin)。
+    let dcc = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .arg("-c")
+        .arg(&neg)
+        .arg("-o")
+        .arg(dir.join("neg.o"))
+        .output()
+        .expect("run dcc on ADL negative control");
+    assert!(
+        !dcc.status.success(),
+        "非关联命名空间的同名模板不得被 ADL 收进来 (dcc): {}",
+        String::from_utf8_lossy(&dcc.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dcc.stderr).contains("begin"),
+        "诊断要点出找不到的名字: {}",
+        String::from_utf8_lossy(&dcc.stderr)
+    );
+
+    // g++ 侧: 同一条代码也必须被拒绝 (证明负例确实是非法的)。
+    if Command::new("g++").arg("--version").output().is_ok() {
+        let gxx = Command::new("g++")
+            .args(["-std=c++17", "-c"])
+            .arg(&neg)
+            .arg("-o")
+            .arg(dir.join("neg_g.o"))
+            .output()
+            .expect("run g++ on ADL negative control");
+        assert!(
+            !gxx.status.success(),
+            "负例在 g++ 侧也必须是非法代码: {}",
+            String::from_utf8_lossy(&gxx.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -10934,6 +10934,44 @@ impl Sema {
         }
     }
 
+    /// 第 18 轮（续 32）: `CxxType` → 模板推导用的 `MangleType`。
+    ///
+    /// 与 [`Self::mangle_of_cxx_type`] 的唯一差别在类名: 那一座给 `convert_type`
+    /// 用, 交的是**限定名** (回到源码作用域重新查); 模板推导要比的是注册表
+    /// 键 (实例类的扁平符号名 / 类模板实例身份账 `instance_identity` 的键),
+    /// 因此这里交**符号名**。两份桥不合并不是疏漏: 消费者不同, 需要的身份不同。
+    fn mangle_for_deduce(&self, ty: &CxxType) -> MangleType {
+        match ty {
+            CxxType::Class(cid) | CxxType::Enum(cid) => MangleType::Class(
+                self.get_symbol(cid.as_symbol())
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default(),
+            ),
+            CxxType::Pointer { to_cv, to } => {
+                MangleType::ptr_cv(*to_cv, Box::new(self.mangle_for_deduce(to)))
+            },
+            CxxType::LValueRef { to_cv, to } => {
+                MangleType::lref_cv(*to_cv, Box::new(self.mangle_for_deduce(to)))
+            },
+            CxxType::RValueRef { to_cv, to } => {
+                MangleType::rref_cv(*to_cv, Box::new(self.mangle_for_deduce(to)))
+            },
+            CxxType::Array { cv, to, len } => {
+                let inner = self.mangle_for_deduce(to);
+                let elem = if cv.is_none() {
+                    inner
+                } else {
+                    MangleType::Qualified {
+                        cv: *cv,
+                        to: Box::new(inner),
+                    }
+                };
+                MangleType::Array(Box::new(elem), len.unwrap_or(0))
+            },
+            other => crate::cpp::template::cxx_type_to_mangle(other),
+        }
+    }
+
     /// [conv.lval] + [array.decay]: `auto` 值推导对实参类型做的退化。
     fn lambda_decay(t: &MangleType) -> MangleType {
         match t {
@@ -11960,6 +11998,46 @@ impl Sema {
         }
     }
 
+    /// 第 18 轮（续 32）[stmt.rangefor]/1: range-for 的自由函数分支
+    /// `begin (__range)` / `end (__range)`。
+    ///
+    /// 这两枚调用是**脱糖产生的**, 源码里没有调用点 —— native 的模板调用改写
+    /// (`fn_call_site`) 看不到它们。因此重写阶段专门为它们做了一次单态化
+    /// (`materialize_range_free_fn`), 这里只按**同一份**注册表信息把 C 名取回来:
+    /// `free_call_instance` 的候选顺序与推导完全一致, `fn_instance_c_name` 与
+    /// native 的 `folded_fn_inst_c_name` 同一份拼法。取回的实例若没有符号
+    /// (native 因依赖名 / 普通重载更优等守卫没物化), 返回 `None`, 调用点退回
+    /// 普通非限定查找, 如实报错 —— 绝不拼一个不存在的符号。
+    ///
+    /// 注意实参类型取 `range_ty` **本身** (`auto&& __range` 的左值引用形态):
+    /// [temp.deduct.call]/1 用的是表达式类型, 顶层引用由推导端剥掉。
+    fn range_free_callee_name(&self, name: &str, range_ty: &CxxType) -> Option<String> {
+        let arg = self.mangle_for_deduce(range_ty);
+        let mut ns = Vec::new();
+        // 词法作用域链先于 ADL ([basic.lookup.unqual]/6 → argdep/2)。
+        if let Some(chain) = self.current_namespace_chain() {
+            let mut scope: Option<&str> = Some(chain.as_str());
+            while let Some(s) = scope {
+                if !s.is_empty() {
+                    ns.push(s.to_string());
+                }
+                scope = s.rfind("::").map(|i| &s[..i]);
+            }
+        }
+        ns.extend(self.adl_namespaces_for_type(range_ty));
+        let (canon, idx, folded) = self
+            .templates
+            .free_call_instance(name, std::slice::from_ref(&arg), &ns)?;
+        let c_name = crate::cpp::template::fn_instance_c_name(&canon, idx, &folded);
+        let found = self.lookup_unqualified(&c_name).into_iter().any(|s| {
+            matches!(
+                self.get_symbol(s).map(|x| x.kind),
+                Some(CxxSymbolKind::Function)
+            )
+        });
+        found.then_some(c_name)
+    }
+
     /// D204: [stmt.for]/1.4-1.5 —— range-based for 的展开。
     ///
     /// 产出的仍是经典形态
@@ -12147,6 +12225,15 @@ impl Sema {
                                         name.to_string(),
                                     )),
                                     Vec::new(),
+                                )
+                            } else if let Some(c) =
+                                self.range_free_callee_name(name, &range_ty)
+                            {
+                                // 函数模板 find 到了实例 (native 已物化): 直接按
+                                // 扁平 C 名调用, 与源码里被改写的调用同一形状。
+                                CppExpr::Call(
+                                    Box::new(CppExpr::Ident(c)),
+                                    vec![CppExpr::Ident(range_name.clone())],
                                 )
                             } else {
                                 CppExpr::Call(
@@ -22995,8 +23082,22 @@ impl Sema {
     /// 关联命名空间定义为「类的最终 enclosing namespace」及其外层命名空间, 逐级
     /// 收集恰好对应这条规则 (内层在前)。
     fn adl_namespaces_for_type(&self, ty: &CxxType) -> Vec<String> {
+        // 第 18 轮（续 32）[basic.lookup.argdep]/2: 指向类的**指针 / 引用 / 数组**
+        // 把该类记为关联类 —— 递归必须先落在本方法上。以前指针一形落到
+        // `adl::collect_adl_namespaces_for_type`, 而那一层只有 `ClassId` 没有符号表,
+        // `extract_class_namespace` 恒返空 ⇒ `begin (vec<char *> *v)` 这类
+        // 「实参是指针」的 ADL 调用全部找不到 (`undeclared identifier: begin`)。
+        match ty {
+            CxxType::Pointer { to, .. }
+            | CxxType::LValueRef { to, .. }
+            | CxxType::RValueRef { to, .. }
+            | CxxType::Array { to, .. } => return self.adl_namespaces_for_type(to),
+            // 关联命名空间只由**类**确定 (枚举 / 基础类型无关联命名空间)。
+            CxxType::Class(_) => {},
+            _ => return crate::cpp::adl::collect_adl_namespaces_for_type(ty),
+        }
         let CxxType::Class(class_id) = ty else {
-            return crate::cpp::adl::collect_adl_namespaces_for_type(ty);
+            return Vec::new();
         };
         let Some(sym) = self.get_symbol(class_id.as_symbol()) else {
             return Vec::new();
@@ -23014,6 +23115,23 @@ impl Sema {
                 }
             }
             scope = s.parent;
+        }
+        // 类模板实例的符号名是合成的扁平名 (`__dcc_template_ns_vec_int`), 它自己
+        // 没有词法位置 —— 声明的命名空间只能从注册表身份账回到主模板名再取前缀
+        // (与 native 的 `adl_namespaces_of_class` 同一判据)。类名自带限定前缀
+        // (非实例) 时同法兜底, 作用域链已给出命名空间时这只是补缺。
+        let decl = self
+            .templates
+            .instance_identity
+            .get(&sym.name)
+            .map(|(primary, _)| primary.as_str())
+            .unwrap_or(sym.name.as_str());
+        let mut scope = decl.rfind("::").map(|i| &decl[..i]);
+        while let Some(s) = scope {
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+            scope = s.rfind("::").map(|i| &s[..i]);
         }
         out
     }

@@ -3011,6 +3011,122 @@ impl TemplateRegistry {
         self.deduce_args_with_prefix(td, call_arg_tys, &[])
     }
 
+    /// 第 18 轮（续 32）: 形参模式里**未限定**的类模板拼写按声明作用域补全。
+    ///
+    /// `ns` 是模板**声明**所在的限定链 (`ns::vec` 的 `ns`, 成员模板是属主类名)。
+    /// 逐层由内向外问「这枚短名在该作用域里确有登记吗」, 命中才补 —— 与
+    /// [`Self::canonical_name_in_scope`] 的「精确登记名」同一判据; 一路不命中就
+    /// 原样保留 (全局模板与拼错的短名都保持旧行为)。只补 `Template` 节点, 模板
+    /// 形参名本身是 `Class("T")`, 不参与。
+    pub(crate) fn qualify_pattern_templates(&self, ty: &MangleType, ns: &str) -> MangleType {
+        match ty {
+            MangleType::Template { name, args } => {
+                let name = if name.contains("::") {
+                    name.clone()
+                } else {
+                    let mut scope = Some(ns);
+                    let mut found = None;
+                    while let Some(s) = scope {
+                        let q = format!("{s}::{name}");
+                        if self.has_declared_template_exact(&q) {
+                            found = Some(q);
+                            break;
+                        }
+                        scope = s.rfind("::").map(|i| &s[..i]);
+                    }
+                    found.unwrap_or_else(|| name.clone())
+                };
+                MangleType::Template {
+                    name,
+                    args: args
+                        .iter()
+                        .map(|a| self.qualify_pattern_templates(a, ns))
+                        .collect(),
+                }
+            },
+            MangleType::Pointer { to_cv, to } => {
+                MangleType::ptr_cv(*to_cv, Box::new(self.qualify_pattern_templates(to, ns)))
+            },
+            MangleType::Reference { to_cv, to } => {
+                MangleType::lref_cv(*to_cv, Box::new(self.qualify_pattern_templates(to, ns)))
+            },
+            MangleType::RvalueReference { to_cv, to } => {
+                MangleType::rref_cv(*to_cv, Box::new(self.qualify_pattern_templates(to, ns)))
+            },
+            MangleType::Qualified { cv, to } => {
+                MangleType::qualified(*cv, Box::new(self.qualify_pattern_templates(to, ns)))
+            },
+            MangleType::Array(t, n) => {
+                MangleType::Array(Box::new(self.qualify_pattern_templates(t, ns)), *n)
+            },
+            MangleType::ArrayDyn(t, b) => {
+                MangleType::ArrayDyn(Box::new(self.qualify_pattern_templates(t, ns)), b.clone())
+            },
+            MangleType::Function { ret, params } => MangleType::Function {
+                ret: Box::new(self.qualify_pattern_templates(ret, ns)),
+                params: params
+                    .iter()
+                    .map(|p| self.qualify_pattern_templates(p, ns))
+                    .collect(),
+            },
+            MangleType::VariadicPack(ps) => MangleType::VariadicPack(
+                ps.iter().map(|p| self.qualify_pattern_templates(p, ns)).collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// 声明侧**精确**登记名是否存在 (三张有体的表; `fwd_class_templates` 按短名
+    /// 索引, 不参与限定名这一问, 与 [`Self::has_bare_declaration`] 同一口径)。
+    fn has_declared_template_exact(&self, name: &str) -> bool {
+        self.templates.iter().any(|t| t.name == name)
+            || self.partials.iter().any(|p| p.name == name)
+            || self.full_specs.iter().any(|f| f.name == name)
+    }
+
+    /// 第 18 轮（续 32）[basic.lookup.argdep] + [temp.deduct.call]: 把一次**非限定**
+    /// 自由函数调用解析到注册表里能推导出的那枚**函数模板实例**。
+    ///
+    /// `namespaces` 是实参类型的关联命名空间 ([basic.lookup.argdep]/2, 内层在前),
+    /// 由调用方给出 —— native 从 `TplEnv` 的类型推, sema 从 `CxxType` 推, 两侧
+    /// 都只交一份名字表, 解析本身在这里只有一处。候选顺序是「裸名 (全局作用域里
+    /// 的登记) → 各关联命名空间」: 普通非限定查找命中时 ADL 不改变结论, 所以裸名先试。
+    ///
+    /// 返回 `(模板登记名, 候选下标, 折叠后的实参表)`。实例 C 名由
+    /// [`fn_instance_c_name`] 与 native 的 `folded_fn_inst_c_name` 用**同一份**
+    /// `fold_args` 拼出, 于是 native 的单态化与 sema 的消费不可能各拼一个名字。
+    ///
+    /// 候选名按**登记名逐字**匹配 (走 [`Self::deduce_for_call_exact`]), 不做
+    /// `canonical_name` 的短名归一: 这是 ADL 的判据 —— 关联命名空间之外的同名
+    /// 模板不得参与。`namespaces` 由调用方按「词法外层链 → 关联命名空间」排好,
+    /// 裸名 (`name` 本身) 表示全局作用域里确有这一条登记。
+    pub fn free_call_instance(
+        &self,
+        name: &str,
+        arg_tys: &[MangleType],
+        namespaces: &[String],
+    ) -> Option<(String, usize, Vec<MangleType>)> {
+        let mut cands: Vec<String> = vec![name.to_string()];
+        if !name.contains("::") {
+            for ns in namespaces {
+                if ns.is_empty() {
+                    continue;
+                }
+                let q = format!("{ns}::{name}");
+                if !cands.contains(&q) {
+                    cands.push(q);
+                }
+            }
+        }
+        for cand in cands {
+            if let Some((idx, args)) = self.deduce_for_call_exact(&cand, arg_tys) {
+                let folded = self.fold_args(&args);
+                return Some((cand, idx, folded));
+            }
+        }
+        None
+    }
+
     /// [`Self::deduce_args`] 的带前缀形态 (D222)。
     ///
     /// [temp.arg.explicit]/3: 函数模板的显式实参表**可以只给前缀** —— 未显式给出的
@@ -3058,6 +3174,26 @@ impl TemplateRegistry {
                 ..
             } => params.iter().map(|(_, t)| t.clone()).collect(),
             _ => return None,
+        };
+        // 第 18 轮（续 32）[temp.deduct.call]/1: 形参表里**未限定**的类模板拼写必须
+        // 先按模板**声明所在命名空间**补全, 否则模式侧与实参侧是两个身份。
+        // 实参侧的 `unfold_instance_type` 用 `instance_identity` 还原出的主模板名
+        // 是**登记名** (`ns::vec`), 而 `namespace ns` 里写的形参 `vec<T>` 在 AST 里
+        // 只有短名 —— 两侧比较 (`nondependent_template_args_match` 与
+        // `collect_bindings_at` 的 Template-Template 臂) 因此永远不等, 候选被整批
+        // 按替换失败剔除: 实测 `ns::vec<int> *v; id (v)` 报
+        // `no matching function for call to 'id(r_p_t_ns_vec_int)'`。补全只认
+        // **精确登记名** (声明侧确有 `ns::vec`), 不猜、也不动已带前缀的写法。
+        let fn_params: Vec<MangleType> = match td
+            .name
+            .rfind("::")
+            .map(|i| td.name[..i].to_string())
+        {
+            Some(ns) => fn_params
+                .iter()
+                .map(|t| self.qualify_pattern_templates(t, &ns))
+                .collect(),
+            None => fn_params,
         };
         if fn_params.len() != call_arg_tys.len()
             && !fn_params
@@ -3794,6 +3930,42 @@ impl TemplateRegistry {
             }
             Some((i, r))
         })?;
+        Some(self.prefer_definition(name, found))
+    }
+
+    /// [`Self::deduce_for_call`] 的**精确名字**形态: 候选集按登记名逐字匹配,
+    /// 不经 [`Self::canonical_name`] 的「短名唯一前缀」归一。
+    ///
+    /// 第 18 轮（续 32）: 脱糖出来的非限定调用 (`range-for` 的 `begin (__range)`)
+    /// 必须走真正的 ADL —— 实参的关联命名空间里没有的名字不能被别处同名模板顶替。
+    /// 而归一化的启发式在「全 TU 只有一枚 `other::begin`」时会把裸名 `begin`
+    /// 归到 `other::begin`, 那不是 ADL 该给的结果 (实测非关联命名空间里的同名模板
+    /// 会被误收)。源级调用仍走归一 (那是既有的未限定查找口径), 只有这一座是严格形态。
+    fn deduce_for_call_exact(
+        &self,
+        name: &str,
+        call_arg_tys: &[MangleType],
+    ) -> Option<(usize, Vec<MangleType>)> {
+        let found = self
+            .templates
+            .iter()
+            .enumerate()
+            .filter(|(_, td)| {
+                td.name == name
+                    && matches!(
+                        td.decl,
+                        CppDecl::FreeFn { .. }
+                            | CppDecl::MemberFn { .. }
+                            | CppDecl::OperatorFn { class: None, .. }
+                    )
+            })
+            .find_map(|(i, td)| {
+                let r = self.deduce_args(td, call_arg_tys)?;
+                if !self.signature_is_viable(td, &r) {
+                    return None;
+                }
+                Some((i, r))
+            })?;
         Some(self.prefer_definition(name, found))
     }
 
@@ -14828,6 +15000,21 @@ pub fn instantiated_fn_name(name: &str, args: &[MangleType]) -> String {
         s.push_str(&type_key(a));
     }
     s
+}
+
+/// 函数模板单态化后的 C 名字: `identity<int>` → `__dcc_tplfn_identity_<cand>_int`。
+///
+/// M51: 必须带重载候选下标 `cand`: 同名同实参的两个候选 (带 `requires` 的那枚与
+/// 不带的) 推导结果完全一样, 不带下标会让它们撞同一个符号, 重载选择结果错。
+/// `name` 是**规范名** (可能带命名空间), 而 C 标识符里不能有 `::` —— 展平规则与
+/// [`instantiated_class_name`] 一致。
+///
+/// 这份拼法是**唯一真源**: native 改写调用点 ([`crate::cpp::native`] 的
+/// `folded_fn_inst_c_name`) 与 sema 在脱糖点消费实例时都用它。
+pub fn fn_instance_c_name(name: &str, cand: usize, args: &[MangleType]) -> String {
+    let keys: Vec<String> = args.iter().map(type_key).collect();
+    let flat = name.replace("::", "_");
+    format!("__dcc_tplfn_{}_{}_{}", flat, cand, keys.join("_"))
 }
 
 /// Stage 8.6: 偏特化 pattern 特异性评分。
