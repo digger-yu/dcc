@@ -21754,21 +21754,39 @@ impl<'a> CppParser<'a> {
             let body = self.parse_body()?;
             return Ok(CppStmt::Block(body));
         }
-        // 块作用域 extern 前向声明 (`extern void gt_ggc_mx (T &);` 等)。dcc 不建模它,
-        // 但必须整条吃干净, 否则落到表达式路径 → Unsupported("expression")
-        // (GCC `vec.h`/`hash-table.h` 等 TU 的 `ggc_mx`/`gt_ggc_mx` 体里遍在)。
+        // 块作用域 extern 前向声明 (`extern void gt_ggc_mx (T &);` 等)。dcc 过去把
+        // 它整条吞成 no-op, 于是名字**不在任何作用域里** —— 而 `gcc/vec.h:1466-1500`
+        // 的 `gt_pch_nx (vec<T, A, vl_embed> *, gt_pointer_operator, void *)` 体里
+        // ```cpp
+        //   extern void gt_pch_nx (T *, gt_pointer_operator, void *);
+        //   … gt_pch_nx (&((*v)[i]), op, cookie);
+        // ```
+        // 这条声明是**唯一**给出 3 参重载的那一枚: 吞掉它以后实例体 (`T = c_token`)
+        // 只剩 `gcc/ggc.h` 的 `gt_pch_nx (bool)` 一枚候选 ⇒
+        // `too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)`。
+        // [basic.scope.pdecl]/7: 块作用域的函数声明**声明的是最内层命名空间的同一
+        // 函数**, 因此这里按真正的函数声明建模 (sema 在命名空间作用域登记纯声明),
+        // 不再丢名字。
         // 避开 `extern "C" { ... }` 块 (另一条文法, 由顶层/命名空间路径处理)。
         if self.at_extern_storage()
             && !matches!(
                 &self.peek_token_at(1),
                 Some(CppTok::C(Tok { kind: TokKind::StringLit, .. }))
             )
-            // 仅函数前向声明走 no-op 吞食; 变量形态 (`extern T name;`) 交给下面的
+            // 仅函数前向声明走本分支; 变量形态 (`extern T name;`) 交给下面的
             // `is_local_var_decl_start` → `LocalVar` 分支正常建模 (否则 `mode_size`
             // 等会被当成未声明标识符, 见 sema D216)。
             && self.at_block_extern_function()
         {
             self.bump(); // 吞 `extern`
+            // 先按函数声明试解析 (无副作用失败即回退到下面的整条吞食, 与修前逐字
+            // 同形): 函数指针变量 (`extern void (*p)(void);`) 等形态在这里解析失败,
+            // 维持旧行为。
+            let save = self.clone_state_for_init();
+            if let Ok(decl) = self.parse_block_extern_fn_decl() {
+                return Ok(CppStmt::ExternDecl(Box::new(CppStmt::Decl(decl))));
+            }
+            self.restore_state_for_init(save);
             let mut depth = 0i32;
             while let Some(t) = self.peek.clone() {
                 match t {
@@ -27187,6 +27205,71 @@ impl<'a> CppParser<'a> {
                 ..
             }))
         )
+    }
+
+    /// D(gt_pch_nx): 块作用域 `extern` **函数声明**的签名解析 —— 只取「返回类型 +
+    /// 名字 + 形参表」, 不建函数体 (块作用域里不可能有函数体)。
+    ///
+    /// 只接受「`type` [::] name `(` params `)` 后缀* `;`」这一条最普通的形状; 其余
+    /// (函数指针变量、带花括号、缺分号) 一律 `Err`, 由调用点回退到「整条吞食」的
+    /// 旧行为 —— 本函数是为**名字可见性**服务的, 不为扩展文法。
+    fn parse_block_extern_fn_decl(&mut self) -> Result<CppDecl, CppParseError> {
+        let ret = self.parse_mangle_type()?;
+        if matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+            self.bump();
+        }
+        let mut name = self.expect_ident()?;
+        while matches!(&self.peek, Some(CppTok::ColonColon(_))) {
+            self.bump();
+            let seg = self.expect_ident()?;
+            name = format!("{name}::{seg}");
+        }
+        let params = self.parse_param_list()?;
+        let param_defaults = std::mem::take(&mut self.param_default_exprs);
+        let is_const = self.skip_cv_qual();
+        let is_volatile = if self.at(CppKw::Volatile) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let spec = self.skip_specifiers();
+        self.skip_gnu_suffixes();
+        if !matches!(
+            &self.peek,
+            Some(CppTok::C(Tok {
+                kind: TokKind::Semi,
+                ..
+            }))
+        ) {
+            return Err(CppParseError::Unexpected(
+                ";",
+                format!("{:?}", self.peek),
+                self.span(),
+            ));
+        }
+        self.bump();
+        Ok(CppDecl::FreeFn {
+            ret,
+            name,
+            params,
+            param_defaults,
+            // 纯声明 ([dcl.fct]/6): 没有函数体, 也不要求按值形参完整。
+            body: CppBody {
+                stmts: vec![],
+                is_decl: true,
+            },
+            is_noexcept: spec.is_noexcept,
+            trailing_ret_type: None,
+            // [basic.link]/6: 块作用域的函数声明声明的仍是命名空间作用域的同一函数,
+            // 链接性由那条声明决定 —— 这里不写 `static`/`inline`。
+            is_static: false,
+            is_inline: false,
+            is_const,
+            is_volatile,
+            alias_name: None,
+            is_weak: false,
+        })
     }
 
     fn is_local_var_decl_start(&mut self) -> bool {

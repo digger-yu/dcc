@@ -12572,3 +12572,17 @@ fn cpp_cc1_elaborated_tpl_id() {
     let src = include_str!("../fixtures/cpp/cc1_elaborated_tpl_id.cpp");
     cpp_gcc_cross_check("cpp-cc1-elaborated-tpl-id", src);
 }
+
+/// 第 18 轮（续 27）: 块作用域 `extern` 函数声明是重载集的一部分
+/// ([basic.scope.pdecl]/7 + [basic.link]/6)。真源 `gcc/vec.h:1466-1500` 的
+/// `gt_pch_nx (vec<T, A, vl_embed> *, gt_pointer_operator, void *)` 体里那条
+/// `extern void gt_pch_nx (T *, …);` 是元素类型重载的唯一来源；修前整条被吞成
+/// no-op，实例体只剩 `ggc.h` 的 `gt_pch_nx (bool)` ⇒ `too many arguments to
+/// function 'gt_pch_nx' (3 of 1 parameters supplied)`（c/c-decl.cc 首错）。
+/// 两编译器逐值相同（`3 110 120 130`，rc=0）。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_gt_pch_tpl_overload() {
+    let src = include_str!("../fixtures/cpp/cc1_gt_pch_tpl_overload.cpp");
+    cpp_gcc_cross_check("cpp-cc1-gt-pch-tpl-overload", src);
+}

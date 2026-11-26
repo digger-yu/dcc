@@ -17639,6 +17639,42 @@ impl Sema {
                         ty, name, init, ..
                     } => vec![(name.clone(), ty.clone(), init.is_some())],
                     other => {
+                        // D(gt_pch_nx): 块作用域**函数声明**
+                        // (`extern void gt_pch_nx (T *, gt_pointer_operator, void *);`)
+                        // —— [basic.scope.pdecl]/7 + [basic.link]/6: 它声明的是**最内层
+                        // 命名空间作用域**的同一函数 (链接性由那条声明决定), 所以登记
+                        // 到最近的命名空间作用域, 而不是像变量那样进块作用域。
+                        //
+                        // 必须登记: `gcc/vec.h:1466-1500` 的
+                        // `gt_pch_nx (vec<T, A, vl_embed> *, gt_pointer_operator, void *)`
+                        // 体里这条 `extern` 声明是该重载的**唯一**来源, 丢名字后实例体
+                        // (`T = c_token`) 只剩 `ggc.h` 的 `gt_pch_nx (bool)` 一枚候选 ⇒
+                        // `too many arguments to function 'gt_pch_nx' (3 of 1 ...)`。
+                        //
+                        // 与上面变量形态同一条「登记在命名空间作用域」口径 (那一段的
+                        // `saved_scope` 切换就是先例); 本语句自身不产出代码。
+                        if let CppStmt::Decl(d @ CppDecl::FreeFn { .. }) = other {
+                            let saved_scope = self.current_scope;
+                            let mut ns = self.current_scope;
+                            loop {
+                                let sc = &self.scopes[ns.0];
+                                if matches!(sc.kind, ScopeKind::Namespace | ScopeKind::Global) {
+                                    break;
+                                }
+                                match sc.parent {
+                                    Some(p) => ns = p,
+                                    None => {
+                                        ns = self.global_scope;
+                                        break;
+                                    },
+                                }
+                            }
+                            self.current_scope = ns;
+                            let built = self.build_decl(d);
+                            self.current_scope = saved_scope;
+                            built?;
+                            return Ok(self.add_stmt(HirStmtKind::Null));
+                        }
                         // D216: 块作用域 `extern` 函数声明 (`extern void f(T&);` 这类
                         // 无法用 `LocalVar` 表达的形态) 语义上不在块作用域引入实体,
                         // 本路径不建模。直接作为 no-op 语句处理 (与 lower 阶段

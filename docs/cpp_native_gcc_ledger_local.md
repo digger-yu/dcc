@@ -4270,4 +4270,99 @@ too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)
 `[candidate parameters: (bool)]`（`gcc/ggc.h` 的普通内联重载）—— 说明这些函数模板在
 收集/推导阶段整批落空, 与本轮无关, 下一轮单独定位。
 
+### 第 18 轮（续 27）：gt_pch_nx 的模板重载可见性
+
+**症状**（续 26 登记的 `c/c-decl.cc` 首错，逐字）：
+
+```
+too many arguments to function 'gt_pch_nx' (3 of 1 parameters supplied)
+[candidate parameters: (bool)] (使用点: __dcc_tplfn_gt_pch_nx_535_c_token_va_gc)
+```
+
+**最小复现**（8 行，g++ rc=0）：
+
+```cpp
+inline void h (bool) { }
+template<typename T> void f (T *v)
+{
+  extern void h (T *, int, int);
+  h (v, 1, 2);
+}
+void drive () { int x = 0; f (&x); }
+```
+
+修前 dcc 逐字报同一句（`(使用点: __dcc_tplfn_f_0_int)`）；**非模板**同形也红
+（`void driver (int *v) { extern void h (int *, int); h (v, 1); }`），所以这不是模板
+一族的问题。按 `vec.h` 真形（主模板 + 第三位默认 `typename A::default_layout` +
+`vl_embed` 偏特化 + 3 参模板体里的 `extern` 声明）的 22 行版同样逐字复现
+（`__dcc_tplfn_gt_pch_nx_0_c_token_va_gc`）。
+
+**根因**：块作用域 `extern` 函数声明的名字**从未进入任何作用域**。
+
+* `parse_stmt` 的 `at_block_extern_function()` 分支（`src/cpp/parser.rs`）把整条声明
+  按括号配平吞成 `ExternDecl(OpaqueStmt(""))`（注释写着「dcc 不建模它，但必须整条吃
+  干净」）；sema 的 `CppStmt::ExternDecl` 臂对非 `LocalVar` 负载同样只发一条 `Null`。
+* 这一吞在 `extern void gt_ggc_mx (T &);` 那类「目标重载在别处另有声明」的用法上
+  无害（`vec.h` 的 `gt_ggc_mx` / `gt_clear_cache` 一族），但
+  `gcc/vec.h:1466-1500` 的
+  `gt_pch_nx (vec<T, A, vl_embed> *, gt_pointer_operator, void *)` 体里那条
+  ```cpp
+    extern void gt_pch_nx (T *, gt_pointer_operator, void *);
+  ```
+  是该重载的**唯一**来源：`build/gcc/gt-c-c-decl.h` 把非模板的
+  `void gt_pch_nx (struct c_token* x, …)` **定义**排在
+  `gt_pch_p_18vec_c_token_va_gc_`（使用点，`gt-c-c-decl.h:2306`）**之后**（2318 行）。
+* 于是实例体（`T = c_token`）里那次调用
+  `gt_pch_nx (&((*v)[i]), op, cookie)` 的候选集只剩 `gcc/ggc.h:358` 的
+  `inline void gt_pch_nx (bool)`，按 1 形参拒 3 实参。`vec.h` 的函数模板本身**在**
+  候选集里（早已登记）—— 只是 `vec<T, A, vl_embed> *` 对 `c_token *` 推导失败，
+  这一支本来就只该落到那条 `extern` 声明上（续 26 的候选表只剩 bool，正是因为它
+  是唯一的**普通**函数，模板候选被推导剔除后不进诊断）。
+
+按 [basic.scope.pdecl]/7 + [basic.link]/6：块作用域的函数声明声明的是**最内层命名
+空间作用域**的同一函数，名字必须可见、链接性由那条命名空间声明决定。
+
+**修法**（parser 建节点 + sema 按命名空间登记，各一处）：
+
+* `parse_stmt` 的块作用域 `extern` 函数分支先试解析签名（新
+  `parse_block_extern_fn_decl`：`parse_mangle_type` + 可选 `::` 限定名 +
+  `parse_param_list` + 尾缀 `skip_specifiers` / `skip_gnu_suffixes` + `;`），成功则
+  产出 `ExternDecl(Decl(FreeFn { body: is_decl }))`；失败（函数指针变量
+  `extern void (*p)(void);`、缺分号等）**回退**到修前的整条吞食 —— 词法状态用既有的
+  `clone_state_for_init` / `restore_state_for_init` 快照回卷，旧行为逐字不变。
+* sema 的 `CppStmt::ExternDecl` 臂新增一格：负载是 `CppDecl::FreeFn` 时，把
+  `current_scope` 切到**最近的命名空间/全局作用域**（与同一臂里变量形态的
+  `saved_scope = self.global_scope` 先例同一口径），复用顶层同一条 `build_decl`
+  登记纯声明（`find_fn_redeclaration` 把后面的同签名定义并进同一符号），然后发一条
+  `Null` 语句。名字因此对后续调用可见，链接名也与命名空间里的定义是同一枚符号。
+
+没有新增第二套「函数声明登记」逻辑；也**不**把声明拉平进 `stmt_hoisted_decls` ——
+那会把依赖模板形参的 `T *` 排到 TU 前端，`T` 不在作用域里。
+
+**验证**：新夹具 `cc1_gt_pch_tpl_overload` 走 `cpp_gcc_cross_check`，按 `vec.h` 的真形
+复刻（主模板 + 默认第三位 `typename A::default_layout` + `vl_embed` 偏特化 + 3 参模板
+体里的 `extern` 声明），并让 `gt_pch_nx (c_token *, …)` 的定义排在使用点**之后**
+（与 `gt-c-c-decl.h` 同序），同时保留 1 参 `gt_pch_nx (bool)` 与之共存。两编译器逐值
+一致：`3 110 120 130`，rc=0。修前该夹具在 `-fsyntax-only` 阶段即报上面那句；
+w1..w7 / x1..x9 的十六枚最小件里，除「不带 `extern` 的块作用域函数声明」
+（`void h (int *, int);`，仍是 `OpaqueStmt`，见残留）外全部转绿。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：`c/c-decl.cc` rc=1（约 12 min）——
+越过本族首错，下一句独立错误（如实转报，未修）：
+
+```
+'m_entries' is a private member of '__dcc_template_hash_table_c_struct_hasher_n0_xcallocator'
+```
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1794 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1285`）。cc1 前端 35 只 TU 仍为 **23** 只绿（`c-decl.cc`
+推进到新错误，未转绿）。
+
+**残留**：不带 `extern` 的块作用域函数声明（`void h (int *, int);` 直接写在体内）仍
+降级 `OpaqueStmt` —— 本轮只接管 `extern` 形（GCC 语料里 `vec.h` / `hash-table.h` 一族
+只用后者）；`CppStmt::Decl(CppDecl::FreeFn)` 在**普通语句位置**仍不建模（只有
+`ExternDecl` 包裹的那一枚会登记）。属性 `alias` / `weak` 在块作用域声明上不读取
+（旧行为同样忽略）。
+
 
