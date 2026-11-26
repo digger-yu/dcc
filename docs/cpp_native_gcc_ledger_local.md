@@ -5218,3 +5218,111 @@ integration **1805 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
   `sizeof (a < b)` 也仍给 4 而不是 1。降级层/输出侧的对照需要另立一轮，本轮未动。
 * `deduce_ret_from_body` 仍按 `CxxType` 全等比较（[dcl.spec.auto]/9 的实义），
   未引入任何算术/指针归并 —— 与 g++ 15.3 的拒绝面逐形一致。
+
+### 第 18 轮（续 37）：模板实例体内的成员函数调用被当成类型
+
+**症状**（`c-family/c-common.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)
+```
+
+**真源**（GCC 15.3 原形）：
+
+* `gcc/vec-perm-indices.h:77` `poly_uint64 input_nelts () const { … }` —— 本类的
+  **成员函数**（`typedef poly_int64 element_type;` 是同类里的私有成员别名）；
+* `gcc/vec-perm-indices.h:122`（`vec_perm_indices::clamp` 的类外定义体内）：
+
+  ```cpp
+  element_type limit = input_nelts (), elem_within_input;
+  ```
+
+* `gcc/vec-perm-indices.h:145` 的同一族：`return clamp (m_encoding.elt (i));`。
+* `poly_int` 的 catch-all 构造模板 `gcc/poly-int.h:386`
+  `template<typename ...Cs> poly_int (const Cs &...);`。
+
+**根因一（主因，native 的「callee 是不是类型」判据缺一类真源）**：
+[basic.lookup.unqual]/7-8 规定成员函数体里的非限定名先在本类（含基类链）作用域里
+查找；[expr.type.conv]/1 又要求函数式记法的 callee **必须是一枚类型名**。native 的
+`callee_written_type` 用 [`callee_names_a_fn`] 判「这个名字在调用位是不是函数」，
+而它只读三张**全局**表（实例符号前缀 / `plain_fns` / `only_fn_templates_named`），
+**不看当前类作用域的成员表**。于是 `input_nelts ()` 被读成 `input_nelts` 的临时量
+构造，`ctor_request_of` 据此按 `Class("input_nelts")` 向 `element_type`
+（折开是 `poly_int<1,long>`）发一条构造需求。`DCC_TPL_DEBUG` 现场：
+
+```
+[tpl] ctorapply host=__dcc_template_poly_int_n1_long args=[Class("input_nelts")] cands=3
+[tpl] ctorinst __dcc_template_poly_int_n1_long::ctor args=[VariadicPack([Class("input_nelts")])] idx=689
+[tpl] ctorbind host=__dcc_template_poly_int_n1_long where=out
+```
+
+catch-all 构造模板被代出 `const input_nelts&` 形参并注入实例类体；sema 在那一枚
+实例类作用域里解析该形参类型名时硬错（`input_nelts` 在那里既不是类也不是外层名）。
+
+**修法一**（`native.rs` 的 `callee_names_a_fn`，一处）：非限定名（不含 `::`）先沿
+**当前类作用域链**问成员名 —— 成员函数（`class_mfns`，含成员函数模板）与成员
+**数据**（`class_fields`）任一命中即判「是函数」，不再落进类型那一支。链走既有真源
+[`class_scope_chain`]（本类 + 基类，实例感知），不新增表；类里声明的嵌套**类名**
+不在 `class_fields` 里，仍按类型那一支放行（`struct S { struct T {}; T (x); }` 不误伤）。
+限定书写不属于非限定查找，维持原判据。D466 的形状件同时补一条断言：
+`callee_names_a_fn` 必须读到 `class_scope_chain(`。
+
+**根因二（修完主因后同一 TU 的下一句，仍属同一行真源）**：`element_type` 的**裸成员
+别名拼写**没有进需求表的规范形。`request_ctor_demand` 是 D465 立的唯一规范化入口，
+它经 [`Self::fold_class_alias`] → [`TplEnv::fold_typedef`] 折别名，而后者只认 TU 级
+与**限定**成员别名（D1102），裸成员别名（当前类链上那一档）原样留着 —— 同一枚类因此
+有了「`element_type`」与「`poly_int<1,long>`」两个身份：`return clamp (…)` 的实参类型
+按成员函数的返回类型拼写取到 `Class("element_type")`，宿主却被折成实例名，拷贝轴
+（[over.match.copy]/1）比不中，就再造一枚 `const element_type&` 构造特化，注入实例
+类体后同一条硬错换成 `unknown class type: element_type (使用点:
+__dcc_template_poly_int_n1_long)`（实测：只上「修法一」时，真头探针与 c-common 都停
+在这一句）。
+
+**修法二**（`fold_class_alias`，一处）：`fold_typedef` 之后，若结果仍是 `Class(n)`，
+按**成员别名的唯一真源** [`Self::member_alias_status`]（沿当前类作用域链）判一次；
+`Resolved` 则交 [`Self::resolve_member_aliases`] 继续折（预算 6，与其它入口同）。折
+不动原样交回，行为与修前逐字一致；不新增第二张别名表。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 `-std=gnu++14` 对照）：
+
+* 新夹具 `tests/fixtures/cpp/cc1_member_call_in_tpl_body.cpp` 按真源摆出同名同形的
+  结构（`poly_int` + catch-all 构造模板 + 私有成员别名 `element_type` + 类外成员定义
+  `clamp` / `nth`），两编译器都打印 `5`、rc 0。
+* 修前判据（`git stash` 只回退 `native.rs`）：夹具逐字报
+  `unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)`，与 c-common
+  首错同一句；恢复后 rc=0。
+* 头前缀探针（`config.h` / `system.h` / `coretypes.h` / `vec-perm-indices.h`，无任何
+  使用点）：修前 215 s 后同一句 `unknown class type: input_nelts`；只上修法一时换成
+  `unknown class type: element_type`（同一枚实例）；两条修法齐备后越过并推进到
+  `base class 'parent' not found for using declaration`（`gcc/int-vector-builder.h:39`
+  的 `using parent::new_vector;`，独立缺陷，未修）。
+* 夹具的运行期取值只走标量字段：`poly_int` 的拷贝/返回值语义另有一族缺陷（实测
+  `pi b = a;` 交回垃圾值），属独立站，本轮不碰也不借它当判据。
+
+**TU 复测**（串行、同一枚二进制）：`c-family/c-common.cc` **rc=1**（约 29 分钟，
+≈1750 s；脚本外部计时未捕获，按二进制与日志 mtime 差计），越过本族首错，下一枚
+**独立**错误逐字：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unknown class type: nelts_of (使用点: __dcc_template_poly_int_n1_ulong)
+```
+
+真源是 `gcc/vector-builder.h:271` `Derived::nelts_of (vec)` —— **依赖限定名**作 callee
+（`Derived` 是类模板形参，`nelts_of` 是本类文档约定、由 CRTP 派生类提供的静态成员
+函数，`vector_builder` 自身不声明它），属另一族（依赖名判定），本轮未修。cc1 前端
+仍是 31/35。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1806 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1297`，+1）。
+
+**残留**：
+
+* `Derived::nelts_of (…)` 一族：依赖限定名在调用位仍按类型那一支兜底。下一个修点应
+  在 `callee_written_type` 的 `QualifiedAccess` 臂：头段是**模板形参**（依赖名）时
+  不能假定末段是类型（[temp.dep.expr] / [temp.res]），交回普通调用。
+* 夹具只钉住主因（非限定成员调用）；修法二（裸成员别名进需求表规范形）由真头探针与
+  c-common 的推进钉住，未单独立夹具 —— 能把它单独照出来的最小形依赖 `poly_int` 的
+  拷贝语义，而那正是上面那族独立缺陷，夹具不借它。
+* `vec_perm_indices` 的 `using parent::new_vector;`（`int-vector-builder.h:39`）暴露
+  sema 的 using 声明不解成员别名作基类名，独立缺陷，未修。
