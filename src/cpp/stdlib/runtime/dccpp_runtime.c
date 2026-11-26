@@ -143,6 +143,31 @@ int dccpp_string_eq_cstr(const struct dccpp_string* a, const char* b) {
 
 char dccpp_string_at(const struct dccpp_string* s, size_t i) { return s->data[i]; }
 
+/* [string.access]/1 `charT& operator[](size_type)` 与 [string.capacity]/4
+ * `void resize(size_type n, charT c)` 的运行时真源 (第 18 轮 续 24)。
+ *
+ * GCC `c-family/c-attribs.cc:5833/5838/5867/5870` 的
+ * `spec.resize (specend + len + 1);` + `sprintf (&spec[specend], ...)` +
+ * `spec.resize (specend + len);` 要的是: 先扩容到 n (新格填空字符), 再经
+ * `operator[]` 交出**可写**的第 pos 个字符地址让 sprintf 写进去, 最后按更小的
+ * n 截断。与 C++ 标准一致: 增长时新格填 c, 缩短时只改长度并补 '\0'。
+ * 第二段 resize 在增长之后总是**缩短**一码, 所以不会覆盖 sprintf 写入的内容。 */
+void dccpp_string_resize(struct dccpp_string* s, size_t n, char c) {
+    if (n < s->size) {
+        s->size = n;
+        s->data[n] = '\0';
+        return;
+    }
+    if (n + 1 > s->cap) dccpp_string_grow_long(s, n + 1);
+    for (size_t i = s->size; i < n; ++i) s->data[i] = c;
+    s->size = n;
+    s->data[n] = '\0';
+}
+
+/* `operator[](size_type)` 的非 const 半边: 交出的必须是缓冲区内部地址
+ * (调用点要 `&s[i]` 当 `char*` 用)。SSO / 堆两种模式都指向 s->data。 */
+char* dccpp_string_data_mut(struct dccpp_string* s) { return s->data; }
+
 /* D1080 [string.capacity]/1 + [string.modifiers]: `pop_back()` 去掉末字符 (空串上
  * 是 UB, 这里按「空则不动」处理, 与 vector 族的同款约定一致 —— 见
  * dccpp_vector_pop_back)。GCC `gcc/text-art/styled-string.cc:120-122` 的

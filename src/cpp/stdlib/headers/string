@@ -27,6 +27,8 @@ extern "C" {
     void          dccpp_string_pop_back(dccpp_string* s);
     void          dccpp_string_clear(dccpp_string* s);
     size_t        dccpp_string_strlen(const char* s);
+    void          dccpp_string_resize(dccpp_string* s, size_t n, char c);
+    char*         dccpp_string_data_mut(dccpp_string* s);
 }
 
 namespace std {
@@ -113,6 +115,21 @@ namespace std {
         // native 后端报 `member 'length' not found` 并丢掉整份 c-attribs.o。
         size_t length()    const { return dccpp_string_size(p_); }
         int    empty()     const { return dccpp_string_size(p_) == 0; }
+
+        // [string.capacity]/4: `void resize(size_type n)` /
+        // `resize(size_type n, charT c)` —— 增长时新格填 `c`（单参那枚填 `char()`,
+        // 即 `'\0'`），缩短时截断。GCC `c-family/c-attribs.cc:5833/5838/5867/5870`
+        // 的 `spec.resize (specend + len + 1)` 走这一族; 替身缺它时 native 后端报
+        // `member 'resize' not found` 并丢掉整份 c-attribs.o。底层复用
+        // `dccpp_string_resize` (与 ctor/assign 同一组 C 运行时真源)。
+        void resize(size_t n) { dccpp_string_resize(p_, n, '\0'); }
+        void resize(size_t n, char c) { dccpp_string_resize(p_, n, c); }
+
+        // [string.access]/1: `charT& operator[](size_type)` —— GCC 同函数下一句
+        // `sprintf (&spec[specend], ...)` 要的是**可写**的第 pos 字符地址, 所以
+        // 非 const 那枚必须交引用 (指向运行时缓冲区内部); 缺它时同一处报
+        // `member 'operator[]' not found`。只补语料真正用到的非 const 形。
+        char& operator[](size_t i) { return dccpp_string_data_mut(p_)[i]; }
 
         // D1080 [string.access]/1: `front()` / `back()` 取首/末字符。
         //

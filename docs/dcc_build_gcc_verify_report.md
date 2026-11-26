@@ -2137,3 +2137,35 @@ prints `8 8` on both compilers). Gates (`LC_ALL=C`): lib 3908 passed / 2
 ignored, integration 1789 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1280`).
 
+Follow-up 23 (2026-11-26): two independent defects. First, the `<string>` shim
+still lacked `resize` and `operator[]`, both used by
+`build_attr_access_from_parms` (c-attribs.cc:5833-5870): `spec.resize (n + 1)`
+grows the string, `sprintf (&spec[specend], ...)` writes through `operator[]`,
+and a second `resize` truncates the trailing NUL. The non-const subscript must
+therefore return `char&` into the runtime buffer, so
+`src/cpp/stdlib/runtime/dccpp_runtime.c` gained `dccpp_string_resize` (fill new
+slots with the given char, truncate otherwise) and `dccpp_string_data_mut`,
+and `src/cpp/stdlib/headers/string` wraps them in two `resize` overloads plus
+one `char& operator[](size_t)`. A runtime probe (`"ab"`, resize 5, resize 2,
+resize 4 with `'x'`, then write `"yz"` through `&s[5]` and resize twice)
+matches libstdc++ byte for byte (`5 2 4 a b x x` / `abxxqy`). Second,
+`c/c-decl.cc:7651` initialized a local `const enum c_declspec_word a[]` and the
+whole braced list — typed by its first clause (`build_expr`'s `InitList` arm)
+— was handed to the declaration's implicit-conversion check as a scalar
+source. An `int` element made that check a no-op, but an enum source hit the
+`[conv.prom]/3` arm and was rejected because the destination was neither the
+same enum nor arithmetic: `cannot convert 'c_declspec_word' to 'const
+c_declspec_word[6]' in initialization`. `[conv]` has no conversion to an array
+type at all, so `scalar_conversion_rejection` now returns `None` for array
+destinations, next to the existing `...`/`void` exemption; element delivery
+still happens in `deliver_data_list_*` and `emit_agg_place`, and non-enum
+arrays already took this path, so no readings move. The shim fixture now pins
+`resize(1)`, `resize(2)` and `&s[i]` via `decltype` (prints `8 8 4 4 8`) and a
+new cross-checked fixture `cc1_array_init_from_enum` covers the c-decl shape,
+including the unsized bound and the explicit-bound non-const form (prints
+`4 0 24 36`). Per-TU reruns (serial): `c-family/c-attribs.cc` rc 1 advances to
+`address of complex expression`, `c/c-decl.cc` rc 1 advances to `undeclared
+identifier: __unused__ (使用点: gt_ggc_mx)`. Gates (`LC_ALL=C`): lib 3908
+passed / 2 ignored, integration 1790 passed / 6 ignored / 0 failed, fixtures
+green (`scanned=151`, `fixtures=1281`).
+

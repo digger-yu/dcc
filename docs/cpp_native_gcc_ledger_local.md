@@ -3999,3 +3999,100 @@ dccpp 运行时，`decltype` 不产生任何 `std::string` 运行期引用；另
 **1789 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
 （`scanned=151`、`fixtures=1280`）。
 
+### 第 18 轮（续 24）：string::resize 与数组初值
+
+**症状**（续 23 登记的两只 TU 下一句首错）：
+
+```
+c-family/c-attribs.cc:  member 'resize' not found
+c/c-decl.cc:            cannot convert 'c_declspec_word' to
+                        'const c_declspec_word[6]' in initialization
+                        (使用点: grokdeclarator)
+```
+
+两处互不相关：前者仍是 `<string>` 替身的缺口（与续 11 的 `length`、续 23 的
+`insert` 同一族），后者是 dcc 自己的聚合初值判据把**整枚花括号表**当成了
+一枚标量源。
+
+**族一：`std::string::resize` 与 `operator[]`（c-attribs）**
+
+真源 `c-family/c-attribs.cc:5833/5838/5867/5870`（`build_attr_access_from_parms`）：
+
+```cpp
+size_t specend = spec.length ();
+int len = snprintf (NULL, 0, "%c%u%s", ...);
+spec.resize (specend + len + 1);
+sprintf (&spec[specend], "%c%u%s", ...);
+spec.resize (specend + len);
+```
+
+即 [string.capacity]/4 的 `resize(size_type)` / `resize(size_type, charT)` 与
+[string.access]/1 的 `charT& operator[](size_type)`。第一位 `resize` 先把长度
+扩到 `specend+len+1`（新格填空字符），`sprintf` 经 `operator[]` 交出的**可写**
+首地址直接写进缓冲区，第二位 `resize` 再把长度截短一码（丢掉 `sprintf` 补的
+`'\0'`）—— 所以替身里增长分支填 `c`、缩短分支只改长度并补 `'\0'` 就与标准同义，
+第二位 resize 落在缩短分支，不会覆盖刚写进去的文本。
+
+修法：C 运行时新增两枚真源
+`dccpp_string_resize(s, n, c)` 与 `dccpp_string_data_mut(s)`（后者交回
+`s->data` 的**非 const** 指针，SSO / 堆两种模式都指向真实缓冲区）；替身头补
+两枚 `resize` 与一枚非 const `operator[](size_t) -> char&`，只补语料用到的形，
+不扩面。
+
+**族二：局部 `const enum` 数组的聚合初值（c-decl）**
+
+真源 `c/c-decl.cc:7651`（`grokdeclarator`）：
+
+```cpp
+const enum c_declspec_word ignored_quals_list[] =
+  { cdw_const, cdw_volatile, cdw_restrict, cdw_address_space,
+    cdw_atomic, cdw_number_of_elements };
+```
+
+最小复现（g++ rc=0）只需七行：
+
+```cpp
+enum E { A, B, C };
+int f (int x) { const E a[] = { A, B, C }; return (int) a[x]; }
+```
+
+**根因**：`build_expr` 把 `CppExpr::InitList` 定成**首元素**的类型（该臂注释
+自己写着「简化」），于是声明圈拿到的初值是一枚 `E`，随后照既有口径把它交给
+`coerce_to` → `scalar_conversion_rejection`。`int` 元素数组不触发：源是整型，
+判据各臂都不认领，落到 `udc_convert` 原样交回；枚举源则撞进
+`[conv.prom]/3` 那一支 —— 目的既不是同一枚举、也不是算术目的，于是硬拒成
+`cannot convert 'E' to 'const E[3]' in initialization`。数组目的的逐元素交付
+本来就归 `deliver_data_list_*` / `emit_agg_place`（那两处已按元素交付、也已在
+前面的 `deliver_data_list_init` 里跑过），整枚列表不需要「转换到数组类型」
+这一问。
+
+**修法**（`src/cpp/sema.rs` 的 `scalar_conversion_rejection`）：数组目的
+与既有 `...` / `void` 豁免同一格 —— `[conv]` 里根本没有「转换到数组类型」
+这一档，本判据对它交 `None`。语义上这是让路而非放宽：非枚举元素的数组初值
+修前走的也是这条「无判据」的路，读数不变；显式边界 / 非 const 两形同时被
+钉进夹具。
+
+**验证**：
+
+* 最小复现 9 形（无界 / 显式边界、const / 非 const、`x` 变量下标）修前全部
+  报上面那句，修后全部 rc=0 并运行正确；`int` 元素对照形修前修后都绿。
+* `resize` / `operator[]` 的运行期语义用一枚实测（`"ab"` → resize(5) →
+  resize(2) → resize(4,'x') → `sprintf(&s[5], "yz")` + 两次 resize）对照
+  libstdc++：两编译器逐字相同 `5 2 4 a b x x` / `abxxqy`。
+* 夹具：`cc1_stdlib_shim_gaps` 扩到四形（`decltype` 取 `resize` 两枚的可调用性
+  与 `&s[0]` 的指针类型，打印 `8 8 4 4 8`）；新增
+  `cc1_array_init_from_enum`（打印 `4 0 24 36`，含无界数组的 `sizeof` 定界）。
+  集成测试只新增 `cpp_cc1_array_init_from_enum`，shim 夹具复用既有
+  `cpp_cc1_stdlib_shim_gaps`。
+
+**两只 TU**（串行、同一枚 `target/release/dcc`）：
+
+* `c-family/c-attribs.cc`：rc=1（约 700 s）→ 下一句独立首错
+  `address of complex expression`（不带使用点）；
+* `c/c-decl.cc`：rc=1（约 740 s）→ 下一句独立首错
+  `undeclared identifier: __unused__ (使用点: gt_ggc_mx)`。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1790 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1281`）。
+
