@@ -19268,13 +19268,66 @@ impl Sema {
             }
         }
         // 2. 宽容匹配: 参数个数相同 (存在隐式转换 / 引用退化)
-        ctors
+        //
+        // 这里不能按候选顺序取第一枚: 类模板实例会同时带多枚同元数构造
+        // (`generic_wide_int<…>::generic_wide_int (const T &, unsigned)` 对每个 T 一枚),
+        // 而「首参精确 + 次参 `int` → `unsigned`」的那一枚与「首参要一次用户转换」的那
+        // 一枚**同在最差档** (`rank_candidate_params` 只答全表最差那一格 ⇒ 两枚都是
+        // `Inexact`), 于是候选顺序 (注入序, HashMap 驱动) 决定谁被选中。实测选中了后者
+        // 的参数类型 `generic_wide_int<extended_tree<131072>>` 与实参
+        // `generic_wide_int<extended_tree<128>>` 不同族, lower_ir 的引用绑定直接拒。
+        // 判据按 [over.match.best]/2: 一位都不差于对手、且至少一位更好者胜;
+        // 没有这样的候选 (含并列) 时仍按原有顺序退。
+        let same_arity: Vec<(SymbolId, Vec<ParamArgRank>)> = ctors
             .iter()
             .copied()
-            .find(|&ctor| match self.get_symbol(ctor).map(|s| &s.ty) {
-                Some(CxxType::Function { params, .. }) => params.len() == arg_tys.len(),
-                _ => false,
+            .filter_map(|ctor| {
+                let CxxType::Function { params, .. } = self.get_symbol(ctor)?.ty.clone() else {
+                    return None;
+                };
+                if params.len() != arg_tys.len() {
+                    return None;
+                }
+                // 变参固定段之外的实参没有转换序列可评, 这一圈只按「定长同元数」比。
+                let ranks = if params_end_with_ellipsis(&params) {
+                    Vec::new()
+                } else {
+                    (0..params.len())
+                        .map(|i| {
+                            rank_param_arg(
+                                &params[i],
+                                &arg_tys[i],
+                                arg_is_lvalue[i],
+                                arg_top_cv.get(i).copied(),
+                                Some(class_id),
+                            )
+                        })
+                        .collect()
+                };
+                Some((ctor, ranks))
             })
+            .collect();
+        let mut dominant: Option<SymbolId> = None;
+        for i in 0..same_arity.len() {
+            let ri = &same_arity[i].1;
+            if ri.is_empty() {
+                continue;
+            }
+            let wins = (0..same_arity.len()).all(|j| {
+                if j == i {
+                    return true;
+                }
+                let rj = &same_arity[j].1;
+                // 对手不可比 (变参) 时不算被它挡住, 也不冒充胜过它。
+                rj.is_empty() || (ri.iter().zip(rj).all(|(a, b)| a <= b) && ri != rj)
+            });
+            if wins {
+                dominant = Some(same_arity[i].0);
+                break;
+            }
+        }
+        dominant
+            .or_else(|| same_arity.first().map(|x| x.0))
             // 2b. D392: 同元数也凑不上时, 退到「元数窗口接受」的第一枚。默认实参
             // 的位点在这里补 (选不中才是 None = 隐式默认构造)。
             .or_else(|| {

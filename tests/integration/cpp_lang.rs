@@ -12439,3 +12439,35 @@ fn cpp_cc1_adhoc_loc_if() {
     let src = include_str!("../fixtures/cpp/cc1_adhoc_loc_if.cpp");
     cpp_gcc_cross_check("cpp-cc1-adhoc-loc-if", src);
 }
+
+/// 第 18 轮（续 20）: 复合赋值的**成员运算符模板** —— 真源 `gcc/wide-int.h`
+/// 的 `ASSIGNMENT_OPERATOR` 宏（`generic_wide_int::operator|=` 等）与
+/// `c/gimple-parser.cc` 的 `no match for 'operator|='`。
+///
+/// 两条根因各钉一形：① 赋值家族不能改写成自由函数调用（写入语义），sema 的
+/// 类候选表又看不到 `CppDecl::Template` ⇒ 必须先登记 D426 的成员物化需求；
+/// ② 类模板实例的成员运算符模板带 `class: Some(实例名)`，而 `decl_from` 只收
+/// `class: None` ⇒ `{实例}::operator|=` 从未登记。夹具要求产物逐值正确
+/// （注入的特化体真的执行）：两编译器都打印 `82 18`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_wideint_operators() {
+    let src = include_str!("../fixtures/cpp/cc1_wideint_operators.cpp");
+    cpp_gcc_cross_check("cpp-cc1-wideint-operators", src);
+}
+
+/// 第 18 轮（续 20）: wide-int / poly_int 的**转换**族（四根因各钉一形）：
+/// ① `tree.h:6400-6409` 同名重载的返回类型按实参个数唯一确定
+/// （`wide_int wi = wi::to_wide (i);`，c-pretty-print / c-ada-spec / c-typeck）；
+/// ② `wide-int-print.h:34-35` 两枚同元数重载首参形参类型相同 —— 转换构造需求
+/// 不能因为「签名不唯一」被整条掐掉（`print_hex (wi, buf)`）；
+/// ③ `wide-int.h:1395` 目标类同元数构造按 [over.match.best]/2 的逐位等级取支配者
+/// （`extended_tree<128>` vs `<131072>`）；
+/// ④ `poly_int` + `wide_int_ref_storage` 的引用绑定（要物化临时量）。
+/// 两编译器逐值相同：`42 5 2 42 2 5 / 42 5`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_wideint_conv() {
+    let src = include_str!("../fixtures/cpp/cc1_wideint_conv.cpp");
+    cpp_gcc_cross_check("cpp-cc1-wideint-conv", src);
+}

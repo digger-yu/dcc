@@ -1990,3 +1990,51 @@ baseline (1769 passed / 15 failed there, the extra one being the new fixture
 failing as expected). Residual: arrays of class/pointer/nested-array elements,
 the instance-class routability of non-array static members, and `.rodata`
 placement are unchanged.
+
+The wide-int / poly_int conversion cluster is closed for two more TUs. Four
+independent causes sat behind the four first errors. (1) A pair of overloads
+that differ only in arity (`tree_to_wide_ref to_wide (const_tree)` vs `wide_int
+to_wide (const_tree, unsigned)`, `tree.h:6400-6409`) had their return type
+recorded as a single last-declaration-wins value, so a one-argument call was
+treated as same-class copy-initialisation and the target class's converting
+constructor template was never materialised; the native `fn_rets` table now
+stores `(arity, type)` pairs and `infer_call_arg_ty` picks the unique
+arity match (class results only, so nothing downstream of scalar calls
+changes). (2) `request_call_arg_ctor_conversions` gave up whenever a name had
+more than one same-arity overload, so the shared first parameter of
+`print_hex (const wide_int_ref &, char *)` / `(…, FILE *)`
+(`wide-int-print.h:34-35`) never got its conversion request; the "unique
+signature" test is now per parameter position, which is exactly
+[over.match.best]'s guarantee: whichever overload wins, that conversion is
+needed. (3) The constructor arity fallback picked the first injected candidate,
+and because `rank_candidate_params` reports only the worst position, "first
+parameter exact, second `int`→`unsigned`" and "first parameter needs a user
+conversion" both ranked `Inexact`; with several `fixed_wide_int_storage<N>`
+constructor specialisations in the class body the arbitrary winner was
+`generic_wide_int<extended_tree<131072>>`, and lowering then refused the
+reference binding against an `extended_tree<128>` object. The fallback now
+applies [over.match.best]/2 componentwise dominance (never worse in any
+position, better in at least one), keeping the old order when no unique
+dominator exists. (4) Compound assignment operators declared by the
+`ASSIGNMENT_OPERATOR` macro in `wide-int.h:807-825` are member templates; they
+have no sema symbol, and class-template instances carry `class: Some(instance)`
+while `decl_from` only accepts free operators. `a op= b` now registers the D426
+member-materialisation request on demand (with an O(1) `class_op_templates`
+pre-screen) and `register_instance_operator_template` registers exactly the
+requested operator with the clone's `class` cleared; registering every operator
+eagerly turned the registry's fingerprint `retain` into an O(n²) scan
+(gimple-parser went from 793 s to beyond 53 min). Two new cross-checked
+fixtures pin the shapes: `cc1_wideint_conv` prints `42 5 2 42 2 5 / 42 5` on
+both compilers (the baseline rejects it at the converted-reference and at the
+constructor-choice error) and `cc1_wideint_operators` prints `82 18` (the
+baseline reports `no match for 'operator|='`). Per-TU reruns with one binary:
+`c-family/c-ada-spec.cc` rc 0 (211 s) and `c-family/c-pretty-print.cc` rc 0
+(380 s) are now green; `c/c-typeck.cc` rc 1 (863 s) advances to
+`cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument
+(使用点: convert_for_assignment)`, which is outside this cluster; and
+`c/gimple-parser.cc` no longer reports `no match for 'operator|='` but does not
+finish within 5400 s (rc 124, CPU-bound at ~534 MB RSS) - the earlier "793 s
+first error" was an early exit, so the two numbers are not comparable; locating
+that hot spot is the next station. Gates (`LC_ALL=C`): lib 3908 passed / 2
+ignored, integration 1786 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1277`).
