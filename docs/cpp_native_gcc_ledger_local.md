@@ -3685,3 +3685,95 @@ g++ `7` / dcc `88`，修后两侧均 `7`。
 * 成员函数体里对**本类**静态数组成员的**裸名**读取（`v[i]` 而非
   `T<0>::v[i]`）仍报硬错 `field 'v' not in layout of class`（响而非静默），
   属 `static_field_entity_is_routable` 的实例类半边。
+
+### 第 18 轮（续 20）：wide-int/poly_int 的转换与复合赋值算子
+
+**登记的四只 TU 首错**（全部落在 `gcc/wide-int.h` / `poly-int.h` / `tree.h` 的
+模板形状上，`build-dcc-cc1/log/`）：
+
+* `c/c-typeck.cc`：`invalid initialization of reference of type
+  'const __dcc_template_poly_int_n1___dcc_template_generic_wide_int___dcc_template_wide_int_ref_storage_n0_n1 &'
+  from expression of type '…generic_wide_int___dcc_template_wide_int_ref_storage_n0_n0'`；
+* `c/gimple-parser.cc`：`no match for 'operator|=' (operand types are
+  '__dcc_template_generic_wide_int_wide_int_storage' and …)`；
+* `c-family/c-pretty-print.cc`：`conversion from '…generic_wide_int_…_ref_storage_n0_n0'
+  to non-scalar type '…generic_wide_int_wide_int_storage' in initialization`（使用点
+  `pp_c_integer_constant`）；
+* `c-family/c-ada-spec.cc`：同 pretty-print 那一句（`wide_int wi = wi::to_wide (i);`）。
+
+四根因各配一枚最小复现（修前 dcc 拒、g++ 过；修后两侧逐值相同）。
+
+**根因 1：同名重载的返回类型按实参个数唯一确定**（`tree.h:6400-6409` 的
+`tree_to_wide_ref to_wide (const_tree)` / `wide_int to_wide (const_tree, unsigned)`）。
+native 的 `infer_call_arg_ty` 先读 `infer_expr_ty` 的单值返回表（末条声明胜出 ⇒
+`wide_int`），1 元调用于是被判成**同类拷贝初始化**（`why=copy_axis`），目标类的转换
+构造模板从不物化 —— sema 只剩 `conversion from … to non-scalar type …`。修法：
+`RefSink::fn_rets` 改记 `(形参个数, 返回类型)` 对；`infer_call_arg_ty` 在「同名多枚」
+时用实参个数唯一筛一枚（[dcl.fct]/6，不是猜）。只收**类类型**返回：标量/指针若也在
+这里补类型，会把 [temp.deduct] 的实参可行性与构造需求整片下游改成新信息。
+
+**根因 2：多枚同元数重载的调用实参转换需求被整条掐掉**
+（`wide-int-print.h:34-35` 的 `print_hex (const wide_int_ref &, char *)` 与
+`(…, FILE *)`）。`request_call_arg_ctor_conversions` 的「唯一签名」判据只看**整条**
+签名：两枚同元数就 `return`，首参那枚 `wide_int → const wide_int_ref &` 的转换构造
+模板永不物化。修法：判据降到**形参位** —— 该位在所有同元数候选里逐字全等时，那一枚
+转换无论选中哪条重载都要物化（[over.match.best]）；比较按剥引用后的书写形，折开别名
+才相等的两枚走保守面（宁可少问一次，不替没被选中的候选造体）。
+
+**根因 3：目标类的同元数构造按注入序选**
+（`wide-int.h:1395` 的 `fixed_wide_int_storage<N>` 构造模板对每个 `T` 一枚特化）。
+`rank_candidate_params` 只答**全表最差**那一格：`ref r (to_offset_ref (…), 0u)` 里
+`int → unsigned` 是 `Inexact`，于是「首参精确」与「首参要一次用户转换」的两枚同在最差
+档，阶梯全部落空后按「同元数取第一枚」回退 —— 候选顺序由注入序（HashMap 驱动）决定，
+实测选中了 `extended_tree<131072>` 那枚，lower_ir 的引用绑定报
+`reference binding a class … ('…wi_extended_tree_n128') object to …
+('…wi_extended_tree_n131072') …, which is not a base class of it`（该转换在 C++ 里
+**合法但更差**：目标类自己的转换构造能接住）。修法：`resolve_ctor_symbol` 的宽容回退
+改按 [over.match.best]/2 的**逐位等级**取支配者（一位都不差于对手、且至少一位更好），
+无唯一支配者（含并列、变参不可比）时仍按原有顺序退。
+
+**根因 4：复合赋值的成员运算符模板**
+（`wide-int.h:807-825` 的 `ASSIGNMENT_OPERATOR` 宏）。赋值家族被
+`binop_tpl_op_code` 排除在「改写成自由函数调用」之外（写入语义不能换路），而
+`CppDecl::Template` 在 sema 不建符号 ⇒ 类候选表里没有
+`generic_wide_int<…>::operator|=`；同时实例 AST 里该成员带 `class: Some(实例名)`，
+而 `decl_from` 只收 `class: None`（成员运算符不是自由函数）⇒ `{实例}::operator|=`
+从未登记。修法：`a op= b` 在 native 按需登记 D426 的成员物化需求
+（`binop_member_assign_op_demand`；`class_op_templates` 做 O(1) 预筛），实例类的运算符
+模板按需登记（`register_instance_operator_template`；克隆上清空 `class`，宿主由登记键
+给出）。**不** eager 登记：每枚实例都登记会让 `register_with_prefix` 的指纹 `retain`
+把注册表变成 O(n²) 扫描（实测 gimple-parser 从 793 s 涨到 53 min 仍未结束）。
+
+**修法落点**：`src/cpp/native.rs`（`fn_rets` 元数化、`infer_call_arg_ty` 元数筛选、
+调用实参逐位判据、`ensure_ctor_for_init`/`register_ctor_request` 剥引用目标、复合赋值
+成员运算符需求的按需登记、`as_member_fn_shape` 的 `OperatorFn` 臂）、
+`src/cpp/template.rs`（`register_instance_operator_template` + `registered_instance_ops`）、
+`src/cpp/sema.rs`（`resolve_ctor_symbol` 的逐位支配者）。`lower_ir.rs` **未改**。
+
+**四只 TU 逐个复跑**（同一枚 `target/release/dcc`，串行）：
+
+* `c-family/c-ada-spec.cc`：**rc=0**（211 s）——转绿；
+* `c-family/c-pretty-print.cc`：**rc=0**（380 s）——转绿（`pp_c_integer_constant` 的
+  引用绑定与后续 `extended_tree` 引用绑定两道都过）；
+* `c/c-typeck.cc`：rc=1（863 s）→ 下一句独立首错
+  `cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument
+  (使用点: convert_for_assignment)`（与 wide-int 族无关）；
+* `c/gimple-parser.cc`：**rc=124**（5400 s 超时，日志里零 error）——`operator|=`
+  首错已消失，但该 TU 现在要走完整条链，90 分钟仍未出 `.o`；此前「793 s 首错」是
+  早退读数，两者不可比。**性能残留**：需下一站按阶段定位热点（进程 RSS 稳定在
+  ~534 MB、单核 99%，不是内存或死锁，是纯 CPU 长跑）。
+
+**新夹具**（各一枚，`cpp_gcc_cross_check` 双编译器逐值对照）：
+
+* `tests/fixtures/cpp/cc1_wideint_conv.cpp` —— 四根因各钉一形（同名重载返回类型 /
+  两枚同元数重载首参一致 / 目标类同元数构造的逐位支配 / `poly_int` 与
+  `ref_storage` 的引用绑定）；两编译器都打印 `42 5 2 42 2 5 / 42 5`，集成测试
+  `cpp_cc1_wideint_conv`。
+* `tests/fixtures/cpp/cc1_wideint_operators.cpp` —— 类模板与普通类的成员运算符模板
+  （`operator|=` / `operator+=` / `operator-=`，注入的特化体必须真的执行）；两编译器都
+  打印 `82 18`，集成测试 `cpp_cc1_wideint_operators`。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1786 passed**（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1277`）。
+`D549` 的形状件（构造五条阶梯共用筛后表、可行性只问一次）原样通过 —— 新增的逐位
+支配者读的仍是筛后的 `ctors`。

@@ -1688,6 +1688,13 @@ struct TplEnv {
     /// `None` 只许在**判不出唯一答案**时给出: 两枚 cv 版返回类型不同而调用点对象
     /// cv 又不可见时, 猜一边就是静默错类型。
     class_ops: HashMap<String, Vec<ClassOpEntry>>,
+    /// D(wide-int): 类 → 它声明的**成员运算符模板**的编码名 (`oR` / `pL` / …)。
+    ///
+    /// 复合赋值的成员运算符模板 sema 看不见 (`CppDecl::Template` 不建符号), 必须
+    /// 在 native 侧按需物化; 而按需也不是免费的 —— `record_member_demand` 要扫模板
+    /// 注册表。这张表让「这个类根本没有该运算符模板」的绝大多数 `a op= b` 在 O(1)
+    /// 内退出 (口径与 `class_ops` 同源: 都由 [`index_class`] 填)。
+    class_op_templates: HashMap<String, Vec<String>>,
     /// D469: 类名 -> 该类**各枚构造的形参类型表** (一条构造 = 一行, 与
     /// [`TplEnv::fn_params`] 同一口径: 未折别名的源书写形参, 同一实体多条声明去重)。
     ///
@@ -1941,6 +1948,9 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
     let mut mfns = HashMap::new();
     // D295: 本类的成员运算符候选 (见 `TplEnv::class_ops`)。
     let mut ops: Vec<ClassOpEntry> = Vec::new();
+    // D(wide-int): 本类声明的**成员运算符模板**的编码名 (`oR` / `pL` / …)。
+    // 复合赋值的按需登记 (见 `binop_member_assign_op_demand`) 用它做 O(1) 预筛。
+    let mut op_tpls: Vec<String> = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
     // D618: 本类**非模板**成员函数的名字 (关门那一问的真源, 见 `TplEnv::class_plain_mfns`)。
     let mut plain_mfns: HashSet<String> = HashSet::new();
@@ -2065,6 +2075,10 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
                     // D469: 写在类体内的构造函数模板 (`template<typename T> C(const T&)`)
                     // 与类模板自带的那枚一元构造同表登记 —— 需求通道要问的就是这两类形参。
                     CppDecl::Ctor { params, .. } => push_ctor(params, &mut ctors),
+                    // D(wide-int): 成员**运算符模板** —— 复合赋值的按需登记预筛。
+                    CppDecl::OperatorFn { op, .. } => {
+                        op_tpls.push(op.encode_name().to_string())
+                    },
                     _ => {},
                 }
                 // 嵌套类模板: 递归登记内层类自身 (使内层作用域的守卫可命中).
@@ -2181,6 +2195,7 @@ fn index_class(env: &mut TplEnv, c: &crate::cpp::parser::ClassDecl, reg: Option<
     // 是**安全方向**的: 两个同短名类给出不同返回类型时, 查询侧的「全等才取」判据会
     // 直接放弃 (宁可不推), 不会挑一边 = 静默错类型。
     env.class_ops.insert(c.name.clone(), ops);
+    env.class_op_templates.insert(c.name.clone(), op_tpls);
     // D469: 与 `class_member_names` 同一**并集**姿势 (短类名跨作用域共用一键): 覆盖会把
     // 先写那一份的形参表整段擦掉 ⇒ 少问一层 ⇒ 墙以硬拒重现；并集只会**多问**，而多问的
     // 那一步只在「本类构造候选为空」时才发，且发出去的需求仍要 `deduce_for_ctor` 认得
@@ -2412,6 +2427,7 @@ impl TplEnv {
             class_plain_mfns: HashMap::new(),
             class_plain_mfn_params: HashMap::new(),
             class_ops: HashMap::new(),
+            class_op_templates: HashMap::new(),
             class_ctor_params: HashMap::new(),
             class_member_names: HashMap::new(),
             class_bases: HashMap::new(),
@@ -2904,6 +2920,43 @@ fn inject_ctor_into_class(d: &mut CppDecl, class_name: &str, inst: &CppDecl) -> 
 fn as_member_fn_shape(inst: CppDecl, owner: &str) -> Option<CppDecl> {
     match inst {
         CppDecl::MemberFn { .. } => Some(inst),
+        // D(wide-int): 类体内的**运算符模板**实例是 `OperatorFn` 形状 (`member_demands`
+        // 从 D426 同一座候选表代出来)。它与 `MemberFn` 是同一个成员实体, 只是名字
+        // 由 `op` 编码 (`operator` + `identity_suffix`, 与 sema 的 `overload_op_name`
+        // 同一真源)。不转形时 `d426 not-member-shape kind=other` 静默丢掉需求,
+        // `operator|=` 的调用点只剩 `no match for 'operator|='`。
+        CppDecl::OperatorFn {
+            op,
+            params,
+            body,
+            ret,
+            is_static,
+            is_inline,
+            is_virtual,
+            is_const,
+            is_pure_virtual,
+            ..
+        } => Some(CppDecl::MemberFn {
+            class: owner.to_string(),
+            ret,
+            name: format!("operator{}", op.identity_suffix()),
+            params,
+            // `OperatorFn` 不携带默认实参表 (`parse_operator_fn` 的形参表没有那一列)。
+            param_defaults: Vec::new(),
+            body,
+            is_virtual,
+            is_override: false,
+            is_final: false,
+            is_const,
+            // 运算符函数的异常规格 / volatile `this` 不进 AST (与 `MemberFn` 的既有
+            // 缺省位同口径)。
+            is_noexcept: false,
+            is_volatile: false,
+            is_friend: false,
+            is_static,
+            is_inline,
+            is_pure_virtual,
+        }),
         CppDecl::FreeFn {
             ret,
             name,
@@ -3268,7 +3321,7 @@ struct TplResolver<'a> {
     member_aliases: std::rc::Rc<HashMap<String, MangleType>>,
     /// D360: 见 [`RefSink::fn_rets`]。表挂在 resolver 上而不是 sink 上, 因为每个
     /// 队列项都新建一枚 sink, 而「函数声明先于使用点被走过」正是这张表的前提。
-    fn_rets: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<MangleType>>>>,
+    fn_rets: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<(usize, MangleType)>>>>,
     /// D374: 函数模板实例的 C 名 -> 该模板**规范名里的命名空间前缀**
     /// (`wi::lts_p` -> `wi`)。
     ///
@@ -5204,6 +5257,14 @@ impl<'a> TplResolver<'a> {
         args: &[(&CppExpr, Option<MangleType>)],
     ) {
         let dbg = std::env::var("DCC_TPL_DEBUG").is_ok();
+        // [dcl.init.ref]/5: 以另一类型初始化**引用**时, 真正被构造的是被引用类型 ——
+        // `const T &r = u;` 等价于 `const T &r = T (u);`（绑定临时量并延长生命周期）。
+        // 不剥引用层时 `host_class_name` 认不出 `Reference`, 整条需求静默落空
+        // (实测 c-family/c-pretty-print.cc: `const wide_int_ref &x = <wide_int>`
+        //  报 `invalid initialization of reference of type 'const …ref_storage_n0_n1 &'
+        //  from expression of type '…wide_int_storage'`)。
+        let target_peeled = peel_refs(target.clone());
+        let target = &target_peeled;
         let mut arg_tys: Vec<MangleType> = Vec::with_capacity(args.len());
         for (a, known) in args {
             // `D470`: 外层那一问的实参是 `U(a)` 整枚式子，它的类型由 callee 的**类型书写**
@@ -5405,9 +5466,18 @@ impl<'a> TplResolver<'a> {
     /// 一份里，与初始化那一圈同源 (从前这里自己算 host + 直接 `request_ctor_demand`，
     /// 于是同一条判据有两份，而第二份**没有**拷贝轴排除)。
     ///
-    /// 判据取**唯一签名**: 这里的 native 走查没有完整 [over.match] 表, 多枚同元数
+    /// 判据取**逐位唯一**: 这里的 native 走查没有完整 [over.match] 表, 多枚同元数
     /// 重载时替每一枚都造特化会实例化出调用点不会选的体 (那些体可能本身不合法),
-    /// 所以只有这一问有唯一答案才动手; 判不出就原样交回 sema 按既有口径处理。
+    /// 所以只有一条**确定**的需求才动手; 判不出就原样交回 sema 按既有口径处理。
+    ///
+    /// 「确定」的单位是**形参位**而不是整条签名: 同元数的多枚重载只要在某一位上
+    /// 写的是同一个形参类型, 那一枚转换构造就是无论选中哪条重载都得物化的
+    /// ([over.match.best] 选中的那条同样需要它)。整条签名不等就把**所有**位
+    /// 一起放弃会漏掉这一形 —— 实测 `wide-int-print.h` 的
+    /// `print_hex (const wide_int_ref &, char *)` 与 `(…, FILE *)` 两枚同元数
+    /// 重载把 `print_hex (wi, buf)` 的**首参**转换需求整条掐掉, 于是
+    /// `generic_wide_int<wide_int_storage>` → `const wide_int_ref &` 的转换
+    /// 构造模板永不物化 (c-family/c-pretty-print.cc 首错)。
     ///
     /// 实参类型由 [`Self::infer_call_arg_ty`] 定出后再按**当前类链**折成员别名，这一形
     /// 是初始化那一圈没有的 (形参表是函数自己的，不看声明所在类的成员别名)，折完以
@@ -5423,15 +5493,25 @@ impl<'a> TplResolver<'a> {
         let Some(sigs) = self.env.fn_params.get(&name).cloned() else {
             return;
         };
-        let mut matching = sigs.iter().filter(|p| p.len() == args.len());
-        let Some(params) = matching.next().cloned() else {
+        let same_arity: Vec<&Vec<MangleType>> =
+            sigs.iter().filter(|p| p.len() == args.len()).collect();
+        let Some(first) = same_arity.first() else {
             return;
         };
-        if matching.next().is_some() {
-            return;
-        }
         let alias_scope = self.current_class_chain();
-        for (arg, pty) in args.iter().zip(params.iter()) {
+        for (idx, arg) in args.iter().enumerate() {
+            // 该位在**所有**同元数候选里全等才取; 任一枚写得不同就跳过这一位。
+            // 比较按剥引用后的书写形 (未折别名): 折开之后相等而书写不同的两枚
+            // 走保守面, 宁可少问一次也不替没被选中的那枚造体。
+            let pty = &first[idx];
+            let peeled = peel_refs(pty.clone());
+            if same_arity
+                .iter()
+                .skip(1)
+                .any(|p| peel_refs(p[idx].clone()) != peeled)
+            {
+                continue;
+            }
             let Some(aty) = self.infer_call_arg_ty(arg) else {
                 continue;
             };
@@ -6734,6 +6814,36 @@ impl<'a> TplResolver<'a> {
     }
 
     fn infer_call_arg_ty(&self, e: &CppExpr) -> Option<MangleType> {
+        // [dcl.fct]/6: 同名重载的**返回类型**按实参个数唯一确定时, 以声明表
+        // (`fn_rets`, 与 `declare_fn_ret` 同一份) 为准。`infer_expr_ty` 的
+        // `fn_ret` 是「末条声明胜出」的单值表 —— `wi::to_wide` 有 1 元 / 2 元
+        // 两枚, 它记住的是 `wide_int`。先问它会拿到**错误**那枚的返回类型,
+        // 于是 `wide_int wi = wi::to_wide (t);` 被当成同类拷贝初始化
+        // (`why=copy_axis`), 转换构造模板永不物化, sema 只剩
+        // `conversion from '…ref_storage…' to non-scalar type '…wide_int_storage'`。
+        if let CppExpr::Call(f, args) = e {
+            if let CppExpr::Ident(n) | CppExpr::QualifiedAccess(_, n) = &**f {
+                let table = self.fn_rets.borrow();
+                if let Some(v) = table.get(n.as_str()) {
+                    if v.len() > 1 {
+                        let mut same = v.iter().filter(|(a, _)| *a == args.len());
+                        if let (Some((_, t)), None) = (same.next(), same.next()) {
+                            // 只收**类类型**的返回: 这一条的用途是「类 → 类」的初始化 /
+                            // 引用绑定 (转换构造模板要物化)。标量/指针返回若也在这里
+                            // 补类型, 会让 [temp.deduct] 的实参可行性、构造需求等一整片
+                            // 下游拿到新信息, 在 gimple-parser 这种大 TU 上带来数倍的
+                            // 额外实例化 —— 与本站要修的那一族无关, 故不越界。
+                            if matches!(
+                                t,
+                                MangleType::Class(_) | MangleType::Template { .. }
+                            ) {
+                                return Some(t.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(t) = infer_expr_ty(e, &self.env) {
             // D1064: `*p` 是左值, 而 `infer_expr_ty` 只交出所指对象的裸类型。模板实参
             // 推导要靠引用层区分左值/右值(转发引用 `Args&&` 遇左值须推成 `U&`), 否则
@@ -6745,8 +6855,8 @@ impl<'a> TplResolver<'a> {
             }
             return Some(t);
         }
-        let callee = match e {
-            CppExpr::Call(f, _) => &**f,
+        let (callee, argc) = match e {
+            CppExpr::Call(f, args) => (&**f, args.len()),
             _ => return None,
         };
         let name = match callee {
@@ -6757,8 +6867,16 @@ impl<'a> TplResolver<'a> {
             let table = self.fn_rets.borrow();
             match table.get(name) {
                 // 同名多枚不猜 (既有口径)。
-                Some(v) if v.len() == 1 => Some(v[0].clone()),
-                Some(_) => None,
+                Some(v) if v.len() == 1 => Some(v[0].1.clone()),
+                // 见 [`RefSink::declare_fn_ret`]: 实参个数能唯一选中一枚声明时,
+                // 它的返回类型是确定的 ([dcl.fct]/6), 不是猜。
+                Some(v) => {
+                    let mut same = v.iter().filter(|(a, _)| *a == argc);
+                    match (same.next(), same.next()) {
+                        (Some((_, t)), None) => Some(t.clone()),
+                        _ => None,
+                    }
+                },
                 None => self.callee_written_type(callee),
             }
         };
@@ -9032,6 +9150,76 @@ impl<'a> TplResolver<'a> {
         ))
     }
 
+    /// [expr.ass]/3 + [over.match.oper]/3.2: 复合赋值 (`a op= b`) 的**成员运算符模板**。
+    ///
+    /// 赋值家族被 [`Self::binop_tpl_op_code`] 整体排除在「改写成自由函数调用」之外
+    /// (内建赋值语义不能换成一次普通调用), 而 `CppDecl::Template` 在 sema 不建符号
+    /// ⇒ `generic_wide_int<…>::operator|=` 这类成员模板不在
+    /// `try_binary_operator_overload` 的类候选表里, 只剩 D379 那句
+    /// `no match for 'operator|='`。
+    ///
+    /// 这里走 D426 的成员模板同一条落法: 只把**物化需求**记进 `member_demands`,
+    /// 特化随后注入宿主类体, 表达式原样留给 sema 的成员运算符决议 —— 不改写、
+    /// 不另开第二条调用语义。`=` 不在此列: 那一格还有 [over.match.copy] 与
+    /// 隐式拷贝赋值那条轴, 是另一件工作。
+    fn binop_member_assign_op_demand(
+        &mut self,
+        op: crate::cpp::parser::BinOpKind,
+        l: &CppExpr,
+        r: &CppExpr,
+    ) {
+        use crate::cpp::mangle::Operator as O;
+        use crate::cpp::parser::BinOpKind as B;
+        if self.in_template_body {
+            return;
+        }
+        let code = match op {
+            B::AddAssign => O::AddAssign,
+            B::SubAssign => O::SubAssign,
+            B::MulAssign => O::MulAssign,
+            B::DivAssign => O::DivAssign,
+            B::ModAssign => O::ModAssign,
+            B::ShlAssign => O::ShlAssign,
+            B::ShrAssign => O::ShrAssign,
+            B::AndAssign => O::AndAssign,
+            B::OrAssign => O::OrAssign,
+            B::XorAssign => O::XorAssign,
+            _ => return,
+        };
+        let member = format!("operator{}", code.encode_name());
+        let Some(lt) = self.infer_call_arg_ty(l) else {
+            return;
+        };
+        let lt = fold_operand_core(&self.env, &lt);
+        let Some(class_name) = self.object_class_name(&lt) else {
+            return;
+        };
+        // O(1) 预筛: 这个类根本没有该运算符模板时立刻退出 (绝大多数 `a op= b`
+        // 是标量 / 无此模板的类, 不该为它扫模板注册表)。口径与 `class_ops` 同源。
+        if !self
+            .env
+            .class_op_templates
+            .get(&class_name)
+            .is_some_and(|v| v.iter().any(|c| c == code.encode_name()))
+        {
+            return;
+        }
+        // 实例类的成员运算符模板按需登记 (见
+        // [`TemplateRegistry::register_instance_operator_template`]): 每枚实例 eager
+        // 登记全部运算符会让注册表的指纹去重变成 O(n²) 扫描。
+        self.reg
+            .register_instance_operator_template(&class_name, &member);
+        // 宿主类里没有同名成员模板时 `record_member_demand` 自身就答 false,
+        // 这里不需要另写一份「有没有操作符模板」的判据。
+        let alias_scope = self.current_class_chain();
+        self.record_member_demand(
+            &class_name,
+            &member,
+            std::slice::from_ref(r),
+            &alias_scope,
+        );
+    }
+
     /// D376: 实例体里未限定名要用的词法作用域链 (由内向外)。
     ///
     /// 两个来源: 类模板实例的外层命名空间 ([`Self::fn_outer_ns`]) 与登记名/词法
@@ -9163,6 +9351,9 @@ impl<'a> TplResolver<'a> {
             CppExpr::BinOp(op, l, r) => {
                 self.expr(l);
                 self.expr(r);
+                // [expr.ass]/3 + [over.match.oper]/3.2: 复合赋值的**成员运算符模板**
+                // 在 sema 没有符号, 必须先在这里登记物化需求 (见函数注释)。
+                self.binop_member_assign_op_demand(*op, l, r);
                 if let Some(call) = self.binop_tpl_site(*op, l, r) {
                     *e = call;
                 }
@@ -10233,7 +10424,7 @@ struct RefSink {
     /// 与 `ambiguous_globals` 同一条「歧义不许猜」判据。
     /// 表挂在 resolver 上、由所有 sink 共享一份 (`Rc<RefCell<..>>`): 返回类型与使用点
     /// 分属**不同的工作表项** (`usage` 的声明 vs `probe` 的体), 实例成员体还要晚一轮。
-    fn_rets: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<MangleType>>>>,
+    fn_rets: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<(usize, MangleType)>>>>,
     /// D317: 预折趟的函数签名表 (只为 `decltype` / `auto` 的调用类型推断服务)。
     /// 正常收集趟恒为 `None`。
     fn_sigs: Option<HashMap<String, Vec<DecltypeFnSig>>>,
@@ -10405,14 +10596,19 @@ impl RefSink {
     }
 
     /// D360: 登记一枚函数的**返回类型** (收集器走到它的声明时)。预折那一趟不写。
-    fn declare_fn_ret(&mut self, name: &str, ret: &MangleType) {
+    ///
+    /// 返回类型与**形参个数**成对登记: 同名重载 (如 `wi::to_wide (const_tree)` 与
+    /// `wi::to_wide (const_tree, unsigned)`) 在 D360 的「多枚不猜」口径下原本
+    /// 一律答不出; 而调用点的实参个数往往能唯一选中一枚声明 —— 那时返回类型是
+    /// 一条**确定**的事实 ([dcl.fct]/6), 不是猜。
+    fn declare_fn_ret(&mut self, name: &str, arity: usize, ret: &MangleType) {
         if name.is_empty() || self.resolve_decltype_only {
             return;
         }
         let mut table = self.fn_rets.borrow_mut();
         let slot = table.entry(name.to_string()).or_default();
-        if !slot.iter().any(|t| t == ret) {
-            slot.push(ret.clone());
+        if !slot.iter().any(|(a, t)| *a == arity && t == ret) {
+            slot.push((arity, ret.clone()));
         }
     }
 
@@ -10459,7 +10655,7 @@ impl RefSink {
     fn lookup_fn_ret(&self, name: &str) -> Option<MangleType> {
         let table = self.fn_rets.borrow();
         match table.get(name) {
-            Some(v) if v.len() == 1 => Some(v[0].clone()),
+            Some(v) if v.len() == 1 => Some(v[0].1.clone()),
             _ => None,
         }
     }
@@ -11511,7 +11707,7 @@ fn collect_template_refs_from_decl(
             // `answer<1> g() { return answer<1>(); }` 那一墙的根因。
             // D360: 但 `Deferred` 说的是「**声明处**不要求完整」, 不是「永远不要求」——
             // 返回类型先记进表, 使用点 (`f().m`) 才按 Complete 索要它。
-            out.declare_fn_ret(name, ret);
+            out.declare_fn_ret(name, params.len(), ret);
             collect_fn_signature_and_body(ret, params, body, done, out);
         },
         CppDecl::Class(c) => {
@@ -11645,7 +11841,7 @@ fn collect_template_refs_from_decl(
             // (`f().m`, `auto x = f(); x.release()`) 按 Complete 索要。纯虚函数
             // `make_per_format_buffer()` 的 `unique_ptr<diagnostic_per_format_buffer>`
             // 返回类型此前没进表, 调用点的 `.release()` 无从发起完整性请求。
-            out.declare_fn_ret(name, ret);
+            out.declare_fn_ret(name, params.len(), ret);
             collect_fn_signature_and_body(ret, params, body, done, out);
         },
         // D199: 运算符函数此前**没有臂** (落进 `_ => {}`, 连函数体都不收集),
@@ -23910,8 +24106,12 @@ int b () { return (int) sizeof (Sized<3>); }
     }
 
     /// D426 形状件: 「成员模板调用 → 候选推导 → 物化 → 注入宿主类体」只有**一条**落地
-    /// 路径, 两个请求点 (对象表达式 / D107 守卫放行的隐式 `this` 调用) 共用同一座
-    /// `record_member_demand`, 物化与注入各一座。
+    /// 路径, 请求点共用同一座 `record_member_demand`, 物化与注入各一座。
+    ///
+    /// 三个请求点: (a) 对象表达式 `s.f (4)`; (b) D107 守卫放行的隐式 `this` 调用;
+    /// (c) 复合赋值的成员运算符模板 (`a op= b`, 真源 `gcc/wide-int.h` 的
+    /// `generic_wide_int::operator|=`) —— 赋值家族不能改写成自由函数调用 (写入语义),
+    /// 只能登记物化需求 (见 `binop_member_assign_op_demand`).
     #[test]
     fn d426_member_specialization_has_one_landing_path() {
         let code = include_str!("native.rs").split("\n#[cfg(test)]").next().unwrap_or("");
@@ -23923,8 +24123,9 @@ int b () { return (int) sizeof (Sized<3>); }
         );
         assert_eq!(
             count("self.record_member_demand("),
-            2,
-            "D426: 两个请求点各调一次 (arm (d) 的对象表达式 / D107 守卫的隐式 this)"
+            3,
+            "D426: 三个请求点各调一次 (arm (d) 的对象表达式 / D107 守卫的隐式 this / \
+             复合赋值的成员运算符模板)"
         );
         // D1181: 清单条目带两个名字 (短名宿主 + 限定属主), 见 `push_member_demand`。
         assert_eq!(

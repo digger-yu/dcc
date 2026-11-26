@@ -953,6 +953,10 @@ pub struct TemplateRegistry {
     /// 键: (主模板规范名, `key_for(归一化实参表)`, 成员名); 值: 各枚特化的形参类型表。
     pub member_template_expl_specs:
         std::collections::HashMap<(String, String, String), Vec<Vec<MangleType>>>,
+    /// D(wide-int): 已按需登记过的 `(实例类名, 成员运算符码)` 对 —— 见
+    /// [`Self::register_instance_operator_template`]。复合赋值的成员运算符模板只在
+    /// 真正出现 `a op= b` 时登记, 这张表让同一用点在实例体多次走查时不重扫类体。
+    pub registered_instance_ops: std::collections::HashSet<(String, String)>,
 }
 
 /// 取限定名的**末段** (`std::vector` -> `vector`); 无 `::` 时原样返回。
@@ -3422,6 +3426,13 @@ impl TemplateRegistry {
             // 正是被丢掉的第二枚 ⇒ generator 21 枚 TU 同一条首错。
             // 改成按**指纹**问：同一实体的两种书写仍然一次到位（不进那条会 `retain`
             // 的退路），同名不同形的重载则各自登记。
+            // D(wide-int): 实例类的成员**运算符模板**在实例 AST 里带着
+            // `class: Some(实例名)` (`substitute_decl` 的 OperatorFn 臂原样带过宿主),
+            // 而 `decl_from` 只收**非成员**运算符模板 (`class: None`) —— 成员运算符的
+            // 身份是「宿主类里的一个成员」, 不能当自由函数单态化。这里**不**eager 登记:
+            // 每枚实例都登记会让 `register_with_prefix` 的指纹 `retain` 把注册表变成
+            // O(n²) 扫描 (实测 gimple-parser 从 793 s 涨到 53 min 仍未结束)。
+            // 赋值家族按需走 [`Self::register_instance_operator_template`]。
             let full = format!("{class_name}::{short}");
             let dup = self.has_template_fingerprint_of(class_name, params, requires, decl);
             if dup {
@@ -3432,6 +3443,51 @@ impl TemplateRegistry {
             }
             self.register_with_prefix(class_name, params, requires, decl);
         }
+    }
+
+    /// D(wide-int) [temp.inst]/1: 按需把**实例类**的一枚成员运算符模板登记到
+    /// `{实例}::{operator码}` 键下 (典型 `generic_wide_int<…>::operator|=`)。
+    ///
+    /// 与 [`Self::register_instance_member_templates`] 同一口径, 但**只**处理被真正
+    /// 用到的那个运算符: `a op= b` 才要求它的特化, 而每枚实例 eager 登记全部运算符
+    /// 会在大 TU 上触发 O(n²) 的表扫描 (见上面那段注释)。实例 AST 里该成员的
+    /// `class` 是实例名, 登记前清空克隆上的那一格 —— 宿主已经由 `class_name` 给出。
+    /// 登记过的 (实例, 成员) 记在 `registered_instance_ops` 里, 同一用点反复出现时
+    /// 不再重扫。
+    pub fn register_instance_operator_template(&mut self, class_name: &str, member: &str) -> bool {
+        let key = (class_name.to_string(), member.to_string());
+        if self.registered_instance_ops.contains(&key) {
+            return true;
+        }
+        let Some(c) = self.class_decl_named(class_name) else {
+            return false;
+        };
+        for m in &c.members {
+            let CppDecl::Template {
+                params,
+                requires,
+                decl,
+                ..
+            } = m
+            else {
+                continue;
+            };
+            let code = match &**decl {
+                CppDecl::OperatorFn { op, .. } => format!("operator{}", op.identity_suffix()),
+                _ => continue,
+            };
+            if code != member {
+                continue;
+            }
+            let mut d = (**decl).clone();
+            if let CppDecl::OperatorFn { class, .. } = &mut d {
+                *class = None;
+            }
+            self.register_with_prefix(class_name, params, requires, &d);
+            self.registered_instance_ops.insert(key);
+            return true;
+        }
+        false
     }
 
     /// D204 [temp.inst]/1: 调用点走查可能早于基类实例产出 —— 派生实例的成员模板
