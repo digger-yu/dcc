@@ -16544,7 +16544,12 @@ impl<'a> CppParser<'a> {
             // 的界外声明 `Tmpl<N>::member[];`)。在检查终结符前跳过它 —— 否则
             // `tree_code_type_tmpl<N>::tree_code_type[];` 因 `::tree_code_type` 之后
             // 紧跟 `[` 而非 `=`/`,`/`;` 被判否, 整条落进 declaration form 兜底.
-            if matches!(
+            //
+            // D(续 34): 数组后缀可以有**多组** (`char A::names[][11];` 的
+            // `[]` 与 `[11]`)。旧实现只跳一组, 第二组 `[` 落在「终结符」检查上
+            // ⇒ 判否 ⇒ `attribs.cc` 的类外静态数组成员定义整条降级 Opaque。
+            // 循环与「维度个数不设上限」的数组文法一致 ([dcl.array]/1)。
+            while matches!(
                 self.peek_token_at(k),
                 Some(CppTok::C(Tok { kind: TokKind::LBracket, .. }))
             ) {

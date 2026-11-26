@@ -2858,6 +2858,22 @@ impl Sema {
     /// (与使用侧同一个约定); 查不到 / 不是 static / 左边不是类 ⇒ `None`, 原样走既有
     /// 的全局变量命名 (`ns_` 前缀那一路), 不改变任何既有符号名。
     fn static_data_member_def_linkage_name(&self, name: &str) -> Option<String> {
+        let member = name.rsplit_once("::")?.1;
+        let (class, _field) = self.static_data_member_field(name)?;
+        let class_link =
+            crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, class)?;
+        Some(crate::cpp::lower_ir::static_data_member_symbol(
+            &class_link, member,
+        ))
+    }
+
+    /// 名字 `Cls::member` 若是某个类的**静态数据成员**, 交回 `(类符号, 成员符号)`。
+    ///
+    /// [`Self::static_data_member_def_linkage_name`] 与本轮新增的「类外定义补齐
+    /// 类内声明的类型」两处共用的**唯一查找** —— 两条消费点若各写一份
+    /// `lookup_in_class`, 判据迟早漂移 (D362 那句「查得到 ⇒ 同一枚实体」就会在
+    /// 一处成立、另一处不成立)。非静态 / 非 Field / 类不存在一律 `None`。
+    fn static_data_member_field(&self, name: &str) -> Option<(SymbolId, SymbolId)> {
         let (qual, member) = name.rsplit_once("::")?;
         if qual.is_empty() || member.is_empty() {
             return None;
@@ -2871,11 +2887,34 @@ impl Sema {
         if field.kind != CxxSymbolKind::Field || !field.is_static {
             return None;
         }
-        let class_link =
-            crate::cpp::lower_ir::class_symbol_link_name(&self.symbols, class)?;
-        Some(crate::cpp::lower_ir::static_data_member_symbol(
-            &class_link, member,
-        ))
+        Some((class, syms[0]))
+    }
+
+    /// D(续 34) [class.static.data]/2 + [dcl.array]/2: 类外静态数据成员定义
+    /// (`char attr_access::mode_names[][11];`) 的**省略最外层边界**。
+    ///
+    /// 类内声明 `static constexpr char mode_names[4][11]` 才是这个对象的类型真源
+    /// —— 类外定义只补存储与初值, 边界 (与元素类型) 从声明取。旧路把定义的
+    /// `[]` 如实译成「不完整数组」, 于是定义自身带不完整类型:
+    /// `require_complete_type` 硬拒, 或登记一枚边界为 0 的实体 (发射 0 字节)。
+    ///
+    /// 只接管「定义的最外层边界确实省略」这一形; 写出边界的定义保持原判据
+    /// (类型必须一致, 否则是 ill-formed 的冲突声明, 不在本条悄悄抹平)。
+    fn adopt_static_member_decl_ty(&self, name: &str, def_ty: CxxType) -> CxxType {
+        let Some((_class, field)) = self.static_data_member_field(name) else {
+            return def_ty;
+        };
+        let CxxType::Array { len: None, .. } = &def_ty else {
+            return def_ty;
+        };
+        let Some(decl_ty) = self.get_symbol(field).map(|s| s.ty.clone()) else {
+            return def_ty;
+        };
+        // 类内声明必须给出完整边界; 否则两边都不完整, 原样交回 (由完整性检查点名)。
+        if !matches!(decl_ty, CxxType::Array { len: Some(_), .. }) {
+            return def_ty;
+        }
+        decl_ty
     }
 
     /// D356 [namespace.mem.def]/2 + [class.static.data]/3: 限定名形式的变量定义
@@ -3139,26 +3178,28 @@ impl Sema {
 
     /// D369: 「元素为标量的数组」—— 类内 `static constexpr` 成员里唯一**必须**有存储
     /// 的那一族 (标量已在使用点折成字面量)。元素类型集合与 `cpp_static_initializer`
-    /// 的标量臂同一条: 整型/浮点/枚举/宽字符。类、指针与嵌套数组保持旧路。
+    /// 的标量臂同一条: 整型/浮点/枚举/宽字符。元素是类、指针的形态保持旧路。
+    ///
+    /// D(续 34): **嵌套数组** (元素仍是标量数组, 如 `char names[4][11]`) 同样走这条
+    /// 路 —— GCC `gcc/attribs.h:376` 的 `mode_names` 正是这一形, 其初值只能在类内
+    /// 声明上给出, 而类外定义 (`attribs.cc:2620`) 不重复初值。每一层都要求完整
+    /// 边界: 任一层的 `[]` 说明初值还补不齐类型, 不在这一格猜。
     fn static_array_member_needs_storage(ty: &CxxType) -> bool {
-        let CxxType::Array {
-            to,
-            len: Some(_),
-            ..
-        } = ty
-        else {
-            return false;
-        };
-        matches!(
-            **to,
-            CxxType::Bool
+        fn scalar_leaf(ty: &CxxType) -> bool {
+            match ty {
+                CxxType::Array { to, len: Some(_), .. } => scalar_leaf(to),
+                CxxType::Array { .. } => false,
+                CxxType::Bool
                 | CxxType::Integer { .. }
                 | CxxType::Float { .. }
                 | CxxType::Enum(_)
                 | CxxType::Wchar
                 | CxxType::Char16
-                | CxxType::Char32
-        )
+                | CxxType::Char32 => true,
+                _ => false,
+            }
+        }
+        matches!(ty, CxxType::Array { .. }) && scalar_leaf(ty)
     }
 
     /// D363 [dcl.fct.spec]/2: `explicit` 是**函数身份**的一部分，声明与定义必须一致。
@@ -28518,6 +28559,10 @@ impl Sema {
                     },
                     _ => self.convert_type(ty)?,
                 };
+                // D(续 34) [class.static.data]/2: 类外静态数组成员定义省略最外层边界
+                // (`char A::names[][11];`) 时, 类型 (边界与元素类型) 以类内声明为准。
+                // 必须在完整性检查之前完成 —— 不然不完整数组在这一格就硬拒。
+                let var_ty = self.adopt_static_member_decl_ty(name, var_ty);
                 // 省略边界的数组在初始化点补齐 ([dcl.array]/4): 与块作用域
                 // (`LocalVar`) / 静态局部 (`StaticLocal`) 同一份判据。
                 let var_ty =
