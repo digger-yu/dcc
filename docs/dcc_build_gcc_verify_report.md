@@ -2464,3 +2464,48 @@ with the argument) and asserts that both dcc and g++ reject it.
 passed / 2 ignored, integration 1801 passed / 6 ignored / 0 failed, fixtures
 green (`scanned=151`, `fixtures=1292`). The cc1 front end remains at 28 of 35
 green.
+
+Follow-up 5 (2026-11-26): the next `gcc/attribs.cc` error,
+`unsupported type: Auto` with no use site, had been left attributed to the
+range-for desugaring of follow-up 4. It is not. `build_range_for` declares
+`__range` / `__begin` / `__end` as `decltype(auto)`, which the `LocalVar` arm
+deduces immediately, and the `for (auto x : a)` / `for (auto &x : a)` forms
+already compiled before this change. `DCC_SEMA_TRACE=1` names the culprit
+declaration: `FreeFn(__dcc_tplfn_remove_attributes_matching_672_auto)`, i.e.
+native materialized `remove_attributes_matching<auto>` because
+`infer_expr_ty` had no `CppExpr::Lambda` arm, so `auto predicate = [value](…)
+-> bool { … }` (`attribs.cc:1608` and `:1621`) stayed `Auto` and was passed to
+the function template at `:1572`. Renaming the type alone would not work:
+closure classes are synthesized by sema only while lowering the *caller*, and
+function instances are emitted before their callers (dependencies first), so
+the instance body's `predicate (…)` would have no `operator()` to resolve.
+The fix is split on the two sides, with sema still the only place that builds
+a closure class. native's `deduce_local_auto` now deduces a bare `auto`
+initialized by a lambda to `Class(<parser closure name>)` and records that
+lambda's signature (parameter list, trailing return type, `mutable`) in the
+template registry; `ensure_fn_instance` records which closure names actually
+reach a template argument list (`collect_lambda_class_names` walks pointers,
+references, cv, arrays, function types, template arguments and packs), so
+lambdas that never escape are untouched. Before the second pass,
+`Sema::predeclare_escaping_lambda_closures` registers those classes and,
+when a trailing return type is available, their `operator()` declaration —
+declaration only, the same discipline as the D492 instance-member prepass —
+and `build_lambda_closure` reuses that ClassId, scope and symbol
+(`on_existing`) instead of minting a second class; `convert_type` maps the
+parser name to that ClassId directly, since it corresponds to no declaration.
+Names are allocated in sorted order because `HashSet` iteration order varies
+per process. New cross-checked fixture `cc1_lambda_as_tparam.cpp` covers
+by-value, captureless and by-reference captures against both a function
+template and a range-for class range (`21303`, rc 0 on both compilers);
+`cc1_range_for_c_array.cpp` gained the `for (auto x : a)` and
+`for (auto &x : a)` forms with its output unchanged (`6 246 42114 17 56`);
+`cc1_lambda_as_template_argument_gets_closure_type` pins the three positive
+shapes and the honest rejection of a lambda whose return type must be
+deduced (no `operator()` signature can be predeclared). `gcc/attribs.cc`
+was rerun serially: rc 1 after about nine minutes, past the `Auto` error,
+stopping at the next independent error `unsupported opaque declaration:
+char attr_access::mode_names[][11];` (the out-of-class definition of a
+two-dimensional char array). Gates (`LC_ALL=C`): lib 3911 passed / 2
+ignored, integration 1802 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1293`). The cc1 front end remains at 28 of 35
+green.

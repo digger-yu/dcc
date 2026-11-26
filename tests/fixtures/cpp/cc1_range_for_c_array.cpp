@@ -12,8 +12,11 @@
 // 因为对 `T (&)[N]` 做 `+ k` 会按 `sizeof (T[N])` 缩放（引用在 ABI 层是
 // `T (*)[N]`）。现在边界写成 `&__range[0]` / `&__range[N]`, 步长取元素类型。
 //
+// 第 18 轮（续 33）: `for (auto x : a)` / `for (auto &x : a)` 两形 —— 循环变量的
+// 书写类型是 `auto`，元素类型由 `*__begin` 推导（与显式 `int` 同解）。
+//
 // 本夹具同时钉住：
-//   * 一维 `int[3]` 的按值 / 引用两种循环变量；
+//   * 一维 `int[3]` 的按值 / 引用两种循环变量（显式 `int` 与 `auto` 各一形）；
 //   * 二维 `int[2][3]` 的 `auto &row`（元素是 `int[3]`, 按行宽 12 步进）；
 //   * 结构体元素的 C 数组按值 / const 引用迭代；
 //   * 成员数组 `b.v` 与函数局部 `static` 数组；
@@ -59,7 +62,7 @@ static int sum_1d (void)
 {
   int a[3] = { 1, 2, 3 };
   int s = 0;
-  for (int x : a)
+  for (auto x : a) /* for (auto x : a): 循环变量按值拷贝 */
     s += x;
   return s;
 }
@@ -67,7 +70,7 @@ static int sum_1d (void)
 static int double_in_place (void)
 {
   int a[3] = { 1, 2, 3 };
-  for (int &x : a)
+  for (auto &x : a) /* for (auto &x : a): 改写必须落回 a 本体 */
     x *= 2;
   return a[0] * 100 + a[1] * 10 + a[2];
 }

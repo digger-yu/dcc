@@ -957,6 +957,33 @@ pub struct TemplateRegistry {
     /// [`Self::register_instance_operator_template`]。复合赋值的成员运算符模板只在
     /// 真正出现 `a op= b` 时登记, 这张表让同一用点在实例体多次走查时不重扫类体。
     pub registered_instance_ops: std::collections::HashSet<(String, String)>,
+    /// D(cc1-lambda-arg) 第 18 轮（续 33）: `auto x = [..]{…};` 的**闭包签名**,
+    /// 键是 parser 铸的闭包名 (`__lambda_N`)。
+    ///
+    /// 为什么需要跨 native / sema 带这一份: 闭包类**由 sema 在 lowering 调用者的
+    /// 函数体时才合成**, 而 `x` 一旦作为**模板实参**出现 (`f (x)`), native 会在
+    /// 调用者**之前**物化 `f<闭包>` 的实例体 —— 那时 sema 还没有这个类, 实例体里
+    /// `predicate (…)` 的成员查找必然落空。native 在这里记下签名, sema 在第二遍
+    /// 之前据此预登记闭包类与 `operator()` 声明, 实例体与调用者共用同一个 ClassId。
+    pub lambda_closures: std::collections::HashMap<String, LambdaClosureSig>,
+    /// D(cc1-lambda-arg): 真正被 native 当**模板实参类型**用过的闭包名集合
+    /// (见 [`Self::lambda_closures`])。只有这一批需要预登记 —— 其余 lambda 仍走
+    /// 「lowering 时现铸 `__dcc_lambda_N`」的旧路, 模板体内多实例化的 lambda 因此
+    /// 不会互相撞名。
+    pub lambda_escaping: std::collections::HashSet<String>,
+}
+
+/// D(cc1-lambda-arg): 一枚 lambda 的闭包签名 —— 预登记 `operator()` 声明所需的最小
+/// 事实 (形参表 / 尾置返回类型 / `mutable`)。由 native 在推导 `auto x = <lambda>` 时
+/// 抄进 [`TemplateRegistry::lambda_closures`]。
+///
+/// 没有尾置返回类型的 lambda 记 `ret = None`: 返回类型要等 sema 从体里推导,
+/// 预登记时答不出 —— 那类 lambda 作为模板实参仍会**如实拒绝**, 不猜。
+#[derive(Debug, Clone)]
+pub struct LambdaClosureSig {
+    pub params: Vec<MangleType>,
+    pub ret: Option<MangleType>,
+    pub is_mutable: bool,
 }
 
 /// 取限定名的**末段** (`std::vector` -> `vector`); 无 `::` 时原样返回。

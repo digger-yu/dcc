@@ -4829,3 +4829,116 @@ int main () {
 native 因依赖名 / 普通重载更优等守卫跳过时，语义层退回普通查找并如实报错，
 绝不拼一个不存在的实例符号；(d) 实例落位沿用既有锚点 + `point.ns` 链规则，
 本轮不另立一套定序。
+
+### 第 18 轮（续 33）：range-for 脱糖残留的 auto —— 实为 auto 闭包作模板实参
+
+**症状**（`gcc/attribs.cc` 的首错，逐字，触发点约 16:55 复测）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unsupported type: Auto
+```
+
+诊断**不带使用点**：`Sema::convert_type_inner` 的兜底臂
+（`other => Err(format!("unsupported type: {other:?}"))`）是少数不经 `with_site`
+的出口，所以「没有使用点」不是「发生在全局作用域」，而是这条臂本身不点名字。
+
+**定位**：`DCC_SEMA_TRACE=1` 复测整枚 TU（`-fsyntax-only`，约 8 分钟），第二遍
+逐条打印的末行即触发声明，逐字：
+
+```
+[sema-trace] FreeFn(__dcc_tplfn_remove_attributes_matching_672_auto)
+```
+
+实例名末尾的 `_auto` 把答案写死了：`remove_attributes_matching<auto>` —— 实参类型
+是 `auto`，不是闭包类。
+
+**三个候选逐一排除**（都用 g++ 接受的最小复现、同一枚 `target/release/dcc`）：
+
+1. **range-for 脱糖的 `auto &&__range`**（续 31 的假设）：不成立。
+   `build_range_for` 给 `__range`/`__begin`/`__end` 用的是 `DecltypeAuto`（不是
+   `Auto`），走 `CppStmt::LocalVar` 的 `DecltypeAuto` 臂立即推导；`for (auto x : a)`
+   / `for (auto &x : a)` / 类元素 C 数组两层循环 / 指针实参 ADL 四形修前即 rc=0。
+2. **`for (auto x : …)` 的元素类型**：同上，`*__begin` 有类型，推导落地。
+3. **其它 `auto` 用法**：命中。`grep -n auto attribs.cc` 里除 range-for 外还有
+   三处 lambda 初始化（`:254` `auto valid_p = [](…) {…}`、`:1608`/`:1621`
+   `auto predicate = [..](…) -> bool {…}`）与 `:2488` 的 `auto &ref = …`。最小复现：
+
+```cpp
+// g++ rc=0；修前 dcc 逐字报 `unsupported type: Auto`
+template <typename T> int call (T pred) { return pred (1); }
+int main () {
+  auto pred = [](int x) -> int { return x + 1; };   // 闭包类型停在 Auto
+  return call (pred) == 2 ? 0 : 1;
+}
+```
+
+`for (auto x : a)`（t3/t4 式）全部 rc=0，只有「lambda + auto + 函数模板」这一形
+报出与本 TU 完全相同的首错。
+
+**根因**：native 的 `infer_expr_ty` 没有 `CppExpr::Lambda` 臂 ⇒
+`deduce_local_auto` 推不出 ⇒ 局部量类型停在 `Auto`；`pred` 作模板实参时按
+`Auto` 推导成功 ⇒ 物化 `remove_attributes_matching<auto>` ⇒ 实例形参落进 sema 的
+`convert_type_inner` 兜底臂。真源 `attribs.cc:1606-1613`：
+
+```cpp
+auto predicate = [value](const_tree, const attribute_spec *as) -> bool { … };
+return remove_attributes_matching (attrs, predicate);   // 函数模板 (attribs.cc:1572)
+```
+
+闭包类**由 sema 在 lowering 调用者的函数体时才合成**（`build_lambda_closure`），
+而函数实例按「被依赖者先出」（`emit_order` 的后序 DFS）排在调用者**之前** ——
+所以只把类型名换成 `__lambda_N` 不够：实例体里的 `predicate (…)` 那时查不到
+`operator()`。这是本节真正的难点，不是单纯补一条推导。
+
+**修法**（两侧各一半，闭包类本体仍只有 sema 一座真源）：
+
+* `native.rs`：`deduce_local_auto` 只对**裸 `MangleType::Auto` + 初值是 Lambda**
+  这一形推导为 `Class(<parser 闭包名>)`（`parser.rs` 的 `__lambda_N`，每处源码
+  唯一），并把闭包签名（形参表 / 尾置返回类型 / `mutable`）记进注册表
+  `TemplateRegistry::lambda_closures`；`ensure_fn_instance` 把真正落进模板实参表的
+  闭包名记进 `lambda_escaping`（`collect_lambda_class_names` 递归指针/引用/cv/
+  数组/函数/模板实参/包）。不在模板实参位上出现的 lambda **一个都不碰**。
+* `template.rs`：新增 `LambdaClosureSig` + `lambda_closures` / `lambda_escaping`
+  两张表（随 `reg` 搬进 sema，不需要新参数）。
+* `sema.rs`：新增 `predeclare_escaping_lambda_closures`，排在第二遍之前（与 D492
+  的 `predeclare_instance_member_decls` 同一位置、同一姿态：**只登记声明**）——
+  对每枚 `lambda_escaping` 里的名字铸 `__dcc_lambda_N`、登记前向类 + 类作用域，
+  并在尾置返回类型可折时登记 `operator()` 的**声明**（签名与
+  `build_lambda_closure` 第 6 步同一口径）。`build_lambda_closure` 若在
+  `lambda_predecl` 里命中就**复用**同一 ClassId/作用域/`operator()` 符号
+  （体经 `on_existing` 补，与类外成员定义「声明→定义」同形），否则走旧路现铸。
+  `convert_type` 的 `Class` 臂先查 `lambda_predecl`，把 `__lambda_N` 直接换成
+  ClassId（这枚名字不对应任何声明，不能走符号查找）。
+* 发号按闭包名排序（`HashSet` 遍历序每进程不同，否则同一源码会铸出不同的类名）。
+
+**验证**：新夹具 `tests/fixtures/cpp/cc1_lambda_as_tparam.cpp` 覆盖按值 / 无 /
+按引用捕获 × 「直接作函数模板实参」与「经 range-for 类范围间接调用」，两编译器
+逐值相同（`21303`，引用捕获的累加写回调用者对象）。`cc1_range_for_c_array.cpp`
+按本节要求补 `for (auto x : a)` / `for (auto &x : a)` 两形（一维按值、按引用），
+输出形状不变（`6 246 42114 17 56`，g++ 复跑一致）。单测
+`cc1_lambda_as_template_argument_gets_closure_type` 钉正反两面：三形闭包必过；
+**返回类型要推导**的闭包必拒（`no matching function for call to object`）——
+预登记期答不出 `operator()` 签名，宁可如实拒绝也不猜一个 `void` 返回。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：`gcc/attribs.cc` **rc=1**
+（约 545 s），越过了本站的 `unsupported type: Auto`，下一句独立首错逐字：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: unsupported opaque declaration:  char attr_access::mode_names[][11];
+```
+
+即 `attribs.cc` 里 `attr_access::mode_names` 的**类外定义**（二维 char 数组、边界
+在类内声明上）走了 Opaque 降级。留作下一站，未在本轮修。
+
+**门禁**（`LC_ALL=C`）：lib **3911 passed**（2 ignored，0 failed，+1 为新单测）/
+integration **1802 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1293`，+1）。
+
+**残留**：(a) 闭包**直接**作模板实参（`call (0, []{…})`，不落局部量）仍推不出类型
+（`undeclared identifier: call`）—— 本次只接了 `auto x = <lambda>` 这一形，与首错
+同形；(b) 返回类型要推导的闭包作模板实参如实拒绝（见上）；(c) `lambda_escaping`
+以 parser 闭包名为键，模板体内 lambda 的多实例化共享同一个名字 ⇒ 第二枚实例会撞
+`redefinition of 'operatorcl'`（**响亮拒绝**，不是静默错值；这类程序在修前同样
+编不过）；(d) `lambda_predecl` 的 `operator()` 只登记声明，若调用点需要它的
+`const`/引用限定以外的属性（`noexcept` / 尾置属性）仍按 sema 既有口径走 lambda
+合成路径，不受影响。

@@ -4676,6 +4676,12 @@ impl<'a> TplResolver<'a> {
         let name = canon.as_str();
         let folded = self.reg.fold_args(args);
         let args = folded.as_slice();
+        // D(cc1-lambda-arg): 闭包类名一旦作为模板实参落到实例上, sema 就必须在
+        // **第二遍之前**把这个类 (含 `operator()` 声明) 预先登记好 —— 实例落位在
+        // 调用者之前 (被依赖者先出), 那时调用者的体还没 lowering, 闭包类不存在。
+        for a in args {
+            collect_lambda_class_names(a, &mut self.reg.lambda_escaping);
+        }
         let key = TemplateRegistry::fn_inst_key(idx, name, args);
         if std::env::var_os("DCC_TPL_DEBUG").is_some()
             && key.contains("poly_int")
@@ -9156,8 +9162,34 @@ impl<'a> TplResolver<'a> {
     /// `auto sink = factory.make_sink (…)`)。
     ///
     /// 推不出来就**保持 `auto`** —— 诚实的不匹配, 不是猜。
-    fn deduce_local_auto(&self, ty: &MangleType, init: Option<&CppExpr>) -> MangleType {
+    fn deduce_local_auto(&mut self, ty: &MangleType, init: Option<&CppExpr>) -> MangleType {
         match ty {
+            // D(cc1-lambda-arg) 第 18 轮（续 33）: `auto x = [..]{…};` 的类型是
+            // **闭包类** ([expr.prim.lambda]/3), 过去 `infer_expr_ty` 没有 Lambda 臂
+            // ⇒ 停在 `Auto`。x 一旦作模板实参 (`f (x)`), native 就物化
+            // `f<auto>`, 实例形参在 sema 撞 `unsupported type: Auto`
+            // (实测 gcc/attribs.cc:1608 的 `auto predicate = [value](…)->bool{…}` +
+            // `remove_attributes_matching (attrs, predicate)`)。
+            // 这里改用 parser 铸的闭包名: 闭包类本体仍由 sema 合成 (唯一真源),
+            // 本处只借这枚名字让实参推导有类型。签名一并记进注册表, 供 sema 在
+            // 第二遍之前预登记 (见 `TemplateRegistry::lambda_closures`)。
+            MangleType::Auto if matches!(init, Some(CppExpr::Lambda(_))) => {
+                let Some(CppExpr::Lambda(lam)) = init else {
+                    unreachable!()
+                };
+                if lam.closure_name.is_empty() {
+                    return ty.clone();
+                }
+                self.reg.lambda_closures.insert(
+                    lam.closure_name.clone(),
+                    crate::cpp::template::LambdaClosureSig {
+                        params: lam.params.iter().map(|(_, t)| t.clone()).collect(),
+                        ret: lam.ret.clone(),
+                        is_mutable: lam.is_mutable,
+                    },
+                );
+                MangleType::Class(lam.closure_name.clone())
+            },
             MangleType::Auto => match init.and_then(|e| infer_expr_ty(e, &self.env)) {
                 Some(t) => peel_refs_for_fold(t),
                 None => ty.clone(),
@@ -9781,6 +9813,42 @@ fn class_has_member_op(env: &TplEnv, ty: &MangleType, code: &str) -> bool {
         ops.iter()
             .any(|(op, _is_const, arity, _ret)| *op == code && *arity == 1)
     })
+}
+
+/// D(cc1-lambda-arg) 第 18 轮（续 33）: 模板实参类型里出现的 **parser 闭包名**
+/// (`__lambda_N`) 收进 `out`。只按名字记账 —— 闭包类本体由 sema 合成, native 这里
+/// 不建任何实体 (见 [`TemplateRegistry::lambda_escaping`])。
+fn collect_lambda_class_names(ty: &MangleType, out: &mut HashSet<String>) {
+    match ty {
+        MangleType::Class(n) if n.starts_with("__lambda_") => {
+            out.insert(n.clone());
+        },
+        MangleType::Pointer { to, .. }
+        | MangleType::Reference { to, .. }
+        | MangleType::RvalueReference { to, .. }
+        | MangleType::Qualified { to, .. }
+        | MangleType::Complex(to) => collect_lambda_class_names(to, out),
+        MangleType::Array(elem, _) | MangleType::ArrayDyn(elem, _) => {
+            collect_lambda_class_names(elem, out)
+        },
+        MangleType::Function { ret, params } => {
+            collect_lambda_class_names(ret, out);
+            for p in params {
+                collect_lambda_class_names(p, out);
+            }
+        },
+        MangleType::Template { args, .. } => {
+            for a in args {
+                collect_lambda_class_names(a, out);
+            }
+        },
+        MangleType::VariadicPack(ps) => {
+            for p in ps {
+                collect_lambda_class_names(p, out);
+            }
+        },
+        _ => {},
+    }
 }
 
 fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
@@ -26171,6 +26239,55 @@ int use_it(box<int> &b) { bump(b.begin()); return *b.begin(); }
         )
         .expect_err("const 数组元素不得绑到非 const 引用");
         assert!(err.contains("discards qualifiers"), "{err}");
+
+        // 第 18 轮（续 33）: 循环变量写成 `auto` 的按值 / 引用两形 —— 类型由
+        // `*__begin` 推导, 与显式 `int` 同解 (`Auto` 不得漏到 lower_ir)。
+        for src in [
+            "int f () { int a[3] = {1,2,3}; int s = 0; for (auto x : a) s += x; return s; }",
+            "int f () { int a[3] = {1,2,3}; for (auto &x : a) x *= 2; return a[0]; }",
+        ] {
+            native_hir_of_src(src)
+                .unwrap_or_else(|e| panic!("auto 循环变量的数组 range-for 必须降级: {e}\n{src}"));
+        }
+    }
+
+    /// 第 18 轮（续 33）: `auto x = <lambda>` 作函数模板实参 —— 闭包类不再停在 `Auto`。
+    ///
+    /// 修前 `infer_expr_ty` 没有 Lambda 臂 ⇒ 局部量类型停在 `Auto` ⇒ native 物化
+    /// `f<auto>` ⇒ sema 报 `unsupported type: Auto` (实测 `gcc/attribs.cc:1608`
+    /// 的 `auto predicate = [value](…)->bool{…}` + `remove_attributes_matching`)。
+    ///
+    /// 修后 native 用 parser 铸的闭包名推导, sema 在第二遍之前预登记闭包类与
+    /// `operator()` 声明 —— 函数实例排在调用者之前, 实例体里的 `pred (x)` 才解析得到。
+    #[test]
+    fn cc1_lambda_as_template_argument_gets_closure_type() {
+        for src in [
+            // 按值捕获
+            "template <typename T> int call (T pred) { return pred (3); }\n\
+             int f () { int k = 4; auto p = [k](int x) -> int { return x + k; }; return call (p); }",
+            // 无捕获
+            "template <typename T> int call (T pred) { return pred (3); }\n\
+             int f () { auto p = [](int x) -> int { return x * 3; }; return call (p); }",
+            // 按引用捕获 (改写必须落回调用者的 n)
+            "template <typename T> int call (T pred) { return pred (3); }\n\
+             int f () { int n = 0; auto p = [&n](int x) -> int { n += x; return n; };\n\
+             return call (p) * 100 + n; }",
+        ] {
+            native_hir_of_src(src)
+                .unwrap_or_else(|e| panic!("闭包作模板实参必须降级: {e}\n{src}"));
+        }
+
+        // 反面: 返回类型要推导的 lambda 没有可预登记的签名 —— 如实拒绝, 绝不猜
+        // 一个 `void` 返回让调用点的结果静默错值。
+        let err = native_hir_of_src(
+            "template <typename T> int call (T pred) { return pred (3); }\n\
+             int f () { auto p = [](int x) { return x + 1; }; return call (p); }",
+        )
+        .expect_err("推导返回类型的闭包作模板实参必须如实拒绝");
+        assert!(
+            err.contains("no matching function for call to object"),
+            "推导返回类型的闭包必须落在明确的拒绝上: {err}"
+        );
     }
 
 }
