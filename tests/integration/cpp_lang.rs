@@ -12471,3 +12471,17 @@ fn cpp_cc1_wideint_conv() {
     let src = include_str!("../fixtures/cpp/cc1_wideint_conv.cpp");
     cpp_gcc_cross_check("cpp-cc1-wideint-conv", src);
 }
+
+/// 第 18 轮（续 21）: 与空指针常量比较时的类操作数真值转换。
+/// 真源 `gcc/c-family/name-hint.h:96`（`m_deferred != NULL`，`m_deferred` 是
+/// `std::unique_ptr<deferred_diagnostic>`，外层就是 dcc 报的 `operatorcvb` 使用点）：
+/// 修前把类操作数硬往另一侧的 `int` 转 ⇒ `cannot convert '…unique_ptr…' to 'int'
+/// in built-in operator operand`。夹具同时钉语境布尔（只有 `explicit operator bool`
+/// 的 `P`：`!p` / 三元可用）与空指针比较（类侧隐式 `operator T*()`）。
+/// 两编译器逐值相同：`1 0 1 0 1 0`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_contextual_bool() {
+    let src = include_str!("../fixtures/cpp/cc1_contextual_bool.cpp");
+    cpp_gcc_cross_check("cpp-cc1-contextual-bool", src);
+}

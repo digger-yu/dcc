@@ -15539,11 +15539,33 @@ impl Sema {
                         ));
                     }
                 } else if lhs_is_obj != rhs_is_obj {
-                    let (obj_id, obj_ty, tgt) = if lhs_is_obj {
+                    let (obj_id, obj_ty, mut tgt) = if lhs_is_obj {
                         (lhs_id, lhs_ty.clone(), rhs_ty.clone())
                     } else {
                         (rhs_id, rhs_ty.clone(), lhs_ty.clone())
                     };
+                    // D(cc1-name-hint) [expr.eq]/1 + [over.built]: 相等比较的另一侧是
+                    // **空指针常量**（C++ 下 `NULL` 就是 `0`）时，类操作数参与的是
+                    // 「与空指针比较」那一族内建候选，而非「转成另一侧的整型」。
+                    // gcc/c-family/name-hint.h 的 `name_hint::operator bool` 体里
+                    // `m_deferred != NULL` 由此报 `cannot convert
+                    // '…unique_ptr_deferred_diagnostic' to 'int' in built-in operator
+                    // operand`（g++ 走 libstdc++ 的 `operator!=(const unique_ptr&,
+                    // nullptr_t)`，其体正是 `!__x` 的语境真值）。
+                    //
+                    // 目标改记 `bool`：类侧只要有一枚**隐式**转型函数（替身头里
+                    // `operator T*()`，再叠指针→bool 的标准转换）即可用；只有
+                    // `explicit operator bool` 的类仍与 g++ 同侧拒 —— 相等比较不是
+                    // [expr.context] 的语境转换，显式转型函数在这里同样不进候选。
+                    // `nullptr` 那一侧不动（`udc_target_shape_ok` 本就不收它，内建
+                    // 空指针比较已有独立通路）。
+                    let scalar_id = if lhs_is_obj { rhs_id } else { lhs_id };
+                    if matches!(op, EqEq | Ne)
+                        && !matches!(tgt.remove_reference(), CxxType::NullPtr)
+                        && self.is_null_pointer_const(scalar_id)
+                    {
+                        tgt = CxxType::Bool;
+                    }
                     // D(GCC wide-int): `generic_wide_int<…>` 实例类的二元/移位运算在
                     // GCC 侧是**自由函数模板** (`wide-int.h:3860` 的
                     // `SHIFT_OPERATOR (operator <<, lshift)` 等), 而函数模板在 dcc 里

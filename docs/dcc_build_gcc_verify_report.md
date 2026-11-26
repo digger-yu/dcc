@@ -2038,3 +2038,41 @@ first error" was an early exit, so the two numbers are not comparable; locating
 that hot spot is the next station. Gates (`LC_ALL=C`): lib 3908 passed / 2
 ignored, integration 1786 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1277`).
+
+Follow-up 20 (2026-11-26): `c/c-decl.cc` and `c/c-parser.cc` both stopped at
+`cannot convert '__dcc_template_std_unique_ptr_deferred_diagnostic' to 'int'
+in built-in operator operand (使用点: operatorcvb)`. The use site is not
+`unique_ptr`'s own `operator bool` but `name_hint::operator bool`
+(`gcc/c-family/name-hint.h:96`), whose body compares the
+`std::unique_ptr<deferred_diagnostic>` member against `NULL`. In C++ `NULL`
+is the null pointer constant `0` (type `int` here), and sema's "exactly one
+operand is a class" arm converted the class operand to *the other operand's
+type* unconditionally, so it looked for `unique_ptr → int`. The shim only
+offers `explicit operator bool` (not a candidate in a non-contextual implicit
+conversion such as `!=`) and an implicit `operator T*()` (not `int`), hence
+the rejection; g++ resolves the same expression through libstdc++'s
+`operator!= (const unique_ptr&, nullptr_t)`, whose body is the contextual
+`!__x`. The contextual-bool paths themselves (`if (p)`, `!p`, `p ? a : b`)
+already accepted `explicit operator bool`, `p == nullptr` already worked, and
+g++ likewise rejects `p == 0` for a class whose only conversion is explicit
+`operator bool`. The fix is confined to `src/cpp/sema.rs`: for `==` / `!=`
+where the other operand is a null pointer constant (`is_null_pointer_const`,
+the single source for [conv.ptr]/1) and the target is not `CxxType::NullPtr`,
+the conversion target becomes `bool`. Any implicit conversion function of the
+class then feeds it through the second stage of [conv.user]/1 (the shim's
+`operator T*()` followed by pointer→bool); explicit-only classes stay
+rejected exactly as g++ does, and the truth value is unchanged for integer,
+floating, pointer and member-pointer conversions, so no other class's
+existing behaviour moves. No `unique_ptr` special case was added. Minimal
+probe `struct U { void *p; explicit operator bool () const; operator void *()
+const; }; u != 0;` now compiles (rc 0, g++ rc 0) while the explicit-only
+`P p; p != 0;` still fails on both compilers. Per-TU reruns: `c/c-decl.cc`
+rc 1 advances to `cannot convert 'gcc_rich_location *' to 'unsigned long' in
+call argument (使用点: implicit_decl_permerror)` and `c/c-parser.cc` rc 1
+advances to the same family at `(使用点: c_parser_struct_or_union_specifier)`.
+New cross-checked fixture `cc1_contextual_bool` (custom explicit-bool `P` plus
+the `<memory>` shim, including a `name_hint`-shaped member) prints
+`1 0 1 0 1 0` on both compilers. Gates (`LC_ALL=C`): lib 3908 passed / 2
+ignored, integration 1787 passed / 6 ignored / 0 failed, fixtures green
+(`scanned=151`, `fixtures=1278`).
+

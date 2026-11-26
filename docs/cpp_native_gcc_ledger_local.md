@@ -3777,3 +3777,71 @@ native 的 `infer_call_arg_ty` 先读 `infer_expr_ty` 的单值返回表（末�
 **1786 passed**（6 ignored，0 failed）/ fixtures 全绿（`scanned=151`、`fixtures=1277`）。
 `D549` 的形状件（构造五条阶梯共用筛后表、可行性只问一次）原样通过 —— 新增的逐位
 支配者读的仍是筛后的 `ctors`。
+
+### 第 18 轮（续 21）：上下文布尔转换
+
+**症状**：`c/c-decl.cc` 与 `c/c-parser.cc` 的首错同为
+`cannot convert '__dcc_template_std_unique_ptr_deferred_diagnostic' to 'int'
+in built-in operator operand (使用点: operatorcvb)`。使用点 `operatorcvb` 不是
+`unique_ptr` 自己的 `operator bool`，而是 `gcc/c-family/name-hint.h:96` 的
+`name_hint::operator bool` —— 它的体是
+`return (m_suggestion != NULL || m_deferred != NULL);`，`m_deferred` 是
+`std::unique_ptr<deferred_diagnostic>`。
+
+**根因**：`m_deferred != NULL` 的另一侧是**空指针常量**（C++ 下 `NULL` 展开成
+`0`，dcc 记为 `int`）。sema 的 `CppExpr::BinOp` 在「恰好一侧是类、另一侧是标量」
+时把类操作数一律往**另一侧的类型**转换（`src/cpp/sema.rs` 的
+`lhs_is_obj != rhs_is_obj` 臂，`udc_convert (obj, &tgt=int, …)`），于是试图找
+`unique_ptr → int` 的转换函数。`unique_ptr` 只有 `explicit operator bool`
+（替身头 `stdlib/headers/memory:111`）与**隐式** `operator T*()`（同文件
+`:102`，D1110）—— 前者在相等比较这种**非语境**位置不进隐式转换候选，后者
+不是 `int`，于是硬拒。g++ 相对这一形走的是 libstdc++ 的
+`operator!= (const unique_ptr&, nullptr_t)`（[unique.ptr.special]，体即 `!__x`
+的语境真值），所以两侧都能编过。
+
+注意三处**已经正确**的旁证：`if (m_deferred)` / `!p` / `p ? a : b` 的语境布尔
+转换（`coerce_condition_operand`）本就把 `explicit operator bool` 放行；`p == 0`
+配「只有 `explicit operator bool`」的类 g++ 同样拒（相等比较不是 [expr.context]）；
+`m_deferred != nullptr` 也一直能过（`NullPtr` 目标不触发 UDC）。缺的只是
+**空指针常量这一格**。
+
+**修法**：上面那条分支里，当 `op` 是 `==` / `!=`、另一侧是
+`is_null_pointer_const`（[conv.ptr]/1 的唯一真源）、且目标不是
+`CxxType::NullPtr` 时，把目标改记为 `bool`。类侧只要有一枚**隐式**转型函数
+就能经 [conv.user]/1 的后半段叠指针→bool（替身头的 `operator T*()` 正走这一
+路）；只有 `explicit operator bool` 的类仍与 g++ 同侧拒。语义上 `c op 0`
+的真值与「隐式转换后的值是否为零」逐值相同（整型 / 浮点 / 指针 / 成员指针
+一并成立），所以不改变其它类的既有读数。不特判 `unique_ptr`，也不新造
+「相等比较是语境转换」的规则。改动只在 `src/cpp/sema.rs`。
+
+**验证**：最小形
+`struct U { void *p; explicit operator bool () const; operator void *() const; };
+U u; u != 0;` 修前 dcc 报 `cannot convert 'U' to 'int' …`（g++ rc 0），修后
+rc 0；只有 `explicit operator bool` 的 `struct P; P p; p != 0;` 修后仍 rc 1
+（g++ 亦 rc 1，[over.built] 无可行候选）。name-hint 的成员形
+（`m_suggestion != NULL || m_deferred != NULL`）修后 rc 0，运行期与 g++ 逐值
+相同。
+
+**两只 TU**（串行，同一枚 `target/release/dcc`）：
+
+* `c/c-decl.cc`：rc=1，越过本错后下一句独立首错
+  `cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument
+  (使用点: implicit_decl_permerror)`（与 wide-int 族无关；`c/c-typeck.cc` 在
+  续 20 停在同族的另一使用点）。
+* `c/c-parser.cc`：rc=1，下一句独立首错
+  `cannot convert 'gcc_rich_location *' to 'unsigned long' in call argument
+  (使用点: c_parser_struct_or_union_specifier)`。
+
+两处都从「unique_ptr 布尔转换」推进到同一个独立族（`gcc_rich_location *` →
+`unsigned long` 的实参转换），本轮的 `operatorcvb` 首错消失。
+
+**新夹具**：`tests/fixtures/cpp/cc1_contextual_bool.cpp` —— 两半同钉：
+（1）只有 `explicit operator bool` 的 `P` 走 `!p` / 三元（语境转换）；
+（2）`std::unique_ptr<D>` 替身的 `g != NULL` / `g == NULL` / 成员形
+`holder::has() { return m != NULL; }`（隐式 `operator T*()` → 空指针比较）。
+两编译器都打印 `1 0 1 0 1 0`，集成测试 `cpp_cc1_contextual_bool`。
+
+**门禁**（`LC_ALL=C`）：lib **3908 passed**（2 ignored，0 failed）/ integration
+**1787 passed**（6 ignored，0 failed，较上轮 +1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1278`）。
+
