@@ -12829,3 +12829,22 @@ fn cpp_cc1_lambda_return_deduce() {
     let src = include_str!("../fixtures/cpp/cc1_lambda_return_deduce.cpp");
     cpp_gcc_cross_check("cpp-cc1-lambda-return-deduce", src);
 }
+
+/// 第 18 轮（续 37）: 成员函数体里的非限定成员函数调用被当成类型构造。
+///
+/// 首错来自 `gcc/vec-perm-indices.h:122`（GCC 15.3.0）的
+/// `element_type limit = input_nelts (), elem_within_input;` ——
+/// `input_nelts` 是本类的成员函数，[basic.lookup.unqual]/7-8 要求非限定查找先命中
+/// 本类成员；dcc 的 native 走查只查全局函数表，于是按 [expr.type.conv]/1 把
+/// `input_nelts ()` 读成类型构造，向 `element_type`（= `poly_int<1,long>`）发一条
+/// `Class("input_nelts")` 的构造需求，catch-all 构造模板被代出
+/// `const input_nelts&` 形参注入实例类体，报
+/// `unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)`。
+/// 夹具按真源摆出同名同形的类（`poly_int` + 成员别名 + 类外成员定义 +
+/// `return clamp (…);`），两编译器都打印 `5`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_member_call_in_tpl_body() {
+    let src = include_str!("../fixtures/cpp/cc1_member_call_in_tpl_body.cpp");
+    cpp_gcc_cross_check("cpp-cc1-member-call-in-tpl-body", src);
+}

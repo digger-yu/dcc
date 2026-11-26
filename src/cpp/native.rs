@@ -5537,7 +5537,29 @@ impl<'a> TplResolver<'a> {
                 to_cv: *to_cv,
                 to: Box::new(self.fold_class_alias(to)),
             },
-            other => self.env.fold_typedef(other),
+            other => {
+                let folded = self.env.fold_typedef(other);
+                // 第 18 轮（续 37）[dcl.typedef]/1 + [basic.lookup.unqual]/7-8:
+                // 需求表里存的必须是**同义词折开之后**的类型。`fold_typedef` 只认 TU 级
+                // 与**限定**成员别名，**裸成员别名**（当前类作用域链上那一档，如
+                // `vec_perm_indices` 体内的 `element_type`）此前原样留着 —— 于是同一枚
+                // 类有了「别名拼写」与「折开拼写」两个身份，catch-all 构造被按别名拼写
+                // 代出 `const element_type&` 形参，注入实例类体后在那枚实例的作用域里
+                // 解析该名字 ⇒ `unknown class type: element_type`（与
+                // `input_nelts` 同一行真源 `gcc/vec-perm-indices.h:122`）。
+                // 折叠口径复用成员别名的唯一真源 [`Self::member_alias_status`] +
+                // [`Self::resolve_member_aliases`]（D1102/D444），不另建第二张表；
+                // 折不动时原样交回，行为与修前逐字一致。
+                if let MangleType::Class(n) = &folded {
+                    let bare = crate::cpp::sema::elaborated_tag_name(n).unwrap_or(n);
+                    let chain = self.current_class_chain();
+                    if let AliasStatus::Resolved(target) = self.member_alias_status(bare, &chain)
+                    {
+                        return self.resolve_member_aliases(&target, &chain, 6);
+                    }
+                }
+                folded
+            },
         }
     }
 
@@ -5775,17 +5797,52 @@ impl<'a> TplResolver<'a> {
         )
     }
 
-    /// D466: 「这个名字在调用位是不是函数」—— 只汇总既有的三处真源，不另建第四张表：
+    /// D466: 「这个名字在调用位是不是函数」—— 只汇总既有的真源，不另建新表：
     /// 单态化产出的实例符号名（`__dcc_tplfn_…`，由构造就是函数）、种子表里的非模板函数名
     /// ([`TplEnv::plain_fns`]，D374)、注册表里「只由函数模板承载」的那个名字
-    /// ([`TemplateRegistry::only_fn_templates_named`]，M51 —— 它同时否掉了同名的类模板)。
+    /// ([`TemplateRegistry::only_fn_templates_named`]，M51 —— 它同时否掉了同名的类模板)，
+    /// 以及**当前类作用域链的成员名**（D(本轮续 37)：非限定查找在成员函数体里先命中
+    /// 本类/基类的成员，见下面那一圈的注释）。
     ///
     /// 为什么**否定面**够用而不必再正面证明「它是类型」：同一声明域里类名与函数名不可能
-    /// 同名（重新定义），所以「已知函数」足以否定 [expr.type.conv]/1 的那个位置。反过来，
-    /// 三张表都没登记的名字仍按原口径交回类型那一支 —— 查空由 `apply_ctor_demands` 那句
-    /// `ctorskip` 负责，不在这里新增一条会静默少发需求的判据。
+    /// 同名（重新定义），所以「已知函数 / 已知成员」足以否定 [expr.type.conv]/1 的那个位置。
+    /// 反过来，各张表都没登记的名字仍按原口径交回类型那一支 —— 查空由
+    /// `apply_ctor_demands` 那句 `ctorskip` 负责，不在这里新增一条会静默少发需求的判据。
     fn callee_names_a_fn(&self, name: &str) -> bool {
         if name.starts_with("__dcc_tplfn_") {
+            return true;
+        }
+        // 第 18 轮（续 37）[basic.lookup.unqual]/7-8 + [expr.type.conv]/1:
+        // **成员函数体里的非限定 `f (…)` 先查本类作用域**（本类 + 基类链，
+        // [`class_scope_chain`] 是这条查找的既有真源）。函数式记法的 callee 必须是
+        // 一枚**类型名**；可这个名字若是本类的成员，非限定查找在类作用域就命中了，
+        // 它是一次**成员调用**而不是构造。
+        //
+        // 修前这里只查三张**全局**表，成员名一律落到「是类型」那一支，于是
+        // `gcc/vec-perm-indices.h:122` 的本地声明
+        // `element_type limit = input_nelts (), elem_within_input;` 把 `input_nelts ()`
+        // 读成 `input_nelts` 的临时量构造：`ctor_request_of` 据此发一条
+        // `Class("input_nelts")` 的构造需求，`element_type` = `poly_int<1,long>` 的
+        // 构造模板（catch-all）被代出 `const input_nelts&` 形参并注入实例类体；
+        // sema 在那一枚实例类作用域里解析该形参类型名时硬错
+        // `unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)`
+        // （同一族还有 `:145` `operator[]` 的 `return clamp (…);`）。
+        //
+        // 成员**数据**同样算：类作用域先于外层同名类型被找到，`x (…)` 只能是调用。
+        // 类里声明的嵌套**类名**不在 `class_fields` 里，仍按类型那一支放行。
+        // 限定书写（`A::f`）不属于非限定查找，交给已有那几张表判。
+        if !name.contains("::")
+            && class_scope_chain(&self.env, Some(self.reg)).iter().any(|c| {
+                self.env
+                    .class_mfns
+                    .get(c)
+                    .is_some_and(|m| m.contains_key(name))
+                    || self.env
+                        .class_fields
+                        .get(c)
+                        .is_some_and(|f| f.contains_key(name))
+            })
+        {
             return true;
         }
         // 限定书写的末段才是声明名 (`ns::make` 的种子键是 `make`，`ns::make` 也另存一份)；
@@ -25693,7 +25750,7 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
     }
 
     /// D466 形状件：「callee 到底是不是类型名」这一问只许有一处判据，且它只**汇总**
-    /// 既有的三张表，不建第四张。
+    /// 既有的表，不建新表。
     ///
     /// 这条问句此前散在 `ctor_request_of` 里（谁调用构造请求判据谁就自己猜一次类型），
     /// 而函数名/类名在同一个声明域里不可能同名（重新定义），所以「已知函数」这一条否定
@@ -25731,6 +25788,8 @@ int drive(poly<2, cell> &p) { p.set(0, 1); p.set(1, 2); return p.scaled(); }
         for (what, needle) in [
             ("非模板函数名那张表", "plain_fns.contains("),
             ("函数模板那张表", "only_fn_templates_named("),
+            // 第 18 轮（续 37）: 非限定成员调用在类作用域先命中 (本类 + 基类链)。
+            ("类作用域成员链", "class_scope_chain("),
         ] {
             let got = judge.matches(needle).count();
             assert!(got >= 1, "D466: {what} 必须被这条判据读到, 实得 {got}");

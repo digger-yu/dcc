@@ -2601,3 +2601,47 @@ both rejections. `c-family/c-opts.cc` is now green: rc 0 in 734 s, a
 (`LC_ALL=C`): lib 3912 passed / 2 ignored / 0 failed, integration 1805 passed
 / 6 ignored / 0 failed, fixtures green (`scanned=151`, `fixtures=1296`).
 The cc1 front end is now at 31 of 35 green.
+
+Follow-up 8 (2026-11-26): `gcc/c-family/c-common.cc` used to stop at
+`unknown class type: input_nelts (使用点: __dcc_template_poly_int_n1_long)`.
+The name is a member function of `vec_perm_indices`
+(`gcc/vec-perm-indices.h:77`), used unqualified in the out-of-class body at
+`vec-perm-indices.h:122` (`element_type limit = input_nelts (),
+elem_within_input;`) and, in the same file, at `:145` (`return clamp (…)`).
+Native's "is the callee a type" question (`callee_written_type` →
+`callee_names_a_fn`, D466) only read the three global tables (instance symbol
+prefix, `plain_fns`, `only_fn_templates_named`); it never consulted the
+enclosing class scope, which [basic.lookup.unqual]/7-8 requires before any
+outer scope, so `input_nelts ()` was taken as an [expr.type.conv]/1
+construction of a class named `input_nelts`. That produced a constructor demand
+for `element_type` (= `poly_int<1,long>`) with `Class("input_nelts")` as the
+argument; the catch-all constructor template `poly_int (const Cs &...)`
+(`gcc/poly-int.h:386`) was materialized with `Cs = {input_nelts}` and injected
+into the instance body, and sema then failed to resolve that parameter type in
+the instance's scope. `callee_names_a_fn` now also walks the current class
+scope chain (`class_scope_chain`, the single source for member lookup) and
+reports a hit for member functions, member function templates and data members,
+so unqualified calls in member bodies are no longer mistaken for type names;
+nested class names stay on the type branch. The next error in the same
+statement family was `unknown class type: element_type`: the demand table's one
+canonicalization entry (`fold_class_alias`) folded TU-level and qualified member
+typedefs but not *bare* member typedefs of the current class chain, leaving the
+same class with two identities (the alias spelling and `poly_int<1,long>`), so
+the copy axis missed and a second specialization with a `const element_type&`
+parameter was injected. `fold_class_alias` now asks the existing member-alias
+source (`member_alias_status` + `resolve_member_aliases`) for bare names too,
+folding only what resolves and leaving everything else byte-identical. New
+cross-checked fixture `cc1_member_call_in_tpl_body.cpp` reproduces the GCC shape
+(`poly_int` template plus catch-all constructor template, private member alias,
+out-of-class `clamp` / `nth` bodies) and prints `5` on both compilers; with
+only `native.rs` reverted it stops on the exact `input_nelts` error. A header
+probe (`config.h`, `system.h`, `coretypes.h`, `vec-perm-indices.h`, no use site)
+advanced from `input_nelts` to `base class 'parent' not found for using
+declaration` (`gcc/int-vector-builder.h:39`). `c-family/c-common.cc` was rerun
+serially with the same binary: rc 1 after about 29 minutes, past the whole
+family, stopping at the next independent error `unknown class type: nelts_of
+(使用点: __dcc_template_poly_int_n1_ulong)` (the dependent qualified call
+`Derived::nelts_of (vec)` at `gcc/vector-builder.h:271`). Gates (`LC_ALL=C`):
+lib 3912 passed / 2 ignored / 0 failed, integration 1806 passed / 6 ignored /
+0 failed, fixtures green (`scanned=151`, `fixtures=1297`). The cc1 front end
+remains at 31 of 35 green.
