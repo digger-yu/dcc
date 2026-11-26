@@ -2379,3 +2379,41 @@ serially: both **rc 0** (576 s and 347 s, zero `^error` lines), so the cc1
 front end is now **28 of 35** green. Gates (`LC_ALL=C`): lib 3909 passed /
 2 ignored, integration 1799 passed / 6 ignored / 0 failed, fixtures green
 (`scanned=151`, `fixtures=1290`).
+
+Follow-up 30 (2026-11-26): `gcc/attribs.cc` stopped at
+`range-based for over a C array: begin/end lowering not implemented (task #24)`
+(first hit `attribs.cc:186`, `for (auto scoped_array : attribute_tables)`, where
+`attribute_tables` is `static array_slice<const scoped_attribute_specs *const>[2]`).
+`build_range_for` implemented only the braced-init-list half of [stmt.for]/1.2
+(a hidden `const T[N]`) and rejected every real array outright, correctly: an
+`auto &&__range = a` reference lowers to `T (*)[N]`, so `__range + k` scales by
+`sizeof (T[N])` (`int a[3]; auto &&r = a; int *t = r + 1;` yielded `a + 12`
+instead of `a + 4`), and such a loop never terminates. The array arm now emits
+`&__range[0]` / `&__range[N]` as `AddrOf(Index)`, whose step comes from the
+element type through the existing subscript lowering (the same truth source as
+`lower_index`), so 1-D and 2-D (`auto &row`, 12-byte rows) share one path; the
+braced-list arm and class ranges (`begin()`/`end()` members, then free
+functions) are untouched. `build_addr_of_inner` no longer folds `&a[i]` into
+`a + i` when the base is a *reference* to an array (that fold kept the
+`LValueRef(Array)` type, hence the `sizeof (T[N])` scaling); plain array objects
+keep folding, so the D538 use-point counts are unchanged. `own_denoted_cv` now
+reads `Array.cv` for reference-to-array types: `auto &&` deduction records the
+element cv there (D535) while an explicit `const int (&)[N]` records it in
+`to_cv`, and reading only the latter let `for (int &x : ca)` silently bind a
+non-const reference to a const array — it now fails with the same
+`discards qualifiers` diagnostic as g++. New cross-checked fixture
+`cc1_range_for_c_array.cpp` mirrors the attribs.cc two-level “C array of class
+objects, then a class range” loop and covers by-value/by-reference element
+declarations, 2-D rows with in-place writes, struct arrays, member arrays, a
+function-local `static` array and a const array (`6 246 42114 17 56`, rc 0 on
+both compilers); a `native_hir_of_src` unit test pins five accepted shapes and
+two rejections (pointer range-for, const array bound to `int &`).
+`gcc/attribs.cc` was rerun serially: rc 1 after 505 s, past task #24, stopping
+at the next independent error `undeclared identifier: begin (使用点:
+handle_ignored_attributes_option)` — `attribs.cc:237` iterates `vec<char *> *`,
+and `gcc/vec.h:455` provides `template<...> T* begin (vec<T,A,L> *v)`, reachable
+only through argument-dependent lookup with a pointer argument
+([basic.lookup.argdep]/2 lists the pointed-to class). Left unfixed and reported
+verbatim. Gates (`LC_ALL=C`): lib 3910 passed / 2 ignored, integration 1800
+passed / 6 ignored / 0 failed, fixtures green (`scanned=151`,
+`fixtures=1291`). The cc1 front end remains at 28 of 35 green.

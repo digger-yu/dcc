@@ -4626,3 +4626,94 @@ integration **1799 passed**（6 ignored，0 failed，+1 为新夹具）/ fixture
 值，仍如实拒绝）；(b) 下标必须能经 `const_init_int` 折成整数（运行期下标仍是
 动态初始化，拒绝）；(c) 函数地址只剥 cast、不校验函数类型兼容性（沿用既有
 `function_addr_initializer` 行为）。
+
+### 第 18 轮（续 31）：C 数组的 range-for
+
+**症状**（`gcc/attribs.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported:
+  range-based for over a C array: begin/end lowering not implemented (task #24)
+```
+
+首触点是 `attribs.cc:186` 的 `for (auto scoped_array : attribute_tables)`
+（`static array_slice<const scoped_attribute_specs *const> attribute_tables[2];`），
+同一 TU 里 `:330` / `:2710` 两处同形。`:310` 的
+`for (auto x : ignored_attributes_table)` 迭代的是 `vec` 类（已有路径），
+不在此列。
+
+**根因**：`build_range_for` 只实现了 `[stmt.for]/1.2` 的**花括号列表**那一支
+（隐藏数组对象 + `&__arr[0]` / `&__arr[N]`），真正「具名数组 / 数组引用」那一支
+在检测到 `Array` 后**整臂拒绝**。拒绝的理由写在原注释里且是对的：`auto &&
+__range = a` 推出来的 `__range` 是 `T (&)[N]`，而引用在 ABI 层降级成
+`T (*)[N]`，于是 `__range + k` 的指针算术按 **sizeof (T[N])** 缩放 ——
+`int a[3]; auto &&r = a; int *t = r + 1;` 实测得到 `a + 12`（g++ 是 `a + 4`），
+边界比较因此永远不等，循环不终止。「守零静默错值」要求宁拒勿错。
+
+**最小复现**（g++ rc=0；修前三形同报首错）：
+
+```cpp
+int main () { int a[3] = {1,2,3}; int s = 0; for (int x : a) s += x;
+              return s == 6 ? 0 : 1; }
+int main () { int a[3] = {1,2,3}; for (int &x : a) x *= 2;
+              return a[0] == 2 && a[2] == 6 ? 0 : 1; }
+struct S { int v; }; S tbl[2] = {{1},{2}};
+int main () { int s = 0; for (auto e : tbl) s += e.v; return s == 3 ? 0 : 1; }
+```
+
+指针**不是**数组（边界无从得知），
+`int sum (const int *a, int n) { for (int x : a) … }` 必须两侧同拒：g++
+报 `'begin' was not declared in this scope`，dcc 落到普通 `begin(__range)`
+非限定查找，报 `undeclared identifier: begin`。
+
+**修法**（`src/cpp/sema.rs` 三处，不新增判据）：
+
+* `build_range_for` 的数组臂改为发 `&__range[0]` / `&__range[N]` 两枚
+  `AddrOf(Index)`。步长由降级层既有的下标臂取**元素**类型
+  （`lower_object_lvalue_addr` 的 `Index` 臂，与 `lower_index` 同一真源），
+  一维 / 多维同解：二维时元素是 `int[3]`，`auto &row` 按 12 字节步进正是行宽。
+  花括号列表那一支不动，类范围（`begin()`/`end()` 成员优先、否则自由函数）不动。
+* `build_addr_of_inner` 的 `&a[i] → a + i` 折叠对**数组引用**基数让路：
+  引用基数的加法类型仍是 `LValueRef(Array)`，`l_inner` 会取到
+  `sizeof (T[N])`；保留 `AddressOf(Index)` 后步长与 cv 都走既有那一座。
+  数组**对象**（`&ca[0]` 这类）照旧折叠，D538 的四座使用点计数不变。
+* `own_denoted_cv`：数组引用的元素 cv 有两种拼写 —— 显式写的
+  `const int (&)[N]` 记在引用的 `to_cv` 上，`auto &&` 推出来的同型记在 `Array.cv`
+  上（D535）。只读 `to_cv` 时后者整条丢掉 const，`&__range[0]` 会交成
+  `int *`，`for (int &x : ca)`（`ca` 是 const 数组）被静默接受。现在以类型里
+  **承载 cv 的那一层**为准，与 `decayed_array_ptr_ty` 同一条规则；修后该形与
+  g++ 同侧报 `binding reference of type 'int &' to 'const int' discards
+  qualifiers`。
+
+**验证**：新夹具 `tests/fixtures/cpp/cc1_range_for_c_array.cpp` 复刻
+`attribs.cc` 的「类元素的 C 数组 + 类范围」两层循环，并覆盖一维按值 / 引用、
+二维 `auto &row`（行改写落回本体）、结构体数组按值 / const 引用、成员数组
+`b.v`、函数局部 `static` 数组、const 数组按值。两编译器逐值相同
+（`6 246 42114 17 56`，rc=0）。`native_hir_of_src` 单测
+`cc1_range_for_over_c_array_lowers_to_element_pointers` 钉正反两面
+（五形必过；指针 range-for 与 const 数组绑非 const 引用必拒）。
+
+**TU 复测**（串行、同一枚 `target/release/dcc`）：
+
+* `gcc/attribs.cc` **rc=1**（505 s），越过了 task #24，下一句独立首错逐字：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported:
+    undeclared identifier: begin (使用点: handle_ignored_attributes_option)
+  ```
+
+  即 `attribs.cc:237` 的 `for (auto opt : v)`：`v` 是 `vec<char *> *`，
+  `gcc/vec.h:455` 提供自由函数模板 `T* begin (vec<T,A,L> *v)`，靠
+  **指针实参的 ADL**（[basic.lookup.argdep]/2：指向类的指针把该类算作关联类）
+  才找得到；dcc 的非限定查找还没有这一格。留作下一站，未在本轮修。
+
+**门禁**（`LC_ALL=C`）：lib **3910 passed**（2 ignored，0 failed，+1 为新单测）/
+integration **1800 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1291`，+1）。
+
+**残留**：(a) 直接对数组引用做指针算术（`auto &&r = a; int *t = r + 1;`）
+仍按 `sizeof (T[N])` 缩放 —— 本轮只在 range-for 的边界构造里绕开（改取元素
+地址），没有动 `expr.add` 的类型记账；(b) 数组边界必须已知
+（`Array { len: None }`，如 `extern int a[]`，仍落到 `begin()` 查找并如实拒绝，
+g++ 同侧）；(c) 元素类型必须完整（不完整元素类型在后续 `*__begin` 处报错，
+不在这里猜）。

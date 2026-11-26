@@ -25981,4 +25981,41 @@ int use_it(box<int> &b) { bump(b.begin()); return *b.begin(); }
         native_hir_of_src(src).expect("非 const 对象的 begin() 必须推出可写的 It");
     }
 
+    /// 第 18 轮（续 31）[stmt.for]/1.2: 内建 C 数组的 range-for 走
+    /// `__range` / `__range + N` 两枚一过尾指针（本实现写成 `&__range[0]` /
+    /// `&__range[N]`, 步长取元素类型）。以下三形必须能编过:
+    ///   * 一维 `int[3]`（attribs.cc 的 `for (auto scoped_array : attribute_tables)`
+    ///     是「类元素的 C 数组」, 这里用结构体数组同形覆盖）;
+    ///   * 二维 `int[2][3]`（`auto &row` 的元素是 `int[3]`, 按行宽步进）;
+    ///   * `const` 数组按值拷贝（`Array.cv` 那条 cv 拼写不得丢）。
+    #[test]
+    fn cc1_range_for_over_c_array_lowers_to_element_pointers() {
+        for src in [
+            "int f () { int a[3] = {1,2,3}; int s = 0; for (int x : a) s += x; return s; }",
+            "int f () { int a[3] = {1,2,3}; for (int &x : a) x *= 2; return a[0]; }",
+            "struct S { int v; }; S t[2] = {{1},{2}};\n\
+             int f () { int s = 0; for (auto e : t) s += e.v; return s; }",
+            "int f () { int m[2][3] = {{1,2,3},{4,5,6}}; int s = 0;\n\
+             for (auto &row : m) for (int x : row) s += x; return s; }",
+            "int f () { const int ca[2] = {7,8}; int s = 0; for (int x : ca) s += x; return s; }",
+        ] {
+            native_hir_of_src(src).unwrap_or_else(|e| panic!("数组 range-for 必须降级: {e}\n{src}"));
+        }
+
+        // 反面: **指针**不是数组 (开始/结束是无从得知的), g++ 与 dcc 同侧拒 ——
+        // 这里落到普通 `begin(__range)` 的非限定查找, 如实报未声明的 `begin`。
+        let err = native_hir_of_src(
+            "int sum (const int *a, int n) { int s = 0; for (int x : a) s += x; return s; }",
+        )
+        .expect_err("对指针做 range-for 必须保持拒绝");
+        assert!(err.contains("begin"), "指针 range-for 的诊断应点名 begin: {err}");
+
+        // 反面: const 数组不得被 `int &` 绑走 (g++: discards qualifiers)。
+        let err = native_hir_of_src(
+            "int f () { const int ca[2] = {7,8}; for (int &x : ca) x = 1; return 0; }",
+        )
+        .expect_err("const 数组元素不得绑到非 const 引用");
+        assert!(err.contains("discards qualifiers"), "{err}");
+    }
+
 }
