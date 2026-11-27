@@ -224,7 +224,7 @@ torture/pr128080.c
 # （`#if __OPTIMIZE__` 分支只在优化下用未定义符号当断言）。
 tree-ssa/builtin-sprintf.c
 
-# ── inline asm 伪指令（-c 通道必然失败）──
+# ── inline asm 伪指令（原 -c 通道必然失败）──
 #
 # 这批用例的 asm 模板是**从不执行的伪指令**（`xyzzy`、`wdr`、
 # `vrp.bug.always.true`、PowerPC 的 `cntlzw`、或只有 `%0` 的模板）。GCC 的
@@ -232,8 +232,9 @@ tree-ssa/builtin-sprintf.c
 # dcc 的 -c 必须在内存里编码每条指令才能写出 .o，这些行没有对应的 x86_64
 # 编码 —— 报 E0311 是正确行为（不是误编译）。`--asm-fallback=gas` 也救不了：
 # 真让 GAS 汇编同样会报 "no such instruction"。
-# harness 判据已对齐 GCC（-c 报 E0311 时用 -S 复核），以下用例逐个恢复。
-tree-ssa/vrp51.c
+# harness 判据已对齐 GCC（-c 报 E0311 时用 -S 复核），本段 10 个用例已全部
+# 恢复（asm-subreg-1、pr61772、pr108684-1、pr38699、pr49642-1/2、
+# pr71947-4/5、ssa-copyprop-2、vrp51），无须再列入跳过清单。
 
 # tree-ssa/pr43491.c：`register long data_0 asm("rbp")` 把变量固定到 %rbp，
 # 而 dcc 的 %rbp 是帧指针/跳表基址的常驻号，不分配给变量（后端设计约束）。
