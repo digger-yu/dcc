@@ -64,7 +64,6 @@ torture/builtin-math-7.c
 # dg-do link：优化器验证族（link_error 引用需消失）
 
 # (a) libm/builtin 常量折叠
-torture/builtin-attr-1.c
 torture/builtin-cproj-1.c
 torture/builtin-explog-1.c
 torture/builtin-frexp-1.c

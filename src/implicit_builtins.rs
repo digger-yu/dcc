@@ -1356,6 +1356,49 @@ fn is_rounding_call(e: &Expr) -> bool {
     )
 }
 
+/// 无副作用的调用名：libm 数学调用、abs/ffs 族，以及 `__builtin_`
+/// 前缀的位操作/NaN 构造内建。裸标准名按库函数语义处理（与既有
+/// libm 判据同口径）。
+fn pure_call_name(full: &str, bare: &str) -> bool {
+    const STANDARD: &[&str] = &["abs", "labs", "llabs", "imaxabs", "ffs", "ffsl", "ffsll"];
+    const BUILTIN: &[&str] = &[
+        "clz",
+        "clzl",
+        "clzll",
+        "ctz",
+        "ctzl",
+        "ctzll",
+        "clrsb",
+        "clrsbl",
+        "clrsbll",
+        "parity",
+        "parityl",
+        "parityll",
+        "popcount",
+        "popcountl",
+        "popcountll",
+        "bswap16",
+        "bswap32",
+        "bswap64",
+        "bswap128",
+        "nan",
+        "nanf",
+        "nanl",
+        "nans",
+        "nansf",
+        "nansl",
+        "huge_val",
+        "huge_valf",
+        "huge_vall",
+        "inf",
+        "inff",
+        "infl",
+    ];
+    crate::libm_builtins::classify(bare).is_some()
+        || STANDARD.contains(&bare)
+        || (full.starts_with("__builtin_") && BUILTIN.contains(&bare))
+}
+
 /// 折叠会丢弃该表达式的求值：只有纯读（或内建数学调用且实参纯读）才允许。
 fn can_drop(e: &Expr) -> bool {
     if crate::ast::type_has_volatile(&e.ty()) {
@@ -1370,12 +1413,7 @@ fn can_drop(e: &Expr) -> bool {
                 .name
                 .strip_prefix("__builtin_")
                 .unwrap_or(name.name.as_str());
-            // abs 族不在 libm 名字表里；只认 __builtin_ 前缀的形式，
-            // 避免把用户定义的 abs（可能有副作用）当纯函数。
-            let pure = crate::libm_builtins::classify(bare).is_some()
-                || (name.name.starts_with("__builtin_")
-                    && matches!(bare, "abs" | "labs" | "llabs" | "imaxabs"));
-            pure && args.iter().all(can_drop)
+            pure_call_name(&name.name, bare) && args.iter().all(can_drop)
         },
         // 显式转换本身不产生副作用（溢出无陷阱），剥掉再判内核。
         Expr::Cast { e: inner, .. } => can_drop(inner),
