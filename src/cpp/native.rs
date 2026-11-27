@@ -10234,6 +10234,40 @@ fn infer_expr_ty(e: &CppExpr, env: &TplEnv) -> Option<MangleType> {    match e {
                     // D619: 限定写出的函数式构造 `n::S ()` / `O::I ()`。
                     .or_else(|| temporary_class_ty(env, &spelled))
             },
+            // 第 18 轮（续 44）[basic.lookup.qual]/1 + [class.member.lookup]/1:
+            // **实例类的静态成员函数**调用 —— `wide_int::from_array (…)`，其中
+            // `wide_int` 是 `generic_wide_int<wide_int_storage>` 的别名。parser 的
+            // 规范形态是 `TplStaticAccess{name: generic_wide_int, args: [storage],
+            // member: from_array}`（D270/M29）。返回类型在**实例类自己的成员表**里，
+            // 成员还可能**继承自基类**（`from_array` 声明在 `wide_int_storage`，
+            // `generic_wide_int` 派生自它）⇒ 必须沿 `class_lookup_chain` 上溯。
+            //
+            // 缺这一臂时这类实参推不出类型，`request_call_arg_ctor_conversions` 静默
+            // 跳过 ⇒ 交进 `const poly_int<…>&` 形参时那枚变参转换构造模板永不物化，
+            // 实测 c/c-typeck.cc:11367 `wide_int_to_tree (type, wide_int::from_array
+            // (…))` 的首错为
+            // `invalid initialization of reference of type 'const …poly_int_n1_…
+            //  ref_storage_n0_n1 &' from expression of type '…wide_int_storage'`。
+            // 链式形（`tail` 非空）不在此处解析，沿用既有行为。
+            CppExpr::TplStaticAccess {
+                name,
+                args,
+                tail,
+                member,
+            } if tail.is_empty() => {
+                // 属主类名换算与对象属主/基类链同走 `class_owner_of` 那一座桥
+                // (D1079: 书写形实例键 → 实例类名只许一处读取)。
+                let owner = class_owner_of(
+                    &MangleType::Template {
+                        name: name.clone(),
+                        args: args.clone(),
+                    },
+                    env,
+                )?;
+                class_lookup_chain(env, &owner)
+                    .iter()
+                    .find_map(|c| env.class_mfns.get(c)?.get(member.as_str()).cloned())
+            },
             // D1059: 带显式模板实参的调用 `m<T>(...)` 与上面 `Ident(n)` 同一问句 ——
             // `auto x = m<T>(...)` 的 auto 推导走 `deduce_local_auto → infer_expr_ty`,
             // 此前本臂只认 Ident/Member/QualifiedAccess, TemplateIdent 落 `_ => None`

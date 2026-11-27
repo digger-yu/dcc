@@ -12490,6 +12490,22 @@ fn cpp_cc1_wideint_conv() {
     cpp_gcc_cross_check("cpp-cc1-wideint-conv", src);
 }
 
+/// 第 18 轮（续 44）: `poly_int` 的引用绑定与**实例类继承来的静态成员函数**调用。
+/// 真源 `gcc/c/c-typeck.cc:11367` 的
+/// `wide_int_to_tree (type, wide_int::from_array (val, 2, …))`：实参交进
+/// `const poly_wide_int_ref &`（`poly_int<1, wide_int_ref>`），两枚
+/// `generic_wide_int<…>` 是不同的 storage 实例。g++ 用的**一次**用户定义转换是
+/// `poly_int` 的变参构造 `template <typename ...Cs> poly_int (const Cs &...)`。
+/// dcc 的缺口是 `wide_int::from_array`（书写形 `TplStaticAccess`，且 `from_array`
+/// 继承自 storage 基类）推不出返回类型 ⇒ 转换构造模板永不物化 ⇒ 引用绑定硬错。
+/// 两编译器逐值相同：`11 7 11 11`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_polyint_ref_bind() {
+    let src = include_str!("../fixtures/cpp/cc1_polyint_ref_bind.cpp");
+    cpp_gcc_cross_check("cpp-cc1-polyint-ref-bind", src);
+}
+
 /// 第 18 轮（续 21）: 与空指针常量比较时的类操作数真值转换。
 /// 真源 `gcc/c-family/name-hint.h:96`（`m_deferred != NULL`，`m_deferred` 是
 /// `std::unique_ptr<deferred_diagnostic>`，外层就是 dcc 报的 `operatorcvb` 使用点）：
