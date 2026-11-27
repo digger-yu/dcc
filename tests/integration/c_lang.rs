@@ -1926,6 +1926,19 @@ fn ptr_addr_identity() {
     let _ = fs::remove_file(&exe);
 }
 
+/// __builtin_shuffle 的掩码按元素类型解释：signed char 掩码里的 -1
+/// 要按下标元素数取模，512 元素拼接中选 511 而不是零扩展的 255
+/// （pr128080）；无符号掩码仍是正数，不得改动。
+#[test]
+fn shuffle_signed_mask() {
+    let src = include_str!("../fixtures/c/shuffle_signed_mask.c");
+    let (out, exe) = run_compile_and_run("shuffle-signed-mask", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "掩码符号扩展错误或回绕结果错");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。

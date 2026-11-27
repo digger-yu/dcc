@@ -8329,14 +8329,15 @@ impl Codegen {
                 } else {
                     (args.len() - 1).clamp(1, 2)
                 };
-                let mask_elsz = if is_vec_form {
-                    0
+                let mask_elem_ty = if is_vec_form {
+                    None
                 } else {
                     match args[nsrc].ty() {
-                        Type::Vector(me, _) => me.base.size(),
-                        _ => 0,
+                        Type::Vector(me, _) => Some(me.base.clone()),
+                        _ => None,
                     }
                 };
+                let mask_elsz = mask_elem_ty.as_ref().map_or(0, |t| t.size());
                 let src_counts: Vec<usize> = (0..nsrc)
                     .map(|si| match args[si].ty() {
                         Type::Vector(_, n) => n,
@@ -8383,6 +8384,17 @@ impl Codegen {
                         }
                     }
                 }
+                // shuffle 形态的常量掩码：能静态提取就走静态索引（见
+                // const_shuffle_idx 的语义说明），否则留在运行期路径。
+                let static_idx = is_vec_form
+                    || match Self::const_shuffle_idx(&args[nsrc], mask_elsz, out_count, src_total)
+                    {
+                        Some(cidx) => {
+                            idx = cidx;
+                            true
+                        },
+                        None => false,
+                    };
                 let out_size = elem_size * out_count;
                 let concat_bytes = elem_size * src_total;
                 let mask_bytes = mask_elsz * out_count;
@@ -8438,8 +8450,8 @@ impl Codegen {
                     }
                     acc += bytes;
                 }
-                // 2. 掩码向量同样接过去（只有 shuffle 形态有）。
-                if !is_vec_form && mask_bytes > 0 {
+                // 2. 掩码向量同样接过去（只有运行期下标形态需要）。
+                if !static_idx && mask_bytes > 0 {
                     self.gen_vector_load_into_slot(&args[nsrc], 0);
                     self.copy_r13_bytes(scratch_off, mask_off, mask_bytes);
                 }
@@ -8447,7 +8459,7 @@ impl Codegen {
                 // 3. 逐元素把 `src[j]` 的字节写进 `res[i]`。
                 for i in 0..out_count {
                     let ri_off = res_off + (i * elem_size) as i64;
-                    if is_vec_form {
+                    if static_idx {
                         // 常量下标：两端地址都是静态的，直接搬。
                         let sj = concat_off + (idx[i] * elem_size) as i64;
                         self.emit_lea_r13(0, sj);
@@ -8457,7 +8469,16 @@ impl Codegen {
                         // rsi = 镜像基址（循环外一次性算好，循环内不覆写）。
                         self.emit_lea_r13(6, concat_off);
                         self.emit_lea_r13(0, mask_off + (i * mask_elsz) as i64);
-                        self.emit_load_mem(mask_elsz.max(1));
+                        // 掩码按元素类型符号扩展读取：负下标（如 `-1`）的语义是
+                        // 「按下标元素数取模」。零扩展的 `-1` 只有 2^w-1（char 为
+                        // 255），在 src_total > 2^w 的拼接上会落错元素：pr128080
+                        // 的 512 元素拼接里 `-1` 应选 511，零扩展却选 255。
+                        let sext_ok = mask_elem_ty
+                            .as_ref()
+                            .is_some_and(|t| self.emit_load_mem_typed_at(mask_elsz.max(1), t, 0, 0));
+                        if !sext_ok {
+                            self.emit_load_mem(mask_elsz.max(1));
+                        }
                         // GCC 语义：选择器按下标元素数取模。元素数是 2 幂时 `and`，
                         // 否则夹到 `src_total-1`（越界本就是未定义行为，只需保证不越读）。
                         if src_total.is_power_of_two() {
@@ -10112,5 +10133,49 @@ impl Codegen {
     }
     pub(crate) fn is_fortify_builtin(name: &str) -> bool {
         name.starts_with("__builtin___") && name.ends_with("_chk")
+    }
+
+    /// 静态提取 `__builtin_shuffle` 的常量掩码索引。
+    ///
+    /// GCC 对常量掩码与运行期掩码的解释不同：`lower_vec_perm` 把掩码元素
+    /// 按**位模式无符号**解释，再在掩码元素宽度内 `and (elements-1)`
+    /// （pr128451 的 signed char `-1` 因此选 255 而不是 511）；只有优化器
+    /// 合并 perm 时才按有符号数学取模（pr128080）。dcc 不做 perm 合并，
+    /// 常量掩码按前者静态展开，变量掩码留运行期符号扩展路径复刻后者。
+    fn const_shuffle_idx(
+        mask: &Expr,
+        mask_elsz: usize,
+        out_count: usize,
+        src_total: usize,
+    ) -> Option<Vec<usize>> {
+        let Expr::CompoundLit { inits, .. } = mask else {
+            return None;
+        };
+        if src_total == 0 || mask_elsz == 0 || inits.len() > out_count {
+            return None;
+        }
+        let width = mask_elsz * 8;
+        let wmask: u128 = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+        // 元素数在掩码宽度内的可表示值：signed char 掩码 + 512 元素时
+        // elements-1 截断成 255，与 GCC lower_vec_perm 的常量行为一致。
+        let limit = ((src_total - 1) as u128) & wmask;
+        let mut idx = Vec::with_capacity(out_count);
+        for item in inits {
+            let InitItem::Expr(e) = item else {
+                return None;
+            };
+            let Ok(v) = const_eval::eval(e) else {
+                return None;
+            };
+            let pat = (v as u128) & wmask;
+            idx.push(if src_total.is_power_of_two() {
+                (pat & limit) as usize
+            } else {
+                pat.min(src_total as u128 - 1) as usize
+            });
+        }
+        // 未显式初始化的尾部元素按 C 聚合初始化补零。
+        idx.resize(out_count, 0);
+        Some(idx)
     }
 }
