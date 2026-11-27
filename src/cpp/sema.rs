@@ -6453,12 +6453,13 @@ impl Sema {
         // 类友元 `friend class X;`：X 的**全体成员函数**都有访问权
         // ([class.friend]/1)。友谊不传递、不被派生类继承，所以只比当前类名。
         if let Some(ctx) = self.current_class {
-            let ctx_name = self.get_symbol(ctx.as_symbol()).map(|s| s.name.clone());
-            if let Some(name) = ctx_name {
-                if let Some(info) = self.get_class_info(owner) {
-                    if info.friend_classes.iter().any(|n| *n == name) {
-                        return true;
-                    }
+            if let Some(info) = self.get_class_info(owner) {
+                if info
+                    .friend_classes
+                    .iter()
+                    .any(|n| self.class_friend_matches(n, ctx))
+                {
+                    return true;
                 }
             }
         }
@@ -6482,6 +6483,38 @@ impl Sema {
         // 符号 id 不同 —— 按模板名折回比对（类模板的每个实例都带同一份 friend 声明,
         // 所以「`hash_table` 的友元」对每个实例都成立）。
         self.current_fn_is_specialization_of_friend_template(owner)
+    }
+
+    /// 类友元名 `friend_name` 是否指向当前上下文类 `ctx` ([class.friend]/1)。
+    ///
+    /// 两条口径：
+    /// * **逐字相等** —— 普通类友元 `friend class X;` 的既有判定。名字登记在属主类的
+    ///   `ClassInfo::friend_classes` 里，可以早于 X 的定义出现，故只在访问检查时点比对。
+    /// * **模板身份** —— `friend class X<…>;` 的模板实参在 `parser::parse_friend_decl`
+    ///   里被跳过，只剩模板名 `X`；而上下文类是 X 的**实例**，符号名由
+    ///   `instantiated_class_name` 铸成 `__dcc_template_X_<实参键>`，与 `X` 永不相等
+    ///   （第 18 轮续 42 的首错：`int_vector_builder` 的 `step` 是 private，它把基类
+    ///   `vector_builder<T, poly_uint64, int_vector_builder>` 声明为友元，访问检查
+    ///   却在字面名 `vector_builder` 与实例名之间落空）。实例名反推主模板只认
+    ///   [`TemplateRegistry::instance_identity`]（实例名 → (主模板注册名, 实参)）这一份
+    ///   账 —— 不按文本前缀猜：模板名互为前缀时（`vec` / `vec_traits`）会串味。
+    ///
+    /// 精度边界：实参表已丢，因此这一问只能答「ctx 是不是该模板的某个实例」。GCC 真源
+    /// 里这一族友元（`vector_builder<…>` / `default_splay_tree_accessors<…>`）在参与访问
+    /// 的那一侧只有一枚被命名的实例，不会因此放宽到无关的类；要收窄到具体特化，需把
+    /// 实参表一并带进 `friend_classes` 并在实例化时代入。
+    fn class_friend_matches(&self, friend_name: &str, ctx: ClassId) -> bool {
+        let Some(ctx_name) = self.get_symbol(ctx.as_symbol()).map(|s| s.name.clone()) else {
+            return false;
+        };
+        if ctx_name == friend_name {
+            return true;
+        }
+        let Some((primary, _)) = self.templates.instance_identity.get(&ctx_name) else {
+            return false;
+        };
+        primary == friend_name
+            || self.templates.canonical_name(primary) == self.templates.canonical_name(friend_name)
     }
 
     /// 当前函数是否是 `owner` 体内声明的某个**友元函数模板**的特化。

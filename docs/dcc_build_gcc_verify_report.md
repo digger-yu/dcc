@@ -2794,3 +2794,39 @@ materialize the specialization; this TU is not hit because
 single-signature `exact_real_truncate` first. The cc1 front end remains at
 32 of 35 green.
 
+
+Follow-up 13 (2026-11-27): the `'step' is a private member of
+'__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'` error is
+closed. The member really is private (`gcc/int-vector-builder.h:41-45`), and
+`int_vector_builder` really does declare `friend class vector_builder<T,
+poly_uint64, int_vector_builder>;` (`:33`), so the access performed by
+`vector_builder::elt` through `derived ()->step (...)` (`gcc/vector-builder.h
+:251-254`) is legal per [class.friend]/1; the missing step was recognizing that
+the friend declaration names exactly the base specialization whose member body
+is being built. `parser::parse_friend_decl` skips the template argument list of
+`friend class X<...>;` and records only the template name, and sema's
+class-friend check compared that name with the context class's *synthesized*
+instance name, which can never be equal. The fix adds
+`Sema::class_friend_matches`, which keeps the literal-name match for plain
+class friends and, for a context that is an instance of that class template,
+resolves the instance back to its primary template through the existing
+`TemplateRegistry::instance_identity` account (instance name -> (primary
+template name, args)) rather than by textual prefix, since template names can
+prefix each other. Every other access path is untouched, and an identical shape
+without the friend declaration is still rejected (the new test pins both dcc
+and g++ rejecting it). New cross-checked fixture `cc1_crtp_access.cpp` mirrors
+GCC 15.3 (`vector-builder.h` `elt`, the template-id friend of
+`int-vector-builder.h`, `tree-vector-builder.h:31`'s specific-specialization
+friend in a plain derived class, and a friend-free public `static constexpr`
+CRTP read); both compilers print `45 43 42`. `c-family/c-common.cc` was rerun
+serially (2961 s, rc 1) and advances past access control to the next
+independent error: `global object 'c_default_pointer_mode' has a static
+initializer that is not representable at link time (dynamic initialization is
+not emitted)`, a separate defect not fixed here. Gates (`LC_ALL=C`): lib 3912
+passed / 2 ignored / 0 failed, integration 1812 passed / 6 ignored / 0 failed,
+fixtures green (`scanned=151`, `fixtures=1303`). Known residual: because the
+friend's argument list is still dropped at parse time, the match is per class
+template, so other specializations of the same template would also be treated
+as friends; narrowing that requires carrying the argument list into
+`ClassInfo::friend_classes` and substituting it per instantiation. The cc1
+front end remains at 32 of 35 green.

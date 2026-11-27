@@ -5724,3 +5724,107 @@ error[E0500]: C++ native backend: native backend unsupported: cannot convert 'ma
   `int_safely_convertible_to_real_p`（`c-common.cc:1499`，源码在
   `unsafe_conversion_p` 之前）先调**唯一签名**的 `exact_real_truncate`，实例
   已就位。要治本需让需求侧也认得「其余同元数候选在该位不可行 ⇒ 这一位唯一」。
+
+### 第 18 轮（续 42）：CRTP 基类对派生类成员的访问
+
+**症状**（`c-family/c-common.cc` 的首错，逐字）：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: 'step' is a private member of '__dcc_template_int_vector_builder___dcc_template_poly_int_n1_long'
+```
+
+**真源**（GCC 15.3.0）：
+
+* `gcc/vector-builder.h:251-254`（基类模板 `vector_builder<T, Shape, Derived>`
+  的 `elt` 成员体，CRTP）：
+
+  ```cpp
+  T prev = (*this)[final_i - m_npatterns];
+  return derived ()->apply_step (final, count - 2,
+                                 derived ()->step (prev, final));
+  ```
+
+* `gcc/int-vector-builder.h:29-51`（派生类模板）：
+
+  ```cpp
+  template<typename T>
+  class int_vector_builder : public vector_builder<T, poly_uint64,
+                                                  int_vector_builder<T> >
+  {
+    typedef vector_builder<T, poly_uint64, int_vector_builder> parent;
+    friend class vector_builder<T, poly_uint64, int_vector_builder>;
+  private:
+    T step (T, T) const;
+    T apply_step (T, unsigned int, T) const;
+  ```
+
+**判定：是 (b)，不是 (a)/(c)**。`step` 在派生类里**确实**是 private
+（`:41` 起的 private 段），`int_vector_builder` 体内也**确实**有
+`friend class vector_builder<T, poly_uint64, int_vector_builder>;`（`:33`）；
+访问上下文正是基类特化 `vector_builder<poly_uint64…>` 的成员体 —— 按
+[class.friend]/1 它的全体成员函数都有访问权。缺的是「这条 friend 声明指的就是
+那个基类特化」这一步：dcc 把 friend 的模板实参丢了。
+
+**根因**（两处，一条链）：
+
+* `parser.rs:18901-18947` 的 `parse_friend_decl` 对 `friend class X<…>;` 只读
+  `X`，`<…>` 整段**跳过**（原注释「跳过模板实参 (不存储, friend 声明不影响
+  lower)」），于是 `ClassInfo::friend_classes` 里记的是**模板名**
+  `vector_builder`。
+* `sema.rs` 的 `current_fn_is_friend_of` 拿这条名字与**当前上下文类的符号名**
+  逐字比较，而类模板实例的符号名是合成名
+  `__dcc_template_vector_builder___dcc_template_poly_int_n1_long` —— 与
+  `vector_builder` 永不相等，友谊没有穿过实例这一层，`step` 落到硬错。
+
+**修法**（`sema.rs` 一处新增判据，不跳过检查）：新增
+[`Self::class_friend_matches`]，`friend_classes` 的匹配改走它，两条口径：
+
+* **逐字相等** —— 普通类友元 `friend class X;` 的原判据逐字保留（名字可先于
+  X 的定义出现，故比对只能发生在访问检查时点）；
+* **模板身份** —— 上下文类是 X 的**实例**时同样算命中。实例名反推主模板只认
+  `TemplateRegistry::instance_identity`（实例名 → (主模板注册名, 实参)）这一份
+  既有账，**不按文本前缀猜**（`vec` 与 `vec_traits` 互为前缀，前缀匹配会串味）。
+
+拒绝面不变：只有属主类的 `friend_classes` 里真有点名这枚模板的声明才放行，
+`private` / `protected` 的其余判定（同类、嵌套、派生 protected、友元函数、
+using 路径）一条未动。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 `-std=gnu++14` 对照）：
+
+* 任务书最小形（`template<typename D> struct B { static int f () { return D::step
+  + 1; } };` + `D<D<T>>` 的公开 `static constexpr step`）：修前修后都 rc=0
+  （判 (a) 的反面：公开成员从未被误判 private），运行返回 0。
+* 真源同形最小探针（基类 `elt` 经 `derived()->step` 读派生类 private，
+  派生类带 `friend class vector_builder<T, poly_uint64, int_vector_builder>;`）：
+  修前逐字复现 c-common 那条错误（`… 'step' is a private member of
+  '__dcc_template_int_vector_builder_int'`），修后 rc=0、可执行程序返回 0。
+* 负对照：同一形**去掉** friend 声明，dcc 仍 rc=1（同一条 private 错误），
+  g++ 同样拒绝（`is private within this context`）。
+* 新夹具 `tests/fixtures/cpp/cc1_crtp_access.cpp` 按真源摆出三形（类模板派生类
+  + 带实参表的 friend；具体派生类 + 具体特化的 friend
+  `vector_builder<int, int, tree_builder>`，即 `tree-vector-builder.h:31`
+  那一形；无友元的公开 `static constexpr` CRTP 读），两编译器都打印
+  `45 43 42`。单测 `cpp_cc1_crtp_access` 另钉无友元时的拒绝侧。
+
+**TU 复测**（串行、同一枚二进制）：`c-family/c-common.cc` **rc=1**（脚本计时
+**2961 s**，约 49 分钟），越过成员访问控制这一族，下一枚**独立**错误逐字：
+
+```
+error[E0500]: C++ native backend: native backend unsupported: global object 'c_default_pointer_mode' has a static initializer that is not representable at link time (dynamic initialization is not emitted); refusing to silently zero-initialize it
+```
+
+属独立缺陷（全局对象的静态初始化不可链接期表示，native 拒绝静默零初始化），
+本轮不修。cc1 前端仍 32/35 转绿（c-common 仍红）。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1812 passed**（6 ignored，0 failed，+1 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1303`，+1）。
+
+**残留**：
+
+* friend 声明的**实参表**仍是 parser 丢掉的：本轮只能把友元判到「该模板的某个
+  实例」，同一模板的**别的**特化也会拿到访问权（放宽方向；GCC 真源里这一族被
+  命名的模板在参与访问的一侧只有一枚实例，不咬这一格）。要收窄需把实参表一并
+  带进 `friend_classes` 并在实例化时代入（`T` / 注入类名两处代换）再逐位比对。
+* `c-family/c-common.cc` 下一首错 `c_default_pointer_mode` 的静态初始化
+  （同一 TU 的独立缺陷，未修）。
