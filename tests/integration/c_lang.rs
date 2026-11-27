@@ -1736,6 +1736,21 @@ fn ld80_arith_cmp() {
     let _ = fs::remove_file(&exe);
 }
 
+/// float 后缀的十六进制浮点字面量必须正确解析：旧实现 Type::Float
+/// 分支直接调 Rust 的 f32::from_str，它不接受 `0x...p...` 形式，
+/// 解析失败静默回落 0.0（gcc.dg/torture/fp-double-convert-float-1.c
+/// 的期望值字面量因此被当成 0）。夹具用整数位型逐字比对。
+#[test]
+#[cfg(unix)]
+fn hex_float_f32_literal() {
+    let src = include_str!("../fixtures/c/hex_float_f32_literal.c");
+    let (out, exe) = run_compile_and_run("hex-float-f32-literal", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "float 十六进制浮点字面量位型不符");
+    let _ = fs::remove_file(&exe);
+}
+
 /// uint64 → double 转换必须单次舍入并保留 sticky 位：旧实现 bit63=1
 /// 路径只做 `x >> 1` 丢掉被移出的 bit0，再乘 2；非默认舍入模式下方向
 /// 错误（2^63+1 在 FE_UPWARD 下应舍到 2^63+2048）。夹具跑四个舍入

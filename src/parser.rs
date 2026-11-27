@@ -14585,7 +14585,19 @@ impl<'a> Parser<'a> {
                         Some(bits) => FloatConst::LongDouble(bits),
                         None => FloatConst::F64(v_s.parse().unwrap_or(0.0)),
                     },
-                    Type::Float => FloatConst::F32(v_s.parse::<f32>().unwrap_or(0.0)),
+                    Type::Float => {
+                        FloatConst::F32(if v_s.starts_with("0x") || v_s.starts_with("0X") {
+                            // Rust 的 `f32::from_str` 不接受十六进制浮点
+                            // （`0x1.4ccccep+0`），直接 parse 会 Err → 静默变成
+                            // 0.0 —— `float x = 0x1p+63f;` 旧实现得到 0。
+                            // 先由 parse_hex_float 精确成 f64（f32 的 24 位尾数
+                            // 是 f64 53 位尾数的真子集，双舍入无影响），再按
+                            // 最近舍入窄化，与 C11 6.4.4.2p5 一致。
+                            parse_hex_float(v_s) as f32
+                        } else {
+                            v_s.parse::<f32>().unwrap_or(0.0)
+                        })
+                    },
                     Type::Float128 => {
                         // binary128 必须按位精确求值 (113 位尾数 f64 装不下)。
                         // 十六进制字面量走 `from_hex`, 十进制走 `from_decimal`
