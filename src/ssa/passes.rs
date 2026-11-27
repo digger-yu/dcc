@@ -1937,7 +1937,20 @@ fn vrp_bin_range(
                 VrpRange { lo: 0, hi: 1 }
             }
         },
-        // Mod/Shl/Shr/And/Or/Xor/AndAnd/OrOr：不算区间（保守）。
+        BinOp::Shl => {
+            if b.lo != b.hi || b.lo < 0 {
+                return None;
+            }
+            let bits = type_bits(dest_ty)?;
+            if b.lo >= bits as i128 || (!is_unsigned_ty(dest_ty) && a.lo < 0) {
+                return None;
+            }
+            VrpRange {
+                lo: a.lo.checked_shl(b.lo as u32)?,
+                hi: a.hi.checked_shl(b.lo as u32)?,
+            }
+        },
+        // Mod/Shr/And/Or/Xor/AndAnd/OrOr：不算区间（保守）。
         _ => return None,
     };
     // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
@@ -1949,7 +1962,8 @@ fn vrp_bin_range(
 }
 
 fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<VrpRange> {
-    let er = match e {
+    let full = vrp_full_range(dest_ty)?;
+    let mut er = match e {
         Operand::Var(v) => m
             .get(&v.name())
             .copied()
@@ -1957,6 +1971,13 @@ fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<Vrp
         Operand::Int(c) => VrpRange::point(*c),
         _ => return None,
     };
+    if op == UnOp::Neg && !is_unsigned_ty(dest_ty) && er.lo <= full.lo {
+        // -INT_MIN is undefined.
+        er.lo = full.lo + 1;
+    }
+    if er.is_empty() {
+        return None;
+    }
     let res = match op {
         UnOp::Neg => VrpRange {
             lo: er.hi.checked_neg()?,
@@ -1975,7 +1996,6 @@ fn vrp_un_range(op: UnOp, e: &Operand, m: &VrpMap, dest_ty: &Type) -> Option<Vrp
         // BitNot / Plus：不算。
         _ => return None,
     };
-    let full = vrp_full_range(dest_ty)?;
     if res.lo < full.lo || res.hi > full.hi {
         return None;
     }

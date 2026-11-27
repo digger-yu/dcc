@@ -97,7 +97,6 @@ tree-ssa/vrp80.c
 tree-ssa/vrp82.c
 tree-ssa/vrp85.c
 tree-ssa/vrp90.c
-tree-ssa/vrp114.c
 
 # (b) 同族的常量传播 / 别名 / 循环 / 数学恒等
 tree-ssa/20070302-1.c
