@@ -1736,6 +1736,22 @@ fn ld80_arith_cmp() {
     let _ = fs::remove_file(&exe);
 }
 
+/// float/double → long double 的赋值转换只压一次 x87 栈：旧缺陷在
+/// `emit_float_precision_convert` 拓宽进 st(0) 之后，store 前又按旧 r_ty
+/// 从陈旧 xmm0 重复压栈一次，`fstpt` 只弹一次 ⇒ 每次赋值泄露 1 项，
+/// 8 次后 `fld` 触发 #IS 置 FE_INVALID（builtin-iseqsig-3 因此 abort）。
+/// 夹具同时覆盖局部 volatile 与全局两条 Ident 赋值路径。
+#[test]
+#[cfg(unix)]
+fn ld80_assign_from_float_no_x87_leak() {
+    let src = include_str!("../fixtures/c/ld80_assign_from_float_no_x87_leak.c");
+    let (out, exe) = run_compile_and_run("ld80-assign-from-float-no-leak", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "float->long double 赋值泄漏 x87 栈项或污染 FE_INVALID");
+    let _ = fs::remove_file(&exe);
+}
+
 /// inline asm `t`（x87）通道绑定 long double：全局/局部输入与全局/局部
 /// 写回都必须走真 80-bit tbyte，输出与 gcc 逐字符一致、退出码 0。
 /// 覆盖 REX 前缀顺序与全局读侧 movsd 两类根因修复。

@@ -1431,7 +1431,19 @@ impl Codegen {
                                 {
                                     self.emit_to_float128(&r_ty);
                                 }
-                                self.emit_global_float_store(&name.name, l_ty, &r_ty);
+                                // 上方 emit_float_precision_convert 已把浮点 RHS 送到
+                                // 左值通道（long double 时已在 st(0)）。再把旧 r_ty 传
+                                // 给 store，会让它按旧通道判一次并以陈旧 xmm0 重复压栈
+                                // —— fstp 只弹一次，每次 `long double g = <float 表达式>;`
+                                // 泄漏 1 个 x87 栈项（见下方局部路径同款说明）。
+                                let store_src = if self.float_in_st0(l_ty)
+                                    && matches!(r_ty, Type::Float | Type::Double | Type::LongDouble)
+                                {
+                                    l_ty.clone()
+                                } else {
+                                    r_ty.clone()
+                                };
+                                self.emit_global_float_store(&name.name, l_ty, &store_src);
                             } else {
                                 self.emit_global_store(dst, &name.name);
                             }
@@ -1455,7 +1467,16 @@ impl Codegen {
                             //    st(0) 上的栈上残留写进变量，导致 `F a; a=(signed char)0;`
                             //    得到 -nan。
                             if self.float_in_st0(l_ty) {
-                                self.emit_operand_to_st0(&r_ty, 0);
+                                // f32/f64 RHS 已由上方 emit_float_precision_convert
+                                // 拓宽进 st(0)；r_ty 仍是旧类型，再按它判一次通道会
+                                // 从陈旧的 xmm0 重复压栈一次 —— 紧随的 fstp 只弹一次，
+                                // `long double v = <float 表达式>;` 每次赋值泄漏 1 个
+                                // x87 栈项，第 8 次后 fld 触发 #IS（x87 IE 即
+                                // FE_INVALID；builtin-iseqsig-3 在第 13 个断言 abort
+                                // 即此）。只有非浮点 RHS 才需要在这里搬入 st(0)。
+                                if !matches!(r_ty, Type::Float | Type::Double | Type::LongDouble) {
+                                    self.emit_operand_to_st0(&r_ty, 0);
+                                }
                             } else if matches!(l_ty, Type::Float128)
                                 && matches!(r_ty, Type::Float | Type::Double | Type::LongDouble)
                             {

@@ -280,10 +280,12 @@ torture/bitint-100.c
 # link_error() 引用被保留，run 模式链接失败（compile 模式本来能过）。
 torture/builtin-math-7.c
 
-# torture/builtin-iseqsig-3.c：long double 的 __builtin_iseqsig 对 sNaN
-# 须置 FE_INVALID 并返回 0；dcc 的 double/float 已有实现，LD 的 x87
-# 比较路径未做信令 NaN 分类。
-torture/builtin-iseqsig-3.c
+# builtin-iseqsig-3 — 已恢复。真根因不是 LD 比较缺 sNaN 分类（gen_iseqsig_x87
+# 已用信令 fcomip + fstp 弹残留），而是 float/double → long double 赋值
+# 转换在 st(0) 里重复压栈：每赋一次值泄漏 1 个 x87 栈项，第 8 次后 fld
+# 触发 #IS，x87 IE 位（即 FE_INVALID）被污染，第 13 个断言看到假信号而
+# abort。修复后夹具见 tests/integration/c_lang.rs 的
+# `ld80_assign_from_float_no_x87_leak`。
 
 # torture/fp-double-convert-float-1.c / fp-uint64-convert-double-2.c：
 # 依赖 fesetround(FE_UPWARD/DOWNWARD) 影响常量转换舍入。dcc 在编译期
