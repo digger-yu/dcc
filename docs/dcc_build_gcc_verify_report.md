@@ -2962,3 +2962,14 @@ cc1 front end is now **33 of 35** green. Gates (`LC_ALL=C`, full `make test`,
 exit 0): lib 3912 passed / 2 ignored / 0 failed; integration 1815 passed /
 6 ignored / 0 failed; ABI 9 passed / 0 failed; fixtures green
 (`scanned=151`, `fixtures=1306`); fixture-gate selftest 5/5.
+
+Follow-up 46 addendum (2026-11-27): `c-family/c-common.cc` was rerun with
+`build_frontend.sh c-family/c-common.cc 3600`. The previous first error
+(`invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`) no longer
+appears; the log carries only `static_assert` warnings and then the process is
+OOM-killed by the host (`rc 137`, 2055 s, `total-vm 10.4 GB`, `anon-rss 6.7 GB`
+on a 7 GB box, dmesg `Out of memory: Killed process … (dcc)`). No error line is
+produced, so the TU now advances past the diagnosed defect until the machine
+runs out of memory; this is recorded as the current blocker rather than retried
+on the same box. The cc1 front end remains at 33 of 35 green (the two remaining
+TUs are blocked by resource, not by a first error with a known root cause).
