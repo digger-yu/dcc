@@ -2,40 +2,40 @@
 
 **Status (2026-11-27, refactor close-out).** The architecture/performance refactor plan
 (`.trae/documents/dcc-architecture-performance-refactor-plan.md`, W01–W54, C0–C9) is closed and
-audited against its §9: **9 of 13 clauses pass outright, 1 (frames) closes on the enforced ratchet
+audited against its 第 9 节: **9 of 13 clauses pass outright, 1 (frames) closes on the enforced ratchet
 gate, 2 (the allocator shares) are not met on the kernel-TU reading, and the SQLite RSS clause
 cannot be measured on this machine**. Image **#127** (291 916 488 B, sha256 `a3695f9c…`) is the
 final artifact; it was produced by the final compiler (`bin/dcc-kernel`, md5 `075d9c49…`) and then
 validated read-only — gate tier 87 s to `/init`, target tier 90 s under `debug_pagealloc=on` +
 gzip, 8 kselftest collections (55 ok / 1 not ok across the seven that finished; rseq is
-scale-bound on two vCPUs, zero stack-class crashes), c9 matrix 7/7 rc=0. §8.18–§8.23 document the
+scale-bound on two vCPUs, zero stack-class crashes), c9 matrix 7/7 rc=0. 第 8.18–8.23 节 document the
 defects fixed and the audit itself; the four open items are written up as work items in the plan's
-§9.1. No kernel code has been rebuilt since 17:16 on 2026-11-26 (`find -newer vmlinux` over `.o`
+第 9.1 节. No kernel code has been rebuilt since 17:16 on 2026-11-26 (`find -newer vmlinux` over `.o`
 and `.a` returns nothing).
 
 **Status (2026-11-11).** The full-tree build, the objtool/ELF checks, the realmode comparison
 and the runtime/module closure are green, and the stress round is green as well: with `-smp 4`
 plus a virtio-net device the dcc-built kernel and the gcc-built baseline print the same
 **26** `RT|`/`MOD|` lines (`scripts/runtime_closure.sh --stress`: 7 passed, 0 failed). The
-4-vCPU init stack runs close to its guard page; the measured rate is in the first bullet of §7. Every
+4-vCPU init stack runs close to its guard page; the measured rate is in the first bullet of 第 7 节. Every
 object in `/root/pvh-lmc3` was produced by the current compiler identity — the audit of all
-4 612 `.cmd` files finds no gcc command line (§2). §5.59, a runtime `offsetof` defect that the
+4 612 `.cmd` files finds no gcc command line (第 2 节). 第 5.59 节, a runtime `offsetof` defect that the
 kernel itself exposed, is fixed and the affected objects were rebuilt.
 
 **`allmodconfig` is a separate track: the build is green and the image reaches user space.** Everything
-above — and §1–§7 — is the `localmodconfig` baseline. Round 23 (2026-11-20, 11 h 53 min) was a clean
+above — and 第 1–7 节 — is the `localmodconfig` baseline. Round 23 (2026-11-20, 11 h 53 min) was a clean
 from-scratch build of the stress configuration: 26 175 `CC`, 2 848 `LD`, 26 377 objects,
 **0** dcc failures, **0** modpost errors and a complete 318 959 560 B `vmlinux`; that image still
-stopped at 5.27 s in `__srcu_check_read_flavor` (§8.2). The boot blockers were then worked off one
+stopped at 5.27 s in `__srcu_check_read_flavor` (第 8.2 节). The boot blockers were then worked off one
 by one — lockdep/Landlock/UBSan, the KCOV `trace-cmp` wrapper, the PID 1 stack and the x86 BPF JIT
-(§8.3–§8.11) — so §8.12 reaches `Run /init as init process` and §8.13 removes the last `ftrace`
-self-recursion. A fresh full rebuild of the whole tree from one compiler identity (§8.14, 25 519
+(第 8.3–8.11 节) — so 第 8.12 节 reaches `Run /init as init process` and 第 8.13 节 removes the last `ftrace`
+self-recursion. A fresh full rebuild of the whole tree from one compiler identity (第 8.14 节, 25 519
 `CC`, 0 gcc trap hits, 67 205 `.cmd` audited) boots and runs `kselftest`: **37 of 65 tests pass
 (57.8 %)**, 10 fail and 17 crash or hang. Round history and every defect fixed on the way are in
-**§8**.
+**第 8 节**.
 
 The round-23 log and image were re-audited and the boot test re-run on 2026-11-21 without
-rebuilding (§8.3). The build is confirmed complete (26 175 `CC`, 0 dcc failures, 0 `make`
+rebuilding (第 8.3 节). The build is confirmed complete (26 175 `CC`, 0 dcc failures, 0 `make`
 errors, log ends in `OBJCOPY vmlinux`); the boot fault reproduced unchanged. The same run
 surfaced three dcc conformance defects that do not panic on their own but hide kernel
 self-checks: lockdep disables itself at 0.020 s on an uninitialized stack `lockdep_map`,
@@ -43,17 +43,17 @@ Landlock skips its errata table because dcc does not define the `__has_include` 
 UBSan reports four false shifts on `(_Bool)ss->fork << ss->id` in `cgroup_init_subsys`.
 
 All five defects from that round are now fixed in the compiler (the lockdep one was a dropped
-`&"string"` static initializer, not a stack-lifetime bug; §8.4) and the affected objects were
+`&"string"` static initializer, not a stack-lifetime bug; 第 8.4 节) and the affected objects were
 rebuilt. The boot now runs with lockdep enabled, Landlock initialised and zero UBSan reports.
 
 The `-ENOTDIR` devtmpfs mount failure was then traced to a **miscompiled KCOV `trace-cmp`
-wrapper** in dcc, not to the kernel. With the wrapper fixed (§8.5), the affected objects were
+wrapper** in dcc, not to the kernel. With the wrapper fixed (第 8.5 节), the affected objects were
 rebuilt again and `devtmpfs: initialized` now appears at 10.328 s. `cargo test --release --lib`
 is green again (2 632 passed, 0 failed, 2 ignored) after correcting the stale
 `parse_minimal_rel_object` expectation.
 
 What remained was a **16 KB task-stack guard-page hit** in PID 1 (`swapper/0`, CPU 0),
-followed by a `#DF` double-fault loop. §8.6 analyses it with the dcc frame-pointer chain: the
+followed by a `#DF` double-fault loop. 第 8.6 节 analyses it with the dcc frame-pointer chain: the
 first overflow used 16 616 B over 47 frames. Nine frame-plan / inliner defects were fixed
 (scalar statement-expression sret over-reservation, complex-rvalue band sizing and gating,
 legacy VLA sret charges, the switch range slot, `&p->field` rejecting expression inlining,
@@ -65,20 +65,20 @@ legacy VLA sret charges, the switch range slot, `&p->field` rejecting expression
 The boot now stops on two **unrelated** defects: the ftrace startup self-test livelocks in the
 int3/text-poke machinery (default cmdline, 9.85 s), and with that self-test skipped
 (`initcall_blacklist=init_trace_selftests`) the x86 BPF JIT reports `unknown opcode 00` and
-`ptp_classifier_init()` hits `BUG_ON` (10.9 s). Details and evidence are in §8.7.
+`ptp_classifier_init()` hits `BUG_ON` (10.9 s). Details and evidence are in 第 8.7 节.
 
 **Latest round (2026-11-22).** A resumed full-tree build stopped at modpost with
 `__cmpxchg_wrong_size` undefined in `usb_f_fs.ko`. The cause was a hole in branch folding: a
 constant `switch` sitting inside the *selector* of another `switch` (i.e. `switch (cmpxchg(...))`
-after inlining) was never visited. One line in `fold_branches_stmt` fixes it (§8.11). With that,
+after inlining) was never visited. One line in `fold_branches_stmt` fixes it (第 8.11 节). With that,
 the whole tree compiles with 0 dcc failures and the build produces a **287 589 032 B `vmlinux`**
 plus 10 865 `.ko`; the only remaining failures are the 20 `arch/x86/boot/*.c` files that need the
-`-m16` C backend (§4.4, §7), so `bzImage` is still out of reach on this route. The new `vmlinux`
-boots to `/init` and passes the in-kernel trace selftests (§8.11).
+`-m16` C backend (第 4.4 节, 第 7 节), so `bzImage` is still out of reach on this route. The new `vmlinux`
+boots to `/init` and passes the in-kernel trace selftests (第 8.11 节).
 
 **Latest round (2026-11-23).** The `allmodconfig` boot now reaches **user space**: `Run /init as
 init process`, `/proc` + `/sys` mounted, `uname` served, clean power-off — single-CPU and, with
-two more flags, `-smp 2` as well (§8.12). Four more dcc defects were fixed on the way: a 16-bit
+two more flags, `-smp 2` as well (第 8.12 节). Four more dcc defects were fixed on the way: a 16-bit
 `C7 /0` immediate width (`movw $imm, %gs:(%r11)` emitted 4 bytes, the two extra zeros decoded as
 `add %al,(%rax)` and faulted on the guard/zero page right after `/init`), self-referential `static`
 local initialisers inside statement-expression macros, scalar→`transparent_union` argument passing
@@ -87,21 +87,21 @@ mis-answers that kept FORTIFY warning on pointer-array elements and flexible-arr
 Two boot-time caveats remain and are *not* compiler defects: `debug_pagealloc=off` (with
 `DEBUG_PAGEALLOC` on, the PID 1 ACPI/sysfs chain (11 744 B) plus a timer-IRQ scheduling/lockdep
 chain (4 504 B) leaves 136 B of the 16 KB task stack, and the next `lock_acquire` prologue (392 B)
-lands in the guard page — the frame-size gap of §8.10) and `sched_proxy_exec=0` (upstream
+lands in the guard page — the frame-size gap of 第 8.10 节) and `sched_proxy_exec=0` (upstream
 experimental proxy execution; lockdep flags a real `rq->__lock` / `p->blocked_lock` ABBA inside
 `find_proxy_task` and the boot stalls).
 
-**Same day, second round (§8.13).**  The remaining `ftrace` blocker is fixed as well: dcc treated
+**Same day, second round (第 8.13 节).**  The remaining `ftrace` blocker is fixed as well: dcc treated
 `-mfentry` (which kbuild leaves on files whose rule removes `-pg`, e.g. `arch/x86/kernel/ftrace.o`)
 as "instrument this TU", so `ftrace_graph_func()` called itself through its own entry hook and
 enabling `function_graph` recursed into a double fault.  `-mfentry` now requires `-pg`, matching
 GCC; the 16 affected objects were rebuilt and the in-kernel selftests now pass every tracer up to
 and including `wakeup_dl`, with the `function_graph` phase running the tracer (the phase itself is
-cut short only by the tracing overhead of this debug configuration, §8.13).  The `function_graph`
+cut short only by the tracing overhead of this debug configuration, 第 8.13 节).  The `function_graph`
 tracer is verified end-to-end from user space: `echo function_graph > current_tracer` (which used
 to hang) now completes, a workload is traced and the initramfs powers the machine off.
 
-**Same day, third round (§8.14).**  The tree was rebuilt from a single compiler identity (39 342
+**Same day, third round (第 8.14 节).**  The tree was rebuilt from a single compiler identity (39 342
 stale objects purged, 25 519 `CC`, final `make` `rc=0`, 0 gcc trap hits, 67 205 `.cmd` audited) and
 `kselftest` was run on the result: **37 of 65 tests pass (57.8 %)**, 10 fail, 17 crash (kernel
 panic, hang or 16 KB stack guard page) and 1 skips.  Two build-side defects surfaced on the way:
@@ -116,7 +116,7 @@ round-23 mixed image (different sites: `poll_freewait` NULL deref vs `lock_acqui
 
 | Item | Value |
 |---|---|
-| dcc | this repository at 2026-11-12 (§5.59 + §5.60); `cargo build --release -j2` → `target/release/dcc` |
+| dcc | this repository at 2026-11-12 (第 5.59 节 + 第 5.60 节); `cargo build --release -j2` → `target/release/dcc` |
 | Kernel | Linux 7.1.0, pristine source tree `/root/linux-pvh-src` (no git metadata, no local patches) |
 | Config | `localmodconfig` seeded from `defconfig`, then `PVH=y`, `SUSPEND=n`, `HIBERNATION=n`, `ACPI_SLEEP=n`, `IA32_EMULATION=n`, `COMPAT=n` |
 | Build dir | out-of-tree `O=/root/pvh-lmc3` (3 005 objects, 4 612 `.cmd`); after the cold round only incremental rounds — no `make clean` |
@@ -179,7 +179,7 @@ The empty-tree rebuilds after each fix round (`-j3`) took 1:21–2:34 and produc
 171 245 152–171 376 200 B images.
 
 After each compiler fix the cycle was an incremental one — rebuild the affected subsystems,
-relink, boot — never a clean rebuild. The round that carries §5.48–§5.50 recompiled 2 937
+relink, boot — never a clean rebuild. The round that carries 第 5.48–5.50 节 recompiled 2 937
 objects (`-j4`, 2 h 50 min) and produced a 164 796 160 B `vmlinux` with 0 objtool errors;
 the two rounds after it touched 85 and 319 objects.
 
@@ -214,22 +214,22 @@ The judge is the serial console reaching `DCC kernel: init reached successfully`
 
 | image | compiler carries | first stop | diagnosed as |
 |---|---|---|---|
-| kbuild18, empty tree | §5.14–§5.36 | SMP up, `kdevtmpfs` running (2.757 s), then `#PF` walking an empty `hlist_nulls` bucket | §5.37 |
-| incremental, image carries §5.37 | +§5.37 | past the `hlist_nulls` walk, then `#PF` at `dev_net(NULL)` | §5.38 |
-| incremental, image carries §5.38 | +§5.38 | reached the `serial8250` initcalls, `TASK stack guard page was hit` at 2.048 s (16 KB init stack) | §5.39 |
-| kbuild19, empty tree | §5.14–§5.39 | did not link: `arch/x86/kernel/fpu/bugs.c` died with `E0311` (four x87 memory operands had no encoder) | §5.40 |
-| kbuild20, empty tree | §5.14–§5.40 | **hang** right after `mem auto-init: stack:all(zero), heap alloc:off, heap free:off` (14:35, QEMU killed by the 45 s timeout). gdb on the stub: `__free_pages_prepare(page=0xffffea0000000000, order=0, …)` entered again and again from `__free_pages_core+0x246` — PFN 0 re-freed forever inside `memblock_free_all()` | §5.41 |
-| kbuild21, empty tree | §5.14–§5.41 | `BUG: TASK stack guard page was hit at ffffc9000000ffe8` at 4.002 s, `RIP: decay_load+0xc` (`sub rsp,0xa0` then the first `push`), RSP `ffffc9000000fff8` — the 16 KB task stack was **8 bytes short** at that instant; the chain below is the scheduler's `decay_load → ___update_load_sum → __update_load_avg_se → set_next_entity → pick_next_task_fair → __schedule` | §5.42 (frames) |
-| kbuild22, empty tree | §5.14–§5.42 | `loop_init → loop_add → device_add_disk`: `#PF` at `add_disk_fwnode+0x6c`, address `0x10`. gdb on the stub: `__alloc_disk_node` stored the queue at `disk=0xffff888000b96400 +0x50`, but `add_disk_fwnode` was entered with `disk=0xffff888000b96560` (+0x160) and `queue=(nil)` — `__blk_mq_alloc_disk` returned `disk+0x160` | §5.44 |
-| kbuild23, empty tree | §5.14–§5.44 | past the loop block-device registration, then `#PF` at `ata_lookup_timeout_table+0x62`, address `0xa1ec`, `Comm: scsi_eh_1` (first libata EH command); a later `general protection fault … non-canonical address 0xfffc43ff90eab168` in `seq_create_client1+0x78f` follows the first Oops — a **separate** defect, `clienttab[client->number = c] = client` scaling the lvalue address, see §5.47 — and init dies with `Attempted to kill init! exitcode=0x0000000b`. The `ata_eh_cmd_timeout_table[].commands` slots held `{0xec,0xa1}` as an integer (0xa1ec) with no relocation | §5.46, §5.47 |
-| kbuild24, empty tree | §5.14–§5.47 | three Oops on the boot path: `__ata_scsi_queuecmd+0xb3d` (4-byte write to `0x5c`), `alloc_thread_stack_node+0x8f` (`CR2=0x2d`), `scsi_eh_scmd_add+0x445` (`CR2=0xe0`) | §5.48, §5.49 |
-| full rebuild carrying §5.48–§5.49 | +§5.48, §5.49 | `__ata_scsi_queuecmd` still faults, now on `rq->tag` read at offset 0 (`*(int*)rq`) | §5.50 |
-| incremental (85 TUs: `block`, `ata`, `scsi`, `cdrom`) carrying §5.50 | +§5.50 | **`Run /init as init process` at 10.16 s** — first image past the whole boot path; `/init` then fails to exec with `-7` | open |
+| kbuild18, empty tree | 第 5.14–5.36 节 | SMP up, `kdevtmpfs` running (2.757 s), then `#PF` walking an empty `hlist_nulls` bucket | 第 5.37 节 |
+| incremental, image carries 第 5.37 节 | +第 5.37 节 | past the `hlist_nulls` walk, then `#PF` at `dev_net(NULL)` | 第 5.38 节 |
+| incremental, image carries 第 5.38 节 | +第 5.38 节 | reached the `serial8250` initcalls, `TASK stack guard page was hit` at 2.048 s (16 KB init stack) | 第 5.39 节 |
+| kbuild19, empty tree | 第 5.14–5.39 节 | did not link: `arch/x86/kernel/fpu/bugs.c` died with `E0311` (four x87 memory operands had no encoder) | 第 5.40 节 |
+| kbuild20, empty tree | 第 5.14–5.40 节 | **hang** right after `mem auto-init: stack:all(zero), heap alloc:off, heap free:off` (14:35, QEMU killed by the 45 s timeout). gdb on the stub: `__free_pages_prepare(page=0xffffea0000000000, order=0, …)` entered again and again from `__free_pages_core+0x246` — PFN 0 re-freed forever inside `memblock_free_all()` | 第 5.41 节 |
+| kbuild21, empty tree | 第 5.14–5.41 节 | `BUG: TASK stack guard page was hit at ffffc9000000ffe8` at 4.002 s, `RIP: decay_load+0xc` (`sub rsp,0xa0` then the first `push`), RSP `ffffc9000000fff8` — the 16 KB task stack was **8 bytes short** at that instant; the chain below is the scheduler's `decay_load → ___update_load_sum → __update_load_avg_se → set_next_entity → pick_next_task_fair → __schedule` | 第 5.42 节 (frames) |
+| kbuild22, empty tree | 第 5.14–5.42 节 | `loop_init → loop_add → device_add_disk`: `#PF` at `add_disk_fwnode+0x6c`, address `0x10`. gdb on the stub: `__alloc_disk_node` stored the queue at `disk=0xffff888000b96400 +0x50`, but `add_disk_fwnode` was entered with `disk=0xffff888000b96560` (+0x160) and `queue=(nil)` — `__blk_mq_alloc_disk` returned `disk+0x160` | 第 5.44 节 |
+| kbuild23, empty tree | 第 5.14–5.44 节 | past the loop block-device registration, then `#PF` at `ata_lookup_timeout_table+0x62`, address `0xa1ec`, `Comm: scsi_eh_1` (first libata EH command); a later `general protection fault … non-canonical address 0xfffc43ff90eab168` in `seq_create_client1+0x78f` follows the first Oops — a **separate** defect, `clienttab[client->number = c] = client` scaling the lvalue address, see 第 5.47 节 — and init dies with `Attempted to kill init! exitcode=0x0000000b`. The `ata_eh_cmd_timeout_table[].commands` slots held `{0xec,0xa1}` as an integer (0xa1ec) with no relocation | 第 5.46 节, 第 5.47 节 |
+| kbuild24, empty tree | 第 5.14–5.47 节 | three Oops on the boot path: `__ata_scsi_queuecmd+0xb3d` (4-byte write to `0x5c`), `alloc_thread_stack_node+0x8f` (`CR2=0x2d`), `scsi_eh_scmd_add+0x445` (`CR2=0xe0`) | 第 5.48 节, 第 5.49 节 |
+| full rebuild carrying 第 5.48–5.49 节 | +第 5.48 节, 第 5.49 节 | `__ata_scsi_queuecmd` still faults, now on `rq->tag` read at offset 0 (`*(int*)rq`) | 第 5.50 节 |
+| incremental (85 TUs: `block`, `ata`, `scsi`, `cdrom`) carrying 第 5.50 节 | +第 5.50 节 | **`Run /init as init process` at 10.16 s** — first image past the whole boot path; `/init` then fails to exec with `-7` | open |
 | incremental (`fs`, `init`) carrying all of the above | same | `Run /init as init process` at 10.42 s, `/init` exec returns `-7` again | open |
-| full rebuild (kbuild26) carrying §5.51–§5.57 | +§5.51–§5.57 | `/init` runs: 8 of the 9 `RT\|` tests pass, `RT\|ext4\|FAIL:mount` — `JBD2: no valid journal superblock found`; the whole `MOD\|` panel is green | §5.58 |
-| incremental (46 TUs: `fs/jbd2`, `fs/ext4`) carrying §5.58 | +§5.58 | `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`; all **21** `RT\|`/`MOD\|` lines (the panel size at that time — the stress layer added five, §4.3 last row) are byte-identical to the gcc-built kernel (same `.config`, `scripts/runtime_closure.sh --compare`: PASS 21/21) | — |
-| full rebuild (kbuild27, 2 922 CC, one compiler identity) carrying §5.51–§5.58 | +§5.51–§5.58 | `Run /init as init process` → `RT\|basic` … `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`, `RT\|status\|0`; `configs.ko` and `hello.ko` rebuilt by the same compiler (`insmod`, proc read, `lsmod`, `dmesg`, `rmmod`, resident) → `MOD\|done`; the 21 `RT\|`/`MOD\|` lines are again byte-identical to the gcc-built kernel | — |
-| incremental 2026-11-11 (fib_trie, arp, eth, virtio-net, kernel/{events,cgroup}, `*_sockglue`, …) carrying §5.59/§5.60 | +§5.59, §5.60 | `-smp 4` + virtio-net: `RT\|smp\|online=4`, `RT\|sched\|8x20000=160000`, `RT\|threads\|4x20000=80000`, `RT\|net\|eth0 arp-complete`, `RT\|blk\|256KiB fsync 4x64KiB`, `RT\|exit\|0`, `RT\|status\|0`; all **26** `RT\|`/`MOD\|` lines byte-identical to the gcc-built kernel (`--stress`: 7 passed, 0 failed, 0 panic on either side) | — |
+| full rebuild (kbuild26) carrying 第 5.51–5.57 节 | +第 5.51–5.57 节 | `/init` runs: 8 of the 9 `RT\|` tests pass, `RT\|ext4\|FAIL:mount` — `JBD2: no valid journal superblock found`; the whole `MOD\|` panel is green | 第 5.58 节 |
+| incremental (46 TUs: `fs/jbd2`, `fs/ext4`) carrying 第 5.58 节 | +第 5.58 节 | `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`; all **21** `RT\|`/`MOD\|` lines (the panel size at that time — the stress layer added five, 第 4.3 节 last row) are byte-identical to the gcc-built kernel (same `.config`, `scripts/runtime_closure.sh --compare`: PASS 21/21) | — |
+| full rebuild (kbuild27, 2 922 CC, one compiler identity) carrying 第 5.51–5.58 节 | +第 5.51–5.58 节 | `Run /init as init process` → `RT\|basic` … `RT\|ext4\|magic roundtrip umount`, `RT\|exit\|0`, `RT\|status\|0`; `configs.ko` and `hello.ko` rebuilt by the same compiler (`insmod`, proc read, `lsmod`, `dmesg`, `rmmod`, resident) → `MOD\|done`; the 21 `RT\|`/`MOD\|` lines are again byte-identical to the gcc-built kernel | — |
+| incremental 2026-11-11 (fib_trie, arp, eth, virtio-net, kernel/{events,cgroup}, `*_sockglue`, …) carrying 第 5.59 节/第 5.60 节 | +第 5.59 节, 第 5.60 节 | `-smp 4` + virtio-net: `RT\|smp\|online=4`, `RT\|sched\|8x20000=160000`, `RT\|threads\|4x20000=80000`, `RT\|net\|eth0 arp-complete`, `RT\|blk\|256KiB fsync 4x64KiB`, `RT\|exit\|0`, `RT\|status\|0`; all **26** `RT\|`/`MOD\|` lines byte-identical to the gcc-built kernel (`--stress`: 7 passed, 0 failed, 0 panic on either side) | — |
 
 The `WARNING … kernel/module/main.c:1723 at __layout_sections` printed when `configs.ko` is
 inserted is **not** a dcc diagnostic: the gcc-built kernel prints the same warning
@@ -251,57 +251,57 @@ include build-generated headers (`generated/autoconf.h`, `generated/asm-offsets.
 
 ### 4.5 dcc's own test cases
 
-Both targets were re-run on the final compiler carrying §5.59 + §5.60 + §5.61 (2026-11-12):
+Both targets were re-run on the final compiler carrying 第 5.59 节 + 第 5.60 节 + 第 5.61 节 (2026-11-12):
 `cargo test --release --test integration -- --test-threads=2` logged
 **integration 1 376 passed, 0 failed** (6 ignored, 66.4 s), and
 `cargo test --release --lib -j2 -- --test-threads=2` logged
 **lib 2 613 passed, 0 failed** (2 ignored, 1.6 s, log `logs/cargo_test_lib_final.log`). The
-integration cases added since the previous full run are the §5.59 `offsetof` and §5.60
-nested-guard fixtures plus the §5.61 register-asm observability case. The previous full run (2026-11-07, compiler of §5.18, log `logs/cargo_test_ssa_width.log`) logged
+integration cases added since the previous full run are the 第 5.59 节 `offsetof` and 第 5.60 节
+nested-guard fixtures plus the 第 5.61 节 register-asm observability case. The previous full run (2026-11-07, compiler of 第 5.18 节, log `logs/cargo_test_ssa_width.log`) logged
 **4 054 passed, 8 ignored, 1 failed** — lib 2 607/0 (two ignored), integration 1 332/0 (six
 ignored), `errors` 26/0, `disasm_snapshot` 1/0, `g10_snapshot_baseline` 1/0. The single failure
 is the pre-existing `cpp_abi_eh_group` (six C++ zero-cost-EH fixtures die with a signal;
-identical before this cycle and not on the kernel path). Every defect in §5 carries a regression
+identical before this cycle and not on the kernel path). Every defect in 第 5 节 carries a regression
 case, most of them a C fixture checked against gcc at `-O0/-O1/-O2/-O3`.
 
 Product fingerprints were re-frozen when frame layout legitimately moved: 34 disassembly
 snapshots under `tests/disasm_snapshots_x86_64/` and the five `tests/fixtures/g10_*.sha256`
 baselines. With numbers and padding normalised away, all 34 instruction streams hash identical
-to their previous content, so only frame sizes moved (§5.12).
+to their previous content, so only frame sizes moved (第 5.12 节).
 
 `scripts/torture_test.sh all` (the pre-commit test-case script): **3 704 passed, 0 failed,
 0 skipped** (`logs/torture_full_2026-11-12.log`, 2026-11-12 — the compiler carrying
-§5.59 + §5.60 + §5.61).
+第 5.59 节 + 第 5.60 节 + 第 5.61 节).
 This is the first full run with an empty `tests/skip/torture_skip.txt`: `920521-1` is judged
 the way `{ dg-do compile }` is (assembly generation with `-S`, not gas acceptance; gcc's own
 `-c` is rejected by gas for the same fictitious mnemonics), `mipscop-1..4` carry
 `{ target mips*-*-* }` so they are `na` on x86_64 exactly as in GCC's testsuite, and
 `asmgoto-5` passes now that unobservable `register asm("rN")` bindings are ordinary locals
-(§5.61). Nine target-specific compile cases in total are `na` and are outside the total
+(第 5.61 节). Nine target-specific compile cases in total are `na` and are outside the total
 (`s390x`/`vms`, `mips` ×4, `ia64`, `powerpc` ×2, `arm`/`aarch64`); the earlier 3 707/0/6 line
 (2026-11-07) came from the skip list.
 
-On the compiler carrying §5.48–§5.50 the lib suite is green again (**2 610 passed, 0 failed**)
+On the compiler carrying 第 5.48–5.50 节 the lib suite is green again (**2 610 passed, 0 failed**)
 and the three new cases (`statement_expression_has_its_own_scope`,
 `inline_param_uses_declared_param_type`, `inline_result_uses_declared_return_type`) pass at all
 four `-O` levels. Those three are inline-source cases rather than `tests/fixtures/` files: each
 one is a 20-line shape of the kernel expansion that failed, and the third needs a `noinline`
 control function to contrast against.
 
-The compiler carrying §5.51 adds `bitfield_init_list_uses_rmw_band`
+The compiler carrying 第 5.51 节 adds `bitfield_init_list_uses_rmw_band`
 (`tests/fixtures/c/bitfield_init_list_slots.c`), and the 12-name `bitfield` filter of the
 integration suite passes as a group.
 
-New cases in the §5.52–§5.58 round:
+New cases in the 第 5.52–5.58 节 round:
 `codegen::x86_64::insn::tests::bswap_reg_basic` (byte encodings `41 0F C8` / `41 0F CD` / `49 0F C8`
 plus the `gas_text`), `const_eval::tests::eval_int_lit_strips_suffix_in_every_radix`, and the fixture
 `tests/fixtures/c/bswap_high_reg_rex_b.c` cross-checked against gcc at `-O0/-O1/-O2/-O3`
 (`c_bswap_high_reg_rex_b_gcc_cross_check`).
 
-§5.59 adds `c_offsetof_runtime_subscript_gcc_cross_check`
+第 5.59 节 adds `c_offsetof_runtime_subscript_gcc_cross_check`
 (`tests/fixtures/c/offsetof_runtime_subscript.c`), also run at all four `-O` levels against gcc.
 
-§5.60 adds `nested_guard_same_name_slots_distinct_matches_gcc`
+第 5.60 节 adds `nested_guard_same_name_slots_distinct_matches_gcc`
 (`tests/fixtures/c/nested_guard_slots_distinct.c`): two- and three-level nested for-init guards,
 a for-init guard shadowing a block local, and two guards on the same object, at all four `-O`
 levels against gcc.
@@ -418,15 +418,15 @@ largest consumer (`malloc`/`_int_malloc`/`_int_free`/`unlink_chunk`/`malloc_cons
 `memmove` ≈ **27 %**) and `Expr`/`Stmt` clone+drop ≈ **11 %**; the hottest `dcc::` routine is
 `ast_gvn::walk_expr_addr_of` at 2.1 %.
 
-> **Correction (2026-11-26, report §8.23.4)**: the 27 %/11 % pair above is wrong — it is the
+> **Correction (2026-11-26, report 第 8.23.4 节)**: the 27 %/11 % pair above is wrong — it is the
 > profile's first and third lines (`SipHasher::write` 27.87 %, `do_user_addr_fault` 10.84 %). The
 > real malloc family in the same report is **0.53 pts** and clone+drop **0.06 pts**: the torture60
 > profile is dominated by process start-up, pipe writes and page faults, not by optimisation. The
-> allocator only becomes a real cost centre on kernel TUs (51.30 % malloc / 10.86 % clone, §8.23.4).
+> allocator only becomes a real cost centre on kernel TUs (51.30 % malloc / 10.86 % clone, 第 8.23.4 节).
 
 Conclusions, in order of measured payoff: (1) stop cloning the AST per pass and share one
 escape/alias fact set — that attacks the allocator and clone shares together (0.53 pts / 0.06 pts on
-this corpus, 51 %/11 % on kernel TUs, §8.23.4); (2) gate the inert passes on
+this corpus, 51 %/11 % on kernel TUs, 第 8.23.4 节); (2) gate the inert passes on
 a cheap precondition rather than delete them — `fold_constants`, `fold_constant_branches` and
 `eliminate_unreachable` are load-bearing for the kernel's compile-time-size traps even at 0–2/60
 here. The numbers are corpus-bound (60 small torture units) and re-derivable with
@@ -465,7 +465,7 @@ Each row has a regression case in the dcc suite (fixture and case name are in th
 | 38 | `PreservedDecl` initialisers read homes by base name while SSA liveness only saw instruction uses; two parameters shared a register | liveness expands base-name readers to every version of that base |
 | 39 | a speculatively inlined 672 B local pushed `do_one_initcall`'s frame to 1 792 B; four frame-economy defects surfaced while measuring it | inline gate on the largest local (256 B), direct binding of read-only parameters, dead-declaration pruning, fix of the double-counted variable band, static `"m"` printed as `sym(%rip)` |
 | 40 | x87 inline asm had no RIP-relative form, no REX.B on memory operands, and one ESC table per mnemonic family (`fpu/bugs.c` did not build) | encoder rewritten from GAS's table, operand-kind and size aware |
-| 41 | §5.39's "a read-only parameter may bind straight to the caller's lvalue" did not look at `asm`: `__ffs(word)`'s `"=r"(word)` output wrote through to the caller's `start`, so `__free_pages_memory` (mm/memblock.c) re-freed the same page forever and the boot hung right after `mem auto-init` | the direct-bind gate also asks `asm_written_roots_of` — asm/asm-goto outputs and memory-constrained inputs; the expression-inline path refuses the same shapes through `needs_slot` |
+| 41 | 第 5.39 节's "a read-only parameter may bind straight to the caller's lvalue" did not look at `asm`: `__ffs(word)`'s `"=r"(word)` output wrote through to the caller's `start`, so `__free_pages_memory` (mm/memblock.c) re-freed the same page forever and the boot hung right after `mem auto-init` | the direct-bind gate also asks `asm_written_roots_of` — asm/asm-goto outputs and memory-constrained inputs; the expression-inline path refuses the same shapes through `needs_slot` |
 
 ### 5.42 Callee-saved save area is demand-driven: `hdr = 16 + 8·cs + 8·temps`
 
@@ -541,7 +541,7 @@ operand as `(%reg)`, so the register must hold the address for the whole asm. Wh
 four were already holding live values the old fallback was `return 12`: `%r12` was
 handed out **without saving it**, and the binding step overwrote whatever lived there.
 
-kbuild22 died on exactly that (row in §4.3). `block/blk-mq.o::__blk_mq_alloc_disk`
+kbuild22 died on exactly that (row in 第 4.3 节). `block/blk-mq.o::__blk_mq_alloc_disk`
 ended in `… lock bts %rcx,(%r12); … mov %r12,%rax` — the function returned
 `disk + 0x160`, because `r12` had been loaded with `disk + 0x160` for the
 `set_bit(GD_OWNS_QUEUE, &disk->state)` operand. The gdb session on the stub pinned the
@@ -677,7 +677,7 @@ small, but the missing relocation is the defect.
 
 ### 5.47 An assignment used as a subscript scaled the lvalue's address, not the assigned value
 
-`sound/core/seq/seq_clientmgr.c` (the second Oops of the kbuild23 run, right after §5.46):
+`sound/core/seq/seq_clientmgr.c` (the second Oops of the kbuild23 run, right after 第 5.46 节):
 
 ```c
 clienttab[client->number = c] = client;
@@ -776,7 +776,7 @@ body returns a `void *` expression. Substituting the body made the call expressi
 `scsi_cmd_to_rq(cmd)->tag` had no member table to resolve against and the field was emitted at
 offset 0 — `list_head.next` read as the tag. `__ata_qc_from_tag()` indexed `ap->qcmd[]` with that
 value and returned NULL, and the same `qc->tag = qc->hw_tag = tag` wrote `0x5c` again (this is
-how the image carrying §5.48–§5.49 faulted).
+how the image carrying 第 5.48–5.49 节 faulted).
 
 Layout was ruled out with a probe compiled from libata-scsi's own `.cmd` line: `sizeof(struct
 request)` 0xf8, `sizeof(struct scsi_cmnd)` 0x128 and `offsetof(struct request, tag)` 0x20 are
@@ -788,14 +788,14 @@ non-inlined control is a `noinline` function of the same shape.
 
 ### 5.51 A bitfield initialiser list still rewrote through `-24`/`-32`/`-40(%r13)`
 
-The second defect the §5.42 header change exposed, found by the pre-commit torture gate
+The second defect the 第 5.42 节 header change exposed, found by the pre-commit torture gate
 (seven `execute/` failures, all `-O0`-only: `bf64-1.c`, `bitfld-5.c`, `pr110166-1.c`,
 `pr39339.c`, `pr78170.c`, `pr98366.c`, `20040307-1.c`). `aggregate.rs::gen_init_list_at`'s
 bitfield arm computes container address / old container / new value in three stack slots and
 they were written as literals `-24`, `-32`, `-40`.
 
 Those three cells are the callee-saved save area (`cs` slot *j* sits at `-(16+8·j)`, so
-`j = 1,2,3`). Before §5.42 all four slots were reserved unconditionally, so the path was
+`j = 1,2,3`). Before 第 5.42 节 all four slots were reserved unconditionally, so the path was
 harmless only when the function never actually held a pool register — the save/restore pair
 was `nop`-patched and the slot nobody read back. With `hdr = 16 + 8·cs + 8·temps` a function
 that holds no pool register has a 32 B header, so the same literals land **inside the
@@ -975,7 +975,7 @@ chain, dcc vs gcc frames: `__schedule` 528↔104, `pick_next_task_fair` 400↔12
 `set_next_entity` 320↔24, `__update_load_avg_se` 192↔32 B; `___update_load_sum` (288 B) and
 `rmqueue_pcplist` (400 B) do not exist as symbols in the gcc `vmlinux` at all. Deeper chain ×
 larger frames is what put the 16 KB task stack 8 bytes past its guard page in `kernel_init`'s
-PCI/ACPI path (`decay_load+0xc`, RSP `ffffc9000000fff8` — the flaky kbuild21 crash of §4.3).
+PCI/ACPI path (`decay_load+0xc`, RSP `ffffc9000000fff8` — the flaky kbuild21 crash of 第 4.3 节).
 
 Fix: the retry condition is "the arguments have side effects" (before or after the recursive
 descent), not "the arguments contain a forced call":
@@ -1076,7 +1076,7 @@ to the ordinary call path (fixture bit 64, unit test
 Evidence: with 46 TUs (`fs/jbd2`, `fs/ext4`) rebuilt by the fixed compiler the same image boots to
 `RT|ext4|magic roundtrip umount` and `RT|exit|0`, and all 21 `RT|`/`MOD|` lines of that panel
 are byte-identical to the gcc-built kernel (`scripts/runtime_closure.sh --compare`: PASS, 21/21).
-The panel has since grown to 26 lines with the stress layer (§4.3); the 26-line comparison is
+The panel has since grown to 26 lines with the stress layer (第 4.3 节); the 26-line comparison is
 the current judge.
 
 ### 5.59 A runtime `offsetof` subscript swallowed the member segment that followed it
@@ -1116,7 +1116,7 @@ where `offsetof_plan` runs; correctness beats the lost SSA pass.
 
 Evidence: the rebuilt object reports `TNEW0 … size=56` (bits=1) and `size=72` (bits=2), every
 child slot starts `NULL`, `RT|net|eth0 arp-complete` and `RT|exit|0` are reached, and the
-`--stress` round is byte-identical to gcc (26 lines, §4.3). Regression case:
+`--stress` round is byte-identical to gcc (26 lines, 第 4.3 节). Regression case:
 `tests/fixtures/c/offsetof_runtime_subscript.c`
 (`c_offsetof_runtime_subscript_gcc_cross_check`, gcc cross-check at `-O0/-O1/-O2/-O3`,
 exit codes 1–6 name the failing shape).
@@ -1140,7 +1140,7 @@ scope. `rename_shadow_var_if` now holds the common rename and skips `extern` dec
 name a global rather than a new object.
 
 Evidence: `RT|sched|8x20000=160000` and `RT|threads|4x20000=80000` are part of the 26-line
-stress panel and byte-identical to gcc (§4.3). Regression case
+stress panel and byte-identical to gcc (第 4.3 节). Regression case
 `tests/fixtures/c/nested_guard_slots_distinct.c`
 (`nested_guard_same_name_slots_distinct_matches_gcc`, `-O0`…`-O3`, exit codes 1/2/4/8 name the
 failing shape).
@@ -1167,7 +1167,7 @@ that *is* named by an asm operand still fails closed with `E0318`, and an unknow
 still fails with `E0316`.
 
 Evidence: `asmgoto-5.c` compiles at `-O0/-O1/-O2/-O3`; the full suite is green with an empty
-skip list (§4.5). Regression case
+skip list (第 4.5 节). Regression case
 `register_asm_binding_is_only_pinned_where_asm_can_observe_it` in `tests/integration/c_asm.rs`
 (file-scope + local `r13` demotion at `-O0`/`-O2`, the asm-referenced `r13` still `E0318`, and a
 14-binding asm-goto pressure shape at `-O2`/`-O3`).
@@ -1355,7 +1355,7 @@ Measured after the fix: `net/sctp/sm_statefuns.o` 46 s (cold include cache),
 (2^20 paths to the leaf) and asserts the leaf is collected exactly once; with the `done`
 gate disabled it reports 1048576 instead of 1.
 
-Two consequences for the build system, now written down in `kernel_build_guide.md` §5.6:
+Two consequences for the build system, now written down in `kernel_build_guide.md` 第 5.6 节:
 the include cache is keyed on the compiler binary by default, which invalidates all of
 `~/.dcc/cache` on every `cargo build` (≈46 s cold vs 0.8 s warm per kernel TU), so
 iterative rebuild scripts may set `DCC_INCLUDE_CACHE_NO_BINHASH=1` +
@@ -1443,7 +1443,7 @@ Fix: `mknod /dev/null c 1 3 && chmod 666 /dev/null`, then
 `make olddefconfig syncconfig` (verified: a 4 MB `dd` leaves the size at 0, and `KASAN`
 returns to `auto.conf`). `run15.sh` now asserts that `/dev/null` is a character device and
 that the surviving options are still in `auto.conf` before it starts, and fails with
-`rc=3` otherwise (`kernel_build_guide.md` §5.10/§5.11).
+`rc=3` otherwise (`kernel_build_guide.md` 第 5.10 节/第 5.11 节).
 
 ### 5.72 Macro arguments were rebuilt byte-by-byte, so any non-ASCII argument became mojibake
 
@@ -1460,7 +1460,7 @@ Two independent bugs sat behind it:
    re-encoded on the way back out: the 5-byte `u'Ä'` became the 7-byte `u'Ã„'`. `dcc -E`
    showed it directly, and the token span length (7 instead of 5) came from the same
    mangled text.
-2. The `tail_call` parenthesis scanner (§5.70) recognised a character literal only when
+2. The `tail_call` parenthesis scanner (第 5.70 节) recognised a character literal only when
    the preceding byte was **not** an identifier character — which is exactly what a
    `u`/`U`/`L` prefix is. So for `u'Ä'` the *closing* quote (preceded by the UTF-8
    continuation byte 0x84, not an identifier character) was taken as a new literal
@@ -1583,19 +1583,19 @@ readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 # 5. boot — the judge is "Run /init as init process" on the serial console
 KERNEL_TREE=$TREE BUILD=$BUILD bash scripts/kernel_pvh_verify.sh --boot
 
-# 5b. runtime closure (§4.3): initramfs + ext4 image + module panel, then the gcc baseline
+# 5b. runtime closure (第 4.3 节): initramfs + ext4 image + module panel, then the gcc baseline
 bash scripts/build_runtime_initramfs.sh        # runtime.cpio.gz + rt-ext4.img
 bash scripts/runtime_closure.sh --modules      # configs.ko (multi-file) + hello.ko, dcc + modpost
 bash scripts/runtime_closure.sh --gcc-build    # /root/pvh-gcc-rt, same .config, gcc SDK
 bash scripts/runtime_closure.sh --stress       # -smp 4 + virtio-net, both kernels, cmp 26/26
 bash scripts/runtime_closure.sh --audit        # every .cmd must name the dcc wrapper, not gcc
 
-# 6. the §5.11 reproducer as a check (gcc here is a comparison baseline, not a build tool)
+# 6. the 第 5.11 节 reproducer as a check (gcc here is a comparison baseline, not a build tool)
 bash scripts/kernel_cc_asm_repro.sh
 #   gcc -O2 : fail=0 ok=1 v=3 rc=0
-#   dcc -O2 : fail=0 ok=1 v=3 rc=0   → 退出码 0 = 缺陷已修；非 0 就是 §5.11 回来了
+#   dcc -O2 : fail=0 ok=1 v=3 rc=0   → 退出码 0 = 缺陷已修；非 0 就是 第 5.11 节 回来了
 
-# 7. the frame histogram of §5.12 (same 120 objects, prologue `sub rsp` only)
+# 7. the frame histogram of 第 5.12 节 (same 120 objects, prologue `sub rsp` only)
 bash scripts/kernel_frame_hist.sh "$BUILD"        # 0x20 / 0x60 dominate (was 0x140…0x1b0)
 bash scripts/kernel_frame_hist.sh /root/pvh-gcc-ref # 0x8…0x50 dominate
 
@@ -1614,37 +1614,37 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
   boot line.** A dcc-built image reaches `Run /init as init process`, runs the 17 `RT|` lines
   (`RT|basic` … `RT|ext4|magic roundtrip umount`, `RT|net|eth0 arp-complete`, `RT|exit|0`) plus
   the 9 `MOD|` lines, and all 26 are byte-identical to the gcc-built kernel — including the
-  `-smp 4` + virtio-net round (§4.3). The comparison is on those lines, not on the whole dmesg:
+  `-smp 4` + virtio-net round (第 4.3 节). The comparison is on those lines, not on the whole dmesg:
   timings, addresses and banner strings differ by construction. With `-smp 4` the 16 KiB init
   stack is close to its guard page: 1 of 7 consecutive boots died in the `virtio_blk` probe
   chain (`__zone_watermark_unusable_free` entered with RSP = stack base), while the other 6
-  produced the full panel and the gcc kernel never hit it. That is frame economy (§5.12), not
+  produced the full panel and the gcc kernel never hit it. That is frame economy (第 5.12 节), not
   a semantic difference; the stable multi-core evidence is the 26-line panel above.
 * **Modules are verified out of tree only.** `make vmlinux` neither runs `modpost` nor links
   modules; `scripts/runtime_closure.sh --modules` builds `configs.ko` (multi-file) and `hello.ko`
   with the same compiler, `modpost` included, and the QEMU panel does `insmod` / proc read /
   `lsmod` / `dmesg` / `rmmod` / resident check. In-tree `modules_install` is not exercised, and the
-  `__layout_sections` warning printed on insert is shared with the gcc kernel (§4.3).
+  `__layout_sections` warning printed on insert is shared with the gcc kernel (第 4.3 节).
 * **`cleanup` destructors on the return path are emitted only for integer/`Memory` delivery**
-  (§5.16): a function returning `Sse`/`SseUp`/`X87` (`float`/`double`, `__m128`, `long double`,
+  (第 5.16 节): a function returning `Sse`/`SseUp`/`X87` (`float`/`double`, `__m128`, `long double`,
   complex) still skips function-body cleanups, because preserving `xmm0`/`st(0)` across the
   destructor `call` has no cheap form here and destroying a return value is the worse failure.
   Not on the kernel boot path, but a real gap.
-* **Aggregate delivery has two documented exceptions** (§5.15): (a) `Expr::Cond` over a ≤ 8 B
+* **Aggregate delivery has two documented exceptions** (第 5.15 节): (a) `Expr::Cond` over a ≤ 8 B
   struct still delivers a register value, because `gen_expr_cond`'s materialisation gate says so
   (`cond_materializes_aggregate` is the single place both sides read), and (b) scalar-shaped
   types that SysV nevertheless classifies as aggregates (`__int128`, `_Complex`) are outside
   `is_aggregate_shape`, so the two argument sites in `abi/call.rs` keep an explicit
   `CompoundLit` arm for them.
 * **`bzImage` / 16-bit C**: `arch/x86/boot/**` and `realmode/rm/{wakemain,video-mode}.c` are
-  16-bit C and need a backend dcc does not have (`E0319` + `DCC-GAP`, asserted in §4.4). The PVH
+  16-bit C and need a backend dcc does not have (`E0319` + `DCC-GAP`, asserted in 第 4.4 节). The PVH
   route bypasses them; the remaining 16-bit material is assembly and is byte-identical to gcc.
 * **`COMPAT` / `vdso32`**: `-m32` C, switched off in this configuration.
-* **Modules**: the module closure is out of tree (§4.3); this `localmodconfig` resolves to one
+* **Modules**: the module closure is out of tree (第 4.3 节); this `localmodconfig` resolves to one
   in-tree module and `make vmlinux` does not run `modpost` for it.
 * **C++**: `cpp_abi_eh_group` (six zero-cost-EH fixtures) still dies with a signal; it predates
-  this cycle (§4.5) and is not on the kernel path.
-* **Frame economy is not finished** (§5.12, §5.42): what is left of the floor is 16 B (the
+  this cycle (第 4.5 节) and is not on the kernel path.
+* **Frame economy is not finished** (第 5.12 节, 第 5.42 节): what is left of the floor is 16 B (the
   canary cell plus the variable area's first slot) + `temp_slots·8`; the callee-saved area is
   `popcount(plan)·8` now, and `FIXED_HDR = 48` survives only as the placeholder of an
   unresolved layout map. The `temp_slots ≥ 2` floor (16 B) still closes every frame at 32 B
@@ -1658,24 +1658,24 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
   SCCP's `eval_binop` (`920702-1.c`, `dic.c`, `pr103314-1.c`, `pr105247.c`, `pr111059-*.c`),
   plus `20090907-1` (E1136). None is on the kernel path; each deserves its own reduction.
   The three torture cases that used to be listed here (`mipscop-1..4`, `920521-1`,
-  `asmgoto-5`) are resolved or target-gated in §4.5/§5.61.
+  `asmgoto-5`) are resolved or target-gated in 第 4.5 节/第 5.61 节.
 * **Silent mis-binding is guarded, but only for the statically decidable shape**: E0321 compares
   a memory operand's resolved address against another output's write destination. Two outputs
   whose address is parked in a callee-saved register (`"=r"(a[i])`) can still alias at run time.
-* **Functions that declare a local `register … asm("…")` stay off the SSA pipeline** (§5.86):
+* **Functions that declare a local `register … asm("…")` stay off the SSA pipeline** (第 5.86 节):
   the round trip does not model explicit register homes, so `build_ssa` rejects the whole function
   (correctness over optimisation). On the kernel this covers the functions holding the
   `get_user`/`put_user` temporaries; they still get the AST path's register and frame allocation,
   only SSA-level passes are skipped. Teaching the SSA rebuild to carry `register_name` through
   `apply_bindings` would recover those passes and is the natural next step.
-* **Pipeline audit is corpus-bound** (§5.13): the 0-hit rates are measured on 60 small torture
+* **Pipeline audit is corpus-bound** (第 5.13 节): the 0-hit rates are measured on 60 small torture
   units; kernel-sized TUs with IPA-shaped calls will move `ipa_modref` and `cross_*_dce`.
 * **Both `cargo test` targets and `scripts/torture_test.sh all` were re-run on the final
-  compiler** carrying §5.59 + §5.60 + §5.61 (`2026-11-12`: lib 2 613 passed / 0 failed / 2
+  compiler** carrying 第 5.59 节 + 第 5.60 节 + 第 5.61 节 (`2026-11-12`: lib 2 613 passed / 0 failed / 2
   ignored, integration 1 376 passed / 0 failed / 6 ignored; torture 3 704 passed / 0 failed /
   0 skipped plus 9 target-`na` cases, which is also the pre-commit test-case baseline).
-  §5.59, §5.60 and §5.61 pass at `-O0/-O1/-O2/-O3`. One exception is unchanged:
-  `cpp_abi_eh_group` predates this cycle and is not on the kernel path (§4.5).
+  第 5.59 节, 第 5.60 节 and 第 5.61 节 pass at `-O0/-O1/-O2/-O3`. One exception is unchanged:
+  `cpp_abi_eh_group` predates this cycle and is not on the kernel path (第 4.5 节).
 
 ### 5.75 An object-like macro alias painted a nested same-name call blue
 
@@ -1924,7 +1924,7 @@ re-run `objtool --hacks=jump_label --hacks=noinstr --orc --retpoline --rethunk
 
 ### 5.86 The SSA round trip dropped an explicit register home, so `get_user()` read the wrong ABI register
 
-Every `execve` failed with `EFAULT` on the image that carried §5.85: the minimal
+Every `execve` failed with `EFAULT` on the image that carried 第 5.85 节: the minimal
 init probe (`tmpx/ksdbg/init.c`, COM1 direct write) printed `execve FAILED
 errno=14 (Bad address)` for all six targets — static, dynamic PIE, dynamic
 non-PIE, a minimal `PT_INTERP` binary, and bash with and without an environment.
@@ -1990,7 +1990,7 @@ panic in the serial log.
 
 ### 5.87 A cleanup variable's frame slot was recycled after its last explicit use, so `fdput_pos()` never unlocked
 
-The first kselftest collection on the §5.86 image (`breakpoints`, TCG, `-smp 2`)
+The first kselftest collection on the 第 5.86 节 image (`breakpoints`, TCG, `-smp 2`)
 hung: at 92.79 s `bash/163` returned to user space with a lock held
 (`WARNING: lock held when returning to user space!`, `#0 (&f->f_pos_lock) …
 at: fdget_pos+0xbc/0xd8`), and at 252.8 s the same task was blocked on that
@@ -2047,35 +2047,35 @@ Verified on the relinked image (`#115`, `vmlinux` 291 914 744 B at 02:29):
 moves `d_off` to `-0x70`; both destructor call sites still pass `&f`. The exec
 probe is green again (`[static] 0 / [dyn-pie] 0 / [dyn-nopie] 0 / [dyn-min] 0 /
 [bash-env] 7 / [bash-noenv] 7`, no `EFAULT`, no panic), and kselftest
-results are in §5.87a.
+results are in 第 5.87 节a.
 
 ## 8. `allmodconfig` track — build green, boot to user space, kselftest 57.8 %
 
-**Status (2026-11-20 11:57, round 23 finished).** The `localmodconfig` line is green (§1–§7). On
+**Status (2026-11-20 11:57, round 23 finished).** The `localmodconfig` line is green (第 1–7 节). On
 the `allmodconfig` stress line the **compile phase is over**: round 23 was a clean from-scratch
 build (every `.o` removed first) of 26 175 `CC` / 2 848 `LD` / 26 377 objects in 11 h 53 min on
 `-j8`, with `dcc failed: 0`, `modpost` clean, and a 318 959 560 B `vmlinux`
 (`System.map` 300 168 symbols, `Module.symvers` 2 226 554 B). This is the first complete image
-of this configuration; §5.72–§5.84 and §8.1 are the compiler fixes that made it possible.
+of this configuration; 第 5.72–5.84 节 and 第 8.1 节 are the compiler fixes that made it possible.
 
 The boot of that image is not green yet. It now gets past everything that used to stop it —
 `clear_bss`, `copy_bootdata`, per-CPU setup, `smp_init`, `driver_init` — and dies at 5.27 s
 (5.09–6.79 s across the runs so far) in `__srcu_check_read_flavor`, reached from a
-`delayed_mntput` workqueue callback, while `fsnotify_mark_srcu` is still all zero. §8.2 has the
-evidence; §8.3 has the 2026-11-21 re-audit and the three extra defects it exposed.  **Current
-status (2026-11-23):** §8.12 reaches user space, §8.13 fixes the `ftrace` self-recursion, and
-§8.14 is the fresh full rebuild with the kselftest pass rate.
+`delayed_mntput` workqueue callback, while `fsnotify_mark_srcu` is still all zero. 第 8.2 节 has the
+evidence; 第 8.3 节 has the 2026-11-21 re-audit and the three extra defects it exposed.  **Current
+status (2026-11-23):** 第 8.12 节 reaches user space, 第 8.13 节 fixes the `ftrace` self-recursion, and
+第 8.14 节 is the fresh full rebuild with the kselftest pass rate.
 
 The three defects round 16 exposed are all post-parse (preprocessor text, DCE root set, alias
 symbol target), which is the expected shape at this depth. Rounds 20–23 then walked the link and
 early-boot path: five OOM-killed units, ten link-time undefined/pseudo symbols, five boot-path
-faults, each fixed at the compiler (§8.1).
+faults, each fixed at the compiler (第 8.1 节).
 
 | Item | Value |
 |---|---|
 | Config | `make allmodconfig`, then `CONFIG_KASAN` off on purpose — 10 564 `=m`, 4 932 `=y` (`.config.with_kasan` kept for reference) |
 | Stress flags kept | `RANDSTRUCT_FULL`, `KCOV`, `UBSAN`, `STACKPROTECTOR_STRONG`, `TRIM_UNUSED_KSYMS`, `-DDEBUG`, `-gmlt`, `-fpatchable-function-entry=64,64` |
-| Units to build | ~26 000 (guide §9); 29 274 objects on disk at the modpost stage |
+| Units to build | ~26 000 (guide 第 9 节); 29 274 objects on disk at the modpost stage |
 | Build dir / driver | `O=/root/build-7.1-all`, `-j8` for rounds 19–23 (`-j6` earlier), `DCC_CODEGEN_THREADS=1`, gcc traps armed by the round script |
 | Disk | `~/.dcc` cache grows ~5 GB/10 min; prune with `scripts/cleanup_disk.sh --cache-prune-minutes 30` when `avail` drops below ~160 G. Never `make clean` mid-track |
 
@@ -2086,22 +2086,22 @@ faults, each fixed at the compiler (§8.1).
 | 10 | 11-15 07:05 | 8 202 | killed (`Terminated`) on `drivers/net/ethernet/cavium/thunder/thunder_xcv.o` |
 | 12 | 11-15 18:13 | 18 099 | `net/bridge/br_multicast.o` (rc=143) + `drivers/iio/adc/ti-tsc2046.o` (`E0003`) |
 | 14 | 11-15 22:23 | 10 | same two TUs, this time `Bus error (core dumped)` |
-| 15 | 11-16 01:00 | 26 201 | `drivers/platform/wmi/tests/string_kunit.c`: 3 × `E1006` (§5.72) |
-| 16 | 11-16 13:00 | 29 274 | `modpost`: `cfi_cmdset_*` (§5.74) then `class_*_destructor` in kvm.ko (§5.73) |
-| 18 | 11-17 03:19 | 2 618 | stopped by hand: `.config` rewritten mid-run at 03:15:19 (`CONFIG_CC_HAS_NAMED_AS=y`) → `kernel/taskstats.c:80` `E0311` (§5.84) |
+| 15 | 11-16 01:00 | 26 201 | `drivers/platform/wmi/tests/string_kunit.c`: 3 × `E1006` (第 5.72 节) |
+| 16 | 11-16 13:00 | 29 274 | `modpost`: `cfi_cmdset_*` (第 5.74 节) then `class_*_destructor` in kvm.ko (第 5.73 节) |
+| 18 | 11-17 03:19 | 2 618 | stopped by hand: `.config` rewritten mid-run at 03:15:19 (`CONFIG_CC_HAS_NAMED_AS=y`) → `kernel/taskstats.c:80` `E0311` (第 5.84 节) |
 | 19 | 11-17 03:57 | 10 995 | `-j8` with frozen config; 12 × `E0101` from a full disk (`No space left on device`), resumed in place after pruning the cache |
-| 20 | 11-17 22:14 | 26 361 | 5 units OOM-killed (`rc=137`, up to 15 GB RSS each); `DCC_SSA_OFF` bisection named `ssa.pipe` (§8.1 item 3) |
+| 20 | 11-17 22:14 | 26 361 | 5 units OOM-killed (`rc=137`, up to 15 GB RSS each); `DCC_SSA_OFF` bisection named `ssa.pipe` (第 8.1 节 item 3) |
 | 21 | 11-18 15:52 | 26 374 | first complete `vmlinux` (330 243 528 B) and `make modules` (10 865 `.ko`); the image panicked before user space |
-| 22 | 11-19 05:06 | 26 369 | full rebuild carrying the UBSan/fortify fixes; `vmlinux` 330 922 456 B; boot died in `__fortify_panic` ← `clear_bss` (§8.1 item 10) |
-| 23 | 11-20 00:04 | 26 377 | **clean from-scratch build, 0 errors, 0 modpost errors**, `vmlinux` 318 959 560 B; boot stops at 5.27 s in `__srcu_check_read_flavor` (§8.2) |
+| 22 | 11-19 05:06 | 26 369 | full rebuild carrying the UBSan/fortify fixes; `vmlinux` 330 922 456 B; boot died in `__fortify_panic` ← `clear_bss` (第 8.1 节 item 10) |
+| 23 | 11-20 00:04 | 26 377 | **clean from-scratch build, 0 errors, 0 modpost errors**, `vmlinux` 318 959 560 B; boot stops at 5.27 s in `__srcu_check_read_flavor` (第 8.2 节) |
 
 Round 9 → round 16 is the useful signal: the same corpus went from 28 285 `E0003` and “stops inside
 `net/core`” to **zero** parser diagnostics, every module compiled, and `modpost` reached. The two
 round-12 blockers were re-run from their kbuild command lines after the fixes and both produce
 objects. Rounds 19–23 then walked the link and early-boot path: the whole tree compiles, links and
-produces an image, and the remaining failures are run-time, one per boot stage (§8.2).
+produces an image, and the remaining failures are run-time, one per boot stage (第 8.2 节).
 
-Rule for this track (guide §0): until `allmodconfig` builds **and** boots to user space, every
+Rule for this track (guide 第 0 节): until `allmodconfig` builds **and** boots to user space, every
 round is incremental. Round 23 was the one clean full round for the build side (the stack-depth and
 UBSan changes touch every function prologue, so no incremental shortcut was possible); from here on
 rounds are incremental again until the boot is green, then one final clean round reconfirms both.
@@ -2221,7 +2221,7 @@ is a genuine defect in `__func__` resolution.
 **The configuration must be frozen for the duration of a round.** Round 18 died from a config
 rewrite, not from a codegen defect: `.config` was rewritten at 03:15:19, turning
 `CONFIG_CC_HAS_NAMED_AS` on, which changed the percpu asm shape for every later TU and produced
-§5.84. The rewrite was triggered by a `make -n vmlinux` probe — GNU make still executes recipe
+第 5.84 节. The rewrite was triggered by a `make -n vmlinux` probe — GNU make still executes recipe
 lines that contain `$(MAKE)` under `-n`, and kbuild's `syncconfig` is exactly such a recursive
 make, so the dry run regenerated the configuration from probes that never ran.
 
@@ -2238,7 +2238,7 @@ Rules that follow from it:
   `dcc failed (rc=1) for …` lines are the complete work list for the next compiler fix — one
   pass, not ten-per-round.
 * A compiler fix that only adds capability must not invalidate the tree. Check it by
-  byte-comparing an unaffected TU against the previous binary (done for §5.84), and only bump a
+  byte-comparing an unaffected TU against the previous binary (done for 第 5.84 节), and only bump a
   compiler-version stamp when a consistent same-generation artefact set is actually required.
 
 ### 8.3 Round-23 post-build verification (2026-11-21)
@@ -2252,8 +2252,8 @@ The build log and the image were re-audited, and the boot test was run again wit
 | Image | `vmlinux` 318 959 560 B (sha256 `379c9978…`), ELF64 `EXEC`, `.orc_unwind`/`.orc_unwind_ip` present; `System.map` 300 168 symbols; `Module.symvers` 2 226 554 B |
 | Tree | 29 250 `.o`, 67 204 `.cmd` (the `.cmd` count includes entries left over from earlier rounds) |
 | Compiler identity (`runtime_closure.sh --audit`) | 77 / 67 204 `.cmd` have a gcc first token; **all 77 are host tools** — `tools/objtool`, `scripts/{kconfig,dtc,basic,mod}`, `arch/x86/tools`, `scripts/selinux/mdp`, `scripts/ipe/polgen`. **No kernel C object** is gcc-built |
-| objtool | 2 109 warnings, 0 errors — dominated by the `modified stack frame` family of §4.1 (1 391 `sibling call … with modified stack frame`, 102 `return with modified stack frame`) plus 231 `redundant CLD`, 182 `__fentry__ leaves .noinstr.text` and 119 `__fentry__ with UACCESS enabled` |
-| Boot | reproduced: panic at 6.79 s, same `RIP`/`CR2`, `Workqueue: events delayed_mntput` (§8.2) |
+| objtool | 2 109 warnings, 0 errors — dominated by the `modified stack frame` family of 第 4.1 节 (1 391 `sibling call … with modified stack frame`, 102 `return with modified stack frame`) plus 231 `redundant CLD`, 182 `__fentry__ leaves .noinstr.text` and 119 `__fentry__ with UACCESS enabled` |
+| Boot | reproduced: panic at 6.79 s, same `RIP`/`CR2`, `Workqueue: events delayed_mntput` (第 8.2 节) |
 
 The log also contains the module phase (22 498 `CC [M]`, 2 837 `LD [M]`). The 10 865 `.mod`
 files are still in the tree, but no `.ko` remain on disk, so module runtime tests would need a
@@ -2292,17 +2292,17 @@ each one hides a kernel self-check, so they matter for the diagnosis that follow
   line-metadata family as the `__func__` anomaly above; gdb likewise labels every function
   `init/main.c:132035`.
 
-Open work items, in order: (1) the `delayed_mntput` reference from §8.2; (2) the uninitialized
+Open work items, in order: (1) the `delayed_mntput` reference from 第 8.2 节; (2) the uninitialized
 stack `lockdep_map`; (3) `__has_include` must be a defined macro; (4) integer promotion and
 source-location metadata in UBSan shift instrumentation. Item (1) is the boot blocker; (2)–(4)
 are compiler conformance fixes that make the next boot log conclusive.
 
 ### 8.4 Fixes from the 2026-11-21 diagnostics and the next boot
 
-All five defects from §8.3 were fixed in the compiler; the targeted kernel objects were rebuilt
+All five defects from 第 8.3 节 were fixed in the compiler; the targeted kernel objects were rebuilt
 with the new binary and `vmlinux` was relinked (`-j8`, 25 + 69 objects plus `mm/shmem.o`).
 
-| § | Root cause | Fix | Verification |
+| 章节 | Root cause | Fix | Verification |
 |---|---|---|---|
 | 1 | `&"literal"` in a static initializer fell to `Expr::AddrOf → _ => NotConstant`; the slot was zero-filled. `STATIC_LOCKDEP_MAP_INIT` (`__TIMER_INITIALIZER`) therefore had `key = NULL`, and `call_timer_fn()`'s stack copy failed `assign_lock_key()` | `const_eval::unwrap_string_cast` now peels `AddrOf{String}`; `eval_global_init` treats `&"x"` like the decayed literal (`src/const_eval.rs`, `src/codegen/x86_64/codegen.rs`) | `struct { void *k; ... } = { .k = &"hello" }` now emits **2** `.rela.data` entries (was 1); boot has no `non-static key` |
 | 2 | A function prototype parsed inside a body (`extern void __compiletime_assert_NNN(void)` from `BUILD_BUG_ON`) set `current_function` and only the non-nested branch restored it | restore `current_function` in the `is_nested_func` branch of `parse_var_or_func` (`src/parser.rs`) | `f(){ BUILD_BUG_ON(0); return __func__; }` emits `"f"`, not `"__compiletime_assert_509"`; kobject debug lines name the real function |
@@ -2335,12 +2335,12 @@ fsnotify core initcall. Two things remain to be pinned down: why
 the failed `path_mount` seen in the queue chain is the same attempt (the printed error is from
 `devtmpfs_init()`, while the queue chain is the new-mount API). The `-ENOTDIR` survives
 rebuilding `mm/shmem.o`, `fs/super.o`, `fs/namespace.o` and `fs/fs_context.o` with the fixed
-compiler. (Superseded: the `-ENOTDIR` was a dcc code-generation defect and is fixed in §8.5;
+compiler. (Superseded: the `-ENOTDIR` was a dcc code-generation defect and is fixed in 第 8.5 节;
 everything up to `driver_init` plus `pgdatinit0` now runs with all self-checks active.)
 
 ### 8.5 The devtmpfs `-ENOTDIR` was a `trace-cmp` miscompile; cargo test green again
 
-Two items from the §8.4 open list are closed here.
+Two items from the 第 8.4 节 open list are closed here.
 
 **`cargo test`.** `link::object::tests::parse_minimal_rel_object` asserted 12 sections while the
 builder emits 11. The builder is correct: when a minimal relocatable object has no relocations
@@ -2472,7 +2472,7 @@ Fix 1 alone removed 1 312 B from the measured chain (14 040 → 12 728 B of peak
 
 | image | change | fault address | time | deepest path |
 |---|---|---|---|---|
-| `#31` | devtmpfs fix (§8.5) | `…00ff08` | 10.616 s | `memory_dev_init` → allocator → lockdep/unwinder |
+| `#31` | devtmpfs fix (第 8.5 节) | `…00ff08` | 10.616 s | `memory_dev_init` → allocator → lockdep/unwinder |
 | `#32` | fix 1 + rebuild 20 chain TUs | `…00ff88` | 12.121 s | same path, 0x80 of headroom recovered — still overflows |
 | `#33` | + rebuild `kernel/trace/*`, `alternative.o`, `traps.o` | `…00ffe8` | 12.772 s | now `Testing tracer function:` → `text_poke` → `int3` |
 | `#34` | + fix 2 (`cx` band sizing) | `…00ffa8` | 11.956 s | same |
@@ -2496,7 +2496,7 @@ frame planner still sizes them from **upper bounds** — `temp_slots = max_expr_
 every nested expression and one variable-area slot per declaration — while GCC reuses stack
 slots by live range. `exc_int3` illustrates it: 167 inline temporaries (`__inl…`) are coalesced
 into 20 slots, of which only 5 are the expression temp band; a liveness-based slot pass (the
-`DCC_FRAME_SKIP_HOMED` experiment, report §5.39, which is a no-op at plan time because
+`DCC_FRAME_SKIP_HOMED` experiment, report 第 5.39 节, which is a no-op at plan time because
 `VarDecl::home` is still `None` when the frame is planned) is the systematic fix.
 
 Two caveats keep this honest:
@@ -2577,7 +2577,7 @@ Measured on the generated image (`vmlinux`, kernel `#47`):
   `slub_debug=-` moved the crash to other deep debug paths (lockdep's `save_trace`), so the
   remaining deficit is **systemic**, not one function.
 * the default command line (no blacklist) still stops at `Testing tracer function:`
-  (`11.05 s`, no Oops, 300 s timeout): the ftrace startup self-test livelock of §8.7 is
+  (`11.05 s`, no Oops, 300 s timeout): the ftrace startup self-test livelock of 第 8.7 节 is
   unchanged by the frame work.
 
 Verification of the compiler side: `cargo test --release --lib` — **2632 passed, 0 failed,
@@ -2759,7 +2759,7 @@ it passes at `-O1` and `-O2`, and the five pre-existing `const_switch*` cases st
 | modules | 10,865 × `.ko` |
 | remaining failures | 20 × `arch/x86/boot/*.c`, all `E0319 -m16 … no 16-bit x86 code backend` |
 
-The 20 `-m16` C files are the known 16-bit-backend gap already recorded in §4.4 and §7, so
+The 20 `-m16` C files are the known 16-bit-backend gap already recorded in 第 4.4 节 and 第 7 节, so
 `bzImage` is still not produced on this route; they are the only failures — no other `dcc failed`
 line and no silent gcc fallback.  Frozen compiler snapshot: `bin/dcc-kernel` sha256 prefix
 `f0889573d5bc0786`.
@@ -2777,7 +2777,7 @@ failure), `build5.log` + `build5.status` + `disk_watch_build5.log` (post-fix bui
 
 ### 8.12 `allmodconfig` reaches user space (2026-11-23)
 
-Starting point: the `build5` image of §8.11 booted to `/init` only until the first context switch
+Starting point: the `build5` image of 第 8.11 节 booted to `/init` only until the first context switch
 after it, then took a `CR2=0` page fault in
 `__switch_to_xtra → native_tss_invalidate_io_bitmap`.  Four dcc defects were fixed, the affected
 objects rebuilt and the link redone (`build9.log`, rc=0, `vmlinux` 287 588 000 B).
@@ -2830,9 +2830,9 @@ calls `uname`, prints a marker and powers off):
 
 | run | cmdline additions | result |
 |-----|-------------------|--------|
-| `qboot-user14` | `maxcpus=1` + initcall blacklist | 16 KB task-stack guard hit at 19.5 s (§ below) |
+| `qboot-user14` | `maxcpus=1` + initcall blacklist | 16 KB task-stack guard hit at 19.5 s (见下文) |
 | `qboot-user15` | + `debug_pagealloc=off` | **`Run /init as init process` at 160.8 s**, marker printed, `/proc` + `/sys` mounted, `uname` = `Linux 7.1.0 x86_64`, `reboot: Power down` |
-| `qboot-user16` | `-smp 2`, no `maxcpus=1` | lockdep circular-dependency report at 18.7 s and a stall (§ below) |
+| `qboot-user16` | `-smp 2`, no `maxcpus=1` | lockdep circular-dependency report at 18.7 s and a stall (见下文) |
 | `qboot-user17` | + `sched_proxy_exec=0` | **`Run /init` at 83.6 s on 2 CPUs**, same marker/`uname`/power-off |
 
 `Run /init as init process` plus the initramfs output is the milestone this round was after: the
@@ -2849,7 +2849,7 @@ calls `uname`, prints a marker and powers off):
   stack_trace_save → arch_stack_walk → unwind_next_frame → rcu_read_lock → lock_acquire`) adds
   4 504 B, leaving 136 B; `lock_acquire`'s 392 B prologue then stores into the guard page
   (`BUG: TASK stack guard page was hit at ffffc9000000fef8`, `RSP=ffffc9000000ff00`).  This is the
-  frame-size gap of §8.10: individual frames are sane (0x38–0x288) but there are ~55 of them,
+  frame-size gap of 第 8.10 节: individual frames are sane (0x38–0x288) but there are ~55 of them,
   partly because `static inline` helpers are still emitted out of line at `-O2` (e.g.
   `__nr_to_section` exists 55 times, `__pfn_to_section` 6 times).  `debug_pagealloc=off` removes
   the three deepest allocator frames and the boot fits.
@@ -2876,7 +2876,7 @@ Evidence: `/root/build-7.1-all/build9.log`; `/tmp/qboot-user14.log` (guard-page 
 
 ### 8.13 `-mfentry` without `-pg` must not instrument (2026-11-23, later)
 
-Booting the §8.12 image with the in-kernel trace selftests left on (`init_trace_selftests` not
+Booting the 第 8.12 节 image with the in-kernel trace selftests left on (`init_trace_selftests` not
 blacklisted) stops forever at
 
 ```
@@ -2922,17 +2922,17 @@ when both are present (order-independent, so `-mfentry -pg` works too).
   (`qboot-user22.log`, same with `loglevel=3`).  That is the tracing overhead of an
   `allmodconfig` + `PROVE_LOCKING` + `KCOV` kernel being traced call-by-call, not a recursion, and
   it is why the boot harness keeps `init_trace_selftests` in `initcall_blacklist` (same as the
-  `localmodconfig` baseline, §8.7).
+  `localmodconfig` baseline, 第 8.7 节).
 
 ### 8.14 Full-tree rebuild and kselftest pass rate (2026-11-23, evening)
 
-**Build.** The tree still carried objects from several dcc binaries (§5.1), so it was first brought
+**Build.** The tree still carried objects from several dcc binaries (第 5.1 节), so it was first brought
 to a single compiler identity with
 `scripts/kernel_purge_stale_objects.sh /root/build-7.1-all /root/dcc/bin/dcc-kernel`
 (sha256 `64101b3a72129f89f998cbba432948544706387335bc36cf4205422a1c05dacb`): 39 342 `.o` removed —
 0 of them gcc fallbacks — and the 790 objects newer than the binary kept.  `make vmlinux` then ran
 with `CC=scripts/dcc-kernel-cc.sh`, `HOSTCC=scripts/dcc-host-wrapper.sh`, `HOSTLD=ld`, `-j8`,
-`DCC_CODEGEN_THREADS=1`, `ulimit -s 262144` and the §5.11 trap directory (`gcc`, `cc`, `g++`,
+`DCC_CODEGEN_THREADS=1`, `ulimit -s 262144` and the 第 5.11 节 trap directory (`gcc`, `cc`, `g++`,
 `c++`, `clang`, `ld.bfd` → exit 99) in `PATH` before the first `make`:
 
 | item | value |
@@ -2949,7 +2949,7 @@ Two operational traps worth recording.  `.config`, `include/config/auto.conf` an
 `include/generated/autoconf.h` were found with `chattr +i` (set by an earlier session), which makes
 `syncconfig` die with `rename: Operation not permitted`; the attribute has to be cleared for the
 build and was restored afterwards.  And `-j6` was under-using the machine: the observed rate was
-~30 `CC`/min on `-j6` and 45–70/min after going to `-j8` with `DCC_CODEGEN_THREADS=1` (§7).
+~30 `CC`/min on `-j6` and 45–70/min after going to `-j8` with `DCC_CODEGEN_THREADS=1` (第 7 节).
 
 **Host tool: the dcc-built `dtc` segfaults on one overlay.**  `make vmlinux` aborts with
 
@@ -2974,7 +2974,7 @@ The same preprocessed input is processed fine by the reference tree's dtc (same
 bad pointer is the struct-by-value return chain `data_add_marker()` / `data_grow_for()` in
 `data_copy_escape_string()`.  That `.dtbo` was produced with the reference binary and
 `scripts/dtc/dtc` was restored to the dcc build afterwards; the defect is a host-tool sret
-hidden-pointer slot collision and was fixed on 2026-11-24 (§8.15), not a kernel codegen failure.
+hidden-pointer slot collision and was fixed on 2026-11-24 (第 8.15 节), not a kernel codegen failure.
 
 **Boot: a gzip initramfs overflows the 16 KB task stack during unpack.**  With the 12 MB gzip
 initramfs the freshly built `vmlinux` panics 15.8 s in:
@@ -2987,16 +2987,16 @@ initramfs the freshly built `vmlinux` panics 15.8 s in:
 
 The 346 KB initramfs and a 26.8 MB **uncompressed** cpio both reach `/init` (and power off), and the
 round-23 mixed image boots the same 12 MB gzip archive.  So the fully rebuilt tree uses more stack
-in the decompression path — the frame-size gap of §8.10, not yet localized.  All kselftest runs
+in the decompression path — the frame-size gap of 第 8.10 节, not yet localized.  All kselftest runs
 below therefore use an uncompressed cpio.
 
-**Correction (2026-11-24, see §8.15).**  The "round-23 boots / build24 does not" comparison above
+**Correction (2026-11-24, see 第 8.15 节).**  The "round-23 boots / build24 does not" comparison above
 used *different* command lines.  A per-function `push + sub $N,%rsp` comparison of
 `vmlinux.keep24` against the build24 image shows **identical frames** for every function of the
 unpack chain (and for the whole image except two +16 B entries), and keeping
 `debug_pagealloc=off sched_proxy_exec=0` in the command line boots the 11.8 MB gzip archive on
 both kernels.  What the build24 line lacked was `debug_pagealloc=off`, which adds the extra depth
-that overflows the 16 KiB stack.  The residual frame gap of §8.10 is still real (one boot of the
+that overflows the 16 KiB stack.  The residual frame gap of 第 8.10 节 is still real (one boot of the
 `#80` image with the normal command line died in `trace_lock_acquire → rcu_is_watching →
 debug_smp_processor_id`), but it is not a keep24→build24 compiler regression.
 
@@ -3037,7 +3037,7 @@ Plain failures: `breakpoints:step_after_suspend_test` (configuration has `SUSPEN
 `rseq:run_param_test.sh`, `rseq:run_syscall_errors_test.sh` (exit 139).  `timers:rtcpie` skips
 (no RTC in the VM).
 
-These results are superseded by the §8.15 re-run after five compiler fixes (sret slot, member
+These results are superseded by the 第 8.15 节 re-run after five compiler fixes (sret slot, member
 aggregate assignment, `ast_gvn` for-init coalescing, loop-exit SSA, register-homed frame slots);
 `core` becomes 2/2, `pidfd` 13/14 (only the 32 k-fork `pidfd_test` remains, environment-bound),
 `proc` 25/25 with `kfence.sample_interval=0`, `timers` 8 pass / 1 skip, and
@@ -3060,7 +3060,7 @@ aggregate assignment, `ast_gvn` for-init coalescing, loop-exit SSA, register-hom
 
 **Disk.** `/root/.dcc/cache` peaked at ~150 GB; `cleanup_disk.sh --cache-prune-minutes 90` ran
 three times when free space fell below 40 GB, and the tree ends at 215 GB used / 66 GB free.  The
-default (non-`--cache-prune`) mode of `cleanup_disk.sh` was never used during the build (§8).
+default (non-`--cache-prune`) mode of `cleanup_disk.sh` was never used during the build (第 8 节).
 
 ### 8.15 Round 24: host-tool `dtc`, aggregate assignment, `for` scoping and loop-exit SSA (2026-11-24)
 
@@ -3142,7 +3142,7 @@ frame-geometry tweaks.
 **kselftest re-run** (QEMU `-m 3072 -smp 2`, uncompressed cpio, `nokaslr debug_pagealloc=off
 sched_proxy_exec=0 slub_debug=- kfence.sample_interval=0`, `-o` as noted):
 
-| collection | before (§8.14) | after |
+| collection | before (第 8.14 节) | after |
 |---|---|---|
 | core | 0 pass / 2 crash | **2/2 pass** (`close_range_test` 9/9, `unshare_test` 1/1) |
 | pidfd | 1 pass / 1 fail / 11 crash·hang | **13 pass / 1 environment-bound**; `pidfd_test` is a 32 k-fork pid-recycle stress test (needs the pid counter to wrap 0x8000) and cannot finish under TCG — not a hang |
@@ -3180,7 +3180,7 @@ the frozen ratchet.  Nine hotspot objects, 2 867 functions:
 
 **Stack (W40).** `bash scripts/kernel_stack_chain.sh --check` — PASS. PID 1 chain, 55
 undeduplicated static frames, **10 448 B ≤ 10 500 B**, equal to the frozen baseline ×1.01
-(calibration sum 13 104 B from §8.6/§8.7).
+(calibration sum 13 104 B from 第 8.6 节/第 8.7 节).
 
 **Incremental, not a full rebuild.** Every object rebuilt in this round went through
 `scripts/kernel_build_with_wrappers.sh` with the gcc trap directory armed. The 30 wrapper runs
@@ -3375,7 +3375,7 @@ the image boots); `vmlinux.o` keeps its 66 stale sites and is skipped by default
 
 ### 8.19 Whole-tree `void *` step audit: 183 built-in candidates, 224 recompiles, image #125 (2026-11-26)
 
-§8.18 rebuilt only `mm/maccess.o`. The same defect class (`void *p; p++` → `add $0x0`) could sit in
+第 8.18 节 rebuilt only `mm/maccess.o`. The same defect class (`void *p; p++` → `add $0x0`) could sit in
 any object that predates the fix, so the tree was swept in three layers — source candidates, an
 exact instruction skeleton, then archive membership:
 
@@ -3437,7 +3437,7 @@ does not affect the vmlinux checks here; the skeleton only catches post-incremen
 
 ### 8.20 Inline-asm `sym(%reg)` operands: `SymMem` variant, 32S channel, image #126 (2026-11-26)
 
-Image #125 (§8.19) reached user space at 185 s on one CPU, so its `void *` fix stood. The
+Image #125 (第 8.19 节) reached user space at 185 s on one CPU, so its `void *` fix stood. The
 `breakpoints` kselftest collection then died at 42.6 s under `-smp 2`: a #PF while
 `mark_readonly()` was remapping the kernel text, i.e. the image had already executed code that
 wrote to `__ro_after_init` data. The culprit was `__raw_callee_save___kvm_vcpu_is_preempted`,
@@ -3523,7 +3523,7 @@ The two `rseq` items that do not pass are the previously characterised upstream 
 regressions: `run_param_test.sh` now **passes** (all buffer/barrier variants, ~20 min; it was
 FAIL before), `run_syscall_errors_test.sh` now **passes** (was exit 139), and `basic_percpu_ops*`
 — TIMEOUT at 90 s in every earlier run — complete in about 8 minutes each (200 threads ×
-5 000 reps; the §8.14 table's scale-bound estimate puts the full-size run at ~2.2 h).
+5 000 reps; the 第 8.14 节 table's scale-bound estimate puts the full-size run at ~2.2 h).
 `run_legacy_check.sh` exits 1 with
 `legacy_test: Test terminated unexpectedly by signal 11` — the same test passes with
 `rseq_debug=0`, which is how the round-23 record classified it. `run_timeslice_test.sh` was still
@@ -3553,7 +3553,7 @@ token pasting (e.g. `"sym(" #reg ")"`) would need the operand-placeholder patter
 
 ### 8.21 `--audit-cc1` closure: 25 gcc-produced build inputs rebuilt, image #127 (2026-11-26)
 
-W05 shipped `runtime_closure.sh --audit-cc1`, but the §5 acceptance run was still marked
+W05 shipped `runtime_closure.sh --audit-cc1`, but the 第 5 节 acceptance run was still marked
 "待补" in the work table. Running it on the final dcc tree split cleanly in two:
 
 ```
@@ -3614,7 +3614,7 @@ non-compilable exactly as in the baseline. Verdict `PASS: 性能基线未退化`
 
 ### 8.22 Close-out regression hunt: the in-place folder was slower than the clone it replaced (2026-11-26)
 
-The §9 audit compared the finished compiler against the **pre-refactor** tree rather than against
+The 第 9 节 audit compared the finished compiler against the **pre-refactor** tree rather than against
 the frozen perf baseline, and the first measurement was bad: on the three heaviest kernel TUs the
 refactored `dcc` needed 18–43 % more wall time than `7f9794b8` (a clean HEAD checkout built with
 the same release profile, `/tmp/tdrel2`).
@@ -3684,13 +3684,13 @@ torture units three ways — the previous binary, the new default, and the new b
 are unchanged, image #127 stays valid and no kernel rebuild is implied by this section. Suite on
 the new tree: `cargo test --release --lib` 2 698 passed / 0 failed / 2 ignored; `--test integration`
 1 492 passed / 0 failed / 6 ignored; `kernel_frame_baseline.sh --check` PASS (351 808 B, ×0.999 of
-the ratchet, p95 304 B); `kernel_stack_chain.sh --check` PASS (10 320 B ≤ 10 500 B). The §2.1
+the ratchet, p95 304 B); `kernel_stack_chain.sh --check` PASS (10 320 B ≤ 10 500 B). The 第 2.1 节
 allocator-share KPI moves the opposite way (clone allocates 6 % more bytes than move), which is
-why §8.23 reports both readings and picks wall/CPU time as the tie-breaker.
+why 第 8.23 节 reports both readings and picks wall/CPU time as the tie-breaker.
 
-### 8.23 §9 close-out audit: clause by clause, including the three that did not close (2026-11-26/27)
+### 8.23 第 9 节 close-out audit: clause by clause, including the three that did not close (2026-11-26/27)
 
-This section *is* the audit. Every bullet of §9 is read back from the current tree — logs,
+This section *is* the audit. Every bullet of 第 9 节 is read back from the current tree — logs,
 artifacts and measurements taken on these two days — not from the memory of the work order that
 produced it. Three clauses do not close as written. They are listed with the same prominence as
 the ones that do, because an audit that only finds what it wants to find is not an audit. The last
@@ -3699,12 +3699,12 @@ two pieces of evidence landed after midnight on 2026-11-27: the gate tier re-run
 
 **8.23.1 Clause → evidence**
 
-| §9 clause | Evidence (read from the tree today) | Verdict |
+| 第 9 节 clause | Evidence (read from the tree today) | Verdict |
 |---|---|---|
-| W01–W54 merged, §5 matrix green | `tmpx/c9_matrix-final.log` (2026-11-26 23:01, `DCC_BIN=target/release/dcc` = `bin/dcc-kernel`, md5 `075d9c49…`, the binary built from the final tree): 7 rows, `failing=0` — opt-equivalence (0 `OPT-DIFF`; one pre-existing `COMPILE-FAIL` fixture unchanged), reproducible (7 056 fixture×level combos, 3 runs each, byte-identical), REX hygiene (952 combos, 0 hits), frame-check, stack-check, `--audit-artifacts` 18/18, `--audit-dtc` 17/17 | PASS |
+| W01–W54 merged, 第 5 节 matrix green | `tmpx/c9_matrix-final.log` (2026-11-26 23:01, `DCC_BIN=target/release/dcc` = `bin/dcc-kernel`, md5 `075d9c49…`, the binary built from the final tree): 7 rows, `failing=0` — opt-equivalence (0 `OPT-DIFF`; one pre-existing `COMPILE-FAIL` fixture unchanged), reproducible (7 056 fixture×level combos, 3 runs each, byte-identical), REX hygiene (952 combos, 0 hits), frame-check, stack-check, `--audit-artifacts` 18/18, `--audit-dtc` 17/17 | PASS |
 | `-m16` produces `setup.bin` + `bzImage` | `arch/x86/boot/setup.bin` (26 016 B, 2026-11-25 16:15) and `arch/x86/boot/bzImage` (35 954 688 B, 16:16) exist; `initramfs/boot-gate-bzimage.log` boots **that** bzImage (kernel #103 — the only artifact older than #127) to `/init` through the real 16-bit setup path. The final image is validated as a vmlinux boot (gate/target/kselftest rows) | PASS |
 | torture 60 `-O2/-O0` ≤ 2.3× | `-O0` 1 006 ms vs `-O2` 1 084 ms, median of 3, `scripts/baselines/torture60.txt`: **×1.08** (pre-refactor HEAD measured the same way: ×1.02) | PASS |
-| `malloc` family ≤ 18 % | **protocol-dependent** — torture60 corpus: 2.39 % of dcc self-time (5.70 % of dcc user time); `fs/open.i -O2`: **52.28 %** of dcc self-time. The §5.13 27 %/11 % pair the KPI was written against is a misreading of the profile's 1st/3rd lines (`SipHasher::write` 27.87 %, `do_user_addr_fault` 10.84 %); the real malloc family in that same file is 0.53 pts. The kernel-TU reading is the only reproducible one | **NOT MET** (see 8.23.4) |
+| `malloc` family ≤ 18 % | **protocol-dependent** — torture60 corpus: 2.39 % of dcc self-time (5.70 % of dcc user time); `fs/open.i -O2`: **52.28 %** of dcc self-time. The 第 5.13 节 27 %/11 % pair the KPI was written against is a misreading of the profile's 1st/3rd lines (`SipHasher::write` 27.87 %, `do_user_addr_fault` 10.84 %); the real malloc family in that same file is 0.53 pts. The kernel-TU reading is the only reproducible one | **NOT MET** (see 8.23.4) |
 | `Expr`/`Stmt` clone+drop ≤ 5 % | same protocols: torture60 0.49 % of self (1.18 % of user); `fs/open.i` **11.40 %** of self (HEAD: 10.86 %) | **NOT MET** (see 8.23.4) |
 | SQLite `-O2` peak RSS ≤ 5.0 GB | **cannot be measured on this machine**: the amalgamation is gone (`find / -name sqlite3.c` returns nothing) and the number cannot be re-derived from the repository. Proxy only: kernel-TU peak RSS 472–502 MiB, `perf --check` within 0.54 % of the frozen baseline | **NOT VERIFIABLE** (see 8.23.5) |
 | Hot TU frame sum ≤ 1.3× gcc | ratchet gate PASS (`dcc_total_adj` 351 808 B ×0.999, p95 304 B); matched-symbol `dcc/gcc` **4.28×** (2.09× on `fs/open.o`). Plan decision #7 keeps 1.3× as a *reported* target with the ratchet as the enforced gate | **PARTIAL** (see 8.23.4) |
@@ -3713,7 +3713,7 @@ two pieces of evidence landed after midnight on 2026-11-27: the gate tier re-run
 | target tier (W40) reaches `/init` | **re-run today on #127 and hardened**: 90 s to `/init` under `debug_pagealloc=on` + gzip initramfs, with init printing `/proc`, `/sys`, `uname` and rebooting; the first attempt passed for the wrong reason (8.23.2) | PASS |
 | kselftest stack-class crashes cleared | 8 collections on #127 (8.23.3): **55 ok / 1 not ok** across the seven that finished, plus rseq at 5 ok / 0 not ok before its wall-clock cap (8.23.6); the one failure is `step_after_suspend_test # exit=1`, byte-identical to #126; zero `stack guard page`/`Oops` lines anywhere. The `BUG: using __this_cpu_read() in preemptible` lines that remain are present in every round since #124 at the same rate (mount 2, pidfd 4, proc 58) | PASS |
 | `runtime_closure.sh --audit-*` all green | `--audit-cc1` 2/2 (0 of 67 238 `.cmd` produced by gcc, products free of cc1 comments), `--audit-artifacts` 18/18, `--audit-dtc` 17/17; plus the two tree-wide defect audits: `audit_jump_label_sites.py` 0/131 666 sites bad, `audit_void_ptr_step.py` 0/40 105 objects bad | PASS |
-| Report chapter + `performance.md` KPI rows | §8.18–§8.23 here; `docs/performance.md` carries the 2026-11-25/26 `--write`/`--check` tables and this round's numbers | PASS |
+| Report chapter + `performance.md` KPI rows | 第 8.18–8.23 节 here; `docs/performance.md` carries the 2026-11-25/26 `--write`/`--check` tables and this round's numbers | PASS |
 
 **8.23.2 The target tier passed for the wrong reason the first time**
 
@@ -3757,9 +3757,9 @@ being `step_after_suspend_test`, byte-identical to #126. rseq is not a failure b
 collection: its two scale-bound tests exceed any budget two vCPUs can give them, and 8.23.6 shows
 what that does and does not prove.
 
-**8.23.4 The two §2.1 allocator KPIs are not met on the workload they were written for**
+**8.23.4 The two 第 2.1 节 allocator KPIs are not met on the workload they were written for**
 
-The plan's §2.1 table cites §5.13 for both numbers (27 % malloc, 11 % clone+drop). Measured today,
+The plan's 第 2.1 节 table cites 第 5.13 节 for both numbers (27 % malloc, 11 % clone+drop). Measured today,
 R=20, `perf record -e cpu-clock`, self-time attribution:
 
 | protocol | arm | malloc family | clone+drop |
@@ -3775,21 +3775,21 @@ The torture rows are four to fifty times below the 18 %/5 % targets; the kernel-
 three times above them and **did not move** across the refactor (HEAD 51.30 %/10.86 % → finished
 52.28 %/11.40 %).
 
-**Where §5.13's 27 %/11 % came from.** They are not allocator readings. Every torture60 perf report
+**Where 第 5.13 节's 27 %/11 % came from.** They are not allocator readings. Every torture60 perf report
 in `tmpx/perfshares/` opens with the same three symbols — `SipHasher::write` 24.73–28.61 %,
 `_copy_to_iter` 18.77–21.24 %, `do_user_addr_fault` 8.96–10.90 %
 (`baseline-R20.txt`, `torture-R20.txt`, `headpps.txt`, `newpps.txt`) — i.e. process start-up, pipe
 writes and page faults, which is what one-file-per-process actually spends its time on.
-`baseline-R20.txt`'s first and third lines are **27.87 % and 10.84 %**, matching the two §5.13
+`baseline-R20.txt`'s first and third lines are **27.87 % and 10.84 %**, matching the two 第 5.13 节
 figures to the second decimal, while summing the real malloc family in the same file gives
-**0.53 pts** and clone+drop **0.06 pts**. The §2.1 "current" column therefore never described the
+**0.53 pts** and clone+drop **0.06 pts**. The 第 2.1 节 "current" column therefore never described the
 allocator: 27 %/11 % are the hottest and third-hottest symbols of the profile.
 
 The KPI is judged on the kernel-TU protocol instead — the only one where the allocator is a real
 cost centre — and on that reading the refactor's W11–W16 (clone removal, in-place folding, `Arc`
 snapshots) did not reduce either share. What
 W11–W16 did deliver is measurable elsewhere and is not nothing: `_int_malloc` self time per
-`fs/open.i` went from 7 578 samples (in-place default) to 2 696 (clone default, §8.22), the
+`fs/open.i` went from 7 578 samples (in-place default) to 2 696 (clone default, 第 8.22 节), the
 compiler is back to ×1.018–×1.048 CPU of HEAD, and every product is byte-identical. But the share
 KPI as written needs an allocation strategy change (arena/interned AST, `Type` interning), not
 a clone-removal change, and that is not in W01–W54.
@@ -3802,10 +3802,10 @@ a clone-removal change, and that is not in W01–W54.
   RSS evidence available is the kernel-TU peak (472–502 MiB, all within 0.54 % of the frozen
   baseline). This is recorded as unverified rather than inherited from an older round.
 * **The frozen perf baseline cannot see the refactor.** `scripts/baselines/perf.json` was frozen
-  with `dcc_sha256 = 4f9cd194…`, i.e. *after* W11–W16 had landed (§8.22). `--check` is therefore a
+  with `dcc_sha256 = 4f9cd194…`, i.e. *after* W11–W16 had landed (第 8.22 节). `--check` is therefore a
   ceiling on post-freeze regressions only. The missing pre-refactor binary in the baseline is why
-  the ×1.20–×1.43 wall regression survived every gate until §8.22 measured HEAD directly.
-* **`perf.json` stores no allocator-share data**, so the two §2.1 share KPIs have no frozen
+  the ×1.20–×1.43 wall regression survived every gate until 第 8.22 节 measured HEAD directly.
+* **`perf.json` stores no allocator-share data**, so the two 第 2.1 节 share KPIs have no frozen
   baseline to be compared against; they are re-measured here from scratch instead.
 
 **8.23.6 rseq: scale-bound on two vCPUs — and test 9 hits an upstream bug**
@@ -3853,21 +3853,21 @@ collection proves and does not prove:
 
 **8.23.7 Verdict**
 
-Nine of the thirteen §9 clauses close outright with first-hand evidence, and a tenth (the frame
+Nine of the thirteen 第 9 节 clauses close outright with first-hand evidence, and a tenth (the frame
 clause) closes on the gate that is actually enforced — the ratchet — while missing its target
 reading (4.28× against 1.3×). Three do not close: the two allocator shares on the kernel workload
 (52 %/11 % against 18 %/5 %) and the SQLite RSS, which cannot be measured on this machine at all.
 The three cannot be closed by re-running anything: they need an allocation-strategy change
 (arena + interning), a cross-block register allocator, and a restored corpus, all outside W01–W54.
-The follow-up work items are written down in the plan's §9.1 so they are visible as work, not as a
+The follow-up work items are written down in the plan's 第 9.1 节 so they are visible as work, not as a
 rounding error.
 
 One reading has to be recorded before the verdict, because it changes how the two share clauses
-should be read. On §5.13's own corpus — 60 torture units, one process per unit — the finished tree
+should be read. On 第 5.13 节's own corpus — 60 torture units, one process per unit — the finished tree
 measures **2.39 % malloc / 0.49 % clone+drop**, both under the 18 %/5 % lines. The verdict does not
 use that reading, for two reasons: that corpus never exercises the allocator (0.53 pts of a profile
 that is 80 % process start-up, pipe writes and page faults), so a KPI that reads 2 % no matter what
-the compiler does cannot measure the thing §2.1 wrote it for; and the clause says the numbers are
+the compiler does cannot measure the thing 第 2.1 节 wrote it for; and the clause says the numbers are
 to be read against a frozen baseline, which W08 never froze for shares (8.23.5). The kernel-TU
 reading — 52.28 %/11.40 % — is where the allocator is the bottleneck, and there the refactor did
 not move either share.

@@ -251,7 +251,7 @@ AST 降级到 Typed IR 及验证阶段的语义错误（通常需 `-c` 或完整
 | **W0007** | `mixing named and unnamed asm operands` | 命名/位置混用 | asm 语句中部分操作数有 `[name]` 部分没有 | — |
 | **W0008** | `…` | mini-asm 非法操作数降级 | 模板操作数缺失/越界、matching constraint 数字无效、重复 asm 操作数名等 | — |
 
-IR/Parser 降级警告 `W1000`–`W1015` 详见 §3 末尾表格。
+IR/Parser 降级警告 `W1000`–`W1015` 详见 第 3 节 末尾表格。
 
 ### 类型转换警告：`W0301`–`W0302`
 
@@ -345,7 +345,7 @@ dcc: error: <message>
 ## 11. 添加新错误码 checklist
 
 1. 在对应子系统 `src/*.rs` 中使用 `Diagnostic::err` / `warn` 或 `err_here` / `warn_here`
-2. 选用未占用编号（参见 §2 号段表，注意 Legacy Link 仍用 `E02xx`）
+2. 选用未占用编号（参见 第 2 节 号段表，注意 Legacy Link 仍用 `E02xx`）
 3. 在 `tests/fixtures/errors/` 添加最小触发 `.c` + 运行 snapshot 更新
 4. **更新本文档**对应表格行
 5. 若用户可见频率高，在 `docs/architecture.md` 保留一行链接即可

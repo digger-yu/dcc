@@ -1,7 +1,7 @@
 # Test Coverage Index
 
 > DCC 的「特性 → 夹具 → 测试函数」索引。
-> 分层与命令清单：[`tests/README.md`](../tests/README.md) §1.1；fixture 规则：
+> 分层与命令清单：[`tests/README.md`](../tests/README.md) 第 1.1 节；fixture 规则：
 > [`tests/fixtures/README.md`](../tests/fixtures/README.md)。
 > 本文自身承载 Tier 分布、主题划分口径与 C++ ABI 主题映射。
 > 全量索引表由 `scripts/gen_coverage_index.sh` 生成，本文标记区之外为人工校订内容。
@@ -32,8 +32,8 @@ git diff --stat docs/test_coverage.md       # 只有生成区出现在 diff 里
 | 标签 | 断言 | 破了会怎样 |
 |------|------|------------|
 | `STRUCT-INCLUDE` | `grep -c 'include!("' tests/integration.rs` == `ls tests/integration/*.rs \| wc -l` | 新主题子文件没挂进壳 → 它的用例根本不参与编译，索引却可能照抄旧行数 |
-| `STRUCT-USE` | 主题子文件内不出现 `^use ` / `^mod `；壳内 `#[test]` 数为 0 | 子文件各写一遍导入 → glob 重名歧义（§5.2 规则 2） |
-| `STRUCT-HELPER` | 主题子文件的 `^fn` 数 == `#[test]` 数 | 助手函数滞留在主题文件里（§6.2 要求进 harness） |
+| `STRUCT-USE` | 主题子文件内不出现 `^use ` / `^mod `；壳内 `#[test]` 数为 0 | 子文件各写一遍导入 → glob 重名歧义（第 5.2 节 规则 2） |
+| `STRUCT-HELPER` | 主题子文件的 `^fn` 数 == `#[test]` 数 | 助手函数滞留在主题文件里（第 6.2 节 要求进 harness） |
 | `STRUCT-DANGLE` | 每个 `#[test]` 之后紧跟的是 `^fn` | 属性还在、函数没了 → 用例被静默吃掉 |
 | `COUNT-PER-FILE` / `COUNT-TOTAL` | 逐文件与合计的索引行数 == 磁盘 `grep -c '#\[test\]'` | 索引与代码漂移；漏搬一个测试立刻可见 |
 | `FIXTURE-MISSING` | 静态可解析的 `include_str!` / `.join` / 字面量引用在 `tests/fixtures/` 下真的存在 | 夹具改名或删目录后索引继续声称覆盖 |
@@ -75,7 +75,7 @@ git diff --stat docs/test_coverage.md       # 只有生成区出现在 diff 里
 | `p16_rotation.rs` | P16 真轮转寄存器：接受读数、产物排布与 gcc 反向对照 |
 | `codegen_cold_layout.rs` | 冷格外置（`DCC_COLD_OUTLINE`）：执行级与结构级判据，`break`/`continue` 改绑一类 |
 | `codegen_param_home.rs` | 形参当家（`DCC_HOME_PARAMS`）：入站号相撞与形参热值落家的执行级判据 |
-| `codegen_frame_facts.rs` | 帧槽事实 / 屏障重划 / 非局部控制流护栏的「能变红」判据（方案 §5） |
+| `codegen_frame_facts.rs` | 帧槽事实 / 屏障重划 / 非局部控制流护栏的「能变红」判据（方案 第 5 节） |
 | `xfail.rs` | 预期失败目录（`fixtures/c_xfail/`）与 objtool xfail 语料 |
 | `glue_misc.rs` | 兜底主题，硬上限 60 test / 1200 行；落点含糊的用例在这里，改名或补夹具后应重投到其余 23 个文件 |
 | `parallel_rodata.rs` | 并行发射下的 `.rodata` 内部化：与串行发射产出逐字节相同的 `.o` |
@@ -164,14 +164,14 @@ g++ 原生构建运行得到的**退出码 + stdout** 与 dcc 产物（`dcc -c` 
 | `sanitize` | 带 sanitizer 运行，或断言"运行时必须以特定方式失败" |
 | `report-only` | `#[ignore]`：默认 `cargo test` 不执行，只作为报告/对照明细存在 |
 
-| Tier | 含义（§9 权威表的用例侧投影） |
+| Tier | 含义（第 9 节 权威表的用例侧投影） |
 |------|--------------------------------|
 | `T0` | `cargo test --release` 默认执行 —— PR 必绿面（Tier 0） |
 | `T3` | 需要非默认 feature、GCC 源树，或被 `#[ignore]`/`#[cfg(any())]` 挡住的深测面（Tier 3） |
 
 Tier 1（Linux CI job 划分）与 Tier 2（内核 / 性能，`kernel_full_check.sh`、
 `kernel-bench.yml`）是**运行环境**的属性，不是单个用例的属性，因此不出现在
-生成区；`docs/ci_guide.md` 的「测试分层」一节单向引用 §9。
+生成区；`docs/ci_guide.md` 的「测试分层」一节单向引用 第 9 节。
 
 fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没有外部夹具文件；
 `+N more` = 同一用例还引用了更多夹具（完整清单由 `scripts/check_fixtures.sh`
@@ -190,10 +190,10 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | `fixtures/cpp/global_object_dynamic_init.cpp` | 该件实际位于 `tests/fixtures/cpp_abi_lifecycle/`，`fixtures/cpp/` 下不存在 | 全局动态初始化只有 GCC 差路面，没有 dcc 单侧正例 |
 | `fixtures/cpp/variadic_*.cpp` | `fixtures/cpp/` 下无 `variadic*` 文件；G12 可变参数模板的 8 个用例（`cpp_lang.rs:1862`-`2037`）走内联 AST 构造与 `--cxx-native` 源码串 | 可变参数模板没有可复用的 `.cpp` 夹具，判据只能停在语言面 |
 | `fixtures/c/riscv64_*.c` | `fixtures/c/` 下只有 `riscv_d_extension.c`、`riscv_rvv_ops.c`，没有 `riscv64_` 前缀件 | 16 个 `riscv64_*` 用例里大部分靠内联源码；跨目标面缺成组夹具 |
-| `fixtures/c/attr_*.c`（约 30 件）驱动属性主题 | `fixtures/c/` 里 `attr_*` 前缀 20 件，另有 16 件仍是 `m27_*` 前缀（含 `m27_attr_alias.c`、`m27_trap_test.c` 等） | §7.2 命名规则与 §7.4-B 改名映射尚未落地，索引里按真值显示 `m27_*` |
+| `fixtures/c/attr_*.c`（约 30 件）驱动属性主题 | `fixtures/c/` 里 `attr_*` 前缀 20 件，另有 16 件仍是 `m27_*` 前缀（含 `m27_attr_alias.c`、`m27_trap_test.c` 等） | 第 7.2 节 命名规则与 第 7.4 节-B 改名映射尚未落地，索引里按真值显示 `m27_*` |
 | `asm_register_planner_reassigns_early_clobbers` | 真名是 `asm_register_planner_reassigns_early_clobber_outputs` | 早期 clobber 重分配用例存在，只是旧文档里的名字查不到 |
 | `non_x86_backend_c_mode_no_panic` / `non_x86_backend_s_mode_compiles` | 实际用例为 `non_x86_c_mode_produces_valid_elf` 与 `non_x86_asm_minus_s_preserves_global_asm_text` | 非 x86 后端的 c/s 模式有覆盖，旧名字是编造的 |
-| `fixtures/cpp/g11_template_templates.cpp` 被模板主题驱动 | 文件在磁盘上，但 `tests/` 全树没有任何引用 | 未引用夹具；`check_fixtures.sh` 的 `UNREFERENCED` 会红，需按 §7.4-A 判定（补 test 或归档） |
+| `fixtures/cpp/g11_template_templates.cpp` 被模板主题驱动 | 文件在磁盘上，但 `tests/` 全树没有任何引用 | 未引用夹具；`check_fixtures.sh` 的 `UNREFERENCED` 会红，需按 第 7.4 节-A 判定（补 test 或归档） |
 | 同上，`fixtures/cpp/enhanced_sfinae.cpp` | 同样零引用 | 同上 |
 | `fixtures/c_xfail/` 有 2 件 | 只有 `ld_global_read.c` 一条夹具（外加 `README.md`）；`flag_clobber_frame.c` 只在 `c_asm.rs:1534` 的注释里被当作历史提及 | xfail 面比声称的小一半 |
 | 10 个 C++ 专项顶层 target 文件（`cpp_hir_legacy_correspondence.rs`、`driver_cxx_native_cli_contract.rs`、`legacy_strip_not_in_main_path.rs`、`test_g12_variadic_templates.rs`） | 顶层 `tests/*.rs` 只有 8 个；那 4 个文件的 22 个用例已并入主题文件：8 个 G12 + 4 个 `cpp_cxx_native_*` + 1 个 `cpp_strip_keywords_all_removed` → `cpp_lang.rs`，6 个 HIR/legacy 对应关系 + `help_documents_the_cxx_native_switch` + `off_forces_legacy_with_visible_decision_and_summary` + `strip_cpp_keywords_is_not_exported_in_default_build` → `cpp_runtime.rs` | 索引按真值给出落点；按主题文件过滤即可定位 |
@@ -223,7 +223,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 | run | 387 |
 | sanitize | 9 |
 
-### Tier 分布（§9 权威表；T1/T2 是 CI job 划分，不是用例属性）
+### Tier 分布（第 9 节 权威表；T1/T2 是 CI job 划分，不是用例属性）
 
 | Tier | 用例数 |
 |------|--------|
@@ -291,7 +291,7 @@ fixture 列的记录约定：`(inline)` = 源码在函数体内联构造、没�
 列义：**判据** = 该用例实际验收的东西（`compile` 只看编译产物 / `run` 跑起来看退出码
 或输出 / `cross-check` 与 g++、宿主链接器或另一条 lowering 路径对照 / `sanitize` 带
 sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认不执行；`disabled` =
-被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = §9 档位（`T0` = cargo test --release
+被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = 第 9 节 档位（`T0` = cargo test --release
 默认执行，`T3` = 特征门控 / 永不构建 / 需 GCC 源树）。Tier 列 `·` 之后是该用例携带的
 门控标注（含文件级 `#![cfg(unix)]`）。fixture 列的 `(inline)` 表示源码在函数体内联
 构造、没有外部夹具；`+N more` 表示同一用例还引用了更多夹具（完整清单由

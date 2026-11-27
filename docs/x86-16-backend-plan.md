@@ -2,7 +2,7 @@
 
 > 状态：方案稿，未开始实现。
 > 目标读者：实现者、内核构建验证者。
-> 相关文档：[kernel_build_guide.md](kernel_build_guide.md) §9、[dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)、[adding_new_isa.md](adding_new_isa.md)。
+> 相关文档：[kernel_build_guide.md](kernel_build_guide.md) 第 9 节、[dcc-kernel-build-verify-report.md](dcc-kernel-build-verify-report.md)、[adding_new_isa.md](adding_new_isa.md)。
 
 ## 0. 结论摘要
 
@@ -215,7 +215,7 @@ _Static_assert(sizeof(struct boot_params) == 4096, "");
 _Static_assert(offsetof(struct card_info, set_mode) == 4, "");
 ```
 
-同时用 `gcc -m16` 的同类 fixture 做对照（见 §9）。
+同时用 `gcc -m16` 的同类 fixture 做对照（见 第 9 节）。
 
 ## 6. 后端设计
 
@@ -362,7 +362,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 - 修饰符：`%b0`/`%w1`/`%k2` 等按操作数类型替换；
 - code16 默认宽度：`movw` 无前缀、`movl` 加 `0x66`、ESP/EBP 寻址加 `0x67`、`stosl` 加 `0x66`、`lcallw` 用 A16 disp16 + `R_386_16`；
 - 内联汇编前后保存/恢复被 clobber 的 callee-saved 寄存器；
-- 对每条模板，用 `gcc -m16 -c` 的同一模板字节做黄金对照（见 §9）。
+- 对每条模板，用 `gcc -m16 -c` 的同一模板字节做黄金对照（见 第 9 节）。
 
 ### 6.8 ELF32 对象与重定位
 
@@ -406,7 +406,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
    - `.data` 符号的 `st_size`/初始字节中的偏移常量（`offsetof`）；
    - 聚合/指针/`long`/`va_list` 的尺寸。
 4. **指令/模板对照**：对 boot 用到的每条内联汇编模板，dcc 与 gcc -m16 的编码字节一致。
-5. **QEMU 16 位运行测试**：见 §8.2。
+5. **QEMU 16 位运行测试**：见 第 8.2 节。
 6. **内核链接测试**：全部 24 个 C TU + 4 个 `.S` 用 `setup.ld` 链接，断言 `ld` 的 `ASSERT` 全过。
 7. **回归**：`cargo test` 的 x86_64 全量套件不变。
 
@@ -467,7 +467,7 @@ Module(AST) ──► 函数划分/节分配 ──► AST 直译(指令选择) 
 ### M1：最小对象发射
 
 - 交付：后端骨架、节/符号/重定位模型、ELF32/EM_386/REL 写者。
-- 退出：`int f(void){return 42;}` 的 `.o` 被 `file` 识别为 `ELF 32-bit LSB relocatable, Intel 80386`；`objdump -d` 字节符合 §6.3。
+- 退出：`int f(void){return 42;}` 的 `.o` 被 `file` 识别为 `ELF 32-bit LSB relocatable, Intel 80386`；`objdump -d` 字节符合 第 6.3 节。
 
 ### M2：编码器完备
 
