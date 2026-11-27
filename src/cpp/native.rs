@@ -17621,7 +17621,43 @@ fn const_init_int(
             let rv = const_init_int(r, symbols, layout, const_value_map)?;
             apply_const_binop(*op, lv, rv)
         },
+        // [expr.comma]/1: `(a, b)` 的值是右操作数。GCC 生成的 `insn-modes.h` 把
+        // 模式名写成 `((void) 0, E_VOIDmode)` 宏, 逗号式因此出现在静态初值里 (见
+        // `cpp_static_initializer` 的同名臂)。被丢弃的左侧必须是本折叠器认得
+        // 的常量表达式, 否则是真动态初始化, 绝不跳过 (会静默丢副作用)。
+        CppExpr::Comma(elems) => {
+            let (last, discarded) = elems.split_last()?;
+            if !discarded
+                .iter()
+                .all(|e| comma_discarded_is_const(e, symbols, layout, const_value_map))
+            {
+                return None;
+            }
+            const_init_int(last, symbols, layout, const_value_map)
+        },
         _ => None,
+    }
+}
+
+/// [expr.comma]/1 被丢弃的左操作数是否可在链接期整段跳过。
+///
+/// 与 parser 的 `comma_discarded_is_const` 同一条判据 (两个折叠层的能力必须一致,
+/// 否则同一个形状在不同语境下一个能折一个报错): `(void) 0` 的 `void` 转型壳没有
+/// 值, 剥掉后折内层; 其余形态必须经 [`const_init_int`] 折成整数常量。折不出 =
+/// 运行期才求值的表达式, 丢弃它就是改语义, 一律如实返回 false。
+fn comma_discarded_is_const(
+    e: &CppExpr,
+    symbols: &[CxxSymbol],
+    layout: &StaticInitLayout,
+    const_value_map: &HashMap<String, i128>,
+) -> bool {
+    match e {
+        CppExpr::Cast(MangleType::Void, inner)
+        | CppExpr::StaticCast {
+            ty: MangleType::Void,
+            expr: inner,
+        } => comma_discarded_is_const(inner, symbols, layout, const_value_map),
+        other => const_init_int(other, symbols, layout, const_value_map).is_some(),
     }
 }
 
@@ -17768,6 +17804,22 @@ fn cpp_static_initializer(
         CppExpr::Ternary { cond, then, els } => {
             let v = const_init_int(cond, symbols, layout, const_value_map)?;
             cpp_static_initializer(if v != 0 { then } else { els }, ty, symbols, layout, const_value_map, folded_globals, obj_inits)
+        },
+        // [expr.comma]/1: 静态初值里的逗号式取右操作数。parser 已把可折的
+        // 顶层逗号式折成 `IntLit`, 这里的臂负责 parser 折不进的语境 (如
+        // `&arr[((void) 0, k)]` 的下标保留原形的路径) 与直接来自 sema 的初值:
+        // 目标类型可以是任意标量, 故按 `cpp_static_initializer` 递归折右操作数。
+        // 被丢弃的左侧同样必须是无副作用的常量 ([`comma_discarded_is_const`]),
+        // 折不出 ⇒ None, 仍由调用方响亮拒绝。
+        CppExpr::Comma(elems) => {
+            let (last, discarded) = elems.split_last()?;
+            if !discarded
+                .iter()
+                .all(|e| comma_discarded_is_const(e, symbols, layout, const_value_map))
+            {
+                return None;
+            }
+            cpp_static_initializer(last, ty, symbols, layout, const_value_map, folded_globals, obj_inits)
         },
         // D192: `sizeof(T)` / `offsetof(T, f)` 折成链接期整数常量 ([expr.sizeof],
         // [cmacro]/4)。为什么必须在**这里**折而不是在 parse 期: 类尺寸与字段偏移

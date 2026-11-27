@@ -13062,3 +13062,51 @@ fn cpp_cc1_crtp_access() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 第 18 轮（续 43）: 枚举常量作全局标量初值 —— 真正挡路的是 `machmode.h` 的
+/// `((void) 0, E_VOIDmode)` **逗号运算符**拼法，不是枚举本身。
+///
+/// 首错来自 `c-family/c-common.cc:64` 的
+/// `machine_mode c_default_pointer_mode = VOIDmode;`。单独写 `= E_VOIDmode` 在
+/// 修前就能编过；整条宏展开是 [expr.comma]/1 的逗号式，而两层常量折叠
+/// （parser `fold_int_const_expr` 与链接期 `const_init_int` /
+/// `cpp_static_initializer`）都没有 Comma 臂 ⇒ 初值折不出 ⇒ 整份 TU 报
+/// 「static initializer that is not representable at link time」。夹具钉住
+/// 顶层初值、非零枚举量、取址下标、嵌进算术与数组维度五条通道，两编译器
+/// 都打印 `1 1 1 1 0 2 10 3`。
+///
+/// 负对照: 逗号式左侧是**函数调用**时，它是真正的运行期动态初始化
+/// （g++ 接受这种写法，语义是运行期求值后取右值），dcc 仍须响亮拒绝而不是
+/// 把副作用丢掉折成 5 —— 守卫「拒绝而不是零初始化」必须保留。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_enum_global_init() {
+    let src = include_str!("../fixtures/cpp/cc1_enum_global_init.cpp");
+    cpp_gcc_cross_check("cpp-cc1-enum-global-init", src);
+
+    let dir = std::env::temp_dir().join(format!("dcc-r43-neg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("临时目录");
+    let bad = "int f ();\n\
+               int g = (f (), 5);\n\
+               int main () { return g == 5 ? 0 : 1; }\n";
+    let sp = dir.join("neg.cpp");
+    let obj = dir.join("neg.o");
+    fs::write(&sp, bad).expect("写负对照");
+    let out = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-std=c++14", "-c", "-o"])
+        .arg(&obj)
+        .arg(&sp)
+        .output()
+        .expect("跑 dcc");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "左侧有函数调用的逗号式是真动态初始化，不得静默折叠: {stderr}"
+    );
+    assert!(
+        stderr.contains("not representable at link time"),
+        "拒绝理由应是链接期不可表示: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

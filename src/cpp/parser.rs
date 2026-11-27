@@ -3003,7 +3003,43 @@ impl<'a> CppParser<'a> {
                 let c = self.fold_int_const_expr(cond)?;
                 self.fold_int_const_expr(if c != 0 { then } else { els })
             },
+            // [expr.comma]/1: `(a, b)` 的值是右操作数, 左操作数只求值、结果丢弃。
+            // 这条臂是 GCC 头文件逼出来的: 生成的 `insn-modes.h` 把每个模式名都
+            // 写成 `((void) 0, E_VOIDmode)` 宏 (让 `-Wenum-conversion` 看得见拼写;
+            // `#define VOIDmode E_VOIDmode` 只在 `USE_ENUM_MODES` 下, cc1 不定义它),
+            // 于是 `machine_mode c_default_pointer_mode = VOIDmode;` 的初值是一棵
+            // Comma 树 —— 枚举量自身能折 (`E g = B;` 探针 rc=0), 整条逗号式却折不出,
+            // 全局标量初值被判「不可链接期表示」(实测 c-family/c-common.cc:64)。
+            // 左侧必须**本身是常量表达式**才丢: 有调用/赋值时逗号式是真动态
+            // 初始化, 跳过它等于静默丢副作用 ⇒ 如实返回 None (见
+            // [`Self::comma_discarded_is_const`])。
+            CppExpr::Comma(elems) => {
+                let (last, discarded) = elems.split_last()?;
+                if !discarded.iter().all(|e| self.comma_discarded_is_const(e)) {
+                    return None;
+                }
+                self.fold_int_const_expr(last)
+            },
             _ => None,
+        }
+    }
+
+    /// [expr.comma]/1 左操作数的**可丢弃**判据: 逗号式的值只取右操作数, 左侧只
+    /// 求值不求结果; 只有左侧本身是常量表达式 (求值无任何可观察副作用) 时把它
+    /// 整段跳过才等价。
+    ///
+    /// `(void) 0` 是这类宏最常见的拼法: `void` 转型没有值, 不是整型常量表达式,
+    /// 故先把 `void` 转型壳剥掉再折内层。其余形态一律走同一个
+    /// [`Self::fold_int_const_expr`] —— 折不出的就返回 false, 由调用方如实拒绝
+    /// (宁可报「不可链接期表示」, 也绝不丢掉运行期才发生的副作用)。
+    fn comma_discarded_is_const(&self, e: &CppExpr) -> bool {
+        match e {
+            CppExpr::Cast(MangleType::Void, inner)
+            | CppExpr::StaticCast {
+                ty: MangleType::Void,
+                expr: inner,
+            } => self.comma_discarded_is_const(inner),
+            other => self.fold_int_const_expr(other).is_some(),
         }
     }
 
@@ -3266,6 +3302,9 @@ impl<'a> CppParser<'a> {
                 | CppExpr::Sizeof(..)
                 | CppExpr::Ident(..)
                 | CppExpr::QualifiedAccess(..)
+                // [expr.comma]/1: 逗号式的值就是右操作数, 整个式子是常量时
+                // 可以直接换成字面量 (`machine_mode m = VOIDmode;` 的宏展开)。
+                | CppExpr::Comma(..)
         )
     }
 
@@ -3312,6 +3351,14 @@ impl<'a> CppParser<'a> {
                 then: Box::new(self.fold_static_init_constants(then)),
                 els: Box::new(self.fold_static_init_constants(els)),
             },
+            // [expr.comma]/1: 左侧操作数虽被丢弃, 仍要自底向上折 —— 里面可能是
+            // constexpr 调用 (`(void) 0` 之外的另一形); 整条式子的取值由
+            // `fold_int_const_expr` 的 Comma 臂决定 (只认可丢弃的常量左侧)。
+            CppExpr::Comma(v) => CppExpr::Comma(
+                v.iter()
+                    .map(|a| self.fold_static_init_constants(a))
+                    .collect(),
+            ),
             CppExpr::InitList(v) => CppExpr::InitList(
                 v.iter()
                     .map(|a| self.fold_static_init_constants(a))

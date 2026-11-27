@@ -5828,3 +5828,33 @@ error[E0500]: C++ native backend: native backend unsupported: global object 'c_d
   带进 `friend_classes` 并在实例化时代入（`T` / 注入类名两处代换）再逐位比对。
 * `c-family/c-common.cc` 下一首错 `c_default_pointer_mode` 的静态初始化
   （同一 TU 的独立缺陷，未修）。
+
+### 第 18 轮（续 43）：全局初值里的逗号式常量
+
+* 症状：`c-family/c-common.cc` 报
+  `global object 'c_default_pointer_mode' has a static initializer that is not
+  representable at link time ...`。
+* 真源：`c-family/c-common.cc:64` 的
+  `machine_mode c_default_pointer_mode = VOIDmode;`，而生成的
+  `build/gcc/insn-modes.h:12` 把每个模式名写成
+  `#define VOIDmode ((void) 0, E_VOIDmode)`（让 `-Wenum-conversion` 看得见拼写；
+  `#define VOIDmode E_VOIDmode` 只在 `USE_ENUM_MODES` 下，cc1 不定义它），
+  于是初值是一棵 `Comma` 树。枚举量自己可折（`enum E { A, B = 7 }; E g = B;`
+  的探针 rc=0），整条逗号式却折不出 ⇒ 全局标量初值被判「不可链接期表示」。
+* 修复：parser 的 `fold_int_const_expr` 与 native 的 `const_init_int` /
+  `cpp_static_initializer` 各补 `Comma` 臂 —— 取右操作数，左侧逐项经
+  `comma_discarded_is_const` 判定（`(void) 0` 剥壳后折内层；其余必须真能折成
+  整型常量），折不出就如实返回 None：宁可报「不可链接期表示」，绝不跳过运行期
+  副作用。两层共用同一条判据，避免同一形状在不同语境一个能折、一个报错。
+* 验证：四形最小探针修前红、修后 rc=0；新增夹具
+  `tests/fixtures/cpp/cc1_enum_global_init.cpp`（枚举标识符、逗号式、`void`
+  转型壳、宏别名四形 + 动态初始化反面对），g++ 与 dcc 同打印
+  `1 1 1 1 0 2 10 3`。
+* TU 复测：`c-family/c-common.cc` rc=1（2307 s），`c_default_pointer_mode`
+  已越过，下一枚独立错误逐字
+  `invalid use of incomplete type '__dcc_template_poly_int_n1_ulong'`
+  （实例完整性族，续 35 未闭合的同一格）。
+* 门禁（`LC_ALL=C`）：lib 3912 passed / integration 1813 passed / fixtures 全绿
+  （`scanned=151`）。
+* 残留：`poly_int<1,unsigned long>` 实例在 `c-common.cc` 仍可能在要求完整时
+  尚未落位；`c-typeck` 的 wide-int 引用绑定与 `gimple-parser` 的性能悬崖仍红。
