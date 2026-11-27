@@ -1097,9 +1097,14 @@ pub fn dropping_value_is_safe(e: &Expr) -> bool {
         | Expr::Deref { e, .. }
         | Expr::Member { expr: e, .. } => dropping_value_is_safe(e),
         Expr::Index { arr, idx, .. } => dropping_value_is_safe(arr) && dropping_value_is_safe(idx),
-        // 整数除/模会 #DE 陷入：求值本身就是可观察行为。
-        Expr::Binop { op, l, r, .. } => {
-            !matches!(op, ast::BinOp::Div | ast::BinOp::Mod)
+        // 整数除/模会 #DE 陷入：求值本身就是可观察行为。浮点除法不会陷
+        // （默认 fenv 下 1.0/0.0 = ±Inf），可放行；torture/builtin-logb-1.c
+        // 的 `__builtin_logbf(-100/3.0)` 折成常量后，条件里这层 Div 不
+        // 放行就会把整条条件作为语句保留，运行期白白发一次 logbf 调用。
+        Expr::Binop { op, l, r, ty, .. } => {
+            let float_div = *op == ast::BinOp::Div
+                && matches!(ty, Type::Float | Type::Double | Type::LongDouble | Type::Float128);
+            (!matches!(op, ast::BinOp::Div | ast::BinOp::Mod) || float_div)
                 && dropping_value_is_safe(l)
                 && dropping_value_is_safe(r)
         },

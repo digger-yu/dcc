@@ -1841,6 +1841,20 @@ fn fma_overflow_const_p() {
     let _ = fs::remove_file(&exe);
 }
 
+/// logb/significand/浮点分类谓词的常量折叠：logb 走精确位型指数
+/// （含次正规）、significand 取尾数、isnan/isinf/signbit 直接折常量，
+/// 且 -NaN 类实参必须保持符号位。夹具不链 libm，漏折即链接失败。
+#[test]
+#[cfg(unix)]
+fn logb_significand_const_fold() {
+    let src = include_str!("../fixtures/c/logb_significand_fold.c");
+    let (out, exe) = run_compile_and_run("logb-significand-fold", src);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "logb/significand 折叠值错误或有未折叠的 libm 引用");
+    let _ = fs::remove_file(&exe);
+}
+
 /// inline asm `t`（x87）通道绑定 long double：全局/局部输入与全局/局部
 /// 写回都必须走真 80-bit tbyte，输出与 gcc 逐字符一致、退出码 0。
 /// 覆盖 REX 前缀顺序与全局读侧 movsd 两类根因修复。

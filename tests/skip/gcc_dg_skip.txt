@@ -331,6 +331,15 @@ torture/builtin-math-7.c
 # 目标）照发；见 semantics::call_is_noreturn 与夹具
 # tests/fixtures/c/noreturn_dead_code.c（集成测试 `noreturn_dead_code`）。
 
+# builtin-logb-1 — 已恢复。四个缺口叠加: (a) isnan/isinf/isfinite/
+# signbit 谓词对常量实参不折; (b) significand 无折叠; (c) logb(NaN)
+# 直接返回 f64::NAN 丢了符号 (logb(-NaN) 必须是 -NaN, 否则
+# copysign(1, logb(-NaN)) != copysign(1, -NaN) 折成真); (d) fold_float
+# 对 LongDouble 一律拒绝, 而 LD 常量算术 (如 -100/3.0L) 只要无损降
+# f64 就该折。另外 semantics::dropping_value_is_safe 原先对 Div 一律
+# 保守 (整数除零 #DE), 连浮点除法也拦, 使折好的条件又回到运行期发
+# logb 调用。夹具不链 libm; 见集成测试 `logb_significand_const_fold`。
+
 # torture/pr98219-1.c / pr98219-2.c：测 x86 `__attribute__((interrupt))` 的
 # 中断帧布局（main 里手工 push SS/RSP/RFLAGS/RIP 后 jmp 进 handler）。
 # dcc 既不支持 interrupt 属性（按普通 SysV ABI 传参，frame 取不到），也不
@@ -364,7 +373,6 @@ torture/builtin-integral-1.c
 torture/builtin-frexp-1.c
 torture/builtin-isinf_sign-1.c
 torture/builtin-ldexp-1.c
-torture/builtin-logb-1.c
 torture/builtin-math-1.c
 torture/builtin-math-3.c
 torture/builtin-math-4.c

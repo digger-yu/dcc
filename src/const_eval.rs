@@ -1049,6 +1049,33 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "isnan" | "isnanf" | "isnanl" if argc == 1 => {
             return Ok(Some(ConstValue::Int(fa(0)?.is_nan() as i128)))
         },
+        // isinf/isinf_sign/isfinite/signbit: 浮点分类谓词, 常量实参直接折。
+        // torture/builtin-logb-1.c 的 TESTIT3 用 isinf/isnan 包住
+        // logb(±inf)/significand(±inf) 的判据; isinf 不折时整条条件
+        // 留到运行期, 内层 logb/significand 调用也跟着残留(libm 引用)。
+        // isinf_sign: +Inf→1, -Inf→-1, 其他(含 NaN)→0 (与 codegen 展开同语义)。
+        "isinf" | "isinff" | "isinfl" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(fa(0)?.is_infinite() as i128)))
+        },
+        "isinf_sign" | "isinf_signf" | "isinf_signl" if argc == 1 => {
+            let x = fa(0)?;
+            let v = if x.is_infinite() {
+                if x.is_sign_negative() {
+                    -1
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            return Ok(Some(ConstValue::Int(v)));
+        },
+        "isfinite" | "isfinitef" | "isfinitel" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(fa(0)?.is_finite() as i128)))
+        },
+        "signbit" | "signbitf" | "signbitl" if argc == 1 => {
+            return Ok(Some(ConstValue::Int(fa(0)?.is_sign_negative() as i128)))
+        },
         // lfloor/llfloor/lceil/llceil: GCC 扩展的「向整型取整」内建
         // (glibc 无同名符号, 常量路径直接折成整数)。
         "lfloor" | "llfloor" if argc == 1 => {
@@ -1082,6 +1109,9 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
         "log10" if argc == 1 => Some(libm::log10(fa(0)?)),
         "log1p" if argc == 1 => Some(libm::log1p(fa(0)?)),
         "logb" if argc == 1 => Some(const_logb(fa(0)?)),
+        // significand(x): x 的尾数（指数归一到 [1,2)，符号保留）。
+        // ±0/±Inf/NaN 原样返回。torture/builtin-logb-1.c 的 TESTIT 族靠它。
+        "significand" if argc == 1 => Some(const_significand(fa(0)?)),
         "sin" if argc == 1 => Some(libm::sin(fa(0)?)),
         "cos" if argc == 1 => Some(libm::cos(fa(0)?)),
         "tan" if argc == 1 => Some(libm::tan(fa(0)?)),
@@ -1163,7 +1193,10 @@ fn eval_math_builtin(name: &str, args: &[Expr]) -> Result<Option<ConstValue>, Co
 /// libm 0.2 未导出顶层 `logb`, 这里按 IEEE-754 位型直接算。
 fn const_logb(x: f64) -> f64 {
     if x.is_nan() {
-        return f64::NAN;
+        // NaN 原样返回: logb(-NaN) 必须是 -NaN, 符号丢了会让
+        // `copysign(1, logb(-NaN)) != copysign(1, -NaN)` 折成真
+        // (torture/builtin-logb-1.c 的 TESTIT3 靠它消 link_error)。
+        return x;
     }
     if x.is_infinite() {
         return f64::INFINITY;
@@ -1181,6 +1214,17 @@ fn const_logb(x: f64) -> f64 {
         let msb = 63 - (mant | 1).leading_zeros() as i32;
         (msb - 1074) as f64
     }
+}
+
+/// `significand` 常量折叠: 返回 x 的尾数 (指数归一到 [1,2), 符号保留)。
+/// ±0/±Inf/NaN 原样返回。用 `libm::ldexp` 按 2 的幂精确缩放，
+/// 次正规数也无舍入 (先算 const_logb 得到无偏指数再反缩放)。
+fn const_significand(x: f64) -> f64 {
+    if x == 0.0 || x.is_nan() || x.is_infinite() {
+        return x;
+    }
+    let e = const_logb(x) as i32;
+    libm::ldexp(x, -e)
 }
 
 /// 半值**到偶**取整为 i64 (llrint/lrint 语义; libm 0.2 未导出)。
@@ -2306,11 +2350,29 @@ fn fold_float<F>(
 where
     F: FnOnce(f64, f64) -> f64,
 {
-    if fenv_access || a.is_long_double() || b.is_long_double() || a.is_float128() || b.is_float128()
-    {
+    if fenv_access || a.is_float128() || b.is_float128() {
         return Err(ConstEvalError::NotConstant);
     }
-    Ok(ConstValue::Float(FloatConst::F64(f(a.as_f64(), b.as_f64()))))
+    // long double 只有在**两边都能无损降为 f64**（位型 round-trip 不变）
+    // 时才进 f64 通道。字面量 3.0L/-0x1p5L 这类无损可算；1.1L 这类十进制
+    // 展开后丢位的仍拒绝。torture/builtin-logb-1.c 的 LD 判据全靠它：
+    // `-100/3.0L` 不折时整个 logbl/significandl 判据都留到运行期。
+    let (x, y) = match (lossless_f64(a), lossless_f64(b)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return Err(ConstEvalError::NotConstant),
+    };
+    Ok(ConstValue::Float(FloatConst::F64(f(x, y))))
+}
+
+/// 无损降到 f64：LongDouble 要求位型 round-trip 不变，其余直接 as_f64。
+fn lossless_f64(v: FloatConst) -> Option<f64> {
+    match v {
+        FloatConst::LongDouble(bits) => {
+            let x = crate::float80::to_f64(&bits);
+            (crate::float80::from_f64(x) == bits).then_some(x)
+        },
+        _ => Some(v.as_f64()),
+    }
 }
 
 fn add_values(
