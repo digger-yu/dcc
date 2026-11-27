@@ -180,7 +180,7 @@ pub fn resolve_with_config(
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut errors = Vec::new();
 
-    // ----- Pass 0: 检查 --no-undefined-version (使用 cfg.version_table) -----
+    // Pass 0: 检查 --no-undefined-version (使用 cfg.version_table)
     if cfg.no_undefined_version {
         // 收集所有未定义的 name@ver 引用
         let mut undef_refs: Vec<String> = Vec::new();
@@ -434,14 +434,14 @@ fn is_implicit_undef(name: &str) -> bool {
         // implicit undefined 以让测试编译通过 (运行时由 libc 提供).
         "strcasecmp" | "strncasecmp" | "fma" | "fmaf" | "fmal" |
         "__mulsc3" | "__muldc3" | "__divsc3" | "__divdc3" |
-        // wchar_t 字符串/内存库 (Section 11 P0.1): wcscpy/wcscmp/wcslen/wcschr/
+        // wchar_t 字符串/内存库: wcscpy/wcscmp/wcslen/wcschr/
         // wcsncmp/wcsrchr/wcscat/wmemcpy/wmemmove/wmemset/wmemcmp.
         "wcscpy" | "wcscat" | "wcscmp" | "wcsncmp" | "wcslen" | "wcschr" | "wcsrchr" |
         "wmemcpy" | "wmemmove" | "wmemset" | "wmemcmp" |
-        // POSIX signal (Section 11 P0.2): sigaction / sigaltstack / signal.
+        // POSIX signal: sigaction / sigaltstack / signal.
         // 这些函数由 libc 提供, 列为 implicit undefined 以使 host gcc 链接成功.
         "sigaction" | "sigaltstack" | "signal" |
-        // 复杂数学 (Section 11 P0.3): cproj / cabs / carg 走 libm.
+        // 复杂数学: cproj / cabs / carg 走 libm.
         "cproj" | "cabs" | "carg"
     )
 }

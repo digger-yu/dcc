@@ -10,9 +10,7 @@
 
 use crate::ast::{self, find_field, ArraySize, Expr, Type};
 
-// ============================================================================
 // Layer 1: 对象解析 (resolve)
-// ============================================================================
 
 /// 源名称解析后的对象身份。
 /// 仅回答 "这个名字指的是哪个对象", 不含类型/偏移/地址。
@@ -91,9 +89,7 @@ pub enum StorageType {
     },
 }
 
-// ============================================================================
 // Layer 2: 地址计算 (address)
-// ============================================================================
 
 /// 地址描述符: 一个 lvalue 表达式的地址语义。
 /// 不包含任何寄存器/指令信息, 纯数据。
@@ -129,7 +125,7 @@ pub enum AddressBase {
     /// `stack_offset` 那张槽里，后端必须按名字走 `home_for` 的单一读入口。
     /// 旧实现无条件给 `StackSlotLoad`，于是绑了寄存器的指针（如 Lua 的
     /// `base`/`pc`）在下标/箭头基址处仍读栈槽，读到从未写入的垃圾 —— 这正是
-    /// 指针绑定在 364 语料上炸出十个 SEGV 的根因（见 v2 验证报告 §6.5）。
+    /// 指针绑定在 364 语料上炸出十个 SEGV 的根因（见）。
     HomeLoad { name: String },
     /// 语义层无法给出基址 (既不是 lvalue 也不是指针 rvalue)。后端遇到它
     /// 必须整体退回自己的旧路径, 不允许用占位地址静默发指令。
@@ -200,9 +196,7 @@ pub enum ElementKind {
     Vector { elem_size: usize, count: usize },
 }
 
-// ============================================================================
 // Layer 3: 物化动作 (后端特定)
-// ============================================================================
 
 /// 物化动作: 给定地址, 要做什么。
 /// 由 Layer 2 产出, Layer 3 (各后端) 消费。
@@ -226,9 +220,7 @@ pub enum MaterializeAction {
     ComplexStore,
 }
 
-// ============================================================================
 // ObjectResolver trait: 后端向语义层提供名字查找能力的接口
-// ============================================================================
 
 /// 对象解析上下文。每个后端实现此 trait 提供名字查找能力。
 ///
@@ -257,9 +249,7 @@ pub trait ObjectResolver {
     }
 }
 
-// ============================================================================
 // Layer 2 核心函数: 地址计算 (后端无关)
-// ============================================================================
 
 /// 地址计算的上下文信息。
 /// 提供 Layer 2 需要但不在 ObjectResolver 中的信息。
@@ -421,7 +411,7 @@ fn lvalue_address<R: ObjectResolver>(resolver: &R, expr: &Expr) -> AddressDescri
                 // 下标偏移叠在值上后恰好又是槽地址, 于是被误判为「已是值」:
                 // `t[i]->sym[j]` 被发成 `t + i*8 + off(sym) + j` (少一次解引用),
                 // 而 `t[i]->len` (字段偏移 0) 恰好掩盖了它 —— 内核 scripts/kallsyms
-                // 的 insert_real_symbols_in_table 因此在 O2 内联后读栈垃圾, 生成的
+                // insert_real_symbols_in_table 因此在 O2 内联后读栈垃圾, 生成的
                 // kallsyms_token_table 含控制字符, 汇编期 unterminated string。
                 // 判据复用 Index 臂的单一入口 [`is_memory_ptr_lvalue_base`]:
                 // Member (指针字段) 的描述符已是**值**, 不能进这一支, 否则
@@ -592,7 +582,7 @@ pub fn compute_index_offset(idx: &Expr, elem_ty: &Type) -> ByteOffset {
     // `const_eval_through_comma` 同一道闸）。`const_eval` 对赋值表达式走宽松
     // 口径（返回右值、把 store 留给运行期），而这里的结果会把整个下标表达式
     // **替换成常量**：`g[(s.n = 4) + 1]` 的赋值因此永远不执行（dcc -O0/-O1
-    // 实测整条 store 消失，gcc 不变；报告 §5.47 的第二个缺陷）。
+    // 实测整条 store 消失，gcc 不变；第二个缺陷）。
     if !discarded_value_needs_code(idx) || dropping_value_is_safe(idx) {
         if let Ok(val) = crate::const_eval::eval(idx) {
             let byte_off = (val as i64).wrapping_mul(stride as i64);
@@ -609,9 +599,7 @@ pub fn compute_index_offset(idx: &Expr, elem_ty: &Type) -> ByteOffset {
     }
 }
 
-// ============================================================================
 // 辅助函数
-// ============================================================================
 
 /// 根据存储信息确定基址 (Layer 1 -> Layer 2 的桥梁)。
 fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressDescriptor {
@@ -648,7 +636,7 @@ fn address_from_storage(storage: StorageInfo, ty: &Type, name: &str) -> AddressD
             },
             // 栈上数组/向量/结构体/联合体: 槽位即对象地址, 取地址 (LEA FP+offset)。
             // 聚合是 lvalue, 标识符的值约定为其栈槽地址 (见 x86_64 gen_lvalue_addr
-            // 的 Ident 分支)。若误走 StackSlotLoad 会把槽内数据当指针解引用
+            // Ident 分支)。若误走 StackSlotLoad 会把槽内数据当指针解引用
             // (如 s.v[0] 对含向量字段的结构体参数访问时段错误)。
             (StorageClass::Stack, Type::Array(_, _))
             | (StorageClass::Stack, Type::Vector(_, _))
@@ -919,9 +907,7 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
     }
 }
 
-// ============================================================================
 // 共享的表达式判据（codegen 与 SSA 降级共用）
-// ============================================================================
 
 /// 这条表达式求值是否带副作用（自增自减/赋值/调用/它们嵌套在任何子表达式里）。
 ///
@@ -929,7 +915,7 @@ pub fn storage_type_from_ast(ty: &Type) -> StorageType {
 /// 这一类降级在 **codegen**（`x86_64` 的复合赋值单求值路径）与 **SSA 构建器**（自增
 /// 自减、复合赋值）两侧都需要同一个判据。以前它只在 x86_64 里有，于是 SSA 侧根本
 /// 没法区分「重复降级子表达式无害」与「会把 `i++` 跑两遍」—— 实测 -O2 下
-/// `a[i] += 7` 的返回值是未初始化垃圾、`a[i++] += 5` 写错位置（见 `docs/` 本轮记录）。
+/// `a[i] += 7` 的返回值是未初始化垃圾、`a[i++] += 5` 写错位置。
 /// 判据只写一份，两侧都从这里取。
 pub fn expr_has_side_effects(e: &Expr) -> bool {
     match e {
@@ -940,7 +926,7 @@ pub fn expr_has_side_effects(e: &Expr) -> bool {
             // （可能带 sNaN 的 fenv 异常）才保持「有副作用」。这一条以前对所有类型
             // 都判真，代价是内核 `BUILD_BUG_ON_ZERO(e)` 的 `-!!(e)` 让**整条实参**
             // 被当成有副作用，`__always_inline` 因此拒展开（实测 `field_multiplier`
-            // 留在 `__bad_mask` 引用上，见 kernel 构建 §5.0q）。
+            // 留在 `__bad_mask` 引用上，见）。
             (matches!(op, ast::UnOp::Neg)
                 && matches!(
                     ty,
@@ -1039,7 +1025,7 @@ pub fn discarded_value_needs_code(e: &Expr) -> bool {
         // `VaArg` 每次求值都推进游标；`AsmExpr` 就算不 volatile 也不允许编译器删；
         // `StmtExpr`/`CompoundLit`/`InitList` 里面能塞任何语句，拆开看不划算。
         //
-        // 这一格曾试过两条放宽（本轮删掉，别再拿实测当理由）：「`&&`/`||`/`?:` 左侧能折成
+        // 这一格曾试过两条放宽（已删掉，别再拿实测当理由）：「`&&`/`||`/`?:` 左侧能折成
         // 常量时只问会被求值的那一侧」与「`StmtExpr` 的 `eval` 算得出整数就不留码」。
         // 逐条单独摘除后重跑靶件与 18 个真对象：两者**都不承重** —— 因为条件已折成常量时，
         // 留在树里的那句 `(void)cond` 会被后续的 `fold_expr` 再拆一层，`0 && 调用` 自己就
@@ -1191,9 +1177,7 @@ pub fn exprs_structurally_equal(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-// ============================================================================
 // CPU ISA 特性规格 —— 全项目唯一真源
-// ============================================================================
 
 /// x86-64 CPUID 特性规格表。
 ///
@@ -1208,10 +1192,9 @@ pub fn exprs_structurally_equal(a: &Expr, b: &Expr) -> bool {
 /// 用同一份规格，否则两条链接路径会解析出不同变体 —— 本模块就是那份规格。
 ///
 /// `src/cpuid.rs::detect_x86()`（`CpuFeatures`，宿主进程内用 `__cpuid` intrinsic
-/// 命令式赋值）与本表的 leaf/bit 编号**逐条对过**（对表过程记在
-/// `docs/wp_ifunc_real_fix.md`），并有单元测试 `table_agrees_with_host_detector`
-/// 把两者在同一台真机上钉在一起比对。`src/cpuid.rs` 不在本轮改动范围内，
-/// 它应当改为消费本表（见报告「需主控代做的跨所有权改动」）。
+/// 命令式赋值）与本表的 leaf/bit 编号**逐条对过**，并有单元测试
+/// `table_agrees_with_host_detector` 把两者在同一台真机上钉在一起比对。
+/// `src/cpuid.rs` 应当改为消费本表。
 pub mod cpu_isa {
     /// CPUID 结果寄存器编号（`CpuidBit::reg`）。
     pub const REG_EAX: u8 = 0;
@@ -1253,7 +1236,7 @@ pub mod cpu_isa {
         pub cloneable: bool,
     }
 
-    // ---- 表行构造宏 ----
+    // 表行构造宏
     //
     // 用宏而不是 `const fn`：`IsaFeature::bits` 是 `&'static [CpuidBit]`，而
     // `&[...]` 这种临时量提升（rvalue static promotion）只在**常量上下文里内联
@@ -1389,13 +1372,13 @@ pub mod cpu_isa {
     ///     搜不到相应字段），所以这里不是「两份表错得不同」而是「一侧缺口」；本表仍按
     ///     权威源写位号（serialize = (7,0):EDX#14，clwb = (7,0):EBX#24）。
     /// 本表按**权威源**而不是按 `detect_x86()` 写；两者的统一属于跨所有权事项
-    /// （`src/cpuid.rs` 不在本工作包内，且单元判据 `table_agrees_with_host_detector` 只
+    /// （`src/cpuid.rs` 不在此范围内，且单元判据 `table_agrees_with_host_detector` 只
     /// 列举两边都有的名字，拓不到上述三项）。
-    /// 名字集合则是对 gcc 13.3 逐个实测 `__builtin_cpu_supports("<n>")` 能否编过得
-    /// 出来的（取数过程记在 `docs/wp_ifunc_real_fix.md`）。
+    /// 名字集合则是对 gcc 13.3 逐个实测 `__builtin_cpu_supports("<n>")` 能否编得过
+    /// 来的。
     /// `clone_priority` 只对 cloneable 条目有意义（取值来自 gcc 13 实测的判定链）。
     pub static FEATURES: &[IsaFeature] = &[
-        // ---- CPUID leaf 1, ECX ----
+        // CPUID leaf 1, ECX
         f1ecx!("sse3", 0, 25, true),
         // XSAVEOPT 在 gcc/libgcc 的语义里**不是** leaf1/ECX#0（虽然 SDM 也把 leaf1/ECX#0
         // 叫一个历史同名位）：`cpuinfo.h` 从 CPUID.(0xD,1):EAX#0 取它，见下面 `leafd1eax!`。
@@ -1412,13 +1395,13 @@ pub mod cpu_isa {
         f1ecx!("osxsave", 27, 0, false),
         f1ecx!("f16c", 29, 0, false),
         f1ecx!("rdrnd", 30, 0, false),
-        // ---- CPUID leaf 1, EDX ----
+        // CPUID leaf 1, EDX
         f1edx!("cmov", 15, 0, false),
         f1edx!("mmx", 23, 10, true),
         f1edx!("fxsr", 24, 0, false),
         f1edx!("sse", 25, 15, true),
         f1edx!("sse2", 26, 20, true),
-        // ---- CPUID leaf 7 sub-leaf 0, EBX ----
+        // CPUID leaf 7 sub-leaf 0, EBX
         // 本节位号的权威来源：Linux `arch/x86/include/asm/cpufeatures.h` 的
         // 「CPUID level 0x00000007:0 (EBX), word 9」，并与 gcc `cpuid.h` 的 `bit_*`
         // 与 `cpuinfo.h` 里「`ebx & bit_*`」的寄存器一起对账（三处一致才采纳）。
@@ -1437,11 +1420,11 @@ pub mod cpu_isa {
         // RDSEED = CPUID.(EAX=07H,ECX=0):EBX[18]（Intel SDM 与 gcc 的 `bit_RDSEED` 同位）。
         // 这里曾经是 22 —— 22 是 ENCLV，本机（有 rdseed）因此一直读不到，而 gcc 报 1。
         // 它不是 `cloneable`，所以不会被 resolver 序列照到，但 `__builtin_cpu_supports("rdseed")`
-        // 的答案必须与 gcc/libgcc 一致；由判据
+        // 答案必须与 gcc/libgcc 一致；由判据
         // `attr_target_clones_cpu_supports_matrix_matches_gcc` 钉住（逐名字与 gcc 对照）。
         f7ebx!("rdseed", 18, 0, false),
         f7ebx!("sha", 29, 0, false),
-        // ---- CPUID leaf 7 sub-leaf 0, ECX ----
+        // CPUID leaf 7 sub-leaf 0, ECX
         // PKU 取 **OSPKE**(ECX[4]) 而不是 ECX[3]：`cpuinfo.h` 的原话是
         // 「NB: bit_OSPKE indicates that OS supports PKU」，即 gcc 对
         // `__builtin_cpu_supports("pku")` 的答案就是 OSPKE 位。照 SDM 用 ECX[3]
@@ -1456,10 +1439,10 @@ pub mod cpu_isa {
         // 写 `ecx & bit_MOVDIRI`，`cpuid.h` 的 `bit_MOVDIRI` 是 `1<<27`）。这里曾错写成
         // **EDX[27]**：本机（Rocket Lake）ECX#27=0而 EDX#27=1（那一位是
         // INTEL_STIBP），于是 `__builtin_cpu_supports("movdiri")` 在**不支持**该指令的
-        // 机器上报 1 —— gcc 报 0。这个错靠「把 movdiri 从对照夹具里排除」掩盖过一轮
+        // 机器上报 1 —— gcc 报 0。这个错靠「把 movdiri 从对照夹具里排除」掩盖过
         // （当时把它当成「libgcc 实现细节」），现在位号改对并把名字放回夹具。
         f7ecx!("movdiri", 27, 0, false),
-        // ---- CPUID leaf 7 sub-leaf 0, EDX ----
+        // CPUID leaf 7 sub-leaf 0, EDX
         // SERIALIZE = CPUID.(7,0):**EDX[14]**（Linux word 18 `(18*32+14)`；`cpuinfo.h`
         // 也写 `edx & bit_SERIALIZE`）。这里曾经是 EBX[14] —— 那一位是 MPX，方向错的
         // 两个后果是「有 serialize 的机器答 0」与「有 MPX 的旧机器答 1」。
@@ -1467,15 +1450,15 @@ pub mod cpu_isa {
         f7edx!("ibt", 20, 0, false), // = CET_IBT
         // AVX512_VP2INTERSECT = (7,0):EDX[8]，且 gcc 把它放在 `if (avx512_usable)` 块里
         // → 需要 XCR0 0xE6。它在 `FEATURES_TAIL`（那里才允许写 xcr0_mask）。
-        // ---- CPUID leaf 7 sub-leaf 1, EAX ----
+        // CPUID leaf 7 sub-leaf 1, EAX
         // 这一子叶由 `PROBES` 的 `(7,1)` 那条采集，并用 `(7,0):EAX`（最大子叶号）门控。
         // `avx512bf16` 的唯一意义是「Intel model 0x55 到底是 Cooper Lake 还是
         // Cascade Lake」；`avx_vnni` 也在这里（见 `FEATURES_TAIL`）。
-        // ---- CPUID leaf 0xD sub-leaf 1, EAX ----
+        // CPUID leaf 0xD sub-leaf 1, EAX
         leafd1eax!("xsaveopt", 0, 0, false),
         leafd1eax!("xsavec", 1, 0, false),
         leafd1eax!("xsaves", 3, 0, false),
-        // ---- CPUID leaf 0x8000_0001, ECX / EDX ----
+        // CPUID leaf 0x8000_0001, ECX / EDX
         ext1ecx!("lahf_sahf", 0, 0, false),
         ext1ecx!("lzcnt", 5, 0, false),
         ext1ecx!("abm", 5, 0, false), // AMD 写法，与 lzcnt 同位
@@ -1494,7 +1477,7 @@ pub mod cpu_isa {
         ext1edx!("rdtscp", 27, 0, false),
         ext1edx!("lm", 29, 0, false),
         ext1edx!("3dnow", 31, 0, false),
-        // ---- CPUID leaf 0x8000_0008, EBX ----
+        // CPUID leaf 0x8000_0008, EBX
         // CLZERO = (0x80000008):EBX[0]，AMD znver1/znver2 的分类守卫。
         ext8ebx!("clzero", 0, 0, false),
         ext8ebx!("wbnoinvd", 9, 0, false),
@@ -1613,7 +1596,7 @@ pub mod cpu_isa {
         },
         // AVX512_BF16 在 **(7,1):EAX#5**，且 gcc 只在 `avx512_usable` 下采纳它。
         // 这里故意**不**加 avx512f 那个 CPUID 位（与 `avx512!` 宏不同形）：`cpuinfo.h`
-        // 的条件就是「XCR0 允许 5 个 AVX-512 状态位 + 本位」，多加一位会让分类表与
+        // 条件就是「XCR0 允许 5 个 AVX-512 状态位 + 本位」，多加一位会让分类表与
         // gcc 的 `FEATURE_AVX512BF16` 在「有 bf16 而无 f」的假想 CPU 上给出不同答案。
         IsaFeature {
             name: "avx512bf16",
@@ -1644,9 +1627,9 @@ pub mod cpu_isa {
         avx512!("avx512vpopcntdq", REG_ECX, 14, 0, false),
     ];
 
-    // ---- 表行构造宏（`bit_feature!` / `f1ecx!` / `avx512!` 等）定义在
+    // 表行构造宏（`bit_feature!` / `f1ecx!` / `avx512!` 等）定义在
     // `IsaFeature` 之后、`FEATURES` 之前：`macro_rules!` 是文本作用域，必须先定义
-    // 后使用。----
+    // 后使用。
 
     /// 完整特性表（两段拼接后的视图）。
     pub fn all() -> impl Iterator<Item = &'static IsaFeature> {
@@ -1745,7 +1728,7 @@ pub mod cpu_isa {
     pub const SLOT_XCR0_LOW: usize = 14;
     pub const SLOT_VENDOR_KIND: usize = 15;
     pub const SLOT_INIT_DONE: usize = 16;
-    // ---- 本轮为「`__builtin_cpu_is` 的型号名也是真实现」新增的槽 ----
+    // 为「`__builtin_cpu_is` 的型号名也是真实现」新增的槽
     /// `(7,0):EAX` = leaf 7 的最大子 leaf 号。**只当门控用**：
     /// `cache_slot(7, 0, REG_EAX)` 故意返回 `None`，否则某位若被误写成
     /// 「(7,0) 的 EAX」就会读到最大值而不是特性字（与下面两个子 leaf 槽同形）。
@@ -1837,7 +1820,7 @@ pub mod cpu_isa {
             // 对 (7,0):EAX 返回 None），但没有它就发不出 `(7,1)` 那一叶的门控 ——
             // gcc 在 `cpu_indicator_init` 里同样先 `__cpuid_count (7, 0, max_subleaf_level, ...)`
             // 再 `if (max_subleaf_level >= 1)`。`probe_gates_are_satisfiable` 钉「写它
-            // 的探测必须早于读它的探测」。
+            // 探测必须早于读它的探测」。
             out_eax: Some(SLOT_LEAF7_MAX),
             out_ebx: Some(SLOT_LEAF7_EBX),
             out_ecx: Some(SLOT_LEAF7_ECX),
@@ -1847,7 +1830,7 @@ pub mod cpu_isa {
             // 子 leaf 1：超过最大子 leaf 号的 CPUID 会**返回子 leaf 0 的内容**（与
             // 「超过最大 leaf 号返回最高基本叶」同一条硬件行为）。所以这一叶必须
             // 用 `SLOT_LEAF7_MAX` 门控，否则 `avx512bf16` 会读到 (7,0):EAX 的 bit 5
-            //（= PREFETCHWT1 那一侧的字段），得到一个看起来合理的假答案。
+            // （= PREFETCHWT1 那一侧的字段），得到一个看起来合理的假答案。
             leaf: 7,
             subleaf: 1,
             gate: Gate::LeafAtLeast {
@@ -1879,7 +1862,7 @@ pub mod cpu_isa {
             // （`SLOT_LEAF0_EAX`，本机 0x20）永远不可能 >= 0x8000_0000 —— 拿它当门控就是
             // 永假，结果 `SLOT_EXT_MAX_EAX` 永远是 0，下一叶（0x8000_0001）也跟着不跑，
             // 于是 `lzcnt`/`abm`/`lm`/`nx`/`syscall`/`rdtscp`/`lahf_sahf`/`sse4a`/`3dnow*` 全体
-            // 静默读 0（本轮由与 gcc 的逐名字对照才发现）。gcc 的 `cpu_indicator_init` 同样
+            // 静默读 0（由与 gcc 的逐名字对照才发现）。gcc 的 `cpu_indicator_init` 同样
             // 是无条件取 0x8000_0000。不变量由 `probe_gates_are_satisfiable` 钉住。
             gate: Gate::None,
             out_eax: Some(SLOT_EXT_MAX_EAX),
@@ -1927,14 +1910,13 @@ pub mod cpu_isa {
     ///
     /// 厂商串的拼接顺序是 **EBX, EDX, ECX**（不是字母序，x86 的历史怪癖），所以
     /// “Intel” = EBX"Genu" + EDX"ineI" + ECX"ntel”，“AMD” = EBX"Auth" +
-    /// EDX"enti" + ECX"cAMD"。值由本机实测钉下（见
-    /// `docs/wp_ifunc_real_fix.md`：`cpuid(0)` 在 11th Gen Intel i5-11400 上报
-    /// `ebx=756e6547 ecx=6c65746e edx=49656e69`）；写错任一 dword 的代价是
+    /// EDX"enti" + ECX"cAMD"。值由本机实测钉下（`cpuid(0)` 在 11th Gen Intel i5-11400
+    /// 上报 `ebx=756e6547 ecx=6c65746e edx=49656e69`）；写错任一 dword 的代价是
     /// `__builtin_cpu_is("intel")` 永远返回 0，而不报错。
     ///
     /// Centaur/Zhaoxin 两组常量不是“猜出来的另一个写法”：它们是从本机 libgcc 的
-    /// `__cpu_indicator_init` 反汇编里逐字节取出的比较常量（`docs/wp_ifunc_real_fix.md`
-    /// 记了取数过程），与 gcc `cpuinfo.h` 的 `get_zhaoxin_cpu` 一致。Zhaoxin 复用
+    /// `__cpu_indicator_init` 反汇编里逐字节取出的比较常量，与 gcc `cpuinfo.h` 的
+    /// `get_zhaoxin_cpu` 一致。Zhaoxin 复用
     /// Centaur 厂商标（`VENDOR_CENTAUR`）但单独登记为 `VENDOR_ZHAOXIN`，因为 gcc 用
     /// `__cpu_vendor == CPUID_VENDOR_CENTAUR` + family/model 才落到 `lujiazui`。
     pub const INTEL_BX: u32 = 0x756e_6547; // "Genu"
@@ -2023,7 +2005,7 @@ pub mod cpu_isa {
     /// 不会跟着改。表里没有该位（或被删了）就返回 `None`，调用方必须报诊断，
     /// 不得退回硬编码常量。
     ///
-    /// `subleaf` 在本轮加入：它同时是 `cache_slot`/`probe_covers` 的必需参数，
+    /// `subleaf` 在加入：它同时是 `cache_slot`/`probe_covers` 的必需参数，
     /// 少一个参数就只能靠猜子叶号。
     pub fn osxsave_bit() -> Option<(u32, u32, u8, u32)> {
         let b = lookup("osxsave")?.bits.first()?;
@@ -2121,7 +2103,7 @@ pub mod cpu_isa {
     ///
     /// 微架构型号名（`atom`/`core2`/`corei7`/`haswell`/`rocketlake`/`znver1`...）
     /// 不在这里：它们比较 `SLOT_CPU_TYPE`/`SLOT_CPU_SUBTYPE`，值由 [`CLASSIFY`]
-    /// 的分类链写入。两者都由 [`cpu_is_match`] 一个入口给出，调用方不需要区分。
+    /// 分类链写入。两者都由 [`cpu_is_match`] 一个入口给出，调用方不需要区分。
     pub fn vendor_kind_value(name: &str) -> Option<u32> {
         match cpu_is_match(name)? {
             CpuIsMatch::Vendor(k) => Some(*k),
@@ -2198,9 +2180,7 @@ pub mod cpu_isa {
         Some(true)
     }
 
-    // ====================================================================
     // 型号分类：`__builtin_cpu_is("<微架构名>")` 的单一真源
-    // ====================================================================
     //
     // 本节存在的理由：`__builtin_cpu_is` 的**微架构型号名**（`corei7`/`rocketlake`/
     // `znver3`/`atom`...）不是 CPUID 特性位，而是「leaf1/EAX 解出的 family+model
@@ -2286,10 +2266,9 @@ pub mod cpu_isa {
         pub rules: &'static [ClassRule],
     }
 
-    /// 分类表。逐条对应 gcc 13.3 `cpuinfo.h`（`/tmp/cpuinfo_h_gcc13.h` 的行号在
-    /// `docs/wp_ifunc_real_fix.md` 里记了）。
+    /// 分类表。逐条对应 gcc 13.3 `cpuinfo.h`。
     pub static CLASSIFY: &[ClassGroup] = &[
-        // ---- Intel family 6 ----
+        // Intel family 6
         // gcc 的 `get_intel_cpu` 开头就是 `if (__cpu_family != 0x6) return NULL;`，
         // 所以下面这一大组只可能从 family==6 进（本表用组级 `family: Eq(6)` 同形）。
         // 无组级类型：Intel 的 `__cpu_type` 是每个 `case` 自己写的。
@@ -2488,7 +2467,7 @@ pub mod cpu_isa {
                 },
             ],
         },
-        // ---- AMD family 10h ----
+        // AMD family 10h
         ClassGroup {
             vendor: VENDOR_AMD,
             family: MPred::Eq(0x10),
@@ -2514,7 +2493,7 @@ pub mod cpu_isa {
                 },
             ],
         },
-        // ---- AMD family 14h / 16h：只有类型 ----
+        // AMD family 14h / 16h：只有类型
         ClassGroup {
             vendor: VENDOR_AMD,
             family: MPred::Eq(0x14),
@@ -2527,7 +2506,7 @@ pub mod cpu_isa {
             group_type: "btver2",
             rules: &[],
         },
-        // ---- AMD family 15h (Bulldozer) ----
+        // AMD family 15h (Bulldozer)
         // 进组先写 `amdfam15h`（gcc 在 `case 0x15:` 顶部就写），然面再定子型；
         // 一个都没中时子型保持 0，而 `__builtin_cpu_is("amdfam15h")` 仍为真 ——
         // 与 gcc 同形。
@@ -2593,7 +2572,7 @@ pub mod cpu_isa {
                 },
             ],
         },
-        // ---- AMD family 17h (Zen1/2) ----
+        // AMD family 17h (Zen1/2)
         ClassGroup {
             vendor: VENDOR_AMD,
             family: MPred::Eq(0x17),
@@ -2611,7 +2590,7 @@ pub mod cpu_isa {
                     cpu_type: "",
                     cpu_subtype: "znver2",
                 },
-                // model 0x20..0x2f 靠 CLWB/CLZERO 区分（本轮把 clwb 从错的 EBX#30
+                // model 0x20..0x2f 靠 CLWB/CLZERO 区分（clwb 从错的 EBX#30
                 // 改成 EBX#24，这条守卫才真的是 CLWB）。
                 ClassRule {
                     model: MPred::Any,
@@ -2627,7 +2606,7 @@ pub mod cpu_isa {
                 },
             ],
         },
-        // ---- AMD family 19h (Zen3/4) ----
+        // AMD family 19h (Zen3/4)
         ClassGroup {
             vendor: VENDOR_AMD,
             family: MPred::Eq(0x19),
@@ -2670,7 +2649,7 @@ pub mod cpu_isa {
         // `__builtin_cpu_is` 编译失败），所以没有任何名字能观察到那个分类结果；
         // 而 `classify_every_id_is_addressable` 不允许表里存在“没有名字能问到”的
         // id。要支持 gcc≥14 的名字集时，必须同时往 `CPU_IS_NAMES` 里加那两个名字。
-        // ---- Zhaoxin（包含以 Centaur 厂商串注册的型号）----
+        // Zhaoxin（包含以 Centaur 厂商串注册的型号）
         // gcc：`vendor == CENTAUR && family < 7` → 只记 VENDOR_CENTAUR（不做分类）；
         // 否则（SHANGHAI 串，或 CENTAUR 串且 family>=7）走 `get_zhaoxin_cpu`。
         ClassGroup {
@@ -2686,7 +2665,7 @@ pub mod cpu_isa {
                 // 报了 AVX 但不真的执行 VEX 指令）。dcc 的分类链只写 type/subtype，
                 // **没有**「分类结果反向清除特性位」这个机制，所以在这类 CPU 上
                 // `__builtin_cpu_supports("avx")` 会与 gcc 飘（本机观察不到：不是
-                // Zhaoxin）。已记进 `docs/wp_ifunc_real_fix.md` 的未闭合清单。
+                // Zhaoxin）。属已知未闭合缺口。
                 ClassRule {
                     model: MPred::Eq(0x3b),
                     guard: Guard::None,
@@ -2822,7 +2801,7 @@ pub mod cpu_isa {
     /// 为什么不手写一张「名字 → 数字」的表：那张表就是第二份真源，改分类表时
     /// 它不会跟着改（典型后果：某个子型名的 id 与写入端不一致，名字永远返回 0
     /// 而不报错）。这里 id = 表中位置，写入端（分类链）与比较端（`__builtin_cpu_is`
-    /// 的立即数）都走同一个函数，因此只能一致。
+    /// 立即数）都走同一个函数，因此只能一致。
     pub fn type_id(name: &str) -> Option<u32> {
         if name.is_empty() {
             return None;
@@ -2883,18 +2862,18 @@ pub mod cpu_isa {
     ///
     /// 比较哪个槽来自 gcc 源码 `i386-common.cc` 的 `M_CPU_TYPE`/`M_CPU_SUBTYPE`/
     /// `M_VENDOR`，并用**本机 gcc 13.3 的反汇编交叉验证**（每个名字只发一条
-    /// `cmpl $imm, off(%rax)`；取数过程记在 `docs/wp_ifunc_real_fix.md`）。
+    /// `cmpl $imm, off(%rax)`）。
     ///
     /// 有意与 gcc 13.3 的两处**错配**不同：13.3 把 `shanghai`/`istanbul`/`bdver1`/
     /// `bdver2` 发成了「比较 `__cpu_type`」，而 cpuinfo.h 那边它们只在
     /// `__cpu_subtype` 里出现（gcc 15.3 的表已改成 `M_CPU_SUBTYPE`）。dcc 按语义正确
-    /// 的那份实现：在本机（Intel）两边的答案逐字相同（都是 0），而在真正的
-    /// Shanghai/Bulldozer 上 dcc 与 gcc 13.3 会在这些名字上飘 —— 记进报告，
+    /// 那份实现：在本机（Intel）两边的答案逐字相同（都是 0），而在真正的
+    /// Shanghai/Bulldozer 上 dcc 与 gcc 13.3 会在这些名字上飘 —— 已知差异，
     /// 不静默复制别人的 bug。
     pub static CPU_IS_NAMES: &[(&str, CpuIsMatch)] = &[
         ("intel", CpuIsMatch::Vendor(VENDOR_INTEL)),
         ("amd", CpuIsMatch::Vendor(VENDOR_AMD)),
-        // ---- 只有厂商串就能定、不依赖 family/model ----
+        // 只有厂商串就能定、不依赖 family/model
         ("amdfam10h", CpuIsMatch::Type("amdfam10h")),
         ("amdfam15h", CpuIsMatch::Type("amdfam15h")),
         ("amdfam17h", CpuIsMatch::Type("amdfam17h")),
@@ -2915,7 +2894,7 @@ pub mod cpu_isa {
         ("knm", CpuIsMatch::Type("knm")),
         ("sierraforest", CpuIsMatch::Type("sierraforest")),
         ("grandridge", CpuIsMatch::Type("grandridge")),
-        // ---- 子型名：比 `SLOT_CPU_SUBTYPE` ----
+        // 子型名：比 `SLOT_CPU_SUBTYPE`
         ("barcelona", CpuIsMatch::Subtype("barcelona")),
         ("shanghai", CpuIsMatch::Subtype("shanghai")),
         ("istanbul", CpuIsMatch::Subtype("istanbul")),
@@ -3095,7 +3074,7 @@ pub mod cpu_isa {
 
         #[test]
         fn dispatch_order_matches_gcc_measured_chain() {
-            // gcc 13 实测（docs/wp_ifunc_real_fix.md 里记了取数过程）：
+            // gcc 13 实测：
             // avx512f > avx2 > bmi2 > fma > bmi > avx > pclmul > aes > popcnt
             //   > sse4.2 > sse4.1 > sse4a > ssse3 > sse3 > sse2 > sse > mmx
             let mut input = vec!["sse4.2", "avx", "mmx", "avx512f", "popcnt", "bmi2", "fma"];
@@ -3434,7 +3413,7 @@ pub mod cpu_isa {
 
         /// 子叶不为 0 的位必须**真的**有自己的采集动作，不能落到子叶 0 的槽上。
         ///
-        /// 本条钉的是本轮新增的 `(7,1):EAX`：若 `cache_slot(7, 1, REG_EAX)` 回到
+        /// 本条钉的是新增的 `(7,1):EAX`：若 `cache_slot(7, 1, REG_EAX)` 回到
         /// `SLOT_LEAF7_EBX`（或任何子叶 0 的槽），“查 avx512bf16”就会读到一个
         /// 看起来合理的假值，而 `every_bit_is_covered_by_probe_sequence` 会因为它
         /// 自己写的槽也被自己读到而全绿。于是这里直接钉「不同子叶 → 不同槽」。
@@ -3469,7 +3448,7 @@ pub mod cpu_isa {
             let v9 = __cpuid_count(7, 9);
             assert!(max_sub < 9, "本机子叶最大值异常({max_sub})，本断言的前提不成立");
             // (7,0):EDX#14 = SERIALIZE；若子叶 9 的 EDX 把它返成 1，就说明「返回子叶 0」
-            // 的硬件行为是真的，而门控不行就会假阳。
+            // 硬件行为是真的，而门控不行就会假阳。
             let _ = v9;
             // 表内所有 (7,1) 的名字都必须能被参考求值器判定（返回 Some），
             // 它们依赖子叶门控代码路（返回 None = 表没覆盖）。
@@ -3492,7 +3471,7 @@ pub mod cpu_isa {
             assert_eq!(host_supported("lzcnt"), host_supported("abm"));
         }
 
-        // ---- 型号分类表（`__builtin_cpu_is` 的微架构名）的不变量 ----
+        // 型号分类表（`__builtin_cpu_is` 的微架构名）的不变量
 
         /// 每个分类守卫都必须能在**同一张位表**里解析出至少一个 CPUID 位。
         ///
@@ -3677,8 +3656,8 @@ pub mod cpu_isa {
 
         /// 对外名字集必须与 gcc 13.3 的**实测接受集**逐名字相等。
         ///
-        /// 这张预期名单是量出来的（`docs/wp_ifunc_real_fix.md` 记了取数过程），
-        /// 不是凭印象：gcc 13.3 接受 51 个，拒绝 `athlon`/`pentium4`/`k6*`/`amdfam10`/
+        /// 这张预期名单是量出来的，不是凭印象：gcc 13.3 接受 51 个，拒绝
+        /// `athlon`/`pentium4`/`k6*`/`amdfam10`/
         /// `znver5`/`amdfam1ah`/`generic`/`centaur`/`zlbb` 等。两个方向都钉：
         /// 多一个名字 → gcc 侧编译失败而 dcc 侧静默接受（判据会报「一侧能编」）；
         /// 少一个名字 → 真实程序在 dcc 上编不过而 gcc 能。

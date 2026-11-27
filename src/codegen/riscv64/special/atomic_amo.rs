@@ -4,7 +4,7 @@
 use crate::codegen::riscv64::codegen::Riscv64Codegen;
 
 impl Riscv64Codegen {
-    // ===== 原子操作辅助指令 =====
+    // 原子操作辅助指令
 
     /// AMOSWAP - 原子交换
     pub(crate) fn emit_amoswap(&mut self, sz: usize, rd: u8, rs2: u8, rs1: u8) {
@@ -167,7 +167,5 @@ impl Riscv64Codegen {
         self.emit_bne(rs, 0, label);
     }
 
-    // ========================================================================
     // TLS 访问序列 (Local Exec)
-    // ========================================================================
 }

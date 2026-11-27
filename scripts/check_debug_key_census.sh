@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# scripts/check_debug_key_census.sh —— Debug-key 静态普查门（W09）。
+# scripts/check_debug_key_census.sh —— Debug-key 静态普查门。
 #
 # 扫描范围：src/**/*.rs 里的 `format!("{:?}"` / `format!("{:#?}"`。
 # 目的不是消灭 Debug 格式化，而是强制「新增一处就解释一处」：任何不在豁免范围内
-# 的命中必须在 scripts/debug_key_allowlist.txt 登记「键 + 理由 + 到期条件」。
+# 命中必须在 scripts/debug_key_allowlist.txt 登记「键 + 理由 + 到期条件」。
 #
 # 默认豁免（写死在脚本里，不进 allowlist）：
 #   * 同一行内出现 debug_assert! / panic! / Diagnostic（诊断文本展示）；
 #   * C++ 解析器的诊断文本（src/cpp/parser.rs：token/类型展示，非优化热路径）；
 #   * 注释行（`//`、`/*`、`*` 开头）；
-#   * 测试文件（*tests.rs、*_test.rs、路径含 /tests/）；
+#   * 测试文件（*tests.rs、*_test.rs、路径含 /tests）；
 #   * `#[cfg(test)] mod ...` 模块内部。
 #
 # 键设计（**不用行号**，允许行号漂移）：
@@ -109,7 +109,7 @@ trim() { # echo stdin 去掉首尾空白
     printf '%s' "$s"
 }
 
-# ---- allowlist 解析：path|key -> 1，pattern 列表 path<TAB>literal -------------
+# allowlist 解析：path|key -> 1，pattern 列表 path<TAB>literal
 declare -A ALLOW=()
 declare -A SEEN=()
 declare -a ALLOW_KEYS=()
@@ -132,7 +132,7 @@ if [[ -f "$ALLOWLIST" ]]; then
     done <"$ALLOWLIST"
 fi
 
-# ---- 收集候选 ---------------------------------------------------------------
+# 收集候选
 mapfile -t hits < <(grep -rnE --include='*.rs' 'format!\("\{:(#)?\?\}"' "$SRC" || true)
 mkdir -p "$TMP/ranges"
 while IFS= read -r f; do
@@ -197,7 +197,7 @@ if [[ "$unlisted" -gt 0 ]]; then
     sed 's/^/  /' "$TMP/unlisted.txt"
     echo
     echo "在 $ALLOWLIST 里按下面格式登记（路径 键 理由 || 到期条件）："
-    echo "  例: src/foo.rs  sha256:<16hex>  存量 debug 格式化，随 W12 原地化移除  || W12 合入后复核；最迟 C9 收官"
+    echo "  例: src/foo.rs  sha256:<16hex>  存量 debug 格式化理由  || 到期条件"
     exit 1
 fi
 if [[ "$stale" -gt 0 && "$STRICT" == "1" ]]; then

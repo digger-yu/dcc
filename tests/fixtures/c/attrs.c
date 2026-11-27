@@ -2,34 +2,34 @@
  * alias, visibility, noreturn, unused */
 #include <stddef.h>
 
-/* --- packed --- */
+/* packed */
 struct __attribute__((packed)) Packed {
     char a;
     int b;
     char c;
 };
 
-/* --- aligned --- */
+/* aligned */
 struct __attribute__((aligned(16))) Align16 {
     int x;
 };
 
-/* --- section --- */
+/* section */
 int my_var __attribute__((section(".mydata"))) = 0x1234;
 
-/* --- weak --- */
+/* weak */
 int weak_var2 __attribute__((weak)) = 88;
 
-/* --- alias --- */
+/* alias */
 int real_func(void) { return 77; }
 int alias_func(void) __attribute__((alias("real_func")));
 
-/* --- visibility --- */
+/* visibility */
 int hidden_var __attribute__((visibility("hidden"))) = 99;
 int hidden_fn(void) __attribute__((visibility("hidden")));
 int hidden_fn(void) { return 55; }
 
-/* --- unused --- */
+/* unused */
 int main(void) {
     int fail = 0;
     int __attribute__((unused)) unused_local = 42;

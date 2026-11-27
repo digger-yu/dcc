@@ -13,7 +13,7 @@ all: build test-all kernel-full-build
 build:
 	cargo build --release
 
-# Tier 0 权威清单见 tests/README.md §1.1，四条缺一即 Tier 0 不成立：
+# Tier 0 权威清单见 tests/README.md 第 1.1 节，四条缺一即 Tier 0 不成立：
 #   1) cargo build --tests   —— 全部 test target 必须能构建
 #   2) cargo test --release  —— 全部 target 通过；由 cargo_test_summary.sh 跑，
 #      它额外给出**跨 target 总计**（测试项总数 / 失败 / 忽略）与失败、忽略列表 ——
@@ -40,7 +40,7 @@ opt-eq: build
 # x86_64 产物的 REX 卫生不变式（以 objdump 为权威）：多余位 = 0，`%ah..%bh` = 0。
 # 为什么不只靠 `rex_matrix` 那套穷举矩阵：矩阵只能覆盖能被独立调用的发射点，而表达式
 # 发射器（位域/原子/蹦床…）藏在 IR 上下文里。这条门禁扫**产物**，所以任何发射点写坏
-# 都会被点名（§7.26：本轮就是靠它把 42 条存量一次性点名到 0）。
+# 都会被点名（正是靠它把 42 条存量一次性点名到 0）。
 rex-hygiene: build
 	DCC="$(DCC)" DCC_REPO="$(DCC_REPO)" bash scripts/check_rex_hygiene.sh
 

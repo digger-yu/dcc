@@ -6,7 +6,7 @@
 #     现在只编一遍, 下游 job 下载 dcc-bin artifact, 连 Rust 工具链都不需要。
 #   - test 失败不阻塞 e2e, 反之亦然 (各自独立挡合并).
 #   - e2e 各 step **不设** continue-on-error: 任一 smoke 用例编译/运行/退出码不符即
-#     job 变红（方案 §9 Tier 1 把 "End-to-end compile and run" 列为门禁）; Summary step
+#     job 变红（方案 Tier 1 把 "End-to-end compile and run" 列为门禁）; Summary step
 #     仍用 `if: always()` 保留全部 rc 明细, 但它不再充当掩盖失败的出口。
 #
 # 触发条件唯一的放宽: 原 check_asm_text_parity.yml / check_feature_matrix.yml 只跟
@@ -99,7 +99,7 @@ jobs:
             binutils-mips-linux-gnu \
             binutils-riscv64-linux-gnu
 
-      # Tier 0 第 1 项 (§9): 先显式构建全部 test target（含 6 个 integration target
+      # Tier 0 第 1 项: 先显式构建全部 test target（含 6 个 integration target
       # 与 lib test）, 让测试代码的编译错误与断言失败分成两类信号。
       # 用 --release --no-run 而不是旧的 `cargo build --tests`: 后者编的是 debug
       # profile, 与下一步 `cargo test --release` 编的两遍产物完全重复, 分离信号的作用
@@ -108,18 +108,18 @@ jobs:
         run: cargo test --release --no-run
 
       - name: Run cargo tests (unit + integration + error snapshots)
-        # W22：CI 上让 facts 子集安全网参与判定（release 二进制默认只保留 O(1)
+        # CI 上让 facts 子集安全网参与判定（release 二进制默认只保留 O(1)
         # dirty 检查，所以这里显式打开）。它只对 `PreservesFacts` pass 做前后对比。
         env:
           DCC_FACTS_STRICT: "1"
         run: cargo test --release
 
-      # Tier 0 硬门禁 (tests/README.md §1.1): fixture 引用完整性
-      # 门禁本体 + 门禁自身的反向自测（元门禁, tests/README.md §7）。
+      # Tier 0 硬门禁 (tests/README.md 第 1.1 节): fixture 引用完整性
+      # 门禁本体 + 门禁自身的反向自测（元门禁, tests/README.md 第 7 节）。
       # 刻意放在 cargo test 之后: 两个脚本只读源码与 fixture 路径, 不依赖构建产物,
       # 但门禁一旦 exit 1 就立即终止 job —— 排在后面才能保证 cargo test 的结果先被
       # 记录, 避免「门禁红」掩盖「测试也红」的诊断信息。
-      # 本 step 不设任何容错/跳过标记（方案 §9: step 级硬失败）—— 任一脚本 exit 1
+      # 本 step 不设任何容错/跳过标记（方案要求 step 级硬失败）—— 任一脚本 exit 1
       # 即整个 job 变红, 挡合并。
       - name: Fixture gate + gate selftest
         run: |
@@ -261,14 +261,14 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Error diagnostics | - | - | $([ "$errdiag_status" = "success" ] && echo ✅ PASS || echo ❌ FAIL) |" >> $GITHUB_STEP_SUMMARY
 
-  # G4/G5 asm text parity —— 原 check_asm_text_parity.yml, 合并进来只为复用二进制。
+  # asm text parity —— 原 check_asm_text_parity.yml, 合并进来只为复用二进制。
   #
   # 第一性原理: dcc 有两条产出真指令的路径 —— 二进制 renderer 直发 ELF,
   # 与 GAS 文本 renderer 渲染成 .s 再喂给真 GAS. 两条路径读同一个 CommonImage,
   # 但 emitter 独立; 单跑 `-c` 或单跑 `-S` 都抓不到各自的 bug. 只有把两条路径
   # 产出的 `.text` 归一化比对才能暴露.
   #
-  # G5 反假绿: 缺少 `<triple>-as` 时, 脚本必须显式打印 ASM-PARITY-SKIP,
+  # 反假绿: 缺少 `<triple>-as` 时, 脚本必须显式打印 ASM-PARITY-SKIP,
   # 而不是静默通过 —— 交叉后端的 parity 只有在工具链齐全时才能判定.
   parity:
     name: "ASM text parity (-c vs --asm-fallback=gas)"
@@ -278,7 +278,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 交叉 as 与 host as 都装齐 —— G5 门禁在工具链齐全时才真参与判定,
+      # 交叉 as 与 host as 都装齐 —— 门禁在工具链齐全时才真参与判定,
       # 否则脚本会打印 skip 并视为"不参与". 缺包 = 门禁空跑 = 假绿, 不可接受.
       - name: Install binutils (host + cross)
         run: |
@@ -298,7 +298,7 @@ jobs:
 
       - name: Run asm text parity gate
         # 默认 corpus=tests/fixtures/asm/parity (10 个纯 C fixture, 5 后端都能跑).
-        # 脚本在缺 triple-as/objcopy 时显式 ASM-PARITY-SKIP (G5 反假绿).
+        # 脚本在缺 triple-as/objcopy 时显式 ASM-PARITY-SKIP（反假绿）.
         # 默认 DCC=target/release/dcc, 这里显式指向 artifact, 避免本 job 出现 cargo。
         env:
           DCC: ./bin/dcc

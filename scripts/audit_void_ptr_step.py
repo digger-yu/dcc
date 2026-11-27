@@ -9,9 +9,9 @@
 #     * `void *p + 4`    -> 常量折叠成 +0。
 #   实测后果：`mm/maccess.c` 的 `strncpy_from_kernel_nofault` 里 `src++` 变
 #   `src += 0`，`dst` 冲过缓冲区踩穿调用者栈（#121 启动 20s 在 `dump_mapping`
-#   的 `fname[64]` 上 Oops 0002）；`regmap_i2c_smbus_i2c_read_reg16` 的
+#   `fname[64]` 上 Oops 0002）；`regmap_i2c_smbus_i2c_read_reg16` 的
 #   `*((u8 *)val++) = ret` 把每个字节都写回同一个地址；`x509_note_signature`
-#   的 `value++` 让 raw_sig 指向 BIT STRING 元数据而不是签名。
+#   `value++` 让 raw_sig 指向 BIT STRING 元数据而不是签名。
 #   修复是三个 `.max(1)`（与 x86_16 后端 `incdec_step` 同一口径）。
 #
 # 判据（只认确凿形态，避免误报）：
@@ -24,7 +24,7 @@
 #   合法的「偏移 0 地址计算」（`p + 0`、成员偏移 0）不会把 `add $0x0` 夹在
 #   同一寄存器的 push/pop 之间，所以该判据误报极低。`imul $0x0,%rX` 表示缩放
 #   成 0，一律记录。前缀自增（`++p`）没有 push/pop，无法与本判据区分；这类
-#   站点由源码候选清单 + 重编兜底（见报告 §8.19）。
+#   站点由源码候选清单 + 重编兜底（见）。
 #
 # 用法：
 #   python3 scripts/audit_void_ptr_step.py <objtree|file.o>...

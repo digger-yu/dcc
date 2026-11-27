@@ -1,14 +1,13 @@
-// src/codegen/elf.rs - ELF 生成器 (suckless 风格)
-// 第一性原理:
+// src/codegen/elf.rs - ELF 生成器
 //   ET_EXEC: 直接可执行的静态 ELF, 不需要 ld/glibc
 //   ET_REL:  可重定位目标文件 (.o), 供 ld/gcc 链接
-// suckless 准则: 手写 ELF 头,最小必要代码。
+// 手写 ELF 头,最小必要代码。
 
 #![allow(dead_code)]
 // ELF 段头/节头序列化函数需传入多个字段, 允许超过 7
 #![allow(clippy::too_many_arguments)]
 
-// ===== ELF 常量 =====
+// ELF 常量
 pub const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 pub const ELFCLASS64: u8 = 2;
 pub const ELFDATA2LSB: u8 = 1;
@@ -320,7 +319,7 @@ pub const R_ARM_THM_MOVT_PREL: u32 = 50;
 // 符号类型 (扩展, 用于 STT_GNU_IFUNC)
 pub const STT_GNU_IFUNC: u8 = 10;
 
-// ===== 数据结构 =====
+// 数据结构
 
 /// 符号表条目 (供 .o 使用)
 #[derive(Clone, Debug)]
@@ -376,11 +375,11 @@ pub struct ExtraRelaSection {
     pub target_sec_index: u32, // sh_info: 目标节索引
 }
 
-// ===== ET_EXEC 构建 (现有逻辑) =====
+// ET_EXEC 构建 (现有逻辑)
 
 pub fn build_elf_x86_64(code: &[u8], entry: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(code.len() + 256);
-    // ===== ELF Header (64 bytes) =====
+    // ELF Header (64 bytes)
     out.extend_from_slice(&ELFMAG);
     out.push(ELFCLASS64);
     out.push(ELFDATA2LSB);
@@ -401,7 +400,7 @@ pub fn build_elf_x86_64(code: &[u8], entry: u64) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
     out.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
 
-    // ===== Program Header =====
+    // Program Header
     let p_vaddr = 0x400000u64;
     let p_filesz = (64 + 56) as u64 + code.len() as u64;
     out.extend_from_slice(&PT_LOAD.to_le_bytes());
@@ -413,7 +412,7 @@ pub fn build_elf_x86_64(code: &[u8], entry: u64) -> Vec<u8> {
     out.extend_from_slice(&p_filesz.to_le_bytes()); // p_memsz
     out.extend_from_slice(&0x1000u64.to_le_bytes());
 
-    // ===== Code =====
+    // Code
     out.extend_from_slice(code);
     out
 }
@@ -908,7 +907,7 @@ fn build_elf_rel_generic(
     // 现算的，但仍一律**追加**在最后一条，与 x86_64 侧的坐标口径保持一致。
     let note_stack_name = sec_name_off(&mut shstr, ".note.GNU-stack");
 
-    // ===== .symtab: 三条 gABI 硬约束 (本轮一次性补齐) =====
+    // .symtab: 三条 gABI 硬约束 (一次性补齐)
     // (A) 条目尺寸: Elf64_Sym 恒为 24 字节, 与端序无关。
     // (B) 位域布局: st_info = (STB_* << 4) | STT_*, st_other = STV_*。
     // (C) 排布: 所有 STB_LOCAL 必须整体排在首个 GLOBAL/WEAK 之前, 且节头
@@ -924,7 +923,7 @@ fn build_elf_rel_generic(
     // (C) 的实现照搬同文件 x86_64 写者 build_elf_rel_x86_64 已验证过的做法:
     // **稳定**排序 + old→new 索引映射 + 重定位 sym_index 随之重映射。稳定是关键:
     // 当输入本来就满足"局部在前"时排序是恒等变换, 符号下标、.strtab 布局、
-    // .rela.* 全都不变 ⇒ 本轮之前已经正确的产物零漂移。
+    // .rela.* 全都不变 ⇒ 之前已经正确的产物零漂移。
     let mut sym_order: Vec<usize> = (0..symbols.len()).collect();
     sym_order.sort_by_key(|&i| symbols[i].bind); // STB_LOCAL(0) < STB_GLOBAL(1) < STB_WEAK(2)
     let is_identity_order = sym_order
@@ -954,8 +953,8 @@ fn build_elf_rel_generic(
     // aarch64/riscv64 的空符号是 **25** 字节, 其后每条符号整体错位一格:
     // `.symtab` 的 sh_size=0x49=73 不是 24 的倍数, readelf/objdump -t 读出乱码名 +
     // BAD[...] 节索引, dcc 自研链接器 (src/link/object.rs 按 24 步进) 也跟着读错。
-    // 上一轮为守"非 mips64 零漂移"护栏只修了 MSB 分支并把缺陷记入
-    // docs/backend_feature_matrix.md; 本轮经授权修 LE 分支, 顺手把分叉彻底消除 ——
+    // 之前为守"非 mips64 零漂移"护栏只修了 MSB 分支并把缺陷记入
+    // docs/backend_feature_matrix.md; 已修 LE 分支, 顺手把分叉彻底消除 ——
     // 全零填充本就不需要端序, 保留 `if is_be` 分叉只会让下一次再错一遍。
     symtab.extend_from_slice(&[0u8; 24]);
     for (slot, &i) in sym_order.iter().enumerate() {
@@ -1289,7 +1288,7 @@ fn pad_to(buf: &mut Vec<u8>, target: usize) {
     }
 }
 
-// ===== ET_REL 构建 (.o 文件) =====
+// ET_REL 构建 (.o 文件)
 
 /// 构建可重定位 ELF (x86-64)
 ///
@@ -1527,7 +1526,7 @@ pub fn build_elf_rel_x86_64(
     // 开始组装输出
     let mut out = Vec::with_capacity(offset as usize + shnum as usize * 64);
 
-    // ===== ELF Header (64 bytes) =====
+    // ELF Header (64 bytes)
     out.extend_from_slice(&ELFMAG);
     out.push(ELFCLASS64); // ei_class
     out.push(ELFDATA2LSB); // ei_data
@@ -1548,23 +1547,23 @@ pub fn build_elf_rel_x86_64(
     out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
     out.extend_from_slice(&sh_shstrtab.to_le_bytes()); // e_shstrndx
 
-    // ===== .text =====
+    // .text
     pad_to(&mut out, text_off as usize);
     out.extend_from_slice(text);
 
-    // ===== .rodata =====
+    // .rodata
     pad_to(&mut out, rodata_off as usize);
     out.extend_from_slice(rodata);
 
-    // ===== .data =====
+    // .data
     pad_to(&mut out, data_off as usize);
     out.extend_from_slice(data);
 
-    // ===== .tdata =====
+    // .tdata
     pad_to(&mut out, tdata_off as usize);
     out.extend_from_slice(tdata);
 
-    // ===== 自定义节 =====
+    // 自定义节
     for (i, sec) in extra_sections.iter().enumerate() {
         if sec.ty == SHT_NOBITS {
             continue;
@@ -1573,41 +1572,41 @@ pub fn build_elf_rel_x86_64(
         out.extend_from_slice(&sec.data);
     }
 
-    // ===== COMDAT group sections =====
+    // COMDAT group sections
     for (i, _group) in comdat_groups.iter().enumerate() {
         pad_to(&mut out, comdat_offsets[i] as usize);
         out.extend_from_slice(&comdat_data[i]);
     }
 
-    // ===== 额外 .rela 节 =====
+    // 额外 .rela 节
     for (i, _ers) in extra_rela_sections.iter().enumerate() {
         pad_to(&mut out, extra_rela_offsets[i] as usize);
         out.extend_from_slice(&extra_rela_data[i]);
     }
 
-    // ===== .rela.text =====
+    // .rela.text
     if has_rela_text {
         pad_to(&mut out, rela_off as usize);
         out.extend_from_slice(&rela_data);
     }
 
-    // ===== .rela.data =====
+    // .rela.data
     if has_rela_data {
         pad_to(&mut out, rela_data_off as usize);
         out.extend_from_slice(&rela_data_data);
     }
 
-    // ===== .symtab =====
+    // .symtab
     pad_to(&mut out, symtab_off as usize);
     out.extend_from_slice(&symtab_data);
 
-    // ===== .strtab =====
+    // .strtab
     out.extend_from_slice(&strtab);
 
-    // ===== .shstrtab =====
+    // .shstrtab
     out.extend_from_slice(&shstrtab);
 
-    // ===== 节头表 =====
+    // 节头表
     pad_to(&mut out, shoff as usize);
 
     // [0] SHT_NULL
@@ -1964,7 +1963,7 @@ pub fn build_elf_rel_x86_64(
     out
 }
 
-// ===== 辅助函数 =====
+// 辅助函数
 
 fn align(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
@@ -2080,7 +2079,7 @@ fn write_sh_null(out: &mut Vec<u8>) {
 /// `build_elf_exec_x86_64` 先用零占位开辟头部、写完节头表后才回填 e_ident,
 /// 嗅探会错拿全零字节当端序声明。写 ELF64 元数据时"文件自己声明的 EI_DATA"
 /// 只有一个合法来源 —— 生产者传入的那个; mips64 就是靠它从"自称大端、正文小端"
-/// 的不可解析状态恢复的 (与 ELF32 侧 write_section_header32 的 is_be 形参对称)。
+/// 不可解析状态恢复的 (与 ELF32 侧 write_section_header32 的 is_be 形参对称)。
 fn write_section_header(
     out: &mut Vec<u8>,
     sh_name: u32,
@@ -2427,7 +2426,7 @@ pub fn build_elf_rel_mips64(
     )
 }
 
-// ===== ELF32 构建器 (MIPS32 / ARM) =====
+// ELF32 构建器 (MIPS32 / ARM)
 
 /// 通用 ELF32 ET_REL 构建器
 ///
@@ -2497,9 +2496,9 @@ fn build_elf32_rel_generic(
     // `.note.GNU-stack`：与上面两个 ET_REL 写者同一条规则（一律追加在节表末尾）。
     let note_stack_name = sec_name_off(&mut shstr, ".note.GNU-stack");
 
-    // ===== .symtab: ELF32 与 ELF64 的 gABI 两条硬约束 =====
+    // .symtab: ELF32 与 ELF64 的 gABI 两条硬约束
     // (C) 排布: 所有 STB_LOCAL 必须整体排在首个 GLOBAL/WEAK 之前, 且节头
-    //     sh_info = 首个非局部符号下标(=局部符号数, 含下标 0 空符号)。上一轮只在
+    //     sh_info = 首个非局部符号下标(=局部符号数, 含下标 0 空符号)。此前只在
     //     ELF64 写者补齐, ELF32(arm/mips32)被有意留下。
     // (F) 字段顺序: Elf32_Sym 与 Elf64_Sym 的字段排布**不同** ——
     //     ELF32: st_name(4) st_value(4) st_size(4) st_info(1) st_other(1) st_shndx(2);

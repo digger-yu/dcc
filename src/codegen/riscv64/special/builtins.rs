@@ -147,7 +147,7 @@ impl Riscv64Codegen {
         let done = self.fresh_label("va_int_done");
         // bge a0, a1, overflow
         self.emit_bge_label(10, 11, &overflow);
-        // ---- 寄存器保存区路径 ----
+        // 寄存器保存区路径
         // a1 = reg_save_area (从 va_list[16])
         self.emit_ld(11, 15, 16); // ld a1, 16(a5)
                                   // a0 = a1 + a0 (reg_save_area + gp_offset)
@@ -159,7 +159,7 @@ impl Riscv64Codegen {
         self.emit_addi(11, 11, 8); // a1 += 8
         self.emit_sw(11, 15, 0); // sw a1, 0(a5)
         self.j(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.label(&overflow);
         // a1 = overflow_arg_area (从 va_list[8])
         self.emit_ld(11, 15, 8); // ld a1, 8(a5)
@@ -189,7 +189,7 @@ impl Riscv64Codegen {
         let done = self.fresh_label("va_flt_done");
         // bge a0, a1, overflow
         self.emit_bge_label(10, 11, &overflow);
-        // ---- 寄存器保存区路径 ----
+        // 寄存器保存区路径
         // a1 = reg_save_area + 64 (float 保存区)
         self.emit_ld(11, 15, 16); // ld a1, 16(a5) = reg_save_area
         self.emit_addi(11, 11, 64); // a1 += 64
@@ -202,7 +202,7 @@ impl Riscv64Codegen {
         self.emit_addi(11, 11, 8); // a1 += 8
         self.emit_sw(11, 15, 4); // sw a1, 4(a5)
         self.j(&done);
-        // ---- 溢出区路径 ----
+        // 溢出区路径
         self.label(&overflow);
         // a1 = overflow_arg_area (从 va_list[8])
         self.emit_ld(11, 15, 8); // ld a1, 8(a5)

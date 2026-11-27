@@ -28,7 +28,7 @@ struct S {
     int a, b;
 };
 
-/* ---- 段限定全局（gs 侧可执行） ---- */
+/* 段限定全局（gs 侧可执行） */
 __seg_gs int gv = 3;
 __seg_gs int arr[4];
 __seg_gs struct S gs;
@@ -38,40 +38,40 @@ __seg_gs double dv;
 __seg_gs long double ldv;
 static __seg_gs int sgs = 1;
 
-/* ---- 段限定全局（fs 侧只定义不调用：FS base != 0） ---- */
+/* 段限定全局（fs 侧只定义不调用：FS base != 0） */
 __seg_fs int fv = 4;
 __seg_fs int farr[4];
 __seg_fs struct S fgs;
 static __seg_fs int sfs = 1;
 
-/* ---- 反向对照：不带段 ---- */
+/* 反向对照：不带段 */
 int gv_plain = 5;
 int arr_plain[4];
 struct S gs_plain;
 long big_plain[3];
 static int sp_plain = 1;
 
-/* ---- 指针：AS 归 pointee，指针对象**本体**在默认段 ---- */
+/* 指针：AS 归 pointee，指针对象**本体**在默认段 */
 __seg_gs int *pseg = arr;
 int *p_plain = arr_plain;
 
-/* ================= 标量读 / 写 ================= */
+/* 标量读 / 写 */
 int obj_rd(void) { return gv; }
 void obj_wr(void) { gv = 99; }
 int plain_rd(void) { return gv_plain; }
 void plain_wr(void) { gv_plain = 6; }
 
-/* ================= 取址：必须不发前缀（与 gcc 同形） ================= */
+/* 取址：必须不发前缀（与 gcc 同形） */
 __seg_gs int *obj_take(void) { return &gv; }
 int *plain_take(void) { return &gv_plain; }
 
-/* ================= fs 侧读 / 写（asm 级断言） ================= */
+/* fs 侧读 / 写（asm 级断言） */
 int fs_rd(void) { return fv; }
 void fs_wr(void) { fv = 8; }
 int fs_static_rd(void) { return sfs; }
 void fs_static_wr(void) { sfs += 3; }
 
-/* ================= 复合赋值（8 种） ================= */
+/* 复合赋值（8 种） */
 void obj_cad(void) { gv += 7; }
 void obj_csub(void) { gv -= 2; }
 void obj_cmul(void) { gv *= 3; }
@@ -82,7 +82,7 @@ void obj_cmod(void) { gv %= 5; }
 void obj_cshl(void) { gv <<= 2; }
 void plain_cad(void) { gv_plain += 7; }
 
-/* ================= 自增自减（前缀/后缀 × 弃值/取值） ================= */
+/* 自增自减（前缀/后缀 × 弃值/取值） */
 void obj_inc_post_stmt(void) { gv++; }
 void obj_inc_pre_stmt(void) { ++gv; }
 void obj_dec_post_stmt(void) { gv--; }
@@ -93,7 +93,7 @@ int obj_dec_post_val(void) { return gv--; }
 int obj_dec_pre_val(void) { return --gv; }
 void plain_inc(void) { gv_plain++; }
 
-/* ================= 数组下标 ================= */
+/* 数组下标 */
 int arr_rd(int i) { return arr[i]; }
 void arr_wr(int i, int v) { arr[i] = v; }
 int arr_inc(int i) { return arr[i]++; }
@@ -108,14 +108,14 @@ void plain_arr_cad(int i) { arr_plain[i] += 3; }
 long plain_arr_rd_long(int i) { return big_plain[i]; }
 unsigned char plain_arr_rd_u8(int i) { return (unsigned char)arr_plain[i]; }
 
-/* ================= 浮点 ================= */
+/* 浮点 */
 double dbl_rd(void) { return dv; }
 void dbl_wr(double v) { dv = v; }
 long double ld_rd(void) { return ldv; }
 void ld_wr(long double v) { ldv = v; }
 int fs_arr_rd(int i) { return farr[i]; }
 
-/* ================= 结构体成员 ================= */
+/* 结构体成员 */
 int fld_rd(void) { return gs.b; }
 void fld_wr(void) { gs.a = 6; }
 void fld_cad(void) { gs.b += 4; }
@@ -125,7 +125,7 @@ int plain_fld_rd(void) { return gs_plain.b; }
 void plain_fld_wr(void) { gs_plain.a = 6; }
 void plain_fld_cad(void) { gs_plain.b += 4; }
 
-/* ================= 聚合：整体返回 / 初始化 / 赋值 ================= */
+/* 聚合：整体返回 / 初始化 / 赋值 */
 struct S agg_copy(void) { return gs; }
 void agg_init(void) { struct S l = gs; l.a += 1; (void)l; }
 void agg_assign(void) { gs = gs_plain; }
@@ -134,24 +134,24 @@ struct S plain_agg_copy(void) { return gs_plain; }
 void plain_agg_init(void) { struct S l = gs_plain; l.a += 1; (void)l; }
 void plain_agg_assign(void) { gs_plain = gs_plain; }
 
-/* ================= static 局部带段（mangled 名也要发前缀） ================= */
+/* static 局部带段（mangled 名也要发前缀） */
 int static_gs_rd(void) { return sgs; }
 void static_gs_wr(void) { sgs += 3; }
 int static_gs_inc(void) { return sgs++; }
 int static_plain_rd(void) { return sp_plain; }
 void static_plain_wr(void) { sp_plain += 3; }
 
-/* ============ Generic 段（cs/ds/es/ss）的对象本体形状不在本夹具 ============
+/* Generic 段（cs/ds/es/ss）的对象本体形状不在本夹具
  * gcc 直接拒绝这四个限定符加在任何位置（`__seg_cs int x;` ⇒ “expected ‘;’”），
  * 没有可对拍的参照产物；那几个形状的反向对照放在 `seg_qualifier.c`。 */
 
-/* ================= 指针：对象本体 vs pointee 两条轴 ================= */
+/* 指针：对象本体 vs pointee 两条轴 */
 void pseg_wr_obj(void) { pseg = 0; } /* 指针**本体**：默认段 ⇒ 不发前缀 */
 int pseg_rd_pointee(void) { return *pseg; } /* pointee 带段 ⇒ 发前缀 */
 void p_plain_wr_obj(void) { p_plain = 0; }
 int p_plain_rd_pointee(void) { return *p_plain; }
 
-/* ================= 局部遮蔽全局：不发前缀 ================= */
+/* 局部遮蔽全局：不发前缀 */
 int shadow_gs(void) {
     int gv = 1;
     gv += 5;
@@ -159,7 +159,7 @@ int shadow_gs(void) {
     return gv;
 }
 
-/* ================= 组合形状 ================= */
+/* 组合形状 */
 int two(void) { return gv + arr[1]; }
 void swap(void) {
     int t = gv;
@@ -167,7 +167,7 @@ void swap(void) {
     gs.a = t;
 }
 
-/* ================= 可执行自检 ================= */
+/* 可执行自检 */
 /* 只调用 gs 侧与不带段的对照（fs 侧在用户态会算到 TLS 内存上去）。 */
 int main(void) {
     gv = 1;

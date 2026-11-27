@@ -1,7 +1,7 @@
 //! Legacy 模板文本实例化: 模板定义剥离与 `X<Args>` 用法的字符串级替换。
 //!
-//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。这是 Stage 8 (模板迁入 sema 的两阶段
-//! 查找与真实例化) 之前唯一的模板路径, 也是 Stage 10 的待删除对象。
+//! 从 `lower.rs` 原样搬来, 行为不变。在模板迁入 sema（两阶段
+//! 查找与真实例化）之前，这是唯一的模板路径，也是待删除对象。
 
 use crate::cpp::legacy::{
     decl_cleanup::*, expr::*, layout::*, name_flatten::*, runtime::*, text_scan::*,

@@ -1,6 +1,6 @@
 // src/preproc.rs - C 预处理器
-// 第一性原理: 预处理 = 文本变换 + 宏展开。在词法分析之前运行。
-// suckless 准则: 行级处理 #include/#define/#if, 然后 token 级宏展开。
+// 预处理 = 文本变换 + 宏展开。在词法分析之前运行。
+// 行级处理 #include/#define/#if, 然后 token 级宏展开。
 
 use crate::cli::{Arch, Os, StdMode, TargetTriple};
 // 进程内热表（宏表、include 记录、守卫表）改走 FNV-1a：理由与边界见 `fast_hash` 模块头。
@@ -307,7 +307,7 @@ type MacroCacheData = (
 /// 现在的口径：这几个名字**不进键**（只参与「定没定义」的判定），但每个缓存条目会记下
 /// 「本次展开真读过哪几个身份宏、当时它们折成什么」（`IDREAD` 段），命中时逐项校；
 /// 子条目的读数并入父条目，所父条目的回放也不会拿着跳 TU 的值。从没读过身份宏的文件
-/// 的条目因此跳 TU 共享，而真读了它的（实测 `include/rdma/ib_verbs.h`、`include/kunit/test.h`、
+/// 条目因此跳 TU 共享，而真读了它的（实测 `include/rdma/ib_verbs.h`、`include/kunit/test.h`、
 /// `include/linux/moduleparam.h`）依旧逐 TU 分存——不是抹掉差异，而是把差异限到真看见它的地方。
 pub const TU_IDENTITY_MACROS: &[&str] = &[
     "KBUILD_MODFILE",
@@ -782,7 +782,7 @@ pub fn preprocess(
     pp.warn_undef = warn_undef;
     // 预定义宏
     pp.define_builtin("__DCC__", "1");
-    // === 架构相关宏 (根据 target 动态定义) ===
+    // 架构相关宏 (根据 target 动态定义)
     // `-m32`/`-m16` 把 x86 的 ABI 换成 ILP32：指针/long 都降到 4 字节，
     // 且 `__x86_64__` 一族**必须消失**（gcc -m32 就是这样）。
     let x86_32 = target.is_x86_32_mode();
@@ -1171,9 +1171,9 @@ pub fn preprocess(
         );
     }
     if freestanding {
-        // 独立 (freestanding) 实现: C11 § 4/6 允许省略 <stdatomic.h>,
+        // 独立 (freestanding) 实现: C11 4/6 允许省略 <stdatomic.h>,
         // 必须定义 __STDC_NO_ATOMICS__=1. 不预置 atomic_* 宏
-        // (与 Linux 内核同名 inline 函数冲突, 见 M11.2 注释).
+        // (与 Linux 内核同名 inline 函数冲突, 见 注释).
         pp.define_builtin("__STDC_HOSTED__", "0");
         pp.define_builtin("__STDC_NO_ATOMICS__", "1");
     } else {
@@ -1323,7 +1323,7 @@ pub fn preprocess(
         pp.define_builtin("__INT_LEAST64_TYPE__", "long long int");
         pp.define_builtin("__UINT_LEAST64_TYPE__", "long long unsigned int");
     }
-    // ===== 整型极限值宏 (GCC 兼容, x86_64 LP64) =====
+    // 整型极限值宏 (GCC 兼容, x86_64 LP64)
     // 固定宽度有符号最大值
     pp.define_builtin("__INT8_MAX__", "127");
     pp.define_builtin("__INT16_MAX__", "32767");
@@ -1425,7 +1425,7 @@ pub fn preprocess(
     pp.define_builtin("__ATOMIC_RELEASE", "3");
     pp.define_builtin("__ATOMIC_ACQ_REL", "4");
     pp.define_builtin("__ATOMIC_SEQ_CST", "5");
-    // GCC 兼容的额外预定义宏 (M19 补齐)
+    // GCC 兼容的额外预定义宏 (补齐)
     // x86_64 架构别名已在上方架构宏部分定义
     // x86_64 特有特性宏 (SSE/MMX/CET)
     if target.arch == Arch::X86_64 {
@@ -1439,7 +1439,7 @@ pub fn preprocess(
     }
     // 链接/平台相关
     pp.define_builtin("__USER_LABEL_PREFIX__", "");
-    pp.define_builtin("__VERSION__", "dcc 0.1 (M19)");
+    pp.define_builtin("__VERSION__", "dcc 0.1");
     // __TIMESTAMP__ / __BASE_FILE__ 推迟到宏展开阶段按需生成
     // (避免编译日期/时间/源路径被冻结进缓存)
     // __OPTIMIZE__ / __NO_INLINE__ 的定义在上方「GCC 兼容宏」那一段（按 opt_level
@@ -1750,7 +1750,7 @@ pub fn preprocess(
             variadic: false,
         },
     );
-    // ===== C99 <inttypes.h> format macros =====
+    // C99 <inttypes.h> format macros
     // PRIdN / PRIuN / PRIxN: printf format specifiers for fixed-width types
     // These depend on the data model (LP64 vs ILP32)
     pp.define_builtin("__PRId8", "\"d\"");
@@ -1818,7 +1818,7 @@ pub fn preprocess(
         pp.define_builtin("__SCNd64", "\"lld\"");
         pp.define_builtin("__SCNu64", "\"llu\"");
     }
-    // ===== C99 <float.h> macros =====
+    // C99 <float.h> macros
     pp.define_builtin("__FLT_RADIX__", "2");
     pp.define_builtin("__FLT_MANT_DIG__", "24");
     pp.define_builtin("__FLT_DIG__", "6");
@@ -1850,7 +1850,7 @@ pub fn preprocess(
     pp.define_builtin("__LDBL_MIN__", "3.36210314311209350626e-4932L");
     pp.define_builtin("__LDBL_EPSILON__", "1.08420217248550443401e-19L");
     pp.define_builtin("__LDBL_HAS_DENORM__", "1");
-    // ===== ISO/IEC TS 18661-3 <float.h> macros for _FloatN / _FloatNx =====
+    // ISO/IEC TS 18661-3 <float.h> macros for _FloatN / _FloatNx
     // 宿主 GCC 的 <float.h> 在 `__STDC_WANT_IEC_60559_TYPES_EXT__` 下用
     // `#ifdef __FLT<W>_MANT_DIG__` 门控生成 FLT<W>_* 公开宏; 一个都不预定义时
     // 那些宏全部缺失, gcc-dg torture/float32-floath.c 等直接 `#error`
@@ -1947,7 +1947,7 @@ pub fn preprocess(
     pp.define_builtin("__FLT128X_DECIMAL_DIG__", "36");
     pp.define_builtin("__FLT128X_DENORM_MIN__", "0x1p-16494F128");
     pp.define_builtin("__DECIMAL_DIG__", "21");
-    // ===== C99 <limits.h> completeness =====
+    // C99 <limits.h> completeness
     // CHAR_BIT already defined as __CHAR_BIT__
     pp.define_builtin("__MB_LEN_MAX__", "16");
     // SCHAR_MIN/SCHAR_MAX already via __INT8_MIN__/__INT8_MAX__
@@ -1962,7 +1962,7 @@ pub fn preprocess(
     // LLONG_MIN/LLONG_MAX
     pp.define_builtin("__LLONG_MIN__", "(-__LONG_LONG_MAX__ - 1LL)");
     pp.define_builtin("__ULLONG_MAX__", "18446744073709551615ULL");
-    // ===== C99 <tgmath.h> support =====
+    // C99 <tgmath.h> support
     // Type-generic math functions use _Generic (C11) to dispatch
     // to the correct float/double/long double variant.
     // These are defined with __tg_ prefix to avoid interfering
@@ -2056,15 +2056,15 @@ pub fn preprocess(
             },
         );
     }
-    // ===== C99 freestanding <errno.h> =====
+    // C99 freestanding <errno.h>
     pp.define_builtin("__errno", "(*__errno_location())");
     pp.define_builtin("EDOM", "33");
     pp.define_builtin("ERANGE", "34");
     pp.define_builtin("EILSEQ", "84");
-    // ===== C99 freestanding <setjmp.h> =====
+    // C99 freestanding <setjmp.h>
     // jmp_buf size: x86_64 = 200 bytes (glibc), simplified to 64 for nolibc
     pp.define_builtin("__JB_SIZE__", "200");
-    // ===== C99 freestanding <signal.h> =====
+    // C99 freestanding <signal.h>
     pp.define_builtin("__SIG_DFL", "0");
     pp.define_builtin("__SIG_IGN", "1");
     pp.define_builtin("__SIG_ERR", "-1");
@@ -2892,10 +2892,10 @@ impl Preprocessor {
 
     /// 检查文本中是否存在未闭合的 ( (忽略字符串/字符字面量内的括号)。
     /// 用于判断宏调用是否跨越 #ifdef/#endif 边界: 如 struct_group(headers, ...)
-    /// 的实参中包含 #ifdef 块时, process_file 不能在 #ifdef 处截断宏调用。
+    /// 实参中包含 #ifdef 块时, process_file 不能在 #ifdef 处截断宏调用。
     /// 文本里未配对 `(` 的净深度（字符串/字符字面量里的括号不计）。
     /// 跨行判断「是否仍在括号内」必须用调用方维护的累计值（见 process_text
-    /// 的 open_depth）: 缓冲段可能已被 take 走，对残余文本现算会漏掉前文。
+    /// open_depth）: 缓冲段可能已被 take 走，对残余文本现算会漏掉前文。
     fn paren_depth(s: &str) -> i32 {
         let mut depth = 0i32;
         let mut in_string = false;
@@ -4050,7 +4050,7 @@ impl Preprocessor {
     /// 1. include-once 守卫快路径: 守卫宏已定义 → 整文件跳过 (等价 #ifndef 为假);
     /// 2. 缓存命中: 依赖闭包逐一重读比对新鲜后直接复用输出 + 宏表;
     /// 3. 正常处理; 仅当未产生任何新诊断时才落缓存 (有 #error/#warning
-    ///    的头文件不缓存, 避免缓存吞掉诊断)。
+    ///    头文件不缓存, 避免缓存吞掉诊断)。
     ///
     /// 进程内 `include_content_cache` 是上述路径的前置层: 同 TU 二次
     /// include 同一文件时跳过 `fs::read`/`decode_source`/`hash_content`/
@@ -5146,12 +5146,12 @@ impl Preprocessor {
         }
     }
 
-    // ===== 宏展开 =====
+    // 宏展开
     /// 顶层入口: 对一行文本做完全宏展开
     ///
     /// 第一轮展开可能留下跨边界调用: 函数式宏的替换结果末尾标识符
     /// 恰好与替换体后的 `(X)` 形成新函数式宏调用 (例如内核 cleanup.h
-    /// 的 DEFINE_LOCK_GUARD_1_COND 模式):
+    /// DEFINE_LOCK_GUARD_1_COND 模式):
     ///   #define F(X...) CONCATENATE(F_, COUNT_ARGS(X))(X)
     /// 第一轮展开 CONCATENATE 得到 F_3(…) 但 `(…)` 未被识别为新宏调用;
     /// 第二轮重扫描即可捕获 F_3(…).
@@ -5160,7 +5160,7 @@ impl Preprocessor {
     /// `#define sa_handler __sigaction_handler.sa_handler`) 在单轮内由
     /// disabled set "paint blue", 空禁用集重扫会把它重复展开成
     /// __sigaction_handler.__sigaction_handler.sa_handler. 因此第二轮
-    /// 的禁用集 = 第一轮实际展开过的全部宏名: 自引用 token 不再展开,
+    /// 禁用集 = 第一轮实际展开过的全部宏名: 自引用 token 不再展开,
     /// 而跨边界调用的目标 (## 拼接产生的新宏名) 从未展开过, 不受影响.
     fn expand_macros(&mut self, line: &str, phys_lines: &[u32]) -> String {
         // 顶层块模式: phys_lines 与 line 中的行一一对应 (每行一个物理行号),
@@ -5209,7 +5209,7 @@ impl Preprocessor {
                 // (如 glibc `#define sa_handler __sigaction_handler.sa_handler`)。
                 // 纯转发宏 (如内核 `#define asm_inline asm __inline`、
                 // `#define __always_inline inline __attribute__((__always_inline__))`)
-                // 的展开结果不含自身 token, 重新展开是安全的; 若把它们整体禁掉,
+                // 展开结果不含自身 token, 重新展开是安全的; 若把它们整体禁掉,
                 // 链式宏调用在重扫描 (如 GEN_BINARY_RMWcc_5(..) 展开出的
                 // __GEN_RMWcc body 里的 asm_inline) 会被 paint blue 误伤而残留,
                 // 导致预处理输出含未展开宏名而编译失败。
@@ -6175,7 +6175,7 @@ impl Preprocessor {
                                     // UTF-8 续字节，非标识符字符）会被当成新起点，一路吞
                                     // 到下一个引号，把后面的宏调用一起并进 call_args 并
                                     // 涂蓝（`drivers/platform/wmi/tests/string_kunit.c`
-                                    // 的 `cpu_to_le16(u'Ä'), cpu_to_le16(u'E')` 就因此把
+                                    // `cpu_to_le16(u'Ä'), cpu_to_le16(u'E')` 就因此把
                                     // 第二个调用留在输出里 → E1006）。
                                     let wide_prefix =
                                         (prev == b'u' || prev == b'U' || prev == b'L')
@@ -6225,14 +6225,14 @@ impl Preprocessor {
                                 eprintln!("[pp-debug] TAILCALL_AFTER ident={} depth={} disabled={:?} after_hdr={:?}", ident, EXPAND_DEPTH.with(|c| c.get()), disabled, &after_call[..after_call.len().min(70)]);
                             }
                             // 对象式别名 A 的替换体若是另一个宏名 B，A(B 前面
-                            // 的禁令) 只应作用于 A 的替换体本身：`A(...)` 括号里
-                            // 的实参是**输入流**的一部分，其中的 A 仍可展开
+                            // 禁令) 只应作用于 A 的替换体本身：`A(...)` 括号里
+                            // 实参是**输入流**的一部分，其中的 A 仍可展开
                             // （C11 6.10.3.4 的重扫只对替换体涂蓝）。
                             // 旧实现把 {body}{call_args} 整段放进 new_disabled
                             // （含 A）重扫，于是
                             //   #define __hash_32 __hash_32_generic
                             //   __hash_32(y ^ __hash_32(x))
-                            // 的内层调用被涂蓝 ⇒ 输出残留裸 `__hash_32`
+                            // 内层调用被涂蓝 ⇒ 输出残留裸 `__hash_32`
                             // ⇒ `fs/netfs/fscache_main.o` 链接期未定义引用；
                             // 同形的 `#define CC KVM_NESTED_VMENTER_...` 嵌套
                             // `CC(… CC(…) …)` 则把内层留成函数调用 `CC`
@@ -6309,7 +6309,7 @@ impl Preprocessor {
     }
 
     /// 找出哪些参数在**普通位置**出现过（既不是 `#param` 的操作数，也不是 `##`
-    /// 的操作数）。
+    /// 操作数）。
     ///
     /// 只有这些参数需要按标准预展开：`#`/`##` 用的那一份必须是原始 token，而
     /// 普通位置的嵌套宏必须现在就展开——等替换体重新扫描时，当前宏已经进了
@@ -6872,7 +6872,7 @@ impl Preprocessor {
                             // 实测 mediatek `mtk_hdmi_common.c` 的
                             //   dev_err(hdmi->dev, "...", __func__, daifmt->fmt)
                             // 经 `_dev_err(dev, fmt, ...)` 展开后，`daifmt->fmt`
-                            // 的 fmt 被替换成格式串 → `daifmt->"%s: ..."`
+                            // fmt 被替换成格式串 → `daifmt->"%s: ..."`
                             // （E0004 expected identifier, got StringLit）。
                             result = format!(
                                 "{}\x01{}\x02{}",
@@ -7028,7 +7028,7 @@ impl Preprocessor {
     /// 字面量外面的反斜杠保持原样 —— 内核 `.S` 里的 GAS 参数引用（`\reg`）
     /// 经 `__stringify` 后必须仍是单反斜杠。
     ///
-    /// 缺陷现场：`include/drm/drm_print.h` 的 `drm_WARN_ON()` 用
+    /// `include/drm/drm_print.h` 的 `drm_WARN_ON()` 用
     /// `"drm_WARN_ON(" __stringify(x) ")"` 打印条件，而 `x` 展开后带着
     /// `BUILD_BUG_ON_ZERO(...)` 的消息字符串。只给 `"` 补 `\`、不给 `\` 双写，
     /// 会把内层已经转义好的 `\"` 变成 `\\"`；重新词法分析时那个 `"` 提前
@@ -7162,7 +7162,7 @@ impl Preprocessor {
         result
     }
 
-    // ===== 常量表达式求值 (用于 #if) =====
+    // 常量表达式求值 (用于 #if)
     fn eval_const_expr(&mut self, expr: &str) -> bool {
         let expr = expr.trim();
         // 处理 defined(X) 和 defined X
@@ -7699,7 +7699,7 @@ impl Preprocessor {
             i += 1;
         }
         // 优先级：逗号比 `?:` 松，`?:` 比 `||` 松，`||` 比 `&&` 松 —— 必须先在**最松**
-        // 的那个切。
+        // 那个切。
         if let Some(p) = comma_at {
             let lv = self.eval_int_expr(&s[..p]);
             let _ = lv;
@@ -8340,7 +8340,7 @@ impl Preprocessor {
         }
     }
 
-    // ===== __has_* 特殊宏求值 (在宏展开之前执行) =====
+    // __has_* 特殊宏求值 (在宏展开之前执行)
     /// 替换 __has_include/__has_include_next/__has_attribute/__has_builtin/
     /// __has_feature/__has_extension/__has_embed/__has_c_attribute 为实际值
     fn replace_has_macros(&self, expr: &str) -> String {
@@ -9206,7 +9206,7 @@ impl Preprocessor {
         )
     }
 
-    // ===== 全局类型注册表: 头文件缓存 =====
+    // 全局类型注册表: 头文件缓存
     // 设计: 缓存已处理头文件的输出和宏状态, 避免重复解析
     // 缓存键: 文件路径 + 内容哈希
     // 缓存值: 预处理输出 + 宏定义
@@ -10437,7 +10437,7 @@ mod tests {
         assert!(output.contains(r#"const char *p = "XYZ";"#), "output: {output}");
     }
 
-    /// M19: __COUNTER__ 单调递增, 每次访问自增
+    /// __COUNTER__ 单调递增, 每次访问自增
     #[test]
     fn counter_macro_monotonic_increment() {
         let out = preprocess(
@@ -10475,7 +10475,7 @@ mod tests {
         assert!(output.contains("int x = 3;"), "output: {output}");
     }
 
-    /// M19: __COUNTER__ 在宏体中依然递增
+    /// __COUNTER__ 在宏体中依然递增
     #[test]
     fn counter_inside_function_like_macro() {
         let out = preprocess(
@@ -10512,7 +10512,7 @@ mod tests {
         assert!(output.contains("int c = 2"), "output: {output}");
     }
 
-    /// M19: __COUNTER__ 在 #if 中可被求值
+    /// __COUNTER__ 在 #if 中可被求值
     #[test]
     fn counter_in_if_expression() {
         let out = preprocess(
@@ -10547,7 +10547,7 @@ mod tests {
         assert!(output.contains("int first = 1;"), "output: {output}");
     }
 
-    /// M19: __VA_OPT__ 变参宏, 非空变参时展开 content
+    /// __VA_OPT__ 变参宏, 非空变参时展开 content
     #[test]
     fn va_opt_with_args_expands_content() {
         let out = preprocess(
@@ -10584,7 +10584,7 @@ mod tests {
         assert!(output.contains("printf(\"hello %d\\n\" , 42)"), "output: {output}");
     }
 
-    /// M19: __VA_OPT__ 变参宏, 空变参时移除 content
+    /// __VA_OPT__ 变参宏, 空变参时移除 content
     #[test]
     fn va_opt_empty_args_removes_content() {
         let out = preprocess(
@@ -10622,7 +10622,7 @@ mod tests {
         assert!(!output.contains("__VA_OPT__"), "output: {output}");
     }
 
-    /// M19: __VA_OPT__ 与 ## 组合, 头文件族常用
+    /// __VA_OPT__ 与 ## 组合, 头文件族常用
     #[test]
     fn va_opt_gnu_define_with_va_args() {
         let out = preprocess(
@@ -10658,7 +10658,7 @@ mod tests {
         assert!(output.contains("it = it->next) use(it->next)"), "output: {output}");
     }
 
-    /// M19: __VA_OPT__ 嵌套 (内层先解)
+    /// __VA_OPT__ 嵌套 (内层先解)
     #[test]
     fn va_opt_nested() {
         let out = preprocess(
@@ -10694,7 +10694,7 @@ mod tests {
         assert!(output.contains("int x2 = 1 b"), "output: {output}");
     }
 
-    /// M19: 补齐 GCC 预定义宏 (x86_64 别名 + 平台/链接信息)
+    /// 补齐 GCC 预定义宏 (x86_64 别名 + 平台/链接信息)
     #[test]
     fn predefined_x86_64_aliases_available() {
         let out = preprocess(
@@ -10731,7 +10731,7 @@ n\
         assert!(output.contains("int all_ok = 1;"), "output: {output}");
     }
 
-    /// M19: 平台/编译相关 GCC 预定义宏
+    /// 平台/编译相关 GCC 预定义宏
     #[test]
     fn predefined_platform_macros_available() {
         let out = preprocess(
@@ -10762,7 +10762,7 @@ n\
         assert!(output.contains("int all_ok = 1;"), "output: {output}");
     }
 
-    /// M19: #pragma locale 接受且不报错
+    /// #pragma locale 接受且不报错
     #[test]
     fn pragma_locale_is_accepted() {
         let out = preprocess(
@@ -10796,7 +10796,7 @@ n\
         assert!(output.contains("int x = 0;"), "output: {output}");
     }
 
-    /// P4.1: #pragma STDC FENV_ACCESS ON/OFF/DEFAULT 接受为 noop,
+    /// #pragma STDC FENV_ACCESS ON/OFF/DEFAULT 接受为 noop,
     /// 不发警告, 且在 Preprocessor.fenv_access 字段上反映状态.
     /// ON / DEFAULT 走 true, OFF 走 false, 小写状态也接受.
     #[test]
@@ -10903,7 +10903,7 @@ n\
         assert!(out_def.text.contains("int x = 0;"), "DEFAULT output: {}", out_def.text);
     }
 
-    /// P4.1: #pragma STDC FENV_ACCESS <bad> 必须发 W0001 警告
+    /// #pragma STDC FENV_ACCESS <bad> 必须发 W0001 警告
     /// 而不是静默接受 / 静默写错状态, 避免拼写错误污染语义状态.
     #[test]
     fn pragma_stdc_fenv_access_unknown_state_warns() {
@@ -10945,7 +10945,7 @@ n\
         );
     }
 
-    /// P4.1: #pragma STDC FP_CONTRACT / CX_LIMITED_RANGE 记录语义状态，
+    /// #pragma STDC FP_CONTRACT / CX_LIMITED_RANGE 记录语义状态，
     /// 不发警告；ON 开启，OFF/DEFAULT 关闭。
     #[test]
     fn pragma_stdc_fp_contract_cx_limited_accepted() {
@@ -11006,9 +11006,9 @@ n\
         assert!(!default.cx_limited_range, "CX_LIMITED_RANGE DEFAULT should clear state");
     }
 
-    /// M19: _FORTIFY_SOURCE 改变时, include 缓存必须按新值重新计算
+    /// _FORTIFY_SOURCE 改变时, include 缓存必须按新值重新计算
     /// 通过两次不同 -D 调用同一头, 验证 hash_macro_state 把 _FORTIFY_SOURCE
-    /// 的值变化反映到缓存键中。
+    /// 值变化反映到缓存键中。
     #[test]
     fn fortify_source_changes_invalidate_cache() {
         use std::fs;
@@ -11085,7 +11085,7 @@ n\
         assert!(out2.text.contains("strncpy("), "out2: {}", out2.text);
     }
 
-    // M23: #pragma locale 实际切换字符集
+    // #pragma locale 实际切换字符集
     #[test]
     fn pragma_locale_switches_charset() {
         // 默认 UTF-8
@@ -11164,7 +11164,7 @@ n\
         assert_eq!(out.charset, "UTF-8");
     }
 
-    // === M24: PCH (预编译头) ===
+    // PCH (预编译头)
 
     fn pch_test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("dcc-pch-{}-{}", std::process::id(), name));
@@ -12025,7 +12025,7 @@ n\
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ===== C23 / 预处理器全家族回归测试 =====
+    // C23 / 预处理器全家族回归测试
 
     /// C23 #elifdef: 宏已定义时选中该分支
     #[test]
@@ -14037,7 +14037,7 @@ int ok = 1;\n";
         );
     }
 
-    // ===== #pragma GCC poison 测试 =====
+    // #pragma GCC poison 测试
 
     /// #pragma GCC poison: 后续使用被禁用标识符时发出错误
     #[test]
@@ -14178,7 +14178,7 @@ int ok = 1;\n";
         );
     }
 
-    // ===== #pragma GCC diagnostic push/pop 完整语义测试 =====
+    // #pragma GCC diagnostic push/pop 完整语义测试
 
     /// diagnostic ignored: 按 GCC 名称抑制警告
     #[test]
@@ -14287,7 +14287,7 @@ int ok = 1;\n";
         assert!(promoted, "W0200 should be promoted to error, got: {:?}", out.diags);
     }
 
-    // ===== _Pragma 操作符完整语义测试 =====
+    // _Pragma 操作符完整语义测试
 
     /// _Pragma: 支持 GCC diagnostic
     #[test]
@@ -14426,7 +14426,7 @@ int ok = 1;\n";
         );
     }
 
-    // ===== __VA_OPT__ 完整语义测试 =====
+    // __VA_OPT__ 完整语义测试
 
     /// __VA_OPT__: 空参时内容删除
     #[test]
@@ -14593,7 +14593,7 @@ int ok = 1;\n";
         );
     }
 
-    // ===== sizeof / __alignof__ / __builtin_offsetof in #if =====
+    // sizeof / __alignof__ / __builtin_offsetof in #if
 
     #[test]
     fn sizeof_in_if_basic_types() {
@@ -14762,7 +14762,7 @@ int ok = 1;\n";
         // 注意：预处理阶段无法准确计算未解析结构体的偏移
     }
 
-    // ===== __has_cpp_attribute =====
+    // __has_cpp_attribute
 
     #[test]
     fn has_cpp_attribute_known() {
@@ -14834,7 +14834,7 @@ int ok = 1;\n";
         assert!(output.contains("unknown_ok"), "output: {output}");
     }
 
-    // ===== __has_feature =====
+    // __has_feature
 
     #[test]
     fn has_feature_known() {
@@ -14906,7 +14906,7 @@ int ok = 1;\n";
         assert!(output.contains("unknown_ok"), "output: {output}");
     }
 
-    // ===== #pragma ident / #pragma sccs =====
+    // #pragma ident / #pragma sccs
 
     #[test]
     fn pragma_ident_accepted() {

@@ -11,7 +11,7 @@ use crate::codegen::x86_64::insn::Insn;
 use crate::codegen::x86_64::Codegen;
 use std::collections::{HashMap, HashSet};
 
-/// 作用域感知的变量槽分配器（§5.12 frame economy / 报告 §5.26）。
+/// 作用域感知的变量槽分配器（frame economy）。
 ///
 /// 旧 `pre_register_vars` 把函数体摊平后再单调累加水位：每个内联副本的局部变量都
 /// **永久**占一格。`perf_event_task_tick` 因此有 11736B 变量区（1467 槽）⇒ 单帧
@@ -29,10 +29,10 @@ struct ScopedVarAlloc<'a> {
     static_local_map: &'a crate::static_locals::StaticLocalMap,
     func_name: &'a str,
     temp_slots: i32,
-    /// 帧头里 callee-saved 保存槽的个数（§5.42；`compute_callee_plan` 的 popcount）。
+    /// 帧头里 callee-saved 保存槽的个数（`compute_callee_plan` 的 popcount）。
     /// 槽数与 temp 槽区一起把变量区推下去，所以每个声明槽的偏移都跟着它走。
     cs_slots: i32,
-    /// 帧顶那一格（`%r13-8`）是否预留（§8.11；canary / 跳表基址二选一）。
+    /// 帧顶那一格（`%r13-8`）是否预留（canary / 跳表基址二选一）。
     top_cell: bool,
     kasan_rz_slots: i32,
     over_align: usize,
@@ -104,7 +104,7 @@ struct LabelFlow {
 /// 谁会拿到寄存器家。但 `v.home == Location::Reg(_)` 的变量在发射期每一次读写都
 /// 直接走号，`var_offset` 根本不会被问到它 —— 槽是白留的。
 ///
-/// 为什么值得（报告 §5.39）：`__schedule` 实测帧 992 B 里 `var` 占 776 B（97 槽），
+/// 为什么值得：`__schedule` 实测帧 992 B 里 `var` 占 776 B（97 槽），
 /// 而反汇编只触及其中 24 个槽；同一函数 gcc 是 96 B。缺口不是「局部变量多」，是
 /// 「内联展开的临时量每个都占一格，而它们绝大多数住在寄存器里」。分配器交付的
 /// `VarDecl::home` 在帧规划之前就已写好（`ssa::regalloc::deliver` 在 `opt` 阶段运行，
@@ -120,7 +120,7 @@ pub(crate) fn skip_homed_frame_slots() -> bool {
     *ON.get_or_init(|| std::env::var("DCC_FRAME_SKIP_HOMED").map_or(true, |v| v != "0"))
 }
 
-/// 「`Location::Spill` 家的变量还占不占变量槽」（W30；默认跳过，`DCC_FRAME_SPILL_SKIP=0`
+/// 「`Location::Spill` 家的变量还占不占变量槽」（默认跳过，`DCC_FRAME_SPILL_SKIP=0`
 /// 是 A/B 关臂，回到「溢出槽 + 变量槽」双份计费的旧行为）。
 ///
 /// 溢出槽的每一次读写都走 `mem/access.rs` 的三个消费臂（取地址 / 读 / 写），它们全部经
@@ -161,14 +161,14 @@ impl<'a> ScopedVarAlloc<'a> {
         if self.var_map.contains_key(name) {
             return;
         }
-        // §5.39 实验：**已经拿到物理寄存器家**（`Location::Reg`）或**分配器保留的溢出槽**
+        // 实验：**已经拿到物理寄存器家**（`Location::Reg`）或**分配器保留的溢出槽**
         // （`Location::Spill`）的变量不再占一个帧槽。前者的每一次读写都走寄存器，后者的
         // 三次内存访问全部经 `LayoutMap::spill_off` 翻成帧内偏移；`var_offset` 在发射期
         // 不会被问到它们，真的问到了会在 `var_offset` 报 `E1134`（fail-closed），不是静默错值。
         //
         // 为什么值得：`__schedule` 实测 var=776 B（97 槽）里绝大多数是内联展开留下
-        // 的 `__inlN$_p` 临时量，而反汇编只触及 24 个槽。gcc 对同一函数是 96 B。
-        // W30：`Spill` 家此前既被 `count_spill_slot` 记进 spill 带、又被这里分一个变量槽，
+        // `__inlN$_p` 临时量，而反汇编只触及 24 个槽。gcc 对同一函数是 96 B。
+        // `Spill` 家此前既被 `count_spill_slot` 记进 spill 带、又被这里分一个变量槽，
         // 同一对象双份计费；判据与 Reg 家统一到 `home_skips_frame_slot` 之后才真正省下来。
         if Codegen::home_skips_frame_slot(v.home, &alloc_ty, self.kasan_rz_slots > 0)
             && !self.escaping.contains(name)
@@ -179,7 +179,7 @@ impl<'a> ScopedVarAlloc<'a> {
         // 过对齐局部：把游标上圆整, 使其基址
         // -(used+hdr)-(slots-1)*8 成为该变量有效对齐的整数倍。
         //
-        // 以前这里只处理 `va > 16`（那时整帧会把 %r13 动态对齐到 va）。§5.42 把帧头
+        // 以前这里只处理 `va > 16`（那时整帧会把 %r13 动态对齐到 va）。把帧头
         // 从 `48+8t` 换成 `8+8cs+8t` 后，16 字节对齐的局部原先靠「hdr 与
         // (slots-1)*8 恰好凑成 16 倍数」的巧合被打破了（实测
         // `struct_field_aligned.c`：hdr=32、4 个槽 ⇒ 基址 -56，退码 6）。
@@ -271,7 +271,7 @@ impl<'a> ScopedVarAlloc<'a> {
     /// 本块的最后引用条目下标（[`Self::block_last_use`]）；发射到第 `k` 条之前，
     /// 把 `last_use < k` 的槽放回 `free`。这是 `release=false` 的块（函数体顶层、
     /// switch、for-init）也能拿到回收收益的原因：它们的水位不退，但顺序临时量
-    /// 的槽仍然可以时间复用。
+    /// 槽仍然可以时间复用。
     fn block(&mut self, items: &[BlockItem], release: bool) {
         let base = self.total;
         let plan = if self.releasable {
@@ -1063,7 +1063,7 @@ impl<'a> ScopedVarAlloc<'a> {
 /// 不是后端不变量破坏）。
 const DIAG_BAD_REG_NAME: &str = "E0316";
 
-/// 发射期才登记的那族帧内对象的**需求清单**（§11.23 步 2）。
+/// 发射期才登记的那族帧内对象的**需求清单**（步 2）。
 ///
 /// 四族的名字都要到发射期才知道：`__compound_lit_<pos>` 带发射序、`__vmsize_<key>` 带类型
 /// 标签、`va_start` 的 ap 槽带实参名、`<agg_member_tmp>` 是发射器自己的暂存名 —— 它们都不在
@@ -1107,7 +1107,7 @@ pub struct LateNeed {
     /// 每个表达式与声明的类型（连 VLA 维度里的子类型都进去），新增一个遍历器只会多一处
     /// 「静默少扫一棵子树」的机会。
     max_vec_bytes: usize,
-    /// 本函数是否需要帧底那条 **complex / 聚合 rvalue 物化带**（§5.12）。
+    /// 本函数是否需要帧底那条 **complex / 聚合 rvalue 物化带**。
     ///
     /// 搭 `max_vec_bytes` 同一趟穷举扫描：带为 0 后「漏扫一种来源」的代价由
     /// `LayoutMap::cx_rvalue_off` 的断言兑底（当场报错，不静默写坏相邻区域）。
@@ -1120,7 +1120,7 @@ pub struct LateNeed {
     /// 只出现 8B/16B 聚合 rvalue 的函数也付 48B。
     max_cx_bytes: usize,
     /// 本函数里**嵌套最深的那条位域 RMW 链**的层数（0 = 没有写位域 / 位域自增的站点）。
-    /// 它是 BF RMW 带的尺寸输入，单源于 `abi::layout::bf_rmw_band_reserve`（§5.12）。
+    /// 它是 BF RMW 带的尺寸输入，单源于 `abi::layout::bf_rmw_band_reserve`。
     bf_rmw_depth: usize,
     /// 已展开过的 `Arc<Vec<Field>>` 字段表地址。
     ///
@@ -1129,7 +1129,7 @@ pub struct LateNeed {
     /// 阶段长时间不出产物，gdb 栈一直停在 `late_need_type` 的 Struct 分支。同一份字段表
     /// 只需扫一遍：本函数收集的是「最大向量字节数 + VLA 尺寸站点」，重复扫描不产生新信息。
     ///
-    /// insert-only 语义（W41）：这里不判「真自引用环」，只做去重，所以用
+    /// insert-only 语义：这里不判「真自引用环」，只做去重，所以用
     /// [`crate::visit_set::VisitSet::insert`] 而不调 `leave`，`stack` 始终为空。
     ty_seen: crate::visit_set::VisitSet,
 }
@@ -1172,10 +1172,10 @@ impl LateNeed {
     }
 }
 
-/// `spill_slot_depth_*` 的三态读数（W29；见 `Codegen::spill_slot_depth_stmt`）。
+/// `spill_slot_depth_*` 的三态读数（见 `Codegen::spill_slot_depth_stmt`）。
 ///
 /// 放在 `impl Codegen` 之外是因为它是「推进表的结论」这一层的中立表达，`functions.rs`
-/// 的帧规划直接对它做 `match`。
+/// 帧规划直接对它做 `match`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpillDepth {
     /// 体里没有任何会推进 `expr_depth` 的站点（Binop 左值溅出 / `++`/`--` 操作数）。
@@ -1206,11 +1206,11 @@ impl Codegen {
         }
     }
 
-    /// P12 Phase 5.2a：把「本函数里能把控制流带出保存/恢复区间的 asm goto」clobber 掉的
+    /// 把「本函数里能把控制流带出保存/恢复区间的 asm goto」clobber 掉的
     /// 池号从临时值发号器里拿掉。
     ///
     /// 为什么不能只在发射点处理：守护是一对 `push`/`pop`，而 `asm goto` 的跳出路径上不
-    /// 经过那个 `pop`。所以必须在函数入口就知道这件事（H1），不然第一个表达式已经把值
+    /// 经过那个 `pop`。所以必须在函数入口就知道这件事，不然第一个表达式已经把值
     /// 放进了那个号。
     ///
     /// 判据本身只有一份（`crate::ast_asm::escaping_asm_clobbers`）。分配器这一侧今天**不需要**
@@ -1239,7 +1239,7 @@ impl Codegen {
     }
 
     pub fn stack_reserve_bytes(&self) -> i64 {
-        // §5.12：恒返 0。
+        // 恒返 0。
         //
         // 以前分两种：`red_zone` 目标 0/48，`-mno-red-zone`（内核）再加 128。两个数
         // 都没人按它寻址：
@@ -1250,7 +1250,7 @@ impl Codegen {
         //     **%rsp 以上**的帧内空隙里，不是硬件/被调者会去碰的那 128 字节。对 16KB
         //     内核栈就是一个函数白贴 128B。
         //
-        // 为什么本项与「帧底那摞带是否装得下」无关（这点容易误判，本轮就这么碎过一次
+        // 为什么本项与「帧底那摞带是否装得下」无关（这点容易误判，曾因此碎过一次
         // 帧）：带底约束 `cx+va+sc+8+vec+bf ≥ trampoline 实测用量` 里 `frame_size` 与
         // `stack_reserve` 全部抵消，本项既不提供也不拿走分隔量。真正托着 trampoline 的
         // 是 cx/bf/vec 三条带，见 `abi/layout.rs::BF_RMW_RESERVE` 与 `cx_band_reserve` 的
@@ -1289,7 +1289,7 @@ impl Codegen {
     pub(crate) const DIAG_CALL_CLOBBERED_GLOBAL_BINDING: &'static str = "W0319";
 
     /// 文件作用域的 `register asm` 绑定如果落在一个会被调用毁掉的寄存器上，按 gcc 的
-    /// 原话警告（Phase 5.1 前置三的第一块：这个事实以前只有编译器知道）。
+    /// 原话警告（这个事实以前只有编译器知道）。
     ///
     /// 为什么不保存、也不升成错误：gcc 就是这个形状（警告完照样把值放在那个寄存器里，
     /// 调用会毁掉它）。实测本端 -O0 的产物与 gcc 逐条一致（`mov %rax,%r11` … `call sink`
@@ -1307,7 +1307,7 @@ impl Codegen {
         if !crate::codegen::x86_64::abi::regbank::is_call_clobbered(reg.n) {
             return;
         }
-        // Phase 3.2: 文本从家反查（`gp_name_of_num` 是号→名唯一入口），不再独立读
+        // 文本从家反查（`gp_name_of_num` 是号→名唯一入口），不再独立读
         // `register_name` —— 与判据同源。
         let text = crate::codegen::x86_64::abi::regnames::gp_name_of_num(reg.n).unwrap_or("");
         self.diagnostics.push(crate::diagnostics::Diagnostic {
@@ -1327,7 +1327,7 @@ impl Codegen {
     /// 发一条 callee-saved 保存/恢复，并按「**真的发了**」登记补丁点。
     ///
     /// `patch_callee_saves` 的回填口径是「从记录的起点往后写 4 个 0x90」，而
-    /// `emit_insn` 可能整条不发（P13 阶段6 的块内等价事实会把「槽里已经是这个号」的
+    /// `emit_insn` 可能整条不发（块内等价事实会把「槽里已经是这个号」的
     /// 恢复当恒等删掉）。一条没发的指令如果照样登记补丁点，那 4 个 0x90 就落在
     /// **下一条指令**上，把 `mov %r13,%rsp` 涂成 nop —— 实测症状是尾声只剩
     /// `pop %rbp; ret`、程序 SIGSEGV。所以补丁点只能与「字节真的在了」同生同灭。
@@ -1352,7 +1352,7 @@ impl Codegen {
     /// sites_base: compile_func 开头记录的 sites 起始下标 (嵌套函数隔离).
     pub fn patch_callee_saves(&mut self, sites_base: usize) {
         let used = self.reg_bank.used_mask();
-        // §5.42 fail-closed：发射期用到的号必须是计划的一部分。
+        // fail-closed：发射期用到的号必须是计划的一部分。
         // 图外号一旦被 claim/发出，帧头就没有它的保存槽 —— 此时把补丁点 nop 掉
         // 就是静默毁调用者。报错而不是“就势扩图”：帧大小、变量区顶都已按计划发射。
         //
@@ -1388,7 +1388,7 @@ impl Codegen {
     /// 用户文本名 → 家（后端事实：名字表只有 `parse_reg_name` 这一份）。
     /// 名字不是本目标已知的寄存器 ⇒ **报错**，而不是静默不绑。
     ///
-    /// 实测过的静默后果（P12 Phase 4.1d 要消除的缺陷）：
+    /// 实测过的静默后果：
     /// `register long gv asm("nosuchreg");` 在改前退出码 0，而产物里 `gv` 出现 **0 次** ——
     /// 全局变量因收集阶段 `continue` 不进 .data/.bss，又因 `rel_symbols` 判
     /// `register_name.is_some()` 不发符号，于是这个对象**整个消失**；而 gcc 在这里是
@@ -1453,9 +1453,9 @@ impl Codegen {
     /// 拿 `--asm-fallback=gas` 兼掉只会把一个后端缺陷变成没人看得到的默认行为。
     pub(crate) const DIAG_ASM_OPERAND_CONFLICT: &'static str = "E0321";
 
-    /// 批 4 开关：`DCC_DISPTAB_RBP=0` 关掉「跳表基址常驻 `%rbp`」。
+    /// 开关：`DCC_DISPTAB_RBP=0` 关掉「跳表基址常驻 `%rbp`」。
     ///
-    /// 它是**归因用的闸门**，不是「要不要开」的悬案：默认开，关掉后产物与本轮之前逐字节
+    /// 它是**归因用的闸门**，不是「要不要开」的悬案：默认开，关掉后产物与之前逐字节
     /// 相同（`scripts/ab_pair.sh` 靠它做同轮配对）。env 只读一次，理由与 `blockopt::level()`
     /// 同一条：发射途中换规则会造出没人能复现的产物。
     fn disptab_rbp_on() -> bool {
@@ -1521,22 +1521,22 @@ impl Codegen {
     ///
     /// **只拒这两个，不拒 `%rsp`**：内核与 libm 依赖的
     /// `register unsigned long current_stack_pointer asm("rsp")` 是一个合法且常见的
-    /// 「只读别名」（本轮实测：把它拒了直接弄坏 `parallel_codegen_keeps_file_scope_register_asm_binding`）。
+    /// 「只读别名」（实测：把它拒了直接弄坏 `parallel_codegen_keeps_file_scope_register_asm_binding`）。
     /// 家为 `Reg(4)` 时读侧发的就是 `mov %rsp,%rax`，正是用户要的东西；写侧也是用户自己要求的。
     /// 而 `%r13`/`%rbp` 不一样：前者是本端定位帧的基址，后者要么是帧指针要么已
-    /// 归跳表基址（阶段 6 批 4），被当家用都会让那一族的寻址整体失效。
+    /// 归跳表基址，被当家用都会让那一族的寻址整体失效。
     /// clobber 侧的 `%rsp` 仍被拒（它守无可守），见 `asm/emit.rs::asm_reject_reserved_clobber`。
     fn reserved_reg_reason(&self, loc: &crate::location::Location) -> Option<&'static str> {
         let n = loc.reg()?.n;
         match n {
             13 => Some("%r13 是本后端的帧基址：所有局部量都按 `%r13+disp` 寻址"),
-            // 无条件拒 `%rbp`（阶段 6 批 4）：以前只在 `-fno-omit-frame-pointer` 档拒，
+            // 无条件拒 `%rbp`：以前只在 `-fno-omit-frame-pointer` 档拒，
             // 而默认档下 `%rbp` 现在是跳表基址的常驻号 —— 它是否在某个函数里被占，
             // 要到发射本函数时才决定，而声明可能在任何地方。留一个「看运气」的窗口
             // 就是静默错值，所以这里不判档位。
             5 => Some(
                 "%rbp 要么是帧指针（-fno-omit-frame-pointer），要么是本端跳表基址的常驻号\
-                 （阶段 6 批 4）：两者都不许当变量之家",
+                 （两者都不许当变量之家）",
             ),
             _ => None,
         }
@@ -1591,7 +1591,7 @@ impl Codegen {
         let home = v
             .home
             .or_else(|| self.auto_homes.get(&v.name.name).copied());
-        // W30：`Spill` 家在发射期同样不登记变量槽（三个消费臂都经 `spill_off`）。
+        // `Spill` 家在发射期同样不登记变量槽（三个消费臂都经 `spill_off`）。
         // 两个开关（`DCC_FRAME_SKIP_HOMED` / `DCC_FRAME_SPILL_SKIP`）与 KASAN 例外
         // 全部收在共享判据里，三个发射点（`functions.rs` / `stmt.rs` / `dispatch.rs`）
         // 自动同口径。
@@ -1610,7 +1610,7 @@ impl Codegen {
     /// `undefined reference to 'call'`）。函数指针占的槽很少，保住它换来的是这组
     /// `var_map` 判据继续成立。
     ///
-    /// `kasan` 是 W30 的唯一额外输入：**KASAN 配置下不跳过 `Spill` 家的变量槽**。
+    /// `kasan` 是的唯一额外输入：**KASAN 配置下不跳过 `Spill` 家的变量槽**。
     /// 红区候选从 `var_map` 的 `__kasan_rz_*` 取（`special/sanitizer.rs`），跳过
     /// `alloc_one` 会让溢出变量失去栈红区；KASAN 是调试配置，帧不是瓶颈，不必为
     /// spill 槽另造红区机制。
@@ -1624,7 +1624,7 @@ impl Codegen {
             Some(crate::location::Location::Reg(r)) => {
                 r.bank == crate::location::RegBank::Gp && skip_homed_frame_slots()
             },
-            // W30：溢出槽与 Reg 家同级。`DCC_FRAME_SPILL_SKIP=0` 回到双份计费；
+            // 溢出槽与 Reg 家同级。`DCC_FRAME_SPILL_SKIP=0` 回到双份计费；
             // KASAN 下保留变量槽以维持红区覆盖。
             Some(crate::location::Location::Spill(_)) => !kasan && skip_spill_frame_slots(),
             _ => false,
@@ -1649,10 +1649,10 @@ impl Codegen {
         !matches!(ty, Type::Ptr(inner) if matches!(&inner.base, Type::Func(..)))
     }
 
-    /// 变量声明处的**家**写入的唯一入口（P12 Phase 4.1c）。
+    /// 变量声明处的**家**写入的唯一入口。
     ///
-    /// 为什么要有它：同一件事（「这个声明要住哪个寄存器」）之前在 `compile_func` 与
-    /// `gen_block_items` 各有一份拷贝（两处字面同形、改一处漏一处的形状）；而 §7.15/§7.19
+    /// 同一件事（「这个声明要住哪个寄存器」）之前在 `compile_func` 与
+    /// `gen_block_items` 各有一份拷贝（两处字面同形、改一处漏一处的形状）；而
     /// 反复实测到的结论是「消费者没读同一张表」就是静默错值的来源。家在这里只有一个
     /// 算式，插入后必然同步 `RegBank` 与钉住集合。
     ///
@@ -1733,7 +1733,7 @@ impl Codegen {
         if let Some(r) = loc.reg() {
             // 绑定即占用该寄存器：必须保存 + 不得再当临时值发出（见 `RegBank::claim`）
             self.reg_bank.claim(r.n);
-            // 住在 caller-saved 号里的**自动**家需要一个帧内保存槽（前置三）。
+            // 住在 caller-saved 号里的**自动**家需要一个帧内保存槽。
             if !explicit && crate::ssa::regalloc::is_auto_ext_reg(r.n) {
                 let slot_name = format!("<{}#save>", name);
                 let slot_off = self.register_var(&slot_name, &ty);
@@ -2031,7 +2031,7 @@ impl Codegen {
 
     /// `temp_slot` 槽带**真正可能用到**的最大下标（见 [`spill_slot_depth_expr`]）。
     ///
-    /// W29：从 `Option<u32>` 改成三态。`Some(0)` 过去同时表示「体里没有任何溅出站点」与
+    /// 从 `Option<u32>` 改成三态。`Some(0)` 过去同时表示「体里没有任何溅出站点」与
     /// 「唯一的站点在深度 0」，调用方只能按后者收 1 个槽 —— 零参零局部、没有 Binop 的
     /// 叶函数因此白付 8B（内核 16KB 栈上这类帧很多）。`NoSite` 与 `At(0)` 分开之后，
     /// 前者可以给 0 个槽。
@@ -2304,9 +2304,7 @@ impl Codegen {
         }
     }
 
-    // ========================================================================
     // sret / 物化槽字节水位静态扫描
-    // ------------------------------------------------------------------------
     // 与运行时分配器 alloc_sret_slot 完全同口径: 每个槽按 16 字节对齐,
     // 自 sret_region_base 向下累计; 槽在其所属的“语句/块 item”边界死亡。
     // 扫描返回整函数任意执行路径上的最大同时存活字节水位, 供帧规划把
@@ -2541,7 +2539,7 @@ impl Codegen {
                 // 都白记 16B —— 内核里 `likely()` / `preempt_count()` /
                 // `this_cpu_read()` 全是语句表达式，逐个累加（本扫描对子树求和），
                 // 一个普通函数就能记出 96B 的 `sret_need`（`lib/smp_processor_id.c`
-                // 的 `check_preemption_disabled` 实测 6 个 = 96B），在 16KB 内核栈上
+                // `check_preemption_disabled` 实测 6 个 = 96B），在 16KB 内核栈上
                 // 直接抵掉一层调用帧。内部块里的聚合仍由 `max_sret_bytes` 另算。
                 let own = if ty.size() > 0 && matches!(ty, Type::Struct(..) | Type::Union(..)) {
                     (ty.size() as i64 + 15) & !15
@@ -2672,7 +2670,7 @@ impl Codegen {
     /// `value_is_whole_copy` / `rvalue_is_buffer_addr`）。多算只花帧字节，少算是槽重叠。
     fn sret_bytes_inits(ty: &Type, inits: &[InitItem]) -> i64 {
         // 标量目标只有第一条初始化项会被求值（`gen_init_list` / `gen_expr_init_list`
-        // 的「首个元素就是要赋的值」），其余项没有发射站点。
+        // 「首个元素就是要赋的值」），其余项没有发射站点。
         let aggregate_list =
             matches!(ty, Type::Array(..) | Type::Vector(..) | Type::Struct(..) | Type::Union(..));
         let mut total = 0i64;
@@ -2740,7 +2738,7 @@ impl Codegen {
     /// `_Complex long double` 表达式在消费端物化一槽的字节数。
     ///
     /// 这是规划期与发射期 (`emit/expr/complex.rs::gen_complex_ld_materialize`
-    /// 的 `alloc_local(32)`) 之间的唯一口径: 宽度写在两边就是又一个 E1128 源。
+    /// `alloc_local(32)`) 之间的唯一口径: 宽度写在两边就是又一个 E1128 源。
     fn complex_ld_slot(ty: &Type) -> i64 {
         if matches!(ty, Type::Complex(q) if matches!(q.base, Type::LongDouble)) {
             32
@@ -2855,11 +2853,11 @@ impl Codegen {
     }
 
     fn late_need_block(items: &[BlockItem], need: &mut LateNeed) {
-        // W43：整树走查记账（`DCC_PASS_COUNT=1` 才累加；默认只多一次分支）。
+        // 整树走查记账（`DCC_PASS_COUNT=1` 才累加；默认只多一次分支）。
         crate::pass_metrics::items_visit(items.len());
         // 位域 RMW 链深度按**块**算一次，而不是逐表达式算：`bf_rmw_chain_depth` 自己会
         // 递归整棵子树，挂在 `late_need_expr` 上就变成对每个节点重扫一遍子树（O(n²)）。
-        // §5.13 量出来的结论止于此：-O2 的 27% 已经在分配器上，不该再送一层遍历。
+        // 量出来的结论止于此：-O2 的 27% 已经在分配器上，不该再送一层遍历。
         let d = Self::bf_rmw_depth_items(items);
         if d > need.bf_rmw_depth {
             need.bf_rmw_depth = d;
@@ -2872,7 +2870,7 @@ impl Codegen {
         }
     }
 
-    /// 穷举写：新增 `Decl` 变体会直接编不过，而不是静默少扫一棵子树（§11.23 当年
+    /// 穷举写：新增 `Decl` 变体会直接编不过，而不是静默少扫一棵子树（当年
     /// 就是被「静默少扫」坑的：扫描没数到的那一族到发射期就把预算吃穿了）。
     fn late_need_decl(d: &Decl, need: &mut LateNeed) {
         match d {
@@ -2886,7 +2884,7 @@ impl Codegen {
                     // 「局部聚合 = 调用返回聚合」这一形态在发射期走
                     // `materialize_value_slot`（≤16B 聚合 rvalue 落帧底物化带），而扫描侧
                     // 原先只有「调用被当作 Member/Index/Deref 的基址」才算带
-                    // （§8.6 第 3 条为了不再给 `irqentry_enter()` 的 8B 返回值白开 24B
+                    // （第 3 条为了不再给 `irqentry_enter()` 的 8B 返回值白开 24B
                     // 而收窄的）。声明初始化式恰好是收窄时漏掉的那一族：内核
                     // `struct range r = mhp_get_pluggable_range(...)`（mm/memory_hotplug.c）
                     // 实测直接触发 `cx_rvalue_off` 的 fail-closed 断言（dcc abort）。
@@ -2963,7 +2961,7 @@ impl Codegen {
                 }
             },
             Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
-                // insert-only（W41）：只判「这份字段表扫过没有」，不判环，不调 leave。
+                // insert-only：只判「这份字段表扫过没有」，不判环，不调 leave。
                 if !need.ty_seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                     return;
                 }
@@ -3232,7 +3230,7 @@ impl Codegen {
         //
         // 复合字面量也是站点：`aggregate.rs::gen_init_list_at` 对位域成员
         // 走 3 槽 RMW（地址/容器/新值），与 `Assign` 一样占一层带。漏了它
-        // `bf_rmw_reserve` 就是 0，而发射侧仍会要槽（§5.42 之后直接断言；
+        // `bf_rmw_reserve` 就是 0，而发射侧仍会要槽（之后直接断言；
         // 更早是写死 -24/-32/-40 落进变量区/保存区）。
         //
         // 裸 `InitList` 不在这里判：解析期它的 `ty` 只是占位 `Type::Int`
@@ -3393,8 +3391,8 @@ impl Codegen {
         use crate::ast::Expr as E;
         // 类型侧统一走一遍：结果类型自己就能携带 VLA 维度，逐变体重复一遍必漏。
         Self::late_need_type(&e.ty(), need);
-        // §5.12 帧经济：complex / 聚合 rvalue 物化带的尺寸由本扫决定，所以「有没有用到」
-        // 的判据必须与发射器同源，而发射器那一侧只读类型/左值形状，不依赖任何运行期
+        // 帧经济：complex / 聚合 rvalue 物化带的尺寸由本扫决定，所以「有没有用到」
+        // 判据必须与发射器同源，而发射器那一侧只读类型/左值形状，不依赖任何运行期
         // 信息：≤16B 的记录类型作为**非 lvalue 右值**出现时才会被存到帧底带上
         // （`lvalue.rs`/`mem/addr.rs` 的聚合 rvalue 暂存、`dispatch.rs` 聚合赋值的源、
         // `stmt.rs` 返回位的复合字面量）；complex/imaginary 在 `late_need_type` 里按类型
@@ -3626,7 +3624,7 @@ impl Codegen {
     }
 
     /// 诊断（`DCC_FRAME_DUMP=<函数名子串>`）：打印一帧的组成，用来回答「这个函数
-    /// 的帧到底被哪条带吃掉了」。内核侧 `perf_event_task_tick` 12KB 帧打穿 IRQ 栈
+    /// 帧到底被哪条带吃掉了」。内核侧 `perf_event_task_tick` 12KB 帧打穿 IRQ 栈
     /// 就是这么定位的。只写 stderr、不进产物；未设置环境变量时零副作用。
     pub fn frame_dump(&self, name: &str, plan: &crate::codegen::x86_64::abi::layout::FramePlan) {
         let Ok(pat) = std::env::var("DCC_FRAME_DUMP") else {
@@ -3670,7 +3668,7 @@ impl Codegen {
     /// 两个帧规划分支 (带参数的普通函数 / `main`) 共用本函数, 避免其中一处
     /// 漏扣后又是一次“变量区压进 sret 区”的定向失效。
     ///
-    /// 名不叫 `reserve_*`：这里**不预扣变量区水位**（§11.23 步 3 已把那两段删掉），
+    /// 名不叫 `reserve_*`：这里**不预扣变量区水位**（步 3 已把那两段删掉），
     /// 真正在做的只是「把晚分配带的槽数算出来，写进 `late_slot_budget`」这一件事，
     /// 再顺手把规划期看得见的自由 ident 登进变量区、把 `frame_planned` 置上作为发射期
     /// 晚分配的闸门。所有槽尺寸（`late_slots` / `spill_slots` / `temp_slots`）都在
@@ -3691,7 +3689,7 @@ impl Codegen {
         // 局部名集合同样逐函数复位：判「是不是局部」不能只看 `var_map`（见字段注释）。
         self.local_scope_names.clear();
         let Some(b) = body else { return };
-        // §11.23 步 2：预算 = 发射期那四族的静态需求。每一笔都能对应到一个具体站点，
+        // 步 2：预算 = 发射期那四族的静态需求。每一笔都能对应到一个具体站点，
         // 所以这里不是「宁可多给」而是「算准」（少算了 `E1133` 会响）。
         let mut need = Self::late_need(&b.items);
         let mut slots = need.compound_slots;
@@ -3732,11 +3730,11 @@ impl Codegen {
         self.needs_cx_band = need.needs_cx_band;
         self.max_cx_bytes = need.max_cx_bytes;
         self.bf_rmw_max_depth = need.bf_rmw_depth;
-        // §11.23 步 3：这份预算不再**预扣进变量区水位**，而是作为晚分配带的尺寸交给
+        // 步 3：这份预算不再**预扣进变量区水位**，而是作为晚分配带的尺寸交给
         // 布局解算（`FramePlan::late_slots`）。带里的对象不再挤在局部变量底下，于是
         // `register_var` 里那两段只在生成期推帧坐标的代码（`min_used` 夹逼 +
         // 「晚分配压低 `sret_region_base` 锚点」）一并删除。
-        // 延伸池家的保存槽（Phase 5.1 前置三）**也必须算进这份预算**：`insert_home` 会给每个
+        // 延伸池家的保存槽**也必须算进这份预算**：`insert_home` 会给每个
         // 住在 caller-saved 号里的自动绑定家申请一个 `<名#save>` 槽，预算要是不知道它，
         // 发射期第一次用到就撞 `E1133`（实测：`register_binding_width.c` 开池后报
         // “1 slots used, 0 reserved (last '<ci#save>')”，而 -O0 完全正常 —— 因为只有 -O2 才跑
@@ -3761,13 +3759,13 @@ impl Codegen {
                     slots += Self::var_alloc_slots(&v.ty);
                 }
             }
-            // §5.12：`ScopedVarAlloc` 已经不给「有寄存器家 / 溢出槽家」的名字留槽，但这个
+            // `ScopedVarAlloc` 已经不给「有寄存器家 / 溢出槽家」的名字留槽，但这个
             // 函数末尾还有一道 `collect_free_idents` → `register_var` 的补登记循环；它只看
             // `var_map` 里有没有，于是刚被跳过的那批名字会在这里被原样捡回来 ——
             // `DCC_FRAME_SKIP_HOMED` 因此过去完全无效（实测 `decay_load`：peak=1，
             // 帧里却仍是 8 槽）。这里把「可跳过」的名单传下去，补登记同样跳过它们。
             //
-            // W30：口径与 `alloc_one` / `decl_skips_frame_slot` 收到同一个判据
+            // 口径与 `alloc_one` / `decl_skips_frame_slot` 收到同一个判据
             // （`home_skips_frame_slot`）—— 收 `Reg | Spill`、同样排掉 VLA/宽对象/
             // 聚合/向量/复数/函数指针，并在 KASAN 下放过 Spill。三个开关的默认臂在这里
             // 与规划期天然一致，不再有「只认 Reg」的那一份独立名单。
@@ -3809,7 +3807,7 @@ impl Codegen {
                 continue;
             }
             // 已知全局不占帧内槽（带家的文件作用域 register 变量例外：它本来就要
-            // 一个帧内中转槽，见 §11.16）。
+            // 一个帧内中转槽，见）。
             if self.is_global_not_local(&name) && !self.global_needs_frame_slot(&name) {
                 continue;
             }
@@ -3840,7 +3838,7 @@ impl Codegen {
         self.frame_planned = true;
     }
 
-    /// 采集本函数的「局部 → 帧内位置」表，交给 DWARF（Phase 6.2）。
+    /// 采集本函数的「局部 → 帧内位置」表，交给 DWARF。
     ///
     /// 两个设计决定值得写明：
     ///   * **名字集合用规划期那一份遍历**（`collect_frame_var_decls`），不另起一次 AST
@@ -3850,7 +3848,7 @@ impl Codegen {
     ///     就多一份与产物无关的风险。
     ///
     /// 调用时机必须在函数体生成完之后、嵌套函数之前：那时 `homes` 与 `var_map` 才是本帧
-    /// 的最终值，而嵌套函数会 `compile_func` 递归把两者复位。
+    /// 最终值，而嵌套函数会 `compile_func` 递归把两者复位。
     ///
     /// `fn_base`/`fn_end` 是本函数在代码 buffer 里的区间。分段位置（loclist）必须发成
     /// **全覆盖**的区间列（`DW_AT_location` 一旦是 loclist，单表达式那个答案就不作数了），
@@ -3957,7 +3955,7 @@ impl Codegen {
     /// 一个名字在本帧里的位置：有家就是家，没家就是它的变量区栈槽。
     ///
     /// **不能走 `home_for`**：那条路径对没登记的名字会调 `var_offset` 的兜底，而兜底从
-    /// §11.23 步 1 起是 `E1134`（后端不变量破坏）。采集调试信息不得自己造出错误。
+    /// 步 1 起是 `E1134`（后端不变量破坏）。采集调试信息不得自己造出错误。
     /// 优先级与 `home_for` 一致（家 > 变量区），只是没命中时返回 `None` 而不是猜一个槽。
     ///
     /// `Spill` 家在这里就翻译回帧内偏移（走 `LayoutMap::spill_off` —— 全仓唯一那个翻译点），
@@ -4034,7 +4032,7 @@ impl Codegen {
     /// （字段表按记录共享 `Arc`，扫一遍的结果与路径无关）。`late_need_type` 早就有
     /// 同义的同 `ty_seen`，这条同级路径漏了。
     ///
-    /// W42：`VisitSet` 实例的作用域是**一个根**（一次 `collect_free_idents_type` 调用）。
+    /// `VisitSet` 实例的作用域是**一个根**（一次 `collect_free_idents_type` 调用）。
     /// 不得跨声明复用：变量槽按首次出现顺序分配，跨根去重会改变首次出现序，进而
     /// 改变 `var_bytes` 与整个帧 —— 那是行为变更，不是优化。
     fn collect_free_idents_type(ty: &Type, out: &mut Vec<(String, Type)>) {
@@ -4257,12 +4255,12 @@ impl Codegen {
         }
     }
 
-    /// 本函数需要多少个 spill 槽：从**已经交付到声明上的家**里数（P12 Phase 5.1.b）。
+    /// 本函数需要多少个 spill 槽：从**已经交付到声明上的家**里数。
     ///
     /// 为什么不在这里重新算一遍分配：分配器的决定已经写进 `VarDecl::home`，帧只需要回答
     /// 「这些家里出现过的最大槽号是多少」。拿 `max(槽号)+1` 当带尺寸，尺寸与坐标就天生
     /// 来自同一份事实；若另加一个 `FuncDecl::spill_slots` 字段由分配器写，就会出现
-    /// 「带尺寸与槽号不一致」这种只能靠自觉维护的双轨（§3 的 H4）。
+    /// 「带尺寸与槽号不一致」这种只能靠自觉维护的双轨。
     ///
     /// 只算**真正占帧内槽**的声明：extern 引用全局符号、已由分析 pass 预注册的 static local
     /// 不占帧内空间（`collect_frame_var_decls` 那两处 `continue` 早于本函数），所以它们
@@ -4642,7 +4640,7 @@ impl Codegen {
                 alloc.alloc_one(v);
             }
         }
-        // 作用域感知分配：块退出即回收水位（§5.12 / 报告 §5.26）。
+        // 作用域感知分配：块退出即回收水位。
         // 函数体顶层不回收 —— 形参接下来要落到峰值之下。
         alloc.block(items, false);
         if std::env::var_os("DCC_SLOT_HOME").is_some() {
@@ -4652,7 +4650,7 @@ impl Codegen {
         *spill_slots = alloc.spill;
     }
 
-    /// P13 阶段6：本函数里「帧槽读写不得被块内等价事实穿过」的局部变量名 → 槽数。
+    /// 本函数里「帧槽读写不得被块内等价事实穿过」的局部变量名 → 槽数。
     ///
     /// 判据与「能不能给它分寄存器家」共用同一条（`functions.rs` 的 `assign_auto_homes`）：
     /// `volatile` / 段限定 / `_Atomic` 的局部，其每一次读写都是可观察事件，既不能把读
@@ -4761,7 +4759,7 @@ impl Codegen {
         )); // push rdi
 
         // xor eax, eax (rax = 0)
-        // P11: 收敛到 AluRm{Xor, B32, rax, rax}.
+        // 收敛到 AluRm{Xor, B32, rax, rax}.
         {
             let insn = Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -4874,7 +4872,7 @@ impl Codegen {
 
     pub fn emit_xmm_r13_disp(&mut self, pfx: u8, op: u8, xmm: u8, off: i64) {
         let rex = 0x41 | if xmm >= 8 { 0x04 } else { 0 };
-        // P9 方案 C: 按 pfx/op 组合生成一条完整 gas 行. 调用方已把完整字节合成过,
+        // 按 pfx/op 组合生成一条完整 gas 行. 调用方已把完整字节合成过,
         // 我们这里把前缀+opcode 合并发射成单条 Insn, 便于渲染器直接输出 gas_text.
         use crate::codegen::x86_64::emit::gas::{mem_disp as gas_mem_disp, XMM as GAS_XMM};
         // op=0x11 = mov [r13+off], xmm ; op=0x10 = mov xmm, [r13+off]
@@ -4998,7 +4996,7 @@ impl Codegen {
     /// 存在理由：`end_cleanup_scope` 以前只在 `Stmt::Block` 的出口被调用，而
     /// `include/linux/cleanup.h` 的 `guard(raw_spinlock_irqsave)(&ioapic_lock);` 展开成
     /// 一个**函数体层**的带 `__cleanup__` 声明符 —— 那个作用域没有 `Stmt::Block` 出口，
-    /// 于是解锁从未被发射。实测（报告 §5.16）：PVH 启动走到 `Processor #0 (Bootup-CPU)`
+    /// 于是解锁从未被发射。实测：PVH 启动走到 `Processor #0 (Bootup-CPU)`
     /// 后静默卡死，`ioapic_lock` 的锁字读回 `0x101`（locked=1、pending=1），
     /// 调用栈是 `setup_arch → mpparse_parse_smp_config → smp_read_mpc → mp_register_ioapic
     /// → io_apic_get_redir_entries → _raw_spin_lock_irqsave → queued_spin_lock_slowpath`；
@@ -5076,7 +5074,7 @@ impl Codegen {
                                                                 // 在旧路上直接命中 E1136 而整 TU 失败。
             self.call_label_noreturn("__stack_chk_fail");
         }
-        // 恢复被调用者保存寄存器（报告 §5.42）：只发**计划里**的号，槽号按下发顺序
+        // 恢复被调用者保存寄存器：只发**计划里**的号，槽号按下发顺序
         // 紧凑编号（与序言同一套 cs_j），偏移 `-(16 + 8*j)`。旧口径无条件发 4 条
         // （32B 槽 + 8B 洞），未用的再由 `patch_callee_saves` 改成 nop —— 帧头却已经
         // 付了 4 个槽的钱。现在帧头尺寸就是计划位图的 popcount，这里必须逐号对齐。
@@ -5105,9 +5103,9 @@ impl Codegen {
             );
             cs_j += 1;
         }
-        // 跳表基址常驻 `%rbp` 时把号还给调用者（阶段 6 批 4）。位置必须在四条
+        // 跳表基址常驻 `%rbp` 时把号还给调用者。位置必须在四条
         // callee-saved 恢复之后、`mov %r13,%rsp` 之前：前者仍是本帧坐标寻址唯一还能用
-        // 的时刻，而多个 return 站点内联展开尾声时每一条都要带上这一步。
+        // 时刻，而多个 return 站点内联展开尾声时每一条都要带上这一步。
         if self.disptab_base_reg_sym.is_some() {
             self.emit_insn(
                 &Insn::mov_rm_mem(true, crate::codegen::shared::asm_operand::Width::B64, 5, 13, -8)
@@ -5180,7 +5178,7 @@ impl Codegen {
             // 旧式尾声的函数都在 ret 处报 `return with modified stack frame`，而
             // `--orc` 正好拿这份错状态生成 `.orc_unwind` ⇒ 栈回溯错。0x89 的
             // `mov reg,reg` 解码器有处理（dest=ModRM.r/m、src=ModRM.reg），check.c
-            // 的 `mov %reg, %rsp` 分支据此用序言 `mov %rsp,%r13` 记下的 vals[r13]
+            // `mov %reg, %rsp` 分支据此用序言 `mov %rsp,%r13` 记下的 vals[r13]
             // 复位 CFA/stack_size。实测：内核旗标产物三处替换后 objtool rc=0。
             self.emit_insn(&Insn::raw_with_gas(&[0x4c, 0x89, 0xec], "mov %r13, %rsp"));
         }
@@ -5341,7 +5339,7 @@ mod tests {
     const SRC: &str = "long f(long n){ long a = n; { long deep = n + 1; a += deep; } \
                         extern long g_env; long b = a + n; return b + g_env; }\n";
 
-    /// Phase 5.1.b 的三条：**最大槽号 + 1 就是带的尺寸**；嵌套块里的声明不会漏算；
+    /// 三条：**最大槽号 + 1 就是带的尺寸**；嵌套块里的声明不会漏算；
     /// 而 extern 声明不占帧内空间，就算带着 Spill 家也不得拉大带（拉大了是白吃帧，
     /// 算小了就是越界写）。最后一句钉「没有 Spill 家⇒带为 0」：那才是今天全语料的形状，
     /// 也是「本步产物逐字节不变」的根据。
@@ -5363,7 +5361,7 @@ mod tests {
         assert_eq!(none, 0, "没有任何 Spill 家时带必须是 0");
     }
 
-    /// W30 用例的夹具：跑一遍 `pre_register_vars`，把 `var_map` 也带回来。
+    /// 用例的夹具：跑一遍 `pre_register_vars`，把 `var_map` 也带回来。
     fn plan_var_map(
         items: &[BlockItem],
         fname: &str,
@@ -5389,9 +5387,9 @@ mod tests {
         (var_map, total, spill)
     }
 
-    /// W30-③：`Location::Spill` 家的声明**不再**同时占一个变量槽，spill band 仍按最大槽号给。
+    /// -③：`Location::Spill` 家的声明**不再**同时占一个变量槽，spill band 仍按最大槽号给。
     ///
-    /// 这正是 W30 修掉的重复计费：旧行为下 `a` 既在 spill band 里占一格（`count_spill_slot`），
+    /// 这正是 修掉的重复计费：旧行为下 `a` 既在 spill band 里占一格（`count_spill_slot`），
     /// 又在变量区占一格（`alloc_one`），一个对象付两份帧。红法：让 `home_skips_frame_slot`
     /// 不认 `Spill` ⇒ 第一条断言变红。
     #[test]
@@ -5410,7 +5408,7 @@ mod tests {
         assert!(total > 0, "变量区仍要为未溢出的局部留槽");
     }
 
-    /// W30-⑤：KASAN 下 Spill 变量仍占真实变量槽，红区候选因此仍在 `var_map` 里。
+    /// -⑤：KASAN 下 Spill 变量仍占真实变量槽，红区候选因此仍在 `var_map` 里。
     ///
     /// 红法：把 KASAN 例外去掉（`kasan` 不参与判据）⇒ `a` 与 `__kasan_rz_a_*` 全部消失，
     /// 溢出变量就没有栈红区覆盖了。
@@ -5442,7 +5440,7 @@ mod tests {
         }))
     }
 
-    /// W30-③（`-g` 那一臂）：`Spill` 声明在调试信息里给的是 `spill_off` 的栈地址。
+    /// -③（`-g` 那一臂）：`Spill` 声明在调试信息里给的是 `spill_off` 的栈地址。
     ///
     /// 翻译只发生一次（`LayoutMap::spill_off`）；`var_location` 只是把它换成
     /// `Stack(off)` 交给 DWARF，所以调试器看到的位置与读写臂是同一个坐标。
@@ -5498,7 +5496,7 @@ mod tests {
         assert_eq!(n.bf_rmw_depth, 0, "非位域成员自增不得计费");
     }
 
-    /// §11.23 步 2：晚分配预算的四族各自都能被静态数出来，而且与发射期实际发生的
+    /// 步 2：晚分配预算的四族各自都能被静态数出来，而且与发射期实际发生的
     /// `register_var` 同口径（同一份语料的名字级对账住在
     /// `.work_tmp/p12_base/late_family_census.sh`：那里逐笔验证「实际晚分配的名字集合」
     /// 就是本用例列的四族，没有第五族）。每一族都带一条反向对照：那个形状必须**不**计费，
@@ -5600,7 +5598,7 @@ mod tests {
     /// E1128 的那条账：**经运行时地址目标的聚合赋值要一个 sret 地址槽**，规划期必须
     /// 按分配器那把尺登记它。
     ///
-    /// 实测现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.21）：
+    /// 实测现场（`report/linux71-dcc-fulltree-build-2026-10-28.md`）：
     /// `block/blk-mq.o` 的 `blk_mq_extract_queue_requests` 里 `*queue_rqs = matched_rqs;` 让
     /// 发射侧调 `alloc_sret_slot(8)`（`dispatch.rs` 的 `AggDst::Indirect` 分支），而旧扫描的
     /// `Expr::Assign` 臂只算 `sret_bytes_expr(l) + sret_bytes_expr(r)` —— 两边都不是 Call ⇒

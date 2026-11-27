@@ -33,7 +33,7 @@ fn arch_x86_wrapper_preserves_supported_kernel_flags() {
     assert!(log.contains("-falign-loops=1"), "log: {log}");
 }
 
-/// M7 libdecnumber combined TU 编译回归: 需要宿主 GCC 源码树 (见
+/// libdecnumber combined TU 编译回归: 需要宿主 GCC 源码树 (见
 /// [`gcc_src_tree_or_skip`]). 组合 TU 把 decSingle/Double/Quad 三套
 /// 符号收敛到一个 .o, 避免 GCC configure 阶段 11 个 SKIP.
 #[test]
@@ -73,7 +73,7 @@ fn libdecnumber_combined_tu_compiles() {
     );
 }
 
-/// M26.6: cc1/cc1plus bootstrap 门禁契约验证.
+/// cc1/cc1plus bootstrap 门禁契约验证.
 /// 仅在 --features gcc_src + GCC_SRC 指向真实 GCC 源码树时执行;
 /// 本地/CI 无源码树直接 SKIP. 契约:
 ///   - 退出码 0 (SKIP 或 cc1/cc1plus 全量构建收敛) 或 2 (xfail) 都算通过
@@ -123,9 +123,9 @@ fn strict_full_build_exports_required_kernel_gates() {
     let text = fs::read_to_string(script).expect("read kernel_full_check.sh");
 
     assert!(text.contains("STRICT_FULL_BUILD"), "{text}");
-    // W08：全树验收改由 W01 配方 + W03/W04 门禁编排，旧的 BUILD_*/REQUIRE_* 直传
+    // 全树验收改由统一构建配方与帧/栈门禁编排，旧的 BUILD_*/REQUIRE_* 直传
     // 已被统一构建脚本取代；这里钉的是新契约。
-    assert!(text.contains("kernel_build_with_wrappers.sh"), "W08 必须走统一构建配方：{text}");
+    assert!(text.contains("kernel_build_with_wrappers.sh"), "必须走统一构建配方：{text}");
     assert!(text.contains("kernel_frame_baseline.sh"), "{text}");
     assert!(text.contains("kernel_stack_chain.sh"), "{text}");
     assert!(text.contains("STRICT=\"$STRICT_FULL_BUILD\""), "{text}");
@@ -353,7 +353,7 @@ int main(void) {
 /// 现场是 PVH 启动：`mm/mm_init.c` 的 `static DEFINE_SPINLOCK(early_pfn_lock)`
 /// 展开成 `static spinlock_t x = (spinlock_t) __SPIN_LOCK_INITIALIZER(x)`，
 /// 而 4 字节锁字里被写进了一个**栈地址** —— `queued_spin_lock_slowpath` 对
-/// 它做 `cmpxchg` 就是 `PANIC: early exception 0x0d`（报告 §5.14）。
+/// 它做 `cmpxchg` 就是 `PANIC: early exception 0x0d`。
 /// 两个缺陷同族，都在「花括号列表的书写形状」这一条轴上：
 ///  * 预注册期不认复合字面量 → 静默退化成零初始化（文件作用域版本实测
 ///    `struct s g = (struct s){ .a = 7 };` 得到 0 而不是 7）；
@@ -493,9 +493,7 @@ fn static_key_decl_compiles() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-// ============================================================
 // 缺失特性补全: 新增测试契约
-// ============================================================
 
 /// kernel object corpus: 固化真实 Linux arch/x86/kernel .o 样本.
 #[test]
@@ -515,7 +513,7 @@ fn kernel_object_corpus_lib() {
     assert_kernel_corpus_object("clz_ctz.o", "__clzdi2");
 }
 
-// ---------- ORC consumer objtool strict ----------
+// ORC consumer objtool strict
 
 /// ORC 现由 objtool 统一生成, dcc 不再输出 ORC 节区.
 /// 此测试验证: dcc 编译的 .o 文件不含 ORC 节区, 且 objtool 可正常处理.
@@ -602,7 +600,7 @@ fn orc_consumer_function_boundaries_objtool() {
     let _ = std::fs::remove_file(&obj_path);
 }
 
-// ---------- Sanitizer runtime negative tests ----------
+// Sanitizer runtime negative tests
 
 /// KASAN 越界: -fsanitize=address 时 heap 越界应触发 runtime 诊断.
 /// 链接后运行验证 libasan 报告真实的越界访问.
@@ -650,7 +648,7 @@ int main(void) { writer(&shared); return reader(&shared); }\n";
     let _ = fs::remove_file(&exe_path);
 }
 
-// ---------- KCOV/Fuzzer ----------
+// KCOV/Fuzzer
 
 /// KCOV/Fuzzer: trace_cmp* 插桩.
 /// -fsanitize-coverage=trace-cmp 应产生 compare 与 PC/guard coverage 调用.
@@ -848,7 +846,7 @@ int main(void) { int x = 7; return hot_path(&x) ? 0 : 1; }\n";
     );
 }
 
-/// P1.5: 完整内核 KASAN shadow 检查. -fsanitize=kernel-address 应内联
+/// 完整内核 KASAN shadow 检查. -fsanitize=kernel-address 应内联
 /// shadow 地址计算 (shadow = (addr >> 3) + 0xdffffc0000000000) 并在
 /// shadow 字节毒化时调用 __asan_report_loadN (size 感知), 而不是调用
 /// 用户态 __asan_loadN/__asan_storeN 运行时函数.
@@ -895,7 +893,7 @@ int f(int *p) { return *p; }
     );
 }
 
-/// P1.5: user-mode TSan 与 KASAN 可同时启用. 同一访存应同时发射
+/// user-mode TSan 与 KASAN 可同时启用. 同一访存应同时发射
 /// __tsan_readN 与 __asan_loadN.
 #[test]
 fn tsan_with_kasan_emits_both_checks() {
@@ -932,7 +930,7 @@ int f(int *p) { return *p; }
     );
 }
 
-/// P1.5: 自增/自减内存目标 (*p)++ / a[i]-- 是读-改-写, KASAN 下应
+/// 自增/自减内存目标 (*p)++ / a[i]-- 是读-改-写, KASAN 下应
 /// 同时发射 __asan_loadN 与 __asan_storeN.
 #[test]
 fn kasan_store_check_on_postinc_deref_emitted() {
@@ -1010,9 +1008,7 @@ void store_big(struct Big *p, struct Big v) { *p = v; }
     );
 }
 
-// ============================================================================
 // Kernel-style header preprocessing E2E (self-contained fixtures)
-// ============================================================================
 
 /// 内核风格头 compiler_types.h 预处理：验证嵌套 include 与 `__force` /
 /// `__maybe_unused` 宏展开。夹具现场生成，零第三方文件。
@@ -1189,7 +1185,7 @@ fn kernel_style_header_graph_dependency_closure() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// ====== kernel-sensitive opt regression: volatile/barrier/asm clobber ======
+// kernel-sensitive opt regression: volatile/barrier/asm clobber
 
 /// volatile: O2 不应消除 volatile 变量的写和读
 #[test]
@@ -1537,7 +1533,7 @@ int main(void)
 
 /// `asm goto` 形体的 `__always_inline` 必须被展开，展开后标签与 `%l[...]` 一起改名。
 ///
-/// 缺陷现场：`body_is_splicable` 把 `Stmt::AsmGoto` 与 computed goto 归为同一类「跟当前
+/// `body_is_splicable` 把 `Stmt::AsmGoto` 与 computed goto 归为同一类「跟当前
 /// 函数绑死」的形状一并拒绝搬移，于是内核
 /// `arch/x86/include/asm/jump_label.h` 的 `arch_static_branch`（体是「asm goto + 一个标签
 /// + 两个 return」）永远不内联。不内联时它的 `"i" (key)` 只能拿到寄存器，模板里的
@@ -1645,7 +1641,7 @@ void probe_cond(void)
 
 /// 函数被 `__section(".init.text")` 搬走后，函数体内 asm 的标号必须一起定节。
 ///
-/// 缺陷现场：`custom_func_ranges` 只搬代码与重定位，`pushsection_sym_loc` 只认
+/// `custom_func_ranges` 只搬代码与重定位，`pushsection_sym_loc` 只认
 /// 可执行 pushsection 区间。函数体内 `1:` 这类标号仍被发成 `.text + 原发射偏移`，
 /// 而 `.text` 原位只剩 0x90 填充 ⇒ `__jump_table` 的 `code` 字段指进 NOP 洞，
 /// 运行时 `insn_decode` 读到 length=1，`arch_jump_entry_size` 触发
@@ -1757,7 +1753,7 @@ long fake_key;
 
 /// `&数组[形参]` 里的形参是**下标**，不是「被取址的对象」，不得因此否决表达式内联。
 ///
-/// 缺陷现场：`kernel/sched/core.c` 在 `__perf_sw_enabled()` 上炸出
+/// `kernel/sched/core.c` 在 `__perf_sw_enabled()` 上炸出
 /// `E0311: ... operand 0 with immediate-only constraint "i" has no compile-time constant
 /// value (expression: __inl9098$_key, in function __perf_sw_enabled)`。
 /// `subst_params_mut` 的 `AddrOf` 把「正在 `&` 下面」一路带进 `Index` 的两个子表达式，
@@ -1846,7 +1842,7 @@ void caller(struct task_struct *task)
 
 /// `.field = "字符串"` 初始化 char 数组字段（指定初始化器）必须把 `init_idx` 前移。
 ///
-/// 缺陷现场：`fs/proc/kcore.c` 的
+/// `fs/proc/kcore.c` 的
 /// `struct elf_prpsinfo prpsinfo = { .pr_sname = 'R', .pr_fname = "vmlinux" };`
 /// 让 dcc 直接吃 4.5 GiB 被 OOM 杀掉（`rc=137`）。`gen_init_list_at` 的 struct 分支
 /// 里，`InitItem::Expr` 那条字符串 arm 有 `init_idx += 1`，而**指定初始化器**落到
@@ -3030,7 +3026,7 @@ fn const_return_static_stub_folds_and_kills_the_dead_loop() {
 /// `if (!IS_ENABLED(CONFIG_X)) return;` 守住的整段代码必须被删干净（夹具
 /// `is_enabled_early_return_tail.c`）。
 ///
-/// 缺陷现场：`arch/x86/mm/ioremap.c:130` 在 `CONFIG_EFI=n` 时是
+/// `arch/x86/mm/ioremap.c:130` 在 `CONFIG_EFI=n` 时是
 ///     if (!IS_ENABLED(CONFIG_EFI))
 ///             return;
 ///     if (efi_mem_type(addr) == EFI_RUNTIME_SERVICES_DATA || …)
@@ -3150,7 +3146,7 @@ fn const_return_stub_guards_only_kill_the_dead_references() {
 }
 
 /// 「常量存进局部 → 后面拿它当条件读」的**产物级双向判据**（夹具
-/// `const_store_forward_trap.c`，§3.51）。
+/// `const_store_forward_trap.c`）。
 ///
 /// 为什么需要这一条：内核先把常量存进局部、后面才读它当条件（`mm/shmem.c` 的
 /// `if (!IS_ENABLED(...)) orders = 0;` 后面接 `if (orders > 0) { … BUILD_BUG() … }`），
@@ -3218,7 +3214,7 @@ fn const_store_forward_kills_dead_decl_uses_only() {
 
 /// 值被丢弃的纯读不得留下任何引用 —— 内核 context-analysis 的 token 变量形状。
 ///
-/// 缺陷现场：`include/linux/compiler-context-analysis.h:242` 的 `token_context_lock()`
+/// `include/linux/compiler-context-analysis.h:242` 的 `token_context_lock()`
 /// 造出 `extern const struct __ctx_lock_RCU *RCU;`，注释明写「not backed by a real
 /// data structure (linker error if accidentally referenced)」—— 这类名字**天生没有
 /// 定义**。而 `rcupdate.h:456` 把 `lockdep_assert_in_rcu_read_lock()` 定义成
@@ -3288,7 +3284,7 @@ fn discarded_pure_read_leaves_no_reference_while_effectful_arms_do() {
 /// C11 6.5.3.2p3: `&*E` 与 `E` 等价（`*`/`&` 相消，不取对象）。内核
 /// `drivers/tty/sysrq.c` 的 `sysrq_key_table[]` 里，配置关闭的条目被定义成
 /// `(*(const struct sysrq_key_op *)((void *)0))`，数组元素于是写成 `&*NULL`。
-/// 缺陷现场：`const_eval` 的 `AddrOf` 臂只认 Ident/Index/Cast/Member/String，
+/// `const_eval` 的 `AddrOf` 臂只认 Ident/Index/Cast/Member/String，
 /// 这个形状落到 `NotConstant`，整张表被 E1006 拒掉（`drivers/tty/sysrq.o 错误 1`）。
 #[test]
 #[cfg(unix)]
@@ -3352,7 +3348,7 @@ int use(void) { return (int)(t[0].clen + t[1].clen + t[2].clen); }\n";
 }
 
 /// `.rodata` 内 compound literal 的字段引用外部符号：重定位必须走 `.rela.rodata`。
-/// 缺陷现场：`drivers/iommu/amd/iommu.c` 编到 rc=134（abort），
+/// `drivers/iommu/amd/iommu.c` 编到 rc=134（abort），
 /// `panicked at elf/resolve.rs: index out of bounds: the len is 7 but the index is
 /// 18446744073709551615` —— `usize::MAX` 是「槽在 .rodata 内」的哨兵，却被当成了
 /// `extra_sections` 的下标。
@@ -3390,7 +3386,7 @@ const struct outer o = { .in = &(struct inner){ .p = &real } };\n";
 }
 
 /// `&((T[]){…})[0].f1.f2`：取址目标不是复合字面量本体，而是数组成员的成员。
-/// 缺陷现场：`drivers/gpu/drm/i915/i915_pmu.c` 的 `I915_PMU_FORMAT_ATTR()`
+/// `drivers/gpu/drm/i915/i915_pmu.c` 的 `I915_PMU_FORMAT_ATTR()`
 /// 展开成 `&((struct i915_str_attribute[]){…})[0].attr.attr`；`eval_const_expr`
 /// 的 AddrOf 臂只认「& 直接套 CompoundLit」，这条链落到通用路径被写成 0
 /// ⇒ `i915_pmu_format_attrs[0]` 是 NULL（`readelf -sW` 有符号、`.rela.data` 无重定位），
@@ -4340,7 +4336,7 @@ fn named_struct_field_may_share_a_typedef_name() {
 }
 
 /// 短路运算符「**不被求值的那一侧**」与「常量跨过有 `goto` 指向的标号代回」的产物级
-/// 双向判据（夹具 `shortcircuit_guard_trap.c`，§5.0o）。
+/// 双向判据（夹具 `shortcircuit_guard_trap.c`）。
 ///
 /// 两条独立机制：
 ///   1) `static_key_enabled()` 那族 `if (!A && !B && !C) ____wrong_branch_error();`：
@@ -4395,7 +4391,7 @@ fn short_circuit_guards_only_kill_the_side_that_is_never_evaluated() {
 }
 
 /// 「条件位上的**语句表达式**（内联后的早退链）」的产物级双向判据
-/// （夹具 `inlined_se_tail_const_trap.c`，§5.0o）。
+/// （夹具 `inlined_se_tail_const_trap.c`）。
 ///
 /// `drivers/iommu/generic_pt/fmt/iommu_amdv1.o` 的
 /// `pts_feature(&pts, PT_FEAT_DMA_INCOHERENT) && !pt_test_sw_bit_acquire(&pts, …)`

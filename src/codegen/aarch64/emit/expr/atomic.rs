@@ -360,7 +360,7 @@ impl Aarch64Codegen {
                 self.mov_w0_imm(1);
                 true
             },
-            // ===== __sync_* legacy atomic operations =====
+            // __sync_* legacy atomic operations
             "__sync_fetch_and_add" => {
                 if args.len() < 2 {
                     return false;

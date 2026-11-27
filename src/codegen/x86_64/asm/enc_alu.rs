@@ -1,5 +1,5 @@
 //! asm/enc_alu.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -617,7 +617,7 @@ impl Codegen {
         // `0F C7 /1` 的 16 字节形式**必须带 REX.W**：不带 W 就是 cmpxchg8b
         // （只比较/交换 8 字节 EDX:EAX，高 8 字节不动）。旧实现 `rex(false, …)`
         // 发的是 `f0 40 0f c7 08`，SLUB 的 freelist+counters 双字更新实际只换了
-        // 低 64 位（§5.20）。GAS: `lock cmpxchg16b (%rax)` → `f0 48 0f c7 08`。
+        // 低 64 位。GAS: `lock cmpxchg16b (%rax)` → `f0 48 0f c7 08`。
         match op {
             AsmOperand::Mem {
                 disp,

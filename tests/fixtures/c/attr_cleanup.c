@@ -7,7 +7,7 @@
 // `__cleanup__` 声明符，解锁只可能发生在后两类退出点上。今天之前只有块出口被发射，
 // 于是 `io_apic_get_redir_entries` 里只有一条 `_raw_spin_lock_irqsave` 调用、没有任何
 // 解锁字节 —— PVH 启动走到 `Processor #0 (Bootup-CPU)` 后静默卡死在
-// `queued_spin_lock_slowpath`（报告 §5.16）。
+// `queued_spin_lock_slowpath`。
 //
 // 下面的期望值全部取自 gcc 在同批形状上的实测行为（-O0/-O2 一致）。
 

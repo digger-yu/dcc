@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# §2.1 分配器份额探针（`docs/dcc-kernel-build-verify-report.md` §8.23.4、方案 §9.1.1/§9.1.2）：
+# 分配器份额探针（`docs/dcc-kernel-build-verify-report.md`）：
 # 把同一份预处理的 TU 连编 R 次，用 `perf report -s comm,symbol` 的 self-time 归属，
 # 算 malloc 家族（malloc/free/cfree/realloc/calloc/unlink_chunk/memmove）与
 # clone+drop（clone/drop_in_place）各占 dcc self-time 的比例。
 #
-# 为什么必须按内核 TU 口径：torture60 语料上这两个份额只有 0.5–2.8%，而 §5.13 的
+# 为什么必须按内核 TU 口径：torture60 语料上这两个份额只有 0.5–2.8%，而
 # 27%/11% 基准与内核 TU 同量级；同一二进制换语料能差 20–50 倍，口径混了就判错。
 #
 # 用法：scripts/kpi_share_probe.sh <dcc 二进制> [--tu FILE.i] [--runs N] [--tag NAME] [--out DIR]

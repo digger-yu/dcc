@@ -1,8 +1,8 @@
 // src/cli.rs - 命令行参数解析
-// 第一性原理: CLI 只是"配置 + 文件列表"的扁平化,不做任何决策。
+// CLI 只是"配置 + 文件列表"的扁平化,不做任何决策。
 // 真正的决策 (启不启优化、目标平台) 在 driver 层。
 //
-// suckless 准则: 我们只支持最常用的 GCC 子集选项,够用即可。
+// 我们只支持最常用的 GCC 子集选项,够用即可。
 
 use crate::link::BuildIdStyle;
 use crate::sanitizer::SanitizerFlags;
@@ -157,7 +157,7 @@ pub struct Config {
     pub m32: bool,               // -m32: 32 位目标, 汇编输入传 --32 给 as；C 输入硬错 E0319
     /// `-m16`: 16 位实模式代码。汇编输入走 `as --32`（GAS 没有 `-m16`，16 位由源
     /// 文件里的 `.code16`/`.code16gcc` 承担）；C 输入由 `codegen::x86_16` 后端发射
-    /// i386 机器模型 + `.code16gcc` 指令流的 ELF32/EM_386 对象（W48 起）。
+    /// i386 机器模型 + `.code16gcc` 指令流的 ELF32/EM_386 对象（起）。
     pub m16: bool,
     /// `-mregparm=N`（0..=3）。`-m16` 默认 3；真实 ABI 的寄存器传递由 x86-16 后端
     /// 实现，这里只负责解析/存储（与 GCC 同口径，越界值报错）。
@@ -270,7 +270,7 @@ pub struct Config {
     pub stack_clash_protection: bool,
     /// 严格别名假设（默认 true，与 gcc 一致）。
     ///
-    /// 注意：**这个值当前没有消费者**。上一轮删掉了 P4/P13 别名分析（它们的
+    /// 注意：**这个值当前没有消费者**。早前删掉了别名分析（它们的
     /// 结果从入口到管线都被丢弃，对机器码零影响，见 docs/missing_features.md 的
     /// `-fstrict-aliasing` 行），而 dcc 的优化器至今**不做**类型标签假设（TBAA）—— 也就是说产物
     /// 永远按「保守 aliasing」那一侧行为。因此：
@@ -518,7 +518,7 @@ impl Arch {
         Arch::Arm,
     ];
 
-    /// 第一性原理：两类语义
+    /// 两类语义
     ///   * has_backend == true  : 该 arch 有完整 codegen 后端，emit() 会成功
     ///   * has_backend == false : 仅解析 triple (在 --target / 交叉编译场景
     ///     中合法),emit() 会 panic 报清楚
@@ -530,7 +530,7 @@ impl Arch {
             Arch::X86_64 => true,
             Arch::AArch64 | Arch::Arm => true,
             Arch::RiscV64 | Arch::Mips64 | Arch::Mips => true,
-            // RiscV32 backend is not yet implemented (Phase 7)
+            // RiscV32 backend is not yet implemented
             Arch::RiscV32 => false,
         }
     }
@@ -564,7 +564,7 @@ pub enum Abi {
 
 impl TargetTriple {
     pub fn host() -> Self {
-        // 第一性原理: 大多数情况下 host == target (本地编译)
+        // 大多数情况下 host == target (本地编译)
         // 跨编译由 --target=xxx-... 显式指定
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         return Self {
@@ -1035,9 +1035,9 @@ fn is_known_m_option(opt: &str) -> bool {
             //     `call/pause;lfence;lea;push;ret` 序列本端**未实现**；vDSO 是独立链接的
             //     共享对象，拿不到 `arch/x86/lib/retpoline.S` 里的外部蹦床，所以既不能按
             //     外联形发（会留未定义符号），也不能当已实现。这笔账记在
-            //     `docs/kernel_build_guide.md` §5.0m，vDSO 里若出现 C 层间接分支就是它未修的现场。
+            //     `docs/kernel_build_guide.md`，vDSO 里若出现 C 层间接分支就是它未修的现场。
             // 注意 `-mretpoline-external-thunk` **不在**这张表里了：它有真语义（见下面那条
-            // 解析臂），把它留在「无可观察语义」的名单里正是 §5.0m 记的那条错判。
+            // 解析臂），把它留在「无可观察语义」的名单里正是 记的那条错判。
             //   * `-mno-sse4a` —— 关掉一个 dcc 本来就不发的指令族（AMD SSE4a）。
             // 未知 `-m` 依旧报 `unknown -m option ignored`，这里只是把已经逐个判定过
             // 安全的那批固定下来，不再每坐 2858 个 TU 刷一遗（实测 localmodconfig 全树
@@ -1570,7 +1570,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut exclude_libs: Vec<String> = Vec::new();
     let mut build_id = BuildIdStyle::None;
     let mut no_undefined_version = false;
-    // 链接器扩展选项 (M12)
+    // 链接器扩展选项
     let mut link_opts_z: Vec<String> = Vec::new();
     let mut link_rpath: Vec<String> = Vec::new();
     let mut link_runpath: Vec<String> = Vec::new();
@@ -2209,7 +2209,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             // clang cc1 风格的 KASAN 参数（不带 `-f`/`-mllvm` 前缀）。
             //
             // `scripts/Makefile.kasan` 的 `cc-param` 在 `CONFIG_CC_IS_CLANG` 下递过来
-            // 的就是这一族裸旗标（`-asan-stack=0`、`-asan-globals=1`、
+            // 就是这一族裸旗标（`-asan-stack=0`、`-asan-globals=1`、
             // `-asan-instrumentation-with-call-threshold=10000` …）。dcc 预定义
             // `__clang__`，内核据此走 clang 分支，所以这一族**必然**出现；以前它们
             // 落到 `unknown flag` 硬错，任何一个开 KASAN 的 TU 都编不动。
@@ -2245,7 +2245,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-undef" => undef_builtins = true,
             // -Wignored-option: 控制未知 -f*/-m* 选项的警告
             "-Wno-ignored-option" => warn_ignored_option = false,
-            // ====== PGO / GCOV / AutoFDO / LBR / MemProf ======
+            // PGO / GCOV / AutoFDO / LBR / MemProf
             "-fprofile-generate" => {
                 profile.pgo_generate = Some(std::path::PathBuf::from("."));
                 if let Some(next) = args.get(i + 1) {
@@ -2343,7 +2343,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                     return Err(CliError::new("-frecord-profile: missing dir"));
                 }
             }
-            // ====== MemProf ======
+            // MemProf
             "-fmemory-profile" | "-fmemprof" => {
                 profile.memprof = true;
             }
@@ -2358,12 +2358,12 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                     return Err(CliError::new("-fmemory-profile-use: missing file"));
                 }
             }
-            // ====== PGO 集成 ======
+            // PGO 集成
             "-fprofile-pgo-inline" => profile.pgo_inline = true,
             "-fno-profile-pgo-inline" => profile.pgo_inline = false,
             "-fprofile-pgo-ipa-sra" => profile.pgo_ipa_sra = true,
             "-fno-profile-pgo-ipa-sra" => profile.pgo_ipa_sra = false,
-            // ====== Offloading ======
+            // Offloading
             "-fopenmp" => {
                 offload.openmp = true;
                 offload.enabled = true;
@@ -2453,7 +2453,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
                     return Err(CliError::new("-foffload-arch: missing arch"));
                 }
             }
-            // ====== 诊断格式 (-fdiagnostics-*) ======
+            // 诊断格式 (-fdiagnostics-*)
             // (具体解析见下方 `a if a.starts_with("-fdiagnostics-color=")` 块)
             a if a.starts_with("-fdiagnostics-color=") => {
                 let v = &a["-fdiagnostics-color=".len()..];
@@ -2797,7 +2797,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-shared" | "-pie" | "-no-pie" | "-pthread" => {}
             // `-save-temps[=obj|cwd]`：gcc 驱动的“保留中间文件”开关。dcc 的中间
             // 产物由驱动按需在临时目录生成, 不落构建目录, 没有对应语义; 但 gcc.dg
-            // 的 inline-mem-* 系列在 dg-options 里普遍携带它 (为配合 dg-final 的
+            // inline-mem-* 系列在 dg-options 里普遍携带它 (为配合 dg-final 的
             // scan-assembler 检查), 构建系统也常见。按“已知但无效果”接受, 不当作
             // 未知旗标报错——以前直接 unknown flag, inline-mem-cpy/cmp/cpy-cmp 三个
             // 用例在编译阶段就被拒, 根本没机会跑它们真正的运行期主体。
@@ -2811,7 +2811,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             //
             // gcc 语义：`-mfentry` 只在 `-pg` 同时给出时才插桩；单独 `-mfentry` 既不发
             // `call __fentry__`、也不影响模式。见上面 `ftrace_pg` / `ftrace_mfentry`
-            // 的注释（内核 `CFLAGS_REMOVE_<file>.o = -pg` 依赖这一条）。
+            // 注释（内核 `CFLAGS_REMOVE_<file>.o = -pg` 依赖这一条）。
             "-pg" => {
                 ftrace_pg = true;
                 ftrace_mode = if ftrace_mfentry {
@@ -2849,7 +2849,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             "-fno-strict-aliasing" => strict_aliasing = false,
             // `-fstrict-aliasing` 在 dcc 里是个**没有实现**的请求：优化器不做基于类型
             // 标签的别名假设（TBAA 消费者从未存在过，原先那份别名分析因结果被丢弃
-            // 而在 §7.37 删除）。静默接受就是「假装做了」；这里明确告知，开关仍然有效
+            // 而在 删除）。静默接受就是「假装做了」；这里明确告知，开关仍然有效
             // 接受（不改变行为、不报错）。
             "-fstrict-aliasing" => {
                 strict_aliasing = true;
@@ -3044,7 +3044,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             a if a.starts_with("-fpch-include-only=") => {
                 pch_opts.include_only = Some(a[19..].to_string());
             }
-            // M26.4: --emit-module-file=foo.bmf - 编译 export module 时输出模块接口
+            // --emit-module-file=foo.bmf - 编译 export module 时输出模块接口
             a if a.starts_with("--emit-module-file=") => {
                 emit_module_file =
                     Some(PathBuf::from(a["--emit-module-file=".len()..].to_string()));
@@ -4212,7 +4212,7 @@ mod tests {
         assert!(cfg.lto_enabled);
     }
 
-    // ----- Triple 解析覆盖测试 (mips / mips64 / arm 仅解析, 无 codegen 后端) -----
+    // Triple 解析覆盖测试 (mips / mips64 / arm 仅解析, 无 codegen 后端)
 
     use super::{Arch, TargetTriple};
 
@@ -4397,7 +4397,7 @@ mod tests {
         assert_eq!(cfg.sysroot.as_ref().unwrap().to_str().unwrap(), "/opt/musl-sysroot");
     }
 
-    // --- Response file (@file) tests ---
+    // Response file (@file) tests
 
     #[test]
     fn tokenize_response_content_basic() {
@@ -4525,7 +4525,7 @@ mod tests {
         let _ = std::fs::remove_file(&rsp);
     }
 
-    // --- Line continuation and escape sequence tests ---
+    // Line continuation and escape sequence tests
 
     #[test]
     fn tokenize_response_line_continuation_unix() {
@@ -4595,7 +4595,7 @@ BAR",
         assert_eq!(preprocess_line_continuations(input), input);
     }
 
-    // --- Pipe input/output (@file) tests ---
+    // Pipe input/output (@file) tests
 
     #[test]
     fn dash_input_is_accepted() {
@@ -4632,7 +4632,7 @@ BAR",
         assert!(cfg.output_explicit);
     }
 
-    // === ARM instruction mode tests ===
+    // ARM instruction mode tests
 
     #[test]
     fn mthumb_sets_thumb_mode() {
@@ -4659,7 +4659,7 @@ BAR",
         assert_eq!(cfg.arm_instruction_mode, super::ArmInstructionMode::Arm);
     }
 
-    // === Float ABI tests ===
+    // Float ABI tests
 
     #[test]
     fn mfloat_abi_soft() {
@@ -4701,7 +4701,7 @@ BAR",
         assert_eq!(cfg.float_abi, super::FloatAbi::Soft);
     }
 
-    // === Data sections and specs tests ===
+    // Data sections and specs tests
 
     #[test]
     fn fdata_sections_enables_data_sections() {
@@ -4745,7 +4745,7 @@ BAR",
         assert!(cfg.specs.is_none());
     }
 
-    // === Size optimization tests ===
+    // Size optimization tests
 
     #[test]
     fn os_enables_size_opt() {
@@ -4763,7 +4763,7 @@ BAR",
         assert_eq!(cfg.opt, 2);
     }
 
-    // === gc-sections tests ===
+    // gc-sections tests
 
     #[test]
     fn wl_gc_sections_enables_gc() {
@@ -4799,7 +4799,7 @@ BAR",
         assert!(!cfg.gc_sections); // not auto-enabled
     }
 
-    // === Output format tests ===
+    // Output format tests
 
     #[test]
     fn output_format_binary() {

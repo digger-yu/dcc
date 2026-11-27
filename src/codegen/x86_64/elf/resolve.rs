@@ -22,7 +22,7 @@ impl Codegen {
     ///
     /// 返回 `(symtab 索引, 需要并进 addend 的尾部位移)`；返回 `None` 时调用方必须
     /// **跳过这条重定位并让诊断说话** (诊断是 `Severity::Error`, 会在 `codegen::emit`
-    /// 的 fatal 检查处终止编译), 绝不拿 0 当兼底值继续往下发。
+    /// fatal 检查处终止编译), 绝不拿 0 当兼底值继续往下发。
     ///
     /// 位移剥解也放在这里 (`sym±N`, 见 [`split_sym_offset`])：内联 asm 的内存操作数与
     /// `.pushsection` 数据表达式都会把 `boot_cpu_data+114` 这种**整串**当成符号名交下来。
@@ -217,7 +217,7 @@ impl Codegen {
                     rodata_start + g.offset
                 };
                 // RIP 基准是指令尾：disp32 后面若还跟着立即数（`addl $imm, sym(%rip)`），
-                // 必须把尾字节数补上，否则有效地址整体多偏一个立即数长度（§5.28）。
+                // 必须把尾字节数补上，否则有效地址整体多偏一个立即数长度。
                 let tail = *self.pending_data_rel_tails.get(&disp32_pos).unwrap_or(&0) as u64;
                 let rip = self.entry + disp32_pos + 4 + tail;
                 let rel = (var_vaddr as i64) - (rip as i64);
@@ -366,7 +366,7 @@ impl Codegen {
         }
     }
 
-    /// ET_REL Phase 3 (自 monolith compile_rel 尾部恢复): 符号表定稿后
+    /// ET_REL 重定位构建: 符号表定稿后
     /// 把所有 pending_* 引用转换为最终 ElfRela 条目 + init/fini_array 节
     /// + 自定义节重定位搬迁。由 compile_rel 在 collect_exec_symbols 后调用。
     pub fn emit_rel_relocations(
@@ -443,7 +443,7 @@ impl Codegen {
             }
         }
 
-        // Phase 3: 构建重定位 (使用正确的符号索引)
+        // 构建重定位 (使用正确的符号索引)
         //
         // 节符号 (`.rodata` / `.data`) 由 rel_symbols 在对应节非空时才创建, 所以
         // 不在这里统一提前解析: 没有字符串/浮点引用时 `.rodata` 本就可以不存在,
@@ -571,7 +571,7 @@ impl Codegen {
             // PLT（由 ld 为 IFUNC 生成 PLT 条目 + 一条 `R_X86_64_IRELATIVE`）。
             // 实测 gcc 13.3 对 `static` + target_clones 也发 `R_X86_64_PLT32 fstatic - 4`
             // （符号表里 `fstatic` 是 IFUNC LOCAL），所以「LOCAL 就用 PC32」这条启发
-            // 式对 IFUNC 不成立。（取数过程见 docs/wp_ifunc_real_fix.md）
+            // 式对 IFUNC 不成立。
             let rel_type = if is_local && !is_ifunc {
                 R_X86_64_PC32
             } else {
@@ -725,7 +725,7 @@ impl Codegen {
             }
         }
 
-        // P1-6: 解析 data 节 64 位符号引用重定位
+        // 解析 data 节 64 位符号引用重定位
         for (data_off, var_name, custom_sec, rel_type, addend) in
             std::mem::take(&mut self.pending_data64_rels)
         {
@@ -749,7 +749,7 @@ impl Codegen {
                 self.data_relocations.push(relocation);
             }
         }
-        // P1-7: data 节里指向本 TU **文本标号**（static local 跳转表 `&&label`）的
+        // data 节里指向本 TU **文本标号**（static local 跳转表 `&&label`）的
         // 64 位槽。`.Ll_*` 按 GAS 约定不进 symtab（`referenced_reloc_symbols` 排除
         // `.L` 前缀），所以符号取 `.text` **节符号**（st_value=0），addend 填标号在
         // 代码段内的偏移 —— 与 `pending_data_rodata_rels` 对字符串字面量同一手法。
@@ -976,7 +976,7 @@ impl Codegen {
             }
         }
 
-        // 解析内部跳转 (本地标签) 已全部完成 (patch_local_jumps 在 Phase 2
+        // 解析内部跳转 (本地标签) 已全部完成 (patch_local_jumps 在建表
         // 前), 现在把最终机器码覆盖到自定义节副本并将 .text 原位置 NOP。
         // (自 monolith compile_rel 尾部恢复: 缺失时 .fixup 等可执行
         // pushsection 节只有对齐填充, 真实代码留在 .text。)

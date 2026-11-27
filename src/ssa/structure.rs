@@ -1,10 +1,10 @@
 // src/ssa/structure.rs - 进 SSA 之前的 AST 侧政策与降级
 //
 //   - 结构化控制流判据 is_structured*: 含 asm-goto/switch 的函数不进 SSA, 降级回 AST pass。
-//     goto/label/computed-goto **从 2026-10 第三轮起放行**：它们不再被拒，而是由
+//     goto/label/computed-goto 一律放行：它们不再被拒，而是由
 //     `has_unstructured_flow` 标记为「非结构化」，在 `opt::run_ssa_passes` 里走
 //     analysis-only 路径（借 SSA 算活性/家，函数体本身不重建）。
-//   - **两个问题两个主人（搞混就会错值，本轮评审又撞上一次）**：
+//   - **两个问题两个主人（搞混就会错值，评审时又撞上一次）**：
 //       * 「这个函数能不能**进** SSA」由 `src/opt.rs::func_has_unsafe_ssa_pattern` 决定
 //         （它看的是危险形态：位域 RMW、可写取址、vararg…；第二参数 `allow_static_locals`
 //         就是 analysis-only 通道对静态局部的豁免）；
@@ -99,7 +99,7 @@ fn item_has_unstructured_flow(item: &BlockItem) -> bool {
 ///
 /// 写成对 `Expr` 的**穷尽** `match`（无 `_` 臂）是故意的编译钉子：以后加变体不填
 /// 本函数就编不过，而不是静默少扫一类子树（`Stmt::Switch.prelude` 那一族漏扫就是同一
-/// 种错，已在方案 §4.5 记账）。
+/// 种错，已在记账）。
 fn expr_has_unstructured(e: &Expr) -> bool {
     use Expr as E;
     match e {
@@ -228,9 +228,7 @@ fn stmt_has_unstructured_flow(s: &Stmt) -> bool {
     }
 }
 
-// ============================================================
 // Switch -> If-chain 降级 pass
-// ============================================================
 
 /// 将函数体中的 switch 语句转换为 if-else 链.
 /// 密集 case 值的 switch 保留原样, 由 SSA Builder 生成 SwitchTable 终结符.
@@ -773,24 +771,22 @@ fn expr_ty(e: &Expr) -> Type {
     }
 }
 
-// ===========================================================================
-// 阶扵6 批1：稠密 switch → 跳表分派（只给「已经在 AST 通道上」的非结构化函数）
-// ===========================================================================
+// 稠密 switch → 跳表分派（只给「已经在 AST 通道上」的非结构化函数）
 //
 // 为什么不做到结构化函数上：结构化函数的 switch 会被上面的 `lower_switches_in_func`
 // 降级成 if 链交给 SSA 重建；这里若塞进 label / goto / 静态局部表，重建端要能忠实
-// 还原它们（那正是 §0 判死的那件事）。非结构化函数（`opt::run_ssa_passes` 里
+// 还原它们（那正是 判死的那件事）。非结构化函数（`opt::run_ssa_passes` 里
 // `unstructured == true`）不重建，AST 改写成什么样就发什么样 ⇒ `&&label` + 静态局部
 // 表 + `goto *` 就是 Lua 解释器每天在走的那一条通路，两个通道（ELF 与 .s 文本）与
 // 并行发射都不需要新增任何机制。反过来说，MIPS 那个 `lower_switch_with_jump_table`
 // 是 `_cases` 未用的 TODO 空壳（且 `shared/control_flow.rs` 全仓零个
 // `impl ControlFlowBackend`），不能「接回」。
 //
-// 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定（批0c/批1）：
-// 链/表两臂在同一轮内交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
+// 开关 `DCC_SWITCHTABLE`：**默认开**。这个默认值只由实测决定：
+// 链/表两臂交替跑 15 轮（`scripts/ab_pair.sh`，被测是 sqlite3.c 的 20 万行负载），
 // median(r) = 0.7245、95%CI = [0.713, 0.755]、15/15 轮同向，同二进制 dup 臂
-// 与表臂只差 0.3% ⇒ 这是 -27.5% 的真实收益，不是布局运气（同批实测：纯布局
-// 就能让 SQLite 动 10%，所以必须同轮配对）。要关掉只写 `DCC_SWITCHTABLE=0`：
+// 与表臂只差 0.3% ⇒ 这是 -27.5% 的真实收益，不是布局运气（实测：纯布局
+// 就能让 SQLite 动 10%，所以必须配对实测）。要关掉只写 `DCC_SWITCHTABLE=0`：
 // 链那一臂保留作为回退定位的把手，不是默认产物。
 
 fn jumptable_enabled() -> bool {
@@ -895,7 +891,7 @@ fn switch_jt_plan(expr: &Expr, cases: &[Case], prelude: &[BlockItem]) -> Option<
 /// 返回 `None` = 不上表，保持原来的 `Stmt::Switch`（发链）。
 /// `hoisted_table`：表声明递出去，由调用方拼到函数体顶层（原因见下面写入处的注释）。
 /// `seq`：本函数内的改写序号。**名字不能按源码位置取**：sqlite3.c 里 111 个不同
-/// 的 switch 共享同一个 `Span`（实测 `__swt_78929_3` 在 `sqlite3Select` 一个函数里
+/// switch 共享同一个 `Span`（实测 `__swt_78929_3` 在 `sqlite3Select` 一个函数里
 /// 就被 hoist 了 8 次），而标签名只到函数为止隔离（发射器加 `.Ll_<func>_`），
 /// 所以同函数内同名 ⇒ `self.labels` 后写覆盖前写 ⇒ 表项跳到错的臂体
 /// （实测链到 sqlite3 里一跑就是 SIGSEGV，倒在 `finalizeAggFunctions`）。序号由
@@ -1138,7 +1134,7 @@ pub fn lower_switches_to_jumptable_in_func(f: &mut FuncDecl) -> bool {
         }
     }
     // 表声明全部拼到函数体最前（静态局部在顶层才能拿到 `pre_register_static_locals`
-    // 的登记）。多个 switch 时各自一张表，位置相邻即可。
+    // 登记）。多个 switch 时各自一张表，位置相邻即可。
     if !hoisted.is_empty() {
         body.items.splice(0..0, hoisted);
     }

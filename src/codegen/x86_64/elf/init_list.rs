@@ -12,11 +12,11 @@ impl Codegen {
     ///
     /// 两个调用者必须走同一条路：普通元素项，和 GNU 范围设计符
     /// `[f ... l] = v` 展开出的每个 k。范围分支曾经自己内联了一份「只认标量」
-    /// 的编码，于是 `[0 ... 1023] = { .first = NULLS_MARKER(0) }`（内核
+    /// 编码，于是 `[0 ... 1023] = { .first = NULLS_MARKER(0) }`（内核
     /// `kernel/ucount.c` 的 `ucounts_hashtable`）被 `eval_const_expr` 当成
     /// 不支持的表达式写成了全 0：空链表的 NULLS 哨兵（`1`）退化成 NULL，
     /// `hlist_nulls_for_each_entry_rcu` 把 NULL 当节点，`iter->uid` 读 +0x18
-    /// 当场 #PF（报告 §5.37）。
+    /// 当场 #PF。
     fn encode_array_elem(
         &mut self,
         elem_ty: &Type,
@@ -27,7 +27,7 @@ impl Codegen {
     ) -> Option<Vec<u8>> {
         // 带花括号的聚合元素（`{ .first = 1 }` / `(T){…}`）必须递归生成；
         // 判据与数组分支顶部的 is_braced_init 同源，否则复合字面量元素会被
-        // 当成标量平铺（§5.34 的同一条口径）。
+        // 当成标量平铺（同一条口径）。
         //
         // 例外：**指针元素**收到聚合型字面量是 C11 6.3.2.1p3 的退化取地址
         // （`ptr_decay_literal`），必须落到 `eval_const_expr` 的物化+重定位路径；
@@ -111,7 +111,7 @@ impl Codegen {
                     // 把两个字符串挤进第 0 行, 再各按标量只写首字节 (得 "hw")。
                     // 同理 `(T){…}` 复合字面量也自带花括号 (判据单一真源 is_braced_init);
                     // 旧判据只认 `Expr::InitList`, 内核 `static_calls_table` 的
-                    // `(struct lsm_static_call){…}` 元素因此被平铺写坏 (§5.34)。
+                    // `(struct lsm_static_call){…}` 元素因此被平铺写坏 ()。
                     let needs_elision = inits.iter().any(|item| {
                         matches!(item, InitItem::Expr(e)
                             if !Self::is_braced_init(e)
@@ -132,7 +132,7 @@ impl Codegen {
                 // Range 早退分支处理；链式形式此前交给 resolve_designator，而
                 // Range 在那里固定返回 None ⇒ 整项被静默跳过，目标槽位停在 0。
                 // 展开成显式 Index 项后，它们走通用的指定符路径（含位域、链式
-                // 子成员、乱序回写），不再需要第二套编码（报告 §5.37）。
+                // 子成员、乱序回写），不再需要第二套编码。
                 let expanded;
                 let inits = if inits.iter().any(|it| {
                     matches!(
@@ -207,7 +207,7 @@ impl Codegen {
                             let elem_rel = rel.map(|(base, sec)| (base + data.len() as u64, sec));
                             // 元素值编码走与普通元素同一个入口：范围设计符只是
                             // 「同一个值写到多个下标」，不该有自己的一套编码
-                            // （§5.37：内联标量编码把聚合值写成全 0）。
+                            // （内联标量编码把聚合值写成全 0）。
                             let Some(elem_data) = self.encode_array_elem(
                                 &elem_ty.base,
                                 value,
@@ -331,7 +331,7 @@ impl Codegen {
                         },
                         InitItem::Designated { designator, value } => {
                             // C11 6.7.9p17: 设计符之后的**位置**初始化项从「刚描述的子对象
-                            // 的下一个」继续，而不是从结构体首字段重新开始。旧实现只更新了
+                            // 下一个」继续，而不是从结构体首字段重新开始。旧实现只更新了
                             // 目标偏移、没推进 field_idx，于是
                             //   `{ .a=1, .b=2, .c=3, .d=4, 5, 6, (unsigned long)&bd }`
                             // 后面的位置项全部写回 a/b/c（且按字段宽度截断：&bd 被当成
@@ -353,7 +353,7 @@ impl Codegen {
                                 Some((o, s, ft)) => {
                                     // 位域信息：链式设计符（`.bits.p = 1`）必须沿链
                                     // 下潜到最终字段，否则退化成普通标量写 —— 值落在
-                                    // 字段起始字节、丢掉单元内移位（报告 §5.25：内核
+                                    // 字段起始字节、丢掉单元内移位（内核
                                     // `def_idts[]` 的 IDT 门因此 p=0，首个 ud2 即 triple fault）。
                                     let bf_info = designator_bitfield(ty, designator);
                                     (o, s, value, Some(ft), bf_info)
@@ -690,7 +690,7 @@ impl Codegen {
     ///
     /// 内核全树都在用这条写法: `#define __SPIN_LOCK_UNLOCKED(x) (spinlock_t)
     /// __SPIN_LOCK_INITIALIZER(x)`, 而 `early_pfn_lock` 的 boot 缺陷正是它的
-    /// 函数局部 static 版本 (报告 §5.14)。
+    /// 函数局部 static 版本 ()。
     /// 标量目标的转换 (`(int){1}`) 语义上仍是标量, **不**算列表。
     pub fn static_brace_list(init: &Expr) -> Option<&[InitItem]> {
         match init {

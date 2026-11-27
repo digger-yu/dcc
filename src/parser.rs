@@ -1,6 +1,6 @@
 // src/parser.rs - 语法分析
-// 第一性原理: 解析器把 token 流构造成 AST。
-// suckless: 递归下降 + Pratt 表达式解析。
+// 解析器把 token 流构造成 AST。
+// 递归下降 + Pratt 表达式解析。
 
 use crate::ast::*;
 use crate::const_eval::{self, ConstEvalError};
@@ -389,7 +389,7 @@ pub struct Parser<'a> {
     /// （实测 `mm/compaction.c:643`：617 行块内的 `const unsigned int order` 遮蔽了
     /// 函数作用域的同名变量；gcc 正常编过）。查表只认「登记深度 ≤ 当前深度」的
     /// 最后一条 ⇒ 出块自动失效，不依赖 push/pop 记账（本解析器里 push 与 pop
-    /// 的次数并不配对：块入口 push 两处、出口 pop 四处）。
+    /// 次数并不配对：块入口 push 两处、出口 pop 四处）。
     var_quals: HashMap<String, Vec<(usize, QualifierFlags)>>,
     /// 文件作用域变量的限定符（名字 → 限定符），**永不清除**。
     ///
@@ -431,7 +431,7 @@ pub struct Parser<'a> {
     /// 语句表达式解析深度 (>0 时块内局部一律取唯一名)。
     /// 同一表达式里的几个 `({...})` 是**兄弟**作用域，不构成词法遮蔽，
     /// 但它们的值可能同时活着（`({..}) + ({..})`）；后端 var_map 按名唯一，
-    /// 同名局部因此共用一帧槽，后一个覆写前一个（§11.55）。
+    /// 同名局部因此共用一帧槽，后一个覆写前一个。
     force_unique_locals: u32,
     parse_depth: u32,            // 递归深度计数器 (防止栈溢出)
     paren_decl_ty: Option<Type>, // 括号化声明符的类型 (如 int *(p[25]))
@@ -448,12 +448,12 @@ pub struct Parser<'a> {
     // 仍打开的 Duff's device 内层块的遮蔽改名映射栈 (与 pending_close_brace
     // 对应的 scope 配对)。parse_block 因 case/default 提前终止时把本块的
     // shadow_map 移入此处, 使其对 parse_cases 随后收集的、词法上仍在同一块内
-    // 的 case 体及块内共享 label (如 next_tail) 继续生效, 直到匹配的 '}' 被消费。
+    // case 体及块内共享 label (如 next_tail) 继续生效, 直到匹配的 '}' 被消费。
     duff_shadow_stack: Vec<Vec<(String, String)>>,
     // 与 `pending_close_brace` 同步的收尾表 (内层块先入先出, '}' 也按此顺序被
     // parse_cases 消费)。表项非空表示该块是某个 `if` 的 then 块且因 case 标签
     // 提前终止: 记下那个 if 的 span (事后按 span 定位 AST 节点) 与要插在 '}' 处
-    // 的跳过标签名。`if (c) { fallthrough; case X: ... } else ...` 这种「case
+    // 跳过标签名。`if (c) { fallthrough; case X: ... } else ...` 这种「case
     // 标签落在 if 块里」的 GNU 形状靠它把被推迟的 else 接回去。
     duff_close_fixups: Vec<Option<(Span, String)>>,
     /// 体内 **块作用域 extern 声明**上提成文件作用域的那批声明（按名字去重）。
@@ -800,7 +800,7 @@ impl<'a> Parser<'a> {
             {
                 // 允许的重定义必须覆盖旧类型: typedef 有块作用域, 不同
                 // 函数的同名 typedef (如 20040423-1 的匿名 VM struct) 各自
-                // 的使用点应解析到最近一次定义, 否则后面的函数会误用
+                // 使用点应解析到最近一次定义, 否则后面的函数会误用
                 // 前一个函数的 VLA 结构类型
                 self.typedefs.insert(name.name.clone(), ty);
                 return true;
@@ -819,7 +819,7 @@ impl<'a> Parser<'a> {
         true
     }
     /// 变量/参数重声明类型冲突报 E0007
-    /// M7 修复：locals 是扁平 HashMap，无法区分同函数内嵌套块的
+    /// locals 是扁平 HashMap，无法区分同函数内嵌套块的
     /// 重声明（合法 C 语义：内层遮蔽外层）。原实现在嵌套块内
     /// 重声明同名变量会误报 E0007。libdecnumber 的 decBasic.c
     /// 在外层 `uInt div[]` 之内的内层块又声明 `uint64_t div=...`
@@ -1185,7 +1185,7 @@ impl<'a> Parser<'a> {
                     _ => l >> r,
                 }),
                 // 任一侧求不出常量 ⇒ 整个表达式无法求值。旧写法把
-                // `1 << <unknown>` 折成 1（见 §5.23 的 `1 << PWQ_SHIFT`），
+                // `1 << <unknown>` 折成 1（见 `1 << PWQ_SHIFT`），
                 // 对齐被静默降级成自然对齐，比「放弃提升对齐」更危险。
                 // 注意仍要把剩下的 `+ -` 链吃完：后面的 `? :` 还在等我们，
                 // 直接 return 会把 token 流交给调用方而错位。
@@ -1346,7 +1346,7 @@ impl<'a> Parser<'a> {
         // 再被 `(Some(l), None) => l` 折成 `1`，于是
         // `struct pool_workqueue { … } __aligned(1 << WORK_STRUCT_PWQ_SHIFT)`
         // 只剩自然对齐 4 ⇒ KMEM_CACHE 传 `.align = 8` ⇒ `init_pwq`
-        // 的 BUG_ON 触发（报告 §5.23）。
+        // BUG_ON 触发。
         if self.cur.kind == TokKind::Ident {
             if let Some((v, _)) = self.enum_consts.get(&self.cur.text) {
                 let v = *v;
@@ -1675,7 +1675,7 @@ impl<'a> Parser<'a> {
                             // `} __aligned(PAGE_SIZE);` 被算成 384 字节而不是 4096，
                             // 于是 `BUILD_BUG_ON(sizeof(struct debug_store) % PAGE_SIZE)`
                             // 被折成「断言失败」，整块留下对 `__compiletime_assert_*`
-                            // 的调用 ⇒ 链接期 undefined reference。
+                            // 调用 ⇒ 链接期 undefined reference。
                             if let Some(v) = self.parse_aligned_value() {
                                 attrs.alignment = Some(v);
                             }
@@ -2843,7 +2843,7 @@ impl<'a> Parser<'a> {
     /// 扩展浮点 (_FloatN/_FloatNx) 内建的 fN/fNx 宽度后缀 → (stem, 降级基础浮点类型).
     /// 仅识别宽度后缀 (f16/f32/f32x/f64/f64x/f128/f128x), 不含传统 f/l 后缀
     /// (后者已由 `call_result_type` 的显式分支覆盖). 用于程序化解析 `__builtin_*`
-    /// 的返回类型与 libm 转发名, 避免为每个 fN 变体逐一枚举.
+    /// 返回类型与 libm 转发名, 避免为每个 fN 变体逐一枚举.
     fn float_builtin_suffix(name: &str) -> Option<(String, Type)> {
         let n = name.strip_prefix("__builtin_")?;
         // 'q' 后缀 = binary128（GCC 的 __builtin_nanq / __builtin_nansq /
@@ -4906,7 +4906,7 @@ impl<'a> Parser<'a> {
         // 累积的属性不得传染给下一个。
         self.declarator_attrs = ParsedAttrs::default();
         // 函数指针声明/定义: type (*name)(params)
-        // 第一性原理: (* 表示这不是普通变量名, 而是函数指针声明
+        // (* 表示这不是普通变量名, 而是函数指针声明
         if self.cur.kind == TokKind::LParen && self.peek.kind == TokKind::Star {
             self.advance(); // (
             self.advance(); // *
@@ -7098,7 +7098,7 @@ impl<'a> Parser<'a> {
             // 不是「4 个 int* 的数组」（32 字节）。旧代码在这里只包一层 `Ptr` 就返回，
             // 剩下的 `[4]` 由调用方的 `parse_array_suffix` 套在指针上，实测
             // `sizeof((int(*)[4])0)` 返 32 而 gcc 返 8。在这里消掉后缀之后，调用方
-            // 的 `parse_array_suffix` 就看不到 `[` 了，不会重复包裹。
+            // `parse_array_suffix` 就看不到 `[` 了，不会重复包裹。
             if self.cur.kind == TokKind::LBracket {
                 let arr_ty = self.parse_array_suffix(ty);
                 return Type::Ptr(Box::new(arr_ty.into()));
@@ -7748,7 +7748,7 @@ impl<'a> Parser<'a> {
         // `torture/bitint-96.c`：形参 `signed _BitInt(1) b[21]` 的元素类型变成
         // 4 字节 int（步长 4、`movsxd` 4 字节装载），而 `_BitInt(1)` / `const
         // _BitInt(1)` 是 1 字节 `Char`，同一个数组的三种拼写走出两种布局，bar()
-        // 的结果全错。C23 里 `signed _BitInt(N)` 与 `_BitInt(N)` 是同一个类型。
+        // 结果全错。C23 里 `signed _BitInt(N)` 与 `_BitInt(N)` 是同一个类型。
         if pre_signed && base.is_none() && !self.is_peek_type_start_after_unsigned() {
             base = Some(Type::Int); // signed alone = signed int
         }
@@ -8301,7 +8301,7 @@ impl<'a> Parser<'a> {
                 // 退化映射与第一个 loop 逐字一致 (x86-64: f16/f32→float,
                 // f32x/f64→double, f64x→long double, f128/f128x→binary128)。
                 // 旧写法把 f128/f128x 也归到 long double, 于是 `_Complex _Float128`
-                // 的 inner 变成 x87 80-bit: 全局初始化写出 80-bit 位型、分量读写
+                // inner 变成 x87 80-bit: 全局初始化写出 80-bit 位型、分量读写
                 // 走 fld/fstp —— float128-complex.c 静默错值 (re=3 真值被读成 -5e-308)。
                 // 不 break: 之后可能还有 `_Complex`/指针/declarator。
                 TokKind::Ident
@@ -8874,7 +8874,7 @@ impl<'a> Parser<'a> {
             };
             ty = Type::Ptr(Box::new(inner));
             // 本条 * 之后的限定符：先清空，skip_ptr_qualifiers 才只装本条
-            // 的量（它是累加语义）。
+            // 量（它是累加语义）。
             self.decl_quals = QualifierFlags::NONE;
             self.skip_ptr_qualifiers();
             trailing_quals = self.decl_quals;
@@ -8965,7 +8965,7 @@ impl<'a> Parser<'a> {
         //   void ((*build_x_init)(struct a *, struct b *));
         // 内核现场: mlx5 dr_ste.h:112 的 DR_STE_CTX_BUILDER 宏展开成
         // `void ((*build_<field>_init)(...));` 作为 struct mlx5dr_ste_ctx
-        // 的成员。此前这里只认 `( *`（peek 为 `*`）, 遇到 `( (` 两个分支都不
+        // 成员。此前这里只认 `( *`（peek 为 `*`）, 遇到 `( (` 两个分支都不
         // 命中, 名字为空、外层括号留给下一个成员, 于是 parse_fields 在 `(`
         // 处再次进入 parse_decl_specifiers 报 E0003。
         // 递归进内层后 `(*name)(params)` 由下面的函数指针分支正确处理
@@ -10512,7 +10512,7 @@ impl<'a> Parser<'a> {
             // C11 6.2.1p7：声明符的名字在它自己的初始化式里**已经可见**。外层没有同名
             // 绑定时，初始化式里对原名的裸引用指的就是本变量自己 —— 内核 paravirt 的
             // `PVOP_CALL_ARGS`（`unsigned long __edi = __edi, __esi = __esi, …`）是最常见
-            // 的一处。不跟着改名，这些引用会以「自由标识符」身份活到帧规划，被
+            // 一处。不跟着改名，这些引用会以「自由标识符」身份活到帧规划，被
             // `collect_free_idents` 当成没声明的对象收进变量区：实测 `irqentry_exit`
             // 与 `__schedule` 各多出 `__edi/__esi/__edx/__ecx/__eax` 五格（40B），且
             // 这五格与真正的影子槽（`__edi__dcc_shadow_*`）重复计费。
@@ -12044,7 +12044,7 @@ impl<'a> Parser<'a> {
         cases
     }
 
-    // ===== Pratt 表达式 =====
+    // Pratt 表达式
     fn parse_expr(&mut self) -> Option<Expr> {
         self.parse_expr_bp(0)
     }
@@ -12234,7 +12234,7 @@ impl<'a> Parser<'a> {
                 // 指针的类型。这一步必须做：内核的 `__is_constexpr(x)` 就是
                 //     sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
                 // （`include/linux/compiler.h:322`）—— `x` 是常量时 `(long)(x)*0l` 是值为 0
-                // 的整型常量表达式，`(void *)` 它就成了空指针常量，类型应取 `(int *)`，
+                // 整型常量表达式，`(void *)` 它就成了空指针常量，类型应取 `(int *)`，
                 // `sizeof(*(…))` 才等于 `sizeof(int)`。不实现这一条时类型落在 `void *`，
                 // `sizeof(void)` 按 GNU 规则是 1 ⇒ `__is_constexpr` **永远为 0**：
                 // 连带后果是内核那一族 `__builtin_choose_expr(__is_constexpr(…))` 全部选
@@ -12908,7 +12908,7 @@ impl<'a> Parser<'a> {
                         // `static const struct packed_field_u8 f[]` 配
                         // `const struct packed_field_u8 *` 会报
                         // no matching generic selection
-                        //（drivers/net/ethernet/intel/*/ice_common.c 的
+                        // （drivers/net/ethernet/intel/*/ice_common.c 的
                         // pack_fields；gcc 选 const 分支）。
                         let mut elem = elem.clone();
                         if let Expr::Ident { name, .. } = &controlling {
@@ -13820,7 +13820,7 @@ impl<'a> Parser<'a> {
                             if let TokKind::Number = self.cur.kind {
                                 // 先折再吃 token：折不动时必须把 Number 原样留在流里交给
                                 // 普通调用路径。旧写法先 `advance()` + `expect(')')` 再折，
-                                // 折空时 `;` 就成了表达式开头（E0006，§5.58 附带修复）。
+                                // 折空时 `;` 就成了表达式开头（E0006，附带修复）。
                                 if let Some(v) = crate::const_eval::eval_int_lit(&self.cur.text) {
                                     self.advance();
                                     if self.expect(TokKind::RParen, "')'") {
@@ -14021,7 +14021,7 @@ impl<'a> Parser<'a> {
                     // 只能先回 int。int 让赋值/初始化按 4 字节标量搬运，向量其余
                     // 字节保留栈上残值（torture/builtin-shufflevector-pr123156.c 的
                     // 256 字节结果实测读出 0x7bf90be08ab0 而非 0x200）。按 clang/GCC
-                    // 的判据补回真实向量类型：
+                    // 判据补回真实向量类型：
                     //   shufflevector: 元素型 = a 的元素型，元素数 = 下标实参个数
                     //   shuffle:       元素型 = a 的元素型，元素数 = mask 的元素数
                     if let Expr::Ident { name, .. } = &callee_expr {
@@ -14311,7 +14311,7 @@ impl<'a> Parser<'a> {
                                     // `__builtin_bcopy`/`__builtin_bzero` 返回 void，真实现在
                                     // `codegen::x86_64::special::builtins`（分别转发 memmove /
                                     // memset），用例里只作语句使用 —— 与上面三件同理，这里列
-                                    // 的只是诊断口径，不改变 call_ty。
+                                    // 只是诊断口径，不改变 call_ty。
                                     | "__builtin_bcopy"
                                     | "__builtin_bzero"
                                     | "__builtin_isdigit"
@@ -14456,7 +14456,7 @@ impl<'a> Parser<'a> {
                 });
                 let has_unsigned = suffix.chars().any(|c| c == 'u' || c == 'U');
                 let long_count = suffix.chars().filter(|c| *c == 'l' || *c == 'L').count();
-                // C 标准 §6.4.4.1: 无后缀整数常量的类型:
+                // C 标准 6.4.4.1: 无后缀整数常量的类型:
                 //   十进制: int → long → long long (仅 signed)
                 //   十六进制/八进制: int → unsigned int → long → unsigned long
                 //                                  → long long → unsigned long long
@@ -14990,7 +14990,7 @@ impl<'a> Parser<'a> {
     ///
     /// 为什么这是独立的通路而不是「函数体遍历」的一个分支：类型树与表达式树是
     /// 两棵结构，`int a[n]` 的 `n` 挂在 `v.ty` 上，只走 `v.init` 与语句永远看不到它
-    /// （§11.13 的 N5：看不到 ⇒ 不进 upvars ⇒ 没有静态链槽 ⇒ 序言按 0 分配 VLA 帧）。
+    /// （看不到 ⇒ 不进 upvars ⇒ 没有静态链槽 ⇒ 序言按 0 分配 VLA 帧）。
     fn collect_upvars_type(
         ty: &Type,
         local_vars: &HashMap<String, Type>,
@@ -15089,7 +15089,7 @@ impl<'a> Parser<'a> {
                         Self::collect_upvars_expr(init, local_vars, parent_locals, out);
                     }
                     // 声明类型里的 VLA 维度（`long a[n];`）也是一次引用：它不在
-                    // init 也不在任何语句里（N5）
+                    // init 也不在任何语句里
                     Self::collect_upvars_type(&v.ty, local_vars, parent_locals, out);
                     // 新声明的局部变量加入 local_vars (不修改原始 map, 只在递归时传递)
                 },
@@ -15099,7 +15099,7 @@ impl<'a> Parser<'a> {
                         Self::collect_upvars(&body.items, local_vars, parent_locals, out);
                     }
                     // 嵌套函数的形参类型同样可以带 VLA 维度（兄弟函数的参数引用
-                    // 的是外层函数的局部，与顶层那份 params 循环同一条通路）
+                    // 是外层函数的局部，与顶层那份 params 循环同一条通路）
                     for p in &f.params {
                         Self::collect_upvars_param(p, local_vars, parent_locals, out);
                     }
@@ -15189,7 +15189,7 @@ impl<'a> Parser<'a> {
             },
             // C++ 零成本 EH：受保护调用本身是一整条语句（里面就是那次可能招
             // 异常的实际 call），落地垫的两个接收者也是表达式——两者今天都不进
-            // 这条遍历（N5），而嵌套函数体里完全可以有它们。
+            // 这条遍历，而嵌套函数体里完全可以有它们。
             Stmt::Invoke { call, .. } => {
                 Self::collect_upvars_stmt(call, local_vars, parent_locals, out);
             },

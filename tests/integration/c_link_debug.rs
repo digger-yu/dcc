@@ -563,7 +563,7 @@ int main(void) {
     }
 }
 
-/// M1.4: ELF object file format — verify dcc -c produces a valid
+/// ELF object file format — verify dcc -c produces a valid
 /// ELF64 relocatable object that readelf can parse, with correct
 /// sections (.text, .rodata, .data, .bss, .symtab, .strtab),
 /// symbol visibility (GLOBAL vs LOCAL), and relocation entries.
@@ -645,7 +645,7 @@ fn tls_model_codegen() {
     let _ = fs::remove_file(&exe);
 }
 
-/// M3.7: weak symbols - weak definition, weak variable.
+/// weak symbols - weak definition, weak variable.
 #[test]
 #[cfg(unix)]
 fn m3_7_weak_symbols() {
@@ -715,7 +715,7 @@ fn symbol_resolve_nm_verification() {
     let _ = fs::remove_file(&exe);
 }
 
-/// M3.8: visibility control - hidden/default/protected.
+/// visibility control - hidden/default/protected.
 #[test]
 #[cfg(unix)]
 fn m3_8_visibility() {
@@ -729,7 +729,7 @@ fn m3_8_visibility() {
     assert_eq!(code, 0, "visibility checks failed (exit={code})");
 }
 
-/// M3.9: Thread Local Storage (__thread, _Thread_local).
+/// Thread Local Storage (__thread, _Thread_local).
 /// Uses dcc's own linker (ET_EXEC) since dcc TLS codegen
 /// emits R_X86_64_PC32 instead of R_X86_64_TPOFF32.
 #[test]
@@ -747,7 +747,7 @@ fn m3_9_tls() {
     assert_eq!(code, 0, "TLS checks failed (exit={code})");
 }
 
-/// M3.11: GOT addressing for undefined (external) functions.
+/// GOT addressing for undefined (external) functions.
 /// External function addresses use MOV + GOTPCREL (actual function address),
 /// internal function addresses use LEA + PC32/PLT32 (direct address).
 #[test]
@@ -833,7 +833,7 @@ int use(void) { return w_pre_type() + w_after_type() + *w_after_star() + w_decl_
     }
 }
 
-// =================== CET/IBT 安全 PLT ===================
+// CET/IBT 安全 PLT
 
 /// 函数类型的无初值声明符列表（`typedef int ft(int); ft f1, f2;`）不得占用存储。
 ///
@@ -1148,7 +1148,7 @@ fn cet_no_ibt_plt_sec_empty() {
     }
 }
 
-// =================== BIND_NOW .plt.got ===================
+// BIND_NOW .plt.got
 
 /// BIND_NOW: -z now 编译 PIE 应生成 .plt.got 节 (GOT-resolved PLT)
 #[test]
@@ -1175,7 +1175,7 @@ fn bind_now_plt_got_section() {
     assert!(sections.contains(".plt.got"), "expected .plt.got section in ELF: {sections}");
 }
 
-// =================== __declspec(dllimport/dllexport) ===================
+// __declspec(dllimport/dllexport)
 
 /// __declspec(dllimport) / __declspec(dllexport) 应被接受
 #[test]
@@ -1408,7 +1408,7 @@ fn elf64_symtab_matches_gabi_layout() {
             // `helper` 必须真的在产物里留一份 LOCAL FUNC —— 这是本条要压的布局事实，
             // 所以显式 `noinline`：gcc -O2 对「只被一个调用点、成本 4 的静态小函数」
             // 一律内联掉、连符号都不留（实测 `gcc -O2`：产物只剩 `caller`），dcc 从本轮
-            // 起与它同口径（§3.46 的嵌套位置内联），不加属性的话这项断言会变成"测空气"。
+            // 起与它同口径（嵌套位置内联），不加属性的话这项断言会变成"测空气"。
             "int callee(int);\nstatic __attribute__((noinline)) int helper(int y) { return y * 3; }\n\
              static int gsrv;\nint caller(int x) { return helper(x) + callee(x) + gsrv; }\n",
             &["helper", "caller"][..],
@@ -1554,12 +1554,10 @@ fn elf64_symtab_matches_gabi_layout() {
     );
 }
 
-// ============================================================================
 // PCH negative tests (hash mismatch, version incompatibility, corrupted PCH,
 // write failure snapshot)
-// ============================================================================
 
-// ====== GNU hash / EH frame hdr deep content validation ======
+// GNU hash / EH frame hdr deep content validation
 
 /// GNU hash: PIE 可执行文件中动态符号表 (.dynsym) 和动态字符串表 (.dynstr)
 /// 应存在且内容可解析。校验 .dynsym 中至少有 main 符号，.dynstr 中包含
@@ -1649,7 +1647,7 @@ fn eh_frame_hdr_content_has_fde() {
     }
 }
 
-// ====== IFUNC / symver / RELRO / build-id tests ======
+// IFUNC / symver / RELRO / build-id tests
 
 /// IFUNC resolver runtime: dcc 出的 `.o` 必须能被**宿主 gcc/ld 原生**链接并运行，
 /// 动态链接器真调用 resolver、选中的是真实现。
@@ -1687,7 +1685,7 @@ fn ifunc_resolver_runtime() {
         .output()
         .expect("host gcc link");
     let _ = fs::remove_file(&obj);
-    // 不再「链不上就 skip」：宿主 ld 原生处理带真 resolver 的 IFUNC `.o` 就是本工作包
+    // 不再「链不上就 skip」：宿主 ld 原生处理带真 resolver 的 IFUNC `.o` 就是本次修复
     // 的交付物，链不上即缺陷回来了。
     assert!(
         link.status.success(),
@@ -1988,7 +1986,7 @@ fn dwarf_debug_str_contains_function_names() {
     );
 }
 
-// ====== compressed debug sections: zlib/zstd CLI acceptance ======
+// compressed debug sections: zlib/zstd CLI acceptance
 
 /// compressed debug: -Wa,--compress-debug-sections=zlib 应被 CLI 接受
 #[test]
@@ -3306,7 +3304,7 @@ fn btf_qualifier_records_and_strtab_track_qualified_declarations() {
         String::from_utf8_lossy(&c_out.stderr)
     );
 
-    // ---- 头部自洽性 + 记录流扫描 ----
+    // 头部自洽性 + 记录流扫描
     let scan = |path: &std::path::Path| -> (usize, usize, usize, Vec<String>) {
         let data = fs::read(path).expect("read object");
         let btf = elf64_section_data(&data, ".BTF").expect(".BTF 应存在于 -g 产物");
@@ -3641,7 +3639,7 @@ fn tls_model_attr_fixture_lays_out_tbss_and_emits_tlsdesc_on_a64() {
     // + SHF_TLS」，而那条契约在真链接里是致命的：ld 的孤儿处理会把一个 ALLOC 的 TLS 节排到
     // LOAD 段末尾，直接报
     // `ld: .tmp_vmlinux1: section '.tdata' can't be allocated in segment 1 LOAD: .data … .modinfo
-    //  .tdata .tbss`（实测 `report/linux71-dcc-fulltree-build-2026-10-28.md` §3.20，它是未定义
+    // tdata .tbss`（实测，它是未定义
     // 引用清完后仍然挡在最终链接前的独立一道）。GAS 在这种情况下根本不建该节；dcc 的 ET_REL
     // 节号是固定表（自定义节从 7 起，不能靠「少发一条表项」对齐），所以保留表项、去掉标志。
     if tdata_size == 0 {
@@ -3759,22 +3757,19 @@ fn wcs_libc_call_passes_through() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 工作包 IFUNC（本轮：真修）：「IFUNC 使链接静默从动态降级为静态」已闭合。
+// IFUNC：「IFUNC 使链接静默从动态降级为静态」已闭合。
 //
-// 旧背景（docs §7.38 桶 CF-IFUNC-DYNLINK、docs/wp_ifunc.md）与旧形状：
+// 旧背景与旧形状：
 //   * target_clones 的 .o 把 compute/multiply 发成 STT_GNU_IFUNC(type=10)，st_value
 //     直接指向实现体（= compute.sse4.2 = compute.default），**没有 resolver 体**；
 //   * driver 见 IFUNC 即改道内置链接器；纯 clones → 静态 ET_EXEC（无 dynamic 段），
 //     clones+libc(printf) → E0302 链失败。
-// 上一轮只钉「不能静默」（改道原因 + 后果必须说出来）；本轮把 resolver 搬回 codegen
+// 原先只钉「不能静默」（改道原因 + 后果必须说出来）；resolver 搬回 codegen
 // （`src/codegen/x86_64/ifunc.rs`）后：改道分支已删，宿主 cc/ld 原生处理该 `.o` 并产
 // **动态**可执行文件。下面两条因此从「断静态/断失败」翻成「断动态/断链得上」，同时
 // 保留底线：仍走内置链接器（用户显式 `-fbuiltin-linker`）的路径必须继续自报链接方式。
-// 实测证据（含逐字 `file`/`readelf` 读数）见 docs/wp_ifunc_real_fix.md。
 // 共用的编链助手 `dcc_link_capture_flags` 与取数助手 `elf64_all_rela` /
 // `assert_dynamically_linked` 住在 `tests/common/harness.rs`。
-// ---------------------------------------------------------------------------
 
 /// 契约 1 翻版：两条链路的**链接方式**都必须真实且自报。
 ///
@@ -3792,7 +3787,7 @@ fn target_clones_link_mode_is_announced_on_both_paths() {
                 int compute(int x){ return x*2+1; }\n\
                 int main(void){ return compute(10) == 21 ? 0 : 1; }\n";
 
-    // ---- 1) 默认路径：动态，且不谎报改道 ----
+    // 1) 默认路径：动态，且不谎报改道
     let (ok, stderr, exe) = harness::dcc_link_capture_flags(src, "only", &["-O0"]);
     assert!(ok, "纯 target_clones 必须能链上；stderr:\n{stderr}");
     harness::assert_dynamically_linked(&exe, "默认路径（含 IFUNC）", &stderr);
@@ -3823,7 +3818,7 @@ fn target_clones_link_mode_is_announced_on_both_paths() {
     let run_stderr = String::from_utf8_lossy(&run_stderr).to_string();
     assert_eq!(rc, 0, "动态产物里 compute(10) 必须返回 21；stderr:\n{run_stderr}");
 
-    // ---- 2) 显式 `-fbuiltin-linker`：仍静态，但仍必须自报 ----
+    // 2) 显式 `-fbuiltin-linker`：仍静态，但仍必须自报
     let (ok, stderr, exe) =
         harness::dcc_link_capture_flags(src, "builtin", &["-O0", "-fbuiltin-linker"]);
     assert!(ok, "纯 target_clones 应能用内置链接器链上；stderr:\n{stderr}");
@@ -3865,7 +3860,7 @@ fn target_clones_link_mode_is_announced_on_both_paths() {
 /// 产物必须动态、运行必须输出 21。
 ///
 /// 底线仍钉住：用户**显式** `-fbuiltin-linker` 时依旧链不上 libc 入口（内置链接器的
-/// libc 能力是独立缺陷，不属本工作包），但失败必须被归因到「这是内置链接器的静态
+/// libc 能力是独立缺陷，不属本模块），但失败必须被归因到「这是内置链接器的静态
 /// ET_EXEC、没有动态加载器」并告知去掉该选项可得动态产物，不得让用户面对一堆孤立
 /// E0302；也不得再把失败归因到已不存在的「IFUNC 改道」。
 #[test]
@@ -3876,7 +3871,7 @@ fn target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed() {
                 int compute(int x){ return x*2+1; }\n\
                 int main(void){ printf(\"%d\\n\", compute(10)); return 0; }\n";
 
-    // ---- 1) 已修：默认路径链得上 + 动态 + 输出对 ----
+    // 1) 已修：默认路径链得上 + 动态 + 输出对
     let (ok, stderr, exe) = harness::dcc_link_capture_flags(src, "libc", &["-O0"]);
     assert!(
         ok,
@@ -3893,7 +3888,7 @@ fn target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed() {
         "compute(10) 必须经动态链接器跑 resolver 后返回 21"
     );
 
-    // ---- 2) 底线：显式走内置链接器时，失败仍必须被归因、不得静默 ----
+    // 2) 底线：显式走内置链接器时，失败仍必须被归因、不得静默
     let (ok, stderr, exe) =
         harness::dcc_link_capture_flags(src, "libc-builtin", &["-O0", "-fbuiltin-linker"]);
     let _ = std::fs::remove_file(&exe);
@@ -3921,8 +3916,7 @@ fn target_clones_libc_links_via_host_cc_and_builtin_failure_is_attributed() {
 
 /// 未定义（UND）符号的类型必须是 `STT_NOTYPE` —— 与 GAS 完全一致。
 ///
-/// 这条判据来自内核全量构建的链接期实测（`report/linux71-dcc-fulltree-build-2026-10-28.md`
-/// §3.10）：`arch/x86/lib/retpoline.S` 用 `SYM_CODE_START*` 把 `retbleed_return_thunk` 定义成
+/// 这条判据来自内核全量构建的链接期实测：`arch/x86/lib/retpoline.S` 用 `SYM_CODE_START*` 把 `retbleed_return_thunk` 定义成
 /// NOTYPE，而那个地址**不是指令边界**（该文件自己的注释就写了
 /// `retbleed_return_thunk + 1 isn't an instruction boundary`）。引用侧一旦发成 `STT_FUNC`，
 /// `ld -r` 合并时会把 FUNC 带到那条定义上；objtool 的 `create_prefix_symbol()` 开头是

@@ -1,4 +1,4 @@
-// src/codegen/x86_16/inventory.rs —— W52（D6）boot 汇编清单。
+// src/codegen/x86_16/inventory.rs —— boot 汇编清单。
 //
 // 口径：`arch/x86/boot` 下所有会被 `-m16` 触及的汇编入口，来源分两类。
 //
@@ -7,8 +7,8 @@
 //    预处理，再把结果交给 host `as --32`（GAS 没有 `-m16`，16 位宽度来自源文件
 //    里的 `.code16/.code16gcc`，`-m16` 只负责让输出是 ELF32）。这条路径不经过
 //    本后端的内联汇编编码器，因此不存在"静默透传 dcc 编不出的助记符"问题。
-//    W53 实测：4/4 的 alloc 节字节与 `gcc -m16 -c` 完全相同。
-//    `arch/x86/boot/compressed/*.S` 属于 W54 的 `-m$(BITS)`（本机 `-m64`），
+//    实测：4/4 的 alloc 节字节与 `gcc -m16 -c` 完全相同。
+//    `arch/x86/boot/compressed/*.S` 属于 `-m$(BITS)`（本机 `-m64`），
 //    不在 `-m16` 清单内。
 //
 // 2. C / 头文件里的内联 asm（下表）：清单由 `gcc -m16 -E` 预处理 boot 的 20 个
@@ -58,9 +58,7 @@ pub const BOOT_ASM_FILES: &[Entry] = &[
     Entry {
         template: "arch/x86/boot/bioscall.S",
         origin: "arch/x86/boot/Makefile:23 setup-y",
-        encoding: Encoding::Delegated(
-            "dcc driver -> as --32；W53 实测 alloc 节字节与 gcc -m16 -c 相同",
-        ),
+        encoding: Encoding::Delegated("dcc driver -> as --32；alloc 节字节与 gcc -m16 -c 相同"),
         test: "boot_s_files_delegate_to_host_assembler",
     },
     Entry {
@@ -78,23 +76,21 @@ pub const BOOT_ASM_FILES: &[Entry] = &[
     Entry {
         template: "arch/x86/boot/pmjump.S",
         origin: "arch/x86/boot/Makefile:25 setup-y",
-        encoding: Encoding::Delegated(
-            "dcc driver -> as --32；W53 实测 alloc 节字节与 gcc -m16 -c 相同",
-        ),
+        encoding: Encoding::Delegated("dcc driver -> as --32；alloc 节字节与 gcc -m16 -c 相同"),
         test: "boot_s_files_delegate_to_host_assembler",
     },
 ];
 
 /// boot 的 C/头文件内联 asm 清单（按预处理后实际出现的模板整理）。
 pub const BOOT_INLINE_ASM: &[Entry] = &[
-    // ---- 空模板（absolute_pointer） ----
+    // 空模板（absolute_pointer）
     Entry {
         template: "\"\"（absolute_pointer 的空模板）",
         origin: "asm/asm.h: absolute_pointer",
         encoding: Encoding::Operand("空模板：只搬输入/输出，不发指令"),
         test: "empty_asm_template_compiles",
     },
-    // ---- CPU / 标志 ----
+    // CPU / 标志
     Entry {
         template: "pause",
         origin: "arch/x86/boot/boot.h:37 cpu_relax",
@@ -143,7 +139,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Bytes(&[0xfa]),
         test: "boot_asm_cli_golden",
     },
-    // ---- x87 ----
+    // x87
     Entry {
         template: "fninit ; fnstsw %0 ; fnstcw %1",
         origin: "arch/x86/boot/cpuflags.c:25",
@@ -162,7 +158,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Operand("67 D9 /7（m16）"),
         test: "system_insns_golden",
     },
-    // ---- 段寄存器 ----
+    // 段寄存器
     Entry {
         template: "movw %%ds,%0",
         origin: "arch/x86/boot/boot.h:50 ds()",
@@ -193,7 +189,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Bytes(&[0x8c, 0xe8]),
         test: "boot_asm_seg_register_moves_golden",
     },
-    // ---- %fs / %gs 覆盖的内存访问 ----
+    // %fs / %gs 覆盖的内存访问
     Entry {
         template: "movb %%fs:%1,%0",
         origin: "arch/x86/boot/boot.h:82 rdfs8",
@@ -266,7 +262,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Operand("65 67 66 89 /r"),
         test: "boot_asm_fs_gs_byte_moves_use_segment_prefix",
     },
-    // ---- 重复字符串 ----
+    // 重复字符串
     Entry {
         template: "repe cmpsb",
         origin: "arch/x86/boot/string.c:35 memcmp",
@@ -309,7 +305,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Bytes(&[0xab]),
         test: "boot_asm_video_es_fill_sequence_golden",
     },
-    // ---- 位操作 ----
+    // 位操作
     Entry {
         template: "btl %2,%1",
         origin: "arch/x86/boot/bitops.h:30",
@@ -322,7 +318,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Operand("67 66 0F AB /r（内存基址，可变位号）"),
         test: "boot_asm_bitops_golden",
     },
-    // ---- 端口 I/O ----
+    // 端口 I/O
     Entry {
         template: "outb/outw/outl %.., %..",
         origin: "asm/shared/io.h:10 BUILDIO",
@@ -335,7 +331,7 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Operand("E4/E5 + 66 E5（imm8 端口）；EC/ED + 66 ED（DX）"),
         test: "boot_asm_port_io_golden",
     },
-    // ---- 描述符表 / far call ----
+    // 描述符表 / far call
     Entry {
         template: "lgdtl %0",
         origin: "arch/x86/boot/pm.c:88",
@@ -354,28 +350,28 @@ pub const BOOT_INLINE_ASM: &[Entry] = &[
         encoding: Encoding::Bytes(&[0x67, 0xff, 0x1b]),
         test: "descriptor_and_far_call_golden",
     },
-    // ---- 除法 ----
+    // 除法
     Entry {
         template: "divl %2",
         origin: "arch/x86/boot/string.c:207",
         encoding: Encoding::Operand("67 66 F7 /6（mem）或 66 F7 /6（reg）"),
         test: "boot_asm_divl_golden",
     },
-    // ---- video.c 的 ES 填充序列 ----
+    // video.c 的 ES 填充序列
     Entry {
         template: "pushw %es ; movw %2,%es ; shrw %cx ; jnc 1f ; stosw ; 1: rep stosl ; popw %es",
         origin: "arch/x86/boot/video.c:290",
         encoding: Encoding::Bytes(VIDEO_ES_FILL),
         test: "boot_asm_video_es_fill_sequence_golden",
     },
-    // ---- 数字局部标签 ----
+    // 数字局部标签
     Entry {
         template: "jnc 1f / 1:",
         origin: "arch/x86/boot/video.c:293",
         encoding: Encoding::Bytes(&[0x73, 0x01]),
         test: "boot_asm_video_es_fill_sequence_golden",
     },
-    // ---- 明确降级：可达但 16 位 boot 未实例化 ----
+    // 明确降级：可达但 16 位 boot 未实例化
     Entry {
         template: "leaq %c1(%%rip), %0",
         origin: "asm/asm.h:121 rip_rel_ptr",

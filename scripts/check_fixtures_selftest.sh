@@ -1,21 +1,19 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_fixtures_selftest.sh — 反向自测（元门禁：门禁本身有门禁）
 #
-# 权威规格: tests/README.md §7（元门禁）与 §1.1（Tier 0）；被检对象的规则见 tests/fixtures/README.md
+# 权威规格: tests/README.md （元门禁）与 （Tier 0）；被检对象的规则见 tests/fixtures/README.md
 # 目的: 用 5 类人为注入，逐条证明 scripts/check_fixtures.sh 的 5 条规则
 #       **真的会红**（逐个 exit 1 且首个命中标签正确），而不是像旧脚本那样
 #       一个文件都没扫仍打印 "✅ 所有 fixture 检查通过"。
 #
 # 依赖: 仅 bash + coreutils(grep/sed/awk/find/sort/comm/cut/tr) + git
 # 注入载体（落点文件尚不存在时不得静默跳过 —— 跳过 = 不算 PASS）:
-#   1) tests/integration/c_lang.rs 存在 → 按 §8.3 原样在它身上注入（先备份，逐例还原）
+#   1) tests/integration/c_lang.rs 存在 → 按 原样在它身上注入（先备份，逐例还原）
 #   2) 否则 → 自建 tests/integration/zz_gate_carrier.rs（同在该目录 glob 的扫描面内，
 #      非 cargo target、不被任何 include! 引用，cleanup 阶段删除）
 #
 # 退出码: 0 = 5/5 PASS 且无 zz 残留; 1 = 任一用例未红/标签不符/残留未清
 # 用法:   bash scripts/check_fixtures_selftest.sh
-# ===========================================================================
 set -o pipefail
 export LC_ALL=C
 
@@ -36,7 +34,7 @@ bash -n "$GATE" 2>/dev/null || fail_fatal "$GATE 语法检查未通过"
 
 WORK="$(mktemp -d)" || fail_fatal "mktemp 失败"
 
-# --- 注入点（全部带 zz/m99 标记，便于残留审计）-----------------------------
+# 注入点（全部带 zz/m99 标记，便于残留审计）
 CARRIER=""                    # 运行期决定
 CARRIER_CREATED=0             # 1 = 本脚本自建，须在 cleanup 删除
 DIR_CREATED=0                 # 1 = tests/integration 由本脚本 mkdir，cleanup 时 rmdir
@@ -47,7 +45,7 @@ FX_C="tests/fixtures/c"
 INJ_UNREF="$FX_C/zz_unreferenced.c"
 INJ_NAME="$FX_C/m99_new_thing.c"
 INJ_DIR="$FX_C/zz_bad_dir.cpp"
-INJ_ARCHIVE_REF='../fixtures/_archive/dev/builtins.c'   # §8.3 表第 3 行指定的归档件
+INJ_ARCHIVE_REF='../fixtures/_archive/dev/builtins.c'   # 表第 3 行指定的归档件
 
 cleanup() {
     rm -f "$INJ_UNREF" "$INJ_NAME" "$INJ_DIR" 2>/dev/null
@@ -68,12 +66,12 @@ trap 'echo "interrupted" >&2; cleanup; exit 130' INT TERM
 
 run_gate() { bash "$GATE" >"$WORK/out" 2>&1; echo "$?" >"$WORK/rc"; }
 
-# --- 基线：注入前的门禁输出（用于证明注入项确实「新增」了违规）--------------
+# 基线：注入前的门禁输出（用于证明注入项确实「新增」了违规）
 run_gate
 BASE_RC="$(cat "$WORK/rc")"
 BASE_OUT="$WORK/base.out"
 cp "$WORK/out" "$BASE_OUT"
-echo "=== check_fixtures 反向自测（§8.3）==="
+echo "=== check_fixtures 反向自测 ==="
 echo "baseline: exit=$BASE_RC, $(grep -cE '^(MISSING|UNREFERENCED|FORBIDDEN-ARCHIVE-REF|FORBIDDEN-NAME|DIR-MISMATCH):' "$BASE_OUT") violation(s) already present"
 # 反假绿：被检门禁必须真的扫到了源文件（scanned>0），否则自测无意义
 SCANNED="$(sed -n 's/^scanned=\([0-9]\{1,\}\).*/\1/p' "$BASE_OUT" | head -1)"
@@ -88,7 +86,7 @@ else
     echo "note: 基线已红（存量债），断言只看『注入件是否被期望标签命中』，不放宽任何规则"
 fi
 
-# --- 载体准备 ---------------------------------------------------------------
+# 载体准备
 if [[ ! -d tests/integration ]]; then
     mkdir -p tests/integration || fail_fatal "无法创建 tests/integration"
     DIR_CREATED=1
@@ -113,7 +111,7 @@ reset_carrier() {
 }
 inject_line() { printf '%s\n' "$1" >>"$CARRIER"; }
 
-# --- 断言：exit 1 + 首个命中标签正确 + 注入件确实新增 -----------------------
+# 断言：exit 1 + 首个命中标签正确 + 注入件确实新增
 CASES_PASS=0
 CASES_TOTAL=0
 check_case() { # $1=用例名 $2=期望标签 $3=注入件定位 token
@@ -153,18 +151,18 @@ check_case() { # $1=用例名 $2=期望标签 $3=注入件定位 token
     fi
 }
 
-# ── ① MISSING ──────────────────────────────────────────────────────────────
+# ① MISSING
 reset_carrier
 inject_line 'const ZZ_GATE_MISSING: &str = include_str!("../fixtures/c/zz_nonexistent.c");'
 check_case "MISSING" "MISSING" "zz_nonexistent.c"
 
-# ── ② UNREFERENCED ─────────────────────────────────────────────────────────
+# ② UNREFERENCED
 reset_carrier
 printf 'int zz_unreferenced(void) { return 0; }\n' >"$INJ_UNREF"
 check_case "UNREFERENCED" "UNREFERENCED" "zz_unreferenced.c"
 rm -f "$INJ_UNREF"
 
-# ── ③ FORBIDDEN-ARCHIVE-REF ────────────────────────────────────────────────
+# ③ FORBIDDEN-ARCHIVE-REF
 reset_carrier
 if [[ ! -f tests/fixtures/_archive/dev/builtins.c ]]; then
     echo "[3/5] FORBIDDEN-ARCHIVE-REF 目标件 tests/fixtures/_archive/dev/builtins.c 缺失 -> 仍执行注入（不允许静默跳过）"
@@ -172,13 +170,13 @@ fi
 inject_line 'const ZZ_GATE_ARCHIVE: &str = include_str!("'"$INJ_ARCHIVE_REF"'");'
 check_case "ARCHIVE-REF" "FORBIDDEN-ARCHIVE-REF" "_archive/dev/builtins.c"
 
-# ── ④ FORBIDDEN-NAME ───────────────────────────────────────────────────────
+# ④ FORBIDDEN-NAME
 reset_carrier
 printf 'int m99_new_thing(void) { return 0; }\n' >"$INJ_NAME"
 check_case "FORBIDDEN-NAME" "FORBIDDEN-NAME" "m99_new_thing.c"
 rm -f "$INJ_NAME"
 
-# ── ⑤ DIR-MISMATCH ────────────────────────────────────────────────────────
+# ⑤ DIR-MISMATCH
 reset_carrier
 SRC_CPP="tests/fixtures/cpp/auto_deduce.cpp"
 if [[ ! -f "$SRC_CPP" ]]; then
@@ -200,7 +198,7 @@ else
     cp -p "$CARRIER_BAK" "$CARRIER"
 fi
 
-# --- 残留审计：不得留下任何本次注入痕迹 -------------------------------------
+# 残留审计：不得留下任何本次注入痕迹
 # 锁定到本次注入的具体名字（而不是子串 'zz'），避免误伤含 zz 的合法夹具名
 # （如 buzz_light.c）；carrier 为自建文件时额外做文件系统存在件检查。
 echo "---"

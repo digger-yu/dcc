@@ -12,13 +12,13 @@
 ## 1. 分层与入口
 
 ```text
-Tier 0  PR 必绿（本地等价：make test）——本文 §1.1
+Tier 0  PR 必绿（本地等价：make test）——本文 第 1.1 节
 Tier 1  Linux CI（.github/workflows：ci.yml / gcc-dg.yml / torture.yml / sqlite-suite.yml）
 Tier 2  内核 / 性能（scripts/kernel_full_check.sh、QEMU 启动矩阵、kernel-bench.yml）
 Tier 3  可选深测（libiberty / GCC 源树：设 `GCC_SRC` 环境变量、STRICT_FULL_BUILD=1）
 ```
 
-Tier 的**权威命令表**就是本文 §1.1；CI 侧的分层导航见 [`docs/ci_guide.md`](../docs/ci_guide.md) §6。
+Tier 的**权威命令表**就是本文 第 1.1 节；CI 侧的分层导航见 [`docs/ci_guide.md`](../docs/ci_guide.md) 第 6 节。
 
 ### 1.1 Tier 0 命令清单（提交前逐条跑）
 
@@ -30,12 +30,12 @@ bash scripts/check_fixtures_selftest.sh               # 元门禁：证明上一
 ```
 
 Makefile 入口与 Tier 0 的对应关系（终态：`make test` 逐字跑完上面四条；`make test-all` = `make test`
-+ `scripts/test_all.sh`，后者只做 smoke 端到端冒烟的薄编排，不复制断言逻辑）以本文 §1.1
++ `scripts/test_all.sh`，后者只做 smoke 端到端冒烟的薄编排，不复制断言逻辑）以本文 第 1.1 节
 与 `Makefile` 里 `test:` 目标上方的注释为准。
 
 上面四条是“该跑什么”的清单，不是“提交前会自动跑什么”：本地装一个钩子可以把
 gcc.c-torture 零失败变成硬约束（`make hooks`，装的是
-[`scripts/git-hooks/pre-commit`](../scripts/git-hooks/pre-commit)）。钩子比 §1.1 更窄
+[`scripts/git-hooks/pre-commit`](../scripts/git-hooks/pre-commit)）。钩子比 第 1.1 节 更窄
 （只守 torture 一项，不代替上面四条），判据与代价以该脚本头注释为准，本节不重述。
 钩子装在 `.git/hooks/` 下，不入库，所以它是个人级便利而非 CI 保证；PR 侧的权威仍是
 Tier 1 的 `.github/workflows/torture.yml`。
@@ -59,7 +59,7 @@ tests/
 ├── README.md                      # 本文件
 ├── common/
 │   ├── harness.rs                 # 公共 harness 总入口（条目全部 pub(crate)；以 #[path] 挂载
-│   │                              #  下列子模块并 pub(crate) use …::* 重导出，契约见本文 §5）
+│   │                              #  下列子模块并 pub(crate) use …::* 重导出，契约见本文 第 5 节）
 │   └── harness/
 │       ├── elf.rs                 # ELF64 节/符号/动态段解析（elf64_*、readelf_relocations…）
 │       ├── driver_cli.rs          # 驱动 CLI 面（dcc_cmd、fixtures_dir、write_src、temp_dir）
@@ -136,9 +136,9 @@ tests/
 4. 运行时路径继续用 `env!("CARGO_MANIFEST_DIR")`，**不得**改成相对路径。
 5. 单文件 ≤ 4000 行，超限按二级主题再切并同样走 `include!`。
 6. 跨主题复用的助手进 `tests/common/harness.rs`（体量自成一体时可落它的 `harness/` 子模块，
-   再由 harness.rs 重导出），不得在子文件里重复定义（分流表见本文 §5）。
+   再由 harness.rs 重导出），不得在子文件里重复定义（分流表见本文 第 5 节）。
 
-主题归属规则见本文 §2.1；test 总数守恒与引用面的机器判据见
+主题归属规则见本文 第 2.1 节；test 总数守恒与引用面的机器判据见
 [`docs/test_coverage.md`](../docs/test_coverage.md)「索引的维护契约」表（`STRUCT-*` / `COUNT-*` / `FIXTURE-MISSING`）。
 
 ---
@@ -146,7 +146,7 @@ tests/
 ## 3. 如何加一条测试
 
 ```text
-1. 放夹具：选定 fixtures 子目录（§4 表），按 <domain>_<feature>[_<qualifier>].<ext> 命名
+1. 放夹具：选定 fixtures 子目录（第 4 节 表），按 <domain>_<feature>[_<qualifier>].<ext> 命名
 2. 挂测试：在对应主题子文件 tests/integration/<theme>.rs 追加 #[test]，
            include_str!("../fixtures/<dir>/<file>") 引用夹具，复用 harness 入口
 3. 验门禁：cargo test --test integration <名字子串>
@@ -183,7 +183,7 @@ tests/
 ## 4. fixture 目录 = 语言 / 角色（速览）
 
 细则、白名单与零引用处置流程的权威在
-[`tests/fixtures/README.md`](fixtures/README.md)；此处只给速览表（与本文 §4 同源）。
+[`tests/fixtures/README.md`](fixtures/README.md)；此处只给速览表（与本文 第 4 节 同源）。
 
 | 目录 | 放什么 | 禁止 |
 |------|--------|------|
@@ -193,7 +193,7 @@ tests/
 | `errors/` | `eNNNN.c` + `eNNNN.stderr.snap`（含 W 码） | 正例功能测试 |
 | `opt/` | 优化 pass 样例 | 散落进 `c/` |
 | `c_xfail/` | 已知预期失败 | 被当成正例引用 |
-| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具，按目录名被动态发现 | 手工在 `.rs` 里加**夹具文件**硬编码清单（主题组名仍需登记，见 §3.2） |
+| `cpp_abi_{template,eh,rtti,virtual,overload,lifecycle}/` | GCC 差分 ABI 夹具，按目录名被动态发现 | 手工在 `.rs` 里加**夹具文件**硬编码清单（主题组名仍需登记，见 第 3.2 节） |
 | `gcc_tools/` | libiberty 探测组合 | 未登记进白名单 |
 | `corpus/` | 真实 `.o` 二进制样本 | 源码 |
 | `probe/` | 后端能力探针（归 backend 案） | 语言/行为面主题化改动 |
@@ -224,8 +224,8 @@ tests/
 `tests/common/harness.rs` 由壳以 `#[path = "common/harness.rs"] mod harness; use harness::*;`
 挂载，条目全部 `pub(crate)`；`harness/elf.rs`、`harness/driver_cli.rs`、`harness/cpp_frontend.rs`、
 `harness/probe.rs` 四个子模块由 harness.rs 自己以 `#[path]` 挂载并 `pub(crate) use …::*` 重导出，所以主题子文件
-看到的仍是 `harness::*` 单一入口（主题子文件内部不得出现 `mod` / `use`，见 §2.1 规则 2）。
-按用途分组（完整契约与分流表见本文 §5）：
+看到的仍是 `harness::*` 单一入口（主题子文件内部不得出现 `mod` / `use`，见 第 2.1 节 规则 2）。
+按用途分组（完整契约与分流表见本文 第 5 节）：
 
 | 组 | 代表入口 |
 |----|----------|
@@ -245,7 +245,7 @@ tests/
 - `tests/skip/torture_skip.txt`：`scripts/torture_test.sh`、`scripts/torture_compile_test.sh`、
   `scripts/torture_execute_test.sh`、`scripts/torture_summary.sh` 读取
 
-它们属于外部套件（gcc-dg / torture）的裁剪面，对应本文 §1 的 Tier 1 CI job `gcc-dg.yml` 与
+它们属于外部套件（gcc-dg / torture）的裁剪面，对应本文 第 1 节 的 Tier 1 CI job `gcc-dg.yml` 与
 `torture.yml`；**Tier 0 门禁不读这两个文件**。用跳过列表掩盖回归是禁止的
 （判据见 `tests/skip/README.md`）。
 
@@ -258,4 +258,4 @@ tests/
 `scripts/check_fixtures_selftest.sh` 用 5 类**反向注入**证明它真的会红，并在结束时校验
 `git status --porcelain tests/fixtures` 为空（注入不留残留）。
 两者的关系是元门禁：**门禁脚本自身假绿 = 一次测试体系事故**，改 `check_fixtures.sh` 必须同时让 selftest 保持 5/5 PASS。
-注入用例与期望标签表见本文 §7 与 `scripts/check_fixtures_selftest.sh` 头部。
+注入用例与期望标签表见本文 第 7 节 与 `scripts/check_fixtures_selftest.sh` 头部。

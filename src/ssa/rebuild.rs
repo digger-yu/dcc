@@ -1,4 +1,4 @@
-// src/ssa/rebuild.rs - SSA→AST 的控制流重建 (M16 优化 pass 基础设施)
+// src/ssa/rebuild.rs - SSA→AST 的控制流重建 (优化 pass 基础设施)
 //
 // 放什么: rebuild_block / RebuildCtx / rebuild_bb / rebuild_cycle / push_inst_stmt /
 //   rebuild_eh_blocks / emit_rebuild_inst / walk_to_join / fold_join / loop_entry_join /
@@ -241,7 +241,7 @@ pub fn rebuild_block(func: &Function) -> Block {
         decl_names.push(name.clone());
     }
 
-    // D3 / Phase 3.4：分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
+    // 分裂出的真局部也必须声明（它们不在 `original_locals` 里）。
     // 表由 `regalloc` 算一次存进 `func.local_splits`，重建与交付读同一个答案；
     // 今天这张表恒空（同基名的版本同一个家），所以产物逐字节不变。
     for (ast_name, _base, _) in func.local_splits.new_locals() {
@@ -577,7 +577,7 @@ pub(super) fn is_lower_ir_temp_base(base: &str) -> bool {
 ///
 /// 在 SSA→AST 重建时必须丢弃: 它们向**不存在的符号**发内存写, 送到后端会被按
 /// 「未声明名字」回退成本帧栈槽, 于是产出一条 向未初始化地址的写 → 运行期 SEGV
-/// (旧 P11 的 `__dcc_section_hot/cold` 就是这么崩的, 该 pass 已删)。
+/// (旧的函数属性传播的 `__dcc_section_hot/cold` 就是这么崩的, 该 pass 已删)。
 /// 因此丢弃规则不分例外: `__dcc_` 前缀的 Store 一律是 pass 内部元数据。
 pub(super) fn is_pass_hint_inst(kind: &InstKind) -> bool {
     if let InstKind::Store {
@@ -725,7 +725,7 @@ fn rebuild_bb(
             // 「本块已被另一条臂展开」不等于「本臂不再需要它」。旧代码在这里一律返回空,
             // 于是兄弟臂跳过本块的全部语句 —— `Ret` 终结块丢的就是**返回值本身**（实测
             // else-if 阶梯 `if(c){if(..){..}else return 11;} else {if(..){*o=7;} else return 11;}`
-            // 的 else 臂在 -O2 下丢掉尾部 `return 0`，%rax 留着上一次给 `*o` 的赋值当返回值;
+            // else 臂在 -O2 下丢掉尾部 `return 0`，%rax 留着上一次给 `*o` 的赋值当返回值;
             // SQLite `btreeInitPage` 因此对内部页返回 11 = 「database disk image is malformed」）。
             // `join` 检测（`branch_join`）本该让两条臂都在汇聚块前停下、由外层发一次，但它对
             // 「两臂自己都是分支」的阶梯给不出候选（`walk_to_join` 只沿 Jump 直链走，而早退的
@@ -905,7 +905,7 @@ fn rebuild_bb(
                     // 那种汇聚点 (见 [`loop_entry_join`]), 再把原来的值留作兼容回退。
                     loop_entry_join(t, f, func, doms).or(bj)
                 };
-                // **口径对齐** (本工作包实测新查出的根因): 汇聚点必须与循环续体走同一条
+                // **口径对齐** (实测新查出的根因): 汇聚点必须与循环续体走同一条
                 // 折叠链。`branch_join` 给的是**未折叠**的汇聚块 (如 `for.end`: 零语句桩,
                 // `Jump if.end`), 而续体由 `loop_exit_plan` 给的是**折叠后**的块 (`if.end`)。
                 // 两者不等时 `path_stop` 就管不住循环尾部那次续体发射: 续体被内联进**第一
@@ -1300,7 +1300,7 @@ fn rebuild_cycle(
     // 出口块集合**不再在这里手工收集**: 续体由 [`loop_exit_plan`] 唯一确定。
     // 旧做法 `exit_blocks.into_iter().next()` 把头块出边排最前, 而头块那条体外出边
     // 常常正好就是体内 `return` 块 ⇒ 循环之后发的是那条 `return`, 于是「出口边发射点
-    // 缺守卫」与「续体取法随意」互相掩盖 (§7.32 的核心认识)。
+    // 缺守卫」与「续体取法随意」互相掩盖 (核心认识)。
     let mut body_entries: Vec<String> = Vec::new();
     match &header_bb.term {
         Terminator::Branch { t, f, .. } => {
@@ -1352,7 +1352,7 @@ fn rebuild_cycle(
     let side_in_loop = |target: &str| -> bool { target == header || body_bbs_set.contains(target) };
     // 出口边发射点 (5 个中的第 4/5 个): 旧做法在头块分支那里**直接发裸 `Stmt::Break`**,
     // 不过出口边守卫 —— 在「节点头本身就是分支点」的循环 (旋转后的 do-while /
-    // 无限循环) 上体内 `return` 的返回值会被整个丢掉 (§7.32 未修项 1)。现在与
+    // 无限循环) 上体内 `return` 的返回值会被整个丢掉 (未修项 1)。现在与
     // `rebuild_bb` 那三处走同一个 [`loop_exit_owner`] (判据与发射器的唯一真源)。
     let expand_on_edge = |target: &str| -> bool {
         !side_in_loop(target)
@@ -1376,7 +1376,7 @@ fn rebuild_cycle(
             // 退出判据无法被提到 `while (...)` 里 (提上去就要丢掉头块的写)。
             // 第三个触发条件 `!plan.allow_header_lift`: 提升被计划否掉时 (头块那条出口边
             // **不是**续体), 必须把 `Branch` 当语句发出去, 那条出口边才有发射点 —— 否则
-            // 体内 `return` 随提升整个丢掉 (§7.32 那 14 条错值的根因)。
+            // 体内 `return` 随提升整个丢掉 (那 14 条错值的根因)。
             let has_exit_side = !(side_in_loop(t) && side_in_loop(f));
             if (both_in_body && neither_is_header)
                 || !header_insts_droppable
@@ -1568,7 +1568,7 @@ fn fold_join(target: &str, func: &Function, stop_at: Option<&str>) -> String {
 /// 里面), 另一条路径什么也没有: 实测 `for(int i=0;i<n;i++){if(i==2)return 7;} return 1;`
 /// 在 `n=0` 时返回 0 而不是 1 (落出路径后面空无一物, 函数直接落到序言)。
 ///
-/// 续体由 [`loop_exit_plan`] 唯一给出 —— 与本工作包的所有权模型同一个真源: 「续体只能发
+/// 续体由 [`loop_exit_plan`] 唯一给出 —— 与所有权模型同一个真源: 「续体只能发
 /// 一次」在入口边上就等价于「续体就是汇聚点」。
 fn loop_entry_join(
     t: &str,

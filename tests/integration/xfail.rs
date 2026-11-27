@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ---------- objtool known failures xfail ----------
+// objtool known failures xfail
 
 /// objtool known failure: "can't decode instruction"
 /// 最小 xfail fixture: 构造一条 dcc 尚不能编码的指令,
@@ -118,7 +118,7 @@ int normal_return(int x) { return x + 1; }
     );
 }
 
-// ====== xfail harness: expected-fail for known unsupported features ======
+// xfail harness: expected-fail for known unsupported features
 
 /// xfail: 未知 offload triple 应产生警告或错误
 #[test]

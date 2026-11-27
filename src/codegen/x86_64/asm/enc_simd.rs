@@ -1,5 +1,5 @@
 //! asm/enc_simd.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -2131,7 +2131,7 @@ impl Codegen {
             AsmOperand::Sym(sym) | AsmOperand::SymDisp(sym, _) => {
                 let (esc, ext) = mem;
                 // RIP 相对内存形式（`fldl x(%rip)`）：mod=00、r/m=101、disp32 重定位。
-                // `-O0` 一直这么印（`Ident` 操作数），`-O2` 在 §5.39-e 之后也这么印；
+                // `-O0` 一直这么印（`Ident` 操作数），`-O2` 在 之后也这么印；
                 // 没有这条臂，内核 `arch/x86/kernel/fpu/bugs.c` 的 `fldl %1`/`fdivl %2`/
                 // `fmull %2`/`fistpl %0` 四个操作数全部以 E0311 拒编 —— 而 GAS 对同一
                 // 形状发 `DD 05 <disp32>`，所以缺的是编码而不是源程序的写法。

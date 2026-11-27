@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/perf_pass_stats.sh —— 优化 pass 体检：-O2 vs -O1 的**命中率**与**耗时**。
 #
-# 背景：`-O1` 相对 `-O0` 的编译时间差距（内核全树实测 ≈10×）要落到具体 pass 上，
+# `-O1` 相对 `-O0` 的编译时间差距（内核全树实测 ≈10×）要落到具体 pass 上，
 # 才能回答「删 pass」还是「补 cost model」。两个读数来源：
 #   1. `DCC_PASS_STATS=1`（`src/pass_probe.rs`）：每个 pass 的墙钟时间 + 是否真改了
 #      模块（AST 层用结构指纹，SSA 层用 pass 自己的 bool 返回值）。
@@ -77,7 +77,7 @@ for obj in "${OBJS[@]}"; do
     done
 done
 
-# ---- 汇总：每个 -O 档一张表，按耗时降序 ----
+# 汇总：每个 -O 档一张表，按耗时降序
 for lvl in 2 1; do
     raw="$OUT/passstats-O$lvl.tsv"
     {
@@ -112,7 +112,7 @@ for lvl in 2 1; do
     echo "== -O$lvl 汇总: $raw"
 done
 
-# ---- prof 模式：把每个 perf.data 的 top 符号并到一张表 ----
+# prof 模式：把每个 perf.data 的 top 符号并到一张表
 if [ "${PROF:-0}" = "1" ]; then
     prof="$OUT/perf-top.tsv"
     : >"$prof"
@@ -130,7 +130,7 @@ fi
 
 echo "== 墙钟（含 kbuild 开销）: $OUT/timing.tsv"
 
-# ---- 恢复：pass 统计用 KCFLAGS 把对象改成最后一档（通常是 -O1），savedcmd 也被
+# 恢复：pass 统计用 KCFLAGS 把对象改成最后一档（通常是 -O1），savedcmd 也被
 # 重写；这里删掉 .o 与 .cmd，让 kbuild 用默认 CFLAGS 重新生成，保证构建树里的对象
 # 与基线档位（-O2）一致，后续重链不会混入 -O1 产物。
 if [ "${PERF_PASS_STATS_NO_RESTORE:-0}" != "1" ]; then

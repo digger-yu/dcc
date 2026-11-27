@@ -135,7 +135,7 @@ impl Aarch64Codegen {
         self.emit_insn(&Insn::raw(insn));
     }
 
-    // ===== 复杂寻址模式: 后置索引 / 前置索引 =====
+    // 复杂寻址模式: 后置索引 / 前置索引
 
     /// str xt, [xn], #imm — 后置索引存储 (store then update base)
     pub(crate) fn emit_str_post_index(&mut self, rt: u8, rn: u8, imm9: i32) {

@@ -68,7 +68,7 @@ pub struct SanitizerFlags {
     /// 后果不止是体积：`&静态对象.成员` 这种**本来没有内存访问**的地址表达式被包成
     /// `(ptr == 0 ? handler(0) : 0, …)` 之后就不再是编译期常量 —— 内联把它落进
     /// `__inlN$_x` 临时量，`asm goto` 的 `"i"` 约束当场折不出来（实测 `init/main.c`
-    /// 的 9 条 `arch/x86/include/asm/jump_label.h:37` E0311，全是 `pr_debug()` 的
+    /// 9 条 `arch/x86/include/asm/jump_label.h:37` E0311，全是 `pr_debug()` 的
     /// `static_branch_unlikely(&descriptor.key.dd_key_false)`）。
     pub ubsan_checks: u32,
     /// `-fsanitize=thread` / `kernel-kcsan`
@@ -1723,7 +1723,7 @@ fn classify_store_target(l: &Expr) -> Option<MemCheckKind> {
     }
 }
 
-// ===== UBSan 诊断元数据对象 =====
+// UBSan 诊断元数据对象
 //
 // 内核（以及 userspace libubsan）的 handler 第一个参数都是**数据指针**，一进去就
 // 解引用：
@@ -2260,7 +2260,7 @@ fn try_wrap_ubsan(
 ///
 /// ```c
 /// (rhs < 0 || rhs >= bitwidth(lhs)) ? (__ubsan_handle_shift_out_of_bounds(&data, lhs, rhs), lhs << rhs)
-///                                  : (lhs << rhs)
+///                                  (lhs << rhs)
 /// ```
 ///
 /// 只有越界时才调 handler（clang 语义）。操作数不是无副作用的廉价表达式时先落
@@ -3365,7 +3365,7 @@ fn hwasan_store_fn(sz: usize) -> String {
     }
 }
 
-// ── MSAN (MemorySanitizer) helpers ─────────────────────────────────────
+// MSAN (MemorySanitizer) helpers
 
 /// MSAN load check: `__msan_check_load_N(addr)`.
 /// 在内存加载前调用，检查加载的值是否已初始化。
@@ -3447,7 +3447,7 @@ fn msan_check_fn_name(sz: usize, is_store: bool) -> String {
     format!("{}{}", prefix, sz)
 }
 
-// ── DFSan (DataFlowSanitizer) helpers ──────────────────────────────────
+// DFSan (DataFlowSanitizer) helpers
 
 /// DFSan load label: `__dfsan_load_label_N(addr)` 返回 `dfsan_label` (i16)。
 /// 在内存加载前调用，获取该内存位置关联的 taint 标签。
@@ -3539,7 +3539,7 @@ fn wrap_with_dfsan_store_label(lhs: &Expr, assign: &Expr, size: usize, span: &Sp
     }
 }
 
-// ── CFI (Control Flow Integrity) helpers ───────────────────────────────
+// CFI (Control Flow Integrity) helpers
 
 /// CFI indirect call check: `__cfi_check(callee_ptr, type_hash)`。
 /// 在间接调用前插入，验证目标函数签名是否与预期类型匹配。
@@ -3774,7 +3774,7 @@ fn wrap_with_compare_trace(expr: &Expr, span: &Span, seq: usize) -> Expr {
         // 不跳过的现场代价：KUnit 的 `_KUNIT_SAVE_LOC` 每次断言都带
         // `sizeof(x) == sizeof(char) || … ` 五连比较，全被包成
         // `({ __dcc_cmp_a = 8; … })` ⇒ 常量折不掉 ⇒ `lib/tests/overflow_kunit.o`
-        // 的 `same_type_test` 1.6 MB / 2.7 万次条件跳转，objtool 的
+        // `same_type_test` 1.6 MB / 2.7 万次条件跳转，objtool 的
         // `validate_branch` 深递归把 8 MB 栈耗尽（`SIGSEGV: objtool stack overflow!`）。
         if is_const_operand(&a) && is_const_operand(&b) {
             return expr.clone();
@@ -5353,7 +5353,7 @@ mod tests {
         assert!(!is_float_to_int_cast(&Type::Double, &Type::Bool));
     }
 
-    // P1.1: 16 字节以下 KASAN load/store 函数名映射。
+    // 16 字节以下 KASAN load/store 函数名映射。
     #[test]
     fn kasan_load_fn_maps_known_sizes() {
         assert_eq!(kasan_load_fn(1), "__asan_load1");
@@ -5363,7 +5363,7 @@ mod tests {
         assert_eq!(kasan_load_fn(16), "__asan_load16");
     }
 
-    // P1.1: 16 字节以上走 `__asan_loadN` 通用名,运行时提供
+    // 16 字节以上走 `__asan_loadN` 通用名,运行时提供
     // `__asan_loadN(addr, size)` 双参 variant.
     #[test]
     fn kasan_load_fn_emits_generic_for_aggregate_sizes() {
@@ -5373,7 +5373,7 @@ mod tests {
         assert_eq!(kasan_load_fn(64), "__asan_loadN");
     }
 
-    // P1.1: store 侧 16 字节以下函数名映射。
+    // store 侧 16 字节以下函数名映射。
     #[test]
     fn kasan_store_fn_maps_known_sizes() {
         assert_eq!(kasan_store_fn(1), "__asan_store1");
@@ -5383,7 +5383,7 @@ mod tests {
         assert_eq!(kasan_store_fn(16), "__asan_store16");
     }
 
-    // P1.1: store 侧 16 字节以上走 `__asan_storeN` 通用名。
+    // store 侧 16 字节以上走 `__asan_storeN` 通用名。
     #[test]
     fn kasan_store_fn_emits_generic_for_aggregate_sizes() {
         assert_eq!(kasan_store_fn(24), "__asan_storeN");
@@ -5392,7 +5392,7 @@ mod tests {
         assert_eq!(kasan_store_fn(64), "__asan_storeN");
     }
 
-    // P1.1: 16 字节以上 emit 双参调用 (addr + size).
+    // 16 字节以上 emit 双参调用 (addr + size).
     #[test]
     fn make_mem_check_call_emits_size_arg_for_aggregate_kasan() {
         let addr = Expr::Ident {
@@ -5429,7 +5429,7 @@ mod tests {
         }
     }
 
-    // P1.1: 16 字节及以下 emit 单参调用 (只 addr).
+    // 16 字节及以下 emit 单参调用 (只 addr).
     #[test]
     fn make_mem_check_call_emits_single_arg_for_small_kasan() {
         let addr = Expr::Ident {
@@ -5463,7 +5463,7 @@ mod tests {
         }
     }
 
-    // ── Kernel KASAN shadow address computation ──────────────────────
+    // Kernel KASAN shadow address computation
 
     #[test]
     fn kernel_kasan_uses_inline_shadow_check() {
@@ -5681,7 +5681,7 @@ mod tests {
         assert!(shadow > 0, "shadow address must be positive");
     }
 
-    // ── HWASAN ────────────────────────────────────────────────────────
+    // HWASAN
 
     #[test]
     fn hwasan_uses_hwasan_load_store_names() {
@@ -5796,7 +5796,7 @@ mod tests {
         assert_eq!(hwasan_load_fn(32), "__hwasan_loadN");
     }
 
-    // ── KCSAN ─────────────────────────────────────────────────────────
+    // KCSAN
 
     #[test]
     fn kcsan_store_check_passes_is_write_one() {
@@ -6056,7 +6056,7 @@ mod tests {
         );
     }
 
-    // ── Fuzzer ────────────────────────────────────────────────────────
+    // Fuzzer
 
     #[test]
     fn fuzzer_injects_switch_trace() {
@@ -6154,7 +6154,7 @@ mod tests {
         );
     }
 
-    // ── KCOV edge coverage ────────────────────────────────────────────
+    // KCOV edge coverage
 
     #[test]
     fn kcov_injects_guard_at_if_branches() {
@@ -6283,7 +6283,7 @@ mod tests {
         }
     }
 
-    // ── Effective flags / no_sanitize ─────────────────────────────────
+    // Effective flags / no_sanitize
 
     #[test]
     fn effective_flags_kernel_kcsan_disables_kcsan() {
@@ -6306,7 +6306,7 @@ mod tests {
         assert!(!eff.hwasan);
     }
 
-    // ── Assign with Deref LHS (KASAN store path) ──────────────────────
+    // Assign with Deref LHS (KASAN store path)
 
     #[test]
     fn kasan_store_check_on_deref_assign() {
@@ -6436,7 +6436,7 @@ mod tests {
         );
     }
 
-    // ── SanitizerFlags parsing ────────────────────────────────────────
+    // SanitizerFlags parsing
 
     #[test]
     fn from_args_kernel_hwaddress() {
@@ -6459,7 +6459,7 @@ mod tests {
         assert!(f.kcov);
     }
 
-    // ── MSAN (MemorySanitizer) ───────────────────────────────────────
+    // MSAN (MemorySanitizer)
 
     #[test]
     fn from_args_parses_msan() {
@@ -6585,7 +6585,7 @@ mod tests {
         assert_eq!(msan_check_fn_name(16, true), "__msan_check_store_16");
     }
 
-    // ── DFSan (DataFlowSanitizer) ────────────────────────────────────
+    // DFSan (DataFlowSanitizer)
 
     #[test]
     fn from_args_parses_dfsan() {
@@ -6673,7 +6673,7 @@ mod tests {
         );
     }
 
-    // ── CFI (Control Flow Integrity) ─────────────────────────────────
+    // CFI (Control Flow Integrity)
 
     #[test]
     fn from_args_parses_cfi_variants() {
@@ -6829,7 +6829,7 @@ mod tests {
         assert_ne!(cfi_type_hash(&ty), cfi_type_hash(&ty2));
     }
 
-    // ── no_sanitize for new sanitizers ───────────────────────────────
+    // no_sanitize for new sanitizers
 
     #[test]
     fn effective_flags_memory_disables_msan() {
@@ -6879,7 +6879,7 @@ mod tests {
         assert!(!eff.cfi_vcall);
     }
 
-    // ── Metadata v3 ───────────────────────────────────────────────────
+    // Metadata v3
 
     #[test]
     fn metadata_v3_includes_msan_dfsan_cfi() {
@@ -6920,7 +6920,7 @@ mod tests {
         .any());
     }
 
-    // ── KASAN shadow offset per architecture ────────────────────────────
+    // KASAN shadow offset per architecture
 
     #[test]
     fn kasan_shadow_offset_x86_64() {
@@ -6942,7 +6942,7 @@ mod tests {
         assert_eq!(kasan_shadow_offset_for_arch(Arch::Mips64), 0xdffffc0000000000u64 as i128);
     }
 
-    // ── HWASAN kernel inline tag check ────────────────────────────────
+    // HWASAN kernel inline tag check
 
     #[test]
     fn kernel_hwasan_generates_inline_tag_check() {
@@ -7060,7 +7060,7 @@ mod tests {
         );
     }
 
-    // ── KCOV cross-function inline merging ─────────────────────────────
+    // KCOV cross-function inline merging
 
     #[test]
     fn kcov_inline_merge_reuses_caller_guard_array() {

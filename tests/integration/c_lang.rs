@@ -31,7 +31,7 @@ fn struct_comma_separated_field_declarators_parse() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// M7 数组到指针衰减: `*(arr + n)` 与 `arr[n]` 等价.
+/// 数组到指针衰减: `*(arr + n)` 与 `arr[n]` 等价.
 /// libdecnumber 的 decBasic.c 在外层 `uInt div[]` 之内的内层块又写
 /// `uint64_t div = ...` 与 `*(bcdar + n) = ...` 都依赖此语义.
 #[test]
@@ -674,7 +674,7 @@ fn seg_qualifier_parses_all_positions_and_emits_segment_prefixes() {
         "use_ret_gs_ptr", // 经函数返回类型带段的指针解引用
     ];
     const FS_ACCESS: [&str; 1] = ["use_param_fs"];
-    // 段限定符加在**对象本体**上（夹具 §20）：段属于符号而不属于任何表达式的类型，
+    // 段限定符加在**对象本体**上（夹具）：段属于符号而不属于任何表达式的类型，
     // 所以这一族的真源是「符号→段」表（`emit_global_load/store` 两个下发口）与
     // 「先取址后访问」那一族的前缀真源。旧状态是**不发前缀且不报错**（silently-wrong）。
     const OBJ_GS_ACCESS: [&str; 8] = [
@@ -1043,7 +1043,7 @@ fn int128_mul_div_mod_run_returns_zero() {
     assert_eq!(rc, 0, "int128_mul_div_mod should return 0, got {rc}");
 }
 
-/// §5.22：`__int128` 聚合成员的初始化式必须真的落盘（store 曾整块静默丢失）
+/// `__int128` 聚合成员的初始化式必须真的落盘（store 曾整块静默丢失）
 ///
 /// `emit_store` 对 size 不在 {1,2,4,8} 的值不发任何指令，struct/union 字段分支
 /// 曾漏掉 `__int128` 那一臂 —— 成员只剩前面的零初始化。现场是内核
@@ -1064,7 +1064,7 @@ fn int128_member_initializer_matches_gcc() {
     );
 }
 
-/// §5.33: 数组成员表达式（`static_calls_table.capable`，类型
+/// 数组成员表达式（`static_calls_table.capable`，类型
 /// `struct lsm_static_call[2]`）作指针字段的静态初始化式时，必须按 C11
 /// 6.3.2.1p3 退化成「符号 + 字段偏移」的地址常量：缺这一臂则既不发
 /// 重定位（指针恒 NULL），兜底又按数组长度填零，把元素 stride 撑大。
@@ -1081,7 +1081,7 @@ fn global_member_array_address_initializer_matches_gcc() {
     );
 }
 
-/// §5.34: 数组元素是复合字面量 `(T){…}` 时，它已经是整个元素的初始化器，
+/// 数组元素是复合字面量 `(T){…}` 时，它已经是整个元素的初始化器，
 /// 不能再被 brace elision 当成扁平标量分组（内核 `static_calls_table` 形状）。
 #[test]
 fn compound_literal_array_element_init_matches_gcc() {
@@ -1094,7 +1094,7 @@ fn compound_literal_array_element_init_matches_gcc() {
     );
 }
 
-/// §5.35: 结构体成员 / 数组元素被 **8 字节聚合语句表达式**初始化时，交付轴
+/// 结构体成员 / 数组元素被 **8 字节聚合语句表达式**初始化时，交付轴
 /// （`rvalue_is_buffer_addr`）成立 —— rax 里是物化槽地址，不是值。成员初始化
 /// 路径旧的「size > 8 或 CompoundLit」两条都不命中，把槽地址当成成员值存下。
 /// 内核现场：`mm/mempolicy.c` 的 `preferred_node_policy[nid].v.nodes =
@@ -1112,7 +1112,7 @@ fn stmt_expr_aggregate_member_init_matches_gcc() {
     );
 }
 
-/// §5.36: `for` 初始化子句里的声明带 `__attribute__((cleanup))` 时，
+/// `for` 初始化子句里的声明带 `__attribute__((cleanup))` 时，
 /// 析构的作用域是**整个 for 语句**（跨迭代存活），不是 parser 合成的那个块。
 /// 内核 `__scoped_guard` 就是这条形状：一旦析构提前，锁在循环体之前就被放掉，
 /// `try_to_wake_up` 的 p->pi_lock 在 IRQ 打开时被丢弃 ⇒ sched_tick 自旋 rq 锁活锁。
@@ -1127,7 +1127,7 @@ fn scoped_guard_cleanup_scope_matches_gcc() {
     );
 }
 
-/// §5.60: 嵌套 `scoped_guard()` 的两个守卫都叫 `scope`，但块内声明有
+/// 嵌套 `scoped_guard` 的两个守卫都叫 `scope`，但块内声明有
 /// rename_shadow_var、for-init 声明没有 ⇒ 共用一个帧槽。内核现场：
 /// `sched_mm_cid_exit/fork` 的 `mm_cid.mutex` 永不释放，
 /// `pthread_create`/线程退出全部阻塞（4 核 idle，永久挂死）。
@@ -1141,7 +1141,7 @@ fn nested_guard_same_name_slots_distinct_matches_gcc() {
     );
 }
 
-/// §5.23: `__attribute__((aligned(<常量表达式>)))` 的 mini-parser 必须
+/// `__attribute__((aligned(<常量表达式>)))` 的 mini-parser 必须
 /// 按常量求值到底：枚举常量是操作数，`1 << WORK_STRUCT_PWQ_SHIFT` 不能
 /// 被折成 `1`（那会把 256 对齐静默降成自然对齐）。内核现场：
 /// `struct pool_workqueue {...} __aligned(1 << WORK_STRUCT_PWQ_SHIFT)`
@@ -1160,7 +1160,7 @@ fn aligned_enum_expr_matches_gcc() {
     );
 }
 
-/// §5.24: 8 字节聚合变量的初始化必须按「交付轴」判整块拷贝。
+/// 8 字节聚合变量的初始化必须按「交付轴」判整块拷贝。
 /// 内核 `guard(mutex)` 的 `class_mutex_t`（`struct { struct mutex *lock; }`，
 /// 8 字节）由 `__always_inline` 构造器返回；内联后初始化式是 StmtExpr，
 /// rax 里交付的是物化槽地址。旧判据「size > 8 或 CompoundLit」把它当标量，
@@ -1180,7 +1180,7 @@ fn agg_init_guard_mutex_matches_gcc() {
     );
 }
 
-/// §5.25: 链式设计符指向位域（`.bits.p = 1`）必须按 `bit_offset` 打包。
+/// 链式设计符指向位域（`.bits.p = 1`）必须按 `bit_offset` 打包。
 /// 全局静态初始化（`elf/init_list.rs`）与运行时初始化（`gen_init_list`）原来
 /// 都只对单层 `.field` 取位域信息，链式设计符落进普通标量写：值被放在字段
 /// 起始字节、丢掉单元内移位。内核 `arch/x86/kernel/idt.c` 的 `def_idts[]`
@@ -1198,7 +1198,7 @@ fn designator_chain_bitfield_matches_gcc() {
     );
 }
 
-/// §5.53: 局部结构体/联合体初始化器必须**整块清零**，与尺寸无关。
+/// 局部结构体/联合体初始化器必须**整块清零**，与尺寸无关。
 /// 旧写法只在 `struct_size <= 128` 时逐字节清，内核 `struct vma_merge_struct`
 /// （0x90B）的 `VMG_MMAP_STATE` 因此把栈残值留在 `.target`，`vma_expand()`
 /// 把 1 当 `vm_area_struct *` 解引用（#PF at 0x29）。
@@ -1212,7 +1212,7 @@ fn big_struct_designator_zero_matches_gcc() {
     );
 }
 
-/// M13.1: float/double 取模软件实装 (divss/divsd + trunc)
+/// float/double 取模软件实装 (divss/divsd + trunc)
 #[test]
 fn float_mod_run_returns_zero() {
     let source = include_str!("../fixtures/c/float_mod.c");
@@ -1241,7 +1241,7 @@ fn builtin_isinf_sign_all_widths_matches_gcc() {
     }
 }
 
-/// M13.1: __int128 &&/|| 高 64 位合并后再 test
+/// __int128 &&/|| 高 64 位合并后再 test
 #[test]
 fn int128_logical_run_returns_zero() {
     let source = include_str!("../fixtures/c/int128_log.c");
@@ -1254,7 +1254,7 @@ fn int128_logical_run_returns_zero() {
     }
 }
 
-/// M13.1: 全局数组 [rip+disp32+idx*scale] 单指令加载
+/// 全局数组 [rip+disp32+idx*scale] 单指令加载
 #[test]
 fn global_indexed_run_returns_zero() {
     let source = include_str!("../fixtures/c/global_idx.c");
@@ -1398,7 +1398,7 @@ fn enum_implicit_after_max_diagnoses_overflow() {
     );
 }
 
-// =================== C 前端补洞: 新增特性 ===================
+// C 前端补洞: 新增特性
 
 /// MS 扩展关键字: _ms_restrict / __declspec / __pragma
 #[test]
@@ -1559,7 +1559,7 @@ fn gnu89_implicit_function_decl_warns_and_continues() {
 
 /// `-fstrict-aliasing` 必须**告知无效**，不得默默假装做了。
 ///
-/// 背景：P4/P13 那份别名分析因「结果从入口到管线都被丢弃」已删（见
+/// 背景：早前那份别名分析因「结果从入口到管线都被丢弃」已删（见
 /// docs/missing_features.md 的 `-fstrict-aliasing` 行），删完之后 `-fstrict-aliasing` 就是一个
 /// 「能接受但悄悄无效」的开关。当时的要求是二选一（接真 TBAA 消费者，或给一
 /// 条诊断），本用例钉住后者：
@@ -1614,9 +1614,9 @@ fn fstrict_aliasing_is_reported_as_inert_but_fno_is_silent() {
     assert!(!err.contains("strict-aliasing"), "不传标志时不得警告: {err}");
 }
 
-// ===== M15: const_eval / 严格类型检查 / 运行时检查 =====
+// const_eval / 严格类型检查 / 运行时检查
 
-/// 浮点常量求值 (M15.1)
+/// 浮点常量求值
 #[test]
 #[cfg(unix)]
 fn m15_float_const_eval() {
@@ -1628,7 +1628,7 @@ fn m15_float_const_eval() {
     let _ = fs::remove_file(&exe);
 }
 
-/// 字符串字面量求值 + 拼接 (M15.1)
+/// 字符串字面量求值 + 拼接
 #[test]
 #[cfg(unix)]
 fn m15_string_literal_and_concat() {
@@ -1640,7 +1640,7 @@ fn m15_string_literal_and_concat() {
     let _ = fs::remove_file(&exe);
 }
 
-/// 地址常量求值 (M15.1)
+/// 地址常量求值
 #[test]
 #[cfg(unix)]
 fn m15_address_const() {
@@ -1819,7 +1819,7 @@ fn m15_constexpr_function() {
     let _ = fs::remove_file(&exe);
 }
 
-// ====== M19: 预处理器补齐 ======
+// 预处理器补齐
 // __COUNTER__ 单调递增, 跨宏嵌套仍保持唯一
 #[test]
 #[cfg(unix)]
@@ -1833,7 +1833,7 @@ fn m19_counter_monotonic() {
 }
 
 /// `double _Complex` 类型说明符 (C99 complex.h 形式)
-/// M26: 此前 parse_type_mode 第二 loop 的 KwDouble arm 带 `break;`
+/// 此前 parse_type_mode 第二 loop 的 KwDouble arm 带 `break;`
 /// 提前退出, 导致 `_Complex` 后续修饰符被外层误判为 declarator.
 /// 现已去掉 break, 允许 `float _Complex` / `double _Complex` /
 /// `long double _Complex` 自由组合.
@@ -1851,7 +1851,7 @@ fn double_complex_decl_run_returns_zero() {
 }
 
 /// _Complex 字面量 (4.0i) + __real__/__imag__ 关键字 (Section 9)
-/// M26: 新增虚数后缀、__real__/__imag__ 一元运算符、__extension__ 表达式前缀
+/// 新增虚数后缀、__real__/__imag__ 一元运算符、__extension__ 表达式前缀
 /// 覆盖: 虚数字面量初始化、标量 real/imag、_Complex_I 宏、复数算术、
 /// 一元负、整数虚数、非 lvalue 表达式、赋值路径、标量初始化 complex
 #[test]
@@ -1883,7 +1883,7 @@ fn imaginary_basic_run_returns_zero() {
 }
 
 /// L'x' 宽字符字面量 (Section 11)
-/// M26: 新增 TokKind::WideCharLit, lexer 在 `L` 标识符后看到
+/// 新增 TokKind::WideCharLit, lexer 在 `L` 标识符后看到
 /// `'` 时走宽字符路径; 解析层复用 parse_wide_str 输出 UTF-32LE.
 #[test]
 fn wide_char_literal_run_returns_zero() {
@@ -2159,11 +2159,9 @@ int main(void) {
     assert_eq!(rc, 0, "array decay runtime mismatch, rc = {rc}");
 }
 
-// =====================================================================
-// M1 milestone tests
-// =====================================================================
+// milestone tests
 
-/// M1.1: Hello World — compile a single-file C program with stdio.h
+/// Hello World — compile a single-file C program with stdio.h
 /// and printf, link with host gcc, verify stdout output.
 #[test]
 #[cfg(unix)]
@@ -2218,7 +2216,7 @@ fn m1_1_hello_stdout() {
     assert!(stdout.contains("Hello, World!"), "stdout = {stdout:?}");
 }
 
-/// M1.2: multi-file compilation — compile two .c files separately,
+/// multi-file compilation — compile two .c files separately,
 /// link together, verify extern/static linkage works correctly.
 #[test]
 #[cfg(unix)]
@@ -2277,11 +2275,9 @@ fn m1_2_multi_file() {
     );
 }
 
-// =====================================================================
-// M2 milestone tests
-// =====================================================================
+// milestone tests
 
-/// M2.1: type system - sizeof/alignof for all basic types
+/// type system - sizeof/alignof for all basic types
 /// matches gcc on x86_64 Linux.
 #[test]
 #[cfg(unix)]
@@ -2300,7 +2296,7 @@ fn m2_1_type_system() {
 ///
 /// 这个夹具的存在理由：`int (*pa)[3]` 作为**形参**曾被建成 `Array(Ptr(Int),3)`
 /// 而不是 `Ptr(Array(Int,3))`，于是 `pa[i][j]` 的步长与 `(*pa)[i]` 的衰减全错，
-/// **连 -O0 都是静默错值**（真因、取证与误归因的教训见 docs §7.34）。
+/// **连 -O0 都是静默错值**（真因、取证与误归因的教训见 docs）。
 ///
 /// 四个档位都跑：类型模型错不该只在某个 -O 档被暴露——实测它在 -O0 就错，而
 /// 只在 -O2/-O3 跑的等价门禁（OPT-DIFF）当时因语料里没有这个形状而一路绿灯。
@@ -2323,7 +2319,7 @@ fn decl_param_decay_matrix_holds_at_all_levels() {
     }
 }
 
-/// M2.2: struct layout - bitfields, alignment, padding, packed,
+/// struct layout - bitfields, alignment, padding, packed,
 /// aligned attribute, unions, flexible array members.
 #[test]
 #[cfg(unix)]
@@ -2450,7 +2446,7 @@ fn bitfield_rmw_header() {
     assert_eq!(code, 0, "bitfield_rmw_header checks failed (exit={code})");
 }
 
-/// §5.42 回归：位域初始化列表的 3 个重写槽（地址/容器/新值）必须落在位域 RMW
+/// 回归：位域初始化列表的 3 个重写槽（地址/容器/新值）必须落在位域 RMW
 /// 带里，不能写死在帧头的 callee-saved 保存区 -24/-32/-40。帧头收紧成
 /// `16 + 8*cs + 8*temps` 后 `cs=0` 的函数帧头只剩 32B，那三个格会落进变量区，
 /// 同一函数里多个位域结构体的初始化互相覆盖（gcc.c-torture bf64-1 一族）。
@@ -2587,7 +2583,7 @@ fn cld_va_arg_smoke_compile() {
     );
 }
 
-/// M2.3: integer promotion and implicit conversion rules.
+/// integer promotion and implicit conversion rules.
 #[test]
 #[cfg(unix)]
 fn m2_3_integer_promotion() {
@@ -2601,7 +2597,7 @@ fn m2_3_integer_promotion() {
     assert_eq!(code, 0, "promotion checks failed (exit={code})");
 }
 
-/// M2.4: pointer operations - multi-level ptrs, function ptrs,
+/// pointer operations - multi-level ptrs, function ptrs,
 /// NULL, sizeof pointer types, pointer to struct members.
 #[test]
 #[cfg(unix)]
@@ -2632,7 +2628,7 @@ fn struct_field_aligned_codegen() {
     let _ = fs::remove_file(&exe);
 }
 
-/// M3.3: statement expressions ({ ... }) GNU extension.
+/// statement expressions ({ ... }) GNU extension.
 #[test]
 #[cfg(unix)]
 fn m3_3_statement_expressions() {
@@ -2646,7 +2642,7 @@ fn m3_3_statement_expressions() {
     assert_eq!(code, 0, "statement expr checks failed (exit={code})");
 }
 
-/// M3.5: VLA (variable-length arrays) and zero-length arrays.
+/// VLA (variable-length arrays) and zero-length arrays.
 #[test]
 #[cfg(unix)]
 fn m3_5_vla_zero_array() {
@@ -2747,7 +2743,7 @@ fn multi_dim_array_compiles_and_runs() {
     assert_eq!(rc, 0, "multi_dim_array should return 0, got {rc}");
 }
 
-// =================== 嵌套块重声明 ===================
+// 嵌套块重声明
 
 /// 花括号包一层字符串字面量的字符数组（C11 6.7.9p14）：`static char a[] = { "hello" };`
 /// 维度必须是 6 而不是「一项一个元素」的 1。旧实现让初始化器写 6 字节进 1 字节对象
@@ -2772,7 +2768,7 @@ fn braced_string_literal_array_dim() {
     let _ = fs::remove_file(exe);
 }
 
-/// §5.46: 指针目标的数组型复合字面量是**地址**（C11 6.3.2.1p3 退化），
+/// 指针目标的数组型复合字面量是**地址**（C11 6.3.2.1p3 退化），
 /// 不是数组内容。内核形状：`#define CMDS(cmds...) (const u8 []){ cmds, 0 }`
 /// 让 `ata_eh_cmd_timeout_table[].commands` 指向匿名命令字节表。旧行为把
 /// `{0xec, 0xa1}` 这两字节当指针值 0xa1ec 写进 `.data` 且**不发重定位**，
@@ -2823,7 +2819,7 @@ fn ptr_decay_of_array_compound_literal_emits_relocation() {
     let _ = fs::remove_file(src);
 }
 
-/// §5.47: 赋值表达式作数组下标时，下标必须是**赋值结果**（C11 6.5.16p3），
+/// 赋值表达式作数组下标时，下标必须是**赋值结果**（C11 6.5.16p3），
 /// 不是左值地址；同时下标里赋值的副作用不能被常量折叠吞掉。
 ///
 /// kbuild23 的真实现场：`clienttab[client->number = c] = client;`
@@ -2876,7 +2872,7 @@ int main(void) {
     let _ = fs::remove_file(exe);
 }
 
-// =================== 嵌套块重声明补充 ===================
+// 嵌套块重声明补充
 
 /// 嵌套块重声明: 内层块遮蔽全局变量 (不同类型不报 E0007)
 #[test]
@@ -2931,7 +2927,7 @@ int main(void) {
     let _ = fs::remove_file(exe);
 }
 
-// ====== Semantic run tests: enum + type traits ======
+// Semantic run tests: enum + type traits
 #[test]
 #[cfg(unix)]
 /// Semantic enum: type traits runtime - 链接 + 运行, 逐条校验枚举类型属性.
@@ -3016,11 +3012,9 @@ int overflow_test(int x) {
     let _ = fs::remove_file(&obj_path);
 }
 
-// ── Multi-file parallel compilation ──────────────────────────────
+// Multi-file parallel compilation
 
-// ---------------------------------------------------------------------------
 // QualType qualifier tests
-// ---------------------------------------------------------------------------
 
 /// QualType: const/volatile/restrict qualifiers compile and run correctly
 #[test]
@@ -3237,7 +3231,7 @@ int main(void) {
     );
 }
 
-// ── Floating-point exception support tests ──
+// Floating-point exception support tests
 
 /// Verify fenv.h functions compile and produce correct results.
 /// Tests fegetround, fesetround, feclearexcept, feraiseexcept, fetestexcept.
@@ -3325,7 +3319,7 @@ int main(void) {
     assert!(stdout.contains("before=1 after=0"), "fegetenv/fesetenv: {}", stdout);
 }
 
-// ── Nested function trampoline tests ──
+// Nested function trampoline tests
 
 /// Verify nested function address-taking compiles.
 /// The trampoline mechanism allows nested functions to be used
@@ -3401,7 +3395,7 @@ int main(void) {
     assert!(stdout.trim() == "42", "expected 42, got: {}", stdout.trim());
 }
 
-// =================== static local variable storage ===================
+// static local variable storage
 
 /// static local 标量跨调用持久性
 #[test]
@@ -4094,7 +4088,7 @@ int main(void) {
     let _ = fs::remove_file(exe);
 }
 
-// =================== 数组下标寻址语义层测试矩阵 ===================
+// 数组下标寻址语义层测试矩阵
 
 /// Layer 1: static local 数组与文件级全局数组同名
 #[test]
@@ -4287,7 +4281,7 @@ int main(void) {
     let _ = fs::remove_file(exe);
 }
 
-/// M2.5: float support - float/double/long double ABI,
+/// float support - float/double/long double ABI,
 /// arithmetic, conversions, comparisons.
 #[test]
 #[cfg(unix)]
@@ -4660,7 +4654,7 @@ fn m15_abi16_struct_passing() {
 ///
 /// 注: 该件已由 xfail 转 XPASS 并转正到 `tests/fixtures/c/ld_global_read.c`；
 /// `tests/fixtures/c_xfail/README.md` 已记一行迁移原因，`c_xfail/` 回到“只放
-/// 已定位未修缺陷”的 §7.1 角色。
+/// 已定位未修缺陷”的角色。
 #[test]
 #[cfg(unix)]
 fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
@@ -4682,7 +4676,7 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    // ---- 1) 发射侧: `.data` 里的真 80-bit extended 位型与 ABI 尺寸 ----
+    // 1) 发射侧: `.data` 里的真 80-bit extended 位型与 ABI 尺寸
     let obj = fs::read(&obj_path).expect("read object");
     assert_eq!(u16::from_le_bytes(obj[18..20].try_into().unwrap()), 62, "应为 x86-64 目标");
 
@@ -4728,7 +4722,7 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
     decode(&data[ga_off as usize..], 0x4000, 0xa000_0000_0000_0000, "ga[0] = 2.5L");
     decode(&data[ga_off as usize + 16..], 0x4000, 0xc000_0000_0000_0000, "ga[1] = 3.0L");
 
-    // ---- 2) 读侧文本面 (无外部依赖): `<main>` 体内禁止 movsd ----
+    // 2) 读侧文本面 (无外部依赖): `<main>` 体内禁止 movsd
     let mut main_body = String::new();
     if tool_exists("objdump") {
         let dis = Command::new("objdump")
@@ -4771,7 +4765,7 @@ fn ld_global_read_long_double_uses_80bit_load_and_exact_data() {
         eprintln!("skip: 无 objdump, 跳过反汇编面 (.data 侧已断言)");
     }
 
-    // ---- 3)+4) 链接后的精确值与 `<gh>` 载入指令 ----
+    // 3)+4) 链接后的精确值与 `<gh>` 载入指令
     if !tool_exists("cc") {
         eprintln!("skip: 无 host cc, 跳过链接/运行段 (前两段已断言)");
         let _ = fs::remove_dir_all(&dir);
@@ -4901,7 +4895,7 @@ fn user_warning_does_not_break_compile() {
 /// 为什么钉这一条：表达式第 `depth` 层的溅出槽偏移是 `-(48 + depth*8)`，发射点按
 /// `|off| < 128` 在 disp8 / disp32 两条编码之间分岔（`expr/binary.rs`、`expr/dispatch.rs`）。
 /// 而 disp32 分支直接发 `slot_off.to_le_bytes()` —— **发射宽度由变量类型决定，不由数值决定**。
-/// P12 Phase 2 把该算式收进 `abi/layout.rs::temp_slot_off()` 时把它从 `i32` 变成了 `i64`：
+/// 早前把该算式收进 `abi/layout.rs::temp_slot_off()` 时把它从 `i32` 变成了 `i64`：
 /// 数值一字不差，但 `to_le_bytes()` 从 4 字节变成 8 字节，disp32 后面多了 4 个 `0xff`，
 /// 紧随其后的整条指令流被推偏（objdump 报 `(bad)`，执行到那里 SIGILL）。
 ///
@@ -5015,7 +5009,7 @@ fn fnptr_returning_function_params_match_gcc_at_all_levels() {
 /// 帧内槽必须在**规划期**登记完（`var_offset` 的发射期兜底从此是异常，不是常规）。
 ///
 /// 兜底路径只会按 `Type::Int` 猜一个槽，而且「发射期还会新增多少对象」无法预知，
-/// 晚分配带的容量也就无从计算（§11.23）。现在 `plan_late_slot_budget` 把体内被引用的
+/// 晚分配带的容量也就无从计算。现在 `plan_late_slot_budget` 把体内被引用的
 /// 名字按表达式自带的类型全部登过，兜底改成 E1134 硬错误。
 ///
 /// 注意分寸：夹具里那些形状在**旧**二进制上跑出来也是对的（Int 猜的槽恰好没被按错
@@ -5043,7 +5037,6 @@ fn frame_slots_are_planned_not_lazily_guessed() {
     assert!(!stderr.contains("E1134"), "帧内槽兜底被触到（该名字没在规划期登记）: {stderr}");
 }
 
-// ============================================================================
 // N13（本轮已修）：-O2/-O3 的整体结构体赋值曾把源对象的第二个成员写成垃圾
 //
 // 形状：SSA 重建把「把聚合值拷进目标」写成 `x + 0` 的 copy 形态，聚合拷贝的分支因此
@@ -5054,7 +5047,6 @@ fn frame_slots_are_planned_not_lazily_guessed() {
 //
 // 这一节留在测试里而不是删掉，理由是本缺陷**在修前没有任何测试覆盖**（`OPT-DIFF 0`、
 // 全语料绿同时存在一个错值），所以它同时是「这个形状现在有对拍」的凭据。
-// ============================================================================
 
 /// 整块聚合赋值后逐成员读；低档与高档都必须与 gcc 同值。
 const AGG_COPY_PARITY_SRC: &str = r#"
@@ -5306,7 +5298,7 @@ fn constant_p_accepts_string_literals() {
     }
 }
 
-/// §5.28: `op $imm, sym(%rip)` 的 PC32 加数必须减去 disp32 之后的立即数字节数。
+/// `op $imm, sym(%rip)` 的 PC32 加数必须减去 disp32 之后的立即数字节数。
 ///
 /// 旧实现一律 `addend = off - 4`，而 CPU 取 RIP 的位置在**指令尾**：`addl $9, g(%rip)`
 /// 偏 1 字节写到 `g+1`（读回 0x900 而不是 9），`addl $0x1234, …` 偏 4 字节。
@@ -5324,7 +5316,7 @@ fn asm_mem_imm_symbol_matches_gcc() {
     );
 }
 
-/// §5.27: 内联汇编 `"m"` / `"+m"` 操作数在 IR 里存地址、重建回左值。
+/// 内联汇编 `"m"` / `"+m"` 操作数在 IR 里存地址、重建回左值。
 ///
 /// SSA 往返曾把 `*(volatile u32 *)addr` 物化成临时值，发射侧把 `Ident(_tN)`
 /// 当成对象本身 ⇒ 内核 `writel` 写进帧槽而不是 MMIO（IOAPIC 版本 0 / nr_irqs 33 /
@@ -5342,7 +5334,7 @@ fn asm_m_operand_delivers_address() {
     );
 }
 
-/// §5.30: 任何标量转 `_Bool` 的结果是 `(value != 0)`（C11 6.3.1.2p1），
+/// 任何标量转 `_Bool` 的结果是 `(value != 0)`（C11 6.3.1.2p1），
 /// 不是「按宽度截断到 8 位」。`_Bool` 只占 1 字节，`movzbq %al` 看着像
 /// 同一个转换，实际把 0x200（低字节 0）判成假。
 ///
@@ -5368,7 +5360,7 @@ fn bool_conversion_nonzero_matches_gcc() {
     );
 }
 
-/// §5.31：`++`/`--` 在栈槽路径上按宽度零扩展读数，随后却是 64 位加法 ——
+/// `++`/`--` 在栈槽路径上按宽度零扩展读数，随后却是 64 位加法 ——
 /// `int block = -1; ++block` 得到 0x1_0000_0000 而不是 0。
 ///
 /// 内核现场：`arch/x86/kernel/cpu/mtrr/generic.c::set_fixed_ranges()` 的
@@ -5418,7 +5410,7 @@ fn array_range_designator_init_matches_gcc() {
     );
 }
 
-/// §5.38：`PreservedDecl` 的初始化式按**基名**读家，而 `collect_uses_kind` 对它
+/// `PreservedDecl` 的初始化式按**基名**读家，而 `collect_uses_kind` 对它
 /// 返回空集 —— 这次读取在逐点活性里不存在。于是同一条聚合初始化里读到的两个
 /// 内联形参被判成互不干涉、绑到同一个物理号，后者把前者覆盖掉。内核形状是
 /// `struct netdev_notifier_info info = { .dev = dev, .extack = extack };`，
@@ -5435,7 +5427,7 @@ fn preserved_decl_init_readers_matches_gcc() {
     );
 }
 
-/// §5.54：空 struct typedef（内核 `typedef struct {} netdevice_tracker;`）与
+/// 空 struct typedef（内核 `typedef struct {} netdevice_tracker;`）与
 /// 匿名结构体定义共用 `struct_defs` 的空名键。定义匿名 `struct { ... }` 时把字段
 /// 以空串为键登记，`resolve_type_latest` 又对空名回查 —— 于是 typedef 出来的空
 /// 类型会“长出”**后来**那个匿名结构体的字段。
@@ -5455,7 +5447,7 @@ fn empty_struct_typedef_layout_matches_gcc() {
     );
 }
 
-/// §5.55：常量 switch 折叠只摘掉「臂顶层」与「块尾」的 `break`，**嵌在 if/裸块里**
+/// 常量 switch 折叠只摘掉「臂顶层」与「块尾」的 `break`，**嵌在 if/裸块里**
 /// 的 break 会留在树里。switch 删掉后它绑到最近的外层循环上 —— 内核形状是
 /// `include/linux/rmap.h` 的 `__folio_try_dup_anon_rmap`：`case PGTABLE_LEVEL_PTE`
 /// 里 `if (!folio_test_large(folio)) { …; atomic_inc(&folio->_mapcount); break; }`。

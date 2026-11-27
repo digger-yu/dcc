@@ -28,7 +28,7 @@ link_gcc_dg() {
     echo "   已链接 gcc.dg -> $src (减少 gcc.dg 相关 skip)"
 }
 
-# ── 补齐 gcc.c-torture 目录之外的兄弟 include ──
+# 补齐 gcc.c-torture 目录之外的兄弟 include
 # compile/execute 里有一批包装测试会 #include "../../gcc.dg/..." 或
 # "../../gcc.target/..."; 这些路径不在稀疏检出的 gcc.c-torture 内, 缺文件
 # 时 harness 只能整例跳过 —— CI 与本地因此跑出不同的 skip 数。这里按源码
@@ -55,7 +55,7 @@ fetch_sibling_includes() {
                  "$TORTURE_DIR/gcc/testsuite/gcc.c-torture/execute" 2>/dev/null | sort -u)
 }
 
-# ── 参数处理 ──
+# 参数处理
 force=false
 update=false
 for arg in "$@"; do
@@ -66,7 +66,7 @@ for arg in "$@"; do
     esac
 done
 
-# ── 已存在检查 ──
+# 已存在检查
 SUITE_DIR="$TORTURE_DIR/gcc/testsuite/gcc.c-torture"
 if [[ -d "$SUITE_DIR/execute" && -n "$(ls -A "$SUITE_DIR/execute" 2>/dev/null)" ]]; then
     if $force; then
@@ -94,14 +94,14 @@ if [[ -d "$SUITE_DIR/execute" && -n "$(ls -A "$SUITE_DIR/execute" 2>/dev/null)" 
     fi
 fi
 
-# ── 清理残留 ──
+# 清理残留
 rm -rf "$TORTURE_DIR"
 mkdir -p "$(dirname "$TORTURE_DIR")"
 
 echo "== 下载 GCC C Torture Suite (sparse clone) =="
 echo "   来源: $GCC_URL"
 
-# ── Sparse shallow clone ──
+# Sparse shallow clone
 git clone --depth 1 --filter=blob:none --sparse \
     "$GCC_URL" "$TORTURE_DIR" 2>&1
 
@@ -110,7 +110,7 @@ git sparse-checkout set \
     gcc/testsuite/gcc.c-torture/execute \
     gcc/testsuite/gcc.c-torture/compile
 
-# ── 统计 ──
+# 统计
 execute=$(find gcc/testsuite/gcc.c-torture/execute -maxdepth 1 -name '*.c' | wc -l)
 compile=$(find gcc/testsuite/gcc.c-torture/compile  -maxdepth 1 -name '*.c' | wc -l)
 

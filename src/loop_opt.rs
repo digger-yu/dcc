@@ -39,12 +39,12 @@ pub fn run_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits:
                     let max_trip: usize = if f.is_hot { 16 } else { 4 };
                     unroll_block(body, max_trip);
                     vectorize_block(body, has_vnni, vec_bits);
-                    // P10: 完美两层嵌套的 ts×ts 分块 (逐字保留循环体)。
+                    // 完美两层嵌套的 ts×ts 分块 (逐字保留循环体)。
                     let mut tile_names: u32 = 0;
                     tile_block(body, 4, &mut tile_names);
-                    // P7: 自动并行化标注
+                    // 自动并行化标注
                     parallelize_block(body);
-                    // P16 软件流水不在此实现：见 `src/ssa/passes.rs` 的 `run_pipelining`
+                    // 软件流水不在此实现：见 `src/ssa/passes.rs` 的 `run_pipelining`
                     // 与 `src/ssa/pipelining.rs`（原 AST 层实现只插一条后端当注释的空
                     // asm，属伪 pass，已删除）。
                 }
@@ -53,7 +53,7 @@ pub fn run_with_target(module: &mut Module, level: u8, has_vnni: bool, vec_bits:
     }
 }
 
-// ===== LICM =====
+// LICM
 //
 // 根因链（对应 `f(n){int s=0;while(n>0){s+=n;n--;}return s;}` 在 -O2 死循环）：
 //   1. `Stmt::While` 分支调用 LICM 时把 `loop_var` 传成 `None`（For 分支传归纳变量名）；
@@ -339,7 +339,7 @@ fn licm_loop(
     ctx: &LicmCtx,
 ) -> Vec<BlockItem> {
     // 先处理体内更内层的循环：它们的外提项落在体内正确位置上，随后的栅栏扫描看到
-    // 的才是"即将真正执行"的体，判据不会用到已被搬走的东西。
+    // 才是"即将真正执行"的体，判据不会用到已被搬走的东西。
     if let Stmt::Block { b, .. } = body {
         licm_block(b, ctx);
     }
@@ -463,7 +463,7 @@ fn hoistable_item(item: &BlockItem, scan: &NameScan, ctx: &LicmCtx) -> bool {
         return false;
     };
     // 作用域安全（根因 4）：只有"全函数唯一一次声明、且不与参数/全局/函数名同名"
-    // 的局部才能外提 —— 此时循环外不可能有合法代码引用它，把它移到循环前不改变
+    // 局部才能外提 —— 此时循环外不可能有合法代码引用它，把它移到循环前不改变
     // 任何既有名字绑定，也不需要改名（改名会新增栈槽，扰动"顺序单一真源"）。
     if ctx.decl_count(name) != 1 {
         return false;
@@ -608,7 +608,7 @@ fn type_has_vla(ty: &Type) -> bool {
     }
 }
 
-// ---- 名字收集（For / While / Do 与函数级扫描共用）-----------------------------
+// 名字收集（For / While / Do 与函数级扫描共用）
 
 fn scan_block(s: &mut NameScan, b: &Block, site: Site) {
     for item in &b.items {
@@ -961,7 +961,7 @@ fn root_object_name(e: &Expr) -> Option<String> {
     }
 }
 
-// ===== 循环展开 =====
+// 循环展开
 
 fn unroll_block(block: &mut Block, max_trip: usize) {
     let mut out = Vec::new();
@@ -1378,7 +1378,7 @@ fn is_inc_step(step: &Expr, ivar: &str) -> bool {
     }
 }
 
-// ===== 向量循环向量化 =====
+// 向量循环向量化
 
 fn vectorize_block(block: &mut Block, has_vnni: bool, vec_bits: u32) {
     let mut out = Vec::new();
@@ -1725,7 +1725,7 @@ fn detect_simple_for(
     }
 }
 
-// ===== P10. 循环分块 (Loop Tiling / Blocking) =====
+// 循环分块 (Loop Tiling / Blocking)
 //
 // 旧实现 (`generate_tiled_loop`) 对**单个** for 循环做「外层按 tile 跳、内层
 // `for (int j = 0; j < ts; j++)` + 把体内 `i` 文本替换成 `ii + j`」, 是一台静默误编译器:
@@ -2013,7 +2013,7 @@ fn try_tile_nest(
 ///
 /// 所有新建节点的类型/字面量都从**原循环节点** clone 而来 (见
 /// [`tile_detect_counted`] 的理由): 块索引 `tj` 复用内层声明的类型与「初始化为 0」
-/// 的常量节点。
+/// 常量节点。
 fn build_blocked_nest(
     outer: &(crate::ast::VarDecl, Expr, Expr),
     inner: &(crate::ast::VarDecl, Expr, Expr),
@@ -2143,7 +2143,7 @@ fn build_blocked_nest(
     stmt_for(odecl.clone(), outer_cond.clone(), ostep.clone(), tj_loop)
 }
 
-// ===== P7. 自动并行化标注 =====
+// 自动并行化标注
 
 /// 检测可并行化的 for 循环并添加 `#pragma omp simd` 标注。
 /// 通过插入注释式标注 (asm volatile) 告知后端。
@@ -2248,7 +2248,7 @@ fn expr_has_call(e: &Expr) -> bool {
     }
 }
 
-// ===== 工具函数 =====
+// 工具函数
 
 fn make_ident(name: &str, span: &Span) -> Expr {
     Expr::Ident {
@@ -2831,7 +2831,7 @@ mod tile_equiv_tests {
     /// 未被屏蔽的 `break` 原本跳出内层循环后**直接进下一轮外层**, 现在却还要把
     /// `tj` 往上推剩下的块 ⇒ 多跑本不该跑的迭代。判决性实测 (本轮在 worktree 里把
     /// 本闸门改写成 `if false && …` 后重编译): `for(i<6)for(j<5){if(j==2)break;acc++;}`
-    /// 的 `acc` 在 gcc -O0 与 dcc -O0 都是 **12**, 而在 dcc -O3 得 **18**
+    /// `acc` 在 gcc -O0 与 dcc -O0 都是 **12**, 而在 dcc -O3 得 **18**
     /// (每轮外层多跑了一个 `tj=4` 块里的 1 次) —— 闸门接回后三档均为 12。
     ///
     /// 同时必须证明这不是一刀切拒分: 被更内层循环接住的 `break` 仍然可以分段

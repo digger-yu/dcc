@@ -1,16 +1,16 @@
-// src/visit_set.rs —— 类型图遍历的「访问集」（W41/W42）。
+// src/visit_set.rs —— 类型图遍历的「访问集」。
 //
-// 背景：仓里有三套同义实现，各自维护 `HashSet<usize>`（键是 `Arc::as_ptr`）：
+// 仓里有三套同义实现，各自维护 `HashSet<usize>`（键是 `Arc::as_ptr`）：
 //   * `func_setup::collect_free_idents_type{,_seen}` —— 需要 `stack` + `done` 两道闸；
 //   * `LateNeed::ty_seen` —— 只需要 insert-only 去重；
 //   * `ssa::passes::walk_type_refs` —— 同样只需要 insert-only 去重。
-// 本模块把「进入时判环/判重」的**顺序**收敛到一处，避免三份实现哪天各写各的。
+// 本模块把「进入时判环/判重」的顺序收敛到一处，避免三份实现各写各的。
 //
-// W42（每根作用域）：一个 `VisitSet` 实例只服务**一个根**，不得跨声明共享。
+// 每根作用域：一个 `VisitSet` 实例只服务一个根，不得跨声明共享。
 // 理由不是性能而是产物稳定：变量槽按首次出现顺序分配（`func_setup.rs` 的
 // `pre_alloc_one` 调用序列），跨根去重会改变「某个类型第一次被看到」的先后，
 // 从而改变 `var_map` 的插入序与 `var_bytes`、整个帧 —— 那是行为变更。
-// 因此所有调用点都在**每个根（每个声明/类型）内部**新建实例；本约束由
+// 所有调用点都在每个根（每个声明/类型）内部新建实例；本约束由
 // `tests::instances_are_scoped_to_one_root` 钉死。
 
 use std::collections::HashSet;
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(vs.enter(9), Visit::Done);
     }
 
-    /// W42：实例作用域是「一个根」。同一个键在两个根的实例里都必须判 First，
+    /// 实例作用域是「一个根」。同一个键在两个根的实例里都必须判 First，
     /// 否则跨根共享会改变首次出现顺序（进而改变变量槽序与帧）。
     #[test]
     fn instances_are_scoped_to_one_root() {

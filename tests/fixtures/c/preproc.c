@@ -1,4 +1,4 @@
-/* M1.3: preprocessor - macro expansion, conditional compilation, include paths */
+/* preprocessor - macro expansion, conditional compilation, include paths */
 #define VERSION 2
 #define STR(x) #x
 #define XSTR(x) STR(x)

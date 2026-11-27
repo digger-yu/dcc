@@ -575,7 +575,7 @@ fn asm_register_binding_owns_its_register() {
 }
 
 /// 内联汇编的 clobber 名单是「本条 asm 之后这些号的内容不保证」的宣告：谁此刻正把值
-/// 放在那儿，谁就必须被保住（P12 Phase 5.2a）。
+/// 放在那儿，谁就必须被保住。
 ///
 /// 两类主人各自只在某些档位坏：变量的家只在 -O2/-O3 存在（自动分配发生在 SSA 管线里），
 /// 而表达式栈机的溅出槽与档位无关 —— 修前实测 `-O0` 就坏。所以逐档与 gcc 对照。
@@ -655,7 +655,7 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
 
 /// 守护把 `%rsp` 在 asm 体内下推 8×N 字节，而本后端要求「体内每个 call 点 rsp ≡ 0 (mod 16)」：
 /// `emit/stmt.rs` 里 pr44575 的教训就是跳调用多压 8 字节让 libc 的 `movaps` 当场崩。所以
-/// 奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不得配（P12 Phase 5.2a）。
+/// 奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不得配。
 ///
 /// 注意守护有**两条通道**（见 `temp_across_clobber` 的注释）：栈机通道把被毁号 push/pop
 /// 守住（改 %rsp，需要上述补偿）；SSA 通道把值留在帧槽、asm 之后才落回（**不改 %rsp**，
@@ -762,7 +762,7 @@ fn asm_clobber_guard_keeps_call_sites_aligned() {
 
 /// 跳得出的 `asm goto` 守不住一个正被它毁掉的号 ⇒ 必须点名（E0317）：既不能静默给错值，
 /// 也不能插一对「跳走那条路永远不执行」的 push/pop（那会把 `%rsp` 永久下推，后续每个
-/// call 点都错位）。P12 Phase 5.2a 的边界。
+/// call 点都错位）。该判据的边界。
 ///
 /// 今天能走到这条判据上的只有用户自己写的 `register asm("rbx")` + 同一函数里
 /// `::: "rbx"` 的 `asm goto`：溅出槽已由函数入口的 `ban_escaping_asm_regs` 移出池，
@@ -957,7 +957,7 @@ fn register_asm_binding_is_only_pinned_where_asm_can_observe_it() {
     }
 }
 
-/// 内联 asm 的操作数落进 callee-saved 号时，那个号必须登记回占用真源（Phase 6.1）：
+/// 内联 asm 的操作数落进 callee-saved 号时，那个号必须登记回占用真源：
 /// 否则序言那条保存会被 `patch_callee_saves` 改成 nop，本函数毁掉**调用者**存在 %rbx 里的
 /// 值（固定约束 `"b"` 这条通路）；而操作数多于九个 caller-saved 号时，旧实现会「复用已发出
 /// 的号」（十个 `"=r"` 输出实测得 64，第十个落在第一个的家上）。
@@ -1078,7 +1078,7 @@ fn asm_output_on_indexed_lvalue_is_written_back() {
 /// 编得出来、也跑得起来，唯一的行为后果就是「写到了别人的位段上」。
 ///
 /// 历史上 -O2/-O3 另有一个与本夹具无关的既有缺陷（跨 `noinline` 调用的全局写被丢），
-/// 当时由一条 xfail 用例单独钉住。那条缺陷已随 §5.11 的 SSA 输出一族修好：
+/// 当时由一条 xfail 用例单独钉住。那条缺陷已随 SSA 输出一族修好：
 /// `InlineAsm::output_vars` 计入 `non_propagatable_names` 的版本普查后，asm 前面对
 /// 同一基名的写不再被当成无读者的死存储。按 xfail 自己留的话（「若已修好，请把本用例
 /// 并进上面那条绿灯对照」），四个档位现在全部并进来。
@@ -1336,7 +1336,7 @@ fn s_output_roundtrips_through_gas_for_small_vector() {
 /// 静态检查全绿，只有真的跑去读那个地址才炸。现场是内核 `native_load_tr_desc()`
 /// 的 `asm volatile("ltr %w0"::"q" (GDT_ENTRY_TSS*8))`：编成 `ltr (%rax)` 后
 /// PVH 启动读线性地址 0x40，在 `cpu_init_exception_handling+0xe50` 以 #DF 收场
-/// （报告 §5.19）。同一种错法在 `rdfsbase`/`rdgsbase` 家族里也在。
+/// 同一种错法在 `rdfsbase`/`rdgsbase` 家族里也在。
 ///
 /// 判据是 GAS：它的编码（包括 `str`/`sldt` 要 0x66、`ltr`/`lldt`/`verr`/`verw`
 /// 不要）就是约定，而且它同时也把“无意义的空 REX”钉住 —— 空 0x40 不改变语义，
@@ -1430,7 +1430,7 @@ fn descriptor_and_fsgsbase_register_forms_match_gas_encoding() {
     let _ = fs::remove_file(&text_obj);
 }
 
-/// `lock cmpxchg16b %[ptr]`（`0F C7 /1`）的两个判据（报告 §5.20）：
+/// `lock cmpxchg16b %[ptr]`（`0F C7 /1`）的两个判据：
 ///
 ///   1. **REX.W 决定是不是 16 字节形式**：不带 W 的 `0F C7 /1` 是 cmpxchg8b
 ///      （比较 EDX:EAX、交换 8 字节），带 W 才是 cmpxchg16b（RDX:RAX、16 字节）。
@@ -1475,7 +1475,7 @@ fn cmpxchg16b_double_is_rexw_and_avoids_fixed_regs() {
     assert!(s.status.success(), "-S compile stderr: {}", String::from_utf8_lossy(&s.stderr));
 
     // `-S` 文本单独查一档：内存操作数必须带 `%`（`(%r12)` 而非 `(r12)`）。
-    // 少了它就是符号 `r12`，GAS 报 undefined symbol —— §5.20 的文本路径缺陷。
+    // 少了它就是符号 `r12`，GAS 报 undefined symbol —— 文本路径缺陷。
     let asm_text = fs::read_to_string(&asm_path).unwrap_or_default();
     let text_cmpxchg: Vec<&str> = asm_text
         .lines()
@@ -1554,7 +1554,7 @@ fn cmpxchg16b_double_runtime_matches_gcc() {
     );
 }
 
-/// 池耗尽时地址 scratch 借号 + `push`/`pop`（报告 §5.43 #45）：四个池号全被活值
+/// 池耗尽时地址 scratch 借号 + `push`/`pop`：四个池号全被活值
 /// 占着时，旧实现兜底 `return 12` 静默复用持有 `disk` 的 `%r12`，内核
 /// `__blk_mq_alloc_disk` 于是返回 `disk+0x160`，boot 在 `add_disk_fwnode` 读
 /// `disk->queue` 时 #PF（address 0x10）。
@@ -1629,7 +1629,7 @@ fn asm_mem_scratch_borrows_when_pool_exhausted() {
 }
 
 /// 池耗尽且四个号都被同一条 asm 的 clobber 点名 → 没有可借的号：必须 fail-closed
-/// （E0311，不出对象），而不是静默退回某个活值号给出错值（报告 §5.43 #45）。
+/// （E0311，不出对象），而不是静默退回某个活值号给出错值。
 #[test]
 fn asm_mem_scratch_pool_exhaustion_fails_closed() {
     let source = include_str!("../fixtures/asm/asm_mem_scratch_exhausted.c");
@@ -2164,7 +2164,7 @@ fn asm_extended_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// M13.1: asm 约束扩展 (含 XMM "x" 输入 prepare + 写回)
+/// asm 约束扩展 (含 XMM "x" 输入 prepare + 写回)
 #[test]
 fn asm_constraints_ext_compiles_and_runs() {
     let source = include_str!("../fixtures/asm/asm_constr.c");
@@ -2233,7 +2233,7 @@ fn asm_paravirt_boot_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// 完整指令子集 (M13): AVX/AVX2/AVX-VNNI + AES-NI/SHA + FMA/F16C + TSX + AMX
+/// 完整指令子集 AVX/AVX2/AVX-VNNI + AES-NI/SHA + FMA/F16C + TSX + AMX
 #[test]
 fn asm_avx_aes_fma_tsx_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_avx.c");
@@ -2283,7 +2283,7 @@ fn asm_bmi_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: 操作数模式补全 — 所有新加的操作数组合
+/// 操作数模式补全 — 所有新加的操作数组合
 #[test]
 fn asm_operand_patterns_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_operand_patterns.c");
@@ -2293,7 +2293,7 @@ fn asm_operand_patterns_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: 远跳转/远调用 — 所有远跳转指令
+/// 远跳转/远调用 — 所有远跳转指令
 #[test]
 fn asm_far_jumps_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_far_jumps.c");
@@ -2303,7 +2303,7 @@ fn asm_far_jumps_compiles_without_nop_fallback() {
     assert!(!stderr.contains("emitted as nop"), "unexpected mini-asm nop fallback: {stderr}");
 }
 
-/// Phase 2: GlobalAsm/asm goto 残余 — 所有间接跳转/段前缀组合
+/// GlobalAsm/asm goto 残余 — 所有间接跳转/段前缀组合
 #[test]
 fn asm_global_asm_compiles_without_nop_fallback() {
     let source = include_str!("../fixtures/asm/asm_global_asm.c");
@@ -2528,7 +2528,7 @@ fn asm_seg_prefix_and_modifiers_runtime() {
     assert_eq!(rc, 0, "seg prefix + modifiers runtime check failed");
 }
 
-// ---------- byte-level asm 断言 ----------
+// byte-level asm 断言
 
 /// byte-level asm: 对 Linux legacy mini-asm 指令增加反汇编/字节级断言.
 /// 验证 `nop` 指令编码为单字节 0x90 且反汇编还原为 nop.
@@ -2688,7 +2688,7 @@ fn flag_clobber_frame() {
     let _ = fs::remove_file(&exe);
 }
 
-// =================== 内联 asm clobber 完整支持 ===================
+// 内联 asm clobber 完整支持
 
 /// 内联 asm clobber 完整支持: cc/memory/x87/xmm/GP 寄存器 clobber
 #[test]
@@ -2800,11 +2800,9 @@ fn asm_per_insn_debug_insn_entries() {
     }
 }
 
-// =====================================================================
-// M3 milestone tests
-// =====================================================================
+// milestone tests
 
-/// M3.1: inline assembly - asm volatile, register constraints,
+/// inline assembly - asm volatile, register constraints,
 /// memory clobber, multiple outputs.
 #[test]
 #[cfg(unix)]
@@ -2894,7 +2892,7 @@ fn asm_dead_code_elimination() {
     assert_eq!(code, 0, "asm dce checks failed (exit={code})");
 }
 
-// =================== Section 11: asm test coverage gaps ===================
+// Section 11: asm test coverage gaps
 
 /// asm goto 输出约束跨 fall-through / jump 路径写回验证
 #[test]
@@ -3118,9 +3116,7 @@ fn asm_non_x86_backend_c_mode_no_panic() {
     }
 }
 
-// ============================================================================
 // Non-x86 inline asm — -S text preservation and -c warning diagnostics
-// ============================================================================
 
 /// Non-x86 -S: global asm text is preserved in assembly output
 #[test]
@@ -3381,7 +3377,7 @@ int main(void) {
     assert_eq!(rc, 0, "asm with memory clobber must survive O3, got rc={rc}");
 }
 
-// ===== Commit 5: ARM64 NEON SIMD =====
+// Commit 5: ARM64 NEON SIMD
 
 #[test]
 fn aarch64_neon_asm_basic() {
@@ -3545,9 +3541,7 @@ fn asm_empty_template_minimal_stays_transparent_across_tu() {
     assert_eq!(rc, 7, "空 asm 模板不得改变可观测行为: main 应返回 7");
 }
 
-// ============================================================================
 // --asm-fallback=gas|error — TU 级 GAS 透传降级 (双模式架构方案的落地验证)
-// ============================================================================
 //
 // 判据链: 后端只**记录**"这行编不出来"这个事实 (CommonImage.asm_passthrough),
 // 报错还是降级由 codegen::emit() 按 --asm-fallback 单点决定, 产物形态由 Emitted
@@ -3905,9 +3899,7 @@ fn cross_msr_mrs_is_hard_error_not_silent_nop() {
     let _ = fs::remove_file(&obj);
 }
 
-// ============================================================================
 // 语句位置内联汇编必须真的落进目标文件 (交叉后端曾整条丢弃)
-// ============================================================================
 
 /// 回归 (P0): aarch64 / riscv64 的 `Stmt::Expr` 分支原先只看 `ir.expressions`,
 /// 而 `__asm__` 在 IR 里没有对应形态 —— 于是**语句位置的内联汇编被整条静默丢掉**
@@ -3916,7 +3908,7 @@ fn cross_msr_mrs_is_hard_error_not_silent_nop() {
 #[test]
 #[cfg(unix)]
 fn cross_statement_position_inline_asm_lands_in_object() {
-    // 四个交叉 objdump 一个都没有 (非开发机): 按 G1 同款约定跳过而不失败。
+    // 四个交叉 objdump 一个都没有 (非开发机): 按同款约定跳过而不失败。
     // CI 的 test job 装齐了交叉 binutils, 门禁在那里真跑 (`ran > 0` 反假绿),
     // 不存在「缺包却静默通过」; 开发机只要有一个交叉 objdump 就照常判定。
     let any_cross_objdump = [
@@ -3980,7 +3972,7 @@ fn cross_statement_position_inline_asm_lands_in_object() {
 #[test]
 #[cfg(unix)]
 fn cross_register_output_asm_lands_in_object() {
-    // 判据工具 `aarch64-linux-gnu-objdump` 缺失 (非开发机) 时按 G1 同款约定
+    // 判据工具 `aarch64-linux-gnu-objdump` 缺失 (非开发机) 时按同款约定
     // 跳过而不失败; CI 的 test job 装齐了交叉 binutils, 门禁在那里真跑
     // (`ran > 0` 反假绿), 不存在「缺包却静默通过」。
     if Command::new("aarch64-linux-gnu-objdump")
@@ -4026,7 +4018,7 @@ fn cross_register_output_asm_lands_in_object() {
     let _ = fs::remove_file(&obj);
 }
 
-/// 非法寄存器名必须是**错误**，不能静默把对象丢掉（P12 Phase 4.1d）。
+/// 非法寄存器名必须是**错误**，不能静默把对象丢掉。
 ///
 /// 改前的实测行为：`register long gv asm("nosuchreg");` 退出码 0，而产物里 `gv` 出现
 /// **0 次** —— 收集全局时 `continue` 让它不进 .data/.bss，符号表又判 `register_name.is_some()`
@@ -4132,7 +4124,7 @@ fn asm_text_call_keeps_static_func_source_name_at_all_levels() {
 ///   * 警告不得改变产物，也不得让编译失败（两侧同一份源都 rc=0，且都能跑对）。
 ///
 /// 这条判据之前不存在：修之前 dcc 对同一个构造零诊断，也就是「寄存器跨不过调用」这件事
-/// 只有编译器知道（`docs/p12-physreg-spill-design.md` §11.29）。
+/// 只有编译器知道（`docs/p12-physreg-spill-design.md`）。
 #[test]
 #[cfg(unix)]
 fn global_register_binding_on_call_clobbered_reg_warns_like_gcc() {
@@ -5210,7 +5202,7 @@ m16_i386_branch:
     );
 }
 
-/// C 输入的 `-m16` 由 x86-16 后端产出 ELF32/EM_386 对象（W46–W48）；
+/// C 输入的 `-m16` 由 x86-16 后端产出 ELF32/EM_386 对象；
 /// `-m32` 仍无后端，必须**硬错** E0319 且不留半截产物。
 #[test]
 fn m16_c_input_emits_elf32_and_m32_still_hard_errors() {
@@ -5412,7 +5404,7 @@ int main(void) { return use(); }
 
 /// `asm("testb %2,%1" : "=@ccnz" : "m"(byte), "i"(mask))` 必须编成 `F6 /0 ib`。
 ///
-/// 缺陷现场：内核 `arch/x86/include/asm/bitops.h` 的 `constant_test_bit_acquire()`
+/// 内核 `arch/x86/include/asm/bitops.h` 的 `constant_test_bit_acquire()`
 /// 就是这条 asm（`=@ccnz` 输出 + `"m"` 字节内存输入）。dcc 对 `bits == 8` 仍发
 /// `F7`（TEST r/m32, imm32），却只写 1 字节立即数 —— x86 解码时把后续 3 字节指令
 /// 当 imm32 吞掉，紧跟的 `push %rax / setne / movzx / store / pop` 整体左移。
@@ -5472,7 +5464,7 @@ fn byte_test_asm_emits_f6_not_f7() {
 }
 
 /// `asm("cmpb $7, (%1)")` / `asm("cmpb %2, (%1)")`：8 位比较必须发
-/// `80 /7 ib` 与 `38 /r`。缺陷现场：`emit_asm_alu` 的 mem 形态一律 `0x03/0x01 + op*8`
+/// `80 /7 ib` 与 `38 /r`。`emit_asm_alu` 的 mem 形态一律 `0x03/0x01 + op*8`
 /// （32/64 位），且 `cmp mem, imm8` 走 `0x83 /7`，字节比较于是被当成 dword 比较
 /// （产物里 `cmpb` 直接消失）；若再次回归，这里会看到 `cmpq $0x7`。
 #[test]
@@ -5802,7 +5794,7 @@ fn indirect_branch_without_retpoline_flag_stays_plain() {
 }
 
 /// 「内联展开在**死臂**里留下的标号不该挡住恒假支塌缩」的产物级双向判据
-/// （夹具 `asm_goto_label_in_dead_branch.c`，§5.0o）。
+/// （夹具 `asm_goto_label_in_dead_branch.c`）。
 ///
 /// 为什么单独一条：内核 `static_branch_unlikely()`/`DO_ONCE()` 的取支那一臂里坐的是带
 /// `asm goto` 的 `__always_inline`（`arch_static_branch_jump()`），展开后 `l_yes` 被改名成
@@ -5894,7 +5886,7 @@ fn asm_goto_label_defined_in_dead_block_survives_const_if_folding() {
     }
 }
 
-/// `call *%[opptr]` 的**字节形状**（报告 §5.32）：x86 alternatives 的
+/// `call *%[opptr]` 的**字节形状**：x86 alternatives 的
 /// `ALT_FLAG_DIRECT_CALL` 替换器 `alt_replace_call()` 只认 `ff 15 disp32`
 /// （`instrlen == 6`），否则 `BUG()`。
 ///
@@ -6064,7 +6056,7 @@ fn asm_imm_offsetof_constant_survives_ssa() {
 
 /// 传统 SSE 双操作（pshufb / aesenc / sha* / pabs* / pmovzx*）必须发非 VEX 编码。
 ///
-/// 缺陷现场：这些助记符统一走 `emit_asm_vex_2op`，产物是
+/// 这些助记符统一走 `emit_asm_vex_2op`，产物是
 /// `c4 e2 79 00 e3`（VEX.128 vvvv=1111 的 vpshufb）。结果虽然等价，但指令
 /// 变成 AVX 指令 —— 内核在 SSSE3/AES-NI 运行时探测后才调用它们，在只有
 /// SSSE3 没有 AVX 的 CPU 上（Core 2 / Westmere）会直接 #UD。
@@ -6302,8 +6294,8 @@ void set_imm16(struct tss *t) {
     let _ = fs::remove_file(&obj);
 }
 
-// ---- 内联汇编「符号位移 + 寄存器基址」的编码（`sym(%rax)` / `16+sym(%rax)` /
-// `sym(,%rdi,8)`）----
+// 内联汇编「符号位移 + 寄存器基址」的编码（`sym(%rax)` / `16+sym(%rax)` /
+// `sym(,%rdi,8)`）
 //
 // 这类操作数的地址是「符号的**绝对地址**(R_X86_64_32S) + base + index*scale」，
 // 绝不是 RIP 相对。旧解析把符号位移一律折成 `SymDisp`（只发 PC32 + `(%rip)`），

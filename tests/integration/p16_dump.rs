@@ -1,10 +1,10 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== P16 诊断转储的聚合类型有界性 =====
+// 诊断转储的聚合类型有界性
 //
 // `ivtv-mailbox.c` 被 OOM killer 杀掉（单进程 10 GiB 分配失败）的根因不是流水计划
 // 本身，而是**把聚合类型当树打印**：内核的具名聚合是一张共享 DAG，派生 `Debug`
-// 逐层展开字段表，宽度按层数相乘。P16 有两处踩在它上面：
+// 逐层展开字段表，宽度按层数相乘。软件流水有两处踩在它上面：
 //   * `apply_into` 的「区域未变」判据曾经用 `format!("{:?}", kind)` 逐条比较；
 //   * `DCC_PIPE_DUMP` 的计划转储 / `DCC_SSA_IR_DUMP` 的 IR 转储会打印节点类型。
 // 前者改为逐变体比较（不分配字符串），后者由 `Type` 的**有界** `Debug` 兜住。
@@ -45,7 +45,7 @@ fn p16_dump_bounds_shared_aggregate_types() {
     assert!(out.status.success(), "夹具编译失败：{}", String::from_utf8_lossy(&out.stderr));
     assert!(
         dump.contains("fn invalidate header=for.body"),
-        "P16 没有接受该循环（可观测面丢失）：\n{dump}"
+        "没有接受该循环（可观测面丢失）：\n{dump}"
     );
     // 关键判据：旧实现把 `struct dev` 展开成 198 MB（2^16 个叶节点）；有界 Debug
     // 只输出 `<N fields>` 摘要，转储应只随节点数增长。

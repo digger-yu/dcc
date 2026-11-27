@@ -167,7 +167,7 @@ impl ArmCodegen {
                     *volatile,
                 );
             },
-            // M25: __builtin_va_arg(ap, T) — 从保存区顺序读取变参
+            // __builtin_va_arg(ap, T) — 从保存区顺序读取变参
             Expr::VaArg { ap, ty, .. } => {
                 let is_float = matches!(
                     ty,

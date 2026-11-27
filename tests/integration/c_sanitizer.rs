@@ -506,7 +506,7 @@ fn hwasan_software_tag_path() {
     );
 }
 
-// ---------- unknown sanitizer ----------
+// unknown sanitizer
 
 /// unknown sanitizer: 未知 sanitizer/coverage 名称的负向诊断测试.
 /// dcc 应输出明确 unsupported sanitizer 诊断并拒绝产生目标文件.
@@ -630,7 +630,7 @@ fn sanitizer_host_link_adds_runtime_flags() {
     assert!(run.status.success(), "runtime status: {:?}", run.status.code());
 }
 
-// ====== M27: Linux FORTIFY __builtin___*_chk 链接行为 ======
+// Linux FORTIFY __builtin___*_chk 链接行为
 /// Linux FORTIFY: __builtin___memcpy_chk 应剥离前缀链接到 __memcpy_chk
 #[test]
 #[cfg(unix)]
@@ -658,7 +658,7 @@ fn m27_fortify_memcpy_chk_links_correctly() {
     );
 }
 
-/// M25 增量: PCH (预编译头) 集成测试. 验证 -fpch-create 与
+/// PCH (预编译头) 集成测试. 验证 -fpch-create 与
 /// -fpch-include 两条路径能端到端工作:
 /// 1. 编译 preamble.c 头引用 + 函数体, 用 -fpch-create 生成 PCH.
 /// 2. 编译 main.c 用 -fpch-include 加载 PCH, 验证头宏/typedef
@@ -849,7 +849,7 @@ fn pch_create_preproc_error_warns_without_pch() {
     let _ = fs::remove_file(&object_path);
 }
 
-/// P1.2: VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
+/// VLA bound UBSAN trap. 编译带 VLA 的代码, 验证
 /// 生成的汇编中插入 `call __ubsan_handle_vla_bound_not_positive`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -896,7 +896,7 @@ int main(void) { return f(4); }
     );
 }
 
-/// P1.3: Null deref UBSAN trap. 编译通过指针解引用的代码,
+/// Null deref UBSAN trap. 编译通过指针解引用的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_type_mismatch_v1`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -934,7 +934,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// P1.4: Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
+/// Float-cast UBSAN trap. 编译 float→int 强制转换的代码,
 /// 验证生成的汇编中插入 `call __ubsan_handle_float_cast_overflow`
 /// (LLVM compiler-rt 符号名). runtime 时用户需链接 ubsan
 /// runtime, dcc 只 emit 调用. 测试只验证编译路径
@@ -972,7 +972,7 @@ int main(void) { return f(3.14); }
     );
 }
 
-/// P1.5: user-mode ThreadSanitizer path. 编译 TSan-only 代码
+/// user-mode ThreadSanitizer path. 编译 TSan-only 代码
 /// (`-fsanitize=thread`, 不启 address), 验证生成的汇编中插入
 /// libtsan-compatible `__tsan_readN`, 而不是走 KASAN runtime。
 #[test]
@@ -1014,7 +1014,7 @@ int main(void) { int x = 42; return f(&x); }
     );
 }
 
-/// M3.10: Stack canary (-fstack-protector) support.
+/// Stack canary (-fstack-protector) support.
 /// Tests canary prologue/epilogue with ET_EXEC inline exit on failure.
 #[test]
 #[cfg(unix)]
@@ -1109,9 +1109,7 @@ fn pch_negative_write_failure_snapshot() {
     assert!(!pch.exists(), "PCH file should not be created on write failure");
 }
 
-// ============================================================================
 // depfile/fixdep tests (spaces, backslashes, escaped paths, -MP phony)
-// ============================================================================
 
 /// fixdep 反解析: 路径含空格 (GCC 转义格式) 应正确还原
 #[test]
@@ -1240,7 +1238,7 @@ int func(void) {
     let _ = fs::remove_file(&obj_path);
 }
 
-// ----- Incremental compilation (-fcached) tests -----
+// Incremental compilation (-fcached) tests
 
 #[test]
 fn incremental_first_compile_produces_object() {
@@ -1899,7 +1897,7 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // ---- 1) .gcno / .gcovrt.c 产物与内容 ----
+    // 1) .gcno / .gcovrt.c 产物与内容
     let gcno = fs::read(dir.join("profile_gcov.gcno")).expect("应产出 .gcno");
     assert!(dir.join("profile_gcov.gcovrt.c").exists(), "应产出配对的 gcov 运行时 C");
     assert!(dir.join("profile_gcov.o").exists(), "应产出插桩目标文件");
@@ -1916,7 +1914,7 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         return;
     }
 
-    // ---- 2) 链接运行时并运行: 语义不变, 退出码 == square(3) ----
+    // 2) 链接运行时并运行: 语义不变, 退出码 == square(3)
     let link = Command::new("cc")
         .current_dir(&dir)
         .args([
@@ -1944,7 +1942,7 @@ fn gcov_profile_fixture_emits_gcno_and_counts_blocks() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    // ---- 3) 解析 .gcda 的逐函数 counter ----
+    // 3) 解析 .gcda 的逐函数 counter
     let gcda = fs::read(dir.join("profile_gcov.gcda")).expect("运行后应产出 .gcda");
     assert_eq!(&gcda[0..4], &[0x61, 0x64, 0x63, 0x67], ".gcda magic 应为 'gcda'");
     assert!(gcda.len() > 24, ".gcda 太短: {}", gcda.len());

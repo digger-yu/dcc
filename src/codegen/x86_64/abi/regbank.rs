@@ -2,7 +2,7 @@
 //
 // 寄存器占用的**唯一真源**。
 //
-// 为什么要有这个对象：`docs/p12-physreg-spill-design.md` §3 的 H4 —— 在引入本类型之前，
+// 设计见 `docs/p12-physreg-spill-design.md`。在引入本类型之前，
 // 「谁占着哪个物理寄存器」这件事在后端有四套各自维护的判据：
 //   1. `Codegen::reg_bindings`  ——  名字 → (号, 声明类型)，只回答「谁住在这儿」；
 //   2. `Codegen::reg_allocated`  ——  u8 位图，表达式溅出池的发号依据；
@@ -13,17 +13,17 @@
 //
 // 本类型把 2/3 的**含义**收进来（两个位图现在是这里的私有字段），并把 4 的初始集合
 // 由 `owned_gp()` 一次性给出。1（名字→号）仍然留在 `reg_bindings`：那是「谁住在这儿」
-// 的映射，不是「哪个号不能再发出去」的占用判断；但每一次绑定都必须 `claim()` 进来，
+// 映射，不是「哪个号不能再发出去」的占用判断；但每一次绑定都必须 `claim()` 进来，
 // 于是「绑定的号一定被钉住」由类型而不是由调用点的自觉维持。
 //
-// 分 bank：§6 的 Q3 决定 Location 的号按 bank 解释（GP / XMM / x87），本类型先只对
+// 分 bank：Location 的号按 bank 解释（GP / XMM / x87），本类型先只对
 // GP 的 callee-saved 池建立占用模型 —— 那是今天自动分配唯一能碰的四个号
-// （`rbx/r12/r14/r15`，`r13` 是帧基址）。caller-saved 与 XMM/x87 的占用模型是
-// Phase 5 的事（设计 §6 D4：必须排在干涉表之后），`pool_for_bank` 对它们返回空集。
+// （`rbx/r12/r14/r15`，`r13` 是帧基址）。caller-saved 与 XMM/x87 的占用模型
+// 必须排在干涉表之后，`pool_for_bank` 对它们返回空集。
 
 use std::collections::HashSet;
 
-/// 寄存器编号的**通道**。编号域是分 bank 的（§6 Q3），而这件事的定义只有一份：
+/// 寄存器编号的**通道**。编号域是分 bank 的，而这件事的定义只有一份：
 /// 它住在中立类型层（`crate::location::RegBank`），因为「一个值的家在哪条通道」既要被
 /// 分配器写、也要被后端解释，分两处定义就一定会漂移。本后端只做一个本地别名。
 ///
@@ -35,30 +35,30 @@ pub type Bank = crate::location::RegBank;
 
 /// 自动分配可用的 callee-saved GP 池。**下标即位序**：`bit i` 归属 `POOL[i]`。
 /// 这个顺序同时是序言/尾声四条保存的顺序（见 `emit/func_setup.rs::emit_func_epilogue`
-/// 的 `callee_save_patch_sites` 与 bit 0x01/0x02/0x04/0x08），换序就是换产物。
+/// `callee_save_patch_sites` 与 bit 0x01/0x02/0x04/0x08），换序就是换产物。
 const POOL: [u8; 4] = [3, 12, 14, 15]; // rbx, r12, r14, r15
 
-/// 表达式求值的**落点寄存器**（`docs/p12-physreg-spill-design.md` §7 Phase 5.1 前置一）。
+/// 表达式求值的**落点寄存器**（见 `docs/p12-physreg-spill-design.md`）。
 ///
 /// 这是「结果恒在 %rax」那条发射约定的**唯一出处**。以前它以内联字面量 `0` 的形式
 /// 抄在了 252 个调用点上（实测 `grep -rE 'gen_expr\([^)]*, 0\)'`），而抄本不能回答
-/// 任何一个 P12 必须回答的问题：一个值现在到底在哪个寄存器里？基址要改就得同时改
-/// 完所有抄本（而这正是「谁也不知道自己改全了没有」的形状，与本仓 H4 同一类）。
+/// 任何一个分配器必须回答的问题：一个值现在到底在哪个寄存器里？基址要改就得同时改
+/// 完所有抄本（而这正是「谁也不知道自己改全了没有」的形状）。
 ///
 /// 名字而不是一行注释：`Self::EVAL_BASE`（`Codegen` 上的别名）就是调用点要写的东西。
 /// 与 SysV 返回值寄存器、与本后端的名字表是否一致，由下面的用例钉住（不是口头约定）。
 pub const EVAL_BASE_REG: u8 = 0; // %rax
 
-/// 二元运算**右操作数的暂存号**候选表（Phase 5.1 前置三）。
+/// 二元运算**右操作数的暂存号**候选表。
 ///
 /// 以前这个号在 `emit/expr/dispatch.rs` 里写死 `1`（连同三处 rcx 专属字节编码），意思就是
 /// 「`%rcx` 永远归暂存」—— 这条约定凌驾在占用事实上，所以把 caller-saved 号发给一个变量
 /// 当家以后，紧跟其后的求值会把那个家踩掉（实测：`a+b+c+d+e` 里 `c` 的家给 `%rcx` ⇒
-/// gcc 50 / dcc 47，设计 §11.40）。
+/// gcc 50 / dcc 47）。
 ///
 /// **候选表不在这里定义**：它就是分配器的延伸池（`src/ssa/regalloc.rs::AUTO_EXT_POOL`）。
 /// 以前两边各自列了一份同样的 5 元表，而「哪些号能暂存」与「哪些号能当家」其实是同一个
-/// 事实的两面：家把候选占满后，发射期才发现无号可暂存（实测 `E1135`，§11.47）。现在单源
+/// 事实的两面：家把候选占满后，发射期才发现无号可暂存（实测 `E1135`）。现在单源
 /// 在分配器那一侧，它同时负责「发号时必须给暂存留一个空闲候选」这条判据。
 ///
 /// 排除项（`rax` 求值基址、`rdx` 128 位返回高半、`r10` 静态链/非局部跳转、`r11` 帧寻址
@@ -102,7 +102,7 @@ impl RegBank {
 
 /// 这个 GP 号是不是**调用会被毁掉**的那一类（SysV AMD64）。
 ///
-/// 为什么需要它作为一个可问的事实（Phase 5.1 前置三的第一块）：本后端到今天为止只把
+/// 为什么需要它作为一个可问的事实：本后端到今天为止只把
 /// 「callee-saved 池」（`POOL`）当一份名单，而「跨 call 保活」需要的恰好是它的补集：
 /// 分配器选家、文件作用域 `register asm` 绑定、内联 asm 的 clobber 表，问的都是同一个问题
 /// （「这个号能不能存下一个值」），以前各自在心里背了一份。
@@ -139,13 +139,13 @@ pub struct RegBank {
     /// `release` 拒绝释放钉住的号，`owned_gp` 把它并进汇编规划器的排除集合。
     pinned: HashSet<u8>,
     /// `bit i`：`pool[i]` 被本函数某条 **`asm goto`** 列进 clobber，而那条 asm 可以把控制
-    /// 流带出「保存/恢复」守护的区间（P12 Phase 5.2a）。这种号此后不得再当临时值发出：
+    /// 流带出「保存/恢复」守护的区间。这种号此后不得再当临时值发出：
     /// 守护的一对 `push`/`pop` 只覆盖 fall-through 路径，跳走的那条路上没有 `pop`。
     /// 只在 `reset` 时回退（逐函数复位），因为「本函数里出现过这样一条 asm」是函数级事实。
     banned: u8,
-    /// **per-asm-statement 生命周期的临时 pin**：内联汇编规划器（P12 Phase 6.2）在
+    /// **per-asm-statement 生命周期的临时 pin**：内联汇编规划器在
     /// 规划单条 asm 期间，把本条 asm 发出去过的 caller-saved 号临时钉住，避免规划器
-    /// 自维护一份「本条已占用」集合（那是 H4 说的第四套判据）。
+    /// 自维护一份「本条已占用」集合（那是第四套判据）。
     ///
     /// 与 `pinned` 的区别：`pinned` 是函数级的「变量的家 / 被 register asm 钉住」，
     /// asm 编完后这些号的临时 pin **必须**通过 `release_tmp_pin` 清掉——caller-saved 号
@@ -154,7 +154,7 @@ pub struct RegBank {
     /// callee-saved 池内的号由 `claim`（置 allocated+used_by_self）永久登记，**不进**
     /// 本集合；本集合只管池外的 caller-saved 号（rax/rcx/rdx/rsi/rdi/r8-r11）。
     tmp_pinned: HashSet<u8>,
-    /// 本函数**允许**发出的池号位图（报告 §5.42 的 callee-saved 按需化）。
+    /// 本函数**允许**发出的池号位图（callee-saved 按需化）。
     ///
     /// 帧头里的保存槽数就是 `count_ones()`（`abi::layout::FramePlan::cs_slots`），
     /// 所以图外号一旦被发出去，序言就没有对应的保存指令 —— 那是静默毁调用者。
@@ -187,7 +187,7 @@ impl RegBank {
         }
     }
 
-    // ---- 位序 ↔ 号 ----------------------------------------------------------
+    // 位序 ↔ 号
 
     /// 号在池里的下标；不在池里（caller-saved、`rsp`/`rbp`/`r13`、APX 的 r16-r31）
     /// 返回 `None`。位图只有四位，池外的号**没有位可置**，这是今天能力边界的真形体。
@@ -211,7 +211,7 @@ impl RegBank {
         &self.pool
     }
 
-    // ---- 占用操作 -----------------------------------------------------------
+    // 占用操作
 
     /// 绑定即占用：把号钉住，并在它属于池时同时置 `allocated` 与 `used_by_self`。
     ///
@@ -321,7 +321,7 @@ impl RegBank {
     ///
     /// **不清 `used_by_self`** —— 这是旧 `free_callee_saved` 的行为，也必须保持：序言一
     /// 旦为某个寄存器发过保存，就不能因为「后来溅出槽归还了」而把它改成 nop，否则
-    /// 变量/调用者值的恢复会整条消失（发射时序见 §7 的 H3：序言先于函数体）。
+    /// 变量/调用者值的恢复会整条消失（发射时序见：序言先于函数体）。
     ///
     /// 被钉住的号（变量的家）不允许归还。旧实现是到 `reg_bindings` 里现查，判据等价
     /// （每个绑定点都紧跟一次 `claim`，函数入口 `reset` 后按绑定表重新 claim），但
@@ -336,7 +336,7 @@ impl RegBank {
         true
     }
 
-    // ---- per-asm 临时 pin（P12 Phase 6.2） ----------------------------------
+    // per-asm 临时 pin
 
     /// 把号临时 pin 住（本条 asm 内已发出的 caller-saved 号）。
     ///
@@ -391,13 +391,13 @@ impl RegBank {
     ///
     /// 不能用 `claim` 补：它顺带置 `allocated`/`used_by_self`，而旧代码在 naked 路径上
     /// 恰恰**不**做这件事（它靠现查 `reg_bindings` 只拿到名单）。绑定表是「谁住在这儿」
-    /// 的真源，`pinned` 必须是它的投影，而不是另一份需要人记得同步的副本。
+    /// 真源，`pinned` 必须是它的投影，而不是另一份需要人记得同步的副本。
     pub fn resync_pins<I: IntoIterator<Item = u8>>(&mut self, regs: I) {
         self.pinned.clear();
         self.pinned.extend(regs);
     }
 
-    // ---- 查询 ---------------------------------------------------------------
+    // 查询
 
     /// 溅出池的占用位图（旧 `Codegen::reg_allocated`）。
     pub fn allocated_mask(&self) -> u8 {
@@ -444,7 +444,7 @@ impl RegBank {
     }
 
     pub fn is_free(&self, reg: u8) -> bool {
-        // 池内图外号不算空闲：发出去也没有保存槽（§5.42）。
+        // 池内图外号不算空闲：发出去也没有保存槽。
         if let Some(bit) = self.bit_of(reg) {
             if self.plan_mask & bit == 0 {
                 return false;
@@ -471,7 +471,7 @@ impl RegBank {
     ///
     /// 含钉住的号（含池外的用户绑定）与溅出池正占着的号。这些号进规划器的
     /// `used_gp` 而**不进** `clobber_gp`：它们不是被本条 asm 毁掉的，asm 之后原占用者
-    /// 还要继续用（§7.17 立的那条规矩，混起来会让 clobber 名单变假）。
+    /// 还要继续用（立的那条规矩，混起来会让 clobber 名单变假）。
     pub fn owned_gp(&self) -> Vec<u8> {
         let mut out: Vec<u8> = self.pinned.iter().copied().collect();
         for i in 0..self.pool.len() {
@@ -484,7 +484,7 @@ impl RegBank {
         out
     }
 
-    // ---- 分 bank 接口 -------------------------------------------------------
+    // 分 bank 接口
 
     /// 该 bank 里「自动分配可动」的号池。GP 只有 callee-saved 四个；其余通道为空 ——
     /// 空集的含义是「本类型尚未建模」，调用方不得据此推断「这个通道没有寄存器」。
@@ -496,8 +496,8 @@ impl RegBank {
     }
 
     /// 号属于哪个 bank。今天后端只有 GP 通道参与占用建模，故一律答 `Gp`；
-    /// 待 Phase 5 引入 XMM/x87 的家时，本函数是分派点（也是 `Location::Reg`
-    /// 编号域按 bank 解释的落点，见设计 §6 的 Q3）。
+    /// 待引入 XMM/x87 的家时，本函数是分派点（也是 `Location::Reg`
+    /// 编号域按 bank 解释的落点）。
     pub fn bank_of(_reg: u8) -> Bank {
         Bank::Gp
     }
@@ -560,7 +560,7 @@ mod tests {
         );
     }
 
-    /// 已被绑定的号不得再被发出去（§7.15 缺陷 2 的判据形态）。
+    /// 已被绑定的号不得再被发出去（缺陷 2 的判据形态）。
     #[test]
     fn claimed_register_is_never_issued_as_temp() {
         for step in 0..4 {
@@ -642,7 +642,7 @@ mod tests {
         assert!(bank.is_allocated(3));
     }
 
-    /// **Phase 1 的核心等价性判据（设计 §7 1.4）**：在旧三处判据（绑定表 + 两个位图 +
+    /// **核心等价性判据（1.4）**：在旧三处判据（绑定表 + 两个位图 +
     /// 规划器手工转达）的**全部可达输入组合**上，`RegBank` 给出的四个读数必须
     /// 逐位/逐元素相同。
     ///
@@ -659,7 +659,7 @@ mod tests {
     fn regbank_readouts_are_bitwise_identical_to_the_legacy_three_judgments() {
         for n_alloc in 0usize..=4 {
             for pin_mask in 0u8..16 {
-                // --- 旧状态：两个裸位图 + reg_bindings 里的号集合 ---
+                // 旧状态：两个裸位图 + reg_bindings 里的号集合
                 // 旧 `alloc_callee_saved`：发 n 个临时值，两个位一起置；
                 // 因为它是从下标 0 往后扫的，占用位必然是 (1<<n)-1 这个前缀。
                 let mut old_reg_allocated = (1u8 << n_alloc) - 1;
@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(RegBank::bank_of(0), Bank::Gp);
     }
 
-    /// Phase 5.2a：被「能把控制流带出守护区间的 asm」clobber 的号不得再被发成临时值。
+    /// 被「能把控制流带出守护区间的 asm」clobber 的号不得再被发成临时值。
     ///
     /// 反向对照同时立着：池外的号（caller-saved）被 clobber 是本代码库最常见的写法，
     /// `ban` 不得为它们凭空造出限制（否则每个带 `"rcx"` clobber 的函数都会失去发号能力）。
@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(bank.alloc_temp(), Some(3), "复位后 %rbx 必须重新可发");
     }
 
-    /// 求值基址必须就是名字表里的那个 `%rax`（Phase 5.1 前置一）。
+    /// 求值基址必须就是名字表里的那个 `%rax`。
     ///
     /// 为什么要拿名字表对拍而不是写一句注释：`EVAL_BASE_REG` 说的是一件事（「结果落在
     /// 几号」），`abi/regnames.rs` 的 132 条表说的是同一件事的另一种表述（「这个号叫什么」）。
@@ -852,7 +852,7 @@ mod tests {
 mod rhs_stage_tests {
     use super::*;
 
-    /// 取号器必须**看得见占用**：这是前置三开池的唯一前提（以前 `%rcx` 被写死成右操作数
+    /// 取号器必须**看得见占用**：这是开池的唯一前提（以前 `%rcx` 被写死成右操作数
     /// 暂存号，家给 rcx 后就被普通求值踩掉，实测 gcc 50 / dcc 47）。
     ///
     /// 判据只说「候选表」而不点名某个号：表本身单源在分配器那侧

@@ -1,5 +1,5 @@
 #!/bin/bash
-# §5.11 缺陷的可执行复现：命名 "+m" 输出与不可见 "=@ccz" 输出同处一条 asm 时，
+# 缺陷的可执行复现：命名 "+m" 输出与不可见 "=@ccz" 输出同处一条 asm 时，
 # dcc 在 -O2 下把内存操作的地址绑到了条件码变量的帧槽上。
 #
 # 内核 arch/x86/include/asm/rmwcc.h 的 __GEN_RMWcc 就是这个形状，
@@ -47,5 +47,5 @@ if [ "$want" = "$got" ]; then
 	echo "RESULT: PASS（@cc 不可见输出与命名 +m 输出的绑定一致）"
 	exit 0
 fi
-echo "RESULT: FAIL（dcc 把 %[var] 绑到了 c 的帧槽，见 docs/dcc-kernel-build-verify-report.md §5.11）"
+echo "RESULT: FAIL（dcc 把 %[var] 绑到了 c 的帧槽）"
 exit 1

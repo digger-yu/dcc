@@ -1,6 +1,6 @@
 // src/ast.rs - 抽象语法树
-// 第一性原理: AST = 程序的"结构骨架"。类型系统必须能表达 C 的全部类型。
-// suckless 准则: 节点种类尽量少;一个节点表示"一个语义概念"。
+// AST = 程序的"结构骨架"。类型系统必须能表达 C 的全部类型。
+// 节点种类尽量少;一个节点表示"一个语义概念"。
 
 use crate::diagnostics::Span;
 use std::fmt::Write as _;
@@ -66,7 +66,7 @@ pub struct VarDecl {
     pub visibility: Option<String>,
     pub is_unused: bool,
     pub register_name: Option<String>, // register asm("rN")
-    /// P12 Phase 4：这个声明的**家**，由 IR 侧的位置表折叠而来（`ssa::regalloc::apply_bindings`
+    /// 这个声明的**家**，由 IR 侧的位置表折叠而来（`ssa::regalloc::apply_bindings`
     /// 是唯一写入点）。后端读到它就**照办**，不再自己分配。
     ///
     /// 与上面 `register_name` 的分工不是「两套真源」：`register_name` 是用户写的
@@ -265,7 +265,7 @@ pub struct Param {
     /// 都不是，序言只能把入站寄存器存进栈槽、此后每次读都是一次访存。
     ///
     /// 由 `ssa::regalloc::deliver` 在 `DCC_HOME_PARAMS=1` 时写入（第一版只发 callee-saved
-    /// 的 POOL 号，与 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9` 不相交，所以序言里「先存 callee-saved
+    /// POOL 号，与 SysV 入站号 `rdi,rsi,rdx,rcx,r8,r9` 不相交，所以序言里「先存 callee-saved
     /// 再搬形参」不会互相踩）；后端读它把形参直接落在号上，`home_for`/`mov_to_stack` 那套
     /// 现有机制自动跟着走，不需要为形参再造一套寻址。
     pub home: Option<crate::location::Location>,
@@ -517,7 +517,7 @@ impl FloatConst {
     /// 整型常量 → 指定目标浮点类型，全程精确 RNE。
     ///
     /// 旧路径是 `F64(i as f64)` / `from_f64(i as f64)`：对 `|i| >= 2^53`
-    /// 的整数会先丢精度再“拓宽”。统一走 float80 的整数转换入口；
+    /// 整数会先丢精度再“拓宽”。统一走 float80 的整数转换入口；
     /// LongDouble 对 `|i| < 2^64` 完全精确。
     pub fn from_int(ty: &Type, i: i128) -> FloatConst {
         match ty {
@@ -934,7 +934,7 @@ pub fn deduce_incomplete_array_dim(ty: Type, init: Option<&Expr>) -> Type {
     // C11 6.7.9p14：字符数组可以由字符串字面量初始化，而且**字面量可以带一层花括号**
     // （`static char s[] = { "ab" };`）。花括号版在 AST 里是 `InitList[String]`，如果
     // 按「一项一个元素」数，数组会被定成 1 字节：初始化器实际写 `len+1` 字节，把后面
-    // 的静态变量踩掉，`sizeof(s)` 也退化成 1。内核 `fs/coredump.c` 的
+    // 静态变量踩掉，`sizeof(s)` 也退化成 1。内核 `fs/coredump.c` 的
     // `static char core_modes[] = { "file\npipe" "\nsocket" };` 正是这个形状，
     // `sizeof(core_modes) - 1` 变成 0，sysctl 注册时报 `core_modes No maxlen`。
     // 宽字符串（`wchar_t` = int）同一规则，按元素宽度折算个数。
@@ -1048,7 +1048,7 @@ pub enum UnOp {
     Plus,
 }
 
-// ===== 类型系统 =====
+// 类型系统
 // 数组大小: 编译期常量 或 运行时表达式 (VLA)
 #[derive(Debug, Clone)]
 pub enum ArraySize {
@@ -1621,7 +1621,7 @@ impl Eq for Type {}
 /// 表里又含有指向别的聚合的指针，而那些聚合的字段表被许多上层类型共享。派生 `Debug`
 /// 把它当树逐层展开，宽度按层数相乘 —— 实测 `ivtv-mailbox.c` 里
 /// `itv->api_cache[i].last_jiffies = 0` 的 `IndexAddr` 一次
-/// `format!("{:?}", kind)` 就申请 10 GiB（单进程被 OOM killer 杀掉）。P16 的
+/// `format!("{:?}", kind)` 就申请 10 GiB（单进程被 OOM killer 杀掉）。
 /// `apply_into`（区域同形比较）以及 `DCC_PIPE_DUMP` / `DCC_SSA_IR_DUMP` 的转储都
 /// 踩在这上面（`type_equal` 与 `identity_tag` 早已各自绕开，理由见它们的注释）。
 ///
@@ -1705,14 +1705,14 @@ impl Field {
     ///
     /// `offset` 落在存储单元起点、`bit_offset` 是单元内位偏移（见字段注释），
     /// 因此容器必须覆盖到 `bit_offset + bit_width` 位，而不是字段声明类型自身
-    /// 的宽度。混装声明类型时二者会不一致：
+    /// 宽度。混装声明类型时二者会不一致：
     ///   `uint64_t mant_high:47; unsigned exponent:15;`
     /// gcc 把小类型的 `exponent` 继续打包进那个 8 字节单元的 48..62 位
     /// （`offset=8, bit_offset=48`）。若仍按 `unsigned` 取 4 字节容器，读时
     /// `mov eax,[+8]` 只拿到低 32 位再 `shr 48` 得到 0，写时也只回写低 4 字节
     /// 抹掉同单元的 `mant_high` 高位 —— float128-nan.c 的 `u.nan.exponent`
     /// 正卡在这里。取「覆盖到最高位所需、且不小于声明类型、向上对齐到 1/2/4/8」
-    /// 的宽度即可命中真实单元；普通位域（字段在自身类型单元内）结果不变。
+    /// 宽度即可命中真实单元；普通位域（字段在自身类型单元内）结果不变。
     pub fn bitfield_unit_size(&self) -> usize {
         let bw = self.bit_width.unwrap_or(0);
         let end_bits = self.bit_offset + bw;
@@ -2381,7 +2381,7 @@ impl Type {
                     // 各后端把这一对当作「容器地址 + 容器内移位」用, 因此容器
                     // 必须落在**单元起点** (按声明类型大小对齐), 不能落在字段
                     // 自己的字节偏移上。`long long pad:12; long long field:52`
-                    // 的 field 位偏移是 12: 旧布局给出 offset=1/bit_offset=4,
+                    // field 位偏移是 12: 旧布局给出 offset=1/bit_offset=4,
                     // 后端于是从 base+1 起读 8 字节 —— 既越过 8 字节结构体末尾
                     // (踩坏相邻字段/结构体, bf64-1/bitfld-5 abort), 又让两个位域
                     // 看起来分居不同容器 (静态/运行期打包互相覆盖, pr98366)。
@@ -2829,7 +2829,7 @@ mod tests {
         assert!(
             text.len() < 1024,
             "Type 的 Debug 展开了聚合字段表（{} 字节）—— 共享 DAG 会被逐层展开成指数级字符串；\
-             P16 的 apply_into / DCC_PIPE_DUMP 正是被它打爆的。实际: {text}",
+             apply_into / DCC_PIPE_DUMP 正是被它打爆的。实际: {text}",
             text.len()
         );
         assert!(

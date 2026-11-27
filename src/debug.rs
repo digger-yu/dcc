@@ -3,7 +3,6 @@
 //   .debug_aranges + .debug_ranges + .debug_pubnames + .debug_names +
 //   .debug_macro + .gdb_index + split-dwarf + AArch64/RISC-V
 //
-// 第一性原理:
 //   * pahole / objtool 解析 BTF + DWARF 结构体 + FDE 帧表
 //   * addr2line / GDB 需要 DWARF 行号表 + DIEs + 字符串表
 //   * split-dwarf 把 .debug_* 大节拆到 .dwo，骨架只留地址 + 索引
@@ -27,9 +26,7 @@
 
 use crate::codegen::shared::elf::{ElfSection, SHF_ALLOC, SHT_PROGBITS};
 
-// ============================================================================
 // 公共类型
-// ============================================================================
 
 /// 目标架构（用于 EH 帧 CIE 编码 + 寄存器编号）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,11 +304,11 @@ pub fn build_eh_frame_linked(frames: &[FuncFrame]) -> EhFrameImage {
     let mut out = EhFrameImage::default();
     let eh = &mut out.bytes;
 
-    // ---- CIE #1: "zR" (无 LSDA) ----
+    // CIE #1: "zR" (无 LSDA)
     let cie_plain_pos = eh.len();
     push_cie(eh, b"zR", arch, false, &mut out.relocs);
 
-    // ---- CIE #2: "zPLR" (有 LSDA, 带 personality) ----
+    // CIE #2: "zPLR" (有 LSDA, 带 personality)
     // 只在确实有带 LSDA 的函数时才发射: 纯 C 模块不该凭空依赖
     // `DW.ref.__gxx_personality_v0` 这个 libstdc++ 符号。
     let cie_lsda_pos = if frames.iter().any(|f| f.lsda_offset.is_some()) {
@@ -586,7 +583,7 @@ impl DwarfParamLocation {
     }
     /// 构造一个**寄存器家**的位置：`dwarf_reg` 是 DWARF 寄存器号（不是硬件编码）。
     ///
-    /// 这是 Phase 6.2 缺的那一块：以前 DWARF 只会发栈槽位置（`DW_OP_fbreg`），所以
+    /// 以前 DWARF 只会发栈槽位置（`DW_OP_fbreg`），所以
     /// `src/ssa/regalloc.rs` 在 `-g` 下必须禁止寄存器家（否则调试器读一个从未写过的槽）。
     /// 号与硬件编码的换算不在这里（见 `hw_reg_to_dwarf`）。
     pub fn reg(dwarf_reg: u8) -> Self {
@@ -853,14 +850,12 @@ impl DebugSections {
     }
 }
 
-// ============================================================================
 // DWARF v4/v5 常量（tag / attribute / form / opcode）
 //
 // 这些常量名严格遵循 DWARF v4/v5 规范原文, 例如 DW_TAG_array_type /
 // DW_CFA_def_cfa_offset_sf 等, 故全部标 `non_upper_case_globals` 抑制
 // 命名风格告警。改写为 Rust 风格 ALL_CAPS 会丢失与规范章节的对应关系,
 // 不利于调试. -- 2026-07-21
-// ============================================================================
 #[allow(non_upper_case_globals)]
 const DW_TAG_array_type: u16 = 0x01;
 const DW_TAG_class_type: u16 = 0x02;
@@ -1062,9 +1057,7 @@ const BTF_KIND_DECL_TAG: u32 = 17;
 const BTF_KIND_TYPE_TAG: u32 = 18;
 const BTF_KIND_ENUM64: u32 = 19;
 
-// ============================================================================
 // LEB128 编码
-// ============================================================================
 
 fn write_uleb128(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -1094,9 +1087,7 @@ fn write_sleb128(out: &mut Vec<u8>, mut v: i64) {
     }
 }
 
-// ============================================================================
 // DWARF 字符串表
-// ============================================================================
 
 #[derive(Debug, Default, Clone)]
 struct StringTable {
@@ -1129,9 +1120,7 @@ impl StringTable {
     }
 }
 
-// ============================================================================
 // Abbrev 构造器
-// ============================================================================
 
 /// DWARF 缩写表 key: (tag code, children flag, [(attr, form), ...])
 type AbbrevKey = (u16, u8, Vec<(u16, u16)>);
@@ -1196,9 +1185,7 @@ impl AbbrevBuilder {
     }
 }
 
-// ============================================================================
 // 公共 API
-// ============================================================================
 
 /// 兼容旧签名：构造一个最小 DWARF v4/v5 CU。
 /// 内部委托给完整 `build_dwarf_full`。
@@ -1317,7 +1304,7 @@ pub fn build_dwarf_arch(source: &str, functions: &[(&str, u64)], arch: ArchKind)
 ///    局部表 / 形参位置表 / 词法块表取「有内容的那一侧」，`decl_line` 取第一个非零值。
 /// 2. **地址必须单调递增**。`cu.functions` 是源码序，`.text` 里是链接序，两者不同序；
 ///    而行号程序的状态机只能用「相对上一步的 advance」表达，倒退无法编码，DWARF
-///    §6.2.5.2 也要求序列内地址递增；gdb 对行表做二分查找，乱序的表它查不到。
+///    也要求序列内地址递增；gdb 对行表做二分查找，乱序的表它查不到。
 /// 3. **CU 自身的范围必须是 min/max，不是首尾**。原来取 `functions.first()/last()`
 ///    （= 源码序首尾），实测产物里 CU 范围是 `[0x401190, +0xad)`，而真正最靠前的函数
 ///    `f` 在 `0x401110` —— 整个落在 CU 范围之外，这正是 gdb 那句
@@ -1433,7 +1420,7 @@ pub(crate) fn dbg_rss(tag: &str) {
     eprintln!("DBGRSS {tag}: rss={} MB", crate::debug::dbg_rss_kb() / 1024);
 }
 
-/// per-TU RSS 预算检查（W44）。
+/// per-TU RSS 预算检查。
 ///
 /// 由 `driver.rs` 的 `phase` 闭包**无条件**调用：独立于 `DCC_DBG_MEM`，否则
 /// 「要诊断内存就得先打开会改变时序的 mem 打点」就绕不开。关闭态（默认
@@ -1444,7 +1431,7 @@ pub(crate) fn dbg_rss(tag: &str) {
 /// * `DCC_MAX_RSS_MB_ABORT=1`：超限时直接失败退出（非 0 退出码）。
 ///
 /// 该环境变量名同时是 `scripts/kernel_perf_baseline.sh` capability probe 的
-/// 探测目标（W45 之前基线 RSS 列打印 `SKIP`）。
+/// 探测目标（之前基线 RSS 列打印 `SKIP`）。
 pub(crate) fn rss_budget_check(tag: &str) {
     static LIMIT_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static ABORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1576,9 +1563,7 @@ pub fn build_dwarf_full(cu: CompileUnit, opts: &DebugOptions) -> DebugSections {
     sec
 }
 
-// ============================================================================
 // .debug_str + .debug_info + .debug_abbrev
-// ============================================================================
 
 fn strl_section(strs: &mut StringTable, cu: &CompileUnit, opts: &DebugOptions) -> Vec<u8> {
     strs.intern(&cu.source_name);
@@ -2061,7 +2046,7 @@ fn build_abbrev_and_info(
 /// 一个函数的 loclist 发射现场（DWARF4 `.debug_loc`）。
 ///
 /// 地址口径：字段里写「相对本函数起点的偏移」，同时挂一条 `(偏移位置, 函数符号, 加数)`
-/// 的重定位。为什么不像 `DW_AT_low_pc` 那样只靠字段内容当加数：那些位置只问函数**起点**
+/// 重定位。为什么不像 `DW_AT_low_pc` 那样只靠字段内容当加数：那些位置只问函数**起点**
 /// 一个地址，而 loclist 的 begin/end 是函数**中间**的任意 pc，拿「符号值 + 字段」这种
 /// 隐式加数会被链接器按 `S(f) + 0` 算回函数起点（实测每个区间都塌到同一个地址）。
 ///
@@ -2176,7 +2161,7 @@ fn emit_local_var_die(
 impl DwarfParamLocation {
     /// 本位置能不能被编码成一段合法表达式（`encode_into` 的谓词形式）。
     ///
-    /// 为什么要有：`DW_AT_location` 一旦声明就必须带内容，而未知操作码只能发一个孤立
+    /// `DW_AT_location` 一旦声明就必须带内容，而未知操作码只能发一个孤立
     /// 字节（那是给调试器一个错表达式）。发之先问一句，不能就整条属性不发。
     pub(crate) fn encode_usable(&self) -> bool {
         let mut tmp = Vec::new();
@@ -2188,7 +2173,7 @@ impl DwarfParamLocation {
 ///
 /// `exprloc` 的布局是 **ULEB128 长度 + 表达式字节**。以前这里直接发 `op + sleb(offset)`
 /// 而没有长度前缀：解析器会把第一个操作码当长度读，后面全错。今天
-/// `param_locations`/`local_vars` 还是空列表所以这条路径从未被踩到，但 Phase 6.2 要往里
+/// `param_locations`/`local_vars` 还是空列表所以这条路径从未被踩到，但要往里
 /// 送寄存器家 —— 不先修好编码，升上去就是把一坑旧的错位变成新的。
 fn write_location_expr(info: &mut Vec<u8>, loc: &DwarfParamLocation) {
     let mut expr: Vec<u8> = Vec::new();
@@ -2315,7 +2300,7 @@ fn write_type_die(
             let attrs: Vec<(u16, u16)> = vec![(DW_AT_type, DW_FORM_ref4)];
             let code = abb.get_or_create(DW_TAG_subroutine_type, DW_CHILDREN_yes, &attrs);
             // 返回类型与全部形参类型都要先发完：本 DIE 与它那些 formal_parameter 子 DIE
-            // 的属性字节里不得插入其它 DIE（同一个「流式编码」理由）。
+            // 属性字节里不得插入其它 DIE（同一个「流式编码」理由）。
             let ret_off = ensure_type_die(info, abb, strs, type_offsets, ret);
             let p_offs: Vec<u32> = params
                 .iter()
@@ -2561,9 +2546,7 @@ fn write_class_die(
     }
 }
 
-// ============================================================================
 // .debug_line (DWARF v4/v5)
-// ============================================================================
 
 /// 函数入口的那一行（`DW_AT_low_pc` ↔ `DW_AT_decl_line`）。
 ///
@@ -2686,7 +2669,7 @@ fn build_line_program(cu: &CompileUnit, opts: &DebugOptions) -> (Vec<u8>, Vec<(u
     let header_length = (out.len() - header_length_pos - 4) as u32;
     out[header_length_pos..header_length_pos + 4].copy_from_slice(&header_length.to_le_bytes());
 
-    // ===== Line program =====
+    // Line program
     let mut state = LineState {
         line: 1,
         file: 1,
@@ -2727,7 +2710,7 @@ fn build_line_program(cu: &CompileUnit, opts: &DebugOptions) -> (Vec<u8>, Vec<(u
     // 行表的地址必须单调递增（理由见 `normalize_cu` 第 2 条）。这一步不能只靠上游排序：
     // `cu.line_entries` 的出处不止一个（asm 块级条目与逐指令条目两张表拼起来），而
     // fallback 那一份来自函数表。任何一次改动让顺序倒退，行号状态机就编不出「往回走」
-    // 的 advance，产出一张 gdb 二分查找命不中的表（症状与 CU 范围错同一种：
+    // advance，产出一张 gdb 二分查找命不中的表（症状与 CU 范围错同一种：
     // `Internal error: pc ... in read in CU, but not in symtab.`）。
     // 排序键与后端拼表时一致：PC 升序 → 同 PC 时语句边界优先 → discriminator 升序。
     let mut entries: Vec<LineEntry> = entries;
@@ -2747,7 +2730,7 @@ fn build_line_program(cu: &CompileUnit, opts: &DebugOptions) -> (Vec<u8>, Vec<(u
             && a.is_stmt == b.is_stmt
     });
 
-    // M24: dedup adjacent same-source same-line entries
+    // dedup adjacent same-source same-line entries
     let entries: Vec<LineEntry> = if opts.level <= 1 {
         let mut deduped: Vec<LineEntry> = Vec::with_capacity(entries.len());
         for e in entries {
@@ -2846,7 +2829,7 @@ fn write_line_entry(
     let min_insn: u8 = opts.min_insn_len;
     let max_line_incr = line_base as i64 + line_range as i64 - 1;
 
-    // ── special opcode (DWARF §6.2.5.2 matrix optimization) ──────────
+    // special opcode (DWARF matrix optimization)
     //
     // DWARF 行号状态机用 (address, line) 二维矩阵编码 special opcode:
     //   adjusted_opcode = opcode - opcode_base
@@ -2877,7 +2860,7 @@ fn write_line_entry(
     };
     let line_incr = line_advance - line_base as i64;
     let adjusted = op_advance * line_range as i64 + line_incr;
-    // ── discriminator 变化需在任一输出路径前发射 ──────────────────
+    // discriminator 变化需在任一输出路径前发射
     // DW_LNE_set_discriminator 是扩展操作码, 不推进 PC 也不产生行,
     // 仅设置状态机的 discriminator 字段, 后续 copy/special 将其带入行矩阵.
     let disc_changed = e.discriminator as u32 != state.discriminator;
@@ -2919,7 +2902,7 @@ fn write_line_entry(
         }
     }
 
-    // ── DW_LNS_const_add_pc 增强路径 (分析后暂不启用) ───────────────
+    // DW_LNS_const_add_pc 增强路径 (分析后暂不启用)
     //
     // DW_LNS_const_add_pc (0x08, 0 操作数) 隐式推进 PC:
     //   adjusted_opcode = (255 - opcode_base) % line_range  (通常 = 0)
@@ -2989,9 +2972,7 @@ fn write_line_entry(
     state.discriminator = e.discriminator as u32;
 }
 
-// ============================================================================
 // .debug_aranges
-// ============================================================================
 
 fn build_aranges(cu: &CompileUnit, opts: &DebugOptions) -> (Vec<u8>, Vec<(u64, String)>) {
     let mut out = Vec::new();
@@ -3034,9 +3015,7 @@ fn build_aranges(cu: &CompileUnit, opts: &DebugOptions) -> (Vec<u8>, Vec<(u64, S
     (out, relocs)
 }
 
-// ============================================================================
 // .debug_frame (CFI v1.0)
-// ============================================================================
 
 fn build_debug_frame(cu: &CompileUnit, opts: &DebugOptions) -> Vec<u8> {
     let mut out = Vec::new();
@@ -3119,9 +3098,7 @@ fn build_debug_frame(cu: &CompileUnit, opts: &DebugOptions) -> Vec<u8> {
     out
 }
 
-// ============================================================================
 // .debug_pubnames / .debug_pubtypes / .debug_names
-// ============================================================================
 
 fn build_pubnames(cu: &CompileUnit, _opts: &DebugOptions) -> (Vec<u8>, Vec<u8>) {
     let mut pubnames = Vec::new();
@@ -3196,9 +3173,7 @@ fn build_debug_names(cu: &CompileUnit, _opts: &DebugOptions) -> Vec<u8> {
     out
 }
 
-// ============================================================================
 // .debug_macro
-// ============================================================================
 
 fn build_debug_macro(cu: &CompileUnit, _opts: &DebugOptions) -> Vec<u8> {
     let mut out = Vec::new();
@@ -3219,9 +3194,7 @@ fn build_debug_macro(cu: &CompileUnit, _opts: &DebugOptions) -> Vec<u8> {
     out
 }
 
-// ============================================================================
 // DWARF v5 新增节: .debug_str_offsets / .debug_addr / .debug_line_str
-// ============================================================================
 
 /// Build .debug_str_offsets section (DWARF v5 section 6.1.1.2)
 /// Contains a header followed by an array of offsets into .debug_str.
@@ -3275,9 +3248,7 @@ fn build_line_str(_cu: &CompileUnit, opts: &DebugOptions) -> Vec<u8> {
     Vec::new()
 }
 
-// ============================================================================
 // Split-dwarf
-// ============================================================================
 
 struct SplitDwarfOutput {
     info_dwo: Vec<u8>,
@@ -3367,17 +3338,13 @@ fn build_split_dwarf(cu: &CompileUnit, opts: &DebugOptions) -> SplitDwarfOutput 
     }
 }
 
-// ============================================================================
 // ELF 节列表（兼容旧 API）
-// ============================================================================
 
 pub fn dwarf_elf_sections(dbg: &DebugSections) -> Vec<ElfSection> {
     dbg.to_elf_sections(false)
 }
 
-// ============================================================================
 // BTF (Binary Type Format, BPF Type Format)
-// ============================================================================
 
 /// 生成含 int + dcc_probe 结构体的 BTF（供 pahole/llvm-btf 探测）
 pub fn build_btf_probe() -> Vec<u8> {
@@ -3682,7 +3649,7 @@ pub fn build_btf_ext(cu: &CompileUnit) -> Vec<u8> {
     // 字符串表 (与 .BTF 共享格式, 但 .BTF.ext 有自己的副本)
     let mut strs = BtfStringTable::new();
 
-    // --- func_info ---
+    // func_info
     // rec_size = 8 (insn_off(4) + type_id(4))
     let func_rec_size = 8u32;
     let mut func_data = Vec::new();
@@ -3702,7 +3669,7 @@ pub fn build_btf_ext(cu: &CompileUnit) -> Vec<u8> {
         }
     }
 
-    // --- line_info ---
+    // line_info
     // rec_size = 16 (insn_off(4) + file_name_off(4) + line_off(4) + line_col(4))
     let line_rec_size = 16u32;
     let mut line_data = Vec::new();
@@ -4003,9 +3970,7 @@ fn encode_btf_type(ty: &DwarfType, strs: &mut BtfStringTable, encoder: &mut BtfT
     }
 }
 
-// ============================================================================
 // .eh_frame + .orc_unwind_ip
-// ============================================================================
 
 /// 生成含 CIE + 每函数 FDE 的 .eh_frame（64-bit LSB）
 /// 支持 x86_64 / aarch64 / riscv64 三种 CIE 变体
@@ -4147,9 +4112,7 @@ pub fn build_orc_unwind(functions: &[FuncFrame]) -> Vec<u8> {
     data
 }
 
-// ============================================================================
 // GDB index section (--gdb-index)
-// ============================================================================
 
 /// GDB index 版本（写入 .gdb_index 头的 magic）
 pub const GDB_INDEX_MAGIC: &[u8; 7] = b"gdb-9.2";
@@ -4225,9 +4188,7 @@ pub fn build_gdb_index(functions: &[(&str, u64, u32)]) -> Vec<u8> {
     out
 }
 
-// ============================================================================
 // 单元测试
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -4513,7 +4474,7 @@ mod tests {
         assert!(found, "riscv64 CIE should contain 'zR' augmentation");
     }
 
-    /// M24.1: setjmp / longjmp 依赖 .eh_frame FDE 内的 CFI ops 描述
+    /// setjmp / longjmp 依赖 .eh_frame FDE 内的 CFI ops 描述
     /// callee-saved 寄存器位置. 验证 FDE ops 正确插入并包含
     /// DW_CFA_def_cfa + DW_CFA_offset(13, 2) + DW_CFA_offset(16, 1) 序列.
     #[test]
@@ -4556,7 +4517,7 @@ mod tests {
         assert!(found_rip, "FDE should embed DW_CFA_offset(16, 1) for %rip save");
     }
 
-    /// M24.1: cfi_ops 为空时 FDE 不嵌入任何 CFI ops, 仅 PC+size.
+    /// cfi_ops 为空时 FDE 不嵌入任何 CFI ops, 仅 PC+size.
     #[test]
     fn eh_frame_fde_omits_cfi_ops_when_empty() {
         let frames = [FuncFrame::new(0x400, 16)];
@@ -5716,7 +5677,7 @@ mod tests {
         assert_eq!(hdr_len, 32, "BTF.ext header should be 32 bytes");
     }
 
-    /// 位置表达式编码的逐形状用例（Phase 6.2）。
+    /// 位置表达式编码的逐形状用例。
     ///
     /// 钉的是「长度与内容一致」：`exprloc` = ULEB 长度 + 表达式字节。旧写法直接发
     /// `op + sleb(offset)` 而无长度，解析器把 `0x91` 当长度读 → 整个 unit 错位。而
@@ -5948,10 +5909,8 @@ mod tests {
         assert!(with.str.len() > without.str.len(), "新串根本没被追加上");
     }
 
-    // ------------------------------------------------------------------
-    // Phase 6.2 收尾：`.debug_info`/`.debug_line`/`.debug_aranges` 的地址口径
+    // `.debug_info`/`.debug_line`/`.debug_aranges` 的地址口径
     // （gdb 那句 `Internal error: pc ... in read in CU, but not in symtab.` 的根）
-    // ------------------------------------------------------------------
 
     /// 只给名字与区间的 `DwarfFuncInfo`，重复 DIE / 区间口径两条判据用。
     fn fn_info(name: &str, lo: u64, hi: u64, decl_line: u32) -> DwarfFuncInfo {
@@ -6260,7 +6219,7 @@ mod tests {
         );
     }
 
-    /// 方案 §4.4 的另一半：loclist 发射器本身。三条判各自能红：
+    /// 另一半：loclist 发射器本身。三条判各自能红：
     ///
     ///   1. **只有多段位置才开表** ⇒ 一个区间也没有时 `.debug_loc` 必须是空的（否则
     ///      今天所有 -g 产物都会多出一个节，而那意味着新机制动了旧字节）；

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# scripts/kernel_stack_chain.sh —— 栈链门禁（W04，observed chain + 元数据）。
+# scripts/kernel_stack_chain.sh —— 栈链门禁（observed chain + 元数据）。
 #
-# 标定：报告 §8.7 的 37 函数链峰和 11784 B（口径见 docs/dcc-kernel-build-verify-report.md
-# §8.6/§8.7：qemu -d int 取 IP/SP/CR2 + gdb dump 16 KB task 栈，沿 [r13]/[r13+8]
-# 走栈并符号化）。本脚本的静态帧口径是 `objdump -d --disassemble=<sym>`，与 11784 B
-# 的差值会打印出来；两者不是同一个数，不能互相替代。
+# 标定：37 函数链峰和 11784 B（口径：qemu -d int 取 IP/SP/CR2 + gdb dump
+# 16 KB task 栈，沿 [r13]/[r13+8] 走栈并符号化）。本脚本的静态帧口径是 `objdump -d --disassemble=<sym>`，与 11784 B
+# 差值会打印出来；两者不是同一个数，不能互相替代。
 # 已实测：清单里 37 个符号的静态帧和 = 8184 B，比 11784 B 少 3600 B
 # （静态序言帧 vs 观测峰值含 outgoing argument 区；只作标定记录，不作判据）。
 #
@@ -295,9 +294,9 @@ if [[ "$STATUS" != "MEASURED" ]]; then
     fi
 elif [[ "$HAS_GAP" == "1" ]]; then
     if [[ "$STRICT" == "1" ]]; then
-        bad "链清单仍有 GAP（报告省略段未补齐），STRICT=1"
+        bad "链清单仍有 GAP（省略段未补齐），STRICT=1"
     else
-        note_skip "链清单仍有 GAP（报告 §8.6 省略段未补齐），预算判定跳过"
+        note_skip "链清单仍有 GAP（省略段未补齐），预算判定跳过"
     fi
 elif [[ "$MISSING_UNRESOLVED" -gt 0 ]]; then
     if [[ "$ALLOW_MISSING" == "1" ]]; then
@@ -381,7 +380,7 @@ data = {
     "allow_missing": allow_missing == "1",
     "config_sha256": csha,
     "calibration_task_sum": int(calib) if calib.isdigit() else None,
-    "calibration_source": "docs/dcc-kernel-build-verify-report.md §8.6/§8.7",
+    "calibration_source": "docs/dcc-kernel-build-verify-report.md",
     "metric": "undeduplicated static frames via objdump -d --disassemble=<sym>",
     "sums": measured if is_meas else None,
     "diagnostic_partial_sums": measured,

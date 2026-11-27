@@ -15,7 +15,7 @@
 #   * 另用 tmpx/capture_chain.sh 在新 vmlinux 上实采两条 PID1 链（initcall 5 帧、
 #     timer IRQ 9 帧），证明采集通路在最终构建上仍然可用（原始输出留在 tmpx/）。
 #
-# 预算：task 栈 ≤10500 B（计划 §2.1 判据二）；IST 栈单独预算，不与 task 混合。
+# 预算：task 栈 ≤10500 B（判据二）；IST 栈单独预算，不与 task 混合。
 #
 status: MEASURED
 boot_log: /root/dcc/tmpx/stack-serial.log

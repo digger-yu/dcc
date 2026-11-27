@@ -1,4 +1,4 @@
-/* 标量写直生（P13 阶段2）的行为夹具：地址先进 rcx、右值再进 rax 的那条臂，
+/* 标量写直生的行为夹具：地址先进 rcx、右值再进 rax 的那条臂，
  * 与仍然保留押栈形态的回退臂，必须在四档下都与 gcc 一致。
  *
  * 白名单（右值是「只会写 rax」的形态：字面量 / 名字 / 由 Cast·Member·Deref 套出来的
@@ -45,7 +45,7 @@ static int fails;
         }                                                                                        \
     } while (0)
 
-/* --- 白名单臂 --- */
+/* 白名单臂 */
 static void w_member_const(struct S *p) { p->a = 1; }
 static void w_member_name(struct S *p, long x) { p->b = x; }
 static void w_nested_index(struct T *t, int i, int x) { t->s.arr[i] = x; }

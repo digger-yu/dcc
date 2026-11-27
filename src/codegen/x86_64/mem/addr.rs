@@ -34,7 +34,7 @@ impl Codegen {
                             self.emit_insn(&Insn::raw_bytes(&(ioff as i32).to_le_bytes()));
                         } else {
                             self.mov_imm(10, ioff as i128);
-                            // lea r11, [r11+r10] — P11 Bucket P typed Lea SIB.
+                            // lea r11, [r11+r10] — typed Lea SIB.
                             let insn = Insn::new(
                                 X86_64Opcode::Lea {
                                     dst: Operand::Reg(11, Width::B64),
@@ -210,7 +210,7 @@ impl Codegen {
             // 走 `gen_expr`。以前本函数没有这一臂，`gen_lvalue_addr(Member{CompoundLit})`
             // 返回 false ⇒ 聚合赋值只能退回「先物化到向量槽 0 再 rep movsb」那条臂，
             // 而那条臂对复合字面量成员什么都没发射，于是把未填充的槽 0 整体拷进目标
-            //（实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
+            // （实测 `V0 = ((union { V src; W dst; }){ .src = s }).dst` 恒得 0）。
             Expr::CompoundLit { .. } => {
                 self.gen_expr(e, dst);
                 true
@@ -250,7 +250,7 @@ impl Codegen {
             // 把 `f.w[0]` 里的 `f` 换成 StmtExpr 后的常见形）：交付形态只问
             // `rvalue_is_buffer_addr`，成立时 `gen_expr` 的结果就是对象缓冲地址，
             // 直接当基址用。少了这一臂，成员 rvalue 的回退分支会把**缓冲地址本身**
-            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（§5.52 夹具 rc=31）。
+            // 当数据存回结果槽、再取槽地址，读回的是一个栈指针（夹具 rc=31）。
             _ if Self::rvalue_is_buffer_addr(e) => {
                 self.gen_expr(e, dst);
                 true

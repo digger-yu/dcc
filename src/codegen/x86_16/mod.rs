@@ -1,9 +1,6 @@
 // src/codegen/x86_16/mod.rs —— `-m16`（i386 机器模型 + `.code16gcc`）后端。
 //
-// 设计见 docs/x86-16-backend-plan.md 与
-// .trae/documents/dcc-architecture-performance-refactor-plan.md §4.9（W46–W48）。
-//
-// 本后端是**新增**路径：只有 `Target.code16 == true` 时由 registry 路由进来。
+// 本后端是新增路径：只有 `Target.code16 == true` 时由 registry 路由进来。
 // x86_64 的既有一切产物不受影响；`-m32` 仍由 driver 报 E0319。
 //
 // 目录职责：

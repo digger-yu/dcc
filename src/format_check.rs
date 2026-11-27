@@ -501,7 +501,7 @@ mod tests {
     use crate::ast::{Block, BlockItem, Ident, Param, Type};
     use crate::diagnostics::Span;
 
-    // M24: parse_format_specs —— 基础 conversion
+    // parse_format_specs —— 基础 conversion
     #[test]
     fn parse_simple_conversion() {
         let specs = parse_format_specs("%d");

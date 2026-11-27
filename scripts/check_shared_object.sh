@@ -1,8 +1,7 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_shared_object.sh — dcc `-shared` 产物：ELF 结构断言 + 真实加载
 #
-# 为什么单列一个脚本：docs/dcc-lua-sqlite-build-verify-report.md §3.4 对五个
+# 为什么单列一个脚本：docs/dcc-lua-sqlite-build-verify-report.md 对五个
 # `libs/*.so` 的描述是**叙述性表格**，不是可复跑的门禁。本脚本把它变成判据：
 #
 #   A. 结构：每个 libN.so 由 dcc 自己编（`-fPIC -shared`，走宿主 ld，不得回退
@@ -10,7 +9,7 @@
 #        * ET_DYN、无 PT_INTERP；
 #        * `.dynsym` 里 T 类 `luaopen_*` 有且仅有一个，且名字符合预期；
 #        * U 类 `lua_*` 条数符合预期（未定义符号是**设计的一部分**，由主程序
-#          的 `-Wl,-E` 在加载期提供）；
+#          `-Wl,-E` 在加载期提供）；
 #        * `.dynamic` 有 DT_GNU_HASH、无 TEXTREL；
 #        * `-Wl,-soname` 写进了 DT_SONAME；DT_NEEDED 含 libc.so.6。
 #   B. 加载：五个模块全部真的 `dlopen` + `dlsym`：
@@ -38,7 +37,6 @@
 #   KEEP=1 ...    # 保留 WORK 目录
 #
 # 退出：0 = 全部断言通过；1 = 有失败；2 = 前置不满足。
-# ===========================================================================
 set -u -o pipefail
 LC_ALL=C
 export LC_ALL
@@ -88,7 +86,7 @@ say ""
 
 INCS=(-I"$LUA/src")   # libN.c 的 lua.h/lauxlib.h 在这里；与套件 makefile 的 -I$(LUA_DIR) 同形
 
-# 期望表来自报告 §3.4 的实测表：T 入口名 + U lua_* 条数。
+# 期望表来自的实测表：T 入口名 + U lua_* 条数。
 expect_entry() {
     case "$(basename "$1")" in
     lib1.so) echo luaopen_lib1_sub ;;
@@ -110,7 +108,7 @@ expect_u() {
     esac
 }
 
-# ---- 结构断言 -------------------------------------------------------------
+# 结构断言
 assert_elf() { # $1=so $2=tag
     local so=$1 tag=$2 name entry uexp tcount ucount
     name=$(basename "$so")
@@ -221,7 +219,7 @@ build_so() { # $1=src $2=out $3=tag；成功时 stderr 必须写着 via host ld
     return 0
 }
 
-# ---- A/B：五个模块（基础形态）--------------------------------------------
+# A/B：五个模块（基础形态）
 say "=== A. 五个 libN.so（-fPIC -shared，dcc 自编）==="
 MODULES="lib1.so lib11.so lib2.so lib21.so lib2-v2.so"
 for m in $MODULES; do
@@ -274,7 +272,7 @@ assert(type(t) == "table", "lib2-v2 必须返回 table")
 assert(type(t.newstr) == "function", "lib2-v2 缺 newstr（lib22.c 的导出）")
 assert(t.id() == true, "lib2-v2 的 id 应返回 true")' || fails=$((fails + 1))
 fi
-# lib21 的入口调用 lib2 的 luaopen_lib2；上游套件从不加载它（§3.4 的空白）。
+# lib21 的入口调用 lib2 的 luaopen_lib2；上游套件从不加载它（空白）。
 # LD_PRELOAD 让 lib2.so 全局可见，lib21 的未定义符号在加载期解析。
 if [ -f "$WORK/so/lib21.so" ] && [ -f "$WORK/so/lib2.so" ]; then
     cat >"$WORK/load-lib21.lua" <<EOF
@@ -292,7 +290,7 @@ EOF
     fi
 fi
 
-# ---- C1：-flto -shared -----------------------------------------------------
+# C1：-flto -shared
 say ""
 say "=== C1. -flto -shared（同一套结构断言 + 最小宿主加载）==="
 for m in $MODULES; do
@@ -320,7 +318,7 @@ for m in $MODULES; do
     assert_load_min "$WORK/lto/$m" || { fails=$((fails + 1)); continue; }
 done
 
-# ---- C2：-shared --whole-archive ------------------------------------------
+# C2：-shared --whole-archive
 say ""
 say "=== C2. -shared --whole-archive（lib11 -> lib1.a 的真实形状 + 语义对照）==="
 # 真实形状：lib11.c 只声明 lib1_export，静态库提供实现。
@@ -401,7 +399,7 @@ else
     fails=$((fails + 1))
 fi
 
-# ---- D：musl ---------------------------------------------------------------
+# D：musl
 say ""
 say "=== D. 非 glibc 工具链（musl）==="
 MUSL_CC=""
@@ -419,7 +417,7 @@ else
     skips=$((skips + 1))
 fi
 
-# ---- 总结 ------------------------------------------------------------------
+# 总结
 say ""
 say "=== summary ==="
 now_sha=$(sha256sum "$DCC" | awk '{print $1}')

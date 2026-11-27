@@ -8,7 +8,7 @@
  *     `binop()` 就把 `arr + i` 发成 `add %r8d,%eax` —— 32 位加法把 64 位基址的
  *     高 32 位清零。
  *
- * 现场（报告 §5.20）：内核 `kernel/cpu.c` 的
+ * 现场：内核 `kernel/cpu.c` 的
  *   static struct cpuhp_step cpuhp_hp_states[];           // 前置不完整声明
  *   static inline struct cpuhp_step *cpuhp_get_step(enum cpuhp_state state)
  *   { return cpuhp_hp_states + state; }
@@ -104,7 +104,7 @@ static struct step full_states[8] = {
 };
 
 int main(void) {
-    /* 1: 不完整数组 + 无符号下标 —— 地址值（§5.20 现场） */
+    /* 1: 不完整数组 + 无符号下标 —— 地址值 */
     check((ulong)hp_step_u(3) == (ulong)hp_states + 3 * sizeof(struct step), 1);
     /* 2: 不完整数组 + 枚举下标 —— 内核 cpuhp_get_step 的原始形状 */
     check((ulong)hp_step(ST5) == (ulong)hp_states + 5 * sizeof(struct step), 2);

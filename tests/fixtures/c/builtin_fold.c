@@ -1,4 +1,4 @@
-// __builtin_* 编译期折叠 (M15)
+// __builtin_* 编译期折叠 
 int main(void) {
     int n = __builtin_strlen("hello");   // 5
     int a = __builtin_abs(-42);          // 42

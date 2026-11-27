@@ -1,6 +1,6 @@
 // src/codegen/x86_64.rs - x86_64 代码生成模块入口
-// 第一性原理：x86_64 指令编码固定，寄存器按 SysV ABI 选。
-// suckless：直接 emit 字节，不引入汇编库。
+// x86_64 指令编码固定，寄存器按 SysV ABI 选。
+// 直接 emit 字节，不引入汇编库。
 #![allow(clippy::too_many_arguments)]
 #![allow(dead_code)]
 #![allow(unused_imports)]
@@ -27,7 +27,7 @@ pub(crate) use self::abi::regnames::{att_name_of_num, bare_name_of_num, is_user_
 /// x86_64 代码生成器 - 所有子模块声明
 mod asm;
 mod backend;
-/// P13 阶段6 地基：发射流的**块内**状态（寄存器相等 / 帧槽等价 / 符号扩展规范形态）。
+/// 发射流的**块内**状态（寄存器相等 / 帧槽等价 / 符号扩展规范形态）。
 /// 解释器函数走 analysis-only 通道、一条 SSA pass 都不跑，跨指令的事实只能在这一层补。
 mod blockopt;
 mod codegen;
@@ -43,34 +43,30 @@ mod insn;
 mod instructions;
 mod mem;
 mod opcode;
-/// P12-B: encode() 矩阵单测基础设施. 只在 `cargo test` 下编译.
+/// encode() 矩阵单测基础设施. 只在 `cargo test` 下编译.
 #[cfg(test)]
 mod opcode_encode_matrix;
 mod parallel;
-/// 区内家（L2 家模型，方案 §3 S4）。
+/// 区内家（L2 家模型）。
 pub(crate) mod region;
-/// P10: x86-64 指令解码器 → GAS AT&T 文本.
+/// x86-64 指令解码器 → GAS AT&T 文本.
 /// 原生发射路径在 -S 渲染时用它把字节反推为文本 (等价于之前的
-/// `render_one`, P10 起从 asm/ 移出, 不再是内联汇编专属).
+/// `render_one` 从 asm/ 移出, 不再是内联汇编专属).
 pub(crate) mod render_one;
 /// REX 位序穷举门禁（编字节 → 自家解码器读回 → 比对意图寄存器名）
 #[cfg(test)]
 mod rex_matrix;
 mod special;
 
-// ============================================================================
 // Core Public Exports (from extracted modules)
 // All production exports flow through this section.
-// ============================================================================
 pub use self::codegen::{
     AbiClass, AggDst, ArgLoc, Codegen, CustomSecRel, DebugVarLoc, DeferredPushsectionFixup,
     FuncAsmLayout, FuncEmitChunk, GlobalVar, JumpKind, ParallelEmitCtx, ParallelGlobalSnap,
     PendingCodeRel, PendingJump, SymbolFacts, VaListAddress,
 };
 
-// ============================================================================
 // ASM Register Constants and Utilities
-// ============================================================================
 pub use self::asm::{
     parse_asm_operand_str, strip_asm_comment, AsmDirectiveExpander, AsmLocalLabels, AsmOperand,
     ASM_REG_CR, ASM_REG_DR, ASM_REG_K, ASM_REG_MMX, ASM_REG_ST, ASM_REG_TMM, ASM_REG_XMM,

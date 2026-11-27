@@ -502,7 +502,7 @@ pub(crate) fn run_gcc_cross_check_both_opts(
 /// 带环境变量与档位的汇编输出：给「某条 pass 是否真的改变了产物」这类断言用。
 ///
 /// 为什么必须有它：一次 pass 接进管线后，单测全绿并不能证明它到达了产物
-/// （这条教训来自旧 P16：接入点放在管线末尾时，开与关的汇编逐字节相同）。唯一可信的证据是「关掉它，产物不一样」，
+/// （接入点放在管线末尾时，开与关的汇编逐字节相同）。唯一可信的证据是「关掉它，产物不一样」，
 /// 而这需要一个能传 `DCC_OPT_SKIP` 的编译入口。
 ///
 /// 返回 `(汇编文本, stderr)`：stderr 一并给出，是因为「诊断里说绑了谁」与「产物是否
@@ -815,7 +815,7 @@ pub(crate) fn run_cpp_object_test(
     (output, object_path)
 }
 
-/// M51: 用主机 g++ 把 dcc 产出的 .o 链接成可执行文件并运行, 返回退出码.
+/// 用主机 g++ 把 dcc 产出的 .o 链接成可执行文件并运行, 返回退出码.
 /// 链接失败返回 -2, 主机没有 g++ 返回 -100 (便于和夹具自身的断言退出码区分).
 #[allow(dead_code)]
 pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path) -> i32 {
@@ -851,7 +851,7 @@ pub(crate) fn host_link_cpp_object_and_run(name: &str, object: &std::path::Path)
     run.status.code().unwrap_or(-3)
 }
 
-/// M51 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
+/// 配套真值: 用主机 g++ **原生**编译并运行同一 C++ 夹具, 返回退出码.
 /// 与 `host_link_cpp_object_and_run` 配对使用: 后者跑的是 dcc 产出的代码,
 /// 前者是 g++ 自己的代码, 两者退出码必须相等. 主机无 g++ 返回 -100,
 /// g++ 编译失败返回 -4 (与 dcc 侧的 -1/-2/-3 区分).
@@ -945,7 +945,7 @@ pub(crate) fn run_host_link_and_run_with(
     (compile, code)
 }
 
-/// 解析外部 GCC 源码树位置 (供 M7 libdecnumber / M26.6 cc1plus 两个集成用例共用).
+/// 解析外部 GCC 源码树位置 (供 libdecnumber / cc1plus 两个集成用例共用).
 ///
 /// 契约:
 ///   - `GCC_SRC` 指向真实源码树且含 `required_subdir` → `Some(tree)`;
@@ -1040,7 +1040,7 @@ pub(crate) fn run_compile_object_env(
     (output, bytes)
 }
 
-// ---------- kernel object corpus ----------
+// kernel object corpus
 
 pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
     let path = fixtures_dir().join("corpus").join(rel);
@@ -1077,7 +1077,7 @@ pub(crate) fn assert_kernel_corpus_object(rel: &str, expected_symbol: &str) {
     );
 }
 
-/// M53: 模板 / 别名模板 / 协程-awaitor 夹具的统一交叉验证.
+/// 模板 / 别名模板 / 协程-awaitor 夹具的统一交叉验证.
 ///
 /// 与 `gxx_native_cpp_exit_code` 的区别: 那个固定用 `-std=c++17`, 而本域夹具都是
 /// C++20 语法 (模板别名 / concepts / 协程). 流程:
@@ -1132,13 +1132,11 @@ pub(crate) fn cpp_std20_exit_code_cross_check(name: &str, source: &str) {
     }
 }
 
-// =========================================================================
 // Section 11.4: x86_64 SysV va_arg 全栈支持
-// =========================================================================
 
 pub(crate) const VA_LIST_TYPEDEF: &str = "typedef __builtin_va_list va_list;\n";
 
-// ====== M26: 协程真状态机 / modules BMF / GCC ABI 运行时 ======
+// 协程真状态机 / modules BMF / GCC ABI 运行时
 
 /// C++20 协程三测试共用的交叉验证骨架.
 ///
@@ -1234,7 +1232,7 @@ pub(crate) fn cpp_coroutine_cross_check(name: &str, source: &str) {
     }
 }
 
-/// M28: 在 `dir` 里写 `<name>.cpp` 并用 dcc 编译为 `<name>.o`.
+/// 在 `dir` 里写 `<name>.cpp` 并用 dcc 编译为 `<name>.o`.
 /// `emit_bmf` = true 时附 `--emit-module-file=<dir>/<name>.bmf`.
 /// 返回子进程 Output (调用方自行断言 status / 读 stderr).
 #[cfg(unix)]
@@ -1257,7 +1255,7 @@ pub(crate) fn dcc_compile_module(
         .unwrap_or_else(|e| panic!("run dcc on {}: {}", name, e))
 }
 
-/// M28: 用 host gcc 链接若干 .o 并运行, 返回退出码 (链接失败 = -2).
+/// 用 host gcc 链接若干 .o 并运行, 返回退出码 (链接失败 = -2).
 #[cfg(unix)]
 pub(crate) fn host_link_objects_and_run(
     exe: &std::path::Path,
@@ -1283,12 +1281,10 @@ pub(crate) fn host_link_objects_and_run(
     run.status.code().unwrap_or(-1)
 }
 
-// =====================================================================
-// Stage 0: C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试.
-// =====================================================================
+// C++ 三态路径 (`--cxx-native=off|on|auto`) 集成测试.
 //
-// 这些测试只覆盖 plain class / free function (Stage 3 端到端) 与
-// throw/catch (Stage 9), 锁住 Stage 0 driver 调度的对外契约:
+// 这些测试只覆盖 plain class / free function (端到端) 与
+// throw/catch, 锁住 driver 调度的对外契约:
 //
 //   - `--cxx-native=off`   : 必须走 legacy 路径 (host cc)
 //   - `--cxx-native=on`    : 必须走 native 路径 (dcc 内置 codegen)
@@ -1355,12 +1351,10 @@ pub(crate) fn path_decision_in(stderr: &[u8]) -> &'static str {
     "unknown"
 }
 
-// ---------------------------------------------------------------------------
-// 以下助手由 `tests/integration/*.rs` 上移（§14：主题子文件里 `^fn` 数必须 ==
+// 以下助手由 `tests/integration/*.rs` 上移（主题子文件里 `^fn` 数必须 ==
 // `#[test]` 数 —— 被多条用例共用的助手不属于主题文件）。函数体逐字保持原语义，
 // 只把可见性收敛成 `pub(crate)`、并把原先依赖壳 `use std::env` 的写法改成全路径。
 // 每个助手的判据类别登记在 `scripts/gen_coverage_index.sh` 头部的推断表里。
-// ---------------------------------------------------------------------------
 
 /// 取某个函数的 asm 函数体（从 `<name>:` 到下一个行首标签或伪指令行）。
 ///
@@ -1689,7 +1683,7 @@ pub(crate) fn asm_body(asm: &str) -> String {
         .join("\n")
 }
 
-/// 同一份源码、同一档位，只让 P16 开/关（`DCC_SSA_OFF=pipe`），返回 -O2 汇编。
+/// 同一份源码、同一档位，只让软件流水开/关（`DCC_SSA_OFF=pipe`），返回 -O2 汇编。
 /// （自 `tests/integration/opt_ssa_gate.rs` 上移；原先依赖壳的 `use std::env`，这里写全路径。）
 pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) -> String {
     let dir = std::env::temp_dir();
@@ -1709,14 +1703,12 @@ pub(crate) fn dcc_asm_with_pipe(name: &str, src: &str, ssa_off: Option<&str>) ->
     text
 }
 
-// ============================================================================
-// P13 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
+// 发射形态断言：问「发射层到底发了哪条指令」时的公共入口
 //
 // 为什么用 `-S` 文本而不是 objdump：这是**同一个编码器**的记录，`check_asm_text_parity.sh`
 // 已保证它与 `.text` 字节逐条对应；另写一份反汇编解析只多一处会漂移的口径。
 // 为什么只按助记符判、不按整行文本判：寄存器家与槽偏移会随 regalloc 调整，
 // 钉整行等于把「哪条指令」这个判据绑到跑分无关的分配结果上。
-// ============================================================================
 
 /// 某档位下某个函数的发射文本（`-S` 输出里 `f:` 到 `.size f, .-f` 之间，含标签与 nop 填充）。
 pub(crate) fn dcc_fn_body_at(tag: &str, src: &str, opt: &str, func: &str) -> String {
@@ -1756,8 +1748,8 @@ pub(crate) fn count_cond_jump(body: &str) -> usize {
 
 /// 除帧指针 `%r13` 之外的押栈/出栈条数。
 ///
-/// P13 阶段1/2 的「无帧往返」判据：叶子函数里凡是非 `%r13` 的 push/pop，都是
-/// 「先押栈躲 rax 复用、再 pop 回来」那条老形态（§3.1/§3.2）。callee-saved 走的是
+/// 「无帧往返」判据：叶子函数里凡是非 `%r13` 的 push/pop，都是
+/// 「先押栈躲 rax 复用、再 pop 回来」那条老形态。callee-saved 走的是
 /// `mov %rbx, -16(%r13)` 这类帧槽，不经 push/pop。
 pub(crate) fn non_frame_push_pop(body: &str) -> usize {
     body.lines()
@@ -1770,7 +1762,7 @@ pub(crate) fn non_frame_push_pop(body: &str) -> usize {
 
 /// 「落点就是下一条指令」的 `jmp` 条数（中间隔着的一串标签都指向同一地址，算到下一条）。
 ///
-/// 判据给 §2.2 的负结果用：那次删掉 135 条恒定跳转实测反而慢 3.8%（位置移动把热循环
+/// 判据给负结果用：那次删掉 135 条恒定跳转实测反而慢 3.8%（位置移动把热循环
 /// 体推离了原有对齐），所以这条形态目前**必须保留**；本函数是它的回归防线。
 pub(crate) fn count_jmp_to_next(body: &str) -> usize {
     let lines: Vec<&str> = body.lines().collect();
@@ -1794,12 +1786,10 @@ pub(crate) fn count_jmp_to_next(body: &str) -> usize {
     n
 }
 
-// ============================================================================
-// Phase 6.2 收尾：gdb 实读 dcc `-g` 产物的共享助手（自 tests/integration/dwarf_gdb.rs 搬入）
+// 收尾：gdb 实读 dcc `-g` 产物的共享助手（自 tests/integration/dwarf_gdb.rs 搬入）
 //
-// 搬进来的理由不是「凑过 STRUCT-HELPER」，而是 §14 的意图：主题子文件应当是一条
+// 搬进来的理由不是「凑过 STRUCT-HELPER」，而是意图：主题子文件应当是一条
 // `#[test]` 序列，共享的「怎么编、怎么跑 gdb、怎么读 readelf」属于这里。
-// ============================================================================
 
 /// 故意让「源码序」与「地址序」不同序：`sink` 在**第 1 行**就有原型，而它在 `.text` 里排在
 /// `f` 之后。这正是 CU 区间取 `functions.first()/last()` 时会算错、取 min/max 时才对的形状
@@ -1855,7 +1845,7 @@ pub(crate) fn dwarf_gdb_build(
 }
 
 /// `dwarf_gdb_build` 的带环境变量版本：`-O2` 那条用例需要同时拿到**并行**与**串行**
-/// 两份产物（`DCC_NO_PARALLEL=1` 是 `cli.rs` 里 `opt >= 2` 那条开关的唯一逃生门），
+/// 两份产物（`DCC_NO_PARALLEL=1` 是 `cli.rs` 里 `opt >= 2` 那条开关的唯一开关），
 /// 而两者只能由环境区别。
 pub(crate) fn dwarf_gdb_build_env(
     tag: &str,
@@ -2024,7 +2014,7 @@ pub(crate) fn dwarf_reg_name(loc: &str) -> Option<String> {
 /// 帧布局/寄存器家/`nop` 填充的差异不淹掉真问题。
 ///
 /// 也只按「助记符 + 操作数」判，不盯整行字节：寄存器家与槽偏移随 regalloc 变。
-/// 自 `tests/integration/c_asm.rs` 上移（§5.19，现 `cmpxchg16b` 一组也在用）。
+/// 自 `tests/integration/c_asm.rs` 上移（现 `cmpxchg16b` 一组也在用）。
 pub(crate) fn objdump_insns_of(obj: &std::path::Path, func: &str, watched: &[&str]) -> Vec<String> {
     let out = Command::new("objdump")
         .args(["-d"])

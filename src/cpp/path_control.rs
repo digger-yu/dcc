@@ -1,4 +1,4 @@
-//! C++ 编译路径控制 (Stage 0).
+//! C++ 编译路径控制.
 //!
 //! 该模块提供三件事:
 //!
@@ -87,7 +87,7 @@ impl PathDecision {
 
 /// 给定 `--cxx-native` 模式与 feature 集合, 计算路径决策
 ///
-/// 决策依据 (Stage 0 多档支持矩阵):
+/// 决策依据 (多档支持矩阵):
 ///
 /// - `Off` → 强制 legacy, 给出明确 reason
 /// - `On`  → 强制 native; 由 driver 在调用方把低于 `EndToEnd` 的特性升级为
@@ -151,7 +151,7 @@ impl PathStats {
         }
     }
 
-    /// Stage 10.3: 记录一次不支持的特性 (按 `feature@level` 聚合, 形如
+    /// 记录一次不支持的特性 (按 `feature@level` 聚合, 形如
     /// `FunctionTemplate@EndToEnd` / `Concept@Parsed`)。与 [`Self::record_fallback`]
     /// 共用底层 map, 调用方按"是不是 feature"二选一。
     ///
@@ -221,7 +221,7 @@ pub fn global_stats() -> &'static PathStats {
 /// 这是 Off / fallback 路径的真实入口:
 ///
 /// - 接受完整 C++ AST (`Vec<CppDecl>`), 转发给 `cpp::legacy::lower_to_c`
-/// - Stage 0 要求 legacy 边界只通过 `cpp::legacy` 入口, 本函数是薄转发
+/// - 要求 legacy 边界只通过 `cpp::legacy` 入口, 本函数是薄转发
 /// - 错误情况返回 `Err(String)` 而非 panic, 让调用方可以走 fallback 兜底
 pub fn legacy_lower_to_c(
     decls: &[crate::cpp::parser::CppDecl],
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(d.path_name(), "legacy");
         let r = d.fallback_reason().unwrap();
         assert!(r.contains(probe.name()), "got: {}", r);
-        // Stage 0 多档: 原因里要带当前档位 (parsed/sema/lowered/...) 以便审计.
+        // 多档: 原因里要带当前档位 (parsed/sema/lowered/...) 以便审计.
         assert!(r.contains("@"), "got: {}", r);
     }
 
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn record_unsupported_feature_aggregates_by_feature_name_and_level() {
-        // Stage 10.3: 必须按 `feature@level` 聚合 (Concept@Parsed 等),
+        // 必须按 `feature@level` 聚合 (Concept@Parsed 等),
         // 与 `record_fallback` 同入口, 但 key 形式不同. summary 文本要把
         // 两个特性独立成两条 (而不是合并到一个计数)。
         use crate::cpp::feature_matrix::CppSupportLevel;
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn record_unsupported_feature_key_format() {
-        // Stage 10.3 验收: key 形式 `feature_name@level_name`, 不能漏 `@`
+        // 验收: key 形式 `feature_name@level_name`, 不能漏 `@`
         use crate::cpp::feature_matrix::CppSupportLevel;
         let s = PathStats::new();
         s.record_unsupported_feature(CppFeature::FunctionTemplate, CppSupportLevel::EndToEnd);

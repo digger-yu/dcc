@@ -1,12 +1,11 @@
 // src/codegen/shared/homes.rs —— 「这个后端的家（home）能力面」的**唯一**声明处。
 //
-// 为什么必须有一份显式声明（`docs/p12-physreg-spill-design.md` §7 Phase 6.4）：
-// P12 的位置表（`crate::location::Location`）与 `register asm("...")` 的用户文本请求
+// 位置表（`crate::location::Location`）与 `register asm("...")` 的用户文本请求
 // 都是**前端产物**，四个非 x86_64 后端的变量模型今天只有栈（它们的 emit 目录里对
 // `Location` 与 `register_name` 的引用数实测为 **0**）。那带来两种静默：
 //
 //   1. 分配器（只有 x86_64 跑）给出一个 `Reg`/`Spill`/`Imm` 家，别的后端读不到就当
-//      没有 —— 那是「家/属性在某条通路上静默消失」那一族（§11.14 的 F3/F4 同族）。
+//      没有 —— 那是「家/属性在某条通路上静默消失」那一族（F4 同族）。
 //   2. 用户写 `register int p asm("rbx")` 编到 aarch64 上，声明被静默忽略，变量住在
 //      栈槽里、读出来是未初始化的垃圾；而 gcc 在这里报
 //      `error: invalid register name for ‘p’`（实测：aarch64/riscv64 交叉 gcc 对
@@ -28,7 +27,7 @@ use crate::diagnostics::Severity;
 /// 一个后端的「家」能力面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeSupport {
-    /// 栈 + 物理寄存器（今天只有 x86_64：P12 的分配器、序言保存、asm 规划器都认号）。
+    /// 栈 + 物理寄存器（今天只有 x86_64：分配器、序言保存、asm 规划器都认号）。
     StackAndRegister,
     /// **只有栈**。收到任何非栈家都必须硬错误，不允许静默降级成栈槽。
     StackOnly,
@@ -238,7 +237,7 @@ fn check_stmt(arch: Arch, s: &Stmt, out: &mut Vec<Diagnostic>) {
 
 /// 表达式树里的语句表达式块 `({...})` 也带声明，所以整棵树都要走。
 /// 这里**不留 `_`**：新增 `Expr` 变体会直接编不过，而不是静默漏一个子树
-/// （§11.14 F4 与 `opt.rs::expr_has_unsafe_ssa_pattern` 是同一条纪律）。
+/// （与 `opt.rs::expr_has_unsafe_ssa_pattern` 是同一条纪律）。
 fn check_expr(arch: Arch, e: &crate::ast::Expr, out: &mut Vec<Diagnostic>) {
     use crate::ast::Expr as E;
     match e {
@@ -379,12 +378,12 @@ fn check_var(arch: Arch, v: &VarDecl, out: &mut Vec<Diagnostic>) {
         } else {
             // 名字是本 target 的寄存器，但本后端实现不了这个家：报**警告**而不是错误。
             //
-            // 为什么不硬拒（§11.6.4 自己定的约束：「新增的非法名报错只针对本来就不是
+            // 为什么不硬拒（自己定的约束：「新增的非法名报错只针对本来就不是
             // 寄存器名的输入（gcc 也报错），不得把原本能编的合法程序变成编不了」）：
             // `register unsigned long current_stack_pointer asm("sp")` 是内核在用的
             // 写法，riscv64/arm 的 gcc 都接受它；在这里改成错误就是把能编的源码
             // 弄红。但也不允许继续静默：诊断里写清「变量留在栈槽里、读出来是
-            // 未初始化的值」与要补什么，同一形状的处理先例是 §11.14 F5 对 `%rsp` 的
+            // 未初始化的值」与要补什么，同一形状的处理先例是  对 `%rsp` 的
             // 分寸（只读的别名保留，真正危到的才拒）。
             out.push(Diagnostic {
                 sev: Severity::Warning,
@@ -398,11 +397,7 @@ fn check_var(arch: Arch, v: &VarDecl, out: &mut Vec<Diagnostic>) {
                 ),
                 span: v.span.clone(),
                 source_line: None,
-                hint: Some(
-                    "要支持它，需要给该后端补 Home 抽象、序言保存通道与干涉表；\
-                     见 docs/p12-physreg-spill-design.md §7 Phase 6.4"
-                        .to_string(),
-                ),
+                hint: Some("要支持它，需要给该后端补 Home 抽象、序言保存通道与干涉表".to_string()),
             });
         }
     }
@@ -527,7 +522,7 @@ mod tests {
 
     /// 用户写的 `register asm(...)` 在任何只支持栈的后端都不允许静默，但分寸不同：
     /// 非法名（该 target 没这个寄存器）是**错误**，与 gcc 同判据；合法名但本后端
-    /// 实现不了是**警告**，不改变更能编的事实（§11.6.4 的约束：不得把原本能编的
+    /// 实现不了是**警告**，不改变更能编的事实（约束：不得把原本能编的
     /// 合法程序变成编不了）。
     #[test]
     fn register_asm_request_is_never_silently_dropped() {
@@ -581,7 +576,7 @@ mod tests {
     }
 
     /// 声明可能藏在**语句子树**里：`for` 的 init、语句表达式块、嵌套函数体。
-    /// 少一条通路就是「家在某条通路上静默消失」的同族形状（§11.14 的 F3/F4）。
+    /// 少一条通路就是「家在某条通路上静默消失」的同族形状（F4）。
     #[test]
     fn declarations_inside_statement_subtrees_are_scanned() {
         let prog = parse_ok(

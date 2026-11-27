@@ -1,4 +1,4 @@
-// src/ssa/passes.rs - M16 优化 pass 集合
+// src/ssa/passes.rs - 优化 pass 集合
 //
 // 全部 pass 在新 SSA IR 上工作 (`crate::ssa`)。返回 `true` 表示该 pass 改了 IR,
 // 调度器 (`Pipeline::run`) 用来决定是否需要再跑一次上游 pass。
@@ -14,7 +14,7 @@
 //   P8  loop_tiling                 - 已删除 (伪实现, 见下文说明)
 //   P9  loop_interchange            - 已删除 (伪实现, 见下文说明)
 //   P10 tail_call_optimization      - TCO
-//   P11 (已删除) 函数属性传播      - 热/冷/noreturn 由后端直读 AST 属性, 见下文 P11 注释
+//   P11 (已删除) 函数属性传播      - 热/冷/noreturn 由后端直读 AST 属性, 见下文说明
 //   P12 (已删除) 寄存器分配        - hint 对机器码零影响且误报 changed, 见下文 P12 注释
 //   P12b ubsan_ir_instrument        - UBSAN 在 IR 层插桩
 //   P13 (已删除) alias_set          - 三档判别只被自己的单测调用，无产物消费者
@@ -54,7 +54,7 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     if level < 2 {
         return;
     }
-    // W43：本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。
+    // 本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。
     let metrics = crate::pass_metrics::function_enter(func.blocks.len());
     // P16 软件流水：**必须在其它改写循环的 pass 之前跑**。放到管线末尾时实测产物
     // 与关闭时逐字节相同（-O2 下一个循环也没流水）：ivop / GVN / SCCP / 展开 / 分块
@@ -136,9 +136,9 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 控制流但会改变块内容)。`rebuild_block` 与 `find_loop_body_multi` 沿 `preds` 走,
     // 所以管线**结束前必须刷一次 CFG 缓存**, 否则重建拿到的是旧边。
     refresh_cfg_caches(func);
-    // W43：结束本函数记账；debug 构建在这里断言块访问次数上界，release 不断言。
+    // 结束本函数记账；debug 构建在这里断言块访问次数上界，release 不断言。
     crate::pass_metrics::function_leave(metrics);
-    // W44：SSA 每函数往返后再检查一次 RSS（大 TU 的主要增长点）。
+    // SSA 每函数往返后再检查一次 RSS（大 TU 的主要增长点）。
     crate::debug::rss_budget_check("ssa");
 }
 
@@ -203,17 +203,15 @@ pub fn run_pipelining(func: &mut Function) -> bool {
     changed
 }
 
-/// 临时诊断用: `DCC_SSA_OFF=dse,gvn,jt,die,dbe` 逐个关掉本轮新增的 pass 以二分定位。
+/// 临时诊断用: `DCC_SSA_OFF=dse,gvn,jt,die,dbe` 逐个关掉新增的 pass 以二分定位。
 pub fn ssa_dbg_off(name: &str) -> bool {
     std::env::var("DCC_SSA_OFF")
         .map(|v| v.split(',').any(|s| s.trim() == name))
         .unwrap_or(false)
 }
 
-// =====================================================================
 // P1. 跨函数 DCE - 简化: 在 driver 层基于 call graph 做; 本函数仅做
 //      函数内未使用指令裁剪 + 死 BB 消除
-// =====================================================================
 
 /// 函数内死代码: 移除产生但未使用的 pure 指令 (保守: 仅删除 dest 无后续
 /// 引用的 Binop/Unary/Cast/Select, 不动 Store/Call/Load)。
@@ -334,9 +332,7 @@ pub fn dead_bb_elim(func: &mut Function) -> bool {
     func.blocks.len() != before
 }
 
-// =====================================================================
 // P2. 强度削减
-// =====================================================================
 
 /// `i * 2^N`  -> `i << N` ; `i / 2^N` -> `i >> N` (仅无符号)。
 /// Mul→Shl 对有符号/无符号均安全; Div→Shr 仅对无符号类型执行,
@@ -430,9 +426,7 @@ fn const_pow2(o: &Operand) -> Option<u32> {
     None
 }
 
-// =====================================================================
 // P3. 归纳变量优化
-// =====================================================================
 
 /// 识别 for 循环里的 `i * C` 与 `i + K` 模式, 把乘法换成对 i 的步长调整。
 /// 真正的归纳变量检测: 找到循环回边中定义的变量 (induction var),
@@ -498,9 +492,7 @@ fn find_induction_vars(func: &Function) -> HashSet<String> {
     ivs
 }
 
-// =====================================================================
 // P5. 指令调度 (list scheduling within basic block)
-// =====================================================================
 
 /// 在每个 BB 内做局部 list scheduling。调度器显式建模 SSA def-use、
 /// 内存顺序和 inline asm clobber：`memory` clobber 只作为内存屏障，
@@ -905,9 +897,7 @@ fn asm_constraints_touch_memory(constraints: &[String]) -> bool {
     constraints.iter().any(|c| c.contains('m'))
 }
 
-// =====================================================================
 // P8 循环分块 / P9 循环交换 —— 已删除 (伪实现会静默误编译)
-// =====================================================================
 //
 // 两个旧 pass 都只按 **BB 名字** 猜测循环形态，且都不产生真实变换：
 //
@@ -927,9 +917,7 @@ fn asm_constraints_touch_memory(constraints: &[String]) -> bool {
 // 变量边界形态的误编译，缺口记录见 `docs/missing_features.md`)，
 // 保留“看起来在做”的伪实现只会把错值交给后端，故删。追踪项: P9/P10。
 
-// =====================================================================
 // P10. TCO (Tail Call Optimization)
-// =====================================================================
 
 /// 检测函数末尾 `return f(...)` 形式: 如果 `f` 名字与当前函数相同,
 /// 将尾递归调用转换为跳转到函数入口 BB (用 goto start 代替 call + ret)。
@@ -985,9 +973,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
     true
 }
 
-// =====================================================================
 // P11. 函数属性 (cold / hot / noreturn) —— 不在本层做
-// =====================================================================
 //
 // 旧 P11 `function_attribute_propagation` 在 entry BB 顶端伪造三条
 // `Store{e: SymAddr("__dcc_section_cold"), src: 1}` / `__dcc_section_hot` /
@@ -1003,9 +989,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 // `f.body` —— SSA 层的属性位改动本来就不会回到 AST。因此正确做法不是「把 hint
 // 发对」, 而是删掉这个 pass: 它既改不动真源, 又在产物里造了一条会崩的写。
 
-// =====================================================================
 // P12. 寄存器分配 —— 占位实现已删, 真正的分配不属本层
-// =====================================================================
 //
 // 旧 P12 在 entry BB 塑一条 `Store{e: SymAddr("__dcc_regalloc_done"), src: <统计量>}`
 // 并 `return true`。三件事同时不成立:
@@ -1026,9 +1010,7 @@ pub fn tail_call_optimization(func: &mut Function) -> bool {
 // 删而非留的理由: 不影响产物的 pass 不叫「已完成」, 叫死代码; 而它的区间计算与扫描
 // 算法已在 git 历史里, 后端重写时可直接取回。本文件的头注释同步修正了 P12 的条目。
 
-// =====================================================================
 // P12b. UBSAN IR 层插桩
-// =====================================================================
 
 /// UBSAN IR 层插桩: 在优化后的 SSA IR 上扫描可能产生未定义行为的
 /// 指令, 插入运行时检查 guard。与 AST 层 sanitizer 互补:
@@ -1175,9 +1157,7 @@ fn ubsan_kind_hash(kind: &str) -> i128 {
     hash as i128
 }
 
-// =====================================================================
 // P14. Speculative execution
-// =====================================================================
 
 /// 投机执行: 把「分支条件真正需要、且提前求值不新增可观察行为」的纯计算提到 BB 顶端,
 /// 让分支尽早算出 (在本块内把这条链上提, 后端便能尽早发分支)。
@@ -1360,9 +1340,7 @@ fn may_trap(kind: &InstKind) -> bool {
     }
 }
 
-// =====================================================================
 // P15. SCCP (Sparse Conditional Constant Propagation)
-// =====================================================================
 
 /// 简化版 SCCP: 单函数内, 对每个 SSA 值维护 lattice { Undef, Const(v), Top }。
 /// 工作流:
@@ -1396,7 +1374,7 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     while changed && iter < 16 {
         changed = false;
         iter += 1;
-        // W43：一次不动点迭代 = 一轮整树扫描（SCCP 最多 16 轮，这是「同一块被
+        // 一次不动点迭代 = 一轮整树扫描（SCCP 最多 16 轮，这是「同一块被
         // 访问 >2 次即 panic」那条判据会误报的地方）。
         crate::pass_metrics::round();
         for bb_name in &sweep_order {
@@ -1575,9 +1553,7 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     modified
 }
 
-// =====================================================================
 // P15b. VRP (Value Range Propagation)
-// =====================================================================
 
 /// 闭整数区间 `[lo, hi]`（恒有 `lo <= hi`；永不用"空区间"表达不可达）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1632,7 +1608,7 @@ fn vrp_hull(a: VrpRange, b: VrpRange) -> VrpRange {
 
 /// P15b. VRP: 对每个 SSA 名维护闭整数区间，沿 CFG 做**边敏感**前向数据流，
 /// 在 Branch 的真/假出边对比较操作数做反向精化；不动点后把可证恒为 0 / 恒非 0
-/// 的 `Branch{cond}` 写成 `Operand::Int`。死块与死调用的删除交给既有的
+/// `Branch{cond}` 写成 `Operand::Int`。死块与死调用的删除交给既有的
 /// P19 jump_threading + P18/P20 die/dbe —— 本 pass **只改分支条件操作数**，
 /// 不替换任何普通操作数、不改 CFG 拓扑（与 SCCP 制造过的形状同构）。
 ///
@@ -2134,9 +2110,7 @@ fn vrp_provable_branch_value(
     }
 }
 
-// =====================================================================
 // P15a. member_store_forward: 跨块 MemberStore -> MemberLoad 拷贝传播
-// =====================================================================
 
 /// 「直接结构体字段」是否值得跟踪: 非 `->`、非位域、标量整数字段, 且所属为 Struct
 /// (Union 字段互相重叠, 不跟踪; 位域共享存储单元, 不跟踪)。
@@ -2247,7 +2221,7 @@ fn msf_apply_inst(kind: &InstKind, m: &mut MsfMap, defs: &HashMap<String, InstKi
 /// 保守性: 只跟踪**直接**结构体标量字段 (非 `->`/非位域/非 union); 任何调用、
 /// 指针解引用、数组/不透明写都清空全部状态 (可能别名); 汇合处取交集 (要求所有
 /// 前驱写入**同一个 SSA 名**); 转发要求 src 与 load 目标同类型; 只移除非 volatile
-/// 的 MemberLoad。宁漏勿错。
+/// MemberLoad。宁漏勿错。
 pub fn member_store_forward(func: &mut Function) -> bool {
     let defs = collect_defs(func);
     let preds = preds_from_terminators(func);
@@ -2568,9 +2542,7 @@ fn eval_unop(op: UnOp, v: i128) -> Option<i128> {
     })
 }
 
-// =====================================================================
 // 跨函数 DCE: 在 module 层面做, 由 driver 调用 (不放在 run)
-// =====================================================================
 
 /// 跨函数 DCE: 给定函数集合 + 已知的入口，标记可达函数，
 /// 删除不可达的 internal static 函数 (FuncDecl)。
@@ -2706,7 +2678,7 @@ pub fn cross_function_dce_with_roots(
 /// 「无论如何都得留着」的硬根。除了传统的非 static/main/extern/`__used`/`retain`/ctor/dtor，
 /// 还必须包含下面这些「C 层没人调用是常态」的形状——误删它们的代价远比少删一点大：
 ///   * `alias_name.is_some()`：`__attribute__((alias/copy))` 的**持有者**自己。旧版只把 alias
-///     的目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
+///     目标当根（`opt.rs` 里做了），持有者却因「没人直接调用」被删 ⇒ `.set` 消失、
 ///     弱桩不可见；
 ///   * `ifunc_resolver.is_some()` / `!target_clones.is_empty()`：这两个字段本身就代表
 ///     「产物里有对外可见的实体」（IFUNC 基名、CPUID 变体族）；
@@ -2773,7 +2745,7 @@ fn walk_block_refs(
 
 /// 一个「项列表」层面的引用采集。拆出来是因为 `Stmt::Switch` 除了 `cases` 还有一份
 /// `prelude`（`switch (x) { a = f(); case 1: … }` 里第一个 case 之前的那些语句），而调用图
-/// 以前只看 `expr` + `cases` ⇒ **只被 prelude 调用的 `static` 函数会被 M16 跨函数 DCE 当作
+/// 以前只看 `expr` + `cases` ⇒ **只被 prelude 调用的 `static` 函数会被 跨函数 DCE 当作
 /// 不可达删掉，而 `call` 照样发射**（实测 `-O2` 链接报 `undefined reference to 'addone'`，
 /// `-O0/-O1` 正常）。同一个不穷尽在 `structure.rs`（发射）与 `ast_dispatch.rs`（事实收集）里
 /// 都已经走 `prelude`，只有这里没走。
@@ -2810,7 +2782,7 @@ fn walk_items_refs(
                 // size_mul(count, sizeof))`）。那里 `count` 是常量，但尺寸表达式里的 `Call`
                 // 不进常量求值（bound 在 sema 阶段就算，早于内联/常量折叠）⇒ 类型被当成
                 // VLA、codegen 真的发出 `call size_mul`；而这份 walker 以前只看 `v.init`，
-                // 看不到 bound 里的调用 ⇒ `size_mul`/`size_add` 被 M16 跨函数 DCE 当不可达
+                // 看不到 bound 里的调用 ⇒ `size_mul`/`size_add` 被 跨函数 DCE 当不可达
                 // 删掉，链接报 `undefined reference to 'size_mul'`（实测 `fs/notify/fdinfo.o`；
                 // 五秒夹具：`unsigned char buf[mul_sz(3,4)];`）。
                 // VLA bound 的调用收集必须下探结构体字段（`__DEFINE_FLEX` 的匿名 union
@@ -2819,7 +2791,7 @@ fn walk_items_refs(
                 // 重复展开，规模是指数级。实测 `net/ipv4/tcp_input.o` 因此 25 分钟不出产物，
                 // perf/gdb 一直停在 `walk_type_refs` 的 Struct 分支上。一次展开内按字段表
                 // 地址去重：同一份字段表里的 VLA bound 只会被收一遍，收集本身是幂等的。
-                // W42：`VisitSet` 实例作用域是**一个声明根**，不得跨声明共享（变量槽按
+                // `VisitSet` 实例作用域是**一个声明根**，不得跨声明共享（变量槽按
                 // 首次出现序分配，跨根去重会改变 `var_bytes`/帧）。
                 let mut ty_seen = crate::visit_set::VisitSet::new();
                 walk_type_refs(&v.ty, func_names, calls, address_taken, &mut ty_seen);
@@ -2870,7 +2842,7 @@ fn walk_type_refs(
         // （实测 `fs/notify/fdinfo.o` 的 `size_mul`/`size_add` 仍然被删）。
         Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
             // 同一份字段表只展开一次（见调用点处 `ty_seen` 的理由）。
-            // insert-only（W41）：这里不判环，只登记，不调 leave。
+            // insert-only：这里不判环，只登记，不调 leave。
             if !seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                 return;
             }
@@ -3190,7 +3162,7 @@ fn collect_uses(k: &InstKind, out: &mut Vec<String>) {
 /// 收集表达式里**按名字**读到的对象（基名，不是 SSA 名）。
 ///
 /// 可见性放到 `ssa` 模块级：`liveness` 要用它回答「这条 `PreservedDecl` 的
-/// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边（报告 §5.38）。
+/// 初始化式读了哪些基名」—— 那些读取在 IR 里没有 use 边。
 pub(super) fn collect_expr_uses(e: &Expr, out: &mut Vec<String>) {
     match e {
         Expr::Ident { name, .. } => out.push(name.name.clone()),
@@ -3387,9 +3359,7 @@ fn operand_uses_op(o: &Operand) -> Vec<String> {
     v
 }
 
-// =====================================================================
 // 通用 CFG / 重命名工具 (P17 / P18 / P19 共用)
-// =====================================================================
 
 /// 从终结符派生后继。**不得**读 `bb.succs`: `succs`/`preds` 是 SSA 构造时填的缓存,
 /// 任何改 terminator 的 pass 之后即为脏 (见 `crate::ssa::cfg::term_succs` 的同一说明)。
@@ -3483,7 +3453,7 @@ fn operand_identity(o: &Operand) -> String {
 /// 类型标签: 参与值号时必须能区分不同类型 (`Cast` 的目标准类型与 `Bin` 的宽度)。
 ///
 /// 走 `Type::identity_tag`（确定且有界）而不是派生 `Debug`：`Debug` 按树展开聚合类型
-/// 的字段, 内核里的共享 DAG 类型（`struct page` 等）会按层翻倍, 实测单次申请 3.4 GB
+/// 字段, 内核里的共享 DAG 类型（`struct page` 等）会按层翻倍, 实测单次申请 3.4 GB
 /// 直接分配失败。`None` = 本次不参与值编号, 由调用方的 `Option` 链自然吞掉。
 fn type_tag_of(ty: &Type) -> Option<String> {
     ty.identity_tag()
@@ -3632,9 +3602,7 @@ fn access_loc(addr: &Operand, defs: &HashMap<String, InstKind>) -> StoreLoc {
     }
 }
 
-// =====================================================================
 // P17. GVN (全局值编号)
-// =====================================================================
 
 /// 一个纯运算的「表达式形状」: 运算 + 各操作数的值身份。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -3775,7 +3743,7 @@ pub fn gvn(func: &mut Function) -> bool {
                                     //
                                     // 不同基名同样危险：`target` 的基名只要在函数里还有
                                     // **别的版本**，塌缩后那条赋值语句就排在 `dest = …` 之前
-                                    // 的某处，读到的不是 `target` 这个版本而是它后来的重写。
+                                    // 某处，读到的不是 `target` 这个版本而是它后来的重写。
                                     // 实测 sqlite3.c：`main` 里 `List *r = 0` 被归一到更早的
                                     // `p = 0`（`r.1 = p.1 + 0`），重建后成为 `r = p`，于是
                                     // `sqlite3SrcListAppend` 拿到一个早已 free/realloc 过的
@@ -4013,9 +3981,7 @@ fn inst_reads_symbol_value(k: &InstKind) -> bool {
     }
 }
 
-// =====================================================================
 // P18. DSE (死存储消除)
-// =====================================================================
 
 /// 从某条写往后的「访问序列」元素。
 #[derive(Clone, PartialEq, Debug)]
@@ -4032,7 +3998,7 @@ enum FutureAccess {
 ///
 /// 判据 (局部 + 沿单入链的全局):
 ///   * 从本写往后走: 先遇到「同位置的写」⇒ 本写被覆盖 ⇒ 死; 先遇到任何可能读该位置
-///     的访问 ⇒ 活。走到一条**无后继**的终点 (Ret/Unreachable) 且全程无人读 ⇒ 死。
+///     访问 ⇒ 活。走到一条**无后继**的终点 (Ret/Unreachable) 且全程无人读 ⇒ 死。
 ///   * 链只沿「后继唯一前驱」扩展, 分支处直接截断当不完整 ⇒ 宁少删不错删。
 ///   * `is_volatile` 写永不删 (可观测副作用, 与有没有人读无关); volatile 读一律当读者。
 ///   * 位置不可名 (`*p` / `p->f` / 计算出的地址) 的写永不删 —— 本层没有 memory SSA,
@@ -4384,9 +4350,7 @@ where
     }
 }
 
-// =====================================================================
 // P19. Jump Threading (跳转穿线)
-// =====================================================================
 
 /// 跳转穿线: 消除常量分支与空跳转链, 减少冗余跳转与不可达块。
 ///
@@ -4597,9 +4561,7 @@ fn refresh_cfg_caches(func: &mut Function) {
     crate::ssa::refresh_cfg(func);
 }
 
-// =====================================================================
 // P16. 软件流水 —— 真实现已接入（上面 `run_pipelining`），旧占位已删
-// =====================================================================
 //
 // 旧 P16 是空函数体 + 无条件 `modified = true`: 它不改 IR 却报告「改了」,
 // 与旧 P12 同一种骗调度器的形态。当年留下三条前置，现在的状态：
@@ -5416,7 +5378,7 @@ mod tests {
         let bb = f.blocks.get("entry").unwrap();
         assert_eq!(bb.insts.len(), 1, "asm with memory clobber must be preserved");
     }
-    // ── P12b ubsan_ir_instrument tests ──
+    // P12b ubsan_ir_instrument tests
 
     /// 除/模可能陷阱: 上提后会跳过原本保护它的控制流, 整个块放弃。
     #[test]
@@ -5894,7 +5856,7 @@ mod tests {
         assert!(!f.blocks.contains_key(&mid), "空跳板块应不可达而被剔除");
     }
 
-    /// 本轮 P14 根因的回归守卫: 上提必须沿依赖关包络, 不得按 dest 名字字典序重排。
+    /// P14 根因的回归守卫: 上提必须沿依赖关包络, 不得按 dest 名字字典序重排。
     #[test]
     fn speculative_execution_never_moves_a_use_before_its_def() {
         let span = span();
@@ -6019,7 +5981,7 @@ mod tests {
     /// 含循环的函数现在无条件走 SSA 管线，本测试又直接调用 build + pipeline + rebuild，
     /// 所以它与「准入闸门」完全无关：即使今后某条准入判据把这类函数挡回 AST 路径，
     /// 这里仍然守住在 SSA 层必须成立的不变式。它的价值在于把这类检查从「行为对照
-    /// 能不能碰上这条路径」解耦出来（本轮解锁过程中，GVN 造出悬空引用与 phi 不覆盖
+    /// 能不能碰上这条路径」解耦出来（解锁过程中，GVN 造出悬空引用与 phi 不覆盖
     /// 体内使用两个真缺陷就是先由这类结构检查抢到的）。
     #[test]
     fn loop_ir_pipeline_keeps_ssa_invariants() {
@@ -6320,7 +6282,7 @@ mod tests {
         }))
     }
 
-    /// W41：`walk_type_refs` 与 `collect_free_idents_type` 同形 —— 20 层共享 DAG 的
+    /// `walk_type_refs` 与 `collect_free_idents_type` 同形 —— 20 层共享 DAG 的
     /// 叶子（VLA bound 里的调用）只能被收集一次。不去重时路径数是 2^20。
     #[test]
     fn walk_type_refs_dedupes_shared_type_dag() {

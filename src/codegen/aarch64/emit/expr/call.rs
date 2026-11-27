@@ -8,7 +8,7 @@ use crate::ir::{ExprKind, ExprLiteral, TypedExpr, ValueType};
 
 impl Aarch64Codegen {
     pub(crate) fn gen_call(&mut self, expr: &TypedExpr) {
-        // M25: 识别 __builtin_va_start / __builtin_va_end 内置函数, 不生成实际调用.
+        // 识别 __builtin_va_start / __builtin_va_end 内置函数, 不生成实际调用.
         // 调用形式: __builtin_va_start(ap, last) — 2 个参数 (children[1..] = [ap, last])
         //           __builtin_va_end(ap)         — 1 个参数 (children[1..] = [ap])
         let callee = self.callee_name(&expr.children[0]);
@@ -137,7 +137,7 @@ impl Aarch64Codegen {
             _ => {},
         }
 
-        // M7 修复: 聚合类型返回 > 16 字节, 走 sret (隐藏 x0 = sret slot)
+        // 聚合类型返回 > 16 字节, 走 sret (隐藏 x0 = sret slot)
         // 限制: 仅当 caller 有显式 local sret 时使用; 简化版只在调用方分配
         //       一个 <sret> 局部, callee 写到 [x0]
         let mut sret_reg_idx = 0usize;

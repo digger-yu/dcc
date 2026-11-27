@@ -1,7 +1,7 @@
 // src/codegen/x86_16/insn.rs —— code16 指令编码。
 //
 // 编码器只接受三种操作数宽度：B8 / B16 / B32（**没有 B64**）；地址只有 A16 / A32。
-// 前缀策略（方案 §6.3）：
+// 前缀策略：
 //   * 32 位操作（C 的 int/指针/long）      → 0x66
 //   * 32 位地址（ebp/esp 基址、SIB、绝对） → 0x67
 //   * 16 位操作（short、movw、stosw）      → 无
@@ -30,7 +30,7 @@ pub const EDI: u8 = 7;
 /// `base + disp` 能否用 A16（16 位寻址）表达。
 ///
 /// 只有栈帧（`EBP`）参与：`[bp+disp]` 与 `[ebp+disp]` 指向同一字节，因为 setup
-/// 的栈就落在 `_end <= 0x8000` 的段内镜像里（`setup.ld` 断言）。指针值不可靠：
+/// 栈就落在 `_end <= 0x8000` 的段内镜像里（`setup.ld` 断言）。指针值不可靠：
 /// 它可能是段外/高端地址（`0xb8000` 之类），把 `EBX` 也走 A16 会把高 16 位
 /// 截掉，所以寄存器基址一律用 A32（与 gcc `-m16` 一致，它也只在栈帧上不用 0x67）。
 fn a16_ok(base: u8, disp: i32) -> bool {
@@ -178,7 +178,7 @@ impl Codegen {
         }
     }
 
-    // ===== 栈 =====
+    // 栈
     /// `pushl %r` → `66 50+r`。
     pub fn push32(&mut self, r: u8) {
         self.u8b(0x66);
@@ -190,7 +190,7 @@ impl Codegen {
         self.u8b(0x58 + (r & 7));
     }
 
-    // ===== mov =====
+    // mov
     /// `movl $imm, %r` → `66 B8+r imm32`；**零**用 `xor %r,%r`（`66 31 C0+r*9`）。
     ///
     /// 尺寸动机：setup 段受 `setup.ld` 的 `_end <= 0x8000` 约束，`mov $0,%eax`
@@ -262,7 +262,7 @@ impl Codegen {
         self.modrm_mem(dst, base, disp);
     }
 
-    // ===== 扩展装载 =====
+    // 扩展装载
     /// `movzbl disp(%base), %r32` → `67 66 0F B6 /r`。
     pub fn movzbl_mem(&mut self, dst: u8, base: u8, disp: i32) {
         self.mem_pref(true, None, base, disp);
@@ -322,7 +322,7 @@ impl Codegen {
         self.modrm_mem(dst, base, disp);
     }
 
-    // ===== ALU =====
+    // ALU
     pub fn add_rr(&mut self, dst: u8, src: u8) {
         self.alu_rm_r(0x01, dst, src);
     }
@@ -514,7 +514,7 @@ impl Codegen {
         self.modrm_mem(1, base, disp);
     }
 
-    // ===== 带下标的访存（A32 + SIB）=====
+    // 带下标的访存（A32 + SIB）
     //
     // `a[i]`、`p->f[i]` 这类形状用 `disp(%base,%index,2^scale)` 一条指令完成
     // 「基址 + 下标*元素大小 + 字段位移」。旧实现是 lea/push/imul/pop/add 五条
@@ -642,7 +642,7 @@ impl Codegen {
         self.modrm_sib(dst, base, index, scale, disp);
     }
 
-    // ===== 绝对寻址（A16 disp16 + R_386_16）=====
+    // 绝对寻址（A16 disp16 + R_386_16）
     ///
     /// `mod=00 rm=110` 在 A16 下是 disp16 绝对地址（`66 8B 06 xx xx`），比 A32
     /// 形态（`67 66 8B 05 xx xx xx xx`）每条省 3 字节：A16 本身不占 0x67、位移
@@ -806,7 +806,7 @@ impl Codegen {
         self.u8b(0xf7);
         self.modrm_mem(6, base, disp);
     }
-    // ===== 控制流 =====
+    // 控制流
     pub fn ret(&mut self) {
         self.u8b(0x66);
         self.u8b(0xc3);
@@ -902,7 +902,7 @@ impl Codegen {
         self.modrm_sib(2, base, index, scale, disp);
     }
 
-    // ===== code16 内联汇编用到的系统/杂项指令 =====
+    // code16 内联汇编用到的系统/杂项指令
     /// `pushfl` → `66 9C`。
     pub fn pushfl(&mut self) {
         self.u8b(0x66);
@@ -1084,7 +1084,7 @@ impl Codegen {
         self.u8b(rel as u8);
     }
 
-    // ===== 段寄存器 =====
+    // 段寄存器
     /// `mov %ax, %seg` → `8E /r`（16 位操作，无 0x66）。
     pub fn mov_seg_from_r16(&mut self, seg: u8, r: u8) {
         self.u8b(0x8e);
@@ -1096,7 +1096,7 @@ impl Codegen {
         self.u8b(0xc0 | ((seg & 7) << 3) | (dst & 7));
     }
 
-    // ===== 端口 I/O / 杂项 =====
+    // 端口 I/O / 杂项
     pub fn in_imm8(&mut self, width: u8, port: u8) {
         // width: 8/16/32 位
         match width {

@@ -1,8 +1,8 @@
-//! C++20 modules BMF 序列化 (M26)
+//! C++20 modules BMF 序列化
 //!
 //! BMF (Binary Module Format) 是 dcc 自定义的模块接口文件格式:
 //! 记录模块名 + export 声明 (函数签名 / 类布局 / 变量) + import 列表,
-//! 供跨 translation unit 合并模块接口 (M26.4: 真实跨 TU import).
+//! 供跨 translation unit 合并模块接口 (真实跨 TU import).
 //!
 //! 实现: 零依赖文本格式, 前缀 magic `DCC_BMF_V1`, 每行一条记录:
 //! ```text
@@ -13,12 +13,12 @@
 //! X <partition-name>          ; import :part 分区 (其导出并入本模块)
 //! E F <src-name> <full-c-decl>   ; export 函数 (decl 含 mangled 链接名, 如
 //!                                  `int _Z6answerv()`)
-//! E C <class-name> <layout>      ; export 类 (M28.3/M28.5 扩展布局描述)
+//! E C <class-name> <layout>      ; export 类 (扩展布局描述)
 //! E V <name> <full-c-decl>       ; export 变量
-//! E T <template-name> <params>   ; export 模板 (M28.4: 可带原文体)
+//! E T <template-name> <params>   ; export 模板 (可带原文体)
 //! ```
 //!
-//! ### `E C` layout 字段 (M28.3 / M28.5, 向后兼容的尾标记风格)
+//! ### `E C` layout 字段 (向后兼容的尾标记风格)
 //! ```text
 //! <layout> ::= [@class|@struct|@union] {<base>|<field>}
 //! <base>   ::= @base:<access>:<v|->:<Name>[<args>]
@@ -26,16 +26,16 @@
 //! ```
 //! 例: `E C Rect @class @base:public:-:Shape @private int w; int h;`.
 //! 无标记的旧文本 (`int x; int y;`) 仍合法 —— 按 `struct` + 成员全 public 解释
-//! (即 M26 的历史行为). `public` 不写标记, 因此 public 类的文本与旧版一致.
+//! (即 的历史行为). `public` 不写标记, 因此 public 类的文本与旧版一致.
 //!
 //! ### `E F` signature 尾部标记
-//! `@virtual` / `@const` / `@private` / `@protected` (M28.3 新增访问级;
+//! `@virtual` / `@const` / `@private` / `@protected` (新增访问级;
 //! 顺序固定为 virtual -> const -> access, public 不写).
 //!
-//! ### `E T` 模板原文 (M28.4)
+//! ### `E T` 模板原文
 //! `<params> @body=<转义后的模板声明原文>`; 原文里 `\`->`\\`、换行->`\n`、
 //! 制表->`\t`、`@`->`\@`, 保证单行且可逆. 导入端把原文重新喂给 parser,
-//! 使跨 TU 模板能参与实例化 (旧文本无 `@body=` -> 仅记名字, 行为同 M26).
+//! 使跨 TU 模板能参与实例化 (旧文本无 `@body=` -> 仅记名字).
 //!
 //! 设计原则: 纯字符串序列化, 不依赖 lower / parser 上下文;
 //! `serialize` / `parse` 互为逆操作 (round-trip).
@@ -49,7 +49,7 @@ pub enum BmfKind {
     Function,
     Class,
     Variable,
-    /// M26: export template 模板导出
+    /// export template 模板导出
     Template,
 }
 
@@ -72,9 +72,9 @@ pub struct BmfModule {
     pub name: String,
     pub exports: Vec<BmfExport>,
     pub imports: Vec<String>,
-    /// M26.4: 本模块的分区名 (`module name:part;` 时 = Some("part"))
+    /// 本模块的分区名 (`module name:part;` 时 = Some("part"))
     pub partition: Option<String>,
-    /// M26.4: 导入的分区 (`import :part;` -> "part"); 其导出并入本模块
+    /// 导入的分区 (`import :part;` -> "part"); 其导出并入本模块
     pub part_imports: Vec<String>,
 }
 
@@ -108,7 +108,7 @@ impl BmfModule {
                     out.push_str(&format!("E V {} {}\n", e.name, e.signature));
                 },
                 BmfKind::Template => {
-                    // M26: 模板导出格式 E T <name> <params>
+                    // 模板导出格式 E T <name> <params>
                     out.push_str(&format!("E T {} {}\n", e.name, e.signature));
                 },
             }
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn partition_and_part_imports_round_trip() {
-        // M26.4: `P` (partition 名) 与 `X` (分区导入) 行序列化/解析往返
+        // `P` (partition 名) 与 `X` (分区导入) 行序列化/解析往返
         let m = BmfModule {
             name: "mymod".to_string(),
             exports: vec![BmfExport {

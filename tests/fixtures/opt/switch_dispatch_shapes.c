@@ -1,4 +1,4 @@
-/* switch 分派形态的行为夹具（P13 阶段6 批1「跳表」的前置判据）。
+/* switch 分派形态的行为夹具（「跳表」的前置判据）。
  *
  * 为什么先写它再写跳表：批1 要把稠密整型 selector 的比较链换成查表分派，而表分派最容易
  * 在六个地方静默错值 —— 有符号负数下标（必须按有符号判域或用无符号 `ja` 一次性挡掉）、
@@ -31,7 +31,7 @@ static int fails;
  * 只想问「分派选中了哪个臂」。于是这里只做 switch ↔ 手写 if/else 的相等断言，
  * 不引入任何宽度混合的算术。 */
 
-/* --- 形态 1：稠密 0..7（跳表的主场景） --- */
+/* 形态 1：稠密 0..7（跳表的主场景） */
 static int sw_dense(int k) {
     switch (k) {
         case 0: return 11;
@@ -57,7 +57,7 @@ static int if_dense(int k) {
     return -1;
 }
 
-/* --- 形态 2：稀疏含洞（表要填洞，洞必须指向 default） --- */
+/* 形态 2：稀疏含洞（表要填洞，洞必须指向 default） */
 static int sw_sparse(int k) {
     switch (k) {
         case 3: return 21;
@@ -75,7 +75,7 @@ static int if_sparse(int k) {
     return -2;
 }
 
-/* --- 形态 3：GNU 区间 case（表表达不了，必须留在链上） --- */
+/* 形态 3：GNU 区间 case（表表达不了，必须留在链上） */
 static int sw_range(int k) {
     switch (k) {
         case 0: return 31;
@@ -91,7 +91,7 @@ static int if_range(int k) {
     return -3;
 }
 
-/* --- 形态 4：default 在源码首位（链的末环必须是它） --- */
+/* 形态 4：default 在源码首位（链的末环必须是它） */
 static int sw_default_first(int k) {
     switch (k) {
         default: return 41;
@@ -105,7 +105,7 @@ static int if_default_first(int k) {
     return 41;
 }
 
-/* --- 形态 5：末尾具名臂无 break 落入 default --- */
+/* 形态 5：末尾具名臂无 break 落入 default */
 static int sw_fall_into_default(int k) {
     int r = 0;
     switch (k) {
@@ -128,7 +128,7 @@ static int if_fall_into_default(int k) {
     return r;
 }
 
-/* --- 形态 6：goto 跳进/跳出 switch 体（分派入口改动不得打断标签可达性） --- */
+/* 形态 6：goto 跳进/跳出 switch 体（分派入口改动不得打断标签可达性） */
 static int sw_goto_in(int k) {
     int r = 0;
     switch (k) {
@@ -148,7 +148,7 @@ static int if_goto_in(int k) {
     return r;
 }
 
-/* --- 形态 7：无符号极值（界检必须按无符号语义） --- */
+/* 形态 7：无符号极值（界检必须按无符号语义） */
 static int sw_unsigned(unsigned k) {
     switch (k) {
         case 0u: return 61;
@@ -164,7 +164,7 @@ static int if_unsigned(unsigned k) {
     return -6;
 }
 
-/* --- 形态 8：有符号负 case 值（下标有负偏移，表基址不能按 0 起算） --- */
+/* 形态 8：有符号负 case 值（下标有负偏移，表基址不能按 0 起算） */
 static int sw_negative(int k) {
     switch (k) {
         case -5: return 71;
@@ -182,7 +182,7 @@ static int if_negative(int k) {
     return -7;
 }
 
-/* --- 形态 9：__int128 与指针 selector（宽度/符号性不适用表，须回退链） --- */
+/* 形态 9：__int128 与指针 selector（宽度/符号性不适用表，须回退链） */
 static int sw_i128(i128 k) {
     switch (k) {
         case 0: return 81;

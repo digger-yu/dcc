@@ -73,7 +73,7 @@ pub fn encode_non_class_type(ty: &CxxType) -> Option<String> {
     match ty {
         CxxType::Enum(_) => {
             // 枚举的底层表示是整型, 但 ABI 编码用枚举名。 dcc 的枚举没有独立
-            // 的 mangled 名可用 (`ClassId` 只带类名表), 交给调用方按类名路径处理。
+            // mangled 名可用 (`ClassId` 只带类名表), 交给调用方按类名路径处理。
             None
         },
         CxxType::Pointer(inner) => {

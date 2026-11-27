@@ -1,6 +1,6 @@
 /* N7 实测夹具：用户 asm 文本里 `call` 一个 file-scope static 函数。
  *
- * 旧记录（§11.13 的 N7）说「-O2 下符号被改名 ⇒ 链接失败」。本轮按 gcc 复测的结论
+ * 旧记录（N7）说「-O2 下符号被改名 ⇒ 链接失败」。本轮按 gcc 复测的结论
  * 是**两条**，都不是改名：
  *   1) C 侧**不**引用 `leaf` 时，gcc -O2 与 dcc -O2 一样把它的定义整个丢掉
  *      （`nm` 两侧都是 `U leaf`，两侧链接都报同一个 `undefined reference to 'leaf'`）

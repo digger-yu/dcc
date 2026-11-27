@@ -1,7 +1,7 @@
 // src/codegen/x86_64/asm/to_typed.rs
 // 内联汇编操作数 → 类型化 X86_64Opcode 的转换层.
 //
-// 方案 3: 消除"核心 codegen vs 内联汇编解析器"的第二份编码真相.
+// 消除"核心 codegen vs 内联汇编解析器"的第二份编码真相.
 // 高频助记符 (add/mov/cmp/shl/...) 不再手写 REX/ModRM, 而是构造
 // X86_64Opcode 变体, 复用统一的 encode().
 //
@@ -21,7 +21,7 @@ use super::operand::AsmOperand;
 /// None 表示无法映射 (段前缀/特殊形态), 调用方应落回手写分支.
 ///
 /// `mnemonic_width`: 来自助记符后缀的宽度 (addl→B32, addq→B64). 内联汇编解析器
-/// 的 parse_asm_reg 对所有 GPR 都返回 64 (rax/eax/ax/al 不区分), 但助记符后缀
+/// parse_asm_reg 对所有 GPR 都返回 64 (rax/eax/ax/al 不区分), 但助记符后缀
 /// 是权威尺寸来源 —— 如 `addl %rdx, %rax` 里 %rdx/%rax 实际指 eax/edx.
 /// 显式用 mnemonic_width 覆盖寄存器位宽, 才能让 emit 正确生成 REX.B/W 位.
 pub(crate) fn asm_to_operand(op: &AsmOperand, mnemonic_width: Option<Width>) -> Option<Operand> {
@@ -91,7 +91,7 @@ pub(crate) fn width_from_mnemonic(mnemonic: &str) -> Option<Width> {
 /// 宽度推断, 不是简单的 64 位), 直接传 B64 会与手写分支产出不同字节.
 /// 这些无后缀的落回手写分支, 零风险.
 pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64Opcode> {
-    // ---- 无尺寸后缀的指令直接处理 (jcc/call/jmp) ----
+    // 无尺寸后缀的指令直接处理 (jcc/call/jmp)
     // 注: ret 故意不在这里映射 —— emit_return_tail() 会根据编译选项
     // (-mfunction-return=thunk-extern) 把 ret 换成 jmp *__x86_return_thunk,
     // 直接映射成 Ret 会丢失该 thunk 语义 (测试 function_return_thunk 依赖).
@@ -215,7 +215,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
         _ => {},
     }
 
-    // ---- 以下只对带明确尺寸后缀的助记符生效 (movq/movl/addw/addb...) ----
+    // 以下只对带明确尺寸后缀的助记符生效 (movq/movl/addw/addb...)
     // 裸 mov/add/sub 等无后缀的宽度推断在内联汇编解析器里有特殊语义
     // (通常按 C 表达式宽度推断), 直接传 B64 会与手写分支产出不同字节.
     let explicit_width = width_from_mnemonic(mnemonic)?;
@@ -226,9 +226,9 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
         .unwrap_or(mnemonic);
 
     match core {
-        // ---- ALU 族: add/sub/and/or/xor/cmp/test/adc/sbb ----
+        // ALU 族: add/sub/and/or/xor/cmp/test/adc/sbb
         // AT&T 语法: op src, dst (src 在前, dst 在后). 手写分支 emit_asm_alu(src, dst)
-        // 的调用约定也是 op src,dst. AluRm { dst, src } 里 dst 是接收写入的目的寄存器,
+        // 调用约定也是 op src,dst. AluRm { dst, src } 里 dst 是接收写入的目的寄存器,
         // 所以需要把 ops 顺序反一下: ops[1] 是 AT&T 的 dst, ops[0] 是 AT&T 的 src.
         "add" | "sub" | "and" | "or" | "xor" | "cmp" | "test" | "adc" | "sbb" => {
             if ops.len() != 2 {
@@ -246,7 +246,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
             })
         },
 
-        // ---- inc/dec/not/neg ----
+        // inc/dec/not/neg
         "inc" | "dec" | "not" | "neg" => {
             if ops.len() != 1 {
                 return None;
@@ -257,7 +257,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
             Some(X86_64Opcode::UnaryRm { op, width, dst })
         },
 
-        // ---- shl/shr/sar/rol/ror/sal ----
+        // shl/shr/sar/rol/ror/sal
         // AT&T 语法: shl $imm, %reg  (src=imm 在前, dst=reg 在后).
         "shl" | "shr" | "sar" | "rol" | "ror" | "sal" => {
             if ops.is_empty() || ops.len() > 2 {
@@ -285,7 +285,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
             })
         },
 
-        // ---- lea ----
+        // lea
         "lea" => {
             if ops.len() != 2 {
                 return None;
@@ -321,7 +321,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
             })
         },
 
-        // ---- push/pop ----
+        // push/pop
         "push" | "pop" => {
             if ops.len() != 1 {
                 return None;
@@ -332,7 +332,7 @@ pub(crate) fn try_map_typed(mnemonic: &str, ops: &[AsmOperand]) -> Option<X86_64
             Some(X86_64Opcode::Stack { op, width, dst })
         },
 
-        // ---- mov (带尺寸后缀: movq/movl/movw/movb) ----
+        // mov (带尺寸后缀: movq/movl/movw/movb)
         // AT&T 语法: mov src, dst. MovRm { dst, src }: dst 是接收写入的那个.
         "mov" => {
             if ops.len() != 2 {

@@ -14,8 +14,8 @@
  *   返回:    长浮点返回值确实在 st(0)（`fldt gld` 后 ret）
  *
  * ⚠ 更正一条曾写错的结论：SysV AMD64 下 x87 **参数走内存**，只有**返回值**用
- * st(0)。"具名 long double 形参应在 st(0)"是 i386 cdecl 的规则，曾被我写进
- * docs/longdouble_80bit_migration.md，已由上述 gcc 实测推翻。dcc 把形参放栈上、
+ * st(0)。"具名 long double 形参应在 st(0)"是 i386 cdecl 的规则，这是早期误记，
+ * 已由上述 gcc 实测推翻。dcc 把形参放栈上、
  * 每参 16 字节这两点**本来就是对的**，错的只是槽内内容与入口读取方式。
  *
  * 三处独立缺陷（D10），需分别修：

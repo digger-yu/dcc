@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== 冷格外置（`DCC_COLD_OUTLINE`）的执行级与结构级判据 =====
+// 冷格外置（`DCC_COLD_OUTLINE`）的执行级与结构级判据
 //
 // 这一族用例守的是「把一条冷边搬到函数尾」这个动作的语义不变性。发射器是单遍直写，
 // 外置只能「先记下分支体、到函数尾再发」，于是有四类只有跑起来才会暴露的错：

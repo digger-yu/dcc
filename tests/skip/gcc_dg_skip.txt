@@ -47,7 +47,7 @@ charset/asm6.c
 # ── GCC 扩展类型 / builtin — dcc 不支持 ──
 # 这些测试依赖 GCC 专有类型 (_FloatN / _FloatNx / _DecimalN / __hardbool /
 # TImode) 或专有的 ctype builtin, dcc 未实现, 编译或运行结果不可信。
-# 属设计上不支持, 非代码缺陷 (见 tests/README.md §6 跳过列表纪律)。
+# 属设计上不支持, 非代码缺陷 (见 tests/README.md 第 6 节跳过列表纪律)。
 
 # _Float16 — 分类 / 复数 / 转换用例均已修好 (__builtin_fpclassify 重写为按位
 # 模式分类后恢复)。仍剩 floath: 该用例要求 binary16 的 FLT16_MANT_DIG==11 /
@@ -61,7 +61,7 @@ torture/float16-floath.c
 torture/float128x-floath.c
 # _Decimal (dfp)
 torture/dfp-default-init-3.c
-# TImode (128-bit int) — 转换用例已恢复 (见 tests/README.md §6)。
+# TImode (128-bit int) — 转换用例已恢复 (见 tests/README.md 第 6 节)。
 # _BitInt(N>64) 大整数字面量 — dcc 的 _BitInt 是宽度映射垫片 (N<=8→char,
 # <=16→short, <=32→int, 其余一律 64-bit long), AST 字面量是 i128,
 # 133-bit 常量 (5444517870735015415413993718908291383300uwb) 超出 i128

@@ -13,7 +13,7 @@ impl Codegen {
     /// addresses, temporary register staging follows them, and the complete
     /// area is rounded to 16 bytes so `%rsp` is aligned immediately before call.
     ///
-    /// **前置三（caller-saved 保存通道）就包在本函数外面**：住在延伸池号里的自动绑定家
+    /// **caller-saved 保存通道就包在本函数外面**：住在延伸池号里的自动绑定家
     /// 在参数装载开始前就会被毁（装载本身就写 `rdi/rsi/rcx/r8/r9`，更不必说被调方），
     /// 所以这里先把每个这类家存到它的帧内保存槽、并把它的**程序点级家**切到那个槽（见
     /// `Codegen::home_overrides`），调用序列结束后再把值搬回号里。窗口必须盖住「参数求值 +
@@ -55,7 +55,7 @@ impl Codegen {
         let mut opened = 0usize;
         for i in 0..self.ext_home_saves.len() {
             // 先把需要的值拿够再调 `&mut self` 的方法：存/取本身就是方法调用，与覆盖表
-            // 的写入同属一个 self。
+            // 写入同属一个 self。
             let (reg, off) = (self.ext_home_saves[i].reg, self.ext_home_saves[i].slot_off);
             let name = self.ext_home_saves[i].name.clone();
             if self.home_overrides.contains_key(&name) {
@@ -64,7 +64,7 @@ impl Codegen {
             self.store_stack(reg, off);
             // 从这一条存出起到 `restore_ext_homes` 的装载为止，真值在槽里而不是在号里。
             // 不记下这段区间，`-g` 下的 `DW_AT_location` 就会在每次调用期间说一个被 callee
-            // 破坏的寄存器（方案 §4.4 要 loclist 的那个理由）。
+            // 破坏的寄存器（要 loclist 的那个理由）。
             self.debug_loc_windows.push((
                 name.clone(),
                 self.pos(),
@@ -373,7 +373,7 @@ impl Codegen {
             .count();
         // 纯寄存器标量实参的**直通路径**：把每个实参直接求值进它的入参寄存器，
         // 不建任何 rsp 出参暂存区。判据刻意保守 —— 只认「没有副作用、只写目的寄存器」
-        // 的标量叶子（标识符 / 整型常量 / 字符常量），且没有栈实参、没有浮点、
+        // 标量叶子（标识符 / 整型常量 / 字符常量），且没有栈实参、没有浮点、
         // 没有 sret 隐藏指针。满足时一次 `call` 前不再 `sub rsp`，调用链上每一层
         // 都少 16B（16KB 内核栈上 40 层就是 640B；`irqentry_exit → … →
         // check_preemption_disabled` 实测就是差这几十字节打穿守卫页）。
@@ -525,7 +525,7 @@ impl Codegen {
             // 相同的值。
             if matches!(arg, Expr::VaArgPack { .. }) {
                 let mut loc_iter = arg_locs.iter().copied().peekable();
-                // --- GP 槽位: 从 [r13+reg_save_off+i*8] 读到 gp 槽 ---
+                // GP 槽位: 从 [r13+reg_save_off+i*8] 读到 gp 槽
                 let gp_start = self.variadic_named_gp.max(0) as usize;
                 let mut src_idx = gp_start;
                 // 用 peek 判定段边界: 旧写法 `next()` 后 match 到非本段类型就
@@ -559,7 +559,7 @@ impl Codegen {
                         _ => break,
                     }
                 }
-                // --- XMM 槽位: 从 [r13+reg_save_off+48+i*16] 读到 xmm 槽 ---
+                // XMM 槽位: 从 [r13+reg_save_off+48+i*16] 读到 xmm 槽
                 let fp_start = self.variadic_named_fp.max(0) as usize;
                 let mut src_fp_idx = fp_start;
                 while let Some(&loc) = loc_iter.peek() {
@@ -574,7 +574,7 @@ impl Codegen {
                     stage += 8;
                     src_fp_idx += 1;
                 }
-                // --- Stack 槽位: 从 [r13+overflow_off + k*8] 逐 8 字节搬运 ---
+                // Stack 槽位: 从 [r13+overflow_off + k*8] 逐 8 字节搬运
                 // 本段必须处理**所有**剩余 Stack loc (含上面两段 peek 出来、
                 // 未消费的 GP 溢出槽); 中间的 XMM loc 已由 XMM 段处理, 这里
                 // 跳过即可 (k 只数 Stack, 与 overflow 区布局逐槽对应)。
@@ -649,7 +649,7 @@ impl Codegen {
                     let chunk_sz = remaining.min(8);
                     // zero-extend chunk_sz 字节到 rcx (寄存器 1)
                     // xor rcx, rcx; movzx ecx/ecx, [rax+disp]
-                    // P11: xor rcx, rcx via typed opcode.
+                    // xor rcx, rcx via typed opcode.
                     {
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -742,7 +742,7 @@ impl Codegen {
                     }
                 }
             } else if aggregate {
-                // ── 大块 force_mem 聚合: 一次性串拷贝, 不逐 chunk 展开 ───────────
+                // 大块 force_mem 聚合: 一次性串拷贝, 不逐 chunk 展开
                 // 当实参整体落在一段连续的 overflow 栈槽 (ArgLoc::Stack(base+i*8),
                 // 不混寄存器) 且对象大于阈值时, 源地址取到 rsi, lea rdi,[rsp+base],
                 // 用 cld; rep movsb 整块搬运。否则逐 chunk 路径会为 72MB 结构体
@@ -931,7 +931,7 @@ impl Codegen {
                     )
                 {
                     // 【标量实参 → 聚合形参】这就是 `__attribute__((transparent_union))`
-                    // 的全部用法（内核只有 `release_pages_arg` / `aes_encrypt_arg` 两处）：
+                    // 全部用法（内核只有 `release_pages_arg` / `aes_encrypt_arg` 两处）：
                     // 形参是联合体，实参是它的某个**成员类型**（都是指针）。C 语义要求
                     // 先按形参类型构造联合体对象再按值传 —— 对象字节 = 实参值的表示，
                     // 尾块为 0。值表示直接落到出参暂存区即可，不必再借帧内物化槽。
@@ -1073,7 +1073,7 @@ impl Codegen {
                                 | Type::ULong
                                 | Type::ULongLong
                         ) {
-                            // P11: xor rdx, rdx via typed opcode.
+                            // xor rdx, rdx via typed opcode.
                             {
                                 let insn = Insn::new(
                                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -1264,7 +1264,7 @@ impl Codegen {
                             | Type::ULong
                             | Type::ULongLong
                     ) {
-                        // P11: xor rdx, rdx via typed opcode.
+                        // xor rdx, rdx via typed opcode.
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                                 op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -1442,7 +1442,7 @@ impl Codegen {
             self.load_rsp_qword(11, callee_scratch.unwrap());
             if self.target.indirect_branch_thunk_extern {
                 // 内核的蹦床符号是 `__x86_indirect_thunk_<reg>`（`arch/x86/lib/retpoline.S`
-                // 的 `THUNK reg`，按 `asm/GEN-for-each-reg.h` 排进
+                // `THUNK reg`，按 `asm/GEN-for-each-reg.h` 排进
                 // `__x86_indirect_thunk_array`）。带 `_call_` 的那一族只在
                 // `CONFIG_MITIGATION_CALL_DEPTH_TRACKING=y` 时才存在，不能拿它当默认形。
                 self.call_label("__x86_indirect_thunk_r11");
@@ -1632,7 +1632,7 @@ mod tests {
     }
 
     /// 通道本身的机械性质：存 → 覆盖 → 取回 → 撤销，且嵌套只回滚自己那一层。
-    /// 这条用例不依赖分配器是否开池（开池被 §11.39 的暂存约定卡住），它测的是通道这件
+    /// 这条用例不依赖分配器是否开池（开池被 暂存约定卡住），它测的是通道这件
     /// 工具做对了没有 —— 否则「机制正确但没接线」与「机制就是错的」分不清。
     #[test]
     fn persist_and_restore_round_trip_the_home_and_the_override() {
@@ -1675,7 +1675,7 @@ mod tests {
     }
 
     /// 没有延伸池家时（今天的全部产物路径），包装层必须**一字不改**地走原路。
-    /// 这条是本轮不回归的根据：开/关两条路径产生的字节完全相同。
+    /// 这条是不回归的根据：开/关两条路径产生的字节完全相同。
     #[test]
     fn the_wrapper_is_inert_without_ext_homes() {
         let mut a = cg();

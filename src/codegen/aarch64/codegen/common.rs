@@ -107,7 +107,7 @@ pub(crate) fn is_complex_ty(ty: &ValueType) -> bool {
     matches!(ty, ValueType::Complex(_))
 }
 
-// M7 修复: 聚合类型判定 (struct/union/array of known size)
+// 聚合类型判定 (struct/union/array of known size)
 pub(crate) fn is_aggregate(ty: &ValueType) -> bool {
     matches!(
         ty,
@@ -115,7 +115,7 @@ pub(crate) fn is_aggregate(ty: &ValueType) -> bool {
     )
 }
 
-// M7 修复: 聚合类型字节数 (非聚合返回 None)
+// 聚合类型字节数 (非聚合返回 None)
 pub(crate) fn aggregate_size(ty: &ValueType) -> Option<usize> {
     match ty {
         ValueType::Aggregate { size, .. } => Some(*size),

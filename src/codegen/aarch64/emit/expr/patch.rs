@@ -104,5 +104,5 @@ impl Aarch64Codegen {
         self.pending_adr_exec.push((pos, rd, target));
     }
 
-    // ===== 谓词/浮点比较 =====
+    // 谓词/浮点比较
 }

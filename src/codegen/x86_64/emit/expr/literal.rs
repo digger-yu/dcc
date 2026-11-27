@@ -39,7 +39,7 @@ impl Codegen {
                 }
                 // LEA dst, [RIP + disp32]  (7 bytes, disp32 = placeholder 0)
                 //
-                // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家 S4），
+                // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家），
                 // 发射前拿的 `pos()` 会被推前，补丁就落到上一条中间。
                 if let Some(at) = self.emit_insn_head(&Insn::lea_rip(dst)) {
                     self.string_refs.push((at, data));
@@ -80,7 +80,7 @@ impl Codegen {
                 Expr::String { data, .. } => self.mov_imm(dst, data.len() as i128),
                 _ => {
                     // VLA 变量的声明时绑定大小: 直接读分配槽 (基址变量
-                    // 的总大小 / 2D 的行大小), 不重新求值维度表达式 —
+                    // 总大小 / 2D 的行大小), 不重新求值维度表达式 —
                     // 后者会重复副作用 (pr22061-3: ++N 再自增)
                     if let Some(slot) = self.vla_bound_size_slot(e) {
                         self.emit_mov_mem_r13(dst, slot);

@@ -1,4 +1,4 @@
-/* test_m12_builtins.c - 测试新增的 M12+ 内建函数 */
+/* test_m12_builtins.c - 测试新增的内建函数 */
 /* 提供本地 strcasecmp/strncasecmp/fma/fmaf 实现, 验证 codegen 走 libc 路径. */
 
 struct packed_s { char a; int b; char c; } __attribute__((packed));

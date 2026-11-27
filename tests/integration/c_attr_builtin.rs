@@ -383,7 +383,7 @@ fn builtin_cpu_compiles() {
     assert_eq!(rc, 0, "builtin_cpu should return 0, got {rc}");
 }
 
-/// M12+ builtins: rotate/clrsb/fma/strcasecmp/FILE/LINE/FUNCTION/classify_type 等
+/// builtins: rotate/clrsb/fma/strcasecmp/FILE/LINE/FUNCTION/classify_type 等
 #[test]
 fn builtin_m12_extra_run_returns_zero() {
     let source = include_str!("../fixtures/c/builtins_misc.c");
@@ -406,7 +406,7 @@ fn builtin_expect_nonzero_p_run_returns_zero() {
     assert_eq!(rc, 0, "builtin_expect_nonzero should return 0, got {rc}");
 }
 
-/// M12+ builtins: rotate / clrsb / fma 综合测试
+/// builtins: rotate / clrsb / fma 综合测试
 #[test]
 fn builtin_rotate_clrsb_run_returns_zero() {
     let source = include_str!("../fixtures/c/rotate.c");
@@ -417,7 +417,7 @@ fn builtin_rotate_clrsb_run_returns_zero() {
     assert_eq!(rc, 0, "rotate/clrsb/fma should return 0, got {rc}");
 }
 
-/// M12+ builtins: strcasecmp / strncasecmp (走 libc)
+/// builtins: strcasecmp / strncasecmp (走 libc)
 #[test]
 fn builtin_strcasecmp_run_returns_zero() {
     let source = include_str!("../fixtures/c/strcasecmp.c");
@@ -428,7 +428,7 @@ fn builtin_strcasecmp_run_returns_zero() {
     assert_eq!(rc, 0, "strcasecmp should return 0, got {rc}");
 }
 
-/// M12+ builtins: __builtin_FILE / __builtin_LINE / __builtin_FUNCTION /
+/// builtins: __builtin_FILE / __builtin_LINE / __builtin_FUNCTION /
 /// __builtin_PRETTY_FUNCTION / __func__ / __FUNCTION__
 #[test]
 fn builtin_file_line_func_run_returns_zero() {
@@ -440,7 +440,7 @@ fn builtin_file_line_func_run_returns_zero() {
     assert_eq!(rc, 0, "file/line/func should return 0, got {rc}");
 }
 
-/// M12+ builtins: classify_type / types_compatible_p
+/// builtins: classify_type / types_compatible_p
 #[test]
 fn builtin_classify_compat_run_returns_zero() {
     let source = include_str!("../fixtures/c/classify.c");
@@ -451,7 +451,7 @@ fn builtin_classify_compat_run_returns_zero() {
     assert_eq!(rc, 0, "classify/compat should return 0, got {rc}");
 }
 
-/// M12+ builtins: choose_expr + constant_p + object_size 综合
+/// builtins: choose_expr + constant_p + object_size 综合
 #[test]
 fn builtin_choose_full_run_returns_zero() {
     let source = include_str!("../fixtures/c/choose.c");
@@ -513,7 +513,7 @@ fn attr_cleanup_compile_and_run() {
 /// `end_cleanup_scope` 以前只在 `Stmt::Block` 的出口被调用 —— 那一层没有块出口，
 /// 于是解锁从未被发射。`ioapic_lock` 的锁字停在 `0x101`（locked=1、pending=1），
 /// 下一次取锁进 `queued_spin_lock_slowpath` 的等待环，启动走到
-/// `Processor #0 (Bootup-CPU)` 就静默卡死（报告 §5.16）。
+/// `Processor #0 (Bootup-CPU)` 就静默卡死。
 ///
 /// 夹具另钉了两件事：返回值要跨过 cleanup 那次 `call` 活下来（所以整数交付
 /// 先 `push rax,rdx`），以及一个函数的**每个** `return` 站点都要发自己那一份
@@ -541,17 +541,15 @@ fn attr_target_clones_compile_and_run() {
     let _ = fs::remove_file(exe);
 }
 
-// ---------------------------------------------------------------------------
 // IFUNC / target_clones：动态链接与 resolver 选型的判据
 //
 // 共用的 ELF 取数与编链助手（`elf64_rela` / `elf64_section_names` / `elf64_syms_by_type` /
 // `elf64_all_rela` / `dcc_link_exe` / `dcc_obj_bytes` / `assert_dynamically_linked`）住在
-// `tests/common/harness.rs`：§14 要求主题子文件里 `^fn` 数 == 测试属性数，而且
+// `tests/common/harness.rs`：要求主题子文件里 `^fn` 数 == 测试属性数，而且
 // `c_link_debug.rs` 也在用同一批取数助手。
-// ---------------------------------------------------------------------------
 
 /// **已修**（前身是三态哨兵 `target_clones_diverts_to_static_link_is_known_defect`，
-/// §7.38 / §7.41 三 / `docs/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
+/// / 三 / `docs/missing_features.md` 的 IFUNC 行）：IFUNC 不再把链接从
 /// 动态降级为静态。
 ///
 /// 旧形状：`.o` 里 IFUNC 符号的 `st_value` 直指实现体、全 `.o` 无 CPUID 也无 resolver
@@ -560,7 +558,7 @@ fn attr_target_clones_compile_and_run() {
 /// 「真做出动态产物后必须翻成断言动态」—— resolver 搬回 codegen（
 /// `codegen::x86_64::ifunc`）后改道分支已删，本用例就是那一翻。
 ///
-/// 实测依据（写进 `docs/wp_ifunc_real_fix.md`，-O0 起）：
+/// 实测依据（-O0 起）：
 /// ```text
 /// file        → dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2
 /// readelf -d  → 0x…0001 (NEEDED) [libc.so.6]
@@ -845,7 +843,7 @@ fn math_builtin_libm_forwarding() {
     let _ = fs::remove_file(&exe);
 }
 
-// ====== M23: Section 11 属性/builtin/alloca ======
+// 属性/builtin/alloca
 // __attribute__((retain)): 变量和函数应被保留, gc-sections 不移除
 #[test]
 #[cfg(unix)]
@@ -1114,7 +1112,7 @@ fn attr_target_clones_select_resolver_dispatch_order() {
 
 /// resolver 的**机器码本身**必须逐位来自 `cpu_isa` 表 —— 单一真源在字节层的证据。
 ///
-/// 为什么需要这一条（而 §1.5 那条不够）：那只看「判定链里出现了哪些变体名」，它不能
+/// 为什么需要这一条（而那条不够）：那只看「判定链里出现了哪些变体名」，它不能
 /// 发现「名字对、但测的位错了」（把 leaf7 的位读到 leaf1 的槽上、或掩码与槽不配对）。
 /// 本用例把 `.o` 里 `__dcc_cpu_model` 的每一条重定位**反回机器码**：从指令字节辨出
 /// 发射形式（`F7 05` = `test m32,imm32`、`8B 05` = `mov disp32(%rip),%eax`），算出
@@ -2067,7 +2065,7 @@ fn m23_attr_retain_used_compiles_and_runs() {
     let _ = fs::remove_file(exe);
 }
 
-// ====== M27: low-level builtins 汇编/运行时断言 ======
+// low-level builtins 汇编/运行时断言
 /// __builtin_trap 应发射 ud2 指令
 #[test]
 #[cfg(unix)]
@@ -2150,7 +2148,7 @@ fn m27_lowlevel_builtins_runtime() {
     let _ = fs::remove_file(exe);
 }
 
-// ====== M27: attributes 负向与符号测试 ======
+// attributes 负向与符号测试
 /// __attribute__((alias)): 符号别名应指向真实符号
 #[test]
 #[cfg(unix)]
@@ -2229,7 +2227,7 @@ fn m27_attr_error_emits_error() {
     );
 }
 
-// ====== M27: attributes 补充测试 ======
+// attributes 补充测试
 
 /// __attribute__((ifunc)): 验证对象文件中 IFUNC 符号存在
 /// IFUNC 的完整运行时解析需要 DCC 内置链接器支持; 此处验证编译期
@@ -2514,7 +2512,7 @@ fn wcs_builtins_forward_to_libc() {
     }
 }
 
-/// M3.2: __attribute__ series - packed, aligned, section, weak,
+/// __attribute__ series - packed, aligned, section, weak,
 /// alias, visibility, unused.
 #[test]
 #[cfg(unix)]
@@ -2540,7 +2538,7 @@ fn builtin_typedefs_size_ptrdiff() {
     let _ = std::fs::remove_file(&exe);
 }
 
-// =================== C11 atomic 预置宏 ===================
+// C11 atomic 预置宏
 
 /// C11 hosted 模式: atomic_int / memory_order_* / atomic_thread_fence 等预置宏可用
 #[test]
@@ -2575,7 +2573,7 @@ fn c11_atomic_freestanding_no_atomics() {
     let _ = fs::remove_file(exe);
 }
 
-// =================== ATOMIC_*_LOCK_FREE 宏 ===================
+// ATOMIC_*_LOCK_FREE 宏
 
 /// C11 ATOMIC_*_LOCK_FREE 宏应预置为 1 (x86_64 始终 lock-free)
 #[test]
@@ -2613,9 +2611,7 @@ int main(void) { return 0; }
     let _ = fs::remove_file(exe);
 }
 
-// ============================================================================
 // AArch64/RISC-V __atomic_* builtins and TLS tests
-// ============================================================================
 
 /// __atomic_thread_fence / __atomic_signal_fence compile and run on x86_64.
 /// Verifies that both fence builtins compile without errors and produce
@@ -3128,9 +3124,7 @@ fn builtin_prefetch_emits_instructions() {
     assert!(has_prefetch, "expected prefetch instructions in disassembly:\n{dump}");
 }
 
-// ==========================================================================
 // P1-6: Missing __builtin_* support
-// ==========================================================================
 
 #[test]
 fn builtin_nonzero_p_compiles() {
@@ -3339,7 +3333,7 @@ fn m27_static_chain_compiles() {
     );
 }
 
-/// M3.6: builtin functions - __builtin_expect, offsetof,
+/// builtin functions - __builtin_expect, offsetof,
 /// constant_p, choose_expr.
 #[test]
 #[cfg(unix)]
@@ -3404,7 +3398,7 @@ fn attr_transparent_union_and_visibility_opts_match_gcc() {
 ///   * 本 TU 从不引用的 `never_called_here` **不得**进入 `.symtab`——GAS 就是这个行为，
 ///     实测同一夹具 `gcc -c` 只留被引用那几个。dcc 以前逐条声明登 UND，在用户
 ///     侧不只是浪费符号表（`drivers/char/random.o` 5344 条 vs gcc 73 条），而是直接堆死
-///     最终链接：`ld: hidden symbol 'vdso_u_arch_data' isn't defined`（报告 §3.25/§3.26）。
+///     最终链接：`ld: hidden symbol 'vdso_u_arch_data' isn't defined`。
 #[test]
 #[cfg(unix)]
 fn attr_malloc_family_decls_keep_external_linkage() {

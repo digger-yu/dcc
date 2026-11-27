@@ -1,6 +1,6 @@
 // src/link/host_ld.rs - 宿主 GNU ld 直驱（链接步骤不起 gcc/cc）
 //
-// 背景：`dcc a.c -o prog` 的历史实现是「先编临时 .o，再调 host cc 链接」。
+// `dcc a.c -o prog` 的历史实现是「先编临时 .o，再调 host cc 链接」。
 // 那样链接一步仍会起 gcc，于是内核构建里 HOSTCC 走到链接时无法满足「全链不许出现
 // gcc」，`scripts/dcc-host-wrapper.sh` 只好在 bash 里自己拼 crt1/crti/crtn + `-lc`
 // + `-dynamic-linker` —— 同一套链接语义被迫存在两份（bash 一份、cc 一份）。
@@ -201,7 +201,7 @@ fn find_crt_begin_end_named(
             if let Some(pair) = ok(v) {
                 return (Some(pair.0), Some(pair.1));
             }
-            // /usr/lib/gcc/*/<target>/* ：多一层 target 目录
+            // /usr/lib/gcc/*/<target>/*：多一层 target 目录
             let mut subs: Vec<PathBuf> = match std::fs::read_dir(v) {
                 Ok(rd) => rd
                     .flatten()
@@ -340,7 +340,7 @@ fn translate_wl(arg: &str) -> Vec<String> {
 /// 尝试用宿主 `ld` 直接链接。
 ///
 /// 返回 `Ok(Unavailable)` 表示「这条路不适用」，调用方应退回 host cc 并如实告知；
-/// `Err` 表示确实尝试过且链接失败 —— 不许静默改道（那正是本轮要消灭的形状）。
+/// `Err` 表示确实尝试过且链接失败 —— 不许静默改道（那正是要消灭的形状）。
 pub fn link(req: &LinkRequest<'_>) -> Result<Outcome, String> {
     if let Some(why) = driver_forced_away() {
         return Ok(Outcome::Unavailable(why));

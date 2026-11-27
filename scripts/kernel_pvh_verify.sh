@@ -40,7 +40,7 @@ ok()  { pass=$((pass + 1)); echo "PASS: $*"; }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
 [[ -x "$DCC_BIN" ]] || { echo "FAIL: dcc binary not found: $DCC_BIN"; exit 1; }
-# DCC_BIN 可以写成相对路径（本文§3 的 recipe 就是 `DCC_BIN=target/release/dcc`），
+# DCC_BIN 可以写成相对路径（本文recipe 就是 `DCC_BIN=target/release/dcc`），
 # 但 kbuild 会在**别的 cwd** 里调包装器（kconfig 的 `$(shell scripts/cc-version.sh
 # $(CC))`），相对路径在那里解析不到，症状是「Sorry, this C compiler is not
 # supported.」而非法错。带 `/` 的写法一次性定成绝对路径；裸命令名（走 PATH）不绕。
@@ -50,7 +50,7 @@ esac
 [[ -x "$DCC_BIN" ]] || { echo "FAIL: dcc binary not found: $DCC_BIN"; exit 1; }
 [[ -d "$KERNEL_TREE" ]] || { echo "FAIL: kernel tree not found: $KERNEL_TREE"; exit 1; }
 
-# ---------------------------------------------------------------- helper ----
+# helper
 # gcc 陷阱：任何 gcc/cc/clang 调用都会留一行并退出 99。`ld` 本身不拦（dcc 直驱
 # 用它），只拦 `ld.bfd` —— 那是 gcc 驱动才会直接点的名字。
 make_trap_dir() {
@@ -80,7 +80,7 @@ elf_class() { # -> ELF32 / ELF64 / other
     esac
 }
 
-# ------------------------------------------------------------ --partial -----
+# --partial
 # realmode 的六个 `.S` 是 vmlinux 链上仅剩的 16 位语料（rmpiggy.o →
 # realmode.bin）。对比口径：剔除 `.debug_*`（行号表本来就随预处理器的行结构
 # 变，objcopy -O binary 也会丢掉），代码/重定位/符号必须逐字节相同。
@@ -157,7 +157,7 @@ partial() {
     rm -rf "$tmp"
 }
 
-# ------------------------------------------------------------- --config -----
+# --config
 config() {
     mkdir -p "$BUILD"
     echo "-- $KCONFIG in $BUILD (source tree untouched, O= out-of-tree)"
@@ -211,7 +211,7 @@ config() {
     ok "PVH 验收配置就绪：$BUILD/.config"
 }
 
-# -------------------------------------------------------------- --build -----
+# --build
 build() {
     local trap_dir log
     trap_dir=$(mktemp -d)
@@ -248,7 +248,7 @@ build() {
     rm -rf "$trap_dir"
 }
 
-# --------------------------------------------------------------- --boot -----
+# --boot
 boot() {
     if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
         echo "SKIP: qemu-system-x86_64 未安装"

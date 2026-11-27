@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo test target
 
-// ===== 形参当家（`DCC_HOME_PARAMS`）的执行级与结构级判据 =====
+// 形参当家（`DCC_HOME_PARAMS`）的执行级与结构级判据
 //
 // 为什么单独一族：`luaV_execute(lua_State *L, CallInfo *ci)` 每步要读的热值就是那两个
 // 形参，而分配器候选表的真源是 `Function::original_locals`（完整集应是

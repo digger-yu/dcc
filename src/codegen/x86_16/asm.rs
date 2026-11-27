@@ -1,6 +1,6 @@
 // src/codegen/x86_16/asm.rs —— code16 内联汇编。
 //
-// 方案 D7：**不支持的助记符硬错**（E0361），绝不静默透传 GAS —— 内核链上没有
+// **不支持的助记符硬错**（E0361），绝不静默透传 GAS —— 内核链上没有
 // GAS 兜底。覆盖范围是 `arch/x86/boot` 的真实清单：
 //   * 段寄存器：`movw %N,%%fs/%gs/%es`、`movw %%ds/%fs/%gs,%0`、
 //     `mov{b,w,l} %%fs/%gs:%1,%0`、`mov{b,w,l} %1,%%fs/%gs:%0`
@@ -531,7 +531,7 @@ impl<'a> Ctx<'a> {
         // 统一空白，便于逐条匹配（boot 的模板是固定字符串）。
         let t = line.split_whitespace().collect::<Vec<_>>().join(" ");
 
-        // ---- 段寄存器装载 ----
+        // 段寄存器装载
         if let Some(rest) = t.strip_prefix("movw ") {
             let ops_text = split_operands(rest);
             // 带 `:` 的是 `%fs/%gs` 覆盖的内存模板（`movw %%fs:%1,%0` /
@@ -570,7 +570,7 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ---- 段覆盖：装载 mov{b,w,l} %%fs:%1,%0 ----
+        // 段覆盖：装载 mov{b,w,l} %%fs:%1,%0
         for (mnemonic, width) in [("movb", 8u8), ("movw", 16), ("movl", 32)] {
             let pref = format!("{mnemonic} %%");
             if let Some(rest) = t.strip_prefix(&pref) {
@@ -603,7 +603,7 @@ impl<'a> Ctx<'a> {
                 }
             }
 
-            // ---- 段覆盖：存储 mov{b,w,l} %1,%%fs:%0 ----
+            // 段覆盖：存储 mov{b,w,l} %1,%%fs:%0
             let pref = format!("{mnemonic} ");
             if let Some(rest) = t.strip_prefix(&pref) {
                 let parts = split_operands(rest);
@@ -629,7 +629,7 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ---- 端口 I/O ----
+        // 端口 I/O
         for (mn, width) in [("outb", 8u8), ("outw", 16), ("outl", 32)] {
             if t.starts_with(&format!("{mn} ")) {
                 let parts = split_operands(&t[mn.len()..]);
@@ -722,7 +722,7 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ---- 带段前缀的重复字符串指令 ----
+        // 带段前缀的重复字符串指令
         //
         // boot.h 的 memcmp_fs/memcmp_gs 是 `fs repe cmpsb` / `gs repe cmpsb`。
         // GAS 在 `.code16` 下的编码顺序是「段前缀 + F3 + A6」（实测 `64 F3 A6`）。
@@ -735,7 +735,7 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ---- 一般指令 ----
+        // 一般指令
         let mut parts = t.splitn(2, ' ');
         let mn = parts.next().unwrap_or("");
         let rest = parts.next().unwrap_or("");

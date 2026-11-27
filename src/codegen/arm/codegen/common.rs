@@ -8,7 +8,7 @@ use crate::codegen::arm::insn::Insn;
 use crate::codegen::shared::elf::{ElfSym, STB_GLOBAL, STT_FUNC};
 
 impl ArmCodegen {
-    // ===== 局部变量分配 =====
+    // 局部变量分配
 
     pub(crate) fn plan_locals(&mut self, ast: Option<&FuncDecl>) {
         self.locals.clear();
@@ -192,7 +192,7 @@ impl ArmCodegen {
         self.code[at as usize..at as usize + 4].copy_from_slice(&patched.to_le_bytes());
     }
 
-    // ===== ARM 指令编码 =====
+    // ARM 指令编码
 
     pub(crate) fn emit_push(&mut self, regs: Vec<u8>) {
         let mut reg_list: u16 = 0;

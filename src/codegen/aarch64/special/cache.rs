@@ -63,7 +63,7 @@ impl Aarch64Codegen {
     /// 同步 [start, end) 区间指令/数据缓存 (Linux __clear_cache 语义)
     /// 正确循环结构: 每轮先比较, 再操作, 再递增, 条件跳回
     pub(crate) fn emit_cache_sync_range(&mut self, start_reg: u8, end_reg: u8) {
-        // === Phase 1: Data Cache Clean ===
+        // Phase 1: Data Cache Clean
         let dc_loop = self.fresh_label("Ldc_loop");
         let dc_exit = self.fresh_label("Ldc_exit");
         self.label(&dc_loop);
@@ -79,7 +79,7 @@ impl Aarch64Codegen {
         self.label(&dc_exit);
         self.emit_dsb_ish();
 
-        // === Phase 2: Instruction Cache Invalidate ===
+        // Phase 2: Instruction Cache Invalidate
         let ic_loop = self.fresh_label("Lic_loop");
         let ic_exit = self.fresh_label("Lic_exit");
         self.label(&ic_loop);

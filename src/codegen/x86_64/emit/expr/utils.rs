@@ -1,5 +1,5 @@
 //! emit/expr/utils.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -20,7 +20,7 @@ use crate::target::Target;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-/// 标量写时目标地址的持有方式（P13 阶段2）。
+/// 标量写时目标地址的持有方式。
 ///
 /// 三条路按「右值会不会踩到地址」分层，优先级从上到下：
 ///   * [`AddrKeep::InRcx`]：地址搬进 `rcx`。右值只会写 `rax`（白名单
@@ -97,7 +97,7 @@ impl Codegen {
     pub(crate) fn cmp_flags_types_ok(ty: &Type) -> bool {
         Self::is_integer_type(ty) || matches!(ty, Type::Ptr(_) | Type::Array(_, _))
     }
-    /// 标量赋值的「右值不会碰地址寄存器」白名单（P13 阶段2）。
+    /// 标量赋值的「右值不会碰地址寄存器」白名单。
     ///
     /// 判据形态与 Binop 臂的 `rhs_isolated` 同源：用**形态枚举**而不是
     /// `expr_has_side_effects`（它对 `StmtExpr`/内置函数返回 false 是既有案底，而那两类里
@@ -126,13 +126,13 @@ impl Codegen {
             Expr::Int { .. } | Expr::Char { .. } | Expr::Ident { .. } => true,
             // 整型常量表达式在 `Expr::Binop` 臂里会被 `const_eval` 折成一条
             // `mov imm`，折叠后只写 `rax`。判据与那条折叠逐字同源
-            //（[`Self::binop_const_foldable`]），而不是「大概是安全的」。
+            // （[`Self::binop_const_foldable`]），而不是「大概是安全的」。
             Expr::Binop { .. } => Self::binop_const_foldable(e),
             // `Cast` 一般只是取址/取值链上的一层包装，**但同宽而换符号性的那层必须挡住**：
             // 这条快道后面按**内层对象自己的类型**决定符号/零扩展
             // （`emit_load_self_typed(size, is_signed)`），于是 `(unsigned)v` 被当成 `int` 读，
             // 少一次零扩展。实测：`100000000000UL + (unsigned)v` 在 v=-1 时得 99999999999
-            //（gcc 104294967295），`t = (unsigned)v`（t 是 `unsigned long`）同样错；
+            // （gcc 104294967295），`t = (unsigned)v`（t 是 `unsigned long`）同样错；
             // 而 `return (unsigned)v;` 走通用路径是对的。退出快道后由 `gen_expr_cast`
             // 补上那一次归一，代价只是这一种形状少一个暂存号复用。
             Expr::Cast { ty, e: inner, .. } => {
@@ -171,7 +171,7 @@ impl Codegen {
             && const_eval::eval(e).is_ok()
     }
 
-    /// 「单条 GP store 就能写完的标量」——阶段2 两条白名单共用的类型门。
+    /// 「单条 GP store 就能写完的标量」——两条白名单共用的类型门。
     ///
     /// 聚合类型（含 ≤ 8 字节的 struct/array/vector/complex）即使尺寸放得下也不接：
     /// 它们走整块拷贝子路，那里的 `rcx` 后面还要当 `rep movsb` 的计数器用。
@@ -336,7 +336,7 @@ impl Codegen {
             && Self::expr_bitfield_width(lv).is_none()
     }
 
-    /// 标量写：把已算在 `rax` 的目标地址保到右值求值之后（阶段2 的统一入口）。
+    /// 标量写：把已算在 `rax` 的目标地址保到右值求值之后（统一入口）。
     ///
     /// 今天 Deref / Member / `__real__` / Index / 通用这五条赋值臂各自都写了一遍
     /// 「`push rax` → 算右值 → `pop rcx` → store」，押栈的唯一理由是「地址与右值挤
@@ -345,7 +345,7 @@ impl Codegen {
     ///
     /// 为什么用**显式返回值**而不是藏在 `Codegen` 字段里：字段会被「save 与 restore 之间
     /// 提前 return」的臂泄漏，而下一个 `pop(1)` 一旦被静默跳过，store 写的就是陈旧的 rcx
-    //（静默错值）。局部变量不会骗人：编译器会报未使用，人也看得到配对。
+    // （静默错值）。局部变量不会骗人：编译器会报未使用，人也看得到配对。
     pub(crate) fn save_addr_for_rhs(&mut self, lv: &Expr, r: &Expr, l_ty: &Type) -> AddrKeep {
         let keep = self.plan_addr_keep(lv, r, l_ty);
         match keep {
@@ -483,7 +483,7 @@ impl Codegen {
     }
 
     /// `Member` 的静态字段偏移；带 VLA 成员的结构要运行时算偏移
-    ///（`gen_vm_member_offset` 会分配临时槽并写 r10/r11），不在「一条 `lea` 重算」的包络内。
+    /// （`gen_vm_member_offset` 会分配临时槽并写 r10/r11），不在「一条 `lea` 重算」的包络内。
     fn late_member_off(&mut self, base: &Expr, field: &Ident, is_arrow: bool) -> Option<i64> {
         let base_ty = base.ty();
         let target_ty = self.resolve_complete_struct_ty(Self::member_target_ty(base_ty, is_arrow));
@@ -524,7 +524,7 @@ impl Codegen {
     ///
     /// 认不得的形态一律 true：`Call`/`StmtExpr`/`AsmExpr` 可能通过指针写任意对象，
     /// `&name` 一出现就说明地址逸出。这两条与后端白名单「宁宽宁窄」的纪律一致
-    ///（见 §6：不得用 `expr_has_side_effects` 冒充形态枚举）。
+    /// （见：不得用 `expr_has_side_effects` 冒充形态枚举）。
     fn expr_may_write_name(e: &Expr, name: &str) -> bool {
         match e {
             Expr::Int { .. }
@@ -663,15 +663,15 @@ impl Codegen {
         //
         // 帧预算的静态扫描（`max_sret_bytes` 的 If/While/For 臂）按「条件与体取峰值 ——
         // 不相加」记账，而发射期两者却是同一个单调水位 ⇒ 实际用量比账面上多出整整
-        // 一份条件的槽（实测 W36 打开后 `switch_dispatch_shapes.c` 的 `main`：
+        // 一份条件的槽（实测 打开后 `switch_dispatch_shapes.c` 的 `main`：
         // 预算 24B、发射到 48B，E1128 当场报）。条件里坐着一个内联出来的
         // `({ switch (k) { case 1 ... 5: … } })` 就是那个形状（switch 自带 16B
         // 选择子槽 + 8B 范围低位槽）。
         //
         // 只动水位（编译期记账），不移一条指令：分支体里不会用到条件期的临时槽
         // （条件的值已在 flags / 寄存器里定下来），所以这只是把「已死」如实登记。
-        // 与其余 W36 产物面一样挂在同一个开关上：关掉时发射器回到旧的自增口味，
-        // W33–W35 的逐字节 A/B 才能单独称出来。
+        // 与其余 产物面一样挂在同一个开关上：关掉时发射器回到旧的自增口味，
+        // 逐字节 A/B 才能单独称出来。
         let mark = if crate::opt::inline_expr_static_enabled() {
             Some(self.save_sret_watermark())
         } else {
@@ -706,7 +706,7 @@ impl Codegen {
                         // `!(l || r)` = 「两侧都假才跳」：l 真就跳过 r，不能像
                         // `&&` 那样「任一侧为假就跳」—— 那是 `!(l && r)` 的形态。
                         // 弄反的后果是短路整条失效：`if (a || f() == 0)` 会先按 a
-                        // 的假值跳到 else，右值一次都不求值。
+                        // 假值跳到 else，右值一次都不求值。
                         let skip = self.fresh_label();
                         self.gen_cond_jump_to(l, &skip, true);
                         self.gen_cond_jump_to(r, target, false);
@@ -789,7 +789,7 @@ impl Codegen {
 
     /// [`Self::emit_truth_flags`] 能对哪些类型给出真值判据（标志位）。
     /// x87 `long double` / `__float128` 的值在 st(0) / 内存里，两条通道都没写
-    /// 「测值」那一步（§9.3b 的未修同族），所以不能被 [`Self::gen_cond_jump_to`]
+    /// 「测值」那一步（未修同族），所以不能被 [`Self::gen_cond_jump_to`]
     /// 分解到 `emit_truth_flags` 上，只能继续走材料化路径。
     fn truth_test_emittable(ty: &Type) -> bool {
         !matches!(ty, Type::LongDouble | Type::Float128 | Type::Vector(_, _))
@@ -904,7 +904,7 @@ impl Codegen {
         //   * 不完整数组 `T a[]` 的 `Array(_, Const(0)).size()` 是 0；
         //   * 遇到无符号下标时 `op_size <= 4 && is_unsigned` 同时成立，`arr + i`
         //     被编成 `add %r8d,%eax` —— 32 位加法把高 32 位地址清零。
-        // 现场（§5.20）：内核 `cpuhp_get_step()` 的 `return cpuhp_hp_states + state;`
+        // 现场：内核 `cpuhp_get_step()` 的 `return cpuhp_hp_states + state;`
         // 算出 0x87c5dfb0（应为 0xffffffff87c5dfb0），boot 在
         // `__cpuhp_setup_state_cpuslocked` 读该地址而 #PF→#DF→triple fault。
         // C11 6.5.6：指针算术以指针类型为准；数组在此处已衰减为指针。
@@ -922,7 +922,7 @@ impl Codegen {
             && is_unsigned;
         if !is_cmp && !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Mul | BinOp::Shl | BinOp::Shr)
         {
-            // P9 方案 C: REX 前缀与 opcode+ModRM 合并为单条 raw_with_gas,
+            // REX 前缀与 opcode+ModRM 合并为单条 raw_with_gas,
             // 不再分成两次 emit_insn (否则 gas_text 丢了整条指令, 且发射两份 record).
             // Add/Sub/And/Or/Xor (0x01/0x29/...): dst 在 r/m 字段 (需 REX.B),
             // src 在 reg 字段 (需 REX.R). 二者独立判断, 不可 else-if.
@@ -1092,7 +1092,7 @@ impl Codegen {
                         )); // cqto
                         self.emit_insn(&Insn::idiv_rm_reg_b64(1)); // idiv rcx
                     } else {
-                        // P11: xor rdx, rdx via typed opcode.
+                        // xor rdx, rdx via typed opcode.
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                                 op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -1144,7 +1144,7 @@ impl Codegen {
                         self.emit_insn(&Insn::idiv_rm_reg_b64(src));
                     // idiv src
                     } else {
-                        // P11: xor rdx, rdx via typed opcode.
+                        // xor rdx, rdx via typed opcode.
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                                 op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -1244,13 +1244,13 @@ impl Codegen {
                     self.zero_extend_for_cmp(src, rt);
                 }
                 // `cmp r/m(dst), r(src)`：dst 在 r/m 字段 ⇒ 只可能贡献 REX.B，src 在 reg
-                // 字段 ⇒ 只可能贡献 REX.R。两个字段各自独立判，不可 else-if：P16 把右操作数
+                // 字段 ⇒ 只可能贡献 REX.R。两个字段各自独立判，不可 else-if：右操作数
                 // 暂存号从写死的 %rcx 换成候选表首号（%r8）之后，「src 与 dst 同属高 8 号」
                 // 从死分支变成常走分支，漏掉的 REX.B 会让 `cmp %r8d,%r12d` 解码成
                 // `cmp %r8d,%esp`（mod=3 rm=100 是非法编码，objdump 直接点名 %esp）。
                 // 位序判据由 `rex_matrix::binop_matrix` 穷举锁住，产物级判据见
                 // scripts/check_rex_hygiene.sh。
-                // P9 方案 C: cmp+setcc+movzbq 合并发射时挂 gas_text, 避免事后反推.
+                // cmp+setcc+movzbq 合并发射时挂 gas_text, 避免事后反推.
                 let (cmp_src_name, cmp_dst_name): (&str, &str) = if use_32bit {
                     (GAS_REG32[(src & 15) as usize], GAS_REG32[(dst & 15) as usize])
                 } else {
@@ -1555,7 +1555,7 @@ impl Codegen {
     ///
     /// 表达式自身的类型可能大于槽宽（指针字段收到数组类型的成员表达式时就是数组
     /// 长度）。按它发字节会让调用方（`gen_global_init_list` 的字段写回）把结构体
-    /// 撑大，数组 stride 随之错位（§5.33：`security_hook_list` 从 24 变 64）。
+    /// 撑大，数组 stride 随之错位（`security_hook_list` 从 24 变 64）。
     fn zero_slot(width: usize, e: &Expr) -> Vec<u8> {
         let n = if width > 0 { width } else { e.ty().size().max(1) };
         vec![0u8; n]
@@ -1865,7 +1865,7 @@ impl Codegen {
                         Self::float128_data_bytes(f, width.max(1))
                     } else {
                         // 目标不是 binary128: 常量先转换到目标精度 —— binary128
-                        // 的 16 字节位型不能直接写进 long double 槽。
+                        // 16 字节位型不能直接写进 long double 槽。
                         Self::float_data_bytes(f.coerce_to(target_ty), width.max(1))
                     }
                 },
@@ -1888,7 +1888,7 @@ impl Codegen {
                         Self::float_data_bytes(c, size)
                     } else if matches!(target_ty, Type::Bool) {
                         // `_Bool` 元素/成员同样要归一化（C11 6.3.1.2p1）：取低字节
-                        // 会把 `static _Bool a[] = { 0x200 };` 写成 0（§5.30）。
+                        // 会把 `static _Bool a[] = { 0x200 };` 写成 0。
                         vec![(v != 0) as u8]
                     } else {
                         let bytes = v.to_le_bytes();
@@ -2255,7 +2255,7 @@ impl Codegen {
         crate::codegen::x86_64::mem::global::global_init_bytes(init, sz, is_float, ty)
     }
     // 号→名（含 AT&T 形态）只有一份表：`abi/regnames.rs::att_name_of_num`
-    // （Phase 6.1 的后半）。这里以前是与 `asm/expansion.rs` 逐字相同的第二份副本。
+    // 这里以前是与 `asm/expansion.rs` 逐字相同的第二份副本。
     pub(crate) fn has_field_data_in_range(ty: &Type, lo: usize, hi: usize) -> bool {
         match ty {
             Type::Struct(_, fields, _, false) => {
@@ -2387,7 +2387,7 @@ impl Codegen {
             Type::Float | Type::Double => AbiClass::Sse,
             Type::LongDouble => AbiClass::Memory,
             // binary128: SysV ABI 分类 [Sse, SseUp] —— 占**一个** XMM 寄存器
-            // 的 16 字节 (SseUp 是前一 SSE 的高半, 不再额外消耗槽位)。
+            // 16 字节 (SseUp 是前一 SSE 的高半, 不再额外消耗槽位)。
             // gcc -O0 实测: `f(__float128 a, __float128 b)` 装 a→xmm0, b→xmm1。
             Type::Float128 => AbiClass::Sse,
             // _Complex 分类跟随实数内型 (SysV ABI 3.2.3: 由分量决定):
@@ -2671,8 +2671,8 @@ impl Codegen {
         })
     }
     /// 显式寄存器引用的名字 → (号, 位宽, 规范名)。名字表只有一份
-    /// （`abi/regnames.rs`，Phase 6.1）：这里以前是那张 68 条的本地拷贝，与
-    /// `asm/expansion.rs` 里那一份逐字相同（本轮逐条对拍确认），两份各自演化就会
+    /// （`abi/regnames.rs`）：这里以前是那张 68 条的本地拷贝，与
+    /// `asm/expansion.rs` 里那一份逐字相同（逐条对拍确认），两份各自演化就会
     /// 漂移。strict 口径不认 `%`、不认大写、不认 APX —— 扩大接受集会改变 asm 展开的
     /// 字节，所以这个分寸由表里的 `percent_ok`/`extended` 逐条描述而不是堆在调用点。
     pub(crate) fn parse_reg_name_bits(name: &str) -> Option<(u8, u8, &'static str)> {

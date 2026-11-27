@@ -153,8 +153,8 @@ pub fn encode_complex_parts_i(re: i128, im: i128, inner: &Type) -> Vec<u8> {
 }
 
 /// 单个浮点分量按目标类型编码为字节：
-/// - Float  ：4 字节 IEEE-754 binary32
-/// - Double ：8 字节 IEEE-754 binary64
+/// - Float：4 字节 IEEE-754 binary32
+/// - Double：8 字节 IEEE-754 binary64
 /// - LongDouble：16 字节对象 = 真 10 字节 80-bit + 6 字节 padding
 fn encode_float_component(c: FloatConst, inner: &Type) -> Vec<u8> {
     match inner {
@@ -433,7 +433,7 @@ pub fn global_init_bytes(init: &Expr, sz: usize, is_float: bool, ty: &Type) -> O
     } else {
         const_eval::eval(init).ok().map(|value| {
             // `_Bool` 静态初始化同样要归一化（C11 6.3.1.2p1）：直接取低字节
-            // 会把 `static _Bool g = 512;` 在 .data 里折成 0（§5.30，objdump 实测为 0）。
+            // 会把 `static _Bool g = 512;` 在 .data 里折成 0（objdump 实测为 0）。
             if matches!(ty, Type::Bool) {
                 return vec![(value != 0) as u8];
             }

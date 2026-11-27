@@ -10,7 +10,7 @@
 //! 判据（单一真源在这里，别处不要复制）：
 //!   把比较两侧化成同一整数类型下的线性形式 Σ c_i·x_i + k（x_i 为纯原子表达式），
 //!   再把关系规范成 `Σ terms <= bound` / `>=` / `==` / `!=`，并统一「首项系数为正」
-//!   的取向；两个比较的规范形式相同 ⇒ 恒等 ⇒ 外层 `==`/`!=` 折成常量。
+//!   取向；两个比较的规范形式相同 ⇒ 恒等 ⇒ 外层 `==`/`!=` 折成常量。
 //!
 //! 安全边界：
 //!   - 只处理**有符号整数**、且两侧操作数类型相同的比较；
@@ -36,9 +36,7 @@ pub fn run(module: &mut Module, strict_overflow: bool) {
     fold_program(prog, &volatiles, strict_overflow);
 }
 
-// ---------------------------------------------------------------------------
 // 原子与线性形式
-// ---------------------------------------------------------------------------
 
 /// 有符号整数类型的规范键；非有符号整数返回 None。
 fn sint_key(ty: &Type) -> Option<&'static str> {
@@ -191,9 +189,7 @@ fn linearize(e: &Expr, volatiles: &HashSet<String>) -> Option<Lin> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 关系规范形式
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelKind {
@@ -274,9 +270,7 @@ fn rel_key(e: &Expr, volatiles: &HashSet<String>, strict_overflow: bool) -> Opti
     })
 }
 
-// ---------------------------------------------------------------------------
 // volatile 名字收集
-// ---------------------------------------------------------------------------
 
 fn collect_volatiles(prog: &Program) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -493,9 +487,7 @@ fn collect_volatiles_designator(d: &Designator, out: &mut HashSet<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 折叠遍历
-// ---------------------------------------------------------------------------
 
 fn fold_program(prog: &mut Program, volatiles: &HashSet<String>, strict_overflow: bool) {
     for decl in &mut prog.decls {
@@ -729,9 +721,7 @@ fn fold_designator(d: &mut Designator, volatiles: &HashSet<String>, so: bool) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

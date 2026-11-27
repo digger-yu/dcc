@@ -1,6 +1,6 @@
 // src/link/dso_cache.rs - DSO 解析结果缓存
 //
-// 第一性原理: 内置链接器在解析 DSO (.so) 时会重复做: 打开文件 -> mmap ->
+// 内置链接器在解析 DSO (.so) 时会重复做: 打开文件 -> mmap ->
 // 解析 ELF 头 -> 遍历 section headers -> 解压 .gnu_hash / .hash -> 收集
 // 动态符号表. 这些对每个 link invocation 都会重做一次, 在 sysroot 多
 // (musl / glibc 共存) 或 LTO 反复 link 的场景下, 累计开销不小.

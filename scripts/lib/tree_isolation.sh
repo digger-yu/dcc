@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # scripts/lib/tree_isolation.sh —— 编译器身份铁律与两棵树配置一致性校验。
 #
-# 从 `runtime_closure.sh` 抽出（W01）：所有内核构建/门禁脚本共用同一份判据，
+# 从 `runtime_closure.sh` 抽出：所有内核构建/门禁脚本共用同一份判据，
 # 不允许各自拼 `make` 命令或各自解释「哪棵树能用 gcc」。
 #
 # 两个检查：
 #   assert_tree_isolation   BUILD（dcc 树）与 GCC_BUILD（gcc 对照树）不得是同一目录，
 #                           且两棵树都不得指向源码树。
 #   assert_config_identity  两棵树的 `.config` 与 `include/generated/autoconf.h`
-#                           sha256 必须相同（W01 新增）。
+#                           sha256 必须相同（新增）。
 #
 # 退出码（两个函数一致，调用方必须原样透传，不要 `|| true` 吞掉）：
 #   0  ok，或「缺树/缺文件」且 STRICT!=1 时的 SKIP

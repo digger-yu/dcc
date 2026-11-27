@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/kernel_build_with_wrappers.sh —— 统一内核构建配方（W01）。
+# scripts/kernel_build_with_wrappers.sh —— 统一内核构建配方。
 #
 # 所有门禁脚本都必须经过本脚本构建，禁止各自拼 `make` 命令：
 #   * dcc 侧固定：CC=scripts/dcc-kernel-cc.sh、HOSTCC=scripts/dcc-host-wrapper.sh、
@@ -23,11 +23,11 @@
 #   KERNEL_BUILD_NO_TRAP=1 dcc 侧不摆陷阱（只用于排障，默认禁止）
 #   MAKE_OPTS     透传给 make 的额外选项（按空白切分），例如 `-o vmlinux`：
 #                 复用构建树里已有的 vmlinux，只增量产出 arch/x86/boot 的
-#                 setup.elf/setup.bin/bzImage，避免触发全树重编（W53/W54 用）。
+#                 setup.elf/setup.bin/bzImage，避免触发全树重编（用）。
 #   BOOT_ONLY=1   只走 arch/x86/boot 子目录（bzImage/setup.bin），不回到
 #                 vmlinux 依赖链；默认 MAKE_OPTS=-o arch/x86/boot/compressed/vmlinux。
 #   KERNEL_KCOV_IRQSOFF_SHIM=0  关闭「kernel/trace/trace_irqsoff.o 不插桩」对齐
-#                （默认 1，见下方 W54-5 注释）。内核树补上主线那一行后可关。
+#                （默认 1，见下方 注释）。内核树补上主线那一行后可关。
 #
 # 用法：
 #   KERNEL_DIR=/root/linux-7.1 BUILD=/root/build-7.1-all CC_KIND=dcc \
@@ -158,7 +158,7 @@ env_args=()
 # `x86`，而两棵树的 `include/config/auto.conf.cmd` 指纹守卫记录的是 `ARCH` ==
 # "x86_64"；不传这一项，每次 make 都会触发 syncconfig（配置被冻结时直接报
 # "Error during writing of the configuration"）。
-# BOOT_ONLY=1：只构建 arch/x86/boot（W53/W54 用）。顶层 `make bzImage` 会顺着
+# BOOT_ONLY=1：只构建 arch/x86/boot（用）。顶层 `make bzImage` 会顺着
 # vmlinux 依赖链回到全树（allmodconfig 树里 vmlinux 早已存在，重走一遍等于
 # 全量重编）。这里改成注入 scripts/boot_only.mk：它定义 zzboot 目标，内部调用
 #   $(MAKE) $(build)=arch/x86/boot arch/x86/boot/bzImage
@@ -175,7 +175,7 @@ if [[ -n "${MAKE_OPTS:-}" ]]; then
     # shellcheck disable=SC2206
     extra_make_args=(${MAKE_OPTS})
 fi
-# ---- W54-5：内核树侧 KCOV 排除缺失的对齐 -----------------------------------
+# 内核树侧 KCOV 排除缺失的对齐
 # 主线 kernel/trace/Makefile 用同一组注释排除两个对象：
 #   # Functions in these files can run from IRQ entry before hardirq context
 #   # is visible to KCOV, and produce coverage unrelated to syscall inputs.
@@ -248,14 +248,14 @@ mkdir -p "$BUILD"
 # 必须在当前 shell 生效。
 ulimit -s 262144 || echo "WARN: ulimit -s 262144 失败（继续）" >&2
 
-echo "== kernel build (W01 recipe) =="
+echo "== kernel build =="
 echo "  kernel:  $KERNEL_DIR"
 echo "  build:   $BUILD"
 echo "  cc_kind: $CC_KIND"
 echo "  target:  $TARGET"
 echo "  jobs:    $JOBS"
 
-# ---- 增量性前置体检（只在复用构建树时才有意义） ----------------------------
+# 增量性前置体检（只在复用构建树时才有意义）
 # kbuild 把 `tools/objtool/objtool` 列进**每个** .o 的前置依赖（见
 # scripts/Makefile.build 的 $(obj)/%.o 规则），所以只要那个二进制的 mtime 比
 # 内核 .o 新，整棵树就会被判「全部需要重编」—— 哪怕编译器与命令行一字未变。

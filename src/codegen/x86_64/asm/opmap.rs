@@ -1,5 +1,5 @@
 //! asm/opmap.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -61,7 +61,7 @@ impl Codegen {
     /// （约束、名字、解析出的槽/寄存器、最终替换表）。只读不改：不进任何判据、
     /// 不进产物字节。
     ///
-    /// 为什么必须有它：§5.11 那一族缺陷的现场是「模板里 `%[var]` 换错了对象」，
+    /// 为什么必须有它：那一族缺陷的现场是「模板里 `%[var]` 换错了对象」，
     /// 而从产物上只能看到一个错值，从 AST 上又看不出是上游改了 `outputs` 还是
     /// 本函数绑错了 —— 两侧一打就能分。`OnceLock` 只读一次 env：本函数每条 asm
     /// 调两次，一个内核 TU 就是几百次 getenv。
@@ -356,13 +356,13 @@ impl Codegen {
         !core.contains('{') && core.chars().any(|c| c == 'q' || c == 'Q')
     }
 
-    /// 本条 asm 实际用过的 callee-saved 号必须登记回占用真源（P12 Phase 6.1/6.2）。
+    /// 本条 asm 实际用过的 callee-saved 号必须登记回占用真源。
     ///
     /// GP 池现在含 rbx/r12/r14/r15：操作数多于 9 个 GP 号时，过去会**静默复用同一个号**
     /// （实测十个 `"=r"` 输出得 `s=64`，gcc 是 55：第十个输出落在了第一个的家上）。
     /// 而 callee-saved 拿来做操作数，有两件事必须同时成立：
     ///   (a) 序言那条保存不得被 `patch_callee_saves` 改成 nop，否则本函数毁掉调用者存在
-    ///       %rbx 里的值（§7.15 实测过同一族：修前 `caller_holds_rbx` 得 1500，gcc 是 500）；
+    ///       %rbx 里的值（实测过同一族：修前 `caller_holds_rbx` 得 1500，gcc 是 500）；
     ///   (b) 表达式溅出池（`alloc_temp`）不得再把同一个号发出去，否则会盖掉已就位的操作数。
     /// `RegBank::claim` 一次做完这两件（它置的就是那两个位）。
     ///
@@ -370,7 +370,7 @@ impl Codegen {
     /// 可选的号逐步耗空（规划器已在 `finish` 内按池内/池外分流）。
     ///
     /// 历史路径：旧实现靠调用点在「输出分配完后」「整张表建完后」各调一次
-    /// `own_asm_operand_gp`（幂等）来登记。Phase 6.2 之后这件事由
+    /// `own_asm_operand_gp`（幂等）来登记。现在这件事由
     /// `AsmRegisterPlanner::finish(&mut reg_bank)` 一次性完成，旧入口已删除。
 
     /// 模板里作为**间接跳转目标**出现的操作数标识（`*%[name]` 的名字或 `*%N` 的编号）。
@@ -436,7 +436,7 @@ impl Codegen {
     /// 操作数降级成 `*&sym`（`Deref{AddrOf}`）后却退回 scratch 寄存器
     /// （`lea sym(%rip),%rX; insn (%rX)`）——同一个源程序在两个优化级别得到两种字节形状，
     /// 且 -O2 的 7+3 字节比 GAS 的 6 字节贵（实测 `verw ds(%rip)`：GAS `0f 00 2d`，
-    /// 后端 `0f 00 2b`，§5.39-e 的 x87/描述符用例）。
+    /// 后端 `0f 00 2b`，x87/描述符用例）。
     ///
     /// 仍然拒绝的两种位置：
     ///   * 段前缀（`mov %1,%%gs:%0`）：rip 相对会把段基址加在符号的**链接地址**上，
@@ -536,7 +536,7 @@ impl Codegen {
         // `parse_asm_constraint_flags` 的 match_digit、`fixed_gp_of_constraint`、
         // `asm_constraint_prefers_memory` 以及规划器都只认数字形式。不改写的话，
         // `[a]` 会被按字母读成固定寄存器 rax、`[i]` 被读成立即数（pr20314-2.c
-        // 的 12 个输出 + 12 个 `[a]`..`[l]` 输入因此被算成 24 个 GP 操作数）。
+        // 12 个输出 + 12 个 `[a]`..`[l]` 输入因此被算成 24 个 GP 操作数）。
         let mut name_index: HashMap<String, usize> = HashMap::new();
         for (i, n) in output_names.iter().enumerate() {
             if let Some(n) = n.as_deref() {
@@ -563,7 +563,7 @@ impl Codegen {
         let mut idx = 0usize;
         // 允许「静态地址直接展开成 `sym+off(%rip)`」的操作数标识：只有作为
         // `call *%N` / `jmp *%N` **目标**的才算（内核 paravirt 的
-        // `"m"(pv_ops.op)`，§5.32）。
+        // `"m"(pv_ops.op)`）。
         //
         // 为什么必须限定：per-cpu 访问的 `"m"` 操作数（`mov %1,%%gs:%0`、
         // `xadd %%q1,%0`）一旦展开成 RIP 相对，`%gs:` 前缀就作用到符号的**链接
@@ -625,7 +625,7 @@ impl Codegen {
         // 分配成集：除了下面给规划器 `reserve_gp`，`"m"` 操作数的地址 scratch 也
         // 要避开它们。旧序里 scratch 先分配、固定约束后预留，于是地址挑中 `"b"`
         // 要钉死的 `%rbx`：`mov ptr,%rbx` 后紧接 `mov n_lo,%rbx`，内存操作数在
-        // n_lo（内核里是 0）上寻址 —— §5.20 的 `cmpxchg16b (%rbx)` 读地址 0。
+        // n_lo（内核里是 0）上寻址 —— `cmpxchg16b (%rbx)` 读地址 0。
         // 号码与输入/输出侧一次性算完，下面建规划器与 scratch 两处共用同一张表。
         let fixed_regs: Vec<(u8, bool)> = output_constraints
             .iter()
@@ -657,12 +657,12 @@ impl Codegen {
             });
         }
         // 寄存器所有权只有一个真源：`RegBank`。构造时一次性把「本条 asm 之外已有主人」
-        // 的 GP 号（函数级 pinned + 溅出池正占的号）快照进规划器的排除集合；
+        // GP 号（函数级 pinned + 溅出池正占的号）快照进规划器的排除集合；
         // 规划期不再持有 `&mut RegBank`，因此操作数求值（`prepare_asm_binding` 等
         // `&mut self` 方法）可以与规划器同时活跃。规划结束后由 `planner.finish(&mut reg_bank)`
         // 一次性把 callee-saved 号 claim 回占用真源。
         //
-        // §5.42：帧头只为**计划内**的 callee-saved 号留保存槽（``cs_slots =
+        // 帧头只为**计划内**的 callee-saved 号留保存槽（``cs_slots =
         // callee_plan.count_ones()``），所以计划外的池号一律不得发给 asm —— 发了就是
         // 「序言没保存、asm 却毁掉它」。把它们并进排除集（不是 clobber 集：asm 结束
         // 后它们仍属于调用方）。固定约束（`"b"`/`{r12}`）的号已由
@@ -682,7 +682,7 @@ impl Codegen {
             planner.reserve_gp(reg, if is_out { AsmRegUse::Output } else { AsmRegUse::Input });
         }
 
-        // ===== 处理 outputs =====
+        // 处理 outputs
         for (op_idx, op) in outputs.iter().enumerate() {
             let raw = output_constraints
                 .get(op_idx)
@@ -699,8 +699,8 @@ impl Codegen {
                     // `meta` 与 `slots` 必须同长：它按**下标**就是操作数号（写回、
                     // early-clobber 重分配、`bindings` 与下面的碰撞检查都按下标取）。
                     // 旧写法只在 `Slot::Reg` 臂 push，`"0"`/`"1"` 匹配到一个立即数/内存
-                    // 操作数时后面每个操作数的 meta 条目整体前移一位 —— 与 §5.11 同一族
-                    // 的静默错位，只是发生在输出侧。
+                    // 操作数时后面每个操作数的 meta 条目整体前移一位 —— 与 同一族
+                    // 静默错位，只是发生在输出侧。
                     match slot {
                         Slot::Imm(s) => {
                             map.insert(format!("%{idx}"), s.clone());
@@ -945,7 +945,7 @@ impl Codegen {
             idx += 1;
         }
 
-        // ===== 处理 inputs =====
+        // 处理 inputs
         for (op_idx, op) in inputs.iter().enumerate() {
             let raw = input_constraints
                 .get(op_idx)
@@ -1310,7 +1310,7 @@ impl Codegen {
             } else if Self::constraint_demands_legacy_gp(raw) {
                 // legacy 类（rax/rbx/rcx/rdx/rsi/rdi）里已经没有空闲号 —— 这就是约束
                 // 满足不了。绝不退成「换一个别的寄存器」：实测那样会丢最后一个操作数
-                // 的写回，只是换一种错值。报 impossible constraint，出路是既有的
+                // 写回，只是换一种错值。报 impossible constraint，出路是既有的
                 // --asm-fallback=gas（整 TU 交给 GAS 编码）。
                 self.asm_reject("impossible constraint: 'q' has no free legacy register");
             }
@@ -1343,7 +1343,7 @@ impl Codegen {
             idx += 1;
         }
 
-        // ===== early-clobber: 输出寄存器不能与任何输入寄存器重叠 =====
+        // early-clobber: 输出寄存器不能与任何输入寄存器重叠
         let num_outputs = outputs.len();
         for i in 0..num_outputs {
             let (reg, xmm_w, is_out, is_mem, flags) = meta[i];
@@ -1394,7 +1394,7 @@ impl Codegen {
             }
         }
 
-        // ===== 非 Ident 输出的写回地址：模板之前算好 =====
+        // 非 Ident 输出的写回地址：模板之前算好
         //
         // 写回过去在 asm 之后才 `gen_lvalue_addr`，那时有两个致命前提：
         //   (a) `alloc_callee_saved` 还能发出一个号 —— 实测 `native_cpuid`
@@ -1433,9 +1433,9 @@ impl Codegen {
             }
         }
 
-        // ===== fail-closed：两个输出不得被绑到同一块存储 =====
+        // fail-closed：两个输出不得被绑到同一块存储
         //
-        // §5.11 的现场：命名 `"+m"(*v)` 与模板里不可见的 `"=@ccz"(c)` 解析到同一个
+        // 现场：命名 `"+m"(*v)` 与模板里不可见的 `"=@ccz"(c)` 解析到同一个
         // `-64(%r13)` —— 比较交换打到了条件码变量自己的帧槽上，`v` 永不写回、`c`
         // 读回垃圾，而整条链**一个警告都没有**。绑定错了就是产物错了，所以这里把它
         // 钉成编译错误而不是继续生成。
@@ -1448,7 +1448,7 @@ impl Codegen {
         // 不报的情况：带匹配数字的输出（`"0"`/`"1"` …）—— 它**天生**就是与它引用的那个
         // 操作数同一块存储，那就是匹配约束的含义。
         //
-        // 这里**不能**拿「两个操作数写法相同」当豁免条件去对齐 gcc：§5.11 的错位恰好
+        // 这里**不能**拿「两个操作数写法相同」当豁免条件去对齐 gcc：错位恰好
         // 会把 `"+m"(*v)` 改写成 `Ident{c}`，于是两侧看起来都是同一个 `c` —— 错位自己的
         // 指纹就是「两个输出指向同一变量」。`"=m"(x), "=r"(x)` 这类写法在 gcc 里也是
         // 谁后写谁赢的歧义式，真实代码不会依赖它；把它一起钉住换来的是这一族静默
@@ -1523,7 +1523,7 @@ impl Codegen {
             }
         }
 
-        // ===== 延迟装载：所有操作数求值完成，模板发射前把值装进最终寄存器 =====
+        // 延迟装载：所有操作数求值完成，模板发射前把值装进最终寄存器
         // 输出侧条目必须排在输入侧之前（`"0"`/`"2"` 匹配输入要用自己的值覆盖输出
         // 预装载的值）；具体理由与四种形态见 `DeferredGpLoad`。
         for (i, is_inout) in pending_output_gp {
@@ -1693,7 +1693,7 @@ impl Codegen {
     ///
     /// 为什么不走 `asm_reject`：那条通道的语义是「这条指令 dcc 编不出来」，
     /// 拼出来的文本与 `--asm-fallback=gas` 提示对「绑定错了」全是误导；而绑定错
-    /// 正是 §5.11 那种能编过、能链接、开机 0.15 s 才 #GP 的静默产物缺陷。
+    /// 正是 那种能编过、能链接、开机 0.15 s 才 #GP 的静默产物缺陷。
     fn diag_asm_operand_conflict(&mut self, msg: &str) {
         use crate::diagnostics::{Diagnostic, Severity, Span};
         let (file, line) = self.asm_src_pos();
@@ -1734,7 +1734,7 @@ impl Codegen {
         };
         for reg in candidates(clobber_gp, fixed_gp) {
             // 被本条 clobber 的号不能用；被固定约束（`"b"`→rbx 等）钉住的号同样
-            // 不能用：地址先装进去、随后被约束值覆盖就是 §5.20 的 cmpxchg16b。
+            // 不能用：地址先装进去、随后被约束值覆盖就是 cmpxchg16b。
             if self.reg_bank.alloc_temp_named(reg) {
                 return (reg, false);
             }
@@ -2118,7 +2118,7 @@ impl Codegen {
         // 非 Ident 左值先走通用写回（原因与实测见 `writeback_asm_general_lvalue`）。
         // 必须放在最前面：下面每个分支都以 `Expr::Ident` 为前提，非 Ident 落进去就是
         // 静默丢值。x87 / MMX / 段寄存器 / 条件码（`xmm_width` 的 2xx 编码）仍走各自
-        // 的分支 —— 它们的宽度语义与 GP/SSE 两条不同，混进来只会让诊断变模糊。
+        // 分支 —— 它们的宽度语义与 GP/SSE 两条不同，混进来只会让诊断变模糊。
         if !matches!(expr, Expr::Ident { .. })
             && matches!(xmm_width, 0 | 32 | 64 | 128)
             && self.writeback_asm_general_lvalue(
@@ -2291,7 +2291,7 @@ impl Codegen {
             self.emit_global_store(reg, &name.name);
             return;
         }
-        // 变量绑在寄存器里（用户的 `register asm`，或 P12 的自动分配）时，它的家
+        // 变量绑在寄存器里（用户的 `register asm`，或自动分配）时，它的家
         // 不是栈槽。旧代码无条件按 `[r13+off]` 写回，于是 asm 的结果落进一个再没
         // 人读的槽里：实测 `register long v asm("rbx")` +
         // `__asm__ volatile("movq $5, %0" : "=r"(v))` 之后 `v` 仍是 0，gcc 是 5。

@@ -1,6 +1,6 @@
 // src/ipa_sra.rs - IPA-SRA (Interprocedural Scalar Replacement of Aggregates)
 //
-// 第一性原理: 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
+// 把按值传递的聚合类型 (struct/union) 参数拆分为标量字段,
 // 消除不必要的内存拷贝, 并为后续标量优化 (SROA / GVN / 内联) 创造机会。
 // 与 GCC -fipa-sra 行为一致: 仅作用于 static (内部链接) 函数, 保证
 // 不会修改跨 TU 的 ABI。

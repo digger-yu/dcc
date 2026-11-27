@@ -2,7 +2,7 @@
 //! `.s` 文本或 `readelf` 输出里取判据需要的读数。
 //!
 //! 由 `tests/common/harness.rs` 以 `#[path]` 挂载并 `pub(crate) use` 重导出。
-//! 这些助手原先散在 `tests/integration/` 的主题子文件里，而 §14 要求主题子文件只含
+//! 这些助手原先散在 `tests/integration/` 的主题子文件里，而要求主题子文件只含
 //! `#[test] fn`（`scripts/gen_coverage_index.sh` 的 STRUCT-HELPER 会拦），所以统一
 //! 收到这里。类别按「助手自己做什么」定，不按调用方最终证明了什么定：编译/取产物/
 //! 解析产物的记 compile，真的把产物跑起来的记 run，只做源文本包装的记 aux。

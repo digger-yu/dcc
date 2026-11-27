@@ -1,4 +1,4 @@
-// src/codegen/x86_16/tests.rs —— 黄金字节与数据模型断言（方案 §6.3 / §2.1）。
+// src/codegen/x86_16/tests.rs —— 黄金字节与数据模型断言。
 
 use super::insn::*;
 use super::Codegen;
@@ -164,7 +164,7 @@ fn i386_data_model_layout() {
     assert_eq!(crate::ast::Type::Long.size(), 8);
 }
 
-// ===== §2.1 典型形态 + 编码器黄金字节 =====
+// 典型形态 + 编码器黄金字节
 
 #[test]
 fn call_rel32_golden() {
@@ -271,7 +271,7 @@ fn inc_never_uses_low_opcode_byte() {
     golden(&[0x66, 0xff, 0xc8], |cg| cg.dec_r(EAX));
 }
 
-// ===== ABI：regparm(3) 的 intcall 调用形态 =====
+// ABI：regparm(3) 的 intcall 调用形态
 
 #[test]
 fn intcall_call_site_uses_al_dx_cx_and_pc32() {
@@ -351,7 +351,7 @@ fn variadic_function_takes_params_from_stack() {
     );
 }
 
-// ===== 布局 hard asserts（i386 psABI） =====
+// 布局 hard asserts（i386 psABI）
 
 #[test]
 fn i386_layout_static_asserts() {
@@ -403,7 +403,7 @@ fn i386_va_list_is_four_bytes() {
     assert!(n <= 16, "va_list 局部量必须是 4 字节，frame={}", n);
 }
 
-// ===== 全局/静态初始化与自定义节 =====
+// 全局/静态初始化与自定义节
 
 #[test]
 fn globals_land_in_expected_sections_with_relocations() {
@@ -467,7 +467,7 @@ fn unsupported_asm_is_a_hard_error() {
     );
 }
 
-// ===== W52：boot 内联 asm 清单的逐条黄金字节 =====
+// boot 内联 asm 清单的逐条黄金字节
 
 fn assert_window(cg: &Codegen, w: &[u8]) {
     assert!(
@@ -753,7 +753,7 @@ fn uninstantiated_header_asm_is_hard_error() {
     }
 }
 
-// ===== W52：清单元数据自检 =====
+// 清单元数据自检
 
 #[test]
 fn boot_asm_inventory_is_classified() {
@@ -782,7 +782,7 @@ fn boot_asm_inventory_is_classified() {
 #[test]
 fn boot_s_files_delegate_to_host_assembler() {
     // `.S` 不经本编码器，走 driver 的 as --32 分支；这里只钉住清单里的文件集合，
-    // 真实产物比对由 W53 的 `dcc -m16 -c` 重放与 alloc 节字节比较完成。
+    // 真实产物比对由的`dcc -m16 -c` 重放与 alloc 节字节比较完成。
     use super::inventory::BOOT_ASM_FILES;
     let names: Vec<&str> = BOOT_ASM_FILES.iter().map(|e| e.template).collect();
     for f in [

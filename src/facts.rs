@@ -1,15 +1,14 @@
-// src/facts.rs — 函数级 / 模块级事实集（方案 §4.3 W17–W24）
+// src/facts.rs — 函数级 / 模块级事实集
 //
-// 为什么要有它：同一批「本函数/本模块是什么形状」的事实以前散在
-// `frame_guard::FrameGuard`、`ast_gvn::addr_escaped_names`、`opt::func_direct_callees`、
-// `frame_guard::jump_edges` 等真源里，每个消费者各走一遍 AST。本模块把它们**捆成
-// 一个对象**，用**作用域限定名**索引，并用逐函数脏位控制重算粒度。
+// 函数级 / 模块级事实集：把 `FrameGuard`、`addr_escaped_names`、
+// `func_direct_callees`、`jump_edges` 等真源按作用域限定名捆成一个对象，
+// 用逐函数脏位控制重算粒度。
 //
-// 三条纪律：
-//   1. 每个字段都从既有真源算，本模块不重新发明任何判据（方向仍是「命中 ⇒ 保守」）。
+// 约束：
+//   1. 每个字段都从既有真源算，不重新发明判据（方向仍是「命中 ⇒ 保守」）。
 //   2. 键必须是作用域限定名：顶层用函数名；嵌套函数用「外层路径::内层名」。
 //      构建时只收 `body.is_some()` 的声明 —— 原型会以 `FrameGuard::default()` 覆盖定义。
-//   3. `DCC_FACTS_OFF=1` 时消费者继续走旧的「每消费者自算」路径（W24 的逃生门）。
+//   3. `DCC_FACTS_OFF=1` 时消费者继续走旧的「每消费者自算」路径。
 
 use crate::ast::{Block, BlockItem, Decl, Expr, FuncDecl, Program, Stmt};
 use crate::frame_guard::{FrameGuard, JumpEdges};
@@ -40,7 +39,7 @@ pub struct FuncFacts {
     pub jump_edges: JumpEdges,
 }
 
-/// 模块级事实集。`funcs` 的键见文件头第 2 条纪律。
+/// 模块级事实集。`funcs` 的键见文件头第 2 条约束。
 #[derive(Clone)]
 pub struct ModuleFacts {
     pub volatile_globals: HashSet<String>,
@@ -153,7 +152,7 @@ impl ModuleFacts {
 
     fn index_func(&mut self, f: &FuncDecl, parent: &str, vol: &HashSet<String>) {
         let Some(body) = &f.body else {
-            // 原型：不得覆盖定义（W17 的第一条纪律）。
+            // 原型：不得覆盖定义（第 1 条约束）。
             return;
         };
         let key = qualify(parent, &f.name.name);
@@ -219,7 +218,7 @@ impl ModuleFacts {
 /// pass 对事实集的影响分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// 只改类型等，不改事实子集（W22 安全网会逐一核对）。
+    /// 只改类型等，不改事实子集（安全网会逐一核对）。
     PreservesFacts,
     /// 改 body / 调用图 / 声明集 ⇒ 事实失效。
     Invalidates,
@@ -227,7 +226,7 @@ pub enum Policy {
 
 /// 按**去掉 `#N` 后缀**的 probe 名查表；未登记的一律保守 `Invalidates`。
 ///
-/// 分类依据见方案 §4.3 W19：`function_inline` / `cross_function_dce` /
+/// 分类依据见 `function_inline` / `cross_function_dce` /
 /// `cross_variable_dce` / `drop_unused_static_inline_defs` / `fold_*` / `prune_dead_*` /
 /// `ast_gvn` / `loop_opt` / `ipa_modref` / `ssa_regalloc`(= `run_ssa_passes`) 全部
 /// `Invalidates`。`qualifier_aware` 是纯 no-op 走查（只发警告），是唯一 `PreservesFacts`。
@@ -239,7 +238,7 @@ pub fn pass_policy(name: &str) -> Policy {
     }
 }
 
-/// 事实子集（W22）：`FrameGuard` 全部字段 + `escaped_names` + `callees` + `jump_edges`。
+/// 事实子集：`FrameGuard` 全部字段 + `escaped_names` + `callees` + `jump_edges`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactSubset {
     guard: FrameGuard,
@@ -366,9 +365,7 @@ pub fn post_pass(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 给「一次 AST 遍历」的消费者用：当前线程安装的 ModuleFacts
-// ---------------------------------------------------------------------------
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<ModuleFacts>>> = const { RefCell::new(None) };
@@ -403,15 +400,13 @@ pub fn escaped_names_for(f: &FuncDecl) -> Option<HashSet<String>> {
     current().and_then(|m| m.funcs.get(&f.name.name).map(|ff| ff.escaped_names.clone()))
 }
 
-// ---------------------------------------------------------------------------
-// 模块级 `any(...)`：W26 只允许用模块级判据做门
-// ---------------------------------------------------------------------------
+// 模块级 `any(...)`：只允许用模块级判据做门
 
 /// 任一有函数体的函数（含嵌套函数）体内有循环。
 ///
 /// 为什么不读 `ModuleFacts.funcs`：`loop_opt` 的门在 `run_ssa_passes` 之前求值，
 /// 那时逐函数事实还没 materialize；而在内联/代回之后逐函数位也必然会过期。
-/// 这里直接扫**当前** AST，得到的是「此刻真树」的答案（W26 的要求）。
+/// 这里直接扫**当前** AST，得到的是「此刻真树」的答案（要求）。
 pub fn any_func_has_loop(prog: &Program) -> bool {
     prog.decls.iter().any(|d| match d {
         Decl::Func(f) => func_or_nested_has_loop(f),
@@ -444,9 +439,7 @@ pub fn any_func_has_builtin_constant_p(prog: &Program) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
 // 只读遍历器（新增判据，但不另立真源：都是「有没有某种语句」的精确判定）
-// ---------------------------------------------------------------------------
 
 fn collect_nested_decls<'a>(b: &'a Block, out: &mut Vec<&'a FuncDecl>) {
     for it in &b.items {
@@ -599,7 +592,7 @@ mod tests {
         panic!("没有函数 {name}");
     }
 
-    /// W23：原型 + 定义同名 ⇒ facts 取**定义**，不得被 `FrameGuard::default()` 覆盖。
+    /// 原型 + 定义同名 ⇒ facts 取**定义**，不得被 `FrameGuard::default()` 覆盖。
     #[test]
     fn prototype_does_not_shadow_definition() {
         let src = r#"
@@ -614,7 +607,7 @@ mod tests {
         assert!(ff.guard.addr_escaped, "取址事实来自定义体");
     }
 
-    /// W23：嵌套函数同名 ⇒ 两份 facts 独立。
+    /// 嵌套函数同名 ⇒ 两份 facts 独立。
     #[test]
     fn nested_same_name_functions_are_independent() {
         let src = r#"
@@ -631,7 +624,7 @@ mod tests {
         assert_ne!(ga, gb, "同名嵌套函数必须各自独立");
     }
 
-    /// W23：注册一个改 body 却声明 PreservesFacts 的假 pass ⇒ 安全网 panic。
+    /// 注册一个改 body 却声明 PreservesFacts 的假 pass ⇒ 安全网 panic。
     #[test]
     #[should_panic(expected = "DCC_FACTS_STRICT")]
     fn fake_preserves_pass_trips_the_safety_net() {
@@ -663,7 +656,7 @@ mod tests {
         post_pass(name, &module, &mut facts, before);
     }
 
-    /// W23：`cross_function_dce` 删除 + 重排后，按名取 facts 仍正确。
+    /// `cross_function_dce` 删除 + 重排后，按名取 facts 仍正确。
     #[test]
     fn facts_lookup_survives_dce_delete_and_reorder() {
         let src = r#"

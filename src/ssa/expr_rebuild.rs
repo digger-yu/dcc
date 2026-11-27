@@ -44,7 +44,7 @@ pub(super) fn resolve_operand(
             if let Some(Some(expr)) = subst.get(&ssa_name) {
                 return expr.clone();
             }
-            // 非内联: 用该版本在 AST 里的局部名（D3/Phase 3.4：同基名的版本被分了
+            // 非内联: 用该版本在 AST 里的局部名（同基名的版本被分了
             // 不同的家时，它们不再塌缩成同一个变量）。没分裂时就是基名。
             if let Some(found) = env.get(&ssa_name) {
                 ssa_ident_expr(&func.local_splits.ast_name(found), v)
@@ -133,7 +133,7 @@ pub(super) fn infer_binop_type(op: &BinOp, l: &Expr, r: &Expr) -> Type {
         // C11 6.2.5p17：枚举类型属于**整数类型**，与 `int` 一样可作指针算术的下标。
         // `Type::is_int()` 只列标准整型变体，枚举单独一支，所以这里不能只问它：
         // 否则 `arr + enum` 会掉到本函数末尾的 `Type::Int` 兜底，SSA→AST 重建把
-        // 结果标成 32 位（§5.20：内核 `cpuhp_hp_states + state` 的地址被截断）。
+        // 结果标成 32 位（内核 `cpuhp_hp_states + state` 的地址被截断）。
         let is_int_like = |t: &Type| t.is_int() || matches!(t, Type::Enum(..));
         if is_ptr(&lt) && is_int_like(&rt) {
             return decay(&lt);
@@ -313,7 +313,7 @@ fn store_pointee_ty(addr: &Expr) -> Type {
     }
 }
 
-/// `*(&sym)` 的摘除（P13 阶段2 尾项，与 `inline_temps::addr_temp_folds_at_sole_memop`
+/// `*(&sym)` 的摘除（与 `inline_temps::addr_temp_folds_at_sole_memop`
 /// 配对）：地址临时值被就地内联后，`Store`/`Load` 的地址操作数正好重建为
 /// `Expr::AddrOf { e: Ident{sym} }`。这种形状下「按地址访问」与「直接访问 `sym`」
 /// 逐位等价 —— `&sym` 就是 `sym` 自己的存储位置，中间没有任何指针值参与运算，也没有
@@ -433,10 +433,10 @@ pub(super) fn inst_to_expr_resolved(
             // 而对移位来说移位结果类型 == 左操作数类型，所以直接拿它补回左操作数，不新增表。
             // 真实受害者：`sqlite3WhereGetMask()` 的 `return MASKBIT(i);` —— 第 33 号游标的
             // maskSelf 记成 0，查询规划器把同一个游标开两遍、最后一个游标从未打开，字节码在
-            // OP_Column 读 [NULL+0x50] 段错误（docs §7 的 H）。
+            // OP_Column 读 [NULL+0x50] 段错误（docs H）。
             // 本位只作为「指令槽上没有记账」时的退路（pass 克隆出的新 dest）：槽上那份是
             // AST 当场留下的操作数类型，而 dest 型可能比它窄（`unsigned q = (u64)… >> 32;`
-            // 的 dest 是 UInt），拿 dest 型反过来刷左操作数就是把乘法压回 32 位。
+            // dest 是 UInt），拿 dest 型反过来刷左操作数就是把乘法压回 32 位。
             if !ty_from_inst_slot && matches!(op, BinOp::Shl | BinOp::Shr) {
                 if let Some(ty) = dest_ty {
                     if ty.is_int() {
@@ -815,7 +815,7 @@ pub(super) fn collect_op_uses(kind: &InstKind, out: &mut HashSet<String>) {
             collect_op_uses_op(idx, out);
         },
         // `IndexAddr` 与 `IndexLoad` 同一操作数形状（`arr` 基址 + `idx` 下标），内联计划
-        // 的使用计数必须一视同仁：漏了它，作为下一层基址的行地址临时值会被当成
+        // 使用计数必须一视同仁：漏了它，作为下一层基址的行地址临时值会被当成
         // 「无消费者」而内联进取址操作数 → 嵌套 AddrOf（历史段错误的根因）。
         InstKind::IndexAddr { arr, idx, .. } => {
             collect_op_uses_op(arr, out);

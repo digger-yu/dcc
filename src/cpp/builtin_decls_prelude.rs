@@ -16,7 +16,7 @@
 //!    `unknown class type: __builtin_va_list`;
 //!  - `__builtin_bswap16(x)` 之类的内建调用在 C++ 里没有隐式函数声明, 直接
 //!    `undeclared identifier: __builtin_bswap16` —— 而它是 glibc `<sys/byteorder.h>`
-//!    的 `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
+//!    `__bswap_16` 宏展开后的形态, 只要包含系统头文件就必然遇到。
 //!
 //! # 设计
 //!
@@ -28,7 +28,7 @@
 //! - native 管线在建模前把这批声明拼到 TU 声明序列最前面。
 //!
 //! 之后类登记、ABI 布局、类型降级、调用点发射全部走既有机制; `__builtin_*` 函数
-//! 的**代码生成**本来就在后端按名字拦截 (`src/codegen/*/special/builtins.rs`),
+//! **代码生成**本来就在后端按名字拦截 (`src/codegen/*/special/builtins.rs`),
 //! 因此这里只需要让名字查找通过, 不重复实现任何语义。
 //!
 //! # 与后端 ABI 的耦合点 (必须同步修改)
@@ -87,7 +87,7 @@ pub const VA_BUILTIN_FUNCS: &[&str] = &[
 /// `__builtin_bswap16` 收/返 `unsigned short` ...), 而不是统一写成 `int` ——
 /// 后者会把 `__builtin_expect (sizeof(x), 1)` 这类长整型链降格成 32 位。
 pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
-    // ===== 字节序 / 位变换 =====
+    // 字节序 / 位变换
     ("__builtin_bswap16", "unsigned short __builtin_bswap16 (unsigned short);"),
     ("__builtin_bswap32", "unsigned int __builtin_bswap32 (unsigned int);"),
     ("__builtin_bswap64", "unsigned long __builtin_bswap64 (unsigned long);"),
@@ -133,7 +133,7 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
         "__builtin_rotateright64",
         "unsigned long __builtin_rotateright64 (unsigned long, unsigned long);",
     ),
-    // ===== 位计数 ([gcc] Other Builtins): 结果一律 int =====
+    // 位计数 ([gcc] Other Builtins): 结果一律 int
     ("__builtin_clz", "int __builtin_clz (unsigned int);"),
     ("__builtin_clzl", "int __builtin_clzl (unsigned long);"),
     ("__builtin_clzll", "int __builtin_clzll (unsigned long);"),
@@ -152,7 +152,7 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_clrsb", "int __builtin_clrsb (int);"),
     ("__builtin_clrsbl", "int __builtin_clrsbl (long);"),
     ("__builtin_clrsbll", "int __builtin_clrsbll (long long);"),
-    // ===== 内存 / 字符串操作类内建 (后端自己发序列, 不进 libc) =====
+    // 内存 / 字符串操作类内建 (后端自己发序列, 不进 libc)
     (
         "__builtin_bcmp",
         "int __builtin_bcmp (const void *, const void *, unsigned long);",
@@ -172,7 +172,7 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
         "__builtin_memset_inline",
         "int __builtin_memset_inline (void *, int, unsigned long);",
     ),
-    // ===== 控制流 / 优化提示 =====
+    // 控制流 / 优化提示
     ("__builtin_expect", "long __builtin_expect (long, long);"),
     (
         "__builtin_expect_with_probability",
@@ -197,7 +197,7 @@ pub const BUILTIN_FUNC_DECLS: &[(&str, &str)] = &[
     ("__builtin_frame_address", "void *__builtin_frame_address (unsigned int);"),
     ("__builtin_return_address", "void *__builtin_return_address (unsigned int);"),
     ("__builtin_extract_return_addr", "void *__builtin_extract_return_addr (void *);"),
-    // ===== 浮点内建 (libstdc++ <cmath> / <complex> 直接调用) =====
+    // 浮点内建 (libstdc++ <cmath> / <complex> 直接调用)
     ("__builtin_fabs", "double __builtin_fabs (double);"),
     ("__builtin_fabsf", "float __builtin_fabsf (float);"),
     ("__builtin_fabsl", "long double __builtin_fabsl (long double);"),

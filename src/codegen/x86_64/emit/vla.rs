@@ -1,5 +1,5 @@
 //! emit/vla.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -52,7 +52,7 @@ impl Codegen {
             },
             Type::Array(inner, ArraySize::Const(n)) if Self::type_has_vla(&inner.base) => {
                 // 内层仍是 VLA (如 int a[2][N] 的 elem, 或 3D a[2][3][N]
-                // 的 stride): 递归求内层运行时大小, 再乘本维常量个数
+                // stride): 递归求内层运行时大小, 再乘本维常量个数
                 self.emit_vla_elem_size(&inner.base);
                 if *n != 1 {
                     self.imul_imm(0, *n as i128);
@@ -117,7 +117,7 @@ impl Codegen {
             self.emit_mov_mem_r13(0, off + 16);
             // 对齐 16 字节后 sub rsp 分配数据区, 基址存入 [off]
             // (与 VLA 数组同一约定, gen_lvalue_addr/load_stack 统一读)
-            // add rax, 15: 走 AluRm encode() 分支 A2 (imm8 短形式) 产出 48 83 C0 0F
+            // add rax, 15: 走 AluRm encode() 的 imm8 短形式 产出 48 83 C0 0F
             self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                     op: crate::codegen::x86_64::opcode::AluOp::Add,
@@ -130,7 +130,7 @@ impl Codegen {
                 },
                 &[],
             ));
-            // and rax, -16: 走 AluRm encode() 分支 A2 (imm8 短形式) 产出 48 83 E0 F0
+            // and rax, -16: 走 AluRm encode() 的 imm8 短形式 产出 48 83 E0 F0
             self.emit_insn(&Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                     op: crate::codegen::x86_64::opcode::AluOp::And,
@@ -143,7 +143,7 @@ impl Codegen {
                 },
                 &[],
             ));
-            // P11: 收敛到 AluRm{Sub, B64, rsp, rax}.
+            // 收敛到 AluRm{Sub, B64, rsp, rax}.
             {
                 let insn = Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -231,7 +231,7 @@ impl Codegen {
         )); // and rax, -16
             // 保存当前 rsp (VLA 基址)
             // sub rsp, rax: 48 29 C4
-            // P11: 收敛到 AluRm{Sub, B64, rsp, rax}.
+            // 收敛到 AluRm{Sub, B64, rsp, rax}.
         {
             let insn = Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {

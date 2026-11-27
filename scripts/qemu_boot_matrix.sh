@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # QEMU 启动矩阵：
-#   0) gate-bzimage — W54 门禁档：`-kernel bzImage` + **未压缩** cpio + 指定 cmdline，
+#   0) gate-bzimage — 门禁档：`-kernel bzImage` + **未压缩** cpio + 指定 cmdline，
 #      判据与 scripts/kernel_boot_gate.sh --gate 完全一致（到 "Run /init as init process"，
 #      且无 panic/oops/stack guard page），日志落盘（默认 $OUT_DIR/boot-gate-bzimage.log）。
 #      设置 GATE_MODE=1 只跑这一档（验收用）：
@@ -16,7 +16,7 @@ KERNEL="${KERNEL:-$HOME/linux-7.1/arch/x86/boot/bzImage}"
 DCC_REPO="${DCC_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 DCC="${DCC:-$DCC_REPO/target/release/dcc}"
 INITRD="${INITRD:-$DCC_REPO/initramfs/initramfs.cpio.gz}"
-# W54 门禁档用未压缩 cpio（避免把 gzip 解压路径的栈深算进门禁）。
+# 门禁档用未压缩 cpio（避免把 gzip 解压路径的栈深算进门禁）。
 INITRD_CPIO="${INITRD_CPIO:-$DCC_REPO/initramfs/initramfs.cpio}"
 OUT_DIR="${OUT_DIR:-$DCC_REPO/tmpx}"
 GATE_MODE="${GATE_MODE:-0}"
@@ -53,7 +53,7 @@ fi
 pass=0
 fail=0
 
-# --- gate-bzimage: W54 门禁（指定 cmdline + 未压缩 cpio，日志落盘）--------
+# gate-bzimage: 门禁（指定 cmdline + 未压缩 cpio，日志落盘）
 # 与 scripts/kernel_boot_gate.sh --gate 同一套判据，只是这里明确记录成脚本内注释。
 run_gate_bzimage() {
     local log="$OUT_DIR/boot-gate-bzimage.log"
@@ -107,7 +107,7 @@ if [[ "$GATE_MODE" == "1" ]]; then
     exit 0
 fi
 
-# --- boot-smoke: 无 initrd，检测基本启动 + VFS panic --------------------
+# boot-smoke: 无 initrd，检测基本启动 + VFS panic
 run_matrix() {
     local name="$1"
     shift
@@ -146,7 +146,7 @@ run_matrix() {
     rm -f "$log"
 }
 
-# --- init-test: 有 initrd，检测内核到达 init ------------------------------
+# init-test: 有 initrd，检测内核到达 init
 run_init_test() {
     local name="$1"
     shift
@@ -188,14 +188,14 @@ run_init_test() {
     rm -f "$log"
 }
 
-# --- 执行 boot-smoke 矩阵（无 initrd）------------------------------------
+# 执行 boot-smoke 矩阵（无 initrd）
 run_matrix "nographic-serial" \
     -nographic -append "console=ttyS0 panic=-1"
 
 run_matrix "serial-stdio" \
     -serial mon:stdio -append "console=ttyS0 panic=-1"
 
-# --- 执行 init 测试（有 initrd）------------------------------------------
+# 执行 init 测试（有 initrd）
 if [[ "$SKIP_INIT_TEST" == "0" ]]; then
     if [[ -f "$INITRD" ]]; then
         run_init_test "initramfs-nographic" \

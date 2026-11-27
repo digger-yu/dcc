@@ -1,5 +1,5 @@
 //! asm/enc_mov.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -22,8 +22,8 @@ impl Codegen {
     /// 内联汇编里 RIP-relative 的**符号内存操作数**（`lea/mov/push sym(%rip)`）。
     ///
     /// 编译器自造的 `.L` 标号（含 `AsmLocalLabels` 产出的 `.Lasm_local_*`）按
-    /// GAS/ELF 约定不参与未定义符号解析，直接压进 `pending_data_rels` 只会在 Phase 3
-    /// 报 E1103。这类引用延后到 `patch_local_jumps`，按标号真实所在节结算成
+    /// GAS/ELF 约定不参与未定义符号解析，直接压进 `pending_data_rels` 只会在
+    /// 重定位结算时报 E1103。这类引用延后到 `patch_local_jumps`，按标号真实所在节结算成
     /// 「节符号 + 节内偏移」的 PC32（`(2f)(%rip)` 的 `2:` 常常定义在
     /// `.pushsection __bug_table` 里）；其余符号仍走原来的全局变量路径。
     fn push_asm_symdisp_rel(&mut self, pos: u64, sym: &str) {
@@ -36,7 +36,7 @@ impl Codegen {
     }
     /// 内联 asm「符号位移 + 寄存器基址」的 disp32 登记：**绝对地址**，
     /// 链接期结算成 `R_X86_64_32S`（不是 RIP 相对的 PC32）。
-    /// 内部标号（`.L` 等）也进同一张表，Phase 3 按「节符号 + 节内偏移」结算。
+    /// 内部标号（`.L` 等）也进同一张表，按「节符号 + 节内偏移」结算。
     fn push_asm_abs32_rel(&mut self, pos: u64, sym: &str, addend: i32) {
         self.pending_asm_abs32_rels
             .push((pos, sym.to_string(), addend));
@@ -526,7 +526,7 @@ impl Codegen {
         // 与 `movq sym(%rip), %rax` 逐字节同义（gcc 实测前者发 `48 8b 05 00…` + `R_X86_64_PC32`）。
         // 归一成 `SymDisp(sym, 0)` 后就能走下面已有的两个 RIP 相对臂，免得同一个语义出现两套实现。
         //
-        // 现场（本轮唯一一处）：`arch/x86/lib/percpu.h` 的 `this_cpu_read_stable()` 把地址
+        // 现场（唯一一处）：`arch/x86/lib/percpu.h` 的 `this_cpu_read_stable()` 把地址
         // 当 `"i"` 立即数传进模板（`%a[var]` → 裸符号），展开后是 `movq current_task, %rax`。
         // 它落在 `get_current()` 里 `#ifdef` 之外的那条尾巴上（前一条 `if (IS_ENABLED(...)) return …`
         // 恒真，但整条尾巴仍会被发射），于是 15 个内联副本各报一条 E0311，整份 mm/memory.o 编不过。
@@ -1068,7 +1068,7 @@ impl Codegen {
                 // 报障用（`DCC_ASM_TRACE`，与 `DCC_INLINE_TRACE` 同一纪律：只读 env、
                 // 不参与任何判据、不进产物字节）。拒收消息只带一句「形态不支持」，
                 // 而同一句对应十几种操作数组合；没这条现场就只能靠猜（实测 mm/memory.o
-                // 的 15 条 `current.h` asm）。
+                // 15 条 `current.h` asm）。
                 if std::env::var_os("DCC_ASM_TRACE").is_some() {
                     eprintln!(
                         "ASM-MOV-REJECT bits={bits} src={src:?} dst={dst:?} line=\"{}\"",

@@ -12,7 +12,7 @@
 use crate::cpp::sema::{ClassId, CxxType, SymbolId};
 use std::collections::HashSet;
 
-// === ID 类型 ===
+// ID 类型
 
 /// HIR 节点通用 ID
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +30,7 @@ pub struct HirStmtId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HirBodyId(pub usize);
 
-// === G14: Dependent Name Analysis Info ===
+// Dependent Name Analysis Info
 
 /// 依赖名称分析信息（用于模板实例化的两阶段查找）
 #[derive(Debug, Clone, Default)]
@@ -59,7 +59,7 @@ impl DependentInfo {
     }
 }
 
-// === 析构变体 ===
+// 析构变体
 
 /// `delete p` 前的析构调用形态 (C++ [expr.delete]/3)。
 ///
@@ -87,7 +87,7 @@ pub enum DtorVariant {
     Deleting,
 }
 
-// === this 调整 ===
+// this 调整
 
 /// this 指针的**静态**调整量 (多继承下基类子对象不在偏移 0)。
 ///
@@ -95,7 +95,7 @@ pub enum DtorVariant {
 /// 虚基子对象的位置对每个最派生类都不同, 只能运行期从 vbtable 读, 因此 HIR
 /// 用一个独立节点 [`HirExprKind::VBaseAdjust`] 表达「指针转换」, 而不是在
 /// 调用点带一个 `vbase_index`。两者必须分家: 留在调用侧会变成
-/// 「拿不到运行期偏移 -> 只能报错」的死路 (旧 Stage 5 就是这个缺口),
+/// 「拿不到运行期偏移 -> 只能报错」的死路 (旧 就是这个缺口),
 /// 而转换节点 + vtable 里的静态 thunk 已能完整覆盖 GCC 的全部行为。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ThisAdjust {
@@ -103,7 +103,7 @@ pub struct ThisAdjust {
     pub non_virtual: i64,
 }
 
-// === 被调用者 ===
+// 被调用者
 
 /// 函数调用的被调用者
 #[derive(Debug, Clone)]
@@ -143,7 +143,7 @@ pub enum CtorVariant {
     Allocating,
 }
 
-// === 表达式 ===
+// 表达式
 
 #[derive(Debug, Clone)]
 pub struct HirExpr {
@@ -343,7 +343,7 @@ pub enum CastKind {
     Dynamic,
 }
 
-// === 语句 ===
+// 语句
 
 #[derive(Debug, Clone)]
 pub struct HirStmt {
@@ -457,7 +457,7 @@ pub struct HirCatchHandler {
     pub body: HirStmtId,
 }
 
-// === 函数 / 翻译单元 ===
+// 函数 / 翻译单元
 
 /// 函数定义
 #[derive(Debug, Clone)]
@@ -516,7 +516,7 @@ pub struct HirFunctionExtended {
     pub params: Vec<SymbolId>,
     /// 返回类型
     pub ret_ty: CxxType,
-    /// G14: 依赖名称信息
+    /// 依赖名称信息
     pub dependent_info: DependentInfo,
 }
 
@@ -526,7 +526,7 @@ pub struct HirClassExtended {
     pub symbol: SymbolId,
     /// 成员列表
     pub members: Vec<(SymbolId, CxxType)>,
-    /// G14: 依赖名称信息
+    /// 依赖名称信息
     pub dependent_info: DependentInfo,
 }
 

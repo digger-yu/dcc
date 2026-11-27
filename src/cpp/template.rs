@@ -1,4 +1,4 @@
-//! M26: C++ 模板完整单态化 (monomorphization)
+//! C++ 模板完整单态化 (monomorphization)
 //!
 //! 职责:
 //! 1. 收集模板声明 (模板类 / 模板函数 / 偏特化)
@@ -59,7 +59,7 @@ fn find_angle_end(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// G13: Result of template matching with priority resolution
+/// Result of template matching with priority resolution
 #[derive(Debug, Clone)]
 pub enum BestMatchResult<'a> {
     FullSpec(&'a FullSpecEntry),
@@ -80,18 +80,18 @@ pub struct TemplateDecl {
     pub param_names: Vec<String>,
     /// 各形参默认实参
     pub defaults: Vec<Option<MangleType>>,
-    /// requires 约束文本 (M26: 实例化时求值过滤)
+    /// requires 约束文本 (实例化时求值过滤)
     pub requires: Option<String>,
     /// 模板体 (Class 或 FreeFn)
     pub decl: CppDecl,
-    /// G12: 记录哪些形参是 pack
+    /// 记录哪些形参是 pack
     pub is_variadic_param: Vec<bool>, // matches param_names
-    /// G11: 原始模板参数定义（用于识别模板模板参数）
+    /// 原始模板参数定义（用于识别模板模板参数）
     pub template_params: Vec<crate::cpp::parser::TemplateParam>,
 }
 
 impl TemplateDecl {
-    /// M51: 模板去重指纹: 名称 + 形参名表 + requires + 函数签名.
+    /// 模板去重指纹: 名称 + 形参名表 + requires + 函数签名.
     /// 只在同名模板冲突时计算, 用来区分"重复 include 的同一个模板"(指纹相同,
     /// 后者覆盖) 和"同名重载模板" (指纹不同, 两个候选都保留).
     pub fn fingerprint(&self) -> String {
@@ -126,12 +126,12 @@ impl TemplateDecl {
 pub struct PartialSpecEntry {
     pub name: String,
     pub param_names: Vec<String>,
-    /// 特化模式，逗号分隔的多形参文本 (M23 增强)
+    /// 特化模式，逗号分隔的多形参文本 (增强)
     pub pattern_text: String,
     pub decl: CppDecl,
 }
 
-/// G13: 全特化条目：`template<> class Foo<void> { ... }`
+/// 全特化条目：`template<> class Foo<void> { ... }`
 #[derive(Debug, Clone)]
 pub struct FullSpecEntry {
     /// 被特化的主模板名
@@ -167,21 +167,21 @@ pub struct PlainClassInfo {
 pub struct TemplateRegistry {
     pub templates: Vec<TemplateDecl>,
     pub partials: Vec<PartialSpecEntry>,
-    /// G13: 全特化注册表
+    /// 全特化注册表
     pub full_specs: Vec<FullSpecEntry>,
     /// 实例化缓存：key = `name<arg0,arg1,...>` 编码 → 实例化结果
     pub inst_cache: std::collections::HashMap<String, CppDecl>,
     /// 实例化顺序记录 (key 列表，供 lower 按依赖序输出)
     pub inst_order: Vec<String>,
-    /// M26: 概念定义注册表 (concept name -> body_text)
+    /// 概念定义注册表 (concept name -> body_text)
     pub concepts: std::collections::HashMap<String, String>,
-    /// M51: 概念的形参名表 (concept name -> [T, U, ...]), 用于把概念体中的
+    /// 概念的形参名表 (concept name -> [T, U, ...]), 用于把概念体中的
     /// 形参正确绑定到使用点实参 (概念形参名与外层模板形参名不必一致)
     pub concept_params: std::collections::HashMap<String, Vec<String>>,
-    /// M51: 模板/概念定义在顶层声明序列中的锚点 (前缀存活声明数),
+    /// 模板/概念定义在顶层声明序列中的锚点 (前缀存活声明数),
     /// 实例化结果按此锚点插回定义点之后, 保持 C++ 的"定义先于使用"顺序
     pub anchors: std::collections::HashMap<String, usize>,
-    /// G12/M52: 参数包摊平失败的首个原因.
+    /// 参数包摊平失败的首个原因.
     ///
     /// 必须向调用方报硬错: 不能把"摊平失败"退化成 `None` —— 那会被上游误判为
     /// "候选集为空 (SFINAE)", 把实现缺陷伪装成合法的重载决议失败.
@@ -252,11 +252,11 @@ pub fn type_key(ty: &MangleType) -> String {
             s.push_str(member);
             s
         },
-        // G11: 模板模板参数符号
+        // 模板模板参数符号
         MangleType::TemplateParam(sym) => {
             format!("tt_{}", sym.0.replace("::", "_"))
         },
-        // G12: 参数包展开 - 将包内类型都转换为 key 并连接
+        // 参数包展开 - 将包内类型都转换为 key 并连接
         MangleType::VariadicPack(packed) => {
             let mut s = String::from("pack_");
             packed.iter().for_each(|t| {
@@ -265,7 +265,7 @@ pub fn type_key(ty: &MangleType) -> String {
             });
             s
         },
-        // M30.1: 非类型实参 key `n<值>` (n0/n1/n42); 偏特化 pattern
+        // 非类型实参 key `n<值>` (n0/n1/n42); 偏特化 pattern
         // 字面量 (true/false/整数) 由 pick_partial 解析后与之比较
         MangleType::Array(t, n) => format!("arr{}_{}", n, type_key(t)),
         // 函数类型 key: 保留完整签名，使 `void(*)(int)` 与
@@ -298,7 +298,7 @@ pub fn type_key(ty: &MangleType) -> String {
 /// 实例化后的类名：`Box<int>` → `__dcc_template_Box_int`
 /// 必须与 lower.rs `mangle_to_c` 的 Template 分支一致.
 pub fn instantiated_class_name(name: &str, args: &[MangleType]) -> String {
-    // G12: Expand any variadic packs first
+    // Expand any variadic packs first
     let expanded_args = merge_expanded_args(args);
 
     // Flatten namespace qualifiers: std::vector -> std_vector
@@ -311,7 +311,7 @@ pub fn instantiated_class_name(name: &str, args: &[MangleType]) -> String {
     s
 }
 
-// ===== G12: Variadic Template Support =====
+// Variadic Template Support
 
 /// 将单个 MangleType 或 VariadicPack 展开为 Vec<MangleType>
 pub fn expand_pack(ty: &MangleType) -> Vec<MangleType> {
@@ -338,7 +338,7 @@ impl TemplateRegistry {
             CppDecl::FreeFn { name, .. } => name.clone(),
             _ => return None,
         };
-        // G12: Determine which params are packs
+        // Determine which params are packs
         let is_variadic_param: Vec<bool> = targs.params.iter().map(|p| p.is_pack).collect();
 
         Some(TemplateDecl {
@@ -352,7 +352,7 @@ impl TemplateRegistry {
         })
     }
 
-    /// G12: 检查 template 是否包含 variadic pack params
+    /// 检查 template 是否包含 variadic pack params
     pub fn has_variadic(&self) -> bool {
         self.templates
             .iter()
@@ -360,12 +360,12 @@ impl TemplateRegistry {
             || self.partials.iter().any(|p| p.pattern_text.contains("..."))
     }
 
-    /// G12: resolve args when variadic packs are involved.
+    /// resolve args when variadic packs are involved.
     ///
-    /// M52: 已废弃 —— 包形参的吃实参规则并入 `resolve_args` (真正的根因位置:
+    /// 已废弃 —— 包形参的吃实参规则并入 `resolve_args` (真正的根因位置:
     /// 它之前无条件 `args.to_vec()` 旁路了默认实参填充与 `requires` 求值, 并以
     /// `has_variadic()` 这个**全局开关**影响所有模板, 一个变参声明就会把整仓库
-    /// 的实参解析降级到那条简化路径).
+    /// 实参解析降级到那条简化路径).
     #[deprecated(note = "use resolve_args, it is pack-aware now")]
     pub fn resolve_args_with_variadic(
         &self,
@@ -377,7 +377,7 @@ impl TemplateRegistry {
 
     /// 注册模板声明 (重复注册同一模板: 后者覆盖, 便于 stdlib 头重复 include)
     ///
-    /// M51: 只对"完全同一模板"去重 (名称 + 形参表 + requires + 函数签名),
+    /// 只对"完全同一模板"去重 (名称 + 形参表 + requires + 函数签名),
     /// 同名但签名不同的**重载函数模板**必须共存, 否则隐式推导时只剩一个候选,
     /// 无法实现"替换失败的候选被静默剔除、其余候选仍可选中"的 SFINAE 语义.
     pub fn register(&mut self, targs: &TemplateArgs, requires: &Option<String>, decl: &CppDecl) {
@@ -391,7 +391,7 @@ impl TemplateRegistry {
     /// 注册模板声明, 名字按**书写形态**登记 (有前缀则存限定名)。
     ///
     /// 命名空间里的模板在 AST 里只带短名 (`namespace std { struct is_pointer }`
-    /// 的类名是 `is_pointer`), 而使用点可能写 `std::is_pointer<T*>::value`, 也可能
+    /// 类名是 `is_pointer`), 而使用点可能写 `std::is_pointer<T*>::value`, 也可能
     /// 在同一个命名空间里写短名。注册表只能有**一个**实体名: 实例类名与缓存 key
     /// 都由名字派生, 同一声明登记两份就会分裂成两个类型实体。因此这里按声明所在
     /// 命名空间登记一个规范名, 使用点再由 [`Self::canonical_name`] 归一。
@@ -475,7 +475,7 @@ impl TemplateRegistry {
         });
     }
 
-    /// G13: 注册全特化
+    /// 注册全特化
     pub fn register_full(
         &mut self,
         name: String,
@@ -497,7 +497,7 @@ impl TemplateRegistry {
 
     /// `name<args>` **已实例化**后的类名; 未实例化则 None.
     ///
-    /// M52: 显式实参可以省略带默认值的尾部形参
+    /// 显式实参可以省略带默认值的尾部形参
     /// (`template <class K, class V, class C = int>` 用 `fm<int, int>`),
     /// 而实例缓存与实例类名都以 `resolve_args` 补全后的实参为准. 直接拿调用点
     /// 实参算 `instantiated_class_name` 会得到少一段的
@@ -525,7 +525,7 @@ impl TemplateRegistry {
         None
     }
 
-    /// M51: 按名取**全部**候选模板 (重载集) 及其在主表中的下标;
+    /// 按名取**全部**候选模板 (重载集) 及其在主表中的下标;
     /// 下标是同一 name+args 不同候选的区分符 (见 `fn_inst_key`).
     ///
     /// 名字先过 [`Self::canonical_name`]: 限定名与短名两种书写必须看到同一个候选集。
@@ -538,13 +538,13 @@ impl TemplateRegistry {
             .collect()
     }
 
-    /// M51: 是否存在某个函数/类模板注册表项可作为隐式推导候选
+    /// 是否存在某个函数/类模板注册表项可作为隐式推导候选
     pub fn has_template_named(&self, name: &str) -> bool {
         let canon = self.canonical_name(name);
         self.templates.iter().any(|t| t.name == canon)
     }
 
-    /// M51: 该名字是否**只**由函数模板承载 (至少一个函数模板候选, 且无类模板同名).
+    /// 该名字是否**只**由函数模板承载 (至少一个函数模板候选, 且无类模板同名).
     ///
     /// 用于"无匹配函数"硬报错的门控: 类模板名出现在调用位置
     /// (`std::vector<int>(other)` 这种临时量构造 / 函数式类型转换) 不是
@@ -564,7 +564,7 @@ impl TemplateRegistry {
         saw_fn
     }
 
-    /// M51: 注册 C++20 概念 `concept C = constraint;`
+    /// 注册 C++20 概念 `concept C = constraint;`
     /// `params` 是包裹它的 `template <typename T, ...>` 形参名列表.
     pub fn register_concept(&mut self, name: &str, params: &[String], body: &str) {
         self.concepts.insert(name.to_string(), body.to_string());
@@ -572,12 +572,12 @@ impl TemplateRegistry {
             .insert(name.to_string(), params.to_vec());
     }
 
-    /// M51: 记录模板/概念定义锚点 (取首次出现的顶层位置)
+    /// 记录模板/概念定义锚点 (取首次出现的顶层位置)
     pub fn set_anchor(&mut self, name: &str, anchor: usize) {
         self.anchors.entry(name.to_string()).or_insert(anchor);
     }
 
-    /// M51: 查询定义锚点 (未登记时返回 usize::MAX, 由调用方按"追加到末尾"处理)
+    /// 查询定义锚点 (未登记时返回 usize::MAX, 由调用方按"追加到末尾"处理)
     pub fn anchor_of(&self, name: &str) -> usize {
         // 锚点按**限定名**登记 (见 `collect_templates_from_decl`), 短名使用点
         // 必须先归一, 否则实例会被插到错误的位置 (下游看不到字段类型定义)。
@@ -589,7 +589,7 @@ impl TemplateRegistry {
             .unwrap_or(usize::MAX)
     }
 
-    /// M51: 展开约束文本中的概念引用 `C<args...>` → `(概念体[形参:=实参])`.
+    /// 展开约束文本中的概念引用 `C<args...>` → `(概念体[形参:=实参])`.
     ///
     /// 与 `feature_degrade::expand_concepts` 的"只认单形参且固定叫 T"不同,
     /// 这里按概念自己的形参名逐个绑定, 因此
@@ -602,7 +602,7 @@ impl TemplateRegistry {
             let Some((start, lt, close, name)) = self.find_concept_ref(&cur) else {
                 break;
             };
-            // M51: 实参区间位于左尖括号与右尖括号之间, 而不是 名字起点+1 .
+            // 实参区间位于左尖括号与右尖括号之间, 而不是 名字起点+1 .
             // Small<T> 的名字占 5 个字符, 用 start+1 会切出 mall<T 这种垃圾,
             // 概念形参随即被绑成错误文本, 展开出的约束体整个失真.
             let args_txt: Vec<String> = split_template_args(&cur[lt + 1..close])
@@ -676,7 +676,7 @@ impl TemplateRegistry {
         None
     }
 
-    /// M51: 求值 `requires` 约束表达式.
+    /// 求值 `requires` 约束表达式.
     ///
     /// 先展开概念引用 (`Integral<T>` → 概念体), 再交给 trait 求值器;
     /// 返回 Some(false) 表示约束不满足 —— 调用方必须按 SFINAE 静默剔除该
@@ -709,7 +709,7 @@ impl TemplateRegistry {
         // 填充 / requires 求值 / 实例 key 才都看到同一个值
         let args = self.fold_args(args);
         let mut resolved: Vec<MangleType> = Vec::new();
-        // G12/M52: 包形参**吃掉多个实参** (`foo<int, double>` 对一个
+        // 包形参**吃掉多个实参** (`foo<int, double>` 对一个
         // `typename... T` 形参是 2 个实参 1 个形参), 故按形参逐个消耗实参游标,
         // 不能用 `args.get(i)` 按下标对齐 (那会把包后面的实参全部弄丢).
         let mut ai = 0usize;
@@ -798,7 +798,7 @@ impl TemplateRegistry {
         {
             return None;
         }
-        // G12/M52: 形参逐个消耗实参游标; `Args... args` 形态的包形参吃掉
+        // 形参逐个消耗实参游标; `Args... args` 形态的包形参吃掉
         // 它后面的所有实参 (除留给后面非包形参的那些).
         let mut bindings: Vec<(String, MangleType)> = Vec::new();
         let mut pi = 0usize;
@@ -831,7 +831,7 @@ impl TemplateRegistry {
             match Self::deduced_for(&bindings, pn) {
                 Some(a) => args.push(a),
                 None => {
-                    // G12: 包形参未被推导 = **空包** (`f()` 对 `A... a` 合法),
+                    // 包形参未被推导 = **空包** (`f()` 对 `A... a` 合法),
                     // 不能当成"推不出"而剔除候选.
                     if td.is_variadic_param.get(i).copied().unwrap_or(false) {
                         args.push(MangleType::VariadicPack(Vec::new()));
@@ -861,7 +861,7 @@ impl TemplateRegistry {
         found
     }
 
-    /// M51: 显式模板实参规范化: 填充默认实参 + 求值 `requires`.
+    /// 显式模板实参规范化: 填充默认实参 + 求值 `requires`.
     /// 返回 `(候选下标, 实参表)`; None 表示该名字下所有候选都不可行
     /// (约束不满足 / 实参过多或不足且无默认), 调用方必须按 SFINAE 静默跳过,
     /// 不得报硬错误.
@@ -946,7 +946,7 @@ impl TemplateRegistry {
         }
     }
 
-    /// M51: 函数模板实例的缓存 key: **必须带候选下标**.
+    /// 函数模板实例的缓存 key: **必须带候选下标**.
     ///
     /// 同一名字的多个重载候选可能推出一字不差的实参表 (如
     /// `template<Small<T>> int tag(T)` 与 `template<> int tag(T)`, 两者都推
@@ -956,7 +956,7 @@ impl TemplateRegistry {
         format!("#{}:{}", idx, Self::key_for(name, args))
     }
 
-    /// M51: 查 `name<args>` 中**已实例化过**的首个候选下标 (供后面的
+    /// 查 `name<args>` 中**已实例化过**的首个候选下标 (供后面的
     /// 名字重写阶段反查, 它手上只有名字+实参, 没有推导时的候选信息).
     pub fn cached_fn_candidate(&self, name: &str, args: &[MangleType]) -> Option<usize> {
         self.candidates_named(name)
@@ -986,7 +986,7 @@ impl TemplateRegistry {
         inst
     }
 
-    /// M51: 实例化**指定候选**的函数模板 (重载集里的那个下标).
+    /// 实例化**指定候选**的函数模板 (重载集里的那个下标).
     /// 与 `instantiate_fn` 的区别: 不重新选候选, 保证调用点重写出的 C 名
     /// (`tplfn_c_name(name, idx, args)`) 与这里产出的符号一致.
     pub fn instantiate_fn_at(
@@ -1022,7 +1022,7 @@ impl TemplateRegistry {
         Some(inst)
     }
 
-    /// M51: 对 `name` 的全部重载候选逐个做隐式实参推导, 返回首个成功的
+    /// 对 `name` 的全部重载候选逐个做隐式实参推导, 返回首个成功的
     /// `(候选下标, 实参表)`.
     ///
     /// 这就是 SFINAE 的候选集语义: 某个候选推导失败 / `requires` 不满足 /
@@ -1043,7 +1043,7 @@ impl TemplateRegistry {
         })
     }
 
-    /// G13: 实例化模板类 - 优先匹配全特化 > 偏特化 > 主模板
+    /// 实例化模板类 - 优先匹配全特化 > 偏特化 > 主模板
     pub fn instantiate_class(&mut self, name: &str, args: &[MangleType]) -> Option<CppDecl> {
         // [temp.arg.nontype]: 实参表里的依赖常量子式先折成 `NonType` 再匹配特化
         let canon = self.canonical_name(name);
@@ -1086,7 +1086,7 @@ impl TemplateRegistry {
         if let Some(cached) = self.inst_cache.get(&key) {
             return Some(cached.clone());
         }
-        // G11: 使用模板模板参数增强的实例化
+        // 使用模板模板参数增强的实例化
         let primary_params = &td.template_params;
         // 类实例化必须使用实例化后的名称 (如 __dcc_template_Box_int)
         let inst_name = instantiated_class_name(name, &resolved);
@@ -1105,7 +1105,7 @@ impl TemplateRegistry {
 
     /// 实例化模板函数 `name<args>`; 返回实例化后的 FreeFn 声明
     ///
-    /// M51: 同名重载模板逐个尝试 `resolve_args` (填充默认 + 求值 requires),
+    /// 同名重载模板逐个尝试 `resolve_args` (填充默认 + 求值 requires),
     /// 某个候选替换失败时不报错, 静默尝试下一个 (SFINAE 候选集语义).
     pub fn instantiate_fn(&mut self, name: &str, args: &[MangleType]) -> Option<CppDecl> {
         let canon = self.canonical_name(name);
@@ -1137,7 +1137,7 @@ impl TemplateRegistry {
         if let Some(cached) = self.inst_cache.get(&key) {
             return Some(cached.clone());
         }
-        // G11: 使用模板模板参数增强的实例化
+        // 使用模板模板参数增强的实例化
         let primary_params = self.templates[idx].template_params.clone();
         let tpl_params = self.templates[idx].param_names.clone();
         let inst = instantiate_decl_with_template_params(
@@ -1154,7 +1154,7 @@ impl TemplateRegistry {
     }
 
     /// 选择偏特化: 若实参匹配某偏特化模式, 返回 (特化声明, 形参名, 实参)
-    /// M27: 实现 GCC/Clang 风格的 specialization 排序:
+    /// 实现 GCC/Clang 风格的 specialization 排序:
     /// 多个偏特化匹配时, 选最特化 (most specialized) 的那个.
     /// 特化度评分: 精确匹配 > 指针/引用模式匹配 > 通配符匹配.
     pub fn pick_partial(
@@ -1166,7 +1166,7 @@ impl TemplateRegistry {
         let name = name.as_str();
         let arg_keys: Vec<String> = args.iter().map(type_key).collect();
         let mut candidates: Vec<(usize, &PartialSpecEntry)> = Vec::new();
-        // M30.1: 每个候选记录其形参绑定 (形参名 → 实参类型),
+        // 每个候选记录其形参绑定 (形参名 → 实参类型),
         // 偏特化形参表与主模板不同 (如 `conditional<false, T, F>` 声明
         // <typename T, typename F> 但 pattern 占 3 个主实参位),
         // 返回时按偏特化形参名对齐, 不能直接用主实参列表
@@ -1182,7 +1182,7 @@ impl TemplateRegistry {
             // 计算匹配度和特化度分数
             let mut specificity: usize = 0;
             let mut all_match = true;
-            // M29: 同一形参名在 pattern 中多次出现时, 绑定必须一致
+            // 同一形参名在 pattern 中多次出现时, 绑定必须一致
             // (如 `is_same<T, T>` 对 [int, long] 不匹配, 对 [int, int] 匹配)
             let mut bindings: Vec<(String, MangleType)> = Vec::new();
             for (pat, (arg, arg_ty)) in patterns.iter().zip(arg_keys.iter().zip(args.iter())) {
@@ -1247,7 +1247,7 @@ impl TemplateRegistry {
                 } else if let (Some(pv), Some(av)) =
                     (Self::parse_non_type_pattern(&pat_key), Self::parse_non_type_pattern(arg))
                 {
-                    // M30.1: 非类型实参匹配 (`conditional<false, T, F>` 的
+                    // 非类型实参匹配 (`conditional<false, T, F>` 的
                     // pattern `false` 与实参 NonType(0)). pattern 与实参
                     // key 都是编译期常量字面量，值相等才匹配.
                     if pv == av {
@@ -1286,7 +1286,7 @@ impl TemplateRegistry {
             .collect();
         ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
         let (_, p, bindings) = &ranked[0];
-        // M30.1: 按偏特化形参名对齐绑定值; pattern 中未出现的形参
+        // 按偏特化形参名对齐绑定值; pattern 中未出现的形参
         // (极少见) 用主实参同位置兜底, 保证 substitute 不越界
         let bound: Vec<MangleType> = p
             .param_names
@@ -1303,7 +1303,7 @@ impl TemplateRegistry {
         Some((p.decl.clone(), p.param_names.clone(), bound))
     }
 
-    /// M55: 查已实例化类 `name<args>` 中的嵌套 **typedef 成员** `member`,
+    /// 查已实例化类 `name<args>` 中的嵌套 **typedef 成员** `member`,
     /// 返回它的目标类型.
     ///
     /// `enable_if<B,T>::type` / `iterator_traits<P>::value_type` / `traits_type::int_type`
@@ -1329,7 +1329,7 @@ impl TemplateRegistry {
         })
     }
 
-    /// G13: 查找全特化：精确匹配优先
+    /// 查找全特化：精确匹配优先
     pub fn find_full_spec(&self, name: &str, args: &[MangleType]) -> Option<&FullSpecEntry> {
         let canon = self.canonical_name(name);
         let name = canon.as_str();
@@ -1350,7 +1350,7 @@ impl TemplateRegistry {
         })
     }
 
-    /// G13: Find the best matching instantiation with priority:
+    /// Find the best matching instantiation with priority:
     /// 1. Full specializations (exact match required)
     /// 2. Partial specializations (most specialized)
     /// 3. Primary template (fallback)
@@ -1375,7 +1375,7 @@ impl TemplateRegistry {
 }
 
 impl TemplateRegistry {
-    /// G13: 将全特化体展开成一个具名类声明.
+    /// 将全特化体展开成一个具名类声明.
     ///
     /// 只重命名 (主模板名 -> 实例名), 基类 / 全部成员 / 访问级别原样搬运:
     /// 特化体就是一个完整的类, 不存在“从主模板继承布局”这回事.
@@ -1386,7 +1386,7 @@ impl TemplateRegistry {
     }
 }
 
-///判断 pattern 文本是否是形参名 (通配符)
+/// 判断 pattern 文本是否是形参名 (通配符)
 fn is_param_name(pat: &str, param_names: &[String]) -> bool {
     param_names.iter().any(|p| p == pat)
 }
@@ -1396,7 +1396,7 @@ impl TemplateRegistry {
         is_param_name(pat, param_names)
     }
 
-    /// M30.1: Parse non-type pattern key from string.
+    /// Parse non-type pattern key from string.
     /// Accepts true/false and decimal/hex integers;
     /// returns None for non-NonType text.
     pub fn parse_non_type_pattern(s: &str) -> Option<i64> {
@@ -2000,7 +2000,7 @@ fn collect_bindings(
     }
 }
 
-/// G12/M52: 从**包形参**的 N 个实参推导出包模板形参.
+/// 从**包形参**的 N 个实参推导出包模板形参.
 ///
 /// `template <typename... A> void f(A... a)` 以 `(int, double)` 调用:
 /// 模式 `A` 对每个实参单独推导, 同名结果按实参顺序归并成
@@ -2034,14 +2034,14 @@ fn bind_pack(
     }
 }
 
-// ===== AST 级替换 =====
+// AST 级替换
 
 /// 把类型中的模板形参替换为实参
 pub fn substitute_type(ty: &MangleType, params: &[String], args: &[MangleType]) -> MangleType {
     substitute_type_ex(ty, params, args, false)
 }
 
-/// G12/M52: `in_pattern` = 当前正处在一个**展开模式** (`VariadicPack` 的 payload)
+/// `in_pattern` = 当前正处在一个**展开模式** (`VariadicPack` 的 payload)
 /// 内部. 该语境下引用**包形参**的名字必须原样保留 —— 它是 [`pack_expand`]
 /// 后面要 zip 的那个包; 若在这里就换成整条实参表, 模式会失去包身份
 /// (`A... args` 变成 `{int,double}... args`), 摊平就无从下手.
@@ -2065,7 +2065,7 @@ fn substitute_type_ex(
             }
             ty.clone()
         },
-        // G12/M52: 包类型本身 recurse 到元素 (之前由下面的 `other => clone()`
+        // 包类型本身 recurse 到元素 (之前由下面的 `other => clone()`
         // 直接原样返回, 导致 `A...` 里的 `A` 永远替换不掉), 并进入模式语境.
         MangleType::VariadicPack(packed) => MangleType::VariadicPack(
             packed
@@ -2080,7 +2080,7 @@ fn substitute_type_ex(
             name: name.clone(),
             args: tas.iter().map(sub).collect(),
         },
-        // M30: `Tpl<Args>::member` 的实参递归替换; name/member 保留
+        // `Tpl<Args>::member` 的实参递归替换; name/member 保留
         // (typedef 展开由 lower 在查 inst_typedefs 时完成)
         MangleType::TplMember {
             name,
@@ -2101,7 +2101,7 @@ fn substitute_type_ex(
 }
 
 /// Re-parse substituted declaration text and perform semantic analysis for dependent names
-/// This implements the G14 Route A approach: keep text substitution but add semantic pass on top
+/// This implements the Route A approach: keep text substitution but add semantic pass on top
 pub fn substitute_and_resolve(
     decl: &CppDecl,
     params: &[String],
@@ -2111,7 +2111,7 @@ pub fn substitute_and_resolve(
     // Step 1: Text substitution (existing behavior)
     let substituted = substitute_decl(decl, params, args, class_rename);
 
-    // G14 TODO: Future enhancement - re-parse and run semantic analysis:
+    // TODO: Future enhancement - re-parse and run semantic analysis:
     // 2. Serialize substituted AST back to text
     // 3. Re-parse into fresh AST
     // 4. Run semantic analysis with instantiation context
@@ -2377,7 +2377,7 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
             is_volatile,
             is_const,
         } => {
-            // M53: 局部变量**遮蔽**同名模板形参时整条不再替换 (`int N = 1;` 的
+            // 局部变量**遮蔽**同名模板形参时整条不再替换 (`int N = 1;` 的
             // 初始化式按 C++ 作用域规则已经指向新变量)。
             if params.iter().any(|p| p == name) {
                 return CppStmt::LocalVar {
@@ -2412,7 +2412,7 @@ pub fn substitute_stmt(s: &CppStmt, params: &[String], args: &[MangleType]) -> C
         CppStmt::LocalVarList { spec, declarators } => {
             // 共享的 decl-specifier 替换一次; 每个 declarator 只替换自己的初始化式
             // (`*` / `&` / `[N]` 层级不携带模板名, 原样保留)。
-            // M53: 某个 declarator 的**名字遮蔽**了同名模板形参时, 它的初始化式
+            // 某个 declarator 的**名字遮蔽**了同名模板形参时, 它的初始化式
             // 按 C++ 作用域规则已经指向新变量, 那条不再替换。
             CppStmt::LocalVarList {
                 spec: DeclSpec {
@@ -2470,7 +2470,7 @@ pub fn substitute_body(b: &CppBody, params: &[String], args: &[MangleType]) -> C
     }
 }
 
-/// M51: 类模板的**注入类名**候选集合.
+/// 类模板的**注入类名**候选集合.
 ///
 /// C++ 里类模板 `std::vector` 的类体内, 名字 `vector` 本身就是个类型名
 /// (injected-class-name), 等价于 `std::vector<T>`. 它**不是**模板形参,
@@ -2498,7 +2498,7 @@ pub fn substitute_decl(
     args: &[MangleType],
     class_rename: Option<&str>,
 ) -> CppDecl {
-    /// M53: 把被函数形参**遮蔽**的模板形参从替换表里摘掉 (params/args 下标
+    /// 把被函数形参**遮蔽**的模板形参从替换表里摘掉 (params/args 下标
     /// 对齐关系保持不变): `template<int N> struct S { int f(int N) { return N; } }`
     /// 体里的 `N` 是那个形参, 不是模板实参.
     fn shield_params(
@@ -2535,7 +2535,7 @@ pub fn substitute_decl(
             let new_name = class_rename
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| c.name.clone());
-            // M51: 类模板实例化时把**注入类名** (injected-class-name) 也绑到
+            // 类模板实例化时把**注入类名** (injected-class-name) 也绑到
             // 实例名: `vector(const vector& other)` 里的 `vector` 不是模板形参,
             // 不绑就漏下 `Class("vector")`, sema 报 "unknown class type: vector".
             // 追加在形参表末尾 → 原有 T/U → 实参 的下标对齐关系不变.
@@ -2704,7 +2704,7 @@ pub fn substitute_decl(
             is_volatile: *is_volatile,
             is_const: *is_const,
             // 静态性与类内初值都是声明的一部分: 丢掉 `static const T value = v;`
-            // 的初值就让 traits 的常量再也折不出来。初值本身也是**依赖表达式**,
+            // 初值就让 traits 的常量再也折不出来。初值本身也是**依赖表达式**,
             // 必须与类型同步代入 (`v` -> 实参值, `N * 2` -> `7 * 2`), 否则实例体里
             // 留下裸形参名, sema 求不出常量 (报 `identifier ... is not a value`)。
             is_static: *is_static,
@@ -2752,7 +2752,7 @@ pub fn substitute_decl(
             requires: requires.clone(),
             is_export: *is_export,
         },
-        // M30: typedef 目标类型形参替换 (`typedef T type;` 在实例
+        // typedef 目标类型形参替换 (`typedef T type;` 在实例
         // 类中变为 `typedef <Arg> type;`, 供 TplMember 引用展开)
         CppDecl::Typedef { target, name } => CppDecl::Typedef {
             target: substitute_type(target, params, args),
@@ -3145,7 +3145,7 @@ mod tests {
     }
 }
 
-// ===== G14: Route A - Dependent Name Resolution Tests =====
+// Route A - Dependent Name Resolution Tests
 
 #[cfg(test)]
 mod g14_tests {
@@ -3370,9 +3370,9 @@ mod g14_tests {
     }
 }
 
-// ===== G11: 模板模板参数实例化逻辑 =====
+// 模板模板参数实例化逻辑
 
-/// G11: 替换类型中的模板模板参数引用
+/// 替换类型中的模板模板参数引用
 fn substitute_template_refs_in_type(
     ty: &MangleType,
     bindings: &std::collections::HashMap<String, MangleType>,
@@ -3431,7 +3431,7 @@ fn substitute_template_refs_in_type(
     }
 }
 
-/// G11: 替换声明中的模板模板参数引用（简化版本）
+/// 替换声明中的模板模板参数引用（简化版本）
 fn substitute_template_refs_in_decl(
     decl: &CppDecl,
     bindings: &std::collections::HashMap<String, MangleType>,
@@ -3481,7 +3481,7 @@ fn substitute_template_refs_in_decl(
     }
 }
 
-/// G11: 增强版的 instantiate_decl，支持模板模板参数替换
+/// 增强版的 instantiate_decl，支持模板模板参数替换
 pub fn instantiate_decl_with_template_params(
     decl: &CppDecl,
     params: &[String],
@@ -3513,9 +3513,7 @@ pub fn instantiate_decl_with_template_params(
     substitute_template_refs_in_decl(&substituted, &bindings)
 }
 
-// ===== END OF G11 CODE =====
-
-// ===== M51: concept / requires / SFINAE 候选集语义回归测试 =====
+// concept / requires / SFINAE 候选集语义回归测试
 
 #[cfg(test)]
 mod m51_tests {
@@ -3675,9 +3673,9 @@ mod m51_tests {
     }
 }
 
-// ===== Stage 8.1/8.4/8.5/8.6/8.7: 模板迁入 sema 辅助函数 =====
+// 模板迁入 sema 辅助函数
 
-/// Stage 8.5: 缓存键 `class:<name><arg0,arg1,...>` 编码。
+/// 缓存键 `class:<name><arg0,arg1,...>` 编码。
 ///
 /// 与 `instantiated_class_name` 的命名规则保持一致, 只是在前面加 `class:` 前缀
 /// 区分函数实例化缓存 (`fn:<name>` 前缀, 见 `type_key_for_template_fn`)。
@@ -3685,7 +3683,7 @@ pub fn type_key_for_template(name: &str, args: &[MangleType]) -> String {
     format!("class:{}", instantiated_class_name(name, args))
 }
 
-/// Stage 8.5: 缓存键 `fn:<name>(arg0,arg1,...)` 编码。
+/// 缓存键 `fn:<name>(arg0,arg1,...)` 编码。
 pub fn type_key_for_template_fn(name: &str, args: &[MangleType]) -> String {
     let mut s = format!("fn:{}(", name);
     for (i, a) in args.iter().enumerate() {
@@ -3698,7 +3696,7 @@ pub fn type_key_for_template_fn(name: &str, args: &[MangleType]) -> String {
     s
 }
 
-/// Stage 8.4: 函数模板实例的 linkage 名 (`__dcc_template_fn_<name>_<arg-key>`)。
+/// 函数模板实例的 linkage 名 (`__dcc_template_fn_<name>_<arg-key>`)。
 pub fn instantiated_fn_name(name: &str, args: &[MangleType]) -> String {
     let mut s = format!("__dcc_template_fn_{}", name);
     for a in args {
@@ -3708,7 +3706,7 @@ pub fn instantiated_fn_name(name: &str, args: &[MangleType]) -> String {
     s
 }
 
-/// Stage 8.6: 偏特化 pattern 特异性评分。
+/// 偏特化 pattern 特异性评分。
 ///
 /// 返回值约定: 精确模式 (字面量匹配) = 3, 指针剥皮 (`T*`) = 2, 通配 = 1。
 /// 与 [temp.spec.partial.match]/[temp.spec.partial.order] 同构。
@@ -3729,7 +3727,7 @@ pub fn score_partial_pattern(pattern_text: &str) -> usize {
     1
 }
 
-/// Stage 8.3: 把 `CxxType` 序列降级为 `MangleType` 序列 (用于函数模板实参推导)。
+/// 把 `CxxType` 序列降级为 `MangleType` 序列 (用于函数模板实参推导)。
 ///
 /// 失败的元素用 `MangleType::Class("<unknown>")` 占位, 保持 arity 一致, 让
 /// 上游 `deduce_args` 仍能跑 ([temp.deduct]/8 的"全部静默移出"语义)。
@@ -3783,7 +3781,7 @@ pub fn cxx_type_to_mangle(ty: &crate::cpp::sema::CxxType) -> MangleType {
     }
 }
 
-/// Stage 8.7: 将 `MangleType` 序列化为可读文本 (供 requires/concept 体引用)。
+/// 将 `MangleType` 序列化为可读文本 (供 requires/concept 体引用)。
 ///
 /// 与 `type_key` 不同, 这里输出的是 C++ 风格的类型名 (含 `*`/`&`/`<>` 等标点),
 /// 让 `evaluate_constraint` 内部表达式解析时能匹配源程序中的字面量。

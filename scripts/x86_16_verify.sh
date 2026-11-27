@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# scripts/x86_16_verify.sh —— `-m16` 轨道 W53/W54 的产物与断言装置。
+# scripts/x86_16_verify.sh —— `-m16` 轨道的产物与断言装置。
 #
-# 为什么不用顶层 `make bzImage`：
-#   本机 /root/build-7.1-all 是 allmodconfig 树，`.config` 冻结（immutable），
-#   且 `bzImage: vmlinux` 会把整棵树的 built-in + modules 都拉起来（实测
-#   `make -n bzImage` 就排出 7 万多条命令；任务明确禁止全量重编，磁盘也只剩
-#   十几 G）。因此本脚本只对 arch/x86/boot 子目录执行 **kbuild 自己保存的
-#   精确命令行**（`.X.o.cmd` 里的 `savedcmd_...` 与 Makefile 里的 ld/objcopy/
-#   dd 配方），compressed/vmlinux 复用树里已有的 x86_64 产物。
-#   这样既不改产物口径，也不触发全树重编。
+# 只对 arch/x86/boot 子目录执行 kbuild 保存的精确命令行（`.X.o.cmd` 里的
+# `savedcmd_...` 与 Makefile 里的 ld/objcopy/dd 配方），compressed/vmlinux
+# 复用树里已有的 x86_64 产物：不改产物口径，也不触发全树重编。顶层
+# `make bzImage` 会把整棵 allmodconfig 树的 built-in + modules 都拉起来。
 #
 # 子命令：
 #   --compile  生成 zoffset.h，然后逐个 setup-y 对象按 savedcmd 重编（dcc -m16 -c）

@@ -19,7 +19,6 @@ impl Codegen {
     /// 一个未定义符号。内核实测 `net/ipv4/tcp_input.c` 的
     /// `INDIRECT_CALL_INET(...)`：8 B union `tcp_seq_and_ts_off` 的三元走聚合
     /// 路径后，臂里的 `__f1(...)` 变成 `undefined reference to '__f1'`
-    /// （报告 §5.56）。
     pub(crate) fn ident_callee_is_variable(&self, name: &str) -> bool {
         self.var_map.contains_key(name)
             || (self.current_func_is_nested && self.upvar_offsets.contains_key(name))
@@ -168,7 +167,7 @@ impl Codegen {
             self.emit_sysv_call(None, Some(call_target), args, sret_off);
             self.gen_call_result_move(ty, dst, sret_off);
         }
-        // D10-3（已简化）：`long double` 在 st(0) 返回，而 st(0) 就是本后端
+        // `long double` 在 st(0) 返回，而 st(0) 就是本后端
         // `long double` 的 rvalue 值通道，所以调用后**不需要任何搬送**。
         // 旧实现在此处做 `fstp qword (%rsp)` + `movsd (%rsp),%xmm0`：那是为了满
         // 足“ld 内部值通道是 xmm0-f64”的旧不变量，代价是每次调用返回都把真

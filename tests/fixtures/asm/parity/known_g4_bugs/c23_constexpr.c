@@ -2,7 +2,7 @@
 // C23 constexpr 函数: 解析为声明说明符, 等价 inline + always_inline,
 // 无强制编译期求值.
 
-/* ---- constexpr 函数声明 ---- */
+/* constexpr 函数声明 */
 constexpr int square(int x) {
     return x * x;
 }
@@ -11,12 +11,12 @@ constexpr int add(int a, int b) {
     return a + b;
 }
 
-/* ---- constexpr 与返回类型组合 ---- */
+/* constexpr 与返回类型组合 */
 constexpr long long mul(long long a, long long b) {
     return a * b;
 }
 
-/* ---- constexpr 前置声明 ---- */
+/* constexpr 前置声明 */
 constexpr void do_nothing(void);
 
 constexpr void do_nothing(void) {

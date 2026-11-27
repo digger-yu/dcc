@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/dcc_alloc_count.sh —— 对一条 dcc 命令做分配计数（报告 §8.22/§8.23 的口径）。
+# scripts/dcc_alloc_count.sh —— 对一条 dcc 命令做分配计数（口径）。
 #
 # 用法：
 #   bash scripts/dcc_alloc_count.sh <tag> -- <dcc 及参数…>

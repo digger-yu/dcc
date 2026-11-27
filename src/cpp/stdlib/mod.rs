@@ -8,7 +8,7 @@
 //!     通过 dcc++ `#include` 加载.
 //!
 //! 模板支持:
-//!   - M26 模板单态化引擎已完整, std::vector<T> 为真正的类模板
+//!   - 模板单态化引擎已完整, std::vector<T> 为真正的类模板
 //!   - 实例化时 T 被替换为具体类型, sizeof(T) 自动计算
 //!
 //! 文件:
@@ -47,7 +47,7 @@ pub const STD_HEADERS: &[&str] = &[
     "algorithm",
     "map",
     "functional",
-    // M18: 新增
+    // 新增
     "chrono",
     "thread",
     "mutex",
@@ -59,7 +59,7 @@ pub const STD_HEADERS: &[&str] = &[
     "ranges",
 ];
 
-/// 是否启用 std 库 (M11+ 标记)
+/// 是否启用 std 库 (标记)
 pub const STDLIB_ENABLED: bool = true;
 
 /// 描述 std:: 容器接口 (用于 dcc++ lowering 时插入 #include 行)
@@ -81,7 +81,7 @@ pub fn emit_stdlib_includes() -> String {
     s.push_str("#include <algorithm>\n");
     s.push_str("#include <map>\n");
     s.push_str("#include <functional>\n");
-    // M18: 新增
+    // 新增
     s.push_str("#include <chrono>\n");
     s.push_str("#include <thread>\n");
     s.push_str("#include <mutex>\n");

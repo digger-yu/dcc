@@ -30,7 +30,7 @@ pub mod fixdep;
 pub mod float128;
 pub mod float80;
 pub mod format_check;
-/// 帧事实与寄存器家的控制流护栏（方案 §4.7 要求的唯一判据点）。
+/// 帧事实与寄存器家的控制流护栏（要求的唯一判据点）。
 pub mod frame_guard;
 pub mod incremental;
 pub mod ipa_modref;
@@ -66,5 +66,5 @@ pub mod target;
 pub mod thumb;
 pub mod timing;
 pub mod tokens;
-// 类型图遍历的访问集（W41/W42 的三套同义实现共用一份语义）。
+// 类型图遍历的访问集（三套同义实现共用一份语义）。
 pub mod visit_set;

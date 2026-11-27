@@ -2,7 +2,7 @@
 #
 # 来源：本机 gcc 测试夹具镜像 tests/gcc-torture/gcc/testsuite/gcc.c-torture/execute
 # （scripts/setup_torture.sh 从 gcc-mirror/gcc 稀疏拉取），按文件名排序取前 60 个；
-# 不是报告 §5.13 的随机样本。sha256 是冻结时的真实文件哈希。
+# 不是报告的随机样本。sha256 是冻结时的真实文件哈希。
 #
 # 字段（制表符分隔）：<仓库相对路径>\t<sha256>\t<冻结时的绝对路径>
 # 第 1 列供仓库内判据使用（可移植），第 3 列是绝对路径，便于确认数据来源；

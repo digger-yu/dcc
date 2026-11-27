@@ -1,5 +1,5 @@
 //! asm/emit_lines.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -54,7 +54,7 @@ impl Codegen {
     }
 
     fn emit_asm_instr(&mut self, mnemonic: &str, ops: &[AsmOperand], gas_line_full: &str) {
-        // P9 步骤 5 (路线 5-X): 头尾薄包裹。不修改 724 个 match 分支体 ——
+        // 头尾薄包裹。不修改 724 个 match 分支体 ——
         // 只在入口记下 self.code.len(), match 走完后把这一段增量包装成带
         // mnemonic 的 Raw Insn, 追加进 asm_insn_log (供步骤 6 起的 -S 渲染消费)。
         // 分支体若走 asm_line_rejected 透传通道 (_, 不发字节), 则 __emitted
@@ -69,11 +69,11 @@ impl Codegen {
         }
         let __step5_start = self.code.len() as u64;
 
-        // 方案 3: 高频助记符先尝试映射到类型化 X86_64Opcode, 复用统一 encode().
+        // 高频助记符先尝试映射到类型化 X86_64Opcode, 复用统一 encode().
         // 成功则直接发射并 return, 不进下面的手写 match 也不重复 push asm_insn_log
         // (emit_insn 已经把 (pc, rec) 写进 insn_records, -S 渲染器从那里读 gas_text).
         // encode() 返回 None (无法编码该形态) 时自动落回手写分支, 零风险渐进迁移.
-        // gas_text 用用户原文 gas_line_full, 保证 -S 输出逐字节不变 (G10 门禁).
+        // gas_text 用用户原文 gas_line_full, 保证 -S 输出逐字节不变。
         let __mapped =
             if let Some(op) = crate::codegen::x86_64::asm::to_typed::try_map_typed(mnemonic, ops) {
                 let mut rec = Insn::new(op, &[]);
@@ -1551,7 +1551,7 @@ impl Codegen {
                 self.emit_asm_mov(&ops[0], &ops[1], 64)
             },
 
-            // === TSX (Transactional Synchronization Extensions) ===
+            // TSX (Transactional Synchronization Extensions)
             // xbegin rel16/rel32: C7 F8 iw/id
             "xbegin" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
@@ -1595,7 +1595,7 @@ impl Codegen {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x01, 0xD6]));
             },
 
-            // === AES-NI (66 0F 38 DC-DF) ===
+            // AES-NI (66 0F 38 DC-DF)
             // aesenc aesi, xesi   : 66 0F 38 DC /r
             // aesenclast          : 66 0F 38 DD /r
             // aesdec              : 66 0F 38 DE /r
@@ -1621,7 +1621,7 @@ impl Codegen {
                 }
             },
 
-            // === SHA Extensions ===
+            // SHA Extensions
             // sha1rnds4 xmm1, xmm2/m128, imm8 : 0F 3A CC /r ib
             "sha1rnds4" if ops.len() == 3 => {
                 if let (AsmOperand::Imm(imm), src, AsmOperand::Reg(d, ds)) =
@@ -1649,7 +1649,7 @@ impl Codegen {
             // sha256msg2 xmm1, xmm2/m128 : 0F 38 CD /r
             "sha256msg2" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 0, 2, 0xCD),
 
-            // === FMA (Fused Multiply-Add) — 4 操作数 ===
+            // FMA (Fused Multiply-Add) — 4 操作数
             // vfmadd132ps/pd/ss/sd: VEX.NDS.128/256.66.0F38.W 98-99 /r
             // vfmadd213ps/pd/ss/sd: VEX.NDS.128/256.66.0F38.W A8-A9 /r
             // vfmadd231ps/pd/ss/sd: VEX.NDS.128/256.66.0F38.W B8-B9 /r
@@ -1816,7 +1816,7 @@ impl Codegen {
                 self.emit_asm_fma_3op(&ops[0], &ops[1], &ops[2], 1, 1, 0xBD, 1, true)
             },
 
-            // === F16C (Half-precision ↔ Single-precision) ===
+            // F16C (Half-precision ↔ Single-precision)
             // vcvtph2ps xmm1, xmm2/m128 : VEX.128.66.0F38.W0 13 /r
             "vcvtph2ps" if ops.len() == 2 => {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 128, 1, 2, 0x13, 0)
@@ -1879,7 +1879,7 @@ impl Codegen {
                 }
             },
 
-            // === AVX/AVX2 整数 SIMD (0F 38 / 0F 3A 映射) ===
+            // AVX/AVX2 整数 SIMD (0F 38 / 0F 3A 映射)
             // pshufb xmm1, xmm2/m128 : 66 0F 38 00 /r
             "pshufb" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 2, 0x00),
             // vpshufb xmm1, xmm2, xmm3/m128 : VEX.NDS.66.0F38.W0 00 /r；zmm 走 EVEX。
@@ -2520,7 +2520,7 @@ impl Codegen {
                 }
             },
 
-            // === AVX/AVX2 浮点与整数 3 操作数 ===
+            // AVX/AVX2 浮点与整数 3 操作数
             // vaddps/vaddpd/vmulps/vmulpd/vsubps/vsubpd/vdivps/vdivpd/vminps/vmaxps
             // VEX.NDS.128/256.0F 58/59/5C/5D/5E/5F/5E(vdiv)/5D(vdiv)
             "vaddps" if ops.len() == 3 => {
@@ -2907,7 +2907,7 @@ impl Codegen {
                 }
             },
 
-            // === AVX/AVX2 整数 SIMD ===
+            // AVX/AVX2 整数 SIMD
             "vpaddb" if ops.len() == 3 => {
                 if Self::asm_any_zmm(&ops) {
                     self.emit_asm_evex_3op(&ops[0], &ops[1], &ops[2], 512, 1, 1, 0xFC, 0)
@@ -3110,7 +3110,7 @@ impl Codegen {
             // vptest : VEX.128/256.66.0F38.WIG 17 /r（置 ZF/CF，不写目标寄存器）
             "vptest" if ops.len() == 2 => self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 1, 2, 0x17, 0),
 
-            // === AVX mov 指令 (256-bit) ===
+            // AVX mov 指令 (256-bit)
             "vmovaps" if ops.len() == 2 => {
                 self.emit_asm_vex_2op(&ops[0], &ops[1], 0, 0, 1, 0x28, 0)
             },
@@ -3255,7 +3255,7 @@ impl Codegen {
                 }
             },
 
-            // === AVX-VNNI (VEX 形式 0F 38 /r) ===
+            // AVX-VNNI (VEX 形式 0F 38 /r)
             // vpdpbusd : 66 0F 38 50 /r ; vpdpbssd : 66 0F 38 51 /r ; vpdpwssd : 66 0F 38 52 /r
             "vpdpbusd" if ops.len() == 3 => {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x50, 2, false)
@@ -3267,7 +3267,7 @@ impl Codegen {
                 self.emit_asm_vex_3op_imm8_check(&ops[0], &ops[1], &ops[2], 1, 0x52, 2, false)
             },
 
-            // === AMX (Advanced Matrix Extensions) — Tile 指令 ===
+            // AMX (Advanced Matrix Extensions) — Tile 指令
             // ldtilecfg : VEX.128.0F38.W0 49 /r (mem)
             "ldtilecfg" if ops.len() == 1 => {
                 self.emit_asm_vex_2op(&AsmOperand::None, &ops[0], 0, 0, 2, 0x49, 0)
@@ -3310,7 +3310,7 @@ impl Codegen {
                 self.emit_asm_amx_3op(&ops[0], &ops[1], &ops[2], 0x5F, 2)
             },
 
-            // === AVX-512 (EVEX) 搬移/整数指令 ===
+            // AVX-512 (EVEX) 搬移/整数指令
             // movntdq：传统 SSE2 是 66 0F E7。
             "movntdq" if ops.len() == 2 => self.emit_asm_sse_2op(&ops[0], &ops[1], 1, 1, 0xE7),
             // vmovntdq：VEX.128/256.66.0F E7；zmm 走 EVEX.512.66.0F.W0 E7。
@@ -3416,7 +3416,7 @@ impl Codegen {
                 0,
             ),
 
-            // === AVX-512 简化版 (无 mask / 无 broadcast) ===
+            // AVX-512 简化版 (无 mask / 无 broadcast)
             // vmovdqu32 (zmm) : 0F 6F (map=1, w=0) ; vmovdqu64 : 0F 6F (w=1)
             "vmovdqu32_z" if ops.len() == 2 => {
                 self.emit_asm_evex_2op(&ops[0], &ops[1], 512, 2, 1, 0x6F, 0)
@@ -3453,7 +3453,7 @@ impl Codegen {
                 0,
             ),
 
-            // === Mask 寄存器 (k0-k7) 操作 ===
+            // Mask 寄存器 (k0-k7) 操作
             // kmovw : VEX.128.0F (k1, k2)
             // 简化版: 假设 REX 编码: 仅支持 reg-reg 和 reg-mem
             "kmovw" if ops.len() == 2 => {
@@ -3480,7 +3480,7 @@ impl Codegen {
             "movbew" if ops.len() == 2 => self.emit_asm_movbe(&ops[0], &ops[1], 16),
             "movbel" if ops.len() == 2 => self.emit_asm_movbe(&ops[0], &ops[1], 32),
 
-            // === MMX 指令 ===
+            // MMX 指令
             "emms" => {
                 self.emit_insn_expect(&Insn::raw(&[0x0F, 0x77]));
             },
@@ -3611,7 +3611,7 @@ impl Codegen {
             "pcmpgtw" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x65),
             "pcmpgtd" if ops.len() == 2 => self.emit_asm_mmx_2op(&ops[0], &ops[1], 0x66),
 
-            // === 字符串操作 (无操作数) ===
+            // 字符串操作 (无操作数)
             "lodsb" => {
                 self.emit_insn_expect(&Insn::raw(&[0xAC]));
             },
@@ -3643,7 +3643,7 @@ impl Codegen {
                 self.emit_insn_expect(&Insn::raw(&[0x48, 0xAF]));
             },
 
-            // === 循环指令 (单操作数: 相对偏移或标号) ===
+            // 循环指令 (单操作数: 相对偏移或标号)
             "loop" if ops.len() == 1 => {
                 if let AsmOperand::Imm(v) = &ops[0] {
                     self.emit_insn(&Insn::raw(&[0xE2, *v as u8]));
@@ -3672,7 +3672,7 @@ impl Codegen {
                 }
             },
 
-            // === 杂项 ===
+            // 杂项
             "bound" if ops.len() == 2 => {
                 self.asm_reject("bound is 80286 legacy");
             },
@@ -3692,7 +3692,7 @@ impl Codegen {
                 self.asm_reject("into is 80286 legacy");
             },
 
-            // === BMI1/BMI2 扩展 ===
+            // BMI1/BMI2 扩展
             // andn: VEX.NDS.128.0F38.W0 F2 /r (dst, src1, src2)
             "andn" if ops.len() == 3 => {
                 if let (AsmOperand::Reg(s, _ss), AsmOperand::Reg(v, _vs), AsmOperand::Reg(d, _ds)) =
@@ -3978,7 +3978,7 @@ impl Codegen {
                 }
             },
 
-            // ==== 宽度后缀兜底 ====
+            // 宽度后缀兜底
             //
             // 上面每一族都是逐条列 `*b/*w/*l/*q` 的，而内核里大量内联 asm 是意宏
             // 按操作数宽度展开的（`arch/x86/kvm/emulate.c` 的 `EM_ASM_*`：一个
@@ -4066,27 +4066,27 @@ impl Codegen {
             },
 
             // 未识别指令: 不在这里报错也不在这里降级。
-            // 标记拒收, 由调用方 `emit_asm_line` 拿原始行文本记为透传 (P0-5:
-            // 仍然绝不静默替换为 NOP)。
+            // 标记拒收, 由调用方 `emit_asm_line` 拿原始行文本记为透传
+            // (仍然绝不静默替换为 NOP)。
             _ => {
                 self.asm_line_rejected = true;
             },
         }
-        // P9 步骤 5: 把本次发射的字节切片包装成带 mnemonic 的 Raw, 记进日志。
+        // 把本次发射的字节切片包装成带 mnemonic 的 Raw, 记进日志。
         // 分支体一行未改 —— 这只是"事后观察 self.code 增量", 不改任何发射语义。
         // - ret / retq 分支调 emit_return_tail (可能发多条字节如 c3 + 栈调整),
         //   整段都会被包进同一个 Raw.bytes, mnemonic 仍取用户给的 "ret" —— 符合
         //   -S 文本里一行 __asm__("ret") 渲染成 "ret" 的预期。
         // - _ 透传分支不发字节时 __emitted 为空, 不 push, 避免污染日志。
-        // P9 步骤 6 (保守切片): 只对**无操作数**指令存 mnemonic (nop / mfence /
+        // 只对**无操作数**指令存 mnemonic (nop / mfence /
         // fcos / ret 这类), 带操作数的 (mov %1,%0 / add $5,%rax 等) 存 None ——
         // 因为 render() 只能输出基助记符, 操作数还没编码进 Insn, 硬出 "mov" 一字
         // 行会被 GAS 拒收 (number of operands mismatch)。带操作数的指令在 -S
         // 渲染时遇到 None mnemonic 就退回 disasm 反汇编, 不影响 -o / .o 发射。
         let __emitted = &self.code[__step5_start as usize..];
         if !__emitted.is_empty() {
-            // P9 方案 C: 只要发了字节, 就带用户原文 GAS 行, 让 -S 直接输出.
-            // 不再依赖 mnemonic 是否为 None (那是旧 P9 步骤 5 的保守切片).
+            // 只要发了字节, 就带用户原文 GAS 行, 让 -S 直接输出.
+            // 不再依赖 mnemonic 是否为 None (那是原来的保守切片).
             let rec = Insn::raw_with_gas(__emitted, gas_line_full);
             self.asm_insn_log.push((__step5_start, rec));
         }
@@ -4110,7 +4110,7 @@ impl Codegen {
         if Self::asm_has_unresolved_operand(&line) {
             self.warn_unresolved_asm_operand(&line, self.current_asm_line);
             // 未解析操作数: 错误已由 warn_unresolved_asm_operand 报告,
-            // 不再发射 NOP 占位 (P0-5: 硬错误而非静默回退)
+            // 不再发射 NOP 占位 （硬错误而非静默回退）
             if self.debug_level > 0 && debug_src_line > 0 {
                 let disc = self.asm_insn_debug_entries.len() as u16;
                 self.asm_insn_debug_entries
@@ -4159,7 +4159,7 @@ impl Codegen {
         } else {
             (rest, "")
         };
-        // P9 方案 C: 构造内联汇编指令的完整 GAS 行, 供 -S 直接输出.
+        // 构造内联汇编指令的完整 GAS 行, 供 -S 直接输出.
         // 发射端最清楚用户原文长什么样, 直接携带即可, 不需要 disasm 反推.
         // 前缀 (lock/rep/seg) 也在前面已经按字节发出, 这里拼回用户原文形态.
         let gas_line_full = {
@@ -4179,7 +4179,7 @@ impl Codegen {
             if !operands_str.is_empty() {
                 // 用空格而不是 tab: dcc 其它 raw_with_gas 发射点 (instructions.rs / mem/*.rs)
                 // 统一用空格分隔助记符与操作数, 集成测试也按 "call leaf" / "mov ..., %rax"
-                // 的空格形态做 starts_with 判据. tab 会让测试 starts_with("call ") 落空.
+                // 空格形态做 starts_with 判据. tab 会让测试 starts_with("call ") 落空.
                 s.push(' ');
                 s.push_str(operands_str);
             }
@@ -4413,7 +4413,7 @@ impl Codegen {
         self.next_label += 1;
         let locals = AsmLocalLabels::scan(resolved_lines, scope);
         // `.skip <表达式>, <填充>` 的计数可能引用**本块后面**的数字标签——内核 ALTERNATIVE
-        // 的补齐就是这个形状：`.skip -(((775f-774f)-(772b-771b)) > 0) * (...)`。
+        // 补齐就是这个形状：`.skip -(((775f-774f)-(772b-771b)) > 0) * (...)`。
         // 单遍发射拿不到前向距离，所以先用一份独立的 Codegen 把同一块原样发一遍，
         // 只取「标签内部名 → 块内字节位置」这张表；`.skip` 自己插进的填充不会改变它
         // 公式里引用的那些差值，所以一遍就收敛。没有前向引用的块不开这一遍。

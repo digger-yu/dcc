@@ -32,7 +32,7 @@ pub fn encode_aarch64_nop() -> [u8; 4] {
     [0x1f, 0x20, 0x03, 0xd5]
 }
 
-// ===== NEON/SVE register helpers =====
+// NEON/SVE register helpers
 
 /// Check if operand is a NEON vector register (v/d/s/h/b prefix).
 fn is_neon_reg(s: &str) -> bool {
@@ -109,14 +109,14 @@ fn parse_sve_pred_reg(s: &str) -> Option<u8> {
     }
 }
 
-// ===== 操作数取用的严格语义 (单一真源) =====================================
+// 操作数取用的严格语义 (单一真源)
 //
 // 历史缺陷: 各 encode_* 里大量写 `operands.first().and_then(parse).unwrap_or(0)`,
 // 把两种完全不同的情况抹平成同一个 0:
 //   (a) 操作数省略了   (b) 操作数存在但解析不出来
 // 于是 `blr xN` 静默编成 `blr x0`、`ld1w z0.s, [x3]` 静默丢掉基址寄存器 ——
 // 这是最难排查的一类 silent miscompile, 也正是「同一源码两模式产出不同机器码」
-// 的根因之一。此处把两者分开:
+// 根因之一。此处把两者分开:
 //   req_* : 必需操作数。缺失或解析不出 -> None, 整条编码失败 (交 asm_source 判透传)
 //   opt_* : 可省略操作数。缺失 -> 默认值; 存在但解析不出 -> None
 
@@ -386,7 +386,7 @@ pub fn encode_aarch64(mnemonic: &str, operands: &[String]) -> Option<Vec<u8>> {
         // MSR/MRS 系统寄存器访问: 不做静默 NOP 兜底。
         // 系统寄存器编码依赖完整 SysReg 名表 (op0/op1/CRn/CRm/op2), 属于 GAS 的
         // 既有能力范围; 这里返回 None 让 asm_source 把它标记为"透传给 GAS",
-        // 由 TU 级降级机制保证语义正确而非默默丢指令 (P0-5)。
+        // 由 TU 级降级机制保证语义正确而非默默丢指令。
 
         // CLREX
         "clrex" => {
@@ -408,7 +408,7 @@ pub fn encode_aarch64(mnemonic: &str, operands: &[String]) -> Option<Vec<u8>> {
             Some(insn.to_le_bytes().to_vec())
         },
 
-        // ===== NEON SIMD instructions =====
+        // NEON SIMD instructions
 
         // NEON register helper: parse v/d/s/h/b register
         // Returns (reg_num, element_size_bits)
@@ -547,7 +547,7 @@ pub fn encode_aarch64(mnemonic: &str, operands: &[String]) -> Option<Vec<u8>> {
             Some(insn.to_le_bytes().to_vec())
         },
 
-        // ===== SVE instructions =====
+        // SVE instructions
 
         // PTRUE Pd.T - set all predicate elements to true
         "ptrue" if operands.len() == 1 && is_sve_pred_reg(&operands[0]) => {
@@ -618,7 +618,7 @@ pub fn encode_aarch64(mnemonic: &str, operands: &[String]) -> Option<Vec<u8>> {
     }
 }
 
-// ===== RISC-V register parsing and encoding =====
+// RISC-V register parsing and encoding
 
 /// Parse RISC-V register name to register number.
 /// Supports both x-names (x0-x31) and ABI names (zero,ra,sp,...).
@@ -790,7 +790,7 @@ fn parse_riscv_imm(s: &str) -> Option<i32> {
     parse_imm_i32(s)
 }
 
-// ===== ARM (AArch32) register parsing and encoding =====
+// ARM (AArch32) register parsing and encoding
 
 /// Parse ARM register name to register number (0-15).
 pub fn parse_arm_reg(name: &str) -> Option<u8> {
@@ -950,7 +950,7 @@ pub fn encode_arm(mnemonic: &str, operands: &[String]) -> Option<Vec<u8>> {
     }
 }
 
-// ===== MIPS / MIPS64 register parsing and encoding =====
+// MIPS / MIPS64 register parsing and encoding
 
 /// Parse MIPS register name to register number (0-31).
 pub fn parse_mips_reg(name: &str) -> Option<u8> {
@@ -1124,13 +1124,13 @@ pub fn encode_mips(mnemonic: &str, operands: &[String], is_64bit: bool) -> Optio
 mod tests {
     use super::*;
 
-    // ===== 编码行为差分冻结基线 =====================================
+    // 编码行为差分冻结基线
     //
     // mini_asm 的 4 条 match 链即将被改造成「双向编码表」(供 -c 出字节与
     // -S 出文本共用同一份 ISA 知识)。为了让这次改造可证而不是可信,
     // 先用改造前的实现把「哪些输入能编码出什么字节」穷举枚举并冻结成
     // tests/fixtures/asm/mini_asm_encode_freeze.txt; 改造后逐字节比对,
-    // 要求 diff = 0 (backend_refactor_plan.md §3.1「行为 diff = 失败」)。
+    // 要求 diff = 0 (backend_refactor_plan.md 「行为 diff = 失败」)。
     //
     // 重新生成: cargo test --lib encode_freeze -- --ignored
 
@@ -1380,7 +1380,7 @@ mod tests {
         assert_eq!(parse_aarch64_reg("xzr"), Some((31, true)));
     }
 
-    // ===== 操作数严格语义: 解析不出不得默认成寄存器 0 ==============
+    // 操作数严格语义: 解析不出不得默认成寄存器 0
 
     fn ops(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
@@ -1515,7 +1515,7 @@ mod tests {
         assert_eq!(bytes, vec![0x00, 0x00, 0x00, 0x0f]);
     }
 
-    // ===== NEON SIMD tests =====
+    // NEON SIMD tests
 
     #[test]
     fn test_neon_reg_parse() {
@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!(insn, 0x4c0070a3);
     }
 
-    // ===== SVE tests =====
+    // SVE tests
 
     #[test]
     fn test_sve_reg_parse() {

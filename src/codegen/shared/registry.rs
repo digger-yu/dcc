@@ -1,5 +1,5 @@
 // src/codegen/registry.rs - Backend registration and discovery
-// 第一性原理：单一 truth 源，避免 has_backend 手写谎言
+// 单一 truth 源，避免 has_backend 手写谎言
 
 use crate::cli::Arch;
 use crate::codegen::shared::backend::{Backend, CommonImage, CompileInput};

@@ -64,7 +64,7 @@ pub enum ExprKind {
     Index,
     Member(String),
     Call,
-    /// M25: `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
+    /// `__builtin_va_arg(ap, T)` 在 aarch64/riscv64 后端
     /// 需特殊处理 (走寄存器保存区, 跟普通 Call 区别开).
     /// `ap` 保留 ap 变量名便于 codegen 查 var_map.
     /// `arg_ty` 保留要读取的类型信息, 便于 codegen 层类型分派.
@@ -531,7 +531,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
 /// 只读地从 AST 生成 IR 分量；`lower` 与 `resync` 共用。
 ///
 /// 之所以单独拆出，是为了让 `resync` 能借 `Module::source` 重新 lower，
-/// 而不必先 `Program::clone()` 整棵树（W11）。
+/// 而不必先 `Program::clone()` 整棵树。
 pub(crate) type LoweredIr = (Vec<Function>, Vec<Global>, Vec<ast::Decl>, Vec<Diagnostic>);
 
 fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
@@ -739,7 +739,7 @@ pub fn validate(module: &Module) -> Result<(), Vec<Diagnostic>> {
 
 /// opt 改写 AST 后，从 `Module::source` 重新 lower 函数/全局 IR 图。
 pub fn resync(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
-    // W11：默认借 source 重新 lower，避免整棵 Program 深拷。
+    // 默认借 source 重新 lower，避免整棵 Program 深拷。
     // DCC_RESYNC_CLONE=1 保留旧的 clone 路径作为回退。
     let cloned;
     let source: &ast::Program = if std::env::var_os("DCC_RESYNC_CLONE").is_some() {
@@ -1157,9 +1157,7 @@ struct Lowering {
     current_func: Option<String>,
 }
 
-// ============================================================================
 // IMPLEMENTATIONS FOR VALUE TYPES
-// ============================================================================
 
 impl ValueType {
     /// Compute the size in bytes of this type.
@@ -1273,9 +1271,7 @@ impl ValueType {
     }
 }
 
-// ============================================================================
 // IMPLEMENTATION FOR TYPED EXPR
-// ============================================================================
 
 impl TypedExpr {
     /// Get byte representation size.
@@ -1299,9 +1295,7 @@ impl TypedExpr {
     }
 }
 
-// ============================================================================
 // IMPLEMENTATION FOR EXPR LITERAL
-// ============================================================================
 
 impl ExprLiteral {
     /// Convert to i128 value.

@@ -42,13 +42,13 @@ static volatile int pos_val = 7;
         }                                                                                         \
     } while (0)
 
-/* --- 形态 1：cast 直接进 64 位表达式（错值的那条） --- */
+/* 形态 1：cast 直接进 64 位表达式（错值的那条） */
 static unsigned long widen_inline_cast(void) {
     int v = neg_one;
     return 100000000000UL + (unsigned)v;
 }
 
-/* --- 形态 2：先落进一个 unsigned 局部，再加宽 --- */
+/* 形态 2：先落进一个 unsigned 局部，再加宽 */
 static unsigned long widen_via_unsigned_local(void) {
     int v = neg_one;
     unsigned u = (unsigned)v;
@@ -56,14 +56,14 @@ static unsigned long widen_via_unsigned_local(void) {
     return r;
 }
 
-/* --- 形态 3：unsigned 局部参与 64 位加法 --- */
+/* 形态 3：unsigned 局部参与 64 位加法 */
 static unsigned long widen_local_in_expr(void) {
     int v = neg_one;
     unsigned u = (unsigned)v;
     return 100000000000UL + u;
 }
 
-/* --- 形态 4：unsigned 作为实参进 64 位形参 --- */
+/* 形态 4：unsigned 作为实参进 64 位形参 */
 static unsigned long sink(unsigned long x) {
     return x;
 }
@@ -72,7 +72,7 @@ static unsigned long widen_via_argument(void) {
     return sink((unsigned)v);
 }
 
-/* --- 形态 5：unsigned 数组元素加宽 --- */
+/* 形态 5：unsigned 数组元素加宽 */
 static unsigned long widen_array_elem(void) {
     unsigned a[2];
     a[0] = (unsigned)neg_one;
@@ -80,7 +80,7 @@ static unsigned long widen_array_elem(void) {
     return 4000000000000UL + a[0];
 }
 
-/* --- 形态 6：unsigned short / unsigned char 加宽（都是零扩展） --- */
+/* 形态 6：unsigned short / unsigned char 加宽（都是零扩展） */
 static unsigned long widen_ushort(void) {
     volatile unsigned short s = 0xFFFFu;
     return 100000000000UL + s;
@@ -90,31 +90,31 @@ static unsigned long widen_uchar(void) {
     return 100000000000UL + c;
 }
 
-/* --- 反向对照 1：有符号 char 加宽必须符号扩展 --- */
+/* 反向对照 1：有符号 char 加宽必须符号扩展 */
 static long widen_schar_signed(void) {
     volatile signed char c = -5;
     return 1000000000000L + c;
 }
 
-/* --- 反向对照 2：有符号 short 加宽必须符号扩展 --- */
+/* 反向对照 2：有符号 short 加宽必须符号扩展 */
 static long widen_short_signed(void) {
     volatile short s = -6;
     return 1000000000000L + s;
 }
 
-/* --- 反向对照 3：int 加宽到 long 保持符号 --- */
+/* 反向对照 3：int 加宽到 long 保持符号 */
 static long widen_int_signed(void) {
     int v = neg_one;
     return 1000000000000L + v;
 }
 
-/* --- 反向对照 4：正值 unsigned 加宽不受影响（防止把修复做反） --- */
+/* 反向对照 4：正值 unsigned 加宽不受影响（防止把修复做反） */
 static unsigned long widen_positive_unchanged(void) {
     int v = pos_val;
     return 100000000000UL + (unsigned)v;
 }
 
-/* --- 加宽后再窄化回去，两个方向的判据要同时成立 --- */
+/* 加宽后再窄化回去，两个方向的判据要同时成立 */
 static unsigned long widen_then_narrow(void) {
     int v = neg_one;
     unsigned long w = (unsigned)v;

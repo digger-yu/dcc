@@ -32,11 +32,11 @@
 #include <stdio.h>
 
 int main(void) {
-    /* ---- 厂商名 ---- */
+    /* 厂商名 */
     int intel = __builtin_cpu_is("intel") != 0;
     int amd = __builtin_cpu_is("amd") != 0;
 
-    /* ---- 类型名（比 __cpu_type）---- */
+    /* 类型名（比 __cpu_type） */
     int amdfam10h = __builtin_cpu_is("amdfam10h") != 0;
     int amdfam15h = __builtin_cpu_is("amdfam15h") != 0;
     int amdfam17h = __builtin_cpu_is("amdfam17h") != 0;
@@ -56,7 +56,7 @@ int main(void) {
     int sierraforest = __builtin_cpu_is("sierraforest") != 0;
     int grandridge = __builtin_cpu_is("grandridge") != 0;
 
-    /* ---- 子型名（比 __cpu_subtype）---- */
+    /* 子型名（比 __cpu_subtype） */
     int barcelona = __builtin_cpu_is("barcelona") != 0;
     int shanghai = __builtin_cpu_is("shanghai") != 0;
     int istanbul = __builtin_cpu_is("istanbul") != 0;

@@ -1,6 +1,6 @@
 //! Legacy runtime 前置输出与 C 运行时时序修补。
 //!
-//! Stage 1 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 只处理「lowering 产物
+//! 拆分: 从 `lower.rs` 原样搬来, 行为不变。职责边界: 只处理「lowering 产物
 //! 里与运行时对接」的文本层修补 —— 结构体 typedef 前置、libstdc++/libc 风格符号名
 //! 还原 (`__imp_`/mangled 残迹)、clib 内联函数静态化与空体定义转声明。
 //!
@@ -97,7 +97,7 @@ pub(crate) fn generate_struct_typedefs(s: &str) -> String {
     result
 }
 
-/// M30.3: 解混淆 C 标准库函数.
+/// 解混淆 C 标准库函数.
 /// parser 可能将 extern "C" 块中的函数误作为 C++ 函数混淆.
 /// 将 _ZN6strlenEv 还原为 strlen, _ZN6strcmpEv 还原为 strcmp 等.
 pub(crate) fn demangle_c_functions(s: &str) -> String {
@@ -178,7 +178,7 @@ pub(crate) fn demangle_c_functions(s: &str) -> String {
     result
 }
 
-/// M30.3: 将 C 标准库函数的空定义转换为声明.
+/// 将 C 标准库函数的空定义转换为声明.
 /// 系统头文件中的函数声明被 parser 解析为空函数体 `{ }`,
 /// 链接时与 libc/libiberty 的实现冲突. 将空函数体转为 `;` 声明.
 pub(crate) fn convert_empty_clib_defs_to_decls(s: &str) -> String {
@@ -304,7 +304,7 @@ pub(crate) fn convert_empty_clib_defs_to_decls(s: &str) -> String {
     result2
 }
 
-/// M30.3: 将 glibc inline 函数定义转为声明.
+/// 将 glibc inline 函数定义转为声明.
 /// glibc 头文件中的 inline 函数模式:
 ///   extern __inline <return_type>
 ///   <fn_name> (<params>)

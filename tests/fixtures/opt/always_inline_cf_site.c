@@ -1,6 +1,6 @@
 /* always_inline 的带控制流助手必须真的被展开（而不是留一个 call）。
  *
- * 缺陷（阶段 6 §15.8-4 的「三条路互斥」）：`always_inline` 的专属两条路一条要
+ * 缺陷（「三条路互斥」）：`always_inline` 的专属两条路一条要
  * 「体恰好是一条 `return 表达式;`」，一条要「体是 [声明]* [表达式语句]* [return?]
  * 且调用点是表达式语句/尾位置」；而成本模型那条通用路又把 `always_inline` 整体拒掉
  * （「那是专属路的事」）。于是**带控制流的** always_inline 助手在 `r = f(...)` 这种
@@ -126,7 +126,7 @@ static int cond_and_chain(int x) {
  * 本夹具不带它 —— gcc 对「递归 + always_inline」是**硬错误**（`inlining failed in call to
  * ‘always_inline’ ‘rec_sum’: function not considered for inlining`），放进四档对照就过不了。*/
 
-/* ── 10-13：目的地形状上的类型判据（阶段 6 批 3 的 Dest 缺陷）─────────────────
+/* 10-13：目的地形状上的类型判据（Dest 缺陷）
  * 结果临时量的声明类型是 callee 的返回类型，而以前
  *   * `Dest::Cond` 硬贴 `Type::Int` ⇒ `if (dsel(k))` 按 32 位整数判一个 double 的位
  *     模式（1.0 的低 32 位是 0）⇒ 真被判成假（实测 -O2 返 2，-O0 与 gcc 返 1）；

@@ -5,7 +5,7 @@ use crate::codegen::aarch64::codegen::Aarch64Codegen;
 use crate::codegen::aarch64::insn::Insn;
 
 impl Aarch64Codegen {
-    // ===== 原子操作辅助指令 =====
+    // 原子操作辅助指令
 
     /// LDAR (Load-Acquire) - 按尺寸选 8/16/32/64 位
     pub(crate) fn emit_ldar(&mut self, sz: usize, rt: u8, rn: u8) {
@@ -112,9 +112,7 @@ impl Aarch64Codegen {
         }
     }
 
-    // ========================================================================
     // 嵌套大结构体返回 (multi-level sret)
-    // ========================================================================
 
     /// 嵌套 sret: 从 [sp+off] 拷贝 size 字节到 [dst_reg]
     /// 支持多层嵌套调用链: 每一层都通过 x0 传递 sret 指针

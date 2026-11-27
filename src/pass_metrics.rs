@@ -1,6 +1,6 @@
-// src/pass_metrics.rs —— `DCC_PASS_COUNT=1` 下的迭代记账（W43）。
+// src/pass_metrics.rs —— `DCC_PASS_COUNT=1` 下的迭代记账。
 //
-// 目的：把「每轮重走整树」从直觉变成可核对的数字。故意**不**用「同一块被访问
+// 把「每轮重走整树」从直觉变成可核对的数字。故意不用「同一块被访问
 // >2 次即 panic」这种判据 —— SCCP 内部就是最多 16 轮不动点
 // （`ssa/passes.rs` 的 `sparse_conditional_constant_propagation`），同一块天然
 // 会被访问十几轮，那条判据会立刻误报。这里用**按轮次的比例上界**：
@@ -10,7 +10,7 @@
 // `rounds` 是整树扫描的轮数，`total_blocks` 是该函数 SSA 块数。+2 是给
 // 「轮数与块数不是同一时刻采样」留的余量。
 //
-// 纪律与 `pass_probe` / `DCC_DBG_MEM` 相同：只在环境变量开启时记账，不参与任何
+// 与 `pass_probe` / `DCC_DBG_MEM` 相同：只在环境变量开启时记账，不参与任何
 // 判据、不进产物字节；关闭时每个调用点只多一次 `OnceLock` 读 + 分支。
 //
 // 计数分两类：
@@ -123,7 +123,7 @@ pub fn report_tu() {
         return;
     }
     // 报告项，不是失败项：release 下每 TU 一条，便于在 `kernel_perf_baseline.sh`
-    // 的日志里直接看到「这一 TU 的 pass 重复走查到了什么量级」。
+    // 日志里直接看到「这一 TU 的 pass 重复走查到了什么量级」。
     eprintln!(
         "dcc: warning: pass_metrics(TU): functions={functions} blocks={blocks} \
          items={items} rounds={rounds}（每轮重走整树为报告项，非错误）"

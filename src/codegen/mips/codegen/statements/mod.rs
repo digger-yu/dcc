@@ -86,9 +86,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Assignment Operations
-    // ========================================================================
 
     fn emit_assignment(&mut self, lhs: &TypedExpr, rhs: &TypedExpr) -> Result<()> {
         // Load RHS into a register, store to LHS destination
@@ -120,9 +118,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Function Calls
-    // ========================================================================
 
     fn emit_call(&mut self, callee: &str, args: &[TypedExpr], result_ty: &Type) -> Result<()> {
         // Prepare arguments per O32 ABI:
@@ -164,9 +160,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Return Statements
-    // ========================================================================
 
     fn emit_return_value(&mut self, expr: &TypedExpr) -> Result<()> {
         // Evaluate expression into $v0/$v1
@@ -192,9 +186,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Control Flow
-    // ========================================================================
 
     fn emit_branch(&mut self, block: &Block) -> Result<()> {
         let label = self.gen_unique_label_for_block(block);
@@ -268,9 +260,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Switch/Dispatch
-    // ========================================================================
 
     fn emit_switch(
         &mut self,
@@ -377,9 +367,7 @@ impl<'a, 'b> MipsStatementEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Helper Methods
-    // ========================================================================
 
     fn load_expression(&self, expr: &TypedExpr) -> Result<Register> {
         self.builder.load_expression(expr)

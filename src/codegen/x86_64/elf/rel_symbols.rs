@@ -1,11 +1,9 @@
 // src/codegen/x86_64/elf/rel_symbols.rs
 //
-// ET_REL 符号表构建 (Phase 2)。自 monolith (git 28a9063) `compile_rel` 的
-// "Phase 2: 收集所有符号" 段逐字恢复：模块化迁移 (12bc4ff) 时该段被降级为
-// 仅复用 exec 路径的 `collect_exec_symbols`, 丢失了 asm 函数符号、alias /
-// target_clones 变体、嵌套函数、__mcount_loc、pushsection 数字标签符号、
-// section 符号与 implicit UND 等条目, 造成 symtab 相关集成测试成片失败。
-// 仅移动/可见性调整, 不改语义 (backend_refactor_plan §3.1 原则 1)。
+// ET_REL 符号表构建。曾一度只复用 exec 路径的 `collect_exec_symbols`, 丢失了
+// asm 函数符号、alias / target_clones 变体、嵌套函数、__mcount_loc、
+// pushsection 数字标签符号、section 符号与 implicit UND 等条目, 造成 symtab
+// 相关集成测试成片失败。本文件是那段逻辑的完整实现。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -21,7 +19,7 @@ impl Codegen {
     /// 本 TU 里全部「日后会以符号名发一条重定位」的待处理名字 —— symtab 建表与重定位
     /// 回填共用的**唯一**枚举点。
     ///
-    /// 为什么必须只有一份: Phase 2 要给每个被引用名补上 symtab 条目 (本文件), Phase 3
+    /// 为什么必须只有一份: 建表侧要给每个被引用名补上 symtab 条目 (本文件), 重定位侧
     /// (`elf/resolve.rs::reloc_sym_index`) 只能按名字查索引。两处各自枚举一遍必然漂移 ——
     /// 旧版 UND 登记只盖住了 3 条列表, 而发射重定位的列表有 11 条, 剩下的名字在 symtab
     /// 里根本不存在。迁就它们的旧行为是 `sym_index.get(..).unwrap_or(0)`: 把「无此符号」
@@ -104,7 +102,7 @@ impl Codegen {
         (1u16, pos)
     }
 
-    /// Phase 2: 收集所有符号 (正确顺序: STN_UNDEF → LOCAL → GLOBAL)
+    /// 收集所有符号 (正确顺序: STN_UNDEF → LOCAL → GLOBAL)
     /// 先收集到临时 vec, 然后排序构建最终 symtab
     pub(crate) fn collect_rel_symbols(
         &mut self,
@@ -130,7 +128,7 @@ impl Codegen {
             if let Decl::Var(v) = decl {
                 // 住在寄存器里的对象不进符号表：判据读**家表**（收集阶段已解析完的那一份），
                 // 不再独立判 `register_name.is_some()` —— 否则一个没认出的寄存器名会让对象
-                // 既无存储又无符号（§11.6.3 记的静默消失缺陷）。同一事实只有一处判据。
+                // 既无存储又无符号（记的静默消失缺陷）。同一事实只有一处判据。
                 if self.global_homes.contains_key(v.name.name.as_str()) {
                     continue;
                 }
@@ -405,7 +403,7 @@ impl Codegen {
             // **静默错地址**，比发不出符号更坏。可执行 pushsection（`.altinstr_replacement` 等）
             // 不登记这张表，仍走下面那条 `labels` + `pushsection_sym_loc` 的路。
             //
-            // 为什么要有这一支：`arch/x86/kernel/callthunks.c:65-74` 写的是
+            // `arch/x86/kernel/callthunks.c:65-74` 写的是
             //     asm(".pushsection .rodata\n.global skl_call_thunk_template\n"
             //          "skl_call_thunk_template:\n" …);
             // 即文件级 asm 里的 `.global` + 标号，而上面旧的 `labels` 一路只认 `.text`
@@ -648,11 +646,9 @@ impl Codegen {
             }
         }
 
-        // ====================================================================
         // IFUNC / CPUID 合成体与 IFUNC 基符号
-        // ====================================================================
         //
-        // 旧形状（本轮之前）：`target_clones` 的基名**有体**，于是基名与每个变体
+        // 旧形状（之前）：`target_clones` 的基名**有体**，于是基名与每个变体
         // 都以「基名的地址」发成 `STT_GNU_IFUNC` + 一堆同址别名 —— `.o` 里没有
         // CPUID、没有 resolver，整份判定被搬到内置链接器里现拼字节流，链接因此
         // 只能静默从动态降级为静态（docs/missing_features.md 的 IFUNC 行）。
@@ -702,8 +698,7 @@ impl Codegen {
         }
 
         // 2) IFUNC 基符号：`st_value`/`st_size` 取自它自己的 resolver（与 gcc 实测同形：
-        //    `IFUNC f` 与 `FUNC f.resolver` 的 value/size 完全一致，见
-        //    docs/wp_ifunc_real_fix.md 的 `readelf -sW` 对照表）。
+        //    `IFUNC f` 与 `FUNC f.resolver` 的 value/size 完全一致，`readelf -sW` 已对照）。
         for d in &self.ifunc_defs.clone() {
             let Some(func_start) = self.labels.get(&d.resolver).copied() else {
                 self.report_internal_bug(
@@ -905,7 +900,7 @@ impl Codegen {
         // `if (!is_func_sym(func)) return 0;` —— 引用发成 FUNC 会让 `ld -r` 把类型带到定义上，
         // objtool 于是去给「不是指令边界」的标号（retpoline.S 自己就注释了
         // `retbleed_return_thunk + 1 isn't an instruction boundary`）找起始指令，拿到 NULL 后
-        // `WARN + return -1` → 整个 `make vmlinux.o` 以 255 失败（本轮实跑就死在这一条）。
+        // `WARN + return -1` → 整个 `make vmlinux.o` 以 255 失败（实跑就死在这一条）。
         // 收发 UND 的那个地方（下面的 `referenced_reloc_symbols` 与 `pending_code_rels` 两路）
         // 本来就在发 NOTYPE —— 同一规则三处入口，只能有一个答案。
         // 收集所有需要符号表的函数名
@@ -1073,7 +1068,7 @@ impl Codegen {
         // 这里的「已经有了」判据只能用 `known_syms`（上面两路 `pending_code_rels` /
         // `pending_data64_rels` 补符号用的就是它），**不能用 `self.sym_index`**：`sym_index`
         // 要到最后「构建最终符号表」那一段才被 `clear()` 后重建，走到这里时它是**上一个阶段
-        // 的陈旧内容**（甚至可能是空的），拿它当去重门等于没门。后果不是多一个无害符号而是
+        // 陈旧内容**（甚至可能是空的），拿它当去重门等于没门。后果不是多一个无害符号而是
         // 直接指错地方：函数被搬进自定义节（`__init`/`__noinstr`/…）后，`.text` 里只留 NOP
         // 填充，而 `labels[函数名]` 记的正是那个搬走前的 `.text` 位置 —— 于是这里会再登记一个
         // **与函数同名**的 `STT_NOTYPE`/`size=0`/节=`.text` 的残留符号；末尾建表时同名后者覆盖
@@ -1207,7 +1202,7 @@ impl Codegen {
         // 未定义符号）。以前「文件作用域的无定义声明」逐条登 UND：实测
         // `drivers/char/random.o` 5344 条而 gcc 只有 73 条，`truncate.o` 4605 vs 42。
         //
-        // 【历史：同一改动为何上一轮收成窄条】那条规则当时在 `-fbuiltin-linker` 路径上拆了
+        // 那条规则当时在 `-fbuiltin-linker` 路径上拆了
         // 一个**偶然的安全网**：内置链接器对
         // 「找不到定义」的调用本应报错，而以前它靠那张满是幽灵 UND 的符号表间接地报了
         // （`error[E0302]: symbol 'getc_unlocked': undefined reference` 一类）；把幽灵去掉后
@@ -1221,10 +1216,10 @@ impl Codegen {
         // `ld: .tmp_vmlinux1: hidden symbol 'vdso_u_arch_data' isn't defined`（实测
         // `/root/kwlogs/full17.log`，与 `.tdata` 那道墙并列）。
         //
-        // 为什么现在可以拿回宽版（上一轮同样的改动被迫收成窄条）：当时静态 `ET_EXEC` 对
+        // 为什么现在可以拿回宽版：当时静态 `ET_EXEC` 对
         // 「找不到的调用目标」不报错（隐式未定义名单不分输出类型），那个响错实际是幽灵 UND 替它
         // 报的；去掉幽灵就链出一个把 `printf` 绑到地址 0 的段错误产物。那个根因已在
-        // `src/link/resolve.rs` 修掉（隐式名单只对 `PIE/Shared` 生效，报告 §3.26）。
+        // `src/link/resolve.rs` 修掉（隐式名单只对 `PIE/Shared` 生效）。
         // 弱引用不在本规则里：`STB_WEAK` 的未定义条目是「允许缺失」的链接约定，多留不产生
         // 任何链接要求，少动一分风险。`referenced_reloc_symbols()` 与上面补 UND 的循环同源；
         // 漏网时 `reloc_sym_index` 会报 E1103（响错），不会静默指错地址。

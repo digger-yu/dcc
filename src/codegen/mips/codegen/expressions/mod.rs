@@ -166,9 +166,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         }
     }
 
-    // ========================================================================
     // MIPS-Specific Optimizations
-    // ========================================================================
 
     /// Detect constant shifts for immediate-encoded shifts
     fn detect_shift_constant(&self, expr: &TypedExpr) -> Option<u8> {
@@ -181,9 +179,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         })
     }
 
-    // ========================================================================
     // Arithmetic Instructions
-    // ========================================================================
 
     fn emit_addu(&self, rd: Register, rs: Register, rt: Register) -> Result<()> {
         // ADDU rd, rs, rt (add unsigned)
@@ -238,9 +234,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Bitwise Operations
-    // ========================================================================
 
     fn emit_and(&self, rd: Register, rs: Register, rt: Register) -> Result<()> {
         // AND rd, rs, rt
@@ -278,9 +272,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Shift Instructions
-    // ========================================================================
 
     fn emit_sll(&self, rd: Register, rt: Register, shift: u8) -> Result<()> {
         // SLL rd, rt, shift (shift left logical)
@@ -336,9 +328,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Comparison and Selection
-    // ========================================================================
 
     /// Select minimum of two registers
     pub fn select_min(&self, rd: Register, rs: Register, rt: Register, signed: bool) -> Result<()> {
@@ -350,9 +340,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Helper Methods
-    // ========================================================================
 
     fn coerce_binary_types(&self, lhs_ty: &Type, rhs_ty: &Type) -> Result<Type> {
         type_coerce_binop(lhs_ty, rhs_ty)
@@ -367,9 +355,7 @@ impl<'a, 'b> MipsExpressionEmitter<'a, 'b> {
     }
 }
 
-// ============================================================================
 // Supporting Functions
-// ============================================================================
 
 fn extract_shift_amount(expr: &TypedExpr) -> Option<u8> {
     extract_int_literal(expr).and_then(

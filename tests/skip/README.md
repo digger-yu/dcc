@@ -1,7 +1,7 @@
 # tests/skip/
 
 > Skip lists consumed by the external GCC suites (gcc-dg / torture). Per the
-> tiering in [`../README.md`](../README.md) §1 (and the Tier distribution table
+> tiering in [`../README.md`](../README.md) 第 1 节 (and the Tier distribution table
 > in [`docs/test_coverage.md`](../../docs/test_coverage.md)), those two suites
 > are **Tier 1** Linux CI jobs (`gcc-dg.yml`, `torture.yml`). This file only
 > navigates there — it does not restate the tiering. The skip lists are **not**

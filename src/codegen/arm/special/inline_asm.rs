@@ -32,12 +32,12 @@ impl ArmCodegen {
             &pool,
         );
 
-        // --- volatile asm: 前置屏障 ---
+        // volatile asm: 前置屏障
         if volatile {
             self.emit_dmb();
         }
 
-        // --- 加载 inout 输入值到分配的寄存器 ---
+        // 加载 inout 输入值到分配的寄存器
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_input && op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -49,7 +49,7 @@ impl ArmCodegen {
                 }
             }
         }
-        // --- 加载纯输入值到分配的寄存器 ---
+        // 加载纯输入值到分配的寄存器
         for (j, op) in resolved_operands.iter().enumerate() {
             if op.is_input && !op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -63,7 +63,7 @@ impl ArmCodegen {
             }
         }
 
-        // --- 解析模板并发射 asm ---
+        // 解析模板并发射 asm
         let resolved = Self::resolve_asm_template_enhanced(
             asm_str,
             output_constraints,
@@ -75,7 +75,7 @@ impl ArmCodegen {
         // 文本与机器码出自同一次解析: 不再按目标模式二选一。
         self.encode_and_emit_asm(&resolved, span_file, span_line);
 
-        // --- 写回输出寄存器到 C 变量 ---
+        // 写回输出寄存器到 C 变量
         let mut first_output_reg: Option<u8> = None;
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_output && i < outputs.len() {
@@ -90,12 +90,12 @@ impl ArmCodegen {
             }
         }
 
-        // --- memory clobber 或 volatile: DMB 编译器屏障 ---
+        // memory clobber 或 volatile: DMB 编译器屏障
         if clobbers.iter().any(|c| c == "memory") || volatile {
             self.emit_dmb();
         }
 
-        // --- 表达式结果: 第一个输出寄存器 → r0 ---
+        // 表达式结果: 第一个输出寄存器 → r0
         if let Some(reg) = first_output_reg {
             if reg != 0 {
                 self.emit_mov_rd_rs(0, reg);

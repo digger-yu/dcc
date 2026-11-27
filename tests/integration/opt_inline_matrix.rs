@@ -1,19 +1,17 @@
-// ===========================================================================
-// W37 内联入口矩阵（计划 §4.6 W37）
+// 内联入口矩阵
 //
 // 维度：位置 × 属性 × 实参 × 体形。表格驱动，判据只看**产物**：
 //   * `always_inline` / `flatten`：callee 不得有 out-of-line 定义（`nm` 无符号），
 //     也不得留到它的调用重定位（`objdump -dr`）；
 //   * `noinline`：必须有定义 + 调用重定位（属性被尊重）；
-//   * 普通 `static inline`：展开与否是成本模型的自由，只要求运行结果正确；W36
-//     打开后表达式位置的两条（`m37_expr_plain_if`、`m37_expr_plain_init`）转正为
+//   * 普通 `static inline`：展开与否是成本模型的自由，只要求运行结果正确；
+//     闸门打开后表达式位置的两条（`m37_expr_plain_if`、`m37_expr_plain_init`）转正为
 //     「必须展开」，它们就是当初被退回的那一类形状。
 //
 // 每个用例都带 `main()` 并在最后编译+运行一次：只看符号表会把「展开了但算错」
 // 判成通过（内联的两台改写器 —— 改名与 return 改写 —— 的失效形态正是静默错值）。
 //
 // 子文件不得写 `use`/`mod`/`fn main`（tests/integration.rs 是唯一壳，导入权归壳）。
-// ===========================================================================
 
 /// 矩阵行的属性口径。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,7 +22,7 @@ enum M37Attr {
     Flatten,
     /// 普通 `static inline`：行为正确即可。
     Plain,
-    /// 普通 `static inline`，且 W36 打开后必须展开（表达式位置 body-splice 通道）。
+    /// 普通 `static inline`，且闸门打开后必须展开（表达式位置 body-splice 通道）。
     PlainMustInline,
     /// `noinline`：必须留在产物里。
     NoInline,
@@ -43,7 +41,7 @@ struct M37Case {
 ///   实参：无副作用 / 有副作用 / 取地址（`&p->field`）/ 函数指示符 / 常量
 ///   体形：直落 return / if / switch / 循环 / asm / VLA / typeof
 const M37_CASES: &[M37Case] = &[
-    // ---- always_inline -----------------------------------------------------
+    // always_inline
     M37Case {
         name: "m37_stmt_always_ret",
         callee: "ai",
@@ -227,7 +225,7 @@ int main(void) {
 }
 "#,
     },
-    // ---- flatten（属性在 caller 上） ---------------------------------------
+    // flatten（属性在 caller 上）
     M37Case {
         name: "m37_expr_flatten_plain_callee",
         callee: "si",
@@ -238,7 +236,7 @@ __attribute__((flatten)) int caller(int x) { return si(x) + 1; }
 int main(void) { return caller(5) == 11 ? 0 : 1; }
 "#,
     },
-    // ---- noinline ----------------------------------------------------------
+    // noinline
     M37Case {
         name: "m37_stmt_noinline_if",
         callee: "ni",
@@ -257,7 +255,7 @@ __attribute__((noinline)) static int ni(int x) { return x + 5; }
 int main(void) { return (ni(37) + 1) == 43 ? 0 : 1; }
 "#,
     },
-    // ---- 普通 static inline（行为正确；W36 后两条转正为必须展开） ----------
+    // 普通 static inline（行为正确；后来两条转正为必须展开）
     M37Case {
         name: "m37_expr_plain_if",
         callee: "pi",
@@ -466,20 +464,18 @@ fn inline_matrix_four_dimensions() {
     }
     assert!(
         failures.is_empty(),
-        "W37 矩阵有 {} 格红：\n{}",
+        "内联入口矩阵有 {} 格红：\n{}",
         failures.len(),
         failures.join("\n---\n")
     );
 }
 
-// ---------------------------------------------------------------------------
-// W33 五个失败形状的准入用例（§1.5 的五个夹具）
+// 五个失败形状的准入用例（五个夹具）
 //
 // 这五个夹具是「表达式位置普通 static inline」第一次被退回时的失败名单；
 // 它们在默认闸门下由既有用例（c_lang / c_pp_c23 / c_abi_vararg / opt_ssa_gate）
-// 四档盯住，这里再把 **闸门打开** 的同一批输入跑一遍：W36 打开后它们必须仍然
+// 四档盯住，这里再把 **闸门打开** 的同一批输入跑一遍：闸门打开后它们必须仍然
 // 编译通过且结果正确（形状修好是开闸的准入条件，不是历史记录）。
-// ---------------------------------------------------------------------------
 
 fn m37_admission(name: &str, src: &str) {
     let envs: &[(&str, &str)] = &[("DCC_INLINE_EXPR_STATIC", "1")];
@@ -525,11 +521,9 @@ fn inline_matrix_admission_switch_selector_effects() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// W36 条件 5 的回归钉：`volatile` 局部声明可以随体搬移，`volatile` 全局访问
+// 条件 5 的回归钉：`volatile` 局部声明可以随体搬移，`volatile` 全局访问
 // 不构成拒绝 —— 否则 `READ_ONCE`/`WRITE_ONCE` 一族（体就是「volatile 取/存 +
 // 返回」）全部不展开，与帧目标冲突。
-// ---------------------------------------------------------------------------
 
 #[test]
 fn inline_matrix_volatile_read_once_family() {
@@ -565,7 +559,7 @@ int main(void) {
     }
     m37_runs_like("m37-volatile-once", src);
 
-    // W36 通道（普通 `static inline`、默认闸门）上的同一形状：`volatile` 局部声明
+    // 体拼接通道（普通 `static inline`、默认闸门）上的同一形状：`volatile` 局部声明
     // 必须能随体搬进调用方，`volatile` 全局访问不构成拒绝。体是多语句，所以走的是
     // `({ … })` 绑定而不是逐表达式替换 —— 正是 READ_ONCE/WRITE_ONCE 同构体。
     let plain = r#"
@@ -587,7 +581,7 @@ int main(void) {
     for callee in ["rd_once", "wr_once"] {
         assert!(
             !m37_defined(&nm_on, callee),
-            "W36 通道上 volatile 局部/全局访问把 `{callee}` 顶成了外带副本\n{nm_on}"
+            "体拼接通道上 volatile 局部/全局访问把 `{callee}` 顶成了外带副本\n{nm_on}"
         );
     }
     // 回退面：`DCC_INLINE_EXPR_STATIC=0` 时这个形状必须回到「外带副本 + 调用」，
@@ -609,11 +603,9 @@ int main(void) {
     m37_runs_like("m37-volatile-once-plain", plain);
 }
 
-// ---------------------------------------------------------------------------
-// W36 尺寸护栏的两层（`INLINE_COST_LIMIT_EXPR_SPLICE` 限单体、
+// 尺寸护栏的两层（`INLINE_COST_LIMIT_EXPR_SPLICE` 限单体、
 // `INLINE_EXPR_SPLICE_NODE_BUDGET` 限副本数）。两层缺一：只限单体时
 // `sched/fair` +19.5%，只限总数时一个 cost 400 的大体能把预算一口吃光。
-// ---------------------------------------------------------------------------
 
 /// 单个体超限（cost 181 > 120）：表达式位置的普通 `static` 必须留外带副本。
 /// 取值依据：`estimate_inline_cost` 把 `a = a + k;` 算 5–6 个节点（29 条 + 头尾 = 181）。
@@ -705,11 +697,9 @@ fn m37_runs_like(name: &str, src: &str) {
     assert_eq!(code, 0, "{name}: 运行结果错（exit={code}）");
 }
 
-// ---------------------------------------------------------------------------
-// W36 条件 6 的回归钉：取址实参不一律拒绝 —— `&p->field` 必须能绑成临时量
+// 条件 6 的回归钉：取址实参不一律拒绝 —— `&p->field` 必须能绑成临时量
 // （而不是把形参直绑到字段名上，那是错地址），函数指示符直绑必须保留
-// （`fn_designator_to_ptr`，§8.6 fix 6/8 的「间接调用变直接调用」）。
-// ---------------------------------------------------------------------------
+// （`fn_designator_to_ptr`，fix 6/8 的「间接调用变直接调用」）。
 
 #[test]
 fn inline_matrix_addr_of_field_and_fn_designator() {
@@ -727,7 +717,7 @@ int main(void) {
 "#;
     m37_runs_like("m37-addr-fn-designator", src);
 
-    // W36 通道（普通 `static inline`、默认闸门）同一形状：体写成多语句，逼它走
+    // 体拼接通道（普通 `static inline`、默认闸门）同一形状：体写成多语句，逼它走
     // `({ … })` 绑定路径 —— `&p->field` 必须绑成临时量（不能把形参直绑到字段名上），
     // 函数指示符必须能直绑并保留直接调用。
     let plain = r#"
@@ -748,7 +738,7 @@ int main(void) {
     for callee in ["use_field", "call_via"] {
         assert!(
             !m37_defined(&nm_on, callee),
-            "W36 通道上取址/函数指示符实参把 `{callee}` 顶成了外带副本\n{nm_on}"
+            "体拼接通道上取址/函数指示符实参把 `{callee}` 顶成了外带副本\n{nm_on}"
         );
     }
     // 回退面：闸门关掉后两者都必须回到外带副本 + 调用。

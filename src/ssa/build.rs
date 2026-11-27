@@ -30,7 +30,7 @@ pub fn label_bb_name(source_label: &str) -> String {
 
 /// label BB 名 -> 源标签名（反向）。
 ///
-/// 为什么要有它（阶段 6 §6 的小事①）：以前 `label.` 这个前缀只有生产点、零个消费点，
+/// 以前 `label.` 这个前缀只有生产点、零个消费点，
 /// 于是「从这个 BB 名读回源标签」一旦有人要做（bail 诊断、IR dump、落点归属）就得
 /// 再手拼一次前缀 —— 手拼错了不是崩溃，是「静默没命中」。两侧收在同一处之后，
 /// 前缀只有一个定义，而反向映射可单测。
@@ -53,15 +53,15 @@ pub(super) struct Builder {
     continue_stack: Vec<String>,
     /// 中间临时变量名计数器
     tmp_count: u32,
-    /// P0-4 Phase 2: label 名称 -> BB 名称映射
+    /// label 名称 -> BB 名称映射
     label_bbs: HashMap<String, String>,
-    /// P0-4 Phase 2: 待解析的 goto (源 BB, 目标 label 名)
+    /// 待解析的 goto (源 BB, 目标 label 名)
     pending_gotos: Vec<(String, String)>,
     /// `goto *expr` 的源 BB。目标集合是**全部 label BB**，但 label 可能在 dispatch
     /// 之后才出现（典型就是解释器主循环：`goto *disptab[...]` 写在一堆 `L_OP_*:`
     /// 之前）。所以先记下源块，等整个函数降级完再一次性接边。
     pending_dispatch: Vec<String>,
-    /// P0-4 Phase 2: 每个 label BB 入口处的变量版本快照 (label -> current 副本)
+    /// 每个 label BB 入口处的变量版本快照 (label -> current 副本)
     label_var_snapshots: HashMap<String, HashMap<String, SsaVar>>,
     /// 本函数内**被取址**的对象根名 (由 `build_from_func` 的第一遍构建收集)。
     addr_taken: std::collections::HashSet<String>,
@@ -183,7 +183,7 @@ impl Builder {
     ///
     /// 为什么必须有这个判据: 构建器早期把每个 Ident 左值都当局部变量, 给它开一个
     /// `base = 名字` 的 SSA 版本并作为指令 `dest` 发射。版本名随后进入 `rebuild_block`
-    /// 的 `all_def_order` —— 那里只排除「已在 `original_locals`/参数/preserved」的名字,
+    /// `all_def_order` —— 那里只排除「已在 `original_locals`/参数/preserved」的名字,
     /// 于是文件作用域对象被**合成一条本地声明**, codegen 因此把全局的读写落到本帧栈槽:
     /// `-O2` 实测 `int counter; int bump(void){ counter = counter + 3; }` 读写的是
     /// `-0x48(%r13)`, 全局恒为初值 (静默误编译)。
@@ -361,7 +361,7 @@ impl Builder {
     /// 成员访问的**基址操作数**是不是「存放指针值的临时变量」（而不是对象本身）。
     ///
     /// `MemberLoad`/`MemberStore`/`MemberAddr` 的 `is_arrow` 与 `obj_ty` 必须跟着操作数
-    /// 的**物化形态**走，而不是跟着源码写 `.` 还是 `->`：
+    /// **物化形态**走，而不是跟着源码写 `.` 还是 `->`：
     ///   * 下标基址（`g[0]`）经 `lower_lvalue_base_addr` 发 `IndexAddr`，交回指向元素的
     ///     指针；数组成员基址（`gd.a`）按 C 衰减交回首元素地址 —— 两者都是指针值。
     ///   * 这两种形态若继续按 dot 重建，codegen 会去取「那个指针变量自己的栈槽地址」再
@@ -372,7 +372,7 @@ impl Builder {
     ///     `ga->z = p` 在 -O2/-O3 段错误）。
     ///
     /// 命中时 `obj_ty` 取 `Ptr(元素类型)`（数组基址的元素类型是数组的本体元素，下标基址
-    /// 的就是下标结果类型），与交回的那个临时变量自身的类型一致，重建时两处类型不再互相
+    /// 就是下标结果类型），与交回的那个临时变量自身的类型一致，重建时两处类型不再互相
     /// 顶掉。
     ///
     /// 只有**聚合类型**的基址才需要这套改写：基址类型是标量（指针在内）时 `lower_expr`
@@ -1056,7 +1056,7 @@ impl Builder {
                         // 只对**标量整数/指针**左值走读—改—写。其余形态（聚合、浮点、
                         // C++ 流对象当左值用等）留在旧路径上：那些形状下旧路径本来就
                         // 产生正确的类型组合，而本函数造的 Bin 拿不出它们的类型
-                        //（实测把 `std::clog << ws` 编成“floating-point Shl”直接报错）。
+                        // （实测把 `std::clog << ws` 编成“floating-point Shl”直接报错）。
                         if Self::is_scalar_int_or_ptr(&l.ty()) {
                             let rhs_op = self.lower_expr(rhs_e);
                             return match self.lower_mem_rmw(l, *bop, rhs_op, Some(bty), span) {
@@ -1219,7 +1219,7 @@ impl Builder {
             Expr::Index { arr, idx, span, ty } => {
                 // `arr` 是**数组类型**时需要「数组 → 首元素指针」的衰减，而基址可以是
                 // 子对象地址（`z->data` 的基址 = 对象地址 + 字段偏移）。这件事过去在 IR
-                // 里无表示，只能整函数退 SSA（§7.29）；现在由 `InstKind::MemberAddr`
+                // 里无表示，只能整函数退 SSA；现在由 `InstKind::MemberAddr`
                 // 与 `Expr::Member`/`Expr::Deref` 的数组分支直接给出基址，下面
                 // `lower_expr(arr)` 拿到的就是那个地址，不再需要特殊判据：成员基址
                 // （`z->data[i]`）由 `InstKind::MemberAddr` 表达，解引用基址
@@ -1279,7 +1279,7 @@ impl Builder {
                 // `f->data[1] = 7`、`&z->data`、把 `z->data` 当指针传参 —— 四处要的都是
                 // 「对象地址 + 字段偏移」，因此这里必须发 `MemberAddr`，而不是走下面
                 // 那条把字段当**值**读的路径：后者对柔性数组/零长数组/VLA 成员拿到的是
-                // 字段内容而非基址，实测 -O2 读出栈垃圾而 -O0 对（静默误编译，§7.29）。
+                // 字段内容而非基址，实测 -O2 读出栈垃圾而 -O0 对（静默误编译）。
                 //
                 // 只改数组类型成员：标量/结构体成员的既有路径不动，否则就是拿覆盖面
                 // 换一个不存在的洞。
@@ -1717,7 +1717,7 @@ impl Builder {
                 // 下标 `unwrap_or(0)`），旧路径会把它静默当成 0 —— 内核
                 // `TNODE_SIZE(n)` 在 -O2 的 SSA 函数里就会变 0。整个函数退回 AST
                 // 通道，由 codegen 的 `offsetof_plan` 按「基偏移 + 下标 × stride」
-                // 发射（报告 §5.59）。
+                // 发射。
                 if member.contains('?') {
                     self.unsupported("offsetof with runtime subscript");
                 }
@@ -1827,7 +1827,7 @@ impl Builder {
                 }
                 // `"m"` / `"+m"` 操作数降级成**地址**，不是值。
                 //
-                // 为什么（报告 §5.27，实测 kernel `writel()`）：`"m"(*(volatile u32 *)addr)`
+                // 为什么（实测 kernel `writel()`）：`"m"(*(volatile u32 *)addr)`
                 // 走值通道时，volatile 读是不可消除的可观察事件，必须物化成临时值，
                 // 重建回 AST 就只剩 `Ident(_tN)`；发射侧把「是 Ident」读成「对象就住在
                 // 这个变量的帧槽里」，模板里的 `movl %0,%1` 于是写进**临时值的槽**。
@@ -1843,7 +1843,7 @@ impl Builder {
                 for (idx, e) in inputs.iter().enumerate() {
                     if let Some(op) = &imm_ops[idx] {
                         // 立即数约束：交链接期常量本身（数值/字符串/符号），别让常量树里
-                        // 的 lvalue 子表达式经 SSA 值化后变成临时量（原因见上面的 `imm_ops`
+                        // lvalue 子表达式经 SSA 值化后变成临时量（原因见上面的 `imm_ops`
                         // 注释）。
                         input_ops.push(op.clone());
                         continue;
@@ -1864,7 +1864,7 @@ impl Builder {
                 // `output_vars` 与 `outputs` 逐位对齐：不是 Ident 的输出（`*v`、`a[i]`、
                 // `s.f`）在 IR 里建不出 def，但**必须占一个 `None` 位**，否则后面的
                 // 写侧变量会整体上移一位，重建时把某个操作的地址换成另一个变量的名字
-                // （§5.11 的根因）。
+                // （根因）。
                 let mut output_vars: Vec<Option<SsaVar>> = Vec::with_capacity(outputs.len());
                 for (idx, out) in outputs.iter().enumerate() {
                     if output_constraints.get(idx).is_some_and(|c| c.contains('+')) {
@@ -1934,12 +1934,12 @@ impl Builder {
             },
             // `({ … })`：值是块内**最后一条表达式语句**的值，其余部分是普通语句序。
             //
-            // 为什么必须支持（W40）：内联器自己就用这个形状装强制内联的展开体
+            // 为什么必须支持：内联器自己就用这个形状装强制内联的展开体
             // （`opt.rs::inline_forced_call_as_stmt_expr`），而内核里 `READ_ONCE` /
             // `min`/`max` 一类宏也是叶形。拒收它等于把帧最大的那批函数全部挡在
             // SSA 与 regalloc 之外：实测 `fs/open.i` 有 23 个函数因此被拒，
             // 含 `chown_common`(408 B)/`chmod_common`(296 B)/`vfs_open`(280 B)/
-            // `vfs_fallocate`(280 B)，帧总和只降 4%（W40 要求 ≥10%）。
+            // `vfs_fallocate`(280 B)，帧总和只降 4%（要求 ≥10%）。
             //
             // 重建侧不需要 StmtExpr：IR 是扁平指令列表，`rebuild_block` 按指令序
             // 重发语句，摊平后语义等价（块内声明随
@@ -1963,7 +1963,7 @@ impl Builder {
                 };
                 if let Some(t) = target {
                     // 值位置（`x = ({…})` / 实参）：把结果写进目标，与 `Expr::Ident`
-                    // 的「常量也要落地」同一口径。
+                    // 「常量也要落地」同一口径。
                     self.emit(Inst {
                         dest: Some(t.clone()),
                         kind: InstKind::Bin {
@@ -2266,7 +2266,7 @@ impl Builder {
                     self.cur = dead;
                 }
             },
-            // P0-4 Phase 2: goto/label 支持
+            // goto/label 支持
             Stmt::Label { name, stmt, .. } => {
                 let label_name = name.name.clone();
                 // 创建 label BB (如果尚未创建)
@@ -2549,8 +2549,8 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // 实测 torture `pr115033.c` (`int r = 1; func t = {&r};` 经指针参数间接写 `r`):
     // 初值被当常量传播，`if (r)` 折叠成恒真直接 `ud2`。复合字面量同理。
     //
-    // W20：有事实集时直接读 `FuncFacts.escaped_names`（同一真源、已含 PreservedDecl
-    // 的 `&x`）；`DCC_FACTS_OFF=1` / 测试路径下保持旧的探针补扫。
+    // 有事实集时直接读 `FuncFacts.escaped_names`（同一真源、已含 PreservedDecl
+    // `&x`）；`DCC_FACTS_OFF=1` / 测试路径下保持旧的探针补扫。
     if let Some(escaped) = crate::facts::escaped_names_for(f) {
         addr_taken.extend(escaped);
     } else {
@@ -2664,7 +2664,7 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // This enables SSA optimization passes to correctly analyze loop-carried
     // dependencies (induction variables, strength reduction, etc.).
     insert_loop_phis(&mut func);
-    // P0-4 Phase 2: Insert phi nodes at label BBs for goto targets
+    // Insert phi nodes at label BBs for goto targets
     insert_label_phis(&mut func, &builder.label_bbs, &builder.label_var_snapshots);
     // `goto *expr` 的边放在 phi 插入**之后**接：目标集合是全部 label BB，
     // 若在 phi 插入前接上，解释器主循环会得到 85×85 条两两互达的边，`is_back_edge`

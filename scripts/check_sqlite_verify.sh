@@ -1,9 +1,8 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_sqlite_verify.sh — SQLite 的「可完整跑完」子集验证 + speedtest1 内容哈希对拍
 #
 # 为什么单独有这一个脚本：`check_sqlite_suite.sh` 跑的是官方 quick.test 全量，
-# 当前dcc 在套件中途会崩（docs §4.4），于是**全量跑不完**，能完整跑完的证据必须
+# 当前dcc 在套件中途会崩（docs），于是**全量跑不完**，能完整跑完的证据必须
 # 单独取。本脚本做两件全量给不了的事：
 #
 #   A. select1~5.test 逐文件跑完（testfixture，TCL 格式），与 gcc 参照比
@@ -36,7 +35,6 @@
 #   $SQ_RUN/obj-dcc-O$L    各档的 testfixture 对象集
 # 约束：限 CPU（逐 TU 串行编译、单条 timeout）、降权到 sqltest（SQLite 拒绝以 root 跑
 # 测试）、绝不把产物写到 /dev/null。
-# ===========================================================================
 set -u
 # EPOCHREALTIME 的小数点随 LC_NUMERIC 变，计时靠 `${EPOCHREALTIME/./}` 去掉它；
 # 不固定 locale 的话在非 C 环境下整段计时都是错的。
@@ -99,7 +97,7 @@ say() { echo "$@" | tee -a "$SUMMARY"; }
 }
 command -v runuser >/dev/null || { echo "缺 runuser（需要以 $DCC_USER 身份跑测试）" >&2; exit 1; }
 
-# ---- 机器级互斥：与 check_sqlite_suite.sh 同一把锁，避免同时压 CPU -----------
+# 机器级互斥：与 check_sqlite_suite.sh 同一把锁，避免同时压 CPU
 # 变量名必须与套件脚本一致（DCC_GATE_LOCK）：两边各用一个名字，谁覆盖了其中一个就
 # 不再互斥，而两边的注释都写着“同一把锁”。
 LOCKF=${DCC_GATE_LOCK:-${DCC_VERIFY_LOCK:-/tmp/dcc-suite-gate.lock}}
@@ -133,7 +131,7 @@ S1_SRC=$(ls "$SQ_RUN"/../src-orig/test/speedtest1.c "$SQ_RUN"/src/../test/speedt
 #
 # **必须剔除 -O 与链接器选项**：本级优化号由调用方的 `-O$L` 唯一决定。留着参照那
 # 次的 `-O2` 拼在后面，就成了「两个 -O 后者胜」⇒ 四档实际全部编成 -O2（本仓的 Lua
-# 侧刚因为同类问题补了 §2 的说明与 `repeated_opt_flag_last_wins` 用例）。
+# 侧刚因为同类问题补了 说明与 `repeated_opt_flag_last_wins` 用例）。
 # 也要剔除 `SQLITE_CKSUMVFS_STATIC` / `SQLITE_STATIC_RANDOMJSON`：那两个把注册入口
 # 改成「由调用方显式调 `sqlite3_register_*`」，而 speedtest1 不链 `ext/misc/cksumvfs.c`
 # 与 `ext/misc/random.c` ⇒ 直接 undefined reference（实测 ld 报的就是这一条）。
@@ -214,7 +212,7 @@ ensure_prereqs() {
     fi
 }
 
-# ---- Part A：select1~5.test 跑完并与 gcc 参照逐行比 -------------------------
+# Part A：select1~5.test 跑完并与 gcc 参照逐行比
 say "=== A. select*.test（testfixture，TCL 格式）==="
 say "    dcc: $DCC"
 say "    sha256: $DCC_SHA"
@@ -270,7 +268,7 @@ else
     done
 fi
 
-# ---- Part B：speedtest1 --verify 内容哈希对拍 + best-of-N 墙钟 --------------
+# Part B：speedtest1 --verify 内容哈希对拍 + best-of-N 墙钟
 say ""
 say "=== B. speedtest1（上游负载，--verify 出内容哈希）==="
 say "    testset=$TESTSETS  迭代=best-of-$ITER  负载源=$S1_SRC"
@@ -367,7 +365,7 @@ else
     say "$(printf '  %-9s -O%-2s  参照计时 best-of-%s=%s ms' "gcc" 2 "$ITER" "$ms")"
 fi
 
-# ---- Part C：家族抽样（mmap/wal/session + where/join/index）------------------
+# Part C：家族抽样（mmap/wal/session + where/join/index）
 say ""
 say "=== C. 家族抽样：mmap*/wal*/session* + where/join/index（逐字节结果行）==="
 say "    文件：$(echo $FAMILY_TESTS)"
@@ -390,7 +388,7 @@ objdir_for() { # $1=tag ⇒ stdout 对象目录；rc≠0 找不到
 }
 
 # 从 gcc 参照那次抓到 argv 里取 testfixture 的编译参数（`-o testfixture` 之前 + 尾部
-# 的 -I/-D）。不能直接用 Part B 的 BASE_FLAGS：那份剔掉了 testfixture 钩子。
+# -I/-D）。不能直接用 Part B 的 BASE_FLAGS：那份剔掉了 testfixture 钩子。
 FIX_PRE=()
 FIX_TAIL=()
 parse_fixture_argv() {
@@ -586,7 +584,7 @@ else
     fi
 fi
 
-# ---- Part D：rtree/json/star：步骤序列 + 数据库内容哈希 ---------------------
+# Part D：rtree/json/star：步骤序列 + 数据库内容哈希
 say ""
 say "=== D. speedtest1：rtree/json/star（不用 --verify：步骤序列 + .dump 内容哈希）==="
 say "    testsets=$EXTRA_TESTSETS  size=$ST_SIZE"

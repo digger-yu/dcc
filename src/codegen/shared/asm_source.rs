@@ -1,6 +1,6 @@
 // src/codegen/shared/asm_source.rs - 内联汇编源行的单一真源
 //
-// 第一性原理: 一条已经过约束解析/操作数替换的 asm 文本行, 只有四种归宿:
+// 一条已经过约束解析/操作数替换的 asm 文本行, 只有四种归宿:
 //   1. 是 dcc 能编码的指令            -> 直接进 .text 字节
 //   2. 是 dcc 编不出来的指令          -> 必须原样透传给 GAS (TU 级降级判据)
 //   3. 是 assembler directive (.globl 等) -> 不是指令, 不产字节
@@ -88,7 +88,7 @@ impl AsmIsa {
         }
     }
 
-    /// 降级粒度 (P7 基线 6 的 ISA 属性):
+    /// 降级粒度（ISA 属性）:
     ///   * 定长 ISA (aarch64/A32 arm/mips/x86_64) 逐语句分流,
     ///     已知行仍直发字节、未知行单独透传;
     ///   * 变长 ISA (riscv64 含 16/32 位压缩指令) 必须整 TU 分流,
@@ -386,7 +386,7 @@ pub fn known_mnemonics(isa: AsmIsa) -> &'static [&'static str] {
     match isa {
         // `msr`/`mrs` 曾以静默 NOP 冒充支持, 已移除 (见 known_mnemonics 一致性测试)。
         // `ld`/`st` 曾被错列为已支持, 但表里没有这两条臂 (grep 命中的是 dmb/dsb
-        // 的 domain 选项值 0xd/0xe), 已移除, 见 behavior 护栏 test。
+        // domain 选项值 0xd/0xe), 已移除, 见 behavior 护栏 test。
         AsmIsa::AArch64 => &[
             "add", "blr", "br", "clrex", "dbg", "dmb", "dsb", "fadd", "fmul", "fsub", "isb", "ld1",
             "ld1w", "mov", "movz", "mul", "nop", "ptrue", "ret", "sev", "sevl", "st1", "st1w",
@@ -484,7 +484,7 @@ impl AsmSnippet {
 ///
 /// 为什么用 trait 注入而不是每个后端自己写一遍: 旧架构里 5 个后端各有一份
 /// `encode_and_emit_asm`, 每份都在“出错还是透传”“记不记文本”上微妙不一致 ——
-/// 那正是本方案要消灭的重复。策略只保留一份 (`record_asm_stmt`),
+/// 那正是这套设计要消灭的重复。策略只保留一份 (`record_asm_stmt`),
 /// 后端只提供数据容器。
 pub trait AsmOutcomeSink {
     /// 当前 .text 写入位置 (字节)

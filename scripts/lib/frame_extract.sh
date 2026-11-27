@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# scripts/lib/frame_extract.sh —— objdump 帧口径的唯一实现（W03/W04 共用）。
+# scripts/lib/frame_extract.sh —— objdump 帧口径的唯一实现（共用）。
 #
-# 帧定义（与计划 §4.1 W03 一致）：
+# 帧定义（与一致）：
 #   帧 = 序言 push 数 × 8 + 首个 `sub rsp,<imm>`；
 #   `sub rsp,<reg>`（VLA / 动态 alloca）单列，不计入普通和；
 #   序言里的 `call __fentry__` / `__sanitizer_cov_trace_pc` / `endbr64` / `nop`

@@ -163,7 +163,7 @@ jobs:
           cp "$GCC_TREE/.config" "$DCC_TREE/.config"
           make -C "$KERNEL_DIR" O="$DCC_TREE" olddefconfig 2>&1 | tail -5
 
-      - name: W01 build gcc reference tree
+      - name: build gcc reference tree
         id: gcc-build
         run: |
           set -o pipefail
@@ -175,7 +175,7 @@ jobs:
           echo "time=$((END-START))" >> $GITHUB_OUTPUT
           echo "vmlinux_size=$(stat -c%s "$GCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
 
-      - name: W01 build dcc tree (keep gcc tree)
+      - name: build dcc tree (keep gcc tree)
         id: dcc-build
         run: |
           set -o pipefail
@@ -189,7 +189,7 @@ jobs:
           echo "time=$((END-START))" >> $GITHUB_OUTPUT
           echo "vmlinux_size=$(stat -c%s "$DCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
 
-      - name: "W02 compile perf (CI smoke: R=3, 硬基线在本地 R>=15)"
+      - name: "compile perf (CI smoke: R=3, 硬基线在本地 R>=15)"
         run: |
           set -o pipefail
           KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
@@ -201,7 +201,7 @@ jobs:
             PERF_BASELINE="$GITHUB_WORKSPACE/perf-ci.json" \
             bash scripts/kernel_perf_baseline.sh --check
 
-      - name: W03/W04 frame and stack gates
+      - name: frame and stack gates
         run: |
           set -o pipefail
           ALLOW_FRAME_WRITE=1 bash scripts/kernel_frame_baseline.sh --write \
@@ -215,7 +215,7 @@ jobs:
           bash scripts/kernel_stack_chain.sh --check \
             --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE"
 
-      - name: W05 runtime/artifact audit
+      - name: runtime/artifact audit
         run: |
           set -o pipefail
           BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit
@@ -225,14 +225,14 @@ jobs:
       - name: Build runtime initramfs
         run: bash scripts/build_runtime_initramfs.sh
 
-      - name: W06 boot gate (gate tier)
+      - name: boot gate (gate tier)
         run: |
           set -o pipefail
           VMLINUX="$DCC_TREE/vmlinux" \
             INITRD_GZ="$GITHUB_WORKSPACE/initramfs/runtime.cpio.gz" \
             bash scripts/kernel_boot_gate.sh --gate
 
-      - name: W07/W09 manifests and debug-key census
+      - name: manifests and debug-key census
         run: |
           set -o pipefail
           bash scripts/check_debug_key_census.sh
@@ -280,7 +280,7 @@ jobs:
           | DCC vmlinux Size | $DCC_VMLINUX |
           | Git SHA | ${{ github.sha }} |
 
-          W01–W07/W09 门禁已在同一次运行中执行；W06 target 档在 W40 之前不设硬门。
+          门禁已在同一次运行中执行；target 档暂不设硬门。
           EOF
 
   # perf-check job 已删除: 它的 `if: github.event_name == 'push'` 与本 workflow 唯一的

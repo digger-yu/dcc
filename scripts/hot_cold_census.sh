@@ -1,6 +1,5 @@
 #!/bin/bash
-# ===========================================================================
-# hot_cold_census.sh — computed-goto 函数的「三账 + 落脚」普查（方案 §1/§5 的判据来源）
+# hot_cold_census.sh — computed-goto 函数的「三账 + 落脚」普查（判据来源）
 #
 # 为什么不用 fn_opcode_heat.sh 出这三账：后者的区间归属是「最后一个 ≤addr 的标签」，
 # 末段把 `≥max(label)` 的冷尾一起吸进最后一个区间，于是**永远看不出 OUT 箱**。而 gcc 与
@@ -8,7 +7,7 @@
 #   entry = addr <  min(label)                        函数入口/序言
 #   hot   = min(label) ≤ addr < max(label)            被跳表指向的臂区间
 #   out   = addr ≥  max(label)                        冷尾/外置块
-# 三账之和 = full。任何机制只让 hot 降而 out 不升，就是「搬运」不是收益（方案 §7 假绿）。
+# 三账之和 = full。任何机制只让 hot 降而 out 不升，就是「搬运」不是收益（假绿）。
 #
 # 落脚口径（P0/P1 的判据，按区重置——与 blockopt 的真实语义一致）：
 #   pairs     同一地址「先存后取」且中间没再存过该地址的对数
@@ -30,7 +29,6 @@
 #   TMP=<前缀>    临时文件前缀（默认 /tmp/hcc）
 # 臂入口来源：链接后产物读跳表数值；可重定位对象里跳表项是重定位（值为 0），
 #   自动退回 `readelf -r` 取 `.text+0x…` 加数（labels_src=reloc）。
-# ===========================================================================
 set -o pipefail
 set -u
 
@@ -72,7 +70,7 @@ START=$(awk "$AWKF"'BEGIN{print h2d(ARGV[1])}' "${fs%% *}")
 SIZE=${fs##* }
 END=$((START + SIZE))
 
-# ---------- 臂入口标签 ----------
+# 臂入口标签
 labels_src=table
 info=$(readelf -sW "$BIN" | awk -v p="$PAT" '$8 ~ p && $3>0 {print $2, $3; exit}')
 : > "$TMP.labels"
@@ -97,7 +95,7 @@ fi
 
 objdump -d -M intel --no-show-raw-insn --start-address=$START --stop-address=$END "$BIN" > "$TMP.dis"
 
-# ---------- 三账 + 帧/落脚（单遍） ----------
+# 三账 + 帧/落脚（单遍）
 awk "$AWKF"'
   NR==FNR { lab[++n]=$1+0; next }
   /^[[:space:]]+[0-9a-f]+:/ {
@@ -107,7 +105,7 @@ awk "$AWKF"'
     txt=""; for(i=2;i<=NF;i++) txt=txt (i>2?" ":"") $i
     mn=txt; sub(/ .*/,"",mn)
 
-    # ---- 三账；同时按区（标签）边界重置落脚状态，与 blockopt 语义一致 ----
+    # 三账；同时按区（标签）边界重置落脚状态，与 blockopt 语义一致
     if (addr < lab[1])            entry++
     else if (addr >= lab[n])      out++
     else {
@@ -117,24 +115,24 @@ awk "$AWKF"'
       reg[lab[k]]++
     }
 
-    # ---- 操作数切分：mnemonic 之后按逗号切，允许 "QWORD PTR [x]" 这类带空格的形态 ----
+    # 操作数切分：mnemonic 之后按逗号切，允许 "QWORD PTR [x]" 这类带空格的形态
     rest=substr(txt, length(mn)+1); sub(/^ +/,"",rest)
     gsub(/  +/," ",rest)
     nc=split(rest, raw, ",")
     for(q=1;q<=nc;q++){ sub(/^ +/,"",raw[q]); sub(/ +$/,"",raw[q]) }
 
-    # ---- 寄存器写时刻（cmp/test/call/ret/push 不写目的号；lea 会写）----
+    # 寄存器写时刻（cmp/test/call/ret/push 不写目的号；lea 会写）
     touched=0
     if (nc>=1 && raw[1] !~ /\[/ && raw[1] !~ /^0x/ && raw[1] !~ /^PTR/ &&
         mn !~ /^(cmp|test|call|ret|push)$/) { wr[nrm(raw[1])]=addr; touched=1 }
 
-    # ---- 内存操作数解析 ----
+    # 内存操作数解析
     dm=""; sm=""; dmem=0; smem=0
     if (nc==2) {
       if (raw[1] ~ /\[/) { dmem=1; dm=raw[1] } else if (raw[2] ~ /\[/) { smem=1; sm=raw[2] }
     }
 
-    # ---- 落脚配对：同一地址「先存后取」且中间没再存过该地址 ----
+    # 落脚配对：同一地址「先存后取」且中间没再存过该地址
     #     pure   = 存进去的源寄存器在取出前没被改写 ⇒ remat/直传可消
     #     reused = 源寄存器被覆写 ⇒ 槽必须真分配
     if (mn ~ /^(mov|movzx|movsx|cmov)/ || (mn ~ /^(add|sub|and|or|xor)$/ && dmem)) {
@@ -152,7 +150,7 @@ awk "$AWKF"'
       }
     }
 
-    # ---- 「值来自内存」追踪：载入、lea、以及它们的复制都会染上地址性 ----
+    # 「值来自内存」追踪：载入、lea、以及它们的复制都会染上地址性
     #      as_base 的语义就是「刚从内存取出来的值又被当基址用」，即地址中转。
     if (mn=="lea" && nc==2) from_mem[nrm(raw[1])]=1
     else if (mn ~ /^(mov|movzx|movsx|cmov)/ && nc==2) {
@@ -163,7 +161,7 @@ awk "$AWKF"'
     }
     else if (touched) from_mem[nrm(raw[1])]=0
 
-    # ---- 任何内存操作数：位移宽度普查 + 「取出即作基址」判定 ----
+    # 任何内存操作数：位移宽度普查 + 「取出即作基址」判定
     for(q=1;q<=nc;q++) if (raw[q] ~ /\[/) {
       mk=parsemem(raw[q]); split(mk, e, "|")
       b=e[1]; dp=e[4]+0
@@ -223,7 +221,7 @@ awk "$AWKF"'
   function nsort(m,   i,j,t){ for(i=2;i<=m;i++){ t=v[i]; j=i-1; while(j>=1 && v[j]+0<t+0){ v[j+1]=v[j]; j-- } v[j+1]=t } }
 ' "$TMP.labels" "$TMP.dis"
 
-# ---------- 臂明细（条数降序） ----------
+# 臂明细（条数降序）
 awk "$AWKF"'
   NR==FNR { lab[++n]=$1+0; next }
   /^[[:space:]]+[0-9a-f]+:/ {

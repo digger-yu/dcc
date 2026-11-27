@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/ci-trigger.sh
-# 第一性原理: 不浪费时间手敲命令
-# suckless: 5 行执行, 错误立刻退出 (set -e)
+# 不浪费时间手敲命令
+# 5 行执行, 错误立刻退出 (set -e)
 
 set -euo pipefail
 

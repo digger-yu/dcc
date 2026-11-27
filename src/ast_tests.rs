@@ -102,7 +102,7 @@ fn packed_struct_size_uses_observed_alignment() {
     assert_eq!(ty.size(), 5);
 }
 
-// ===== QualifierFlags 测试 =====
+// QualifierFlags 测试
 
 #[test]
 fn qualflags_default_is_empty() {
@@ -173,7 +173,7 @@ fn qualflags_display_empty_is_blank() {
     );
 }
 
-// ===== QualType 测试 =====
+// QualType 测试
 
 #[test]
 fn qualtype_new_wraps_type_with_no_quals() {

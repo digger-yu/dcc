@@ -1,16 +1,16 @@
-// src/ssa/liveness.rs —— 逐点活性与干涉表（P12 Phase 5.1 的数据地基）。
+// src/ssa/liveness.rs —— 逐点活性与干涉表。
 //
-// 为什么要有它：`docs/p12-physreg-spill-design.md` §3 的 H2 说得很具体 —— 「把
-// caller-saved 纳进来需要的是一张真正的干涉表（哪个值在哪段代码上活到哪个号上）」，
-// 而 P12-A 今天只有基名的 `[最早, 最晚]` 粗区间，且那个区间**只用来排序**，不参与
+// `docs/p12-physreg-spill-design.md` 说得很具体：把 caller-saved 纳进来需要的是一张
+// 真正的干涉表（哪个值在哪段代码上活到哪个号上），
+// 而今天只有基名的 `[最早, 最晚]` 粗区间，且那个区间**只用来排序**，不参与
 // 「能不能共用一个号」的判断（`regalloc::plan_for` 里那条「一个号只给一个变量」的
-// 实测判据）。没有干涉数据，溢出决策与寄存器共用都只能靠猜 —— §7.20 记的那条
+// 实测判据）。没有干涉数据，溢出决策与寄存器共用都只能靠猜 —— 记的那条
 // `char16_t/char32_t` 共用 %rbx 导致 -O2 rc=3 的错值，正是「用粗区间当干涉」的代价。
 //
 // 本模块只做**事实**（谁和谁同时活着），不做决策：分配策略、代价模型、spill 选择都在
 // `regalloc.rs`。层次因此是清楚的：这里回答「活着吗」，那里回答「给谁」。
 //
-// 不做的事（设计 §1 非目标）：图着色、分裂合并、coalescing。干涉图是它们的输入，
+// 不做的事（非目标）：图着色、分裂合并、coalescing。干涉图是它们的输入，
 // 不是它们本身。
 
 use crate::ssa::cfg::{ordered_block_names, term_succs_pub};
@@ -51,7 +51,7 @@ impl Interference {
     /// 两个基名之间是否存在**一对不冲突的版本**。这是个**弱**判据：它只回答「两者能否
     /// 在时间上错开」，**不能**用来判定「两者可以共用一个号」（那要下面的
     /// `ranges_disjoint`）。混用会高估收益 —— 本仓在第一版归属度量上就是这么错的
-    /// （见设计 §11.9 的订正）。它仍然有用：回答「同基名的不同版本能不能拿到不同的家」，
+    /// （见的订正）。它仍然有用：回答「同基名的不同版本能不能拿到不同的家」，
     /// 那件事确实只需一对不重叠的版本 + 分裂成两个真局部。
     pub fn bases_have_disjoint_pair(&self, a: &[String], b: &[String]) -> bool {
         a.iter().any(|x| b.iter().any(|y| !self.interferes(x, y)))
@@ -60,7 +60,7 @@ impl Interference {
     /// **共用一个号的真正条件**：两边的全部版本两两都不干涉（∀，不是 ∃）。
     ///
     /// 为什么必须全量：一个基名在重建后是**一个**格子（家对它是全程唯一的），所以只要
-    /// 它任一版本与对方任一版本同时活着，共用就会覆盖其中一个 —— 那正是 §7.20 实测过的
+    /// 它任一版本与对方任一版本同时活着，共用就会覆盖其中一个 —— 那正是 实测过的
     /// `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 的形状。
     pub fn ranges_disjoint(&self, a: &[String], b: &[String]) -> bool {
         a.iter().all(|x| b.iter().all(|y| !self.interferes(x, y)))
@@ -124,7 +124,7 @@ pub fn compute(func: &Function) -> Interference {
     // 为什么需要：`InstKind::PreservedDecl` 的初始化式在重建时原样回填进
     // `Decl::Var`（`rebuild.rs` 的 `items.push(BlockItem::Decl(Decl::Var(var.clone())))`），
     // 发射期是按**基名**查家取值的 —— 这条路径上根本没有 SSA use 边。
-    // 实测形状（报告 §5.38）：内核 `call_netdevice_notifiers` 的
+    // 实测形状：内核 `call_netdevice_notifiers` 的
     // `struct netdev_notifier_info info = { .dev = dev, .extack = extack };`
     // 两个内联形参在 IR 里只有定义、没有读者 ⇒ `Interference` 判它们互不干涉 ⇒
     // 同一个号槽发出 %r12 两次，`.dev` 读到被 `.extack`（NULL）覆盖后的值，
@@ -368,7 +368,7 @@ pub fn compute(func: &Function) -> Interference {
 /// `versions_of_base` 返回空集，而 `ranges_disjoint(&[cv], &[])` 对空集 `.all()` 恒为
 /// true（空真）—— 于是「与参数不相交」被空集冒充成立，候选变量就能复用参数正占着的号，
 /// 即便两者生命周期重叠，最终参数被覆盖、调用实参拿到错值（Lua `luaD_closeprotected`
-/// 的 `luaD_rawrunprotected(L, _, _)` 三实参塌缩即此形状）。参数自入口起就活，必须参与
+/// `luaD_rawrunprotected(L, _, _)` 三实参塌缩即此形状）。参数自入口起就活，必须参与
 /// ∀ 不干涉判定。
 pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -396,7 +396,7 @@ pub fn versions_of_base(func: &Function, base: &str) -> Vec<String> {
     out
 }
 
-/// 某个基名的活区间是否**跨过一次 call**（Phase 5.1 前置三的收益面度量）。
+/// 某个基名的活区间是否**跨过一次 call**。
 ///
 /// 只用于度量与用例，不进任何分配决策：它回答的是「如果允许把 caller-saved 号发当家，
 /// 需要保存通道的占多少、不需要的占多少」。口径与 `compute` 一致：同一个
@@ -536,7 +536,7 @@ mod tests {
 
     /// 最强的结构不变式：**同一条指令的 def 与它的每一个 use 必须互为冲突**；
     /// phi 的 dest 与它的 incoming 也一样。漏一条就是「两个同时活着的值被认为可共用
-    /// 一个号」—— §7.20 那条 `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 正是这个形状。
+    /// 一个号」—— 那条 `c16`/`c32` 共用 %rbx 导致 -O2 rc=3 正是这个形状。
     /// 在多份真实源上跑：它偷不了，任何一块漏算都会被抓到。
     #[test]
     fn def_and_its_uses_always_conflict() {
@@ -608,9 +608,9 @@ mod tests {
         );
     }
 
-    /// §7.20 那条实测错值的形状（`char16_t c16` / `char32_t c32`）：干涉表必须能
-    /// 认出它们**不同时活着**。今天 P12-A 靠「一个号只给一个变量」的 blanket 规则
-    /// 回避了这个判断；Phase 5 要放开规则，判据就得先在这里立住。
+    /// 那条实测错值的形状（`char16_t c16` / `char32_t c32`）：干涉表必须能
+    /// 认出它们**不同时活着**。今天靠「一个号只给一个变量」的 blanket 规则
+    /// 回避了这个判断；要放开规则，判据就得先在这里立住。
     #[test]
     fn short_lived_char_pairs_are_detected_as_disjoint() {
         let func = ssa_of(
@@ -663,7 +663,7 @@ mod tests {
     }
 
     /// `spans_call` 的「跨」必须是真跨：变量定义在 call 前、最后使用在 call 后。
-    /// 这个度量直接决定前置三的收益面，算错就会把设计带倒。
+    /// 这个度量直接决定 store/load 通道的收益面，算错就会把设计带倒。
     ///
     /// 注意形状：`v` 的定义**故意不取常量** —— `int v = 42` 会被 GVN 折掉，SSA 里根本
     /// 没有 `v` 的版本（下一跳用例把这个行为钉住：无版本 ⇒ 报 false，因为没有任何地方

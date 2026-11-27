@@ -1,6 +1,6 @@
 // src/tokens.rs - 词法分析
-// 第一性原理: 词法是"字符流"到"语义单元"的映射,不是"语法"。
-// suckless 准则: 词法状态机尽可能少。关键字/标识符/数字/字符串/符号,五大类。
+// 词法是"字符流"到"语义单元"的映射,不是"语法"。
+// 词法状态机尽可能少。关键字/标识符/数字/字符串/符号,五大类。
 // 关键字采用排序表 + 二分查找识别 (O(log N) 比较, 替代长 match 链)。
 
 use crate::diagnostics::Span;
@@ -88,15 +88,13 @@ fn keyword_lookup(text: &str) -> TokKind {
         .unwrap_or(TokKind::Ident)
 }
 
-// ============================================================================
-// char_class: 单字节 ASCII 字符分类查表 (Phase 3 优化基础)
-// ============================================================================
-// 第一性原理: 词法状态机在每次 next_tok 起始处都要识别字符类别 (空白 /
+// char_class: 单字节 ASCII 字符分类查表
+// 词法状态机在每次 next_tok 起始处都要识别字符类别 (空白 /
 //   字母 / 数字 / 标点 / 引号 ...). 原实现直接调用 `is_ascii_*` 系列函数,
 //   每次都进行若干分支比较. 用 256 字节查表代替之: 单次数组索引 + 表项比对,
 //   在热路径上分支数显著下降.
 //
-// suckless 准则: 不引入第三方依赖; 256 字节静态表 + const fn 即可; 编译期
+// 不引入第三方依赖; 256 字节静态表 + const fn 即可; 编译期
 //   求值, 运行时零成本. 表项 0..=7 对应 8 类; 用 u8 表示足够, 占 1 字节.
 //
 // 类别编号:
@@ -222,7 +220,7 @@ pub enum TokKind {
     KwContinue,
     KwReturn,
     KwGoto,
-    KwIfDefFake, // 后者用于 #ifdef 兼容 (M0 不解析)
+    KwIfDefFake, // 后者用于 #ifdef 兼容 (不解析)
     KwStatic,
     KwExtern,
     KwConst,
@@ -249,7 +247,7 @@ pub enum TokKind {
     KwUInt128,    // __uint128_t
     KwSizeof,
     KwAlignof,
-    KwDecltype, // decltype  (C++11 类型推导, M17.0)
+    KwDecltype, // decltype  (C++11 类型推导)
     // 符号
     LParen,
     RParen,
@@ -296,7 +294,7 @@ pub enum TokKind {
     MinusMinus,
     Arrow,    // ->
     Dot,      // .
-    DotStar,  // .*   (C++ 成员指针访问, M17.0)
+    DotStar,  // .*   (C++ 成员指针访问)
     Ellipsis, // ...
     Hash,     // #
     // 特殊
@@ -1289,13 +1287,11 @@ impl<'a> Lexer<'a> {
     }
 }
 
-// ============================================================================
-// Phase 2: 紧凑词法单元 (interned + arena) — 与现有 Tok 并存, 不替换.
-// ============================================================================
-// 第一性原理: 现 Tok 携带 String + Span, 单 token 24+ 字节.
+// 紧凑词法单元 (interned + arena) — 与现有 Tok 并存, 不替换.
+// 现 Tok 携带 String + Span, 单 token 24+ 字节.
 //   编译器单次 parse 数十万 token, 内存压力 + cache miss 显著.
 //   紧凑表示: 用 SymbolId (4B) 取代 String, 用 arena 索引代替逐 token 分配.
-// suckless 准则: 不引入第三方 intern crate; arena 是普通 Vec; 生命周期 'static
+// 不引入第三方 intern crate; arena 是普通 Vec; 生命周期 'static
 //   是符号池驻留字符串的简化 (id 解析需借助外部 Interner).
 //
 // 与现有 `Tok` 的关系:
@@ -1685,7 +1681,7 @@ mod tests {
     }
 }
 
-// char_class 查表正确性单元测试. 这些断言锁定了 Phase 3 优化路径上
+// char_class 查表正确性单元测试. 这些断言锁定了优化路径上
 // 字符分类的核心不变量; 任何对分类表的改动都必须经过此模块验证.
 #[cfg(test)]
 mod char_class_tests {

@@ -53,7 +53,7 @@ fn find_use_site(func: &Function, name: &str) -> Option<(String, usize)> {
 /// phi 读的合成临时值不是「无人读」，而是**那个槽的初始化**：把它的定义当内联丢掉，
 /// 槽就再也没人写过 —— 静默读未初始化，不是编译错误。
 ///
-/// 实测形状（P16 轮转 phi 造的）：`tests/fixtures/opt/ssa_pipe_chain.c::chain_load4`
+/// 实测形状（轮转 phi 造的）：`tests/fixtures/opt/ssa_pipe_chain.c::chain_load4`
 /// 与 `tests/fixtures/opt/ssa_pipe_rotation.c::rot_load4` 这类依赖载入链 ——
 /// prologue 的最后一条 `_tbin_4 = a & 7` 只被 kernel 头的轮转 phi 读，丢掉后第一轮
 /// `_tidx_9 = idx[_tbin_4]` 读到 0，-O2 得 372 而 gcc 四档都是 375。
@@ -181,7 +181,7 @@ fn addr_fold_enabled() -> bool {
     })
 }
 
-/// 阶段2 尾项：地址临时值就地内联的**唯一豁免窗口**（真正的折叠动作在
+/// 地址临时值就地内联的**唯一豁免窗口**（真正的折叠动作在
 /// `expr_rebuild::fold_direct_named_access`，这里只决定「敢不敢把 `AddrOf` 交出去」）。
 ///
 /// `is_addr_producer` 的禁令对它成立的那些父级（按指针**值**做算术、再套一层取址、当
@@ -248,7 +248,7 @@ fn addr_temp_folds_at_sole_memop(
 /// 不放开时地址会落进一个栈槽: 内核 `call *%[opptr]`（`"m"(pv_ops.op)`）被编成
 /// `lea pv_ops+off(%rip),%rax; mov %rax,-N(%r13); mov -N(%r13),%rbx; call *(%rbx)`
 /// (`40 ff 13`), 而 x86 alternatives 的 `alt_replace_call()` 只认 `ff 15 disp32`
-/// (instrlen==6), boot 在 `arch/x86/kernel/alternative.c:558` 直接 BUG()（§5.32）。
+/// (instrlen==6), boot 在 `arch/x86/kernel/alternative.c:558` 直接 BUG()。
 fn asm_mem_operand_addr(func: &Function, ssa_name: &str) -> bool {
     addr_feeds_asm_mem(func, ssa_name, 0)
 }
@@ -414,7 +414,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             let side_effect_unused = use_count == 0 && inst_unremovable(&inst.kind);
             // C++ 零成本 EH: 受保护调用与落地垫序言**永不内联**。
             // 内联等于把定义点丢掉、在使用处重算: 前者会让 LSDA 里登记
-            // 的地址区间指向一条不存在的调用指令 (异常找不到帧), 后者会
+            // 地址区间指向一条不存在的调用指令 (异常找不到帧), 后者会
             // 让落地垫序言不再是一条独立语句 (rax/rdx 被覆盖)。
             let is_eh_pinned =
                 matches!(inst.kind, InstKind::Invoke { .. } | InstKind::EhLandingPad { .. });
@@ -422,10 +422,10 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
             // `Expr::AddrOf{ .. }`，把它就地塞进任一父表达式都会让地址语义漂移（父级按
             // 指针值重算步长 / 再包一层取址）。保留成真实临时变量后，消费方走 codegen 的
             // 「载入指针值再按其类型偏移」分支，语义无歧义。代价只是多一个栈槽，不改变值。
-            // 唯一豁免见 `addr_temp_folds_at_sole_memop`（P13 阶段2 尾项）：紧邻的
+            // 唯一豁免见 `addr_temp_folds_at_sole_memop`：紧邻的
             // `*(&sym)=v` / `x=*(&sym)` 还原成对 `sym` 的直接访问，地址临时值连同它的
             // 栈槽与那条落槽写一起消失；内联汇编的内存操作数是第二个豁免
-            // （`asm_mem_operand_addr`，§5.32）。
+            // （`asm_mem_operand_addr`）。
             let addr_operand_pinned = is_addr_producer(&inst.kind)
                 && !addr_temp_folds_at_sole_memop(func, &ssa_name, bb_name, idx, &inst.kind)
                 && !asm_mem_operand_addr(func, &ssa_name);
@@ -459,7 +459,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
                     inst_to_expr_resolved(&inst.kind, &subst, &inst.span, func, inst.dest.as_ref());
                 // （这里曾加过一道「展开表达式的类型必须等于 dest 类型才内联」的守卫；
                 // 实测它不是必需的：-O2 丢 `__seg_gs` 的真因在 `ast_gvn::coalesce_block`
-                // 的类型判据（见那里的说明），修完之后它只会把 C++ 降级里大量合法的
+                // 类型判据（见那里的说明），修完之后它只会把 C++ 降级里大量合法的
                 // 类型转换拷贝阻挡在链式内联之外，实测表现为 `g + 6 - g` 算错。)
                 subst.insert(ssa_name.clone(), Some(resolved));
                 if let Some(info) = chain {
@@ -491,7 +491,7 @@ pub(super) fn plan_inlined_temps(func: &Function) -> InlinePlan {
 ///
 /// 实测 (`tests/fixtures/opt/lazy_guard_and.c::land_addr`, -O2/-O3 SIGSEGV, 而 -O0/-O1
 /// 与 gcc 四档都对): `if( pl && pl->nExpr > db->aLimit[5] && !nested )` 里 `db->aLimit`
-/// 的基址先落进 `-0x58(%r13)`、比较结果落进 `-0x60(%r13)`, 而 `test %rax,%rax / je`
+/// 基址先落进 `-0x58(%r13)`、比较结果落进 `-0x60(%r13)`, 而 `test %rax,%rax / je`
 /// (pl 的非空判断) 直到它们**之后**才发, `pl==0` 时 `movslq (%rax)` 打空。同一条式子改成
 /// `> 5`、改成 `aLimit[5] < ...`(操作数互换)、改成嵌套 if 都不犯 —— 犯不犯取决于内联窗口
 /// 里是否恰好卡进一条 `MemberAddr` 的定义 (`is_addr_producer` 的政策让那种临时值永不内联),

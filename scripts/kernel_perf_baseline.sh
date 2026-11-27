@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/kernel_perf_baseline.sh —— 跨 PR 编译性能基线（W02）。
+# scripts/kernel_perf_baseline.sh —— 跨 PR 编译性能基线。
 #
 # 与 `perf_pass_stats.sh` 的分工：后者是 pass 级诊断（-O2 vs -O1 的命中率/耗时），
 # 本脚本是**跨 PR 基线**：固定 6 个内核 `.i`，轮内配对测 -O0/-O1/-O2 墙钟与峰值 RSS，
@@ -17,7 +17,7 @@
 #   KERNEL_DIR  内核源码树，默认 /root/linux-7.1
 #   BUILD       O= 构建树，默认 /root/build-7.1-all
 #   DCC         待测编译器，默认 target/release/dcc（无则 bin/dcc-kernel）
-#   R           轮数，默认 15（W02 要求 R≥15；--check 也接受更大的 R）
+#   R           轮数，默认 15（要求 R≥15；--check 也接受更大的 R）
 #   STRICT=1    基线/输入缺失时 FAIL（默认 SKIP）
 #   PERF_PASS_STATS=1  调用既有 scripts/perf_pass_stats.sh 做 pass 级聚合（默认开）；
 #                      它会对同样 6 个 TU 的 .o 做 rm -f + 两个档位重建（KCFLAGS），
@@ -46,7 +46,7 @@ TIME_BIN="${TIME_BIN:-/usr/bin/time}"
 RUN_ID="${PERF_RUN_ID:-$(date +%Y%m%dT%H%M%S)}"
 PASS_STATS_DIR=""
 INPUT_FILTER="${PERF_INPUT_FILTER:-}"
-# W45：`--check` 把 W44 的 per-TU RSS 预算接成回归门。4096 MB 是**保守**阈值：
+# `--check` 把的per-TU RSS 预算接成回归门。4096 MB 是**保守**阈值：
 # 正常内核 TU 的峰值 RSS 远低于它（本机实测大 TU 约 1–2 GB），越过就说明某条
 # pass 把整树复制/重跑了，没必要等到 OOM。仅在 `--check` 里打开，日常编译
 # （DCC_MAX_RSS_MB 默认 0=关）不受影响。
@@ -68,7 +68,7 @@ usage() {
 [[ $# -gt 0 ]] || usage
 MODE="$1"
 
-# ---------------------------------------------------------------- 输入清单 ----
+# 输入清单
 read_manifest() {
     [[ -f "$MANIFEST" ]] || { echo "FATAL: 缺输入清单 $MANIFEST" >&2; exit 2; }
     grep -v '^[[:space:]]*#' "$MANIFEST" | grep -v '^[[:space:]]*$'
@@ -105,7 +105,7 @@ refresh_inputs() {
     ok "输入清单已刷新：$MANIFEST"
 }
 
-# --------------------------------------------------------------- 能力探测 ----
+# 能力探测
 # RSS 通道有两条：GNU time 的 `-v`（权威）与 python3 的 RUSAGE_CHILDREN
 # （本机没有 /usr/bin/time 时的替代；每档只起一个子进程，ru_maxrss 就是这一档的峰值）。
 # 两者都拿不到才报 missing —— 否则基线永远停在 UNMEASURED，--check 只会 SKIP。
@@ -114,8 +114,8 @@ rss_capability() { # 输出 capable|missing-time|not-implemented
         echo "missing-time"
         return
     fi
-    # W44 起 dcc 已实现 DCC_MAX_RSS_MB（能力探测为真）；W45 才把它接成 --check
-    # 的回归门。字符串表/源码任一命中即视为 capable（便于未重编二进制的树）。
+    # 起 dcc 已实现 DCC_MAX_RSS_MB（能力探测为真）；才把它接成 --check
+    # 回归门。字符串表/源码任一命中即视为 capable（便于未重编二进制的树）。
     if strings "$DCC" 2>/dev/null | grep -q 'DCC_MAX_RSS_MB'; then
         echo "capable"
     elif grep -rqs 'DCC_MAX_RSS_MB' "$DCC_REPO/src"; then
@@ -127,9 +127,9 @@ rss_capability() { # 输出 capable|missing-time|not-implemented
 
 sha256_of() { [[ -f "$1" ]] && sha256sum "$1" | awk '{print $1}' || echo "-"; }
 
-# W36 代码尺寸护栏：内联后 `.text` 段字节数。
+# 代码尺寸护栏：内联后 `.text` 段字节数。
 # 内联换取运行时的代价全记在这里——判据是「不超过基线 1.05×」，超了收 `cost_limit`
-# （见方案 §4.6 W36），不回退整个功能。只用 binutils 的 `size`（脚本已有 objdump
+# （见），不回退整个功能。只用 binutils 的 `size`（脚本已有 objdump
 # 依赖，同族工具），取不到就记 `-`（不因缺工具改变别的读数）。
 text_size_of() { # $1=object -> bytes|-
     local f="$1" n
@@ -141,7 +141,7 @@ text_size_of() { # $1=object -> bytes|-
     echo "${n:--}"
 }
 
-# ------------------------------------------------------------------ 测量 -----
+# 测量
 # 单轮单档：输出 "<ns>\t<rss_kb|SKIP>\t<rc>\t<text_bytes|->" 到 stdout。
 # 时间从进程启动前量到退出后；python3 通道在子进程前后各取一次 monotonic_ns，
 # 不含解释器启动开销。
@@ -184,7 +184,7 @@ PY
         t1=$(date +%s%N)
     fi
     if [[ "$rc" != 0 ]]; then
-        # W45：RSS 预算越限（W1018）是**门禁级**失败，不能被当成「该档编译失败、
+        # RSS 预算越限（W1018）是**门禁级**失败，不能被当成「该档编译失败、
         # 跳过判据」—— 后者会让真正的内存回归静默变绿。
         if grep -q 'W1018' "$err" 2>/dev/null; then
             echo "RSS_OVER"
@@ -273,7 +273,7 @@ measure_all() {
     done < <(read_manifest)
 }
 
-# ---------------------------------------------------------- JSON 写/比较 -----
+# JSON 写/比较
 write_json() { # $1=run_dir $2=out_json $3=status
     local run_dir="$1" out="$2" status="${3:-MEASURED}"
     local dcc_sha config_sha manifest_sha cap
@@ -473,7 +473,7 @@ sys.exit(1 if fails else 0)
 PY
 }
 
-# ------------------------------------------------------------------ 主流程 ---
+# 主流程
 case "$MODE" in
     --refresh-inputs) refresh_inputs ;;
     --write)
@@ -546,7 +546,7 @@ case "$MODE" in
         fi
         ;;
     --check)
-        # W45：把 per-TU RSS 预算接成回归门（默认 4096 MB，可用 PERF_MAX_RSS_MB 改）。
+        # 把 per-TU RSS 预算接成回归门（默认 4096 MB，可用 PERF_MAX_RSS_MB 改）。
         # `DCC_MAX_RSS_MB_ABORT=1` 让超限直接失败，`measure_once` 再把 W1018 认出来
         # 升级成 FAIL；只 alert 不 abort 的话，编译照常产出，`--check` 依旧会绿。
         export DCC_MAX_RSS_MB="${DCC_MAX_RSS_MB:-$PERF_MAX_RSS_MB}"

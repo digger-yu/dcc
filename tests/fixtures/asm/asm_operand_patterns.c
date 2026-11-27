@@ -1,4 +1,4 @@
-// Phase 2: 操作数模式补全测试
+// 操作数模式补全测试
 // 编译: dcc -c -o /dev/null asm_operand_patterns.c
 // 预期: stderr 不包含 "emitted as nop"
 

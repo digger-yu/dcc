@@ -1,5 +1,5 @@
 //! emit/expr/float.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -146,7 +146,7 @@ impl Codegen {
         // jns .done (非负 → 正确)
         self.jmp_rel32(&l_done, JumpKind::Jns);
 
-        // --- 溢出路径: 原值 > INT64_MAX ---
+        // 溢出路径: 原值 > INT64_MAX
         // 加载 2^63 浮点常量到 xmm1.
         // 注意: movq 将 GPR 64 位内容解释为 double 位模式,
         // 所以不能直接加载 float 32 位模式 (会被误解释为极小 double).
@@ -177,7 +177,7 @@ impl Codegen {
         // 加 2^63 整数校正
         self.mov_imm(scratch, 0x8000000000000000u64 as i128);
         // add dst, scratch: 01 /r (dst = r/m, scratch = reg)
-        // P11: 收敛到 AluRm{Add, B64, dst, scratch}.
+        // 收敛到 AluRm{Add, B64, dst, scratch}.
         {
             let insn = Insn::new(
                 crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -262,7 +262,7 @@ impl Codegen {
     }
     pub(crate) fn emit_truncate_to_unsigned(&mut self, dst: u8, target_ty: &Type) {
         // `_Bool` 不是「无符号 1 字节整数」：C11 6.3.1.2p1 要求归一化为 `(value != 0)`，
-        // 按宽度取低字节会把 0x200（以及任何 256 的倍数）变成 0（§5.30）。
+        // 按宽度取低字节会把 0x200（以及任何 256 的倍数）变成 0。
         // 与 `gen_int_narrow_cast` / `reduce_assign_value_to_lvalue` 共用同一个真源。
         if matches!(target_ty, Type::Bool) {
             self.emit_normalize_bool(dst);
@@ -367,7 +367,7 @@ impl Codegen {
                         },
                         &[],
                     ));
-                    // P11: 收敛到 AluRm{Or, B32, rcx, rdx}.
+                    // 收敛到 AluRm{Or, B32, rcx, rdx}.
                     {
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -427,7 +427,7 @@ impl Codegen {
                         isz as i32,
                     )); // mov rdx, [rax+isz]
                     self.mov_imm(0, 0x7FFF_FFFF_FFFF_FFFFi128); // rax = 符号掩码
-                                                                // P11: 收敛到 AluRm{And, B64, rcx, rax} / {And, B64, rdx, rax} / {Or, B64, rcx, rdx}.
+                                                                // 收敛到 AluRm{And, B64, rcx, rax} / {And, B64, rdx, rax} / {Or, B64, rcx, rdx}.
                     {
                         let mk = |d: u8, s: u8, op: crate::codegen::x86_64::opcode::AluOp| {
                             Insn::new(
@@ -637,7 +637,7 @@ impl Codegen {
         // jns .pos (bit63=0 → 正数, 直接转换)
         self.jmp_rel32(&l_pos, JumpKind::Jns);
 
-        // --- bit63=1: 值 >= 2^63 ---
+        // bit63=1: 值 >= 2^63
         // shr dst, 1: 无符号除以 2 (清除 bit63)
         self.emit_insn(&Insn::new(
             crate::codegen::x86_64::opcode::X86_64Opcode::Shift {
@@ -663,7 +663,7 @@ impl Codegen {
         }
         self.jmp_rel32(&l_done, JumpKind::Jmp);
 
-        // --- .pos: 正数路径 ---
+        // .pos: 正数路径
         self.label(&l_pos);
         if is_double {
             self.emit_insn(&Insn::cvt2sd_reg(true, SimdWidth::SD, 0, dst));
@@ -674,7 +674,7 @@ impl Codegen {
         self.label(&l_done);
     }
     pub(crate) fn emit_xmm_rax_disp(&mut self, pfx: u8, xmm: u8, off: i64) {
-        // movss/movsd xmm, [rax+off]. P11 Bucket AC: 收敛到 simd_mov_mem_base.
+        // movss/movsd xmm, [rax+off]. 收敛到 simd_mov_mem_base.
         // pfx: F3=SS (movss), F2=SD (movsd).
         let width = if pfx == 0xF3 {
             crate::codegen::x86_64::opcode::SimdWidth::SS
@@ -954,7 +954,7 @@ impl Codegen {
         ));
         // 现在 xmm0=左, xmm1=右 → xmm0 op xmm1 = 左 op 右
         // 执行运算
-        // xmm0 op xmm1 -> xmm0. P11 Bucket AC: 收敛到 simd_arith_reg.
+        // xmm0 op xmm1 -> xmm0. 收敛到 simd_arith_reg.
         let (arith_op, width, mnem): (
             crate::codegen::x86_64::opcode::SimdArithOp,
             crate::codegen::x86_64::opcode::SimdWidth,
@@ -1014,7 +1014,7 @@ impl Codegen {
     fn gen_float_cmp(&mut self, op: BinOp, ty: &Type) {
         let is_float = matches!(ty, Type::Float);
         // xmm0 = 左操作数, xmm1 = 右操作数
-        // P11 Bucket AC: 收敛到 simd_arith_reg{Ucomi/Comi}.
+        // 收敛到 simd_arith_reg{Ucomi/Comi}.
         let width = if is_float {
             crate::codegen::x86_64::opcode::SimdWidth::SS
         } else {
@@ -1077,7 +1077,7 @@ impl Codegen {
         let borrowed = pf.is_none();
         // `is_free(3)` 只说明**本函数还没占用** rbx，不说明写它安全：rbx 是
         // callee-saved，写它就得在序言保存、尾声恢复。`is_free(1)`/`is_free(2)`
-        // 的 rcx/rdx 是 caller-saved，才可以不登记直接用。
+        // rcx/rdx 是 caller-saved，才可以不登记直接用。
         //
         // 这里曾漏了这一条：nosave 捷径把 binop 对 rbx 的占用去掉后，`is_free(3)`
         // 经常为真，`setnp %bl` 直接踩掉调用方的 rbx。实测 `va_arg` 聚合夹具在
@@ -1217,7 +1217,7 @@ impl Codegen {
         let off = self.string_pool[&key_bytes];
         // movupd xmm0, [RIP + disp32]  (66 0F 10 05 disp32)
         //
-        // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家 S4），
+        // 起始 pc 在发射后取：发射入口可能在本条之前插入存出（区内家），
         // 发射前拿的 `pos()` 会被推前，补丁落到上一条中间。
         if let Some(at) = self.emit_insn_head(&Insn::raw_with_gas(
             &[0x66, 0x0F, 0x10, 0x05, 0, 0, 0, 0],
@@ -1263,7 +1263,7 @@ impl Codegen {
         let is_float = matches!(effective_ty, Type::Float);
         if is_float {
             // float: movss [r13+off], xmm0 → F3 49 0F 11 45 off
-            // P9 方案 C: 走统一 helper, 一次发射完整指令.
+            // 走统一 helper, 一次发射完整指令.
             self.emit_xmm_r13_disp(0xF3, 0x11, 0, off);
         } else {
             // double: movsd [r13+off], xmm0 → F2 49 0F 11 45 off
@@ -1447,7 +1447,7 @@ impl Codegen {
             return;
         }
         // movaps xmm_dst, xmm_src (0F 28 mod=11).
-        // P11 Bucket AC: 收敛到 movaps_xmm.
+        // 收敛到 movaps_xmm.
         self.emit_insn(&Insn::movaps_xmm(dst, src));
     }
     pub(crate) fn try_gen_fp_contract(&mut self, op: BinOp, l: &Expr, r: &Expr, dst: u8) -> bool {

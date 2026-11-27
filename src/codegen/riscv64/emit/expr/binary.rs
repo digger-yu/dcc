@@ -36,7 +36,7 @@ impl Riscv64Codegen {
                 self.emit_beq(12, 10, 8); // skip
                 self.li_a0(0);
             },
-            // M7 修复: 真 div/divu/rem/remu 替代 0 (RV64M 扩展)
+            // 真 div/divu/rem/remu 替代 0 (RV64M 扩展)
             // binop_a0_a1 之前已把 a0=left, a1=right
             // 编码 (rd=a0, rs1=a0, rs2=a1):
             //   div  : 0x02B54033   (有符号除)

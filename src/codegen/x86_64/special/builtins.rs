@@ -1,5 +1,5 @@
 //! special/builtins.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -331,7 +331,7 @@ impl Codegen {
                 self.gen_expr(&args[1], 6);
                 self.emit_cas_loop(sz, |cg, s| {
                     cg.emit_and_rdx_rsi(s);
-                    // P11 Bucket L: not dl/dx/edx/rdx via UnaryRm::Not.
+                    // not dl/dx/edx/rdx via UnaryRm::Not.
                     let w = match s {
                         1 => crate::codegen::shared::asm_operand::Width::B8,
                         2 => crate::codegen::shared::asm_operand::Width::B16,
@@ -372,7 +372,7 @@ impl Codegen {
                                                           // 保存 expected 到帧临时槽, 因为还需要写入
                 let slot = -8i64 - (self.expr_depth as i64 * 8);
                 {
-                    // P11 Bucket N11: store rax to r13 slot via store_stack.
+                    // store rax to r13 slot via store_stack.
                     self.store_stack(0, slot);
                 }
                 // 解引用 expected 指针, rax = *expected (实际期望值)
@@ -406,7 +406,7 @@ impl Codegen {
                 // 失败: 将 rax (当前值) 写入 [expected_ptr]
                 // 把 expected 指针加载到 rsi (而非 rax, rax 保留当前值)
                 {
-                    // P11 Bucket N11: load rsi from r13 slot via load_stack.
+                    // load rsi from r13 slot via load_stack.
                     self.load_stack(6, slot);
                 }
                 self.emit_insn(&Insn::new(
@@ -500,7 +500,7 @@ impl Codegen {
                 let slot = -8i64 - (self.expr_depth as i64 * 8);
                 // Save expected_ptr to stack slot
                 {
-                    // P11 Bucket N11: store rax to r13 slot via store_stack.
+                    // store rax to r13 slot via store_stack.
                     self.store_stack(0, slot);
                 }
                 // Dereference expected: rax = *expected_ptr
@@ -531,7 +531,7 @@ impl Codegen {
                 self.jmp_rel32(&l_skip, JumpKind::Je);
                 // Failure: write current rax to *expected_ptr
                 {
-                    // P11 Bucket N11: load rsi from r13 slot via load_stack.
+                    // load rsi from r13 slot via load_stack.
                     self.load_stack(6, slot);
                 }
                 self.emit_insn(&Insn::new(
@@ -647,7 +647,7 @@ impl Codegen {
                 }
                 true
             },
-            // ===== __sync_* legacy atomic operations (GCC 3.x+) =====
+            // __sync_* legacy atomic operations (GCC 3.x+)
             // These are always sequentially consistent (no memory order parameter)
             "__sync_fetch_and_add" => {
                 if args.len() < 2 {
@@ -760,7 +760,7 @@ impl Codegen {
                                            // rsi = old value, [rdi] = new value
                                            // add rsi, val to get new value
                 self.gen_expr(&args[1], Self::EVAL_BASE); // rax = val
-                                                          // P11: 收敛到 AluRm{Add, rsi, rax}.
+                                                          // 收敛到 AluRm{Add, rsi, rax}.
                 let mk_add = |sz: usize| -> crate::codegen::x86_64::opcode::X86_64Opcode {
                     use crate::codegen::shared::asm_operand::Width;
                     use crate::codegen::x86_64::opcode::{AluOp, Operand as Op};
@@ -830,7 +830,7 @@ impl Codegen {
                                            // rsi = old value (negated val was added)
                                            // add rsi, val (original) to get new value
                 self.gen_expr(&args[1], Self::EVAL_BASE); // rax = val
-                                                          // P11: 收敛到 AluRm{Add, rsi, rax}.
+                                                          // 收敛到 AluRm{Add, rsi, rax}.
                 let mk_add2 = |sz: usize| -> crate::codegen::x86_64::opcode::X86_64Opcode {
                     use crate::codegen::shared::asm_operand::Width;
                     use crate::codegen::x86_64::opcode::{AluOp, Operand as Op};
@@ -1216,7 +1216,7 @@ impl Codegen {
     /// `emit_sysv_call` 的 persist/restore 窗口保值；内建序列不经那条路，必须在
     /// 入口自己开窗口，否则家被静默改写。
     ///
-    /// 实测（W40 gate 档启动）：`kernel/printk/printk.c::record_print_text` 里
+    /// 实测（gate 档启动）：`kernel/printk/printk.c::record_print_text` 里
     /// `prefix_len` 的家是 `%r8`；`memmove()` 内联序列的重叠检查
     /// `r8 = src + n` 把它写成 `text + text_len`，紧接着
     /// `memcpy(text, prefix, prefix_len)` 的 FORTIFY 检查把这个指针当 size 与
@@ -1645,7 +1645,7 @@ impl Codegen {
             // 在 `.text` 里乱跳。槽位由 `plan_late_slot_budget` 的
             // `setjmp_sites * 6` 计入晚分配带预算。
             //
-            // 为什么 `rbp` 也进快照（阶段 6 批 4）：SysV 的 callee-saved 集就是
+            // 为什么 `rbp` 也进快照：SysV 的 callee-saved 集就是
             // rbx/rbp/r12-r15，而 glibc 的 `sigsetjmp` 存的正是这五个。本端以前只存四个
             // 是因为没人用 `%rbp`；现在跳表基址可以常驻它（一个跳表函数可以 longjmp
             // 穿过另一个跳表函数），不存就是落点拿到别人的表地址。
@@ -1959,7 +1959,7 @@ impl Codegen {
                         self.gen_expr(arg, Self::EVAL_BASE);
                         if matches!(arg, Expr::Call { .. }) {
                             // SSE 返回: 虚部在 xmm1, 物化到临时区
-                            // P11 Bucket N11: typed-encode xmm1 store to r13 slot (base=13).
+                            // typed-encode xmm1 store to r13 slot (base=13).
                             let simd_w = if matches!(inner, Type::Float) {
                                 crate::codegen::x86_64::opcode::SimdWidth::SS
                             } else {
@@ -2243,7 +2243,7 @@ impl Codegen {
                 // 计算分配大小到 rcx (dcc 寄存器编码: 1 = rcx)
                 self.gen_expr(&args[0], 1); // rcx = size
                                             // 对齐到 16 字节: rcx = (rcx + 15) & ~15
-                                            // P11 Bucket N11: typed alu_rm_reg_imm8_b64 for add/and rcx, imm8.
+                                            // typed alu_rm_reg_imm8_b64 for add/and rcx, imm8.
                 self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, 1, 15)); // add rcx, 15
                 self.emit_insn(&Insn::alu_rm_reg_imm8_b64(4, 1, -16)); // and rcx, -16
                                                                        // sub rsp, rcx
@@ -2255,7 +2255,7 @@ impl Codegen {
                 )); // sub rsp, rcx
                     // 返回新 rsp 到 dst
                 if dst != 4 && dst != 12 {
-                    // P11 Bucket N11: mov dst, rsp via typed mov_rm_reg (B64, src=rsp=4).
+                    // mov dst, rsp via typed mov_rm_reg (B64, src=rsp=4).
                     self.emit_insn(&Insn::mov_rm_reg(
                         crate::codegen::shared::asm_operand::Width::B64,
                         dst,
@@ -2264,7 +2264,7 @@ impl Codegen {
                 }
                 true
             },
-            // === Per-CPU 内建函数 ===
+            // Per-CPU 内建函数
             // __builtin_dcc_this_cpu_read(var): 通过 %gs: 段前缀读取当前 CPU 的 per-cpu 变量
             // 直接生成 mov %gs:var_addr, dst 而非内联汇编, 使编译器能追踪语义.
             "__builtin_dcc_this_cpu_read" => {
@@ -2803,7 +2803,7 @@ impl Codegen {
                 let is_f = matches!(arg_ty, Type::Float);
                 self.gen_expr(&args[0], Self::EVAL_BASE); // xmm0 = x
                                                           // ucomis{s,d} xmm0, xmm0
-                                                          // P11 Bucket N11: typed simd_arith_reg(Ucomi).
+                                                          // typed simd_arith_reg(Ucomi).
                 if is_f {
                     self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Ucomi, SimdWidth::SS, 0, 0));
                 // ucomiss xmm0, xmm0
@@ -3388,7 +3388,7 @@ impl Codegen {
                 self.emit_insn(&Insn::movsd_xmm(1, 0)); // movsd xmm1, xmm0 (b)
                 self.emit_insn(&Insn::movsd_xmm(0, 2)); // movsd xmm0, xmm2 (a)
                                                         // ucomisd xmm0, xmm1
-                                                        // P11 Bucket N11: typed simd_arith_reg(Ucomi, SD).
+                                                        // typed simd_arith_reg(Ucomi, SD).
                 self.emit_insn(&Insn::simd_arith_reg(SimdArithOp::Ucomi, SimdWidth::SD, 0, 1)); // ucomisd xmm0, xmm1
                                                                                                 // setp al
                 self.emit_insn(&Insn::setcc_reg(crate::codegen::x86_64::opcode::CondCode::P, 0));
@@ -3755,7 +3755,7 @@ impl Codegen {
                 // 实参是裸字面量时重建只能按量级阶梯猜（`3ULL` 被猜成 `int`）⇒ 前导零
                 // 按 32 位口径算。内核 `mm/sparse.c` 的 `mem_section_usage_size()` 正是经
                 // `roundup_pow_of_two(4)` → `fls64(3)` → `64 - __builtin_clzll(3ULL)` 拿到
-                // 1<<34，usemap 申请 1 TB 失败后空指针解引用（§5.18）。内建的原型在 GCC
+                // 1<<34，usemap 申请 1 TB 失败后空指针解引用。内建的原型在 GCC
                 // 里就是 `unsigned long`/`unsigned long long`，与实参写的是什么无关；
                 // `const_eval.rs` 一直按名字答，两处口径现在一致。
                 let bits = match name {
@@ -3796,7 +3796,7 @@ impl Codegen {
                     crate::codegen::shared::asm_operand::Width::B64,
                     dst,
                 ));
-                // P11 Bucket N11: add dst, bits-1 via typed alu_rm_reg_imm8_b64 (op=/0=add).
+                // add dst, bits-1 via typed alu_rm_reg_imm8_b64 (op=/0=add).
                 self.emit_insn(&Insn::alu_rm_reg_imm8_b64(0, dst, (bits - 1) as i64));
                 true
             },
@@ -4013,7 +4013,7 @@ impl Codegen {
                         &[],
                     )); // mov rcx, rax
                     self.emit_insn(&Insn::shift_reg_imm8_c1_b64(0b101, 1, shift)); // shr rcx, shift
-                                                                                   // P11: 收敛到 AluRm{Xor, B64, rax, rcx}.
+                                                                                   // 收敛到 AluRm{Xor, B64, rax, rcx}.
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
                             op: crate::codegen::x86_64::opcode::AluOp::Xor,
@@ -4069,7 +4069,7 @@ impl Codegen {
                     _ => 64,
                 };
                 self.gen_expr(&args[0], Self::EVAL_BASE); // rax = input
-                                                          // P11: 收敛到 AluRm{Xor, B64, rcx, rcx}.
+                                                          // 收敛到 AluRm{Xor, B64, rcx, rcx}.
                 {
                     let insn = Insn::new(
                         crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -4755,12 +4755,12 @@ impl Codegen {
                     }
                     return true;
                 }
-                // === size < 16: 原有路径 (不变) ===
+                // size < 16: 原有路径 (不变)
                 self.gen_expr(&args[0], Self::EVAL_BASE);
                 self.push(0);
                 self.gen_expr(&args[1], Self::EVAL_BASE);
                 self.pop(1); // rcx = lhs, rax = rhs
-                             // P11 helper: AluRm{Add|Sub, rcx, rax} 按 sz 选择宽度.
+                             // AluRm{Add|Sub, rcx, rax} 按 sz 选择宽度.
                 let mk_addsub =
                     |op: u8, sz: usize| -> crate::codegen::x86_64::opcode::X86_64Opcode {
                         use crate::codegen::shared::asm_operand::Width;
@@ -4850,7 +4850,7 @@ impl Codegen {
                     }, // sub rcx, rax
                     (2, 1) => {
                         // B8 imul: 手写无 REX (0xF6 /5 E9), encoder 强制发 REX 40 前缀,
-                        // 字节不等价, 此处保留手写以保持 G10 快照逐字节一致.
+                        // 字节不等价, 此处保留手写以保持快照逐字节一致.
                         self.emit_insn(&Insn::raw_bytes(&[
                             0xF6,
                             if unsigned { 0xE1 } else { 0xE9 },
@@ -5460,7 +5460,7 @@ impl Codegen {
                                 1,
                             )); // mul rcx
                         } else {
-                            // P11 Bucket N11: imul rcx via typed unary_rm_reg(Imul, B64, rcx=1).
+                            // imul rcx via typed unary_rm_reg(Imul, B64, rcx=1).
                             self.emit_insn(&Insn::unary_rm_reg(
                                 crate::codegen::x86_64::opcode::UnaryOp::Imul,
                                 crate::codegen::shared::asm_operand::Width::B64,
@@ -6058,7 +6058,7 @@ impl Codegen {
                 }
                 true
             },
-            // ===== x86 CPU 内置函数：真实现（CPUID + `.data` 里的缓存）=====
+            // x86 CPU 内置函数：真实现（CPUID + `.data` 里的缓存）
             // 发射器、特性位表、缓存对象全部在 `codegen::x86_64::ifunc`，与
             // `target_clones` 的 resolver **共用同一条 `emit_feature_check`**：
             // 「运行时 builtin 的答案」与「resolver 在装载期的选型」同真同假。
@@ -6067,7 +6067,7 @@ impl Codegen {
             // `__dcc_cpu_indicator_init` 的第一个写 SIGSEGV（判据
             // `attr_target_clones_ifunc_symbols` 断 `__dcc_cpu_model` 的节是 PROGBITS）。
             // 之前的 `mov_imm(dst, 0)` 恒假桩已删除：resolver 体要复用同一条
-            // 真实检测（本轮改造前，CPUID 机器码只能由内置链接器现场拼字节流补，
+            // 真实检测（此前 CPUID 机器码只能由内置链接器现场拼字节流补，
             // `.o` 里根本没有 resolver，链接因此静默从动态降级为静态）。
             "__builtin_cpu_init" => {
                 self.emit_cpu_init_builtin();
@@ -6093,7 +6093,7 @@ impl Codegen {
                 }
                 true
             },
-            // ===== M12+ 补洞 builtins =====
+            // 补洞 builtins
             // __builtin_strcasecmp(s1, s2): 不区分大小写比较, 走 libc.
             // 链接时由 glibc strcasecmp 提供; freestanding 测试可在 fixture 中
             // 自行实现同名函数并通过 weak 引用覆盖 (见 link/resolve.rs).
@@ -6366,7 +6366,7 @@ impl Codegen {
                 }
                 // GCC 语义: 无后缀 → int 宽度, l → long 宽度, ll → long long 宽度。
                 // 宽度必须取**形参类型**而不是实参表达式的类型：`__builtin_clrsbl(0x80000000)`
-                // 的字面量在 C 里是 `unsigned int`（32 位），拿它的宽度算就会得到 0，
+                // 字面量在 C 里是 `unsigned int`（32 位），拿它的宽度算就会得到 0，
                 // 而 gcc 给 31（long 是 64 位，符号位在 bit 63）。实参进入形参时已完成
                 // 宽度转换，所以形参类型就是本次 clrsb 的真实位宽。
                 let bits = match name {
@@ -6429,7 +6429,7 @@ impl Codegen {
                         2,
                     )); // cmove rax, rdx
                     self.emit_insn(&Insn::mov_reg_imm_compact(2, 62)); // mov rdx, 62
-                                                                       // P11: 收敛到 AluRm{Sub, B64, rdx, rax}.
+                                                                       // 收敛到 AluRm{Sub, B64, rdx, rax}.
                     {
                         let insn = Insn::new(
                             crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
@@ -6741,7 +6741,7 @@ impl Codegen {
                     self.string_pool.insert(data.clone(), o);
                 }
                 let at = self.pos();
-                // P11 O9: lea dst, [rip+string] — Lea rip-relative, disp placeholder
+                // lea dst, [rip+string] — Lea rip-relative, disp placeholder
                 // 后由 string_refs 回填.
                 let insn = Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::Lea {
@@ -7047,7 +7047,7 @@ impl Codegen {
                     1,
                 )); // sub rsp, rcx
                 if dst != 4 && dst != 12 {
-                    // P11 Bucket N11: mov dst, rsp via typed mov_rm_reg (B64, src=rsp=4).
+                    // mov dst, rsp via typed mov_rm_reg (B64, src=rsp=4).
                     self.emit_insn(&Insn::mov_rm_reg(
                         crate::codegen::shared::asm_operand::Width::B64,
                         dst,
@@ -7082,7 +7082,7 @@ impl Codegen {
             {
                 self.gen_fenv_builtin(name, args, dst)
             },
-            // ===== 其他缺失的 __builtin_* 函数 =====
+            // 其他缺失的 __builtin_* 函数
             // __builtin_setjmp / __builtin_longjmp: 实现见上方 match 臂
             // (本 match 中先前此处存在重复臂, 已删除 — 位于同一 match 的
             //  早期臂会遮蔽此处, 导致实现从未生效)
@@ -7410,7 +7410,7 @@ impl Codegen {
             // SysV 语义：`long double` 参数的 SysV 类属 X87，**整枚参数在栈上**
             // （16B 对齐），返回值在 st(0) —— 不是 xmm0/xmm1。旧实现把两个 tbyte
             // 当 double 用 `movsd` 搬进 xmm0/xmm1 再 `call copysignl`，被调方读到
-            // 的是一堆零；实测 `__builtin_copysignl(1.0L, nanl(""))` 返回 nan
+            // 是一堆零；实测 `__builtin_copysignl(1.0L, nanl(""))` 返回 nan
             // 而不是 +1.0（builtin-complex-1.c 的 comparel abort）。
             // 这里直接交给通用 SysV 调用序（与本文件其它 libm 转发同一个口），
             // 参数栈/结果通道全按真实 ABI 走。
@@ -7456,7 +7456,7 @@ impl Codegen {
                     self.gen_expr(&args[1], 6); // rsi = dst
                     self.gen_expr(&args[2], 2); // rdx = len
                                                 // 交换 rdi, rsi
-                                                // P11 Bucket N11: xchg rsi, rdi via typed xchg_reg (B64, modrm form).
+                                                // xchg rsi, rdi via typed xchg_reg (B64, modrm form).
                     self.emit_insn(&Insn::xchg_reg(
                         crate::codegen::shared::asm_operand::Width::B64,
                         6,

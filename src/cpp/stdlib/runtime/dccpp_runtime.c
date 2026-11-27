@@ -29,9 +29,7 @@
 extern void* _Znwm(size_t);
 extern void  _ZdlPv(void*);
 
-/* =========================================================================
- * 公共类型: ostream / istream (在 <iostream> 头之前定义)
- * ========================================================================= */
+/* 公共类型: ostream / istream (在 <iostream> 头之前定义) */
 
 struct dccpp_ostream {
     FILE* fp;
@@ -41,9 +39,7 @@ struct dccpp_istream {
     FILE* fp;
 };
 
-/* =========================================================================
- * Part 1: std::string
- * ========================================================================= */
+/* Part 1: std::string */
 
 #define DCCPP_SSO_CAP 22   /* 短字符串优化: 22 字节内联 */
 
@@ -149,9 +145,7 @@ char* dccpp_f64_to_cstr(double v, char* buf, size_t bufsz) {
     return buf;
 }
 
-/* =========================================================================
- * Part 2: std::vector<T>
- * ========================================================================= */
+/* Part 2: std::vector<T> */
 
 struct dccpp_vector {
     void*  data;       /* 元素首地址 */
@@ -239,9 +233,7 @@ void dccpp_vector_resize(struct dccpp_vector* v, size_t n) {
     v->size = n;
 }
 
-/* =========================================================================
- * Part 3: std::iostream (cout / cin / cerr)
- * ========================================================================= */
+/* Part 3: std::iostream (cout / cin / cerr) */
 
 /* 全局: 标准流对象 (C++ 头 <iostream> 会 extern 引用这些符号) */
 /* C 中 stdout/stderr/stdin 不是常量表达式, 使用 NULL 初始化并在首次使用时延迟赋值 */
@@ -334,9 +326,7 @@ void dccpp_istream_f64(struct dccpp_istream* is, double* out) {
     *out = v;
 }
 
-/* =========================================================================
- * Part 4: std::memory (allocator / new / delete 包装)
- * ========================================================================= */
+/* Part 4: std::memory (allocator / new / delete 包装) */
 
 void* dccpp_alloc(size_t n) { return malloc(n); }
 void  dccpp_dealloc(void* p) { free(p); }
@@ -398,9 +388,7 @@ size_t dccpp_shared_ptr_use_count(const struct dccpp_shared_ptr* s) {
     return s->refcnt ? *s->refcnt : 0;
 }
 
-/* =========================================================================
- * Part 5: std::exception / std::stdexcept
- * ========================================================================= */
+/* Part 5: std::exception / std::stdexcept */
 
 /* 与 lower.rs 中的 __cxa_throw 配合 */
 extern void __cxa_throw(void*, void*, void(*)(void*));
@@ -436,9 +424,7 @@ const char* dccpp_exception_what(void* exc) {
     return dccpp_exception_msg ? dccpp_exception_msg : "dcc++ exception";
 }
 
-/* =========================================================================
- * Part 6: std::typeinfo
- * ========================================================================= */
+/* Part 6: std::typeinfo */
 
 struct dccpp_typeinfo {
     const char* name;
@@ -468,9 +454,7 @@ struct dccpp_typeinfo* dccpp_typeid_void(void)   { return &_dccpp_typeinfo_void;
 struct dccpp_typeinfo* dccpp_typeid_double(void) { return &_dccpp_typeinfo_double; }
 struct dccpp_typeinfo* dccpp_typeid_bool(void)   { return &_dccpp_typeinfo_bool; }
 
-/* =========================================================================
- * Part 7: std::algorithm
- * ========================================================================= */
+/* Part 7: std::algorithm */
 
 void dccpp_swap_bytes(void* a, void* b, size_t n) {
     char* pa = (char*)a;
@@ -524,9 +508,7 @@ long long dccpp_max_ll(long long a, long long b) { return a > b ? a : b; }
 double    dccpp_min_f (double a, double b)       { return a < b ? a : b; }
 double    dccpp_max_f (double a, double b)       { return a > b ? a : b; }
 
-/* =========================================================================
- * Part 8: std::utility (pair / move / swap / forward 占位)
- * ========================================================================= */
+/* Part 8: std::utility (pair / move / swap / forward 占位) */
 
 struct dccpp_pair {
     void* first;
@@ -538,9 +520,7 @@ struct dccpp_pair dccpp_make_pair(void* a, void* b) {
     return p;
 }
 
-/* =========================================================================
- * Part 9: std::map<K,V> 简化版 (排序数组, 适合 < 1000 项)
- * ========================================================================= */
+/* Part 9: std::map<K,V> 简化版 (排序数组, 适合 < 1000 项) */
 
 struct dccpp_map_entry {
     void* key;
@@ -615,9 +595,7 @@ int dccpp_map_contains(struct dccpp_map* m, const void* key) {
 
 size_t dccpp_map_size(const struct dccpp_map* m) { return m->size; }
 
-/* =========================================================================
- * Part 10: std::initializer_list 兼容
- * ========================================================================= */
+/* Part 10: std::initializer_list 兼容 */
 
 struct dccpp_initializer_list {
     const void* data;
@@ -633,13 +611,12 @@ size_t dccpp_init_list_size(const struct dccpp_initializer_list* l) {
     return l->size;
 }
 
-/* =========================================================================
- * Part 11: std::chrono (M18)
+/* Part 11: std::chrono
  *
  * 时间 / 时长 / 时钟点. 三种 clock 均基于 clock_gettime(CLOCK_xxx),
  * 内部统一用 int64_t 表示纳秒. 精度足以覆盖 system_clock /
  * steady_clock / high_resolution_clock.
- * ========================================================================= */
+ */
 
 #include <time.h>
 
@@ -740,12 +717,11 @@ int dccpp_tp_le(const struct dccpp_time_point* a, const struct dccpp_time_point*
 }
 void dccpp_tp_free(struct dccpp_time_point* tp) { if (tp) free(tp); }
 
-/* =========================================================================
- * Part 12: std::thread / std::mutex / std::condition_variable (M18)
+/* Part 12: std::thread / std::mutex / std::condition_variable
  *
  * 全部基于 pthread. 线程入口是 void* (*)(void*) 函数指针 + void* 参数,
  * 与 dcc++ 函数指针规则一致 (成员函数会被 lower 成 C thunk).
- * ========================================================================= */
+ */
 
 #include <pthread.h>
 #include <errno.h>
@@ -917,12 +893,11 @@ void dccpp_call_once(struct dccpp_once_flag* flag, void (*fn)(void)) {
     pthread_once(&flag->flag, fn);
 }
 
-/* =========================================================================
- * Part 13: std::filesystem (M18)
+/* Part 13: std::filesystem
  *
  * path 类以字节向量存储, file_status 编码 type/exists. 真实 stat
  * 调用走 stat(2)/opendir(2)/readdir(2) POSIX API.
- * ========================================================================= */
+ */
 
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1109,13 +1084,12 @@ const char* dccpp_dir_read(struct dccpp_directory* d) {
     return e->d_name;
 }
 
-/* =========================================================================
- * Part 14: std::expected<T, E> (C++23, M18)
+/* Part 14: std::expected<T, E> (C++23)
  *
  * 用一个 tag 字节区分 has_value / has_error, union 存值.
  * 字节大小 = max(sizeof(T), sizeof(E)) + 1 + padding.
  * 这里用"擦除到 void*" + 析构回调避免 union 模板化.
- * ========================================================================= */
+ */
 
 struct dccpp_expected {
     void* val;
@@ -1166,12 +1140,11 @@ int  dccpp_expected_has_value(const struct dccpp_expected* e) { return e->has_va
 void* dccpp_expected_value(const struct dccpp_expected* e)      { return e->val; }
 void* dccpp_expected_error(const struct dccpp_expected* e)      { return e->err; }
 
-/* =========================================================================
- * Part 15: std::flat_map<K, V> (C++23, M18)
+/* Part 15: std::flat_map<K, V> (C++23)
  *
  * 排序后的 (K, V) 数组, 二分查找. flat_map 比 std::map 缓存友好.
  * 元素按字节存 + K 比较回调.
- * ========================================================================= */
+ */
 
 struct dccpp_flat_map_entry {
     void* key;
@@ -1314,14 +1287,13 @@ const void* dccpp_flat_map_val_at(const struct dccpp_flat_map* m, size_t i) {
     return (i < m->size) ? m->arr[i].val : NULL;
 }
 
-/* =========================================================================
- * Part 16: std::regex (M18, 简化子集)
+/* Part 16: std::regex (简化子集)
  *
  * 解析 regex 字符串为 byte-code 程序, 然后用 NFA 模拟执行.
  * 支持的字面: 字面字符, . (任意), [...] (字符类), *, +, ?, |,
  *             ^, $, (), 转义 \
  * 不支持: 反向引用, 命名捕获, lookahead, 复杂 unicode.
- * ========================================================================= */
+ */
 
 /* 编译结果: 操作码序列 */
 enum {
@@ -1620,12 +1592,11 @@ int dccpp_regex_match(struct dccpp_regex* r, const char* s) {
     return 0;
 }
 
-/* =========================================================================
- * Part 17: std::ranges (M18, 简化子集)
+/* Part 17: std::ranges (简化子集)
  *
  * view 是一对 (begin, end) + 适配器. 简化: view 不真正 lazy,
  * 先 collect 到临时 vector 再返回. 支持 filter/transform/take.
- * ========================================================================= */
+ */
 
 struct dccpp_view {
     void*  data;     /* 内部分配的缓冲区, view_free 时释放 */
@@ -1717,14 +1688,13 @@ int dccpp_view_sum_int(const struct dccpp_view* v) {
     return s;
 }
 
-/* =========================================================================
- * Part 18: C++23 多维下标 (M18) 运行时辅助
+/* Part 18: C++23 多维下标运行时辅助
  *
  * __dcc_multi_index_N(obj, i1, ..., iN) 接收 (对象指针, 索引).
  * dcc++ 改写 `obj[i1, ..., iN]` 为调用此函数. 默认实现按字节偏移
  * 算 (即"假装对象是 int[N] 数组"). 用户可在 C 端为自定义类特化
  * (e.g. 提供 stride 信息).
- * ========================================================================= */
+ */
 
 int __dcc_multi_index_2(int* obj, int i, int j) {
     /* 简化: 按 sizeof(int) 算 offset = (i * 1 + j) * sizeof(int). */

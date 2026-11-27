@@ -3,7 +3,7 @@
 //! 本模块在 **AST** 上工作（GVN on the AST），与 `crate::ssa::passes::gvn`（在 SSA IR 上做
 //! 值编号的那一套）是两套互不相干的实现：这里必须处理「名字后来被改写」的 kill 问题，
 //! 那里因为 SSA 名不可变才能安全地跳块复用。
-//! 名字里曾有 `ssa_` 前缀，属误导 —— 本模块从不碰 SSA IR —— 已于目录化 Phase 1 去掉。
+//! 名字里曾有 `ssa_` 前缀，属误导 —— 本模块从不碰 SSA IR —— 已于目录化时去掉。
 //!
 //! 与 x86_64 栈槽后端配合：消除冗余纯表达式，
 //! 合并等价的局部临时变量（类比 register coalescing）。
@@ -466,7 +466,7 @@ pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
             // 嵌套函数体必须递归进来：`{ int acc; auto void f(void){ g(&acc); } }`
             // 里的 `&acc` 是对**外层函数那个对象**的逸出。以前这条递归缺失，
             // 于是只有后端那份手写递归的版本看得到它，GVN 看不见 —— 同一个
-            // 逸出判据两套实现，弱的那一套决定产物（§11.13 的 N8）。
+            // 逸出判据两套实现，弱的那一套决定产物。
             BlockItem::Decl(Decl::Func(f)) => {
                 if let Some(body) = &f.body {
                     walk_addr_of(body, on_root);
@@ -1099,7 +1099,7 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     // 原子性: 先在副本上改写, 一旦遇到本重写器覆盖不到的形态就整批丢弃。
     // 「半途改名 + 删声明」就是本函数过去的失效形态: 名字留在原地而它的声明被删,
     // 后端只能把它当外部符号 (`h(3,4)` 编成 `call h` → `undefined reference to 'h'`)。
-    // W15：先在同一访问器上「只判定」（commit=false），通过后再提交（commit=true），
+    // 先在同一访问器上「只判定」（commit=false），通过后再提交（commit=true），
     // 不再 `block.clone()` 一整棵试写。`DCC_GVN_TRIAL_CLONE=1` 保留旧路径。
     if std::env::var_os("DCC_GVN_TRIAL_CLONE").is_some() {
         let mut trial = block.clone();

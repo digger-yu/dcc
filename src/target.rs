@@ -1,6 +1,6 @@
 // src/target.rs - 目标平台抽象
-// 第一性原理: 后端是"数据驱动"——不同架构共享一套 IR,只换指令编码表。
-// suckless 准则: 不为每种架构写一个 codegen.rs;而是 codegen 跑在 target 描述之上。
+// 后端是"数据驱动"——不同架构共享一套 IR,只换指令编码表。
+// 不为每种架构写一个 codegen.rs;而是 codegen 跑在 target 描述之上。
 
 use crate::cli::{Arch, Os, StackGuardReg, TargetTriple};
 use crate::cpuid::{CpuFeatureOverrides, CpuFeatures};
@@ -220,7 +220,7 @@ impl Target {
                 Arch::Mips => (4, 4, 4, 8, 8, 8),
                 Arch::Arm => (4, 4, 4, 8, 8, 8),
             };
-        // 第一性原理: Target::resolve() 只负责"几何"参数 (指针/字节序/调用约定),
+        // Target::resolve() 只负责"几何"参数 (指针/字节序/调用约定),
         // 不管 codegen 后端是否实现。是否真的能 emit 是 codegen::emit() 关心的事。
         //
         // 交叉编译: red_zone / sse 仅在 x86_64 上有意义, 其余架构默认关闭.
@@ -679,15 +679,13 @@ impl Target {
     }
 }
 
-// ============================================================================
 // 数据模型 (ILP32 / LP64) —— 线程局部作用域守卫
-// ============================================================================
 
 /// 基本类型尺寸/对齐的数据模型。
 ///
 /// 为什么是线程局部环境态而不是给 `Type::size()` 加参数：`Type::size/align` 有
 /// 数百个调用点（parser 的 struct 布局、const_eval、SSA、四个后端），全量传参侵入
-/// 过大且容易漏。方案 D5 因此用「作用域守卫 + 线程局部」：默认 [`DataModel::LP64`]
+/// 过大且容易漏。因此用「作用域守卫 + 线程局部」：默认 [`DataModel::LP64`]
 /// 保持所有既有 target 的产物不变，只有 `-m16` 的编译入口进入 [`DataModel::I386`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataModel {
@@ -941,7 +939,7 @@ mod tests {
         assert!(t.cpu_features.cet_ibt);
     }
 
-    // === 默认对齐表测试 ===
+    // 默认对齐表测试
 
     #[test]
     fn x86_64_lp64_alignment_table() {
@@ -1058,7 +1056,7 @@ mod tests {
         assert_eq!(ilp32.long_double_align, 8);
     }
 
-    // === 数据模型辅助方法测试 ===
+    // 数据模型辅助方法测试
 
     #[test]
     fn lp64_architectures() {
@@ -1092,7 +1090,7 @@ mod tests {
         assert!(!arm.is_big_endian());
     }
 
-    // === 交叉编译默认值测试 ===
+    // 交叉编译默认值测试
 
     #[test]
     fn red_zone_only_x86_64() {
@@ -1116,7 +1114,7 @@ mod tests {
         assert!(!mips.sse, "mips should not have SSE");
     }
 
-    // === Cortex-M CPU recognition tests ===
+    // Cortex-M CPU recognition tests
 
     #[test]
     fn cortex_m0_armv6m_no_thumb2_no_fpu() {
@@ -1172,7 +1170,7 @@ mod tests {
         assert!(t.has_trustzone);
     }
 
-    // === RISC-V extension parsing tests ===
+    // RISC-V extension parsing tests
 
     #[test]
     fn riscv32_imc_extensions() {

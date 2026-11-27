@@ -13,12 +13,12 @@
  * execution requires kernel %gs setup).
  */
 
-/* === Per-CPU variable declarations === */
+/* Per-CPU variable declarations */
 DEFINE_PER_CPU(int, pcpu_counter);
 DEFINE_PER_CPU(long, pcpu_data);
 DECLARE_PER_CPU(char, pcpu_flag);
 
-/* === Test 1: __seg_gs pointer type in cast === */
+/* Test 1: __seg_gs pointer type in cast */
 /* Verify that (__seg_gs type *) creates a GS-qualified pointer */
 int test_seg_gs_cast(void) {
     int x = 42;
@@ -29,7 +29,7 @@ int test_seg_gs_cast(void) {
     return 1;
 }
 
-/* === Test 2: __seg_gs pointer dereference (encode-only) === */
+/* Test 2: __seg_gs pointer dereference (encode-only) */
 /* Dereferencing a __seg_gs pointer must emit %gs: prefix */
 int encode_seg_gs_deref_load(void) {
     int __seg_gs *gp = (int __seg_gs *)&pcpu_counter;
@@ -45,7 +45,7 @@ int encode_seg_gs_deref_store(void) {
     return 1;
 }
 
-/* === Test 3: __get_cpu_var macro === */
+/* Test 3: __get_cpu_var macro */
 /* Should expand to cast through __seg_gs pointer and dereference */
 int encode_get_cpu_var(void) {
     /* __get_cpu_var(pcpu_counter) should expand to:
@@ -60,7 +60,7 @@ int encode_get_cpu_var_write(void) {
     return 1;
 }
 
-/* === Test 4: per_cpu(var, cpu) macro === */
+/* Test 4: per_cpu(var, cpu) macro */
 /* Should use per_cpu_offset(cpu) to access correct CPU's copy */
 /* Stub: in the real kernel, per_cpu_offset is provided by
  * arch/x86/include/asm/percpu.h. For test purposes, we provide
@@ -82,7 +82,7 @@ int encode_per_cpu_write(void) {
     return 1;
 }
 
-/* === Test 5: __this_cpu_read/write/add builtins === */
+/* Test 5: __this_cpu_read/write/add builtins */
 int encode_builtin_this_cpu_read(void) {
     int val = __builtin_dcc_this_cpu_read(pcpu_counter);
     return val;
@@ -98,7 +98,7 @@ int encode_builtin_this_cpu_add(void) {
     return 1;
 }
 
-/* === Test 6: __this_cpu_inc/dec macros (inline asm) === */
+/* Test 6: __this_cpu_inc/dec macros (inline asm) */
 int encode_this_cpu_inc(void) {
     __this_cpu_inc(pcpu_counter);
     return 1;
@@ -109,14 +109,14 @@ int encode_this_cpu_dec(void) {
     return 1;
 }
 
-/* === Test 7: __seg_fs pointer (TLS) === */
+/* Test 7: __seg_fs pointer (TLS) */
 int encode_seg_fs_deref(void) {
     int __seg_fs *fp = (int __seg_fs *)0;
     int val = *fp;
     return val;
 }
 
-/* === Test 8: Multiple types === */
+/* Test 8: Multiple types */
 DEFINE_PER_CPU(unsigned long, pcpu_ulong);
 DEFINE_PER_CPU(short, pcpu_short);
 DEFINE_PER_CPU(char, pcpu_char);

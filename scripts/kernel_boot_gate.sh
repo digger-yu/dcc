@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# scripts/kernel_boot_gate.sh —— 启动门禁两档（W06）。
+# scripts/kernel_boot_gate.sh —— 启动门禁两档。
 #
-# gate 档（硬门，W06 起生效）：
+# gate 档（硬门，起生效）：
 #   cmdline: nokaslr debug_pagealloc=off sched_proxy_exec=0 kfence.sample_interval=0
 #   initramfs: **未压缩** cpio（避免把 gzip 解压路径的栈深算进门禁）
 #   判据: 到 "Run /init as init process"，且日志无 stack guard page / panic / oops。
-#   依据 docs/dcc-kernel-build-verify-report.md §8.14 的 kselftest 命令行与 §8.15
-#   的更正（debug_pagealloc=off 是 gate 档必需项）。
+#   依据 docs/dcc-kernel-build-verify-report.md kselftest 命令行与
+#   更正（debug_pagealloc=off 是 gate 档必需项）。
 #
-# target 档（W40 之后硬门）：
+# target 档（之后硬门）：
 #   cmdline 同上但 debug_pagealloc=on；initramfs 用 **gzip**。
 #   判据同“到 /init”，外加一项「用户态真跑完」：日志必须出现 init 的收尾标记
 #   `DCC kernel: user space is alive`（init.c 打印完 /proc、/sys、uname 后才打这一行）。
@@ -16,16 +16,16 @@
 #   target，日志只有 `Run /init as init process` 紧跟 0.19s 后的
 #   `WARNING: kernel/exit.c:902`（do_exit 里的 WARN_ON(irqs_disabled())）+ panic，
 #   单看「到 /init」会误判为 PASS，而实际用户态一条 syscall 都没走完。
-#   未达时按计划 §6 R4 的定位树落到 W30/W38/W31，不新增工作。
-#   W40（帧/栈 target 验收）尚未实现时本档默认打印 SKIP 并注明依赖 W40；
-#   W40 完成后设 W40_READY=1 即转为真实判定。
+#   未达时按R4 的定位树落到 /，不新增工作。
+#   （帧/栈 target 验收）尚未实现时本档默认打印 SKIP 并注明依赖；
+#   完成后设 _READY=1 即转为真实判定。
 #
-# bzImage 档（W54）：QEMU 的 `-kernel` 原生支持 bzImage（boot protocol 装载
+# bzImage 档：QEMU 的 `-kernel` 原生支持 bzImage（boot protocol 装载
 # setup.bin + vmlinux.bin.gz，走真实的 16 位 setup 路径），因此无需解压即可直接启动。
 # 本档与 gate 档**同一套判据**（同样的 cmdline、未压缩 cpio、同样的日志 grep），
 # 只把 `-kernel` 从 vmlinux 换成 bzImage：
 #   bash scripts/kernel_boot_gate.sh --gate-bzimage
-# 等价手写命令（W54-5 验收命令）：
+# 等价手写命令（验收命令）：
 #   qemu-system-x86_64 -accel kvm -nodefaults -display none -serial stdio \
 #     -kernel /root/build-7.1-all/arch/x86/boot/bzImage \
 #     -initrd initramfs/initramfs.cpio -m 1024M -no-reboot -smp 1 \
@@ -34,9 +34,9 @@
 #
 # 用法：
 #   bash scripts/kernel_boot_gate.sh --gate
-#   bash scripts/kernel_boot_gate.sh --gate-bzimage   # W54：-kernel bzImage
-#   bash scripts/kernel_boot_gate.sh --target          # W40_READY=0 时 SKIP
-#   W40_READY=1 bash scripts/kernel_boot_gate.sh --target
+#   bash scripts/kernel_boot_gate.sh --gate-bzimage   # -kernel bzImage
+#   bash scripts/kernel_boot_gate.sh --target          # _READY=0 时 SKIP
+#   _READY=1 bash scripts/kernel_boot_gate.sh --target
 #   bash scripts/kernel_boot_gate.sh --all             # gate + gate-bzimage + target
 #
 # 环境变量：VMLINUX（默认 /root/build-7.1-all/vmlinux）、
@@ -45,9 +45,9 @@
 #           QEMU_TIMEOUT（默认 900：本 .config 带 ftrace/RCU 自检，实测 267s 时仍在
 #           tracer 自检，150s 的旧默认值不够）、
 #           QEMU_ACCEL=auto|kvm|tcg（默认 auto：/dev/kvm 可读时用 KVM）、
-#           W40_READY=1（target 档转硬门）、
+#           _READY=1（target 档转硬门）、
 #           GATE_SKIP_BOOT_SELFTESTS=0（默认 1：追加与 kselftest 启动同一套
-#           initcall_blacklist（kcov_init + 各调试自检），见下方「W54-5 环境缺陷」
+#           initcall_blacklist（kcov_init + 各调试自检），见下方「环境缺陷」
 #           注释；旧名 GATE_SKIP_KCOV_SELFTEST 仍可作为别名）、
 #           STRICT=1（缺前置时 FAIL，默认 SKIP）。
 set -euo pipefail
@@ -55,7 +55,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DCC_REPO="${DCC_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 VMLINUX="${VMLINUX:-/root/build-7.1-all/vmlinux}"
-# W54：bzImage 档的内核镜像（QEMU `-kernel` 可直接加载 bzImage）。
+# bzImage 档的内核镜像（QEMU `-kernel` 可直接加载 bzImage）。
 BZIMAGE="${BZIMAGE:-/root/build-7.1-all/arch/x86/boot/bzImage}"
 INITRD_GZ="${INITRD_GZ:-$DCC_REPO/initramfs/initramfs.cpio.gz}"
 INITRD_CPIO="${INITRD_CPIO:-$DCC_REPO/initramfs/initramfs.cpio}"
@@ -63,7 +63,7 @@ QEMU_TIMEOUT="${QEMU_TIMEOUT:-900}"
 QEMU_ACCEL="${QEMU_ACCEL:-auto}"
 STRICT="${STRICT:-0}"
 
-# ---- W54-5：跳过 kcov 自检 initcall（环境缺陷，与编译器无关）----------------
+# 跳过 kcov 自检 initcall（环境缺陷，与编译器无关）
 # 本 .config 同时开了 CONFIG_KCOV_INSTRUMENT_ALL=y 与 CONFIG_KCOV_SELFTEST=y。
 # kcov_init() 里的 selftest() 会把 current->kcov_mode 置为 TRACE_PC 但**不建
 # area**，硬自旋 300ms，等一个 timer 中断；它的设计前提是“在 preempt_count
@@ -86,7 +86,7 @@ STRICT="${STRICT:-0}"
 # 里的普通函数（主线同样没有 noinstr），任何编译器拿到同样的
 # -fsanitize-coverage=trace-pc 都会给它插桩。内核源码树/`.config` 是冻结的
 # 共享资源，因此门禁只能跳过这个**调试自检 initcall**；与既有先例
-# （docs/dcc-kernel-build-verify-report.md §8.9：门禁保留
+# （docs/dcc-kernel-build-verify-report.md：门禁保留
 # initcall_blacklist=init_trace_selftests）同类。
 # 判据本身不降低：仍要求日志出现 “Run /init as init process”，且无
 # stack guard page / panic / oops。内核树补齐注解后设
@@ -204,7 +204,7 @@ first_line() { # $1=ERE $2=file
 # 失败标记（与 boot_one 末尾的诊断 grep 保持同一集合）。
 BOOT_BAD_RE='stack guard page was hit|Kernel panic|Oops:|BUG: unable to handle'
 
-# W54-5：一旦看到 “Run /init as init process” 就停掉 QEMU（成功即终止）。
+# 一旦看到 “Run /init as init process” 就停掉 QEMU（成功即终止）。
 # 为什么必须这样做（而不是等 init 自己关机）：
 #   最简 init 用 `reboot(RB_POWER_OFF)` 收尾，而内核的 reboot 系统调用在
 #   power-off 路径上是
@@ -333,7 +333,7 @@ run_gate() {
     boot_one gate "$VMLINUX" "$cpio" "$extra"
 }
 
-# W54：同一套 gate 判据，只把 `-kernel` 换成 bzImage。
+# 同一套 gate 判据，只把 `-kernel` 换成 bzImage。
 # 这是全部 -m16 路径（setup.bin → boot/compressed → vmlinux）的真实端到端验证：
 # 若 setup 段的 16 位代码有任何偏差，QEMU 连内核入口都到不了，更不会打印 /init。
 run_gate_bzimage() {
@@ -353,11 +353,10 @@ run_gate_bzimage() {
 }
 
 run_target() {
-    # W40（帧/栈 target 验收）是 target 档硬门的前置。没实现前本档只能 SKIP，
-    # 不能把「到 /init」当绿：debug_pagealloc=on + gzip 会打穿 16 KiB 栈
-    # （报告 §8.14/§8.15 更正），当前未修完。
+    # 帧/栈 target 验收是 target 档硬门的前置。没实现前本档只能 SKIP，
+    # 不能把「到 /init」当绿：debug_pagealloc=on + gzip 会打穿 16 KiB 栈，当前未修完。
     if [[ "${W40_READY:-0}" != "1" ]]; then
-        note_skip "target 档（debug_pagealloc=on + gzip initramfs）依赖 W40 帧/栈 target 验收未实现；W40 完成后设 W40_READY=1"
+        note_skip "target 档（debug_pagealloc=on + gzip initramfs）依赖帧/栈 target 验收未实现；实现后设 W40_READY=1"
         return
     fi
     if [[ ! -f "$INITRD_GZ" ]]; then

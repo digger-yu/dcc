@@ -1,4 +1,4 @@
-// Phase 2: 远跳转/远调用测试
+// 远跳转/远调用测试
 // 编译: dcc -c -o /dev/null asm_far_jumps.c
 // 预期: stderr 不包含 "emitted as nop"
 

@@ -1,6 +1,6 @@
 /* 强制内联拼接 + 常量 switch 折叠的语义夹具。
  *
- * 背景（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.13–§3.16）：内核那一族
+ * 背景：内核那一族
  * 「编译期尺寸检查」宏长这样
  *     #define __raw_cmpxchg(ptr, old, new, size, lock) ({ … switch (size) {
  *         case 1: …; break; … default: __cmpxchg_wrong_size(); } … })

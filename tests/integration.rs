@@ -1,7 +1,7 @@
 // tests/integration.rs — 唯一 cargo integration target 壳。
 // 全部测试按主题位于 tests/integration/*.rs，由本壳以下方的 include 指令文本级粘贴聚合，
 // 公共助手位于 tests/common/harness.rs。子文件内不得再写 use/mod/fn main，
-// 导入权归本壳（§5.2 规则 2）。
+// 导入权归本壳（规则 2）。
 use dcc::codegen::shared::elf;
 use dcc::cpp::mangle::MangleType;
 use dcc::cpp::parser::{Access, CppDecl, CppParser, TemplateArgs, TemplateParam};

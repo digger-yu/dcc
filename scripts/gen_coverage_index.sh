@@ -1,9 +1,8 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/gen_coverage_index.sh — 测试覆盖索引全量生成器（L-C 的核心）
 #
 # 权威规格: docs/test_coverage.md（本文的结构 / 索引的维护契约 / 主题划分口径 /
-#           判据与 Tier 口径 / C++ ABI 五主题）+ tests/README.md §2.1（主题子文件规则）
+#           判据与 Tier 口径 / C++ ABI 五主题）+ tests/README.md （主题子文件规则）
 #           + tests/fixtures/README.md（fixture 引用面）
 # 依赖: 仅 bash + coreutils + awk/sed/grep/find —— 不使用 python/perl/ruby/jq
 #
@@ -19,7 +18,6 @@
 #   包裹的区域；区间外的人工校订内容一字不改（落盘前用哈希双向核对）。
 #   全部内容由代码 + 磁盘真值推导、不含时间戳，因此重复执行字节级幂等。
 #
-# ---------------------------------------------------------------------------
 # 判据推断表 —— 由函数体调用的助手推断；一个函数体命中多条时按优先级取最强：
 #   report-only > cross-check > sanitize > run > compile
 #   * #[ignore] 覆盖一切 → report-only（默认 cargo test 不执行，只出报告）
@@ -101,7 +99,7 @@
 #              真值只有产物本身；算对没有仍由调用方的 `_matches_gcc_at_all_levels`
 #              那一族负责，不会被这些标签抬高或掩盖。
 #
-# 第二批量：`tests/integration/` 的主题子文件只能有 `#[test] fn`（§14 / STRUCT-HELPER），
+# 第二批量：`tests/integration/` 的主题子文件只能有 `#[test] fn`（STRUCT-HELPER），
 # 所以原先写在子文件里的 17 个助手统一上移到 `tests/common/harness/probe.rs`：
 #   run        cold_outline_pair / param_home_run / run_exe_and_check：编译后真的把
 #              夹具跑起来读退出码与 stdout（两档对照），运行时行为就是判据本身。
@@ -125,7 +123,7 @@
 #                               elf64_text → compile（解析 ELF 文本节）；
 #                               compile_to_o → compile（只编到 .o 取字节）。
 #
-# Tier 推断（§9 权威表；本脚本只区分 0/3 两档 —— Tier 1/2 是 CI job 的划分，
+# Tier 推断（权威表；本脚本只区分 0/3 两档 —— Tier 1/2 是 CI job 的划分，
 # 不是用例本身的属性）:
 #   T3  #[ignore]、#[cfg(feature = "...")]（正向特征门控，默认不构建）、
 #       #[cfg(any())]（永不构建）、或函数体调用 gcc_src_tree_or_skip（需 GCC 源树）
@@ -134,13 +132,12 @@
 #       在 Linux CI 的默认 feature 下恒成立 → 仍是 T0，但一律作为标注写出，
 #       不留「看不见的门控」。
 #
-# ---------------------------------------------------------------------------
 # 校验（任何一条不成立 → 打印纯 ASCII 标签 + exit 1；失败时既不打印成功文案，
 # 也不留下半成品文档）:
 #   FATAL / PRE           前置：repo root、输入清单、文档标记（缺失即终止）
 #   STRUCT-INCLUDE        壳里 `include!("` 条数 == 主题子文件个数
-#   STRUCT-USE            主题子文件出现 `^use ` / `^mod `（§5.2 规则 2 禁止）
-#   STRUCT-HELPER         主题子文件出现非测试的 `^fn`（§14：fn 数 == test 数）
+#   STRUCT-USE            主题子文件出现 `^use ` / `^mod `（规则 2 禁止）
+#   STRUCT-HELPER         主题子文件出现非测试的 `^fn`（fn 数 == test 数）
 #   STRUCT-DANGLE         `#[test]` 之后紧跟的不是 `^fn`（悬挂属性 = 用例被吃掉）
 #   COUNT-PER-FILE        逐文件生成行数 == 该文件 `grep -c '#\[test\]'`
 #   COUNT-TOTAL           主题文件生成行数之和 == `grep -h '#\[test\]' | wc -l`
@@ -153,7 +150,6 @@
 #                         判据写 disabled、Tier 写 T3
 #   WRITE-MISMATCH        待落盘文档的生成区行数或区外内容与预期不符
 # 用法: bash scripts/gen_coverage_index.sh
-# ===========================================================================
 set -o pipefail
 export LC_ALL=C
 
@@ -189,7 +185,7 @@ bail() { # 累积型错误统一出口（在写文档之前）
     fi
 }
 
-# --- REPO_ROOT 由 BASH_SOURCE 解析；解析失败立即 FATAL ----------------------
+# REPO_ROOT 由 BASH_SOURCE 解析；解析失败立即 FATAL
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
 if [[ -z "${REPO_ROOT:-}" || ! -d "$REPO_ROOT/tests/integration" ]]; then
     fatal "repo root 解析失败: '${REPO_ROOT:-<empty>}' 或 tests/integration 不存在"
@@ -217,7 +213,7 @@ index($0, B) > 0 && !b { b = NR } index($0, E) > 0 && !e { e = NR }
 END { exit (b > 0 && e > b) ? 0 : 1 }' "$DOC" ||
     fatal "$DOC 的 BEGIN/END GENERATED 标记顺序错误（END 必须在 BEGIN 之后）"
 
-# --- 输入清单 ---------------------------------------------------------------
+# 输入清单
 # 主题文件顺序 = 壳里 include! 的书写顺序（人工组织的语义顺序，不做字母排序）
 THEME_FILES=()
 while IFS= read -r inc; do
@@ -240,9 +236,7 @@ for f in "${ALL_FILES[@]}"; do [[ -r "$f" ]] || fatal "输入不可读: $f"; don
 WORK="$(mktemp -d)" || fatal "mktemp 失败"
 trap 'rm -rf "$WORK"' EXIT
 
-# ---------------------------------------------------------------------------
 # 判据表（与文件头注释逐条对应；label 只允许 run/compile/cross-check/sanitize/aux）
-# ---------------------------------------------------------------------------
 CRIT_TABLE='
 run_exe run
 run_exe_bounded run
@@ -419,7 +413,7 @@ while IFS=' ' read -r h lab; do
     CRIT["$h"]="$lab"
 done <<<"$CRIT_TABLE"
 
-# --- 夹具磁盘真值 → basename 索引（供「只给文件名」的引用收敛）-------------
+# 夹具磁盘真值 → basename 索引（供「只给文件名」的引用收敛）
 find tests/fixtures -type f \( -name '*.c' -o -name '*.s' -o -name '*.cpp' -o -name '*.h' \) \
     -print 2>/dev/null | sort >"$WORK/fixtures.txt" || fatal "find tests/fixtures 失败"
 [[ -s "$WORK/fixtures.txt" ]] || fatal "tests/fixtures 下未发现任何夹具源文件"
@@ -430,7 +424,7 @@ while IFS= read -r p; do
     BASE_COUNT["$b"]=$(( ${BASE_COUNT["$b"]:-0} + 1 ))
 done <"$WORK/fixtures.txt"
 
-# --- 助手真值之一：harness 的 pub(crate) fn（判据面的权威来源）-------------
+# 助手真值之一：harness 的 pub(crate) fn（判据面的权威来源）
 HARNESS_FNS="$(grep -hoE '^pub\(crate\) (async )?fn [A-Za-z0-9_]+' "${HARNESS_SRCS[@]}" |
     awk '{ print $NF }' | sort -u | tr '\n' ' ')"
 [[ -n "${HARNESS_FNS// /}" ]] || fatal "harness 中没有 pub(crate) fn（判据面真值缺失）"
@@ -440,13 +434,11 @@ for h in $HARNESS_FNS; do
 done
 bail
 
-# ---------------------------------------------------------------------------
-# 抽取器（awk）。主题子文件按 §5.2 是「纯 #[test] fn 序列」，所以
+# 抽取器（awk）。主题子文件按 是「纯 #[test] fn 序列」，所以
 #   测试体 = [fn 行, 下一个 #[test] 的前一行]，再从尾部裁掉空行与注释行
 # 这样既不需要脆弱的花括号配对（夹具里的 C 源码会在第 0 列写出 `}` / `struct ...`，
 # 计数法必然被带偏），也不会把下一个用例的 /// 文档注释（里面常写夹具名）
 # 误算进上一个用例。属性由 #[test] 的上下两侧一起收集（两种书写顺序都在用）。
-# ---------------------------------------------------------------------------
 cat >"$WORK/extract.awk" <<'AWK'
 function norm(s) { sub(/^#\[/, "", s); sub(/\][ \t]*$/, "", s); gsub(/[ \t]+/, " ", s); return s }
 BEGIN {
@@ -554,11 +546,11 @@ for f in "${ALL_FILES[@]}"; do
         -f "$WORK/extract.awk" "$f" || fatal "抽取器在 $f 上失败"
 done
 
-# --- 结构性校验 -------------------------------------------------------------
+# 结构性校验
 while IFS=$'\t' read -r file name; do
     [[ -n "$file" ]] || continue
     if [[ "$file" == tests/integration/* ]]; then
-        note_err "STRUCT-HELPER: $file 定义了非测试 fn \`$name\`（§14 要求 ^fn 数 == #[test] 数）"
+        note_err "STRUCT-HELPER: $file 定义了非测试 fn \`$name\`（要求 ^fn 数 == #[test] 数）"
     elif [[ ! -v CRIT["$name"] ]]; then
         note_err "JAC-UNMAPPED: $file 的本地助手 \`$name\` 未登记判据（见脚本头部推断表）"
     fi
@@ -572,14 +564,12 @@ done <"$WORK/dangle.tsv"
 for f in "${THEME_FILES[@]}"; do
     bad="$(grep -nE '^(use|mod)[ (]' "$f" 2>/dev/null || true)"
     [[ -z "$bad" ]] || while IFS= read -r hit; do
-        note_err "STRUCT-USE: $f:${hit%%:*} 出现顶层 use/mod（§5.2 规则 2 禁止）"
+        note_err "STRUCT-USE: $f:${hit%%:*} 出现顶层 use/mod（规则 2 禁止）"
     done <<<"$bad"
 done
 bail
 
-# ---------------------------------------------------------------------------
 # 行渲染：夹具 token → 仓库相对路径 + 存在性；助手 → 判据；属性 → Tier + 标注
-# ---------------------------------------------------------------------------
 resolve_tok() { # $1=token → stdout: 仓库相对路径（解析不出则空）
     local t="$1" cnt first
     case "$t" in
@@ -711,9 +701,7 @@ while IFS=$'\t' read -r kind file fn ign feat cfgs helps fixtok signal; do
 done <"$WORK/tests.tsv"
 bail
 
-# ---------------------------------------------------------------------------
-# 交叉校验（写文档之前）—— §10.1 的「索引与代码不会悄悄漂移」
-# ---------------------------------------------------------------------------
+# 交叉校验（写文档之前）—— 「索引与代码不会悄悄漂移」
 theme_expect=$(grep -h '#\[test\]' tests/integration/*.rs 2>/dev/null | wc -l | tr -d ' ')
 theme_rows=$(awk -F'\t' '$1 ~ /^tests\/integration\// { c++ } END { print c + 0 }' "$WORK/rows.tsv")
 [[ "$theme_rows" == "$theme_expect" ]] ||
@@ -737,11 +725,9 @@ theme_fn=$(grep -h '^fn ' tests/integration/*.rs 2>/dev/null | wc -l | tr -d ' '
 [[ "$theme_fn" == "$theme_expect" ]] ||
     note_err "STRUCT-HELPER: tests/integration/*.rs 的 ^fn 数 $theme_fn != #[test] 数 $theme_expect"
 
-# ---------------------------------------------------------------------------
-# §10.2 C++ ABI 夹具族对账：人工小节「C++ ABI 五主题」引用的行号与组集合，
+# C++ ABI 夹具族对账：人工小节「C++ ABI 五主题」引用的行号与组集合，
 # 必须与 tests/cpp_abi_gcc_cross_check.rs 的代码真值逐条一致。行号是抄来的，
 # 代码不会自己打招呼就移动，所以这里把它变成会红的断言（ABI-CITE-STALE）。
-# ---------------------------------------------------------------------------
 ABI_RS="tests/cpp_abi_gcc_cross_check.rs"
 ABI_META_FN="cpp_abi_groups_are_all_covered"
 if [[ ! -f "$ABI_RS" ]]; then
@@ -802,9 +788,7 @@ else
 fi
 bail
 
-# ---------------------------------------------------------------------------
 # 渲染生成区（统计 + 全量索引；数据行的唯一锚是行首 "| \`tests/"）
-# ---------------------------------------------------------------------------
 top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }' "$WORK/rows.tsv")
 {
     echo '> 本区域由 `scripts/gen_coverage_index.sh` 从 tests/ 代码与 tests/fixtures/ 磁盘真值'
@@ -827,7 +811,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     awk -F'\t' '{ c[$4]++ } END { for (k in c) printf "%s\t%d\n", k, c[k] }' "$WORK/rows.tsv" |
         sort | while IFS=$'\t' read -r k v; do echo "| $k | $v |"; done
     echo
-    echo "### Tier 分布（§9 权威表；T1/T2 是 CI job 划分，不是用例属性）"
+    echo "### Tier 分布（权威表；T1/T2 是 CI job 划分，不是用例属性）"
     echo
     echo "| Tier | 用例数 |"
     echo "|------|--------|"
@@ -874,7 +858,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     echo '列义：**判据** = 该用例实际验收的东西（`compile` 只看编译产物 / `run` 跑起来看退出码'
     echo '或输出 / `cross-check` 与 g++、宿主链接器或另一条 lowering 路径对照 / `sanitize` 带'
     echo 'sanitizer 运行或断言运行时失败 / `report-only` = `#[ignore]`，默认不执行；`disabled` ='
-    echo '被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = §9 档位（`T0` = cargo test --release'
+    echo '被 `#[cfg(any())]` 永久排除在构建之外）；**Tier** = 档位（`T0` = cargo test --release'
     echo '默认执行，`T3` = 特征门控 / 永不构建 / 需 GCC 源树）。Tier 列 `·` 之后是该用例携带的'
     echo '门控标注（含文件级 `#![cfg(unix)]`）。fixture 列的 `(inline)` 表示源码在函数体内联'
     echo '构造、没有外部夹具；`+N more` 表示同一用例还引用了更多夹具（完整清单由'
@@ -891,9 +875,7 @@ top_rows=$(awk -F'\t' '$1 !~ /^tests\/integration\// { c++ } END { print c + 0 }
     done
 } >"$WORK/gen.md"
 
-# ---------------------------------------------------------------------------
 # 只重写 BEGIN/END 区间；区外内容用哈希双向核对（人工校订区不得被覆盖）
-# ---------------------------------------------------------------------------
 awk -v B="$BEGIN_MARK" -v E="$END_MARK" -v GEN="$WORK/gen.md" '
 index($0, B) > 0 && !done {
     print
@@ -934,7 +916,7 @@ bail
 
 cat "$WORK/doc.new" >"$DOC" || fatal "写入 $DOC 失败"
 
-# --- 落盘后复核（幂等性的直接证据）-----------------------------------------
+# 落盘后复核（幂等性的直接证据）
 final_theme=$(awk -v B="$BEGIN_MARK" -v E="$END_MARK" '
 index($0, B) > 0 { inb = 1; next } index($0, E) > 0 { inb = 0 }
 inb && /^\| `tests\/integration\// { c++ } END { print c + 0 }' "$DOC")

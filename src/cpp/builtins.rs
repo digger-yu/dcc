@@ -142,7 +142,7 @@ use BuiltinTy::*;
 ///
 /// 分组: 内存操作 / 字符串操作 / 动态存储。
 pub static BUILTIN_LIBC_FUNCS: &[BuiltinFunc] = &[
-    // ===== 内存操作 (memcpy 族) =====
+    // 内存操作 (memcpy 族)
     BuiltinFunc {
         name: "memcpy",
         ret: VoidPtr,
@@ -209,7 +209,7 @@ pub static BUILTIN_LIBC_FUNCS: &[BuiltinFunc] = &[
         ret: Int,
         params: &[WCharPtr, WCharPtr, ULong],
     },
-    // ===== 字符串操作 (strlen 族) =====
+    // 字符串操作 (strlen 族)
     BuiltinFunc {
         name: "strlen",
         ret: ULong,
@@ -311,7 +311,7 @@ pub static BUILTIN_LIBC_FUNCS: &[BuiltinFunc] = &[
         ret: CharPtr,
         params: &[CharPtr, Int],
     },
-    // ===== 动态存储 =====
+    // 动态存储
     BuiltinFunc {
         name: "malloc",
         ret: VoidPtr,
@@ -337,7 +337,7 @@ pub static BUILTIN_LIBC_FUNCS: &[BuiltinFunc] = &[
         ret: VoidPtr,
         params: &[ULong, ULong],
     },
-    // ===== 进程控制 =====
+    // 进程控制
     BuiltinFunc {
         name: "abort",
         ret: Void,

@@ -431,7 +431,7 @@ impl MipsCodegen {
         }
     }
 
-    // ===== 局部变量分配 =====
+    // 局部变量分配
 
     fn plan_locals(&mut self, ast: Option<&FuncDecl>) {
         self.locals.clear();
@@ -454,7 +454,7 @@ impl MipsCodegen {
         off
     }
 
-    // ===== 函数生成 =====
+    // 函数生成
 
     fn gen_function(&mut self, func: &Function, ast: Option<&FuncDecl>) {
         // -fpatchable-function-entry: emit NOPs before and after label
@@ -759,7 +759,7 @@ impl MipsCodegen {
         self.emitted_return = true;
     }
 
-    // M25: MIPS va_arg 整数路径 — 从保存区顺序读 $v0
+    // MIPS va_arg 整数路径 — 从保存区顺序读 $v0
     // O32 ABI: $a0-$a3 在函数入口保存到 va_save 区,
     // va_arg 依次读取, 超出 4 个则从 caller 栈读.
     fn gen_va_arg_int(&mut self, _ap_name: &str) {
@@ -796,7 +796,7 @@ impl MipsCodegen {
         }
     }
 
-    // ===== Block item / stmt / expr =====
+    // Block item / stmt / expr
 
     fn gen_block_item(&mut self, item: &BlockItem, _ir: &TypedStmt) {
         match item {
@@ -1521,7 +1521,7 @@ impl MipsCodegen {
         self.emit_nop(); // delay slot
     }
 
-    // ===== MIPS 指令编码 =====
+    // MIPS 指令编码
 
     fn emit_addiu(&mut self, rt: u8, rs: u8, imm: i16) {
         let inst =
@@ -1785,12 +1785,12 @@ impl MipsCodegen {
             &pool,
         );
 
-        // --- volatile asm: 前置屏障 ---
+        // volatile asm: 前置屏障
         if volatile {
             self.emit_sync();
         }
 
-        // --- 加载 inout 输入值到分配的寄存器 ---
+        // 加载 inout 输入值到分配的寄存器
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_input && op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -1802,7 +1802,7 @@ impl MipsCodegen {
                 }
             }
         }
-        // --- 加载纯输入值到分配的寄存器 ---
+        // 加载纯输入值到分配的寄存器
         for (j, op) in resolved_operands.iter().enumerate() {
             if op.is_input && !op.is_output {
                 if let Some(ref alloc) = op.reg {
@@ -1816,7 +1816,7 @@ impl MipsCodegen {
             }
         }
 
-        // --- 解析模板并发射 asm ---
+        // 解析模板并发射 asm
         let resolved = Self::resolve_asm_template_enhanced(
             asm_str,
             output_constraints,
@@ -1828,7 +1828,7 @@ impl MipsCodegen {
         // 文本与机器码出自同一次解析: 不再按目标模式二选一。
         self.encode_and_emit_asm(&resolved, span_file, span_line);
 
-        // --- 写回输出寄存器到 C 变量 ---
+        // 写回输出寄存器到 C 变量
         let mut first_output_reg: Option<u8> = None;
         for (i, op) in resolved_operands.iter().enumerate() {
             if op.is_output && i < outputs.len() {
@@ -1843,12 +1843,12 @@ impl MipsCodegen {
             }
         }
 
-        // --- memory clobber 或 volatile: SYNC 编译器屏障 ---
+        // memory clobber 或 volatile: SYNC 编译器屏障
         if clobbers.iter().any(|c| c == "memory") || volatile {
             self.emit_sync();
         }
 
-        // --- 表达式结果: 第一个输出寄存器 → $v0 ($2) ---
+        // 表达式结果: 第一个输出寄存器 → $v0 ($2)
         if let Some(reg) = first_output_reg {
             if reg != 2 {
                 // move $v0, reg => addu $v0, reg, $zero
@@ -1949,7 +1949,7 @@ impl MipsCodegen {
         )
     }
 
-    // ===== MIPS FPU (Coprocessor 1) 指令编码 =====
+    // MIPS FPU (Coprocessor 1) 指令编码
 
     /// LWC1 ft, offset(base): Load Word to Coprocessor 1
     fn emit_lwc1(&mut self, ft: u8, base: u8, offset: i16) {
@@ -2308,7 +2308,7 @@ mod tests {
         assert!(cg.labels.contains_key("f"));
     }
 
-    // M25: MIPS va_arg 整数路径单元测试
+    // MIPS va_arg 整数路径单元测试
     // 验证 gen_va_arg_int 从保存区顺序读 $v0
     #[test]
     fn mips_va_arg_int_reads_sequentially_from_save_area() {
@@ -2371,7 +2371,7 @@ mod tests {
     }
 }
 
-// Backend trait implementation (Phase 3b)
+// Backend trait implementation
 mod backend {
     use super::*;
     use crate::cli::Arch;

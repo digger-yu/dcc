@@ -70,7 +70,7 @@ fn m15_strict_warning_compile() {
     );
 }
 
-/// M2.6: batch compilation test - compile a representative set
+/// batch compilation test - compile a representative set
 /// of existing C fixtures to .o files, verifying the compiler
 /// handles diverse C programs (asm, attributes, builtins, etc.).
 #[test]
@@ -117,9 +117,7 @@ fn m2_6_batch_compile() {
     assert!(fail == 0, "batch compile: {pass} passed, {fail} failed");
 }
 
-// ============================================================================
 // #error/#warning multi-format diagnostic snapshot tests
-// ============================================================================
 
 /// #error 诊断: GitHub 默认格式应包含 caret 和 source line
 #[test]
@@ -446,7 +444,7 @@ fn response_file_with_comments_and_quotes() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// M5: Bootstrap selftest — compile and run the bootstrap verification
+/// Bootstrap selftest — compile and run the bootstrap verification
 /// program that exercises 14 test groups (structs, function pointers,
 /// recursion, linked lists, bit ops, enums/unions, strings, long long,
 /// inline asm, variadic macros, _Static_assert, statement expressions,
@@ -482,7 +480,7 @@ fn m5_bootstrap_selftest() {
     assert!(stdout.contains("ALL 14 TEST GROUPS PASSED"), "unexpected output: {stdout}");
 }
 
-/// M5: Bootstrap determinism — compile the same source twice to .o and
+/// Bootstrap determinism — compile the same source twice to .o and
 /// verify byte-level identical output (deterministic codegen).
 #[test]
 fn m5_bootstrap_determinism() {

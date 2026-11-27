@@ -1,6 +1,6 @@
 // src/profile/gcov.rs - GCOV notes (.gcno) + 块/弧计数器
 //
-// 第一性原理: GCOV 用一个静态数组 (每基本块一个 counter) + 一个
+// GCOV 用一个静态数组 (每基本块一个 counter) + 一个
 // "边表" 决定哪些 counter 在跳转时被重置 (见 GCC libgcc/libgcov),
 // 从而用 O(N) 个 counter 计算出 O(E) 条边的执行次数。
 //
@@ -338,7 +338,7 @@ pub fn instrument_program(prog: &mut Program, source_name: &str, cfg: &GcovConfi
             line_counts: HashMap::new(),
         };
         // 插入 counter 自增调用: entry counter 在 body 顶部, 每条语句
-        // 的 counter 插在其正前方。
+        // counter 插在其正前方。
         if cfg.standalone {
             insert_counter_bump(&mut f.body, 0, idx, total_counters, &span);
         } else {

@@ -24,7 +24,7 @@ use crate::cpp::{
     parser::*,
 };
 
-// === ID 类型 ===
+// ID 类型
 
 /// typedef / using 别名链的展开深度上限。
 ///
@@ -57,7 +57,7 @@ impl From<SymbolId> for ClassId {
     }
 }
 
-// === 访问控制 ===
+// 访问控制
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Access {
@@ -67,7 +67,7 @@ pub enum Access {
     Private,
 }
 
-// === 符号种类 ===
+// 符号种类
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CxxSymbolKind {
@@ -203,7 +203,7 @@ struct MemberFnQuals {
     is_static: bool,
 }
 
-// === CxxType ===
+// CxxType
 
 /// C++ 类型。与 legacy lower 的 `MangleType` 不同，这里保留完整
 /// C++ 语义（引用不退化指针、cv 限定符等），只在 ABI lowering 时决定。
@@ -269,7 +269,7 @@ impl CxxType {
     }
 
     /// [expr.arith.conv] + [conv.prom]: 通常算术转换 (usual arithmetic conversions)
-    /// 的**复合类型** —— 二元算术/位运算应该按哪个类型记账。
+    /// **复合类型** —— 二元算术/位运算应该按哪个类型记账。
     ///
     /// 为什么不能像旧实现那样直接拿「左操作数类型」当结果类型: sema 一旦把结果
     /// 类型标错, 下游会在赋值处插一个并不存在的隐式转换。实测
@@ -392,7 +392,7 @@ impl CxxType {
     }
 }
 
-// === 基类信息 ===
+// 基类信息
 
 /// 基类描述（非虚继承）
 #[derive(Debug, Clone)]
@@ -402,7 +402,7 @@ pub struct BaseClass {
     pub is_virtual: bool,
 }
 
-// === 虚方法信息 ===
+// 虚方法信息
 
 /// 虚方法的 vtable 信息
 #[derive(Debug, Clone)]
@@ -415,9 +415,9 @@ pub struct VirtualMethodInfo {
     pub overrides: Option<SymbolId>,
 }
 
-// === 构造函数种类 ===
+// 构造函数种类
 
-/// 构造函数种类（Stage 4: copy/move ctor 最小匹配）
+/// 构造函数种类（copy/move ctor 最小匹配）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CtorKind {
     /// 普通构造函数
@@ -431,7 +431,7 @@ pub enum CtorKind {
     Delegating,
 }
 
-// === 类信息 ===
+// 类信息
 
 /// ctor-initializer 条目名 → 比对用的简单名。
 ///
@@ -522,7 +522,7 @@ pub struct ClassInfo {
     pub is_complete: bool,
 }
 
-// === 符号 ===
+// 符号
 
 #[derive(Debug, Clone)]
 pub struct CxxSymbol {
@@ -547,7 +547,7 @@ pub struct CxxSymbol {
     pub is_const: bool,
 }
 
-// === 作用域 ===
+// 作用域
 
 /// 作用域类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,7 +604,7 @@ impl Scope {
     }
 }
 
-// === Sema 上下文 ===
+// Sema 上下文
 
 /// 自动存储期析构的**作用域帧** (C++ [basic.stc.auto] + [stmt.return]/[stmt.jump])。
 ///
@@ -662,7 +662,7 @@ pub struct Sema {
     /// 把 `value` 写在这里, 并且绝大多数实例沿继承链取它 —— 不登记这张表,
     /// `is_pointer<int*>::value` 在表达式里就只能报「identifier is not a value」。
     static_const_values: HashMap<SymbolId, i128>,
-    /// M54: 全局 / 命名空间作用域变量的**静态初始化表达式** (按 SymbolId 索引)。
+    /// 全局 / 命名空间作用域变量的**静态初始化表达式** (按 SymbolId 索引)。
     ///
     /// HIR 的 `HirTopLevelDecl::Variable` 只携带 SymbolId, 而链接名由
     /// `compute_linkage_name` 决定 (命名空间变量是 `ns_a`), 因此发射端
@@ -671,7 +671,7 @@ pub struct Sema {
     /// .bss, 运行读到 0。现在按符号留住 (parser 已把 constexpr 调用等
     /// 常量表达式折成字面量, 本表存的即是可直接发射的静态初值)。
     global_var_inits: HashMap<SymbolId, CppExpr>,
-    /// M26.1 (native): TU 级异常规范收集结果 - `noexcept(expr)` 谓词单一真源。
+    /// TU 级异常规范收集结果 - `noexcept(expr)` 谓词单一真源。
     /// `noexcept_pos`: 声明为 noexcept 的函数键 (自由函数 `name`, 成员 `Class::name`,
     /// 构造 `Class::ctor`, 析构 `Class::dtor`)。
     noexcept_pos: HashSet<String>,
@@ -696,7 +696,7 @@ pub struct Sema {
     class_decls_by_name: HashMap<String, ClassDecl>,
     /// 自动存储期析构的作用域帧栈 (见 [`DtorFrame`])
     dtor_frames: Vec<DtorFrame>,
-    // ===== Stage 8: 模板迁入 sema =====
+    // 模板迁入 sema
     /// 模板注册表 (语义镜像, 与 `cpp::native` 的 `TemplateRegistry` 共享同一份数据)
     pub(crate) templates: crate::cpp::template::TemplateRegistry,
     /// 模板定义锚点 (模板名 -> 声明锚点, 即前缀存活声明数)。
@@ -745,7 +745,7 @@ impl Sema {
             out_of_class_dtor_defs: HashSet::new(),
             class_decls_by_name: HashMap::new(),
             dtor_frames: Vec::new(),
-            // Stage 8: 模板迁入 sema
+            // 模板迁入 sema
             templates: crate::cpp::template::TemplateRegistry::default(),
             template_anchor: HashMap::new(),
             current_template_params: Vec::new(),
@@ -792,7 +792,7 @@ impl Sema {
         result
     }
 
-    // --- scope 管理 ---
+    // scope 管理
 
     pub fn global_scope(&self) -> ScopeId {
         self.global_scope
@@ -905,7 +905,7 @@ impl Sema {
         parent
     }
 
-    // --- symbol 管理 ---
+    // symbol 管理
 
     /// 计算 namespace 内符号的 linkage name（`ns1_ns2_name` 形式）。
     /// 类成员跳过（由 lower_ir 专门处理 mangling）。
@@ -1024,12 +1024,12 @@ impl Sema {
         &self.symbols
     }
 
-    /// M54: 全局变量的静态初始化表达式表 (供 native 发射端取用)。
+    /// 全局变量的静态初始化表达式表 (供 native 发射端取用)。
     pub fn global_var_inits(&self) -> &HashMap<SymbolId, CppExpr> {
         &self.global_var_inits
     }
 
-    /// M54: 判定本条全局变量声明是否是当前作用域里已有变量的**重声明**。
+    /// 判定本条全局变量声明是否是当前作用域里已有变量的**重声明**。
     ///
     /// [basic.def]/[dcl.array]: `extern char ea[];` 与 `char ea[3] = {...};`
     /// 是同一个对象的声明与定义。旧实现给每条声明各建一个 SymbolId, 名字
@@ -1065,7 +1065,7 @@ impl Sema {
         None
     }
 
-    // --- name lookup ---
+    // name lookup
 
     /// 非限定名字查找: 从当前作用域向上查找
     pub fn lookup_unqualified(&self, name: &str) -> Vec<SymbolId> {
@@ -1268,7 +1268,7 @@ impl Sema {
 
     /// 与 `class_constant_member` 同语义, 多出 `is_template_param_context` 入参。
     ///
-    /// Stage 8.2: 依赖成员访问 (`is_pointer<T>::value` 在 traits 体里) 在替换上下文
+    /// 依赖成员访问 (`is_pointer<T>::value` 在 traits 体里) 在替换上下文
     /// 不应立即求值, 否则 traits 会读到未替换的形参而返回错误值。
     fn class_constant_member_with_ctx(
         &self,
@@ -1583,7 +1583,7 @@ impl Sema {
         self.all_virtual_bases_of(derived).contains(&base)
     }
 
-    /// G22: 成员访问检查 ([class.access]).
+    /// 成员访问检查 ([class.access]).
     ///
     /// 合法条件:
     /// - `public` 成员: 任何上下文;
@@ -1803,7 +1803,7 @@ impl Sema {
         ))
     }
 
-    // --- class 操作 ---
+    // class 操作
 
     /// 检查两个函数类型的签名是否匹配（用于 override 检查）
     /// 比较参数类型列表和 const 性（返回类型协变暂不检查）
@@ -2233,7 +2233,7 @@ impl Sema {
         Ok(class_id)
     }
 
-    // --- HIR 构建 ---
+    // HIR 构建
 
     /// 获取构建好的 HIR
     pub fn hir(&self) -> &HirTranslationUnit {
@@ -2250,7 +2250,7 @@ impl Sema {
         std::mem::take(&mut self.symbols)
     }
 
-    /// M54: 把浮点字面量文本剥成数值部分 (去精度后缀)。
+    /// 把浮点字面量文本剥成数值部分 (去精度后缀)。
     ///
     /// 词法器将 `0.5f` / `2.5l` 的后缀留在同一个数字 token 里, 而下游按
     /// `text.parse::<f64>()` / `float80::from_decimal(text)` 取值: 带后缀的文本
@@ -2265,7 +2265,7 @@ impl Sema {
         crate::cpp::const_text::float_literal_digits(text)
     }
 
-    // --- HIR 构建辅助 ---
+    // HIR 构建辅助
 
     fn add_expr(&mut self, kind: HirExprKind, ty: CxxType) -> HirExprId {
         let id = HirExprId(self.hir.exprs.len());
@@ -2406,7 +2406,7 @@ impl Sema {
         ))
     }
 
-    // --- MangleType -> CxxType ---
+    // MangleType -> CxxType
 
     fn convert_type(&mut self, mt: &MangleType) -> Result<CxxType, String> {
         match mt {
@@ -2469,7 +2469,7 @@ impl Sema {
             },
             MangleType::Array(t, n) => {
                 let inner = self.convert_type(t)?;
-                // M54: `n == 0` 是 parser 对**不完整数组类型**的编码
+                // `n == 0` 是 parser 对**不完整数组类型**的编码
                 // (`extern char ea[];` / `T a[];` 无初值), [basic.types] 里
                 // 它没有大小 (零长度数组在标准 C++ 中也非法), 故对应到
                 // `Array(_, None) = 边界未知`, 而不是“长度为 0 的数组”。
@@ -2516,7 +2516,7 @@ impl Sema {
                 Err(format!("unknown class type: {}", inst))
             },
             MangleType::Class(name) => {
-                // M52: **elaborated type specifier** (`struct _IO_FILE` /
+                // **elaborated type specifier** (`struct _IO_FILE` /
                 // `union SemUnion` / `enum Kind`) —— parser 为了兼容 legacy C
                 // 输出 (`lower.rs` 靠这个前缀重新拼出合法的 C 声明符), 把关键字
                 // 一起塑进了类名. 但 C++ 语义上这个类型就叫 `_IO_FILE`:
@@ -2638,7 +2638,7 @@ impl Sema {
                 if let Some(sym) = self.resolve_class_symbol(name) {
                     return Ok(CxxType::Class(ClassId::from(sym)));
                 }
-                // M52: 同理, **namespace 作用域里的 typedef/using 别名**
+                // 同理, **namespace 作用域里的 typedef/using 别名**
                 // (`namespace std { typedef float float32_t; }` 见 <stdfloat>)
                 // 也不在使用点的词法作用域链上 —— 之前只有类名有全局回退,
                 // 别名没有, 于是 `<stdfloat>` 的 `std::float32_t` 报
@@ -2876,7 +2876,7 @@ impl Sema {
         self.class_infos[class_id.0].bases = bases.to_vec();
     }
 
-    // --- 运算符重载分发 (infix) ---
+    // 运算符重载分发 (infix)
 
     /// 把 `BinOpKind` 映射到 Itanium 运算符编码名 (`operatorls` / `operatorix` …).
     /// `None` = 不可重载的中缀运算 (`&&` / `||` 有特殊语义, 不走重载).
@@ -3249,7 +3249,7 @@ impl Sema {
         ))
     }
 
-    // --- 表达式构建 ---
+    // 表达式构建
 
     fn build_expr(&mut self, expr: &CppExpr) -> Result<HirExprId, String> {
         match expr {
@@ -3459,7 +3459,7 @@ impl Sema {
                 crate::cpp::parser::SizeofArg::Type(t) => {
                     let cxx_ty = self.convert_type(t)?;
                     // sizeof 要求完整类型 ([expr.sizeof]/1): 指向不完整类
-                    // 的指针 sizeof 合法 (是 `Pointer`), 不完整类本身则硬错。
+                    // 指针 sizeof 合法 (是 `Pointer`), 不完整类本身则硬错。
                     self.require_complete_type(&cxx_ty)?;
                     Ok(self.add_expr(
                         HirExprKind::SizeOf(cxx_ty),
@@ -3559,7 +3559,7 @@ impl Sema {
                 }
                 let field_sym = syms[0];
 
-                // G22: 访问检查 (ThisMember: 上下文总是当前类)
+                // 访问检查 (ThisMember: 上下文总是当前类)
                 self.check_member_access(field_sym, name)?;
 
                 let field_ty = self
@@ -3681,7 +3681,7 @@ impl Sema {
                 }
                 let field_sym = syms[0];
 
-                // G22: 访问检查
+                // 访问检查
                 self.check_member_access(field_sym, name)?;
 
                 let field_ty = self
@@ -4657,7 +4657,7 @@ impl Sema {
         }
     }
 
-    // --- 语句构建 ---
+    // 语句构建
 
     fn build_stmt(&mut self, stmt: &CppStmt) -> Result<HirStmtId, String> {
         match stmt {
@@ -4715,7 +4715,7 @@ impl Sema {
                 }))
             },
             CppStmt::IfConstexpr { cond, then, els } => {
-                // M17.0: `if constexpr` 真正的分支省略
+                // `if constexpr` 真正的分支省略
                 // 先尝试在编译期求值条件，如果成功：
                 //   - true (非零): 只 build then 分支
                 //   - false (零): 只 build else 分支
@@ -5297,7 +5297,7 @@ impl Sema {
         let mut stmts = Vec::new();
         for stmt in &body.stmts {
             // `break` / `continue` 离开作用域 ([stmt.jump]/2): 把当前仍存活的局部量
-            // 的析构**平铺**在跳转之前。不能包成嵌套 Compound —— lower_if 的 then
+            // 析构**平铺**在跳转之前。不能包成嵌套 Compound —— lower_if 的 then
             // 分支里再套一层 Compound 时跳转边会落在错误的块上, 实测
             // `if (i == 1) { note('B'); break; }` 把 then 分支里的全部语句变成死代码。
             if matches!(stmt, CppStmt::Break | CppStmt::Continue) {
@@ -5443,7 +5443,7 @@ impl Sema {
         Some(self.add_stmt(HirStmtKind::Compound(stmts)))
     }
 
-    // --- 函数构建 ---
+    // 函数构建
 
     /// `new T(...)` / placement new 的构造选定: 只对类类型有意义。
     fn resolve_ctor_for_type(&self, ty: &CxxType, args: &[HirExprId]) -> Option<SymbolId> {
@@ -5760,7 +5760,7 @@ impl Sema {
     /// 重载集里 const 限定候选的选定辅助: 隐式对象实参是否为 const 对象。
     ///
     /// 覆盖 `const M c; c.f()` (Local/Global 符号的顶层 cv)、const 成员函数体内
-    /// 的 `this->f()` / 裸调 `f()`、以及沿 `a.b.f()` 链传递的 const 性。
+    /// `this->f()` / 裸调 `f()`、以及沿 `a.b.f()` 链传递的 const 性。
     /// **未覆盖**: 指针/引用所指对象的 cv —— `MangleType` 目前完全不携带嵌套 cv
     /// (`const M *p` 与 `M *const p` 都降成 `Pointer(Class(M))`), 因此 `p->f()`
     /// 仍按非 const 选候选; 这属于类型层的既有口径, 不是此处的选择分支。
@@ -5870,7 +5870,7 @@ impl Sema {
             // **命名空间** (`int geo::total(const Point& p) { ... }`)。parser 只有词形,
             // 无法区分 `Ns::` 与 `Class::`, 一律发成 `MemberFn`; 持有符号表的 sema 才能
             // 定夺。以前这里直接 `unknown class` 报错, 于是「命名空间里声明 + 类外定义」
-            // 的自由函数在 native 路径上完全进不去。
+            // 自由函数在 native 路径上完全进不去。
             None => {
                 if let Some(ns_scope) = self.find_namespace_scope(class) {
                     return self.build_out_of_line_ns_free_fn(ns_scope, name, ret, params, body);
@@ -6357,7 +6357,7 @@ impl Sema {
         Ok(fn_sym)
     }
 
-    // --- 构造函数构建 ---
+    // 构造函数构建
 
     /// 构建构造函数 (C1 + C2 两个变体).
     ///
@@ -6489,7 +6489,7 @@ impl Sema {
             ret_ty: ret_ty.clone(),
         });
 
-        // === 基子对象构造变体 (C2) ===
+        // 基子对象构造变体 (C2)
         //
         // Itanium: 任何类子对象 (非虚基 / 虚基) 都由包含它的构造函数用 C2
         // 变体构造; C2 不构造自己的虚基类 (由最派生对象的 C1 统一构造一次)。
@@ -6706,7 +6706,7 @@ impl Sema {
     ///
     /// lower_ir 的析构收尾 (dtor epilogue) 目前无法降级虚基类析构
     /// (`Unsupported("virtual base destructor")`), 因此对这类**用户未声明析构**
-    /// 的多态 / 含虚基类, 不合成隐式析构, 以免凭空给已有虚继承夹具引入
+    /// 多态 / 含虚基类, 不合成隐式析构, 以免凭空给已有虚继承夹具引入
     /// 无法 lower 的 D1/D2 体。这是已文档化的 lower_ir 虚基析构缺口, 与非虚
     /// 继承的正常析构域互不影响。
     fn class_has_virtual_base(&self, class_id: ClassId, seen: &mut Vec<ClassId>) -> bool {
@@ -6999,7 +6999,7 @@ impl Sema {
                         [] => vec![self.add_expr(
                             HirExprKind::IntLiteral(0),
                             // 值初始化的零必须带**成员自己的类型**, 否则 `double a;`
-                            // 的 `a()` 会按 int 语义写 4 字节。
+                            // `a()` 会按 int 语义写 4 字节。
                             field_ty.clone().unwrap_or(CxxType::Integer {
                                 bits: 32,
                                 signed: true,
@@ -7070,7 +7070,7 @@ impl Sema {
     /// `std::type_info` 可见 (即 `#include <typeinfo>`) 时按标准返回引用, 夹具
     /// 就能直接 `typeid(x).name()` / `.before()`, 与 g++ 同源可对照。
     ///
-    /// `<typeinfo>` 未被包含时回退成 M17 的降级形态 `void*` (不透明 typeinfo
+    /// `<typeinfo>` 未被包含时回退成 的降级形态 `void*` (不透明 typeinfo
     /// 对象地址, 只做地址相等比较): 早期夹具全靠 `typeid(A) == typeid(B)`,
     /// 引用形态会让它们需要真正的 `operator==`, 属于不必要的破坏。
     fn typeid_result_type(&self) -> CxxType {
@@ -7235,7 +7235,7 @@ impl Sema {
 
     /// 判断构造函数的种类（copy / move / normal / delegating）。
     ///
-    /// Stage 4: 最小匹配规则:
+    /// 最小匹配规则:
     /// - Copy ctor: 第一个参数是 `const T&` 或 `T&`（T 是类自身）
     /// - Move ctor: 第一个参数是 `T&&`（T 是类自身）
     /// - Delegating: 初始化列表第一项是类名自己（委托到同类的其他构造函数）
@@ -7290,7 +7290,7 @@ impl Sema {
         Ok(hir_args)
     }
 
-    // --- 声明构建 ---
+    // 声明构建
 
     fn build_decl(&mut self, decl: &CppDecl) -> Result<(), String> {
         match decl {
@@ -7461,7 +7461,7 @@ impl Sema {
                 let var_ty = self.convert_type(ty)?;
                 // 全局对象定义要求完整类型 (含数组元素)。
                 self.require_complete_type(&var_ty)?;
-                // M54: 重声明 (extern 声明 + 定义) 复用同一符号, 不完整数组
+                // 重声明 (extern 声明 + 定义) 复用同一符号, 不完整数组
                 // 由定义处的真实边界补齐; 详见 `global_var_redeclaration`。
                 let redecl = self.global_var_redeclaration(name, &var_ty);
                 let is_class_object = matches!(&var_ty, CxxType::Class(_));
@@ -7490,7 +7490,7 @@ impl Sema {
                     self.register_global_dynamic_init(sym, cid)?;
                 }
                 self.hir.top_level.push(HirTopLevelDecl::Variable(sym));
-                // M54: 初值必须留住 —— 它是全局对象静态存储内容的唯一来源。
+                // 初值必须留住 —— 它是全局对象静态存储内容的唯一来源。
                 // `build_expr` 保留原有语义 (参与重载决议/诊断), 但表达式本身
                 // 按原始 AST 存下, 由 native 发射端折叠成静态初始化器。
                 if let Some(e) = init {
@@ -7581,7 +7581,7 @@ impl Sema {
             },
             CppDecl::RawExternC(text) => {
                 // `extern "C" { ... }` 在降级阶段保留为原文, 但 native 路径需要其中
-                // 的声明 (如 <thread> 的 `struct dccpp_thread;` 前向声明与函数原型),
+                // 声明 (如 <thread> 的 `struct dccpp_thread;` 前向声明与函数原型),
                 // 因此剥去外壳重新解析, 逐条走同一构建流程.
                 // 解析失败时保持原行为 (整块忽略), 不因语法缺口阻断整份编译.
                 let inner = Self::extern_c_block_inner(text);
@@ -7612,7 +7612,7 @@ impl Sema {
                 self.build_decl(decl)
             },
             CppDecl::FullSpec { .. } => {
-                // M51: 全特化 (`template <> struct X<int> { ... }`, `<stdfloat>` /
+                // 全特化 (`template <> struct X<int> { ... }`, `<stdfloat>` /
                 // `<print>` 惯用法) 不是独立实体: 它的成员属于被特化的那个类,
                 // 由 native.rs 的 TemplateRegistry (`register_full` ->
                 // `instantiate_class`) 在实例化时展开. 在这里递归内部成员会把
@@ -7694,7 +7694,7 @@ impl Sema {
                 // 顶层 enum: 登记枚举常量 (含编译期值) + 枚举类型名
                 self.register_enum(name, underlying, variants, Access::Public)
             },
-            // M54: `static_assert` 是纯编译期断言: 不产生符号、不占存储, 只需
+            // `static_assert` 是纯编译期断言: 不产生符号、不占存储, 只需
             // 给出**真假**. parser 已用带 constexpr 函数调用折叠的求值器把条件折成
             // `IntLit` (`static_assert(square(12) == 144)`); 这里再用自己的常量
             // 上下文兜一次 (`static_assert(1 == sizeof(long))` 之类纯字面量比较)。
@@ -7764,7 +7764,7 @@ impl Sema {
         }
     }
 
-    /// G22: 成员声明的访问级别 (parser 类体循环记录的 `member_access` 转换).
+    /// 成员声明的访问级别 (parser 类体循环记录的 `member_access` 转换).
     fn member_access_of(
         &self,
         class_decl: &crate::cpp::parser::ClassDecl,
@@ -8124,7 +8124,7 @@ impl Sema {
             },
             CppDecl::Class(inner) => {
                 // 嵌套类: 符号本身的访问级别 = 声明处的 `access` (来自 parser
-                // 的 member_access 表; 未记录时按 `struct`/`class` 默认回退),
+                // member_access 表; 未记录时按 `struct`/`class` 默认回退),
                 // 历史上写死成 is_struct 判定, 使 `class` 里 `public:` 嵌套类
                 // 被误当成 private.
 
@@ -8231,7 +8231,7 @@ impl Sema {
         }
     }
 
-    // --- 入口方法 ---
+    // 入口方法
 
     /// 第一遍注册：递归扫描顶层声明，为所有类（含 namespace 内）注册前向符号。
     fn register_classes_deep(&mut self, decls: &[CppDecl]) {
@@ -8278,7 +8278,7 @@ impl Sema {
         }
     }
 
-    // === M26.1 (native): `noexcept(expr)` 谓词 — [except.spec] 单一真源 ===
+    // `noexcept(expr)` 谓词 — [except.spec] 单一真源
 
     /// 登记一处函数声明/定义的异常规范。
     /// `pos` = 该声明声明 noexcept; `neg` = 该声明 potentially-throwing。
@@ -8724,11 +8724,11 @@ impl Sema {
         &text[start..end]
     }
 
-    // ===== Stage 8.1: 模板声明进入 SymbolTable =====
+    // 模板声明进入 SymbolTable
 
     /// 注册一个 `template <...> ...` 声明进 sema (薄封装到 `TemplateRegistry`)。
     ///
-    /// Stage 8.1: 让 `register_template_decl` 作为 sema 的入口, 把 `params` /
+    /// 让 `register_template_decl` 作为 sema 的入口, 把 `params` /
     /// `requires` / 内部 `decl` 一并登记; 同时把锚点写入 `template_anchor`。
     pub fn register_template_decl(
         &mut self,
@@ -8811,7 +8811,7 @@ impl Sema {
         Some((body.as_str(), params))
     }
 
-    // ===== Stage 8.2: 依赖类型与依赖表达式 =====
+    // 依赖类型与依赖表达式
 
     /// 递归判断 `MangleType` 是否含模板形参 ([temp.dep])。
     ///
@@ -8850,7 +8850,7 @@ impl Sema {
         self.class_constant_member_with_ctx(class_sym, member, 0, true)
     }
 
-    // ===== Stage 8.3: 函数模板实参推导 =====
+    // 函数模板实参推导
 
     /// 函数模板实参推导入口 ([temp.deduct])。
     ///
@@ -8913,11 +8913,11 @@ impl Sema {
         None
     }
 
-    // ===== Stage 8.4: 类模板显式/隐式实例化 =====
+    // 类模板显式/隐式实例化
 
     /// 收集 HIR 中的模板使用点 (含 ctor-initializer / global var init / expression)。
     ///
-    /// Stage 8.4: 由 sema 驱动而不是由 `collect_templates_from_decl` 旁路扫描。
+    /// 由 sema 驱动而不是由 `collect_templates_from_decl` 旁路扫描。
     pub fn instantiation_worklist(&self) -> Vec<(String, Vec<crate::cpp::mangle::MangleType>)> {
         self.instantiation_worklist_items.clone()
     }
@@ -8998,7 +8998,7 @@ impl Sema {
         })
     }
 
-    // ===== Stage 8.5: 实例化缓存命中/未命中统计 =====
+    // 实例化缓存命中/未命中统计
 
     /// 缓存命中率 (0.0 - 1.0), 供 verbose summary 输出。
     pub fn cache_hit_ratio(&self) -> f64 {
@@ -9010,7 +9010,7 @@ impl Sema {
         }
     }
 
-    // ===== Stage 8.6: 偏特化匹配与排序 =====
+    // 偏特化匹配与排序
 
     /// 偏特化排序入口 ([temp.spec.partial.order])。
     ///
@@ -9044,7 +9044,7 @@ impl Sema {
         best.map(|(_, n, p, a)| (n, p, a))
     }
 
-    // ===== Stage 8.7: requires / concept 求值 =====
+    // requires / concept 求值
 
     /// 在推导期求一个 `requires` 子句 (含概念展开)。
     ///
@@ -9066,10 +9066,10 @@ impl Sema {
         self.templates.evaluate_constraint(cond, &ctx)
     }
 
-    // ===== Stage 10.2: capability detector 二次校验 =====
+    // capability detector 二次校验
 
     /// 对 `detect_features` 的结果做二次校验: 所有 `EndToEnd` 特性必须至少有
-    /// 一个最小 fixture 通过。Stage 8 完成后, 默认返回 Ok; 后续可挂额外
+    /// 一个最小 fixture 通过。当前实现完成后, 默认返回 Ok; 后续可挂额外
     /// 校验收紧。
     ///
     /// 当前实际校验范围:
@@ -9077,7 +9077,7 @@ impl Sema {
     /// - `FunctionTemplate` / `ClassTemplate` / `PartialSpecialization` /
     ///   `Concept` 走模板管线: 若 `self.templates.templates` 为空, 也没有任何
     ///   `register_*` 调用历史, 一律视作"detector 误判"返回拒绝。
-    /// - `DependentTemplateArg` (Stage 8 修过的 `NtExpr` / `TplMember` 路径):
+    /// - `DependentTemplateArg` (修过的 `NtExpr` / `TplMember` 路径):
     ///   必须至少有 `evaluate_constraint` / `class_constant_member_in_tpl_ctx`
     ///   之一可达, 否则走 legacy 兜底 (`Parsed` 档)。
     pub fn can_serve_features(
@@ -9125,7 +9125,7 @@ impl Sema {
 
     /// 将 parser 的 AST 声明列表转换为 HIR。
     pub fn build_hir_from_decls(&mut self, decls: &[CppDecl]) -> Result<(), String> {
-        // M26.1 (native): 先全 TU 收集异常规范与类声明表, 作为 noexcept(expr)
+        // 先全 TU 收集异常规范与类声明表, 作为 noexcept(expr)
         // 谓词的单一真源 (类内声明与类外定义都参与)。
         self.collect_noexcept_specs(decls);
 
@@ -9192,7 +9192,7 @@ mod tests {
         assert_eq!(arities, vec![0, 1, 2]);
     }
 
-    // ===== G16: SFINAE Integration Tests =====
+    // SFINAE Integration Tests
 
     #[test]
     fn test_sfinae_filter_helpers() {
@@ -9541,7 +9541,7 @@ mod tests {
         let _ = result;
     }
 
-    // === Stage 4: 非虚继承测试 ===
+    // 非虚继承测试
 
     #[test]
     fn single_inheritance_register_bases() {
@@ -10483,7 +10483,7 @@ mod tests {
         }
     }
 
-    /// G22 访问控制回归 (`typeid_rtti` 夹具当时的报错
+    /// 访问控制回归 (`typeid_rtti` 夹具当时的报错
     /// `Access check: 'age' is Private (context: class None)`):
     /// 自由函数/无类上下文下访问 **public** 字段必须合法, 而访问 private
     /// 字段必须被拒 —— 两个方向都断言, 否则"根本不检查"也能貌似通过。
@@ -10732,7 +10732,7 @@ mod tests {
         let _hir = sema.into_hir();
     }
 
-    /// Stage 7 RTTI: `typeid(e)` 按 e 的静态类型分流 —— 多态类 glvalue 走
+    /// RTTI: `typeid(e)` 按 e 的静态类型分流 —— 多态类 glvalue 走
     /// `TypeInfoDyn` (运行期从 vptr 前一槽读真实 typeinfo), 非多态类对象与
     /// `typeid(T)` 走 `TypeInfoRef` (静态 typeinfo 符号地址)。
     #[test]
@@ -10912,7 +10912,7 @@ mod tests {
         assert_eq!(sema.get_symbol(g).unwrap().linkage_name.as_deref(), Some("std_x"));
     }
 
-    // === M26.1 (native): noexcept(expr) 谓词单元测试 ===
+    // noexcept(expr) 谓词单元测试
 
     /// 辅助: 解析 C++ 源 → 建 HIR (含 noexcept 异常规范预扫描)。
     fn build_sema_from_src(src: &str) -> Sema {
@@ -11014,7 +11014,7 @@ Plain* qp;
         );
     }
 
-    // ===== Stage 7 对象模型: 多继承下的虚函数登记 =====
+    // 对象模型: 多继承下的虚函数登记
 
     /// 类名 -> ClassId (测试里按名取类, 不依赖符号登记顺序)。
     fn class_id_of(sema: &Sema, name: &str) -> ClassId {
@@ -11314,7 +11314,7 @@ struct C : A, B { int call_a1() { return a1(); } int call_b1() { return b1(); } 
 
     #[test]
     fn unqualified_inherited_members_bind_this_to_the_member_subobject() {
-        // 任务 4: 派生类成员内 `return prot();` 一类非限定名字必须沿基类链
+        // 派生类成员内 `return prot();` 一类非限定名字必须沿基类链
         // (含虚基) 解析。此前 sema 的 `lookup_unqualified` 只走词法作用域链,
         // 基类成员全部报 `undeclared identifier`。
         //
@@ -11387,7 +11387,7 @@ struct Fin : Mid { int use_missing() { return nowhere_to_find(); } };
         assert!(err.contains("undeclared identifier: nowhere_to_find"), "实际诊断: {}", err);
     }
 
-    // ===== Stage 8.6 / 8.7 / 10.5: 模板与约束测试 =====
+    // 模板与约束测试
 
     #[test]
     fn test_instantiate_class() {
@@ -11424,7 +11424,7 @@ struct Fin : Mid { int use_missing() { return nowhere_to_find(); } };
     }
 }
 
-// ===== G14: Dependent Name Resolution Helper Types =====
+// Dependent Name Resolution Helper Types
 
 /// Context for dependent name resolution during template instantiation
 #[derive(Debug, Clone, Default)]
@@ -11486,7 +11486,7 @@ pub fn extended_float_bits(name: &str) -> Option<u16> {
     })
 }
 
-/// M52: 若一个 `MangleType::Class` 名字带 **elaborated type specifier** 前缀
+/// 若一个 `MangleType::Class` 名字带 **elaborated type specifier** 前缀
 /// (`struct X` / `union U` / `enum E` / `class C`), 返回它真正 denotate 的
 /// tag 名; 否则返回 `None`.
 ///

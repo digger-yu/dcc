@@ -1,4 +1,4 @@
-/* P4 F8: V5 防回归夹具 —— `conjl` / `_Complex long double` 取负与共轭
+/* 防回归夹具 —— `conjl` / `_Complex long double` 取负与共轭
  * 是纯 x87 路径 (builtins.rs:1563, dispatch.rs 取负共轭分支)。
  * 本夹具在 O0/O1/O2/O3 四档下与 gcc 逐字节比对运行结果。
  *

@@ -1,22 +1,20 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ============================================================================
-// Phase 6.2（收尾）：gdb 在 dcc `-g` 的真产物里**读得到**局部变量
+// gdb 在 dcc `-g` 的真产物里**读得到**局部变量
 //
-// 这一组用例是 §11.30/§11.32 那条「位置对拍只在 readelf 层、没有调试器层实读证据」欠账的
+// 这一组用例是 /那条「位置对拍只在 readelf 层、没有调试器层实读证据」欠账的
 // 还账。它盖的是两条完全不同的 DWARF 路线，而且两条都用**反向对照**钉住「不是空转」：
 //
 //   * `DW_OP_regN`：`register int v asm("rbx")` 的住在活寄存器里。判据不是「读到 42」就算完
 //     ——还要单独验一次「把 %rbx 改掉，print v 立刻跟着变」。只会读内存副本的实现也能读到 42，
 //     但那条对照会红，因为它读的不是寄存器。
 //   * `DW_OP_fbreg`：普通局部 `int t` 住在 `%r13-72`，而 `DW_OP_fbreg: -88` 是**相对 CFA**
-//     的。整体偏 8 字节从 readelf 上看不出来（§11.32 写的那条 `cfa_frame_offset` 单源就是为
+//     的。整体偏 8 字节从 readelf 上看不出来（写的那条 `cfa_frame_offset` 单源就是为
 //     这个），所以判据是「在 gdb 眼里的那个地址上装一个哨兵，再让**程序自己**往同一处写
 //     sink 的返回值」：观察点必须报 `Old value = 哨兵 / New value = 1`。这一条同时钉死了
 //     调试侧的 CFA 与发射器实际用的栈槽是同一个事实。
 //
-// 以及 §11.32「仍未做的」里那句「先验一次调试器确实读得到」——验的就是上面两条。
-// ============================================================================
+// 以及「仍未做的」里那句「先验一次调试器确实读得到」——验的就是上面两条。
 
 /// gdb 那句内部错误的特征串（修复前后各实测过一次：修复前一次 `-batch` 会话刷 86 条）。
 const GDB_CU_SYMTAB_ERROR: &str = "in read in CU, but not in symtab";
@@ -29,7 +27,7 @@ fn gdb_reads_dcc_debug_info_locals_through_reg_and_fbreg() {
     }
     let (_sf, exe) = dwarf_gdb_build("dwarfgdb", &["-g"], true);
 
-    // ── 主证据：一条会话里同时读到两条路线，且栈槽那条经过「程序自己写」的验证 ──
+    // 主证据：一条会话里同时读到两条路线，且栈槽那条经过「程序自己写」的验证
     let main = gdb_batch(
         &exe,
         &[
@@ -72,7 +70,7 @@ fn gdb_reads_dcc_debug_info_locals_through_reg_and_fbreg() {
         "info locals 必须把两个局部都列出来（变量 DIE 的可见范围与位置都得能用）：\n{main}"
     );
 
-    // ── 反向对照 1：`DW_OP_reg` 必须是**活寄存器**，不是内存副本 ──
+    // 反向对照 1：`DW_OP_reg` 必须是**活寄存器**，不是内存副本
     // 只断言 `V=[42]` 的话，一个「把寄存器家也发成 fbreg 槽」的实现照样能绿（42 也在槽里）。
     // 改掉 %rbx 后 print v 必须跟着变，才证明位置表达式真是 DW_OP_reg3。
     let reglive = gdb_batch(
@@ -92,7 +90,7 @@ fn gdb_reads_dcc_debug_info_locals_through_reg_and_fbreg() {
          没接线，退回了内存副本）：\n{reglive}"
     );
 
-    // ── 反向对照 2（还没接线的形状）：形参没有 DW_AT_location，必须**读不到** ──
+    // 反向对照 2（还没接线的形状）：形参没有 DW_AT_location，必须**读不到**
     // 这条既防空转（如果整个单元都没有调试信息，gdb 会说 "No symbol"，主证据也早该红），
     // 也把当前缺口钉成显式判据：哪天 `param_locations` 接上了，本串会消失，用例逼着来翻。
     let param = gdb_batch(&exe, &["break sink", "run", "print x"]);
@@ -100,14 +98,14 @@ fn gdb_reads_dcc_debug_info_locals_through_reg_and_fbreg() {
         param.contains("$1 = <optimized out>"),
         "形参 x 今天的判据是「读不到」（`$1 = <optimized out>`）。它没出现要么是本用例\
          空转（gdb 压根没拿到 DWARF），要么是形参位置已经接线了 —— 后者请把本判据翻成\
-         「读到 0」并同步 §11.32：\n{param}"
+         「读到 0」：\n{param}"
     );
     assert!(
         !param.contains("$1 = 0"),
         "形参未接线的形状读出了具体值，说明上面的 optimized out 判据已失效：\n{param}"
     );
 
-    // ── 反向对照 3：出了 f 的作用域就必须读不到（主证据不是「到处都能蒙对」）──
+    // 反向对照 3：出了 f 的作用域就必须读不到（主证据不是「到处都能蒙对」）
     let outside = gdb_batch(&exe, &["break main", "run", "print v", "print t"]);
     assert!(
         outside.contains("No symbol \"v\" in current context")
@@ -220,10 +218,8 @@ fn gdb_line_breakpoint_binds_on_line_that_has_a_dwarf_row() {
     let _ = fs::remove_file(&sf);
 }
 
-// ============================================================================
 // 字节层的那三条不变量（CU 区间 = 全部函数的 min/max、一个函数一条 DIE、区间不得零长）
 // 直接在 `-g` 产物上验，不看发射器的内部状态。
-// ============================================================================
 
 #[test]
 #[cfg(unix)]
@@ -319,7 +315,6 @@ fn debug_info_cu_range_spans_all_functions_with_one_die_per_function() {
     let _ = fs::remove_file(&sf);
 }
 
-// ============================================================================
 // `-g -O2`：函数级并行发射与「放开寄存器家」在同一档上交汇
 //
 // 两件必须同时成立的事：
@@ -327,11 +322,10 @@ fn debug_info_cu_range_spans_all_functions_with_one_die_per_function() {
 //     合并期不带回那三张表，`-g -O0`/`-O1` 有语句行、`-g -O2`（`cli.rs` 的 `opt >= 2`
 //     默认走并行）整张表退化成每函数一行 —— `break file.c:N` 全部报 `No line N in file`。
 //     与 N1/N12/debug_var_facts 同一族：函数级事实只存在于 worker，没有回程。
-//   * Phase 6.2 取消 `-g` 禁寄存器家后，`-g -O2` 里连 `register asm` 都没写的普通局部
+//   * 取消 `-g` 禁寄存器家后，`-g -O2` 里连 `register asm` 都没写的普通局部
 //     （本夹具的 `acc`/`i`）也会拿到 `DW_OP_regN`。这里同时验「它是活寄存器」：改掉
 //     那个号，`print acc` 必须跟着变 —— 只会发栈槽位置表达式也能让 `print` 读到旧值，
 //     但那条对照会红。
-// ============================================================================
 
 /// 与 `DWARF_GDB_SRC` 的分工：那份钉**显式** `register asm`（号由源码指定，与档位无关），
 /// 这份钉**自动**绑定（只有准入判据 + 档位到 `-O2` 才有），而且全文不含 `asm(` —— 否则
@@ -374,7 +368,7 @@ fn gdb_parallel_o2_keeps_statement_rows_and_register_home() {
         subs.len()
     );
 
-    // ── 正判据 1：并行 `-O2` 产物里第 4 行（循环那条语句）必须有行、必须绑上、命在 s，
+    // 正判据 1：并行 `-O2` 产物里第 4 行（循环那条语句）必须有行、必须绑上、命在 s，
     // 而且 gdb 打出来的源码必须就是那一行的原文（行表地址与代码地址必须在同一坐标系）。
     // 修复前这里直接是 `No line 4 in file`：并行发射把 worker 采的行号表丢了。
     let par = gdb_batch(&exe, &[&format!("break {src}:4"), "run", r#"printf "PAR=1\n""#]);
@@ -407,7 +401,7 @@ fn gdb_parallel_o2_keeps_statement_rows_and_register_home() {
         "`break :4` 停在函数入口 {s_low:#x} 上 —— 拿到的仍是每函数一行的兜底表，\n不是语句行：{par}"
     );
 
-    // ── 对照：同一行在**串行** `-O2` 里必须给出同一个函数内偏移（并行与串行只能有
+    // 对照：同一行在**串行** `-O2` 里必须给出同一个函数内偏移（并行与串行只能有
     // 同一个事实的两种实现）。少了它，「按 chunk 落位基址平移 PC」写成不平移、
     // 或者平移到错的基址，上面几条仍然会绿。
     let (sf_ser, ser) = dwarf_gdb_build_env(
@@ -438,7 +432,7 @@ fn gdb_parallel_o2_keeps_statement_rows_and_register_home() {
         "并行与串行给出的语句行不是同一个函数内偏移：并行 {a4:#x} 入口 {s_low:#x}，\n串行 {a4s:#x} 入口 {ser_low:#x}"
     );
 
-    // ── 正判据 2：`-g -O2` 下**没写 register asm** 的普通局部也必须拿到 `DW_OP_regN`。
+    // 正判据 2：`-g -O2` 下**没写 register asm** 的普通局部也必须拿到 `DW_OP_regN`。
     // 这就是取消 `-g` 禁寄存器家（旧拒因 `debug-info-forbids-register-home`）的产物证据；
     // 本夹具全文不含 `asm(`，所以这里的 `DW_OP_reg` 只能来自分配器。
     let acc = var_location(&rows, "acc").expect("并行 `-g -O2` 产物里 acc 没有 DW_AT_location");
@@ -456,7 +450,7 @@ fn gdb_parallel_o2_keeps_statement_rows_and_register_home() {
         "`-O1` 下 acc 已经是寄存器家了 ⇒ 上面那条 `DW_OP_reg` 的对照没了（本用例再也\n分不开「因为取消了禁制」与「本来人人都绑」）：{acc1}"
     );
 
-    // ── 正判据 3：那个号是**活寄存器**，不是内存副本。
+    // 正判据 3：那个号是**活寄存器**，不是内存副本。
     // 只断言 `print acc` 得到一个数不够：一个「把寄存器家也发成 fbreg 槽」的实现照样能
     // 读到旧值。改掉寄存器本身后 print 必须跟着变，才证明位置表达式真是 `DW_OP_regN`。
     let live = gdb_batch(
@@ -473,13 +467,13 @@ fn gdb_parallel_o2_keeps_statement_rows_and_register_home() {
         "改了 {reg} 而 `print acc` 不跟着变 ⇒ acc 的位置表达式不是 `DW_OP_regN`（退回了\n内存副本）：{live}"
     );
 
-    // ── 反向对照（还没接线的形状）：`-O2` 下形参仍然没有 `DW_AT_location`，必须读不到。
+    // 反向对照（还没接线的形状）：`-O2` 下形参仍然没有 `DW_AT_location`，必须读不到。
     // 这条既防空转（整个单元没有调试信息时 gdb 会说 No symbol，正判据早该红），
     // 也把当前缺口钉成显式判据：哪天形参位置接上了，本串会消失，用例逼着来翻。
     let param = gdb_batch(&exe, &[&format!("break {src}:4"), "run", "print n"]);
     assert!(
         param.contains("$1 = <optimized out>"),
-        "形参 n 今天的判据是「读不到」（`$1 = <optimized out>`）。它没出现要么是本用例\n空转，要么是形参位置已接线 —— 后者请把本判据翻成「读到 5」并同步 §11.32：{param}"
+        "形参 n 今天的判据是「读不到」（`$1 = <optimized out>`）。它没出现要么是本用例\n空转，要么是形参位置已接线 —— 后者请把本判据翻成「读到 5」：{param}"
     );
     assert!(
         !param.contains("$1 = 5"),

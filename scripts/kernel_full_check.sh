@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# scripts/kernel_full_check.sh —— 内核全树验收编排（W08 起统一走 W01 配方）。
+# scripts/kernel_full_check.sh —— 内核全树验收编排（统一配方构建）。
 #
 # 流程：
 #   1) scripts/kernel_build_with_wrappers.sh（CC_KIND=dcc，固定 wrapper/PATH 陷阱/
 #      ulimit；不再由本脚本拼 make）；
-#   2) vmlinux 产出后跑 W03 帧门禁 --check 与 W04 栈链门禁 --check；
+#   2) vmlinux 产出后跑 帧门禁 --check 与 栈链门禁 --check；
 #   3) vmlinux 级 pahole/objtool 回归与（可选）QEMU 启动矩阵。
 #
 # 缺树/缺 vmlinux 时门禁打印 SKIP（不是假绿）；STRICT_FULL_BUILD=1 时全部 FAIL。
@@ -18,7 +18,7 @@
 #   STRICT_FULL_BUILD=1 缺前置即失败
 #   CHECK_CONFIG_IDENTITY=1  同时校验两棵树 .config/autoconf.h sha256（默认关：
 #                       两棵树的编译器身份字段必然不同，见 tree_isolation.sh 注释）
-#   SKIP_BUILD=1        只跑 W03/W04 门禁（冒烟用）
+#   SKIP_BUILD=1        只跑 门禁（冒烟用）
 #   LEGACY_CHECKS=1     额外跑旧的 modpost_link/prepare0_full（in-tree 路径）
 set -euo pipefail
 
@@ -52,7 +52,7 @@ if [[ "${LEGACY_CHECKS:-0}" == "1" ]]; then
     bash "$SCRIPT_DIR/modpost_link.sh" || bad "modpost_link.sh"
     bash "$SCRIPT_DIR/prepare0_full.sh" || bad "prepare0_full.sh"
 else
-    note_skip "modpost_link/prepare0_full（W01 构建已覆盖；需要旧链路时 LEGACY_CHECKS=1）"
+    note_skip "modpost_link/prepare0_full（构建已覆盖；需要旧链路时 LEGACY_CHECKS=1）"
 fi
 
 if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
@@ -64,34 +64,34 @@ else
         build_env+=(GCC_BUILD="$GCC_BUILD")
     fi
     if env "${build_env[@]}" bash "$SCRIPT_DIR/kernel_build_with_wrappers.sh"; then
-        ok "W01 配方构建 $TARGET"
+        ok "配方构建 $TARGET"
     else
-        bad "W01 配方构建失败（$TARGET）"
+        bad "配方构建失败（$TARGET）"
     fi
 fi
 
 VMLINUX="$BUILD/vmlinux"
 if [[ -f "$VMLINUX" ]]; then
-    echo "-- W03 帧门禁"
+    echo "-- 帧门禁"
     if STRICT="$STRICT_FULL_BUILD" bash "$SCRIPT_DIR/kernel_frame_baseline.sh" \
             --check --dcc-tree="$BUILD" --gcc-tree="$GCC_BUILD" \
             --objs="$SCRIPT_DIR/baselines/frame_objs.txt"; then
-        ok "W03 帧门禁"
+        ok "帧门禁"
     else
-        bad "W03 帧门禁"
+        bad "帧门禁"
     fi
-    echo "-- W04 栈链门禁"
+    echo "-- 栈链门禁"
     if STRICT="$STRICT_FULL_BUILD" bash "$SCRIPT_DIR/kernel_stack_chain.sh" \
             --check --dcc-tree="$BUILD" --gcc-tree="$GCC_BUILD"; then
-        ok "W04 栈链门禁"
+        ok "栈链门禁"
     else
-        bad "W04 栈链门禁"
+        bad "栈链门禁"
     fi
 else
     if [[ "$STRICT_FULL_BUILD" == "1" ]]; then
-        bad "缺 $VMLINUX，无法跑 W03/W04（STRICT_FULL_BUILD=1）"
+        bad "缺 $VMLINUX，无法跑门禁（STRICT_FULL_BUILD=1）"
     else
-        note_skip "缺 $VMLINUX，跳过 W03/W04"
+        note_skip "缺 $VMLINUX，跳过门禁"
     fi
 fi
 

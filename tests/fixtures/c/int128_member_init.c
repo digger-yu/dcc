@@ -5,7 +5,7 @@
  * 的值**不发任何指令**（整块静默丢失，而不是截断），struct/union 字段分支
  * 曾漏掉这一臂 —— 成员只剩前面的零初始化。
  *
- * 现场（报告 §5.22）：内核 `arch/x86/include/asm/cmpxchg_64.h` 的
+ * 现场：内核 `arch/x86/include/asm/cmpxchg_64.h` 的
  *   union __u128_halves o = { .full = *(_oldp) }, n = { .full = (_new) };
  * 在 mm/slub.c 的 `__slab_update_freelist` 里，`o`/`n` 的 16 字节 store 被丢掉，
  * `lock cmpxchg16b` 的比较值/新值恒为 0:0，永远失败；boot 卡在失败返回路径的

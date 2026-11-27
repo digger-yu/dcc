@@ -1,7 +1,6 @@
 // src/codegen/x86_64/asm/emit.rs
 // Assembly emission functions for x86_64 backend
 // Contains main entry points for inline assembly code generation
-// Extracted from src/codegen/x86_64/mod.rs (PR-A2 Phase)
 
 use crate::ast::Expr;
 use crate::codegen::x86_64::asm::AsmOpBinding;
@@ -72,11 +71,11 @@ impl Codegen {
             .all(|h| guard.contains(&h.reg) || op_gp.contains(&h.reg))
     }
 
-    /// P12 Phase 5.2a：本条 asm 会毁掉、而**此刻正被本函数持有值**的池寄存器。
+    /// 本条 asm 会毁掉、而**此刻正被本函数持有值**的池寄存器。
     ///
     /// clobber 名单说的是「这些号的内容在本条 asm 之后不保证」。而现在可以住在那儿的
     /// 有两类东西：某个变量的家（`RegBank::claim`）与某个表达式中间值的溅出槽
-    /// （`RegBank::alloc_temp`）。两侧此前都不认识对方，两个都是本轮实测出的静默错值：
+    /// （`RegBank::alloc_temp`）。两侧此前都不认识对方，两个都是实测出的静默错值：
     ///   * 自动绑到 %rbx 的循环变量跨一条 `::: "rbx"` ⇒ `f(10)` 得 632360（gcc 3050）；
     ///   * `(q+r)` 的溅出槽在 %rbx 上跨同一条 asm ⇒ 得 38885（gcc 25），-O0 就坏。
     ///
@@ -139,7 +138,7 @@ impl Codegen {
             held.push(entry.reg);
         }
         // 帧基址与帧指针也是「正被持有值」的号：全部局部量都是 `%r13+disp`，帧基址被毁
-        // 就是整个帧被毁。实测（本轮）`::: "r13"` 不守护也不报错，-O0/-O2 都是 SIGSEGV(139)，
+        // 就是整个帧被毁。实测`::: "r13"` 不守护也不报错，-O0/-O2 都是 SIGSEGV(139)，
         // 而 gcc 同一源得 9 —— 它把 r13 当成普通 callee-saved，而本端把它当帧基址。
         // 守它不需新增机制：同一个 push/pop 对就能把帧基址原样还回来（奇数时会连同下面
         // 那道对齐补偿一起算）。`-fno-omit-frame-pointer` 时 rbp 也在用（序言 push 它、
@@ -226,7 +225,7 @@ impl Codegen {
             .iter()
             .map(|&r| {
                 // 号→名只有一份表（`abi/regnames.rs`）。诊断文本里宁可显示一个看得见
-                // 的坏号：本函数已经在报 E0317，这里再报一次内部错误会把真正的
+                // 坏号：本函数已经在报 E0317，这里再报一次内部错误会把真正的
                 // 诊断顶掉（而旧 `gp_reg_name` 的静默折回会把它报成 `%rax`）。
                 crate::codegen::x86_64::abi::regnames::att_name_of_num(r, 64)
                     .unwrap_or_else(|| format!("<bad-reg-{r}>"))
@@ -335,8 +334,8 @@ impl Codegen {
             }
         }
         // 记录 asm 块起始 PC (用于 DWARF 行号表)
-        // Phase 5.2a：守护区间从这一行开始，弹回也算在内 —— 这几条指令就是「实现本条 asm
-        // 的语义」所需的全部代码，行号归属应当跟着整块走。奇数个 push 会同时带走一次
+        // 守护区间从这一行开始，弹回也算在内 —— 这几条指令就是「实现本条 asm
+        // 语义」所需的全部代码，行号归属应当跟着整块走。奇数个 push 会同时带走一次
         // 8 字节的对齐补偿（见 `asm_guard_enter`）。
         let guard = self.asm_clobber_held_regs(clobbers, &bindings, has_call);
         // `%rsp` 既守不了也不能当家用：先点名，再决定是否插守护（插了也守不住栈本身）。

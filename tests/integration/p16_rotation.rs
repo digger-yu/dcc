@@ -1,6 +1,6 @@
 // included from tests/integration.rs — not a standalone cargo target
 
-// ===== P16 真轮转寄存器（Phase 6.3）的接受、产物排布与反向对照 =====
+// 真轮转寄存器的接受、产物排布与反向对照
 //
 // 这条主题钉的是「保守拒收被解除之后，收益真的到了产物，而且没有变成错值」。两类
 // 失败各自都骗过测试，所以三段判据缺一不可：
@@ -10,7 +10,7 @@
 //       汇编 sha256 完全相同）。所以必须有「`DCC_PIPE_DUMP` 的接受读数」+「反汇编里
 //       出现了只有轮转才排得出来的形状」两条产物级断言。
 //   (b) **只测接受读数**：计划排出来了、值却是错的（chain6_10 当年 -O2 得 7006 而真值
-//       5005，§7.6）。所以同一夹具必须逐档与 gcc 对照。
+//       5005）。所以同一夹具必须逐档与 gcc 对照。
 //
 // 轮转的产物指纹（判据在这里写死，测试里就是这么算的）：把 `rot_load4` 的函数体按
 // **回边**切成 `prologue / kernel / epilogue` 三段，数每段里对 `idx` 的下标载入次数。
@@ -28,12 +28,12 @@
 // ⇒ 静默读未初始化。判据取它的产物形态：沿发射序扫函数体，任何栈槽在**第一次被读
 // 之前必须已被写过**。
 //
-// 主题子文件内不得写行首 `fn`（tests/README.md §2.1 规则 2；
+// 主题子文件内不得写行首 `fn`（tests/README.md 规则 2；
 // scripts/gen_coverage_index.sh 的 STRUCT-HELPER 要求行首 `fn` 数与测试属性数相等；
 // 注：那条自检是**子串**计数，所以本注释里也不得写出那个属性字面串，否则会多出
 // 一条幽灵用例。所以下面的解析器都就近嵌套在测试体里，重复一处换不污染命名面。
 
-/// P16 轮转夹具的四档执行对照（期望值 375/467/403/53/475027 全部取自 gcc 实测，
+/// 轮转夹具的四档执行对照（期望值 375/467/403/53/475027 全部取自 gcc 实测，
 /// 见夹具头部注释）。
 #[test]
 fn p16_rotation_fixture_matches_gcc_at_all_levels() {
@@ -66,7 +66,7 @@ fn p16_rotation_accepts_depth_two_loops_with_own_cells() {
     for (func, cells) in expect {
         assert!(
             dump.contains(&format!("fn {func} header=")),
-            "{func}：没有接受记录 ⇒ depth>1 的旧保守判据还没解除（本条正是 Phase 6.3 的正面判据）\ndump={dump}"
+            "{func}：没有接受记录 ⇒ depth>1 的旧保守判据还没解除（本条正是该判据的正面用例）\ndump={dump}"
         );
         let line = dump
             .lines()

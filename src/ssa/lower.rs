@@ -111,7 +111,7 @@ pub(super) fn lower_lvalue(
         // `return (*p = 7);` 实测返回 0, `long L(void){ return (ui[0] = vv); }`
         // 之类全部如此 (整类形态: 解引用 / 下标 / 成员, 含位域与联合体)。
         // 补一条紧跟其后的载入正是那个「左值转换」: 载入宽度由 `ty` 决定, 窄类型
-        // 的截断与符号扩展由后端按 `ty` 发, 不需要在这里复制布局算术。
+        // 截断与符号扩展由后端按 `ty` 发, 不需要在这里复制布局算术。
         // `is_volatile: false` —— 这次读只为取回刚写进去的位, 不是源码里的一次
         // volatile 访问; 标成 volatile 会让「值没被用到」的赋值也保留一次多余读。
         let dest = b.fresh("store", ty.clone(), span);
@@ -129,7 +129,7 @@ pub(super) fn lower_lvalue(
     }
     if let Expr::Index { arr, idx, ty, .. } = l {
         // 基址必须取**地址形式**，不能取右值形式：`m[i][j] = v` 的 `m[i]` 是**数组类型**
-        // 的左值，`lower_expr` 会把它当值降级（`IndexLoad{ty: Array}` ⇒ 重建时是个住在
+        // 左值，`lower_expr` 会把它当值降级（`IndexLoad{ty: Array}` ⇒ 重建时是个住在
         // 自己帧临时里的行副本），写进去的是副本而不是数组本体。-O3 展开后两个下标都
         // 成常量时实测就是这个形状：`small7x3[3][0]`/`[6][0]` 根本没被写（读到 0），
         // 同一行的 `[i][1]`/`[i][2]` 却正常写进数组 —— 因为那两条的内层基址刚好被内联
@@ -248,7 +248,7 @@ pub(super) fn lower_lvalue(
         //     由它在指针值上加字段偏移并按字段宽度写。旧形态在这里前置一条
         //     `Load{e: p, ty: fld_ty}` 把字段按值读进临时、再对临时做 dot 写 —— 写落在
         //     临时上，与上面是同一条错误的另一个方向（读侧已因此出过事，见 `build.rs`
-        //     的 `Expr::Member` 读分支注释；本函数下面那条读回指令早就是 canonical 形态）。
+        //     `Expr::Member` 读分支注释；本函数下面那条读回指令早就是 canonical 形态）。
         let base_is_ptr = Builder::member_base_is_ptr_operand(expr.as_ref(), &obj_ty);
         let obj = if base_is_ptr {
             b.lower_lvalue_base_addr(expr)
@@ -344,10 +344,10 @@ fn collect_local_decls_stmt(
     // 作用域对象 (写它时变成 `*(&name) = v`, 后端找不到该符号即报 E1103)。
     // 故这里不写 `_ => {}` 兼容分支: 新增 `Stmt` 形态时本函数会编译失败, 强制同步。
     //
-    // W40：**表达式位置也能带声明** —— `({ int t; … })` 的块就挂在 `Expr::StmtExpr`
+    // **表达式位置也能带声明** —— `({ int t; … })` 的块就挂在 `Expr::StmtExpr`
     // 上。旧口径把 `Stmt::Expr` / `Return` / `for` 的条件与步进一律当「纯值」，于是
     // 语句表达式里的声明既不在 `original_locals` 里、也不在 `local_types` 里；一旦该
-    // 函数进 SSA（W40 解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
+    // 函数进 SSA（解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
     match s {
         Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals, regnames),
         Stmt::If {
@@ -667,7 +667,7 @@ pub(super) fn insert_loop_phis(func: &mut Function) {
         });
         let mut new_phis: Vec<Phi> = Vec::new();
         let mut renames: HashMap<String, SsaVar> = HashMap::new();
-        // ---- 循环出口 phi ----
+        // 循环出口 phi
         //
         // 上面的 header phi 只修「循环体内」的循环携带值; builder 在循环之后仍沿用
         // **体内最后那个版本** (`for.end` 的 `return out` 读 `out.2`)。当循环首次
@@ -911,7 +911,7 @@ fn undefined_read_in_loop(
     best
 }
 
-/// P0-4 Phase 2: 在 label BB 入口插入 phi 节点.
+/// 在 label BB 入口插入 phi 节点.
 ///
 /// 当 goto 跳转到 label 时，变量版本可能与 label 正常入口不同.
 /// 为每个被 goto 跨越的变量插入 phi 节点合并不同版本.

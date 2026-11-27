@@ -16,7 +16,7 @@
 #      表里也把这批元信息复述一遍，`--from-log` 复述旧日志时同样能带出时间。
 #
 # 硬约束：**退出码一律透传 cargo test 的**。汇总器只报告，不判绿 —— 否则就成了
-# 新的假绿来源（本仓 §7.5 一族教训正是「pass 接上了但产物没变」式的自欺）。
+# 新的假绿来源（本仓 一族教训正是「pass 接上了但产物没变」式的自欺）。
 #
 # 用法:
 #   bash scripts/cargo_test_summary.sh                  # 跑并汇总
@@ -103,7 +103,7 @@ else
     } >> "$LOG"
 fi
 
-# ---------------------------------------------------------------- 汇总
+# 汇总
 # 一次 awk 扫完：按 target 归集计数，并记下 FAILED / ignored 的用例名与其 target。
 awk -v rc="$RC" -v reran="$RERAN" -v logname="$LOG" '
 function flush_row() {

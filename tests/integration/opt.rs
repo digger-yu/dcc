@@ -380,7 +380,7 @@ double f(double a, double b, double c) { return a * b + c; }
 #[test]
 fn vector_size_cast_in_expression_run_returns_zero() {
     let source = include_str!("../fixtures/c/vec_cast.c");
-    // 必须逐档跑：-O3 的 P5 调度器曾把 `v2si v = {..}` 这条 PreservedDecl 排到读它的
+    // 必须逐档跑：-O3 的调度器曾把 `v2si v = {..}` 这条 PreservedDecl 排到读它的
     // Cast 之后（声明没有 dest，因此名字→基名表与基名序链都看不见它），实测拿到
     // 全 0 位模式。只跑 -O0 时这类缺陷对测试套件完全不可见。
     for flag in ["-O0", "-O1", "-O2", "-O3"] {
@@ -499,7 +499,7 @@ fn lto_link_strips_unreferenced_static() {
     assert!(!symtab.contains("dead_fn"), "dead_fn should be stripped: {symtab}");
 }
 
-// ===== M16: SSA IR + 优化 pass (DCE / SR / SCCP / TCO / ...) =====
+// SSA IR + 优化 pass (DCE / SR / SCCP / TCO / ...)
 
 /// SSA IR 基础 - if/else/while/for 控制流正确转换
 #[test]
@@ -578,7 +578,7 @@ fn float_cmp_does_not_clobber_register_home() {
 
 /// 内联 asm 输出操作数的绑定必须穿过 SSA→AST 往返。
 ///
-/// 两个缺陷（docs/dcc-kernel-build-verify-report.md §5.11）：
+/// 两个缺陷：
 ///   * `InstKind::InlineAsm::output_vars` 只为 Ident 输出 push 一项，重建时按 `idx`
 ///     代回就把命名 `"+m"(*v)` 换成了不可见 `"=@ccz"(c)` 的名字 —— 内核
 ///     `arch_atomic_try_cmpxchg()` 因此写错地址，dcc-only vmlinux 在 0.15 s #GP；
@@ -731,7 +731,7 @@ fn array_dim_const_fold_compiles() {
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-// ====== SSA pass coverage: alias / SCCP / TCO / DAE / IPA-SRA ======
+// SSA pass coverage: alias / SCCP / TCO / DAE / IPA-SRA
 
 /// alias analysis: 非别名指针在 O2 下应允许编译器重排加载
 /// 正面测试: 两个独立指针写入不影响彼此, 结果应正确
@@ -894,9 +894,7 @@ fn qualifier_aware_optimization() {
     // future alias analysis improvements).
 }
 
-// ==========================================================================
 // P1-3: IR→SSA volatile qualifier preservation
-// ==========================================================================
 
 #[test]
 fn ssa_preserves_volatile_qualifier() {
@@ -942,9 +940,7 @@ int main(void) {
     );
 }
 
-// ==========================================================================
 // P1-1: LTO cross-TU inline candidate enhancement
-// ==========================================================================
 
 #[test]
 fn lto_inline_config_default() {
@@ -975,7 +971,7 @@ int main(void) {
     );
 }
 
-// ===== Commit 7: -Ofast / -ffast-math / -ffp-contract =====
+// -Ofast / -ffast-math / -ffp-contract
 
 #[test]
 fn ofast_implies_o3_fast_math() {
@@ -1023,7 +1019,7 @@ fn fp_contract_off_cli() {
     assert_eq!(cfg.fp_contract_mode, dcc::cli::FpContractMode::Off);
 }
 
-// ===== Commit 8: Auto-vectorization VNNI =====
+// Commit 8: Auto-vectorization VNNI
 
 #[test]
 fn auto_vectorize_vnni_int16_pattern() {
@@ -1039,7 +1035,7 @@ fn auto_vectorize_vnni_int16_pattern() {
     assert_eq!(cfg.opt, 3);
 }
 
-// ===== Commit 11: Vectorization Directives =====
+// Commit 11: Vectorization Directives
 
 #[test]
 fn dir_vector_always() {
@@ -1065,18 +1061,17 @@ fn dir_unroll() {
     assert_eq!(cfg.opt, 0);
 }
 
-// ===== Commit 9: Software Pipelining =====
+// Commit 9: Software Pipelining
 
 #[test]
 fn software_pipelining_simple_loop() {
     // Verify that -O3 enables the software pipelining pass
-    // (P16 in SSA pass pipeline)
     let args = vec!["-O3".to_string(), "-c".to_string(), "input.c".to_string()];
     let cfg = dcc::cli::parse(&args).expect("should parse");
     assert_eq!(cfg.opt, 3);
 }
 
-// ── Linear scan register allocator integration tests ──
+// Linear scan register allocator integration tests
 
 /// Verify -O3 compilation with many local variables succeeds and
 /// produces correct results. The register allocator must handle
@@ -1583,7 +1578,7 @@ fn ffast_math_cli() {
 /// 常量选择子的 `switch` 必须折成命中的那条臂 —— 否则内核的「编译期尺寸检查」陷阱函数
 /// 会被发成未定义引用，最终链接直接失败。
 ///
-/// 现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.11）：Linux 7.1 全树链接报
+/// 现场：Linux 7.1 全树链接报
 /// `__xadd_wrong_size` 269 处、`__cmpxchg_wrong_size` 242 处、`__bad_size_call_parameter`
 /// 261 处、`__get_user_bad`/`__put_user_bad` 各 ~50 处。这些函数**故意不存在**：
 /// ```c
@@ -1824,7 +1819,7 @@ int main(void)
 /// 修复点：`src/opt.rs::rewrite_returns_to_dest` 报告「本次是否真改写掉过 `return`」，
 /// `try_static_inline_general` 据此决定是否发那条出口标签 —— 没人引用的死标签会让整个
 /// caller 被 `ssa/structure.rs` 判为非结构化、走 analysis-only 分支不回写 AST，
-/// 于是它的常量 switch 进不了 SCCP（详见 `report/linux71-dcc-fulltree-build-2026-10-28.md` §3.16）。
+/// 于是它的常量 switch 进不了 SCCP（详见早前报告）。
 #[test]
 #[cfg(unix)]
 fn forced_inline_void_switch_leaves_no_trap_relocation() {
@@ -1864,7 +1859,7 @@ fn forced_inline_void_switch_leaves_no_trap_relocation() {
 /// 真 fall-through 链（B 形）、花括号臂的 `break`（C 形）、带标签臂 + `goto`（D 形）
 /// 都没被弄坏，那只有运行期能证明。本修复让 caller 函数从 analysis-only 通道转入
 /// 「SSA + 重建 + 回写 AST」通道 —— 那条通道虽有 correct-by-bail 退路，但也有误编译
-/// 历史（`docs/wp_multi_exit_loop.md`），所以语义护栏必须与产物判据成对存在。
+/// 历史，所以语义护栏必须与产物判据成对存在。
 #[test]
 #[cfg(unix)]
 fn inline_void_switch_trap_matches_gcc_at_all_levels() {
@@ -1885,7 +1880,7 @@ fn inline_void_switch_trap_matches_gcc_at_all_levels() {
 
 /// `return f(...);` 且 `f` 返回 **void**：展开后必须仍是「调完就返回」。
 ///
-/// 缺陷现场（kbuild22 的 `--boot`）：`lib/maple_tree.c::mas_topiary_replace` 里
+/// 实测（kbuild22 的 `--boot`）：`lib/maple_tree.c::mas_topiary_replace` 里
 /// `if (mte_is_leaf(old_enode)) return mas_free(mas, old_enode);`（`mas_free` 为
 /// `static inline void`）被 `try_static_inline_general` 的 `Dest::ReturnValue` 臂
 /// 整条吞掉：它假设「callee 的 return 就是本层的 return」，而 void callee 的体里
@@ -1953,7 +1948,7 @@ int main(void)
 /// 同名两条 `FuncDecl`（`static inline` 定义 + 后面的非 static 声明）不得让跨函数 DCE
 /// 把定义体里**被取地址**的 `static inline` 判成不可达。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接报
+/// 全树链接报
 /// 231 处 `undefined reference to 'btf_id_cmp_func'`。内核里
 /// `include/linux/btf.h:514` 的 `static inline bool btf_id_set_contains(...)` 把
 /// `btf_id_cmp_func` 的地址交给 `bsearch`，而 `include/linux/bpf.h:3873` 又有一条
@@ -2024,7 +2019,7 @@ fn extern_decl_after_inline_def_matches_gcc_at_all_levels() {
 
 /// 内联 asm 里 `sym±N` 的写法不得变成一个「名字叫 `cpu_data+8`」的符号。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.17）：全树链接
+/// 全树链接
 /// 417 处 `undefined reference to 'boot_cpu_data+114'`。两条发射路径都要盖到：
 /// 代码里的 `movl sym+N(%rip)`（`pending_code_rels`）与 `.pushsection` 里的
 /// `.quad sym+N`（`pending_custom_sec_rels`）—— 早期只修了后者与 `pending_data_rels`，
@@ -2093,7 +2088,7 @@ fn asm_symbol_offset_matches_gcc_at_all_levels() {
 
 /// 内核「编译期断言」惯用法（块作用域 `extern` 原型 + 常量条件）必须连引用都不发。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.19）：全树链接
+/// 全树链接
 /// 181 处 `undefined reference to '__compiletime_assert_NNN'`（外加同惯用法的
 /// `__scoped_seqlock_*` / `__BUILD_BUG_*`）。根因不是链接侧也不是折叠器缺臂，而是
 /// `opt.rs::items_have_unsafe_ssa_pattern` 把「块里出现过 `Decl::Func`」一律当成
@@ -2108,7 +2103,7 @@ fn asm_symbol_offset_matches_gcc_at_all_levels() {
 /// 仍不折**：`({...})` 把函数顶出 SSA 通道，而 AST 层只代回 asm `"i"` 操作数——想把它拉到
 /// AST 层的条件位置（`subst_const_reads_in_cond`）时，integration 里 10 条用例连带
 /// `m5_bootstrap_selftest` 挂死（误折活分支型的回归），已回退；该缺口连同挂死复现方法记在
-/// 报告 §3.23。`trap_r1`/`trap_r2` 是运行期活臂，引用必须在。
+/// `trap_r1`/`trap_r2` 是运行期活臂，引用必须在。
 #[test]
 #[cfg(unix)]
 fn compiletime_assert_block_scope_proto_calls_leave_no_relocation() {
@@ -2162,7 +2157,7 @@ fn compiletime_assert_block_scope_proto_calls_leave_no_relocation() {
 
 /// 未被引用的 `visibility("hidden")` 声明不得变成 UND 条目（ld 对此是硬错）。
 ///
-/// 缺陷现场（`report/linux71-dcc-fulltree-build-2026-10-28.md` §3.25）：内核
+/// 内核
 /// `include/vdso/datapage.h:161` 的 `extern struct vdso_arch_data vdso_u_arch_data
 /// __attribute__((visibility("hidden")));` 在 x86 的 `drivers/char/random.c` 里只是声明
 /// （用户是 riscv/loongarch），但 dcc 按「无定义声明」逐条登 UND ⇒ 最终链接硬错
@@ -2834,10 +2829,10 @@ int main(void)
 }
 
 /// `asm` 会写的形参同样不能直绑实参：内核 `mm/memblock.c::__free_pages_memory` 的
-/// 页游标就是被它改掉的（§5.41）。
+/// 页游标就是被它改掉的。
 ///
 /// 现场形状：`__ffs(word)` 是「`asm("tzcnt %1,%0" : "=r"(word) : "rm"(word))` +
-/// `return word`」的 `always_inline`，走语句级内联；§5.39 的直绑把 `word` 换成调用者
+/// `return word`」的 `always_inline`，走语句级内联；直绑把 `word` 换成调用者
 /// 的 `start`，于是 `tzcnt` 的结果（8）落回 `start`，下一轮拿 `__ffs(8+256)` 继续算，
 /// 循环既不前进也不退出，`memblock_free_all()` 里永远在释放同一页。
 ///
@@ -3391,7 +3386,7 @@ int main(void)
 
 /// `for` 首次条件在编译期恒假、init 为**表达式**：循环体一次都不该执行。
 ///
-/// 缺陷现场：builder 在循环之后沿用「体内最后那个版本」(`out.2`)，但首次条件
+/// builder 在循环之后沿用「体内最后那个版本」(`out.2`)，但首次条件
 /// 为假时那条出口路径上并没有 `out.2` 的定义 —— IR 不是合法 SSA。`-O2` 的
 /// jump_threading 把常量分支折成 `Jump(for.end)`、dbe 再删掉循环体后，只剩一条
 /// 悬空读；regalloc 的活性因此看不到 `out` 还活着，把 `x` 复用到同一个号，

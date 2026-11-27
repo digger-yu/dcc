@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/kernel_frame_baseline.sh —— 帧基线/门禁（W03，objdump 口径）。
+# scripts/kernel_frame_baseline.sh —— 帧基线/门禁（objdump 口径）。
 #
 # 帧定义复用 scripts/lib/frame_extract.sh：
 #   帧 = 序言 push 数 × 8 + 首个 `sub rsp,<imm>`；
@@ -357,7 +357,7 @@ sys.exit(1 if fails else 0)
 PY
 }
 
-# ------------------------------------------------------------------ 主流程 ---
+# 主流程
 if [[ ! -d "$DCC_TREE" ]]; then
     if [[ "$STRICT" == "1" ]]; then
         bad "dcc 树不存在：$DCC_TREE（STRICT=1）"

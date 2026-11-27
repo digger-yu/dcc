@@ -99,7 +99,7 @@ pub fn eval_with_locals(
     }
 }
 
-/// 一元运算符的常量求值；借用操作数，避免调用方为求值构造 `Expr::Unary` 副本（W13）。
+/// 一元运算符的常量求值；借用操作数，避免调用方为求值构造 `Expr::Unary` 副本。
 pub fn eval_unary(op: UnOp, e: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEvalError> {
     let v = eval_full(e, fenv_access)?;
     match op {
@@ -198,7 +198,7 @@ pub fn eval_unary(op: UnOp, e: &Expr, fenv_access: bool) -> Result<ConstValue, C
     }
 }
 
-/// 二元运算符的常量求值；借用左右操作数，避免调用方构造 `Expr::Binop` 副本（W13）。
+/// 二元运算符的常量求值；借用左右操作数，避免调用方构造 `Expr::Binop` 副本。
 pub fn eval_binop(
     op: BinOp,
     l: &Expr,
@@ -301,7 +301,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         // 全局的结构体成员，类型 `struct lsm_static_call[2]`）作为指针字段的静态
         // 初始化式会落到后端兜底：既不发符号重定位，又按**数组长度**填零 —— 内核
         // `LSM_HOOK_INIT` 的 `.scalls = static_calls_table.NAME` 因此全为 NULL，
-        // 且把整个 `security_hook_list` 元素撑到数组长度（§5.33）。
+        // 且把整个 `security_hook_list` 元素撑到数组长度。
         Expr::Member {
             ty: Type::Array(_, _),
             ..
@@ -563,7 +563,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             // 目标类型是 `_Bool` 时**不是**「截断到 8 位」而是 `(v != 0)`
             // （C11 6.3.1.2p1）。下面 `int_type_bits` 给 Bool 答 8、
             // `is_unsigned_int_ty` 答 true，于是 `(_Bool)0x200` 会被折成
-            // `0x200 & 0xFF = 0` —— 与 §5.30 的 codegen 截断是同一个错。
+            // `0x200 & 0xFF = 0` —— 与 codegen 截断是同一个错。
             // 地址/字符串常量按「非空指针」判真，与 truthy_value 同口径。
             if matches!(ty, Type::Bool) {
                 return Ok(ConstValue::Int(if truthy_value(&v)? { 1 } else { 0 }));
@@ -813,7 +813,7 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
             // 不是 RHS 原值。`ty` 是 parser 记下的左值类型（`lhs.ty()`），复合赋值
             // 也已在 parser 展开成 `target = (target op rhs)`，所以这里只要按
             // 左值类型收口即可。左值是 `_Bool` 时归一化为 0/1（6.3.1.2p1）：
-            // `v = (lb = 0x200)` 必须得 1，按原值传播就会得到 512（§5.30）。
+            // `v = (lb = 0x200)` 必须得 1，按原值传播就会得到 512。
             //
             // 【位域左值拒绝求值】位域不是独立类型：赋值表达式的值是**写回该位域后**
             // 再读出的值 —— 先截断到 bit_width、再按字段符号性扩展（C11 6.5.16p3），
@@ -938,7 +938,7 @@ fn eval_float_builtin(name: &str, _args: &[Expr]) -> Result<Option<ConstValue>, 
             // binary128：位模式必须**直接给出**。
             // 旧实现落到下面的 long double 分支（f64 → 80-bit 中转），再由
             // codegen 拓宽回 binary128 —— 中转把信令 NaN 静默成了 quiet NaN
-            //（IEEE 的格式转换会 quieting），于是
+            // （IEEE 的格式转换会 quieting），于是
             // `volatile _Float128 s = __builtin_nansf128("")` 读回的是
             // 0x7fff8000...（qNaN），`s + s` 不再置 FE_INVALID。
             // GCC 的 `__builtin_nansf128("")` = 0x7fff4000...（sNaN）。
@@ -1153,7 +1153,7 @@ fn literal_string_bytes(e: &Expr) -> Result<Option<Vec<u8>>, ConstEvalError> {
 }
 
 /// C 的 `strcmp`/`strncmp` 在对**常量字符串**求值：按无符号字节比，返回第一个不同处
-/// 的差（比较到 NUL 就停），与 glibc/gcc 的折叠结果同口径。
+/// 差（比较到 NUL 就停），与 glibc/gcc 的折叠结果同口径。
 fn c_strcmp(a: &[u8], b: &[u8], n: Option<u128>) -> i128 {
     let limit = n.unwrap_or(u128::MAX);
     for i in 0..limit {
@@ -1570,7 +1570,7 @@ fn interp_stmt(
             if let Expr::Assign { l, r, ty, .. } = e {
                 let val = eval_with_env(r, env, fenv_access)?;
                 // 同样按左值类型收口：`_Bool` 局部在语句表达式里绑定的是
-                // `(v != 0)`，不是 RHS 原值（§5.30 / C11 6.3.1.2p1）。
+                // `(v != 0)`，不是 RHS 原值（C11 6.3.1.2p1）。
                 let val = if matches!(ty, Type::Bool) {
                     ConstValue::Int(if truthy_value(&val)? { 1 } else { 0 })
                 } else {
@@ -2211,7 +2211,7 @@ fn cmp_binop_values<F: Fn(i128, i128) -> i128>(
 /// `i128 as u128` 保留位模式、`u128 as i128` 再原样取回, 负数还是那个负数,
 /// 于是「重解释为无符号」完全没生效, `-1 > 0xffffffffUL` 被折成 0 (gcc 给 1)。
 /// 公共类型宽度 < 128 时上一步截断已保证两值非负, 直接比也对; 但 `UInt128`
-/// 的常量在 i128 里本就以补码负数承载, 只有异或最高位这一种映射同时对两类
+/// 常量在 i128 里本就以补码负数承载, 只有异或最高位这一种映射同时对两类
 /// 宽度都保序。
 fn unsigned_order(v: i128) -> i128 {
     ((v as u128) ^ (1u128 << 127)) as i128
@@ -2409,7 +2409,7 @@ pub fn eval_int_lit(s: &str) -> Option<i128> {
     // 而 `0x1u` 里的 `u` 不是十六进制数字 —— 旧实现只在十进制分支摘后缀，因此
     // `eval_int_lit("0x11223344u")` 返回 None。parser 的 `__builtin_bswap*` /
     // `__builtin_abs` 直折块又先 `advance()` 再折，折空就把 `;` 当成表达式开头，
-    // 报 `E0006 expected expression, got Semi`（§5.58 附带修复）。
+    // 报 `E0006 expected expression, got Semi`（附带修复）。
     let s = strip_int_suffix(s);
     if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u128::from_str_radix(rest, 16).ok().map(|v| v as i128)
@@ -2710,7 +2710,7 @@ impl<'a> std::fmt::Display for ExprDebug<'a> {
 /// 初始化槽里指向同一地址。只有末端确实是 `Expr::String` 时才剥，
 /// 其余转换原样返回，以免影响整型截断等语义。
 /// 静态数据发射器只认 `Expr::String` 形态，缺了这一步 `(T*)"x"` 初始化
-/// 的指针槽会被 0 填充（sqlite3.c trimFunc 的 `azOne = {(u8*)" "}`）。
+/// 指针槽会被 0 填充（sqlite3.c trimFunc 的 `azOne = {(u8*)" "}`）。
 pub fn unwrap_string_cast(e: &Expr) -> &Expr {
     match e {
         Expr::Cast { e: inner, .. } => {
@@ -3700,7 +3700,7 @@ mod tests {
 
     /// `eval_int_lit` 必须在**所有进制**上先摘后缀再解析：旧实现只在十进制
     /// 分支摘，十六进制的 `0x11223344u` 直接返回 None，parser 的
-    /// `__builtin_bswap*` 直折因此落空并把 `)` 吃掉了（§5.58 附带修复）。
+    /// `__builtin_bswap*` 直折因此落空并把 `)` 吃掉了（附带修复）。
     #[test]
     fn eval_int_lit_strips_suffix_in_every_radix() {
         assert_eq!(super::eval_int_lit("0x11223344u"), Some(0x11223344));

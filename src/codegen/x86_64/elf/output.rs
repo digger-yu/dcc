@@ -1,5 +1,5 @@
 //! elf/output.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 ///
 /// 为什么抽成一个函数：CFI 与 DWARF 的 `DW_OP_fbreg` 算的是同一个数。两处各写一份
 /// `if frame_pointer {24} else {16}` 的话，改序言就只修一侧 —— 那调试器拿到的偏移会
-/// 整体上跳 8 字节，而从产物上看不出来（与 §7.15 那族「同一事实多套判据」同形状）。
+/// 整体上跳 8 字节，而从产物上看不出来（与 那族「同一事实多套判据」同形状）。
 pub(crate) fn cfa_frame_offset(frame_pointer: bool) -> u64 {
     if frame_pointer {
         24
@@ -35,12 +35,12 @@ pub(crate) fn cfa_frame_offset(frame_pointer: bool) -> u64 {
 }
 
 impl Codegen {
-    /// P9 方案 C: 通用「遍历字节区间 → 按 pc 输出 GAS 行」辅助函数.
+    /// 通用「遍历字节区间 → 按 pc 输出 GAS 行」辅助函数.
     ///
     /// 与老路径 `disassemble_range` 的差别:
     /// - 按 pc 顺序逐条调用 `disassemble_one_at` (解码单条指令);
     /// - 在每条指令**之前**插入该 pc 处的 labels / directives (与老 disassemble_range
-    ///   的循环语义完全一致);
+    ///   循环语义完全一致);
     /// - 失败/越界走 `.byte` 兜底 (与老路径一致, 避免静默跳过).
     ///
     /// `bytes` / `base_offset` 与 `disassemble_range` 同语义: `bytes` 是本段的**切片**,
@@ -110,13 +110,13 @@ impl Codegen {
         let mut out = String::new();
         out.push_str(&format!("\t.file \"{}\"\n", self.source_name));
 
-        // --- Disassembly-only rendering path (legacy fallback for -S) ---
+        // Disassembly-only rendering path (legacy fallback for -S)
         use std::collections::BTreeMap;
         let labels = tables::label_map(self.labels.iter().map(|(n, o)| (o, n.as_str())));
         let directives =
             tables::directive_map(self.asm_directives_at.iter().map(|(o, l)| (o, l.as_str())));
 
-        // P9 方案 C 真闭环: gas_text_map 不再来自预反推. 直接由 insn_records 携带.
+        // 真闭环: gas_text_map 不再来自预反推. 直接由 insn_records 携带.
         // 主循环用 gas_text_by_pc = 来自 insn_records 的 gas_text, 长度也从 record 推.
         let mut gas_text_map: std::collections::HashMap<u64, String> =
             std::collections::HashMap::new();
@@ -131,7 +131,7 @@ impl Codegen {
                 gas_len_map.insert(*pc, len.max(1));
             }
         }
-        // P11: 内联汇编块 (asm_insn_log) 独立于 insn_records.
+        // 内联汇编块 (asm_insn_log) 独立于 insn_records.
         // emit_asm_instr 在发射时用 raw_with_gas 存了用户原文, 但**没有**
         // emit_insn, 所以没有进 insn_records. 必须在此单独补进 gas_text_map,
         // 否则 -S 渲染这些位置时走到 disasm 反推 (输出 "/* raw */" 或不对应原文).
@@ -144,8 +144,8 @@ impl Codegen {
         if std::env::var_os("DCC_DEBUG_GAS_FILL").is_some() {
             eprintln!("[GAS-FILL] asm_insn_log entries: {}", self.asm_insn_log.len());
         }
-        // 先收集 P11 覆盖的所有 [pc_start, pc_end) 区间, 后续 P10 要跳过这些 pc,
-        // 否则 P10 会把 insn_records 里 opcode 切片的 "/* raw */" 重新覆写掉正确的 gas_text.
+        // 先收集 asm_insn_log 覆盖的所有 [pc_start, pc_end) 区间, 后续反汇编回填要跳过这些 pc,
+        // 否则反汇编回填会把 insn_records 里 opcode 切片的 "/* raw */" 重新覆写掉正确的 gas_text.
         let mut p11_ranges: Vec<(u64, u64)> = Vec::new();
         for i in 0..self.asm_insn_log.len() {
             let (pc, insn) = &self.asm_insn_log[i];
@@ -173,10 +173,10 @@ impl Codegen {
             p11_ranges.push((*pc, pc_end));
         }
         let in_p11_range = |pc: u64| p11_ranges.iter().any(|(s, e)| pc >= *s && pc < *e);
-        // P10 闭环: 对所有「insn_records 里存在但没有 gas_text」的记录, 在渲染前
+        // 反汇编回填: 对所有「insn_records 里存在但没有 gas_text」的记录, 在渲染前
         // 一次性补 gas_text. 两级 fallback:
         //   1) 类型化变体 (Lea/AluRm/MovExt/...) → 直接调 op.render() 现场生成
-        //      (G6 已证明 render 无损).
+        //      (已证明 render 无损).
         //   2) Raw 变体 (发射点未带 mnemonic) → 走 disassemble_one_at 反推字节.
         //
         // 目的: 让渲染主循环 100% 走 gas_text_by_pc 命中路径, 逐步下线 disasm.
@@ -184,8 +184,8 @@ impl Codegen {
             if insn.gas_text.is_some() {
                 continue;
             }
-            // P11 已用 asm_insn_log 覆盖了 [pc_start, pc_end) 区间. insn_records 里
-            // 那些被切成 opcode/modrm/disp 的单字节 Raw 记录不应该再被 P10 处理,
+            // asm_insn_log 已覆盖了 [pc_start, pc_end) 区间. insn_records 里
+            // 那些被切成 opcode/modrm/disp 的单字节 Raw 记录不应该再被反汇编回填处理,
             // 否则 "/* raw */" 会把用户原文覆写掉.
             if in_p11_range(*pc) {
                 continue;
@@ -207,7 +207,7 @@ impl Codegen {
             }
             // 注意: 这里 base_offset 必须用本函数的 text_start, 否则 disasm_calls /
             // labels 用绝对地址, 而 disassemble_one_at 内部 `off = base + pos` 算出
-            // 的 off 与 disasm_calls 里存的键对不上 (差了函数 text_start 个字节).
+            // off 与 disasm_calls 里存的键对不上 (差了函数 text_start 个字节).
             // 在 build_asm_output 里没有统一 base; insn_records 的 pc 就是绝对地址,
             // 所以这里传 base=0, pos=*pc as usize. 这样 off = *pc, 与 disasm_calls
             // 里存的键 (at + 1, 也是绝对地址) 匹配.
@@ -331,7 +331,7 @@ impl Codegen {
                     .collect();
                 regions.sort_by_key(|(off, _)| *off);
 
-                // P9 方案 C 真闭环: 主循环改为「先按 insn_records 走」.
+                // 真闭环: 主循环改为「先按 insn_records 走」.
                 //
                 // 思路: insn_records 是发射时记录的 (pc, Insn) 完整清单, 每条 Insn
                 // 带 gas_text 与原始字节 (Raw::bytes). 渲染时:
@@ -345,7 +345,7 @@ impl Codegen {
                 //      完全一致.
                 //   4. insn_records 之间的 gap (对齐 nop/padding) 也走 disasm.
                 //
-                // G10 字节快照不受影响: 我们只改 -S 文本生成, 不改 self.code.
+                // 字节快照不受影响: 我们只改 -S 文本生成, 不改 self.code.
                 let base = layout.text_start;
                 let end_abs = base + layout.bytes.len() as u64;
                 // 先收集本函数区间内的 (pc, insn) 并按 pc 排序 (理论上已经有序, 但防御).
@@ -357,7 +357,7 @@ impl Codegen {
                     .collect();
                 recs.sort_by_key(|(pc, _)| *pc);
 
-                // P9 方案 C 真闭环: gas_text_by_pc 来自 pre-built gas_text_map
+                // 真闭环: gas_text_by_pc 来自 pre-built gas_text_map
                 // (渲染前一次性反推好). 关键: gas_text_map 的 key 是**整条指令的
                 // 起始 pc** (扫描 code 时逐指令前进得到), 不是单字节 record 的 pc.
                 // 所以 gas_text_by_pc 要**直接**从 gas_text_map 复制本函数区间内的条目,
@@ -444,7 +444,7 @@ impl Codegen {
                             // 若首字节是 nop 且 gas_text 也是 nop, 用 gas_text (虽然 disasm
                             // 已经给出了正确文本, 但我们这里直接用 gas_text 也一样).
                             let skip = first_byte_is_nop && !gas_is_nop;
-                            // P11: 空 gas_text 是 asm_insn_log 区间内的占位符
+                            // 空 gas_text 是 asm_insn_log 区间内的占位符
                             // (opcode/modrm/disp 被切成的中间字节), 不输出用户原文,
                             // 落到 fallback disasm_one 由反推结果接管 (通常就是 "nop" /
                             // 续接字节), 长度由 disasm 自行解码.
@@ -567,10 +567,10 @@ impl Codegen {
         // 合成体（`__dcc_cpu_indicator_init` / `<f>.resolver`）：与上面事件路径同一个
         // 口径。它们不在 `prog.decls` 里，`collect_all_funcs` 看不到；不渲染的话
         // `-S` 出来的 `.set compute, compute.resolver` 会指向一个汇编器里不存在
-        // 的符号（实测：`as /tmp/tc.s` rc=0 但 `compute.resolver` 变成 UND）。
+        // 符号（实测：`as /tmp/tc.s` rc=0 但 `compute.resolver` 变成 UND）。
         out.push_str(&self.render_ifunc_synth_asm());
 
-        // P9 方案 C 临时统计: DCC_GAS_STATS=1 时打印发射点 top 50 与全局 hit rate.
+        // 临时统计: DCC_GAS_STATS=1 时打印发射点 top 50 与全局 hit rate.
         if std::env::var_os("DCC_GAS_STATS").is_some() {
             let mut v: Vec<(&String, &usize)> = self.emit_insn_stats.iter().collect();
             v.sort_by(|a, b| b.1.cmp(a.1));
@@ -1017,7 +1017,7 @@ impl Codegen {
         // **但这条「至少 8」只能给那几族表**，不能无条件给所有自定义节：节对齐是对
         // 内容对齐的声明，调用方随后会用变量自己的 `align` 抬（`codegen.rs` 的
         // `align.max(align as u64)`）。无条件抬到 8 会把 `.data..percpu..hot..<小变量>`
-        // 的 `sh_addralign` 从 1/2/4 改成 8，而内核链接脚本是
+        // `sh_addralign` 从 1/2/4 改成 8，而内核链接脚本是
         // `*(SORT_BY_ALIGNMENT(.data..percpu..hot.*))`：排序按对齐降序，对齐一旦全部
         // 拉平，就退回按名字排，`__per_cpu_hot_end - __per_cpu_hot_start` 从 59 变 72，
         // `ASSERT(... <= 64, "percpu cache hot data too large")` 直接失败（实测 7.1 内核
@@ -1172,7 +1172,7 @@ impl Codegen {
             ops.push(DW_CFA_OFFSET | 6);
             enc_uleb(&mut ops, 2);
         } else if cfi.rbp_saved {
-            // 阶段 6 批 4：本函数把跳表基址常驻 `%rbp`，调用者的值存在帧顶那一格
+            // 本函数把跳表基址常驻 `%rbp`，调用者的值存在帧顶那一格
             // `%r13-8`——默认档 CFA = r13+16，所以是 CFA-24 → 因子 3。两个方向不可能同时为真
             // （`decide_disptab_base_reg` 在 frame_pointer 档整体不进），这里仍按优先级写。
             ops.push(DW_CFA_OFFSET | 6);
@@ -1180,7 +1180,7 @@ impl Codegen {
         }
         // 被调用者保存寄存器: 序言把 rbx/r12/r14/r15 存到 [r13-16/-24/-32/-40],
         // 相对 CFA 即 -(cfa_off + 该偏移)。异常展开必须能恢复它们, 否则调用者
-        // 的寄存器会被本帧的残留值覆盖。
+        // 寄存器会被本帧的残留值覆盖。
         const SAVE_SLOTS: [(u8, u64); 4] = [(3, 16), (12, 24), (14, 32), (15, 40)];
         for (bit, (reg, off)) in SAVE_SLOTS.iter().enumerate() {
             if cfi.callee_saved_used & (1 << bit) != 0 {
@@ -1326,7 +1326,7 @@ impl Codegen {
             }
         }
         // 合成体也要进 `func_asm_layout`：它们不在 `prog.decls` 里，但 `-S` 需要它们
-        // 的字节（命名口径与 `elf/rel_symbols.rs` 完全同一：两边都读 `ifunc_synth`）。
+        // 字节（命名口径与 `elf/rel_symbols.rs` 完全同一：两边都读 `ifunc_synth`）。
         for sf in &self.ifunc_synth {
             if !names.iter().any(|n| n == &sf.name) {
                 names.push(sf.name.clone());

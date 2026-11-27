@@ -60,7 +60,7 @@ jobs:
             exit 1
           fi
 
-      # W24：`DCC_FACTS_OFF=1` 必须真跑一条腿，否则这个逃生门等于不存在。
+      # `DCC_FACTS_OFF=1` 必须真跑一条腿，否则这个开关等于不存在。
       # 判据与 `scripts/check_opt_equivalence.sh` 同一口径：同一份源码 -O0/-O1/-O2/-O3
       # 的 stdout（抹掉地址）与退出码必须一致，以 -O0 为基准。
       # 同时跑 `DCC_FACTS_STRICT=1`：让 PreservesFacts 安全网参与真实产物编译。

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 最小运行时闭环 + 模块加载闭环 的编排脚本。
 #
-# 运行时闭环判据：同一份 initramfs（/t 测试程序）分别在 dcc 内核与
+# 运行时闭环判据：同一份 initramfs（`/t` 测试程序）分别在 dcc 内核与
 # gcc 内核上启动，日志里所有 RT| / MOD| 行**逐字节相同**（与 SQLite
 # 轮「结果行逐字节相同」同一判据）。覆盖 fork/exec/wait、基本系统
 # 调用、initramfs + ext4 挂载、setitimer/nanosleep 与 LOC 中断计数。
@@ -21,8 +21,8 @@
 #   runtime_closure.sh --audit-cc1    全树 cc1 生产者体检（.cmd 首 token + 产物 .comment）
 #   runtime_closure.sh --audit-artifacts  宿主工具链条件化体检 + .comment 抽样
 #   runtime_closure.sh --audit-dtc   drivers/clk 17 个 dtbo 输入逐字节对拍
-#   runtime_closure.sh --boot-gate   W06 gate 档启动门禁（未压缩 cpio → /init）
-#   runtime_closure.sh --boot-target W06 target 档（gzip；W40_READY=1 前 SKIP）
+#   runtime_closure.sh --boot-gate   gate 档启动门禁（未压缩 cpio → /init）
+#   runtime_closure.sh --boot-target target 档（gzip；_READY=1 前 SKIP）
 #   runtime_closure.sh --stress       -smp 4 + virtio-net 两内核同参数对跑
 #   runtime_closure.sh --all          dcc boot + gcc build/boot + compare
 set -euo pipefail
@@ -43,7 +43,7 @@ EXT4_IMG="$OUTPUT_DIR/rt-ext4.img"
 HELLO_DIR="$DCC_REPO/tests/kmod/hello"
 HELLO_KO="$HELLO_DIR/hello.ko"
 GCC_BUILD="${GCC_BUILD:-${GCC_TREE:-/root/build-gcc-ref}}"
-# STRICT=1 时禁用 SKIP：缺树/缺输入按 FAIL 处理（W05 的 R9 反例）。
+# STRICT=1 时禁用 SKIP：缺树/缺输入按 FAIL 处理（R9 反例）。
 STRICT="${STRICT:-0}"
 
 # 编译器身份铁律与两棵树配置一致性统一由 scripts/lib/tree_isolation.sh 提供。
@@ -99,7 +99,7 @@ audit_dcc_tree() { # 只看 .cmd 命令行首个 token；include 路径里的 /u
     ok "dcc 树编译器身份干净：$n 个 .cmd 全部是 dcc 包装器"
 }
 
-# 宿主工具链体检（W05 --audit-artifacts）。
+# 宿主工具链体检（--audit-artifacts）。
 # 工具表按 `.config` + `.<tool>.cmd` 存在性条件化；每个工具断言 .cmd 首 token
 # 是 dcc 包装器，并做一次不崩的 smoke；产物侧抽样 `.o`/`vmlinux` 的 .comment
 # 不含 `GCC:`（覆盖 DCC_LINK_VIA=cc 这条静态 grep 看不见的通道）。
@@ -203,7 +203,7 @@ audit_artifacts() {
 
 note_artifact_skip() { echo "SKIP: $*"; }
 
-# cc1 生产者体检（W05 --audit-cc1）。
+# cc1 生产者体检（--audit-cc1）。
 # 两条判据，都是「产物里不能有 cc1 的痕迹」，不是抽样：
 #   1) .cmd 的生产者身份：没有任何编译/链接命令由 cc1/cc1plus/gcc 发起
 #      （含 host 工具；kernel 的 CC/HOSTCC 都走 dcc 包装器）；
@@ -289,7 +289,7 @@ audit_cc1() {
     fi
 }
 
-# dtc 重放（W05 --audit-dtc）。
+# dtc 重放（--audit-dtc）。
 # 输入是隐藏文件 drivers/clk/.<name>.dtbo.dts.tmp；参数必须重放
 # drivers/clk/.<name>.dtbo.cmd 里 `; ./scripts/dtc/dtc …` 那一段，只替换二进制。
 # 两侧使用同一份 .tmp，输出分别重定向到临时文件后逐字节比较。
@@ -426,7 +426,7 @@ boot_one() { # $1=vmlinux  $2=log；环境变量 QEMU_SMP / QEMU_NET / QEMU_MINI
         net_args=(-netdev user,id=n0 -device virtio-net-pci,netdev=n0)
     fi
     # 最小设备集：不要 QEMU 默认的 ATAPI CD-ROM（sr_probe 那条深链会把
-    # 16 KiB 内核栈打穿，见报告 §5.59）；串口单独接 stdio。
+    # 16 KiB 内核栈打穿，见）；串口单独接 stdio。
     if [[ "${QEMU_MINIMAL:-0}" == 1 ]]; then
         display_args=(-nodefaults -display none -serial stdio)
     fi
@@ -498,7 +498,7 @@ case "${1:-}" in
     --audit-artifacts) audit_artifacts ;;
     --audit-cc1) audit_cc1 ;;
     --audit-dtc) audit_dtc ;;
-    # W06 启动门禁两档：委托 scripts/kernel_boot_gate.sh（同一判据，独立入口）。
+    # 启动门禁两档：委托 scripts/kernel_boot_gate.sh（同一判据，独立入口）。
     --boot-gate)
         [[ -n "${VMLINUX:-}" ]] || export VMLINUX="$BUILD/vmlinux"
         exec bash "$SCRIPT_DIR/kernel_boot_gate.sh" --gate ;;

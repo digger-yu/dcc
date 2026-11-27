@@ -1,4 +1,4 @@
-// src/codegen/x86_16/codegen.rs —— AST 直译（方案 D4）。
+// src/codegen/x86_16/codegen.rs —— AST 直译。
 //
 // 变量模型：全部落栈（`-4(%ebp)` 起，4 字节对齐），表达式求值用 EAX 主累加器、
 // ECX/EDX 作副手；`%ebx` 只用于间接调用，函数序言保存到 `-4(%ebp)`。
@@ -291,7 +291,7 @@ impl<'a> Ctx<'a> {
         // 函数级槽表是主真源：内联器生成的临时量名（`__inlN_l...`）在整函数内唯一，
         // 而且它们的声明可能被放在语句表达式/嵌套块里、使用点在外层。按块作用域
         // 严格弹出会让这些合法引用变成“未定义全局符号”。同名遮蔽在本后端的
-        // 第一版里共用同一槽位（记录在报告的限制清单中）。
+        // 第一版里共用同一槽位。
         if let Some(&slot) = self.slots.get(name) {
             return Some(slot);
         }
@@ -315,7 +315,7 @@ impl<'a> Ctx<'a> {
         self.scopes.pop();
     }
 
-    // ===== 直接内存操作数（尺寸优化的核心） =====
+    // 直接内存操作数（尺寸优化的核心）
     //
     // 旧实现把所有 lvalue 都变成「先算地址、再经 %ecx 访问」：一次
     // `x = e` 要 `lea`/`push`/`pop`/`mov (%ecx)` 五条。而 boot 里绝大多数
@@ -622,7 +622,7 @@ impl<'a> Ctx<'a> {
         Some(())
     }
 
-    // ===== 内存操作数的编码分发 =====
+    // 内存操作数的编码分发
     //
     // 四种形态（Frame/Abs/Reg/Sib）在这里统一分派到编码器；上层只跟 `Mem` 打交道，
     // 不再区分「帧槽 / 全局符号 / 寄存器基址 / 寄存器基址+下标」。
@@ -884,7 +884,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    // ===== 地址形态的构造（可能发射「装载基址/下标」）=====
+    // 地址形态的构造（可能发射「装载基址/下标」）
 
     /// `arr` 在 `arr[idx]` 里的基址：**数组取地址、指针取值**。
     ///
@@ -1362,7 +1362,7 @@ impl<'a> Ctx<'a> {
         self.cg.jcc_label(if when_true { 5 } else { 4 }, label);
     }
 
-    // ===== 表达式 =====
+    // 表达式
 
     pub(super) fn eval(&mut self, e: &Expr) {
         use Expr as E;
@@ -2532,7 +2532,7 @@ impl<'a> Ctx<'a> {
         let is_cmp =
             matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::EqEq | BinOp::Ne);
 
-        // ---- 快速路径 1：右操作数是编译期常量 ----
+        // 快速路径 1：右操作数是编译期常量
         //
         // `x + 1`、`p->a & 3`、`i << 2` 这类在 boot 里占绝大多数；旧实现
         // 要 push/pop 各一次再算，这里直接改成「寄存器 + 立即数」形态。
@@ -2619,7 +2619,7 @@ impl<'a> Ctx<'a> {
             }
         }
 
-        // ---- 快速路径 2：操作数本身可直接做 ALU 的 r/m 操作数 ----
+        // 快速路径 2：操作数本身可直接做 ALU 的 r/m 操作数
         //
         // 旧实现把两侧都装进寄存器再用 push/pop 腾位置；这里让简单的那一侧
         // 直接充当 ALU 的 r/m 操作数。
@@ -2663,7 +2663,7 @@ impl<'a> Ctx<'a> {
                 lhs_in_eax = true;
             } else if let Some(lm) = self.simple_mem(l) {
                 // 左操作数做 r/m 时**不能**用 `operand_mem`：它可能要发「基址进 EBX」
-                // 的装载，而接下来还要 `eval(r)`，EBX 会把地址冲掉。`simple_mem`
+                // 装载，而接下来还要 `eval(r)`，EBX 会把地址冲掉。`simple_mem`
                 // 不产指令（Abs/Frame 形态），安全。
                 let comm = match op {
                     BinOp::Add => Some(0x03),
@@ -3011,7 +3011,7 @@ impl<'a> Ctx<'a> {
         self.cg.mov_mem_r32(ECX, 0, EAX);
     }
 
-    // ===== 语句 =====
+    // 语句
 
     fn emit_block(&mut self, b: &Block) {
         self.push_scope();
@@ -3377,7 +3377,7 @@ impl<'a> Ctx<'a> {
         prelude: &[BlockItem],
         span: &Span,
     ) {
-        // 比较链（方案 §6.5；boot 的 switch 规模很小）。选择子留在 EAX：
+        // 比较链（boot 的 switch 规模很小）。选择子留在 EAX：
         // `cmp` 不写 EAX，所以不必要每轮 pop/push 一次。
         self.eval(expr);
         let l_end = self.cg.new_label();
@@ -3444,7 +3444,7 @@ fn stmt_span(s: &Stmt) -> &Span {
     }
 }
 
-// ===== 程序级：保留集合、帧分配、函数发射 =====
+// 程序级：保留集合、帧分配、函数发射
 
 impl Codegen {
     pub fn compile_program(&mut self, prog: &crate::ast::Program) {

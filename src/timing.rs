@@ -1,5 +1,4 @@
 // src/timing.rs - Performance timing utilities
-// Phase 4: Optimization tracking and performance measurement
 
 /// Get current timestamp in nanoseconds
 pub fn now() -> u128 {

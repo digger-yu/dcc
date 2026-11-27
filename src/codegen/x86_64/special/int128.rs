@@ -18,7 +18,7 @@ use crate::codegen::x86_64::opcode::{
 use crate::codegen::x86_64::{Codegen, JumpKind};
 
 impl Codegen {
-    /// P11 helper: emit reg-reg ALU (B64) via typed opcode.
+    /// emit reg-reg ALU (B64) via typed opcode.
     pub(crate) fn emit_alu_rm_reg64(&mut self, op: AluOp, dst: u8, src: u8) {
         let insn = Insn::new(
             X86_64Opcode::AluRm {
@@ -32,7 +32,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit unary op (B64) via typed UnaryRm.
+    /// emit unary op (B64) via typed UnaryRm.
     pub(crate) fn emit_unary64(&mut self, op: UnaryOp, dst: u8) {
         let insn = Insn::new(
             X86_64Opcode::UnaryRm {
@@ -45,7 +45,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit shift (B64) via typed Shift.
+    /// emit shift (B64) via typed Shift.
     fn emit_shift64(&mut self, op: ShiftOp, dst: u8, amount: ShiftAmount) {
         let insn = Insn::new(
             X86_64Opcode::Shift {
@@ -59,7 +59,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit B64 mov reg ← [base+disp] (load) or [base+disp] → reg (store).
+    /// emit B64 mov reg ← [base+disp] (load) or [base+disp] → reg (store).
     fn emit_mov_mem64(&mut self, dst: u8, src: u8, mem: MemOperand) {
         // dst=reg, src=Mem => load; dst=Mem, src=reg => store.  Here we pass both regs
         // via parameters: load_reg = reg receiving; store_reg = reg stored.
@@ -81,7 +81,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit reg,imm8 ALU (B64) via typed opcode.
+    /// emit reg,imm8 ALU (B64) via typed opcode.
     fn emit_alu_rm_reg_imm8_b64(&mut self, op: AluOp, dst: u8, imm: i64) {
         let insn = Insn::new(
             X86_64Opcode::AluRm {
@@ -95,7 +95,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit load rax/rdx = [r11+disp] (global var low/high).
+    /// emit load rax/rdx = [r11+disp] (global var low/high).
     fn emit_load_r11_disp64(&mut self, reg: u8, disp: i32) {
         let mem = MemOperand {
             disp,
@@ -106,7 +106,7 @@ impl Codegen {
         self.emit_mov_mem64(reg, 0, mem);
     }
 
-    /// P11 Bucket M: emit store [r11+disp] = reg (global var low/high).
+    /// emit store [r11+disp] = reg (global var low/high).
     fn emit_store_r11_disp64(&mut self, reg: u8, disp: i32) {
         let mem = MemOperand {
             disp,
@@ -118,7 +118,7 @@ impl Codegen {
         self.emit_mov_mem64(u8::MAX, reg, mem);
     }
 
-    /// P11 Bucket M: emit mov r32, imm32 (B32 short form B8+r + imm32).
+    /// emit mov r32, imm32 (B32 short form B8+r + imm32).
     fn emit_mov_imm32_b32(&mut self, reg: u8, imm: i64) {
         let insn = Insn::new(
             X86_64Opcode::MovRm {
@@ -132,7 +132,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    /// P11 Bucket M: emit AluRm reg,reg (B8).
+    /// emit AluRm reg,reg (B8).
     fn emit_alu_rm_reg8(&mut self, op: AluOp, dst: u8, src: u8) {
         let insn = Insn::new(
             X86_64Opcode::AluRm {
@@ -146,7 +146,7 @@ impl Codegen {
         self.emit_insn(&insn);
     }
 
-    // P1-4: __int128 二元运算 codegen
+    // __int128 二元运算 codegen
     // 使用 rax:rdx = 右操作数, rcx:r8 = 左操作数, 结果 → rax:rdx
     pub fn gen_int128_binop(&mut self, op: BinOp, l: &Expr, r: &Expr, dst: u8) {
         // 1. 求值左操作数 → rax, push 两次 (低/高)
@@ -774,7 +774,7 @@ impl Codegen {
         }
     }
 
-    // P1-4: __int128 有序比较 (Lt/Le/Gt/Ge)
+    // __int128 有序比较 (Lt/Le/Gt/Ge)
     // 输入: rcx=left_low, r8=left_high, r9=right_low, r11=right_high
     // 输出: rax = 0 或 1, rdx = 0
     pub fn gen_int128_cmp_ordering(&mut self, op: BinOp, is_signed: bool) {
@@ -783,7 +783,7 @@ impl Codegen {
         self.emit_alu_rm_reg64(AluOp::Xor, 0, 0); // xor rax, rax
                                                   // 比较高 64 位: cmp r8, r11
         self.emit_alu_rm_reg64(AluOp::Cmp, 8, 11); // cmp r8, r11
-                                                   // P11 Bucket M: map (op, signed) to typed CondCode. cc 编码:
+                                                   // map (op, signed) to typed CondCode. cc 编码:
                                                    //   0x92=B, 0x93=Ae, 0x96=Be, 0x97=A, 0x9C=Lt, 0x9D=Ge, 0x9E=Le, 0x9F=Gt.
         use crate::codegen::x86_64::opcode::CondCode;
         let (cc_high, cc_low_eq): (CondCode, CondCode) = match op {
@@ -836,7 +836,7 @@ impl Codegen {
         )); // xor rdx, rdx
     }
 
-    // P1-4: __int128 加载变量到 rax:rdx (低:高)
+    // __int128 加载变量到 rax:rdx (低:高)
     pub fn gen_int128_load(&mut self, name: &str) {
         // 局部优先: __int128 参数/局部变量可遮蔽同名全局。
         if self.is_global_not_local(name) {
@@ -871,7 +871,7 @@ impl Codegen {
         }
     }
 
-    // P1-4: __int128 从 rax:rdx 存储到变量
+    // __int128 从 rax:rdx 存储到变量
     pub fn gen_int128_store(&mut self, name: &str) {
         // 局部优先: __int128 参数/局部变量可遮蔽同名全局。
         if self.is_global_not_local(name) {
@@ -911,7 +911,7 @@ impl Codegen {
     /// 仍然只有这一处。
     ///
     /// 16 字节（`__int128` / 宽 `_BitInt`）的值模型是 `(rax, rdx)` 这一对，没有「只换低半」
-    /// 的形态：换低半的调用方必须同时换高半。今天没有这种调用方（赋值白名单排除
+    /// 形态：换低半的调用方必须同时换高半。今天没有这种调用方（赋值白名单排除
     /// Int128/UInt128 与位域），所以遇到就报内部错误而不是静默发「低半来自 `val`、高半来自
     /// rdx」这种一半换一半不换的形状。
     pub fn emit_store_scalar_int_val_at(
@@ -1084,7 +1084,7 @@ impl Codegen {
             self.load_stack(8, r_off + r_eo + 8); // r8 = right high 64-bit
 
             match op {
-                // === 比较操作 (EqEq/Ne): 顺序 setcc + AND, 无需跳转 ===
+                // 比较操作 (EqEq/Ne): 顺序 setcc + AND, 无需跳转
                 BinOp::EqEq | BinOp::Ne => {
                     // 比较低 64-bit
                     self.emit_insn(&Insn::alu_rm_reg_reg(
@@ -1170,7 +1170,7 @@ impl Codegen {
                     self.store_stack(0, result_off + eo);
                     self.store_stack(2, result_off + eo + 8);
                 },
-                // === 按位运算: 逐 chunk GP 运算, 结果在 rcx (low), r8 (high) ===
+                // 按位运算: 逐 chunk GP 运算, 结果在 rcx (low), r8 (high)
                 BinOp::And => {
                     self.emit_alu_rm_reg64(AluOp::And, 1, 0); // and rcx, rax (low &= left)
                     self.emit_alu_rm_reg64(AluOp::And, 8, 2); // and r8, rdx (high &= left)

@@ -70,7 +70,7 @@ impl Codegen {
         }
     }
 
-    // ===== KASAN 栈红区插桩 =====
+    // KASAN 栈红区插桩
 
     /// KASAN/ASan 栈插桩：进函数时先把整个帧的 shadow 清零，再**只毒真实红区**。
     ///

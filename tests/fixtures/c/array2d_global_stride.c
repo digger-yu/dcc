@@ -48,7 +48,7 @@ static int bad;
 
 int main(void)
 {
-    /* 1. 缺陷现场: static long long e[10][2] 写满再读回 */
+    /* 1. 原始形状: static long long e[10][2] 写满再读回 */
     for (int i = 0; i < 10; i++) {
         e10x2[i][0] = i * 100L;
         e10x2[i][1] = i * 100L + 1L;

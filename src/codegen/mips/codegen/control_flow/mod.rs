@@ -23,9 +23,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         Self { builder, label_gen }
     }
 
-    // ========================================================================
     // Conditional Branches
-    // ========================================================================
 
     /// Emit conditional branch (BEQ/BNE) with delay slot
     pub fn emit_branch_cond(
@@ -116,9 +114,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         self.emit_bne_with_delay_slot(rs, MipsGpr::Zero, target)
     }
 
-    // ========================================================================
     // Unconditional Jumps
-    // ========================================================================
 
     /// Emit jump (J) with delay slot
     pub fn emit_jump(&self, target: &str) -> Result<()> {
@@ -180,9 +176,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Control Structures
-    // ========================================================================
 
     /// Emit if-then-else construct
     pub fn emit_if_else(
@@ -263,9 +257,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Loop Constructs
-    // ========================================================================
 
     /// Generate while loop
     pub fn emit_while_loop(
@@ -331,9 +323,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         Ok(())
     }
 
-    // ========================================================================
     // Delay Slot Management
-    // ========================================================================
 
     /// Mark that we're entering a delay slot
     pub fn mark_delay_slot(&self) {
@@ -362,9 +352,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
         None
     }
 
-    // ========================================================================
     // Helper Methods
-    // ========================================================================
 
     fn fill_delay_slot_nop(&self) {
         self.builder.emit_nop();
@@ -489,9 +477,7 @@ impl<'a, 'b> MipsControlFlowEmitter<'a, 'b> {
     }
 }
 
-// ============================================================================
 // Supporting Types and Functions
-// ============================================================================
 
 #[derive(Debug, Clone, Copy)]
 enum BranchType {

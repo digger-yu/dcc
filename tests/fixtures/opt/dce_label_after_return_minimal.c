@@ -1,4 +1,4 @@
-/* G2 最小形状：`-O2 eliminate_unreachable` (`src/opt.rs::dce_block`) 的
+/* 最小形状：`-O2 eliminate_unreachable` (`src/opt.rs::dce_block`) 的
  * 「Label 后紧跟的顶层 item 也算不可达」误判。
  *
  * 结构事实：C 语法里 `out: s -= 3;` 是一条 *labeled statement*，只把紧随标签的
@@ -16,7 +16,7 @@
  * 之后的 item 保留到本 block 末尾或下一个顶层 Return（再触发 stopped）。
  * 这样本夹具在四档 (0/1/2/3) 都与 gcc 逐字节一致。
  *
- * F3 保留：`return` 之后**没有标签**的真不可达仍需被清掉 —— 防止修 G2 时矫枉
+ * 保留：`return` 之后**没有标签**的真不可达仍需被清掉 —— 防止修时矫枉
  * 过正、把 dce 修成完全不删。它的 stdout 与 gcc 一致（都是 `1 2`）。
  */
 #include <stdio.h>
@@ -60,7 +60,7 @@ late:
 }
 
 /* F3: return 之后是**没有标签**的真不可达 —— 必须仍被 dce 掉。
- * 修 G2 后这条不受影响（stopped 只在遇到 Label 时复位，此处没有 Label）。 */
+ * 修后这条不受影响（stopped 只在遇到 Label 时复位，此处没有 Label）。 */
 static int f_real_dead_after_return(int n)
 {
     if (n == 0) {

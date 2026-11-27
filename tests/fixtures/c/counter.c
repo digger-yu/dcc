@@ -1,4 +1,4 @@
-// __COUNTER__ 单调递增 (M19)
+// __COUNTER__ 单调递增 
 int main(void) {
     int a = __COUNTER__;
     int b = __COUNTER__;

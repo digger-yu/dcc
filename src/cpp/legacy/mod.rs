@@ -1,6 +1,6 @@
 //! Legacy C++ lowering 子模块
 //!
-//! Stage 1 拆分: 把 lower.rs 按职责拆分为多个子模块，行为保持不变。
+//! 拆分: 把 lower.rs 按职责拆分为多个子模块，行为保持不变。
 //!
 //! 子模块:
 //! - runtime:       typedef / runtime prologue / extern 声明
@@ -11,12 +11,12 @@
 //! - decl_cleanup:  顶层声明区清理 (属性、存储类、重复定义、泄漏语句)
 //! - text_scan:     字节级 C 文本扫描原语 (字符串/注释/标识符/关键字)
 //!
-//! ## Stage 0: legacy 边界入口
+//! ## legacy 边界入口
 //!
 //! 本模块提供稳定的 legacy 入口 `lower_to_c`, 作为 `--cxx-native=off` /
 //! `--cxx-native=auto` fallback 路径的真实入口. 该函数封装
 //! `cpp::lower::Lower::lower_decls` + `Lower::finish`, 是 driver 唯一调用
-//! 的 legacy lowering 接口. Stage 1 拆分时, lower.rs 的实现会逐步迁入
+//! legacy lowering 接口. 拆分时, lower.rs 的实现会逐步迁入
 //! `expr` / `layout` / `runtime` 子模块, 但本入口的签名必须保持稳定.
 //!
 //! 注意: 这些是 legacy 路径（C 文本降级），新代码应走 sema → hir →
@@ -38,12 +38,12 @@ use crate::cpp::parser::CppDecl;
 
 /// Legacy lowering 入口: 把 C++ 声明列表降到完整 C 源码字符串.
 ///
-/// 这是 Off / Auto fallback 路径的真实入口 (Stage 0).
+/// 这是 Off / Auto fallback 路径的真实入口.
 ///
 /// - 接受完整 C++ AST (`&[CppDecl]`) 与 constexpr 函数表, 经
 ///   `cpp::lower::Lower` 降级.
 /// - 输出可直接喂给 dcc C driver 的纯 C 源码字符串.
-/// - Stage 1 要求保留 `Lower::lower_decls` 的公共 API, 因此这里只是
+/// - 要求保留 `Lower::lower_decls` 的公共 API, 因此这里只是
 ///   薄封装, 不复制实现.
 ///
 /// 错误以 `Err(String)` 返回, 让调用方可以走 native fallback 兜底.
@@ -56,7 +56,7 @@ pub fn lower_to_c(
     Ok(lower.finish())
 }
 
-/// Stage 0: 在 [`lower_to_c`] 输出的末尾拼接 dcc C++ 运行时实现.
+/// 在 [`lower_to_c`] 输出的末尾拼接 dcc C++ 运行时实现.
 ///
 /// `host cc` 不允许 `-c` 一次编译多个 `.c`; 若把
 /// `dccpp_runtime.c` 与 lowering 输出分开传给 cc, 会触发:
@@ -67,7 +67,7 @@ pub fn lower_to_c(
 /// 因此 legacy backend 把 runtime C 源码直接 concat 到 lowering 产物里,
 /// 形成单个翻译单元, 与 `-lstdc++` 一起喂给 host cc.
 ///
-/// ## 拼接顺序 (Stage 0 修正)
+/// ## 拼接顺序 (修正)
 ///
 /// 朴素拼接会触发两类冲突:
 /// 1. **system header typedef 重定义**: legacy prologue 注入的
@@ -123,14 +123,14 @@ pub fn lower_to_c_with_runtime(
             + legacy_stripped.len()
             + 64,
     );
-    out.push_str("/* === dcc C++ runtime: system headers === */\n");
+    out.push_str("/* dcc C++ runtime: system headers */\n");
     for inc in &includes {
         out.push_str(inc);
         out.push('\n');
     }
-    out.push_str("\n/* === dcc C++ runtime: implementation === */\n");
+    out.push_str("\n/* dcc C++ runtime: implementation */\n");
     out.push_str(&runtime_body);
-    out.push_str("\n/* === dcc legacy lowering output (typedefs stripped) === */\n");
+    out.push_str("\n/* dcc legacy lowering output (typedefs stripped) */\n");
     out.push_str(&legacy_stripped);
     Ok(out)
 }

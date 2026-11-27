@@ -1,7 +1,6 @@
 // src/codegen/x86_64/asm/directive.rs
 /// Advanced directive expansion for inline assembly
 ///
-/// Extracted from src/codegen/x86_64/mod.rs (Turn 35 ASM module migration)
 /// Implements GNU as-style advanced directives:
 /// - `.rept N ... .endr`: Repeat block N times
 /// - `.irp sym, v1, v2, ... ... .endr`: Iterate over value list

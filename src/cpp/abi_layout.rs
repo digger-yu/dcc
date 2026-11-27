@@ -11,14 +11,14 @@
 //! - lower_ir 只能查询 ABI descriptor，不能自己重新计算偏移
 //! - 所有 vtable/vbase/thunk/RTTI symbol 都由 ABI layer 分配
 //!
-//! 当前阶段: 类型定义骨架。实现随 Stage 4/5/6/7 推进逐步填充。
+//! 当前阶段: 类型定义骨架。实现随 推进逐步填充。
 
 use std::collections::HashMap;
 
 use crate::cpp::hir::{CtorVariant, DtorVariant};
 use crate::cpp::sema::{ClassId, CxxType};
 
-// === Layout 描述符 ===
+// Layout 描述符
 
 /// 字段布局
 #[derive(Debug, Clone)]
@@ -175,11 +175,11 @@ pub enum DtorStep {
     Member(String),
     /// 非虚基类析构
     Base(ClassId),
-    /// 虚基类析构（Stage 6 实现）
+    /// 虚基类析构
     VirtualBase(ClassId),
 }
 
-// === VTable ===
+// VTable
 
 /// vtable 布局
 #[derive(Debug, Clone, Default)]
@@ -196,7 +196,7 @@ pub struct VTableLayout {
     /// 每个虚槽对应的 **chain** (即该槽属于哪条基类子对象链)。
     ///
     /// `chains[slot] = Some(base)` 表示第 `slot` 个虚函数槽属于 `base`
-    /// 的 secondary chain; `None` = primary chain。
+    /// secondary chain; `None` = primary chain。
     ///
     /// 语义需求 (Itanium + GCC 实测): `V* p; p->fv()` 在 GCC 里不是从
     /// `&d` 的主 vftable 取槽, 而是从 V 子对象自己的 vptr (= 本 symbol 内
@@ -327,14 +327,14 @@ impl VTableLayout {
 
     /// 给定虚槽的实现符号, 返回它在本 vtable 里应写入的入口符号
     /// (需要 `this` 调整时是 thunk 入口)。与 [`Self::components`]
-    /// 的登记顺序无关, 供发射与 thunk 定义两侧共用。
+    /// 登记顺序无关, 供发射与 thunk 定义两侧共用。
     pub fn entry_symbol_for(&self, symbol: &str, adjustment: &ThisAdjust) -> String {
         thunk_symbol_for(symbol, adjustment.non_virtual, adjustment.vbase_index)
             .unwrap_or_else(|| symbol.to_string())
     }
 }
 
-// === this 调整 ===
+// this 调整
 
 /// this 指针调整描述符
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -358,7 +358,7 @@ impl ThisAdjust {
     }
 }
 
-// === RTTI ===
+// RTTI
 
 /// RTTI 布局
 #[derive(Debug, Clone, Default)]
@@ -546,7 +546,7 @@ impl RttiLayout {
     }
 }
 
-// === Thunk ===
+// Thunk
 
 /// thunk 描述符
 ///
@@ -718,7 +718,7 @@ impl ClassAbi {
     /// 判断该类是否为多态类（有虚函数，即有 vtable）。
     ///
     /// 注意: 只携带 vbtable 的虚继承类**不是**多态类 ([basic.def.odr]/typeid
-    /// 的 polymorphic 定义 = 声明了虚函数)，因此这里看虚函数而不是 vptr。
+    /// polymorphic 定义 = 声明了虚函数)，因此这里看虚函数而不是 vptr。
     pub fn is_polymorphic(&self) -> bool {
         self.has_virtual_functions
     }
@@ -747,9 +747,9 @@ pub struct VSlot {
     pub declaring: ClassId,
 }
 
-// === Itanium ABI 计算器 ===
+// Itanium ABI 计算器
 
-/// Itanium C++ ABI 类布局计算器 (Stage 3-4: 非虚继承 + 普通字段)。
+/// Itanium C++ ABI 类布局计算器 (-4: 非虚继承 + 普通字段)。
 ///
 /// 目标平台: x86_64 (LP64)
 ///
@@ -1147,7 +1147,7 @@ impl ItaniumAbiCalculator {
     ///
     /// 返回每一项是一条虚槽的【最终实现】与【槽身份】; 重写的虚函数
     /// `symbol`/`owner` 为派生类的, `declaring` 仍是被声明的那条槽。
-    /// Stage 6: 支持虚继承场景。
+    /// 支持虚继承场景。
     fn collect_virtual_methods(&self, class_id: ClassId) -> Vec<VSlot> {
         let def = match self.classes.get(&class_id) {
             Some(d) => d,
@@ -1238,7 +1238,7 @@ impl ItaniumAbiCalculator {
 
     /// 计算 vtable 布局列表。
     ///
-    /// Stage 6: 支持虚继承
+    /// 支持虚继承
     /// - primary vtable（index 0）：完整对象的 vtable
     /// - secondary vtables：每个有虚函数的非 primary base 一个
     /// - vtable 结构（从低地址到高地址）:
@@ -1270,7 +1270,7 @@ impl ItaniumAbiCalculator {
         // 虚基类列表（从 abi 获取，已经计算好偏移）
         let virtual_bases = &abi.virtual_bases;
 
-        // --- Primary vtable ---
+        // Primary vtable
         let vmethods = self.collect_virtual_methods(class_id);
 
         let mut components = Vec::new();
@@ -1309,7 +1309,7 @@ impl ItaniumAbiCalculator {
             for_base: None,
         });
 
-        // --- Secondary vtables ---
+        // Secondary vtables
         // 为每个有虚函数的非 primary non-virtual base 生成 secondary vtable
         for &base_id in &def.bases {
             if Some(base_id) == primary_base {
@@ -1323,8 +1323,8 @@ impl ItaniumAbiCalculator {
             // 直取 Step 1 已算好的 `abi.bases` 偏移: 早前这里调
             // `direct_base_offset` 走另一套估算 (`estimate_class_size`), 而它
             // 不知道「虚基子对象会被抬到最派生对象尾部」, 于是把 primary base
-            // 的**整块**尺寸算进去, 得到 32 而不是真实的 16; secondary vbtable
-            // 的 vbase offset 就变成 32-32=0 —— 经二级基指针取虚基直接落到
+            // **整块**尺寸算进去, 得到 32 而不是真实的 16; secondary vbtable
+            // vbase offset 就变成 32-32=0 —— 经二级基指针取虚基直接落到
             // 子对象头部 (实测 off_right=16 / gcc 32)。
             let base_offset = abi
                 .bases
@@ -1388,7 +1388,7 @@ impl ItaniumAbiCalculator {
             });
         }
 
-        // --- 虚基子对象的 secondary vbtable ---
+        // 虚基子对象的 secondary vbtable
         // 菱形虚继承下, 自己带虚基类的虚基子对象 (如 Final 里的 Mid1) 不能
         // 共用 complete object 的 primary vbtable: 它的 vbase offsets 必须相对该
         // 子对象, offset-to-top 必须为负的子对象偏移。这正是 Itanium 用 VTT
@@ -1542,7 +1542,7 @@ impl ItaniumAbiCalculator {
     /// 计算从 derived 到 base 的 this 调整。
     ///
     /// 如果 base 不是 derived 的直接或间接基类，返回 None。
-    /// Stage 6: 支持虚继承（使用 vbase_index）。
+    /// 支持虚继承（使用 vbase_index）。
     pub fn compute_this_adjust(&self, derived: ClassId, base: ClassId) -> Option<ThisAdjust> {
         let derived_abi = self.compute_class(derived);
 
@@ -1622,7 +1622,7 @@ impl ItaniumAbiCalculator {
 
         // `__base_info` 本应按直接基类的**声明顺序**排列; dcc 的 ClassDef 把
         // 非虚基与虚基分列登记, 这里按「非虚基在前、虚基在后」合并。动态转换
-        // 的可达性/二义性判定与 `__base_info` 次序无关 (libstdc++ 会遍历全部
+        // 可达性/二义性判定与 `__base_info` 次序无关 (libstdc++ 会遍历全部
         // 基类), 故混序声明 (`struct D : virtual V, B`) 不影响 dynamic_cast 结果。
         let kind = if base_classes.is_empty() {
             TypeInfoKind::Class
@@ -1783,7 +1783,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
         let mut current_offset: u64 = 0;
         let mut max_align: u64 = 1;
 
-        // --- Step 0: 分配 vptr / vbptr ---
+        // Step 0: 分配 vptr / vbptr
         // 有虚函数就要 vptr; 有虚基类就要 vbptr (两者共用同一张 vtable 的
         // address point)。若 primary base 自己就需要 vptr, 则共享它的 vptr。
         let primary_has_virtual = primary_base
@@ -1800,7 +1800,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
             max_align = POINTER_ALIGN;
         }
 
-        // --- Step 1: 布局非虚基类 ---
+        // Step 1: 布局非虚基类
         for (i, &base_id) in def.bases.iter().enumerate() {
             let base_abi = self.compute_class(base_id);
             let base_align = base_abi.align.max(1);
@@ -1875,7 +1875,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
             }
         }
 
-        // --- Step 2: 布局字段 ---
+        // Step 2: 布局字段
         // [class.union]/1: union 的所有成员表示重叠在同一起始地址, 对象尺寸取
         // 最大成员, 对齐取最严成员 —— 不存在字段间的顺序累加与填充。
         if def.is_union {
@@ -1925,14 +1925,14 @@ impl AbiCalculator for ItaniumAbiCalculator {
             }
         }
 
-        // --- Step 2.5: 布局虚基类 ---
+        // Step 2.5: 布局虚基类
         // 虚基类放在对象的末尾（非虚部分之后）
         // 按声明顺序排列，每个虚基类只出现一次（去重）
         // 先快照非虚部分大小: 本类作为子对象嵌入其它对象时只占这段空间。
         //
         // 这里存的是**未取整**的已用字节数: GCC 实测 `M{virtual V; int m}` 的
         // nv_end = 12 (size 因 8 对齐取整到 32 含虚基), 而 `E : M {int e1..}`
-        // 的 e1 落在 **12** —— 派生类从基类的已用字节末尾继续分配。
+        // e1 落在 **12** —— 派生类从基类的已用字节末尾继续分配。
         let non_virtual_size = current_offset;
         let all_virtual_bases = self.collect_all_virtual_bases(class);
         for (vbase_idx, &vb_id) in all_virtual_bases.iter().enumerate() {
@@ -1992,7 +1992,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
             }
         }
 
-        // --- Step 3: 计算最终 size 和 align ---
+        // Step 3: 计算最终 size 和 align
         abi.align = max_align;
         abi.non_virtual_size = non_virtual_size;
         // 多态类作为虚基子对象嵌入时要预留首 vptr 槽 (见 `vb_embedded_size`)。
@@ -2009,7 +2009,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
             align_up(current_offset, max_align)
         };
 
-        // --- Step 4: 计算 vtable / vbtable 布局 ---
+        // Step 4: 计算 vtable / vbtable 布局
         if needs_vptr {
             abi.vtables = self.compute_vtables(class, &abi);
             // 从 primary vtable 中提取 vbase offset 值，更新到 virtual_bases
@@ -2055,7 +2055,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
                 }
             }
 
-            // --- 虚基子对象自己的 vftable (Stage 6 chain 模型) ---
+            // 虚基子对象自己的 vftable (chain 模型)
             //
             // GCC 实测 (`M : virtual V{fv,gv}; D : M{fv override}` 的 `_ZTV1D`):
             //   V 子对象在**最派生对象**里的 vptr 不指向 V 自己的 vtable,
@@ -2196,7 +2196,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
             abi.thunks = collect_thunks_from_vtables(&abi.vtables);
         }
 
-        // --- Step 5: 构造/析构顺序 ---
+        // Step 5: 构造/析构顺序
         abi.base_ctor_order = def.bases.clone();
         abi.field_init_order = def.fields.iter().map(|(n, _)| n.clone()).collect();
 
@@ -2213,7 +2213,7 @@ impl AbiCalculator for ItaniumAbiCalculator {
         }
         abi.dtor_order = dtor_order;
 
-        // --- Step 6: 计算 RTTI 布局 ---
+        // Step 6: 计算 RTTI 布局
         abi.rtti = self.compute_rtti(class, &abi);
 
         abi
@@ -2249,7 +2249,7 @@ mod tests {
         assert!(abi.vtables.is_empty());
     }
 
-    // === ItaniumAbiCalculator 测试 ===
+    // ItaniumAbiCalculator 测试
 
     #[test]
     fn itanium_simple_int_class() {
@@ -2530,7 +2530,7 @@ mod tests {
         assert!(abi.bases.is_empty());
     }
 
-    // === base_offset / this_adjust / ctor-dtor 顺序 测试 ===
+    // base_offset / this_adjust / ctor-dtor 顺序 测试
 
     #[test]
     fn base_offset_single_inheritance() {
@@ -2858,7 +2858,7 @@ mod tests {
         assert_ne!(d2, d0);
     }
 
-    // === VTable / Stage 5 测试 ===
+    // VTable 测试
 
     #[test]
     fn vtable_simple_virtual_class() {
@@ -3135,7 +3135,7 @@ mod tests {
         // vtables: 两个 (primary + secondary for B)
         assert_eq!(abi.vtables.len(), 2);
 
-        // --- Primary vtable ---
+        // Primary vtable
         let primary = &abi.vtables[0];
         assert!(primary.for_base.is_none());
         // offset-to-top, typeinfo, a_func, b_func
@@ -3168,7 +3168,7 @@ mod tests {
             _ => panic!("expected Function for b_func"),
         }
 
-        // --- Secondary vtable (for B) ---
+        // Secondary vtable (for B)
         let secondary = &abi.vtables[1];
         assert_eq!(secondary.for_base, Some(b_id));
         // offset-to-top, typeinfo, b_func
@@ -3304,7 +3304,7 @@ mod tests {
         // components[2] = first function (at offset 16 = address_point)
     }
 
-    // === Stage 6: 虚继承测试 ===
+    // 虚继承测试
 
     #[test]
     fn virtual_inheritance_simple_layout() {
@@ -3419,7 +3419,7 @@ mod tests {
         assert_eq!(abi.align, 8);
 
         // 验证 vtable 中有 VBaseOffset 条目
-        // primary + 虚基子对象的 chain vftable (Stage 6)
+        // primary + 虚基子对象的 chain vftable
         assert_eq!(abi.vtables.len(), 2);
         let vtable = &abi.vtables[0];
         let vbase_offsets: Vec<_> = vtable
@@ -3898,7 +3898,7 @@ mod tests {
         assert_eq!(abi.dtor_order[2], DtorStep::VirtualBase(vbase_id));
     }
 
-    // === Stage 7: RTTI 测试 ===
+    // RTTI 测试
 
     #[test]
     fn rtti_no_bases_class_type_info() {
@@ -4134,7 +4134,7 @@ mod tests {
             .any(|c| matches!(c, VTableComponent::TypeInfo(s) if s == "_ZTIN7Animals3DogE")));
     }
 
-    // === 虚调用槽号单一真源 (`slot_of` / `vcall_slot*`) ===
+    // 虚调用槽号单一真源 (`slot_of` / `vcall_slot*`)
 
     #[test]
     fn vcall_slot_follows_primary_vtable_order_for_multi_inheritance() {
@@ -4142,7 +4142,7 @@ mod tests {
         // class B { virtual void b_func(); };
         // class C : A, B { /* 重写两个基槽 */ virtual void c_func(); };
         // 语义需求: lower_ir 发射 `call *[vptr + 8*slot]` 时, 槽号必须来自**布局层**
-        // 的 primary vtable 顺序, 而不是 sema 的登记顺序 (两者在多继承下不同序)。
+        // primary vtable 顺序, 而不是 sema 的登记顺序 (两者在多继承下不同序)。
         let mut calc = ItaniumAbiCalculator::new();
         let (a_id, b_id, c_id) = (ClassId(0), ClassId(1), ClassId(2));
         calc.register_class(a_id, vec![], vec![], vec![], true);
@@ -4213,7 +4213,7 @@ mod tests {
         assert_eq!(d_abi.vcall_slot("g"), Some(2));
     }
 
-    // === Stage 6: 虚基子对象自己的 vftable (chain 模型) ===
+    // 虚基子对象自己的 vftable (chain 模型)
 
     /// GCC 实测真值来源 (`g++ -std=c++17 -O0 -S`, LP64):
     ///   V  = { vptr@0, v@8 }                     size 16

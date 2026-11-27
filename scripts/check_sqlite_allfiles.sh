@@ -1,5 +1,4 @@
 #!/bin/bash
-# ===========================================================================
 # scripts/check_sqlite_allfiles.sh — SQLite 测试树逐文件全量对拍（gcc 参照 vs dcc）
 #
 # 为什么需要这个脚本：
@@ -58,7 +57,6 @@
 #   sum/<tag>-<file>.sum        `rc errors out of N tests`（缺汇总行记 NO-SUMMARY）
 #
 # 退出码：0 无 dcc 新增失败；1 有确认的 dcc 失败；2 前置不满足；3 抢不到锁
-# ===========================================================================
 set -o pipefail
 # EPOCHREALTIME 的小数点随 LC_NUMERIC 变，计时靠 `${EPOCHREALTIME/./}` 去掉它；
 # 不固定 locale 的话在非 C 环境下整段计时都是错的。
@@ -92,7 +90,7 @@ die() {
     exit 2
 }
 
-# ---- 机器级互斥 -----------------------------------------------------------
+# 机器级互斥
 # 与 check_sqlite_suite.sh / check_sqlite_verify.sh 同一把锁：套件里 recoverfault/
 # timeout 一类用例对机器负载敏感，两边同时跑会把对方的基线污染成假红。
 if [ -z "${DCC_GATE_LOCK_HELD:-}" ]; then
@@ -109,7 +107,7 @@ if ! flock -w 0 9; then
     exit 3
 fi
 
-# ---- 前置检查 -------------------------------------------------------------
+# 前置检查
 [ -x "$DCC" ] || die "DCC not executable: $DCC"
 command -v runuser >/dev/null 2>&1 || die "runuser missing (util-linux); SQLite must not run as root"
 id "$DCC_USER" >/dev/null 2>&1 || die "user $DCC_USER missing (create it or set DCC_USER)"
@@ -131,7 +129,7 @@ fi
 runuser -u "$DCC_USER" -- test -w /dev/null ||
     die "/dev/null is not writable by $DCC_USER (a tool used '-o /dev/null' and recreated the node); chmod 666 /dev/null"
 
-# ---- 列表归一 + fixture 校验 ---------------------------------------------
+# 列表归一 + fixture 校验
 split_list() { # $1 = 逗号/分号/空白混合的列表 → stdout = 空格分隔、保序去重
     local raw=$1 x out="" seen=""
     set -f
@@ -178,7 +176,7 @@ pick_fixture() { # $1=文件 $2=ref|dcc-O$L
     esac
 }
 
-# ---- 文件清单 -------------------------------------------------------------
+# 文件清单
 # 默认 test/*.test 去掉 runner。FILES 显式给出时原样使用（可带 test/ 前缀）。
 if [ -n "$FILES" ]; then
     FILES=$(split_list "$FILES")
@@ -201,7 +199,7 @@ say "    ref: $REF_TF"
 say "    档位: $LEVELS   文件数: $NFILES   单文件超时: ${FILE_TIMEOUT}s   复核: $RETRY"
 say "    gcc 参照口径: rc=0 且 '0 errors out of N tests'（N>=1）才算该文件的判据"
 
-# ---- 运行原语 -------------------------------------------------------------
+# 运行原语
 as_user() { runuser -u "$DCC_USER" -- env -u BASH_ENV -u ENV sh -c "$1"; }
 
 base_of() { echo "${1//\//_}"; }
@@ -338,7 +336,7 @@ rerun_pair() { # $1=file $2=level
     verdict_pair "$rp" "$dp" "$base"
 }
 
-# ---- 主循环 ---------------------------------------------------------------
+# 主循环
 : >"$OUT/results.tsv"
 say ""
 say "$(printf '%-8s %-34s %-28s %-28s %s' level file 'ref rc/e/n/ms' 'dcc rc/e/n/ms' verdict)"
@@ -419,7 +417,7 @@ for L in $LEVELS; do
 done
 t_end=$EPOCHREALTIME
 
-# ---- 汇总 ---------------------------------------------------------------
+# 汇总
 say ""
 say "=== summary ==="
 awk -F'\t' '

@@ -13,19 +13,19 @@ pub enum AsmRegUse {
 /// Handles early-clobber constraints and prevents conflicts between
 /// input and output operands.
 ///
-/// # Design Notes (P12 Phase 6.2 / D6)
+/// # Design Notes
 /// - GP 占用判据**不**由规划器自维护一份「占用真源」：规划期排除集合
 ///   = `owned_gp`（构造时快照：函数级 pinned + 溅出池正占的号）
 ///   ∪ 本条 clobber 名单 ∪ 本条已发出的 GP 号（`used_gp`）。
-///   这就是旧 H4「第四套判据」的正确形态：它只是**快照 + 增量**，
+///   这就是第四套判据的正确形态：它只是**快照 + 增量**，
 ///   不与 RegBank 同时活跃，因此不会漂移。
 /// - 规划结束后由调用方 `finish(reg_bank)` 一次性把 callee-saved 号 claim
 ///   进 RegBank（置 allocated+used_by_self）；caller-saved 号不在 RegBank
-///   的池内，无需登记（它们本来就是跨 call 不保活的）。
+///   池内，无需登记（它们本来就是跨 call 不保活的）。
 /// - 规划器仍保留：本条 clobber 名单、本条发出去过的号的台账
 ///   （`chosen_gp` / `input_gp`）、exhausted 标志。这些是 per-asm 的
 ///   规划状态，不是占用判据。
-/// - XMM/MMX 通道今天不在 RegBank 建模范围内，故仍由规划器自维护（Phase 5 的事）。
+/// - XMM/MMX 通道今天不在 RegBank 建模范围内，故仍由规划器自维护。
 pub struct AsmRegisterPlanner {
     /// 本条 GP 排除集合：owned_gp 快照 ∪ clobber_gp ∪ 本条已发 GP。
     /// 这是 pick 的「已占用」判据，规划期纯本地，不碰 RegBank。
@@ -64,7 +64,7 @@ impl AsmRegisterPlanner {
     /// * `owned_gp` - 本条 asm **之外**已有主人的 GP 号（由 `RegBank::owned_gp()`
     ///   一次性给出：register asm 变量钉住的号 + 外层表达式正握着的溅出槽）。
     ///   这些号进 `used_gp` 但**不进** `clobber_gp` —— 它们不是被本条 asm
-    ///   毁掉的，asm 之后原占用者还要继续用它（§7.17 立的那条规矩）。
+    ///   毁掉的，asm 之后原占用者还要继续用它（立的那条规矩）。
     /// * `clobber_gp` - 本条 asm 列进 clobber 的 GP 号
     /// * `clobber_xmm` - 本条 asm 列进 clobber 的 XMM 号
     pub fn new(owned_gp: &[u8], clobber_gp: &HashSet<u8>, clobber_xmm: &HashSet<u8>) -> Self {
@@ -95,7 +95,7 @@ impl AsmRegisterPlanner {
 
     /// 本条 asm 编完：把规划结果一次性提交到 RegBank。
     ///
-    /// 规则（D6 同源）：
+    /// 规则：
     ///   * **callee-saved 池内的号**（rbx/r12/r14/r15）→ `claim`（置 allocated
     ///     + used_by_self）。序言保存位必须跟上，溅出池不得再发同一个号。
     ///   * **caller-saved 号**（rax/rcx/rdx/rsi/rdi/r8-r11）→ 什么都不做：
@@ -127,8 +127,8 @@ impl AsmRegisterPlanner {
     /// 下面那条 `unwrap_or_else` 仍是**兜底**：池子（含 callee-saved 四个）全被占或
     /// 全被 clobber 时它还会复用同一个号。那个情形下 GCC 会直接报
     /// `asm operand has impossible constraints`，所以这条兜底是「宁可编下去也不报错」
-    /// 的旧选择，它的残留风险由池扩大到 13 个号后已大幅降低；彻底解决要重写操作数
-    /// 暂存约定（设计 §11.15 与 §11.16 记的 Phase 6.1 那两条），不能拿兜底当常态。
+    /// 旧选择，它的残留风险由池扩大到 13 个号后已大幅降低；彻底解决要重写操作数
+    /// 暂存约定，不能拿兜底当常态。
     pub fn alloc_gp(&mut self, seed: usize, use_kind: AsmRegUse) -> u8 {
         let picked = Self::pick(&Self::GP_POOL, &self.used_gp, seed, None);
         if picked.is_none() {
@@ -338,7 +338,7 @@ impl AsmRegisterPlanner {
         }
 
         // 没有第二遍「忽略 used 的兜底」：那条兜底唯一的实际作用就是把**已经发出去**
-        // 的寄存器再发一次（第一遍本来就是环形扫完整池，seed 偏好早已覆盖）。于是
+        // 寄存器再发一次（第一遍本来就是环形扫完整池，seed 偏好早已覆盖）。于是
         // 同一句 asm 里两个操作数会共享一个寄存器，或 q 类耗尽时直接盖掉变量绑定的
         // 家 —— 实测四个 `"=q"` 输出把值写进了 `register long v asm("rbx")` 里
         // (`after=22`，gcc 是 100)。现在池子真耗尽就是 None，由调用方带着诊断处理。

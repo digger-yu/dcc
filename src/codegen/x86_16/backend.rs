@@ -11,7 +11,7 @@ use crate::ir::Module;
 
 impl Backend for Codegen {
     fn arch(&self) -> Arch {
-        // Arch 不新增变体（方案 D2）：-m16 仍是 x86 目标，只有 codegen 路由不同。
+        // Arch 不新增变体：-m16 仍是 x86 目标，只有 codegen 路由不同。
         Arch::X86_64
     }
 
@@ -62,7 +62,7 @@ impl Backend for Codegen {
     }
 
     fn render_asm(&mut self, _input: &CompileInput<'_>) -> Result<Vec<u8>, Vec<Diagnostic>> {
-        // 方案 D8：第一版明确报错，不静默产出半成品文本。
+        // 第一版明确报错，不静默产出半成品文本。
         Err(vec![Diagnostic::err(
             "E0363",
             "x86-16 (-m16) does not support -S text output yet".to_string(),

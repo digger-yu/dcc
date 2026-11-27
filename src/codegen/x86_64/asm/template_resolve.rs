@@ -1,5 +1,5 @@
 //! asm/template_resolve.rs —— 自历史完整实现（git 28a9063 单文件 Codegen）按职责簇恢复的模块。
-//! 仅移动/可见性调整，不改语义（backend_refactor_plan §3.1 原则 1）。
+//! 仅移动/可见性调整，不改语义（backend_refactor_plan 原则 1）。
 #![allow(clippy::all)]
 #![allow(unused_imports)]
 use crate::ast::*;
@@ -56,7 +56,7 @@ impl Codegen {
     pub(crate) fn c_label_to_asm(&self, name: &str) -> String {
         if self.current_func_name.is_empty() {
             // 预注册期（`pre_register_static_locals`）没有"当前函数"，但 static local
-            // 的初始化式可能含 `&&label`（computed-goto 跳转表）。此时命名空间由
+            // 初始化式可能含 `&&label`（computed-goto 跳转表）。此时命名空间由
             // `static_local_label_owner`（该 static local 的属主函数）给出 —— 缺了它，
             // 算出的 `.Ll_<label>` 与函数体发射时的 `.Ll_<func>_.<label>` 不是同一个
             // 符号（旧代码正是因此把跳转表降级成运行时初始化）。

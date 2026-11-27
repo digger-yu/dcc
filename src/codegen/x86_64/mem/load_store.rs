@@ -10,7 +10,7 @@ use crate::codegen::x86_64::Codegen;
 ///
 /// Emits: mov [rsp + off], reg
 ///
-/// # Arguments  
+/// # Arguments
 /// * `cg` - Codegen context (provides emit method)
 /// * `reg` - Source register index (0=rax, 2=rdx, etc.)
 /// * `off` - Stack offset in bytes from frame base
