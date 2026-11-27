@@ -9242,8 +9242,18 @@ impl<'a> CppParser<'a> {
             }
             // Record in typedef_alias for template resolution
             if record_alias {
+                // 别名指向模板实例时记**结构化的**模板名 + 实参表 —— 使用点
+                // `Alias::member` 要按它查实例类（与 typedef 声明式那一支
+                // 同一口径）。此前一律记 `format!("{:?}", target)` 的调试串，
+                // 使用点必然查不到模板名，只能落回非限定查找：成员函数因此在
+                // `TplStaticAccess` 臂被当成「不是值」，白白丢掉
+                // [class.mfct.non-static]/2 的隐式 this。
+                let (tname, targs) = match &target {
+                    MangleType::Template { name, args } => (name.clone(), args.clone()),
+                    _ => (format!("{:?}", target), Vec::new()),
+                };
                 self.typedef_alias
-                    .insert(path[0].clone(), (format!("{:?}", target), vec![]));
+                    .insert(path[0].clone(), (tname, targs));
                 self.record_typedef_target(&path[0], &target);
             }
             return Ok(CppDecl::Typedef {
