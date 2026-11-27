@@ -46,15 +46,25 @@ pub(crate) fn asm_to_operand(op: &AsmOperand, mnemonic_width: Option<Width>) -> 
             base,
             index,
             scale,
-        } => Some(Operand::Mem(MemOperand {
-            disp: *disp,
-            base: Some(*base),
-            index: index.map(|i| (i, *scale)),
-            seg: None,
-        })),
+        } => {
+            // ASM_BASE_RIP / ASM_BASE_NONE 不是真实寄存器号，类型化编码器的
+            // `Operand::Mem` 只接受 GP 基址 —— 落回手写分支。
+            if *base == super::operand::ASM_BASE_RIP || *base == super::operand::ASM_BASE_NONE {
+                return None;
+            }
+            Some(Operand::Mem(MemOperand {
+                disp: *disp,
+                base: Some(*base),
+                index: index.map(|i| (i, *scale)),
+                seg: None,
+            }))
+        },
         AsmOperand::Imm(v) => Some(Operand::Imm(*v)),
         AsmOperand::Sym(s) => Some(Operand::Sym(s.clone())),
         AsmOperand::SymDisp(s, d) => Some(Operand::SymDisp(s.clone(), *d)),
+        // 符号+寄存器寻址由手写分支（32S 绝对重定位）处理，类型化编码器只认
+        // RIP 相对的 SymDisp。
+        AsmOperand::SymMem { .. } => None,
         AsmOperand::Seg(_) | AsmOperand::SegMem { .. } => None,
     }
 }

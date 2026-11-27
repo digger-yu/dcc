@@ -175,6 +175,19 @@ pub struct Codegen {
     /// 会把刚省下的槽原样捡回来（实测 `decay_load`：peak=1，帧里仍是 8 槽）。
     /// 逐函数复位；关闭该开关时恒为空。
     pub reg_homed_names: std::collections::HashSet<String>,
+    /// 本函数**体内声明过**的局部名（含形参、含块作用域声明，不含 static local /
+    /// 纯 `extern` 声明）。
+    ///
+    /// 为什么不能只靠 `var_map` 判「是不是局部」：`DCC_FRAME_SKIP_HOMED` 打开时
+    /// 有寄存器家的局部**不占帧槽**，`var_map` 里就没有这个名字；而 `is_global_not_local`
+    /// 只看 `var_map`，于是「局部遮蔽了同名文件作用域符号」的写法（内核
+    /// `kernel/power/main.c` 的 `char *last_failed_dev = NULL;` 遮蔽后面的
+    /// `static struct kobj_attribute last_failed_dev`）会被判成全局，赋值直接写进全局
+    /// 对象 —— 实测把 56B 的 `struct kobj_attribute` 当标量存（现在由
+    /// `emit_global_store` 的 fail-closed 断言拦下）。C11 6.2.1p4 里块作用域声明
+    /// 遮蔽外层名字，与「有没有帧槽」无关，所以判据另存成这张集合。
+    /// 逐函数复位（`plan_late_slot_budget`）。
+    pub local_scope_names: std::collections::HashSet<String>,
     /// 最近一次「求值到基址」留下的**持有记录**：`Some(号)` 意思是「那个号里现在就是刚
     /// 求出来的值」（Phase 5.1 前置一·下）。
     ///
@@ -695,7 +708,16 @@ pub struct Codegen {
     /// 那时全部标号与 pushsection 搬迁区间都已定稿。内核实测形状：
     /// `__WARN_bug_entry()` 的 `lea (2f)(%%rip), %[addr]`，`2:` 在 `__bug_table` 段。
     pub pending_asm_internal_symdisp_rels: Vec<(u64, String)>,
-    // -S 汇编文本输出
+    /// 内联 asm「符号位移 + 寄存器基址」操作数（`sym(%rax)`、`16+sym(%rax)`、
+    /// `sym(,%rdi,8)`）的 disp32 待结算表：`(disp32 位置, 符号名, 用户加数)`。
+    ///
+    /// GAS 对这类操作数发的是符号的**绝对地址**（`R_X86_64_32S`），不是 RIP 相对
+    /// PC32。旧解析把符号位移一律折成 `SymDisp`，base/index 被丢掉 ——
+    /// `arch/x86/kernel/kvm.c` 的 `movq __per_cpu_offset(,%rdi,8), %rax` 与
+    /// `cmpb $0, 16+steal_time(%rax)` 被编成两条 `0x0(%rip)`，`-smp 2` 启动时
+    /// 在 `mark_readonly` 阶段 #PF panic。外部符号在这里直接进 `pending_code_rels`
+    /// （32S）；编译器自造标号则在 `patch_local_jumps` 末尾按「节符号 + 节内偏移」结算。
+    pub pending_asm_abs32_rels: Vec<(u64, String, i32)>,
     pub emit_asm_text: bool,
     pub debug_level: u8,
     /// `-O0..-O3`。发射侧读它不是为了「要不要优化」，而是护栏：区内家（S4）与
@@ -1102,6 +1124,9 @@ pub struct FuncEmitChunk {
     pub pushsection_label_offsets: HashMap<String, (usize, u64)>,
     /// 内联 asm RIP-relative 引用内部标号的待结算表（同 `Codegen` 同名字段）。
     pub pending_asm_internal_symdisp_rels: Vec<(u64, String)>,
+    /// 内联 asm「符号位移 + 寄存器基址」的 disp32 待结算表（同 `Codegen` 同名字段）。
+    /// **必须随 chunk 合并**，且位置在 chunk 内已基址重定位。
+    pub pending_asm_abs32_rels: Vec<(u64, String, i32)>,
     pub extra_sections: Vec<elf::ElfSection>,
     pub custom_sec_indices: HashMap<String, usize>,
     /// C++ 零成本异常: 本 chunk 函数的 **CFI 事实**。
@@ -1268,6 +1293,7 @@ impl Codegen {
             late_var_cursor: 0,
             frame_planned: false,
             reg_homed_names: std::collections::HashSet::new(),
+            local_scope_names: std::collections::HashSet::new(),
             eval_holding: None,
             peep_last: None,
             cmp_flags_token: false,
@@ -1415,6 +1441,7 @@ impl Codegen {
             pushsection_label_offsets: HashMap::new(),
             deferred_pushsection_fixups: vec![],
             pending_asm_internal_symdisp_rels: vec![],
+            pending_asm_abs32_rels: vec![],
             emit_asm_text: false,
             debug_level: 0,
             opt_level: 0,
@@ -3532,6 +3559,67 @@ impl Codegen {
                 addend: target_off as i64 - 4,
             });
         }
+
+        // 内联 asm「符号位移 + 寄存器基址」（`sym(%rax)` / `16+sym(%rax)` /
+        // `sym(,%rdi,8)`）的 disp32：符号的**绝对地址**，与 GAS 一致发
+        // `R_X86_64_32S`（PC32 是 RIP 相对的语义，在这里全错）。
+        //   * 外部符号：直接进 `pending_code_rels`，addend = 用户加数；
+        //   * 编译器自造标号：按「目标节符号 + 节内偏移 + 用户加数」结算
+        //     （`.L` 不进 symtab，同 `pending_asm_internal_symdisp_rels` 口径，
+        //     只是没有 PC32 的 -4）。
+        for (disp_pos, sym, user_addend) in std::mem::take(&mut self.pending_asm_abs32_rels) {
+            if Self::is_internal_label(&sym) || self.pushsection_label_offsets.contains_key(&sym) {
+                let target: Option<(u16, u64)> = self
+                    .pushsection_label_offsets
+                    .get(&sym)
+                    .map(|&(sec_idx, off)| ((sec_idx + 7) as u16, off))
+                    .or_else(|| {
+                        self.labels
+                            .get(&sym)
+                            .map(|&pos| Self::final_text_loc(pos, move_ranges))
+                    });
+                let Some((target_sec, target_off)) = target else {
+                    self.report_internal_bug(
+                        "E1102",
+                        format!(
+                            "inline asm ABS32 operand at .text+{:#x} references internal label \
+                             '{}' which is never defined in this TU",
+                            disp_pos, sym
+                        ),
+                        "a compiler-generated .L label must be defined by the asm block emitter",
+                    );
+                    continue;
+                };
+                let section = match target_sec {
+                    1 => ".text".to_string(),
+                    n if n >= 7 => self.extra_sections[(n - 7) as usize].name.clone(),
+                    _ => {
+                        self.report_internal_bug(
+                            "E1102",
+                            format!(
+                                "internal label '{}' resolves to reserved section index {}",
+                                sym, target_sec
+                            ),
+                            "internal asm labels must live in .text or a .pushsection section",
+                        );
+                        continue;
+                    },
+                };
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: disp_pos,
+                    symbol: section,
+                    rel_type: crate::codegen::shared::elf::R_X86_64_32S,
+                    addend: target_off as i64 + user_addend as i64,
+                });
+            } else {
+                self.pending_code_rels.push(PendingCodeRel {
+                    offset: disp_pos,
+                    symbol: sym,
+                    rel_type: crate::codegen::shared::elf::R_X86_64_32S,
+                    addend: user_addend as i64,
+                });
+            }
+        }
     }
 }
 
@@ -3679,6 +3767,9 @@ mod tests {
         let want = cg.frame_layout.spill_off(1);
         cg.homes
             .insert("v".to_string(), (Location::Spill(1), Type::Long));
+        // W30：Spill 家的声明不占变量槽 —— 三个消费臂拿到的坐标都来自 spill band，
+        // `var_map` 里不应再有同名条目（否则就是同一对象双份计费）。
+        assert!(!cg.var_map.contains_key("v"), "Spill 家不得同时登记变量槽");
         assert_eq!(cg.stack_home_off("v"), want, "取地址必须走 spill_off");
 
         // `code.clear()` 只是测试的隔离手法；窥孔窗口记在 `peep_last` 里，不跟着

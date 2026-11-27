@@ -45,6 +45,57 @@ struct ScopedVarAlloc<'a> {
     /// 历史最高水位（含已被回收的块）
     peak: i64,
     spill: i64,
+    /// 「语句结束即回收」是否在本函数生效（见 [`temp_slot_release_enabled`]）。
+    releasable: bool,
+    /// 全函数引用的名字计数。与逐条语句的计数用**同一个**遍历（
+    /// [`Self::count_refs_block_item`]），判据是「两者相等 ⇒ 这个语句之外没有任何
+    /// 引用」——不依赖作用域树的对齐，也不依赖名字前缀。
+    total_refs: &'a HashMap<String, u32>,
+    /// 全函数 `goto`/`asm goto` 的目标标签名集合。块级计划用它区分「本块内的跳转」与
+    /// 「从别的块跳过来的目标」：后者位置无法映射到本块条目，只能保守封死。
+    label_targets: &'a HashSet<String>,
+    /// 已回收的 1 槽格（升序，分配时取最小格）。只装「最后引用已过去」的槽，
+    /// 以及 `release=true` 块退出时被 `total` 复位掉的多余登记。
+    free: std::collections::BTreeSet<i64>,
+    /// 当前块条目里分配过的 1 槽对象 `(名字, 格号)`：条目结束时按块内 last-use 计划
+    /// 挂到 `pending`。用栈式 `truncate(mark)` 维护，嵌套块的条目在各自结束时先弹出。
+    alloc_log: Vec<(String, i64)>,
+}
+
+/// 「最后引用之后回收临时量槽」（`DCC_FRAME_TEMP_REUSE=0` 是 A/B 关臂）。
+///
+/// 语义判据只有一条，且与名字无关：**这个名字的全部引用都在同一个块里**
+/// （本块引用计数 == 全函数引用计数）。满足时，块内最后一次引用之后它的帧槽再也不会
+/// 被读到 —— 这正是 gcc 用真活性分析拿到的那部分收益，这里用「块内 last-use」这个
+/// 保守子集拿到，不需要构建控制流图。`release=false` 的块（函数体顶层、switch、
+/// for-init）同样参与：水位不退，但顺序临时量的槽可以时间复用。
+///
+/// 为什么值得：`bad_range` 实测 10 个 `_t*` 临时量各占一格（`total` 从 0 单调涨到 10），
+/// 而它们被下一条语句消费完就死了 —— 帧 168 B 里 80 B 是这种「顺序临时量」。
+/// 内核热点 TU 里同样的形状成百上千（`__alloc_frozen_pages_noprof` 61 槽、
+/// `get_page_from_freelist` 57 槽），是 16 KB 栈上最贵的一段。
+///
+/// 三条保守闸门（任一成立就不回收）：
+/// * KASAN：红区槽与对象槽成对分配，回收要连带红区，调试配置下帧不是瓶颈；
+/// * 有嵌套函数：upvar 经静态链按帧偏移访问，那个引用不在本函数的 AST 计数里；
+/// * 名字的 `[声明条目, 最后引用条目]` 区间里有 `goto` 标签：向后跳转可以重新进入
+///   已结束的条目，槽可能已被复用（`{ int t = f(); again: use(t); if (c) goto again; }`
+///   是合法 C）。区间之外的标签不挡 —— `out:` 一类尾标签很常见，挡了就白干。
+/// * 地址逸出（`&v`）的名字不回收：`var_map` 里那个地址可能在语句之外被解引用。
+pub(crate) fn temp_slot_release_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_FRAME_TEMP_REUSE").map_or(true, |v| v != "0"))
+}
+
+/// 一个块子树里的 goto/label 位置事实（[`ScopedVarAlloc::collect_label_flow`] 的产物）。
+#[derive(Default)]
+struct LabelFlow {
+    /// 标签名 → 承载它的顶层条目下标（嵌套块里的标签归到外层条目）。
+    labels: HashMap<String, usize>,
+    /// `(条目下标, 目标标签名)`：`goto` 与 `asm goto` 的 `goto_labels`。
+    gotos: Vec<(usize, String)>,
+    /// 出现过 computed goto（`goto *` / `&&label` / EH 着陆点）：位置模型失效。
+    indirect: bool,
 }
 
 /// 「有寄存器家的变量还占不占帧槽」（默认开；`DCC_FRAME_SKIP_HOMED=0` 是 A/B 关臂）。
@@ -64,13 +115,27 @@ struct ScopedVarAlloc<'a> {
 /// 安全性靠 `var_offset` 的 fail-closed 兜底：真有一个 Reg 家的名字被问到帧偏移，
 /// 那里报 `E1134` 让本次编译失败，而不是静默按 `Type::Int` 猜一个槽读错宽度。
 /// 关臂（`DCC_FRAME_SKIP_HOMED=0`）保留给「同一编译器上的帧尺寸对照」。
-fn skip_homed_frame_slots() -> bool {
+pub(crate) fn skip_homed_frame_slots() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DCC_FRAME_SKIP_HOMED").map_or(true, |v| v != "0"))
 }
 
+/// 「`Location::Spill` 家的变量还占不占变量槽」（W30；默认跳过，`DCC_FRAME_SPILL_SKIP=0`
+/// 是 A/B 关臂，回到「溢出槽 + 变量槽」双份计费的旧行为）。
+///
+/// 溢出槽的每一次读写都走 `mem/access.rs` 的三个消费臂（取地址 / 读 / 写），它们全部经
+/// [`crate::codegen::x86_64::abi::layout::LayoutMap::spill_off`] 把槽序号翻成帧内偏移；
+/// 变量槽在发射期根本不会被问到，留着就是白吃 8B（且与 spill 带重复计费）。
+///
+/// 判据与 `Reg` 家**同一道**（[`Codegen::home_skips_frame_slot`]）：VLA / >8B / 聚合 /
+/// 向量 / 复数 / 函数指针一概不跳过。KASAN 也不跳过（见该函数）。
+pub(crate) fn skip_spill_frame_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_FRAME_SPILL_SKIP").map_or(true, |v| v != "0"))
+}
+
 /// 逐笔帧槽分配追踪（`DCC_SLOT_TRACE`，只读一次）。
-fn slot_trace_on() -> bool {
+pub(crate) fn slot_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DCC_SLOT_TRACE").is_some())
 }
@@ -96,20 +161,20 @@ impl<'a> ScopedVarAlloc<'a> {
         if self.var_map.contains_key(name) {
             return;
         }
-        // §5.39 实验：**已经拿到物理寄存器家**（`Location::Reg`）的变量不再占一个
-        // 帧槽。它的每一次读写都走寄存器，`var_offset` 在发射期不会被问到它；
-        // 真的问到了会在 `var_offset` 报 `E1134`（fail-closed），不是静默错值。
+        // §5.39 实验：**已经拿到物理寄存器家**（`Location::Reg`）或**分配器保留的溢出槽**
+        // （`Location::Spill`）的变量不再占一个帧槽。前者的每一次读写都走寄存器，后者的
+        // 三次内存访问全部经 `LayoutMap::spill_off` 翻成帧内偏移；`var_offset` 在发射期
+        // 不会被问到它们，真的问到了会在 `var_offset` 报 `E1134`（fail-closed），不是静默错值。
         //
         // 为什么值得：`__schedule` 实测 var=776 B（97 槽）里绝大多数是内联展开留下
         // 的 `__inlN$_p` 临时量，而反汇编只触及 24 个槽。gcc 对同一函数是 96 B。
-        if skip_homed_frame_slots()
-            && Codegen::home_skips_frame_slot(v.home, &alloc_ty)
+        // W30：`Spill` 家此前既被 `count_spill_slot` 记进 spill 带、又被这里分一个变量槽，
+        // 同一对象双份计费；判据与 Reg 家统一到 `home_skips_frame_slot` 之后才真正省下来。
+        if Codegen::home_skips_frame_slot(v.home, &alloc_ty, self.kasan_rz_slots > 0)
             && !self.escaping.contains(name)
         {
             return;
         }
-        let mut used = self.total.saturating_mul(8);
-        let total_before = self.total;
         let hdr = LayoutMap::hdr_of(self.temp_slots as i64, self.cs_slots as i64, self.top_cell);
         // 过对齐局部：把游标上圆整, 使其基址
         // -(used+hdr)-(slots-1)*8 成为该变量有效对齐的整数倍。
@@ -120,6 +185,18 @@ impl<'a> ScopedVarAlloc<'a> {
         // `struct_field_aligned.c`：hdr=32、4 个槽 ⇒ 基址 -56，退码 6）。
         // 对齐是类型要求，不能依赖帧头的数值巧合 ⇒ va > 8 一律圆整。
         let va = v.alignment.unwrap_or(0).max(v.ty.align()).max(8) as i64;
+        // 单槽、对齐 ≤8 的对象可以落进「语句结束后已回收」的格（取最小格）。多槽/过对齐
+        // 仍走水位（它们要连续格，且圆整与 `hdr` 的关系在别处已定死，不在这里重算）。
+        let reuse_free = slots == 1 && va <= 8 && !self.free.is_empty();
+        let mut used = if reuse_free {
+            *self.free.iter().next().unwrap() * 8
+        } else {
+            self.total.saturating_mul(8)
+        };
+        if reuse_free {
+            self.free.pop_first();
+        }
+        let total_before = self.total;
         if va > 8 {
             let target = hdr + (slots.saturating_sub(1) * 8);
             let rem = (used + target).rem_euclid(va);
@@ -143,14 +220,26 @@ impl<'a> ScopedVarAlloc<'a> {
                 total_before.saturating_add(slots),
             );
         }
-        let advanced = used.saturating_sub(self.total.saturating_mul(8));
-        self.total = self
-            .total
-            .saturating_add(advanced / 8)
-            .saturating_add(slots);
-        self.total = self.total.saturating_add(self.kasan_rz_slots as i64);
-        if self.total > self.peak {
-            self.peak = self.total;
+        if !reuse_free {
+            let advanced = used.saturating_sub(self.total.saturating_mul(8));
+            self.total = self
+                .total
+                .saturating_add(advanced / 8)
+                .saturating_add(slots);
+            self.total = self.total.saturating_add(self.kasan_rz_slots as i64);
+            if self.total > self.peak {
+                self.peak = self.total;
+            }
+        }
+        // 回收登记：单槽、未逸出、未被钉住（同名多次声明）的对象在所属条目结束时
+        // 按引用计数判定。多槽对象的格区间不能只释放首格，不进这份日志。
+        if self.releasable
+            && slots == 1
+            && va <= 8
+            && !self.escaping.contains(name)
+            && !self.pinned.contains(name)
+        {
+            self.alloc_log.push((name.clone(), used / 8));
         }
         for j in 0..self.kasan_rz_slots {
             let rz_name = format!("__kasan_rz_{}_{}", name, j);
@@ -177,9 +266,33 @@ impl<'a> ScopedVarAlloc<'a> {
 
     /// 一个块。`release=false` 用于函数体顶层 / switch 全体 / for 的 init 块：
     /// 这些声明的作用域比块本身长。
+    ///
+    /// 块内按**最后一次引用**回收槽：进块先对整块扫一遍引用计数，得到每个名字在
+    /// 本块的最后引用条目下标（[`Self::block_last_use`]）；发射到第 `k` 条之前，
+    /// 把 `last_use < k` 的槽放回 `free`。这是 `release=false` 的块（函数体顶层、
+    /// switch、for-init）也能拿到回收收益的原因：它们的水位不退，但顺序临时量
+    /// 的槽仍然可以时间复用。
     fn block(&mut self, items: &[BlockItem], release: bool) {
         let base = self.total;
-        for item in items {
+        let plan = if self.releasable {
+            Self::block_last_use(items, self.total_refs, self.label_targets)
+        } else {
+            HashMap::new()
+        };
+        // 已登记回收、等最后引用过去的槽 `(last_use, 格号)`。
+        let mut pending: Vec<(usize, i64)> = Vec::new();
+        for (k, item) in items.iter().enumerate() {
+            if !pending.is_empty() {
+                pending.retain(|&(lu, slot)| {
+                    if lu < k {
+                        self.free.insert(slot);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let mark = self.alloc_log.len();
             match item {
                 BlockItem::Decl(Decl::Var(v)) => {
                     if v.is_extern && v.init.is_none() {
@@ -197,9 +310,379 @@ impl<'a> ScopedVarAlloc<'a> {
                 BlockItem::Decl(_) => {},
                 BlockItem::Stmt(s) => self.stmt(s),
             }
+            if mark < self.alloc_log.len() {
+                self.plan_item_allocs(mark, k, &plan, &mut pending);
+                self.alloc_log.truncate(mark);
+            }
         }
         if release {
-            self.total = base;
+            self.release_to(base);
+        }
+    }
+
+    /// 块内 last-use 计划：名字 → 最后一次被引用的条目下标。
+    ///
+    /// 只收「全部引用都在本块内」且**声明也在本块**的名字（本块引用数 == 全函数引用数）：
+    /// 块外的引用一律不回收，那种名字的槽必须在块退出后仍然有效。
+    ///
+    /// goto 闸门是精确的：只看「第 `lu` 条目之后仍有一个 goto 能跳回
+    /// `[声明, 最后引用]` 区间内的标签」。向后跳转会不重新声明地重跑那几条引用，
+    /// 而那时槽已归别人。静态分析能定位的 goto 按位置算（内核里 `out:` 一类尾标签、
+    /// 前向错误跳转都不再挡）；定位不到的外来目标（另一块里的 goto 跳到本块标签）、
+    /// 以及 computed goto（`&&label` / `goto *`）则保守封死（后者在函数级先把
+    /// `releasable` 关掉）。
+    fn block_last_use(
+        items: &[BlockItem],
+        total_refs: &HashMap<String, u32>,
+        label_targets: &HashSet<String>,
+    ) -> HashMap<String, usize> {
+        let mut block_refs: HashMap<String, u32> = HashMap::new();
+        let mut last_use: HashMap<String, usize> = HashMap::new();
+        let mut decl_at: HashMap<String, usize> = HashMap::new();
+        // `__attribute__((cleanup))` 的变量在块尾还有一次**隐式**引用：出作用域时
+        // `emit_cleanup_range` 按 `&v` 调清理函数，那次读不在 AST 里，
+        // `count_refs_block_item` 数不到。只按显式引用算 last-use，就会在最后一条
+        // 显式引用之后把槽放回空闲集，后面兄弟/嵌套块的声明撞进同一格 ——
+        // 清理函数读到别人的值。实测 `__do_sys_getdents64` 的 `CLASS(fd_pos, f)`：
+        // 槽被块内 `d_off` 复用，`fdput_pos` 读到 `d_off` 而不解锁，
+        // `f_pos_lock` 一路泄漏到用户态（kselftest breakpoints 自死锁）。
+        let mut cleanup_live: HashSet<String> = HashSet::new();
+        for (k, item) in items.iter().enumerate() {
+            if let BlockItem::Decl(Decl::Var(v)) = item {
+                decl_at.insert(v.name.name.clone(), k);
+                if v.cleanup_fn.is_some() {
+                    cleanup_live.insert(v.name.name.clone());
+                }
+            }
+            let mut refs: HashMap<String, u32> = HashMap::new();
+            Self::count_refs_block_item(item, &mut refs);
+            for (name, c) in refs {
+                *block_refs.entry(name.clone()).or_insert(0) += c;
+                last_use.insert(name, k);
+            }
+        }
+        // 清理函数那次调用是块退出时的第 `items.len()` 条隐式引用：把它的
+        // last-use 顶到块尾，槽在本块内不再回收（块退出时 `release_to` 统一让位）。
+        for name in cleanup_live {
+            last_use.insert(name, items.len());
+        }
+        let flow = Self::collect_label_flow(items);
+        if std::env::var_os("DCC_REUSE_WHY").is_some() {
+            let n = last_use.len();
+            let mut r_refs = 0usize;
+            let mut r_nodecl = 0usize;
+            let mut ok_n = 0usize;
+            let mut ok_names: Vec<&str> = Vec::new();
+            for name in last_use.keys() {
+                if block_refs.get(name).copied().unwrap_or(0)
+                    != total_refs.get(name).copied().unwrap_or(0)
+                {
+                    r_refs += 1;
+                } else if !decl_at.contains_key(name) {
+                    r_nodecl += 1;
+                } else {
+                    ok_n += 1;
+                    if ok_names.len() < 6 {
+                        ok_names.push(name.as_str());
+                    }
+                }
+            }
+            eprintln!(
+                "BLOCK-PLAN items={} candidates={} ok={} reject_refs={} reject_nodecl={} labels={} gotos={} sample={:?}",
+                items.len(),
+                n,
+                ok_n,
+                r_refs,
+                r_nodecl,
+                flow.labels.len(),
+                flow.gotos.len(),
+                ok_names
+            );
+        }
+        // 本块 goto 的目标名。`label_targets`（全函数）里剩下的就是「别的块跳过来」的
+        // 目标 —— 位置没法映射到本块条目，只能保守当成「区间里有风险标签」。
+        let local_targets: HashSet<&str> = flow.gotos.iter().map(|(_, t)| t.as_str()).collect();
+        let plan: HashMap<String, usize> = last_use
+            .into_iter()
+            .filter(|(name, lu)| {
+                let lu = *lu;
+                if block_refs.get(name).copied().unwrap_or(0)
+                    != total_refs.get(name).copied().unwrap_or(0)
+                {
+                    return false;
+                }
+                let Some(&k) = decl_at.get(name) else {
+                    return false;
+                };
+                k <= lu
+                    && !flow.labels.iter().any(|(lname, &l)| {
+                        if l < k || l > lu {
+                            return false;
+                        }
+                        let foreign = label_targets.contains(lname)
+                            && !local_targets.contains(lname.as_str());
+                        foreign || flow.gotos.iter().any(|(g, t)| *g > lu && t == lname)
+                    })
+            })
+            .collect();
+        if std::env::var_os("DCC_REUSE_WHY").is_some() {
+            eprintln!("BLOCK-PLAN-RESULT items={} plan={}", items.len(), plan.len());
+        }
+        plan
+    }
+
+    /// 第 `k` 条目发射完：把本条新分配、且计划允许回收的槽挂到 `pending`。
+    ///
+    /// `plan` 里没有的名字就是闸门拒收（引用出块 / goto 风险 / 非本块声明），不回收。
+    fn plan_item_allocs(
+        &mut self,
+        mark: usize,
+        k: usize,
+        plan: &HashMap<String, usize>,
+        pending: &mut Vec<(usize, i64)>,
+    ) {
+        for i in mark..self.alloc_log.len() {
+            let (name, slot) = self.alloc_log[i].clone();
+            let lu = plan.get(&name).copied();
+            if std::env::var_os("DCC_FRAME_TEMP_REUSE_TRACE").is_some() {
+                eprintln!(
+                    "REUSE-TRACE {} item={} name={} slot={} last_use={:?} gated={}",
+                    self.func_name,
+                    k,
+                    name,
+                    slot,
+                    lu,
+                    lu.is_none()
+                );
+            }
+            if let Some(lu) = lu {
+                pending.push((lu, slot));
+            }
+        }
+    }
+
+    /// 水位回到 `base`（块/循环/switch 退出）：作用域内的槽全部失效。
+    ///
+    /// `free` 里 ≥`base` 的登记必须一并丢掉：`total` 回到 `base` 之后，水位会再次
+    /// 从 `base` 往上分配，那些格已经被水位重新发出去，留在空闲集里就是两个活对象撞同一格。
+    fn release_to(&mut self, base: i64) {
+        self.total = base;
+        self.free.retain(|&f| f < base);
+    }
+
+    /// 一个块子树里的 goto/label 事实（last-use 回收的精确闸门用）。
+    ///
+    /// `labels[name] = 条目下标`（嵌套块里的标签归到承载它的顶层条目）；`gotos` 是
+    /// `(条目下标, 目标名)`，包含 `goto` 与 `asm goto` 的 `goto_labels`。两者共用同一份
+    /// 穷举遍历，所以「位置」与「目标名」不会漂移。
+    fn collect_label_flow(items: &[BlockItem]) -> LabelFlow {
+        let mut flow = LabelFlow::default();
+        for (k, item) in items.iter().enumerate() {
+            match item {
+                BlockItem::Decl(Decl::Var(v)) => {
+                    if let Some(init) = &v.init {
+                        Self::label_flow_expr(init, k, &mut flow);
+                    }
+                },
+                // 嵌套函数有自己的标签名字空间，不混进外层。
+                BlockItem::Decl(_) => {},
+                BlockItem::Stmt(s) => Self::label_flow_stmt(s, k, &mut flow),
+            }
+        }
+        flow
+    }
+
+    /// 语句子树里的标签/跳转。穷举写：新增 `Stmt` 变体会直接编不过。
+    fn label_flow_stmt(s: &Stmt, k: usize, flow: &mut LabelFlow) {
+        use crate::ast::Stmt as S;
+        let e = |x: &Expr, flow: &mut LabelFlow| Self::label_flow_expr(x, k, flow);
+        match s {
+            S::Label { name, stmt, .. } => {
+                flow.labels.insert(name.name.clone(), k);
+                Self::label_flow_stmt(stmt, k, flow);
+            },
+            S::Goto { target, .. } => flow.gotos.push((k, target.name.clone())),
+            S::AsmGoto {
+                goto_labels,
+                outputs,
+                inputs,
+                ..
+            } => {
+                for l in goto_labels {
+                    flow.gotos.push((k, l.name.clone()));
+                }
+                for x in outputs.iter().chain(inputs.iter()) {
+                    Self::label_flow_expr(x, k, flow);
+                }
+            },
+            S::GotoIndirect { expr, .. } => {
+                flow.indirect = true;
+                Self::label_flow_expr(expr, k, flow);
+            },
+            S::Expr { e: x, .. } => Self::label_flow_expr(x, k, flow),
+            S::Return { val, .. } => {
+                if let Some(x) = val {
+                    Self::label_flow_expr(x, k, flow);
+                }
+            },
+            S::Block { b, .. } => {
+                for it in &b.items {
+                    match it {
+                        BlockItem::Decl(Decl::Var(v)) => {
+                            if let Some(init) = &v.init {
+                                Self::label_flow_expr(init, k, flow);
+                            }
+                        },
+                        BlockItem::Decl(_) => {},
+                        BlockItem::Stmt(x) => Self::label_flow_stmt(x, k, flow),
+                    }
+                }
+            },
+            S::If {
+                cond, then_, else_, ..
+            } => {
+                e(cond, flow);
+                Self::label_flow_stmt(then_, k, flow);
+                if let Some(x) = else_ {
+                    Self::label_flow_stmt(x, k, flow);
+                }
+            },
+            S::While { cond, body, .. } | S::Do { body, cond, .. } => {
+                e(cond, flow);
+                Self::label_flow_stmt(body, k, flow);
+            },
+            S::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    Self::label_flow_stmt(i, k, flow);
+                }
+                for x in [cond.as_ref(), step.as_ref()].into_iter().flatten() {
+                    e(x, flow);
+                }
+                Self::label_flow_stmt(body, k, flow);
+            },
+            S::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                e(expr, flow);
+                for it in prelude {
+                    match it {
+                        BlockItem::Decl(Decl::Var(v)) => {
+                            if let Some(init) = &v.init {
+                                Self::label_flow_expr(init, k, flow);
+                            }
+                        },
+                        BlockItem::Decl(_) => {},
+                        BlockItem::Stmt(x) => Self::label_flow_stmt(x, k, flow),
+                    }
+                }
+                for c in cases {
+                    for it in &c.body.items {
+                        match it {
+                            BlockItem::Decl(Decl::Var(v)) => {
+                                if let Some(init) = &v.init {
+                                    Self::label_flow_expr(init, k, flow);
+                                }
+                            },
+                            BlockItem::Decl(_) => {},
+                            BlockItem::Stmt(x) => Self::label_flow_stmt(x, k, flow),
+                        }
+                    }
+                }
+            },
+            S::Invoke { call, .. } => Self::label_flow_stmt(call, k, flow),
+            // EH 着陆点不在本后端的可达产物里；出现即按「定位不到的控制流」封死。
+            S::EhLandingPad { .. } => flow.indirect = true,
+            S::Break { .. } | S::Continue { .. } | S::Fallthrough { .. } => {},
+        }
+    }
+
+    /// 表达式子树里的标签地址（`&&label`）与语句表达式块。
+    fn label_flow_expr(expr: &Expr, k: usize, flow: &mut LabelFlow) {
+        use crate::ast::Expr as E;
+        match expr {
+            E::LabelAddr { .. } => flow.indirect = true,
+            E::StmtExpr { block, .. } => {
+                for it in &block.items {
+                    match it {
+                        BlockItem::Decl(Decl::Var(v)) => {
+                            if let Some(init) = &v.init {
+                                Self::label_flow_expr(init, k, flow);
+                            }
+                        },
+                        BlockItem::Decl(_) => {},
+                        BlockItem::Stmt(x) => Self::label_flow_stmt(x, k, flow),
+                    }
+                }
+            },
+            E::Int { .. }
+            | E::Float { .. }
+            | E::ComplexLit { .. }
+            | E::ComplexIntLit { .. }
+            | E::String { .. }
+            | E::Char { .. }
+            | E::SizeofTy { .. }
+            | E::AlignofTy { .. }
+            | E::Offsetof { .. }
+            | E::VaArgPack { .. }
+            | E::Ident { .. } => {},
+            E::Unary { e: x, .. }
+            | E::Cast { e: x, .. }
+            | E::AddrOf { e: x, .. }
+            | E::Deref { e: x, .. }
+            | E::Real { e: x, .. }
+            | E::Imag { e: x, .. }
+            | E::SizeofExpr { e: x, .. }
+            | E::AlignofExpr { e: x, .. }
+            | E::PostInc { e: x, .. }
+            | E::PostDec { e: x, .. }
+            | E::PreInc { e: x, .. }
+            | E::PreDec { e: x, .. }
+            | E::Member { expr: x, .. }
+            | E::VaArg { ap: x, .. } => Self::label_flow_expr(x, k, flow),
+            E::Binop { l, r, .. }
+            | E::Assign { l, r, .. }
+            | E::Comma { l, r, .. }
+            | E::Index { arr: l, idx: r, .. } => {
+                Self::label_flow_expr(l, k, flow);
+                Self::label_flow_expr(r, k, flow);
+            },
+            E::Cond {
+                cond, then_, else_, ..
+            } => {
+                for x in [cond.as_ref(), then_.as_ref(), else_.as_ref()] {
+                    Self::label_flow_expr(x, k, flow);
+                }
+            },
+            E::Call { callee, args, .. } => {
+                Self::label_flow_expr(callee, k, flow);
+                for a in args {
+                    Self::label_flow_expr(a, k, flow);
+                }
+            },
+            E::CompoundLit { inits, .. } | E::InitList { inits, .. } => {
+                for it in inits {
+                    match it {
+                        InitItem::Expr(x) => Self::label_flow_expr(x, k, flow),
+                        InitItem::Designated { value, .. } => Self::label_flow_expr(value, k, flow),
+                    }
+                }
+            },
+            E::AsmExpr {
+                outputs, inputs, ..
+            } => {
+                for x in outputs.iter().chain(inputs.iter()) {
+                    Self::label_flow_expr(x, k, flow);
+                }
+            },
         }
     }
 
@@ -243,7 +726,7 @@ impl<'a> ScopedVarAlloc<'a> {
                     self.expr(st);
                 }
                 self.stmt(body);
-                self.total = base;
+                self.release_to(base);
             },
             Stmt::Switch {
                 expr,
@@ -258,7 +741,7 @@ impl<'a> ScopedVarAlloc<'a> {
                 for case in cases {
                     self.block(&case.body.items, false);
                 }
-                self.total = base;
+                self.release_to(base);
             },
             Stmt::Label { stmt, .. } => self.stmt(stmt),
             Stmt::Invoke { call, .. } => self.stmt(call),
@@ -371,6 +854,209 @@ impl<'a> ScopedVarAlloc<'a> {
             },
         }
     }
+
+    /// 一个条目里的名字引用计数（[`Self::count_refs_block_item`] 的入口）。
+    fn count_refs_items(items: &[BlockItem], out: &mut HashMap<String, u32>) {
+        for it in items {
+            Self::count_refs_block_item(it, out);
+        }
+    }
+
+    /// 一条条目子树里的名字引用计数。
+    ///
+    /// 与 [`Self::expr`] 的区别：规划期只要摸到「会带出声明」的子树（语句表达式块），
+    /// 而回收判据要求**每一个** `Ident` 都被数到（包括被取址、被当值、asm 操作数），
+    /// 所以这里是对完整 AST 的穷举遍历。两处计数（全函数 / 逐条目）用同一个函数，
+    /// 相等才等价于「条目之外没有引用」。
+    fn count_refs_block_item(item: &BlockItem, out: &mut HashMap<String, u32>) {
+        match item {
+            BlockItem::Stmt(s) => Self::count_refs_stmt(s, out),
+            BlockItem::Decl(Decl::Var(v)) => {
+                if let Some(init) = &v.init {
+                    Self::count_refs_expr(init, out);
+                }
+            },
+            // 其余声明（类型定义/函数/全局）不带本帧局部量的引用：嵌套函数的体归它自己，
+            // 且带嵌套函数的函数本身在 `releasable` 里已被关掉。
+            BlockItem::Decl(_) => {},
+        }
+    }
+
+    fn count_refs_stmt(s: &Stmt, out: &mut HashMap<String, u32>) {
+        use crate::ast::Stmt as S;
+        match s {
+            S::Return { val, .. } => {
+                if let Some(e) = val {
+                    Self::count_refs_expr(e, out);
+                }
+            },
+            S::Expr { e, .. } => Self::count_refs_expr(e, out),
+            S::If {
+                cond, then_, else_, ..
+            } => {
+                Self::count_refs_expr(cond, out);
+                Self::count_refs_stmt(then_, out);
+                if let Some(e) = else_ {
+                    Self::count_refs_stmt(e, out);
+                }
+            },
+            S::While { cond, body, .. } => {
+                Self::count_refs_expr(cond, out);
+                Self::count_refs_stmt(body, out);
+            },
+            S::Do { body, cond, .. } => {
+                Self::count_refs_stmt(body, out);
+                Self::count_refs_expr(cond, out);
+            },
+            S::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    Self::count_refs_stmt(i, out);
+                }
+                if let Some(c) = cond {
+                    Self::count_refs_expr(c, out);
+                }
+                if let Some(st) = step {
+                    Self::count_refs_expr(st, out);
+                }
+                Self::count_refs_stmt(body, out);
+            },
+            S::Block { b, .. } => Self::count_refs_items(&b.items, out),
+            S::Switch {
+                expr,
+                cases,
+                prelude,
+                ..
+            } => {
+                Self::count_refs_expr(expr, out);
+                Self::count_refs_items(prelude, out);
+                for c in cases {
+                    if let Some(v) = &c.val {
+                        Self::count_refs_expr(v, out);
+                    }
+                    if let Some(v) = &c.range_end {
+                        Self::count_refs_expr(v, out);
+                    }
+                    Self::count_refs_items(&c.body.items, out);
+                }
+            },
+            S::Label { stmt, .. } => Self::count_refs_stmt(stmt, out),
+            S::Invoke { call, .. } => Self::count_refs_stmt(call, out),
+            S::GotoIndirect { expr, .. } => Self::count_refs_expr(expr, out),
+            S::AsmGoto {
+                outputs, inputs, ..
+            } => {
+                for x in outputs.iter().chain(inputs.iter()) {
+                    Self::count_refs_expr(x, out);
+                }
+            },
+            S::EhLandingPad {
+                object, selector, ..
+            } => {
+                Self::count_refs_expr(object, out);
+                Self::count_refs_expr(selector, out);
+            },
+            S::Break { .. } | S::Continue { .. } | S::Goto { .. } | S::Fallthrough { .. } => {},
+        }
+    }
+
+    fn count_refs_expr(e: &Expr, out: &mut HashMap<String, u32>) {
+        use crate::ast::Expr as E;
+        match e {
+            E::Ident { name, .. } => {
+                *out.entry(name.name.clone()).or_insert(0) += 1;
+            },
+            E::Int { .. }
+            | E::Float { .. }
+            | E::ComplexLit { .. }
+            | E::ComplexIntLit { .. }
+            | E::String { .. }
+            | E::Char { .. }
+            | E::SizeofTy { .. }
+            | E::AlignofTy { .. }
+            | E::LabelAddr { .. }
+            | E::VaArgPack { .. } => {},
+            E::Unary { e: x, .. }
+            | E::Cast { e: x, .. }
+            | E::AddrOf { e: x, .. }
+            | E::Deref { e: x, .. }
+            | E::Real { e: x, .. }
+            | E::Imag { e: x, .. }
+            | E::SizeofExpr { e: x, .. }
+            | E::AlignofExpr { e: x, .. }
+            | E::VaArg { ap: x, .. }
+            | E::Member { expr: x, .. }
+            | E::PostInc { e: x, .. }
+            | E::PostDec { e: x, .. }
+            | E::PreInc { e: x, .. }
+            | E::PreDec { e: x, .. } => Self::count_refs_expr(x, out),
+            E::Offsetof { indices, .. } => {
+                for x in indices {
+                    Self::count_refs_expr(x, out);
+                }
+            },
+            E::Binop { l, r, .. }
+            | E::Assign { l, r, .. }
+            | E::Comma { l, r, .. }
+            | E::Index { arr: l, idx: r, .. } => {
+                Self::count_refs_expr(l, out);
+                Self::count_refs_expr(r, out);
+            },
+            E::Cond {
+                cond, then_, else_, ..
+            } => {
+                Self::count_refs_expr(cond, out);
+                Self::count_refs_expr(then_, out);
+                Self::count_refs_expr(else_, out);
+            },
+            E::Call { callee, args, .. } => {
+                Self::count_refs_expr(callee, out);
+                for x in args {
+                    Self::count_refs_expr(x, out);
+                }
+            },
+            E::CompoundLit { inits, .. } | E::InitList { inits, .. } => {
+                for it in inits {
+                    match it {
+                        InitItem::Expr(x) => Self::count_refs_expr(x, out),
+                        InitItem::Designated { designator, value } => {
+                            Self::count_refs_designator(designator, out);
+                            Self::count_refs_expr(value, out);
+                        },
+                    }
+                }
+            },
+            E::StmtExpr { block, .. } => Self::count_refs_items(&block.items, out),
+            E::AsmExpr {
+                outputs, inputs, ..
+            } => {
+                for x in outputs.iter().chain(inputs.iter()) {
+                    Self::count_refs_expr(x, out);
+                }
+            },
+        }
+    }
+
+    fn count_refs_designator(d: &Designator, out: &mut HashMap<String, u32>) {
+        match d {
+            Designator::Field(_) => {},
+            Designator::Index(x) => Self::count_refs_expr(x, out),
+            Designator::Range(a, b) => {
+                Self::count_refs_expr(a, out);
+                Self::count_refs_expr(b, out);
+            },
+            Designator::Chain(items) => {
+                for sub in items {
+                    Self::count_refs_designator(sub, out);
+                }
+            },
+        }
+    }
 }
 
 /// 用户写了不是寄存器的寄存器名（与 `report_internal_bug` 不同：这是**用户代码错误**，
@@ -442,7 +1128,10 @@ pub struct LateNeed {
     /// 又无条件下探 ⇒ 按路径数展开是**指数级**。实测 `net/ipv4/tcp_input.o` 在 codegen
     /// 阶段长时间不出产物，gdb 栈一直停在 `late_need_type` 的 Struct 分支。同一份字段表
     /// 只需扫一遍：本函数收集的是「最大向量字节数 + VLA 尺寸站点」，重复扫描不产生新信息。
-    ty_seen: HashSet<usize>,
+    ///
+    /// insert-only 语义（W41）：这里不判「真自引用环」，只做去重，所以用
+    /// [`crate::visit_set::VisitSet::insert`] 而不调 `leave`，`stack` 始终为空。
+    ty_seen: crate::visit_set::VisitSet,
 }
 
 impl LateNeed {
@@ -481,6 +1170,20 @@ impl LateNeed {
             self.ap_names.push(name);
         }
     }
+}
+
+/// `spill_slot_depth_*` 的三态读数（W29；见 `Codegen::spill_slot_depth_stmt`）。
+///
+/// 放在 `impl Codegen` 之外是因为它是「推进表的结论」这一层的中立表达，`functions.rs`
+/// 的帧规划直接对它做 `match`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpillDepth {
+    /// 体里没有任何会推进 `expr_depth` 的站点（Binop 左值溅出 / `++`/`--` 操作数）。
+    NoSite,
+    /// 真正用到的最深 temp 槽下标（槽数 = `d + 1`）。
+    At(u32),
+    /// 出现浮点 / 复数 / 向量：那几条路径自行推进 `expr_depth`，调用方必须退回旧上界。
+    Unsupported,
 }
 
 impl Codegen {
@@ -861,25 +1564,24 @@ impl Codegen {
         });
     }
 
-    /// 声明发射点要不要为本变量登记帧槽（`DCC_FRAME_SKIP_HOMED` 的判据单源）。
+    /// 声明发射点要不要为本变量登记帧槽（`DCC_FRAME_SKIP_HOMED` /
+    /// `DCC_FRAME_SPILL_SKIP` 的判据单源）。
     ///
-    /// 规划期已经不给「有寄存器家」的标量留槽（`ScopedVarAlloc::alloc_one` +
+    /// 规划期已经不给「有寄存器家 / 溢出槽家」的标量留槽（`ScopedVarAlloc::alloc_one` +
     /// `plan_late_slot_budget` 的补登记过滤），但三个声明发射点仍无条件
     /// `register_var`；帧规划之后那一步就是**晚分配**，于是刚省下的槽以
     /// `E1133` 的形状回来（实测 `agg_member_store_base`：`rc` 与
     /// `__inl1$rv`/`__inl2$rv`/`__inl4$rv` 四个有家的名字全被捡回，预算只有 1 格）。
     ///
     /// 判据收窄到「这个声明真的需要一格内存」：
-    /// * 家必须是 **GP 寄存器**（`mov_to_stack`/`mov_from_stack` 先看家；Fp 家没有
-    ///   这条通道，`unplumbed_home` 会报错）；
+    /// * 家必须是 **GP 寄存器**或**分配器保留的溢出槽**（`mov_to_stack`/`mov_from_stack`/
+    ///   `stack_home_off` 先看家；两者都有内存通道，Fp 家没有，`unplumbed_home` 会报错）；
     /// * VLA 的元数据槽、聚合类型的按地址初始化都离不开内存，照旧登记；
-    /// * `_Complex`/向量/宽浮点不进 GP 家，判据本身把它们排除在外。
+    /// * `_Complex`/向量/宽浮点不进 GP 家，判据本身把它们排除在外；
+    /// * KASAN 下溢出槽不跳过（红区要一个真实变量槽）。
     ///
     /// 跳过的名字若真被 `var_offset` 问到，会报 `E1134`（fail-closed），不是静默错值。
     pub(crate) fn decl_skips_frame_slot(&self, v: &VarDecl) -> bool {
-        if !skip_homed_frame_slots() {
-            return false;
-        }
         // 地址被取过的变量必须留真实帧槽（`&v` 要一个地址，寄存器家给不了）。
         // 与规划期 `ScopedVarAlloc` 的同一道判据：两处必须一起看这张集合，否则
         // 规划期跳过、发射期又登记 ⇒ E1133；反过来就是 `var_offset` 撞 E1134。
@@ -889,27 +1591,45 @@ impl Codegen {
         let home = v
             .home
             .or_else(|| self.auto_homes.get(&v.name.name).copied());
-        Self::home_skips_frame_slot(home, &v.ty)
+        // W30：`Spill` 家在发射期同样不登记变量槽（三个消费臂都经 `spill_off`）。
+        // 两个开关（`DCC_FRAME_SKIP_HOMED` / `DCC_FRAME_SPILL_SKIP`）与 KASAN 例外
+        // 全部收在共享判据里，三个发射点（`functions.rs` / `stmt.rs` / `dispatch.rs`）
+        // 自动同口径。
+        Self::home_skips_frame_slot(home, &v.ty, self.kasan)
     }
 
     /// 「这个有家的声明能不能省掉帧槽」的唯一判据（规划期 [`ScopedVarAlloc::alloc_one`]
     /// 与发射期 [`Self::decl_skips_frame_slot`] 共用）。
     ///
-    /// 除了「GP 家 + 标量 ≤8B + 非聚合/向量/复数/VLA」，**函数指针类型必须留槽**：
-    /// 后端有若干处把 `var_map` 里有没有这个名字当作「它是变量而不是函数符号」的判据
-    /// （最典型是 `emit/expr/call.rs::ident_callee_is_variable` 决定直接/间接调用）。
+    /// 除了「GP 寄存器家或分配器保留的溢出槽 + 标量 ≤8B + 非聚合/向量/复数/VLA」，
+    /// **函数指针类型必须留槽**：后端有若干处把 `var_map` 里有没有这个名字当作
+    /// 「它是变量而不是函数符号」的判据（最典型是
+    /// `emit/expr/call.rs::ident_callee_is_variable` 决定直接/间接调用）。
     /// 函数指针局部一旦省掉槽，`ret = call();` 就会被当成对符号 `call` 的直接调用
     /// （实测 `kernel/printk/printk.c` 的 `console_init` ⇒ 链接期
     /// `undefined reference to 'call'`）。函数指针占的槽很少，保住它换来的是这组
     /// `var_map` 判据继续成立。
+    ///
+    /// `kasan` 是 W30 的唯一额外输入：**KASAN 配置下不跳过 `Spill` 家的变量槽**。
+    /// 红区候选从 `var_map` 的 `__kasan_rz_*` 取（`special/sanitizer.rs`），跳过
+    /// `alloc_one` 会让溢出变量失去栈红区；KASAN 是调试配置，帧不是瓶颈，不必为
+    /// spill 槽另造红区机制。
     pub(crate) fn home_skips_frame_slot(
         home: Option<crate::location::Location>,
         ty: &Type,
+        kasan: bool,
     ) -> bool {
-        let Some(crate::location::Location::Reg(r)) = home else {
-            return false;
+        let eligible = match home {
+            // 只有 **GP 通道**的寄存器家才有「每次读写都走号」这条通道（Fp 家没有）。
+            Some(crate::location::Location::Reg(r)) => {
+                r.bank == crate::location::RegBank::Gp && skip_homed_frame_slots()
+            },
+            // W30：溢出槽与 Reg 家同级。`DCC_FRAME_SPILL_SKIP=0` 回到双份计费；
+            // KASAN 下保留变量槽以维持红区覆盖。
+            Some(crate::location::Location::Spill(_)) => !kasan && skip_spill_frame_slots(),
+            _ => false,
         };
-        if r.bank != crate::location::RegBank::Gp {
+        if !eligible {
             return false;
         }
         if Self::type_has_vla(ty) || ty.size() > 8 {
@@ -1311,31 +2031,74 @@ impl Codegen {
 
     /// `temp_slot` 槽带**真正可能用到**的最大下标（见 [`spill_slot_depth_expr`]）。
     ///
-    /// `None` = 体里出现浮点/复数/向量，调用方必须退回
-    /// [`Self::max_expr_depth_stmt`] 的粗上界。
-    pub fn spill_slot_depth_stmt(items: &[BlockItem]) -> Option<u32> {
+    /// W29：从 `Option<u32>` 改成三态。`Some(0)` 过去同时表示「体里没有任何溅出站点」与
+    /// 「唯一的站点在深度 0」，调用方只能按后者收 1 个槽 —— 零参零局部、没有 Binop 的
+    /// 叶函数因此白付 8B（内核 16KB 栈上这类帧很多）。`NoSite` 与 `At(0)` 分开之后，
+    /// 前者可以给 0 个槽。
+    ///
+    /// `Unsupported` 是**函数级**一票否决：浮点/复数/向量的私有发射路径会自行
+    /// `expr_depth += 1`（`float.rs` / `x87_floating_point.rs` / `float128.rs` 等），
+    /// 本推进表看不见那些层，只能退回 [`Self::max_expr_depth_stmt`] 的粗上界。
+    fn spill_join(a: SpillDepth, b: SpillDepth) -> SpillDepth {
+        match (a, b) {
+            (SpillDepth::Unsupported, _) | (_, SpillDepth::Unsupported) => SpillDepth::Unsupported,
+            (SpillDepth::NoSite, x) | (x, SpillDepth::NoSite) => x,
+            (SpillDepth::At(a), SpillDepth::At(b)) => SpillDepth::At(a.max(b)),
+        }
+    }
+
+    pub fn spill_slot_depth_stmt(items: &[BlockItem]) -> SpillDepth {
         Self::spill_slot_depth_items_at(items, 0)
     }
 
-    fn spill_slot_depth_items_at(items: &[BlockItem], d: u32) -> Option<u32> {
-        let mut max = 0;
+    fn spill_slot_depth_items_at(items: &[BlockItem], d: u32) -> SpillDepth {
+        let mut acc = SpillDepth::NoSite;
         for it in items {
             let v = match it {
                 BlockItem::Decl(Decl::Var(v)) => {
                     if Self::spill_ty_unsupported(&v.ty) {
-                        return None;
+                        return SpillDepth::Unsupported;
                     }
-                    match &v.init {
-                        Some(e) => Self::spill_slot_depth_expr(e, d)?,
-                        None => 0,
-                    }
+                    // VLA 的尺寸表达式（`int b[n + 1]`）在发射期由 `gen_vla_alloc`
+                    // 在**声明处**的 `expr_depth` 下求值，不额外推进。旧实现只看
+                    // `v.init`：纯 VLA 声明（无初始化）因此得到 `NoSite`、
+                    // `temp_slots = 0`，而尺寸里含 Binop 的形态（torture 的
+                    // vla-const-2 是 `int b[1/0]`）走统一溢出路径时就撞 E1136。
+                    let ty_part = Self::spill_slot_depth_ty(&v.ty, d);
+                    let init_part = match &v.init {
+                        Some(e) => Self::spill_slot_depth_expr(e, d),
+                        None => SpillDepth::NoSite,
+                    };
+                    Self::spill_join(ty_part, init_part)
                 },
-                BlockItem::Stmt(s) => Self::spill_slot_depth_stmt_inner(s, d)?,
-                BlockItem::Decl(_) => 0,
+                BlockItem::Stmt(s) => Self::spill_slot_depth_stmt_inner(s, d),
+                BlockItem::Decl(_) => SpillDepth::NoSite,
             };
-            max = max.max(v);
+            if matches!(v, SpillDepth::Unsupported) {
+                return SpillDepth::Unsupported;
+            }
+            acc = Self::spill_join(acc, v);
         }
-        Some(max)
+        acc
+    }
+
+    /// 类型里 VLA 尺寸表达式的溅出深度。
+    ///
+    /// 只有 `ArraySize::Var`（VLA）会在发射期求值：`gen_vla_alloc` 对每一维在
+    /// 当前 `expr_depth` 下 `eval(size)`，不额外推进。多维 VLA
+    /// （`int b[n][m]`）的内层同样求值，所以 Array 的元素类型要继续递归；
+    /// 指针、函数、struct 等形态不分配也不求值，一律 `NoSite`。
+    fn spill_slot_depth_ty(ty: &Type, d: u32) -> SpillDepth {
+        match ty {
+            Type::Array(inner, size) => {
+                let a = match size {
+                    ArraySize::Const(_) => SpillDepth::NoSite,
+                    ArraySize::Var(e) => Self::spill_slot_depth_expr(e, d),
+                };
+                Self::spill_join(a, Self::spill_slot_depth_ty(&inner.base, d))
+            },
+            _ => SpillDepth::NoSite,
+        }
     }
 
     /// 发射期 `temp_slot(d)` 的**唯一**消费者是 Binop 左值溅出槽
@@ -1347,9 +2110,9 @@ impl Codegen {
     /// 旧上界 [`Self::max_expr_depth_stmt`] 把 Call/成员链/赋值也都算进深度，
     /// 内核对同一函数普遍高估 4–8 个槽（每个 8B）。16KB 内核栈上，几十层
     /// 调试路径的累计高估就是 guard page。
-    fn spill_slot_depth_expr(e: &Expr, d: u32) -> Option<u32> {
+    fn spill_slot_depth_expr(e: &Expr, d: u32) -> SpillDepth {
         if Self::spill_ty_unsupported(&e.ty()) {
-            return None;
+            return SpillDepth::Unsupported;
         }
         match e {
             // 本 Binop 的槽在**当前**深度分配；RHS 在 d+1 求值（其中嵌套
@@ -1366,9 +2129,11 @@ impl Codegen {
                     } else {
                         (l, r)
                     };
-                let a = Self::spill_slot_depth_expr(first, d)?;
-                let b = Self::spill_slot_depth_expr(second, d + 1)?;
-                Some(d.max(a).max(b))
+                let a = Self::spill_slot_depth_expr(first, d);
+                let b = Self::spill_slot_depth_expr(second, d + 1);
+                // 本站点自身在深度 d 占一格（左值溅出），所以即使两侧都是叶子
+                // 也必须报 `At(d)`，不能退化成 `NoSite`。
+                Self::spill_join(SpillDepth::At(d), Self::spill_join(a, b))
             },
             // 前后缀自增/自减在 `int_ops.rs` 里对 RHS/操作数推进一层。
             Expr::PostInc { e, .. }
@@ -1376,22 +2141,20 @@ impl Codegen {
             | Expr::PreInc { e, .. }
             | Expr::PreDec { e, .. } => Self::spill_slot_depth_expr(e, d + 1),
             Expr::Call { callee, args, .. } => {
-                let mut m = Self::spill_slot_depth_expr(callee, d)?;
+                let mut acc = Self::spill_slot_depth_expr(callee, d);
                 for a in args {
-                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
                 }
-                Some(m)
+                acc
             },
-            Expr::Comma { l, r, .. } => {
-                let a = Self::spill_slot_depth_expr(l, d)?;
-                let b = Self::spill_slot_depth_expr(r, d)?;
-                Some(a.max(b))
-            },
-            Expr::Assign { l, r, .. } => {
-                let a = Self::spill_slot_depth_expr(l, d)?;
-                let b = Self::spill_slot_depth_expr(r, d)?;
-                Some(a.max(b))
-            },
+            Expr::Comma { l, r, .. } => Self::spill_join(
+                Self::spill_slot_depth_expr(l, d),
+                Self::spill_slot_depth_expr(r, d),
+            ),
+            Expr::Assign { l, r, .. } => Self::spill_join(
+                Self::spill_slot_depth_expr(l, d),
+                Self::spill_slot_depth_expr(r, d),
+            ),
             Expr::Unary { e, .. }
             | Expr::Cast { e, .. }
             | Expr::AddrOf { e, .. }
@@ -1400,51 +2163,48 @@ impl Codegen {
             | Expr::Imag { e, .. }
             | Expr::SizeofExpr { e, .. }
             | Expr::AlignofExpr { e, .. } => Self::spill_slot_depth_expr(e, d),
-            Expr::Index { arr, idx, .. } => {
-                let a = Self::spill_slot_depth_expr(arr, d)?;
-                let b = Self::spill_slot_depth_expr(idx, d)?;
-                Some(a.max(b))
-            },
+            Expr::Index { arr, idx, .. } => Self::spill_join(
+                Self::spill_slot_depth_expr(arr, d),
+                Self::spill_slot_depth_expr(idx, d),
+            ),
             Expr::Member { expr, .. } => Self::spill_slot_depth_expr(expr, d),
             Expr::Cond {
                 cond, then_, else_, ..
             } => {
-                let a = Self::spill_slot_depth_expr(cond, d)?;
-                let b = Self::spill_slot_depth_expr(then_, d)?;
-                let c = Self::spill_slot_depth_expr(else_, d)?;
-                Some(a.max(b).max(c))
+                let a = Self::spill_slot_depth_expr(cond, d);
+                let b = Self::spill_slot_depth_expr(then_, d);
+                let c = Self::spill_slot_depth_expr(else_, d);
+                Self::spill_join(a, Self::spill_join(b, c))
             },
             // 语句表达式在**当前**深度里执行其块（不是从 0 开始）。
             Expr::StmtExpr { block, .. } => Self::spill_slot_depth_items_at(&block.items, d),
             Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
-                let mut m = 0;
+                let mut acc = SpillDepth::NoSite;
                 for it in inits {
                     let v = match it {
-                        InitItem::Expr(e) => Self::spill_slot_depth_expr(e, d)?,
-                        InitItem::Designated { value, .. } => {
-                            Self::spill_slot_depth_expr(value, d)?
-                        },
+                        InitItem::Expr(e) => Self::spill_slot_depth_expr(e, d),
+                        InitItem::Designated { value, .. } => Self::spill_slot_depth_expr(value, d),
                     };
-                    m = m.max(v);
+                    acc = Self::spill_join(acc, v);
                 }
-                Some(m)
+                acc
             },
             Expr::AsmExpr {
                 outputs, inputs, ..
             } => {
-                let mut m = 0;
+                let mut acc = SpillDepth::NoSite;
                 for a in outputs.iter().chain(inputs.iter()) {
-                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
                 }
-                Some(m)
+                acc
             },
             Expr::VaArg { ap, .. } => Self::spill_slot_depth_expr(ap, d),
             Expr::Offsetof { indices, .. } => {
-                let mut m = 0;
+                let mut acc = SpillDepth::NoSite;
                 for a in indices {
-                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
                 }
-                Some(m)
+                acc
             },
             Expr::Int { .. }
             | Expr::Float { .. }
@@ -1456,32 +2216,31 @@ impl Codegen {
             | Expr::SizeofTy { .. }
             | Expr::AlignofTy { .. }
             | Expr::LabelAddr { .. }
-            | Expr::VaArgPack { .. } => Some(0),
+            | Expr::VaArgPack { .. } => SpillDepth::NoSite,
         }
     }
 
-    fn spill_slot_depth_stmt_inner(s: &Stmt, d: u32) -> Option<u32> {
+    fn spill_slot_depth_stmt_inner(s: &Stmt, d: u32) -> SpillDepth {
         match s {
             Stmt::Expr { e, .. } | Stmt::Return { val: Some(e), .. } => {
                 Self::spill_slot_depth_expr(e, d)
             },
-            Stmt::Return { val: None, .. } => Some(0),
+            Stmt::Return { val: None, .. } => SpillDepth::NoSite,
             Stmt::If {
                 cond, then_, else_, ..
             } => {
-                let a = Self::spill_slot_depth_expr(cond, d)?;
-                let b = Self::spill_slot_depth_stmt_inner(then_, d)?;
+                let a = Self::spill_slot_depth_expr(cond, d);
+                let b = Self::spill_slot_depth_stmt_inner(then_, d);
                 let c = match else_ {
-                    Some(e) => Self::spill_slot_depth_stmt_inner(e, d)?,
-                    None => 0,
+                    Some(e) => Self::spill_slot_depth_stmt_inner(e, d),
+                    None => SpillDepth::NoSite,
                 };
-                Some(a.max(b).max(c))
+                Self::spill_join(a, Self::spill_join(b, c))
             },
-            Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => {
-                let a = Self::spill_slot_depth_expr(cond, d)?;
-                let b = Self::spill_slot_depth_stmt_inner(body, d)?;
-                Some(a.max(b))
-            },
+            Stmt::While { cond, body, .. } | Stmt::Do { cond, body, .. } => Self::spill_join(
+                Self::spill_slot_depth_expr(cond, d),
+                Self::spill_slot_depth_stmt_inner(body, d),
+            ),
             Stmt::For {
                 init,
                 cond,
@@ -1489,15 +2248,14 @@ impl Codegen {
                 body,
                 ..
             } => {
-                let mut m = 0;
+                let mut acc = SpillDepth::NoSite;
                 if let Some(s) = init {
-                    m = m.max(Self::spill_slot_depth_stmt_inner(s, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_stmt_inner(s, d));
                 }
                 for e in cond.iter().chain(step.iter()) {
-                    m = m.max(Self::spill_slot_depth_expr(e, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_expr(e, d));
                 }
-                let b = Self::spill_slot_depth_stmt_inner(body, d)?;
-                Some(m.max(b))
+                Self::spill_join(acc, Self::spill_slot_depth_stmt_inner(body, d))
             },
             Stmt::Block { b, .. } => Self::spill_slot_depth_items_at(&b.items, d),
             Stmt::Switch {
@@ -1506,42 +2264,43 @@ impl Codegen {
                 prelude,
                 ..
             } => {
-                let mut m = Self::spill_slot_depth_expr(expr, d)?;
-                m = m.max(Self::spill_slot_depth_items_at(prelude, d)?);
+                let mut acc = Self::spill_join(
+                    Self::spill_slot_depth_expr(expr, d),
+                    Self::spill_slot_depth_items_at(prelude, d),
+                );
                 for c in cases {
                     if let Some(v) = &c.val {
-                        m = m.max(Self::spill_slot_depth_expr(v, d)?);
+                        acc = Self::spill_join(acc, Self::spill_slot_depth_expr(v, d));
                     }
                     if let Some(v) = &c.range_end {
-                        m = m.max(Self::spill_slot_depth_expr(v, d)?);
+                        acc = Self::spill_join(acc, Self::spill_slot_depth_expr(v, d));
                     }
-                    m = m.max(Self::spill_slot_depth_items_at(&c.body.items, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_items_at(&c.body.items, d));
                 }
-                Some(m)
+                acc
             },
             Stmt::GotoIndirect { expr, .. } => Self::spill_slot_depth_expr(expr, d),
             Stmt::Label { stmt, .. } => Self::spill_slot_depth_stmt_inner(stmt, d),
             Stmt::AsmGoto {
                 outputs, inputs, ..
             } => {
-                let mut m = 0;
+                let mut acc = SpillDepth::NoSite;
                 for a in outputs.iter().chain(inputs.iter()) {
-                    m = m.max(Self::spill_slot_depth_expr(a, d)?);
+                    acc = Self::spill_join(acc, Self::spill_slot_depth_expr(a, d));
                 }
-                Some(m)
+                acc
             },
             Stmt::Invoke { call, .. } => Self::spill_slot_depth_stmt_inner(call, d),
             Stmt::EhLandingPad {
                 object, selector, ..
-            } => {
-                let a = Self::spill_slot_depth_expr(object, d)?;
-                let b = Self::spill_slot_depth_expr(selector, d)?;
-                Some(a.max(b))
-            },
+            } => Self::spill_join(
+                Self::spill_slot_depth_expr(object, d),
+                Self::spill_slot_depth_expr(selector, d),
+            ),
             Stmt::Break { .. }
             | Stmt::Continue { .. }
             | Stmt::Fallthrough { .. }
-            | Stmt::Goto { .. } => Some(0),
+            | Stmt::Goto { .. } => SpillDepth::NoSite,
         }
     }
 
@@ -1789,8 +2548,19 @@ impl Codegen {
                 } else {
                     0
                 };
+                // 块内声明了 VLA 时，发射侧在进入/退出 `({…})` 时各多一个 8B 帧槽
+                // （存进入时的 `%rsp`，出口取回以归还表达式内部的动态区 —— 见
+                // `emit/expr/dispatch.rs` 的 StmtExpr 臂）。本扫描必须同步登记，
+                // 否则 `alloc_sret_slot` 的 E1128 / 水位断言会当场报。
+                let vla_rsp_slot = if crate::opt::inline_expr_static_enabled()
+                    && Self::block_contains_vla(&block.items)
+                {
+                    Self::sret_slot_bytes(8)
+                } else {
+                    0
+                };
                 Self::sret_probe(e, own);
-                own + Self::max_sret_bytes(&block.items)
+                own + vla_rsp_slot + Self::max_sret_bytes(&block.items)
             },
             Expr::Comma { l, r, .. } => Self::sret_bytes_expr(l).max(Self::sret_bytes_expr(r)),
             Expr::Unary { e: inner, .. }
@@ -2085,6 +2855,8 @@ impl Codegen {
     }
 
     fn late_need_block(items: &[BlockItem], need: &mut LateNeed) {
+        // W43：整树走查记账（`DCC_PASS_COUNT=1` 才累加；默认只多一次分支）。
+        crate::pass_metrics::items_visit(items.len());
         // 位域 RMW 链深度按**块**算一次，而不是逐表达式算：`bf_rmw_chain_depth` 自己会
         // 递归整棵子树，挂在 `late_need_expr` 上就变成对每个节点重扫一遍子树（O(n²)）。
         // §5.13 量出来的结论止于此：-O2 的 27% 已经在分配器上，不该再送一层遍历。
@@ -2191,6 +2963,7 @@ impl Codegen {
                 }
             },
             Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
+                // insert-only（W41）：只判「这份字段表扫过没有」，不判环，不调 leave。
                 if !need.ty_seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                     return;
                 }
@@ -2915,6 +3688,8 @@ impl Codegen {
         self.max_cx_bytes = 0;
         self.bf_rmw_max_depth = 0;
         self.reg_homed_names.clear();
+        // 局部名集合同样逐函数复位：判「是不是局部」不能只看 `var_map`（见字段注释）。
+        self.local_scope_names.clear();
         let Some(b) = body else { return };
         // §11.23 步 2：预算 = 发射期那四族的静态需求。每一笔都能对应到一个具体站点，
         // 所以这里不是「宁可多给」而是「算准」（少算了 `E1133` 会响）。
@@ -2976,6 +3751,8 @@ impl Codegen {
                 &mut ext_decls,
             );
             for v in &ext_decls {
+                // 体里声明过的名字 —— 不论有没有帧槽 —— 都是局部（C11 6.2.1p4）。
+                self.local_scope_names.insert(v.name.name.clone());
                 let auto_ext_home = v.home.is_some_and(|l| {
                     l.reg()
                         .is_some_and(|r| crate::ssa::regalloc::is_auto_ext_reg(r.n))
@@ -2984,18 +3761,21 @@ impl Codegen {
                     slots += Self::var_alloc_slots(&v.ty);
                 }
             }
-            // §5.12：`ScopedVarAlloc` 已经不给「有寄存器家」的名字留槽，但这个函数末尾
-            // 还有一道 `collect_free_idents` → `register_var` 的补登记循环；它只看
+            // §5.12：`ScopedVarAlloc` 已经不给「有寄存器家 / 溢出槽家」的名字留槽，但这个
+            // 函数末尾还有一道 `collect_free_idents` → `register_var` 的补登记循环；它只看
             // `var_map` 里有没有，于是刚被跳过的那批名字会在这里被原样捡回来 ——
             // `DCC_FRAME_SKIP_HOMED` 因此过去完全无效（实测 `decay_load`：peak=1，
-            // 帧里却仍是 8 槽）。这里把「有家」的名单传下去，补登记同样跳过它们。
-            if skip_homed_frame_slots() {
-                for v in &ext_decls {
-                    if matches!(v.home, Some(crate::location::Location::Reg(_)))
-                        && !self.addr_escaped.contains(&v.name.name)
-                    {
-                        self.reg_homed_names.insert(v.name.name.clone());
-                    }
+            // 帧里却仍是 8 槽）。这里把「可跳过」的名单传下去，补登记同样跳过它们。
+            //
+            // W30：口径与 `alloc_one` / `decl_skips_frame_slot` 收到同一个判据
+            // （`home_skips_frame_slot`）—— 收 `Reg | Spill`、同样排掉 VLA/宽对象/
+            // 聚合/向量/复数/函数指针，并在 KASAN 下放过 Spill。三个开关的默认臂在这里
+            // 与规划期天然一致，不再有「只认 Reg」的那一份独立名单。
+            for v in &ext_decls {
+                if !self.addr_escaped.contains(&v.name.name)
+                    && Self::home_skips_frame_slot(v.home, &v.ty, self.kasan)
+                {
+                    self.reg_homed_names.insert(v.name.name.clone());
                 }
             }
         }
@@ -3042,6 +3822,18 @@ impl Codegen {
             // 那条 `is_global_not_local` 就拦下了。剩下的只是嵌套函数 upvar（靠静态链
             // 访问）与其它未规划局部，归本帧。
             self.register_var(&name, &ty);
+            if std::env::var_os("DCC_SLOT_HOME").is_some() {
+                // `local`：规划期那次声明遍历有没有见过这个名字。false ⇒ 名字来自
+                // 发射期才展开的代码（内联体），AST 里没有它的 VarDecl —— 这类名字
+                // 拿不到块级回收，只能整函数占一格。
+                eprintln!(
+                    "LAZY-REG {} {} ty={:?} local={}",
+                    self.current_func_name,
+                    name,
+                    ty,
+                    self.local_scope_names.contains(&name)
+                );
+            }
         }
         // 规划到此为止：此后的新名字登记就是发射期晚分配，只能吃上面那份预算
         // （`instructions.rs::register_var` 里的 `E1133`）。
@@ -3241,58 +4033,58 @@ impl Codegen {
     /// 命中时该记录仍在当前递归路径上），`done` 去重**已完整扫过的记录**
     /// （字段表按记录共享 `Arc`，扫一遍的结果与路径无关）。`late_need_type` 早就有
     /// 同义的同 `ty_seen`，这条同级路径漏了。
+    ///
+    /// W42：`VisitSet` 实例的作用域是**一个根**（一次 `collect_free_idents_type` 调用）。
+    /// 不得跨声明复用：变量槽按首次出现顺序分配，跨根去重会改变首次出现序，进而
+    /// 改变 `var_bytes` 与整个帧 —— 那是行为变更，不是优化。
     fn collect_free_idents_type(ty: &Type, out: &mut Vec<(String, Type)>) {
-        let mut done: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<usize> = Vec::new();
-        Self::collect_free_idents_type_seen(ty, out, &mut done, &mut stack);
+        let mut vs = crate::visit_set::VisitSet::new();
+        Self::collect_free_idents_type_seen(ty, out, &mut vs);
     }
 
     fn collect_free_idents_type_seen(
         ty: &Type,
         out: &mut Vec<(String, Type)>,
-        done: &mut HashSet<usize>,
-        stack: &mut Vec<usize>,
+        vs: &mut crate::visit_set::VisitSet,
     ) {
         match ty {
             Type::Ptr(q)
             | Type::Complex(q)
             | Type::Imaginary(q)
             | Type::Vector(q, _)
-            | Type::Atomic(q) => Self::collect_free_idents_type_seen(&q.base, out, done, stack),
+            | Type::Atomic(q) => Self::collect_free_idents_type_seen(&q.base, out, vs),
             Type::Array(elem, ArraySize::Var(se)) => {
                 Self::collect_free_idents_expr(se, out);
-                Self::collect_free_idents_type_seen(&elem.base, out, done, stack);
+                Self::collect_free_idents_type_seen(&elem.base, out, vs);
             },
-            Type::Array(elem, _) => {
-                Self::collect_free_idents_type_seen(&elem.base, out, done, stack)
-            },
+            Type::Array(elem, _) => Self::collect_free_idents_type_seen(&elem.base, out, vs),
             Type::Func(ret, params) => {
-                Self::collect_free_idents_type_seen(&ret.base, out, done, stack);
+                Self::collect_free_idents_type_seen(&ret.base, out, vs);
                 for p in params {
-                    Self::collect_free_idents_type_seen(&p.base, out, done, stack);
+                    Self::collect_free_idents_type_seen(&p.base, out, vs);
                 }
             },
             Type::Struct(name, fields, _, _) | Type::Union(name, fields, _, _) => {
                 let key = std::sync::Arc::as_ptr(fields) as usize;
-                if stack.contains(&key) {
-                    // `DCC_TYPE_CYCLE_TRACE=1` 时把回指自己的记录名打出来：这是诊断
-                    // 「哪张类型图带了环」的唯一手段，平时不产生任何输出。
-                    static CYCLE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *CYCLE_TRACE
-                        .get_or_init(|| std::env::var_os("DCC_TYPE_CYCLE_TRACE").is_some())
-                    {
-                        eprintln!("[type-cycle] {name} fields={}", fields.len());
-                    }
-                    return;
+                match vs.enter(key) {
+                    crate::visit_set::Visit::Cycle => {
+                        // `DCC_TYPE_CYCLE_TRACE=1` 时把回指自己的记录名打出来：这是诊断
+                        // 「哪张类型图带了环」的唯一手段，平时不产生任何输出。
+                        static CYCLE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *CYCLE_TRACE
+                            .get_or_init(|| std::env::var_os("DCC_TYPE_CYCLE_TRACE").is_some())
+                        {
+                            eprintln!("[type-cycle] {name} fields={}", fields.len());
+                        }
+                        return;
+                    },
+                    crate::visit_set::Visit::Done => return,
+                    crate::visit_set::Visit::First => {},
                 }
-                if !done.insert(key) {
-                    return;
-                }
-                stack.push(key);
                 for f in fields.iter() {
-                    Self::collect_free_idents_type_seen(&f.ty, out, done, stack);
+                    Self::collect_free_idents_type_seen(&f.ty, out, vs);
                 }
-                stack.pop();
+                vs.leave(key);
             },
             _ => {},
         }
@@ -3793,6 +4585,29 @@ impl Codegen {
             .filter(|(_, &c)| c > 1)
             .map(|(n, _)| n.clone())
             .collect();
+        // 回收闸门与本函数引用计数在构造分配器前算好（`total_refs` 被分配器借用）。
+        let mut total_refs_map: HashMap<String, u32> = HashMap::new();
+        ScopedVarAlloc::count_refs_items(items, &mut total_refs_map);
+        let mut nested_funcs: Vec<crate::ast::FuncDecl> = Vec::new();
+        Codegen::collect_direct_nested_funcs(items, &mut nested_funcs);
+        // 全函数的跳转目标与 computed goto 事实（`collect_label_flow` 一次走全函数，
+        // 条目下标不参与判断，只取目标名集合与 `indirect`）。
+        let fn_flow = ScopedVarAlloc::collect_label_flow(items);
+        let label_targets: HashSet<String> = fn_flow.gotos.iter().map(|(_, t)| t.clone()).collect();
+        // 诊断窗口（`DCC_REUSE_WHY=1`）：一眼看出哪个闸门把整函数的槽回收关掉了。
+        // 没有这一行时，「回收没生效」只能靠反推（实测踩过：把空 plan 误读成闸门拒收）。
+        if std::env::var_os("DCC_REUSE_WHY").is_some() {
+            eprintln!(
+                "REUSE-WHY {} enabled={} kasan_rz={} nested_funcs={} indirect={} refs={} labels={}",
+                func_name,
+                temp_slot_release_enabled(),
+                kasan_rz_slots,
+                nested_funcs.len(),
+                fn_flow.indirect,
+                total_refs_map.len(),
+                fn_flow.labels.len(),
+            );
+        }
         let mut alloc = ScopedVarAlloc {
             var_map,
             maxima: &maxima,
@@ -3808,6 +4623,18 @@ impl Codegen {
             total: *total_slots,
             peak: *total_slots,
             spill: 0,
+            // 回收的三条闸门（见 [`temp_slot_release_enabled`]）：KASAN 红区成对、
+            // 嵌套函数的 upvar 引用不在本函数 AST 里、computed goto 让位置模型失效。
+            // goto 按块内区间逐个排除（`block_last_use` / `plan_item_allocs`），不拆到
+            // 函数级 —— 否则内核里带 `goto out` 的函数全都不能收，而那是最贵的一批。
+            releasable: temp_slot_release_enabled()
+                && kasan_rz_slots == 0
+                && nested_funcs.is_empty()
+                && !fn_flow.indirect,
+            total_refs: &total_refs_map,
+            label_targets: &label_targets,
+            free: std::collections::BTreeSet::new(),
+            alloc_log: Vec::new(),
         };
         // 钉住的同名变量先占位（顺序 = 首次出现顺序），此后任何作用域都共享它。
         for v in &decls {
@@ -4536,6 +5363,120 @@ mod tests {
         assert_eq!(none, 0, "没有任何 Spill 家时带必须是 0");
     }
 
+    /// W30 用例的夹具：跑一遍 `pre_register_vars`，把 `var_map` 也带回来。
+    fn plan_var_map(
+        items: &[BlockItem],
+        fname: &str,
+        kasan_rz_slots: i32,
+    ) -> (HashMap<String, (i64, crate::ast::Type)>, i64, i64) {
+        let mut var_map: HashMap<String, (i64, crate::ast::Type)> = HashMap::new();
+        let mut total = 0i64;
+        let mut spill = 0i64;
+        Codegen::pre_register_vars(
+            &mut var_map,
+            items,
+            2,
+            0,
+            true,
+            kasan_rz_slots,
+            &StaticLocalMap::default(),
+            fname,
+            &mut total,
+            &mut spill,
+            0,
+            &HashSet::new(),
+        );
+        (var_map, total, spill)
+    }
+
+    /// W30-③：`Location::Spill` 家的声明**不再**同时占一个变量槽，spill band 仍按最大槽号给。
+    ///
+    /// 这正是 W30 修掉的重复计费：旧行为下 `a` 既在 spill band 里占一格（`count_spill_slot`），
+    /// 又在变量区占一格（`alloc_one`），一个对象付两份帧。红法：让 `home_skips_frame_slot`
+    /// 不认 `Spill` ⇒ 第一条断言变红。
+    #[test]
+    fn spill_home_does_not_take_a_variable_slot() {
+        let (var_map, total, spill) = plan_var_map(&body_with_spill_home(SRC, "f", "a", 2), "f", 0);
+        assert!(
+            !var_map.contains_key("a"),
+            "Spill 家不得再登记变量槽（现存 {:?}）",
+            var_map.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            var_map.contains_key("deep") && var_map.contains_key("b"),
+            "同帧其它局部必须照旧预注册（否则上面那条缺失只是遍历没跑到）"
+        );
+        assert_eq!(spill, 3, "带按最大槽号 + 1");
+        assert!(total > 0, "变量区仍要为未溢出的局部留槽");
+    }
+
+    /// W30-⑤：KASAN 下 Spill 变量仍占真实变量槽，红区候选因此仍在 `var_map` 里。
+    ///
+    /// 红法：把 KASAN 例外去掉（`kasan` 不参与判据）⇒ `a` 与 `__kasan_rz_a_*` 全部消失，
+    /// 溢出变量就没有栈红区覆盖了。
+    #[test]
+    fn kasan_keeps_a_real_slot_and_redzone_for_spill_vars() {
+        let (var_map, _total, spill) =
+            plan_var_map(&body_with_spill_home(SRC, "f", "a", 0), "f", 4);
+        assert!(
+            var_map.contains_key("a"),
+            "KASAN 下不得跳过 Spill 变量槽（红区要有一个真实对象）"
+        );
+        for j in 0..4 {
+            assert!(
+                var_map.contains_key(&format!("__kasan_rz_a_{j}")),
+                "缺红区槽 __kasan_rz_a_{j}"
+            );
+        }
+        assert_eq!(spill, 1);
+    }
+
+    fn test_codegen() -> Codegen {
+        use crate::cli::{Abi, Arch, Os, TargetTriple};
+        Codegen::new(crate::target::Target::resolve(&TargetTriple {
+            arch: Arch::X86_64,
+            vendor: "unknown".into(),
+            os: Os::Linux,
+            abi: Abi::Gnu,
+            x86_bits: TargetTriple::NATIVE_BITS,
+        }))
+    }
+
+    /// W30-③（`-g` 那一臂）：`Spill` 声明在调试信息里给的是 `spill_off` 的栈地址。
+    ///
+    /// 翻译只发生一次（`LayoutMap::spill_off`）；`var_location` 只是把它换成
+    /// `Stack(off)` 交给 DWARF，所以调试器看到的位置与读写臂是同一个坐标。
+    #[test]
+    fn debug_var_location_translates_spill_to_its_frame_offset() {
+        use crate::codegen::x86_64::abi::layout::FramePlan;
+        let mut cg = test_codegen();
+        cg.frame_layout = LayoutMap::resolve(&FramePlan {
+            temp_slots: 2,
+            cs_slots: 4,
+            top_cell: true,
+            var_bytes: 0,
+            late_slots: 0,
+            sret_need: 0,
+            sret_ptr_slot: 0,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            cx_band: 0,
+            vec_reserve: 0,
+            tramp_reserve: 0,
+            stack_reserve: 0,
+            spill_slots: 3,
+        });
+        let want = cg.frame_layout.spill_off(1);
+        cg.homes
+            .insert("v".to_string(), (Location::Spill(1), crate::ast::Type::Long));
+        assert_eq!(cg.var_location("v"), Some(Location::Stack(want)));
+        // 反面：没有家的名字回到变量区槽（不得凭空造一个 spill 坐标）。
+        cg.var_map
+            .insert("w".to_string(), (-24, crate::ast::Type::Long));
+        assert_eq!(cg.var_location("w"), Some(Location::Stack(-24)));
+    }
+
     /// 位域自增是 RMW 站点：扫描必须给 1 层，否则发射期 `bf_rmw_slot` 断言。
     /// 带 sanitizer 插桩时操作数会被包成 `PostInc{ e: Comma(check, lvalue) }`
     /// （`fs/lockd/clntlock.c` 的 `!host->h_reclaiming++`），剥壳见
@@ -4778,16 +5719,21 @@ mod tests {
     }
 
     /// 真自引用记录（`struct list_head { struct list_head *next; }`）必须被切断：
-    /// 记录仍在当前递归路径上时直接返回。这里预先把字段表压进 `stack`，模拟
-    /// 「正展开自己又遇到自己」的那一瞬。
+    /// 记录仍在当前递归路径上时直接返回。这里用 `VisitSet::enter` 先把字段表压进
+    /// 路径（返回 `First`），模拟「正展开自己又遇到自己」的那一瞬。
     #[test]
     fn collect_free_idents_type_stops_at_self_referential_record() {
         let fields = std::sync::Arc::new(vec![test_field("next", Type::Int)]);
         let ty = Type::Struct("list_head".to_string(), fields.clone(), 8, false);
-        let mut done: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<usize> = vec![std::sync::Arc::as_ptr(&fields) as usize];
+        let mut vs = crate::visit_set::VisitSet::new();
+        let key = std::sync::Arc::as_ptr(&fields) as usize;
+        assert_eq!(
+            vs.enter(key),
+            crate::visit_set::Visit::First,
+            "测试前提：记录已在当前递归路径上"
+        );
         let mut out: Vec<(String, Type)> = Vec::new();
-        Codegen::collect_free_idents_type_seen(&ty, &mut out, &mut done, &mut stack);
+        Codegen::collect_free_idents_type_seen(&ty, &mut out, &mut vs);
         assert!(out.is_empty(), "栈上命中时必须直接返回，不得再展开字段");
     }
 }

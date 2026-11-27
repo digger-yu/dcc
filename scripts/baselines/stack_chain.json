@@ -1,0 +1,420 @@
+{
+  "allow_missing": false,
+  "calibration_source": "docs/dcc-kernel-build-verify-report.md \u00a78.6/\u00a78.7",
+  "calibration_task_sum": 13104,
+  "chain_file": "/root/dcc/scripts/baselines/pid1_chain.txt",
+  "config_sha256": "fdc6ac16c1dc294a47c3af014b2fdfc0fc11f3f3915bff8da681be5f178fc93c",
+  "dcc_bin": "/root/dcc/bin/dcc-kernel",
+  "dcc_sha256": "8e4fdb5c43ee84e02c80223da518e2176351ac9a5ee5a888cb5a5188d7af5ddd",
+  "dcc_tree": "/root/build-7.1-all",
+  "diagnostic_partial_sums": {
+    "task": {
+      "frames": 55,
+      "sum": 10448,
+      "vla": 0
+    }
+  },
+  "frames": {
+    "task": [
+      {
+        "candidates": 1,
+        "frame": 0,
+        "status": "OK",
+        "symbol": "ret_from_fork_asm",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 216,
+        "status": "OK",
+        "symbol": "ret_from_fork",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 40,
+        "status": "OK",
+        "symbol": "kernel_init",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "kernel_init_freeable",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 232,
+        "status": "OK",
+        "symbol": "do_one_initcall",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 40,
+        "status": "OK",
+        "symbol": "load_system_certificate_list",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 104,
+        "status": "OK",
+        "symbol": "x509_load_certificate_list",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 72,
+        "status": "OK",
+        "symbol": "key_create_or_update",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 424,
+        "status": "OK",
+        "symbol": "__key_create_or_update",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 184,
+        "status": "OK",
+        "symbol": "asymmetric_key_preparse",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 184,
+        "status": "OK",
+        "symbol": "x509_key_preparse",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 136,
+        "status": "OK",
+        "symbol": "x509_cert_parse",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 104,
+        "status": "OK",
+        "symbol": "x509_check_for_self_signed",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 280,
+        "status": "OK",
+        "symbol": "public_key_verify_signature",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 56,
+        "status": "OK",
+        "symbol": "crypto_alloc_sig",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 152,
+        "status": "OK",
+        "symbol": "crypto_alloc_tfm_node",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 72,
+        "status": "OK",
+        "symbol": "crypto_find_alg",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 328,
+        "status": "OK",
+        "symbol": "crypto_alg_mod_lookup",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 72,
+        "status": "OK",
+        "symbol": "crypto_probing_notify",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 104,
+        "status": "OK",
+        "symbol": "blocking_notifier_call_chain",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 152,
+        "status": "OK",
+        "symbol": "notifier_call_chain",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 56,
+        "status": "OK",
+        "symbol": "cryptomgr_notify",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 216,
+        "status": "OK",
+        "symbol": "cryptomgr_schedule_probe",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 40,
+        "status": "OK",
+        "symbol": "__kmalloc_noprof",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 200,
+        "status": "OK",
+        "symbol": "__do_kmalloc_node",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 200,
+        "status": "OK",
+        "symbol": "slab_alloc_node",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 200,
+        "status": "OK",
+        "symbol": "__slab_alloc_node",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 376,
+        "status": "OK",
+        "symbol": "___slab_alloc",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "new_slab",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 328,
+        "status": "OK",
+        "symbol": "allocate_slab",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "alloc_frozen_pages_noprof",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 248,
+        "status": "OK",
+        "symbol": "alloc_pages_mpol",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 664,
+        "status": "OK",
+        "symbol": "__alloc_frozen_pages_noprof",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 552,
+        "status": "OK",
+        "symbol": "get_page_from_freelist",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 408,
+        "status": "OK",
+        "symbol": "rmqueue",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 168,
+        "status": "OK",
+        "symbol": "bad_range",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 312,
+        "status": "OK",
+        "symbol": "page_outside_zone_boundaries",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 8,
+        "status": "OK",
+        "symbol": "asm_sysvec_apic_timer_interrupt",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 104,
+        "status": "OK",
+        "symbol": "sysvec_apic_timer_interrupt",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 232,
+        "status": "OK",
+        "symbol": "irqentry_exit",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 40,
+        "status": "OK",
+        "symbol": "irqentry_exit_to_kernel_mode_preempt",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "raw_irqentry_exit_cond_resched",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 184,
+        "status": "OK",
+        "symbol": "preempt_schedule_irq",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 520,
+        "status": "OK",
+        "symbol": "__schedule",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 232,
+        "status": "OK",
+        "symbol": "finish_task_switch",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 8,
+        "status": "OK",
+        "symbol": "asm_sysvec_apic_timer_interrupt",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 104,
+        "status": "OK",
+        "symbol": "sysvec_apic_timer_interrupt",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 232,
+        "status": "OK",
+        "symbol": "irqentry_exit",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 152,
+        "status": "OK",
+        "symbol": "__hrtimer_rearm_deferred",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "tick_program_event",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 120,
+        "status": "OK",
+        "symbol": "clockevents_program_event",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 232,
+        "status": "OK",
+        "symbol": "ktime_get",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 312,
+        "status": "OK",
+        "symbol": "lock_acquire",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 360,
+        "status": "OK",
+        "symbol": "__lock_acquire",
+        "vla": 0
+      },
+      {
+        "candidates": 1,
+        "frame": 88,
+        "status": "OK",
+        "symbol": "local_clock",
+        "vla": 0
+      }
+    ]
+  },
+  "gcc_tree": "/root/build-gcc-ref",
+  "generated_at": "2026-11-25T16:08:31+00:00",
+  "metric": "undeduplicated static frames via objdump -d --disassemble=<sym>",
+  "note": null,
+  "schema": 1,
+  "status": "MEASURED",
+  "sums": {
+    "task": {
+      "frames": 55,
+      "sum": 10448,
+      "vla": 0
+    }
+  },
+  "vmlinux_sha256": "0a84b88148ee4dd5a59c84336e1c1c225f02a186918dba2b323e750ab2bbd889"
+}

@@ -17,6 +17,7 @@ pub const ET_REL: u16 = 1;
 pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 62;
+pub const EM_386: u16 = 3;
 pub const EM_MIPS: u16 = 8;
 pub const EM_ARM: u16 = 40;
 pub const EM_AARCH64: u16 = 183;
@@ -147,6 +148,15 @@ pub const R_X86_64_GOTPC32_TLSDESC: u32 = 34; // TLSDESC GOT PC-relative 32
 pub const R_X86_64_DTPMOD64: u32 = 35; // TLS: module ID
 pub const R_X86_64_DTPOFF64: u32 = 36; // TLS: dynamic thread pointer offset (64-bit)
 pub const R_X86_64_IRELATIVE: u32 = 37; // IFUNC resolver
+
+// i386 (EM_386) 重定位类型 —— `-m16` 对象的 REL 节使用（psABI）。
+pub const R_386_NONE: u32 = 0;
+pub const R_386_32: u32 = 1; // 32 位绝对地址（全局、函数指针、字符串）
+pub const R_386_PC32: u32 = 2; // call/jmp rel32（字段写 -4）
+pub const R_386_16: u32 = 20; // 16 位绝对地址（lcallw 的 disp16、code16 的绝对寻址）
+pub const R_386_PC16: u32 = 21;
+pub const R_386_8: u32 = 22;
+pub const R_386_PC8: u32 = 23;
 
 // AArch64 重定位类型
 pub const R_AARCH64_ABS64: u32 = 257;
@@ -2833,6 +2843,328 @@ pub fn build_elf32_arm(
         rodata_relocations,
         extra_sections,
     )
+}
+
+/// i386 ET_REL .o (ELF32, little-endian) —— `-m16` 的对象层。
+///
+/// 头部：`ELFCLASS32` / `ELFDATA2LSB` / `ET_REL` / `EM_386=3` / `e_flags=0`；
+/// 重定位：`SHT_REL`（`Elf32_Rel`，加数写在被修补字段里），因此 `readelf -r`
+/// 只会看到 `REL` 而不是 `RELA`，与 `ld -m elf_i386` 的期望一致。
+pub fn build_elf32_i386(
+    text: &[u8],
+    rodata: &[u8],
+    symbols: &[ElfSym],
+    relocations: &[ElfRela],
+    rodata_relocations: &[ElfRela],
+    extra_sections: &[ElfSection],
+) -> Vec<u8> {
+    build_elf32_rel_generic(
+        EM_386,
+        ELFDATA2LSB,
+        text,
+        rodata,
+        symbols,
+        relocations,
+        rodata_relocations,
+        extra_sections,
+    )
+}
+
+/// 一个任意 ELF32 节（`-m16` 后端用）：内容 + 类型/标志/对齐 + 本节的 REL 重定位。
+///
+/// 与 [`ElfSection`] 的区别是它带 `relocs`（`.rel.<name>` 的数据源）和
+/// `size`（`SHT_NOBITS` 的 `.bss` 只有长度没有文件内容）。节下标由它在
+/// 切片里的位置决定（1-based），调用方（符号表的 `st_shndx`）必须按同一顺序编号。
+#[derive(Clone, Debug)]
+pub struct RelSection {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub ty: u32,
+    pub flags: u32,
+    pub align: u64,
+    /// `SHT_NOBITS` 的逻辑长度（其余类型忽略，取 `data.len()`）。
+    pub size: u64,
+    pub relocs: Vec<ElfRela>,
+}
+
+/// 通用 ELF32 ET_REL 写者：任意节集合 + 每节可选的 `SHT_REL`。
+///
+/// 与 [`build_elf32_rel_generic`] 的分工：后者是 arm/mips 的固定形状
+/// （`.text/.rodata + extra`），本函数是 `-m16` 需要的完整模型 ——
+/// `.text/.rodata/.data/.bss/自定义节` 一视同仁，`.bss` 可以是 `SHT_NOBITS`，
+/// 自定义节也能带 `.rel.<name>`（`.videocards` 里的函数指针/字符串指针）。
+/// 符号表仍按「局部在前」稳定排序并同步重映射 `r_info`。
+pub fn build_elf32_rel_sections(
+    e_machine: u16,
+    sections: &[RelSection],
+    symbols: &[ElfSym],
+) -> Vec<u8> {
+    let ew_u16 = |v: u16| v.to_le_bytes();
+    let ew_u32 = |v: u32| v.to_le_bytes();
+    let mut shstr = vec![0u8];
+    let mut strtab = vec![0u8];
+    let sec_name_off = |buf: &mut Vec<u8>, name: &str| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        off
+    };
+    let sec_names: Vec<u32> = sections
+        .iter()
+        .map(|s| sec_name_off(&mut shstr, &s.name))
+        .collect();
+    let rel_names: Vec<Option<u32>> = sections
+        .iter()
+        .map(|s| {
+            if s.relocs.is_empty() {
+                None
+            } else {
+                Some(sec_name_off(&mut shstr, &format!(".rel{}", s.name)))
+            }
+        })
+        .collect();
+    let symtab_name = sec_name_off(&mut shstr, ".symtab");
+    let strtab_name = sec_name_off(&mut shstr, ".strtab");
+    let shstrtab_name = sec_name_off(&mut shstr, ".shstrtab");
+    let note_stack_name = sec_name_off(&mut shstr, ".note.GNU-stack");
+
+    // 符号排布：LOCAL 整体在前（与另外两个 ELF32 写者同一规则），排序后重映射
+    // r_info 里的符号号。符号的 `section` 是 1-based 节下标，指向 `sections`。
+    let mut sym_order: Vec<usize> = (0..symbols.len()).collect();
+    sym_order.sort_by_key(|&i| symbols[i].bind);
+    let is_identity_order = sym_order
+        .iter()
+        .enumerate()
+        .all(|(new_i, &old_i)| new_i == old_i);
+    let mut sym_index_map = vec![0u32; symbols.len()];
+    for (new_i, &old_i) in sym_order.iter().enumerate() {
+        sym_index_map[old_i] = (new_i + 1) as u32;
+    }
+    let n_locals = symbols.iter().filter(|s| s.bind == STB_LOCAL).count() as u32;
+
+    let mut sym_name_off = vec![0u32];
+    for &i in &sym_order {
+        sym_name_off.push(strtab.len() as u32);
+        strtab.extend_from_slice(symbols[i].name.as_bytes());
+        strtab.push(0);
+    }
+    let mut symtab = Vec::with_capacity((symbols.len() + 1) * 16);
+    symtab.extend_from_slice(&[0u8; 16]);
+    for (slot, &i) in sym_order.iter().enumerate() {
+        let sym = &symbols[i];
+        symtab.extend_from_slice(&ew_u32(sym_name_off[slot + 1]));
+        symtab.extend_from_slice(&ew_u32(sym.value as u32));
+        symtab.extend_from_slice(&ew_u32(sym.size as u32));
+        symtab.push((sym.bind << 4) | (sym.ty & 0x0f));
+        symtab.push(sym.visibility);
+        symtab.extend_from_slice(&ew_u16(sym.section));
+    }
+    let remap = |idx: u32| -> u32 {
+        if is_identity_order || idx == 0 {
+            idx
+        } else {
+            // `sym_index_map` 按**旧的 0-based 下标**索引，而 `r_info` 里存的是
+            // 1-based 符号号 —— 这里必须先减 1，否则每个重定位都会指向下一个符号。
+            sym_index_map
+                .get((idx - 1) as usize)
+                .copied()
+                .unwrap_or(idx)
+        }
+    };
+    let rel_blobs: Vec<Vec<u8>> = sections
+        .iter()
+        .map(|s| {
+            let mut blob = Vec::with_capacity(s.relocs.len() * 8);
+            for rel in &s.relocs {
+                blob.extend_from_slice(&ew_u32(rel.offset as u32));
+                blob.extend_from_slice(&ew_u32((remap(rel.sym_index) << 8) | rel.rel_type));
+            }
+            blob
+        })
+        .collect();
+
+    // 布局：头 → 各节内容（NOBITS 不占文件空间）→ symtab/strtab/shstrtab → 各 .rel.
+    let header_size = 52usize;
+    let mut cursor = header_size;
+    let mut sec_offsets = Vec::with_capacity(sections.len());
+    for s in sections {
+        let off = align_up(cursor, s.align.max(1) as usize);
+        sec_offsets.push(off);
+        if s.ty != SHT_NOBITS {
+            cursor = off + s.data.len();
+        }
+    }
+    let symtab_off = align_up(cursor, 4);
+    cursor = symtab_off + symtab.len();
+    let strtab_off = cursor;
+    cursor = strtab_off + strtab.len();
+    let shstrtab_off = cursor;
+    cursor = shstrtab_off + shstr.len();
+    let mut rel_offsets = Vec::with_capacity(rel_blobs.len());
+    for (i, blob) in rel_blobs.iter().enumerate() {
+        if rel_names[i].is_none() {
+            rel_offsets.push(cursor);
+            continue;
+        }
+        let off = align_up(cursor, 4);
+        rel_offsets.push(off);
+        cursor = off + blob.len();
+    }
+    let shoff = align_up(cursor, 4);
+
+    let nsec = sections.len();
+    let symtab_idx = (nsec + 1) as u32;
+    let strtab_idx = symtab_idx + 1;
+    let shstrtab_idx = strtab_idx + 1;
+    let first_rel_idx = shstrtab_idx + 1;
+    let n_rels = rel_names.iter().filter(|n| n.is_some()).count() as u32;
+    let total_sections = 1 + nsec + 3 + n_rels as usize + 1;
+
+    let mut out = Vec::with_capacity(shoff + total_sections * 40);
+    out.extend_from_slice(&ELFMAG);
+    out.push(ELFCLASS32);
+    out.push(ELFDATA2LSB);
+    out.push(EV_CURRENT);
+    out.push(0);
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&ew_u16(ET_REL));
+    out.extend_from_slice(&ew_u16(e_machine));
+    out.extend_from_slice(&ew_u32(1));
+    out.extend_from_slice(&ew_u32(0)); // e_entry
+    out.extend_from_slice(&ew_u32(0)); // e_phoff
+    out.extend_from_slice(&ew_u32(shoff as u32));
+    out.extend_from_slice(&ew_u32(0)); // e_flags
+    out.extend_from_slice(&ew_u16(52));
+    out.extend_from_slice(&ew_u16(0));
+    out.extend_from_slice(&ew_u16(0));
+    out.extend_from_slice(&ew_u16(40));
+    out.extend_from_slice(&ew_u16(total_sections as u16));
+    out.extend_from_slice(&ew_u16(shstrtab_idx as u16));
+
+    for (i, s) in sections.iter().enumerate() {
+        if s.ty == SHT_NOBITS {
+            continue;
+        }
+        pad_to(&mut out, sec_offsets[i]);
+        out.extend_from_slice(&s.data);
+    }
+    pad_to(&mut out, symtab_off);
+    out.extend_from_slice(&symtab);
+    pad_to(&mut out, strtab_off);
+    out.extend_from_slice(&strtab);
+    pad_to(&mut out, shstrtab_off);
+    out.extend_from_slice(&shstr);
+    for (i, blob) in rel_blobs.iter().enumerate() {
+        if rel_names[i].is_none() {
+            continue;
+        }
+        pad_to(&mut out, rel_offsets[i]);
+        out.extend_from_slice(blob);
+    }
+    pad_to(&mut out, shoff);
+
+    // 节头表：NULL → 各节 → symtab/strtab/shstrtab → 各 .rel → .note.GNU-stack
+    write_section_header32(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
+    for (i, s) in sections.iter().enumerate() {
+        let sh_size = if s.ty == SHT_NOBITS {
+            s.size as u32
+        } else {
+            s.data.len() as u32
+        };
+        write_section_header32(
+            &mut out,
+            sec_names[i],
+            s.ty,
+            s.flags,
+            0,
+            sec_offsets[i] as u32,
+            sh_size,
+            0,
+            0,
+            s.align.max(1) as u32,
+            0,
+            false,
+        );
+    }
+    write_section_header32(
+        &mut out,
+        symtab_name,
+        SHT_SYMTAB,
+        0,
+        0,
+        symtab_off as u32,
+        symtab.len() as u32,
+        strtab_idx,
+        n_locals + 1,
+        4,
+        16,
+        false,
+    );
+    write_section_header32(
+        &mut out,
+        strtab_name,
+        SHT_STRTAB,
+        0,
+        0,
+        strtab_off as u32,
+        strtab.len() as u32,
+        0,
+        0,
+        1,
+        0,
+        false,
+    );
+    write_section_header32(
+        &mut out,
+        shstrtab_name,
+        SHT_STRTAB,
+        0,
+        0,
+        shstrtab_off as u32,
+        shstr.len() as u32,
+        0,
+        0,
+        1,
+        0,
+        false,
+    );
+    let mut rel_idx = first_rel_idx;
+    for (i, blob) in rel_blobs.iter().enumerate() {
+        let Some(name) = rel_names[i] else {
+            continue;
+        };
+        write_section_header32(
+            &mut out,
+            name,
+            SHT_REL,
+            SHF_INFO_LINK,
+            0,
+            rel_offsets[i] as u32,
+            blob.len() as u32,
+            symtab_idx,
+            (i + 1) as u32,
+            4,
+            8,
+            false,
+        );
+        rel_idx += 1;
+    }
+    let _ = rel_idx;
+    write_section_header32(
+        &mut out,
+        note_stack_name,
+        SHT_PROGBITS,
+        0,
+        0,
+        (shstrtab_off + shstr.len()) as u32,
+        0,
+        0,
+        0,
+        1,
+        0,
+        false,
+    );
+    out
 }
 
 /// MIPS32 ET_EXEC (ELF32, big-endian)

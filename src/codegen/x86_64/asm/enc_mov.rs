@@ -34,6 +34,72 @@ impl Codegen {
             self.pending_data_rels.push((pos, sym.to_string()));
         }
     }
+    /// 内联 asm「符号位移 + 寄存器基址」的 disp32 登记：**绝对地址**，
+    /// 链接期结算成 `R_X86_64_32S`（不是 RIP 相对的 PC32）。
+    /// 内部标号（`.L` 等）也进同一张表，Phase 3 按「节符号 + 节内偏移」结算。
+    fn push_asm_abs32_rel(&mut self, pos: u64, sym: &str, addend: i32) {
+        self.pending_asm_abs32_rels
+            .push((pos, sym.to_string(), addend));
+    }
+    /// 发射 r/m 字段为「符号 + base/index」的内存操作数：**强制 mod=10（disp32）**，
+    /// disp32 = 符号绝对地址 + 加数（占位 0，登记 32S 重定位）。
+    ///
+    /// 与 [`Self::emit_asm_modrm_mem_only`] 的差别：
+    ///   * 符号位移不能落进 disp8 —— 重定位需要 4 字节字段；
+    ///   * 无基址（[`ASM_BASE_NONE`]）必须走 SIB base=101 的绝对 disp32 形式，
+    ///     因为 64 位模式下 mod=00 r/m=101 是 **RIP 相对**，不是绝对地址。
+    pub(crate) fn emit_asm_symmem_modrm(
+        &mut self,
+        reg: u8,
+        sym: &str,
+        addend: i32,
+        base: u8,
+        index: Option<u8>,
+        scale: u8,
+    ) {
+        debug_assert!(base != ASM_BASE_RIP, "SymMem 不应带 RIP 基址（解析层已分流到 SymDisp）");
+        let no_base = base == ASM_BASE_NONE;
+        let b = if no_base { 0 } else { base };
+        let has_sib = index.is_some() || no_base || (b & 7) == 4;
+        // 无基址：mod=00 + SIB base=101（disp32 绝对地址），与 GAS 逐字节一致；
+        // 有基址：mod=10 强制 disp32（重定位不能落进 disp8）。
+        let modrm = if no_base {
+            ((reg & 7) << 3) | 0x00
+        } else {
+            ((reg & 7) << 3) | 0x80
+        };
+        if has_sib {
+            self.emit_insn(&Insn::raw(&[modrm | 0x04]));
+            let mut sib = if no_base { 5 } else { b & 7 };
+            if let Some(idx) = index {
+                sib |= (idx & 7) << 3;
+                let sc = match scale {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => 0,
+                };
+                sib |= sc << 6;
+            } else {
+                sib |= 4 << 3;
+            }
+            self.emit_insn(&Insn::raw(&[sib]));
+        } else {
+            self.emit_insn(&Insn::raw(&[modrm | (b & 7)]));
+        }
+        let pos = self.pos();
+        self.emit_insn(&Insn::raw(&[0, 0, 0, 0]));
+        self.push_asm_abs32_rel(pos, sym, addend);
+    }
+    /// 取 Mem/SymMem 里参与 REX 计算的基址字段（无基址/RIP 都按 0，不能拿 254/255 去位测
+    /// —— `254 & 8` 会让 REX.B 被误置）。
+    pub(crate) fn asm_mem_rex_base(base: u8) -> u8 {
+        if base >= ASM_BASE_NONE {
+            0
+        } else {
+            base
+        }
+    }
     pub(crate) fn emit_asm_lea(&mut self, src: &AsmOperand, dst: &AsmOperand, bits: u8) {
         if Self::asm_operand_has_non_gpr_reg(dst) {
             self.emit_unsupported_asm_operands("lea");
@@ -102,6 +168,28 @@ impl Codegen {
             self.emit_asm_modrm_mem_only(*d, 0, ASM_BASE_RIP, None, 1);
             let pos = self.pos() - 4;
             self.push_asm_symdisp_rel(pos, sym);
+        } else if let (
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            },
+            AsmOperand::Reg(d, _),
+        ) = (src, dst)
+        {
+            // lea 1+sym(%rsp), %reg —— 符号绝对地址（32S）+ base + index*scale。
+            // 内核 `arch/x86/include/asm/frame.h` 的 ENCODE_FRAME_POINTER 即此形状
+            // （`leaq 1+\ptregs_offset(%rsp), %rbp`，`__ASSEMBLER__` 側由 GAS 汇编，
+            // 内联 asm 里同样的形状走这里）。
+            let w = bits == 64;
+            if bits == 16 {
+                self.emit_insn(&Insn::raw(&[0x66]));
+            }
+            self.emit_rex_if_used(w, *d, index.unwrap_or(0), Self::asm_mem_rex_base(*base), false);
+            self.emit_insn(&Insn::raw(&[0x8D]));
+            self.emit_asm_symmem_modrm(*d, sym, *addend, *base, *index, *scale);
         } else {
             self.asm_reject("unsupported lea operand pattern");
         }
@@ -402,12 +490,8 @@ impl Codegen {
                 if is16 {
                     self.emit_insn(&Insn::raw(&[0x66]));
                 }
-                self.emit_insn(&Insn::raw(&[
-                    Self::rex(w, *s, index.unwrap_or(0), *base),
-                    0x0F,
-                    0x38,
-                    0xF1,
-                ]));
+                self.emit_rex_if_used(w, *s, index.unwrap_or(0), *base, false);
+                self.emit_insn(&Insn::raw(&[0x0F, 0x38, 0xF1]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             },
             // Load: SymDisp → reg (RIP-relative)
@@ -660,36 +744,19 @@ impl Codegen {
         }
         // sym(%rip) → mov [rip+sym], reg
         if let (AsmOperand::SymDisp(sym, _), AsmOperand::Reg(d, _)) = (src, dst) {
-            // 全局变量 RIP-relative 加载: 与 emit_global_load 相同编码
-            let rex = if *d >= 8 { 0x4C } else { 0x48 };
+            // 全局变量 RIP-relative 加载: 与 emit_global_load 相同编码。
+            // REX 按需发出：空 0x40 会被 objdump 标成 `rex`（REX 卫生判据 A）。
+            if bits == 16 {
+                self.emit_insn(&Insn::raw(&[0x66]));
+            }
+            self.emit_rex_if_used(bits == 64, *d, 0, 0, bits == 8 && *d >= 4);
             let modrm = 0x05 | ((d & 7) << 3);
             if bits == 8 {
-                self.emit_insn(&Insn::raw(&[
-                    Self::rex(false, *d, 0, 0),
-                    0x0F,
-                    0xB6,
-                    modrm,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]));
+                self.emit_insn(&Insn::raw(&[0x0F, 0xB6, modrm, 0, 0, 0, 0]));
             } else if bits == 16 {
-                self.emit_insn(&Insn::raw(&[
-                    0x66,
-                    Self::rex(false, *d, 0, 0),
-                    0x0F,
-                    0xB7,
-                    modrm,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]));
-            } else if bits == 32 {
-                self.emit_insn(&Insn::raw(&[Self::rex(false, *d, 0, 0), 0x8B, modrm, 0, 0, 0, 0]));
+                self.emit_insn(&Insn::raw(&[0x0F, 0xB7, modrm, 0, 0, 0, 0]));
             } else {
-                self.emit_insn(&Insn::raw(&[rex, 0x8B, modrm, 0, 0, 0, 0]));
+                self.emit_insn(&Insn::raw(&[0x8B, modrm, 0, 0, 0, 0]));
             }
             let pos = self.pos() - 4;
             self.push_asm_symdisp_rel(pos, sym);
@@ -697,29 +764,71 @@ impl Codegen {
         }
         // mov reg, sym(%rip)
         if let (AsmOperand::Reg(s, _), AsmOperand::SymDisp(sym, _)) = (src, dst) {
-            // 64 位默认: mov [rip+sym], reg
-            let rex = if *s >= 8 { 0x4C } else { 0x48 };
-            let modrm = 0x05 | ((s & 7) << 3);
-            if bits == 8 {
-                self.emit_insn(&Insn::raw(&[Self::rex(false, *s, 0, 0), 0x88, modrm, 0, 0, 0, 0]));
-            } else if bits == 16 {
-                self.emit_insn(&Insn::raw(&[
-                    0x66,
-                    Self::rex(false, *s, 0, 0),
-                    0x89,
-                    modrm,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]));
-            } else if bits == 32 {
-                self.emit_insn(&Insn::raw(&[Self::rex(false, *s, 0, 0), 0x89, modrm, 0, 0, 0, 0]));
-            } else {
-                self.emit_insn(&Insn::raw(&[rex, 0x89, modrm, 0, 0, 0, 0]));
+            // 64 位默认: mov [rip+sym], reg。REX 按需发出（同 load 分支）。
+            if bits == 16 {
+                self.emit_insn(&Insn::raw(&[0x66]));
             }
+            self.emit_rex_if_used(bits == 64, *s, 0, 0, bits == 8 && *s >= 4);
+            let modrm = 0x05 | ((s & 7) << 3);
+            let opcode = if bits == 8 { 0x88 } else { 0x89 };
+            self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
             let pos = self.pos() - 4;
             self.push_asm_symdisp_rel(pos, sym);
+            return;
+        }
+        // 符号+寄存器寻址（`movq sym(%rax), %rdx` / `movb $0, sym(%rax)`）：
+        // 地址 = 符号绝对地址(32S) + base + index*scale，必须强制 disp32。
+        if let (
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            },
+            AsmOperand::Reg(d, _),
+        ) = (src, dst)
+        {
+            let load_op = if bits == 8 { 0x8A } else { 0x8B };
+            if bits == 16 {
+                self.emit_insn(&Insn::raw(&[0x66]));
+            }
+            self.emit_rex_if_used(
+                bits == 64,
+                *d,
+                index.unwrap_or(0),
+                Self::asm_mem_rex_base(*base),
+                bits == 8 && *d >= 4,
+            );
+            self.emit_insn(&Insn::raw(&[load_op]));
+            self.emit_asm_symmem_modrm(*d, sym, *addend, *base, *index, *scale);
+            return;
+        }
+        // 符号+寄存器寻址写回（`movq %rdx, sym(%rax)`）：88/89 /r + 32S。
+        if let (
+            AsmOperand::Reg(s, _),
+            AsmOperand::SymMem {
+                sym,
+                addend,
+                base,
+                index,
+                scale,
+            },
+        ) = (src, dst)
+        {
+            let store_op = if bits == 8 { 0x88 } else { 0x89 };
+            if bits == 16 {
+                self.emit_insn(&Insn::raw(&[0x66]));
+            }
+            self.emit_rex_if_used(
+                bits == 64,
+                *s,
+                index.unwrap_or(0),
+                Self::asm_mem_rex_base(*base),
+                bits == 8 && *s >= 4,
+            );
+            self.emit_insn(&Insn::raw(&[store_op]));
+            self.emit_asm_symmem_modrm(*s, sym, *addend, *base, *index, *scale);
             return;
         }
         match (src, dst) {
@@ -866,6 +975,53 @@ impl Codegen {
                     }
                 }
             },
+            // imm → 符号+寄存器寻址（`movb $0, sym(%rax)`）：C6/C7 /0 + 32S。
+            (
+                AsmOperand::Imm(v),
+                AsmOperand::SymMem {
+                    sym,
+                    addend,
+                    base,
+                    index,
+                    scale,
+                },
+            ) => {
+                let need_rex =
+                    *base < ASM_BASE_RIP && (*base >= 8 || index.map_or(false, |i| i >= 8));
+                let rex_base = Self::asm_mem_rex_base(*base);
+                if bits == 8 {
+                    if need_rex {
+                        self.emit_insn(&Insn::raw(&[Self::rex(
+                            false,
+                            0,
+                            index.unwrap_or(0),
+                            rex_base,
+                        )]));
+                    }
+                    self.emit_insn(&Insn::raw(&[0xC6]));
+                    self.emit_asm_symmem_modrm(0, sym, *addend, *base, *index, *scale);
+                    self.emit_insn(&Insn::raw(&[*v as u8]));
+                } else {
+                    if bits == 16 {
+                        self.emit_insn(&Insn::raw(&[0x66]));
+                    }
+                    if bits == 64 || need_rex {
+                        self.emit_insn(&Insn::raw(&[Self::rex(
+                            bits == 64,
+                            0,
+                            index.unwrap_or(0),
+                            rex_base,
+                        )]));
+                    }
+                    self.emit_insn(&Insn::raw(&[0xC7]));
+                    self.emit_asm_symmem_modrm(0, sym, *addend, *base, *index, *scale);
+                    if bits == 16 {
+                        self.emit_insn(&Insn::raw(&(*v as i16).to_le_bytes()));
+                    } else {
+                        self.emit_insn(&Insn::raw(&(*v as i32).to_le_bytes()));
+                    }
+                }
+            },
             // imm64 → mem (内核 movabs 内存目标)
             // 支持模式: mov imm, mem 走 REX.W + C7 /0 id (无法表示 imm64)
             // 走两步: movabs reg, imm; mov [mem], reg
@@ -937,53 +1093,21 @@ impl Codegen {
             let (_code, pfx) = Self::seg_meta(*seg);
             self.emit_insn(&Insn::raw(&[pfx]));
             if let AsmOperand::Reg(s, _) = src {
-                self.emit_insn(&Insn::raw(&[
-                    Self::rex(w, *s, index.unwrap_or(0), *base),
-                    0x0F,
-                    opcode,
-                ]));
+                self.emit_rex_if_used(w, *s, index.unwrap_or(0), *base, false);
+                self.emit_insn(&Insn::raw(&[0x0F, opcode]));
                 self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
             }
             return;
         }
         if let AsmOperand::SymDisp(sym, _) = dst {
             if let AsmOperand::Reg(s, _) = src {
-                let rex = if *s >= 8 { 0x4C } else { 0x48 };
-                let modrm = 0x05 | ((s & 7) << 3);
-                if bits == 8 {
-                    self.emit_insn(&Insn::raw(&[
-                        Self::rex(false, *s, 0, 0),
-                        0x88,
-                        modrm,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]));
-                } else if bits == 16 {
-                    self.emit_insn(&Insn::raw(&[
-                        0x66,
-                        Self::rex(false, *s, 0, 0),
-                        0x89,
-                        modrm,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]));
-                } else if bits == 32 {
-                    self.emit_insn(&Insn::raw(&[
-                        Self::rex(false, *s, 0, 0),
-                        0x89,
-                        modrm,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]));
-                } else {
-                    self.emit_insn(&Insn::raw(&[rex, 0x89, modrm, 0, 0, 0, 0]));
+                if bits == 16 {
+                    self.emit_insn(&Insn::raw(&[0x66]));
                 }
+                self.emit_rex_if_used(bits == 64, *s, 0, 0, bits == 8 && *s >= 4);
+                let modrm = 0x05 | ((s & 7) << 3);
+                let opcode = if bits == 8 { 0x88 } else { 0x89 };
+                self.emit_insn(&Insn::raw(&[opcode, modrm, 0, 0, 0, 0]));
                 let pos = self.pos() - 4;
                 self.push_asm_symdisp_rel(pos, sym);
                 return;
@@ -1002,11 +1126,8 @@ impl Codegen {
             if bits == 16 {
                 self.emit_insn(&Insn::raw(&[0x66]));
             }
-            self.emit_insn(&Insn::raw(&[
-                Self::rex(w, *s, index.unwrap_or(0), *base),
-                0x0F,
-                opcode,
-            ]));
+            self.emit_rex_if_used(w, *s, index.unwrap_or(0), *base, false);
+            self.emit_insn(&Insn::raw(&[0x0F, opcode]));
             self.emit_asm_modrm_mem_only(*s, *disp, *base, *index, *scale);
         } else {
             self.asm_reject("unsupported movnt operand pattern");
@@ -1367,7 +1488,8 @@ impl Codegen {
                 index,
                 scale,
             } => {
-                self.emit_insn(&Insn::raw(&[Self::rex(false, 0, index.unwrap_or(0), *base), 0xFF]));
+                self.emit_rex_if_used(false, 0, index.unwrap_or(0), *base, false);
+                self.emit_insn(&Insn::raw(&[0xFF]));
                 self.emit_asm_modrm_mem_only(6, *disp, *base, *index, *scale);
             },
             AsmOperand::SegMem {
@@ -1378,16 +1500,14 @@ impl Codegen {
                 scale,
             } => {
                 let (_code, pfx) = Self::seg_meta(*seg);
-                self.emit_insn(&Insn::raw(&[
-                    pfx,
-                    Self::rex(false, 0, index.unwrap_or(0), *base),
-                    0xFF,
-                ]));
+                self.emit_insn(&Insn::raw(&[pfx]));
+                self.emit_rex_if_used(false, 0, index.unwrap_or(0), *base, false);
+                self.emit_insn(&Insn::raw(&[0xFF]));
                 self.emit_asm_modrm_mem_only(6, *disp, *base, *index, *scale);
             },
             AsmOperand::SymDisp(sym, _) => {
-                // push sym(%rip): FF 35 disp32
-                self.emit_insn(&Insn::raw(&[Self::rex(false, 0, 0, 0), 0xFF, 0x35]));
+                // push sym(%rip): FF 35 disp32（RIP 相对无寄存器操作数，不需要 REX）
+                self.emit_insn(&Insn::raw(&[0xFF, 0x35]));
                 self.emit_insn(&Insn::raw(&[0x00, 0x00, 0x00, 0x00]));
                 let pos = self.pos() - 4;
                 self.push_asm_symdisp_rel(pos, sym);
@@ -1414,7 +1534,8 @@ impl Codegen {
             if bits == 16 {
                 self.emit_insn(&Insn::raw(&[0x66]));
             }
-            self.emit_insn(&Insn::raw(&[Self::rex(w, src, 0, 0), store_op]));
+            self.emit_rex_if_used(w, src, 0, 0, bits == 8 && src >= 4);
+            self.emit_insn(&Insn::raw(&[store_op]));
             self.emit_asm_modrm_mem_only(src, disp, ASM_BASE_RIP, None, 1);
             return;
         }
@@ -1423,7 +1544,7 @@ impl Codegen {
         if bits == 16 {
             self.emit_insn(&Insn::raw(&[0x66]));
         }
-        self.emit_insn(&Insn::raw(&[Self::rex(w, src, index.unwrap_or(0), base)]));
+        self.emit_rex_if_used(w, src, index.unwrap_or(0), base, bits == 8 && src >= 4);
         self.emit_insn(&Insn::raw(&[store_op]));
         let mut modrm = (src & 7) << 3;
         if !need_disp && disp == 0 {
@@ -1476,7 +1597,7 @@ impl Codegen {
             let _ = opcode;
         } else if bits == 16 {
             self.emit_insn(&Insn::raw(&[0x66]));
-            self.emit_insn(&Insn::raw(&[Self::rex(w, 0, index.unwrap_or(0), base)]));
+            self.emit_rex_if_used(w, 0, index.unwrap_or(0), base, false);
             self.emit_insn(&Insn::raw(&[opcode]));
         }
     }
@@ -1520,11 +1641,8 @@ impl Codegen {
             scale,
         } = op
         {
-            self.emit_insn(&Insn::raw(&[
-                Self::rex(false, 0, index.unwrap_or(0), *base),
-                0x0F,
-                0x01,
-            ]));
+            self.emit_rex_if_used(false, 0, index.unwrap_or(0), *base, false);
+            self.emit_insn(&Insn::raw(&[0x0F, 0x01]));
             self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
         } else if let AsmOperand::SegMem {
             seg,
@@ -1535,12 +1653,9 @@ impl Codegen {
         } = op
         {
             let (_code, pfx) = Self::seg_meta(*seg);
-            self.emit_insn(&Insn::raw(&[
-                pfx,
-                Self::rex(false, 0, index.unwrap_or(0), *base),
-                0x0F,
-                0x01,
-            ]));
+            self.emit_insn(&Insn::raw(&[pfx]));
+            self.emit_rex_if_used(false, 0, index.unwrap_or(0), *base, false);
+            self.emit_insn(&Insn::raw(&[0x0F, 0x01]));
             self.emit_asm_modrm_mem_only(ext, *disp, *base, *index, *scale);
         } else if let AsmOperand::SymDisp(sym, _) = op {
             // sys mem sym(%rip): 0F 01 /ext + disp32

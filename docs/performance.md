@@ -72,3 +72,89 @@ T_dcc = T_gcc / (S_macro * S_header * S_type * S_opt * S_dbg * S_codegen * S_io)
 | 二进制大小 (a.out) | 跟 GCC 同档 | CI artifact |
 | 错误诊断 LOC | 每条 < 200 字符 | `tests/errors.rs` snapshot；码表 [diagnostics.md](./diagnostics.md) |
 | 自举差 (dcc1 vs dcc2 字节差) | = 0 | CI diff |
+
+### 本轮实测 (2026-11-25, R=15, `--check`)
+
+基线写入 `scripts/baselines/perf.json`（raw: `perf_raw/20261125T184402`）后，在同一构建树、
+同一冻结配置上以 `--check` 复跑 15 轮；判据为 median 比率 + 成对符号检验，RSS 逐档核对。
+
+| 编译单元 | -O0 (ms) | -O1 (ms) | -O2 (ms) |
+|----------|---------:|---------:|---------:|
+| fs/open.i | 2789.4 | 2899.4 | 4539.5 |
+| kernel/sched/core.i | —（该档不可编译） | 8883.6 | 21901.2 |
+| kernel/sched/fair.i | 5674.5 | 6305.5 | 14243.8 |
+| mm/memory.i | — | 4978.8 | 15123.5 |
+| mm/page_alloc.i | 3947.5 | 4427.9 | 9405.5 |
+| net/core/dev.i | — | — | 27120.7 |
+
+14 个可比档全部 PASS：median 比率 0.992–1.016，符号检验 p 0.035–1.000，RSS 偏差 < 0.1%。
+4 个 `-O0` 档因 `impossible constraint in 'asm'`（`i` 立即数约束绑到非常量，详见
+`errors.tsv`）不可编译——基线与本轮一致，按判据跳过。结论：`PASS: 性能基线未退化`
+（`PERF_CHECK2_RC=0`，raw: `perf_raw/check-20261125T192814`）。
+
+### 本轮实测 (2026-11-26, R=15, `--write` → `--check`)
+
+`void *` 步长修复（报告 §8.18）把编译器换成了新的冻结产物（sha256 `4f9cd194…`），基线因此
+重建：先 `--write` 冻结 15 轮（raw: `perf_raw/20261126T101223`，`config_sha256 fdc6ac16…`
+与上一版一致，说明构建配置未动），紧接着在同一构建树、同一机器状态上 `--check` 复跑 15 轮
+（raw: `perf_raw/check-20261126T110112`），判据同前。
+
+| 编译单元 | -O0 (ms) | -O1 (ms) | -O2 (ms) |
+|----------|---------:|---------:|---------:|
+| fs/open.i | 2851.5 | 2987.8 | 4676.1 |
+| kernel/sched/core.i | — | 9032.6 | 22714.7 |
+| kernel/sched/fair.i | 5768.1 | 6503.9 | 14655.0 |
+| mm/memory.i | — | 5062.4 | 15500.2 |
+| mm/page_alloc.i | 4011.1 | 4517.3 | 9671.4 |
+| net/core/dev.i | — | — | 27728.4 |
+
+14 个可比档全部 PASS：median 比率 0.976–1.001，符号检验 p 0.001–1.000，RSS 最大偏差 3.1%
+（`fair.i -O0` 从 574 MB 降到 556 MB）。4 个不可编译档（`core`/`memory`/`dev` 的 `-O0`
+与 `dev` 的 `-O1`）与上一轮相同，按判据 SKIP。结论：`PASS: 性能基线未退化`
+（`CHECK_RC=0`）。
+
+`--audit-cc1` 收口与 #127 重链（报告 §8.21）之后，同一冻结 dcc（`bin/dcc-kernel`，md5
+`5468af9f…`）又在空载机器上复跑一轮 `--check`（R=15，raw:
+`perf_raw/check-20261126T172419`）：14 个可比档 median 比率 ×0.977–×0.998（全部快于
+基线），RSS 最大偏差 0.54%，4 个不可编译档与基线完全一致。结论同上：
+`PASS: 性能基线未退化`（`CHECK_RC=0`）。
+
+### §9 收尾审计的用户态读数（2026-11-26/27）
+
+**torture 60 的 `-O2/-O0` 比**（R=3，取中位；`scripts/torture_ratio.sh`）：final
+1006 ms → 1084 ms = **×1.08**，HEAD（`7f9794b8`）3968 ms → 4045 ms = ×1.02。两腿都远低于
+§9 的 2.3× 门。注意总时间不能跨二进制比较：HEAD 参考二进制 90 MB（带 debuginfo），
+60 个进程的启动开销把总时间抬高约 3 倍；能比的是比值。
+
+**分配器份额**（`perf record -e cpu-clock`，`-s comm,symbol` 的 dcc self-time 归属，R=20）。
+这是 §2.1 两个 KPI 的实测值，两种语料口径差 20–50 倍，判据必须按内核 TU 口径读：
+
+| 语料 | 二进制 | malloc 家族 | clone+drop |
+|---|---|---:|---:|
+| torture60，逐进程 | HEAD | 1.20%（user 4.20%） | 0.05%（0.18%） |
+| torture60，逐进程 | final | 2.83%（8.48%） | 0.51%（1.54%） |
+| torture60，单进程批 | HEAD | 0.64%（2.23%） | 0.03%（0.10%） |
+| torture60，单进程批 | final | 2.39%（5.70%） | 0.49%（1.18%） |
+| `fs/open.i -O2`×3 | HEAD | **51.30%**（53.82%） | 10.86%（11.39%） |
+| `fs/open.i -O2`×3 | final | **52.28%**（54.28%） | **11.40%**（11.83%） |
+
+按内核 TU 口径，两个 KPI（≤18% / ≤5%）**未达标**，且重构前后基本未动。另需说明：§2.1/§5.13
+引用的「现状 27%/11%」是 perf 报告第一/第三行（`SipHasher::write` 27.87%、`do_user_addr_fault`
+10.84%）的误读，同一文件里真实 malloc 家族只有 0.53 pts、clone+drop 0.06 pts（报告 §8.23.4）；
+真实起点按内核 TU 口径是 51%/11%。
+
+W11–W16 实际拿到的是「`_int_malloc` 单次成本」的改善（同为 `fs/open.i`，move 腿
+7 578 样本 → clone 腿 2 696）与总体 ×1.018–×1.048 CPU，不是份额。要降份额需 arena +
+`Type` interning，已作为后续工作项写入方案 §9.1.1/§9.1.2。
+
+**启动门禁**：gate 档（未压缩 cpio）在 #127 上 87 s 到达 `/init`，无 stack guard page/panic
+（`1 passed, 0 skipped, 0 failed`）；target 档（`debug_pagealloc=on` + gzip initramfs）在 #127
+上 90 s 到达 `/init`，init 依次打印 `proc`/`sys`/`uname` 后正常 reboot；判据已硬化为
+「必须出现 init 收尾标记」（报告中 §8.23.2 记录了第一次因陈旧 initramfs 而假 PASS 的教训）。
+
+**kselftest**：#127 上 8 个 collection 串行复跑，栈类 crash 为零。完成的 7 个共 **55 ok / 1 not ok**，
+唯一失败是 `breakpoints/step_after_suspend_test # exit=1`，与 #126 逐字相同，已定性为上游
+qemu/KVM 环境问题。rseq 在 2 vCPU 上 scale-bound：三次尝试（`-o 1200` / `-o 3300` / `-o 4800`）
+分别被切在 test 2 / test 6 的 1 967 of 2 048 / test 2，最好的那轮 5 ok / 0 not ok；其 test 9
+另撞上游 `kernel/entry/common.c` 锁递归缺陷（`f8184588`，未在本树），属环境事实而非编译器
+产出（报告 §8.23.6）。

@@ -196,6 +196,7 @@ impl Codegen {
             + self.pending_func_rels.len()
             + self.pending_func_addr_rels.len()
             + self.pending_code_rels.len()
+            + self.pending_asm_abs32_rels.len()
             + self.pending_tls_rels.len()
             + self.pending_data64_rels.len()
             + self.pending_data_textlabel_rels.len()
@@ -3042,8 +3043,9 @@ impl Codegen {
                 assert!(
                     !Self::value_is_whole_copy(&g.ty),
                     "emit_global_store: `{name}` ({} B, 装不进一个寄存器) 被当成标量存入；\
-                     必须整块拷贝（AggDst::Global）",
-                    g.size
+                     必须整块拷贝（AggDst::Global） [func={}]",
+                    g.size,
+                    self.current_func_name
                 );
             }
         }
@@ -3336,6 +3338,21 @@ impl Codegen {
         self.sret_site_log.push((cur, size, loc.file(), loc.line()));
         self.sret_watermark = cur + padded;
         let off = self.sret_region_base - cur - padded;
+        // W31：分配后的最低字节必须在 `%r13` 之下。`sret_region_base` 来自解算
+        // （`-(hdr+var_bytes)-late_band_bytes`），帧未解算时它是 0；无论哪种，一个
+        // 非零请求都必须落到负数偏移。若这里出现 `off >= 0`，说明 `max_sret_bytes`
+        // 的静态扫描漏了站点、或 `sret_region_base` 被谁挪到了帧顶之上 —— 那会让
+        // 物化槽压到最后一个 temp 槽/帧头（`%r13+0` 是保存的 r13 自己）。
+        // 0 字节请求（GNU 空 struct）本来就不产生槽，不参与本断言。
+        assert!(
+            padded == 0 || off < 0,
+            "sret/物化槽 offset={off}（请求 {size}B，padded={padded}B）没有落在 %r13 之下：\
+             sret_region_base={} 水位={}（函数 {}）—— 静态扫描漏了一项，槽会压到帧头/最后一个 \
+             temp 槽上",
+            self.sret_region_base,
+            cur,
+            self.current_func_name
+        );
         if std::env::var_os("DCC_TRACE_SRET").is_some() {
             eprintln!(
                 "[sret] off={} size={} water={}->{} at {}:{}",

@@ -428,12 +428,15 @@ impl Codegen {
                 } else {
                     (l, r)
                 };
+                // `sizeof(void)` == 1（GCC/Clang 口径），而 `Type::Void.size()` 是 0；
+                // 夹到 1 才能让 `void *p; p + n / p - n` 按字节缩放，与 increment.rs
+                // 的自增步长同一口径。
                 let l_inner = match l.ty() {
-                    Type::Ptr(ref t) | Type::Array(ref t, _) => Some(t.size()),
+                    Type::Ptr(ref t) | Type::Array(ref t, _) => Some(t.size().max(1)),
                     _ => None,
                 };
                 let r_inner = match r.ty() {
-                    Type::Ptr(ref t) | Type::Array(ref t, _) => Some(t.size()),
+                    Type::Ptr(ref t) | Type::Array(ref t, _) => Some(t.size().max(1)),
                     _ => None,
                 };
                 let is_ptr_sub = matches!(op, BinOp::Sub) && l_inner.is_some() && r_inner.is_some();
@@ -722,6 +725,11 @@ impl Codegen {
                         ),
                         "spill_slot_depth_* 的推进表漏了一种抬高 expr_depth 的形态",
                     );
+                    // W29：报告之后**必须返回**。旧代码继续往下算 `temp_slot(depth)`，
+                    // 而此时 depth 已经越界（`temp_slots == 0` 时 `temp_slot(0)` 恰好等于
+                    // 变量区首槽/最后一个 temp 槽），等于在已经判定「规划漏项」之后
+                    // 仍按一个错误地址写值 —— 错值会盖掉别人的槽，比编译失败难查得多。
+                    return;
                 }
                 let slot_off = self.frame_layout.temp_slot(self.expr_depth as i64);
                 // 尝试使用被调用者保存寄存器代替帧槽 (减少内存访问).
@@ -3713,6 +3721,43 @@ impl Codegen {
             Expr::StmtExpr { block, .. } => {
                 // 语句表达式 ({...}): 执行块内语句, 最后表达式值留在 dst
                 let items = &block.items;
+                // 本表达式内部的 sret/物化槽在出口即死：不归还就是**叠进**外层。
+                //
+                // 帧预算的静态扫描按峰值记账（`sret_bytes_expr` 的 `StmtExpr` 臂取
+                // 本块的最大值），而发射期是同一个单调水位 —— 一个实参列表里连着
+                // 几个内联出来的 `({ switch (k) … })`（每个自带 16B 选择子槽 + 8B
+                // 范围低位槽）就会把水位推到预算之外，E1128 当场报。同
+                // `gen_cond_jump_to` 那条先例：只动水位、不移一条指令。
+                // `StmtExpr` 的聚合结果本身就是这个区域里的物化槽（地址要活到外层），
+                // 所以聚合结果不回收。
+                let sret_mark = if crate::opt::inline_expr_static_enabled()
+                    && !matches!(e.ty(), Type::Struct(..) | Type::Union(..))
+                {
+                    Some(self.save_sret_watermark())
+                } else {
+                    None
+                };
+                // 块内直接或嵌套声明的 VLA 在 `({...})` 出口必须归还它自己的动态区。
+                //
+                // 不能复用 `emit_vla_restore`（那条把 `%rsp` 拉回**帧底**）：语句表达式
+                // 外侧可能还有活着的 VLA（`int a[n]; t = ({ int b[n]; ... }); a[t];`），
+                // 拉回帧底会连 `a` 的数据区一起扔掉，之后对 `a` 的读写落到已被后续
+                // 分配复用的栈上。这里存/取的是**进入本表达式时的 `%rsp`**，所以只丢弃
+                // 本表达式内部 `gen_vla_alloc` 的 `sub %rsp`（与 GCC 的块作用域生命周期
+                // 一致）。
+                //
+                // 失效形态不是错值而是**静默爆栈**：`for (k...) { int t = ({ int v[k%3+1];
+                // v[0]; }); }` 每次迭代都 `sub %rsp` 而不归还，300 万次迭代后 SIGSEGV
+                // （实测 rc=139，gcc 同源 rc=0）。
+                let vla_rsp_slot = if crate::opt::inline_expr_static_enabled()
+                    && Self::block_contains_vla(&block.items)
+                {
+                    let slot = self.alloc_sret_slot(8);
+                    self.store_stack(4, slot); // mov %rsp, [%r13+slot]
+                    Some(slot)
+                } else {
+                    None
+                };
                 let cleanup_base = self.begin_cleanup_scope();
                 // static local 的可见性也是块作用域的。这里是 `gen_block_items`
                 // 在语句表达式上的那份副本, 两端必须与它同步。
@@ -3843,7 +3888,19 @@ impl Codegen {
                                     {
                                         self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
                                     }
-                                    self.mov_to_stack(0, &v.name.name);
+                                    // 与 `gen_block_item` / 顶层声明同一个落槽入口：
+                                    // `__int128` 是 16 字节对象（rdx:rax），`mov_to_stack`
+                                    // 只写低半 —— 内联展开出的
+                                    // `({ __int128 k = (__int128)0; switch (k) … })`
+                                    // 于是拿栈残值当高半，选择子永远走 default。
+                                    // 挂在 W36 开关上：关侧回到旧发射（W33–W35 的 A/B 基准）。
+                                    if crate::opt::inline_expr_static_enabled()
+                                        && matches!(&v.ty, Type::Int128 | Type::UInt128)
+                                    {
+                                        self.store_int128_value(&v.name.name, &init_ty, true);
+                                    } else {
+                                        self.mov_to_stack(0, &v.name.name);
+                                    }
                                 }
                             }
                         },
@@ -3870,8 +3927,24 @@ impl Codegen {
                 } else {
                     self.end_cleanup_scope(cleanup_base);
                 }
+                // VLA 的归还放在**值已经落定之后**：`load_stack` 取的是帧槽，
+                // `alloc_sret_slot` 的槽位不受 `%rsp` 变化影响，dst 也不会被
+                // `mov %r11, %rsp` 碰（r11 在表达式求值结束后不再持有活值）。
+                if let Some(slot) = vla_rsp_slot {
+                    self.load_stack(11, slot); // mov r11, [%r13+slot]
+                    self.emit_insn(&Insn::mov_rm_reg(
+                        crate::codegen::shared::asm_operand::Width::B64,
+                        4,
+                        11,
+                    )); // mov %r11, %rsp
+                }
                 // 语句表达式也是一个块作用域: static 绑定同样要还原。
                 self.pop_static_scope();
+                // 本表达式内部发的槽（switch 选择子、cleanup 护送槽、VLA 的 %rsp 槽…）
+                // 到这里全部死亡：归还水位，兄弟表达式（下一个实参）才能复用。
+                if let Some(mark) = sret_mark {
+                    self.restore_sret_watermark(mark);
+                }
             },
             Expr::Cast { ty, e, .. } => {
                 // 单一入口：本 arm 曾是 `gen_expr_cast` 的逐字副本。此处模式

@@ -441,6 +441,8 @@ mod tests {
             as_options: vec![],
             m32: false,
             m16: false,
+            // `-mregparm` 加入 `Config` 后夹具跟着补齐（只补字段，不改用例语义）。
+            mregparm: None,
             parallel_codegen: false,
             jobs: None,
             permissive: false,

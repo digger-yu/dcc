@@ -167,11 +167,26 @@ pub struct Target {
     pub align_jumps: u32,
     /// -falign-functions=N: 函数入口对齐边界 (2 的幂, 0=后端默认 1)
     pub align_functions: u32,
+    /// `-m16`：i386 机器模型 + `.code16gcc` 指令流（见 docs/x86-16-backend-plan.md）。
+    ///
+    /// 语义不是「8086 程序」：指针/`long`/栈槽/near call 全是 32 位，只有**代码宽度**
+    /// 是 16 位 —— 默认操作数 16、32 位操作加 `0x66`；默认地址 16、32 位寻址加 `0x67`。
+    pub code16: bool,
+    /// `-mregparm=N`（0..=3）。`code16` 默认 3，与内核 `REALMODE_CFLAGS` 一致；
+    /// 其他 target 保持 0（参数全走栈），不改变既有 ABI。
+    pub regparm: u8,
+    /// x86 ISA 级别：3 = i386（禁 cmov/bswap 等新指令）。非 x86-16 时为 0（不设限）。
+    pub isa_level: u8,
 }
 
 impl Target {
     pub fn resolve(t: &TargetTriple) -> Self {
+        // `-m16` 选择的是 ILP32 数据模型 + i386 机器模型（D2/D5）：
+        // 指针/long/size_t 都是 4 字节，栈槽与 near call 也是 32 位，
+        // 只有指令流的默认操作数/地址宽度是 16 位（由 codegen 的 code16 发射器处理）。
+        let x86_16 = t.arch == Arch::X86_64 && t.x86_bits == 16;
         let (ptr_size, long_size, int_size, llong_size, endian, callee_save) = match t.arch {
+            Arch::X86_64 if x86_16 => (4, 4, 4, 8, Endian::Little, CalleeSave::SysV),
             Arch::X86_64 => (8, 8, 4, 8, Endian::Little, CalleeSave::SysV),
             Arch::AArch64 => (8, 8, 4, 8, Endian::Little, CalleeSave::AAPCS64),
             Arch::RiscV64 => (8, 8, 4, 8, Endian::Little, CalleeSave::SysV),
@@ -194,6 +209,9 @@ impl Target {
         //   - long double: 8 字节对齐 (= double 大小)
         let (ptr_align, int_align, long_align, llong_align, double_align, long_double_align) =
             match t.arch {
+                // i386 psABI：long/double/long long 都是 4 字节对齐，
+                // long double (12B) 也是 4 字节对齐。
+                Arch::X86_64 if x86_16 => (4, 4, 4, 4, 4, 4),
                 Arch::X86_64 => (8, 4, 8, 8, 8, 16),
                 Arch::AArch64 => (8, 4, 8, 8, 8, 16),
                 Arch::RiscV64 => (8, 4, 8, 8, 8, 16),
@@ -229,9 +247,9 @@ impl Target {
             double_align,
             long_double_align,
             is_linux: matches!(t.os, Os::Linux | Os::Freestanding),
-            red_zone: is_x86_64,
+            red_zone: is_x86_64 && !x86_16,
             frame_pointer: false,
-            sse: is_x86_64,
+            sse: is_x86_64 && !x86_16,
             kernel_code_model: false,
             auto_var_init_zero: false,
             fp_int_builtin_inexact: true,
@@ -287,6 +305,9 @@ impl Target {
             align_loops: 0,
             align_jumps: 0,
             align_functions: 0,
+            code16: x86_16,
+            regparm: if x86_16 { 3 } else { 0 },
+            isa_level: if x86_16 { 3 } else { 0 },
         }
     }
 
@@ -656,6 +677,95 @@ impl Target {
     pub fn is_big_endian(&self) -> bool {
         matches!(self.endian, Endian::Big)
     }
+}
+
+// ============================================================================
+// 数据模型 (ILP32 / LP64) —— 线程局部作用域守卫
+// ============================================================================
+
+/// 基本类型尺寸/对齐的数据模型。
+///
+/// 为什么是线程局部环境态而不是给 `Type::size()` 加参数：`Type::size/align` 有
+/// 数百个调用点（parser 的 struct 布局、const_eval、SSA、四个后端），全量传参侵入
+/// 过大且容易漏。方案 D5 因此用「作用域守卫 + 线程局部」：默认 [`DataModel::LP64`]
+/// 保持所有既有 target 的产物不变，只有 `-m16` 的编译入口进入 [`DataModel::I386`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataModel {
+    /// 指针 / 函数指针字节数
+    pub ptr: u8,
+    /// `long` / `unsigned long` 字节数（对齐同值）
+    pub long: u8,
+    /// `long long` / `unsigned long long` 字节数
+    pub long_long: u8,
+    /// `long long` / `double` 对齐
+    pub long_long_align: u8,
+    /// `double` 对齐
+    pub double_align: u8,
+    /// `long double` 字节数
+    pub long_double: u8,
+    /// `long double` 对齐
+    pub long_double_align: u8,
+}
+
+impl DataModel {
+    /// LP64（x86_64 / aarch64 / riscv64 / mips64 的现状，也是默认值）。
+    pub const LP64: DataModel = DataModel {
+        ptr: 8,
+        long: 8,
+        long_long: 8,
+        long_long_align: 8,
+        double_align: 8,
+        long_double: 16,
+        long_double_align: 16,
+    };
+    /// i386 psABI（`-m16` / 未来的 `-m32`）。
+    pub const I386: DataModel = DataModel {
+        ptr: 4,
+        long: 4,
+        long_long: 8,
+        long_long_align: 4,
+        double_align: 4,
+        long_double: 12,
+        long_double_align: 4,
+    };
+
+    pub fn is_lp64(&self) -> bool {
+        self.ptr == 8 && self.long == 8
+    }
+}
+
+thread_local! {
+    /// 当前线程生效的数据模型。默认 LP64，与改动前逐字节一致。
+    static ACTIVE_DATA_MODEL: std::cell::Cell<DataModel> =
+        const { std::cell::Cell::new(DataModel::LP64) };
+}
+
+/// 当前线程的数据模型。
+#[inline]
+pub fn active_data_model() -> DataModel {
+    ACTIVE_DATA_MODEL.with(|c| c.get())
+}
+
+/// 作用域守卫：`Drop` 时恢复进入前的数据模型（可嵌套）。
+pub struct DataModelGuard(DataModel);
+
+impl Drop for DataModelGuard {
+    fn drop(&mut self) {
+        ACTIVE_DATA_MODEL.with(|c| c.set(self.0));
+    }
+}
+
+/// 进入指定数据模型，返回恢复守卫。
+#[must_use]
+pub fn enter_data_model(dm: DataModel) -> DataModelGuard {
+    let prev = ACTIVE_DATA_MODEL.with(|c| c.replace(dm));
+    DataModelGuard(prev)
+}
+
+/// 在指定数据模型下执行 `f`（覆盖预处理 → 解析 → 优化 → 代码生成的整条链）。
+pub fn with_data_model<R>(dm: DataModel, f: impl FnOnce() -> R) -> R {
+    let _guard = enter_data_model(dm);
+    f()
 }
 
 #[cfg(test)]

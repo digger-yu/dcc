@@ -1969,20 +1969,15 @@ impl Codegen {
                             {
                                 self.emit_implicit_float_to_int(0, &init_ty, &v.ty);
                             }
-                            // D7: `__int128` 是 16 字节对象，且 dcc 的值模型把它
-                            // 按 rdx:rax 双寄存器交付。`mov_to_stack` 对任何
-                            // sz >= 8 都只写一个 8 字节 store，于是高半从未落槽：
-                            // 循环体内 `__int128 v = va_arg(...)` 后的 `v >> 64`
-                            // 读到的是栈残值（实测三次迭代全部返回同一个个值）。
-                            // 只在“目标与源都是 128 位整型值”时补高半 store，
-                            // 避开 float→__int128 转换只备 rax 的情形。
-                            let store_hi = matches!(&v.ty, Type::Int128 | Type::UInt128)
-                                && matches!(&init_ty, Type::Int128 | Type::UInt128)
-                                && !self.homes.contains_key(&v.name.name);
-                            self.mov_to_stack(0, &v.name.name);
-                            if store_hi {
-                                let off = self.var_offset(&v.name.name);
-                                self.store_stack(2, off + 8); // rdx = 高 8 字节
+                            // D7: `__int128` 是 16 字节对象，值通道是 rdx:rax。
+                            // 落槽走**唯一**入口 `store_int128_value`（三处声明发射点共用）。
+                            // `extend_narrow=false`：本路径保持历史口径（只落低半），
+                            // W33–W35 的逐字节 A/B 认的就是它；语义层的 `Cast` 已让
+                            // 绝大多数初始化器成为 128 位源（那时高半照存）。
+                            if matches!(&v.ty, Type::Int128 | Type::UInt128) {
+                                self.store_int128_value(&v.name.name, &init_ty, false);
+                            } else {
+                                self.mov_to_stack(0, &v.name.name);
                             }
                         }
                     }

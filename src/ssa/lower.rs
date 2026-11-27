@@ -299,11 +299,17 @@ pub(super) fn lower_lvalue(
 }
 
 /// 递归收集 block 中所有 Decl::Var 的变量名
+///
+/// `regnames` 收集**用户显式写的寄存器家**（`register ... asm("dx")`）：SSA 重建
+/// 不保留它（`rebuild.rs` 把 `register_name` 清空，只有 GP 池号会在
+/// `apply_bindings` 里补回），所以这张表是 `build_ssa` 拒收整个函数的判据载体 ——
+/// 见 `Function::local_register_names`。
 pub(super) fn collect_local_decls(
     items: &[BlockItem],
     out: &mut OrderedNameSet,
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
 ) {
     for item in items {
         match item {
@@ -313,9 +319,14 @@ pub(super) fn collect_local_decls(
                     out.insert(v.name.name.clone());
                     types.insert(v.name.name.clone(), v.ty.clone());
                     quals.insert(v.name.name.clone(), v.quals);
+                    // 显式寄存器家是用户写死的 ABI 约定，不是分配结果：记下来，
+                    // `build_ssa` 据此把整个函数留在 AST 通路上（那条通路正确发射）。
+                    if let Some(rn) = &v.register_name {
+                        regnames.insert(v.name.name.clone(), rn.clone());
+                    }
                 }
             },
-            BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals),
+            BlockItem::Stmt(s) => collect_local_decls_stmt(s, out, types, quals, regnames),
             _ => {},
         }
     }
@@ -326,50 +337,178 @@ fn collect_local_decls_stmt(
     out: &mut OrderedNameSet,
     types: &mut HashMap<String, Type>,
     quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
 ) {
     // 本函数必须是**穷举**的: `is_local_object` 以 `original_locals` 为「局部」的唯一真源,
     // 漏掉任何一个可以携带声明的语句形态, 就会把该形态里声明的局部变量误判为文件
     // 作用域对象 (写它时变成 `*(&name) = v`, 后端找不到该符号即报 E1103)。
     // 故这里不写 `_ => {}` 兼容分支: 新增 `Stmt` 形态时本函数会编译失败, 强制同步。
+    //
+    // W40：**表达式位置也能带声明** —— `({ int t; … })` 的块就挂在 `Expr::StmtExpr`
+    // 上。旧口径把 `Stmt::Expr` / `Return` / `for` 的条件与步进一律当「纯值」，于是
+    // 语句表达式里的声明既不在 `original_locals` 里、也不在 `local_types` 里；一旦该
+    // 函数进 SSA（W40 解锁 StmtExpr 之后），重建会把这些名字按隐式 `int` 处理。
     match s {
-        Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals),
-        Stmt::If { then_, else_, .. } => {
-            collect_local_decls_stmt(then_, out, types, quals);
+        Stmt::Block { b, .. } => collect_local_decls(&b.items, out, types, quals, regnames),
+        Stmt::If {
+            cond, then_, else_, ..
+        } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_stmt(then_, out, types, quals, regnames);
             if let Some(e) = else_ {
-                collect_local_decls_stmt(e, out, types, quals);
+                collect_local_decls_stmt(e, out, types, quals, regnames);
             }
         },
         // `for (int i = 0; ...)` 的声明藏在 init 语句里, 与 body 同等重要。
-        Stmt::For { init, body, .. } => {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
             if let Some(i) = init {
-                collect_local_decls_stmt(i, out, types, quals);
+                collect_local_decls_stmt(i, out, types, quals, regnames);
             }
-            collect_local_decls_stmt(body, out, types, quals);
+            if let Some(c) = cond {
+                collect_local_decls_expr(c, out, types, quals, regnames);
+            }
+            if let Some(st) = step {
+                collect_local_decls_expr(st, out, types, quals, regnames);
+            }
+            collect_local_decls_stmt(body, out, types, quals, regnames);
         },
-        Stmt::While { body, .. } | Stmt::Do { body, .. } => {
-            collect_local_decls_stmt(body, out, types, quals);
+        Stmt::While { cond, body, .. } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_stmt(body, out, types, quals, regnames);
         },
-        Stmt::Switch { cases, .. } => {
+        Stmt::Do { body, cond, .. } => {
+            collect_local_decls_stmt(body, out, types, quals, regnames);
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+        },
+        Stmt::Switch {
+            expr,
+            cases,
+            prelude,
+            ..
+        } => {
+            collect_local_decls_expr(expr, out, types, quals, regnames);
+            collect_local_decls(prelude, out, types, quals, regnames);
             for c in cases {
-                collect_local_decls(&c.body.items, out, types, quals);
+                collect_local_decls(&c.body.items, out, types, quals, regnames);
             }
         },
         Stmt::Label { stmt, .. } => {
-            collect_local_decls_stmt(stmt, out, types, quals);
+            collect_local_decls_stmt(stmt, out, types, quals, regnames);
         },
-        // 以下形态不可能包含声明: 只读取值 / 控制流边 / 本身不嵌入子语句。
-        Stmt::Expr { .. }
-        | Stmt::Return { .. }
+        Stmt::Return { val: Some(e), .. } | Stmt::Expr { e, .. } => {
+            collect_local_decls_expr(e, out, types, quals, regnames);
+        },
+        Stmt::GotoIndirect { expr, .. } => {
+            collect_local_decls_expr(expr, out, types, quals, regnames);
+        },
+        Stmt::AsmGoto {
+            outputs, inputs, ..
+        } => {
+            for x in outputs.iter().chain(inputs.iter()) {
+                collect_local_decls_expr(x, out, types, quals, regnames);
+            }
+        },
+        Stmt::Invoke { call, .. } => collect_local_decls_stmt(call, out, types, quals, regnames),
+        // 以下形态不可能包含声明或子表达式: 控制流边 / 空语句。
+        Stmt::Return { val: None, .. }
         | Stmt::Break { .. }
         | Stmt::Continue { .. }
         | Stmt::Fallthrough { .. }
-        | Stmt::Goto { .. }
-        | Stmt::GotoIndirect { .. }
-        | Stmt::AsmGoto { .. } => {},
-        // C++ 零成本异常: `Invoke` 的 `call` 是一次受保护调用, `EhLandingPad` 是两条
-        // 寄存器交接声明 —— 两者都不携带块级声明, 且含它们的函数走不到本路径
-        // (`is_structured` 已将 EH 形态旁路), 仍显式列出以保持穷举。
-        Stmt::Invoke { .. } | Stmt::EhLandingPad { .. } => {},
+        | Stmt::Goto { .. } => {},
+        // C++ 零成本异常: `EhLandingPad` 是两条寄存器交接声明 —— 不含块级声明, 且
+        // 含它的函数走不到本路径 (`is_structured` 已将 EH 形态旁路), 仍显式列出
+        // 以保持穷举。
+        Stmt::EhLandingPad { .. } => {},
+    }
+}
+
+/// 表达式树里的声明收集（`({ … })` 与它嵌在任何值位置上的形态）。
+///
+/// 与 [`collect_local_decls_stmt`] 同一条穷举纪律：新增 `Expr` 变体时本函数会
+/// 编译失败，强制同步。
+fn collect_local_decls_expr(
+    e: &Expr,
+    out: &mut OrderedNameSet,
+    types: &mut HashMap<String, Type>,
+    quals: &mut HashMap<String, crate::ast::QualifierFlags>,
+    regnames: &mut HashMap<String, String>,
+) {
+    match e {
+        Expr::StmtExpr { block, .. } => {
+            collect_local_decls(&block.items, out, types, quals, regnames)
+        },
+        Expr::Binop { l, r, .. }
+        | Expr::Assign { l, r, .. }
+        | Expr::Comma { l, r, .. }
+        | Expr::Index { arr: l, idx: r, .. } => {
+            collect_local_decls_expr(l, out, types, quals, regnames);
+            collect_local_decls_expr(r, out, types, quals, regnames);
+        },
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            collect_local_decls_expr(cond, out, types, quals, regnames);
+            collect_local_decls_expr(then_, out, types, quals, regnames);
+            collect_local_decls_expr(else_, out, types, quals, regnames);
+        },
+        Expr::Call { callee, args, .. } => {
+            collect_local_decls_expr(callee, out, types, quals, regnames);
+            for a in args {
+                collect_local_decls_expr(a, out, types, quals, regnames);
+            }
+        },
+        Expr::Unary { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::PostInc { e: x, .. }
+        | Expr::PostDec { e: x, .. }
+        | Expr::PreInc { e: x, .. }
+        | Expr::PreDec { e: x, .. }
+        | Expr::Member { expr: x, .. }
+        | Expr::VaArg { ap: x, .. } => collect_local_decls_expr(x, out, types, quals, regnames),
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            for it in inits {
+                match it {
+                    crate::ast::InitItem::Expr(x) => {
+                        collect_local_decls_expr(x, out, types, quals, regnames)
+                    },
+                    crate::ast::InitItem::Designated { value, .. } => {
+                        collect_local_decls_expr(value, out, types, quals, regnames)
+                    },
+                }
+            }
+        },
+        Expr::AsmExpr {
+            outputs, inputs, ..
+        } => {
+            for x in outputs.iter().chain(inputs.iter()) {
+                collect_local_decls_expr(x, out, types, quals, regnames);
+            }
+        },
+        // 无子表达式 / 无块: 常量、名字、类型算子、标签地址。
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Char { .. }
+        | Expr::Ident { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. }
+        | Expr::Offsetof { .. }
+        | Expr::LabelAddr { .. }
+        | Expr::VaArgPack { .. } => {},
     }
 }
 

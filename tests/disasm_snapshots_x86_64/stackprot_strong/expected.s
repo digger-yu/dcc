@@ -112,8 +112,6 @@ ret
 plain:
 push %r13
 mov %rsp,%r13
-sub $0x10,%rsp
 movslq 0x0(%rip),%rax
-add $0x10,%rsp
 pop %r13
 ret

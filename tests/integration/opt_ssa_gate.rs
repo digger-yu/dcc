@@ -2483,18 +2483,41 @@ fn o2_compound_assign_and_decl_init_shapes_expand_under_gate() {
     );
     // 反向对照：调用嵌在 Binop 里（`int v = f(...) + 1;`）两臂都不接
     assert!(calls_in(&on, "decl_init_nested") >= 1, "嵌在更大表达式里的调用被误接了");
-    // 默认档：这两类**默认关**（同轮配对量出来 Lua +1.9% / SQLite +1.4%，而同一二进制的
-    // dup 臂也报 +2.1% ⇒ 不是位置效应；见 `opt.rs::inline_shape_enabled` 的头注释）。
-    // 锁定默认值：否则这个结论会被下一个人当“旧开关”顺手打开。
+    // 默认档：W36 之后**表达式位置的普通 static inline 统一走 `inline_decision`**，
+    // 「`x op= f(...)`」「`T v = f(...)`」这两类调用点默认就展开。
+    //
+    // 旧断言钉的是「`DCC_INLINE_SHAPE` 是唯一入口」那个时代的结论（配对测得 Lua +1.9% /
+    // SQLite +1.4%）。那条结论随统一判决失效：现在 `DCC_INLINE_SHAPE` 仍默认关着（它自己的
+    // 臂在物理上并不比统一判决多开什么），而**展开与否**由 `DCC_INLINE_EXPR_STATIC` 决定。
+    // 所以这里改成钉两端，免得「关掉开关也展开」把回退面弄丢：
+    //   * 默认（`DCC_INLINE_EXPR_STATIC` 未设）⇒ 展开，0 次 call；
+    //   * `DCC_INLINE_EXPR_STATIC=0` ⇒ 回到旧产物（4 次 call，旧结论的参照面）。
     let def_body = harness::dcc_fn_body_at("shape-default", src, "-O2", "commutative_ops");
     let def_calls = def_body
         .lines()
         .filter(|l| l.trim_start().starts_with("call"))
         .filter(|l| l.contains("help_add") || l.contains("help_mul"))
         .count();
+    assert_eq!(
+        def_calls, 0,
+        "W36 之后这两类调用点默认必须展开（统一判决 `inline_decision`）：实得 {def_calls} 次 call\n{def_body}"
+    );
+    let (off_asm, _off_err) = harness::compile_asm_text_with_env(
+        "shape-default-off",
+        src,
+        &["-std=gnu23", "-O2"],
+        &[("DCC_INLINE_EXPR_STATIC", "0")],
+    );
+    let off_default = harness::extract_function_body(&off_asm, "commutative_ops");
+    let off_calls = off_default
+        .lines()
+        .filter(|l| l.trim_start().starts_with("call"))
+        .filter(|l| l.contains("help_add") || l.contains("help_mul"))
+        .count();
     assert!(
-        def_calls >= 4,
-        "op= / 声明初值 两类默认必须关着（实测是负的）：实得 {def_calls} 次 call\n{def_body}"
+        off_calls >= 4,
+        "`DCC_INLINE_EXPR_STATIC=0` 必须回到「这两类不展开」的旧产物（否则 W36 没有回退面）：\
+         实得 {off_calls} 次 call\n{off_default}"
     );
 }
 

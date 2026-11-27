@@ -16,6 +16,10 @@
 #   * 本脚本会 `rm -f` 目标 .o 强制重编，**不要**在正在进行的 kbuild 上跑；
 #   * 每个 (obj, level) 一次单文件 `make -j1`，墙钟里含 kbuild 的依赖检查开销，
 #     所以绝对时间只用于「-O2/-O1 相对比较」，pass 内部耗时看 PASSSTAT 的 ms；
+#   * 跑完会把对象用**默认 CFLAGS** 重编回来（见尾部「恢复默认优化档」）：KCFLAGS
+#     会重写 savedcmd，最后一个档位通常是 -O1；不恢复的话，后续重链会把 -O1 对象
+#     链进 vmlinux（2026-11-26 一次 `--write` 后 `net/core/dev.o` 因 -O1 编不过而
+#     缺失，另 5 个对象停在 -O1）。设 `PERF_PASS_STATS_NO_RESTORE=1` 可跳过恢复；
 #   * 默认对象覆盖面：内存分配 / 调度 / 格式化 / 文件系统 / 网络 / fork / 页分配。
 set -uo pipefail
 
@@ -125,3 +129,24 @@ if [ "${PROF:-0}" = "1" ]; then
 fi
 
 echo "== 墙钟（含 kbuild 开销）: $OUT/timing.tsv"
+
+# ---- 恢复：pass 统计用 KCFLAGS 把对象改成最后一档（通常是 -O1），savedcmd 也被
+# 重写；这里删掉 .o 与 .cmd，让 kbuild 用默认 CFLAGS 重新生成，保证构建树里的对象
+# 与基线档位（-O2）一致，后续重链不会混入 -O1 产物。
+if [ "${PERF_PASS_STATS_NO_RESTORE:-0}" != "1" ]; then
+    echo "== 恢复默认优化档（$BUILD）"
+    restore_bad=0
+    for obj in "${OBJS[@]}"; do
+        d=$(dirname "$obj"); b=$(basename "$obj")
+        rm -f "$BUILD/$obj" "$BUILD/$d/.$b.cmd"
+        rlog="$OUT/restore-$(echo "${obj%.o}" | tr '/' '_').log"
+        if env make -s -C "$KSRC" O="$BUILD" CC="$CC_WRAP" HOSTCC="$HOST_WRAP" \
+                HOSTLD=ld -j1 "$obj" >"$rlog" 2>&1; then
+            echo "   restored $obj"
+        else
+            echo "!! 恢复失败 $obj（日志: $rlog）" >&2
+            restore_bad=$((restore_bad + 1))
+        fi
+    done
+    [ "$restore_bad" -eq 0 ] || { echo "!! $restore_bad 个对象未恢复默认档，构建树不自洽" >&2; exit 1; }
+fi

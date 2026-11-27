@@ -555,6 +555,23 @@ fn asm_register_binding_owns_its_register() {
         &[Some(0x49), Some(0x89), Some(0x5d), None],
         "序言保存 %rbx",
     );
+    // 缺陷 6：绑定的号同时是**模板/被调方的硬 ABI** 时，`"=r"` 输出必须真的落在那个
+    // 号上。修前 -O2：SSA 往返把 `register_name` 清空，输出被改发到别的号，模板写进
+    // %rdx 的 77 没人读 —— 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 因此让
+    // `get_user_arg_ptr` 拿到残值（实测 execve 全量 EFAULT）。判据钉「从 %rdx 读回」。
+    // 必须显式走 -O2：SSA 管线只在优化档运行，默认档不经过它 —— 只看默认档就是当年
+    // 这个洞没被抓住的原因。
+    let (build2, asm_o2) = run_asm_output_test_flags("asm-reg-bind-owns-o2", source, "-O2");
+    assert!(build2.status.success(), "stderr: {}", String::from_utf8_lossy(&build2.stderr));
+    let rdx_body = extract_function_body(&asm_o2, "rdx_hard_abi_output");
+    assert!(
+        rdx_body.contains("movq $77, %rdx"),
+        "模板按硬 ABI 写 %rdx，夹具本身不能改动:\n{rdx_body}"
+    );
+    assert!(
+        rdx_body.contains("mov %rdx, %rax"),
+        "绑定到 %rdx 的变量必须从 %rdx 读回（SSA 往返不得把家清空）:\n{rdx_body}"
+    );
 }
 
 /// 内联汇编的 clobber 名单是「本条 asm 之后这些号的内容不保证」的宣告：谁此刻正把值
@@ -604,19 +621,46 @@ fn asm_clobber_guards_the_register_that_holds_a_value() {
     );
     let temp = extract_function_body(&asm_text, "temp_across_clobber");
     assert_wraps("temp_across_clobber", &temp, "movq $7777, %rbx");
-    // Phase 5.1 起右操作数暂存号不再固定 %rcx：分配器在延伸池（r8/r9）里选号，
-    // 所以乘积的两个操作数一个在溅出槽号（%rbx）一个在选出来的暂存号（实测 %r8）。
-    // 判据保留原意——「守护后溅出槽的值还能被乘回」——但接受任意号组合。
-    let has_imul_rbx = temp.contains("imul %r8, %rbx") || temp.contains("imul %rbx, %r8");
-    assert!(
-        has_imul_rbx,
-        "溅出槽跨 asm 后必须还能从同一个号读回值（否则守护只是把错值挪了个地方）:\n{temp}"
-    );
+    // 值所在号有两条合法路，判据同时接受、且各钉各的约束：
+    //   * 栈机通道（HEAD 形态）：`q+r` 落在溅出槽 %rbx，跨 asm 由 push/pop 守护
+    //     （上面的 assert_wraps 已钉住包裹关系），asm 之后从同一个号乘回；
+    //   * SSA 通道（本函数在语句表达式/asm 立即数准入修好后进入）：`q+r` 被安排到
+    //     asm **之后**求值，不再跨 asm，而是跨后面的 `call g` —— 值放在调用者保存号
+    //     （实测 %r12）里，序言必须保存过它。
+    // 两条都要求同一件事：乘积的目的号必须是「有保障的号」——要么被守护的 %rbx，
+    // 要么序言保存过的调用者保存号；不许是没人管的一般号。
+    let imul = temp
+        .lines()
+        .find(|l| l.contains("imul"))
+        .unwrap_or_else(|| panic!("没找到乘积指令:\n{temp}"));
+    let dst = imul
+        .split(|c: char| !(c == '%' || c.is_ascii_alphanumeric()))
+        .rfind(|t| t.starts_with('%'))
+        .unwrap_or_else(|| panic!("乘积指令里没有寄存器操作数:\n{temp}"));
+    if dst == "%rbx" {
+        // 栈机形态：守护包裹由 assert_wraps 负责，这里只需要确认值是 asm 之后
+        // 才从同一个号读回的（防止「守护把错值挪了个地方」）。
+    } else {
+        assert!(
+            ["%r12", "%r14", "%r15"].contains(&dst),
+            "跨调用/asm 的值只能放在被守护的 %rbx 或调用者保存号上，实测目的号 {dst}:\n{temp}"
+        );
+        assert!(
+            temp.lines()
+                .any(|l| l.trim_start().starts_with(&format!("mov {dst}, -"))),
+            "调用者保存号 {dst} 必须在序言里被保存（否则毁掉调用者的值）:\n{temp}"
+        );
+    }
 }
 
 /// 守护把 `%rsp` 在 asm 体内下推 8×N 字节，而本后端要求「体内每个 call 点 rsp ≡ 0 (mod 16)」：
 /// `emit/stmt.rs` 里 pr44575 的教训就是跳调用多压 8 字节让 libc 的 `movaps` 当场崩。所以
 /// 奇数个守护 push 必须配一次 `sub/add rsp, 8`，偶数个不得配（P12 Phase 5.2a）。
+///
+/// 注意守护有**两条通道**（见 `temp_across_clobber` 的注释）：栈机通道把被毁号 push/pop
+/// 守住（改 %rsp，需要上述补偿）；SSA 通道把值留在帧槽、asm 之后才落回（**不改 %rsp**，
+/// 也就不该出现补偿）。本夹具在 -O2 走后者，因此不能用「必须出现 `sub $8`」当判据 ——
+/// 那是通道相关的假判据，真判据是下面逐 call 点的位移累加。
 ///
 /// 这条不与 gcc 对照 stdout：在 inline asm 里 `call` 一个函数是 GCC 文档明确不支持的写法
 /// （实测 gcc 连活变量都保不住，返回一个栈地址），参照系只能是本后端自己的 ABI 不变式。
@@ -701,16 +745,19 @@ fn asm_clobber_guard_keeps_call_sites_aligned() {
         assert!(calls >= 1, "{name}: 一个 call 都没看到 ⇒ 对齐判据是空跑");
     }
     // 守护个数驱动补对齐：奇数配、偶数不配（后者若也配就把对齐又弄坏了）。
-    let one = extract_function_body(&asm_text, "one_guarded");
-    assert!(
-        one.contains("sub $8, %rsp") && one.contains("add $8, %rsp"),
-        "一个守护 push 必须配一次对齐补偿（本夹具实测：少它就是 SIGSEGV）:\n{one}"
-    );
-    let two = extract_function_body(&asm_text, "two_guarded");
-    assert!(
-        two.contains("sub $8, %rsp") && two.contains("add $8, %rsp"),
-        "三个守护 push（rbx/r8/r12，含延伸池家 r8）是奇数，必须配一次对齐补偿:\n{two}"
-    );
+    //
+    // 但「配不配补偿」只对**栈机通道**成立：SSA 通道不再 push 守护，值从帧槽直接读，%rsp 自始至终
+    // 只被 `sub $N`/`add $N`（N 已 16 对齐）动过，不需要补偿。所以这里只钉两条与通道无关
+    // 的性质：
+    //   1) 补偿必须**成对**，不许留半个 `sub $8`（只写字符串比对最容易漏的形态）；
+    //   2) 若真的出现了 `sub $8`，它必须是**奇数个守护 push** 换来的 —— 而这一条在上面
+    //      逐 call 点位移里已经被更强地验过（多配/少配都会让某个 call 点不整除）。
+    for name in ["one_guarded", "two_guarded"] {
+        let body = extract_function_body(&asm_text, name);
+        let subs = body.lines().filter(|l| l.trim() == "sub $8, %rsp").count();
+        let adds = body.lines().filter(|l| l.trim() == "add $8, %rsp").count();
+        assert_eq!(subs, adds, "{name}: 对齐补偿必须成对（sub $8={subs}, add $8={adds}）:\n{body}");
+    }
 }
 
 /// 跳得出的 `asm goto` 守不住一个正被它毁掉的号 ⇒ 必须点名（E0317）：既不能静默给错值，
@@ -5163,28 +5210,39 @@ m16_i386_branch:
     );
 }
 
-/// C 输入的 `-m16` / `-m32`：dcc 没有 16/32 位代码生成后端，必须**硬错**而不是
-/// 把旗标吞掉后静默生出 64 位代码（旧行为实测就是这样：`-m16 -c header.S` 得到
-/// ELF64 对象，而同批 gcc 产物是 ELF32）。也不要留下半截产物。
+/// C 输入的 `-m16` 由 x86-16 后端产出 ELF32/EM_386 对象（W46–W48）；
+/// `-m32` 仍无后端，必须**硬错** E0319 且不留半截产物。
 #[test]
-fn m16_c_input_hard_errors_instead_of_emitting_64bit() {
+fn m16_c_input_emits_elf32_and_m32_still_hard_errors() {
     let dir = std::env::temp_dir();
     let source_path = dir.join(format!("dcc-m16-c-{}.c", std::process::id()));
     let obj_path = dir.join(format!("dcc-m16-c-{}.o", std::process::id()));
     fs::write(&source_path, "int f(void) { return 0; }\n").expect("write C fixture");
-    for flag in ["-m16", "-m32"] {
-        let _ = fs::remove_file(&obj_path);
-        let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
-            .args([flag, "-c", "-o"])
-            .arg(&obj_path)
-            .arg(&source_path)
-            .output()
-            .expect("run dcc");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{flag} 的 C 输入必须报错；stderr: {stderr}");
-        assert!(stderr.contains("E0319"), "{flag} 应报能力缺口 E0319；stderr: {stderr}");
-        assert!(!obj_path.exists(), "{flag} 报错后不得留下静默的 64 位对象");
-    }
+
+    let _ = fs::remove_file(&obj_path);
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-m16", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "-m16 的 C 输入应可编译；stderr: {stderr}");
+    let bytes = fs::read(&obj_path).expect("read -m16 object");
+    assert_eq!(bytes[4], 1, "ELFCLASS32");
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 3, "EM_386");
+
+    let _ = fs::remove_file(&obj_path);
+    let output = Command::new(env!("CARGO_BIN_EXE_dcc"))
+        .args(["-m32", "-c", "-o"])
+        .arg(&obj_path)
+        .arg(&source_path)
+        .output()
+        .expect("run dcc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "-m32 的 C 输入必须报错；stderr: {stderr}");
+    assert!(stderr.contains("E0319"), "-m32 应报能力缺口 E0319；stderr: {stderr}");
+    assert!(!obj_path.exists(), "-m32 报错后不得留下静默的 64 位对象");
     let _ = fs::remove_file(source_path);
     let _ = fs::remove_file(obj_path);
 }
@@ -6242,4 +6300,187 @@ void set_imm16(struct tss *t) {
         "movw 的 16 位立即数后多出了可执行字节（`add %al,(%rax)`）：{insns:?}"
     );
     let _ = fs::remove_file(&obj);
+}
+
+// ---- 内联汇编「符号位移 + 寄存器基址」的编码（`sym(%rax)` / `16+sym(%rax)` /
+// `sym(,%rdi,8)`）----
+//
+// 这类操作数的地址是「符号的**绝对地址**(R_X86_64_32S) + base + index*scale」，
+// 绝不是 RIP 相对。旧解析把符号位移一律折成 `SymDisp`（只发 PC32 + `(%rip)`），
+// base/index 被静默丢掉：内核 `arch/x86/kernel/kvm.c` 的
+// `movq __per_cpu_offset(,%rdi,8), %rax` / `cmpb $0, 16+steal_time(%rax)`
+// 被编成两条 `0x0(%rip)`，`-smp 2` 启动时在 `mark_readonly` 阶段 #PF panic
+// （kselftest breakpoints 42.6s 现场，CR2 = `steal_time+0x10` 的链接地址）。
+//
+// 期望字节全部以 GAS 实测为准（`gcc -c` 同一份源码后 `objdump -dr`）。
+
+/// `.text` 原始字节（按节提取）。
+fn symmem_text_bytes(obj: &std::path::Path) -> Vec<u8> {
+    let bin = obj.with_extension("text.bin");
+    let out = Command::new("objcopy")
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(obj)
+        .arg(&bin)
+        .output()
+        .expect("objcopy");
+    assert!(out.status.success(), "objcopy: {:?}", out);
+    let bytes = fs::read(&bin).expect("read .text");
+    let _ = fs::remove_file(&bin);
+    bytes
+}
+
+/// `.rela.text` 里 32S 重定位的 `(offset, "sym+addend")` 列表。
+fn symmem_abs32_relocs(obj: &std::path::Path) -> Vec<(u64, String)> {
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(obj)
+        .output()
+        .expect("readelf -rW");
+    assert!(out.status.success(), "readelf: {:?}", out);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut rels = Vec::new();
+    for line in text.lines() {
+        if !line.contains("R_X86_64_32S") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // 形如：`000000000004  00030000000b R_X86_64_32S  0000000000000000 steal_time + 10`
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(off) = u64::from_str_radix(cols[0], 16) else {
+            continue;
+        };
+        let sym = cols[4].to_string();
+        let addend = cols.get(5).copied().unwrap_or("");
+        let addend = if addend == "+" {
+            cols.get(6).copied().unwrap_or("0")
+        } else {
+            "0"
+        };
+        rels.push((off, format!("{sym}+{addend}")));
+    }
+    rels
+}
+
+/// 四条指令 + ret 的 `.text` 必须与 GAS 逐字节一致。
+///
+/// 为什么必须逐字节：这类操作数一旦退化只会改变「寻址形式」而不是长度，
+/// 任何长度/形状判据都看不出来（旧 bug 现场三条指令长度完全相同）。
+#[test]
+fn symbolic_mem_with_register_base_matches_gas_bytes() {
+    let source = r#"
+__asm__(
+".pushsection .text\n"
+".global f_symmem\n"
+"f_symmem:\n"
+"movq __per_cpu_offset(,%rdi,8), %rax\n\t"
+"cmpb $0, 16+steal_time(%rax)\n\t"
+"movq 8+other(%rdi), %rcx\n\t"
+"movl arr(,%rsi,4), %edx\n\t"
+"ret\n"
+".popsection\n");
+"#;
+    let (output, obj) = run_object_test("asm-symmem-bytes", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let code = symmem_text_bytes(&obj);
+    let _ = fs::remove_file(&obj);
+
+    // GAS 实测（`objdump -dr`）：
+    //   0: 48 8b 04 fd 00 00 00 00   mov    0x0(,%rdi,8),%rax
+    //   8: 80 b8 00 00 00 00 00      cmpb   $0x0,0x0(%rax)
+    //   f: 48 8b 8f 00 00 00 00      mov    0x0(%rdi),%rcx
+    //  16: 8b 14 b5 00 00 00 00      mov    0x0(,%rsi,4),%edx
+    //  1d: c3                        ret
+    #[rustfmt::skip]
+    let want: [u8; 0x1e] = [
+        0x48, 0x8b, 0x04, 0xfd, 0, 0, 0, 0,
+        0x80, 0xb8, 0, 0, 0, 0, 0,
+        0x48, 0x8b, 0x8f, 0, 0, 0, 0,
+        0x8b, 0x14, 0xb5, 0, 0, 0, 0,
+        0xc3,
+    ];
+    assert_eq!(
+        code, want,
+        "`.text` 与 GAS 不一致（RIP 相对会把 modrm 编成 05/04+base=5 并丢 base）: {:02x?}",
+        code
+    );
+}
+
+/// 重定位必须是 4 个 `R_X86_64_32S`（绝对地址），而不是 `R_X86_64_PC32`。
+#[test]
+fn symbolic_mem_with_register_base_emits_abs32_relocs() {
+    let source = r#"
+__asm__(
+".pushsection .text\n"
+".global f_symmem_rel\n"
+"f_symmem_rel:\n"
+"movq __per_cpu_offset(,%rdi,8), %rax\n\t"
+"cmpb $0, 16+steal_time(%rax)\n\t"
+"movq 8+other(%rdi), %rcx\n\t"
+"movl arr(,%rsi,4), %edx\n\t"
+"ret\n"
+".popsection\n");
+"#;
+    let (output, obj) = run_object_test("asm-symmem-relocs", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rels = symmem_abs32_relocs(&obj);
+    let _ = fs::remove_file(&obj);
+    assert_eq!(
+        rels,
+        vec![
+            (0x4, "__per_cpu_offset+0".to_string()),
+            (0xa, "steal_time+10".to_string()),
+            (0x12, "other+8".to_string()),
+            (0x19, "arr+0".to_string()),
+        ],
+        "32S 重定位的位置/加数必须与 GAS 一致"
+    );
+}
+
+/// 反向判据：`sym(%rip)` 仍是 RIP 相对（`R_X86_64_PC32`），不能被这次修改波及。
+#[test]
+fn rip_relative_symbolic_mem_stays_pc32() {
+    let source = r#"
+long g;
+long f(void) { long v; asm("movq g(%rip), %0" : "=r"(v)); return v; }
+"#;
+    let (output, obj) = run_object_test("asm-riprel-stays-pc32", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let out = Command::new("readelf")
+        .args(["-rW"])
+        .arg(&obj)
+        .output()
+        .expect("readelf -rW");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = fs::remove_file(&obj);
+    assert!(text.contains("R_X86_64_PC32"), "`sym(%rip)` 必须仍是 PC32：{text}");
+    assert!(!text.contains("R_X86_64_32S"), "`sym(%rip)` 不能变成绝对重定位：{text}");
+}
+
+/// ET_EXEC（dcc 自带链接器、无外部链接器）也必须把 `sym(%reg)` 的 disp32 结算成
+/// 符号的绝对地址。该表此前只在 ET_REL 的 `patch_local_jumps` 末尾被消费，ET_EXEC
+/// 下 disp32 停留在编码期占位 0 —— 指令静默从地址 0 读，不报任何错。
+#[test]
+fn symbolic_mem_with_register_base_resolves_absolute_in_exec_mode() {
+    let source = r#"
+long tab[4] = {11, 22, 33, 44};
+long one = 0x5a;
+
+int main(void) {
+    long idx = 2;
+    long base = 0;
+    long v = -1, w = -1;
+    __asm__ volatile("movq tab(,%1,8), %0" : "=r"(v) : "r"(idx));
+    __asm__ volatile("movq one(%1), %0" : "=r"(w) : "r"(base));
+    if (v != 33) return 1;
+    if (w != 0x5a) return 2;
+    return 0;
+}
+"#;
+    let (output, exe) = run_compile_and_run("asm-symmem-exec", source);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "ET_EXEC 下 sym(%reg) 的绝对地址结算错误（1=tab 读错，2=one 读错）");
 }

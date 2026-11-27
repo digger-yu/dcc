@@ -176,7 +176,7 @@ pub fn volatile_global_names(prog: &crate::ast::Program) -> HashSet<String> {
 ///   * `count(L) == 0` ⇒ L 的唯一前驱就是落空，事实照旧全留（A2 落空继承那一臂）；
 ///   * `count(L) == 已经数到的前驱快照数` ⇒ L 的全部前驱边都已经发完了，取交（A2 多前驱取交那一臂）；
 ///   * 其余（前驱边还没发完，例如循环回跳）⇒ 整体清。
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JumpEdges {
     pub counts: HashMap<String, u32>,
 }

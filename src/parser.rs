@@ -427,7 +427,12 @@ pub struct Parser<'a> {
     decl_quals: QualifierFlags,       // 声明符中捕获的限定符 (如 * const 中的 const)
     spec_addr_space: AddrSpace,       // 当前声明说明符中捕获的地址空间
     opts: ParseOptions,
-    shadow_counter: i32,         // 嵌套块遮蔽重命名计数器
+    shadow_counter: i32, // 嵌套块遮蔽重命名计数器
+    /// 语句表达式解析深度 (>0 时块内局部一律取唯一名)。
+    /// 同一表达式里的几个 `({...})` 是**兄弟**作用域，不构成词法遮蔽，
+    /// 但它们的值可能同时活着（`({..}) + ({..})`）；后端 var_map 按名唯一，
+    /// 同名局部因此共用一帧槽，后一个覆写前一个（§11.55）。
+    force_unique_locals: u32,
     parse_depth: u32,            // 递归深度计数器 (防止栈溢出)
     paren_decl_ty: Option<Type>, // 括号化声明符的类型 (如 int *(p[25]))
     /// `R (f(params))` 形式里、参数表之后还需消费的 `)` 个数。
@@ -515,6 +520,7 @@ impl<'a> Parser<'a> {
             spec_addr_space: AddrSpace::None,
             opts,
             shadow_counter: 0,
+            force_unique_locals: 0,
             parse_depth: 0,
             paren_decl_ty: None,
             paren_decl_params_close: 0,
@@ -10468,7 +10474,13 @@ impl<'a> Parser<'a> {
             // 非嵌套函数时 globals 未加载到 locals, 需额外检查 self.globals
             // 以确保遮蔽全局变量的局部变量被正确重命名
             let shadowed = self.locals.exists_in_outer_scopes(name)
-                || self.globals.contains_key(name.as_str());
+                || self.globals.contains_key(name.as_str())
+                // 语句表达式内一律取唯一名 (见 force_unique_locals)。内核
+                // `runtime_const_ptr(dentry_hashtable) + runtime_const_shift_right_32(...)`
+                // 里的两个 `__ret` 是通用形状：基址被 shift 结果覆盖后
+                // `d_hash` 返回 `index + 8*index`，`__d_lookup` 解引用崩溃。
+                // static 局部不占帧槽（按名字绑全局数据段），保持原名。
+                || (self.force_unique_locals > 0 && !v.is_static);
             return self.rename_shadow_var_if(decl, shadowed);
         }
         (decl, None)
@@ -10497,6 +10509,25 @@ impl<'a> Parser<'a> {
             // 更新当前声明的名称
             let mut v = v.clone();
             v.name.name = new_name.clone();
+            // C11 6.2.1p7：声明符的名字在它自己的初始化式里**已经可见**。外层没有同名
+            // 绑定时，初始化式里对原名的裸引用指的就是本变量自己 —— 内核 paravirt 的
+            // `PVOP_CALL_ARGS`（`unsigned long __edi = __edi, __esi = __esi, …`）是最常见
+            // 的一处。不跟着改名，这些引用会以「自由标识符」身份活到帧规划，被
+            // `collect_free_idents` 当成没声明的对象收进变量区：实测 `irqentry_exit`
+            // 与 `__schedule` 各多出 `__edi/__esi/__edx/__ecx/__eax` 五格（40B），且
+            // 这五格与真正的影子槽（`__edi__dcc_shadow_*`）重复计费。
+            //
+            // 判据严格收窄到「外层确实没有这个名字」：外层有时（`{ int x = x; }`
+            // 遮蔽外层 x）保持原名解析，与既有行为一致。
+            let outer_has_old = self.locals.exists_in_outer_scopes(&old_name)
+                || self.globals.contains_key(old_name.as_str());
+            if !outer_has_old {
+                let mut d = Decl::Var(v.clone());
+                Self::apply_shadow_map_decl(&mut d, &[(old_name.clone(), new_name.clone())]);
+                if let Decl::Var(nv) = d {
+                    v = nv;
+                }
+            }
             // 添加新名到 self.locals (保留旧名, 以便 lookup 不报警告)
             // shadow_map 会负责重命名后续引用
             self.locals.insert(new_name.clone(), v.ty.clone());
@@ -10670,7 +10701,22 @@ impl<'a> Parser<'a> {
             | Stmt::Continue { .. }
             | Stmt::Break { .. }
             | Stmt::Return { val: None, .. } => {},
-            Stmt::GotoIndirect { .. } | Stmt::AsmGoto { .. } => {},
+            // asm goto 的操作数也是表达式，同样可能引用本作用域（尤其语句表达式内由
+            // `force_unique_locals` 改名的）局部。漏掉这一臂，旧名会以自由标识符身份
+            // 活到帧规划，被 `collect_free_idents` 收进变量区、分到一个从不写入的槽
+            // ——实测 `futex_get_value_locked` 从 `-0x98(%r13)` 读用户指针，每次取用户
+            // 内存都 fault 进慢路径，proc-maps-race 在 #115 上 3/3 超时。
+            Stmt::AsmGoto {
+                outputs, inputs, ..
+            } => {
+                for o in outputs {
+                    Self::apply_shadow_map_expr(o, map);
+                }
+                for i in inputs {
+                    Self::apply_shadow_map_expr(i, map);
+                }
+            },
+            Stmt::GotoIndirect { expr, .. } => Self::apply_shadow_map_expr(expr, map),
             Stmt::Label { stmt, .. } => {
                 Self::apply_shadow_map_stmt(stmt, map);
             },
@@ -11279,7 +11325,8 @@ impl<'a> Parser<'a> {
                             Decl::Var(v) => {
                                 !v.is_extern
                                     && (pre_names.contains(v.name.name.as_str())
-                                        || self.globals.contains_key(v.name.name.as_str()))
+                                        || self.globals.contains_key(v.name.name.as_str())
+                                        || (self.force_unique_locals > 0 && !v.is_static))
                             },
                             _ => false,
                         };
@@ -12986,7 +13033,11 @@ impl<'a> Parser<'a> {
                                 // `bool pscr2_ret__` 顶成 1 字节 ⇒ 存取都走 `_Bool` 归一化, 指针值
                                 // 退化成 0/1 (`alloc_thread_stack_node` 拿 1 当 vm_area 解引用)。
                 self.locals.push_scope();
+                // 块内局部一律取唯一名 (见 force_unique_locals): 兄弟语句表达式的
+                // 同名局部本来互不相干, 后端按名索引 var_map 会把它们并成一格。
+                self.force_unique_locals += 1;
                 let b = self.parse_block();
+                self.force_unique_locals -= 1;
                 self.locals.pop_scope();
                 if !self.expect(TokKind::RBrace, "'}'") {
                     return None;

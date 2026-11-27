@@ -1934,6 +1934,10 @@ impl Type {
     }
 
     pub fn size(&self) -> usize {
+        // 数据模型决定指针/long/long long/double/long double 的尺寸。
+        // 默认 LP64 时下面各分支与改动前逐字节一致；只有 `-m16` 的编译在
+        // 作用域守卫里切到 I386（见 target::DataModel）。
+        let dm = crate::target::active_data_model();
         match self {
             Type::Void => 0,
             Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 => 1,
@@ -1945,21 +1949,21 @@ impl Type {
                 Some(t) => t.size(),
                 None => 4,
             },
-            Type::Long
-            | Type::ULong
-            | Type::Ptr(_)
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Double => 8,
+            Type::Long | Type::ULong => dm.long as usize,
+            Type::Ptr(_) => dm.ptr as usize,
+            Type::LongLong | Type::ULongLong => dm.long_long as usize,
+            Type::Double => 8,
             Type::Int128 | Type::UInt128 => 16,
             Type::Array(elem, ArraySize::Const(n)) => {
                 let elem_sz = elem.size();
                 // 防止超大数组大小导致内存分配失败 (如 [100000000000000001][3])
                 elem_sz.saturating_mul(*n)
             },
-            Type::Array(_, ArraySize::Var(_)) => 8, // VLA 退化为指针
+            Type::Array(_, ArraySize::Var(_)) => dm.ptr as usize, // VLA 退化为指针
             Type::Vector(elem, n) => elem.size() * n,
-            Type::LongDouble | Type::Float128 => 16,
+            Type::LongDouble => dm.long_double as usize,
+            Type::Float128 => 16,
+            Type::Func(..) | Type::Named(_) => dm.ptr as usize,
             Type::Complex(inner) => inner.size() * 2,
             Type::Imaginary(inner) => inner.size(),
             Type::Atomic(inner) => inner.size(),
@@ -2010,6 +2014,7 @@ impl Type {
     }
 
     pub fn align(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Type::Void => 1,
             Type::Bool | Type::Char | Type::SChar | Type::UChar | Type::Char8 => 1,
@@ -2021,12 +2026,10 @@ impl Type {
                 Some(t) => t.size(),
                 None => 4,
             },
-            Type::Long
-            | Type::ULong
-            | Type::Ptr(_)
-            | Type::LongLong
-            | Type::ULongLong
-            | Type::Double => 8,
+            Type::Long | Type::ULong => dm.long as usize,
+            Type::Ptr(_) => dm.ptr as usize,
+            Type::LongLong | Type::ULongLong => dm.long_long_align as usize,
+            Type::Double => dm.double_align as usize,
             Type::Int128 | Type::UInt128 => 16,
             Type::Array(elem, ArraySize::Const(_)) => elem.align(),
             Type::Array(elem, ArraySize::Var(_)) => elem.align(),
@@ -2035,7 +2038,9 @@ impl Type {
             // 逃过 "对齐 > 16 字节 ⇒ 整体走内存" 规则 (SysV ABI 3.2.3 与 GCC
             // `classify_argument` 的 `if (align > 128) return CLASS_MEMORY`)。
             Type::Vector(elem, n) => (elem.size() * n).max(1),
-            Type::LongDouble | Type::Float128 => 16,
+            Type::LongDouble => dm.long_double_align as usize,
+            Type::Float128 => 16,
+            Type::Func(..) | Type::Named(_) => dm.ptr as usize,
             Type::Complex(inner) => inner.align(),
             Type::Imaginary(inner) => inner.align(),
             Type::Atomic(inner) => inner.align(),

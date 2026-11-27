@@ -1,42 +1,38 @@
 set_i:
 push %r13
 mov %rsp,%r13
-sub $0x20,%rsp
-mov %rdi,-0x10(%r13)
+sub $0x10,%rsp
+mov %rdi,-0x8(%r13)
 movslq %edi,%rax
 mov %eax,0x0(%rip)
 xor %eax,%eax
-add $0x20,%rsp
+add $0x10,%rsp
 pop %r13
 ret
 <nop padding>
 get_i:
 push %r13
 mov %rsp,%r13
-sub $0x10,%rsp
 movslq 0x0(%rip),%rax
-add $0x10,%rsp
 pop %r13
 ret
 <nop padding>
 set_l:
 push %r13
 mov %rsp,%r13
-sub $0x20,%rsp
-mov %rdi,-0x10(%r13)
+sub $0x10,%rsp
+mov %rdi,-0x8(%r13)
 mov %rdi,%rax
 mov %rax,0x0(%rip)
 xor %eax,%eax
-add $0x20,%rsp
+add $0x10,%rsp
 pop %r13
 ret
 <nop padding>
 get_l:
 push %r13
 mov %rsp,%r13
-sub $0x10,%rsp
 mov 0x0(%rip),%rax
-add $0x10,%rsp
 pop %r13
 ret
 <nop padding>
@@ -55,8 +51,8 @@ ret
 get_d:
 push %r13
 mov %rsp,%r13
-sub $0x20,%rsp
+sub $0x10,%rsp
 movsd 0x0(%rip),%xmm0
-add $0x20,%rsp
+add $0x10,%rsp
 pop %r13
 ret

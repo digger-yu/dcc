@@ -107,32 +107,25 @@ pub fn load_word(cg: &mut Codegen, base: u8, off: usize) {
 /// * `cg` - Codegen context
 /// * `reg` - Register to push
 pub fn push_reg(cg: &mut Codegen, reg: u8) {
-    if reg == 0 {
-        // rax
-        cg.emit(&[0x50]); // push rax
-    } else if reg == 2 {
-        // rdx
-        cg.emit(&[0x52]); // push rdx
-    } else if reg >= 8 {
-        // push r8-r15: 0x41 0x50 + (reg-8)
-        cg.emit(&[0x41, 0x50 | (reg - 8)]);
+    // 编码规则就是 `0x50 + reg`：rsp 是 reg=4 ⇒ 0x54（push rsp 压的是
+    // **push 后** 的 rsp，语义仍与 x86 一致）；r8-r15 需要 REX.B。
+    //
+    // 旧实现用一张 `push_codes` 表，表整体错位一格：index 3..7 写成
+    // 0x54/0x55/0x56/0x57/0（正确应为 0x53/0x54/0x55/0x56/0x57），于是
+    //   reg=3(rbx) -> 0x54 = push rsp
+    //   reg=4(rsp) -> 0x55 = push rbp
+    //   reg=5(rbp) -> 0x56 = push rsi
+    //   reg=6(rsi) -> 0x57 且 0x57 >= 0x41 误入 REX 分支 ⇒ `41 57` = push r15
+    //   reg=7(rdi) -> 0 = 落回 0x50|reg = 0x57（碰巧正确）
+    // 栈因此失衡：`push64(6)` 压的是 r15、`pop64(6)` 弹给 rsi，调用方
+    // rsi 被写坏且 rsp 差 8 字节。实测把 objtool（host 工具，由 dcc 自举）
+    // 编成「所有对象都 can't decode instruction」的废品，也让内核
+    // `__builtin_memcpy` 内联序列全线失效。这里直接按规则编码。
+    if reg < 8 {
+        cg.emit(&[0x50 | reg]);
     } else {
-        // push rdi, rsi, rbp, rsp, r8-r12: 0x57-0x54, 0x41 0x50-0x54
-        let push_codes = [
-            0, 0, 0x52, 0x54, 0x55, 0x56, 0x57, 0, 0x41, 0x41, 0x41, 0x41, 0x41,
-        ];
-        if (reg as usize) < push_codes.len() && push_codes[reg as usize] != 0 {
-            let code = push_codes[reg as usize];
-            if code >= 0x41 {
-                // r8-r12 with REX prefixes
-                cg.emit(&[0x41, code]);
-            } else {
-                cg.emit(&[code]);
-            }
-        } else {
-            // Generic encoding for other registers
-            cg.emit(&[0x50 | reg]);
-        }
+        // push r8-r15: REX.B + 0x50+(reg-8)
+        cg.emit(&[0x41, 0x50 | (reg - 8)]);
     }
 }
 

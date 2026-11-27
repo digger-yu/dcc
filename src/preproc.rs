@@ -8765,6 +8765,18 @@ impl Preprocessor {
                 | "hot"
                 | "cold"
                 | "no_instrument_function"
+                // 内核 `include/linux/compiler-gcc.h` 用 `__has_attribute(__no_sanitize_coverage__)`
+                // 决定 `__no_sanitize_coverage` 是否展开成 `__attribute__((...))`，而
+                // `__noinstr_section()`（compiler_types.h:436）把该宏拼进 `noinstr`。
+                // 这里答 0 ⇒ noinstr 函数丢掉「不许插桩」属性 ⇒ KCOV 的
+                // `__sanitizer_cov_trace_pc` 被塞进 `.noinstr.text`，硬中断里在
+                // area==NULL 的自检窗口内取指即空指针 ⇒ #PF 递归 ⇒ 栈守卫页。
+                // 其余三个是 parser.rs 已实现的 no_sanitize 族，一并声明支持以保持
+                // 与 GCC 的 `__has_attribute` 语义一致。
+                | "no_sanitize_coverage"
+                | "no_sanitize"
+                | "no_sanitize_address"
+                | "no_address_safety_analysis"
                 | "noclone"
                 | "noipa"
                 | "nocf_check"

@@ -1,6 +1,6 @@
 # DCC 脚本索引
 
-`scripts/` 下 56 个脚本（另有子目录 `git-hooks/` 里的钩子本体，不算独立脚本）的分工与
+`scripts/` 下 110 个脚本文件（106 `.sh` + 3 `.py` + 1 `.c`；子目录 `git-hooks/` 里的钩子本体、`lib/` 与 `baselines/` 的数据不算）的分工与
 调用方。判据只有一个——谁在调用它：Makefile 目标、
 `.github/workflows/*.yml`、`tests/`、`docs/`，或另一个脚本。
 
@@ -103,6 +103,17 @@
 | `kernel_frame_hist.sh` | 序言帧大小直方图（只数每函数第一条 `sub rsp`），§5.12 帧经济的 dcc / gcc 对拍口径 |
 | `frame_cs_plan_ab.sh` | **callee-saved 按需化的帧收益 A/B**（§5.42）：用构建树里的 `.<base>.o.cmd` 重编同一 TU 两遍，一遍默认、一遍 `DCC_CS_PLAN_ALL=1`（旧的四个保存槽），输出逐函数帧和 / 中位数 / 改善数 |
 | `frame_band_probe.sh` | **帧带漏扫探针**：用 debug 二进制把全量 gcc-c-torture 跑一遍，只认按需帧带的 fail-closed 断言（`cx_rvalue_off` / `bf_rmw_slot` / `vec_temp` / `gen_trampoline` 与 E1128/E1136/E0321）；判据是「命中集合与 HEAD 一致」 |
+| `audit_jump_label_sites.py` | **`__jump_table` 站点形态审计**：按 `__jump_table` 的代码/键重定位逐条核对站点指令 —— key 低 2 位 bit1=1（init 位，`ARCH_STATIC_BRANCH_ASM`）必须是 5 字节 NOP，bit1=0（`arch_static_branch_jump`）必须是 `jmp rel32`。x86 的 `arch_jump_label_transform_static()` 是空实现，`.o` 形态即最终形态，写反会让同一个 static key 在镜像里一半函数读 true、一半读 false（实测 #122 因此 `lruvec_memcg()` 返回 NULL 而 `count_memcg_events()` 继续执行，启动 144s Oops）。默认跳过不参与链接的根目录 `vmlinux.o`；有任一不符即退出码 1 |
+| `audit_void_ptr_step.py` | **零步长自增审计**：`Type::Void.size()` 是 0 而 C 的 `sizeof(void)` 是 1，修复前 `void *p; p++` 会编译成 `add $0x0`（指针原地不动，见报告 §8.18）。判据只认确凿骨架——`add $0x0,%rX` 前后 2 条内夹着同一寄存器的 `push`/`pop`（后缀自增形态），或 `imul $0x0`；合法的「偏移 0 地址计算」不会被该骨架命中。`-v` 逐站点打印，`--include-vmlinux-o` 把根目录陈旧的 LTO 中间物也纳入；有站点即退出码 1，用于重编后全树复审（实测 40105 个 `.o` 归零） |
+| `scan_asm_symreg.py` | **内联 asm「符号位移 + 非 RIP 基址」源码扫描**：定位 `sym(%rax)` / `16+sym(%rax)` / `sym(,%rdi,8)` 这类操作数的 TU（修复前会被当成 `SymDisp` 编成 `0x0(%rip)` + PC32，寄存器基址静默丢失，见报告 §8.20）。**必须扫源码而不是产物**：错编产物本身就是 `(%rip)` 形式，与合法 RIP 相对引用在机器码层面完全不可区分。寄存器名用白名单（printf 格式串 `foo(%d)` 是首版 14190 误报的主源）、符号与 `(` 之间不允许空白（挡住 `nopl\t-42(%rax)` 把助记符当符号名）、非 x86 的 `arch/` 子树整体跳过。`--objects` 输出可直接喂重编。实测全树（.c/.h）只命中 `arch/x86/kernel/kvm.c` 的 2 处 |
+| `kernel_build_with_wrappers.sh` | **统一内核构建配方（W01）**：所有门禁脚本都必须经它构建，禁止各自拼 `make`。dcc 侧固定 `CC=scripts/dcc-kernel-cc.sh`、`HOSTCC=scripts/dcc-host-wrapper.sh`、`DCC_CODEGEN_THREADS=1`、`ulimit -s 262144`，并在 PATH 前置 gcc/cc/cc1/g++/c++/clang/ld.bfd 陷阱（命中记日志并 exit 99）；gcc 侧用独立 BUILD 树 |
+| `kernel_purge_stale_objects.sh` | 清掉「不该再留着」的内核对象，让下一次 `make` 用**当前** dcc 重编：Kbuild 的 `if_changed` 只比对命令行串（串里是包装器路径，换 dcc 二进制它不认），`make clean` 又会连宿主工具一起清掉 |
+| `kernel_boot_gate.sh` | **启动门禁两档（W06）**：gate 档未压缩 cpio，判据到 `Run /init as init process` 且无 stack guard page/panic；target 档 `debug_pagealloc=on`+gzip，**必须等到 init 收尾标记**（`GATE_INIT_GRACE`）——陈旧 initramfs 里旧 init 直接 `return 0` 会让「到了 /init 就死」假 PASS（报告 §8.23.2） |
+| `kernel_frame_baseline.sh` | **帧基线 ratchet（W03）**：帧 = 序言 push 数×8 + 首个 `sub rsp,<imm>`（VLA 单列、naked/thunk 排除），`--check` 判 adjusted 总和与 p95 不退化（§8.23 实测 351 808 B ×0.999、p95 304 B） |
+| `kernel_stack_chain.sh` | **栈链门禁（W04）**：37 个符号链的静态帧峰和 ≤ 冻结基线 ×1.01；§9 的「PID 1 深链 ≤10 500 B」判据源（实测 10 320 B） |
+| `kernel_perf_baseline.sh` | **跨 PR 编译性能基线（W02）**：固定 6 个内核 `.i`，轮内配对测 `-O0/-O1/-O2` 墙钟与峰值 RSS，写/查 `scripts/baselines/perf.json`（`--write`/`--check`，R≥15 + median 比值 + 符号检验）。注意基线冻结时机必须早于被考核的改动，否则看不见重构自身的回归（§8.22 的教训、§9.1.5） |
+| `kernel_scan_jump_table.sh` | vmlinux 的 `__jump_table` 逐条解码 code 目标首指令（0xeb/0xe9 正常，0x90 NOP 要配 init 位），是链接后的第二道闸；`.o` 级的第一道是 `audit_jump_label_sites.py` |
+| `runtime_closure.sh` | **产物链闭包三审计**：`--audit-artifacts`（18 项）/ `--audit-dtc`（17 个输入逐字节）/ `--audit-cc1`（全树 `.cmd` 首 token + 产物 `.comment`），另有 `--stress`（-smp 4 + virtio-net 两侧 RT\|/MOD\| 逐字节）；§5 矩阵与 §9 的判据源 |
 
 ## 自举 / 静态构建 / GCC 源码树
 
@@ -135,6 +146,9 @@
 | `e_per_step.sh` | 按 opcode 执行权重折算的「每 VM 步机器指令数」E/步（静态条数不当墙钟代理时的中间量） |
 | `meta_gate.sh` | 元判据：静态代理（体量 / 条每步 / taken 分支每步）能不能预测墙钟（滴定砝码 + Spearman 秩相关） |
 | `opt_pass_audit.sh` | **中端管线体检**（`docs/dcc-kernel-build-verify-report.md` §5.13）：逐 pass 量两件事实 —— 命中率（`DCC_OPT_SKIP=<pass>` 后 `.o` 字节变不变）与边际耗时（同一对交替 `REPS` 次取中位数，与 `ab_pair.sh` 同一轮配对纪律）。pass 名单从 `src/opt.rs` 的 `opt_skipped("…")` 现抽，不两份清单；`REPS=1 TIMING=0` 是只量命中率的快档（一个内核 `.i` 在 -O2 就 12 s） |
+| `dcc_alloc_count.sh` + `dcc_alloc_count.c` | **分配次数 / 字节直方图**（§8.22 的归因工具）：`LD_PRELOAD` 一个拦截器，转发到 glibc 的 `__libc_malloc/calloc/realloc/free`（**不能**用 `dlsym(RTLD_NEXT)`，它在构造期重入），按 16 档尺寸累计调用数与请求字节，进程退出时写 `$DCC_ALLOC_OUT`；`REPS` 轮取均值并按固定尺寸序打印。用途是把「编译器变慢」拆成「分配更多」还是「每次分配更贵」——`perf` 只给时间占比、`DCC_BIG_ALLOC_TRACE` 只看大块。只读诊断，不改产物字节、不参与门禁 |
+| `kpi_share_probe.sh` | **§2.1 分配器份额探针**（报告 §8.23.4、方案 §9.1.1/§9.1.2）：同一份预处理 TU 连编 R 次，按 `perf report -s comm,symbol` 的 dcc self-time 归属算 malloc 家族（malloc/free/cfree/realloc/calloc/unlink_chunk/memmove）与 clone+drop（clone/drop_in_place）占比。必须在**内核 TU 口径**下判：torture60 语料上这两个份额只有 0.5–2.8%，同一二进制换语料能差 20–50 倍，口径混了就判错。**必须用未 strip 的二进制**（`CARGO_PROFILE_RELEASE_STRIP=none`）：strip 后 clone/drop_in_place 符号不可见，clone 份额会读成 0.00%；脚本对 0 读数会打警告。可复现报告里的 52.28%/11.40% 读数 |
+| `torture_ratio.sh` | **§9 的 `-O2/-O0` 比探针**：60 个 torture 单元全编算一轮，两档各跑 R 轮取中位再相除（判据 ≤2.3×，失败时退出码 1）。**总时间不可跨二进制比较**：带 debuginfo 的参考二进制（90 MB）每进程启动开销更大，能把总时间抬高三倍；能比的只有比值 |
 
 ## 生成类
 

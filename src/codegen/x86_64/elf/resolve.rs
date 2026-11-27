@@ -255,6 +255,42 @@ impl Codegen {
                 self.code[p..p + 4].copy_from_slice(&(var_vaddr as u32).to_le_bytes());
             }
         }
+        // 修补内联 asm「符号位移 + 寄存器基址」（`sym(%rax)` / `16+sym(%rax)` /
+        // `sym(,%rdi,8)`）的 disp32：语义是符号的**绝对地址**（GAS 发
+        // R_X86_64_32S），不是 RIP 相对。ET_REL 由 `patch_local_jumps` 末尾发 32S
+        // 重定位；ET_EXEC 没有外部链接器，必须在这里直接求值写死 —— 漏掉就停留
+        // 编码期的占位 0，指令静默读错地址（与 SymDisp 走 `pending_data_rels`
+        // 在下方有同类ET_EXEC 结算构成对称）。
+        for (disp_pos, sym, addend) in std::mem::take(&mut self.pending_asm_abs32_rels) {
+            let vaddr = if let Some(g) = self.globals_raw.get(&sym) {
+                if g.is_tls {
+                    continue;
+                }
+                let base = if g.in_data_section { data_start } else { rodata_start };
+                Some(base + g.offset)
+            } else {
+                self.labels.get(&sym).map(|&off| self.entry + off)
+            };
+            match vaddr {
+                Some(v) => {
+                    let abs = (v as i64 + addend as i64) as u32;
+                    let p = disp_pos as usize;
+                    self.code[p..p + 4].copy_from_slice(&abs.to_le_bytes());
+                },
+                None => self.diagnostics.push(crate::diagnostics::Diagnostic {
+                    sev: crate::diagnostics::Severity::Error,
+                    code: "E1100",
+                    msg: format!(
+                        "unresolved symbol '{}' in inline asm absolute operand at \
+                         code+{:#x}: ET_EXEC mode cannot resolve external symbols",
+                        sym, disp_pos
+                    ),
+                    span: crate::diagnostics::Span::point("<link>", 0, 0),
+                    hint: Some("compile with -c or use host cc for linking".into()),
+                    source_line: None,
+                }),
+            }
+        }
         // 修补 TLS 变量 RIP-relative 引用（ET_EXEC .tdata 模板）
         let tdata_start = rodata_start + self.rodata.len() as u64;
         for (disp32_pos, var_name) in self.pending_tls_rels.drain(..) {

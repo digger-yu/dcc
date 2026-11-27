@@ -91,6 +91,41 @@ static char *ptr_return(void) {
     return s;
 }
 
+/* 6. cleanup 变量的槽不得被"最后一条显式引用之后"的声明复用。
+   出作用域时清理函数按 `&var` 读它，那次隐式引用发生在最后一条显式引用
+   之后，不在 AST 引用计数里。只按显式引用算 last-use，槽就会被兄弟/嵌套
+   块的声明撞进同一格，清理函数读到别人的值。
+   现场是 `__do_sys_getdents64`：`CLASS(fd_pos, f)` 的槽被块内 `d_off` 复用，
+   `fdput_pos` 读到 `d_off` 而不解锁，`f_pos_lock` 泄漏到用户态（-O2 下）。 */
+static long observed;
+
+static void snap(long *p) {
+    runs++;
+    observed = *p;
+}
+
+static int cleanup_slot_survives_later_decls(void) {
+    long guarded __attribute__((cleanup(snap))) = 0x5151;
+    long sum;
+
+    reset();
+    observed = -1;
+    sum = guarded & 0xff;
+    if (sum != 0x51) {
+        return 1;
+    }
+    if (sum >= 0) {
+        long later = 0x2323;
+        long pack = later + sum;
+        if (pack != 0x2374) {
+            return 2;
+        }
+    }
+    long tail = 0x7777;
+    (void)tail;
+    return 0; /* 这里的 cleanup 必须读到 0x5151，而不是后来那些局部 */
+}
+
 int main(void) {
     if (block_scope() != 0) {
         return 1;
@@ -129,6 +164,13 @@ int main(void) {
     }
     if (runs != 1) {
         return 10;
+    }
+
+    if (cleanup_slot_survives_later_decls() != 0) {
+        return 11;
+    }
+    if (runs != 1 || observed != 0x5151) {
+        return 12; // cleanup 变量的槽被后续声明复用
     }
     return 0;
 }

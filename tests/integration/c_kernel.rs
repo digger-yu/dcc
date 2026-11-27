@@ -123,13 +123,15 @@ fn strict_full_build_exports_required_kernel_gates() {
     let text = fs::read_to_string(script).expect("read kernel_full_check.sh");
 
     assert!(text.contains("STRICT_FULL_BUILD"), "{text}");
-    assert!(text.contains("BUILD_BZIMAGE=\"1\""), "{text}");
-    assert!(text.contains("BUILD_VMLINUX=\"1\""), "{text}");
-    assert!(text.contains("REQUIRE_BZIMAGE=\"1\""), "{text}");
-    assert!(text.contains("REQUIRE_VMLINUX=\"1\""), "{text}");
-    assert!(text.contains("REQUIRE_PAHOLE=\"1\""), "{text}");
-    assert!(text.contains("REQUIRE_OBJTOOL=\"1\""), "{text}");
-    assert!(text.contains("STRICT_MODPOST=\"1\""), "{text}");
+    // W08：全树验收改由 W01 配方 + W03/W04 门禁编排，旧的 BUILD_*/REQUIRE_* 直传
+    // 已被统一构建脚本取代；这里钉的是新契约。
+    assert!(text.contains("kernel_build_with_wrappers.sh"), "W08 必须走统一构建配方：{text}");
+    assert!(text.contains("kernel_frame_baseline.sh"), "{text}");
+    assert!(text.contains("kernel_stack_chain.sh"), "{text}");
+    assert!(text.contains("STRICT=\"$STRICT_FULL_BUILD\""), "{text}");
+    assert!(text.contains("KERNEL_DIR"), "{text}");
+    assert!(text.contains("BUILD"), "{text}");
+    assert!(text.contains("GCC_BUILD"), "{text}");
 }
 
 #[test]

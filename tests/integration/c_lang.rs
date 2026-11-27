@@ -3133,6 +3133,45 @@ fn void_ptr_implicit_conversion_syntax_ok() {
     );
 }
 
+/// `void *` 的自增/自减与 `p ± n` 必须按**字节**步进（GCC/Clang 口径：
+/// `sizeof(void) == 1`）。dcc 的 `Type::Void.size()` 是 0，x86_64 的指针缩放
+/// 通路曾直接拿它当步长 ⇒ `void *p; p++` 发 `add $0`，指针原地不动。
+///
+/// 内核实测：`mm/maccess.c` 的 `strncpy_from_kernel_nofault` 循环里 `src++`
+/// 被编译成 `src += 0`，`dst` 因此冲过调用方的 `char fname[64]` 踩穿内核栈
+/// （fs/inode.c 的 dump_mapping，Oops 0002 落在栈顶页）。
+#[test]
+fn void_ptr_arithmetic_steps_one_byte() {
+    let src = r#"
+int main(void)
+{
+	static const char buf[] = "abcdefghij";
+	void *p = (void *)buf;
+	const void *q = (const void *)buf;
+	long i;
+
+	for (i = 0; i < 5; i++) {
+		p++;
+		q++;
+	}
+	if ((const char *)p - buf != 5) return 1;
+	if ((const char *)q - buf != 5) return 2;
+	if (*(const char *)q != 'f') return 3;
+	/* p + n / p - n 同一口径 */
+	if ((const char *)(p + 2) - buf != 7) return 4;
+	if ((const char *)(p - 1) - buf != 4) return 5;
+	if (*(const char *)(q + 1) != 'g') return 6;
+	return 0;
+}
+"#;
+    let (out, exe) = run_compile_and_run("void-ptr-arith-step", src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "void* arithmetic compile failed: {stderr}");
+    let rc = run_exe(&exe);
+    let _ = fs::remove_file(&exe);
+    assert_eq!(rc, 0, "void* arithmetic must step one byte (rc={rc})");
+}
+
 /// C89 const correctness: assignment to const variable should be rejected
 #[test]
 fn const_assign_error() {

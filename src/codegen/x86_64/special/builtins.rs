@@ -36,6 +36,20 @@ enum LibmChan {
 }
 
 impl Codegen {
+    /// 压/弹一个 64 位通用寄存器。
+    ///
+    /// builtin 内联序列（`__builtin_memcpy` 等）要把已经算好的实参跨
+    /// 「后续实参求值」保留下来，而后续实参可能是一个**函数调用**（它会
+    /// 自由改写 rsi/rdi/rcx 等 caller-saved 寄存器）。寄存器只有栈是跨调用
+    /// 稳定不变的，所以统一走这两个小封装。
+    fn push64(&mut self, reg: u8) {
+        crate::codegen::x86_64::mem::load_store::push_reg(self, reg);
+    }
+
+    fn pop64(&mut self, reg: u8) {
+        crate::codegen::x86_64::mem::load_store::pop_reg(self, reg);
+    }
+
     fn emit_atomic_xadd(&mut self, sz: usize) {
         match sz {
             1 => {
@@ -1196,7 +1210,36 @@ impl Codegen {
         Some((libm, chan))
     }
 
+    /// `gen_builtin` 的守卫层：内建的内联序列（`memmove` 的重叠检查、CRC、128 位
+    /// 乘法等）把 `r8`/`r9` 当临时号直接写，而这两个号正是 SSA 延伸池
+    /// （`regalloc::AUTO_EXT_POOL`）给变量安的「家」。普通调用由
+    /// `emit_sysv_call` 的 persist/restore 窗口保值；内建序列不经那条路，必须在
+    /// 入口自己开窗口，否则家被静默改写。
+    ///
+    /// 实测（W40 gate 档启动）：`kernel/printk/printk.c::record_print_text` 里
+    /// `prefix_len` 的家是 `%r8`；`memmove()` 内联序列的重叠检查
+    /// `r8 = src + n` 把它写成 `text + text_len`，紧接着
+    /// `memcpy(text, prefix, prefix_len)` 的 FORTIFY 检查把这个指针当 size 与
+    /// 48 比较 ⇒ `__fortify_panic` 在 console 起来之前 #UD。
     pub(crate) fn gen_builtin(&mut self, name: &str, args: &[Expr], dst: u8) -> bool {
+        if self.ext_home_saves.is_empty() {
+            return self.gen_builtin_inner(name, args, dst);
+        }
+        let n = self.persist_ext_homes();
+        let ok = self.gen_builtin_inner(name, args, dst);
+        // 内建结果直接落在被存下的延伸池号里时，restore 的装载会把它冲掉：
+        // 结果先压栈，取回家之后再放回号里。
+        if ok && dst != 0 && self.ext_home_saves.iter().any(|e| e.reg == dst) {
+            self.push64(dst);
+            self.restore_ext_homes(n);
+            self.pop64(dst);
+        } else {
+            self.restore_ext_homes(n);
+        }
+        ok
+    }
+
+    fn gen_builtin_inner(&mut self, name: &str, args: &[Expr], dst: u8) -> bool {
         match name {
             // __builtin_expect(cond, hint): 返回 cond 的值 (第二参数是分支预测
             // hint, ABI 规定它的 side effect 也必须执行, 即 args[1] 不能跳过)。
@@ -1271,34 +1314,27 @@ impl Codegen {
                     return true;
                 }
                 // 参数: dst(rdi), src(rsi), n(rcx)
+                //
+                // **顺序 + 暂存是正确性要求**：`gen_expr` 可能发射函数调用，而
+                // rsi/rdi/rcx 都是 caller-saved。旧实现是「src→rsi；dst→rdi；
+                // n→rcx」，只要 dst 或 n 里含调用，先前装好的 rsi 就被冲掉。
+                // 实测内核 `clone_pgd_range()`：
+                //   memcpy(kernel_to_user_pgdp(dst), kernel_to_user_pgdp(src), n)
+                // 两个 `ptr_set_bit` 调用之后 rsi 仍是上一个常量的残值 0xc，
+                // `rep movsb` 从 0xc 读 ⇒ `BUG: kernel NULL pointer dereference,
+                // address: 000000000000000c` + `Kernel panic - not syncing:
+                // Fatal exception`（`pgd_alloc()` 在 `poking_init()` 里就挂了）。
+                // 现在把 src/dst 暂存在栈上，三个实参都算完再装回寄存器。
                 self.gen_expr(&args[1], 6); // rsi = src
+                self.push64(6); // 暂存 src
                 self.gen_expr(&args[0], 7); // rdi = dst
+                self.push64(7); // 暂存 dst（memcpy 返回 dst）
                 self.gen_expr(&args[2], 1); // rcx = n
-                                            // 保存 rdi 作为返回值 (memcpy 返回 dst)
-                self.emit_insn(&Insn::new(
-                    crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
-                        op: crate::codegen::x86_64::opcode::StackOp::Push,
-                        width: crate::codegen::shared::asm_operand::Width::B64,
-                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                            7,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                        ),
-                    },
-                    &[],
-                )); // push rdi
+                self.pop64(7); // rdi = dst
+                self.mov(0, 7); // rax = dst（返回值）
+                self.pop64(6); // rsi = src
                 self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld (清除方向标志)
                 self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // rep movsb
-                self.emit_insn(&Insn::new(
-                    crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
-                        op: crate::codegen::x86_64::opcode::StackOp::Pop,
-                        width: crate::codegen::shared::asm_operand::Width::B64,
-                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
-                            0,
-                            crate::codegen::shared::asm_operand::Width::B64,
-                        ),
-                    },
-                    &[],
-                )); // pop rax (返回值 = dst)
                 if dst != 0 {
                     self.mov(dst, 0);
                 }
@@ -1322,10 +1358,16 @@ impl Codegen {
                     return true;
                 }
                 // 参数: dst(rdi=7), src(rsi=6), n(rcx=1)
+                // 同 `__builtin_memcpy`：三个实参都可能是调用表达式，而
+                // rsi/rdi/rcx 是 caller-saved，先把 src/dst 暂存到栈上。
                 self.gen_expr(&args[1], 6); // rsi = src
+                self.push64(6);
                 self.gen_expr(&args[0], 7); // rdi = dst
+                self.push64(7);
                 self.gen_expr(&args[2], 1); // rcx = n
-                                            // 保存 rdi 作为返回值 (memmove 返回 dst)
+                self.pop64(7); // rdi = dst
+                self.pop64(6); // rsi = src
+                               // 保存 rdi 作为返回值 (memmove 返回 dst)
                 self.emit_insn(&Insn::new(
                     X86_64Opcode::Stack {
                         op: crate::codegen::x86_64::opcode::StackOp::Push,
@@ -1385,9 +1427,14 @@ impl Codegen {
                     return true;
                 }
                 // 参数: dst(rdi), val(rax), n(rcx)
+                // 同 memcpy：val/dst 可能在 n 的求值中被调用冲掉，先暂存。
                 self.gen_expr(&args[0], 7); // rdi = dst
+                self.push64(7);
                 self.gen_expr(&args[1], Self::EVAL_BASE); // rax = val
+                self.push64(0);
                 self.gen_expr(&args[2], 1); // rcx = n
+                self.pop64(0); // rax = val（rep stosb 只用 AL）
+                self.pop64(7); // rdi = dst
                 self.emit_insn(&Insn::new(
                     crate::codegen::x86_64::opcode::X86_64Opcode::Stack {
                         op: crate::codegen::x86_64::opcode::StackOp::Push,
@@ -1424,9 +1471,14 @@ impl Codegen {
                     return true;
                 }
                 // 参数: dst(rdi), src(rsi), n(rcx)
+                // 同 `__builtin_memcpy`：先暂存 src/dst 再求 n。
                 self.gen_expr(&args[1], 6); // rsi = src
+                self.push64(6);
                 self.gen_expr(&args[0], 7); // rdi = dst
+                self.push64(7);
                 self.gen_expr(&args[2], 1); // rcx = n
+                self.pop64(7); // rdi = dst
+                self.pop64(6); // rsi = src
                 self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::Cld)); // cld
                 self.emit_insn(&Insn::noarg(crate::codegen::x86_64::opcode::NoArgOp::RepMovsb)); // rep movsb
                                                                                                  // rep movsb 后 rdi = dst+n, 移到 rax 作为返回值

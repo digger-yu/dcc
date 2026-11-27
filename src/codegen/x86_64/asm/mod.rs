@@ -24,8 +24,9 @@ pub use expansion::{ExplicitRegInfo, ExplicitRegKind};
 pub use labels::AsmLocalLabels; // Turn 34: Added numeric label support
                                 // pub use emit::{emit_inline_asm, emit_resolved_asm_lines};  // Temporarily disabled during refactor
 pub use operand::{
-    parse_asm_operand_str, strip_asm_comment, AsmOperand, ASM_BASE_RIP, ASM_REG_CR, ASM_REG_DR,
-    ASM_REG_K, ASM_REG_MMX, ASM_REG_ST, ASM_REG_TMM, ASM_REG_XMM, ASM_REG_YMM, ASM_REG_ZMM,
+    parse_asm_operand_str, strip_asm_comment, AsmOperand, ASM_BASE_NONE, ASM_BASE_RIP, ASM_REG_CR,
+    ASM_REG_DR, ASM_REG_K, ASM_REG_MMX, ASM_REG_ST, ASM_REG_TMM, ASM_REG_XMM, ASM_REG_YMM,
+    ASM_REG_ZMM,
 };
 // pub use bindings::AsmOpBinding;  // Disabled - file deleted
 pub use planner::{AsmRegUse, AsmRegisterPlanner};

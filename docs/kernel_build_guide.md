@@ -198,6 +198,17 @@ gcc 产物。判断时**不要 grep `gcc` 子串**：`-I/usr/lib/gcc/…` 会让
 `:=` 后的首个 token，`gcc` / `gcc-N` / `cc1` / `cc1plus` 即判污染。
 `arch/x86/kernel/{cet,ibt_selftest}.o` 就是这样在定向编译时留在树里的。
 
+全树版门禁是 `bash scripts/runtime_closure.sh --audit-cc1`：除 ``.cmd`` 首 token 外还扫产物的
+`.comment`（`GCC: (` 与 `.GCC.command.line`，候选须 `readelf -S` 复核）。**不在 `vmlinux`
+依赖图上的构建输入照样要干净**：实测一轮 `make vmlinux` 会漏掉 7 个 host 工具
+（`gen_crc*table` / `mktables` / `mkregtable` / `xe_gen_wa_oob` / `conmakehash` /
+`pnmtologo`）与 18 个 dtbo 测试件，它们的 `.cmd` 停在更早的 gcc 构建上。重编时两个坑：
+直接点文件目标（`lib/crc/gen_crc64table`、`drivers/clk/….dtbo`）会得到
+`Nothing to be done`，必须按**目录目标**（`make lib/crc/ …`）构建；而构建目录会因
+`tools/objtool/objtool` 比对象新而把目录内所有 `.o` 全部重编（见
+`kernel_build_with_wrappers.sh` 的增量体检警告），内置对象一旦变新就要重新拼 archive、
+`vmlinux.a` 与重链。过程与数字见报告 §8.21。
+
 ### 5.6 include 缓存与「同名头文件」解析
 
 `~/.dcc/cache` 存的是**每个头文件连同其嵌套 include 的展开结果**（输出文本 + 宏表 +
@@ -395,9 +406,18 @@ bash scripts/kernel_scan_jump_table.sh "$BUILD/vmlinux"     # 期望 ok=N bad_no
 bash scripts/kernel_frame_hist.sh "$BUILD"                  # 序言帧分布（对照 gcc 树）
 bash scripts/kernel_cc_asm_repro.sh                         # @cc 不可见输出绑定检查
 bash scripts/runtime_closure.sh --audit                     # 每个 .cmd 的首 token 必须是 dcc 包装器
+bash scripts/runtime_closure.sh --audit-cc1                 # 同上 + 产物 .comment 全树；含 host 工具/dtbo
 bash scripts/runtime_closure.sh --stress                    # -smp 4 + virtio-net，两侧 26 行 RT|/MOD| 逐字节比
+bash scripts/kernel_boot_gate.sh                            # gate 档：到 /init 即 PASS，panic 在 /init 之前算失败
+INITRD_GZ=… bash scripts/kernel_boot_gate.sh --target       # target 档：debug_pagealloc=on + gzip，必须出现 init 收尾标记
 readelf -SW "$BUILD/vmlinux" | grep -E 'altinstr|jump_table'
 ```
+
+**两档启动门禁的判据不同**：gate 档只要到 `/init`；target 档还要求 init 自己打印完收尾标记
+（`DCC kernel: user space is alive`）才判 PASS。这条不是形式主义：陈旧 initramfs 里旧版
+init 的 `main` 直接 `return 0`，会在 `/init` 之后 0.19 s 触发 `WARNING: kernel/exit.c:902` +
+`Attempted to kill init`，只看「到 `/init`」会把假 PASS 判成通过（详见报告 §8.23.2）。
+换 initramfs 后先用 `sha256sum` 对一下里面 `init` 的哈希，别拿昨天的 cpio 压新 gz。
 
 objtool 是链接路径的一部分，每个对象都过；它的 `error` 会直接让 `--build` 失败，
 不需要单独跑。反汇编某个符号：

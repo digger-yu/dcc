@@ -113,7 +113,11 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.event.inputs.use_paid_runner == 'false') ||
       github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
+    env:
+      KERNEL_DIR: /tmp/kernel
+      DCC_TREE: /tmp/kernel-dcc
+      GCC_TREE: /tmp/kernel-gcc
     steps:
       - uses: actions/checkout@v4
 
@@ -134,7 +138,8 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y build-essential libncurses-dev bison flex libssl-dev libelf-dev bc xz-utils
+          sudo apt-get install -y build-essential libncurses-dev bison flex \
+            libssl-dev libelf-dev bc xz-utils cpio time qemu-system-x86
 
       - name: Download kernel source
         run: |
@@ -142,69 +147,111 @@ jobs:
           echo "Downloading Linux kernel $KV..."
           START=$(date +%s)
           wget -q "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KV}.tar.xz" -O /tmp/linux.tar.xz
-          mkdir -p /tmp/kernel
-          tar -xf /tmp/linux.tar.xz -C /tmp/kernel --strip-components=1
+          mkdir -p "$KERNEL_DIR"
+          tar -xf /tmp/linux.tar.xz -C "$KERNEL_DIR" --strip-components=1
           END=$(date +%s)
           echo "Download time: $((END-START)) seconds"
-          echo "Source size: $(du -sh /tmp/kernel | cut -f1)"
+          echo "Source size: $(du -sh "$KERNEL_DIR" | cut -f1)"
 
-      - name: Configure kernel (defconfig)
-        # run 的默认 shell 是 `bash -e {0}`: 有 -e, **没有** pipefail。管道退出码取
-        # 最后一个命令 (这里是 tail), 所以 `make ... | tail` 失败会被读成成功。
+      - name: Configure both trees (same config input)
+        # run 的默认 shell 是 `bash -e {0}`: 有 -e, **没有** pipefail。
         # 门禁类 step 必须显式要 pipefail, 否则 make 挂了 step 照样绿。
         run: |
           set -o pipefail
-          cd /tmp/kernel
-          make defconfig 2>&1 | tail -5
+          make -C "$KERNEL_DIR" O="$GCC_TREE" defconfig 2>&1 | tail -5
+          mkdir -p "$DCC_TREE"
+          cp "$GCC_TREE/.config" "$DCC_TREE/.config"
+          make -C "$KERNEL_DIR" O="$DCC_TREE" olddefconfig 2>&1 | tail -5
 
-      - name: Build kernel with GCC (baseline)
+      - name: W01 build gcc reference tree
         id: gcc-build
         run: |
           set -o pipefail
-          cd /tmp/kernel
-          OPT=-${{ steps.params.outputs.opt }}
-          JOBS=-j${{ steps.params.outputs.jobs }}
-          echo "=== GCC baseline build ==="
           START=$(date +%s)
-          make $JOBS KCFLAGS="$OPT" 2>&1 | tail -20
+          KERNEL_DIR="$KERNEL_DIR" BUILD="$GCC_TREE" CC_KIND=gcc \
+            JOBS="${{ steps.params.outputs.jobs }}" TARGET=vmlinux \
+            bash scripts/kernel_build_with_wrappers.sh
           END=$(date +%s)
-          GCC_TIME=$((END-START))
-          echo "time=$GCC_TIME" >> $GITHUB_OUTPUT
-          VMLINUX_SIZE=$(stat -c%s vmlinux 2>/dev/null || echo "N/A")
-          echo "vmlinux_size=$VMLINUX_SIZE" >> $GITHUB_OUTPUT
-          echo "GCC build time: ${GCC_TIME}s"
-          # Clean for DCC build
-          make clean 2>&1 | tail -3
-          make defconfig 2>&1 | tail -3
+          echo "time=$((END-START))" >> $GITHUB_OUTPUT
+          echo "vmlinux_size=$(stat -c%s "$GCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
 
-      - name: Build kernel with DCC
+      - name: W01 build dcc tree (keep gcc tree)
         id: dcc-build
-        continue-on-error: true
-        # 这里**不**加 pipefail: 本 step 的产出是「DCC 走到哪一步、退出码多少」这两个
-        # 数据点, 编译失败是预期内的测量结果而不是要中断的错误。加了 pipefail, -e 会
-        # 在管道处直接退出, RC 根本来不及写, 报告里就成了 N/A。
-        # 但 `RC=$?` 接在 `make ... | tail` 后面取到的是 tail 的退出码 —— 恒 0,
-        # 于是「DCC Exit Code」永远是 0, 下面 `Speedup` 的 rc=0 判据恒真, 编译全挂
-        # 也能算出一个假加速比。用 PIPESTATUS[0] 直接取管道最左端 make 的真实状态。
         run: |
-          chmod +x $GITHUB_WORKSPACE/bin/dcc
-          cd /tmp/kernel
-          OPT=-${{ steps.params.outputs.opt }}
-          JOBS=-j${{ steps.params.outputs.jobs }}
-          echo "=== DCC build ==="
+          set -o pipefail
+          chmod +x "$GITHUB_WORKSPACE/bin/dcc"
           START=$(date +%s)
-          # 尝试用 DCC 作为 CC 编译内核
-          make $JOBS CC=$GITHUB_WORKSPACE/bin/dcc KCFLAGS="$OPT -std=gnu11" 2>&1 | tail -30
-          RC=${PIPESTATUS[0]}
+          KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" CC_KIND=dcc \
+            DCC_BIN="$GITHUB_WORKSPACE/bin/dcc" \
+            JOBS="${{ steps.params.outputs.jobs }}" TARGET=vmlinux \
+            bash scripts/kernel_build_with_wrappers.sh
           END=$(date +%s)
-          DCC_TIME=$((END-START))
-          echo "time=$DCC_TIME" >> $GITHUB_OUTPUT
-          echo "rc=$RC" >> $GITHUB_OUTPUT
-          if [ -f vmlinux ]; then
-            VMLINUX_SIZE=$(stat -c%s vmlinux)
-            echo "vmlinux_size=$VMLINUX_SIZE" >> $GITHUB_OUTPUT
-          fi
-          echo "DCC build time: ${DCC_TIME}s (exit code: $RC)"
+          echo "time=$((END-START))" >> $GITHUB_OUTPUT
+          echo "vmlinux_size=$(stat -c%s "$DCC_TREE/vmlinux")" >> $GITHUB_OUTPUT
+
+      - name: "W02 compile perf (CI smoke: R=3, 硬基线在本地 R>=15)"
+        run: |
+          set -o pipefail
+          KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
+            bash scripts/kernel_perf_baseline.sh --refresh-inputs
+          R=3 PERF_ALLOW_LOW_R=1 KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
+            PERF_BASELINE="$GITHUB_WORKSPACE/perf-ci.json" \
+            bash scripts/kernel_perf_baseline.sh --write
+          R=3 PERF_ALLOW_LOW_R=1 KERNEL_DIR="$KERNEL_DIR" BUILD="$DCC_TREE" \
+            PERF_BASELINE="$GITHUB_WORKSPACE/perf-ci.json" \
+            bash scripts/kernel_perf_baseline.sh --check
+
+      - name: W03/W04 frame and stack gates
+        run: |
+          set -o pipefail
+          ALLOW_FRAME_WRITE=1 bash scripts/kernel_frame_baseline.sh --write \
+            --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE" \
+            --objs=scripts/baselines/frame_objs.txt
+          bash scripts/kernel_frame_baseline.sh --check \
+            --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE" \
+            --objs=scripts/baselines/frame_objs.txt
+          bash scripts/kernel_stack_chain.sh --write \
+            --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE"
+          bash scripts/kernel_stack_chain.sh --check \
+            --dcc-tree="$DCC_TREE" --gcc-tree="$GCC_TREE"
+
+      - name: W05 runtime/artifact audit
+        run: |
+          set -o pipefail
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit-artifacts
+          BUILD="$DCC_TREE" GCC_BUILD="$GCC_TREE" bash scripts/runtime_closure.sh --audit-dtc
+
+      - name: Build runtime initramfs
+        run: bash scripts/build_runtime_initramfs.sh
+
+      - name: W06 boot gate (gate tier)
+        run: |
+          set -o pipefail
+          VMLINUX="$DCC_TREE/vmlinux" \
+            INITRD_GZ="$GITHUB_WORKSPACE/initramfs/runtime.cpio.gz" \
+            bash scripts/kernel_boot_gate.sh --gate
+
+      - name: W07/W09 manifests and debug-key census
+        run: |
+          set -o pipefail
+          bash scripts/check_debug_key_census.sh
+          # 清单路径存在性 + 数量（sha256 漂移由各门禁在真实编译前校验）。
+          test "$(grep -vc '^#\|^$' scripts/baselines/torture60.txt)" -eq 60
+          test "$(grep -vc '^#\|^$' scripts/baselines/opt_fixtures.txt)" -eq 88
+
+      - name: Upload baselines and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-baselines
+          path: |
+            scripts/baselines/frames.json
+            scripts/baselines/frames_raw/**
+            scripts/baselines/stack_chain.json
+            perf-ci.json
+            initramfs/boot-gate.log
+          retention-days: 7
 
       - name: Generate report
         if: always()
@@ -215,7 +262,6 @@ jobs:
           RUNNER="${{ steps.params.outputs.runner }}"
           GCC_TIME=${{ steps.gcc-build.outputs.time || 'N/A' }}
           DCC_TIME=${{ steps.dcc-build.outputs.time || 'N/A' }}
-          DCC_RC=${{ steps.dcc-build.outputs.rc || 'N/A' }}
           GCC_VMLINUX=${{ steps.gcc-build.outputs.vmlinux_size || 'N/A' }}
           DCC_VMLINUX=${{ steps.dcc-build.outputs.vmlinux_size || 'N/A' }}
 
@@ -230,16 +276,12 @@ jobs:
           | Parallel Jobs | -j$JOBS |
           | GCC Build Time | ${GCC_TIME}s |
           | DCC Build Time | ${DCC_TIME}s |
-          | DCC Exit Code | $DCC_RC |
           | GCC vmlinux Size | $GCC_VMLINUX |
           | DCC vmlinux Size | $DCC_VMLINUX |
           | Git SHA | ${{ github.sha }} |
-          EOF
 
-          if [ "$DCC_RC" = "0" ] && [ "$DCC_TIME" != "N/A" ] && [ "$GCC_TIME" != "N/A" ]; then
-            SPEEDUP=$(echo "scale=2; $GCC_TIME / $DCC_TIME" | bc 2>/dev/null || echo "N/A")
-            echo "| Speedup | ${SPEEDUP}x |" >> $GITHUB_STEP_SUMMARY
-          fi
+          W01–W07/W09 门禁已在同一次运行中执行；W06 target 档在 W40 之前不设硬门。
+          EOF
 
   # perf-check job 已删除: 它的 `if: github.event_name == 'push'` 与本 workflow 唯一的
   # 触发器 workflow_dispatch 互斥, 从上线起一次都没跑过; 且 job 体只是 echo 一个

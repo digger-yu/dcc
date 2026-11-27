@@ -155,15 +155,16 @@ pub struct Config {
     pub input_lang: InputLang,
     pub as_options: Vec<String>, // -Wa, 传递给汇编器的选项
     pub m32: bool,               // -m32: 32 位目标, 汇编输入传 --32 给 as；C 输入硬错 E0319
+    /// `-m16`: 16 位实模式代码。汇编输入走 `as --32`（GAS 没有 `-m16`，16 位由源
+    /// 文件里的 `.code16`/`.code16gcc` 承担）；C 输入由 `codegen::x86_16` 后端发射
+    /// i386 机器模型 + `.code16gcc` 指令流的 ELF32/EM_386 对象（W48 起）。
     pub m16: bool,
-    /// `-m16`: 16 位实模式代码。**只有汇编输入有真实语义** —— GAS 没有 `-m16`，
-    /// 16 位由源文件里的 `.code16`/`.code16gcc` 承担，而 ELF 类必须是 32 位（`as --32`）。
-    /// C 输入一律硬错 `E0319`（dcc 没有 16 位 x86 后端）——以前 `-m16` 被当成
-    /// 「不认识的 -m 选项」只留一行警告就吐掉，于是 `arch/x86/realmode/rm/*.S` 被出成
-    /// **ELF64** 对象（与同批 gcc 产物连文件类别都不同），而最终链的是 `-m elf_i386`。
+    /// `-mregparm=N`（0..=3）。`-m16` 默认 3；真实 ABI 的寄存器传递由 x86-16 后端
+    /// 实现，这里只负责解析/存储（与 GCC 同口径，越界值报错）。
+    pub mregparm: Option<u8>,
     pub parallel_codegen: bool, // -O2+ 默认多线程并行 emit（DCC_NO_PARALLEL=1 关闭）
-    pub jobs: Option<usize>, // -j<N>: 多文件并行编译线程数 (None=auto)
-    pub permissive: bool,    // -fpermissive：未知 typedef 降级为 int
+    pub jobs: Option<usize>,    // -j<N>: 多文件并行编译线程数 (None=auto)
+    pub permissive: bool,       // -fpermissive：未知 typedef 降级为 int
     pub cxx_native_mode: crate::cpp::feature_matrix::CxxNativeMode,
     pub raw_args: Vec<String>, // 原始参数（sanitizer/LTO 探测）
 
@@ -483,9 +484,12 @@ impl TargetTriple {
     /// 自然宽度（未指定 `-m32`/`-m16`）：0 表示让 `arch` 决定。
     pub const NATIVE_BITS: u8 = 0;
 
-    /// 是否处于 32 位模式（只对 x86 有效）。
+    /// 是否处于 x86 的 ILP32 模式（`-m32` 或 `-m16`；只对 x86 有效）。
+    ///
+    /// `-m16` 同样把目标 ABI 换成 ILP32（`__i386__` / 4 字节指针），只是指令流
+    /// 宽度为 16 位；预处理器与前端只看 ABI 口径，因此两者共用这一判据。
     pub fn is_x86_32_mode(&self) -> bool {
-        matches!(self.arch, Arch::X86_64) && self.x86_bits == 32
+        matches!(self.arch, Arch::X86_64) && matches!(self.x86_bits, 16 | 32)
     }
 }
 
@@ -1555,6 +1559,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
     let mut as_options: Vec<String> = vec![];
     let mut m32 = false;
     let mut m16 = false;
+    let mut mregparm: Option<u8> = None;
     let mut jobs: Option<usize> = None; // -j<N>: 多文件并行编译线程数
     let mut relocatable_link = false; // 仅 -r 置位；-c 只产出 .o 不进入 link.rs
     let mut output_kind = LinkerOutputKind::Executable;
@@ -2986,9 +2991,23 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             a if a.starts_with("-W") => {}
             // -m* 机器选项
             "-m32" => m32 = true,
-            // -m16: 16 位实模式。语义在 `driver.rs` 落地：汇编输入走 `as --32`（GAS 无
-            // `-m16`，代码宽度由源里的 `.code16` 决定），C 输入硬错 E0319。
+            // -m16: 16 位实模式。汇编输入走 `as --32`（GAS 无 `-m16`，代码宽度由
+            // 源里的 `.code16` 决定）；C 输入由 x86-16 后端发射 ELF32/EM_386 对象。
             "-m16" => m16 = true,
+            // -mregparm=N: i386 前 N 个整数参数走 eax/edx/ecx（GCC 只接受 0..=3）。
+            // 真实 ABI 由 x86-16 后端实现；这里解析并存储，非法值立即报错。
+            a if a.starts_with("-mregparm=") => {
+                let val = &a["-mregparm=".len()..];
+                match val.parse::<u8>() {
+                    Ok(n) if n <= 3 => mregparm = Some(n),
+                    _ => {
+                        return Err(CliError::new(&format!(
+                            "invalid -mregparm value '{}': expected 0..=3",
+                            val
+                        )))
+                    },
+                }
+            }
             // -mpreferred-stack-boundary=N: 接受任意值, =2 (4 字节) 为
             // 内核默认, 其他值 DCC 不调整栈对齐, 发警告
             a if a.starts_with("-mpreferred-stack-boundary=") => {
@@ -3357,9 +3376,14 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
 
     // `-m16`/`-m32` 落成 triple 上的 x86 宽度：预定义宏、指针宽度全按 32 位口径，
     // 与 gcc `-m32` 对齐（`__x86_64__` 一族必须消失，否则 `#ifndef __x86_64__`
-    // 圈住的 32 位专用汇编会被裁掉）。C 输入仍由 driver 硬错 E0319。
-    if (m32 || m16) && matches!(target.arch, Arch::X86_64) {
-        target.x86_bits = 32;
+    // 圈住的 32 位专用汇编会被裁掉）。`-m16` 记 16：ABI 同为 ILP32，但代码生成
+    // 路由到 code16 后端（默认操作数 16 / 32 位操作 0x66）。
+    if matches!(target.arch, Arch::X86_64) {
+        if m32 {
+            target.x86_bits = 32;
+        } else if m16 {
+            target.x86_bits = 16;
+        }
     }
 
     // -E 模式允许没有输入文件 (从 stdin 读取)
@@ -3513,6 +3537,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             as_options,
             m32,
             m16,
+            mregparm,
             parallel_codegen,
             jobs,
             permissive,
@@ -3657,6 +3682,7 @@ pub fn parse(args: &[String]) -> Result<Config, CliError> {
             as_options,
             m32,
             m16,
+            mregparm,
             parallel_codegen,
             jobs,
             permissive,

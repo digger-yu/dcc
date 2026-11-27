@@ -108,6 +108,10 @@ jobs:
         run: cargo test --release --no-run
 
       - name: Run cargo tests (unit + integration + error snapshots)
+        # W22：CI 上让 facts 子集安全网参与判定（release 二进制默认只保留 O(1)
+        # dirty 检查，所以这里显式打开）。它只对 `PreservesFacts` pass 做前后对比。
+        env:
+          DCC_FACTS_STRICT: "1"
         run: cargo test --release
 
       # Tier 0 硬门禁 (tests/README.md §1.1): fixture 引用完整性

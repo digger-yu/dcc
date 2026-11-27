@@ -171,3 +171,10 @@ compile_output.txt
 
 # cargo-fuzz 本地构建输出（顶层 fuzz/ 目录，非版本跟踪）
 fuzz/
+
+# Local kernel verification scratch: run logs, probe output and one-off
+# helper scripts. tmpx/ grows to hundreds of MB of QEMU logs and must never
+# enter the commit surface.
+tmpx/
+# Compiled LD_PRELOAD allocator probe; rebuild with scripts/dcc_alloc_count.sh.
+scripts/baselines/alloc_count/*.so

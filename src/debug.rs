@@ -1433,6 +1433,46 @@ pub(crate) fn dbg_rss(tag: &str) {
     eprintln!("DBGRSS {tag}: rss={} MB", crate::debug::dbg_rss_kb() / 1024);
 }
 
+/// per-TU RSS 预算检查（W44）。
+///
+/// 由 `driver.rs` 的 `phase` 闭包**无条件**调用：独立于 `DCC_DBG_MEM`，否则
+/// 「要诊断内存就得先打开会改变时序的 mem 打点」就绕不开。关闭态（默认
+/// `DCC_MAX_RSS_MB=0`）只多一次 `OnceLock` 读 + 分支。
+///
+/// * `DCC_MAX_RSS_MB=N`（N>0）：当前 RSS 超过 N MB 时发 `W1018`（含阶段与
+///   当前/上限 MB）；
+/// * `DCC_MAX_RSS_MB_ABORT=1`：超限时直接失败退出（非 0 退出码）。
+///
+/// 该环境变量名同时是 `scripts/kernel_perf_baseline.sh` capability probe 的
+/// 探测目标（W45 之前基线 RSS 列打印 `SKIP`）。
+pub(crate) fn rss_budget_check(tag: &str) {
+    static LIMIT_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static ABORT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let limit = *LIMIT_MB.get_or_init(|| {
+        std::env::var("DCC_MAX_RSS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+    if limit == 0 {
+        return;
+    }
+    let cur_mb = crate::debug::dbg_rss_kb() / 1024;
+    if cur_mb <= limit {
+        return;
+    }
+    eprintln!("dcc: warning[W1018]: RSS 预算超限：阶段 {tag}，当前 {cur_mb} MB，上限 {limit} MB");
+    let abort = *ABORT.get_or_init(|| {
+        std::env::var("DCC_MAX_RSS_MB_ABORT")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    });
+    if abort {
+        eprintln!("dcc: error[W1018]: 已设置 DCC_MAX_RSS_MB_ABORT=1，编译中止");
+        std::process::exit(1);
+    }
+}
+
 /// 完整 DWARF v4/v5 + 辅助节生成（主入口）
 pub fn build_dwarf_full(cu: CompileUnit, opts: &DebugOptions) -> DebugSections {
     // 四个消费者（info / line / aranges / frame）一律只读归一化后的这一份，见 `normalize_cu`。

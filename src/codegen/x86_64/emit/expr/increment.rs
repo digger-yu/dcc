@@ -28,7 +28,14 @@ impl super::super::super::Codegen {
         }
         let step: i64 = if inner_ty.is_ptr() {
             if let Type::Ptr(ref inner) = inner_ty {
-                inner.size() as i64
+                // GCC/Clang 把 `sizeof(void)` 定为 1，`void *` 自增按字节前进；
+                // 而 `Type::Void.size()` 是 0（其余通路靠它表示「宽度未知」）。
+                // 这里必须夹到 1，否则 `void *p; p++` 发 `add $0`，指针原地不动。
+                // 实测后果：mm/maccess.c 的 `strncpy_from_kernel_nofault` 循环里
+                // `src++` 变成 `src += 0`，dst 一路冲过缓冲区踩穿内核栈（#121 启动
+                // 20s 在 dump_mapping 的 fname[64] 上 Oops 0002）。
+                // 与 x86_16 的 `incdec_step`（`...unwrap_or(1).max(1)`）同一口径。
+                (inner.size() as i64).max(1)
             } else {
                 1
             }
@@ -293,7 +300,8 @@ impl super::super::super::Codegen {
                 // 按类型大小写回栈
                 match ty_sz {
                     1 => {
-                        let rex = 0x49u8 | if dst >= 8 { 0x04 } else { 0 };
+                        // REX.W 对 8 位 mov 不存在（宽度由 0x88 决定），只需 REX.B。
+                        let rex = 0x41u8 | if dst >= 8 { 0x04 } else { 0 };
                         use crate::codegen::x86_64::emit::gas::{
                             mem_disp as gas_mem_disp, REG8 as GAS_REG8,
                         };
@@ -313,7 +321,8 @@ impl super::super::super::Codegen {
                         self.emit_insn(&Insn::raw_with_gas(&bytes, &gas));
                     },
                     2 => {
-                        let rex = 0x49u8 | if dst >= 8 { 0x04 } else { 0 };
+                        // 同理：0x66 已给出 16 位宽度，REX.W 多余（`66 49 89` → `66 41 89`）。
+                        let rex = 0x41u8 | if dst >= 8 { 0x04 } else { 0 };
                         use crate::codegen::x86_64::emit::gas::{
                             mem_disp as gas_mem_disp, REG16 as GAS_REG16,
                         };

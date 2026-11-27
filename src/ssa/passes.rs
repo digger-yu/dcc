@@ -54,6 +54,8 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     if level < 2 {
         return;
     }
+    // W43：本函数的 SSA 迭代记账（`DCC_PASS_COUNT=1` 才累计）。
+    let metrics = crate::pass_metrics::function_enter(func.blocks.len());
     // P16 软件流水：**必须在其它改写循环的 pass 之前跑**。放到管线末尾时实测产物
     // 与关闭时逐字节相同（-O2 下一个循环也没流水）：ivop / GVN / SCCP / 展开 / 分块
     // 早就把归纳变量链与 latch 改成了分类器不认识的形状。流水本身要重建循环结构
@@ -134,6 +136,10 @@ pub fn run_with_opts(func: &mut Function, level: u8, _strict_aliasing: bool) {
     // 控制流但会改变块内容)。`rebuild_block` 与 `find_loop_body_multi` 沿 `preds` 走,
     // 所以管线**结束前必须刷一次 CFG 缓存**, 否则重建拿到的是旧边。
     refresh_cfg_caches(func);
+    // W43：结束本函数记账；debug 构建在这里断言块访问次数上界，release 不断言。
+    crate::pass_metrics::function_leave(metrics);
+    // W44：SSA 每函数往返后再检查一次 RSS（大 TU 的主要增长点）。
+    crate::debug::rss_budget_check("ssa");
 }
 
 /// P16 软件流水的执行入口：对每个候选头跑闸门，通过就落地。
@@ -1390,10 +1396,14 @@ pub fn sparse_conditional_constant_propagation(func: &mut Function) -> bool {
     while changed && iter < 16 {
         changed = false;
         iter += 1;
+        // W43：一次不动点迭代 = 一轮整树扫描（SCCP 最多 16 轮，这是「同一块被
+        // 访问 >2 次即 panic」那条判据会误报的地方）。
+        crate::pass_metrics::round();
         for bb_name in &sweep_order {
             let Some(b) = func.blocks.get(bb_name) else {
                 continue;
             };
+            crate::pass_metrics::block_visit();
             for inst in &b.insts {
                 let v = match &inst.kind {
                     InstKind::Bin { op, l, r } => {
@@ -2809,7 +2819,9 @@ fn walk_items_refs(
                 // 重复展开，规模是指数级。实测 `net/ipv4/tcp_input.o` 因此 25 分钟不出产物，
                 // perf/gdb 一直停在 `walk_type_refs` 的 Struct 分支上。一次展开内按字段表
                 // 地址去重：同一份字段表里的 VLA bound 只会被收一遍，收集本身是幂等的。
-                let mut ty_seen: HashSet<usize> = HashSet::new();
+                // W42：`VisitSet` 实例作用域是**一个声明根**，不得跨声明共享（变量槽按
+                // 首次出现序分配，跨根去重会改变 `var_bytes`/帧）。
+                let mut ty_seen = crate::visit_set::VisitSet::new();
                 walk_type_refs(&v.ty, func_names, calls, address_taken, &mut ty_seen);
                 // `__attribute__((cleanup(f)))` 是一个**调用**，只是不写成 `Expr::Call`。
                 // 不记进调用图，DCE 就会把只被 cleanup 用的 static 函数删掉：实测
@@ -2838,7 +2850,7 @@ fn walk_type_refs(
     func_names: &HashSet<String>,
     calls: &mut Vec<String>,
     address_taken: &mut HashSet<String>,
-    seen: &mut HashSet<usize>,
+    seen: &mut crate::visit_set::VisitSet,
 ) {
     use crate::ast::{ArraySize, Type};
     match ty {
@@ -2858,6 +2870,7 @@ fn walk_type_refs(
         // （实测 `fs/notify/fdinfo.o` 的 `size_mul`/`size_add` 仍然被删）。
         Type::Struct(_, fields, _, _) | Type::Union(_, fields, _, _) => {
             // 同一份字段表只展开一次（见调用点处 `ty_seen` 的理由）。
+            // insert-only（W41）：这里不判环，只登记，不调 leave。
             if !seen.insert(std::sync::Arc::as_ptr(fields) as usize) {
                 return;
             }
@@ -6283,5 +6296,72 @@ mod tests {
             }
         }
         panic!("找不到函数 f");
+    }
+
+    fn type_field(name: &str, ty: Type) -> Field {
+        Field {
+            name: name.to_string(),
+            ty,
+            offset: 0,
+            bit_width: None,
+            bit_offset: 0,
+            quals: QualifierFlags::empty(),
+            ptr_quals: Vec::new(),
+            field_align: None,
+            field_packed: false,
+        }
+    }
+
+    fn ptr_to(t: Type) -> Type {
+        Type::Ptr(Box::new(QualType {
+            base: t,
+            quals: QualifierFlags::empty(),
+            addr_space: AddrSpace::None,
+        }))
+    }
+
+    /// W41：`walk_type_refs` 与 `collect_free_idents_type` 同形 —— 20 层共享 DAG 的
+    /// 叶子（VLA bound 里的调用）只能被收集一次。不去重时路径数是 2^20。
+    #[test]
+    fn walk_type_refs_dedupes_shared_type_dag() {
+        let leaf_call = Expr::Call {
+            callee: Box::new(Expr::Ident {
+                name: Ident {
+                    name: "leaf".to_string(),
+                    span: span(),
+                },
+                span: span(),
+                ty: Type::Int,
+            }),
+            args: vec![],
+            span: span(),
+            ty: Type::Int,
+        };
+        let leaf_arr =
+            Type::Array(Box::new(QualType::new(Type::Int)), ArraySize::Var(Box::new(leaf_call)));
+        let mut cur = Type::Struct(
+            "leaf".to_string(),
+            std::sync::Arc::new(vec![type_field("arr", leaf_arr)]),
+            8,
+            false,
+        );
+        for i in 0..20 {
+            cur = Type::Struct(
+                format!("a{i}"),
+                std::sync::Arc::new(vec![
+                    type_field("p", ptr_to(cur.clone())),
+                    type_field("q", ptr_to(cur.clone())),
+                ]),
+                8,
+                false,
+            );
+        }
+        let func_names: HashSet<String> = HashSet::new();
+        let mut calls: Vec<String> = Vec::new();
+        let mut address_taken: HashSet<String> = HashSet::new();
+        let mut seen = crate::visit_set::VisitSet::new();
+        walk_type_refs(&cur, &func_names, &mut calls, &mut address_taken, &mut seen);
+        assert_eq!(calls.len(), 1, "共享叶子只能被收集一次（不去重时是 2^20 条路径）");
+        assert_eq!(calls[0], "leaf");
     }
 }

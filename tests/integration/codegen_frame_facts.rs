@@ -55,9 +55,20 @@ fn raw_facts_survive_after_raw_insn() {
         "关掉 R_RAW 之后帧载入没有变多（关 {n_off} / 开 {n_on}）⇒ S1 补全的写集其实没有被 \
          任何热路径用到，本条判据会永远绿；这时应当删掉这一位而不是留着它"
     );
+    // 载入必须**真的**少一截（不是一次换一条的偶然）：W36 打开后这两臂的读数分别是
+    // 62/54 与 115/107，两次都稳定差 8；门槛写 6 是为了留一点形状漂移的余地，
+    // 仍能把「转发只顶掉一条 mov」那种假收益挡在外面。
     assert!(
-        insn_count(&on) < insn_count(&off),
-        "R_RAW 不减少总指令数（关 {} / 开 {}）",
+        n_off - n_on >= 6,
+        "R_RAW 的收益太小（关 {n_off} / 开 {n_on}）：这条事实大概只顶掉了一两条 mov\n"
+    );
+    // 总指令条数只钉**上界**：转发一次帧载入有时是把它换成一条寄存器间 `movq`
+    //（实测 W36 打开后 `bootstrap_selftest.c` 里 `mov -160(%r13), %rcx` → `movq %rax, %rcx`
+    // 一条换一条，总数不变），所以「必须严格变少」不是这条事实的性质。
+    // 反过来「变多」必然是错的（放宽只能少发），所以严格方向仍然是红法。
+    assert!(
+        insn_count(&on) <= insn_count(&off),
+        "R_RAW 反而增加了总指令数（关 {} / 开 {}）",
         insn_count(&off),
         insn_count(&on)
     );
@@ -878,4 +889,96 @@ int main(void){
             flags.join(" ")
         );
     }
+}
+
+// ===== W28–W32 帧几何重构的验收判据 =====
+
+/// W32-④：`DCC_FRAME_SKIP_HOMED=0/1` 两臂 × 四档的执行结果必须一致（产物允许不同）。
+///
+/// 这条同时守住两件事：
+///   1. 帧槽裁剪（W30 与 `DCC_FRAME_SKIP_HOMED` 同一条判据）只影响帧几何，不影响值；
+///   2. 两臂都是可跑的（`0` 是 A/B 关臂，不是一条死代码路径）。
+///
+/// 参照系取 gcc 的 `-O0` 结果（同样的夹具、同样的 main 返回值），不拿 dcc 自证。
+#[test]
+fn frame_skip_homed_arms_are_value_equivalent() {
+    const SRC: &str = r#"
+static long mix(long a, long b, long c) { return a * 3 + b * 5 + c; }
+long run(long n) {
+    long a = n + 1, b = n * 2, c = n - 3, s = 0;
+    for (int i = 0; i < 8; i++) {
+        s += mix(a, b, c);      /* 三个跨 call 活变量：正是寄存器家/帧槽的分歧点 */
+        a += i;
+        b ^= s;
+        c -= i;
+    }
+    return a + b + c + s;
+}
+int main(void) { return run(5) > 0 ? 0 : 1; }
+"#;
+    let gcc = run_gcc_cross_check("skip-homed-equiv", SRC);
+    for lvl in ["-O0", "-O1", "-O2", "-O3"] {
+        for arm in ["0", "1"] {
+            let (o, e) = run_compile_and_run_env(
+                &format!("skip-homed-{lvl}-{arm}"),
+                SRC,
+                &[lvl],
+                &[("DCC_FRAME_SKIP_HOMED", arm)],
+            );
+            assert!(
+                o.status.success(),
+                "{lvl}/DCC_FRAME_SKIP_HOMED={arm} 编译失败: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            assert_eq!(
+                run_exe(&e),
+                gcc,
+                "{lvl}/DCC_FRAME_SKIP_HOMED={arm} 与 gcc 结果不同（帧槽裁剪改变了值）"
+            );
+        }
+    }
+}
+
+/// W29：没有 Binop 溅出站点的零参零局部叶函数不得再 `sub rsp`（`frame_size == 0`）。
+///
+/// 判据取 `.s` 文本：函数体里没有 `sub $N, %rsp`（序言的 `push %r13` / `mov %rsp,%r13`
+/// 仍在）。红法：把 `SpillDepth::NoSite` 按 1 槽处理（`DCC_FRAME_TEMP_ZERO=0` 就是那条
+/// 回退臂的显式形式），或让它退回 `(max_expr_depth+1).max(2)` ⇒ `sub` 再次出现。
+///
+/// 夹具里不能写内联 asm：`compute_callee_plan` 对含 asm 的函数恒留 4 个 callee-saved
+/// 槽（32B，见该函数的注释），那会让本用例的帧非零而与 W29 无关。
+#[test]
+fn leaf_without_spill_site_has_no_sub_rsp() {
+    const SRC: &str = "void leaf(void) { }\nint main(void) { leaf(); return 0; }\n";
+    let (asm, err) = compile_asm_text_with_env(
+        "leaf-zero-frame",
+        SRC,
+        &["-O0"],
+        &[("DCC_FRAME_TEMP_ZERO", "1")],
+    );
+    assert!(!asm.is_empty(), "dcc -S 失败: {err}");
+    let body = extract_function_body(&asm, "leaf");
+    assert!(!body.is_empty(), "汇编里找不到 leaf:\n{asm}");
+    let has_sub = body
+        .lines()
+        .any(|l| l.trim_start().starts_with("sub") && l.contains("%rsp"));
+    assert!(
+        !has_sub,
+        "零参零局部、无 Binop 的叶函数仍在 `sub $N, %rsp`（W29 没生效）:\n{body}"
+    );
+    // 回退臂：显式关掉 temp 归零 ⇒ 至少 1 个 temp 槽 ⇒ 重新出现 sub（证明上面那条不是空跑）。
+    let (asm_old, err_old) = compile_asm_text_with_env(
+        "leaf-zero-frame-old",
+        SRC,
+        &["-O0"],
+        &[("DCC_FRAME_TEMP_ZERO", "0")],
+    );
+    assert!(!asm_old.is_empty(), "dcc -S 失败: {err_old}");
+    let body_old = extract_function_body(&asm_old, "leaf");
+    assert!(
+        body_old
+            .lines()
+            .any(|l| l.trim_start().starts_with("sub") && l.contains("%rsp")),
+        "DCC_FRAME_TEMP_ZERO=0 没有回到「至少 1 槽」的旧地板:\n{body_old}"
+    );
 }

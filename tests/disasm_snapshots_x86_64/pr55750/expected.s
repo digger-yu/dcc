@@ -2,7 +2,7 @@ foo:
 push %r13
 mov %rsp,%r13
 sub $0x40,%rsp
-mov %rdi,-0x10(%r13)
+mov %rdi,-0x8(%r13)
 lea 0x0(%rip),%rax
 push %rax
 mov %edi,%ecx

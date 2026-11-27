@@ -515,6 +515,26 @@ fn best_effort_lower_type(ty: &ast::Type) -> ValueType {
 /// Returns `Err(errors)` only when there are actual `Severity::Error`
 /// diagnostics that prevent further compilation.
 pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diagnostic>> {
+    let (functions, globals, type_defs, warnings) = lower_ir(&source)?;
+    Ok((
+        Module {
+            functions,
+            globals,
+            type_defs,
+            type_info_cache: Vec::new(),
+            source,
+        },
+        warnings,
+    ))
+}
+
+/// 只读地从 AST 生成 IR 分量；`lower` 与 `resync` 共用。
+///
+/// 之所以单独拆出，是为了让 `resync` 能借 `Module::source` 重新 lower，
+/// 而不必先 `Program::clone()` 整棵树（W11）。
+pub(crate) type LoweredIr = (Vec<Function>, Vec<Global>, Vec<ast::Decl>, Vec<Diagnostic>);
+
+fn lower_ir(source: &ast::Program) -> Result<LoweredIr, Vec<Diagnostic>> {
     // Pre-scan type definitions for Type::Named resolution
     let mut type_map: HashMap<String, Type> = HashMap::new();
     for decl in &source.decls {
@@ -565,7 +585,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
         }
     }
     // 预分析 static local 变量, 用于 IR 层名字解析
-    let sl_map = crate::static_locals::analyze_static_locals(&source);
+    let sl_map = crate::static_locals::analyze_static_locals(source);
     let mut cx = Lowering {
         diagnostics: Vec::new(),
         type_defs: type_map,
@@ -663,16 +683,7 @@ pub fn lower(source: ast::Program) -> Result<(Module, Vec<Diagnostic>), Vec<Diag
         }
     }
     if errors.is_empty() {
-        Ok((
-            Module {
-                functions,
-                globals,
-                type_defs,
-                type_info_cache: Vec::new(),
-                source,
-            },
-            warnings,
-        ))
+        Ok((functions, globals, type_defs, warnings))
     } else {
         // Include warnings alongside fatal errors so the user sees them.
         errors.extend(warnings);
@@ -728,10 +739,19 @@ pub fn validate(module: &Module) -> Result<(), Vec<Diagnostic>> {
 
 /// opt 改写 AST 后，从 `Module::source` 重新 lower 函数/全局 IR 图。
 pub fn resync(module: &mut Module) -> Result<(), Vec<Diagnostic>> {
-    let (fresh, _warnings) = lower(module.source().clone())?;
-    module.functions = fresh.functions;
-    module.globals = fresh.globals;
-    module.type_defs = fresh.type_defs;
+    // W11：默认借 source 重新 lower，避免整棵 Program 深拷。
+    // DCC_RESYNC_CLONE=1 保留旧的 clone 路径作为回退。
+    let cloned;
+    let source: &ast::Program = if std::env::var_os("DCC_RESYNC_CLONE").is_some() {
+        cloned = module.source().clone();
+        &cloned
+    } else {
+        module.source()
+    };
+    let (functions, globals, type_defs, _warnings) = lower_ir(source)?;
+    module.functions = functions;
+    module.globals = globals;
+    module.type_defs = type_defs;
     module.type_info_cache = Vec::new(); // invalidate cache
     Ok(())
 }
@@ -1144,18 +1164,16 @@ struct Lowering {
 impl ValueType {
     /// Compute the size in bytes of this type.
     pub fn size(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 0,
             Self::Integer { bits, .. } => (*bits as usize).div_ceil(8),
             Self::Float { bits } => (*bits as usize).div_ceil(8),
             Self::Float128 => 16,
-            Self::Pointer(_pointee) => {
-                // On all supported targets, pointers are 8 bytes (64-bit)
-                std::mem::size_of::<usize>()
-            },
+            Self::Pointer(_pointee) => dm.ptr as usize,
             Self::Array(elem, count) => elem.size().saturating_mul(count.unwrap_or(0)),
             Self::Aggregate { size, .. } => *size,
-            Self::Function { .. } => std::mem::size_of::<usize>(), // Function pointer
+            Self::Function { .. } => dm.ptr as usize, // Function pointer
             Self::Vector(elem, len) => elem.size().saturating_mul(*len),
             Self::Complex(inner) => inner.size().saturating_mul(2),
             Self::Imaginary(inner) => inner.size(),
@@ -1164,6 +1182,7 @@ impl ValueType {
 
     /// Get alignment requirement in bytes.
     pub fn align(&self) -> usize {
+        let dm = crate::target::active_data_model();
         match self {
             Self::Void => 1,
             Self::Integer { bits, .. } | Self::Float { bits } => {
@@ -1171,10 +1190,10 @@ impl ValueType {
                 bytes.min(8)
             },
             Self::Float128 => 16,
-            Self::Pointer(_) => 8,
+            Self::Pointer(_) => dm.ptr as usize,
             Self::Array(elem, _) => elem.align(),
             Self::Aggregate { .. } => 1,
-            Self::Function { .. } => 8,
+            Self::Function { .. } => dm.ptr as usize,
             Self::Vector(elem, _) => elem.align(),
             Self::Complex(inner) => inner.align(),
             Self::Imaginary(inner) => inner.align(),

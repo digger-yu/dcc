@@ -2101,6 +2101,90 @@ impl Codegen {
             _ => self.store_stack(reg, off),
         }
     }
+    /// `__int128`/`unsigned __int128` 值的**唯一落槽入口**（三个声明发射点共用：
+    /// `emit/stmt.rs::gen_block_item`、`emit/functions.rs` 顶层声明、
+    /// `emit/expr/dispatch.rs` 的 `Expr::StmtExpr` 臂）。
+    ///
+    /// 值通道是 `rdx:rax`（低半 rax、高半 rdx），而 `store_stack` 一次只写 8 字节，
+    /// 所以 16 字节对象必须写两次。漏掉高半不是「高半保持旧值」而是**读到栈残值**：
+    /// 循环里的 `__int128 v = va_arg(...)` 之后再 `v >> 64` 会读到上一轮的字节，
+    /// 内联展开出的 `({ __int128 k = (__int128)0; switch (k) … })` 则让选择子
+    /// 永远不匹配任何 case（W33 第五形状 / W36 的 `switch_dispatch_shapes.c`）。
+    ///
+    /// `extend_narrow`：源不是 128 位时，是否先把 rdx 归一再整存。
+    ///   * `true`  —— 窄整型源按有无符号零/符号扩展（与顶层声明原有的 P1-4 口径一致）；
+    ///     浮点源仍然只落低半（float→int128 的转换通道只备 rax，rdx 无定义）。
+    ///   * `false` —— 历史口径：只落低半（`gen_block_item` 的历史行为，W33–W35 的
+    ///     逐字节 A/B 认的就是它；语义插入的 `Cast` 已经让绝大多数初始化器变成
+    ///     128 位源，所以这条兜底只覆盖没有插入转换的形态）。
+    pub(crate) fn store_int128_value(&mut self, name: &str, init_ty: &Type, extend_narrow: bool) {
+        if !matches!(init_ty, Type::Int128 | Type::UInt128) {
+            if !extend_narrow || !Self::is_integer_type(init_ty) {
+                // 只落低半：`mov_to_stack` 对 16 字节对象同样只写一个 8 字节 store。
+                self.mov_to_stack(0, name);
+                return;
+            }
+            // 窄整型源：高半由 rdx 归一得到。无符号源清零，有符号源 cqo（与顶层声明
+            // 的那条 P1-4 路径逐指令一致，两处不再各写一份）。
+            let unsigned = matches!(
+                init_ty,
+                Type::Bool
+                    | Type::UChar
+                    | Type::UShort
+                    | Type::UInt
+                    | Type::ULong
+                    | Type::ULongLong
+            );
+            if unsigned {
+                let insn = Insn::new(
+                    crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                        op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                        width: crate::codegen::shared::asm_operand::Width::B64,
+                        dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                        src: crate::codegen::x86_64::opcode::Operand::Reg(
+                            2,
+                            crate::codegen::shared::asm_operand::Width::B64,
+                        ),
+                    },
+                    &[],
+                );
+                if !self.emit_insn(&insn) {
+                    self.emit_insn(&Insn::new(
+                        crate::codegen::x86_64::opcode::X86_64Opcode::AluRm {
+                            op: crate::codegen::x86_64::opcode::AluOp::Xor,
+                            width: crate::codegen::shared::asm_operand::Width::B64,
+                            dst: crate::codegen::x86_64::opcode::Operand::Reg(
+                                2,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                            src: crate::codegen::x86_64::opcode::Operand::Reg(
+                                2,
+                                crate::codegen::shared::asm_operand::Width::B64,
+                            ),
+                        },
+                        &[],
+                    ));
+                }
+            } else {
+                // cqo: rdx = rax 的符号扩展（有符号窄源的高半）。
+                self.emit_insn(&Insn::sign_extend_rax_to_rdx(
+                    crate::codegen::shared::asm_operand::Width::B64,
+                ));
+            }
+        }
+        // 落槽位置同理只问 `home_for`（128 位对象没有 Reg 家：`bindable_ty` 限 ≤8B）。
+        let home = self.home_for(name);
+        let off = match home {
+            crate::location::Location::Stack(o) => o,
+            crate::location::Location::Spill(slot) => self.frame_layout.spill_off(slot),
+            other => self.unplumbed_home("store_int128_value", &other, name),
+        };
+        self.store_stack(0, off); // 低半 rax → [r13+off]
+        self.store_stack(2, off + 8); // 高半 rdx → [r13+off+8]
+    }
     pub(crate) fn store_stack_imm32(&mut self, off: i64, val: i32) {
         // P11 Bucket AE: mov dword [r13+off], imm32 via store_imm32_mem.
         // r13=13 (>=8) 自动发 REX.B=0x01 (0x41); C7 /0 id.

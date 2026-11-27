@@ -187,6 +187,19 @@ pub const CANARY_OFF: i64 = -8;
 /// 每个 spill 槽的字节数（GP 槽位，与变量区同口径）。
 pub const SPILL_SLOT_BYTES: i64 = 8;
 
+/// W28 的回退开关（`DCC_FRAME_NO_VAR_FIRST_SLOT=1`）：强制按旧口径收变量区首槽那 8B。
+///
+/// 默认（未设置）走新口径：只有本帧**真的有区域需要**那 8B（[`FramePlan::has_var_area`]）
+/// 时才预留。显式置 `1` 是同一编译器上的 A/B 对照臂，产物回到「恒留 8B」的旧几何。
+fn legacy_var_first_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DCC_FRAME_NO_VAR_FIRST_SLOT")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// 解算的输入：全部来自**发射之前**已有的静态扫描。
 #[derive(Debug, Clone, Copy)]
 pub struct FramePlan {
@@ -244,6 +257,26 @@ pub struct FramePlan {
     /// 金丝雀与跳表基址都不存在的函数不付这 8B —— 内核 16KB 任务栈上每个
     /// 这样的帧都多出 8B 余量，而启动路径的溢出缺口实测只有 24–56B。
     pub top_cell: bool,
+}
+
+impl FramePlan {
+    /// 本帧是否真的需要「变量区第一槽」那 8B（W28）。
+    ///
+    /// 旧口径在帧头里恒收这 8B：它让变量区从最后一个 temp 槽再往下让一格。但帧头/变量区
+    /// 之下还排着四块按 `-hdr` 锚定的区域 —— 变量区、晚分配带、sret/物化区、spill 带。
+    /// 只要其中**任何一块**非空，它们的最低字节就要与最后一个 temp 槽隔开，那 8B 必须留；
+    /// 四块全空时（零参零局部、没有 Binop 溅出、没有 sret、没有 spill 的内核叶函数）
+    /// 这 8B 没有任何主人，[`LayoutMap::resolve`] 按需省掉它。
+    ///
+    /// 做成**派生读数**而不是 `FramePlan` 的存储字段：它是四个输入的纯函数，存成字段就
+    /// 多一个可能与输入不一致的真源，而错的那一边正好是静默少留 8B（变量区首槽压到
+    /// 最后一个 temp 槽上）。[`LayoutMap::resolve`] 的反向断言守的就是这条线。
+    ///
+    /// `sret_ptr_slot` 不在这里：sret 隐藏指针住在帧底（`sret_ptr_off`），不依赖 `hdr`；
+    /// 它自己的 `BOTTOM_PAD` 由 `resolve` 单独计入。
+    pub const fn has_var_area(&self) -> bool {
+        self.var_bytes > 0 || self.late_slots > 0 || self.spill_slots > 0 || self.sret_need > 0
+    }
 }
 
 /// 解算的输出：一帧里所有带的边界与大小，一次算完，此后无人再「现场推算」。
@@ -369,6 +402,22 @@ impl LayoutMap {
         top + CS_SAVE_SLOT_BYTES + cs_slots * CS_SAVE_SLOT_BYTES + temp_slots * 8
     }
 
+    /// 不含「变量区第一槽」的帧头：`(FRAME_TOP_BYTES 若 top_cell) + 8*cs_slots + 8*temp_slots`。
+    ///
+    /// **只在 [`LayoutMap::resolve`] 内使用**（W28）。为什么必须是私有、且只给解算用：
+    /// 规划期的 `ScopedVarAlloc::alloc_one` / `register_var` / 形参落位都要在解算之前算
+    /// 出偏移，它们必须拿到「**含** 8B」的 [`Self::hdr_of`]，否则一个后来真占变量区的
+    /// 帧会在规划期按「不含 8」定偏移、解算期按「含 8」排区，两边差一格。解算期已知
+    /// 全部输入（`FramePlan`），所以只有这里能安全地判「这 8B 有没有主人」。
+    ///
+    /// 与 `hdr_of` 的关系：`hdr_of_no_var_slot = hdr_of - 8`。它等于 `-temp_slot(temps-1)`，
+    /// 也就是变量区首槽会与最后一个 temp 槽同址 —— 只有 [`FramePlan::has_var_area`] 为假
+    /// （四块锚定区全空）时才允许发生。
+    const fn hdr_of_no_var_slot(temp_slots: i64, cs_slots: i64, top_cell: bool) -> i64 {
+        let top = if top_cell { FRAME_TOP_BYTES } else { 0 };
+        top + cs_slots * CS_SAVE_SLOT_BYTES + temp_slots * 8
+    }
+
     /// 第 `j` 个已规划 callee-saved 保存槽的偏移：`-(top + 8 + 8j)`。
     ///
     /// 序言保存与尾声恢复共用本函数 —— 两处各写一遍 `-(16 + 8*j)` 在 `top_cell`
@@ -388,7 +437,36 @@ impl LayoutMap {
     /// 与旧代码逐字同口径（旧式全程 `saturating_add`，本函数不得改成会 overflow-check
     /// 的裸 `+`：那是 dev profile 下的不等价）。
     pub fn resolve(p: &FramePlan) -> Self {
-        let hdr = Self::hdr_of(p.temp_slots, p.cs_slots, p.top_cell);
+        // W28：变量区首槽按需。`has_var_area` 为假时四块锚定区（变量区 / 晚分配带 /
+        // sret 物化区 / spill 带）全空，那 8B 没有主人，省掉；为真时与旧口径逐字节一致。
+        // `DCC_FRAME_NO_VAR_FIRST_SLOT=1` 强制旧口径（恒留 8B）作 A/B 对照。
+        let keep_var_slot = p.has_var_area() || legacy_var_first_slot();
+        let hdr = if keep_var_slot {
+            Self::hdr_of(p.temp_slots, p.cs_slots, p.top_cell)
+        } else {
+            Self::hdr_of_no_var_slot(p.temp_slots, p.cs_slots, p.top_cell)
+        };
+        // 反向断言（不是恒真）：`hdr == 0` 意味着帧顶格 / cs 槽 / temp 槽全为零，此时
+        // 变量区首槽、`late_band_top`、`sret_region_base`、`spill_band_top` 都等于 0
+        // （也就是 `%r13+0` = 保存的 r13 自己）。所以 `hdr == 0` 只允许出现在四块
+        // 锚定区全空、且没有任何 temp 槽的帧里 —— 否则就是 `has_var_area` 的判据漏了
+        // 一块区，变量/晚分配/sret/spill 会写到保存的 r13 上。
+        assert!(
+            hdr != 0
+                || (p.temp_slots == 0
+                    && p.late_slots == 0
+                    && p.sret_need == 0
+                    && p.spill_slots == 0
+                    && p.var_bytes == 0),
+            "帧头解算为 0 但仍有区域要落在这个位置：temp_slots={} late_slots={} sret_need={} \
+             spill_slots={} var_bytes={} —— `FramePlan::has_var_area` 漏判了一块锚定区，\
+             变量区首槽会压到 `%r13+0`（保存的 r13 自身）",
+            p.temp_slots,
+            p.late_slots,
+            p.sret_need,
+            p.spill_slots,
+            p.var_bytes
+        );
         let spill_band_bytes = p.spill_slots.saturating_mul(SPILL_SLOT_BYTES);
         // 帧底那摞带的总高（不含 sret/spill：那两个是分配区，不是定长带）。
         let bottom_bands = p
@@ -696,6 +774,12 @@ mod tests {
 
     /// 典型一帧：搬前搬后必须给出**完全相同**的坐标。这里的期望值是手工按
     /// 搬迁前 `emit/functions.rs:627-642` 的算式逐项算出来的。
+    ///
+    /// W28 之后这条仍是「有区域要用变量区首槽」的那一类函数的判据：本用例有
+    /// `var_bytes=80` / `sret_need=64`，[`FramePlan::has_var_area`] 为真，帧头仍含
+    /// 那 8B，所以**逐字节不变**。变的是四块锚定区（变量区 / 晚分配带 / sret 物化区 /
+    /// spill 带）**全空**的帧：它们少付 8B（16 对齐后可能少 16B）。那一类见下面的
+    /// `var_first_slot_is_only_paid_when_some_anchor_area_exists`。
     #[test]
     fn resolve_reproduces_the_legacy_offsets_bit_for_bit() {
         // temp_slots=3, var_bytes=80, sret_need=64, 变参: va_slots=176, 嵌套: sc=8
@@ -1054,7 +1138,10 @@ mod tests {
         let l = LayoutMap::resolve(&p);
         // raw = 32+64+16+48+512+256+48 + BOTTOM_PAD(8) = 984，16 对齐后 992。
         // §5.42 的帧头在 cs=4 时与旧口径（48+8t）同值，本用例逐字节等于搬迁前。
-        assert_eq!(l.frame_size, 992, "先钉住当前公式");
+        // W28：本帧有 `var_bytes=32` / `sret_need=16` ⇒ 变量区首槽那 8B 仍要付
+        // （`has_var_area` 为真），所以 992 这个数在新口径下**不变**；四块锚定区
+        // 全空的帧才会少 8B（见 `var_first_slot_is_only_paid_when_some_anchor_area_exists`）。
+        assert_eq!(l.frame_size, 992, "先钉住当前公式（有锚定区的帧不因 W28 变化）");
         assert_eq!(l.arena_room, 56, "诊断读数 = 规划期变量区 + sret 区 + 16 对齐富余");
         assert_eq!(l.frame_base(), -992, "帧底");
 
@@ -1137,7 +1224,16 @@ mod tests {
             stack_reserve: 48,
             spill_slots: 0,
         };
-        assert_eq!(LayoutMap::resolve(&p).hdr, LayoutMap::hdr_of(7, 4, true));
+        // W28：`hdr_of` 的公开语义不变（上面五条），但 `resolve` 在四块锚定区全空时
+        // 会省掉「变量区第一槽」那 8B。本 plan 的 var/late/sret/spill 全为 0、temp=7，
+        // 于是解算结果 = `hdr_of_no_var_slot(7,4,true)` = `hdr_of(7,4,true) - 8`。
+        assert!(!p.has_var_area());
+        assert_eq!(LayoutMap::resolve(&p).hdr, LayoutMap::hdr_of_no_var_slot(7, 4, true));
+        assert_eq!(
+            LayoutMap::resolve(&p).hdr,
+            LayoutMap::hdr_of(7, 4, true) - 8,
+            "W28 只省变量区首槽那一格；有锚定区的帧仍等于 hdr_of"
+        );
     }
 
     /// §8.11：没有金丝雀/跳表基址、也没有帧底那摞带的帧，两笔固定开销都不付。
@@ -1304,5 +1400,108 @@ mod tests {
             LayoutMap::unresolved().fits_in_late_band(-100000),
             "帧还没解算时也不得启用（规划期登记会走到这里）"
         );
+    }
+
+    /// W28-①：变量区首槽按需的**两个方向**。
+    ///
+    /// * 四块锚定区（变量区 / 晚分配带 / sret 物化区 / spill 带）全空 ⇒ 帧头不含那 8B。
+    ///   此时各带顶与最后一个 temp 槽同址（`late_band_top == -hdr == temp_slot(temps-1)`），
+    ///   但四条带都是**空带**，没有任何消费者会写那里。
+    /// * 任意一块非空 ⇒ 帧头保留 8B，所有带顶/区基**严格低于**每一个 temp 槽。
+    /// * `hdr == 0` 只允许出现在「全空且 0 个 temp 槽」的帧里（反向断言的可执行形式；
+    ///   计划原文的 `hdr==0 && temp_slots>0` 在新口径下不可达 —— 反向断言把
+    ///   `temp_slots > 0 ⇒ hdr > 0` 钉死了，所以这里改钉那条不可达性本身）。
+    #[test]
+    fn var_first_slot_is_only_paid_when_some_anchor_area_exists() {
+        let mk = |temp_slots: i64, var_bytes: i64, late: i64, sret: i64, spill: i64| FramePlan {
+            temp_slots,
+            cs_slots: 0,
+            top_cell: false,
+            var_bytes,
+            late_slots: late,
+            sret_need: sret,
+            sret_ptr_slot: 0,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            cx_band: 0,
+            vec_reserve: 0,
+            tramp_reserve: 0,
+            stack_reserve: 0,
+            spill_slots: spill,
+        };
+        // 空区 + 3 个 temp 槽：那 8B 不付。
+        let p_empty = mk(3, 0, 0, 0, 0);
+        assert!(!p_empty.has_var_area());
+        let empty = LayoutMap::resolve(&p_empty);
+        assert_eq!(empty.hdr, 24, "3 个 temp 槽、无锚定区 ⇒ 不再付变量区首槽");
+        assert_eq!(empty.hdr, LayoutMap::hdr_of_no_var_slot(3, 0, false));
+        // 各带顶与最后一个 temp 槽同址，但它们全是空带（没有消费者写这里）。
+        let last_temp = empty.temp_slot(2) as i64;
+        assert_eq!(empty.late_band_top, last_temp);
+        assert_eq!(empty.sret_region_base, last_temp);
+        assert_eq!(empty.spill_band_top, last_temp);
+        assert_eq!(empty.late_band_bytes, 0);
+        assert_eq!(empty.spill_band_bytes, 0);
+        // `hdr == 0` 只出现在全空且 0 个 temp 槽的帧里。
+        let zero = LayoutMap::resolve(&mk(0, 0, 0, 0, 0));
+        assert_eq!(zero.hdr, 0);
+        assert_eq!(zero.frame_size, 0);
+        let temps: Vec<i64> = (0..zero.temp_slots)
+            .map(|d| zero.temp_slot(d) as i64)
+            .collect();
+        assert!(temps.is_empty(), "本形状不得有任何 temp 槽");
+        for top in [
+            zero.late_band_top,
+            zero.sret_region_base,
+            zero.spill_band_top,
+        ] {
+            assert!(
+                !temps.contains(&top),
+                "hdr==0 时带顶 {top} 撞上了 temp 槽 —— 变量区首槽会压到保存的 r13"
+            );
+        }
+        // 任一块非空 ⇒ 保留 8B，带顶严格低于每个 temp 槽（这才是真正的防撞判据）。
+        for (var, late, sret, spill) in [(8, 0, 0, 0), (0, 1, 0, 0), (0, 0, 8, 0), (0, 0, 0, 1)] {
+            let p = mk(2, var, late, sret, spill);
+            assert!(p.has_var_area(), "var={var} late={late} sret={sret} spill={spill}");
+            let l = LayoutMap::resolve(&p);
+            assert_eq!(l.hdr, LayoutMap::hdr_of(2, 0, false));
+            for d in 0..l.temp_slots {
+                let t = l.temp_slot(d) as i64;
+                for top in [l.late_band_top, l.sret_region_base, l.spill_band_top] {
+                    assert!(top < t, "非空帧的锚定区顶 {top} 不得等于/高于 temp 槽 {d}@{t}");
+                }
+            }
+        }
+    }
+
+    /// W29-②：零参零局部、无 Binop 的叶函数 `frame_size == 0`（不发 `sub rsp`）。
+    ///
+    /// 三个输入同时成立才允许：`temp_slots == 0`（`SpillDepth::NoSite`）、
+    /// `cs_slots == 0`、`top_cell == false`（无金丝雀/跳表基址），且四块锚定区全空。
+    #[test]
+    fn leaf_function_with_no_site_and_no_area_has_a_zero_frame() {
+        let p = FramePlan {
+            temp_slots: 0,
+            cs_slots: 0,
+            top_cell: false,
+            var_bytes: 0,
+            late_slots: 0,
+            sret_need: 0,
+            sret_ptr_slot: 0,
+            va_slots: 0,
+            static_chain_slot: 0,
+            bf_rmw_reserve: 0,
+            cx_band: 0,
+            vec_reserve: 0,
+            tramp_reserve: 0,
+            stack_reserve: 0,
+            spill_slots: 0,
+        };
+        let l = LayoutMap::resolve(&p);
+        assert_eq!(l.frame_size, 0, "四块锚定区全空 + 0 个 temp 槽 ⇒ 不发 sub rsp");
+        assert_eq!(l.hdr, 0);
+        assert_eq!(l.frame_base(), 0);
     }
 }

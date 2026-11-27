@@ -4,6 +4,7 @@
 pub mod coff;
 // Note: backend, registry, features, elf, asm_constraints, mini_asm moved to shared/
 pub mod shared;
+pub mod x86_16;
 pub mod x86_64;
 
 // 全部后端 family 无条件参与构建: aarch64/arm (AAPCS 家族) 与 mips/mips64/riscv64

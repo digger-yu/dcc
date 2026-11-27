@@ -315,6 +315,104 @@ struct SwitchArm {
     span: Span,
 }
 
+/// selector 逐臂 clone 时，重复求值是否**结构上就不可接受**。
+///
+/// [`crate::semantics::expr_has_side_effects`] 的默认臂对 `StmtExpr`/`AsmExpr`/`VaArg`
+/// 一律答「无副作用」（它表达的是「重复读一个值是否有害」）。但 switch 降级是把
+/// selector **整棵 clone 进每个臂**：语句表达式会整段重复执行、`asm` 会重复发、
+/// `va_arg` 会重复推进。表达式位置内联把 `({ … })` 放进 selector 之后，这条就从
+/// 潜在问题变成现场：`tests/fixtures/opt/switch_selector_effects.c` 在 -O2/-O3 选错臂
+/// （内联出来的 `({ calls++; … })` 被判「无副作用」⇒ 按臂位重复自增）。
+///
+/// 只补「结构上不可 clone」这几类，**无副作用的语句表达式仍保持原形态**
+/// （`({ int t = a; t; })` 这类 `min()/max()` 形状 clone 多少次都一样），
+/// 以免绝大多数 switch 因这条修复而产物漂移。
+fn selector_clone_unsafe(e: &Expr) -> bool {
+    // volatile 对象的读本身就是可观察效果（C11 6.7.3p6），clone 会多读。
+    if crate::ast::type_has_volatile(&e.ty()) {
+        return true;
+    }
+    match e {
+        Expr::Int { .. }
+        | Expr::Char { .. }
+        | Expr::Float { .. }
+        | Expr::ComplexLit { .. }
+        | Expr::ComplexIntLit { .. }
+        | Expr::String { .. }
+        | Expr::Ident { .. }
+        | Expr::SizeofTy { .. }
+        | Expr::AlignofTy { .. } => false,
+        Expr::StmtExpr { block, .. } => !stmt_expr_clone_safe(&block.items),
+        // 这三类每次求值都有外部效应（发指令 / 推进变参 / 标签地址）。
+        Expr::AsmExpr { .. }
+        | Expr::VaArg { .. }
+        | Expr::VaArgPack { .. }
+        | Expr::LabelAddr { .. } => true,
+        Expr::PostInc { .. }
+        | Expr::PostDec { .. }
+        | Expr::PreInc { .. }
+        | Expr::PreDec { .. }
+        | Expr::Assign { .. }
+        | Expr::Call { .. } => true,
+        Expr::Unary { e: x, .. }
+        | Expr::Real { e: x, .. }
+        | Expr::Imag { e: x, .. }
+        | Expr::Cast { e: x, .. }
+        | Expr::AddrOf { e: x, .. }
+        | Expr::Deref { e: x, .. }
+        | Expr::SizeofExpr { e: x, .. }
+        | Expr::AlignofExpr { e: x, .. }
+        | Expr::Member { expr: x, .. } => selector_clone_unsafe(x),
+        Expr::Binop { l, r, .. } | Expr::Comma { l, r, .. } => {
+            selector_clone_unsafe(l) || selector_clone_unsafe(r)
+        },
+        Expr::Index { arr, idx, .. } => selector_clone_unsafe(arr) || selector_clone_unsafe(idx),
+        Expr::Cond {
+            cond, then_, else_, ..
+        } => {
+            selector_clone_unsafe(cond)
+                || selector_clone_unsafe(then_)
+                || selector_clone_unsafe(else_)
+        },
+        Expr::CompoundLit { inits, .. } | Expr::InitList { inits, .. } => {
+            inits.iter().any(|it| match it {
+                InitItem::Expr(x) => selector_clone_unsafe(x),
+                InitItem::Designated { value, designator } => {
+                    let idx_unsafe = match designator {
+                        crate::ast::Designator::Index(x) => selector_clone_unsafe(x),
+                        _ => false,
+                    };
+                    idx_unsafe || selector_clone_unsafe(value)
+                },
+            })
+        },
+        Expr::Offsetof { indices, .. } => indices.iter().any(|x| selector_clone_unsafe(x)),
+        // 认不准就保守：宁可多一个临时量，不要重复求值。
+        _ => true,
+    }
+}
+
+/// 语句表达式体 clone 是否等价于求值一次：只放行「声明 + 纯表达式语句」这一族
+/// （`min()/max()` 宏的典型形状）。控制流、标签、`asm`、`return` 一律答否。
+fn stmt_expr_clone_safe(items: &[BlockItem]) -> bool {
+    items.iter().all(|it| match it {
+        BlockItem::Decl(Decl::Var(v)) => {
+            !v.is_static
+                && !v.is_extern
+                && !v.is_thread_local
+                && v.cleanup_fn.is_none()
+                && v.register_name.is_none()
+                && v.alias_name.is_none()
+                && v.asm_label.is_none()
+                && !crate::ast::type_has_volatile(&v.ty)
+                && v.init.as_ref().is_none_or(|e| !selector_clone_unsafe(e))
+        },
+        BlockItem::Stmt(Stmt::Expr { e, .. }) => !selector_clone_unsafe(e),
+        BlockItem::Stmt(Stmt::Block { b, .. }) => stmt_expr_clone_safe(&b.items),
+        _ => false,
+    })
+}
+
 /// 将单个 switch 语句转换为 if-else 链。
 ///
 /// 返回 `None` = 本 switch 不能用 if-chain 忠实表达 ⇒ **放弃降级**，函数带着
@@ -421,7 +519,7 @@ fn lower_switch_stmt(s: &Stmt) -> Option<Stmt> {
     //     残留：`switch (volatile 对象)` 仍会逐臂重读一次。含 volatile 的函数本来就被
     //     `opt::func_refs_volatile` 整函数挡在 SSA 外，这条不在本判据的射程内。
     let (sel, sel_decl): (Expr, Option<BlockItem>) =
-        if crate::semantics::expr_has_side_effects(expr) {
+        if crate::semantics::expr_has_side_effects(expr) || selector_clone_unsafe(expr) {
             let name = format!("__sw_sel_{}_{}_{}", span.line, span.col, span.len);
             let decl = BlockItem::Decl(Decl::Var(crate::opt::plain_var_decl(
                 expr_ty(expr),

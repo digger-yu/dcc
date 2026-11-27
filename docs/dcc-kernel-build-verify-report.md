@@ -1,5 +1,18 @@
 # DCC — Linux 7.1.0 (localmodconfig, x86-64): build & verification results
 
+**Status (2026-11-27, refactor close-out).** The architecture/performance refactor plan
+(`.trae/documents/dcc-architecture-performance-refactor-plan.md`, W01–W54, C0–C9) is closed and
+audited against its §9: **9 of 13 clauses pass outright, 1 (frames) closes on the enforced ratchet
+gate, 2 (the allocator shares) are not met on the kernel-TU reading, and the SQLite RSS clause
+cannot be measured on this machine**. Image **#127** (291 916 488 B, sha256 `a3695f9c…`) is the
+final artifact; it was produced by the final compiler (`bin/dcc-kernel`, md5 `075d9c49…`) and then
+validated read-only — gate tier 87 s to `/init`, target tier 90 s under `debug_pagealloc=on` +
+gzip, 8 kselftest collections (55 ok / 1 not ok across the seven that finished; rseq is
+scale-bound on two vCPUs, zero stack-class crashes), c9 matrix 7/7 rc=0. §8.18–§8.23 document the
+defects fixed and the audit itself; the four open items are written up as work items in the plan's
+§9.1. No kernel code has been rebuilt since 17:16 on 2026-11-26 (`find -newer vmlinux` over `.o`
+and `.a` returns nothing).
+
 **Status (2026-11-11).** The full-tree build, the objtool/ELF checks, the realmode comparison
 and the runtime/module closure are green, and the stress round is green as well: with `-smp 4`
 plus a virtio-net device the dcc-built kernel and the gcc-built baseline print the same
@@ -405,8 +418,15 @@ largest consumer (`malloc`/`_int_malloc`/`_int_free`/`unlink_chunk`/`malloc_cons
 `memmove` ≈ **27 %**) and `Expr`/`Stmt` clone+drop ≈ **11 %**; the hottest `dcc::` routine is
 `ast_gvn::walk_expr_addr_of` at 2.1 %.
 
+> **Correction (2026-11-26, report §8.23.4)**: the 27 %/11 % pair above is wrong — it is the
+> profile's first and third lines (`SipHasher::write` 27.87 %, `do_user_addr_fault` 10.84 %). The
+> real malloc family in the same report is **0.53 pts** and clone+drop **0.06 pts**: the torture60
+> profile is dominated by process start-up, pipe writes and page faults, not by optimisation. The
+> allocator only becomes a real cost centre on kernel TUs (51.30 % malloc / 10.86 % clone, §8.23.4).
+
 Conclusions, in order of measured payoff: (1) stop cloning the AST per pass and share one
-escape/alias fact set — that attacks the 27 % and the 11 % together; (2) gate the inert passes on
+escape/alias fact set — that attacks the allocator and clone shares together (0.53 pts / 0.06 pts on
+this corpus, 51 %/11 % on kernel TUs, §8.23.4); (2) gate the inert passes on
 a cheap precondition rather than delete them — `fold_constants`, `fold_constant_branches` and
 `eliminate_unreachable` are load-bearing for the kernel's compile-time-size traps even at 0–2/60
 here. The numbers are corpus-bound (60 small torture units) and re-derivable with
@@ -1642,6 +1662,12 @@ Per-defect reproducers are the suite's own cases; `scripts/opt_pass_audit.sh` an
 * **Silent mis-binding is guarded, but only for the statically decidable shape**: E0321 compares
   a memory operand's resolved address against another output's write destination. Two outputs
   whose address is parked in a callee-saved register (`"=r"(a[i])`) can still alias at run time.
+* **Functions that declare a local `register … asm("…")` stay off the SSA pipeline** (§5.86):
+  the round trip does not model explicit register homes, so `build_ssa` rejects the whole function
+  (correctness over optimisation). On the kernel this covers the functions holding the
+  `get_user`/`put_user` temporaries; they still get the AST path's register and frame allocation,
+  only SSA-level passes are skipped. Teaching the SSA rebuild to carry `register_name` through
+  `apply_bindings` would recover those passes and is the natural next step.
 * **Pipeline audit is corpus-bound** (§5.13): the 0-hit rates are measured on 60 small torture
   units; kernel-sized TUs with IPA-shaped calls will move `ipa_modref` and `cross_*_dce`.
 * **Both `cargo test` targets and `scripts/torture_test.sh all` were re-run on the final
@@ -1830,6 +1856,198 @@ Verified on `kernel/taskstats.c` with `-DCONFIG_CC_HAS_NAMED_AS=1` (compiles;
 `xadd` encodes as `65 40 0f c1 03`), and the same TU without named address
 spaces is **byte-identical** to the previous compiler. `cargo test --release
 --lib`: 2 626 passed / 0 failed.
+
+### 5.85 A builtin's bare `call` skipped the extended-pool home save, so `memcmp` clobbered a live variable
+
+The `allmodconfig` `#103` image panicked 6.08 s after boot in
+`test_kallsyms_basic_function+0xce3` with `CR2=0`: the faulting instruction was
+the inlined `rep stosb` of `memset(stat2, 0, sizeof(*stat2))` with `RDI=0`, i.e.
+the local `struct test_stat *stat2` had been zeroed. In the original image the
+home was `%r15` (the panic `Code:` bytes read `49 8b f8` = `mov %r15,%rdi`);
+the later repro image `vmlinux.bug103` homed the same variable in `%r8` and
+died at the same source line.
+
+Root cause: the SSA extended pool (`regalloc::AUTO_EXT_POOL`, `r8`–`r11`) homes
+automatic variables in caller-saved registers. Every *ordinary* call is wrapped
+by `emit_sysv_call` → `persist_ext_homes`/`restore_ext_homes`, which stores each
+such home to its frame slot before the call sequence and reloads it after. The
+**builtin** path bypasses that wrapper: `__builtin_memcmp` forwards with a bare
+`call_label("memcmp")` (`special/builtins.rs`), and the inline
+`__builtin_memcpy`/`memmove` sequences write `r8`/`r9` as scratch. Linux's
+`memcmp()` is a FORTIFY inline function whose last statement is
+`return __underlying_memcmp(p, q, size);` with
+`#define __underlying_memcmp __builtin_memcmp`
+(`include/linux/fortify-string.h:118,709-725`), so the call to the real `memcmp`
+was emitted with **no home window**. `memcmp` clobbers `r8`; the next spill
+stores the clobbered value into the home slot, poisoning it for the rest of the
+loop, and the first use of the home after that (the `memset` of the next
+iteration) dereferences 0.
+
+Evidence (`vmlinux.bug103`, `objdump` of the whole function): every call that
+returns normally is bracketed by `mov %r8,-0x2c8(%r13)` /
+`mov -0x2c8(%r13),%r8` — **except** `ffffffff81f1ba40: call memcmp` (the FORTIFY
+path). The slot is then overwritten with the clobbered `r8` at
+`ffffffff81f1ba78`, and the crash reproduces at
+`ffffffff81f1b74a: mov %r8,%rdi` + `ffffffff81f1b75b: rep stos %al,%es:(%rdi)`.
+Across builds, the 09:36 `dcc-kernel.bak0936` produces the unwindowed call 3/3,
+while the 13:45 and 17:14 builds bracket it 3/3 (same TU, same flags).
+
+Fix (`src/codegen/x86_64/special/builtins.rs`): `gen_builtin()` is now a guard
+layer around `gen_builtin_inner()` — when `ext_home_saves` is non-empty it opens
+`persist_ext_homes()` before the builtin sequence and calls `restore_ext_homes()`
+after it, and a builtin whose result lands in a saved home is pushed/popped
+around the restore. The same change stages `__builtin_memcpy`/`__builtin_memmove`/
+`__builtin_memset`/`__builtin_mempcpy` source/destination through the stack, so a
+call inside a later argument can no longer clobber `rsi`/`rdi`/`rcx`
+(`clone_pgd_range()` used to run `rep movsb` from the residual `0xc`).
+
+Verified: in the relinked `vmlinux` the memcmp site is
+`mov %r8,-0x2c0(%r13)` / `call memcmp` / `mov -0x2c0(%r13),%r8`
+(`ffffffff81f1e5f1`, `…e60d`, `…e612`), and the inline memset is bracketed the
+same way (`…d915`, `…d934`, `…d937`). The boot is green on the fixed image:
+under KVM the whole selftest runs to completion — `kallsyms_selftest: start` at
+96.96 s, the compressed-size table at 1 107.98 s (`288774` symbols, ratio
+53.38 %), `kallsyms_lookup_name() looked up 288774 symbols` and
+`kallsyms_on_each_symbol() traverse all: 417728197 ns` at 1 120.32–1 120.74 s,
+then `kallsyms_selftest: finish` at 1 120.74 s — with no panic anywhere in the
+6 529-line serial log. The original image died in the first loop iteration,
+<1 s after `start`.
+
+Verification-procedure note (not a compiler defect): the manual relink replays
+kbuild's saved `cmd_*.o` lines, which end in `; objtool …`. Skipping that tail
+leaves the `CONFIG_HAVE_JUMP_LABEL_HACK` `1: jmp` un-NOPed and the next boot
+dies in `__jump_label_patch` (`unexpected op at security_locked_down+0x3c:
+e9 22 00 00 00 != 0f 1f 44 00 00`). Any hand-driven incremental relink must
+re-run `objtool --hacks=jump_label --hacks=noinstr --orc --retpoline --rethunk
+--sls --static-call --uaccess --no-unreachable --prefix=64` on every replayed
+`.o` (`security.o`, `unwind_frame.o` here).
+
+### 5.86 The SSA round trip dropped an explicit register home, so `get_user()` read the wrong ABI register
+
+Every `execve` failed with `EFAULT` on the image that carried §5.85: the minimal
+init probe (`tmpx/ksdbg/init.c`, COM1 direct write) printed `execve FAILED
+errno=14 (Bad address)` for all six targets — static, dynamic PIE, dynamic
+non-PIE, a minimal `PT_INTERP` binary, and bash with and without an environment.
+The failing path is `count()` → `get_user_arg_ptr()` in `fs/exec.c`.
+
+Root cause: `do_get_user_call` (`arch/x86/include/asm/uaccess.h:76-88`) declares
+`register __inttype(*(ptr)) __val_gu asm("%"_ASM_DX)`, and `__get_user_8`'s ABI
+writes the value to `RDX` and the error code to `RAX`. The SSA rebuild
+(`src/ssa/rebuild.rs:287-315`) re-creates every local with `register_name: None`
+("the home's only writer is `apply_bindings`"), and `apply_bindings` only
+re-attaches the GP pool names (`rbx`/`r12`/`r14`/`r15`). `RDX` is not in the
+pool, so the declaration silently became an ordinary local: the asm output
+planner (`asm/opmap.rs::pinned_gp_of_operand` requires a pinned home) allocated
+a fresh register and the function read the value from `RCX`
+(`call __get_user_8` / `mov %rcx,-0x70(%r13)`). Every argv pointer was garbage,
+`count()` returned 0 before the first string, and `execve` returned `-EFAULT`
+without running anything.
+
+Reduced to the macro alone: `/tmp/gu.c` at `-O0` (AST path) emits
+`lea -48(%r13),%rdx; call __get_user_8; mov %rdx,%rax`, while `-O2` (SSA) emits
+`lea -48(%r13),%rcx; call __get_user_8; mov %rcx,-48(%r13)`;
+`DCC_OPT_SKIP=run_ssa_passes` restores `RDX`. `/tmp/gr2.c` shows the same loss
+for `rbx`/`rdx`/`rcx` bindings at `-O2` (all of them become `RAX` + a stack
+slot), while `-O0` honours every one. The pre-existing fixture only asserted
+the *value*, never the home, which is why the hole survived `-O2` tests.
+
+Fix: `Function::local_register_names` (`src/ssa/ir.rs`) is recorded by
+`collect_local_decls` (`src/ssa/lower.rs:302`); `build_ssa` (`src/ssa/build.rs`)
+returns `None` when the map is non-empty, so a function that declares an
+explicit register home stays on the AST path, which honours it through
+`resolve_asm_reg`/`bind_decl_home`. `DCC_SSA_BAIL=1` names the reason:
+
+```
+[SSA] get_user_arg_ptr 不进管线：局部 register asm 绑定（SSA 不建模显式寄存器家）: \
+      __val_gu__dcc_shadow_3338=asm("%rdx"), __val_gu__dcc_shadow_3341=asm("%rdx")
+```
+
+`put_user` pins `__val_pu` to `%ax` in the same shape, so the one gate covers
+both directions.
+
+Regression coverage: the fixture `tests/fixtures/asm/asm_register_binding_clobber.c`
+gained `rdx_hard_abi_output()` (an asm template writing `%rdx` with a `"=r"`
+output), and `asm_register_binding_owns_its_register` now compiles it at `-O2`
+and asserts `movq $77, %rdx` followed by `mov %rdx, %rax` — a home-pinning
+assertion, not just a value one. Full integration suite after the change:
+1 487 passed / 0 failed / 6 ignored.
+
+Scope of the rebuild (still incremental, no full-tree rebuild): every built-in
+TU that references `__get_user_*`/`__put_user_*` or includes a header that
+declares such locals (`asm/irq_stack.h` `r11`, `asm/xen/hypercall.h`,
+`lib/crypto/x86/curve25519.h`), plus the TUs that declare them directly
+(`resctrl/pseudo_lock.c`, `hyperv/ivm.c`, `hyperv/hv_init.c`) — 269 objects,
+replayed from their saved `cmd_*.o` lines (objtool included), 269 OK / 0 FAIL —
+and the embedded vDSO chain (`vclock_gettime.o` → `vdso64.so` →
+`vdso64-image.c` → `.o`, plus the x32 variant), so the vDSO also keeps the
+syscall ABI registers.
+
+Verified on the relinked image: `get_user_arg_ptr` now reads RDX on both arms
+(`mov %rdx,%rax` after `__get_user_8`; `mov %edx,%edx` after `__get_user_4`),
+and the probe prints `[static] 0 / [dyn-pie] 0 / [dyn-nopie] 0 / [dyn-min] 0 /
+[bash-env] 7 / [bash-noenv] 7` (`bash -c "exit 7"`), with no `EFAULT` and no
+panic in the serial log.
+
+### 5.87 A cleanup variable's frame slot was recycled after its last explicit use, so `fdput_pos()` never unlocked
+
+The first kselftest collection on the §5.86 image (`breakpoints`, TCG, `-smp 2`)
+hung: at 92.79 s `bash/163` returned to user space with a lock held
+(`WARNING: lock held when returning to user space!`, `#0 (&f->f_pos_lock) …
+at: fdget_pos+0xbc/0xd8`), and at 252.8 s the same task was blocked on that
+same mutex with itself as the likely owner
+(`__do_sys_getdents64+0x57` → `fdget_pos+0xbc` → `mutex_lock_nested`). One
+`getdents64` call had left `f_pos_lock` locked, so the next one deadlocked the
+task and the collection never finished.
+
+Root cause: `__do_sys_getdents64` (`fs/readdir.c:384`) declares
+`CLASS(fd_pos, f)(fd)`. The cleanup call is emitted at block exit as
+`lea -0x38(%r13),%rdi; call class_fd_pos_destructor`, i.e. the destructor reads
+the variable's frame slot. `ScopedVarAlloc`
+(`src/codegen/x86_64/emit/func_setup.rs`) recycles a local's slot after its last
+**syntactic** reference (`block_last_use` counts `count_refs_block_item`), but a
+cleanup call is an implicit reference the AST walk cannot see. `f`'s last
+explicit use is `fd_file(f)` inside `iterate_dir(...)`, so its slot went back to
+the free set and the inner-block `d_off` — declared later — was placed at the
+same `-0x38`. `fdput_pos()` then tested `f.word & FDPUT_POS_UNLOCK` on the
+directory offset; that bit is normally 0, so `__f_unlock_pos()` never ran (and
+`fdput()`'s `FDPUT_FPUT` bit was clear too, so nothing at all happened).
+
+Reduced to 40 lines: `tmpx/rd.c` (an `fd`-shaped cleanup struct + an
+`iterate_dir`-shaped call + a block-scoped `long d_off`) compiled at `-O2` put
+`lastdirent` at the cleanup variable's `-16(%r13)` and the destructor then read
+that pointer instead of the fd word. The pre-fix compiler exits 12 on the new
+fixture case; the fixed one exits 0.
+
+Fix: `block_last_use` now treats a declaration carrying `cleanup_fn` as
+referenced at the end of its own block (`last_use = items.len()`), so its slot
+is never recycled inside that block; the block-exit `release_to()` still hands
+the slot back when the whole scope ends. Nothing else changes — same
+allocator, same switches.
+
+Regression coverage: `tests/fixtures/c/attr_cleanup.c` gained case 6
+(`cleanup_slot_survives_later_decls`), which snapshots the guarded value from
+the destructor and requires `0x5151`; `attr_cleanup_compile_and_run` and
+`attr_cleanup_at_kernel_opt_level` both run it. Full integration suite after
+the change: 1 487 passed / 0 failed / 6 ignored.
+
+Scope of the rebuild (still incremental, no full-tree rebuild): the ticket's
+blast radius is every TU that declares a cleanup-guarded variable. Candidates
+were identified two ways — a local `class_*_destructor` symbol in the built
+object (559 of 3 719 members of `vmlinux.a`) and `CLASS(`/`guard(`/
+`scoped_guard(`/`__free(` in the TU's own `.c` (382, all already inside the
+symbol set except 54) — union **613 objects**, replayed from their saved
+`cmd_*.o` lines with objtool: **613 OK / 0 FAIL** (`tmpx/rebuild_list.sh`).
+An object-level A/B (same TU, pre-fix vs fixed compiler, byte compare) shows
+the defect is not uniform across that set: `fs/readdir.o` and `fs/read_write.o`
+differ, while e.g. `arch/x86/coco/sev/core.o`, `arch/x86/events/core.o` and
+four other sampled TUs are byte-identical.
+
+Verified on the relinked image (`#115`, `vmlinux` 291 914 744 B at 02:29):
+`__do_sys_getdents64` keeps `f` at `-0x38` with no other store to that slot and
+moves `d_off` to `-0x70`; both destructor call sites still pass `&f`. The exec
+probe is green again (`[static] 0 / [dyn-pie] 0 / [dyn-nopie] 0 / [dyn-min] 0 /
+[bash-env] 7 / [bash-noenv] 7`, no `EFAULT`, no panic), and kselftest
+results are in §5.87a.
 
 ## 8. `allmodconfig` track — build green, boot to user space, kselftest 57.8 %
 
@@ -2937,4 +3155,728 @@ Two environment traps worth recording: `kfence.sample_interval=0` is required fo
 [00000000]` lines per KFENCE sample, which floods the 115 200-baud console), and any test whose
 runtime is dominated by fork/pid churn (pidfd_test) is not meaningful under TCG.
 
+### 8.16 W01–W54 refactor close-out: acceptance matrix, frames, `-m16`, RSS gate (2026-11-25)
+
+This section closes the architecture/performance refactor plan
+(`.trae/documents/dcc-architecture-performance-refactor-plan.md`, W01–W54, C0–C9). The work
+below was done on the existing build tree `/root/build-7.1-all` — no full rebuild, no
+`make clean`, no `chattr -i` — hotspot TUs were recompiled incrementally and `vmlinux` relinked.
+
+**Tests.** `cargo test --release --lib` 2 697 passed / 0 failed / 2 ignored;
+`cargo test --release --test integration` 1 487 passed / 0 failed / 6 ignored;
+`tests/check_fixtures.sh` and `tests/test_all.sh` 11/11 green. The g10 snapshot baselines for
+`float.c` and `stmt_expr.c` were refreshed: the first was a real frame change from W28–W40
+(`main` 0x70→0x50, instruction stream otherwise identical, runtime output identical), the second
+was byte-identical `.text` against a stale baseline from an earlier round.
+
+**Frames (W40).** `bash scripts/kernel_frame_baseline.sh --check` — PASS, no regression against
+the frozen ratchet.  Nine hotspot objects, 2 867 functions:
+
+| metric | value |
+|---|---|
+| `dcc_total_adj` (r13 structural byte removed) | **352 128 B**, −3.46 % vs the W40 entry reading |
+| `p95_adj` / max | 304 B / 392 B |
+| matched-symbol `dcc/gcc` (reported, not gated) | 4.28× aggregate, 2.09× `fs/open.o` (plan decision #7 keeps 1.3× as the post-W40 target; the hard gate today is the ratchet) |
+
+**Stack (W40).** `bash scripts/kernel_stack_chain.sh --check` — PASS. PID 1 chain, 55
+undeduplicated static frames, **10 448 B ≤ 10 500 B**, equal to the frozen baseline ×1.01
+(calibration sum 13 104 B from §8.6/§8.7).
+
+**Incremental, not a full rebuild.** Every object rebuilt in this round went through
+`scripts/kernel_build_with_wrappers.sh` with the gcc trap directory armed. The 30 wrapper runs
+behind the W40/W45 evidence each end with `PASS: gcc 陷阱 0 次命中` and `本次重编：1/40172 个 .o`
+(`/tmp/hot-*.log`, `/tmp/chain-*.log`), so the build tree stayed a dcc tree object by object and the
+relinks (`tmpx/relink*.log`) touched only archives, `vmlinux.o`, `vmlinux` and generated metadata —
+no `make clean`, no `chattr -i`, no full-tree recompile.
+
+**Boots (three gates, all `Run /init as init process`).**
+
+| image | command line | result |
+|---|---|---|
+| `vmlinux` + uncompressed cpio | `debug_pagealloc=off` | boot-gate PASS (77.4 s) |
+| `bzImage` (W54) | `debug_pagealloc=off` | gate-bzimage PASS (79.2 s) |
+| `vmlinux` + gzip cpio | `debug_pagealloc=on` | boot-target PASS (82.1 s) |
+
+**`-m16` backend (W46–W54).** `bash scripts/x86_16_verify.sh --all`:
+
+| item | value |
+|---|---|
+| `setup-y` objects compiled by `dcc -m16` | 24 / 24 |
+| `setup.elf` / `setup.bin` | 41 480 B / 26 016 B |
+| assertions | 10 / 10 (`hdr == 0x1f1`, `_end == 0x78e0 ≤ 0x8000`, `__end_init == 0x461 ≤ 2560`, `setup_sects == 0x38 ∈ [5,64]`, `HdrS` at `0x202`, …) |
+| `.S` parity with `gcc -m16` | 4 / 4 byte-identical (`bioscall`, `copy`, `header`, `pmjump`; `header.S` needed `-I<build>/arch/x86/boot` for the generated `voffset.h`/`zoffset.h`) |
+| `bzImage` | 35 954 688 B (`vmlinux.bin` 35 926 016 + setup 26 016); gate-bzimage boots to `/init` |
+
+Two script defects were fixed on the way: the `HdrS` assertion pointed at `0x1f1` (the
+`setup_header` start, whose first four bytes are `37 01 00 00`), while the magic is at `0x202`
+(`0x1fe` = `55 AA`, `0x200` = short jump); and the `header.S` oracle invoked dcc from the repo
+root, so kbuild's relative `-I./arch/x86/boot` resolved into the wrong tree.
+
+**W45 RSS gate and the `type_has_vla_dim` blow-up.** `kernel_perf_baseline.sh --check` now opens
+`DCC_MAX_RSS_MB=4096` with `DCC_MAX_RSS_MB_ABORT=1`, and turns a `W1018` into a gate failure
+instead of a per-level skip. The cold-compile samples (`net/sctp/sm_statefuns`, 
+`net/bridge/br_multicast`) pass at 675 MB / 826 MB peak RSS; the same two TUs also pass with the
+debug binary, where `pass_metrics`' `debug_assert!(block_visits <= (rounds+2)*total_blocks)` is
+live (177 s for both, no assertion).
+
+Getting there exposed a real performance regression: `sm_statefuns` did not finish in 20 minutes
+(100 % CPU, RSS flat at 480 MB, bounded stack). A symbolized backtrace from a `debuginfo=1`
+release pinned it to
+`function_inline → InlineTable::build → count_direct_call_sites → collect_direct_calls →
+scan_block → scan_items → type_has_vla_dim`: the VLA predicate recursed through `Type::Ptr` and
+`Type::Struct/Union` without a visited set, so a shared type DAG (the kernel has plenty of
+`struct a { struct b *next; }` chains and deep unions) costs the number of **paths**, not the
+number of types. The fix is a visited list keyed by `Arc::as_ptr` of the field table — the
+predicate is a reachability question, so the first visit is exact and later paths add nothing.
+`sm_statefuns` went from “never returns” to 4.1 s (`opt-passes` included). Regression case:
+`opt::tests::type_has_vla_dim_visits_shared_field_dag_once` builds a 64-level diamond
+(2^64 paths) and asserts both “no VLA” and “a VLA leaf is still found”. This also explains why
+the same compiler was fast at -O2 on other TUs: only deeply shared, deeply nested types hit it.
+
+Known pre-existing limitation next to it: `kernel/sched/core.i -O0` fails `E0311`
+(`asm("i"(key))` after inlining a static-key helper), identically with the 08:08 binary; the
+kernel itself is built at -O2, and the perf harness records that level as SKIP in both baseline
+and check.
+
+### 8.17 Remaining SSA rejections and the lazy-slot closure (2026-11-25)
+
+**SSA rejections are failure-closed by construction.** `ssa::build::build_ssa` returns `None` in
+two situations — the body is not structured (`is_structured`) or `Builder::bail` recorded an
+expression that cannot be lowered faithfully — and the caller then keeps the function on the AST
+channel: no SSA pass runs and codegen uses the AST path, which is the reference implementation.
+Nothing is silently miscompiled; the price is only lost optimization. `DCC_SSA_BAIL=1` prints the
+function and the reason, so “lost optimization” and “wrong value” stay distinguishable (same
+policy as `DCC_PIPE_DUMP`).
+
+Rejections seen with `DCC_SSA_BAIL=1` on two TUs (`tmpx/printk-bail.log`, `tmpx/sysctl-bail2.log`):
+
+| TU | count | reasons |
+|---|---|---|
+| `fs/proc/proc_sysctl.o` | 7 | compound literal `(struct ){0}` (`test_perm`, `proc_sys_lookup`, `proc_sys_fill_cache`); address of a compound literal (`process_sysctl_arg`); `&&`/`||` right operand with side effects or trap potential (`use_table`, `next_entry`, `sysctl_check_table_array`) |
+| `kernel/printk/printk.o` | 10 | `&&`/`||` right operand (5); ternary branch with side effects (3); `switch` with fallthrough / range case / bound `continue` (1); compound-assignment lvalue with no addressable form (1) |
+
+Every one of these shapes is a case where eager SSA evaluation would change semantics (`a && f()`
+must short-circuit; a compound literal is a temporary object whose address must stay stable). The
+bail keeps the AST channel, so the residual rejection count is a recorded limitation of the
+optimizer coverage, not a correctness gap on the SSA side. On the SSA side the address-taken
+related escapes are separately covered: `FuncFacts.escaped_names` (W20) feeds the `addr_taken` set
+from `PreservedDecl` initializers and compound literals (`ssa/build.rs:2552-2564`).
+
+**Lazy slots — closed under plan decision #8.** The decision says the `var_bytes` battlefield is
+spill coloring (W38) plus “Spill does not double-book a slot” (W30), and that `ScopedVarAlloc`’s
+block-level watermark is already in place and will not be extended. The closure evidence:
+
+- W30 `skip_spill_frame_slots()` (`codegen/x86_64/emit/func_setup.rs:132`) drops the variable slot
+  for every `Location::Spill` name, using the same criterion as the `Reg` home
+  (`Codegen::home_skips_frame_slot`): VLA / >8 B / aggregates / vectors / complex / function
+  pointers are never skipped, and KASAN keeps the slot.
+- W38 `DCC_SPILL_COLOR` reuses spill slots across disjoint live ranges; W39 makes coloring
+  fail-closed (a failed colouring falls back to per-value slots, never to a wrong value).
+- `ScopedVarAlloc` already reclaims slots at block exit, so the three homes (`Reg`, `Spill`, none)
+  share one watermark. A deferred (“lazy”) allocation scheme would re-time the same decisions
+  instead of removing slots, while touching the fixed frame offsets that risk R3 (`E1134`/`E1136`)
+  is built to protect.
+- The frozen ratchet already reflects this: `dcc_total_adj` 352 128 B (−3.46 %) and `p95_adj`
+  304 B with W40’s boot gates green. The slot classes still charged are the ones the shared
+  criterion never skips (VLA, >8 B, aggregate/vector/complex objects, function types and function
+  pointers, KASAN spill slots), so extending the watermark would not remove them.
+
+### 8.18 Two latent miscompiles on the existing tree: `void *` scaling and jump-label site polarity (2026-11-26)
+
+Constraint unchanged: `/root/build-7.1-all` stays the only build tree, no `make` over the tree, no
+`make clean`. Translation units are recompiled through `tmpx/re-cc.sh` (the saved command line,
+objtool included) and the image is relinked by the kbuild link script; everything else is reused
+object by object.
+
+**Bug 1 — `void *` arithmetic stepped zero bytes.** `Type::Void.size()` is 0 while `sizeof(void)`
+is 1 in GCC and Clang. Every pointer-scaling site that did not clamp inherited the 0, so
+`increment.rs` (`p++`/`p--`), `dispatch.rs` (`p + n` / `p - n`) and `const_eval.rs`
+(`pointee_byte_scale`, `pointee_size`) now use `.max(1)` — the same rule the `-m16` backend's
+`incdec_step` already used. In the kernel this turned `strncpy_from_kernel_nofault`'s `src++` into
+`src += 0`, so `dst` ran past the buffer and overwrote the caller's stack (`dump_mapping`'s
+`fname[64]`, Oops 0002 on image #121, 20 s after start). Regression case:
+`tests/integration/c_lang.rs::void_ptr_arithmetic_steps_one_byte`. `mm/maccess.o` was rebuilt with
+the frozen compiler (`bin/dcc-kernel`, 13 199 912 B, sha256 `4f9cd194…`) and relinked as #122; the
+`dump_mapping` crash disappeared.
+
+**Bug 2 — the same static key read opposite ways.** #122 then died at 144 s in
+`count_memcg_events+0x281` (`CR2 = 0x74f8`, `lru_activate → wp_can_reuse_anon_folio →
+do_wp_page`). The faulting address is `offsetof(struct memcg, vmstats_percpu)`, reached with a NULL
+`memcg`. `count_memcg_events()` had `mem_cgroup_disabled()` false while `lruvec_memcg()` — same
+static key, same image — had it true:
+
+| site | expected form | form in the object | runtime answer |
+|---|---|---|---|
+| `lruvec_memcg` (`mm/swap.o`) | 5-byte NOP | `jmp` | permanently “disabled” → returns NULL |
+| `count_memcg_events` (`mm/memcontrol.o`) | 5-byte NOP | 5-byte NOP | “enabled” → dereferences NULL |
+
+The encoding is decided by the asm macro, not by the core: with `CONFIG_HAVE_JUMP_LABEL_HACK=y`,
+`ARCH_STATIC_BRANCH_ASM` emits `jmp` plus `JUMP_TABLE_ENTRY(key + 2, …)` (bit 0 = branch, bit 1 =
+“objtool must turn this into a NOP”), while `arch_static_branch_jump()` emits `jmp` with no `+2`.
+`cgroup_subsys_enabled()` uses `static_branch_likely()` on a `DEFINE_STATIC_KEY_TRUE`, so the `+3`
+addend on `memory_cgrp_subsys_enabled_key` is correct. The defect was the instruction form: some
+objects had sites whose `init` bit said NOP but whose bytes were `jmp`. Nothing repairs that at
+boot — x86 has no `arch_jump_label_transform_static()` (the generic empty stub in
+`kernel/jump_label.c` is used), so `jump_label_init()`'s “rewrite NOPs” loop is a no-op, and a key
+that starts true never flips, so `jump_label_update()` never runs either.
+
+Whole-image audit (System.map `__start___jump_table`/`__stop___jump_table` = 12 661 entries, the
+relocated fields resolved relative to `&entry->field` per `CONFIG_HAVE_ARCH_JUMP_LABEL_RELATIVE`):
+`{'NOP/NOP': 12086, 'JMP/JMP': 422, 'nokey': 87}`, **66 mismatches, all “NOP expected, `jmp`
+found”**. An object-level scan (`__jump_table` plus `.rela__jump_table`, locating the site by the
+code relocation's `st_shndx + st_value + addend`, flags from the key relocation's addend) put them
+in six objects:
+
+| object | bad/total | action |
+|---|---|---|
+| `vmlinux.o` | 66 / 12 661 | stale early-LTO intermediate, not part of `link-vmlinux.sh`; left alone |
+| `fs/exec.o` | 19 / 19 | rebuilt |
+| `mm/readahead.o` | 17 / 17 | rebuilt |
+| `kernel/exit.o` | 11 / 11 | rebuilt |
+| `security/commoncap.o` | 1 / 1 | rebuilt |
+| `ipc/mqueue.o` | 1 / 1 | rebuilt |
+
+`mm/swap.o` had already been rebuilt for bug 1, which is why its 17 sites no longer appear; the 66
+in #122 are 49 from the five objects above plus those 17. After the rebuilds,
+`{fs,init,ipc,kernel,mm,security}/built-in.a`, the top-level `built-in.a` (3 636 members) and
+`vmlinux.a` (3 719 members) were refreshed and the link script produced image **#124** (`vmlinux`
+291 913 504 B; `.version` and `include/generated/utsversion.h` are regenerated by the link, which
+is why the hand-written #123 came out as #124). The same audit on #124: `{'NOP/NOP': 12152,
+'JMP/JMP': 422, 'nokey': 87}`, **0 mismatches**.
+
+**#124 boot.** `tmpx/diag-maps-ab.sh`, 1 CPU: `Linux version 7.1.0 … #124 SMP PREEMPT_DYNAMIC
+Thu Nov 26 08:59:04 UTC 2026`, certificates at 89.9 s, then the user-space test:
+
+```
+ok 1 proc_maps_race.test_maps_tearing_from_split
+ok 2 proc_maps_race.test_maps_tearing_from_resize
+ok 3 proc_maps_race.test_maps_tearing_from_remap
+# PASSED: 3 / 3 tests passed.
+DIAG-RC=0 at 220
+```
+
+**Guard against recurrence.** `scripts/audit_jump_label_sites.py` implements the object-level scan
+(the criteria and the #122 post-mortem are in its header): exit 0 clean, 1 any mismatched site, 2
+bad input; `-v` prints `section+offset, actual form, flags`; `--include-vmlinux-o` opts the stale
+intermediate in. Self-test: the pre-fix `fs/exec.o` backup reports 19/19 and exits 1; the whole
+tree (40 105 `.o`, 10 159 with `__jump_table`, 131 666 entries) reports 0 bad and exits 0.
+
+Also in this round: the regalloc unit test that used a local `register asm` was rewritten. Since
+`ssa/build.rs` now bails such functions out of SSA entirely (a deliberate contract: `register_name`
+is dropped on rebuild, and the kernel's `__val_gu asm("dx")` in `do_get_user_call` is a hard ABI —
+swapping it makes `execve` return EFAULT for every argument vector), `already-register-asm` and
+`user_bound_regs` are defensive branches. `local_register_asm_bails_out_before_ssa_regalloc` pins
+the gate itself; the AST-channel behaviour stays covered by
+`tests/integration/c_asm.rs::reserved_frame_registers_are_rejected_not_silently_dropped`.
+
+Known leftovers: recompiling `kernel/exit.o` makes objtool warn about `__do_sys_waitid+0x356` and
+`__x64_compat_sys_waitid+0x431` returning with UACCESS enabled (the object's sites audit clean and
+the image boots); `vmlinux.o` keeps its 66 stale sites and is skipped by default.
+
+### 8.19 Whole-tree `void *` step audit: 183 built-in candidates, 224 recompiles, image #125 (2026-11-26)
+
+§8.18 rebuilt only `mm/maccess.o`. The same defect class (`void *p; p++` → `add $0x0`) could sit in
+any object that predates the fix, so the tree was swept in three layers — source candidates, an
+exact instruction skeleton, then archive membership:
+
+1. **Source candidates.** `tmpx/scan_voidptr_src.py` flags `void *` declarations whose variable is
+   used with `++`/`--`/`+=`/`-=` (1 129 files, 1 439 variables); `tmpx/scan_voidptr_const.py`
+   covers the constant-folding path (`p ± n`, `p ± sizeof(…)`, `p ± MACRO`, 829 files, 758 `.c`).
+   These lists are a superset — a hit is a candidate, not a bug.
+2. **Instruction skeleton.** `tmpx/scan_inc0_asm.py` keeps only objects where `add $0x0,%rX` is
+   sandwiched between a `push %rX` and a `pop %rX` (the post-increment skeleton, see the criteria in
+   `scripts/audit_void_ptr_step.py`) or `imul $0x0`. Out of 900 candidate objects, 136 sites in 23
+   objects matched. Hand inspection confirmed real bugs in e.g. `atl1c_get_regs` (`void *p` with
+   `AT_READ_REG(…, p++)`, 44 sites), `regmap_i2c_smbus_i2c_read_reg16` (`*((u8 *)val++) = ret`),
+   `trace_output.c:print_array` and `x509_note_signature` (`const void *value++`).
+3. **Built-in vs module.** `ar t <dir>/built-in.a` lists thin-archive members with their directory
+   prefix (`block/blk-map.o`); matching by basename misclassifies every member, so membership was
+   matched on the full relative path. That leaves 143 built-in objects from the first pass; the
+   constant-folding pass brings the union to **183 built-in candidates** (`/tmp/voidptr_union_builtin.txt`).
+
+Rebuilds, all by saved command line (`tmpx/re-cc.sh` replayed in parallel via `tmpx/recc-many.sh`),
+no `make` over the tree: **183 built-in candidates** (183/183 ok; `security/security.o` the slowest
+at 230 s), **20 module members** with a confirmed skeleton (23 objects minus the 3 built-in ones),
+and **21 module aggregate objects** (`<mod>.o`, produced by `ld -r` from the members — 144 sites,
+21 objects in the whole-tree audit, all of them aggregates whose members had just been fixed). The
+aggregate rebuilds must run *after* their members: the first batch left one site in
+`brcmfmac/brcmfmac.o` because the aggregate was stamped 10:00:59 while its member `pcie.o`
+finished at 10:01:07; rebuilding the aggregate once more cleared it.
+
+Consistency of the image: all 183 candidates are older than `vmlinux.a` (09:54:10) and all 183
+appear among its 3 719 members, so none of the fixes is stranded. `tmpx/rebuild-builtin-a.sh`
+refreshed 78 subdirectory archives, the top-level `built-in.a` (3 636 members) and `vmlinux.a`;
+`tmpx/relink23.sh` then produced image **#125** (`vmlinux` 291 916 496 B, `System.map`
+12 489 229 B, `vmlinux.unstripped` 437 232 560 B, `#125 SMP PREEMPT_DYNAMIC Thu Nov 26
+09:54:32 UTC 2026`; the link regenerates `utsversion.h` and bumps `.version`, so the requested
+#123 came out as #125). The jump-label audit on the new image is unchanged and clean:
+`{'NOP/NOP': 12152, 'JMP/JMP': 422, 'nokey': 87}`, **0 mismatches**.
+
+**#125 boot** (`tmpx/diag-maps-ab.sh`, 1 CPU): certificates at ~90 s, then
+
+```
+ok 1 proc_maps_race.test_maps_tearing_from_split
+ok 2 proc_maps_race.test_maps_tearing_from_resize
+ok 3 proc_maps_race.test_maps_tearing_from_remap
+# PASSED: 3 / 3 tests passed.
+DIAG-RC=0 at 185
+```
+
+**Guard against recurrence.** `scripts/audit_void_ptr_step.py` implements the skeleton criteria
+(header comment carries the #121/#122 post-mortem): exit 0 clean, 1 any site, 2 bad input; `-v`
+prints object, function, address and kind; `--include-vmlinux-o` opts the stale LTO intermediate in.
+Self-test: the pre-fix `mm/maccess.o` backup reports exactly the one `b00: add $0x0,%rax` site, the
+rebuilt object reports none; the whole tree — 40 105 `.o` — now reports **0 sites in 0 objects**
+(`/tmp/voidptr_final_audit.log`).
+
+Known leftovers on this axis: module `.ko` files were not relinked (the aggregate `.o` were), which
+does not affect the vmlinux checks here; the skeleton only catches post-increment, so prefix
+`++p` in modules relies on the source candidate list plus the next module build.
+
+
+
+### 8.20 Inline-asm `sym(%reg)` operands: `SymMem` variant, 32S channel, image #126 (2026-11-26)
+
+Image #125 (§8.19) reached user space at 185 s on one CPU, so its `void *` fix stood. The
+`breakpoints` kselftest collection then died at 42.6 s under `-smp 2`: a #PF while
+`mark_readonly()` was remapping the kernel text, i.e. the image had already executed code that
+wrote to `__ro_after_init` data. The culprit was `__raw_callee_save___kvm_vcpu_is_preempted`,
+whose hand-written body sits in `arch/x86/kernel/kvm.c:817`:
+
+```c
+ "movq   __per_cpu_offset(,%rdi,8), %rax\n\t"
+ "cmpb   $0, " __stringify(KVM_STEAL_TIME_preempted) "+steal_time(%rax)\n\t"
+```
+
+GAS renders those two operands as **absolute** displacements: `mod=00` + SIB base=101 +
+`R_X86_64_32S __per_cpu_offset`, and `mod=10` (`disp32`) + `R_X86_64_32S steal_time+0x10`.
+dcc rendered both as `0x0(%rip)` + `R_X86_64_PC32`: with one CPU the percpu base happens to be
+`__per_cpu_offset[0] == 0` relative to the accessed field, so the wrong code still produced the
+right answer; with `-smp 2` the second CPU's offset is non-zero and the "is this vCPU preempted"
+probe read the wrong per-CPU page — the guest then wrote through a pointer it believed was
+initialised.
+
+**Root cause.** `parse_asm_mem` early-returned *any* non-numeric displacement as
+`AsmOperand::SymDisp(sym, 0)` before looking at the addressing group, so the base and index
+registers of `sym(%rax)` / `sym(,%rdi,8)` were silently dropped. `SymDisp` is the right shape for
+`sym(%rip)` — which is what `PER_CPU_VAR(var)` expands to (`%gs:(var)(%rip)`, PC32) — but it is
+wrong for every other base.
+
+**Fix.** A new operand shape plus its encoding and relocation channel:
+
+* **Parse.** `AsmOperand::SymMem { sym, addend, base, index, scale }`, with `ASM_BASE_NONE` (254)
+  for the empty base slot of `disp(,%idx,scale)`. `split_symbolic_disp` splits the displacement
+  into "at most one identifier + a numeric term" (`16+steal_time` → `steal_time`, `+16`); a
+  symbolic displacement with a RIP base still becomes `SymDisp`, so the percpu PC32 path is
+  untouched. When the split fails the whole string stays a symbol name (linker reports it as
+  undefined rather than silently mis-resolving).
+* **Encode.** `emit_asm_symmem_modrm`: no base → `mod=00` + SIB base=101 (the only encoding of an
+  absolute disp32 in 64-bit mode); with base → `mod=10`, forcing disp32 so the relocation can
+  never land in disp8. `mov`/`lea`/`movbe` loads and stores plus the `imm`-to-memory
+  `C6`/`C7` and `ALU` forms all route through it; `asm_mem_rex_base` keeps `ASM_BASE_NONE` from
+  setting REX.B, and the 32-bit forms use `emit_rex_if_used` so no empty `0x40` prefix appears.
+* **Relocate.** `pending_asm_abs32_rels: Vec<(u64, String, i32)>` is merged across parallel chunks
+  (positions rebased) and counted in `text_patch_ledger_len`. At the end of `patch_local_jumps`
+  each entry becomes `R_X86_64_32S`: external symbols carry the user addend verbatim, internal
+  labels become "section symbol + in-section offset + addend" (no `-4`, unlike PC32).
+* **ET_EXEC.** `compile_exec` never runs `patch_local_jumps`; its linker `resolve()` had no
+  consumer for the new table, so `dcc` linking straight to an executable would have left the
+  disp32 at its placeholder 0. `resolve()` now writes the absolute address (`globals_raw` or a
+  code label plus `entry`) and reports E1100 for anything it cannot place.
+
+**Byte-level verification.** `/tmp/asmrep/sib.c` carries the four operand shapes as a top-level
+`__asm__` block (`__per_cpu_offset(,%rdi,8)`, `16+steal_time(%rax)`, `other+8(%rdi)`,
+`arr(,%rsi,4)`). Its `.text` is **identical to `gcc -c`** (`cmp` clean) and the four relocation
+entries match in position and addend (`0x4 __per_cpu_offset+0`, `0xa steal_time+10`,
+`0x12 other+8`, `0x19 arr+0`). Tests: `tests/integration/c_asm.rs` gained
+`symbolic_mem_with_register_base_matches_gas_bytes`, `…_emits_abs32_relocs`,
+`rip_relative_symbolic_mem_stays_pc32` (the reverse guard) and
+`…_resolves_absolute_in_exec_mode`; `operand.rs` gained
+`symbolic_mem_with_register_base_keeps_base_and_index`. `cargo test --release --lib` 2698 passed,
+`--test integration` 1492 passed / 6 ignored (0 failed).
+
+**Rebuild and image #126.** `arch/x86/kernel/kvm.o` was replayed through its saved command line
+(`tmpx/re-cc.sh`, 193 224 B, 13 s) and its disassembly now matches GAS
+(`48 8b 04 fd` + `R_X86_64_32S __per_cpu_offset`; `80 b8` + `R_X86_64_32S steal_time+0x10`).
+`tmpx/relink_all.sh` refreshed all archives, ran objtool on `vmlinux.o` and relinked: image **#126**
+(`vmlinux` 291 916 488 B, `System.map` 12 489 229 B, `vmlinux.unstripped` 437 233 224 B,
+3719 members in `vmlinux.a`, `#126 SMP PREEMPT_DYNAMIC Thu Nov 26 13:43:25 UTC 2026`). The two
+immediates in the linked image read back as `0x87dbcde8` (= `__per_cpu_offset`) and `0x8b3fe090`
+(= `steal_time + 0x10`).
+
+**Boot and kselftest on #126.** `tmpx/diag-maps-ab.sh` with `-smp 2`: certificates, then
+`proc_maps_race` 3/3 PASS, `DIAG-RC=0` at 108 s. All eight collections were then re-run on the
+same image, one at a time (`tmpx/ks25.sh`, logs in `build-7.1-all/kselftest-26/`):
+
+| collection | result on #126 | previous baseline |
+|---|---|---|
+| breakpoints | `breakpoint_test` 110/110; `step_after_suspend_test` `not ok` | same: that test bails out with `Failed to enter Suspend state` (QEMU has no ACPI S3) |
+| core | 2 ok / 0 notok | this collection used to kill the kernel |
+| membarrier | 2 ok / 0 notok | pass |
+| mount | 2 ok / 0 notok | 2 FAIL (`run_unprivileged_remount.sh`, `run_nosymfollow.sh`) |
+| pidfd | 13 ok / 0 notok | 1 pass / 1 fail / 11 crash·hang |
+| proc | 26 ok / 0 notok | pass |
+| rseq | 7 ok / 1 notok | 3 pass / 4 fail / 2 crash |
+| timers | 8 pass, 1 skip (`rtcpie`, no `/dev/rtc0`) | `posix_timers` FAIL (exit 134) |
+
+The two `rseq` items that do not pass are the previously characterised upstream ones, not
+regressions: `run_param_test.sh` now **passes** (all buffer/barrier variants, ~20 min; it was
+FAIL before), `run_syscall_errors_test.sh` now **passes** (was exit 139), and `basic_percpu_ops*`
+— TIMEOUT at 90 s in every earlier run — complete in about 8 minutes each (200 threads ×
+5 000 reps; the §8.14 table's scale-bound estimate puts the full-size run at ~2.2 h).
+`run_legacy_check.sh` exits 1 with
+`legacy_test: Test terminated unexpectedly by signal 11` — the same test passes with
+`rseq_debug=0`, which is how the round-23 record classified it. `run_timeslice_test.sh` was still
+inside the known upstream bug (`kernel/entry/common.c` takes `cpu_base->lock` from a TSE after
+`local_irq_enable()`, fixed upstream by `f8184588`, absent in this tree) when the runner's
+polling cap ended the boot: `BUG: spinlock recursion on CPU#1, slice_test`.
+
+Operational notes that cost time here: `assemble.sh` stages state under `/root/ksroot` and must
+not run concurrently — a 3-way parallel attempt produced three identical initramfs images and
+mislabelled logs; wrapping QEMU in `timeout(1)` leaves an orphan QEMU eating two cores when the
+wrapper is killed, which stretched one test from 8 to 22 minutes. `tmpx/ks25.sh` now takes
+`KS_OUT`, runs one collection at a time, launches QEMU directly and polls for `KSELFTEST-END`
+before killing it.
+
+**Guard against recurrence.** `scripts/scan_asm_symreg.py` scans `.c`/`.h` string literals for
+`sym(%reg)` / `(,%reg,scale)` with a GP-register whitelist, no whitespace allowed between the
+symbol and `(`, and non-x86 `arch/` subtrees skipped; `--objects` prints rebuild inputs. This is
+the only reliable detector: the *wrong* encoding is itself a plain `(%rip)` form, byte-level
+indistinguishable from a legitimate RIP-relative access (a first attempt that audited
+PC32-on-non-RIP-encoded instructions found zero sites in the broken `kvm.o` and was removed).
+Whole-tree result: 2 sites in 1 file (`arch/x86/kernel/kvm.c`), 0 elsewhere.
+
+Known leftovers: `vmlinux.o` and module `.ko` files were not rebuilt by this pass; the audit script
+covers the source axis only, so a future asm block assembled from a macro-generated string with
+token pasting (e.g. `"sym(" #reg ")"`) would need the operand-placeholder pattern
+(`sym(%0)`) to be inspected by hand.
+
+### 8.21 `--audit-cc1` closure: 25 gcc-produced build inputs rebuilt, image #127 (2026-11-26)
+
+W05 shipped `runtime_closure.sh --audit-cc1`, but the §5 acceptance run was still marked
+"待补" in the work table. Running it on the final dcc tree split cleanly in two:
+
+```
+FAIL: .cmd 里有 25/67238 个由 cc1/gcc 生产
+PASS: 产物无 cc1 注释：1 个候选复核后全部干净（命中字串只是数据）
+== summary: 1 passed, 1 failed
+```
+
+The 25 are **7 host tools** (`gen_crc32table`, `gen_crc64table`, `mktables`, `mkregtable`,
+`xe_gen_wa_oob`, `conmakehash`, `pnmtologo`) and **18 dtbo test fixtures** (17 under
+`drivers/clk` plus `drivers/misc/lan966x_pci.dtbo`). Every offending `.cmd` is stamped
+2026-11-25 21:56–21:57 — the pre-wrapper gcc configure/build pass — and none of those targets
+is on the `vmlinux` dependency graph, so the later dcc build never revisited them. They are
+stale reference-build artifacts, not a dcc defect; the host-program binary `.comment` check
+(which only inspects `.o`/`.ko`) never saw them.
+
+Rebuild used the W01 recipe (`CC=dcc-kernel-cc.sh`, `HOSTCC=dcc-host-wrapper.sh`,
+`DCC_BIN=bin/dcc-kernel`, `gcc/cc/cc1` trap first on `PATH`) and hit two operational traps:
+
+1. Naming the file goals directly (`lib/crc/gen_crc64table`, `drivers/clk/….dtbo`) makes
+   kbuild print `Nothing to be done`: host programs and `.dtbo` intermediates only enter
+   `targets` when their directory is built. Directory goals (`make lib/crc/ …`) work.
+2. Building the six directories recompiled **every** object in them, because
+   `tools/objtool/objtool` (06:46) was newer than the objects and kbuild lists it as a
+   prerequisite of every `.o` — exactly the cascade the wrapper's incremental check warns
+   about. 432 objects were recompiled (336 in a first pass that was killed at a 15-minute
+   tool timeout mid-`drivers/gpu/drm/xe`, then 96 after resuming the same make). The trap
+   logged zero gcc/cc/cc1 hits in both passes, and `readelf -h` over all 444 objects of the
+   six directories found 0 corrupt files.
+
+After the rebuild `--audit-cc1` is green: **0/67 238 `.cmd` produced by gcc** (`PASS: .cmd
+生产者干净`), products unchanged (`2 passed, 0 failed`). The 7 host tools are dcc binaries
+(16:48–16:50) and the 18 dtbo are dcc-preprocessed + dtc-converted. Note: the rebuilt host
+binaries still show one `GCC: (Ubuntu 13.3.0…)` line in `.comment` — it comes from the system
+`crtbegin.o`/`crtend.o` that the host link pulls in (`gen_crc64table.o` itself has no
+`.comment`), which is why the product criterion is scoped to `.o`/`.ko`.
+
+Image consequence: 17 built-in objects (5 in `lib/crc`, 8 in `drivers/tty/vt`, 4 in
+`drivers/video/logo`; `lib/raid6` is `=m`) changed, so the archives, `vmlinux.a`, partial link
+and the 3-pass kallsyms were redone — image **#127** (`vmlinux` 291 916 488 B, `System.map` 12 489 229 B,
+`vmlinux.unstripped` 437 233 128 B, `#127 SMP PREEMPT_DYNAMIC Thu Nov 26 17:16:00 UTC 2026`).
+Module composites (`clk-test.o`, `clk-fixed-rate-test.o`, `lan966x-pci.o`, `radeon.o`,
+`xe.o`) were relinked too; module `.ko` files stay from the earlier build (module-only, not
+in the image).
+
+The SymMem fix survives the relink: `__raw_callee_save___kvm_vcpu_is_preempted` still reads
+`48 8b 04 fd e8 cd db 87` (`mov -0x78243218(,%rdi,8),%rax`, disp32 = `__per_cpu_offset`)
+and `80 b8 90 e0 3f 8b 00` (`cmpb $0x0,-0x74c01f70(%rax)`, disp32 = `steal_time+0x10`).
+Static audits on #127: jump-label sites 40 105 `.o` / 131 666 entries / **0 mismatches**;
+`void *` step audit 40 105 `.o` / **0 sites**. Boot: `-smp 2`, `DIAG-RC=0 at 85`,
+`proc_maps_race` 3/3.
+
+Measurement hygiene: the first perf `--check` attempt overlapped this rebuild on the same
+machine and its samples were discarded. The clean re-run on the idle machine (`raw:
+perf_raw/check-20261126T172419`, R=15) is **0 failed / 4 skipped**: the 14 comparable levels
+range ×0.977–×0.998 of baseline (all faster), RSS within 0.54 %, and the same four levels are
+non-compilable exactly as in the baseline. Verdict `PASS: 性能基线未退化` (`CHECK_RC=0`).
+
+### 8.22 Close-out regression hunt: the in-place folder was slower than the clone it replaced (2026-11-26)
+
+The §9 audit compared the finished compiler against the **pre-refactor** tree rather than against
+the frozen perf baseline, and the first measurement was bad: on the three heaviest kernel TUs the
+refactored `dcc` needed 18–43 % more wall time than `7f9794b8` (a clean HEAD checkout built with
+the same release profile, `/tmp/tdrel2`).
+
+| TU (`.i`, `-O2`) | HEAD `7f9794b8` | finished tree | ratio |
+|---|---|---|---|
+| `fs/open.i` | 3 946 ms | 4 718 ms | ×1.20 |
+| `mm/memory.i` | 13 327 ms | 16 034 ms | ×1.20 |
+| `net/core/dev.i` | 19 365 ms | 27 730 ms | ×1.43 |
+
+**Why the gates never saw it.** `scripts/baselines/perf.json` was frozen at W08 with
+`dcc_sha256 = 4f9cd194…`, i.e. *after* W11–W16 had already landed. `kernel_perf_baseline.sh
+--check` therefore compares refactored code with refactored code and passes at ×0.977–×0.998. The
+frozen baseline is a ceiling for regressions that arrive *after* the refactor; it cannot see the
+refactor itself. That is a measurement-methodology hole, not a compiler defect, and it is recorded
+here so the next baseline freeze keeps a pre-refactor binary.
+
+**Localisation, five steps, each one falsifiable.**
+
+1. `--profile-parse` reports the same split on both binaries (preprocess 90 vs 91 ms, parse 728
+   vs 731 ms on `fs/open.i`), so the cost is in the optimisation + codegen half.
+2. Same binary, only `DCC_FOLD_INPLACE` flipped, 3×`fs/open.i`, samples per symbol from
+   `perf report --show-nr-samples`: total 48 162 → 44 840 samples and the *entire* difference is
+   `_int_malloc` (7 578 → 2 696). Every `dcc::` symbol is unchanged; the compiler is doing the
+   same work.
+3. An `LD_PRELOAD` malloc counter (`/tmp/allocount/allocount.so`, per-size-class call and byte
+   histogram) says the counts are nearly equal — 47.81 M calls / 5.10 GB for HEAD, 47.99 M /
+   4.89 GB for the in-place build, 49.44 M / 5.20 GB for the clone build. The clone path
+   allocates **more** and is still faster, so this is not "the refactor allocates too much"; it is
+   "each `_int_malloc` call costs 3× more".
+4. `DCC_PASS_STATS=1` puts the whole delta on one pass — `ast_gvn` 1 934–2 077 ms (in-place) vs
+   1 197–1 226 ms (clone) — while `fold_constants` moves the *other* way (4.5 → 19.0 ms). `ast_gvn`
+   never calls the folder, so the folder's own instruction count cannot be the cause.
+5. The only thing left is where the AST nodes live. The move path hands `fold_expr` nodes that were
+   freed microseconds earlier, so the rebuilt tree interleaves new and old chunks; the clone path
+   takes a fresh contiguous run and drops the old tree afterwards. `ast_gvn` is a pointer-chasing
+   DFS over ~10⁶ nodes, and it pays for the fragmentation (60 % more time) while the allocator pays
+   for the bin churn.
+
+**Two fixes, both byte-neutral.**
+
+* `src/diagnostics.rs`: `Span::point("")` / `Span::range("")` used to allocate a fresh `Arc<str>`
+  for the empty file name on *every* call — ~700 000 times per `fs/open.i` at `-O2`, because the
+  folder's placeholder node, IR lowering and the driver's synthesised nodes all use the "no
+  position" spelling. The empty name is now a `OnceLock<Arc<str>>` and costs a refcount bump
+  (`empty_file()` / `file_arc()`). Worth −2 % CPU on its own.
+* `src/opt.rs`: W12's in-place path became **opt-in**. The default is the clone path; set
+  `DCC_FOLD_INPLACE=1` to get the move path. The comment above `fold_expr_mut` now carries the
+  numbers instead of the intent. In-place saves ≈5.3e5 `Box` allocations per `fs/open.i` and
+  0.31 GB of transient bytes, and is still 8.6 % slower in CPU time — measured, not assumed.
+
+**Verified after both fixes** (`task-clock`, median of 2–3 runs on an idle machine):
+
+| TU | HEAD | finished tree | ratio |
+|---|---|---|---|
+| `fs/open.i` | 7 475 ms | 7 680 ms | ×1.027 |
+| `mm/memory.i` | 40 555 ms | 41 300 ms | ×1.018 |
+| `net/core/dev.i` | 62 604 ms | 65 616 ms | ×1.048 |
+
+Wall time on the two multi-minute TUs is ×1.07 (`mm/memory.i`, 13.28 → 14.27 s) and ×1.15
+(`net/core/dev.i`, 19.4 → 22.2 s); the gap between the CPU and wall ratios is parallel-phase
+utilisation (2.96 vs 3.23 busy cores), not extra compiler work.
+
+**Equivalence and regression evidence.** `tmpx/bytecheck.sh` compiles 6 kernel TUs plus the 60
+torture units three ways — the previous binary, the new default, and the new binary with
+`DCC_FOLD_INPLACE=1` — and compares `.o` sha256: **66 files, 0 mismatches**. Because the products
+are unchanged, image #127 stays valid and no kernel rebuild is implied by this section. Suite on
+the new tree: `cargo test --release --lib` 2 698 passed / 0 failed / 2 ignored; `--test integration`
+1 492 passed / 0 failed / 6 ignored; `kernel_frame_baseline.sh --check` PASS (351 808 B, ×0.999 of
+the ratchet, p95 304 B); `kernel_stack_chain.sh --check` PASS (10 320 B ≤ 10 500 B). The §2.1
+allocator-share KPI moves the opposite way (clone allocates 6 % more bytes than move), which is
+why §8.23 reports both readings and picks wall/CPU time as the tie-breaker.
+
+### 8.23 §9 close-out audit: clause by clause, including the three that did not close (2026-11-26/27)
+
+This section *is* the audit. Every bullet of §9 is read back from the current tree — logs,
+artifacts and measurements taken on these two days — not from the memory of the work order that
+produced it. Three clauses do not close as written. They are listed with the same prominence as
+the ones that do, because an audit that only finds what it wants to find is not an audit. The last
+two pieces of evidence landed after midnight on 2026-11-27: the gate tier re-run on #127 (87 s,
+8.23.1) and the third rseq attempt (4 890 s, cut in test 2, 8.23.6).
+
+**8.23.1 Clause → evidence**
+
+| §9 clause | Evidence (read from the tree today) | Verdict |
+|---|---|---|
+| W01–W54 merged, §5 matrix green | `tmpx/c9_matrix-final.log` (2026-11-26 23:01, `DCC_BIN=target/release/dcc` = `bin/dcc-kernel`, md5 `075d9c49…`, the binary built from the final tree): 7 rows, `failing=0` — opt-equivalence (0 `OPT-DIFF`; one pre-existing `COMPILE-FAIL` fixture unchanged), reproducible (7 056 fixture×level combos, 3 runs each, byte-identical), REX hygiene (952 combos, 0 hits), frame-check, stack-check, `--audit-artifacts` 18/18, `--audit-dtc` 17/17 | PASS |
+| `-m16` produces `setup.bin` + `bzImage` | `arch/x86/boot/setup.bin` (26 016 B, 2026-11-25 16:15) and `arch/x86/boot/bzImage` (35 954 688 B, 16:16) exist; `initramfs/boot-gate-bzimage.log` boots **that** bzImage (kernel #103 — the only artifact older than #127) to `/init` through the real 16-bit setup path. The final image is validated as a vmlinux boot (gate/target/kselftest rows) | PASS |
+| torture 60 `-O2/-O0` ≤ 2.3× | `-O0` 1 006 ms vs `-O2` 1 084 ms, median of 3, `scripts/baselines/torture60.txt`: **×1.08** (pre-refactor HEAD measured the same way: ×1.02) | PASS |
+| `malloc` family ≤ 18 % | **protocol-dependent** — torture60 corpus: 2.39 % of dcc self-time (5.70 % of dcc user time); `fs/open.i -O2`: **52.28 %** of dcc self-time. The §5.13 27 %/11 % pair the KPI was written against is a misreading of the profile's 1st/3rd lines (`SipHasher::write` 27.87 %, `do_user_addr_fault` 10.84 %); the real malloc family in that same file is 0.53 pts. The kernel-TU reading is the only reproducible one | **NOT MET** (see 8.23.4) |
+| `Expr`/`Stmt` clone+drop ≤ 5 % | same protocols: torture60 0.49 % of self (1.18 % of user); `fs/open.i` **11.40 %** of self (HEAD: 10.86 %) | **NOT MET** (see 8.23.4) |
+| SQLite `-O2` peak RSS ≤ 5.0 GB | **cannot be measured on this machine**: the amalgamation is gone (`find / -name sqlite3.c` returns nothing) and the number cannot be re-derived from the repository. Proxy only: kernel-TU peak RSS 472–502 MiB, `perf --check` within 0.54 % of the frozen baseline | **NOT VERIFIABLE** (see 8.23.5) |
+| Hot TU frame sum ≤ 1.3× gcc | ratchet gate PASS (`dcc_total_adj` 351 808 B ×0.999, p95 304 B); matched-symbol `dcc/gcc` **4.28×** (2.09× on `fs/open.o`). Plan decision #7 keeps 1.3× as a *reported* target with the ratchet as the enforced gate | **PARTIAL** (see 8.23.4) |
+| PID 1 chain ≤ 10 500 B | `kernel_stack_chain.sh --check` PASS: 10 320 B over 55 frames (frozen baseline 10 448 B ×1.01) | PASS |
+| gate tier reaches `/init` | **re-run today on #127** (`tmpx/gate-127-final.log`): `PASS: gate 到达 /init（已按成功标记终止 VM，87s）`, `1 passed, 0 skipped, 0 failed`; `initramfs/boot-gate.log` now carries kernel #127 with one `Run /init as init process` and zero `stack guard page`/panic/Oops lines (the older log was #103) | PASS |
+| target tier (W40) reaches `/init` | **re-run today on #127 and hardened**: 90 s to `/init` under `debug_pagealloc=on` + gzip initramfs, with init printing `/proc`, `/sys`, `uname` and rebooting; the first attempt passed for the wrong reason (8.23.2) | PASS |
+| kselftest stack-class crashes cleared | 8 collections on #127 (8.23.3): **55 ok / 1 not ok** across the seven that finished, plus rseq at 5 ok / 0 not ok before its wall-clock cap (8.23.6); the one failure is `step_after_suspend_test # exit=1`, byte-identical to #126; zero `stack guard page`/`Oops` lines anywhere. The `BUG: using __this_cpu_read() in preemptible` lines that remain are present in every round since #124 at the same rate (mount 2, pidfd 4, proc 58) | PASS |
+| `runtime_closure.sh --audit-*` all green | `--audit-cc1` 2/2 (0 of 67 238 `.cmd` produced by gcc, products free of cc1 comments), `--audit-artifacts` 18/18, `--audit-dtc` 17/17; plus the two tree-wide defect audits: `audit_jump_label_sites.py` 0/131 666 sites bad, `audit_void_ptr_step.py` 0/40 105 objects bad | PASS |
+| Report chapter + `performance.md` KPI rows | §8.18–§8.23 here; `docs/performance.md` carries the 2026-11-25/26 `--write`/`--check` tables and this round's numbers | PASS |
+
+**8.23.2 The target tier passed for the wrong reason the first time**
+
+The first `--target` run today used `/tmp/initramfs-gate.cpio.gz`, which had been gzipped from the
+*stale* `initramfs/initramfs-gate.cpio` (2026-11-24). Its `init` is the pre-`reboot()` build: it
+returns from `main()`, so the log showed `Run /init as init process` followed 0.19 s later by
+`WARNING: kernel/exit.c:902 at do_exit+0x16e` (`WARN_ON(irqs_disabled())` in `do_exit`) and
+`Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000000`. The gate's stated
+criterion — panic *before* `/init` is failure, panic *after* is not — called that PASS, and the
+user-space side had done nothing beyond `execve`.
+
+Two things changed:
+
+* the gzip image is now built from `initramfs/initramfs.cpio` (init sha256 `dd6b9955…`, the
+  `reboot(RB_AUTOBOOT)` build), and the stale `initramfs-gate.cpio` was refreshed to the same
+  bytes so the trap cannot be re-entered by name;
+* `kernel_boot_gate.sh`'s target tier now requires the init's own end marker,
+  `DCC kernel: user space is alive`, within a `GATE_INIT_GRACE` (25 s) window. Reached-but-died is
+  now `FAIL: target 到达 /init，但未等到 init 收尾标记`. The gate tier is unchanged.
+
+Re-run (`tmpx/gate-target-127b.log`): `PASS: target 到达 /init … 90s`, and
+`initramfs/boot-target.log` carries all five markers (`init reached successfully`, `/proc mounted`,
+`/sys mounted`, `uname sysname=Linux machine=x86_64 release=7.1.0`, `user space is alive, shutting
+down`).
+
+**8.23.3 kselftest on #127 (8 collections, serial, same initramfs recipe as #126)**
+
+| collection | timeout | ok | not ok | note |
+|---|---:|---:|---:|---|
+| core | 300 | 2 | 0 | |
+| membarrier | 300 | 2 | 0 | |
+| mount | 300 | 2 | 0 | |
+| pidfd | 1200 | 13 | 0 | |
+| breakpoints | 600 | 1 | 1 | `step_after_suspend_test # exit=1`, byte-identical to #126 |
+| proc | 900 | 26 | 0 | |
+| timers | 900 | 9 | 0 | |
+| rseq | 3300 / 4800 | 5 | 0 | scale-bound; three attempts on #127, none finished — best run: 5 ok / 0 not ok, `run_param_test.sh` at 1 967 of 2 048 sub-tests. #126's `-o 3300` run is the only one that reached test 9 (7 ok / 1 not ok) — see 8.23.6 |
+
+Seven of the eight collections have a complete verdict on #127: **55 ok / 1 not ok**, the failure
+being `step_after_suspend_test`, byte-identical to #126. rseq is not a failure but an *incomplete*
+collection: its two scale-bound tests exceed any budget two vCPUs can give them, and 8.23.6 shows
+what that does and does not prove.
+
+**8.23.4 The two §2.1 allocator KPIs are not met on the workload they were written for**
+
+The plan's §2.1 table cites §5.13 for both numbers (27 % malloc, 11 % clone+drop). Measured today,
+R=20, `perf record -e cpu-clock`, self-time attribution:
+
+| protocol | arm | malloc family | clone+drop |
+|---|---|---:|---:|
+| torture60, one process per unit | pre-refactor HEAD | 1.20 % of dcc self (4.20 % of user) | 0.05 % (0.18 %) |
+| torture60, one process per unit | finished tree | 2.83 % (8.48 %) | 0.51 % (1.54 %) |
+| torture60, all 60 units in one process | pre-refactor HEAD | 0.64 % (2.23 %) | 0.03 % (0.10 %) |
+| torture60, all 60 units in one process | finished tree | 2.39 % (5.70 %) | 0.49 % (1.18 %) |
+| `fs/open.i -O2`, 3 compiles | pre-refactor HEAD | 50.52 pts (**51.30 %**) | 10.69 pts (10.86 %) |
+| `fs/open.i -O2`, 3 compiles | finished tree | 51.47 pts (**52.28 %**) | 11.22 pts (11.40 %) |
+
+The torture rows are four to fifty times below the 18 %/5 % targets; the kernel-TU rows are two to
+three times above them and **did not move** across the refactor (HEAD 51.30 %/10.86 % → finished
+52.28 %/11.40 %).
+
+**Where §5.13's 27 %/11 % came from.** They are not allocator readings. Every torture60 perf report
+in `tmpx/perfshares/` opens with the same three symbols — `SipHasher::write` 24.73–28.61 %,
+`_copy_to_iter` 18.77–21.24 %, `do_user_addr_fault` 8.96–10.90 %
+(`baseline-R20.txt`, `torture-R20.txt`, `headpps.txt`, `newpps.txt`) — i.e. process start-up, pipe
+writes and page faults, which is what one-file-per-process actually spends its time on.
+`baseline-R20.txt`'s first and third lines are **27.87 % and 10.84 %**, matching the two §5.13
+figures to the second decimal, while summing the real malloc family in the same file gives
+**0.53 pts** and clone+drop **0.06 pts**. The §2.1 "current" column therefore never described the
+allocator: 27 %/11 % are the hottest and third-hottest symbols of the profile.
+
+The KPI is judged on the kernel-TU protocol instead — the only one where the allocator is a real
+cost centre — and on that reading the refactor's W11–W16 (clone removal, in-place folding, `Arc`
+snapshots) did not reduce either share. What
+W11–W16 did deliver is measurable elsewhere and is not nothing: `_int_malloc` self time per
+`fs/open.i` went from 7 578 samples (in-place default) to 2 696 (clone default, §8.22), the
+compiler is back to ×1.018–×1.048 CPU of HEAD, and every product is byte-identical. But the share
+KPI as written needs an allocation strategy change (arena/interned AST, `Type` interning), not
+a clone-removal change, and that is not in W01–W54.
+
+**8.23.5 What could not be measured at all**
+
+* **SQLite `-O2` peak RSS ≤ 5.0 GB.** The amalgamation used by `scripts/bench_lua_sqlite.sh`
+  (`docs/dcc-lua-sqlite-build-verify-report.md`'s corpus) no longer exists on this machine, and
+  the repository does not carry it. The KPI cannot be re-derived from current state; the only
+  RSS evidence available is the kernel-TU peak (472–502 MiB, all within 0.54 % of the frozen
+  baseline). This is recorded as unverified rather than inherited from an older round.
+* **The frozen perf baseline cannot see the refactor.** `scripts/baselines/perf.json` was frozen
+  with `dcc_sha256 = 4f9cd194…`, i.e. *after* W11–W16 had landed (§8.22). `--check` is therefore a
+  ceiling on post-freeze regressions only. The missing pre-refactor binary in the baseline is why
+  the ×1.20–×1.43 wall regression survived every gate until §8.22 measured HEAD directly.
+* **`perf.json` stores no allocator-share data**, so the two §2.1 share KPIs have no frozen
+  baseline to be compared against; they are re-measured here from scratch instead.
+
+**8.23.6 rseq: scale-bound on two vCPUs — and test 9 hits an upstream bug**
+
+`basic_percpu_ops_test` (`tools/testing/selftests/rseq/basic_percpu_ops_test.c`) starts 200 threads
+that each run 100 000 iterations of pop → `sched_yield()` → push (`:255–262`);
+`run_param_test.sh` expands into 2 048 parameter sub-tests. On two vCPUs the first is tens of
+millions of `sched_yield` calls that never leave kernel mode, which is exactly what the watchdog
+reports: the `-o 1200` run produced `not ok 2 # TIMEOUT 1200` plus `BUG: soft lockup - CPU#1
+stuck for 913s [basic_percpu_op:568]`, 88–92 % *system*, 0 % idle, and an NMI backtrace
+(`tmpx/diag-rseq2.log`) parked in `__do_sys_sched_yield → yield_task_fair → update_se →
+cpuacct_charge → lock_is_held` on both CPUs. Running the same binary alone with `stdbuf -oL`
+shows `spinlock` and `percpu_list` printed immediately and the process still working after 150 s —
+slow, not deadlocked. The 913 s and 3 551 s figures are consistent with the watchdog's own
+threshold arithmetic once the CPU never leaves kernel mode (`period_ts` is only stamped by the
+timer tick path, `kernel/watchdog.c:is_softlockup`).
+
+Four runs, three of them on #127, every one cut by its budget and none by a fault:
+
+| run | budget | wall | outcome |
+|---|---|---:|---|
+| #127, 21:22 | `-o 1200` | 1 296 s | `not ok 2 # TIMEOUT 1200` in `basic_percpu_ops_test`; soft lockup 913 s |
+| #126, 15:29 | `-o 3300` | 3 291 s | 7 ok / 1 not ok — the only run that reached test 9 (below) |
+| #127, 22:12 | `-o 3300` | 3 402 s | 5 ok / 0 not ok, cut inside `run_param_test.sh` at 1 967 of 2 048 `# Running` lines; this run overlapped the c9 matrix (22:48–23:01) on the same two vCPUs |
+| #127, 23:24 | `-o 4800` | 4 890 s | 1 ok; test 2 still inside its `sched_yield` loop — soft lockup at 4 116 s (`stuck for 3551s`, 84–94 % system, 0 % idle in both CPUs' 5-window sample), same signature as the 913 s report |
+
+The spread is the finding. The same test binary took under 3 300 s to clear five tests on one run
+(#127, 22:12) and more than 4 100 s just to finish `basic_percpu_ops_test` on another (#127, 23:24,
+same kernel, run alone). At 200 threads on two vCPUs the work is dominated by scheduler
+interactions, so wall clock — not the kernel — decides which tests get a verdict. What this
+collection proves and does not prove:
+
+* **Proved: no stack-class crash.** Zero `stack guard page`, `Oops` or `general protection fault`
+  lines in all four logs. On #127 tests 1–5 pass and `run_param_test.sh` completes 1 967 of its
+  2 048 sub-tests with zero failures before the cap; on #126 tests 1–7 pass.
+* **Not proved: a fully green rseq on #127.** Two of the nine entries need more CPU than the host
+  gives them, so three attempts produced three different cut points (test 2, test 6, test 2 again).
+* `run_legacy_check.sh` is red only in the run that reached it (#126): `legacy_test: Test
+  terminated unexpectedly by signal 11`, `not ok 8 … # exit=1`; it passes with `rseq_debug=0`
+  (8.14). #127's runs never got that far.
+* `run_timeslice_test.sh` was reached once (#126, 3 291 s) and immediately printed `BUG: spinlock
+  recursion on CPU#1, slice_test/2009`. That is the upstream `kernel/entry/common.c` defect —
+  `cpu_base->lock` taken from TSE after `local_irq_enable()`, fixed upstream by `f8184588`,
+  absent in this tree — and the test passes with `rseq_slice_ext=0` (8.14). Not compiler output.
+
+**8.23.7 Verdict**
+
+Nine of the thirteen §9 clauses close outright with first-hand evidence, and a tenth (the frame
+clause) closes on the gate that is actually enforced — the ratchet — while missing its target
+reading (4.28× against 1.3×). Three do not close: the two allocator shares on the kernel workload
+(52 %/11 % against 18 %/5 %) and the SQLite RSS, which cannot be measured on this machine at all.
+The three cannot be closed by re-running anything: they need an allocation-strategy change
+(arena + interning), a cross-block register allocator, and a restored corpus, all outside W01–W54.
+The follow-up work items are written down in the plan's §9.1 so they are visible as work, not as a
+rounding error.
+
+One reading has to be recorded before the verdict, because it changes how the two share clauses
+should be read. On §5.13's own corpus — 60 torture units, one process per unit — the finished tree
+measures **2.39 % malloc / 0.49 % clone+drop**, both under the 18 %/5 % lines. The verdict does not
+use that reading, for two reasons: that corpus never exercises the allocator (0.53 pts of a profile
+that is 80 % process start-up, pipe writes and page faults), so a KPI that reads 2 % no matter what
+the compiler does cannot measure the thing §2.1 wrote it for; and the clause says the numbers are
+to be read against a frozen baseline, which W08 never froze for shares (8.23.5). The kernel-TU
+reading — 52.28 %/11.40 % — is where the allocator is the bottleneck, and there the refactor did
+not move either share.
+
+The one clause whose evidence is deliberately less than a complete pass is the kselftest one
+(8.23.3): its rseq collection never finished a full run on #127, so the clause is closed on what
+rseq exists to test — stack-class crashes — and not on a green light. Across four runs there is
+not one `stack guard page`, `Oops` or `general protection fault`; the two reds rseq does have are
+upstream (`run_legacy_check.sh` signal 11, and `run_timeslice_test.sh`'s `cpu_base->lock` recursion,
+the latter only reached in #126's run) and both pass with the documented test-side switches
+(`rseq_debug=0`, `rseq_slice_ext=0`).
 

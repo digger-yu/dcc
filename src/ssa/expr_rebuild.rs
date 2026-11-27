@@ -739,6 +739,24 @@ pub(super) fn inst_to_expr_resolved(
                             .get(idx)
                             .map(String::as_str)
                             .unwrap_or("r");
+                        // 立即数约束的符号地址：build 侧把 `&x` / 数组名 / 函数名降级成
+                        // `Operand::SymAddr`（它们不是值，是链接期常量契约），这里按**同一
+                        // 份约束表**还原成 `&sym` —— 后端 `eval_asm_operand` 对
+                        // `AddrOf(Ident)` 折出符号立即数；原样给 `Ident(x)` 则标量对象会被
+                        // 当值读，折不出常量，只剩 `impossible constraint`。
+                        if crate::codegen::shared::asm_constraints::constraint_is_immediate_only(
+                            raw,
+                        ) {
+                            if let Operand::SymAddr(..) | Operand::FnAddr(..) = o {
+                                let inner = resolve_operand(o, &fake_env, subst, func);
+                                let ty = Type::Ptr(Box::new(QualType::new(inner.ty())));
+                                return Expr::AddrOf {
+                                    e: Box::new(inner),
+                                    span: sp.clone(),
+                                    ty,
+                                };
+                            }
+                        }
                         let expr = resolve_operand(o, &fake_env, subst, func);
                         // `"m"` / `"+m"` 操作数在 IR 里存的是**地址**（与 `ssa/build.rs` 的
                         // 降级同一份判据）：发射侧需要的是一个左值，把地址直接当成值会

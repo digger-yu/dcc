@@ -99,6 +99,176 @@ pub fn eval_with_locals(
     }
 }
 
+/// 一元运算符的常量求值；借用操作数，避免调用方为求值构造 `Expr::Unary` 副本（W13）。
+pub fn eval_unary(op: UnOp, e: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEvalError> {
+    let v = eval_full(e, fenv_access)?;
+    match op {
+        UnOp::Neg => match v {
+            ConstValue::Int(i) => {
+                // 无符号类型: wrapping neg (如 -1U → 0xFFFFFFFF)
+                let is_unsigned = matches!(
+                    &e.ty(),
+                    Type::Bool
+                        | Type::UChar
+                        | Type::UShort
+                        | Type::UInt
+                        | Type::ULong
+                        | Type::ULongLong
+                        | Type::UInt128
+                );
+                if is_unsigned {
+                    if let Some(bits) = int_type_bits(&e.ty()) {
+                        if bits < 128 {
+                            let mask = if bits == 64 {
+                                u64::MAX as i128
+                            } else {
+                                (1i128 << bits) - 1
+                            };
+                            Ok(ConstValue::Int((!i + 1) & mask))
+                        } else {
+                            Ok(ConstValue::Int(i.wrapping_neg()))
+                        }
+                    } else {
+                        Ok(ConstValue::Int(i.wrapping_neg()))
+                    }
+                } else {
+                    i.checked_neg()
+                        .map(ConstValue::Int)
+                        .ok_or(ConstEvalError::Overflow)
+                }
+            },
+            ConstValue::Float(f) => {
+                if fenv_access {
+                    return Err(ConstEvalError::NotConstant);
+                }
+                Ok(ConstValue::Float(f.negate()))
+            },
+            _ => Err(ConstEvalError::NotConstant),
+        },
+        UnOp::Not => match v {
+            ConstValue::Int(i) => Ok(ConstValue::Int((i == 0) as i128)),
+            // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
+            // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
+            // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
+            ConstValue::Str { .. } | ConstValue::Addr { .. } => Ok(ConstValue::Int(0)),
+            _ => Err(ConstEvalError::NotConstant),
+        },
+        UnOp::BitNot => match v {
+            ConstValue::Int(i) => {
+                // 无符号类型: 掩码到类型宽度 (如 ~0U → 0xFFFFFFFF)
+                // 有符号类型: 直接 !i (保留符号扩展, 如 ~0 → -1)
+                let is_unsigned = matches!(
+                    &e.ty(),
+                    Type::Bool
+                        | Type::UChar
+                        | Type::UShort
+                        | Type::UInt
+                        | Type::ULong
+                        | Type::ULongLong
+                        | Type::UInt128
+                );
+                let result = if is_unsigned {
+                    if let Some(bits) = int_type_bits(&e.ty()) {
+                        if bits < 128 {
+                            let mask = if bits == 64 {
+                                u64::MAX as i128
+                            } else {
+                                (1i128 << bits) - 1
+                            };
+                            !i & mask
+                        } else {
+                            !i
+                        }
+                    } else {
+                        !i
+                    }
+                } else {
+                    !i
+                };
+                Ok(ConstValue::Int(result))
+            },
+            _ => Err(ConstEvalError::NotConstant),
+        },
+        UnOp::Plus => {
+            if matches!(v, ConstValue::Float(_)) && fenv_access {
+                return Err(ConstEvalError::NotConstant);
+            }
+            Ok(v)
+        },
+    }
+}
+
+/// 二元运算符的常量求值；借用左右操作数，避免调用方构造 `Expr::Binop` 副本（W13）。
+pub fn eval_binop(
+    op: BinOp,
+    l: &Expr,
+    r: &Expr,
+    binop_ty: &Type,
+    fenv_access: bool,
+) -> Result<ConstValue, ConstEvalError> {
+    // && / || 用整数语义, 不要求两边都是常量
+    if matches!(op, BinOp::AndAnd) {
+        let lv = eval(l)?;
+        return if lv == 0 {
+            Ok(ConstValue::Int(0))
+        } else {
+            Ok(ConstValue::Int((eval(r)? != 0) as i128))
+        };
+    }
+    if matches!(op, BinOp::OrOr) {
+        let lv = eval(l)?;
+        return if lv != 0 {
+            Ok(ConstValue::Int(1))
+        } else {
+            Ok(ConstValue::Int((eval(r)? != 0) as i128))
+        };
+    }
+    // 指针算术: ptr ± int / int + ptr (数组名已退化为地址常量)。
+    // Addr.offset 以字节计, 整数侧须按 pointee 大小缩放
+    // (C11 6.5.6p8), 如 (items + 1)->field 的地址常量折叠。
+    if matches!(op, BinOp::Add | BinOp::Sub) {
+        let l_ptr = matches!(l.ty(), Type::Ptr(_) | Type::Array(_, _));
+        let r_ptr = matches!(r.ty(), Type::Ptr(_) | Type::Array(_, _));
+        if l_ptr && !r_ptr {
+            if let Ok(ConstValue::Addr { name, offset }) = eval_full(l, fenv_access) {
+                let n = eval_full(r, fenv_access)?
+                    .as_int()
+                    .ok_or(ConstEvalError::NotConstant)?;
+                let scale = pointee_byte_scale(&l.ty()).ok_or(ConstEvalError::NotConstant)?;
+                let delta = n * scale;
+                return Ok(ConstValue::Addr {
+                    name,
+                    offset: if matches!(op, BinOp::Add) {
+                        offset + delta
+                    } else {
+                        offset - delta
+                    },
+                });
+            }
+        } else if r_ptr && !l_ptr {
+            if let Ok(ConstValue::Addr { name, offset }) = eval_full(r, fenv_access) {
+                let n = eval_full(l, fenv_access)?
+                    .as_int()
+                    .ok_or(ConstEvalError::NotConstant)?;
+                let scale = pointee_byte_scale(&r.ty()).ok_or(ConstEvalError::NotConstant)?;
+                return Ok(ConstValue::Addr {
+                    name,
+                    offset: offset + n * scale,
+                });
+            }
+        }
+    }
+    let lv = eval_full(l, fenv_access)?;
+    let rv = eval_full(r, fenv_access)?;
+    // 整数算术/比较统一走类型感知路径 (arith_binop_values):
+    // 按 binop_ty 做无符号重解释/规范化; 比较另按操作数类型推出的
+    // 公共类型 (C99 6.3.1.8) 定符号性 —— 比较结果类型恒为 int, 不是 binop_ty。
+    match op {
+        BinOp::AndAnd | BinOp::OrOr => unreachable!(),
+        _ => arith_binop_values(op, binop_ty, l, r, lv, rv, fenv_access),
+    }
+}
+
 pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEvalError> {
     match expr {
         Expr::Int { v, .. } => Ok(ConstValue::Int(*v)),
@@ -379,174 +549,14 @@ pub fn eval_full(expr: &Expr, fenv_access: bool) -> Result<ConstValue, ConstEval
         },
         Expr::AlignofTy { ty, .. } => Ok(ConstValue::Int(ty.align() as i128)),
         Expr::AlignofExpr { e, .. } => Ok(ConstValue::Int(e.ty().align() as i128)),
-        Expr::Unary { op, e, .. } => {
-            let v = eval_full(e, fenv_access)?;
-            match op {
-                UnOp::Neg => match v {
-                    ConstValue::Int(i) => {
-                        // 无符号类型: wrapping neg (如 -1U → 0xFFFFFFFF)
-                        let is_unsigned = matches!(
-                            &e.ty(),
-                            Type::Bool
-                                | Type::UChar
-                                | Type::UShort
-                                | Type::UInt
-                                | Type::ULong
-                                | Type::ULongLong
-                                | Type::UInt128
-                        );
-                        if is_unsigned {
-                            if let Some(bits) = int_type_bits(&e.ty()) {
-                                if bits < 128 {
-                                    let mask = if bits == 64 {
-                                        u64::MAX as i128
-                                    } else {
-                                        (1i128 << bits) - 1
-                                    };
-                                    Ok(ConstValue::Int((!i + 1) & mask))
-                                } else {
-                                    Ok(ConstValue::Int(i.wrapping_neg()))
-                                }
-                            } else {
-                                Ok(ConstValue::Int(i.wrapping_neg()))
-                            }
-                        } else {
-                            i.checked_neg()
-                                .map(ConstValue::Int)
-                                .ok_or(ConstEvalError::Overflow)
-                        }
-                    },
-                    ConstValue::Float(f) => {
-                        if fenv_access {
-                            return Err(ConstEvalError::NotConstant);
-                        }
-                        Ok(ConstValue::Float(f.negate()))
-                    },
-                    _ => Err(ConstEvalError::NotConstant),
-                },
-                UnOp::Not => match v {
-                    ConstValue::Int(i) => Ok(ConstValue::Int((i == 0) as i128)),
-                    // 字符串字面量与链接期地址常量的地址恒非空，`!"x"` / `!&sym`
-                    // 都是 0（C11 6.6p4）。内核 `drivers/clk/x86/clk-cgu.h` 的
-                    // `.num_parents = !_pname ? 0 : 1` 传入字符串时就卡在这里。
-                    ConstValue::Str { .. } | ConstValue::Addr { .. } => Ok(ConstValue::Int(0)),
-                    _ => Err(ConstEvalError::NotConstant),
-                },
-                UnOp::BitNot => match v {
-                    ConstValue::Int(i) => {
-                        // 无符号类型: 掩码到类型宽度 (如 ~0U → 0xFFFFFFFF)
-                        // 有符号类型: 直接 !i (保留符号扩展, 如 ~0 → -1)
-                        let is_unsigned = matches!(
-                            &e.ty(),
-                            Type::Bool
-                                | Type::UChar
-                                | Type::UShort
-                                | Type::UInt
-                                | Type::ULong
-                                | Type::ULongLong
-                                | Type::UInt128
-                        );
-                        let result = if is_unsigned {
-                            if let Some(bits) = int_type_bits(&e.ty()) {
-                                if bits < 128 {
-                                    let mask = if bits == 64 {
-                                        u64::MAX as i128
-                                    } else {
-                                        (1i128 << bits) - 1
-                                    };
-                                    !i & mask
-                                } else {
-                                    !i
-                                }
-                            } else {
-                                !i
-                            }
-                        } else {
-                            !i
-                        };
-                        Ok(ConstValue::Int(result))
-                    },
-                    _ => Err(ConstEvalError::NotConstant),
-                },
-                UnOp::Plus => {
-                    if matches!(v, ConstValue::Float(_)) && fenv_access {
-                        return Err(ConstEvalError::NotConstant);
-                    }
-                    Ok(v)
-                },
-            }
-        },
+        Expr::Unary { op, e, .. } => eval_unary(*op, e, fenv_access),
         Expr::Binop {
             op,
             l,
             r,
             ty: ref binop_ty,
             ..
-        } => {
-            // && / || 用整数语义, 不要求两边都是常量
-            if matches!(op, BinOp::AndAnd) {
-                let lv = eval(l)?;
-                return if lv == 0 {
-                    Ok(ConstValue::Int(0))
-                } else {
-                    Ok(ConstValue::Int((eval(r)? != 0) as i128))
-                };
-            }
-            if matches!(op, BinOp::OrOr) {
-                let lv = eval(l)?;
-                return if lv != 0 {
-                    Ok(ConstValue::Int(1))
-                } else {
-                    Ok(ConstValue::Int((eval(r)? != 0) as i128))
-                };
-            }
-            // 指针算术: ptr ± int / int + ptr (数组名已退化为地址常量)。
-            // Addr.offset 以字节计, 整数侧须按 pointee 大小缩放
-            // (C11 6.5.6p8), 如 (items + 1)->field 的地址常量折叠。
-            if matches!(op, BinOp::Add | BinOp::Sub) {
-                let l_ptr = matches!(l.ty(), Type::Ptr(_) | Type::Array(_, _));
-                let r_ptr = matches!(r.ty(), Type::Ptr(_) | Type::Array(_, _));
-                if l_ptr && !r_ptr {
-                    if let Ok(ConstValue::Addr { name, offset }) = eval_full(l, fenv_access) {
-                        let n = eval_full(r, fenv_access)?
-                            .as_int()
-                            .ok_or(ConstEvalError::NotConstant)?;
-                        let scale =
-                            pointee_byte_scale(&l.ty()).ok_or(ConstEvalError::NotConstant)?;
-                        let delta = n * scale;
-                        return Ok(ConstValue::Addr {
-                            name,
-                            offset: if matches!(op, BinOp::Add) {
-                                offset + delta
-                            } else {
-                                offset - delta
-                            },
-                        });
-                    }
-                } else if r_ptr && !l_ptr {
-                    if let Ok(ConstValue::Addr { name, offset }) = eval_full(r, fenv_access) {
-                        let n = eval_full(l, fenv_access)?
-                            .as_int()
-                            .ok_or(ConstEvalError::NotConstant)?;
-                        let scale =
-                            pointee_byte_scale(&r.ty()).ok_or(ConstEvalError::NotConstant)?;
-                        return Ok(ConstValue::Addr {
-                            name,
-                            offset: offset + n * scale,
-                        });
-                    }
-                }
-            }
-            let lv = eval_full(l, fenv_access)?;
-            let rv = eval_full(r, fenv_access)?;
-            // 整数算术/比较统一走类型感知路径 (arith_binop_values):
-            // 按 binop_ty 做无符号重解释/规范化; 比较另按操作数类型推出的
-            // 公共类型 (C99 6.3.1.8) 定符号性 —— 比较结果类型恒为 int, 不是 binop_ty。
-            match op {
-                BinOp::AndAnd | BinOp::OrOr => unreachable!(),
-                _ => arith_binop_values(*op, binop_ty, l, r, lv, rv, fenv_access),
-            }
-        },
+        } => eval_binop(*op, l, r, binop_ty, fenv_access),
         Expr::Cast { ty, e, .. } => {
             // 强制类型转换: 数值保留, 指针转换产生 NotConstant
             let v = eval_full(e, fenv_access)?;
@@ -2772,10 +2782,11 @@ fn shift_size(size: Option<i128>, off: i128) -> Option<i128> {
 }
 
 /// 指针/数组表达式的元素大小（用于指针算术的偏移换算）。
+/// `sizeof(void)` == 1（GCC/Clang 口径）；`Type::Void.size()` 为 0，需夹到 1。
 fn pointee_size(ty: &Type) -> Option<i128> {
     match ty {
-        Type::Ptr(inner) => Some(inner.size() as i128),
-        Type::Array(elem, _) => Some(elem.size() as i128),
+        Type::Ptr(inner) => Some(inner.size().max(1) as i128),
+        Type::Array(elem, _) => Some(elem.size().max(1) as i128),
         _ => None,
     }
 }

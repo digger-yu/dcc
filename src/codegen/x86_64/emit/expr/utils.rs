@@ -659,6 +659,31 @@ impl Codegen {
     /// x87 `long double` 与 `__float128` 没有 `emit_truth_flags` 的真值判据
     /// （float.rs 里那条旁路只覆盖 Float/Double 与 _Complex），一律不分解。
     pub(crate) fn gen_cond_jump_to(&mut self, cond: &Expr, target: &str, jump_if_true: bool) {
+        // 条件求值期分的 sret/物化槽在分支落定后即死：不归还就是**叠进**分支体。
+        //
+        // 帧预算的静态扫描（`max_sret_bytes` 的 If/While/For 臂）按「条件与体取峰值 ——
+        // 不相加」记账，而发射期两者却是同一个单调水位 ⇒ 实际用量比账面上多出整整
+        // 一份条件的槽（实测 W36 打开后 `switch_dispatch_shapes.c` 的 `main`：
+        // 预算 24B、发射到 48B，E1128 当场报）。条件里坐着一个内联出来的
+        // `({ switch (k) { case 1 ... 5: … } })` 就是那个形状（switch 自带 16B
+        // 选择子槽 + 8B 范围低位槽）。
+        //
+        // 只动水位（编译期记账），不移一条指令：分支体里不会用到条件期的临时槽
+        // （条件的值已在 flags / 寄存器里定下来），所以这只是把「已死」如实登记。
+        // 与其余 W36 产物面一样挂在同一个开关上：关掉时发射器回到旧的自增口味，
+        // W33–W35 的逐字节 A/B 才能单独称出来。
+        let mark = if crate::opt::inline_expr_static_enabled() {
+            Some(self.save_sret_watermark())
+        } else {
+            None
+        };
+        self.gen_cond_jump_to_inner(cond, target, jump_if_true);
+        if let Some(mark) = mark {
+            self.restore_sret_watermark(mark);
+        }
+    }
+
+    fn gen_cond_jump_to_inner(&mut self, cond: &Expr, target: &str, jump_if_true: bool) {
         if let Expr::Unary {
             op: UnOp::Not, e, ..
         } = cond

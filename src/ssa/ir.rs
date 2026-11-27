@@ -411,6 +411,17 @@ pub struct Function {
     /// 函数参数的类型限定符 (volatile/const/restrict),
     /// 用于别名分析利用 restrict 不别名保证
     pub param_quals: HashMap<String, crate::ast::QualifierFlags>,
+    /// 原始局部变量里**用户显式指定了寄存器**的名字：变量名 -> `register asm("...")`
+    /// 的文本名（只由 `lower::collect_local_decls` 在构建期填写）。
+    ///
+    /// 为什么不进 SSA 的一切理由在这里：显式寄存器家不是「分配结果」而是用户写死的
+    /// ABI 约定，而 SSA 重建声明时把 `register_name` 清空（家只由 `apply_bindings`
+    /// 写，它只给 GP 池号 rbx/r12/r14/r15 补家）。于是任何非池号的绑定在 SSA 化的
+    /// 函数里静默蒸发 —— 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 就因此被
+    /// 换成 RCX 的残值，`get_user_arg_ptr` 给每个 argv 项返回 ERR_PTR(-EFAULT)
+    /// （实测：execve 全量 EFAULT）。判据是「函数里出现过这种声明就不进 SSA」，
+    /// 本表即该判据的载体，门禁在 `build::build_ssa`。
+    pub local_register_names: HashMap<String, String>,
     /// C++ 零成本异常: 只由 unwinder 进入的落地垫块 (按 lowering 顺序)。
     ///
     /// 它们不在从 entry 可达的正常 CFG 里, `rebuild_block` 的结构化重建走不到;
@@ -510,6 +521,7 @@ impl Function {
             local_types: HashMap::new(),
             local_quals: HashMap::new(),
             param_quals: HashMap::new(),
+            local_register_names: HashMap::new(),
             eh_unwind_blocks: Vec::new(),
             eh_reentry_labels: Vec::new(),
             value_loc: crate::ssa::location::LocMap::empty(),
@@ -550,6 +562,7 @@ impl Function {
             local_types: self.local_types.clone(),
             local_quals: self.local_quals.clone(),
             param_quals: self.param_quals.clone(),
+            local_register_names: self.local_register_names.clone(),
             eh_unwind_blocks: self.eh_unwind_blocks.clone(),
             eh_reentry_labels: self.eh_reentry_labels.clone(),
             // 位置表也必须跟着带走，但只能走显式 `fork()`：名字就是「我知道我在

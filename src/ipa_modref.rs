@@ -1330,9 +1330,12 @@ fn fold_constant_p_item(it: &mut BlockItem, proven: &HashMap<String, i128>) {
 }
 
 /// 入口: 对整个 module 跑 IPA modref + 折叠 __builtin_constant_p。
-pub fn run(module: &mut Module, level: u8) {
+///
+/// 返回值是本次算出的全模块摘要（W21：`ModuleFacts.modref` 的独立存储用）；调用方
+/// 不消费时忽略即可。
+pub fn run(module: &mut Module, level: u8) -> HashMap<String, ModRefSummary> {
     if level < 2 {
-        return;
+        return HashMap::new();
     }
     let prog = module.source_mut();
     let (summaries, facts) = compute_summaries(prog);
@@ -1373,4 +1376,5 @@ pub fn run(module: &mut Module, level: u8) {
             }
         }
     }
+    summaries
 }

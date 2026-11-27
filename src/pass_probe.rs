@@ -147,6 +147,12 @@ pub(crate) fn flush(tag: &str) {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// W27 门禁断言用：把结构指纹暴露给 `opt.rs`（`DCC_GATE_CHECK`/debug 下证明
+/// 「门判为可跳过 ≡ 跑一遍也不改树」）。口径与 `probe` 的命中判定同一条。
+pub(crate) fn module_fingerprint(m: &Module) -> u64 {
+    fp_module(m)
+}
+
 fn fp_module(m: &Module) -> u64 {
     let mut h = FNV_OFFSET;
     for d in &m.source().decls {

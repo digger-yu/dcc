@@ -1522,7 +1522,11 @@ impl X86_64Opcode {
                 // 判断是否需要真的发 REX 前缀: 没有任何字段被扩展, 且 width!=B64,
                 // 那就保持裸 opcode (避免多一个 0x40 前缀). B64 总是发 REX.W.
                 // B8 特殊: reg 字段 ∈ {4,5,6,7} 是 spl/bpl/sil/dil 高 8 字节, 必须 REX.
-                let need_high_byte = matches!(width, Width::B8) && (reg_idx >= 4 || base >= 4);
+                // base/index 恒为 64 位地址寄存器: >=8 只要求 REX.B/X（上面已算），
+                // 与「字节寄存器 4..7 是 spl/bpl/sil/dil」的二义无关。旧判据把
+                // base>=4 也算进 need_high_byte，`movb %al,-0x48(%r13)` 因此多发
+                // REX.W（`49 88 45`），被 REX 卫生判据 A（空/多余 REX 位）抓出。
+                let need_high_byte = matches!(width, Width::B8) && reg_idx >= 4;
                 let need_rex = need_rex_w
                     || reg_idx >= 8
                     || base >= 8
@@ -1970,9 +1974,13 @@ impl X86_64Opcode {
                             (X87Op::FstpMem { .. }, 8) => (0xDD, 3, false), // fstp m64fp
                             (X87Op::FstpMem { .. }, 10) => (0xDB, 7, false), // fstp m80fp
                             (X87Op::FildMem { .. }, 4) => (0xDB, 0, false), // fild m32int (DB /0)
-                            (X87Op::FildMem { .. }, 8) => (0xDF, 5, true), // fild m64int (DF /5 + REX.W)
+                            // x87 指令的位宽由 escap/reg 字段决定，**不使用 REX.W**：
+                            // `48 df /5` 里的 0x48 不扩任何字段，objdump 会把它读成
+                            // `rex.W fistpll`，属 REX 卫生判据 A（多余 REX 位）。
+                            // GAS 对同一源码只发 `df /5`。
+                            (X87Op::FildMem { .. }, 8) => (0xDF, 5, false), // fild m64int (DF /5)
                             (X87Op::FistpMem { .. }, 4) => (0xDB, 7, false), // fistp m32int (DB /7)
-                            (X87Op::FistpMem { .. }, 8) => (0xDF, 7, true), // fistp m64int (DF /7 + REX.W)
+                            (X87Op::FistpMem { .. }, 8) => (0xDF, 7, false), // fistp m64int (DF /7)
                             _ => return None,
                         };
                         // REX: base>=8 → REX.B; index>=8 → REX.X; rexw → REX.W.
@@ -6458,8 +6466,10 @@ mod tests {
     }
 
     #[test]
-    fn x87_fild_m64_rsp_disp8_rexw() {
-        // fild qword [rsp+8]: 48 DF 6C 24 08 (REX.W, DF /5, mod=01, reg=101, SIB)
+    fn x87_fild_m64_rsp_disp8_no_rexw() {
+        // fild qword [rsp+8]: DF 6C 24 08 (DF /5, mod=01, reg=101, SIB)。
+        // x87 的位宽由 escap/reg 字段决定，**不使用 REX.W**：`48 DF /5` 里的
+        // 0x48 不扩任何字段，objdump 读作 `rex.W fistpll`，属 REX 卫生判据 A。
         let o = X86_64Opcode::X87 {
             op: X87Op::FildMem { width: 8 },
             mem: Some(MemOperand {
@@ -6469,7 +6479,7 @@ mod tests {
                 seg: None,
             }),
         };
-        assert_eq!(o.encode(), Some(vec![0x48, 0xDF, 0x6C, 0x24, 0x08]));
+        assert_eq!(o.encode(), Some(vec![0xDF, 0x6C, 0x24, 0x08]));
     }
 
     #[test]

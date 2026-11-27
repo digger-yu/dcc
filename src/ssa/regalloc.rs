@@ -187,12 +187,31 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| std::env::var("DCC_REGALLOC_DUMP").as_deref() == Ok("1"))
 }
 
+/// W38 spill 槽活区间着色的回退开关（`DCC_SPILL_COLOR=0` 回到单调编号）。
+///
+/// 默认开启：着色只在 `shared_slots && iv.is_some()` 时生效，而那里的干涉表已经
+/// 算好，复用判据与寄存器号共用是同一套 `ranges_disjoint`。
+fn spill_color_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_SPILL_COLOR").map_or(true, |v| v != "0"))
+}
+
+/// W39 的 fail-closed 档：`DCC_FACTS_STRICT=1` 时把着色不变式违反升级成 panic。
+fn spill_facts_strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DCC_FACTS_STRICT").as_deref() == Ok("1"))
+}
+
 /// 一个函数的分配结果。
 #[derive(Debug)]
 pub struct Plan {
     /// 变量基名 → 寄存器名（`register asm` 的写法，如 `"rbx"`）
     pub bindings: Vec<(String, &'static str)>,
     /// 池满被 spill 到 band 的候选（基名 → spill 槽序号）。5.1.e 生产者的产物。
+    ///
+    /// W38 起同一个槽序号可以发给多个**版本集合两两不干涉**的基名（活区间着色）；
+    /// 因此本表的长度是**名字数**，带尺寸由 `max(槽号)+1` 决定（`count_spill_slot`），
+    /// 两者在着色后不再相等。
     pub spilled: Vec<(String, i64)>,
     /// 被拒的名字与原因（只为 dump 与测试服务；顺序确定）
     pub rejected: Vec<(String, &'static str)>,
@@ -257,6 +276,14 @@ pub struct PlanStats {
     /// **复用因干涉被拒次数**：候选与某个持有者区间相交、号槽不能复用。
     /// 与 `pool_full_rejects` 合起来看借用质量：被拒比例越高说明池越挤。
     pub reuse_rejected_overlap: usize,
+    /// **spill 带的槽数**（`max(spill 槽号)+1`，即 `count_spill_slot` 定出的带尺寸）。
+    ///
+    /// 这是 W38 的验收口径：着色复用后 `spilled`（名字数）不变，变的是这个数。
+    pub spill_slot_count: usize,
+    /// **被 spill 的名字两两 `ranges_disjoint` 的对数**：这是着色能把槽数压到多低的
+    /// 理论上限（每对都意味着两个名字可以共用一格）。与 `pool_full_shareable` 不同，
+    /// 后者量的是「能否复用寄存器号」，本字段量的是「能否复用 spill 槽」。
+    pub spill_pairs_shareable: usize,
 }
 
 impl Plan {
@@ -310,6 +337,12 @@ pub struct Ctx {
     /// VLA / 是否变参），本模块不重新发明这些判断，以免两边不一致。
     /// 为空 ⇒ 今天的行为（形参不是候选，序言把它们存进栈槽）。
     pub home_params: HashSet<String>,
+    /// W20：**重建前**的地址逃逸集合（`FuncFacts.escaped_names`）。
+    ///
+    /// `None` ⇒ 现场用 `ast_gvn::addr_escaped_names(original)` 算（`DCC_FACTS_OFF=1`
+    /// 或测试路径）。重建**后**的逃逸仍由 `post_rebuild_conflicts` 现场算：那一刻的体
+    /// 还不存在于事实集里（方案 §4.3 W20 的例外）。
+    pub escaped_names: Option<HashSet<String>>,
 }
 
 /// 算出该绑哪些变量，并把结果写进**重建后的** AST。
@@ -392,14 +425,19 @@ pub fn deliver(
         for (n, r) in &plan.bindings {
             eprintln!("  bind {n} -> %{r}");
         }
+        for (n, slot) in &plan.spilled {
+            eprintln!("  spill {n} -> slot {slot}");
+        }
         for (n, why) in &plan.rejected {
             eprintln!("  skip {n}: {why}");
         }
         // 量化行：Phase 0 的「值不值得干」与 Phase 5 的归属数据都从这里取（全语料聚合）。
         // §5.3 起再加 §5.3 要求的 spill / 借用深度：spill 数（=pool_full_rejects）、
         // 复用尝试 / 成功 / 因干涉被拒。前者是溢出的直接收益，后三者是借用池的利用质量。
+        // W39 起 `spill_slots=` 是 band 槽数（验收口径），`spilled=` 仍是名字数；
+        // `spill_pairs=` 是可复用槽的对数，`shareable=` 保留作寄存器号口径的对照。
         eprintln!(
-            "  stats cands={} poolfull={} live={} live_cands={} shareable={} nocall={} needssave={} reuse_att={} reuse_ok={} reuse_rej={}",
+            "  stats cands={} poolfull={} live={} live_cands={} shareable={} nocall={} needssave={} reuse_att={} reuse_ok={} reuse_rej={} spill_slots={} spill_pairs={}",
             plan.stats.pool_candidates,
             plan.stats.pool_full_rejects,
             plan.stats.max_live_bases,
@@ -409,7 +447,9 @@ pub fn deliver(
             plan.stats.pool_full_rejects.saturating_sub(plan.stats.poolfull_no_call),
             plan.stats.reuse_attempted,
             plan.stats.reuse_succeeded,
-            plan.stats.reuse_rejected_overlap
+            plan.stats.reuse_rejected_overlap,
+            plan.stats.spill_slot_count,
+            plan.stats.spill_pairs_shareable,
         );
     }
 }
@@ -483,6 +523,52 @@ struct Cand {
     accesses: usize,
 }
 
+/// W38：spill 槽的活区间着色分配器。
+///
+/// 规则与寄存器号共用**同一条**判据（`ranges_disjoint` 的 ∀ 形态），不是另发明一套：
+/// 每个 spill 候选按现有候选排序（访问次数降序），取**编号最低**的、其全部占用者与
+/// 候选版本集合都两两不干涉的槽；找不到才新开一格。
+///
+/// **空版本集合不参与复用**（两个方向都要拦）：
+///  - 候选自己的版本集为空 ⇒ 不进入复用循环，直接新开槽。空集让
+///    `ranges_disjoint` 恒真（`.all()` 空真），拿它复用等于没有判据；
+///  - 占用者的版本集为空 ⇒ 该槽不可复用。`versions_of_base` 漏掉参数版本时就是
+///    这个形状（`liveness.rs:364-372` 记录的 `luaD_closeprotected` 错值）：空集冒充
+///    「与参数不相交」，于是后来者覆盖了仍然活着的入参。
+struct SpillSlotAlloc {
+    /// 槽序号 → `(基名, 该基名的全部 SSA 版本)`。槽按 0..n 稠密编号。
+    slots: Vec<Vec<(String, Vec<String>)>>,
+}
+
+impl SpillSlotAlloc {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// 给一个 spilled 候选找槽：最低编号、且与全部占用者两两不干涉。
+    fn allocate(
+        &mut self,
+        iv: &crate::ssa::liveness::Interference,
+        name: &str,
+        cv: &[String],
+    ) -> i64 {
+        if !cv.is_empty() {
+            for slot in 0..self.slots.len() {
+                let reusable = self.slots[slot]
+                    .iter()
+                    .all(|(_, hv)| !hv.is_empty() && iv.ranges_disjoint(cv, hv));
+                if reusable {
+                    self.slots[slot].push((name.to_string(), cv.to_vec()));
+                    return slot as i64;
+                }
+            }
+        }
+        let slot = self.slots.len() as i64;
+        self.slots.push(vec![(name.to_string(), cv.to_vec())]);
+        slot
+    }
+}
+
 /// D5：**能不能把家定在物理寄存器**的唯一判据（P12 Phase 4.3 把守卫从 pass 入口
 /// 搬到这里）。
 ///
@@ -495,8 +581,15 @@ struct Cand {
 /// **Phase 6.2 已接线，所以这里不再拦**：`src/debug.rs` 会从 `Codegen::debug_var_facts`
 /// 给每个有物理寄存器家的局部发 `DW_OP_regN`（N 由号表换算，实测 gdb `print` 读到的是
 /// 活寄存器本身：改掉 %rbx，`print v` 立刻跟着变）。`POOL` 里只有 callee-saved
-///（rbx/r12/r14/r15），后端是**函数级**的名字→号绑定（一个号一个变量，见下面那段
-/// 为什么不按区间共用），所以上面那个「只发栈槽位置」的前提不在了。
+///（rbx/r12/r14/r15），后端是**函数级**的名字→号绑定 —— 这个「按名字」的形状不变，
+/// 但一个号可以发给多个活区间不重叠的名字（见 `plan_for` 里的 `slot_holders`），
+/// 所以上面那个「只发栈槽位置」的前提不在了。
+///
+/// **W38/W39 的 DWARF 代价（已知并接受）**：spill 槽着色后，同一个槽号由多个
+/// 互不重叠的名字共用，而 `var_location`（`emit/func_setup.rs`）只按家的地址发位置、
+/// 没有区间/位置列表，于是调试器在任一时刻看到的都是「同址的最后一个名字」。这是
+/// 调试信息精度的损失，不是执行语义的损失；帧收益（每省一格 8B）优先。要修就得给
+/// DWARF 发位置列表，那是独立工作，不在本工单内。
 ///
 /// 保留本函数而不是删掉：它是那条规则的**唯一**落点，以后谁要重新拦（比如发现某个
 /// 形状的位置表达式仍发不出）只需改这里，不必再回到 pass 入口去找早返点。返回恒为
@@ -516,7 +609,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     // 决策阶段只看**重建前**的体（Phase 5.0）。重建后那份事实由 `validate_against_rebuilt`
     // 负责，它不再参与决定谁绑、绑到哪个号。
     scan_block(original, &mut sc);
-    let escaped = crate::ast_gvn::addr_escaped_names(original);
+    // W20：重建前的逃逸读 `FuncFacts.escaped_names`；没有事实集时现场计算（旧路径）。
+    let escaped = match &ctx.escaped_names {
+        Some(s) => s.clone(),
+        None => crate::ast_gvn::addr_escaped_names(original),
+    };
     // 用户手写的 `register asm`（局部或 file-scope）占住的号一律让开。光把那个名字
     // 记进 rejected 是不够的：后端照样会把同一个号给变量，两个变量共享一个寄存器
     // 就是静默错值 —— 这条是 `tests::user_bound_local_reserves_its_register` 逼出来的。
@@ -706,11 +803,15 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
     } else {
         None
     };
+    // W38：spill 槽活区间着色。只在结构化通道（干涉表已算）且开关未关时启用；
+    // 非结构化通道根本不产 Spill 家（见下面 `None` 支），保持单调编号。
+    let spill_color = shared_slots && iv.is_some() && spill_color_enabled();
     // 「号槽 → 持有该号的基名列表」。同一个号可以有多个人，只要它们两两不干涉。
     let mut slot_holders: Vec<Vec<String>> = Vec::new();
-    // 已分配的 spill 槽序号（per-value Spill 家）。分配顺序由候选排序（accesses 降序）
+    // 单调编号（`DCC_SPILL_COLOR=0` 的回退臂）。分配顺序由候选排序（accesses 降序）
     // 隐含决定：先绑寄存器的是高频值，spill 掉的是池满后剩下的低频值。
     let mut spill_slot_next: i64 = 0;
+    let mut spill_alloc = SpillSlotAlloc::new();
     for c in &cands {
         if !homes_allowed {
             // 本阶段不拦（`register_homes_allowed` 恒为 true）。保留这条分支形状是为了
@@ -832,8 +933,23 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             // 帧布局算的）。让它们保持普通栈局部 —— 那本来就是它们今天的家。
             None => {
                 if shared_slots {
-                    let slot = spill_slot_next;
-                    spill_slot_next += 1;
+                    // W38：按干涉表找最低编号的可复用槽。spill 槽恒为 8B
+                    // （`layout.rs::SPILL_SLOT_BYTES`），能进候选的类型也都被
+                    // `bindable_ty` 限在 ≤8B；断言钉住这两条口径没有漂开。
+                    let slot = if spill_color {
+                        let iv = iv.as_ref().expect("spill_color ⇒ 干涉表已算");
+                        debug_assert!(
+                            infos[c.name.as_str()].ty.size() <= 8,
+                            "spill 槽恒 8B，但 {} 的类型大小是 {}",
+                            c.name,
+                            infos[c.name.as_str()].ty.size()
+                        );
+                        spill_alloc.allocate(iv, &c.name, &cv)
+                    } else {
+                        let slot = spill_slot_next;
+                        spill_slot_next += 1;
+                        slot
+                    };
                     plan.spilled.push((c.name.clone(), slot));
                 } else {
                     plan.rejected.push((c.name.clone(), "pool-full"));
@@ -841,6 +957,42 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
             },
         }
     }
+    // W39 fail-closed：对着色/单调两种通道的结果都重算一遍逐槽不变式。
+    // `validate_against_rebuilt` 只 eprintln、不能当门（它看的是重建后事实，
+    // 与本不变式无关）；这里必须能在 `DCC_FACTS_STRICT=1` 下把错值挡在编译期。
+    if let Some(iv) = iv.as_ref() {
+        validate_spill_slots(func, &plan, iv);
+    }
+    // 带尺寸口径：`count_spill_slot` 取 `max(slot)+1`，所以这里就是帧上会付出的槽数。
+    plan.stats.spill_slot_count = plan
+        .spilled
+        .iter()
+        .map(|(_, slot)| *slot as usize + 1)
+        .max()
+        .unwrap_or(0);
+    // W30（`DCC_FRAME_SPILL_SKIP`）与本工单的组合不产生重复计费的前提：
+    //   * 每个被 spill 的名字只占**一个**槽号（否则 `to_loc_map` 的 HashMap 会静默
+    //     丢掉一个，而带却按 `max+1` 付两份）；
+    //   * 槽号从 0 稠密编号（否则 `max+1` 比真实占用多，等于凭空多付帧）。
+    // 满足这两条时，帧上每个对象恰好付「spill 带一格」；W30 再把并行的变量槽跳过。
+    debug_assert!(
+        {
+            let mut seen = HashSet::new();
+            plan.spilled.iter().all(|(n, _)| seen.insert(n.as_str()))
+        },
+        "同一个名字不得占两个 spill 槽：{:?}",
+        plan.spilled
+    );
+    debug_assert_eq!(
+        plan.stats.spill_slot_count,
+        plan.spilled
+            .iter()
+            .map(|(_, s)| *s)
+            .collect::<HashSet<i64>>()
+            .len(),
+        "spill 槽号必须从 0 稠密编号，否则 `count_spill_slot` 的 max+1 会多付帧：{:?}",
+        plan.spilled
+    );
     // 位置表（版本粒度）：从已定稿的 bindings + IR 建，供 `assign` 落地并由 IR 携带。
     let loc = to_loc_map(&plan, func);
     plan.loc = loc;
@@ -865,6 +1017,11 @@ fn plan_for(func: &Function, original: &Block, ctx: &Ctx) -> Plan {
         // 前置三收益面：池满被拒的候选里，有多少根本不过 call（这些用 caller-saved
         // 号不需要保存通道）。同样只在诊断开着时算，不是今天的分配输入。
         plan.stats.poolfull_no_call = poolfull_no_call(func, &plan);
+        // W38/W39 口径：着色后 `spilled`（名字数）不变，验收看 band 槽数；
+        // `spill_pairs_shareable` 是「还能再压几格」的理论上限。O(n²) 只在诊断时算。
+        if let Some(iv) = iv.as_ref() {
+            plan.stats.spill_pairs_shareable = spill_pairs_shareable(func, &plan, iv);
+        }
     }
     plan
 }
@@ -875,6 +1032,72 @@ fn poolfull_no_call(func: &Function, plan: &Plan) -> usize {
         .iter()
         .filter(|(name, _)| !crate::ssa::liveness::spans_call(func, name))
         .count()
+}
+
+/// W38：被 spill 的名字两两 `ranges_disjoint` 的对数（槽复用收益的上限，只读诊断）。
+///
+/// 空版本集合不计数：两个空集之间「不相交」是空真，把它算成可复用会把度量抬高。
+pub(crate) fn spill_pairs_shareable(
+    func: &Function,
+    plan: &Plan,
+    iv: &crate::ssa::liveness::Interference,
+) -> usize {
+    let versions: Vec<Vec<String>> = plan
+        .spilled
+        .iter()
+        .map(|(name, _)| crate::ssa::liveness::versions_of_base(func, name))
+        .collect();
+    let mut pairs = 0usize;
+    for i in 0..versions.len() {
+        if versions[i].is_empty() {
+            continue;
+        }
+        for j in (i + 1)..versions.len() {
+            if versions[j].is_empty() {
+                continue;
+            }
+            if iv.ranges_disjoint(&versions[i], &versions[j]) {
+                pairs += 1;
+            }
+        }
+    }
+    pairs
+}
+
+/// W39：逐槽重算「所有持有者两两 `ranges_disjoint`」。
+///
+/// 这是着色正确性的**唯一门**：`validate_against_rebuilt` 只看重建后的 AST 事实，
+/// 不能替代它（方案 §4.7 明确要求它只 eprintln）。违反在 debug 构建里断言失败，
+/// `DCC_FACTS_STRICT=1` 时在 release 也 panic —— 静默共用一格就是后写覆盖前值。
+fn validate_spill_slots(func: &Function, plan: &Plan, iv: &crate::ssa::liveness::Interference) {
+    let mut by_slot: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (name, slot) in &plan.spilled {
+        by_slot.entry(*slot).or_default().push(name.as_str());
+    }
+    let strict = spill_facts_strict();
+    let mut slots: Vec<(i64, Vec<&str>)> = by_slot.into_iter().collect();
+    slots.sort_by_key(|(slot, _)| *slot);
+    for (slot, holders) in slots {
+        for i in 0..holders.len() {
+            for j in (i + 1)..holders.len() {
+                let a = crate::ssa::liveness::versions_of_base(func, holders[i]);
+                let b = crate::ssa::liveness::versions_of_base(func, holders[j]);
+                // 空版本集合不算「不相交」（同 `SpillSlotAlloc` 的守卫）。
+                let ok = !a.is_empty() && !b.is_empty() && iv.ranges_disjoint(&a, &b);
+                if !ok {
+                    let msg = format!(
+                        "spill 槽 {slot} 的持有者 `{}`（版本 {a:?}）与 `{}`（版本 {b:?}）\
+                         不满足 ranges_disjoint：着色把两个同时活着的值放进了同一格",
+                        holders[i], holders[j]
+                    );
+                    if strict {
+                        panic!("dcc: {msg}");
+                    }
+                    debug_assert!(ok, "{msg}");
+                }
+            }
+        }
+    }
 }
 
 /// 「池满被 spill 的候选里，有多少本可以复用某个已绑号」的计数（设计 §7 Phase 0 的归属数据）。
@@ -1321,8 +1544,9 @@ fn apply_bindings(
     // 以前这里只放行 `Reg`，其余一律当「不可表示」丢弃 —— 那就是 §11.13 给 5.1.e 点名的
     // 表达缺口：`Spill` 从 Phase 5.1.c 起已是后端**已接线**的家（读/写/取地址三个消费臂
     // 全部走 `LayoutMap::spill_off`，带的尺寸也从交付的家导出），唯一断的就是这里不交付。
-    // 今天没有任何生产者给出 `Spill`（下面的 `bind` 只发 `Reg`），所以放行它是零产物影响的；
-    // 不放行，则分配器永远拿不到「把这个值存到溢出槽」这一项能力。
+    // `Spill` 现在真有生产者（池满时 `plan.spilled` → `to_loc_map`），放行它才让家一路
+    // 交付到 AST；后端的 `home_skips_frame_slot`（W30）据此不再给同一个对象留变量槽，
+    // 否则溢出对象会同时付「spill band 一格 + 变量区一格」两份帧。
     let mut homes: HashMap<String, Location> = HashMap::new();
     let mut unrepresentable: Vec<String> = Vec::new();
     let folded = plan.loc.fold_for_codegen(splits);
@@ -1664,6 +1888,20 @@ pub fn to_loc_map(plan: &Plan, func: &Function) -> LocMap {
 mod tests {
     use super::*;
 
+    /// 从源里取出指定名字的函数（`run_pipeline` 与入口闸门用例共用）。
+    fn parse_named_func(src: &str, fname: &str) -> crate::ast::FuncDecl {
+        let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
+        let (m, _w) = crate::ir::lower(prog).unwrap();
+        m.source()
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                crate::ast::Decl::Func(f) if f.name.name == fname => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("源里没有函数 {fname}"))
+    }
+
     /// 走完「AST → SSA → 优化 → 重建 → 分配」，与 `opt::run_ssa_passes` 的接线一致。
     ///
     /// 四个返回值都要：`Function` 用来独立复核活性区间（不能只信分配器的话），
@@ -1674,17 +1912,7 @@ mod tests {
         level: u8,
         ctx: &Ctx,
     ) -> (Function, Block, Block, Plan) {
-        let (prog, _d) = crate::parser::parse(src.as_bytes(), "t.c");
-        let (m, _w) = crate::ir::lower(prog).unwrap();
-        let f = m
-            .source()
-            .decls
-            .iter()
-            .find_map(|d| match d {
-                crate::ast::Decl::Func(f) if f.name.name == fname => Some(f.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("源里没有函数 {fname}"));
+        let f = parse_named_func(src, fname);
         let mut ssa = crate::ssa::build_from_func(&f)
             .unwrap_or_else(|| panic!("{fname} 应能 SSA 化（否则这条测试测不到分配）"));
         crate::ssa::passes::run_with_opts(&mut ssa, level, true);
@@ -1700,6 +1928,7 @@ mod tests {
             taken_regs: HashSet::new(),
             unstructured: false,
             home_params: HashSet::new(),
+            escaped_names: None,
         }
     }
 
@@ -1734,6 +1963,7 @@ mod tests {
             taken_regs: HashSet::new(),
             unstructured: false,
             home_params: HashSet::new(),
+            escaped_names: None,
         };
         let (_ssa, _orig, _body, plan) = run_pipeline(src, "s", 2, &gctx);
         assert!(
@@ -1885,6 +2115,7 @@ mod tests {
                     // 上面已用 has_multi_exit_cycle 跳过非结构化的函数，这里只校结构化通道。
                     unstructured: false,
                     home_params: HashSet::new(),
+                    escaped_names: None,
                 };
                 let mut plan = plan_for(&ssa, f.body.as_ref().unwrap(), &ctx);
                 plan.loc = to_loc_map(&plan, &ssa);
@@ -2365,23 +2596,26 @@ mod tests {
         );
     }
 
-    /// 用户手写的 `register asm` 优先，且它占的号不能被自动分配再发一次。
+    /// 局部 `register asm` 在 SSA 入口就 bail，绝不能带着「显式寄存器家」进分配器。
+    ///
+    /// 闸门在 `ssa/build.rs` 的 `local_register_names` 判据：重建声明时 `register_name`
+    /// 被清空，只有 GP 池号（rbx/r12/r14/r15）会在 `apply_bindings` 里补回，其余绑定
+    /// 静默蒸发。内核 `do_get_user_call` 的 `__val_gu asm("dx")` 是硬 ABI —— 值寄存器
+    /// 被换掉后 `get_user_arg_ptr` 读到 argv 残值，execve 全量 EFAULT（实测）。
+    ///
+    /// 于是 regalloc 里的 `already-register-asm` 与 `Scan::user_bound_regs` 成了
+    /// 防御分支（正常路径走不到）。本条用例钉的是**闸门本身**：谁想删掉 bail，谁就得
+    /// 同时让 SSA 建模显式寄存器家，否则退回静默改号。AST 通路上 `%rbx` 绑定的行为由
+    /// `tests/integration/c_asm.rs` 的 `reserved_frame_registers_are_rejected_not_silently_dropped`
+    /// 覆盖（含绑定值被 asm clobber 后仍能读回）。
     #[test]
-    fn user_binding_wins_and_its_register_is_reserved() {
-        let src = "long s(long n){register long v asm(\"rbx\");v=n+1;long w=v*2;long z=w+n;return z+v;}\n";
-        let (_, _, _, plan) = run_pipeline(src, "s", 2, &ctx_default());
-        assert_eq!(reason_of(&plan, "v"), Some("already-register-asm"));
-        assert_ne!(
-            reg_of(&plan, "w"),
-            Some("rbx"),
-            "%rbx 已被用户手写的绑定占住，自动分配不能再发给 w：{:?}",
-            plan.bindings
-        );
-        assert_ne!(
-            reg_of(&plan, "z"),
-            Some("rbx"),
-            "%rbx 已被用户占住，任何自动分配都不能用它：{:?}",
-            plan.bindings
+    fn local_register_asm_bails_out_before_ssa_regalloc() {
+        let src =
+            "long s(long n){register long v asm(\"rbx\");v=n+1;long w=v*2;long z=w+n;return z+v;}\n";
+        let f = parse_named_func(src, "s");
+        assert!(
+            crate::ssa::build_from_func(&f).is_none(),
+            "含局部 register asm 的函数必须留在 AST 通路（SSA 不建模显式寄存器家）"
         );
     }
 

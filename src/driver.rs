@@ -193,9 +193,24 @@ fn apply_profile_weights(prog: &mut crate::ast::Program, prof: &profile::Profile
 }
 
 pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
+    // `-m16` 选择 ILP32 数据模型（D5）：守卫覆盖预处理 → 解析 → 优化 → 代码生成
+    // 的整条链，因为 struct 布局、常量折叠与后端都会查 `Type::size()`。
+    // 其他 target（含 x86_64 本体）不进入守卫，产物与行为保持原样。
+    if cfg.m16 && matches!(cfg.target.arch, crate::cli::Arch::X86_64) {
+        return crate::target::with_data_model(crate::target::DataModel::I386, || run_inner(cfg));
+    }
+    run_inner(cfg)
+}
+
+fn run_inner(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     let phase_t0 = Instant::now();
     // `DCC_DBG_MEM=1` 下的阶段打点（内核 TU 的峰值内存/耗时定位用）。
-    let phase = |tag: &str| crate::debug::dbg_phase(tag, phase_t0);
+    // RSS 预算检查（W44）**不**挂在 `dbg_phase` 上：后者被 `DCC_DBG_MEM` 门住，
+    // 而预算门必须无条件生效（关闭态只是一次 `OnceLock` 读 + 分支）。
+    let phase = |tag: &str| {
+        crate::debug::dbg_phase(tag, phase_t0);
+        crate::debug::rss_budget_check(tag);
+    };
     // --sysroot= 重写 include / library 路径. 必须在最早期调用, 让后续
     // 预处理器 / 链接器都看到正确路径.
     let cfg = apply_sysroot(cfg);
@@ -285,31 +300,26 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         return run_assembler_driver(&cfg, input);
     }
 
-    // `-m16` / `-m32` 的**代码生成路径**必须硬错，不能只发一行「不认识就丢了」的警告。
+    // `-m32` 的**代码生成路径**必须硬错，不能只发一行「不认识就丢了」的警告。
     //
-    // 为什么上面那条汇编路能接、这里不能：GAS 根本没有 `-m16`，16 位的代码宽度是由
-    // 源文件里的 `.code16`/`.code16gcc` 指令承担的，`-m16`/`-m32` 在汇编输入上真正改变的只有
-    // **输出对象的 ELF 类**（要 `as --32` 出 ELF32，与 `ld -m elf_i386` 同一条链）。实测
-    // 内核 realmode 的 `header/trampoline_64/stack/reboot` 四个 `.S`：dcc 预处理 + `as --32`
-    // 与 gcc `-m16 -c` 的产物**逐字节相同**。
+    // `-m16` 不再在这里硬错：W48 起它路由到 `codegen::x86_16`（i386 机器模型 +
+    // `.code16gcc` 指令流 + ELF32/EM_386 对象层）。`-m32` 仍按方案 D3 保持 E0319。
     //
-    // 而 C 源要的是「把 C 语义编成 16/32 位 x86 指令 + ELF32 重定位」的后端（指令编码、
-    // 寄存器组与寻址窗口都要改），dcc 现在没有。旧行为是把 `-m16` 当未知 `-m` 选项吐掉、
-    // 把 `-m32` 当已知选项忽略 ⇒ 两者都静默产出 64 位代码（实测：`-m16` 编 realmode 的
-    // `header.S` 得到 ELF64 对象，而同批 gcc 产物是 ELF32；`arch/x86/entry/vdso/vdso32/*.c`
-    // 也是同一形）。只挡真会产码的路径：`-E`/`-fsyntax-only`/纯依赖生成不产码，跟着 gcc 一样接受。
-    if (cfg.m16 || cfg.m32) && !cfg.preprocess_only && !cfg.syntax_only && !cfg.dep_no_compile {
+    // 而 C 源要的是「把 C 语义编成 32 位 x86 指令 + ELF32 重定位」的后端，dcc 现在
+    // 没有通用 `-m32`。旧行为是把 `-m16` 当未知 `-m` 选项吐掉、把 `-m32` 当已知选项
+    // 忽略 ⇒ 两者都静默产出 64 位代码（实测：`-m16` 编 realmode 的 `header.S` 得到
+    // ELF64 对象，而同批 gcc 产物是 ELF32；`arch/x86/entry/vdso/vdso32/*.c` 也是同一
+    // 形）。只挡真会产码的路径：`-E`/`-fsyntax-only`/纯依赖生成不产码，跟着 gcc 一样接受。
+    if cfg.m32 && !cfg.preprocess_only && !cfg.syntax_only && !cfg.dep_no_compile {
         let file_name = input.display().to_string();
-        let mode = if cfg.m16 { "-m16" } else { "-m32" };
         return Err(vec![Diagnostic::err(
             "E0319",
             format!(
-                "{mode} is not supported for C input {}: dcc has no {}-bit x86 code backend. \
+                "-m32 is not supported for C input {}: dcc has no 32-bit x86 code backend. \
                  Assembly input (.s/.S) is handled via the host assembler (`as --32`); a C \
                  source needs a real emitter plus ELF32 relocations. This is a dcc capability \
                  gap, not an ignorable flag.",
-                file_name,
-                if cfg.m16 { "16" } else { "32" }
+                file_name
             ),
             crate::diagnostics::Span::point(&file_name, 0, 0),
         )]);
@@ -642,13 +652,14 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
             fp_contract,
             cx_limited_range,
             short_wchar: cfg.short_wchar,
-            is_lp64: matches!(
-                cfg.target.arch,
-                crate::cli::Arch::X86_64
-                    | crate::cli::Arch::AArch64
-                    | crate::cli::Arch::RiscV64
-                    | crate::cli::Arch::Mips64
-            ),
+            is_lp64: cfg.target.x86_bits != 16
+                && matches!(
+                    cfg.target.arch,
+                    crate::cli::Arch::X86_64
+                        | crate::cli::Arch::AArch64
+                        | crate::cli::Arch::RiscV64
+                        | crate::cli::Arch::Mips64
+                ),
         },
     );
     parse_profile.parse_time_ns = parse_start.elapsed().as_nanos() as u64;
@@ -1065,6 +1076,7 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
         cfg.debug_level > 0,
         cfg.strict_overflow,
         cfg.pic,
+        cfg.m16,
     );
     phase("opt-passes");
     // sanitizer 插桩（AST 层）：必须排在 AST/SSA 优化**之后**。
@@ -1125,6 +1137,15 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     // codegen
     let mut target = Target::resolve(&cfg.target);
     target.apply_codegen_options(cfg.red_zone, cfg.frame_pointer, cfg.sse);
+    // `-mregparm=N`：显式值覆盖 target 默认（code16 默认 3，其余 0）。
+    if let Some(n) = cfg.mregparm {
+        target.regparm = n;
+    }
+    if target.code16 {
+        // code16 没有 red zone，也不使用 SSE；CLI 的通用默认值不能覆盖这条。
+        target.red_zone = false;
+        target.sse = false;
+    }
     // CPU 指令集特性: 应用 CLI 显式覆盖 (在 CPUID 动态检测基础上)
     target.apply_cpu_feature_overrides(&cfg.cpu_feature_overrides);
     // -march/-mcpu: 应用微架构特性组合
@@ -1281,6 +1302,9 @@ pub fn run(cfg: Config) -> Result<(), Vec<Diagnostic>> {
     if let Some(entry_path) = incr_entry_path {
         incr_cache.update(&cfg, input, &entry_path);
     }
+
+    // W43：每 TU 一条 pass 迭代记账告警（`DCC_PASS_COUNT=1` 才打印）。
+    crate::pass_metrics::report_tu();
 
     Ok(())
 }
@@ -1517,6 +1541,61 @@ fn write_dep_file(
     Ok(())
 }
 
+/// 把 `PreprocessOutput::line_map`（预处理输出行 → 源文件/源行）转成 cpp 风格的
+/// `# <line> "<file>"` 行标记，插到交给 `as` 的文本里。
+///
+/// 为什么必须插：`as --gdwarf-N` 用**输入流的物理行号**填 `.debug_line`，而 dcc 的
+/// 预处理输出是把 `-include`/`#include` 内容顺次展开后的单一流（还按源行补了空行
+/// 占位）。没有行标记时，内核 `.S` 的调试行号会整体偏移（`copy.S` 的 19 行被记成
+/// 366 行），且临时文件路径 `/tmp/dcc-asm-<pid>.s` 会进 `.debug_str` /
+/// `.debug_line_str` —— 既错又不可复现（带 PID）。gcc 的 cpp 在每个文件切换 /
+/// 行号跳变处发 `# <line> "<file>"`，`as` 据此重置 (file, line)，产物才能与
+/// `gcc -m16 -c` 逐字节相同（W53-3）。
+fn insert_asm_linemarkers(text: &str, line_map: &[crate::preproc::LineSpan]) -> String {
+    if line_map.is_empty() {
+        return text.to_string();
+    }
+    let max_out = line_map
+        .iter()
+        .map(|s| s.out_start as usize + s.count as usize)
+        .max()
+        .unwrap_or(0);
+    let total_lines = text.lines().count();
+    let mut per_line: Vec<Option<(&str, u32)>> = vec![None; max_out.max(total_lines) + 2];
+    for span in line_map {
+        if span.count == 0 {
+            continue; // preserve_lines: 该段没有实际输出行
+        }
+        for i in 0..span.count {
+            let out_idx = span.out_start as usize + i as usize;
+            if out_idx < per_line.len() {
+                per_line[out_idx] = Some((span.file.as_str(), span.src_start + i));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(text.len() + line_map.len() * 48);
+    let mut cur: Option<(&str, u32)> = None;
+    for (idx, line) in text.lines().enumerate() {
+        let out_no = idx + 1;
+        if let Some((file, src)) = per_line.get(out_no).copied().flatten() {
+            // 只在“文件变了”或“行号不连续”时发标记（cpp 同构）。
+            let need_marker = match cur {
+                Some((cur_file, cur_src)) => cur_file != file || src != cur_src + 1,
+                None => true,
+            };
+            if need_marker {
+                let escaped = file.replace('\\', "\\\\").replace('"', "\\\"");
+                out.push_str(&format!("# {} \"{}\"\n", src, escaped));
+            }
+            cur = Some((file, src));
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// 独立汇编驱动: 预处理 .S 后调用系统 `as`。
 fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec<Diagnostic>> {
     let file_name = input.display().to_string();
@@ -1528,11 +1607,11 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
         )]
     })?;
 
-    let (preprocessed, include_deps, mut pp_diags) =
+    let (preprocessed, include_deps, mut pp_diags, asm_line_map) =
         if matches!(cfg.input_lang, InputLang::Assembler)
             || input.extension().and_then(|e| e.to_str()) == Some("s")
         {
-            (String::from_utf8_lossy(&src).into_owned(), Vec::new(), Vec::new())
+            (String::from_utf8_lossy(&src).into_owned(), Vec::new(), Vec::new(), Vec::new())
         } else {
             // GCC 兼容: 处理 .S 文件时自动定义 __ASSEMBLER__
             // 内核头文件用 #ifndef __ASSEMBLER__ 保护 C 代码
@@ -1563,7 +1642,7 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
                 cfg.undef_builtins,
                 cfg.opt,
             );
-            (pp_out.text, pp_out.deps, pp_out.diags)
+            (pp_out.text, pp_out.deps, pp_out.diags, pp_out.line_map)
         };
     enrich_diags(&mut pp_diags, &src, &file_name, input.parent());
     if pp_diags.iter().any(|d| matches!(d.sev, Severity::Error)) {
@@ -1650,6 +1729,11 @@ fn run_assembler_driver(cfg: &Config, input: &std::path::Path) -> Result<(), Vec
     }
 
     let tmp_dir = std::env::temp_dir();
+    // W53-3：dcc 的预处理流把 `-include`/`#include` 内容顺次展开成单一文本，物理行号与
+    // 源文件行号不对应；不补行标记时 `as --gdwarf-5` 会把 `.S` 的调试行号整体记偏，
+    // 并把临时文件名写进 `.debug_str`。补上 cpp 风格的 `# <line> "<file>"` 后，
+    // 内核 `.S` 的产物与 `gcc -m16 -c` 逐字节相同（见 insert_asm_linemarkers 注释）。
+    let preprocessed = insert_asm_linemarkers(&preprocessed, &asm_line_map);
     let asm_path = tmp_dir.join(format!("dcc-asm-{}.s", std::process::id()));
     fs::write(&asm_path, preprocessed.as_bytes()).map_err(|e| {
         vec![Diagnostic::err(
@@ -2651,6 +2735,7 @@ fn emit_native_program(
         cfg.debug_level > 0,
         cfg.strict_overflow,
         cfg.pic,
+        cfg.m16,
     );
     if cfg.opt > 0 {
         ir::resync(&mut module).map_err(|d| {

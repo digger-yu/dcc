@@ -1368,6 +1368,15 @@ impl Builder {
                 Operand::Var(dest)
             },
             Expr::AddrOf { e, span, ty } => {
+                // `&*p` 就是 `p`（C11 6.5.3.2p3：`&` 与 `*` 互逆，且都对操作数**不求值**）。
+                // 内核的锁/引用计数原语展开后大量出现这个形态：`clear_bit_unlock` 一族给出
+                // `*&__inl_$inode->i_opflags`，`get_cred`/`put_cred` 给出 `*&<expr>->cred`。
+                // 以前它们落在下面的兜底里，整个函数退 AST（实测 `fs/open.c` 一次挡住
+                // chmod_common/break_lease/override_creds/revert_creds/generic_file_open/
+                // vfs_truncate 七个函数）。直接透传内层指针值与 C 语义逐字一致。
+                if let Expr::Deref { e: inner, .. } = e.as_ref() {
+                    return self.lower_expr(inner);
+                }
                 if let Expr::Ident { name, .. } = e.as_ref() {
                     // `&ident` 的 dest 类型必须带出**指真类型**。旧实现恒 `Ptr(void)`
                     // (只给函数指针开了口子), 把「`base` 到底是什么类型」这一件信息抹掉。
@@ -1454,7 +1463,10 @@ impl Builder {
                 }
                 // 其余形态（`&f()`、`&&label`、复合字面量取址等）仍需更一般的左值地址，
                 // IR 表达不了就整函数退 SSA（正确但不优化）。
-                self.unsupported("取址的对象不是简单变量/成员/下标");
+                self.unsupported(&format!(
+                    "取址的对象不是简单变量/成员/下标：{}",
+                    crate::const_eval::ExprDebug(e)
+                ));
                 Operand::Int(0)
             },
             Expr::PostInc {
@@ -1724,6 +1736,34 @@ impl Builder {
                 span,
                 ty,
             } => {
+                // SSA 通道把最热的几个值钉进 callee-saved 池（`regalloc::POOL` 的
+                // rbx/r12/r14/r15，外加延伸池 r8/r9），这些「寄存器家」对本条 asm
+                // 是**不可用**的（发射端 `AsmRegisterPlanner` 构造时按
+                // `RegBank::owned_gp()` 一次性排除）。AST 通道没有寄存器家，13 个
+                // GP 号全在，所以重 clobber 的 asm 在两个通道上的容量正好差这几个号：
+                //
+                // 实测 `arch/x86/mm/fault.c` 的 `page_fault_oops`（`call_on_stack`：
+                // `2 outputs + 5 inputs`、8 个 GP clobber）—— 本函数今天随 `&*p`
+                // 放行进入 SSA 后绑了 4 个 callee-saved 家，池里只剩 1 个空闲号，
+                // 发射期报 `impossible constraint: inline asm has more GP operands
+                // than free registers (… 4 already owned …)`；整函数退 AST 后
+                // 正常（gcc 口径也是 13-8=5 个号刚好够）。
+                //
+                // 判据与 `AsmRegisterPlanner::GP_POOL`（13 号）同一口径，需求侧
+                // 只取**上界**（多算只会多退一个函数、丢一点优化，不会把挤爆的
+                // 函数放进 SSA 换一个错值或硬失败）。
+                let gp_need = asm_gp_reg_operand_count(output_constraints)
+                    + asm_gp_reg_operand_count(input_constraints);
+                let gp_clobbered = asm_gp_clobber_count(clobbers);
+                // 4 = `regalloc::POOL` 里可能被绑成「家」的池内号个数。
+                const GP_POOL_LEN: usize = 13;
+                const SSA_PINNED_MAX: usize = 4;
+                if gp_need + gp_clobbered + SSA_PINNED_MAX > GP_POOL_LEN {
+                    self.unsupported(&format!(
+                        "内联汇编的 GP 需求会挤爆 SSA 寄存器家（need={gp_need} + clobber={gp_clobbered} + pinned<={SSA_PINNED_MAX} > {GP_POOL_LEN}）：{asm_str}"
+                    ));
+                    return Operand::Int(0);
+                }
                 // 「只能接立即数」的 asm 操作数在 GCC 里不是值，而是**链接期常量契约**：
                 // 它的表达式必须原样活着给后端折。SSA 会把它值化成一个临时量（`&g` →
                 // `_taddr_1`），后端只看得到那个名字，`"i"` 再也折不出符号地址（实测
@@ -1739,7 +1779,15 @@ impl Builder {
                 // impossible constraint，-O0 走 AST 通道则正常）。因此这里把求值器的
                 // 结果记下来，降级时直接交 `Operand::Int(v)` —— 立即数契约要的本来就是
                 // 那个数值，表达式形态只是算出它的手段。
-                let mut imm_values: Vec<Option<i128>> = vec![None; inputs.len()];
+                //
+                // 「只能接立即数」的操作数除了数值，还常见**链接期符号**与**字符串字面量**：
+                // `BUG()` 的 `%c[fmt]` / `%c[file]` 是 `"i"(__FILE__)`（rodata 标签），
+                // `this_cpu_read` 的 `%a[var]` 是 `"i"(&pcp)`（符号地址）。这两类在 SSA
+                // 里都有现成形状，不必整函数逃：`Operand::Str`（重建回字符串字面量，后端
+                // 入池取 label）、`Operand::SymAddr`（重建侧按同一份约束表包回 `&sym`，后端
+                // 发符号立即数）。带偏移的符号地址（`&s.m` 且 m 不在偏移 0）SSA 无对应
+                // 形状，仍整退 AST —— `fs/open.i` 里 0 个，先不为它造新 IR。
+                let mut imm_ops: Vec<Option<Operand>> = vec![None; inputs.len()];
                 for (idx, e) in inputs.iter().enumerate() {
                     let imm_only = input_constraints.get(idx).is_some_and(|c| {
                         crate::codegen::shared::asm_constraints::constraint_is_immediate_only(c)
@@ -1748,13 +1796,31 @@ impl Builder {
                         continue;
                     }
                     match crate::const_eval::eval_full(e, false) {
-                        Ok(crate::const_eval::ConstValue::Int(v)) => imm_values[idx] = Some(v),
+                        Ok(crate::const_eval::ConstValue::Int(v)) => {
+                            imm_ops[idx] = Some(Operand::Int(v));
+                        },
+                        Ok(crate::const_eval::ConstValue::Float(f)) => {
+                            // 与 `eval_asm_operand` 同一口径：浮点立即数按截断后的整数发射。
+                            imm_ops[idx] = Some(Operand::Int(f.as_f64() as i128));
+                        },
+                        Ok(crate::const_eval::ConstValue::Str { data, .. })
+                        | Ok(crate::const_eval::ConstValue::Bytes { data, .. }) => {
+                            imm_ops[idx] = Some(Operand::Str(data));
+                        },
+                        Ok(crate::const_eval::ConstValue::Addr { name, offset: 0 }) => {
+                            // `&x` / 数组名 / 函数名。携带**对象类型**（`&x` 的指针层剥掉），
+                            // 重建侧据此发出 `&sym`。
+                            let obj_ty = match e.ty() {
+                                Type::Ptr(q) => q.base.clone(),
+                                other => other.clone(),
+                            };
+                            imm_ops[idx] = Some(Operand::SymAddr(name, obj_ty));
+                        },
                         _ => {
-                            // 符号地址（`&g`、函数名）折不出数值，只能保留表达式形态退
-                            // AST 通道 —— 那里 `&g` 还是表达式，后端能发重定位。
-                            self.unsupported(
-                                "asm 的「只能接立即数」操作数不是整型常量（SSA 值化会丢掉表达式形态）",
-                            );
+                            self.unsupported(&format!(
+                                "asm 的「只能接立即数」操作数不是链接期常量（SSA 无对应形状）：{:?}",
+                                asm_str
+                            ));
                             return Operand::Int(0);
                         },
                     }
@@ -1775,10 +1841,11 @@ impl Builder {
                 // 地址”就没人说得清 —— 这类「静默错值」的代价比一次 lea 高得多。
                 let mut input_ops: Vec<Operand> = Vec::with_capacity(inputs.len() + outputs.len());
                 for (idx, e) in inputs.iter().enumerate() {
-                    if let Some(v) = imm_values[idx] {
-                        // 立即数约束：交求值器算出的数值，别让常量树里的 lvalue 子表达式
-                        // 经 SSA 值化后变成临时量（原因见上面的 `imm_values` 注释）。
-                        input_ops.push(Operand::Int(v));
+                    if let Some(op) = &imm_ops[idx] {
+                        // 立即数约束：交链接期常量本身（数值/字符串/符号），别让常量树里
+                        // 的 lvalue 子表达式经 SSA 值化后变成临时量（原因见上面的 `imm_ops`
+                        // 注释）。
+                        input_ops.push(op.clone());
                         continue;
                     }
                     let raw = input_constraints
@@ -1865,14 +1932,61 @@ impl Builder {
                     Operand::Int(0)
                 }
             },
-            // 其余形态（`_Complex` 家族、VaArg、复合字面量、InitList、语句表达式、
+            // `({ … })`：值是块内**最后一条表达式语句**的值，其余部分是普通语句序。
+            //
+            // 为什么必须支持（W40）：内联器自己就用这个形状装强制内联的展开体
+            // （`opt.rs::inline_forced_call_as_stmt_expr`），而内核里 `READ_ONCE` /
+            // `min`/`max` 一类宏也是叶形。拒收它等于把帧最大的那批函数全部挡在
+            // SSA 与 regalloc 之外：实测 `fs/open.i` 有 23 个函数因此被拒，
+            // 含 `chown_common`(408 B)/`chmod_common`(296 B)/`vfs_open`(280 B)/
+            // `vfs_fallocate`(280 B)，帧总和只降 4%（W40 要求 ≥10%）。
+            //
+            // 重建侧不需要 StmtExpr：IR 是扁平指令列表，`rebuild_block` 按指令序
+            // 重发语句，摊平后语义等价（块内声明随
+            // `ssa::lower::collect_local_decls` 统一在函数顶部声明，遮蔽语义由
+            // SSA 的名字版本与 `is_mem_only_object` 承担 —— 与普通嵌套块同一通路）。
+            Expr::StmtExpr { block, .. } => {
+                let (last, rest) = match block.items.split_last() {
+                    Some((last, rest)) => (Some(last), rest),
+                    None => (None, &block.items[..]),
+                };
+                self.lower_items(rest);
+                // 最后一条是表达式语句 ⇒ 它的值就是整个表达式的值；其余形态
+                // （声明 / 非表达式语句 / 空块）的值是 void，按 C 语义取 0。
+                let val = match last {
+                    Some(BlockItem::Stmt(Stmt::Expr { e, .. })) => self.lower_expr(e),
+                    Some(other) => {
+                        self.lower_items(std::slice::from_ref(other));
+                        Operand::Int(0)
+                    },
+                    None => Operand::Int(0),
+                };
+                if let Some(t) = target {
+                    // 值位置（`x = ({…})` / 实参）：把结果写进目标，与 `Expr::Ident`
+                    // 的「常量也要落地」同一口径。
+                    self.emit(Inst {
+                        dest: Some(t.clone()),
+                        kind: InstKind::Bin {
+                            op: BinOp::Add,
+                            l: val.clone(),
+                            r: Operand::Int(0),
+                        },
+                        span: t.span.clone(),
+                    });
+                    self.define(t.clone());
+                    return Operand::Var(t);
+                }
+                val
+            },
+            // 其余形态（`_Complex` 家族、VaArg、复合字面量、InitList、
             // label 地址）在 SSA 里没有忠实表达：放弃整个函数的 SSA 化，而不是静默
             // 返 0（原因与实测见 `Builder::unsupported`）。这里必须是 catch-all：
             // 以后新增的 `Expr` 变体要落在「不优化」而不是「错值」这一边。
             other => {
                 self.unsupported(&format!(
-                    "表达式无法在 SSA 里忠实表达（{:?}）",
-                    expr_shape(other)
+                    "表达式无法在 SSA 里忠实表达（{}）：{}",
+                    expr_shape(other),
+                    crate::const_eval::ExprDebug(other)
                 ));
                 Operand::Int(0)
             },
@@ -2320,7 +2434,15 @@ impl Builder {
     }
 
     fn lower_block(&mut self, b: &Block) {
-        for item in &b.items {
+        self.lower_items(&b.items);
+    }
+
+    /// 块内项目列表的降级（`lower_block` 与 `Expr::StmtExpr` 共用）。
+    ///
+    /// 拆出来而不是各自写一份：语句表达式的块靠它与普通块走**同一条**声明/语句
+    /// 降级（`is_mem_only_object`、`PreservedDecl` 等旁路一处也不能少）。
+    fn lower_items(&mut self, items: &[BlockItem]) {
+        for item in items {
             match item {
                 BlockItem::Stmt(s) => self.lower_stmt(s),
                 BlockItem::Decl(Decl::Var(v)) => {
@@ -2426,10 +2548,17 @@ fn build_from_func_mode(f: &FuncDecl, analysis_only: bool) -> Option<Function> {
     // 里 —— 只读上面那一份，被它取址的局部就会被当成「没被取过址」而 SSA 化。
     // 实测 torture `pr115033.c` (`int r = 1; func t = {&r};` 经指针参数间接写 `r`):
     // 初值被当常量传播，`if (r)` 折叠成恒真直接 `ud2`。复合字面量同理。
-    for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
-        if let InstKind::PreservedDecl { var } = &inst.kind {
-            if let Some(init) = &var.init {
-                addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
+    //
+    // W20：有事实集时直接读 `FuncFacts.escaped_names`（同一真源、已含 PreservedDecl
+    // 的 `&x`）；`DCC_FACTS_OFF=1` / 测试路径下保持旧的探针补扫。
+    if let Some(escaped) = crate::facts::escaped_names_for(f) {
+        addr_taken.extend(escaped);
+    } else {
+        for inst in probe.blocks.values().flat_map(|bb| bb.insts.iter()) {
+            if let InstKind::PreservedDecl { var } = &inst.kind {
+                if let Some(init) = &var.init {
+                    addr_taken.extend(crate::ast_gvn::expr_addr_escaped_names(init));
+                }
             }
         }
     }
@@ -2474,7 +2603,30 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
         &mut func.original_locals,
         &mut func.local_types,
         &mut func.local_quals,
+        &mut func.local_register_names,
     );
+    // 含局部 `register ... asm("...")` 声明的函数不进 SSA：显式寄存器家是用户写死的
+    // ABI 约定，而重建声明时 `register_name` 被清空、只有 GP 池号（rbx/r12/r14/r15）
+    // 会在 `apply_bindings` 里补回，其余绑定静默蒸发成任意分配号。
+    // 内核 `do_get_user_call` 的 `__val_gu asm("dx")` 是硬 ABI：值寄存器被换掉后
+    // `get_user_arg_ptr` 读到的 argv 指针是残值 ⇒ execve 全量 EFAULT（实测）。
+    // AST 通路对同一份源码发射正确（-O0 输出 RDX，已对照 gcc 验证）。
+    if !func.local_register_names.is_empty() {
+        if std::env::var("DCC_SSA_BAIL").is_ok() {
+            let mut names: Vec<String> = func
+                .local_register_names
+                .iter()
+                .map(|(v, r)| format!("{v}=asm(\"{r}\")"))
+                .collect();
+            names.sort();
+            eprintln!(
+                "[SSA] {} 不进管线：局部 register asm 绑定（SSA 不建模显式寄存器家）: {}",
+                f.name.name,
+                names.join(", ")
+            );
+        }
+        return None;
+    }
     let mut builder = Builder::new(func, addr_taken, analysis_only);
     for p in &f.params {
         if let Some(n) = &p.name {
@@ -2538,6 +2690,84 @@ fn build_ssa(f: &FuncDecl, addr_taken: HashSet<String>, analysis_only: bool) -> 
     // `find_loop_body_multi` 等分析沿 `preds` 反向走, 看到旧边就会把循环体算错。
     refresh_cfg(&mut func);
     Some(func)
+}
+
+/// 约束里的操作数有几个**要占一个 GP 池号**（上界口径，供 SSA 准入的容量判据用）。
+///
+/// 与发射端 `AsmRegisterPlanner::GP_POOL` 同一口径的只数「真的会去 `alloc_gp`」的类：
+/// * 立即数类（`constraint_is_immediate_only`）—— 模板里内联，不占号；
+/// * 内存类（`constraint_prefers_memory`）—— 走 lvalue 地址，不占号；
+/// * 非 GP 通道（`x`/`v`/`Y*`/`f`/`t`/`u`）—— XMM/MMX/x87。
+/// 具名匹配与 `"0"` 这类数字匹配本来能复用前一个操作数的号，这里**不**剔除：
+/// 多算只会让计数偏大（更保守地退 AST），不会把挤爆的函数放进 SSA。
+fn asm_gp_reg_operand_count(constraints: &[String]) -> usize {
+    use crate::codegen::shared::asm_constraints as ac;
+    constraints
+        .iter()
+        .filter(|c| {
+            let raw = c.as_str();
+            if ac::constraint_is_immediate_only(raw) {
+                return false;
+            }
+            if ac::constraint_prefers_memory(raw, raw.contains('+')) {
+                return false;
+            }
+            // 非 GP 通道：`x`(SSE) / `v`(任意向量) / `Y*`(MMX) / `f`/`t`/`u`(x87) 等。
+            !raw.chars()
+                .filter(|ch| ch.is_ascii_alphabetic() && !matches!(ch, '=' | '+'))
+                .any(|ch| matches!(ch, 'x' | 'v' | 'Y' | 'f' | 't' | 'u'))
+        })
+        .count()
+}
+
+/// clobber 名单里落在发射端 GP 池内的寄存器个数（去重）。
+///
+/// 池表与 `AsmRegisterPlanner::GP_POOL` 同源：`rax,rcx,rdx,rsi,rdi,r8-r11,rbx,r12,r14,r15`
+/// （`r13` 是帧基址、`rbp`/`rsp` 是帧/栈指针，不在池内）。子宽度别名归一到同一物理号。
+fn asm_gp_clobber_count(clobbers: &[String]) -> usize {
+    const POOL: [&str; 13] = [
+        "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rbx", "r12", "r14", "r15",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for c in clobbers {
+        let n = c.trim().trim_start_matches('%').to_ascii_lowercase();
+        let canon = match n.as_str() {
+            "rax" | "eax" | "ax" | "al" | "ah" => "rax",
+            "rcx" | "ecx" | "cx" | "cl" | "ch" => "rcx",
+            "rdx" | "edx" | "dx" | "dl" | "dh" => "rdx",
+            "rbx" | "ebx" | "bx" | "bl" | "bh" => "rbx",
+            "rsi" | "esi" | "si" | "sil" => "rsi",
+            "rdi" | "edi" | "di" | "dil" => "rdi",
+            other => {
+                // r8..r15 的 4/2/1 字节别名（`r8d`/`r8w`/`r8b`）。
+                let base = other
+                    .strip_suffix('d')
+                    .or_else(|| other.strip_suffix('w'))
+                    .or_else(|| other.strip_suffix('b'))
+                    .filter(|b| {
+                        b.len() >= 2
+                            && b.starts_with('r')
+                            && b[1..].chars().all(|ch| ch.is_ascii_digit())
+                    })
+                    .unwrap_or(other);
+                match base {
+                    "r8" => "r8",
+                    "r9" => "r9",
+                    "r10" => "r10",
+                    "r11" => "r11",
+                    "r12" => "r12",
+                    "r14" => "r14",
+                    "r15" => "r15",
+                    // `cc`/`memory`/xmm/st(…)/r13/rbp/rsp/未知：不进池。
+                    _ => continue,
+                }
+            },
+        };
+        if POOL.contains(&canon) {
+            seen.insert(canon);
+        }
+    }
+    seen.len()
 }
 
 #[cfg(test)]

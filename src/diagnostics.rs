@@ -25,10 +25,29 @@ pub struct Span {
     pub len: u32,  // 字节长度,1-based
 }
 
+/// 空文件名的共享 `Arc<str>`。
+///
+/// `Arc<str>` 从 `&str` 构造要**分配**一次（`ArcInner` 头 + 数据），即使字符串是空的。
+/// `Span::point("", …)` 是「无位置」占位形态，被折叠占位节点、IR lowering、驱动层
+/// 合成节点大量使用：`fs/open.i` 单次 `-O2` 实测约 70 万次，16 B 尺寸类的分配里
+/// 有一大块就是它。名字是常量，缓存一份、之后只做引用计数增减即可。
+fn empty_file() -> Arc<str> {
+    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+
+fn file_arc(file: &str) -> Arc<str> {
+    if file.is_empty() {
+        empty_file()
+    } else {
+        file.into()
+    }
+}
+
 impl Span {
     pub fn point(file: &str, line: u32, col: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len: 1,
@@ -36,7 +55,7 @@ impl Span {
     }
     pub fn range(file: &str, line: u32, col: u32, len: u32) -> Self {
         Self {
-            file: file.into(),
+            file: file_arc(file),
             line,
             col,
             len,

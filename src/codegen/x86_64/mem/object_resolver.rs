@@ -124,6 +124,9 @@ impl crate::semantics::ObjectResolver for Codegen {
         self.var_map.contains_key(name)
             || self.vla_offsets.contains_key(name)
             || (self.current_func_is_nested && self.upvar_offsets.contains_key(name))
+            // 有寄存器家的局部不占帧槽 ⇒ `var_map` 里没有它，但它仍是局部（否则会
+            // 被当全局对象读写，见 `local_scope_names` 字段注释）。
+            || self.local_scope_names.contains(name)
     }
 
     fn resolve_complete_ty(&self, ty: &crate::ast::Type) -> crate::ast::Type {

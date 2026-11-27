@@ -455,7 +455,7 @@ pub(crate) fn expr_addr_escaped_names(e: &Expr) -> std::collections::HashSet<Str
 }
 
 /// 遍历块内所有 `Expr::AddrOf` 的根对象名。
-fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
+pub(crate) fn walk_addr_of(b: &Block, on_root: &mut dyn FnMut(&str)) {
     for item in &b.items {
         match item {
             BlockItem::Decl(Decl::Var(v)) => {
@@ -1099,30 +1099,45 @@ fn coalesce_block(block: &mut Block, scope: &FnScope) {
     // 原子性: 先在副本上改写, 一旦遇到本重写器覆盖不到的形态就整批丢弃。
     // 「半途改名 + 删声明」就是本函数过去的失效形态: 名字留在原地而它的声明被删,
     // 后端只能把它当外部符号 (`h(3,4)` 编成 `call h` → `undefined reference to 'h'`)。
-    let mut trial = block.clone();
-    if !rewrite_block_aliases(&mut trial, &alias) {
-        return;
+    // W15：先在同一访问器上「只判定」（commit=false），通过后再提交（commit=true），
+    // 不再 `block.clone()` 一整棵试写。`DCC_GVN_TRIAL_CLONE=1` 保留旧路径。
+    if std::env::var_os("DCC_GVN_TRIAL_CLONE").is_some() {
+        let mut trial = block.clone();
+        if !rewrite_block_aliases(&mut trial, &alias, true) {
+            return;
+        }
+        *block = trial;
+    } else {
+        if !rewrite_block_aliases(block, &alias, false) {
+            return;
+        }
+        let committed = rewrite_block_aliases(block, &alias, true);
+        debug_assert!(committed, "commit pass must agree with the dry-run pass");
     }
-    *block = trial;
     block.items.retain(
         |item| !matches!(item, BlockItem::Decl(Decl::Var(v)) if alias.contains_key(&v.name.name)),
     );
 }
 
 /// 在块上应用别名改写; 返回 `false` = 遇到覆盖不到的形态。
-fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>) -> bool {
+/// `commit=false` 时只判定、不改写，供 [`coalesce_block`] 先做整批原子性检查。
+fn rewrite_block_aliases(b: &mut Block, alias: &HashMap<String, String>, commit: bool) -> bool {
     b.items
         .iter_mut()
-        .all(|item| rewrite_item_aliases(item, alias))
+        .all(|item| rewrite_item_aliases(item, alias, commit))
 }
 
-fn rewrite_item_aliases(item: &mut BlockItem, alias: &HashMap<String, String>) -> bool {
+fn rewrite_item_aliases(
+    item: &mut BlockItem,
+    alias: &HashMap<String, String>,
+    commit: bool,
+) -> bool {
     match item {
         BlockItem::Decl(Decl::Var(v)) => v
             .init
             .as_mut()
-            .is_none_or(|init| rewrite_expr_aliases(init, alias)),
-        BlockItem::Stmt(s) => rewrite_stmt_aliases(s, alias),
+            .is_none_or(|init| rewrite_expr_aliases(init, alias, commit)),
+        BlockItem::Stmt(s) => rewrite_stmt_aliases(s, alias, commit),
         // 嵌套函数定义有自己的作用域, 其体内可能出现被合并的名字 ⇒ 保守放弃。
         BlockItem::Decl(_) => false,
     }
@@ -1259,25 +1274,27 @@ fn collect_assignments_stmt(
 /// 后端只能按外部符号处理。旧实现完全没有 `Expr::Call` 分支, 于是
 /// `int (*h)(int,int) = add;` 被合并后 `h(3,4)` 里的 `h` 没改名 → `undefined reference
 /// to 'h'` (带同名全局符号时则静默错跳)。
-fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
+fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>, commit: bool) -> bool {
     match s {
-        Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias),
-        Stmt::Return { val, .. } => val.as_mut().is_none_or(|e| rewrite_expr_aliases(e, alias)),
+        Stmt::Expr { e, .. } => rewrite_expr_aliases(e, alias, commit),
+        Stmt::Return { val, .. } => val
+            .as_mut()
+            .is_none_or(|e| rewrite_expr_aliases(e, alias, commit)),
         Stmt::If {
             cond, then_, else_, ..
         } => {
-            rewrite_expr_aliases(cond, alias)
-                && rewrite_stmt_aliases(then_, alias)
+            rewrite_expr_aliases(cond, alias, commit)
+                && rewrite_stmt_aliases(then_, alias, commit)
                 && else_
                     .as_mut()
-                    .is_none_or(|e| rewrite_stmt_aliases(e, alias))
+                    .is_none_or(|e| rewrite_stmt_aliases(e, alias, commit))
         },
-        Stmt::Block { b, .. } => rewrite_block_aliases(b, alias),
+        Stmt::Block { b, .. } => rewrite_block_aliases(b, alias, commit),
         Stmt::While { cond, body, .. } => {
-            rewrite_expr_aliases(cond, alias) && rewrite_stmt_aliases(body, alias)
+            rewrite_expr_aliases(cond, alias, commit) && rewrite_stmt_aliases(body, alias, commit)
         },
         Stmt::Do { body, cond, .. } => {
-            rewrite_stmt_aliases(body, alias) && rewrite_expr_aliases(cond, alias)
+            rewrite_stmt_aliases(body, alias, commit) && rewrite_expr_aliases(cond, alias, commit)
         },
         Stmt::For {
             init,
@@ -1286,28 +1303,31 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
             body,
             ..
         } => {
-            init.as_mut().is_none_or(|i| rewrite_stmt_aliases(i, alias))
-                && cond.as_mut().is_none_or(|c| rewrite_expr_aliases(c, alias))
+            init.as_mut()
+                .is_none_or(|i| rewrite_stmt_aliases(i, alias, commit))
+                && cond
+                    .as_mut()
+                    .is_none_or(|c| rewrite_expr_aliases(c, alias, commit))
                 && step
                     .as_mut()
-                    .is_none_or(|st| rewrite_expr_aliases(st, alias))
-                && rewrite_stmt_aliases(body, alias)
+                    .is_none_or(|st| rewrite_expr_aliases(st, alias, commit))
+                && rewrite_stmt_aliases(body, alias, commit)
         },
         // 标签名与变量名不在同一命名空间, 只递归其内嵌语句。
-        Stmt::Label { stmt, .. } => rewrite_stmt_aliases(stmt, alias),
+        Stmt::Label { stmt, .. } => rewrite_stmt_aliases(stmt, alias, commit),
         Stmt::Switch { expr, cases, .. } => {
-            rewrite_expr_aliases(expr, alias)
+            rewrite_expr_aliases(expr, alias, commit)
                 && cases.iter_mut().all(|c| {
                     c.val
                         .as_mut()
-                        .is_none_or(|v| rewrite_expr_aliases(v, alias))
+                        .is_none_or(|v| rewrite_expr_aliases(v, alias, commit))
                         && c.range_end
                             .as_mut()
-                            .is_none_or(|v| rewrite_expr_aliases(v, alias))
-                        && rewrite_block_aliases(&mut c.body, alias)
+                            .is_none_or(|v| rewrite_expr_aliases(v, alias, commit))
+                        && rewrite_block_aliases(&mut c.body, alias, commit)
                 })
         },
-        Stmt::GotoIndirect { expr, .. } => rewrite_expr_aliases(expr, alias),
+        Stmt::GotoIndirect { expr, .. } => rewrite_expr_aliases(expr, alias, commit),
         // 不含变量引用的控制流形态。
         Stmt::Break { .. }
         | Stmt::Continue { .. }
@@ -1318,16 +1338,18 @@ fn rewrite_stmt_aliases(s: &mut Stmt, alias: &HashMap<String, String>) -> bool {
     }
 }
 
-fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>) -> bool {
+fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>, commit: bool) -> bool {
     match e {
         Expr::Ident { name, .. } => {
             if let Some(target) = alias.get(&name.name) {
-                name.name = target.clone();
+                if commit {
+                    name.name = target.clone();
+                }
             }
             true
         },
         Expr::Binop { l, r, .. } | Expr::Assign { l, r, .. } | Expr::Comma { l, r, .. } => {
-            rewrite_expr_aliases(l, alias) && rewrite_expr_aliases(r, alias)
+            rewrite_expr_aliases(l, alias, commit) && rewrite_expr_aliases(r, alias, commit)
         },
         Expr::Unary { e: inner, .. }
         | Expr::Cast { e: inner, .. }
@@ -1340,26 +1362,28 @@ fn rewrite_expr_aliases(e: &mut Expr, alias: &HashMap<String, String>) -> bool {
         | Expr::PostInc { e: inner, .. }
         | Expr::PostDec { e: inner, .. }
         | Expr::PreInc { e: inner, .. }
-        | Expr::PreDec { e: inner, .. } => rewrite_expr_aliases(inner, alias),
-        Expr::Member { expr: base, .. } => rewrite_expr_aliases(base, alias),
+        | Expr::PreDec { e: inner, .. } => rewrite_expr_aliases(inner, alias, commit),
+        Expr::Member { expr: base, .. } => rewrite_expr_aliases(base, alias, commit),
         Expr::Index { arr, idx, .. } => {
-            rewrite_expr_aliases(arr, alias) && rewrite_expr_aliases(idx, alias)
+            rewrite_expr_aliases(arr, alias, commit) && rewrite_expr_aliases(idx, alias, commit)
         },
         Expr::Cond {
             cond, then_, else_, ..
         } => {
-            rewrite_expr_aliases(cond, alias)
-                && rewrite_expr_aliases(then_, alias)
-                && rewrite_expr_aliases(else_, alias)
+            rewrite_expr_aliases(cond, alias, commit)
+                && rewrite_expr_aliases(then_, alias, commit)
+                && rewrite_expr_aliases(else_, alias, commit)
         },
         // 关键补漏: 经函数指针变量的调用 —— 被调者与每个实参都可能是被合并的名字。
         Expr::Call { callee, args, .. } => {
-            rewrite_expr_aliases(callee, alias)
-                && args.iter_mut().all(|a| rewrite_expr_aliases(a, alias))
+            rewrite_expr_aliases(callee, alias, commit)
+                && args
+                    .iter_mut()
+                    .all(|a| rewrite_expr_aliases(a, alias, commit))
         },
-        Expr::Offsetof { indices, .. } => {
-            indices.iter_mut().all(|i| rewrite_expr_aliases(i, alias))
-        },
+        Expr::Offsetof { indices, .. } => indices
+            .iter_mut()
+            .all(|i| rewrite_expr_aliases(i, alias, commit)),
         // 字面量形态不引用变量。
         Expr::Int { .. }
         | Expr::Float { .. }

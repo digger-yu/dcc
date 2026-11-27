@@ -24,6 +24,7 @@ pub mod diagnostics;
 pub mod driver;
 #[cfg(test)]
 mod env_hygiene_tests;
+pub mod facts;
 pub mod fast_hash;
 pub mod fixdep;
 pub mod float128;
@@ -50,6 +51,8 @@ pub mod parse_profile;
 pub mod parser;
 // `DCC_PASS_STATS=1` 下的优化 pass 体检（只读诊断，不进产物）。
 pub mod pass_probe;
+// `DCC_PASS_COUNT=1` 下的迭代记账（只读诊断，不进产物）。
+pub mod pass_metrics;
 pub mod pratt;
 pub mod preproc;
 pub mod profile;
@@ -63,3 +66,5 @@ pub mod target;
 pub mod thumb;
 pub mod timing;
 pub mod tokens;
+// 类型图遍历的访问集（W41/W42 的三套同义实现共用一份语义）。
+pub mod visit_set;
