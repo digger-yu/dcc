@@ -30848,10 +30848,36 @@ impl Sema {
                     .get_class_info(current_cls)
                     .ok_or_else(|| "class info not found".to_string())?;
                 // 找到对应的基类
+                //
+                // [namespace.udecl]/3 + [dcl.typedef]/1: 嵌套名限定符不一定是**基类的
+                // 直接拼写** —— 它可以是派生类里的成员 typedef/别名, 只要那枚别名
+                // 展开到的类型就是直接基类。GCC `gcc/int-vector-builder.h:39` 的
+                // `typedef vector_builder<T, poly_uint64, int_vector_builder> parent;`
+                // 紧跟 `using parent::new_vector;` 正是这一形; 修前这里只按符号**名字**
+                // 比对, 别名 `parent` 与实例名 `__dcc_template_vector_builder_…` 永不
+                // 相等, 报 `base class 'parent' not found for using declaration`。
+                // 判据复用 [`Self::lookup_in_class`] + [`Self::class_of_symbol`] 两座
+                // 既有真源 (别名链展开与实例身份都由它们负责), 这里不另写别名展开。
+                let alias_base: Option<String> = {
+                    let (alias_syms, ambiguous) = self.lookup_in_class(current_cls, &base_name);
+                    if ambiguous {
+                        None
+                    } else {
+                        alias_syms
+                            .iter()
+                            .filter_map(|&s| self.class_of_symbol(s, 0))
+                            .filter_map(|id| {
+                                self.get_symbol(id.as_symbol()).map(|s| s.name.clone())
+                            })
+                            .next()
+                    }
+                };
                 let mut base_class = None;
                 for b in &info.bases {
                     if let Some(bsym) = self.get_symbol(b.class.as_symbol()) {
-                        if bsym.name == base_name {
+                        if bsym.name == base_name
+                            || alias_base.as_deref() == Some(bsym.name.as_str())
+                        {
                             base_class = Some(b.class);
                             break;
                         }
@@ -32917,9 +32943,15 @@ impl Sema {
                     .get(n.as_str())
                     .copied()
                     .or_else(|| {
-                        fn_decl_index
-                            .get(n.as_str())
-                            .and_then(|v| v.iter().copied().find(|&i| i != decl_idx))
+                        // 同一名字可能有多枚尚未处理的函数 decl (重载集): 必须挑
+                        // **第一枚未处理的**, 而不是「第一枚不等于当前 decl」——
+                        // 后者一旦命中最前面那枚已处理的, 后面的同名候选就永远
+                        // 够不着 (`filter` 只把结果清空, 不会继续往后找)。
+                        fn_decl_index.get(n.as_str()).and_then(|v| {
+                            v.iter()
+                                .copied()
+                                .find(|&i| i != decl_idx && !processed.contains(&i))
+                        })
                     })
                     .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
             })
@@ -32947,10 +32979,17 @@ impl Sema {
             // 而是 dcc 自身 inst 排序造成的。
             .or_else(|| {
                 let n = Self::tpl_static_access_member_from_err(&e)?;
-                fn_decl_index
-                    .get(n.as_str())
-                    .and_then(|v| v.iter().copied().find(|&i| i != decl_idx))
-                    .filter(|&idx| !processed.contains(&idx) && idx != decl_idx)
+                // 同一成员名在别的类特化里可能有成十枚未处理的 MemberFn
+                // (`gcc/gimple.h` 的 40+ 处 `is_a_helper<X *>::test`) —— 必须跳过
+                // **已处理**的那些再往后取, 否则修前那枚 `find(|i| i != decl_idx)`
+                // 永远停在表头那枚已处理的 decl 上, `filter` 于是把结果清零, 报
+                // 「no target」把真正的目标 (cgraph.h 的 `is_a_helper<cgraph_node *>
+                // ::test`) 挡在门外。
+                fn_decl_index.get(n.as_str()).and_then(|v| {
+                    v.iter()
+                        .copied()
+                        .find(|&i| i != decl_idx && !processed.contains(&i))
+                })
             });
         let Some(idx) = target else {
             if dbg {

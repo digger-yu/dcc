@@ -2717,3 +2717,38 @@ using-declaration defect already recorded). Gates (`LC_ALL=C`): lib 3912 passed
 / 2 ignored / 0 failed, integration 1808 passed / 6 ignored / 0 failed,
 fixtures green (`scanned=151`, `fixtures=1299`). The cc1 front end remains at
 31 of 35 green.
+
+Follow-up 11 (2026-11-26): the two remaining template-lookup gaps on this
+station are closed. (1) `using parent::new_vector;` (`gcc/int-vector-builder.h
+:39`) names the base through the member typedef `parent`
+(`typedef vector_builder<T, poly_uint64, int_vector_builder> parent;`).
+[namespace.udecl]/3 and [dcl.typedef]/1 allow that: the nested-name-specifier
+is a typedef-name that denotes a direct base class. sema's using-declaration
+arm compared only the literal symbol names of `info.bases`, so the alias never
+matched the instantiated base name. It now expands `base_name` in the current
+class scope through the existing `lookup_in_class` + `class_of_symbol` pair
+(TypeAlias / Alias / Dependent chains, instance names included) and compares
+the resolved class name with each direct base. (2) `undeclared tpl static
+access: test` in `c-family/c-gimplify.cc` comes from the explicit
+specialization `template <> template <> is_a_helper<cgraph_node *>::test
+(symtab_node *)` at `gcc/cgraph.h:2153`, whose use point is
+`cgraph_node::get` at `:1344` (an earlier decl whose member body instantiates
+`dyn_cast<cgraph_node *>`); `gcc/gimple.h:968` already has 40+ same-named
+specializations that are processed first. sema's lazy pull (D1150) took
+`fn_decl_index[name].iter().find(|i| *i != decl_idx)` and only afterwards
+filtered processed decls, so once the first same-named decl had been built the
+filter emptied the candidate and reported "no target"; the identical shape
+existed in the `undeclared identifier` branch. Both now select the first
+*unprocessed* same-named decl (`i != decl_idx && !processed.contains(&i)`).
+New cross-checked fixtures `cc1_using_base_alias.cpp` (concrete typedef alias,
+class-template typedef alias, and C++11 `using parent = ...`; prints
+`11 26 35 7`) and `cc1_tpl_static_test.cpp` (prior same-named specializations,
+an early member-body use point, and the target specialization after it; prints
+`1 1 2 3`) pass on both compilers. `c-family/c-gimplify.cc` is now green
+(rc 0, 250 504 B object, ~1000 s); `c-family/c-common.cc` advances past the
+using-declaration family (rc 1, 2440 s) to the next independent error
+`cannot convert 'machine_mode' to 'long *' in call argument (使用点:
+unsafe_conversion_p)`, a separate defect not fixed here. Gates (`LC_ALL=C`):
+lib 3912 passed / 2 ignored / 0 failed, integration 1810 passed / 6 ignored /
+0 failed, fixtures green (`scanned=151`, `fixtures=1301`). The cc1 front end
+is now at 32 of 35 green.
