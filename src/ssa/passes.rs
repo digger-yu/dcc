@@ -1938,18 +1938,24 @@ fn vrp_bin_range(
             }
         },
         BinOp::Shl => {
-            if b.lo != b.hi || b.lo < 0 {
+            let bits = type_bits(dest_ty)?;
+            if b.lo < 0 || b.hi >= bits as i128 {
                 return None;
             }
-            let bits = type_bits(dest_ty)?;
-            if b.lo >= bits as i128 || (!is_unsigned_ty(dest_ty) && a.lo < 0) {
-                return None;
+            let mut lhs = a;
+            if !is_unsigned_ty(dest_ty) && lhs.lo < 0 {
+                if lhs.hi < 0 {
+                    return None;
+                }
+                lhs.lo = 0;
             }
             VrpRange {
-                lo: a.lo.checked_shl(b.lo as u32)?,
-                hi: a.hi.checked_shl(b.lo as u32)?,
+                lo: lhs.lo.checked_shl(b.lo as u32)?,
+                hi: lhs.hi.checked_shl(b.hi as u32)?,
             }
         },
+        BinOp::And if b.lo == b.hi && b.lo >= 0 => VrpRange { lo: 0, hi: b.lo },
+        BinOp::And if a.lo == a.hi && a.lo >= 0 => VrpRange { lo: 0, hi: a.lo },
         BinOp::AndAnd | BinOp::OrOr => {
             let l_false = a.lo == 0 && a.hi == 0;
             let r_false = b.lo == 0 && b.hi == 0;
@@ -1963,7 +1969,7 @@ fn vrp_bin_range(
                 _ => VrpRange { lo: 0, hi: 1 },
             }
         },
-        // Mod/Shr/And/Or/Xor：不算区间（保守）。
+        // Mod/Shr/Or/Xor：不算区间（保守）。
         _ => return None,
     };
     // 结果必须落在目标类型值域内，否则说明回绕/溢出，放弃（退回全区间）。
@@ -2133,6 +2139,54 @@ fn vrp_refine_cmp(
     }
     vrp_apply_narrow(m, l, a1, a2, tracked);
     vrp_apply_narrow(m, r, b1, b2, tracked);
+    vrp_refine_shift_source(m, l, tracked, defs);
+    vrp_refine_shift_source(m, r, tracked, defs);
+}
+
+fn vrp_refine_shift_source(
+    m: &mut VrpMap,
+    value: &Operand,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+) {
+    let Operand::Var(dst) = value else {
+        return;
+    };
+    let Some(InstKind::Bin {
+        op: BinOp::Shr,
+        l,
+        r: Operand::Int(shift),
+    }) = defs.get(&dst.name())
+    else {
+        return;
+    };
+    let Operand::Var(src) = l else {
+        return;
+    };
+    let (Some(bits), Some(full)) = (type_bits(&src.ty), vrp_full_range(&src.ty)) else {
+        return;
+    };
+    if *shift < 0 || *shift >= bits as i128 {
+        return;
+    }
+    let Some(result) = m.get(&dst.name()).copied() else {
+        return;
+    };
+    let Some(mask) = 1i128.checked_shl(*shift as u32).map(|v| v - 1) else {
+        return;
+    };
+    let (Some(lo), Some(hi)) = (
+        result.lo.checked_shl(*shift as u32),
+        result
+            .hi
+            .checked_shl(*shift as u32)
+            .and_then(|v| v.checked_add(mask)),
+    ) else {
+        return;
+    };
+    let cur = m.get(&src.name()).copied().unwrap_or(full);
+    let narrowed = VrpRange { lo, hi }.meet(full).meet(cur);
+    vrp_apply_narrow(m, l, narrowed.lo, narrowed.hi, tracked);
 }
 
 fn vrp_refine_cast_nonzero(

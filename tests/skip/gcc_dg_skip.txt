@@ -92,7 +92,6 @@ tree-ssa/vrp68.c
 tree-ssa/vrp69.c
 tree-ssa/vrp76.c
 tree-ssa/vrp78.c
-tree-ssa/vrp80.c
 tree-ssa/vrp82.c
 tree-ssa/vrp90.c
 
