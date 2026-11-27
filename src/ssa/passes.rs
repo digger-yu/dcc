@@ -2043,7 +2043,7 @@ fn vrp_refine(
             m = vrp_refine(&m, l, taken, tracked, defs);
             m = vrp_refine(&m, r, taken, tracked, defs);
         } else {
-            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked);
+            vrp_refine_cmp(&mut m, *op, l, r, taken, tracked, defs);
         }
     }
     m
@@ -2066,6 +2066,7 @@ fn vrp_refine_cmp(
     r: &Operand,
     taken: bool,
     tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
 ) {
     let lr = match vrp_operand_range(l, m) {
         Some(x) => x,
@@ -2123,11 +2124,56 @@ fn vrp_refine_cmp(
             b1 = lo;
             b2 = hi;
         },
-        // EqEq false / Ne true / 其它：无可用精化。
+        (BinOp::EqEq, false) | (BinOp::Ne, true) => {
+            vrp_refine_cast_nonzero(m, l, r, tracked, defs);
+            vrp_refine_cast_nonzero(m, r, l, tracked, defs);
+            return;
+        },
         _ => return,
     }
     vrp_apply_narrow(m, l, a1, a2, tracked);
     vrp_apply_narrow(m, r, b1, b2, tracked);
+}
+
+fn vrp_refine_cast_nonzero(
+    m: &mut VrpMap,
+    value: &Operand,
+    zero: &Operand,
+    tracked: &HashSet<String>,
+    defs: &HashMap<String, InstKind>,
+) {
+    if !matches!(zero, Operand::Int(0)) {
+        return;
+    }
+    let Operand::Var(cast_var) = value else {
+        return;
+    };
+    let Some(InstKind::Cast { ty, e }) = defs.get(&cast_var.name()) else {
+        return;
+    };
+    let Operand::Var(src) = e else {
+        return;
+    };
+    let (Some(cast_bits), Some(src_bits)) = (type_bits(ty), type_bits(&src.ty)) else {
+        return;
+    };
+    if cast_bits > src_bits || !tracked.contains(&src.name()) {
+        return;
+    }
+    let Some(full) = vrp_full_range(&src.ty) else {
+        return;
+    };
+    let cur = m.get(&src.name()).copied().unwrap_or(full);
+    if cur.lo < 0 {
+        return;
+    }
+    let narrowed = VrpRange {
+        lo: cur.lo.max(1),
+        hi: cur.hi,
+    };
+    if !narrowed.is_empty() {
+        m.insert(src.name(), narrowed);
+    }
 }
 
 /// 把窄化后的区间写回 tracked 的 Var 操作数（空区间或越界 ⇒ 不写）。
