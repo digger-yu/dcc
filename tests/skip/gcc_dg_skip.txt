@@ -236,16 +236,23 @@ tree-ssa/builtin-sprintf.c
 # 恢复（asm-subreg-1、pr61772、pr108684-1、pr38699、pr49642-1/2、
 # pr71947-4/5、ssa-copyprop-2、vrp51），无须再列入跳过清单。
 
-# tree-ssa/pr43491.c：`register long data_0 asm("rbp")` 把变量固定到 %rbp，
-# 而 dcc 的 %rbp 是帧指针/跳表基址的常驻号，不分配给变量（后端设计约束）。
+# tree-ssa/pr43491.c：`register long data_0 asm("rbp")` 是文件作用域的
+# 全局寄存器变量。GCC 只在保留帧指针的档位拒绝（-O0 / -fno-omit-frame-pointer
+# 报 "frame pointer required, but reserved"），-O2 下 %rbp 空闲所以能过；
+# dcc 默认档下 %rbp 是跳表基址的常驻号，无条件拒绝（与
+# tests/integration/opt_ssa_gate.rs 的
+# `register_asm_rbp_is_rejected_at_every_level` 同一口径）。本用例只有
+# scan-tree-dump 断言，要恢复需先支持「全局寄存器变量占用 rbp 时禁用跳表
+# 基址常驻」并将该档位约定写进后端设计，不能只为本用例放宽。
 tree-ssa/pr43491.c
 
 # ── 测试树缺少 c-c++-common/torture 头文件 ──
 # 这些用例 include ../../c-c++-common/torture/*.h，而本地 GCC 测试树
 # 只含 gcc.dg，没有 c-c++-common 目录（环境缺失，不是编译缺陷）。
+# gcc-dg.yml 的 sparse-checkout 已补上 c-c++-common/torture，harden 用例
+# 已实测通过并移出本清单；bitint-28/30 仍依赖 _BitInt 运行期语义，保留。
 torture/bitint-28.c
 torture/bitint-30.c
-torture/harden-cfr-noret-no-nothrow.c
 
 # torture/bitint-99.c：C2Y 的 931 位 _BitInt 枚举。dcc 的 _BitInt 只按
 # 8/16/32/64 档映射，且未定义 __BITINT_MAXWIDTH__（GCC 14+ 的值是
