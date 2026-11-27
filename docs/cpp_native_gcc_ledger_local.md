@@ -5525,3 +5525,119 @@ error[E0500]: C++ native backend: native backend unsupported: base class 'parent
   首错，与续 37 残留同一族，未修。
 * 非模板类别名的 `using Alias = Cls;` 仍走调试串那一支（本轮只收窄到模板实例
   目标），其限定成员调用未单独立夹具。
+
+### 第 18 轮（续 40）：using 基类别名与 tpl 静态访问
+
+两处**独立**缺陷同轮闭合：`c-family/c-common.cc` 的 using 声明基类别名、
+`c-family/c-gimplify.cc` 的成员函数模板显式特化惰性拉前。
+
+**一、`base class 'parent' not found for using declaration`**
+
+* **症状**（`c-family/c-common.cc` 首错，逐字）：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported: base class 'parent' not found for using declaration
+  ```
+
+* **真源**（GCC 15.3.0 `gcc/int-vector-builder.h:31-39`）：
+
+  ```cpp
+  template<typename T>
+  class int_vector_builder : public vector_builder<T, poly_uint64,
+                                                  int_vector_builder<T> >
+  {
+    typedef vector_builder<T, poly_uint64, int_vector_builder> parent;
+    ...
+    using parent::new_vector;
+  ```
+
+  [namespace.udecl]/3 + [dcl.typedef]/1：using 声明的嵌套名限定符可以是派生类
+  里的**成员 typedef/别名**，只要它展开到的类型是直接基类。
+
+* **根因**（`sema.rs` 的 `CppDecl::Using` 臂）：判定「这条 using 指向哪个基类」
+  只把 `info.bases` 里每枚基类符号的**名字**与 `base_name` 逐字比较。`parent`
+  是类作用域里的 `TypeAlias`，其符号名永远不是实例类名
+  `__dcc_template_vector_builder_…`，于是整条 using 声明被硬拒。
+
+* **修法**：比对前先用既有两座真源把 `base_name` 在**当前类作用域**里的别名链
+  展开 —— `lookup_in_class(current_cls, base_name)` 找符号、
+  [`Self::class_of_symbol`] 展开 `TypeAlias`/`Alias`/`Dependent` 到 `ClassId`
+  （含实例类），再取该类符号名与每枚直接基类比对（名字相等即可，避免同名的
+  两枚 Class 符号把身份判开）。别名展开没有第二份实现；名字比对仍是原有的那
+  一条，非别名的 using 声明行为逐字不变。
+
+**二、`undeclared tpl static access: test`**
+
+* **症状**（`c-family/c-gimplify.cc` 首错，逐字）：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported: undeclared tpl static access: test
+  ```
+
+* **真源**（GCC 15.3.0）：
+
+  * `gcc/cgraph.h:2153-2158`：
+
+    ```cpp
+    template <> template <>
+    inline bool
+    is_a_helper <cgraph_node *>::test (symtab_node *p)
+    { return p && p->type == SYMTAB_FUNCTION; }
+    ```
+
+  * `gcc/gimple.h:968` 起已有 40+ 处**同形**的 `is_a_helper<X *>::test`；
+  * `gcc/cgraph.h:1344` 的 `cgraph_node::get` 成员体在**更早位置**就调用了
+    `dyn_cast <cgraph_node *>`，dcc 在 sema 构建这枚实例体时，实例类
+    `is_a_helper<cgraph_node *>` 的作用域里还没有 `test`（成员模板在 sema 不
+    建符号，台账 #44；显式特化的登记在源码更后面）。
+
+* **根因**（`sema.rs` 的 lazy 拉前链，D1150）：`undeclared tpl static access: M`
+  的补全目标是 `fn_decl_index[M]` 里的一枚 `MemberFn`。旧代码写的是
+  `v.iter().find(|i| *i != decl_idx)`，再拿 `filter(!processed.contains)` 去掉
+  已处理者 —— 一旦表头那枚同名 MemberFn **已处理**（gimple.h 那 40+ 处正是如
+  此），`find` 仍返回它、`filter` 再把结果清零，调试行打 `no target`，真正的
+  `cgraph.h` 特化永远够不着。同一形态在 `undeclared identifier: NAME` 那一支
+  （枚举/函数重载拉前）也逐字存在。
+
+* **修法**：两处 `find` 的判据都改为 `i != decl_idx && !processed.contains(&i)`
+  —— 取**第一枚未处理**的同名 decl。已处理者跳到下一枚，`filter` 只作为不变式
+  保留；不扩展拉前面（仍不拉用户源码顺序里的真实错误）。
+
+**验证**（同一枚 `target/release/dcc`，g++ 15.3 C++20 对照）：
+
+* 新夹具 `tests/fixtures/cpp/cc1_using_base_alias.cpp` 按真源摆出三形
+  （具体派生类 + typedef 基类别名、类模板派生类 + typedef 基类别名、
+  C++11 `using parent = …;`），两编译器都打印 `11 26 35 7`。
+* 新夹具 `tests/fixtures/cpp/cc1_tpl_static_test.cpp` 按 `gimple.h → cgraph.h`
+  的真实顺序摆形：使用点之前的一批同名特化已处理、`Early::get` 的成员体提前
+  实例化 `dyn_cast<Base *>`、目标特化写在**使用点之后**。修前逐字复现
+  `undeclared tpl static access: test`（最小探针 `r18_many5.cpp` 同）；修后两
+  编译器都打印 `1 1 2 3`。
+* 单测 `cpp_cc1_using_base_alias` / `cpp_cc1_tpl_static_test` 均走
+  `cpp_gcc_cross_check` 双编译器逐值对照。
+
+**TU 复测**（串行、同一枚二进制）：
+
+* `c-family/c-gimplify.cc` **rc=0**（脚本计时约 1000 s，约 17 分钟），产出
+  `obj/c-family_c-gimplify.o`（250 504 B）—— 本 TU **转绿**。
+* `c-family/c-common.cc` **rc=1**（2440 s，约 41 分钟，与续 39 的 2456 s 同档），
+  越过 using 基类别名这一族，下一枚**独立**错误逐字：
+
+  ```
+  error[E0500]: C++ native backend: native backend unsupported: cannot convert 'machine_mode' to 'long *' in call argument (使用点: unsafe_conversion_p)
+  ```
+
+  属独立缺陷（`machine_mode` 实参进入 `long *` 形参的转换判定），本轮不修。
+  cc1 前端 32/35 转绿（c-gimplify 加入，c-common 仍红）。
+
+**门禁**（`LC_ALL=C`）：lib **3912 passed**（2 ignored，0 failed）/ integration
+**1810 passed**（6 ignored，0 failed，+2 为新夹具）/ fixtures 全绿
+（`scanned=151`、`fixtures=1301`，+2）。
+
+**残留**：
+
+* `c-family/c-common.cc` 下一首错 `machine_mode → long *` 的实参转换（同一 TU
+  的独立缺陷，未修）。
+* lazy 拉前一格只看**成员名**，不看错误里的属主类：同名 MemberFn 极多时（本轮
+  真源 40+）仍按表序逐枚拉前，单次错误最多消耗 64 层深度预算里的两格/枚；
+  真源这一族未触顶，故不扩面。要治本需把属主类编码进错误串并据此预筛。

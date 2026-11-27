@@ -12929,3 +12929,41 @@ fn cpp_cc1_base_qualified_member_call() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 第 18 轮（续 40）: using 声明经**成员 typedef/别名**解析基类名。
+///
+/// 首错来自 `gcc/int-vector-builder.h:39`（GCC 15.3.0）的
+/// `using parent::new_vector;`，其中
+/// `typedef vector_builder<T, poly_uint64, int_vector_builder> parent;`
+/// （`:32`）是派生类里的**成员 typedef**，它展开到的类型才是直接基类。
+/// [namespace.udecl]/3 + [dcl.typedef]/1 允许嵌套名限定符这样写；dcc 修前只按
+/// 符号**名字**与 `info.bases` 比对，别名 `parent` 与实例名
+/// `__dcc_template_vector_builder_…` 永不相等，报
+/// `base class 'parent' not found for using declaration`。
+/// 夹具摆出具体派生类 + `typedef` 别名、类模板派生类 + `typedef` 别名，以及
+/// C++11 `using parent = …;` 三形，两编译器都打印 `11 26 35 7`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_using_base_alias() {
+    let src = include_str!("../fixtures/cpp/cc1_using_base_alias.cpp");
+    cpp_gcc_cross_check("cpp-cc1-using-base-alias", src);
+}
+
+/// 第 18 轮（续 40）: 成员函数模板显式特化的惰性拉前停在同名的已处理 decl 上。
+///
+/// 首错来自 `c-family/c-gimplify.cc`（`gcc/cgraph.h:2153` 的
+/// `template <> template <> is_a_helper<cgraph_node *>::test (symtab_node *)`）:
+/// `gcc/cgraph.h:1344` 的 `cgraph_node::get` 成员体在更早的位置就实例化了
+/// `dyn_cast <cgraph_node *>`，sema 构建该实例体时类作用域里还没有这枚显式特化。
+/// lazy 拉前链从 `fn_decl_index["test"]` 里取的是「第一枚不等于当前 decl」，再
+/// 用 `filter` 去掉已处理者 —— 表头那枚 `gcc/gimple.h` 的特化早已处理，结果被
+/// 清空，报 `no target`，真正的特化永远够不着，最终
+/// `undeclared tpl static access: test`。
+/// 夹具按真源摆出同形（使用点之前的一批同名特化 + 使用点之后的目标特化），
+/// 两编译器都打印 `1 1 2 3`。
+#[test]
+#[cfg(unix)]
+fn cpp_cc1_tpl_static_test() {
+    let src = include_str!("../fixtures/cpp/cc1_tpl_static_test.cpp");
+    cpp_gcc_cross_check("cpp-cc1-tpl-static-test", src);
+}
