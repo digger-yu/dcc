@@ -1882,6 +1882,22 @@ fn power_ident_fold() {
     let _ = fs::remove_file(&exe);
 }
 
+/// 奇偶数学内建的 -ffast-math 规范化：F(-x) 偶函数折成 F(x)、
+/// 奇函数折成 -F(x)，link_error 引用必须整条消失（dg-do link 判据）。
+#[test]
+fn builtin_symmetry_fold() {
+    let src = include_str!("../fixtures/c/builtin_symmetry_fold.c");
+    let (out, exe) = run_compile_and_run_flags("builtin-symmetry", src, &["-ffast-math", "-lm"]);
+    assert!(out.status.success(), "compile: {}", String::from_utf8_lossy(&out.stderr));
+    let rc = run_exe(&exe);
+    assert_eq!(rc, 0, "奇偶规范化语义错误或有未折叠的 link_error 引用");
+    let _ = fs::remove_file(&exe);
+    // 守门：无 -ffast-math 时不得做奇偶规范化，link_error 引用必须留下。
+    let (out, exe) = run_compile_and_run_flags("builtin-symmetry-nofm", src, &["-lm"]);
+    assert!(!out.status.success(), "无 -ffast-math 时不得折叠奇偶恒等（link_error 应留下）");
+    let _ = fs::remove_file(&exe);
+}
+
 /// noreturn 调用后的死代码消除：abort/exit/_exit/_Exit 调用之后的
 /// 同级语句必须一格码都不发（夹具里 link_failure 无定义，保留引用
 /// 即链接失败）；同时死代码里的 label 是 goto 目标，必须照发。

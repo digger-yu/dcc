@@ -75,7 +75,6 @@ torture/builtin-nonneg-1.c
 torture/builtin-minmax-1.c
 torture/builtin-modf-1.c
 torture/builtin-sqrt-cmp-1.c
-torture/builtin-symmetric-1.c
 
 # (b) VRP / 范围传播
 tree-ssa/vrp-from-cst-agg-1.c

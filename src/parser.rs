@@ -2614,6 +2614,8 @@ impl<'a> Parser<'a> {
                 "__builtin_apply_args" | "__builtin_apply" | "__builtin_return" => {
                     return Type::Ptr(Box::new(Type::Void.into()))
                 }
+                // __builtin_imaxabs 返回 intmax_t（x86_64 即 long）
+                "__builtin_imaxabs" => return long_t(),
                 // 返回 int 的 builtin
                 "__builtin_va_arg_pack" | "__builtin_memcmp_eq" |
                 "__builtin_setjmp" | "__builtin_clz" | "__builtin_ctz" |
@@ -14187,6 +14189,7 @@ impl<'a> Parser<'a> {
                                     | "__builtin_abs"
                                     | "__builtin_labs"
                                     | "__builtin_llabs"
+                                    | "__builtin_imaxabs"
                                     | "__builtin_mul_overflow_p"
                                     | "__builtin_add_overflow"
                                     | "__builtin_sub_overflow"

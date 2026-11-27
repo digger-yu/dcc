@@ -439,8 +439,13 @@ fn rewrite_expr(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
             rewrite_expr(inner, prot, fast_math);
             rep = bool_cast_cond(ty, inner, span);
         },
-        Expr::Unary { e, .. }
-        | Expr::Deref { e, .. }
+        Expr::Unary {
+            op, e: inner, ty, ..
+        } => {
+            rewrite_expr(inner, prot, fast_math);
+            rep = double_neg(*op, inner, ty);
+        },
+        Expr::Deref { e, .. }
         | Expr::AddrOf { e, .. }
         | Expr::Member { expr: e, .. }
         | Expr::PreInc { e, .. }
@@ -567,7 +572,18 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
                 replacement = expand_isinf_sign(args, ty, span);
             } else if fast_math && matches!(b.base, "sqrt" | "cbrt") && !protected {
                 replacement = root_fold(b.base, args, ty, span);
+                if replacement.is_none() {
+                    replacement = parity_fold(e, b.base);
+                }
+            } else if fast_math && !protected {
+                replacement = parity_fold(e, b.base);
             }
+        } else if fast_math
+            && !prot.contains(&name.name)
+            && matches!(bare, "abs" | "labs" | "llabs" | "imaxabs")
+        {
+            // 整型 abs 族不在 libm 名字表里，但同属偶函数：abs(-x) -> abs(x)。
+            replacement = parity_fold(e, bare);
         }
     }
     if let Some(rep) = replacement {
@@ -648,6 +664,142 @@ fn rewrite_call(e: &mut Expr, prot: &HashSet<String>, fast_math: bool) {
     if forwardable {
         name.name = format!("__builtin_{}", name.name);
     }
+}
+
+/// 奇偶函数归类（GCC builtins.def 的 EVEN/ODD 标注，供 `F(-x)` 化简）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parity {
+    Even,
+    Odd,
+}
+
+fn parity_of(base: &str) -> Option<Parity> {
+    const EVEN: &[&str] = &[
+        "cos", "cosh", "fabs", "cabs", "ccos", "ccosh", "abs", "labs", "llabs", "imaxabs",
+    ];
+    const ODD: &[&str] = &[
+        "asin",
+        "asinh",
+        "atan",
+        "atanh",
+        "cbrt",
+        "erf",
+        "llrint",
+        "llround",
+        "lrint",
+        "lround",
+        "nearbyint",
+        "rint",
+        "round",
+        "sin",
+        "sinh",
+        "tan",
+        "tanh",
+        "trunc",
+        "casin",
+        "casinh",
+        "catan",
+        "catanh",
+        "cproj",
+        "csin",
+        "csinh",
+        "ctan",
+        "ctanh",
+    ];
+    if EVEN.contains(&base) {
+        Some(Parity::Even)
+    } else if ODD.contains(&base) {
+        Some(Parity::Odd)
+    } else {
+        None
+    }
+}
+
+/// `F(-x)` 的奇偶化简：偶函数剥掉实参取负，奇函数再套一层取负。
+/// 与 GCC 一样只在 -ffast-math 下进行（NaN/±0 语义放宽）；化简后
+/// `F(x) != F(x)` / `-(-F(x)) != F(x)` 才能被 self_cmp 整条定值。
+fn parity_fold(call: &Expr, base: &str) -> Option<Expr> {
+    let Expr::Call {
+        callee,
+        args,
+        ty,
+        span,
+    } = call
+    else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let Expr::Unary {
+        op: UnOp::Neg,
+        e: inner,
+        ty: neg_ty,
+        ..
+    } = &args[0]
+    else {
+        return None;
+    };
+    // 无符号整数取负会回绕（`-(unsigned)x` 不是 `-(double)x`），不能剥。
+    if !neg_commutes(neg_ty) {
+        return None;
+    }
+    let with_arg = |a: Expr| Expr::Call {
+        callee: callee.clone(),
+        args: vec![a],
+        span: span.clone(),
+        ty: ty.clone(),
+    };
+    match parity_of(base)? {
+        Parity::Even => Some(with_arg((**inner).clone())),
+        Parity::Odd => Some(Expr::Unary {
+            op: UnOp::Neg,
+            e: Box::new(with_arg((**inner).clone())),
+            span: span.clone(),
+            ty: ty.clone(),
+        }),
+    }
+}
+
+/// 实参取负与「提升到形参类型」可交换的类型：浮点（舍入对称）、
+/// 复数浮点、有符号整数（`-x` 再转换 == 转换再取负；INT_MIN 溢出是 UB）。
+fn neg_commutes(t: &Type) -> bool {
+    match t {
+        Type::Float | Type::Double | Type::LongDouble | Type::Float128 => true,
+        Type::Complex(inner) => {
+            matches!(inner.base, Type::Float | Type::Double | Type::LongDouble | Type::Float128)
+        },
+        // 无符号整数取负回绕，类型与原值不同。
+        Type::Bool
+        | Type::UChar
+        | Type::UShort
+        | Type::UInt
+        | Type::ULong
+        | Type::ULongLong
+        | Type::UInt128 => false,
+        _ => t.is_int(),
+    }
+}
+
+/// `-(-e)` -> `e`：两层取负互相抵消（浮点连 NaN 符号位也复原）。
+/// 内外类型必须一致；volatile 操作数少一次读会被观察到，拒绝。
+fn double_neg(op: UnOp, inner: &Expr, ty: &Type) -> Option<Expr> {
+    if !matches!(op, UnOp::Neg) {
+        return None;
+    }
+    let Expr::Unary {
+        op: UnOp::Neg,
+        e,
+        ty: inner_ty,
+        ..
+    } = inner
+    else {
+        return None;
+    };
+    if ty != inner_ty || &e.ty() != ty || crate::ast::type_has_volatile(ty) {
+        return None;
+    }
+    Some((**e).clone())
 }
 
 /// pow 恒等化简（C99 F.10.4.4）：
@@ -1218,7 +1370,12 @@ fn can_drop(e: &Expr) -> bool {
                 .name
                 .strip_prefix("__builtin_")
                 .unwrap_or(name.name.as_str());
-            crate::libm_builtins::classify(bare).is_some() && args.iter().all(can_drop)
+            // abs 族不在 libm 名字表里；只认 __builtin_ 前缀的形式，
+            // 避免把用户定义的 abs（可能有副作用）当纯函数。
+            let pure = crate::libm_builtins::classify(bare).is_some()
+                || (name.name.starts_with("__builtin_")
+                    && matches!(bare, "abs" | "labs" | "llabs" | "imaxabs"));
+            pure && args.iter().all(can_drop)
         },
         // 显式转换本身不产生副作用（溢出无陷阱），剥掉再判内核。
         Expr::Cast { e: inner, .. } => can_drop(inner),
@@ -1413,10 +1570,18 @@ fn self_cmp(
         return None;
     }
     let int_ok = l.ty().is_int() && r.ty().is_int();
-    let float_ok = fast_math
-        && matches!(l.ty(), Type::Float | Type::Double | Type::LongDouble)
-        && l.ty() == r.ty();
-    if !int_ok && !float_ok {
+    let lt = l.ty();
+    let float_ok =
+        fast_math && matches!(lt, Type::Float | Type::Double | Type::LongDouble) && lt == r.ty();
+    // 复数比较按分量判等，同样只有 fast-math（无 NaN）下自反。
+    let complex_ok = fast_math
+        && matches!(
+            &lt,
+            Type::Complex(inner)
+                if matches!(inner.base, Type::Float | Type::Double | Type::LongDouble)
+        )
+        && lt == r.ty();
+    if !int_ok && !float_ok && !complex_ok {
         return None;
     }
     if expr_key(l)? != expr_key(r)? {

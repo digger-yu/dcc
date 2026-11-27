@@ -1563,9 +1563,9 @@ impl Codegen {
                 }
                 true
             },
-            // __builtin_abs / __builtin_labs / __builtin_llabs:
-            // absolute value for int/long/long long.
-            "__builtin_abs" | "__builtin_labs" | "__builtin_llabs" => {
+            // __builtin_abs / __builtin_labs / __builtin_llabs / __builtin_imaxabs:
+            // absolute value for int/long/long long/intmax.
+            "__builtin_abs" | "__builtin_labs" | "__builtin_llabs" | "__builtin_imaxabs" => {
                 if args.is_empty() {
                     self.mov_imm(dst, 0);
                     return true;
