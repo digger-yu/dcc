@@ -432,30 +432,71 @@ fn if_else_structured() {
         },
         params: vec![],
         body: Some(Block {
-            items: vec![BlockItem::Stmt(Stmt::If {
-                cond: Expr::Int {
-                    v: 1,
-                    span: span.clone(),
+            items: vec![
+                // 条件用局部变量：常量条件会被 SSA build 前置裁剪
+                // （与 opt.rs 的 fold_branches_block 同口径），本测试
+                // 验证的是结构化 if 的 CFG 形状。
+                BlockItem::Decl(Decl::Var(crate::ast::VarDecl {
                     ty: Type::Int,
-                },
-                then_: Box::new(Stmt::Return {
-                    val: Some(Expr::Int {
+                    name: crate::ast::Ident {
+                        name: "g".into(),
+                        span: span.clone(),
+                    },
+                    init: Some(Expr::Int {
                         v: 1,
                         span: span.clone(),
                         ty: Type::Int,
                     }),
                     span: span.clone(),
-                }),
-                else_: Some(Box::new(Stmt::Return {
-                    val: Some(Expr::Int {
-                        v: 0,
+                    is_extern: false,
+                    is_static: false,
+                    section: None,
+                    alignment: None,
+                    is_weak: false,
+                    visibility: None,
+                    is_unused: false,
+                    register_name: None,
+                    home: None,
+                    cleanup_fn: None,
+                    is_thread_local: false,
+                    alias_name: None,
+                    copy_fn: None,
+                    is_retain: false,
+                    is_used_attr: false,
+                    quals: crate::ast::QualifierFlags::NONE,
+                    no_sanitize: vec![],
+                    addr_space: crate::ast::AddrSpace::None,
+                    tls_model: None,
+                    asm_label: None,
+                })),
+                BlockItem::Stmt(Stmt::If {
+                    cond: Expr::Ident {
+                        name: crate::ast::Ident {
+                            name: "g".into(),
+                            span: span.clone(),
+                        },
                         span: span.clone(),
                         ty: Type::Int,
+                    },
+                    then_: Box::new(Stmt::Return {
+                        val: Some(Expr::Int {
+                            v: 1,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        span: span.clone(),
                     }),
+                    else_: Some(Box::new(Stmt::Return {
+                        val: Some(Expr::Int {
+                            v: 0,
+                            span: span.clone(),
+                            ty: Type::Int,
+                        }),
+                        span: span.clone(),
+                    })),
                     span: span.clone(),
-                })),
-                span: span.clone(),
-            })],
+                }),
+            ],
             span: span.clone(),
         }),
         span: span.clone(),

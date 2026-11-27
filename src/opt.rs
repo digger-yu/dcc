@@ -4649,8 +4649,15 @@ fn fold_branches_block(
                 // 发码时（赋值/自增/调用……）先留成一条语句，再接选中臂。
                 // 旧版直接只插选中臂，于是 `while ((x = 0));` 这类条件里的 store
                 // 被整条删除（实测 `while` / `for` 两支同此）。
+                //
+                // 但「编译期折叠型纯内建」例外：`dropping_value_is_safe` 放行
+                // const_eval 能算出常量的直接调用（如 `__builtin_roundeven(0.5)`），
+                // 它们没有可观察副作用。保留下来只会让 -O2 的 .o 残留 libm
+                // 符号引用（builtin-round-roundeven.c 的 dg-do link 判据）。
                 let mut out: Vec<BlockItem> = Vec::new();
-                if crate::semantics::discarded_value_needs_code(&cond) {
+                if crate::semantics::discarded_value_needs_code(&cond)
+                    && !crate::semantics::dropping_value_is_safe(&cond)
+                {
                     out.push(BlockItem::Stmt(Stmt::Expr {
                         e: cond,
                         span: span.clone(),
@@ -4721,7 +4728,10 @@ fn fold_branches_block(
             };
             let mut out: Vec<BlockItem> = Vec::new();
             // 条件在原文里本来就被求值一次，这里原样保留成一条语句，语义等价。
-            if crate::semantics::discarded_value_needs_code(&cond) {
+            // 与常量折法同一道闸门：能安全顶替的纯内建调用不再留码。
+            if crate::semantics::discarded_value_needs_code(&cond)
+                && !crate::semantics::dropping_value_is_safe(&cond)
+            {
                 out.push(BlockItem::Stmt(Stmt::Expr {
                     e: cond,
                     span: span.clone(),
@@ -4985,7 +4995,9 @@ fn collapse_const_if_operand(
                             return;
                         }
                         let mut items: Vec<BlockItem> = Vec::new();
-                        if crate::semantics::discarded_value_needs_code(cond) {
+                        if crate::semantics::discarded_value_needs_code(cond)
+                            && !crate::semantics::dropping_value_is_safe(cond)
+                        {
                             items.push(BlockItem::Stmt(Stmt::Expr {
                                 e: cond.clone(),
                                 span: span.clone(),
@@ -5048,8 +5060,11 @@ fn fold_branches_stmt(
                 {
                     // 循环体删了，但条件的那次求值还在：`while ((x = 0));`
                     // 必须在折完后仍然写一次 x（与 `fold_if` 同一做法）。
+                    // 纯内建常量调用除外（无可观察副作用，删了才能消掉符号引用）。
                     let mut items = Vec::new();
-                    if crate::semantics::discarded_value_needs_code(cond) {
+                    if crate::semantics::discarded_value_needs_code(cond)
+                        && !crate::semantics::dropping_value_is_safe(cond)
+                    {
                         items.push(BlockItem::Stmt(Stmt::Expr {
                             e: cond.clone(),
                             span: span.clone(),
@@ -5092,7 +5107,9 @@ fn fold_branches_stmt(
                                 span: span.clone(),
                             }));
                         }
-                        if crate::semantics::discarded_value_needs_code(c) {
+                        if crate::semantics::discarded_value_needs_code(c)
+                            && !crate::semantics::dropping_value_is_safe(c)
+                        {
                             items.push(BlockItem::Stmt(Stmt::Expr {
                                 e: c.clone(),
                                 span: span.clone(),

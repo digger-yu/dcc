@@ -1993,6 +1993,38 @@ impl Builder {
         }
     }
 
+    /// `cond` 常量裁剪的护栏: 死分支里的 label 可能是外部 goto 的目标,
+    /// 裁剪后该 label 的 BB 永远不会被 lower (goto 侧按需创建, 只留空 BB)。
+    /// 这种情形不裁剪, 维持原路径。判据与 codegen 的
+    /// `Codegen::stmt_contains_label` 同口径 (标签是函数作用域的)。
+    fn stmt_has_label(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Label { .. } => true,
+            Stmt::Block { b, .. } => b.items.iter().any(|item| match item {
+                BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                _ => false,
+            }),
+            Stmt::If { then_, else_, .. } => {
+                Self::stmt_has_label(then_) || else_.as_deref().is_some_and(Self::stmt_has_label)
+            },
+            Stmt::While { body, .. } | Stmt::Do { body, .. } => Self::stmt_has_label(body),
+            Stmt::For { body, .. } => Self::stmt_has_label(body),
+            Stmt::Switch { cases, prelude, .. } => {
+                prelude.iter().any(|item| match item {
+                    BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                    BlockItem::Decl(_) => false,
+                }) || cases.iter().any(|c| {
+                    c.body.items.iter().any(|item| match item {
+                        BlockItem::Stmt(s) => Self::stmt_has_label(s),
+                        BlockItem::Decl(_) => false,
+                    })
+                })
+            },
+            Stmt::Invoke { call, .. } => Self::stmt_has_label(call),
+            _ => false,
+        }
+    }
+
     fn lower_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Expr { e, .. } => {
@@ -2011,6 +2043,36 @@ impl Builder {
                 else_,
                 span: _,
             } => {
+                // 与 codegen 的 lower_if_statement 同口径: 编译期可求值的
+                // 常量条件只降被选中的分支, 不发射条件求值。
+                //
+                // SSA 管线旧实现无条件 `lower_expr(cond)`: 常量折叠于是
+                // 发生在 IR 上 —— SCCP/VRP 能把 Branch 的方向折掉, 但
+                // Branch 之前的 Call 指令被当作有副作用保留。dg-do link
+                // 用例 (builtin-round-roundeven.c 等) 因此在 -O2 的 .o 里
+                // 残留 roundeven 引用, 仅因 harness 带 -lm 才没暴露。
+                // 前置裁剪后 -O2 与 -O0 行为一致: 纯内建的常量调用彻底消失。
+                // 闸门与 opt.rs 的 fold_branches_block 同一条: 条件本身带可观察
+                // 副作用 (非纯内建) 时不裁, 条件求值必须保留。
+                if let Ok(cv) = crate::const_eval::eval_full(cond, false) {
+                    if crate::semantics::dropping_value_is_safe(cond) {
+                        let taken = match cv {
+                            crate::const_eval::ConstValue::Int(i) => i != 0,
+                            crate::const_eval::ConstValue::Float(f) => !f.is_zero(),
+                            _ => true,
+                        };
+                        let dead: Option<&Stmt> =
+                            if taken { else_.as_deref() } else { Some(then_.as_ref()) };
+                        if !dead.is_some_and(Self::stmt_has_label) {
+                            if taken {
+                                self.lower_stmt(then_);
+                            } else if let Some(el) = else_ {
+                                self.lower_stmt(el);
+                            }
+                            return;
+                        }
+                    }
+                }
                 let cond_o = self.lower_expr(cond);
                 let then_bb = self.func.unique_bb("if.then");
                 let else_bb = self.func.unique_bb("if.else");
